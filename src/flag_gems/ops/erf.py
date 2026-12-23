@@ -23,7 +23,10 @@ from flag_gems.utils import pointwise_dynamic
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+# INT_TO_FLOAT matches ATen: integral inputs promote to the default float dtype
+# (torch.erf(int8) -> float32) instead of truncating the result back into the
+# integer dtype.
+@pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def erf_func(x):
     output = tl.math.erf(x.to(tl.float32))

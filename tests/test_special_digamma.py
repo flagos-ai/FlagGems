@@ -70,3 +70,49 @@ def test_special_digamma_mid(shape, dtype):
     res_out = flag_gems.special_digamma(inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.special_digamma
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_special_digamma_small_int(shape, dtype):
+    """int8/uint8 inputs promote to float32 (ATen INT_TO_FLOAT promotion)."""
+    utils.init_seed(0)
+    inp = torch.randint(1, 8, shape, dtype=torch.int32, device=flag_gems.device).to(
+        dtype
+    )
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.special.digamma(ref_inp)
+    res_out = flag_gems.special_digamma(inp)
+
+    assert res_out.dtype == torch.float32
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.special_digamma
+@pytest.mark.skipif(
+    flag_gems.device != "cuda" or not utils.FP8_DTYPES,
+    reason="float8 accuracy coverage requires CUDA and PyTorch float8 support",
+)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_special_digamma_float8(dtype):
+    """ATen digamma is not implemented for float8; verify the uint8 byte pattern.
+
+    Inputs stay in (1, 8]: x=0 maps to -inf whose fp8 cast differs between the
+    kernel (saturates to the fp8 max) and the reference round-trip (NaN for
+    e4m3), so the pole is excluded.
+    """
+    utils.init_seed(0)
+    inp = (
+        torch.empty(32, 17, dtype=torch.float32, device=flag_gems.device)
+        .uniform_(1.0, 8.0)
+        .to(dtype)
+    )
+
+    res_out = flag_gems.special_digamma(inp)
+
+    assert res_out.dtype == dtype
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch.special.digamma(ref_inp.float()).to(dtype)
+    utils.gems_assert_equal(res_out.view(torch.uint8), ref_out.view(torch.uint8))
