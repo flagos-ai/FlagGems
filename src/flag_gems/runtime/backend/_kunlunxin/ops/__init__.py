@@ -469,6 +469,7 @@ from .convert_indices_from_csr_to_coo import (  # noqa: F401
 from .convert_indices_from_csr_to_coo_out import (  # noqa: F401
     _convert_indices_from_csr_to_coo_out,
 )
+from .convolution_double_backward import _convolution_double_backward  # noqa: F401
 from .convolution_overrideable_backward import convolution_overrideable_backward
 from .copy import copy, copy_
 from .copy_sparse_to_sparse_ import copy_sparse_to_sparse_
@@ -478,12 +479,14 @@ from .copysign_backward_klx import copysign_backward
 from .corrcoef import corrcoef
 from .cos import cos, cos_
 from .cosh import cosh, cosh_, cosh_out  # noqa: F401
+from .cosine_embedding_loss import cosine_embedding_loss
 from .count_nonzero import count_nonzero
 from .cov import cov
 from .cudnn_batch_norm import cudnn_batch_norm  # noqa: F401
 from .cudnn_batch_norm_backward import cudnn_batch_norm_backward  # noqa: F401
 from .cudnn_convolution import cudnn_convolution  # noqa: F401
 from .cudnn_convolution_transpose import cudnn_convolution_transpose  # noqa: F401
+from .cudnn_ctc_loss import cudnn_ctc_loss  # noqa: F401
 from .cudnn_grid_sampler_backward import (  # noqa: F401
     cudnn_grid_sampler_backward,
     cudnn_grid_sampler_backward_out,
@@ -534,7 +537,8 @@ from .einsum import einsum
 from .elu import elu, elu_, elu_backward
 from .embedding import embedding, embedding_backward, embedding_dense_backward
 from .embedding_bag import _embedding_bag, _embedding_bag_forward_only, embedding_bag
-from .embedding_spmdm_grad import embedding_spmdm_grad  # noqa: F401
+from .embedding_spmdm import embedding_spmdm
+from .embedding_spmdm_grad import embedding_spmdm_grad
 from .empty import empty  # noqa: F401
 from .empty_permuted import empty_permuted  # noqa: F401
 from .eq import eq, eq_, eq_scalar, eq_scalar_
@@ -697,6 +701,7 @@ from .index_reduce import index_reduce, index_reduce_, index_reduce_out
 from .index_select import index_select
 from .index_select_backward import index_select_backward
 from .indices_copy import indices_copy_out  # noqa: F401
+from .int_mm import int_mm, int_mm_out  # noqa: F401
 from .inverse import inverse
 from .ior_scalar import ior_scalar
 from .ior_tensor import ior_tensor
@@ -749,7 +754,7 @@ from .linalg_norm import linalg_norm
 from .linalg_polar import linalg_polar, linalg_polar_out
 from .linalg_slogdet import linalg_slogdet
 from .linalg_solve import linalg_solve
-from .linalg_solve_ex import linalg_solve_ex
+from .linalg_solve_ex import _linalg_solve_ex, linalg_solve_ex  # noqa: F401
 from .linalg_solve_triangular import (
     linalg_solve_triangular,
     linalg_solve_triangular_out,
@@ -817,7 +822,7 @@ from .max_pool3d_with_indices import (  # noqa: F401
     max_pool3d_backward,
     max_pool3d_with_indices,
 )
-from .max_unpool3d import max_unpool3d  # noqa: F401
+from .max_unpool3d import max_unpool3d, max_unpool3d_backward  # noqa: F401
 from .maximum import maximum
 from .mean import mean, mean_dim
 from .median import median, median_dim, median_dim_values, median_out
@@ -1198,6 +1203,7 @@ from .upsample_nearest_exact3d_backward_grad_input import (
     _upsample_nearest_exact3d_backward_grad_input,
 )
 from .upsample_trilinear3d import upsample_trilinear3d
+from .upsample_trilinear3d_backward import upsample_trilinear3d_backward  # noqa: F401
 from .value_selecting_reduction_backward import value_selecting_reduction_backward
 from .values_copy import values_copy, values_copy_out
 from .vander import vander  # noqa: F401
@@ -1323,6 +1329,7 @@ __all__ = [
     "_compute_linear_combination_out",
     "_conj",
     "_conv_depthwise2d",
+    "_convolution_double_backward",
     "_ctc_loss",
     "_ctc_loss_backward",
     "_ctc_loss_backward_out",
@@ -1458,6 +1465,7 @@ __all__ = [
     "_index_put_impl_",
     "_is_all_true",
     "_is_any_true",
+    "_linalg_solve_ex",
     "_logcumsumexp",
     "_logcumsumexp_out",
     "_lu_with_info",
@@ -1709,8 +1717,10 @@ __all__ = [
     "corrcoef",
     "cos",
     "cos_",
+    "cosine_embedding_loss",
     "count_nonzero",
     "cov",
+    "cudnn_ctc_loss",
     "cudnn_grid_sampler_backward",
     "cudnn_grid_sampler_backward_out",
     "cummax",
@@ -1756,6 +1766,7 @@ __all__ = [
     "embedding_backward",
     "embedding_bag",
     "embedding_dense_backward",
+    "embedding_spmdm",
     "embedding_spmdm_grad",
     "eq",
     "eq_",
@@ -2056,6 +2067,8 @@ __all__ = [
     "max_pool2d_with_indices_backward",
     "max_pool3d_with_indices",
     "max_pool3d_with_indices_backward",
+    "max_unpool3d",
+    "max_unpool3d_backward",
     "maximum",
     "mean",
     "mean_dim",
@@ -2448,6 +2461,7 @@ __all__ = [
     "upsample_nearest_exact1d",
     "upsample_nearest_exact2d_backward",
     "upsample_trilinear3d",
+    "upsample_trilinear3d_backward",
     "value_selecting_reduction_backward",
     "values_copy",
     "values_copy_out",
