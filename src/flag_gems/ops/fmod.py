@@ -95,6 +95,10 @@ def _fmod_impl(A, B, out=None):
         # FP8 is a storage dtype. Evaluate in FP32 and use the FP8 output.
         compute = tl.float32 if result in FP8_STORAGE_DTYPES else kernel_dtype(result)
         return fmod_func(A, B, compute, out0=output)
+    if A.dtype == result == torch.float64 and A.device.type == "npu":
+        from flag_gems.runtime.backend._ascend.fmod_fp64 import scalar_forward
+
+        return scalar_forward(A, B, output)
     scalar_dtype = result
     # Older MUSA uses a wide scalar for the singleton kernel only.
     if (

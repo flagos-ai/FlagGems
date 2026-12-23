@@ -1,0 +1,97 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+import torch
+import triton
+import triton.language as tl
+
+from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.scalar_promotion import scalar_payload
+
+
+@triton.jit
+def _shift_to_hidden_bit(mantissa):
+    shift = tl.full(mantissa.shape, 0, tl.int32)
+    for bit in tl.static_range(5, -1, -1):
+        step: tl.constexpr = 1 << bit
+        take = (mantissa >> (53 - step)) == 0
+        mantissa = tl.where(take, mantissa << step, mantissa)
+        shift += tl.where(take, step, 0)
+    return mantissa, shift
+
+
+@triton.jit
+def _decode_magnitude(bits):
+    exp = (bits >> 52).to(tl.int32)
+    frac = bits & 0x000FFFFFFFFFFFFF
+    subnormal_mantissa, shift = _shift_to_hidden_bit(frac)
+    mantissa = tl.where(exp == 0, subnormal_mantissa, frac | (1 << 52))
+    return mantissa, tl.where(exp == 0, 1 - shift, exp)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, False, False, False],
+    dtypes=[None, None, tl.constexpr, tl.constexpr],
+    promotion_methods=[(0, "DEFAULT")],
+)
+@triton.jit
+def _fmod_fp64_scalar_bits(x, y, NEG_IN: tl.constexpr, NEG_OUT: tl.constexpr):
+    sign_mask: tl.constexpr = -0x8000000000000000
+    inf: tl.constexpr = 0x7FF0000000000000
+    quiet: tl.constexpr = 0x0008000000000000
+    if NEG_IN:
+        x = x ^ sign_mask
+    y = y.to(tl.int64)
+    ax = x & 0x7FFFFFFFFFFFFFFF
+    ay = y & 0x7FFFFFFFFFFFFFFF
+    reduce = (ax >= ay) & (ax < inf) & (ay > 0) & (ay < inf)
+    mx, ex = _decode_magnitude(ax)
+    my, ey = _decode_magnitude(ay)
+    gap = tl.where(reduce, ex - ey, 0)
+    steps = tl.max(tl.reshape(gap, (gap.numel,)), 0)
+    # Binary long division on exact 53-bit significands. The running
+    # remainder fits below 2**54; no FP64 operation or division is required.
+    for bit in range(steps):
+        reduced = tl.where(mx >= my, mx - my, mx)
+        mx = tl.where(bit < gap, reduced << 1, mx)
+    mx = tl.where(mx >= my, mx - my, mx)
+    mx, shift = _shift_to_hidden_bit(mx)
+    exp = ey - shift
+    frac = mx & 0x000FFFFFFFFFFFFF
+    subnormal = mx >> tl.minimum(tl.maximum(1 - exp, 0), 52)
+    magnitude = tl.where(exp > 0, (exp.to(tl.int64) << 52) | frac, subnormal)
+    magnitude = tl.where(mx == 0, 0, magnitude)
+    result = tl.where(reduce, magnitude | (x & sign_mask), x)
+    result = tl.where((ax == inf) | (ay == 0), inf | quiet, result)
+    result = tl.where(ay > inf, y | quiet, result)
+    result = tl.where(ax > inf, x | quiet, result)
+    if NEG_OUT:
+        result = result ^ sign_mask
+    return result
+
+
+def _raw_bits(tensor):
+    # Same itemsize preserves storage, offsets and strides.
+    physical = tensor._neg_view() if tensor.is_neg() else tensor
+    return physical.view(torch.int64)
+
+
+def scalar_forward(inp, value, out):
+    if out.numel() != 0:
+        bits, _ = scalar_payload(value, torch.float64)
+        _fmod_fp64_scalar_bits(
+            _raw_bits(inp), bits, inp.is_neg(), out.is_neg(), out0=_raw_bits(out)
+        )
+    return out

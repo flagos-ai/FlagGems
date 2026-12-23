@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import random
 
 import numpy as np
@@ -1191,6 +1192,35 @@ def test_fp64_python_scalar_survives_runtime_abi():
             utils.gems_assert_close(
                 actual, expected, expected.dtype, rtol=1e-15, atol=0
             )
+
+
+@pytest.mark.fmod
+@pytest.mark.fmod_scalar
+@pytest.mark.fmod_scalar_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend FP64 scalar remainder lowering"
+)
+@pytest.mark.parametrize("scalar", [1.0000000000001, -0.125, 0.0, float("inf")])
+def test_ascend_fp64_fmod_scalar_exact(scalar):
+    values = [-0.0, 1.0, 1.0000000000002, -2.0, -1e100, 1e-310]
+    ref = (
+        torch.tensor(
+            [math.fmod(value, scalar) if scalar else float("nan") for value in values],
+            dtype=torch.float64,
+        )
+        .reshape(2, 3)
+        .t()
+    )
+    x = torch.tensor(values, dtype=torch.float64, device=flag_gems.device)
+    x = x.reshape(2, 3).t()
+    actual = flag_gems.fmod_scalar(x, scalar)
+    inplace = flag_gems.fmod_scalar_(x, scalar)
+    assert inplace is x
+    for result in (actual, inplace):
+        result = result.cpu()
+        utils.gems_assert_close(result, ref, ref.dtype, rtol=0, atol=0, equal_nan=True)
+        zeros = ref == 0
+        utils.gems_assert_equal(torch.signbit(result[zeros]), torch.signbit(ref[zeros]))
 
 
 @pytest.mark.div_mode_
