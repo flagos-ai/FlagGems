@@ -257,6 +257,10 @@ def _apply_layout(inp, layout):
         return inp[1:]
     if layout == "strided_last":
         return inp[..., ::2]
+    if layout == "strided_last_offset":
+        # An odd byte offset: the interleaved layout is identical to
+        # ``::2`` but every target element starts one byte later.
+        return inp[..., 1::2]
     if layout == "expanded":
         # Slicing one element keeps expand() valid whatever the first
         # dimension is; the result is a zero-stride view of shape
@@ -351,12 +355,20 @@ DEGENERATE_ROWS = [
 # Views whose stored codes must read exactly like a compact clone.  The
 # (4, 6, 8, 10) row's strided_last view has odd inner width (4, 6, 8, 5) with
 # an even numel, exercising the kunlunxin stride-2 words kernel with an
-# odd-width input.
+# odd-width input.  The (2, 19, 7) row's strided_last view has an odd base row
+# (7 bytes) whose stride is not 2 * inner, exercising the odd-width
+# word-extraction kernel, and strided_last_offset exercises an odd byte offset.
 LAYOUT_ROWS = [
     (layout, shape, qdtype)
-    for shape in ((6, 7, 8), (4, 6, 8, 10))
+    for shape in ((6, 7, 8), (4, 6, 8, 10), (2, 19, 7))
     for layout in (
-        ("transposed", "offset_slice", "strided_last", "expanded")
+        (
+            "transposed",
+            "offset_slice",
+            "strided_last",
+            "strided_last_offset",
+            "expanded",
+        )
         + (("channels_last",) if len(shape) == 4 else ())
     )
     for qdtype in QUANTIZED_DTYPES
@@ -572,6 +584,7 @@ def test_int_repr_reads_layout(layout, shape, qdtype):
         "transposed",
         "offset_slice",
         "strided_last",
+        "strided_last_offset",
         "expanded",
     ):
         # The device cannot clone a non-dense quantized view (the clone raises
