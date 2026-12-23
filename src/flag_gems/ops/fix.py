@@ -64,6 +64,8 @@ def _launch_fix_kernel(x: torch.Tensor, out: torch.Tensor, block_size: int = 102
     assert x.device == out.device, "Input and output must be on the same device"
 
     n_elements = x.numel()
+    if n_elements == 0:
+        return
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
 
     # The kernels index with a flat offset, so a sliced or transposed input
