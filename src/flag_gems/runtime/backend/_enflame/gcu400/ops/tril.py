@@ -109,14 +109,14 @@ def _tril_rows_kernel(
                 tl.store(out_ptr + idxs, x, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["total", "diag", "M", "N"])
 def _tril_flat_kernel(
     in_ptr,
     out_ptr,
     total,
     diag,
-    M: tl.constexpr,
-    N: tl.constexpr,
+    M,
+    N,
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -132,26 +132,29 @@ def _tril_flat_kernel(
     tl.store(out_ptr + offsets, x, mask=mask)
 
 
-@triton.jit(do_not_specialize=["diag", "batch", "M"])
+@triton.jit(do_not_specialize=["diag", "batch", "M", "N"])
 def _tril_exact_row_kernel(
     in_ptr,
     out_ptr,
     diag,
     batch,
     M,
-    N: tl.constexpr,
+    N,
     BLOCK_N: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
     pid_b_start = tl.program_id(1)
     grid_b = tl.num_programs(1)
 
-    offs_n = tl.arange(0, BLOCK_N)
-    keep = offs_n <= pid_m + diag
     for pid_b in range(pid_b_start, batch, grid_b):
-        idxs = pid_b * (M * N) + pid_m * N + offs_n
-        x = tl.load(in_ptr + idxs, mask=keep, other=0.0)
-        tl.store(out_ptr + idxs, x)
+        row_base = pid_b * (M * N) + pid_m * N
+        for col_start in range(0, N, BLOCK_N):
+            offs_n = col_start + tl.arange(0, BLOCK_N)
+            col_mask = offs_n < N
+            keep = col_mask & (offs_n <= pid_m + diag)
+            idxs = row_base + offs_n
+            x = tl.load(in_ptr + idxs, mask=keep, other=0.0)
+            tl.store(out_ptr + idxs, x, mask=col_mask)
 
 
 @triton.jit(do_not_specialize=["num_n_tiles", "batch", "M", "N"])
@@ -623,7 +626,7 @@ def _launch_exact_row(
             batch,
             M,
             N,
-            BLOCK_N=N,
+            BLOCK_N=1024,
             num_warps=num_warps,
             num_stages=num_stages,
         )

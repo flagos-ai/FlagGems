@@ -51,6 +51,7 @@ def _pow_reference(base, exponent, *, inplace=False):
     return torch.pow(ref_base, ref_exp)
 
 
+@pytest.mark.pow
 @pytest.mark.pow_tensor_tensor
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -75,6 +76,7 @@ def test_pow_tensor_tensor(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
+@pytest.mark.pow_
 @pytest.mark.pow_tensor_tensor_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
