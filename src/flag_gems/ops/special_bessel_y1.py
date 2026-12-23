@@ -48,6 +48,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
 logger = logging.getLogger(__name__)
@@ -347,6 +348,10 @@ def _launch(x, out, n):
         block = _BLOCK_BIG
     else:
         block = min(max(_BLOCK, triton.next_power_of_2(n)), _BLOCK_BIG)
+    if block > _BLOCK and runtime.device.vendor_name == "metax":
+        # The 16384-element tile with one warp needs >4 KB/thread of private
+        # local memory on MetaX C550; the 1024-element tile stays in budget.
+        block = _BLOCK
     nblocks = triton.cdiv(n, block)
     if nblocks <= _TARGET_ITERS:
         grid_n = nblocks
