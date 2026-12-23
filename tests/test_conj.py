@@ -51,4 +51,11 @@ def test__conj(shape, dtype):
     ref_out = torch._conj(ref_inp)
     res_out = flag_gems._conj(inp)
 
+    if flag_gems.vendor_name == "metax":
+        # aten::_conj is a zero-copy conjugate-bit view in eager PyTorch; the
+        # MetaX override reproduces that view instead of materializing a copy.
+        assert res_out.is_conj()
+        assert res_out.data_ptr() == inp.data_ptr()
+        assert res_out.shape == inp.shape and res_out.stride() == inp.stride()
+
     utils.gems_assert_close(res_out, ref_out, dtype)
