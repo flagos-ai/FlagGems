@@ -30,7 +30,6 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils.scalar_utils import comparison_scalar
 
 logger = logging.getLogger(__name__)
 
@@ -48,16 +47,19 @@ def _clamp_min_backward_kernel(
     min_value,
     bucket,
     BLOCK: tl.constexpr,
+    COMPARE_FP32: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_elements
     g = tl.load(grad_ptr + offs, mask=mask, other=0.0)
     x = tl.load(self_ptr + offs, mask=mask, other=0.0)
-    # PyTorch's clamp_min VJP keeps the gradient at the boundary (inclusive)
-    # and drops it for NaN, which fails the comparison. The bound is compared
-    # in the element dtype, as ATen does: comparing against the fp32 scalar
-    # would zero the gradient of an element that equals the rounded bound.
+    # Keep the inclusive predicate (NaN fails it). Most backends compare
+    # in the element dtype. Ascend and MUSA's native clamp_min VJP compare
+    # low-precision values to the unrounded scalar in FP32. Do not apply
+    # this exception to clamp_max on Ascend or to the two-bound clamp.
+    if COMPARE_FP32:
+        x = x.to(tl.float32)
     out = tl.where(x >= min_value.to(x.dtype), g, 0.0)
     tl.store(out_ptr + offs, out, mask=mask)
 
@@ -92,12 +94,17 @@ def clamp_min_backward(grad_output, self, min_value):
     n = out.numel()
     if n == 0:
         return out
-    if self.device.type == "npu" and x.dtype in (torch.float16, torch.bfloat16):
-        # As for clamp_max, preserve rounding before the scalar reaches
-        # Ascend's comparison lowering.
-        min_value = comparison_scalar(min_value, x.dtype)
     bucket = _bucket(n)
     grid = lambda meta: (triton.cdiv(n, meta["BLOCK"]),)
     with torch_device_fn.device(x.device):
-        _clamp_min_backward_kernel[grid](g, x, out, n, min_value, bucket)
+        _clamp_min_backward_kernel[grid](
+            g,
+            x,
+            out,
+            n,
+            min_value,
+            bucket,
+            COMPARE_FP32=self.device.type in ("musa", "npu")
+            and x.dtype in (torch.float16, torch.bfloat16),
+        )
     return out
