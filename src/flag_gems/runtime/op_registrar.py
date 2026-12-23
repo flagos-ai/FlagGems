@@ -131,8 +131,9 @@ class GeneralOpRegistrar:
         # it (an ``autograd.Function`` wrapper builds the node itself). When a
         # backend override replaces that implementation with a forward-only
         # one, the formula is gone and the call returns a tensor with no
-        # ``grad_fn`` -- gradients silently disappear. Drop the fallthrough and
-        # let ATen own the backward for the override.
+        # ``grad_fn`` -- gradients silently disappear. A plain backend Autograd
+        # key would also register the replacement in place of ATen's formula.
+        # Drop both while keeping any explicit per-key implementations.
         if (
             getattr(fn, "attaches_autograd", False)
             and not getattr(resolved, "attaches_autograd", False)
@@ -141,7 +142,8 @@ class GeneralOpRegistrar:
             extra = tuple(
                 spec
                 for spec in extra
-                if not self._is_generic_autograd_fallthrough(spec)
+                if spec != f"Autograd{self.reg_key}"
+                and not self._is_generic_autograd_fallthrough(spec)
             )
         return (key, resolved, extra)
 

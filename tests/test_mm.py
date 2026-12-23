@@ -471,6 +471,72 @@ def test_mm_ascend_review_specialized_launch_cap(monkeypatch, M, N, K):
     assert all(0 < grid[0] <= 65535 for grid in grids)
 
 
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+@pytest.mark.parametrize(
+    "fp8",
+    [
+        pytest.param(False, marks=pytest.mark.mm),
+        pytest.param(
+            True,
+            marks=[
+                pytest.mark.per_token_group_quant_fp8,
+                pytest.mark.w8a8_block_fp8_matmul,
+            ],
+        ),
+    ],
+)
+def test_evas_small_batch_mm_graph_replay(fp8):
+    if not hasattr(torch.lpu, "LPUGraph") or not torch.lpu.is_double_die_enabled():
+        pytest.skip("requires dual-die LPUGraph capture")
+    if fp8 and not hasattr(torch, "float8_e4m3fn"):
+        pytest.skip("requires float8_e4m3fn")
+
+    # A single M tile exercises the capture-specific placement of row shards.
+    device = flag_gems.device
+    x = torch.ops.lpu.empty_with_format(
+        (8, 512), dtype=torch.bfloat16, device=device, split_dim=0
+    )
+    first = torch.randn(x.shape, dtype=x.dtype)
+    second = torch.randn(x.shape, dtype=x.dtype)
+    weight = torch.randn(512, 512, dtype=torch.bfloat16)
+    if fp8:
+        weight = weight.to(torch.float8_e4m3fn)
+        scales = torch.ones(4, 4, device=device, dtype=torch.float32)
+    ref_input = second.float()
+    if fp8:
+        groups = ref_input.reshape(8, 4, 128)
+        scale = groups.abs().amax(dim=-1, keepdim=True).clamp_min(1e-10) * (
+            1.0 / torch.finfo(weight.dtype).max
+        )
+        quantized = (groups / scale).to(weight.dtype)
+        ref_input = (quantized.float() * scale).reshape_as(second)
+    reference = torch.mm(ref_input, weight.float().t()).to(x.dtype)
+    weight = weight.to(device)
+
+    def run():
+        if not fp8:
+            return flag_gems.mm(x, weight.t())
+        q, qs = flag_gems.per_token_group_quant_fp8(x, 128, dtype=weight.dtype)
+        assert q.split_dim() == (-1 if torch.lpu.is_current_stream_capturing() else 0)
+        return flag_gems.w8a8_block_fp8_matmul(
+            q, weight, qs, scales, [128, 128], output_dtype=x.dtype
+        )
+
+    x.copy_(second)
+    expected = run().cpu()
+    x.copy_(first)
+    torch.lpu.synchronize()
+    graph = torch.lpu.LPUGraph()
+    with torch.lpu.graph(graph):
+        actual = run()
+    x.copy_(second)
+    graph.replay()
+    torch.lpu.synchronize()
+    assert actual.split_dim() == 0
+    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_close(actual, reference, x.dtype, reduce_dim=x.shape[1])
+
+
 @pytest.mark.mm_out
 @pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend mm")
 @pytest.mark.parametrize("invalid", ["dtype", "device"])
