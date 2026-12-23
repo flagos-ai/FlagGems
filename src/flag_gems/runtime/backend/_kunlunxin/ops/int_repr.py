@@ -189,7 +189,7 @@ def int_repr(self, out=None):
         and not dense
         and not in_view.is_contiguous()
         and _is_stride2(shape, stride)
-        and (out is None or (isinstance(out, torch.Tensor) and out.is_contiguous()))
+        and (out is None or isinstance(out, torch.Tensor))
     ):
         inner = shape[-1]
         row_bytes = stride[-2] if len(shape) >= 2 else 0
@@ -200,10 +200,11 @@ def int_repr(self, out=None):
         # over-read stays in bounds.
         last_byte = (numel - 1) // inner * row_bytes + (numel - 1) % inner * 2
         if self.storage_offset() + last_byte < storage.size():
+            strided_out = False
             if out is None:
                 out = torch.empty(shape, dtype=out_dtype, device=self.device)
             else:
-                if not isinstance(out, torch.Tensor) or out.dtype != out_dtype:
+                if out.dtype != out_dtype:
                     raise RuntimeError(
                         "int_repr(): expected out tensor to have dtype "
                         f"{out_dtype}, but got "
@@ -211,6 +212,7 @@ def int_repr(self, out=None):
                     )
                 if out.shape != shape:
                     out.resize_(shape)
+                strided_out = not out.is_contiguous()
             if numel:
                 nwords = (last_byte + byte_off) // 4 + 1
                 nwords = min(nwords, storage.size() // 4 - self.storage_offset() // 4)
@@ -221,29 +223,34 @@ def int_repr(self, out=None):
                     (nwords,),
                     (1,),
                 )
+                dst = (
+                    torch.empty(shape, dtype=out_dtype, device=self.device)
+                    if strided_out
+                    else out
+                )
                 if (
                     _is_stride2_interleaved(shape, stride, numel)
                     and byte_off == 0
-                    and (out.storage_offset() * out.element_size()) % 2 == 0
+                    and (dst.storage_offset() * dst.element_size()) % 2 == 0
                 ):
                     # Aligned even-width case: pack two bytes per int16.
                     nw = numel // 2
-                    out16 = torch.empty(0, dtype=torch.int16, device=self.device)
-                    out16.set_(
-                        out.untyped_storage(),
-                        (out.storage_offset() * out.element_size()) // 2,
+                    dst16 = torch.empty(0, dtype=torch.int16, device=self.device)
+                    dst16.set_(
+                        dst.untyped_storage(),
+                        (dst.storage_offset() * dst.element_size()) // 2,
                         (nw,),
                         (1,),
                     )
                     _int_repr_stride2_words_kernel[(triton.cdiv(nw, _FLAT_BLOCK),)](
-                        w32, out16, nw, BLOCK=_FLAT_BLOCK, num_warps=_FLAT_WARPS
+                        w32, dst16, nw, BLOCK=_FLAT_BLOCK, num_warps=_FLAT_WARPS
                     )
                 else:
                     # Odd-width / odd-offset case: decode each byte address.
-                    out8 = torch.empty(0, dtype=torch.uint8, device=self.device)
-                    out8.set_(
-                        out.untyped_storage(),
-                        out.storage_offset() * out.element_size(),
+                    dst8 = torch.empty(0, dtype=torch.uint8, device=self.device)
+                    dst8.set_(
+                        dst.untyped_storage(),
+                        dst.storage_offset() * dst.element_size(),
                         (numel,),
                         (1,),
                     )
@@ -251,13 +258,22 @@ def int_repr(self, out=None):
                         (triton.cdiv(numel, _FLAT_BLOCK),)
                     ](
                         w32,
-                        out8,
+                        dst8,
                         numel,
                         row_bytes,
                         inner,
                         byte_off,
                         BLOCK=_FLAT_BLOCK,
                         num_warps=_FLAT_WARPS,
+                    )
+                if strided_out:
+                    # Copy the extracted codes into the strided out buffer; the
+                    # read is contiguous (the temp) so no 1-byte gather runs.
+                    sizes = _padded(_MAX_RANK, shape, 1)
+                    istrides = _padded(_MAX_RANK, dst.stride(), 0)
+                    ostrides = _padded(_MAX_RANK, out.stride(), 0)
+                    _int_repr_strided_kernel[(triton.cdiv(numel, _BLOCK),)](
+                        dst, out, numel, *sizes, *istrides, *ostrides, BLOCK=_BLOCK
                     )
             return out
 
