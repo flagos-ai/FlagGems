@@ -161,11 +161,13 @@ class ConvertWeightBenchmark(base.Benchmark):
                 metrics.append(metric)
                 gc.collect()
 
-            if Config.skip_native:
-                # When the marker skips the native leg, the record must carry
-                # that reason. The framework helper emits the dict payload and
-                # attaches the reason; the manual payload below leaves it unset
-                # and the report parser then dies on a null speedup.
+            if flag_gems.vendor_name in ("enflame", "metax"):
+                # On enflame the native leg is skipped by the skip_native
+                # marker, so the record must carry that reason. The framework
+                # helper emits the dict payload and attaches the reason; the
+                # manual payload below leaves it unset and the report parser
+                # then dies on a null speedup. MetaX skips its native leg the
+                # same way.
                 self._emit_result(dtype, metrics)
             else:
                 result = BenchmarkResult(
@@ -183,9 +185,10 @@ class ConvertWeightBenchmark(base.Benchmark):
 @pytest.mark.skip_native(
     vendors=["enflame", "metax"],
     reason=(
-        "no device kernel for aten::_convert_weight_to_int4pack (torch_gcu "
-        "PrivateUse1 / MACA build) and the CPU fallback cannot serve the "
-        "benchmark, so there is no native baseline"
+        "torch_gcu has no PrivateUse1 kernel for aten::_convert_weight_to_int4pack; its CPU fallback "
+        "cannot serve the benchmark, so there is no native baseline. "
+        "The MACA build has no device kernel for aten::_convert_weight_to_int4pack either, so MetaX "
+        "has no native baseline"
     ),
 )
 @pytest.mark.convert_weight_to_int4pack
