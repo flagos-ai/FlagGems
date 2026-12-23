@@ -381,6 +381,9 @@ def v_norm_kernel(
         if NEG2:
             # ord == -2: pow(x, -2) collapses large fp32 sums to 0 on this
             # backend; use the reciprocal-square form and gate the masked tail.
+            # The host sets NEG2 with `ord == -2`, which is also true for
+            # ord == -2.0 (Python numeric equality), so both forms share this
+            # mathematically identical path: (sum x^-2)^(-1/2) == 1/sqrt(sum).
             _sum += tl.where(mask, 1.0 / (a * a), 0.0)
         else:
             # Masked columns load as 0.0; for a negative order pow(0, ord) is
@@ -701,7 +704,9 @@ def _l2_flat_final_kernel(Partial, Out, N, VEC: tl.constexpr):
         total += tl.sum(tl.load(Partial + off + tl.arange(0, VEC)).to(tl.float64))
     for off in tl.range(0, N - full):
         total += tl.load(Partial + full + off).to(tl.float64)
-    tl.store(Out, tl.sqrt(total))
+    # The fp64 sqrt intrinsic is not linked on this backend (ld.lld:
+    # undefined symbol sqrt); the fp32 sqrt adds < 1 ulp of fp32 error.
+    tl.store(Out, tl.sqrt(total.to(tl.float32)))
 
 
 @libentry()
@@ -738,7 +743,7 @@ def _l2_flat_merge_tail_final_kernel(
         ft += tl.sum(tl.load(Partial + off + tl.arange(0, VEC)).to(tl.float64))
     for off in tl.range(0, MID_PREV - fullp):
         ft += tl.load(Partial + fullp + off).to(tl.float64)
-    tl.store(Out, tl.sqrt(ft))
+    tl.store(Out, tl.sqrt(ft.to(tl.float32)))
 
 
 def _l2_flat(x, out):
@@ -746,7 +751,7 @@ def _l2_flat(x, out):
     n = x.numel()
     x1 = x if x.dim() == 1 else x.view(-1)
     if n <= _L2_SMALL_LIMIT:
-        _l2_flat_small_kernel[(1,)](x1, out, n, VEC=_l2_pick(n, floor=64))
+        _l2_flat_small_kernel[(1,)](x1, out, n, VEC=_l2_pick(n))
         return
 
     # Stage 1: wide (32768-wide) blocks; the residue is split into 8192-lane
@@ -822,8 +827,8 @@ def _l2_flat(x, out):
 
 # ---------------------------------------------------------------------------
 # Trailing-dim L2 fast path (ord == 2, the reduced dims are the LAST dims of a
-# contiguous input -- the entry aten norm with dim / the linalg vector_norm
-# with dim reaches, i.e. the official
+# contiguous input -- the entry `torch.norm(x, 2, dim, keepdim)` /
+# `torch.linalg.vector_norm(x, 2, dim)` reaches, i.e. the official
 # norm_scalaropt_dim benchmark).
 #
 # The generic partial-dim path below runs l2_norm_kernel with the unbounded
@@ -1012,11 +1017,16 @@ _TLE_NORM_DTYPE = {
     torch.float32: tl.float32,
 }
 
-# The single-row `tle.gpu` descriptor copy in `_tle_norm_row_kernel` raises a
-# device kernel exception on this XPU (status 719/299/721, "A kernel exception
-# has occurred") for flat `vector_norm(x, 2)` -- reproduced on (1, 2) fp16,
-# (1024,) and (65536,).  Keep the exact mask-free `_l2_flat` path instead.
-_TLE_FLAT_OK = False
+# Flat `vector_norm(x, 2)` TLE path: re-enabled after #11501/#11769 with the
+# crash fixed at its root (`_tle_norm_row_kernel` no longer prefetches a
+# single-row descriptor copy starting at offset N, the past-the-end copy that
+# faulted on #11501's (1024,) / (65536,) single-row shapes and reproduces here
+# for n=32768/65536/131072 fp32). The 16-byte TMA stride alignment
+# checks for every descriptor remain (an unaligned (1, n) fp16 descriptor such
+# as (1, 2) is the other #11501 repro), n < 64 bails out to the plain chunked
+# kernel, and `_tle_flat_safe` still disables the path for the process if the
+# TLE kernel fails to compile ("make_range is not legalised", #11769).
+_TLE_FLAT_OK = True
 
 # Flat all-dims L2 sizes handled by the single-launch [1, n] TLE path (one
 # program, YBLOCK <= 32768 lanes): below this the whole tensor streams through
@@ -1130,12 +1140,35 @@ if _TLE_GPU_OK:
                 v = v * v
             acc += tl.sum(v, 1)
         else:
-            for coff in tl.range(0, N, YBLOCK, num_stages=NS):
-                tle.gpu.copy(a_desc, a_lmem, [XBLOCK, YBLOCK], [row_off, coff])
+            if XBLOCK == 1:
+                # Peel the last full tile out of the pipelined loop for the
+                # single-row calls: with `tl.range(..., num_stages=NS)` over
+                # the full `N` the software pipeline prefetches one tile past
+                # the last iteration, building a descriptor copy that starts at
+                # offset N (exactly the tensor end), which faults on XPU
+                # (e.g. flat n=32768/65536/131072 fp32, #11501). Iterating to
+                # `N - YBLOCK` keeps every prefetch/copy offset < N; the peeled
+                # tile is copied once at the end (no clamping needed). The
+                # multi-row phase-1 tiles keep the plain pipelined loop.
+                n_last = N - YBLOCK
+                for coff in tl.range(0, n_last, YBLOCK, num_stages=NS):
+                    tle.gpu.copy(a_desc, a_lmem, [XBLOCK, YBLOCK], [row_off, coff])
+                    v = tl.load(a_ptrs).to(tl.float32)
+                    if SQUARE:
+                        v = v * v
+                    acc += tl.sum(v, 1)
+                tle.gpu.copy(a_desc, a_lmem, [XBLOCK, YBLOCK], [row_off, n_last])
                 v = tl.load(a_ptrs).to(tl.float32)
                 if SQUARE:
                     v = v * v
                 acc += tl.sum(v, 1)
+            else:
+                for coff in tl.range(0, N, YBLOCK, num_stages=NS):
+                    tle.gpu.copy(a_desc, a_lmem, [XBLOCK, YBLOCK], [row_off, coff])
+                    v = tl.load(a_ptrs).to(tl.float32)
+                    if SQUARE:
+                        v = v * v
+                    acc += tl.sum(v, 1)
         if SQ_ONLY:
             nrm = acc
         else:
@@ -1206,8 +1239,8 @@ def _tle_flat(x, out, dtype):
     Small tensors (n <= _TLE_FLAT_SINGLE_MAX) are one program ([1, n] view,
     XBLOCK=1: square, reduce, sqrt, store) -- a single launch.  Larger tensors
     use the row-reduce then one scalarising pass:
-      n = R * 4096 + r
-    1. (R, 4096) per-row sum of squares  -> f32 sq[R]       (full pipelined tiles)
+      n = R * ncols + r   (ncols = min(4096, max(512, n // 4096 pow2 floor)))
+    1. (R, ncols) per-row sum of squares -> f32 sq[R]       (full pipelined tiles)
     2. (1, r)    sum of squares (r tail) -> f32 sq[R]       (single row, zero-fill)
     3. (1, R(+1)) sum of squares, sqrt   -> out             (XBLOCK=1: the
        accumulation must be exact over EVERY row of phase-1, so the row axis
@@ -1225,8 +1258,12 @@ def _tle_flat(x, out, dtype):
         return False
     n = x.numel()
     if n < 64:
-        # Very small flatten sizes do not need the descriptor path; the exact
+        # Very small flat sizes do not need the descriptor path; the exact
         # chunked kernel with a >= 64-lane vector handles them.
+        return False
+    # A (1, n) TMA descriptor requires the outer stride to be 16-byte aligned.
+    elem_bytes = x.element_size()
+    if n <= _TLE_FLAT_SINGLE_MAX and (n * elem_bytes) % 16 != 0:
         return False
     if n <= _TLE_FLAT_SINGLE_MAX:
         # Single-launch small flat L2: ONE program streams [1, YBLOCK] tiles
@@ -1262,21 +1299,17 @@ def _tle_flat(x, out, dtype):
     # phase-1 row width: pick so R = n // ncols lands in ~[1024, 8192] rows
     # (measured: R < 1024 falls into the slow narrow-xb regime, and 2-4
     # iterations per tile already saturate the pipelined copy at ncols=512).
-    # At >=4M elements a wider row (8192) keeps xb=256 but halves the program
-    # count to ~8, which measured ~10% faster than ncols=4096 on 16M-element
-    # flat reductions ([4096,4096] / [64,512,512]); smaller tensors keep the
-    # narrower row (with ncols=8192 they would collapse to one program).
-    if n >= 4 * 1024 * 1024 and n % 8192 == 0:
-        ncols = 8192
-    else:
-        ncols = min(4096, max(512, 1 << (int(n // 4096).bit_length() - 1)))
+    ncols = min(4096, max(512, 1 << (int(n // 4096).bit_length() - 1)))
     R = n // ncols
     r = n - R * ncols
     plan = _tle_norm_plan(R, ncols, dtype)
     if plan is None:
         return False
-    xb, yb, ns = plan
+    # The tail-row and phase-2 descriptors need 16-byte-aligned outer strides.
     m2 = R + (1 if r else 0)
+    if (r and (r * elem_bytes) % 16 != 0) or (m2 * 4) % 16 != 0:
+        return False
+    xb, yb, ns = plan
     # Cached f32 scratch (see the cache block comment above); `empty` is NOT
     # usable here -- it is intercepted by the gems empty op and JIT-recompiles
     # per call on this XPU (~100ms/call class, see layernorm.py).
@@ -1309,12 +1342,84 @@ def _tle_flat(x, out, dtype):
         isCloseCoreTiling=False,
     )
     if r:
-        _l2_flat_tail_kernel[(1,)](
-            x1[R * ncols :], sq[R:], r, SQUARED=True, VEC=_l2_pick(r, floor=64)
+        yb_t = 1 << (
+            int(r).bit_length() - 1
+        )  # pow2 floor, <= r: zero-fill covers the rest
+        x_t = x1[R * ncols :].view(1, r)
+        sq_t = sq[R:]
+        _tle_norm_row_kernel[(1,)](
+            _tle_desc_cache.get(
+                (x_t.data_ptr(), (1, r), (r, 1), dtype, (1, yb_t)),
+                lambda: TensorDescriptor.from_tensor(x_t, block_shape=[1, yb_t]),
+            ),
+            _tle_desc_cache.get(
+                (sq_t.data_ptr(), (1,), (1,), torch.float32, (1,)),
+                lambda: TensorDescriptor.from_tensor(sq_t, block_shape=[1]),
+            ),
+            r,
+            1,
+            yb_t,
+            2,
+            _TLE_NORM_DTYPE[dtype],
+            r % yb_t != 0,
+            True,
+            isCloseCoreTiling=False,
         )
-    # phase 2: scalarise the f32 row squares with the plain reduce kernel.
-    _l2_flat_final_kernel[(1,)](sq, out, m2, VEC=_l2_pick(m2, floor=64))
+    # phase 2: scalarise f32 sq straight into `out` (XBLOCK=1 so no row
+    # overrun: every row counts). C_DTYPE = the output element type, so the
+    # kernel writes the final dtype directly -- no `to`/`copy_` after the
+    # launch, whose aten calls are intercepted by use_gems and recompile per
+    # call (~40-80us each, measured on this XPU).
+    yb2 = (128 * 1024) // 4  # f32: one row per 128KB stage
+    if yb2 > m2:
+        yb2 = m2
+    yb2 = 1 << (int(yb2).bit_length() - 1)
+    if yb2 < 64:
+        yb2 = 64
+    if yb2 > 32768:
+        yb2 = 32768
+    sq_2 = sq.view(1, m2)
+    out_v = out.view(-1)
+    _tle_norm_row_kernel[(1,)](
+        _tle_desc_cache.get(
+            (sq_2.data_ptr(), (1, m2), (m2, 1), torch.float32, (1, yb2)),
+            lambda: TensorDescriptor.from_tensor(sq_2, block_shape=[1, yb2]),
+        ),
+        _tle_desc_cache.get(
+            (out_v.data_ptr(), (1,), (1,), dtype, (1,)),
+            lambda: TensorDescriptor.from_tensor(out_v, block_shape=[1]),
+        ),
+        m2,
+        1,
+        yb2,
+        2,
+        tl.float32,
+        m2 % yb2 != 0,
+        False,
+        False,
+        C_DTYPE=_TLE_NORM_DTYPE[dtype],
+        isCloseCoreTiling=False,
+    )
     return True
+
+
+_TLE_RUNTIME_OK = [True]
+
+
+def _tle_flat_safe(x, out, dtype):
+    """_tle_flat with a one-shot fallback to the legacy flat kernels.
+
+    The tile-language kernel can fail to *compile* on a driver/toolchain where
+    the TLE extension still imports (make_range is not legalised), so a
+    runtime compile error disables the fast path for the rest of the process.
+    """
+    if not _TLE_RUNTIME_OK[0]:
+        return False
+    try:
+        return _tle_flat(x, out, dtype)
+    except RuntimeError:
+        _TLE_RUNTIME_OK[0] = False
+        return False
 
 
 @functools.lru_cache(maxsize=1024)
@@ -1453,7 +1558,7 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
                 out = torch.empty_strided(
                     shape, [1] * len(shape), dtype=dtype, device=x.device
                 )
-                if not _tle_flat(x, out, dtype):
+                if not _tle_flat_safe(x, out, dtype):
                     _l2_flat(x, out)
                 if not keepdim:
                     out = out.squeeze(dim=dim)
@@ -1646,6 +1751,9 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
                         buffer_size_limit=2048,
                     )
             else:
+                # NEG2 is a compile-time flag: `ord == -2` is true for both
+                # the integer -2 and the float -2.0, so both use the exact
+                # reciprocal-square path above.
                 v_norm_kernel[grid](
                     x, out, M, N, ord, NEG2=(ord == -2), isCloseUnrollControl=True
                 )

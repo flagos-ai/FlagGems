@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
+
 logger = logging.getLogger(__name__)
 
 
@@ -51,10 +53,12 @@ def copy_kernel(SRC_ptr, DST_ptr, numel, BLOCK: tl.constexpr):
 
 def _num_vectorcore():
     try:
-        import torch_npu  # noqa: F401
+
         from triton.runtime import driver
 
-        props = driver.active.utils.get_device_properties(torch.npu.current_device())
+        props = driver.active.utils.get_device_properties(
+            torch_device_fn.current_device()
+        )
         return int(props.get("num_vectorcore", 0)) or None
     except Exception:
         return None
