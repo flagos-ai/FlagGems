@@ -489,8 +489,7 @@ def test_put_index_out_of_range(numel, bad_offset, negative, accumulate):
             with pytest.raises(IndexError, match="out of range"):
                 op(inp, index, source, accumulate=accumulate)
         return
-    code = textwrap.dedent(
-        f"""
+    code = textwrap.dedent(f"""
         import torch
         import flag_gems
 
@@ -505,8 +504,7 @@ def test_put_index_out_of_range(numel, bad_offset, negative, accumulate):
         out = flag_gems.put(inp, index, source, accumulate=accumulate)
         flag_gems.runtime.torch_device_fn.synchronize()
         print("NO_ERROR")
-        """
-    )
+        """)
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
     # The GCU driver dumps a ~500 MB device coredump when the SIP assert this test
     # deliberately trips fires; disable it so the crash subprocess doesn't litter
