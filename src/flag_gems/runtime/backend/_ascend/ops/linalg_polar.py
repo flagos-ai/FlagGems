@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import logging
-import math
 
 import torch
 import triton
@@ -30,6 +29,8 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
+
+_ASCEND_MAX_GRID = 65535
 
 
 @libentry()
@@ -91,34 +92,45 @@ def _polar(A):
     if A.numel() == 0:
         return U, H, S, V
 
+    A_flat = A.contiguous().reshape(-1, m, n)
+    total_batch = A_flat.shape[0]
     up = torch.empty_like(U)
-    grid = (math.prod(A.shape[:-2]),)
+    up_flat = up.reshape(total_batch, m, n)
+    U_flat = U.reshape(total_batch, m, n)
+    H_flat = H.reshape(total_batch, n, n)
+    S_flat = S.reshape(total_batch, n)
+    V_flat = V.reshape(total_batch, n, n)
     # The postprocess kernel loads both factors with a shared row index.
     block = max(16, triton.next_power_of_2(m))
+    r_block = triton.next_power_of_2(m + n)
+    c_block = max(2, triton.next_power_of_2(n))
     with torch_device_fn.device(A.device):
-        # Pad single columns as well: Ascend needs a non-unit reduction axis.
-        _polar_jacobi_kernel[grid](
-            A.contiguous(),
-            up,
-            S,
-            V,
-            m,
-            n,
-            10,
-            R=triton.next_power_of_2(m + n),
-            C=max(2, triton.next_power_of_2(n)),
-        )
-        _polar_postprocess_kernel[grid](
-            up,
-            S,
-            V,
-            U,
-            H,
-            m,
-            n,
-            BLOCK_M=block,
-            BLOCK_N=block,
-        )
+        for start in range(0, total_batch, _ASCEND_MAX_GRID):
+            end = min(start + _ASCEND_MAX_GRID, total_batch)
+            grid = (end - start,)
+            # Pad single columns as well: Ascend needs a non-unit reduction axis.
+            _polar_jacobi_kernel[grid](
+                A_flat[start:end],
+                up_flat[start:end],
+                S_flat[start:end],
+                V_flat[start:end],
+                m,
+                n,
+                10,
+                R=r_block,
+                C=c_block,
+            )
+            _polar_postprocess_kernel[grid](
+                up_flat[start:end],
+                S_flat[start:end],
+                V_flat[start:end],
+                U_flat[start:end],
+                H_flat[start:end],
+                m,
+                n,
+                BLOCK_M=block,
+                BLOCK_N=block,
+            )
     return U, H, S, V
 
 

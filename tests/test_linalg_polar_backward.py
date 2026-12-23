@@ -198,3 +198,26 @@ def test_linalg_polar_backward_single_column(rows):
     utils.gems_assert_close(h, ref_h, torch.float32)
     utils.gems_assert_close(u, ref_u, torch.float32)
     utils.gems_assert_close(grad, ref_u, torch.float32)
+
+
+@pytest.mark.linalg_polar_backward
+def test_linalg_polar_large_batch_grid_boundary():
+    """Batches >65,535 must chunk both forward and backward across the boundary."""
+    n_batch = 65536
+    x = torch.full((n_batch, 1, 1), 2.0, dtype=torch.float32, device=flag_gems.device)
+    x[-2] = -3.0
+    x[-1] = 5.0
+    inp = x.clone().requires_grad_(True)
+
+    u, h = flag_gems.linalg_polar(inp)
+    grad_h = torch.zeros_like(h)
+    grad_h[-2] = 1.5
+    grad_h[-1] = 2.5
+    (grad,) = torch.autograd.grad(h, inp, grad_h)
+
+    expected_u = torch.tensor([[[-1.0]], [[1.0]]], dtype=torch.float32)
+    expected_h = torch.tensor([[[3.0]], [[5.0]]], dtype=torch.float32)
+    expected_grad = torch.tensor([[[-1.5]], [[2.5]]], dtype=torch.float32)
+    utils.gems_assert_close(u[-2:], expected_u, torch.float32)
+    utils.gems_assert_close(h[-2:], expected_h, torch.float32)
+    utils.gems_assert_close(grad[-2:], expected_grad, torch.float32)
