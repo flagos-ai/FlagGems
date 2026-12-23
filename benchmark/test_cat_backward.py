@@ -46,7 +46,7 @@ class BackwardBenchmark(base.Benchmark):
 
         for shape in self.shapes:
             _ = self.forward_name
-            yield (rand(shape), rand((shape[0] + 1, shape[1])))
+            yield (rand(shape), rand((shape[0] + 1, *shape[1:])))
 
 
 @pytest.mark.cat
@@ -64,7 +64,7 @@ class MixedDtypeBackwardBenchmark(BackwardBenchmark):
         if self.shapes:
             y_dtype = torch.float16 if dtype == torch.float32 else torch.float32
             x_shape = tuple(self.shapes[0])
-            y_shape = (x_shape[0] + 1, x_shape[1])
+            y_shape = (x_shape[0] + 1, *x_shape[1:])
             yield self._case_from_plan(
                 dtype,
                 0,
