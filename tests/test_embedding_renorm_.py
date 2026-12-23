@@ -69,3 +69,33 @@ def test_embedding_renorm_(shape, dtype, norm_type, max_norm):
     # mutated input tensor against the reference.
     utils.gems_assert_close(res_out, ref_out, dtype)
     utils.gems_assert_close(inp, ref_inp, dtype)
+
+
+@pytest.mark.embedding_renorm_
+def test_embedding_renorm_kunlunxin_requires_grad():
+    if flag_gems.vendor_name != "kunlunxin":
+        pytest.skip("KLX vendor override autograd bridge regression test")
+    torch.manual_seed(0)
+    num_embeddings, embedding_dim = 128, 256
+    weight = torch.randn(
+        num_embeddings, embedding_dim, dtype=torch.float32, device=flag_gems.device
+    )
+    weight = (weight * 1.5).requires_grad_(True)
+    indices = torch.randint(
+        0,
+        num_embeddings,
+        (num_embeddings // 2,),
+        dtype=torch.long,
+        device=flag_gems.device,
+    )
+
+    out = flag_gems.embedding_renorm_(weight, indices, 1.0, 2.0)
+    assert out.grad_fn is not None
+    assert "EmbeddingRenormFunction" in type(out.grad_fn).__name__
+
+    grad_output = torch.randn(
+        num_embeddings, embedding_dim, dtype=torch.float32, device=flag_gems.device
+    )
+    (grad_weight,) = torch.autograd.grad(out, weight, grad_output)
+    assert grad_weight.shape == weight.shape
+    assert torch.isfinite(grad_weight).all()

@@ -114,6 +114,17 @@ def embedding_renorm_(weight, indices, max_norm, norm_type):
     logger.debug("GEMS_KUNLUNXIN EMBEDDING_RENORM_")
     assert weight.dim() == 2, "embedding_renorm_ expects a 2D weight matrix"
 
+    # Mirror the generic wrapper's autograd bridge: the dense tiled path and
+    # the empty early-return mutate the weight without a grad_fn, so delegate
+    # differentiable calls to the generic path (which routes through
+    # EmbeddingRenormFunction) before taking either shortcut.
+    if (
+        isinstance(weight, torch.Tensor)
+        and weight.requires_grad
+        and torch.is_grad_enabled()
+    ):
+        return _generic_embedding_renorm_(weight, indices, max_norm, norm_type)
+
     num_embeddings, N = weight.shape
     flat_indices = indices.flatten()
     num_idx = flat_indices.numel()
