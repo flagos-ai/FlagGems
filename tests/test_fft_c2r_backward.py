@@ -117,6 +117,14 @@ def test_fft_c2r_backward(case):
 
 
 @pytest.mark.fft_c2r_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "mthreads",
+    reason="torch_musa registers no autograd kernel for aten::fft_irfft "
+    "(autograd_not_implemented_fallback), so the end-to-end reference chain "
+    "irfft -> loss -> autograd.grad reports x as unused in the graph "
+    "(job 158364505523); the operator itself is covered by the direct-DFT "
+    "reference tests above",
+)
 @pytest.mark.parametrize("norm", [0, 1, 2])
 def test_fft_c2r_backward_matches_irfft_autograd(norm):
     """End-to-end check against the torch.fft.irfft autograd chain.

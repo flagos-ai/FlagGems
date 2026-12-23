@@ -365,8 +365,9 @@ def check_stream(op):
     "shape,strided,variant", list(accuracy_specs("polar_backward"))
 )
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason="Ascend vendor polar forward drops the autograd node (see ascend-daily-op-blacklist.txt)",
+    flag_gems.vendor_name in {"ascend", "kunlunxin", "mthreads", "metax"},
+    reason="vendor polar forward overrides (pointwise_dynamic) drop the autograd "
+    "node (see ascend-daily-op-blacklist.txt and backend overrides)",
 )
 def test_backward(dtype, shape, strided, variant):
     check_case("polar_backward", dtype, shape, strided, variant)
@@ -376,8 +377,9 @@ def test_backward(dtype, shape, strided, variant):
 @pytest.mark.polar_backward
 @pytest.mark.parametrize("dispatch,record", [(True, False), (False, True)])
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason="Ascend vendor polar forward drops the autograd node (see ascend-daily-op-blacklist.txt)",
+    flag_gems.vendor_name in {"ascend", "kunlunxin", "mthreads", "metax"},
+    reason="vendor polar forward overrides (pointwise_dynamic) drop the autograd "
+    "node (see ascend-daily-op-blacklist.txt and backend overrides)",
 )
 def test_dispatch_and_compute(dispatch, record):
     dtype = torch.float32
@@ -391,8 +393,9 @@ def test_dispatch_and_compute(dispatch, record):
 @pytest.mark.polar_backward
 @pytest.mark.parametrize("hooks", [False, True])
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason="Ascend vendor polar forward drops the autograd node (see ascend-daily-op-blacklist.txt)",
+    flag_gems.vendor_name in {"ascend", "kunlunxin", "mthreads", "metax"},
+    reason="vendor polar forward overrides (pointwise_dynamic) drop the autograd "
+    "node (see ascend-daily-op-blacklist.txt and backend overrides)",
 )
 def test_saved_hooks_and_fresh_data(hooks):
     check_saved_hooks_and_fresh_data("polar_backward", hooks)
