@@ -675,3 +675,58 @@ def test_scaled_dot_product_attention_ascend_d256_cached_gradients(dtype):
             atol=tolerance,
             rtol=tolerance,
         )
+
+
+@pytest.mark.scaled_dot_product_flash_attention
+@pytest.mark.skipif(
+    flag_gems.vendor_name in ("tsingmicro", "kunlunxin"),
+    reason="Generic FlashAttention or split-KV unavailable on this backend",
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "heads,kv_heads,seq_q,seq_k,causal,layout",
+    [
+        (4, 4, 129, 129, True, "fused_v"),
+        (25, 25, 1025, 1025, True, "fused_v"),
+        (8, 2, 1, 513, False, "fused_v"),
+        (4, 4, 17, 257, False, "fused_k"),
+        (4, 4, 65, 129, False, "broadcast_v"),
+    ],
+)
+def test_flash_mismatched_kv_strides(
+    dtype, heads, kv_heads, seq_q, seq_k, causal, layout, caplog
+):
+    # QK normalization materializes K but leaves V in the QKV buffer (#10646).
+    batch, dim = 2, 128
+    generator = torch.Generator().manual_seed(42)
+
+    def make(*shape):
+        return torch.randn(*shape, dtype=dtype, generator=generator).to(device)
+
+    q = make(batch, seq_q, heads, dim).transpose(1, 2)
+    projected = make(batch, seq_k, 3, kv_heads, dim)[:, :, 2].transpose(1, 2)
+    dense = make(batch, seq_k, kv_heads, dim).transpose(1, 2)
+    k, v = (projected, dense) if layout == "fused_k" else (dense, projected)
+    if layout == "broadcast_v":
+        v = v[:1].contiguous().expand_as(k)
+    assert k.stride() != v.stride()
+
+    scale = dim**-0.5
+    op = flag_gems._scaled_dot_product_flash_attention
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
+        out, lse = op(q, k, v, 0.0, causal, False, scale=scale)[:2]
+    assert (
+        f"{utils.gems_log_prefix(op)} _SCALED_DOT_PRODUCT_FLASH_ATTENTION"
+        in caplog.text
+    )
+    group = heads // kv_heads
+    ref, ref_lse = scaled_dot_product_flash_attention_ref(
+        q.cpu().float(),
+        k.cpu().repeat_interleave(group, dim=1),
+        v.cpu().repeat_interleave(group, dim=1),
+        scale,
+        causal,
+    )
+    tol = 0.02 if dtype == torch.bfloat16 else 0.005
+    torch.testing.assert_close(out.cpu().float(), ref, atol=tol, rtol=tol)
+    torch.testing.assert_close(lse.cpu(), ref_lse, atol=tol, rtol=tol)

@@ -1105,7 +1105,8 @@ def test_splitkv_combine_graph_replay(layout, dtype):
 )
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("layout", LAYOUTS)
-def test_splitkv_mha_output_layout(monkeypatch, layout, dtype):
+@pytest.mark.parametrize("fused_v", [False, True])
+def test_splitkv_mha_output_layout(monkeypatch, layout, dtype, fused_v):
     """`mha_fwd` selects split-KV on its own; only the device SM count is
     overridden so that the choice is deterministic. The real split and combine
     kernels still run.
@@ -1116,6 +1117,12 @@ def test_splitkv_mha_output_layout(monkeypatch, layout, dtype):
     k_cpu = torch.randn((batch, kv_seq, heads, dim), generator=generator).to(dtype)
     v_cpu = torch.randn((batch, kv_seq, heads, dim), generator=generator).to(dtype)
     q, k, v = [x.to(flag_gems.device) for x in (q_cpu, k_cpu, v_cpu)]
+    if fused_v:
+        fused = torch.empty(
+            (batch, kv_seq, 3, heads, dim), device=v.device, dtype=dtype
+        )
+        v = fused[:, :, 2].copy_(v)
+        assert k.stride(1) != v.stride(1)
     out, backing, occupied = make_output(batch, seq, heads, dim, dtype, layout)
 
     tasks = batch * heads * triton.cdiv(seq, flash_api.block_m_splitkv_heuristic(dim))
@@ -1312,3 +1319,27 @@ def test_ascend_dense_forward_backward(
             rtol=rtol,
             msg=lambda msg: f"{name}: {msg}",
         )
+
+
+@pytest.mark.underscore_flash_attention_forward
+@pytest.mark.scaled_dot_product_flash_attention
+@pytest.mark.parametrize("last_stride", [1, 2])
+def test_flash_attention_wrapper_input_layout(last_stride, caplog):
+    opts = {"device": device, "dtype": torch.float16}
+    q = torch.randn(2, 17, 4, 64, **opts)
+    k = torch.randn(2, 33, 4, 64, **opts)
+    v = torch.randn(2, 33, 3, 4, 64 * last_stride, **opts)[:, :, 2, :, ::last_stride]
+    inputs = tuple(x.transpose(1, 2) for x in (q, k, v))
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        *(x.cpu().float() for x in inputs)
+    )
+    for op, args in (
+        (flag_gems._flash_attention_forward, (q, k, v, None, None, 17, 33)),
+        (flag_gems._scaled_dot_product_flash_attention, inputs),
+    ):
+        with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
+            out = op(*args, 0.0, False, False)[0]
+        assert f"{utils.gems_log_prefix(op)} {op.__name__.upper()}" in caplog.text
+        if op is flag_gems._flash_attention_forward:
+            out = out.transpose(1, 2)
+        torch.testing.assert_close(out.cpu().float(), ref, atol=0.005, rtol=0.005)

@@ -395,7 +395,6 @@ def flash_fwd_kernel(
     bh = tl.program_id(1)
     hid = bh % h
     bid = bh // h
-    num_m_blocks = tl.cdiv(seqlen_q, BLOCK_M)
 
     # We draw a minimum covering frame on the attention map that this CTA is assigned to process.
     # The frame edges are rounded to multiples of BLOCK_M and BLOCK_N for rows and columns respectively.
@@ -409,10 +408,11 @@ def flash_fwd_kernel(
 
     col_max = seqlen_k
     if is_causal or is_local:
-        col_max += (m_block - num_m_blocks + 1) * BLOCK_M
+        # Padding the last query tile would shift the causal boundary left.
+        col_max += (m_block + 1) * BLOCK_M - seqlen_q
         if is_local:
             col_max += window_size_right
-        col_max = min(seqlen_k, col_max)
+        col_max = max(0, min(seqlen_k, col_max))
 
     if not IS_EVEN_MN:
         # round right
@@ -442,7 +442,6 @@ def flash_fwd_kernel(
     else:
         alibi_slope = 0.0
 
-    q_batch_stride = tl.multiple_of(q_batch_stride, d * h)
     q_ptr += bid * q_batch_stride + hid * q_head_stride
     row_start = m_block * BLOCK_M
     row_idx = row_start + tl.arange(0, BLOCK_M)
@@ -467,18 +466,17 @@ def flash_fwd_kernel(
     rowmax_ = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
     rowsum_ = tl.zeros([BLOCK_M], dtype=tl.float32)
 
-    k_batch_stride = tl.multiple_of(k_batch_stride, d * hk)
     h_hk_ratio = h // hk
     k_ptr += bid * k_batch_stride
     k_ptr += (hid // h_hk_ratio) * k_head_stride
-    v_ptr += bid * k_batch_stride
-    v_ptr += (hid // h_hk_ratio) * k_head_stride
+    v_ptr += bid * v_batch_stride
+    v_ptr += (hid // h_hk_ratio) * v_head_stride
 
     k_offset = (
         tl.arange(0, BLOCK_N)[None, :] * k_row_stride + tl.arange(0, BLOCK_K)[:, None]
     )
     v_offset = (
-        tl.arange(0, BLOCK_N)[:, None] * k_row_stride + tl.arange(0, BLOCK_K)[None, :]
+        tl.arange(0, BLOCK_N)[:, None] * v_row_stride + tl.arange(0, BLOCK_K)[None, :]
     )
 
     p_bk0 = k_ptr + k_offset
@@ -490,28 +488,31 @@ def flash_fwd_kernel(
         for col_shift in tl.range(0, masking_cols, step=BLOCK_N):
             col_start = col_max - col_shift - BLOCK_N
             col_start = tl.multiple_of(col_start, BLOCK_N)
-            off = col_start * k_row_stride
+            k_off = col_start * k_row_stride
+            v_off = col_start * v_row_stride
             if IS_EVEN_MN & d == BLOCK_K:
-                K = tl.load(p_bk0 + off, cache_modifier=".cg")
+                K = tl.load(p_bk0 + k_off, cache_modifier=".cg")
                 if PRE_LOAD_V:
-                    V = tl.load(p_bv0 + off, cache_modifier=".cg")
+                    V = tl.load(p_bv0 + v_off, cache_modifier=".cg")
             elif d == BLOCK_K:
                 col_idx = col_start + tl.arange(0, BLOCK_N)
                 kvmask = col_idx < seqlen_k
-                K = tl.load(p_bk0 + off, mask=kvmask[None, :], cache_modifier=".cg")
+                K = tl.load(p_bk0 + k_off, mask=kvmask[None, :], cache_modifier=".cg")
                 if PRE_LOAD_V:
-                    V = tl.load(p_bv0 + off, mask=kvmask[:, None], cache_modifier=".cg")
+                    V = tl.load(
+                        p_bv0 + v_off, mask=kvmask[:, None], cache_modifier=".cg"
+                    )
             else:
                 col_idx = col_start + tl.arange(0, BLOCK_N)
                 kvmask = col_idx < seqlen_k
                 K = tl.load(
-                    p_bk0 + off,
+                    p_bk0 + k_off,
                     mask=kvmask[None, :] & dmask[:, None],
                     cache_modifier=".cg",
                 )
                 if PRE_LOAD_V:
                     V = tl.load(
-                        p_bv0 + off,
+                        p_bv0 + v_off,
                         mask=kvmask[:, None] & dmask[None, :],
                         cache_modifier=".cg",
                     )
@@ -599,16 +600,17 @@ def flash_fwd_kernel(
                 )
 
             if not PRE_LOAD_V:
-                off = col_start * k_row_stride
                 if IS_EVEN_MN & d == BLOCK_K:
-                    V = tl.load(p_bv0 + off, cache_modifier=".cg")
+                    V = tl.load(p_bv0 + v_off, cache_modifier=".cg")
                 elif d == BLOCK_K:
                     kvmask = col_idx < seqlen_k
-                    V = tl.load(p_bv0 + off, mask=kvmask[:, None], cache_modifier=".cg")
+                    V = tl.load(
+                        p_bv0 + v_off, mask=kvmask[:, None], cache_modifier=".cg"
+                    )
                 else:
                     kvmask = col_idx < seqlen_k
                     V = tl.load(
-                        p_bv0 + off,
+                        p_bv0 + v_off,
                         mask=kvmask[:, None] & dmask[None, :],
                         cache_modifier=".cg",
                     )
@@ -618,15 +620,16 @@ def flash_fwd_kernel(
         col_min, col_max - masking_cols, step=BLOCK_N, num_stages=num_stages
     ):
         col_start = tl.multiple_of(col_start, BLOCK_N)
-        off = col_start * k_row_stride
+        k_off = col_start * k_row_stride
+        v_off = col_start * v_row_stride
         if d == BLOCK_K:
-            K = tl.load(p_bk0 + off, cache_modifier=".cg")
+            K = tl.load(p_bk0 + k_off, cache_modifier=".cg")
             if PRE_LOAD_V:
-                V = tl.load(p_bv0 + off, cache_modifier=".cg")
+                V = tl.load(p_bv0 + v_off, cache_modifier=".cg")
         else:
-            K = tl.load(p_bk0 + off, mask=dmask[:, None], cache_modifier=".cg")
+            K = tl.load(p_bk0 + k_off, mask=dmask[:, None], cache_modifier=".cg")
             if PRE_LOAD_V:
-                V = tl.load(p_bv0 + off, mask=dmask[None, :], cache_modifier=".cg")
+                V = tl.load(p_bv0 + v_off, mask=dmask[None, :], cache_modifier=".cg")
 
         S = tl.dot(Q, K)
         S = apply_softcap(S, softcap, is_softcap)
@@ -708,11 +711,10 @@ def flash_fwd_kernel(
             )
 
         if not PRE_LOAD_V:
-            off = col_start * k_row_stride
             if d == BLOCK_K:
-                V = tl.load(p_bv0 + off, cache_modifier=".cg")
+                V = tl.load(p_bv0 + v_off, cache_modifier=".cg")
             else:
-                V = tl.load(p_bv0 + off, mask=dmask[None, :], cache_modifier=".cg")
+                V = tl.load(p_bv0 + v_off, mask=dmask[None, :], cache_modifier=".cg")
         acc_ = tl.dot(P, V, acc_)
 
     # LSE
@@ -733,7 +735,6 @@ def flash_fwd_kernel(
     out = acc_.to(o_ptr.type.element_ty)  # noqa
 
     # Write back output
-    o_batch_stride = tl.multiple_of(o_batch_stride, d * h)
     o_ptr += bid * o_batch_stride
     o_ptr += hid * o_head_stride
     o_offset = row_idx[:, None] * o_row_stride + tl.arange(0, BLOCK_K)
@@ -912,8 +913,8 @@ def flash_fwd_splitkv_kernel(
     h_hk_ratio = h // hk
     k_ptr += bid * k_batch_stride
     k_ptr += (hid // h_hk_ratio) * k_head_stride
-    v_ptr += bid * k_batch_stride
-    v_ptr += (hid // h_hk_ratio) * k_head_stride
+    v_ptr += bid * v_batch_stride
+    v_ptr += (hid // h_hk_ratio) * v_head_stride
 
     k_offset = (
         tl.arange(0, BLOCK_N)[None, :] * k_row_stride + tl.arange(0, BLOCK_K)[:, None]
@@ -921,7 +922,7 @@ def flash_fwd_splitkv_kernel(
     p_k0 = k_ptr + k_offset
 
     v_offset = (
-        tl.arange(0, BLOCK_N)[:, None] * k_row_stride + tl.arange(0, BLOCK_K)[None, :]
+        tl.arange(0, BLOCK_N)[:, None] * v_row_stride + tl.arange(0, BLOCK_K)[None, :]
     )
     p_v0 = v_ptr + v_offset
 
@@ -934,19 +935,20 @@ def flash_fwd_splitkv_kernel(
         for n_block in tl.range(
             split_block_min, split_block_max, num_stages=num_stages
         ):
-            kv_off = n_block * BLOCK_N * k_row_stride
+            k_off = n_block * BLOCK_N * k_row_stride
+            v_off = n_block * BLOCK_N * v_row_stride
             if d == BLOCK_K:
-                K = tl.load(p_k0 + kv_off, cache_modifier=".cg")
+                K = tl.load(p_k0 + k_off, cache_modifier=".cg")
             else:
                 K = tl.load(
-                    p_k0 + kv_off, mask=dmask[:, None], cache_modifier=".cg", other=0.0
+                    p_k0 + k_off, mask=dmask[:, None], cache_modifier=".cg", other=0.0
                 )
             if PRE_LOAD_V:
                 if d == BLOCK_K:
-                    V = tl.load(p_v0 + kv_off, cache_modifier=".cg")
+                    V = tl.load(p_v0 + v_off, cache_modifier=".cg")
                 else:
                     V = tl.load(
-                        p_v0 + kv_off,
+                        p_v0 + v_off,
                         mask=dmask[None, :],
                         cache_modifier=".cg",
                         other=0.0,
@@ -976,10 +978,10 @@ def flash_fwd_splitkv_kernel(
 
             if not PRE_LOAD_V:
                 if d == BLOCK_K:
-                    V = tl.load(p_v0 + kv_off, cache_modifier=".cg")
+                    V = tl.load(p_v0 + v_off, cache_modifier=".cg")
                 else:
                     V = tl.load(
-                        p_v0 + kv_off,
+                        p_v0 + v_off,
                         mask=dmask[None, :],
                         cache_modifier=".cg",
                         other=0.0,
@@ -988,31 +990,32 @@ def flash_fwd_splitkv_kernel(
             acc_ = tl.dot(P, V, acc_)
     else:
         for n_block in tl.range(split_block_min, min(split_block_max, n_block_max)):
-            kv_off = n_block * BLOCK_N * k_row_stride
+            k_off = n_block * BLOCK_N * k_row_stride
+            v_off = n_block * BLOCK_N * v_row_stride
             col_idx = n_block * BLOCK_N + tl.arange(0, BLOCK_N)
             row_idx = m_block * BLOCK_M + tl.arange(0, BLOCK_M)
             if IS_EVEN_MN & d == BLOCK_K:
-                K = tl.load(p_k0 + kv_off, cache_modifier=".cg")
+                K = tl.load(p_k0 + k_off, cache_modifier=".cg")
                 if PRE_LOAD_V:
-                    V = tl.load(p_v0 + kv_off, cache_modifier=".cg")
+                    V = tl.load(p_v0 + v_off, cache_modifier=".cg")
             elif d == BLOCK_K:
                 kvmask = col_idx < seqlen_k
-                K = tl.load(p_k0 + kv_off, mask=kvmask[None, :], cache_modifier=".cg")
+                K = tl.load(p_k0 + k_off, mask=kvmask[None, :], cache_modifier=".cg")
                 if PRE_LOAD_V:
                     V = tl.load(
-                        p_v0 + kv_off, mask=kvmask[:, None], cache_modifier=".cg"
+                        p_v0 + v_off, mask=kvmask[:, None], cache_modifier=".cg"
                     )
             else:
                 kvmask = col_idx < seqlen_k
                 K = tl.load(
-                    p_k0 + kv_off,
+                    p_k0 + k_off,
                     mask=dmask[:, None] & kvmask[None, :],
                     cache_modifier=".cg",
                     other=0.0,
                 )
                 if PRE_LOAD_V:
                     V = tl.load(
-                        p_v0 + kv_off,
+                        p_v0 + v_off,
                         mask=dmask[None, :] & kvmask[:, None],
                         cache_modifier=".cg",
                         other=0.0,
@@ -1054,14 +1057,14 @@ def flash_fwd_splitkv_kernel(
 
             if not PRE_LOAD_V:
                 if IS_EVEN_MN & d == BLOCK_K:
-                    V = tl.load(p_v0 + kv_off, cache_modifier=".cg")
+                    V = tl.load(p_v0 + v_off, cache_modifier=".cg")
                 elif d == BLOCK_K:
                     V = tl.load(
-                        p_v0 + kv_off, mask=kvmask[:, None], cache_modifier=".cg"
+                        p_v0 + v_off, mask=kvmask[:, None], cache_modifier=".cg"
                     )
                 else:
                     V = tl.load(
-                        p_v0 + kv_off,
+                        p_v0 + v_off,
                         mask=dmask[None, :] & kvmask[:, None],
                         cache_modifier=".cg",
                         other=0.0,
@@ -1179,11 +1182,7 @@ def flash_fwd_splitkv_combine_kernel(
     out = tl.sum(Zi_Z[:, :, None] * out_splits, 1)
     out = out.to(out_ptr.type.element_ty)
 
-    # Write back output.
-    # The split buffers flatten [batch, head, query], but `out` is a BSHD view
-    # whose batch/head/query strides need not follow that storage order. Decode
-    # each row into batch/head/query and use the real output strides, instead
-    # of advancing the base by a contiguous row pitch.
+    # Split rows are in BHS order, but the output can be a strided BSHD view.
     row = pid * BLOCK_M + tl.arange(0, BLOCK_M)
     batch = row // (num_heads * seqlen_q)
     head = (row // seqlen_q) % num_heads
@@ -1378,10 +1377,12 @@ def flash_varlen_fwd_kernel(
         k_eos = tl.load(cu_seqlens_k_ptr + bid + 1).to(tl.int32)
         k_bos = tl.load(cu_seqlens_k_ptr + bid).to(tl.int32)
         k_len_cache = k_eos - k_bos
-        # k_offset = k_bos * k_row_stride
+        k_seq_offset = k_bos * k_row_stride
+        v_seq_offset = k_bos * v_row_stride
     else:
         k_len_cache = seqlen_k
-        # k_offset = bid * k_batch_stride
+        k_seq_offset = bid * k_batch_stride
+        v_seq_offset = bid * v_batch_stride
 
     if is_seqused_k:
         k_len = tl.load(seqused_k_ptr + bid).to(tl.int32)
@@ -1422,9 +1423,10 @@ def flash_varlen_fwd_kernel(
     q_row_offset = hid * q_head_stride
     # Calculate the starting offset of k and v for the current head
     k_row_offset = (hid // h_hk_ratio) * k_head_stride
+    v_row_offset = (hid // h_hk_ratio) * v_head_stride
     # Shift the k, v pointers to align with the current head
     k_ptr_base = k_ptr + k_row_offset
-    v_ptr_base = v_ptr + k_row_offset
+    v_ptr_base = v_ptr + v_row_offset
 
     gQ = tl.make_block_ptr(
         base=q_ptr + q_offset + q_row_offset,
@@ -1476,8 +1478,8 @@ def flash_varlen_fwd_kernel(
             )
         else:
             start_n = n_block * BLOCK_N
-            k_ptr_seq = k_ptr_base + k_bos * k_row_stride
-            v_ptr_seq = v_ptr_base + k_bos * k_row_stride
+            k_ptr_seq = k_ptr_base + k_seq_offset
+            v_ptr_seq = v_ptr_base + v_seq_offset
             gK = tl.make_block_ptr(
                 base=k_ptr_seq,
                 shape=(k_len, d),
@@ -1489,7 +1491,7 @@ def flash_varlen_fwd_kernel(
             gV = tl.make_block_ptr(
                 base=v_ptr_seq,
                 shape=(k_len, d),
-                strides=(k_row_stride, 1),
+                strides=(v_row_stride, 1),
                 offsets=(start_n, 0),
                 block_shape=(BLOCK_N, BLOCK_K),
                 order=(0, 1),
@@ -1572,8 +1574,8 @@ def flash_varlen_fwd_kernel(
             )
         else:
             start_n = n_block * BLOCK_N
-            k_ptr_seq = k_ptr_base + k_bos * k_row_stride
-            v_ptr_seq = v_ptr_base + k_bos * k_row_stride
+            k_ptr_seq = k_ptr_base + k_seq_offset
+            v_ptr_seq = v_ptr_base + v_seq_offset
             gK = tl.make_block_ptr(
                 base=k_ptr_seq,
                 shape=(k_len, d),
@@ -1585,7 +1587,7 @@ def flash_varlen_fwd_kernel(
             gV = tl.make_block_ptr(
                 base=v_ptr_seq,
                 shape=(k_len, d),
-                strides=(k_row_stride, 1),
+                strides=(v_row_stride, 1),
                 offsets=(start_n, 0),
                 block_shape=(BLOCK_N, BLOCK_K),
                 order=(0, 1),
