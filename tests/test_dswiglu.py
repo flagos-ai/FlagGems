@@ -98,10 +98,36 @@ def _reference_dswiglu(
     return torch.cat([grad_a, grad_b], dim=-1)
 
 
+def _reference_dswiglu_te_chain(
+    grad_output: torch.Tensor, input_tensor: torch.Tensor, quantizer=None
+) -> torch.Tensor:
+    """Input-dtype TE chain fallback for kunlunxin when TE is unavailable.
+
+    The KLX kernel intentionally reproduces TransformerEngine's chained
+    element-precision rounding (sigmoid, 1-s, x1*(1-s), 1+, multiply).  The
+    fp64 reference rounds only once, which exceeds the fp16/bf16 tolerance at
+    the cancellation points; evaluate the same independent chain on CPU in
+    the input dtype instead.
+    """
+    device = input_tensor.device
+    inp = input_tensor.cpu()
+    grad_out = grad_output.cpu()
+    x1, x2 = torch.chunk(inp, 2, dim=-1)
+    sig = torch.sigmoid(x1)
+    swish_grad = sig * (1 + x1 * (1 - sig))
+    grad_a = (grad_out * x2) * swish_grad
+    grad_b = grad_out * (x1 * sig)
+    return torch.cat([grad_a, grad_b], dim=-1).to(device)
+
+
 if TE_OP is None:
-    # TransformerEngine is not installed: bind the fp64 torch reference in
-    # place of the TE entry point so the accuracy test runs instead of skipping.
-    TE_OP = _reference_dswiglu
+    # TransformerEngine is not installed: bind the KLX TE-chain reference for
+    # kunlunxin and the fp64 torch reference for the other backends.
+    TE_OP = (
+        _reference_dswiglu_te_chain
+        if flag_gems.vendor_name == "kunlunxin"
+        else _reference_dswiglu
+    )
 
 
 @pytest.mark.dswiglu
