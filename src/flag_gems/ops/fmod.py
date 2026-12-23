@@ -94,6 +94,16 @@ def _fmod_impl(A, B, out=None):
     if tensor_rhs:
         # FP8 is a storage dtype. Evaluate in FP32 and use the FP8 output.
         compute = tl.float32 if result in FP8_STORAGE_DTYPES else kernel_dtype(result)
+        if (
+            A.device.type == "npu"
+            and result == output.dtype == torch.float16
+            and A.dtype != B.dtype
+            and A.dtype != torch.float64
+            and B.dtype != torch.float64
+        ):
+            from flag_gems.runtime.backend._ascend.fmod_fp32 import fmod_low_tensor
+
+            return fmod_low_tensor(A, B, compute, out0=output)
         return fmod_func(A, B, compute, out0=output)
     if result == output.dtype == torch.float64 and A.device.type == "npu":
         from flag_gems.runtime.backend._ascend.fmod_fp64 import (

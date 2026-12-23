@@ -380,6 +380,21 @@ def _real_divide(A, B, mode, out=None, *, resize=False):
         and A.dtype == B.dtype == torch.float16
     ):
         return _ascend_floor_divide_f16_tensors(A, B, out0=output)
+    if (
+        runtime_device.vendor_name == "ascend"
+        and mode == 2
+        and compute == torch.float32
+        and result == output.dtype == torch.float16
+        and isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and A.dtype != torch.float64
+        and B.dtype != torch.float64
+    ):
+        # The specialized FP16/FP16 path assumes FP16 mantissas. Keep the
+        # mixed inputs in opmath without invoking Ascend libdevice fmod.
+        from flag_gems.runtime.backend._ascend.fmod_fp32 import floor_divide_f32_tensors
+
+        return floor_divide_f32_tensors(A, B, out0=output)
     x, x_bits = scalar_payload(A, compute)
     y, y_bits = scalar_payload(B, compute)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
