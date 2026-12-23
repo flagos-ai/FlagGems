@@ -2609,9 +2609,36 @@ _FULL_CONFIG = (
         (f"Autograd{backend_info.dispatch_key}",),
     ),
     ("norm_except_dim", norm_except_dim),
-    ("normal.float_Tensor", normal_float_tensor),
-    ("normal.Tensor_float", normal_tensor_float),
-    ("normal.Tensor_Tensor", normal_tensor_tensor),
+    (
+        "normal.float_Tensor",
+        normal_float_tensor,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if normal_float_tensor is _ops.normal_float_tensor
+            else ()
+        ),
+    ),
+    (
+        "normal.Tensor_float",
+        normal_tensor_float,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if normal_tensor_float is _ops.normal_tensor_float
+            else ()
+        ),
+    ),
+    (
+        "normal.Tensor_Tensor",
+        normal_tensor_tensor,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if normal_tensor_tensor is _ops.normal_tensor_tensor
+            else ()
+        ),
+    ),
     ("normal_", normal_, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("normal_functional", normal_functional),
     ("not_equal.Scalar", not_equal_scalar),
