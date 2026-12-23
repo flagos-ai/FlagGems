@@ -3414,7 +3414,23 @@ _FULL_CONFIG = (
     ("xlogy_.Tensor", xlogy_),
     ("zero", zero),
     ("zero.out", zero_out),
-    ("zero_", zero_),
+    # Only the generic zero_ handles leaf checks, versioning and backward.
+    # Forward-only backend overrides need ATen's native autograd wrapper.
+    # The backend-specific Autograd key must hold a real implementation rather
+    # than a fallthrough: with a fallthrough, ``ADInplaceOrView`` runs first and
+    # (a) zeroes the tensor before the leaf guard can reject the call and
+    # (b) bumps the version counter a second time on top of
+    # ``ZeroFunction.mark_dirty``. ``zero_`` performs the guard before writing
+    # and owns the single bump itself. Same wiring as ``gt_``/``ge_``.
+    # There is deliberately no "zero_backward" entry: ATen has no
+    # ``aten::zero_backward`` schema, so the backward kernel is reached only
+    # through ZeroFunction.backward.
+    (
+        "zero_",
+        zero_,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if zero_ is _ops.zero_ else (),
+    ),
     ("zeros", zeros),
     ("zeros_like", zeros_like),
 )
