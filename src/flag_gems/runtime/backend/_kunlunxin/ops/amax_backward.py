@@ -127,18 +127,22 @@ def amax_backward_single_kernel(
 def _permuted_contiguous(inp, batch_dims, reduce_dims):
     """Move the reduced axes innermost and return (contiguous view, inverse order).
 
-    The inverse order is None when `inp` is already laid out that way.
+    The inverse order is None only for the identity permutation.
     """
     order = batch_dims + tuple(
         sorted(reduce_dims, key=lambda axis: inp.stride(axis), reverse=True)
     )
     view = inp.permute(order)
+    inverse = (
+        None
+        if order == tuple(range(inp.ndim))
+        else tuple(order.index(axis) for axis in range(inp.ndim))
+    )
     if view.is_contiguous():
-        return view, None
+        return view, inverse
     src = torch.empty(view.shape, dtype=inp.dtype, device=inp.device)
     with torch_device_fn.device(inp.device):
         copy_(src, view)
-    inverse = tuple(order.index(axis) for axis in range(inp.ndim))
     return src, inverse
 
 

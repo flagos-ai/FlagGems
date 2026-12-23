@@ -231,3 +231,15 @@ def test_amax_backward_single_kernel():
     backward = [(name, count) for name, count in launches if "amax" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.amax_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin regression")
+def test_amax_backward_contiguous_permutation():
+    x = torch.arange(6.0, device=flag_gems.device).reshape(2, 3).t().requires_grad_()
+    ref = utils.to_reference(x.detach()).requires_grad_()
+    got = flag_gems.amax(x, dim=0)
+    expected = torch.amax(ref, dim=0)
+    dx = torch.autograd.grad(got, x, torch.ones_like(got))[0]
+    dx_ref = torch.autograd.grad(expected, ref, torch.ones_like(expected))[0]
+    utils.gems_assert_equal(dx, dx_ref)
