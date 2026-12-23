@@ -94,6 +94,7 @@ class BlasBenchmark(Benchmark):
     benchmark for blas
     """
 
+    ppu_native_cache_flush = True
     DEFAULT_METRICS = DEFAULT_METRICS[:] + ["tflops"]
 
     def __init__(self, *args, input_fn, **kwargs):

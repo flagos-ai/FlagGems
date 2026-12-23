@@ -133,6 +133,7 @@ class Benchmark:
     # instead of failing; it never fabricates an invoked kernel.
     kernel_check_exempt = False
     hygon_native_cache_flush = False
+    ppu_native_cache_flush = False
     DEFAULT_METRICS = consts.DEFAULT_METRICS
     DEFAULT_DTYPES = consts.FLOAT_DTYPES
     DEFAULT_SHAPES = consts.DEFAULT_SHAPES
@@ -674,8 +675,10 @@ class Benchmark:
     def _cache_flush_exclusions(self):
         if self.op_name == "zero_":
             return []
-        if vendor_name == "hygon" and self.hygon_native_cache_flush:
-            # Hygon's native zero_ redispatches to fill_ during cache flushing.
+        if (vendor_name == "hygon" and self.hygon_native_cache_flush) or (
+            vendor_name == "thead" and self.ppu_native_cache_flush
+        ):
+            # Native zero_ can redispatch to fill_ during cache flushing.
             return ["zero_", "fill_scalar_", "fill_tensor_"]
         return ["zero_"]
 
@@ -1639,6 +1642,7 @@ class BlasBenchmark(Benchmark):
     benchmark for blas
     """
 
+    ppu_native_cache_flush = True
     DEFAULT_METRICS = consts.DEFAULT_METRICS[:] + ["tflops"]
 
     def __init__(self, *args, input_fn, **kwargs):
