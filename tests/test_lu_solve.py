@@ -170,6 +170,83 @@ def test_lu_solve_out_non_contiguous(dtype):
     utils.gems_assert_close(out, ref_out, dtype)
 
 
+def _spy_large_order_branch(monkeypatch):
+    import importlib
+
+    klx_lu_solve = importlib.import_module(flag_gems.lu_solve_out.__module__)
+    calls = []
+    real_triangular = klx_lu_solve.linalg_solve_triangular
+
+    def _recording_triangular(*args, **kwargs):
+        calls.append(kwargs)
+        return real_triangular(*args, **kwargs)
+
+    def _forbid_register_solver(*args, **kwargs):
+        raise AssertionError("n > 256 must not take the n <= 256 register path")
+
+    monkeypatch.setattr(klx_lu_solve, "linalg_solve_triangular", _recording_triangular)
+    monkeypatch.setattr(klx_lu_solve, "_xpu_linalg_lu_solve", _forbid_register_solver)
+    return calls
+
+
+def _assert_large_order_branch(calls):
+    assert len(calls) == 2
+    assert calls[0]["upper"] is False and calls[0]["unitriangular"] is True
+    assert calls[1]["upper"] is True
+
+
+@pytest.mark.lu_solve
+@pytest.mark.lu_solve_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="kunlunxin n > 256 solver path"
+)
+@pytest.mark.parametrize(
+    "batch,shape", [((), (300, 7)), ((), (512, 16)), ((2,), (320, 5))]
+)
+@pytest.mark.parametrize("dtype", LU_SOLVE_DTYPES)
+def test_lu_solve_large_order(batch, shape, dtype, monkeypatch):
+    """n > 256 uses the pivoted permutation plus the two triangular solves."""
+    calls = _spy_large_order_branch(monkeypatch)
+    n, nrhs = shape
+    B, LU, pivots = _make_inputs(n, nrhs, dtype, batch=batch)
+
+    ref_B = utils.to_reference(B)
+    ref_LU = utils.to_reference(LU)
+    ref_pivots = utils.to_reference(pivots)
+    ref_out = torch.lu_solve(ref_B, ref_LU, ref_pivots)
+
+    res_out = flag_gems.lu_solve(B, LU, pivots)
+
+    _assert_large_order_branch(calls)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.lu_solve
+@pytest.mark.lu_solve_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="kunlunxin n > 256 solver path"
+)
+@pytest.mark.parametrize("dtype", LU_SOLVE_DTYPES)
+def test_lu_solve_out_large_order_non_contiguous(dtype, monkeypatch):
+    """A large non-contiguous ``out`` exercises the copy-back path."""
+    calls = _spy_large_order_branch(monkeypatch)
+    n, nrhs = 300, 7
+    B, LU, pivots = _make_inputs(n, nrhs, dtype)
+
+    ref_B = utils.to_reference(B)
+    ref_LU = utils.to_reference(LU)
+    ref_pivots = utils.to_reference(pivots)
+    ref_out = torch.lu_solve(ref_B, ref_LU, ref_pivots)
+
+    out = torch.empty(n, 2 * nrhs, dtype=dtype, device=flag_gems.device)[:, ::2]
+    res_out = flag_gems.lu_solve_out(B, LU, pivots, out=out)
+
+    _assert_large_order_branch(calls)
+    assert res_out is out
+    assert not out.is_contiguous()
+    utils.gems_assert_close(out, ref_out, dtype)
+
+
 @pytest.mark.lu_solve
 def test_lu_solve_dtype_mismatch():
     n, nrhs = 4, 2

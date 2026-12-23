@@ -30,13 +30,15 @@ logger = logging.getLogger(__name__)
 @triton.jit
 def _permute_rhs_kernel(B, perm, result, n, k, total, BLOCK: tl.constexpr):
     # perm maps each original row to its final destination after LAPACK swaps.
-    idx = tl.minimum(
-        tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK), total - 1
-    )
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < total
+    # Clamp the tail lanes so their addresses stay in bounds; the mask keeps
+    # them from duplicating the final element's store.
+    idx = tl.minimum(offs, total - 1)
     row = idx // k
     dest = tl.load(perm + row)
     dst = ((row // n) * n + dest) * k + idx % k
-    tl.store(result + dst, tl.load(B + idx))
+    tl.store(result + dst, tl.load(B + idx), mask=mask)
 
 
 def _solve_factored(lu, pivots, rhs):
