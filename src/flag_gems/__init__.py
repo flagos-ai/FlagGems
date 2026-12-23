@@ -2622,7 +2622,12 @@ _FULL_CONFIG = (
     ("permute_copy", permute_copy),
     ("pin_memory", pin_memory, None, ["CompositeImplicitAutograd"]),
     ("pinverse", pinverse, None, (AUTOGRAD_DISPATCH_KEY,)),
-    ("pixel_shuffle", pixel_shuffle),
+    (
+        "pixel_shuffle",
+        pixel_shuffle,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if pixel_shuffle is _ops.pixel_shuffle else (),
+    ),
     ("pixel_unshuffle", pixel_unshuffle),
     ("pixel_unshuffle.out", pixel_unshuffle_out),
     ("poisson", poisson, None, (f"Autograd{backend_info.dispatch_key}",)),
