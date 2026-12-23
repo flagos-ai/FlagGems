@@ -42,7 +42,7 @@ weight: 20
 
 ## 2. DUMMA 专用矩阵乘加指令形状
 
-《DTK 26.04.1 DUMMA 使用手册》及头文件 `du_mma.h`/`du_mma.hpp` 规范了底层 `du::dumma::du_mma_sync` 矩阵乘加硬件指令所支持的 Tile 形状。单个 Wavefront 协同完成 $D = A \times B + C$ 的输出切片计算。
+《DTK 26.04.1 / 26.10 DUMMA 使用手册》及头文件 `du_mma.h`/`du_mma.hpp` 规范了底层 `du::dumma::du_mma_sync` 矩阵乘加硬件指令所支持的 Tile 形状。单个 Wavefront 协同完成 $D = A \times B + C$ 的输出切片计算。
 
 下表中列出的 `16 × 16 × K` 为**单次 DUMMA 指令级执行切块**；Triton 中的高层分块 `BLOCK_M/N/K` 则通过在 K 维度循环拼接多次 DUMMA 指令来实现：
 
@@ -87,5 +87,5 @@ pid_n = (pid % num_pid_in_group) // group_size_m
 ## 5. 参考资料
 
 - 《DCU 编程实战》（2026 版），第 6.8.4 节
-- 《DTK 26.04.1 DUMMA 使用手册》，第 3 节表 3.1
-- DTK 26.04 `du_mma.h`、`du_mma.hpp`（位于系统的 `/opt/dtk/include/`）
+- 《DTK 26.04.1 / 26.10 DUMMA 使用手册》，第 3 节表 3.1
+- DTK `du_mma.h`、`du_mma.hpp`（位于系统的 `/opt/dtk/include/`）
