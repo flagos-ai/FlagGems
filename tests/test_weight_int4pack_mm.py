@@ -148,13 +148,6 @@ def _create_scale_and_zeros(K, N, qGroupSize, dtype, device):
     _ATEN_CPU_MM is None or _ATEN_CPU_CONVERT is None,
     reason="aten._weight_int4pack_mm_for_cpu not available in this torch build",
 )
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason=(
-        "generic weight_int4pack_mm kernel uses tl.dot(..., allow_tf32=True), "
-        "which Ascend Triton rejects and there is no Ascend backend override"
-    ),
-)
 @pytest.mark.weight_int4pack_mm
 @pytest.mark.parametrize(
     "M,N,K,qGroupSize",
