@@ -71,11 +71,20 @@ def _householder_pair(shape, dtype, seed=20261208):
     return h.to(dtype), tau.to(dtype)
 
 
+def _reference_input(tensor):
+    # GCU native backward can give incorrect batched gradients, and its max
+    # reduction aborts when assert_close tries to report a mismatch. Keep
+    # the FlagGems computation on GCU and compare against CPU ATen in fp64.
+    if flag_gems.vendor_name == "enflame":
+        return tensor.detach().cpu().double()
+    return utils.to_reference(tensor.detach(), True)
+
+
 def _reference_grads(h, tau, grad):
     """Native autograd on the reference device, evaluated in high precision."""
-    ref_h = utils.to_reference(h.detach(), True).requires_grad_(True)
-    ref_tau = utils.to_reference(tau.detach(), True).requires_grad_(True)
-    ref_grad = utils.to_reference(grad.detach(), True)
+    ref_h = _reference_input(h).requires_grad_(True)
+    ref_tau = _reference_input(tau).requires_grad_(True)
+    ref_grad = _reference_input(grad)
     ref_q = torch.linalg.householder_product(ref_h, ref_tau)
     return torch.autograd.grad(ref_q, (ref_h, ref_tau), ref_grad)
 
@@ -116,11 +125,6 @@ def test_linalg_householder_product_backward(shape, dtype):
 @pytest.mark.parametrize("shape", HOUSEHOLDER_BWD_BATCH_SHAPES)
 @pytest.mark.parametrize("dtype", HOUSEHOLDER_BWD_FLOAT_DTYPES)
 def test_linalg_householder_product_backward_batched(shape, dtype):
-    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
-        pytest.skip(
-            "enflame device-side aten batched linalg.householder_product backward "
-            "returns a wrong tau gradient; the FlagGems kernel matches CPU aten"
-        )
     h, tau = _householder_pair(shape, dtype)
     grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
@@ -139,11 +143,6 @@ def test_linalg_householder_product_backward_batched(shape, dtype):
 @pytest.mark.parametrize("dtype", HOUSEHOLDER_BWD_FLOAT_DTYPES)
 def test_linalg_householder_product_backward_partial_grads(shape, dtype):
     """Only one of the two differentiable inputs asks for a gradient."""
-    if flag_gems.vendor_name == "enflame" and len(shape) > 2 and not utils.TO_CPU:
-        pytest.skip(
-            "enflame device-side aten batched linalg.householder_product backward "
-            "returns a wrong tau gradient; the FlagGems kernel matches CPU aten"
-        )
     h, tau = _householder_pair(shape, dtype)
     grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
