@@ -30,3 +30,4 @@ bookCollapseSection: true
   工作流（`random-test.yaml`、`probe-node.yaml`、`review-stats.yaml`）
 - [发布与同步](release-sync.md) — 构建/发布 wheel 包、验证发行版安装包、发布文档站点，
   以及将仓库镜像到其他远端
+- [PR 巡检](pr-patrol.md) — 每日 PR 分类、CI 审批与分流看板

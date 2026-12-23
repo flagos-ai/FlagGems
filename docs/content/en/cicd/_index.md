@@ -34,3 +34,4 @@ what runs on a schedule, and what runs on release.
 - [Release and sync](release-sync.md) — building/publishing wheels and
   distribution package verification, publishing the docs site, and mirroring
   the repository to other remotes
+- [PR patrol](pr-patrol.md) — daily PR classification, CI approval, and the triage dashboard

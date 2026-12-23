@@ -1282,3 +1282,81 @@ def test_manual_metadata_actions_count_but_bot_actions_do_not(patrol, kind):
         patrol.last_human_activity(pr, [human, bot]).isoformat()
         == "2026-02-01T00:00:00+00:00"
     )
+
+
+@pytest.mark.parametrize("ascend", [True, False])
+@pytest.mark.parametrize("kind", ["CheckRun", "StatusContext"])
+def test_ascend_failure_depends_on_vendor_label(patrol, ascend, kind):
+    name = "backend-tests / ascend-cann900 / test"
+    check = {
+        "__typename": kind,
+        "name": name,
+        "context": name,
+        "status": "COMPLETED",
+        "conclusion": "FAILURE",
+        "state": "FAILURE",
+    }
+    pr = classification_pr(
+        [check], labels={"nodes": [{"name": "vendor/Ascend"}] if ascend else []}
+    )
+    state, _, failures = patrol.summarize_checks(pr)
+    assert state == ("failed" if ascend else "ok")
+    assert bool(failures) is ascend
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "rule-check-required",
+        "backend-tests / metax / test",
+        "backend-tests / ascend-cann900 / setup",
+        "backend-tests / ascend-cann900 / test-extra",
+    ],
+)
+def test_ascend_exception_never_hides_other_checks(patrol, name):
+    pr = classification_pr(
+        [
+            {
+                "__typename": "CheckRun",
+                "name": name,
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+            }
+        ]
+    )
+    assert patrol.summarize_checks(pr)[0] == "failed"
+
+
+def test_ignored_ascend_failure_allows_review_but_preserves_other_failures(patrol):
+    from datetime import datetime, timezone
+
+    checks = [
+        {
+            "__typename": "CheckRun",
+            "name": "rule-check-required",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+        },
+        {
+            "__typename": "CheckRun",
+            "name": "backend-tests / ascend-cann900 / test",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+        },
+    ]
+    pr = classification_pr(checks, createdAt="2026-01-01T00:00:00Z")
+    assert (
+        patrol.classify_pr(pr, datetime.now(timezone.utc))[0] == "status/needs-review"
+    )
+    checks.append(
+        {
+            "__typename": "CheckRun",
+            "name": "other-tests",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+        }
+    )
+    assert (
+        patrol.classify_pr(classification_pr(checks), datetime.now(timezone.utc))[0]
+        == "status/ci-failed"
+    )
