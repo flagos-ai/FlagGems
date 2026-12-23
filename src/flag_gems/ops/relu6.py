@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 
@@ -57,3 +58,20 @@ def relu6(*args, **kwargs):
     with torch_device_fn.device(x_contig.device):
         relu6_kernel[grid](x_contig, out, n_elements, BLOCK_SIZE=1024)
     return out
+
+
+@triton.jit
+def relu6_backward_grad(grad, x):
+    # The rule of ATen's hardtanh backward: no gradient at 0, at 6 and beyond them.
+    return tl.where((x <= 0) | (x >= 6), tl.zeros_like(grad), grad)
+
+
+relu6_backward_func = pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])(
+    relu6_backward_grad
+)
+
+
+def relu6_backward(grad_output, x):
+    """Input gradient of relu6: `grad_output` where 0 < x < 6, zero elsewhere."""
+    logger.debug("GEMS RELU6_BACKWARD")
+    return relu6_backward_func(grad_output, x)

@@ -33,6 +33,10 @@ from flag_gems.ops._dirichlet_grad import _HAS_MAP_ELEMENTWISE
 from flag_gems.ops._upsample_nearest_exact2d import _upsample_nearest_exact2d_out
 from flag_gems.ops.conv_depthwise3d import conv_depthwise3d as _generic_conv_depthwise3d
 from flag_gems.ops.real import real_conjugate, real_device
+from flag_gems.ops.relu6 import relu6_backward as _relu6_backward
+from flag_gems.ops.selu import selu_backward as _selu_backward
+from flag_gems.ops.selu_ import selu_backward_from_result as _selu_backward_from_result
+from flag_gems.ops.sigmoid import sigmoid_backward as _sigmoid_backward
 from flag_gems.ops.sparse_coo_tensor_with_dims_and_tensors import (
     HAS_NATIVE_SPARSE_COO_CONSTRUCTOR as _HAS_NATIVE_SPARSE_COO_CONSTRUCTOR,
 )
@@ -42,6 +46,7 @@ from flag_gems.runtime import flagtune
 from flag_gems.runtime.backend import SpecOpRegistrar
 from flag_gems.runtime.is_same_size_compile import _scope_is_same_size_rule
 from flag_gems.runtime.op_registrar import GeneralOpRegistrar
+from flag_gems.utils import unary_autograd
 
 try:
     from flag_gems._version import commit_id as _commit_id
@@ -83,6 +88,27 @@ _generic_cholesky_solve = cholesky_solve
 
 # Register all ops in the current backend with SpecOpRegistrar to support architecture-specialized implementations
 SpecOpRegistrar(registry=globals(), vendor=vendor_name).apply()
+
+# negative, relu6, selu and special_expit are CompositeImplicitAutograd in ATen: their
+# input gradient comes from the decomposition that the registered kernel replaces. The
+# entry points record it themselves, after the backend registration has chosen the
+# implementation, so the generic kernels and the backend copies both get it.
+
+
+def _negative_grad(grad_output, saved):
+    return negative(grad_output)
+
+
+negative = unary_autograd.out_of_place(negative, _negative_grad, None)
+negative_ = unary_autograd.in_place(negative_, _negative_grad, None)
+relu6 = unary_autograd.out_of_place(relu6, _relu6_backward, unary_autograd.INPUT)
+relu6_ = unary_autograd.in_place(relu6_, _relu6_backward)
+selu = unary_autograd.out_of_place(selu, _selu_backward, unary_autograd.INPUT)
+selu_ = unary_autograd.in_place(selu_, _selu_backward_from_result)
+special_expit = unary_autograd.out_of_place(
+    special_expit, _sigmoid_backward, unary_autograd.OUTPUT
+)
+
 
 # Forward-only gt_ overrides still need the generic autograd and version checks.
 # Ascend's tensor overload already delegates to the generic implementation.
@@ -2621,8 +2647,23 @@ _FULL_CONFIG = (
     ),
     ("neg", neg, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("neg_", neg_),
-    ("negative", negative),
-    ("negative_", negative_),
+    # Autograd fallthrough: the entry points of unary_autograd record the node
+    # themselves. Without it the Autograd key takes the fallback PyTorch keeps for
+    # operators without an autograd kernel, which warns in the backward pass. It is
+    # on the key of this backend, the only one that has a FlagGems kernel: the
+    # generic Autograd key is hit by the tensors of every backend.
+    (
+        "negative",
+        negative,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
+    (
+        "negative_",
+        negative_,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     (
         "nested_to_padded_tensor",
         nested_to_padded_tensor,
@@ -2872,8 +2913,19 @@ _FULL_CONFIG = (
             else ()
         ),
     ),
-    ("relu6", relu6),
-    ("relu6_", relu6_),
+    # Autograd fallthrough: see negative.
+    (
+        "relu6",
+        relu6,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
+    (
+        "relu6_",
+        relu6_,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("relu_", relu_),
     ("remainder.Scalar", remainder),
     ("remainder.Scalar_Tensor", remainder),
@@ -3014,8 +3066,19 @@ _FULL_CONFIG = (
     ("select_backward", select_backward),
     ("select_copy.int", select_copy),
     ("select_scatter", select_scatter, None, (f"Autograd{backend_info.dispatch_key}",)),
-    ("selu", selu),
-    ("selu_", selu_),
+    # Autograd fallthrough: see negative.
+    (
+        "selu",
+        selu,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
+    (
+        "selu_",
+        selu_,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("set_", set_default),
     ("set_.source_Tensor", set_source_tensor),
     ("set_.source_Tensor_storage_offset", set_source_tensor_storage_offset),
@@ -3146,7 +3209,13 @@ _FULL_CONFIG = (
     ("special_erfinv.out", special_erfinv_out),
     ("special_erfinv_", special_erfinv_),
     ("special_exp2", special_exp2),
-    ("special_expit", special_expit),
+    # Autograd fallthrough: see negative.
+    (
+        "special_expit",
+        special_expit,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_expm1", special_expm1),
     ("special_gammainc", special_gammainc),
     ("special_gammaincc", special_gammaincc),

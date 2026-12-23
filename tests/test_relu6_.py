@@ -20,6 +20,7 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
+from . import unary_gradient as cases
 
 
 @pytest.mark.relu6_
@@ -33,3 +34,31 @@ def test_relu6_(shape, dtype):
     res_out = flag_gems.relu6_(res_inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+def _relu6_(value):
+    return torch.nn.functional.relu6(value, inplace=True)
+
+
+@pytest.mark.relu6_
+@pytest.mark.parametrize("shape", cases.GRADIENT_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_relu6__input_gradient(shape, dtype):
+    cases.inplace_input_gradient(flag_gems.relu6_, _relu6_, "relu6_", dtype, shape)
+
+
+@pytest.mark.relu6_
+def test_relu6__input_gradient_rules():
+    cases.inplace_rules(flag_gems.relu6_, "relu6_", _relu6_)
+
+
+@pytest.mark.relu6_
+def test_relu6__cpu_input_gradient():
+    # The registration is for this backend: on the CPU the node of ATen stays.
+    cases.cpu_inplace_input_gradient(_relu6_, "relu6_")
+
+
+@pytest.mark.relu6_
+def test_relu6__keyword_argument():
+    # The entry point takes the tensor under the keyword of its kernel.
+    cases.inplace_keyword_argument(flag_gems.relu6_, _relu6_, "A")

@@ -18,6 +18,7 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
+from . import unary_gradient as cases
 
 
 @pytest.mark.relu6
@@ -31,3 +32,37 @@ def test_relu6(shape, dtype):
     res_out = flag_gems.relu6(res_inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.relu6
+@pytest.mark.parametrize("shape", cases.GRADIENT_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_relu6_input_gradient(shape, dtype):
+    cases.input_gradient(
+        flag_gems.relu6, torch.nn.functional.relu6, "relu6", dtype, shape
+    )
+
+
+@pytest.mark.relu6
+def test_relu6_input_gradient_at_the_bounds():
+    # The rule of ATen's hardtanh: no gradient at 0 and at 6.
+    x = torch.tensor([-1.0, 0.0, 3.0, 6.0, 7.0], device=flag_gems.device)
+    ref_x = utils.to_reference(x).requires_grad_()
+    ref_out = torch.nn.functional.relu6(ref_x)
+    res_out = flag_gems.relu6(x.requires_grad_())
+
+    (ref_dx,) = torch.autograd.grad(ref_out, ref_x, torch.ones_like(ref_x))
+    (dx,) = torch.autograd.grad(res_out, x, torch.ones_like(x))
+    utils.gems_assert_equal(dx, ref_dx)
+
+
+@pytest.mark.relu6
+def test_relu6_cpu_input_gradient():
+    # The registration is for this backend: on the CPU the node of ATen stays.
+    cases.cpu_input_gradient(torch.nn.functional.relu6, "relu6")
+
+
+@pytest.mark.relu6
+def test_relu6_keyword_argument():
+    # The entry point takes the tensor under the keyword of its kernel.
+    cases.keyword_argument(flag_gems.relu6, torch.nn.functional.relu6, "input")
