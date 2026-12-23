@@ -356,7 +356,11 @@ def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, lay
     elif layout == "broadcast":
         grad = grad[:1]
     aten = torch.ops.aten.softplus_backward
-    grad_ref, x_ref = _reference_inputs(grad, x, destination)
+    if flag_gems.vendor_name != "ascend" and not _device_reference_ok():
+        destination = _device_dtype(destination)
+        grad_ref, x_ref = grad.cpu(), x.cpu()
+    else:
+        grad_ref, x_ref = _reference_inputs(grad, x, destination)
     if destination is None:
         expected = aten.default(grad_ref, x_ref, 1.0, 20.0)
         actual = flag_gems.softplus_backward(grad, x, 1.0, 20.0)
@@ -405,7 +409,11 @@ def test_backward_integral_promotion(pair, destination, layout):
     elif layout == "broadcast":
         grad = grad[:1]
     aten = torch.ops.aten.softplus_backward
-    grad_ref, x_ref = _reference_inputs(grad, x, destination)
+    if flag_gems.vendor_name != "ascend" and not _device_reference_ok():
+        destination = _device_dtype(destination)
+        grad_ref, x_ref = grad.cpu(), x.cpu()
+    else:
+        grad_ref, x_ref = _reference_inputs(grad, x, destination)
     if destination is None and (
         not torch.promote_types(grad_dtype, saved_dtype).is_floating_point
     ):
@@ -470,7 +478,15 @@ def test_backward_scalar_precision(dtype, parameter, layout, target_dtype):
         xs[:, 1], gs[:, 1] = (x, grad)
         x, grad = (xs[:, 1], gs[:, 1])
     aten = torch.ops.aten.softplus_backward
-    grad_ref, x_ref = _reference_inputs(grad, x, target_dtype)
+    if (
+        layout == "strided_out"
+        and flag_gems.vendor_name != "ascend"
+        and not _device_reference_ok()
+    ):
+        target_dtype = _device_dtype(target_dtype)
+        grad_ref, x_ref = grad.cpu(), x.cpu()
+    else:
+        grad_ref, x_ref = _reference_inputs(grad, x, target_dtype)
     if layout == "strided_out":
         target = torch.empty((6, 2), dtype=target_dtype, device=x.device)[:, 1]
         expected = torch.empty(x.shape, dtype=target_dtype, device=x_ref.device)
@@ -683,7 +699,11 @@ def test_native_out(op, dtype, target_dtype, layout):
         if layout == "empty"
         else torch.empty((31, 2), device=g.device, dtype=target_dtype)[:, 1]
     )
-    grad_ref, x_ref = _reference_inputs(g, x, target_dtype)
+    if flag_gems.vendor_name != "ascend" and not _device_reference_ok():
+        target_dtype = target.dtype
+        grad_ref, x_ref = g.cpu(), x.cpu()
+    else:
+        grad_ref, x_ref = _reference_inputs(g, x, target_dtype)
     expected = torch.empty(31, device=x_ref.device, dtype=target_dtype)
     torch.ops.aten.softplus_backward.grad_input(
         grad_ref, x_ref, 1.0, 20.0, grad_input=expected
