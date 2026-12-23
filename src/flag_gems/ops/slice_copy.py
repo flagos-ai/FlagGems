@@ -19,7 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems import runtime
 from flag_gems.utils import libentry
 from flag_gems.utils.kernel_utils import strided_offset
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
@@ -66,6 +66,7 @@ def slice_copy_kernel(
     inp_ptr,
     out_ptr,
     numel,
+    num_blocks,
     inner,
     slice_len,
     dim_size,
@@ -75,24 +76,28 @@ def slice_copy_kernel(
     INT64_INDEX: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    if INT64_INDEX:
-        pid = pid.to(tl.int64)
+    grid_size = tl.num_programs(0)
+    # Grid-stride loop: the host caps the program count at the backend limit
+    # (65535 on Ascend), so a large tensor walks several blocks per program.
+    for block_id in range(pid, num_blocks, grid_size):
+        if INT64_INDEX:
+            offsets = block_id.to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        else:
+            offsets = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < numel
 
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < numel
+        # Decompose the flat output index into (outer_idx, slice_idx, inner_idx)
+        outer_idx = offsets // (slice_len * inner)
+        slice_idx = (offsets // inner) % slice_len
+        inner_idx = offsets % inner
 
-    # Decompose the flat output index into (outer_idx, slice_idx, inner_idx)
-    outer_idx = offsets // (slice_len * inner)
-    slice_idx = (offsets // inner) % slice_len
-    inner_idx = offsets % inner
+        # Map the slice position back into the input dimension: start + slice_idx * step
+        dim_index = start + slice_idx * step
 
-    # Map the slice position back into the input dimension: start + slice_idx * step
-    dim_index = start + slice_idx * step
+        input_offset = outer_idx * dim_size * inner + dim_index * inner + inner_idx
 
-    input_offset = outer_idx * dim_size * inner + dim_index * inner + inner_idx
-
-    val = tl.load(inp_ptr + input_offset, mask=mask)
-    tl.store(out_ptr + offsets, val, mask=mask)
+        val = tl.load(inp_ptr + input_offset, mask=mask)
+        tl.store(out_ptr + offsets, val, mask=mask)
 
 
 # Fast path for slicing the trailing dimension (``inner == 1``). With no inner
@@ -105,6 +110,7 @@ def slice_copy_kernel_inner1(
     inp_ptr,
     out_ptr,
     numel,
+    num_blocks,
     slice_len,
     dim_size,
     start,
@@ -113,19 +119,22 @@ def slice_copy_kernel_inner1(
     INT64_INDEX: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    if INT64_INDEX:
-        pid = pid.to(tl.int64)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < numel
+    grid_size = tl.num_programs(0)
+    for block_id in range(pid, num_blocks, grid_size):
+        if INT64_INDEX:
+            offsets = block_id.to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        else:
+            offsets = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < numel
 
-    outer_idx = offsets // slice_len
-    slice_idx = offsets - outer_idx * slice_len
-    dim_index = start + slice_idx * step
+        outer_idx = offsets // slice_len
+        slice_idx = offsets - outer_idx * slice_len
+        dim_index = start + slice_idx * step
 
-    input_offset = outer_idx * dim_size + dim_index
+        input_offset = outer_idx * dim_size + dim_index
 
-    val = tl.load(inp_ptr + input_offset, mask=mask)
-    tl.store(out_ptr + offsets, val, mask=mask)
+        val = tl.load(inp_ptr + input_offset, mask=mask)
+        tl.store(out_ptr + offsets, val, mask=mask)
 
 
 # Fast path for the common ``step == 1`` contiguous slice. Avoids the three
@@ -139,6 +148,7 @@ def slice_copy_kernel_step1(
     inp_ptr,
     out_ptr,
     numel,
+    num_blocks,
     inner,
     slice_len,
     dim_size,
@@ -147,20 +157,23 @@ def slice_copy_kernel_step1(
     INT64_INDEX: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    if INT64_INDEX:
-        pid = pid.to(tl.int64)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < numel
+    grid_size = tl.num_programs(0)
+    for block_id in range(pid, num_blocks, grid_size):
+        if INT64_INDEX:
+            offsets = block_id.to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        else:
+            offsets = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < numel
 
-    outer_idx = offsets // (slice_len * inner)
-    inner_idx = offsets % inner
-    slice_idx = offsets // inner - outer_idx * slice_len
+        outer_idx = offsets // (slice_len * inner)
+        inner_idx = offsets % inner
+        slice_idx = offsets // inner - outer_idx * slice_len
 
-    dim_index = start + slice_idx
-    input_offset = outer_idx * dim_size * inner + dim_index * inner + inner_idx
+        dim_index = start + slice_idx
+        input_offset = outer_idx * dim_size * inner + dim_index * inner + inner_idx
 
-    val = tl.load(inp_ptr + input_offset, mask=mask)
-    tl.store(out_ptr + offsets, val, mask=mask)
+        val = tl.load(inp_ptr + input_offset, mask=mask)
+        tl.store(out_ptr + offsets, val, mask=mask)
 
 
 @libentry()
@@ -237,10 +250,46 @@ def _reinterpret_for_triton(inp, out, inner):
     payloads and signalling bits survive unchanged.
     """
     if inp.is_complex():
+        if inp.dtype == torch.complex128 and not getattr(
+            runtime.device, "support_fp64", True
+        ):
+            # The backend has no fp64, so a float64 view would not compile
+            # (BiSheng rejects the store operand). The copy is bitwise, though,
+            # so the same 16 bytes can be moved as two int64 scalars.
+            return inp.view(torch.int64), out.view(torch.int64), inner * 2
         return torch.view_as_real(inp), torch.view_as_real(out), inner * 2
     if inp.dtype in _BYTEWISE_DTYPES:
         return inp.view(torch.uint8), out.view(torch.uint8), inner
     return inp, out, inner
+
+
+def _launch_strided_slice_copy(view, out):
+    # Resolve lazy input bits on the selected region, not the full storage.
+    view = view.resolve_conj().resolve_neg()
+    view, out, _ = _reinterpret_for_triton(view, out, 1)
+    ncols = view.size(-1)
+    nrows = view.numel() // ncols
+    # Read across rows as well as columns for transposes. For row-major
+    # views, prefer a wide tile to keep neighboring loads together.
+    block_n = min(triton.next_power_of_2(ncols), _BLOCK_SIZE)
+    if nrows > 1 and view.stride(-2) < view.stride(-1):
+        block_n = min(block_n, 16)
+    block_m = _BLOCK_SIZE // block_n
+    col_tiles = triton.cdiv(ncols, block_n)
+    grid = (triton.cdiv(nrows, block_m) * col_tiles,)
+    with runtime.torch_device_fn.device(view.device):
+        slice_copy_strided_kernel[grid](
+            view,
+            out,
+            nrows,
+            ncols,
+            tuple(view.shape[:-1]),
+            view.stride()[:-1],
+            view.stride(-1),
+            col_tiles,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+        )
 
 
 def _launch_slice_copy(inp, out, dim, start, slice_len, step):
@@ -248,36 +297,13 @@ def _launch_slice_copy(inp, out, dim, start, slice_len, step):
 
     ``out`` must be contiguous, of the sliced shape, and must not alias ``inp``.
     """
-    if not inp.is_contiguous() or inp.is_conj() or inp.is_neg():
-        # Slice before resolving lazy bits: only the selected values may need
-        # materializing. The view's data pointer already includes the start.
-        view = _slice_view(inp, dim, start, slice_len, step)
-        view = view.resolve_conj().resolve_neg()
-        view, out, _ = _reinterpret_for_triton(view, out, 1)
-        ncols = view.size(-1)
-        nrows = view.numel() // ncols
-        # Read across rows as well as columns for transposes. For row-major
-        # views, prefer a wide tile to keep neighboring loads together.
-        block_n = min(triton.next_power_of_2(ncols), _BLOCK_SIZE)
-        if nrows > 1 and view.stride(-2) < view.stride(-1):
-            block_n = min(block_n, 16)
-        block_m = _BLOCK_SIZE // block_n
-        col_tiles = triton.cdiv(ncols, block_n)
-        grid = (triton.cdiv(nrows, block_m) * col_tiles,)
-        with torch_device_fn.device(view.device):
-            slice_copy_strided_kernel[grid](
-                view,
-                out,
-                nrows,
-                ncols,
-                tuple(view.shape[:-1]),
-                view.stride()[:-1],
-                view.stride(-1),
-                col_tiles,
-                BLOCK_M=block_m,
-                BLOCK_N=block_n,
-            )
-        return
+    # ``view_as_real`` and ``Tensor.view(dtype)`` reject tensors that still carry
+    # a lazy conjugate/negative bit, and the raw bytes behind such a tensor are
+    # the un-negated/un-conjugated ones, so materialize them first. ATen's
+    # slice_copy likewise returns a resolved (is_conj/is_neg == False) result.
+    inp = inp.resolve_conj().resolve_neg()
+    # Work on a contiguous view of the input so the simple flat-index mapping holds.
+    inp = inp.contiguous()
 
     inner = 1
     for d in range(dim + 1, inp.ndim):
@@ -291,7 +317,10 @@ def _launch_slice_copy(inp, out, dim, start, slice_len, step):
     # int32 range even when the slice itself is small.
     int64_index = max(numel, inp.numel()) > _INT32_MAX
 
-    grid = (triton.cdiv(numel, _BLOCK_SIZE),)
+    num_blocks = triton.cdiv(numel, _BLOCK_SIZE)
+    # Backends cap the program count (65535 on Ascend); the kernels walk the
+    # blocks grid-stride, so large tensors need only the capped launcher grid.
+    grid = (min(num_blocks, 65535),)
 
     if inner == 1:
         # Trailing-dim slice (incl. step > 1): one integer division instead of
@@ -300,6 +329,7 @@ def _launch_slice_copy(inp, out, dim, start, slice_len, step):
             inp,
             out,
             numel,
+            num_blocks,
             slice_len,
             dim_size,
             start,
@@ -315,6 +345,7 @@ def _launch_slice_copy(inp, out, dim, start, slice_len, step):
             inp,
             out,
             numel,
+            num_blocks,
             inner,
             slice_len,
             dim_size,
@@ -327,6 +358,7 @@ def _launch_slice_copy(inp, out, dim, start, slice_len, step):
             inp,
             out,
             numel,
+            num_blocks,
             inner,
             slice_len,
             dim_size,
@@ -394,7 +426,11 @@ def _slice_copy_impl(inp, dim, start, end, step, out):
         or has_internal_overlapping(out) != MemOverlap.No
     )
 
-    if inp.device.type != "cuda":
+    if inp.device.type == "cpu":
+        # CPU keeps the native copy (the Triton kernel targets accelerators).
+        # Every other device uses the kernel: the old ``!= "cuda"`` test sent
+        # Ascend through the native copy, whose CompositeExplicitAutograd
+        # redispatch has no PrivateUse1 copy and fails with a CPU _copy_from.
         view = _slice_view(inp, dim, start, slice_len, step)
         if needs_staging:
             view = view.clone(memory_format=torch.contiguous_format)
@@ -402,15 +438,23 @@ def _slice_copy_impl(inp, dim, start, end, step, out):
         return out
 
     # A raw store would ignore a lazy destination's logical sign/conjugation.
-    needs_staging = needs_staging or out.is_conj() or out.is_neg()
+    is_cuda = inp.device.type == "cuda"
+    needs_staging = needs_staging or (is_cuda and (out.is_conj() or out.is_neg()))
     dst = (
         torch.empty(target_shape, dtype=out.dtype, device=out.device)
         if needs_staging
         else out
     )
-    _launch_slice_copy(inp, dst, dim, start, slice_len, step)
+    if is_cuda and (not inp.is_contiguous() or inp.is_conj() or inp.is_neg()):
+        _launch_strided_slice_copy(_slice_view(inp, dim, start, slice_len, step), dst)
+    else:
+        _launch_slice_copy(inp, dst, dim, start, slice_len, step)
     if needs_staging:
-        _native_copy_(out, dst)
+        if is_cuda:
+            _native_copy_(out, dst)
+        else:
+            # Plain strided copy through the active backend's copy_ kernel.
+            out.copy_(dst)
     return out
 
 

@@ -334,6 +334,91 @@ def _mv_parts(A, B, P, M: tl.constexpr, K: tl.constexpr, BLOCK: tl.constexpr):
     tl.store(P + part * M + row, acc)
 
 
+def has_narrow_output(m: int, n: int, k: int) -> bool:
+    return (
+        4096 < k <= 8192
+        and m > 1
+        and 128 <= n <= 1536
+        and (m <= 128 or (n <= 256 and m * n <= 65536))
+    )
+
+
+def split_k_config(m: int, n: int, k: int) -> tuple[int, int, int, int, int] | None:
+    """Return tile M/N/K, the K slice length and warps for split-K GEMM."""
+    # Bound INT32 partials even for -128 * -128. The final reduction uses INT64.
+    if k > 131071 or (k >= 65536 and m >= 1024 and n >= 1024):
+        if m >= 1024 and n >= 1024:
+            return 256, 256, 128, 32768, 8
+        return 64, 128, 128, 32768, 4
+
+    # Replay hides the second launch cost. In eager mode it dominates the
+    # time saved by distributing a narrow output across more CUs.
+    if (
+        not has_narrow_output(m, n, k)
+        or not torch_device_fn.is_current_stream_capturing()
+    ):
+        return None
+    if n <= 256 and m * n <= 65536:
+        if m <= 16:
+            return 16, 16, 256, 512, 2
+        return 32, 64, 128, 512, 2
+    if m <= 16:
+        return 16, 32, 256, 1024, 1
+    return 32, 32, 128, 1536, 1
+
+
+def grouped_config(
+    m: int, n: int, k: int
+) -> tuple[int, int, int, int, int, int] | None:
+    """Return tile M/N/K, warps, stages and the number of M tiles per group."""
+    if has_narrow_output(m, n, k):
+        return 16, 16, 1024 if n <= 256 else 512, 1, 1, 0
+    if m <= 8 and n > 1024 and 1024 <= k <= 4096:
+        return (16 if n <= 16384 else 32), 64, 256, 4, 2, 0
+    if 2 <= m <= 8 and n >= 1024 and 4096 < k <= 32768:
+        return 32, 32, 256, 4, 2, 0
+    # Small output tiles need enough independent programs to fill the device.
+    if 2 <= m <= 64 and 512 <= n <= 1024 and 1024 <= k <= 2048:
+        return 16, 16, 512, 1, 1, 0
+    if 3 <= m <= 8 and 512 <= n <= 1024 and 2048 < k <= 4096:
+        return 16, 16, 256, 2, 2, 0
+    if 129 <= m <= 256 and 1024 <= n < 2048 and 4096 < k <= 8192:
+        return 32, 32, 256, 2, 1, 0
+
+    if m >= 8192 and n >= 2048 and 512 <= k < 1024:
+        # Reuse B across nearby rows without staging an entire short K.
+        return 64, 128, 128, 4, 1, 8
+    if k < 1024:
+        return None
+    if m >= 8192 and n >= 512:
+        if n < 1024:
+            return 256, 256, 128, 16, 2, 1
+        if n < 2048 and k <= 2048:
+            return 128, 128, 128, 8, 2, 8
+        if n >= 8192:
+            return 256, 512, 64, 16, 2, 8
+        return 256, 256, 128, 8, 2, 8
+    if m <= 64 or n < 1024 or (m < 256 and n < 2048):
+        return None
+    if m >= 4096:
+        return 128, 128, 128, 8, 2, 8
+    if m >= 2048 and n >= 2048:
+        return 256, 256, 128, 16, 2, 0
+    if m == 256:
+        if n <= 1024:
+            return 32, 64, 128, 4, 2, 0
+        if 16384 <= n <= 32768 and k < 4096:
+            return 256, 256, 128, 16, 2, 0
+        return 128, 128, 128, 4, 2, 0
+    if m < 256:
+        if k > 4096 or n <= 8192:
+            return 64, 64, 128, 4, 2, 0
+        return 128, 128, 256, 4, 1, 0
+    if m <= 512 and k == 1024:
+        return 64, 64, 128, 4, 1, 0
+    return 64, 128, 128, 4, 1 if m >= 2048 else 2, 0
+
+
 def _launch_prequantized(aq, bq, sa, sb, out, m, n, k, bias):
     epilogue = dict(
         Bias=bias,
@@ -358,79 +443,12 @@ def _launch_prequantized(aq, bq, sa, sb, out, m, n, k, bias):
         _prequant_vector[(triton.cdiv(n, 2),)](
             aq, bq, sa, sb, out, m, n, k, 2, 8192, num_warps=4, **epilogue
         )
-    elif m <= 8 and n > 1024 and 1024 <= k <= 4096 and n * k < 2**31:
-        bm = 16 if n <= 16384 else 32
-        _grouped_int8[(triton.cdiv(n, 64),)](
-            aq,
-            bq,
-            sa,
-            sb,
-            out,
-            m,
-            n,
-            k,
-            bm,
-            64,
-            256,
-            2,
-            0,
-            num_warps=4,
-            num_stages=2,
-            **epilogue,
-        )
-    elif 2 <= m <= 8 and n >= 1024 and 4096 < k <= 32768 and n * k < 2**31:
-        _grouped_int8[(triton.cdiv(n, 32),)](
-            aq,
-            bq,
-            sa,
-            sb,
-            out,
-            m,
-            n,
-            k,
-            32,
-            32,
-            256,
-            2,
-            0,
-            num_warps=4,
-            num_stages=2,
-            **epilogue,
-        )
-    elif 3 <= m <= 8 and 512 <= n <= 1024 and 1024 <= k <= 4096:
-        _grouped_int8[(triton.cdiv(n, 16),)](
-            aq,
-            bq,
-            sa,
-            sb,
-            out,
-            m,
-            n,
-            k,
-            16,
-            16,
-            256,
-            2,
-            0,
-            num_warps=2,
-            num_stages=2,
-            **epilogue,
-        )
-    elif m <= 8 and n <= 1024 and 1024 <= k <= 4096:
-        bn = 1 if m >= 3 else 2
-        _prequant_vector[(triton.cdiv(n, bn),)](
-            aq, bq, sa, sb, out, m, n, k, bn, 4096, num_warps=4, **epilogue
-        )
-    elif k > 131071 or (k >= 65536 and m >= 1024 and n >= 1024):
-        # Even -128 * -128 cannot overflow a chunk's INT32 accumulator.
-        # INT64 reduction preserves the integer result across long K. Splitting
-        # also exposes more parallel work for large tiles with few output blocks.
-        chunk = 32768
+    elif (split := split_k_config(m, n, k)) is not None:
+        bm, bn, bk, chunk, nw = split
         parts = triton.cdiv(k, chunk)
         partial = torch.empty((parts, m, n), device=aq.device, dtype=torch.int32)
-        bm, bn, nw = (256, 256, 8) if m >= 1024 and n >= 1024 else (64, 128, 4)
         _split_mm[(triton.cdiv(m, bm), triton.cdiv(n, bn), parts)](
-            aq, bq, partial, m, n, k, bm, bn, 128, chunk, 2, num_warps=nw, num_stages=2
+            aq, bq, partial, m, n, k, bm, bn, bk, chunk, 2, num_warps=nw, num_stages=2
         )
         _split_reduce[(triton.cdiv(m * n, 256),)](
             partial, sa, sb, out, m, n, parts, 256, num_warps=4, **epilogue
@@ -452,34 +470,8 @@ def _launch_prequantized(aq, bq, sa, sb, out, m, n, k, bias):
             num_stages=1,
             **epilogue,
         )
-    elif (m >= 65 and n >= 1024 and k >= 1024 and (m >= 256 or n >= 2048)) or (
-        m >= 8192 and 512 <= n < 1024 and k >= 1024
-    ):
-        if m >= 8192:
-            if n < 1024:
-                bm, bn, bk, nw, st, group = 256, 256, 128, 16, 2, 1
-            elif n >= 8192:
-                bm, bn, bk, nw, st, group = 256, 512, 64, 16, 2, 8
-            else:
-                bm, bn, bk, nw, st, group = 256, 256, 128, 8, 2, 8
-        elif m >= 4096:
-            bm, bn, bk, nw, st, group = 128, 128, 128, 8, 2, 8
-        elif m >= 2048 and n >= 2048:
-            bm, bn, bk, nw, st, group = 256, 256, 128, 16, 2, 0
-        elif m == 256:
-            if n <= 1024:
-                bm, bn, bk, nw, st, group = 32, 64, 128, 4, 2, 0
-            elif 16384 <= n <= 32768 and k < 4096:
-                bm, bn, bk, nw, st, group = 256, 256, 128, 16, 2, 0
-            else:
-                bm, bn, bk, nw, st, group = 128, 128, 128, 4, 2, 0
-        elif m < 256:
-            if k > 4096 or n <= 8192:
-                bm, bn, bk, nw, st, group = 64, 64, 128, 4, 2, 0
-            else:
-                bm, bn, bk, nw, st, group = 128, 128, 256, 4, 1, 0
-        else:
-            bm, bn, bk, nw, st, group = 64, 128, 128, 4, 1 if m >= 2048 else 2, 0
+    elif (grouped := grouped_config(m, n, k)) is not None:
+        bm, bn, bk, nw, st, group = grouped
         _grouped_int8[(triton.cdiv(m, bm) * triton.cdiv(n, bn),)](
             aq,
             bq,
@@ -497,6 +489,11 @@ def _launch_prequantized(aq, bq, sa, sb, out, m, n, k, bias):
             num_warps=nw,
             num_stages=st,
             **epilogue,
+        )
+    elif m <= 8 and n <= 1024 and 1024 <= k <= 4096:
+        bn = 1 if m >= 3 else 2
+        _prequant_vector[(triton.cdiv(n, bn),)](
+            aq, bq, sa, sb, out, m, n, k, bn, 4096, num_warps=4, **epilogue
         )
     else:
         bm, bn = (64, 128) if m >= 1024 else (32, 64)

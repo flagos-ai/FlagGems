@@ -2036,7 +2036,7 @@ def linalg_lstsq_backward(
 
 class _LinalgLstsq(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, A, b, rcond, driver):
+    def forward(ctx, A, b, rcond, driver, forward_impl, factor_impl):
         # The normal-equation VJP magnifies factorization roundoff. Accumulate
         # in fp64 where the backend supports it, retaining the public dtype.
         compute_dtype = (
@@ -2046,7 +2046,7 @@ class _LinalgLstsq(torch.autograd.Function):
         )
         compute_A = A.to(compute_dtype)
         compute_b = b.to(compute_dtype)
-        solution, residuals, rank, singular_values = _linalg_lstsq_forward(
+        solution, residuals, rank, singular_values = forward_impl(
             compute_A, compute_b, rcond, driver
         )
         ctx.set_materialize_grads(False)
@@ -2063,7 +2063,7 @@ class _LinalgLstsq(torch.autograd.Function):
                 if m >= n
                 else af.mT.clone(memory_format=torch.contiguous_format)
             )
-            R = _bwd_qr_R(scratch, min(m, n))
+            R = factor_impl(scratch, min(m, n))
         ctx.save_for_backward(compute_A, compute_b, solution, R)
         singular_values = singular_values.to(A.dtype)
         ctx.mark_non_differentiable(rank, singular_values)
@@ -2088,7 +2088,7 @@ class _LinalgLstsq(torch.autograd.Function):
             input_dtype=ctx.input_dtype,
             _plan=ctx.plan,
         )
-        return grad_A, grad_B, None, None
+        return grad_A, grad_B, None, None, None, None
 
 
 def linalg_lstsq(A, b, rcond=None, driver=None):
@@ -2102,5 +2102,5 @@ def linalg_lstsq(A, b, rcond=None, driver=None):
         and driver in (None, "gels")
         and _lstsq_plan(A, b) is not None
     ):
-        return _LinalgLstsq.apply(A, b, rcond, driver)
+        return _LinalgLstsq.apply(A, b, rcond, driver, _linalg_lstsq_forward, _bwd_qr_R)
     return _linalg_lstsq_forward(A, b, rcond, driver)

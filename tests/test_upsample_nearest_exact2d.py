@@ -14,7 +14,9 @@ def test_upsample_nearest_exact2d(shape, dtype, factor):
     x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_x = utils.to_reference(x)
     out_size = [shape[2] * factor, shape[3] * factor]
-    ref_out = torch.ops.aten._upsample_nearest_exact2d(ref_x, out_size, None, None)
+    ref_out = torch.ops.aten._upsample_nearest_exact2d(
+        ref_x, out_size, scales_h=None, scales_w=None
+    )
     res_out = flag_gems._upsample_nearest_exact2d(x, out_size, None, None)
     utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -33,7 +35,7 @@ def test_upsample_nearest_exact2d_out(shape, dtype, factor):
     out_shape = (shape[0], shape[1], out_size[0], out_size[1])
     ref_out = torch.empty(out_shape, dtype=dtype, device=ref_x.device)
     torch.ops.aten._upsample_nearest_exact2d.out(
-        ref_x, out_size, None, None, out=ref_out
+        ref_x, out_size, scales_h=None, scales_w=None, out=ref_out
     )
     out = torch.empty(out_shape, dtype=dtype, device=flag_gems.device)
     res_out = flag_gems._upsample_nearest_exact2d_out(x, out_size, None, None, out=out)

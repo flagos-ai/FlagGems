@@ -334,6 +334,28 @@ _index_put_func = IndexPutFunction()
 def index_put(inp, indices, values, accumulate=False):
     logger.debug("GEMS_MTHREADS INDEX_PUT")
 
+    if (
+        torch.is_grad_enabled()
+        and isinstance(inp, torch.Tensor)
+        and (
+            inp.requires_grad
+            or (isinstance(values, torch.Tensor) and values.requires_grad)
+        )
+    ):
+        # This Torch build has no standalone ``aten::_index_put_impl_backward_``
+        # schema, so a differentiable forward is routed through the FlagGems
+        # autograd bridge to reach the Triton backward kernel. Without it the
+        # forward runs as a bare clone plus a Triton kernel, which leaves
+        # ``inp`` and ``values`` outside the autograd graph and makes
+        # ``torch.autograd.grad`` raise "not used in the graph". The generic
+        # kernel carries the same bridge from #9399; this backend override
+        # did not pick it up.
+        from flag_gems.ops.index_put_impl_backward_ import IndexPutImplBackwardFunction
+
+        return IndexPutImplBackwardFunction.apply(
+            inp.clone(), list(indices), values, accumulate
+        )
+
     indices = list(indices)
     if len(indices) == 1 and indices[0].dtype == torch.bool:
         mask = indices[0]
@@ -433,7 +455,22 @@ def index_put(inp, indices, values, accumulate=False):
     else:
         values = values.broadcast_to(target_shape)
 
-    _index_put_func(inp_view, tensors, values, accumulate)
+    if accumulate and inp_view.dtype in (torch.float16, torch.bfloat16):
+        # In-place atomics on a half-precision destination round on every
+        # addition, and the atomic order is unspecified, so duplicate indices
+        # both drift from the reference and make the result run-dependent.
+        # Accumulate in fp32 and cast back once; the cast copy is itself a
+        # FlagGems kernel, and atomic_add casts the loaded values to the
+        # destination dtype (fp32 here). See Issue #7205.
+        from flag_gems.ops.copy import copy_ as _copy_
+
+        work = torch.empty(inp_view.shape, dtype=torch.float32, device=inp_view.device)
+        _copy_(work, inp_view)
+        _index_put_func(work, tensors, values, accumulate)
+        _copy_(inp_view, work)
+    else:
+        _index_put_func(inp_view, tensors, values, accumulate)
+
     return out
 
 
@@ -538,7 +575,22 @@ def index_put_(inp, indices, values, accumulate=False):
     else:
         values = values.broadcast_to(target_shape)
 
-    _index_put_func(inp_view, tensors, values, accumulate)
+    if accumulate and inp_view.dtype in (torch.float16, torch.bfloat16):
+        # In-place atomics on a half-precision destination round on every
+        # addition, and the atomic order is unspecified, so duplicate indices
+        # both drift from the reference and make the result run-dependent.
+        # Accumulate in fp32 and cast back once; the cast copy is itself a
+        # FlagGems kernel, and atomic_add casts the loaded values to the
+        # destination dtype (fp32 here). See Issue #7205.
+        from flag_gems.ops.copy import copy_ as _copy_
+
+        work = torch.empty(inp_view.shape, dtype=torch.float32, device=inp_view.device)
+        _copy_(work, inp_view)
+        _index_put_func(work, tensors, values, accumulate)
+        _copy_(inp_view, work)
+    else:
+        _index_put_func(inp_view, tensors, values, accumulate)
+
     return inp
 
 
@@ -644,5 +696,20 @@ def _index_put_impl_(inp, indices, values, accumulate=False, unsafe=False):
     else:
         values = values.broadcast_to(target_shape)
 
-    _index_put_func(inp_view, tensors, values, accumulate)
+    if accumulate and inp_view.dtype in (torch.float16, torch.bfloat16):
+        # In-place atomics on a half-precision destination round on every
+        # addition, and the atomic order is unspecified, so duplicate indices
+        # both drift from the reference and make the result run-dependent.
+        # Accumulate in fp32 and cast back once; the cast copy is itself a
+        # FlagGems kernel, and atomic_add casts the loaded values to the
+        # destination dtype (fp32 here). See Issue #7205.
+        from flag_gems.ops.copy import copy_ as _copy_
+
+        work = torch.empty(inp_view.shape, dtype=torch.float32, device=inp_view.device)
+        _copy_(work, inp_view)
+        _index_put_func(work, tensors, values, accumulate)
+        _copy_(inp_view, work)
+    else:
+        _index_put_func(inp_view, tensors, values, accumulate)
+
     return inp
