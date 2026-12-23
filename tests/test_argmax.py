@@ -65,6 +65,9 @@ def test_argmax(shape, dim, keepdim, dtype):
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
     ref_inp = utils.to_reference(inp)
+    if cfg.TO_CPU and flag_gems.vendor_name == "ascend" and dim is None and keepdim:
+        # torch_npu retains the flattened dimension for a global argmax.
+        ref_inp = ref_inp.flatten()
 
     ref_out = torch.argmax(ref_inp, dim=dim, keepdim=keepdim)
     res_out = flag_gems.argmax(inp, dim=dim, keepdim=keepdim)
