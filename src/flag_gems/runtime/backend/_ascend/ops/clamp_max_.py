@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.clamp_max import _convert_scalar
+from flag_gems.ops.clamp_max import clamp_max_ as generic_clamp_max_
 from flag_gems.utils.scalar_promotion import (
     FP8_STORAGE_DTYPES,
     checked_clamp_scalar,
@@ -68,6 +69,12 @@ def clamp_max_bp(in_ptr, N, max_value, BLOCK: tl.constexpr):
 
 def clamp_max_(A, max_value):
     logger.debug("GEMS_ASCEND CLAMP_MAX_")
+    if not isinstance(max_value, torch.Tensor) and (
+        A.dtype == torch.float64 or not A.is_contiguous()
+    ):
+        # The tuned kernels assume flat storage and Ascend cannot broadcast an
+        # FP64 scalar. The shared implementation preserves strides and bits.
+        return generic_clamp_max_(A, max_value)
     if not A.dtype.is_floating_point and isinstance(max_value, (int, float)):
         validate_inplace_cast(A, max_value)
     if (
