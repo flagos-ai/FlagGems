@@ -55,15 +55,17 @@ refer to the latest PR commit.
 | `status/needs-info` | Required PR description sections are missing or the required check has not passed. |
 | `status/stale` | Inactivity lifecycle warning is active; see the 60-day / 30-day rules below. |
 
-The check named **`backend-tests / ascend-cann900 / test`** only contributes
-to `status/ci-failed` when the PR has the **`vendor/Ascend`** label. Without
-that label, its failure is ignored by patrol. Other failed checks still count.
-This changes patrol classification only; it does not change workflow results
-or branch protection rules.
+Patrol applies the following check exclusions during classification (these affect
+patrol classification only and do not alter workflow results or branch protection
+rules):
 
-**`unittest-required`** is completely excluded from CI classification, including substantive-check counting.
-Failures of **`backend-tests / enflame-tops1929 / test`** are ignored by patrol
-for all PRs, regardless of vendor labels. Other Enflame checks still count.
+- **`backend-tests / ascend-cann900 / test`**: failures contribute to
+  `status/ci-failed` only when the PR carries the **`vendor/Ascend`** label;
+  otherwise they are ignored. Other failed checks still count.
+- **`backend-tests / enflame-tops1929 / test`**: failures are ignored for all
+  PRs regardless of vendor labels. Other Enflame checks still count.
+- **`unittest-required`**: completely excluded from CI classification, including
+  substantive-check counting.
 
 Description validation respects the PR template rollout date: PRs created
 before the template took effect are exempt from its required sections.
@@ -72,53 +74,65 @@ Patrol classifications guide triage; maintainers still decide whether to merge.
 ## Initial review, changes, and re-review
 
 - `status/needs-review`: no human review is recorded; awaiting initial review.
-- `status/changes-requested`: feedback awaits author action. Every unresolved thread
-  needs a reply to its latest human comment or a newer author-attributed head commit.
-  Answering only some threads is insufficient.
+- `status/changes-requested`: feedback awaits author action. Every unresolved
+  thread needs a reply to its latest human comment or a newer author-attributed
+  head commit; answering only some threads is insufficient.
 - `status/needs-rereview`: all blocking feedback has been answered, resolved, or
   followed by an author update; also applies when a human review already exists
-  without outstanding author actions. New reviewer follow-up returns it to changes-requested.
+  with no outstanding author actions. New reviewer follow-up returns the PR to
+  `status/changes-requested`.
 
-Formal `CHANGES_REQUESTED` reviews require a later author response/commit, or all
-threads resolved. Bot replies do not count; missing or truncated blocking data
-stays conservative. A reply/update is a signal for re-review, not acceptance of
-the fix. Patrol does not resolve discussions, dismiss reviews, or replace GitHub
-approval gates. CI failures take precedence over awaiting re-review.
+Formal `CHANGES_REQUESTED` reviews require a later author response or commit,
+or all review threads to be resolved. Bot replies do not count, and when review
+or thread data is missing or truncated, patrol conservatively keeps
+`status/changes-requested`. An author reply or update signals readiness for
+re-review rather than acceptance of the fix. Patrol does not resolve
+discussions, dismiss reviews, or replace GitHub approval gates. CI failures
+take precedence over awaiting re-review.
 
 ## Automatic CI approval
 
-Each scan checks non-draft PRs for matching `pull_request` runs on the current
-commit, independently of category or author association. It approves each run
-with `action_required` and no jobs once per scan, after rechecking open state,
-draft state, and head commit. It does not rerun completed test failures.
+Each scan checks non-draft PRs for matching `pull_request` workflow runs on the
+current head commit, independently of status category or author association.
+Once per scan, patrol approves each waiting run whose conclusion is
+`action_required` and that has no jobs yet, after rechecking that the PR is
+still open, non-draft, and at the same head commit. Completed test failures are
+not rerun through this path.
 
 ## Inactivity reminders, stale status, and closure
 
-All periods below use elapsed UTC days; **one month means 30 days**. Each scan
-first computes the ordinary status, then applies this lifecycle:
+All periods below are measured in elapsed UTC days (**one month means 30 days**).
+Each scan first computes the PR's ordinary status, then applies this lifecycle:
 
 | Starting category | Reminder and stale transition | Automatic closure |
 |---|---|---|
-| `status/needs-review`, `status/needs-rereview`, `status/ready-to-merge` | At least 60 days without human activity: mark `status/stale` and post a stale warning. | After 30 more days without human activity from the stale warning. |
-| `status/draft`, `status/needs-cla`, `status/needs-rebase`, `status/changes-requested`, `status/ci-failed`, `status/needs-info` | Post an action reminder when first encountered. After 30 days without human activity: mark `status/stale` and post a new stale warning. | After another 30 days without human activity from the stale warning. |
-| `status/first-time-contributor`, `status/no-ci-results` | Not automatically aged or closed by this lifecycle; investigate CI execution. | None. |
+| `status/needs-review`, `status/needs-rereview`, `status/ready-to-merge` | After at least 60 days without human activity: mark `status/stale` and post a stale warning. | After 30 more days without human activity following the stale warning. |
+| `status/draft`, `status/needs-cla`, `status/needs-rebase`, `status/changes-requested`, `status/ci-failed`, `status/needs-info` | Post an action reminder when first encountered. After 30 days without human activity: mark `status/stale` and post a stale warning. | After 30 more days without human activity following the stale warning. |
+| `status/first-time-contributor`, `status/no-ci-results` | Not automatically aged or closed by this lifecycle; investigate CI execution instead. | None. |
 
-Human comments/edits, reviews, attributed commits, and supported manual metadata
-actions reset the lifecycle; bot updates do not. A changed problem category starts
-a new action-reminder period. If problems are resolved before becoming stale,
-the PR follows its new category's rules. Once stale, the warning remains active
-while there is no new human activity, even if its underlying problem persists.
-Every PR still has exactly one status label; stale replaces the ordinary status.
-The dashboard table and stale list reflect this mutually exclusive classification.
+Lifecycle behavior and safeguards:
 
-Reminder times are persisted in dedicated bot comments, separately from the
-status card. The clock starts at the actual comment creation time, not the PR
-creation time, label age, or an older status card. Existing stale labels without
-a lifecycle warning receive a new warning and a full 30-day grace period.
-History is paginated and only the GitHub Actions bot's lifecycle comments count.
-Immediately before closure patrol refreshes the head, open state, and human
-activity; changed PRs are skipped. It closes PRs without deleting branches.
-The old `activity/stale` label is removed during synchronization.
+- **Activity resets**: Human comments, comment/PR edits, reviews,
+  author-attributed commits, and supported manual metadata events reset the
+  inactivity clock; bot updates do not.
+- **Category transitions**: Moving to a different problem category starts a new
+  action-reminder period. If problems are resolved before the PR becomes stale,
+  it follows its new category's rules. Once marked `status/stale`, the stale
+  countdown continues while there is no new human activity, even if the
+  underlying problem persists.
+- **Single label**: Every PR keeps exactly one `status/*` label; `status/stale`
+  replaces the ordinary status in both the dashboard table and the stale list.
+- **Dedicated reminder comments**: Lifecycle timestamps are persisted in
+  separate bot comments rather than the status card. The clock starts at the
+  comment's creation time—not the PR creation time, label age, or an older
+  status card. PRs that already carry `status/stale` without a lifecycle
+  warning receive a new warning and a full 30-day grace period.
+- **Safety checks before closure**: Comment history is paginated, and only
+  lifecycle comments from the GitHub Actions bot count. Immediately before
+  closing a PR, patrol refreshes its head commit, open state, and human
+  activity, skipping closure if anything changed. Closing a PR does not delete
+  its branch. The legacy `activity/stale` label is removed during label
+  synchronization.
 
 ## Manual runs
 
@@ -126,18 +140,19 @@ Select **Actions → pr-patrol → Run workflow**:
 
 | Input | Default | Effect |
 |---|---|---|
-| `dry_run` | `false` | Preview classifications and lifecycle actions; no labels, comments, approvals, closure, or Feishu messages are written. |
-| `comment` | `true` | Create/update ordinary status cards. This does not disable dedicated lifecycle reminders or automatic closure. |
-| `dashboard` | `true` | Create/update the dashboard issue. |
+| `dry_run` | `false` | Preview classifications and lifecycle actions without writing labels, comments, CI approvals, PR closures, or Feishu messages. |
+| `comment` | `true` | Create or update ordinary status cards; does not disable dedicated lifecycle reminders or automatic closure. |
+| `dashboard` | `true` | Create or update the dashboard issue. |
 
 The workflow enables label synchronization, CI approval, and the inactivity
-lifecycle on scheduled and manual runs. For direct script execution, add
-`--inactivity` to enable reminders, stale transitions, and closure; `--comment`
-only controls status cards. For a read-only workflow preview:
+lifecycle on both scheduled and manual runs. When running the script directly,
+pass `--inactivity` to enable reminders, stale transitions, and closure
+(`--comment` only controls ordinary status cards). For a read-only workflow
+preview:
 
 ```bash
 gh workflow run pr-patrol.yaml -f dry_run=true
 ```
 
-After merging patrol changes, start a new run on `master` to use the new code.
-Rerunning an older run uses its original revision.
+After merging patrol changes, start a new run on `master` to use the new code;
+rerunning an older run uses its original revision.
