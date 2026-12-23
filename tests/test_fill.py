@@ -390,3 +390,16 @@ def test_fill_tensor_strided_view(shape, slc, dtype):
     flag_gems.fill_tensor_(x_view, value_tensor)
 
     utils.gems_assert_equal(x, ref_x)
+
+
+@pytest.mark.fill_scalar
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+def test_evas_fill_word_offset_limit():
+    if hasattr(torch.lpu, "mem_get_info") and torch.lpu.mem_get_info()[0] < 10 * 2**30:
+        pytest.skip("requires space for an 8 GiB int64 tensor and workspace")
+    n = (1 << 30) + 1
+    x = torch.empty(n, device=flag_gems.device, dtype=torch.int64)
+    value = -(2**42) + 19
+    flag_gems.fill_scalar_(x, value)
+    for start in (0, (1 << 29) - 1, n - 2):
+        utils.gems_assert_equal(x[start : start + 2], torch.full((2,), value))
