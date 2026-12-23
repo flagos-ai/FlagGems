@@ -79,4 +79,5 @@ def bitwise_right_shift(self, other, *, out=None):
 
 
 def bitwise_right_shift_(self, other, *, out=None):
+    logger.debug("GEMS_KUNLUNXIN BITWISE_RIGHT_SHIFT_")
     return _right_shift_kernel(self, other, out0=self)

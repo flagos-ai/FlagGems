@@ -152,6 +152,7 @@ class Relu(torch.autograd.Function):
 
 
 def relu(A):
+    logger.debug("GEMS_SPACEMIT RELU")
     return Relu.apply(A)
 
 

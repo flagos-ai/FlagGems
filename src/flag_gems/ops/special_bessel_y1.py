@@ -390,6 +390,18 @@ def _launch(x, out, n):
 
 def special_bessel_y1(A):
     logger.debug("GEMS SPECIAL_BESSEL_Y1")
+    # ATen has no bessel_y1 CUDA kernel for float8 and raises NotImplementedError;
+    # the FlagGems contract matches special_psi: reject fp8 input.
+    if A.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        raise TypeError(
+            f"special_bessel_y1: unsupported dtype {A.dtype}, only float32 and float64 are supported"
+        )
+    # ATen promotes integral inputs to float32 (wrapped-number semantics) and
+    # only rejects non-floating dtypes.
+    # The libdevice path stores back into the input dtype, so upcast the input
+    # before dispatching: int8 in, float32 out, matching ATen.
+    if A.dtype in (torch.int8, torch.uint8):
+        A = A.float()
     if A.dtype != torch.float32:
         # float64 needs the libdevice path for its tighter tolerance; every
         # other dtype keeps the previous promotion/validation behaviour.

@@ -260,7 +260,7 @@ def _counter_increment(N):
 
 
 def uniform_(self, from_=0.0, to=1.0, *, generator=None):
-    logger.debug("GEMS UNIFORM")
+    logger.debug("GEMS_ASCEND UNIFORM_")
     N = volume(self.shape)
     grid_fn = lambda meta: (min(triton.cdiv(N, meta["BLOCK"] * UNROLL), _MAX_GRID_X),)
 
@@ -286,7 +286,7 @@ def uniform_(self, from_=0.0, to=1.0, *, generator=None):
 
 
 def uniform(self, from_=0.0, to=1.0, *, generator=None):
-    logger.debug("GEMS UNIFORM")
+    logger.debug("GEMS_ASCEND UNIFORM")
     # aten::uniform rejects an empty interval before launch; mirror that so
     # from > to raises instead of silently producing out-of-range values.
     if from_ > to:

@@ -25,9 +25,13 @@ single launch through a fixed table of pointer slots; views keep a
 rank-specialised strided kernel and are launched one at a time.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 16384
 # The strided kernel keeps int64 index/address vectors (8 bytes/element), so a
@@ -268,6 +272,7 @@ def _launch_multi(chunk, other, is_f64):
 # entry point
 # --------------------------------------------------------------------------- #
 def foreach_div_tensor_(self, other):
+    logger.debug("GEMS_ASCEND FOREACH_DIV_TENSOR_")
     if not isinstance(other, torch.Tensor):
         raise TypeError("_foreach_div_.Tensor expects a Tensor divisor")
     if other.numel() != 1:

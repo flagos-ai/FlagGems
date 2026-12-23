@@ -16,10 +16,7 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.deprecated.DSA.indexer_k_tiled import (
-    triton_lighting_indexer_k_tiled_interface,
-)
-from tests.test_DSA.test_indexer_k_tiled import (
+from tests.deprecated.test_DSA.test_indexer_k_tiled import (
     make_lighting_indexer_input,
     reference_lighting_indexer_implementation,
 )
@@ -66,11 +63,11 @@ def test_triton_lighting_indexer_k_tiled_interface():
     bench = LightingIndexerBenchmark(
         op_name="triton_lighting_indexer_k_tiled_interface",
         # Baseline reuses the torch reference from
-        # tests/test_DSA/torch_src/fp8_lighting_indexer.py (per-head einsum,
-        # relu and weighted reduction): the same semantic reference the
+        # tests/deprecated/test_DSA/torch_src/fp8_lighting_indexer.py (per-head
+        # einsum, relu and weighted reduction): the same semantic reference the
         # accuracy gate uses.
         torch_op=reference_lighting_indexer_logits,
         dtypes=[torch.bfloat16],
     )
-    bench.set_gems(triton_lighting_indexer_k_tiled_interface)
+    bench.set_gems(flag_gems.triton_lighting_indexer_k_tiled_interface)
     bench.run()

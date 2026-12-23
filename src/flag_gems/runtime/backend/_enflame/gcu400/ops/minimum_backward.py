@@ -244,7 +244,7 @@ def _minimum_backward_general(grad, x, y, needs):
 
 def minimum_backward(grad_output, x, y, needs_input_grad=(True, True)):
     """Return first-order gradients for the requested minimum operands."""
-    logger.debug("GEMS_ENFLAME MINIMUM_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 MINIMUM_BACKWARD")
     if not any(needs_input_grad):
         return None, None
     if _fused_supported(grad_output, x, y):

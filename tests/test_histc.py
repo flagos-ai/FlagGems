@@ -17,8 +17,9 @@ import torch
 
 import flag_gems
 
+from . import accuracy_utils as utils
 from . import conftest as cfg
-from .accuracy_utils import gems_assert_close, to_reference
+from .accuracy_utils import gems_assert_close
 
 if cfg.QUICK_MODE:
     HISTC_SHAPES = [(64,), (100, 100)]
@@ -26,7 +27,11 @@ if cfg.QUICK_MODE:
 else:
     HISTC_SHAPES = [(64,), (1024,), (4096,), (100, 100), (32, 64, 16)]
     HISTC_BINS = [10, 50, 100]
-HISTC_DTYPES = [torch.float32]
+HISTC_DTYPES = [torch.float32] + utils.BYTE_DTYPES
+
+# ATen's CUDA histc returns the histogram in the input dtype for integer
+# inputs; the gems kernel accumulates in fp32 scratch and casts back, so the
+# byte-dtype cases below exercise exactly that path.
 
 
 def make_histc_input(
@@ -44,8 +49,12 @@ def make_histc_input(
 
     # Keep values deterministic and away from histc bin boundaries, where tiny
     # rounding differences can move one element into an adjacent bin.
+    # The bucket arithmetic is float; for byte dtypes it is quantised back to
+    # the requested dtype afterwards so the histogram runs on that dtype.
     bucket_ids = torch.arange(numel, device=device) % 100
     inp = min_val + (bucket_ids.to(dtype) + 0.5) * ((max_val - min_val) / 100)
+    if not dtype.is_floating_point or dtype is torch.float16:
+        inp = inp.to(dtype)
     inp = inp.reshape(shape)
 
     if include_endpoints and numel >= 2:
@@ -54,8 +63,14 @@ def make_histc_input(
         flat[1] = max_val
     elif include_outliers and numel >= 2:
         flat = inp.reshape(-1)
-        flat[0] = min_val - 0.5
-        flat[1] = max_val + 0.5
+        if dtype.is_floating_point:
+            flat[0] = min_val - 0.5
+            flat[1] = max_val + 0.5
+        else:
+            # Integer dtypes cannot represent half-step outliers; whole-value
+            # outliers below/above the range play the same role.
+            flat[0] = int(min_val) - 1
+            flat[1] = int(max_val) + 1
 
     return inp
 
@@ -68,8 +83,12 @@ def test_accuracy_histc(shape, bins, dtype):
     inp = make_histc_input(
         shape, dtype, flag_gems.device, 0.0, 10.0, include_endpoints=True
     )
-    ref_inp = to_reference(inp)
-    ref_out = torch.histc(ref_inp, bins=bins, min=0, max=0)
+    # histc is CUDA-only in ATen for integer dtypes ("histogram_cpu" not
+    # implemented for 'Char'/'Byte'), so the reference runs on the same tensor
+    # without the CPU move that to_reference would apply.
+    ref_out = torch.histc(inp, bins=bins, min=0, max=0).cpu()
+    res_out = flag_gems.histc(inp, bins=bins, min=0, max=0)
+    gems_assert_close(res_out, ref_out, dtype)
     res_out = flag_gems.histc(inp, bins=bins, min=0, max=0)
     gems_assert_close(res_out, ref_out, dtype)
 
@@ -82,7 +101,7 @@ def test_accuracy_histc_with_range(shape, bins, dtype):
     inp = make_histc_input(
         shape, dtype, flag_gems.device, 0.0, 10.0, include_outliers=True
     )
-    ref_inp = to_reference(inp)
-    ref_out = torch.histc(ref_inp, bins=bins, min=0, max=10)
+    # Same as above: integer histc has no CPU reference implementation.
+    ref_out = torch.histc(inp, bins=bins, min=0, max=10).cpu()
     res_out = flag_gems.histc(inp, bins=bins, min=0, max=10)
     gems_assert_close(res_out, ref_out, dtype)

@@ -168,7 +168,7 @@ def _launch_heaviside_flat(x_flat, v_flat, n_elements, scalar_v):
 
 
 def heaviside_(self: torch.Tensor, values: torch.Tensor):
-    logger.debug("GEMS_ENFLAME HEAVISIDE_")
+    logger.debug("GEMS_ENFLAME_GCU400 HEAVISIDE_")
 
     if not torch.is_tensor(values):
         v_tensor = torch.as_tensor(values, device=self.device, dtype=self.dtype)

@@ -180,6 +180,28 @@ def test_cudnn_batch_norm_out(dtype, training, shape, layout):
 
 
 @pytest.mark.cudnn_batch_norm
+@pytest.mark.parametrize("shape", [(2, 4, 64), (3, 4, 17)])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_cudnn_batch_norm_constant_running_var(shape, dtype):
+    args = list(_inputs(shape, dtype))
+    args[0].fill_(13)
+    args[3].fill_(7)
+    args[4].fill_(3)
+    ref = _reference(args, True, 1.0, 1e-5)
+    result = flag_gems.cudnn_batch_norm(*args, True, 1.0, 1e-5)
+    _check(args, result, ref, True)
+    # A constant channel has zero variance; inverting a rounded inverse std
+    # must not turn it into a negative running variance.
+    assert bool((args[4] >= 0).all())
+    torch.testing.assert_close(
+        args[4].cpu().double(),
+        torch.zeros_like(args[4]).cpu().double(),
+        atol=1e-6,
+        rtol=0,
+    )
+
+
+@pytest.mark.cudnn_batch_norm
 @pytest.mark.parametrize("kind", ["constant", "offset", "nan", "inf"])
 def test_cudnn_batch_norm_adversarial(kind):
     args = list(_inputs((3, 4, 2051), torch.float32))

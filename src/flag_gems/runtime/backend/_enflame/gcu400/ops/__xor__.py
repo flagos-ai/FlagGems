@@ -33,25 +33,25 @@ def xor(A, B):
     ``__xor__.Tensor`` and ``bitwise_xor.Tensor`` are the same operation's two
     entry points in ATen (verified numerically and by schema).
     """
-    logger.debug("GEMS_ENFLAME XOR")
+    logger.debug("GEMS_ENFLAME_GCU400 XOR")
     return bitwise_xor_tensor(A, B)
 
 
 def xor_(A, B):
-    logger.debug("GEMS_ENFLAME XOR_")
+    logger.debug("GEMS_ENFLAME_GCU400 XOR_")
     return bitwise_xor_tensor_(A, B)
 
 
 def xor_scalar(A, B):
-    logger.debug("GEMS_ENFLAME XOR_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 XOR_SCALAR")
     return bitwise_xor_scalar(A, B)
 
 
 def xor_scalar_(A, B):
-    logger.debug("GEMS_ENFLAME XOR_SCALAR_")
+    logger.debug("GEMS_ENFLAME_GCU400 XOR_SCALAR_")
     return bitwise_xor_scalar_(A, B)
 
 
 def xor_scalar_tensor(A, B):
-    logger.debug("GEMS_ENFLAME XOR_SCALAR_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 XOR_SCALAR_TENSOR")
     return bitwise_xor_scalar_tensor(A, B)

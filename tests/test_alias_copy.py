@@ -81,3 +81,28 @@ def test_alias_copy_out_empty(dtype):
 
     assert res_out is out
     utils.gems_assert_equal(res_out, ref_out)
+
+
+def _make_low_precision_input(shape, dtype):
+    """fp8/integer inputs have no direct GPU random init; sample in fp32 and cast."""
+    if dtype in utils.BYTE_DTYPES:
+        return utils.randint_in_range(shape, dtype).to(flag_gems.device)
+    # FP8_DTYPES is arch-gated in accuracy_utils.py; native alias_copy accepts
+    # fp8 on CUDA, so the copy path is expected to as well.
+    return torch.randn(shape, dtype=torch.float32, device=flag_gems.device).to(dtype)
+
+
+LOW_PRECISION_DTYPES = utils.BYTE_DTYPES + utils.FP8_DTYPES
+
+
+@pytest.mark.alias_copy
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", LOW_PRECISION_DTYPES)
+def test_alias_copy_low_precision(shape, dtype):
+    # Native alias_copy accepts int8/uint8/fp8; reuse the float case with
+    # low-precision inputs.
+    inp = _make_low_precision_input(shape, dtype)
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch.ops.aten.alias_copy(ref_inp)
+    res_out = flag_gems.alias_copy(inp)
+    utils.gems_assert_equal(res_out, ref_out)

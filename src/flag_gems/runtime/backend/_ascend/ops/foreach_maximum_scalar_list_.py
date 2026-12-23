@@ -32,6 +32,7 @@ Layout strategy
   stride-decomposition kernel with a small tile so the UB budget is safe.
 """
 
+import logging
 import math
 import numbers
 import struct
@@ -39,6 +40,8 @@ import struct
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 8192
 _BLOCK_STRIDED = 256
@@ -396,6 +399,7 @@ def _launch_strided(t, sc, n):
 
 
 def foreach_maximum_scalar_list_(self, scalars):
+    logger.debug("GEMS_ASCEND FOREACH_MAXIMUM_SCALAR_LIST_")
     tensors = self if isinstance(self, (list, tuple)) else list(self)
     if isinstance(scalars, (list, tuple)):
         slist = scalars
