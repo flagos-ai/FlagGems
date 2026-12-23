@@ -1043,6 +1043,11 @@ from .softshrink import softshrink, softshrink_out
 from .sort import sort, sort_stable
 from .sparse_bsc_tensor_unsafe import sparse_bsc_tensor_unsafe  # noqa: F401
 from .sparse_compressed_tensor import sparse_compressed_tensor  # noqa: F401
+from .sparse_coo_tensor_with_dims_and_tensors import (  # noqa: F401
+    sparse_coo_tensor_with_dims_and_tensors,
+    sparse_coo_tensor_with_dims_and_tensors_backward,
+    sparse_coo_tensor_with_dims_and_tensors_out,
+)
 from .sparse_csr_prod import sparse_csr_prod, sparse_csr_prod_out  # noqa: F401
 from .sparse_sampled_addmm import (  # noqa: F401
     sparse_sampled_addmm,
@@ -2330,6 +2335,9 @@ __all__ = [
     "softshrink_out",
     "sort",
     "sort_stable",
+    "sparse_coo_tensor_with_dims_and_tensors",
+    "sparse_coo_tensor_with_dims_and_tensors_backward",
+    "sparse_coo_tensor_with_dims_and_tensors_out",
     "sparse_csr_prod",
     "sparse_csr_prod_out",
     "special_bessel_j0",
