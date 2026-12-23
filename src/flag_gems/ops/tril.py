@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
@@ -120,8 +121,9 @@ def _tril_flat_kernel(
     N: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     USE_INT64: tl.constexpr,
+    BLOCK_OFFSET: tl.constexpr = 0,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0) + BLOCK_OFFSET
     if USE_INT64:
         pid = pid.to(tl.int64)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -297,8 +299,9 @@ def _tril_inplace_zero_strided_flat_kernel(
     STRIDE_N: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     USE_INT64: tl.constexpr,
+    BLOCK_OFFSET: tl.constexpr = 0,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0) + BLOCK_OFFSET
     if USE_INT64:
         pid = pid.to(tl.int64)
     offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -442,6 +445,8 @@ def _can_use_strided_out_kernel(input: torch.Tensor, out: torch.Tensor):
 
 # CUDA limits grid.y and grid.z to 65535 blocks.
 _MAX_GRID_YZ = 65535
+# Ascend flattens all grid axes into a single coreDim.
+_ASCEND_MAX_GRID = 65535 if runtime.device.vendor_name == "ascend" else None
 _WIDE_EXACT_ROW_MIN_N = 2048
 _WIDE_EXACT_ROW_MAX_N = 8192
 _WIDE_EXACT_ROW_MIN_ROWS = 256
@@ -472,6 +477,24 @@ def _wide_exact_row_warps(N: int):
     return 4
 
 
+def _exceeds_ascend_grid(grid):
+    return _ASCEND_MAX_GRID is not None and math.prod(grid) > _ASCEND_MAX_GRID
+
+
+def _flat_launcher(kernel, grid):
+    if not _exceeds_ascend_grid(grid):
+        return kernel[grid]
+
+    # Keep logical offsets global even when a launch ends mid-matrix. This
+    # also preserves zero-only stores for overlapping strided views.
+    def launch(*args, **kwargs):
+        for start in range(0, grid[0], _ASCEND_MAX_GRID):
+            count = min(_ASCEND_MAX_GRID, grid[0] - start)
+            kernel[(count,)](*args, BLOCK_OFFSET=start, **kwargs)
+
+    return launch
+
+
 def _launch_tile(
     input: torch.Tensor,
     out: torch.Tensor,
@@ -488,6 +511,8 @@ def _launch_tile(
 
     batch = total // (M * N)
     grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n), batch)
+    if _exceeds_ascend_grid(grid):
+        return _launch_flat(input, out, diagonal)
     with torch_device_fn.device(input.device):
         _tril_tile_kernel[grid](
             input,
@@ -518,7 +543,7 @@ def _launch_flat(
 
     grid = (triton.cdiv(total, block_size),)
     with torch_device_fn.device(input.device):
-        _tril_flat_kernel[grid](
+        _flat_launcher(_tril_flat_kernel, grid)(
             input,
             out,
             total,
@@ -549,6 +574,8 @@ def _launch_rows(
 
     batch = total // (M * N)
     grid = (triton.cdiv(M, block_m), batch)
+    if _exceeds_ascend_grid(grid):
+        return _launch_flat(input, out, diagonal)
     with torch_device_fn.device(input.device):
         _tril_rows_kernel[grid](
             input,
@@ -578,6 +605,8 @@ def _launch_exact_row(
 
     batch = total // (M * N)
     grid = (M, batch)
+    if _exceeds_ascend_grid(grid):
+        return _launch_flat(input, out, diagonal)
     with torch_device_fn.device(input.device):
         _tril_exact_row_kernel[grid](
             input,
@@ -607,6 +636,8 @@ def _launch_exact_diag0_tile(
 
     batch = total // (M * N)
     grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n), batch)
+    if _exceeds_ascend_grid(grid):
+        return _launch_flat(input, out, 0)
     with torch_device_fn.device(input.device):
         _tril_exact_diag0_tile_kernel[grid](
             input,
@@ -639,6 +670,8 @@ def _launch_tril_inplace_contiguous(
 
     batch = input.numel() // (M * N)
     grid = (triton.cdiv(active_rows, block_m), triton.cdiv(N, block_n), batch)
+    if _exceeds_ascend_grid(grid):
+        return _launch_flat(input, input, diagonal)
     with torch_device_fn.device(input.device):
         _tril_inplace_zero_tile_kernel[grid](
             input,
@@ -685,7 +718,7 @@ def _launch_tril_inplace_strided(
         block_size = 256
         grid = (triton.cdiv(total, block_size),)
         with torch_device_fn.device(input.device):
-            _tril_inplace_zero_strided_flat_kernel[grid](
+            _flat_launcher(_tril_inplace_zero_strided_flat_kernel, grid)(
                 input,
                 total,
                 int(diagonal),
@@ -758,6 +791,10 @@ def _launch_tril_strided_out(
     stride_m, stride_n = out.stride()[-2:]
 
     grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n), batch)
+    if _exceeds_ascend_grid(grid):
+        tmp = _empty_contiguous_like(input_to_use)
+        _launch_flat(input_to_use, tmp, diagonal)
+        return out.copy_(tmp)
     with torch_device_fn.device(input.device):
         _tril_strided_out_tile_kernel[grid](
             input_to_use,

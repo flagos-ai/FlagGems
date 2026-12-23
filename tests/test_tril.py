@@ -579,3 +579,48 @@ def test_tril_inplace_large_batch_aliases(batch_shape, layout):
     assert inp.data_ptr() == ptr
     assert inp.stride() == stride
     assert torch.equal(base.cpu(), ref)
+
+
+@pytest.mark.tril
+@pytest.mark.parametrize(
+    "shape, expected",
+    [
+        ((21845, 6, 60), ("rows", (3, 21845))),
+        ((16, 128, 64, 60), ("flat", (7680,))),
+    ],
+)
+def test_tril_ascend_rows_grid(monkeypatch, shape, expected):
+    # Both shapes select rows before checking the grid product (65535/65536).
+    mod = importlib.import_module(flag_gems.tril.__module__)
+    monkeypatch.setattr(mod, "_ASCEND_MAX_GRID", 65535)
+    calls = []
+
+    class RecordGrid:
+        def __init__(self, name, kernel):
+            self.name = name
+            self.kernel = kernel
+
+        def __getitem__(self, grid):
+            calls.append((self.name, grid))
+            return self.kernel[grid]
+
+    for name in ("rows", "flat"):
+        attr = f"_tril_{name}_kernel"
+        monkeypatch.setattr(mod, attr, RecordGrid(name, getattr(mod, attr)))
+
+    inp = _make_tril_input(shape, torch.float16)
+    ref = torch.tril(utils.to_reference(inp), 1)
+    utils.gems_assert_equal(flag_gems.tril(inp, 1), ref)
+    assert calls == [expected]
+
+
+@pytest.mark.tril
+def test_tril_ascend_split_flat_grid(monkeypatch):
+    # Force several small launches with boundaries inside matrices.
+    mod = importlib.import_module(flag_gems.tril.__module__)
+    monkeypatch.setattr(mod, "_ASCEND_MAX_GRID", 3)
+    monkeypatch.setattr(mod, "_STRIDED_INPLACE_FLAT", True)
+    inp = _make_tril_input((11, 31, 29), torch.float32)
+    ref = torch.tril(utils.to_reference(inp), -1)
+    utils.gems_assert_equal(flag_gems.tril(inp, -1), ref)
+    _assert_tril_inplace_matches_reference(inp.transpose(-2, -1), 1)
