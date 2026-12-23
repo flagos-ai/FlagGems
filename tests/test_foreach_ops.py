@@ -33,22 +33,25 @@ BINARY_WRAPPERS = registered_wrappers()
 REDUCTION_WRAPPERS = reduction_wrappers()
 ALL_WRAPPERS = {**BINARY_WRAPPERS, **REDUCTION_WRAPPERS}
 
-# Some vendors override select ``_foreach_*`` overloads (e.g. Kunlunxin's
-# scalar-family ops avoid a device function the XPU compiler can't lower --
-# see #8047). ``flag_gems/__init__.py`` overlays those overrides onto the
-# generic registration via ``SpecOpRegistrar`` before anything dispatches, so
-# mirror that here: run the same registrar and pull in whichever of our keys
-# it touched. This way the accuracy test exercises the code path that
-# actually runs for the current vendor, on every vendor, without a
-# per-vendor special case in this file.
-_spec_registry = {}
-SpecOpRegistrar(registry=_spec_registry, vendor=flag_gems.vendor_name).apply()
-for _key in list(ALL_WRAPPERS):
-    _core, _, _overload = _key.partition(".")
-    _attr = f"{_core}_{_overload}" if _overload else _core
-    if _attr in _spec_registry:
-        ALL_WRAPPERS[_key] = _spec_registry[_attr]
-del _spec_registry, _key, _core, _overload, _attr
+if flag_gems.vendor_name == "kunlunxin":
+    # Kunlunxin's generic reduction wrappers must resolve to the same specialized
+    # functions selected by the real registration config. In particular, the
+    # empty-registry SpecOpRegistrar overlay below cannot replace _foreach_max.
+    _registered_wrappers = {entry[0]: entry[1] for entry in flag_gems._FULL_CONFIG}
+    ALL_WRAPPERS = {
+        key: _registered_wrappers[key]
+        for key in BINARY_WRAPPERS.keys() | REDUCTION_WRAPPERS.keys()
+    }
+else:
+    # Preserve the existing wrapper overlay behavior for every other vendor.
+    _spec_registry = {}
+    SpecOpRegistrar(registry=_spec_registry, vendor=flag_gems.vendor_name).apply()
+    for _key in list(ALL_WRAPPERS):
+        _core, _, _overload = _key.partition(".")
+        _attr = f"{_core}_{_overload}" if _overload else _core
+        if _attr in _spec_registry:
+            ALL_WRAPPERS[_key] = _spec_registry[_attr]
+    del _spec_registry, _key, _core, _overload, _attr
 
 FLOAT_DTYPES = [torch.float16, torch.float32, torch.bfloat16]
 
@@ -607,9 +610,9 @@ def _gems(key):
 
     Public names spell the overload with an underscore suffix rather than
     ATen's dot (``_foreach_add_List``, not ``_foreach_add.List``), so the key is
-    rewritten rather than looked up verbatim.  ``ALL_WRAPPERS`` carries the
-    vendor overlay (see above), so these named cases exercise the same wrapper
-    a ``use_gems()`` dispatch would reach instead of the generic baseline.
+    rewritten rather than looked up verbatim. ``ALL_WRAPPERS`` carries the
+    vendor-selected implementations and exercises the code path the dispatcher
+    reaches instead of the generic baseline.
     """
     return ALL_WRAPPERS[key]
 
