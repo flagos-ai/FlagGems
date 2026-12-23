@@ -225,18 +225,14 @@ def _make_nan_payload_input(n, dtype):
 @pytest.mark.parametrize("descending", [False, True])
 def test_sort_nan_ordering_is_path_independent(op, dtype, n, descending):
     inp = _make_nan_payload_input(n, dtype)
-    ref_value, ref_index = torch.sort(inp, stable=True, descending=descending)
+    ref_inp = inp.cpu()
+    ref_value, ref_index = torch.sort(ref_inp, stable=True, descending=descending)
 
     res_value, res_index = op(inp, descending=descending)
 
-    ref_nan = torch.isnan(ref_value)
-    res_nan = torch.isnan(res_value)
     bit_dtype = torch.int32 if dtype == torch.float32 else torch.int16
-    assert torch.equal(res_nan, ref_nan)
-    assert torch.equal(
-        res_value.view(bit_dtype)[res_nan], ref_value.view(bit_dtype)[ref_nan]
-    )
-    assert torch.equal(res_index[res_nan], ref_index[ref_nan])
+    assert torch.equal(res_value.cpu().view(bit_dtype), ref_value.view(bit_dtype))
+    assert torch.equal(res_index.cpu(), ref_index)
 
 
 def _make_hygon_radix32_input():
@@ -290,11 +286,11 @@ def test_hygon_radix32_preserves_nan_and_signed_zero(op, descending):
     assert (input_bits == 0).any()
     assert (input_bits == -(2**31)).any()
 
-    ref_value, ref_index = torch.sort(inp, stable=True, descending=descending)
+    ref_value, ref_index = torch.sort(inp.cpu(), stable=True, descending=descending)
     res_value, res_index = op(inp, descending=descending)
 
-    assert torch.equal(res_value.view(torch.int32), ref_value.view(torch.int32))
-    assert torch.equal(res_index, ref_index)
+    assert torch.equal(res_value.cpu().view(torch.int32), ref_value.view(torch.int32))
+    assert torch.equal(res_index.cpu(), ref_index)
 
 
 def _make_metax_radix_input():
@@ -341,11 +337,11 @@ def test_metax_radix_preserves_nan_and_signed_zero(op, descending):
     assert (input_bits == 0).any()
     assert (input_bits == -32768).any()
 
-    ref_value, ref_index = torch.sort(inp, stable=True, descending=descending)
+    ref_value, ref_index = torch.sort(inp.cpu(), stable=True, descending=descending)
     res_value, res_index = op(inp, descending=descending)
 
-    assert torch.equal(res_value.view(torch.int16), ref_value.view(torch.int16))
-    assert torch.equal(res_index, ref_index)
+    assert torch.equal(res_value.cpu().view(torch.int16), ref_value.view(torch.int16))
+    assert torch.equal(res_index.cpu(), ref_index)
 
 
 @pytest.mark.sort

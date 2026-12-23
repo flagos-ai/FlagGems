@@ -158,10 +158,11 @@ def _argsort_order_key(values, DESC: tl.constexpr):
         else:
             bits = values.to(tl.uint32) & value_mask
     if values.dtype.is_floating():
-        # Signed zeros compare equal; all other values, including NaNs, use
-        # their reversible IEEE-754 bit ordering.
+        # Signed zeros compare equal; NaNs use a canonical high key so they
+        # sort after finite values in ascending order, matching PyTorch.
         bits = tl.where(values == 0, tl.full((), 0, bits.dtype), bits)
         key = bits ^ tl.where(bits & sign_bit != 0, value_mask, sign_bit)
+        key = tl.where(values != values, value_mask, key)
     elif values.dtype.is_int_signed():
         key = bits ^ sign_bit
     else:
@@ -226,6 +227,7 @@ def _argsort_pack_key(values, indices, INDEX_BITS: tl.constexpr, DESC: tl.conste
         bits = tl.where(values == 0, tl.full((), 0, tl.uint32), bits)
         flip = tl.where(bits & sign_bit != 0, value_mask, sign_bit)
         key = bits ^ flip
+        key = tl.where(values != values, value_mask, key)
     else:
         key = values.to(tl.uint32) & value_mask
         if values.dtype.is_int_signed():

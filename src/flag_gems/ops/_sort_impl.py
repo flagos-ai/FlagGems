@@ -87,11 +87,12 @@ def _sort_key(values, DESC: tl.constexpr, KEY_MODE: tl.constexpr):
         raw = values.to(tl.uint16 if bits == 16 else uint, bitcast=True).to(uint)
         if KEY_MODE == _TL_SORT_KEY_MUSA:
             key = raw ^ tl.where((raw & sign) != 0, mask, sign)
-            key = tl.where(values != values, mask, key)
         else:
-            # CUB treats signed zeros as equal but orders other keys by their bits.
+            # PyTorch treats signed zeros as equal.
             raw = tl.where(values == 0, 0, raw)
             key = raw ^ tl.where((raw & sign) != 0, mask, sign)
+        # NaNs compare equal and sort after finite values in ascending order.
+        key = tl.where(values != values, mask, key)
     else:
         key = values.to(uint) & mask
         if values.dtype.is_int_signed():
@@ -364,14 +365,12 @@ def sort_merge_kernel(
             raw = value_key ^ tl.where((value_key & sign) != 0, sign, value_mask)
             raw_type: tl.constexpr = tl.uint16 if value_bits == 16 else tl.uint32
             values = raw.to(raw_type).to(inp.dtype.element_ty, bitcast=True)
-            reload_key: tl.constexpr = (
-                value_mask if KEY_MODE == _TL_SORT_KEY_MUSA else sign
-            )
+            reload = value_key == value_mask
+            if KEY_MODE != _TL_SORT_KEY_MUSA:
+                reload = reload | (value_key == sign)
             src = _argsort_row_offset(row, SHAPE, STRIDES) + index.to(tl.int64) * AXIS
-            original = tl.load(
-                inp + src, (col < N) & (value_key == reload_key), other=0
-            )
-            values = tl.where(value_key == reload_key, original, values)
+            original = tl.load(inp + src, (col < N) & reload, other=0)
+            values = tl.where(reload, original, values)
         else:
             if inp.dtype.element_ty.is_int_signed():
                 value_key ^= sign
