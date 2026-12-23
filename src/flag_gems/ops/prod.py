@@ -248,8 +248,13 @@ def _product_gradient(
     zeros = tl.load(ZEROS + row)
     dtype: tl.constexpr = X.dtype.element_ty
     index = tl.arange(0, B)
-    rows = tl.arange(0, BR)
-    any_zeros = tl.sum(tl.load(ZEROS + rows, rows < ROWS, other=0), 0) > 0
+    if SHIFT_STORES and ROWS == 1:
+        # A singleton zero count is already in a scalar register. Do not
+        # introduce a second reduction geometry beside the Kunlun scan.
+        any_zeros = zeros > 0
+    else:
+        rows = tl.arange(0, BR)
+        any_zeros = tl.sum(tl.load(ZEROS + rows, rows < ROWS, other=0), 0) > 0
     if not any_zeros:
         for chunk in range(tl.cdiv(N, B * SPLIT)):
             col = (chunk * SPLIT + tl.program_id(1)) * B + index
