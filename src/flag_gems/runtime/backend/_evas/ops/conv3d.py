@@ -44,7 +44,6 @@ def conv3d_output_size(
 @triton.autotune(
     configs=runtime.get_tuned_config("conv3d_forward"),
     key=[
-        "in_n",
         "weight_c",
         "input_depth",
         "input_height",
@@ -65,7 +64,7 @@ def conv3d_output_size(
         "groups",
     ],
 )
-@triton.jit
+@triton.jit(do_not_specialize=["in_n"])
 def conv3d_forward_kernel(
     input_pointer,
     weight_pointer,

@@ -35,7 +35,7 @@ from flag_gems.utils import libentry
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["M", "N", "GRID_N"])
 def _fro_kernel(
     X,
     Out,
@@ -43,7 +43,7 @@ def _fro_kernel(
     N,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    GRID_N: tl.constexpr,
+    GRID_N,
     TILE_2D: tl.constexpr,
     USE_FP64: tl.constexpr = True,
 ):
@@ -141,14 +141,14 @@ def _svd_shape(A):
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["BATCH", "M", "N"])
 def _rank2_svals_kernel(
     A,
     S,
     Out,
-    BATCH: tl.constexpr,
-    M: tl.constexpr,
-    N: tl.constexpr,
+    BATCH,
+    M,
+    N,
     TALL: tl.constexpr,
     BLOCK_B: tl.constexpr,
     BLOCK_R: tl.constexpr,
@@ -269,7 +269,7 @@ _FLOAT_CAST_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["M", "N", "GRID_N"])
 def _abs_norm_kernel(
     X,
     Out,
@@ -278,7 +278,7 @@ def _abs_norm_kernel(
     N,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    GRID_N: tl.constexpr,
+    GRID_N,
     SUM_AXIS: tl.constexpr,
     IS_MIN: tl.constexpr,
     TILED: tl.constexpr,
@@ -384,7 +384,7 @@ def _abs_norm_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["M", "N", "GRID_MAIN"])
 def _abs_norm_v2_kernel(
     X,
     Out,
@@ -393,7 +393,7 @@ def _abs_norm_v2_kernel(
     N,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    GRID_MAIN: tl.constexpr,
+    GRID_MAIN,
     SUM_AXIS: tl.constexpr,
     IS_MIN: tl.constexpr,
     SINGLE: tl.constexpr,
@@ -443,7 +443,7 @@ def _abs_norm_v2_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["L"])
 def _abs_norm_final_kernel(
     Partial,
     Out,
@@ -471,7 +471,7 @@ def _abs_norm_final_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["M", "N", "GRID_M"])
 def _fro_v2_kernel(
     X,
     Partial,
@@ -479,7 +479,7 @@ def _fro_v2_kernel(
     N,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    GRID_M: tl.constexpr,
+    GRID_M,
 ):
     pid = tl.program_id(0)
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -497,7 +497,7 @@ def _fro_v2_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["L"])
 def _fro_final_kernel(
     Partial,
     Out,
@@ -519,7 +519,7 @@ def _fro_final_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["K"])
 def _nuc_sum_kernel(S, Out, K, BLOCK_K: tl.constexpr):
     b = tl.program_id(0)
     base = b * K
@@ -1526,7 +1526,7 @@ def _svdvals_rank2(input, out_flat=None, want=0):
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["K", "ROWS"])
 def _gram_sym_kernel(
     A,
     G,
@@ -1585,7 +1585,7 @@ def _gram_sym_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["K"])
 def _sym_tridiag_kernel(G, SCR, D, E, K, BLOCK_C: tl.constexpr, BLOCK_R: tl.constexpr):
     """Householder tridiagonalization of the symmetric G (k×k), fp64.
     Single block per matrix; the whole j-loop runs in one launch.
@@ -1669,7 +1669,7 @@ def _sym_tridiag_kernel(G, SCR, D, E, K, BLOCK_C: tl.constexpr, BLOCK_R: tl.cons
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["K"])
 def _sym_tridiag_reg_kernel(G, D, E, K, BLOCK_K: tl.constexpr):
     """Register-resident Householder tridiagonalization for small K.
 
@@ -1731,7 +1731,7 @@ def _sym_tridiag_reg_kernel(G, D, E, K, BLOCK_K: tl.constexpr):
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["K", "BISECT_ITERS", "SLOTS", "WANT_SLOT"])
 def _sturm_m_kernel(
     D,
     E,
@@ -1739,11 +1739,11 @@ def _sturm_m_kernel(
     Out,
     K,
     BISECT_ITERS,
-    SLOTS: tl.constexpr,
+    SLOTS,
     SPP: tl.constexpr,
     BLOCK_K: tl.constexpr,
     WRITE_OUT: tl.constexpr,
-    WANT_SLOT: tl.constexpr,
+    WANT_SLOT,
 ):
     """Sturm bisection on the symmetric tridiagonal (D, E), LAPACK-style.
 
@@ -1769,7 +1769,7 @@ def _sturm_m_kernel(
     needs no host-side slice+copy epilogue.  With WRITE_OUT=0 the kernel
     behaves as plain svdvals (S only).
     """
-    n_groups: tl.constexpr = (SLOTS + SPP - 1) // SPP
+    n_groups = (SLOTS + SPP - 1) // SPP
     pid = tl.program_id(0)
     b = pid // n_groups
     group = pid % n_groups
@@ -1797,7 +1797,7 @@ def _sturm_m_kernel(
         m_cur = tl.load(d + 0) - mid
         m_cur = tl.where(m_cur == 0.0, -1e-300, m_cur)
         cnt = tl.where(m_cur < 0.0, 1.0, 0.0)
-        for i in tl.static_range(1, SLOTS):
+        for i in range(1, SLOTS):
             a = tl.load(d + i)
             b2 = tl.load(e + i - 1)
             b2 = b2 * b2
@@ -1822,7 +1822,7 @@ def _sturm_m_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["K", "SLOTS", "WANT_SLOT"])
 def _sturm_sigmas_kernel(
     D,
     E,
@@ -1830,10 +1830,10 @@ def _sturm_sigmas_kernel(
     Out,
     K,
     BISECT_ITERS: tl.constexpr,
-    SLOTS: tl.constexpr,
+    SLOTS,
     SPP: tl.constexpr,
     WRITE_OUT: tl.constexpr = False,
-    WANT_SLOT: tl.constexpr = 0,
+    WANT_SLOT=0,
 ):
     """Sturm bisection on the symmetric tridiagonal (D, E): returns the
     eigenvalues of G = A Aᵀ (i.e. σ(A)²) at S[b, slot], slot 0 = largest
@@ -1846,7 +1846,7 @@ def _sturm_sigmas_kernel(
     NOTE the launch grid must be batch * cdiv(SLOTS, SPP); the historical
     batch*cdiv(k, 8) grid with SPP=16 launched 2x too many programs whose
     b >= batch lanes read and wrote OUT OF BOUNDS."""
-    n_groups: tl.constexpr = (SLOTS + SPP - 1) // SPP
+    n_groups = (SLOTS + SPP - 1) // SPP
     pid = tl.program_id(0)
     b = pid // n_groups
     group = pid % n_groups
