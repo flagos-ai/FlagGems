@@ -277,20 +277,24 @@ def _product_gradient(
                 )
                 inclusive = tl.associative_scan(x, 0, reduce_mul)
                 if SHIFT_STORES:
-                    # Kunlunxin cannot lower gather. Store each inclusive
-                    # product one position to the right; wrap the last lane
-                    # to write the identity for the first position.
-                    target = tl.where(index == B - 1, col - (B - 1), col + 1)
-                    exclusive = tl.where(index == B - 1, 1, inclusive)
+                    # Use a shifted tile store and one separate scalar write.
+                    # Kunlunxin cannot unroll a lane-select in this address.
+                    first = chunk * B
+                    target = first + ((index + 1) & (B - 1))
+                    tl.store(
+                        PREFIX + ob + linear_offset(target, RSH, ORS),
+                        carry * inclusive,
+                        (index < B - 1) & (target < N),
+                    )
+                    tl.store(PREFIX + ob + linear_offset(first, RSH, ORS), carry)
                 else:
-                    target = col
                     exclusive = tl.gather(inclusive, tl.maximum(index - 1, 0), 0)
                     exclusive = tl.where(index == 0, 1, exclusive)
-                tl.store(
-                    PREFIX + ob + linear_offset(target, RSH, ORS),
-                    carry * exclusive,
-                    target < N,
-                )
+                    tl.store(
+                        PREFIX + ob + linear_offset(col, RSH, ORS),
+                        carry * exclusive,
+                        col < N,
+                    )
                 carry = carry * tl.reduce(x, 0, reduce_mul)
             carry = tl.full((), 1, tl.float32)
             for chunk in range(tl.cdiv(N, B)):
@@ -300,20 +304,34 @@ def _product_gradient(
                 )
                 inclusive = tl.associative_scan(x, 0, reduce_mul, reverse=True)
                 if SHIFT_STORES:
-                    # Mirror the prefix write for the reverse scan.
-                    target = tl.where(index == 0, col + (B - 1), col - 1)
-                    exclusive = tl.where(index == 0, 1, inclusive)
+                    first = (tl.cdiv(N, B) - 1 - chunk) * B
+                    target = first + ((index + (B - 1)) & (B - 1))
+                    mask = (index > 0) & (target < N)
+                    target_offset = linear_offset(target, RSH, ORS)
+                    left = tl.load(PREFIX + ob + target_offset, mask, other=1).to(
+                        tl.float32
+                    )
+                    right = (carry * inclusive).to(dtype).to(tl.float32)
+                    derivative = (left * right).to(dtype).to(tl.float32)
+                    tl.store(OUT + ob + target_offset, g * derivative, mask)
+
+                    last = first + (B - 1)
+                    if last < N:
+                        last_offset = linear_offset(last, RSH, ORS)
+                        left_edge = tl.load(PREFIX + ob + last_offset).to(tl.float32)
+                        right_edge = carry.to(dtype).to(tl.float32)
+                        edge = (left_edge * right_edge).to(dtype).to(tl.float32)
+                        tl.store(OUT + ob + last_offset, g * edge)
                 else:
-                    target = col
                     exclusive = tl.gather(inclusive, tl.minimum(index + 1, B - 1), 0)
                     exclusive = tl.where(index == B - 1, 1, exclusive)
-                right = (carry * exclusive).to(dtype).to(tl.float32)
-                target_offset = linear_offset(target, RSH, ORS)
-                left = tl.load(PREFIX + ob + target_offset, target < N, other=1).to(
-                    tl.float32
-                )
-                derivative = (left * right).to(dtype).to(tl.float32)
-                tl.store(OUT + ob + target_offset, g * derivative, target < N)
+                    right = (carry * exclusive).to(dtype).to(tl.float32)
+                    offset = linear_offset(col, RSH, ORS)
+                    left = tl.load(PREFIX + ob + offset, col < N, other=1).to(
+                        tl.float32
+                    )
+                    derivative = (left * right).to(dtype).to(tl.float32)
+                    tl.store(OUT + ob + offset, g * derivative, col < N)
                 carry = carry * tl.reduce(x, 0, reduce_mul)
 
 
