@@ -17,7 +17,8 @@ import torch
 
 import flag_gems
 from flag_gems.runtime import torch_device_fn
-from tests import accuracy_utils as utils
+
+from . import accuracy_utils as utils
 
 pytestmark = [
     pytest.mark.sum,
