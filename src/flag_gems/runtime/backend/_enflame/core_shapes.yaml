@@ -1034,3 +1034,34 @@ to_copy_backward:
     - [1024, 1024]
     - [64, 64, 256]
   shape_desc: "M, N, K"
+
+# The shared 1024**3 shapes push the native torch.normal baseline past the benchmark timeout; keep the 2-D/3-D ladder only.
+normal_: &normal_shapes
+  shapes:
+    - [64, 64]
+    - [4096, 4096]
+    - [64, 512, 512]
+  shape_desc: "M, N"
+
+normal_float_float_:
+  <<: *normal_shapes
+
+normal_float_tensor:
+  <<: *normal_shapes
+
+normal_tensor_float:
+  <<: *normal_shapes
+
+normal_tensor_tensor:
+  <<: *normal_shapes
+
+# The shared 1024**3 shapes push the native torch cauchy baseline past the benchmark timeout; keep the 2-D/3-D ladder only.
+cauchy_: &cauchy_shapes
+  shapes:
+    - [64, 64]
+    - [4096, 4096]
+    - [64, 512, 512]
+  shape_desc: "M, N"
+
+cauchy:
+  <<: *cauchy_shapes

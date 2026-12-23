@@ -12966,6 +12966,18 @@ ops:
   - LinearAlg
   stages:
   - alpha: '5.4'
+- id: linalg_det_backward
+  description: The backward computation of the determinant, exercised through autograd.
+  for:
+  - _linalg_det
+  labels:
+  - aten
+  - LinearAlg
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - beta: '5.6'
 - id: linalg_det_out
   description: 'A variant of linalg_det that writes the determinant to the provided
     out tensor.
@@ -14413,6 +14425,19 @@ ops:
   - Math
   stages:
   - beta: '5.4'
+- id: logaddexp_backward
+  description: The backward computation of `logaddexp()`, exercised through
+    the autograd of the forward operator.
+  for:
+  - logaddexp
+  labels:
+  - aten
+  - pointwise
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - beta: '5.6'
 - id: logaddexp_out
   description: A variant of `logaddexp` that allows the output to be assigned to an
     `out` tensor.
@@ -15148,6 +15173,19 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.5'
+- id: matmul
+  description: Matrix product of two tensors, following `torch.matmul` semantics.
+    Reuses the existing FlagGems mv, mm, and bmm operators for vector, matrix,
+    and broadcasted batch products.
+  for:
+  - matmul
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.6'
 - id: matmul_backward
   description: Computes gradients for matrix multiplication backward pass.
   for:
@@ -15169,6 +15207,17 @@ ops:
   - BLAS
   stages:
   - alpha: '5.4'
+- id: matmul_out
+  description: A variant of `matmul()` that writes the result into the out tensor.
+  for:
+  - matmul.out
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.6'
 - id: matmuladd
   description: Computes matrix multiplication followed by bias addition.
   for:
@@ -15475,6 +15524,20 @@ ops:
   - LinearAlg
   stages:
   - stable: '1.0'
+- id: mean_backward
+  description: The backward computation of `mean()`, exercised through
+    the autograd of the forward operator.
+  for:
+  - mean
+  - mean.dim
+  labels:
+  - aten
+  - Reduction
+  - KernelGen
+  kind:
+  - LinearAlg
+  stages:
+  - beta: '5.6'
 - id: mean_dim
   description: 'Returns the mean value of each row of the `input` tensor in the given
     dimension `dim`.
@@ -15852,6 +15915,20 @@ ops:
   - LinearAlg
   stages:
   - beta: '5.3'
+- id: mode_backward
+  description: The backward computation of `mode()`, exercised through the autograd
+    of the forward operator. `indices` is an integer output with no gradient, so the
+    only differentiable output is `values`.
+  for:
+  - mode
+  labels:
+  - aten
+  - KernelGen
+  - Reduction
+  kind:
+  - LinearAlg
+  stages:
+  - beta: '5.6'
 - id: moe_load_balance_loss
   description: 'Top-K Mixture-of-Experts load-balancing auxiliary loss L_ib = N_e
     * sum_i f_i P_i, where f_i is expert i''s Top-K assignment frequency and P_i its
@@ -18826,6 +18903,64 @@ ops:
   - Distribution
   stages:
   - stable: '2.1'
+- id: random_
+  description: 'Fills `self` tensor in place with numbers sampled from the discrete
+    uniform distribution. Without `from`/`to` the range is the dtype''s full
+    representable integer interval (for floating point dtypes this is `[0, 2**mantissa]`
+    so every value is exactly representable).
+
+    '
+  for:
+  - random_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Distribution
+  stages:
+  - alpha: '5.6'
+- id: random_backward_
+  description: |
+    First-order autograd rule for random_. The vector-Jacobian product is zero,
+    independent of the upstream gradient, and is computed by a Triton fill.
+  for:
+  - random_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Distribution
+  stages:
+  - alpha: '5.6'
+- id: random_from_
+  description: 'Fills `self` tensor in place with numbers sampled from the discrete
+    uniform distribution over `[from, to)`, or over `[from, dtype_max]` when `to`
+    is omitted.
+
+    '
+  for:
+  - random_.from
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Distribution
+  stages:
+  - alpha: '5.6'
+- id: random_to_
+  description: 'Fills `self` tensor in place with numbers sampled from the discrete
+    uniform distribution over `[0, to)`.
+
+    '
+  for:
+  - random_.to
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Distribution
+  stages:
+  - alpha: '5.6'
 - id: randperm
   description: Returns a random permutation of integers from `0` to `n - 1`.
   for:
@@ -22454,6 +22589,21 @@ ops:
   - Reduction
   stages:
   - alpha: '5.5'
+- id: sparse_softmax_backward
+  description: The backward computation of `torch.ops.aten._sparse_softmax()`, exercised
+    through the autograd of the forward operator and the independent
+    `_sparse_softmax_backward_data` schema; every negative dim argument takes the
+    entry-local gradient form.
+  for:
+  - _sparse_softmax_backward_data
+  - _sparse_softmax_backward_data.out
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Reduction
+  stages:
+  - beta: '5.6'
 - id: sparse_softmax_backward_data
   description: 'Computes the gradient of stored values for sparse COO softmax as y
     * (dy - sum(dy * y)) pooled over the entries that share the reduced coordinate,
