@@ -19,6 +19,14 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason=(
+        "Ascend: tests/test_quantized_max_pool3d.py is in "
+        "tools/ascend-daily-op-blacklist.txt"
+    ),
+)
+
 IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
 # Per-tensor quantized max-pool operates on the integer representation of a

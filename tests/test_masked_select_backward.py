@@ -21,6 +21,14 @@ from . import accuracy_utils as utils
 from . import conftest as cfg
 from .accuracy_utils import _SKIP_FP64
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason=(
+        "Ascend: tests/test_masked_select_backward.py is in "
+        "tools/ascend-daily-op-blacklist.txt"
+    ),
+)
+
 FLOAT_DTYPES = [torch.float32] if cfg.QUICK_MODE else utils.FLOAT_DTYPES
 SHAPES = [(0,), (17,), (4096,), (4097,), (128, 256), (65536,), (65537,)]
 BOUNDARY_SHAPES = [(32769,), (262144,), (262145,)]
