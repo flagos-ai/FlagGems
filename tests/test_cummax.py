@@ -118,6 +118,10 @@ def test_cummaxmin_backward(shape, dtype, reduce_op):
     utils.SkipVersion("triton", "<3.0"),
     reason="Feature requires Triton >= 3.0.",
 )
+@pytest.mark.skipif(
+    flag_gems.cummaxmin_backward.__module__ != "flag_gems.ops.cummax",
+    reason="Regression targets the generic cummaxmin_backward kernel",
+)
 @pytest.mark.parametrize(
     "shape,dim",
     [
@@ -126,7 +130,7 @@ def test_cummaxmin_backward(shape, dtype, reduce_op):
     ],
 )
 @pytest.mark.parametrize("reduce_op", ["cummax", "cummin"])
-def test_cummaxmin_backward_grid_cap(shape, dim, reduce_op):
+def test_cummaxmin_backward_grid_cap(shape, dim, reduce_op, caplog):
     inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
     grad = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
 
@@ -138,6 +142,13 @@ def test_cummaxmin_backward_grid_cap(shape, dim, reduce_op):
     ref_out = torch.zeros(shape, dtype=ref_grad.dtype, device=ref_grad.device)
     ref_out.scatter_add_(dim, ref_indices, ref_grad)
 
-    res_out = flag_gems.cummaxmin_backward(grad, inp, indices, dim)
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.cummaxmin_backward)
+    ):
+        res_out = flag_gems.cummaxmin_backward(grad, inp, indices, dim)
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.cummaxmin_backward)} CUMMAXMIN_BACKWARD"
+        in caplog.text
+    )
 
     utils.gems_assert_close(res_out, ref_out, torch.float32, reduce_dim=shape[dim])
