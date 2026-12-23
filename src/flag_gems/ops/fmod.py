@@ -24,6 +24,7 @@ from flag_gems.ops.sum import sum as gems_sum
 from flag_gems.ops.sum import sum_dim
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.scalar_promotion import (
+    FP8_STORAGE_DTYPES,
     cast_operand,
     kernel_dtype,
     pointwise_output,
@@ -84,12 +85,16 @@ def fmod_func_tensor_scalar(x, y, DTYPE: tl.constexpr, Y_BITS: tl.constexpr):
 
 
 def _fmod_impl(A, B, out=None):
-    _, result = promoted_dtypes(A, B)
+    tensor_rhs = isinstance(B, torch.Tensor)
+    _, result = promoted_dtypes(A, B, allow_fp8_storage=tensor_rhs)
+    # A mixed bool/numeric call can promote to a supported numeric dtype.
     if result == torch.bool:
         raise NotImplementedError("fmod is not implemented for Bool")
     output = pointwise_output((A, B), result, out)
-    if isinstance(B, torch.Tensor):
-        return fmod_func(A, B, kernel_dtype(result), out0=output)
+    if tensor_rhs:
+        # FP8 is a storage dtype. Evaluate in FP32 and use the FP8 output.
+        compute = tl.float32 if result in FP8_STORAGE_DTYPES else kernel_dtype(result)
+        return fmod_func(A, B, compute, out0=output)
     scalar_dtype = result
     # Older MUSA uses a wide scalar for the singleton kernel only.
     if (

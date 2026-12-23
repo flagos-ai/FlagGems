@@ -35,6 +35,7 @@ else:
 random.seed(time.time() // 100)
 
 
+@pytest.mark.scatter
 @pytest.mark.scatter_src
 @pytest.mark.parametrize("src_shape", SOURCE_SHAPES)
 @pytest.mark.parametrize("inp_shape", INPUT_SHAPES)
@@ -269,6 +270,7 @@ def test_scatter_add_2d(inp_shape, dim, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
+@pytest.mark.scatter_
 @pytest.mark.scatter_src_
 @pytest.mark.parametrize("src_shape", SOURCE_SHAPES)
 @pytest.mark.parametrize("inp_shape", INPUT_SHAPES)
