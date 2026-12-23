@@ -67,7 +67,7 @@ body:
       Run the following and paste the full output below.
       ```sh
       python - <<'PY'
-      import importlib
+      import importlib.util
       import os
       import platform
       import re
@@ -77,69 +77,80 @@ body:
       import flag_gems
       import torch
 
-      print('FlagGems:', flag_gems.__version__)
-      print('PyTorch:', torch.__version__)
 
-      for _pkg in ('flagtree', 'triton'):
+      def _sh(cmd, timeout=15):
           try:
-              if importlib.util.find_spec(_pkg):
-                  _m = importlib.import_module(_pkg)
-                  _ver = getattr(_m, '__version__', None)
-                  if _ver:
-                      print(f'{_pkg}:', _ver)
-                      break
+              return subprocess.check_output(
+                  cmd, text=True, stderr=subprocess.DEVNULL, timeout=timeout)
           except Exception:
-              pass
+              return None
 
-      print('Python:', sys.version)
-      print('Platform:', platform.platform())
 
-      # NVIDIA / AMD ROCm
-      try:
-          if torch.cuda.is_available():
-              _cap = torch.cuda.get_device_capability(0)
-              print('GPU:', torch.cuda.get_device_name(0))
-              print('Compute capability:', f'{_cap[0]}.{_cap[1]}')
-              print('CUDA runtime:', torch.version.cuda)
+      def _import_opt(name):
+          try:
+              return importlib.import_module(name)
+          except ImportError:
+              return None
+
+
+      def _report_host():
+          print('FlagGems:', flag_gems.__version__)
+          print('PyTorch:', torch.__version__)
+          for _pkg in ('flagtree', 'triton'):
               try:
-                  _drv = subprocess.check_output(
-                      ['nvidia-smi', '--query-gpu=driver_version',
-                       '--format=csv,noheader'],
-                      text=True, stderr=subprocess.DEVNULL).strip().splitlines()[0]
-                  print('Driver:', _drv)
+                  if importlib.util.find_spec(_pkg):
+                      _m = _import_opt(_pkg)
+                      _ver = getattr(_m, '__version__', None) if _m else None
+                      if _ver:
+                          print(f'{_pkg}:', _ver)
+                          break
               except Exception:
                   pass
-      except Exception:
-          pass
+          print('Python:', sys.version)
+          print('Platform:', platform.platform())
 
-      _hip = getattr(torch.version, 'hip', None)
-      if _hip:
-          print('ROCm/HIP runtime:', _hip)
+
+      def _report_cuda_like():
+          # NVIDIA and AMD ROCm both surface through torch.cuda.
           try:
-              for i in range(torch.cuda.device_count()):
-                  _p = torch.cuda.get_device_properties(i)
-                  print(f'GPU {i}: {_p.name}, {_p.total_memory // 1024**3} GiB')
+              if torch.cuda.is_available():
+                  _cap = torch.cuda.get_device_capability(0)
+                  print('GPU:', torch.cuda.get_device_name(0))
+                  print('Compute capability:', f'{_cap[0]}.{_cap[1]}')
+                  print('CUDA runtime:', torch.version.cuda)
+                  _smi = _sh(['nvidia-smi', '--query-gpu=driver_version',
+                              '--format=csv,noheader'])
+                  if _smi is not None:
+                      print('Driver:', _smi.strip().splitlines()[0])
           except Exception:
               pass
 
-      # Huawei Ascend: torch_npu / CANN / NPU hardware / driver
-      try:
-          import torch_npu
+          _hip = getattr(torch.version, 'hip', None)
+          if _hip:
+              print('ROCm/HIP runtime:', _hip)
+              try:
+                  for i in range(torch.cuda.device_count()):
+                      _p = torch.cuda.get_device_properties(i)
+                      print(f'GPU {i}: {_p.name}, {_p.total_memory // 1024**3} GiB')
+              except Exception:
+                  pass
+
+
+      def _report_ascend():
+          torch_npu = _import_opt('torch_npu')
+          if torch_npu is None:
+              return
           print('torch_npu:', torch_npu.__version__)
 
           _cann = getattr(torch.version, 'cann', None)
           if not _cann:
               for _mod_name in ('torch_npu.utils', 'torch_npu.npu.utils'):
-                  try:
-                      _probe = getattr(
-                          importlib.import_module(_mod_name),
-                          'get_cann_version', None)
-                      if _probe is not None:
-                          _cann = _probe()
-                          if _cann:
-                              break
-                  except Exception:
-                      continue
+                  _mod = _import_opt(_mod_name)
+                  _probe = getattr(_mod, 'get_cann_version', None) if _mod else None
+                  if _probe is not None:
+                      _cann = _probe()
+                      if _cann:
+                          break
           if not _cann:
               _roots = (
                   os.environ.get('ASCEND_HOME_PATH'),
@@ -151,9 +162,9 @@ body:
                   try:
                       with open(os.path.join(_root, 'opp', 'version.info')) as _f:
                           _m = re.search(r'^Version=(\S+)', _f.read(), re.M)
-                      if _m:
-                          _cann = _m.group(1)
-                          break
+                          if _m:
+                              _cann = _m.group(1)
+                              break
                   except OSError:
                       pass
           print('CANN:', _cann or 'unknown')
@@ -167,19 +178,14 @@ body:
           try:
               with open('/usr/local/Ascend/driver/version.info') as _f:
                   _m = re.search(r'^Version=(\S+)', _f.read(), re.M)
-              if _m:
-                  _driver = _m.group(1)
+                  if _m:
+                      _driver = _m.group(1)
           except OSError:
               pass
 
           _smi_out = None
           if _driver is None or _count == 0:
-              try:
-                  _smi_out = subprocess.check_output(
-                      ['npu-smi', 'info'], text=True,
-                      stderr=subprocess.DEVNULL, timeout=15)
-              except Exception:
-                  pass
+              _smi_out = _sh(['npu-smi', 'info'])
           if _driver is None and _smi_out:
               _m = re.search(r'npu-smi\s+(\S+)', _smi_out)
               if _m:
@@ -203,17 +209,68 @@ body:
 
           if _count == 0 and _smi_out:
               print('npu-smi info:\n' + _smi_out.strip())
-      except ImportError:
-          pass
-      except Exception as _exc:
-          print('Ascend query error:', _exc)
 
-      # Moore Threads
-      try:
-          import torch_musa
+
+      def _report_musa():
+          torch_musa = _import_opt('torch_musa')
+          if torch_musa is None:
+              return
           print('torch_musa:', torch_musa.__version__)
-      except ImportError:
-          pass
+          _musa = getattr(torch, 'musa', None)
+          if _musa is None:
+              return
+          try:
+              _count = _musa.device_count()
+              print('GPU count:', _count)
+              for i in range(_count):
+                  _p = _musa.get_device_properties(i)
+                  print(f'GPU {i}: {_p.name}, {_p.total_memory // 1024**3} GiB')
+          except Exception as _exc:
+              print('MUSA device query failed:', _exc)
+
+
+      def _report_metax():
+          torch_maca = _import_opt('torch_maca')
+          if torch_maca is None:
+              return
+          print('torch_maca:', torch_maca.__version__)
+
+          _maca_sdk = os.environ.get('MACA_VERSION')
+          _drv = None
+          _smi_out = _sh(['mx-smi'])
+          if _smi_out is not None:
+              if not _maca_sdk:
+                  _m = re.search(r'MACA\s+Version\s*[:\|]?\s*(\S+)', _smi_out, re.I)
+                  if _m:
+                      _maca_sdk = _m.group(1)
+              _m = re.search(r'Driver\s+Version\s*[:\|]?\s*(\S+)', _smi_out, re.I)
+              if _m:
+                  _drv = _m.group(1)
+          print('MACA SDK:', _maca_sdk or 'unknown')
+          print('MACA driver:', _drv or 'unknown')
+
+          try:
+              _count = torch.cuda.device_count()
+              print('GPU count:', _count)
+              for i in range(_count):
+                  _p = torch.cuda.get_device_properties(i)
+                  _mem = _p.total_memory // 1024**3
+                  print(f'GPU {i}: {_p.name}, {_mem} GiB')
+          except Exception:
+              pass
+
+
+      for _report in (
+          _report_host,
+          _report_cuda_like,
+          _report_ascend,
+          _report_musa,
+          _report_metax,
+      ):
+          try:
+              _report()
+          except Exception as _exc:
+              print(f'{_report.__name__} error:', _exc)
       PY
       ```
     placeholder: Paste the output here.
