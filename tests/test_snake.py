@@ -1,0 +1,72 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import pytest
+import torch
+
+import flag_gems
+
+
+@pytest.mark.snake
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (0, 3, 17),
+        (2, 0, 5),
+        (1, 4, 0),
+        (1, 1, 1),
+        (2, 3, 513),
+        (1, 64, 35521),
+        (1, 128, 11840),
+        (1, 256, 2368),
+    ],
+)
+def test_snake(shape):
+    x = torch.randn(shape, device=flag_gems.device, dtype=torch.float16)
+    alpha = torch.rand(shape[1], device=x.device, dtype=torch.float32) + 0.25
+    a = alpha[None, :, None]
+    ref = x.float() + (a + 1e-9).reciprocal() * torch.sin(x.float() * a).square()
+    torch.testing.assert_close(flag_gems.snake(x, alpha), ref, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.snake
+def test_snake_noncontiguous():
+    x = torch.randn((2, 19, 3), device=flag_gems.device, dtype=torch.float16).transpose(
+        1, 2
+    )
+    alpha = torch.tensor(
+        [0.0, 5.0, -0.75, 5.0, 1.5], device=x.device, dtype=torch.float32
+    )[::2]
+    a = alpha.cpu()[None, :, None]
+    ref = x.cpu().float()
+    ref = ref + torch.sin(ref * a).square() / (a + 1e-4)
+    torch.testing.assert_close(
+        flag_gems.snake(x, alpha, 1e-4).cpu(), ref, rtol=1e-5, atol=1e-5
+    )
+
+
+@pytest.mark.snake
+def test_snake_invalid_inputs():
+    x = torch.zeros((2, 3, 17), device=flag_gems.device, dtype=torch.float16)
+    a = torch.ones(3, device=x.device, dtype=torch.float32)
+    with pytest.raises(ValueError):
+        flag_gems.snake(x, a[:1])
+    with pytest.raises(ValueError):
+        flag_gems.snake(x, a.cpu())
+    with pytest.raises(NotImplementedError):
+        flag_gems.snake(x, a.half())
+    with pytest.raises(NotImplementedError):
+        flag_gems.snake(x.float(), a)
+    with torch.enable_grad(), pytest.raises(NotImplementedError):
+        flag_gems.snake(x, a.requires_grad_())
