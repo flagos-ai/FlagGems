@@ -17,6 +17,7 @@ import logging
 
 import torch
 
+from flag_gems.ops.gather import gather
 from flag_gems.ops.topk import topk as gems_topk
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,7 @@ def kthvalue(inp, k, dim=-1, keepdim=False):
     """
     logger.debug("GEMS KTHVALUE")
 
+    original = inp
     original_dtype = inp.dtype
     if inp.dtype not in (torch.float32,):
         inp = inp.to(torch.float32)
@@ -135,5 +137,14 @@ def kthvalue(inp, k, dim=-1, keepdim=False):
         else:
             values = values_kth
             indices = indices_kth
+
+    if original_dtype in (torch.float16, torch.bfloat16, torch.float32):
+        # TopK may choose a different representative value for equal keys
+        # (for example, -0 instead of +0). Return the bytes at its index.
+        bit_dtype = torch.int32 if original_dtype == torch.float32 else torch.int16
+        gather_indices = indices if keepdim else indices.unsqueeze(dim)
+        bits = gather(original.view(bit_dtype), dim, gather_indices)
+        values = bits.view(original_dtype)
+        return values if keepdim else values.squeeze(dim), indices
 
     return values.to(original_dtype), indices

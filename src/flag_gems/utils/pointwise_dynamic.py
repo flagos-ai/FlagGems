@@ -20,6 +20,7 @@ from typing import Any, Callable, Iterable, List, Mapping, Optional, Sequence, T
 
 import torch
 import triton
+from triton import language as tl
 from triton.runtime.jit import JITFunction
 
 from flag_gems.runtime import torch_device_fn
@@ -44,6 +45,8 @@ from flag_gems.utils.type_utils import ELEMENTWISE_TYPE_PROMOTION_KIND, type_pro
 # ------------------ Operation Description ---------------------------
 def _type_name(type) -> str:
     "Render typename as string, work for both (bool, int, float, str) and torch.dtype object"
+    if type is tl.constexpr:
+        return "tl.constexpr"
     if type in (bool, int, float, str):
         return type.__name__
     if isinstance(type, torch.dtype):
@@ -287,11 +290,14 @@ class KernelGenerator:
 
     def gen_decorators(self, code):
         code.writeline("@libentry()")
-        num_non_tensor_args = self.fx.num_non_tensor_args()
-        if num_non_tensor_args > 0:
-            # we do not specialize non tensor args since they are passed into the inlined function
-            # which means that their values may not deserve specialization
-            non_specialize_arg_names = [f"val{i}" for i in range(num_non_tensor_args)]
+        non_specialize_arg_names = [
+            f"val{self.fx.input_index(i)}"
+            for i in range(self.fx.num_inputs())
+            if not self.fx.is_tensor(i) and self.fx.input_type(i) is not tl.constexpr
+        ]
+        if non_specialize_arg_names:
+            # Numeric scalar values remain runtime parameters. Finite semantic
+            # dtype/branch flags may explicitly request a constexpr schema type.
             code.writeline(f"@triton.jit(do_not_specialize={non_specialize_arg_names})")
         else:
             code.writeline("@triton.jit")

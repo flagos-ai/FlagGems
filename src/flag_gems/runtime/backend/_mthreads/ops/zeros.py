@@ -56,7 +56,13 @@ def zeros(size, *, dtype=None, layout=None, device=None, pin_memory=None):
 
 def zero_(x: torch.Tensor) -> torch.Tensor:
     logger.debug("GEMS_MTHREADS ZERO_")
+    if not x.is_contiguous():
+        from flag_gems.ops.fill import fill_scalar_
+
+        return fill_scalar_(x, 0)
     N = x.numel()
+    if N == 0:
+        return x
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
     with torch_device_fn.device(x.device):
         zeros_kernel[grid_fn](x, N, BLOCK_SIZE=1024)
