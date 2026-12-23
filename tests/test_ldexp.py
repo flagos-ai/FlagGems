@@ -124,7 +124,8 @@ def test_ldexp_real_operands_complex_out(dtype):
     out = torch.empty(17, dtype=dtype, device=inp.device)
     result = flag_gems.ldexp_out(inp, other, out=out)
     assert result is out
-    utils.gems_assert_equal(result, reference)
+    # Ascend's isclose rejects complex64. Check both components exactly.
+    utils.gems_assert_equal(torch.view_as_real(result), torch.view_as_real(reference))
 
 
 @pytest.mark.ldexp
@@ -142,8 +143,13 @@ def test_ldexp_lazy_conjugation(conj_input, conj_other):
         inp = inp.conj()
     if conj_other:
         other = other.conj()
-    reference = torch.ldexp(_to_reference(inp), _to_reference(other))
+    if flag_gems.vendor_name == "ascend":
+        # Keep complex tolerances by comparing on the CPU reference device.
+        reference = torch.ldexp(inp.cpu(), other.cpu())
+    else:
+        reference = torch.ldexp(_to_reference(inp), _to_reference(other))
     result = flag_gems.ldexp(inp, other)
+    assert result.device == inp.device
     utils.gems_assert_close(result, reference, inp.dtype)
 
 
