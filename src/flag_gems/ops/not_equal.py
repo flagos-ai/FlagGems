@@ -172,8 +172,15 @@ def _num_warps_for(block):
     gives each thread a 2048-element slice of the unrolled loop and
     register allocation becomes the bottleneck.
     """
-    if block >= 32768 and _runtime_device.vendor_name == "nvidia":
-        return 4
+    if block >= 32768:
+        if _runtime_device.vendor_name == "nvidia":
+            return 4
+        if _runtime_device.vendor_name == "metax":
+            # MetaX C550 caps private local memory at 4 KB/thread; a 64-lane
+            # warp on a 65536-element tile spills past that limit (measured
+            # 5-7 KB/thread). Eight warps (512 threads) on a 32768-element
+            # tile keep the slice at 64 elements/thread, inside the budget.
+            return 8
     return 1
 
 
@@ -349,6 +356,10 @@ def _broadcast_strides(t, out_shape):
 
 
 def _run_scalar(t, s):
+    if not t.is_contiguous():
+        # MetaX mcPyTorch host-to-device copies of 4-D tensors land in NHWC
+        # strides (non-contiguous); the flat scalar kernel needs a dense buffer.
+        t = t.contiguous()
     n = t.numel()
     out = torch.empty(t.shape, dtype=torch.bool, device=t.device)
     if n == 0:
@@ -402,6 +413,10 @@ def _ne_run(self, other):
         )
         if n <= _INT32_MAX:
             block = _BIG_BLOCK
+            if _runtime_device.vendor_name == "metax":
+                # 65536-element tiles exceed the 4 KB/thread private-memory
+                # cap for 1-byte dtypes; 32768 at 8 warps keeps 64 elems/thread.
+                block = 32768
             while block > n and block > 64:  # launch-bound sizes: exact tiles
                 block //= 2
             grid = (min(triton.cdiv(n, block), _BIG_CAP),)
@@ -448,6 +463,7 @@ def _ne_run(self, other):
     cast = (
         0
         if a.dtype is b.dtype
+        and a.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2)
         else _DTYPE_CODE.get(torch.promote_types(a.dtype, b.dtype), 1)
     )
     block = 1024
