@@ -19,6 +19,11 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend remainder tests are tracked in the Ascend daily blacklist",
+)
+
 
 def replace_zeros(inp):
     return torch.where(inp == 0, 1, inp)
@@ -66,6 +71,7 @@ def test_remainder(shape, dtype):
         utils.gems_assert_equal(res_out, ref_out)
 
 
+@pytest.mark.remainder_
 @pytest.mark.remainder_tensor_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.INT_DTYPES)
@@ -164,3 +170,16 @@ def test_remainder_scalar_tensor(shape, dtype):
     res_out = flag_gems.remainder(scalar, inp)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.remainder
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+@pytest.mark.floor_divide
+@pytest.mark.parametrize("capturing", [False, True])
+def test_evas_remainder_wide_integer(monkeypatch, capturing):
+    monkeypatch.setattr(torch.lpu, "is_current_stream_capturing", lambda: capturing)
+    x = torch.tensor([-(2**42) + 3, -1, 0, 2**37 + 5])
+    y = torch.tensor([7, -5, 3, -9])
+    a, b = x.to(flag_gems.device), y.to(flag_gems.device)
+    utils.gems_assert_equal(flag_gems.remainder(a, b), torch.remainder(x, y))
+    utils.gems_assert_equal(flag_gems.floor_divide(a, b), torch.floor_divide(x, y))

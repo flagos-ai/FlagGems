@@ -54,6 +54,7 @@ the output DMA overlap the next tile's math (26.5 us vs 31.9 us on 16.7M fp16,
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
@@ -221,9 +222,11 @@ if _DSA is not None:
             t += step
 
 
-def _pick_launch(n, esize):
+def _pick_launch(n, esize, has_log):
     """Return (block, grid) for a contiguous 1-D launch of ``n`` elements."""
-    cap = _BLOCK_CAP_2B if esize < 4 else _BLOCK_CAP_4B
+    # The TLE zero-scalar path exceeds the 910B's 192 KiB UB at 16K elements.
+    wide_tile = esize < 4 and (_DSA is None or has_log)
+    cap = _BLOCK_CAP_2B if wide_tile else _BLOCK_CAP_4B
     block = _BLOCK_MIN
     want = (n + _MIN_PROGS - 1) // _MIN_PROGS
     while block < want and block < cap:
@@ -242,8 +245,8 @@ def _pick_launch(n, esize):
 
 def _make_entry(n, s, esize):
     """Bind one compiled specialisation to (grid, block, tile count)."""
-    block, grid, tiles = _pick_launch(n, esize)
     has_log = 1 if s != 0.0 else 0
+    block, grid, tiles = _pick_launch(n, esize, has_log)
     masked = bool(n % block)
     if _DSA is not None:
         fn = _xlogy_tle
@@ -339,7 +342,10 @@ def _launch_strided(y, out, n, s):
 
 def run(self, other):
     y = other
-    out = y.new_empty(y.shape)
+    # Match ATen's INT_TO_FLOAT promotion for integer/bool inputs; floating
+    # inputs keep their own dtype.
+    out_dtype = y.dtype if y.is_floating_point() else torch.get_default_dtype()
+    out = y.new_empty(y.shape, dtype=out_dtype)
     n = y.numel()
     if n == 0:
         return out

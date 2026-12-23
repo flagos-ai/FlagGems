@@ -48,9 +48,12 @@ trunc/rint 在 fp16 上没有实现，所以整数截断路线在本后端都不
 import logging
 
 import torch
-import torch_npu
 import triton
 import triton.language as tl
+
+from flag_gems.runtime import torch_device_fn
+
+from .. import native_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -61,11 +64,13 @@ _empty_like = torch.empty_like
 _MAX_BLOCK = 8192
 _LOOP_MIN_N = 8 * _MAX_BLOCK  # >= 8 tiles 才考虑 persistent 路径
 
-_RAW = getattr(torch_npu._C, "_npu_getCurrentRawStreamNoWait", None)
+_RAW = native_runtime.get_raw_stream_no_wait()
 if _RAW is None:
 
     def _raw_stream(dev):
-        return torch.npu.current_stream(dev).npu_stream
+        from triton.runtime import driver
+
+        return driver.active.get_current_stream(dev)
 
 else:
     _raw_stream = _RAW
@@ -193,7 +198,7 @@ def _vector_cores(dev):
         pass
     cores = 0
     try:
-        props = torch.npu.get_device_properties(dev)
+        props = torch_device_fn.get_device_properties(dev)
         for attr in ("vector_core_num", "multi_processor_count"):
             value = getattr(props, attr, None)
             if value:
@@ -212,7 +217,7 @@ def _l2_bytes(dev):
     except KeyError:
         pass
     try:
-        size = int(torch.npu.get_device_properties(dev).L2_cache_size)
+        size = int(torch_device_fn.get_device_properties(dev).L2_cache_size)
     except Exception:
         size = 0
     _L2[dev] = size
@@ -421,4 +426,12 @@ def run(self):
 # --------------------------------------------------------------------------- #
 def fix(*args, **kwargs):
     logger.debug("GEMS_ASCEND FIX")
+    if args and torch.is_tensor(args[0]) and not args[0].is_floating_point():
+        # ATen fix accepts integer/bool (and complex) inputs; the Ascend
+        # fp16/bf16/fp32 truncation kernel only covers floats, so delegate
+        # other dtypes to the generic path (copy for integers, complex
+        # fallback for complex).
+        from flag_gems.ops.fix import fix as _generic_fix
+
+        return _generic_fix(*args, **kwargs)
     return run(*args, **kwargs)

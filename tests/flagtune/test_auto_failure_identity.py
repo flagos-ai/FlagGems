@@ -60,11 +60,12 @@ def models(monkeypatch):
     monkeypatch.setattr(cm, "ensure_proposer", ensure)
     monkeypatch.setattr(cm, "run_proposer", lambda *a: (configs[1], {}))
 
-    def tuner(device="cuda:0", dtype="bfloat16", output="bfloat16"):
+    def tuner(device="cuda:0", dtype="bfloat16", output="bfloat16", share_model=False):
         current = SimpleNamespace(
             _flagtune_op_name="mm",
             _flagtune_op_id="flaggems/mm",
             _flagtune_variant="gemv_ppu",
+            _flagtune_share_ascend_model=share_model,
             arg_names=["A", "B", "C", "scratch"],
             nargs={
                 name: SimpleNamespace(device=device, dtype=value)
@@ -238,6 +239,81 @@ def test_missing_fused_model_keeps_unfused_model_enabled(models):
     assert models.run(current) is models.configs[1]
     assert models.attempts == [fused, unfused]
     assert cm._COST_MODEL_DISABLED_OPS == {fused}
+
+
+@pytest.mark.parametrize(
+    ("share_model", "native_missing", "expected_platforms"),
+    [
+        (False, True, ["huawei-ascend910b4"]),
+        (True, True, ["huawei-ascend910b4", "huawei-ascend910-9382"]),
+        (True, False, ["huawei-ascend910b4"]),
+    ],
+)
+def test_ascend_sharing_is_opt_in_per_tuner(
+    models, share_model, native_missing, expected_platforms
+):
+    native_key = ("huawei-ascend910b4", "flaggems/mm", "gemv_ppu", "bf16-bf16-bf16")
+    models.platform[0] = native_key[0]
+    if native_missing:
+        models.broken.add(native_key)
+
+    config = models.run(models.tuner(device="npu:0", share_model=share_model))
+
+    assert models.attempts == [
+        (platform, *native_key[1:]) for platform in expected_platforms
+    ]
+    used_default = native_missing and len(expected_platforms) == 1
+    assert config is models.configs[0 if used_default else 1]
+
+
+def test_native_model_miss_does_not_disable_shared_lookup(models):
+    native_key = ("huawei-ascend910b4", "flaggems/mm", "gemv_ppu", "bf16-bf16-bf16")
+    models.platform[0] = native_key[0]
+    models.broken.add(native_key)
+    native_only = models.tuner(device="npu:0")
+    sharing = models.tuner(device="npu:0", share_model=True)
+
+    assert models.run(native_only) is models.configs[0]
+    assert models.run(sharing) is models.configs[1]
+    assert models.run(native_only) is models.configs[0]
+    assert models.attempts == [
+        native_key,
+        native_key,
+        ("huawei-ascend910-9382", *native_key[1:]),
+    ]
+
+
+def test_libtuner_sharing_option_separates_best_config_cache(models, monkeypatch):
+    monkeypatch.setattr(lib, "device", SimpleNamespace(vendor_name="ascend"))
+
+    @triton.jit
+    def empty_kernel():
+        pass
+
+    options = {
+        "configs": [triton.Config({})],
+        "key": [],
+        "policy": "flagtune",
+        "flagtune_op_id": "flaggems/mm",
+        "flagtune_variant": "gemv_ppu",
+    }
+    native_only = lib.libtuner(**options)(empty_kernel)
+    sharing = lib.libtuner(**options, flagtune_share_ascend_model=True)(empty_kernel)
+    assert not native_only._flagtune_share_ascend_model
+    assert sharing._flagtune_share_ascend_model
+    assert native_only.config_table_name == sharing.config_table_name
+
+    for tuner in (native_only, sharing):
+        tuner._set_configs_and_strategy(
+            options["configs"], "default", mode="cost_model"
+        )
+    assert "_ascend_native_model" in native_only.config_table_name
+    assert (
+        native_only.config_table_name.replace(
+            "_ascend_native_model", "_ascend_shared_model"
+        )
+        == sharing.config_table_name
+    )
 
 
 def test_failure_isolates_platform_dtype_and_recovery(models, caplog, monkeypatch):

@@ -59,15 +59,7 @@ def _gt_inplace_kernel(A_ptr, B_ptr, N, BLOCK: tl.constexpr):
 
 def gt_tensor_(A, B):
     logger.debug("GEMS_ASCEND GT_TENSOR_")
-    N = A.numel()
-    if N == 0:
-        return A
-    BLOCK = 512
-    num_tiles = triton.cdiv(N, BLOCK)
-    nvc = _num_vector_cores()
-    if 0 < nvc <= 65535:
-        grid = (min(num_tiles, nvc),)
-    else:
-        grid = (min(num_tiles, 65535),)
-    _gt_inplace_kernel[grid](A, B, N, BLOCK=BLOCK, num_warps=4)
-    return A
+    import importlib
+
+    generic = importlib.import_module("flag_gems.ops.gt")
+    return generic.gt_tensor_(A, B)
