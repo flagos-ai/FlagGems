@@ -65,8 +65,9 @@ Patrol classifications guide triage; maintainers still decide whether to merge.
 
 ## CI approval and inactivity
 
-On each scan, PRs classified as `status/first-time-contributor` are checked
-for workflow runs on their current commit that genuinely await approval.
+On each scan, every non-draft PR is checked for workflow runs on its current
+commit that genuinely await approval, independently of its status category or
+author association.
 Patrol approves matching pull-request runs with `action_required` and no jobs,
 after rechecking that the PR is still open, is not a draft, and has the same
 head commit. Completed test failures are not rerun through this approval path.

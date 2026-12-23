@@ -893,8 +893,8 @@ def api_pages(url: str, token: str, key: Optional[str] = None):
 def approve_pending_ci(
     owner: str, repo: str, pr: Dict[str, Any], token: str, dry_run: bool
 ) -> int:
-    """Approve each waiting run once during this scan for a first-time PR head."""
-    if pr.get("authorAssociation") not in ("FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR"):
+    """Approve each genuinely waiting run once per scan, regardless of PR category."""
+    if pr.get("isDraft"):
         return 0
     sha = pr["headRefOid"]
     number = pr["number"]
@@ -935,8 +935,6 @@ def approve_pending_ci(
     if (
         current["state"] != "open"
         or current.get("draft")
-        or current.get("author_association")
-        not in ("FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR")
         or current["head"]["sha"] != sha
         or (current["head"].get("repo") or {}).get("full_name") != source_repo
     ):
@@ -976,7 +974,7 @@ def main() -> int:
     parser.add_argument(
         "--approve-ci",
         action="store_true",
-        help="Approve waiting first-time contributor CI runs during this scan.",
+        help="Approve waiting CI runs during this scan, independently of PR classification.",
     )
     args = parser.parse_args()
 
@@ -1016,7 +1014,7 @@ def main() -> int:
                 {**pr, "last_human_activity": activity.strftime("%Y-%m-%d %H:%M:%S")}
             )
         label, reason, _ = classify_pr(pr, now)
-        if args.approve_ci and label == "status/first-time-contributor":
+        if args.approve_ci:
             approved_runs += approve_pending_ci(owner, repo, pr, token, args.dry_run)
         counts[label] += 1
         if label == "status/ready-to-merge":
