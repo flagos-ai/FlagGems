@@ -116,6 +116,32 @@ def test_scaled_dot_product_attention_math(
 
 
 @pytest.mark.scaled_dot_product_attention_math
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_scaled_dot_product_attention_math_finite_mask_min(dtype):
+    # Equal logits give uniform weights even at the lowest finite bias.
+    # Use a partial last key tile so padding must stay out of the denominator.
+    q = torch.zeros(1, 1, 8, 16, dtype=dtype, device=device)
+    k = torch.zeros(1, 1, 17, 16, dtype=dtype, device=device)
+    v = torch.ones_like(k)
+    attn_mask = torch.full((8, 17), torch.finfo(dtype).min, dtype=dtype, device=device)
+    attn_mask[1, :] = -float("inf")  # Fully masked: zero weights and output.
+    attn_mask[2, 1:-1] = -float("inf")  # Keep only the first and last real keys.
+
+    ref_out, ref_weights = sdpa_math(
+        utils.to_reference(q),
+        utils.to_reference(k),
+        utils.to_reference(v),
+        attn_mask=utils.to_reference(attn_mask),
+    )
+    out, weights = flag_gems._scaled_dot_product_attention_math(
+        q, k, v, attn_mask=attn_mask
+    )
+
+    utils.gems_assert_close(out, ref_out, dtype)
+    utils.gems_assert_close(weights, ref_weights, dtype)
+
+
+@pytest.mark.scaled_dot_product_attention_math
 @pytest.mark.skipif(
     not impl_supports("SUPPORTS_VALUE_DIM"),
     reason="The implementation behind the op does not support a value head dim "

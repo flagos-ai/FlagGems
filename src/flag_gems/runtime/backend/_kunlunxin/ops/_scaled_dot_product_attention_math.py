@@ -98,11 +98,10 @@ logger = logging.getLogger(__name__)
 SUPPORTS_BOOL_ATTN_MASK = True
 SUPPORTS_VALUE_DIM = True
 
-# Softmax constants, re-declared as locals inside each kernel (Triton only
-# resolves module globals that are `tl.constexpr` instances).
-#   NEG    -- sentinel for "no key column here"; finite so `m_i - m_new` stays
-#             finite for rows that never see a real column
-#   L_MIN  -- seed for the online denominator, so it is never 0
+# Only boolean and causal masks use a finite sentinel. An additive bias can
+# legitimately be any finite fp32 value, including the lowest one.
+_MASK_BIAS = tl.constexpr(-1.0e30)
+_FP32_MIN = tl.constexpr(-3.4028234663852886e38)
 
 
 @libentry()
@@ -171,7 +170,6 @@ def _sdpa_scores_kernel(
         Q + off_z * stride_qz + offs_m[:, None] * stride_qm + rd[None, :] * stride_qk
     )
 
-    NEG = -1.0e30
     diag = CAUSAL_DIAG
     s_base = Scores + off_z * stride_sz
 
@@ -198,16 +196,12 @@ def _sdpa_scores_kernel(
                 # select whose condition comes from this load does not lower on
                 # this backend.  The host pads the key axis with False, so the
                 # padded columns read as masked.
-                qk = qk + (1.0 - mv.to(tl.float32)) * NEG
+                qk = qk + (1.0 - mv.to(tl.float32)) * _MASK_BIAS
             else:
                 qk = qk + mv.to(tl.float32)
 
-        # The host pads the key axis with -inf columns, so every tile is full
-        # and padded lanes already carry qk = -inf: exp gives them p = 0 with no
-        # mask at all.  A `tl.where` on the dot result does not lower on this
-        # backend, so the only select left is the causal one.
         if IS_CAUSAL:
-            qk = tl.where(offs_n[None, :] <= offs_m[:, None] + diag, qk, NEG)
+            qk = tl.where(offs_n[None, :] <= offs_m[:, None] + diag, qk, _MASK_BIAS)
 
         tl.store(
             s_base + offs_m[:, None] * stride_sm + offs_n[None, :] * stride_sn,
@@ -253,13 +247,11 @@ def _sdpa_stats_kernel(
         m_base = tl.minimum(start_m * BLOCK_M, Q_CTX - BLOCK_M)
     offs_m = m_base + tl.arange(0, BLOCK_M)
 
-    NEG = -1.0e30
     s_base = Scores + off_z * stride_sz
 
-    # Elementwise running max.  Seeded at NEG, so a row whose every lane is
-    # padding (-inf) keeps the finite seed and p = exp(-inf - NEG) = 0 below,
-    # which is what PyTorch returns for a fully masked row.
-    m_tile = tl.full([BLOCK_M, BLOCK_N], NEG, dtype=tl.float32)
+    # Preserve every finite row maximum while avoiding -inf - (-inf) for
+    # fully masked rows. The weights pass explicitly zeros their -inf lanes.
+    m_tile = tl.full([BLOCK_M, BLOCK_N], _FP32_MIN, dtype=tl.float32)
     for start_n in range(0, KV_CTX, BLOCK_N):
         offs_n = start_n + tl.arange(0, BLOCK_N)
         s = tl.load(
@@ -288,6 +280,7 @@ def _sdpa_weights_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     EXACT_M: tl.constexpr,
+    USE_FINITE_SENTINEL: tl.constexpr,
 ):
     """Materialise the unnormalised weights ``exp(s - m)``.
 
@@ -319,20 +312,15 @@ def _sdpa_weights_kernel(
         s = tl.load(
             s_base + offs_m[:, None] * stride_sm + offs_n[None, :] * stride_sn
         ).to(tl.float32)
-        # The clamp is on the exponent, not on the score: a masked lane carries
-        # -inf, and `tl.exp` of -inf comes back NaN on this backend.  Clamping
-        # the difference at -1e4 makes exp underflow instead, which is the same
-        # value, and leaves every real lane untouched.
+        # On this backend exp(-inf) gives NaN and exp(-1e4) gives 2**-23,
+        # so clamp the exponent and explicitly clear masked lanes. Only the
+        # boolean and causal paths encode masked positions with _MASK_BIAS.
         p = tl.exp(tl.maximum(s - m_i[:, None], -1.0e4))
-        # `tl.exp` does not underflow to 0 on this backend: every very negative
-        # argument comes back as 2**-23 (measured for every clamp from -30 to
-        # -1e4), which the 1/l in the scale pass then amplifies to inf for a row
-        # whose every column is masked.  Zero those lanes explicitly.  The
-        # causal mask stores exactly NEG (-1e30), so the threshold is inclusive:
-        # a strict `<` would leave those lanes at 2**-23 and break a row whose
-        # logits are all far below zero (uniform softmax must be exactly 0 above
-        # the diagonal).
-        p = tl.where(s <= -1.0e30, 0.0, p)
+        if USE_FINITE_SENTINEL:
+            p = tl.where(s <= _MASK_BIAS, 0.0, p)
+        else:
+            # Float masks (including key padding) exclude only -inf.
+            p = tl.where(s == -float("inf"), 0.0, p)
         tl.store(
             w_base + offs_m[:, None] * stride_wm + offs_n[None, :] * stride_wn,
             p.to(Weights.dtype.element_ty),
@@ -545,9 +533,8 @@ def _sdpa_math_impl(
     BLOCK_N = _pick_block(kv_seq_len, 64)
     # Pad the key axis up to a whole number of tiles with -inf columns.  The
     # kernels then need no clamped block base (a scalar `tl.minimum` on the key
-    # loop hangs this compiler) and no column mask (exp2(-inf) = 0 gives the
-    # padded lanes p = 0 for free); the extra columns are sliced off the
-    # returned weights.
+    # loop hangs this compiler). The weights pass zeros the padded lanes,
+    # and the extra columns are sliced off the returned weights.
     padded_kv_len = triton.cdiv(kv_seq_len, BLOCK_N) * BLOCK_N
 
     q2 = _pad_folded(query.view(bh, q_seq_len, head_dim), q_seq_len, BLOCK_D)
@@ -710,6 +697,7 @@ def _sdpa_math_impl(
             BLOCK_M=BLOCK_M,
             BLOCK_N=BLOCK_N,
             EXACT_M=exact_m,
+            USE_FINITE_SENTINEL=mask_is_bool or is_causal,
         )
         _sdpa_scale_kernel[grid](
             unnorm,
