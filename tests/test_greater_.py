@@ -89,5 +89,7 @@ def test_greater_cudagraph():
     g.replay()
     torch.cuda.synchronize()
 
-    expected = torch.ones((4096,), dtype=torch.float32, device=flag_gems.device)
+    expected = utils.to_reference(
+        torch.ones((4096,), dtype=torch.float32, device=flag_gems.device)
+    )
     utils.gems_assert_equal(inp1, expected)
