@@ -689,7 +689,8 @@ def xlogy_tensor_scalar(self, other):
     x = self if self.is_contiguous() else self.contiguous()
     if isinstance(other, torch.Tensor):
         other = other.item()
-    return _xlogy_ts_run(x, other)
+    _, result_dtype = type_promotion(x, other, type_promotion=_PROMOTION)
+    return _xlogy_ts_run(x, other, result_dtype)
 
 
 def xlogy_tensor_scalar_out(self, other, out):
@@ -823,8 +824,8 @@ _XLOGY_TS_SMALL_BYTES = 2048
 _XLOGY_TS_INF = float("inf")
 
 
-def _xlogy_ts_run(x, other):
-    out = torch.empty_like(x)
+def _xlogy_ts_run(x, other, result_dtype):
+    out = torch.empty_like(x, dtype=result_dtype)
     n = x.numel()
     if n == 0:
         return out
