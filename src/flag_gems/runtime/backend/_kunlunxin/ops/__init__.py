@@ -423,6 +423,7 @@ from .cast_Short import cast_Short  # noqa: F401
 from .cat import cat, cat_out
 from .cauchy import cauchy, cauchy_  # noqa: F401
 from .ccol_indices_copy import ccol_indices_copy, ccol_indices_copy_out  # noqa: F401
+from .cdist import _cdist_forward, cdist
 from .cdist_backward import _cdist_backward
 from .ceil import ceil, ceil_, ceil_out
 from .celu import celu, celu_
@@ -468,6 +469,7 @@ from .convert_indices_from_csr_to_coo import (  # noqa: F401
 from .convert_indices_from_csr_to_coo_out import (  # noqa: F401
     _convert_indices_from_csr_to_coo_out,
 )
+from .convolution_double_backward import _convolution_double_backward  # noqa: F401
 from .convolution_overrideable_backward import convolution_overrideable_backward
 from .copy import copy, copy_
 from .copy_sparse_to_sparse_ import copy_sparse_to_sparse_
@@ -483,6 +485,7 @@ from .cudnn_batch_norm import cudnn_batch_norm  # noqa: F401
 from .cudnn_batch_norm_backward import cudnn_batch_norm_backward  # noqa: F401
 from .cudnn_convolution import cudnn_convolution  # noqa: F401
 from .cudnn_convolution_transpose import cudnn_convolution_transpose  # noqa: F401
+from .cudnn_ctc_loss import cudnn_ctc_loss  # noqa: F401
 from .cudnn_grid_sampler_backward import (  # noqa: F401
     cudnn_grid_sampler_backward,
     cudnn_grid_sampler_backward_out,
@@ -533,7 +536,8 @@ from .einsum import einsum
 from .elu import elu, elu_, elu_backward
 from .embedding import embedding, embedding_backward, embedding_dense_backward
 from .embedding_bag import _embedding_bag, _embedding_bag_forward_only, embedding_bag
-from .embedding_spmdm_grad import embedding_spmdm_grad  # noqa: F401
+from .embedding_spmdm import embedding_spmdm
+from .embedding_spmdm_grad import embedding_spmdm_grad
 from .empty import empty  # noqa: F401
 from .empty_permuted import empty_permuted  # noqa: F401
 from .eq import eq, eq_, eq_scalar, eq_scalar_
@@ -614,6 +618,7 @@ from .fractional_max_pool2d import fractional_max_pool2d, fractional_max_pool2d_
 from .fractional_max_pool3d import fractional_max_pool3d
 from .fractional_max_pool3d_backward import fractional_max_pool3d_backward
 from .frexp import frexp
+from .frobenius_norm import frobenius_norm
 from .full import full
 from .full_like import full_like
 from .fused_experts_impl import (
@@ -695,6 +700,7 @@ from .index_reduce import index_reduce, index_reduce_, index_reduce_out
 from .index_select import index_select
 from .index_select_backward import index_select_backward
 from .indices_copy import indices_copy_out  # noqa: F401
+from .int_mm import int_mm, int_mm_out  # noqa: F401
 from .inverse import inverse
 from .ior_scalar import ior_scalar
 from .ior_tensor import ior_tensor
@@ -815,7 +821,7 @@ from .max_pool3d_with_indices import (  # noqa: F401
     max_pool3d_backward,
     max_pool3d_with_indices,
 )
-from .max_unpool3d import max_unpool3d  # noqa: F401
+from .max_unpool3d import max_unpool3d, max_unpool3d_backward  # noqa: F401
 from .maximum import maximum
 from .mean import mean, mean_dim
 from .median import median, median_dim, median_dim_values, median_out
@@ -1314,12 +1320,14 @@ __all__ = [
     "_batch_norm_no_update",
     "_batch_norm_with_update_functional",
     "_cdist_backward",
+    "_cdist_forward",
     "_cholesky_solve_helper",
     "_chunk_cat",
     "_compute_linear_combination",
     "_compute_linear_combination_out",
     "_conj",
     "_conv_depthwise2d",
+    "_convolution_double_backward",
     "_ctc_loss",
     "_ctc_loss_backward",
     "_ctc_loss_backward_out",
@@ -1416,7 +1424,9 @@ __all__ = [
     "_foreach_pow__Scalar",
     "_foreach_pow__ScalarList",
     "_foreach_pow_List",
+    "_foreach_pow_Scalar",
     "_foreach_pow_ScalarAndTensor",
+    "_foreach_pow_ScalarList",
     "_foreach_reciprocal",
     "_foreach_reciprocal_",
     "_foreach_round",
@@ -1651,6 +1661,7 @@ __all__ = [
     "cat_out",
     "cauchy",
     "cauchy_",
+    "cdist",
     "ceil",
     "ceil_",
     "ceil_out",
@@ -1705,6 +1716,7 @@ __all__ = [
     "cos_",
     "count_nonzero",
     "cov",
+    "cudnn_ctc_loss",
     "cudnn_grid_sampler_backward",
     "cudnn_grid_sampler_backward_out",
     "cummax",
@@ -1750,6 +1762,7 @@ __all__ = [
     "embedding_backward",
     "embedding_bag",
     "embedding_dense_backward",
+    "embedding_spmdm",
     "embedding_spmdm_grad",
     "eq",
     "eq_",
@@ -1817,6 +1830,7 @@ __all__ = [
     "fractional_max_pool3d",
     "fractional_max_pool3d_backward",
     "frexp",
+    "frobenius_norm",
     "full",
     "full_like",
     "fused_experts_impl",
@@ -2049,6 +2063,8 @@ __all__ = [
     "max_pool2d_with_indices_backward",
     "max_pool3d_with_indices",
     "max_pool3d_with_indices_backward",
+    "max_unpool3d",
+    "max_unpool3d_backward",
     "maximum",
     "mean",
     "mean_dim",

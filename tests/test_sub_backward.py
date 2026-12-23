@@ -150,6 +150,11 @@ def test_sub_backward_real_scalar(scalar_first, alpha, shape):
 def test_sub_backward_complex_tensor_tensor(
     alpha, dtype_a, dtype_b, requires_grad, shape_a, shape_b
 ):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device aten complex sub backward aborts the process; "
+            "run with --ref cpu to exercise the kernel"
+        )
     inp1 = utils.randn(shape_a, dtype=dtype_a, device=flag_gems.device)
     if dtype_b == torch.int64:
         inp2 = torch.randint(-5, 5, shape_b, dtype=dtype_b, device=flag_gems.device)
@@ -182,6 +187,11 @@ def test_sub_backward_complex_tensor_tensor(
     utils.COMPLEX_DTYPES + ([torch.complex128] if utils.fp64_is_supported else []),
 )
 def test_sub_backward_complex_scalar(scalar_first, alpha, dtype):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device aten complex sub backward aborts the process; "
+            "run with --ref cpu to exercise the kernel"
+        )
     if flag_gems.vendor_name == "ascend":
         pytest.skip("Ascend does not support complex32")
     if flag_gems.vendor_name == "tsingmicro":
@@ -212,6 +222,17 @@ def test_sub_backward_complex_scalar(scalar_first, alpha, dtype):
 @pytest.mark.sub_backward
 @pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
 def test_sub_backward_complex_conjugate_semantics(dtype):
+    if flag_gems.vendor_name == "enflame":
+        if dtype == torch.float32:
+            pytest.skip(
+                "enflame device aten abs backward returns wrong gradients; "
+                "the abs().square() loss path is unusable"
+            )
+        if not utils.TO_CPU:
+            pytest.skip(
+                "enflame device aten complex backward aborts the process; "
+                "run with --ref cpu to exercise the kernel"
+            )
     # A non-real alpha makes the conjugate in -grad * conj(alpha) observable.
     # This scalar loss also checks conjugate-bit handling in autograd.
     inp = utils.randn((2, 3), dtype=dtype, device=flag_gems.device)
@@ -236,6 +257,15 @@ def test_sub_backward_complex_conjugate_semantics(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
 @pytest.mark.parametrize("scalar_first", [False, True])
 def test_sub_backward_registered_dispatch(dtype, scalar_first):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and dtype == torch.complex64
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "enflame device aten complex sub backward aborts the process; "
+            "run with --ref cpu to exercise the kernel"
+        )
     tensor = utils.randn((4, 4), dtype=dtype, device=flag_gems.device)
     other = utils.randn_like(tensor)
     ref_tensor = utils.to_reference(tensor).requires_grad_()
