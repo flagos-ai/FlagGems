@@ -153,7 +153,7 @@ def _dim_path_geometry(reduction_len):
 
 
 def var_mean(x, dim=None, *, correction=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME VAR_MEAN")
+    logger.debug("GEMS_ENFLAME_GCU400 VAR_MEAN")
     if correction is None:
         correction = 1.0
 

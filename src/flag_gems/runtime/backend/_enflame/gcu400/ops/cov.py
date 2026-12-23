@@ -359,7 +359,7 @@ def cov(
     internally and the result is cast back to the input dtype, matching the
     precision behaviour expected from a stable Triton implementation.
     """
-    logger.debug("GEMS_ENFLAME COV")
+    logger.debug("GEMS_ENFLAME_GCU400 COV")
 
     if input.dim() > 2:
         raise ValueError(
@@ -373,7 +373,11 @@ def cov(
     x = x.contiguous()
     n_rows, n_cols = x.shape
     device = x.device
+    # torch.cov promotes the output to the analytic-weight dtype; fweights are
+    # integral and do not participate in the promotion.
     out_dtype = input.dtype
+    if aweights is not None:
+        out_dtype = torch.promote_types(out_dtype, aweights.dtype)
     single_variable = n_rows == 1
 
     # Build the combined observation weight vector w = fweights * aweights,

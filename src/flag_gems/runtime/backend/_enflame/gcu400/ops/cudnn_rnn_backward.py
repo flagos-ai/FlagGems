@@ -212,7 +212,7 @@ def cudnn_rnn_backward(
     output_mask: list,
 ):
     """BPTT gradients of a single-layer unidirectional LSTM; signature matches the common implementation."""
-    logger.debug("GEMS_ENFLAME CUDNN_RNN_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 CUDNN_RNN_BACKWARD")
     if BASELINE_MODE == 1:
         return _public_baseline(
             input,

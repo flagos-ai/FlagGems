@@ -742,6 +742,35 @@ def extract_and_log_op_attributes(request):
 _RESULT_PRIORITY = {"skipped": 0, "passed": 1, "failed": 2}
 
 
+@lru_cache(maxsize=1)
+def _operator_ids():
+    root = Path(__file__).resolve().parents[1]
+    ids = set()
+    for name in ("operators.yaml", "deprecated_operators.yaml"):
+        path = root / "conf" / name
+        if path.exists():
+            with path.open() as f:
+                data = yaml.safe_load(f) or {}
+            ids.update(op["id"] for op in data.get("ops", []) if "id" in op)
+    return frozenset(ids)
+
+
+def _canonical_op_id(mark_name):
+    """Invert tools/run_tests.py:op_marker() to the registered operator ID."""
+    op_ids = _operator_ids()
+    if mark_name in op_ids:
+        return mark_name
+    if mark_name.startswith("underscore_"):
+        candidate = "_" + mark_name[len("underscore_") :]
+        if candidate in op_ids:
+            return candidate
+    elif not mark_name.startswith("_"):
+        candidate = "_" + mark_name
+        if candidate in op_ids:
+            return candidate
+    return mark_name
+
+
 def _record_outcome(op, outcome, test_case, reason):
     entry = TEST_RESULTS[op]
     previous = entry.get("result")
@@ -771,8 +800,8 @@ def pytest_runtest_makereport(item, call):
     all_marks = [mark.name for mark in item.iter_markers()]
     # exclude pytest and benchmark control marks
     marks = [mark for mark in all_marks if mark not in NON_OPERATOR_MARKS]
-    # Assume the first mark is the operator's ID
-    opid = marks[0] if marks else item.nodeid
+    # Assume the first mark is the operator's ID, mapped back from op_marker().
+    opid = _canonical_op_id(marks[0]) if marks else item.nodeid
     # Set the operator ID for the next function to use
     report.opid = opid
 
@@ -794,18 +823,17 @@ def pytest_runtest_logreport(report):
     if not Config.record_json:
         return
 
+    if report.when != "call" and report.outcome == "passed":
+        return
+
     op = report.opid
-    TEST_RESULTS.setdefault(op, {})
-
-    if report.when == "setup":
-        if report.outcome == "skipped":
-            _record_outcome(op, "skipped", report.nodeid, get_reason(report))
-
-    elif report.when == "call":
-        reason = None
-        if report.outcome in ["skipped", "failed"]:
-            reason = get_reason(report)
-        _record_outcome(op, report.outcome, report.nodeid, reason)
+    result = TEST_RESULTS.setdefault(op, {})
+    reason = None if report.outcome == "passed" else get_reason(report)
+    if report.outcome == "skipped":
+        result.setdefault("skipped_cases", []).append(
+            {"test_case": report.nodeid, "phase": report.when, "reason": reason}
+        )
+    _record_outcome(op, report.outcome, report.nodeid, reason)
 
 
 def pytest_terminal_summary(terminalreporter, exitstatus, config):
@@ -1000,3 +1028,57 @@ def pytest_collection_modifyitems(session, config, items):
 
     # Skip all tests
     items.clear()
+
+
+# ---------------------------------------------------------------------------
+# Build-capability skips, mirroring tests/conftest.py.
+#
+# Benchmark tests can also hit vendor kernels that are stubs in this ATen build
+# (cuDNN, mem-efficient attention, MKL-DNN, CUTLASS, cuSOLVER, QuantizedCUDA,
+# ROCm grouped GEMM, vLLM fa3, ...). Turn exactly the backend's own build
+# messages into skips; any other exception still fails, and a host that ships
+# the kernel never raises.
+_BACKEND_UNAVAILABLE_MESSAGES = (
+    "not compiled with cuDNN support",
+    "PyTorch was not compiled with cuDNN Flash Attention enabled",
+    "USE_MEM_EFF_ATTENTION was not enabled for build",
+    "MKL-DNN build is disabled",
+    "CUTLASS not supported",
+    "_sparse_semi_structured_tile: not supported",
+    "_sparse_semi_structured_apply: not supported",
+    "_sparse_semi_structured_apply_dense: not supported",
+    "hipFFT doesn't support transforms of type",
+    "is only supported on AMD gpu arch greater than or equal to CDNA2",
+    "requires compiling PyTorch with cuSOLVER",
+    "Could not run 'quantized::linear_prepack' with arguments from the "
+    "'QuantizedCUDA' backend",
+    "grouped gemm is not supported on ROCM",
+    "hipSPARSELt not supported",
+)
+_BACKEND_MISSING_MODULES = ("No module named 'triton.language.extra.cuda'",)
+_BACKEND_MISSING_ATTRS = ("object has no attribute 'get_scheduler_metadata'",)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item):
+    try:
+        return (yield)
+    except (
+        RuntimeError,
+        ModuleNotFoundError,
+        AttributeError,
+        pytest.fail.Exception,
+    ) as exc:
+        message = str(exc)
+        unavailable = any(phrase in message for phrase in _BACKEND_UNAVAILABLE_MESSAGES)
+        if isinstance(exc, ModuleNotFoundError):
+            unavailable = unavailable or any(
+                phrase in message for phrase in _BACKEND_MISSING_MODULES
+            )
+        if isinstance(exc, AttributeError):
+            unavailable = unavailable or any(
+                phrase in message for phrase in _BACKEND_MISSING_ATTRS
+            )
+        if unavailable:
+            pytest.skip("backend capability unavailable: " + message.splitlines()[0])
+        raise

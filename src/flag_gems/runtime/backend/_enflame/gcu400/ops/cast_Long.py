@@ -182,7 +182,7 @@ def _covers_dense_span(shape, stride):
 
 
 def cast_Long(self, non_blocking=False):
-    logger.debug("GEMS_ENFLAME CAST_LONG")
+    logger.debug("GEMS_ENFLAME_GCU400 CAST_LONG")
     if not isinstance(self, torch.Tensor):
         raise TypeError(
             "_cast_Long() received an invalid combination of arguments - got %r, "

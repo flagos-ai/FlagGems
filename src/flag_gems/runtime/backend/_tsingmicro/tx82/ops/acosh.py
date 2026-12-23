@@ -38,11 +38,11 @@ def acosh_func(x):
 
 
 def acosh(A):
-    logger.debug("GEMS_TSINGMICRO ACOSH")
+    logger.debug("GEMS_TSINGMICRO_TX82 ACOSH")
     return acosh_func(A)
 
 
 def acosh_(A):
-    logger.debug("GEMS_TSINGMICRO ACOSH_")
+    logger.debug("GEMS_TSINGMICRO_TX82 ACOSH_")
     acosh_func(A, out0=A)
     return A

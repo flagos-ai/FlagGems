@@ -78,7 +78,7 @@ def test_reshape_from_tensor(dtype, layout):
 )
 def test_reshape_from_tensor_lazy_bits(conjugate, negative):
     # Triton moves complex values as real/imaginary pairs.
-    inp = torch.randn((4, 6), dtype=torch.complex64, device=flag_gems.device).t()
+    inp = utils.randn((4, 6), dtype=torch.complex64, device=flag_gems.device).t()
     if conjugate:
         inp = inp.conj()
     if negative:

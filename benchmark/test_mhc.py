@@ -16,7 +16,7 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems import hc_head_fused_kernel, hc_head_fused_kernel_ref
+from flag_gems import hc_head_fused_kernel
 
 try:
     from vllm.model_executor.layers.mhc import (
@@ -37,7 +37,6 @@ try:
     from flag_gems import (
         hc_split_sinkhorn,
         mhc_bwd,
-        mhc_bwd_ref,
         mhc_post,
         mhc_pre,
         sinkhorn_forward,
@@ -51,9 +50,13 @@ except ImportError as missing_op_error:
             allow_module_level=True,
         )
     raise
-from flag_gems.deprecated.mhc.hc_split_sinkhorn import mhc_split_sinkhorn_torch_ref
-from flag_gems.deprecated.mhc.mhc_post import mhc_post_ref
-from flag_gems.deprecated.mhc.mhc_pre import mhc_pre_ref
+from tests.deprecated.mhc_ref import (
+    hc_head_fused_kernel_ref,
+    mhc_bwd_ref,
+    mhc_post_ref,
+    mhc_pre_ref,
+    mhc_split_sinkhorn_torch_ref,
+)
 
 from . import base
 

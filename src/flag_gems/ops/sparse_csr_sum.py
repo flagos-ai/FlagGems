@@ -206,7 +206,11 @@ def sparse_csr_sum(self, dim, keepdim=False, *, dtype=None):
         new_crow[1] = 1
         new_col = torch.zeros(1, dtype=col.dtype, device=device)
     else:
-        kept = torch.empty((), dtype=out_dtype, device=device)
+        # The sum of an empty payload is the additive identity. The native
+        # kernel allocates the same one-element buffer but leaves it
+        # uninitialized (probed: garbage such as -982429); do not reproduce
+        # that, since the payload is observable through .values().
+        kept = torch.zeros((), dtype=out_dtype, device=device)
         new_col = _empty_selection(device)
     return _assemble(new_crow, new_col, kept, (1, 1), out_dtype)
 

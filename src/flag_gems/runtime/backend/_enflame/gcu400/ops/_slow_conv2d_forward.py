@@ -877,7 +877,7 @@ def _forward(x, weight, bias, dims, out=None):
     return _launch_forward(x, weight, bias, out, dims)
 
 
-def _backward(x, weight, bias, grad_out, dims, needs):
+def _backward_legacy(x, weight, bias, grad_out, dims, needs):
     k_h, k_w, s_h, s_w, p_h, p_w, h_out, w_out = dims
     n, c_in, h, w = x.shape
     c_out = weight.shape[0]
@@ -999,6 +999,25 @@ def _backward(x, weight, bias, grad_out, dims, needs):
     return grad_x, grad_w, grad_b
 
 
+def _backward(x, weight, bias, grad_out, dims, needs):
+    from triton.runtime.errors import OutOfResources
+
+    from ._slow_conv2d_backward import _slow_conv2d_backward
+
+    try:
+        return _slow_conv2d_backward(
+            grad_out,
+            x,
+            weight,
+            [dims[0], dims[1]],
+            [dims[2], dims[3]],
+            [dims[4], dims[5]],
+            [bool(needs[0]), bool(needs[1]), bool(needs[2])],
+        )
+    except OutOfResources:
+        return _backward_legacy(x, weight, bias, grad_out, dims, needs)
+
+
 class _SlowConv2dForward(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, bias, dims):
@@ -1026,7 +1045,7 @@ def _slow_conv2d_forward(
     self, weight, kernel_size, bias=None, stride=None, padding=None, output=None
 ):
     """Compute ``_slow_conv2d_forward`` for the FlagGems pytest contract."""
-    logger.debug("GEMS_ENFLAME _SLOW_CONV2D_FORWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 _SLOW_CONV2D_FORWARD")
     x = self
     # ATen's ``_slow_conv2d_forward`` schema makes stride and padding required
     # positional arguments; this wrapper accepts ``None`` as well and resolves

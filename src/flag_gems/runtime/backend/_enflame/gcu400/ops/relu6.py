@@ -133,7 +133,7 @@ def relu6_forward_generic(x):
 
 
 def relu6(*args, **kwargs):
-    logger.debug("GEMS_ENFLAME RELU6")
+    logger.debug("GEMS_ENFLAME_GCU400 RELU6")
     x = (
         args[0]
         if len(args) > 0

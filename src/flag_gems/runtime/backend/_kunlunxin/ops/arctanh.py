@@ -23,6 +23,7 @@ from flag_gems.runtime import torch_device_fn
 logger = logging.getLogger(__name__)
 
 BLOCK_SIZE = 4096
+_ALLOWED_FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
 @triton.jit(do_not_specialize=["n_elements"])
@@ -34,7 +35,15 @@ def arctanh_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     xf = x.to(tl.float32)
     u = tl.fdiv(1.0 + xf, 1.0 - xf, ieee_rounding=False)
     y = 0.5 * tl.log(u)
-    tl.store(out_ptr + offsets, y.to(x.dtype), mask=mask)
+    # 1.0 + (-0.0) and 1.0 - (-0.0) both round to +1.0, so the log form
+    # loses the sign bit of -0.0; preserve the input's signed zero like ATen.
+    y = tl.where(xf == 0.0, xf, y)
+    tl.store(out_ptr + offsets, y.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def _check_float_dtype(dtype):
+    if dtype not in _ALLOWED_FLOAT_DTYPES:
+        raise RuntimeError(f"arctanh: unsupported dtype {dtype}")
 
 
 def _launch(x, out, n):
@@ -47,14 +56,20 @@ def _launch(x, out, n):
 
 def arctanh(x):
     logger.debug("GEMS_KUNLUNXIN ARCTANH")
+    # Match ATen's INT_TO_FLOAT promotion: integer/bool inputs compute in and
+    # return the default float dtype (the kernel itself only accepts fp16,
+    # bf16 and fp32 outputs).
+    out_dtype = x.dtype if x.dtype.is_floating_point else torch.get_default_dtype()
+    _check_float_dtype(out_dtype)
     x_contig = x.contiguous()
-    out = torch.empty_like(x_contig)
+    out = torch.empty(x_contig.shape, dtype=out_dtype, device=x_contig.device)
     _launch(x_contig, out, out.numel())
     return out
 
 
 def arctanh_(x):
     logger.debug("GEMS_KUNLUNXIN ARCTANH_")
+    _check_float_dtype(x.dtype)
     if not x.is_contiguous():
         raise RuntimeError("arctanh_ requires a contiguous tensor")
     _launch(x, x, x.numel())
@@ -63,6 +78,13 @@ def arctanh_(x):
 
 def arctanh_out(x, out):
     logger.debug("GEMS_KUNLUNXIN ARCTANH_OUT")
+    if not out.dtype.is_floating_point:
+        raise RuntimeError(
+            f"result type Float can't be cast to the desired output type {out.dtype}"
+        )
+    _check_float_dtype(out.dtype)
+    if x.shape != out.shape:
+        raise RuntimeError("arctanh_out: input and out shapes must match")
     x_contig = x.contiguous()
     _launch(x_contig, out, out.numel())
     return out

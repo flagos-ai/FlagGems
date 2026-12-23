@@ -25,16 +25,8 @@ from . import accuracy_utils as utils
 from . import conftest as cfg
 
 DEVICE = flag_gems.device
-
-pytestmark = pytest.mark.skipif(
-    flag_gems.vendor_name == "kunlunxin",
-    reason=(
-        "generic fft_rfft kernel does not compile on the XPU Triton backend "
-        "(TritonXPUCoreTiling: arith.addf encoding mismatch -> OutOfResources), "
-        "and the native fp16 rfft reference is unimplemented (kfloat16 -> "
-        "kcomplex64); tracked upstream"
-    ),
-)
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+IS_ASCEND = flag_gems.vendor_name == "ascend"
 
 # Float16 cases use power-of-two transform lengths accepted by CUDA FFT.  The
 # float64 cases exercise complex128 output with an explicit comparator because
@@ -51,8 +43,12 @@ CASES = [
     ((1, 16), None, -1, "ortho", torch.float64),
     ((2, 8, 8), 8, 1, None, torch.float64),
 ]
+if flag_gems.vendor_name in ("iluvatar", "ascend"):
+    # ixFFT (corex) and Ascend's aten::fft_rfft reject Half transforms.
+    CASES = [case for case in CASES if case[4] != torch.float16]
 
 
+@pytest.mark.fft_r2c
 @pytest.mark.fft_rfft
 @pytest.mark.parametrize("case", CASES)
 def test_fft_rfft(case):
@@ -62,25 +58,52 @@ def test_fft_rfft(case):
     torch.manual_seed(0)
     inp = torch.randn(shape, dtype=dtype, device=DEVICE)
     ref_inp = utils.to_reference(inp)
-    if utils.TO_CPU and dtype == torch.float16:
+    if IS_ASCEND and dtype == torch.float16:
+        # torch_npu's aten.fft_rfft rejects Half ("Unsupported dtype Half"),
+        # so take the fp32 CPU reference the --ref cpu lane uses.
+        ref_inp = inp.cpu().float()
+    elif utils.TO_CPU and dtype == torch.float16:
         ref_inp = ref_inp.float()
-    ref = torch.ops.aten.fft_rfft.default(ref_inp, n=n, dim=dim, norm=norm)
-    res = flag_gems.fft_rfft(inp, n=n, dim=dim, norm=norm)
-    if ref.dtype == torch.complex128:
-        res = utils.to_cpu(res, ref)
-        torch.testing.assert_close(res, ref, rtol=1e-6, atol=1e-4)
+    if flag_gems.vendor_name == "ascend":
+        # Ascend aclnnIsClose does not implement complex64; compute the
+        # reference on CPU so the comparison stays on CPU.
+        ref_inp = ref_inp.cpu()
+    # TODO(tracking): n==48 CPU-reference workaround for the XPU ATen defect;
+    # drop once the device reference is fixed upstream.
+    if IS_KUNLUNXIN and n == 48:
+        # The XPU device reference (aten::fft_rfft) computes the n=48
+        # zero-padded transform incorrectly (probe-verified: gems vs CPU
+        # 1.2e-6, device ref vs CPU 13.1); compare against CPU ATen.
+        ref = torch.ops.aten.fft_rfft.default(
+            ref_inp.to("cpu"), n=n, dim=dim, norm=norm
+        )
+        res = utils.to_cpu(flag_gems.fft_rfft(inp, n=n, dim=dim, norm=norm), ref)
+        torch.testing.assert_close(res, ref.to(torch.complex64), rtol=3e-3, atol=5e-3)
     else:
-        # The Triton implementation accumulates half input in fp32 and
-        # returns complex64; CUDA ATen may expose complex32 for half input.
-        if ref.dtype == torch.complex32:
-            torch.testing.assert_close(
-                res,
-                ref.to(torch.complex64),
-                rtol=3e-3,
-                atol=5e-3,
-            )
+        ref = torch.ops.aten.fft_rfft.default(ref_inp, n=n, dim=dim, norm=norm)
+        res = flag_gems.fft_rfft(inp, n=n, dim=dim, norm=norm)
+        if flag_gems.vendor_name == "ascend":
+            res = res.cpu()
+            ref = ref.cpu()
+        if ref.dtype == torch.complex128:
+            res = utils.to_cpu(res, ref)
+            torch.testing.assert_close(res, ref, rtol=1e-6, atol=1e-4)
         else:
-            utils.gems_assert_close(res, ref, ref.dtype)
+            # The Triton implementation accumulates half input in fp32 and
+            # returns complex64; CUDA ATen may expose complex32 for half input.
+            if ref.dtype == torch.complex32:
+                torch.testing.assert_close(
+                    res,
+                    ref.to(torch.complex64),
+                    rtol=3e-3,
+                    atol=5e-3,
+                )
+            else:
+                if IS_ASCEND:
+                    # torch_npu's torch.isclose (aclnnIsClose) has no
+                    # DT_COMPLEX64 kernel, so compare complex results on CPU.
+                    res, ref = res.cpu(), ref.cpu()
+                utils.gems_assert_close(res, ref, ref.dtype)
 
 
 QUICK_CASES = [CASES[0], CASES[3]]
@@ -96,10 +119,18 @@ def _ref_rfft(inp, **kwargs):
     ref_inp = utils.to_reference(inp)
     if utils.TO_CPU and inp.dtype == torch.float16:
         ref_inp = ref_inp.float()
+    if flag_gems.vendor_name == "ascend":
+        # Ascend aclnnIsClose does not implement complex64; run the reference
+        # on CPU so the comparison stays on CPU.
+        ref_inp = ref_inp.cpu()
     return torch.ops.aten.fft_rfft.default(ref_inp, **kwargs)
 
 
 def _assert_matches(res, ref):
+    if IS_ASCEND:
+        # torch_npu's torch.isclose (aclnnIsClose) has no DT_COMPLEX64 kernel,
+        # so compare complex results on CPU.
+        res, ref = res.cpu(), ref.cpu()
     res = utils.to_cpu(res, ref)
     if ref.dtype == torch.complex128:
         torch.testing.assert_close(res, ref, rtol=1e-6, atol=1e-4)
@@ -155,7 +186,17 @@ def test_fft_rfft_noncontiguous_strided():
 def test_fft_rfft_transform_length(n):
     """``n`` truncates or zero-pads the row; ``n == 1`` keeps only the DC bin."""
     inp = _real((2, 16))
-    _assert_matches(flag_gems.fft_rfft(inp, n=n), _ref_rfft(inp, n=n))
+    # TODO(tracking): n==48 CPU-reference workaround for the XPU ATen defect;
+    # drop once the device reference is fixed upstream.
+    if IS_KUNLUNXIN and n == 48:
+        # Same device-reference defect as test_fft_rfft: the n=48 padded
+        # transform is wrong on XPU ATen; compare against CPU ATen instead.
+        _assert_matches(
+            flag_gems.fft_rfft(inp, n=n),
+            torch.ops.aten.fft_rfft.default(utils.to_reference(inp).to("cpu"), n=n),
+        )
+    else:
+        _assert_matches(flag_gems.fft_rfft(inp, n=n), _ref_rfft(inp, n=n))
 
 
 @pytest.mark.fft_rfft
@@ -212,7 +253,12 @@ def test_fft_rfft_zero_dim_input():
 )
 def test_fft_rfft_rejects_complex():
     """``rfft`` is the real-input transform, so complex input is refused."""
-    inp = _real((2, 16)).to(torch.complex64)
+    if flag_gems.vendor_name == "ascend":
+        inp = torch.view_as_complex(
+            torch.randn(2, 16, 2, dtype=torch.float32, device=DEVICE)
+        )
+    else:
+        inp = _real((2, 16)).to(torch.complex64)
     with pytest.raises(RuntimeError, match="real input"):
         flag_gems.fft_rfft(inp)
 

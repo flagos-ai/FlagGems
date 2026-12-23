@@ -372,21 +372,22 @@ def _launch_dim_count(inp, out, M, N, K):
 
 
 def count_nonzero(x, dim=None):
-    logger.debug("GEMS_ENFLAME COUNT_NONZERO")
+    logger.debug("GEMS_ENFLAME_GCU400 COUNT_NONZERO")
+    if dim is not None and x.ndim == 0:
+        assert dim in (-1, 0), "Invalid dim"
+        dim = None
     if dim is not None:
         dim = dim % x.ndim
         shape = list(x.shape)
         N = shape[dim]
         out_shape = shape[:dim] + shape[dim + 1 :]
-        if N == 0:
+        if x.numel() == 0:
             return torch.zeros(out_shape, dtype=torch.int64, device=x.device)
         M = 1
         for s in shape[:dim]:
             M *= s
         K = x.numel() // M // N
         out = torch.empty(out_shape, dtype=torch.int64, device=x.device)
-        if M == 0:
-            return out
         x = x.contiguous()
         _launch_dim_count(x, out, M, N, K)
         return out

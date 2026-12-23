@@ -16,6 +16,10 @@
 
 import torch
 
+_untyped_storage = torch.Tensor.untyped_storage
+_element_size = torch.Tensor.element_size
+_storage_nbytes = torch.UntypedStorage.nbytes
+
 
 def _has_same_storage_numel(self: torch.Tensor, other: torch.Tensor) -> bool:
     """Return whether two tensors share the same number of storage elements.
@@ -33,17 +37,10 @@ def _has_same_storage_numel(self: torch.Tensor, other: torch.Tensor) -> bool:
     by element_size); storage identity is never compared. Two tensors backed
     by entirely separate storages return True whenever their element counts
     match, while any two views of one storage also compare equal even when
-    their shapes differ. Verified against native ATen on H20.
-    logger.debug("GEMS_ENFLAME _HAS_SAME_STORAGE_NUMEL")
-
-    Perf note (gcu400 local copy): this op is a pure host-side metadata
-    query with zero device work, so its cost is Python call overhead only.
-    The ``logger.debug`` entry log that the generic copy carries costs
-    ~70-85ns per call (~22% of the whole body, measured via timeit on
-    2026-11-16); it is dropped in this backend-local copy to keep the host
-    path minimal. ``element_size()`` is kept over ``self.dtype.itemsize``
-    because the latter measured slower (61ns vs 42ns) in this torch build.
+    their shapes differ.
     """
-    return (self.untyped_storage().nbytes() // self.element_size()) == (
-        other.untyped_storage().nbytes() // other.element_size()
+    self_store = _untyped_storage(self)
+    other_store = _untyped_storage(other)
+    return (_storage_nbytes(self_store) // _element_size(self)) == (
+        _storage_nbytes(other_store) // _element_size(other)
     )

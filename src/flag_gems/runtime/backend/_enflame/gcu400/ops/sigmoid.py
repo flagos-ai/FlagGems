@@ -104,7 +104,7 @@ def _choose_block(N_total, itemsize):
 
 def sigmoid(self):
     if logger.isEnabledFor(logging.DEBUG):
-        logger.debug("GEMS_ENFLAME SIGMOID")
+        logger.debug("GEMS_ENFLAME_GCU400 SIGMOID")
     inp = self.contiguous()
     N_total = inp.numel()
     out = torch.empty_like(inp)
@@ -147,7 +147,7 @@ def _choose_block_backward(N_total, itemsize):
 
 def sigmoid_backward(grad_output, output):
     if logger.isEnabledFor(logging.DEBUG):
-        logger.debug("GEMS_ENFLAME SIGMOID_BACKWARD")
+        logger.debug("GEMS_ENFLAME_GCU400 SIGMOID_BACKWARD")
     # Floating types use a hand-written flat kernel (fp32 codegen at (64,64) is 31.9us vs flat
     # 3.7us - pointwise_dynamic Python overhead dominates; fp64 / integer / mixed dtype/device
     # keep codegen).
@@ -184,7 +184,7 @@ def sigmoid_backward(grad_output, output):
 
 def sigmoid_(A):
     if logger.isEnabledFor(logging.DEBUG):
-        logger.debug("GEMS_ENFLAME SIGMOID_")
+        logger.debug("GEMS_ENFLAME_GCU400 SIGMOID_")
     inp = A.contiguous()
     N_total = inp.numel()
     # An empty tensor has no CTA to launch, so return directly to avoid a 0-CTA grid

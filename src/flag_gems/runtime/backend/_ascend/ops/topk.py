@@ -33,9 +33,13 @@ This variant calls the unified TopK custom ops through tle_raw.call with the
 Data format: proposal = [value(f32), index(i32 as f32)] = 8B.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:
     import triton.experimental.tle as tle
@@ -2250,6 +2254,7 @@ def _run_stream16_smallk_merge_tree(
 
 
 def topk(x: torch.Tensor, k: int, seg_len: int = 4096):
+    logger.debug("GEMS_ASCEND TOPK")
     if not HAS_TLE:
         raise RuntimeError(
             "Ascend topk is unavailable: requires triton.experimental.tle with "

@@ -32,12 +32,16 @@ implementation because this target's direct ``fp8 -> i64`` conversion is not
 reliable.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems.ops.cast_Long import _FP8_DTYPES as _GENERIC_FP8_DTYPES
 from flag_gems.ops.cast_Long import cast_Long as _generic_cast_Long
+
+logger = logging.getLogger(__name__)
 
 _MAX_LEAD = 4
 # Maximum extent of a single grid dimension (CUDA/XPU x dimension).
@@ -543,6 +547,7 @@ def cast_Long(self, non_blocking=False):
     validation matches the generic ``flag_gems.ops.cast_Long`` contract; the
     device work itself is unchanged from the frozen candidate.
     """
+    logger.debug("GEMS_KUNLUNXIN CAST_LONG")
     if not isinstance(self, torch.Tensor):
         raise TypeError(
             "_cast_Long() received an invalid combination of arguments - got %r, "
