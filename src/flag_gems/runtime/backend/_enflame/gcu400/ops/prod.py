@@ -66,6 +66,14 @@ MAX_GRID = 48
 # linearized into grid.x (capped at the 65535 hardware limit) and strided.
 MAX_GRID_X = 65535
 
+# Row-count-one backward fast path: one persistent 48-program pass covers the flat tensor.
+BWD_RATIO_GRID = 48
+BWD_RATIO_BLOCK = 32768
+BWD_RATIO_WARPS_2B = 2
+BWD_RATIO_WARPS_4B = 4
+BWD_RATIO_MIN_BLOCK = 256
+BWD_SINGLE_MAX = 4096
+
 # Global reduction: for small scales, a single program produces the result in one pass (aligned with the measured
 # threshold in sum.py).
 GLOBAL_TILE_ELEMS = 65536
@@ -719,6 +727,7 @@ def prod_bwd_ratio_kernel(
     Y,
     ZC,
     OUT,
+    PREF,
     N,
     NROWS,
     OSH: tl.constexpr,
@@ -729,36 +738,113 @@ def prod_bwd_ratio_kernel(
     ORS: tl.constexpr,
     GOS: tl.constexpr,
     B: tl.constexpr,
+    EVEN: tl.constexpr,
+    CONTIG: tl.constexpr,
+    COUNT_ZC: tl.constexpr,
+    ACC16: tl.constexpr,
+    SINGLE: tl.constexpr,
 ):
-    """No-zero rows: derivative is grad * result / x.
+    """Derivative r = grad * result / x for every element; zero rows are overwritten later by
+    prod_bwd_zero_kernel.
 
     X is indexed with its own strides (input may be non-contiguous) while OUT is a fresh
-    contiguous buffer, so the two require separate offset maps.
+    contiguous buffer, so the two require separate offset maps. When COUNT_ZC is set (row
+    count 1), each program streams flat tiles and stores its zero partial at ZC[pid] so the
+    zero kernel can sum them; CONTIG removes the per-element offset map for contiguous X.
 
     The (row, tile) task space is flattened into grid.x: launching (tiles, rows) puts
     the row count on grid.y, which GCU400 caps at 255.
     """
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
-    num_tile = (N + B - 1) // B
-    total = num_tile * NROWS
-    task = pid
-    while task < total:
-        row = task % NROWS
-        tile = task // NROWS
-        if tl.load(ZC + row) == 0:
+    if SINGLE:
+        g = tl.load(G).to(tl.float32)
+        y = tl.load(Y).to(tl.float32)
+        col = tl.arange(0, B)
+        m = col < N
+        if CONTIG:
+            xoff = col
+        else:
+            xoff = linear_offset(col, RSH, XRS)
+        xr = tl.load(X + xoff, mask=m, other=1.0)
+        zc = tl.sum((m & (xr == 0)).to(tl.int32), 0)
+        if zc == 0:
+            val = g * y / xr.to(tl.float32)
+            tl.store(OUT + col, val.to(OUT.dtype.element_ty), mask=m)
+        elif zc > 1:
+            tl.store(
+                OUT + col,
+                tl.zeros([B], tl.float32).to(OUT.dtype.element_ty),
+                mask=m,
+            )
+        else:
+            xb = linear_offset(pid, OSH, XOS)
+            ob = linear_offset(pid, OSH, OOS)
+            run = 1.0
+            for i in tl.range(0, N):
+                xi = tl.load(X + xb + linear_offset(i, RSH, XRS)).to(tl.float32)
+                tl.store(PREF + i, run)
+                run = run * xi
+            run = 1.0
+            for i in tl.range(0, N):
+                c = N - 1 - i
+                xi = tl.load(X + xb + linear_offset(c, RSH, XRS)).to(tl.float32)
+                pre = tl.load(PREF + c)
+                ooff = ob + linear_offset(c, RSH, ORS)
+                tl.store(OUT + ooff, (g * pre * run).to(OUT.dtype.element_ty))
+                run = run * xi
+    elif COUNT_ZC:
+        num_tile = (N + B - 1) // B
+        g = tl.load(G).to(tl.float32)
+        y = tl.load(Y).to(tl.float32)
+        if ACC16:
+            zacc = tl.zeros([B], tl.int16)
+        else:
+            zacc = tl.zeros([B], tl.int32)
+        task = pid
+        while task < num_tile:
+            col = task * B + tl.arange(0, B)
+            if CONTIG:
+                xoff = col
+            else:
+                xoff = linear_offset(col, RSH, XRS)
+            if EVEN:
+                xr = tl.load(X + xoff)
+                val = g * y / xr.to(tl.float32)
+                tl.store(OUT + col, val.to(OUT.dtype.element_ty))
+                zacc += (xr == 0).to(zacc.dtype)
+            else:
+                m = col < N
+                xr = tl.load(X + xoff, mask=m, other=1.0)
+                val = g * y / xr.to(tl.float32)
+                tl.store(OUT + col, val.to(OUT.dtype.element_ty), mask=m)
+                zacc += (m & (xr == 0)).to(zacc.dtype)
+            task += nprog
+        tl.store(ZC + pid, tl.sum(zacc.to(tl.int32), 0))
+    else:
+        num_tile = (N + B - 1) // B
+        total = num_tile * NROWS
+        task = pid
+        while task < total:
+            row = task % NROWS
+            tile = task // NROWS
             xb = linear_offset(row, OSH, XOS)
             ob = linear_offset(row, OSH, OOS)
             g = tl.load(G + linear_offset(row, OSH, GOS)).to(tl.float32)
             y = tl.load(Y + row).to(tl.float32)
             col = tile * B + tl.arange(0, B)
-            m = col < N
             xoff = xb + linear_offset(col, RSH, XRS)
             ooff = ob + linear_offset(col, RSH, ORS)
-            x = tl.load(X + xoff, mask=m, other=1.0).to(tl.float32)
-            val = g * y / x
-            tl.store(OUT + ooff, val.to(OUT.dtype.element_ty), mask=m)
-        task += nprog
+            if EVEN:
+                x = tl.load(X + xoff).to(tl.float32)
+                val = g * y / x
+                tl.store(OUT + ooff, val.to(OUT.dtype.element_ty))
+            else:
+                m = col < N
+                x = tl.load(X + xoff, mask=m, other=1.0).to(tl.float32)
+                val = g * y / x
+                tl.store(OUT + ooff, val.to(OUT.dtype.element_ty), mask=m)
+            task += nprog
 
 
 @libentry()
@@ -772,6 +858,7 @@ def prod_bwd_zero_kernel(
     PREF,
     N,
     NROWS,
+    NPART,
     OSH: tl.constexpr,
     XOS: tl.constexpr,
     OOS: tl.constexpr,
@@ -781,18 +868,25 @@ def prod_bwd_zero_kernel(
     GOS: tl.constexpr,
     GLOBAL: tl.constexpr,
     B: tl.constexpr,
+    ZC_PARTIAL: tl.constexpr,
 ):
     """Rows containing zeros: derivative is the product of the other elements per position.
 
     Global prod (dim=None) zeroes the whole row when two or more zeros are present, matching
     the ATen global prod_backward contract; the per-dim path keeps the naive other-product.
     Rows are strided inside a 1-D grid for the same reason as the other backward kernels.
+    With ZC_PARTIAL, ZC holds the per-program zero counts written by prod_bwd_ratio_kernel
+    and the row count is summed from them.
     """
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
     row = pid
     while row < NROWS:
-        zc = tl.load(ZC + row)
+        if ZC_PARTIAL:
+            idx_p = tl.arange(0, 64)
+            zc = tl.sum(tl.load(ZC + idx_p, mask=idx_p < NPART, other=0), 0)
+        else:
+            zc = tl.load(ZC + row)
         if zc != 0:
             xb = linear_offset(row, OSH, XOS)
             ob = linear_offset(row, OSH, OOS)
@@ -826,60 +920,227 @@ def prod_bwd_zero_kernel(
         row += nprog
 
 
+_BWD_KERNEL_CACHE = {}
+
+
+def _launch_bwd_kernel(kind, kernel, grid, args, meta_key, num_warps=None):
+    """Launch through a cached compiled launcher to skip per-call LibEntry dispatch."""
+    full_key = (kind, grid) + meta_key
+    cached = _BWD_KERNEL_CACHE.get(full_key)
+    if cached is None:
+        if num_warps is None:
+            compiled, _ = kernel[grid](*args)
+        else:
+            compiled, _ = kernel[grid](*args, num_warps=num_warps)
+        launcher = compiled[(grid[0], 1, 1)]
+        _BWD_KERNEL_CACHE[full_key] = (compiled, launcher)
+        return
+    cached[1](*args)
+
+
+def _ptr_align(meta):
+    return tuple((t.dtype, t.data_ptr() % 16) for t in meta)
+
+
 def _prod_backward(x, grad, y, dim, keepdim):
     shape = tuple(x.shape)
     if x.numel() == 0:
         return torch.empty(shape, dtype=x.dtype, device=x.device)
 
-    dims, outer, osh, rsh, ostr, rstr = reduction_plan(x, dim)
-    rows = math.prod(osh)
-    n = math.prod(rsh)
-    strides = []
-    stride = 1
-    for size in reversed(shape):
-        strides.append(stride)
-        stride *= size
-    strides = tuple(reversed(strides))
-    oos = tuple(strides[i] for i in outer)
-    ors = tuple(strides[i] for i in dims)
-    if keepdim:
-        gos = tuple(grad.stride(i) for i in outer)
+    global_prod = dim is None
+    if global_prod and x.is_contiguous():
+        rows = 1
+        n = x.numel()
+        osh = ()
+        ostr = ()
+        oos = ()
+        rsh = (n,)
+        rstr = (1,)
+        ors = (1,)
+        gos = ()
     else:
-        gos = tuple(grad.stride(i) for i in range(len(outer)))
+        dims, outer, osh, rsh, ostr, rstr = reduction_plan(x, dim)
+        rows = math.prod(osh)
+        n = math.prod(rsh)
+        strides = []
+        stride = 1
+        for size in reversed(shape):
+            strides.append(stride)
+            stride *= size
+        strides = tuple(reversed(strides))
+        oos = tuple(strides[i] for i in outer)
+        ors = tuple(strides[i] for i in dims)
+        if keepdim:
+            gos = tuple(grad.stride(i) for i in outer)
+        else:
+            gos = tuple(grad.stride(i) for i in range(len(outer)))
 
     dx = torch.empty(shape, dtype=x.dtype, device=x.device)
-    zc = torch.empty((rows,), dtype=torch.int32, device=x.device)
     pref = torch.empty((rows * n,), dtype=torch.float32, device=x.device)
-    block = triton.next_power_of_2(_min(_max(n, 1), 4096))
-    global_prod = dim is None
-    # All three launches are 1-D: grid.y is capped at 255 on GCU400, so the row
-    # (and row x tile) counts are linearized into grid.x and strided in-kernel.
     with torch_device_fn.device(x.device):
-        prod_bwd_count_zeros_kernel[(_min(rows, MAX_GRID_X),)](
-            x, zc, n, rows, osh, ostr, rsh, rstr, block
-        )
-        prod_bwd_ratio_kernel[(_min(triton.cdiv(n, block) * rows, MAX_GRID_X),)](
-            x, grad, y, zc, dx, n, rows, osh, ostr, oos, rsh, rstr, ors, gos, block
-        )
-        prod_bwd_zero_kernel[(_min(rows, MAX_GRID_X),)](
-            x,
-            grad,
-            y,
-            zc,
-            dx,
-            pref,
-            n,
-            rows,
-            osh,
-            ostr,
-            oos,
-            rsh,
-            rstr,
-            ors,
-            gos,
-            global_prod,
-            block,
-        )
+        if rows == 1:
+            warps = BWD_RATIO_WARPS_2B if x.element_size() <= 2 else BWD_RATIO_WARPS_4B
+            single = global_prod and n <= BWD_SINGLE_MAX
+            if single:
+                block = triton.next_power_of_2(_max(n, 1))
+                grid = 1
+                warps = 1 if x.element_size() <= 2 else BWD_RATIO_WARPS_4B
+            else:
+                block = BWD_RATIO_BLOCK
+                while (
+                    block > BWD_RATIO_MIN_BLOCK
+                    and triton.cdiv(n, block) < BWD_RATIO_GRID
+                ):
+                    block >>= 1
+                block = _min(block, triton.next_power_of_2(_max(n, 1)))
+                grid = _min(BWD_RATIO_GRID, triton.cdiv(n, block))
+            zc = torch.empty((grid,), dtype=torch.int32, device=x.device)
+            even = n % block == 0
+            contig = x.is_contiguous()
+            acc16 = x.element_size() <= 2 and triton.cdiv(n, block) <= 32767
+            # All three launches are 1-D: grid.y is capped at 255 on GCU400.
+            ratio_meta = (
+                x.device,
+                _ptr_align((x, grad, y, zc, dx, pref)),
+                osh,
+                ostr,
+                oos,
+                rsh,
+                rstr,
+                ors,
+                gos,
+                block,
+                even,
+                contig,
+                acc16,
+                single,
+                warps,
+            )
+            _launch_bwd_kernel(
+                "ratio",
+                prod_bwd_ratio_kernel,
+                (grid,),
+                (
+                    x,
+                    grad,
+                    y,
+                    zc,
+                    dx,
+                    pref,
+                    n,
+                    1,
+                    osh,
+                    ostr,
+                    oos,
+                    rsh,
+                    rstr,
+                    ors,
+                    gos,
+                    block,
+                    even,
+                    contig,
+                    True,
+                    acc16,
+                    single,
+                ),
+                ratio_meta,
+                num_warps=warps,
+            )
+            if not single:
+                zero_meta = (
+                    x.device,
+                    _ptr_align((x, grad, y, zc, dx, pref)),
+                    osh,
+                    ostr,
+                    oos,
+                    rsh,
+                    rstr,
+                    ors,
+                    gos,
+                    global_prod,
+                    block,
+                    True,
+                    grid,
+                    1,
+                )
+                _launch_bwd_kernel(
+                    "zero",
+                    prod_bwd_zero_kernel,
+                    (1,),
+                    (
+                        x,
+                        grad,
+                        y,
+                        zc,
+                        dx,
+                        pref,
+                        n,
+                        1,
+                        grid,
+                        osh,
+                        ostr,
+                        oos,
+                        rsh,
+                        rstr,
+                        ors,
+                        gos,
+                        global_prod,
+                        block,
+                        True,
+                    ),
+                    zero_meta,
+                    num_warps=1,
+                )
+        else:
+            zc = torch.empty((rows,), dtype=torch.int32, device=x.device)
+            block = triton.next_power_of_2(_min(_max(n, 1), 4096))
+            prod_bwd_count_zeros_kernel[(_min(rows, MAX_GRID_X),)](
+                x, zc, n, rows, osh, ostr, rsh, rstr, block
+            )
+            prod_bwd_ratio_kernel[(_min(triton.cdiv(n, block) * rows, MAX_GRID_X),)](
+                x,
+                grad,
+                y,
+                zc,
+                dx,
+                pref,
+                n,
+                rows,
+                osh,
+                ostr,
+                oos,
+                rsh,
+                rstr,
+                ors,
+                gos,
+                block,
+                n % block == 0,
+                False,
+                False,
+                False,
+                False,
+            )
+            prod_bwd_zero_kernel[(_min(rows, MAX_GRID_X),)](
+                x,
+                grad,
+                y,
+                zc,
+                dx,
+                pref,
+                n,
+                rows,
+                rows,
+                osh,
+                ostr,
+                oos,
+                rsh,
+                rstr,
+                ors,
+                gos,
+                global_prod,
+                block,
+                False,
+            )
     return dx
 
 

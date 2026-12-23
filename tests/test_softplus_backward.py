@@ -195,13 +195,19 @@ def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, lay
     elif layout == "broadcast":
         grad = grad[:1]
     aten = torch.ops.aten.softplus_backward
+    if flag_gems.vendor_name == "ascend":
+        # torch_npu's native softplus_backward lacks mixed-dtype support; use
+        # the CPU native implementation as the reference baseline.
+        grad_ref, x_ref = grad.cpu(), x.cpu()
+    else:
+        grad_ref, x_ref = grad, x
     if destination is None:
-        expected = aten.default(grad, x, 1.0, 20.0)
+        expected = aten.default(grad_ref, x_ref, 1.0, 20.0)
         actual = flag_gems.softplus_backward(grad, x, 1.0, 20.0)
     else:
-        expected = torch.empty(shape, dtype=destination, device=x.device)
-        target = torch.empty_like(expected)
-        aten.grad_input(grad, x, 1.0, 20.0, grad_input=expected)
+        expected = torch.empty(shape, dtype=destination, device=x_ref.device)
+        target = torch.empty(shape, dtype=destination, device=x.device)
+        aten.grad_input(grad_ref, x_ref, 1.0, 20.0, grad_input=expected)
         actual = flag_gems.softplus_backward_out(grad, x, 1.0, 20.0, grad_input=target)
         assert actual is target
     assert actual.dtype == expected.dtype
@@ -238,21 +244,25 @@ def test_backward_integral_promotion(pair, destination, layout):
     elif layout == "broadcast":
         grad = grad[:1]
     aten = torch.ops.aten.softplus_backward
+    if flag_gems.vendor_name == "ascend":
+        grad_ref, x_ref = grad.cpu(), x.cpu()
+    else:
+        grad_ref, x_ref = grad, x
     if destination is None and (
         not torch.promote_types(grad_dtype, saved_dtype).is_floating_point
     ):
         with pytest.raises(RuntimeError):
-            aten.default(grad, x, 1.0, 20.0)
+            aten.default(grad_ref, x_ref, 1.0, 20.0)
         with pytest.raises(RuntimeError):
             flag_gems.softplus_backward(grad, x, 1.0, 20.0)
         return
     if destination is None:
-        expected = aten.default(grad, x, 1.0, 20.0)
+        expected = aten.default(grad_ref, x_ref, 1.0, 20.0)
         actual = flag_gems.softplus_backward(grad, x, 1.0, 20.0)
     else:
-        expected = torch.empty(x.shape, dtype=destination, device=x.device)
-        target = torch.empty_like(expected)
-        aten.grad_input(grad, x, 1.0, 20.0, grad_input=expected)
+        expected = torch.empty(x.shape, dtype=destination, device=x_ref.device)
+        target = torch.empty(x.shape, dtype=destination, device=x.device)
+        aten.grad_input(grad_ref, x_ref, 1.0, 20.0, grad_input=expected)
         actual = flag_gems.softplus_backward_out(grad, x, 1.0, 20.0, grad_input=target)
         assert actual is target
     assert actual.dtype == expected.dtype
