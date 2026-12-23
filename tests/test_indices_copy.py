@@ -43,6 +43,18 @@ SPARSE_INDICES_SHAPES = (
     ]
 )
 
+# Kunlunxin-only value-path shapes that exercise the tuned 4096 and 16384
+# flat-tile tiers (nnd * nnz = 16384 and 65536 respectively). Other vendors
+# keep the existing SPARSE_INDICES_SHAPES coverage unchanged.
+KLX_INDICES_COPY_SHAPES = (
+    [
+        (2, 8192, (128, 128)),
+        (2, 32768, (256, 256)),
+    ]
+    if flag_gems.vendor_name == "kunlunxin"
+    else []
+)
+
 
 def _make_coo(nnd, nnz, size, device, seed=0):
     """Build a sparse COO tensor with distinct, sorted coordinates."""
@@ -76,7 +88,9 @@ def _ref_device():
 
 
 @pytest.mark.indices_copy
-@pytest.mark.parametrize("nnd, nnz, size", SPARSE_INDICES_SHAPES)
+@pytest.mark.parametrize(
+    "nnd, nnz, size", SPARSE_INDICES_SHAPES + KLX_INDICES_COPY_SHAPES
+)
 def test_indices_copy(nnd, nnz, size):
     # The op output is device-independent, but --ref=cpu moves the native
     # reference to CPU; kunlunxin runs this lane too, comparing after the
@@ -97,6 +111,31 @@ def test_indices_copy(nnd, nnz, size):
     assert res_out.data_ptr() != res_inp._indices().data_ptr()
     utils.gems_assert_equal(res_out, ref_inp._indices())
     utils.gems_assert_equal(res_out, ref_out)
+
+
+def _make_noncontiguous_indices_coo(nnd, nnz, size, device, seed=0):
+    base = _make_coo(nnd, nnz, size, device, seed=seed)
+    idx = base._indices()
+    padded = torch.empty((nnd, nnz * 2), dtype=idx.dtype, device=device)
+    padded[:, ::2] = idx
+    noncontiguous = padded[:, ::2]
+    return torch.sparse_coo_tensor(noncontiguous, base._values(), size)
+
+
+@pytest.mark.indices_copy
+def test_indices_copy_noncontiguous_indices():
+    if flag_gems.vendor_name != "kunlunxin":
+        pytest.skip("kunlunxin 2-D strided fallback coverage")
+    res_inp = _make_noncontiguous_indices_coo(2, 16, (8, 8), flag_gems.device, seed=5)
+    assert not res_inp._indices().is_contiguous()
+    ref_inp = _make_coo(2, 16, (8, 8), _ref_device(), seed=5)
+
+    res_out = flag_gems.indices_copy(res_inp)
+
+    assert res_out.dtype == torch.int64
+    assert res_out.shape == (2, 16)
+    assert res_out.data_ptr() != res_inp._indices().data_ptr()
+    utils.gems_assert_equal(res_out, ref_inp._indices())
 
 
 @pytest.mark.indices_copy
