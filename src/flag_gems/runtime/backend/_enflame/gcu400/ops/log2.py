@@ -80,7 +80,9 @@ def _launch(inp, out):
 
 def _log2(A):
     inp = A if A.is_contiguous() else A.contiguous()
-    return _launch(inp, torch.empty_like(inp))
+    out_dtype = inp.dtype if inp.is_floating_point() else torch.float32
+    out = torch.empty(inp.shape, dtype=out_dtype, device=inp.device)
+    return _launch(inp, out)
 
 
 @libentry()

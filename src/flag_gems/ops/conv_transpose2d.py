@@ -26,6 +26,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.utils import libentry
 from flag_gems.utils.dot_precision import dot_input_precision
 
