@@ -429,9 +429,7 @@ def sort_stable(inp, *, stable, dim=-1, descending=False):
 
 
 def _sort_forward_impl(inp, dim=-1, descending=False):
-    return _sort_stable_forward_impl(
-        inp, stable=False, dim=dim, descending=descending
-    )
+    return _sort_stable_forward_impl(inp, stable=False, dim=dim, descending=descending)
 
 
 def _sort_stable_forward_impl(inp, *, stable, dim=-1, descending=False):
