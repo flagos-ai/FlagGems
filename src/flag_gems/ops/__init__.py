@@ -1341,6 +1341,7 @@ from flag_gems.ops.masked_scatter import masked_scatter, masked_scatter_
 from flag_gems.ops.masked_scatter_backward import masked_scatter_backward
 from flag_gems.ops.masked_select import masked_select
 from flag_gems.ops.masked_select_backward import masked_select_backward
+from flag_gems.ops.matmul import matmul, matmul_out
 from flag_gems.ops.matmul_backward import matmul_backward
 from flag_gems.ops.matrix_exp import matrix_exp
 from flag_gems.ops.matrix_exp_backward import matrix_exp_backward
@@ -3241,7 +3242,9 @@ __all__ = [
     "masked_scatter_backward",
     "masked_select",
     "masked_select_backward",
+    "matmul",
     "matmul_backward",
+    "matmul_out",
     "matrix_exp",
     "matrix_exp_backward",
     "matrix_H",

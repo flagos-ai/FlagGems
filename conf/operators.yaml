@@ -15173,6 +15173,19 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.5'
+- id: matmul
+  description: Matrix product of two tensors, following `torch.matmul` semantics.
+    Reuses the existing FlagGems mv, mm, and bmm operators for vector, matrix,
+    and broadcasted batch products.
+  for:
+  - matmul
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.6'
 - id: matmul_backward
   description: Computes gradients for matrix multiplication backward pass.
   for:
@@ -15194,6 +15207,17 @@ ops:
   - BLAS
   stages:
   - alpha: '5.4'
+- id: matmul_out
+  description: A variant of `matmul()` that writes the result into the out tensor.
+  for:
+  - matmul.out
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.6'
 - id: matmuladd
   description: Computes matrix multiplication followed by bias addition.
   for:
