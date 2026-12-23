@@ -1,0 +1,115 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: ⚡ Performance Issue
+description: Report a performance regression or propose a performance improvement
+title: "[Perf]: "
+labels: ["performance"]
+
+body:
+- type: checkboxes
+  attributes:
+    label: Checklist
+    options:
+      - label: I searched [existing and past issues](https://github.com/flagos-ai/FlagGems/issues?q=is%3Aissue+sort%3Acreated-desc) and found no duplicate.
+        required: true
+
+- type: dropdown
+  id: perf_kind
+  attributes:
+    label: Type
+    options:
+      - Performance regression (was faster before)
+      - Performance below expectation (vs. reference baseline)
+      - Proposal to improve throughput / latency
+  validations:
+    required: true
+
+- type: dropdown
+  id: vendor
+  attributes:
+    label: Hardware backend
+    options:
+      - NVIDIA
+      - Ascend (Huawei)
+      - Hygon
+      - Moore Threads
+      - MetaX
+      - Iluvatar
+      - Kunlunxin
+      - Cambricon
+      - AMD
+      - Other / Unknown
+  validations:
+    required: true
+
+- type: textarea
+  attributes:
+    label: Environment
+    description: |
+      Run the following and paste the full output.
+      ```sh
+      python -c "
+      import flag_gems, torch, triton, platform, sys
+      print('FlagGems:', flag_gems.__version__)
+      print('PyTorch:', torch.__version__)
+      print('Triton:', triton.__version__)
+      print('Python:', sys.version)
+      print('Platform:', platform.platform())
+      "
+      ```
+    placeholder: Paste the output here.
+  validations:
+    required: true
+
+- type: textarea
+  attributes:
+    label: Operator(s) affected
+    description: Name the operator(s) and ATen op(s) involved (e.g. `flag_gems.ops.softmax` / `aten::softmax.int`).
+  validations:
+    required: true
+
+- type: textarea
+  attributes:
+    label: Benchmark results
+    description: |
+      Provide benchmark numbers comparing the affected version against a baseline.
+      Use `pytest benchmark/test_<op>_perf.py -s` or a minimal `triton.testing.do_bench` snippet.
+    placeholder: |
+      | Version     | Latency (ms) | Throughput (GB/s) |
+      |-------------|--------------|-------------------|
+      | Before      | X            | Y                 |
+      | After       | X'           | Y'                |
+  validations:
+    required: true
+
+- type: textarea
+  attributes:
+    label: Reproduction script
+    description: Minimal script to reproduce the measurement.
+    placeholder: |
+      ```python
+      import torch, flag_gems, triton
+
+      flag_gems.enable()
+      x = torch.randn(1024, 1024, device="cuda")
+
+      ms = triton.testing.do_bench(lambda: x.softmax(dim=-1))
+      print(f"{ms:.3f} ms")
+      ```
+
+- type: textarea
+  attributes:
+    label: Additional context
+    description: Related commits, profiler traces, roofline analysis, or links.

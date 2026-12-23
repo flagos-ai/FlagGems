@@ -12,23 +12,42 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-name: 🙋🏻‍♂️🙋🏼‍♀️ Ask a Question
-description: Ask a usage or consultation question.
-labels: [Question]
+name: 🙋 Ask a Question
+description: Ask a usage or integration question about FlagGems
+title: "[Question]: "
+labels: ["question"]
 
 body:
-- type: markdown
+- type: checkboxes
   attributes:
-    value: >
-      #### Before asking a usage or consultation question, please ensure:
+    label: Checklist
+    options:
+      - label: I searched [existing issues and discussions](https://github.com/flagos-ai/FlagGems/issues?q=is%3Aissue+sort%3Acreated-desc) and did not find an answer.
+        required: true
 
-      - You've searched Google for answers.
-
-      - You've checked existing and past issues for similar questions
+- type: dropdown
+  id: topic
+  attributes:
+    label: Topic
+    options:
+      - Installation / setup
+      - Operator usage or behavior
+      - Backend integration
+      - Performance / tuning
+      - Contributing / development
+      - Other
+  validations:
+    required: true
 
 - type: textarea
   id: question
   attributes:
-    label: Please describe your question
+    label: Your question
+    description: Be as specific as possible. Include relevant code snippets, error messages, or version info where helpful.
   validations:
     required: true
+
+- type: textarea
+  attributes:
+    label: What you have already tried
+    description: Steps you have taken to answer the question yourself.
