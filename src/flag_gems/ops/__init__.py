@@ -1895,6 +1895,8 @@ from flag_gems.ops.to import to_copy, to_copy_backward
 from flag_gems.ops.to_dense_backward import to_dense_backward
 from flag_gems.ops.to_sparse_backward import to_sparse_backward
 from flag_gems.ops.to_sparse_semi_structured import to_sparse_semi_structured
+from flag_gems.ops.top_p_sample import top_p_sample
+from flag_gems.ops.top_p_threshold import top_p_threshold
 from flag_gems.ops.topk import topk
 from flag_gems.ops.topk_backward import topk_backward
 from flag_gems.ops.topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
@@ -3836,6 +3838,8 @@ __all__ = [
     "to_dense_backward",
     "to_sparse_backward",
     "to_sparse_semi_structured",
+    "top_p_sample",
+    "top_p_threshold",
     "topk",
     "topk_backward",
     "topk_w8a16_fp8",
