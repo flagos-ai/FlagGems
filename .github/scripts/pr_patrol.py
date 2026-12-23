@@ -1005,17 +1005,13 @@ def lifecycle_notice(owner, repo, pr, label, activity, stage, now, token, dry_ru
     if stage == "stale":
         message = (
             "This PR is now marked `status/stale`. It will be closed after 30 further days "
-            "without human activity. Please reply, review, or update it to keep it active.\n\n"
-            "此 PR 已标记为 `status/stale`。若再过 30 天仍无人工活动，将自动关闭。"
-            "请回复、评审或更新 PR 以保持活跃。"
+            "without human activity. Please reply, review, or update it to keep it active."
         )
     else:
         message = (
             f"This PR needs attention: `{label}`. After 30 days without human activity "
             "following this reminder it will be marked `status/stale`, then closed after "
-            "another 30 days without human activity.\n\n"
-            f"此 PR 需要处理：`{label}`。本次提醒后 30 天无人工活动将转为 `status/stale`，"
-            "再过 30 天仍无人工活动将自动关闭。"
+            "another 30 days without human activity."
         )
     body = LIFECYCLE_MARKER + json.dumps(state, sort_keys=True) + " -->\n" + message
     print(
