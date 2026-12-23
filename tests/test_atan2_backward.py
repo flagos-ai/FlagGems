@@ -23,7 +23,7 @@ from . import accuracy_utils as utils
 
 
 def compare_gradients(
-    actual_out, expected_out, inputs, refs, dtype, forward_reference=None
+    actual_out, expected_out, inputs, refs, dtype, forward_reference=None, grad=None
 ):
     utils.gems_assert_close(
         actual_out,
@@ -34,9 +34,10 @@ def compare_gradients(
         reduce_dim=1,
         equal_nan=True,
     )
-    grad = torch.randn(
-        (*actual_out.shape, 2), device=actual_out.device, dtype=actual_out.dtype
-    )[..., 1]
+    if grad is None:
+        grad = torch.randn(
+            (*actual_out.shape, 2), device=actual_out.device, dtype=actual_out.dtype
+        )[..., 1]
     actual = torch.autograd.grad(actual_out, inputs, grad)
     expected = torch.autograd.grad(expected_out, refs, grad)
     for got, want, source in zip(actual, expected, inputs):
@@ -123,7 +124,8 @@ def test_atan2_backward_large_contiguous(dtype, shape):
     refs = [x.detach().clone().requires_grad_(True) for x in values]
     result = flag_gems.atan2(*values)
     reference = torch.atan2(*refs)
-    compare_gradients(result, reference, values, refs, dtype)
+    grad = torch.randn_like(result, memory_format=torch.contiguous_format)
+    compare_gradients(result, reference, values, refs, dtype, grad=grad)
 
 
 @pytest.mark.atan2_backward

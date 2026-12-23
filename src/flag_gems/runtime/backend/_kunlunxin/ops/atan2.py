@@ -364,6 +364,7 @@ def _launch_flat_backward(x, y, grad, gx, gy, need_x, need_y):
         NEED_X=need_x,
         NEED_Y=need_y,
         EVEN=even,
+        isCloseVectorization=grad.dtype == torch.bfloat16,
         BLOCK=block,
         num_warps=warps,
         unroll_num=UNROLL_NUM,
