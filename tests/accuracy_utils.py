@@ -501,6 +501,29 @@ def to_reference(inp, upcast=False):
 
 
 def ref_div_rounding(a, b, rounding_mode):
+    # MUSA fp32 division is not correctly rounded, and the device aten uses the
+    # same imprecise division; compute floor/trunc references on CPU so both
+    # lanes compare against PyTorch's exact CPU semantics.
+    if flag_gems.vendor_name == "mthreads" and rounding_mode in ("floor", "trunc"):
+        orig_dtype = torch.result_type(a, b)
+        if orig_dtype in (torch.float16, torch.bfloat16):
+            wide = torch.float64 if fp64_is_supported else torch.float32
+            a = a.to(wide) if isinstance(a, torch.Tensor) else a
+            b = b.to(wide) if isinstance(b, torch.Tensor) else b
+        a_cpu = a.cpu() if isinstance(a, torch.Tensor) else a
+        b_cpu = b.cpu() if isinstance(b, torch.Tensor) else b
+        ref = torch.div(a_cpu, b_cpu, rounding_mode=rounding_mode)
+        if orig_dtype in (torch.float16, torch.bfloat16):
+            ref = ref.to(orig_dtype)
+        if not TO_CPU:
+            dev = None
+            for x in (a, b):
+                if isinstance(x, torch.Tensor) and x.device.type != "cpu":
+                    dev = x.device
+                    break
+            if dev is not None and isinstance(ref, torch.Tensor):
+                ref = ref.to(dev)
+        return ref
     # Kunlunxin eager does not implement div with a rounding_mode, or computes
     # it with fp32 opmath that differs from CPU half-precision semantics, so
     # compute the reference on CPU there. Other backends keep the on-device
