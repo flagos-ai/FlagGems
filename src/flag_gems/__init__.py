@@ -2481,7 +2481,16 @@ _FULL_CONFIG = (
     ("max_pool3d_with_indices", max_pool3d_with_indices),
     ("max_pool3d_with_indices_backward", max_pool3d_with_indices_backward),
     ("max_unpool2d", max_unpool2d),
-    ("max_unpool3d", max_unpool3d),
+    (
+        "max_unpool3d",
+        max_unpool3d,
+        None,
+        (
+            ((backend_info.dispatch_key, max_unpool3d.aten),)
+            if vendor_name == "ascend" and hasattr(max_unpool3d, "aten")
+            else ()
+        ),
+    ),
     ("maximum", maximum),
     ("mean", mean),
     ("mean.dim", mean_dim),
