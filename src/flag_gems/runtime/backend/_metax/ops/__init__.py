@@ -1,3 +1,4 @@
+from ._conj import _conj
 from ._nested_view_from_buffer_copy import _nested_view_from_buffer_copy
 from ._thnn_fused_lstm_cell_backward_impl import _thnn_fused_lstm_cell_backward_impl
 from .adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
@@ -238,6 +239,7 @@ from .new_ones import new_ones
 from .nonzero import nonzero
 from .nonzero_numpy import nonzero_numpy
 from .nuclear_norm import nuclear_norm
+from .one_hot import one_hot
 from .ones import ones
 from .ones_like import ones_like
 from .ormqr import ormqr
@@ -307,6 +309,7 @@ from .zeros_like import zeros_like
 
 __all__ = [
     "_adaptive_avg_pool2d_backward",
+    "_conj",
     "_conv_depthwise2d",
     "_convolution_double_backward",
     "_embedding_bag",
@@ -557,6 +560,7 @@ __all__ = [
     "nonzero",
     "nonzero_numpy",
     "nuclear_norm",
+    "one_hot",
     "ones",
     "ones_like",
     "ormqr",

@@ -728,11 +728,22 @@ def _prepare_uncached(log_probs, targets, input_lengths, target_lengths, blank):
     return st
 
 
-def _launch_forward(st, log_probs, reduction, zero_infinity, store_alpha, store_raw):
+def _launch_forward(
+    st,
+    log_probs,
+    reduction,
+    zero_infinity,
+    store_alpha,
+    store_raw,
+    out_arg=None,
+    log_alpha_arg=None,
+):
     """Run the alpha recursion; returns (user_output, raw_nll, log_alpha)."""
     red = reduction
     if red == _R_NONE:
-        out = torch.empty((st.N,), dtype=st.orig_dtype, device=st.device)
+        out = out_arg
+        if out is None:
+            out = torch.empty((st.N,), dtype=st.orig_dtype, device=st.device)
         out_arg = out
     else:
         out_arg = torch.empty((st.N,), dtype=torch.float32, device=st.device)
@@ -742,9 +753,13 @@ def _launch_forward(st, log_probs, reduction, zero_infinity, store_alpha, store_
     else:
         raw = None
     if store_alpha:
-        log_alpha = torch.empty(
-            (st.N, st.T, st.state_count_max), dtype=st.alpha_dtype, device=st.device
-        )
+        log_alpha = log_alpha_arg
+        if log_alpha is None:
+            log_alpha = torch.empty(
+                (st.N, st.T, st.state_count_max),
+                dtype=st.alpha_dtype,
+                device=st.device,
+            )
     else:
         log_alpha = None
 
@@ -1044,6 +1059,97 @@ def _ctc_loss(
         native,
     )
     return (out, alpha) if native else out
+
+
+def _ctc_loss_out(
+    log_probs: torch.Tensor,
+    targets: torch.Tensor,
+    input_lengths,
+    target_lengths,
+    blank: int = 0,
+    zero_infinity: bool = False,
+    *,
+    out0=None,
+    out1=None,
+):
+    """Out variant of :func:`_ctc_loss`.
+
+    Writes the per-batch negative log-likelihood and the alpha lattice into
+    the caller buffers when their shape, dtype and contiguous layout match the
+    kernel outputs, avoiding an extra device copy; otherwise allocates the
+    result, resizes the caller buffer if needed and copies it, matching the
+    generic ``_ctc_loss_out`` semantics.
+    """
+    logger.debug("GEMS_ILUVATAR _CTC_LOSS_OUT")
+
+    st = _prepare(log_probs, targets, input_lengths, target_lengths, blank)
+    red = _R_NONE
+
+    def _direct_buffer(buf, shape, dtype):
+        return (
+            buf is not None
+            and buf.layout == torch.strided
+            and tuple(buf.shape) == shape
+            and buf.dtype == dtype
+            and buf.is_contiguous()
+            and buf.device == st.device
+            and not buf.is_conj()
+            and not buf.is_neg()
+        )
+
+    if st.unbatched:
+        nll_shape = ()
+        alpha_shape = (st.T, st.state_count_max)
+    else:
+        nll_shape = (st.N,)
+        alpha_shape = (st.N, st.T, st.state_count_max)
+
+    use_out0 = (not st.unbatched) and _direct_buffer(out0, nll_shape, st.orig_dtype)
+    use_out1 = (
+        (not st.unbatched)
+        and st.alpha_dtype == st.orig_dtype
+        and _direct_buffer(out1, alpha_shape, st.orig_dtype)
+    )
+
+    output, _raw, log_alpha = _launch_forward(
+        st,
+        log_probs,
+        red,
+        False,
+        True,
+        False,
+        out_arg=out0 if use_out0 else None,
+        log_alpha_arg=out1 if use_out1 else None,
+    )
+
+    if not use_out0:
+        if st.unbatched:
+            output = output.squeeze(0)
+        if out0 is not None:
+            if out0.shape != output.shape:
+                out0.resize_(output.shape)
+            out0.copy_(output)
+        else:
+            out0 = output
+
+    if not use_out1:
+        if log_alpha.dtype != st.orig_dtype:
+            log_alpha = _to_dtype(
+                log_alpha,
+                st.N * st.T * st.state_count_max,
+                st.orig_dtype,
+                st.device,
+            )
+        if st.unbatched:
+            log_alpha = log_alpha.squeeze(0)
+        if out1 is not None:
+            if out1.shape != log_alpha.shape:
+                out1.resize_(log_alpha.shape)
+            out1.copy_(log_alpha)
+        else:
+            out1 = log_alpha
+
+    return out0, out1
 
 
 ctc_loss = _ctc_loss

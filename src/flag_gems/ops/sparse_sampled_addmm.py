@@ -351,8 +351,152 @@ def _sparse_sampled_addmm_impl(input, mat1, mat2, *, beta=1.0, alpha=1.0, out=No
     return out
 
 
+@triton.jit
+def _csr_grad_dense_kernel(
+    Crow,
+    Col,
+    Values,
+    Out,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    NNZ: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0) % M
+    batch = tl.program_id(0) // M
+    start = tl.load(Crow + batch * (M + 1) + row)
+    end = tl.load(Crow + batch * (M + 1) + row + 1)
+    for offset in range(start, end, BLOCK):
+        entry = offset + tl.arange(0, BLOCK)
+        col = tl.load(Col + batch * NNZ + entry, entry < end, other=0)
+        value = tl.load(Values + batch * NNZ + entry, entry < end, other=0)
+        tl.store(Out + (batch * M + row) * N + col, value, entry < end)
+
+
+@triton.jit
+def _sample_grad_kernel(
+    Crow,
+    Col,
+    Grad,
+    Out,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    NNZ: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0) % M
+    batch = tl.program_id(0) // M
+    start = tl.load(Crow + batch * (M + 1) + row)
+    end = tl.load(Crow + batch * (M + 1) + row + 1)
+    for offset in range(start, end, BLOCK):
+        entry = offset + tl.arange(0, BLOCK)
+        col = tl.load(Col + batch * NNZ + entry, entry < end, other=0)
+        ptr = (batch * M + row) * N + col
+        value = tl.load(Grad + ptr, entry < end, other=0)
+        tl.store(Out + ptr, value, entry < end)
+
+
+def _grad_to_dense(grad):
+    if grad.layout == torch.strided:
+        return grad.contiguous()
+    if grad.layout != torch.sparse_csr:
+        raise RuntimeError(
+            "sparse_sampled_addmm backward expects dense or CSR gradients"
+        )
+    dense = torch.zeros(grad.shape, dtype=grad.dtype, device=grad.device)
+    rows, cols = grad.shape[-2:]
+    batches = math.prod(grad.shape[:-2])
+    if rows and grad._nnz() and batches:
+        with torch_device_fn.device(grad.device):
+            _csr_grad_dense_kernel[(batches * rows,)](
+                grad.crow_indices(),
+                grad.col_indices(),
+                grad.values(),
+                dense,
+                rows,
+                cols,
+                grad._nnz(),
+                BLOCK=256,
+            )
+    return dense
+
+
+class _SparseSampledAddmm(torch.autograd.Function):
+    """sparse_sampled_addmm backward matching ATen: the sparse input's values
+    receive beta * grad_output.values(); the dense mat1/mat2 receive
+    alpha * (grad sampled to the sparsity pattern) @ other.T products."""
+
+    @staticmethod
+    def forward(ctx, input, mat1, mat2, beta, alpha):
+        ctx.save_for_backward(input, mat1, mat2)
+        ctx.beta = beta
+        ctx.alpha = alpha
+        return _sparse_sampled_addmm_impl(input, mat1, mat2, beta=beta, alpha=alpha)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from flag_gems.ops.bmm import bmm
+        from flag_gems.ops.mul import mul
+        from flag_gems.ops.sum import sum_dim
+
+        input, mat1, mat2 = ctx.saved_tensors
+        grad_input = grad_mat1 = grad_mat2 = None
+        if ctx.needs_input_grad[0]:
+            if grad_output.layout == torch.strided:
+                grad_input = mul(grad_output, ctx.beta)
+            else:
+                grad_input = torch.sparse_csr_tensor(
+                    grad_output.crow_indices(),
+                    grad_output.col_indices(),
+                    mul(grad_output.values(), ctx.beta),
+                    size=grad_output.shape,
+                    device=input.device,
+                    dtype=input.dtype,
+                )
+            if input.dim() == 2 and grad_output.dim() > 2:
+                grad_input = sum_dim(
+                    _grad_to_dense(grad_input), list(range(grad_output.dim() - 2))
+                )
+        if ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
+            grad_dense = _grad_to_dense(grad_output)
+            sampled = torch.zeros_like(grad_dense)
+            rows, cols = grad_dense.shape[-2:]
+            batches = math.prod(grad_dense.shape[:-2])
+            pattern = _broadcast_sparse_csr(input, grad_dense.shape)
+            if rows and pattern._nnz() and batches:
+                with torch_device_fn.device(input.device):
+                    _sample_grad_kernel[(batches * rows,)](
+                        pattern.crow_indices(),
+                        pattern.col_indices(),
+                        grad_dense,
+                        sampled,
+                        rows,
+                        cols,
+                        pattern._nnz(),
+                        BLOCK=256,
+                    )
+            sampled = mul(sampled, ctx.alpha).reshape(batches, rows, cols)
+            if ctx.needs_input_grad[1]:
+                right = mat2.reshape(batches, mat2.shape[-2], cols)
+                grad_mat1 = bmm(sampled, right.transpose(-1, -2)).reshape(mat1.shape)
+            if ctx.needs_input_grad[2]:
+                left = mat1.reshape(batches, rows, mat1.shape[-1])
+                grad_mat2 = bmm(left.transpose(-1, -2), sampled).reshape(mat2.shape)
+        return grad_input, grad_mat1, grad_mat2, None, None
+
+
 def sparse_sampled_addmm(input, mat1, mat2, *, beta=1.0, alpha=1.0):
     logger.debug("GEMS SPARSE_SAMPLED_ADDMM")
+    if torch.is_grad_enabled() and (
+        (
+            torch.is_tensor(input)
+            and input.requires_grad
+            and input.layout == torch.sparse_csr
+        )
+        or (torch.is_tensor(mat1) and mat1.requires_grad)
+        or (torch.is_tensor(mat2) and mat2.requires_grad)
+    ):
+        return _SparseSampledAddmm.apply(input, mat1, mat2, beta, alpha)
     return _sparse_sampled_addmm_impl(input, mat1, mat2, beta=beta, alpha=alpha)
 
 

@@ -43,6 +43,15 @@ def test_rsub_tensor(shape, dtype):
 
 
 @pytest.mark.rsub
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+def test_evas_rsub_wide_integer():
+    x = torch.tensor([-(2**42) + 3, -1, 0, 2**37 + 5])
+    y = torch.tensor([7, -5, 3, -9])
+    actual = flag_gems.rsub_tensor(x.to(flag_gems.device), y.to(flag_gems.device))
+    gems_assert_equal(actual, torch.rsub(x, y))
+
+
+@pytest.mark.rsub
 @pytest.mark.rsub_scalar
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
@@ -62,7 +71,8 @@ def test_rsub_scalar(shape, dtype):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 @pytest.mark.parametrize("alpha", [0.5, 2.0])
 @pytest.mark.skipif(
-    flag_gems.rsub_tensor is not flag_gems.ops.rsub_tensor,
+    flag_gems.rsub_tensor is not flag_gems.ops.rsub_tensor
+    and flag_gems.vendor_name != "enflame",
     reason="requires the generic rsub_tensor implementation",
 )
 def test_rsub_backward_tensor(shape, dtype, alpha):
@@ -89,7 +99,8 @@ def test_rsub_backward_tensor(shape, dtype, alpha):
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 @pytest.mark.skipif(
-    flag_gems.rsub_scalar is not flag_gems.ops.rsub_scalar,
+    flag_gems.rsub_scalar is not flag_gems.ops.rsub_scalar
+    and flag_gems.vendor_name != "enflame",
     reason="requires the generic rsub_scalar implementation",
 )
 def test_rsub_backward_scalar(shape, dtype):
@@ -146,7 +157,8 @@ def test_rsub_backward_registered_dispatch(dtype):
 @pytest.mark.rsub_backward
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 @pytest.mark.skipif(
-    flag_gems.rsub_tensor is not flag_gems.ops.rsub_tensor,
+    flag_gems.rsub_tensor is not flag_gems.ops.rsub_tensor
+    and flag_gems.vendor_name != "enflame",
     reason="requires the generic rsub_tensor implementation",
 )
 def test_rsub_backward_noncontiguous(dtype):
@@ -225,7 +237,8 @@ def test_rsub_backward_single_kernel(dtypes):
 @pytest.mark.rsub_backward
 @pytest.mark.parametrize("values", [(2049.0, -2048.0), (70000.0, -69999.0)])
 @pytest.mark.skipif(
-    flag_gems.rsub_tensor is not flag_gems.ops.rsub_tensor,
+    flag_gems.rsub_tensor is not flag_gems.ops.rsub_tensor
+    and flag_gems.vendor_name != "enflame",
     reason="requires the generic rsub_tensor implementation",
 )
 def test_rsub_backward_mixed_dtype_broadcast(values):

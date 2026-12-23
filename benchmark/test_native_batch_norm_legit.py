@@ -14,6 +14,7 @@
 
 import pytest
 import torch
+from _pytest.mark.structures import Mark, MarkDecorator
 
 import flag_gems
 
@@ -100,11 +101,23 @@ def _run_benchmark(op_name, torch_op, gems_op, input_fn):
 @pytest.mark.native_batch_norm_legit
 def test_native_batch_norm_legit():
     _run_benchmark(
-        "native_batch_norm_legit",
+        (
+            "_native_batch_norm_legit"
+            if flag_gems.vendor_name == "enflame"
+            else "native_batch_norm_legit"
+        ),
         torch.ops.aten._native_batch_norm_legit.default,
         flag_gems._native_batch_norm_legit,
         _default_input_fn,
     )
+
+
+if flag_gems.vendor_name == "enflame":
+    # run_tests selects by op_marker("_native_batch_norm_legit") but reads results under the op id.
+    test_native_batch_norm_legit.pytestmark[0:0] = [
+        MarkDecorator(Mark("_native_batch_norm_legit", (), {})),
+        pytest.mark.underscore_native_batch_norm_legit.mark,
+    ]
 
 
 @pytest.mark.native_batch_norm_legit_no_stats
