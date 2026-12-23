@@ -146,9 +146,12 @@ def _copy_cat_single_input(tensor, dim):
 def cat(
     A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
-    # Fake, Meta, and tracing tensors must not enter the tuned storage path.
+    # The tuned copies do not record autograd. Reuse the shared CatFunction
+    # for gradient-tracked inputs and preserve the existing inference path.
+    grad_enabled = torch.is_grad_enabled()
     if any(_is_graph_tensor(t) for t in A) or any(
-        t.ndim == 0
+        (grad_enabled and t.requires_grad)
+        or t.ndim == 0
         or t.numel() == 0
         or not t.is_contiguous()
         or t.numel() > 2**31 - 1
