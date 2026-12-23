@@ -18879,6 +18879,64 @@ ops:
   - Distribution
   stages:
   - stable: '2.1'
+- id: random_
+  description: 'Fills `self` tensor in place with numbers sampled from the discrete
+    uniform distribution. Without `from`/`to` the range is the dtype''s full
+    representable integer interval (for floating point dtypes this is `[0, 2**mantissa]`
+    so every value is exactly representable).
+
+    '
+  for:
+  - random_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Distribution
+  stages:
+  - alpha: '5.6'
+- id: random_backward_
+  description: |
+    First-order autograd rule for random_. The vector-Jacobian product is zero,
+    independent of the upstream gradient, and is computed by a Triton fill.
+  for:
+  - random_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Distribution
+  stages:
+  - alpha: '5.6'
+- id: random_from_
+  description: 'Fills `self` tensor in place with numbers sampled from the discrete
+    uniform distribution over `[from, to)`, or over `[from, dtype_max]` when `to`
+    is omitted.
+
+    '
+  for:
+  - random_.from
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Distribution
+  stages:
+  - alpha: '5.6'
+- id: random_to_
+  description: 'Fills `self` tensor in place with numbers sampled from the discrete
+    uniform distribution over `[0, to)`.
+
+    '
+  for:
+  - random_.to
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Distribution
+  stages:
+  - alpha: '5.6'
 - id: randperm
   description: Returns a random permutation of integers from `0` to `n - 1`.
   for:
