@@ -13,10 +13,10 @@
 # limitations under the License.
 """Kunlunxin matmul_backward.
 
-The generic implementation is correct on this backend once ``sum_dim`` is
-resolved through the backend namespace (the generic module looks it up at call
-time for exactly that reason). It is kept as the fallback for every case the
-2-D fast path below does not cover.
+The generic implementation in ``flag_gems.ops.matmul_backward`` is correct on
+this backend because that module resolves ``sum_dim`` through the backend
+namespace at call time. It is kept as the fallback for every case the 2-D fast
+path below does not cover.
 
 Fast path (2-D, contiguous, fp16/fp32, tile-aligned): the generic code
 materialises both transposed operands with ``.contiguous()`` so the vendor
