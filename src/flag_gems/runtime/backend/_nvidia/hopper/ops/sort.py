@@ -14,6 +14,9 @@
 
 import logging
 
+import torch
+
+from flag_gems.ops.stable_radix_sort import stable_rows
 from flag_gems.utils.sort_impl import SortImplOptions, sort_stable_impl
 from flag_gems.utils.sort_utils import SortTuning
 
@@ -21,6 +24,12 @@ logger = logging.getLogger(__name__)
 
 HOPPER_SORT_TUNING = SortTuning()
 HOPPER_SORT_OPTIONS = SortImplOptions(log_name="HOPPER")
+
+_devices = frozenset(
+    i
+    for i in range(torch.cuda.device_count())
+    if torch.cuda.get_device_capability(i) == (9, 0)
+)
 
 
 def sort(inp, dim=-1, descending=False):
@@ -30,6 +39,16 @@ def sort(inp, dim=-1, descending=False):
 
 def sort_stable(inp, *, stable=True, dim=-1, descending=False):
     logger.debug("GEMS_NVIDIA_HOPPER SORT_STABLE")
+    if (
+        stable
+        and inp.dtype == torch.bfloat16
+        and inp.ndim
+        and -inp.ndim <= dim < inp.ndim
+        and inp.device.index in _devices
+    ):
+        width = inp.shape[dim]
+        if 1 < width <= 1000000 and 0 < inp.numel() // width <= 65535:
+            return stable_rows(inp, dim, descending)
     return sort_stable_impl(
         inp,
         stable=stable,
