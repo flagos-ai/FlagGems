@@ -36,24 +36,16 @@ logger = logging.getLogger(__name__)
 # biased for a single element; it is well inside the exact region.  The
 # unrolled walk runs INVERSE_ITERS steps with constant reciprocals so no
 # per-iteration division is emitted and no per-lane `k == i` guard is needed.
-# INVERSE_ITERS=20 covers the full inverse-CDF support for mean <= INVERSE_MAX:
-# the worst case (Poisson(5) limit as p -> 0) has P(X > 20) ~ 8e-8, and its
-# float32 CDF has reached the rounding plateau ~2e-7 below 1.0 by then.  A
-# 16-step walk could never return > 16 even though Binomial(1000, 0.005) has
-# P(X > 16) ~ 1.9e-5 (and with the fast tl.log the CDF even overshot 1.0 one
-# step later, hiding the tail entirely; see _log1m below).
+# Handle the rare upper tail separately: a forward FP32 CDF can round to
+# one before all distinguishable quantiles have been reached.
 INVERSE_MAX = 5.0
-INVERSE_ITERS = 20
+INVERSE_ITERS = 16
 # Fixed per-element philox stride so binomial() never reads input on the host.
 # The torch philox generator still advances by the same increment; only the
 # in-kernel uniform generation changes (see _fmix32 below).
 PHILOX_STRIDE = 4
-# The elementwise kernel is bounded by the (slow) per-element recurrence, so a
-# narrow 1024-wide block keeps enough CTAs resident.  Small tensors prefer a
-# smaller block so the few thousand elements still spread over many CTAs.
-SMALL_N = 1 << 16
-SMALL_BLOCK = 256
-DEFAULT_BLOCK = 1024
+# Shorter tiles limit the number of lanes entering the rare-tail path.
+BLOCK_SIZE = 256
 NUM_WARPS = 4
 
 
@@ -121,8 +113,8 @@ def binomial_inverse(count, pe, u, ITERS: tl.constexpr):
     the count of missed bands is exactly the first k whose CDF reaches u, so the
     loop needs neither a per-lane `k == i` guard nor a `tl.where` update.  The
     ratio is built from the unrolled constant 1/(i+1), avoiding a division per
-    iteration.  With INVERSE_ITERS=20 the walk covers the upper tail as well,
-    not just the 4-sigma core.
+    iteration.  Above the central range, compare survival probabilities
+    against 1-u instead of adding small masses to a CDF near one.
     """
     qe = tl.maximum(1.0 - pe, 1e-10)
     ratio_pq = pe / qe
@@ -136,8 +128,24 @@ def binomial_inverse(count, pe, u, ITERS: tl.constexpr):
         cdf = cdf + pmf
         k = k + (u > cdf).to(tl.int32)
         pmf = pmf * ((count - float(i)) * (1.0 / (i + 1)) * ratio_pq)
-    count_i = tl.minimum(count, 2147483647.0).to(tl.int32)
-    return tl.minimum(k, count_i).to(tl.float32)
+    # At mean <= 5, P(X >= 16) < 0.0001. Include near-boundary
+    # draws even when the forward CDF rounded up. Ignore normal lanes.
+    rare = (u > 0.9999) & (count >= ITERS) & (count * pe <= 5.0)
+    if tl.max(tl.where(rare, u, 0.0)) > 0.0:
+        # pmf now holds P(X=16). Sum from the small end, comparing
+        # P(X>=j) to 1-u. The omitted P(X>=29) is below 2e-12 by
+        # the Chernoff bound, well below the 2**-24 spacing below 1.
+        masses = (pmf,)
+        for j in tl.static_range(ITERS, 28):
+            pmf = pmf * (tl.maximum(count - float(j), 0.0) * (1.0 / (j + 1)) * ratio_pq)
+            masses += (pmf,)
+        survival = tl.zeros_like(count)
+        tail = tl.zeros_like(k)
+        for j in tl.static_range(28, ITERS - 1, -1):
+            survival += masses[j - ITERS]
+            tail += (survival > 1.0 - u).to(tl.int32)
+        k = tl.where(rare, tl.minimum(k, ITERS - 1) + tail, k)
+    return tl.minimum(k.to(tl.float32), count)
 
 
 @triton.jit
@@ -199,14 +207,10 @@ def binomial_kernel(
     u = uint_to_uniform_float(_fmix32(idx))
     u2f = uint_to_uniform_float(_fmix32(idx ^ 0x9E3779B9))
 
+    inv = binomial_inverse(count, pe, u, ITERS)
     if bmean <= IMAX:
-        # Whole block is in the exact regime: one short CDF walk, no Gaussian.
-        x = binomial_inverse(count, pe, u, ITERS)
+        x = inv
     else:
-        # Mixed block: keep the exact walk for the small-mean lanes and the
-        # normal approximation for the rest; a block-uniform trip count keeps
-        # the unrolled walk cheap regardless of the per-lane mean.
-        inv = binomial_inverse(count, pe, u, ITERS)
         nrm = binomial_normal(count, pe, u, u2f)
         x = tl.where(mean <= IMAX, inv, nrm)
 
@@ -224,7 +228,7 @@ def _binomial_launch(count, prob, out, generator=None):
     philox_seed, philox_offset = philox_backend_seed_offset(
         increment, generator=generator
     )
-    block = SMALL_BLOCK if n <= SMALL_N else DEFAULT_BLOCK
+    block = BLOCK_SIZE
     grid = triton.cdiv(n, block)
     with torch_device_fn.device(out.device):
         binomial_kernel[(grid,)](
