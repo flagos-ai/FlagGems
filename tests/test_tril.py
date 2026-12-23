@@ -468,7 +468,9 @@ def test_tril_inplace_overlapping_as_strided_view(diagonal, dtype):
     "shape, diagonal",
     [((1023, 2, 2), 0), ((1024, 8, 8), -1), ((65535, 2, 2), 0), ((17, 65, 3, 7), 2)],
 )
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.int32, torch.bool])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.bfloat16, torch.int32, torch.bool]
+)
 def test_tril_packed_small_matrices(shape, diagonal, dtype):
     inp = _make_tril_input(shape, dtype)
     ref = torch.tril(utils.to_reference(inp), diagonal)
