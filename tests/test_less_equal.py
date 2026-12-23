@@ -66,14 +66,28 @@ LE_INT_DTYPES = [
     torch.int64,
 ]
 
+_ASCEND_EXTREME_SCALAR_SKIP = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason=(
+        "Ascend native torch.less_equal aborts when comparing against an "
+        "int32-extreme scalar in device-reference mode"
+    ),
+)
+
 LE_SCALAR_PARAMS = [
     ("bool_true", True),
     ("bool_false", False),
     ("int_pos", 3),
     ("int_neg", -3),
     ("int_zero", 0),
-    ("int32_max", torch.iinfo(torch.int32).max),
-    ("int32_min", torch.iinfo(torch.int32).min),
+    pytest.param(
+        ("int32_max", torch.iinfo(torch.int32).max),
+        marks=_ASCEND_EXTREME_SCALAR_SKIP,
+    ),
+    pytest.param(
+        ("int32_min", torch.iinfo(torch.int32).min),
+        marks=_ASCEND_EXTREME_SCALAR_SKIP,
+    ),
     ("float_pos", 0.5),
     ("float_neg", -0.5),
     ("float_zero", 0.0),
