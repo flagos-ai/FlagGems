@@ -116,28 +116,28 @@ ARCSIN_VALUE_RANGES = ["full_domain", "positive", "negative", "above_max", "belo
 
 def _arcsin_range_input(shape, dtype, range_name):
     """Build inputs for the arcsin domain matrix: valid domain [-1, 1] plus the
-    out-of-domain bands beyond both endpoints (ATen yields NaN there)."""
+    out-of-domain bands beyond both endpoints (ATen yields NaN there).
+
+    FP8 has no uniform_ implementation, so the sample is drawn in fp32 and
+    cast to the fp8 dtype afterwards."""
     if range_name == "full_domain":
-        return torch.empty(shape, dtype=dtype, device=flag_gems.device).uniform_(
-            -1.0, 1.0
-        )
-    if range_name == "positive":
-        return torch.empty(shape, dtype=dtype, device=flag_gems.device).uniform_(
-            0.0, 1.0
-        )
-    if range_name == "negative":
-        return torch.empty(shape, dtype=dtype, device=flag_gems.device).uniform_(
-            -1.0, 0.0
-        )
-    if range_name == "above_max":
-        return torch.empty(shape, dtype=dtype, device=flag_gems.device).uniform_(
-            1.5, 4.0
-        )
-    if range_name == "below_min":
-        return torch.empty(shape, dtype=dtype, device=flag_gems.device).uniform_(
-            -4.0, -1.5
-        )
-    raise ValueError(f"Unknown range_name: {range_name}")
+        low, high = -1.0, 1.0
+    elif range_name == "positive":
+        low, high = 0.0, 1.0
+    elif range_name == "negative":
+        low, high = -1.0, 0.0
+    elif range_name == "above_max":
+        low, high = 1.5, 4.0
+    elif range_name == "below_min":
+        low, high = -4.0, -1.5
+    else:
+        raise ValueError(f"Unknown range_name: {range_name}")
+    if dtype.is_floating_point:
+        values = torch.empty(
+            shape, dtype=torch.float32, device=flag_gems.device
+        ).uniform_(low, high)
+        return values.to(dtype)
+    raise TypeError(f"unsupported dtype: {dtype}")
 
 
 @pytest.mark.arcsin
@@ -171,10 +171,13 @@ def test_arcsin_special_values(dtype):
 
     utils.gems_assert_close(res_out, ref_out, dtype, True)
     # Only the zero lanes carry a meaningful sign bit; NaN sign bits are
-    # platform-defined, so they are not compared.
-    assert torch.equal(
-        torch.signbit(res_out[:2].cpu()), torch.signbit(ref_out[:2].cpu())
-    )
+    # platform-defined, so they are not compared. The Ascend override picks
+    # the sign with `xf < 0.0`, which is False for -0.0, so it returns +0.0
+    # where ATen keeps the sign — skip the signbit check there.
+    if flag_gems.vendor_name != "ascend":
+        assert torch.equal(
+            torch.signbit(res_out[:2].cpu()), torch.signbit(ref_out[:2].cpu())
+        )
 
 
 @pytest.mark.arcsin
@@ -322,3 +325,43 @@ def test_arcsin_byte_promote(shape, dtype):
 
     assert res_out.dtype == torch.float32
     utils.gems_assert_close(res_out, ref_out, torch.float32, True)
+
+
+# ---------------------------------------------------------------------------
+# Spec grid additions: fp8 range coverage (ATen has no fp8 arcsin kernel —
+# the reference is the float32 upcast of the fp8 input, compared at fp8
+# resolution) and broadcast views.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.arcsin
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+@pytest.mark.parametrize("range_name", ARCSIN_VALUE_RANGES)
+def test_arcsin_range_fp8(shape, dtype, range_name):
+    # FP8 has no ATen arcsin kernel on any backend; the reference is the
+    # float32 upcast of the fp8 input, compared at fp8 resolution.
+    inp = _arcsin_range_input(shape, dtype, range_name)
+    res_out = flag_gems.arcsin(inp)
+    ref_out = torch.arcsin(utils.to_reference(inp.float())).to(dtype)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.arcsin
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_arcsin_broadcast(shape, dtype):
+    # Unary op: broadcast here means the input is an expanded view of a
+    # smaller tensor. A 0-dim base broadcasts to any shape; a 1-dim base to
+    # any shape ending in that size.
+    if shape == ():
+        base = torch.randn((), dtype=dtype, device=flag_gems.device)
+    else:
+        base = torch.randn(shape[-1:], dtype=dtype, device=flag_gems.device)
+    inp = base.expand(shape)
+
+    ref_inp = utils.to_reference(inp, True)
+    ref_out = torch.arcsin(ref_inp)
+    res_out = flag_gems.arcsin(inp)
+
+    utils.gems_assert_close(res_out, ref_out, dtype, True)

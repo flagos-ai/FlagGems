@@ -54,9 +54,9 @@ def _vector_core_num(device_index):
         num = 0
     if num <= 0:
         try:
-            num = int(
-                torch.npu.get_device_limit(device_index).get("vector_core_num") or 0
-            )
+            get_limit = getattr(torch_device_fn, "get_device_limit", None)
+            if callable(get_limit):
+                num = int(get_limit(device_index).get("vector_core_num") or 0)
         except Exception:
             num = 0
     if num <= 0:

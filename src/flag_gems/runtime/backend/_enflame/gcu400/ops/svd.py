@@ -4511,7 +4511,7 @@ def svd(input, some=True, compute_uv=True):
 # defect-family workaround as the complex randn/isclose shims in add.py).
 def _install_complex_to_shim():
     current = torch.Tensor.to
-    if getattr(current, "_flaggems_gcu_complex_to_safe", False):
+    if getattr(torch, "_flaggems_gcu_shim_svd_to", False):
         return
 
     def _complex_safe_to(self, *args, **kwargs):
@@ -4543,6 +4543,7 @@ def _install_complex_to_shim():
 
     _complex_safe_to._flaggems_gcu_complex_to_safe = True
     torch.Tensor.to = _complex_safe_to
+    torch._flaggems_gcu_shim_svd_to = True
 
 
 # torch_gcu also cannot multiply a Python complex scalar with a real gcu
