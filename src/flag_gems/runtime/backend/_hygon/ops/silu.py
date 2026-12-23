@@ -14,9 +14,12 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.silu import silu as _shared_silu
+from flag_gems.ops.silu import silu_ as _shared_silu_
 from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -30,29 +33,18 @@ def silu_forward(x):
     return y
 
 
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
-@triton.jit
-def silu_backward_kernel(x, dy):
-    dy_fp32 = dy.to(tl.float32)
-    x_fp32 = x.to(tl.float32)
-    sigma = 1.0 / (1.0 + tl.math.exp(-(x_fp32)))
-    dx = dy_fp32 * sigma * (1.0 + x_fp32 * (1.0 - sigma))
-    return dx
-
-
 def silu(self):
     logger.debug("GEMS_HYGON SILU")
-    output = silu_forward(self)
-    return output
-
-
-def silu_backward(grad_output, self):
-    logger.debug("GEMS_HYGON SILU_BACKWARD")
-    grad_input = silu_backward_kernel(self, grad_output)
-    return grad_input
+    # The raw pointwise launch has no autograd node and computes in FP32.
+    # Keep it for inference and use the shared Triton implementation for
+    # FP64 and training, including gradients of the incoming gradient.
+    if self.dtype == torch.float64 or (torch.is_grad_enabled() and self.requires_grad):
+        return _shared_silu(self)
+    return silu_forward(self)
 
 
 def silu_(A):
     logger.debug("GEMS_HYGON SILU_")
-    out = silu_forward(A, out0=A)
-    return out
+    if A.dtype == torch.float64:
+        return _shared_silu_(A)
+    return silu_forward(A, out0=A)
