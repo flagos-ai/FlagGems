@@ -314,7 +314,7 @@ def bmm_w8a8_fp8(
     out_dtype=torch.bfloat16,
     out=None,
 ):
-    logger.debug("GEMS_ENFLAME BMM_W8A8_FP8_BLOCK_SCALE")
+    logger.debug("GEMS_ENFLAME_GCU400 BMM_W8A8_FP8")
     assert A.ndim == 3 and B.ndim == 3 and A_scale.ndim == 3 and B_scale.ndim == 3
     assert A.shape[0] == B.shape[0] == A_scale.shape[0] == B_scale.shape[0]
     assert A.shape[2] == B.shape[1], "K dim mismatch"
@@ -462,6 +462,7 @@ def _bmm_w8a8_int8_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     EVEN: tl.constexpr,
+    LAST_CONTIG: tl.constexpr,
 ):
     pid = tl.program_id(0)
     grid_m = tl.cdiv(M, BLOCK_M)
@@ -519,20 +520,32 @@ def _bmm_w8a8_int8_kernel(
         SB + pid_b * stride_sbb + offs_n * stride_sbn, mask=offs_n < N, other=0.0
     ).to(tl.float32)
     val = acc.to(tl.float32) * sa[:, None] * sb[None, :]
-    c_ptrs = (
-        C
-        + pid_b * stride_cb
-        + offs_m[:, None] * stride_cm
-        + offs_n[None, :] * stride_cn
-    )
-    if EVEN:
-        tl.store(c_ptrs, val.to(C.dtype.element_ty))
-    else:
-        tl.store(
-            c_ptrs,
-            val.to(C.dtype.element_ty),
-            mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
+    if LAST_CONTIG:
+        c_ptrs = (
+            C
+            + pid_b * stride_cb
+            + offs_m[:, None] * stride_cm
+            + offs_n[None, :] * stride_cn
         )
+        if EVEN:
+            tl.store(c_ptrs, val.to(C.dtype.element_ty))
+        else:
+            tl.store(
+                c_ptrs,
+                val.to(C.dtype.element_ty),
+                mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
+            )
+    else:
+        # A 2D tile store with a strided innermost axis is miscompiled on GCU; use a flat 1D store.
+        flat = tl.arange(0, BLOCK_M * BLOCK_N)
+        fm = pid_m * BLOCK_M + flat // BLOCK_N
+        fn = pid_n * BLOCK_N + flat % BLOCK_N
+        f_ptrs = C + pid_b * stride_cb + fm * stride_cm + fn * stride_cn
+        f_val = tl.reshape(val, (BLOCK_M * BLOCK_N,)).to(C.dtype.element_ty)
+        if EVEN:
+            tl.store(f_ptrs, f_val)
+        else:
+            tl.store(f_ptrs, f_val, mask=(fm < M) & (fn < N))
 
 
 def _w8a8_next_pow2(value, limit):
@@ -548,7 +561,8 @@ def _select_bmm_w8a8_config(batch, M, N, K):
         return 16, 64, _w8a8_next_pow2(K, 4096), 1, 1
     if M <= 128:
         return 64, 128, _w8a8_next_pow2(K, 2048), 1, 1
-    return 128, 128, _w8a8_next_pow2(K, 1024), 2, 1
+    # Pin BLOCK_K to 32: wider K tiles intermittently corrupt GCU400 dot output rows.
+    return 128, 128, _w8a8_next_pow2(K, 32), 2, 1
 
 
 def _validate_bmm_w8a8_inputs(A, B, A_scale, B_scale, out_dtype, out):
@@ -607,6 +621,12 @@ def bmm_w8a8(
     N = B.shape[2]
     if batch * M * N == 0:
         return out
+    if K == 0:
+        # The zero-trip K loop drops the epilogue store here; fill zeros via Triton.
+        from flag_gems.runtime.backend._enflame.gcu400.ops.fill import fill_scalar_
+
+        fill_scalar_(out, 0)
+        return out
     A_scale = A_scale[:, :, None] if A_scale.ndim == 2 else A_scale
     B_scale = B_scale[:, None, :] if B_scale.ndim == 2 else B_scale
 
@@ -644,6 +664,7 @@ def bmm_w8a8(
         BLOCK_N=block_n,
         BLOCK_K=block_k,
         EVEN=even,
+        LAST_CONTIG=out.stride(2) == 1,
         num_warps=num_warps,
         num_stages=num_stages,
     )

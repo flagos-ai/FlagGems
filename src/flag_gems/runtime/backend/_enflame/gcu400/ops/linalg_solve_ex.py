@@ -373,7 +373,7 @@ def _vendor_solve_ex(A, B, check_errors):
 
 def linalg_solve_ex(A, B, *, left=True, check_errors=False):
     """Solve AX = B, returning (result, info); see the module docstring."""
-    logger.debug("GEMS_ENFLAME LINALG_SOLVE_EX")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_SOLVE_EX")
     if (
         _plain_fp32_matrix_rhs(A, B, left)
         and A.shape[-1] >= _VENDOR_SOLVE_MIN_N

@@ -32,7 +32,11 @@ from .conftest import QUICK_MODE
 # rejects fp16/bf16 (``sampled_addmm_out_sparse_csr`` / ``addmm_sparse_cuda``
 # are not implemented for Half/BFloat16), so those cases compare against the
 # same mathematical reference in float64 instead of native autograd.
-DTYPES = utils.ALL_FLOAT_DTYPES
+# The enflame backend demotes Double to Float and rejects float64 arithmetic,
+# so only the float64 combinations are dropped there.
+DTYPES = (
+    utils.FLOAT_DTYPES if flag_gems.vendor_name == "enflame" else utils.ALL_FLOAT_DTYPES
+)
 
 # Native ATen builds the sparse gradient for CSR and COO only: CSC raises
 # ``sparse_addmm_sparse_backward: unsupported combination of layouts``.  The
@@ -265,14 +269,12 @@ def test_sparse_addmm_backward_needs_input_grad(dtype):
     bias = torch.randn((M, N), dtype=dtype, device=device)
     grad_output = torch.randn((M, N), dtype=dtype, device=device)
 
-    from flag_gems.ops._sparse_addmm_backward import sparse_addmm_backward
-
-    grad_self, grad_mat1, grad_mat2 = sparse_addmm_backward(
+    grad_self, grad_mat1, grad_mat2 = flag_gems.sparse_addmm_backward(
         grad_output, bias, mat1, mat2, beta=1.0, alpha=1.0
     )
     assert grad_self is not None and grad_mat1 is not None and grad_mat2 is not None
 
-    grad_self, grad_mat1, grad_mat2 = sparse_addmm_backward(
+    grad_self, grad_mat1, grad_mat2 = flag_gems.sparse_addmm_backward(
         grad_output,
         bias,
         mat1,

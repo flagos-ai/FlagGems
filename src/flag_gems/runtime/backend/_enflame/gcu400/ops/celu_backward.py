@@ -189,5 +189,5 @@ def _make_celu_gradient(shape, dtype, device, n, alpha, use_result):
 
 def celu_backward(grad_output, self, alpha=1.0):
     """Gradient of celu w.r.t. its input: grad_output * (x > 0 ? 1 : exp(x / alpha))."""
-    logger.debug("GEMS_ENFLAME CELU_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 CELU_BACKWARD")
     return unary_backward(self, grad_output, "celu", alpha)

@@ -274,7 +274,7 @@ def _cudagraph_index_select(inp, dim, index):
 
 @log_args
 def index_select(inp, dim, index):
-    logger.debug("GEMS_TSINGMICRO INDEX_SELECT")
+    logger.debug("GEMS_TSINGMICRO_TX81 INDEX_SELECT")
     if _FORCE_CUDAGRAPH:
         return _cudagraph_index_select(inp, dim, index)
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"

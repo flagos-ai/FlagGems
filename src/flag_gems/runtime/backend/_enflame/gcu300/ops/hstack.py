@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 def hstack(
     tensors: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]],
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME HSTACK")
+    logger.debug("GEMS_ENFLAME_GCU300 HSTACK")
 
     n = len(tensors)
     if n == 0:

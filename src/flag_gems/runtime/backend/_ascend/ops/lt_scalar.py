@@ -23,16 +23,14 @@ TritonToLinalgIncubated), so the boundary tile uses masked, clamped
 tl.load/tl.store -- Ascend masked loads still fault on out-of-range addresses.
 """
 
+import logging
+
 import torch
-
-try:  # this environment requires torch_npu to be imported before triton
-    import torch_npu  # noqa: F401
-except Exception:  # pragma: no cover
-    pass
-
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -125,6 +123,7 @@ def _tile_for(n):
 
 
 def lt_scalar(A, B):
+    logger.debug("GEMS_ASCEND LT_SCALAR")
     out = torch.empty(A.shape, dtype=torch.bool, device=A.device)
     n = A.numel()
     if n == 0:

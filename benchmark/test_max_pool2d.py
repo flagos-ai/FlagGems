@@ -166,6 +166,7 @@ def build_max_pool2d_backward_inputs(plan, dtype, device):
     return grad_output, inp, indices, params
 
 
+@pytest.mark.max_pool2d
 @pytest.mark.max_pool2d_with_indices
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"

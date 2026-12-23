@@ -14,9 +14,13 @@
 
 """Self-contained Triton implementation of aten::_foreach_log."""
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_DIMS = 8
 _FLAT_BLOCK = 2048
@@ -479,6 +483,7 @@ def _launch_strided(kernel, dims_src, xp, op, n, grid):
 
 
 def foreach_log(self, *args, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_LOG")
     if isinstance(self, torch.Tensor) or args or kwargs:
         raise TypeError("_foreach_log() expects a single sequence of tensors")
     tensors = list(self)

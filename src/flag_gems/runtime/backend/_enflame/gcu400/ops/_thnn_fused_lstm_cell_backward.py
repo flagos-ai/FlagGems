@@ -490,7 +490,7 @@ def _fused_tile_plan(grad_hy, grad_cy, cx, cy, workspace, has_bias):
 
 def _thnn_fused_lstm_cell_backward(grad_hy, grad_cy, cx, cy, workspace, has_bias):
     """Compute ATen's five-output fused LSTM-cell backward wrapper."""
-    logger.debug("GEMS_ENFLAME _THNN_FUSED_LSTM_CELL_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 _THNN_FUSED_LSTM_CELL_BACKWARD")
 
     if torch.is_grad_enabled():
         raise RuntimeError(

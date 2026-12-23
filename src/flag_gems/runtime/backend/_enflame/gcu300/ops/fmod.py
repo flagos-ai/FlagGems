@@ -69,20 +69,20 @@ def fmod_func_tensor_scalar(x, y):
 
 
 def fmod_tensor(A, B):
-    logger.debug("GEMS_ENFLAME FMOD_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU300 FMOD_TENSOR")
     return fmod_func(A, B)
 
 
 def fmod_scalar(A, B):
-    logger.debug("GEMS_ENFLAME FMOD_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU300 FMOD_SCALAR")
     return fmod_func_tensor_scalar(A, B)
 
 
 def fmod_tensor_(A, B):
-    logger.debug("GEMS_ENFLAME FMOD_TENSOR_")
+    logger.debug("GEMS_ENFLAME_GCU300 FMOD_TENSOR_")
     return fmod_func(A, B, out0=A)
 
 
 def fmod_scalar_(A, B):
-    logger.debug("GEMS_ENFLAME FMOD_SCALAR_")
+    logger.debug("GEMS_ENFLAME_GCU300 FMOD_SCALAR_")
     return fmod_func_tensor_scalar(A, B, out0=A)

@@ -21,6 +21,7 @@ import triton.language as tl
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
 def _addmv_kernel(
     self_ptr,
     mat_ptr,
@@ -162,6 +163,7 @@ def _pick_config(M, N, dtype):
 
 
 def addmv_(self, mat, vec, *, beta=1, alpha=1):
+    logger.debug("GEMS_METAX ADDMV_")
     if isinstance(beta, torch.Tensor):
         beta = beta.item()
     if isinstance(alpha, torch.Tensor):

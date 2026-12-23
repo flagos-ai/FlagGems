@@ -30,9 +30,13 @@ Two device paths:
     (arbitrary strides, ceil_mode divisors, fp64, count_include_pad=False).
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _DENSE_CONFIGS = [
     triton.Config({"BLOCK": 256}, num_warps=4, num_stages=2, num_ctas=1, maxnreg=None),
@@ -193,6 +197,7 @@ def avg_pool1d(
     ceil_mode=False,
     count_include_pad=True,
 ):
+    logger.debug("GEMS_ILUVATAR AVG_POOL1D")
     k = _first_int(kernel_size, 1)
     s = _first_int(stride, k)
     p = _first_int(padding, 0)

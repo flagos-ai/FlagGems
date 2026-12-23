@@ -252,7 +252,7 @@ def _validate(input, thread_masks):
 
 def _sparse_semi_structured_apply(input, thread_masks):
 
-    logger.debug("GEMS_ENFLAME SPARSE_SEMI_STRUCTURED_APPLY")
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_SEMI_STRUCTURED_APPLY")
     _validate(input, thread_masks)
     M, K = input.size()
 
