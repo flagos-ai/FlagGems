@@ -21,6 +21,10 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+# PR CI selects ops/to.py by its stem; per-op runs use the individual
+# to_copy and to_copy_backward markers below.
+pytestmark = pytest.mark.to
+
 _NVIDIA_ONLY = pytest.mark.skipif(
     flag_gems.vendor_name != "nvidia" or flag_gems.device != "cuda",
     reason="to_copy_backward is an NVIDIA general-operator implementation",
