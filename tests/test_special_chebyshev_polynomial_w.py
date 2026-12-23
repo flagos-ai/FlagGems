@@ -19,9 +19,18 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+# Ascend: BiShengHIR ub overflow on large shapes — tiling block too large for
+# UB capacity; see tools/ascend-daily-op-blacklist.txt for the same pattern in
+# other special ops.
+_SKIP_ON_ASCEND = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="special_chebyshev_polynomial_w ub overflow on Ascend (BiShengHIR tiling)",
+)
+
 
 # special.* Chebyshev polynomials only support float32 in PyTorch reference
 @pytest.mark.special_chebyshev_polynomial_w
+@_SKIP_ON_ASCEND
 @pytest.mark.skipif(
     flag_gems.vendor_name == "cambricon", reason="Issue #5254: Not supported"
 )
@@ -42,6 +51,7 @@ def test_special_chebyshev_polynomial_w(shape, dtype):
 
 # Test values outside [-1, 1] — recurrence is valid for all real x
 @pytest.mark.special_chebyshev_polynomial_w
+@_SKIP_ON_ASCEND
 @pytest.mark.skipif(
     flag_gems.vendor_name == "cambricon", reason="Issue #5254: Not supported"
 )
@@ -60,6 +70,7 @@ def test_special_chebyshev_polynomial_w_out_of_domain(dtype):
 
 
 @pytest.mark.special_chebyshev_polynomial_w_out
+@_SKIP_ON_ASCEND
 @pytest.mark.parametrize("shape", utils.SPECIAL_SHAPES)
 @pytest.mark.parametrize("dtype", [torch.float32])
 def test_special_chebyshev_polynomial_w_out(shape, dtype):

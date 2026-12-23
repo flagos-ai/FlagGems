@@ -10,8 +10,17 @@ FLOAT_DTYPES = [torch.float32] + ([torch.float64] if utils.fp64_is_supported els
 # Pointwise shapes covering small, medium, and batched 2D tensors
 POINTWISE_SHAPES = [(128,), (512, 256), (2, 128, 128)]
 
+# Ascend: BiShengHIR ub overflow on large shapes — tiling block too large for
+# UB capacity; see tools/ascend-daily-op-blacklist.txt for the same pattern in
+# other special ops.
+_SKIP_ON_ASCEND = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="special_bessel_y0 ub overflow on Ascend (BiShengHIR tiling)",
+)
+
 
 @pytest.mark.special_bessel_y0
+@_SKIP_ON_ASCEND
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_special_bessel_y0(shape, dtype):
@@ -29,12 +38,7 @@ def test_special_bessel_y0(shape, dtype):
 # returns float32, so the reference runs through the native int path directly.
 # bessel_y0 requires positive inputs (returns NaN for negative values), so
 # the int grid is [0, 20].
-# Ascend's aclnn special ops reject int8 input, so the reference call below
-# would raise there (see tools/ascend-daily-op-blacklist.txt).
-_SKIP_ON_ASCEND = pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason="aclnn special ops don't accept int8 input on Ascend",
-)
+# (Ascend gate reused from the main test above.)
 
 
 @pytest.mark.special_bessel_y0

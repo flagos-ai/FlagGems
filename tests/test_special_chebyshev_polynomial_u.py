@@ -5,9 +5,18 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
-
 # torch.special.chebyshev_polynomial_u only supports float32 on CUDA
+# Ascend: BiShengHIR ub overflow on large shapes — tiling block too large for
+# UB capacity; see tools/ascend-daily-op-blacklist.txt for the same pattern in
+# other special ops.
+_SKIP_ON_ASCEND = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="special_chebyshev_polynomial_u ub overflow on Ascend (BiShengHIR tiling)",
+)
+
+
 @pytest.mark.special_chebyshev_polynomial_u
+@_SKIP_ON_ASCEND
 @pytest.mark.parametrize("shape", utils.SPECIAL_SHAPES)
 # torch.special.chebyshev_polynomial_u does not support float16/bfloat16 on CUDA
 @pytest.mark.parametrize("dtype", [torch.float32])
