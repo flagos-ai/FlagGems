@@ -104,7 +104,10 @@ def _pad_offsets_kernel(off_ptr, fo_ptr, NC, SO):
 #      vs 0.61x before).
 #      Note the native view kernel itself asserts that the buffer is exactly packed, so
 #      the fast path only runs after checking `sum(sizes) == self.numel()`; any other
-#      input keeps the fallbacks above.
+#      input keeps the fallbacks above.  Grad-requiring inputs and dtypes the raw
+#      Triton copy cannot handle (complex, quantized) also keep the fallbacks: the
+#      shared `_nested_view_from_buffer` helper calls the native view kernel with an
+#      explicit CUDA-only key set, which would drop the autograd edge.
 def _nested_view_from_buffer_copy(
     self: torch.Tensor,
     nested_size: torch.Tensor,
@@ -122,10 +125,22 @@ def _nested_view_from_buffer_copy(
     if (
         num_components >= 1
         and self.dim() == 1
+        and self.layout == torch.strided
         and self.is_contiguous()
         and self.storage_offset() == 0
+        # `_copy_flat_kernel` cannot take complex pointers (the vendor copy rejects
+        # them too) and quantized payloads have no Triton path; lazy conj/neg views
+        # would be copied from raw storage. Route all of these to the fallback.
+        and not self.is_complex()
+        and not self.is_quantized
+        and not self.is_conj()
+        and not self.is_neg()
         and self.numel() > 0
         and self.numel() < 2**31
+        # The shared `_nested_view_from_buffer` helper invokes the native kernel with
+        # a CUDA-only key set, bypassing autograd; grad-requiring inputs must stay on
+        # the differentiable per-component fallback.
+        and not (torch.is_grad_enabled() and self.requires_grad)
         and nested_size.dim() == 2
         and nested_size.shape[1] == 1
         and nested_size.dtype == torch.int64
@@ -141,22 +156,18 @@ def _nested_view_from_buffer_copy(
         and sum(row[0] for row in nested_size.tolist()) == self.numel()
     ):
         n = self.numel()
-        if torch.is_grad_enabled() and self.requires_grad:
-            # Keep the autograd edge that the native copy (`self.clone()`) creates.
-            values = self.clone()
-        else:
-            values = torch.empty_like(self)
-            block = _pick_flat_block(n)
-            _copy_flat_kernel[(triton.cdiv(n, block),)](
-                self,
-                values,
-                n,
-                BLOCK_SIZE=block,
-                NEED_MASK=(n % block != 0),
-                num_warps=32,
-                unroll_num=8,
-                buffer_size_limit=1024,
-            )
+        values = torch.empty_like(self)
+        block = _pick_flat_block(n)
+        _copy_flat_kernel[(triton.cdiv(n, block),)](
+            self,
+            values,
+            n,
+            BLOCK_SIZE=block,
+            NEED_MASK=(n % block != 0),
+            num_warps=32,
+            unroll_num=8,
+            buffer_size_limit=1024,
+        )
         # The native strided nested tensor expects one offset per component.
         if offsets.numel() != num_components:
             offsets = offsets[:num_components]
