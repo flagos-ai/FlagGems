@@ -75,6 +75,11 @@ class SubComplexBackwardBenchmark(base.BinaryPointwiseBenchmark):
     reason="Complex32 is not supported on Ascend and TX81",
 )
 def test_sub_backward_complex():
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame native aten complex sub backward aborts the process; "
+            "device baseline cannot be timed"
+        )
     bench = SubComplexBackwardBenchmark(
         op_name="sub_backward",
         torch_op=torch.sub,
