@@ -18,7 +18,9 @@ import torch
 
 from flag_gems.ops.copy import copy_ as _generic_copy_
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(
+    f"flag_gems.runtime.backend._mthreads.ops.{__name__.split('.')[-1]}"
+)
 
 _FALLBACK_KEYSET = torch._C.DispatchKeySet(
     torch._C.DispatchKey.CompositeExplicitAutograd
