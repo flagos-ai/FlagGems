@@ -67,7 +67,7 @@ def test_special_gammaln_small_int(shape, dtype):
     )
     ref_inp = utils.to_reference(inp)
 
-    ref_out = torch.special.gammaln(ref_inp)
+    ref_out = torch.special.gammaln(ref_inp.float()).to(torch.float32)
     res_out = flag_gems.special_gammaln(inp)
 
     assert res_out.dtype == torch.float32
@@ -86,7 +86,7 @@ def test_special_gammaln_out_small_int(shape, dtype):
     ref_inp = utils.to_reference(inp)
 
     out_ref = torch.empty(shape, dtype=torch.float32, device=ref_inp.device)
-    torch.special.gammaln(ref_inp, out=out_ref)
+    torch.special.gammaln(ref_inp.float(), out=out_ref)
     out_act = torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
     flag_gems.special_gammaln_out(inp, out=out_act)
 

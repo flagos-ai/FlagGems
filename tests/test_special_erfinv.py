@@ -98,7 +98,7 @@ def test_special_erfinv_small_int(shape, dtype):
     inp = _tile_values(shape, torch.tensor([-1, 0, 1]), dtype)
     ref_inp = utils.to_reference(inp)
 
-    ref_out = torch.ops.aten.special_erfinv(ref_inp)
+    ref_out = torch.ops.aten.special_erfinv(ref_inp.float()).to(torch.float32)
     act_out = flag_gems.special_erfinv(inp)
 
     assert act_out.dtype == torch.float32
@@ -115,7 +115,7 @@ def test_special_erfinv_out_small_int(shape, dtype):
     ref_inp = utils.to_reference(inp)
 
     out_ref = torch.empty(shape, dtype=torch.float32, device=ref_inp.device)
-    ref_out = torch.ops.aten.special_erfinv.out(ref_inp, out=out_ref)
+    ref_out = torch.ops.aten.special_erfinv.out(ref_inp.float(), out=out_ref)
     out_act = torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
     act_out = flag_gems.special_erfinv_out(inp, out_act)
 

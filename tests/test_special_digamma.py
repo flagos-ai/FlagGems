@@ -83,7 +83,7 @@ def test_special_digamma_small_int(shape, dtype):
     )
     ref_inp = utils.to_reference(inp)
 
-    ref_out = torch.special.digamma(ref_inp)
+    ref_out = torch.special.digamma(ref_inp.float()).to(torch.float32)
     res_out = flag_gems.special_digamma(inp)
 
     assert res_out.dtype == torch.float32

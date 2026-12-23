@@ -47,7 +47,7 @@ def test_special_erf_small_int(shape, dtype):
     )
     ref_inp = utils.to_reference(inp)
 
-    ref_out = torch.ops.aten.special_erf(ref_inp)
+    ref_out = torch.ops.aten.special_erf(ref_inp.float()).to(torch.float32)
     res_out = flag_gems.special_erf(inp)
 
     assert res_out.dtype == torch.float32

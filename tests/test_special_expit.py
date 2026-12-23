@@ -44,7 +44,7 @@ def test_special_expit_small_int(shape, dtype):
     )
     ref_inp = utils.to_reference(inp)
 
-    ref_out = torch.special.expit(ref_inp)
+    ref_out = torch.special.expit(ref_inp.float()).to(torch.float32)
     res_out = flag_gems.special_expit(inp)
 
     assert res_out.dtype == torch.float32
