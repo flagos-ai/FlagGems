@@ -79,6 +79,34 @@ def _tensor_tensor_cpu(tensor):
     )
 
 
+def _float_power_reference(kind, *args):
+    """Exact float64 std::pow reference for the non-out float_power tests.
+
+    The vendor aten float_power returns float32 (and its CPU copy evaluates an
+    fp32 powf), so on Iluvatar it is not a float64 oracle. Compute the
+    reference from the exact host doubles with CPU torch.pow (std::pow
+    semantics, the same oracle the out tests already use there); the float64
+    tolerance in _assert_result stays unchanged.
+    """
+    if flag_gems.vendor_name == "iluvatar":
+        promoted = tuple(
+            _out_raw_cpu(arg).double() if isinstance(arg, torch.Tensor) else arg
+            for arg in args
+        )
+        return torch.pow(*promoted)
+    native = {
+        "tensor_tensor": torch.ops.aten.float_power.Tensor_Tensor,
+        "tensor_scalar": torch.ops.aten.float_power.Tensor_Scalar,
+        "scalar_tensor": torch.ops.aten.float_power.Scalar,
+    }[kind]
+    return native(
+        *(
+            _tensor_tensor_cpu(arg) if isinstance(arg, torch.Tensor) else arg
+            for arg in args
+        )
+    )
+
+
 @pytest.mark.float_power
 @pytest.mark.float_power_tensor_tensor
 @pytest.mark.parametrize("shapes", TENSOR_TENSOR_SHAPES)
@@ -86,9 +114,7 @@ def _tensor_tensor_cpu(tensor):
 def test_float_power_tensor_tensor(shapes, dtype, caplog):
     base = _make_input(shapes[0], dtype, positive=True)
     exponent = _make_input(shapes[1], dtype)
-    ref = torch.ops.aten.float_power.Tensor_Tensor(
-        _tensor_tensor_cpu(base), _tensor_tensor_cpu(exponent)
-    )
+    ref = _float_power_reference("tensor_tensor", base, exponent)
 
     op = flag_gems.float_power_tensor_tensor
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
@@ -114,9 +140,7 @@ def test_float_power_tensor_tensor_noncontiguous_and_special_values():
         dtype=torch.float32,
         device=flag_gems.device,
     ).T
-    ref = torch.ops.aten.float_power.Tensor_Tensor(
-        _tensor_tensor_cpu(base), _tensor_tensor_cpu(exponent)
-    )
+    ref = _float_power_reference("tensor_tensor", base, exponent)
 
     result = flag_gems.float_power_tensor_tensor(base, exponent)
     if flag_gems.vendor_name == "ascend":
@@ -157,8 +181,7 @@ def test_float_power_tensor_scalar(shape, dtype, exponent, caplog):
     base = _make_input(shape, dtype, positive=True)
     implementation = flag_gems.float_power_tensor_scalar
     ascend = flag_gems.vendor_name == "ascend"
-    source = base.cpu() if ascend else utils.to_reference(base)
-    ref = torch.ops.aten.float_power.Tensor_Scalar(source, exponent)
+    ref = _float_power_reference("tensor_scalar", base, exponent)
 
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(implementation)):
         result = implementation(base, exponent)
@@ -346,8 +369,7 @@ def test_float_power_scalar_tensor(shape, dtype, base, caplog):
     exponent = _make_input(shape, dtype)
     implementation = flag_gems.float_power_scalar_tensor
     ascend = flag_gems.vendor_name == "ascend"
-    ref_input = exponent.cpu() if ascend else utils.to_reference(exponent)
-    ref = torch.ops.aten.float_power.Scalar(base, ref_input)
+    ref = _float_power_reference("scalar_tensor", base, exponent)
 
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(implementation)):
         result = implementation(base, exponent)

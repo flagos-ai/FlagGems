@@ -581,9 +581,8 @@ def _general_tile(
     out,
     start,
     count,
-    shape,
-    base_strides,
-    exponent_strides,
+    a_offset,
+    b_offset,
     BASE_WIDE: tl.constexpr,
     EXPONENT_WIDE: tl.constexpr,
     BASE_NEG: tl.constexpr,
@@ -593,24 +592,7 @@ def _general_tile(
     ROOT: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    index = start + tl.arange(0, BLOCK)
-    valid = index < count
-    a_offset = index
-    b_offset = index
-    if len(shape):
-        remaining = index
-        a_offset = tl.full(index.shape, 0, index.dtype)
-        b_offset = tl.full(index.shape, 0, index.dtype)
-        for dim in tl.static_range(len(shape) - 1, -1, -1):
-            if dim == 0:
-                coordinate = remaining
-            else:
-                size = _layout_value(shape[dim])
-                coordinate = remaining % size
-                remaining //= size
-            a_offset += coordinate * _layout_value(base_strides[dim])
-            b_offset += coordinate * _layout_value(exponent_strides[dim])
-
+    valid = start + tl.arange(0, BLOCK) < count
     m, mt, e, a_neg, a_zero, a_inf, a_nan = _load_base(
         base, a_offset, valid, BASE_WIDE, BASE_NEG
     )
@@ -720,15 +702,16 @@ def _float_power_tensor_tensor_kernel(
                 # Bound UB use on the full-range path.
                 SUB: tl.constexpr = BLOCK if BLOCK <= 512 else 512
                 for part in range(tl.cdiv(tl.minimum(count - start, BLOCK), SUB)):
+                    sub_start = start + part * SUB
+                    index = sub_start + tl.arange(0, SUB)
                     _general_tile(
                         base,
                         exponent,
                         out,
-                        start + part * SUB,
+                        sub_start,
                         count,
-                        shape,
-                        base_strides,
-                        exponent_strides,
+                        index,
+                        index,
                         BASE_WIDE,
                         EXPONENT_WIDE,
                         BASE_NEG,
@@ -739,15 +722,32 @@ def _float_power_tensor_tensor_kernel(
                         SUB,
                     )
         else:
+            # Decode layout tuples in the entry kernel. Some Triton frontends
+            # capture tuple members from the caller across JIT function regions.
+            index = start + tl.arange(0, BLOCK)
+            a_offset = index
+            b_offset = index
+            if len(shape):
+                remaining = index
+                a_offset = tl.full(index.shape, 0, index.dtype)
+                b_offset = tl.full(index.shape, 0, index.dtype)
+                for dim in tl.static_range(len(shape) - 1, -1, -1):
+                    if dim == 0:
+                        coordinate = remaining
+                    else:
+                        size = _layout_value(shape[dim])
+                        coordinate = remaining % size
+                        remaining //= size
+                    a_offset += coordinate * _layout_value(base_strides[dim])
+                    b_offset += coordinate * _layout_value(exponent_strides[dim])
             _general_tile(
                 base,
                 exponent,
                 out,
                 start,
                 count,
-                shape,
-                base_strides,
-                exponent_strides,
+                a_offset,
+                b_offset,
                 BASE_WIDE,
                 EXPONENT_WIDE,
                 BASE_NEG,

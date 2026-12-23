@@ -49,11 +49,24 @@ else:
 
 
 def _reference(tensor):
+    # On kunlunxin the on-device native GRU differs from an fp32 CPU reference
+    # by up to ~1.5e-4 for the shapes tested here, exceeding the 1e-4
+    # tolerance even when the candidate matches CPU to ~1e-6.  Use the same
+    # CPU reference as --ref cpu there, in both reference modes.
     return (
         tensor.cpu()
-        if flag_gems.vendor_name == "ascend"
+        if flag_gems.vendor_name in ("ascend", "kunlunxin")
         else utils.to_reference(tensor)
     )
+
+
+def _reference_on_compare_device(ref):
+    # When the reference ran on CPU (kunlunxin without --ref cpu), move it back
+    # to the candidate's device so the shared comparison still checks device,
+    # dtype and shape contracts.
+    if VENDOR == "kunlunxin" and not utils.TO_CPU:
+        return ref.to(flag_gems.device)
+    return ref
 
 
 _GRU_INPUT_SHAPES = [
@@ -129,6 +142,8 @@ def test_gru(
         bidirectional,
         batch_first,
     )
+    ref_out = _reference_on_compare_device(ref_out)
+    ref_hn = _reference_on_compare_device(ref_hn)
 
     res_out, res_hn = flag_gems.gru(
         input,
@@ -231,6 +246,8 @@ def test_gru_data(
         False,
         bidirectional,
     )
+    ref_out = _reference_on_compare_device(ref_out)
+    ref_hn = _reference_on_compare_device(ref_hn)
     res_out, res_hn = flag_gems.gru_data(
         data,
         batch_sizes,
