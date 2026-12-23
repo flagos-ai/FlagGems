@@ -165,6 +165,47 @@ def _int_floordiv(x, y):
 
 
 @triton.jit
+def _ascend_floor_divide_f16_value(x, y):
+    a = x.to(tl.float32)
+    b = y.to(tl.float32)
+    sign = (a.to(tl.int32, bitcast=True) ^ b.to(tl.int32, bitcast=True)) & (-2147483648)
+    negative = sign != 0
+    signed_zero = sign.to(tl.float32, bitcast=True)
+
+    ax = tl.abs(a)
+    ay = tl.abs(b)
+    div = div_rn(ax, ay)
+    # Larger quotients already round to infinity in the FP16 output.
+    q = tl.floor(tl.where(div < 65536.0, div, 0.0))
+    # Split the integral quotient so both products fit exactly in FP32.
+    # Do not rely on FMA fusion in the Ascend vector lowering.
+    hi = tl.floor(q * (1.0 / 256.0)) * 256.0
+    lo = q - hi
+    residual = (ax - hi * ay) - lo * ay
+    too_high = residual < 0.0
+    too_low = residual >= ay
+    residual = tl.where(
+        too_high, residual + ay, tl.where(too_low, residual - ay, residual)
+    )
+    q = q + too_low.to(tl.float32) - too_high.to(tl.float32)
+    result = tl.where(negative, -(q + (residual != 0).to(tl.float32)), q)
+    inf = float("inf")
+    result = tl.where(div >= 65536.0, tl.where(negative, -inf, inf), result)
+    result = tl.where(result == 0.0, signed_zero, result)
+    result = tl.where(
+        ay == inf, tl.where(negative & (ax != 0.0), -1.0, signed_zero), result
+    )
+    result = tl.where((a != a) | (b != b) | (ax == inf), float("nan"), result)
+    return tl.where(ay == 0.0, tl.where(negative, -div, div), result)
+
+
+@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+@triton.jit
+def _ascend_floor_divide_f16_scalar_tensors(x, y):
+    return _ascend_floor_divide_f16_value(x, y)
+
+
+@triton.jit
 def _float_floordiv(x, y):
     # Use opmath for low precision and retain FP64 throughout fmod/div_rn.
     orig_dtype = x.dtype
@@ -292,6 +333,17 @@ def _real_divide(A, B, mode, out=None, *, resize=False):
     if result == torch.bool:
         raise NotImplementedError("rounded division is not implemented for Bool")
     output = pointwise_output((A, B), result, out, resize=resize)
+    # This compiler rejects libdevice fmod in the Ascend rank-zero FP16 route.
+    if (
+        runtime_device.vendor_name == "ascend"
+        and mode == 2
+        and output.dtype == torch.float16
+        and isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and A.dtype == B.dtype == torch.float16
+        and A.ndim == B.ndim == 0
+    ):
+        return _ascend_floor_divide_f16_scalar_tensors(A, B, out0=output)
     x, x_bits = scalar_payload(A, compute)
     y, y_bits = scalar_payload(B, compute)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
