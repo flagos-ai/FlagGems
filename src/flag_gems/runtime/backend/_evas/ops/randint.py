@@ -67,7 +67,7 @@ def randint_kernel(
     HIGH_FITS_UINT32: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     i = pid * BLOCK + tl.arange(0, BLOCK)
     c0 = tl.add(offset_low.to(tl.uint32), i.to(tl.uint32), sanitize_overflow=False)
     c1 = offset_high.to(tl.uint32)
