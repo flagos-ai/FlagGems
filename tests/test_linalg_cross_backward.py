@@ -188,6 +188,11 @@ if not utils.complex_is_supported:
     [((2, 3, 4), (1, 3, 4), 1), ((2, 4, 3), (2, 4, 3), -1)],
 )
 def test_linalg_cross_backward_complex(input_shape, other_shape, dim, dtype):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "aten::linalg_cross device reference aborts on complex input "
+            "(topsatenLinalgCross: data type not support)"
+        )
     input, other, grad = _tensors(input_shape, other_shape, dtype)
     ref_input = utils.to_reference(input.clone())
     ref_other = utils.to_reference(other.clone())

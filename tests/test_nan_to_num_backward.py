@@ -437,6 +437,11 @@ def test_nan_to_num_fp64_preserves_large_finite_and_tiny_gradients(strided):
     ],
 )
 def test_nan_to_num_complex_autograd_matches_native_rejection(dtype):
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU native aten nan_to_num on complex64 requires_grad aborts "
+            "(gcu_utils.cpp:74 Check failed) instead of raising RuntimeError"
+        )
     x = torch.ones((3,), dtype=dtype, device=flag_gems.device, requires_grad=True)
     for fn in (torch.nan_to_num, flag_gems.nan_to_num):
         with pytest.raises(
@@ -448,6 +453,11 @@ def test_nan_to_num_complex_autograd_matches_native_rejection(dtype):
 @pytest.mark.nan_to_num_backward
 @pytest.mark.parametrize("shape", [(1,), (2, 2)])
 def test_negative_bit_incoming_gradient(shape):
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU native complex arithmetic aborts on complex64 tensor - 1j "
+            "(can't handle ComplexDouble) in the reference path"
+        )
     x = torch.ones(shape, device=flag_gems.device).requires_grad_()
     ref = x.detach().clone().requires_grad_()
 

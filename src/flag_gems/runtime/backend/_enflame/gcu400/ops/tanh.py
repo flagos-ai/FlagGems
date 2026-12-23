@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -128,7 +129,7 @@ def _choose_block(N_total, itemsize):
     return 32768 if N_total <= (1 << 25) else 65536
 
 
-def tanh(self):
+def _tanh_forward(self):
     logger.debug("GEMS_ENFLAME_GCU400 TANH")
     inp = self.contiguous()
     N_total = inp.numel()
@@ -150,6 +151,30 @@ def tanh(self):
         )
 
     return out
+
+
+class _Tanh(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A):
+        out = _tanh_forward(A)
+        ctx.save_for_backward(out)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output):
+        (out,) = ctx.saved_tensors
+        grad_A = None
+        if ctx.needs_input_grad[0]:
+            grad_A = tanh_backward(grad_output, out)
+        return (grad_A,)
+
+
+def tanh(self):
+    logger.debug("GEMS_ENFLAME_GCU400 TANH")
+    if torch.is_grad_enabled() and self.requires_grad:
+        return _Tanh.apply(self)
+    return _tanh_forward(self)
 
 
 def tanh_backward(grad_output, output):
