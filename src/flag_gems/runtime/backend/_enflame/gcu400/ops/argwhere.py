@@ -47,7 +47,7 @@ _TOPSATEN_MAX_RANDOM_RANK = 8
 
 def _install_high_rank_randn_shim():
     current = torch.randn
-    if getattr(current, "_flaggems_gcu_high_rank_safe", False):
+    if getattr(torch, "_flaggems_gcu_shim_high_rank_randn", False):
         return
 
     def _high_rank_safe_randn(*args, **kwargs):
@@ -89,6 +89,7 @@ def _install_high_rank_randn_shim():
 
     _high_rank_safe_randn._flaggems_gcu_high_rank_safe = True
     torch.randn = _high_rank_safe_randn
+    torch._flaggems_gcu_shim_high_rank_randn = True
 
 
 _install_high_rank_randn_shim()

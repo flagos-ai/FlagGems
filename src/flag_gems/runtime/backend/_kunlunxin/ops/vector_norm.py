@@ -366,11 +366,11 @@ def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexp
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         col_mask = cols < N
-        mask = row_mask & col_mask
+        mask = row_mask and col_mask
 
         a = tl.load(X + cols, mask, other=0.0).to(tl.float32)
-        # Masked lanes load 0.0; for negative orders pow(0, ord) is +inf and
-        # would swamp the reduction (the result then came out as 0).
+        # Masked columns load as 0.0; for a negative order pow(0, ord) is +inf
+        # and would poison the row sum, so exclude them explicitly.
         _sum += tl.where(mask, pow(tl.abs(a), ord), 0.0)
     sum = tl.sum(_sum, axis=1)
     out = pow(sum, 1 / ord)[:, None]
@@ -996,6 +996,12 @@ _TLE_NORM_DTYPE = {
     torch.float32: tl.float32,
 }
 
+# The single-row `tle.gpu` descriptor copy in `_tle_norm_row_kernel` raises a
+# device kernel exception on this XPU (status 719/299/721, "A kernel exception
+# has occurred") for flat `vector_norm(x, 2)` -- reproduced on (1, 2) fp16,
+# (1024,) and (65536,).  Keep the exact mask-free `_l2_flat` path instead.
+_TLE_FLAT_OK = False
+
 # Flat all-dims L2 sizes handled by the single-launch [1, n] TLE path (one
 # program, YBLOCK <= 32768 lanes): below this the whole tensor streams through
 # one program faster than the two-launch row-reduce + scalarise path (whose
@@ -1193,7 +1199,7 @@ def _tle_flat(x, out, dtype):
     Column tails are exact via the kernel's zero-fill epilogue (clamped
     descriptor copy), so no divisibility of n is required.
     """
-    if not _TLE_GPU_OK or dtype not in _TLE_NORM_DTYPE:
+    if not _TLE_GPU_OK or not _TLE_FLAT_OK or dtype not in _TLE_NORM_DTYPE:
         return False
     # dtype promotion (e.g. vector_norm(x_fp16, 2, dtype=torch.float32)) would
     # build the input descriptor from x.dtype while the LM buffer is allocated
