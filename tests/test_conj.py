@@ -59,3 +59,29 @@ def test__conj(shape, dtype):
         assert res_out.shape == inp.shape and res_out.stride() == inp.stride()
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.underscore_conj
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "hygon",
+    reason="Hygon _conj reproduces the eager zero-copy conjugate view",
+)
+@pytest.mark.parametrize("shape", [(257,), (4, 8)])
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+def test__conj_returns_zero_copy_conjugate_view(shape, dtype):
+    real = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    imag = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    inp = torch.complex(real, imag).to(dtype)
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch._conj(ref_inp)
+
+    res_out = flag_gems._conj(inp)
+    assert res_out.is_conj()
+    assert res_out.data_ptr() == inp.data_ptr()
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+    # conj(conj(x)) = x toggles the bit back without copying.
+    res_back = flag_gems._conj(res_out)
+    assert not res_back.is_conj()
+    assert res_back.data_ptr() == inp.data_ptr()
+    utils.gems_assert_close(res_back, ref_inp, dtype)
