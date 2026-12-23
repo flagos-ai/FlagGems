@@ -66,3 +66,28 @@ def test_greater_fp64_precision(dtype):
     flag_gems.greater_(inp1, inp2)
 
     utils.gems_assert_equal(inp1, ref_inp1)
+
+
+@pytest.mark.greater_
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_greater_cudagraph():
+    # Warmup on default stream to populate _LAUNCH_STATE.
+    w1 = torch.full((4096,), 5.0, dtype=torch.float32, device=flag_gems.device)
+    w2 = torch.full((4096,), 2.0, dtype=torch.float32, device=flag_gems.device)
+    flag_gems.greater_(w1, w2)
+    torch.cuda.synchronize()
+
+    inp1 = torch.full((4096,), 5.0, dtype=torch.float32, device=flag_gems.device)
+    inp2 = torch.full((4096,), 2.0, dtype=torch.float32, device=flag_gems.device)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        flag_gems.greater_(inp1, inp2)
+    torch.cuda.synchronize()
+
+    inp1.fill_(3.0)
+    inp2.fill_(1.0)
+    g.replay()
+    torch.cuda.synchronize()
+
+    expected = torch.ones((4096,), dtype=torch.float32, device=flag_gems.device)
+    utils.gems_assert_equal(inp1, expected)

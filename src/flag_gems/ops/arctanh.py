@@ -149,7 +149,8 @@ def _bind_runner(compiled, grid_x, dev):
     if _trt_driver is None:
         return None
     try:
-        stream = _trt_driver.active.get_current_stream(dev)
+        get_stream = _trt_driver.active.get_current_stream
+        get_stream(dev)
         run = compiled.run
         fn = compiled.function
         meta = compiled.packed_metadata
@@ -159,7 +160,7 @@ def _bind_runner(compiled, grid_x, dev):
         return None
 
     def _runner(*args):
-        run(grid_x, 1, 1, stream, fn, meta, None, enter, leave, *args)
+        run(grid_x, 1, 1, get_stream(dev), fn, meta, None, enter, leave, *args)
 
     return _runner
 
