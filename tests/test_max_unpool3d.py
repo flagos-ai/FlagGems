@@ -21,24 +21,45 @@ MAX_UNPOOL3D_SHAPES = [
 def test_max_unpool3d(shape, dtype):
     # Generate input for max_pool3d first, then unpool
     input = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    pool = torch.nn.MaxPool3d(kernel_size=2, stride=2, return_indices=True)
-    output, indices = pool(input)
 
-    if flag_gems.vendor_name == "ascend":
+    if flag_gems.vendor_name == "kunlunxin":
+        # XPU (torch_xmlir) native MaxPool3d(return_indices=True) returns an
+        # all-zero index stub; pool on the CPU to obtain correct indices and
+        # let test and reference share the same pooled result (KernelGen test
+        # vendor-gated pattern).
+        pool = torch.nn.MaxPool3d(kernel_size=2, stride=2, return_indices=True)
+        output, indices = pool(input.cpu())
+        ref_out = torch.nn.functional.max_unpool3d(
+            output, indices, kernel_size=2, stride=2, output_size=shape
+        )
+        if not utils.TO_CPU:
+            ref_out = ref_out.to(flag_gems.device)
+        output = output.to(flag_gems.device)
+        indices = indices.to(flag_gems.device)
+    elif flag_gems.vendor_name == "ascend":
+        pool = torch.nn.MaxPool3d(kernel_size=2, stride=2, return_indices=True)
+        output, indices = pool(input)
         # Keep the exact pooling decisions on ties. CPU unpool requires Long
         # indices, and aclnnMaxUnpool3d does not accept BF16 on 910B.
         if utils.TO_CPU or dtype == torch.bfloat16:
             ref_output, ref_indices = output.cpu().double(), indices.cpu().long()
         else:
             ref_output, ref_indices = output, indices
+        ref_out = torch.nn.functional.max_unpool3d(
+            ref_output, ref_indices, kernel_size=2, stride=2, output_size=shape
+        )
     else:
+        pool = torch.nn.MaxPool3d(kernel_size=2, stride=2, return_indices=True)
+        output, indices = pool(input)
+
         ref_input = utils.to_reference(input)
-        ref_output, ref_indices = pool(ref_input)
+        ref_pool = torch.nn.MaxPool3d(kernel_size=2, stride=2, return_indices=True)
+        ref_output, ref_indices = ref_pool(ref_input)
+        ref_out = torch.nn.functional.max_unpool3d(
+            ref_output, ref_indices, kernel_size=2, stride=2, output_size=shape
+        )
 
     # Use flag_gems.max_unpool3d directly with output_size
-    ref_out = torch.nn.functional.max_unpool3d(
-        ref_output, ref_indices, kernel_size=2, stride=2, output_size=shape
-    )
     res_out = flag_gems.max_unpool3d(
         output,
         indices,
@@ -75,13 +96,27 @@ MAX_UNPOOL3D_BACKWARD_CASES = [
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_max_unpool3d_backward(shape, kernel_size, stride, padding, dtype):
     input = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    pool = torch.nn.MaxPool3d(
-        kernel_size=kernel_size,
-        stride=stride,
-        padding=padding,
-        return_indices=True,
-    )
-    pooled_ref, indices = pool(input)
+    if flag_gems.vendor_name == "kunlunxin":
+        # XPU (torch_xmlir) native MaxPool3d(return_indices=True) returns an
+        # all-zero index stub; pool on the CPU to obtain correct indices
+        # (KernelGen test vendor-gated pattern).
+        pool = torch.nn.MaxPool3d(
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=padding,
+            return_indices=True,
+        )
+        pooled_ref, indices = pool(input.cpu())
+        pooled_ref = pooled_ref.to(flag_gems.device)
+        indices = indices.to(flag_gems.device)
+    else:
+        pool = torch.nn.MaxPool3d(
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=padding,
+            return_indices=True,
+        )
+        pooled_ref, indices = pool(input)
     if flag_gems.vendor_name == "ascend":
         assert indices.dtype in (torch.int32, torch.int64)
     else:
