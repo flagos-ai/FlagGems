@@ -50,7 +50,7 @@ def _reciprocal_impl(A, out=None):
             SIGNED_FP64_SOURCE_DTYPES,
         )
 
-        if A.dtype in SIGNED_FP64_SOURCE_DTYPES:
+        if A.dtype == torch.float64 or A.dtype in SIGNED_FP64_SOURCE_DTYPES:
             return scalar_divide(A, 1.0, output, 0, reverse=True)
     return reciprocal_func(A, kernel_dtype(compute), out0=output)
 
@@ -117,6 +117,18 @@ def reciprocal_backward(grad_output: torch.Tensor, result: torch.Tensor):
     n_elements = grad_output.numel()
     if n_elements == 0:
         return grad_input
+
+    if (
+        grad_output.device.type == "npu"
+        and result.device == grad_output.device
+        and grad_output.dtype == result.dtype == torch.float64
+    ):
+        from flag_gems.runtime.backend._ascend.reciprocal_fp64 import (
+            reciprocal_backward_fp64,
+        )
+
+        with torch_device_fn.device(grad_output.device):
+            return reciprocal_backward_fp64(grad_output, result, grad_input)
 
     # Small pointwise inputs are launch-latency bound; a 256-element one-warp
     # tile exposes more programs, while large tensors use a 1024-element tile.
