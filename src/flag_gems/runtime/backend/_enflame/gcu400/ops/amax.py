@@ -18,11 +18,12 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.amax import amax_backward
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.limits import get_dtype_min
+
+from .amax_backward import amax_backward
 
 logger = logging.getLogger(__name__)
 
@@ -275,7 +276,7 @@ def _amax_strided_launch(inp, out, I, K, J):  # noqa: E741
 
 
 def _amax_forward(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME AMAX")
+    logger.debug("GEMS_ENFLAME_GCU400 AMAX")
     if isinstance(dim, int):
         dim = [dim]
     ndim = inp.ndim
@@ -382,7 +383,7 @@ class AmaxFunction(torch.autograd.Function):
 
 
 def amax(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME AMAX")
+    logger.debug("GEMS_ENFLAME_GCU400 AMAX")
     if torch.is_grad_enabled() and inp.requires_grad:
         return AmaxFunction.apply(inp, dim, keepdim)
     return _amax_forward(inp, dim=dim, keepdim=keepdim)

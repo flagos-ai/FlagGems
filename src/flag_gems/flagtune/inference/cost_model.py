@@ -20,12 +20,16 @@ never imports libentry or takes ownership of ordinary tuner caches.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Lock
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Type
 
 import triton
@@ -36,6 +40,7 @@ from flag_gems.flagtune.inference.status import exception_reason, print_status
 _FLAGTUNE_PROPOSER_POOL: Dict[Any, Any] = {}
 _FLAGTUNE_VARIANT_INFO_POOL: Dict[Any, Any] = {}
 _FLAGTUNE_AVAILABILITY: Optional[Tuple[bool, Optional[BaseException]]] = None
+_FLAGTUNE_AVAILABILITY_LOCK = Lock()
 # AUTO failures are scoped to a complete model identity, not an operator.
 _COST_MODEL_DISABLED_OPS: set[Tuple[str, str, str, str]] = set()
 _COST_MODEL_RETRY_AFTER: Dict[Any, float] = {}
@@ -45,6 +50,7 @@ _COST_MODEL_IDENTITIES: Dict[Any, Any] = {}
 _MODEL_LOAD_STARTED: set[Any] = set()
 _MODEL_SOURCE_CONFIGURED = False
 _DEFAULT_FLAGTUNE_LOCAL_MANIFEST = Path(__file__).with_name("manifest.json")
+_ASCEND_SHARED_MODEL_PLATFORM = {"huawei-ascend910b4": "huawei-ascend910-9382"}
 
 
 def _configure_flagtune_model_source() -> None:
@@ -108,6 +114,10 @@ def cost_model_boundary(phase: str) -> Iterator[None]:
         yield
 
 
+class NoLegalConfigError(RuntimeError):
+    """Signal that the caller needs a different kernel for this launch."""
+
+
 class NoModelBundleMissingError(Exception):
     """Placeholder for FlagTree versions without ModelBundleMissingError."""
 
@@ -118,6 +128,15 @@ def model_bundle_missing_error() -> Type[BaseException]:
     except ImportError:
         return NoModelBundleMissingError
     return ModelBundleMissingError
+
+
+def model_unavailable_errors() -> Tuple[Type[BaseException], ...]:
+    """Recognize missing models without masking validation or execution failures."""
+    try:
+        from triton.flagtune.runtime.errors import ModelUnavailableError
+    except ImportError:
+        return FileNotFoundError, model_bundle_missing_error()
+    return FileNotFoundError, ModelUnavailableError
 
 
 def flagtune_error_types() -> Tuple[Type[BaseException], ...]:
@@ -183,6 +202,20 @@ def benchmark_config(
         return samples
 
 
+def _isolate_hygon_xgboost_json():
+    """Keep the Hygon pytest report encoder out of XGBoost's native API."""
+    # The report shim stringifies NaN, but XGBoost requires a numeric
+    # missing value. Only change the JSON binding in the loaded XGBoost core.
+    encoder = getattr(json.dumps, "__module__", "")
+    if not encoder.endswith(".norm_scalaropt_dim"):
+        return
+    core = sys.modules.get("xgboost.core")
+    if getattr(core, "json", None) is json:
+        isolated = SimpleNamespace(**vars(json))
+        isolated.dumps = lambda obj, **kw: json.JSONEncoder(**kw).encode(obj)
+        core.json = isolated
+
+
 def ensure_proposer(identity: Any):
     """Cache the proposer and variant by identity, package, and model version."""
     _configure_flagtune_model_source()
@@ -206,6 +239,7 @@ def ensure_proposer(identity: Any):
             platform_key=identity.platform_key,
             dtype_key=identity.dtype_key,
         )
+        _isolate_hygon_xgboost_json()
         _FLAGTUNE_VARIANT_INFO_POOL[cache_key] = loaded.variant
         print_status("Model loaded", identity=identity, version=loaded.model_version)
     return _FLAGTUNE_PROPOSER_POOL[cache_key], _FLAGTUNE_VARIANT_INFO_POOL[cache_key]
@@ -225,6 +259,8 @@ def identity_cache_key(
         if hasattr(value, "dtype") and hasattr(value, "device"):
             tensors.append(value)
     platform = f"{vendor_name}:" + ",".join(str(tensor.device) for tensor in tensors)
+    if getattr(tuner, "_flagtune_share_ascend_model", False):
+        platform += ":ascend_shared_model"
     dtype_resolver = getattr(tuner, "_flagtune_dtype_resolver", None)
     dtypes = (
         dtype_resolver(arguments)
@@ -245,18 +281,20 @@ def failure_key(tuner: Any, arguments: Dict[str, Any]) -> Tuple[str, str, str, s
     identity = _COST_MODEL_IDENTITIES.get(key)
     if identity is None:
         return key
-    return identity.platform_key, identity.op_id, identity.variant, identity.dtype_key
+    platform = identity.platform_key
+    if getattr(tuner, "_flagtune_share_ascend_model", False):
+        # A native-only miss must not suppress an opted-in tuner's shared lookup.
+        platform += ":ascend_shared_model"
+    return platform, identity.op_id, identity.variant, identity.dtype_key
 
 
 def runtime_candidates(tuner: Any, op_name: str, kwargs: Dict[str, Any]):
-    """Resolve Cost Model's Expanded + Default runtime candidate domain."""
+    """Resolve and prune the runtime Expanded space used by Cost Model."""
     runtime_configs, _ = tuner._flagtune_configs_for_mode(
         op_name, runtime.TuningMode.EXPANDED
     )
     if not runtime_configs:
-        raise RuntimeError(
-            f"FlagTune runtime Expanded + Default config space is empty for {op_name}"
-        )
+        raise RuntimeError(f"FlagTune runtime config space is empty for {op_name}")
     candidate_configs = list(runtime_configs)
     early_config_prune = getattr(tuner, "early_config_prune", None)
     if early_config_prune is not None:
@@ -266,6 +304,8 @@ def runtime_candidates(tuner: Any, op_name: str, kwargs: Dict[str, Any]):
             )
         )
     if not candidate_configs:
+        if getattr(tuner, "strict_early_config_prune", False):
+            raise NoLegalConfigError(tuner.__name__)
         raise RuntimeError(
             f"FlagTune early_config_prune returned no legal configs for {op_name}"
         )
@@ -306,7 +346,16 @@ def run_proposer(
             config.pre_hook = getattr(tuner, "_flagtune_pre_hook", None)
         return config
 
-    adapter = make_bench_adapter(bench_fn, checked_config)
+    # A proposer may benchmark its shortlist before returning it. Reuse those
+    # samples for final selection without querying the persistent cache twice.
+    samples = {}
+
+    def bench_once(config):
+        if config not in samples:
+            samples[config] = bench_fn(config)
+        return samples[config]
+
+    adapter = make_bench_adapter(bench_once, checked_config)
     meta = {
         "op_id": model_identity.op_id,
         "variant": model_identity.variant,
@@ -322,7 +371,7 @@ def run_proposer(
     best_latency = float("inf")
     for result in result_dicts:
         config = checked_config(result)
-        latency = float(benchmark_config(bench_fn, config)[0])
+        latency = float(benchmark_config(bench_once, config)[0])
         timings[config] = latency
         if latency < best_latency:
             best_latency = latency
@@ -334,18 +383,53 @@ def run_proposer(
     return best_config, timings
 
 
+def _require_predictor_dependencies() -> None:
+    try:
+        from triton.flagtune._dependencies import (
+            FlagTuneDependencyError,
+            require_xgboost,
+        )
+    except ImportError:
+        # Older FlagTree versions still check dependencies during model loading.
+        return
+    try:
+        require_xgboost("FlagTune Cost Model")
+    except (OSError, ValueError) as exc:
+        # Older implementations only wrap ImportError.
+        raise FlagTuneDependencyError(
+            f"FlagTune Cost Model predictor dependencies could not be imported: {exc}"
+        ) from exc
+
+
+def _is_flagtune_dependency_error(exc: Optional[BaseException]) -> bool:
+    try:
+        from triton.flagtune._dependencies import FlagTuneDependencyError
+    except ImportError:
+        return False
+    return isinstance(exc, FlagTuneDependencyError)
+
+
+def _check_availability() -> Tuple[bool, Optional[BaseException]]:
+    try:
+        _require_predictor_dependencies()
+        from triton.flagtune.runtime.proposer import (  # noqa: F401
+            load_model_bundle,
+            make_config_proposer,
+        )
+    except Exception as exc:
+        if _is_flagtune_dependency_error(exc):
+            logger.warning("%s", exc)
+        return False, exc
+    return True, None
+
+
 def available() -> Tuple[bool, Optional[BaseException]]:
+    """Check the FlagTree runtime and predictor dependencies once per process."""
     global _FLAGTUNE_AVAILABILITY
     if _FLAGTUNE_AVAILABILITY is None:
-        try:
-            from triton.flagtune.runtime.proposer import (  # noqa: F401
-                load_model_bundle,
-                make_config_proposer,
-            )
-
-            _FLAGTUNE_AVAILABILITY = (True, None)
-        except Exception as exc:
-            _FLAGTUNE_AVAILABILITY = (False, exc)
+        with _FLAGTUNE_AVAILABILITY_LOCK:
+            if _FLAGTUNE_AVAILABILITY is None:
+                _FLAGTUNE_AVAILABILITY = _check_availability()
     return _FLAGTUNE_AVAILABILITY
 
 
@@ -385,6 +469,13 @@ def load_model(self, identity_key, arguments, infer_tensor_dtypes):
     variant = getattr(self, "_flagtune_variant", None)
     is_available, exc = available()
     if not is_available:
+        if _is_flagtune_dependency_error(exc):
+            if (
+                runtime.resolve_cost_model_intent(supports_cost_model=True)
+                is runtime.CostModelIntent.AUTO
+            ):
+                return None
+            raise type(exc)(str(exc)) from exc.__cause__
         raise RuntimeError(
             "FlagTune is enabled but the FlagTree runtime is unavailable"
         ) from exc
@@ -430,7 +521,21 @@ def load_model(self, identity_key, arguments, infer_tensor_dtypes):
         # Another ordinal of the same product may have discovered this model
         # for the first time during an existing cooldown.
         return None
-    proposer, variant_info = ensure_proposer(model_identity)
+    try:
+        proposer, variant_info = ensure_proposer(model_identity)
+    except model_unavailable_errors():
+        shared_platform = _ASCEND_SHARED_MODEL_PLATFORM.get(model_identity.platform_key)
+        if shared_platform is None or not getattr(
+            self, "_flagtune_share_ascend_model", False
+        ):
+            raise
+        model_identity = ModelIdentity(
+            platform_key=shared_platform,
+            op_id=op_id,
+            variant=variant,
+            dtype_key=model_identity.dtype_key,
+        )
+        proposer, variant_info = ensure_proposer(model_identity)
     return model_identity, proposer, variant_info
 
 
@@ -464,10 +569,17 @@ def run_policy(
     intent_required = intent is runtime.CostModelIntent.REQUIRED
     identity_key = identity_cache_key(self, arguments, runtime.device.vendor_name)
 
+    # An unsupported launch shape is independent of model availability.
+    candidates = (
+        runtime_candidates(self, op_name, kwargs)
+        if getattr(self, "strict_early_config_prune", False)
+        else None
+    )
     phase = "preload"
     try:
         with cost_model_boundary(phase):
-            candidates = runtime_candidates(self, op_name, kwargs)
+            if candidates is None:
+                candidates = runtime_candidates(self, op_name, kwargs)
             # A single legal runtime candidate needs neither identity discovery
             # nor a model. Its ordinary benchmark failure is not a CM failure.
             loaded = (
@@ -487,6 +599,7 @@ def run_policy(
                     result = run_proposer(self, bench_fn, candidates, arguments, loaded)
                 _COST_MODEL_DISABLED_OPS.discard(disabled_key)
                 _COST_MODEL_RETRY_AFTER.pop(disabled_key, None)
+                self._flagtune_retry_configs = candidates
                 return result
             finally:
                 self._flagtune_strict_benchmark = previous_strict
@@ -528,5 +641,6 @@ def run_policy(
     else:
         _COST_MODEL_DISABLED_OPS.discard(disabled_key)
         _COST_MODEL_RETRY_AFTER.pop(disabled_key, None)
+        self._flagtune_retry_configs = candidates
         return default_policy(self, bench_fn, candidates, args, kwargs)
     return legacy_fallback(self, bench_fn, args, kwargs, op_name)

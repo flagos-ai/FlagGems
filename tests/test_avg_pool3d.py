@@ -374,3 +374,26 @@ def test_avg_pool3d_unbatched_registered_autograd(monkeypatch):
     assert inp_grad.shape == inp.shape
     gems_assert_close(out, ref_out, ref_out.dtype)
     gems_assert_close(inp_grad, ref_grad, ref_grad.dtype)
+
+
+@pytest.mark.avg_pool3d_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend override")
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_avg_pool3d_backward_ascend_strided_grad(dtype):
+    # Asymmetric pools with ceil mode exercise both window truncation and
+    # independent physical strides on the input and output gradients.
+    inp = torch.randn((2, 5, 7, 9, 3), dtype=dtype, device=flag_gems.device).permute(
+        0, 4, 1, 2, 3
+    )
+    params = ((2, 3, 4), (3, 2, 3), (0, 1, 1), True, False, None)
+    ref_inp = to_reference(inp, True)
+    ref_out = torch.ops.aten.avg_pool3d.default(ref_inp, *params)
+    *prefix, width = ref_out.shape
+    grad = torch.randn((*prefix, 2 * width), dtype=dtype, device=flag_gems.device)[
+        ..., 1::2
+    ]
+    expected = torch.ops.aten.avg_pool3d_backward.default(
+        to_reference(grad, True), ref_inp, *params
+    )
+    actual = flag_gems.avg_pool3d_backward(grad, inp, *params)
+    gems_assert_close(actual, expected, dtype, reduce_dim=24**2)

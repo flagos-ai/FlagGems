@@ -18,6 +18,7 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 import flag_gems
+from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 
@@ -48,7 +49,6 @@ def compare_gradients(
 
 
 @pytest.mark.bmm_backward
-@pytest.mark.bmm
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize(
     "shape",
@@ -107,9 +107,7 @@ def build_case(name):
 
 def marker(name):
     op = "bmm_backward"
-    return pytest.param(
-        name, marks=[getattr(pytest.mark, name), getattr(pytest.mark, op)]
-    )
+    return pytest.param(name, marks=[getattr(pytest.mark, op)])
 
 
 @pytest.mark.parametrize("name", [marker(name) for name in OPERATORS])
@@ -174,7 +172,7 @@ def test_backward_uses_gems_compute(name):
     assert forbidden.isdisjoint(recorder.names), recorder.names
 
 
-NAMES = [pytest.param("bmm", marks=[pytest.mark.bmm, pytest.mark.bmm_backward])]
+NAMES = [pytest.param("bmm", marks=[pytest.mark.bmm_backward])]
 MATRICES = NAMES
 
 
@@ -278,12 +276,15 @@ def test_numeric_backward_cached_launch_uses_forward_stream(name, dtype, monkeyp
 
     warm, _, inputs, _, _ = build(name, dtype)
     torch.autograd.grad(warm, inputs, torch.ones_like(warm))
-    stream = torch.cuda.Stream(device=warm.device)
-    with torch.cuda.stream(stream):
+    stream = torch_device_fn.Stream(device=warm.device)
+    with torch_device_fn.stream(stream):
         out, ref, inputs, refs, reduction = build(name, dtype)
         incoming = torch.ones_like(out)
+        forward_stream = triton.runtime.driver.active.get_current_stream(
+            warm.device.index
+        )
     stream.synchronize()
-    caller = torch.cuda.current_stream()
+    caller = torch_device_fn.current_stream()
     original = triton.runtime.driver.active.get_current_stream
     launches = []
 
@@ -294,15 +295,14 @@ def test_numeric_backward_cached_launch_uses_forward_stream(name, dtype, monkeyp
 
     monkeypatch.setattr(triton.runtime.driver.active, "get_current_stream", record)
     actual = torch.autograd.grad(out, inputs, incoming)
-    assert torch.cuda.current_stream() == caller
+    assert torch_device_fn.current_stream() == caller
     stream.synchronize()
-    assert launches and all((raw == stream.cuda_stream for (_, raw) in launches))
+    assert launches and all(raw == forward_stream for _, raw in launches)
     expected = torch.autograd.grad(ref, refs, incoming)
     compare(actual, expected, dtype, reduction)
 
 
 @pytest.mark.bmm_backward
-@pytest.mark.bmm
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("shape", [(2, 3, 5, 7), (2, 17, 31, 23)])
 @pytest.mark.parametrize("strided", [False, True])
@@ -361,7 +361,6 @@ def _restore_registrar_state():
         flag_gems.current_work_registrar = previous
 
 
-@pytest.mark.bmm
 @pytest.mark.bmm_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("strided_out", [False, True])

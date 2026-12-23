@@ -20,22 +20,6 @@ bookCollapseSection: true
  limitations under the License.
  -->
 
-<!--
-# CI/CD
-
-This section documents the GitHub Actions workflows that make up FlagGems'
-continuous integration and delivery pipeline: what runs on a pull request,
-what runs on a schedule, and what runs on release.
-
-- [Pull request checks](pull-request/) — workflows triggered by opening,
-  updating, or commenting on a pull request
-- [Scheduled and on-demand testing](scheduled/) — daily full-suite tests,
-  coverage reporting, multi-vendor QA acceptance testing, and the manually
-  dispatched tools (`random-test.yaml`, `probe-node.yaml`, `review-stats.yaml`)
-- [Release and sync](release-sync/) — building/publishing wheels and
-  distribution package verification, publishing the docs site, and mirroring
-  the repository to other remotes
--->
 # CI/CD
 
 本章节介绍 FlagGems 持续集成与持续交付流水线所包含的 GitHub Actions 工作流：

@@ -65,8 +65,7 @@ def angle_float_and_int(real):
     return result
 
 
-def angle(input_tensor: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ASCEND ANGLE")
+def _angle_impl(input_tensor: torch.Tensor) -> torch.Tensor:
     if input_tensor.dtype == torch.complex32 or input_tensor.dtype == torch.complex64:
         real = input_tensor.real
         imag = input_tensor.imag
@@ -74,3 +73,25 @@ def angle(input_tensor: torch.Tensor) -> torch.Tensor:
     else:
         real = input_tensor
         return angle_float_and_int(real)
+
+
+class AngleFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp):
+        output = _angle_impl(inp)
+        ctx.save_for_backward(inp)
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (inp,) = ctx.saved_tensors
+        from flag_gems.ops.angle import angle_backward
+
+        return angle_backward(grad_output, inp)
+
+
+def angle(input_tensor: torch.Tensor) -> torch.Tensor:
+    logger.debug("GEMS_ASCEND ANGLE")
+    if torch.is_grad_enabled() and input_tensor.requires_grad:
+        return AngleFunction.apply(input_tensor)
+    return _angle_impl(input_tensor)

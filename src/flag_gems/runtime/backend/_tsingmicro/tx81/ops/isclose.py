@@ -67,7 +67,7 @@ def isclose(
     atol=1e-08,
     equal_nan: bool = False,
 ) -> torch.Tensor:
-    logger.debug("GEMS_TSINGMICRO ISCLOSE")
+    logger.debug("GEMS_TSINGMICRO_TX81 ISCLOSE")
     # note: Int8 is not supported in isclose_func, because the result of int8 == int8 is wrong
     # in triton jit function, and needs to be fixed in triton. The same is true for bool.
     if A.dtype == torch.bool:

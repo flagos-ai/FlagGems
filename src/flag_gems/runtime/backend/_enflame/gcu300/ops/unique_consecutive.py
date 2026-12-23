@@ -471,7 +471,7 @@ def unique_consecutive(
     Returns:
         (Tensor, Tensor (optional), Tensor (optional)): output, inverse_indices, counts
     """
-    logger.debug("GEMS_ENFLAME UNIQUE_CONSECUTIVE")
+    logger.debug("GEMS_ENFLAME_GCU300 UNIQUE_CONSECUTIVE")
 
     if dim is not None:
         # For dim-wise unique_consecutive, fall back to PyTorch for now

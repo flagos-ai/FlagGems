@@ -52,7 +52,9 @@ def addmm(bias, mat1, mat2, *, beta=1, alpha=1):
             dtype=mat1.dtype,
         )
         if _can_use_ppu_addmm(bias, mat1, mat2, out):
-            return _run_ppu_addmm_dispatch(bias, mat1, mat2, out, alpha, beta)
+            routed = _run_ppu_addmm_dispatch(bias, mat1, mat2, out, alpha, beta)
+            if routed is not None:
+                return routed
     return _generic_addmm(bias, mat1, mat2, beta=beta, alpha=alpha)
 
 
@@ -61,7 +63,9 @@ def addmm_out(bias, mat1, mat2, *, beta=1, alpha=1, out=None):
     if out is not None and _can_use_ppu_addmm(bias, mat1, mat2, out):
         if _output_overlaps_inputs(out, bias, mat1, mat2):
             return out.copy_(addmm(bias, mat1, mat2, beta=beta, alpha=alpha))
-        return _run_ppu_addmm_dispatch(bias, mat1, mat2, out, alpha, beta)
+        routed = _run_ppu_addmm_dispatch(bias, mat1, mat2, out, alpha, beta)
+        if routed is not None:
+            return routed
     return _generic_addmm_out(
         bias,
         mat1,

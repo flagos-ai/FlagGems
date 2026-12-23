@@ -140,7 +140,7 @@ def _empty_selection(device):
 
 def sparse_csr_sum(self, dim, keepdim=False, *, dtype=None):
     """Sum a sparse CSR tensor along ``dim``, returning a sparse CSR tensor."""
-    logger.debug("GEMS_ENFLAMESPARSE_CSR_SUM")
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_CSR_SUM")
     if self.layout != torch.sparse_csr:
         raise RuntimeError("_sparse_csr_sum expects a sparse CSR input")
     if not keepdim:

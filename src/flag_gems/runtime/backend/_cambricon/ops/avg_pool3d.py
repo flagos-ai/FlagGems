@@ -393,7 +393,7 @@ def avg_pool3d(
     Returns:
         Tensor with the same rank as input and pooled spatial dimensions.
     """
-    logger.debug("GEMS_CAMBRICON AVG_POOL3D_FORWARD")
+    logger.debug("GEMS_CAMBRICON AVG_POOL3D")
 
     if divisor_override is not None and divisor_override == 0:
         raise ValueError("divisor_override cannot be zero")

@@ -26,6 +26,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.rsub import rsub_func_tensor_scalar
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -90,8 +91,26 @@ def _choose_launch(n_total, itemsize):
     return 65536, 2
 
 
+class RsubScalarAutogradFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A, B, alpha):
+        ctx.alpha = alpha
+        ctx.self_dtype = A.dtype
+        return rsub_func_tensor_scalar(A, B, alpha)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from .rsub import rsub_backward
+
+        grad_self, _ = rsub_backward(grad_output, ctx.alpha, self_dtype=ctx.self_dtype)
+        return grad_self, None, None
+
+
 def rsub_scalar(A, B, alpha=1):
-    logger.debug("GEMS_ENFLAME RSUB_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 RSUB_SCALAR")
+    if torch.is_grad_enabled() and A.requires_grad:
+        # Kernels have no autograd formula; grad inputs use the shared Function.
+        return RsubScalarAutogradFunction.apply(A, B, alpha)
     if not (
         isinstance(B, (int, float))
         and isinstance(alpha, (int, float))

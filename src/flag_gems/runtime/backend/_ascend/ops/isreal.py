@@ -317,7 +317,7 @@ def _run_complex128(x):
 
 def isreal(self):
     """``isreal(self)`` -> freshly allocated ``bool`` tensor of ``self.shape``."""
-    logger.debug("GEMS ISREAL")
+    logger.debug("GEMS_ASCEND ISREAL")
     if not isinstance(self, torch.Tensor):
         raise TypeError("isreal(): argument 'self' must be a Tensor")
     dt = self.dtype

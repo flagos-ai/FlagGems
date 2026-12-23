@@ -322,13 +322,7 @@ def test_slogdet_non_contiguous(dtype):
 @pytest.mark.slogdet
 @pytest.mark.parametrize("dtype", REAL_DTYPES)
 def test_slogdet_nan_inf(dtype):
-    """Non-finite entries must not crash and must not fabricate a finite result.
-
-    Inf input is checked against ATen directly. NaN input is only checked for
-    non-finiteness: ATen itself is not self-consistent there (for
-    [[nan, 0], [0, 1]] the CPU path returns logabsdet=nan while the CUDA path
-    returns -inf), so there is no single reference value to match.
-    """
+    """Non-finite inputs must not produce a finite logabsdet; sign is backend-defined."""
     inf_cases = {
         "inf": ([[float("inf"), 0.0], [0.0, 1.0]], 1.0),
         "neg_inf": ([[float("-inf"), 0.0], [0.0, 1.0]], -1.0),
@@ -348,10 +342,20 @@ def test_slogdet_nan_inf(dtype):
     for name, vals in nan_cases.items():
         A = torch.tensor(vals, dtype=dtype, device=flag_gems.device)
         res_sign, res_logabsdet = flag_gems.slogdet(A)
-        la = res_logabsdet.item()
-        assert not (
-            la == la and abs(la) != float("inf")
-        ), f"{name}: a NaN input must not produce a finite logabsdet, got {la}"
+        # ATen's LU backends do not agree on the value for a NaN input:
+        # CUDA can return sign=1.0/logabsdet=0.0 while CPU/Ascend returns
+        # nan/-inf. The portable contract is a non-finite logabsdet and a
+        # valid slogdet sign; an exact value is not portable.
+        res_sign_value = res_sign.item()
+        assert res_sign_value != res_sign_value or res_sign_value in (
+            -1.0,
+            0.0,
+            1.0,
+        ), f"{name}: invalid slogdet sign for a NaN input: {res_sign_value}"
+        assert not torch.isfinite(res_logabsdet).item(), (
+            f"{name}: a NaN input must not produce a finite logabsdet, got "
+            f"{res_logabsdet.item()}"
+        )
 
 
 @pytest.mark.slogdet
@@ -409,9 +413,9 @@ def test_slogdet_large_1025():
 def test_slogdet_invalid_inputs():
     """Invalid inputs raise, matching the ATen conditions."""
     dev = flag_gems.device
-    with pytest.raises(RuntimeError, match="at least 2 dimensions"):
+    with pytest.raises(RuntimeError, match="at least 2 dimensions|nonempty least 2D"):
         flag_gems.slogdet(torch.randn(5, dtype=torch.float32, device=dev))
-    with pytest.raises(RuntimeError, match="at least 2 dimensions"):
+    with pytest.raises(RuntimeError, match="at least 2 dimensions|nonempty least 2D"):
         flag_gems.slogdet(torch.randn((), dtype=torch.float32, device=dev))
     with pytest.raises(RuntimeError, match="square"):
         flag_gems.slogdet(torch.randn(3, 4, dtype=torch.float32, device=dev))

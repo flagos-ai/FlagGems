@@ -14,12 +14,19 @@
 
 import importlib
 import logging
+import math
 import os
 import sys
 from typing import Callable, List, Mapping
 
 import torch
+import triton
+import triton.language as tl
+from triton.runtime import driver as triton_driver
 
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import libentry
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 
@@ -904,9 +911,300 @@ class RepeatFunction:
 
 _repeat_func = RepeatFunction()
 
+_REPEAT_BACKWARD_LAUNCH_CACHE = {}
+
+
+@libentry()
+@triton.jit
+def repeat_backward_kernel(
+    grad,
+    grad_input,
+    n_input,
+    INPUT_SHAPE: tl.constexpr,
+    REPEATS: tl.constexpr,
+    GRAD_STRIDES: tl.constexpr,
+    N_REPEATS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    FLAT: tl.constexpr,
+    EVEN: tl.constexpr,
+):
+    if tl.constexpr(grad.dtype.element_ty == tl.float64):
+        accumulation_dtype = tl.float64
+    else:
+        accumulation_dtype = tl.float32
+    n_blocks = (n_input + BLOCK_SIZE - 1) // BLOCK_SIZE
+    num_progs = tl.num_programs(axis=0)
+    pid = tle.program_id(0)
+    if FLAT:
+        for block_id in range(pid, n_blocks, num_progs):
+            input_index = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            parts = tl.zeros([BLOCK_SIZE], accumulation_dtype)
+            if tl.constexpr(N_REPEATS.value <= 16):
+                if EVEN:
+                    for replica in tl.static_range(0, N_REPEATS):
+                        parts += tl.load(grad + replica * n_input + input_index).to(
+                            accumulation_dtype
+                        )
+                else:
+                    input_mask = input_index < n_input
+                    for replica in tl.static_range(0, N_REPEATS):
+                        parts += tl.load(
+                            grad + replica * n_input + input_index,
+                            mask=input_mask,
+                            other=0.0,
+                        ).to(accumulation_dtype)
+            else:
+                input_mask = input_index < n_input
+                for replica in range(0, N_REPEATS.value):
+                    parts += tl.load(
+                        grad + replica * n_input + input_index,
+                        mask=input_mask,
+                        other=0.0,
+                    ).to(accumulation_dtype)
+            if EVEN:
+                tl.store(grad_input + input_index, parts)
+            else:
+                tl.store(grad_input + input_index, parts, mask=input_mask)
+    else:
+        for block_id in range(pid, n_blocks, num_progs):
+            input_index = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            input_mask = input_index < n_input
+            input_remainder = input_index
+            input_offset = tl.zeros([BLOCK_SIZE], tl.int64)
+            for axis in tl.static_range(len(INPUT_SHAPE.value) - 1, -1, -1):
+                input_coordinate = input_remainder % INPUT_SHAPE.value[axis]
+                input_remainder //= INPUT_SHAPE.value[axis]
+                input_offset += input_coordinate * GRAD_STRIDES.value[axis]
+            parts = tl.zeros([BLOCK_SIZE], accumulation_dtype)
+
+            for replica in range(0, N_REPEATS.value):
+                replica_remainder = replica
+                replica_offset = 0
+                for axis in tl.static_range(len(INPUT_SHAPE.value) - 1, -1, -1):
+                    replica_coordinate = replica_remainder % REPEATS.value[axis]
+                    replica_remainder //= REPEATS.value[axis]
+                    replica_offset += (
+                        replica_coordinate
+                        * INPUT_SHAPE.value[axis]
+                        * GRAD_STRIDES.value[axis]
+                    )
+                parts += tl.load(
+                    grad + input_offset + replica_offset,
+                    mask=input_mask,
+                    other=0.0,
+                ).to(accumulation_dtype)
+
+            tl.store(grad_input + input_index, parts, mask=input_mask)
+
+
+def _hooks_active():
+    enter_hook = triton.knobs.runtime.launch_enter_hook
+    exit_hook = triton.knobs.runtime.launch_exit_hook
+    return bool(getattr(enter_hook, "calls", enter_hook)) or bool(
+        getattr(exit_hook, "calls", exit_hook)
+    )
+
+
+def _repeat_backward_impl(grad, repeats, input_shape, ctx=None):
+    logger.debug("GEMS_ENFLAME_GCU400 REPEAT_BACKWARD")
+    if ctx is not None:
+        fast = ctx.bwd_fast
+        if fast is not None:
+            (
+                fast_dtype,
+                fast_device,
+                fast_shape,
+                align_grad,
+                align_out,
+                n_input,
+                n_repeats,
+                block,
+                even,
+                grid_x,
+                entry,
+            ) = fast
+            if (
+                grad.dtype is fast_dtype
+                and grad.is_contiguous()
+                and (grad.device.index or 0) == fast_device
+            ):
+                grad_input = grad.new_empty(fast_shape)
+                if (
+                    grad.data_ptr() % 16 == align_grad
+                    and grad_input.data_ptr() % 16 == align_out
+                    and not _hooks_active()
+                ):
+                    launcher, function, packed_metadata = entry
+                    stream = triton_driver.active.get_current_stream(fast_device)
+                    launcher(
+                        grid_x,
+                        1,
+                        1,
+                        stream,
+                        function,
+                        packed_metadata,
+                        None,
+                        None,
+                        None,
+                        grad,
+                        grad_input,
+                        n_input,
+                        (),
+                        (),
+                        (),
+                        n_repeats,
+                        block,
+                        True,
+                        even,
+                    )
+                    return grad_input
+    repeats = tuple(repeats)
+    input_shape = tuple(input_shape)
+    assert len(repeats) >= len(input_shape)
+    n_input = math.prod(input_shape)
+    grad_input = grad.new_empty(input_shape)
+    if n_input == 0:
+        return grad_input
+    n_repeats = math.prod(repeats)
+    flat = grad.is_contiguous() and all(r == 1 for r in repeats[1:])
+    if flat:
+        input_shape_arg = ()
+        repeats_arg = ()
+        grad_strides = ()
+        if n_input <= 8192:
+            block, num_warps = 1024, 1
+        elif n_input <= 131072:
+            block, num_warps = 4096, 2
+        else:
+            block, num_warps = 32768, 2
+    else:
+        padded_shape = (1,) * (len(repeats) - len(input_shape)) + input_shape
+        input_shape_arg = padded_shape
+        repeats_arg = repeats
+        grad_strides = tuple(grad.stride())
+        block, num_warps = (1024, 1) if n_input <= 8192 else (4096, 2)
+    even = (n_input % block) == 0
+    grid_x = min(triton.cdiv(n_input, block), 48)
+    device_index = grad.device.index or 0
+    align_grad = grad.data_ptr() % 16
+    align_out = grad_input.data_ptr() % 16
+    key = (
+        device_index,
+        grad.dtype,
+        n_input,
+        n_repeats,
+        block,
+        flat,
+        even,
+        input_shape_arg,
+        repeats_arg,
+        grad_strides,
+        align_grad,
+        align_out,
+    )
+    entry = _REPEAT_BACKWARD_LAUNCH_CACHE.get(key)
+    hooks_active = _hooks_active()
+    if entry is not None and not hooks_active:
+        launcher, function, packed_metadata = entry
+        stream = triton_driver.active.get_current_stream(device_index)
+        launcher(
+            grid_x,
+            1,
+            1,
+            stream,
+            function,
+            packed_metadata,
+            None,
+            None,
+            None,
+            grad,
+            grad_input,
+            n_input,
+            input_shape_arg,
+            repeats_arg,
+            grad_strides,
+            n_repeats,
+            block,
+            flat,
+            even,
+        )
+        if ctx is not None and flat:
+            ctx.bwd_fast = (
+                grad.dtype,
+                device_index,
+                input_shape,
+                align_grad,
+                align_out,
+                n_input,
+                n_repeats,
+                block,
+                even,
+                grid_x,
+                entry,
+            )
+        return grad_input
+    with torch_device_fn.device(grad.device):
+        kernel, _ = repeat_backward_kernel[(grid_x,)](
+            grad,
+            grad_input,
+            n_input,
+            INPUT_SHAPE=input_shape_arg,
+            REPEATS=repeats_arg,
+            GRAD_STRIDES=grad_strides,
+            N_REPEATS=n_repeats,
+            BLOCK_SIZE=block,
+            FLAT=flat,
+            EVEN=even,
+            num_warps=num_warps,
+        )
+    entry = (
+        kernel.run,
+        kernel.function,
+        kernel.packed_metadata,
+    )
+    _REPEAT_BACKWARD_LAUNCH_CACHE[key] = entry
+    if ctx is not None and flat and not hooks_active:
+        ctx.bwd_fast = (
+            grad.dtype,
+            device_index,
+            input_shape,
+            align_grad,
+            align_out,
+            n_input,
+            n_repeats,
+            block,
+            even,
+            grid_x,
+            entry,
+        )
+    return grad_input
+
+
+def repeat_backward(grad, repeats, input_shape):
+    """Sum all repeated copies into the input gradient in one Triton launch."""
+    return _repeat_backward_impl(grad, repeats, input_shape)
+
+
+class RepeatAutogradFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, sizes):
+        ctx.input_shape = tuple(inp.shape)
+        ctx.sizes = tuple(sizes)
+        ctx.bwd_fast = None
+        return _repeat_func(inp, sizes)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return (
+            _repeat_backward_impl(grad_output, ctx.sizes, ctx.input_shape, ctx),
+            None,
+        )
+
 
 def repeat(inp: torch.Tensor, sizes) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME REPEAT")
+    logger.debug("GEMS_ENFLAME_GCU400 REPEAT")
 
-    out = _repeat_func(inp, sizes)
-    return out
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return RepeatAutogradFunction.apply(inp, sizes)
+
+    return _repeat_func(inp, sizes)

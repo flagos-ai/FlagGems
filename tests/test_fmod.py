@@ -23,6 +23,7 @@ from .accuracy_utils import (
     POINTWISE_SHAPES,
     SCALARS,
     gems_assert_close,
+    randint_in_range,
     ref_fmod,
     to_reference,
 )
@@ -40,6 +41,25 @@ def test_fmod_tensor(shape, dtype):
     ref_inp2 = to_reference(inp2, True)
     ref_out = ref_fmod(ref_inp1, ref_inp2)
     res_out = flag_gems.fmod_tensor(inp1, inp2)
+    gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.fmod
+@pytest.mark.fmod_tensor
+@pytest.mark.parametrize("shape", POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", BYTE_DTYPES)
+def test_fmod_tensor_byte(shape, dtype):
+    # ATen fmod accepts integer dtypes; the result is the C-style truncated
+    # remainder. Positive divisors keep CPU and CUDA references identical.
+    inp1 = randint_in_range(shape, dtype, low=1, high=100).to(flag_gems.device)
+    inp2 = randint_in_range(shape, dtype, low=1, high=7).to(flag_gems.device)
+    ref_inp1 = to_reference(inp1)
+    ref_inp2 = to_reference(inp2)
+
+    ref_out = torch.fmod(ref_inp1, ref_inp2)
+    res_out = flag_gems.fmod_tensor(inp1, inp2)
+
+    assert res_out.dtype == ref_out.dtype
     gems_assert_close(res_out, ref_out, dtype)
 
 
@@ -108,7 +128,15 @@ def test_fmod_scalar_inplace_byte(shape, dtype):
     inp1 = torch.randint(1, 100, shape, dtype=dtype, device=flag_gems.device)
     ref_inp1 = to_reference(inp1.clone())
 
-    torch.fmod(ref_inp1, 3, out=ref_inp1)
+    if flag_gems.vendor_name == "kunlunxin":
+        # KLX XDNN has no int8/uint8 fmod kernel, so the native in-place
+        # reference is unavailable on device (XDNN_UNIMPLEMENTED). Compute the
+        # same-interface reference on CPU; the candidate still runs on device
+        # and every assertion below is unchanged.
+        ref_inp1 = ref_inp1.cpu()
+        torch.fmod(ref_inp1, 3, out=ref_inp1)
+    else:
+        torch.fmod(ref_inp1, 3, out=ref_inp1)
     res_out = flag_gems.fmod_scalar_(inp1, 3)
 
     assert res_out.dtype == ref_inp1.dtype
