@@ -361,7 +361,7 @@ _unsafe_index_put_func = UnsafeIndexPutFunction()
 
 
 def unsafe_index_put(inp, indices, values, accumulate=False):
-    logger.debug("GEMS_ENFLAME UNSAFE_INDEX_PUT")
+    logger.debug("GEMS_ENFLAME_GCU400 UNSAFE_INDEX_PUT")
 
     # The accumulation path (accumulate=True) uses tl.atomic_add to accumulate in place in the input dtype:
     # native atomic adds for fp16/bf16 round to low precision after every add; with repeated indices (especially when a

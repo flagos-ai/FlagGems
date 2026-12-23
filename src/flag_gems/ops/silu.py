@@ -317,6 +317,7 @@ def silu_forward(x):
 
 
 def silu(self):
+    logger.debug("GEMS SILU")
     if torch.is_grad_enabled() and self.requires_grad:
         return PointwiseBackwardFunction.apply(self)
     return _silu_forward_impl(self)
@@ -327,7 +328,7 @@ def silu_backward(grad_output, self):
 
 
 def silu_(A):
-    logger.debug("GEMS SILU__FORWARD")
+    logger.debug("GEMS SILU_")
     out = silu_forward(A, out0=A)
     return out
 

@@ -47,7 +47,7 @@ def sub_func_scalar_tensor(x, y, alpha, inplace):
 
 
 def sub(A, B, *, alpha=1):
-    logger.debug("GEMS_TSINGMICRO SUB")
+    logger.debug("GEMS_TSINGMICRO_TX82 SUB")
     A_is_complex = (isinstance(A, torch.Tensor) and A.is_complex()) or isinstance(
         A, complex
     )
@@ -98,7 +98,7 @@ def sub(A, B, *, alpha=1):
 
 
 def sub_(A, B, *, alpha=1):
-    logger.debug("GEMS_TSINGMICRO SUB_")
+    logger.debug("GEMS_TSINGMICRO_TX82 SUB_")
     if isinstance(B, torch.Tensor):
         return sub_func(A, B, alpha, True, out0=A)
     else:

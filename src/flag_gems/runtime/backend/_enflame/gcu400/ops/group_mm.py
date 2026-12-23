@@ -433,7 +433,7 @@ def _block_ptr_aligned(A, B, C) -> bool:
 
 
 def group_mm(A: torch.Tensor, B: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME GROUP_MM")
+    logger.debug("GEMS_ENFLAME_GCU400 GROUP_MM")
     assert A.dim() == 2
     assert B.dim() == 3
     M, K = A.shape

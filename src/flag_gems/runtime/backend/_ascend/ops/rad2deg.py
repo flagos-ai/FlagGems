@@ -54,11 +54,14 @@ The GM operand of tle.dsa.copy must be a pointer *tensor*; a scalar-offset
 pointer (`x_ptr + base`) fails to legalize on this toolchain.
 """
 
+import logging
+
 import torch
-import torch_npu  # noqa: F401  (must be imported before triton in this environment)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 8192
 _TINY = 64
@@ -116,6 +119,7 @@ def _rad2deg_tiny(x_ptr, out_ptr, n, BLOCK: tl.constexpr):
 
 def rad2deg(A, out=None):
     """Elementwise radians -> degrees. Returns a tensor with A's shape."""
+    logger.debug("GEMS_ASCEND RAD2DEG")
     if A.is_floating_point():
         odt = A.dtype
     else:

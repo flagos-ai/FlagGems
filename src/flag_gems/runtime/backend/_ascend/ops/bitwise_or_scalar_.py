@@ -28,11 +28,15 @@ load+OR path still serves every other scalar), not a bypass: the kernel still
 writes every output byte on the device.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # Tile budget in bytes; per-dtype element count = _TILE_BYTES // element_size.
 _TILE_BYTES = 32768
@@ -87,6 +91,7 @@ def _bor_scalar_inplace_kernel(a_ptr, n, s, TILE: tl.constexpr, SPLAT: tl.conste
 
 
 def bitwise_or_scalar_(A, B):
+    logger.debug("GEMS_ASCEND BITWISE_OR_SCALAR_")
     s = int(B.item()) if torch.is_tensor(B) else int(B)
     is_bool = A.dtype == torch.bool
     if is_bool:

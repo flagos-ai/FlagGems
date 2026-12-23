@@ -118,7 +118,7 @@ class AcosFunction(torch.autograd.Function):
 
 
 def acos(x):
-    logger.debug("GEMS ACOS_FORWARD")
+    logger.debug("GEMS ACOS")
     if torch.is_grad_enabled() and x.requires_grad and not x.is_complex():
         return AcosFunction.apply(x)
     return acos_kernel(x)

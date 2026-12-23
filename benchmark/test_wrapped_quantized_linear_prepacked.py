@@ -16,7 +16,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops._wrapped_linear_prepack import unpack_linear_weight
 
 from . import base
 
@@ -30,7 +29,7 @@ def torch_wrapped_quantized_linear_prepacked(
     output_zero_point,
     out_channel,
 ):
-    weight, metadata, bias = unpack_linear_weight(packed_weight, out_channel)
+    weight, metadata, bias = flag_gems.unpack_linear_weight(packed_weight, out_channel)
     quantized_input = torch.clamp(
         torch.round(input / input_scale) + input_zero_point, 0, 255
     )

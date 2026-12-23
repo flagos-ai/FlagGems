@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -42,17 +43,17 @@ def eq_func(x, y):
     return result.to(tl.float32)
 
 
-def eq_(A, B):
-    logger.debug("GEMS EQ_")
-    eq_func(A, B, out0=A)
-    return A
-
-
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def eq_func_scalar(x, y):
     # See eq_func: exact comparison per operand class, widened to float32 so
-    # the result stores cleanly into a float8 self tensor.
+    # the result stores cleanly into a float8 self tensor. The scalar operand
+    # may be marked do_not_specialize, so the branch is resolved at runtime
+    # and both arms are compiled: cast fp8 inputs to float32 up front, because
+    # Triton cannot cast fp8 values to int64 and the integer arm would fail
+    # to build for a float8 self tensor.
+    if x.dtype == tl.float8e4nv or x.dtype == tl.float8e5:
+        x = x.to(tl.float32)
     if x.dtype.is_fp64() or y.dtype.is_fp64():
         result = x.to(tl.float64) == y.to(tl.float64)
     elif x.dtype.is_floating():
@@ -62,7 +63,13 @@ def eq_func_scalar(x, y):
     return result.to(tl.float32)
 
 
+def eq_(A, B):
+    logger.debug("GEMS EQ_")
+    eq_func(A, B, out0=A)
+    return A
+
+
 def eq_scalar_(A, B):
     logger.debug("GEMS EQ_SCALAR_")
-    eq_func_scalar(A, B, out0=A)
+    eq_func_scalar(A, wrap_scalar_to_dtype(B, A.dtype), out0=A)
     return A
