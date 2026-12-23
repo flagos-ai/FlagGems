@@ -160,12 +160,14 @@ def test_lu_solve_out_non_contiguous(dtype):
 def test_lu_solve_dtype_mismatch():
     n, nrhs = 4, 2
     B, LU, pivots = _make_inputs(n, nrhs, torch.float32)
-    if flag_gems.vendor_name == "kunlunxin":
-        # P800 has no float64: torch silently keeps .double() in float32 here,
-        # so the mismatched operand has to be built with a 16-bit float dtype.
+    if utils.fp64_is_supported:
+        mismatched = LU.double()
+    elif utils.bf16_is_supported:
+        # Devices without float64 (e.g. P800, Ascend) silently keep .double()
+        # in float32, so the mismatched operand uses a 16-bit float dtype.
         mismatched = LU.to(torch.bfloat16)
     else:
-        mismatched = LU.double()
+        mismatched = LU.to(torch.float16)
     assert mismatched.dtype != B.dtype
     with pytest.raises(ValueError, match="same dtype"):
         flag_gems.lu_solve(B, mismatched, pivots)
