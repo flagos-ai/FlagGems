@@ -23,6 +23,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import device
+from flag_gems.utils.cann_version import get_cann_version
 
 try:
     from triton.knobs import autotuning as _autotuning_knobs
@@ -34,8 +35,6 @@ logger = logging.getLogger(__name__)
 
 _COMPENSATED_DV_PRECISION = "split"
 if device.vendor_name == "ascend":
-    from torch_npu.npu.utils import get_cann_version
-
     # CANN 9.1.1 miscompiles the FP32 dV dot. Keep IEEE accumulation on
     # toolchains where it works, particularly for causal attention.
     _COMPENSATED_DV_PRECISION = (
@@ -1086,6 +1085,21 @@ def _get_bias_strides_varlen(bias):
     return bias.stride(0), bias.stride(1), bias.stride(2)
 
 
+def _is_varlen(cu_seq_q, cu_seq_k):
+    """Whether cumulative sequence arrays describe a packed (varlen) batch.
+
+    Dense callers encode "no cumulative sequence array" either as ``None`` or,
+    like the cuDNN SDPA forward, as an empty placeholder tensor. Treat both as
+    dense so a dense backward never takes the packed THD path.
+    """
+    return (
+        cu_seq_q is not None
+        and cu_seq_k is not None
+        and cu_seq_q.numel() > 0
+        and cu_seq_k.numel() > 0
+    )
+
+
 def flash_attn_backward(
     dOut,
     Q,
@@ -1112,7 +1126,7 @@ def flash_attn_backward(
     if is_dropout and dropout_p > 0.0 and rng_state is None:
         raise ValueError("开启 dropout 时，必须传入 rng_state")
 
-    is_varlen = (cu_seq_q is not None) and (cu_seq_k is not None)
+    is_varlen = _is_varlen(cu_seq_q, cu_seq_k)
 
     if is_varlen:
         Total_Q, H_q, Head_Dim = Q.shape
@@ -2083,7 +2097,9 @@ def _aten_flash_backward(
         if (max_q == 0 and total_q) or (max_k == 0 and key.shape[0]):
             raise ValueError("nonempty packed inputs need nonzero maximum lengths")
     else:
-        if cum_seq_q is not None or cum_seq_k is not None:
+        if (cum_seq_q is not None and cum_seq_q.numel() > 0) or (
+            cum_seq_k is not None and cum_seq_k.numel() > 0
+        ):
             raise ValueError(
                 "dense tensors require undefined cumulative sequence arrays"
             )
@@ -2390,7 +2406,7 @@ def scaled_dot_product_flash_attention_backward(
     logger.debug("GEMS SCALED_DOT_PRODUCT_FLASH_ATTENTION_BACKWARD")
     is_dropout = dropout_p > 0.0
     rng_tuple = _parse_philox(philox_seed, philox_offset) if is_dropout else None
-    use_varlen = (cum_seq_q is not None) and (cum_seq_k is not None)
+    use_varlen = _is_varlen(cum_seq_q, cum_seq_k)
     # The opaque ATen entry and the flash backward kernels share the
     # (B, S, H, D) layout; tensors pass straight through. The log-sum-exp
     # arrives from the ATen forward in (B, H, S) already, so no transpose is
@@ -2461,7 +2477,9 @@ def scaled_dot_product_cudnn_attention_backward(
 
     is_dropout = dropout_p > 0.0
     rng_tuple = _parse_philox(philox_seed, philox_offset) if is_dropout else None
-    use_varlen = (cum_seq_q is not None) and (cum_seq_k is not None)
+    # The GEMS cuDNN forward returns empty cum_seq placeholders for dense
+    # inputs, so an emptiness check is required to keep this on the dense path.
+    use_varlen = _is_varlen(cum_seq_q, cum_seq_k)
 
     dQ_bshd, dK_bshd, dV_bshd, dBias = flash_attn_backward(
         grad_out_bshd,
@@ -2531,7 +2549,7 @@ def efficient_attention_backward(
 
     is_dropout = dropout_p > 0.0
     rng_tuple = _parse_philox(philox_seed, philox_offset) if is_dropout else None
-    use_varlen = (cu_seqlens_q is not None) and (cu_seqlens_k is not None)
+    use_varlen = _is_varlen(cu_seqlens_q, cu_seqlens_k)
     return flash_attn_backward(
         grad_out_,
         query,
