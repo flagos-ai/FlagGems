@@ -588,19 +588,30 @@ def _linalg_solve_ex(A, B, *, left=True, check_errors=False):
         )
 
     LU = torch.empty_like(A_work)
-    X = torch.empty_like(B_work)
     pivots = torch.empty((batch, n), dtype=torch.int32, device=A.device)
     info = torch.empty(batch, dtype=torch.int32, device=A.device)
 
     # nrhs counts the vectorized right-hand side columns: B's own columns for
     # AX = B, and its rows for XA = B, where the kernel walks B transposed.
     nrhs = cols if left else rows
+    x_transposed = False
     if left:
+        X = torch.empty_like(B_work)
         b_row_stride, b_col_stride = B_work.stride(1), B_work.stride(2)
         x_row_stride, x_col_stride = X.stride(1), X.stride(2)
     else:
         b_row_stride, b_col_stride = B_work.stride(2), B_work.stride(1)
-        x_row_stride, x_col_stride = X.stride(2), X.stride(1)
+        if runtime.device.vendor_name == "ascend":
+            # Ascend's Triton keeps the RHS vector in vector registers and
+            # reads stale values when the lanes are strided (column-major X)
+            # and only the first lane is active (nrhs == 1); give the scratch
+            # a contiguous transposed layout so the lane stride is 1.
+            X = torch.empty((batch, n, rows), dtype=B_work.dtype, device=B_work.device)
+            x_transposed = True
+            x_row_stride, x_col_stride = X.stride(1), X.stride(2)
+        else:
+            X = torch.empty_like(B_work)
+            x_row_stride, x_col_stride = X.stride(2), X.stride(1)
 
     # BLOCK_N covers all n columns of A, BLOCK_K all nrhs columns (powers of 2)
     block_n = max(4, 1 << (n - 1).bit_length())
@@ -652,7 +663,10 @@ def _linalg_solve_ex(A, B, *, left=True, check_errors=False):
         _raise_singular(info)
 
     result_shape = batch_shape + (rows, cols)
-    result = X if X.shape == result_shape else X.reshape(result_shape)
+    if x_transposed:
+        result = X.transpose(1, 2).contiguous().reshape(result_shape)
+    else:
+        result = X if X.shape == result_shape else X.reshape(result_shape)
     if vector_rhs:
         result = result.squeeze(-1)
 
