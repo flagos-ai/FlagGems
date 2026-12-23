@@ -34,6 +34,8 @@ from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
+_ASCEND_MAX_GRID = 65535
+
 
 def _bias_grad(bias, grad, beta):
     plan = _bias_reduction(bias, grad)
@@ -52,16 +54,22 @@ def _bias_grad(bias, grad, beta):
     size = grad.shape[1 if sum_rows else 0]
     block = min(32, triton.next_power_of_2(size))
     out = torch.empty(bias.shape, dtype=grad.dtype, device=grad.device)
+    chunk_elems = _ASCEND_MAX_GRID * block
+    out_flat = out.reshape(-1)
     with torch_device_fn.device(grad.device):
-        _sparse_addmm_bias_reduce_kernel[(triton.cdiv(size, block),)](
-            grad,
-            out,
-            beta,
-            *grad.shape,
-            *grad.stride(),
-            SUM_ROWS=sum_rows,
-            BLOCK=block,
-        )
+        for start in range(0, size, chunk_elems):
+            end = min(start + chunk_elems, size)
+            grad_slice = grad[:, start:end] if sum_rows else grad[start:end, :]
+            out_slice = out_flat[start:end]
+            _sparse_addmm_bias_reduce_kernel[(triton.cdiv(end - start, block),)](
+                grad_slice,
+                out_slice,
+                beta,
+                *grad_slice.shape,
+                *grad_slice.stride(),
+                SUM_ROWS=sum_rows,
+                BLOCK=block,
+            )
     return out
 
 

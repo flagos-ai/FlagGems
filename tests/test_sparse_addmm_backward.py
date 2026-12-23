@@ -283,6 +283,31 @@ def test_sparse_addmm_backward_expanded_grad(bias_kind, m, n):
 
 
 @pytest.mark.sparse_addmm_backward
+def test_sparse_addmm_backward_large_vector_bias():
+    """Vector bias spanning >65,535 tiles of 32 columns must chunk cleanly."""
+    device = flag_gems.device
+    dtype = torch.float32
+    m, n = 2, 1 << 21
+    mat1 = _make_sparse(m, 1, dtype, device, 0.5, "csr")
+    mat2 = torch.zeros((1, n), dtype=dtype, device=device)
+    bias = torch.zeros((n,), dtype=dtype, device=device)
+    grad = torch.empty((m, n), dtype=dtype, device=device)
+    grad[0].fill_(1.0)
+    grad[1].fill_(2.0)
+    tail = torch.arange(64, dtype=dtype, device=device)
+    grad[0, -64:] = tail
+    grad[1, -64:] = tail * 0.5
+
+    actual, _, _ = flag_gems.sparse_addmm_backward(
+        grad, bias, mat1, mat2, beta=2.0, needs_input_grad=(True, False, False)
+    )
+    assert actual.shape == (n,)
+    expected_tail = (tail * 1.5 * 2.0).cpu()
+    utils.gems_assert_close(actual[-64:], expected_tail, dtype)
+    utils.gems_assert_close(actual[:64], torch.full((64,), 6.0, dtype=dtype), dtype)
+
+
+@pytest.mark.sparse_addmm_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_sparse_addmm_backward_needs_input_grad(dtype):
     """Only requested inputs get a gradient; the others stay ``None``."""
