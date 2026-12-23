@@ -73,24 +73,35 @@ body:
     description: |
       Run the following and paste the full output.
       ```sh
-      python -c "
-      import flag_gems, torch, platform, sys, importlib
+      python - <<'PY'
+      import importlib
+      import os
+      import platform
+      import re
+      import subprocess
+      import sys
+
+      import flag_gems
+      import torch
 
       print('FlagGems:', flag_gems.__version__)
       print('PyTorch:', torch.__version__)
 
       for _pkg in ('flagtree', 'triton'):
-          _spec = importlib.util.find_spec(_pkg)
-          if _spec:
-              _m = importlib.import_module(_pkg)
-              _ver = getattr(_m, '__version__', None)
-              if _ver:
-                  print(f'{_pkg}:', _ver)
-                  break
+          try:
+              if importlib.util.find_spec(_pkg):
+                  _m = importlib.import_module(_pkg)
+                  _ver = getattr(_m, '__version__', None)
+                  if _ver:
+                      print(f'{_pkg}:', _ver)
+                      break
+          except Exception:
+              pass
 
       print('Python:', sys.version)
       print('Platform:', platform.platform())
 
+      # NVIDIA / AMD ROCm
       try:
           if torch.cuda.is_available():
               _cap = torch.cuda.get_device_capability(0)
@@ -98,10 +109,10 @@ body:
               print('Compute capability:', f'{_cap[0]}.{_cap[1]}')
               print('CUDA runtime:', torch.version.cuda)
               try:
-                  import subprocess as _sp
-                  _drv = _sp.check_output(
+                  _drv = subprocess.check_output(
                       ['nvidia-smi', '--query-gpu=driver_version',
-                       '--format=csv,noheader'], text=True).strip().splitlines()[0]
+                       '--format=csv,noheader'],
+                      text=True, stderr=subprocess.DEVNULL).strip().splitlines()[0]
                   print('Driver:', _drv)
               except Exception:
                   pass
@@ -118,19 +129,99 @@ body:
           except Exception:
               pass
 
+      # Huawei Ascend: torch_npu / CANN / NPU hardware / driver
       try:
           import torch_npu
           print('torch_npu:', torch_npu.__version__)
-          print('NPU:', torch_npu.npu.get_device_name(0))
+
+          _cann = getattr(torch.version, 'cann', None)
+          if not _cann:
+              for _mod_name in ('torch_npu.utils', 'torch_npu.npu.utils'):
+                  try:
+                      _probe = getattr(
+                          importlib.import_module(_mod_name),
+                          'get_cann_version', None)
+                      if _probe is not None:
+                          _cann = _probe()
+                          if _cann:
+                              break
+                  except Exception:
+                      continue
+          if not _cann:
+              _roots = (
+                  os.environ.get('ASCEND_HOME_PATH'),
+                  os.environ.get('ASCEND_TOOLKIT_HOME'),
+                  '/usr/local/Ascend/ascend-toolkit/latest',
+                  '/usr/local/Ascend/cann',
+              )
+              for _root in filter(None, _roots):
+                  try:
+                      with open(os.path.join(_root, 'opp', 'version.info')) as _f:
+                          _m = re.search(r'^Version=(\S+)', _f.read(), re.M)
+                      if _m:
+                          _cann = _m.group(1)
+                          break
+                  except OSError:
+                      pass
+          print('CANN:', _cann or 'unknown')
+
+          try:
+              _count = torch_npu.npu.device_count()
+          except Exception:
+              _count = 0
+
+          _driver = None
+          try:
+              with open('/usr/local/Ascend/driver/version.info') as _f:
+                  _m = re.search(r'^Version=(\S+)', _f.read(), re.M)
+              if _m:
+                  _driver = _m.group(1)
+          except OSError:
+              pass
+
+          _smi_out = None
+          if _driver is None or _count == 0:
+              try:
+                  _smi_out = subprocess.check_output(
+                      ['npu-smi', 'info'], text=True,
+                      stderr=subprocess.DEVNULL, timeout=15)
+              except Exception:
+                  pass
+          if _driver is None and _smi_out:
+              _m = re.search(r'npu-smi\s+(\S+)', _smi_out)
+              if _m:
+                  _driver = _m.group(1)
+          print('NPU driver:', _driver or 'unknown')
+          print('NPU count:', _count)
+
+          for i in range(_count):
+              try:
+                  _p = torch_npu.npu.get_device_properties(i)
+                  _mem = getattr(_p, 'total_memory', 0) / 1024**3
+                  _info = [getattr(_p, 'name', 'unknown'), f'{_mem:.1f} GiB']
+                  for _k in ('cube_core_num', 'vector_core_num'):
+                      if hasattr(_p, _k):
+                          _info.append(f'{_k}={getattr(_p, _k)}')
+                  if hasattr(_p, 'major') and hasattr(_p, 'minor'):
+                      _info.append(f'cc={_p.major}.{_p.minor}')
+                  print(f'NPU {i}:', ', '.join(_info))
+              except Exception as _exc:
+                  print(f'NPU {i}: <query failed: {_exc}>')
+
+          if _count == 0 and _smi_out:
+              print('npu-smi info:\n' + _smi_out.strip())
       except ImportError:
           pass
+      except Exception as _exc:
+          print('Ascend query error:', _exc)
 
+      # Moore Threads
       try:
           import torch_musa
           print('torch_musa:', torch_musa.__version__)
       except ImportError:
           pass
-      "
+      PY
       ```
     placeholder: Paste the output here.
   validations:
