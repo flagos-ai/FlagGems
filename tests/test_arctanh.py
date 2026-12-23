@@ -19,6 +19,16 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+# The byte_promote test builds its input with on-device ``inp % 3``, which
+# lowers to aclnnRemainderTensorScalar — unsupported for int8/uint8 on Ascend
+# (AclNN_Parameter_Error 161002) — and later cases hit further CANN gaps.
+# tools/ascend-daily-op-blacklist.txt already excludes this file from daily
+# runs, so apply the same exclusion on per-PR backend CI.
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="test_arctanh.py fails on Ascend (CANN 9.1.1 limitation)",
+)
+
 
 @pytest.mark.arctanh
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
