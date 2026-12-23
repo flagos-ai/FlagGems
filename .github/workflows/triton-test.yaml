@@ -69,7 +69,6 @@ jobs:
         with:
           sparse-checkout: |
             .github/backends.json
-            pyproject.toml
             .github/actions/resolve-nvidia-a100
           sparse-checkout-cone-mode: false
       - id: resolve
@@ -77,97 +76,29 @@ jobs:
         with:
           shard_index: ${{ inputs.shard_index }}
 
-      # The A100 container can lose access to its PyPI proxy. Stage wheels on
-      # the GitHub-hosted resolve runner using the A100 image's Python ABI.
-      - name: Set up wheelhouse Python
-        id: wheelhouse-python
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
-        continue-on-error: true
-        with:
-          python-version: '3.12'
-
-      - name: Download FlagGems build and test wheels
-        id: wheelhouse
-        if: steps.wheelhouse-python.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 10
-        run: |
-          python - <<'PYTHON'
-          import tomllib
-          from pathlib import Path
-
-          config = tomllib.loads(Path("pyproject.toml").read_text())
-          requirements = (
-              config["build-system"]["requires"]
-              + config["project"]["dependencies"]
-              + config["project"]["optional-dependencies"]["test"]
-          )
-          Path("wheelhouse-requirements.txt").write_text(
-              "\n".join(requirements) + "\n"
-          )
-          PYTHON
-          python -m pip download --only-binary=:all: \
-            --dest wheelhouse -r wheelhouse-requirements.txt
-
-      - name: Upload dependency wheelhouse
-        if: steps.wheelhouse.outcome == 'success'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
-        continue-on-error: true
-        timeout-minutes: 10
-        with:
-          name: a100-wheelhouse-${{ inputs.shard_index || 'pr' }}
-          path: wheelhouse/
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 3
-          overwrite: true
-
   test:
     needs: resolve
     concurrency:
       group: ${{ inputs.concurrency_group }}
       cancel-in-progress: true
-    # Temporary runner selection for PR #6810.
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 6810 && 'nvidia-a100-0' || needs.resolve.outputs.runs_on }}
+    runs-on: ${{ needs.resolve.outputs.runs_on }}
     container:
       image: ${{ needs.resolve.outputs.container_image }}
       options: ${{ needs.resolve.outputs.container_options }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        id: initial-checkout
         continue-on-error: true
         timeout-minutes: 20
       - uses: flagos-ai/FlagOps/actions/checkout-retry@main
-        if: steps.initial-checkout.outcome == 'failure'
-        timeout-minutes: 20
 
       - shell: bash
         run: tools/gpu_check_nvidia.sh
 
-      - name: Download dependency wheelhouse
-        id: dependency-wheelhouse
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
-        continue-on-error: true
-        timeout-minutes: 10
-        with:
-          name: a100-wheelhouse-${{ inputs.shard_index || 'pr' }}
-          path: ${{ runner.temp }}/flaggems-wheelhouse
-
       - name: Install FlagGems and test dependencies
-        timeout-minutes: 20
         shell: bash
-        env:
-          WHEELHOUSE: ${{ runner.temp }}/flaggems-wheelhouse
-          WHEELHOUSE_READY: ${{ steps.dependency-wheelhouse.outcome == 'success' }}
         # Keep the image's torch/triton; the base and [test] extras do not pin them.
-        run: |
-          if [[ "$WHEELHOUSE_READY" == "true" ]]; then
-            python3 -m pip install --no-index --find-links "$WHEELHOUSE" -e ".[test]"
-          else
-            echo "::warning::Dependency wheelhouse unavailable; trying the configured PyPI index"
-            python3 -m pip install --timeout 30 --retries 2 -e ".[test]"
-          fi
+        run: pip install -e ".[test]"
 
       - name: Precompile flag_gems Python bytecode
         if: ${{ inputs.daily }}
