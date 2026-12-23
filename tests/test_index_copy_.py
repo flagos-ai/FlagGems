@@ -97,6 +97,7 @@ def test_index_copy__duplicate_indices(dtype):
         res_out[2].cpu(), torch.full_like(res_out[2].cpu(), 5.0), dtype=dtype
     )
 
+
 def _cache_planes(raw, layout):
     if layout == "dense":
         return [
@@ -134,8 +135,6 @@ def _cache_backing(layout, device):
         ),
     ],
 )
-
-
 def test_index_copy_int32_dim0_views(layout):
     inp = _cache_backing(layout, flag_gems.device)
     ref_inp = _cache_backing(layout, "cpu")

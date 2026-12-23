@@ -56,10 +56,11 @@ def generate_index_copy_kernel(
     with code.indent():
         if rank > 0:
             code.writeline("index,")
+            code.writeline("last_writer,")
             code.writeline("src,")
             code.writeline("out,")
             code.writeline("N,")
-            code.writeline("index_numel,")
+
             code.writeline("inp_numel: tl.constexpr,")
             code.writeline("inp_stride_dim: tl.constexpr,")
             code.writeline("inp_shape_dim: tl.constexpr,")
@@ -109,25 +110,16 @@ def generate_index_copy_kernel(
                 '"index value out of bounds: 0 <= index < self.size(dim)")'
             )
 
-            # CPU ATen applies the copies in order, so with a repeated
-            # index the LAST source position wins. A parallel kernel cannot
-            # order programs, so each element abstains when any LATER index
-            # position maps to the same destination. Vectorized: load the
-            # entire index vector as a block and test in one shot.
-            code.writeline("BLOCK_INDEX: tl.constexpr = 1024")
-            code.writeline("is_last = mask & valid_index")
-            code.writeline("for j_start in range(0, index_numel, BLOCK_INDEX):")
-            with code.indent():
-                code.writeline("j_off = j_start + tl.arange(0, BLOCK_INDEX)")
-                code.writeline("j_mask = j_off < index_numel")
-                code.writeline(
-                    "j_idx = tl.load(index + j_off, mask=j_mask, other=-1).to(tl.int64)"
-                )
-                code.writeline(
-                    "dup_later = (j_off[None, :] > dim_idx[:, None]) & (j_idx[None, :] == src_dim_idx[:, None]) & j_mask[None, :]"
-                )
-                code.writeline("has_dup = tl.sum(dup_later.to(tl.int32), axis=1) > 0")
-                code.writeline("is_last = is_last & (~has_dup)")
+            # CPU ATen applies the copies in order, so with a repeated index the
+            # LAST source position wins. A parallel kernel cannot order programs,
+            # so the wrapper precomputes a per-index-position "is the last writer"
+            # mask on the host (a scatter over positions) and the kernel only
+            # loads it — one extra byte per index entry, no in-kernel scan, and
+            # the semantics are identical on every backend (the in-kernel
+            # vectorized scan misbehaved on Ascend CANN for bf16 inputs).
+            code.writeline(
+                "is_last_pos = tl.load(last_writer + dim_idx, mask=mask, other=0) > 0"
+            )
 
             code.writeline(
                 "input_idx = (src_offset + "
@@ -136,7 +128,7 @@ def generate_index_copy_kernel(
             )
 
             code.writeline("input_mask = (input_idx >= 0) & (input_idx < inp_numel)")
-            code.writeline("store_mask = mask & valid_index & input_mask & is_last")
+            code.writeline("store_mask = mask & valid_index & input_mask & is_last_pos")
             code.writeline("src_val = tl.load(src + src_offset, mask=mask, other=0)")
             code.writeline("tl.store(out + input_idx, src_val, mask=store_mask)")
 
@@ -150,6 +142,7 @@ def parameter_for_wrapper() -> str:
     parameters: List[str] = []
     parameters.append("out")
     parameters.append("index")
+    parameters.append("last_writer")
     parameters.append("src")
     parameters.append("dim")
     parameters.append("inp_stride_dim")
@@ -190,7 +183,7 @@ def generate_destination_passing_wrapper(
         code.writeline(kernel_launch)
         with code.indent():
             code.writeline(
-                "index, src, out, N, index.numel(), inp_numel, inp_stride_dim, inp_shape_dim, src_shape_dim, delta, "
+                "index, last_writer, src, out, N, inp_numel, inp_stride_dim, inp_shape_dim, src_shape_dim, delta, "
             )
             if rank > 0:
                 s = ", ".join(f"src_strides[{i}]" for i in range(rank))
@@ -211,8 +204,8 @@ def generate_code(
     kernel_name: str,
     code: IndentedBuffer,
 ) -> IndentedBuffer:
-    # inputs: [out, index, src, dim, inp_stride_dim, inp_shape_dim, src_shape_dim, delta, N, inp.numel()]
-    shape = inputs[2].shape
+    # inputs: [out, index, last_writer, src, dim, inp_stride_dim, inp_shape_dim, src_shape_dim, delta, N, inp.numel()]
+    shape = inputs[3].shape
     rank = len(shape)
 
     code = generate_imports(code)
@@ -265,7 +258,7 @@ class IndexCopyFunction:
     def arg_key(self, *args) -> int:
         # Cache per rank: shape and stride are passed to Triton as
         # tl.constexpr, so Triton specializes the kernel on its own.
-        src = args[2]
+        src = args[3]
         return src.ndim
 
 
@@ -312,6 +305,24 @@ def _clone_without_copy_dispatch(inp):
     return out
 
 
+def _last_writer_mask(index):
+    """Per-index-position mask: 1 if this position is the LAST occurrence of
+    its index value (CPU ATen's last-writer semantics for duplicates).
+
+    scatter_reduce with amax is deterministic under duplicate indices (a
+    plain scatter_ is not): the table holds each value's largest position,
+    and a position is the last writer exactly when it equals that entry.
+    """
+    n = index.numel()
+    idx64 = index.to(torch.int64)
+    positions = torch.arange(n, device=index.device, dtype=torch.int64)
+    table = torch.full(
+        (int(index.max().item()) + 1,), -1, dtype=torch.int64, device=index.device
+    )
+    table.scatter_reduce_(0, idx64, positions, reduce="amax")
+    return (positions == table[idx64]).to(torch.uint8)
+
+
 def _index_copy_forward(inp, dim, index, src):
     assert -inp.ndim <= dim < inp.ndim, "Invalid dim"
     dim %= inp.ndim
@@ -334,9 +345,11 @@ def _index_copy_forward(inp, dim, index, src):
     with torch_device_fn.device(inp.device):
         out = _clone_without_copy_dispatch(inp)
         if N > 0:
+            last_writer = _last_writer_mask(index)
             _index_copy_func(
                 out,
                 index,
+                last_writer,
                 src,
                 dim,
                 inp_stride_dim,
@@ -405,6 +418,7 @@ def index_copy_(inp, dim, index, src):
             _index_copy_func(
                 inp,
                 index,
+                _last_writer_mask(index),
                 src,
                 dim,
                 inp_stride_dim,
