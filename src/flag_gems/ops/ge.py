@@ -19,7 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
-from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
+from flag_gems.utils.scalar_utils import comparison_scalar
 
 logger = logging.getLogger(__name__)
 
@@ -70,4 +70,4 @@ def ge(A, B):
 
 def ge_scalar(A, B):
     logger.debug("GEMS GE_SCALAR")
-    return ge_func_scalar(A, wrap_scalar_to_dtype(B, A.dtype))
+    return ge_func_scalar(A, comparison_scalar(B, A.dtype))
