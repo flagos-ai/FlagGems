@@ -54,9 +54,36 @@ def conv2d_output_size(
     return (in_size + 2 * padding - dilation * (kernel_size - 1) - 1) // stride + 1
 
 
+def _prune_narrow_conv2d_configs(configs, named_args, **kwargs):
+    if runtime.device.vendor_name != "nvidia":
+        return configs
+
+    # Forward (also used for dInput) takes total output channels, whereas
+    # dWeight already receives the channel count per group.
+    args = {**named_args, **kwargs}
+    if args["out_c"] // args.get("groups", 1) > 32:
+        return configs
+    if "weight_c" in args:
+        rows = args["in_n"] * args["out_height"] * args["out_width"]
+        row_block = "BLOCK_NI_HO_WO"
+    else:
+        rows = args["input_c"] * args["weight_height"] * args["weight_width"]
+        row_block = "BLOCK_CI_HK_WK"
+
+    # The smallest NVIDIA tile is 32x32. Wider tiles issue extra dot work
+    # on masked columns without reducing the grid, and are costly to JIT.
+    max_rows = max(32, triton.next_power_of_2(rows))
+    return [
+        cfg
+        for cfg in configs
+        if cfg.kwargs["BLOCK_CO"] <= 32 and cfg.kwargs[row_block] <= max_rows
+    ]
+
+
 @libentry()
 @triton.autotune(
     configs=runtime.get_tuned_config("conv2d_forward"),
+    prune_configs_by={"early_config_prune": _prune_narrow_conv2d_configs},
     key=[
         "in_n",
         "weight_c",
@@ -208,6 +235,7 @@ def conv2d_forward_kernel(
 @libentry()
 @triton.autotune(
     configs=runtime.get_tuned_config("conv2d_backward_weight"),
+    prune_configs_by={"early_config_prune": _prune_narrow_conv2d_configs},
     key=[
         "in_n",
         "input_height",
