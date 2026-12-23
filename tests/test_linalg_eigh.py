@@ -1237,6 +1237,10 @@ def test_linalg_eigh_backward_requires_grad_mode(dtype):
 @utils._SKIP_COMPLEX
 def test_linalg_eigh_backward_complex_not_implemented():
     """The complex eigenvector gradient is phase-ambiguous; both sides refuse."""
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        # Native device-side autograd on complex linalg.eigh aborts the process here.
+        pytest.skip("enflame device-side complex eigh backward aborts the process")
+
     inp = _make_eigh_input((4, 4), torch.complex64)
     # On kunlunxin the native complex eigh backward stops earlier in an
     # unsupported complex matmul, so evaluate the native reference contract on

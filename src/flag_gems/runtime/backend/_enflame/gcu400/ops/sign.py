@@ -54,16 +54,19 @@ def sign_flat_kernel(
         offsets = block_id * BLOCK + arange
         mask = offsets < n_elements
 
-        x = tl.load(x_ptr + offsets, mask=mask, other=0)
+        # other=0.0: an int sentinel turns the fp8 load default into an int32 -> fp8 cast, rejected here.
+        x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
 
         if IS_BOOL:
             result = x
         else:
             # For real dtypes: sign(x) = 1 if x>0, -1 if x<0, 0 if x==0
             # NaN: x>0 and x<0 both False -> 0-0=0 (matches torch.sign)
-            pos = x > 0
-            neg = x < 0
-            result = pos.to(x.dtype) - neg.to(x.dtype)
+            # fp32 math: fp8 subtraction and int1 -> fp8 stores are rejected on this backend.
+            xf = x.to(tl.float32)
+            pos = xf > 0
+            neg = xf < 0
+            result = pos.to(tl.float32) - neg.to(tl.float32)
 
         tl.store(out_ptr + offsets, result, mask=mask)
 
