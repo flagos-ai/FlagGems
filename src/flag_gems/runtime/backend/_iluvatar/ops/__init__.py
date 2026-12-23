@@ -15,6 +15,7 @@
 import importlib
 
 from ..utils.pointwise_dynamic import ModuleGenerator
+from ._conj import _conj
 from ._ctc_loss import _ctc_loss, _ctc_loss_out
 from ._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
 from ._flash_attention_forward import _flash_attention_forward
@@ -63,9 +64,18 @@ from .flash_attention_backward import (
     flash_attention_backward,
     scaled_dot_product_cudnn_attention_backward,
 )
-from .float_power_scalar_tensor import float_power_scalar_tensor
-from .float_power_tensor_scalar import float_power_tensor_scalar
-from .float_power_tensor_tensor import float_power_tensor_tensor
+from .float_power_scalar_tensor import (
+    float_power_scalar_tensor,
+    float_power_scalar_tensor_out,
+)
+from .float_power_tensor_scalar import (
+    float_power_tensor_scalar,
+    float_power_tensor_scalar_out,
+)
+from .float_power_tensor_tensor import (
+    float_power_tensor_tensor,
+    float_power_tensor_tensor_out,
+)
 from .fractional_max_pool2d_backward import fractional_max_pool2d_backward
 from .gcd_ import gcd_
 from .greater_ import greater_
@@ -185,6 +195,7 @@ __all__ = [
     "_batch_norm_with_update_functional",
     "_cholesky_solve_helper",
     "_compute_linear_combination",
+    "_conj",
     "_conv_depthwise2d",
     "_ctc_loss",
     "_ctc_loss_out",
@@ -234,8 +245,11 @@ __all__ = [
     "feature_dropout",
     "flash_attention_backward",
     "float_power_scalar_tensor",
+    "float_power_scalar_tensor_out",
     "float_power_tensor_scalar",
+    "float_power_tensor_scalar_out",
     "float_power_tensor_tensor",
+    "float_power_tensor_tensor_out",
     "fractional_max_pool2d_backward",
     "gcd_",
     "greater_",
