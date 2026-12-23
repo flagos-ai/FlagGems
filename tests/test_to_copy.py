@@ -179,21 +179,19 @@ def test_to_copy_dtype_cast(shape, target_dtype):
     "memory_format",
     [torch.preserve_format, torch.contiguous_format],
 )
-def test_to_copy_preserve_strides(memory_format):
+@pytest.mark.parametrize("step", [1, 2])
+def test_to_copy_preserve_strides(memory_format, step):
     base = torch.randn((8, 16), dtype=torch.float32, device=flag_gems.device)
-    x = base.transpose(0, 1)[::2]
-    ref_x = utils.to_reference(x)
-    ref_out = torch.ops.aten._to_copy(
-        ref_x,
-        dtype=ref_x.dtype,
-        memory_format=memory_format,
-    )
-    res_out = flag_gems.to_copy(
-        x,
-        dtype=x.dtype,
-        memory_format=memory_format,
-    )
-    utils.gems_assert_equal(res_out, ref_out)
+    x = base.transpose(0, 1)[::step]
+    # torch-npu 2.10 can return x for a same-dtype call without a device.
+    # Compare fresh allocations on the same backend before any CPU transfer.
+    kwargs = dict(dtype=x.dtype, device=x.device, memory_format=memory_format)
+    ref_out = torch.ops.aten._to_copy(x, **kwargs)
+    res_out = flag_gems.to_copy(x, **kwargs)
+    assert not torch._C._is_alias_of(ref_out, x)
+    assert not torch._C._is_alias_of(res_out, x)
+    assert res_out.device == x.device
+    utils.gems_assert_equal(res_out, utils.to_reference(ref_out))
     if memory_format is torch.preserve_format:
         assert res_out.stride() == ref_out.stride()
     else:
