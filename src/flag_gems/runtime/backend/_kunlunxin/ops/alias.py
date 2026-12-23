@@ -35,6 +35,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.alias import alias_backward as _generic_alias_backward
+from flag_gems.runtime import torch_device_fn
 
 from ..utils.tle_copy import _TL_DTYPE, CORE_NUM, LM_BYTES_PER_CORE, tle_dma_available
 
@@ -68,11 +69,16 @@ def alias_backward_kernel(src_desc, dst_desc, BLOCK: tl.constexpr, DTYPE: tl.con
 
 
 @triton.jit
-def alias_backward_flat_kernel(src_ptr, dst_ptr, n_elements, BLOCK: tl.constexpr):
+def alias_backward_flat_kernel(
+    src_ptr, dst_ptr, n_elements, BLOCK: tl.constexpr, NEGATE: tl.constexpr
+):
     pid = tl.program_id(0)
     offsets = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < n_elements
-    tl.store(dst_ptr + offsets, tl.load(src_ptr + offsets, mask=mask), mask=mask)
+    value = tl.load(src_ptr + offsets, mask=mask)
+    if NEGATE:
+        value = -value
+    tl.store(dst_ptr + offsets, value, mask=mask)
 
 
 def _tile_block(x: torch.Tensor, out: torch.Tensor):
@@ -108,22 +114,24 @@ def alias_backward(grad_output):
     n = grad_output.numel()
     if n == 0:
         return out
-    block = _tile_block(grad_output, out)
-    if block is not None:
-        alias_backward_kernel[(n // block,)](
-            TensorDescriptor.from_tensor(grad_output.view(-1), [block]),
-            TensorDescriptor.from_tensor(out.view(-1), [block]),
-            block,
-            _TL_DTYPE[grad_output.dtype],
-        )
-        return out
-    if grad_output.is_contiguous() and grad_output.dtype in _TL_DTYPE:
-        flat_block = min(_FLAT_BLOCK, triton.next_power_of_2(n))
-        alias_backward_flat_kernel[(triton.cdiv(n, flat_block),)](
-            grad_output.view(-1), out.view(-1), n, BLOCK=flat_block
-        )
-        return out
-    return _generic_alias_backward(grad_output)
+    with torch_device_fn.device(grad_output.device):
+        negative = grad_output.is_neg()
+        block = None if negative else _tile_block(grad_output, out)
+        if block is not None:
+            alias_backward_kernel[(n // block,)](
+                TensorDescriptor.from_tensor(grad_output.view(-1), [block]),
+                TensorDescriptor.from_tensor(out.view(-1), [block]),
+                block,
+                _TL_DTYPE[grad_output.dtype],
+            )
+            return out
+        if grad_output.is_contiguous() and grad_output.dtype in _TL_DTYPE:
+            flat_block = min(_FLAT_BLOCK, triton.next_power_of_2(n))
+            alias_backward_flat_kernel[(triton.cdiv(n, flat_block),)](
+                grad_output.view(-1), out.view(-1), n, BLOCK=flat_block, NEGATE=negative
+            )
+            return out
+    return _generic_alias_backward(grad_output.resolve_neg())
 
 
 class AliasFunction(torch.autograd.Function):

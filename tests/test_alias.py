@@ -373,3 +373,14 @@ def test_alias_view_non_contiguous():
     assert res.data_ptr() == inp.data_ptr()
     assert res.stride() == inp.stride()
     utils.gems_assert_equal(res, inp.cpu())
+
+
+@pytest.mark.alias_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin regression")
+@pytest.mark.parametrize("n", [4096, 1048576])
+def test_alias_backward_negative_view(n):
+    x = torch.ones(n, device=flag_gems.device)
+    g = torch._neg_view(x)
+    out = flag_gems.alias_backward(g)
+    assert out.data_ptr() != g.data_ptr()
+    utils.gems_assert_equal(out, utils.to_reference(torch.full_like(x, -1.0)))
