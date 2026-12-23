@@ -30,9 +30,12 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
+
+_ASCEND_MAX_GRID = 65535 if runtime.device.vendor_name == "ascend" else None
 
 
 @triton.autotune(
@@ -68,6 +71,7 @@ def _tril_backward_kernel(
     BLOCK_N: tl.constexpr,
     WIDE: tl.constexpr,
     CONTIG: tl.constexpr,
+    BATCH_START: tl.constexpr = 0,
 ):
     # The whole grid is folded onto the single program-id axis x. CUDA caps
     # ``gridDim.y`` and ``.z`` at 65535, and the batch count is a free product of
@@ -82,7 +86,7 @@ def _tril_backward_kernel(
     rest = pid // num_n
     num_m = tl.cdiv(M, BLOCK_M)
     pid_m = rest % num_m
-    pb = rest // num_m
+    pb = rest // num_m + BATCH_START
 
     rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -171,6 +175,18 @@ def tril_backward(
 
     M, N = grad.shape[-2:]
     B = grad.numel() // (M * N)
+    batch_step = B
+    if _ASCEND_MAX_GRID is not None:
+        # Bound every autotune candidate, including the first tuning run.
+        # The smallest BLOCK_M and BLOCK_N above are 4 and 32.
+        tiles = triton.cdiv(M, 4) * triton.cdiv(N, 32)
+        if tiles > _ASCEND_MAX_GRID:
+            # A batch split alone cannot bound a single large matrix.
+            from flag_gems.ops.tril import _launch_flat
+
+            return _launch_flat(grad.contiguous(), out, int(diagonal))
+        batch_step = _ASCEND_MAX_GRID // tiles
+
     contig = grad.is_contiguous()
     batch_shape = batch_strides = ()
     sbatch = 0
@@ -182,21 +198,26 @@ def tril_backward(
             batch_strides = grad.stride()[:-2]
 
     def grid(meta):
-        return (triton.cdiv(N, meta["BLOCK_N"]) * triton.cdiv(M, meta["BLOCK_M"]) * B,)
+        return (
+            triton.cdiv(N, meta["BLOCK_N"]) * triton.cdiv(M, meta["BLOCK_M"]) * count,
+        )
 
     with torch_device_fn.device(grad.device):
-        _tril_backward_kernel[grid](
-            grad,
-            out,
-            M,
-            N,
-            int(diagonal),
-            grad.stride(-2),
-            grad.stride(-1),
-            sbatch,
-            BATCH_SHAPE=batch_shape,
-            BATCH_STRIDES=batch_strides,
-            WIDE=grad.numel() >= (1 << 31),
-            CONTIG=contig,
-        )
+        for start in range(0, B, batch_step):
+            count = min(batch_step, B - start)
+            _tril_backward_kernel[grid](
+                grad,
+                out,
+                M,
+                N,
+                int(diagonal),
+                grad.stride(-2),
+                grad.stride(-1),
+                sbatch,
+                BATCH_SHAPE=batch_shape,
+                BATCH_STRIDES=batch_strides,
+                WIDE=grad.numel() >= (1 << 31),
+                CONTIG=contig,
+                BATCH_START=start,
+            )
     return out

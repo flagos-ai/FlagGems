@@ -295,3 +295,41 @@ def test_tril_backward_large_batch_launch(shape):
     ref_grad = utils.to_reference(grad)
     res_grad = flag_gems.tril_backward(grad, None, 0)
     utils.gems_assert_close(res_grad, torch.tril(ref_grad, 0), torch.float32)
+
+
+@pytest.mark.tril_backward
+@pytest.mark.parametrize(
+    "batch, expected",
+    [(65535, [65535]), (65536, [65535, 1]), (70000, [65535, 4465])],
+)
+def test_tril_backward_ascend_grid_limit(monkeypatch, batch, expected):
+    mod = sys.modules["flag_gems.ops.tril_backward"]
+    monkeypatch.setattr(mod, "_ASCEND_MAX_GRID", 65535)
+    real = mod._tril_backward_kernel
+    launches = []
+
+    class RecordGrid:
+        def __getitem__(self, grid):
+            # Every tuning candidate covers this matrix with one tile.
+            launches.append(grid({"BLOCK_M": 4, "BLOCK_N": 256})[0])
+            return real[grid]
+
+    monkeypatch.setattr(mod, "_tril_backward_kernel", RecordGrid())
+    grad = torch.randn((batch, 2, 3), dtype=torch.float32, device=flag_gems.device)
+    expected_grad = torch.tril(utils.to_reference(grad), 0)
+    actual = flag_gems.tril_backward(grad, None, 0)
+    utils.gems_assert_equal(actual, expected_grad)
+    assert launches == expected
+
+
+@pytest.mark.tril_backward
+@pytest.mark.parametrize("limit", [7, 2])
+def test_tril_backward_ascend_split_strided(monkeypatch, limit):
+    mod = sys.modules["flag_gems.ops.tril_backward"]
+    # Exercise both batch splitting and a grid too small for one matrix.
+    monkeypatch.setattr(mod, "_ASCEND_MAX_GRID", limit)
+    monkeypatch.setattr(sys.modules["flag_gems.ops.tril"], "_ASCEND_MAX_GRID", limit)
+    grad = torch.randn((3, 5, 9, 29), device=flag_gems.device).transpose(0, 1)
+    expected = torch.tril(utils.to_reference(grad), -1)
+    actual = flag_gems.tril_backward(grad, None, -1)
+    utils.gems_assert_equal(actual, expected)
