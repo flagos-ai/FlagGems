@@ -24,6 +24,8 @@ from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 
 logger = logging.getLogger(__name__)
 
+_ASCEND_MAX_GRID_X = 65535
+
 
 # --------------------------- padding wrapper genration -----------------------------------
 def parameter_for_wrapper() -> str:
@@ -164,12 +166,16 @@ def generate_destination_passing_padding_wrapper(
         code.writeline("if 0 < out0.numel() < BLOCK_SIZE:")
         with code.indent():
             code.writeline("BLOCK_SIZE = triton.next_power_of_2(out0.numel())")
-        code.writeline("grid = (triton.cdiv(out0.numel(), BLOCK_SIZE), 1, 1)")
         code.newline()
 
         code.writeline("if out0.numel() == 0:")
         with code.indent():
             code.writeline("return out0")
+        code.writeline("tiles = triton.cdiv(out0.numel(), BLOCK_SIZE)")
+        code.writeline("launch_tiles = tiles")
+        code.writeline("if in0.device.type == 'npu':")
+        with code.indent():
+            code.writeline(f"launch_tiles = min(tiles, {_ASCEND_MAX_GRID_X})")
         code.writeline("x_shape = in0.shape")
         code.writeline("in_strides0 = in0.stride()")
         code.writeline("out_strides = out0.stride()")
@@ -207,40 +213,46 @@ def generate_destination_passing_padding_wrapper(
         # launch kernel
         code.writeline("with torch_device_fn.device(in0.device):")
         with code.indent():
-            kernel_launch: str = f"{kernel_name}[grid]("
-            code.writeline(kernel_launch)
-
+            # Keep the tuned tile shape. Large Ascend outputs need more
+            # tiles than a single launch can represent; launch disjoint ranges.
+            code.writeline("for tile_start in range(0, tiles, launch_tiles):")
             with code.indent():
-                code.writeline("in0, out0, ")
+                code.writeline("grid = (min(launch_tiles, tiles - tile_start), 1, 1)")
+                kernel_launch: str = f"{kernel_name}[grid]("
+                code.writeline(kernel_launch)
 
-                if rank > 0:
-                    s = ", ".join(f"x_shape[{j}]" for j in range(rank))
-                    code.writeline(f"{s}, # shape for x")
+                with code.indent():
+                    code.writeline("in0, out0, ")
 
-                    s = ", ".join(f"in_strides0[{j}]" for j in range(rank))
-                    code.writeline(f"{s}, # stride for x")
+                    if rank > 0:
+                        s = ", ".join(f"x_shape[{j}]" for j in range(rank))
+                        code.writeline(f"{s}, # shape for x")
 
-                    s = ", ".join(f"out_strides[{j}]" for j in range(rank))
-                    code.writeline(f"{s}, # stride for out")
+                        s = ", ".join(f"in_strides0[{j}]" for j in range(rank))
+                        code.writeline(f"{s}, # stride for x")
 
-                    s = ", ".join(f"valid_dim{j}_start" for j in range(rank))
-                    code.writeline(f"{s}, # valid dim start")
+                        s = ", ".join(f"out_strides[{j}]" for j in range(rank))
+                        code.writeline(f"{s}, # stride for out")
 
-                    s = ", ".join(f"valid_dim{j}_end" for j in range(rank))
-                    code.writeline(f"{s}, # valid dim end")
+                        s = ", ".join(f"valid_dim{j}_start" for j in range(rank))
+                        code.writeline(f"{s}, # valid dim start")
 
-                    s = ", ".join(f"bool(dim{i}_has_pad)" for i in range(rank))
-                    code.writeline(f"{s}, # dim has padding flags")
+                        s = ", ".join(f"valid_dim{j}_end" for j in range(rank))
+                        code.writeline(f"{s}, # valid dim end")
 
-                    code.writeline("in0.numel(), ")
-                    code.writeline("out0.numel(), ")
-                    code.writeline("value, ")
-                    code.writeline("IS_CONSTANT, ")
-                    code.writeline("IS_REFLECT, ")
-                    code.writeline("IS_REPLICATE, ")
-                    code.writeline("IS_CIRCULAR, ")
-                    code.writeline("BLOCK_SIZE, ")
-            code.writeline(")")
+                        s = ", ".join(f"bool(dim{i}_has_pad)" for i in range(rank))
+                        code.writeline(f"{s}, # dim has padding flags")
+
+                        code.writeline("in0.numel(), ")
+                        code.writeline("out0.numel(), ")
+                        code.writeline("value, ")
+                        code.writeline("IS_CONSTANT, ")
+                        code.writeline("IS_REFLECT, ")
+                        code.writeline("IS_REPLICATE, ")
+                        code.writeline("IS_CIRCULAR, ")
+                        code.writeline("BLOCK_SIZE, ")
+                        code.writeline("tile_start, ")
+                code.writeline(")")
 
         code.writeline("return out0")
         code.newline()
@@ -258,7 +270,7 @@ def generate_pad_kernel(
 
     # the decorators
     code.writeline("@libentry()")
-    non_specialize_arg_names = ["value"]
+    non_specialize_arg_names = ["value", "tile_start"]
     code.writeline(f"@triton.jit(do_not_specialize={non_specialize_arg_names})")
 
     # signature
@@ -300,6 +312,7 @@ def generate_pad_kernel(
             code.writeline("IS_REPLICATE: tl.constexpr, ")
             code.writeline("IS_CIRCULAR: tl.constexpr, ")
             code.writeline("BLOCK_SIZE: tl.constexpr, ")
+            code.writeline("tile_start: int, ")
 
     code.writeline("):")
 
@@ -310,7 +323,10 @@ def generate_pad_kernel(
                 "value = tl.cast(value, tl.int64).to(tl.float64, bitcast=True)"
             )
         code.writeline("pid = ext.program_id(0)")
-        code.writeline("block_offset = pid * BLOCK_SIZE")
+        code.writeline("if out_elem_cnt > 2147483647:")
+        with code.indent():
+            code.writeline("pid = pid.to(tl.int64)")
+        code.writeline("block_offset = (pid + tile_start) * BLOCK_SIZE")
         code.writeline("offset = block_offset + tl.arange(0, BLOCK_SIZE)")
         code.newline()
 
