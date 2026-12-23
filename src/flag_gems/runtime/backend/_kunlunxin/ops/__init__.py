@@ -27,6 +27,7 @@ from ._compute_linear_combination import _compute_linear_combination
 from ._compute_linear_combination_out import _compute_linear_combination_out
 from ._conj import _conj  # noqa: F401
 from ._convert_weight_to_int4pack import _convert_weight_to_int4pack  # noqa: F401
+from ._convolution_mode import _convolution_mode  # noqa: F401
 from ._ctc_loss import _ctc_loss, _ctc_loss_out
 from ._ctc_loss_backward import _ctc_loss_backward, _ctc_loss_backward_out
 from ._dirichlet_grad import _dirichlet_grad, _dirichlet_grad_into  # noqa: F401
@@ -209,6 +210,7 @@ from ._neg_view_copy import _neg_view_copy, _neg_view_copy_out
 from ._nested_tensor_from_mask_left_aligned import (  # noqa: F401
     _nested_tensor_from_mask_left_aligned,
 )
+from ._nested_view_from_buffer_backward import _nested_view_from_buffer_backward
 from ._nested_view_from_buffer_copy import _nested_view_from_buffer_copy
 from ._nested_view_from_jagged_copy import _nested_view_from_jagged_copy
 from ._new_zeros_with_same_feature_meta import _new_zeros_with_same_feature_meta
@@ -255,6 +257,7 @@ from ._thnn_differentiable_gru_cell_backward import (  # noqa: F401
 )
 from ._thnn_fused_gru_cell import _thnn_fused_gru_cell, _thnn_fused_gru_cell_out
 from ._thnn_fused_lstm_cell import _thnn_fused_lstm_cell
+from ._thnn_fused_lstm_cell_backward import _thnn_fused_lstm_cell_backward
 from ._thnn_fused_lstm_cell_backward_impl import _thnn_fused_lstm_cell_backward_impl
 from ._transform_bias_rescale_qkv import _transform_bias_rescale_qkv
 from ._unsafe_masked_index_put_accumulate import _unsafe_masked_index_put_accumulate
@@ -314,6 +317,7 @@ from .add_relu import _add_relu, _add_relu_  # noqa: F401
 from .addbmm import addbmm, addbmm_  # noqa: F401
 from .addcdiv import addcdiv, addcdiv_, addcdiv_out
 from .addcmul import addcmul, addcmul_, addcmul_out
+from .addcmul_backward import addcmul_backward
 from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out  # noqa: F401
 from .addmm_ import addmm_
 from .addmm_activation import _addmm_activation
@@ -619,6 +623,7 @@ from .foreach_div import (  # noqa: F401
 )
 from .foreach_erf import _foreach_erf, _foreach_erf_  # noqa: F401
 from .foreach_log1p import _foreach_log1p, _foreach_log1p_  # noqa: F401
+from .foreach_maximum_backward import foreach_maximum_backward  # noqa: F401
 from .fractional_max_pool2d import fractional_max_pool2d, fractional_max_pool2d_backward
 from .fractional_max_pool3d import fractional_max_pool3d
 from .fractional_max_pool3d_backward import fractional_max_pool3d_backward
@@ -1042,6 +1047,11 @@ from .softshrink import softshrink, softshrink_out
 from .sort import sort, sort_stable
 from .sparse_bsc_tensor_unsafe import sparse_bsc_tensor_unsafe  # noqa: F401
 from .sparse_compressed_tensor import sparse_compressed_tensor  # noqa: F401
+from .sparse_coo_tensor_with_dims_and_tensors import (  # noqa: F401
+    sparse_coo_tensor_with_dims_and_tensors,
+    sparse_coo_tensor_with_dims_and_tensors_backward,
+    sparse_coo_tensor_with_dims_and_tensors_out,
+)
 from .sparse_csr_prod import sparse_csr_prod, sparse_csr_prod_out  # noqa: F401
 from .sparse_sampled_addmm import (  # noqa: F401
     sparse_sampled_addmm,
@@ -1337,6 +1347,7 @@ __all__ = [
     "_conv_depthwise2d",
     "_convert_weight_to_int4pack",
     "_convolution_double_backward",
+    "_convolution_mode",
     "_ctc_loss",
     "_ctc_loss_backward",
     "_ctc_loss_backward_out",
@@ -1486,6 +1497,7 @@ __all__ = [
     "_neg_view_copy_out",
     "_nested_tensor_from_mask",
     "_nested_tensor_from_mask_left_aligned",
+    "_nested_view_from_buffer_backward",
     "_nested_view_from_buffer_copy",
     "_nested_view_from_jagged_copy",
     "_new_zeros_with_same_feature_meta",
@@ -1519,6 +1531,7 @@ __all__ = [
     "_thnn_fused_gru_cell_backward_out",
     "_thnn_fused_gru_cell_out",
     "_thnn_fused_lstm_cell",
+    "_thnn_fused_lstm_cell_backward",
     "_thnn_fused_lstm_cell_backward_impl",
     "_transform_bias_rescale_qkv",
     "_unique2",
@@ -1566,6 +1579,7 @@ __all__ = [
     "addcdiv_out",
     "addcmul",
     "addcmul_",
+    "addcmul_backward",
     "addcmul_out",
     "addmm",
     "addmm_",
@@ -1837,6 +1851,7 @@ __all__ = [
     "fmod_scalar_",
     "fmod_tensor",
     "fmod_tensor_",
+    "foreach_maximum_backward",
     "fractional_max_pool2d",
     "fractional_max_pool2d_backward",
     "fractional_max_pool3d",
@@ -2328,6 +2343,9 @@ __all__ = [
     "softshrink_out",
     "sort",
     "sort_stable",
+    "sparse_coo_tensor_with_dims_and_tensors",
+    "sparse_coo_tensor_with_dims_and_tensors_backward",
+    "sparse_coo_tensor_with_dims_and_tensors_out",
     "sparse_csr_prod",
     "sparse_csr_prod_out",
     "special_bessel_j0",
