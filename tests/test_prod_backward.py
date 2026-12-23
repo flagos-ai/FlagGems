@@ -255,9 +255,19 @@ def reference_inputs(op, case, differentiable):
 def reference_output(op, case, refs):
     if refs[0].dtype == torch.float16 and (not utils.TO_CPU):
         if refs[0].numel() and bool((refs[0] == 0).any()):
-            return case.call(False, refs[0].to("cpu"), **case.kwargs).to(refs[0].device)
+            cpu_input = refs[0].to("cpu")
+            result = case.call(False, cpu_input, **case.kwargs).to(refs[0].device)
+            # PyTorch's CPU prod multiplies Half partials in Half. Keep its
+            # zero-safe autograd graph, but check the actual forward against
+            # the same independent CPU FP64 product used in CPU-ref mode.
+            forward = (
+                torch.prod(cpu_input.detach().double(), **case.kwargs)
+                .to(refs[0].dtype)
+                .to(refs[0].device)
+            )
+            return result, forward
     result = case.call(False, *refs, **case.kwargs)
-    return result
+    return result, result
 
 
 def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False):
@@ -265,8 +275,7 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
     differentiable = "autograd" != "direct"
     inputs = clone_inputs(case, differentiable)
     refs = reference_inputs(op, case, differentiable)
-    expected = reference_output(op, case, refs)
-    expected_forward = expected
+    expected, expected_forward = reference_output(op, case, refs)
     if differentiable:
         grad = torch.randn(
             (*expected.shape, 2), dtype=expected.dtype, device=flag_gems.device
