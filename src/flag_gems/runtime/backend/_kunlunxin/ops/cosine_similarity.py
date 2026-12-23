@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
@@ -30,11 +31,15 @@ try:
 except ImportError:  # toolchain without the XPU tile-language extension
     _HAS_TLE = False
 
+try:
+    from triton.errors import TritonError
+except ImportError:  # pragma: no cover - older toolchain layout
+    TritonError = RuntimeError
+
 _TL_DTYPE = {
     torch.float16: tl.float16,
     torch.bfloat16: tl.bfloat16,
     torch.float32: tl.float32,
-    torch.float64: tl.float32,
 }
 
 # Two [XBLOCK, YBLOCK] operand tiles plus one [XBLOCK] accumulator share the LM
@@ -47,6 +52,9 @@ _WIDE_ROW = 32768
 # Below this row length the tile kernel's short-row plans are not worth a special
 # path; the pointer kernel is exact and the shapes are tiny anyway.
 _TLE_MIN_D = 1024
+# Latched when the toolchain fails to compile the tile kernel, so later calls
+# in the same process go straight to the pointer kernel.
+_TLE_DISABLED = False
 
 
 def _npo2(x):
@@ -106,10 +114,13 @@ def _cosine_similarity_tle_kernel(
     norm2 = tl.zeros([XBLOCK], tl.float32)
     for coff in range(0, d, YBLOCK):
         # Only the last step can be short; the copy clamps, so the stale LM bytes
-        # under it are what would corrupt the tail. Clear them once.
+        # under it are what would corrupt the tail. Clear them once. Keep the
+        # two fills in separate if-regions: TritonXPUVectorize fails when two
+        # local-memory stores live in the same scf.if on this toolchain.
         if NEED_ZERO:
             if coff + YBLOCK > d:
                 tl.store(p1, tl.zeros([XBLOCK, YBLOCK], IN_DTYPE))
+            if coff + YBLOCK > d:
                 tl.store(p2, tl.zeros([XBLOCK, YBLOCK], IN_DTYPE))
         tle.gpu.copy(x1_desc, a1, [XBLOCK, YBLOCK], [row_off, coff])
         tle.gpu.copy(x2_desc, a2, [XBLOCK, YBLOCK], [row_off, coff])
@@ -136,6 +147,7 @@ def _cosine_similarity_ptr_kernel(
     EVEN: tl.constexpr,
     SINGLE: tl.constexpr,
 ):
+    acc_dtype = tl.float64 if x1_ptr.dtype.element_ty == tl.float64 else tl.float32
     row = tl.program_id(0)
     base = row.to(tl.int64) * d
     if SINGLE:
@@ -147,22 +159,37 @@ def _cosine_similarity_ptr_kernel(
             mask = cols < d
             a = tl.load(x1_ptr + base + cols, mask=mask, other=0.0)
             b = tl.load(x2_ptr + base + cols, mask=mask, other=0.0)
-        af = a.to(tl.float32)
-        bf = b.to(tl.float32)
+        af = a.to(acc_dtype)
+        bf = b.to(acc_dtype)
         dot = tl.sum(af * bf, axis=0)
         norm1 = tl.sum(af * af, axis=0)
         norm2 = tl.sum(bf * bf, axis=0)
     else:
-        dot = 0.0
-        norm1 = 0.0
-        norm2 = 0.0
-        for start in range(0, d, BLOCK_D):
-            cols = start + tl.arange(0, BLOCK_D)
+        dot = tl.zeros((), dtype=acc_dtype)
+        norm1 = tl.zeros((), dtype=acc_dtype)
+        norm2 = tl.zeros((), dtype=acc_dtype)
+        offs = tl.arange(0, BLOCK_D)
+        nfull = d // BLOCK_D
+        for blk in range(0, nfull):
+            cols = blk * BLOCK_D + offs
+            a = tl.load(x1_ptr + base + cols)
+            b = tl.load(x2_ptr + base + cols)
+            af = a.to(acc_dtype)
+            bf = b.to(acc_dtype)
+            dot += tl.sum(af * bf, axis=0)
+            norm1 += tl.sum(af * af, axis=0)
+            norm2 += tl.sum(bf * bf, axis=0)
+        start = nfull * BLOCK_D
+        if start < d:
+            # Keep the masked tail outside the loop: on this toolchain a
+            # partial masked block inside a runtime loop reads shifted
+            # offsets for the last iteration.
+            cols = start + offs
             mask = cols < d
             a = tl.load(x1_ptr + base + cols, mask=mask, other=0.0)
             b = tl.load(x2_ptr + base + cols, mask=mask, other=0.0)
-            af = a.to(tl.float32)
-            bf = b.to(tl.float32)
+            af = a.to(acc_dtype)
+            bf = b.to(acc_dtype)
             dot += tl.sum(af * bf, axis=0)
             norm1 += tl.sum(af * af, axis=0)
             norm2 += tl.sum(bf * bf, axis=0)
@@ -187,6 +214,7 @@ def _launch_ptr(x1, x2, out, n, d, eps):
 
 
 def cosine_similarity(x1, x2, dim=1, eps=1e-8):
+    global _TLE_DISABLED
     logger.debug("GEMS_KUNLUNXIN COSINE_SIMILARITY")
     assert x1.dtype in (
         torch.float16,
@@ -198,8 +226,17 @@ def cosine_similarity(x1, x2, dim=1, eps=1e-8):
         shape = torch.broadcast_shapes(x1.shape, x2.shape)
         x1 = x1.expand(shape)
         x2 = x2.expand(shape)
+    if x1.ndim == 0:
+        # torch wraps a 0-d scalar as a one-element vector for dim validation.
+        x1 = x1.reshape(1)
+        x2 = x2.reshape(1)
     ndim = x1.ndim
-    dim = dim % ndim if ndim > 0 else 0
+    if dim < -ndim or dim >= ndim:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of "
+            f"[{-ndim}, {ndim - 1}], but got {dim})"
+        )
+    dim = dim % ndim
 
     # Move the reduction dim to the last axis so it is contiguous, then flatten
     # the remaining (batch) dims into a single row index.
@@ -212,32 +249,32 @@ def cosine_similarity(x1, x2, dim=1, eps=1e-8):
 
     d = x1.shape[-1]
     out_shape = x1.shape[:-1]
-    n = x1.numel() // d if d > 0 else x1.numel()
+    n = math.prod(out_shape)
+    if d == 0:
+        return torch.zeros(out_shape, dtype=x1.dtype, device=x1.device)
 
     x1 = x1.reshape(n, d)
     x2 = x2.reshape(n, d)
     out = torch.empty((n,), dtype=x1.dtype, device=x1.device)
-    if n == 0 or d == 0:
+    if n == 0:
         return out.reshape(out_shape)
 
     with torch_device_fn.device(x1.device):
-        if (
-            _HAS_TLE
-            and d >= _TLE_MIN_D
-            and x1.dtype in (torch.float16, torch.bfloat16, torch.float32)
-        ):
+        if _HAS_TLE and not _TLE_DISABLED and d >= _TLE_MIN_D and x1.dtype in _TL_DTYPE:
             xblock, yblock = _geom(n, d)
             a1, a2, dk = x1, x2, d
-            if d % yblock != 0:
-                # A tile block wider than the row extent transfers nothing and a
-                # short tail block would need a masked local load (unsupported).
-                # Zero-padding the rows makes every block exact; the padding
-                # contributes nothing to the dot product or the norms.
-                dk = -(-d // yblock) * yblock
-                a1 = torch.zeros((n, dk), dtype=x1.dtype, device=x1.device)
-                a2 = torch.zeros((n, dk), dtype=x2.dtype, device=x2.device)
+            if d < yblock:
+                # A descriptor block wider than the row extent cannot be used
+                # directly; pad the rows to one YBLOCK. Only the real columns
+                # are copied on device and the short tail is cleared, so the
+                # padding never contributes to the dot product or the norms.
+                dk = yblock
+                a1 = torch.empty((n, dk), dtype=x1.dtype, device=x1.device)
+                a2 = torch.empty((n, dk), dtype=x2.dtype, device=x2.device)
                 a1[:, :d].copy_(x1)
                 a2[:, :d].copy_(x2)
+                a1[:, d:].zero_()
+                a2[:, d:].zero_()
             try:
                 _cosine_similarity_tle_kernel[(triton.cdiv(n, xblock),)](
                     TensorDescriptor.from_tensor(a1, [xblock, yblock]),
@@ -249,11 +286,20 @@ def cosine_similarity(x1, x2, dim=1, eps=1e-8):
                     YBLOCK=yblock,
                     IN_DTYPE=_TL_DTYPE[x1.dtype],
                     OUT_DTYPE=_TL_DTYPE[x1.dtype],
-                    NEED_ZERO=False,
+                    NEED_ZERO=(dk % yblock != 0),
                 )
                 return out.reshape(out_shape)
-            except Exception:  # toolchain cannot lower the tile kernel: fall back
-                pass
+            except (RuntimeError, TritonError) as exc:
+                # Only compile / toolchain lowering failures may fall back; any
+                # other exception is a real bug and must propagate. Latch the
+                # tile path off for the rest of the process.
+                _TLE_DISABLED = True
+                logger.warning(
+                    "GEMS_KUNLUNXIN COSINE_SIMILARITY TLE tile kernel could not "
+                    "be lowered (%s); using the pointer kernel for the rest of "
+                    "this process",
+                    exc,
+                )
         _launch_ptr(x1, x2, out, n, d, eps)
 
     return out.reshape(out_shape)
