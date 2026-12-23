@@ -19,15 +19,17 @@ from .mm_w8a8_fp8 import _HAS_WS, _launch_prepared, mm_w8a8_fp8_out
 logger = logging.getLogger(__name__)
 
 
-def _has_validated_tme_compiler(*, ws=False):
+def _has_validated_tme_compiler(*, ws=False, small_grid=False):
     # These builds passed repeated Graph replay with the runtime K-partition
     # loop below. Unknown builds use masked loads until independently validated.
     pins = {
         "flagtree": "0.7.0+mthreads3.6",
-        "flagtree-mthreads-musa5.3.0": "0.7.1.dev20261207",
+        "flagtree-mthreads-musa5.3.0": (
+            "0.7.1.dev20261221" if small_grid else "0.7.1.dev20261207"
+        ),
     }
     for name, wanted in pins.items():
-        if ws and name == "flagtree":
+        if (ws or small_grid) and name == "flagtree":
             continue
         try:
             dist = distribution(name)
@@ -44,6 +46,8 @@ def _has_validated_tme_compiler(*, ws=False):
 
 
 _VALIDATED_TME_COMPILER = _has_validated_tme_compiler()
+# Only the packed small-grid loop has been validated on the newer compiler.
+_SMALL_GRID_TME = _has_validated_tme_compiler(small_grid=True)
 _HAS_CHANNEL_WS = _HAS_WS and _has_validated_tme_compiler(ws=True)
 
 if _HAS_CHANNEL_WS:
@@ -313,10 +317,17 @@ def _launch_channel_bmm(a, b, sa, sb, out):
         bn = 128 if n >= 128 else 64
         bk, stages = 128, (2 if k >= 256 else 1)
         warps = 4
+    small_grid = (
+        batch == 1
+        and 96 < m <= 128
+        and 512 <= n <= 1024
+        and 2048 <= k <= 4096
+        and out.dtype == torch.bfloat16
+    )
     # Limit TME to validated packed inputs. Padded pitches and strided outputs
     # retain a native masked FP8 dot with their explicit tensor strides.
     descriptor = (
-        _VALIDATED_TME_COMPILER
+        (_VALIDATED_TME_COMPILER or (small_grid and _SMALL_GRID_TME))
         and a.dtype == torch.float8_e4m3fn
         and batch * m < 2**31
         and batch * n < 2**31
@@ -366,14 +377,7 @@ def _launch_channel_bmm(a, b, sa, sb, out):
         )
         return out
     # Double the CTA count and overlap the long K loop on small, packed grids.
-    small_grid = (
-        descriptor
-        and batch == 1
-        and 96 < m <= 128
-        and 512 <= n <= 1024
-        and 2048 <= k <= 4096
-        and out.dtype == torch.bfloat16
-    )
+    small_grid = descriptor and small_grid
     if small_grid:
         bm, stages = 32, 4
     # Split small channel matrices across more CTAs and consume K in one
