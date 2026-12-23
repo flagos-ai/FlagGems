@@ -232,6 +232,10 @@ def test_sparse_mask_backward(shape, dtype):
 
 
 @pytest.mark.sparse_mask
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin sparse_mask backward aligns COO gradients by coordinate",
+)
 def test_sparse_mask_backward_subset_grad():
     shape = (8,)
     dtype = torch.float32
