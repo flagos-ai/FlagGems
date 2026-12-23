@@ -217,6 +217,86 @@ def reduce_values(x, dim, keepdim, *, product=False, p=2):
 
 
 @triton.jit
+def _product_grad_scan(
+    X,
+    PREFIX,
+    OUT,
+    g,
+    xb,
+    ob,
+    scan_tiles,
+    N: tl.constexpr,
+    RSH: tl.constexpr,
+    XRS: tl.constexpr,
+    ORS: tl.constexpr,
+    dtype: tl.constexpr,
+    B: tl.constexpr,
+    SHIFT_STORES: tl.constexpr,
+):
+    index = tl.arange(0, B)
+    carry = tl.full((), 1, tl.float32)
+    for chunk in range(scan_tiles):
+        col = chunk * B + index
+        x = tl.load(X + xb + linear_offset(col, RSH, XRS), col < N, other=1).to(
+            tl.float32
+        )
+        inclusive = tl.associative_scan(x, 0, reduce_mul)
+        if SHIFT_STORES:
+            # Use a shifted tile store and one separate scalar write.
+            # Kunlunxin cannot unroll a lane-select in this address.
+            first = chunk * B
+            target = first + ((index + 1) & (B - 1))
+            tl.store(
+                PREFIX + ob + linear_offset(target, RSH, ORS),
+                carry * inclusive,
+                (index < B - 1) & (target < N),
+            )
+            tl.store(PREFIX + ob + linear_offset(first, RSH, ORS), carry)
+        else:
+            exclusive = tl.gather(inclusive, tl.maximum(index - 1, 0), 0)
+            exclusive = tl.where(index == 0, 1, exclusive)
+            tl.store(
+                PREFIX + ob + linear_offset(col, RSH, ORS),
+                carry * exclusive,
+                col < N,
+            )
+        carry = carry * tl.reduce(x, 0, reduce_mul)
+    carry = tl.full((), 1, tl.float32)
+    for chunk in range(scan_tiles):
+        col = (tl.cdiv(N, B) - 1 - chunk) * B + index
+        x = tl.load(X + xb + linear_offset(col, RSH, XRS), col < N, other=1).to(
+            tl.float32
+        )
+        inclusive = tl.associative_scan(x, 0, reduce_mul, reverse=True)
+        if SHIFT_STORES:
+            first = (tl.cdiv(N, B) - 1 - chunk) * B
+            target = first + ((index + (B - 1)) & (B - 1))
+            mask = (index > 0) & (target < N)
+            target_offset = linear_offset(target, RSH, ORS)
+            left = tl.load(PREFIX + ob + target_offset, mask, other=1).to(tl.float32)
+            right = (carry * inclusive).to(dtype).to(tl.float32)
+            derivative = (left * right).to(dtype).to(tl.float32)
+            tl.store(OUT + ob + target_offset, g * derivative, mask)
+
+            last = first + (B - 1)
+            if last < N:
+                last_offset = linear_offset(last, RSH, ORS)
+                left_edge = tl.load(PREFIX + ob + last_offset).to(tl.float32)
+                right_edge = carry.to(dtype).to(tl.float32)
+                edge = (left_edge * right_edge).to(dtype).to(tl.float32)
+                tl.store(OUT + ob + last_offset, g * edge)
+        else:
+            exclusive = tl.gather(inclusive, tl.minimum(index + 1, B - 1), 0)
+            exclusive = tl.where(index == B - 1, 1, exclusive)
+            right = (carry * exclusive).to(dtype).to(tl.float32)
+            offset = linear_offset(col, RSH, ORS)
+            left = tl.load(PREFIX + ob + offset, col < N, other=1).to(tl.float32)
+            derivative = (left * right).to(dtype).to(tl.float32)
+            tl.store(OUT + ob + offset, g * derivative, col < N)
+        carry = carry * tl.reduce(x, 0, reduce_mul)
+
+
+@triton.jit
 def _product_gradient(
     X,
     G,
@@ -268,71 +348,47 @@ def _product_gradient(
             for chunk in range(tl.cdiv(N, B)):
                 col = chunk * B + index
                 tl.store(OUT + ob + linear_offset(col, RSH, ORS), 0, col < N)
-        else:
-            carry = tl.full((), 1, tl.float32)
-            for chunk in range(tl.cdiv(N, B)):
-                col = chunk * B + index
-                x = tl.load(X + xb + linear_offset(col, RSH, XRS), col < N, other=1).to(
-                    tl.float32
-                )
-                inclusive = tl.associative_scan(x, 0, reduce_mul)
-                if SHIFT_STORES:
-                    # Use a shifted tile store and one separate scalar write.
-                    # Kunlunxin cannot unroll a lane-select in this address.
-                    first = chunk * B
-                    target = first + ((index + 1) & (B - 1))
-                    tl.store(
-                        PREFIX + ob + linear_offset(target, RSH, ORS),
-                        carry * inclusive,
-                        (index < B - 1) & (target < N),
-                    )
-                    tl.store(PREFIX + ob + linear_offset(first, RSH, ORS), carry)
-                else:
-                    exclusive = tl.gather(inclusive, tl.maximum(index - 1, 0), 0)
-                    exclusive = tl.where(index == 0, 1, exclusive)
-                    tl.store(
-                        PREFIX + ob + linear_offset(col, RSH, ORS),
-                        carry * exclusive,
-                        col < N,
-                    )
-                carry = carry * tl.reduce(x, 0, reduce_mul)
-            carry = tl.full((), 1, tl.float32)
-            for chunk in range(tl.cdiv(N, B)):
-                col = (tl.cdiv(N, B) - 1 - chunk) * B + index
-                x = tl.load(X + xb + linear_offset(col, RSH, XRS), col < N, other=1).to(
-                    tl.float32
-                )
-                inclusive = tl.associative_scan(x, 0, reduce_mul, reverse=True)
-                if SHIFT_STORES:
-                    first = (tl.cdiv(N, B) - 1 - chunk) * B
-                    target = first + ((index + (B - 1)) & (B - 1))
-                    mask = (index > 0) & (target < N)
-                    target_offset = linear_offset(target, RSH, ORS)
-                    left = tl.load(PREFIX + ob + target_offset, mask, other=1).to(
-                        tl.float32
-                    )
-                    right = (carry * inclusive).to(dtype).to(tl.float32)
-                    derivative = (left * right).to(dtype).to(tl.float32)
-                    tl.store(OUT + ob + target_offset, g * derivative, mask)
-
-                    last = first + (B - 1)
-                    if last < N:
-                        last_offset = linear_offset(last, RSH, ORS)
-                        left_edge = tl.load(PREFIX + ob + last_offset).to(tl.float32)
-                        right_edge = carry.to(dtype).to(tl.float32)
-                        edge = (left_edge * right_edge).to(dtype).to(tl.float32)
-                        tl.store(OUT + ob + last_offset, g * edge)
-                else:
-                    exclusive = tl.gather(inclusive, tl.minimum(index + 1, B - 1), 0)
-                    exclusive = tl.where(index == B - 1, 1, exclusive)
-                    right = (carry * exclusive).to(dtype).to(tl.float32)
-                    offset = linear_offset(col, RSH, ORS)
-                    left = tl.load(PREFIX + ob + offset, col < N, other=1).to(
-                        tl.float32
-                    )
-                    derivative = (left * right).to(dtype).to(tl.float32)
-                    tl.store(OUT + ob + offset, g * derivative, col < N)
-                carry = carry * tl.reduce(x, 0, reduce_mul)
+        elif not SHIFT_STORES:
+            _product_grad_scan(
+                X,
+                PREFIX,
+                OUT,
+                g,
+                xb,
+                ob,
+                tl.cdiv(N, B),
+                N,
+                RSH,
+                XRS,
+                ORS,
+                dtype,
+                B,
+                SHIFT_STORES,
+            )
+    if SHIFT_STORES:
+        # FlagTree's XPU backend lowers scans in a top-level tile loop, not
+        # inside a runtime conditional. Make rows which do not need the
+        # prefix/suffix passes use a zero-trip loop instead.
+        scan_enabled = any_zeros & (tl.program_id(1) == 0)
+        if GLOBAL:
+            scan_enabled = scan_enabled & (zeros <= 1)
+        scan_tiles = tl.where(scan_enabled, tl.cdiv(N, B), 0)
+        _product_grad_scan(
+            X,
+            PREFIX,
+            OUT,
+            g,
+            xb,
+            ob,
+            scan_tiles,
+            N,
+            RSH,
+            XRS,
+            ORS,
+            dtype,
+            B,
+            SHIFT_STORES,
+        )
 
 
 _CODE = {}
