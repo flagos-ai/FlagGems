@@ -217,6 +217,28 @@ def reduce_values(x, dim, keepdim, *, product=False, p=2):
 
 
 @triton.jit
+def _product_scan_tile_load(
+    X,
+    xb,
+    col,
+    N: tl.constexpr,
+    RSH: tl.constexpr,
+    XRS: tl.constexpr,
+    EXPLICIT_PAD: tl.constexpr,
+):
+    if EXPLICIT_PAD:
+        # Kunlun scan tails must not depend on a masked load's fill value.
+        # Use an in-row address for padding lanes, then select the identity.
+        valid = col < N
+        safe_col = tl.minimum(col, N - 1)
+        value = tl.load(X + xb + linear_offset(safe_col, RSH, XRS)).to(tl.float32)
+        return tl.where(valid, value, 1.0)
+    return tl.load(X + xb + linear_offset(col, RSH, XRS), col < N, other=1).to(
+        tl.float32
+    )
+
+
+@triton.jit
 def _product_grad_scan(
     X,
     PREFIX,
@@ -237,9 +259,7 @@ def _product_grad_scan(
     carry = tl.full((), 1, tl.float32)
     for chunk in range(scan_tiles):
         col = chunk * B + index
-        x = tl.load(X + xb + linear_offset(col, RSH, XRS), col < N, other=1).to(
-            tl.float32
-        )
+        x = _product_scan_tile_load(X, xb, col, N, RSH, XRS, SHIFT_STORES)
         inclusive = tl.associative_scan(x, 0, reduce_mul)
         if SHIFT_STORES:
             # Use a shifted tile store and one separate scalar write.
@@ -264,18 +284,14 @@ def _product_grad_scan(
     carry = tl.full((), 1, tl.float32)
     for chunk in range(scan_tiles):
         col = (tl.cdiv(N, B) - 1 - chunk) * B + index
-        x = tl.load(X + xb + linear_offset(col, RSH, XRS), col < N, other=1).to(
-            tl.float32
-        )
+        x = _product_scan_tile_load(X, xb, col, N, RSH, XRS, SHIFT_STORES)
         if SHIFT_STORES:
             # XPU only lowers forward scans. Read lanes in reverse order
             # and write to the mirrored destination for the exclusive suffix.
             # Keep the original-order x for the tile's cross-tile carry.
             first = (tl.cdiv(N, B) - 1 - chunk) * B
             rev_col = first + (B - 1 - index)
-            rev_x = tl.load(
-                X + xb + linear_offset(rev_col, RSH, XRS), rev_col < N, other=1
-            ).to(tl.float32)
+            rev_x = _product_scan_tile_load(X, xb, rev_col, N, RSH, XRS, SHIFT_STORES)
             inclusive = tl.associative_scan(rev_x, 0, reduce_mul)
             target = first + ((B - 2 - index) & (B - 1))
             mask = (index < B - 1) & (target < N)
