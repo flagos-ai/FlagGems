@@ -479,7 +479,9 @@ def make_product_plan(inp, dim, keepdim):
             # without relying on an intra-kernel scratch-memory barrier.
             for stage, stage_grid in stages:
                 stage_key = (key, stage) if kunlun_scan else key
-                stage_args = (*args, stage) if kunlun_scan else args
+                # Cached launchers need constexpr arguments explicitly,
+                # including stage 0 that the JIT's cold binding can default.
+                stage_args = (*args, stage)
                 launch = _CODE.get(stage_key)
                 if launch is None:
                     compiled = _product_gradient[stage_grid](
