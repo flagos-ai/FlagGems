@@ -2794,6 +2794,29 @@ ops:
   - Math
   stages:
   - alpha: 5.6.0
+- id: bernoulli_backward_
+  description: First-order autograd rule for bernoulli_ implemented with Triton kernels
+    or zero-copy gradient views.
+  for:
+  - bernoulli_.float
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
+- id: bernoulli_tensor_backward_
+  description: First-order gradients of in-place Bernoulli sampling with Tensor probabilities.
+  for:
+  - bernoulli_.Tensor
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: bf16_paged_mqa_logits
   description: 'Compute multi-head weighted ReLU attention logits on paged BF16
 
@@ -3479,6 +3502,18 @@ ops:
   - Distribution
   stages:
   - beta: '5.3'
+- id: cauchy_backward_
+  description: First-order autograd rule for cauchy_ implemented with Triton kernels
+    or zero-copy gradient views.
+  for:
+  - cauchy_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: ccol_indices
   description: Returns the compressed column pointer array of a sparse CSC tensor
     as a zero-copy alias of the internal ccol storage, shaped `batch_dims + (ncols
@@ -12931,6 +12966,18 @@ ops:
   - LinearAlg
   stages:
   - alpha: '5.4'
+- id: linalg_det_backward
+  description: The backward computation of the determinant, exercised through autograd.
+  for:
+  - _linalg_det
+  labels:
+  - aten
+  - LinearAlg
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - beta: '5.6'
 - id: linalg_det_out
   description: 'A variant of linalg_det that writes the determinant to the provided
     out tensor.
@@ -14378,6 +14425,19 @@ ops:
   - Math
   stages:
   - beta: '5.4'
+- id: logaddexp_backward
+  description: The backward computation of `logaddexp()`, exercised through
+    the autograd of the forward operator.
+  for:
+  - logaddexp
+  labels:
+  - aten
+  - pointwise
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - beta: '5.6'
 - id: logaddexp_out
   description: A variant of `logaddexp` that allows the output to be assigned to an
     `out` tensor.
@@ -15440,6 +15500,20 @@ ops:
   - LinearAlg
   stages:
   - stable: '1.0'
+- id: mean_backward
+  description: The backward computation of `mean()`, exercised through
+    the autograd of the forward operator.
+  for:
+  - mean
+  - mean.dim
+  labels:
+  - aten
+  - Reduction
+  - KernelGen
+  kind:
+  - LinearAlg
+  stages:
+  - beta: '5.6'
 - id: mean_dim
   description: 'Returns the mean value of each row of the `input` tensor in the given
     dimension `dim`.
@@ -15817,6 +15891,20 @@ ops:
   - LinearAlg
   stages:
   - beta: '5.3'
+- id: mode_backward
+  description: The backward computation of `mode()`, exercised through the autograd
+    of the forward operator. `indices` is an integer output with no gradient, so the
+    only differentiable output is `values`.
+  for:
+  - mode
+  labels:
+  - aten
+  - KernelGen
+  - Reduction
+  kind:
+  - LinearAlg
+  stages:
+  - beta: '5.6'
 - id: moe_load_balance_loss
   description: 'Top-K Mixture-of-Experts load-balancing auxiliary loss L_ib = N_e
     * sum_i f_i P_i, where f_i is expert i''s Top-K assignment frequency and P_i its
@@ -22419,6 +22507,21 @@ ops:
   - Reduction
   stages:
   - alpha: '5.5'
+- id: sparse_softmax_backward
+  description: The backward computation of `torch.ops.aten._sparse_softmax()`, exercised
+    through the autograd of the forward operator and the independent
+    `_sparse_softmax_backward_data` schema; every negative dim argument takes the
+    entry-local gradient form.
+  for:
+  - _sparse_softmax_backward_data
+  - _sparse_softmax_backward_data.out
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Reduction
+  stages:
+  - beta: '5.6'
 - id: sparse_softmax_backward_data
   description: 'Computes the gradient of stored values for sparse COO softmax as y
     * (dy - sum(dy * y)) pooled over the entries that share the reduced coordinate,
