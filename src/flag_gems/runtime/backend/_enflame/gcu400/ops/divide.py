@@ -14,7 +14,7 @@
 
 import logging
 
-from flag_gems.ops.div import true_divide
+from .div import true_divide
 
 logger = logging.getLogger(__name__)
 

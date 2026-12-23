@@ -181,9 +181,6 @@ _BLOCK = 128
 # One warp per 128-element tile: four consecutive elements per lane, which
 # vectorizes both the coordinate load and the gather.
 _WARPS = 1
-# 128-wide dense tiles trip the XPU legalizer ('arith.muli' type mismatch)
-# on the dense trailing-dimension path; keep the generic baseline at 128.
-_DENSE_BLOCK_D = 32 if runtime.device.vendor_name == "kunlunxin" else 128
 
 
 @triton.jit
@@ -338,56 +335,6 @@ def _gather_dense(  # noqa: PLR0913 - one scalar per padded axis slot
         )
 
 
-@triton.jit
-def _scatter_dense(  # noqa: PLR0913 - one scalar per padded axis slot
-    values_ptr,
-    indices_ptr,
-    out_ptr,
-    n_elems,
-    block,
-    si0,
-    s0,
-    s1,
-    s2,
-    s3,
-    s4,
-    s5,
-    s6,
-    s7,
-    P: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    """Scatter-accumulate sparse COO values into a dense buffer."""
-    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elems
-    row = offs // block
-    dense_off = (offs % block).to(tl.int64)
-
-    base = tl.zeros([BLOCK], dtype=tl.int64)
-    for k in tl.static_range(P):
-        if k == 0:
-            stride = s0
-        elif k == 1:
-            stride = s1
-        elif k == 2:
-            stride = s2
-        elif k == 3:
-            stride = s3
-        elif k == 4:
-            stride = s4
-        elif k == 5:
-            stride = s5
-        elif k == 6:
-            stride = s6
-        else:
-            stride = s7
-        coord = tl.load(indices_ptr + k * si0 + row, mask=mask, other=0).to(tl.int64)
-        base += coord * stride
-
-    value = tl.load(values_ptr + offs, mask=mask, other=0)
-    tl.atomic_add(out_ptr + base + dense_off, value, mask=mask)
-
-
 def _dense_grad(grad_output):
     """Return a dense view of ``grad_output`` for the gather.
 
@@ -396,48 +343,7 @@ def _dense_grad(grad_output):
     ATen's ``sparse_mask`` composition does.
     """
     if grad_output.layout == torch.sparse_coo:
-        if runtime.device.vendor_name != "kunlunxin":
-            return grad_output.to_dense()
-
-        # P800 lacks native COO to_dense. Accumulate duplicate coordinates
-        # on the device before gathering the requested gradient entries.
-        dense = torch.zeros(
-            tuple(int(extent) for extent in grad_output.size()),
-            dtype=grad_output.dtype,
-            device=grad_output.device,
-        )
-        if dense.numel() == 0:
-            return dense
-        grad_indices = grad_output._indices()
-        n_rows = int(grad_indices.shape[1]) if grad_indices.dim() == 2 else 0
-        if n_rows == 0:
-            return dense
-        grad_values = grad_output._values()
-        if not grad_values.is_contiguous():
-            grad_values = grad_values.contiguous()
-        if not grad_indices.is_contiguous():
-            grad_indices = grad_indices.contiguous()
-        block = grad_values.numel() // n_rows
-        if block == 0:
-            return dense
-        p = int(grad_output.sparse_dim())
-        strides = [int(dense.stride(k)) for k in range(p)]
-        strides += [0] * (_MAX_BACKWARD_DIMS - len(strides))
-        si0 = int(grad_indices.stride(0))
-        n_elems = n_rows * block
-        _scatter_dense[(triton.cdiv(n_elems, _BLOCK),)](
-            grad_values,
-            grad_indices,
-            dense,
-            n_elems,
-            block,
-            si0,
-            *strides[:_MAX_BACKWARD_DIMS],
-            P=p,
-            BLOCK=_BLOCK,
-            num_warps=_WARPS,
-        )
-        return dense
+        return grad_output.to_dense()
     return grad_output
 
 
@@ -545,7 +451,7 @@ def sparse_coo_tensor_with_dims_and_tensors_backward(
             *strides,
             P=p,
             BLOCK_NNZ=_BLOCK,
-            BLOCK_D=_DENSE_BLOCK_D,
+            BLOCK_D=128,
             num_warps=_WARPS,
         )
     return grad_input

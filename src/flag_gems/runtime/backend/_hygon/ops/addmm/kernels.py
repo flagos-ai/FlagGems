@@ -20,6 +20,27 @@ from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 
 
+def _prune_pipelined_lds(configs, a, unroll):
+    driver = triton.runtime.driver.active
+    lds_bytes = driver.utils.get_device_properties(driver.get_current_device())[
+        "max_shared_mem"
+    ]
+    element_bytes = a.element_size()
+    legal = []
+    for config in configs:
+        tile = config.kwargs
+        panel = (tile["BLOCK_SIZE_M"] + tile["BLOCK_SIZE_N"]) * tile["BLOCK_SIZE_K"]
+        # Each buffered iteration holds an A/B panel per unrolled K step.
+        buffered = (config.num_stages - 1) * unroll
+        if buffered * element_bytes * panel <= lds_bytes:
+            legal.append(config)
+    return legal
+
+
+def _prune_rowmajor_configs(configs, named_args, **kwargs):
+    return _prune_pipelined_lds(configs, named_args["a_ptr"], unroll=4)
+
+
 def _prune_addmm_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
     m, n, k = args["M"], args["N"], args["K"]
@@ -45,7 +66,7 @@ def _prune_addmm_configs(configs, named_args, **kwargs):
             seen.add(signature)
             pruned.append(config)
     if m * n <= 32**2:
-        return pruned or configs
+        return _prune_pipelined_lds(pruned or configs, args["a_ptr"], unroll=1)
 
     # Bound compile cost for larger generic GEMMs. Short reductions favor
     # smaller K tiles; long reductions retain tiles that amortize the loop.
@@ -62,7 +83,9 @@ def _prune_addmm_configs(configs, named_args, **kwargs):
         if (n >= 4 * m and bn < bm) or (m >= 4 * n and bm < bn):
             continue
         warps = 4 if bm * bn <= 16384 else 8
-        if config.num_warps != warps:
+        # Narrow output tiles can use two waves without increasing tile size.
+        narrow = min(m, n) <= 32 and bm * bn <= 8192
+        if config.num_warps != warps and not (narrow and config.num_warps == 2):
             continue
         if config.num_stages > min(2, triton.cdiv(k, bk)):
             continue
@@ -71,7 +94,7 @@ def _prune_addmm_configs(configs, named_args, **kwargs):
         if group_m not in (1, min(8, grid_m)):
             continue
         shortlist.append(config)
-    return shortlist or pruned or configs
+    return _prune_pipelined_lds(shortlist or pruned or configs, args["a_ptr"], unroll=1)
 
 
 @libentry(cache_binding=True)
@@ -91,13 +114,15 @@ def _prune_addmm_configs(configs, named_args, **kwargs):
     ],
     policy="flagtune",
     flagtune_expand_op_name="addmm_hygon",
-    key=["M", "N", "K"],
+    key=["M", "N", "K", "stride_bk", "stride_bn", "stride_im", "stride_in"],
     prune_configs_by={"early_config_prune": _prune_addmm_configs},
-    strategy=["default", "default", "default"],
+    strategy="default",
     warmup=2,
     rep=8,
     use_cuda_graph=True,
     flagtune_op_name="addmm",
+    flagtune_op_id="flaggems/addmm",
+    flagtune_variant="hygon_gemm",
 )
 @triton.heuristics(
     {
@@ -286,6 +311,12 @@ def _store_addmm_subtile(
 @libentry(cache_binding=True)
 @libtuner(
     configs=runtime.get_tuned_config("addmm_rowmajor"),
+    policy="flagtune",
+    flagtune_op_name="addmm",
+    flagtune_op_id="flaggems/addmm",
+    flagtune_variant="hygon_rowmajor",
+    prune_configs_by={"early_config_prune": _prune_rowmajor_configs},
+    flagtune_expand_op_name="addmm_hygon_tiled",
     key=["M", "N", "K"],
     strategy=["default", "default", "default"],
     warmup=2,
@@ -607,6 +638,11 @@ def addmm_small_kernel(
 @libentry(cache_binding=True)
 @libtuner(
     configs=runtime.get_tuned_config("addmm_medium"),
+    policy="flagtune",
+    flagtune_op_name="addmm",
+    flagtune_op_id="flaggems/addmm",
+    flagtune_variant="hygon_medium",
+    flagtune_expand_op_name="addmm_hygon_tiled",
     key=["M", "N", "K"],
     strategy=["default", "default", "default"],
     warmup=2,
@@ -807,6 +843,11 @@ def addmm_fp32_kernel(
 @libentry(cache_binding=True)
 @libtuner(
     configs=runtime.get_tuned_config("addmm_column"),
+    policy="flagtune",
+    flagtune_op_name="addmm",
+    flagtune_op_id="flaggems/addmm",
+    flagtune_variant="hygon_column",
+    flagtune_expand_op_name="addmm_hygon_tiled",
     key=["M", "N", "K"],
     strategy=["default", "default", "default"],
     warmup=2,
@@ -910,7 +951,7 @@ def _dense_addmm_half(
     )
 
 
-def _dense_addmm_tuner(name):
+def _dense_addmm_tuner(name, **options):
     return libentry(cache_binding=True)(
         libtuner(
             configs=runtime.get_tuned_config(name),
@@ -919,12 +960,20 @@ def _dense_addmm_tuner(name):
             warmup=2,
             rep=8,
             use_cuda_graph=True,
+            **options,
         )(_dense_addmm_half)
     )
 
 
 dense_addmm_small = _dense_addmm_tuner("addmm_small")
-dense_addmm_medium = _dense_addmm_tuner("addmm_medium")
+dense_addmm_medium = _dense_addmm_tuner(
+    "addmm_medium",
+    policy="flagtune",
+    flagtune_op_name="addmm",
+    flagtune_op_id="flaggems/addmm",
+    flagtune_variant="hygon_dense_medium",
+    flagtune_expand_op_name="addmm_hygon_tiled",
+)
 
 
 _addmm_ieee_body = addmm_kernel.jit_function
@@ -983,6 +1032,7 @@ def short_k_addmm(
     B,
     Bias,
     Out,
+    M: tl.constexpr,
     N: tl.constexpr,
     K: tl.constexpr,
     BN: tl.constexpr,
@@ -1002,3 +1052,21 @@ def short_k_addmm(
     offsets = row * N + n
     bias = tl.load(Bias + offsets, n < N, 0).to(tl.float32)
     tl.store(Out + offsets, acc + bias, n < N)
+
+
+short_k_tuner = libentry()(
+    libtuner(
+        configs=[triton.Config({"BN": 32}, num_warps=4, num_stages=1)],
+        key=["M", "N", "K", "COLUMN_B"],
+        policy="flagtune",
+        flagtune_op_name="addmm",
+        flagtune_op_id="flaggems/addmm",
+        flagtune_variant="hygon_short_k",
+        flagtune_expand_op_name="addmm_hygon_short_k",
+        strategy="default",
+        warmup=2,
+        rep=8,
+        use_cuda_graph=True,
+        disable_aabs=True,
+    )(short_k_addmm.jit_function)
+)
