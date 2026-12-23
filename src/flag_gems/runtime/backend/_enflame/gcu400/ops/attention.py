@@ -251,7 +251,18 @@ configs = [
 def _attn_fwd_prune_configs(configs, named_args, **kwargs):
     head_dim = named_args.get("HEAD_DIM", 128)
     block_n = max((bn for bn in (16, 32, 64, 128) if bn <= head_dim), default=16)
-    return [c for c in configs if c.kwargs.get("BLOCK_N", 128) == block_n]
+    cfg = next(c for c in configs if c.kwargs.get("BLOCK_N", 128) == block_n)
+    # HEAD_DIM > 128 overflows the 896 KiB GCU400 DSM at BLOCK_M=128; a
+    # 64x64 tile keeps the causal stage split aligned on BLOCK_N boundaries.
+    if head_dim > 128:
+        return [
+            triton.Config(
+                {**cfg.kwargs, "BLOCK_M": 64, "BLOCK_N": 64},
+                num_stages=cfg.num_stages,
+                num_warps=cfg.num_warps,
+            )
+        ]
+    return [cfg]
 
 
 @triton.jit
@@ -702,7 +713,7 @@ def _nomax_launch_config(q_ctx, kv_ctx, head_dim=None, is_causal=False, head_gro
     key=["KV_CTX", "HEAD_DIM"],
     prune_configs_by={"early_config_prune": _attn_fwd_prune_configs},
 )
-@triton.jit
+@triton.jit(do_not_specialize=["Q_CTX", "KV_CTX"])
 def _attn_fwd(
     Q,
     K,
@@ -913,7 +924,7 @@ def _attn_fwd(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["Q_CTX"])
 def _attn_bwd_preprocess(
     O,
     DO,
@@ -1169,7 +1180,7 @@ def _attn_bwd_prune_configs(configs, named_args, **kwargs):
     key=["KV_CTX", "BLOCK_DMODEL"],
     prune_configs_by={"early_config_prune": _attn_bwd_prune_configs},
 )
-@triton.jit
+@triton.jit(do_not_specialize=["Q_CTX", "KV_CTX"])
 def _attn_bwd(
     Q,
     K,

@@ -1642,6 +1642,7 @@ def _tiled_launch_hooks_active():
 
 
 _FAST_DIRECT_TILE_ELEMS = 1024
+_FAST_DIRECT_FP32_TILE_ELEMS = 512
 _FAST_REDUCE_OUTPUT_LIMIT = 65536
 _WEIGHT_PACK_CACHE_LIMIT = 16
 _WEIGHT_PACK_CACHE = {}
@@ -1950,6 +1951,10 @@ def _fast_direct_plan(input, weight, stride, padding, output_padding):
     dh_max = max(dh_values)
     dw_max = max(dw_values)
     max_bh = min(16, input_height, _FAST_DIRECT_TILE_ELEMS // input_width)
+    if input.dtype is torch.float32:
+        # fp32 tiles need 4 bytes/element; the 64-wide fp32 flat_phase dot at
+        # block_p=1024 requires 925696B of DSM, over the 917504B hw budget.
+        max_bh = min(max_bh, max(1, _FAST_DIRECT_FP32_TILE_ELEMS // input_width))
     block_h = 1
     while block_h * 2 <= max_bh:
         block_h *= 2

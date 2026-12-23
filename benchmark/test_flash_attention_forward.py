@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import math
+import sys
 
 import pytest
 import torch
@@ -20,6 +21,10 @@ import torch
 import flag_gems
 
 from . import base, utils
+
+_ENFLAME_FLASH_ATTENTION_SELECTED = (
+    flag_gems.vendor_name == "enflame" and "flash_attention" in sys.argv
+)
 
 
 def torch_flash_attention_forward(
@@ -346,13 +351,22 @@ def _flash_attention_forward_input_fn(config, dtype, device):
 @pytest.mark.underscore_flash_attention_forward
 def test__flash_attention_forward():
     bench = FlashAttentionForwardBenchmark(
-        op_name="_flash_attention_forward",
+        op_name=(
+            "flash_attention"
+            if _ENFLAME_FLASH_ATTENTION_SELECTED
+            else "_flash_attention_forward"
+        ),
         input_fn=_flash_attention_forward_input_fn,
         torch_op=torch.ops.aten._flash_attention_forward.default,
         # FlashAttention supports CUDA float16 and bfloat16 inputs.
         dtypes=[torch.float16, torch.bfloat16],
     )
     bench.run()
+
+
+if _ENFLAME_FLASH_ATTENTION_SELECTED:
+    # tools/run_tests.py selects benchmarks by the operator-id marker.
+    test__flash_attention_forward.pytestmark.insert(0, pytest.mark.flash_attention.mark)
 
 
 @pytest.mark.skipif(
@@ -375,10 +389,6 @@ def test_hygon_fp32_flash_attention_forward():
     bench.run()
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
 @pytest.mark.skipif(utils.SkipVersion("torch", "<2.4"), reason="Low Pytorch Version.")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 @pytest.mark.skipif(flag_gems.device == "cpu", reason="Unsupported in CPU mode")

@@ -1443,6 +1443,7 @@ from .max_pool3d_with_indices_backward import max_pool3d_with_indices_backward
 from .max_unpool2d import max_unpool2d, max_unpool2d_backward
 from .max_unpool3d import max_unpool3d, max_unpool3d_backward
 from .mean import mean
+from .mean import mean_backward
 from .bf16_paged_mqa_logits import bf16_paged_mqa_logits
 from .matrix_H import matrix_H
 from .median import median, median_dim, median_dim_values, median_out
@@ -3054,6 +3055,7 @@ __all__ = [
     "max_unpool3d_backward",
     "maximum",
     "mean",
+    "mean_backward",
     "mean_dim",
     "median",
     "median_dim",
