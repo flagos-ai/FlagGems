@@ -14,6 +14,12 @@
 
 """Kunlunxin override of ``aten::_sparse_broadcast_to``.
 
+The host-side logic below (argument validation, expansion factors, mixed-radix
+strides, the ``F == 1`` fast path and the coalesced-flag rule) is forked from
+the generic module ``src/flag_gems/ops/sparse_broadcast_to.py`` at revision
+``57aa307c027ef3953f3064b5e6e89e98fdb29293`` (PR #6979); keep the two in sync
+when either side changes so the copies do not drift.
+
 The generic KernelGen implementation fuses the coordinate recomputation and the
 payload copy into one kernel that keeps the entry index in int32 and widens
 only the addresses, which fails MLIR legalization on this backend:
@@ -269,7 +275,7 @@ def _out_coalesced(src_flag, sp, dn, sp_new, ext):
 
 
 def sparse_broadcast_to(self, size):
-    logger.debug("GEMS SPARSE BROADCAST TO (kunlunxin)")
+    logger.debug("GEMS_KUNLUNXIN SPARSE_BROADCAST_TO")
     if not isinstance(self, torch.Tensor) or self.layout != torch.sparse_coo:
         raise NotImplementedError(
             "aten::_sparse_broadcast_to: only sparse COO operands are supported"
@@ -306,16 +312,6 @@ def sparse_broadcast_to(self, size):
                 f"over the requested shape of length {t} at dimension {sp_new + k}"
             )
 
-    if sp_new > _MAXD or dn > _MAXDN:
-        # Ranks beyond the scalar-argument fast path reuse the generic
-        # implementation (its fallback kernels carry the metadata in a device
-        # tensor); no test or benchmark case reaches this branch.
-        from flag_gems.ops.sparse_broadcast_to import (
-            sparse_broadcast_to as _generic_sparse_broadcast_to,
-        )
-
-        return _generic_sparse_broadcast_to(self, size)
-
     # ---- expansion factors, mixed-radix strides, source rows ---------------
     ext = [1] * sp_new
     srcrow = [-1] * sp_new
@@ -333,6 +329,25 @@ def sparse_broadcast_to(self, size):
         strd[d] = acc
         acc *= ext[d]
     F = acc
+
+    if sp_new > _MAXD or dn > _MAXDN:
+        # Ranks beyond the scalar-argument fast path reuse the generic
+        # implementation (its fallback kernels carry the metadata in a device
+        # tensor).  That path is only correct here when no entry has to be
+        # replicated (F == 1, i.e. a pure dense-dim broadcast); with F > 1 the
+        # generic fallback returns wrong indices on this backend, so refuse
+        # instead of returning a silently wrong result.
+        if F > 1:
+            raise NotImplementedError(
+                "aten::_sparse_broadcast_to: more than 8 sparse dims or more "
+                "than 4 dense dims are not supported on this backend when the "
+                "entries have to be replicated"
+            )
+        from flag_gems.ops.sparse_broadcast_to import (
+            sparse_broadcast_to as _generic_sparse_broadcast_to,
+        )
+
+        return _generic_sparse_broadcast_to(self, size)
 
     # ---- output geometry ---------------------------------------------------
     tgt_dense = [tgt[sp_new + k] for k in range(dn)]
@@ -377,10 +392,11 @@ def sparse_broadcast_to(self, size):
         for k in range(dn):
             sstrd[k] = vstrides[k + 1] if src_dense[k] > 1 else 0
 
-        try:
-            no_other = torch.finfo(self.dtype).bits < 16
-        except (TypeError, ValueError):
-            no_other = False
+        # Same predicate as the former ``finfo(dtype).bits < 16`` check (only
+        # sub-16-bit floating point payloads take the ``other``-free masked
+        # load), written without calling a torch helper: a non-floating dtype
+        # stays False, which is what the former TypeError produced.
+        no_other = self.dtype.is_floating_point and self.dtype.itemsize < 2
 
         pow2 = (F & (F - 1)) == 0
         fl2 = F.bit_length() - 1
