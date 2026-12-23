@@ -3492,7 +3492,18 @@ _FULL_CONFIG = (
     ("var.correction", var_correction),
     ("var.dim", var_dim),
     ("var_mean.correction", var_mean),
-    ("vdot", vdot),
+    # Only the generic vdot builds VdotFunction. Forward-only backend
+    # overrides need ATen's autograd formula.
+    (
+        "vdot",
+        vdot,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if vdot is _ops.vdot
+            else ()
+        ),
+    ),
     ("view_as_complex_copy", view_as_complex_copy),
     ("view_as_real_copy", view_as_real_copy),
     ("view_copy", view_copy),
