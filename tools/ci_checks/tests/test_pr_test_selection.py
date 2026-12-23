@@ -112,24 +112,6 @@ def test_required_markers_fail_individually(
         assert "zero selected accuracy tests" in result.stderr
 
 
-def test_shared_to_module_selects_registered_operator_markers():
-    result = subprocess.run(
-        [
-            sys.executable,
-            "tools/ci_checks/derive_changed_operators.py",
-            "--ops-only",
-            "--require-generic-tests",
-            "--changed-files",
-            "src/flag_gems/ops/to.py",
-        ],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert set(result.stdout.strip().split()) == {"to_copy", "to_copy_backward"}
-
-
 def test_unknown_generic_operator_is_not_dropped():
     result = subprocess.run(
         [

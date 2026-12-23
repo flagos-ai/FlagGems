@@ -21,6 +21,9 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+# The PR test selector falls back to the implementation filename, to.py.
+pytestmark = pytest.mark.to
+
 DTYPES = list(
     dict.fromkeys(
         utils.ALL_FLOAT_DTYPES
