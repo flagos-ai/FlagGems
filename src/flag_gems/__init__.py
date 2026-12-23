@@ -2609,9 +2609,36 @@ _FULL_CONFIG = (
         (f"Autograd{backend_info.dispatch_key}",),
     ),
     ("norm_except_dim", norm_except_dim),
-    ("normal.float_Tensor", normal_float_tensor),
-    ("normal.Tensor_float", normal_tensor_float),
-    ("normal.Tensor_Tensor", normal_tensor_tensor),
+    (
+        "normal.float_Tensor",
+        normal_float_tensor,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if normal_float_tensor is _ops.normal_float_tensor
+            else ()
+        ),
+    ),
+    (
+        "normal.Tensor_float",
+        normal_tensor_float,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if normal_tensor_float is _ops.normal_tensor_float
+            else ()
+        ),
+    ),
+    (
+        "normal.Tensor_Tensor",
+        normal_tensor_tensor,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if normal_tensor_tensor is _ops.normal_tensor_tensor
+            else ()
+        ),
+    ),
     ("normal_", normal_, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("normal_functional", normal_functional),
     ("not_equal.Scalar", not_equal_scalar),
@@ -3437,7 +3464,23 @@ _FULL_CONFIG = (
     ("xlogy_.Tensor", xlogy_),
     ("zero", zero),
     ("zero.out", zero_out),
-    ("zero_", zero_),
+    # Only the generic zero_ handles leaf checks, versioning and backward.
+    # Forward-only backend overrides need ATen's native autograd wrapper.
+    # The backend-specific Autograd key must hold a real implementation rather
+    # than a fallthrough: with a fallthrough, ``ADInplaceOrView`` runs first and
+    # (a) zeroes the tensor before the leaf guard can reject the call and
+    # (b) bumps the version counter a second time on top of
+    # ``ZeroFunction.mark_dirty``. ``zero_`` performs the guard before writing
+    # and owns the single bump itself. Same wiring as ``gt_``/``ge_``.
+    # There is deliberately no "zero_backward" entry: ATen has no
+    # ``aten::zero_backward`` schema, so the backward kernel is reached only
+    # through ZeroFunction.backward.
+    (
+        "zero_",
+        zero_,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if zero_ is _ops.zero_ else (),
+    ),
     ("zeros", zeros),
     ("zeros_like", zeros_like),
 )
@@ -3685,8 +3728,10 @@ __all__ = [
     "linalg_eigh_backward",
     "linalg_solve_ex_backward",
     "linalg_svd_backward",
+    "log_softmax_backward",
     "logaddexp2_backward",
     "logaddexp_backward",
+    "max_pool3d_backward",
     "maximum_backward",
     "mean_backward",
     "minimum_backward",

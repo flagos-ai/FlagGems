@@ -14330,6 +14330,18 @@ ops:
   stages:
   - alpha: '2.0'
   - stable: '3.0'
+- id: log_softmax_backward
+  description: The backward computation of `_log_softmax()`, exercised through the
+    autograd of the forward operator.
+  for:
+  - _log_softmax
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '5.6'
 - id: log_softmax_backward_data
   description: 'Computes the gradient of the input tensor with respect to a `log_softmax`
     operation
@@ -15414,6 +15426,18 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.5'
+- id: max_pool3d_backward
+  description: The backward computation of `max_pool3d()`, exercised through the autograd
+    of the forward operator.
+  for:
+  - max_pool3d_with_indices_backward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '5.6'
 - id: max_pool3d_with_indices
   description: Applies a 3D max pooling over an input signal composed of several input
     planes.
@@ -17635,6 +17659,19 @@ ops:
   - Tensor
   stages:
   - alpha: '5.3'
+- id: normal_backward
+  description: Triton backward implementation and autograd contract for normal_tensor_tensor.
+  for:
+  - normal.Tensor_Tensor
+  - normal.Tensor_float
+  - normal.float_Tensor
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: normal_backward_
   description: Triton backward implementation and autograd contract for normal_.
   for:
@@ -26838,6 +26875,21 @@ ops:
   - Tensor
   stages:
   - stable: '5.0'
+- id: zero_backward
+  description: The backward computation of `zero_()`, exercised through the autograd
+    of the forward operator. ATen has no `zero_backward` schema, so this is reached
+    via `ZeroFunction.backward` in `flag_gems.ops.zeros` rather than a standalone
+    dispatch entry. The forward discards the input, so the gradient it returns is
+    identically zero.
+  for:
+  - zero_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6.0'
 - id: zero_out
   description: Fills tensor with zeros but assign the output to the `out` tensor.
   for:
