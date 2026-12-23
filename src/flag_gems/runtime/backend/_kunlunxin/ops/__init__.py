@@ -1203,6 +1203,7 @@ from .upsample_nearest_exact3d_backward_grad_input import (
     _upsample_nearest_exact3d_backward_grad_input,
 )
 from .upsample_trilinear3d import upsample_trilinear3d
+from .upsample_trilinear3d_backward import upsample_trilinear3d_backward  # noqa: F401
 from .value_selecting_reduction_backward import value_selecting_reduction_backward
 from .values_copy import values_copy, values_copy_out
 from .vander import vander  # noqa: F401
@@ -2459,6 +2460,7 @@ __all__ = [
     "upsample_nearest_exact1d",
     "upsample_nearest_exact2d_backward",
     "upsample_trilinear3d",
+    "upsample_trilinear3d_backward",
     "value_selecting_reduction_backward",
     "values_copy",
     "values_copy_out",
