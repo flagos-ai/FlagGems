@@ -201,7 +201,7 @@ def _ascend_floor_divide_f16_value(x, y):
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
-def _ascend_floor_divide_f16_scalar_tensors(x, y):
+def _ascend_floor_divide_f16_tensors(x, y):
     return _ascend_floor_divide_f16_value(x, y)
 
 
@@ -333,7 +333,7 @@ def _real_divide(A, B, mode, out=None, *, resize=False):
     if result == torch.bool:
         raise NotImplementedError("rounded division is not implemented for Bool")
     output = pointwise_output((A, B), result, out, resize=resize)
-    # This compiler rejects libdevice fmod in the Ascend rank-zero FP16 route.
+    # Ascend cannot lower libdevice fmod for this FP16 floor-division path.
     if (
         runtime_device.vendor_name == "ascend"
         and mode == 2
@@ -341,9 +341,8 @@ def _real_divide(A, B, mode, out=None, *, resize=False):
         and isinstance(A, torch.Tensor)
         and isinstance(B, torch.Tensor)
         and A.dtype == B.dtype == torch.float16
-        and A.ndim == B.ndim == 0
     ):
-        return _ascend_floor_divide_f16_scalar_tensors(A, B, out0=output)
+        return _ascend_floor_divide_f16_tensors(A, B, out0=output)
     x, x_bits = scalar_payload(A, compute)
     y, y_bits = scalar_payload(B, compute)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):

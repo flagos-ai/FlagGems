@@ -23,6 +23,63 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+@pytest.mark.div_tensor_mode
+@pytest.mark.div_tensor_mode_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Regress the Ascend FP16 tensor floor-division lowering",
+)
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+def test_ascend_fp16_floor_tensor_contract(shape):
+    rng = torch.Generator().manual_seed(1249)
+    a = torch.randn(shape, generator=rng).half()
+    b = torch.randn(shape, generator=rng).half()
+    b = torch.where(b == 0, torch.ones_like(b), b)
+    expected = torch.div(a.double(), b.double(), rounding_mode="floor").half()
+    x, y = a.to(flag_gems.device), b.to(flag_gems.device)
+    result = flag_gems.div_mode(x, y, rounding_mode="floor")
+    utils.gems_assert_equal(result, expected, equal_nan=True)
+    result = flag_gems.div_mode_(x, y, rounding_mode="floor")
+    assert result is x
+    utils.gems_assert_equal(result, expected, equal_nan=True)
+
+
+@pytest.mark.div_tensor_mode
+@pytest.mark.div_tensor_mode_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Regress the Ascend FP16 tensor floor-division lowering",
+)
+def test_ascend_fp16_floor_tensor_strided_broadcast():
+    eps = 2.0**-24
+    a = torch.tensor(
+        [
+            [-0.0, 0.0],
+            [0.0, -0.0],
+            [2049 * eps, -2049 * eps],
+            [2.5, -1.0],
+            [1.0, -2.0],
+            [float("inf"), float("nan")],
+            [1.0, -1.0],
+        ],
+        dtype=torch.float16,
+    )
+    b = torch.tensor(
+        [[1.0, -2.0, 3 * eps, float("inf"), -float("inf"), 2.0, -0.0]],
+        dtype=torch.float16,
+    )
+    expected = torch.div(a.T.double(), b.double(), rounding_mode="floor").half()
+    x, y = a.to(flag_gems.device).T, b.to(flag_gems.device)
+    assert not x.is_contiguous()
+    for op in (flag_gems.div_mode, flag_gems.div_mode_):
+        result = op(x, y, rounding_mode="floor")
+        assert (result is x) == (op is flag_gems.div_mode_)
+        utils.gems_assert_equal(result, expected, equal_nan=True)
+        # Equality by value accepts +0.0 for -0.0. Check the sign separately.
+        zero = expected == 0
+        utils.gems_assert_equal(result.cpu().signbit()[zero], expected.signbit()[zero])
+
+
 def _strided_division_view(buffer, layout):
     if layout == "step":
         return buffer[:, ::2]
