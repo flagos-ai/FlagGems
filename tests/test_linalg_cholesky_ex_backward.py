@@ -205,12 +205,19 @@ def test_linalg_cholesky_ex_backward_empty(shape):
     L, info = flag_gems.linalg_cholesky_ex(inp)
     ref_L, _ = torch.linalg.cholesky_ex(ref_inp)
     (grad,) = torch.autograd.grad(L.sum(), (inp,), allow_unused=True)
-    (ref_grad,) = torch.autograd.grad(ref_L.sum(), (ref_inp,), allow_unused=True)
+    # The reference backward is a best-effort cross-check: the vendor
+    # cholesky_ex backward launches a bmm that rejects an empty batch paired
+    # with a non-empty matrix (e.g. (0, 3, 3)) on XPU, so only compare against
+    # the reference when every batch dim is non-empty.
+    ref_grad = None
+    if all(d > 0 for d in shape[:-2]):
+        (ref_grad,) = torch.autograd.grad(ref_L.sum(), (ref_inp,), allow_unused=True)
     assert grad is None or grad.shape == shape
     assert ref_grad is None or ref_grad.shape == shape
     assert info.shape == shape[:-2]
-    if ref_grad is None:
-        assert grad is None
-    else:
-        assert grad is not None
-        utils.gems_assert_close(grad, ref_grad, torch.float32)
+    if all(d > 0 for d in shape[:-2]):
+        if ref_grad is None:
+            assert grad is None
+        else:
+            assert grad is not None
+            utils.gems_assert_close(grad, ref_grad, torch.float32)
