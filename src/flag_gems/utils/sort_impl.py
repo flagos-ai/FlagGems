@@ -205,7 +205,8 @@ def sort_rows_packed_kernel(
     {
         "LOG_BLOCK": lambda args: args["BLOCK"].bit_length() - 1,
         "ROW_BLOCK": lambda args: max(1, 128 // args["BLOCK"]) if args["FINAL"] else 1,
-        "MINMAX": lambda args: args["BLOCK"] >= 2048
+        "MINMAX": lambda args: args["AXIS"] != 1
+        or args["BLOCK"] >= 2048
         or (not args["FINAL"] and args["BLOCK"] == 1024),
     }
 )
