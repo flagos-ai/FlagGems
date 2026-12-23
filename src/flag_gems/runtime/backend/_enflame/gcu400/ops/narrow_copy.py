@@ -251,7 +251,7 @@ def _launch_dim0(out, inp, n, src_offset, inp_numel):
 
 
 def _narrow_copy_forward_impl(inp, dim, start, length):
-    logger.debug("GEMS_ENFLAME NARROW_COPY")
+    logger.debug("GEMS_ENFLAME_GCU400 NARROW_COPY")
     assert (
         dim >= -inp.ndim and dim < inp.ndim
     ), f"Invalid dim: {dim} for tensor with {inp.ndim} dimensions"
@@ -602,7 +602,7 @@ def _narrow_copy_grad(grad_out, shape, dtype, device, dim, start, length):
 
 
 def narrow_copy_backward(grad_output, inp, dim, start, length):
-    logger.debug("GEMS_ENFLAME NARROW_COPY_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 NARROW_COPY_BACKWARD")
     return _narrow_copy_grad(
         grad_output, tuple(inp.shape), inp.dtype, inp.device, dim, start, length
     )
@@ -639,6 +639,7 @@ class NarrowCopyFunction(torch.autograd.Function):
 
 
 def narrow_copy(inp, dim, start, length):
+    logger.debug("GEMS_ENFLAME_GCU400 NARROW_COPY")
     if torch.is_grad_enabled() and isinstance(inp, torch.Tensor) and inp.requires_grad:
         return NarrowCopyFunction.apply(inp, dim, start, length)
     return _narrow_copy_forward_impl(inp, dim, start, length)

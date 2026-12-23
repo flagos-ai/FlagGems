@@ -1230,7 +1230,7 @@ def _copy_out(src, out, name):
 
 
 def median(inp):
-    logger.debug("GEMS MEDIAN")
+    logger.debug("GEMS_ENFLAME_GCU300 MEDIAN")
 
     inp = _anonymous(inp)
     if inp.numel() == 0:

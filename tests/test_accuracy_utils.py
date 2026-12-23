@@ -38,8 +38,10 @@ def _function_from(module):
         ),
         ("_test_vendor.fused.nested.add", "GEMS_TEST_VENDOR"),
         # Arch-specific ops are loaded via sys.path injection under a bare
-        # arch name, outside the flag_gems.* namespace.
-        ("arch_a.ops.add", "GEMS_TEST_VENDOR"),
+        # arch name, outside the flag_gems.* namespace. The arch segment is
+        # carried into the prefix (e.g. _enflame/gcu400/ops ->
+        # GEMS_ENFLAME_GCU400), so the hardware target shows up in the log.
+        ("arch_a.ops.add", "GEMS_TEST_VENDOR_ARCH_A"),
         # Segments are matched exactly, not by prefix.
         ("_test_vendor_extra.ops.add", "GEMS"),
         ("arch_a_extra.ops.add", "GEMS"),

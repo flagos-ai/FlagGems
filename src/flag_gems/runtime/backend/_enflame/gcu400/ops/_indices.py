@@ -92,7 +92,7 @@ def _indices(self: torch.Tensor) -> torch.Tensor:
     coalesced and uncoalesced inputs (only the public ``indices`` checks
     coalescence).
     """
-    logger.debug("GEMS_ENFLAME _INDICES")
+    logger.debug("GEMS_ENFLAME_GCU400 _INDICES")
     # Layout gate first: only sparse COO inputs have an ``_indices`` kernel;
     # CSR/CSC/BSR/BSC and dense inputs must raise the dispatcher's native
     # NotImplementedError (mirrored byte-for-byte).

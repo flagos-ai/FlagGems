@@ -35,7 +35,7 @@ if cfg.QUICK_MODE:
     KEEPDIM = [True]
 else:
     FLOAT_DTYPES = utils.FLOAT_DTYPES
-    DTYPES = FLOAT_DTYPES + utils.ALL_INT_DTYPES
+    DTYPES = FLOAT_DTYPES + utils.ALL_INT_DTYPES + utils.BYTE_DTYPES
     NO_DIM_SHAPES = [(1,), (3,), (10,), (3, 4), (2, 5, 9), (131,), (256,)]
     DIM_CASES = [
         ((9,), 0),
@@ -58,6 +58,10 @@ def _make_input(shape, dtype):
             numel *= size
         if numel == 0:
             return torch.empty(shape, dtype=dtype, device=flag_gems.device)
+        if dtype == torch.uint8:
+            # uint8 cannot represent the negative side of the default range.
+            vals = torch.arange(numel, device=flag_gems.device, dtype=torch.int64)
+            return (vals % numel).reshape(shape).to(dtype)
         vals = torch.arange(numel, device=flag_gems.device, dtype=torch.int64)
         vals = (vals * 37) % numel - numel // 2
         return vals.reshape(shape).to(dtype)

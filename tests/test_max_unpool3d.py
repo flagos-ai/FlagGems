@@ -3,31 +3,7 @@ import torch
 
 import flag_gems
 
-# ``max_unpool3d_backward`` is no longer exported by this source tree's public
-# ops, which makes the whole module uncollectable and turns the run's exit code
-# into 1. Skip the module on the enflame backend with the real cause instead of
-# failing collection for every operator of the run.
-try:
-    from flag_gems.ops.max_unpool3d import max_unpool3d_backward as _public_backward
-except ImportError as missing_op_error:
-    if flag_gems.vendor_name == "enflame":
-        pytest.skip(
-            "enflame GCU: flag_gems.ops.max_unpool3d does not export "
-            f"max_unpool3d_backward in this source tree ({missing_op_error}); "
-            "test and public ops are out of sync, not a GCU limitation",
-            allow_module_level=True,
-        )
-    raise
-
 from . import accuracy_utils as utils
-
-# The enflame backend registers its own backward; the public helper's staged
-# kernel does not compile there. Other vendors keep the public helper.
-max_unpool3d_backward = (
-    flag_gems.max_unpool3d_backward
-    if flag_gems.vendor_name == "enflame"
-    else _public_backward
-)
 
 # Test shapes for max_unpool3d (similar to pool3d output shapes)
 MAX_UNPOOL3D_SHAPES = [
@@ -45,17 +21,33 @@ MAX_UNPOOL3D_SHAPES = [
 def test_max_unpool3d(shape, dtype):
     # Generate input for max_pool3d first, then unpool
     input = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    pool = torch.nn.MaxPool3d(kernel_size=2, stride=2, return_indices=True)
-    output, indices = pool(input)
 
-    ref_input = utils.to_reference(input)
-    ref_pool = torch.nn.MaxPool3d(kernel_size=2, stride=2, return_indices=True)
-    ref_output, ref_indices = ref_pool(ref_input)
+    if flag_gems.vendor_name == "kunlunxin":
+        # XPU (torch_xmlir) native MaxPool3d(return_indices=True) returns an
+        # all-zero index stub; pool on the CPU to obtain correct indices and
+        # let test and reference share the same pooled result (KernelGen test
+        # vendor-gated pattern).
+        pool = torch.nn.MaxPool3d(kernel_size=2, stride=2, return_indices=True)
+        output, indices = pool(input.cpu())
+        ref_out = torch.nn.functional.max_unpool3d(
+            output, indices, kernel_size=2, stride=2, output_size=shape
+        )
+        if not utils.TO_CPU:
+            ref_out = ref_out.to(flag_gems.device)
+        output = output.to(flag_gems.device)
+        indices = indices.to(flag_gems.device)
+    else:
+        pool = torch.nn.MaxPool3d(kernel_size=2, stride=2, return_indices=True)
+        output, indices = pool(input)
+
+        ref_input = utils.to_reference(input)
+        ref_pool = torch.nn.MaxPool3d(kernel_size=2, stride=2, return_indices=True)
+        ref_output, ref_indices = ref_pool(ref_input)
+        ref_out = torch.nn.functional.max_unpool3d(
+            ref_output, ref_indices, kernel_size=2, stride=2, output_size=shape
+        )
 
     # Use flag_gems.max_unpool3d directly with output_size
-    ref_out = torch.nn.functional.max_unpool3d(
-        ref_output, ref_indices, kernel_size=2, stride=2, output_size=shape
-    )
     res_out = flag_gems.max_unpool3d(
         output,
         indices,
@@ -92,13 +84,28 @@ MAX_UNPOOL3D_BACKWARD_CASES = [
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_max_unpool3d_backward(shape, kernel_size, stride, padding, dtype):
     input = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    pool = torch.nn.MaxPool3d(
-        kernel_size=kernel_size,
-        stride=stride,
-        padding=padding,
-        return_indices=True,
-    )
-    pooled_ref, indices = pool(input)
+
+    if flag_gems.vendor_name == "kunlunxin":
+        # XPU (torch_xmlir) native MaxPool3d(return_indices=True) returns an
+        # all-zero index stub; pool on the CPU to obtain correct indices
+        # (KernelGen test vendor-gated pattern).
+        pool = torch.nn.MaxPool3d(
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=padding,
+            return_indices=True,
+        )
+        pooled_ref, indices = pool(input.cpu())
+        pooled_ref = pooled_ref.to(flag_gems.device)
+        indices = indices.to(flag_gems.device)
+    else:
+        pool = torch.nn.MaxPool3d(
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=padding,
+            return_indices=True,
+        )
+        pooled_ref, indices = pool(input)
     assert indices.dtype == torch.int64
     assert not indices.requires_grad
 
@@ -140,5 +147,5 @@ def test_max_unpool3d_backward(shape, kernel_size, stride, padding, dtype):
 
     # The standalone backward helper must reproduce the autograd result: it is
     # the same public ABI the KernelGen seed and catalog use.
-    direct_grad = max_unpool3d_backward(grad_out, indices)
+    direct_grad = flag_gems.max_unpool3d_backward(grad_out, indices)
     utils.gems_assert_close(direct_grad, ref_grad, dtype)
