@@ -30,7 +30,8 @@ from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
-_ASCEND_MAX_GRID = 65535
+# Mix-mode (cube + 2x vector sub-block) kernels on Ascend overflow at >=32,768 blocks.
+_ASCEND_MAX_GRID = 16384
 
 
 @libentry()

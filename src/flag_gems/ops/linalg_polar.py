@@ -350,7 +350,8 @@ def linalg_polar_backward(A, U, S, V, grad_U, grad_H):
     return _linalg_polar_backward_composed(A, U, S, V, grad_U, grad_H)
 
 
-_MAX_BATCH_GRID = 65535
+# Keep batch launches well below Ascend's 65,535 grid limit (and 32,768 mix-mode limit).
+_MAX_BATCH_GRID = 16384
 
 
 def _linalg_polar_backward_fused(A, U, S, V, grad_U, grad_H):
