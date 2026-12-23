@@ -211,9 +211,26 @@ def _ne_scalar_kernel(
     o_ptr,
     other,
     n,
+    sx0,
+    sx1,
+    sx2,
+    sx3,
+    sx4,
+    sx5,
+    sx6,
+    sx7,
+    s0,
+    s1,
+    s2,
+    s3,
+    s4,
+    s5,
+    s6,
+    s7,
     BLOCK: tl.constexpr,
     CAST: tl.constexpr,
     USE_I64: tl.constexpr,
+    CONTIG: tl.constexpr,
 ):
     pid = tl.program_id(0)
     ncta = tl.num_programs(0)
@@ -221,20 +238,47 @@ def _ne_scalar_kernel(
         lim = n.to(tl.int64)
         step = ncta.to(tl.int64) * BLOCK
         start0 = pid.to(tl.int64) * BLOCK
-        for start in tl.range(start0, lim, step):
-            offs = start + tl.arange(0, BLOCK)
-            mask = offs < lim
-            x = tl.load(x_ptr + offs, mask=mask, other=0.0)
-            tl.store(o_ptr + offs, _ne_cmp(x, other, CAST), mask=mask)
     else:
         lim = n
         step = ncta * BLOCK
         start0 = pid * BLOCK
-        for start in tl.range(start0, lim, step):
-            offs = start + tl.arange(0, BLOCK)
-            mask = offs < lim
-            x = tl.load(x_ptr + offs, mask=mask, other=0.0)
-            tl.store(o_ptr + offs, _ne_cmp(x, other, CAST), mask=mask)
+    for start in tl.range(start0, lim, step):
+        offs = start + tl.arange(0, BLOCK)
+        mask = offs < lim
+        if CONTIG:
+            xo = offs
+        else:
+            # Decompose the flat row-major output offset into per-dim indices
+            # against the input strides, from the last dim first; the linear
+            # load below is only valid for a row-major contiguous input.
+            idx = offs.to(tl.int64)
+            ox = tl.zeros((BLOCK,), dtype=tl.int64)
+            i7 = idx % s7
+            idx = idx // s7
+            ox += i7 * sx7
+            i6 = idx % s6
+            idx = idx // s6
+            ox += i6 * sx6
+            i5 = idx % s5
+            idx = idx // s5
+            ox += i5 * sx5
+            i4 = idx % s4
+            idx = idx // s4
+            ox += i4 * sx4
+            i3 = idx % s3
+            idx = idx // s3
+            ox += i3 * sx3
+            i2 = idx % s2
+            idx = idx // s2
+            ox += i2 * sx2
+            i1 = idx % s1
+            idx = idx // s1
+            ox += i1 * sx1
+            i0 = idx % s0
+            ox += i0 * sx0
+            xo = ox
+        x = tl.load(x_ptr + xo, mask=mask, other=0.0)
+        tl.store(o_ptr + offs, _ne_cmp(x, other, CAST), mask=mask)
 
 
 @triton.jit(do_not_specialize=["n"])
@@ -372,14 +416,46 @@ def _run_scalar(t, s):
             cast = _DTYPE_CODE.get(t.dtype, 3)
         arg = int(s)
     block = _block_for(n)
+    shape = list(t.shape)
+    strides = list(t.stride())
+    while len(shape) > _MAX_RANK and shape[0] == 1:
+        shape.pop(0)
+        strides.pop(0)
+    if len(shape) > _MAX_RANK:
+        raise NotImplementedError("not_equal: rank above 8 is not supported")
+    contig = t.is_contiguous()
+    if contig:
+        sx = [0] * _MAX_RANK
+        shp = [1] * _MAX_RANK
+    else:
+        pad = _MAX_RANK - len(shape)
+        sx = [0] * pad + strides
+        shp = [1] * pad + shape
     _ne_scalar_kernel[_grid(n, block)](
         t,
         out,
         arg,
         n,
+        sx[0],
+        sx[1],
+        sx[2],
+        sx[3],
+        sx[4],
+        sx[5],
+        sx[6],
+        sx[7],
+        shp[0],
+        shp[1],
+        shp[2],
+        shp[3],
+        shp[4],
+        shp[5],
+        shp[6],
+        shp[7],
         BLOCK=block,
         CAST=cast,
         USE_I64=n > _INT32_MAX,
+        CONTIG=contig,
         num_warps=_num_warps_for(block),
     )
     return out

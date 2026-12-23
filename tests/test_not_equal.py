@@ -239,6 +239,35 @@ def test_not_equal_strided_tensor_and_scalar():
 
 
 @pytest.mark.not_equal
+@pytest.mark.parametrize(
+    "view",
+    ["transpose", "permute", "slice", "expand", "negative_scalar", "bool_transpose"],
+)
+def test_not_equal_scalar_strided_views(view):
+    if view == "transpose":
+        inp = torch.randn(8, 5, device=flag_gems.device).t()
+        scalar = 0.5
+    elif view == "permute":
+        inp = torch.randint(-2, 3, (2, 3, 8), dtype=torch.int64, device=flag_gems.device).permute(2, 0, 1)
+        scalar = 0
+    elif view == "slice":
+        inp = torch.arange(60, dtype=torch.int32, device=flag_gems.device).reshape(6, 10)[:, ::2]
+        scalar = 3
+    elif view == "expand":
+        wide = torch.randint(0, 2, (3, 4), device=flag_gems.device)
+        inp = wide.unsqueeze(0).expand(5, -1, -1)
+        scalar = 1
+    elif view == "negative_scalar":
+        inp = torch.randint(-2, 3, (4, 6), dtype=torch.int32, device=flag_gems.device).t()
+        scalar = -1
+    else:
+        inp = torch.tensor([[True, False], [False, True]], device=flag_gems.device).t()
+        scalar = True
+    expected = inp.cpu() != scalar
+    utils.gems_assert_equal(flag_gems.not_equal(inp, scalar), expected)
+
+
+@pytest.mark.not_equal
 @pytest.mark.parametrize("value_range", SPEC_VALUE_RANGES)
 @pytest.mark.parametrize("dtype", SPEC_FLOAT_DTYPES + SPEC_INT_DTYPES)
 def test_not_equal_spec_identical(dtype, value_range):
