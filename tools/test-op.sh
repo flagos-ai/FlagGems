@@ -369,14 +369,15 @@ fi
 # Skipped for full-range daily runs (CHANGED_FILES == __ALL__) because the GPU
 # accuracy run already covers all files; running them again on CPU reference
 # doubles the runtime for negligible extra signal in that context.
-if ! $FULL_RUN; then
-  for item in "${TEST_CASES_CPU[@]}"; do
-    echo "Running quick-cpu mode unit tests for ${item}"
-    if ! coverage run -m pytest -s ${EXTRA_OPTS} ${item} --ref=cpu --quick; then
-      if $FAIL_FAST; then exit 1; fi
-      FAILURES+=("${item} (quick-cpu)")
-    fi
-  done
+if ! $FULL_RUN && [[ ${#TEST_CASES_CPU[@]} -gt 0 ]]; then
+  # Batch the quick-cpu pass into one pytest process: its per-file startup
+  # dominates on PRs that touch many test files, and the GPU pass above
+  # already reports individual failures before this lane runs.
+  echo "Running quick-cpu mode unit tests for ${#TEST_CASES_CPU[@]} files: ${TEST_CASES_CPU[*]}"
+  if ! coverage run -m pytest -s ${EXTRA_OPTS} "${TEST_CASES_CPU[@]}" --ref=cpu --quick; then
+    if $FAIL_FAST; then exit 1; fi
+    FAILURES+=("quick-cpu (${#TEST_CASES_CPU[@]} files): ${TEST_CASES_CPU[*]}")
+  fi
 fi
 
 # Run benchmark test if necessary

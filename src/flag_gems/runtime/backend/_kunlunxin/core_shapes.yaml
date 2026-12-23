@@ -23,6 +23,21 @@ ceil_backward:
     - [4096, 4096]
   shape_desc: backward input shape
 
+# The generic benchmark/core_shapes.yaml has dedicated atan_backward cases.
+# This platform file replaces that file wholesale, so without an explicit
+# entry the benchmark falls back to the generic ``Benchmark`` class shapes and
+# silently drops [257] and [1024, 1024].  Keep the master shapes here.
+atan_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
+
 fractional_max_pool2d_backward:
   shapes:
     - [4, 3, 224, 224]
@@ -66,6 +81,15 @@ smooth_l1_loss:
     - [4096, 4096]
     - [64, 512, 512]
   shape_desc: "(B), M, N"
+
+addcmul_backward:
+  # Mirrors benchmark/core_shapes.yaml: launch-bound, mid-sized and
+  # bandwidth-bound backward points.
+  shapes:
+    - [4096]
+    - [1048576]
+    - [16777216]
+  shape_desc: "N"
 
 outer:
   shapes:
@@ -707,3 +731,14 @@ embedding_spmdm_grad_weighted:
     - [65536, 128, 1024, 32]
     - [131072, 64, 2048, 16]
   shape_desc: "V, D, B, S"
+
+# cosine_embedding_loss benchmark shapes: (N, D) inputs with 1-D (N,) target.
+# Mirrors the generic GenericBenchmark2DOnly shape set (same 5 shapes/order).
+cosine_embedding_loss:
+  shapes:
+    - [64, 64]
+    - [256, 256]
+    - [1024, 1024]
+    - [4096, 4096]
+    - [1024, 65536]
+  shape_desc: "N, D"
