@@ -25,22 +25,6 @@ Beyond per-PR checks, FlagGems runs broader test sweeps on a schedule to
 catch regressions that only show up across the full operator suite or across
 vendors that aren't touched by a given PR.
 
-## `pr-patrol.yaml` — daily PR patrol
-
-**Trigger:** `schedule` (`13 12 * * *`, daily at **20:13 Beijing time / 12:13 UTC**)
-and manual `workflow_dispatch`. GitHub scheduling may delay the actual start.
-
-Scans all open PRs, synchronizes status and independent `activity/stale` labels,
-updates the existing status card on each PR, and refreshes the
-[PR Daily Patrol Dashboard](https://github.com/flagos-ai/FlagGems/issues/12766)
-in place. Each scan also checks non-draft PRs for workflow runs on their current
-commit that genuinely await approval and approves each waiting run once,
-independently of PR category or author association.
-
-Manual runs accept `dry_run`, `comment`, and `dashboard` inputs. Use
-`dry_run=true` for a read-only preview. See [PR patrol](pr-patrol.md) for
-classification rules, CI approval criteria, inactivity tracking, and input defaults.
-
 ## `daily.yaml` — full-suite regression on NVIDIA and Ascend
 
 **Trigger:** `workflow_dispatch`. The current file does not declare a native
@@ -196,13 +180,18 @@ gh workflow run review-stats.yaml \
   -f report_date_start=01/09/2026 -f report_date_end=30/09/2026
 ```
 
-## Comment-triggered PR commands
+## Other scheduled and PR-triggered workflows
 
-`command.yaml` (`/test <operator>:<runner>`) and `fix-sort.yaml` (`/fix-sort`)
-are started by commenting on a pull request rather than by `workflow_dispatch`
-or a schedule, so they are documented in
-[Pull request checks](pull-request.md) together with the checks
-they complement.
+- `pr-patrol.yaml` runs on a daily `schedule` (`13 12 * * *`, **20:13 Beijing
+  time / 12:13 UTC**) and `workflow_dispatch` to classify open PRs, synchronize
+  labels and status cards, approve eligible pending CI runs, and refresh the
+  triage dashboard. Because it handles PR triage rather than test execution, it
+  is documented separately in [PR patrol](pr-patrol.md).
+- `command.yaml` (`/test <operator>:<runner>`) and `fix-sort.yaml` (`/fix-sort`)
+  are started by commenting on a pull request rather than by
+  `workflow_dispatch` or a schedule, so they are documented in
+  [Pull request checks](pull-request.md) together with the checks they
+  complement.
 
 ## Feishu and monitoring integrations
 

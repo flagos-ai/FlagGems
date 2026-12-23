@@ -24,19 +24,6 @@ weight: 20
 除了针对每个 PR 的检查外，FlagGems 还会按计划运行更大范围的测试，
 以捕获那些只在全量算子测试或某个 PR 未涉及的厂商后端上才会暴露的回归问题。
 
-## `pr-patrol.yaml` —— 每日 PR 巡检
-
-**触发条件：** `schedule`（`13 12 * * *`，每天**北京时间 20:13 / UTC 12:13**）
-和手动 `workflow_dispatch`。GitHub 调度可能导致实际启动时间延后。
-
-扫描所有未关闭的 PR，同步状态标签和独立的 `activity/stale` 标签，更新各 PR 已有的状态卡，
-并原地刷新 [PR Daily Patrol Dashboard](https://github.com/flagos-ai/FlagGems/issues/12766)。
-每次扫描还会检查非草稿 PR 当前提交中真正等待审批的工作流，对每个待审批运行批准一次，
-不依赖 PR 分类或作者身份。
-
-手动运行支持 `dry_run`、`comment` 和 `dashboard` 输入；设置 `dry_run=true` 可进行只读预览。
-分类规则、CI 审批条件、长期无人工活动统计和输入默认值见 [PR 巡检](pr-patrol.md)。
-
 ## `daily.yaml` — NVIDIA 与 Ascend 平台全量回归测试
 
 **触发条件：** `workflow_dispatch`。当前文件没有声明原生 `schedule`
@@ -174,11 +161,15 @@ gh workflow run review-stats.yaml \
   -f report_date_start=01/09/2026 -f report_date_end=30/09/2026
 ```
 
-## 由评论触发的 PR 命令
+## 其他定时与 PR 触发的工作流
 
-`command.yaml`（`/test <算子名>:<runner>`）和 `fix-sort.yaml`（`/fix-sort`）
-是通过在 PR 下评论启动的，而非 `workflow_dispatch` 或定时触发，因此它们与各自
-配合的检查一并记录在[拉取请求检查](pull-request.md)中。
+- `pr-patrol.yaml` 按每日 `schedule`（`13 12 * * *`，**北京时间 20:13 / UTC 12:13**）
+  或手动 `workflow_dispatch` 运行，负责对未关闭的 PR 进行分类、同步标签与状态卡、
+  审批符合条件的待运行 CI 并刷新分流看板。由于其职责属于 PR 分流而非测试执行，
+  具体规则单独记录在 [PR 巡检](pr-patrol.md) 中。
+- `command.yaml`（`/test <算子名>:<runner>`）和 `fix-sort.yaml`（`/fix-sort`）
+  是通过在 PR 下评论启动的，而非 `workflow_dispatch` 或定时触发，因此它们与各自
+  配合的检查一并记录在[拉取请求检查](pull-request.md)中。
 
 ## 飞书与监控集成
 

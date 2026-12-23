@@ -28,8 +28,9 @@ The implementation is in `.github/scripts/pr_patrol.py`.
 
 ## Outputs
 
-Each scan synchronizes one mutually exclusive `status/*` label per PR and
-updates its existing bot status card. It also updates the body of the
+Each scan synchronizes one mutually exclusive `status/*` label and, when
+applicable, the independent `activity/stale` label per PR, and creates or
+updates its bot status card comment. It also updates the body of the
 [PR Daily Patrol Dashboard](https://github.com/flagos-ai/FlagGems/issues/12766)
 in place, rather than creating a new issue for each scan. The dashboard and
 Actions job summary show category counts, ready-to-merge PRs, and inactive PRs.
@@ -44,10 +45,10 @@ refer to the latest PR commit.
 |---|---|
 | `status/draft` | The PR is a draft. |
 | `status/needs-rebase` | GitHub reports merge conflicts. |
-| `status/needs-cla` | An existing `license/cla` check has not passed. |
+| `status/needs-cla` | A `license/cla` check is present and has not passed. |
 | `status/changes-requested` | A review requests changes, or a review thread remains unresolved. |
 | `status/ci-failed` | An applicable check failed, timed out, was cancelled, or requires action. |
-| `status/ready-to-merge` | The PR is mergeable and clean, `rule-check-required` passed, reviews are approved, and no review threads remain unresolved. |
+| `status/ready-to-merge` | The PR is mergeable and clean, `rule-check-required` passed, required reviews are approved, and no review threads remain unresolved. |
 | `status/first-time-contributor` | A first-time author has no substantive CI results or no `rule-check-required` result. |
 | `status/no-ci-results` | There are no substantive CI checks; CLA, triage, and collect checks alone do not qualify. |
 | `status/needs-review` | `rule-check-required` and PR description validation passed. |
@@ -63,14 +64,16 @@ Description validation respects the PR template rollout date: PRs created
 before the template took effect are exempt from its required sections.
 Patrol classifications guide triage; maintainers still decide whether to merge.
 
-## CI approval and inactivity
+## Automatic CI approval
 
 On each scan, every non-draft PR is checked for workflow runs on its current
-commit that genuinely await approval, independently of its status category or
-author association.
-Patrol approves matching pull-request runs with `action_required` and no jobs,
-after rechecking that the PR is still open, is not a draft, and has the same
-head commit. Completed test failures are not rerun through this approval path.
+commit that are awaiting approval, regardless of its status category or author
+association. Patrol approves matching `pull_request` runs with `action_required`
+status and no jobs, after rechecking that the PR is still open, non-draft, and
+at the same head commit. Completed test failures are not rerun through this
+approval path.
+
+## Inactivity tracking
 
 `activity/stale` is independent of the status category: it marks PRs with
 **at least 90 days without human activity**. Human comments, reviews, commits,

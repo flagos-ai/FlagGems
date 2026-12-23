@@ -28,6 +28,6 @@ bookCollapseSection: true
 - [拉取请求检查](pull-request.md) — 由创建、更新拉取请求或在其下评论所触发的工作流
 - [定时与按需测试](scheduled.md) — 每日全量测试、覆盖率报告、多厂商 QA 验收测试，以及手动触发的工具
   工作流（`random-test.yaml`、`probe-node.yaml`、`review-stats.yaml`）
+- [PR 巡检](pr-patrol.md) — 每日 PR 分类、CI 审批与分流看板
 - [发布与同步](release-sync.md) — 构建/发布 wheel 包、验证发行版安装包、发布文档站点，
   以及将仓库镜像到其他远端
-- [PR 巡检](pr-patrol.md) — 每日 PR 分类、CI 审批与分流看板
