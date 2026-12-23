@@ -19,7 +19,7 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
-RSHIFT_DTYPES = utils.ALL_INT_DTYPES + [torch.uint8]
+RSHIFT_DTYPES = utils.ALL_INT_DTYPES + utils.BYTE_DTYPES
 
 
 @pytest.mark.rshift_tensor
@@ -27,7 +27,13 @@ RSHIFT_DTYPES = utils.ALL_INT_DTYPES + [torch.uint8]
 @pytest.mark.parametrize("shape", [(1024,), (7, 13), (2, 3, 5)])
 @pytest.mark.parametrize("dtype", RSHIFT_DTYPES)
 def test_rshift_tensor(dtype, shape):
-    value = torch.randint(0, 100, shape, dtype=dtype, device=flag_gems.device)
+    # randint's default window is non-negative; int8 additionally gets
+    # negative values so the arithmetic (sign-extending) shift is exercised,
+    # while uint8 keeps the zero-extended logical shift.
+    if dtype == torch.int8:
+        value = torch.randint(-128, 100, shape, dtype=dtype, device=flag_gems.device)
+    else:
+        value = torch.randint(0, 100, shape, dtype=dtype, device=flag_gems.device)
     shift = torch.randint(0, 7, shape, dtype=dtype, device=flag_gems.device)
     expected = torch.ops.aten.__rshift__.Tensor(
         utils.to_reference(value), utils.to_reference(shift)
@@ -41,7 +47,10 @@ def test_rshift_tensor(dtype, shape):
 @pytest.mark.rshift_scalar
 @pytest.mark.parametrize("dtype", RSHIFT_DTYPES)
 def test_rshift_scalar(dtype):
-    value = torch.randint(0, 100, (11, 17), dtype=dtype, device=flag_gems.device)
+    if dtype == torch.int8:
+        value = torch.randint(-128, 100, (11, 17), dtype=dtype, device=flag_gems.device)
+    else:
+        value = torch.randint(0, 100, (11, 17), dtype=dtype, device=flag_gems.device)
     expected = torch.ops.aten.__rshift__.Scalar(utils.to_reference(value), 3)
 
     actual = flag_gems.__rshift__(value, 3)
@@ -53,7 +62,10 @@ def test_rshift_scalar(dtype):
 @pytest.mark.rshift_scalar_out
 @pytest.mark.parametrize("dtype", RSHIFT_DTYPES)
 def test_rshift_output_overloads(dtype):
-    value = torch.randint(0, 100, (9, 13), dtype=dtype, device=flag_gems.device)
+    if dtype == torch.int8:
+        value = torch.randint(-128, 100, (9, 13), dtype=dtype, device=flag_gems.device)
+    else:
+        value = torch.randint(0, 100, (9, 13), dtype=dtype, device=flag_gems.device)
     shift = torch.randint(0, 7, value.shape, dtype=dtype, device=flag_gems.device)
     expected_tensor = torch.ops.aten.__rshift__.Tensor(
         utils.to_reference(value), utils.to_reference(shift)

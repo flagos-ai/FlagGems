@@ -53,6 +53,12 @@ def test_accuracy_bincount(size, max_val):
 )
 def test_accuracy_bincount_with_weights(size, max_val, dtype):
     """Test bincount with weights."""
+    if flag_gems.vendor_name == "enflame" and dtype in (torch.float16, torch.bfloat16):
+        pytest.skip(
+            "enflame GCU native bincount accumulates fp16/bf16 weights at low "
+            "precision, so the fp32-accumulated gems result cannot match it "
+            "within the 1-ulp rtol"
+        )
     inp = torch.randint(0, max_val, (size,), dtype=torch.int64, device=flag_gems.device)
     weights = torch.randn(size, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)

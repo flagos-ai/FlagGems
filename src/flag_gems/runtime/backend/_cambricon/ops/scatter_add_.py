@@ -393,6 +393,7 @@ def scatter_add_1(x, dim, index, src):
 
 
 def scatter_add_(x, dim, index, src):
+    logger.debug("GEMS_CAMBRICON SCATTER_ADD_")
     assert x.dim() == index.dim() and x.dim() == src.dim(), "Invalid dim"
     dim = dim % x.ndim
     assert dim >= 0 and dim < x.dim(), "Invalid dim"

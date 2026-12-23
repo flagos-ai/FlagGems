@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _NUM_WARPS = 4
@@ -478,6 +482,7 @@ def _launch_strided(t, out):
 
 
 def foreach_frac(self):
+    logger.debug("GEMS_METAX FOREACH_FRAC")
     if isinstance(self, torch.Tensor):
         raise TypeError(
             "_foreach_frac(): argument 'self' (position 1) must be tuple of Tensors, not Tensor"

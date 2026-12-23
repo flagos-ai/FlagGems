@@ -18,15 +18,66 @@ import logging
 import triton
 import triton.language as tl
 
-from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _j1_f32(xf):
+    """Single-precision Bessel J1 with a bounded error on every backend.
+
+    The CANN libdevice ``j1`` lowers to a low-accuracy device routine on
+    Ascend (up to ~6e-2 error against the CPU reference).  This evaluates the
+    defining power series for |x| <= 8 (15 coefficients, max |error| ~1.1e-5
+    in float32) and the Hankel asymptotic expansion for |x| > 8, using only
+    arithmetic, ``sqrt``, ``cos`` and ``sin``.
+    """
+    ax = tl.abs(xf)
+
+    # J1(x) = sum_k (-1)^k (x/2)^(2k+1) / (k! (k+1)!)
+    t = ax * 0.5
+    y = t * t
+    acc = 8.771866971189057e-24
+    acc = acc * y + -1.842092063949702e-21
+    acc = acc * y + 3.352607556388458e-19
+    acc = acc * y + -5.230067787965994e-17
+    acc = acc * y + 6.903689480115112e-15
+    acc = acc * y + -7.594058428126623e-13
+    acc = acc * y + 6.834652585313961e-11
+    acc = acc * y + -4.920949861426052e-09
+    acc = acc * y + 2.755731922398589e-07
+    acc = acc * y + -1.1574074074074073e-05
+    acc = acc * y + 0.00034722222222222224
+    acc = acc * y + -0.006944444444444444
+    acc = acc * y + 0.08333333333333333
+    acc = acc * y + -0.5
+    acc = acc * y + 1.0
+    small = t * acc
+
+    # J1(x) ~ sqrt(2/(pi x)) [cos(chi) P(1/x) - sin(chi) Q(1/x)],
+    # chi = x - 3*pi/4, for |x| > 8.
+    ax_safe = tl.maximum(ax, 8.0)
+    z = 1.0 / ax_safe
+    z2 = z * z
+    z3 = z2 * z
+    z4 = z2 * z2
+    z5 = z4 * z
+    z6 = z4 * z2
+    p = 1.0 + 0.1171875 * z2 - 0.144195556640625 * z4 + 0.6765925884246826 * z6
+    q = 0.375 * z - 0.1025390625 * z3 + 0.2775764465332031 * z5
+    chi = ax_safe - 2.356194490192345
+    amp = tl.sqrt(0.6366197723675814 / ax_safe)
+    large = amp * (tl.cos(chi) * p - tl.sin(chi) * q)
+
+    res = tl.where(ax > 8.0, large, small)
+    return tl.where(xf < 0.0, -res, res)
 
 
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def j1_func(x):
-    return tl_extra_shim.j1(x.to(tl.float32))
+    return _j1_f32(x.to(tl.float32))
 
 
 def special_bessel_j1(A):

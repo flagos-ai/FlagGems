@@ -69,6 +69,7 @@ the rows above were validated on the bool-out profile):
       CHUNK=131072 (interleaved loses 5/5 at 2^26/2^27 there).
 """
 
+import importlib
 import logging
 import time
 
@@ -76,9 +77,13 @@ import torch
 import triton
 import triton.language as tl
 
-from ..utils.pointwise_dynamic import pointwise_dynamic
+from flag_gems.ops.gt import gt_func, gt_func_scalar
+from flag_gems.utils.comparison import check_comparison_write
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
 
 logger = logging.getLogger(__name__)
+
+_COMMON_GT = importlib.import_module("flag_gems.ops.gt")
 
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _SMALL_N = 2**16
@@ -87,6 +92,7 @@ _LOW_N = 2**20
 _BIG_N = 2**28
 _INT32_SAFE_LIMIT = 0x7FFFFFFF
 _GS_CAP = 48
+_GS_INPLACE_CAP = 48
 _F16_GS_N = 2**22
 _F16_GS_BIG_N = 2**25
 _F32_GS_N = 2**21
@@ -105,18 +111,6 @@ def _launch_with_retry(launch, attempts=4, delay=1.0):
             if i == attempts - 1:
                 raise
             time.sleep(delay)
-
-
-@pointwise_dynamic(promotion_methods=[(0, 1, "ALWAYS_BOOL")])
-@triton.jit
-def gt_func(x, y):
-    return x.to(tl.float32) > y
-
-
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
-@triton.jit
-def gt_func_scalar(x, y):
-    return x.to(tl.float32) > y
 
 
 @triton.jit
@@ -204,17 +198,55 @@ def _gt_cmp_scalar_ilv_kernel(A, OUT, N, Y, BLOCK: tl.constexpr, NS: tl.constexp
         tl.store(OUT + off, r.to(OUT.dtype.element_ty))
 
 
-def _gt_cmp_run(A, B, out):
+def _gt_cmp_run(A, B, out, inplace=False):
     """Launch the tuned comparison kernel; False falls back to pointwise."""
     n = A.numel()
     if n < _SMALL_N:
+        if inplace and n > 0:
+            # A single-CTA tile avoids the pointwise staging buffer (bool
+            # scratch + copy back) and its host dispatch cost at the floor.
+            block = max(32, triton.next_power_of_2(n))
+            _launch_with_retry(
+                lambda: _gt_cmp_kernel[(1,)](
+                    A,
+                    B,
+                    out,
+                    n,
+                    BLOCK=block,
+                    EVEN_N=(n % block == 0),
+                    num_warps=4,
+                )
+            )
+            return True
         return False
     if A.dtype == torch.float32:
         if n >= _BIG_N:
             # The pointwise path is the fastest tier for fp32 at the largest
-            # shapes (L600 2^30 probe: pointwise 3.725 ms < gs48 3.794 ms,
-            # native 3.777 ms); fp16/bf16 prefer the grid-stride kernels there.
-            return False
+            # shapes with a bool output (L600 2^30 probe: pointwise 3.725 ms <
+            # gs48 3.794 ms, native 3.777 ms); fp16/bf16 prefer the
+            # grid-stride kernels there.
+            if not inplace:
+                return False
+            # In-place fp32 writes the full 4-byte result back into A, so the
+            # bool-out profile above does not apply; the 24-CTA grid-stride
+            # chunked kernel stays ahead of pointwise at the wall.
+            if n > _INT32_SAFE_LIMIT:
+                return False
+            chunk = 65536
+            _launch_with_retry(
+                lambda: _gt_cmp_gs_kernel[(_GS_INPLACE_CAP,)](
+                    A,
+                    B,
+                    out,
+                    n,
+                    CHUNK=chunk,
+                    CAP=_GS_INPLACE_CAP,
+                    EVEN_N=(n % chunk == 0),
+                    num_warps=4,
+                    num_stages=1,
+                )
+            )
+            return True
         if n >= _F32_GS_N:
             if n > _INT32_SAFE_LIMIT:
                 return False
@@ -249,7 +281,7 @@ def _gt_cmp_run(A, B, out):
                     CAP=_GS_CAP,
                     EVEN_N=(n % chunk == 0),
                     num_warps=4,
-                    num_stages=2,
+                    num_stages=1 if n >= _F16_GS_BIG_N else 2,
                 )
             )
             return True
@@ -365,7 +397,9 @@ def _gt_scalar_launch(A, out, n, scalar, inplace=False):
 
 
 def gt(A, B):
-    logger.debug("GEMS_ENFLAME GT")
+    logger.debug("GEMS_ENFLAME_GCU400 GT")
+    if not isinstance(B, torch.Tensor):
+        return gt_scalar(A, B)
     if (
         A.dtype == B.dtype
         and A.dtype in _FLOAT_DTYPES
@@ -376,22 +410,31 @@ def gt(A, B):
         out = torch.empty_like(A, dtype=torch.bool)
         if _gt_cmp_run(A, B, out):
             return out
-    return gt_func(A, B)
+    out = torch.empty(
+        torch.broadcast_shapes(A.shape, B.shape),
+        dtype=torch.bool,
+        device=A.device,
+    )
+    gt_func(A, B, out0=out)
+    return out
 
 
 def gt_scalar(A, B):
-    logger.debug("GEMS_ENFLAME GT_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 GT_SCALAR")
+    B = wrap_scalar_to_dtype(B, A.dtype)
     if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
         out = torch.empty_like(A, dtype=torch.bool)
         if _gt_scalar_launch(A, out, A.numel(), float(B)):
             return out
-    return gt_func_scalar(A, B)
+    out = torch.empty(A.shape, dtype=torch.bool, device=A.device)
+    gt_func_scalar(A, B, out0=out)
+    return out
 
 
-def gt_tensor_(A, B):
-    logger.debug("GEMS_ENFLAME GT_TENSOR_")
-    if A.device != B.device:
-        B = B.to(A.device)
+def _gt_write_inplace_tensor(A, B):
+    # Strided receivers go through a contiguous staging buffer: the pointwise
+    # block-pointer write-back can miscompute lanes of a strided out0. The
+    # staging copy uses ``.data`` so it does not bump A's version counter.
     if (
         A.dtype == B.dtype
         and A.dtype in _FLOAT_DTYPES
@@ -399,14 +442,85 @@ def gt_tensor_(A, B):
         and A.is_contiguous()
         and B.is_contiguous()
     ):
-        if _gt_cmp_run(A, B, A):
-            return A
-    return gt_func(A, B, out0=A)
+        if _gt_cmp_run(A, B, A, inplace=True):
+            return
+    staging = torch.empty_like(A, memory_format=torch.contiguous_format)
+    if staging.numel() != 0:
+        gt_func(A, B, out0=staging)
+        A.data.copy_(staging)
+
+
+def _gt_write_inplace_scalar(A, B):
+    if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
+        if _gt_scalar_launch(A, A, A.numel(), float(B), inplace=True):
+            return
+    staging = torch.empty_like(A, memory_format=torch.contiguous_format)
+    if staging.numel() != 0:
+        gt_func_scalar(A, B, out0=staging)
+        A.data.copy_(staging)
+
+
+class _GtInplaceTensor(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A, B):
+        ctx.mark_dirty(A)
+        _gt_write_inplace_tensor(A, B)
+        ctx.other_shape = B.shape if ctx.needs_input_grad[1] else None
+        ctx.other_dtype = B.dtype if ctx.needs_input_grad[1] else None
+        return A
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        if grad_out is None:
+            return None, None
+        return _COMMON_GT.gt_backward_(
+            grad_out,
+            ctx.other_shape,
+            other_dtype=ctx.other_dtype,
+            need_self=ctx.needs_input_grad[0],
+        )
+
+
+class _GtInplaceScalar(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A, B):
+        ctx.mark_dirty(A)
+        _gt_write_inplace_scalar(A, B)
+        return A
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        if grad_out is None:
+            return None, None
+        grad_a, _ = _COMMON_GT.gt_backward_(
+            grad_out,
+            None,
+            other_dtype=None,
+            need_self=ctx.needs_input_grad[0],
+        )
+        return grad_a, None
+
+
+def gt_tensor_(A, B):
+    logger.debug("GEMS_ENFLAME_GCU400 GT_TENSOR_")
+    if A.device != B.device:
+        B = B.to(A.device)
+    check_comparison_write(A, B)
+    if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
+        return _GtInplaceTensor.apply(A, B)
+    _gt_write_inplace_tensor(A, B)
+    torch.autograd.graph.increment_version(A)
+    return A
 
 
 def gt_scalar_(A, B):
-    logger.debug("GEMS_ENFLAME GT_SCALAR_ ")
-    if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
-        if _gt_scalar_launch(A, A, A.numel(), float(B), inplace=True):
-            return A
-    return gt_func_scalar(A, B, out0=A)
+    logger.debug("GEMS_ENFLAME_GCU400 GT_SCALAR_ ")
+    if isinstance(B, torch.Tensor):
+        B = B.item()
+    B = wrap_scalar_to_dtype(B, A.dtype)
+    check_comparison_write(A, B)
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _GtInplaceScalar.apply(A, B)
+    _gt_write_inplace_scalar(A, B)
+    torch.autograd.graph.increment_version(A)
+    return A

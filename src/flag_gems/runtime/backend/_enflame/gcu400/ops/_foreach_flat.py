@@ -701,7 +701,7 @@ def _empty_output_list(templates, dtype):
     if shape and all(t.shape == shape for t in templates):
         try:
             flat = torch.empty((num_tensors,) + shape, dtype=dtype, device=first.device)
-            return list(flat.chunk(num_tensors))
+            return [part.view(shape) for part in flat.chunk(num_tensors)]
         except Exception:
             pass
     if dtype is first.dtype:

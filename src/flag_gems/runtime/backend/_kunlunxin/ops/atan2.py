@@ -21,6 +21,8 @@ from _kunlunxin.utils.bf16_fast_store import bf16_fast_store
 
 from flag_gems.utils import triton_lang_extension as ext
 
+from .atan2_fast import run as _atan2_fast_run
+
 logger = logging.getLogger(__name__)
 
 # atan2(y, x) computed branch-free as
@@ -195,11 +197,10 @@ def _launch_impl(x, y, out):
 
 def atan2(input, other):
     logger.debug("GEMS_KUNLUNXIN ATAN2")
-    input = input.contiguous()
-    other = other.contiguous()
-    out = torch.empty_like(input)
-    _launch(input, other, out)
-    return out
+    # The functional atan2 uses the repaired fast path (branch-free polynomial
+    # with exact signs and IEEE special-value handling). atan2_ and atan2_out
+    # keep the in-tree implementation below.
+    return _atan2_fast_run(input, other)
 
 
 def atan2_(input, other):

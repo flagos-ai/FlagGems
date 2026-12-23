@@ -64,6 +64,7 @@ class RouterGemmBenchmark(base.Benchmark):
 
 
 @pytest.mark.router_gemm
+@pytest.mark.op_timeout(3600)
 def test_perf_router_gemm():
     bench = RouterGemmBenchmark(
         op_name="router_gemm",

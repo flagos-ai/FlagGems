@@ -29,7 +29,7 @@ def gt_func(x, y):
 
 
 def gt(A, B):
-    logger.debug("GEMS_TSINGMICRO GT")
+    logger.debug("GEMS_TSINGMICRO_TX82 GT")
     return gt_func(A, B)
 
 

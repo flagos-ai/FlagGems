@@ -114,7 +114,7 @@ def _leaky_relu_bwd_config(numel, dtype):
 
 
 def leaky_relu_backward(grad_output, self, negative_slope=0.01, self_is_result=False):
-    logger.debug("GEMS_ENFLAME LEAKY_RELU_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 LEAKY_RELU_BACKWARD")
     n_elements = self.numel()
     if n_elements >= _BWD_MAX_NUMEL:
         from flag_gems.ops.leaky_relu import leaky_relu_backward as _public
@@ -149,6 +149,49 @@ def leaky_relu_backward(grad_output, self, negative_slope=0.01, self_is_result=F
                     num_warps=num_warps,
                 )
             return grad_input
+        except Exception as exc:
+            if attempt == 2:
+                raise
+            logger.warning(
+                "leaky_relu backward flat kernel launch failed (attempt %d): %s",
+                attempt + 1,
+                exc,
+            )
+
+
+def leaky_relu_backward_(grad_output, self, negative_slope=0.01, self_is_result=False):
+    logger.debug("GEMS_ENFLAME_GCU400 LEAKY_RELU_BACKWARD_")
+    n_elements = self.numel()
+    if n_elements >= _BWD_MAX_NUMEL:
+        from flag_gems.ops.leaky_relu import leaky_relu_backward_ as _public
+
+        return _public(grad_output, self, negative_slope, self_is_result)
+    if not grad_output.is_contiguous() or not self.is_contiguous():
+        grad_input = leaky_relu_backward(
+            grad_output, self, negative_slope, self_is_result
+        )
+        grad_output.copy_(grad_input)
+        return grad_output
+    if n_elements == 0:
+        return grad_output
+    block_size, num_warps = _leaky_relu_bwd_config(n_elements, self.dtype)
+    grid = min(triton.cdiv(n_elements, block_size), _BWD_GRID_CAP)
+    even = n_elements % block_size == 0
+    for attempt in range(3):
+        try:
+            with torch_device_fn.device(self.device):
+                _leaky_relu_backward_kernel[(grid,)](
+                    grad_output,
+                    self,
+                    grad_output,
+                    n_elements,
+                    negative_slope,
+                    BLOCK_SIZE=block_size,
+                    EVEN=even,
+                    NATIVE_SLOPE=self.dtype in (torch.float16, torch.bfloat16),
+                    num_warps=num_warps,
+                )
+            return grad_output
         except Exception as exc:
             if attempt == 2:
                 raise

@@ -19,10 +19,10 @@ import flag_gems
 
 from . import base, consts
 
-# Vendor backends replace ``flag_gems.log2`` with a forward-only kernel, so the
-# FlagGems autograd bridge (and therefore the candidate backward) only exists
-# for the generic implementation.
-_BACKWARD_BRIDGE = "runtime.backend" not in flag_gems.log2.__module__
+_BACKWARD_BRIDGE = (
+    "runtime.backend" not in flag_gems.log2.__module__
+    or flag_gems.vendor_name == "ascend"
+)
 
 
 @pytest.mark.log2

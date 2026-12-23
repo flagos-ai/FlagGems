@@ -46,7 +46,7 @@ def softplus_backward_kernel(grad_output, x, beta, threshold):
 
 
 def softplus(self, beta=1.0, threshold=20.0):
-    logger.debug("GEMS_TSINGMICRO SOFTPLUS")
+    logger.debug("GEMS_TSINGMICRO_TX81 SOFTPLUS")
     output = softplus_forward(self, beta, threshold)
     return output
 

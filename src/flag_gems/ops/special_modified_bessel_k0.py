@@ -5,6 +5,7 @@ import torch
 import triton
 import triton.language as tl
 
+import flag_gems
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -57,69 +58,75 @@ def i0_approx(x):
 
 @triton.jit
 def special_modified_bessel_k0_kernel(
-    x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr
+    x_ptr, out_ptr, n_elements, num_blocks, BLOCK_SIZE: tl.constexpr
 ):
     pid = tl.program_id(axis=0)
-    block_start = pid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
+    grid_size = tl.num_programs(axis=0)
+    # Grid-stride loop: the host caps the program count at the backend limit
+    # (65535 on Ascend), so a large tensor walks several blocks per program.
+    for block_id in range(pid, num_blocks, grid_size):
+        block_start = block_id * BLOCK_SIZE
+        offsets = block_start + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
 
-    x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
-    x_f32 = x.to(tl.float32)
+        x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+        x_f32 = x.to(tl.float32)
 
-    # K0 is only defined for x > 0
-    # For x < 0, return NaN (matching PyTorch behavior)
-    # For x = 0, return inf (singularity)
-    is_negative = x_f32 < 0.0
-    is_zero = x_f32 == 0.0
+        # K0 is only defined for x > 0
+        # For x < 0, return NaN (matching PyTorch behavior)
+        # For x = 0, return inf (singularity)
+        is_negative = x_f32 < 0.0
+        is_zero = x_f32 == 0.0
 
-    # Compute I0(x) for use in the small region formula
-    i0_x = i0_approx(x_f32)
+        # Compute I0(x) for use in the small region formula
+        i0_x = i0_approx(x_f32)
 
-    # Small region: 0 < x <= 2.0
-    # Use the relation: K0(x) = -ln(x/2) * I0(x) + poly(x^2/4)
-    # where poly was fitted to match scipy's k0 exactly
-    y = x_f32 * x_f32 / 4.0  # y = (x/2)^2
+        # Small region: 0 < x <= 2.0
+        # Use the relation: K0(x) = -ln(x/2) * I0(x) + poly(x^2/4)
+        # where poly was fitted to match scipy's k0 exactly
+        y = x_f32 * x_f32 / 4.0  # y = (x/2)^2
 
-    # Fitted polynomial coefficients (from scipy's k0)
-    # diff(y) = 0.000129 * y^5 + 0.00260 * y^4 + 0.0349 * y^3 + 0.231 * y^2 + 0.423 * y - 0.577
-    p = -0.57721566
-    p = p + 0.42278441 * y
-    p = p + 0.23069500 * y * y
-    p = p + 0.03488730 * y * y * y
-    p = p + 0.00260380 * y * y * y * y
-    p = p + 0.00012900 * y * y * y * y * y
+        # Fitted polynomial coefficients (from scipy's k0)
+        # diff(y) = 0.000129 * y^5 + 0.00260 * y^4 + 0.0349 * y^3 + 0.231 * y^2 + 0.423 * y - 0.577
+        p = -0.57721566
+        p = p + 0.42278441 * y
+        p = p + 0.23069500 * y * y
+        p = p + 0.03488730 * y * y * y
+        p = p + 0.00260380 * y * y * y * y
+        p = p + 0.00012900 * y * y * y * y * y
 
-    small_result = -tl.log(x_f32 * 0.5 + 1e-40) * i0_x + p
+        small_result = -tl.log(x_f32 * 0.5 + 1e-40) * i0_x + p
 
-    # Large region: x > 2.0
-    # Use asymptotic expansion: K0(x) ~ sqrt(pi/(2x)) * exp(-x) * Q(2/x)
-    t = 2.0 / x_f32  # t = 2/x
+        # Large region: x > 2.0
+        # Use asymptotic expansion: K0(x) ~ sqrt(pi/(2x)) * exp(-x) * Q(2/x)
+        t = 2.0 / x_f32  # t = 2/x
 
-    # Polynomial Q(t) for K0 large region
-    q = 1.25331414
-    q = q - 0.07832324 * t
-    q = q + 0.0218956 * t * t
-    q = q - 0.01072842 * t * t * t
-    q = q + 0.00162318 * t * t * t * t
-    q = q - 0.00013259 * t * t * t * t * t
+        # Polynomial Q(t) for K0 large region
+        q = 1.25331414
+        q = q - 0.07832324 * t
+        q = q + 0.0218956 * t * t
+        q = q - 0.01072842 * t * t * t
+        q = q + 0.00162318 * t * t * t * t
+        q = q - 0.00013259 * t * t * t * t * t
 
-    large_result = q * tl.exp(-x_f32) / tl.sqrt(x_f32 + 1e-40)
+        large_result = q * tl.exp(-x_f32) / tl.sqrt(x_f32 + 1e-40)
 
-    # Select based on x value
-    use_small = x_f32 <= 2.0
-    result = tl.where(use_small, small_result, large_result)
+        # Select based on x value
+        use_small = x_f32 <= 2.0
+        result = tl.where(use_small, small_result, large_result)
 
-    # Handle edge cases: x < 0 -> NaN, x = 0 -> inf, x > 0 -> result
-    result = tl.where(is_negative, float("nan"), result)
-    result = tl.where(is_zero, float("inf"), result)
+        # Handle edge cases: x < 0 -> NaN, x = 0 -> inf, x > 0 -> result
+        result = tl.where(is_negative, float("nan"), result)
+        result = tl.where(is_zero, float("inf"), result)
 
-    # Cast back to input dtype and store
-    tl.store(out_ptr + offsets, result.to(x.dtype), mask=mask)
+        # Cast back to input dtype and store
+        tl.store(out_ptr + offsets, result.to(x.dtype), mask=mask)
 
 
 def _launch_special_modified_bessel_k0(x: torch.Tensor, out: torch.Tensor):
-    assert x.is_cuda and out.is_cuda, "Tensors must be CUDA tensors"
+    assert (
+        x.device.type == flag_gems.device and out.device.type == flag_gems.device
+    ), f"Tensors must be {flag_gems.device} tensors"
     assert (
         x.numel() == out.numel()
     ), "Input and output must have the same number of elements"
@@ -131,10 +138,17 @@ def _launch_special_modified_bessel_k0(x: torch.Tensor, out: torch.Tensor):
 
     # BLOCK_SIZE 1024 provides good occupancy for element-wise kernels on H20
     BLOCK_SIZE = 1024
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+    num_blocks = triton.cdiv(n_elements, BLOCK_SIZE)
+    grid = (num_blocks,)
+    if flag_gems.vendor_name == "ascend":
+        # Cap the grid at the device's vector core count (Ascend grid guide);
+        # the kernel walks blocks grid-stride, so the whole tensor is covered.
+        device_index = x.device.index if x.device.index is not None else 0
+        props = triton.runtime.driver.active.utils.get_device_properties(device_index)
+        grid = (min(num_blocks, int(props["num_vectorcore"])),)
     with torch_device_fn.device(x.device):
         special_modified_bessel_k0_kernel[grid](
-            x, out, n_elements, BLOCK_SIZE=BLOCK_SIZE
+            x, out, n_elements, num_blocks, BLOCK_SIZE=BLOCK_SIZE
         )
 
 
