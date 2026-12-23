@@ -133,23 +133,29 @@ def _solve_kernel(
             rows_in = tl.where(rows_in == s, p, tl.where(rows_in == p, s, rows_in))
         rows_in = rows_in.to(tl.int64)
     elif PERM_IN:
-        rows_in = tl.load(pin_ptr + pid_b * s_p_b + offs, mask=msn, other=0)
+        rows_in = tl.load(
+            pin_ptr + pid_b * s_p_b + tl.minimum(offs, n - 1), mask=msn, other=0
+        )
         rows_in = rows_in.to(tl.int64)
     else:
         rows_in = offs.to(tl.int64)
 
     lu_b = lu_ptr + pid_b * s_lu_b
+    rows_in_safe = tl.maximum(tl.minimum(rows_in, n - 1), 0)
     y = tl.load(
-        b_ptr + pid_b * s_b_b + rows_in * sB0 + pid_k * sB1, mask=msn, other=0.0
+        b_ptr + pid_b * s_b_b + rows_in_safe * sB0 + pid_k * sB1,
+        mask=msn,
+        other=0.0,
     )
     # The backend does not reliably apply ``other`` to masked-off lanes, and
     # the backward sweep reads the whole tile width (``offs > i`` is true for
     # every lane past the system); zero those lanes explicitly.
     y = tl.where(msn, y, 0.0)
 
+    cols_safe = tl.minimum(offs, n - 1)
     if PHASE != 2:
         for i in range(0, n):
-            row = tl.load(lu_b + i * sLU0 + offs * sLU1, mask=msn, other=0.0)
+            row = tl.load(lu_b + i * sLU0 + cols_safe * sLU1, mask=msn, other=0.0)
             row = tl.where(msn, row, 0.0)
             # y_i - sum_{j<i} LU[i,j] y_j as a single reduction
             coef = tl.where(offs == i, 1.0, 0.0) - tl.where(offs < i, row, 0.0)
@@ -161,7 +167,7 @@ def _solve_kernel(
     if PHASE != 1:
         for ii in range(0, n):
             i = n - 1 - ii
-            row = tl.load(lu_b + i * sLU0 + offs * sLU1, mask=msn, other=0.0)
+            row = tl.load(lu_b + i * sLU0 + cols_safe * sLU1, mask=msn, other=0.0)
             row = tl.where(msn, row, 0.0)
             coef = tl.where(offs == i, 1.0, 0.0) - tl.where(offs > i, row, 0.0)
             new = tl.sum(coef * y)
@@ -170,12 +176,15 @@ def _solve_kernel(
             y = tl.where(offs == i, new, y)
 
     if PERM_OUT:
-        rows_out = tl.load(pout_ptr + pid_b * s_p_b + offs, mask=msn, other=0)
+        rows_out = tl.load(
+            pout_ptr + pid_b * s_p_b + tl.minimum(offs, n - 1), mask=msn, other=0
+        )
         rows_out = rows_out.to(tl.int64)
     else:
         rows_out = offs.to(tl.int64)
 
-    tl.store(o_ptr + pid_b * s_o_b + rows_out * sO0 + pid_k * sO1, y, mask=msn)
+    rows_out_safe = tl.maximum(tl.minimum(rows_out, n - 1), 0)
+    tl.store(o_ptr + pid_b * s_o_b + rows_out_safe * sO0 + pid_k * sO1, y, mask=msn)
 
 
 @triton.jit
@@ -772,7 +781,8 @@ def _panel_update_kernel(
 
     Only launched when the panel, the RHS width and K are exact multiples of
     the tile, so no load or store needs a mask: this backend mis-lowers masked
-    stores of dot results.  Other shapes keep the torch product.
+    stores of dot results.  Ragged panels first pad the operands with
+    ``_panel_pad_kernel`` below and then run this kernel on fixed tiles.
     """
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -788,43 +798,145 @@ def _panel_update_kernel(
     tl.store(out_ptr + rm[:, None] * sO0 + rn[None, :] * sO1, r - acc)
 
 
+@triton.jit
+def _panel_pad_kernel(
+    src_ptr,
+    dst_ptr,
+    rows,
+    cols,
+    sS0,
+    sS1,
+    sD0,
+    sD1,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Copy a ragged 2-D operand into a zero-padded buffer with fixed tiles.
+
+    Source indices are clamped for padding lanes and every store targets a full
+    tile of the padded destination, so all addresses stay in bounds.
+    """
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mm = rm < rows
+    mn = rn < cols
+    rmc = tl.minimum(rm, rows - 1)
+    rnc = tl.minimum(rn, cols - 1)
+    v = tl.load(
+        src_ptr + rmc[:, None] * sS0 + rnc[None, :] * sS1,
+        mask=mm[:, None] & mn[None, :],
+        other=0.0,
+    )
+    tl.store(dst_ptr + rm[:, None] * sD0 + rn[None, :] * sD1, v)
+
+
 def _panel_update(lu, w, p0, p1, k, col0):
     """Subtract the finished-panel contribution from W[p0:p1].
 
     ``col0`` is the first column of the factor that still contributes
     (``0`` for the forward sweep, ``p1`` for the backward one); K is the
-    number of such columns.  Falls back to the torch product when the exact
-    tile alignment the dot kernel needs does not hold.
+    number of such columns.  Aligned panels are updated in place in ``w``;
+    ragged panels pad the operands with Triton copy kernels, run the same
+    aligned update kernel on fixed tiles and return a strided view of the
+    padded result.  Both paths only allocate, view and launch kernels on the
+    host.
     """
     rows = p1 - p0
     K = p0 if col0 == 0 else w.shape[0] - p1
     if K == 0:
-        return False
-    block_n = 32 if k % 32 == 0 else (16 if k % 16 == 0 else 0)
-    if rows % 32 or not block_n or K % 32:
-        return False
+        return w[p0:p1]
     lu_blk = lu[p0:p1, col0 : col0 + K]
     w_blk = w[col0 : col0 + K] if col0 == 0 else w[p1:]
-    _panel_update_kernel[(rows // 32, k // block_n)](
+    block_n = 32 if k % 32 == 0 else (16 if k % 16 == 0 else 0)
+    if rows % 32 == 0 and block_n and K % 32 == 0:
+        _panel_update_kernel[(rows // 32, k // block_n)](
+            lu_blk,
+            w_blk,
+            w[p0:p1],
+            w[p0:p1],
+            K,
+            k,
+            lu_blk.stride(0),
+            lu_blk.stride(1),
+            w_blk.stride(0),
+            w_blk.stride(1),
+            w.stride(0),
+            w.stride(1),
+            BLOCK_M=32,
+            BLOCK_N=block_n,
+            BLOCK_K=32,
+            num_warps=4,
+            num_stages=1,
+        )
+        return w[p0:p1]
+
+    rows_pad = triton.cdiv(rows, 32) * 32
+    K_pad = triton.cdiv(K, 32) * 32
+    k_pad = triton.cdiv(k, 32) * 32
+    lu_pad = torch.empty((rows_pad, K_pad), dtype=w.dtype, device=w.device)
+    w_pad = torch.empty((K_pad, k_pad), dtype=w.dtype, device=w.device)
+    rhs_pad = torch.empty((rows_pad, k_pad), dtype=w.dtype, device=w.device)
+    _panel_pad_kernel[(rows_pad // 32, K_pad // 32)](
         lu_blk,
-        w_blk,
-        w[p0:p1],
-        w[p0:p1],
+        lu_pad,
+        rows,
         K,
-        k,
         lu_blk.stride(0),
         lu_blk.stride(1),
+        lu_pad.stride(0),
+        lu_pad.stride(1),
+        BLOCK_M=32,
+        BLOCK_N=32,
+        num_warps=4,
+    )
+    _panel_pad_kernel[(K_pad // 32, k_pad // 32)](
+        w_blk,
+        w_pad,
+        K,
+        k,
         w_blk.stride(0),
         w_blk.stride(1),
+        w_pad.stride(0),
+        w_pad.stride(1),
+        BLOCK_M=32,
+        BLOCK_N=32,
+        num_warps=4,
+    )
+    _panel_pad_kernel[(rows_pad // 32, k_pad // 32)](
+        w[p0:p1],
+        rhs_pad,
+        rows,
+        k,
         w.stride(0),
         w.stride(1),
+        rhs_pad.stride(0),
+        rhs_pad.stride(1),
         BLOCK_M=32,
-        BLOCK_N=block_n,
+        BLOCK_N=32,
+        num_warps=4,
+    )
+    _panel_update_kernel[(rows_pad // 32, k_pad // 32)](
+        lu_pad,
+        w_pad,
+        rhs_pad,
+        rhs_pad,
+        K_pad,
+        k_pad,
+        lu_pad.stride(0),
+        lu_pad.stride(1),
+        w_pad.stride(0),
+        w_pad.stride(1),
+        rhs_pad.stride(0),
+        rhs_pad.stride(1),
+        BLOCK_M=32,
+        BLOCK_N=32,
         BLOCK_K=32,
         num_warps=4,
         num_stages=1,
     )
-    return True
+    return rhs_pad[:rows, :k]
 
 
 def _panel_solve_one(lu, piv, b, panel):
@@ -893,12 +1005,7 @@ def _panel_solve_one(lu, piv, b, panel):
     for p0 in range(0, n, panel):
         p1 = min(p0 + panel, n)
         if p0:
-            if not _panel_update(lu, w, p0, p1, k, 0):
-                rhs = w[p0:p1] - lu[p0:p1, :p0] @ w[:p0]
-                if not rhs.is_contiguous():
-                    rhs = rhs.contiguous()
-            else:
-                rhs = w[p0:p1]
+            rhs = _panel_update(lu, w, p0, p1, k, 0)
         else:
             rhs = w[p0:p1]
         diag(p0, p1, rhs, 1)
@@ -907,12 +1014,7 @@ def _panel_solve_one(lu, piv, b, panel):
     for p1 in range(n, 0, -panel):
         p0 = max(p1 - panel, 0)
         if p1 < n:
-            if not _panel_update(lu, w, p0, p1, k, p1):
-                rhs = w[p0:p1] - lu[p0:p1, p1:] @ w[p1:]
-                if not rhs.is_contiguous():
-                    rhs = rhs.contiguous()
-            else:
-                rhs = w[p0:p1]
+            rhs = _panel_update(lu, w, p0, p1, k, p1)
         else:
             rhs = w[p0:p1]
         diag(p0, p1, rhs, 2)

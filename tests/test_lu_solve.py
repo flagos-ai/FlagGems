@@ -172,6 +172,27 @@ def test_lu_solve_dtype_mismatch():
 
 
 @pytest.mark.lu_solve
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="kunlunxin panel solver ragged-panel coverage",
+)
+@pytest.mark.parametrize("shape", [(200, 7), (200, 32)])
+def test_lu_solve_panel_ragged(shape):
+    """Order/RHS widths off the panel tiles exercise the ragged update path."""
+    n, nrhs = shape
+    B, LU, pivots = _make_inputs(n, nrhs, torch.float32)
+
+    ref_B = utils.to_reference(B)
+    ref_LU = utils.to_reference(LU)
+    ref_pivots = utils.to_reference(pivots)
+    ref_out = torch.lu_solve(ref_B, ref_LU, ref_pivots)
+
+    res_out = flag_gems.lu_solve(B, LU, pivots)
+
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.lu_solve
 def test_lu_solve_pivots_dtype():
     n, nrhs = 4, 2
     B, LU, pivots = _make_inputs(n, nrhs, torch.float32)
