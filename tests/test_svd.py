@@ -20,6 +20,17 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
+# FlagGems' native SVD only implements float32 CUDA matrices
+# (src/flag_gems/ops/svd.py gates on input.is_cuda); every call on Ascend
+# raises NotImplementedError.
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason=(
+        "FlagGems native SVD is not implemented for Ascend "
+        "(src/flag_gems/ops/svd.py only supports CUDA matrices)"
+    ),
+)
+
 if cfg.QUICK_MODE:
     SVD_RANK2_BOUNDARY_SHAPES = [(1025, 2)]
     SVD_COMPLEX64_SHAPES = [(3, 3)]
