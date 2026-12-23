@@ -24844,6 +24844,7 @@ ops:
   - _thnn_fused_lstm_cell_backward
   labels:
   - aten
+  - NoCPU
   - KernelGen
   kind:
   - NeuralNetwork
