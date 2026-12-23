@@ -339,7 +339,6 @@ from .square_ import square_
 from .tile import tile
 from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out
-from .triplet_margin_loss import triplet_margin_loss
 from .true_divide import true_divide
 from .true_divide_ import true_divide_
 from .trunc import trunc, trunc_
@@ -713,7 +712,6 @@ __all__ = [
     "topk_w8a16_fp8",
     "triangular_solve",
     "triangular_solve_out",
-    "triplet_margin_loss",
     "true_divide",
     "true_divide_",
     "true_divide_out",
