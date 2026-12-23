@@ -26869,6 +26869,22 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: xlogy_backward
+  description: |
+    The backward computation of `torch.xlogy(self, other)`: `grad * log(other)` for `self` and
+    `grad * self / other` for `other`, each reduced over the axes that operand broadcast in and
+    returned in that operand's own dtype (mixed fp16/fp32 inputs keep their dtypes).
+    ATen has no `aten::xlogy_backward` schema, so the derivative is reached through the autograd
+    `Function` of `xlogy.Tensor` (registered with an Autograd fallthrough).
+  for:
+    - xlogy.Tensor
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - Math
+  stages:
+    - alpha: '5.6.0'
 - id: xlogy_out
   description: A variant of `xlogy` that allows the output to be assigned to an `out`
     tensor.
