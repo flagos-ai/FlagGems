@@ -118,8 +118,9 @@ def test_rsqrt_backward_noncontiguous(dtype):
 def test_rsqrt_backward_single_kernel():
     if flag_gems.vendor_name in ("enflame", "ascend"):
         pytest.skip(
-            "torch.profiler reports no device kernel timings on this backend "
-            "(device_time_total stays 0), so launch-count assertions are unverifiable"
+            "enflame GCU torch.profiler reports no device kernel timings on this "
+            "backend (device_time_total stays 0), so launch-count assertions are "
+            "unverifiable"
         )
     from torch.profiler import ProfilerActivity, profile
 
