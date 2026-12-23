@@ -22,23 +22,6 @@ import flag_gems
 from . import accuracy_utils as utils
 from .conftest import TO_CPU
 
-
-# ascend cannot allocate a device quantized tensor at all: aten::empty_strided
-# (used by clone) and aten::empty_quantized (used by _make_*_quantized_tensor)
-# are not registered for the Quantizednpu backend, so the independent reference
-# oracle below can never be built.  Skip each case there (a module-level skip
-# would collect zero tests and fail the runner).
-@pytest.fixture(autouse=True)
-def _skip_quantized_reference_on_ascend():
-    if flag_gems.vendor_name == "ascend":
-        pytest.skip(
-            "ascend cannot allocate a device quantized tensor "
-            "(aten::empty_strided/empty_quantized are not registered for the "
-            "Quantizednpu backend), so the int_repr reference oracle cannot be "
-            "built"
-        )
-
-
 # aten::int_repr returns the raw integer codes an affine-quantized tensor
 # stores: quint8 -> uint8, qint8 -> int8, qint32 -> int32. The quantization
 # parameters do not enter the result, so every comparison against the native
@@ -187,6 +170,18 @@ def to_reference(inp, upcast=False):
     """
     if inp is None:
         return None
+    if inp.is_quantized and flag_gems.vendor_name == "ascend":
+        # ascend cannot allocate a device quantized tensor: aten::empty_strided
+        # (used by clone) and aten::empty_quantized (used by
+        # _make_*_quantized_tensor) are not registered for the Quantizednpu
+        # backend.  Only the quantized reference oracle needs such an
+        # allocation, so skip here rather than the whole module.
+        pytest.skip(
+            "ascend cannot allocate a device quantized tensor "
+            "(aten::empty_strided/empty_quantized are not registered for the "
+            "Quantizednpu backend), so the int_repr reference oracle cannot be "
+            "built"
+        )
     if inp.layout != torch.strided or inp.is_quantized or inp.is_nested:
         reference = inp.detach().clone()
     else:
