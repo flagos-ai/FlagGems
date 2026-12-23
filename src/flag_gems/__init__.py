@@ -31,6 +31,7 @@ from flag_gems.modules import *  # noqa: F403
 from flag_gems.ops import *  # noqa: F403
 from flag_gems.ops._dirichlet_grad import _HAS_MAP_ELEMENTWISE
 from flag_gems.ops._upsample_nearest_exact2d import _upsample_nearest_exact2d_out
+from flag_gems.ops.conv_depthwise3d import conv_depthwise3d as _generic_conv_depthwise3d
 from flag_gems.ops.real import real_conjugate, real_device
 from flag_gems.ops.sparse_coo_tensor_with_dims_and_tensors import (
     HAS_NATIVE_SPARSE_COO_CONSTRUCTOR as _HAS_NATIVE_SPARSE_COO_CONSTRUCTOR,
@@ -69,6 +70,12 @@ device = runtime.device.name
 vendor_name = runtime.device.vendor_name
 backend_info = runtime.device
 aten_lib = torch.library.Library("aten", "IMPL")
+
+# The generic ``cos``, captured before ``SpecOpRegistrar`` below replaces the
+# module global with a vendor override. ``_FULL_CONFIG`` needs a stable
+# reference to it: the ``cos`` entry carries an Autograd fallthrough that is
+# only valid for this implementation (see ``_cos_config``).
+_cos_generic = cos
 
 # Keep the implementation that owns CholeskySolveFunction before backend
 # registration can replace it with a forward-only kernel.
@@ -141,6 +148,26 @@ if vendor_name in ("nvidia", "mthreads"):
     )
 else:
     _quantile_config = (("quantile", quantile),)
+
+
+# Autograd fallthrough: the CosFunction wrapper owns the differentiable path.
+# Without it the device-key override drops ATen's autograd formula and
+# torch.cos() takes the native backward. Only an implementation that builds
+# that node marks itself ``attaches_autograd``: the generic
+# ``flag_gems.ops.cos`` does, while a backend override that publishes just a
+# forward (``_kunlunxin``, ``_cambricon``, ``_spacemit``, ...) does not. Bind
+# the generic callable here so the entry always declares the marked one; the
+# registrar drops the fallthrough when a backend override (or a later
+# DynamicOpOverride) replaced it with an unmarked forward-only function, which
+# would otherwise leave ``torch.cos`` with no ``grad_fn`` at all.
+_cos_config = (
+    (
+        "cos",
+        _cos_generic,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
+)
 
 
 def _enable_cudnn_ctc_loss():
@@ -1632,7 +1659,18 @@ _FULL_CONFIG = (
     ("conv2d.padding", conv2d),
     ("conv3d", conv3d),
     ("conv3d.padding", conv3d),
-    ("conv_depthwise3d", conv_depthwise3d),
+    # Only the generic implementation installs ConvDepthwise3DFunction.
+    # Forward-only overrides (e.g. GCU400) need ATen's autograd formula.
+    (
+        "conv_depthwise3d",
+        conv_depthwise3d,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if conv_depthwise3d is _generic_conv_depthwise3d
+            else ()
+        ),
+    ),
     ("conv_tbc", conv_tbc),
     ("conv_tbc.out", conv_tbc_out),
     ("conv_tbc_backward", conv_tbc_backward),
@@ -1671,7 +1709,7 @@ _FULL_CONFIG = (
     ),
     ("copysign_.Tensor", copysign_),
     ("corrcoef", corrcoef),
-    ("cos", cos),
+    *_cos_config,
     ("cos_", cos_),
     # Autograd fallthrough: the CoshFunction wrapper owns the differentiable
     # path. Without it the device-key override drops ATen's autograd formula
@@ -1715,7 +1753,17 @@ _FULL_CONFIG = (
     ("cudnn_convolution_backward", cudnn_convolution_backward),
     ("cudnn_convolution_relu", cudnn_convolution_relu),
     ("cudnn_convolution_relu.out", cudnn_convolution_relu_out),
-    ("cudnn_convolution_transpose", cudnn_convolution_transpose),
+    # Autograd fallthrough: CudnnConvolutionTranspose owns the differentiable
+    # path, so ``backward`` runs the Triton input-gradient kernel instead of
+    # ATen's ``CudnnConvolutionTransposeBackward0`` (which routes to cuDNN's
+    # convolution_backward). Without this the kernel is reachable only by a
+    # direct Python call.
+    (
+        "cudnn_convolution_transpose",
+        cudnn_convolution_transpose,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("cudnn_grid_sampler", cudnn_grid_sampler),
     ("cudnn_grid_sampler.out", cudnn_grid_sampler_out),
     ("cudnn_grid_sampler_backward", cudnn_grid_sampler_backward),
@@ -2940,7 +2988,16 @@ _FULL_CONFIG = (
     ),
     ("scalar_tensor", scalar_tensor),
     ("scatter.reduce", scatter),
-    ("scatter.src", scatter),
+    (
+        "scatter.src",
+        scatter,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if scatter is _ops.scatter or vendor_name == "ascend"
+            else ()
+        ),
+    ),
     ("scatter_.reduce", scatter_),
     ("scatter_.src", scatter_),
     ("scatter_add", scatter_add),
@@ -3352,7 +3409,18 @@ _FULL_CONFIG = (
     ("tril_", tril_),
     ("tril_indices", tril_indices),
     ("triplet_margin_loss", triplet_margin_loss),
-    ("triu", triu),
+    # Only the generic triu uses TriuFunction. Forward-only backend
+    # overrides need ATen's native autograd formula.
+    (
+        "triu",
+        triu,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if triu is _ops.triu
+            else ()
+        ),
+    ),
     ("triu_", triu_),
     ("triu_indices", triu_indices),
     ("true_divide.out", true_divide_out),
@@ -3424,19 +3492,52 @@ _FULL_CONFIG = (
     ("var.correction", var_correction),
     ("var.dim", var_dim),
     ("var_mean.correction", var_mean),
-    ("vdot", vdot),
+    # Only the generic vdot builds VdotFunction. Forward-only backend
+    # overrides need ATen's autograd formula.
+    (
+        "vdot",
+        vdot,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if vdot is _ops.vdot
+            else ()
+        ),
+    ),
     ("view_as_complex_copy", view_as_complex_copy),
     ("view_as_real_copy", view_as_real_copy),
     ("view_copy", view_copy),
     ("vstack", vstack),
-    ("where.self", where_self),
+    # Only the generic implementation supplies WhereFunction.backward.
+    # Forward-only backend overrides need ATen's native autograd formula.
+    (
+        "where.self",
+        where_self,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if where_self is _ops.where_self
+            else ()
+        ),
+    ),
     ("where.self_out", where_self_out),
     ("xlogy.OutScalar_Other", xlogy_tensor_scalar_out),
     ("xlogy.OutScalar_Self", xlogy_scalar_tensor_out),
     ("xlogy.OutTensor", xlogy_out),
     ("xlogy.Scalar_Other", xlogy_tensor_scalar),
     ("xlogy.Scalar_Self", xlogy_scalar_tensor),
-    ("xlogy.Tensor", xlogy),
+    # Only the generic forward installs XlogyFunction. Forward-only backend
+    # overrides still need ATen's autograd kernel.
+    (
+        "xlogy.Tensor",
+        xlogy,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if xlogy is _ops.xlogy
+            else ()
+        ),
+    ),
     ("xlogy_.Scalar_Other", xlogy_tensor_scalar_),
     ("xlogy_.Tensor", xlogy_),
     ("zero", zero),
