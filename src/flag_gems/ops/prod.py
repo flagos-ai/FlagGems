@@ -267,11 +267,18 @@ def _product_grad_scan(
         x = tl.load(X + xb + linear_offset(col, RSH, XRS), col < N, other=1).to(
             tl.float32
         )
-        inclusive = tl.associative_scan(x, 0, reduce_mul, reverse=True)
         if SHIFT_STORES:
+            # XPU only lowers forward scans. Read lanes in reverse order
+            # and write to the mirrored destination for the exclusive suffix.
+            # Keep the original-order x for the tile's cross-tile carry.
             first = (tl.cdiv(N, B) - 1 - chunk) * B
-            target = first + ((index + (B - 1)) & (B - 1))
-            mask = (index > 0) & (target < N)
+            rev_col = first + (B - 1 - index)
+            rev_x = tl.load(
+                X + xb + linear_offset(rev_col, RSH, XRS), rev_col < N, other=1
+            ).to(tl.float32)
+            inclusive = tl.associative_scan(rev_x, 0, reduce_mul)
+            target = first + ((B - 2 - index) & (B - 1))
+            mask = (index < B - 1) & (target < N)
             target_offset = linear_offset(target, RSH, ORS)
             left = tl.load(PREFIX + ob + target_offset, mask, other=1).to(tl.float32)
             right = (carry * inclusive).to(dtype).to(tl.float32)
@@ -286,6 +293,7 @@ def _product_grad_scan(
                 edge = (left_edge * right_edge).to(dtype).to(tl.float32)
                 tl.store(OUT + ob + last_offset, g * edge)
         else:
+            inclusive = tl.associative_scan(x, 0, reduce_mul, reverse=True)
             exclusive = tl.gather(inclusive, tl.minimum(index + 1, B - 1), 0)
             exclusive = tl.where(index == B - 1, 1, exclusive)
             right = (carry * exclusive).to(dtype).to(tl.float32)
