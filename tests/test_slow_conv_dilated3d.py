@@ -392,3 +392,24 @@ def test_slow_conv_dilated3d_invalid_arguments():
             1,
             out=torch.empty(1, 3, 2, 2, 3, device=flag_gems.device),
         )
+
+
+@pytest.mark.slow_conv_dilated3d
+def test_slow_conv_dilated3d_deep_fp32_contraction():
+    """Regression: deep fp32 contractions must stay within tolerance."""
+    dtype = torch.float32
+    inp = _make((1, 64, 7, 7, 7), dtype, seed=10)
+    weight = _make((64, 64, 3, 3, 3), dtype, seed=11)
+    ref_out = _reference(
+        utils.to_reference(inp, True),
+        utils.to_reference(weight, True),
+        3,
+        None,
+        1,
+        0,
+        1,
+    )
+    res_out = flag_gems.slow_conv_dilated3d(inp, weight, 3, None, 1, 0, 1)
+    assert res_out.dtype == dtype
+    assert res_out.shape == ref_out.shape
+    utils.gems_assert_close(res_out, ref_out, dtype, atol=_atol(dtype, 64 * 3**3))

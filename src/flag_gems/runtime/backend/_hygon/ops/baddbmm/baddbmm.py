@@ -26,11 +26,24 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.libentry import LibTunerRunMode
 
 from ..bmm.bmm import check_out_autograd, copy_tensor
-from ..bmm.gemm import launch_compact_gemm
-from ..bmm.splitk import launch_small_splitk, small_splitk_count
-from .kernels import _TUNERS, _bias_kernel, _pack_b, _small_contiguous_baddbmm
+from ..bmm.gemm import launch_compact_gemm, make_compact_gemm_tuner
+from ..bmm.splitk import (
+    launch_small_splitk,
+    make_small_splitk_tuner,
+    small_splitk_count,
+)
+from .kernels import (
+    _bias_kernel,
+    _pack_b,
+    _small_contiguous_baddbmm,
+    matmul_tuner,
+    packed_tuner,
+)
 
 logger = logging.getLogger(__name__)
+
+_SMALL_SPLITK_TUNER = make_small_splitk_tuner("baddbmm")
+_COMPACT_TUNER = make_compact_gemm_tuner("baddbmm")
 
 
 def _algorithm(batch, m, n, k, dtype):
@@ -97,13 +110,21 @@ def _launch(bias, a, b, beta, alpha, out, bias_strides):
         splits = small_splitk_count(batch, m, n, k, a.dtype)
         if splits:
             launch_small_splitk(
-                a, b, out, bias, alpha, beta, splits=splits, bias_strides=bias_strides
+                a,
+                b,
+                out,
+                bias,
+                alpha,
+                beta,
+                splits=splits,
+                bias_strides=bias_strides,
+                tuner=_SMALL_SPLITK_TUNER,
             )
             return out
         if (
             alpha == beta == 1
-            and _TUNERS["matmul"].fn._run_mode == LibTunerRunMode.NORMAL
-            and launch_compact_gemm(a, b, out, bias)
+            and matmul_tuner.fn._run_mode == LibTunerRunMode.NORMAL
+            and launch_compact_gemm(a, b, out, bias, tuner=_COMPACT_TUNER)
         ):
             return out
         algorithm = _algorithm(batch, m, n, k, a.dtype)
@@ -117,7 +138,8 @@ def _launch(bias, a, b, beta, alpha, out, bias_strides):
                 )
                 b = packed
             b_strides = packed_strides
-        _TUNERS[algorithm][
+        tuner = packed_tuner if algorithm == "packed" else matmul_tuner
+        tuner[
             lambda meta: (
                 triton.cdiv(m, meta["BLOCK_M"]) * triton.cdiv(n, meta["BLOCK_N"]),
                 batch,

@@ -50,6 +50,9 @@ def mm_w8a8_fp8_kernel(
     ROW_B: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     EVEN: tl.constexpr,
+    EVEN_M: tl.constexpr,
+    EVEN_N: tl.constexpr,
+    EVEN_K: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -71,35 +74,88 @@ def mm_w8a8_fp8_kernel(
             kk = start * BLOCK_K + k
             a = tl.load(A + m[:, None] * AM + kk[None, :] * AK)
             b = tl.load(B + kk[:, None] * BK + n[None, :] * BN)
-            acc = tl.dot(a.to(tl.float16), b.to(tl.float16), acc)
+            acc = tl.dot(a, b, acc)
     else:
         for start in range(tl.cdiv(K, BLOCK_K)):
             kk = start * BLOCK_K + k
-            a = tl.load(
-                A + m[:, None] * AM + kk[None, :] * AK,
-                (m[:, None] < M) & (kk[None, :] < K),
-                other=0.0,
-            )
-            b = tl.load(
-                B + kk[:, None] * BK + n[None, :] * BN,
-                (kk[:, None] < K) & (n[None, :] < N),
-                other=0.0,
-            )
-            # Every finite E4M3/E5M2 value is exact in FP16; accumulate in FP32.
-            acc = tl.dot(a.to(tl.float16), b.to(tl.float16), acc)
+            if EVEN_M and EVEN_K:
+                a = tl.load(A + m[:, None] * AM + kk[None, :] * AK)
+            elif EVEN_M:
+                a = tl.load(
+                    A + m[:, None] * AM + kk[None, :] * AK,
+                    kk[None, :] < K,
+                    other=0.0,
+                )
+            elif EVEN_K:
+                a = tl.load(
+                    A + m[:, None] * AM + kk[None, :] * AK,
+                    m[:, None] < M,
+                    other=0.0,
+                )
+            else:
+                a = tl.load(
+                    A + m[:, None] * AM + kk[None, :] * AK,
+                    (m[:, None] < M) & (kk[None, :] < K),
+                    other=0.0,
+                )
+            if EVEN_N and EVEN_K:
+                b = tl.load(B + kk[:, None] * BK + n[None, :] * BN)
+            elif EVEN_N:
+                b = tl.load(
+                    B + kk[:, None] * BK + n[None, :] * BN,
+                    kk[:, None] < K,
+                    other=0.0,
+                )
+            elif EVEN_K:
+                b = tl.load(
+                    B + kk[:, None] * BK + n[None, :] * BN,
+                    n[None, :] < N,
+                    other=0.0,
+                )
+            else:
+                b = tl.load(
+                    B + kk[:, None] * BK + n[None, :] * BN,
+                    (kk[:, None] < K) & (n[None, :] < N),
+                    other=0.0,
+                )
+            if not EVEN_K:
+                kmask = kk < K
+                za = tl.zeros((BLOCK_M, BLOCK_K), dtype=tl.uint8)
+                zb = tl.zeros((BLOCK_K, BLOCK_N), dtype=tl.uint8)
+                a = tl.where(kmask[None, :], a.to(tl.uint8, bitcast=True), za).to(
+                    A.dtype.element_ty, bitcast=True
+                )
+                b = tl.where(kmask[:, None], b.to(tl.uint8, bitcast=True), zb).to(
+                    B.dtype.element_ty, bitcast=True
+                )
+            acc = tl.dot(a, b, acc)
     if ROW_A:
-        sa = tl.load(SA + m, m < M, other=0.0)
+        if EVEN_M:
+            sa = tl.load(SA + m)
+        else:
+            sa = tl.load(SA + m, m < M, other=0.0)
+        acc = acc * sa[:, None]
     else:
-        sa = tl.full((BLOCK_M,), tl.load(SA), tl.float32)
+        acc = acc * tl.load(SA)
     if ROW_B:
-        sb = tl.load(SB + n, n < N, other=0.0)
+        if EVEN_N:
+            sb = tl.load(SB + n)
+        else:
+            sb = tl.load(SB + n, n < N, other=0.0)
+        acc = acc * sb[None, :]
     else:
-        sb = tl.full((BLOCK_N,), tl.load(SB), tl.float32)
-    acc = acc * sa[:, None] * sb[None, :]
+        acc = acc * tl.load(SB)
     if HAS_BIAS:
-        acc += tl.load(Bias + n, n < N, other=0.0)[None, :].to(tl.float32)
-    if EVEN:
+        if EVEN_N:
+            acc += tl.load(Bias + n)[None, :].to(tl.float32)
+        else:
+            acc += tl.load(Bias + n, n < N, other=0.0)[None, :].to(tl.float32)
+    if EVEN_M and EVEN_N:
         tl.store(C + m[:, None] * CM + n[None, :] * CN, acc)
+    elif EVEN_M:
+        tl.store(C + m[:, None] * CM + n[None, :] * CN, acc, n[None, :] < N)
+    elif EVEN_N:
+        tl.store(C + m[:, None] * CM + n[None, :] * CN, acc, m[:, None] < M)
     else:
         tl.store(
             C + m[:, None] * CM + n[None, :] * CN,
@@ -129,28 +185,61 @@ def _launch(a, b, sa, sb, bias, row_a, row_b, out, m, n, k):
     if out.dtype in _FP8_DTYPES:
         block_m, block_n, block_k = 32, 64, 32
     else:
-        block_m = 16 if m <= 16 else (32 if m <= 64 else 64)
-        block_n = (
-            16
-            if n <= 16
-            else (32 if n <= 32 else (64 if n <= 64 else (256 if n >= 1024 else 128)))
-        )
-        block_k = (
-            1024
-            if k >= 4096
-            else (
-                512
-                if k >= 2048
-                else (
-                    256
-                    if k >= 1024
-                    else (128 if k >= 512 else (64 if k >= 128 else 32))
-                )
-            )
-        )
+        if m <= 16:
+            block_m = 16
+        elif m <= 32:
+            block_m = 32
+        elif m <= 64:
+            block_m = 64
+        else:
+            block_m = 128
+        if n <= 16:
+            block_n = 16
+        elif n <= 32:
+            block_n = 32
+        elif n <= 64:
+            block_n = 64
+        elif n <= 128:
+            block_n = 128
+        elif triton.cdiv(m, block_m) * triton.cdiv(n, 128) > 48:
+            block_n = 256
+        else:
+            block_n = 128
+        if k >= 1024:
+            for candidate in (1024, 512):
+                if k % candidate == 0:
+                    block_k = candidate
+                    break
+            else:
+                block_k = 1024
+            if k >= 4096 and block_m <= 16 and k % 2048 == 0:
+                block_k = 2048
+        elif k >= 512:
+            block_k = 512
+        elif k >= 256:
+            block_k = 256
+        elif k >= 128:
+            block_k = 128
+        elif k >= 64:
+            block_k = 64
+        elif k >= 32:
+            block_k = 32
+        else:
+            block_k = 16
     grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
-    even = m % block_m == 0 and n % block_n == 0 and k % block_k == 0
-    num_warps = 2 if (block_m <= 16 and k >= 512) or grid[0] >= 48 else 4
+    even_m = m % block_m == 0
+    even_n = n % block_n == 0
+    even_k = k % block_k == 0
+    if not even_k:
+        block_k = min(block_k, 256)
+        block_n = min(block_n, 128)
+        grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
+        even_m = m % block_m == 0
+        even_n = n % block_n == 0
+        even_k = k % block_k == 0
+    even = even_m and even_n and even_k
+    # 64-lane fp32 init lowers to tops_tar_store_v0_fp32, which cannot relocate.
+    num_warps = 2
     mm_w8a8_fp8_kernel[grid](
         a,
         b,
@@ -171,6 +260,9 @@ def _launch(a, b, sa, sb, bias, row_a, row_b, out, m, n, k):
         row_b,
         bias is not None,
         even,
+        even_m,
+        even_n,
+        even_k,
         block_m,
         block_n,
         block_k,
