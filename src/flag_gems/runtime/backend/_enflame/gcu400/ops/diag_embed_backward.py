@@ -42,10 +42,12 @@ MAX_BLOCK = 2048
 NUM_WARPS = 4
 NUM_STAGES = 2
 UNROLL_SINGLE_ROW = 2
+UNROLL_SHORT_ROW = 4
 UNROLL_GENERAL = 1
 CONTIG_MIN_ELEMS = 1 << 17
 # Persistent grid with a pipelined grid-stride loop amortizes launch and overlaps gather loads.
 FIXED_GRID = 48
+SHORT_ROW_BLOCKS = 3 * FIXED_GRID
 # --- TUNING PARAMS END ---
 
 # Launch modes: one whole view row per iteration, or the masked flat path. The kernel only sees
@@ -85,6 +87,8 @@ def _diag_embed_backward_kernel(
     T5: tl.constexpr,
     N_TOTAL: tl.constexpr,
     MODE: tl.constexpr,
+    ROWS_PER_BLOCK: tl.constexpr,
+    ROW_SHIFT: tl.constexpr,
     WIDE: tl.constexpr,
     N_BLOCKS: tl.constexpr,
     GRID: tl.constexpr,
@@ -114,7 +118,11 @@ def _diag_embed_backward_kernel(
     for block_id in tl.range(
         start_block, end_block, step, num_stages=NUM_STAGES, loop_unroll_factor=UNROLL
     ):
-        if MODE == MODE_SINGLE_ROW:
+        if ROWS_PER_BLOCK > 0:
+            row = block_id * ROWS_PER_BLOCK + (lane >> ROW_SHIFT)
+            diagonal_index = lane & (DIAG_LEN - 1)
+            flat_index = block_id * BLOCK + lane
+        elif MODE == MODE_SINGLE_ROW:
             blocks_per_row: tl.constexpr = DIAG_LEN // BLOCK
             row = block_id // blocks_per_row
             diagonal_index = (block_id % blocks_per_row) * BLOCK + lane
@@ -186,8 +194,8 @@ def _choose_block(diag_len, element_size, n_total):
     """Pick the block of lanes and the launch mode that folds the diagonal onto blocks.
 
     * A power-of-two ``diag_len`` that fills the budget tiles one view row per block. A narrower
-      row is packed several to a block only for wider elements and when the packed grid still
-      fills the persistent program set.
+      row is packed several to a block for wider elements when the packed grid still fills the
+      persistent program set; exact division keeps the unmasked row path.
     * A diagonal carrying a small odd factor cannot fill a block with whole rows; it keeps the
       widest dividing block when one exists, otherwise the masked flat path (a 1-lane block would
       idle the machine).
@@ -197,13 +205,20 @@ def _choose_block(diag_len, element_size, n_total):
     divisor = _highest_power_of_two_divisor(diag_len)
     if divisor == diag_len:
         if diag_len >= budget:
-            return budget, MODE_SINGLE_ROW
+            return budget, MODE_SINGLE_ROW, 0, 0
         if element_size > 2 and n_total // budget >= FIXED_GRID:
-            return budget, MODE_GENERAL
-        return diag_len, MODE_SINGLE_ROW
+            if n_total % budget == 0:
+                return (
+                    budget,
+                    MODE_SINGLE_ROW,
+                    budget // diag_len,
+                    diag_len.bit_length() - 1,
+                )
+            return budget, MODE_GENERAL, 0, 0
+        return diag_len, MODE_SINGLE_ROW, 0, 0
     if divisor >= MIN_BLOCK:
-        return min(divisor, MAX_BLOCK), MODE_SINGLE_ROW
-    return budget, MODE_GENERAL
+        return min(divisor, MAX_BLOCK), MODE_SINGLE_ROW, 0, 0
+    return budget, MODE_GENERAL, 0, 0
 
 
 def _diag_embed_backward_impl(
@@ -254,10 +269,15 @@ def _diag_embed_backward_impl(
         view_sizes + [diag_len], dtype=grad_output.dtype, device=grad_output.device
     )
 
-    block, mode = _choose_block(diag_len, element_size, n_total)
-    unroll = UNROLL_SINGLE_ROW if int(mode) == int(MODE_SINGLE_ROW) else UNROLL_GENERAL
-    contig = n_total >= CONTIG_MIN_ELEMS
+    block, mode, rows_per_block, row_shift = _choose_block(
+        diag_len, element_size, n_total
+    )
     n_blocks = triton.cdiv(n_total, block)
+    if int(mode) == int(MODE_SINGLE_ROW):
+        unroll = UNROLL_SINGLE_ROW if n_blocks > SHORT_ROW_BLOCKS else UNROLL_SHORT_ROW
+    else:
+        unroll = UNROLL_GENERAL
+    contig = n_total >= CONTIG_MIN_ELEMS
     nprog = min(FIXED_GRID, n_blocks)
     grid = (nprog,)
     with torch_device_fn.device(grad_output.device):
@@ -282,6 +302,8 @@ def _diag_embed_backward_impl(
             T5=srcs[5],
             N_TOTAL=n_total,
             MODE=mode,
+            ROWS_PER_BLOCK=rows_per_block,
+            ROW_SHIFT=row_shift,
             WIDE=wide,
             N_BLOCKS=n_blocks,
             GRID=nprog,

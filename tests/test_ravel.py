@@ -185,6 +185,21 @@ def test_ravel_complex(dtype):
 
 @pytest.mark.ravel
 @utils._SKIP_COMPLEX
+@pytest.mark.parametrize(
+    "dtype", [torch.complex64, pytest.param(torch.complex128, marks=_SKIP_FP64)]
+)
+def test_ravel_complex_strided_copy_path(dtype):
+    if dtype == torch.complex128 and not flag_gems.runtime.device.support_fp64:
+        pytest.skip("complex128 needs fp64 support")
+    inp = torch.randn((5, 7), dtype=dtype, device=flag_gems.device)[:, ::2]
+    ref_inp = utils.to_reference(inp)
+    res_out = flag_gems.ravel(inp)
+    ref_out = torch.ravel(ref_inp)
+    _assert_ravel_complex_values(res_out, ref_out, inp, dtype)
+
+
+@pytest.mark.ravel
+@utils._SKIP_COMPLEX
 def test_ravel_lazy_conj_bit_kept_on_view_path():
     # A contiguous conj base takes the view path and keeps the lazy bit.
     base = torch.randn((4, 6), device=flag_gems.device, dtype=torch.complex64)
