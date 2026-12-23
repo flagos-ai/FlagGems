@@ -4266,17 +4266,6 @@ ops:
   stages:
   - beta: '5.0'
   - stable: '5.3'
-- id: log_softmax_backward
-  description: Implementation of aten::_log_softmax_backward_data, exported as flag_gems.log_softmax_backward.
-  for:
-  - _log_softmax_backward_data
-  labels:
-  - aten
-  kind:
-  - NeuralNetwork
-  stages:
-  - alpha: '5.0'
-  - beta: '5.3'
 - id: log_softmax_backward_out
   description: Implementation of aten::_log_softmax_backward_data.out, exported as flag_gems.log_softmax_backward_out.
   for:

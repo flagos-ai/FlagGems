@@ -159,7 +159,7 @@ def _make_byte_input(shape, dtype):
 def test_xlogy_byte(shape, dtype):
     x = _make_byte_input(shape, dtype)
     # keep ``other`` positive so ``log`` stays finite for a clean comparison
-    y = utils.randint_in_range(shape, torch.uint8).to(flag_gems.device) % 5 + 1
+    y = utils.randint_in_range(shape, torch.uint8, low=1, high=6).to(flag_gems.device)
 
     ref_x = utils.to_reference(x, True)
     ref_y = utils.to_reference(y, True)
@@ -192,7 +192,7 @@ def test_xlogy_tensor_scalar_byte(shape, dtype):
 @pytest.mark.parametrize("dtype", BYTE_DTYPES)
 def test_xlogy_scalar_tensor_byte(shape, dtype):
     scalar = 2.0
-    y = utils.randint_in_range(shape, torch.uint8).to(flag_gems.device) % 5 + 1
+    y = utils.randint_in_range(shape, torch.uint8, low=1, high=6).to(flag_gems.device)
 
     ref_y = utils.to_reference(y, True)
     ref_out = torch.xlogy(scalar, ref_y)

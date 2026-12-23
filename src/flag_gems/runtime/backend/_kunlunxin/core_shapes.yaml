@@ -23,6 +23,21 @@ ceil_backward:
     - [4096, 4096]
   shape_desc: backward input shape
 
+# The generic benchmark/core_shapes.yaml has dedicated atan_backward cases.
+# This platform file replaces that file wholesale, so without an explicit
+# entry the benchmark falls back to the generic ``Benchmark`` class shapes and
+# silently drops [257] and [1024, 1024].  Keep the master shapes here.
+atan_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
+
 fractional_max_pool2d_backward:
   shapes:
     - [4, 3, 224, 224]
@@ -66,6 +81,15 @@ smooth_l1_loss:
     - [4096, 4096]
     - [64, 512, 512]
   shape_desc: "(B), M, N"
+
+addcmul_backward:
+  # Mirrors benchmark/core_shapes.yaml: launch-bound, mid-sized and
+  # bandwidth-bound backward points.
+  shapes:
+    - [4096]
+    - [1048576]
+    - [16777216]
+  shape_desc: "N"
 
 outer:
   shapes:
@@ -649,3 +673,72 @@ sparse_softmax:
     - [[2048, 2048, 64], 1048576, 2]
     - [[256, 256, 256], 1048576, 2]
   shape_desc: "sparse_shape, nnz, dim"
+
+# embedding_spmdm / embedding_spmdm_grad benchmark shapes (V, D, B, S); order
+# matches benchmark/test_embedding_spmdm*.py ``_input_fn`` unpack.
+embedding_spmdm:
+  shapes:
+    - [1024, 32, 64, 8]
+    - [1024, 64, 64, 16]
+    - [4096, 64, 128, 32]
+    - [4096, 128, 128, 32]
+    - [8192, 128, 256, 16]
+    - [8192, 256, 256, 32]
+    - [16384, 128, 512, 64]
+    - [32768, 256, 256, 64]
+    - [65536, 128, 1024, 32]
+    - [131072, 64, 2048, 16]
+  shape_desc: "V, D, B, S"
+
+embedding_spmdm_weighted:
+  shapes:
+    - [1024, 32, 64, 8]
+    - [1024, 64, 64, 16]
+    - [4096, 64, 128, 32]
+    - [4096, 128, 128, 32]
+    - [8192, 128, 256, 16]
+    - [8192, 256, 256, 32]
+    - [16384, 128, 512, 64]
+    - [32768, 256, 256, 64]
+    - [65536, 128, 1024, 32]
+    - [131072, 64, 2048, 16]
+  shape_desc: "V, D, B, S"
+
+embedding_spmdm_grad:
+  shapes:
+    - [1024, 32, 64, 8]
+    - [1024, 64, 64, 16]
+    - [4096, 64, 128, 32]
+    - [4096, 128, 128, 32]
+    - [8192, 128, 256, 16]
+    - [8192, 256, 256, 32]
+    - [16384, 128, 512, 64]
+    - [32768, 256, 256, 64]
+    - [65536, 128, 1024, 32]
+    - [131072, 64, 2048, 16]
+  shape_desc: "V, D, B, S"
+
+embedding_spmdm_grad_weighted:
+  shapes:
+    - [1024, 32, 64, 8]
+    - [1024, 64, 64, 16]
+    - [4096, 64, 128, 32]
+    - [4096, 128, 128, 32]
+    - [8192, 128, 256, 16]
+    - [8192, 256, 256, 32]
+    - [16384, 128, 512, 64]
+    - [32768, 256, 256, 64]
+    - [65536, 128, 1024, 32]
+    - [131072, 64, 2048, 16]
+  shape_desc: "V, D, B, S"
+
+# cosine_embedding_loss benchmark shapes: (N, D) inputs with 1-D (N,) target.
+# Mirrors the generic GenericBenchmark2DOnly shape set (same 5 shapes/order).
+cosine_embedding_loss:
+  shapes:
+    - [64, 64]
+    - [256, 256]
+    - [1024, 1024]
+    - [4096, 4096]
+    - [1024, 65536]
+  shape_desc: "N, D"
