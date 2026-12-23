@@ -557,6 +557,15 @@ def prod(inp, *, dtype=None):
     logger.debug("GEMS_KUNLUNXIN PROD")
     if inp.is_complex() or (dtype is not None and dtype.is_complex):
         return complex_reduction(inp, None, False, dtype=dtype, operation="prod")
+    if (
+        torch.is_grad_enabled()
+        and inp.requires_grad
+        and inp.is_floating_point()
+        and (dtype is None or dtype.is_floating_point)
+    ):
+        from flag_gems.ops.prod import prod as differentiable_prod
+
+        return differentiable_prod(inp, dtype=dtype)
     if dtype is torch.bool:
         from .sum import _reduce_bool
 
@@ -585,6 +594,15 @@ def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS_KUNLUNXIN PROD_DIM")
     if inp.is_complex() or (dtype is not None and dtype.is_complex):
         return complex_reduction(inp, dim, keepdim, dtype=dtype, operation="prod")
+    if (
+        torch.is_grad_enabled()
+        and inp.requires_grad
+        and inp.is_floating_point()
+        and (dtype is None or dtype.is_floating_point)
+    ):
+        from flag_gems.ops.prod import prod_dim as differentiable_prod_dim
+
+        return differentiable_prod_dim(inp, dim, keepdim, dtype=dtype)
     if dtype is torch.bool:
         from .sum import _reduce_bool
 

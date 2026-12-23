@@ -630,6 +630,50 @@ def test_sum_dim_bool_counts_true(dim, keepdim):
 
 
 @pytest.mark.sum
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+@pytest.mark.sum_dim
+@pytest.mark.parametrize("dtype", [torch.int64, torch.bool])
+@pytest.mark.parametrize("dim", [None, 1, (0, 2)])
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_evas_sum_strided_out(dtype, dim, keepdim):
+    src = torch.arange(-771, 771).reshape(2, 257, 3)
+    src = src % 3 == 0 if dtype == torch.bool else src * (2**33 + 1)
+    x = src.to(flag_gems.device).transpose(0, 2)
+    ref = src.transpose(0, 2).sum(dim=dim, keepdim=keepdim)
+    if dim is None and not keepdim:
+        utils.gems_assert_equal(flag_gems.sum(x), ref)
+        out = torch.empty(0, device=x.device, dtype=torch.int64)
+        result = flag_gems.sum_out(x, out=out)
+    else:
+        utils.gems_assert_equal(flag_gems.sum_dim(x, dim, keepdim), ref)
+        out = torch.empty((*ref.shape, 2), device=x.device, dtype=torch.int64)[..., 1]
+        result = flag_gems.sum_dim_out(x, dim, keepdim, out=out)
+    assert result is out
+    utils.gems_assert_equal(out, ref)
+
+
+@pytest.mark.sum
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+@pytest.mark.sum_dim
+@pytest.mark.parametrize("shape", [(65536, 3, 2), (2, 17, 8193)])
+def test_evas_sum_non_inner_tiles(shape):
+    x = torch.arange(math.prod(shape), dtype=torch.int64).reshape(shape) % 31 - 15
+    result = flag_gems.sum_dim(x.to(flag_gems.device), 1)
+    utils.gems_assert_equal(result, x.sum(1))
+
+
+@pytest.mark.sum
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+@pytest.mark.sum_dim_out
+def test_evas_sum_out_alias():
+    src = torch.arange(42, dtype=torch.int64).reshape(2, 3, 7)
+    x = src.to(flag_gems.device)
+    out = x[:, 0, :]
+    assert flag_gems.sum_dim_out(x, 1, out=out) is out
+    utils.gems_assert_equal(out, src.sum(1))
+
+
+@pytest.mark.sum
 @pytest.mark.sum_dim
 @pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend sum reduction")
 @pytest.mark.parametrize("dim", [0, 1])
@@ -912,3 +956,17 @@ def test_explicit_bool_sum_strided_out():
     assert actual is out
     utils.gems_assert_equal(out, expected)
     utils.gems_assert_equal(backing[:, 0], torch.zeros_like(expected))
+
+
+@pytest.mark.sum
+@pytest.mark.sum_dim_out
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+@pytest.mark.parametrize("dtype", [torch.int64, torch.int32, torch.bool])
+def test_evas_sum_float_to_integer(dtype):
+    src = torch.tensor([[0.6, 0.6], [-1.9, 3.1]])
+    x = src.to(flag_gems.device)
+    utils.gems_assert_equal(flag_gems.sum(x, dtype=dtype), src.sum(dtype=dtype))
+    out = torch.empty(2, dtype=dtype, device=x.device)
+    result = flag_gems.sum_dim_out(x, 1, out=out)
+    assert result is out
+    utils.gems_assert_equal(out, src.sum(1, dtype=dtype))

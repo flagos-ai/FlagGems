@@ -73,6 +73,7 @@ def prod(inp, *, dtype=None):
         inp.numel() == 0
         or not inp.is_floating_point()
         or (dtype is not None and dtype != inp.dtype)
+        or (torch.is_grad_enabled() and inp.requires_grad)
     ):
         from flag_gems.ops.prod import prod as typed_prod
 
@@ -158,6 +159,7 @@ def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
         inp.numel() == 0
         or not inp.is_floating_point()
         or (dtype is not None and dtype != inp.dtype)
+        or (torch.is_grad_enabled() and inp.requires_grad)
     ):
         from flag_gems.ops.prod import prod_dim as typed_prod_dim
 

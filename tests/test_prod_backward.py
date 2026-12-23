@@ -195,7 +195,13 @@ def _to_reference(tensor):
     tensor = utils.to_reference(tensor)
     # MUSA eager differs for empty products and FP16 reduction rounding.
     # Keep both forward and gradient references on the independent CPU path.
-    return tensor.cpu() if flag_gems.vendor_name == "mthreads" else tensor
+    # Kunlun native product backward rejects empty inputs; keep the candidate
+    # on the device and use ATen CPU only as the reference for this case.
+    if flag_gems.vendor_name == "mthreads" or (
+        flag_gems.vendor_name == "kunlunxin" and tensor.numel() == 0
+    ):
+        return tensor.cpu()
+    return tensor
 
 
 def clone_inputs(case, needs_grad, reference=False):
@@ -274,7 +280,7 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
         expected_grad = torch.autograd.grad(
             expected,
             tuple((refs[i] for i in case.grad_inputs)),
-            _to_reference(grad),
+            _to_reference(grad).to(expected.device),
             allow_unused=True,
         )
     if (
