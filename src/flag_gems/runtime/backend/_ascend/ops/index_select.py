@@ -79,9 +79,15 @@ def _index_select_generic(inp, dim, index):
 
     if index.ndim == 0:
         index = index.unsqueeze(0)
+    index = index.contiguous()
     dim = dim % inp.ndim
     inp_shape = list(inp.shape)
     index_len = index.numel()
+
+    if index_len == 0 or (inp.numel() == 0 and inp_shape[dim] > 0):
+        out_shape = list(inp_shape)
+        out_shape[dim] = index_len
+        return torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
 
     # `index_select_kernel` tiles the *selected* axis (BLOCK_N spans `index`),
     # so with dim=0 on a wide contiguous tensor -- e.g. the (vocab, hidden)
@@ -191,6 +197,7 @@ if HAS_TENSORVIEW:
         logger.debug("GEMS_ASCEND INDEX_SELECT(TENSORVIEW)")
         if index.ndim == 0:
             index = index.unsqueeze(0)
+        index = index.contiguous()
         inp = inp.contiguous()
         num_rows = inp.shape[0]
         # Trailing dimensions collapse into one contiguous row.

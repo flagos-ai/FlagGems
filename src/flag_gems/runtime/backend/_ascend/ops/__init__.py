@@ -37,6 +37,7 @@ from .acosh_ import acosh_
 from .adaptive_avg_pool2d import adaptive_avg_pool2d
 from .adaptive_avg_pool3d_out import adaptive_avg_pool3d_out
 from .adaptive_max_pool3d import adaptive_max_pool3d
+from .add import add
 from .add_relu_ import add_relu_
 from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
 from .affine_grid_generator import affine_grid_generator
@@ -96,11 +97,13 @@ from .chunk_cat import chunk_cat
 from .clamp_max import clamp_max
 from .clamp_max_ import clamp_max_
 from .clip_ import clip_
+from .clone import clone
 from .col2im import col2im
 from .column_stack_out import column_stack_out
 from .concat import concat
 from .concatenate import concatenate
 from .conv_tbc import conv_tbc, conv_tbc_out
+from .convolution import convolution
 from .convolution_backward import convolution_backward, convolution_backward_out
 from .copy import copy, copy_
 from .corrcoef import corrcoef
@@ -528,6 +531,7 @@ __all__ = [
     "adaptive_avg_pool3d_backward_grad_input",
     "adaptive_avg_pool3d_out",
     "adaptive_max_pool3d",
+    "add",
     "add_relu_",
     "addmm",
     "addmm_dtype",
@@ -584,12 +588,14 @@ __all__ = [
     "clamp_max",
     "clamp_max_",
     "clip_",
+    "clone",
     "col2im",
     "column_stack_out",
     "concat",
     "concatenate",
     "conv_tbc",
     "conv_tbc_out",
+    "convolution",
     "convolution_backward",
     "convolution_backward_out",
     "copy",
