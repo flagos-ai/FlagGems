@@ -2646,16 +2646,16 @@ _FULL_CONFIG = (
     ("polygamma", polygamma, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("polygamma.out", polygamma_out),
     (
-        "pow.Scalar",
-        pow_scalar,
-        None,
-        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if pow_scalar is _ops.pow_scalar else (),
-    ),
-    (
         "polygamma_",
         polygamma_,
         None,
         (AUTOGRAD_BACKEND_DISPATCH_KEY,) if polygamma_ is _ops.polygamma_ else (),
+    ),
+    (
+        "pow.Scalar",
+        pow_scalar,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if pow_scalar is _ops.pow_scalar else (),
     ),
     (
         "pow.Tensor_Scalar",
