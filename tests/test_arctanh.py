@@ -109,5 +109,5 @@ def test_arctanh_cudagraph():
     g.replay()
     torch.cuda.synchronize()
 
-    expected = torch.arctanh(inp)
+    expected = torch.arctanh(utils.to_reference(inp))
     utils.gems_assert_close(out, expected, torch.float32)
