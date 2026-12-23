@@ -314,13 +314,14 @@ def test_batch_nondefault_dim(dim, ord, shape):
 @pytest.mark.parametrize("ord", [2, 1, "fro"])
 def test_dtype_param(ord):
     """dtype= upcasts the computation/output.  fp64 output is exercised only
-    on fp64-capable backends (ascend/iluvatar lack an fp64 compute path)."""
+    on fp64-capable backends (ascend/iluvatar/kunlunxin lack an fp64 compute
+    path)."""
     _skip_non_svd_on_ascend(ord)
     A = _make_input((3, 4), torch.float32, flag_gems.device)
     out_dtype = (
         torch.float32
-        # The backend of ASCEND and iluvatar do not support f64
-        if flag_gems.vendor_name in ("ascend", "iluvatar")
+        # The backend of ASCEND, iluvatar and kunlunxin do not support f64
+        if flag_gems.vendor_name in ("ascend", "iluvatar", "kunlunxin")
         else torch.float64
     )
     ref = _compute_ref(A, ord, dtype=out_dtype)

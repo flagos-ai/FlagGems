@@ -22,10 +22,11 @@ from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.scalar_promotion import (
     cast_operand,
     comparison_dtype,
-    comparison_payload,
     kernel_dtype,
     pointwise_output,
+    scalar_payload,
 )
+from flag_gems.utils.scalar_utils import comparison_scalar
 
 logger = logging.getLogger(__name__)
 
@@ -102,5 +103,5 @@ def ge_scalar(A, B):
     logger.debug("GEMS GE_SCALAR")
     dtype = comparison_dtype(A, B)
     out = pointwise_output((A,), torch.bool)
-    value, is_bits = comparison_payload(B, dtype)
+    value, is_bits = scalar_payload(comparison_scalar(B, dtype), dtype)
     return _ge_scalar_typed(A, value, kernel_dtype(dtype), is_bits, out0=out)

@@ -100,7 +100,7 @@ def test_gt_scalar_rounding_no_grad(dtype):
 @pytest.mark.gt_scalar
 def test_gt_wrapped_integer_scalar():
     x = torch.tensor([-2, -1, 0], device=flag_gems.device, dtype=torch.int8)
-    ref = torch.gt(utils.to_reference(x), 255)
+    ref = torch.gt(x.cpu(), 255)
     for fn in (flag_gems.gt, flag_gems.gt_scalar):
         utils.gems_assert_equal(fn(x, 255), ref)
 

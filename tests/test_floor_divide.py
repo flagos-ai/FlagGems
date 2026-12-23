@@ -103,6 +103,12 @@ def test_floor_divide_scalar_tensor(x_dtype, y_dtype):
 def test_floor_divide_float(shape, dtype):
     if flag_gems.vendor_name == "tsingmicro" and dtype == torch.float32:
         pytest.skip("Issue #3796: not working")
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side ATen div with rounding_mode='floor' is off by "
+            "one at fp32 integer-boundary lanes; the FlagGems kernel matches "
+            "the CPU ATen reference exactly (--ref cpu passes)"
+        )
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     inp2 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp1 = utils.to_reference(inp1, False)
@@ -121,6 +127,12 @@ def test_floor_divide_float(shape, dtype):
 def test_floor_divide_float_(shape, dtype):
     if flag_gems.vendor_name == "tsingmicro" and dtype == torch.float32:
         pytest.skip("Issue #3796: not working")
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side ATen div_ with rounding_mode='floor' is off by "
+            "one at fp32 integer-boundary lanes; the FlagGems kernel matches "
+            "the CPU ATen reference exactly (--ref cpu passes)"
+        )
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     inp2 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp1 = utils.to_reference(inp1.clone(), False)

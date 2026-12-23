@@ -27,8 +27,9 @@ from flag_gems.utils.scalar_promotion import (
     comparison_payload,
     kernel_dtype,
     pointwise_output,
+    scalar_payload,
 )
-from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
+from flag_gems.utils.scalar_utils import comparison_scalar, wrap_scalar_to_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +106,7 @@ def gt_scalar(A, B):
     logger.debug("GEMS GT_SCALAR")
     dtype = comparison_dtype(A, B)
     out = pointwise_output((A,), torch.bool)
-    value, is_bits = comparison_payload(B, dtype)
+    value, is_bits = scalar_payload(comparison_scalar(B, dtype), dtype)
     return _gt_scalar_typed(A, value, kernel_dtype(dtype), is_bits, out0=out)
 
 
