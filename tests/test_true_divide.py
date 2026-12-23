@@ -197,5 +197,7 @@ def test_true_divide_cudagraph():
     g.replay()
     torch.cuda.synchronize()
 
-    expected = torch.full((4096,), 6.0, dtype=torch.float32, device=flag_gems.device)
+    expected = utils.to_reference(
+        torch.full((4096,), 6.0, dtype=torch.float32, device=flag_gems.device)
+    )
     utils.gems_assert_close(inp1, expected, torch.float32)
