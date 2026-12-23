@@ -26,6 +26,7 @@ from .accuracy_utils import (
     FLOAT_DTYPES,
     QUICK_MODE,
     gems_assert_close,
+    randn,
     to_reference,
 )
 from .conftest import TO_CPU
@@ -232,8 +233,8 @@ def test_accuracy_gru_cell_complex_rejected():
     """Complex input is rejected, as it is by ATen."""
     batch, input_size, hidden_size = 4, 8, 8
     dev = flag_gems.device
-    input = torch.randn(batch, input_size, dtype=torch.complex64, device=dev)
-    hx = torch.randn(batch, hidden_size, dtype=torch.complex64, device=dev)
+    input = randn(batch, input_size, dtype=torch.complex64, device=dev)
+    hx = randn(batch, hidden_size, dtype=torch.complex64, device=dev)
     w_ih = torch.randn(
         GATES * hidden_size, input_size, dtype=torch.complex64, device=dev
     )

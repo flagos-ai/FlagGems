@@ -116,6 +116,11 @@ def test_linalg_householder_product_backward(shape, dtype):
 @pytest.mark.parametrize("shape", HOUSEHOLDER_BWD_BATCH_SHAPES)
 @pytest.mark.parametrize("dtype", HOUSEHOLDER_BWD_FLOAT_DTYPES)
 def test_linalg_householder_product_backward_batched(shape, dtype):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side aten batched linalg.householder_product backward "
+            "returns a wrong tau gradient; the FlagGems kernel matches CPU aten"
+        )
     h, tau = _householder_pair(shape, dtype)
     grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
@@ -134,6 +139,11 @@ def test_linalg_householder_product_backward_batched(shape, dtype):
 @pytest.mark.parametrize("dtype", HOUSEHOLDER_BWD_FLOAT_DTYPES)
 def test_linalg_householder_product_backward_partial_grads(shape, dtype):
     """Only one of the two differentiable inputs asks for a gradient."""
+    if flag_gems.vendor_name == "enflame" and len(shape) > 2 and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side aten batched linalg.householder_product backward "
+            "returns a wrong tau gradient; the FlagGems kernel matches CPU aten"
+        )
     h, tau = _householder_pair(shape, dtype)
     grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 

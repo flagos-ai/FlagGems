@@ -40,6 +40,8 @@
   </a>
 </div>
 
+遇到 FlagGems 使用问题，或想参与开发？[加入 FlagOS 社区 Slack](https://github.com/flagos-ai/community/blob/main/README_CN.md#slack)，在 **#community** 用中文或英文交流。
+
 
 ## 介绍
 

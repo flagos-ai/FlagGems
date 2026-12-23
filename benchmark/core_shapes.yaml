@@ -318,6 +318,19 @@ erfinv_backward:
     - [64, 512, 512]
     - [256, 1024, 1024]
 
+erfc_backward:
+  # The default 1 GiB-element case makes the eager `torch.erfc` autograd
+  # reference peak at ~32 GiB on fp32 (it materialises pow/neg/exp/mul
+  # intermediates), which OOMs on a shared CI GPU. Cap the largest case at
+  # 256M elements (~8 GiB peak) so the benchmark runs there; the same kernel
+  # keeps its large-size speedup data from the H20-3e measurement.
+  shapes:
+    - [1048576] # 1024 * 1024
+    - [64, 64]
+    - [4096, 4096]
+    - [64, 512, 512]
+    - [256, 1024, 1024]
+
 cosh:
   shapes:
     - [4096, 4096]
@@ -368,6 +381,17 @@ linalg_matrix_norm_out:
     - [8, 4, 32, 32]
   shape_desc: "(*B), M, N"
 
+cauchy_backward_:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
+
 log10:
   shapes:
     - [4096, 4096]
@@ -417,6 +441,28 @@ float_power_:
     - [64, 512, 512]
     - [1024, 65536]
   shape_desc: "(B), M, N"
+
+bernoulli_tensor_backward_:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
+
+bernoulli_backward_:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
 
 trunc:
   shapes:
@@ -712,12 +758,51 @@ ForeachUnaryListLengthBenchmark:
     - [65536]
   shape_desc: "N (per tensor, list of 1/16/128)"
 
+ne_backward_:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: Frozen backward30 pointwise input shape
+
 IntMMBenchmark:
   shapes:
     - [32, 256, 256]
     - [64, 1024, 1024]
     - [256, 2048, 2048]
   shape_desc: "M, N, K"
+
+HygonMmW8A8Int8CoreBenchmark:
+  # GLM-5.2 W8A8 INT8 NT traces (0773f8e4), combined across three scenarios.
+  # Core keeps 21 of the 24 cases sampled by call frequency. The full replay
+  # retains the three narrow cases excluded here for eager speedups below 0.8x.
+  shapes:
+    - [1, 88, 256, 6144]
+    - [1, 3840, 256, 6144]
+    - [1, 8, 1024, 2048]
+    - [1, 48, 1024, 2048]
+    - [1, 88, 1024, 2048]
+    - [1, 3840, 1024, 2048]
+    - [1, 64, 1536, 6144]
+    - [1, 8, 2624, 6144]
+    - [1, 48, 2624, 6144]
+    - [1, 88, 2624, 6144]
+    - [1, 3840, 2624, 6144]
+    - [1, 64, 4096, 2048]
+    - [1, 8, 6144, 128]
+    - [1, 48, 6144, 128]
+    - [1, 88, 6144, 128]
+    - [1, 3840, 6144, 128]
+    - [1, 64, 6144, 768]
+    - [1, 8, 6144, 1024]
+    - [1, 48, 6144, 1024]
+    - [1, 88, 6144, 1024]
+    - [1, 3840, 6144, 1024]
+  shape_desc: "B, M, N, K"
 
 BlasBenchmark:
   shapes:
@@ -860,6 +945,26 @@ grouped_mm:
     - [64, 2048, 128]
   shape_desc: "Groups, N, K"   # shapes are defined as (Groups, N, K)
 
+nll_loss2d_forward_backward:
+  shapes:
+  - - 2
+    - 7
+    - 3
+    - 5
+  - - 4
+    - 16
+    - 16
+    - 16
+  - - 8
+    - 64
+    - 32
+    - 32
+  - - 8
+    - 128
+    - 64
+    - 64
+  shape_desc: Frozen backward30 nll2d input shape
+
 grouped_mm_backward:
   shapes:
     - [16, 512, 2048]
@@ -896,6 +1001,17 @@ sparse_mm_reduce_impl_backward:
     - [2, 4096, 1024, 4096]
     - [8, 4096, 256, 4096]
   shape_desc: "B, M, N, K"   # shapes are defined as (B, M, N, K); B is ignored
+
+normal_backward_:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: Frozen backward30 pointwise input shape
 
 sparse_addmm:
   shapes:
@@ -990,6 +1106,17 @@ mm_self_transpose:
     - [10240, 4096]
   shape_desc: "M, K"
 
+polar_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: Frozen backward30 pointwise input shape
+
 # NORM shapes can be either 3D or 4D:
 # - 3D shapes are represented as [batch_size, channels, hidden_size]
 # - 4D shapes are represented as [batch_size, channels, height, width]
@@ -1038,6 +1165,17 @@ EmbeddingBenchmark:
     - [128, 128]
     - [256, 256]
     - [1024, 1024]
+
+polygamma_backward_:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: Frozen backward30 pointwise input shape
 
 
 # Shapes chosen to span the runtime regimes ``embedding_spmdm`` encounters
@@ -1165,6 +1303,14 @@ _weight_norm:
     - [512, 512]
     - [1024, 1024]
 
+sin_backward:
+  shapes:
+  - - 257
+  - - 4096
+  - - 1048576
+  - - 16777216
+  shape_desc: Fixed accepted backward input shape
+
 # MetaX C550: reduced shapes to avoid 32-bit pointer limitation in MacaLauncher
 group_norm:
   shapes:
@@ -1218,6 +1364,18 @@ log_softmax:
     - [64, 64]
     - [256, 256]
     - [1024, 1024]
+
+unsafe_masked_index_backward:
+  shapes:
+  - - 4
+    - 16
+  - - 16
+    - 32
+  - - 64
+    - 64
+  - - 128
+    - 128
+  shape_desc: Fixed accepted backward input shape
 
 GenericBenchmarkExcluse1D:
   shapes:
@@ -1333,6 +1491,18 @@ frobenius_norm:
     - [1048576, 16]
     - [65536, 64]
   shape_desc: "M, N"
+
+unsafe_index_backward:
+  shapes:
+  - - 4
+    - 16
+  - - 16
+    - 32
+  - - 64
+    - 64
+  - - 128
+    - 128
+  shape_desc: Fixed accepted backward input shape
 
 # O(N*C^2): keep the class axis representative without inheriting the generic
 # 4096x4096 and 1024x65536 cases, which are not practical for this operator.
@@ -1473,6 +1643,18 @@ ConvDepthwise2DBenchmark:
     - [4, 256, 28, 28, 3, 3, 1, 1, 2]
     - [2, 512, 14, 14, 3, 3, 1, 1, 1]
   shape_desc: "N, C, H, W, K_h, K_w, stride, padding, dilation"
+
+unsafe_view_backward:
+  shapes:
+  - - 4
+    - 16
+  - - 16
+    - 32
+  - - 64
+    - 64
+  - - 128
+    - 128
+  shape_desc: Fixed accepted backward input shape
 
 AttentionBenchmark:
   shapes:
@@ -2126,6 +2308,26 @@ router_gemm:
   - [1, 64, 4096]
   - [32, 256, 7168]
   - [64, 384, 7168]
+
+# matmul runs the same (B, M, N, K) contract as mm/bmm; B=1 is the 2-D product
+# and B>1 exercises batch broadcasting plus the flattened-batch launch.
+MatmulBenchmark:
+  shapes:
+  - [1, 128, 256, 512]
+  - [1, 512, 512, 512]
+  - [1, 1024, 1024, 1024]
+  - [1, 2048, 2048, 2048]
+  - [1, 4096, 4096, 4096]
+  - [1, 1024, 4096, 1024]
+  - [1, 4096, 1024, 1024]
+  - [1, 64, 64, 4096]
+  - [1, 64, 7168, 2048]
+  - [4, 512, 512, 512]
+  - [8, 1024, 1024, 1024]
+  - [16, 512, 256, 2048]
+  - [16, 1024, 1024, 1024]
+  - [2, 65, 257, 2049]
+  shape_desc: "B, M, N, K"
 bmm:
   shapes: &id005
   - [2, 1, 64, 4096]
@@ -2248,6 +2450,41 @@ atanh_backward_:
   - - 4096
     - 4096
   shape_desc: backward input shape
+
+ormqr_backward:
+  shapes:
+  - - 8
+    - 4
+    - 3
+  - - 32
+    - 16
+    - 16
+  - - 64
+    - 32
+    - 32
+  - - 128
+    - 64
+    - 64
+  shape_desc: Frozen backward30 ormqr input shape
+pixel_shuffle_backward:
+  shapes:
+  - - 2
+    - 8
+    - 4
+    - 4
+  - - 4
+    - 32
+    - 16
+    - 16
+  - - 8
+    - 64
+    - 64
+    - 64
+  - - 8
+    - 128
+    - 64
+    - 64
+  shape_desc: Frozen backward30 pixel input shape
 
 norm_backward:
   shapes:

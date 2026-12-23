@@ -993,6 +993,8 @@ def _amin_backward_rows(grad_output, inp, output, M, N):
     if N <= AMIN_BWD_ONEPASS_MAX_N:
         block_m, block_n, even_m, even_n = _amin_backward_rows_onepass_config(inp, M, N)
         grid = (min(triton.cdiv(M, block_m), 65535),)
+        # num_warps=4 with BLOCK_M=4 raises a KMD Sip exception on gcu400.
+        num_warps = 2 if block_m == 4 else 4
         with torch_device_fn.device(inp.device):
             amin_backward_row1_kernel[grid](
                 grad_output,
@@ -1005,7 +1007,7 @@ def _amin_backward_rows(grad_output, inp, output, M, N):
                 BLOCK_N=block_n,
                 EVEN_M=even_m,
                 EVEN_N=even_n,
-                num_warps=4,
+                num_warps=num_warps,
             )
         return grad_input
     block_m, block_n, even_m, even_n, num_warps = _amin_backward_rows_config(inp, M, N)
