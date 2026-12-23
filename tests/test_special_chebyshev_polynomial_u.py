@@ -81,6 +81,7 @@ def test_special_chebyshev_polynomial_u_rejects_fp8(dtype):
 
 # torch.special.chebyshev_polynomial_u only supports float32 on CUDA
 @pytest.mark.special_chebyshev_polynomial_u
+@_SKIP_ON_ASCEND
 @pytest.mark.parametrize("shape", utils.SPECIAL_SHAPES)
 # torch.special.chebyshev_polynomial_u does not support float16/bfloat16 on CUDA
 @pytest.mark.parametrize("dtype", [torch.float32])
