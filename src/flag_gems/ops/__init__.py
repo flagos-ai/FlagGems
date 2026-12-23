@@ -1341,6 +1341,7 @@ from flag_gems.ops.masked_scatter import masked_scatter, masked_scatter_
 from flag_gems.ops.masked_scatter_backward import masked_scatter_backward
 from flag_gems.ops.masked_select import masked_select
 from flag_gems.ops.masked_select_backward import masked_select_backward
+from flag_gems.ops.matmul import matmul, matmul_out
 from flag_gems.ops.matmul_backward import matmul_backward
 from flag_gems.ops.matrix_exp import matrix_exp
 from flag_gems.ops.matrix_exp_backward import matrix_exp_backward
@@ -1366,7 +1367,7 @@ from flag_gems.ops.max_unpool2d import max_unpool2d
 from flag_gems.ops.max_unpool3d import max_unpool3d_backward  # noqa: F401
 from flag_gems.ops.max_unpool3d import max_unpool3d
 from flag_gems.ops.maximum import maximum, maximum_backward
-from flag_gems.ops.mean import mean, mean_dim
+from flag_gems.ops.mean import mean, mean_backward, mean_dim
 from flag_gems.ops.median import median, median_dim, median_dim_values, median_out
 from flag_gems.ops.mH import mH
 from flag_gems.ops.min import min, min_dim
@@ -1543,6 +1544,7 @@ from flag_gems.ops.randint_like import randint_like
 from flag_gems.ops.randn import randn
 from flag_gems.ops.randn_like import randn_like
 from flag_gems.ops.random_ import random_, random_from_, random_to_
+from flag_gems.ops.random_backward_ import random_backward_
 from flag_gems.ops.randperm import randperm
 from flag_gems.ops.range import range
 from flag_gems.ops.ravel import ravel
@@ -3240,7 +3242,9 @@ __all__ = [
     "masked_scatter_backward",
     "masked_select",
     "masked_select_backward",
+    "matmul",
     "matmul_backward",
+    "matmul_out",
     "matrix_exp",
     "matrix_exp_backward",
     "matrix_H",
@@ -3264,6 +3268,7 @@ __all__ = [
     "maximum",
     "maximum_backward",
     "mean",
+    "mean_backward",
     "mean_dim",
     "median",
     "median_dim",
@@ -3447,6 +3452,7 @@ __all__ = [
     "randn",
     "randn_like",
     "random_",
+    "random_backward_",
     "random_from_",
     "random_to_",
     "randperm",

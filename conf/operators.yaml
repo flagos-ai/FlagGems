@@ -15173,6 +15173,19 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.5'
+- id: matmul
+  description: Matrix product of two tensors, following `torch.matmul` semantics.
+    Reuses the existing FlagGems mv, mm, and bmm operators for vector, matrix,
+    and broadcasted batch products.
+  for:
+  - matmul
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.6'
 - id: matmul_backward
   description: Computes gradients for matrix multiplication backward pass.
   for:
@@ -15194,6 +15207,17 @@ ops:
   - BLAS
   stages:
   - alpha: '5.4'
+- id: matmul_out
+  description: A variant of `matmul()` that writes the result into the out tensor.
+  for:
+  - matmul.out
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.6'
 - id: matmuladd
   description: Computes matrix multiplication followed by bias addition.
   for:
@@ -15500,6 +15524,20 @@ ops:
   - LinearAlg
   stages:
   - stable: '1.0'
+- id: mean_backward
+  description: The backward computation of `mean()`, exercised through
+    the autograd of the forward operator.
+  for:
+  - mean
+  - mean.dim
+  labels:
+  - aten
+  - Reduction
+  - KernelGen
+  kind:
+  - LinearAlg
+  stages:
+  - beta: '5.6'
 - id: mean_dim
   description: 'Returns the mean value of each row of the `input` tensor in the given
     dimension `dim`.
@@ -18872,6 +18910,19 @@ ops:
     so every value is exactly representable).
 
     '
+  for:
+  - random_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Distribution
+  stages:
+  - alpha: '5.6'
+- id: random_backward_
+  description: |
+    First-order autograd rule for random_. The vector-Jacobian product is zero,
+    independent of the upstream gradient, and is computed by a Triton fill.
   for:
   - random_
   labels:

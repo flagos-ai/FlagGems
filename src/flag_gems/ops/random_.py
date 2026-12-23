@@ -44,6 +44,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.random_backward_ import random_backward_
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.random_utils import philox_backend_seed_offset
@@ -504,16 +505,63 @@ def _random_impl(self, from_, to, has_to, bare, generator):
     return self
 
 
+def _needs_autograd(self):
+    """Raise the errors ATen reports for differentiable in-place targets."""
+    if not torch.is_grad_enabled() or not self.requires_grad:
+        return False
+    if self.is_leaf:
+        raise RuntimeError(
+            "a leaf Variable that requires grad is being used in an in-place operation."
+        )
+    if self._base is not None and self._base.is_leaf and self._base.requires_grad:
+        raise RuntimeError(
+            "a view of a leaf Variable that requires grad is being used in an "
+            "in-place operation."
+        )
+    if any(size > 1 and stride == 0 for size, stride in zip(self.shape, self.stride())):
+        raise RuntimeError(
+            "unsupported operation: more than one element of the written-to "
+            "tensor refers to a single memory location. Please clone() the "
+            "tensor before performing the operation."
+        )
+    return True
+
+
+class RandomBackward(torch.autograd.Function):
+    """Differentiable in-place ``random_``.
+
+    Mirrors ATen's ``RandomBackward`` node: the (dirty) input becomes the
+    output, and the VJP is a zero tensor of the input's shape regardless of the
+    upstream gradient.
+    """
+
+    @staticmethod
+    def forward(ctx, self, from_, to, has_to, bare, generator):
+        _random_impl(self, from_, to, has_to, bare, generator)
+        ctx.mark_dirty(self)
+        return self
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return random_backward_(grad_output), None, None, None, None, None
+
+
 def random_(self, *, generator=None):
     logger.debug("GEMS RANDOM_")
+    if _needs_autograd(self):
+        return RandomBackward.apply(self, 0, None, False, True, generator)
     return _random_impl(self, 0, None, False, True, generator)
 
 
 def random_from_(self, from_, to=None, *, generator=None):
     logger.debug("GEMS RANDOM_FROM_")
+    if _needs_autograd(self):
+        return RandomBackward.apply(self, from_, to, to is not None, False, generator)
     return _random_impl(self, from_, to, to is not None, False, generator)
 
 
 def random_to_(self, to, *, generator=None):
     logger.debug("GEMS RANDOM_TO_")
+    if _needs_autograd(self):
+        return RandomBackward.apply(self, 0, to, True, False, generator)
     return _random_impl(self, 0, to, True, False, generator)
