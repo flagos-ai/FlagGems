@@ -251,7 +251,12 @@ def test_lu_solve_out_large_order_non_contiguous(dtype, monkeypatch):
 def test_lu_solve_dtype_mismatch():
     n, nrhs = 4, 2
     B, LU, pivots = _make_inputs(n, nrhs, torch.float32)
-    mismatched_lu = LU.half() if flag_gems.vendor_name == "kunlunxin" else LU.double()
+    if utils.fp64_is_supported:
+        mismatched_lu = LU.double()
+    elif utils.bf16_is_supported:
+        mismatched_lu = LU.to(torch.bfloat16)
+    else:
+        mismatched_lu = LU.half()
     assert B.dtype != mismatched_lu.dtype
     with pytest.raises(ValueError, match="same dtype"):
         flag_gems.lu_solve(B, mismatched_lu, pivots)
