@@ -19,7 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.clamp_max import _convert_scalar
+from flag_gems.ops.clamp_max import ClampMaxFunction, _convert_scalar
 from flag_gems.ops.clamp_max import clamp_max as generic_clamp_max
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.scalar_promotion import (
@@ -74,10 +74,7 @@ def _clamp_max_tensor_kernel(A_ptr, M_ptr, out_ptr, numel, BLOCK: tl.constexpr):
         tl.store(out_ptr + offs, out, mask=mask)
 
 
-def clamp_max(A, max_value):
-    logger.debug("GEMS_ASCEND CLAMP_MAX")
-    if A.dtype == torch.float64 and not isinstance(max_value, torch.Tensor):
-        return generic_clamp_max(A, max_value)
+def _clamp_max_forward(A, max_value):
     if not A.dtype.is_floating_point and isinstance(max_value, (int, float)):
         _, dtype = promoted_dtypes(A, max_value)
         if dtype != A.dtype:
@@ -115,3 +112,26 @@ def clamp_max(A, max_value):
         _clamp_max_scalar_kernel[grid](A_c, out, m, numel, BLOCK=BLOCK)
 
     return out
+
+
+class _AscendClampMaxFunction(ClampMaxFunction):
+    @staticmethod
+    def forward(ctx, A, max_value):
+        ctx.save_for_backward(A)
+        ctx.max_value = max_value
+        return _clamp_max_forward(A, max_value)
+
+
+def clamp_max(A, max_value):
+    logger.debug("GEMS_ASCEND CLAMP_MAX")
+    if A.dtype == torch.float64 and not isinstance(max_value, torch.Tensor):
+        return generic_clamp_max(A, max_value)
+    # Preserve the vendor forward while retaining the shared Scalar VJP when
+    # this specialization replaces the generic Autograd-fallthrough entry.
+    if (
+        torch.is_grad_enabled()
+        and A.requires_grad
+        and not isinstance(max_value, torch.Tensor)
+    ):
+        return _AscendClampMaxFunction.apply(A, max_value)
+    return _clamp_max_forward(A, max_value)
