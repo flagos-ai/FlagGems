@@ -40,9 +40,9 @@ trunc/rint 在 fp16 上没有实现，所以整数截断路线在本后端都不
 * 大图只有在确实拿到缓存 raw launch 时才走 persistent，否则回落到单 tile
   内核，避免 JIT 派发开销把中/小规模拖慢；
 * 宿主侧只 warmup 一次，之后直接用已编译产物与启动元数据；
-  每次重新分配输出、重新读取数据指针与当前流。
-  raw launch 的参数个数由内核全部形参决定（张量实参给 data_ptr，
-  constexpr 形参同样占一个位置），所以按 entry 记录的常量尾参数展开。
+  每次重新分配输出，检查指针对齐并读取当前流。
+  raw launch 需要张量实参，以便 profiler 读取 shape；constexpr 形参
+  同样占一个位置，所以按 entry 记录的常量尾参数展开。
 """
 
 import logging
@@ -404,8 +404,8 @@ def run(self):
                 None,
                 None,
                 None,
-                xp,
-                yp,
+                self,
+                out,
                 *entry[10],
             )
             return out
