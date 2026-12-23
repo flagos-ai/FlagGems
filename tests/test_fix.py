@@ -128,6 +128,14 @@ def test_fix_range(shape, dtype, value_range):
     # Truncation toward zero over the five spec value ranges. fp8 has no ATen
     # fix kernel; the reference is the float32 upcast, quantized back to the
     # fp8 dtype so both sides carry identical output rounding.
+    if flag_gems.vendor_name == "ascend" and not dtype.is_floating_point:
+        # The reference calls torch.fix on the device, and CANN's aclnnTrunc
+        # rejects every integer dtype (161002: "Tensor self not implemented for
+        # DT_INT8/DT_UINT8/DT_INT32/DT_INT64, should be in dtype support list
+        # [DT_FLOAT, DT_FLOAT16, DT_BFLOAT16]"), so the FlagGems result is
+        # never compared.  Integer identity is covered by
+        # test_fix_integer_identity, which uses no device reference.
+        pytest.skip("aclnnTrunc rejects integer inputs on Ascend")
     _, low, high = value_range
     inp = _make_fix_input(dtype, shape, low, high)
     if dtype in utils.FP8_DTYPES:
@@ -225,6 +233,10 @@ def test_fix_empty_and_zero_dim(dtype):
     empty = torch.empty(0, dtype=dtype, device=flag_gems.device)
     res_out = flag_gems.fix(empty)
     assert res_out.shape == empty.shape
+
+    if flag_gems.vendor_name == "ascend" and not dtype.is_floating_point:
+        # See test_fix_range: the native reference cannot run for integers.
+        pytest.skip("aclnnTrunc rejects integer inputs on Ascend")
 
     zero_dim = torch.tensor(
         -1.5 if dtype.is_floating_point else -2, dtype=dtype, device=flag_gems.device
