@@ -133,7 +133,9 @@ def test_sort_rejects_oversized_logical_extent(shape, dim):
 
 @pytest.mark.sort
 def test_packed_merge_reuses_int64_index_buffer():
-    from flag_gems.ops._sort_utils import packed_merge_buffers
+    from flag_gems.ops._sort_utils import (  # noqa: flag_gems_dispatch
+        packed_merge_buffers,
+    )
 
     indices = torch.empty((2, 4096), dtype=torch.int64, device=flag_gems.device)
     keys, next_keys = packed_merge_buffers(2, 4096, torch.int64, indices, 512)
@@ -367,7 +369,9 @@ def test_metax_dense_int64_merge_large_row_ties(op, descending):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int32])
 @pytest.mark.parametrize("descending", [False, True])
 def test_hygon_long_wide_int64_key_path(op, dtype, descending):
-    from flag_gems.ops._sort_utils import packed_merge_buffers
+    from flag_gems.ops._sort_utils import (  # noqa: flag_gems_dispatch
+        packed_merge_buffers,
+    )
     from flag_gems.runtime.backend._hygon.ops.sort import HYGON_SORT_TUNING
 
     n = 65536

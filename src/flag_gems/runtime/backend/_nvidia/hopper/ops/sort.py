@@ -12,18 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 from flag_gems.ops._sort_impl import SortImplOptions, sort_stable_impl
 from flag_gems.ops._sort_utils import SortTuning
+
+logger = logging.getLogger(__name__)
 
 HOPPER_SORT_TUNING = SortTuning()
 HOPPER_SORT_OPTIONS = SortImplOptions(log_name="HOPPER")
 
 
 def sort(inp, dim=-1, descending=False):
+    logger.debug("GEMS_NVIDIA_HOPPER SORT")
     return sort_stable(inp, stable=False, dim=dim, descending=descending)
 
 
 def sort_stable(inp, *, stable=True, dim=-1, descending=False):
+    logger.debug("GEMS_NVIDIA_HOPPER SORT_STABLE")
     return sort_stable_impl(
         inp,
         stable=stable,
