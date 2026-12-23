@@ -21,6 +21,7 @@ import triton.language as tl
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
 def _ormqr_apply_kernel(
     input_ptr,
     tau_ptr,

@@ -417,7 +417,13 @@ def test_tril_inplace_strided_batched_view(diagonal, dtype):
 )
 def test_tril_inplace_expanded_view(diagonal, dtype):
     base = _make_sequence((1, 4), dtype)
-    ref_base = utils.to_reference(base.clone())
+    # torch_npu's native tril_ on expanded views does not match ATen's CPU/CUDA
+    # stride-0 semantics; use the canonical CPU reference on Ascend.
+    ref_base = (
+        base.clone().cpu()
+        if flag_gems.vendor_name == "ascend"
+        else utils.to_reference(base.clone())
+    )
     inp_base = base.clone()
 
     ref = ref_base.expand(3, 4)
@@ -446,7 +452,13 @@ def test_tril_inplace_expanded_view(diagonal, dtype):
 )
 def test_tril_inplace_overlapping_as_strided_view(diagonal, dtype):
     base = _make_sequence((8,), dtype)
-    ref_base = utils.to_reference(base.clone())
+    # torch_npu's native tril_ on overlapping as_strided views does not match
+    # ATen's CPU/CUDA semantics; use the canonical CPU reference on Ascend.
+    ref_base = (
+        base.clone().cpu()
+        if flag_gems.vendor_name == "ascend"
+        else utils.to_reference(base.clone())
+    )
     inp_base = base.clone()
 
     ref = torch.as_strided(ref_base, (3, 3), (1, 1))

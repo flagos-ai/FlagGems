@@ -12,6 +12,20 @@ def is_double_die_enabled() -> bool:
         return False
 
 
+def is_stream_capturing(device: Optional[torch.device] = None) -> bool:
+    """Return True when the current LPU stream is recording an LPU graph."""
+    lpu = getattr(torch, "lpu", None)
+    fn = getattr(lpu, "is_current_stream_capturing", None)
+    if not callable(fn):
+        return False
+    try:
+        if device is not None and getattr(device, "type", None) != "lpu":
+            return False
+        return bool(fn())
+    except Exception:
+        return False
+
+
 def replicate_to_dies(
     tensor: torch.Tensor,
     *,
@@ -82,5 +96,6 @@ def copy_to_die(tensor, die):
 __all__ = [
     "copy_to_die",
     "is_double_die_enabled",
+    "is_stream_capturing",
     "replicate_to_dies",
 ]

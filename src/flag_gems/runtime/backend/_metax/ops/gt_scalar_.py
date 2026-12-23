@@ -18,9 +18,12 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
+
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
 def _gt_scalar_kernel(
     A_ptr, b, n_elements, BLOCK_SIZE: tl.constexpr, USE_I64: tl.constexpr
 ):
@@ -37,7 +40,11 @@ def _gt_scalar_kernel(
 
 def gt_scalar_(A, B):
     logger.debug("GEMS_METAX GT_SCALAR_")
-    b = B.item() if hasattr(B, "item") else B
+    if hasattr(B, "item"):
+        B = B.item()
+    # ATen converts an integral Python scalar to the tensor's dtype before the
+    # comparison (out-of-range values wrap modulo 2**bits); mirror that here.
+    b = wrap_scalar_to_dtype(B, A.dtype)
     numel = A.numel()
     if numel == 0:
         return A

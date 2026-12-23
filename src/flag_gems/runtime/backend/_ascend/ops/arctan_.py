@@ -102,6 +102,10 @@ def _atan_to_out_kernel(
 
 def arctan_(A):
     logger.debug("GEMS_ASCEND ARCTAN_")
+    if not A.dtype.is_floating_point:
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type " f"{A.dtype}"
+        )
     n = A.numel()
     out = torch.empty_like(A)
     if n == 0:

@@ -83,6 +83,9 @@ def addmm_(self, mat1, mat2, *, beta=1, alpha=1):
             bias.stride(1),
             self.stride(0),
             self.stride(1),
+            BIAS_IS_VECTOR=False,
+            BIAS_IS_SCALAR=False,
+            HAS_K=K > 0,
             IS_FP64=mat1.dtype == torch.float64,
         )
     return self

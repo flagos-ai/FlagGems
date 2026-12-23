@@ -21,6 +21,7 @@ import triton.language as tl
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
 def _addmv_kernel(
     self_ptr,
     mat_ptr,

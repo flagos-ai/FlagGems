@@ -13,32 +13,65 @@
 # limitations under the License.
 
 import logging
+from pathlib import Path
 
 import torch
 import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as extension
 
-from flag_gems.ops.mul import mul
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend import heuristics_config_utils as _hcu
 from flag_gems.utils import broadcastable_to, libentry, libtuner
 
 from .bmm import (
+    ResourcePrunedGemmTuner,
+    _blockified,
     _launch_narrow_gemv,
     _launch_narrow_pack,
     _launch_nt_gemm,
     _launch_tiled_gemm,
+    _make_gemv_tuner,
+    _make_split_gemm_tuner,
+    _make_tiled_gemm_tuner,
+    _narrow_gemv_kernel,
+    _prune_narrow_gemv,
+    _prune_tiled_gemm_configs,
     _select_rectangular_tile,
     _use_narrow_gemv,
     _use_narrow_pack,
     _use_nt_gemm,
+    gemm_dtype_resolver,
+    is_ascend_910c,
 )
-from .mm import _mm_pack_wide_panels_kernel
+from .mm import (
+    _PANEL_PACK_BUDGET,
+    _mm_pack_panels_kernel,
+    launch_panel_gemm,
+    prune_panel_gemm,
+)
+from .mul import mul
 
 logger = logging.getLogger(__name__)
 _MAX_ADDMM_PROGRAMS = 32768
-_WIDE_ADDMM_PACK_BYTES = 64 * 1024 * 1024
+_ADDMM_EXPAND_PATH = str(
+    Path(__file__).resolve().parent.parent / "addmm_ascend_expand.yaml"
+)
+
+addmm_tiled_kernel = _make_tiled_gemm_tuner(
+    "addmm", "tiled_gemm", _prune_tiled_gemm_configs, yaml_path=_ADDMM_EXPAND_PATH
+)
+addmm_split_kernel = _make_split_gemm_tuner(
+    op_name="addmm", yaml_path=_ADDMM_EXPAND_PATH
+)
+addmm_narrow_gemv_kernel = _make_gemv_tuner(
+    _narrow_gemv_kernel,
+    "addmm",
+    "narrow_gemv",
+    _prune_narrow_gemv,
+    yaml_path=_ADDMM_EXPAND_PATH,
+)
 
 
 # Keep addmm's validated fallback independent of the shared mm tuning space.
@@ -68,6 +101,17 @@ def _prune_addmm_configs(configs, named_args, **kwargs):
         or min(args["M"], args["N"]) < 128
     ):
         return _ADDMM_BASE_CONFIGS
+    if len(configs) > 7:
+        return [
+            c
+            for c in configs
+            if max(
+                c.kwargs["BLOCK_M"] * c.kwargs["BLOCK_N"],
+                c.kwargs["BLOCK_M"] * c.kwargs["BLOCK_K"],
+                c.kwargs["BLOCK_N"] * c.kwargs["BLOCK_K"],
+            )
+            <= 1048576
+        ]
     if args["M"] == args["N"] == args["K"]:
         if args["A"].dtype == torch.float32:
             tile = (64, 128, 128) if args["M"] < 512 else (256, 128, 128)
@@ -90,6 +134,37 @@ def _prune_addmm_configs(configs, named_args, **kwargs):
         for config in configs
         if tuple(config.kwargs[k] for k in ("BLOCK_M", "BLOCK_N", "BLOCK_K")) in tiles
     ]
+
+
+def prune_910c_addmm_stage3_tail(m, n, k, meta, stages):
+    """Reject stage-3 BF16 ADDMM tiles with a narrow N and near-full M tail."""
+    bm, bn, bk = (meta[key] for key in ("BLOCK_M", "BLOCK_N", "BLOCK_K"))
+    return (
+        stages == 3
+        and 4 * n <= bn
+        and 8 * (m % bm) >= 7 * bm
+        and k >= max(4096, 16 * bk)
+        and k % bk == 0
+    )
+
+
+class _AddMMFlagTuneTuner(ResourcePrunedGemmTuner):
+    default_prune = staticmethod(_prune_addmm_configs)
+    tile_prefix = "BLOCK"
+
+    def _prune_candidates(self, configs, named_args, **kwargs):
+        valid = super()._prune_candidates(configs, named_args, **kwargs)
+        args = {**named_args, **kwargs}
+        if args["A"].dtype == torch.bfloat16 and is_ascend_910c():
+            m, n, k = (args[axis] for axis in ("M", "N", "K"))
+            return [
+                config
+                for config in valid
+                if not prune_910c_addmm_stage3_tail(
+                    m, n, k, config.kwargs, config.num_stages
+                )
+            ]
+        return valid
 
 
 @libentry()
@@ -125,7 +200,15 @@ def _prune_addmm_configs(configs, named_args, **kwargs):
         "BETA_IS_ZERO",
         "DOT_PAD_ONLY_K",
     ],
-    prune_configs_by={"early_config_prune": _prune_addmm_configs},
+    warmup=5,
+    rep=5,
+    use_cuda_graph=True,
+    flagtune_op_name="addmm",
+    flagtune_expand_op_name="addmm_ascend",
+    flagtune_yaml_path=_ADDMM_EXPAND_PATH,
+    flagtune_op_id="flaggems/addmm",
+    flagtune_variant="gemm",
+    policy=_AddMMFlagTuneTuner,
 )
 @triton.heuristics(_ADDMM_HEURISTICS)
 @triton.jit(do_not_specialize=["alpha", "beta"])
@@ -267,6 +350,92 @@ def addmm_kernel(
             tl.store(C_ptr, acc.to(C.dtype.element_ty), mask=mask)
 
 
+def _launch_addmm_gemm(bias, mat1, mat2, out, alpha, beta):
+    M, K = mat1.shape
+    N = mat2.shape[1]
+    # Align B row pitch when large NN GEMMs amortize the packing cost.
+    # Padding is outside the logical N and is never loaded by the masked kernel.
+    if (
+        mat1.dtype == torch.bfloat16
+        and mat1.stride(1) == 1
+        and mat2.stride(1) == 1
+        and mat2.stride(0) == N
+        and out.stride(1) == 1
+        and M >= 4096
+        and N >= 128
+        and K >= 512
+        and N % 256 != 0
+        and (N % 128 != 0 or K >= 4096)
+    ):
+        storage = torch.empty(
+            (K, triton.cdiv(N, 256) * 256), device=mat2.device, dtype=mat2.dtype
+        )
+        packed = storage[:, :N]
+        packed.copy_(mat2)
+        mat2 = packed
+
+    # Keep vector/scalar bias compact; broadcast strides cover other valid shapes.
+    bias_is_vector = bias.ndim == 1 and bias.shape[0] == N
+    bias_is_scalar = not bias_is_vector and bias.numel() == 1
+    if bias_is_vector:
+        bias_stride_m = 0
+        bias_stride_n = bias.stride(0)
+    elif bias_is_scalar:
+        bias_stride_m = 0
+        bias_stride_n = 0
+    else:
+        bias = bias.broadcast_to(out.shape)
+        bias_stride_m = bias.stride(0)
+        bias_stride_n = bias.stride(1)
+    dot_out_dtype = tl.float32
+
+    def _addmm_grid(META):
+        grid_m = triton.cdiv(M, META["BLOCK_M"])
+        grid_n = triton.cdiv(N, META["BLOCK_N"])
+        grid_2d = grid_m * grid_n
+        split_k = META.get("SPLIT_K", 1)
+        # Bound workspace across all tuning candidates, accounting for SPLIT_K.
+        capped_grid = min(grid_2d, _MAX_ADDMM_PROGRAMS // split_k)
+        return (capped_grid, split_k)
+
+    with torch_device_fn.device(mat1.device), _blockified():
+        addmm_kernel[_addmm_grid](
+            mat1,
+            mat2,
+            bias,
+            out,
+            alpha,
+            beta,
+            M,
+            N,
+            K,
+            mat1.stride(0),
+            mat1.stride(1),
+            mat2.stride(0),
+            mat2.stride(1),
+            bias_stride_m,
+            bias_stride_n,
+            out.stride(0),
+            out.stride(1),
+            dot_out_dtype=dot_out_dtype,
+            GROUP_M=8,
+            BIAS_IS_VECTOR=bias_is_vector,
+            BIAS_IS_SCALAR=bias_is_scalar,
+            BETA_IS_ZERO=beta == 0,
+            DOT_PAD_ONLY_K=(
+                mat1.dtype in (torch.float16, torch.bfloat16)
+                and mat1.stride(1) == 1
+                and mat2.stride(1) == 1
+                and out.stride(1) == 1
+                and M >= 128
+                and N >= 128
+                and N % 16 == 0
+                and K > 0
+            ),
+        )
+    return out
+
+
 @libentry()
 @triton.jit
 def _addmm_small_mm(A, B, P, N: tl.constexpr, BM: tl.constexpr):
@@ -332,6 +501,37 @@ def _addmm_small_finish(
         tl.store(C + idx, result, idx < total_elements)
 
 
+def _launch_small_square_addmm(bias, mat1, mat2, out, alpha, beta):
+    M, N = out.shape
+    partial = torch.empty((M, N), dtype=torch.float32, device=mat1.device)
+    bm = 64 if N < 512 else 256
+    with torch_device_fn.device(mat1.device), _blockified():
+        _addmm_small_mm[(triton.cdiv(M, bm) * triton.cdiv(N, 128),)](
+            mat1,
+            mat2,
+            partial,
+            N,
+            bm,
+            num_warps=4,
+            num_stages=2,
+        )
+        grid_size = min(triton.cdiv(M * N, 8192), 65535)
+        if alpha == 1 and beta == 1:
+            _addmm_small_add[(grid_size,)](partial, bias, out, N)
+        else:
+            _addmm_small_finish[(grid_size,)](
+                partial,
+                bias,
+                out,
+                alpha,
+                beta,
+                N,
+                UNIT=False,
+                BETA_IS_ZERO=beta == 0,
+            )
+    return out
+
+
 @triton.jit
 def _addmm_scalar_dot(A, B, Bias, Out, K: tl.constexpr, BLOCK_K: tl.constexpr):
     k = tl.arange(0, BLOCK_K)
@@ -342,13 +542,43 @@ def _addmm_scalar_dot(A, B, Bias, Out, K: tl.constexpr, BLOCK_K: tl.constexpr):
 
 
 @triton.jit
-def _addmm_row_vector(A, B, Bias, Out, N: tl.constexpr, K: tl.constexpr):
+def _addmm_row_vector(
+    A, B, Bias, Out, N: tl.constexpr, K: tl.constexpr, BN: tl.constexpr = 64
+):
     k = tl.arange(0, K)
-    n = tl.program_id(0) * 64 + tl.arange(0, 64)
+    n = tl.program_id(0) * BN + tl.arange(0, BN)
     a = tl.load(A + k).to(tl.float32)
     b = tl.load(B + k[:, None] * N + n[None, :]).to(tl.float32)
     value = tl.sum(a[:, None] * b, axis=0) + tl.load(Bias + n).to(tl.float32)
     tl.store(Out + n, value)
+
+
+def _prune_addmm_row_vector(configs, named_args, **kwargs):
+    args = {**named_args, **kwargs}
+    n, k = args["N"], args["K"]
+    return [
+        cfg
+        for cfg in configs
+        if n % cfg.kwargs["BN"] == 0
+        and n // cfg.kwargs["BN"] <= 65535
+        and k * cfg.kwargs["BN"] <= 16384
+    ]
+
+
+_addmm_row_vector_default = libentry()(
+    libtuner(
+        configs=[
+            triton.Config(dict(BN=bn), num_warps=32, num_stages=2)
+            for bn in (16, 32, 64, 128, 256)
+        ],
+        key=["N", "K"],
+        prune_configs_by={"early_config_prune": _prune_addmm_row_vector},
+        use_cuda_graph=True,
+        rep=20,
+        policy="flagtune",
+        disable_aabs=True,
+    )(_addmm_row_vector)
+)
 
 
 @triton.jit
@@ -364,11 +594,11 @@ def _addmm_wide_panel_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
-    PANEL_COUNT: tl.constexpr,
+    PANELS: tl.constexpr,
 ):
     tile = tl.program_id(0)
-    panel = tile % PANEL_COUNT
-    m = (tile // PANEL_COUNT) * BM + tl.arange(0, BM)
+    panel = tile % PANELS
+    m = (tile // PANELS) * BM + tl.arange(0, BM)
     n = tl.arange(0, BN)
     k0 = tl.arange(0, BK)
     acc = tl.zeros((BM, BN), tl.float32)
@@ -384,76 +614,75 @@ def _addmm_wide_panel_kernel(
     tl.store(Out + offset, acc, m[:, None] < M)
 
 
+addmm_wide_panel_kernel = libentry()(
+    libtuner(
+        configs=[
+            triton.Config(dict(BM=bm, BK=256), num_warps=32, num_stages=2)
+            for bm in (16, 128)
+        ],
+        key=["M", "N", "K"],
+        prune_configs_by={"early_config_prune": prune_panel_gemm},
+        use_cuda_graph=True,
+        policy="flagtune",
+        flagtune_op_name="addmm",
+        flagtune_op_id="flaggems/addmm",
+        flagtune_variant="wide_panels",
+        flagtune_expand_op_name="panel_gemm_ascend",
+        flagtune_yaml_path=_ADDMM_EXPAND_PATH,
+        flagtune_dtype_resolver=gemm_dtype_resolver("addmm", rhs="Packed"),
+        disable_aabs=True,
+    )(_addmm_wide_panel_kernel)
+)
+
+
 def _launch_wide_addmm(a, b, bias, out):
     m, k = a.shape
     n = b.shape[1]
     bm = 16 if m <= 16 else 128
     bn, pack_bk = 256, 64
     panels = n // bn
-    panels_per_group = min(
-        panels, _WIDE_ADDMM_PACK_BYTES // (k * bn * b.element_size())
-    )
+    panels_per_group = min(panels, _PANEL_PACK_BUDGET // (k * bn * b.element_size()))
     packed = torch.empty((panels_per_group, k, bn), device=b.device, dtype=b.dtype)
-    with torch_device_fn.device(a.device):
+    with torch_device_fn.device(a.device), _blockified():
         # Pack and consume each group on the same stream before reusing storage.
-        for panel_start in range(0, panels, panels_per_group):
-            count = min(panels_per_group, panels - panel_start)
-            _mm_pack_wide_panels_kernel[(count * (k // pack_bk),)](
-                b,
-                packed,
-                n,
-                k,
-                bn,
-                pack_bk,
-                panel_start,
-                count,
-                multibuffer=False,
-                enable_auto_blockify=True,
+        for start in range(0, panels, panels_per_group):
+            count = min(panels_per_group, panels - start)
+            _mm_pack_panels_kernel[(count * (k // pack_bk),)](
+                b, packed, start, n, k, bn, pack_bk, count, multibuffer=False
             )
-            _addmm_wide_panel_kernel[(triton.cdiv(m, bm) * count,)](
-                a,
-                packed,
-                bias,
-                out,
-                panel_start,
-                m,
-                n,
-                k,
+            launch_panel_gemm(
+                _addmm_wide_panel_kernel,
+                addmm_wide_panel_kernel,
+                (a, packed, bias, out, start),
+                (m, n, k),
                 bm,
-                bn,
                 256,
-                count,
-                multibuffer=True,
-                unit_flag=True,
-                sync_solver=False,
-                enable_auto_blockify=True,
+                panel_count=count,
             )
     return out
 
 
-def _launch_addmm(bias, mat1, mat2, out, alpha, beta):
+def _is_contiguous_for_addmm_fallback(tensor):
+    return tensor.is_contiguous() or (tensor.stride(0) > 1 and tensor.stride(1) > 1)
+
+
+def _select_addmm_route(bias, mat1, mat2, *, alpha=1, beta=1, out=None):
     M, K = mat1.shape
     _, N = mat2.shape
-    if M == 0 or N == 0:
-        return out
-    if K == 0:
-        if beta == 0:
-            return out.zero_()
-        expanded = bias.broadcast_to((M, N))
-        return out.copy_(expanded if beta == 1 else mul(expanded, beta))
+    output_dtype = mat1.dtype if out is None else out.dtype
     if (
         alpha == beta == 1
-        and bias.shape == out.shape
-        and bias.dtype == out.dtype == mat1.dtype
+        and bias.shape == (M, N)
+        and bias.dtype == output_dtype == mat1.dtype
         and bias.is_contiguous()
-        and out.is_contiguous()
+        and (out is None or out.is_contiguous())
     ):
         if _use_nt_gemm(mat1, mat2):
-            return _launch_nt_gemm(mat1, mat2, out, bias)
+            return "direct_nt", None
         if _use_narrow_gemv(mat1, mat2):
-            return _launch_narrow_gemv(mat1, mat2, out, bias)
+            return "narrow_gemv", None
         if _use_narrow_pack(mat1, mat2):
-            return _launch_narrow_pack(mat1, mat2, out, bias)
+            return "packed_rhs", None
         if (
             mat1.dtype == mat2.dtype
             and mat1.dtype in (torch.float16, torch.bfloat16)
@@ -465,7 +694,7 @@ def _launch_addmm(bias, mat1, mat2, out, alpha, beta):
             and 1024 <= K <= 2048
             and K % 256 == 0
         ):
-            return _launch_wide_addmm(mat1, mat2, bias, out)
+            return "wide_panels", None
         tile = _select_rectangular_tile(mat1, mat2)
         if (
             tile is None
@@ -484,20 +713,18 @@ def _launch_addmm(bias, mat1, mat2, out, alpha, beta):
             elif 0 < M <= 4 and N == 256 and K == 2048 and mat2.is_contiguous():
                 tile = (16, 64, 256, 4, True)
         if tile is not None:
-            return _launch_tiled_gemm(mat1, mat2, out, tile, bias)
+            return ("split_k" if tile[3] > 1 else "fixed_tile"), tile
         if (
             M == 1
             and K in (64, 128)
-            and N >= 1024
+            and 1024 <= N <= 65535 * 64
             and N % 64 == 0
             and mat1.dtype == mat2.dtype
             and mat1.dtype in (torch.float16, torch.bfloat16)
             and mat1.is_contiguous()
             and mat2.is_contiguous()
         ):
-            with torch_device_fn.device(mat1.device):
-                _addmm_row_vector[(N // 64,)](mat1, mat2, bias, out, N, K)
-            return out
+            return "row_vector", None
         if (
             M == N == 1
             and 0 < K <= 2048
@@ -506,144 +733,77 @@ def _launch_addmm(bias, mat1, mat2, out, alpha, beta):
             and mat1.is_contiguous()
             and mat2.is_contiguous()
         ):
-            with torch_device_fn.device(mat1.device):
-                _addmm_scalar_dot[(1,)](
-                    mat1, mat2, bias, out, K, triton.next_power_of_2(K)
+            return "scalar_dot", None
+    if (
+        runtime.resolve_tuning_mode("addmm", supports_cost_model=True)
+        == runtime.TuningMode.DEFAULT
+        and M == N == K
+        and (128 <= N < 512 or N == 1024)
+        and N % 128 == 0
+        and mat1.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and _is_contiguous_for_addmm_fallback(mat1)
+        and _is_contiguous_for_addmm_fallback(mat2)
+        and bias.shape == (M, N)
+        and bias.is_contiguous()
+        and (out is None or out.is_contiguous())
+    ):
+        return "small_square", None
+    return "gemm", None
+
+
+def _launch_addmm(bias, mat1, mat2, out, alpha, beta):
+    M, K = mat1.shape
+    N = mat2.shape[1]
+    if M == 0 or N == 0:
+        return out
+    if K == 0:
+        if beta == 0:
+            return out.zero_()
+        expanded = bias.broadcast_to((M, N))
+        return out.copy_(expanded if beta == 1 else mul(expanded, beta))
+    route, tile = _select_addmm_route(bias, mat1, mat2, alpha=alpha, beta=beta, out=out)
+    if route == "direct_nt":
+        return _launch_nt_gemm(mat1, mat2, out, bias, tuner=addmm_tiled_kernel)
+    if route == "narrow_gemv":
+        return _launch_narrow_gemv(
+            mat1, mat2, out, bias, tuner=addmm_narrow_gemv_kernel
+        )
+    if route == "packed_rhs":
+        return _launch_narrow_pack(mat1, mat2, out, bias)
+    if route == "wide_panels":
+        return _launch_wide_addmm(mat1, mat2, bias, out)
+    if tile is not None:
+        return _launch_tiled_gemm(
+            mat1,
+            mat2,
+            out,
+            tile,
+            bias,
+            tuner=addmm_tiled_kernel,
+            split_tuner=addmm_split_kernel,
+        )
+    if route == "row_vector":
+        with torch_device_fn.device(mat1.device):
+            if mat1.dtype == torch.bfloat16:
+                _addmm_row_vector_default[lambda meta: (N // meta["BN"],)](
+                    mat1, mat2, bias, out, N, K
                 )
-            return out
+            else:
+                _addmm_row_vector[(N // 64,)](mat1, mat2, bias, out, N, K)
+        return out
+    if route == "scalar_dot":
+        with torch_device_fn.device(mat1.device):
+            _addmm_scalar_dot[(1,)](mat1, mat2, bias, out, K, triton.next_power_of_2(K))
+        return out
     # Keep row- or column-contiguous views and materialize only general strides.
     if mat1.stride(0) > 1 and mat1.stride(1) > 1:
         mat1 = mat1.contiguous()
     if mat2.stride(0) > 1 and mat2.stride(1) > 1:
         mat2 = mat2.contiguous()
 
-    if (
-        M == N == K
-        and (128 <= N < 512 or N == 1024)
-        and N % 128 == 0
-        and mat1.dtype in (torch.float16, torch.bfloat16, torch.float32)
-        and mat1.is_contiguous()
-        and mat2.is_contiguous()
-        and bias.shape == out.shape
-        and bias.is_contiguous()
-        and out.is_contiguous()
-    ):
-        partial = torch.empty((M, N), dtype=torch.float32, device=mat1.device)
-        bm = 64 if N < 512 else 256
-        MAX_CORE_DIM = 65535
-        with torch_device_fn.device(mat1.device):
-            _addmm_small_mm[(triton.cdiv(M, bm) * triton.cdiv(N, 128),)](
-                mat1,
-                mat2,
-                partial,
-                N,
-                bm,
-                enable_auto_blockify=True,
-                num_warps=4,
-                num_stages=2,
-            )
-            if alpha == 1 and beta == 1:
-                grid_size = min(triton.cdiv(M * N, 8192), MAX_CORE_DIM)
-                _addmm_small_add[(grid_size,)](
-                    partial, bias, out, N, enable_auto_blockify=True
-                )
-            else:
-                grid_size = min(triton.cdiv(M * N, 8192), MAX_CORE_DIM)
-                _addmm_small_finish[(grid_size,)](
-                    partial,
-                    bias,
-                    out,
-                    alpha,
-                    beta,
-                    N,
-                    UNIT=False,
-                    BETA_IS_ZERO=beta == 0,
-                    enable_auto_blockify=True,
-                )
-        return out
-
-    # Align B row pitch when large NN GEMMs amortize the packing cost.
-    # Padding is outside the logical N and is never loaded by the masked kernel.
-    if (
-        mat1.dtype == torch.bfloat16
-        and mat1.stride(1) == 1
-        and mat2.stride(1) == 1
-        and mat2.stride(0) == N
-        and out.stride(1) == 1
-        and M >= 4096
-        and N >= 128
-        and K >= 512
-        and N % 256 != 0
-        and (N % 128 != 0 or K >= 4096)
-    ):
-        storage = torch.empty(
-            (K, triton.cdiv(N, 256) * 256), device=mat2.device, dtype=mat2.dtype
-        )
-        packed = storage[:, :N]
-        packed.copy_(mat2)
-        mat2 = packed
-
-    # Keep vector/scalar bias compact; broadcast strides cover other valid shapes.
-    bias_is_vector = bias.ndim == 1 and bias.shape[0] == N
-    bias_is_scalar = not bias_is_vector and bias.numel() == 1
-    if bias_is_vector:
-        bias_stride_m = 0
-        bias_stride_n = bias.stride(0)
-    elif bias_is_scalar:
-        bias_stride_m = 0
-        bias_stride_n = 0
-    else:
-        bias = bias.broadcast_to(out.shape)
-        bias_stride_m = bias.stride(0)
-        bias_stride_n = bias.stride(1)
-    dot_out_dtype = tl.float32
-
-    def _addmm_grid(META):
-        grid_m = triton.cdiv(M, META["BLOCK_M"])
-        grid_n = triton.cdiv(N, META["BLOCK_N"])
-        grid_2d = grid_m * grid_n
-        split_k = META.get("SPLIT_K", 1)
-        # Bound workspace across all tuning candidates, accounting for SPLIT_K.
-        capped_grid = min(grid_2d, _MAX_ADDMM_PROGRAMS // split_k)
-        return (capped_grid, split_k)
-
-    with torch_device_fn.device(mat1.device):
-        addmm_kernel[_addmm_grid](
-            mat1,
-            mat2,
-            bias,
-            out,
-            alpha,
-            beta,
-            M,
-            N,
-            K,
-            mat1.stride(0),
-            mat1.stride(1),
-            mat2.stride(0),
-            mat2.stride(1),
-            bias_stride_m,
-            bias_stride_n,
-            out.stride(0),
-            out.stride(1),
-            dot_out_dtype=dot_out_dtype,
-            GROUP_M=8,
-            enable_auto_blockify=True,
-            BIAS_IS_VECTOR=bias_is_vector,
-            BIAS_IS_SCALAR=bias_is_scalar,
-            BETA_IS_ZERO=beta == 0,
-            DOT_PAD_ONLY_K=(
-                mat1.dtype in (torch.float16, torch.bfloat16)
-                and mat1.stride(1) == 1
-                and mat2.stride(1) == 1
-                and out.stride(1) == 1
-                and M >= 128
-                and N >= 128
-                and N % 16 == 0
-                and K > 0
-            ),
-        )
-    return out
+    if route == "small_square":
+        return _launch_small_square_addmm(bias, mat1, mat2, out, alpha, beta)
+    return _launch_addmm_gemm(bias, mat1, mat2, out, alpha, beta)
 
 
 def addmm(bias, mat1, mat2, *, beta=1, alpha=1):
