@@ -349,17 +349,27 @@ def _tle_std_row_kernel(
     NS: tl.constexpr,
     IN_DTYPE: tl.constexpr,
     OUT_DTYPE: tl.constexpr,
+    SHARED_OUT: tl.constexpr,
 ):
     pid = tl.program_id(0)
     row_off = pid * XBLOCK
     a_lmem = tle.gpu.alloc(
         [XBLOCK, YBLOCK], dtype=IN_DTYPE, layout=None, scope=tle.gpu.lmem
     )
-    c_lmem = tle.gpu.alloc([XBLOCK], dtype=OUT_DTYPE, layout=None, scope=tle.gpu.lmem)
+    # For wide rows, gather the short per-core results into one contiguous
+    # cluster write instead of issuing many narrow stores to the same line.
+    if SHARED_OUT:
+        c_buf = tle.gpu.alloc(
+            [XBLOCK], dtype=OUT_DTYPE, layout=None, scope=tle.gpu.smem
+        )
+    else:
+        c_buf = tle.gpu.alloc(
+            [XBLOCK], dtype=OUT_DTYPE, layout=None, scope=tle.gpu.lmem
+        )
     row_ids = tl.broadcast_to(tl.arange(0, XBLOCK)[:, None], (XBLOCK, YBLOCK))
     col_ids = tl.broadcast_to(tl.arange(0, YBLOCK)[None, :], (XBLOCK, YBLOCK))
     a_ptrs = tle.gpu.local_ptr(a_lmem, (row_ids, col_ids))
-    c_ptrs = tle.gpu.local_ptr(c_lmem, (tl.arange(0, XBLOCK),))
+    c_ptrs = tle.gpu.local_ptr(c_buf, (tl.arange(0, XBLOCK),))
     acc_s = tl.zeros([XBLOCK], dtype=tl.float32)
     acc_q = tl.zeros([XBLOCK], dtype=tl.float32)
     for coff in tl.range(0, N, YBLOCK, num_stages=NS):
@@ -370,27 +380,25 @@ def _tle_std_row_kernel(
         acc_q += q
     var = (acc_q - acc_s * acc_s / N) / tl.maximum(N - correction, 1e-12)
     tl.store(c_ptrs, tl.sqrt(tl.maximum(var, 0.0)).to(OUT_DTYPE))
-    tle.gpu.copy(c_lmem, c_desc, [XBLOCK], [row_off])
+    tle.gpu.copy(c_buf, c_desc, [XBLOCK], [row_off])
 
 
 def _tle_row_plan(m, n, itemsize):
-    """(XBLOCK, YBLOCK, NS) for the tle row reduce, or None for the pointer path.
+    """Choose row and column tiles, pipeline stages and the output buffer.
 
-    A small reduction is launch-bound, and tle descriptor builds cost more than
-    the kernel; only large row reduces pay for it. The geometry follows the
-    measured optimum on this backend: one program per cluster or so, and the
-    widest column tile the 4 KB/core LM budget allows (256x256 for f32,
-    256x512 for 16-bit, measured 55us -> 45us on 4096x4096 f16).
-
-    YBLOCK is picked as a power-of-two divisor of N so the descriptor tiles cover
-    the row exactly; a row whose largest power-of-two divisor is below 64 lanes
-    keeps the pointer kernel rather than a shorter, clamped tail tile (the tail
-    path faults on this toolchain).
+    Only use full tiles. A descriptor tile that overhangs a row or the
+    final row block can fault on this backend.
     """
     if not _TLE_GPU_OK or _TLE_ROW_BROKEN:
         return None
     if m * n < 65536:
         return None
+    # Keep both pipeline buffers within the per-core LM budget (2 KiB
+    # each). Halving the row count preserves the column reduction order.
+    if m >= 2048 and m % 128 == 0 and n >= 2048 and itemsize in (2, 4):
+        width = _TLE_STAGE_BYTES // (2 * 128 * itemsize)
+        if n % width == 0:
+            return (128, width, 2, True)
     if m >= 1024:
         xb = 256
     else:
@@ -405,13 +413,13 @@ def _tle_row_plan(m, n, itemsize):
         return None
     if triton.cdiv(m, xb) < 2:
         return None
-    return (xb, yb, 2)
+    return (xb, yb, 2, False)
 
 
 def _std_row_tle(flat, x, M, N, correction, plan):
     """Row std of the contiguous [M, N] `x` into the padded (>= M,) `flat`."""
     global _TLE_ROW_BROKEN
-    xb, yb, ns = plan
+    xb, yb, ns, shared_out = plan
     xv = x if x.dim() == 2 else x.view(M, N)
     try:
         with torch_device_fn.device(x.device):
@@ -425,6 +433,7 @@ def _std_row_tle(flat, x, M, N, correction, plan):
                 ns,
                 _TLE_DTYPE[x.dtype],
                 _TLE_DTYPE[flat.dtype],
+                shared_out,
                 isCloseCoreTiling=False,
             )
     except Exception as exc:  # noqa: BLE001
