@@ -295,7 +295,7 @@ def _check_input(input_tensor):
 
 
 def swiglu(input_tensor: torch.Tensor, quantizer=None) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME SWIGLU")
+    logger.debug("GEMS_ENFLAME_GCU400 SWIGLU")
     _check_input(input_tensor)
     shape = input_tensor.shape
     head_dim = shape[-1] // 2
@@ -345,7 +345,7 @@ def dswiglu(
     input_tensor: torch.Tensor,
     quantizer=None,
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME DSWIGLU")
+    logger.debug("GEMS_ENFLAME_GCU400 DSWIGLU")
     _check_input(input_tensor)
     shape = input_tensor.shape
     head_dim = shape[-1] // 2

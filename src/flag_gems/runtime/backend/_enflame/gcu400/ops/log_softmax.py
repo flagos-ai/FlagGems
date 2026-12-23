@@ -274,7 +274,7 @@ def log_softmax_out(self, dim, half_to_float=False, *, out):
     (4096^2 598.8us vs 173.3us); but for K>1 (non-inner-dim reduction) the shared non-inner
     kernel is 7.6~14x faster instead, so this tiers by K rather than making one blanket choice.
     """
-    logger.debug("GEMS_ENFLAME LOG_SOFTMAX_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG_SOFTMAX_OUT")
     assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
     dim = dim % self.ndim
     M = 1
@@ -324,7 +324,7 @@ def log_softmax_out(self, dim, half_to_float=False, *, out):
 
 
 def log_softmax(self, dim, half_to_float=False):
-    logger.debug("GEMS_ENFLAME LOG_SOFTMAX")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG_SOFTMAX")
 
     assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
     dim = dim % self.ndim
@@ -441,7 +441,7 @@ def _copy_back_if_needed(out, kernel_out):
 
 
 def log_softmax_backward_out(grad_output, output, dim, input_dtype, *, out):
-    logger.debug("GEMS_ENFLAME LOG_SOFTMAX_BACKWARD_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG_SOFTMAX_BACKWARD_OUT")
     assert dim >= -output.ndim and dim < output.ndim, "Invalid dim"
     dim = dim % output.ndim
     M = 1
@@ -544,6 +544,6 @@ def log_softmax_backward_out(grad_output, output, dim, input_dtype, *, out):
 
 
 def log_softmax_backward(grad_output, output, dim, input_dtype):
-    logger.debug("GEMS_ENFLAME LOG_SOFTMAX_VJP")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG_SOFTMAX_VJP")
     in_grad = torch.empty_like(output, dtype=input_dtype)
     return log_softmax_backward_out(grad_output, output, dim, input_dtype, out=in_grad)

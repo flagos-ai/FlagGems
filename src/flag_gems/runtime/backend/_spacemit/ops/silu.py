@@ -159,6 +159,7 @@ class Silu(torch.autograd.Function):
 
 
 def silu(A):
+    logger.debug("GEMS_SPACEMIT SILU")
     return Silu.apply(A)
 
 
@@ -190,5 +191,6 @@ class InplaceSilu(torch.autograd.Function):
 
 
 def silu_(A):
+    logger.debug("GEMS_SPACEMIT SILU_")
     InplaceSilu.apply(A)
     return A

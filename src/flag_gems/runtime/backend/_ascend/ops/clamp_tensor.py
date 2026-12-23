@@ -51,11 +51,15 @@ Program shape
   the boundary access TLE cannot express.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must precede triton on this stack)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------- device state
 # The only admissible cross-call state: a pure function of the device index,
@@ -156,6 +160,7 @@ _SMALL_MAX = 1024
 def clamp_tensor(A, mini=None, maxi=None, **kwargs):
     # `aten::clamp.Tensor` forwards the bounds as `min=` / `max=`; the
     # Definition names them `mini` / `maxi`.  Accept every call form.
+    logger.debug("GEMS_ASCEND CLAMP_TENSOR")
     if "min" in kwargs:
         mini = kwargs.pop("min")
     if "max" in kwargs:

@@ -282,6 +282,7 @@ class BCEWithLogitsFunction(torch.autograd.Function):
 def binary_cross_entropy_with_logits(
     self, target, weight=None, pos_weight=None, reduction=1
 ):
+    logger.debug("GEMS BINARY_CROSS_ENTROPY_WITH_LOGITS")
     if self.shape != target.shape:
         raise ValueError("Target size must be the same as input size")
     if torch.is_grad_enabled():

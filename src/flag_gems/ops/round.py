@@ -54,6 +54,7 @@ def round_kernel(
     IS_FP32: tl.constexpr,
     IS_FP16: tl.constexpr,
     IS_BF16: tl.constexpr,
+    IS_FP8: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
     block_start = pid * BLOCK_SIZE
@@ -73,6 +74,11 @@ def round_kernel(
         elif IS_BF16:
             x_fp32 = tl.cast(x, tl.float32)
             out = tl.cast(round_half_to_even_impl(x_fp32), tl.bfloat16)
+        elif IS_FP8:
+            # Round in float32 and leave the result float32: the store casts
+            # fp32 -> fp8, while an in-kernel fp8 round would need the same
+            # relay anyway. Keeps the fp8 path matching x.float().round().
+            out = round_half_to_even_impl(tl.cast(x, tl.float32))
     elif IS_FP32 or (IS_FP16 or IS_BF16):
         # Match ATen CUDA's rounding of the scale and scaled input to x.dtype.
         if decimals < 0:
@@ -89,6 +95,22 @@ def round_kernel(
             out = (rounded * scale).to(x.dtype)
         else:
             out = tl.div_rn(rounded, scale).to(x.dtype)
+    elif IS_FP8:
+        # fp8 decimals path: compute in float32 (as with decimals==0) — the
+        # fp8 quantum is coarse enough that 10**decimals rounding is exact
+        # after the float32 round trip.
+        x_fp32 = tl.cast(x, tl.float32)
+        if decimals < 0:
+            scale = 10.0 ** (-decimals)
+            scaled = tl.div_rn(x_fp32, scale)
+        else:
+            scale = 10.0**decimals
+            scaled = x_fp32 * scale
+        rounded = libdevice.rint(scaled)
+        if decimals < 0:
+            out = rounded * scale
+        else:
+            out = tl.div_rn(rounded, scale)
     else:
         out = x
 
@@ -103,7 +125,13 @@ def round_func(input, decimals=0):
         raise TypeError("round is not supported for complex tensors.")
 
     # For integer types, return a copy (array-api convention)
-    if input.dtype in [torch.int32, torch.int64, torch.int16, torch.int8]:
+    if input.dtype in [
+        torch.int32,
+        torch.int64,
+        torch.int16,
+        torch.int8,
+        torch.uint8,
+    ]:
         return input.clone()
 
     if not input.is_contiguous():
@@ -119,6 +147,7 @@ def round_func(input, decimals=0):
     IS_FP32 = dtype == torch.float32
     IS_FP16 = dtype == torch.float16
     IS_BF16 = dtype == torch.bfloat16
+    IS_FP8 = dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
 
     output = torch.empty_like(input)
 
@@ -135,6 +164,7 @@ def round_func(input, decimals=0):
             IS_FP32=IS_FP32,
             IS_FP16=IS_FP16,
             IS_BF16=IS_BF16,
+            IS_FP8=IS_FP8,
         )
     return output
 
@@ -198,7 +228,13 @@ def round_out(input, *, decimals=0, out=None):
         raise TypeError("round is not supported for complex tensors.")
 
     # For integer types, return a copy
-    if input.dtype in [torch.int32, torch.int64, torch.int16, torch.int8]:
+    if input.dtype in [
+        torch.int32,
+        torch.int64,
+        torch.int16,
+        torch.int8,
+        torch.uint8,
+    ]:
         out.copy_(input)
         return out
 
@@ -215,6 +251,7 @@ def round_out(input, *, decimals=0, out=None):
     IS_FP32 = dtype == torch.float32
     IS_FP16 = dtype == torch.float16
     IS_BF16 = dtype == torch.bfloat16
+    IS_FP8 = dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
 
     BLOCK_SIZE = 1024
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
@@ -229,6 +266,7 @@ def round_out(input, *, decimals=0, out=None):
             IS_FP32=IS_FP32,
             IS_FP16=IS_FP16,
             IS_BF16=IS_BF16,
+            IS_FP8=IS_FP8,
         )
     return out
 
@@ -242,7 +280,13 @@ def round_(input, *, decimals=0):
         raise TypeError("round is not supported for complex tensors.")
 
     # For integer types, return input unchanged (array-api convention for integer round)
-    if input.dtype in [torch.int32, torch.int64, torch.int16, torch.int8]:
+    if input.dtype in [
+        torch.int32,
+        torch.int64,
+        torch.int16,
+        torch.int8,
+        torch.uint8,
+    ]:
         return input
 
     if not input.is_contiguous():
@@ -258,6 +302,7 @@ def round_(input, *, decimals=0):
     IS_FP32 = dtype == torch.float32
     IS_FP16 = dtype == torch.float16
     IS_BF16 = dtype == torch.bfloat16
+    IS_FP8 = dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
 
     BLOCK_SIZE = 1024
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
@@ -272,5 +317,6 @@ def round_(input, *, decimals=0):
             IS_FP32=IS_FP32,
             IS_FP16=IS_FP16,
             IS_BF16=IS_BF16,
+            IS_FP8=IS_FP8,
         )
     return input

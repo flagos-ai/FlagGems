@@ -300,7 +300,7 @@ def _inner_config(n, m):
 
 
 def argmax(inp, dim=None, keepdim=False, *, dtype=None):
-    logger.debug("GEMS_ENFLAME ARGMAX")
+    logger.debug("GEMS_ENFLAME_GCU400 ARGMAX")
     if dim is None:
         M = inp.numel()
         if dtype is None:

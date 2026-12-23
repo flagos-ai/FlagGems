@@ -38,11 +38,15 @@ Dispatch (metadata only):
       access at all (no mask, no stride).  The fallback is limited to those accesses.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_GRID = 65535
 _TARGET_BUF_BYTES = 16384
@@ -175,6 +179,7 @@ def _prev_pow2(n):
 
 
 def bitwise_or_tensor(self, other):
+    logger.debug("GEMS_ASCEND BITWISE_OR_TENSOR")
     a, b = self, other
     dt = torch.result_type(a, b)
     if dt not in _OK_DTYPES:

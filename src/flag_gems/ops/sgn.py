@@ -37,14 +37,18 @@ def sgn_real_kernel(
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
-    x = tl.load(x_ptr + offsets, mask=mask, other=0)
+    # other=0.0 (not 0): an integer sentinel promotes an fp8 load to int32.
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
 
     if IS_BOOL:
         result = x
     else:
-        pos = x > 0
-        neg = x < 0
-        result = pos.to(x.dtype) - neg.to(x.dtype)
+        # Same float32 relay as sign_kernel: int1 -> fp8 stores are rejected
+        # by Triton, float32 -> fp8 are not.
+        xf = x.to(tl.float32)
+        pos = xf > 0
+        neg = xf < 0
+        result = pos.to(tl.float32) - neg.to(tl.float32)
 
     tl.store(out_ptr + offsets, result, mask=mask)
 

@@ -20,10 +20,14 @@
 不改设备公式；精度仍由冻结KGS合同及NPU补测判断。
 """
 
+import logging
+
 import torch
 import torch_npu
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAGIC = 12582912.0  # 1.5 * 2**23
 _CORES = {}
@@ -265,4 +269,5 @@ def run(self, out, *, decimals=0):
 # FlagGems entry points
 # --------------------------------------------------------------------------- #
 def special_round_out(*args, **kwargs):
+    logger.debug("GEMS_ASCEND SPECIAL_ROUND_OUT")
     return run(*args, **kwargs)

@@ -18,6 +18,7 @@ from .cauchy import cauchy_  # noqa: F401
 from .flash_attention_backward import flash_attention_backward  # noqa: F401
 
 if triton.__version__ >= "3.4":
+    from .argmax import argmax  # noqa: F401
     from .bmm_w8a8 import bmm_w8a8  # noqa: F401
     from .fill import (  # noqa: F401
         fill_scalar,
@@ -41,4 +42,24 @@ if triton.__version__ >= "3.6.0":
     except (AttributeError, ImportError):
         pass
 
-__all__ = ["*"]
+__all__ = [
+    "argmax",
+    "bmm_w8a8",
+    "cauchy_",
+    "fill_scalar",
+    "fill_scalar_",
+    "fill_scalar_out",
+    "fill_tensor",
+    "fill_tensor_",
+    "fill_tensor_out",
+    "flash_attention_backward",
+    "grouped_gemm_w8a8_fp8",
+    "mm",
+    "mm_out",
+    "mm_w8a8_fp8",
+    "mm_w8a8_fp8_out",
+    "mul",
+    "router_gemm",
+    "sqrt",
+    "sqrt_",
+]
