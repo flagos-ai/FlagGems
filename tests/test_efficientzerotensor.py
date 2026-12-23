@@ -27,8 +27,12 @@ from . import accuracy_utils as utils
 # (data_ptr != 0, non-zero strides) instead of a ZeroTensor, so it cannot act as
 # the metadata reference and the "reject a ZeroTensor out" path never triggers.
 # Tests that rely on it are skipped there rather than compared against a wrong
-# reference.
-_BACKEND_HAS_ZEROTENSOR_REFERENCE = flag_gems.vendor_name != "enflame"
+# reference.  Ascend's native aten::_efficientzerotensor likewise returns a
+# materialised tensor with a non-zero data_ptr (measured: res.data_ptr() == 0
+# for the FlagGems ZeroTensor vs 20616935636992 for the native reference), so
+# the same metadata and rejection checks have no native ZeroTensor to compare
+# against.
+_BACKEND_HAS_ZEROTENSOR_REFERENCE = flag_gems.vendor_name not in ("enflame", "ascend")
 _skip_without_zerotensor_reference = pytest.mark.skipif(
     not _BACKEND_HAS_ZEROTENSOR_REFERENCE,
     reason="aten::_efficientzerotensor does not build a real ZeroTensor "
@@ -191,7 +195,9 @@ def _assert_zeroed(tensor):
 def test_efficientzerotensor_out_dtype_matrix(dtype):
     # Every dtype native aten::_efficientzerotensor.out supports must fill:
     # byte-wise fallback covers complex and float8 pointers Triton cannot use.
-    out = torch.ones((2, 3), dtype=dtype, device=flag_gems.device)
+    # Build the ones on CPU then copy: Ascend's aclnnInplaceOne does not accept
+    # complex or float8 output dtypes, while the device copy handles them.
+    out = torch.ones((2, 3), dtype=dtype).to(flag_gems.device)
     res = flag_gems._efficientzerotensor_out((2, 3), out=out)
     assert res is out
     assert out.dtype == dtype
@@ -245,7 +251,8 @@ def test_efficientzerotensor_out_transposed_view():
 @pytest.mark.underscore_efficientzerotensor
 @_skip_without_complex
 def test_efficientzerotensor_out_complex_gapped():
-    base = torch.ones((4, 6), dtype=torch.complex64, device=flag_gems.device)
+    # Ascend aclnnInplaceOne has no complex kernel; materialise on CPU then copy.
+    base = torch.ones((4, 6), dtype=torch.complex64).to(flag_gems.device)
     out = base[::2]
     assert out.stride() == (12, 1)
     res = flag_gems._efficientzerotensor_out((2, 6), out=out)
@@ -336,23 +343,29 @@ def test_efficientzerotensor_out_negative_size():
         flag_gems._efficientzerotensor_out((-1,), out=out)
 
 
-_GEMS_ENABLED = False
+@pytest.fixture
+def enable_gems_dispatch():
+    """Enable dispatch for this test only and release all registrations later."""
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
 
-
-def _ensure_gems_enabled():
-    global _GEMS_ENABLED
-    if not _GEMS_ENABLED:
+    def activate():
         try:
-            flag_gems.enable()
+            flag_gems.enable(lib=lib)
         except Exception:
             pytest.skip("flag_gems.enable() unavailable in this environment")
-        _GEMS_ENABLED = True
+
+    try:
+        yield activate
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
 
 @pytest.mark.efficientzerotensor
 @pytest.mark.underscore_efficientzerotensor
 @_skip_without_zerotensor_reference
-def test_efficientzerotensor_registered_dispatch_path(caplog):
+def test_efficientzerotensor_registered_dispatch_path(caplog, enable_gems_dispatch):
     """Both overloads must work through the registered aten dispatch path.
 
     The accuracy tests above call ``flag_gems._efficientzerotensor`` directly,
@@ -378,7 +391,7 @@ def test_efficientzerotensor_registered_dispatch_path(caplog):
         torch.ops.aten._efficientzerotensor.out([2, 3], out=native_out)
         assert "GEMS" not in caplog.text
 
-        _ensure_gems_enabled()
+        enable_gems_dispatch()
 
         caplog.clear()
         res = torch.ops.aten._efficientzerotensor.default(
@@ -405,8 +418,8 @@ def test_efficientzerotensor_registered_dispatch_path(caplog):
 
 @pytest.mark.efficientzerotensor
 @pytest.mark.underscore_efficientzerotensor
-def test_efficientzerotensor_out_registered_dispatch_path(caplog):
-    _ensure_gems_enabled()
+def test_efficientzerotensor_out_registered_dispatch_path(caplog, enable_gems_dispatch):
+    enable_gems_dispatch()
     logger_name = "flag_gems.ops._efficientzerotensor"
     with caplog.at_level(logging.DEBUG, logger=logger_name):
         caplog.clear()
@@ -422,8 +435,8 @@ def test_efficientzerotensor_out_registered_dispatch_path(caplog):
 
 @pytest.mark.efficientzerotensor
 @pytest.mark.underscore_efficientzerotensor
-def test_efficientzerotensor_out_dispatch_non_contiguous():
-    _ensure_gems_enabled()
+def test_efficientzerotensor_out_dispatch_non_contiguous(enable_gems_dispatch):
+    enable_gems_dispatch()
     base = torch.ones((4, 6), dtype=torch.float32, device=flag_gems.device)
     out = base[::2]
     assert out.shape == torch.Size([2, 6])
@@ -440,10 +453,10 @@ def test_efficientzerotensor_out_dispatch_non_contiguous():
 @pytest.mark.efficientzerotensor
 @pytest.mark.underscore_efficientzerotensor
 @pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
-def test_efficientzerotensor_out_dispatch_complex(dtype, caplog):
+def test_efficientzerotensor_out_dispatch_complex(dtype, caplog, enable_gems_dispatch):
     # Complex pointers are not canonicalizable by Triton; the registered path
     # must still zero them through the byte-view fallback.
-    _ensure_gems_enabled()
+    enable_gems_dispatch()
     # FlagGems factories do not support complex, so build on CPU and move.
     out = torch.ones((2, 3), dtype=dtype).to(flag_gems.device)
     logger_name = "flag_gems.ops._efficientzerotensor"
@@ -461,8 +474,10 @@ def test_efficientzerotensor_out_dispatch_complex(dtype, caplog):
 @pytest.mark.efficientzerotensor
 @pytest.mark.underscore_efficientzerotensor
 @_skip_without_complex
-def test_efficientzerotensor_out_dispatch_complex_non_contiguous():
-    _ensure_gems_enabled()
+def test_efficientzerotensor_out_dispatch_complex_non_contiguous(
+    enable_gems_dispatch,
+):
+    enable_gems_dispatch()
     base = torch.ones((4, 6), dtype=torch.complex64).to(flag_gems.device)
     out = base[::2]
     res = torch.ops.aten._efficientzerotensor.out([2, 6], out=out)
@@ -475,8 +490,8 @@ def test_efficientzerotensor_out_dispatch_complex_non_contiguous():
 
 @pytest.mark.efficientzerotensor
 @pytest.mark.underscore_efficientzerotensor
-def test_efficientzerotensor_out_dispatch_zero_tensor_rejected():
-    _ensure_gems_enabled()
+def test_efficientzerotensor_out_dispatch_zero_tensor_rejected(enable_gems_dispatch):
+    enable_gems_dispatch()
     out = torch.ops.aten._efficientzerotensor.default(
         (2, 3), dtype=torch.float32, device=flag_gems.device
     )
@@ -486,10 +501,10 @@ def test_efficientzerotensor_out_dispatch_zero_tensor_rejected():
 
 @pytest.mark.efficientzerotensor
 @pytest.mark.underscore_efficientzerotensor
-def test_efficientzerotensor_downstream_dispatch():
+def test_efficientzerotensor_downstream_dispatch(enable_gems_dispatch):
     # The ZeroTensor key makes native materialize a zeros.expand(sizes) and
     # redispatch below the key, so consumer ops run inside the Gems kernels.
-    _ensure_gems_enabled()
+    enable_gems_dispatch()
     t = torch.ops.aten._efficientzerotensor.default(
         (4, 4), dtype=torch.float32, device=flag_gems.device
     )
@@ -507,10 +522,11 @@ def test_efficientzerotensor_downstream_dispatch():
 
 @pytest.mark.efficientzerotensor
 @pytest.mark.underscore_efficientzerotensor
-def test_efficientzerotensor_inplace_view_rejected():
+@_skip_without_zerotensor_reference
+def test_efficientzerotensor_inplace_view_rejected(enable_gems_dispatch):
     # Immutability must survive a view: the ZeroTensor key is propagated by
     # view ops, so writes through the view raise the native error.
-    _ensure_gems_enabled()
+    enable_gems_dispatch()
     t = torch.ops.aten._efficientzerotensor.default(
         (2, 3), dtype=torch.float32, device=flag_gems.device
     )
@@ -522,10 +538,10 @@ def test_efficientzerotensor_inplace_view_rejected():
 
 @pytest.mark.efficientzerotensor
 @pytest.mark.underscore_efficientzerotensor
-def test_efficientzerotensor_out_dispatch_resize_growth():
+def test_efficientzerotensor_out_dispatch_resize_growth(enable_gems_dispatch):
     # A mismatched out resizes in place. Under enable() this re-enters the
     # FlagGems resize_ override, which must grow the storage before the fill.
-    _ensure_gems_enabled()
+    enable_gems_dispatch()
     out = torch.empty((4,), dtype=torch.float32, device=flag_gems.device)
     res = torch.ops.aten._efficientzerotensor.out([2, 2], out=out)
     assert res is out

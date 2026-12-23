@@ -57,6 +57,12 @@ def compare_gradients(
 def test_binary_cross_entropy_with_logits_backward(
     dtype, shape, reduction, weights, target_grad
 ):
+    if flag_gems.vendor_name == "enflame" and reduction == 1 and 0 in shape:
+        pytest.skip(
+            "aten defect: F.binary_cross_entropy_with_logits aborts the process "
+            "on an empty input with reduction='mean' (aten::mean over zero "
+            "elements), so the reference leg cannot produce a value"
+        )
     x = (
         torch.randn((*shape, 2), dtype=dtype, device=flag_gems.device)[..., 1]
         .detach()

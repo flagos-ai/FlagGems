@@ -27,7 +27,10 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def arctan_func(x):
-    return _atan(x.to(tl.float32)).to(x.dtype)
+    # Compute in float32; the pointwise framework casts to the promoted
+    # *output* dtype. Casting back to x.dtype here would truncate integer
+    # inputs' results to whole numbers before they reach the fp32 output.
+    return _atan(x.to(tl.float32))
 
 
 def arctan(A):
@@ -37,5 +40,12 @@ def arctan(A):
 
 def arctan_(A):
     logger.debug("GEMS ARCTAN_")
+    # ATen rejects in-place arctan on integer and bool inputs (the float result
+    # cannot be cast back into the output buffer); mirror that instead of
+    # silently truncating.
+    if not A.dtype.is_floating_point:
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type " f"{A.dtype}"
+        )
     arctan_func(A, out0=A)
     return A

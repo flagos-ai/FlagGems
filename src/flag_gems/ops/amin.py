@@ -34,9 +34,9 @@ logger = logging.getLogger(__name__)
 def _logical_offset(linear, shapes: tl.constexpr, strides: tl.constexpr):
     offset = linear * 0
     for axis in tl.static_range(len(shapes) - 1, -1, -1):
-        coordinate = linear % shapes.value[axis]
-        linear = linear // shapes.value[axis]
-        offset += coordinate * strides.value[axis]
+        coordinate = linear % shapes[axis]
+        linear = linear // shapes[axis]
+        offset += coordinate * strides[axis]
     return offset
 
 
@@ -342,7 +342,7 @@ def amin_(inp, dim=None, keepdim=False):
                 block_size,
             )
             amin_kernel_2[(1, 1)](mid, out, mid_size, block_mid)
-        inp.copy_(out.reshape(inp.shape) if keepdim else out)
+        inp.copy_(out.expand(inp.shape) if keepdim else out)
         return inp
     else:
         result = amin(inp, dim=dim, keepdim=True)

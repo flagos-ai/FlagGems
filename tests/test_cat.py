@@ -65,9 +65,6 @@ def gen_cat_shapes_dim(shapes):
 @pytest.mark.cat
 @pytest.mark.parametrize("shape, dim", gen_cat_shapes_dim(CAT_SHAPES))
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES + utils.INT_DTYPES)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
 def test_cat(shape, dim, dtype):
     if dtype in utils.FLOAT_DTYPES:
         inp = [torch.randn(s, dtype=dtype, device=flag_gems.device) for s in shape]
@@ -98,9 +95,6 @@ def test_cat(shape, dim, dtype):
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.float32])
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
 def test_cat_empty_tensor(shape, dim, dtype):
     inp = [torch.randn(s, dtype=dtype, device=flag_gems.device) for s in shape]
     ref_inp = [utils.to_reference(_) for _ in inp]
@@ -113,9 +107,6 @@ def test_cat_empty_tensor(shape, dim, dtype):
 
 @pytest.mark.cat_out
 @pytest.mark.parametrize("dtype", [torch.float32])
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
 def test_cat_out_matches_reference(dtype):
     a = torch.randn(3, 5, dtype=dtype, device=flag_gems.device)
     b = torch.randn(7, 5, dtype=dtype, device=flag_gems.device)
@@ -130,3 +121,244 @@ def test_cat_out_matches_reference(dtype):
     flag_gems.cat_out([a, b], dim, out=out)
 
     utils.gems_assert_close(out, ref_out, dtype)
+
+
+@pytest.mark.cat
+def test_cat_single_input_is_a_copy():
+    """`torch.cat([x])` must return a fresh tensor, not alias the input."""
+    x = torch.randn((3, 4), device=flag_gems.device)
+    ref_x = utils.to_reference(x, False)
+
+    out = flag_gems.cat([x], dim=0)
+
+    assert out.data_ptr() != x.data_ptr()
+    utils.gems_assert_equal(out, ref_x)
+
+
+# Batches with three or more inputs of uneven size: a batched kernel that
+# selects the source tensor with an if/elif chain on program_id(1) can drop
+# the third/fourth input on some compilers (seen on thead/PPU).
+CAT_MULTI_TENSOR_CASES = [
+    (((1, 512), (1, 512), (1, 1024)), -1),
+    (((1, 512), (1, 1024), (1, 512)), -1),
+    (((1, 512), (1, 512), (1, 512), (1, 1024)), -1),
+    (((1, 256),) * 5, -1),
+    (((1, 4, 64), (1, 4, 32), (1, 4, 128)), -1),
+    (((1, 32, 64), (1, 32, 16), (1, 32, 128), (1, 32, 8)), -1),
+    (((3, 5), (1, 5), (7, 5)), 0),
+    (((2, 3, 8), (2, 7, 8), (2, 1, 8)), 1),
+]
+
+
+@pytest.mark.cat
+@pytest.mark.parametrize("shape, dim", CAT_MULTI_TENSOR_CASES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.int32])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+def test_cat_multi_tensor(shape, dim, dtype):
+    if dtype in utils.INT_DTYPES:
+        inp = [
+            torch.randint(low=0, high=0x7FFF, size=s, dtype=dtype, device="cpu").to(
+                flag_gems.device
+            )
+            for s in shape
+        ]
+    else:
+        inp = [torch.randn(s, dtype=dtype, device=flag_gems.device) for s in shape]
+    ref_inp = [utils.to_reference(_) for _ in inp]
+    ref_out = torch.cat(ref_inp, dim)
+
+    res_out = flag_gems.cat(inp, dim)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.fixture
+def _cat_compile_registration(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensor
+
+    def reject_fake_pointer(self):
+        raise AssertionError("cat accessed FakeTensor.data_ptr() during tracing")
+
+    monkeypatch.setattr(FakeTensor, "data_ptr", reject_fake_pointer)
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["cat", "cat_out"])
+        yield
+    finally:
+        torch._dynamo.reset()
+        lib._destroy()
+
+
+@pytest.mark.cat
+@pytest.mark.parametrize("requires_grad", [False, True])
+@pytest.mark.parametrize("direct", [False, True])
+def test_cat_fake_tensor_never_reads_storage(
+    _cat_compile_registration, requires_grad, direct
+):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        a = torch.empty((2, 4), device=flag_gems.device, requires_grad=requires_grad)
+        b = torch.empty((2, 6), device=flag_gems.device, requires_grad=requires_grad)
+        out = flag_gems.cat((a, b), dim=-1) if direct else torch.cat((a, b), dim=-1)
+        assert out.shape == (2, 10)
+        assert out.dtype == a.dtype
+        assert out.device == a.device
+        assert out.requires_grad == requires_grad
+        if requires_grad:
+            ga, gb = torch.autograd.grad(out, (a, b), torch.ones_like(out))
+            assert ga.shape == a.shape
+            assert gb.shape == b.shape
+
+
+@pytest.mark.cat
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("direct", [False, True])
+def test_cat_export_uses_custom_op(_cat_compile_registration, dtype, direct):
+    class RotateHalfCat(torch.nn.Module):
+        def forward(self, q):
+            q1 = q[..., : q.shape[-1] // 2]
+            q2 = q[..., q.shape[-1] // 2 :]
+            rot = (
+                flag_gems.cat((-q2, q1), dim=-1)
+                if direct
+                else torch.cat((-q2, q1), dim=-1)
+            )
+            return rot * 2.0
+
+    m = RotateHalfCat().to(device=flag_gems.device, dtype=dtype)
+    q = torch.randn((2, 8, 128), device=flag_gems.device, dtype=dtype)
+
+    q_cpu = q.cpu()
+    q1_cpu = q_cpu[..., : q_cpu.shape[-1] // 2]
+    q2_cpu = q_cpu[..., q_cpu.shape[-1] // 2 :]
+    expected = torch.cat((-q2_cpu, q1_cpu), dim=-1) * 2.0
+
+    ep = torch.export.export(m, (q,))
+    if direct:
+        targets = [n.target for n in ep.graph.nodes if n.op == "call_function"]
+        assert torch.ops.flag_gems._cat_graph_v1.default in targets
+        assert torch.ops.aten.cat.default not in targets
+
+    export_out = ep.module()(q)
+    utils.gems_assert_equal(export_out, expected)
+
+
+@pytest.mark.cat
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("requires_grad", [False, True])
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "eager",
+        "aot_eager",
+        pytest.param(
+            "inductor",
+            marks=pytest.mark.skipif(
+                flag_gems.vendor_name != "nvidia",
+                reason="Inductor integration regression is tested on NVIDIA",
+            ),
+        ),
+    ],
+)
+def test_cat_compile_forward_and_backward(
+    _cat_compile_registration, dtype, requires_grad, dynamic, backend
+):
+    def rotate_half(q):
+        q1 = q[..., : q.shape[-1] // 2]
+        q2 = q[..., q.shape[-1] // 2 :]
+        return torch.cat((-q2, q1), dim=-1) * 2.0
+
+    compiled = torch.compile(
+        rotate_half, backend=backend, fullgraph=True, dynamic=dynamic
+    )
+    q = torch.randn(
+        (2, 8, 128),
+        device=flag_gems.device,
+        dtype=dtype,
+        requires_grad=requires_grad,
+    )
+
+    q_ref = q.detach().cpu().requires_grad_(requires_grad)
+    expected = rotate_half(q_ref)
+
+    actual = compiled(q)
+    utils.gems_assert_equal(actual.detach(), expected.detach())
+    if requires_grad:
+        (grad,) = torch.autograd.grad(actual, q, torch.ones_like(actual))
+        (expected_grad,) = torch.autograd.grad(
+            expected, q_ref, torch.ones_like(expected)
+        )
+        utils.gems_assert_equal(grad, expected_grad)
+
+
+@pytest.mark.cat_out
+@pytest.mark.parametrize("direct", [False, True])
+def test_cat_out_fake_meta_and_functionalize(_cat_compile_registration, direct):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        a = torch.empty((2, 4), device=flag_gems.device, dtype=torch.float32)
+        b = torch.empty((2, 6), device=flag_gems.device, dtype=torch.float32)
+        out = torch.empty((0,), device=flag_gems.device, dtype=torch.float32)
+        res = (
+            flag_gems.cat_out((a, b), -1, out=out)
+            if direct
+            else torch.cat((a, b), -1, out=out)
+        )
+        assert res is out
+        assert out.shape == (2, 10)
+
+    ma = torch.empty((2, 4), device="meta", dtype=torch.float32)
+    mb = torch.empty((2, 6), device="meta", dtype=torch.float32)
+    mout = torch.empty((0,), device="meta", dtype=torch.float32)
+    mres = flag_gems.cat_out((ma, mb), -1, out=mout)
+    assert mres is mout
+    assert mout.is_meta and mout.shape == (2, 10)
+
+    a = torch.randn((2, 4), device=flag_gems.device, dtype=torch.float32)
+    b = torch.randn((2, 6), device=flag_gems.device, dtype=torch.float32)
+    out = torch.empty((2, 10), device=flag_gems.device, dtype=torch.float32)
+    expected = torch.cat((a.cpu(), b.cpu()), dim=-1) * 2.0
+
+    def fn(x, y, buf):
+        res = (
+            flag_gems.cat_out((x, y), -1, out=buf)
+            if direct
+            else torch.cat((x, y), -1, out=buf)
+        )
+        assert res is buf
+        return buf * 2.0
+
+    actual = torch.func.functionalize(fn)(a, b, out)
+    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_equal(out, torch.cat((a.cpu(), b.cpu()), dim=-1))
+
+
+@pytest.mark.cat
+@pytest.mark.parametrize("requires_grad", [False, True])
+def test_cat_meta_tensor(requires_grad):
+    a = torch.empty(
+        (2, 4), device="meta", dtype=torch.float32, requires_grad=requires_grad
+    )
+    b = torch.empty((2, 6), device="meta", dtype=torch.float32)
+
+    out = flag_gems.cat([a, b], dim=-1)
+    assert out.is_meta
+    assert out.shape == (2, 10)
+    assert out.dtype == torch.float32
+    assert out.requires_grad == requires_grad
+    if requires_grad:
+        (ga,) = torch.autograd.grad(out, a, torch.ones_like(out))
+        assert ga.is_meta and ga.shape == a.shape
+
+    single = flag_gems.cat([a], dim=-1)
+    assert single.is_meta and single.shape == (2, 4)
+
+    empty = flag_gems.cat(
+        [torch.empty((0,), device="meta", dtype=torch.float32)], dim=0
+    )
+    assert empty.is_meta and empty.shape == (0,)

@@ -348,7 +348,7 @@ def histogram_bin_ct(self, bins=100, *, range=None, weight=None, density=False):
         hist: histogram counts (shape: [bins])
         bin_edges: bin edges (shape: [bins+1])
     """
-    logger.debug("GEMS_ENFLAME HISTOGRAM.BIN_CT")
+    logger.debug("GEMS_ENFLAME_GCU400 HISTOGRAM.BIN_CT")
 
     if self.dtype not in (torch.float32, torch.float64):
         raise NotImplementedError(
@@ -422,7 +422,9 @@ def histogram_bin_ct(self, bins=100, *, range=None, weight=None, density=False):
         hist = _histogram_launch_reduce(
             partials, edges_hi, bins, nbins_padded, grid, density, self.device
         )
-        return hist.to(self.dtype), edges_out
+        # edges_out is the cached device tensor; hand back a private copy so a
+        # caller mutating the returned edges cannot corrupt later calls.
+        return hist.to(self.dtype), edges_out.clone()
     else:
         with torch_device_fn.device(self.device):
             histogram_bins_tensor_kernel[(grid,)](
@@ -442,7 +444,8 @@ def histogram_bin_ct(self, bins=100, *, range=None, weight=None, density=False):
         hist = _histogram_launch_reduce(
             partials, edges_buf, bins, nbins_padded, grid, density, self.device
         )
-        return hist, edges_buf
+        # Same aliasing rule as the fp64 branch: never return the cached edges.
+        return hist, edges_buf.clone()
 
 
 def histogram_bins_tensor(self, bins, *, weight=None, density=False):
@@ -459,7 +462,7 @@ def histogram_bins_tensor(self, bins, *, weight=None, density=False):
         hist: histogram counts (shape: [bins.numel()-1])
         bin_edges: bin edges (a copy of bins)
     """
-    logger.debug("GEMS_ENFLAME HISTOGRAM.BINS_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 HISTOGRAM.BINS_TENSOR")
 
     if self.dtype not in (torch.float32, torch.float64):
         raise NotImplementedError(

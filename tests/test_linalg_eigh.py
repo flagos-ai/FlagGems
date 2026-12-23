@@ -117,7 +117,7 @@ def make_symmetric_matrix(shape, dtype, device, symmetric_only=True):
     When ``symmetric_only`` is False the matrix is made asymmetric so that the
     UPLO selection (which triangle is used) is actually exercised.
     """
-    A = torch.randn(shape, dtype=dtype, device=device)
+    A = utils.randn(shape, dtype=dtype, device=device)
     if A.is_complex():
         A = (A + A.mH) / 2
     else:
@@ -125,7 +125,7 @@ def make_symmetric_matrix(shape, dtype, device, symmetric_only=True):
     if not symmetric_only and A.shape[-1] >= 2:
         # Perturb the upper triangle only; UPLO="L" must ignore it, "U" must
         # use it. The reference is built with the matching UPLO below.
-        A = A + torch.triu(0.1 * torch.randn_like(A), diagonal=1)
+        A = A + torch.triu(0.1 * utils.randn_like(A), diagonal=1)
     return A
 
 
@@ -278,6 +278,7 @@ def test_linalg_eigh_jacobi(shape, dtype):
 @pytest.mark.parametrize(
     "dtype", [torch.complex64, pytest.param(torch.complex128, marks=_SKIP_FP64)]
 )
+@utils._SKIP_COMPLEX
 def test_linalg_eigh_complex(shape, dtype):
     """Complex inputs: real embedding then the real Jacobi path."""
     inp = make_symmetric_matrix(shape, dtype, flag_gems.device)
@@ -402,6 +403,7 @@ def test_linalg_eigh_2x2_low_precision(shape, dtype):
 @pytest.mark.parametrize(
     "dtype", [torch.complex64, pytest.param(torch.complex128, marks=_SKIP_FP64)]
 )
+@utils._SKIP_COMPLEX
 def test_linalg_eigh_trivial_complex(shape, dtype):
     """Complex n < 2 (0x0 / 1x1): diagonal/identity on device."""
     inp = make_symmetric_matrix(shape, dtype, flag_gems.device)
@@ -425,6 +427,7 @@ def test_linalg_eigh_trivial_complex(shape, dtype):
 @pytest.mark.parametrize(
     "dtype", [torch.complex64, pytest.param(torch.complex128, marks=_SKIP_FP64)]
 )
+@utils._SKIP_COMPLEX
 def test_linalg_eigh_batch_complex(shape, dtype):
     """Batched complex n > 2: real embedding then the real Jacobi path."""
     inp = make_symmetric_matrix(shape, dtype, flag_gems.device)
@@ -469,6 +472,7 @@ def test_linalg_eigh_uplo_upper(shape, dtype):
 @pytest.mark.parametrize(
     "dtype", [torch.complex64, pytest.param(torch.complex128, marks=_SKIP_FP64)]
 )
+@utils._SKIP_COMPLEX
 def test_linalg_eigh_uplo_upper_complex(shape, dtype):
     """UPLO="U" on the complex path."""
     inp = make_symmetric_matrix(shape, dtype, flag_gems.device, symmetric_only=False)
@@ -520,6 +524,7 @@ def test_linalg_eigh_jacobi_global(shape, dtype):
     ids=[f"complex_global_n{s[0]}" for s in EIG_COMPLEX_GLOBAL_SHAPES],
 )
 @pytest.mark.parametrize("dtype", [torch.complex64])
+@utils._SKIP_COMPLEX
 def test_linalg_eigh_complex_global(shape, dtype):
     """Complex n >= 48: real embedding (2n >= 96) hits the global Jacobi path."""
     inp = make_symmetric_matrix(shape, dtype, flag_gems.device)
@@ -552,7 +557,7 @@ def test_linalg_eigh_ascending_order(dtype):
 @pytest.mark.linalg_eigh
 def test_linalg_eigh_nonsquare_raises():
     """A non-square input must raise ValueError on the Gems path."""
-    A = torch.randn(3, 5, dtype=torch.float32, device=flag_gems.device)
+    A = utils.randn(3, 5, dtype=torch.float32, device=flag_gems.device)
     with pytest.raises(ValueError):
         flag_gems.linalg_eigh(A)
 
@@ -684,6 +689,7 @@ def test_underlying_linalg_eigh_no_vectors_global(shape, dtype):
     ids=[f"ueigh_no_v_complex_global_n{s[0]}" for s in EIG_COMPLEX_GLOBAL_SHAPES],
 )
 @pytest.mark.parametrize("dtype", [torch.complex64])
+@utils._SKIP_COMPLEX
 def test_underlying_linalg_eigh_no_vectors_complex_global(shape, dtype):
     """compute_v=False on the complex global path (complex64, 2n > 128).
 
@@ -787,18 +793,18 @@ def reconstruction_loss(w, v, target, coef):
 def _loss_data(shape, dtype, device, seed):
     """Reconstruction target and eigenvalue coefficients on ``device``."""
     torch.manual_seed(seed)
-    target = torch.randn(shape, dtype=dtype, device=device)
+    target = utils.randn(shape, dtype=dtype, device=device)
     target = (target + target.transpose(-2, -1)) / 2
-    coef = torch.randn(shape[-1], dtype=dtype, device=device)
+    coef = utils.randn(shape[-1], dtype=dtype, device=device)
     return target, coef
 
 
 def _make_eigh_input(shape, dtype, seed=0, asymmetric=False):
     torch.manual_seed(seed)
-    a = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    a = utils.randn(shape, dtype=dtype, device=flag_gems.device)
     a = (a + a.transpose(-2, -1)) / 2
     if asymmetric:
-        a = a + torch.triu(0.1 * torch.randn_like(a), diagonal=1)
+        a = a + torch.triu(0.1 * utils.randn_like(a), diagonal=1)
     return a
 
 
@@ -872,11 +878,19 @@ def test_linalg_eigh_backward_matches_closed_form_exactly(shape, dtype):
     from the forward's accuracy, so this is a tight check: it must agree to
     rounding, not merely to the forward-limited tolerance above.
     """
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        # This backend has no fp64 datapath: an fp64 forward/backward runs in
+        # fp32 and is widened back, so the 1e-10 absolute tolerance below
+        # (which assumes true double rounding) is unreachable. The fp32 case
+        # still pins the arithmetic, and the fp64 autograd path is covered by
+        # the end-to-end gradient checks.
+        pytest.skip("this device emulates fp64 with fp32 arithmetic")
+
     inp = _make_eigh_input(shape, dtype).requires_grad_()
     w, v = flag_gems.linalg_eigh(inp)
     torch.manual_seed(8)
-    grad_w = torch.randn_like(w)
-    grad_v = torch.randn_like(v)
+    grad_w = utils.randn_like(w)
+    grad_v = utils.randn_like(v)
     (grad,) = torch.autograd.grad((w, v), (inp,), (grad_w, grad_v))
     with ieee_float32_matmul():
         expected = eigh_backward_closed_form(grad_w, grad_v, w.detach(), v.detach())
@@ -891,12 +905,19 @@ def test_linalg_eigh_backward_matches_closed_form_exactly(shape, dtype):
 def test_linalg_eigh_backward_tiled_path_matches_fused(dtype):
     """The large-n padded path agrees with the fused single-program path."""
 
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        # This test drives the shared backward launch directly, and an fp64
+        # Triton kernel cannot be compiled on these devices at all (no fp64
+        # datapath). The forward/backward gradient path itself is covered for
+        # fp64 through the operator's autograd by the other cases here.
+        pytest.skip("this device has no fp64 datapath for a direct kernel call")
+
     eigh_module = sys.modules["flag_gems.ops.linalg_eigh"]
     inp = _make_eigh_input((40, 40), dtype).requires_grad_()
     w, v = flag_gems.linalg_eigh(inp)
     torch.manual_seed(9)
-    grad_w = torch.randn_like(w)
-    grad_v = torch.randn_like(v)
+    grad_w = utils.randn_like(w)
+    grad_v = utils.randn_like(v)
     (grad,) = torch.autograd.grad((w, v), (inp,), (grad_w, grad_v))
     with ieee_float32_matmul():
         expected = eigh_backward_closed_form(grad_w, grad_v, w.detach(), v.detach())
@@ -930,8 +951,8 @@ def test_linalg_eigh_backward_closed_form(dtype):
     inp = inp.clone().requires_grad_()
     w, v = flag_gems.linalg_eigh(inp)
     torch.manual_seed(2)
-    grad_w = torch.randn_like(w)
-    grad_v = torch.randn_like(v)
+    grad_w = utils.randn_like(w)
+    grad_v = utils.randn_like(v)
     (grad,) = torch.autograd.grad((w, v), (inp,), (grad_w, grad_v))
 
     with ieee_float32_matmul():
@@ -1030,7 +1051,7 @@ def test_linalg_eigh_backward_uplo(dtype, uplo):
         # Seed locally so both sides get identical coefficients regardless of
         # any RNG the other side's forward consumed.
         generator = torch.Generator(device="cpu").manual_seed(5)
-        coef = torch.randn(n, dtype=dtype, generator=generator).to(device)
+        coef = utils.randn(n, dtype=dtype, generator=generator).to(device)
         return target, coef
 
     ref_target, ref_coef = loss_parts(ref_inp.device)
@@ -1093,15 +1114,20 @@ def test_linalg_eigh_backward_requires_grad_mode(dtype):
 
 
 @pytest.mark.linalg_eigh_backward
+@utils._SKIP_COMPLEX
 def test_linalg_eigh_backward_complex_not_implemented():
     """The complex eigenvector gradient is phase-ambiguous; both sides refuse."""
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        # Native device-side autograd on complex linalg.eigh aborts the process here.
+        pytest.skip("enflame device-side complex eigh backward aborts the process")
+
     inp = _make_eigh_input((4, 4), torch.complex64)
     ref_inp = utils.to_reference(inp).requires_grad_()
     inp = inp.clone().requires_grad_()
     ref_w, ref_v = torch.linalg.eigh(ref_inp)
     torch.manual_seed(6)
-    grad_w = torch.randn_like(ref_w)
-    grad_v = torch.randn_like(ref_v)
+    grad_w = utils.randn_like(ref_w)
+    grad_v = utils.randn_like(ref_v)
     with pytest.raises(RuntimeError, match="ill-defined"):
         torch.autograd.grad((ref_w, ref_v), (ref_inp,), (grad_w, grad_v))
     # Gems reports the same ambiguity when the differentiable input is seen,
@@ -1167,11 +1193,17 @@ def test_linalg_eigh_backward_non_contiguous_grad(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_linalg_eigh_backward_expanded_grad(dtype):
     """An expanded upstream eigenvalue gradient contributes once per element."""
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        # fp64 runs as fp32 on this backend, so the 1e-12 absolute tolerance
+        # (true double rounding) is unreachable; the fp32 case still covers
+        # the expanded-gradient handling.
+        pytest.skip("this device emulates fp64 with fp32 arithmetic")
+
     n = 6
     inp = _make_eigh_input((n, n), dtype)
     inp = inp.clone().requires_grad_()
     w, v = flag_gems.linalg_eigh(inp)
-    base = torch.randn(1, dtype=dtype, device=inp.device)
+    base = utils.randn(1, dtype=dtype, device=inp.device)
     grad_w = base.expand(w.shape)
     grad_v = torch.zeros_like(v)
     (grad,) = torch.autograd.grad((w, v), (inp,), (grad_w, grad_v))

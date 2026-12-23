@@ -155,15 +155,40 @@ def test_native_layer_norm(shape, normalized_shape, dtype, affine, caplog):
     assert len(result) == len(ref_result) == 3
     stats_dtype = (
         torch.float32
-        if flag_gems.vendor_name in ("hygon", "nvidia", "thead")
+        if flag_gems.vendor_name in ("hygon", "metax", "mthreads", "nvidia", "thead")
         else dtype
     )
     for index, (actual, expected, expected_dtype) in enumerate(
         zip(result, ref_result, (dtype, stats_dtype, stats_dtype))
     ):
-        if flag_gems.vendor_name in ("nvidia", "thead") and index > 0:
+        if flag_gems.vendor_name in ("metax", "nvidia", "thead") and index > 0:
             assert actual.dtype == torch.float32
         utils.gems_assert_close(actual, expected, expected_dtype)
+
+
+@pytest.mark.native_layer_norm
+@pytest.mark.parametrize(
+    "shape,dtype",
+    [
+        ((2, 4096), torch.float32),
+        ((2, 65537), torch.float32),
+        ((2, 524289), torch.float32),
+        ((4096, 1024), torch.bfloat16),
+    ],
+)
+def test_native_layer_norm_mthreads_outlier_mean(shape, dtype):
+    if flag_gems.vendor_name != "mthreads":
+        pytest.skip("MThreads forward paths only")
+
+    inp = torch.full(shape, 3, dtype=dtype, device=flag_gems.device)
+    inp[:, 0] = 1e8
+    normalized_shape = shape[1:]
+
+    _, ref_mean, _ = torch.ops.aten.native_layer_norm.default(
+        utils.to_reference(inp, True), normalized_shape, None, None, 1e-5
+    )
+    _, mean, _ = flag_gems.native_layer_norm(inp, normalized_shape)
+    utils.gems_assert_close(mean, ref_mean, torch.float32)
 
 
 @pytest.mark.layer_norm_backward
@@ -269,12 +294,26 @@ def test_native_layer_norm_statistics(shape, dtype):
     reduce_dim = math.prod(normalized_shape)
     stats_dtype = (
         torch.float32
-        if flag_gems.vendor_name in ("hygon", "nvidia", "thead")
+        if flag_gems.vendor_name in ("hygon", "metax", "mthreads", "nvidia", "thead")
         else dtype
     )
     utils.gems_assert_close(res_out, ref_out, dtype)
     utils.gems_assert_close(res_mean, ref_mean, stats_dtype, reduce_dim=reduce_dim)
     utils.gems_assert_close(res_rstd, ref_rstd, stats_dtype, reduce_dim=reduce_dim)
+
+
+@pytest.mark.layer_norm
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_layer_norm_statistics_dtype_matches_aten(dtype):
+    if flag_gems.vendor_name not in ("metax", "nvidia"):
+        pytest.skip("backend follows its own statistics dtype contract")
+    inp = torch.randn((64, 32), dtype=dtype, device=flag_gems.device)
+    _, mean, rstd = flag_gems.layer_norm(inp, (32,), None, None, 1e-5)
+    _, ref_mean, ref_rstd = torch.ops.aten.native_layer_norm(
+        inp, (32,), None, None, 1e-5
+    )
+    assert mean.dtype == ref_mean.dtype == torch.float32
+    assert rstd.dtype == ref_rstd.dtype == torch.float32
 
 
 @pytest.mark.layer_norm_backward
@@ -515,9 +554,14 @@ def test_layer_norm_backward_from_forward(shape, normalized_shape, dtype, wb_non
     M = res_inp.numel() // N
     utils.gems_assert_close(res_out, ref_out, dtype)
 
-    if flag_gems.vendor_name == "enflame":
-        # CPU low-precision backward under-accumulates the weight/bias reduction;
-        # recompute an fp64 reference from the kernel's own forward statistics.
+    if flag_gems.vendor_name in ("enflame", "nvidia") or (
+        flag_gems.vendor_name == "mthreads"
+        and cfg.TO_CPU
+        and not wb_none
+        and dtype in (torch.float16, torch.bfloat16)
+    ):
+        # The low-precision CPU affine reductions can be inaccurate over many
+        # rows. Reuse the saved forward statistics and upcast the backward reference.
         ref_in_grad, ref_weight_grad, ref_bias_grad = (
             torch.ops.aten.native_layer_norm_backward(
                 utils.to_reference(res_grad, True),
@@ -613,11 +657,11 @@ def test_layernorm_contract(dtype, shape, norm, affine):
         tensor, norm, weight, bias, 1e-6
     )
     assert mean.shape == rstd.shape == (tensor.numel() // math.prod(norm),)
-    assert mean.dtype == rstd.dtype == tensor.dtype
+    assert mean.dtype == rstd.dtype == expected_mean.dtype
     for stats, expected_stats in ((mean, expected_mean), (rstd, expected_rstd)):
         torch.testing.assert_close(
             stats,
-            expected_stats.reshape(-1).to(tensor.dtype),
+            expected_stats.reshape(-1).to(stats.dtype),
             atol=tolerance,
             rtol=tolerance,
         )
@@ -763,7 +807,10 @@ def test_layernorm_large_normalized_extents(shape, normalized_shape, dtype):
     torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
     for stats, expected_stats in ((mean, expected_mean), (rstd, expected_rstd)):
         torch.testing.assert_close(
-            stats, expected_stats.reshape(-1).to(dtype), atol=tolerance, rtol=tolerance
+            stats,
+            expected_stats.reshape(-1).to(stats.dtype),
+            atol=tolerance,
+            rtol=tolerance,
         )
 
 

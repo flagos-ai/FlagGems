@@ -785,7 +785,7 @@ def _logcumsumexp_wrapper(inp, dim=1, dtype=None, out=None):
 
 
 def _logcumsumexp(inp, dim=1, *, dtype=None):
-    logger.debug("GEMS _LOGCUMSUMEXP")
+    logger.debug("GEMS_KUNLUNXIN _LOGCUMSUMEXP")
     return _logcumsumexp_wrapper(inp, dim, dtype)
 
 

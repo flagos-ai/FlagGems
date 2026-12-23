@@ -36,17 +36,19 @@ if arch_version == 300:
         outplace_fused_experts,
     )
     from .gcu300.gelu_and_mul import gelu_and_mul
-    from .gcu300.moe_align_block_size import (  # noqa: F401
+    from .gcu300.moe_align_block_size import (
         moe_align_block_size,
         moe_align_block_size_triton,
     )
     from .gcu300.moe_sum import moe_sum  # noqa: F401
     from .gcu300.mrope import mrope  # noqa: F401
+    from .gcu300.per_token_group_quant_fp8 import per_token_group_quant_fp8
     from .gcu300.rotary_embedding import apply_rotary_pos_emb  # noqa: F401
     from .gcu300.silu_and_mul import silu_and_mul
     from .gcu300.skip_layernorm import skip_layer_norm
 
     __all__ = [
+        "per_token_group_quant_fp8",
         "apply_rotary_pos_emb",
         "silu_and_mul",
         "gelu_and_mul",
@@ -63,7 +65,6 @@ if arch_version == 300:
         "dispatch_fused_moe_kernel",
         "fused_experts_impl",
         "inplace_fused_experts",
-        "invoke_fused_moe_triton_kernel",
         "outplace_fused_experts",
         "chunk_gated_delta_rule_fwd",
         "fused_recurrent_gated_delta_rule_fwd",
@@ -71,10 +72,10 @@ if arch_version == 300:
 elif arch_version == 400 or arch_version == 410:
     from .gcu400.bin_topk import bucket_sort_topk
     from .gcu400.bincount import bincount
-    from .gcu400.chunk_gated_delta_rule import chunk_gated_delta_rule
+    from .gcu400.chunk_gated_delta_rule import chunk_gated_delta_rule  # noqa: F401
     from .gcu400.cp_gather_indexer_k_quant_cache import cp_gather_indexer_k_quant_cache
     from .gcu400.cross_entropy_loss import cross_entropy_loss
-    from .gcu400.cutlass_scaled_mm import (
+    from .gcu400.cutlass_scaled_mm import (  # noqa: F401
         cutlass_scaled_mm,
         cutlass_scaled_mm_fp8,
         cutlass_scaled_mm_sm75,
@@ -91,9 +92,14 @@ elif arch_version == 400 or arch_version == 410:
     from .gcu400.FLA import fused_recurrent_gated_delta_rule_fwd
     from .gcu400.flash_mla import flash_mla
     from .gcu400.flash_mla_sparse_fwd import flash_mla_sparse_fwd
-    from .gcu400.fp8_fp4_mega_moe import fp8_fp4_mega_moe, fp8_fp4_mega_moe_torch_ref
+    from .gcu400.fp8_fp4_mega_moe import (  # noqa: F401
+        fp8_fp4_mega_moe,
+        fp8_fp4_mega_moe_torch_ref,
+    )
     from .gcu400.fp8_fp4_mqa_logits import fp8_fp4_mqa_logits
     from .gcu400.fp8_fp4_paged_mqa_logits import fp8_fp4_paged_mqa_logits
+    from .gcu400.fp8_mqa_logits import fp8_mqa_logits
+    from .gcu400.fp8_paged_mqa_logits import cdiv, fp8_paged_mqa_logits  # noqa: F401
     from .gcu400.fused_add_rms_norm import fused_add_rms_norm
     from .gcu400.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (
         fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert,
@@ -109,7 +115,21 @@ elif arch_version == 400 or arch_version == 410:
     )
     from .gcu400.geglu import dgeglu, geglu
     from .gcu400.gelu_and_mul import gelu_and_mul
-    from .gcu400.grouped_topk import (
+    from .gcu400.get_paged_mqa_logits_metadata import get_paged_mqa_logits_metadata
+    from .gcu400.get_scheduler_metadata import (  # noqa: F401
+        get_num_splits,
+        get_optimal_block_mn,
+        get_pack_gqa,
+        get_pagedkv_tma,
+        get_scheduler_metadata,
+        round_up_headdim,
+        round_up_headdimv,
+        should_pack_gqa,
+        tile_size_fwd_sm8x,
+        tile_size_fwd_sm90,
+        use_one_mma_wg,
+    )
+    from .gcu400.grouped_topk import (  # noqa: F401
         group_idx_and_topk_triton,
         grouped_topk,
         topk_with_k2_triton,
@@ -117,7 +137,7 @@ elif arch_version == 400 or arch_version == 410:
     from .gcu400.indexer_k_quant_and_cache import indexer_k_quant_and_cache
     from .gcu400.indexer_k_tiled import triton_lighting_indexer_k_tiled_interface
     from .gcu400.matmuladd import matmuladd
-    from .gcu400.moe_align_block_size import (  # noqa: F401
+    from .gcu400.moe_align_block_size import (
         moe_align_block_size,
         moe_align_block_size_triton,
     )
@@ -125,6 +145,7 @@ elif arch_version == 400 or arch_version == 410:
     from .gcu400.moe_sum import moe_sum  # noqa: F401
     from .gcu400.mrope import mrope  # noqa: F401
     from .gcu400.outer import outer
+    from .gcu400.per_token_group_quant_fp8 import per_token_group_quant_fp8
     from .gcu400.post_layer_norm_residual import post_layer_norm_residual
     from .gcu400.reshape_and_cache import reshape_and_cache
     from .gcu400.rotary_embedding import apply_rotary_pos_emb  # noqa: F401
@@ -135,23 +156,29 @@ elif arch_version == 400 or arch_version == 410:
     )
     from .gcu400.skip_layernorm import skip_layer_norm
     from .gcu400.sparse_attention import sparse_attn_triton
-    from .gcu400.sparse_mla import triton_sparse_mla_fwd_interface
+    from .gcu400.sparse_mla import triton_sparse_mla_fwd_interface  # noqa: F401
     from .gcu400.stage_deepseek_v4_mega_moe_inputs import (
         stage_deepseek_v4_mega_moe_inputs,
     )
     from .gcu400.swiglu import dswiglu, swiglu
-    from .gcu400.top_k_per_row_prefill import (
+    from .gcu400.top_k_per_row_prefill import (  # noqa: F401
         non_tle_top_k_per_row_prefill,
         tle_top_k_per_row_prefill,
         top_k_per_row_prefill,
     )
     from .gcu400.topk_softmax import topk_softmax
+    from .gcu400.w8a8_block_fp8_matmul import w8a8_block_fp8_matmul
 
     __all__ = [
+        "fp8_mqa_logits",
+        "fp8_paged_mqa_logits",
+        "get_paged_mqa_logits_metadata",
+        "get_scheduler_metadata",
+        "per_token_group_quant_fp8",
+        "w8a8_block_fp8_matmul",
         "dispatch_fused_moe_kernel",
         "fused_experts_impl",
         "inplace_fused_experts",
-        "invoke_fused_moe_triton_kernel",
         "outplace_fused_experts",
         "moe_align_block_size",
         "moe_align_block_size_triton",
@@ -177,20 +204,8 @@ elif arch_version == 400 or arch_version == 410:
         "topk_softmax",
         "bucket_sort_topk",
         "flash_mla_sparse_fwd",
-        "get_sm_version_num",
-        "get_block_wise_smm_configs",
-        "grouped_launch",
-        "dispatch_scaled_mm",
-        "cutlass_scaled_mm_sm90",
-        "cutlass_scaled_mm_sm120",
-        "cutlass_scaled_mm_sm100",
-        "cutlass_scaled_mm_sm89",
-        "cutlass_scaled_mm_sm80",
-        "cutlass_scaled_mm_sm75",
         "cutlass_scaled_mm",
-        "cutlass_scaled_mm_fp8",
         "fp8_fp4_mega_moe",
-        "fp8_fp4_mega_moe_torch_ref",
         "fp8_fp4_mqa_logits",
         "fp8_fp4_paged_mqa_logits",
         "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert",
@@ -198,8 +213,6 @@ elif arch_version == 400 or arch_version == 410:
         "fused_inv_rope_fp8_quant",
         "geglu",
         "dgeglu",
-        "topk_with_k2_triton",
-        "group_idx_and_topk_triton",
         "grouped_topk",
         "indexer_k_quant_and_cache",
         "triton_lighting_indexer_k_tiled_interface",
@@ -208,10 +221,7 @@ elif arch_version == 400 or arch_version == 410:
         "stage_deepseek_v4_mega_moe_inputs",
         "swiglu",
         "dswiglu",
-        "tle_top_k_per_row_prefill",
-        "non_tle_top_k_per_row_prefill",
         "top_k_per_row_prefill",
-        "chunk_gated_delta_rule",
         "reshape_and_cache",
     ]
 

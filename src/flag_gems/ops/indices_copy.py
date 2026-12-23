@@ -51,8 +51,12 @@ def indices_copy_2d(src_ptr, dst_ptr, nnz, s0, s1, BLOCK: tl.constexpr):
     tl.store(dst_ptr + row * nnz + cols, v, mask=mask)
 
 
-def indices_copy_impl(self, out=None):
-    """Copy ``self._indices()`` into a fresh buffer or the given ``out``."""
+def indices_copy_impl(self, out=None, block=2048):
+    """Copy ``self._indices()`` into a fresh buffer or the given ``out``.
+
+    ``block`` is the flat-copy tile width; backends may pass a tuned value
+    (see the kunlunxin override). The 2-D strided fallback keeps 2048.
+    """
     idx = self._indices()
     sdim, nnz = idx.shape
     if out is None:
@@ -62,7 +66,7 @@ def indices_copy_impl(self, out=None):
             numel = sdim * nnz
             # Flat path: BLOCK=2048 with 8 warps keeps the int64 stream at
             # 128-bit accesses (tuned in the KernelGen acceptance run).
-            BLOCK = 2048
+            BLOCK = block
             grid = (triton.cdiv(numel, BLOCK),)
             indices_copy_flat[grid](idx, out, numel, BLOCK=BLOCK, num_warps=8)
         else:

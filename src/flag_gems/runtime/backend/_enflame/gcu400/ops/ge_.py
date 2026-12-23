@@ -56,6 +56,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.comparison import check_comparison_write
+
 logger = logging.getLogger(__name__)
 
 # Persistent-kernel grid cap: at most two programs per SIP stay resident and
@@ -103,6 +105,9 @@ _TL_DTYPE = {
 # Launch plans are keyed by metadata only (dtype/shape/stride/numel); the
 # cached values describe how to launch, never what to compute on.
 _PLANS = {}
+
+# Cached 0-dim zero per (device, dtype); the zero comparison grad is a stride-0 expand of it, not a full memset.
+_ZERO_SCALARS = {}
 
 
 @triton.jit(do_not_specialize=["other_scalar"])
@@ -344,6 +349,8 @@ def _plan(self, other):
         else:
             key = (dtype, self.shape, other.shape, other_dtype, 1, numel)
 
+    # A shape alone does not determine the kernel or the offsets in the ND plan.
+    key += (self.device, self.stride(), None if scalar else other.stride())
     plan = _PLANS.get(key)
     if plan is not None:
         return plan
@@ -630,27 +637,48 @@ def _launch(self, other):
             )
 
 
+def _zero_meta(device, dtype, shape):
+    key = (device, dtype)
+    z = _ZERO_SCALARS.get(key)
+    if z is None:
+        z = torch.zeros((), dtype=dtype, device=device)
+        _ZERO_SCALARS[key] = z
+    return z.expand(shape)
+
+
 class _GeInplace(torch.autograd.Function):
     """Autograd bookkeeping for the in-place comparison.
 
     The comparison itself is non-differentiable, so the gradient with respect
-    to the receiver is zero, matching the native ``ge_`` backward.
+    to both the receiver and a Tensor operand is zero, matching the native
+    ``ge_`` backward.  The operand has to be kept on the node: returning None
+    for a Tensor input that requires grad makes ``torch.autograd.grad`` report
+    that the tensor "does not appear to have been used in the graph".
     """
 
     @staticmethod
     def forward(ctx, x, y):
-        _launch(x, y)
+        if x.numel():
+            _launch(x, y)
         ctx.mark_dirty(x)
+        ctx.set_materialize_grads(False)
+        ctx.x_meta = (x.device, x.dtype, x.shape) if ctx.needs_input_grad[0] else None
+        if isinstance(y, torch.Tensor) and ctx.needs_input_grad[1]:
+            ctx.y_meta = (y.device, y.dtype, y.shape)
+        else:
+            ctx.y_meta = None
         return x
 
     @staticmethod
     def backward(ctx, grad_output):
-        del ctx
-        return torch.zeros_like(grad_output), None
+        return (
+            _zero_meta(*ctx.x_meta) if ctx.x_meta is not None else None,
+            _zero_meta(*ctx.y_meta) if ctx.y_meta is not None else None,
+        )
 
 
 def ge_tensor_(self, other):
-    logger.debug("GEMS_ENFLAME GE__TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 GE__TENSOR")
     if not isinstance(self, torch.Tensor):
         raise TypeError("ge_tensor_() received a non-Tensor receiver")
     if self.dtype not in _SUPPORTED:
@@ -658,19 +686,22 @@ def ge_tensor_(self, other):
     if not isinstance(other, torch.Tensor):
         raise TypeError("ge_tensor_() received a non-Tensor operand")
 
-    if self.numel() == 0:
-        return self
-
+    check_comparison_write(self, other)
+    # Zero-element receivers must still go through the autograd path: the
+    # native op rejects a leaf receiver and bumps the version counter even when
+    # nothing is written, and the tests assert both behaviours.
     if self.requires_grad or other.requires_grad:
         if torch.is_grad_enabled() and self.dtype.is_floating_point:
             return _GeInplace.apply(self, other)
 
-    _launch(self, other)
+    if self.numel():
+        _launch(self, other)
+    torch.autograd.graph.increment_version(self)
     return self
 
 
 def ge_scalar_(self, other):
-    logger.debug("GEMS_ENFLAME GE__SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 GE__SCALAR")
     if not isinstance(self, torch.Tensor):
         raise TypeError("ge_scalar_() received a non-Tensor receiver")
     if self.dtype not in _SUPPORTED:
@@ -678,12 +709,14 @@ def ge_scalar_(self, other):
     if isinstance(other, torch.Tensor) or not isinstance(other, (bool, int, float)):
         raise TypeError("ge_scalar_() received a non-scalar operand")
 
-    if self.numel() == 0:
-        return self
-
+    check_comparison_write(self, other)
+    # Same reasoning as ge_tensor_: the empty case still needs the leaf check
+    # and the version bump performed by the native in-place op.
     if self.requires_grad:
         if torch.is_grad_enabled() and self.dtype.is_floating_point:
             return _GeInplace.apply(self, other)
 
-    _launch(self, other)
+    if self.numel():
+        _launch(self, other)
+    torch.autograd.graph.increment_version(self)
     return self

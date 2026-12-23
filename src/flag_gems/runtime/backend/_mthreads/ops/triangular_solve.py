@@ -237,6 +237,9 @@ def _resident_solve(A, B, *, upper, unitriangular, out=None, coefficient, origin
         rhs = workspace.reshape(count, n, k)
         # Keep the pure Triton path: MUSA's TLE allocator rejects the
         # nv_mma_shared_layout used by the alternate generic kernel.
+        # Match the update tile to the diagonal panel for upper unit solves.
+        # The 128-row MUSA specialization can fault on a single RHS.
+        update_rows = 32 if upper and unitriangular else 128
         for index in range(count):
             _kslice_trsm_kernel_notle[(triton.cdiv(k, 16),)](
                 coefficients[index],
@@ -247,7 +250,7 @@ def _resident_solve(A, B, *, upper, unitriangular, out=None, coefficient, origin
                 k,
                 32,
                 16,
-                128,
+                update_rows,
                 False,
                 False,
                 upper,

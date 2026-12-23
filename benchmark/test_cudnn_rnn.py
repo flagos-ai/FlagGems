@@ -49,6 +49,12 @@ def cudnn_rnn_input_fn(config, dtype, device):
         batch_first,
     ) = config
 
+    if flag_gems.vendor_name == "thead" and mode in (RNN_RELU, RNN_TANH):
+        # T-Head ACDNN rejects the relu/tanh RNN modes ("unsupported rnn
+        # mode: 0/1", ACDNN_STATUS_NOT_SUPPORTED): no module setup and no
+        # aten::_cudnn_rnn baseline exists for these shapes.
+        return
+
     dev_idx = torch_device_fn.current_device()
     set_philox_state(1234567890, 0, dev_idx)
 
@@ -174,18 +180,27 @@ class CudnnRnnBenchmark(base.GenericBenchmark):
         return None
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "aten::_cudnn_rnn has no kernel behind torch_gcu's PrivateUse1 "
+        "fallback, so there is no native baseline on this backend"
+    ),
 )
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 @pytest.mark.cudnn_rnn
 def test_cudnn_rnn_benchmark():
+    dtypes = consts.FLOAT_DTYPES
+    if flag_gems.vendor_name == "thead":
+        # ACDNN's RNN path has no bfloat16 implementation (the accuracy
+        # reference uses native nn modules for bf16 for the same reason);
+        # passing bf16 to aten::_cudnn_rnn aborts inside ACDNN.
+        dtypes = [dtype for dtype in dtypes if dtype != torch.bfloat16]
     bench = CudnnRnnBenchmark(
         input_fn=cudnn_rnn_input_fn,
         op_name="cudnn_rnn",
         torch_op=torch.ops.aten._cudnn_rnn,
         gems_op=flag_gems.cudnn_rnn,
-        dtypes=consts.FLOAT_DTYPES,
+        dtypes=dtypes,
     )
     bench.run()

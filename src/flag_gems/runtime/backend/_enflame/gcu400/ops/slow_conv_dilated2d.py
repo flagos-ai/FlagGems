@@ -128,6 +128,7 @@ def _scd2d_fwd_kernel(
     D_W: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     IEEE: tl.constexpr,
+    FP32_DOT: tl.constexpr,
     AB_TILES: tl.constexpr,
     BLOCK_CO: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -175,6 +176,9 @@ def _scd2d_fwd_kernel(
                 mask=k_ok[:, None] & mask_co[None, :],
                 other=0.0,
             )
+            if FP32_DOT:
+                a = a.to(tl.float32)
+                b = b.to(tl.float32)
             if IEEE:
                 acc = tl.dot(a, b, acc, input_precision="ieee")
             else:
@@ -218,6 +222,9 @@ def _scd2d_fwd_kernel(
                 mask=(kk < K_TOT)[None, :] & mask_co[:, None],
                 other=0.0,
             )
+            if FP32_DOT:
+                a = a.to(tl.float32)
+                b = b.to(tl.float32)
             if IEEE:
                 acc = tl.dot(b, a, acc, input_precision="ieee")
             else:
@@ -266,6 +273,7 @@ def _scd2d_fwd_pd0_kernel(
     C_OUT,
     HAS_BIAS: tl.constexpr,
     IEEE: tl.constexpr,
+    FP32_DOT: tl.constexpr,
     BLOCK_CO: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -297,6 +305,9 @@ def _scd2d_fwd_pd0_kernel(
             mask=k_ok[None, :] & mask_co[:, None],
             other=0.0,
         )
+        if FP32_DOT:
+            a = a.to(tl.float32)
+            b = b.to(tl.float32)
         if IEEE:
             acc = tl.dot(b, a, acc, input_precision="ieee")
         else:
@@ -789,6 +800,137 @@ _ROW_MAX_BLOCK_W = 256
 _ROW_MAX_UNROLL_K = 96
 
 
+def _fp32_dot_tile(dtype, fp32_dot, block_m, block_k):
+    """Shrink a dot tile that this target cannot assemble for fp32 inputs.
+
+    An ``ieee`` ``tl.dot`` whose operands are already fp32 (i.e. the
+    ``FP32_DOT`` widening is a no-op-``.to``) is lowered through a
+    ``tops_cvt_v0_si8_to_v1_si8`` helper as soon as the tile reaches
+    ``BLOCK_M * BLOCK_K >= 4096`` (128x32 and 256x16 both fail, 64x64 and
+    128x16 both pass).  The device linker then rejects the call with
+    ``relocation R_DTU_ADDR16_LO_ICALL cannot be used against symbol ...;
+    recompile with -fPIC`` and the kernel never loads, so the fp32 projection
+    case of ``slow_conv_dilated2d`` could not run at all.  fp16/bf16 inputs
+    reach the same ``tl.dot`` through a real ``.to(tl.float32)`` cast, take a
+    different lowering path, and compile fine, so only fp32 is narrowed.
+    """
+    if not (fp32_dot and dtype == torch.float32):
+        return block_m, block_k
+    if block_m * block_k < 4096:
+        return block_m, block_k
+    if block_m > _MIN_TILE:
+        block_m //= 2
+    if block_m * block_k >= 4096:
+        block_k = max(_MIN_TILE, block_k // 2)
+    return block_m, block_k
+
+
+def _launch_dot16(x, weight, bias, out, dims, fp32_dot):
+    """Host side of the implicit-GEMM dot path (1x1 projection and general dilated tile).
+
+    With ``fp32_dot`` the operands are widened to fp32 before the dot, so a bf16
+    input keeps fp32 product accuracy; fp16 accumulates on the tensor-core dot.
+    """
+    k_h, k_w, s_h, s_w, p_h, p_w, d_h, d_w, h_out, w_out, _unbatched = dims
+    n, c_in, h, w = x.shape
+    c_out = weight.shape[0]
+    hw_out = h_out * w_out
+    k_tot = c_in * k_h * k_w
+
+    x_sn, x_sc, x_sh, x_sw = x.stride()
+    w_sn, w_sc, w_skh, w_skw = weight.stride()
+    o_sn, o_sc, o_sh, o_sw = out.stride()
+    has_bias = bias is not None
+    b_sn = bias.stride(0) if has_bias else 0
+    b_arg = bias if has_bias else x
+
+    if k_h == 1 and k_w == 1 and s_h == 1 and s_w == 1 and p_h == 0 and p_w == 0:
+        block_co = _pow2(c_out, _MIN_TILE, 128)
+        block_m = 128
+        block_k = min(32, max(_MIN_TILE, triton.next_power_of_2(c_in)))
+        block_m, block_k = _fp32_dot_tile(x.dtype, fp32_dot, block_m, block_k)
+        grid = (triton.cdiv(hw_out, block_m), n, triton.cdiv(c_out, block_co))
+        _scd2d_fwd_pd0_kernel[grid](
+            x,
+            weight,
+            b_arg,
+            out,
+            c_in,
+            hw_out,
+            w_out,
+            x_sn,
+            x_sc,
+            x_sh,
+            x_sw,
+            w_sn,
+            w_sc,
+            o_sn,
+            o_sc,
+            o_sh,
+            o_sw,
+            b_sn,
+            c_out,
+            HAS_BIAS=has_bias,
+            IEEE=fp32_dot,
+            FP32_DOT=fp32_dot,
+            BLOCK_CO=block_co,
+            BLOCK_M=block_m,
+            BLOCK_K=block_k,
+            num_warps=4,
+            num_stages=3,
+        )
+        return out
+
+    block_co, block_m, block_k, warps, ab_tiles = _tap_tile(
+        False, c_out, hw_out * n, k_tot
+    )
+    block_m, block_k = _fp32_dot_tile(x.dtype, fp32_dot, block_m, block_k)
+    grid = (triton.cdiv(hw_out, block_m), n, triton.cdiv(c_out, block_co))
+    _scd2d_fwd_kernel[grid](
+        x,
+        weight,
+        b_arg,
+        out,
+        h,
+        w,
+        hw_out,
+        w_out,
+        k_tot,
+        x_sn,
+        x_sc,
+        x_sh,
+        x_sw,
+        w_sn,
+        w_sc,
+        w_skh,
+        w_skw,
+        o_sn,
+        o_sc,
+        o_sh,
+        o_sw,
+        b_sn,
+        c_out,
+        K_H=k_h,
+        K_W=k_w,
+        S_H=s_h,
+        S_W=s_w,
+        P_H=p_h,
+        P_W=p_w,
+        D_H=d_h,
+        D_W=d_w,
+        HAS_BIAS=has_bias,
+        IEEE=fp32_dot,
+        FP32_DOT=fp32_dot,
+        AB_TILES=ab_tiles,
+        BLOCK_CO=block_co,
+        BLOCK_M=block_m,
+        BLOCK_K=block_k,
+        num_warps=warps,
+        num_stages=3,
+    )
+    return out
+
+
 def _launch_row(x, weight, bias, out, dims):
     """Host side of the fp32 row-tile persistent path (tile partition + fixed CTA count)."""
     k_h, k_w, s_h, s_w, p_h, p_w, d_h, d_w, h_out, w_out, _unbatched = dims
@@ -876,11 +1018,20 @@ def _launch(x, weight, bias, out, dims):
     hw_out = h_out * w_out
     k_tot = c_in * k_h * k_w
 
-    # fp32 takes the persistent row-tile path (see _scd2d_fwd_row_kernel and the applicability-boundary constants).
-    if x.dtype == torch.float32 and (
-        w_out >= _ROW_MIN_W_OUT or k_tot <= _ROW_MAX_K_TOT
-    ):
-        return _launch_row(x, weight, bias, out, dims)
+    # On this target fp32 is faster on the dot path for the 1x1 projection and
+    # small-plane-long-K shapes, and on the persistent row-tile path otherwise.
+    if x.dtype in (torch.float16, torch.bfloat16, torch.float32):
+        is_proj = (
+            k_h == 1 and k_w == 1 and s_h == 1 and s_w == 1 and p_h == 0 and p_w == 0
+        )
+        use_row = (
+            x.dtype == torch.float32
+            and not is_proj
+            and (w_out >= _ROW_MIN_W_OUT or k_tot <= _ROW_MAX_K_TOT)
+        )
+        if use_row:
+            return _launch_row(x, weight, bias, out, dims)
+        return _launch_dot16(x, weight, bias, out, dims, True)
 
     x_sn, x_sc, x_sh, x_sw = x.stride()
     w_sn, w_sc, w_skh, w_skw = weight.stride()
@@ -1025,7 +1176,7 @@ def slow_conv_dilated2d(
     out=None,
 ):
     """Compute ``slow_conv_dilated2d``; see ``_run`` for the argument defaults."""
-    logger.debug("GEMS_ENFLAME SLOW_CONV_DILATED2D")
+    logger.debug("GEMS_ENFLAME_GCU400 SLOW_CONV_DILATED2D")
     return _run(self, weight, kernel_size, bias, stride, padding, dilation, out)
 
 
@@ -1047,7 +1198,7 @@ def slow_conv_dilated2d_out(
     an extra full-size device copy.  Registering the overload lets the kernel
     write the destination directly.
     """
-    logger.debug("GEMS_ENFLAME SLOW_CONV_DILATED2D_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SLOW_CONV_DILATED2D_OUT")
     return _run(self, weight, kernel_size, bias, stride, padding, dilation, out)
 
 

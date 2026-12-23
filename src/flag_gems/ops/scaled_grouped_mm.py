@@ -412,7 +412,7 @@ def _native_e4m3_dot(dtype, device):
             return torch_device_fn.get_device_capability(device) == (3, 1)
         if runtime.device.vendor_name == "hygon":
             arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
-            return arch == "gfx936"
+            return arch in {"gfx936", "gfx938"}
     if torch.version.hip and dtype == getattr(torch, "float8_e4m3fnuz", None):
         arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
         return arch in ("gfx940", "gfx941", "gfx942")

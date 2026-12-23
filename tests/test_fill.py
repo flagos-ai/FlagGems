@@ -20,6 +20,7 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+@pytest.mark.fill
 @pytest.mark.fill_tensor
 @pytest.mark.parametrize("value", [0, 1, 9])
 @pytest.mark.parametrize("shape", utils.SPECIAL_SHAPES)
@@ -297,6 +298,7 @@ def test_fill_scalar_sliced_view(shape, slc, dtype, value):
 
 
 # fill_.Tensor
+@pytest.mark.fill_
 @pytest.mark.fill_tensor_
 @pytest.mark.parametrize("value", [0, 1, 9])
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
@@ -339,3 +341,113 @@ def test_fill_sliced_view_tensor(shape, slc, dtype, value):
     flag_gems.fill_tensor_(x[slc], value_tensor)
 
     utils.gems_assert_equal(x, ref_x)
+
+
+FILL_STRIDED_VIEW_CASES = [
+    # Slices whose stride is not 1 in the last dimension: the flat store kernel
+    # would write past the view, so these guard the stride-aware fallback.
+    ((4, 8), (slice(None), slice(None, None, 2))),
+    ((8, 4), (slice(None, None, 2), slice(None))),
+    ((2, 3, 8), (slice(None), slice(None), slice(1, None, 3))),
+]
+
+
+@pytest.mark.fill_scalar_
+@pytest.mark.parametrize("shape, slc", FILL_STRIDED_VIEW_CASES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issues #3861: some ops hang in op tests",
+)
+def test_fill_scalar_strided_view(shape, slc, dtype):
+    """In-place fill must only touch the elements of a strided view (Issue #9914)."""
+    x = torch.ones(shape, device=flag_gems.device, dtype=dtype)
+    ref_x = utils.to_reference(x, False)
+    x_view = x[slc]
+    assert not x_view.is_contiguous()
+
+    ref_x[slc] = 3
+    flag_gems.fill_scalar_(x_view, 3)
+
+    utils.gems_assert_equal(x, ref_x)
+
+
+@pytest.mark.fill_tensor_
+@pytest.mark.parametrize("shape, slc", FILL_STRIDED_VIEW_CASES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issues #3861: some ops hang in op tests",
+)
+def test_fill_tensor_strided_view(shape, slc, dtype):
+    """Tensor-valued in-place fill must stay inside a strided view (Issue #9914)."""
+    x = torch.ones(shape, device=flag_gems.device, dtype=dtype)
+    ref_x = utils.to_reference(x, False)
+    x_view = x[slc]
+    assert not x_view.is_contiguous()
+
+    value_tensor = torch.tensor(3, device=flag_gems.device, dtype=dtype)
+    ref_value_tensor = utils.to_reference(value_tensor, False)
+    ref_x[slc] = ref_value_tensor
+    flag_gems.fill_tensor_(x_view, value_tensor)
+
+    utils.gems_assert_equal(x, ref_x)
+
+
+@pytest.mark.fill_tensor
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+@pytest.mark.fill_scalar
+def test_evas_fill_int64_words():
+    x = torch.empty(513, dtype=torch.int64, device=flag_gems.device)
+    value = -(2**42) + 19
+    ref = torch.full((513,), value, dtype=torch.int64)
+    utils.gems_assert_equal(flag_gems.fill_scalar(x, value), ref)
+    x[0].copy_(torch.tensor(value, dtype=torch.int64))
+    flag_gems.fill_tensor_(x, x[0])
+    utils.gems_assert_equal(x, ref)
+
+
+@pytest.mark.fill_tensor
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+@pytest.mark.index_select
+def test_evas_fill_and_select_graph_replay():
+    if not hasattr(torch.lpu, "LPUGraph"):
+        pytest.skip("LPUGraph unavailable")
+    x = torch.empty((4, 32), device=flag_gems.device, dtype=torch.int64)
+    value = torch.tensor(1, dtype=torch.int64, device=x.device)
+    indices = torch.tensor([0, 3], device=x.device)
+    rows = torch.arange(128).reshape(4, 32)
+    table = rows.to(x.device)
+
+    def run():
+        return flag_gems.fill_tensor(x, value), flag_gems.index_select(
+            table, 0, indices
+        )
+
+    stream = torch.lpu.Stream()
+    torch.lpu.synchronize()
+    with torch.lpu.stream(stream):
+        run()
+    torch.lpu.synchronize()
+    graph = torch.lpu.LPUGraph()
+    with torch.lpu.graph(graph, stream=stream):
+        filled, selected = run()
+    value.copy_(torch.tensor(2**38 + 7))
+    indices.copy_(torch.tensor([2, 1]))
+    graph.replay()
+    torch.lpu.synchronize()
+    utils.gems_assert_equal(filled, torch.full(x.shape, 2**38 + 7, dtype=torch.int64))
+    utils.gems_assert_equal(selected, rows[[2, 1]])
+
+
+@pytest.mark.fill_scalar
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+def test_evas_fill_word_offset_limit():
+    if hasattr(torch.lpu, "mem_get_info") and torch.lpu.mem_get_info()[0] < 10 * 2**30:
+        pytest.skip("requires space for an 8 GiB int64 tensor and workspace")
+    n = (1 << 30) + 1
+    x = torch.empty(n, device=flag_gems.device, dtype=torch.int64)
+    value = -(2**42) + 19
+    flag_gems.fill_scalar_(x, value)
+    for start in (0, (1 << 29) - 1, n - 2):
+        utils.gems_assert_equal(x[start : start + 2], torch.full((2,), value))

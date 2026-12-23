@@ -57,6 +57,7 @@ import triton.language as tl
 from flag_gems.ops.ge import ge_func, ge_func_scalar
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -262,7 +263,7 @@ def _geq_pair_run(A, B, out, inplace=False):
 
 
 def greater_equal(A, B):
-    logger.debug("GEMS_ENFLAME GREATER_EQUAL")
+    logger.debug("GEMS_ENFLAME_GCU400 GREATER_EQUAL")
     if (
         A.dtype == B.dtype
         and A.dtype in _FLOAT_DTYPES
@@ -277,7 +278,7 @@ def greater_equal(A, B):
 
 
 def greater_equal_scalar(A, B):
-    logger.debug("GEMS_ENFLAME GREATER_EQUAL_SCALAR ")  # b2
+    logger.debug("GEMS_ENFLAME_GCU400 GREATER_EQUAL_SCALAR ")  # b2
     if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
         n = A.numel()
         if n > 0:
@@ -298,14 +299,14 @@ def greater_equal_scalar(A, B):
 
 
 def greater_equal_(A, B):
-    logger.debug("GEMS_ENFLAME GREATER_EQUAL_")
+    logger.debug("GEMS_ENFLAME_GCU400 GREATER_EQUAL_")
     if not isinstance(B, torch.Tensor):
         # aten dispatches ``Tensor.greater_equal_(scalar)`` onto the Tensor
         # overload, so B can arrive as a Python number. Compare through the
         # scalar pointwise kernel and write the result back into A; the kernel
         # stores the bool result into A.dtype, which matches aten for byte and
         # floating tensors alike.
-        return ge_func_scalar(A, B, out0=A)
+        return ge_func_scalar(A, wrap_scalar_to_dtype(B, A.dtype), out0=A)
     if A.device != B.device:
         B = B.to(A.device)
     if (
@@ -338,19 +339,24 @@ def greater_equal_scalar_(A, B):
     The result is written back into ``A`` with ``A``'s own dtype (1/0), which is
     what ``ge_func_scalar(..., out0=A)`` produces.  Contiguous float and integer
     inputs use the flat scalar kernel; everything else (broadcast, non
-    contiguous, bool, values outside the native dtype range) keeps the generic
-    pointwise path.
+    contiguous, bool, non-integral scalar) keeps the generic pointwise path.
+    Scalar operands follow ATen wrapped-number semantics.
     """
-    logger.debug("GEMS_ENFLAME GREATER_EQUAL_SCALAR_")
+    logger.debug("GEMS_ENFLAME_GCU400 GREATER_EQUAL_SCALAR_")
+    # The generic Triton store path cannot cast the bool result back to a float8
+    # element type, so keep the native not-implemented contract for fp8 inputs.
+    if A.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        raise NotImplementedError("greater_equal_ is not implemented for fp8 inputs")
     if isinstance(B, (int, float)) and not isinstance(B, bool) and A.is_contiguous():
         dtype = A.dtype
         supported = dtype in _FLOAT_DTYPES or dtype in _INT_DTYPES
-        value = float(B)
+        wrapped = wrap_scalar_to_dtype(B, dtype)
+        value = float(wrapped)
         if supported and dtype in _INT_DTYPES:
             info = torch.iinfo(dtype)
-            # A scalar that does not fit the native dtype would be saturated by
-            # the kernel cast, so keep the wider generic comparison there.
             supported = info.min <= value <= info.max and value == int(value)
+            if supported:
+                value = int(wrapped)
         if supported:
             n = A.numel()
             if n > 0:
@@ -366,4 +372,4 @@ def greater_equal_scalar_(A, B):
                             num_warps,
                         )
                         return A
-    return ge_func_scalar(A, B, out0=A)
+    return ge_func_scalar(A, wrap_scalar_to_dtype(B, A.dtype), out0=A)

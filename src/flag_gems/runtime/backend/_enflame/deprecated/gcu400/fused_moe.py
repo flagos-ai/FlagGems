@@ -706,7 +706,7 @@ def _fp8_quantize(
         block_k = block_shape[1]
         assert A.size(-1) % block_k == 0
         if A.ndim == 2 and A.stride(-1) == 1:
-            from flag_gems.ops.per_token_group_quant_fp8 import (
+            from flag_gems.deprecated.per_token_group_quant_fp8 import (
                 per_token_group_quant_fp8,
             )
 
@@ -1909,7 +1909,7 @@ def invoke_fused_moe_triton_kernel(
     out_top_k: int = 1,
 ) -> None:
     """Launch the fused_moe_kernel Triton kernel."""
-    logger.debug("GEMS_ENFLAME INVOKE_FUSED_MOE_TRITON_KERNEL")
+    logger.debug("GEMS_ENFLAME_GCU400 INVOKE_FUSED_MOE_TRITON_KERNEL")
     assert topk_weights is not None or not mul_routed_weight
     assert topk_weights is None or topk_weights.stride(1) == 1
     assert sorted_token_ids is None or sorted_token_ids.stride(0) == 1
@@ -2221,7 +2221,7 @@ def invoke_plain_routed_gemm(
     top_k: int,
     config: dict[str, Any],
 ) -> None:
-    logger.debug("GEMS_ENFLAME INVOKE_PLAIN_ROUTED_GEMM")
+    logger.debug("GEMS_ENFLAME_GCU400 INVOKE_PLAIN_ROUTED_GEMM")
     M = A.size(0)
     N = B.size(1)
     K = B.size(2)
@@ -2297,7 +2297,7 @@ def dispatch_fused_moe_kernel(
     out_top_k: int = 1,
 ) -> None:
     """Dispatch to the appropriate fused MoE kernel based on quantization flags."""
-    logger.debug("GEMS_ENFLAME DISPATCH_FUSED_MOE_KERNEL")
+    logger.debug("GEMS_ENFLAME_GCU400 DISPATCH_FUSED_MOE_KERNEL")
     assert topk_weights is not None or not mul_routed_weight
     assert topk_weights is None or topk_weights.stride(1) == 1
     assert sorted_token_ids is None or sorted_token_ids.stride(0) == 1
@@ -2420,7 +2420,7 @@ def fused_experts_impl(
     w1_bias: Optional[torch.Tensor] = None,
     w2_bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME FUSED_MOE")
+    logger.debug("GEMS_ENFLAME_GCU400 FUSED_MOE")
     assert (
         activation == "silu"
     ), f"Only 'silu' activation is supported, got {activation}"
@@ -2804,7 +2804,7 @@ def inplace_fused_experts(
     Same semantics as ``fused_experts_impl(..., inplace=True)``.
     Returns None (the result is stored in ``hidden_states``).
     """
-    logger.debug("GEMS_ENFLAME INPLACE_FUSED_EXPERTS")
+    logger.debug("GEMS_ENFLAME_GCU400 INPLACE_FUSED_EXPERTS")
     fused_experts_impl(
         hidden_states,
         w1,
@@ -2907,7 +2907,7 @@ def outplace_fused_experts(
 
     Same semantics as ``fused_experts_impl(..., inplace=False)``.
     """
-    logger.debug("GEMS_ENFLAME OUTPLACE_FUSED_EXPERTS")
+    logger.debug("GEMS_ENFLAME_GCU400 OUTPLACE_FUSED_EXPERTS")
     kernel_kwargs = dict(
         activation=activation,
         apply_router_weight_on_input=apply_router_weight_on_input,

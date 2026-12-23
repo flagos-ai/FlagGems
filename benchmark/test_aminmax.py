@@ -20,21 +20,29 @@ import flag_gems
 from . import base, consts, utils
 
 
-def aminmax_input_fn(shape, cur_dtype, device):
-    inp = utils.generate_tensor_input(shape, cur_dtype, device)
-    # Test dim=None (whole tensor reduction)
-    yield inp,
-    # Test dim=-1 (last dimension)
-    yield inp, {"dim": -1}
-    # Test dim=0 (first dimension)
-    if len(shape) > 1:
-        yield inp, {"dim": 0}
-
-
 class AminmaxBenchmark(base.UnaryReductionBenchmark):
-    def get_input_iter(self, dtype):
-        for shape in self.shapes:
-            yield from aminmax_input_fn(shape, dtype, self.device)
+    def get_case_iter(self, dtype):
+        workloads = (
+            (shape, dim)
+            for shape in self.shapes
+            for dim in ((None, -1, 0) if len(shape) > 1 else (None, -1))
+        )
+        for ordinal, (shape, dim) in enumerate(workloads):
+            params = {} if dim is None else {"dim": dim}
+            yield self._case_from_plan(
+                dtype,
+                ordinal,
+                base.BenchmarkCasePlan(
+                    shape={"input": shape},
+                    params=params,
+                    builder_args=(shape, params),
+                ),
+            )
+
+    def build_inputs(self, case):
+        shape, params = case.builder_args[0].builder_args
+        inp = utils.generate_tensor_input(shape, case.dtype, self.device)
+        return inp, params
 
 
 @pytest.mark.aminmax
@@ -102,5 +110,28 @@ def test__aminmax_out():
         op_name="_aminmax_out",
         torch_op=torch.ops.aten._aminmax.out,
         dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()
+
+
+def aminmax_backward_reference(inp, dim=None, keepdim=False):
+    return torch.amin(inp, dim=dim, keepdim=keepdim) + torch.amax(
+        inp, dim=dim, keepdim=keepdim
+    )
+
+
+def aminmax_backward_candidate(inp, dim=None, keepdim=False):
+    min_output, max_output = flag_gems.aminmax(inp, dim=dim, keepdim=keepdim)
+    return min_output + max_output
+
+
+@pytest.mark.aminmax_backward
+def test_aminmax_backward():
+    bench = base.UnaryReductionBenchmark(
+        op_name="aminmax_backward",
+        torch_op=aminmax_backward_reference,
+        gems_op=aminmax_backward_candidate,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
     )
     bench.run()

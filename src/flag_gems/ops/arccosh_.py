@@ -34,6 +34,7 @@ BLOCK, which is the common case for the measured workloads.
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
@@ -42,11 +43,27 @@ from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 
-_BLOCK = 65536
-_BLOCK_WIDE = 131072
-_NUM_WARPS = 1
+# Cold-compile time grows superlinearly with the flat block width: on
+# A100/triton 3.5 a 4K tile compiles in ~3.5 s, 16K in ~51 s, and 64K+ does
+# not finish inside the CI budget (the #9890 job hit the 3600 s timeout at
+# 128K).  Keep the tile small so the first call is cheap; the persistent grid
+# still bounds the launch count.
+_BLOCK = 4096
+_BLOCK_WIDE = 4096
+_NUM_WARPS = 8
 _MAX_GRID = 512
 _MAX_RANK = 8
+
+# ATen scalar-type names used in its cast-failure error messages (the names
+# come from c10::ScalarType, so they differ from the torch dtype repr).
+_ATEN_TYPE_NAMES = {
+    torch.bool: "Bool",
+    torch.uint8: "Byte",
+    torch.int8: "Char",
+    torch.int16: "Short",
+    torch.int32: "Int",
+    torch.int64: "Long",
+}
 
 
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
@@ -322,6 +339,15 @@ def _launch_strided(t, spec):
 
 def arccosh_(A):
     logger.debug("GEMS ARCCOSH_")
+    # ATen rejects in-place arccosh on integer and bool inputs (the float
+    # result cannot be cast back into the output buffer); mirror that instead
+    # of silently truncating. The message uses ATen's scalar-type names
+    # ("Long", "Bool", ...), not the torch dtype repr.
+    if not A.dtype.is_floating_point:
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type "
+            f"{_ATEN_TYPE_NAMES.get(A.dtype, A.dtype)}"
+        )
     n = A.numel()
     if n == 0:
         return A

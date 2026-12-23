@@ -297,7 +297,7 @@ def max_kernel_2d_pk(
     out_index = out_index + rows
 
     ar = tl.arange(0, BLOCK_N)
-    acc = tl.full([BLOCK_M, 1], value=-(1 << 62), dtype=tl.int64)
+    acc2d = tl.full([BLOCK_M, BLOCK_N], value=-(1 << 62), dtype=tl.int64)
     for off in range(0, N, BLOCK_N):
         cols = off + ar
         a = tl.load(inp + cols[None, :])
@@ -317,8 +317,8 @@ def max_kernel_2d_pk(
             u = a.to(tl.int32).to(tl.uint32)
             key64 = (u ^ 0x80000000).to(tl.int64)
         pk = (key64 << 30) | (N - 1 - cols).to(tl.int64)[None, :]
-        blk = tl.max(pk, axis=1)[:, None]
-        acc = tl.maximum(acc, blk)
+        acc2d = tl.maximum(acc2d, pk)
+    acc = tl.max(acc2d, axis=1)[:, None]
 
     # Extract value and index. The value key occupies the top 34 bits, the
     # negated column the low 30 bits.
@@ -360,10 +360,9 @@ def _max_flat(inp1d, out, device):
     dtype = inp1d.dtype
     kind = 2 if dtype == torch.int64 else (0 if dtype.is_floating_point else 1)
     floor = _dtype_floor(dtype)
-    is_fp32 = dtype == torch.float32
 
     rows = triton.cdiv(numel, block)
-    bm = next((m for m in (128, 64, 32, 256, 16, 8, 4, 2) if rows % m == 0), 2)
+    bm = next((m for m in (64, 32, 128, 16, 8, 4, 2) if rows % m == 0), 2)
     Mr = triton.cdiv(rows, bm) * bm
     if rows == 1 and Mr == 2:
         # only one real row: use a 2-row padded tile so BLOCK_M >= 2
@@ -385,7 +384,7 @@ def _max_flat(inp1d, out, device):
     _pad_inplace(inp1d, pad.reshape(-1)[:numel])
     mid = torch.empty((Mr,), dtype=dtype, device=device)
     mid_idx = torch.empty((Mr,), dtype=torch.int64, device=device)
-    bn = 1024 if not is_fp32 else 256
+    bn = 256
     max_kernel_2d_pk[(Mr // bm, 1)](
         pad, mid, mid_idx, Mr, block, kind, bm, bn, buffer_size_limit=2048
     )
@@ -402,16 +401,15 @@ def _reduce_mid(mid, out, device):
     dtype = mid.dtype
     kind = 2 if dtype == torch.int64 else (0 if dtype.is_floating_point else 1)
     floor = _dtype_floor(dtype)
-    is_fp32 = dtype == torch.float32
     while mid.numel() > block:
         rows = triton.cdiv(mid.numel(), block)
-        bm = next((m for m in (128, 64, 32, 256, 16, 8, 4, 2) if rows % m == 0), 2)
+        bm = next((m for m in (64, 32, 128, 16, 8, 4, 2) if rows % m == 0), 2)
         Mr = triton.cdiv(rows, bm) * bm
         pad = torch.full((Mr, block), floor, dtype=dtype, device=device)
         _pad_inplace(mid, pad.reshape(-1)[: mid.numel()])
         nxt = torch.empty((Mr,), dtype=dtype, device=device)
         nxt_idx = torch.empty((Mr,), dtype=torch.int64, device=device)
-        bn = 1024 if not is_fp32 else 256
+        bn = 256
         max_kernel_2d_pk[(Mr // bm, 1)](
             pad, nxt, nxt_idx, Mr, block, kind, bm, bn, buffer_size_limit=1024
         )

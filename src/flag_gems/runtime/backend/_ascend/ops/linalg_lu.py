@@ -322,9 +322,39 @@ def _linalg_lu_impl(input, *, pivot=True):
 # ---------------------------------------------------------------------------
 
 
+class _LinalgLuBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input, pivot):
+        P, L, U = _linalg_lu_impl(input, pivot=pivot)
+        ctx.save_for_backward(P, L, U)
+        ctx.pivot = pivot
+        ctx.mark_non_differentiable(P)
+        return P, L, U
+
+    @staticmethod
+    def backward(ctx, grad_P, grad_L, grad_U):
+        P, L, U = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None, None
+        if grad_L is None:
+            grad_L = torch.zeros_like(L)
+        if grad_U is None:
+            grad_U = torch.zeros_like(U)
+        from flag_gems.ops.linalg_lu_backward import linalg_lu_backward
+
+        grad_input = linalg_lu_backward(grad_L, grad_U, P, L, U, pivot=ctx.pivot)
+        return grad_input, None
+
+
 def linalg_lu(input, *, pivot=True):
     logger.debug("GEMS_ASCEND LINALG_LU")
     _linalg_lu_check(input, pivot)
+    if (
+        torch.is_grad_enabled()
+        and isinstance(input, torch.Tensor)
+        and input.requires_grad
+    ):
+        return LinalgLUResult(*_LinalgLuBackward.apply(input, pivot))
     return _linalg_lu_impl(input, pivot=pivot)
 
 

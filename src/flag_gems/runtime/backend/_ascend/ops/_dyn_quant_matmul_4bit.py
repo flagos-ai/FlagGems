@@ -118,16 +118,26 @@ def _w4a8_matmul(
                     0,
                 ).to(tl.int32)
                 centered = tl.where(valid_k[None, :], q + offset[:, None], 0)
+                # Load contiguous packed bytes per output channel. A transposed
+                # load emits an implicit-transpose marker that BiShengIR 2.0
+                # cannot read from FlagTree's MLIR bytecode.
+                pair = chunk * (BK // 2) + tl.arange(0, BK // 2)
+                valid_pair = pair < GROUP // 2
                 packed = tl.load(
-                    Packed + ns[None, :] * (K // 2) + (k[:, None] // 2),
-                    (ns[None, :] < N) & valid_k[:, None],
+                    Packed
+                    + ns[:, None] * (K // 2)
+                    + group * (GROUP // 2)
+                    + pair[None, :],
+                    (ns[:, None] < N) & valid_pair[None, :],
                     0,
                 ).to(tl.int32)
-                w = ((packed >> ((k[:, None] % 2) * 4)) & 15) - 8
-                w = tl.where(valid_k[:, None], w, 0)
+                low = packed & 15
+                high = (packed >> 4) & 15
+                w = tl.interleave(low, high) - 8
+                w = tl.where(valid_k[None, :], w, 0)
                 # These integers are exactly representable in BF16. Each short dot
                 # is exact in FP32; accumulate chunks in INT32, including long K.
-                partial = tl.dot(centered.to(tl.bfloat16), w.to(tl.bfloat16))
+                partial = tl.dot(centered.to(tl.bfloat16), w.to(tl.bfloat16).T)
                 acc += partial.to(tl.int32)
             ws = tl.load(Packed + weight_count + ns * groups + group, ns < N, 0)
             total += acc.to(tl.float32) * ws[None, :]
@@ -233,11 +243,13 @@ def _dyn_quant_matmul_4bit(inp, packed_weights, block_size, in_features, out_fea
 # Ascend uses an explicit graph operator for fullgraph capture. Its device
 # implementation continues to launch the same two Triton kernels above,
 # without tracing into the vendor JIT or depending on its version.
+# "privateuseone" resolves to PrivateUse1 both under native torch_npu (device
+# name "npu") and Torch-FL (device name "flagos").
 _matmul_graph = torch.library.custom_op(
     "flag_gems::_dyn_quant_matmul_4bit_ascend",
     _dyn_quant_matmul_4bit,
     mutates_args=(),
-    device_types="npu",
+    device_types="privateuseone",
     schema="(Tensor inp, Tensor packed_weights, int block_size, int in_features, int out_features) -> Tensor",
 )
 

@@ -183,6 +183,7 @@ def trapz(y, dx=1.0, dim=-1):
     Returns:
         The integral of ``y`` along ``dim``, with the reduced dimension removed.
     """
+    logger.debug("GEMS TRAPZ")
     # Match ATen's ordering: the dimension is validated first, then an *empty*
     # reduction dimension integrates to zero of the input dtype and returns
     # before the bool/complex/dx checks run at all. A degenerate N == 1 still

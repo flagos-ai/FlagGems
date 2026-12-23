@@ -14,13 +14,18 @@
 
 """Hygon ATen entry point for spatial NLL loss."""
 
+import logging
+
 import torch
 
 from .nll_loss_nd import nll_loss_forward
 
+logger = logging.getLogger(__name__)
+
 
 def nll_loss2d(self, target, weight=None, reduction=1, ignore_index=-100):
     """Build the Hygon NLL autograd node and return its loss output."""
+    logger.debug("GEMS_HYGON NLL_LOSS2D")
     assert self.ndim == 4, "nll_loss2d: expected 4D input (N, C, H, W)"
     assert self.dtype in (
         torch.float16,

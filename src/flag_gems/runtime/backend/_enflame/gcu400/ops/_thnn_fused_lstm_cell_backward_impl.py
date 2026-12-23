@@ -282,7 +282,7 @@ def _thnn_fused_lstm_cell_backward_impl(
     has_bias: bool,
 ):
     """Compute the three outputs of fused LSTM cell backward; signature matches the common implementation."""
-    logger.debug("GEMS_ENFLAME _THNN_FUSED_LSTM_CELL_BACKWARD_IMPL")
+    logger.debug("GEMS_ENFLAME_GCU400 _THNN_FUSED_LSTM_CELL_BACKWARD_IMPL")
     if FUSED_TRITON == 0:
         return _public_equivalent(grad_hy, grad_cy, cx, cy, workspace, has_bias)
 

@@ -95,7 +95,7 @@ def _select_block_out(block):
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["total_outputs", "reduction_size", "inner_size"])
 def median_small_dim_kernel(
     inp,
     values,
@@ -160,11 +160,11 @@ def median_small_dim_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["WIDTH"])
 def median_small_flat_kernel(
     inp,
     value,
-    WIDTH: tl.constexpr,
+    WIDTH,
     BLOCK: tl.constexpr,
 ):
     offsets = tl.arange(0, BLOCK)
@@ -201,11 +201,11 @@ def median_small_flat_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["WIDTH"])
 def median_bool_count_kernel(
     inp,
     counts,
-    WIDTH: tl.constexpr,
+    WIDTH,
     BLOCK: tl.constexpr,
 ):
     block_id = tl.program_id(0)
@@ -217,12 +217,12 @@ def median_bool_count_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["WIDTH", "NUM_BLOCKS"])
 def median_bool_from_counts_kernel(
     counts,
     value,
-    WIDTH: tl.constexpr,
-    NUM_BLOCKS: tl.constexpr,
+    WIDTH,
+    NUM_BLOCKS,
     BLOCK: tl.constexpr,
 ):
     offsets = tl.arange(0, BLOCK)
@@ -236,11 +236,11 @@ def median_bool_from_counts_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["WIDTH"])
 def median_bool_reduce_counts_kernel(
     counts_in,
     counts_out,
-    WIDTH: tl.constexpr,
+    WIDTH,
     BLOCK: tl.constexpr,
 ):
     block_id = tl.program_id(0)
@@ -360,12 +360,12 @@ def median_bool_dim_finish_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["WIDTH"])
 def median_lastdim_sort_kernel(
     row_data,
     values,
     indices,
-    WIDTH: tl.constexpr,
+    WIDTH,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -479,13 +479,238 @@ def _f16_order_key(x):
     return bits ^ mask
 
 
+@triton.jit
+def _int_order_key(x, KEY_BYTES: tl.constexpr, IS_UNSIGNED: tl.constexpr):
+    """Monotonic uint64 key for an integer value restricted to its low
+    KEY_BYTES bytes. Signed values flip the field's top bit so the unsigned
+    byte order matches the numeric order; unsigned values pass through.
+    Higher key bytes stay zero."""
+    if IS_UNSIGNED:
+        # Unsigned keys need no flip and no mask.
+        return x.to(tl.int64).to(tl.uint64)
+    top_bit = tl.full((), 1, dtype=tl.int64) << (8 * KEY_BYTES - 1)
+    wide = x.to(tl.int64) ^ top_bit
+    if KEY_BYTES == 8:
+        # The field already spans the full 64 bits; masking would shift by 64.
+        return wide.to(tl.uint64)
+    field_mask = (tl.full((), 1, dtype=tl.uint64) << (8 * KEY_BYTES)) - 1
+    return (wide.to(tl.uint64)) & field_mask
+
+
+@triton.jit
+def _radix_decode_8(key, IS_UNSIGNED: tl.constexpr):
+    """uint8/int8 order key back to the original value. The signed key flips
+    the byte's top bit (see _int_order_key), so undo exactly that flip."""
+    lo8 = key.to(tl.uint8)
+    if IS_UNSIGNED:
+        return lo8.to(tl.int64)
+    else:
+        return (lo8 ^ 0x80).to(tl.int8, bitcast=True).to(tl.int64)
+
+
+@triton.jit
+def _radix_decode_16(key, DTYPE: tl.constexpr):
+    """fp16/bf16/int16 order key back to the original value. Float keys were
+    built with a full-field XOR for negatives (see _f16_order_key), so the
+    inverse flips the complement field for key < 0x8000 and the sign bit for
+    key >= 0x8000."""
+    lo16 = key.to(tl.uint16)
+    if DTYPE == tl.float16:
+        bits = tl.where(lo16 >= 0x8000, lo16 ^ 0x8000, lo16 ^ 0xFFFF)
+        return bits.to(tl.float16, bitcast=True)
+    elif DTYPE == tl.bfloat16:
+        bits = tl.where(lo16 >= 0x8000, lo16 ^ 0x8000, lo16 ^ 0xFFFF)
+        return bits.to(tl.bfloat16, bitcast=True)
+    else:
+        mask = tl.full((), 0x8000, dtype=tl.uint16)
+        return (lo16 ^ mask).to(tl.int16, bitcast=True).to(tl.int64)
+
+
+@triton.jit
+def _radix_decode_32(key, DTYPE: tl.constexpr):
+    """fp32/int32 order key back to the original value (full-field XOR
+    inversion for negative float keys, matching _fp32_order_key)."""
+    lo32 = key.to(tl.uint32)
+    if DTYPE == tl.float32:
+        bits = tl.where(lo32 >= 0x80000000, lo32 ^ 0x80000000, lo32 ^ 0xFFFFFFFF)
+        return bits.to(tl.float32, bitcast=True)
+    else:
+        mask = tl.full((), 0x80000000, dtype=tl.uint32)
+        return (lo32 ^ mask).to(tl.int32, bitcast=True).to(tl.int64)
+
+
+@triton.jit
+def _radix_decode_f64(key):
+    """fp64 order key back to the original value (full-field XOR inversion
+    for negative keys, matching _fp64_order_key)."""
+    sign_bit = tl.full((), 1, dtype=tl.uint64) << 63
+    all_ones = tl.full((), -1, dtype=tl.int64).to(tl.uint64)
+    bits = tl.where(key >= sign_bit, key ^ sign_bit, key ^ all_ones)
+    return bits.to(tl.float64, bitcast=True)
+
+
+# Order key width in bytes per input dtype for the chunked radix select; the
+# key occupies the low bytes of a uint64 and higher bytes stay zero.
+_RADIX_KEY_BYTES = {
+    torch.uint8: 1,
+    torch.int8: 1,
+    torch.int16: 2,
+    torch.float16: 2,
+    torch.bfloat16: 2,
+    torch.int32: 4,
+    torch.float32: 4,
+    torch.int64: 8,
+    torch.float64: 8,
+}
+
+_RADIX_BINS = tl.constexpr(256)
+_RADIX_BLOCK = 4096
+_MAX_GRID_X = 65535
+
+
 @libentry()
 @triton.jit
+def median_radix_hist_kernel(
+    inp,
+    bins,
+    nan_index,
+    prefix_ptr,
+    n_elements,
+    byte_idx: tl.constexpr,
+    IS_FLOAT: tl.constexpr,
+    KEY_BYTES: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """One radix pass: per-element atomic histogram of the ``byte_idx``-th key
+    byte over the elements whose already-resolved higher bytes equal the
+    current prefix. Also records the first NaN's index for float inputs
+    (ATen's median propagates NaN). ``grid.x`` is capped at 65535, so the
+    host launches a grid-stride loop over all element tiles."""
+    pid = tl.program_id(0)
+    num_pids = tl.num_programs(0)
+    num_blocks = tl.cdiv(n_elements, BLOCK)
+    prefix = tl.load(prefix_ptr)
+    lanes = tl.arange(0, BLOCK)
+    for block_id in tl.range(pid, num_blocks, num_pids):
+        cols = block_id * BLOCK + lanes
+        valid = cols < n_elements
+        data = tl.load(inp + cols, mask=valid)
+
+        if byte_idx == 0 and IS_FLOAT:
+            nan_mask = valid & (data != data)
+            first_nan = tl.min(tl.where(nan_mask, cols, n_elements), axis=0)
+            if first_nan < n_elements:
+                tl.atomic_min(nan_index, first_nan.to(tl.int64))
+
+        if IS_FLOAT:
+            if data.dtype == tl.float64:
+                keys = _fp64_order_key(data)
+            elif data.dtype == tl.float32:
+                keys = _fp32_order_key(data).to(tl.uint64)
+            else:
+                keys = _f16_order_key(data).to(tl.uint64)
+        else:
+            if (
+                (data.dtype == tl.uint8)
+                or (data.dtype == tl.uint16)
+                or (data.dtype == tl.uint32)
+            ):
+                keys = _int_order_key(data, KEY_BYTES, IS_UNSIGNED=True)
+            else:
+                keys = _int_order_key(data, KEY_BYTES, IS_UNSIGNED=False)
+        if byte_idx == 0:
+            # First pass: no resolved prefix yet, every element participates.
+            active = valid
+        else:
+            resolved = keys >> (8 * (KEY_BYTES - byte_idx))
+            active = valid & (resolved == prefix)
+        byte = (keys >> (8 * (KEY_BYTES - 1 - byte_idx))) & 0xFF
+        tl.atomic_add(bins + byte, 1, mask=active)
+
+
+@libentry()
+@triton.jit
+def median_radix_locate_kernel(
+    bins,
+    prefix_ptr,
+    rank_ptr,
+    BIN_BLOCK: tl.constexpr,
+):
+    """Prefix-sum the 256 bins; the bin holding the current rank grows the
+    resolved key prefix by that byte and demotes the rank to its offset inside
+    the bin. Fully device-side: no host sync between passes."""
+    offs = tl.arange(0, BIN_BLOCK)
+    counts = tl.load(bins + offs, mask=offs < _RADIX_BINS, other=0)
+    cum = tl.cumsum(counts, axis=0)
+    rank = tl.load(rank_ptr)
+    hits = (cum > rank) & (offs < _RADIX_BINS)
+    chosen = tl.min(tl.where(hits, offs, _RADIX_BINS), axis=0)
+    below = tl.min(tl.where(hits, cum - counts, 1 << 62), axis=0)
+
+    prefix = tl.load(prefix_ptr)
+    tl.store(prefix_ptr, (prefix << 8) | chosen.to(tl.uint64))
+    tl.store(rank_ptr, rank - below)
+
+
+@libentry()
+@triton.jit
+def median_radix_finalize_kernel(
+    values,
+    prefix_ptr,
+    nan_index,
+    n_elements,
+    nan_value_ptr,
+    DTYPE: tl.constexpr,
+    KEY_BYTES: tl.constexpr,
+    IS_UNSIGNED: tl.constexpr,
+):
+    """Emit the scalar result: the first NaN's value when one exists,
+    otherwise the rank-r element decoded from its resolved order key."""
+    target = tl.load(prefix_ptr)
+    nan_idx = tl.load(nan_index)
+    has_nan = nan_idx < n_elements
+    out_ty = values.dtype.element_ty
+    if has_nan:
+        value = tl.load(nan_value_ptr).to(out_ty)
+    elif KEY_BYTES == 8:
+        if DTYPE == tl.float64:
+            value = _radix_decode_f64(target).to(out_ty)
+        else:
+            mask = tl.full((), 1, dtype=tl.uint64) << 63
+            value = (target ^ mask).to(tl.int64, bitcast=True).to(out_ty)
+    elif KEY_BYTES == 4:
+        value = _radix_decode_32(target, DTYPE).to(out_ty)
+    elif KEY_BYTES == 2:
+        value = _radix_decode_16(target, DTYPE).to(out_ty)
+    else:
+        value = _radix_decode_8(target, IS_UNSIGNED).to(out_ty)
+    tl.store(values, value)
+
+
+@libentry()
+@triton.jit
+def median_radix_gather_nan_kernel(
+    inp,
+    nan_index,
+    nan_value,
+    n_elements,
+):
+    idx = tl.load(nan_index)
+    has_nan = idx < n_elements
+    # Clamp before pointer arithmetic: the uninitialized sentinel (1 << 62)
+    # overflows the address computation even though the load is masked.
+    safe_idx = tl.where(has_nan, idx, 0)
+    v = tl.load(inp + safe_idx, mask=has_nan, other=0.0)
+    tl.store(nan_value, v)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["WIDTH"])
 def median_f16_key_select_kernel(
     row_data,
     values,
     indices,
-    WIDTH: tl.constexpr,
+    WIDTH,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -548,12 +773,12 @@ def median_f16_key_select_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["WIDTH"])
 def median_fp32_key_select_kernel(
     row_data,
     values,
     indices,
-    WIDTH: tl.constexpr,
+    WIDTH,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -625,12 +850,12 @@ def median_fp32_key_select_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["WIDTH"])
 def median_fp64_key_select_kernel(
     row_data,
     values,
     indices,
-    WIDTH: tl.constexpr,
+    WIDTH,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -674,7 +899,7 @@ def median_fp64_key_select_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["total_outputs", "reduction_size", "inner_size"])
 def median_f16_strided_key_select_kernel(
     inp,
     values,
@@ -747,7 +972,7 @@ def median_f16_strided_key_select_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["total_outputs", "reduction_size", "inner_size"])
 def median_fp32_strided_key_select_kernel(
     inp,
     values,
@@ -775,14 +1000,6 @@ def median_fp32_strided_key_select_kernel(
     nan_i32 = nan_mask.to(tl.int32)
     has_nan = tl.max(nan_i32, axis=1) != 0
     first_nan = tl.argmax(nan_i32, axis=1)
-    nan_value = tl.load(
-        inp
-        + outer_offsets * reduction_size * inner_size
-        + first_nan * inner_size
-        + inner_offsets,
-        mask=out_mask,
-        other=0.0,
-    )
 
     keys = _fp32_order_key(data)
     finite = valid & ~nan_mask
@@ -804,23 +1021,34 @@ def median_fp32_strided_key_select_kernel(
     selected_key = lo
     key_match = finite & (keys == selected_key[:, None])
     selected_key_first = tl.argmax(key_match.to(tl.int32), axis=1)
+    first_match = tl.where(has_nan, first_nan, selected_key_first)
+    # GCU400 aliases two same-shaped masked loads in this kernel to the first one,
+    # so resolve value and index from a single merged first_match load.
     selected_value = tl.load(
         inp
         + outer_offsets * reduction_size * inner_size
-        + selected_key_first * inner_size
+        + first_match * inner_size
         + inner_offsets,
         mask=out_mask,
         other=0.0,
     )
 
-    selected_value = tl.where(has_nan, nan_value, selected_value)
-    first_match = tl.where(has_nan, first_nan, selected_key_first)
     tl.store(values + out_offsets, selected_value, mask=out_mask)
     tl.store(indices + out_offsets, first_match.to(tl.int64), mask=out_mask)
 
 
+# Probe the named-tensor Python API once at import time. Builds that expose it
+# (torch 2.11 and earlier) execute exactly the original code path; builds that
+# removed it (torch 2.13 drops Tensor.names / rename / rename_ / refine_names
+# and the aten::rename* schemas) fall back to the unnamed-tensor path instead of
+# raising AttributeError from every median call.
+_NAMED_TENSOR_API = all(
+    hasattr(torch.Tensor, attr) for attr in ("names", "rename", "refine_names")
+)
+
+
 def _has_names(inp):
-    return any(name is not None for name in inp.names)
+    return _NAMED_TENSOR_API and any(name is not None for name in inp.names)
 
 
 def _anonymous(inp):
@@ -839,6 +1067,14 @@ def _canonical_dim(ndim, dim):
 
 
 def _name_to_dim(inp, dim):
+    if not _NAMED_TENSOR_API:
+        # Without the named-tensor API a tensor can never carry names, so a
+        # name-based dim cannot be resolved. Fail loudly instead of surfacing an
+        # AttributeError from the attribute probe below.
+        raise RuntimeError(
+            f"median cannot resolve the named dim {dim!r}: this torch build "
+            "does not provide the named-tensor API"
+        )
     if dim not in inp.names:
         raise RuntimeError(f"Name '{dim}' not found in Tensor{inp.names}.")
     return inp.names.index(dim)
@@ -934,7 +1170,7 @@ def _median_small_flat(inp, out_values=None):
         median_small_flat_kernel[(1,)](
             inp.reshape(-1),
             value,
-            WIDTH=inp.numel(),
+            inp.numel(),
             BLOCK=block,
             num_warps=min(8, max(4, block // 32)),
         )
@@ -951,7 +1187,7 @@ def _median_bool_flat(inp, out_values=None):
         median_bool_count_kernel[(num_blocks,)](
             inp.reshape(-1),
             counts,
-            WIDTH=width,
+            width,
             BLOCK=block,
             num_warps=4,
         )
@@ -963,7 +1199,7 @@ def _median_bool_flat(inp, out_values=None):
             median_bool_reduce_counts_kernel[(reduced_blocks,)](
                 counts,
                 reduced,
-                WIDTH=counts.numel(),
+                counts.numel(),
                 BLOCK=_BOOL_COUNT_REDUCE_BLOCK,
                 num_warps=4,
             )
@@ -972,8 +1208,8 @@ def _median_bool_flat(inp, out_values=None):
         median_bool_from_counts_kernel[(1,)](
             counts,
             value,
-            WIDTH=width,
-            NUM_BLOCKS=counts.numel(),
+            width,
+            counts.numel(),
             BLOCK=count_block,
             num_warps=min(8, max(1, count_block // 32)),
         )
@@ -1062,7 +1298,7 @@ def _median_lastdim_sort(row_data, output_shape, out_values=None):
             row_data.reshape(rows, width),
             values.reshape(rows),
             indices.reshape(rows),
-            WIDTH=width,
+            width,
             BLOCK=block,
             num_warps=num_warps,
         )
@@ -1179,15 +1415,20 @@ def _median_f16_key_select(row_data, output_shape, out_values=None):
     indices = torch.empty(output_shape, dtype=torch.int64, device=row_data.device)
     block = triton.next_power_of_2(width)
     num_warps = 1 if block <= 1024 else 2 if block <= 2048 else 4
+    row_data_2d = row_data.reshape(rows, width)
+    values_1d = values.reshape(rows)
+    indices_1d = indices.reshape(rows)
     with torch_device_fn.device(row_data.device):
-        median_f16_key_select_kernel[(rows,)](
-            row_data.reshape(rows, width),
-            values.reshape(rows),
-            indices.reshape(rows),
-            WIDTH=width,
-            BLOCK=block,
-            num_warps=num_warps,
-        )
+        for start in range(0, rows, 65535):
+            end = min(start + 65535, rows)
+            median_f16_key_select_kernel[(end - start,)](
+                row_data_2d[start:end],
+                values_1d[start:end],
+                indices_1d[start:end],
+                width,
+                BLOCK=block,
+                num_warps=num_warps,
+            )
     return values, indices
 
 
@@ -1227,7 +1468,7 @@ def _median_fp32_key_select(row_data, output_shape, out_values=None):
             row_data.reshape(rows, width),
             values.reshape(rows),
             indices.reshape(rows),
-            WIDTH=width,
+            width,
             BLOCK=block,
             num_warps=num_warps,
         )
@@ -1246,7 +1487,7 @@ def _median_fp64_key_select(row_data, output_shape, out_values=None):
             row_data.reshape(rows, width),
             values.reshape(rows),
             indices.reshape(rows),
-            WIDTH=width,
+            width,
             BLOCK=block,
             num_warps=num_warps,
         )
@@ -1359,7 +1600,7 @@ _MEDIAN_BWD_LAUNCH_CACHE = {}
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements"])
 def median_backward_single_kernel(
     inp,
     grad_output,
@@ -1389,7 +1630,7 @@ def median_backward_single_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements"])
 def median_backward_count_kernel(
     inp,
     value,
@@ -1417,7 +1658,7 @@ def median_backward_count_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements"])
 def median_backward_write_kernel(
     inp,
     grad_output,
@@ -1446,7 +1687,7 @@ def median_backward_write_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["total_elements", "reduction_size", "inner_size"])
 def median_dim_backward_kernel(
     grad_values,
     indices,
@@ -1618,7 +1859,7 @@ class _MedianDimFn(torch.autograd.Function):
 
 
 def median(inp):
-    logger.debug("GEMS_ENFLAME MEDIAN")
+    logger.debug("GEMS_ENFLAME_GCU400 MEDIAN")
     if torch.is_grad_enabled() and inp.requires_grad:
         return _MedianGlobal.apply(inp)
     return _median_flat(inp)
@@ -1671,13 +1912,94 @@ def _median_flat(inp, dest=None):
         and inp.dtype in _INT_LASTDIM_SELECT_DTYPES
     ):
         values, _ = _median_int_lastdim_select(row_data, (), dest)
+    elif inp.dtype in _RADIX_KEY_BYTES:
+        return _median_radix_flat(flat, dest)
     else:
         values, _ = _median_from_rows(row_data, (), dest)
     return values.reshape(())
 
 
+def _median_radix_flat(flat, dest=None):
+    """Median of a flat tensor of any length via a chunked radix select.
+
+    The single-block key-select paths cap the row width at 16384 elements
+    (BLOCK = next_power_of_2(width) no longer fits); this path resolves the
+    rank-``(n-1)//2`` element one key byte per pass instead, so any flat
+    length works. Each pass histograms 256 key-byte bins with per-element
+    atomics, then a single-block locate step advances the resolved key
+    prefix and demotes the rank -- all device-side, no host sync between
+    passes. NaN follows ATen: the first NaN's value wins.
+    """
+    n = flat.numel()
+    dtype = flat.dtype
+    key_bytes = _RADIX_KEY_BYTES[dtype]
+    is_float = dtype.is_floating_point
+
+    device = flat.device
+    bins = torch.zeros((_RADIX_BINS,), dtype=torch.int64, device=device)
+    prefix = torch.zeros((), dtype=torch.int64, device=device)
+    rank = torch.full((), (n - 1) // 2, dtype=torch.int64, device=device)
+    nan_index = torch.full((), 1 << 62, dtype=torch.int64, device=device)
+    nan_value = torch.empty((), dtype=dtype, device=device)
+    values = _result_buffer(flat, (), dest)
+
+    grid = (min(triton.cdiv(n, _RADIX_BLOCK), _MAX_GRID_X),)
+    with torch_device_fn.device(device):
+        for byte_idx in range(key_bytes):
+            bins.zero_()
+            median_radix_hist_kernel[grid](
+                flat,
+                bins,
+                nan_index,
+                prefix,
+                n,
+                byte_idx=byte_idx,
+                IS_FLOAT=is_float,
+                KEY_BYTES=key_bytes,
+                BLOCK=_RADIX_BLOCK,
+                num_warps=8,
+            )
+            median_radix_locate_kernel[(1,)](
+                bins,
+                prefix,
+                rank,
+                BIN_BLOCK=_RADIX_BINS,
+            )
+        # Materialize the first NaN's value for the finalize kernel; reading
+        # it via a masked load keyed on the device-side index would race with
+        # the has_nan decision inside the kernel itself.
+        median_radix_gather_nan_kernel[(1,)](
+            flat,
+            nan_index,
+            nan_value,
+            n,
+        )
+        tl_dtype = {
+            torch.float16: tl.float16,
+            torch.bfloat16: tl.bfloat16,
+            torch.float32: tl.float32,
+            torch.float64: tl.float64,
+            torch.int8: tl.int8,
+            torch.uint8: tl.uint8,
+            torch.int16: tl.int16,
+            torch.int32: tl.int32,
+            torch.int64: tl.int64,
+        }[dtype]
+        median_radix_finalize_kernel[(1,)](
+            values,
+            prefix,
+            nan_index,
+            n,
+            nan_value,
+            DTYPE=tl_dtype,
+            KEY_BYTES=key_bytes,
+            IS_UNSIGNED=(dtype is torch.uint8),
+        )
+    return values
+
+
 def median_out(inp, *, out):
-    logger.debug("GEMS_ENFLAME MEDIAN.OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 MEDIAN.OUT")
     if out.device != inp.device:
         raise RuntimeError(
             f"Expected out tensor to have device {inp.device}, "
@@ -1701,7 +2023,7 @@ def median_out(inp, *, out):
 
 
 def median_dim(inp, dim=0, keepdim=False):
-    logger.debug("GEMS_ENFLAME MEDIAN.DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 MEDIAN.DIM")
     if torch.is_grad_enabled() and inp.requires_grad:
         return _MedianDimFn.apply(inp, dim, keepdim)
     return _median_dim_forward(inp, dim, keepdim)
@@ -1816,7 +2138,7 @@ def _median_dim_forward(inp, dim=0, keepdim=False):
 
 
 def median_dim_values(inp, dim=0, keepdim=False, *, values, indices):
-    logger.debug("GEMS_ENFLAME MEDIAN.DIM_VALUES")
+    logger.debug("GEMS_ENFLAME_GCU400 MEDIAN.DIM_VALUES")
     result = _median_dim_forward(inp, dim=dim, keepdim=keepdim)
     _copy_out(result.values, values, "values")
     _copy_out(result.indices, indices, "indices")

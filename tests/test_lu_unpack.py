@@ -3,22 +3,6 @@ import torch
 
 import flag_gems
 
-# ``lu_unpack_backward`` is no longer exported by this source tree's public ops,
-# which makes the whole module uncollectable and turns the run's exit code into
-# 1. Skip the module on the enflame backend with the real cause instead of
-# failing collection for every operator of the run.
-try:
-    from flag_gems.ops.lu_unpack import lu_unpack_backward
-except ImportError as missing_op_error:
-    if flag_gems.vendor_name == "enflame":
-        pytest.skip(
-            "enflame GCU: flag_gems.ops.lu_unpack does not export "
-            f"lu_unpack_backward in this source tree ({missing_op_error}); the "
-            "test and the public ops are out of sync, not a GCU limitation",
-            allow_module_level=True,
-        )
-    raise
-
 from . import accuracy_utils as utils
 
 # lu_factor only supports float32/float64 (half/bfloat16 are not supported).
@@ -334,7 +318,7 @@ def test_lu_unpack_backward_entry(shape, dtype, grads):
     ref_grad_L = utils.to_reference(grad_L, True) if grad_L is not None else None
     ref_grad_U = utils.to_reference(grad_U, True) if grad_U is not None else None
 
-    res_grad = lu_unpack_backward(grad_L, grad_U, m, n)
+    res_grad = flag_gems.lu_unpack_backward(grad_L, grad_U, m, n)
     ref_grad = _reference_lu_unpack_backward(ref_grad_L, ref_grad_U, m, n)
 
     assert res_grad.shape == (m, n)

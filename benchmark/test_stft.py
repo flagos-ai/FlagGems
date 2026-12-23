@@ -41,6 +41,12 @@ CENTER_DTYPES = [
 
 
 class STFTBenchmark(base.GenericBenchmark):
+    def record_shapes(self, inp, n_fft, **kwargs):
+        return {
+            "args": super().record_shapes(inp, n_fft, **kwargs),
+            "baseline_key": [*inp.shape, n_fft],
+        }
+
     def set_shapes(self, shape_file_path=None):
         self.shapes = [(2, 4096)]
         self.shape_desc = "batch, signal length"

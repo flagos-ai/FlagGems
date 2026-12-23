@@ -135,13 +135,16 @@ def _view(inp, layout):
     raise ValueError(f"unknown layout {layout!r}")
 
 
-# enflame: the native aten::int_repr baseline (torch_gcu kernel, not the
-# flag_gems implementation) segfaults on views whose last dimension is stepped
-# (``inp[..., ::2]``), which kills the whole benchmark process; a zero-stride
-# ``expand`` view of a quantized tensor falls back to CPU memory on this
-# backend, so the device kernel cannot be exercised at all. Both layouts are
-# therefore excluded from the enflame benchmark runs only.
-_ENFLAME_UNMEASURABLE_LAYOUTS = frozenset({"strided_last", "expanded"})
+# enflame: this backend cannot measure three of the layouts below, so they are
+# excluded from the enflame runs only:
+#   * the native aten::int_repr baseline (torch_gcu kernel, not the flag_gems
+#     implementation) segfaults on views whose last dimension is stepped
+#     (``inp[..., ::2]``), which kills the whole benchmark process;
+#   * ``transpose`` drops the quantizer (the view reports is_quantized=False),
+#     so neither the baseline nor the candidate can run on it;
+#   * a zero-stride ``expand`` view of a quantized tensor falls back to CPU
+#     memory on this backend, so the device kernel cannot be exercised at all.
+_ENFLAME_UNMEASURABLE_LAYOUTS = frozenset({"strided_last", "expanded", "transposed"})
 
 
 def _measurable_layouts(layouts):

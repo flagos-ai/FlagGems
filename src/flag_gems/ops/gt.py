@@ -13,12 +13,15 @@
 # limitations under the License.
 
 import logging
+from functools import wraps
 
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.comparison import check_comparison_write, comparison_backward
+from flag_gems.utils.scalar_utils import comparison_scalar, wrap_scalar_to_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -26,38 +29,129 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def gt_func(x, y):
-    return x.to(tl.float32) > y
-
-
-def gt(A, B):
-    logger.debug("GEMS GT")
-    return gt_func(A, B)
+    # Compare in a dtype that does not discard information: FP32 represents
+    # fp16/bf16 exactly, but it rounds integers above 2**24 (so distinct ids
+    # can compare in the wrong order) and truncates fp64 values.  Integer
+    # operands must therefore stay in an integer type, and fp64 must stay in
+    # fp64.  Mirrors eq_func in ops/eq.py.
+    if x.dtype.is_fp64() or y.dtype.is_fp64():
+        return x.to(tl.float64) > y.to(tl.float64)
+    elif x.dtype.is_floating() or y.dtype.is_floating():
+        return x.to(tl.float32) > y.to(tl.float32)
+    elif x.dtype.is_int_unsigned() or y.dtype.is_int_unsigned():
+        # Unsigned values above 2**63 flip sign when reinterpreted as int64,
+        # so an int64 compare orders them backwards; uint64 keeps the
+        # magnitude intact. Same for every unsigned width.
+        return x.to(tl.uint64) > y.to(tl.uint64)
+    else:
+        return x.to(tl.int64) > y.to(tl.int64)
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def gt_func_scalar(x, y):
-    return x.to(tl.float32) > y
+    # A floating-point scalar promotes the comparison to floating point (it
+    # must not be truncated to an integer), while an integer scalar keeps
+    # integer semantics so that large integer values stay exact.
+    # ATen rounds wrapped scalars to the floating tensor's precision first.
+    if x.dtype.is_fp16() or x.dtype.is_bf16():
+        y = y.to(x.dtype)
+    if y.dtype.is_floating() or x.dtype.is_floating():
+        if x.dtype.is_fp64() or y.dtype.is_fp64():
+            return x.to(tl.float64) > y.to(tl.float64)
+        return x.to(tl.float32) > y.to(tl.float32)
+    return x.to(tl.int64) > y.to(tl.int64)
+
+
+def gt(A, B):
+    logger.debug("GEMS GT")
+    if isinstance(B, torch.Tensor):
+        return gt_func(A, B)
+    return gt_scalar(A, B)
 
 
 def gt_scalar(A, B):
     logger.debug("GEMS GT_SCALAR")
-    return gt_func_scalar(A, B)
+    return gt_func_scalar(A, comparison_scalar(B, A.dtype))
 
 
-def _is_fp8(t):
-    return t.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+def gt_backward_(grad_output, other_shape=None, *, other_dtype=None, need_self=True):
+    """Compute the zero derivatives of the in-place ATen gt_ comparison.
+
+    The receiver uses the output shape. A broadcast tensor needs a gradient
+    in its original shape and dtype. A scalar or frozen operand gets None.
+    """
+    logger.debug("GEMS GT_BACKWARD_")
+    return comparison_backward(grad_output, other_shape, other_dtype, need_self)
+
+
+def _write_inplace(receiver, other):
+    kernel = gt_func if isinstance(other, torch.Tensor) else gt_func_scalar
+    kernel(receiver, other, out0=receiver)
+
+
+class _GtInplace(torch.autograd.Function):
+    """Record the in-place write and its zero comparison gradients."""
+
+    @staticmethod
+    def forward(ctx, receiver, other, write):
+        ctx.mark_dirty(receiver)
+        if receiver.numel():
+            write(receiver, other)
+        # The derivatives are constant, so backward needs no saved input values.
+        ctx.other_shape = other.shape if ctx.needs_input_grad[1] else None
+        ctx.other_dtype = other.dtype if ctx.needs_input_grad[1] else None
+        return receiver
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        dx, dy = gt_backward_(
+            grad_output,
+            ctx.other_shape,
+            other_dtype=ctx.other_dtype,
+            need_self=ctx.needs_input_grad[0],
+        )
+        return dx, dy, None
+
+
+def _gt_inplace(receiver, other, *, scalar, write=_write_inplace):
+    """Keep validation, autograd and versioning independent of the device writer."""
+    if receiver.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        raise NotImplementedError("gt_ is not implemented for fp8 inputs")
+    if scalar:
+        if isinstance(other, torch.Tensor):
+            other = other.item()
+        other = wrap_scalar_to_dtype(other, receiver.dtype)
+        # Backend scalar kernels use flat offsets. Use indexed writes for views.
+        if not receiver.is_contiguous():
+            write = _write_inplace
+    check_comparison_write(receiver, other)
+    if torch.is_grad_enabled() and (
+        receiver.requires_grad or (not scalar and other.requires_grad)
+    ):
+        return _GtInplace.apply(receiver, other, write)
+
+    if receiver.numel():
+        write(receiver, other)
+    torch.autograd.graph.increment_version(receiver)
+    return receiver
 
 
 def gt_tensor_(A, B):
-    logger.debug("GEMS GT__TENSOR")
-    if _is_fp8(A):
-        raise NotImplementedError("gt_ is not implemented for fp8 inputs")
-    return gt_func(A, B, out0=A)
+    logger.debug("GEMS GT_TENSOR_")
+    return _gt_inplace(A, B, scalar=False)
 
 
 def gt_scalar_(A, B):
-    logger.debug("GEMS GT__SCALAR")
-    if _is_fp8(A):
-        raise NotImplementedError("gt_ is not implemented for fp8 inputs")
-    return gt_func_scalar(A, B, out0=A)
+    logger.debug("GEMS GT_SCALAR_")
+    return _gt_inplace(A, B, scalar=True)
+
+
+def _with_gt_autograd(write, *, scalar):
+    """Use a backend's in-place writer inside the same autograd function."""
+
+    @wraps(write)
+    def wrapped(A, B):
+        return _gt_inplace(A, B, scalar=scalar, write=write)
+
+    return wrapped
