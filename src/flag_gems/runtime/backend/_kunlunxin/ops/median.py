@@ -1307,7 +1307,7 @@ class _Median(torch.autograd.Function):
     def forward(ctx, inp):
         logger.debug("GEMS_KUNLUNXIN MEDIAN_FORWARD")
         flat = _median_flat_for_backward(inp)
-        value = _median_dim_impl(flat, 0, False).values
+        value = _median_flat_impl(flat)
         ctx.input_shape = tuple(inp.shape)
         ctx.save_for_backward(flat, value)
         return value
