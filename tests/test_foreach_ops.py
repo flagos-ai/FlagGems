@@ -853,14 +853,13 @@ def test_foreach_copy_cuda_graph_capture_and_replay():
         for i in range(3)
     ]
 
-    with flag_gems.use_gems():
-        graph_a = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph_a):
-            torch._foreach_copy_(dsts_a, srcs_a)
+    graph_a = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph_a):
+        _gems("_foreach_copy_")(dsts_a, srcs_a)
 
-        graph_b = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph_b):
-            torch._foreach_copy_(dsts_b, srcs_b)
+    graph_b = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph_b):
+        _gems("_foreach_copy_")(dsts_b, srcs_b)
 
     # Encourage GC of any unretained host staging tensors before replaying.
     gc.collect()
@@ -901,11 +900,10 @@ def test_foreach_scalar_list_and_ternary_cuda_graph_capture(dtype):
     t1 = [torch.full((128,), 2.0, dtype=dtype, device="cuda") for _ in range(4)]
     t2 = [torch.full((128,), 3.0, dtype=dtype, device="cuda") for _ in range(4)]
 
-    with flag_gems.use_gems():
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            torch._foreach_add_(dst_add, scalars)
-            torch._foreach_addcmul_(dst_cmul, t1, t2, scalars)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _gems("_foreach_add_.ScalarList")(dst_add, scalars)
+        _gems("_foreach_addcmul_.ScalarList")(dst_cmul, t1, t2, scalars)
 
     gc.collect()
     for d in dst_add:

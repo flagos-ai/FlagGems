@@ -843,6 +843,19 @@ def foreach_binary_kernel_p4(
 
 
 @triton.jit
+def _cast_scalar_arg(scalar_value, S_DT: tl.constexpr):
+    """Cast a ``tl.float64`` scalar kernel argument to ``S_DT``.
+
+    Avoid direct ``f64 -> f16`` truncation, which lowers to the undefined
+    ``__truncdfhf2`` libcall on Ascend BiShengIR. Routing ``float16`` through
+    ``tl.float32`` also matches ATen's ``f64 -> f32 -> f16`` conversion.
+    """
+    if S_DT == tl.float16:
+        return scalar_value.to(tl.float32).to(S_DT)
+    return scalar_value.to(S_DT)
+
+
+@triton.jit
 def _binary_scalar_narrow_body(
     a_raw,
     out_raw,
@@ -868,7 +881,7 @@ def _binary_scalar_narrow_body(
     a_ptr = a_raw.to(tl.pointer_type(A_DT))
     out_ptr = out_raw.to(tl.pointer_type(OUT_DT))
     if SCALAR_BY_VALUE:
-        s = scalar_value.to(S_DT)
+        s = _cast_scalar_arg(scalar_value, S_DT)
     else:
         s = tl.load(scalar_ptr + t)
     s = (s * ALPHA).to(S_DT) if ALPHA != 1 else s
@@ -1005,7 +1018,7 @@ def foreach_binary_scalar_kernel_p4(
     out_ptr = tl.load(meta_ptr + NT + t).to(tl.pointer_type(tl.int64))
     n_elements = tl.load(meta_ptr + 2 * NT + t)
     if SCALAR_BY_VALUE:
-        s = scalar_value.to(S_DT)
+        s = _cast_scalar_arg(scalar_value, S_DT)
     else:
         s = tl.load(scalar_ptr + t)
     s = (s * ALPHA).to(S_DT) if ALPHA != 1 else s
@@ -1062,7 +1075,7 @@ def _ternary_narrow_body(
     c_ptr = c_raw.to(tl.pointer_type(A_DT))
     out_ptr = out_raw.to(tl.pointer_type(OUT_DT))
     if SCALAR_BY_VALUE:
-        s = scalar_value.to(S_DT)
+        s = _cast_scalar_arg(scalar_value, S_DT)
     else:
         s = tl.load(scalar_ptr + t)
 
@@ -1226,7 +1239,7 @@ def foreach_ternary_kernel_p4(
     out_ptr = tl.load(meta_ptr + 3 * NT + t).to(tl.pointer_type(tl.int64))
     n_elements = tl.load(meta_ptr + 4 * NT + t)
     if SCALAR_BY_VALUE:
-        s = scalar_value.to(S_DT)
+        s = _cast_scalar_arg(scalar_value, S_DT)
     else:
         s = tl.load(scalar_ptr + t)
     s = s.to(OUT_DT)
