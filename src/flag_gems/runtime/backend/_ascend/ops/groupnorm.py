@@ -208,6 +208,7 @@ def group_norm_kernel(
     mean = X_sum / num_elements
 
     # 第二次遍历：计算方差
+    residual_sum = 0.0
     X_var_sum = 0.0
     for hw_start in range(0, HW, BLOCK_SUB_HW_SIZE):
         hw_offsets = hw_start + tl.arange(0, BLOCK_SUB_HW_SIZE)
@@ -217,13 +218,18 @@ def group_norm_kernel(
             if c_idx < group_size and (group_start_channel + c_idx) < C:
                 channel_offset = group_start_channel + c_idx
                 base_offset = batch_offset + channel_offset * HW + hw_offsets
-                X_vals = tl.load(X + base_offset, mask=hw_mask, other=mean).to(
+                X_vals = tl.load(X + base_offset, mask=hw_mask, other=0.0).to(
                     tl.float32
                 )
-                x_centered = X_vals - mean
+                x_centered = tl.where(hw_mask, X_vals - mean, 0.0)
+                residual_sum += tl.sum(x_centered)
                 X_var_sum += tl.sum(x_centered * x_centered)
 
-    var = X_var_sum / num_elements
+    # Correct both moments using the residuals from the variance pass.
+    correction = residual_sum / num_elements
+    mean += correction
+    var = X_var_sum / num_elements - correction * correction
+    var = tl.where(var < 0.0, 0.0, var)
     rstd = rsqrt(var + eps)
 
     # 第三次遍历：归一化并写回

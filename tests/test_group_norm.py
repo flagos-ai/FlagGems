@@ -222,14 +222,11 @@ def test_group_norm_backward(N, C, H, W, num_groups, dtype, wb_none):
 @pytest.mark.group_norm
 def test_group_norm_large_constant(caplog):
     x = torch.full((2, 4, 4097), 1e8, device=flag_gems.device)
-    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.group_norm)):
-        result = flag_gems.group_norm(x, None, None, 2, 4, 4097, 2)
-    assert (
-        f"{utils.gems_log_prefix(flag_gems.group_norm)} GROUPNORM_FORWARD"
-        in caplog.text
-    )
-    expected = torch.native_group_norm(
-        utils.to_reference(x), None, None, 2, 4, 4097, 2, 1e-5
-    )
+    args = (None, None, 2, 4, 4097, 2, 1e-5)
+    op = flag_gems.group_norm
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
+        result = op(x, *args)
+    assert f"{utils.gems_log_prefix(op)} GROUP_NORM" in caplog.text
+    expected = torch.native_group_norm(utils.to_reference(x), *args)
     for actual, ref in zip(result, expected):
         utils.gems_assert_close(actual, ref, x.dtype)

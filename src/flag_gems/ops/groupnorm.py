@@ -717,7 +717,7 @@ def weight_bias_backward_kernel(
 
 
 def group_norm(input, weight, bias, N, C, HxW, group, eps=1e-05):
-    logger.debug("GEMS GROUPNORM_FORWARD")
+    logger.debug("GEMS GROUP_NORM")
 
     group_size = triton.cdiv(C, group)
     input = input.contiguous()
