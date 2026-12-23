@@ -60,6 +60,9 @@ that label, its failure is ignored by patrol. Other failed checks still count.
 This changes patrol classification only; it does not change workflow results
 or branch protection rules.
 
+Failures of **`backend-tests / enflame-tops1929 / test`** are ignored by patrol
+for all PRs, regardless of vendor labels. Other Enflame checks still count.
+
 Description validation respects the PR template rollout date: PRs created
 before the template took effect are exempt from its required sections.
 Patrol classifications guide triage; maintainers still decide whether to merge.

@@ -1384,3 +1384,41 @@ def test_ignored_ascend_failure_allows_review_but_preserves_other_failures(patro
         patrol.classify_pr(classification_pr(checks), datetime.now(timezone.utc))[0]
         == "status/ci-failed"
     )
+
+
+@pytest.mark.parametrize("labels", [[], [{"name": "vendor/Enflame"}]])
+@pytest.mark.parametrize(
+    "kind,result",
+    [
+        ("CheckRun", result)
+        for result in ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED")
+    ]
+    + [("StatusContext", result) for result in ("FAILURE", "ERROR")],
+)
+def test_enflame_failure_is_ignored_regardless_of_label(patrol, labels, kind, result):
+    check = {
+        "__typename": kind,
+        "name": "backend-tests / enflame-tops1929 / test",
+        "context": "backend-tests / enflame-tops1929 / test",
+        "status": "COMPLETED",
+        "conclusion": result,
+        "state": result,
+    }
+    pr = classification_pr([check], labels={"nodes": labels})
+    assert patrol.summarize_checks(pr) == ("ok", "MISSING", [])
+    other = {**check, "name": "other-test", "context": "other-test"}
+    pr = classification_pr([check, other], labels={"nodes": labels})
+    assert patrol.summarize_checks(pr)[2] == [f"other-test ({result})"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "backend-tests / enflame-tops1929 / setup",
+        "backend-tests / enflame-tops1929 / test-extra",
+        "backend-tests / enflame-tops1930 / test",
+    ],
+)
+def test_enflame_failure_exception_matches_exact_name(patrol, name):
+    check = {"__typename": "CheckRun", "name": name, "conclusion": "FAILURE"}
+    assert patrol.summarize_checks(classification_pr([check]))[0] == "failed"
