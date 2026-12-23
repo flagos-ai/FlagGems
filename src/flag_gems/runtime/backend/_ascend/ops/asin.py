@@ -63,7 +63,7 @@ def _asin_kernel(
         poly = (((c3 * z + c2) * z + c1) * z + c0) * z * a + a
         res = tl.where(hi, PIO2 - (poly + poly), poly)
         res = tl.where(xf < 0.0, -res, res)
-        tl.store(out_ptr + offs, res.to(x.dtype), mask=mask)
+        tl.store(out_ptr + offs, res.to(out_ptr.type.element_ty), mask=mask)
 
 
 _NUM_VECTORCORE = None
@@ -84,7 +84,10 @@ def _num_vectorcore():
 
 def asin(x):
     logger.debug("GEMS_ASCEND ASIN")
-    out = torch.empty_like(x)
+    # aten promotes integer inputs to float32; storing back into the input
+    # dtype would truncate the result and lose the out-of-domain NaNs.
+    out_dtype = x.dtype if x.is_floating_point() else torch.float32
+    out = torch.empty_like(x, dtype=out_dtype)
     x_flat = x.reshape(-1)
     out_flat = out.reshape(-1)
     N = x_flat.numel()

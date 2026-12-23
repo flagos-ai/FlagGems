@@ -421,4 +421,12 @@ def run(self):
 # --------------------------------------------------------------------------- #
 def fix(*args, **kwargs):
     logger.debug("GEMS_ASCEND FIX")
+    if args and torch.is_tensor(args[0]) and not args[0].is_floating_point():
+        # ATen fix accepts integer/bool (and complex) inputs; the Ascend
+        # fp16/bf16/fp32 truncation kernel only covers floats, so delegate
+        # other dtypes to the generic path (copy for integers, complex
+        # fallback for complex).
+        from flag_gems.ops.fix import fix as _generic_fix
+
+        return _generic_fix(*args, **kwargs)
     return run(*args, **kwargs)
