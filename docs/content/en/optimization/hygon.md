@@ -42,7 +42,7 @@ The Hygon BW / `gfx936` accelerator provides the following physical hardware spe
 
 ## 2. DUMMA Hardware Matrix Instruction Shapes
 
-Table 3.1 in Section 3 of the *DTK 26.04.1 / 26.10 DUMMA User Manual* specifies the hardware matrix multiply-accumulate shapes supported by `du::dumma::du_mma_sync`. A single Wavefront cooperatively calculates an $M \times N$ output tile for $D = A \times B + C$.
+Table 3.1 in Section 3 of the *DTK 26.04.1 DUMMA User Manual* specifies the hardware matrix multiply-accumulate shapes supported by `du::dumma::du_mma_sync`. A single Wavefront cooperatively calculates an $M \times N$ output tile for $D = A \times B + C$.
 
 The table below lists the `16 × 16 × K` **single-instruction hardware execution shapes**; higher-level Triton `BLOCK_M/N/K` tiles are composed by tiling multiple DUMMA instructions along with a loop over the K dimension:
 
@@ -87,5 +87,5 @@ pid_n = (pid % num_pid_in_group) // group_size_m
 ## 5. References
 
 - 《DCU 编程实战》 (2026 Edition), Section 6.8.4
-- *DTK 26.04.1 / 26.10 DUMMA User Manual*, Section 3, Table 3.1
-- DTK `du_mma.h` and `du_mma.hpp` (installed under `/opt/dtk/include/`)
+- *DTK 26.04.1 DUMMA User Manual*, Section 3, Table 3.1
+- DTK 26.04 `du_mma.h` and `du_mma.hpp` (installed under `/opt/dtk/include/`)
