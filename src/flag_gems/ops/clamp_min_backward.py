@@ -30,6 +30,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.scalar_utils import comparison_scalar
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +92,10 @@ def clamp_min_backward(grad_output, self, min_value):
     n = out.numel()
     if n == 0:
         return out
+    if self.device.type == "npu" and x.dtype in (torch.float16, torch.bfloat16):
+        # As for clamp_max, preserve rounding before the scalar reaches
+        # Ascend's comparison lowering.
+        min_value = comparison_scalar(min_value, x.dtype)
     bucket = _bucket(n)
     grid = lambda meta: (triton.cdiv(n, meta["BLOCK"]),)
     with torch_device_fn.device(x.device):

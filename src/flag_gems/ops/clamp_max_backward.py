@@ -34,6 +34,7 @@ from flag_gems.utils.scalar_promotion import (
     promoted_dtypes,
     scalar_payload,
 )
+from flag_gems.utils.scalar_utils import comparison_scalar
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +83,10 @@ def clamp_max_backward(grad_output, self, max_value):
     # for this VJP. Keep the rounded-bound comparison on the other backends.
     if self.device.type == "musa" and dtype in (torch.float16, torch.bfloat16):
         dtype = torch.float32
+    elif self.device.type == "npu" and dtype in (torch.float16, torch.bfloat16):
+        # Pass an already rounded bound: Ascend can lower a BF16 scalar
+        # comparison in FP32 without preserving the device-side narrowing.
+        max_value = comparison_scalar(max_value, dtype)
     bound, is_bits = scalar_payload(max_value, dtype)
     # 1024 elements per program keeps four 128-bit vector loads in flight per warp,
     # which saturates HBM on H20 for this read-heavy elementwise pass.
