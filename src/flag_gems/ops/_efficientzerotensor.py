@@ -29,12 +29,18 @@ logger = logging.getLogger(__name__)
 
 # The keyset is call-invariant; building it per call costs ~0.6us.
 _ZERO_KEYSET = torch._C.DispatchKeySet(torch._C.DispatchKey.ZeroTensor)
+_RESOLVED_DEVICE = {}
 # Attribute lookups resolved once: this factory is pure host-side metadata
 # work, so every Python-level lookup shows up in its latency.
 _make_wrapper_subclass = torch.Tensor._make_wrapper_subclass
 # Whether ``view`` can drop the temporary Python subclass on this backend;
 # resolved once on the first factory call.
 _VIEW_UNWRAPS = None
+# Backend capability: a native lazy ZeroTensor may record an unspecified
+# device index verbatim instead of resolving it to the active device.
+_PRESERVE_ZEROTENSOR_DEVICE_INDEX = getattr(
+    getattr(device_, "info", None), "preserve_zerotensor_device_index", False
+)
 
 
 class _ZeroMetadata(torch.Tensor):
@@ -43,6 +49,19 @@ class _ZeroMetadata(torch.Tensor):
         # The temporary wrapper only carries TensorImpl metadata. It must be
         # converted to an ordinary Tensor before any user operation is run.
         raise RuntimeError("unexpected dispatch on temporary ZeroTensor metadata")
+
+
+def _resolve_device(device):
+    # Resolve an unspecified accelerator index exactly as a native factory
+    # does: a probe meta allocation on the target device. Results are cached
+    # because torch.device values are immutable and index assignment is fixed
+    # for the process lifetime.
+    key = str(device)
+    resolved = _RESOLVED_DEVICE.get(key)
+    if resolved is None:
+        resolved = torch.empty(0, device=device).device
+        _RESOLVED_DEVICE[key] = resolved
+    return resolved
 
 
 # String devices are converted once; torch.device values are immutable.
@@ -103,22 +122,19 @@ def _efficientzerotensor(
     if cached is None:
         cached = _layout(size)
     strides, numel = cached
-    if device is None:
-        device = torch.device(device_.name)
-    elif type(device) is not torch.device:
-        resolved = _DEVICE_CACHE.get(device)
-        if resolved is None:
-            resolved = torch.device(device)
-            _DEVICE_CACHE[device] = resolved
-        device = resolved
-    # NVIDIA's native factory records the active CUDA index; KLX preserves an
-    # unspecified index. Resolve it at call time so device switches are honored.
-    if (
-        device_.vendor_name == "nvidia"
-        and device.type == "cuda"
-        and device.index is None
-    ):
-        device = torch.device("cuda", torch_device_fn.current_device())
+    if _PRESERVE_ZEROTENSOR_DEVICE_INDEX:
+        if device is None:
+            device = torch.device(device_.name)
+        elif type(device) is not torch.device:
+            resolved = _DEVICE_CACHE.get(device)
+            if resolved is None:
+                resolved = torch.device(device)
+                _DEVICE_CACHE[device] = resolved
+            device = resolved
+    elif device is None:
+        device = _resolve_device(torch.device(device_.name))
+    else:
+        device = _resolve_device(device)
     wrapper = _make_wrapper_subclass(
         _ZeroMetadata,
         size,

@@ -224,7 +224,11 @@ def _assert_zeroed(tensor):
     # override rejects complex tensors, so a non-contiguous complex .cpu()
     # fails under enable(); the uint8 alias of the same storage is copyable
     # everywhere and the byte values are unchanged.
-    if tensor.dim() > 0 and tensor.stride(-1) == 1:
+    if (
+        flag_gems.vendor_name == "kunlunxin"
+        and tensor.dim() > 0
+        and tensor.stride(-1) == 1
+    ):
         tensor = tensor.view(torch.uint8).cpu()
     else:
         tensor = tensor.cpu().contiguous().view(torch.uint8)
@@ -514,12 +518,16 @@ def test_efficientzerotensor_out_dispatch_non_contiguous(enable_gems_dispatch):
     assert torch.equal(base[1::2], torch.ones_like(base[1::2]))
 
 
+_COMPLEX_DISPATCH_DTYPE_PARAMS = (
+    [_out_dtype_param(torch.complex64), _out_dtype_param(torch.complex128)]
+    if flag_gems.vendor_name == "kunlunxin"
+    else [torch.complex64, torch.complex128]
+)
+
+
 @pytest.mark.efficientzerotensor
 @pytest.mark.underscore_efficientzerotensor
-@pytest.mark.parametrize(
-    "dtype",
-    [_out_dtype_param(torch.complex64), _out_dtype_param(torch.complex128)],
-)
+@pytest.mark.parametrize("dtype", _COMPLEX_DISPATCH_DTYPE_PARAMS)
 def test_efficientzerotensor_out_dispatch_complex(dtype, caplog, enable_gems_dispatch):
     # Complex pointers are not canonicalizable by Triton; the registered path
     # must still zero them through the byte-view fallback.
