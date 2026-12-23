@@ -676,6 +676,21 @@ def gems_assert_equal(res, ref, equal_nan=False):
     flag_gems.testing.assert_equal(res, ref, equal_nan=equal_nan)
 
 
+# None of the three is a float32: the nearest float32 is off by 1e-8, is infinite
+# or is zero.
+FLOAT64_NUMBERS = [0.001, 1e100, 1e-100]
+
+
+def gems_assert_double(res, ref):
+    """A float64 result of arithmetic that ATen did in double, to well within its last digits.
+
+    ``gems_assert_close`` leaves the room the float32 kernels need. A double that passed
+    through float32, off by 1e-8 and more, is told apart here.
+    """
+    assert res.dtype == ref.dtype == torch.float64
+    torch.testing.assert_close(to_cpu(res, ref), ref.cpu(), rtol=1e-13, atol=0)
+
+
 def unsqueeze_tuple(t, max_len):
     for _ in range(len(t), max_len):
         t = t + (1,)

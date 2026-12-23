@@ -18,9 +18,12 @@ import torch
 import flag_gems
 
 from .accuracy_utils import (
+    _SKIP_FP64,
+    FLOAT64_NUMBERS,
     FLOAT_DTYPES,
     POINTWISE_SHAPES,
     gems_assert_close,
+    gems_assert_double,
     gems_assert_equal,
     to_reference,
 )
@@ -251,3 +254,56 @@ def test_rsub_backward_mixed_dtype_broadcast(values):
     actual = torch.autograd.grad(flag_gems.rsub_tensor(*inputs), inputs, grad)
     for actual_grad, expected_grad in zip(actual, expected):
         gems_assert_equal(actual_grad, to_reference(expected_grad))
+
+
+@_SKIP_FP64
+@pytest.mark.rsub_scalar
+@pytest.mark.parametrize("shape", POINTWISE_SHAPES)
+@pytest.mark.parametrize("number", FLOAT64_NUMBERS)
+def test_rsub_scalar_float64_number(shape, number):
+    """A Python number and alpha are doubles next to a float64 tensor, in the result and in the gradient."""
+    inp = torch.randn(shape, dtype=torch.float64, device=flag_gems.device)
+    reference = inp.cpu()
+    given = torch.randn(shape, dtype=torch.float64, device=flag_gems.device)
+    for alpha in (1, 0.1):
+        res_out = flag_gems.rsub_scalar(inp, number, alpha=alpha)
+        gems_assert_double(res_out, torch.rsub(reference, number, alpha=alpha))
+
+        ref = reference.clone().requires_grad_()
+        (ref_grad,) = torch.autograd.grad(
+            torch.rsub(ref, number, alpha=alpha), ref, given.cpu()
+        )
+        value = inp.clone().requires_grad_()
+        (grad,) = torch.autograd.grad(
+            flag_gems.rsub_scalar(value, number, alpha=alpha), value, given
+        )
+        gems_assert_double(grad, ref_grad)
+
+
+@_SKIP_FP64
+@pytest.mark.rsub_tensor
+@pytest.mark.parametrize("alpha", [0.1, 1e100])
+def test_rsub_tensor_float64_alpha(alpha):
+    """alpha is a double next to float64 tensors, in the result and in the gradient."""
+    inp1 = torch.randn((16, 7), dtype=torch.float64, device=flag_gems.device)
+    inp2 = torch.randn((16, 7), dtype=torch.float64, device=flag_gems.device)
+    ref1, ref2 = inp1.cpu(), inp2.cpu()
+
+    res_out = flag_gems.rsub_tensor(inp1, inp2, alpha=alpha)
+    gems_assert_double(res_out, torch.rsub(ref1, ref2, alpha=alpha))
+
+    given = torch.randn((16, 7), dtype=torch.float64, device=flag_gems.device)
+    inp1.requires_grad_()
+    inp2.requires_grad_()
+    inputs = (inp1, inp2)
+    grads = torch.autograd.grad(
+        flag_gems.rsub_tensor(inp1, inp2, alpha=alpha), inputs, given
+    )
+    ref1.requires_grad_()
+    ref2.requires_grad_()
+    ref_inputs = (ref1, ref2)
+    ref_grads = torch.autograd.grad(
+        torch.rsub(ref1, ref2, alpha=alpha), ref_inputs, given.cpu()
+    )
+    for grad, ref_grad in zip(grads, ref_grads):
+        gems_assert_double(grad, ref_grad)

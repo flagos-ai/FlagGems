@@ -336,3 +336,45 @@ def test_floor_divide_scalar_inplace_int(shape, dtype):
     res_out = flag_gems.floor_divide_(inp, scalar)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@utils._SKIP_FP64
+@pytest.mark.floor_divide_scalar
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("number", utils.FLOAT64_NUMBERS)
+def test_floor_divide_float64_number(shape, number):
+    """A Python number next to a float64 tensor is divided as the double it is."""
+    # Large enough that the digits float32 keeps do not reach the integer of the quotient.
+    inp = torch.randn(shape, dtype=torch.float64, device=flag_gems.device) * 1e6
+    reference = inp.cpu()
+
+    res_out = flag_gems.floor_divide(inp, number)
+    utils.gems_assert_double(
+        res_out, torch.div(reference, number, rounding_mode="floor")
+    )
+    res_out = flag_gems.floor_divide(number, inp)
+    utils.gems_assert_double(
+        res_out, torch.div(number, reference, rounding_mode="floor")
+    )
+
+    res_out = flag_gems.floor_divide_(inp, number)
+    assert res_out is inp
+    utils.gems_assert_double(res_out, reference.div(number, rounding_mode="floor"))
+
+
+@utils._SKIP_FP64
+@pytest.mark.floor_divide_tensor
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+def test_floor_divide_float64(shape):
+    """Two float64 tensors are divided in double: float32 overflows on the dividend."""
+    inp1 = torch.randn(shape, dtype=torch.float64, device=flag_gems.device) * 1e300
+    inp2 = torch.rand(shape, dtype=torch.float64, device=flag_gems.device) + 0.5
+    ref1, ref2 = inp1.cpu(), inp2.cpu()
+
+    res_out = flag_gems.floor_divide(inp1, inp2)
+    utils.gems_assert_double(res_out, torch.div(ref1, ref2, rounding_mode="floor"))
+
+    inp = inp2.clone()
+    res_out = flag_gems.floor_divide_(inp, inp1)
+    assert res_out is inp
+    utils.gems_assert_double(res_out, torch.div(ref2, ref1, rounding_mode="floor"))

@@ -174,3 +174,111 @@ def test_true_divide_tensor_inplace_dispatch(shape, dtype):
 
     assert res_out is inp1
     utils.gems_assert_close(inp1, ref_inp1, dtype, equal_nan=True)
+
+
+# A backend that replaces one of these operators with an implementation of its
+# own keeps it: the float64 paths below are those of the generic operators.
+_generic_float64 = pytest.mark.skipif(
+    any(
+        "runtime.backend" in op.__module__
+        for op in (flag_gems.true_divide, flag_gems.true_divide_)
+    ),
+    reason="this backend replaces true_divide with its own implementation",
+)
+
+
+@utils._SKIP_FP64
+@pytest.mark.div_scalar
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("number", utils.FLOAT64_NUMBERS)
+@_generic_float64
+def test_true_divide_float64_number(shape, number):
+    """A Python number next to a float64 tensor is divided as the double it is."""
+    inp = torch.randn(shape, dtype=torch.float64, device=flag_gems.device)
+    reference = inp.cpu()
+
+    utils.gems_assert_double(flag_gems.true_divide(inp, number), reference / number)
+    utils.gems_assert_double(flag_gems.true_divide(number, inp), number / reference)
+
+    res_out = flag_gems.true_divide_(inp, number)
+    assert res_out is inp
+    utils.gems_assert_double(res_out, reference.div_(number))
+
+
+@utils._SKIP_FP64
+@pytest.mark.div_scalar
+@pytest.mark.parametrize("number", utils.FLOAT64_NUMBERS)
+@pytest.mark.parametrize("number_first", [False, True])
+@_generic_float64
+def test_true_divide_float64_number_gradient(number, number_first):
+    """Through the registered operator, the gradient of ``x / number`` and of ``number / x``."""
+    inp = torch.randn((16, 7), dtype=torch.float64, device=flag_gems.device)
+    given = torch.randn((16, 7), dtype=torch.float64, device=flag_gems.device)
+    call = (lambda x: number / x) if number_first else (lambda x: x / number)
+    reference = inp.cpu().requires_grad_()
+    (expected_grad,) = torch.autograd.grad(call(reference), reference, given.cpu())
+
+    value = inp.clone().requires_grad_()
+    library = torch.library.Library("aten", "IMPL")
+    previous = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=library, include=["true_divide"])
+        (grad,) = torch.autograd.grad(call(value), value, given)
+    finally:
+        library._destroy()
+        flag_gems.current_work_registrar = previous
+    utils.gems_assert_double(grad, expected_grad)
+
+
+@utils._SKIP_FP64
+@pytest.mark.div_tensor
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@_generic_float64
+def test_true_divide_float64(shape):
+    """Two float64 tensors are divided in double: float32 overflows on the dividend."""
+    inp1 = torch.randn(shape, dtype=torch.float64, device=flag_gems.device) * 1e300
+    inp2 = torch.rand(shape, dtype=torch.float64, device=flag_gems.device) + 0.5
+    ref1, ref2 = inp1.cpu(), inp2.cpu()
+
+    utils.gems_assert_double(flag_gems.true_divide(inp1, inp2), torch.div(ref1, ref2))
+
+    inp = inp2.clone()
+    res_out = flag_gems.true_divide_(inp, inp1)
+    assert res_out is inp
+    utils.gems_assert_double(res_out, torch.div(ref2, ref1))
+
+    inp = inp2.clone()
+    res_out = flag_gems.true_divide_(inp, inp1.flatten()[:1].view(()))
+    assert res_out is inp
+    utils.gems_assert_double(res_out, torch.div(ref2, ref1.flatten()[0]))
+
+
+@utils._SKIP_FP64
+@pytest.mark.div_tensor
+@_generic_float64
+def test_true_divide_float64_broadcast():
+    """The kernel of the broadcast shapes divides in double as well."""
+    inp1 = torch.randn((4, 1, 8), dtype=torch.float64, device=flag_gems.device) * 1e300
+    inp2 = torch.rand((3, 8), dtype=torch.float64, device=flag_gems.device) + 0.5
+
+    res_out = flag_gems.true_divide(inp1, inp2)
+    utils.gems_assert_double(res_out, torch.div(inp1.cpu(), inp2.cpu()))
+
+
+@utils._SKIP_FP64
+@pytest.mark.div_tensor
+@_generic_float64
+def test_true_divide_float64_inplace_broadcast():
+    """The strided kernel of the in-place form divides in double as well."""
+    numbers = torch.randn((4, 8), dtype=torch.float64, device=flag_gems.device) * 1e300
+    divisors = (
+        torch.rand((4, 1), dtype=torch.float64, device=flag_gems.device) + 0.5,
+        torch.rand((8, 4), dtype=torch.float64, device=flag_gems.device).t() + 0.5,
+    )
+    for divisor in divisors:
+        inp = numbers.clone()
+        expected = torch.div(inp.cpu(), divisor.cpu())
+
+        res_out = flag_gems.true_divide_(inp, divisor)
+        assert res_out is inp
+        utils.gems_assert_double(inp, expected)

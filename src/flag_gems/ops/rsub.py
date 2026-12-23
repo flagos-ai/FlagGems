@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.float64_scalar import double_from_bits, kernel_numbers
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,8 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def rsub_func(x, y, alpha):
+    if (x.dtype == tl.float64) | (y.dtype == tl.float64):
+        alpha = double_from_bits(alpha)
     return y - x * alpha
 
 
@@ -36,6 +39,9 @@ def rsub_func(x, y, alpha):
 )
 @triton.jit
 def rsub_func_tensor_scalar(x, y, alpha):
+    if x.dtype == tl.float64:
+        y = double_from_bits(y)
+        alpha = double_from_bits(alpha)
     return y - x * alpha
 
 
@@ -63,6 +69,8 @@ def rsub_backward_kernel(grad_output, alpha):
     grad = grad_output
     if grad.dtype != tl.float64:
         grad = grad.to(tl.float32)
+    else:
+        alpha = double_from_bits(alpha)
     return -grad * alpha, grad
 
 
@@ -75,14 +83,18 @@ def rsub_backward(grad_output, alpha=1, *, self_dtype=None, other_dtype=None):
         outputs["out0"] = torch.empty_like(grad_output, dtype=self_dtype)
     if other_dtype is not None and other_dtype != grad_output.dtype:
         outputs["out1"] = torch.empty_like(grad_output, dtype=other_dtype)
-    return rsub_backward_kernel(grad_output, alpha, **outputs)
+    return rsub_backward_kernel(
+        grad_output, *kernel_numbers(grad_output.dtype, alpha), **outputs
+    )
 
 
 class RsubTensorAutogradFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, A, B, alpha):
         ctx.alpha = alpha
-        result = rsub_func(A, B, alpha)
+        result = rsub_func(
+            A, B, *kernel_numbers(torch.promote_types(A.dtype, B.dtype), alpha)
+        )
         # Autograd reduces broadcast gradients before casting them to the input dtype.
         ctx.self_dtype = (
             A.dtype if A.requires_grad and A.shape == result.shape else None
@@ -108,7 +120,7 @@ class RsubScalarAutogradFunction(torch.autograd.Function):
     def forward(ctx, A, B, alpha):
         ctx.alpha = alpha
         ctx.self_dtype = A.dtype
-        return rsub_func_tensor_scalar(A, B, alpha)
+        return rsub_func_tensor_scalar(A, *kernel_numbers(A.dtype, B, alpha))
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -123,7 +135,8 @@ def rsub_tensor(A, B, *, alpha=1):
     )
     if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
         return RsubTensorAutogradFunction.apply(A, B, alpha)
-    return rsub_func(A, B, alpha)
+    dtype = torch.promote_types(A.dtype, B.dtype)
+    return rsub_func(A, B, *kernel_numbers(dtype, alpha))
 
 
 def rsub_scalar(A, B, alpha=1):
@@ -136,4 +149,4 @@ def rsub_scalar(A, B, alpha=1):
     )
     if torch.is_grad_enabled() and A.requires_grad:
         return RsubScalarAutogradFunction.apply(A, B, alpha)
-    return rsub_func_tensor_scalar(A, B, alpha)
+    return rsub_func_tensor_scalar(A, *kernel_numbers(A.dtype, B, alpha))

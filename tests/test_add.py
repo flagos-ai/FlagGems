@@ -575,3 +575,59 @@ def test_add_inplace_cpu_scalar_destination_stays_on_cpu():
     with pytest.raises(RuntimeError, match="same device"):
         flag_gems.add_(destination, other)
     utils.gems_assert_equal(destination, torch.tensor(3.0))
+
+
+# A backend that replaces one of these operators with an implementation of its
+# own keeps it: the float64 paths below are those of the generic operators.
+_generic_float64 = pytest.mark.skipif(
+    any("runtime.backend" in op.__module__ for op in (flag_gems.add, flag_gems.add_)),
+    reason="this backend replaces add with its own implementation",
+)
+
+
+@utils._SKIP_FP64
+@pytest.mark.add
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("number", utils.FLOAT64_NUMBERS)
+@_generic_float64
+def test_add_float64_number(shape, number):
+    """A Python number next to a float64 tensor is added as the double it is."""
+    inp = torch.randn(shape, dtype=torch.float64, device=flag_gems.device)
+    reference = inp.cpu()
+
+    utils.gems_assert_double(flag_gems.add(inp, number), torch.add(reference, number))
+    utils.gems_assert_double(flag_gems.add(number, inp), torch.add(number, reference))
+
+    res_out = flag_gems.add_(inp, number)
+    assert res_out is inp
+    utils.gems_assert_double(res_out, reference.add_(number))
+
+
+@utils._SKIP_FP64
+@pytest.mark.add
+@pytest.mark.parametrize("alpha", [0.1, 1e100])
+@_generic_float64
+def test_add_float64_alpha(alpha):
+    """alpha is a double next to float64 tensors, in the result and in the gradient."""
+    inp1 = torch.randn((16, 7), dtype=torch.float64, device=flag_gems.device)
+    inp2 = torch.randn((16, 7), dtype=torch.float64, device=flag_gems.device)
+    ref1, ref2 = inp1.cpu(), inp2.cpu()
+
+    res_out = flag_gems.add(inp1, inp2, alpha=alpha)
+    utils.gems_assert_double(res_out, torch.add(ref1, ref2, alpha=alpha))
+    res_out = flag_gems.add(inp1, 0.1, alpha=alpha)
+    utils.gems_assert_double(res_out, torch.add(ref1, 0.1, alpha=alpha))
+
+    given = torch.randn((16, 7), dtype=torch.float64, device=flag_gems.device)
+    inp1.requires_grad_()
+    inp2.requires_grad_()
+    inputs = (inp1, inp2)
+    grads = torch.autograd.grad(flag_gems.add(inp1, inp2, alpha=alpha), inputs, given)
+    ref1.requires_grad_()
+    ref2.requires_grad_()
+    ref_inputs = (ref1, ref2)
+    ref_grads = torch.autograd.grad(
+        torch.add(ref1, ref2, alpha=alpha), ref_inputs, given.cpu()
+    )
+    for grad, ref_grad in zip(grads, ref_grads):
+        utils.gems_assert_double(grad, ref_grad)

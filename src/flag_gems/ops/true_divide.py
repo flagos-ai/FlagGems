@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.div import true_divide as _div_true_divide
+from flag_gems.utils.float64_scalar import double_from_bits, kernel_numbers
 
 logger = logging.getLogger(__name__)
 
@@ -67,20 +68,25 @@ def _div_flat_kernel(
         base = pid * BLOCK
         step = tl.num_programs(0) * BLOCK
 
+    # The smaller types are divided in float32, as ATen does; float64 keeps its digits.
+    compute: tl.constexpr = (
+        tl.float64 if out_ptr.dtype.element_ty == tl.float64 else tl.float32
+    )
+
     for start in range(base, n, step):
         offs = start + arange
         mask = offs < n
 
         if A_SCALAR:
-            a = a_val
+            a = double_from_bits(a_val) if compute == tl.float64 else a_val
         else:
             a = tl.load(a_ptr + offs, mask=mask, other=0.0)
         if B_SCALAR:
-            b = b_val
+            b = double_from_bits(b_val) if compute == tl.float64 else b_val
         else:
             b = tl.load(b_ptr + offs, mask=mask, other=0.0)
 
-        r = a.to(tl.float32) / b.to(tl.float32)
+        r = a.to(compute) / b.to(compute)
         tl.store(out_ptr + offs, r.to(out_ptr.dtype.element_ty), mask=mask)
 
 
@@ -133,6 +139,10 @@ def _div_general_kernel(
     arange = tl.arange(0, BLOCK).to(tl.int64)
     base = pid.to(tl.int64) * BLOCK
     step = tl.num_programs(0).to(tl.int64) * BLOCK
+
+    compute: tl.constexpr = (
+        tl.float64 if out_ptr.dtype.element_ty == tl.float64 else tl.float32
+    )
 
     for start in range(base, n, step):
         tid = start + arange
@@ -187,15 +197,15 @@ def _div_general_kernel(
         )
 
         if A_SCALAR:
-            a = a_val
+            a = double_from_bits(a_val) if compute == tl.float64 else a_val
         else:
             a = tl.load(a_ptr + a_off, mask=mask, other=0.0)
         if B_SCALAR:
-            b = b_val
+            b = double_from_bits(b_val) if compute == tl.float64 else b_val
         else:
             b = tl.load(b_ptr + b_off, mask=mask, other=0.0)
 
-        r = a.to(tl.float32) / b.to(tl.float32)
+        r = a.to(compute) / b.to(compute)
         tl.store(out_ptr + o_off, r.to(out_ptr.dtype.element_ty), mask=mask)
 
 
@@ -268,8 +278,11 @@ def run(self, other, *, out=None):
         else:
             flat = tuple(other.shape) == shape and other.is_contiguous()
 
-    a_val = 0.0 if a_is_tensor else float(self)
-    b_val = 0.0 if b_is_tensor else float(other)
+    a_val, b_val = kernel_numbers(
+        dest.dtype,
+        0.0 if a_is_tensor else float(self),
+        0.0 if b_is_tensor else float(other),
+    )
     a_arg = self if a_is_tensor else dest
     b_arg = other if b_is_tensor else dest
 
