@@ -620,3 +620,28 @@ def test_add_inplace_cpu_scalar_destination_stays_on_cpu():
     with pytest.raises(RuntimeError, match="same device"):
         flag_gems.add_(destination, other)
     utils.gems_assert_equal(destination, torch.tensor(3.0))
+
+
+@pytest.mark.add_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin regression")
+@pytest.mark.parametrize("transpose", [True, False])
+def test_add_backward_layout_and_broadcast_precision(transpose):
+    device = flag_gems.device
+    if transpose:
+        a = torch.ones((1, 3), device=device)
+        b = torch.ones((2, 3), device=device)
+        g = torch.arange(1.0, 7.0, device=device).reshape(3, 2).t()
+        alpha = 2
+    else:
+        a = torch.ones((2,), device=device)
+        b = torch.ones((1,), dtype=torch.float16, device=device)
+        g = torch.tensor([65536.0, -65536.0], device=device)
+        alpha = 1
+    refs = [utils.to_reference(x.detach()).requires_grad_() for x in (a, b)]
+    inputs = [x.requires_grad_() for x in (a, b)]
+    expected = torch.autograd.grad(
+        torch.add(*refs, alpha=alpha), refs, utils.to_reference(g)
+    )
+    actual = torch.autograd.grad(flag_gems.add(*inputs, alpha=alpha), inputs, g)
+    for got, want in zip(actual, expected):
+        utils.gems_assert_equal(got, want)

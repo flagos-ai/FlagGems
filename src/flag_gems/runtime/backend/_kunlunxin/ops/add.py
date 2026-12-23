@@ -20,6 +20,7 @@ import triton.language as tl
 from _kunlunxin.utils.bf16_fast_store import bf16_fast_store
 
 from flag_gems.ops.add import _add_backward_impl
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.arithmetic_contracts import (
     normalize_binary_devices,
     validate_alpha,
@@ -268,6 +269,7 @@ def _add_backward_scale_kernel(X, OUT, n, alpha, BLOCK: tl.constexpr):
 
 def _add_backward_scaled(grad_output, alpha, out_dtype=None):
     """Allocate and fill grad_output * alpha with one tuned launch."""
+    grad_output = grad_output.contiguous()
     if out_dtype is None:
         out_dtype = grad_output.dtype
     if out_dtype == grad_output.dtype:
@@ -279,8 +281,6 @@ def _add_backward_scaled(grad_output, alpha, out_dtype=None):
     n = grad_output.numel()
     if n == 0:
         return grad_other
-    if not grad_output.is_contiguous():
-        grad_output = grad_output.contiguous()
     dtype = grad_output.dtype
     max_block = _ADD_BWD_MAX_BLOCK.get(dtype, _ADD_BWD_MAX_BLOCK.get(out_dtype, 65536))
     block = max_block if n >= max_block else max(1024, triton.next_power_of_2(n))
@@ -289,6 +289,18 @@ def _add_backward_scaled(grad_output, alpha, out_dtype=None):
     # lowering costs more host time than it saves on a single tile.
     if out_dtype == torch.bfloat16 and n > block:
         with bf16_fast_store(out_dtype):
+            with torch_device_fn.device(grad_output.device):
+                _add_backward_scale_kernel[grid](
+                    grad_output,
+                    grad_other,
+                    n,
+                    float(alpha),
+                    BLOCK=block,
+                    num_warps=8,
+                    buffer_size_limit=2048,
+                )
+    else:
+        with torch_device_fn.device(grad_output.device):
             _add_backward_scale_kernel[grid](
                 grad_output,
                 grad_other,
@@ -298,16 +310,6 @@ def _add_backward_scaled(grad_output, alpha, out_dtype=None):
                 num_warps=8,
                 buffer_size_limit=2048,
             )
-    else:
-        _add_backward_scale_kernel[grid](
-            grad_output,
-            grad_other,
-            n,
-            float(alpha),
-            BLOCK=block,
-            num_warps=8,
-            buffer_size_limit=2048,
-        )
     return grad_other
 
 
@@ -370,14 +372,12 @@ class AddFunction(torch.autograd.Function):
         # same-shape case; with create_graph=True the wrapper node keeps the
         # graph connected instead of returning a bare kernel allocation.
         if (self_bcast or other_bcast) and not grad_output.is_complex():
-            grad_self = None
-            if needs_self:
-                grad_self = grad_output
-                if ctx.self_dtype != grad_output.dtype:
-                    grad_self = grad_self.to(ctx.self_dtype)
-            grad_other = None
-            if needs_other:
-                grad_other = _scale_add_grad(grad_output, ctx.alpha, ctx.other_dtype)
+            # Reduce before casting to the input dtype: large values can
+            # cancel in FP32 even when each would overflow in FP16.
+            grad_self = grad_output if needs_self else None
+            grad_other = (
+                _scale_add_grad(grad_output, ctx.alpha) if needs_other else None
+            )
             return grad_self, grad_other, None
 
         if (
