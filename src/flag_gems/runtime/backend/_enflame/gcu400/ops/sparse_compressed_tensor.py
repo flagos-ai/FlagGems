@@ -75,6 +75,8 @@ import os
 import threading
 
 import torch
+import triton
+import triton.language as tl
 
 logger = logging.getLogger(__name__)
 
@@ -152,6 +154,198 @@ def _infer_size(compressed_indices, plain_indices, values, layout):
     return list(batch) + [rows, cols]
 
 
+def _f32_alias(t):
+    """Re-type a float64 tensor to float32 over the same GCU payload storage."""
+    if t.dtype is not torch.float64:
+        return t
+    alias = torch.empty(0, dtype=torch.float32, device=t.device)
+    alias.set_(
+        t.untyped_storage(), t.storage_offset(), tuple(t.shape), tuple(t.stride())
+    )
+    return alias
+
+
+@triton.jit
+def _compressed_to_dense_kernel(
+    comp_ptr,
+    plain_ptr,
+    values_ptr,
+    out_ptr,
+    ncols,
+    v_stride,
+    ROW_COMPRESSED: tl.constexpr,
+):
+    line = tl.program_id(0)
+    start = tl.load(comp_ptr + line)
+    end = tl.load(comp_ptr + line + 1)
+    for k in range(start, end):
+        p = tl.load(plain_ptr + k)
+        v = tl.load(values_ptr + k * v_stride)
+        if ROW_COMPRESSED:
+            off = line * ncols + p
+        else:
+            off = p * ncols + line
+        tl.store(out_ptr + off, v)
+
+
+@triton.jit
+def _compressed_to_dense_grad_kernel(
+    comp_ptr,
+    plain_ptr,
+    grad_out_ptr,
+    grad_values_ptr,
+    ncols,
+    ROW_COMPRESSED: tl.constexpr,
+):
+    line = tl.program_id(0)
+    start = tl.load(comp_ptr + line)
+    end = tl.load(comp_ptr + line + 1)
+    for k in range(start, end):
+        p = tl.load(plain_ptr + k)
+        if ROW_COMPRESSED:
+            off = line * ncols + p
+        else:
+            off = p * ncols + line
+        g = tl.load(grad_out_ptr + off)
+        tl.store(grad_values_ptr + k, g)
+
+
+class _SparseCompressedToDense(torch.autograd.Function):
+    """Differentiable to_dense for 2-D CSR/CSC tensors on the GCU device.
+
+    Native to_dense backward converts the compressed tensor back to sparse COO
+    through aten::_to_sparse.sparse_dim, which torch_gcu does not implement
+    for the SparseCsr dispatch key. The scatter and its transpose gather are
+    done by the Triton kernels above instead.
+    """
+
+    @staticmethod
+    def forward(ctx, values, compressed, plain, row_compressed, nrows, ncols, stride):
+        comp32 = compressed.contiguous().to(torch.int32)
+        plain32 = plain.contiguous().to(torch.int32)
+        dense = torch.zeros((nrows, ncols), dtype=values.dtype, device=values.device)
+        if plain32.numel() > 0 and comp32.numel() > 1:
+            grid = (int(comp32.numel()) - 1,)
+            _compressed_to_dense_kernel[grid](
+                comp32,
+                plain32,
+                _f32_alias(values),
+                _f32_alias(dense),
+                ncols,
+                stride,
+                ROW_COMPRESSED=row_compressed,
+            )
+        ctx.save_for_backward(comp32, plain32)
+        ctx.row_compressed = row_compressed
+        ctx.ncols = ncols
+        ctx.values_shape = values.shape
+        return dense
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        comp32, plain32 = ctx.saved_tensors
+        grad_out = grad_out.contiguous()
+        grad_values = torch.empty(
+            ctx.values_shape, dtype=grad_out.dtype, device=grad_out.device
+        )
+        if plain32.numel() > 0 and comp32.numel() > 1:
+            grid = (int(comp32.numel()) - 1,)
+            _compressed_to_dense_grad_kernel[grid](
+                comp32,
+                plain32,
+                _f32_alias(grad_out),
+                _f32_alias(grad_values),
+                ctx.ncols,
+                ROW_COMPRESSED=ctx.row_compressed,
+            )
+        return grad_values, None, None, None, None, None, None
+
+
+def _attach_to_dense(sparse, values, compressed, plain, layout, size):
+    if (
+        layout not in (_SPARSE_CSR, _SPARSE_CSC)
+        or values.dim() != 1
+        or values.device.type == "cpu"
+        or size is None
+        or len(size) != 2
+    ):
+        return
+    nrows, ncols = int(size[0]), int(size[1])
+    row_compressed = layout in _CROW_LAYOUTS
+    stride = int(values.stride(0))
+
+    def _to_dense(*args, **kwargs):
+        if not args and not kwargs and torch.is_grad_enabled() and sparse.requires_grad:
+            return _SparseCompressedToDense.apply(
+                values, compressed, plain, row_compressed, nrows, ncols, stride
+            )
+        return torch.Tensor.to_dense(sparse, *args, **kwargs)
+
+    try:
+        sparse.to_dense = _to_dense
+    except (AttributeError, TypeError):
+        logger.debug("GEMS_ENFLAME_GCU400 could not attach to_dense shim")
+
+
+def _construct_compressed_tensor(
+    compressed_indices,
+    plain_indices,
+    values,
+    size,
+    dtype,
+    layout,
+    device,
+    pin_memory=False,
+):
+    """Assemble through the layout factory without re-entering the ATen overload."""
+    kwargs = {"dtype": dtype, "device": device}
+    # Omitting size (rather than passing None) selects native size inference.
+    if size is not None:
+        kwargs["size"] = size
+    if pin_memory is not False:
+        kwargs["pin_memory"] = pin_memory
+    # The layout factories dispatch back to aten::sparse_compressed_tensor.
+    # Exclude only our backend's Autograd kernel while assembling so this
+    # internal call reaches the native constructor instead of recursing.
+    import flag_gems
+
+    autograd_key = torch._C._dispatch_key_parse(
+        f"Autograd{flag_gems.backend_info.dispatch_key}"
+    )
+    was_excluded = torch._C._dispatch_tls_is_dispatch_key_excluded(autograd_key)
+    torch._C._dispatch_tls_set_dispatch_key_excluded(autograd_key, True)
+    try:
+        return _FACTORY[layout](compressed_indices, plain_indices, values, **kwargs)
+    finally:
+        torch._C._dispatch_tls_set_dispatch_key_excluded(autograd_key, was_excluded)
+
+
+class _SparseCompressedTensor(torch.autograd.Function):
+    """sparse_compressed_tensor backward matching ATen: the values tensor is
+    differentiable (its gradient is the gradient of the output's values,
+    gathered in order); the integer index tensors are non-differentiable."""
+
+    @staticmethod
+    def forward(
+        ctx, compressed_indices, plain_indices, values, size, dtype, layout, device
+    ):
+        ctx.save_for_backward(values)
+        with torch.no_grad():
+            return _construct_compressed_tensor(
+                compressed_indices, plain_indices, values, size, dtype, layout, device
+            )
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (values,) = ctx.saved_tensors
+        grad_values = grad_ci = grad_pi = None
+        if ctx.needs_input_grad[2]:
+            # The output is a sparse tensor holding the values directly; its
+            # values' gradient is exactly the values gradient.
+            grad_values = grad_output.values()
+        return grad_ci, grad_pi, grad_values, None, None, None, None
+
+
 def sparse_compressed_tensor(
     compressed_indices,
     plain_indices,
@@ -166,16 +360,16 @@ def sparse_compressed_tensor(
     """Build a sparse compressed tensor from its component buffers.
 
     Mirrors ``aten::sparse_compressed_tensor.comp_plain_value[_size]``:
-    ``layout`` is mandatory and must be one of csr/csc/bsr/bsc, ``dtype`` is
-    never inferred from ``values`` (the ATen factory defaults it to float32 and
-    rejects a mismatch), and ``values`` is retained by reference.
+    ``layout`` is mandatory and must be one of csr/csc/bsr/bsc, ``dtype``
+    defaults to ``values.dtype`` and rejects a mismatch, and ``values`` is
+    retained by reference.
     """
     logger.debug("GEMS_ENFLAME_GCU400 SPARSE_COMPRESSED_TENSOR")
     # Subscript rather than dict.get(): it avoids a Python-level bound-method
     # call on the hot path, and the KeyError/TypeError path is cold (only the
     # negative cases arrive here).
     try:
-        factory = _FACTORY[layout]
+        _FACTORY[layout]
     except (KeyError, TypeError):
         try:
             got = _LAYOUT_NAMES.get(layout, str(layout).replace("torch.", ""))
@@ -186,9 +380,10 @@ def sparse_compressed_tensor(
             " but got " + got
         ) from None
 
-    # dtype is never inferred from values: the factory defaults to float32 and
-    # requires values.dtype to match the requested dtype exactly.
-    requested = _FLOAT32 if dtype is None else dtype
+    # dtype is inferred from values when omitted, matching the native
+    # ``torch.sparse_compressed_tensor`` binding; an explicit dtype must match
+    # values.dtype exactly (the ATen factory rejects a mismatch).
+    requested = values.dtype if dtype is None else dtype
     if values.dtype is not requested:
         raise RuntimeError(
             "dtype of values (%s) must match dtype of sparse tensor (%s)"
@@ -197,6 +392,13 @@ def sparse_compressed_tensor(
                 str(requested).rsplit(".", 1)[-1],
             )
         )
+
+    target_device = values.device if device is None else torch.device(device)
+    if target_device.type != "cpu":
+        if compressed_indices.device != target_device:
+            compressed_indices = compressed_indices.to(target_device)
+        if plain_indices.device != target_device:
+            plain_indices = plain_indices.to(target_device)
 
     # The common case is an explicit list, which the first test resolves with a
     # single comparison; the inference overload and the remaining sequence types
@@ -208,27 +410,35 @@ def sparse_compressed_tensor(
         elif type(size) is not tuple:
             size = list(size)
 
-    # The timed path is pure host dispatch between two CUDA events, so the call
-    # shape matters: passing device= explicitly (even when it is None) keeps the
-    # constructor off its own device-resolution path. ``pin_memory`` is omitted
-    # for its default, which the constructor itself treats as False.
-    if pin_memory is False:
-        return factory(
+    # Native ATen implements values autograd only for the explicit-size overload.
+    # Keep the no-size overload's NotImplemented graph semantics.
+    if torch.is_grad_enabled() and values.requires_grad and size is not None:
+        # Route grad-requiring calls through the autograd Function: the values
+        # gradient is the gradient of the output's values, gathered in order;
+        # the integer index tensors are non-differentiable.  The ATen factory
+        # resolves device=None lazily and then rejects same-device index
+        # buffers, so pass the values device explicitly.
+        out = _SparseCompressedTensor.apply(
             compressed_indices,
             plain_indices,
             values,
             size,
-            dtype=requested,
-            device=device,
+            requested,
+            layout,
+            target_device,
         )
-    return factory(
+        _attach_to_dense(out, values, compressed_indices, plain_indices, layout, size)
+        return out
+
+    return _construct_compressed_tensor(
         compressed_indices,
         plain_indices,
         values,
         size,
-        dtype=requested,
-        device=device,
-        pin_memory=pin_memory,
+        requested,
+        layout,
+        device,
+        pin_memory,
     )
 
 

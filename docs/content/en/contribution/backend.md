@@ -27,6 +27,8 @@ weight: 40
 The `flag_gems` accelerated operators library from the *FlagGems* project can be used on multiple backends.
 If you are a chip vendor and wish to contribute backend-specific optimizations for your hardware,
 you can use this documentation to integrate the optimizations into *FlagGems*.
+For operator optimization and reuse within an existing backend, see
+[Backend specialization and code reuse](backend-specialization.md).
 
 ## 2. Create a backend directory
 

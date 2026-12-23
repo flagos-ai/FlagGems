@@ -114,10 +114,12 @@ def test_take_backward_repeated_indices(dtype=torch.float32):
 def test_take_backward_negative_indices(dtype):
     inp = torch.randn((8,), dtype=dtype, device=flag_gems.device).requires_grad_()
     ref_inp = utils.to_reference(inp, True)
+    if flag_gems.vendor_name == "ascend":
+        ref_inp = ref_inp.cpu()
     index = torch.tensor(
         [0, -1, 2, -3, 2, -1, -8], dtype=torch.int64, device=flag_gems.device
     )
-    ref_index = utils.to_reference(index, True).long()
+    ref_index = index.to(ref_inp.device)
 
     ref_out = torch.take(ref_inp, ref_index)
     res_out = flag_gems.take(inp, index)
@@ -128,7 +130,7 @@ def test_take_backward_negative_indices(dtype):
         dtype=dtype,
         device=flag_gems.device,
     )
-    ref_grad = utils.to_reference(out_grad, True)
+    ref_grad = out_grad.to(device=ref_inp.device, dtype=ref_inp.dtype)
     ref_in_grad = torch.autograd.grad(ref_out, ref_inp, ref_grad)[0]
     res_in_grad = torch.autograd.grad(res_out, inp, out_grad)[0]
 
