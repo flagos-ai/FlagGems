@@ -14,8 +14,8 @@
 
 import logging
 
-from flag_gems.ops._sort_impl import SortImplOptions, sort_stable_impl
-from flag_gems.ops._sort_utils import SortTuning
+from flag_gems.utils.sort_impl import SortImplOptions, sort_stable_impl
+from flag_gems.utils.sort_utils import SortTuning
 
 logger = logging.getLogger(__name__)
 

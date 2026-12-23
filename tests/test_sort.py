@@ -20,6 +20,10 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+def _sort_stable(inp, dim=-1, descending=False):
+    return flag_gems.sort_stable(inp, stable=True, dim=dim, descending=descending)
+
+
 @pytest.mark.sort
 @pytest.mark.parametrize("batch_size", [4, 8])
 @pytest.mark.parametrize(
@@ -54,7 +58,7 @@ def test_sort(batch_size, hiddensize, descending, dtype, dim):
 
 
 @pytest.mark.sort
-@pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
+@pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 def test_sort_scalar(op):
     inp = torch.tensor(3.0, device=flag_gems.device)
     ref_value, ref_index = torch.sort(inp)
@@ -66,7 +70,7 @@ def test_sort_scalar(op):
 
 
 @pytest.mark.sort
-@pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
+@pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 @pytest.mark.parametrize("shape,dim", [((4, 0), -1), ((4, 0), 0), ((0, 4), 0)])
 def test_sort_empty(op, shape, dim):
     inp = torch.empty(shape, device=flag_gems.device)
@@ -79,7 +83,7 @@ def test_sort_empty(op, shape, dim):
 
 
 @pytest.mark.sort
-@pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
+@pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 @pytest.mark.parametrize("dim", [2, -3])
 def test_sort_invalid_dim(op, dim):
     inp = torch.empty((2, 2), device=flag_gems.device)
@@ -89,7 +93,7 @@ def test_sort_invalid_dim(op, dim):
 
 
 @pytest.mark.sort_stable
-@pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
+@pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 @pytest.mark.parametrize("shape,dim", [((), -1), ((1,), 0), ((4, 1), -1), ((1, 4), 0)])
 def test_sort_singleton_does_not_alias_input(op, shape, dim):
     inp = torch.empty(shape, device=flag_gems.device).fill_(7)
@@ -104,7 +108,7 @@ def test_sort_singleton_does_not_alias_input(op, shape, dim):
 
 
 @pytest.mark.sort_stable
-@pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
+@pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 def test_sort_singleton_noncontiguous_input(op):
     base = torch.arange(6, device=flag_gems.device, dtype=torch.float32).reshape(
         2, 1, 3
@@ -133,9 +137,7 @@ def test_sort_rejects_oversized_logical_extent(shape, dim):
 
 @pytest.mark.sort
 def test_packed_merge_reuses_int64_index_buffer():
-    from flag_gems.ops._sort_utils import (  # noqa: flag_gems_dispatch
-        packed_merge_buffers,
-    )
+    from flag_gems.utils.sort_utils import packed_merge_buffers
 
     indices = torch.empty((2, 4096), dtype=torch.int64, device=flag_gems.device)
     keys, next_keys = packed_merge_buffers(2, 4096, torch.int64, indices, 512)
@@ -165,7 +167,7 @@ def test_sort_preserves_signed_zero_bits(dtype, descending):
 
 @pytest.mark.sort
 @pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="Mthreads merge path")
-@pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
+@pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 @pytest.mark.parametrize("descending", [False, True])
 def test_mthreads_fp32_merge_matches_native_nan_and_signed_zero(op, descending):
     n = 2049
@@ -210,7 +212,7 @@ def _make_nan_payload_input(n, dtype):
 
 
 @pytest.mark.sort
-@pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
+@pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 @pytest.mark.parametrize(
     "dtype,n",
     [
@@ -272,7 +274,7 @@ def _make_hygon_radix32_input():
 
 @pytest.mark.sort
 @pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon Radix32 path")
-@pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
+@pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 @pytest.mark.parametrize("descending", [False, True])
 def test_hygon_radix32_preserves_nan_and_signed_zero(op, descending):
     from flag_gems.runtime.backend._hygon.ops.sort import HYGON_SORT_TUNING
@@ -330,7 +332,7 @@ def _make_metax_radix_input():
 
 @pytest.mark.sort
 @pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="Metax Radix path")
-@pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
+@pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 @pytest.mark.parametrize("descending", [False, True])
 def test_metax_radix_preserves_nan_and_signed_zero(op, descending):
     inp = _make_metax_radix_input()
@@ -348,7 +350,7 @@ def test_metax_radix_preserves_nan_and_signed_zero(op, descending):
 
 @pytest.mark.sort
 @pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="Metax dense int64 merge")
-@pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
+@pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 @pytest.mark.parametrize("descending", [False, True])
 def test_metax_dense_int64_merge_large_row_ties(op, descending):
     n = 8192
@@ -365,14 +367,12 @@ def test_metax_dense_int64_merge_large_row_ties(op, descending):
 
 @pytest.mark.sort
 @pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon long-wide path")
-@pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
+@pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int32])
 @pytest.mark.parametrize("descending", [False, True])
 def test_hygon_long_wide_int64_key_path(op, dtype, descending):
-    from flag_gems.ops._sort_utils import (  # noqa: flag_gems_dispatch
-        packed_merge_buffers,
-    )
     from flag_gems.runtime.backend._hygon.ops.sort import HYGON_SORT_TUNING
+    from flag_gems.utils.sort_utils import packed_merge_buffers
 
     n = 65536
     rows = 17
@@ -421,7 +421,9 @@ def test_sort_stable(batch_size, hiddensize, descending, dtype, dim):
         ref_y, dim=dim, stable=True, descending=descending
     )
 
-    res_value, res_index = flag_gems.sort_stable(y, dim=dim, descending=descending)
+    res_value, res_index = flag_gems.sort_stable(
+        y, stable=True, dim=dim, descending=descending
+    )
 
     utils.gems_assert_close(res_value, ref_value, dtype)
     utils.gems_assert_equal(res_index, ref_index)

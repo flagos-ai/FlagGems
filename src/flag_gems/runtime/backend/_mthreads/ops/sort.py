@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from flag_gems.ops._sort_impl import (
+from flag_gems.utils.sort_impl import (
     RADIX_DUAL_INPLACE,
     SORT_KEY_MUSA,
     SortImplOptions,
     sort_stable_impl,
 )
-from flag_gems.ops._sort_utils import SortTuning
+from flag_gems.utils.sort_utils import SortTuning
 
 from .argsort import _argsort_merge_entry as _mthreads_argsort_merge_entry
 

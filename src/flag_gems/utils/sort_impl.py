@@ -19,12 +19,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops._sort_utils import (
-    normalize_sort_dim,
-    packed_merge_buffers,
-    sort_singleton_kernel,
-    validate_sort_extent,
-)
 from flag_gems.ops.argsort import (
     _argsort_merge_entry,
     _argsort_partner,
@@ -35,6 +29,12 @@ from flag_gems.ops.argsort import (
 )
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.sort_utils import (
+    normalize_sort_dim,
+    packed_merge_buffers,
+    sort_singleton_kernel,
+    validate_sort_extent,
+)
 
 logger = logging.getLogger(__name__)
 

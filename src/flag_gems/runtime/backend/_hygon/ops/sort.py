@@ -12,8 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from flag_gems.ops._sort_impl import RADIX_DUAL_SPLIT, SortImplOptions, sort_stable_impl
-from flag_gems.ops._sort_utils import SortTuning
+from flag_gems.utils.sort_impl import (
+    RADIX_DUAL_SPLIT,
+    SortImplOptions,
+    sort_stable_impl,
+)
+from flag_gems.utils.sort_utils import SortTuning
 
 HYGON_SORT_TUNING = SortTuning(
     radix32_warps=2,
