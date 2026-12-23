@@ -343,10 +343,6 @@ def _flash_attention_forward_input_fn(config, dtype, device):
         )
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
 @pytest.mark.underscore_flash_attention_forward
 def test__flash_attention_forward():
     bench = FlashAttentionForwardBenchmark(

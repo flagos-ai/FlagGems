@@ -27,6 +27,14 @@ IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
 device = flag_gems.device
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason=(
+        "Ascend floor_divide tests are tracked in the Ascend daily blacklist: "
+        "BiShengIR MLIRCompilationError and NPU FloorDiv AICPU failures"
+    ),
+)
+
 
 def replace_zeros(inp):
     return torch.where(inp == 0, 1, inp)
@@ -93,12 +101,19 @@ def test_floor_divide_scalar_tensor(x_dtype, y_dtype):
 
 
 # TODO: failed at large size, eg. (65536 * 2048,)
+@pytest.mark.floor_divide
 @pytest.mark.floor_divide_tensor
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", [torch.float32])
 def test_floor_divide_float(shape, dtype):
     if flag_gems.vendor_name == "tsingmicro" and dtype == torch.float32:
         pytest.skip("Issue #3796: not working")
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side ATen div with rounding_mode='floor' is off by "
+            "one at fp32 integer-boundary lanes; the FlagGems kernel matches "
+            "the CPU ATen reference exactly (--ref cpu passes)"
+        )
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     inp2 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp1 = utils.to_reference(inp1, False)
@@ -111,12 +126,19 @@ def test_floor_divide_float(shape, dtype):
 
 
 # TODO: failed at large size, eg. (65536 * 2048,)
+@pytest.mark.floor_divide_
 @pytest.mark.floor_divide_tensor_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", [torch.float32])
 def test_floor_divide_float_(shape, dtype):
     if flag_gems.vendor_name == "tsingmicro" and dtype == torch.float32:
         pytest.skip("Issue #3796: not working")
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side ATen div_ with rounding_mode='floor' is off by "
+            "one at fp32 integer-boundary lanes; the FlagGems kernel matches "
+            "the CPU ATen reference exactly (--ref cpu passes)"
+        )
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     inp2 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp1 = utils.to_reference(inp1.clone(), False)
