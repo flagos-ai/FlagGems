@@ -21,6 +21,8 @@ from . import accuracy_utils as utils
 
 pytestmark = [
     pytest.mark.native_layer_norm,
+    # The PR test selector also uses the implementation filename, layernorm.py.
+    pytest.mark.layernorm,
     pytest.mark.skipif(
         flag_gems.vendor_name != "hygon", reason="Hygon moments regression"
     ),

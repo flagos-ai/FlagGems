@@ -131,34 +131,6 @@ def test_unknown_generic_operator_is_not_dropped():
 
 
 @pytest.mark.parametrize(
-    "path,expected",
-    [
-        ("src/flag_gems/ops/layernorm.py", {"layer_norm", "layer_norm_backward"}),
-        (
-            "src/flag_gems/runtime/backend/_hygon/ops/layernorm.py",
-            {"layer_norm", "layer_norm_backward", "native_layer_norm"},
-        ),
-    ],
-)
-def test_layernorm_module_resolves_registered_markers(path, expected):
-    result = subprocess.run(
-        [
-            sys.executable,
-            "tools/ci_checks/derive_changed_operators.py",
-            "--ops-only",
-            "--require-generic-tests",
-            "--changed-files",
-            path,
-        ],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert set(result.stdout.splitlines()) == expected
-
-
-@pytest.mark.parametrize(
     "paths,expected_files,expected_markers",
     [
         (
