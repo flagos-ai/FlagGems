@@ -15,6 +15,7 @@
 import importlib
 
 from ..utils.pointwise_dynamic import ModuleGenerator
+from ._conj import _conj
 from ._ctc_loss import _ctc_loss, _ctc_loss_out
 from ._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
 from ._flash_attention_forward import _flash_attention_forward
@@ -190,6 +191,7 @@ __all__ = [
     "_batch_norm_with_update_functional",
     "_cholesky_solve_helper",
     "_compute_linear_combination",
+    "_conj",
     "_conv_depthwise2d",
     "_ctc_loss",
     "_ctc_loss_out",
