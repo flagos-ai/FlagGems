@@ -180,13 +180,17 @@ gh workflow run review-stats.yaml \
   -f report_date_start=01/09/2026 -f report_date_end=30/09/2026
 ```
 
-## Other scheduled and PR-triggered workflows
+## PR inactivity lifecycle
 
-- `pr-patrol.yaml` runs on a daily `schedule` (`13 12 * * *`, **20:13 Beijing
-  time / 12:13 UTC**) and `workflow_dispatch` to classify open PRs, synchronize
-  labels and status cards, approve eligible pending CI runs, and refresh the
-  triage dashboard. Because it handles PR triage rather than test execution, it
-  is documented separately in [PR patrol](pr-patrol.md).
+`pr-patrol.yaml` runs daily at **20:13 Beijing time / 12:13 UTC** and supports
+manual runs. It classifies PRs, approves waiting CI, updates the dashboard, and
+sends inactivity reminders. Review/merge-ready PRs become stale after 60 inactive
+days; six actionable problem categories become stale after 30 inactive days
+following a reminder. Stale PRs close after 30 further inactive days from the
+stale warning. See [PR patrol](pr-patrol.md) for categories, reset rules, and dry runs.
+
+## Comment-triggered PR commands
+
 - `command.yaml` (`/test <operator>:<runner>`) and `fix-sort.yaml` (`/fix-sort`)
   are started by commenting on a pull request rather than by
   `workflow_dispatch` or a schedule, so they are documented in
