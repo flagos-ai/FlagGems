@@ -795,7 +795,6 @@ def test_unrelated_or_started_runs_are_never_approved(patrol, monkeypatch, chang
     [
         {"state": "closed"},
         {"draft": True},
-        {"author_association": "CONTRIBUTOR"},
         {"head": {"sha": "new", "repo": {"full_name": "contributor/fork"}}},
         {"head": {"sha": "abc", "repo": None}},
     ],
@@ -824,9 +823,20 @@ def test_action_required_after_jobs_ran_is_not_initial_approval(patrol, monkeypa
     assert request.call_count == 2
 
 
-@pytest.mark.parametrize("association", ["MEMBER", "CONTRIBUTOR", "NONE"])
-def test_no_ci_results_does_not_enable_auto_approval(patrol, monkeypatch, association):
-    request = Mock()
+@pytest.mark.parametrize(
+    "association", ["MEMBER", "CONTRIBUTOR", "NONE", "FIRST_TIME_CONTRIBUTOR"]
+)
+def test_pending_approval_does_not_depend_on_author_association(
+    patrol, monkeypatch, association
+):
+    request = Mock(
+        side_effect=[
+            {"workflow_runs": [waiting_run()]},
+            {"total_count": 0},
+            current_pr(author_association=association),
+            {},
+        ]
+    )
     monkeypatch.setattr(patrol, "github_request", request)
     assert (
         patrol.approve_pending_ci(
@@ -835,6 +845,18 @@ def test_no_ci_results_does_not_enable_auto_approval(patrol, monkeypatch, associ
             {**approval_pr(), "authorAssociation": association},
             "token",
             False,
+        )
+        == 1
+    )
+    assert request.call_args.args[0] == "POST"
+
+
+def test_draft_skips_approval_lookup(patrol, monkeypatch):
+    request = Mock()
+    monkeypatch.setattr(patrol, "github_request", request)
+    assert (
+        patrol.approve_pending_ci(
+            "owner", "repo", {**approval_pr(), "isDraft": True}, "token", False
         )
         == 0
     )
@@ -912,7 +934,7 @@ def test_run_query_paginates_and_keeps_filters(patrol, monkeypatch):
     assert request.call_args_list[1].args[1].endswith("page=2")
 
 
-def test_main_auto_approval_is_limited_to_first_time_category(
+def test_main_auto_approval_is_independent_of_status_category(
     patrol, monkeypatch, capsys
 ):
     prs = [{"number": 1}, {"number": 2}]
@@ -944,8 +966,10 @@ def test_main_auto_approval_is_limited_to_first_time_category(
     approve = Mock(return_value=2)
     monkeypatch.setattr(patrol, "approve_pending_ci", approve)
     assert patrol.main() == 0
-    approve.assert_called_once_with("owner", "repo", prs[0], "token", True)
-    assert "CI runs approved (planned): 2" in capsys.readouterr().out
+    assert approve.call_args_list == [
+        (("owner", "repo", pr, "token", True),) for pr in prs
+    ]
+    assert "CI runs approved (planned): 4" in capsys.readouterr().out
 
 
 def test_workflow_enables_first_time_approval_and_action_permission():
@@ -1281,4 +1305,82 @@ def test_manual_metadata_actions_count_but_bot_actions_do_not(patrol, kind):
     assert (
         patrol.last_human_activity(pr, [human, bot]).isoformat()
         == "2026-02-01T00:00:00+00:00"
+    )
+
+
+@pytest.mark.parametrize("ascend", [True, False])
+@pytest.mark.parametrize("kind", ["CheckRun", "StatusContext"])
+def test_ascend_failure_depends_on_vendor_label(patrol, ascend, kind):
+    name = "backend-tests / ascend-cann900 / test"
+    check = {
+        "__typename": kind,
+        "name": name,
+        "context": name,
+        "status": "COMPLETED",
+        "conclusion": "FAILURE",
+        "state": "FAILURE",
+    }
+    pr = classification_pr(
+        [check], labels={"nodes": [{"name": "vendor/Ascend"}] if ascend else []}
+    )
+    state, _, failures = patrol.summarize_checks(pr)
+    assert state == ("failed" if ascend else "ok")
+    assert bool(failures) is ascend
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "rule-check-required",
+        "backend-tests / metax / test",
+        "backend-tests / ascend-cann900 / setup",
+        "backend-tests / ascend-cann900 / test-extra",
+    ],
+)
+def test_ascend_exception_never_hides_other_checks(patrol, name):
+    pr = classification_pr(
+        [
+            {
+                "__typename": "CheckRun",
+                "name": name,
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+            }
+        ]
+    )
+    assert patrol.summarize_checks(pr)[0] == "failed"
+
+
+def test_ignored_ascend_failure_allows_review_but_preserves_other_failures(patrol):
+    from datetime import datetime, timezone
+
+    checks = [
+        {
+            "__typename": "CheckRun",
+            "name": "rule-check-required",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+        },
+        {
+            "__typename": "CheckRun",
+            "name": "backend-tests / ascend-cann900 / test",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+        },
+    ]
+    pr = classification_pr(checks, createdAt="2026-01-01T00:00:00Z")
+    assert (
+        patrol.classify_pr(pr, datetime.now(timezone.utc))[0] == "status/needs-review"
+    )
+    checks.append(
+        {
+            "__typename": "CheckRun",
+            "name": "other-tests",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+        }
+    )
+    assert (
+        patrol.classify_pr(classification_pr(checks), datetime.now(timezone.utc))[0]
+        == "status/ci-failed"
     )
