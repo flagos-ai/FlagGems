@@ -6,6 +6,18 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+def _reference_inputs(x, n):
+    if flag_gems.vendor_name == "kunlunxin":
+        # Kunlunxin advertises no fp64, so utils.to_reference(..., upcast=True)
+        # keeps float32 unless --ref cpu is used. PyTorch's float32
+        # implementation returns wrong values for some x near 1 (e.g.
+        # x = 0.9999999403953552 gives +1/-1/+1 for n = 8/9/10 instead of
+        # 17/19/21), while the float64 CPU reference matches the kernel.
+        # Compute that float64 CPU reference here, matching --ref cpu.
+        return x.cpu().to(torch.float64), n.cpu().to(torch.float64)
+    return utils.to_reference(x, True), utils.to_reference(n, True)
+
+
 # TODO: Reference GitHub issue for multi-backend support
 @pytest.mark.skipif(
     flag_gems.vendor_name not in ("nvidia", "thead", "enflame", "kunlunxin"),
@@ -22,8 +34,7 @@ def test_special_shifted_chebyshev_polynomial_w(shape, dtype):
     # Cover full supported range n ∈ [0, 10]
     inp2 = torch.randint(0, 11, shape, dtype=torch.int32, device=flag_gems.device)
 
-    ref_inp1 = utils.to_reference(inp1, True)
-    ref_inp2 = utils.to_reference(inp2, True)
+    ref_inp1, ref_inp2 = _reference_inputs(inp1, inp2)
 
     ref_out = torch.special.shifted_chebyshev_polynomial_w(ref_inp1, ref_inp2)
     res_out = flag_gems.special_shifted_chebyshev_polynomial_w(inp1, inp2)
@@ -46,8 +57,7 @@ def test_special_shifted_chebyshev_polynomial_w_non_finite():
     )
     n = torch.tensor([0, 0, 0, -1, -1, -1], dtype=torch.int32, device=flag_gems.device)
 
-    ref_inp1 = utils.to_reference(x, True)
-    ref_inp2 = utils.to_reference(n, True)
+    ref_inp1, ref_inp2 = _reference_inputs(x, n)
     ref_out = torch.special.shifted_chebyshev_polynomial_w(ref_inp1, ref_inp2)
     res_out = flag_gems.special_shifted_chebyshev_polynomial_w(x, n)
 
