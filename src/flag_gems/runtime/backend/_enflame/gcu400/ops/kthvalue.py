@@ -25,6 +25,9 @@ from flag_gems import runtime  # noqa: F401
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
+from .scatter import scatter
+from .zeros import zeros
+
 logger = logging.getLogger(__name__)
 
 
@@ -477,7 +480,7 @@ def _launch_rank_select(inp, k, out_shape):
     return y_vals.reshape(out_shape), y_idx.reshape(out_shape)
 
 
-def kthvalue(inp, k, dim=-1, keepdim=False):
+def _kthvalue_impl(inp, k, dim=-1, keepdim=False):
     """
     Returns the kth smallest elements and their indices along the given dimension.
 
@@ -581,6 +584,49 @@ def kthvalue(inp, k, dim=-1, keepdim=False):
     if original_dtype is not torch.float32:
         values = values.to(original_dtype)
     return values, indices
+
+
+class KthvalueFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, k, dim, keepdim):
+        ctx.dim = dim
+        ctx.keepdim = keepdim
+        ctx.input_size = tuple(inp.shape)
+        values, indices = _kthvalue_impl(inp, k, dim, keepdim)
+        ctx.save_for_backward(indices)
+        return values, indices
+
+    @staticmethod
+    def backward(ctx, grad_values, grad_indices):
+        (indices,) = ctx.saved_tensors
+        grad_input = kthvalue_backward(
+            grad_values, indices, ctx.input_size, ctx.dim, ctx.keepdim
+        )
+        return grad_input, None, None, None
+
+
+def kthvalue_backward(grad_values, indices, input_size, dim=-1, keepdim=False):
+    """Backward of ``kthvalue``.
+
+    ``values`` has no gradient: the k-th smallest element is picked by
+    position, so the ``indices`` (a long tensor of the selected slice) carries
+    the gradient of ``values``.
+    """
+    logger.debug("GEMS_ENFLAME_GCU400 KTHVALUE_BACKWARD")
+    d = dim % len(input_size)
+    idx = indices if keepdim else indices.unsqueeze(d)
+    grad = grad_values if keepdim else grad_values.unsqueeze(d)
+    return scatter(
+        zeros(tuple(input_size), dtype=grad_values.dtype, device=grad_values.device),
+        d,
+        idx,
+        grad,
+    )
+
+
+def kthvalue(inp, k, dim=-1, keepdim=False):
+    logger.debug("GEMS_ENFLAME_GCU400 KTHVALUE")
+    return KthvalueFunction.apply(inp, k, dim, keepdim)
 
 
 # ---------------------------------------------------------------------------

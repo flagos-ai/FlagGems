@@ -134,6 +134,12 @@ def _forward_config(n_elements, itemsize):
 
 def log_sigmoid_forward(A):
     logger.debug("GEMS_ENFLAME_GCU400 LOG_SIGMOID_FORWARD")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _LogSigmoidForwardFunction.apply(A)
+    return _log_sigmoid_forward_eager(A)
+
+
+def _log_sigmoid_forward_eager(A):
     if not (A.is_contiguous() and A.dtype in _FLAT_DTYPES):
         # Non-contiguous / non-float inputs. The generic public
         # log_sigmoid_forward is the same flat KernelGen shape as the pre-fix
@@ -143,6 +149,8 @@ def log_sigmoid_forward(A):
         # the only allowed host-side compute. exp(neg(abs(A))) reproduces the
         # aten backward-buffer contract exp(-|A|); log_sigmoid(A) is the value
         # the output carries. Lazy imports dodge the ops __init__ import cycle.
+        if A.dtype in _FLAT_DTYPES:
+            return _log_sigmoid_forward_eager(A.contiguous())
         from flag_gems import abs as _fg_abs
         from flag_gems import exp as _fg_exp
         from flag_gems import log_sigmoid as _fg_log_sigmoid
@@ -192,3 +200,43 @@ def log_sigmoid_forward(A):
                 attempt + 1,
                 exc,
             )
+
+
+def _log_sigmoid_forward_backward(grad_output, input):
+    from flag_gems.ops.log_sigmoid_forward import (
+        log_sigmoid_forward_backward as _public_backward,
+    )
+
+    if input.dtype not in _FLAT_DTYPES:
+        return _public_backward(grad_output, input)
+    input = input if input.is_contiguous() else input.contiguous()
+    grad_output = (
+        grad_output if grad_output.is_contiguous() else grad_output.contiguous()
+    )
+    if grad_output.shape != input.shape or grad_output.dtype != input.dtype:
+        return _public_backward(grad_output, input)
+    from flag_gems.runtime.backend._enflame.gcu400.ops.log_sigmoid_backward import (
+        log_sigmoid_backward_out as _enflame_backward_out,
+    )
+
+    grad_input = torch.empty_like(input, memory_format=torch.contiguous_format)
+    if input.numel() == 0:
+        return grad_input
+    buffer = torch.empty(0, dtype=input.dtype, device=input.device)
+    return _enflame_backward_out(grad_output, input, buffer, grad_input=grad_input)
+
+
+class _LogSigmoidForwardFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input):
+        output, buffer = _log_sigmoid_forward_eager(input)
+        ctx.save_for_backward(input)
+        ctx.mark_non_differentiable(buffer)
+        return output, buffer
+
+    @staticmethod
+    def backward(ctx, grad_output, grad_buffer):
+        (input,) = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None
+        return _log_sigmoid_forward_backward(grad_output, input)

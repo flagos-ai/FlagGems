@@ -46,36 +46,34 @@ def test_gt_scalar():
     bench.run()
 
 
-def _backward_scalar_input_fn(shape, dtype, device):
-    yield utils.generate_tensor_input(shape, dtype, device), 0.5
-
-
-def _backward_tensor_input_fn(shape, dtype, device):
-    x = utils.generate_tensor_input(shape, dtype, device)
-    yield x, utils.generate_tensor_input(shape, dtype, device)
-
-
 @pytest.mark.gt_backward_
-def test_gt_scalar_backward_():
+@pytest.mark.parametrize("overload", ["gt_.Tensor", "gt_.Scalar"])
+def test_gt_backward_(overload):
+    def cases(shape, dtype):
+        yield base.BenchmarkCasePlan(
+            shape={"input": list(shape)}, params={"overload": overload}
+        )
+
+    def inputs(plan, dtype, device):
+        shape = tuple(plan.shape["input"])
+        x = utils.generate_tensor_input(shape, dtype, device)
+        if overload == "gt_.Tensor":
+            return x, utils.generate_tensor_input(shape, dtype, device)
+        return x, 0.5
+
+    # Use a fresh, non-leaf receiver for each forward graph. The benchmark
+    # framework times autograd.grad on that graph with the original inputs.
+    gt_inplace = (
+        flag_gems.gt_tensor_ if overload == "gt_.Tensor" else flag_gems.gt_scalar_
+    )
     bench = base.GenericBenchmark(
-        op_name="gt_scalar_",
-        input_fn=_backward_scalar_input_fn,
-        torch_op=lambda x, scalar: x.clone().gt_(scalar),
-        gems_op=lambda x, scalar: flag_gems.gt_scalar_(x.clone(), scalar),
+        op_name="gt_backward_",
+        case_fn=cases,
+        build_inputs_fn=inputs,
+        torch_op=lambda x, other: x.clone().gt_(other),
+        gems_op=lambda x, other: gt_inplace(x.clone(), other),
         dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )
-    bench.run()
-
-
-@pytest.mark.gt_backward_
-def test_gt_tensor_backward_():
-    bench = base.GenericBenchmark(
-        op_name="gt_tensor_",
-        input_fn=_backward_tensor_input_fn,
-        torch_op=lambda x, y: x.clone().gt_(y),
-        gems_op=lambda x, y: flag_gems.gt_tensor_(x.clone(), y),
-        dtypes=consts.FLOAT_DTYPES,
-        is_backward=True,
-    )
+    bench.aggregate_results_by_dtype = True
     bench.run()

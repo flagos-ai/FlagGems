@@ -66,6 +66,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -417,5 +418,9 @@ def multilabel_margin_loss_backward(
             n_mean,
             ACC64=acc64,
             BLOCK=block,
+            # On MetaX the fp64 accumulator path keeps more live values per
+            # thread than the other dtypes; use the widest CTA (512 threads on
+            # the C550) to stay inside the per-thread private-memory budget.
+            num_warps=(8 if acc64 and runtime.device.vendor_name == "metax" else 4),
         )
     return grad_input.reshape(self.shape)
