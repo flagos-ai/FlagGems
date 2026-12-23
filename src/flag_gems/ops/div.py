@@ -28,6 +28,7 @@ from flag_gems.utils.scalar_promotion import (
     FP8_STORAGE_DTYPES,
     cast_operand,
     kernel_dtype,
+    narrow_ascend_weak_fp64_tensors,
     pointwise_output,
     promoted_dtypes,
     scalar_payload,
@@ -370,6 +371,8 @@ def _real_divide(A, B, mode, out=None, *, resize=False):
                     mode,
                     reverse=not isinstance(A, torch.Tensor),
                 )
+    if runtime_device.vendor_name == "ascend" and compute == torch.float32:
+        A, B = narrow_ascend_weak_fp64_tensors(A, B, compute)
     # Ascend cannot lower libdevice fmod for this FP16 floor-division path.
     if (
         runtime_device.vendor_name == "ascend"

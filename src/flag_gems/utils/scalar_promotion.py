@@ -96,6 +96,29 @@ def comparison_dtype(a, b):
     return dtype
 
 
+def narrow_ascend_weak_fp64_tensors(a, b, dtype):
+    """Adapt weak FP64 device tensors without changing the chosen opmath."""
+    if (
+        dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or not isinstance(a, torch.Tensor)
+        or not isinstance(b, torch.Tensor)
+        or a.device.type != "npu"
+        or b.device != a.device
+    ):
+        return a, b
+    left = a.ndim == 0 and a.dtype == torch.float64
+    right = b.ndim == 0 and b.dtype == torch.float64
+    if not (left or right):
+        return a, b
+
+    from flag_gems.runtime.backend._ascend.weak_fp64 import weak_fp64_to_fp32
+
+    return (
+        weak_fp64_to_fp32(a) if left else a,
+        weak_fp64_to_fp32(b) if right else b,
+    )
+
+
 def comparison_payload(value, dtype):
     return scalar_payload(wrap_scalar_to_dtype(value, dtype), dtype)
 

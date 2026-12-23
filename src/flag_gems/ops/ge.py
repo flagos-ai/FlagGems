@@ -23,6 +23,7 @@ from flag_gems.utils.scalar_promotion import (
     cast_operand,
     comparison_dtype,
     kernel_dtype,
+    narrow_ascend_weak_fp64_tensors,
     pointwise_output,
     scalar_payload,
 )
@@ -100,6 +101,10 @@ def ge(A, B):
         from flag_gems.runtime.backend._ascend.compare_fp64 import compare_tensor
 
         return compare_tensor(A, B, out, "ge")
+    if A.device.type == "npu" and (
+        A.dtype == torch.float64 or B.dtype == torch.float64
+    ):
+        A, B = narrow_ascend_weak_fp64_tensors(A, B, dtype)
     return _ge_tensor_typed(A, B, kernel_dtype(dtype), out0=out)
 
 

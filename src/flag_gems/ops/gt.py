@@ -26,6 +26,7 @@ from flag_gems.utils.scalar_promotion import (
     comparison_dtype,
     comparison_payload,
     kernel_dtype,
+    narrow_ascend_weak_fp64_tensors,
     pointwise_output,
     scalar_payload,
 )
@@ -103,6 +104,10 @@ def gt(A, B):
         from flag_gems.runtime.backend._ascend.compare_fp64 import compare_tensor
 
         return compare_tensor(A, B, out, "gt")
+    if A.device.type == "npu" and (
+        A.dtype == torch.float64 or B.dtype == torch.float64
+    ):
+        A, B = narrow_ascend_weak_fp64_tensors(A, B, dtype)
     return _gt_tensor_typed(A, B, kernel_dtype(dtype), out0=out)
 
 

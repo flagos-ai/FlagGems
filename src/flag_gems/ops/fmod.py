@@ -27,6 +27,7 @@ from flag_gems.utils.scalar_promotion import (
     FP8_STORAGE_DTYPES,
     cast_operand,
     kernel_dtype,
+    narrow_ascend_weak_fp64_tensors,
     pointwise_output,
     promoted_dtypes,
     scalar_payload,
@@ -92,6 +93,10 @@ def _fmod_impl(A, B, out=None):
         raise NotImplementedError("fmod is not implemented for Bool")
     output = pointwise_output((A, B), result, out)
     if tensor_rhs:
+        if A.device.type == "npu" and (
+            A.dtype == torch.float64 or B.dtype == torch.float64
+        ):
+            A, B = narrow_ascend_weak_fp64_tensors(A, B, result)
         # FP8 is a storage dtype. Evaluate in FP32 and use the FP8 output.
         compute = tl.float32 if result in FP8_STORAGE_DTYPES else kernel_dtype(result)
         if (
