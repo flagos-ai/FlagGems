@@ -15173,6 +15173,19 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.5'
+- id: matmul
+  description: Matrix product of two tensors, following `torch.matmul` semantics.
+    Reuses the existing FlagGems mv, mm, and bmm operators for vector, matrix,
+    and broadcasted batch products.
+  for:
+  - matmul
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.6'
 - id: matmul_backward
   description: Computes gradients for matrix multiplication backward pass.
   for:
@@ -15194,6 +15207,17 @@ ops:
   - BLAS
   stages:
   - alpha: '5.4'
+- id: matmul_out
+  description: A variant of `matmul()` that writes the result into the out tensor.
+  for:
+  - matmul.out
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.6'
 - id: matmuladd
   description: Computes matrix multiplication followed by bias addition.
   for:
@@ -15500,6 +15524,20 @@ ops:
   - LinearAlg
   stages:
   - stable: '1.0'
+- id: mean_backward
+  description: The backward computation of `mean()`, exercised through
+    the autograd of the forward operator.
+  for:
+  - mean
+  - mean.dim
+  labels:
+  - aten
+  - Reduction
+  - KernelGen
+  kind:
+  - LinearAlg
+  stages:
+  - beta: '5.6'
 - id: mean_dim
   description: 'Returns the mean value of each row of the `input` tensor in the given
     dimension `dim`.
@@ -18161,6 +18199,17 @@ ops:
   stages:
   - beta: '5.0'
   - stable: '5.3'
+- id: pixel_shuffle_backward
+  description: Triton backward implementation and autograd contract for pixel_shuffle.
+  for:
+  - pixel_shuffle
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: pixel_unshuffle
   description: 'Rearranges elements from a low-resolution feature map with many channels
 
@@ -18291,6 +18340,17 @@ ops:
   - Math
   stages:
   - alpha: '5.6'
+- id: polygamma_backward_
+  description: Triton backward implementation and autograd contract for polygamma_.
+  for:
+  - polygamma_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: polygamma_out
   description: A variant of `polygamma` that allows the output to be assigned to the
     `out` tensor.
@@ -18865,6 +18925,64 @@ ops:
   - Distribution
   stages:
   - stable: '2.1'
+- id: random_
+  description: 'Fills `self` tensor in place with numbers sampled from the discrete
+    uniform distribution. Without `from`/`to` the range is the dtype''s full
+    representable integer interval (for floating point dtypes this is `[0, 2**mantissa]`
+    so every value is exactly representable).
+
+    '
+  for:
+  - random_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Distribution
+  stages:
+  - alpha: '5.6'
+- id: random_backward_
+  description: |
+    First-order autograd rule for random_. The vector-Jacobian product is zero,
+    independent of the upstream gradient, and is computed by a Triton fill.
+  for:
+  - random_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Distribution
+  stages:
+  - alpha: '5.6'
+- id: random_from_
+  description: 'Fills `self` tensor in place with numbers sampled from the discrete
+    uniform distribution over `[from, to)`, or over `[from, dtype_max]` when `to`
+    is omitted.
+
+    '
+  for:
+  - random_.from
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Distribution
+  stages:
+  - alpha: '5.6'
+- id: random_to_
+  description: 'Fills `self` tensor in place with numbers sampled from the discrete
+    uniform distribution over `[0, to)`.
+
+    '
+  for:
+  - random_.to
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Distribution
+  stages:
+  - alpha: '5.6'
 - id: randperm
   description: Returns a random permutation of integers from `0` to `n - 1`.
   for:
@@ -21099,6 +21217,17 @@ ops:
   - Math
   stages:
   - stable: '2.2'
+- id: sin_backward
+  description: First-order backward of sin, using saved forward state.
+  for:
+  - sin
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: sinc
   description: 'Computes the normalized sinc function `sin(π·x) / (π·x)` for each
     element of the input.
@@ -22541,6 +22670,22 @@ ops:
   - BLAS
   stages:
   - alpha: 5.5.0
+- id: sparse_sparse_matmul_backward
+  description: The backward computation of `_sparse_sparse_matmul()`, exercised
+    through the autograd of the forward operator. One SpGEMM against the
+    transposed other operand is projected onto the saved operand's stored COO
+    support for each requested gradient, matching the ATen composite in
+    `FunctionsManual.cpp`.
+  for:
+  - _sparse_sparse_matmul
+  labels:
+  - aten
+  - BLAS
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - beta: '5.6'
 - id: sparse_sum
   description: |
     Sparse COO sum (``aten::_sparse_sum``): sums a sparse COO tensor. The default
@@ -24748,6 +24893,7 @@ ops:
   - _thnn_fused_lstm_cell_backward
   labels:
   - aten
+  - NoCPU
   - KernelGen
   kind:
   - NeuralNetwork
@@ -25507,6 +25653,17 @@ ops:
   - Reduction
   stages:
   - beta: '5.4'
+- id: unsafe_index_backward
+  description: First-order backward of unsafe_index, using saved forward state.
+  for:
+  - _unsafe_index.Tensor
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: unsafe_index_put
   description: 'Puts values from the tensor `values` into the tensor `input` using
     the indices specified
@@ -25580,6 +25737,28 @@ ops:
   - Math
   stages:
   - alpha: '5.6'
+- id: unsafe_view
+  description: Reshape a tensor while sharing storage and keeping an independent version counter.
+  for:
+  - _unsafe_view
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
+- id: unsafe_view_backward
+  description: First-order backward of unsafe_view, using saved forward state.
+  for:
+  - _unsafe_view
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: upsample_bicubic2d
   description: A variant of `upsample()` that has `mode` set to `bicubic`.
   for:
