@@ -32,6 +32,29 @@ def test_special_shifted_chebyshev_polynomial_w(shape, dtype):
 
 
 @pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Regression test for the Kunlunxin kernel's non-finite input handling",
+)
+@pytest.mark.special_shifted_chebyshev_polynomial_w
+def test_special_shifted_chebyshev_polynomial_w_non_finite():
+    # W_0 and the n < 0 arm must stay 1.0/0.0 even when x is non-finite;
+    # deriving them from `x * 0` turned +/-inf and NaN into NaN.
+    x = torch.tensor(
+        [float("inf"), float("-inf"), float("nan")] * 2,
+        dtype=torch.float32,
+        device=flag_gems.device,
+    )
+    n = torch.tensor([0, 0, 0, -1, -1, -1], dtype=torch.int32, device=flag_gems.device)
+
+    ref_inp1 = utils.to_reference(x, True)
+    ref_inp2 = utils.to_reference(n, True)
+    ref_out = torch.special.shifted_chebyshev_polynomial_w(ref_inp1, ref_inp2)
+    res_out = flag_gems.special_shifted_chebyshev_polynomial_w(x, n)
+
+    utils.gems_assert_equal(res_out, ref_out.to(res_out.dtype))
+
+
+@pytest.mark.skipif(
     flag_gems.vendor_name not in ("nvidia", "thead", "enflame", "kunlunxin"),
     reason="Only nvidia, thead, enflame and kunlunxin backends support this op",
 )
