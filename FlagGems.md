@@ -1,8 +1,8 @@
-# FlagGems 算子测试结果
+# FlagGems Operator Benchmark Results
 
-> 更新时间：2026-12-24 00:02（UTC+8）
+> Last updated 2026-12-24 00:02 (UTC+8)
 
-| 算子 | 算子标准命名 | BW1000 | MTT S5000 | C550 | BI-V150 | P800 | H800 | PPU-ZW810E | W7900D | L600 | Ascend910B | S60 | H100 | H20 | BW1100 |
+| Operator | Standard Operator Name | BW1000 | MTT S5000 | C550 | BI-V150 | P800 | H800 | PPU-ZW810E | W7900D | L600 | Ascend910B | S60 | H100 | H20 | BW1100 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | adaptive_max_pool3d_backward | adaptive_max_pool3d_backward | 1.19 | 2.60 | 1.18 | 1.19 | 1.35 | 0.31 | 1.16 | 0.86 | 5.64 | 1.02 | 0.98 | / | / | / |
 | add_relu | _add_relu | 1.53 | 1.59 | 1.62 | 1.74 | 1.41 | 1.58 | 1.77 | 1.41 | 1.74 | 1.30 | 0.71 | / | / | / |
