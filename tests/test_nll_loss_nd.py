@@ -155,7 +155,10 @@ def test_enflame_nll_mean_multiple_programs(shape):
         reference = torch.ops.aten.nll_loss_forward.default
 
     expected = reference(x, target, weight, 1, 0)
-    args = [t.to(flag_gems.device) for t in (x, target.int(), weight)]
-    loss, total_weight = forward(*args, 1, 0)
-    torch.testing.assert_close(loss.cpu(), expected[0])
-    torch.testing.assert_close(total_weight.cpu(), expected[1])
+    if not utils.int64_is_supported:
+        target = target.int()
+    args = [t.to(flag_gems.device) for t in (x, target, weight)]
+    for op in (forward, flag_gems.nll_loss_nd_forward):
+        loss, total_weight = op(*args, 1, 0)
+        torch.testing.assert_close(loss.cpu(), expected[0])
+        torch.testing.assert_close(total_weight.cpu(), expected[1])
