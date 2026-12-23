@@ -103,7 +103,7 @@ def _bf16_mm(a, b, out=None):
         a, b, res32, m, k, n, _block_m(m), _block_n(n), tl.float32, a.device
     )
     if needs_copy:
-        torch.ops.aten._copy_from(c[:m, :n], res32, False)
+        res32 = c[:m, :n].contiguous()
     if out is None:
         return res32.to(torch.bfloat16)
     out.copy_(res32)
