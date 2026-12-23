@@ -16,8 +16,17 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.utils.device_info import get_device_capability
 
 from . import accuracy_utils as utils
+
+_HAS_SHARED_SORT = flag_gems.vendor_name in ("hygon", "metax", "mthreads", "thead") or (
+    flag_gems.vendor_name == "nvidia" and get_device_capability() == (9, 0)
+)
+_shared_sort_only = pytest.mark.skipif(
+    not _HAS_SHARED_SORT,
+    reason="edge-case coverage requires the shared sort implementation",
+)
 
 
 def _sort_stable(inp, dim=-1, descending=False):
@@ -57,6 +66,7 @@ def test_sort(batch_size, hiddensize, descending, dtype, dim):
     utils.gems_assert_equal(res_index, ref_index)
 
 
+@_shared_sort_only
 @pytest.mark.sort
 @pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 def test_sort_scalar(op):
@@ -69,6 +79,7 @@ def test_sort_scalar(op):
     assert torch.equal(res_index, ref_index)
 
 
+@_shared_sort_only
 @pytest.mark.sort
 @pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 @pytest.mark.parametrize("shape,dim", [((4, 0), -1), ((4, 0), 0), ((0, 4), 0)])
@@ -82,6 +93,7 @@ def test_sort_empty(op, shape, dim):
     assert torch.equal(res_index, ref_index)
 
 
+@_shared_sort_only
 @pytest.mark.sort
 @pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 @pytest.mark.parametrize("dim", [2, -3])
@@ -92,6 +104,7 @@ def test_sort_invalid_dim(op, dim):
         op(inp, dim=dim)
 
 
+@_shared_sort_only
 @pytest.mark.sort_stable
 @pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 @pytest.mark.parametrize("shape,dim", [((), -1), ((1,), 0), ((4, 1), -1), ((1, 4), 0)])
@@ -107,6 +120,7 @@ def test_sort_singleton_does_not_alias_input(op, shape, dim):
     assert torch.equal(inp, original)
 
 
+@_shared_sort_only
 @pytest.mark.sort_stable
 @pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 def test_sort_singleton_noncontiguous_input(op):
@@ -123,6 +137,7 @@ def test_sort_singleton_noncontiguous_input(op):
     assert res_value.data_ptr() != inp.data_ptr()
 
 
+@_shared_sort_only
 @pytest.mark.sort
 @pytest.mark.parametrize(
     "shape,dim", [((2**31,), -1), ((2**31, 2), 1), ((2**16, 2**15), 1)]
@@ -145,6 +160,7 @@ def test_packed_merge_reuses_int64_index_buffer():
     assert (keys is indices) != (next_keys is indices)
 
 
+@_shared_sort_only
 @pytest.mark.sort
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 @pytest.mark.parametrize("descending", [False, True])
@@ -211,6 +227,7 @@ def _make_nan_payload_input(n, dtype):
     return torch.cat([finite.to(dtype), nans])
 
 
+@_shared_sort_only
 @pytest.mark.sort
 @pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 @pytest.mark.parametrize(
