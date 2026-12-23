@@ -30,9 +30,13 @@ specialization and cache lookup.  Everything else falls back to one ordinary
 launch per tensor.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _ATEN_NAME = {
     torch.float16: "Half",
@@ -543,6 +547,7 @@ def _launch_single(t, n, dt_id, dev, acc64, block, aligned, even):
 
 
 def foreach_cosh_(self):
+    logger.debug("GEMS_METAX FOREACH_COSH_")
     if type(self) is not list and type(self) is not tuple:
         raise TypeError("argument 'self' must be tuple of Tensors")
     if len(self) == 0:

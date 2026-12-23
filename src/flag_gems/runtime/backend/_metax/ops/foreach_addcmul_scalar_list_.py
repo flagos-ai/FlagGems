@@ -30,11 +30,14 @@ behind the DRAM work.  Non-contiguous / broadcast members fall back to
 per-tensor strided launches.
 """
 
+import logging
 import operator
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:  # launcher internals (used only for the direct-launch fast path)
     import triton.runtime.jit as _triton_jit
@@ -627,6 +630,7 @@ def _fallback(ss, as_, bs, alphas, k):
 
 
 def foreach_addcmul_scalar_list_(self, tensor1, tensor2, scalars):
+    logger.debug("GEMS_METAX FOREACH_ADDCMUL_SCALAR_LIST_")
     if isinstance(self, torch.Tensor):
         self = [self]
         if isinstance(tensor1, torch.Tensor):

@@ -67,6 +67,11 @@ def test_sgn_out():
 
 @pytest.mark.sgn_backward
 def test_sgn_backward():
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU aten::sgn complex backward aborts on device, so the "
+            "native baseline latency cannot be measured"
+        )
     bench = SgnBackwardBenchmark(
         op_name="sgn_backward",
         torch_op=torch.sgn,

@@ -77,7 +77,7 @@ def sparse_coo_tensor_with_dims(
 ):
     """Create an empty sparse COO tensor of the requested descriptor."""
     if logger.isEnabledFor(logging.DEBUG):
-        logger.debug("GEMS_ENFLAME SPARSE_COO_TENSOR_WITH_DIMS")
+        logger.debug("GEMS_ENFLAME_GCU400 SPARSE_COO_TENSOR_WITH_DIMS")
     if layout is not None and layout is not _SPARSE_COO:
         raise RuntimeError(
             "_sparse_coo_tensor_with_dims expected sparse_coo layout but got "
@@ -94,7 +94,7 @@ def sparse_coo_tensor_with_dims(
 def sparse_coo_tensor_with_dims_out(sparse_dim, dense_dim, size, *, out):
     """Out form: rewrite ``out`` in place and return it."""
     if logger.isEnabledFor(logging.DEBUG):
-        logger.debug("GEMS_ENFLAME SPARSE_COO_TENSOR_WITH_DIMS OUT")
+        logger.debug("GEMS_ENFLAME_GCU400 SPARSE_COO_TENSOR_WITH_DIMS OUT")
     built = _empty_coo(sparse_dim, dense_dim, size, out.dtype, out.device, False)
     # ``resize_`` is not implemented for the SparseCUDA key in this build, so
     # the descriptor is rewritten through a sparse copy instead.

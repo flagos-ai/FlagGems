@@ -41,6 +41,7 @@ from typing import Callable, Dict, Optional
 import torch
 import triton
 import triton.language as tl
+from triton.runtime import driver as _triton_driver
 
 from flag_gems.ops._foreach_complex_math import (
     _hypot_fn,
@@ -79,14 +80,13 @@ from flag_gems.ops.log10 import log10_func
 from flag_gems.ops.neg import neg_func
 from flag_gems.ops.reciprocal import reciprocal_func
 from flag_gems.ops.sin import sin_func
-from flag_gems.ops.sinh import sinh_kernel
 from flag_gems.ops.sqrt import sqrt_func
 from flag_gems.ops.tan import tan_func
 from flag_gems.ops.trunc_ import trunc_func
 from flag_gems.utils import tl_extra_shim
 from flag_gems.utils.foreach import (
     _device_meta,
-    _launch_executor_kernel,
+    _hooks_absent,
     foreach_unary,
     foreach_unary_kernel,
     int_to_float,
@@ -652,6 +652,15 @@ def _tanh_fast_func(x):
 
 
 @triton.jit
+def _sinh_func(x):
+    is_fp32 = x.dtype == tl.float32
+    x = x.to(tl.float32)
+    if is_fp32:
+        return 0.5 * (tl.exp(x) - tl.exp(-x))
+    return tl_extra_shim.fma(tl.exp(x), 0.5, tl.exp(-x) * -0.5)
+
+
+@triton.jit
 def _sigmoid_fast_func(x):
     x = x.to(tl.float32)
     return 0.5 * tl_extra_shim.fast_tanhf(0.5 * x) + 0.5
@@ -843,7 +852,7 @@ UNARY_OPS: Dict[str, UnaryOp] = {
             c_sin,
             fn16=_fast_sin_func,
         ),
-        UnaryOp("sinh", _scalar_fn(sinh_kernel), int_to_float, NO_COMPLEX32, c_sinh),
+        UnaryOp("sinh", _sinh_func, int_to_float, NO_COMPLEX32, c_sinh),
         UnaryOp("sqrt", _scalar_fn(sqrt_func), int_to_float, NO_COMPLEX32, c_sqrt),
         UnaryOp(
             "tan",
@@ -924,6 +933,35 @@ EXTERN16_ROWS = frozenset(("asin", "acos", "tan", "erf"))
 _GCU_FN16_OK = frozenset(("tan", "atan"))
 
 
+_UNARY_LAUNCH_CACHE = {}
+
+
+def _launch_unary_kernel(grid, nt, meta, fn, dt_in, dt_out, block):
+    """Launch the shared executor kernel, replaying the GCU launcher when cached."""
+    device_index = meta.device.index
+    key = (
+        nt,
+        fn,
+        dt_in,
+        dt_out,
+        block,
+        device_index,
+        not (meta.data_ptr() & 15),
+    )
+    prebound = _UNARY_LAUNCH_CACHE.get(key)
+    if prebound is not None and _hooks_absent():
+        stream = _triton_driver.active.get_current_stream(device_index)
+        prebound(grid[0], grid[1], 1, stream, meta, fn, nt, dt_in, dt_out, block)
+        return
+    compiled = foreach_unary_kernel[grid](meta, fn, nt, dt_in, dt_out, block)
+    if compiled is not None and _hooks_absent():
+        make = getattr(compiled.run, "make_prebound_launcher", None)
+        if make is not None:
+            prebound = make(compiled.function, compiled.packed_metadata)
+            if prebound is not None:
+                _UNARY_LAUNCH_CACHE[key] = prebound
+
+
 def _uniform_outputs(tensors, dtype):
     """Allocate all outputs with one ``torch.empty`` when every input shares a shape.
 
@@ -984,6 +1022,12 @@ def _launch_large_block_group(op, tensors, inplace: bool):
         block = FOREACH_HEAVY_BLOCK
     elif op.name in EXTERN16_ROWS and dtype.itemsize == 2:
         block = FOREACH_EXTERN16_BLOCK
+    elif op.name == "sinh":
+        # Smaller tiles expose enough CTAs to fill the 48 GCU400 SMs for the exp-based sinh body.
+        if dtype.itemsize == 2:
+            block = 65536 if max_numel <= 262144 else 262144
+        else:
+            block = 32768 if max_numel <= 262144 else 131072
     elif dtype.itemsize == 2:
         block = FOREACH_LIGHT_BLOCK_16
     else:
@@ -1004,8 +1048,7 @@ def _launch_large_block_group(op, tensors, inplace: bool):
     pointer_values += numels
     meta = _device_meta(pointer_values, tensors[0].device)
     grid = (tensor_count, -(-max_numel // block))
-    _launch_executor_kernel(
-        foreach_unary_kernel,
+    _launch_unary_kernel(
         grid,
         tensor_count,
         meta,
@@ -1166,42 +1209,42 @@ def apply_unary(name: str, self, inplace: bool):
 
 
 def _foreach_abs(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_ABS")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_ABS")
     return apply_unary("abs", self, inplace=False)
 
 
 def _foreach_abs_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_ABS_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_ABS_")
     return apply_unary("abs", self, inplace=True)
 
 
 def _foreach_acos(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_ACOS")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_ACOS")
     return apply_unary("acos", self, inplace=False)
 
 
 def _foreach_acos_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_ACOS_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_ACOS_")
     return apply_unary("acos", self, inplace=True)
 
 
 def _foreach_asin(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_ASIN")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_ASIN")
     return apply_unary("asin", self, inplace=False)
 
 
 def _foreach_asin_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_ASIN_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_ASIN_")
     return apply_unary("asin", self, inplace=True)
 
 
 def _foreach_atan(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_ATAN")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_ATAN")
     return apply_unary("atan", self, inplace=False)
 
 
 def _foreach_atan_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_ATAN_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_ATAN_")
     return apply_unary("atan", self, inplace=True)
 
 
@@ -1214,7 +1257,7 @@ def _foreach_ceil_(self):
 
 
 def _foreach_cos(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_COS")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_COS")
     return apply_unary("cos", self, inplace=False)
 
 
@@ -1223,32 +1266,32 @@ def _foreach_cos_(self):
 
 
 def _foreach_cosh(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_COSH")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_COSH")
     return apply_unary("cosh", self, inplace=False)
 
 
 def _foreach_cosh_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_COSH_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_COSH_")
     return apply_unary("cosh", self, inplace=True)
 
 
 def _foreach_erf(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_ERF")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_ERF")
     return apply_unary("erf", self, inplace=False)
 
 
 def _foreach_erf_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_ERF_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_ERF_")
     return apply_unary("erf", self, inplace=True)
 
 
 def _foreach_erfc(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_ERFC")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_ERFC")
     return apply_unary("erfc", self, inplace=False)
 
 
 def _foreach_erfc_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_ERFC_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_ERFC_")
     return apply_unary("erfc", self, inplace=True)
 
 
@@ -1261,52 +1304,52 @@ def _foreach_exp_(self):
 
 
 def _foreach_expm1(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_EXPM1")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_EXPM1")
     return apply_unary("expm1", self, inplace=False)
 
 
 def _foreach_expm1_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_EXPM1_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_EXPM1_")
     return apply_unary("expm1", self, inplace=True)
 
 
 def _foreach_floor(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_FLOOR")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_FLOOR")
     return apply_unary("floor", self, inplace=False)
 
 
 def _foreach_floor_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_FLOOR_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_FLOOR_")
     return apply_unary("floor", self, inplace=True)
 
 
 def _foreach_frac(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_FRAC")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_FRAC")
     return apply_unary("frac", self, inplace=False)
 
 
 def _foreach_frac_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_FRAC_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_FRAC_")
     return apply_unary("frac", self, inplace=True)
 
 
 def _foreach_lgamma(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_LGAMMA")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_LGAMMA")
     return apply_unary("lgamma", self, inplace=False)
 
 
 def _foreach_lgamma_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_LGAMMA_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_LGAMMA_")
     return apply_unary("lgamma", self, inplace=True)
 
 
 def _foreach_log(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_LOG")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_LOG")
     return apply_unary("log", self, inplace=False)
 
 
 def _foreach_log_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_LOG_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_LOG_")
     return apply_unary("log", self, inplace=True)
 
 
@@ -1315,17 +1358,17 @@ def _foreach_log10(self):
 
 
 def _foreach_log10_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_LOG10_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_LOG10_")
     return apply_unary("log10", self, inplace=True)
 
 
 def _foreach_log1p(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_LOG1P")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_LOG1P")
     return apply_unary("log1p", self, inplace=False)
 
 
 def _foreach_log1p_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_LOG1P_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_LOG1P_")
     return apply_unary("log1p", self, inplace=True)
 
 
@@ -1342,47 +1385,47 @@ def _foreach_neg(self):
 
 
 def _foreach_neg_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_NEG_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_NEG_")
     return apply_unary("neg", self, inplace=True)
 
 
 def _foreach_reciprocal(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_RECIPROCAL")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_RECIPROCAL")
     return apply_unary("reciprocal", self, inplace=False)
 
 
 def _foreach_reciprocal_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_RECIPROCAL_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_RECIPROCAL_")
     return apply_unary("reciprocal", self, inplace=True)
 
 
 def _foreach_round(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_ROUND")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_ROUND")
     return apply_unary("round", self, inplace=False)
 
 
 def _foreach_round_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_ROUND_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_ROUND_")
     return apply_unary("round", self, inplace=True)
 
 
 def _foreach_rsqrt(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_RSQRT")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_RSQRT")
     return apply_unary("rsqrt", self, inplace=False)
 
 
 def _foreach_rsqrt_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_RSQRT_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_RSQRT_")
     return apply_unary("rsqrt", self, inplace=True)
 
 
 def _foreach_sigmoid(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_SIGMOID")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_SIGMOID")
     return apply_unary("sigmoid", self, inplace=False)
 
 
 def _foreach_sigmoid_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_SIGMOID_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_SIGMOID_")
     return apply_unary("sigmoid", self, inplace=True)
 
 
@@ -1399,17 +1442,17 @@ def _foreach_sin(self):
 
 
 def _foreach_sin_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_SIN_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_SIN_")
     return apply_unary("sin", self, inplace=True)
 
 
 def _foreach_sinh(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_SINH")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_SINH")
     return apply_unary("sinh", self, inplace=False)
 
 
 def _foreach_sinh_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_SINH_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_SINH_")
     return apply_unary("sinh", self, inplace=True)
 
 
@@ -1426,27 +1469,27 @@ def _foreach_tan(self):
 
 
 def _foreach_tan_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_TAN_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_TAN_")
     return apply_unary("tan", self, inplace=True)
 
 
 def _foreach_tanh(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_TANH")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_TANH")
     return apply_unary("tanh", self, inplace=False)
 
 
 def _foreach_tanh_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_TANH_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_TANH_")
     return apply_unary("tanh", self, inplace=True)
 
 
 def _foreach_trunc(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_TRUNC")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_TRUNC")
     return apply_unary("trunc", self, inplace=False)
 
 
 def _foreach_trunc_(self):
-    logger.debug("GEMS_ENFLAME _FOREACH_TRUNC_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_TRUNC_")
     return apply_unary("trunc", self, inplace=True)
 
 

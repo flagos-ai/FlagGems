@@ -50,7 +50,7 @@ The table below summarizes the mainstream hardware accelerator platforms, recomm
 | `metax-maca3720` | MetaX GPU (MACA 3.7.2) | 3.12 | Python-only | Triton |
 | `mthreads-musa520` | Moore Threads GPU (MUSA 5.2.0) | 3.10 | `MUSA` | FlagTree / Triton |
 | `mthreads-musa436` | Moore Threads GPU (MUSA 4.3.6) | 3.10 | `MUSA` | FlagTree / Triton |
-| `enflame-tops1910` | Enflame GCU (TopsRider 1.9.1) | 3.12 | `GCU` | Triton |
+| `enflame-tops1929` | Enflame GCU (TopsRider 1.9.29) | 3.12 | `GCU` | Triton |
 | `cambricon-neuware472`| Cambricon MLU (Neuware 4.7.2)| 3.12 | `MLU` | Triton |
 | `cambricon-neuware443`| Cambricon MLU (Neuware 4.4.3)| 3.10 | `MLU` | Triton |
 | `iluvatar-corex450` | Iluvatar CoreX GPU (BI-V) | 3.12 | `IX` | Triton |

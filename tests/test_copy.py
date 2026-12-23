@@ -27,6 +27,11 @@ from . import accuracy_utils as utils
 def _is_float8_dtype_supported(dtype: torch.dtype) -> bool:
     if dtype is None:
         return False
+    # Probe the backend's capability, not whether an fp8 tensor can be
+    # allocated: some backends allocate fp8 fine while their compiler cannot
+    # emit fp8 kernels (an empty supported-fp8 table), which fails at launch.
+    if not utils.fp8_is_supported:
+        return False
     if str(flag_gems.device).startswith("cuda"):
         device_index = 0
         if isinstance(flag_gems.device, str) and ":" in flag_gems.device:
@@ -94,6 +99,59 @@ def test_copy_inplace_same_dtype(shape, dtype):
     flag_gems.copy_(res_dst, src)
 
     utils.gems_assert_equal(res_dst, ref_dst)
+
+
+@pytest.mark.copy_
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend custom _flat_plan has not guarded singleton int32 view yet",
+)
+@pytest.mark.parametrize("src_step,dst_step", [(3, 1), (1, 3), (3, 3)])
+def test_copy_singleton_nonunit_stride(src_step, dst_step):
+    src = torch.tensor([11, 21, 31], dtype=torch.int64, device=flag_gems.device)
+    dst = torch.tensor([-1, -2, -3], dtype=torch.int64, device=flag_gems.device)
+    src_view = src[1:2:src_step]
+    dst_view = dst[1:2:dst_step]
+    res = flag_gems.copy_(dst_view, src_view)
+    assert res is dst_view
+    assert dst.tolist() == [-1, 21, -3]
+
+
+@pytest.mark.copy_
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+@pytest.mark.parametrize("extra", [0, 7])
+def test_copy_flat_grid_cap_stays_in_bounds(monkeypatch, extra):
+    # Capping grid.x makes each program walk a chunk that is not a multiple of
+    # BLOCK_SIZE; the final tile must stay masked to the program's end instead
+    # of reading/writing past the tensor (MetaX ATU fault on 2**30-element
+    # copies).
+    copy_ops = importlib.import_module("flag_gems.ops.copy")
+    monkeypatch.setattr(copy_ops, "_MAX_GRID_X", 3)
+
+    block = copy_ops._FLAT_COPY_BLOCK
+    n = 10 * block + extra
+    guard = block
+    src_payload = torch.arange(n, dtype=torch.int32).to(flag_gems.device)
+    src = torch.full(
+        (guard + n + guard,), -7, dtype=torch.int32, device=flag_gems.device
+    )
+    src[guard : guard + n] = src_payload
+    dst = torch.full(
+        (guard + n + guard,), -9, dtype=torch.int32, device=flag_gems.device
+    )
+
+    copy_ops.copy_(dst[guard : guard + n], src[guard : guard + n])
+
+    torch_device_fn = flag_gems.runtime.torch_device_fn
+    torch_device_fn.synchronize()
+    expected = torch.full((guard + n + guard,), -9, dtype=torch.int32)
+    expected[guard : guard + n] = src_payload.cpu()
+    utils.gems_assert_equal(dst, expected)
 
 
 @pytest.mark.copy_

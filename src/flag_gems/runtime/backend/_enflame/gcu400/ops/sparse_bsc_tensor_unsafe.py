@@ -31,9 +31,13 @@ explicit ``device`` (it fails its internal device check when the kwarg is
 omitted), both of which this wrapper handles.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _COMPRESSED_UNSAFE = torch.ops.aten._sparse_compressed_tensor_unsafe
 _COMPRESSED_UNSAFE_OP = _COMPRESSED_UNSAFE.default
@@ -63,6 +67,7 @@ def sparse_bsc_tensor_unsafe(
     device=None,
     pin_memory=None,
 ):
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_BSC_TENSOR_UNSAFE")
     if dtype is None and device is None and pin_memory is None and layout is None:
         return _COMPRESSED_UNSAFE_OP(
             ccol_indices,

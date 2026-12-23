@@ -262,8 +262,15 @@ def test_swapaxes_autograd(dtype):
 def test_swapaxes_invalid_axes(shape, axis0, axis1):
     # The error type and message must match ATen exactly.
     inp = torch.randn(shape, device=flag_gems.device)
+    ref_inp = inp
+    if flag_gems.vendor_name == "kunlunxin":
+        # Kunlunxin's native swapaxes on an XPU tensor does not fail safely for
+        # out-of-range axes: it can return a bogus view, abort with heap
+        # corruption, or hang.  CPU ATen is the same interface for the error
+        # contract here, while the candidate call below stays on the device.
+        ref_inp = inp.cpu()
     with pytest.raises(IndexError) as ref_exc_info:
-        torch.swapaxes(inp, axis0, axis1)
+        torch.swapaxes(ref_inp, axis0, axis1)
     with pytest.raises(IndexError) as res_exc_info:
         flag_gems.swapaxes(inp, axis0, axis1)
     assert str(res_exc_info.value) == str(ref_exc_info.value)

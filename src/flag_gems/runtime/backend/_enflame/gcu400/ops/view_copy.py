@@ -83,7 +83,7 @@ def _widen(t, view_bytes):
 
 
 def view_copy(x: torch.Tensor, size) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME VIEW_COPY")
+    logger.debug("GEMS_ENFLAME_GCU400 VIEW_COPY")
     """Wrapper for aten::view_copy: copy of `x` with the specified shape."""
     # Handle SymInt[] - convert to tuple of ints
     if isinstance(size, torch.SymInt):

@@ -194,6 +194,12 @@ def test_roll_backward_noncontiguous(dtype):
 
 @pytest.mark.roll_backward
 def test_roll_backward_single_kernel():
+    if flag_gems.vendor_name in ("enflame", "ascend"):
+        pytest.skip(
+            "enflame GCU / ascend torch profiler reports device_time_total=0 for "
+            "every kernel activity on this backend, so the single-launch assertion "
+            "cannot observe the backward kernel"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     inp = torch.randn(

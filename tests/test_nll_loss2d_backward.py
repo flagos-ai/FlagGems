@@ -355,6 +355,12 @@ def check_stream(op):
     "shape,strided,variant", list(accuracy_specs("nll_loss2d_backward"))
 )
 def test_backward(dtype, shape, strided, variant):
+    if flag_gems.vendor_name == "enflame" and variant == 2 and shape[0] > 0:
+        pytest.skip(
+            "native aten nll_loss2d_backward SIGABRT on GCU for a non-empty "
+            "all-ignore_index target with reduction=sum; the device reference "
+            "is not executable"
+        )
     check_case("nll_loss2d_backward", dtype, shape, strided, variant)
 
 

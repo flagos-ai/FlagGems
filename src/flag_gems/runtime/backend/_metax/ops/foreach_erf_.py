@@ -53,9 +53,13 @@ collapsed strided kernel that computes per-element memory offsets from
 shape/stride descriptors, so no staging copy is ever made.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 2048
 _WARPS = 4
@@ -402,6 +406,7 @@ def _launch_flat(batch, nums, meta, maxn, dt):
 
 
 def foreach_erf_(self):
+    logger.debug("GEMS_METAX FOREACH_ERF_")
     if not isinstance(self, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")
     n = len(self)

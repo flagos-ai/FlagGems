@@ -91,6 +91,11 @@ def check(op, x, g, **kw):
 @pytest.mark.parametrize("shape", [(), (0,), (257,), (3, 7), (2, 17, 31)])
 @pytest.mark.parametrize("strided", [False, True])
 def test_vjp(op, dtype, shape, strided):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip(
+            "enflame GCU aten reference softplus_backward rejects float64 "
+            "(no native FP64 arithmetic)"
+        )
     torch.manual_seed(20261123)
     x, g = (value(shape, dtype, strided), value(shape, dtype, strided))
     before = (x.clone(), g.clone())
@@ -115,6 +120,11 @@ def test_vjp(op, dtype, shape, strided):
     "beta,threshold", [(0.5, 5.0), (2.0, 10.0), (-1.0, 2.0), (0.0, 0.0)]
 )
 def test_softplus_parameters(dtype, beta, threshold):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip(
+            "enflame GCU aten reference softplus_backward rejects float64 "
+            "(no native FP64 arithmetic)"
+        )
     x = torch.tensor(
         [-30.0, -1.0, 0.0, 1.0, 2.0, 10.0, 30.0], device=flag_gems.device, dtype=dtype
     )
@@ -158,6 +168,17 @@ def test_backward_input_device_guard():
 )
 @pytest.mark.parametrize("layout", ["contiguous", "strided", "broadcast"])
 def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, layout):
+    if flag_gems.vendor_name == "enflame" and (
+        grad_dtype != saved_dtype
+        or torch.float64 in (grad_dtype, saved_dtype)
+        or destination == torch.float64
+        or layout == "broadcast"
+    ):
+        pytest.skip(
+            "enflame GCU aten reference softplus_backward requires matching "
+            "non-FP64 dtype and equal shape; it rejects mixed dtype, float64, "
+            "broadcast inputs and float64 destinations"
+        )
     shape = (3, 5)
     x = torch.linspace(
         -1.1, 1.1, 15, device=flag_gems.device, dtype=saved_dtype
@@ -174,13 +195,19 @@ def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, lay
     elif layout == "broadcast":
         grad = grad[:1]
     aten = torch.ops.aten.softplus_backward
+    if flag_gems.vendor_name == "ascend":
+        # torch_npu's native softplus_backward lacks mixed-dtype support; use
+        # the CPU native implementation as the reference baseline.
+        grad_ref, x_ref = grad.cpu(), x.cpu()
+    else:
+        grad_ref, x_ref = grad, x
     if destination is None:
-        expected = aten.default(grad, x, 1.0, 20.0)
+        expected = aten.default(grad_ref, x_ref, 1.0, 20.0)
         actual = flag_gems.softplus_backward(grad, x, 1.0, 20.0)
     else:
-        expected = torch.empty(shape, dtype=destination, device=x.device)
-        target = torch.empty_like(expected)
-        aten.grad_input(grad, x, 1.0, 20.0, grad_input=expected)
+        expected = torch.empty(shape, dtype=destination, device=x_ref.device)
+        target = torch.empty(shape, dtype=destination, device=x.device)
+        aten.grad_input(grad_ref, x_ref, 1.0, 20.0, grad_input=expected)
         actual = flag_gems.softplus_backward_out(grad, x, 1.0, 20.0, grad_input=target)
         assert actual is target
     assert actual.dtype == expected.dtype
@@ -203,6 +230,11 @@ def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, lay
 @pytest.mark.parametrize("destination", [None, torch.float32, torch.float64])
 @pytest.mark.parametrize("layout", ["contiguous", "strided", "broadcast"])
 def test_backward_integral_promotion(pair, destination, layout):
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU aten reference softplus_backward does not accept "
+            "integral or integral-promoted inputs"
+        )
     grad_dtype, saved_dtype = pair
     base = torch.arange(30, device=flag_gems.device).reshape(3, 10)
     grad = (base % 3).to(grad_dtype)
@@ -212,21 +244,25 @@ def test_backward_integral_promotion(pair, destination, layout):
     elif layout == "broadcast":
         grad = grad[:1]
     aten = torch.ops.aten.softplus_backward
+    if flag_gems.vendor_name == "ascend":
+        grad_ref, x_ref = grad.cpu(), x.cpu()
+    else:
+        grad_ref, x_ref = grad, x
     if destination is None and (
         not torch.promote_types(grad_dtype, saved_dtype).is_floating_point
     ):
         with pytest.raises(RuntimeError):
-            aten.default(grad, x, 1.0, 20.0)
+            aten.default(grad_ref, x_ref, 1.0, 20.0)
         with pytest.raises(RuntimeError):
             flag_gems.softplus_backward(grad, x, 1.0, 20.0)
         return
     if destination is None:
-        expected = aten.default(grad, x, 1.0, 20.0)
+        expected = aten.default(grad_ref, x_ref, 1.0, 20.0)
         actual = flag_gems.softplus_backward(grad, x, 1.0, 20.0)
     else:
-        expected = torch.empty(x.shape, dtype=destination, device=x.device)
-        target = torch.empty_like(expected)
-        aten.grad_input(grad, x, 1.0, 20.0, grad_input=expected)
+        expected = torch.empty(x.shape, dtype=destination, device=x_ref.device)
+        target = torch.empty(x.shape, dtype=destination, device=x.device)
+        aten.grad_input(grad_ref, x_ref, 1.0, 20.0, grad_input=expected)
         actual = flag_gems.softplus_backward_out(grad, x, 1.0, 20.0, grad_input=target)
         assert actual is target
     assert actual.dtype == expected.dtype
@@ -244,6 +280,13 @@ def test_backward_integral_promotion(pair, destination, layout):
     + [("strided_out", target) for target in [*utils.FLOAT_DTYPES, torch.float64]],
 )
 def test_backward_scalar_precision(dtype, parameter, layout, target_dtype):
+    if flag_gems.vendor_name == "enflame" and (
+        dtype == torch.float64 or target_dtype == torch.float64
+    ):
+        pytest.skip(
+            "enflame GCU aten reference softplus_backward rejects float64 "
+            "inputs and float64 destinations (no native FP64 arithmetic)"
+        )
     threshold = 1.23456789012345
     boundary = threshold / parameter
     values = [boundary - 1e-12, boundary, boundary + 1e-12, -5.0, 0.0, 7.0]

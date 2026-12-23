@@ -72,12 +72,12 @@ def _launch_medium(src, dst, n_elements):
 
 
 def alias(self):
-    logger.debug("GEMS_ENFLAME ALIAS")
+    logger.debug("GEMS_ENFLAME_GCU400 ALIAS")
     return _common_alias(self)
 
 
 def alias_backward(grad_output: torch.Tensor):
-    logger.debug("GEMS_ENFLAME ALIAS_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ALIAS_BACKWARD")
     if not grad_output.is_contiguous():
         return _common_alias_backward(grad_output)
     out = torch.empty_like(grad_output)

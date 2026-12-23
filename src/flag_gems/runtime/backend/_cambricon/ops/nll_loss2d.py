@@ -376,4 +376,5 @@ class _NLLLoss2d(torch.autograd.Function):
 
 
 def nll_loss2d(self, target, weight=None, reduction=1, ignore_index=-100):
+    logger.debug("GEMS_CAMBRICON NLL_LOSS2D")
     return _NLLLoss2d.apply(self, target, weight, reduction, ignore_index)

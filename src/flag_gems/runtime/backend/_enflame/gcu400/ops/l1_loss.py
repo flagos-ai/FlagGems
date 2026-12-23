@@ -269,7 +269,7 @@ def _l1_loss_reduce(input, target, reduction):
 
 
 def l1_loss(input: torch.Tensor, target: torch.Tensor, reduction=Reduction.MEAN):
-    logger.debug("GEMS_ENFLAME L1_LOSS")
+    logger.debug("GEMS_ENFLAME_GCU400 L1_LOSS")
     reduction = _normalize_reduction(reduction)
     input, target = _check_input(input, target)
     if reduction == Reduction.NONE:
