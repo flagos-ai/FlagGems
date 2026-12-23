@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import logging
+import math
+from functools import wraps
 
 import torch
 import triton
@@ -103,6 +105,23 @@ def _ascend_fp64_clamp_grad(grad_output, A, mini, maxi):
     return scalar_backward(grad_output, A, mini, maxi)
 
 
+def _lone_nan_scalar_bound(mini, maxi):
+    if (mini is None) == (maxi is None):
+        return False
+    bound = maxi if mini is None else mini
+    return isinstance(bound, float) and math.isnan(bound)
+
+
+def _with_clamp_scalar_nan(backend_clamp, shared_clamp):
+    @wraps(backend_clamp)
+    def clamp_scalar(A, mini=None, maxi=None):
+        if _lone_nan_scalar_bound(mini, maxi):
+            return shared_clamp(A, mini, maxi)
+        return backend_clamp(A, mini, maxi)
+
+    return clamp_scalar
+
+
 def _clamp_impl(
     A, mini=None, maxi=None, *, tensor_bounds=False, out=None, one_bound_op=False
 ):
@@ -143,6 +162,13 @@ def _clamp_impl(
             return clamp_func_tensor(A, mini, maxi, compute, out0=output)
         bound = maxi if mini is None else mini
         return clamp_bound_tensor(A, bound, compute, mini is not None, out0=output)
+    # Only clamp(Scalar) treats a lone NaN as an unbounded side. Keep
+    # the original bound in the autograd context for the inclusive VJP.
+    if not one_bound_op and _lone_nan_scalar_bound(mini, maxi):
+        if mini is None:
+            maxi = math.inf
+        else:
+            mini = -math.inf
     if mini is not None:
         mini, min_bits = scalar_payload(
             checked_clamp_scalar(mini, scalar_dtype), scalar_dtype

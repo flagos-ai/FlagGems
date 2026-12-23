@@ -127,11 +127,18 @@ def test_clamp_scalar_nonfinite_contract(dtype, layout, bounds, op):
         else ("max" if name in ("clamp_max", "clamp_max_only") else None)
     )
     args = (lo,) if only == "min" else ((hi,) if only == "max" else (lo, hi))
-    cpu_name = (
-        "clamp_min" if only == "min" else ("clamp_max" if only == "max" else "clamp")
-    )
-    cpu_fn = getattr(torch, cpu_name + ("_" if inplace else ""))
-    expected = cpu_fn(ref, *args)
+    if name.endswith("_only"):
+        # Scalar clamp with a missing bound has its own NaN semantics.
+        cpu_fn = torch.clamp_ if inplace else torch.clamp
+        expected = cpu_fn(ref, **{only: args[0]})
+    else:
+        cpu_name = (
+            "clamp_min"
+            if only == "min"
+            else ("clamp_max" if only == "max" else "clamp")
+        )
+        cpu_fn = getattr(torch, cpu_name + ("_" if inplace else ""))
+        expected = cpu_fn(ref, *args)
     if out_variant:
         ref_out, out_backing, target, target_backing = _inputs(dtype, layout)
         ref_out.copy_(expected)

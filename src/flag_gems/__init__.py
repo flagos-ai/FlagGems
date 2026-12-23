@@ -87,6 +87,16 @@ if vendor_name in ("ascend", "metax"):
     if vendor_name == "metax" and gt_tensor_ is not _ops.gt_tensor_:
         gt_tensor_ = _with_gt_autograd(gt_tensor_, scalar=False)
 
+# Preserve the shared Scalar contract for a lone NaN while retaining backend
+# overrides for ordinary clamp and the separate Tensor/min/max overloads.
+if clamp is not _ops.clamp or clamp_ is not _ops.clamp_:
+    from flag_gems.ops.clamp import _with_clamp_scalar_nan
+
+    if clamp is not _ops.clamp:
+        clamp = _with_clamp_scalar_nan(clamp, _ops.clamp)
+    if clamp_ is not _ops.clamp_:
+        clamp_ = _with_clamp_scalar_nan(clamp_, _ops.clamp_)
+
 registrar = GeneralOpRegistrar
 current_work_registrar = None
 AUTOGRAD_DISPATCH_KEY = torch._C.DispatchKey.Autograd.name
