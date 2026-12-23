@@ -905,11 +905,12 @@ def _quantized_safe_clone(self, *args, **kwargs):
 
 def _install_quantized_clone_shim():
     global _PRE_SHIM_TENSOR_CLONE
-    if getattr(torch.Tensor.clone, "_flaggems_gcu_qbn_clone_shim", False):
+    if getattr(torch, "_flaggems_gcu_qbn_clone_shim", False):
         return
     _PRE_SHIM_TENSOR_CLONE = torch.Tensor.clone
     _quantized_safe_clone._flaggems_gcu_qbn_clone_shim = True
     torch.Tensor.clone = _quantized_safe_clone
+    torch._flaggems_gcu_qbn_clone_shim = True
 
 
 _install_quantized_clone_shim()

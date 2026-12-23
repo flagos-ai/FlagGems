@@ -143,6 +143,32 @@ jobs:
       github.event.pull_request.merged == true)
     uses: ./.github/workflows/sync-docs.yaml
 
+  ascend-selection:
+    needs: preprocess
+    if: >-
+      github.event_name == 'pull_request' && (
+        contains(needs.preprocess.outputs.changed_files, 'src/flag_gems/ops/') ||
+        contains(needs.preprocess.outputs.changed_files, 'src/flag_gems/__init__.py') ||
+        contains(needs.preprocess.outputs.changed_files, 'src/flag_gems/runtime/op_registrar.py') ||
+        contains(needs.preprocess.outputs.changed_files, 'tests/test_'))
+    runs-on: ubuntu-latest
+    outputs:
+      files: ${{ steps.select.outputs.files }}
+      markers: ${{ steps.select.outputs.markers }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: select
+        env:
+          CHANGED_FILES: ${{ needs.preprocess.outputs.changed_files }}
+          ASCEND_LABELED: ${{ contains(fromJSON(needs.preprocess.outputs.labels), 'vendor/Ascend') }}
+        run: |
+          python3 -m pip install pyyaml==6.0.2
+          python3 tools/ci_checks/derive_changed_operators.py --ascend-pr \
+            --base 'HEAD^1' --changed-files "$CHANGED_FILES"
+
   cpp-op:
     needs: preprocess
     if: contains(needs.preprocess.outputs.labels, 'ops/cpp')
@@ -168,12 +194,18 @@ jobs:
       concurrency_group: examples-test-${{ github.event.pull_request.number || github.ref }}
 
   backend-tests:
-    needs: preprocess
-    if: contains(needs.preprocess.outputs.labels, 'vendor/')
+    needs: [preprocess, ascend-selection]
+    if: >-
+      !cancelled() && needs.preprocess.result == 'success' &&
+      (needs.ascend-selection.result == 'success' || needs.ascend-selection.result == 'skipped') &&
+      (needs.ascend-selection.outputs.files != '' || contains(needs.preprocess.outputs.labels, 'vendor/'))
     uses: ./.github/workflows/backend-test-matrix.yaml
     with:
+      targets: ${{ needs.ascend-selection.outputs.files != '' && '[{"backend":"ascend-cann900"}]' || '[]' }}
       labels: ${{ needs.preprocess.outputs.labels || '[]' }}
       changed_files: ${{ needs.preprocess.outputs.changed_files }}
+      ascend_changed_files: ${{ needs.ascend-selection.outputs.files }}
+      ascend_operator_markers: ${{ needs.ascend-selection.outputs.markers }}
       run_tag: ${{ needs.preprocess.outputs.pr_id }}
 
   alpha-ops:
@@ -196,6 +228,7 @@ jobs:
     runs-on: cpu-runner
     needs:
       - preprocess
+      - ascend-selection
       - cpp-op
       - triton-test
       - examples
@@ -209,7 +242,14 @@ jobs:
             apt-get update && apt-get install -y jq
           fi
       - name: Verify required jobs passed
+        env:
+          ASCEND_FILES: ${{ needs.ascend-selection.outputs.files }}
+          BACKEND_RESULT: ${{ needs.backend-tests.result }}
         run: |
+          if [[ -n "$ASCEND_FILES" && "$BACKEND_RESULT" != success ]]; then
+            echo "::error::Targeted Ascend regression did not pass"
+            exit 1
+          fi
           echo '${{ toJSON(needs) }}' | jq .
           failed=$(echo '${{ toJSON(needs) }}' | jq -r \
             '[.[] | select(.result != "success" and .result != "skipped")] | length')
