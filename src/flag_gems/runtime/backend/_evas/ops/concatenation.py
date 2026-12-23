@@ -310,7 +310,7 @@ def _copy_pieces(pieces, out, dim, min_ndim=0, stacked=False):
                     )
                 else:
                     block_c = min(256, max(64, triton.next_power_of_2(inner_in)))
-                    block_r = 256 if outer >= 256 else 64
+                    block_r = 1024 // block_c
                     total_tiles = triton.cdiv(outer, block_r) * triton.cdiv(
                         inner_in, block_c
                     )

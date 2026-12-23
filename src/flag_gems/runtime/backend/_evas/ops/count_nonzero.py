@@ -107,7 +107,8 @@ def _int64_to_nonzero_bool(x):
 def count_nonzero(x, dim=None):
     logger.debug("GEMS_EVAS COUNT_NONZERO")
     if x.is_sparse:
-        x = x.to_dense()
+        # COO duplicates must be combined before testing for zero.
+        x = x.to_dense()  # allow-torch-compute
     if x.dtype == torch.int64:
         x = _int64_to_nonzero_bool(x)
     if isinstance(dim, (tuple, list)):

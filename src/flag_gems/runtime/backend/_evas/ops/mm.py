@@ -17,6 +17,11 @@ from ..utils.double_die import (
     replicate_to_dies,
 )
 from ..utils.entry import libentry
+from ..utils.out_tensor import (
+    commit_out_tensor,
+    is_direct_writable_dense,
+    prepare_out_tensor,
+)
 from ..utils.readonly_data import (
     _aliases_any,
     prepared_die0,
@@ -644,6 +649,19 @@ def _resolve_mm_weight(b, out=None):
     return preserve_readonly_contiguous(b)
 
 
+def _alloc_mm_out(shape, dtype, device):
+    M, N = shape
+    if is_double_die_enabled() and device.type == "lpu" and M > 0 and N > 0:
+        return torch.ops.lpu.empty_with_format(
+            (M, N),
+            dtype=dtype,
+            device=device,
+            split_dim=None if M <= 1 else 0,
+            die_affinity=0,
+        )
+    return torch.empty((M, N), device=device, dtype=dtype)
+
+
 def mm(a, b):
     logger.debug("GEMS_EVAS MM")
     device = a.device
@@ -667,39 +685,55 @@ def mm(a, b):
         fast = _try_dual_die_fast_mm(a, b, c_dtype)
         if fast is not None:
             return fast
-        c = torch.ops.lpu.empty_with_format(
-            (M, N),
-            dtype=c_dtype,
-            device=device,
-            split_dim=None if M <= 1 else 0,
-            die_affinity=0,
-        )
-    else:
-        c = torch.empty((M, N), device=device, dtype=c_dtype)
+    c = _alloc_mm_out((M, N), c_dtype, device)
     return evas_general_mm(a, b, c, M, N, K)
 
 
 def mm_out(a, b, *, out):
     logger.debug("GEMS_EVAS MM_OUT")
+    assert a.ndim == 2 and b.ndim == 2, "mm expects 2D tensors"
+    assert a.shape[1] == b.shape[0], "incompatible dimensions"
+    if _aliases_any(b, out) and prepared_die0(b) is not None:
+        raise ValueError("Output buffer must not alias a prepared read-only b")
+    if _aliases_any(a, out) and prepared_die0(a) is not None:
+        raise ValueError("Output buffer must not alias a prepared read-only a")
+
+    M, K = a.shape
+    _, N = b.shape
+    c_dtype = get_higher_dtype(a.dtype, b.dtype)
+    public_out, target, expected_shape = prepare_out_tensor(
+        out,
+        (M, N),
+        c_dtype,
+        a.device,
+        inputs=(a, b),
+        alloc_fn=_alloc_mm_out,
+        allow_direct_write=is_direct_writable_dense,
+        reject_overlap=True,
+    )
+    if M == 0 or N == 0:
+        return commit_out_tensor(public_out, target, expected_shape)
+    if K == 0:
+        target.zero_()
+        return commit_out_tensor(public_out, target, expected_shape)
+
     dual = is_double_die_enabled()
     if not dual and is_syrk_transpose_pair(a, b):
         if a.stride(-1) != 1:
             a = a.contiguous()
-        M, K = a.shape
-        return evas_syrk_mm(a, out, M, K)
+        evas_syrk_mm(a, target, M, K)
+        return commit_out_tensor(public_out, target, expected_shape)
     if a.stride(0) == 0 or a.stride(1) == 0:
         a = a.contiguous()
     else:
         a = preserve_readonly_contiguous(a)
-    b = _resolve_mm_weight(b, out=out)
-    assert a.shape[1] == b.shape[0], "incompatible dimensions"
-    M, K = a.shape
-    _, N = b.shape
-    if dual and not _aliases_any(a, out) and not _aliases_any(b, out):
-        fast = _try_dual_die_fast_mm(a, b, out.dtype, out=out)
+    b = _resolve_mm_weight(b, out=target)
+    if dual and not _aliases_any(a, target) and not _aliases_any(b, target):
+        fast = _try_dual_die_fast_mm(a, b, target.dtype, out=target)
         if fast is not None:
-            return fast
-    return evas_general_mm(a, b, out, M, N, K)
+            return commit_out_tensor(public_out, fast, expected_shape)
+    evas_general_mm(a, b, target, M, N, K)
+    return commit_out_tensor(public_out, target, expected_shape)
 
 
 def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
