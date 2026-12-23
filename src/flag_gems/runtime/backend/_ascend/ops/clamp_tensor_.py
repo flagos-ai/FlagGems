@@ -175,6 +175,21 @@ def _pick_block(n, itemsize):
     return block if block >= 1 else 1
 
 
+def _has_disjoint_layout(A):
+    if A.is_contiguous():
+        return True
+    # A sorted stride must clear the full address span of faster axes.
+    # This proves uniqueness for gapped views without accepting unknown overlap.
+    span = 1
+    for stride, size in sorted(
+        (stride, size) for size, stride in zip(A.shape, A.stride()) if size > 1
+    ):
+        if stride < span:
+            return False
+        span += (size - 1) * stride
+    return True
+
+
 def clamp_tensor_(A, mini=None, maxi=None, **kwargs):
     # tolerate torch's own keyword names (min= / max=) as well as mini= / maxi=
     logger.debug("GEMS_ASCEND CLAMP_TENSOR_")
@@ -188,7 +203,14 @@ def clamp_tensor_(A, mini=None, maxi=None, **kwargs):
     bounds = tuple(b for b in (mini, maxi) if b is not None)
     if (
         A.dtype
-        in (torch.float16, torch.bfloat16, torch.float32, torch.int8, torch.uint8)
+        in (
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+            torch.int8,
+            torch.uint8,
+        )
         and all(isinstance(b, torch.Tensor) and b.dtype == A.dtype for b in bounds)
         and any(b.shape != A.shape for b in bounds)
     ):
@@ -200,9 +222,7 @@ def clamp_tensor_(A, mini=None, maxi=None, **kwargs):
             raise RuntimeError("clamp_tensor_: broadcasting must not expand the input")
         if not A.numel():
             return A
-        if torch._debug_has_internal_overlap(A) != 0 or any(
-            torch._C._overlaps(A, b) for b in bounds
-        ):
+        if not _has_disjoint_layout(A) or any(torch._C._overlaps(A, b) for b in bounds):
             raise RuntimeError(
                 "clamp_tensor_: broadcast requires non-overlapping tensors"
             )
