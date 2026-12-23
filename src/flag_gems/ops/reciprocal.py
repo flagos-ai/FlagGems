@@ -44,6 +44,14 @@ def reciprocal_func(x, DTYPE: tl.constexpr):
 def _reciprocal_impl(A, out=None):
     compute, result = promoted_dtypes(A, kind="INT_TO_FLOAT")
     output = pointwise_output((A,), result, out)
+    if compute == result == output.dtype == torch.float64 and A.device.type == "npu":
+        from flag_gems.runtime.backend._ascend.div_fp64 import scalar_divide
+        from flag_gems.runtime.backend._ascend.fmod_fp64 import (
+            SIGNED_FP64_SOURCE_DTYPES,
+        )
+
+        if A.dtype in SIGNED_FP64_SOURCE_DTYPES:
+            return scalar_divide(A, 1.0, output, 0, reverse=True)
     return reciprocal_func(A, kernel_dtype(compute), out0=output)
 
 

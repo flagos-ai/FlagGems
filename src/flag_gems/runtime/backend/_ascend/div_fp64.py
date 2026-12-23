@@ -19,7 +19,12 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime.backend._ascend.fmod_fp64 import _decode_magnitude, _raw_bits
+from flag_gems.runtime.backend._ascend.fmod_fp64 import (
+    _decode_magnitude,
+    _input_binary64_bits,
+    _raw_bits,
+    source_storage,
+)
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.codegen_config_utils import get_codegen_config
 from flag_gems.utils.scalar_promotion import scalar_payload
@@ -90,8 +95,16 @@ def _division_magnitude(ax, ay, negative, MODE: tl.constexpr):
 # CANN's vector pipeline can broadcast i64, not f64. Carry IEEE binary64
 # as raw int64 throughout; bound the tile for the software-division state.
 @pointwise_dynamic(
-    is_tensor=[True, False, False, False, False, False],
-    dtypes=[None, None, tl.constexpr, tl.constexpr, tl.constexpr, tl.constexpr],
+    is_tensor=[True, False, False, False, False, False, False],
+    dtypes=[
+        None,
+        None,
+        tl.constexpr,
+        tl.constexpr,
+        tl.constexpr,
+        tl.constexpr,
+        tl.constexpr,
+    ],
     promotion_methods=[(0, "DEFAULT")],
     config=replace(get_codegen_config(), max_tile_size=64),
 )
@@ -103,13 +116,13 @@ def _scalar_div_fp64_bits(
     NEG_IN: tl.constexpr,
     NEG_OUT: tl.constexpr,
     MODE: tl.constexpr,
+    SOURCE_INT_BITS: tl.constexpr,
 ):
     sign_mask: tl.constexpr = -0x8000000000000000
     inf: tl.constexpr = 0x7FF0000000000000
     quiet: tl.constexpr = 0x0008000000000000
     one: tl.constexpr = 0x3FF0000000000000
-    if NEG_IN:
-        inp ^= sign_mask
+    inp = _input_binary64_bits(inp, NEG_IN, SOURCE_INT_BITS)
     scalar = scalar.to(tl.int64)
     if REVERSE:
         x = scalar
@@ -143,13 +156,15 @@ def _scalar_div_fp64_bits(
 def scalar_divide(inp, scalar, out, mode, *, reverse):
     if out.numel() != 0:
         bits, _ = scalar_payload(float(scalar), torch.float64)
+        storage, int_bits = source_storage(inp)
         _scalar_div_fp64_bits(
-            _raw_bits(inp),
+            storage,
             bits,
             reverse,
             inp.is_neg(),
             out.is_neg(),
             mode,
+            int_bits,
             out0=_raw_bits(out),
         )
     return out
