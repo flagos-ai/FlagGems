@@ -17,6 +17,7 @@
 
 import hashlib
 import logging
+import os
 import threading
 from contextlib import nullcontext
 from functools import cached_property, lru_cache
@@ -828,6 +829,39 @@ def _dispatch_bmm(A, B, out):
         else torch_device_fn.device(device)
     )
     with guard:
+        if (
+            K > 0
+            and A.dtype == B.dtype == out.dtype == torch.bfloat16
+            and os.environ.get("FLAGGEMS_HYGON_BF16_BMM_SM90", "refine")
+            in ("1", "refine")
+        ):
+            from flag_gems.ops.bmm import bmm_kernel
+
+            while not isinstance(bmm_kernel, triton.runtime.jit.JITFunction):
+                bmm_kernel = bmm_kernel.fn
+            tm, tn, tk = 64, 32, 32
+            bmm_kernel[(triton.cdiv(M, tm) * triton.cdiv(N, tn) * batch,)](
+                A,
+                B,
+                out,
+                M,
+                N,
+                K,
+                *A.stride(),
+                *B.stride(),
+                *out.stride(),
+                TILE_M=tm,
+                TILE_N=tn,
+                TILE_K=tk,
+                GROUP_M=1,
+                DIVISIBLE_M=M % tm == 0,
+                DIVISIBLE_N=N % tn == 0,
+                DIVISIBLE_K=K % tk == 0,
+                IS_FP64=False,
+                num_warps=4,
+                num_stages=1,
+            )
+            return out
         if (
             0 < K <= 512
             and M <= 512
