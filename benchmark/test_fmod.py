@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import json
-
 import pytest
 import torch
 
@@ -79,34 +77,12 @@ def test_fmod_tensor_():
     bench.run()
 
 
-class FmodScalarInplaceBenchmark(base.GenericBenchmark):
-    def record_shapes(self, inp, scalar):
-        args = super().record_shapes(inp, scalar)
-        # The NVIDIA collector enumerates one scalar call per shape. Keep
-        # ordinary shape reporting for runs without these composite keys.
-        if scalar != 0.5 or not base.Config.base_data:
-            return args
-        key = json.dumps(
-            {
-                "case": self.shapes.index(tuple(inp.shape)),
-                "shape": list(inp.shape),
-                "variant": 0,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        shapes = base.Config.base_data.get(self.op_name, {}).get("shapes", {})
-        if key not in shapes:
-            return args
-        return {"args": args, "baseline_key": key}
-
-
 @pytest.mark.fmod_scalar_
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
 def test_fmod_scalar_():
-    bench = FmodScalarInplaceBenchmark(
+    bench = base.GenericBenchmark(
         input_fn=_scalar_input_fn,
         op_name="fmod_scalar_",
         torch_op=torch.Tensor.fmod_,

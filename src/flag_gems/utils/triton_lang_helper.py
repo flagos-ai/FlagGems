@@ -1829,39 +1829,6 @@ if _use_radeon_pow():
     tl_extra_shim.pow = _radeon_pow
 
 
-@triton.jit
-def _ascend_fmod(x, y):
-    # Ascend cann.libdevice.fmod emits __hmf_fmod_fp32, which BiShengIR fails
-    # to legalize in linalg.map. Compute truncating remainder with core Triton
-    # ops while preserving IEEE-754 special-value and sign semantics.
-    ax = tl.abs(x)
-    ay = tl.abs(y)
-    q = tl.floor(ax / ay)
-    rem = ax - q * ay
-    rem = tl.where(rem < 0.0, rem + ay, rem)
-    rem = tl.where(rem >= ay, rem - ay, rem)
-    is_y_inf = ay == float("inf")
-    is_x_finite = (x == x) & (ax < float("inf"))
-    is_invalid = (~is_x_finite) | (y != y) | (ay == 0.0)
-    if tl.constexpr(x.dtype == tl.float32):
-        sign = x.to(tl.int32, bitcast=True) & (-2147483648)
-        res = (rem.to(tl.int32, bitcast=True) | sign).to(tl.float32, bitcast=True)
-    else:
-        res = tl.where(x < 0.0, -rem, rem)
-    res = tl.where(is_y_inf & is_x_finite, x, res)
-    return tl.where(is_invalid, float("nan"), res)
-
-
-def _use_ascend_fmod():
-    return getattr(device, "vendor_name", None) == "ascend" and hasattr(
-        tl_extra_shim, "fmod"
-    )
-
-
-if _use_ascend_fmod():
-    tl_extra_shim.fmod = _ascend_fmod
-
-
 def use_backend(module):
     """using backend module impl"""
 
