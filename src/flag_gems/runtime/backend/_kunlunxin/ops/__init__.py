@@ -754,7 +754,7 @@ from .linalg_norm import linalg_norm
 from .linalg_polar import linalg_polar, linalg_polar_out
 from .linalg_slogdet import linalg_slogdet
 from .linalg_solve import linalg_solve
-from .linalg_solve_ex import linalg_solve_ex
+from .linalg_solve_ex import _linalg_solve_ex, linalg_solve_ex  # noqa: F401
 from .linalg_solve_triangular import (
     linalg_solve_triangular,
     linalg_solve_triangular_out,
@@ -1465,6 +1465,7 @@ __all__ = [
     "_index_put_impl_",
     "_is_all_true",
     "_is_any_true",
+    "_linalg_solve_ex",
     "_logcumsumexp",
     "_logcumsumexp_out",
     "_lu_with_info",
