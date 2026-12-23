@@ -368,6 +368,15 @@ GLU_SHAPES = (
 )
 
 
+def random_indices(high, shape):
+    """Sample int64 indices in [0, high) on the test device."""
+    # Native EVAS randint can return the exclusive upper bound.
+    if flag_gems.vendor_name == "evas":
+        indices = randint_in_range(shape, torch.long, low=0, high=high)
+        return indices.to(flag_gems.device)
+    return torch.randint(0, high, shape, device=flag_gems.device)
+
+
 def randint_in_range(shape, dtype, low=-0x7FFF, high=0x7FFF):
     """Build an integer tensor on CPU, clamped to the dtype's own value range.
 
