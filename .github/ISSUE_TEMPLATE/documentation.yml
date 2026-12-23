@@ -57,4 +57,5 @@ body:
 - type: textarea
   attributes:
     label: Suggested fix
-    description: How should the documentation be corrected or improved?
+    description: |
+      How should the documentation be corrected or improved? (Optional — you may leave this empty if you are only reporting the problem.)

@@ -57,7 +57,11 @@ try:
     #
     # Release builds (no ".dev") are left untouched. This does not change the
     # filename or metadata version, which stay bound to `version` above.
-    if ".dev" in __version__ and _commit_id:
+    #
+    # setuptools-scm dev builds since v9 embed the commit in the local version
+    # segment already (e.g. '5.6.0.dev0+g6d39eecbd'), so only append the commit
+    # id when it is not already present, avoiding a doubled '+g<hash>+g<hash>'.
+    if ".dev" in __version__ and _commit_id and _commit_id not in __version__:
         __version__ = f"{__version__}+{_commit_id}"
 except ImportError:
     try:

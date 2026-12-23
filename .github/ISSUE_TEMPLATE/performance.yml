@@ -54,19 +54,82 @@ body:
   validations:
     required: true
 
+- type: dropdown
+  id: compiler
+  attributes:
+    label: Triton compiler
+    description: Which Triton variant is installed? Run `python -c "import flagtree; print(flagtree.__version__)"` or `python -c "import triton; print(triton.__version__)"` to check.
+    options:
+      - upstream triton
+      - FlagTree
+      - Other / Unknown
+  validations:
+    required: true
+
 - type: textarea
+  id: environment
   attributes:
     label: Environment
     description: |
       Run the following and paste the full output.
       ```sh
       python -c "
-      import flag_gems, torch, triton, platform, sys
+      import flag_gems, torch, platform, sys, importlib
+
       print('FlagGems:', flag_gems.__version__)
       print('PyTorch:', torch.__version__)
-      print('Triton:', triton.__version__)
+
+      for _pkg in ('flagtree', 'triton'):
+          _spec = importlib.util.find_spec(_pkg)
+          if _spec:
+              _m = importlib.import_module(_pkg)
+              _ver = getattr(_m, '__version__', None)
+              if _ver:
+                  print(f'{_pkg}:', _ver)
+                  break
+
       print('Python:', sys.version)
       print('Platform:', platform.platform())
+
+      try:
+          if torch.cuda.is_available():
+              _cap = torch.cuda.get_device_capability(0)
+              print('GPU:', torch.cuda.get_device_name(0))
+              print('Compute capability:', f'{_cap[0]}.{_cap[1]}')
+              print('CUDA runtime:', torch.version.cuda)
+              try:
+                  import subprocess as _sp
+                  _drv = _sp.check_output(
+                      ['nvidia-smi', '--query-gpu=driver_version',
+                       '--format=csv,noheader'], text=True).strip().splitlines()[0]
+                  print('Driver:', _drv)
+              except Exception:
+                  pass
+      except Exception:
+          pass
+
+      _hip = getattr(torch.version, 'hip', None)
+      if _hip:
+          print('ROCm/HIP runtime:', _hip)
+          try:
+              for i in range(torch.cuda.device_count()):
+                  _p = torch.cuda.get_device_properties(i)
+                  print(f'GPU {i}: {_p.name}, {_p.total_memory // 1024**3} GiB')
+          except Exception:
+              pass
+
+      try:
+          import torch_npu
+          print('torch_npu:', torch_npu.__version__)
+          print('NPU:', torch_npu.npu.get_device_name(0))
+      except ImportError:
+          pass
+
+      try:
+          import torch_musa
+          print('torch_musa:', torch_musa.__version__)
+      except ImportError:
+          pass
       "
       ```
     placeholder: Paste the output here.
@@ -85,7 +148,8 @@ body:
     label: Benchmark results
     description: |
       Provide benchmark numbers comparing the affected version against a baseline.
-      Use `pytest benchmark/test_<op>_perf.py -s` or a minimal `triton.testing.do_bench` snippet.
+      Use `pytest benchmark/test_<op>_perf.py -s` or a minimal `do_bench` snippet
+      (see the Reproduction script field below).
     placeholder: |
       | Version     | Latency (ms) | Throughput (GB/s) |
       |-------------|--------------|-------------------|
@@ -100,12 +164,18 @@ body:
     description: Minimal script to reproduce the measurement.
     placeholder: |
       ```python
-      import torch, flag_gems, triton
+      import torch, flag_gems
+
+      try:
+          import flagtree as _tl
+      except ImportError:
+          import triton as _tl
 
       flag_gems.enable()
-      x = torch.randn(1024, 1024, device="cuda")
+      device = flag_gems.device  # e.g. "cuda", "npu", "musa"
+      x = torch.randn(1024, 1024, device=device)
 
-      ms = triton.testing.do_bench(lambda: x.softmax(dim=-1))
+      ms = _tl.testing.do_bench(lambda: x.softmax(dim=-1))
       print(f"{ms:.3f} ms")
       ```
 

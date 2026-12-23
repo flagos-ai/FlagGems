@@ -48,6 +48,7 @@ body:
     required: true
 
 - type: textarea
+  id: already_tried
   attributes:
     label: What you have already tried
     description: Steps you have taken to answer the question yourself.
