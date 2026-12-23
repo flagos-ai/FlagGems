@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from .arange import arange
 from .flash_attention_backward import flash_attention_backward
 from .select_backward import select_backward
 
-__all__ = ["flash_attention_backward", "select_backward"]
+__all__ = ["arange", "flash_attention_backward", "select_backward"]
