@@ -93,8 +93,9 @@ def test_index_copy__duplicate_indices(dtype):
 
     res_out = flag_gems.index_copy_(inp.clone(), 0, index, src)
     gems_assert_close(res_out.cpu(), ref_out, dtype=dtype, reduce_dim=0)
-    gems_assert_close(res_out[2].cpu(), torch.full_like(res_out[2].cpu(), 5.0), dtype=dtype)
-
+    gems_assert_close(
+        res_out[2].cpu(), torch.full_like(res_out[2].cpu(), 5.0), dtype=dtype
+    )
 
 def _cache_planes(raw, layout):
     if layout == "dense":
