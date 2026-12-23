@@ -520,8 +520,6 @@ def sum_and_scale(
 class CrossEntropyLoss(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inp, target, weight, reduction, ignore_index, label_smoothing):
-        logger.debug("GEMS CrossEntropyLoss")
-
         shape = list(inp.shape)
         dim = inp.ndim
         N = 1 if dim == 1 else shape[0]
@@ -663,6 +661,7 @@ class CrossEntropyLoss(torch.autograd.Function):
 def cross_entropy_loss(
     inp, target, weight=None, reduction="mean", ignore_index=-100, label_smoothing=0.0
 ):
+    logger.debug("GEMS CROSS_ENTROPY_LOSS")
     return CrossEntropyLoss.apply(
         inp,
         target,

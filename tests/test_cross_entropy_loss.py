@@ -141,7 +141,7 @@ def test_cross_entropy_shifted_logits(offset, target_type, caplog):
     op = flag_gems.cross_entropy_loss
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
         result = op(x, target, label_smoothing=smoothing)
-    assert f"{utils.gems_log_prefix(op)} CrossEntropyLoss" in caplog.text
+    assert f"{utils.gems_log_prefix(op)} CROSS_ENTROPY_LOSS" in caplog.text
     ref = utils.to_reference(x).detach().requires_grad_()
     expected = torch.nn.functional.cross_entropy(
         ref, utils.to_reference(target), label_smoothing=smoothing
@@ -160,7 +160,7 @@ def test_cross_entropy_ignored_infinite_logit(caplog):
     op = flag_gems.cross_entropy_loss
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
         result = op(x, target, ignore_index=1, reduction="none")
-    assert f"{utils.gems_log_prefix(op)} CrossEntropyLoss" in caplog.text
+    assert f"{utils.gems_log_prefix(op)} CROSS_ENTROPY_LOSS" in caplog.text
     expected = torch.nn.functional.cross_entropy(
         utils.to_reference(x),
         utils.to_reference(target),
@@ -178,7 +178,7 @@ def test_cross_entropy_empty_batch(reduction, caplog):
     op = flag_gems.cross_entropy_loss
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
         result = op(x, target, reduction=reduction)
-    assert f"{utils.gems_log_prefix(op)} CrossEntropyLoss" in caplog.text
+    assert f"{utils.gems_log_prefix(op)} CROSS_ENTROPY_LOSS" in caplog.text
     expected = torch.nn.functional.cross_entropy(
         utils.to_reference(x), utils.to_reference(target), reduction=reduction
     )
