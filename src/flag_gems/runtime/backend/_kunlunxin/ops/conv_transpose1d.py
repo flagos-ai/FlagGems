@@ -14,98 +14,296 @@
 #
 # kunlunxin (XPU) conv_transpose1d.
 #
-# A dedicated Triton kernel that gathers each output position from the input
-# positions that contribute to it.  Accumulation is carried in fp32 so a single
-# pass matches the fp32 reference within one rounding for fp16 inputs.  Input
-# indices are clamped into range before the load, and the contribution is
-# zeroed with an explicit select, so out-of-range taps never read past the
-# buffer.
+# Implicit-GEMM formulation on the matrix engine (tl.dot):
+#
+#   out[n, g*OCG + oc, ow] = bias[oc] + sum_{ic, k} x[n, g*ICG + ic, iw]
+#                                              * W[g*ICG + ic, oc, k]
+#
+# with iw = (ow + padding - k*dilation) / stride (valid only when the
+# numerator is divisible by stride and 0 <= iw < IW).
+#
+# The input is staged into a zero-padded, (optionally zero-inserted) NCHW
+# buffer `xp[n, g, c, w]` (width contiguous).  Entry `(c, w)` holds
+# `x[n, g*ICG+c, iw]` when `w = S_OFF + iw*stride`, `S_OFF = (KW-1)*dilation`,
+# and zero everywhere else.  With that staging every tap `k` reads the B operand
+# `xp[:, :, ow + padding + (KW-1-k)*dilation]` as a mask-free affine 2-D tile
+# (inner width stride 1), and the packed weight `wp[g, k, oc, ic]` is a mask-free
+# affine A operand (inner K stride 1).  Both operands are canonical row-major,
+# which is what the matrix engine accepts; any mask/clamp/div-mod inside the dot
+# operands is avoided on this backend.
+#
+# Staging details:
+# * stride == 1 and a 2-D/wide benchmark-like input: the zero-padded buffer is
+#   filled with `tle.gpu` descriptor block copies (GM -> LM -> GM); this is the
+#   only copy form on this backend that runs at block-DMA speed while changing
+#   the row stride.
+# * general case (stride > 1, small shapes): a flat 1-D Triton staging kernel
+#   writes the whole buffer, with the same layout.
+# * weight is repacked to `[G, KW, OCG_PAD, C_K]` and bias to `[G, OCG_PAD]`
+#   (both zero padded so the dot store tail is the only masked access).
+#
+# The fp16/bf16 dot accumulates in fp32; fp32 uses `input_precision="ieee"`.
+# The host wrapper validates all geometry/dtype arguments.
 import logging
+import math
 
 import torch
 import triton
 import triton.language as tl
 
+try:  # optional cluster block-DMA path
+    import triton.experimental.tle.language as tle
+    from triton.tools.tensor_descriptor import TensorDescriptor
+
+    _HAS_TLE = True
+except Exception:  # pragma: no cover - older toolchains
+    TensorDescriptor = None
+    tle = None
+    _HAS_TLE = False
+
 logger = logging.getLogger(__name__)
+
+_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+# Largest tile (elements) staged through local memory per program.  The xpu3
+# per-core LM budget is ~2 KB; 16384 elements stays well inside it for all
+# supported dtypes.
+_TLE_TILE_ELEMS = 16384
+
+# Flat staging tile for the generic path.
+_PAD_BLOCK = 1024
+
+# Scratch buffers / descriptors are cached per (shape, dtype, device).  The pad
+# buffer's zero padding cells are never written, and every real data cell, the
+# packed weight and the padded bias are fully overwritten on each call, so
+# reusing the storage is transparent.  Small bounded caches only.
+_SCRATCH_CACHE = {}
+_DESC_CACHE = {}
+_WEIGHT_CACHE = {}
+_CACHE_LIMIT = 64
+_DESC_LIMIT = 128
+_WEIGHT_LIMIT = 32
+
+
+def _scratch(key, numel, dtype, device, zeros):
+    buf = _SCRATCH_CACHE.get(key)
+    if buf is None or buf.numel() < numel or buf.dtype != dtype:
+        if len(_SCRATCH_CACHE) >= _CACHE_LIMIT:
+            _SCRATCH_CACHE.clear()
+            _DESC_CACHE.clear()
+        buf = (
+            torch.zeros(numel, device=device, dtype=dtype)
+            if zeros
+            else torch.empty(numel, device=device, dtype=dtype)
+        )
+        _SCRATCH_CACHE[key] = buf
+    return buf
+
+
+def _descriptor(tensor_2d, rows, cols, row_stride, col_stride, rb, wb):
+    key = (
+        tensor_2d.data_ptr(),
+        rows,
+        cols,
+        row_stride,
+        col_stride,
+        rb,
+        wb,
+    )
+    desc = _DESC_CACHE.get(key)
+    if desc is None:
+        if len(_DESC_CACHE) >= _DESC_LIMIT:
+            _DESC_CACHE.clear()
+        desc = TensorDescriptor.from_tensor(tensor_2d, block_shape=[rb, wb])
+        _DESC_CACHE[key] = desc
+    return desc
 
 
 @triton.jit
-def conv_transpose1d_kernel(
-    input_ptr,
-    weight_ptr,
-    bias_ptr,
-    out_ptr,
-    in_n_stride,
-    in_c_stride,
-    in_w_stride,
-    w_ic_stride,
-    w_oc_stride,
-    w_w_stride,
-    out_n_stride,
-    out_c_stride,
-    out_w_stride,
-    bias_stride,
-    IW: tl.constexpr,
-    OW: tl.constexpr,
-    KW: tl.constexpr,
-    ICG: tl.constexpr,
-    OCG: tl.constexpr,
-    GROUPS: tl.constexpr,
-    stride: tl.constexpr,
-    padding: tl.constexpr,
-    dilation: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
-    BLOCK_OW: tl.constexpr,
-    BLOCK_OC: tl.constexpr,
+def _ct1d_pad_x_tle_kernel(
+    x_desc,
+    xp_desc,
+    ICG,
+    C_K,
+    RB: tl.constexpr,
+    WB: tl.constexpr,
+    NWB: tl.constexpr,
+    C0: tl.constexpr,
+    DTYPE: tl.constexpr,
+    NRB: tl.constexpr,
+    ROW_LINEAR: tl.constexpr,
 ):
-    pid0 = tl.program_id(0).to(tl.int32)
-    pid_ow = tl.program_id(1).to(tl.int32)
-    pid_oc = tl.program_id(2).to(tl.int32)
-    pid_n = pid0 // GROUPS
-    pid_g = pid0 % GROUPS
+    pid = tl.program_id(0)
+    if ROW_LINEAR:
+        src_row = pid * RB
+        dst_row = pid * RB
+    else:
+        ng = pid // NRB
+        rb = pid - ng * NRB
+        src_row = ng * ICG + rb * RB
+        dst_row = ng * C_K + rb * RB
+    buf = tle.gpu.alloc([RB, WB], dtype=DTYPE, layout=None, scope=tle.gpu.lmem)
+    for wb in tl.static_range(0, NWB):
+        tle.gpu.copy(x_desc, buf, [RB, WB], [src_row, wb * WB])
+        tle.gpu.copy(buf, xp_desc, [RB, WB], [dst_row, C0 + wb * WB])
 
+
+@triton.jit
+def _ct1d_pad_x_kernel(
+    x_ptr,
+    xp_ptr,
+    N: tl.constexpr,
+    G: tl.constexpr,
+    ICG: tl.constexpr,
+    IC: tl.constexpr,
+    IW: tl.constexpr,
+    WP: tl.constexpr,
+    C_K: tl.constexpr,
+    S_OFF: tl.constexpr,
+    STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # xp layout (N, G, C_K, WP); width contiguous.  Iterate only real channel
+    # rows (padded channel rows stay zero in the buffer).  total is rounded to
+    # a multiple of BLOCK by the caller so the store is never partially masked.
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    w = idx % WP
+    t = idx // WP
+    c = t % ICG
+    ng = t // ICG
+    g = ng % G
+    n = ng // G
+    j = w - S_OFF
+    iw = j // STRIDE
+    if STRIDE == 1:
+        valid = (j >= 0) & (j < IW)
+    else:
+        valid = (j >= 0) & (j < IW * STRIDE) & (j - iw * STRIDE == 0) & (iw < IW)
+    src = (n * IC + g * ICG + c) * IW + iw
+    v = tl.load(x_ptr + src, mask=valid, other=0.0)
+    v = tl.where(valid, v, 0.0)
+    dst = (ng * C_K + c) * WP + w
+    tl.store(xp_ptr + dst, v.to(xp_ptr.dtype.element_ty))
+
+
+@triton.jit
+def _ct1d_pack_w_kernel(
+    w_ptr,
+    wp_ptr,
+    G,
+    KW,
+    ICG,
+    OCG,
+    OCG_PAD,
+    C_K,
+    BLOCK: tl.constexpr,
+):
+    # wp layout (G, KW, OCG_PAD, C_K): oc rows, ci (K) contiguous.
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    total = G * KW * OCG_PAD * C_K
+    ok = idx < total
+    ci = idx % C_K
+    t = idx // C_K
+    oc = t % OCG_PAD
+    t = t // OCG_PAD
+    k = t % KW
+    g = t // KW
+    valid = ok & (ci < ICG) & (oc < OCG)
+    src = ((g * ICG + ci) * OCG + oc) * KW + k
+    v = tl.load(w_ptr + src, mask=valid, other=0.0)
+    v = tl.where(valid, v, 0.0)
+    tl.store(wp_ptr + idx, v.to(wp_ptr.dtype.element_ty), mask=ok)
+
+
+@triton.jit
+def _ct1d_pad_b_kernel(
+    b_ptr,
+    bb_ptr,
+    G,
+    OCG,
+    OCG_PAD,
+    BLOCK: tl.constexpr,
+):
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    total = G * OCG_PAD
+    ok = idx < total
+    g = idx // OCG_PAD
+    oc = idx - g * OCG_PAD
+    valid = ok & (oc < OCG)
+    src = g * OCG + oc
+    v = tl.load(b_ptr + src, mask=valid, other=0.0)
+    v = tl.where(valid, v, 0.0)
+    tl.store(bb_ptr + idx, v.to(bb_ptr.dtype.element_ty), mask=ok)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "OW",
+        "OCG",
+        "WP",
+        "C_K",
+        "OCG_PAD",
+        "KW",
+        "G",
+        "OUT_SN",
+        "OUT_SC",
+    ]
+)
+def _ct1d_gemm_kernel(
+    xp_ptr,
+    wp_ptr,
+    bb_ptr,
+    out_ptr,
+    OW,
+    OCG,
+    WP,
+    C_K,
+    OCG_PAD,
+    KW,
+    G,
+    OUT_SN,
+    OUT_SC,
+    PADDING: tl.constexpr,
+    DILATION: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    MODE: tl.constexpr,
+    PRECISION: tl.constexpr,
+    BLOCK_OC: tl.constexpr,
+    BLOCK_OW: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_ow = tl.program_id(0)
+    gb = tl.program_id(1)
+    pid_oc = tl.program_id(2)
+    n = gb // G
+    g = gb - n * G
     ow = pid_ow * BLOCK_OW + tl.arange(0, BLOCK_OW)
-    occ = pid_oc * BLOCK_OC + tl.arange(0, BLOCK_OC)
-    ow_mask = ow < OW
-    oc_mask = occ < OCG
-
-    acc = tl.zeros((BLOCK_OW, BLOCK_OC), dtype=tl.float32)
-
-    in_base = input_ptr + pid_n * in_n_stride + pid_g * ICG * in_c_stride
-    w_base = weight_ptr + pid_g * ICG * w_ic_stride
-
-    for k in tl.static_range(KW):
-        num = ow + padding - k * dilation
-        iw = num // stride
-        div_ok = (num - iw * stride) == 0
-        valid = div_ok & (iw >= 0) & (iw < IW) & ow_mask
-        iw_safe = tl.where(valid, iw, 0)
-        xrow = in_base + iw_safe * in_w_stride
-        wcol = w_base + occ * w_oc_stride + k * w_w_stride
-        for ic in range(ICG):
-            x = tl.load(xrow + ic * in_c_stride, mask=valid, other=0.0)
-            x = tl.where(valid, x, 0.0)
-            wv = tl.load(wcol + ic * w_ic_stride, mask=oc_mask, other=0.0)
-            acc += x[:, None] * wv[None, :]
-
-    out_c_idx = pid_g * OCG + occ
+    oc = pid_oc * BLOCK_OC + tl.arange(0, BLOCK_OC)
+    kk = tl.arange(0, BLOCK_K)
+    x_base = gb * (C_K * WP)
+    w_base = g * (KW * OCG_PAD * C_K)
+    acc = tl.zeros((BLOCK_OC, BLOCK_OW), dtype=tl.float32)
+    for k in range(0, KW):
+        shift = PADDING + (KW - 1 - k) * DILATION
+        col = ow + shift
+        for k0 in range(0, C_K, BLOCK_K):
+            a_off = (
+                w_base + k * (OCG_PAD * C_K) + oc[:, None] * C_K + (k0 + kk)[None, :]
+            )
+            a = tl.load(wp_ptr + a_off)
+            b_off = x_base + (k0 + kk)[:, None] * WP + col[None, :]
+            b = tl.load(xp_ptr + b_off)
+            if MODE == 1:
+                acc = tl.dot(a, b, acc, input_precision=PRECISION)
+            else:
+                acc = tl.dot(a, b, acc)
     if HAS_BIAS:
-        b = tl.load(bias_ptr + out_c_idx * bias_stride, mask=oc_mask, other=0.0).to(
-            tl.float32
-        )
-        acc += b[None, :]
-
-    store_ptr = (
-        out_ptr
-        + pid_n * out_n_stride
-        + out_c_idx[None, :] * out_c_stride
-        + ow[:, None] * out_w_stride
-    )
-    tl.store(
-        store_ptr,
-        acc.to(out_ptr.dtype.element_ty),
-        mask=ow_mask[:, None] & oc_mask[None, :],
-    )
+        bv = tl.load(bb_ptr + g * OCG_PAD + oc)
+        acc = acc + bv[:, None]
+    ok = (oc < OCG)[:, None] & (ow < OW)[None, :]
+    out_off = n * OUT_SN + (g * OCG + oc)[:, None] * OUT_SC + ow[None, :]
+    safe = tl.where(ok, out_off, 0)
+    tl.store(out_ptr + safe, acc.to(out_ptr.dtype.element_ty), mask=ok)
 
 
 def _one(v):
@@ -113,6 +311,88 @@ def _one(v):
     if isinstance(v, (list, tuple)):
         return int(v[0])
     return v
+
+
+def _pow2_at_least16(value):
+    size = 16
+    while size < value:
+        size *= 2
+    return size
+
+
+def _pow2_floor(value):
+    size = 1
+    while size * 2 <= value:
+        size *= 2
+    return size
+
+
+def _pow2_divisor(value, cap):
+    # largest power of two <= cap that divides value (value > 0)
+    size = 1
+    while size * 2 <= cap and value % (size * 2) == 0:
+        size *= 2
+    return size
+
+
+def _tiles(out_width, icg, ocg):
+    c_k = ((icg + 15) // 16) * 16
+    if c_k > 32:
+        # Keep one wide K tile across the taps instead of several narrow dots.
+        c_k = ((icg + 63) // 64) * 64
+        block_k = 64
+    else:
+        block_k = c_k
+    block_oc = min(128, _pow2_at_least16(ocg))
+    if ocg % block_oc != 0:
+        divisor = _pow2_divisor(ocg, block_oc)
+        if divisor >= 16:
+            block_oc = divisor
+    ocg_pad = triton.cdiv(ocg, block_oc) * block_oc
+    block_ow = 256 if out_width >= 96 else 64
+    return block_ow, block_oc, block_k, c_k, ocg_pad
+
+
+def _tle_pad_plan(batch, groups, icg, c_k, in_width, stride):
+    """Return (row_linear, rb, wb, nwb, nrb, rows_dst) or None."""
+    if not _HAS_TLE or stride != 1:
+        return None
+    if in_width < 64 or (in_width & (in_width - 1)) != 0:
+        return None
+    if in_width % 16 != 0:
+        return None
+    in_channels = icg * groups
+    if groups == 1 and c_k == icg:
+        rows_src = batch * in_channels
+        rb = _pow2_divisor(rows_src, 64)
+        if rb < 4:
+            return None
+        row_linear = True
+        nrb = 1
+        rows_dst = rows_src
+    else:
+        rb = _pow2_divisor(icg, 64)
+        if rb < 4:
+            return None
+        row_linear = False
+        nrb = icg // rb
+        rows_dst = batch * groups * c_k
+    cap = _TLE_TILE_ELEMS // rb
+    wb = min(in_width, _pow2_floor(cap))
+    if wb < 16:
+        return None
+    nwb = in_width // wb
+    return row_linear, rb, wb, nwb, nrb, rows_dst
+
+
+def _tl_dtype(dtype):
+    if dtype == torch.float16:
+        return tl.float16
+    if dtype == torch.bfloat16:
+        return tl.bfloat16
+    if dtype == torch.float32:
+        return tl.float32
+    return None
 
 
 def conv_transpose1d(
@@ -130,6 +410,47 @@ def conv_transpose1d(
     padding = _one(padding)
     output_padding = _one(output_padding)
     dilation = _one(dilation)
+
+    if input.dim() not in (2, 3):
+        raise RuntimeError(
+            f"conv_transpose1d: input must be 2-D or 3-D, got {input.dim()}-D "
+            f"tensor of shape {tuple(input.shape)}"
+        )
+    if weight.dim() != 3:
+        raise RuntimeError(
+            f"conv_transpose1d: weight must be 3-D, got {weight.dim()}-D tensor "
+            f"of shape {tuple(weight.shape)}"
+        )
+    if input.dtype not in _SUPPORTED_DTYPES:
+        raise NotImplementedError(
+            f"conv_transpose1d: unsupported dtype {input.dtype}; expected one of "
+            f"float16, bfloat16 or float32"
+        )
+    if weight.dtype != input.dtype:
+        raise RuntimeError(
+            f"conv_transpose1d: weight dtype ({weight.dtype}) must match input "
+            f"dtype ({input.dtype})"
+        )
+    if bias is not None and bias.dtype != input.dtype:
+        raise RuntimeError(
+            f"conv_transpose1d: bias dtype ({bias.dtype}) must match input "
+            f"dtype ({input.dtype})"
+        )
+    if groups <= 0:
+        raise RuntimeError("conv_transpose1d: groups must be a positive integer")
+    if stride <= 0:
+        raise RuntimeError("conv_transpose1d: stride must be greater than zero")
+    if dilation <= 0:
+        raise RuntimeError("conv_transpose1d: dilation must be greater than zero")
+    if padding < 0:
+        raise RuntimeError("conv_transpose1d: padding must be non-negative")
+    if output_padding < 0:
+        raise RuntimeError("conv_transpose1d: output_padding must be non-negative")
+    if output_padding >= stride and output_padding >= dilation:
+        raise RuntimeError(
+            "conv_transpose1d: output padding must be smaller than either "
+            "stride or dilation"
+        )
 
     unbatched = input.dim() == 2
     if unbatched:
@@ -150,6 +471,17 @@ def conv_transpose1d(
 
     in_channels_per_group = in_channels // groups
     out_channels = out_channels_per_group * groups
+    if bias is not None:
+        if bias.dim() != 1:
+            raise RuntimeError(
+                f"conv_transpose1d: bias must be 1-D, got {bias.dim()}-D tensor "
+                f"of shape {tuple(bias.shape)}"
+            )
+        if bias.shape[0] != out_channels:
+            raise RuntimeError(
+                f"conv_transpose1d: bias shape ({tuple(bias.shape)}) must match "
+                f"out_channels ({out_channels})"
+            )
 
     out_width = (
         (input_width - 1) * stride
@@ -158,47 +490,204 @@ def conv_transpose1d(
         + output_padding
         + 1
     )
+    if out_width <= 0:
+        raise RuntimeError(
+            f"conv_transpose1d: calculated output width ({out_width}) must be "
+            "positive"
+        )
 
     out = torch.empty(
         (batch, out_channels, out_width),
         device=input.device,
         dtype=input.dtype,
     )
+    if batch == 0 or out_channels == 0 or in_channels == 0:
+        return out.squeeze(0) if unbatched else out
 
-    BLOCK_OW = 32
-    BLOCK_OC = 32
-    grid = (
-        batch * groups,
-        triton.cdiv(out_width, BLOCK_OW),
-        triton.cdiv(out_channels_per_group, BLOCK_OC),
+    x = input if input.is_contiguous() else input.contiguous()
+    w = weight if weight.is_contiguous() else weight.contiguous()
+    b = None
+    if bias is not None:
+        b = bias if bias.is_contiguous() else bias.contiguous()
+
+    icg = in_channels_per_group
+    ocg = out_channels_per_group
+    g_count = groups
+    kw = kernel_width
+    s_off = (kw - 1) * dilation
+
+    block_ow, block_oc, block_k, c_k, ocg_pad = _tiles(out_width, icg, ocg)
+    padded_ow = triton.cdiv(out_width, block_ow) * block_ow
+    # Buffer width: covers every tap read of the padded output tile and every
+    # staged input element.
+    wp = max(
+        padded_ow + padding + s_off,
+        s_off + (input_width - 1) * stride + 1,
     )
-    conv_transpose1d_kernel[grid](
-        input,
-        weight,
-        bias if bias is not None else input,
+    wp += wp & 1
+
+    plan = _tle_pad_plan(batch, g_count, icg, c_k, input_width, stride)
+    if plan is not None:
+        row_linear, rb, wb, nwb, nrb, rows_dst = plan
+        xp = _scratch(
+            (
+                "xp_z",
+                x.device,
+                x.dtype,
+                batch,
+                g_count,
+                icg,
+                c_k,
+                input_width,
+                wp,
+                stride,
+                s_off,
+            ),
+            rows_dst * wp,
+            x.dtype,
+            x.device,
+            True,
+        )
+        x2d = x.view(batch * in_channels, input_width)
+        xp2d = xp[: rows_dst * wp].view(rows_dst, wp)
+        x_desc = _descriptor(
+            x2d, batch * in_channels, input_width, input_width, 1, rb, wb
+        )
+        xp_desc = _descriptor(xp2d, rows_dst, wp, wp, 1, rb, wb)
+        grid_pad = (batch * in_channels // rb if row_linear else batch * g_count * nrb,)
+        _ct1d_pad_x_tle_kernel[grid_pad](
+            x_desc,
+            xp_desc,
+            icg,
+            c_k,
+            RB=rb,
+            WB=wb,
+            NWB=nwb,
+            C0=s_off,
+            DTYPE=_tl_dtype(x.dtype),
+            NRB=nrb,
+            ROW_LINEAR=row_linear,
+        )
+    else:
+        real_rows = batch * g_count * icg
+        unit = _PAD_BLOCK // math.gcd(real_rows, _PAD_BLOCK)
+        wp = triton.cdiv(wp, unit) * unit
+        rows_dst = batch * g_count * c_k
+        xp = _scratch(
+            (
+                "xp",
+                x.device,
+                x.dtype,
+                batch,
+                g_count,
+                icg,
+                c_k,
+                input_width,
+                wp,
+                stride,
+                s_off,
+            ),
+            rows_dst * wp,
+            x.dtype,
+            x.device,
+            True,
+        )
+        total_x = real_rows * wp
+        _ct1d_pad_x_kernel[(triton.cdiv(total_x, _PAD_BLOCK),)](
+            x,
+            xp,
+            batch,
+            g_count,
+            icg,
+            in_channels,
+            input_width,
+            wp,
+            c_k,
+            s_off,
+            STRIDE=stride,
+            BLOCK=_PAD_BLOCK,
+        )
+
+    w_numel = g_count * kw * ocg_pad * c_k
+    wkey = (
+        w.data_ptr(),
+        w._version,
+        w.shape,
+        w.stride(),
+        w.dtype,
+        w.device.index,
+        g_count,
+        kw,
+        icg,
+        ocg,
+        ocg_pad,
+        c_k,
+    )
+    went = _WEIGHT_CACHE.get(wkey)
+    if went is not None and went[0] is w:
+        wp_buf = went[1]
+    else:
+        wp_buf = torch.empty(w_numel, device=x.device, dtype=x.dtype)
+        _ct1d_pack_w_kernel[(triton.cdiv(w_numel, 1024),)](
+            w,
+            wp_buf,
+            g_count,
+            kw,
+            icg,
+            ocg,
+            ocg_pad,
+            c_k,
+            BLOCK=1024,
+        )
+        if len(_WEIGHT_CACHE) >= _WEIGHT_LIMIT:
+            _WEIGHT_CACHE.clear()
+        _WEIGHT_CACHE[wkey] = (w, wp_buf)
+
+    has_bias = b is not None
+    if has_bias:
+        b_numel = g_count * ocg_pad
+        bb = _scratch(
+            ("b", x.device, x.dtype, g_count, ocg_pad),
+            b_numel,
+            x.dtype,
+            x.device,
+            False,
+        )
+        _ct1d_pad_b_kernel[(triton.cdiv(b_numel, 1024),)](
+            b, bb, g_count, ocg, ocg_pad, BLOCK=1024
+        )
+    else:
+        bb = xp
+
+    mode = 1 if x.dtype == torch.float32 else 0
+    grid = (
+        triton.cdiv(out_width, block_ow),
+        batch * g_count,
+        triton.cdiv(ocg_pad, block_oc),
+    )
+    _ct1d_gemm_kernel[grid](
+        xp,
+        wp_buf,
+        bb,
         out,
-        input.stride(0),
-        input.stride(1),
-        input.stride(2),
-        weight.stride(0),
-        weight.stride(1),
-        weight.stride(2),
+        out_width,
+        ocg,
+        wp,
+        c_k,
+        ocg_pad,
+        kw,
+        g_count,
         out.stride(0),
         out.stride(1),
-        out.stride(2),
-        bias.stride(0) if bias is not None else 1,
-        input_width,
-        out_width,
-        kernel_width,
-        in_channels_per_group,
-        out_channels_per_group,
-        groups,
-        stride,
-        padding,
-        dilation,
-        HAS_BIAS=bias is not None,
-        BLOCK_OW=BLOCK_OW,
-        BLOCK_OC=BLOCK_OC,
+        PADDING=padding,
+        DILATION=dilation,
+        HAS_BIAS=has_bias,
+        MODE=mode,
+        PRECISION="ieee",
+        BLOCK_OC=block_oc,
+        BLOCK_OW=block_ow,
+        BLOCK_K=block_k,
+        num_warps=4,
     )
 
     if unbatched:

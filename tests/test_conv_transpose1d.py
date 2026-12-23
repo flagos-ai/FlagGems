@@ -12,12 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import pytest
 import torch
 
 import flag_gems
 
-from .accuracy_utils import gems_assert_close, to_reference
+from .accuracy_utils import (
+    gems_assert_close,
+    gems_log_logger,
+    gems_log_prefix,
+    to_reference,
+)
 from .conftest import QUICK_MODE
 
 # conv_transpose1d test shapes: (input_shape, weight_shape)
@@ -36,7 +43,7 @@ else:
         ((4, 8, 16), (8, 16, 3)),
         ((2, 16, 32), (16, 32, 5)),
     ]
-    FLOAT_DTYPES = [torch.float32, torch.float16]
+    FLOAT_DTYPES = [torch.float32, torch.float16, torch.bfloat16]
     STRIDES = [1, 2]
     PADDINGS = [0, 1]
 
@@ -165,3 +172,212 @@ def test_conv_transpose1d_groups(
     gems_assert_close(
         res_out, ref_out, dtype, reduce_dim=kernel_width * in_channels_per_group
     )
+
+
+@pytest.mark.conv_transpose1d
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_conv_transpose1d_unbatched(dtype):
+    in_channels, input_width = 4, 16
+    out_channels_per_group, kernel_width = 6, 3
+    stride, padding, dilation = 2, 1, 1
+    inp = torch.randn((in_channels, input_width), dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(
+        (in_channels, out_channels_per_group, kernel_width),
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    ref_out = torch.nn.functional.conv_transpose1d(
+        to_reference(inp, True),
+        to_reference(weight, True),
+        bias=None,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+    )
+    res_out = flag_gems.conv_transpose1d(
+        inp, weight, bias=None, stride=stride, padding=padding, dilation=dilation
+    )
+    assert res_out.dim() == 2
+    assert res_out.dtype == dtype
+    assert res_out.shape == ref_out.shape
+    gems_assert_close(
+        res_out,
+        ref_out,
+        dtype,
+        reduce_dim=kernel_width * max(in_channels, out_channels_per_group),
+    )
+
+
+@pytest.mark.conv_transpose1d
+@pytest.mark.parametrize("shape, kernel", SHAPE_CONV_TRANSPOSE1D)
+@pytest.mark.parametrize("dilation", [2, 3] if not QUICK_MODE else [2])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_conv_transpose1d_dilation(shape, kernel, dilation, dtype):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(kernel, dtype=dtype, device=flag_gems.device)
+    padding = 2
+    ref_out = torch.nn.functional.conv_transpose1d(
+        to_reference(inp, True),
+        to_reference(weight, True),
+        bias=None,
+        stride=1,
+        padding=padding,
+        dilation=dilation,
+    )
+    res_out = flag_gems.conv_transpose1d(
+        inp, weight, bias=None, stride=1, padding=padding, dilation=dilation
+    )
+    assert res_out.shape == ref_out.shape
+    gems_assert_close(
+        res_out,
+        ref_out,
+        dtype,
+        reduce_dim=kernel[2] * max(kernel[0], kernel[1]),
+    )
+
+
+@pytest.mark.conv_transpose1d
+@pytest.mark.parametrize("shape, kernel", SHAPE_CONV_TRANSPOSE1D)
+@pytest.mark.parametrize(
+    "stride, padding, output_padding",
+    [(2, 1, 1), (2, 0, 1), (3, 2, 2)] if not QUICK_MODE else [(2, 1, 1)],
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_conv_transpose1d_output_padding(
+    shape, kernel, stride, padding, output_padding, dtype
+):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(kernel, dtype=dtype, device=flag_gems.device)
+    ref_out = torch.nn.functional.conv_transpose1d(
+        to_reference(inp, True),
+        to_reference(weight, True),
+        bias=None,
+        stride=stride,
+        padding=padding,
+        output_padding=output_padding,
+        dilation=1,
+    )
+    res_out = flag_gems.conv_transpose1d(
+        inp,
+        weight,
+        bias=None,
+        stride=stride,
+        padding=padding,
+        output_padding=output_padding,
+        dilation=1,
+    )
+    assert res_out.shape == ref_out.shape
+    gems_assert_close(
+        res_out,
+        ref_out,
+        dtype,
+        reduce_dim=kernel[2] * max(kernel[0], kernel[1]),
+    )
+
+
+@pytest.mark.conv_transpose1d
+@pytest.mark.parametrize("noncontiguous", ["input", "weight", "bias", "all"])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_conv_transpose1d_noncontiguous(noncontiguous, dtype):
+    in_channels, out_channels, kernel_width = 4, 8, 3
+    stride, padding, dilation = 2, 1, 1
+    inp = torch.randn((2, in_channels, 32), dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(
+        (in_channels, out_channels, kernel_width),
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    bias = torch.randn((out_channels,), dtype=dtype, device=flag_gems.device)
+    if noncontiguous in ("input", "all"):
+        inp = torch.randn((2, in_channels, 64), dtype=dtype, device=flag_gems.device)[
+            ..., ::2
+        ]
+    if noncontiguous in ("weight", "all"):
+        weight = torch.randn(
+            (in_channels, out_channels, kernel_width * 2),
+            dtype=dtype,
+            device=flag_gems.device,
+        )[..., ::2]
+    if noncontiguous in ("bias", "all"):
+        bias = torch.randn((out_channels * 2,), dtype=dtype, device=flag_gems.device)[
+            ::2
+        ]
+    if noncontiguous == "input":
+        assert not inp.is_contiguous()
+    elif noncontiguous == "weight":
+        assert not weight.is_contiguous()
+    elif noncontiguous == "bias":
+        assert not bias.is_contiguous()
+    else:
+        assert not inp.is_contiguous()
+        assert not weight.is_contiguous()
+        assert not bias.is_contiguous()
+    ref_out = torch.nn.functional.conv_transpose1d(
+        to_reference(inp, True),
+        to_reference(weight, True),
+        bias=to_reference(bias, True),
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+    )
+    res_out = flag_gems.conv_transpose1d(
+        inp,
+        weight,
+        bias=bias,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+    )
+    assert res_out.shape == ref_out.shape
+    gems_assert_close(
+        res_out,
+        ref_out,
+        dtype,
+        reduce_dim=kernel_width * in_channels,
+    )
+
+
+@pytest.mark.conv_transpose1d
+def test_conv_transpose1d_aten_dispatch_and_log(monkeypatch, caplog):
+    inp = torch.randn((2, 4, 16), dtype=torch.float32, device=flag_gems.device)
+    weight = torch.randn((4, 6, 3), dtype=torch.float32, device=flag_gems.device)
+    stride, padding = 2, 1
+    ref_out = torch.nn.functional.conv_transpose1d(
+        to_reference(inp, True),
+        to_reference(weight, True),
+        bias=None,
+        stride=stride,
+        padding=padding,
+        dilation=1,
+    )
+
+    calls = []
+    real = flag_gems.conv_transpose1d
+
+    def spy(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(flag_gems, "conv_transpose1d", spy)
+
+    # With no FlagGems registration active, the aten op does not route here.
+    torch.nn.functional.conv_transpose1d(
+        inp, weight, bias=None, stride=stride, padding=padding, dilation=1
+    )
+    assert len(calls) == 0
+
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["conv_transpose1d"])
+        with caplog.at_level(logging.DEBUG, logger=gems_log_logger(real)):
+            res_out = torch.ops.aten.conv_transpose1d(
+                inp, weight, None, [stride], [padding], [0], 1, [1]
+            )
+    finally:
+        lib._destroy()
+
+    assert len(calls) == 1, "aten dispatch did not reach the Gems implementation"
+    assert f"{gems_log_prefix(real)} CONV_TRANSPOSE1D" in caplog.text
+    assert res_out.shape == ref_out.shape
+    assert res_out.dtype == torch.float32
+    gems_assert_close(res_out, ref_out, torch.float32, reduce_dim=3 * 6)
