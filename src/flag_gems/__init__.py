@@ -1715,7 +1715,17 @@ _FULL_CONFIG = (
     ("cudnn_convolution_backward", cudnn_convolution_backward),
     ("cudnn_convolution_relu", cudnn_convolution_relu),
     ("cudnn_convolution_relu.out", cudnn_convolution_relu_out),
-    ("cudnn_convolution_transpose", cudnn_convolution_transpose),
+    # Autograd fallthrough: CudnnConvolutionTranspose owns the differentiable
+    # path, so ``backward`` runs the Triton input-gradient kernel instead of
+    # ATen's ``CudnnConvolutionTransposeBackward0`` (which routes to cuDNN's
+    # convolution_backward). Without this the kernel is reachable only by a
+    # direct Python call.
+    (
+        "cudnn_convolution_transpose",
+        cudnn_convolution_transpose,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("cudnn_grid_sampler", cudnn_grid_sampler),
     ("cudnn_grid_sampler.out", cudnn_grid_sampler_out),
     ("cudnn_grid_sampler_backward", cudnn_grid_sampler_backward),
