@@ -30,6 +30,7 @@ allocates the output, reads metadata and launches.
 """
 
 import logging
+import os
 
 import torch
 import triton
@@ -37,14 +38,14 @@ import triton.language as tl
 
 from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
 
+from ..utils import CORE_NUM
+
 logger = logging.getLogger(__name__)
 
 _INT32_MAX = 2**31 - 1
 _MAX_RANK = 8
-# Ascend's rtKernelLaunch rejects coreDim outside 1..65535.
-_MAX_CORE_DIM = 65535
-# Largest tile the int64 pair-fold kernel uses.
-_MAX_CORE_DIM_BLOCK = 32768
+# Largest tile the int64 pair-fold kernel uses (tile size, not a grid bound).
+_MAX_FOLD_BLOCK = 32768
 # Elements one program should process.  A program owns a contiguous run, so
 # this is also the run length; the tile is the largest power of two fitting the
 # UB.  Measured on 910B, whole-input throughput peaks at a 32K-64K run per
@@ -58,37 +59,16 @@ _PROGRAM_ELEMS_MIN = 4096
 # --------------------------------------------------------------------------
 @triton.jit
 def _ne_tensor_kernel(a_ptr, b_ptr, o_ptr, n, TILES: tl.constexpr, BLOCK: tl.constexpr):
+    # Grid-strided over runs so the launch can be sized to the physical vector
+    # cores; each program owns consecutive runs and strides to the next.
     pid = tl.program_id(0)
-    base = pid * TILES * BLOCK
+    nprog = tl.num_programs(0)
     lanes = tl.arange(0, BLOCK)
     one = tl.full([BLOCK], 1, tl.int8)
     zero = tl.full([BLOCK], 0, tl.int8)
-    for t in tl.static_range(TILES):
-        offs = base + t * BLOCK + lanes
-        m = offs < n
-        a = tl.load(a_ptr + offs, mask=m, other=0)
-        b = tl.load(b_ptr + offs, mask=m, other=0)
-        tl.store(o_ptr + offs, tl.where(a != b, one, zero), mask=m)
-
-
-@triton.jit
-def _ne_tensor_kernel_aligned(
-    a_ptr, b_ptr, o_ptr, n, TILES: tl.constexpr, BLOCK: tl.constexpr
-):
-    # Exact-multiple subcase: a full run needs no bounds test or pad fill.
-    # The last run may still end past n, so it takes the masked path.
-    pid = tl.program_id(0)
-    base = pid * TILES * BLOCK
-    lanes = tl.arange(0, BLOCK)
-    one = tl.full([BLOCK], 1, tl.int8)
-    zero = tl.full([BLOCK], 0, tl.int8)
-    if base + TILES * BLOCK <= n:
-        for t in tl.static_range(TILES):
-            offs = base + t * BLOCK + lanes
-            a = tl.load(a_ptr + offs)
-            b = tl.load(b_ptr + offs)
-            tl.store(o_ptr + offs, tl.where(a != b, one, zero))
-    else:
+    runs = tl.cdiv(n, TILES * BLOCK)
+    for run in range(pid, runs, nprog):
+        base = run * TILES * BLOCK
         for t in tl.static_range(TILES):
             offs = base + t * BLOCK + lanes
             m = offs < n
@@ -98,20 +78,52 @@ def _ne_tensor_kernel_aligned(
 
 
 @triton.jit
+def _ne_tensor_kernel_aligned(
+    a_ptr, b_ptr, o_ptr, n, TILES: tl.constexpr, BLOCK: tl.constexpr
+):
+    # Exact-multiple subcase: a full run needs no bounds test or pad fill.
+    # The last run may still end past n, so it takes the masked path.
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    lanes = tl.arange(0, BLOCK)
+    one = tl.full([BLOCK], 1, tl.int8)
+    zero = tl.full([BLOCK], 0, tl.int8)
+    runs = tl.cdiv(n, TILES * BLOCK)
+    for run in range(pid, runs, nprog):
+        base = run * TILES * BLOCK
+        if base + TILES * BLOCK <= n:
+            for t in tl.static_range(TILES):
+                offs = base + t * BLOCK + lanes
+                a = tl.load(a_ptr + offs)
+                b = tl.load(b_ptr + offs)
+                tl.store(o_ptr + offs, tl.where(a != b, one, zero))
+        else:
+            for t in tl.static_range(TILES):
+                offs = base + t * BLOCK + lanes
+                m = offs < n
+                a = tl.load(a_ptr + offs, mask=m, other=0)
+                b = tl.load(b_ptr + offs, mask=m, other=0)
+                tl.store(o_ptr + offs, tl.where(a != b, one, zero), mask=m)
+
+
+@triton.jit
 def _ne_tensor_kernel_i64(
     a_ptr, b_ptr, o_ptr, n, TILES: tl.constexpr, BLOCK: tl.constexpr
 ):
     pid = tl.program_id(0).to(tl.int64)
-    base = pid * TILES * BLOCK
+    nprog = tl.num_programs(0).to(tl.int64)
     lanes = tl.arange(0, BLOCK).to(tl.int64)
     one = tl.full([BLOCK], 1, tl.int8)
     zero = tl.full([BLOCK], 0, tl.int8)
-    for t in tl.static_range(TILES):
-        offs = base + t * BLOCK + lanes
-        m = offs < n
-        a = tl.load(a_ptr + offs, mask=m, other=0)
-        b = tl.load(b_ptr + offs, mask=m, other=0)
-        tl.store(o_ptr + offs, tl.where(a != b, one, zero), mask=m)
+    runs = tl.cdiv(n, TILES * BLOCK)
+    for run in range(pid, runs, nprog):
+        base = run * TILES * BLOCK
+        for t in tl.static_range(TILES):
+            offs = base + t * BLOCK + lanes
+            m = offs < n
+            a = tl.load(a_ptr + offs, mask=m, other=0)
+            b = tl.load(b_ptr + offs, mask=m, other=0)
+            tl.store(o_ptr + offs, tl.where(a != b, one, zero), mask=m)
 
 
 @triton.jit
@@ -128,14 +140,17 @@ def _ne_tensor_kernel_i32pair(
     reduces each pair.
     """
     pid = tl.program_id(0)
-    base = pid * TILES * BLOCK
+    nprog = tl.num_programs(0)
     lanes = tl.arange(0, BLOCK)
-    for t in tl.static_range(TILES):
-        offs = base + t * BLOCK + lanes
-        m = offs < n32
-        x = tl.load(a_ptr + offs, mask=m, other=0)
-        y = tl.load(b_ptr + offs, mask=m, other=0)
-        tl.store(o_ptr + offs, (x != y).to(tl.int8), mask=m)
+    runs = tl.cdiv(n32, TILES * BLOCK)
+    for run in range(pid, runs, nprog):
+        base = run * TILES * BLOCK
+        for t in tl.static_range(TILES):
+            offs = base + t * BLOCK + lanes
+            m = offs < n32
+            x = tl.load(a_ptr + offs, mask=m, other=0)
+            y = tl.load(b_ptr + offs, mask=m, other=0)
+            tl.store(o_ptr + offs, (x != y).to(tl.int8), mask=m)
 
 
 @triton.jit
@@ -162,15 +177,18 @@ def _ne_scalar_kernel_i32pair(
 ):
     """Scalar half of _ne_tensor_kernel_i32pair: compare both int32 lanes."""
     pid = tl.program_id(0)
-    base = pid * TILES * BLOCK
+    nprog = tl.num_programs(0)
     lanes = tl.arange(0, BLOCK)
-    for t in tl.static_range(TILES):
-        offs = base + t * BLOCK + lanes
-        m = offs < n32
-        x = tl.load(a_ptr + offs, mask=m, other=0)
-        even = (offs & 1) == 0
-        s = tl.where(even, s_lo, s_hi)
-        tl.store(o_ptr + offs, (x != s).to(tl.int8), mask=m)
+    runs = tl.cdiv(n32, TILES * BLOCK)
+    for run in range(pid, runs, nprog):
+        base = run * TILES * BLOCK
+        for t in tl.static_range(TILES):
+            offs = base + t * BLOCK + lanes
+            m = offs < n32
+            x = tl.load(a_ptr + offs, mask=m, other=0)
+            even = (offs & 1) == 0
+            s = tl.where(even, s_lo, s_hi)
+            tl.store(o_ptr + offs, (x != s).to(tl.int8), mask=m)
 
 
 # --------------------------------------------------------------------------
@@ -179,34 +197,37 @@ def _ne_scalar_kernel_i32pair(
 @triton.jit
 def _ne_scalar_kernel(a_ptr, o_ptr, s, n, TILES: tl.constexpr, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
-    base = pid * TILES * BLOCK
+    nprog = tl.num_programs(0)
     lanes = tl.arange(0, BLOCK)
     one = tl.full([BLOCK], 1, tl.int8)
     zero = tl.full([BLOCK], 0, tl.int8)
-    for t in tl.static_range(TILES):
-        offs = base + t * BLOCK + lanes
-        m = offs < n
-        a = tl.load(a_ptr + offs, mask=m, other=0)
-        tl.store(o_ptr + offs, tl.where(a != s, one, zero), mask=m)
+    runs = tl.cdiv(n, TILES * BLOCK)
+    for run in range(pid, runs, nprog):
+        base = run * TILES * BLOCK
+        for t in tl.static_range(TILES):
+            offs = base + t * BLOCK + lanes
+            m = offs < n
+            a = tl.load(a_ptr + offs, mask=m, other=0)
+            tl.store(o_ptr + offs, tl.where(a != s, one, zero), mask=m)
 
 
 @triton.jit
 def _ne_scalar_kernel_i64(a_ptr, o_ptr, s, n, TILES: tl.constexpr, BLOCK: tl.constexpr):
     pid = tl.program_id(0).to(tl.int64)
-    base = pid * TILES * BLOCK
+    nprog = tl.num_programs(0).to(tl.int64)
     lanes = tl.arange(0, BLOCK).to(tl.int64)
     one = tl.full([BLOCK], 1, tl.int8)
     zero = tl.full([BLOCK], 0, tl.int8)
-    for t in tl.static_range(TILES):
-        offs = base + t * BLOCK + lanes
-        m = offs < n
-        a = tl.load(a_ptr + offs, mask=m, other=0)
-        tl.store(o_ptr + offs, tl.where(a != s, one, zero), mask=m)
+    runs = tl.cdiv(n, TILES * BLOCK)
+    for run in range(pid, runs, nprog):
+        base = run * TILES * BLOCK
+        for t in tl.static_range(TILES):
+            offs = base + t * BLOCK + lanes
+            m = offs < n
+            a = tl.load(a_ptr + offs, mask=m, other=0)
+            tl.store(o_ptr + offs, tl.where(a != s, one, zero), mask=m)
 
 
-# --------------------------------------------------------------------------
-# broadcast / strided kernels (single flat index space over the output)
-# --------------------------------------------------------------------------
 @triton.jit
 def _ne_bcast_kernel(
     a_ptr,
@@ -354,10 +375,67 @@ def _ne_bcast_scalar_kernel(
 # --------------------------------------------------------------------------
 # host side
 # --------------------------------------------------------------------------
-# Unified Buffer available to one program, in bytes (the compiler reports
-# "1,572,864 bits available").  A tile holds both operands in the width the
-# compare runs at plus the int8 result: BLOCK * (2 * compare_bytes + 1).
-_UB_BYTES = 1572864 // 8
+# Unified Buffer available to one program, in bytes.  A tile holds both
+# operands in the width the compare runs at plus the int8 result, so its
+# footprint is BLOCK * (2 * compare_bytes + 1).  The budget is per-SoC
+# (192 KiB on 910B, 248 KiB on 950), so read it from the installed platform
+# config instead of assuming one value; the fallback is the 910B size.
+_DEFAULT_UB_BYTES = 192 * 1024
+_UB_BYTES_CACHE = {}
+
+
+def _platform_config_dirs():
+    root = os.environ.get("ASCEND_HOME_PATH") or os.environ.get("ASCEND_TOOLKIT_HOME")
+    candidates = []
+    if root:
+        candidates.extend(
+            [
+                os.path.join(root, "data", "platform_config"),
+                os.path.join(root, "aarch64-linux", "data", "platform_config"),
+                os.path.join(root, "x86_64-linux", "data", "platform_config"),
+            ]
+        )
+    return candidates
+
+
+def _ub_bytes(device=None):
+    """UB size for the current SoC, in bytes.
+
+    Reads ``ub_size`` from CANN's ``platform_config/<SoC>.ini``; the SoC name
+    comes from ``SOC_VERSION`` (``ascend910_9391`` -> ``Ascend910_9391.ini``).
+    Falls back to the 910B 192 KiB when the file or key is unavailable.
+    """
+    soc = os.environ.get("SOC_VERSION", "")
+    if not soc:
+        return _DEFAULT_UB_BYTES
+    if soc in _UB_BYTES_CACHE:
+        return _UB_BYTES_CACHE[soc]
+    size = _DEFAULT_UB_BYTES
+    names = {soc, soc.capitalize(), soc.upper()}
+    # CANN spells it Ascend910_9391 / Ascend910B3; SOC_VERSION is lowercase.
+    names.add(soc[:6].capitalize() + soc[6:])
+    for directory in _platform_config_dirs():
+        if not os.path.isdir(directory):
+            continue
+        for name in names:
+            path = os.path.join(directory, name + ".ini")
+            if not os.path.exists(path):
+                continue
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    for line in handle:
+                        key, _, value = line.partition("=")
+                        if key.strip() == "ub_size" and value.strip().isdigit():
+                            size = int(value)
+                            break
+            except OSError:
+                pass
+            if size != _DEFAULT_UB_BYTES:
+                break
+        if size != _DEFAULT_UB_BYTES:
+            break
+    _UB_BYTES_CACHE[soc] = size
+    return size
 
 
 def _compare_bytes(dtype, itemsize):
@@ -376,7 +454,8 @@ def _block_for(dtype, itemsize, operands=2):
     # kernels carry one operand tile but still compile only up to 16384 for
     # 2-byte types; 32768 fails in bishengir, so cap them there.
     operand_bytes = _compare_bytes(dtype, itemsize)
-    limit = _UB_BYTES if operands == 2 else _UB_BYTES // 2
+    budget = _ub_bytes()
+    limit = budget if operands == 2 else budget // 2
     block = 1024
     while block * 2 * (2 * operand_bytes + 1) <= limit:
         block *= 2
@@ -409,12 +488,16 @@ def _run_shape(n, block):
     while tiles > 1 and n < block * tiles:
         tiles //= 2
     run = block * tiles
-    # Enough programs for every element, then spread over cores for small
-    # inputs (a single program is launch bound below _PROGRAM_ELEMS_MIN).
-    grid = triton.cdiv(n, run)
-    if n < _PROGRAM_ELEMS_MIN:
-        grid = max(grid, triton.cdiv(n, _PROGRAM_ELEMS_MIN))
-    grid = min(grid, _MAX_CORE_DIM)
+    # The kernels stride over runs, so the launch never needs more programs
+    # than the physical vector cores: one program per core covers the rest by
+    # striding, which is what the Ascend guide recommends.  The grid is also
+    # capped at the run count, so it always stays well inside the 1-D launch
+    # limit without a separate clamp.
+    need = max(1, triton.cdiv(n, run))
+    # Never launch more programs than there are runs: for a tiny input that
+    # leaves many cores idle at launch cost, and for a large one the stride
+    # loop already spreads the work.
+    grid = min(need, CORE_NUM)
     return tiles, (grid,)
 
 
@@ -425,7 +508,7 @@ def _fold_block(n):
     drops lanes (measured: BLOCK=8 returns all zeros for a 7-element input).
     """
     # The fold loads a 2*BLOCK byte tile; keep it within the UB budget.
-    return min(_MAX_CORE_DIM_BLOCK // 4, max(256, triton.next_power_of_2(max(1, n))))
+    return min(_MAX_FOLD_BLOCK // 4, max(256, triton.next_power_of_2(max(1, n))))
 
 
 def _flat_launch(a, b, out, n):
