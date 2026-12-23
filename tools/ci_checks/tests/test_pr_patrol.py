@@ -1190,46 +1190,47 @@ def test_activity_history_fully_paginates_even_after_finding_human(patrol, monke
     ]
 
 
-def test_activity_label_updates_preserve_primary_status_and_other_labels(
+def test_stale_replaces_other_status_and_migrates_old_activity_label(
     patrol, monkeypatch
 ):
     pr = {
         "number": 12,
         "labels": {
-            "nodes": [{"name": "status/needs-rebase"}, {"name": "backend/ascend"}]
+            "nodes": [
+                {"name": "status/needs-rebase"},
+                {"name": "activity/stale"},
+                {"name": "vendor/Ascend"},
+            ]
         },
     }
     request = Mock(return_value={})
     monkeypatch.setattr(patrol, "github_request", request)
-    assert patrol.sync_pr_labels(
-        "owner",
-        "repo",
-        pr,
-        "activity/stale",
-        "token",
-        False,
-        set(patrol.ACTIVITY_LABELS),
-    )
-    request.assert_called_once_with(
-        "POST",
-        "https://api.github.com/repos/owner/repo/issues/12/labels",
-        "token",
-        {"labels": ["activity/stale"]},
-    )
-    request.reset_mock()
-    pr["labels"]["nodes"].append({"name": "activity/stale"})
-    assert patrol.sync_pr_labels(
-        "owner", "repo", pr, None, "token", False, set(patrol.ACTIVITY_LABELS)
-    )
-    request.assert_called_once_with(
-        "DELETE",
-        "https://api.github.com/repos/owner/repo/issues/12/labels/activity%2Fstale",
-        "token",
-    )
+    assert patrol.sync_pr_labels("owner", "repo", pr, "status/stale", "token", False)
+    assert request.call_args_list[0].args[3] == {"labels": ["status/stale"]}
+    removed = {
+        c.args[1].rsplit("/", 1)[-1]
+        for c in request.call_args_list
+        if c.args[0] == "DELETE"
+    }
+    assert removed == {"status%2Fneeds-rebase", "activity%2Fstale"}
 
 
-def test_main_counts_stale_independently_of_draft_and_conflicts(
-    patrol, monkeypatch, capsys
+@pytest.mark.parametrize(
+    "first_label,stale_count",
+    [
+        ("status/draft", 0),
+        ("status/ci-failed", 0),
+        ("status/changes-requested", 0),
+        ("status/needs-info", 0),
+        ("status/needs-cla", 0),
+        ("status/no-ci-results", 0),
+        ("status/needs-review", 1),
+        ("status/needs-rereview", 1),
+        ("status/ready-to-merge", 1),
+    ],
+)
+def test_main_stale_only_when_no_other_problems(
+    patrol, monkeypatch, capsys, first_label, stale_count
 ):
     from datetime import datetime, timedelta, timezone
 
@@ -1259,7 +1260,7 @@ def test_main_counts_stale_independently_of_draft_and_conflicts(
         "classify_pr",
         Mock(
             side_effect=[
-                ("status/draft", "draft", []),
+                (first_label, "first", []),
                 ("status/needs-rebase", "conflict", []),
                 ("status/needs-review", "review", []),
             ]
@@ -1270,17 +1271,19 @@ def test_main_counts_stale_independently_of_draft_and_conflicts(
     summary = Mock()
     monkeypatch.setattr(patrol, "write_step_summary", summary)
     assert patrol.main() == 0
-    activity_calls = [c for c in sync.call_args_list if len(c.args) == 7]
-    assert [c.args[3] for c in activity_calls] == [
-        "activity/stale",
-        "activity/stale",
-        None,
+    assert [c.args[3] for c in sync.call_args_list] == [
+        "status/stale" if stale_count else first_label,
+        "status/needs-rebase",
+        "status/needs-review",
     ]
     assert (
-        "**No human activity for at least 90 days**: **2**" in summary.call_args.args[0]
+        "**No other actionable problems and no human activity for over 90 days**: "
+        f"**{stale_count}**" in summary.call_args.args[0]
     )
-    assert "status/stale" not in summary.call_args.args[0]
-    assert "url/1" in summary.call_args.args[0] and "url/2" in summary.call_args.args[0]
+    assert f"| `status/stale` | {stale_count} |" in summary.call_args.args[0]
+    assert "| `status/needs-rebase` | 1 |" in summary.call_args.args[0]
+    assert ("url/1" in summary.call_args.args[0]) == bool(stale_count)
+    assert "url/2" not in summary.call_args.args[0]
 
 
 @pytest.mark.parametrize(
@@ -1422,3 +1425,103 @@ def test_enflame_failure_is_ignored_regardless_of_label(patrol, labels, kind, re
 def test_enflame_failure_exception_matches_exact_name(patrol, name):
     check = {"__typename": "CheckRun", "name": name, "conclusion": "FAILURE"}
     assert patrol.summarize_checks(classification_pr([check]))[0] == "failed"
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("initial", "status/needs-review"),
+        ("commented", "status/needs-rereview"),
+        ("unanswered", "status/changes-requested"),
+        ("replied", "status/needs-rereview"),
+        ("resolved", "status/needs-rereview"),
+        ("updated", "status/needs-rereview"),
+        ("reviewer-followup", "status/changes-requested"),
+        ("bot-reply", "status/changes-requested"),
+        ("partial-reply", "status/changes-requested"),
+        ("truncated", "status/changes-requested"),
+        ("formal-request", "status/changes-requested"),
+        ("formal-replied", "status/needs-rereview"),
+        ("formal-resolved", "status/needs-rereview"),
+        ("formal-updated", "status/needs-rereview"),
+    ],
+)
+def test_review_followup_classification(patrol, case, expected):
+    from datetime import datetime, timezone
+
+    def comment(login, day, kind="User"):
+        return {
+            "author": {"login": login, "__typename": kind},
+            "createdAt": f"2026-12-{day:02}T00:00:00Z",
+        }
+
+    pr = classification_pr(
+        [
+            {
+                "__typename": "CheckRun",
+                "name": "rule-check-required",
+                "conclusion": "SUCCESS",
+            }
+        ],
+        createdAt="2026-01-01T00:00:00Z",
+        author={"login": "author"},
+    )
+    review = {
+        "state": "COMMENTED",
+        "submittedAt": "2026-12-01T00:00:00Z",
+        "author": {"login": "reviewer", "__typename": "User"},
+    }
+    thread = {"isResolved": False, "comments": {"nodes": [comment("reviewer", 1)]}}
+    if case != "initial":
+        pr["latestReviews"] = {"nodes": [review]}
+    if case not in ("initial", "commented", "formal-request", "formal-updated"):
+        pr["reviewThreads"] = {"nodes": [thread]}
+    if case in ("replied", "reviewer-followup", "partial-reply", "formal-replied"):
+        thread["comments"]["nodes"].append(comment("author", 2))
+    if case == "reviewer-followup":
+        thread["comments"]["nodes"].append(comment("reviewer", 3))
+    if case == "bot-reply":
+        thread["comments"]["nodes"].append(comment("author", 2, "Bot"))
+    if case in ("resolved", "formal-resolved"):
+        thread["isResolved"] = True
+    if case in ("updated", "formal-updated"):
+        pr["commits"]["nodes"][0]["commit"].update(
+            {
+                "committedDate": "2026-12-02T00:00:00Z",
+                "author": {"user": {"login": "author"}},
+            }
+        )
+    if case == "partial-reply":
+        pr["reviewThreads"]["nodes"].append(
+            {"isResolved": False, "comments": {"nodes": [comment("reviewer", 1)]}}
+        )
+    if case == "truncated":
+        pr["reviewThreads"]["pageInfo"] = {"hasNextPage": True}
+        thread["comments"]["nodes"].append(comment("author", 2))
+    if case.startswith("formal-"):
+        pr["reviewDecision"] = "CHANGES_REQUESTED"
+        review["state"] = "CHANGES_REQUESTED"
+    assert patrol.classify_pr(pr, datetime.now(timezone.utc))[0] == expected
+    if expected == "status/needs-rereview":
+        pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"][
+            "nodes"
+        ].append({"__typename": "CheckRun", "name": "other", "conclusion": "FAILURE"})
+        assert (
+            patrol.classify_pr(pr, datetime.now(timezone.utc))[0] == "status/ci-failed"
+        )
+
+
+def test_stale_and_rereview_are_visible_in_dashboard_table(patrol):
+    from collections import Counter
+
+    summary = patrol.build_summary_markdown(
+        "owner/repo",
+        3,
+        0,
+        Counter({"status/needs-rereview": 2, "status/stale": 1}),
+        [],
+        "now",
+    )
+    assert "| `status/needs-rereview` | 2 |" in summary
+    assert "| `status/stale` | 1 |" in summary
+    assert "Stale PRs are excluded from every other status category" in summary

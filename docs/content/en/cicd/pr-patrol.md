@@ -28,8 +28,7 @@ The implementation is in `.github/scripts/pr_patrol.py`.
 
 ## Outputs
 
-Each scan synchronizes one mutually exclusive `status/*` label and, when
-applicable, the independent `activity/stale` label per PR, and creates or
+Each scan synchronizes one mutually exclusive `status/*` label per PR and creates or
 updates its bot status card comment. It also updates the body of the
 [PR Daily Patrol Dashboard](https://github.com/flagos-ai/FlagGems/issues/12766)
 in place, rather than creating a new issue for each scan. The dashboard and
@@ -46,13 +45,15 @@ refer to the latest PR commit.
 | `status/draft` | The PR is a draft. |
 | `status/needs-rebase` | GitHub reports merge conflicts. |
 | `status/needs-cla` | A `license/cla` check is present and has not passed. |
-| `status/changes-requested` | A review requests changes, or a review thread remains unresolved. |
+| `status/changes-requested` | Review feedback still awaits an author response or update. |
 | `status/ci-failed` | An applicable check failed, timed out, was cancelled, or requires action. |
 | `status/ready-to-merge` | The PR is mergeable and clean, `rule-check-required` passed, required reviews are approved, and no review threads remain unresolved. |
 | `status/first-time-contributor` | A first-time author has no substantive CI results or no `rule-check-required` result. |
 | `status/no-ci-results` | There are no substantive CI checks; CLA, triage, and collect checks alone do not qualify. |
-| `status/needs-review` | `rule-check-required` and PR description validation passed. |
+| `status/needs-rereview` | Required CI and description checks passed; prior review feedback was answered, resolved, or followed by an author commit, or a human review already exists. |
+| `status/needs-review` | Required CI and description checks passed; no prior human review is recorded. |
 | `status/needs-info` | Required PR description sections are missing or the required check has not passed. |
+| `status/stale` | No other actionable problems, and more than 90 days since the last human activity; replaces eligible review/merge statuses after classification. |
 
 The check named **`backend-tests / ascend-cann900 / test`** only contributes
 to `status/ci-failed` when the PR has the **`vendor/Ascend`** label. Without
@@ -78,11 +79,20 @@ approval path.
 
 ## Inactivity tracking
 
-`activity/stale` is independent of the status category: it marks PRs with
-**at least 90 days without human activity**. Human comments, reviews, commits,
-and supported manual metadata actions count; bot updates do not reset the
-clock. A PR can therefore have both `activity/stale` and, for example,
-`status/needs-rebase`. The dashboard lists inactivity separately.
+`status/stale` is a mutually exclusive category for PRs with **more than 90 days
+since the last human activity and no other actionable problems**. Patrol first
+classifies the PR normally. Only `status/needs-review`, `status/needs-rereview`,
+and `status/ready-to-merge` may become `status/stale`; drafts, conflicts, CLA
+issues, unanswered review feedback, CI failures, missing CI results, and missing
+required information retain their own categories. Exactly 90 days is not stale.
+
+Human comments/edits, reviews, attributed commits, and supported manual metadata
+actions count; bot updates do not reset the clock. The dashboard includes a
+`status/stale` row and a list of stale PRs with their last human activity time.
+Every PR contributes to exactly one status row, so the status counts sum to the
+total open PR count. A later human action or a newly detected problem moves the
+PR back to the appropriate status on the next scan. Existing `activity/stale`
+labels are removed during label synchronization.
 
 ## Manual runs
 
