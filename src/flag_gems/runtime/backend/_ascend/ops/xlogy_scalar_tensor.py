@@ -52,8 +52,13 @@ the output DMA overlap the next tile's math (26.5 us vs 31.9 us on 16.7M fp16,
 ``tl.load``/``tl.store`` grid-stride kernels.
 """
 
+import logging
+
+import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:  # TLE (DSA copy) ships with the Ascend triton fork
     from triton.experimental.tle import language as _tle_language
@@ -335,7 +340,10 @@ def _launch_strided(y, out, n, s):
 
 def run(self, other):
     y = other
-    out = y.new_empty(y.shape)
+    # Match ATen's INT_TO_FLOAT promotion for integer/bool inputs; floating
+    # inputs keep their own dtype.
+    out_dtype = y.dtype if y.is_floating_point() else torch.get_default_dtype()
+    out = y.new_empty(y.shape, dtype=out_dtype)
     n = y.numel()
     if n == 0:
         return out
@@ -351,4 +359,5 @@ def run(self, other):
 # FlagGems entry points
 # --------------------------------------------------------------------------- #
 def xlogy_scalar_tensor(*args, **kwargs):
+    logger.debug("GEMS_ASCEND XLOGY_SCALAR_TENSOR")
     return run(*args, **kwargs)

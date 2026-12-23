@@ -392,6 +392,7 @@ def prod_kernel_result(mid, out, mid_size, BLOCK_MID: tl.constexpr):
 
 
 def prod(inp, *, dtype=None):
+    logger.debug("GEMS PROD")
     if inp.requires_grad and inp.is_floating_point():
         return _ProdFunction.apply(inp, None, False, dtype)
     return _prod_raw(inp, dtype=dtype)

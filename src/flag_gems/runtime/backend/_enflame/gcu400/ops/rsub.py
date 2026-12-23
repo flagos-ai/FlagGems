@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
@@ -39,7 +40,7 @@ def rsub_func_tensor_scalar(x, y, alpha):
 
 
 def rsub_scalar(A, B, alpha=1):
-    logger.debug("GEMS_ENFLAME RSUB_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 RSUB_SCALAR")
     return rsub_func_tensor_scalar(A, B, alpha)
 
 
@@ -95,7 +96,10 @@ def _rsub_flat_kernel_exact(X, Y, Out, num_tiles, alpha, BLOCK: tl.constexpr):
 
 
 def rsub_tensor(A, B, *, alpha=1):
-    logger.debug("GEMS_ENFLAME RSUB_TENSOR_FLAT")
+    logger.debug("GEMS_ENFLAME_GCU400 RSUB_TENSOR_FLAT")
+    if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
+        # Kernels have no autograd formula; grad inputs use the shared Function.
+        return RsubTensorAutogradFunction.apply(A, B, alpha)
     if (
         A.is_contiguous()
         and B.is_contiguous()
@@ -134,3 +138,223 @@ def rsub_tensor(A, B, *, alpha=1):
                 )
         return out
     return rsub_func(A, B, alpha)
+
+
+_INT32_SAFE_LIMIT = (1 << 31) - (1 << 17)
+_BACKWARD_GRID_CAP = 48
+_DTYPE_MANTISSA = {
+    torch.float16: (65504.0, 6.103515625e-05, 11),
+    torch.bfloat16: (3.3895313892515355e38, 1.1754943508222875e-38, 8),
+}
+
+
+def _scalar_exact_in_dtype(alpha, dtype):
+    if dtype == torch.float32:
+        return True
+    max_value, min_normal, bits = _DTYPE_MANTISSA[dtype]
+    value = abs(float(alpha))
+    if not math.isfinite(value):
+        return False
+    if value == 0.0:
+        return True
+    if value < min_normal or value > max_value:
+        return False
+    mantissa = math.frexp(value)[0]
+    return (mantissa * (1 << bits)).is_integer()
+
+
+def _choose_backward_launch(numel, itemsize):
+    if numel <= 8192:
+        return max(triton.next_power_of_2(numel), 64), 4
+    if numel <= 65536:
+        return 8192, 4
+    if numel <= 524288:
+        return 32768, 4
+    if itemsize == 4:
+        return 32768, 4
+    return 65536, 4
+
+
+@libentry()
+@triton.jit(do_not_specialize=["n_elements", "alpha"])
+def _rsub_backward_flat_kernel(
+    G,
+    Out,
+    n_elements,
+    alpha,
+    BLOCK: tl.constexpr,
+    EVEN: tl.constexpr,
+    UPCAST: tl.constexpr,
+    SINGLE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_pids = tl.num_programs(0)
+    arange = tl.arange(0, BLOCK)
+    if SINGLE:
+        if EVEN:
+            g = tl.load(G + arange)
+            if UPCAST:
+                tl.store(
+                    Out + arange, (-g.to(tl.float32) * alpha).to(Out.dtype.element_ty)
+                )
+            else:
+                tl.store(Out + arange, -(g * alpha.to(g.dtype)))
+        else:
+            mask = arange < n_elements
+            g = tl.load(G + arange, mask=mask, other=0.0)
+            if UPCAST:
+                tl.store(
+                    Out + arange,
+                    (-g.to(tl.float32) * alpha).to(Out.dtype.element_ty),
+                    mask=mask,
+                )
+            else:
+                tl.store(Out + arange, -(g * alpha.to(g.dtype)), mask=mask)
+    elif EVEN:
+        num_blocks = n_elements // BLOCK
+        for block_id in tl.range(pid, num_blocks, num_pids, num_stages=2):
+            off = block_id * BLOCK + arange
+            g = tl.load(G + off)
+            if UPCAST:
+                tl.store(
+                    Out + off, (-g.to(tl.float32) * alpha).to(Out.dtype.element_ty)
+                )
+            else:
+                tl.store(Out + off, -(g * alpha.to(g.dtype)))
+    else:
+        num_blocks = (n_elements + BLOCK - 1) // BLOCK
+        for block_id in tl.range(pid, num_blocks, num_pids, num_stages=2):
+            off = block_id * BLOCK + arange
+            mask = off < n_elements
+            g = tl.load(G + off, mask=mask, other=0.0)
+            if UPCAST:
+                tl.store(
+                    Out + off,
+                    (-g.to(tl.float32) * alpha).to(Out.dtype.element_ty),
+                    mask=mask,
+                )
+            else:
+                tl.store(Out + off, -(g * alpha.to(g.dtype)), mask=mask)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["n_words", "mask_value"])
+def _rsub_backward_neg_word_kernel(
+    I, OUT, n_words, mask_value, BLOCK: tl.constexpr, UNROLL: tl.constexpr
+):
+    pid = tl.program_id(0)
+    num_pids = tl.num_programs(0)
+    arange = tl.arange(0, BLOCK)
+    if UNROLL == 2:
+        n_pairs = n_words // (2 * BLOCK)
+        for pair_id in tl.range(pid, n_pairs, num_pids, num_stages=2):
+            off0 = (pair_id * 2) * BLOCK + arange
+            off1 = (pair_id * 2 + 1) * BLOCK + arange
+            v0 = tl.load(I + off0)
+            v1 = tl.load(I + off1)
+            tl.store(OUT + off0, v0 ^ mask_value)
+            tl.store(OUT + off1, v1 ^ mask_value)
+    else:
+        for block_id in tl.range(pid, n_words // BLOCK, num_pids, num_stages=2):
+            off = block_id * BLOCK + arange
+            v = tl.load(I + off)
+            tl.store(OUT + off, v ^ mask_value)
+
+
+def _try_negate_words(grad_output, out):
+    n = grad_output.numel()
+    unroll = 1
+    if grad_output.dtype == torch.float32:
+        if grad_output.data_ptr() % 4 or out.data_ptr() % 4:
+            return False
+        n_words = n
+        block = 32768
+        mask_value = -2147483648
+        word_dtype = torch.int32
+    else:
+        if (
+            n % 2
+            or grad_output.storage_offset() % 2
+            or grad_output.data_ptr() % 4
+            or out.data_ptr() % 4
+        ):
+            return False
+        n_words = n // 2
+        block = 8192
+        mask_value = -2147450880
+        word_dtype = torch.int32
+        unroll = 2 if n_words >= (1 << 20) else 1
+    if n_words == 0 or n_words % (block * unroll):
+        return False
+    grid = (min(n_words // (block * unroll), _BACKWARD_GRID_CAP),)
+    with torch_device_fn.device(grad_output.device):
+        _rsub_backward_neg_word_kernel[grid](
+            grad_output.view(-1).view(word_dtype),
+            out.view(-1).view(word_dtype),
+            n_words,
+            mask_value,
+            BLOCK=block,
+            UNROLL=unroll,
+            num_warps=4,
+        )
+    return True
+
+
+def rsub_backward(grad_output, alpha=1, *, self_dtype=None, other_dtype=None):
+    logger.debug("GEMS_ENFLAME_GCU400 RSUB_BACKWARD")
+    if (
+        grad_output.is_contiguous()
+        and grad_output.dtype in _FAST_DTYPES
+        and 0 < grad_output.numel() < _INT32_SAFE_LIMIT
+        and (self_dtype is None or self_dtype == grad_output.dtype)
+        and (other_dtype is None or other_dtype == grad_output.dtype)
+    ):
+        out = torch.empty_like(grad_output)
+        n = grad_output.numel()
+        if float(alpha) == 1.0 and _try_negate_words(grad_output, out):
+            return out, grad_output
+        block, num_warps = _choose_backward_launch(n, grad_output.element_size())
+        grid = (min(triton.cdiv(n, block), _BACKWARD_GRID_CAP),)
+        upcast = not _scalar_exact_in_dtype(alpha, grad_output.dtype)
+        with torch_device_fn.device(grad_output.device):
+            _rsub_backward_flat_kernel[grid](
+                grad_output,
+                out,
+                n,
+                float(alpha),
+                BLOCK=block,
+                EVEN=(n % block == 0),
+                UPCAST=upcast,
+                SINGLE=(n <= block),
+                num_warps=num_warps,
+            )
+        return out, grad_output
+    from flag_gems.ops.rsub import rsub_backward as _common_backward
+
+    return _common_backward(
+        grad_output, alpha, self_dtype=self_dtype, other_dtype=other_dtype
+    )
+
+
+class RsubTensorAutogradFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A, B, alpha):
+        ctx.alpha = alpha
+        result = rsub_func(A, B, alpha)
+        ctx.self_dtype = (
+            A.dtype if A.requires_grad and A.shape == result.shape else None
+        )
+        ctx.other_dtype = (
+            B.dtype if B.requires_grad and B.shape == result.shape else None
+        )
+        return result
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grad_self, grad_other = rsub_backward(
+            grad_output,
+            ctx.alpha,
+            self_dtype=ctx.self_dtype,
+            other_dtype=ctx.other_dtype,
+        )
+        return grad_self, grad_other, None

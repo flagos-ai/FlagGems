@@ -119,7 +119,7 @@ def fused_dropout_backward(grad_output: torch.Tensor, mask: torch.Tensor, p: flo
         Gradient w.r.t. the input, with the same shape and dtype as
         ``grad_output``.
     """
-    logger.debug("GEMS_ENFLAME FUSED_DROPOUT_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 FUSED_DROPOUT_BACKWARD")
     if grad_output.dtype not in (
         torch.float16,
         torch.bfloat16,

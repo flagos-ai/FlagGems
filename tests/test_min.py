@@ -200,6 +200,15 @@ def _grad_global(inp, dtype):
 
 
 def _grad_dim(inp, dim, keepdim, dtype, equal_nan=False):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not cfg.TO_CPU
+        and dtype in (torch.float16, torch.bfloat16)
+    ):
+        pytest.skip(
+            "enflame: the GCU device reference torch.min(dim=) aborts for "
+            "float16/bfloat16; run with --ref=cpu"
+        )
     res_inp = inp.detach().clone().requires_grad_()
     ref_inp = utils.to_reference(inp.detach()).requires_grad_()
 

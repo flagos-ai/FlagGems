@@ -59,6 +59,11 @@ _MAGIC_C = tl.constexpr(8388608.0)
 _BLOCK_MIN = 1024
 _BLOCK_MAX = 131072
 _BLOCK_MAX_HUGE = 262144
+if runtime.device.vendor_name == "metax":
+    # ~1000 elements per thread at these block widths spills past the C550's
+    # 4 KiB/thread private-memory budget; a 16K tile with 8 warps fits.
+    _BLOCK_MAX = 16384
+    _BLOCK_MAX_HUGE = 16384
 _STRIDED_BLOCK = 4096
 _STRIDED_WARPS = 2
 _MAX_RANK = 8
@@ -66,8 +71,14 @@ _MAX_GRID_X = 65535
 
 
 def _pick_block(n):
-    """One program per tensor up to 128K elements: launch cost is 11.2us +
-    0.46us per program on this vendor, so few large tiles win by a wide margin."""
+    """Pick a launch tile for the active backend.
+
+    The S60/GCU path uses few large tiles because its per-program launch cost
+    is high.  NVIDIA needs the opposite: many small CTAs keep all SMs busy and
+    avoid a single program serializing a large contiguous tensor.
+    """
+    if runtime.device.vendor_name == "nvidia":
+        return 1024
     block = 1 << max(10, (n - 1).bit_length())
     if block > _BLOCK_MAX:
         block = _BLOCK_MAX
@@ -77,6 +88,10 @@ def _pick_block(n):
 
 
 def _pick_warps(block, grid):
+    if runtime.device.vendor_name == "metax":
+        return 8
+    if runtime.device.vendor_name == "nvidia" and block <= 4096:
+        return 4
     if block <= 16384:
         return 2
     if block <= 32768:

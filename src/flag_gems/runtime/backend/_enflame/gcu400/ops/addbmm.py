@@ -21,7 +21,9 @@ def _prune_addbmm_configs(configs, named_args, **kwargs):
     * ``N == 1`` or tiny ``K``: only the 64-wide K tile lowers within the dsm
       budget (a single output column needs 1.9 MB for a 128/256-wide K tile
       against the 917504-byte limit), and a K tile far wider than K only adds
-      staging pressure to a loop that runs once.
+      staging pressure to a loop that runs once. For fp32 the 128-wide N tile
+      also fails to link at ``N == 1`` (ld.lld rejects the ICALL relocation
+      against tops_cvt_v0_si8_to_v1_si8), so only 64-wide N tiles survive.
     * saturated shapes: a 64-row tile only pays off while it raises the program
       count, so on big grids it just adds a candidate the tuner can mis-pick.
     """
@@ -30,7 +32,14 @@ def _prune_addbmm_configs(configs, named_args, **kwargs):
     K = named_args.get("K", 0)
     if N <= 1 or K < 128:
         narrowed = [config for config in configs if config.kwargs["BLOCK_SIZE_K"] <= 64]
-        return narrowed or configs
+        narrowed = narrowed or configs
+        bias = named_args.get("bias_ptr")
+        if N <= 1 and isinstance(bias, torch.Tensor) and bias.dtype == torch.float32:
+            narrow_n = [
+                config for config in narrowed if config.kwargs["BLOCK_SIZE_N"] <= 64
+            ]
+            narrowed = narrow_n or narrowed
+        return narrowed
     if M >= 512 and N >= 512:
         tall = [config for config in configs if config.kwargs["BLOCK_SIZE_M"] >= 128]
         return tall or configs
@@ -137,7 +146,7 @@ def addbmm_kernel(
 
 
 def _addbmm_impl(bias, batch1, batch2, beta=1.0, alpha=1.0):
-    logger.debug("GEMS_ENFLAME ADDBMM")
+    logger.debug("GEMS_ENFLAME_GCU400 ADDBMM")
 
     assert batch1.ndim == 3 and batch2.ndim == 3, "batch1 and batch2 must be 3D"
     assert bias.ndim == 2, "bias must be 2D"
@@ -188,7 +197,7 @@ def _addbmm_impl(bias, batch1, batch2, beta=1.0, alpha=1.0):
 
 
 def addbmm_(bias, batch1, batch2, beta=1.0, alpha=1.0):
-    logger.debug("GEMS_ENFLAME ADDBMM_")
+    logger.debug("GEMS_ENFLAME_GCU400 ADDBMM_")
 
     assert batch1.ndim == 3 and batch2.ndim == 3, "batch1 and batch2 must be 3D"
     assert bias.ndim == 2, "bias must be 2D"
@@ -403,7 +412,7 @@ def addbmm_backward(
     alpha=1.0,
     needs_input_grad=(True, True, True),
 ):
-    logger.debug("GEMS_ENFLAME ADDBMM_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ADDBMM_BACKWARD")
     if grad_output.device != batch1.device or grad_output.device != batch2.device:
         raise ValueError("addbmm_backward inputs must be on one device")
     if grad_output.dtype != batch1.dtype or grad_output.dtype != batch2.dtype:
@@ -505,6 +514,7 @@ class AddbmmFunction(torch.autograd.Function):
 
 
 def addbmm(bias, batch1, batch2, beta=1.0, alpha=1.0):
+    logger.debug("GEMS_ENFLAME_GCU400 ADDBMM")
     if torch.is_grad_enabled() and (
         bias.requires_grad or batch1.requires_grad or batch2.requires_grad
     ):

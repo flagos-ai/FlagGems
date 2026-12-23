@@ -30,12 +30,12 @@ def cosh_func(x):
 
 
 def cosh(A):
-    logger.debug("GEMS_TSINGMICRO COSH")
+    logger.debug("GEMS_TSINGMICRO_TX81 COSH")
     return cosh_func(A)
 
 
 def cosh_(A):
-    logger.debug("GEMS_TSINGMICRO COSH_")
+    logger.debug("GEMS_TSINGMICRO_TX81 COSH_")
     return cosh_func(A, out0=A)
 
 

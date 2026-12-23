@@ -37,6 +37,7 @@ BLOCK_T does not divide T the final tile overlaps its predecessor and rewrites
 identical values (idempotent).
 """
 
+import logging
 import math
 
 import torch
@@ -44,6 +45,8 @@ import torch_npu  # noqa: F401  (must be imported before triton on this backend)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -202,6 +205,7 @@ def _prev_pow2(n):
 
 
 def transform_bias_rescale_qkv(qkv, qkv_bias, num_heads):
+    logger.debug("GEMS_ASCEND TRANSFORM_BIAS_RESCALE_QKV")
     num_heads = int(num_heads)
     B, T, total_dim = qkv.shape
     E = total_dim // 3

@@ -234,6 +234,11 @@ _TINY_LIMIT = 2 * _TINY_BLOCK
 # BLOCK=8192/nw=4 -> 54.9ms (the old autotuned pick).
 _MAIN_BLOCK = 32768
 _MAIN_WARPS = 4
+if runtime.device.vendor_name == "metax":
+    # 32768 elements per program with 4 warps is 128 values/thread; the fp32
+    # working set spills past 4 KiB/thread. Use a smaller tile and wider CTA.
+    _MAIN_BLOCK = 8192
+    _MAIN_WARPS = 8
 
 
 def _fake_quantize_learnable_per_tensor_affine_backward(

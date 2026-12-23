@@ -29,7 +29,7 @@ def floor_func(x):
 
 
 def floor(A):
-    logger.debug("GEMS_TSINGMICRO FLOOR")
+    logger.debug("GEMS_TSINGMICRO_TX82 FLOOR")
     return floor_func(A)
 
 

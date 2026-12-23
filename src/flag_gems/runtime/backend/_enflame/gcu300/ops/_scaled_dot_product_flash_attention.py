@@ -31,7 +31,7 @@ def _scaled_dot_product_flash_attention(
     scale=None,
 ):
     """Run scaled dot product FlashAttention through the existing implementation."""
-    logger.debug("GEMS_ENFLAME _SCALED_DOT_PRODUCT_FLASH_ATTENTION")
+    logger.debug("GEMS_ENFLAME_GCU300 _SCALED_DOT_PRODUCT_FLASH_ATTENTION")
     max_q = query.shape[2]
     max_k = key.shape[2]
     output, logsumexp, rng_state, unused, debug_mask = flash_attention_forward(

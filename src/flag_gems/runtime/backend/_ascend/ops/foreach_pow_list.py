@@ -21,6 +21,8 @@ with ``NotImplementedError``, which is the class ATen's own refusal uses for
 this operator.
 """
 
+import logging
+
 import torch
 
 from ._foreach_binary_list import (
@@ -33,10 +35,13 @@ from ._foreach_binary_list import (
     same_length,
 )
 
+logger = logging.getLogger(__name__)
+
 _POW_BOOL_ERROR = "\"pow\" not implemented for 'Bool'"
 
 
 def foreach_pow_list(self, exponent):
+    logger.debug("GEMS_ASCEND FOREACH_POW_LIST")
     xs = check_tensor_list(self, "self")
     ys = check_tensor_list(exponent, "exponent")
     same_length(xs, ys)

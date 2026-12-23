@@ -26,11 +26,15 @@ task derived (`cdiv(numel, BLOCK)`) and only capped by the device's vector
 core count when the tensor is large enough to need a persistent loop.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton on Ascend)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _CORE_NUM = None
 
@@ -124,6 +128,7 @@ def _block_for(itemsize, n):
 
 
 def fill_scalar_out(input, value, *, out=None):
+    logger.debug("GEMS_ASCEND FILL_SCALAR_OUT")
     if out is None:
         out = torch.empty(input.shape, dtype=input.dtype, device=input.device)
 

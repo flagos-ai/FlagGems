@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__)
 # compact int32 word payload), one kernel launch; the fallback keeps the
 # *backend* 48-CTA pointwise path (never the generic 12-CTA one).
 def logical_not_(A):
-    logger.debug("GEMS_ENFLAME LOGICAL_NOT_")
+    logger.debug("GEMS_ENFLAME_GCU400 LOGICAL_NOT_")
     if _fast_tensor(A):
         n_total = A.numel()
         if n_total == 0:
