@@ -237,6 +237,7 @@ def _product_gradient(
     GLOBAL: tl.constexpr,
     B: tl.constexpr,
     SPLIT: tl.constexpr,
+    SHIFT_STORES: tl.constexpr,
 ):
     row = tl.program_id(0)
     xb = linear_offset(row, OSH, XOS)
@@ -270,12 +271,20 @@ def _product_gradient(
                     tl.float32
                 )
                 inclusive = tl.associative_scan(x, 0, reduce_mul)
-                exclusive = tl.gather(inclusive, tl.maximum(index - 1, 0), 0)
-                exclusive = tl.where(index == 0, 1, exclusive)
+                if SHIFT_STORES:
+                    # Kunlunxin cannot lower gather. Store each inclusive
+                    # product one position to the right; wrap the last lane
+                    # to write the identity for the first position.
+                    target = tl.where(index == B - 1, col - (B - 1), col + 1)
+                    exclusive = tl.where(index == B - 1, 1, inclusive)
+                else:
+                    target = col
+                    exclusive = tl.gather(inclusive, tl.maximum(index - 1, 0), 0)
+                    exclusive = tl.where(index == 0, 1, exclusive)
                 tl.store(
-                    PREFIX + ob + linear_offset(col, RSH, ORS),
+                    PREFIX + ob + linear_offset(target, RSH, ORS),
                     carry * exclusive,
-                    col < N,
+                    target < N,
                 )
                 carry = carry * tl.reduce(x, 0, reduce_mul)
             carry = tl.full((), 1, tl.float32)
@@ -285,16 +294,21 @@ def _product_gradient(
                     tl.float32
                 )
                 inclusive = tl.associative_scan(x, 0, reduce_mul, reverse=True)
-                exclusive = tl.gather(inclusive, tl.minimum(index + 1, B - 1), 0)
-                exclusive = tl.where(index == B - 1, 1, exclusive)
+                if SHIFT_STORES:
+                    # Mirror the prefix write for the reverse scan.
+                    target = tl.where(index == 0, col + (B - 1), col - 1)
+                    exclusive = tl.where(index == 0, 1, inclusive)
+                else:
+                    target = col
+                    exclusive = tl.gather(inclusive, tl.minimum(index + 1, B - 1), 0)
+                    exclusive = tl.where(index == B - 1, 1, exclusive)
                 right = (carry * exclusive).to(dtype).to(tl.float32)
-                left = tl.load(
-                    PREFIX + ob + linear_offset(col, RSH, ORS), col < N, other=1
-                ).to(tl.float32)
-                derivative = (left * right).to(dtype).to(tl.float32)
-                tl.store(
-                    OUT + ob + linear_offset(col, RSH, ORS), g * derivative, col < N
+                target_offset = linear_offset(target, RSH, ORS)
+                left = tl.load(PREFIX + ob + target_offset, target < N, other=1).to(
+                    tl.float32
                 )
+                derivative = (left * right).to(dtype).to(tl.float32)
+                tl.store(OUT + ob + target_offset, g * derivative, target < N)
                 carry = carry * tl.reduce(x, 0, reduce_mul)
 
 
@@ -340,6 +354,7 @@ def make_product_plan(inp, dim, keepdim):
             dim is None,
             256,
             split,
+            runtime.device.vendor_name == "kunlunxin",
         )
         key = (
             device,
