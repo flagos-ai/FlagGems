@@ -17623,6 +17623,16 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: partial_rotary_qk
+  description: Apply paired interleaved rotary embeddings to a prefix of packed query and key tensors.
+  for:
+  - None
+  labels:
+  - fused
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: pdist
   description: 'Computes the p-norm distance between every pair of row vectors in
     the input.
