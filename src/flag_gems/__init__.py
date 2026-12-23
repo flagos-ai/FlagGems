@@ -1035,7 +1035,16 @@ _FULL_CONFIG = (
     ("_trilinear.out", _trilinear_out),
     ("_unique2", _unique2),
     ("_unpack_dual", _unpack_dual, None, (AUTOGRAD_DISPATCH_KEY,)),
-    ("_unsafe_index.Tensor", unsafe_index),
+    (
+        "_unsafe_index.Tensor",
+        unsafe_index,
+        None,
+        (
+            (f"Autograd{backend_info.dispatch_key}",)
+            if unsafe_index.__module__ == "flag_gems.ops.unsafe_index"
+            else ()
+        ),
+    ),
     ("_unsafe_index_put", unsafe_index_put),
     (
         "_unsafe_masked_index",
@@ -1049,6 +1058,7 @@ _FULL_CONFIG = (
         None,
         (f"Autograd{backend_info.dispatch_key}",),
     ),
+    ("_unsafe_view", unsafe_view, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("_upsample_bicubic2d_aa", _upsample_bicubic2d_aa),
     ("_upsample_bicubic2d_aa_backward", _upsample_bicubic2d_aa_backward),
     ("_upsample_bilinear2d_aa", _upsample_bilinear2d_aa),
@@ -2399,6 +2409,8 @@ _FULL_CONFIG = (
     ("masked_scatter_backward", masked_scatter_backward),
     ("masked_select", masked_select),
     ("masked_select_backward", masked_select_backward),
+    ("matmul", matmul),
+    ("matmul.out", matmul_out),
     ("matmul_backward", matmul_backward),
     ("matrix_exp", matrix_exp),
     ("matrix_exp_backward", matrix_exp_backward),
@@ -2597,9 +2609,36 @@ _FULL_CONFIG = (
         (f"Autograd{backend_info.dispatch_key}",),
     ),
     ("norm_except_dim", norm_except_dim),
-    ("normal.float_Tensor", normal_float_tensor),
-    ("normal.Tensor_float", normal_tensor_float),
-    ("normal.Tensor_Tensor", normal_tensor_tensor),
+    (
+        "normal.float_Tensor",
+        normal_float_tensor,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if normal_float_tensor is _ops.normal_float_tensor
+            else ()
+        ),
+    ),
+    (
+        "normal.Tensor_float",
+        normal_tensor_float,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if normal_tensor_float is _ops.normal_tensor_float
+            else ()
+        ),
+    ),
+    (
+        "normal.Tensor_Tensor",
+        normal_tensor_tensor,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if normal_tensor_tensor is _ops.normal_tensor_tensor
+            else ()
+        ),
+    ),
     ("normal_", normal_, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("normal_functional", normal_functional),
     ("not_equal.Scalar", not_equal_scalar),
@@ -2620,7 +2659,12 @@ _FULL_CONFIG = (
     ("permute_copy", permute_copy),
     ("pin_memory", pin_memory, None, ["CompositeImplicitAutograd"]),
     ("pinverse", pinverse, None, (AUTOGRAD_DISPATCH_KEY,)),
-    ("pixel_shuffle", pixel_shuffle),
+    (
+        "pixel_shuffle",
+        pixel_shuffle,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if pixel_shuffle is _ops.pixel_shuffle else (),
+    ),
     ("pixel_unshuffle", pixel_unshuffle),
     ("pixel_unshuffle.out", pixel_unshuffle_out),
     ("poisson", poisson, None, (f"Autograd{backend_info.dispatch_key}",)),
@@ -2628,7 +2672,12 @@ _FULL_CONFIG = (
     ("polar", polar, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("polygamma", polygamma, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("polygamma.out", polygamma_out),
-    ("polygamma_", polygamma_),
+    (
+        "polygamma_",
+        polygamma_,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if polygamma_ is _ops.polygamma_ else (),
+    ),
     ("pow.Scalar", pow_scalar),
     ("pow.Tensor_Scalar", pow_tensor_scalar),
     ("pow.Tensor_Tensor", pow_tensor_tensor),
@@ -2718,6 +2767,24 @@ _FULL_CONFIG = (
     ("randint_like", randint_like),
     ("randn", randn),
     ("randn_like", randn_like),
+    (
+        "random_",
+        random_,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
+    (
+        "random_.from",
+        random_from_,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
+    (
+        "random_.to",
+        random_to_,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("randperm", randperm),
     ("range", range),
     ("ravel", ravel),
@@ -2915,7 +2982,7 @@ _FULL_CONFIG = (
     ("silu_", silu_),
     ("silu_backward", silu_backward),
     ("silu_backward.grad_input", silu_backward_out),
-    ("sin", sin),
+    ("sin", sin, None, (AUTOGRAD_BACKEND_DISPATCH_KEY,) if sin is _ops.sin else ()),
     ("sin_", sin_),
     ("sinc", sinc),
     ("sinc_", sinc_),
@@ -3374,7 +3441,23 @@ _FULL_CONFIG = (
     ("xlogy_.Tensor", xlogy_),
     ("zero", zero),
     ("zero.out", zero_out),
-    ("zero_", zero_),
+    # Only the generic zero_ handles leaf checks, versioning and backward.
+    # Forward-only backend overrides need ATen's native autograd wrapper.
+    # The backend-specific Autograd key must hold a real implementation rather
+    # than a fallthrough: with a fallthrough, ``ADInplaceOrView`` runs first and
+    # (a) zeroes the tensor before the leaf guard can reject the call and
+    # (b) bumps the version counter a second time on top of
+    # ``ZeroFunction.mark_dirty``. ``zero_`` performs the guard before writing
+    # and owns the single bump itself. Same wiring as ``gt_``/``ge_``.
+    # There is deliberately no "zero_backward" entry: ATen has no
+    # ``aten::zero_backward`` schema, so the backward kernel is reached only
+    # through ZeroFunction.backward.
+    (
+        "zero_",
+        zero_,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if zero_ is _ops.zero_ else (),
+    ),
     ("zeros", zeros),
     ("zeros_like", zeros_like),
 )
@@ -3622,8 +3705,10 @@ __all__ = [
     "linalg_eigh_backward",
     "linalg_solve_ex_backward",
     "linalg_svd_backward",
+    "log_softmax_backward",
     "logaddexp2_backward",
     "logaddexp_backward",
+    "max_pool3d_backward",
     "maximum_backward",
     "mean_backward",
     "minimum_backward",
@@ -3641,6 +3726,7 @@ __all__ = [
     "sparse_addmm_backward",
     "sparse_coo_tensor_with_dims_and_tensors_backward",
     "sparse_log_softmax_backward",
+    "sparse_sparse_matmul_backward",
     "standard_gamma_backward",
     "use_gems",
 ]

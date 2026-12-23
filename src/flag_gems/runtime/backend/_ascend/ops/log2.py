@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.log2 import _Log2Function
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -73,9 +74,8 @@ def _log2_forward(A):
         method = 0
     full_grid = triton.cdiv(numel, BLOCK)
     try:
-        import torch_npu  # noqa: F401
 
-        props = torch.npu.get_device_properties(torch.npu.current_device())
+        props = torch_device_fn.get_device_properties(torch_device_fn.current_device())
         ncore = getattr(props, "num_vectorcore", None) or getattr(
             props, "num_aicore", None
         )
