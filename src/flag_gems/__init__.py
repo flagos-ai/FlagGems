@@ -3508,7 +3508,18 @@ _FULL_CONFIG = (
     ("view_as_real_copy", view_as_real_copy),
     ("view_copy", view_copy),
     ("vstack", vstack),
-    ("where.self", where_self),
+    # Only the generic implementation supplies WhereFunction.backward.
+    # Forward-only backend overrides need ATen's native autograd formula.
+    (
+        "where.self",
+        where_self,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if where_self is _ops.where_self
+            else ()
+        ),
+    ),
     ("where.self_out", where_self_out),
     ("xlogy.OutScalar_Other", xlogy_tensor_scalar_out),
     ("xlogy.OutScalar_Self", xlogy_scalar_tensor_out),
