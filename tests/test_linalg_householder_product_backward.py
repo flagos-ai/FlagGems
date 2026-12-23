@@ -162,7 +162,9 @@ def test_linalg_householder_product_backward_partial_grads(shape, dtype):
 
 
 @pytest.mark.linalg_householder_product_backward
-@pytest.mark.parametrize("m, n, k", [(8, 6, 4), (10, 8, 5), (16, 12, 7), (32, 24, 11)])
+@pytest.mark.parametrize(
+    "m, n, k", [(8, 6, 4), (10, 8, 5), (16, 12, 7), (32, 24, 11), (48, 35, 13)]
+)
 @pytest.mark.parametrize("dtype", HOUSEHOLDER_BWD_FLOAT_DTYPES)
 def test_linalg_householder_product_backward_fewer_reflectors(m, n, k, dtype):
     """``k < n``: the trailing columns are identity columns of the forward."""

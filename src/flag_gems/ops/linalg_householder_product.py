@@ -211,7 +211,7 @@ def run(A, tau):
 #     P_i^T v_i = R_i (G^T (L_i v_i))
 #
 # Both are compositions of Householder applications to vectors, so a program
-# only holds O(m) + O(m n) values.  The per-reflector gradients are
+# only holds O(m) + O(m * BLOCK_N) values.  The per-reflector gradients are
 # independent, hence the grid is (batch, k).
 # ---------------------------------------------------------------------------
 
@@ -279,22 +279,11 @@ def _householder_product_backward_kernel(
     j = tl.program_id(1)
 
     rows = tl.arange(0, BLOCK_M)
-    cols = tl.arange(0, BLOCK_N)
     row_mask = rows < M
-    col_mask = cols < N
-    diag = rows[:, None] == cols[None, :]
 
     a_base = A_ptr + pid_b * a_batch_stride
     tau_base = tau_ptr + pid_b * tau_batch_stride
     grad_base = grad_ptr + pid_b * grad_batch_stride
-
-    # One tile of the upstream gradient; both matrix-vector products below are
-    # reductions of this tile along one of its two axes.
-    grad_tile = tl.load(
-        grad_base + rows[:, None] * grad_row_stride + cols[None, :] * grad_col_stride,
-        mask=row_mask[:, None] & col_mask[None, :],
-        other=0.0,
-    ).to(tl.float32)
 
     v_j = _load_reflector(a_base, rows, row_mask, j, a_row_stride, a_col_stride)
     tau_j = tl.load(tau_base + j * tau_elem_stride).to(tl.float32)
@@ -314,26 +303,7 @@ def _householder_product_backward_kernel(
             tau_elem_stride,
         )
 
-    # b = G^T w; embed it into the row space as E b before applying R_j.
-    b = tl.sum(grad_tile * w[:, None], axis=0)
-    eb = tl.sum(tl.where(diag, b[None, :], 0.0), axis=1)
-
     n_right = K - 1 - j
-
-    # P_j^T v_j = R_j b = H_{j+1} ... H_{k-1} (E b) (H_{k-1} acts first).
-    ptv = eb
-    for t in range(0, n_right):
-        ptv = _apply_reflector(
-            ptv,
-            a_base,
-            tau_base,
-            rows,
-            row_mask,
-            K - 1 - t,
-            a_row_stride,
-            a_col_stride,
-            tau_elem_stride,
-        )
 
     # y = R_j^T v_j = H_{k-1} ... H_{j+1} v_j (H_{j+1} acts first).
     y = v_j
@@ -350,11 +320,42 @@ def _householder_product_backward_kernel(
             tau_elem_stride,
         )
 
-    # a = E^T y, the n-vector R_j^T v_j restricted to the active columns.
-    a = tl.sum(tl.where(diag, y[:, None], 0.0), axis=0)
+    # Stream G by columns. Each tile contributes to both E (G^T w) and
+    # G (E^T y), so we only read G once per reflector. The diagonal mask
+    # maps the tile's global column indices to the corresponding rows of E.
+    eb = tl.zeros((BLOCK_M,), tl.float32)
+    u = tl.zeros((BLOCK_M,), tl.float32)
+    for start in tl.range(0, N, BLOCK_N, num_stages=1):
+        cols = start + tl.arange(0, BLOCK_N)
+        grad_tile = tl.load(
+            grad_base
+            + rows[:, None] * grad_row_stride
+            + cols[None, :] * grad_col_stride,
+            mask=row_mask[:, None] & (cols[None, :] < N),
+            other=0.0,
+        ).to(tl.float32)
+        diag = rows[:, None] == cols[None, :]
+        b = tl.sum(grad_tile * w[:, None], axis=0)
+        eb += tl.sum(tl.where(diag, b[None, :], 0.0), axis=1)
+        a = tl.sum(tl.where(diag, y[:, None], 0.0), axis=0)
+        u += tl.sum(grad_tile * a[None, :], axis=1)
+
+    # P_j^T v_j = R_j b = H_{j+1} ... H_{k-1} (E b) (H_{k-1} acts first).
+    ptv = eb
+    for t in range(0, n_right):
+        ptv = _apply_reflector(
+            ptv,
+            a_base,
+            tau_base,
+            rows,
+            row_mask,
+            K - 1 - t,
+            a_row_stride,
+            a_col_stride,
+            tau_elem_stride,
+        )
 
     # P_j v_j = L_j^T (G a) = H_{j-1} ... H_0 (G a) (H_0 acts first).
-    u = tl.sum(grad_tile * a[None, :], axis=1)
     for t in range(0, j):
         u = _apply_reflector(
             u,
@@ -456,7 +457,9 @@ def linalg_householder_product_backward(grad, A, tau):
         a_rs, a_cs = A_w.stride(-2), A_w.stride(-1)
 
     block_m = triton.next_power_of_2(max(m, 1))
-    block_n = triton.next_power_of_2(max(n, 1))
+    # A full 64 x 64 tile overflows the Ascend 910B unified buffer.
+    # Bound the live 2D temporaries while keeping power-of-two tile sizes.
+    block_n = min(triton.next_power_of_2(n), max(1, 1024 // block_m))
     grid = (batch, k)
 
     _householder_product_backward_kernel[grid](
