@@ -425,3 +425,20 @@ def test_validate_sparse_bsr_tensor_args_dispatch():
         assert calls == 1
     finally:
         library._destroy()
+
+
+@pytest.mark.validate_sparse_bsr_tensor_args
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin regression")
+@pytest.mark.underscore_validate_sparse_bsr_tensor_args
+def test_validate_bsr_empty_strided_batch():
+    dev = flag_gems.device
+    crow = torch.zeros((2, 2), dtype=torch.int64, device=dev)
+    col = torch.empty((2, 64), dtype=torch.int64, device=dev)[:, :0]
+    values = torch.empty((2, 0, 2, 3), device=dev)
+    assert col.stride(0) == 64
+    assert (
+        flag_gems._validate_sparse_bsr_tensor_args(
+            crow, col, values, (2, 2, 3), check_pinning=False
+        )
+        is None
+    )

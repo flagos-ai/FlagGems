@@ -23,6 +23,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
+
 _CSR = torch.sparse_csr
 _CSC = torch.sparse_csc
 _BSR = torch.sparse_bsr
@@ -198,34 +200,36 @@ def _check_indices(is_crow, compressed_idx, plain_idx, cdim, dim, nnz):
         # An empty stored-entry array has no valid base pointer, so the
         # compressed index tensor is used as a harmless stand-in: the clamped
         # lanes then address its first element and `counted` is false throughout.
-        _check_segments_kernel[(seg_programs,)](
-            compressed_idx,
-            plain_idx if nnz else compressed_idx,
-            flag,
-            cdim,
-            dim,
-            nnz,
-            nseg,
-            BSHAPE=bshape,
-            CSTRIDES=cstrides[:-1],
-            PSTRIDES=pstrides[:-1],
-            BLOCK=_SEG_BLOCK,
-            num_warps=2,
-        )
+        with torch_device_fn.device(compressed_idx.device):
+            _check_segments_kernel[(seg_programs,)](
+                compressed_idx,
+                plain_idx if nnz else compressed_idx,
+                flag,
+                cdim,
+                dim,
+                nnz,
+                nseg,
+                BSHAPE=bshape,
+                CSTRIDES=cstrides[:-1],
+                PSTRIDES=pstrides[:-1] if nnz else (0,) * len(bshape),
+                BLOCK=_SEG_BLOCK,
+                num_warps=2,
+            )
     if entry_programs:
-        _check_entries_kernel[(entry_programs,)](
-            plain_idx,
-            flag,
-            seg_programs,
-            cdim,
-            dim,
-            nnz,
-            nentry,
-            BSHAPE=bshape,
-            PSTRIDES=pstrides[:-1],
-            BLOCK=_ENTRY_BLOCK,
-            num_warps=2,
-        )
+        with torch_device_fn.device(compressed_idx.device):
+            _check_entries_kernel[(entry_programs,)](
+                plain_idx,
+                flag,
+                seg_programs,
+                cdim,
+                dim,
+                nnz,
+                nentry,
+                BSHAPE=bshape,
+                PSTRIDES=pstrides[:-1],
+                BLOCK=_ENTRY_BLOCK,
+                num_warps=2,
+            )
     verdict = flag.tolist()
     # Segment programs add their start descents, entry programs subtract all of
     # theirs, and every program adds a 2**24 violation bit that no count can
