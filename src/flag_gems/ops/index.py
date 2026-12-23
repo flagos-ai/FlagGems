@@ -89,7 +89,7 @@ def _index_candidate_configs(
     max_tile_elems = 8192
     max_block_n = max(64, _bucket(suffix_size, 64) * 2)
     mid_block_n = max(64, _next_power_of_2(suffix_size))
-    fallback_block_n = max(64, min(512, _bucket(suffix_size, 64)))
+    fallback_block_n = min(512, mid_block_n)
     max_configs = 2
     tuned_configs = runtime.get_tuned_config("index_adjacent")
 
@@ -259,8 +259,10 @@ def generate_index_kernel(
         code.writeline("mask0 = offset0 < M")
         for i in range(indices_len):
             comp = [f"indices_idx{j} * indices{i}_stride{j}" for j in range(index_rank)]
+            # A scalar index has no strides. Only lane zero is active (M == 1).
+            index_offset = " + ".join(comp) or "offset0"
             code.writeline(
-                f"cur_index{i} = tl.load(indices{i}_ptr + {' + '.join(comp)}, mask=mask0, other=0)"
+                f"cur_index{i} = tl.load(indices{i}_ptr + {index_offset}, mask=mask0, other=0)"
             )
         # cur_index * input_stride exceeds int32 when the tensor's element
         # range does (issue #4153); promote to int64 before offset math.
@@ -286,7 +288,8 @@ def generate_index_kernel(
             f"input_idx{indices_len + i} * out_stride{index_rank + i}"
             for i in range(inp_rank - indices_len)
         ]
-        code.writeline(f"out_offset = {' + '.join(comp)}")
+        out_offset = " + ".join(comp) or "offset0"
+        code.writeline(f"out_offset = {out_offset}")
         code.newline()
         code.writeline("cur_value = tl.load(input_ptr + input_offset , mask = mask)")
         code.writeline("tl.store(out_ptr + out_offset, cur_value, mask=mask)")

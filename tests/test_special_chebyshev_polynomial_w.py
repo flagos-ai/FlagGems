@@ -74,3 +74,15 @@ def test_special_chebyshev_polynomial_w_out(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
     # Verify output is the same tensor as `out`
     assert res_out.data_ptr() == out.data_ptr()
+
+
+@pytest.mark.special_chebyshev_polynomial_w
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "cambricon", reason="Issue #5254: Not supported"
+)
+def test_special_chebyshev_polynomial_w_strided_broadcast():
+    x = torch.linspace(-1, 1, 8, device=flag_gems.device)[::2]
+    n = torch.arange(4, device=x.device)[:, None]
+    ref = torch.special.chebyshev_polynomial_w(x.cpu(), n.cpu())
+    actual = flag_gems.special_chebyshev_polynomial_w(x, n)
+    utils.gems_assert_close(actual, ref, x.dtype)

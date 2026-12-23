@@ -3865,19 +3865,7 @@ index_adjacent:
       BLOCK_SIZE1: 128
   - META:
       BLOCK_SIZE0: 4
-      BLOCK_SIZE1: 192
-  - META:
-      BLOCK_SIZE0: 4
       BLOCK_SIZE1: 256
-  - META:
-      BLOCK_SIZE0: 4
-      BLOCK_SIZE1: 320
-  - META:
-      BLOCK_SIZE0: 4
-      BLOCK_SIZE1: 384
-  - META:
-      BLOCK_SIZE0: 4
-      BLOCK_SIZE1: 448
   - META:
       BLOCK_SIZE0: 4
       BLOCK_SIZE1: 512

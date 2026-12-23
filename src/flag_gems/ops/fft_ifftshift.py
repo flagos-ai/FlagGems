@@ -122,9 +122,10 @@ def fft_ifftshift(self, dim=None):
     NDIMS = x.ndim
     ELEMENT_SIZE = x.element_size()
 
-    # Use byte pointers by viewing as uint8 without changing storage
-    x_u8 = x.view(torch.uint8)
-    out_u8 = out.view(torch.uint8)
+    # A trailing unit-stride axis permits a byte view even for transposes
+    # and stepped slices. The kernel still uses the original element strides.
+    x_u8 = x.unsqueeze(-1).view(torch.uint8)
+    out_u8 = out.unsqueeze(-1).view(torch.uint8)
 
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     BLOCK_SIZE = 1024

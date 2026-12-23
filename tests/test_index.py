@@ -713,3 +713,18 @@ def test_index_large_sparse_noncontiguous(dtype, extent):
     actual = flag_gems.index(inp, [index])
     expected = cpu.transpose(0, 1)[torch.tensor([0, -1])]
     utils.gems_assert_equal(actual.cpu(), expected)
+
+
+@pytest.mark.index
+def test_index_adjacent_non_power_of_two_suffix():
+    x = torch.randn(2, 16, 4, 40, device=flag_gems.device)
+    indices = [torch.tensor(values, device=x.device) for values in ([0, 1], [2, 3])]
+    ref = torch.ops.aten.index.Tensor(x, indices)
+    utils.gems_assert_equal(flag_gems.index(x, indices), utils.to_reference(ref))
+
+
+@pytest.mark.index
+def test_index_scalar_indices_transposed_input():
+    x = torch.randn(2, 16, 64, 4, device=flag_gems.device).transpose(-2, -1)
+    indices = [torch.tensor(i, device=x.device) for i in (0, 1)]
+    utils.gems_assert_equal(flag_gems.index(x, indices), utils.to_reference(x[0, 1]))

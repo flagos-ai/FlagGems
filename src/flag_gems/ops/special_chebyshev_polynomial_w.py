@@ -181,7 +181,7 @@ def _w_strided_kernel(
         rem = offs
         xoff = tl.zeros((BLOCK,), tl.int32)
         noff = tl.zeros((BLOCK,), tl.int32)
-        for i in range(7, -1, -1):
+        for i in tl.static_range(7, -1, -1):
             d = tl.where(dims[i] > 0, dims[i], 1)
             cc = rem % d
             rem = rem // d
@@ -266,6 +266,11 @@ def _run(x, n, out=None):
         out.copy_(_run(x, n))
         return out
 
+    if isinstance(n, torch.Tensor) and x.shape != n.shape and n.ndim:
+        shape = torch.broadcast_shapes(x.shape, n.shape)
+        x = x.expand(shape)
+        n = n.expand(shape)
+
     numel = x.numel()
     if out is None:
         out = torch.empty(x.shape, dtype=dtype, device=x.device)
@@ -301,12 +306,11 @@ def _run(x, n, out=None):
                 x, n, out, numel, 0, N_MODE=2, BLOCK=block, num_warps=warps
             )
         else:
-            xb = x if x.shape == out.shape else x.expand(out.shape)
             nb = n if n.shape == out.shape else n.expand(out.shape)
             # same restriction as the flat path: N_MODE=2 only compiles with
             # the small tile and four warps.
             _strided_launch(
-                xb,
+                x,
                 nb,
                 out,
                 numel,

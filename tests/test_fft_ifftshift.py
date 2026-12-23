@@ -87,3 +87,11 @@ def test_fft_ifftshift_scalar(dtype):
     assert res_out.dtype == dtype
     assert res_out is not res_inp
     utils.gems_assert_close(res_out, ref_inp, dtype)
+
+
+@pytest.mark.fft_ifftshift
+def test_fft_ifftshift_strided():
+    x = torch.randn(4, 8, device=flag_gems.device)
+    for view in (x[:, ::2], x.T):
+        ref = torch.fft.ifftshift(utils.to_reference(view))
+        utils.gems_assert_equal(flag_gems.fft_ifftshift(view), ref)
