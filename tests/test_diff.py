@@ -280,3 +280,178 @@ def test_diff_byte(shape, dtype, n):
     ref_out = torch.diff(ref_inp, n=n)
     res_out = flag_gems.diff(inp, n=n)
     gems_assert_close(res_out, ref_out, dtype)
+
+
+# ---------------------------------------------------------------------------
+# Extended coverage: value-range grid x shape x dtype, n boundaries, dim axis.
+# Note: 0-dim () input is not a value case — ATen rejects it with a
+# RuntimeError; test_diff_zero_dim_error pins the matching rejection here.
+# ---------------------------------------------------------------------------
+
+DIFF_SHAPES_ALL_DIMS = (
+    [
+        (1,),
+        (256,),
+        (1024, 1024),
+        (20, 320, 15),
+        (16, 128, 64, 60),
+        (16, 7, 57, 32, 29),
+    ]
+    + DIFF_SHAPES
+    + DIFF_3D_SHAPES
+)
+
+
+@pytest.mark.diff
+def test_diff_zero_dim_error():
+    """0-dim input must fail with ATen's message, not a ZeroDivisionError."""
+    inp = torch.tensor(3.5, device=flag_gems.device)
+    with pytest.raises(RuntimeError, match="at least one-dimensional"):
+        flag_gems.diff(inp)
+
+
+DIFF_VALUE_RANGES = [
+    ("[-1,1]", -1.0, 1.0),
+    ("[0,1]", 0.0, 1.0),
+    ("[-1,0]", -1.0, 0.0),
+    ("[0,max]", 0.0, None),
+    ("[min,0]", None, 0.0),
+]
+
+
+def _make_diff_input(shape, dtype, lo, hi, device):
+    """Build a tensor in [lo, hi] (None = dtype edge) adapted to integer dtypes."""
+    if dtype in FLOAT_DTYPES:
+        if lo is None or hi is None:
+            info = torch.finfo(dtype)
+            lo = info.min if lo is None else lo
+            hi = info.max if hi is None else hi
+        return torch.empty(shape, dtype=dtype, device=device).uniform_(lo, hi)
+    info = torch.iinfo(dtype)
+    # Map the float grid onto the integer domain, clamped to representability.
+    if dtype == torch.uint8:
+        lo = 0 if lo is None else int(lo * 100)
+        hi = int(info.max) if hi is None else max(int(hi * 100), 1)
+    else:
+        lo = int(info.min) if lo is None else int(lo * 100)
+        hi = int(info.max) if hi is None else min(abs(int(hi * 100)), int(info.max))
+    lo, hi = max(lo, int(info.min)), min(hi, int(info.max))
+    if lo >= hi:
+        lo, hi = int(info.min), int(info.max)
+    if flag_gems.vendor_name == "cambricon" and dtype in BYTE_DTYPES + [torch.int16]:
+        return (
+            torch.randint(lo, hi + 1, shape, dtype=torch.int32, device="cpu")
+            .to(dtype)
+            .to(device)
+        )
+    return torch.randint(lo, hi + 1, shape, dtype=dtype, device=device)
+
+
+@pytest.mark.diff
+@pytest.mark.parametrize("rng", DIFF_VALUE_RANGES, ids=lambda r: r[0])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("shape", DIFF_SHAPES)
+def test_diff_value_ranges(shape, dtype, rng):
+    _, lo, hi = rng
+    inp = _make_diff_input(shape, dtype, lo, hi, flag_gems.device)
+    ref_out = torch.diff(to_reference(inp), n=1)
+    res_out = flag_gems.diff(inp, n=1)
+    gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.diff
+@pytest.mark.parametrize("rng", DIFF_VALUE_RANGES, ids=lambda r: r[0])
+@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8] + INT_DTYPES)
+@pytest.mark.parametrize("shape", DIFF_SHAPES)
+def test_diff_int_value_ranges(shape, dtype, rng):
+    # Integer diff wraps on overflow exactly like the native reference; the
+    # value-range grid pins that wrap behaviour per dtype and per range.
+    inp = _make_diff_input(shape, dtype, rng[1], rng[2], flag_gems.device)
+    ref_out = torch.diff(to_reference(inp), n=1)
+    res_out = flag_gems.diff(inp, n=1)
+    gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.diff
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES + [torch.int32])
+@pytest.mark.parametrize("length", [8])
+@pytest.mark.parametrize(
+    "n", [0, 1, 2, 3, 5, 7, 8, 9]
+)  # 0 = copy semantics; 7 = reduce_len-1; 8 = empty; 9 = past-empty
+def test_diff_n_boundaries(length, dtype, n):
+    # Exercises the kernel's branch structure: n=0 passthrough, n=1 single
+    # launch, n=2 ping-pong, n>=3 scratch_b path, n>=reduce_len empty output.
+    shape = (4, length) if dtype is torch.int32 else (length,)
+    inp = _make_input(shape, dtype, flag_gems.device)
+    ref_out = torch.diff(to_reference(inp), n=n)
+    res_out = flag_gems.diff(inp, n=n)
+    assert res_out.shape == ref_out.shape
+    gems_assert_close(res_out, ref_out, dtype)
+
+
+DIFF_4D_SHAPE = (2, 8, 6, 10)
+
+
+@pytest.mark.diff
+@pytest.mark.parametrize("dim", [-4, -3, -2, -1, 0, 1, 2, 3])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES[:1] + [torch.int32])
+def test_diff_dim_all(dim, dtype):
+    # Every legal positive and negative dim index on a 4-D input.
+    inp = _make_input(DIFF_4D_SHAPE, dtype, flag_gems.device)
+    ref_out = torch.diff(to_reference(inp), dim=dim)
+    res_out = flag_gems.diff(inp, dim=dim)
+    gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.diff
+@pytest.mark.parametrize("rng", DIFF_VALUE_RANGES, ids=lambda r: r[0])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES + [torch.int32])
+@pytest.mark.parametrize("shape", [(1024,), (100, 200), (10, 20, 30)])
+def test_diff_prepend_append_value_ranges(shape, dtype, rng):
+    # prepend/append also span the value-range grid: the first/last output
+    # elements come from cat'ing those tensors, so boundary values there hit
+    # the concatenation edge the plain-input tests never touch.
+    _, lo, hi = rng
+    inp = _make_diff_input(shape, dtype, lo, hi, flag_gems.device)
+    pre_shape = shape[:-1] + (3,) if len(shape) > 1 else (3,)
+    app_shape = shape[:-1] + (2,) if len(shape) > 1 else (2,)
+    prepend = _make_diff_input(pre_shape, dtype, lo, hi, flag_gems.device)
+    append = _make_diff_input(app_shape, dtype, lo, hi, flag_gems.device)
+
+    ref_out = torch.diff(
+        to_reference(inp), prepend=to_reference(prepend), append=to_reference(append)
+    )
+    res_out = flag_gems.diff(inp, prepend=prepend, append=append)
+    gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.diff
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("shape", [(16, 7, 57, 32, 29), (1024, 1024)])
+def test_diff_high_dim_shapes(dtype, shape):
+    # 4-D/5-D inputs route through the flattened M-axis path; large 2-D
+    # exercises the grid-stride loop over the diff dimension.
+    inp = _make_input(shape, dtype, flag_gems.device)
+    ref_out = torch.diff(to_reference(inp), n=1)
+    res_out = flag_gems.diff(inp, n=1)
+    gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.diff
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_diff_sentinels(dtype):
+    # ±0.0, ±inf, nan and fp16/bf16 edges: subtraction must propagate the
+    # sentinels identically to the reference (nan stays nan, inf-inf = nan).
+    values = [
+        0.0,
+        -0.0,
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+        -65504.0,
+        65504.0,
+    ]
+    inp = torch.tensor(values, dtype=dtype, device=flag_gems.device).repeat(3)
+    ref_out = torch.diff(to_reference(inp), n=1)
+    res_out = flag_gems.diff(inp, n=1)
+    gems_assert_close(res_out, ref_out, dtype, equal_nan=True)

@@ -62,10 +62,50 @@ def _launch_take(input, index, out_flat):
         )
 
 
+class _Take(torch.autograd.Function):
+    """take backward: the input gradient is the upstream gradient scatter-added
+    into the flattened input at the (flattened) index positions, matching ATen."""
+
+    @staticmethod
+    def forward(ctx, input, index, take_impl):
+        ctx.save_for_backward(index)
+        ctx.input_shape = input.shape
+        ctx.input_numel = input.numel()
+        return take_impl(input, index)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (index,) = ctx.saved_tensors
+        grad_input = None
+        if ctx.needs_input_grad[0]:
+            flat = torch.zeros(
+                ctx.input_shape.numel(),
+                dtype=grad_output.dtype,
+                device=grad_output.device,
+            )
+            # Autograd normalization is required to match ATen's negative-index VJP.
+            index = torch.where(  # allow-torch-compute
+                index < 0, index + ctx.input_numel, index
+            )
+            flat.scatter_add_(
+                0,
+                index.reshape(-1).to(torch.int64),
+                grad_output.reshape(-1).contiguous(),
+            )
+            grad_input = flat.view(ctx.input_shape)
+        return grad_input, None, None
+
+
 def take(input, index):
     logger.debug("GEMS TAKE")
     if input.device != index.device:
         raise RuntimeError("input and index must be on the same device")
+    if torch.is_grad_enabled() and input.requires_grad:
+        return _Take.apply(input, index, _take_impl)
+    return _take_impl(input, index)
+
+
+def _take_impl(input, index):
     out_flat = torch.empty(index.numel(), device=input.device, dtype=input.dtype)
     _launch_take(input, index, out_flat)
     return out_flat.view(index.shape)

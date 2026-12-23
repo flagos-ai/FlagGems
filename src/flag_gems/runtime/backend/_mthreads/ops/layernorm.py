@@ -160,6 +160,9 @@ def _select_config(m, n, dtype):
     # kernel. Unknown shapes use the baseline; no Y-only tuning table is used.
     if tle is not None and (m, n) in _TLE_SHAPES.get(dtype, ()):
         return 4, 4, True
+    # A handful of rows cannot fill the device with four warps per row.
+    if m <= 8 and 2048 < n <= 4096 and dtype == torch.bfloat16:
+        return 1, 32, False
     return 1, 4 if n <= 8192 else 16, False
 
 

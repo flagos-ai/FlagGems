@@ -126,14 +126,15 @@ def log_normal_kernel_small(
     )
 
 
-def log_normal(x, mean=1.0, std=2.0, *, generator=None):
-    logger.debug("GEMS_ENFLAME_GCU400 LOG_NORMAL")
+def _log_normal_forward(x, mean, std, generator):
     dtype = x.dtype
     device = x.device
     assert dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 
     N = x.numel()
     res = torch.empty(x.shape, dtype=dtype, device=device)
+    if N == 0:
+        return res
 
     increment = triton.cdiv(N, UNROLL)
     philox_seed, philox_offset = philox_backend_seed_offset(
@@ -151,3 +152,79 @@ def log_normal(x, mean=1.0, std=2.0, *, generator=None):
             )
             log_normal_kernel[grid_fn](res, N, mean, std, philox_seed, philox_offset)
     return res
+
+
+_BACKWARD_BLOCK_SIZE = 8192
+_BACKWARD_NUM_WARPS = 2
+_BACKWARD_NUM_PROGRAMS = 24
+
+
+@triton.jit(do_not_specialize=["n_elements", "num_blocks"])
+def _log_normal_backward_kernel(
+    grad_ptr,
+    n_elements,
+    num_blocks,
+    BLOCK_SIZE: tl.constexpr,
+    EVEN: tl.constexpr = False,
+    WIDE: tl.constexpr = False,
+):
+    pid = tl.program_id(axis=0)
+    num_programs = tl.num_programs(axis=0)
+    zeros = tl.zeros((BLOCK_SIZE,), dtype=grad_ptr.dtype.element_ty)
+    for block_id in tl.range(pid, num_blocks, num_programs):
+        if WIDE:
+            offsets = block_id.to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        else:
+            offsets = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        if EVEN:
+            tl.store(grad_ptr + offsets, zeros)
+        else:
+            tl.store(grad_ptr + offsets, zeros, mask=offsets < n_elements)
+
+
+def log_normal_backward_(grad_output, x=None, *, _ctx=None):
+    logger.debug("GEMS_ENFLAME_GCU400 LOG_NORMAL_BACKWARD_")
+    if not isinstance(grad_output, torch.Tensor):
+        raise TypeError("log_normal_backward_ expects a Tensor grad_output")
+    grad_input = torch.empty(
+        grad_output.shape, dtype=grad_output.dtype, device=grad_output.device
+    )
+    n_elements = grad_input.numel()
+    if n_elements == 0:
+        return grad_input
+
+    block_size = _BACKWARD_BLOCK_SIZE
+    num_blocks = triton.cdiv(n_elements, block_size)
+    grid = (min(num_blocks, _BACKWARD_NUM_PROGRAMS),)
+    with torch_device_fn.device(grad_output.device):
+        _log_normal_backward_kernel[grid](
+            grad_input,
+            n_elements,
+            num_blocks,
+            BLOCK_SIZE=block_size,
+            EVEN=n_elements % block_size == 0,
+            WIDE=n_elements > 2**31 - block_size,
+            num_warps=_BACKWARD_NUM_WARPS,
+        )
+    return grad_input
+
+
+class _LogNormalFunction(torch.autograd.Function):
+    """Autograd bridge for ``log_normal`` matching native zero input gradient."""
+
+    @staticmethod
+    def forward(ctx, x, mean, std, generator):
+        return _log_normal_forward(x, mean, std, generator)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None
+        return log_normal_backward_(grad_output), None, None, None
+
+
+def log_normal(x, mean=1.0, std=2.0, *, generator=None):
+    logger.debug("GEMS_ENFLAME_GCU400 LOG_NORMAL")
+    if isinstance(x, torch.Tensor) and x.requires_grad and torch.is_grad_enabled():
+        return _LogNormalFunction.apply(x, mean, std, generator)
+    return _log_normal_forward(x, mean, std, generator)
