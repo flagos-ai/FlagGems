@@ -146,7 +146,9 @@ def _mr_current_stream_handle(device):
         return None
 
 
-def _mr_graph_cached(key, device, make_workspace, copy_in, run, copy_out):
+def _mr_graph_cached(
+    key, device, make_workspace, copy_in, run, copy_out, side_stream_warmup=True
+):
     # key: hashable per-(path, shape, dtype, device) tuple; the current
     # stream is appended here (a capture is only valid on its own stream).
     # make_workspace() allocates the persistent buffers, copy_in(ws) stages
@@ -154,6 +156,9 @@ def _mr_graph_cached(key, device, make_workspace, copy_in, run, copy_out):
     # publishes the result.
     # Graph capture is only a performance optimization. Any capture failure
     # falls back to direct launches, and FLAGGEMS_MR_NO_GRAPH=1 disables it.
+    # side_stream_warmup=False skips the extra side-stream warmup: some
+    # runtimes stall in the cross-stream wait before capture; the first real
+    # run above already compiled every kernel and produced the result.
     if device.type != "cuda" or os.environ.get("FLAGGEMS_MR_NO_GRAPH") == "1":
         ws = make_workspace()
         copy_in(ws)
@@ -179,11 +184,12 @@ def _mr_graph_cached(key, device, make_workspace, copy_in, run, copy_out):
         copy_in(ws)
         run(ws)
         try:
-            stream = torch.cuda.Stream(device)
-            stream.wait_stream(torch.cuda.current_stream(device))
-            with torch.cuda.stream(stream):
-                run(ws)  # warmup on a side stream
-            torch.cuda.current_stream(device).wait_stream(stream)
+            if side_stream_warmup:
+                stream = torch.cuda.Stream(device)
+                stream.wait_stream(torch.cuda.current_stream(device))
+                with torch.cuda.stream(stream):
+                    run(ws)  # warmup on a side stream
+                torch.cuda.current_stream(device).wait_stream(stream)
             torch.cuda.synchronize(device)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
@@ -2390,6 +2396,7 @@ def _launch_herm_tridiag_rank(
             else _herm_tridiag_run(ws, k, batch_count, ds32, split_csca, split_acc)
         ),
         copy_out,
+        side_stream_warmup=options.graph_side_stream_warmup,
     )
 
 
@@ -3076,6 +3083,7 @@ def _launch_bidiag_rank(
         copy_in,
         lambda ws: _bidiag_run(ws, m, n, k, rows, batch_count, ds32, split_acc),
         copy_out,
+        side_stream_warmup=options.graph_side_stream_warmup,
     )
 
 
@@ -3136,12 +3144,14 @@ class _MatrixRankLaunchOptions:
         split_csca=False,
         split_acc=False,
         force_decompositions=False,
+        graph_side_stream_warmup=True,
         rank2_launcher=None,
     ):
         self.disable_blocked_tridiag = disable_blocked_tridiag
         self.split_csca = split_csca
         self.split_acc = split_acc
         self.force_decompositions = force_decompositions
+        self.graph_side_stream_warmup = graph_side_stream_warmup
         self.rank2_launcher = rank2_launcher or _launch_rank2_default
 
 

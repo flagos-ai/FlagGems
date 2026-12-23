@@ -179,6 +179,12 @@ _LAUNCH_OPTIONS = _MatrixRankLaunchOptions(
     split_csca=True,
     split_acc=True,
     force_decompositions=True,
+    # The XRE 5.37.1 runtime intermittently stalls in the explicit
+    # cross-stream wait used for graph-capture warmup (20-minute launch
+    # timeout in backend-tests).  The first direct run already compiles and
+    # produces the result; synchronize and capture without the extra side
+    # stream.
+    graph_side_stream_warmup=False,
     rank2_launcher=_launch_rank2_kunlunxin,
 )
 
