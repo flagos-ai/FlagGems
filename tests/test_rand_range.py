@@ -134,7 +134,7 @@ def test_rand_explicit_philox_state(monkeypatch, dtype, seed, offset):
     outputs = [_draw("rand", (1025,), dtype) for _ in range(3)]
     for out in outputs:
         _assert_range(out, (1025,), dtype)
-    assert torch.equal(outputs[0].cpu(), outputs[1].cpu())
+    utils.gems_assert_equal(outputs[0], outputs[1].cpu())
     assert not torch.equal(outputs[0].cpu(), outputs[2].cpu())
 
 
