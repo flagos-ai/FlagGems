@@ -799,3 +799,28 @@ def test_accuracy_linalg_svd_backward_forward_unchanged():
         got_host = got.detach().float().cpu()
         plain_host = plain.detach().float().cpu()
         torch.testing.assert_close(got_host, plain_host, atol=1e-4, rtol=1.3e-6)
+
+
+@pytest.mark.linalg_svd_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin single-program backward padded-tile limit",
+)
+@pytest.mark.parametrize("shape", [(200, 150), (256, 256), (512, 512)])
+def test_accuracy_linalg_svd_backward_kunlunxin_tile_limit(shape):
+    """Shapes above the documented padded-tile limit fail early on Kunlunxin.
+
+    Requested in review
+    https://github.com/flagos-ai/FlagGems/pull/11656#discussion_r5032013373.
+    """
+    m, n = shape
+    k = min(m, n)
+    u = torch.empty((m, k), dtype=torch.float32, device=flag_gems.device)
+    s = torch.empty((k,), dtype=torch.float32, device=flag_gems.device)
+    vh = torch.empty((k, n), dtype=torch.float32, device=flag_gems.device)
+    grad_u = torch.empty_like(u)
+    grad_s = torch.empty_like(s)
+    grad_vh = torch.empty_like(vh)
+
+    with pytest.raises(NotImplementedError, match="padded tile"):
+        flag_gems.linalg_svd_backward(grad_u, grad_s, grad_vh, u, s, vh)
