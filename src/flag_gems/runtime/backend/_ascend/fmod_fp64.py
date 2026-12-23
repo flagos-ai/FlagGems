@@ -25,10 +25,11 @@ from flag_gems.utils.scalar_promotion import scalar_payload
 def _shift_to_hidden_bit(mantissa):
     shift = tl.full(mantissa.shape, 0, tl.int32)
     for bit in tl.static_range(5, -1, -1):
-        step: tl.constexpr = 1 << bit
-        take = (mantissa >> (53 - step)) == 0
-        mantissa = tl.where(take, mantissa << step, mantissa)
-        shift += tl.where(take, step, 0)
+        # static_range already makes bit constexpr. Do not rebind a
+        # constexpr local across iterations in the Ascend frontend.
+        take = (mantissa >> (53 - (1 << bit))) == 0
+        mantissa = tl.where(take, mantissa << (1 << bit), mantissa)
+        shift += tl.where(take, 1 << bit, 0)
     return mantissa, shift
 
 
