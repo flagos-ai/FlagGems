@@ -19,6 +19,11 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend compiler cannot lower sparse_broadcast_to on this test path",
+)
+
 
 def _make_sparse_coo(shape, dtype, density=0.3):
     """Build a coalesced sparse COO tensor on the device."""
