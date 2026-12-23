@@ -23,8 +23,10 @@ def _embedding_kernel(
     total_cols: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    col_blk = tl.program_id(0)
-    tok = tl.program_id(1)
+    pid = tl.program_id(0)
+    col_blocks: tl.constexpr = tl.cdiv(total_cols, BLOCK)
+    tok = pid // col_blocks
+    col_blk = pid % col_blocks
     row = tl.load(index + tok)
     cols = col_blk * BLOCK + tl.arange(0, BLOCK)
     valid = cols < total_cols
@@ -43,8 +45,10 @@ def _embedding_shard_kernel(
     total_cols: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    col_blk = tl.program_id(0)
-    tok = tl.program_id(1)
+    pid = tl.program_id(0)
+    col_blocks: tl.constexpr = tl.cdiv(total_cols, BLOCK)
+    tok = pid // col_blocks
+    col_blk = pid % col_blocks
     row = tl.load(index + tok)
     if (row >= row_start) & (row < row_end):
         local_row = row - row_start
@@ -129,7 +133,7 @@ def embedding(weight, indices, padding_idx=-1, scale_grad_by_freq=False, sparse=
             split_dim=None,
             die_affinity=0,
         )
-        grid = (triton.cdiv(total_cols, block), num_indices)
+        grid = (num_indices * triton.cdiv(total_cols, block),)
         split_rows = int(w0.shape[0])
         total_rows = int(weight.shape[0])
         out_buf = _word_buffer(out_local, words)
@@ -168,7 +172,7 @@ def embedding(weight, indices, padding_idx=-1, scale_grad_by_freq=False, sparse=
         total_cols = weight.shape[1] * words
         block = min(1024, max(64, triton.next_power_of_2(total_cols)))
         num_indices = indices.numel()
-        _embedding_kernel[(triton.cdiv(total_cols, block), num_indices)](
+        _embedding_kernel[(num_indices * triton.cdiv(total_cols, block),)](
             _word_buffer(weight, words),
             indices.reshape(-1),
             _word_buffer(output, words),

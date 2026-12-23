@@ -4,12 +4,22 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.mm import get_higher_dtype
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import triton_lang_extension as ext
 
 from ..utils.double_die import is_double_die_enabled
 from ..utils.entry import libentry
-from ..utils.inference_views import materialize_detached_inference_view
+from ..utils.inference_views import (
+    _has_mismatched_double_die_storage,
+    _is_non_overlapping_and_dense_layout,
+    materialize_detached_inference_view,
+)
+from ..utils.out_tensor import (
+    commit_out_tensor,
+    has_internal_overlap,
+    prepare_out_tensor,
+)
 from ..utils.readonly_data import preserve_readonly_contiguous
 
 logger = logging.getLogger(__name__)
@@ -168,27 +178,66 @@ def _launch_bmm(A, B, out):
     return out
 
 
+def _alloc_bmm_out(shape, dtype, device):
+    batch, M, N = shape
+    if (
+        is_double_die_enabled()
+        and device.type == "lpu"
+        and batch > 0
+        and M > 0
+        and N > 0
+    ):
+        return torch.ops.lpu.empty_with_format(
+            (batch, M, N),
+            dtype=dtype,
+            device=device,
+            split_dim=0 if batch > 1 else None,
+            die_affinity=0,
+        )
+    return torch.empty((batch, M, N), dtype=dtype, device=device)
+
+
+def _can_direct_write_bmm_out(tensor: torch.Tensor) -> bool:
+    if has_internal_overlap(tensor) or tensor.storage_offset() != 0:
+        return False
+    if tensor.device.type == "lpu" and _has_mismatched_double_die_storage(tensor):
+        return False
+    if tensor.is_contiguous():
+        return True
+    return tensor.stride(2) == 1 and _is_non_overlapping_and_dense_layout(
+        tensor.shape, tensor.stride()
+    )
+
+
 def bmm(A, B):
     logger.debug("GEMS_EVAS BMM")
+    assert A.ndim == 3 and B.ndim == 3, "bmm expects 3D tensors"
     assert A.shape[0] == B.shape[0], "Batch dim mismatch"
     assert A.shape[2] == B.shape[1], "K dim mismatch"
     batch, M, _ = A.shape
     _, _, N = B.shape
-    if is_double_die_enabled():
-        out = torch.ops.lpu.empty_with_format(
-            (batch, M, N),
-            dtype=A.dtype,
-            device=A.device,
-            split_dim=0 if batch > 1 else None,
-            die_affinity=0,
-        )
-    else:
-        out = torch.empty((batch, M, N), dtype=A.dtype, device=A.device)
+    out_dtype = get_higher_dtype(A.dtype, B.dtype)
+    out = _alloc_bmm_out((batch, M, N), out_dtype, A.device)
     return _launch_bmm(A, B, out)
 
 
 def bmm_out(A, B, out):
     logger.debug("GEMS_EVAS BMM_OUT")
-    assert A.shape[0] == B.shape[0] == out.shape[0], "Batch dim mismatch"
+    assert A.ndim == 3 and B.ndim == 3, "bmm expects 3D tensors"
+    assert A.shape[0] == B.shape[0], "Batch dim mismatch"
     assert A.shape[2] == B.shape[1], "K dim mismatch"
-    return _launch_bmm(A, B, out)
+    batch, M, _ = A.shape
+    _, _, N = B.shape
+    out_dtype = get_higher_dtype(A.dtype, B.dtype)
+    public_out, target, expected_shape = prepare_out_tensor(
+        out,
+        (batch, M, N),
+        out_dtype,
+        A.device,
+        inputs=(A, B),
+        alloc_fn=_alloc_bmm_out,
+        allow_direct_write=_can_direct_write_bmm_out,
+        reject_overlap=True,
+    )
+    _launch_bmm(A, B, target)
+    return commit_out_tensor(public_out, target, expected_shape)

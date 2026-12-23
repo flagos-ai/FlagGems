@@ -62,11 +62,23 @@ def _fill_int64_inplace(tensor: torch.Tensor, value) -> torch.Tensor:
         else torch.empty(tensor.shape, dtype=tensor.dtype, device=tensor.device)
     )
     n = 2 * target.numel()
-    words = StridedBuffer(target, shape=(n,), strides=(1,), dtype=torch.int32)
+    # Rebase the pointer on the host so each launch uses signed i32 word offsets.
+    chunk_words = 1 << 30
     with torch_device_fn.device(tensor.device):
-        _fill_int64_runtime_words[(triton.cdiv(n, 1024),)](
-            words, n, low, high, BLOCK=1024, num_warps=1, num_stages=1
-        )
+        for base in range(0, n, chunk_words):
+            count = min(chunk_words, n - base)
+            words = StridedBuffer(
+                target, shape=(count,), strides=(1,), dtype=torch.int32, offset=base
+            )
+            _fill_int64_runtime_words[(triton.cdiv(count, 1024),)](
+                words,
+                count,
+                low,
+                high,
+                BLOCK=1024,
+                num_warps=1,
+                num_stages=1,
+            )
     if target is not tensor:
         tensor.copy_(target)
     return tensor

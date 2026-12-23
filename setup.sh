@@ -175,9 +175,15 @@ _ARCH="x86_64-unknown-linux-gnu"
 
 # Discover the exact patch version available on the mirror for the
 # requested minor version and build date.
-_CPY_FILENAME=$(curl -sSf --connect-timeout 10 --max-time 30 "${_NJU_BASE}/${UV_PYTHON_BUILD_DATE}/" 2>/dev/null \
-  | grep -o "cpython-${PYTHON_VERSION//./\\.}[^\"]*${_ARCH}-install_only_stripped\.tar\.gz" \
-  | grep -v '%2B' | head -1)
+if _CPY_FILENAME=$(curl -sSf --connect-timeout 10 --max-time 30 "${_NJU_BASE}/${UV_PYTHON_BUILD_DATE}/" 2>/dev/null \
+  | grep -o "cpython-${PYTHON_VERSION//./\\.}[^\"]*${_ARCH}-install_only_stripped\\.tar\\.gz" \
+  | grep -v '%2B' | head -1); then
+  :
+else
+  # A mirror outage must not abort setup before uv can use its default
+  # Python download source.
+  _CPY_FILENAME=""
+fi
 
 if [ -n "${_CPY_FILENAME}" ]; then
   _CPY_URL="${_NJU_BASE}/${UV_PYTHON_BUILD_DATE}/${_CPY_FILENAME}"
@@ -193,9 +199,9 @@ if [ -n "${_CPY_FILENAME}" ]; then
   fi
   ok
 else
-  # Fallback: let uv resolve normally (works when the mirror is in sync)
-  UV_PYTHON_INSTALL_MIRROR="${_NJU_BASE}" \
-      uv python install "${PYTHON_VERSION}" --python-preference only-managed -q || fail
+  # Fallback: let uv resolve from its default source when the mirror is
+  # unavailable or does not contain the requested build date.
+  uv python install "${PYTHON_VERSION}" --python-preference only-managed -q || fail
   ok
 fi
 

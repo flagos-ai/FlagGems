@@ -11,8 +11,14 @@ from flag_gems.utils.tensor_wrapper import StridedBuffer
 
 from ..utils.double_die import is_double_die_enabled
 from ..utils.entry import libentry
+from ..utils.out_tensor import (
+    commit_out_tensor,
+    is_direct_writable_dense,
+    prepare_out_tensor,
+)
 from .fill import _fill_int64_inplace
 from .fill import fill_scalar_ as _fill_scalar_inplace
+from .to_copy import to_copy
 from .wide_arithmetic import to_fp32 as _i64_to_fp32
 
 logger = logging.getLogger(__name__)
@@ -318,12 +324,18 @@ def _resolve_out_dtype(inp: torch.Tensor, dtype, out) -> torch.dtype:
     return inp.dtype
 
 
-def _can_handle_evas(inp: torch.Tensor, out_dtype: torch.dtype) -> bool:
-    return (
-        inp.device.type == "lpu"
-        and inp.dtype in (_FLOAT_DTYPES + _INT_DTYPES)
-        and out_dtype in (_FLOAT_DTYPES + _INT_DTYPES)
-    )
+def _prepare_sum_input(inp: torch.Tensor, out_dtype: torch.dtype):
+    supported = _FLOAT_DTYPES + _INT_DTYPES
+    if (
+        inp.device.type != "lpu"
+        or inp.dtype not in supported
+        or out_dtype not in supported
+    ):
+        return None
+    # ATen casts floats to the requested integer dtype before reduction.
+    if inp.dtype in _FLOAT_DTYPES and out_dtype in _INT_DTYPES:
+        return to_copy(inp, dtype=out_dtype)
+    return inp
 
 
 def _zero_tensor(tensor: torch.Tensor) -> torch.Tensor:
@@ -395,34 +407,40 @@ def _normalize_dims(ndim: int, dim) -> list[int]:
     return sorted(normalized)
 
 
-def _prepare_output(
-    out_shape: list[int], out_dtype: torch.dtype, device: torch.device, out
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return ``(public_out, write_target)`` where ``write_target`` is dense."""
-    if out is None:
-        if len(out_shape) == 0:
-            buf = _alloc_scalar(out_dtype, device)
-        else:
-            buf = torch.empty(out_shape, dtype=out_dtype, device=device)
-        return buf, buf
+def _alloc_sum_out(
+    shape: tuple[int, ...], dtype: torch.dtype, device: torch.device
+) -> torch.Tensor:
+    if len(shape) == 0:
+        return _alloc_scalar(dtype, device)
+    return torch.empty(shape, dtype=dtype, device=device)
 
-    if out.dtype != out_dtype:
-        raise RuntimeError(
-            f"expected out tensor to have dtype {out_dtype}, got {out.dtype}"
-        )
-    resized = list(out.shape) != out_shape
-    if resized:
-        out.resize_(out_shape)
-    if (
-        not resized
-        and out.is_contiguous()
-        and out.storage_offset() == 0
-        and out.untyped_storage().nbytes() == out.numel() * out.element_size()
-    ):
-        return out, out
-    if len(out_shape) == 0:
-        return out, _alloc_scalar(out_dtype, device)
-    return out, torch.empty(out_shape, dtype=out_dtype, device=device)
+
+def _can_direct_write_sum_out(tensor: torch.Tensor) -> bool:
+    return (
+        is_direct_writable_dense(tensor)
+        and tensor.untyped_storage().nbytes() == tensor.numel() * tensor.element_size()
+    )
+
+
+def _prepare_output(
+    out_shape: list[int],
+    out_dtype: torch.dtype,
+    device: torch.device,
+    out,
+    *,
+    inputs=(),
+) -> tuple[torch.Tensor, torch.Tensor, tuple[int, ...]]:
+    """Return ``(public_out, write_target, expected_shape)`` via unified EVAS out contract."""
+    return prepare_out_tensor(
+        out,
+        out_shape,
+        out_dtype,
+        device,
+        inputs=inputs,
+        alloc_fn=_alloc_sum_out,
+        allow_direct_write=_can_direct_write_sum_out,
+        reject_overlap=False,
+    )
 
 
 def _run_sum_all(
@@ -431,13 +449,13 @@ def _run_sum_all(
     out_dtype: torch.dtype,
     out=None,
 ) -> torch.Tensor:
-    public_out, target = _prepare_output(out_shape, out_dtype, inp.device, out)
+    public_out, target, expected_shape = _prepare_output(
+        out_shape, out_dtype, inp.device, out, inputs=(inp,)
+    )
     numel = inp.numel()
     if numel == 0:
         _zero_tensor(target)
-        if target is not public_out:
-            public_out.copy_(target)
-        return public_out
+        return commit_out_tensor(public_out, target, expected_shape)
 
     inp_c = inp.contiguous()
     if out_dtype in _FLOAT_DTYPES:
@@ -507,9 +525,7 @@ def _run_sum_all(
                 num_stages=1,
             )
 
-    if target is not public_out:
-        public_out.copy_(target)
-    return public_out
+    return commit_out_tensor(public_out, target, expected_shape)
 
 
 def _run_sum_mnk(
@@ -520,15 +536,18 @@ def _run_sum_mnk(
     out_shape: list[int],
     out_dtype: torch.dtype,
     out=None,
+    *,
+    orig_inp: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    public_out, target = _prepare_output(out_shape, out_dtype, inp_c.device, out)
+    alias_inputs = (inp_c,) if orig_inp is None else (inp_c, orig_inp)
+    public_out, target, expected_shape = _prepare_output(
+        out_shape, out_dtype, inp_c.device, out, inputs=alias_inputs
+    )
     if M == 0 or K == 0:
-        return public_out
+        return commit_out_tensor(public_out, target, expected_shape)
     if N == 0:
         _zero_tensor(target)
-        if target is not public_out:
-            public_out.copy_(target)
-        return public_out
+        return commit_out_tensor(public_out, target, expected_shape)
 
     if out_dtype in _FLOAT_DTYPES:
         if inp_c.dtype == torch.int64:
@@ -604,14 +623,13 @@ def _run_sum_mnk(
                     num_stages=1,
                 )
 
-    if target is not public_out:
-        public_out.copy_(target)
-    return public_out
+    return commit_out_tensor(public_out, target, expected_shape)
 
 
 def _sum_dim_impl(inp, dim=None, keepdim=False, *, dtype=None, out=None):
     out_dtype = _resolve_out_dtype(inp, dtype, out)
-    if not _can_handle_evas(inp, out_dtype):
+    prepared = _prepare_sum_input(inp, out_dtype)
+    if prepared is None:
         from flag_gems.ops.sum import sum_dim as common_sum_dim
         from flag_gems.ops.sum import sum_dim_out as common_sum_dim_out
 
@@ -621,6 +639,7 @@ def _sum_dim_impl(inp, dim=None, keepdim=False, *, dtype=None, out=None):
             )
         return common_sum_dim(inp, dim=dim, keepdim=keepdim, dtype=dtype)
 
+    inp = prepared
     dims = _normalize_dims(inp.ndim, dim)
     if inp.ndim == 0:
         return _run_sum_all(inp, [], out_dtype, out=out)
@@ -635,11 +654,11 @@ def _sum_dim_impl(inp, dim=None, keepdim=False, *, dtype=None, out=None):
         return _run_sum_all(inp, out_shape, out_dtype, out=out)
 
     if inp.numel() == 0:
-        public_out, target = _prepare_output(out_shape, out_dtype, inp.device, out)
+        public_out, target, expected_shape = _prepare_output(
+            out_shape, out_dtype, inp.device, out, inputs=(inp,)
+        )
         _zero_tensor(target)
-        if target is not public_out:
-            public_out.copy_(target)
-        return public_out
+        return commit_out_tensor(public_out, target, expected_shape)
 
     # Contiguous reduced dims (including every single-dim reduction) map
     # directly onto a single (M, N, K) reduction with zero permute/transpose.
@@ -648,33 +667,35 @@ def _sum_dim_impl(inp, dim=None, keepdim=False, *, dtype=None, out=None):
         M = math.prod(shape[: dims[0]])
         N = math.prod(shape[dims[0] : dims[-1] + 1])
         K = math.prod(shape[dims[-1] + 1 :])
-        return _run_sum_mnk(inp_c, M, N, K, out_shape, out_dtype, out=out)
+        return _run_sum_mnk(inp_c, M, N, K, out_shape, out_dtype, out=out, orig_inp=inp)
 
     # Non-contiguous multi-dim reduction: move reduced dims to the inner axis.
     inp_c = dim_compress(inp, dims).contiguous()
     N = math.prod(shape[d] for d in dims)
     M = inp_c.numel() // N
-    return _run_sum_mnk(inp_c, M, N, 1, out_shape, out_dtype, out=out)
+    return _run_sum_mnk(inp_c, M, N, 1, out_shape, out_dtype, out=out, orig_inp=inp)
 
 
 def sum(inp, *, dtype=None):
     logger.debug("GEMS_EVAS SUM")
     out_dtype = _resolve_out_dtype(inp, dtype, None)
-    if not _can_handle_evas(inp, out_dtype):
+    prepared = _prepare_sum_input(inp, out_dtype)
+    if prepared is None:
         from flag_gems.ops.sum import sum as common_sum
 
         return common_sum(inp, dtype=dtype)
-    return _run_sum_all(inp, [], out_dtype, out=None)
+    return _run_sum_all(prepared, [], out_dtype, out=None)
 
 
 def sum_out(inp, *, dtype=None, out):
     logger.debug("GEMS_EVAS SUM_OUT")
     out_dtype = _resolve_out_dtype(inp, dtype, out)
-    if not _can_handle_evas(inp, out_dtype):
+    prepared = _prepare_sum_input(inp, out_dtype)
+    if prepared is None:
         from flag_gems.ops.sum import sum_out as common_sum_out
 
         return common_sum_out(inp, dtype=dtype, out=out)
-    return _run_sum_all(inp, [], out_dtype, out=out)
+    return _run_sum_all(prepared, [], out_dtype, out=out)
 
 
 def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
