@@ -19,18 +19,9 @@ import torch
 import triton
 import triton.language as tl
 
+from ..utils import get_vector_core_count
+
 logger = logging.getLogger(__name__)
-
-try:
-    from torch_npu import driver as _npu_driver
-
-    _NUM_VECTOR_CORES = int(
-        _npu_driver.active.utils.get_device_properties(torch.npu.current_device())[
-            "num_vectorcore"
-        ]
-    )
-except Exception:
-    _NUM_VECTOR_CORES = 40
 
 
 @triton.jit
@@ -68,7 +59,7 @@ def silu_backward(grad_output, self):
         return out
     BLOCK_SIZE = 4096
     num_tiles = triton.cdiv(n_elements, BLOCK_SIZE)
-    num_ctas = min(_NUM_VECTOR_CORES, num_tiles)
+    num_ctas = min(get_vector_core_count(self.device, default=40), num_tiles)
     num_warps = 2 if n_elements <= 8192 else 8
     silu_backward_kernel[(num_ctas,)](
         self,

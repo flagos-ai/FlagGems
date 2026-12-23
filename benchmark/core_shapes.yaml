@@ -1166,6 +1166,17 @@ EmbeddingBenchmark:
     - [256, 256]
     - [1024, 1024]
 
+polygamma_backward_:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: Frozen backward30 pointwise input shape
+
 
 # Shapes chosen to span the runtime regimes ``embedding_spmdm`` encounters
 # in practice: tiny embed tables, wide embedding dims, large batch sizes
@@ -1291,6 +1302,14 @@ _weight_norm:
     - [64, 64]
     - [512, 512]
     - [1024, 1024]
+
+sin_backward:
+  shapes:
+  - - 257
+  - - 4096
+  - - 1048576
+  - - 16777216
+  shape_desc: Fixed accepted backward input shape
 
 # MetaX C550: reduced shapes to avoid 32-bit pointer limitation in MacaLauncher
 group_norm:
@@ -1481,6 +1500,18 @@ frobenius_norm:
     - [65536, 64]
   shape_desc: "M, N"
 
+unsafe_index_backward:
+  shapes:
+  - - 4
+    - 16
+  - - 16
+    - 32
+  - - 64
+    - 64
+  - - 128
+    - 128
+  shape_desc: Fixed accepted backward input shape
+
 # O(N*C^2): keep the class axis representative without inheriting the generic
 # 4096x4096 and 1024x65536 cases, which are not practical for this operator.
 multilabel_margin_loss_backward:
@@ -1620,6 +1651,18 @@ ConvDepthwise2DBenchmark:
     - [4, 256, 28, 28, 3, 3, 1, 1, 2]
     - [2, 512, 14, 14, 3, 3, 1, 1, 1]
   shape_desc: "N, C, H, W, K_h, K_w, stride, padding, dilation"
+
+unsafe_view_backward:
+  shapes:
+  - - 4
+    - 16
+  - - 16
+    - 32
+  - - 64
+    - 64
+  - - 128
+    - 128
+  shape_desc: Fixed accepted backward input shape
 
 AttentionBenchmark:
   shapes:
@@ -2273,6 +2316,26 @@ router_gemm:
   - [1, 64, 4096]
   - [32, 256, 7168]
   - [64, 384, 7168]
+
+# matmul runs the same (B, M, N, K) contract as mm/bmm; B=1 is the 2-D product
+# and B>1 exercises batch broadcasting plus the flattened-batch launch.
+MatmulBenchmark:
+  shapes:
+  - [1, 128, 256, 512]
+  - [1, 512, 512, 512]
+  - [1, 1024, 1024, 1024]
+  - [1, 2048, 2048, 2048]
+  - [1, 4096, 4096, 4096]
+  - [1, 1024, 4096, 1024]
+  - [1, 4096, 1024, 1024]
+  - [1, 64, 64, 4096]
+  - [1, 64, 7168, 2048]
+  - [4, 512, 512, 512]
+  - [8, 1024, 1024, 1024]
+  - [16, 512, 256, 2048]
+  - [16, 1024, 1024, 1024]
+  - [2, 65, 257, 2049]
+  shape_desc: "B, M, N, K"
 bmm:
   shapes: &id005
   - [2, 1, 64, 4096]
@@ -2411,6 +2474,25 @@ ormqr_backward:
     - 64
     - 64
   shape_desc: Frozen backward30 ormqr input shape
+pixel_shuffle_backward:
+  shapes:
+  - - 2
+    - 8
+    - 4
+    - 4
+  - - 4
+    - 32
+    - 16
+    - 16
+  - - 8
+    - 64
+    - 64
+    - 64
+  - - 8
+    - 128
+    - 64
+    - 64
+  shape_desc: Frozen backward30 pixel input shape
 
 norm_backward:
   shapes:

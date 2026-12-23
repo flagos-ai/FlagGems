@@ -80,3 +80,14 @@ def test_fft_c2r_backward():
     )
     bench.set_gems(flag_gems.fft_c2r_backward)
     bench.run()
+
+
+@pytest.mark.fft_c2r
+def test__fft_c2r():
+    bench = FftC2rBackwardBenchmark(
+        op_name="_fft_c2r",
+        torch_op=_reference,
+        dtypes=[torch.float32],
+    )
+    bench.set_gems(flag_gems.fft_c2r_backward)
+    bench.run()

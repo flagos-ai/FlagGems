@@ -180,13 +180,18 @@ gh workflow run review-stats.yaml \
   -f report_date_start=01/09/2026 -f report_date_end=30/09/2026
 ```
 
-## Comment-triggered PR commands
+## Other scheduled and PR-triggered workflows
 
-`command.yaml` (`/test <operator>:<runner>`) and `fix-sort.yaml` (`/fix-sort`)
-are started by commenting on a pull request rather than by `workflow_dispatch`
-or a schedule, so they are documented in
-[Pull request checks](pull-request.md) together with the checks
-they complement.
+- `pr-patrol.yaml` runs on a daily `schedule` (`13 12 * * *`, **20:13 Beijing
+  time / 12:13 UTC**) and `workflow_dispatch` to classify open PRs, synchronize
+  labels and status cards, approve eligible pending CI runs, and refresh the
+  triage dashboard. Because it handles PR triage rather than test execution, it
+  is documented separately in [PR patrol](pr-patrol.md).
+- `command.yaml` (`/test <operator>:<runner>`) and `fix-sort.yaml` (`/fix-sort`)
+  are started by commenting on a pull request rather than by
+  `workflow_dispatch` or a schedule, so they are documented in
+  [Pull request checks](pull-request.md) together with the checks they
+  complement.
 
 ## Feishu and monitoring integrations
 
