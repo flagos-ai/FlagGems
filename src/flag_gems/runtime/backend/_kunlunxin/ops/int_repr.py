@@ -160,7 +160,8 @@ def int_repr(self, out=None):
         and (
             out is None
             or (
-                out.is_contiguous()
+                isinstance(out, torch.Tensor)
+                and out.is_contiguous()
                 and (out.storage_offset() * out.element_size()) % 2 == 0
             )
         )

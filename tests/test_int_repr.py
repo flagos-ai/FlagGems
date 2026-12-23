@@ -283,14 +283,15 @@ def _apply_layout(inp, layout):
 # the original, unmodified rows.
 _ENFLAME_UNBUILDABLE_LAYOUTS = frozenset({"transposed", "expanded"})
 
-# kunlunxin: the device cannot materialize these quantized views at all (the
-# transposed/strided/expanded clone raises ``CUDA error: invalid device
-# function`` and channels_last raises ``as_strided_view_update`` NOT
-# IMPLEMENTED), so the reference oracle can never be built for them.
-# strided_last is NOT skipped: the kunlunxin stride-2 words kernel needs its
-# accuracy coverage, and its oracle is built from the contiguous base's native
-# codes (see _apply_layout_ref_codes) instead of cloning the view.
-_KUNLUNXIN_UNBUILDABLE_LAYOUTS = frozenset({"transposed", "expanded", "channels_last"})
+# kunlunxin: the device cannot clone a non-dense quantized view (the clone
+# raises ``CUDA error: invalid device function``) and cannot build a
+# channels_last quantized view at all (``as_strided_view_update`` raises NOT
+# IMPLEMENTED).  The transposed / offset_slice / strided_last / expanded rows
+# are NOT skipped: their reference oracle is built from the contiguous base's
+# native codes with the same view applied (see test_int_repr_reads_layout), so
+# the device int_repr kernel is still exercised.  channels_last stays skipped
+# because its input view can never be constructed on the device.
+_KUNLUNXIN_UNBUILDABLE_LAYOUTS = frozenset({"channels_last"})
 
 
 def _skip_unbuildable_layout(layout):
@@ -431,9 +432,16 @@ def test_int_repr(shape, value_range, qdtype):
 @pytest.mark.parametrize("qdtype,layout", INDEPENDENT_ROWS)
 def test_int_repr_result_is_independent_of_input_storage(qdtype, layout):
     _skip_unbuildable_layout(layout)
-    inp = _apply_layout(_quantized_input((2, 19, 7), qdtype, ["-1", "1"]), layout)
-    ref_inp = to_reference(inp)
-    expected = torch.ops.aten.int_repr(ref_inp)
+    base = _quantized_input((2, 19, 7), qdtype, ["-1", "1"])
+    inp = _apply_layout(base, layout)
+    if flag_gems.vendor_name == "kunlunxin" and layout == "transposed":
+        # The device cannot clone a transposed quantized view (the clone raises
+        # ``CUDA error: invalid device function``), so snapshot the expected
+        # codes from the contiguous base with the same view applied.
+        expected = _apply_layout(torch.ops.aten.int_repr(to_reference(base)), layout)
+    else:
+        ref_inp = to_reference(inp)
+        expected = torch.ops.aten.int_repr(ref_inp)
 
     res_out = flag_gems.int_repr(inp)
     utils.gems_assert_equal(res_out, expected, equal_nan=True)
@@ -566,8 +574,10 @@ def test_int_repr_reads_layout(layout, shape, qdtype):
     base = _quantized_input(shape, qdtype, ["-1", "1"])
     inp = _apply_layout(base, layout)
     if flag_gems.vendor_name == "kunlunxin" and layout in (
-        "strided_last",
+        "transposed",
         "offset_slice",
+        "strided_last",
+        "expanded",
     ):
         # The device cannot clone a non-dense quantized view (the clone raises
         # ``CUDA error: invalid device function``), so build the oracle from
