@@ -140,10 +140,11 @@ def _rne(x, IS_BF16: tl.constexpr):
     Veltkamp split: ``c = x * (2**s + 1); hi = c - (c - x)`` yields x rounded
     to ``24 - s`` significand bits under round-to-nearest-even, with s = 13 for
     fp16 (11 bits) and s = 16 for bf16 (8 bits).  This is bit-exact with the
-    integer bias-add RNE (verified on 5.2M values including exact ties) but
-    much faster on XPU: the uint32 shift/mask sequence scalarizes, while the
-    three f32 ops stay vectorized (~4x on the swish chain).  The values here
-    are bounded by the sigmoid/swish chain, well inside the split's range.
+    integer bias-add RNE over the normal f32 range (verified on 5.2M values
+    including exact ties) but much faster on XPU: the uint32 shift/mask
+    sequence scalarizes, while the three f32 ops stay vectorized (~4x on the
+    swish chain).  ``x * (2**s + 1)`` overflows f32 above ~5.2e33, so callers
+    must only pass operands inside the split's range.
     """
     if IS_BF16:
         c = x * 65537.0
@@ -178,8 +179,20 @@ def _dswiglu_core(
     if LOW_PREC:
         sig = _rne(tl.sigmoid(block_a), IS_BF16)
         t1 = _rne(1.0 - sig, IS_BF16)
-        t2 = _rne(block_a * t1, IS_BF16)
-        t3 = _rne(1.0 + t2, IS_BF16)
+        t2_in = block_a * t1
+        if IS_BF16:
+            # bf16 inputs can exceed the split's 5.2e33 range.  Such a t2_in
+            # only arises when sigmoid saturated to 0/1, so t1 is 1/0 and the
+            # operand is already input-precision-exact; 1 + t2 rounds back to
+            # that value in f32.  Skip the split for it (also passes inf
+            # through instead of turning it into NaN).
+            big = tl.abs(t2_in) > 1.0e33
+            t2 = tl.where(big, t2_in, _rne(t2_in, IS_BF16))
+            t3_in = 1.0 + t2
+            t3 = tl.where(big, t3_in, _rne(t3_in, IS_BF16))
+        else:
+            t2 = _rne(t2_in, IS_BF16)
+            t3 = _rne(1.0 + t2, IS_BF16)
         d_silu = _rne(sig * t3, IS_BF16)
         grad_a = grad_out * d_silu * block_b
         grad_b = grad_out * (block_a * sig)
@@ -290,7 +303,7 @@ def dswiglu_generic_kernel(
     tl.store(grad_input_ptr + a_idx + N, grad_b, mask=mask)
 
 
-def _pick_dswiglu_plan(dtype, M, N):
+def _pick_dswiglu_plan(M, N):
     """Return ``(kind, block, warps)`` for the XPU dswiglu kernels.
 
     Probe findings (2026-12-10, P800, official core cells, official
@@ -356,7 +369,7 @@ def dswiglu(
     grad_input = torch.empty_like(input_2d)
     low_prec = input_tensor.dtype in (torch.float16, torch.bfloat16)
     is_bf16 = input_tensor.dtype == torch.bfloat16
-    kind, block, num_warps = _pick_dswiglu_plan(input_tensor.dtype, M, N)
+    kind, block, num_warps = _pick_dswiglu_plan(M, N)
     if kind == "row":
         dswiglu_row_kernel[(M,)](
             grad_output_2d,
