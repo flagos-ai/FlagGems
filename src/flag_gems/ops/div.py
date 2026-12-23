@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+from dataclasses import replace
 import numbers
 
 import torch
@@ -21,6 +22,7 @@ import triton.language as tl
 
 from flag_gems.runtime import device as runtime_device
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 from flag_gems.utils.pointwise_dynamic import ComplexMode
 from flag_gems.utils.scalar_promotion import (
     FP8_STORAGE_DTYPES,
@@ -199,7 +201,16 @@ def _ascend_floor_divide_f16_value(x, y):
     return tl.where(ay == 0.0, tl.where(negative, -div, div), result)
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+# This residual-based kernel needs smaller tiles than the default Ascend
+# pointwise kernel to fit the unified buffer, including with single buffering.
+@pointwise_dynamic(
+    promotion_methods=[(0, 1, "DEFAULT")],
+    config=(
+        replace(get_codegen_config(), max_tile_size=128)
+        if runtime_device.vendor_name == "ascend"
+        else None
+    ),
+)
 @triton.jit
 def _ascend_floor_divide_f16_tensors(x, y):
     return _ascend_floor_divide_f16_value(x, y)
