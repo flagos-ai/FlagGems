@@ -70,6 +70,7 @@ import triton.language as tl
 
 from flag_gems.ops.searchsorted import searchsorted
 from flag_gems.ops.sparse_coo_tensor import sparse_coo_tensor
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -86,7 +87,28 @@ _MAX_SPARSE_DIM = 5
 # compilation; masked loads already handle ``m < MB`` and the padded lanes
 # carry a sentinel key that outranks every real key.  Beyond one tile the
 # searchsorted fallback takes over.
+#
+# The tile is also NVIDIA-only: the kernel's ``(BLOCK, MB)`` i64 compare
+# matrix is a compile-time 2-D register block that BiSheng cannot fit into
+# Ascend's 192 KiB unified buffer at any workload size.  Even the smallest
+# duplicate_input case (shape (8,), nnz=20) aborts the Ascend 910B3
+# BiShengHIR pipeline with
+#   "ub overflow, requires 10539008 bits while 1572864 bits available"
+# (backend-tests job 159303767746) -- the failure is in kernel compilation
+# (coalesce_backward.py:221), not in a runtime shape, so no runtime BLOCK
+# reduction can fix it.  On Ascend the register-resident scan is routed to
+# the ``searchsorted`` fallback, whose per-position binary-search kernel is
+# a flat one-dimensional stream (the same shape the BLOCK=1024
+# ``_cb_keys_kernel`` compiles fine in the same test) and is known to
+# compile on BiSheng.  NVIDIA keeps the register-resident scan: the
+# fallback's ``searchsorted`` costs an extra kernel launch that the scan
+# avoids, and NVIDIA never hits the Ub limit.
 _SORT_TILE = 256
+
+# The register-resident scan (and its compile-time (BLOCK, MB) compare
+# matrix) overflows the Ascend unified buffer at compile time; see the
+# _SORT_TILE comment above.  True on Ascend, false elsewhere.
+_SCAN_OVERFLOW_UB = runtime_device.vendor_name == "ascend"
 
 # Copy / key-building block.
 _BLOCK = 1024
@@ -448,7 +470,7 @@ def coalesce_backward(grad_output: torch.Tensor, self_: torch.Tensor) -> torch.T
             BLOCK=_BLOCK,
             num_warps=_BLOCK_WARPS,
         )
-        if m <= _SORT_TILE:
+        if m <= _SORT_TILE and not _SCAN_OVERFLOW_UB:
             _cb_search_kernel[(triton.cdiv(n, _SORT_TILE),)](
                 keys_in,
                 in_vals.to(device=dev).contiguous(),
@@ -462,13 +484,15 @@ def coalesce_backward(grad_output: torch.Tensor, self_: torch.Tensor) -> torch.T
                 num_warps=4,
             )
         else:
-            # Wide duplicate space (m beyond one register-resident tile):
-            # ``searchsorted`` ranks every input key in the sorted
-            # output key list with one launch, and the Triton gather verifies
-            # the hit and turns the rank into the restored value (misses stay
-            # zero).  No sort is needed: keys_out is already ascending from
-            # the forward coalesce.  The hit check lives inside the kernel,
-            # so no host-side torch compute runs on this path.
+            # Wide duplicate space (m beyond one register-resident tile, or
+            # any vendor whose compiler cannot lower the scan kernel -- see
+            # _SCAN_OVERFLOW_UB): ``searchsorted`` ranks every input key in
+            # the sorted output key list with one launch, and the Triton
+            # gather verifies the hit and turns the rank into the restored
+            # value (misses stay zero).  No sort is needed: keys_out is
+            # already ascending from the forward coalesce.  The hit check
+            # lives inside the kernel, so no host-side torch compute runs on
+            # this path.
             rank = searchsorted(keys_out, keys_in)
             _cb_mvalues_kernel[(triton.cdiv(n, _BLOCK),)](
                 rank,
