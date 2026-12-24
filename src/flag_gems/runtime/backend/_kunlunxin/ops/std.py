@@ -79,12 +79,13 @@ def _npo2(x):
 
 @triton.jit(
     do_not_specialize=["N"],
-    do_not_specialize_on_alignment=["a_desc", "s_desc", "q_desc"],
+    do_not_specialize_on_alignment=["a_desc", "s_desc", "q_desc", "g_desc"],
 )
 def _tle_std_flat_moments_kernel(
     a_desc,
     s_desc,
     q_desc,
+    g_desc,
     N,
     XBLOCK: tl.constexpr,
     YBLOCK: tl.constexpr,
@@ -107,7 +108,9 @@ def _tle_std_flat_moments_kernel(
     origin_buf = tle.gpu.alloc(
         [XBLOCK, 1], dtype=IN_DTYPE, layout=None, scope=tle.gpu.lmem
     )
-    tle.gpu.copy(a_desc, origin_buf, [XBLOCK, 1], [row_off, 0])
+    # A zero-row-stride descriptor broadcasts the tensor's first element to
+    # every row, giving all partials one common origin for a stable merge.
+    tle.gpu.copy(g_desc, origin_buf, [XBLOCK, 1], [0, 0])
     origin = tle.gpu.local_ptr(
         origin_buf, (tl.arange(0, XBLOCK)[:, None], tl.full((XBLOCK, 1), 0, tl.int32))
     )
@@ -118,7 +121,7 @@ def _tle_std_flat_moments_kernel(
         v = v - anchor
         acc_s += tl.sum(v, axis=1)
         acc_q += tl.sum(v * v, axis=1)
-    # Store row mean offsets and centered sums of squares for a stable merge.
+    # Store row mean offsets from the common origin and centered sums of squares.
     mean = acc_s / N
     tl.store(s_ptrs, mean)
     tl.store(q_ptrs, acc_q - mean * acc_s)
@@ -128,15 +131,13 @@ def _tle_std_flat_moments_kernel(
 
 @libentry()
 @triton.jit(do_not_specialize=["N", "NB", "correction"])
-def _tle_std_flat_merge_kernel(X, S, Q, Out, N, NB, correction, BLOCK: tl.constexpr):
+def _tle_std_flat_merge_kernel(S, Q, Out, N, NB, correction, BLOCK: tl.constexpr):
     off = tl.arange(0, BLOCK)
     mask = off < NB
     s = tl.load(S + off, mask=mask, other=0.0)
     q = tl.load(Q + off, mask=mask, other=0.0)
-    anchor = tl.load(X + off * (N // NB), mask=mask, other=0.0).to(tl.float32)
-    delta = tl.where(mask, (anchor - tl.load(X).to(tl.float32)) + s, 0.0)
-    avg = tl.sum(delta, axis=0) / NB
-    centered = tl.where(mask, delta - avg, 0.0)
+    avg = tl.sum(s, axis=0) / NB
+    centered = tl.where(mask, s - avg, 0.0)
     var = tl.sum(q + (N // NB) * centered * centered, axis=0) / tl.maximum(
         N - correction, 1e-12
     )
@@ -182,6 +183,9 @@ def _std_flat_tle(flat, x, N, correction):
                 TensorDescriptor.from_tensor(x.view(rows, cols), block_shape=[xb, yb]),
                 TensorDescriptor.from_tensor(part_s, block_shape=[xb]),
                 TensorDescriptor.from_tensor(part_q, block_shape=[xb]),
+                TensorDescriptor(
+                    base=x, shape=[rows, 1], strides=(0, 1), block_shape=[xb, 1]
+                ),
                 cols,
                 xb,
                 yb,
@@ -189,7 +193,7 @@ def _std_flat_tle(flat, x, N, correction):
                 isCloseCoreTiling=False,
             )
             _tle_std_flat_merge_kernel[(1,)](
-                x, part_s, part_q, flat, N, rows, correction, _npo2(rows)
+                part_s, part_q, flat, N, rows, correction, _npo2(rows)
             )
     except Exception as exc:  # noqa: BLE001
         _TLE_FLAT_BROKEN = True
