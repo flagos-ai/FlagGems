@@ -157,13 +157,25 @@ def _fused_moving_avg_obs_fq_helper_backward_kernel(
         # sc`` to an approximate reciprocal whose ~2**-7 relative error
         # flips the mask boundary lanes (the vendor libdevice also lacks
         # div_rn/rint, returning None at trace time).  The multiply itself
-        # is correctly rounded on every backend, so with an exact inv the
-        # rint result below is bit-identical to the native reference.
-        r = x * inv
-        fl = tl.floor(r)
-        frac = r - fl
-        # round half to even: frac==0.5 rounds up only when fl is odd
-        q = fl + ((frac > 0.5) | ((frac == 0.5) & ((fl % 2) != 0))).to(mask_ty) + z
+        # is correctly rounded on every backend.
+        # Rounding uses the symmetric magic constant ``1.5 * 2**23`` (fp32)
+        # / ``1.5 * 2**52`` (fp64): ``(r + C) - C`` rounds to nearest-even
+        # for ``|r| < 2**22 / 2**52`` -- the same mask-quant value the
+        # Ascend vendored fake-quant forward computes, and bit-identical to
+        # the explicit floor/frac half-even tie rule everywhere the
+        # quantization grid can reach (|x/scale| stays far below 2**22 for
+        # every tested qparam set).  The explicit floor/frac/fmod tie chain
+        # was replaced because vendor compilers (Ascend cann) miscompile at
+        # least one of its lowering steps (floor/frac/bool-to-float), which
+        # flipped the mask on ~0.1% of lanes of the 1024x1024 case; the
+        # magic-constant add/sub is the same single lowering the vendored
+        # forward uses and survives every backend.
+        if IS_FP64:
+            magic = tl.full((), 1.5 * 2**52, tl.float64)
+        else:
+            magic = tl.full((), 1.5 * 2**23, tl.float32)
+        rounded = (x * inv + magic) - magic
+        q = rounded + z
         in_range = (q >= quant_min) & (q <= quant_max)
         out = grad.to(mask_ty) * in_range.to(mask_ty)
     else:
