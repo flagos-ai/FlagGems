@@ -329,6 +329,7 @@ def _index_put_grad_forward(inp, indices, values, accumulate):
 
 
 def index_put(inp, indices, values, accumulate=False):
+    logger.debug("GEMS_ASCEND INDEX_PUT")
     indices = list(indices)
     if _index_put_needs_autograd(inp, values):
         return VendorIndexPutImplBackwardFunction.apply(

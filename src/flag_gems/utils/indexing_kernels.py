@@ -39,7 +39,7 @@ def selection_layout(shape, axes, index_shape):
 
 
 def normalize_indices(inp, indices):
-    from flag_gems.ops.nonzero import nonzero
+    from flag_gems import nonzero
 
     normalized = []
     for idx in indices:

@@ -810,6 +810,58 @@ def test_index_put_checked_broadcast(kind, accumulate):
 
 
 @pytest.mark.index_put_
+@pytest.mark.index_put
+@pytest.mark.parametrize("accumulate", [False, True])
+@pytest.mark.parametrize(
+    "shape,mask_shape",
+    [((2, 3, 4), (2, 3)), ((4, 3), (4,)), ((2, 0, 4), (2,)), ((3, 4), (3, 4))],
+)
+@pytest.mark.parametrize("pattern", ["empty", "alternating", "full"])
+def test_ascend_scalar_mask_inplace_preserves_storage(
+    accumulate, shape, mask_shape, pattern
+):
+    if flag_gems.vendor_name != "ascend":
+        pytest.skip("Ascend scalar-mask dense select regression")
+    # Build a noncontiguous logical destination by selecting an independent
+    # last axis, and check the adjacent storage slots remain untouched.
+    storage = torch.arange(math.prod(shape) * 2, dtype=torch.float32).reshape(*shape, 2)
+    raw = torch.arange(math.prod(mask_shape)).reshape(mask_shape)
+    mask = (
+        raw < 0
+        if pattern == "empty"
+        else raw >= 0 if pattern == "full" else raw % 2 == 0
+    )
+    scalar = torch.tensor(7.0)
+    reference = storage.clone()
+    reference[..., 1].index_put_((mask,), scalar, accumulate=accumulate)
+    for name in ("index_put_", "_index_put_impl_"):
+        dev_storage = storage.to(flag_gems.device)
+        dev_dst = dev_storage[..., 1]
+        ptr, strides = dev_dst.data_ptr(), dev_dst.stride()
+        if name == "_index_put_impl_":
+            result = flag_gems._index_put_impl_(
+                dev_dst,
+                [mask.to(dev_dst.device)],
+                scalar.to(dev_dst.device),
+                accumulate,
+                False,
+            )
+        else:
+            result = flag_gems.index_put_(
+                dev_dst,
+                [mask.to(dev_dst.device)],
+                scalar.to(dev_dst.device),
+                accumulate,
+            )
+        assert (
+            result is dev_dst
+            and dev_dst.data_ptr() == ptr
+            and dev_dst.stride() == strides
+        )
+        utils.gems_assert_equal(dev_storage, reference)
+
+
+@pytest.mark.index_put_
 def test_index_put_duplicate_accumulate():
     idx = torch.tensor([1, -3, 3])
     values = torch.tensor([2.0, 4.0, 8.0])

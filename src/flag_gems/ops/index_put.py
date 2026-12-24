@@ -41,7 +41,7 @@ def broadcast_indices(indices, target_shape):
             indices[i] = tensor.expand(target_shape)
 
 
-def _prepare(inp, indices, values):
+def _validate_index_put_values(inp, values):
     if not isinstance(values, torch.Tensor):
         raise TypeError("values must be a tensor")
     if values.dtype != inp.dtype:
@@ -50,6 +50,11 @@ def _prepare(inp, indices, values):
         if values.device.type != "cpu" or values.numel() != 1:
             raise RuntimeError("values must be on the input device")
         values = values.to(device=inp.device)
+    return values
+
+
+def _prepare(inp, indices, values):
+    values = _validate_index_put_values(inp, values)
     view, axes, tensors, shape = normalize_indices(inp, list(indices))
     if not axes:
         raise ValueError("At least one non-None index tensor is required")
@@ -106,8 +111,12 @@ def _integer_row_index(indices):
 def _normalized_rows(inp, index):
     # index_put permits negative row indices; index_select/index_copy do not.
     # Keep invalid values invalid rather than silently mapping them into bounds.
+    from flag_gems import where_self
+
     index = index.to(device=inp.device, dtype=torch.int64).reshape(-1)
-    return torch.where(index < 0, index + inp.size(0), index).contiguous()
+    if index.numel() == 0:
+        return index.contiguous()
+    return where_self(index < 0, index + inp.size(0), index).contiguous()
 
 
 def _row_index_put_backward(grad, index, accumulate, need_input=True, need_values=True):
@@ -206,6 +215,41 @@ def index_put_backward(grad_output, indices, inp_size, accumulate=False):
     return grad_inp, grad_values
 
 
+def _scalar_mask_index_put_(inp, indices, values, accumulate):
+    # A single prefix boolean mask selects each destination at most once.
+    # Ascend can use its established dense select/copy path instead of a
+    # scatter with shared/noncontiguous coordinate views. This is equivalent
+    # for a scalar value and retains the original destination storage.
+    if (
+        len(indices) != 1
+        or not isinstance(indices[0], torch.Tensor)
+        or indices[0].dtype != torch.bool
+        or indices[0].ndim == 0
+        or values.ndim != 0
+    ):
+        return None
+    values = _validate_index_put_values(inp, values)
+    mask = indices[0]
+    if mask.device != inp.device:
+        if mask.device.type != "cpu":
+            raise RuntimeError("indices must be on CPU or the input device")
+        mask = mask.to(inp.device)
+    if tuple(mask.shape) != tuple(inp.shape[: mask.ndim]):
+        raise IndexError("boolean mask shape does not match indexed dimensions")
+    if inp.numel() == 0:
+        return inp
+
+    from flag_gems import add, copy_, where_self
+
+    # Materialize the mask in logical order to avoid zero-stride/narrow
+    # predicate loads in the vendor pointwise path. The scalar stays on chip.
+    condition = mask.reshape((*mask.shape, *((1,) * (inp.ndim - mask.ndim))))
+    condition = condition.expand(inp.shape).contiguous()
+    data = inp.contiguous()
+    update = add(data, values) if accumulate else values
+    return copy_(inp, where_self(condition, update, data))
+
+
 def index_put_(inp, indices, values, accumulate=False):
     logger.debug("GEMS INDEX_PUT_")
     indices = list(indices)
@@ -230,6 +274,10 @@ def index_put_(inp, indices, values, accumulate=False):
                 assert_no_overlap(inp, index)
     if torch._debug_has_internal_overlap(inp) == 1:
         raise RuntimeError("index_put destination has internal overlap")
+    if inp.device.type == "npu":
+        masked = _scalar_mask_index_put_(inp, indices, values, accumulate)
+        if masked is not None:
+            return masked
     view, axes, tensors, values = _prepare(inp, indices, values)
     return _index_put_prepared(inp, view, axes, tensors, values, accumulate)
 
