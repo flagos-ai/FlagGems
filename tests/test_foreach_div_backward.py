@@ -160,10 +160,13 @@ def test_foreach_div_backward_complex(dtype):
     grad_other = -grad * ((self/other)/other).conj(), compared at the
     framework tolerance (the c10 division is matched to a few fp32 ulp)."""
     device = flag_gems.device
-    a = torch.randn((64,), device=device, dtype=dtype, requires_grad=True)
-    b = torch.randn((64,), device=device, dtype=dtype, requires_grad=True)
+    # aclnnInplaceNormal rejects complex dtypes on Ascend (error 161002), so
+    # the complex tensors are built through the CPU-fallback wrapper
+    # (PR #12116 pattern).
+    a = utils.randn((64,), device=device, dtype=dtype, requires_grad=True)
+    b = utils.randn((64,), device=device, dtype=dtype, requires_grad=True)
     out = torch._foreach_div([a], [b])
-    grad = torch.randn((64,), device=device, dtype=dtype)
+    grad = utils.randn((64,), device=device, dtype=dtype)
     ref_gs, ref_go = torch.autograd.grad(out, [a, b], [grad])
     gs, go = flag_gems.foreach_div_backward([grad], [a.detach()], [b.detach()])
     utils.gems_assert_close(gs[0], utils.to_reference(ref_gs), dtype)
