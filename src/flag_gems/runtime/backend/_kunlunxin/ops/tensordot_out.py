@@ -35,36 +35,6 @@ logger = logging.getLogger(__name__)
 # contractions whose element counts leave the int32 domain.
 _INT32_LIMIT = 2**31
 
-# ---------------------------------------------------------------------------
-# Native GEMM delegation (capture + call_boxed), the same pattern as the local
-# mm / bmm vendor ops.  The aten::mm.out kernel is captured at import time -
-# before any use_gems() registration replaces the PrivateUse1/CUDA entry - so
-# call_boxed runs the original device kernel with zero dispatch overhead.
-# tensordot folds its operands down to a 2D (M, K) x (K, N) GEMM, so this
-# vendor GEMM is the natural core: it is a single launch for any shape, writes
-# straight into the caller's out storage (skipping the temp+copy the shared
-# out= path pays), and measured at the native-kernel floor for every
-# benchmark shape and dtype (e.g. fp16 1024^3 20.1us vs 25.0us for the Triton
-# tile and 24.5us for native tensordot.out).  The Triton kernel below still
-# owns the layouts this kernel cannot take (non-contiguous out; the native
-# kernel rejects non-standard layouts, cuBLAS-style) and every case where the
-# capture API or the entry is unavailable.
-# ---------------------------------------------------------------------------
-_CAN_CAPTURE_NATIVE_KERNEL = hasattr(torch.library, "get_kernel")
-_NATIVE_MM_OUT = None
-_DEVICE_KEYSET = None
-if _CAN_CAPTURE_NATIVE_KERNEL:
-    try:
-        _NATIVE_MM_OUT = torch.library.get_kernel(
-            torch.ops.aten.mm.out, runtime.device.dispatch_key
-        )
-        _DEVICE_KEYSET = torch._C.DispatchKeySet(
-            getattr(torch._C.DispatchKey, runtime.device.dispatch_key)
-        )
-    except Exception:  # noqa: B902 - capture is an optimization, not a contract
-        _NATIVE_MM_OUT = None
-        _DEVICE_KEYSET = None
-
 
 @libentry()
 @triton.jit
@@ -118,8 +88,12 @@ def _tensordot_out_kernel(
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k in range(0, tl.cdiv(K, BLOCK_K)):
         k_remaining = K - k * BLOCK_K
-        a = tl.load(Aptr, mask=rk[None, :] < k_remaining, other=0.0)
-        b = tl.load(Bptr, mask=rk[:, None] < k_remaining, other=0.0)
+        a = tl.load(
+            Aptr, mask=(rm[:, None] < M) & (rk[None, :] < k_remaining), other=0.0
+        )
+        b = tl.load(
+            Bptr, mask=(rn[None, :] < N) & (rk[:, None] < k_remaining), other=0.0
+        )
         acc += tl.dot(a, b, out_dtype=tl.float32, allow_tf32=False)
         Aptr += BLOCK_K * stride_ak
         Bptr += BLOCK_K * stride_bk
@@ -202,16 +176,6 @@ def _as_out_2d(out, M, N):
     return None
 
 
-def _native_aligned(*tensors):
-    """16-byte-aligned base pointers.
-
-    call_boxed bypasses the dispatcher's layout checks that normally copy
-    off-alignment operands before a vendor GEMM, so an unaligned view (e.g. a
-    slice of a base tensor) goes to the Triton kernel instead.
-    """
-    return all(t.data_ptr() % 16 == 0 for t in tensors)
-
-
 def _vendored_mm_aligned(a2d, b2d, out2d, M, N, K):
     """True when the vendor mm kernel can own the contraction.
 
@@ -254,17 +218,6 @@ def _gemm_into(a2d, b2d, out2d, M, N, K):
         # backend lowering, which measured as uninitialised garbage on XPU
         # (e.g. tensordot((3, 0), (0, 5))), so fill host-side.
         out2d.zero_()
-        return
-
-    if (
-        _NATIVE_MM_OUT is not None
-        and out2d.is_contiguous()
-        and _native_aligned(a2d, b2d, out2d)
-    ):
-        # Row-major operands and out: the captured vendor GEMM writes the
-        # result in one launch (contiguity is guaranteed for a2d/b2d by the
-        # permute+contiguous+reshape above).
-        _NATIVE_MM_OUT.call_boxed(_DEVICE_KEYSET, a2d, b2d, out=out2d)
         return
 
     if _vendored_mm_aligned(a2d, b2d, out2d, M, N, K):
