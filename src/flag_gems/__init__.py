@@ -3246,7 +3246,11 @@ _FULL_CONFIG = (
     ("special_hermite_polynomial_he", special_hermite_polynomial_he),
     ("special_i0", special_i0),
     ("special_i0.out", special_i0_out),
-    ("special_i0e", special_i0e),
+    (
+        ("special_i0e", special_i0e, None, (f"Autograd{backend_info.dispatch_key}",))
+        if vendor_name == "nvidia"
+        else ("special_i0e", special_i0e)
+    ),
     ("special_i0e.out", special_i0e_out),
     ("special_i1", special_i1),
     ("special_i1.out", special_i1_out),

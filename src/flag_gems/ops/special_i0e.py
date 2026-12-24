@@ -20,6 +20,9 @@ import triton
 import triton.language as tl
 
 import flag_gems
+from flag_gems.ops.special_i1e import _i1e_math
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.kernel_utils import strided_offset
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +36,11 @@ def _special_i0e_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
     x = tl.load(x_ptr + offsets, mask=mask)
 
+    tl.store(out_ptr + offsets, _i0e_value(x), mask=mask)
+
+
+@triton.jit
+def _i0e_value(x):
     # Compute in fp32 for accuracy/stability
     xf = x.to(tl.float32)
     ax = tl.abs(xf)
@@ -79,9 +87,7 @@ def _special_i0e_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     is_large = ax > 3.75
     y = tl.where(is_large, large, small)
 
-    # Cast back to input dtype for storage
-    y = y.to(x.dtype)
-    tl.store(out_ptr + offsets, y, mask=mask)
+    return y
 
 
 def _run_special_i0e_kernel(x: torch.Tensor, out: torch.Tensor):
@@ -110,13 +116,83 @@ def _run_special_i0e_kernel(x: torch.Tensor, out: torch.Tensor):
     return out
 
 
+@triton.jit
+def _special_i0e_derivative(grad, x):
+    # Subtract in fp32 before rounding. For large |x| the two scaled
+    # Bessel functions can round to the same half-precision value.
+    xf = x.to(tl.float64) if x.dtype == tl.float64 else x.to(tl.float32)
+    i1e = _i1e_math(xf, x.dtype == tl.float64)
+    sign_x = tl.where(xf > 0, 1.0, -1.0)
+    derivative = i1e - sign_x * _i0e_value(xf)
+    # I1e is odd, but its polynomial has a small residual at zero.
+    return grad * tl.where(xf == 0.0, 0.0, derivative)
+
+
+@triton.jit
+def _special_i0e_backward_kernel(
+    grad_ptr,
+    x_ptr,
+    out_ptr,
+    n,
+    shape: tl.constexpr,
+    grad_stride: tl.constexpr,
+    x_stride: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < n
+    grad_offset = (
+        idx if grad_stride is None else strided_offset(idx, shape, grad_stride)
+    )
+    grad = tl.load(grad_ptr + grad_offset, mask, other=0.0)
+    x_offset = idx if x_stride is None else strided_offset(idx, shape, x_stride)
+    x = tl.load(x_ptr + x_offset, mask, other=0.0)
+    tl.store(out_ptr + idx, _special_i0e_derivative(grad, x), mask)
+
+
+def _special_i0e_backward(grad, x):
+    out = torch.empty(grad.shape, device=grad.device, dtype=grad.dtype)
+    n = grad.numel()
+    if n:
+        with torch_device_fn.device(grad.device):
+            _special_i0e_backward_kernel[(triton.cdiv(n, 1024),)](
+                grad,
+                x,
+                out,
+                n,
+                tuple(grad.shape),
+                None if grad.is_contiguous() else grad.stride(),
+                None if x.is_contiguous() else x.stride(),
+                1024,
+            )
+    return out
+
+
+class _SpecialI0EFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return _special_i0e_forward(x)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        (x,) = ctx.saved_tensors
+        return _special_i0e_backward(grad, x)
+
+
+def _special_i0e_forward(x):
+    return _run_special_i0e_kernel(x, torch.empty_like(x))
+
+
 def special_i0e(x: torch.Tensor):
     """
     ATen wrapper: special_i0e(Tensor self) -> Tensor
     """
     logger.debug("GEMS SPECIAL_I0E")
-    out = torch.empty_like(x)
-    return _run_special_i0e_kernel(x, out)
+    if x.requires_grad and torch.is_grad_enabled():
+        return _SpecialI0EFunction.apply(x)
+    return _special_i0e_forward(x)
 
 
 def special_i0e_out(x: torch.Tensor, out: torch.Tensor):
@@ -129,3 +205,6 @@ def special_i0e_out(x: torch.Tensor, out: torch.Tensor):
         x = x.expand(out.shape)
     _run_special_i0e_kernel(x, out)
     return out
+
+
+special_i0e.attaches_autograd = True

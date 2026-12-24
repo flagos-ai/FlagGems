@@ -23364,6 +23364,17 @@ ops:
   stages:
   - beta: '5.0'
   - stable: '5.3'
+- id: special_i0e_backward
+  description: First-order gradient of torch.special.i0e through autograd.
+  for:
+  - special_i0e
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: special_i0e_out
   description: 'A variant of `special_i0e()` with output saved to provided `out`..
 
