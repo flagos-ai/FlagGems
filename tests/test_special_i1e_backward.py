@@ -32,8 +32,12 @@ def _check_backward(x, grad, *, dispatch=False):
 
     x.requires_grad_(True)
     if dispatch:
-        with flag_gems.use_gems(include=["special_i1e"]):
+        lib = torch.library.Library("aten", "IMPL")
+        try:
+            flag_gems.only_enable(lib=lib, include=["special_i1e"])
             out = torch.special.i1e(x)
+        finally:
+            lib._destroy()
     else:
         out = flag_gems.special_i1e(x)
     assert type(out.grad_fn).__name__ == "_SpecialI1EFunctionBackward"
