@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.type_utils import convert_scalar_to_dtype
 
@@ -190,3 +191,14 @@ def clamp_(A, mini=None, maxi=None):
         return clamp_func_min(A, mini, out0=A)
     else:
         return clamp_func(A, mini, maxi, out0=A)
+
+
+if runtime.device.vendor_name == "kunlunxin":
+    from _kunlunxin.utils.clamp_bounds import with_bounds
+
+    clamp_func = with_bounds(clamp_func, "both", False)
+    clamp_func_tensor = with_bounds(clamp_func_tensor, "both", True)
+    clamp_func_min = with_bounds(clamp_func_min, "min", False)
+    clamp_func_min_tensor = with_bounds(clamp_func_min_tensor, "min", True)
+    clamp_func_max = with_bounds(clamp_func_max, "max", False)
+    clamp_func_max_tensor = with_bounds(clamp_func_max_tensor, "max", True)

@@ -524,6 +524,7 @@ from .softmax_backward_data import softmax_backward_data
 from .softplus_backward import softplus_backward
 from .softshrink_backward import softshrink_backward
 from .sort import sort, sort_stable
+from .sparse_addmm_backward import _sparse_addmm, sparse_addmm_backward
 from .sparse_sampled_addmm import sparse_sampled_addmm, sparse_sampled_addmm_out
 from .special_erf import special_erf
 from .special_erfc import special_erfc
@@ -538,6 +539,7 @@ from .special_xlogy_ import special_xlogy_
 from .square_ import square_
 from .squeeze_copy import squeeze_copy
 from .stack import stack
+from .standard_gamma_grad import standard_gamma_grad
 from .subtract import subtract
 from .subtract_ import subtract_
 from .sum import sum, sum_dim, sum_dim_out, sum_out
@@ -626,6 +628,7 @@ __all__ = [
     "_scaled_dot_product_flash_attention",
     "_segment_reduce_backward",
     "_segment_reduce_backward_out",
+    "_sparse_addmm",
     "_transform_bias_rescale_qkv",
     "_trilinear",
     "_trilinear_out",
@@ -1160,6 +1163,7 @@ __all__ = [
     "softshrink_backward",
     "sort",
     "sort_stable",
+    "sparse_addmm_backward",
     "sparse_sampled_addmm",
     "sparse_sampled_addmm_out",
     "special_erf",
@@ -1175,6 +1179,7 @@ __all__ = [
     "square_",
     "squeeze_copy",
     "stack",
+    "standard_gamma_grad",
     "subtract",
     "subtract_",
     "sum",

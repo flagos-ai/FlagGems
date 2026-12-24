@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from ..utils.clamp_bounds import with_bounds
 from ..utils.pointwise_dynamic import pointwise_dynamic
 from .clamp_max import clamp_max as _clamp_max_forward
 from .clamp_max import fill_nan_ as _fill_nan_
@@ -299,3 +300,11 @@ def clamp_(A, mini=None, maxi=None):
         return clamp_func_min(A, mini, out0=A)
     else:
         return clamp_func(A, mini, maxi, out0=A)
+
+
+clamp_func = with_bounds(clamp_func, "both", False)
+clamp_func_tensor = with_bounds(clamp_func_tensor, "both", True)
+clamp_func_min = with_bounds(clamp_func_min, "min", False)
+clamp_func_min_tensor = with_bounds(clamp_func_min_tensor, "min", True)
+clamp_func_max = with_bounds(clamp_func_max, "max", False)
+clamp_func_max_tensor = with_bounds(clamp_func_max_tensor, "max", True)

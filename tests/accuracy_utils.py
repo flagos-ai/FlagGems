@@ -368,6 +368,15 @@ GLU_SHAPES = (
 )
 
 
+def random_indices(high, shape):
+    """Sample int64 indices in [0, high) on the test device."""
+    # Native EVAS randint can return the exclusive upper bound.
+    if flag_gems.vendor_name == "evas":
+        indices = randint_in_range(shape, torch.long, low=0, high=high)
+        return indices.to(flag_gems.device)
+    return torch.randint(0, high, shape, device=flag_gems.device)
+
+
 def randint_in_range(shape, dtype, low=-0x7FFF, high=0x7FFF):
     """Build an integer tensor on CPU, clamped to the dtype's own value range.
 
@@ -492,6 +501,29 @@ def to_reference(inp, upcast=False):
 
 
 def ref_div_rounding(a, b, rounding_mode):
+    # MUSA fp32 division is not correctly rounded, and the device aten uses the
+    # same imprecise division; compute floor/trunc references on CPU so both
+    # lanes compare against PyTorch's exact CPU semantics.
+    if flag_gems.vendor_name == "mthreads" and rounding_mode in ("floor", "trunc"):
+        orig_dtype = torch.result_type(a, b)
+        if orig_dtype in (torch.float16, torch.bfloat16):
+            wide = torch.float64 if fp64_is_supported else torch.float32
+            a = a.to(wide) if isinstance(a, torch.Tensor) else a
+            b = b.to(wide) if isinstance(b, torch.Tensor) else b
+        a_cpu = a.cpu() if isinstance(a, torch.Tensor) else a
+        b_cpu = b.cpu() if isinstance(b, torch.Tensor) else b
+        ref = torch.div(a_cpu, b_cpu, rounding_mode=rounding_mode)
+        if orig_dtype in (torch.float16, torch.bfloat16):
+            ref = ref.to(orig_dtype)
+        if not TO_CPU:
+            dev = None
+            for x in (a, b):
+                if isinstance(x, torch.Tensor) and x.device.type != "cpu":
+                    dev = x.device
+                    break
+            if dev is not None and isinstance(ref, torch.Tensor):
+                ref = ref.to(dev)
+        return ref
     # Kunlunxin eager does not implement div with a rounding_mode, or computes
     # it with fp32 opmath that differs from CPU half-precision semantics, so
     # compute the reference on CPU there. Other backends keep the on-device
@@ -534,6 +566,16 @@ def ref_fmod(a, b):
     # follows the exact remainder, which is what this reference produces.
     # Other backends keep the on-device reference (their eager implementation
     # matches it).
+    #
+    # In quick-cpu mode the float reference is also computed in float64: the
+    # vectorized ATen CPU bf16 fmod_ path (n >= 32) returns NaN for pairs whose
+    # quotient overflows fp32, where the non-vectorized path, the fp64 path and
+    # the FlagGems kernel all return the correct signed remainder (fmod is an
+    # exact operation, so fp32, fp64 and the device results agree).
+    if TO_CPU and isinstance(a, torch.Tensor) and a.dtype.is_floating_point:
+        a_cpu = a.cpu().to(torch.float64)
+        b_cpu = b.cpu().to(torch.float64) if isinstance(b, torch.Tensor) else b
+        return torch.fmod(a_cpu, b_cpu)
     if flag_gems.vendor_name != "kunlunxin":
         return torch.fmod(a, b)
     a_cpu = a.cpu().to(torch.float64) if isinstance(a, torch.Tensor) else a
