@@ -47,6 +47,7 @@ launch shape, and it is also the best measured geometry for fp16/fp32.
 """
 
 import logging
+import math
 
 import torch
 import triton
@@ -115,19 +116,21 @@ def clamp_max_backward(grad_output, self, max_value, bound=None):
     n = x.numel()
     if n == 0:
         return torch.empty_like(x, memory_format=torch.contiguous_format)
-    if n >= _INT32_MAX or not x.is_floating_point():
-        # Out of the fast kernel's addressing/arithmetic range: defer to the
-        # portable implementation instead of duplicating the two variants.
+    if bound is None:
+        # The forward converts the Scalar to ``self.dtype``, so the VJP
+        # predicate is evaluated against the rounded value.
+        bound = torch.tensor(max_value, dtype=x.dtype).item()
+    if n >= _INT32_MAX or not x.is_floating_point() or math.isinf(bound):
+        # Out of the fast kernel's addressing/arithmetic range, or an infinite
+        # bound: the fast mask derives its NaN guard from q = x - bound, which
+        # is NaN for x == bound == +-inf and would wrongly drop the gradient at
+        # that inclusive boundary. Defer to the portable implementation.
         from flag_gems.ops.clamp_max_backward import (
             clamp_max_backward as generic_clamp_max_backward,
         )
 
         return generic_clamp_max_backward(grad_output, self, max_value)
     out = torch.empty_like(x)
-    if bound is None:
-        # The forward converts the Scalar to ``self.dtype``, so the VJP
-        # predicate is evaluated against the rounded value.
-        bound = torch.tensor(max_value, dtype=x.dtype).item()
     with torch_device_fn.device(x.device):
         if n >= _VENDOR_MIN_ELEMS:
             _clamp_max_bwd_kernel[(_VENDOR_CTAS, 1, 1)](

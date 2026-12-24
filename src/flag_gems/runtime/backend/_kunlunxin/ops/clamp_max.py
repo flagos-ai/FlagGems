@@ -49,14 +49,14 @@ def _clamp_max_stream(
         x = tl.load(x_ptr + offs)
         tl.store(
             out_ptr + offs,
-            tl.minimum(bound.to(x.dtype), x, propagate_nan=tl.PropagateNan.ALL),
+            tl.minimum(x, bound.to(x.dtype), propagate_nan=tl.PropagateNan.ALL),
         )
     else:
         mask = offs < N
         x = tl.load(x_ptr + offs, mask=mask)
         tl.store(
             out_ptr + offs,
-            tl.minimum(bound.to(x.dtype), x, propagate_nan=tl.PropagateNan.ALL),
+            tl.minimum(x, bound.to(x.dtype), propagate_nan=tl.PropagateNan.ALL),
             mask=mask,
         )
 
@@ -76,7 +76,7 @@ def _clamp_max_vendor_tile(
     x = tl.load(x_ptr + offs, mask=mask).to(x_ptr.type.element_ty)
     tl.store(
         out_ptr + offs,
-        tl.minimum(bound, x, propagate_nan=tl.PropagateNan.ALL),
+        tl.minimum(x, bound.to(x.dtype), propagate_nan=tl.PropagateNan.ALL),
         mask=mask,
     )
 
@@ -95,14 +95,14 @@ def _clamp_max_small(
         x = tl.load(x_ptr + offs)
         tl.store(
             out_ptr + offs,
-            tl.minimum(bound.to(x.dtype), x, propagate_nan=tl.PropagateNan.ALL),
+            tl.minimum(x, bound.to(x.dtype), propagate_nan=tl.PropagateNan.ALL),
         )
     else:
         mask = offs < N
         x = tl.load(x_ptr + offs, mask=mask)
         tl.store(
             out_ptr + offs,
-            tl.minimum(bound.to(x.dtype), x, propagate_nan=tl.PropagateNan.ALL),
+            tl.minimum(x, bound.to(x.dtype), propagate_nan=tl.PropagateNan.ALL),
             mask=mask,
         )
 
@@ -123,9 +123,9 @@ def _clamp_max_cast(
     mask = offs < n
     x = tl.load(x_ptr + offs, mask=mask)
     if PROMOTE:
-        y = tl.minimum(bound, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
+        y = tl.minimum(x.to(tl.float32), bound, propagate_nan=tl.PropagateNan.ALL)
     elif IS_FLOAT:
-        y = tl.minimum(bound.to(x.dtype), x, propagate_nan=tl.PropagateNan.ALL)
+        y = tl.minimum(x, bound.to(x.dtype), propagate_nan=tl.PropagateNan.ALL)
     else:
         y = tl.minimum(x, bound.to(x.dtype))
     tl.store(out_ptr + offs, y, mask=mask)
@@ -160,15 +160,77 @@ def _clamp_max_strided(
         rem = rem // d
     x = tl.load(x_ptr + src, mask=mask)
     if PROMOTE:
-        y = tl.minimum(bound, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
+        y = tl.minimum(x.to(tl.float32), bound, propagate_nan=tl.PropagateNan.ALL)
     elif IS_FLOAT:
-        y = tl.minimum(bound.to(x.dtype), x, propagate_nan=tl.PropagateNan.ALL)
+        y = tl.minimum(x, bound.to(x.dtype), propagate_nan=tl.PropagateNan.ALL)
     else:
         y = tl.minimum(x, bound.to(x.dtype))
     tl.store(out_ptr + dst, y, mask=mask)
 
 
 _BLOCK_FALLBACK = 1024
+
+
+@triton.jit
+def _clamp_max_fill_nan(
+    out_ptr,
+    n,
+    nan_value,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    val = tl.zeros([BLOCK], tl.float32) + nan_value
+    tl.store(out_ptr + offs, val.to(out_ptr.type.element_ty), mask=mask)
+
+
+@triton.jit
+def _clamp_max_fill_nan_strided(
+    out_ptr,
+    n,
+    nan_value,
+    RANK: tl.constexpr,
+    SHAPE: tl.constexpr,
+    OSTR: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    idx = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < n
+    rem = idx
+    dst = tl.zeros([BLOCK], tl.int64)
+    for k in tl.static_range(RANK):
+        d = SHAPE[RANK - 1 - k]
+        c = rem % d
+        dst += c * OSTR[RANK - 1 - k]
+        rem = rem // d
+    val = tl.zeros([BLOCK], tl.float32) + nan_value
+    tl.store(out_ptr + dst, val.to(out_ptr.type.element_ty), mask=mask)
+
+
+def fill_nan_(A):
+    """Fill ``A`` (contiguous or strided) with NaN using a Triton kernel."""
+    n = A.numel()
+    if n == 0:
+        return A
+    if A.is_contiguous():
+        _clamp_max_fill_nan[(triton.cdiv(n, _BLOCK_FALLBACK),)](
+            A, n, float("nan"), BLOCK=_BLOCK_FALLBACK, num_warps=4
+        )
+    else:
+        shape = tuple(A.shape)
+        _clamp_max_fill_nan_strided[(triton.cdiv(n, _BLOCK_FALLBACK),)](
+            A,
+            n,
+            float("nan"),
+            RANK=len(shape),
+            SHAPE=shape,
+            OSTR=tuple(A.stride()),
+            BLOCK=_BLOCK_FALLBACK,
+            num_warps=4,
+        )
+    return A
 
 
 def run(A, max_value):
@@ -186,6 +248,11 @@ def run(A, max_value):
         bound = float(max_value) if dtype.is_floating_point else int(max_value)
     if n == 0:
         return out
+    if (dtype.is_floating_point or promote) and bound != bound:
+        # XPU's vectorized tl.minimum drops NaN when the scalar bound is the
+        # second operand; a NaN bound makes every element NaN in ATen, so fill
+        # directly instead of relying on the min kernel.
+        return fill_nan_(out)
 
     if not A.is_contiguous():
         shape = tuple(A.shape)
