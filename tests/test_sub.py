@@ -166,6 +166,10 @@ def test_sub_scalar_scalar(dtype):
     reason="Issues #3897: TX81 does not support complex32 dtype",
 )
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "mthreads",
+    reason="MUSA torch_musa lacks ComplexHalf kernels and mixed complex reference support",
+)
 @pytest.mark.parametrize("complex_dtype", utils.COMPLEX_DTYPES)
 def test_sub_complex_complex(shape, complex_dtype):
     inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
@@ -190,6 +194,10 @@ def test_sub_complex_complex(shape, complex_dtype):
     reason="Issues #3897: TX81 does not support complex32 dtype",
 )
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "mthreads",
+    reason="MUSA torch_musa lacks ComplexHalf kernels and mixed complex reference support",
+)
 @pytest.mark.parametrize("complex_dtype", utils.COMPLEX_DTYPES)
 def test_sub_complex_float_tensor(shape, complex_dtype):
     inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
@@ -221,6 +229,10 @@ def test_sub_complex_float_tensor(shape, complex_dtype):
     reason="Issues #3897: TX81 does not support complex32 dtype",
 )
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "mthreads",
+    reason="MUSA torch_musa lacks ComplexHalf kernels and mixed complex reference support",
+)
 @pytest.mark.parametrize("complex_dtype", utils.COMPLEX_DTYPES)
 def test_sub_complex_int_tensor(shape, complex_dtype):
     inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
@@ -245,6 +257,10 @@ def test_sub_complex_int_tensor(shape, complex_dtype):
     reason="Issues #3897: TX81 does not support complex32 dtype",
 )
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "mthreads",
+    reason="MUSA torch_musa lacks ComplexHalf kernels and mixed complex reference support",
+)
 @pytest.mark.parametrize("complex_dtype", utils.COMPLEX_DTYPES)
 def test_sub_complex_int_scalar(shape, complex_dtype):
     inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
