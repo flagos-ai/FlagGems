@@ -23398,7 +23398,7 @@ ops:
   - beta: '5.0'
   - stable: '5.3'
 - id: special_i1_backward
-  description: First-order gradient of torch.special.i1 through autograd.
+  description: First and second derivatives of torch.special.i1 through autograd.
   for:
   - special_i1
   labels:

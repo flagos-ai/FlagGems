@@ -3250,7 +3250,7 @@ _FULL_CONFIG = (
     ("special_i0e.out", special_i0e_out),
     (
         ("special_i1", special_i1, None, (f"Autograd{backend_info.dispatch_key}",))
-        if vendor_name == "nvidia"
+        if vendor_name == "nvidia" and getattr(special_i1, "attaches_autograd", False)
         else ("special_i1", special_i1)
     ),
     ("special_i1.out", special_i1_out),
