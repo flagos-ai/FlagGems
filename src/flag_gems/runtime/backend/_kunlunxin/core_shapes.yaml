@@ -391,6 +391,35 @@ atan2_backward:
     - [1024, 1024]
     - [4096, 4096]
 
+# Dedicated NLL2D cases from the generic core_shapes.yaml.  The KLX platform
+# file replaces the generic shape config, so without these entries
+# `nll_loss2d_forward[_backward]` falls back to `Benchmark`'s 2-D/3-D shapes,
+# which are invalid for aten nll_loss2d_forward (4-D N, C, H, W only).
+nll_loss2d_forward:
+  shapes:
+    - [64, 64, 4, 8]
+    - [256, 256, 4, 8]
+    - [1024, 1024, 4, 8]
+    - [4096, 4096, 4, 8]
+    - [1024, 65536, 4, 8]
+  shape_desc: "N, C, H, W"
+
+nll_loss2d_backward:
+  shapes:
+    - [2, 7, 3, 5]
+    - [4, 16, 16, 16]
+    - [8, 64, 32, 32]
+    - [8, 128, 64, 64]
+  shape_desc: "Frozen backward30 nll2d input shape"
+
+nll_loss2d_forward_backward:
+  shapes:
+    - [2, 7, 3, 5]
+    - [4, 16, 16, 16]
+    - [8, 64, 32, 32]
+    - [8, 128, 64, 64]
+  shape_desc: "Frozen backward30 nll2d input shape"
+
 # the default shapes info
 Benchmark:
   shapes:
