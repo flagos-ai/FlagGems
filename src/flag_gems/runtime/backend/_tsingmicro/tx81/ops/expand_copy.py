@@ -31,7 +31,7 @@ def expand_copy(x: torch.Tensor, size) -> torch.Tensor:
     pointwise_dynamic codegen handles zero-stride (broadcast) sources, while
     the generic block-pointer kernel hangs the device on them.
     """
-    logger.debug("GEMS_TSINGMICRO EXPAND_COPY")
+    logger.debug("GEMS_TSINGMICRO_TX81 EXPAND_COPY")
 
     # Convert size to tuple and handle -1 (meaning keep original size)
     size_tuple = tuple(-1 if s is None else s for s in size)

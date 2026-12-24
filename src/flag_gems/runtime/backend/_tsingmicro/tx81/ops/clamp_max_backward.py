@@ -23,9 +23,7 @@ from ..utils.pointwise_dynamic import pointwise_dynamic
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(
-    is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")]
-)
+@pointwise_dynamic(is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_max_backward_kernel(grad_output, x, max_value):
     x_f32 = x.to(tl.float32)
@@ -42,6 +40,6 @@ def clamp_max_backward(grad_output, self, max_value):
     The bound is rounded to self.dtype before comparing, mirroring the
     forward: ATen converts the Scalar to the element dtype first.
     """
-    logger.debug("GEMS_TSINGMICRO CLAMP_MAX_BACKWARD")
+    logger.debug("GEMS_TSINGMICRO_TX81 CLAMP_MAX_BACKWARD")
     bound = torch.tensor(max_value, dtype=self.dtype).item()
     return clamp_max_backward_kernel(grad_output, self, bound)

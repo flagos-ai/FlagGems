@@ -112,9 +112,7 @@ class LogaddexpFunction(torch.autograd.Function):
         need_self, need_other = ctx.needs_input_grad
         grad_self = grad_other = None
         if need_self and need_other:
-            grad_self, grad_other = logaddexp_backward_func(
-                grad_output, self_, other_
-            )
+            grad_self, grad_other = logaddexp_backward_func(grad_output, self_, other_)
         elif need_self:
             grad_self = logaddexp_backward_func(grad_output, self_, other_)[0]
         elif need_other:

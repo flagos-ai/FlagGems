@@ -349,9 +349,7 @@ _STRIDED_BLOCK = 1024
 
 def _fill_target_allows_flat_store(target):
     """Return True when the flat-offset store kernel can write ``target``."""
-    return target.is_contiguous() or torch.ops.aten.is_non_overlapping_and_dense(
-        target
-    )
+    return target.is_contiguous() or torch.ops.aten.is_non_overlapping_and_dense(target)
 
 
 def _check_out_not_overlapping(out):

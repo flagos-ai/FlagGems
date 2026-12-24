@@ -13,8 +13,10 @@
 # limitations under the License.
 
 from .__ilshift__ import __ilshift__
+from ._amp_update_scale_ import _amp_update_scale_
 from ._masked_scale import _masked_scale
 from ._resize_output import _resize_output
+from ._weight_norm import _weight_norm
 from .abs import abs, abs_
 from .acos import acos
 from .acosh import acosh, acosh_
@@ -202,6 +204,7 @@ from .randn_like import randn_like
 from .reciprocal import reciprocal, reciprocal_
 from .relu import relu, relu_
 from .remainder import remainder, remainder_
+
 # repeat_backward is specialised as well: the shared implementation's constexpr
 # grad-stride tuple and tl.constexpr branch are kept in the backend kernel.
 from .repeat import repeat, repeat_backward
@@ -274,12 +277,14 @@ from .zeros_like import zeros_like
 
 __all__ = [
     "__ilshift__",
+    "_amp_update_scale_",
     "_index_put_impl_",
     "_masked_scale",
     "_resize_output",
     "_unique2",
     "_upsample_bicubic2d_aa",
     "_upsample_bicubic2d_aa_backward",
+    "_weight_norm",
     "abs",
     "abs_",
     "acos",

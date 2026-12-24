@@ -488,10 +488,7 @@ def to_reference(inp, upcast=False):
     ref_inp = inp
     # torch_txda cannot convert Byte (uint8) to float, which breaks both the
     # device reference and torch.isclose on uint8; compare those on CPU.
-    if (
-        flag_gems.vendor_name == "tsingmicro"
-        and inp.dtype == torch.uint8
-    ):
+    if flag_gems.vendor_name == "tsingmicro" and inp.dtype == torch.uint8:
         ref_inp = ref_inp.to("cpu")
     if TO_CPU:
         ref_inp = ref_inp.to("cpu")

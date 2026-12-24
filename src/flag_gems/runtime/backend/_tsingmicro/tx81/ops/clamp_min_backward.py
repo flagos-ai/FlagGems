@@ -23,9 +23,7 @@ from ..utils.pointwise_dynamic import pointwise_dynamic
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(
-    is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")]
-)
+@pointwise_dynamic(is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_min_backward_kernel(grad_output, x, min_value):
     x_f32 = x.to(tl.float32)
@@ -43,6 +41,6 @@ def clamp_min_backward(grad_output, self, min_value):
     forward: ATen converts the Scalar to the element dtype first, so an
     element that equals the rounded bound keeps its gradient.
     """
-    logger.debug("GEMS_TSINGMICRO CLAMP_MIN_BACKWARD")
+    logger.debug("GEMS_TSINGMICRO_TX81 CLAMP_MIN_BACKWARD")
     bound = torch.tensor(min_value, dtype=self.dtype).item()
     return clamp_min_backward_kernel(grad_output, self, bound)

@@ -56,9 +56,7 @@ class Rad2DegFunction(torch.autograd.Function):
         if not ctx.needs_input_grad[0]:
             return None
         if grad_output.shape != ctx.x_shape:
-            raise RuntimeError(
-                "rad2deg_backward: grad_output and x must share a shape"
-            )
+            raise RuntimeError("rad2deg_backward: grad_output and x must share a shape")
         return rad2deg_backward(grad_output)
 
 
@@ -91,11 +89,7 @@ def rad2deg_backward(grad_output: torch.Tensor, x: torch.Tensor = None):
                 "rad2deg_backward: grad_output and x must share a device"
             )
         if grad_output.dtype != x.dtype:
-            raise RuntimeError(
-                "rad2deg_backward: grad_output and x must share a dtype"
-            )
+            raise RuntimeError("rad2deg_backward: grad_output and x must share a dtype")
         if grad_output.shape != x.shape:
-            raise RuntimeError(
-                "rad2deg_backward: grad_output and x must share a shape"
-            )
+            raise RuntimeError("rad2deg_backward: grad_output and x must share a shape")
     return rad2deg_backward_kernel(grad_output)

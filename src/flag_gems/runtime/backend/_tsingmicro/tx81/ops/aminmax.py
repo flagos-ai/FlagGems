@@ -21,11 +21,12 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
-from .contiguous import contiguous
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.limits import get_dtype_max, get_dtype_min
+
+from .contiguous import contiguous
 
 logger = logging.getLogger(__name__)
 
@@ -425,7 +426,7 @@ def _aminmax_impl(inp, dim=None, keepdim=False, *, out=None):
 
 
 def aminmax(inp, dim=None, keepdim=False, *, out=None):
-    logger.debug("GEMS_TSINGMICRO AMINMAX")
+    logger.debug("GEMS_TSINGMICRO_TX81 AMINMAX")
     if out is None and torch.is_grad_enabled() and inp.requires_grad:
         return AminmaxFunction.apply(inp, dim, keepdim)
     return _aminmax_impl(inp, dim=dim, keepdim=keepdim, out=out)
