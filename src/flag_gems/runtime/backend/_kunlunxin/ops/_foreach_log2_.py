@@ -62,6 +62,52 @@ from ._foreach_math import _foreach_log2_ as _executor_foreach_log2_
 _MAX_FUSED = 16
 _LOG2E = 1.4426950408889634
 
+# C++ helper bumps every list element once (including a tensor repeated in the
+# list or two views of the same storage), matching ATen's per-item in-place
+# version semantics.  The NPU torch build does not bump versions for
+# ``_foreach_log2_`` on its own, so the override owns the bump.
+_increment_version = getattr(torch._C, "_increment_version", None)
+
+
+def _mark_written(tensors):
+    if _increment_version is not None:
+        _increment_version(tensors)
+    else:
+        for t in tensors:
+            torch.autograd.graph.increment_version(t)
+
+
+def _has_alias(tensors):
+    """True when two tensors in the list can address the same memory.
+
+    The fused multi-tensor kernel and the shared executor launch programs for
+    all list entries concurrently, so aliased entries would race.  Comparing
+    storage spans (conservatively for views) lets the caller fall back to the
+    ordered per-tensor path, where a duplicate tensor or overlapping views are
+    applied sequentially exactly as ATen does.
+    """
+    spans_by_device = {}
+    for t in tensors:
+        if t.numel() == 0:
+            continue
+        if t.is_contiguous():
+            start = t.data_ptr()
+            end = start + t.numel() * t.element_size()
+        else:
+            storage = t.untyped_storage()
+            start = storage.data_ptr()
+            end = start + storage.nbytes()
+        spans_by_device.setdefault(t.device, []).append((start, end))
+    for spans in spans_by_device.values():
+        if len(spans) < 2:
+            continue
+        spans.sort()
+        for i in range(1, len(spans)):
+            if spans[i][0] < spans[i - 1][1]:
+                return True
+    return False
+
+
 # The fused kernel addresses at most four effective strides and computes in
 # fp32, so only these dtypes take that path; everything else (complex, float64,
 # integral promotion) keeps the executor's exact policy.
@@ -295,8 +341,10 @@ def _run_one(t):
 
 
 def run(self, *extra):
-    if isinstance(self, (list, tuple)):
+    if isinstance(self, list):
         tensors = self
+    elif isinstance(self, (list, tuple)):
+        tensors = list(self)
     else:
         tensors = [self]
         tensors.extend(extra)
@@ -314,9 +362,24 @@ def run(self, *extra):
     # it up front keeps a partially-mutated list from being observable when the
     # executor is about to reject the call.
     device = head.device
+    needs_executor = False
     for t in tensors:
         if t.device != device or not _handled_by_fused(t):
-            return _executor_foreach_log2_(tensors)
+            needs_executor = True
+            break
+    if needs_executor:
+        # Aliased entries would race in the executor's grouped launch; keep the
+        # ATen list-order semantics with one ordered call per tensor.
+        if count > 1 and _has_alias(tensors):
+            for t in tensors:
+                if t.device == device and _handled_by_fused(t):
+                    _run_one(t)
+                else:
+                    _executor_foreach_log2_([t])
+        else:
+            _executor_foreach_log2_(tensors)
+        _mark_written(tensors)
+        return None
     # Launch overhead only dominates while the whole call is tiny; above that a
     # plain single-pointer kernel is marginally better.
     fused = (
@@ -327,10 +390,22 @@ def run(self, *extra):
         and head.is_contiguous()
     )
     if fused:
+        ptrs = []
         for t in tensors:
             if t.dtype is not dt or t.numel() != n or not t.is_contiguous():
                 fused = False
                 break
+            ptrs.append(t.data_ptr())
+        if fused:
+            # Adjacent/overlapping address ranges (a repeated tensor or two
+            # views of one storage) must run in list order, not as concurrent
+            # grid programs that would each read the pre-write value.
+            ptrs.sort()
+            span = n * head.element_size()
+            for p0, p1 in zip(ptrs, ptrs[1:]):
+                if p1 - p0 < span:
+                    fused = False
+                    break
     if fused:
         block, warps = _cfg(n)
         args = list(tensors)
@@ -338,6 +413,7 @@ def run(self, *extra):
         _log2_multi[((n + block - 1) // block, count)](
             *args, n, NT=count, BLOCK=block, EVEN=(n % block) == 0, num_warps=warps
         )
+        _mark_written(tensors)
         return None
     for t in tensors:
         if not t.is_floating_point():
@@ -345,6 +421,7 @@ def run(self, *extra):
                 "result type Float can't be cast to the desired output type"
             )
         _run_one(t)
+    _mark_written(tensors)
     return None
 
 
