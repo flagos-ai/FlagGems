@@ -161,6 +161,14 @@ else:
     _quantile_config = (("quantile", quantile),)
 
 
+def _can_register_values_coo():
+    # The Autograd key is shared with compressed layouts. Keep native values()
+    # for every layout unless we can delegate those calls to the original kernel.
+    from flag_gems.ops.values_coo import capture_native_values_kernel
+
+    return capture_native_values_kernel(AUTOGRAD_BACKEND_DISPATCH_KEY)
+
+
 # Autograd fallthrough: the CosFunction wrapper owns the differentiable path.
 # Without it the device-key override drops ATen's autograd formula and
 # torch.cos() takes the native backward. Only an implementation that builds
@@ -3503,6 +3511,15 @@ _FULL_CONFIG = (
     ("upsample_trilinear3d", upsample_trilinear3d),
     ("upsample_trilinear3d_backward", upsample_trilinear3d_backward),
     ("value_selecting_reduction_backward", value_selecting_reduction_backward),
+    # Autograd-key override: ``aten::values`` on a sparse COO tensor is a
+    # differentiable view whose ATen backward is the C++ ``ValuesBackward0``.
+    # ``values_coo`` replaces it and routes the VJP to
+    # ``flag_gems.values_backward``. The key must be Autograd (not the device
+    # key): ``ADInplaceOrView`` runs first and would reject an output that
+    # already carries autograd metadata. There is deliberately no
+    # "values_backward" entry: ATen has no ``aten::values_backward`` schema, so
+    # the backward kernel is reached only through ``_ValuesFunction.backward``.
+    ("values", values_coo, _can_register_values_coo, (AUTOGRAD_BACKEND_DISPATCH_KEY,)),
     ("values_copy", values_copy, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("values_copy.out", values_copy_out, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("vander", vander),

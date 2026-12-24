@@ -26456,6 +26456,23 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: values_backward
+  description: The backward computation of `values()` on a coalesced sparse COO tensor,
+    exercised through the autograd of the forward operator. ATen has no
+    `values_backward` schema, so this is reached via `_ValuesFunction.backward` in
+    `flag_gems.ops.values_coo` (registered at the Autograd key of `aten::values`)
+    rather than a standalone dispatch entry. The gradient w.r.t. the sparse input
+    reuses its `indices()` and stores a copy of the dense upstream gradient as its
+    `values()`.
+  for:
+  - values
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6.0'
 - id: values_copy
   description: 'Returns a fresh non-aliasing copy of the stored values of a compressed
     sparse tensor (CSR/CSC/BSR/BSC).
