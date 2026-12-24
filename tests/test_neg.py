@@ -83,3 +83,16 @@ def test_neg_bf16_preserves_signed_zero():
     res_out = flag_gems.neg(inp)
 
     assert torch.equal(res_out.cpu().view(torch.int16), ref_out.cpu().view(torch.int16))
+
+
+@pytest.mark.neg_
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="KLX eager mutation")
+def test_neg_inplace_saved_constant():
+    x = torch.ones(16, device=flag_gems.device)
+    w = torch.ones_like(x, requires_grad=True)
+    loss = (w * x).sum()
+    version = x._version
+    flag_gems.neg_(x)
+    assert x._version == version + 1
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        loss.backward()

@@ -482,5 +482,8 @@ def neg_(A):
         return torch.ops.flag_gems._kunlunxin_neg_inplace_graph_v1.default(A)
     logger.debug("GEMS_KUNLUNXIN NEG_")
     if A.is_floating_point() and A.is_contiguous():
-        return _neg_into(A, A, tuple(A.shape), True)
-    return neg_func(A, out0=A)
+        result = _neg_into(A, A, tuple(A.shape), True)
+    else:
+        result = neg_func(A, out0=A)
+    torch.autograd.graph.increment_version(A)
+    return result
