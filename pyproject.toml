@@ -356,6 +356,10 @@ thead = [
 
 # Test packages
 test = [
+    # torch.library.opcheck imports torch.testing._internal.optests, whose
+    # inductor codecache path imports torch.utils._filelock; runtime images
+    # that install torch with --no-deps do not provide this transitive dep.
+    "filelock>=3.12.0,<4.0.0",
     "distro==1.9.0",
     "coverage==7.15.2",
     "openpyxl==3.1.5",
