@@ -108,6 +108,18 @@ single_dim_shapes: &single_dim_shapes
     - [65536]
   shape_desc: "M"
 
+baddbmm_backward:
+  # Mirrors the shared benchmark/core_shapes.yaml entry. Without this
+  # op-level key the MRO fallback resolves Benchmark (2-element shapes) and
+  # the "batch, m, k, n = shape" destructuring in the input_fn fails with
+  # "not enough values to unpack (expected 4, got 2)".
+  shapes:
+    - [2, 16, 32, 24]
+    - [4, 64, 64, 64]
+    - [4, 128, 256, 128]
+    - [8, 256, 256, 256]
+  shape_desc: "backward input shape"
+
 cdist_backward:
   shapes:
     - [2, 16, 32]

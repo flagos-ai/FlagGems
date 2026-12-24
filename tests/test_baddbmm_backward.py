@@ -23,6 +23,29 @@ from flag_gems.runtime import torch_device_fn
 from . import accuracy_utils as utils
 
 
+def reference_tensors(inputs):
+    """Independent leaf tensors carrying the same values as ``inputs``.
+
+    Kunlunxin's native device ``baddbmm`` rejects zero-size GEMMs (cublas
+    fc_batch asserts), and its device bf16 GEMM/bias path rounds with much
+    larger error than the fp32-accumulating kernels (so the device graph is
+    not a valid reference in either ``--ref cpu`` or the default device-ref
+    mode). Build the reference graph on the CPU from the same values; the
+    candidate still runs on the device with the original inputs. Other
+    vendors keep the original device-reference behavior.
+    """
+    if flag_gems.vendor_name == "kunlunxin":
+        return [x.detach().to("cpu").requires_grad_() for x in inputs]
+    return [x.detach().clone().requires_grad_() for x in inputs]
+
+
+def reference_grad(grad, reference):
+    """Match an incoming gradient to the device of the reference graph."""
+    if reference.device.type == "cpu" and grad.device.type != "cpu":
+        return grad.detach().to("cpu")
+    return grad
+
+
 def compare_gradients(
     actual_out, expected_out, inputs, refs, dtype, reduce_dim=1, forward_reference=None
 ):
@@ -35,11 +58,18 @@ def compare_gradients(
         reduce_dim=reduce_dim,
         equal_nan=True,
     )
-    grad = torch.randn(
-        (*actual_out.shape, 2), device=actual_out.device, dtype=actual_out.dtype
-    )[..., 1]
-    actual = torch.autograd.grad(actual_out, inputs, grad)
-    expected = torch.autograd.grad(expected_out, refs, grad)
+    if expected_out.device.type == "cpu":
+        # Same upstream gradient values on both sides; the reference graph
+        # needs its own CPU copy.
+        grad = torch.randn((*actual_out.shape, 2), dtype=expected_out.dtype)[..., 1]
+        actual = torch.autograd.grad(actual_out, inputs, grad.to(actual_out.device))
+        expected = torch.autograd.grad(expected_out, refs, grad)
+    else:
+        grad = torch.randn(
+            (*actual_out.shape, 2), device=actual_out.device, dtype=actual_out.dtype
+        )[..., 1]
+        actual = torch.autograd.grad(actual_out, inputs, grad)
+        expected = torch.autograd.grad(expected_out, refs, grad)
     for got, want, source in zip(actual, expected, inputs):
         assert got.shape == source.shape
         assert got.dtype == source.dtype
@@ -78,7 +108,7 @@ def test_baddbmm_backward(dtype, shape, strided, scalars):
     inputs = [tensor((batch, m, k)), tensor((batch, k, n))]
     inputs.insert(0, tensor((n,)))
     kwargs = {"alpha": scalars[0], "beta": scalars[1]}
-    refs = [x.detach().clone().requires_grad_() for x in inputs]
+    refs = reference_tensors(inputs)
     output = flag_gems.baddbmm(*inputs, **kwargs)
     reference = torch.baddbmm(*refs, **kwargs)
     compare_gradients(
@@ -180,24 +210,26 @@ NAMES = [pytest.param("baddbmm", marks=[pytest.mark.baddbmm_backward])]
 MATRICES = NAMES
 
 
-def build(name, dtype, shape=(2, 17, 31, 23)):
+def build_reference(name, inputs):
+    """Reference forward graph carrying the same values as ``inputs``."""
+    refs = reference_tensors(inputs)
+    return getattr(torch, name)(*refs, alpha=0.3, beta=0.7), refs
+
+
+def build(name, dtype, shape=(2, 17, 31, 23), *, with_reference=True):
 
     def rand(s):
         return torch.randn(s, device=flag_gems.device, dtype=dtype, requires_grad=True)
 
     batch, m, k, n = shape
     inputs = [rand((batch, m, k)), rand((batch, k, n))]
-    kwargs = {}
     inputs.insert(0, rand((n,)))
-    kwargs = dict(alpha=0.3, beta=0.7)
-    refs = [x.detach().clone().requires_grad_() for x in inputs]
-    return (
-        getattr(flag_gems, name)(*inputs, **kwargs),
-        getattr(torch, name)(*refs, **kwargs),
-        inputs,
-        refs,
-        max(1, batch * m, m, n, k),
-    )
+    out = getattr(flag_gems, name)(*inputs, alpha=0.3, beta=0.7)
+    reduction = max(1, batch * m, m, n, k)
+    if not with_reference:
+        return out, None, inputs, None, reduction
+    ref, refs = build_reference(name, inputs)
+    return out, ref, inputs, refs, reduction
 
 
 def compare(actual, expected, dtype, reduce_dim):
@@ -215,7 +247,9 @@ def test_cached_numeric_backward_uses_new_gradients(name, dtype):
         )
         grad = grad[..., 1] if strided else grad
         actual = torch.autograd.grad(out, inputs, grad, retain_graph=True)
-        expected = torch.autograd.grad(ref, refs, grad, retain_graph=True)
+        expected = torch.autograd.grad(
+            ref, refs, reference_grad(grad, ref), retain_graph=True
+        )
         compare(actual, expected, dtype, reduction)
 
 
@@ -229,9 +263,35 @@ def test_matrix_backward_full_benchmark_sizes(name, dtype, shape):
     grad = torch.randn_like(out)
     compare(
         torch.autograd.grad(out, inputs, grad),
-        torch.autograd.grad(ref, refs, grad),
+        torch.autograd.grad(ref, refs, reference_grad(grad, ref)),
         dtype,
         reduction,
+    )
+
+
+@pytest.mark.parametrize("name", MATRICES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "shape", [(2, 16, 32, 24), (4, 64, 64, 64), (4, 128, 256, 128), (8, 256, 256, 256)]
+)
+@pytest.mark.parametrize("scalars", [(1.0, 1.0), (0.25, 0.5)])
+def test_matrix_backward_fused_bias_path(name, dtype, shape, scalars):
+    batch, m, k, n = shape
+
+    def rand(s):
+        return torch.randn(s, device=flag_gems.device, dtype=dtype, requires_grad=True)
+
+    inputs = [rand((n,)), rand((batch, m, k)), rand((batch, k, n))]
+    refs = reference_tensors(inputs)
+    kwargs = {"alpha": scalars[0], "beta": scalars[1]}
+    out = getattr(flag_gems, name)(*inputs, **kwargs)
+    ref = getattr(torch, name)(*refs, **kwargs)
+    grad = torch.randn_like(out)
+    compare(
+        torch.autograd.grad(out, inputs, grad),
+        torch.autograd.grad(ref, refs, reference_grad(grad, ref)),
+        dtype,
+        max(1, batch * m, m, n, k),
     )
 
 
@@ -250,7 +310,7 @@ def test_matrix_backward_saved_tensor_hooks_restore_strides(name, dtype):
         out, ref, inputs, refs, reduction = build(name, dtype)
         grad = torch.randn_like(out)
         actual = torch.autograd.grad(out, inputs, grad)
-        expected = torch.autograd.grad(ref, refs, grad)
+        expected = torch.autograd.grad(ref, refs, reference_grad(grad, ref))
     compare(actual, expected, dtype, reduction)
 
 
@@ -271,7 +331,9 @@ def test_matrix_backward_single_matrix_requires_grad(name, dtype, needs):
     incoming = torch.randn_like(out)
     compare(
         torch.autograd.grad(out, [x for x in inputs if x.requires_grad], incoming),
-        torch.autograd.grad(ref, [x for x in refs if x.requires_grad], incoming),
+        torch.autograd.grad(
+            ref, [x for x in refs if x.requires_grad], reference_grad(incoming, ref)
+        ),
         dtype,
         reduction,
     )
@@ -286,9 +348,9 @@ def test_baddbmm_backward_bias_layout_cache(dtype, needs):
             torch.randn(s, device=flag_gems.device, dtype=dtype, requires_grad=need)
             for (s, need) in zip([shape, (2, 17, 31), (2, 31, 23)], needs)
         ]
-        refs = [
-            x.detach().clone().requires_grad_(need) for (x, need) in zip(tensors, needs)
-        ]
+        refs = reference_tensors(tensors)
+        for ref_tensor, need in zip(refs, needs):
+            ref_tensor.requires_grad_(need)
         out = flag_gems.baddbmm(*tensors, alpha=0.3, beta=0.7)
         ref = torch.baddbmm(*refs, alpha=0.3, beta=0.7)
         incoming = torch.randn_like(out)
@@ -296,7 +358,7 @@ def test_baddbmm_backward_bias_layout_cache(dtype, needs):
             out, [x for x in tensors if x.requires_grad], incoming
         )
         expected = torch.autograd.grad(
-            ref, [x for x in refs if x.requires_grad], incoming
+            ref, [x for x in refs if x.requires_grad], reference_grad(incoming, ref)
         )
         assert [x.shape for x in actual] == [x.shape for x in expected]
         compare(actual, expected, dtype, 34)
@@ -310,13 +372,26 @@ def test_numeric_backward_cached_launch_uses_forward_stream(name, dtype, monkeyp
     warm, _, inputs, _, _ = build(name, dtype)
     torch.autograd.grad(warm, inputs, torch.ones_like(warm))
     stream = torch_device_fn.Stream(device=warm.device)
-    with torch_device_fn.stream(stream):
-        out, ref, inputs, refs, reduction = build(name, dtype)
-        incoming = torch.ones_like(out)
-        forward_stream = triton.runtime.driver.active.get_current_stream(
-            warm.device.index
-        )
-    stream.synchronize()
+    if flag_gems.vendor_name == "kunlunxin":
+        # Keep the CPU reference graph (including its device-to-host input
+        # copies) off the forward side stream; only the candidate's device
+        # work belongs on the stream under test.
+        with torch_device_fn.stream(stream):
+            out, _, inputs, _, reduction = build(name, dtype, with_reference=False)
+            incoming = torch.ones_like(out)
+            forward_stream = triton.runtime.driver.active.get_current_stream(
+                warm.device.index
+            )
+        stream.synchronize()
+        ref, refs = build_reference(name, inputs)
+    else:
+        with torch_device_fn.stream(stream):
+            out, ref, inputs, refs, reduction = build(name, dtype)
+            incoming = torch.ones_like(out)
+            forward_stream = triton.runtime.driver.active.get_current_stream(
+                warm.device.index
+            )
+        stream.synchronize()
     caller = torch_device_fn.current_stream()
     original = triton.runtime.driver.active.get_current_stream
     launches = []
@@ -331,7 +406,7 @@ def test_numeric_backward_cached_launch_uses_forward_stream(name, dtype, monkeyp
     assert torch_device_fn.current_stream() == caller
     stream.synchronize()
     assert launches and all(raw == forward_stream for _, raw in launches)
-    expected = torch.autograd.grad(ref, refs, incoming)
+    expected = torch.autograd.grad(ref, refs, reference_grad(incoming, ref))
     compare(actual, expected, dtype, reduction)
 
 
@@ -341,10 +416,19 @@ def test_numeric_backward_cached_launch_uses_forward_stream(name, dtype, monkeyp
 @pytest.mark.parametrize("strided", [False, True])
 @pytest.mark.parametrize("tf32", [False, True])
 @pytest.mark.parametrize("scalars", [(1.0, 1.0), (0.25, 0.5), (1.0, 0.0)])
-def test_backward_matches_cpu_fp64_with_tf32(
-    dtype, shape, strided, tf32, monkeypatch, scalars
-):
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", tf32)
+def test_backward_matches_cpu_fp64_with_tf32(dtype, shape, strided, tf32, scalars):
+    # pytest's monkeypatch.undo() deletes the attribute when the old value is
+    # not in the module __dict__; torch's backend flag is stored dynamically,
+    # so save and restore it explicitly instead.
+    previous_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = tf32
+    try:
+        _check_backward_matches_cpu_fp64(dtype, shape, strided, scalars)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous_tf32
+
+
+def _check_backward_matches_cpu_fp64(dtype, shape, strided, scalars):
     generator = torch.Generator().manual_seed(2)
     batch, m, k, n = shape
 
