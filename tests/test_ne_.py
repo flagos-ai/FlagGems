@@ -46,6 +46,15 @@ def test_ne__low_precision(shape, dtype):
     # kernel stores the boolean result back through a float32 relay, so the
     # reference runs the comparison on the exact fp8 values and the 0/1
     # result is compared after casting back to the self dtype.
+    if (
+        flag_gems.vendor_name == "enflame"
+        and dtype in utils.FP8_DTYPES
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "enflame device-side aten::ne_.Tensor aborts on float8 tensors; "
+            "the CPU reference covers this case"
+        )
     if dtype == torch.uint8:
         inp1 = torch.randint(0, 10, shape, dtype=dtype, device=flag_gems.device)
         inp2 = torch.randint(0, 10, shape, dtype=dtype, device=flag_gems.device)
@@ -89,6 +98,15 @@ def test_ne_scalar_(shape, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES + utils.FP8_DTYPES)
 def test_ne_scalar__low_precision(shape, dtype):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and dtype in utils.FP8_DTYPES
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "enflame device-side aten::ne_.Scalar aborts on float8 tensors; "
+            "the CPU reference covers this case"
+        )
     if dtype == torch.uint8:
         inp = torch.randint(1, 10, shape, dtype=dtype, device=flag_gems.device)
     else:

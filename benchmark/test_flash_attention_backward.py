@@ -53,6 +53,16 @@ def _ascend_missing_flash_kernel(op):
 
 @pytest.fixture
 def flash_backward_baseline(monkeypatch):
+    if flag_gems.vendor_name == "enflame":
+        monkeypatch.setattr(base.Config, "skip_native", True)
+        monkeypatch.setattr(
+            base.Config,
+            "native_baseline_skip_reason",
+            "torch_gcu has no PrivateUse1 kernel for "
+            "aten::_flash_attention_backward, so only the Triton candidate "
+            "is benchmarked",
+        )
+        return
     for op in ("flash_attention_forward", "flash_attention_backward"):
         if _ascend_missing_flash_kernel(op):
             monkeypatch.setattr(base.Config, "skip_native", True)
@@ -123,7 +133,13 @@ def sdp_flash_attn_forward_native(
 
     scale = softmax_scale if softmax_scale is not None else (1.0 / math.sqrt(D))
 
-    output, lse, rng_state, _, _ = torch.ops.aten._flash_attention_forward(
+    # GCU aten _flash_attention_forward returns rng_state=None, so use the
+    # FlagGems forward to build the saved backward state on enflame.
+    if flag_gems.vendor_name == "enflame":
+        forward = flag_gems.flash_attention_forward
+    else:
+        forward = torch.ops.aten._flash_attention_forward
+    output, lse, rng_state, _, _ = forward(
         Q_fa,
         K_fa,
         V_fa,
@@ -456,10 +472,6 @@ def _flash_attn_bwd_gems(
 
 
 @pytest.mark.usefixtures("flash_backward_baseline")
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
 @pytest.mark.flash_attention_backward
 @pytest.mark.parametrize("causal", (False, True), ids=("noncausal", "causal"))
 @pytest.mark.parametrize("head_size", _SAFE_HEAD_SIZES, ids=lambda dim: f"d{dim}")
@@ -591,10 +603,6 @@ def _flash_family_param(family, index, case):
 
 @pytest.mark.flash_attention_backward
 @pytest.mark.usefixtures("flash_backward_baseline")
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
 @pytest.mark.parametrize(
     "family,case_index",
     [
