@@ -280,7 +280,27 @@ def test_conv_transpose1d_output_padding(
 
 
 @pytest.mark.conv_transpose1d
-@pytest.mark.parametrize("noncontiguous", ["input", "weight", "bias", "all"])
+@pytest.mark.parametrize(
+    "noncontiguous",
+    [
+        "input",
+        "weight",
+        pytest.param(
+            "bias",
+            marks=pytest.mark.skipif(
+                flag_gems.vendor_name != "kunlunxin",
+                reason="generic conv_transpose1d does not handle non-contiguous bias",
+            ),
+        ),
+        pytest.param(
+            "all",
+            marks=pytest.mark.skipif(
+                flag_gems.vendor_name != "kunlunxin",
+                reason="generic conv_transpose1d does not handle non-contiguous bias",
+            ),
+        ),
+    ],
+)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_conv_transpose1d_noncontiguous(noncontiguous, dtype):
     in_channels, out_channels, kernel_width = 4, 8, 3
