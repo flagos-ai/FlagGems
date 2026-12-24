@@ -891,3 +891,13 @@ softplus_backward_out:
     - [16, 16, 64, 64]
     - [32, 64, 64, 128]
   shape_desc: "N, C, H, W (backward input shape)"
+
+# log_softmax_out benchmark uses GenericBenchmarkExcluse1D; the platform file
+# replaces the generic one wholesale, so pin the same shape set explicitly.
+log_softmax_out:
+  shapes:
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+    - [64, 512, 512]
+  shape_desc: "(B), M, N"
