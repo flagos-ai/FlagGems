@@ -50,6 +50,7 @@ from .consts import (
 )
 from .gemm_shapes import blas_cases, input_metadata
 from .reference import reference_failure
+from .utils import randn, randn_like
 
 torch_backend_device = flag_gems.runtime.torch_backend_device
 torch_device_fn = flag_gems.runtime.torch_device_fn
@@ -396,7 +397,7 @@ class Benchmark:
         xs = None
         if self.is_backward:
             out = fn()
-            dout = torch.randn_like(out)
+            dout = randn_like(out)
             # fn = lambda: out.backward(dout, retain_graph=True)
             xs = list(filter(lambda x: torch.is_tensor(x) and x.requires_grad, args))
             fn = lambda: torch.autograd.grad(
@@ -1579,7 +1580,7 @@ class TexGluBackwardBenchmark(TexGluBenchmark):
             out_shape = list(shape)
             out_shape[-1] = out_shape[-1] // 2
 
-            grad_out = torch.randn(out_shape, dtype=dtype, device=self.device)
+            grad_out = randn(out_shape, dtype=dtype, device=self.device)
 
             yield grad_out, inp, None
 
@@ -1609,7 +1610,7 @@ class TexGluBackwardBenchmark(TexGluBenchmark):
         plan = case.builder_args[0]
         shape, grad_out_shape = plan.builder_args
         inp = generate_tensor_input(shape, case.dtype, self.device)
-        grad_out = torch.randn(grad_out_shape, dtype=case.dtype, device=self.device)
+        grad_out = randn(grad_out_shape, dtype=case.dtype, device=self.device)
         return grad_out, inp, plan.params["quantizer"]
 
     def get_tflops(self, op, *args, **kwargs):
@@ -1957,7 +1958,7 @@ def generate_tensor_input(shape, dtype, device):
     elif dtype in consts.BOOL_DTYPES:
         return torch.randint(0, 2, size=shape, dtype=dtype, device="cpu").to(device)
     elif dtype in consts.COMPLEX_DTYPES:
-        return torch.randn(shape, dtype=dtype, device=device)
+        return randn(shape, dtype=dtype, device=device)
 
 
 def binary_input_fn(shape, cur_dtype, device):

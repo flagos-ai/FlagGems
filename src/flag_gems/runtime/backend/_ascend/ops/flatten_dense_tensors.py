@@ -27,11 +27,15 @@ cumulative tile count) scalars and picks its slot with a uniform scalar
 branch, so a 7-tensor call costs one kernel instead of seven.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton in this env)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_GRID = 65535
 _SLOTS = 8
@@ -471,6 +475,7 @@ def _copy_one_into(dst, dst_off, t, blk=4096):
 
 # ---------------------------------------------------------------- entry
 def flatten_dense_tensors(tensors):
+    logger.debug("GEMS_ASCEND FLATTEN_DENSE_TENSORS")
     if isinstance(tensors, torch.Tensor):
         ts = [tensors]
     else:
