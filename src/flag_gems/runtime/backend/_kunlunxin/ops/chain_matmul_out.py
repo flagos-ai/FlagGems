@@ -98,6 +98,11 @@ def _bf16_mm(a, b, out=None):
             if out is None
             else out
         )
+    if not k:
+        if out is None:
+            return torch.zeros((m, n), dtype=torch.bfloat16, device=a.device)
+        out.zero_()
+        return out
     res32 = torch.empty((m, n), dtype=torch.float32, device=a.device)
     c, needs_copy = _padded_or_direct(
         a, b, res32, m, k, n, _block_m(m), _block_n(n), tl.float32, a.device
@@ -113,6 +118,8 @@ def _bf16_mm(a, b, out=None):
 def _mm(a, b):
     if a.dtype == torch.bfloat16:
         return _bf16_mm(a, b)
+    if not a.shape[1]:
+        return torch.zeros((a.shape[0], b.shape[1]), dtype=a.dtype, device=a.device)
     return mm(a, b)
 
 
@@ -205,6 +212,11 @@ def _node(a, b, out):
         )
     if a.dtype == torch.bfloat16:
         return _bf16_mm(a, b, out)
+    if not k:
+        if out is None:
+            return torch.zeros((m, n), dtype=a.dtype, device=a.device)
+        out.zero_()
+        return out
     cfg = _TUNED_SQUARE.get((a.dtype, m)) if m == n == k else None
     if (
         cfg is not None
