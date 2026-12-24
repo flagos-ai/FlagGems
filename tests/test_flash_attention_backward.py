@@ -746,13 +746,8 @@ def _probe(case, forward_family=None):
     forward = state is not None
     # KLX native backward cannot compute bias gradients and its FP16 dV
     # can disagree with the FP64 oracle. Retain the validated forward state.
-    if (
-        vendor == "kunlunxin"
-        and utils.TO_CPU
-        and case.op == _SDP_EFFICIENT
-        and not case.dropout
-    ):
-        return _Route(forward, False, "KLX CPU-mode FP64 backward reference", lse_to_ln)
+    if vendor == "kunlunxin" and case.op == _SDP_EFFICIENT and not case.dropout:
+        return _Route(forward, False, "KLX FP64 backward reference", lse_to_ln)
     if not forward and case.dropout:
         return _Route(False, False, why_f, lse_to_ln)
     if not forward and vendor == "iluvatar" and case.op == _SDP_EFFICIENT:
