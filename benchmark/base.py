@@ -1512,8 +1512,8 @@ class TexGluBenchmark(Benchmark):
 
     def set_more_shapes(self):
         # Last dim must be even for GLU operations to split
-        special_shapes_2d = [[1024, 2**i] for i in range(1, 20, 4)]
-        sp_shapes_3d = [[64, 64, 2**i] for i in range(1, 15, 4)]
+        special_shapes_2d = [(1024, 2**i) for i in range(1, 20, 4)]
+        sp_shapes_3d = [(64, 64, 2**i) for i in range(1, 15, 4)]
 
         return special_shapes_2d + sp_shapes_3d
 
