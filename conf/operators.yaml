@@ -23734,6 +23734,17 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: special_ndtri_backward
+  description: First-order gradient of torch.special.ndtri through autograd.
+  for:
+  - special_ndtri
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: special_psi
   description: 'Computes the digamma function (psi) of `input` element-wise, the logarithmic
     derivative of the gamma function.

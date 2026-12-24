@@ -3282,7 +3282,16 @@ _FULL_CONFIG = (
     ("special_modified_bessel_k1.out", special_modified_bessel_k1_out),
     ("special_multigammaln", special_multigammaln),
     ("special_ndtr", special_ndtr),
-    ("special_ndtri", special_ndtri),
+    (
+        (
+            "special_ndtri",
+            special_ndtri,
+            None,
+            (f"Autograd{backend_info.dispatch_key}",),
+        )
+        if vendor_name == "nvidia"
+        else ("special_ndtri", special_ndtri)
+    ),
     ("special_psi", special_psi),
     ("special_psi.out", special_psi_out),
     ("special_round", special_round),

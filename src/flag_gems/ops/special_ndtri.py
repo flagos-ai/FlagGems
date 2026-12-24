@@ -19,13 +19,18 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import tl_extra_shim
+from flag_gems.utils.kernel_utils import strided_offset
+
 logger = logging.getLogger(__name__)
 
 # The launch is grid-strided and every CTA runs several tiles: a CTA prologue
 # dominates the launch cost on the measured backend, so the grid is sized so
 # that each program walks ~_TARGET_ITERS tiles instead of one tile per program.
 _BLOCK = 1024
-_WARPS = 1
+_WARPS = 4 if runtime_device.vendor_name == "nvidia" else 1
 # Big inputs: fat tiles + a small persistent grid.
 _BLOCK_BIG = 16384
 _BIG_TOTAL = 1 << 20
@@ -35,12 +40,17 @@ _MIN_PROGRAMS = 64
 # so that every CTA runs several tiles of the grid-stride loop.
 _MAX_CTAS = 512
 
+_IS_NVIDIA = tl.constexpr(runtime_device.vendor_name == "nvidia")
 _INF = tl.constexpr(float("inf"))
 _NINF = tl.constexpr(float("-inf"))
 
 
 @triton.jit
 def _ndtri_math(p):
+    if _IS_NVIDIA:
+        # The exponential in the VJP amplifies forward errors in the tails.
+        return tl_extra_shim.normcdfinv(p.to(tl.float64)).to(p.dtype)
+
     # fp32 rational approximation (Acklam). The branch split is moved from
     # 0.02425 to 0.1 because the measured fp32 error of the central rational
     # branch reaches ~9e-5 near its boundary, while the symmetric tail branch
@@ -157,6 +167,11 @@ def _ndtri_strided_kernel(
         tl.store(out_ptr + offs, _ndtri_math(p), mask=mask)
 
 
+@triton.jit
+def _special_ndtri_derivative(grad, result):
+    return grad * 2.5066282746310002 * tl_extra_shim.exp(result * result * 0.5)
+
+
 def _pad8(shape, stride):
     pad = 8 - len(shape)
     return [1] * pad + [int(v) for v in shape], [0] * pad + [int(v) for v in stride]
@@ -164,6 +179,9 @@ def _pad8(shape, stride):
 
 def _pick(n):
     """(grid.x, BLOCK) for a launch over n elements; the kernel is grid-stride."""
+    if runtime_device.vendor_name == "nvidia":
+        # Keep the double-precision quantile within the register budget.
+        return (min(triton.cdiv(n, 256), 65535),), 256
     if n < _BIG_TOTAL:
         block = _BLOCK
         ctas = (n + block - 1) // block
@@ -182,14 +200,13 @@ def _pick(n):
 _SUPPORTED_DTYPES = (torch.float32, torch.float64)
 
 
-def special_ndtri(self):
-    logger.debug("GEMS SPECIAL_NDTRI")
-    if self.dtype not in _SUPPORTED_DTYPES:
+def _special_ndtri_forward(x):
+    """Raw Triton forward. No autograd tracking, no recursion."""
+    if x.dtype not in _SUPPORTED_DTYPES:
         raise NotImplementedError(
-            f"\"ndtri\" not implemented for '{self.dtype}'; supported dtypes are "
+            f"\"ndtri\" not implemented for '{x.dtype}'; supported dtypes are "
             f"{_SUPPORTED_DTYPES}"
         )
-    x = self
     dt = x.dtype
     n = x.numel()
     out = torch.empty(x.shape, dtype=dt, device=x.device)
@@ -241,3 +258,69 @@ def special_ndtri(self):
         num_warps=_WARPS,
     )
     return out
+
+
+@triton.jit
+def _special_ndtri_backward_kernel(
+    grad_ptr,
+    result_ptr,
+    out_ptr,
+    n,
+    shape: tl.constexpr,
+    grad_stride: tl.constexpr,
+    result_stride: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < n
+    grad_offset = (
+        idx if grad_stride is None else strided_offset(idx, shape, grad_stride)
+    )
+    grad = tl.load(grad_ptr + grad_offset, mask, other=0.0)
+    result_offset = (
+        idx if result_stride is None else strided_offset(idx, shape, result_stride)
+    )
+    result = tl.load(result_ptr + result_offset, mask, other=0.0)
+    tl.store(out_ptr + idx, _special_ndtri_derivative(grad, result), mask)
+
+
+def _special_ndtri_backward(grad, result):
+    out = torch.empty(grad.shape, device=grad.device, dtype=grad.dtype)
+    n = grad.numel()
+    if n:
+        with torch_device_fn.device(grad.device):
+            _special_ndtri_backward_kernel[(triton.cdiv(n, 1024),)](
+                grad,
+                result,
+                out,
+                n,
+                tuple(grad.shape),
+                None if grad.is_contiguous() else grad.stride(),
+                None if result.is_contiguous() else result.stride(),
+                1024,
+            )
+    return out
+
+
+class _SpecialNdtriFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        result = _special_ndtri_forward(x)
+        ctx.save_for_backward(result)
+        return result
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        (result,) = ctx.saved_tensors
+        return _special_ndtri_backward(grad, result)
+
+
+def special_ndtri(self):
+    logger.debug("GEMS SPECIAL_NDTRI")
+    if not (self.requires_grad and torch.is_grad_enabled()):
+        return _special_ndtri_forward(self)
+    return _SpecialNdtriFunction.apply(self)
+
+
+special_ndtri.attaches_autograd = True
