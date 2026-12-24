@@ -69,7 +69,10 @@ def to_cpu(value):
 
 
 def sort_backward_dtypes():
-    if flag_gems.vendor_name == "ascend" and not utils.fp64_is_supported:
+    # These tests compare against native torch.sort, so FP64 is usable only
+    # when the backend advertises FP64 support. MUSA can allocate FP64 tensors
+    # but its native muDNN sort has no FP64 kernel.
+    if not utils.fp64_is_supported:
         return utils.FLOAT_DTYPES
     return list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
 
@@ -214,6 +217,11 @@ def test_rank9_and_scalar_view(dtype):
         pytest.skip(
             "native torch.sort aborts on rank-9 enflame tensors; reference unavailable"
         )
+    if dtype == torch.float64 and not utils.fp64_is_supported:
+        # torch_xmlir silently narrows a float64 tensor request to float32, so
+        # the tensors below are float32 while close() casts the reference to
+        # the parametrized float64; the dtype comparison cannot hold.
+        pytest.skip("float64 requires an fp64 datapath; this device has none")
     shape = (2, 1, 2, 1, 2, 1, 2, 1, 2)
     g = torch.randn(4, 8, 2, device=flag_gems.device, dtype=dtype)[..., 1]
     x = torch.randn(shape, device=g.device, dtype=dtype, requires_grad=True)
@@ -251,6 +259,29 @@ def test_index_autograd(op, dtype, strided):
         got = torch.autograd.grad(y, inputs, g)
     for a, b in zip(got, want):
         torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+
+
+@pytest.mark.sort
+@pytest.mark.sort_backward
+@pytest.mark.parametrize("op", ["sort", "sort_stable"])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_direct_sort_api_autograd(op, dtype):
+    generator = torch.Generator().manual_seed(20261123)
+    values = torch.linspace(-1, 1, 21, dtype=dtype)[
+        torch.randperm(21, generator=generator)
+    ].reshape(3, 7)
+    x = values.to(flag_gems.device).requires_grad_()
+    reference = x.detach().clone().requires_grad_()
+    if op == "sort":
+        actual = flag_gems.sort(x, dim=-1)[0]
+    else:
+        actual = flag_gems.sort_stable(x, stable=True, dim=-1)[0]
+    expected = torch.sort(reference, dim=-1, stable=True)[0]
+    assert actual.grad_fn is not None
+    grad = torch.linspace(0.5, 2.0, 21, dtype=dtype).reshape(3, 7).to(flag_gems.device)
+    got = torch.autograd.grad(actual, x, grad)[0]
+    want = torch.autograd.grad(expected, reference, grad)[0]
+    torch.testing.assert_close(got, want, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 
 
 _test_sort_prepared_OPS = ["sort"]
@@ -306,8 +337,15 @@ def test_prepared_fresh_gradients(op, dtype, variant, layout):
     ],
 )
 def test_prepared_current_stream_and_hooks(op, monkeypatch):
+    if flag_gems.vendor_name == "kunlunxin":
+        # torch_xmlir's autograd worker thread does not inherit the caller's
+        # torch.cuda.stream() context, so Triton backward launches stay on
+        # the default stream while the test only synchronizes its custom
+        # stream.  This is the same NVIDIA-CUDA-only launcher contract that
+        # the sibling stream launcher tests guard with an nvidia skip.
+        pytest.skip("stream launcher test requires NVIDIA CUDA")
     xs, refs, y, expected = _graph("sort", torch.float32, 0)
-    device_api = torch.npu if flag_gems.vendor_name == "ascend" else torch.cuda
+    device_api = flag_gems.runtime.torch_device_fn
     stream = device_api.Stream()
     stream.wait_stream(device_api.current_stream())
     events = []

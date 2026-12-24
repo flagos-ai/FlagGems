@@ -92,11 +92,21 @@ def test_feature_alpha_dropout__identity(p, train, dtype):
 
 @pytest.mark.inplace
 @pytest.mark.feature_alpha_dropout_
-def test_feature_alpha_dropout__p_one_special_values():
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_feature_alpha_dropout__p_one_special_values(dtype):
     input = torch.tensor(
         [[[float("nan"), float("inf"), -float("inf"), -0.0, 1.0, -1.0]]],
+        dtype=dtype,
         device=flag_gems.device,
     )
+    cpu_reference = None
+    if flag_gems.vendor_name == "kunlunxin":
+        # XPU aten flushes the sign of a zero result (``-0.0 * 0`` comes back
+        # as ``+0.0``), so the on-device reference cannot be trusted for
+        # signed zeros; the contract is the CPU result.  Take it before the
+        # in-place call overwrites ``input``.
+        cpu_reference = input.cpu()
+        torch.ops.aten.feature_alpha_dropout_(cpu_reference, 1.0, True)
     reference = utils.to_reference(input.clone())
     torch.ops.aten.feature_alpha_dropout_(reference, 1.0, True)
     data_ptr = input.data_ptr()
@@ -104,7 +114,13 @@ def test_feature_alpha_dropout__p_one_special_values():
 
     assert output is input
     assert output.data_ptr() == data_ptr
+    _assert_p_one_result(output, reference, cpu_reference)
+
+
+def _assert_p_one_result(output, reference, cpu_reference):
     utils.gems_assert_equal(output, reference, equal_nan=True)
+    if cpu_reference is not None:
+        reference = cpu_reference
     # CPU and CUDA can produce NaNs with different sign bits for inf * 0. NaN
     # sign is not part of the operator contract, but signed zero still is.
     # Compare the sign bits on CPU: Ascend's torch.signbit reports negative
@@ -118,6 +134,90 @@ def test_feature_alpha_dropout__p_one_special_values():
         torch.signbit(output_cpu)[output_not_nan],
         torch.signbit(reference_cpu)[reference_not_nan],
     )
+
+
+_P_ONE_STRIDED_VIEWS = ("slice-step", "expand", "transpose", "permute-5d")
+_IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
+
+def _p_one_strided_input(view, dtype):
+    """Non-contiguous ``p == 1.0`` view plus the buffer it is a view of.
+
+    ``slice-step``/``expand`` are not dense, so the view covers only part of
+    the base storage (or aliases it); ``transpose``/``permute-5d`` are dense
+    views of the whole buffer.  The pre-filled base is used to check that the
+    in-place kernel only rewrites the view's own elements.
+    """
+    if view == "permute-5d":
+        base = torch.full((2, 4, 4, 4, 4), 7.0, dtype=dtype, device=flag_gems.device)
+    else:
+        base = torch.full((4, 8, 8, 8), 7.0, dtype=dtype, device=flag_gems.device)
+    flat = base.view(-1)
+    flat[0] = -0.0
+    flat[1] = 0.0
+    flat[2] = float("inf")
+    flat[3] = -float("inf")
+    flat[4] = float("nan")
+
+    if view == "slice-step":
+        return base[:, ::2], base
+    if view == "expand":
+        return base[:1].expand(4, 8, 8, 8), base
+    if view == "transpose":
+        return base.transpose(1, 2), base
+    return base.permute(4, 2, 0, 3, 1), base
+
+
+def _covered_storage_mask(input, base):
+    """``True`` for the base storage elements the view maps onto."""
+    ids = torch.arange(base.numel(), device=base.device)
+    storage_ids = ids.as_strided(input.shape, input.stride(), input.storage_offset())
+    covered = torch.zeros(base.numel(), dtype=torch.bool, device=base.device)
+    covered[storage_ids.reshape(-1)] = True
+    return covered
+
+
+@pytest.mark.inplace
+@pytest.mark.feature_alpha_dropout_
+@pytest.mark.parametrize("view", _P_ONE_STRIDED_VIEWS)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_feature_alpha_dropout__p_one_strided(view, dtype):
+    input, base = _p_one_strided_input(view, dtype)
+    assert not input.is_contiguous()
+    if view == "expand" and not _IS_KUNLUNXIN:
+        # ``expand`` maps several logical elements onto one storage location, so
+        # the in-place write is ambiguous and ATen refuses it
+        # (``mul_`` -> "more than one element of the written-to tensor refers
+        # to a single memory location").  The generic p == 1.0 path is
+        # ``input.mul_(0)`` and raises the same error; only the Kunlunxin
+        # override, which writes the stride-0-free reduced view once, can
+        # succeed here -- so the success assertions below are Kunlunxin-only.
+        with pytest.raises(RuntimeError, match="more than one element"):
+            flag_gems.feature_alpha_dropout_(input, 1.0, True)
+        return
+    covered = _covered_storage_mask(input, base)
+
+    original = input.clone()
+    cpu_reference = None
+    if flag_gems.vendor_name == "kunlunxin":
+        # XPU aten flushes the sign of a zero result (``-0.0 * 0`` comes back
+        # as ``+0.0``), so the on-device reference cannot be trusted for
+        # signed zeros; the contract is the CPU result.
+        cpu_reference = torch.ops.aten.feature_alpha_dropout(original.cpu(), 1.0, True)
+    reference = utils.to_reference(original.clone())
+    torch.ops.aten.feature_alpha_dropout_(reference, 1.0, True)
+
+    data_ptr = input.data_ptr()
+    stride = input.stride()
+    output = flag_gems.feature_alpha_dropout_(input, 1.0, True)
+
+    assert output is input
+    assert output.data_ptr() == data_ptr
+    assert output.stride() == stride
+    _assert_p_one_result(output, reference, cpu_reference)
+    # Writing the logical elements in stride order must not clobber storage the
+    # view does not cover.
+    assert torch.all(base.view(-1)[~covered] == 7.0)
 
 
 @pytest.mark.inplace
