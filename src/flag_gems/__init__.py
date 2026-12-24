@@ -3230,15 +3230,10 @@ _FULL_CONFIG = (
     ("special_erf", special_erf),
     ("special_erfc", special_erfc),
     (
-        (
-            "special_erfcx",
-            special_erfcx,
-            None,
-            (f"Autograd{backend_info.dispatch_key}",),
-        )
-        if vendor_name == "nvidia"
-        and getattr(special_erfcx, "attaches_autograd", False)
-        else ("special_erfcx", special_erfcx)
+        "special_erfcx",
+        _ops.special_erfcx,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("special_erfinv", special_erfinv),
     ("special_erfinv.out", special_erfinv_out),

@@ -110,7 +110,7 @@ def test_special_erfcx_backward_edges():
         dtype=torch.float32,
         device=flag_gems.device,
     )
-    _check_backward(x, torch.ones_like(x), dispatch=flag_gems.vendor_name == "nvidia")
+    _check_backward(x, torch.ones_like(x), dispatch=True)
 
 
 @pytest.mark.special_erfcx_backward
