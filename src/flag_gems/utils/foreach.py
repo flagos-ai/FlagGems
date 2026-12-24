@@ -355,6 +355,20 @@ _PACK_BF16 = tl.constexpr(_PACK_BF16_OK)
 # to fp16 and fp32 lower fine, so bf16 keeps the device-array route.
 _BF16_SCALAR_BY_VALUE = _runtime_device.vendor_name == "nvidia"
 
+# Ascend cannot link the direct FP64-to-FP16 cast (__truncdfhf2). Preserve
+# the same host conversion by using the already-supported typed scalar array
+# for that dtype; the NVIDIA and other verified by-value routes are unchanged.
+_FP16_SCALAR_BY_VALUE = _runtime_device.vendor_name != "ascend"
+
+
+def _scalar_by_value_supported(dtype):
+    if dtype is torch.bfloat16:
+        return _BF16_SCALAR_BY_VALUE
+    if dtype is torch.float16:
+        return _FP16_SCALAR_BY_VALUE
+    return True
+
+
 # ``fast_logf`` / ``fast_log2f`` / ``fast_log10f`` / ``fast_sinf`` / ``fast_cosf``
 # / ``fast_tanf`` / ``fast_expf`` are CUDA libdevice entry points.  HIP does not
 # export them (``AttributeError`` while the JIT hashes the function) and MUSA
@@ -3222,9 +3236,7 @@ def _launch_scalar_group(
     # the broadcast forms; only a real list needs the equality scan.
     if common is None:
         common = _common_scalar(vals)
-    by_value = common is not None and (
-        s_dtype is not torch.bfloat16 or _BF16_SCALAR_BY_VALUE
-    )
+    by_value = common is not None and _scalar_by_value_supported(s_dtype)
     if by_value:
         scalar_buf = meta  # unused by the kernel; keeps the pointer slot valid
         scalar_value = common
@@ -3782,9 +3794,7 @@ def _launch_ternary_group(
     # device buffer.  The ``.ScalarList`` form still needs the array.
     if common is None:
         common = _common_scalar(v_l)
-    by_value = common is not None and (
-        s_dtype is not torch.bfloat16 or _BF16_SCALAR_BY_VALUE
-    )
+    by_value = common is not None and _scalar_by_value_supported(s_dtype)
     if by_value:
         scalar_buf = meta  # unused by the kernel; keeps the pointer slot valid
         scalar_value = common
