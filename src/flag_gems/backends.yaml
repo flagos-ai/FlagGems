@@ -217,6 +217,7 @@ backends:
       - torch_lpu==2.11.0+tag.cxx11.abi
 
   hygon-dtk2604:
+    cmake_backend: HCU
     python: "3.10"
     triton: triton==3.5.1+das.opt1.dtk2604.torch290
     # Match the flagos-runtime-hygon-dtk26.04:2.2.0 image, which preinstalls
