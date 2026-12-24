@@ -29,6 +29,8 @@ import torch
 import triton
 import triton.language as tl
 
+import flag_gems
+
 logger = logging.getLogger(__name__)
 
 _LOG2E = 1.4426950408889634
@@ -161,17 +163,7 @@ def _fast_dense_backward(grad_out, query, key, value, out, logsumexp, scale, is_
     batch, seqlen, num_heads, head_dim = query.shape
     bh = batch * num_heads
 
-    # The XPU bf16 path is slower in the batched GEMM and elementwise casts;
-    # bf16 values in the fast-path envelope convert exactly to fp16, and the
-    # final outputs are cast back to the caller's dtype below.
-    if query.dtype == torch.bfloat16:
-        q_work = query.to(torch.float16)
-        k_work = key.to(torch.float16)
-        v_work = value.to(torch.float16)
-        do_work = grad_out.to(torch.float16)
-    else:
-        q_work, k_work, v_work, do_work = query, key, value, grad_out
-
+    q_work, k_work, v_work, do_work = query, key, value, grad_out
     q_bh = q_work.permute(0, 2, 1, 3).contiguous().reshape(bh, seqlen, head_dim)
     kt = k_work.permute(0, 2, 3, 1).contiguous().reshape(bh, head_dim, seqlen)
     do_bh = do_work.permute(0, 2, 1, 3).contiguous().reshape(bh, seqlen, head_dim)
@@ -179,15 +171,14 @@ def _fast_dense_backward(grad_out, query, key, value, out, logsumexp, scale, is_
     lse_bh = logsumexp.contiguous().reshape(bh, seqlen)
 
     delta = (
-        (out.float() * grad_out.float())
-        .sum(-1)
+        flag_gems.sum_dim(flag_gems.mul(out.float(), grad_out.float()), [-1])
         .permute(0, 2, 1)
         .contiguous()
         .reshape(bh, seqlen)
     )
 
-    scores = torch.matmul(q_bh, kt).contiguous()  # allow-torch-compute
-    dp = torch.matmul(do_bh, vt).contiguous()  # allow-torch-compute
+    scores = flag_gems.bmm(q_bh, kt).contiguous()
+    dp = flag_gems.bmm(do_bh, vt).contiguous()
 
     dq = torch.empty_like(q_work)
     dkt = torch.empty((bh, head_dim, seqlen), dtype=q_work.dtype, device=query.device)
@@ -240,14 +231,10 @@ def _fast_dense_backward(grad_out, query, key, value, out, logsumexp, scale, is_
 
     dk = dkt.view(batch, num_heads, head_dim, seqlen).permute(0, 3, 1, 2).contiguous()
     dv = dvt.view(batch, num_heads, head_dim, seqlen).permute(0, 3, 1, 2).contiguous()
-    if query.dtype == torch.bfloat16:
-        dq = dq.to(torch.bfloat16)
-        dk = dk.to(torch.bfloat16)
-        dv = dv.to(torch.bfloat16)
     return dq, dk, dv
 
 
-def _seq_backward_torch(
+def _seq_backward_gems(
     q,
     k,
     v,
@@ -303,45 +290,37 @@ def _seq_backward_torch(
         valid = valid & (k_index <= aligned + wr)
     valid3 = valid.unsqueeze(0)
 
-    scores = torch.matmul(  # allow-torch-compute
-        q_heads, k_full.transpose(-1, -2).contiguous()
-    )
+    scores = flag_gems.bmm(q_heads, k_full.transpose(-1, -2).contiguous())
     scores = scores * scale
     if bias is not None:
         scores = scores + bias.to(torch.float32)
     lse3 = lse.to(torch.float32).unsqueeze(-1)
-    diff = torch.where(  # allow-torch-compute
-        valid3, scores - lse3, torch.zeros_like(scores)
-    )
-    p = torch.where(valid3, diff.exp(), torch.zeros_like(scores))  # allow-torch-compute
+    diff = flag_gems.where_self(valid3, scores - lse3, torch.zeros_like(scores))
+    p = flag_gems.where_self(valid3, flag_gems.exp(diff), torch.zeros_like(scores))
 
-    dp = torch.matmul(  # allow-torch-compute
-        do_heads, v_full.transpose(-1, -2).contiguous()
-    )
-    delta = (out_heads * do_heads).sum(-1)
+    dp = flag_gems.bmm(do_heads, v_full.transpose(-1, -2).contiguous())
+    delta = flag_gems.sum_dim(flag_gems.mul(out_heads, do_heads), [-1])
     ds = p * (dp - delta.unsqueeze(-1))
     if dbias is not None:
         dbias = ds
 
-    dq_h = scale * torch.matmul(ds, k_full)  # allow-torch-compute
+    dq_h = scale * flag_gems.bmm(ds, k_full)
     dk_h = (
         scale
-        * torch.matmul(  # allow-torch-compute
-            q_heads.transpose(-1, -2).contiguous(), ds
-        )
+        * flag_gems.bmm(q_heads.transpose(-1, -2).contiguous(), ds)
         .transpose(-1, -2)
         .contiguous()
     )
     dv_h = (
-        torch.matmul(do_heads.transpose(-1, -2).contiguous(), p)  # allow-torch-compute
+        flag_gems.bmm(do_heads.transpose(-1, -2).contiguous(), p)
         .transpose(-1, -2)
         .contiguous()
     )
 
     dq = dq_h.permute(1, 0, 2).contiguous()
     if group != 1:
-        dk_h = dk_h.reshape(hk, group, sk, dim).sum(1)
-        dv_h = dv_h.reshape(hk, group, sk, dim).sum(1)
+        dk_h = flag_gems.sum_dim(dk_h.reshape(hk, group, sk, dim), [1])
+        dv_h = flag_gems.sum_dim(dv_h.reshape(hk, group, sk, dim), [1])
     dk = dk_h.permute(1, 0, 2).contiguous()
     dv = dv_h.permute(1, 0, 2).contiguous()
     return dq, dk, dv, dbias
@@ -426,7 +405,7 @@ def _general_backward(
             k0, k1 = int(k_offsets[idx]), int(k_offsets[idx + 1])
             if q1 == q0 or k1 == k0:
                 continue
-            dq_s, dk_s, dv_s, _ = _seq_backward_torch(
+            dq_s, dk_s, dv_s, _ = _seq_backward_gems(
                 query[q0:q1],
                 key[k0:k1],
                 value[k0:k1],
@@ -465,7 +444,7 @@ def _general_backward(
     dk = torch.zeros_like(key, dtype=torch.float32)
     dv = torch.zeros_like(value, dtype=torch.float32)
     for idx in range(batch):
-        dq_s, dk_s, dv_s, _ = _seq_backward_torch(
+        dq_s, dk_s, dv_s, _ = _seq_backward_gems(
             query[idx],
             key[idx],
             value[idx],
@@ -513,7 +492,7 @@ def flash_attention_backward(
         and query.shape == out.shape
         and query.shape == grad_out.shape
         and key.shape == value.shape
-        and query.dtype in (torch.float16, torch.bfloat16)
+        and query.dtype == torch.float16
         and key.dtype == query.dtype
         and value.dtype == query.dtype
         and out.dtype == query.dtype
@@ -640,7 +619,7 @@ def _dense_backward_compose(
     lse = logsumexp.contiguous()
     for idx in range(batch):
         bias_b = None if attn_bias is None else attn_bias[idx]
-        dq_s, dk_s, dv_s, dbias_s = _seq_backward_torch(
+        dq_s, dk_s, dv_s, dbias_s = _seq_backward_gems(
             query[idx],
             key[idx],
             value[idx],
