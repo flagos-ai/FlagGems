@@ -2177,6 +2177,18 @@ def _run_ppu_mm(
     M, K = a.shape
     _, N = b.shape
     b_transposed = _b_transposed_layout(b)
+    if (
+        b_transposed
+        and _PPU_DESCRIPTOR_MAX_N < N <= 2 * _PPU_DESCRIPTOR_MAX_N
+        and _PPU_ULTRA_WIDE_DIRECT_M_MAX < M <= 128
+        and K == 2 * _GEMV_REDUCTION_TILE
+        and a.dtype == out.dtype
+    ):
+        from .wide_nt_gemm import has_aligned_operands, run_wide_nt_gemm
+
+        if has_aligned_operands(a, b):
+            with _ppu_device_context(a):
+                return run_wide_nt_gemm(a, b, out, bias=bias, alpha=alpha, beta=beta)
     fuse_addmm = bias is not None
     expanded_bias = bias.broadcast_to((M, N)) if fuse_addmm else out
 
