@@ -57,18 +57,18 @@ def lu_unpack_p_kernel_small(
     perm = row_ids  # perm[i] tracks where row i maps to
     mask = row_ids < m
 
-    # Apply all pivot swaps vectorized
+    # Apply all pivot swaps vectorized.  Expressed as an arithmetic delta
+    # instead of a nested tl.where chain: the nested form miscompiles on Ascend
+    # (it produces duplicate positions, e.g. [0, 2, 3, 3] for pivots
+    # [1, 3, 4, 4], which is not a permutation), while the delta form
+    # perm += d*(perm==i) - d*(perm==pivot_idx) with d = pivot_idx - i
+    # computes the swap correctly.
     for i in range(k):
         pivot_val = tl.load(pivots_ptr + pivots_base + i * pivots_stride_k)
-        pivot_idx = pivot_val - 1  # 0-indexed
-
-        # Vectorized swap: for all rows simultaneously
-        # If perm[j] == i, set perm[j] = pivot_idx
-        # If perm[j] == pivot_idx, set perm[j] = i
-        perm = tl.where(
-            perm == i,
-            pivot_idx,
-            tl.where(perm == pivot_idx, i, perm),
+        pivot_idx = pivot_val.to(tl.int32) - 1  # 0-indexed
+        d = pivot_idx - i
+        perm = (
+            perm + d * (perm == i).to(tl.int32) - d * (perm == pivot_idx).to(tl.int32)
         )
 
     # Write P[i, perm[i]] = 1.0 for each row i
@@ -105,14 +105,15 @@ def lu_unpack_p_kernel_large(
     p_base = batch_id * p_stride_b
 
     # Track where this row ends up after applying all pivot swaps
-    current_pos = row_id
+    current_pos = row_id.to(tl.int32)
     for i in range(k):
         pivot_val = tl.load(pivots_ptr + pivots_base + i * pivots_stride_k)
-        pivot_idx = pivot_val - 1
-        current_pos = tl.where(
-            current_pos == i,
-            pivot_idx,
-            tl.where(current_pos == pivot_idx, i, current_pos),
+        pivot_idx = pivot_val.to(tl.int32) - 1
+        d = pivot_idx - i
+        current_pos = (
+            current_pos
+            + d * (current_pos == i).to(tl.int32)
+            - d * (current_pos == pivot_idx).to(tl.int32)
         )
 
     # P is pre-zeroed; only write the single 1.0

@@ -50,11 +50,15 @@ Architecture (pure 3-stream elementwise -> bandwidth bound):
   form.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton on this backend)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # fp32 value of ln(2); the product is rounded back to the input dtype before the
 # division, exactly like ATen.
@@ -402,6 +406,7 @@ class _Log2Function(torch.autograd.Function):
 
 
 def log2_backward(A):
+    logger.debug("GEMS_ASCEND LOG2_BACKWARD")
     if isinstance(A, torch.Tensor) and A.requires_grad and torch.is_grad_enabled():
         if not A.is_complex():
             return _Log2Function.apply(A)

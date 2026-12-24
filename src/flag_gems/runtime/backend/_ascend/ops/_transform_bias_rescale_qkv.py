@@ -59,7 +59,6 @@ program/wave-count dependent or a fixed per-launch cost no tiling can remove.
 import logging
 
 import torch
-import torch_npu  # noqa: F401  (must precede the triton import on Ascend)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
