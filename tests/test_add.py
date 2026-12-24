@@ -75,10 +75,10 @@ def test_add_alpha_one(shape, dtype, caplog):
     "other_type", ["complex", "float_tensor", "int_tensor", "int_scalar"]
 )
 def test_add_complex(shape, complex_dtype, other_type, caplog):
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
 
     if other_type == "complex":
-        inp2 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+        inp2 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
     elif other_type == "float_tensor":
         if complex_dtype == torch.complex64:
             float_dtype = torch.float32
@@ -282,6 +282,42 @@ def test_add_backward_broadcast(shape, other_shape, dtype):
 
 
 @pytest.mark.add_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin add override has a dedicated autograd backward path",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "shape,other_shape,expected_second",
+    [((4, 5), (4, 5), 8.0), ((4, 5), (5,), 32.0)],
+)
+def test_add_backward_create_graph(shape, other_shape, dtype, expected_second):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    other = torch.randn(other_shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    ref_other = utils.to_reference(other.detach()).requires_grad_()
+    res_inp = inp.detach()
+    res_other = other.detach().requires_grad_()
+
+    ref_out = torch.add(ref_inp, ref_other, alpha=2)
+    res_out = flag_gems.add(res_inp, res_other, alpha=2)
+    ref_first = torch.autograd.grad(
+        ref_out.square().sum(), ref_other, create_graph=True
+    )[0]
+    res_first = torch.autograd.grad(
+        res_out.square().sum(), res_other, create_graph=True
+    )[0]
+    assert res_first.requires_grad
+    utils.gems_assert_close(res_first, ref_first, dtype)
+
+    ref_second = torch.autograd.grad(ref_first.sum(), ref_other)[0]
+    res_second = torch.autograd.grad(res_first.sum(), res_other)[0]
+    utils.gems_assert_close(res_second, ref_second, dtype)
+    expected = torch.full(other_shape, expected_second, dtype=torch.float32)
+    utils.gems_assert_close(res_second, utils.to_reference(expected), dtype)
+
+
+@pytest.mark.add_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_add_backward_registered_dispatch(dtype):
     inp = torch.randn((64, 64), dtype=dtype, device=flag_gems.device).requires_grad_()
@@ -431,6 +467,15 @@ def test_add_backward_fused_kernel_count(dtype):
     out = flag_gems.add(inp, other, alpha=0.5)
     grad = torch.randn_like(out)
 
+    if flag_gems.vendor_name == "kunlunxin":
+        # Some XMLIR wheels advertise CUDA in Kineto but emit no device
+        # timing. Calibrate using an unrelated eager device operation first.
+        with profile(activities=[activity]) as control:
+            torch.sin(grad)
+            flag_gems.runtime.torch_device_fn.synchronize()
+        if not any(event.device_time_total > 0 for event in control.key_averages()):
+            pytest.skip("Kineto returned no device timing for the P800 control kernel")
+
     with profile(activities=[activity]) as prof:
         torch.autograd.grad(out, (inp, other), grad)
         flag_gems.runtime.torch_device_fn.synchronize()
@@ -575,3 +620,28 @@ def test_add_inplace_cpu_scalar_destination_stays_on_cpu():
     with pytest.raises(RuntimeError, match="same device"):
         flag_gems.add_(destination, other)
     utils.gems_assert_equal(destination, torch.tensor(3.0))
+
+
+@pytest.mark.add_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin regression")
+@pytest.mark.parametrize("transpose", [True, False])
+def test_add_backward_layout_and_broadcast_precision(transpose):
+    device = flag_gems.device
+    if transpose:
+        a = torch.ones((1, 3), device=device)
+        b = torch.ones((2, 3), device=device)
+        g = torch.arange(1.0, 7.0, device=device).reshape(3, 2).t()
+        alpha = 2
+    else:
+        a = torch.ones((2,), device=device)
+        b = torch.ones((1,), dtype=torch.float16, device=device)
+        g = torch.tensor([65536.0, -65536.0], device=device)
+        alpha = 1
+    refs = [utils.to_reference(x.detach()).requires_grad_() for x in (a, b)]
+    inputs = [x.requires_grad_() for x in (a, b)]
+    expected = torch.autograd.grad(
+        torch.add(*refs, alpha=alpha), refs, utils.to_reference(g)
+    )
+    actual = torch.autograd.grad(flag_gems.add(*inputs, alpha=alpha), inputs, g)
+    for got, want in zip(actual, expected):
+        utils.gems_assert_equal(got, want)

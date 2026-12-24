@@ -1,4 +1,4 @@
-# Copyright 2026 FlagOS Contributors
+# Copyright 2026, The FlagOS Contributors.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -518,7 +518,416 @@ def _blocked_pinv(W: torch.Tensor, batch: int, R: int, C: int, atol_val, rtol_va
     return torch.matmul(V * inv_sq[:, None, :], W.transpose(-2, -1))
 
 
-def linalg_pinv(
+# ---------------------------------------------------------------------------
+# Backward pass.
+#
+# With P = A^+ (n x m) and G = dL/dP, differentiating the Moore-Penrose
+# conditions gives, for real inputs,
+#
+#   dL/dA = -P^T G P^T
+#           + (I_m - A P) G^T (P P^T)
+#           + (P^T P) G^T (I_n - P A)
+#
+# where A is (m x n). The three terms are the projection of the upstream
+# gradient back onto the row and column spaces of A. This is the same
+# expression ATen's LinalgPinvBackward uses; it was checked against float64
+# autograd for square, tall, wide, batched and hermitian inputs.
+#
+# The contractions run on Triton: small matrices use one fused kernel per
+# batch element (ten tl.dot calls on register-resident tiles, one launch),
+# larger ones a sequence of tiled batched matmuls.
+# ---------------------------------------------------------------------------
+
+# Largest dimension handled by the fused backward kernel. Above this the
+# ten register-resident tiles no longer fit, so the tiled path takes over.
+_FUSED_BWD_MAX_DIM = 32
+
+
+@libentry()
+@triton.jit
+def _pinv_backward_fused_kernel(
+    G_ptr,
+    A_ptr,
+    P_ptr,
+    OUT_ptr,
+    m,
+    n,
+    g_batch_stride,
+    a_batch_stride,
+    p_batch_stride,
+    out_batch_stride,
+    BLOCK: tl.constexpr,
+):
+    """Whole pseudoinverse gradient for one batch element in one launch.
+
+    Tiles are square and padded to `BLOCK`, so rows past m and columns past n
+    are zero. A padded identity is shared by both (I - A P) and (I - P A):
+    the padded diagonal never reaches the masked output.
+    """
+    batch_idx = tl.program_id(0)
+    rm = tl.arange(0, BLOCK)
+    rn = tl.arange(0, BLOCK)
+    rmask = rm[:, None] < m
+    nmask = rn[:, None] < n
+
+    a_base = A_ptr + batch_idx.to(tl.int64) * a_batch_stride
+    p_base = P_ptr + batch_idx.to(tl.int64) * p_batch_stride
+    g_base = G_ptr + batch_idx.to(tl.int64) * g_batch_stride
+    out_base = OUT_ptr + batch_idx.to(tl.int64) * out_batch_stride
+
+    # A (m x n), P (n x m) and G (n x m); the last two share a layout.
+    A = tl.load(
+        a_base + rm[:, None] * n + rn[None, :],
+        mask=rmask & (rn[None, :] < n),
+        other=0.0,
+    )
+    P = tl.load(
+        p_base + rn[:, None] * m + rm[None, :],
+        mask=nmask & (rm[None, :] < m),
+        other=0.0,
+    )
+    G = tl.load(
+        g_base + rn[:, None] * m + rm[None, :],
+        mask=nmask & (rm[None, :] < m),
+        other=0.0,
+    )
+
+    eye = tl.where(rm[:, None] == rn[None, :], 1.0, 0.0)
+    Pt = tl.trans(P)  # (m x n)
+    Gt = tl.trans(G)  # (m x n)
+
+    AP = tl.dot(A, P, input_precision="ieee")  # (m x m)
+    U = eye - AP
+    PA = tl.dot(P, A, input_precision="ieee")  # (n x n)
+    W = eye - PA
+
+    # -P^T G P^T
+    PtG = tl.dot(Pt, G, input_precision="ieee")  # (m x m)
+    grad = -tl.dot(PtG, Pt, input_precision="ieee")  # (m x n)
+
+    # (I_m - A P) G^T (P P^T)
+    Y = tl.dot(U, Gt, input_precision="ieee")
+    PPt = tl.dot(P, Pt, input_precision="ieee")  # (n x n)
+    grad += tl.dot(Y, PPt, input_precision="ieee")
+
+    # (P^T P) G^T (I_n - P A)
+    PtP = tl.dot(Pt, P, input_precision="ieee")  # (m x m)
+    Z = tl.dot(Gt, W, input_precision="ieee")
+    grad += tl.dot(PtP, Z, input_precision="ieee")
+
+    tl.store(
+        out_base + rm[:, None] * n + rn[None, :],
+        grad,
+        mask=rmask & (rn[None, :] < n),
+    )
+
+
+@libentry()
+@triton.jit
+def _pinv_backward_bmm_kernel(
+    A_ptr,
+    B_ptr,
+    CIN_ptr,
+    OUT_ptr,
+    M,
+    N,
+    K,
+    stride_ab,
+    stride_am,
+    stride_ak,
+    stride_bb,
+    stride_bk,
+    stride_bn,
+    stride_ob,
+    stride_om,
+    stride_on,
+    HAS_CIN: tl.constexpr,
+    NEGATE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Tiled batched matmul, optionally accumulating into or negating the result.
+
+    ``OUT = (+/-) (A @ B) + CIN`` for one (batch, tile) of the output. The
+    accumulate form lets the three gradient terms flow into one buffer without
+    a separate elementwise add kernel.
+    """
+    batch_idx = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    pid_n = tl.program_id(2)
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_mn = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+
+    a_base = A_ptr + batch_idx.to(tl.int64) * stride_ab
+    b_base = B_ptr + batch_idx.to(tl.int64) * stride_bb
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k_start in range(0, K, BLOCK_K):
+        offs_k = k_start + tl.arange(0, BLOCK_K)
+        mask_k = offs_k < K
+        a = tl.load(
+            a_base + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak,
+            mask=(offs_m[:, None] < M) & mask_k[None, :],
+            other=0.0,
+        )
+        b = tl.load(
+            b_base + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn,
+            mask=mask_k[:, None] & (offs_n[None, :] < N),
+            other=0.0,
+        )
+        acc += tl.dot(a, b, input_precision="ieee")
+
+    if NEGATE:
+        acc = -acc
+    if HAS_CIN:
+        cin = tl.load(
+            CIN_ptr
+            + batch_idx.to(tl.int64) * stride_ob
+            + offs_m[:, None] * stride_om
+            + offs_n[None, :] * stride_on,
+            mask=mask_mn,
+            other=0.0,
+        )
+        acc += cin
+
+    tl.store(
+        OUT_ptr
+        + batch_idx.to(tl.int64) * stride_ob
+        + offs_m[:, None] * stride_om
+        + offs_n[None, :] * stride_on,
+        acc,
+        mask=mask_mn,
+    )
+
+
+@libentry()
+@triton.jit
+def _pinv_backward_eye_minus_kernel(
+    X_ptr,
+    OUT_ptr,
+    D,
+    stride_xb,
+    stride_xm,
+    stride_xn,
+    stride_ob,
+    stride_om,
+    stride_on,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """OUT = I - X for a batch of square matrices."""
+    batch_idx = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    pid_n = tl.program_id(2)
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = (offs_m[:, None] < D) & (offs_n[None, :] < D)
+
+    x = tl.load(
+        X_ptr
+        + batch_idx.to(tl.int64) * stride_xb
+        + offs_m[:, None] * stride_xm
+        + offs_n[None, :] * stride_xn,
+        mask=mask,
+        other=0.0,
+    )
+    out = tl.where(offs_m[:, None] == offs_n[None, :], 1.0 - x, -x)
+    tl.store(
+        OUT_ptr
+        + batch_idx.to(tl.int64) * stride_ob
+        + offs_m[:, None] * stride_om
+        + offs_n[None, :] * stride_on,
+        out,
+        mask=mask,
+    )
+
+
+def _pinv_backward_fused(G, A, P, batch, m, n):
+    block = max(16, triton.next_power_of_2(max(m, n)))
+    out = torch.empty(batch, m, n, dtype=torch.float32, device=A.device)
+    _pinv_backward_fused_kernel[(batch,)](
+        G,
+        A,
+        P,
+        out,
+        m,
+        n,
+        n * m,
+        m * n,
+        n * m,
+        m * n,
+        BLOCK=block,
+    )
+    return out
+
+
+def _pinv_backward_bmm(A, B, cin, out, negate=False):
+    """Batched matmul over (batch, M, K) x (batch, K, N), strided views included."""
+    batch, M, K = A.shape
+    N = B.shape[2]
+    # A 32x32 tile balances occupancy and fp32 matmul reuse in the backward.
+    BLOCK = 32
+    grid = (batch, triton.cdiv(M, BLOCK), triton.cdiv(N, BLOCK))
+    _pinv_backward_bmm_kernel[grid](
+        A,
+        B,
+        cin,
+        out,
+        M,
+        N,
+        K,
+        A.stride(0),
+        A.stride(1),
+        A.stride(2),
+        B.stride(0),
+        B.stride(1),
+        B.stride(2),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        HAS_CIN=cin is not None,
+        NEGATE=negate,
+        BLOCK_M=BLOCK,
+        BLOCK_N=BLOCK,
+        BLOCK_K=BLOCK,
+    )
+    return out
+
+
+def _pinv_backward_matmul(A, B):
+    out = torch.empty(
+        A.shape[0], A.shape[1], B.shape[2], dtype=torch.float32, device=A.device
+    )
+    return _pinv_backward_bmm(A, B, None, out)
+
+
+def _pinv_backward_blocked(G, A, P, batch, m, n):
+    """Gradient for matrices too large for the fused register-resident kernel."""
+    Pt = P.transpose(-2, -1)
+    Gt = G.transpose(-2, -1)
+
+    AP = _pinv_backward_matmul(A, P)  # (m x m)
+    PA = _pinv_backward_matmul(P, A)  # (n x n)
+
+    U = torch.empty_like(AP)
+    _pinv_backward_eye_minus_kernel[(batch, triton.cdiv(m, 32), triton.cdiv(m, 32))](
+        AP,
+        U,
+        m,
+        AP.stride(0),
+        AP.stride(1),
+        AP.stride(2),
+        U.stride(0),
+        U.stride(1),
+        U.stride(2),
+        BLOCK_M=32,
+        BLOCK_N=32,
+    )
+    W = torch.empty_like(PA)
+    _pinv_backward_eye_minus_kernel[(batch, triton.cdiv(n, 32), triton.cdiv(n, 32))](
+        PA,
+        W,
+        n,
+        PA.stride(0),
+        PA.stride(1),
+        PA.stride(2),
+        W.stride(0),
+        W.stride(1),
+        W.stride(2),
+        BLOCK_M=32,
+        BLOCK_N=32,
+    )
+
+    # accumulate the three terms into one buffer, in place
+    out = torch.empty(batch, m, n, dtype=torch.float32, device=A.device)
+    PtG = _pinv_backward_matmul(Pt, G)  # (m x m)
+    _pinv_backward_bmm(PtG, Pt, None, out, negate=True)
+
+    Y = _pinv_backward_matmul(U, Gt)
+    PPt = _pinv_backward_matmul(P, Pt)  # (n x n)
+    _pinv_backward_bmm(Y, PPt, out, out)
+
+    PtP = _pinv_backward_matmul(Pt, P)  # (m x m)
+    Z = _pinv_backward_matmul(Gt, W)
+    _pinv_backward_bmm(PtP, Z, out, out)
+    return out
+
+
+def linalg_pinv_backward(
+    grad_output: torch.Tensor,
+    input: torch.Tensor,
+    pinv: torch.Tensor,
+) -> torch.Tensor:
+    """Gradient of ``linalg_pinv`` with respect to its input.
+
+    Args:
+        grad_output: Upstream gradient, shape (*, n, m).
+        input: The matrix the pseudoinverse was taken of, shape (*, m, n).
+        pinv: The forward result, shape (*, n, m).
+
+    Returns:
+        Gradient with respect to ``input``, shape (*, m, n).
+    """
+    logger.debug("GEMS LINALG_PINV_BACKWARD")
+
+    if grad_output is None:
+        raise ValueError("linalg_pinv_backward: grad_output must be a Tensor")
+    m, n = input.shape[-2:]
+    if pinv.shape[-2:] != (n, m) or grad_output.shape[-2:] != (n, m):
+        raise ValueError(
+            "linalg_pinv_backward: expected shapes pinv=(*, %d, %d) and "
+            "grad_output=(*, %d, %d) for input of shape %s, got %s and %s"
+            % (
+                n,
+                m,
+                n,
+                m,
+                tuple(input.shape),
+                tuple(pinv.shape),
+                tuple(grad_output.shape),
+            )
+        )
+
+    out_shape = input.shape
+    A = input.contiguous().reshape(-1, m, n).to(torch.float32)
+    P = pinv.contiguous().reshape(-1, n, m).to(torch.float32)
+    G = grad_output.contiguous().reshape(-1, n, m).to(torch.float32)
+
+    batch = A.shape[0]
+    if batch == 0:
+        return torch.empty(out_shape, dtype=input.dtype, device=input.device)
+
+    if max(m, n) <= _FUSED_BWD_MAX_DIM:
+        grad = _pinv_backward_fused(G, A, P, batch, m, n)
+    else:
+        grad = _pinv_backward_blocked(G, A, P, batch, m, n)
+
+    grad = grad.reshape(out_shape)
+    if input.dtype != torch.float32:
+        grad = grad.to(input.dtype)
+    return grad
+
+
+class _LinalgPinvFunction(torch.autograd.Function):
+    """Autograd wrapper that routes the pseudoinverse gradient to Triton."""
+
+    @staticmethod
+    def forward(ctx, A, atol, rtol, hermitian):
+        pinv = _linalg_pinv_impl(A, atol=atol, rtol=rtol, hermitian=hermitian)
+        ctx.save_for_backward(A, pinv)
+        return pinv
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        A, pinv = ctx.saved_tensors
+        return linalg_pinv_backward(grad_output, A, pinv), None, None, None
+
+
+def _linalg_pinv_impl(
     A: torch.Tensor,
     *,
     atol: float = None,
@@ -537,8 +946,6 @@ def linalg_pinv(
     Returns:
         Pseudoinverse of shape (*, n, m).
     """
-    logger.debug("GEMS LINALG_PINV")
-
     if A.is_complex():
         raise RuntimeError(
             "torch.linalg.pinv: input tensor of complex type is not supported. "
@@ -651,6 +1058,39 @@ def linalg_pinv(
     return out.reshape(out_shape)
 
 
+def linalg_pinv(
+    A: torch.Tensor,
+    rcond: float = None,
+    hermitian: bool = False,
+    *,
+    atol: float = None,
+    rtol: float = None,
+) -> torch.Tensor:
+    """Pseudoinverse entry point, differentiable through the Triton backward."""
+    logger.debug("GEMS LINALG_PINV")
+
+    # The legacy ATen overload passes rcond and hermitian positionally;
+    # the newer overloads supply atol and rtol as keyword arguments.
+    if rcond is not None:
+        if atol is not None or rtol is not None:
+            raise TypeError("rcond cannot be combined with atol or rtol")
+        rtol = rcond
+
+    if torch.is_grad_enabled():
+        # ATen builds the same contract error when a cutoff tensor needs grad;
+        # only the input matrix is differentiable here.
+        for name, value in (("atol", atol), ("rtol", rtol)):
+            if isinstance(value, torch.Tensor) and value.requires_grad:
+                raise RuntimeError(
+                    "The function 'linalg_pinv' is not differentiable with respect "
+                    f"to argument '{name}'. This input cannot have requires_grad True."
+                )
+
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _LinalgPinvFunction.apply(A, atol, rtol, hermitian)
+    return _linalg_pinv_impl(A, atol=atol, rtol=rtol, hermitian=hermitian)
+
+
 def linalg_pinv_out(
     A: torch.Tensor,
     *,
@@ -662,7 +1102,7 @@ def linalg_pinv_out(
     """Compute the Moore-Penrose pseudoinverse into the provided output tensor."""
     logger.debug("GEMS LINALG_PINV_OUT")
 
-    result = linalg_pinv(A, atol=atol, rtol=rtol, hermitian=hermitian)
+    result = _linalg_pinv_impl(A, atol=atol, rtol=rtol, hermitian=hermitian)
     if out is None:
         raise TypeError("torch.linalg.pinv: out must be a Tensor")
     if out.device != A.device:

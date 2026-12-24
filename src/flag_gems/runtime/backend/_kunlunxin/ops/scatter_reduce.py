@@ -1140,6 +1140,17 @@ def scatter_reduce(inp, dim, index, src, reduce, *, include_self=True, _out=None
         raise RuntimeError(
             f"reduce argument must be either sum, prod, mean, amax or amin, got {reduce}"
         )
+    if _out is None and (
+        0 in (inp.ndim, index.ndim, src.ndim)
+        or (torch.is_grad_enabled() and (inp.requires_grad or src.requires_grad))
+    ):
+        from flag_gems.ops.scatter_reduce import _scatter_autograd
+
+        return _scatter_autograd(
+            scatter_reduce,
+            [inp, src],
+            dict(dim=dim, index=index, reduce=reduce, include_self=include_self),
+        )
     if inp.ndim == 0:
         raise RuntimeError(
             "scatter_reduce(): Expected self to have non-zero dimensionality"
@@ -1371,3 +1382,49 @@ def scatter_reduce_out(inp, dim, index, src, reduce, *, include_self=True, out=N
             out.resize_(result.shape)
         out.copy_(result)
     return out
+
+
+@triton.jit
+def _row_counts(
+    I,
+    S,
+    R,
+    C,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    D: tl.constexpr,
+    EXTREMA: tl.constexpr,
+    T: tl.constexpr,
+):
+    # Assign each output to one program, so repeated indices cannot race.
+    for dest in range(tl.program_id(0), N, tl.num_programs(0)):
+        col = dest % D
+        x = tl.load(R + dest).to(tl.float32)
+        total = tl.full((T,), 0, tl.int32)
+        ties = tl.full((T,), 0, tl.int32)
+        for j in range(tl.cdiv(K, T)):
+            lane = j * T + tl.arange(0, T)
+            off = (dest // D) * K + lane
+            idx = tl.load(I + off, lane < K, other=-1).to(tl.int32)
+            hit = idx == col
+            total += hit.to(tl.int32)
+            if EXTREMA:
+                v = tl.load(S + off, lane < K, other=0).to(tl.float32)
+                ties += tl.where(hit, (x == v).to(tl.int32), 0)
+        tl.store(C + dest, tl.sum(total, 0))
+        if EXTREMA:
+            tl.store(C + N + dest, tl.sum(ties, 0))
+
+
+def count_rows(index, src, result, counts, dim, reduce):
+    _row_counts[(min(result.numel(), 128),)](
+        index,
+        src,
+        result,
+        counts,
+        result.numel(),
+        src.shape[dim],
+        result.shape[dim],
+        reduce in ("amax", "amin"),
+        256,
+    )

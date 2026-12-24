@@ -291,17 +291,24 @@ def _plan(t, out):
 # CompiledKernel skips the JIT signature binding and key construction that
 # otherwise dominate a 5-6 us single-member call.
 _LAUNCH_CACHE = {}
-_NOOP_HOOK = lambda *args, **kwargs: None
 
 
 def _flat_geometry(n):
     """(BLOCK, num_warps) for a flat run of n elements.  Large runs use a wide
-    tile with 8 warps: this transcendental is a long dependent chain per
-    element, so independent elements per thread and resident warps per SM
-    matter more than the extra masked lanes cost."""
+    tile with 16 warps and the tuned buffer/unroll options: this transcendental
+    is a long dependent chain per element, so independent elements per thread
+    and resident warps per SM matter more than the extra masked lanes cost."""
+    if n >= 1 << 20:
+        return 32768, 16
     if n >= 65536:
         return 8192, 8
     return 1024, 4
+
+
+def _flat_opts(block):
+    if block == 32768:
+        return {"buffer_size_limit": 4096, "unroll_num": 8}
+    return {}
 
 
 def _launch_strided(xarg, out, n, plan, fp64):
@@ -398,10 +405,11 @@ def run(self):
         )
         n = first[3]
         block, warps = _flat_geometry(n)
+        opts = _flat_opts(block)
         blocks = (n + block - 1) // block
         masked = (n % block) != 0
         fp64 = first[2] is torch.float64
-        stream = torch.cuda.current_stream().cuda_stream
+        stream = torch._C._cuda_getCurrentRawStream(first[0].device.index or 0)
         x0, y0 = first[1], outs[0]
         for start in range(0, count, _MAX_FUSED):
             stop = start + _MAX_FUSED
@@ -416,8 +424,8 @@ def run(self):
                 args.append(x0)
                 args.append(y0)
             lkey = (1, first[0].dtype, first[2], n, block, warps, masked, members)
-            ck = _LAUNCH_CACHE.get(lkey)
-            if ck is None:
+            entry = _LAUNCH_CACHE.get(lkey)
+            if entry is None:
                 ck = _sin_fused.run(
                     *args,
                     n,
@@ -428,9 +436,14 @@ def run(self):
                     num_warps=warps,
                     grid=(blocks, members),
                     warmup=True,
+                    **opts,
                 )
-                _LAUNCH_CACHE[lkey] = ck
-            if ck is None:
+                if ck is not None:
+                    launch = ck.run
+                    n_const = launch._signature.get("n") == "constexpr"
+                    entry = (launch.launch, ck.function, ck.packed_metadata, n_const)
+                    _LAUNCH_CACHE[lkey] = entry
+            if entry is None:
                 _sin_fused[(blocks, members)](
                     *args,
                     n,
@@ -439,20 +452,21 @@ def run(self):
                     MASKED=masked,
                     BLOCK=block,
                     num_warps=warps,
+                    **opts,
                 )
             else:
-                ck.run(
+                launch, function, metadata, n_const = entry
+                launch(
                     blocks,
                     members,
                     1,
                     stream,
-                    ck.function,
-                    ck.packed_metadata,
+                    function,
+                    metadata,
                     None,
-                    _NOOP_HOOK,
-                    _NOOP_HOOK,
-                    *args,
-                    n,
+                    None,
+                    None,
+                    *(args if n_const else args + [n]),
                 )
             _STATS.executor_launches += 1
         _STATS.groups += 1
@@ -467,14 +481,15 @@ def run(self):
             continue
         if plan is None:
             block, warps = _flat_geometry(n)
+            opts = _flat_opts(block)
             blocks = (n + block - 1) // block
             masked = (n % block) != 0
             fp64 = odt is torch.float64
             if stream is None:
-                stream = torch.cuda.current_stream().cuda_stream
+                stream = torch._C._cuda_getCurrentRawStream(t.device.index or 0)
             lkey = (0, xarg.dtype, odt, n, block, warps, masked)
-            ck = _LAUNCH_CACHE.get(lkey)
-            if ck is None:
+            entry = _LAUNCH_CACHE.get(lkey)
+            if entry is None:
                 ck = _sin_flat.run(
                     xarg,
                     out,
@@ -485,9 +500,14 @@ def run(self):
                     num_warps=warps,
                     grid=(blocks,),
                     warmup=True,
+                    **opts,
                 )
-                _LAUNCH_CACHE[lkey] = ck
-            if ck is None:
+                if ck is not None:
+                    launch = ck.run
+                    n_const = launch._signature.get("n") == "constexpr"
+                    entry = (launch.launch, ck.function, ck.packed_metadata, n_const)
+                    _LAUNCH_CACHE[lkey] = entry
+            if entry is None:
                 _sin_flat[(blocks,)](
                     xarg,
                     out,
@@ -496,21 +516,21 @@ def run(self):
                     MASKED=masked,
                     BLOCK=block,
                     num_warps=warps,
+                    **opts,
                 )
             else:
-                ck.run(
+                launch, function, metadata, n_const = entry
+                launch(
                     blocks,
                     1,
                     1,
                     stream,
-                    ck.function,
-                    ck.packed_metadata,
+                    function,
+                    metadata,
                     None,
-                    _NOOP_HOOK,
-                    _NOOP_HOOK,
-                    xarg,
-                    out,
-                    n,
+                    None,
+                    None,
+                    *((xarg, out) if n_const else (xarg, out, n)),
                 )
         else:
             _launch_strided(xarg, out, n, plan, odt is torch.float64)
@@ -527,7 +547,7 @@ def _foreach_sin(self):
     complex kernel in the shared executor), fp64, and longer lists whose launch
     count must stay group-bounded -- goes through the existing executor.
     """
-    logger.debug("GEMS _FOREACH_SIN")
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_SIN")
     tensors = check_tensor_list(self)
     if len(tensors) > _MAX_FUSED or any(t.dtype not in _FAST_DTYPES for t in tensors):
         return apply_unary("sin", tensors, inplace=False)

@@ -673,6 +673,19 @@ def _scatter_reduce_workspace(inp, dim, index, src, reduce, inplace):
 
 def scatter(inp, dim, index, src, reduce=None):
     logger.debug("GEMS_KUNLUNXIN SCATTER")
+    if (
+        reduce is None
+        and isinstance(src, torch.Tensor)
+        and (
+            inp.ndim == 0
+            or index.ndim == 0
+            or src.ndim == 0
+            or (torch.is_grad_enabled() and (inp.requires_grad or src.requires_grad))
+        )
+    ):
+        from flag_gems.ops.scatter import _scatter_autograd
+
+        return _scatter_autograd([inp, src], {"dim": dim, "index": index})
     if dim < 0:
         dim += inp.ndim
 
