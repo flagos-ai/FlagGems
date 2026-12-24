@@ -40,6 +40,7 @@ from flag_gems.utils.code_utils import write_atomic
 from flag_gems.utils.foreach import (
     _FAST_MATH,
     _promote_dtypes,
+    _register_binary_block_limit,
     foreach_binary_list,
     foreach_binary_scalar,
     foreach_ternary,
@@ -311,6 +312,15 @@ def _rpow_fn(a, b):
     else:
         r = _pow_slow(b, a)
     return r
+
+
+if _runtime_device.vendor_name == "ascend":
+    # The mixed packed/narrow floating pow specialization exceeded the 910B3
+    # UB at the shared executor's 1024-element tile (~2.999M vs 1.573M bits).
+    # Use a 256-element resource cap with grid-stride coverage, keeping the
+    # same arithmetic, alignment selection and asynchronous launch contract.
+    _register_binary_block_limit(_pow_fn, 256)
+    _register_binary_block_limit(_rpow_fn, 256)
 
 
 @triton.jit
