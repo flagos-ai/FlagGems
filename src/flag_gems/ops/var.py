@@ -189,7 +189,7 @@ def _var_forward(x, dim=None, *, correction=None, keepdim=False):
         dim = [dim]
 
     max_programs = get_codegen_config().max_grid_size[0]
-    if dim is None or len(dim) == x.ndim:
+    if not dim or len(dim) == x.ndim:
         dim = list(range(x.ndim))
         shape = [1] * x.ndim
         N = x.numel()

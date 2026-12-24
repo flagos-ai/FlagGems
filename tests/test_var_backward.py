@@ -139,6 +139,41 @@ def test_var_backward_end_to_end(shape, dim, correction, keepdim, dtype):
 
 
 @pytest.mark.var_backward
+@pytest.mark.parametrize(
+    "values,correction,keepdim",
+    [([1.0, 3.0], 0.0, False), ([[1.0, 2.0, 3.0]], 1.0, True)],
+)
+def test_var_backward_empty_dim(values, correction, keepdim):
+    ref_x = torch.tensor(values, requires_grad=True)
+    ref = torch.ops.aten.var.correction(
+        ref_x, [], correction=correction, keepdim=keepdim
+    )
+    (expected,) = torch.autograd.grad(ref, ref_x)
+
+    x = ref_x.detach().to(flag_gems.device).requires_grad_()
+    out = _var_with_autograd(x, [], correction=correction, keepdim=keepdim)
+    assert out.shape == ref.shape
+    utils.gems_assert_close(out, ref, x.dtype)
+    (got,) = torch.autograd.grad(out, x)
+    _assert_same_sign_finite(got, expected, x.dtype)
+
+
+@pytest.mark.var_backward
+def test_var_backward_large_row_count():
+    # Even four rows per program would exceed Ascend's 65535-program limit.
+    rows = 262144
+    ref_x = torch.tensor([1.0, 3.0]).repeat(rows, 1).requires_grad_()
+    grad = torch.arange(1, rows + 1, dtype=ref_x.dtype)
+    ref = torch.ops.aten.var.correction(ref_x, [1], correction=0)
+    (expected,) = torch.autograd.grad(ref, ref_x, grad)
+
+    x = ref_x.detach().to(flag_gems.device)
+    got = flag_gems.var_backward(grad.to(x.device), x, 1, 0.0, False)
+    assert torch.equal(got[-1].cpu(), expected[-1])
+    utils.gems_assert_close(got, expected, x.dtype)
+
+
+@pytest.mark.var_backward
 def test_var_backward_full_reduction_partial_block():
     """Two full blocks and a short tail have different means and a large offset."""
     values = torch.arange(2051, dtype=torch.float32) % 2 + 4096

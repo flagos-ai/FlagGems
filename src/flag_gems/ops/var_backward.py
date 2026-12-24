@@ -32,6 +32,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.codegen_config_utils import get_codegen_config
+
 logger = logging.getLogger(__name__)
 
 # Reduction runs up to this length stay in flight inside one program body.
@@ -194,69 +196,67 @@ def _vb_row_body(
     ROWS: tl.constexpr,
     ACC64: tl.constexpr,
 ):
-    """``ROWS`` output elements per program; each reduction row stays in lanes."""
-    pid = tl.program_id(0)
+    """Process ROWS rows per tile, striding over tiles beyond the grid limit."""
     loos = tl.arange(0, BLOCK)
     lo64 = loos.to(tl.int64)
-    if ROWS == 1:
-        # One output element per program: keep the tile rank 1. The grid is
-        # exactly ``npos`` so no output mask is needed, and ``POW2`` already
-        # means ``BLOCK == R`` so the reduction mask is unnecessary too.
-        o = pid // INNER
-        i = pid - o * INNER
-        o64 = o.to(tl.int64)
-        i64 = i.to(tl.int64)
-        base = o64 * sO + i64 * sI
-        if POW2:
-            v = tl.load(x_ptr + base + lo64 * sR)
+    for pid in range(tl.program_id(0), tl.cdiv(npos, ROWS), tl.num_programs(0)):
+        if ROWS == 1:
+            # The loop bounds cover exactly npos rows, so no row mask is needed.
+            o = pid // INNER
+            i = pid - o * INNER
+            o64 = o.to(tl.int64)
+            i64 = i.to(tl.int64)
+            base = o64 * sO + i64 * sI
+            if POW2:
+                v = tl.load(x_ptr + base + lo64 * sR)
+            else:
+                v = tl.load(x_ptr + base + lo64 * sR, mask=loos < R, other=0.0)
+            gf = tl.load(g_ptr + o64 * gO + i64 * gI)
+            if ACC64:
+                # fp64 inputs are accumulated and combined in fp64 so the gradient
+                # keeps native precision instead of being rounded through fp32.
+                vf = v.to(tl.float64)
+                mean = tl.sum(vf) / R
+                c = gf.to(tl.float64) * fhi + gf.to(tl.float64) * flo
+            else:
+                vf = v.to(tl.float32)
+                mean = tl.sum(vf) / R
+                c = gf.to(tl.float32) * fhi + gf.to(tl.float32) * flo
+            res = ((vf - mean) * c).to(o_ptr.dtype.element_ty)
+            optr = o64 * (INNER * R) + i64
+            if POW2:
+                tl.store(o_ptr + optr + lo64 * INNER, res)
+            else:
+                tl.store(o_ptr + optr + lo64 * INNER, res, mask=loos < R)
         else:
-            v = tl.load(x_ptr + base + lo64 * sR, mask=loos < R, other=0.0)
-        gf = tl.load(g_ptr + o64 * gO + i64 * gI)
-        if ACC64:
-            # fp64 inputs are accumulated and combined in fp64 so the gradient
-            # keeps native precision instead of being rounded through fp32.
-            vf = v.to(tl.float64)
-            mean = tl.sum(vf) / R
-            c = gf.to(tl.float64) * fhi + gf.to(tl.float64) * flo
-        else:
-            vf = v.to(tl.float32)
-            mean = tl.sum(vf) / R
-            c = gf.to(tl.float32) * fhi + gf.to(tl.float32) * flo
-        res = ((vf - mean) * c).to(o_ptr.dtype.element_ty)
-        optr = o64 * (INNER * R) + i64
-        if POW2:
-            tl.store(o_ptr + optr + lo64 * INNER, res)
-        else:
-            tl.store(o_ptr + optr + lo64 * INNER, res, mask=loos < R)
-    else:
-        pos = pid * ROWS + tl.arange(0, ROWS)
-        pmask = pos < npos
-        o = pos // INNER
-        i = pos - o * INNER
-        o64 = o.to(tl.int64)
-        i64 = i.to(tl.int64)
-        base = o64 * sO + i64 * sI
-        rptr = base[:, None] + lo64[None, :] * sR
-        if EXACT and POW2:
-            v = tl.load(x_ptr + rptr)
-        else:
-            rmask = pmask[:, None] & (loos[None, :] < R)
-            v = tl.load(x_ptr + rptr, mask=rmask, other=0.0)
-        gf = tl.load(g_ptr + o64 * gO + i64 * gI, mask=pmask, other=0.0)
-        if ACC64:
-            vf = v.to(tl.float64)
-            mean = tl.sum(vf, axis=1) / R
-            c = gf.to(tl.float64) * fhi + gf.to(tl.float64) * flo
-        else:
-            vf = v.to(tl.float32)
-            mean = tl.sum(vf, axis=1) / R
-            c = gf.to(tl.float32) * fhi + gf.to(tl.float32) * flo
-        res = ((vf - mean[:, None]) * c[:, None]).to(o_ptr.dtype.element_ty)
-        optr = (o64 * (INNER * R) + i64)[:, None] + lo64[None, :] * INNER
-        if EXACT and POW2:
-            tl.store(o_ptr + optr, res)
-        else:
-            tl.store(o_ptr + optr, res, mask=pmask[:, None] & (loos[None, :] < R))
+            pos = pid * ROWS + tl.arange(0, ROWS)
+            pmask = pos < npos
+            o = pos // INNER
+            i = pos - o * INNER
+            o64 = o.to(tl.int64)
+            i64 = i.to(tl.int64)
+            base = o64 * sO + i64 * sI
+            rptr = base[:, None] + lo64[None, :] * sR
+            if EXACT and POW2:
+                v = tl.load(x_ptr + rptr)
+            else:
+                rmask = pmask[:, None] & (loos[None, :] < R)
+                v = tl.load(x_ptr + rptr, mask=rmask, other=0.0)
+            gf = tl.load(g_ptr + o64 * gO + i64 * gI, mask=pmask, other=0.0)
+            if ACC64:
+                vf = v.to(tl.float64)
+                mean = tl.sum(vf, axis=1) / R
+                c = gf.to(tl.float64) * fhi + gf.to(tl.float64) * flo
+            else:
+                vf = v.to(tl.float32)
+                mean = tl.sum(vf, axis=1) / R
+                c = gf.to(tl.float32) * fhi + gf.to(tl.float32) * flo
+            res = ((vf - mean[:, None]) * c[:, None]).to(o_ptr.dtype.element_ty)
+            optr = (o64 * (INNER * R) + i64)[:, None] + lo64[None, :] * INNER
+            if EXACT and POW2:
+                tl.store(o_ptr + optr, res)
+            else:
+                tl.store(o_ptr + optr, res, mask=pmask[:, None] & (loos[None, :] < R))
 
 
 @triton.autotune(configs=_CFG_NARROW, key=["npos", "R", "INNER", "elsize"])
@@ -728,7 +728,8 @@ def _launch_fused(x, g, out, plan, fhi, flo, acc64):
     if R <= _FUSED_MAX_R:
         block = triton.next_power_of_2(R)
         kern = _vb_row_wide if block >= 2048 else _vb_row_narrow
-        kern[lambda meta: (triton.cdiv(npos, meta["ROWS"]),)](
+        max_programs = get_codegen_config().max_grid_size[0]
+        kern[lambda meta: (min(triton.cdiv(npos, meta["ROWS"]), max_programs),)](
             x,
             g,
             out,
@@ -786,33 +787,31 @@ def var_backward(
 
     if x.numel() == 0:
         return out
+    empty_dim = isinstance(dim, (list, tuple)) and not dim
     if ndim == 0:
         # A 0-d tensor is a full reduction of one element, and ATen's guard uses
         # ``dof = numel - correction``: ``nan`` unless ``correction < 1``, where
         # the true gradient (x is its own mean) is 0.
-        if dim is None:
+        if dim is None or empty_dim:
             value = float("nan") if (1.0 - correction) <= 0 else 0.0
             _vb_fill[(1,)](out.reshape(-1), value, 1, BLOCK=1, num_warps=1)
             return out
         _zero_out(out)
         return out
 
-    if dim is None:
+    if dim is None or empty_dim:
         red = set(range(ndim))
     elif isinstance(dim, (list, tuple)):
         red = {int(d) % ndim for d in dim}
     else:
         red = {int(dim) % ndim}
 
-    if not red:
-        # An empty reduction leaves x equal to its own mean: gradient is 0.
-        _zero_out(out)
-        return out
-
     N = 1
     for d in red:
         N *= shape[d]
-    denom = N - correction
+    # ATen takes the mean over all axes for dim=[], but the backward
+    # divisor uses the product of the explicitly listed sizes (empty product 1).
+    denom = (1 if empty_dim else N) - correction
     if dim is None and denom <= 0:
         # ATen's full-reduction path (``dim`` unspecified) guards
         # ``dof = numel - correction <= 0`` explicitly:
