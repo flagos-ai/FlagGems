@@ -17,8 +17,11 @@ import logging
 
 import torch
 import triton
+import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils.kernel_utils import strided_offset
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +33,81 @@ def special_erfcx_func(x):
     return tl_extra_shim.erfcx(x)
 
 
+# Fused backward: d/dx erfcx(x) = 2 * x * erfcx(x) - 2 / sqrt(pi)
+# Kernel takes the incoming gradient first, followed by the saved tensors.
+@triton.jit
+def _special_erfcx_derivative(grad, x, result):
+    return (2.0 * x * result - 1.1283791670955126) * grad
+
+
+@triton.jit
+def _special_erfcx_backward_kernel(
+    grad_ptr,
+    x_ptr,
+    result_ptr,
+    out_ptr,
+    n,
+    shape: tl.constexpr,
+    grad_stride: tl.constexpr,
+    x_stride: tl.constexpr,
+    result_stride: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < n
+    grad_offset = (
+        idx if grad_stride is None else strided_offset(idx, shape, grad_stride)
+    )
+    grad = tl.load(grad_ptr + grad_offset, mask, other=0.0)
+    x_offset = idx if x_stride is None else strided_offset(idx, shape, x_stride)
+    x = tl.load(x_ptr + x_offset, mask, other=0.0)
+    result_offset = (
+        idx if result_stride is None else strided_offset(idx, shape, result_stride)
+    )
+    result = tl.load(result_ptr + result_offset, mask, other=0.0)
+    tl.store(out_ptr + idx, _special_erfcx_derivative(grad, x, result), mask)
+
+
+def _special_erfcx_backward(grad, x, result):
+    out = torch.empty(grad.shape, device=grad.device, dtype=grad.dtype)
+    n = grad.numel()
+    if n:
+        with torch_device_fn.device(grad.device):
+            _special_erfcx_backward_kernel[(triton.cdiv(n, 1024),)](
+                grad,
+                x,
+                result,
+                out,
+                n,
+                tuple(grad.shape),
+                None if grad.is_contiguous() else grad.stride(),
+                None if x.is_contiguous() else x.stride(),
+                None if result.is_contiguous() else result.stride(),
+                1024,
+            )
+    return out
+
+
+class _SpecialErfcxFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        result = special_erfcx_func(x)
+        ctx.save_for_backward(x, result)
+        return result
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        x, result = ctx.saved_tensors
+        return _special_erfcx_backward(grad, x, result)
+
+
 def special_erfcx(x):
     logger.debug("GEMS SPECIAL_ERFCX")
     assert x.dtype == torch.float32, "special_erfcx only supports float32"
+    if torch.is_grad_enabled() and x.requires_grad:
+        return _SpecialErfcxFunction.apply(x)
     return special_erfcx_func(x)
+
+
+special_erfcx.attaches_autograd = True

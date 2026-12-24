@@ -3229,7 +3229,16 @@ _FULL_CONFIG = (
     ("special_entr", special_entr),
     ("special_erf", special_erf),
     ("special_erfc", special_erfc),
-    ("special_erfcx", special_erfcx),
+    (
+        (
+            "special_erfcx",
+            special_erfcx,
+            None,
+            (f"Autograd{backend_info.dispatch_key}",),
+        )
+        if vendor_name == "nvidia"
+        else ("special_erfcx", special_erfcx)
+    ),
     ("special_erfinv", special_erfinv),
     ("special_erfinv.out", special_erfinv_out),
     ("special_erfinv_", special_erfinv_),
