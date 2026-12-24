@@ -23,18 +23,20 @@ def _has_validated_tme_compiler(*, ws=False, small_grid=False):
     # These builds passed repeated Graph replay with the runtime K-partition
     # loop below. Unknown builds use masked loads until independently validated.
     pins = {
-        "flagtree": "0.7.0+mthreads3.6",
+        "flagtree": ("0.7.0+mthreads3.6",),
         "flagtree-mthreads-musa5.3.0": (
-            "0.7.1.dev20261221" if small_grid else "0.7.1.dev20261207"
+            ("0.7.1.dev20261221", "0.7.1.dev20261222", "0.7.1.dev20261224")
+            if small_grid
+            else ("0.7.1.dev20261207",)
         ),
     }
-    for name, wanted in pins.items():
+    for name, versions in pins.items():
         if (ws or small_grid) and name == "flagtree":
             continue
         try:
             dist = distribution(name)
             if (
-                dist.version == wanted
+                dist.version in versions
                 and triton.__version__ == "3.6.0"
                 and Path(dist.locate_file("triton/__init__.py")).resolve()
                 == Path(triton.__file__).resolve()
@@ -46,7 +48,7 @@ def _has_validated_tme_compiler(*, ws=False, small_grid=False):
 
 
 _VALIDATED_TME_COMPILER = _has_validated_tme_compiler()
-# Only the packed small-grid loop has been validated on the newer compiler.
+# Only the packed small-grid loop has been validated on the newer builds.
 _SMALL_GRID_TME = _has_validated_tme_compiler(small_grid=True)
 _HAS_CHANNEL_WS = _HAS_WS and _has_validated_tme_compiler(ws=True)
 
