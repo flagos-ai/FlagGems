@@ -168,7 +168,7 @@ def _histc_impl(inp, bins=100, min=0, max=0):
     # byte-dtype counts beyond 255 wrap exactly like the kernel path (and like
     # ATen's byte accumulator).
     if min_val == max_val:
-        count = ((inp == min_val) & ~torch.isnan(inp)).sum().to(torch.float32)
+        count = (inp == min_val).sum().to(torch.float32)
         out = torch.zeros(bins, dtype=torch.float32, device=inp.device)
         out[bins // 2] = count
         return out.to(inp.dtype)

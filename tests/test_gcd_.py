@@ -25,6 +25,14 @@ GCD__DTYPES = utils.INT_DTYPES + utils.BYTE_DTYPES + [torch.int64]
 # Five value ranges per spec: both endpoints pinned, linear mapping in between.
 VALUE_RANGES = ["[-1,1]", "[0,1]", "[-1,0]", "[0,max]", "[min,0]"]
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason=(
+        "Ascend gcd_ value-range tests are tracked in the Ascend daily blacklist: "
+        "BiSheng hfusion binary operation lowering failure"
+    ),
+)
+
 
 def _range_tensor(shape, dtype, range_name, seed):
     info = torch.iinfo(dtype)
