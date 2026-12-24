@@ -471,7 +471,7 @@ def smooth_l1_loss(
     reduction=1,
     beta: float = 1.0,
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME SMOOTH_L1_LOSS")
+    logger.debug("GEMS_ENFLAME_GCU400 SMOOTH_L1_LOSS")
     reduction = _normalize_reduction(reduction)
     input, target = _check_input(input, target, float(beta))
     if reduction == 0:
@@ -487,7 +487,7 @@ def smooth_l1_loss_out(
     *,
     out: torch.Tensor,
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME SMOOTH_L1_LOSS_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SMOOTH_L1_LOSS_OUT")
     reduction = _normalize_reduction(reduction)
     input, target = _check_input(input, target, float(beta))
     if reduction == 0:
@@ -502,7 +502,7 @@ def smooth_l1_loss_backward(
     reduction,
     beta: float,
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME SMOOTH_L1_LOSS_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SMOOTH_L1_LOSS_BACKWARD")
     reduction = _normalize_reduction(reduction)
     grad_output, input, target, reduction_elements = _check_backward_input(
         grad_output, input, target, float(beta)

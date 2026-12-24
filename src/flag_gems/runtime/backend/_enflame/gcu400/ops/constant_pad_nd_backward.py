@@ -211,7 +211,7 @@ def constant_pad_nd_backward(grad_output, self, pad, value=0):
     bounds-check handles. ``value`` does not affect the input gradient and is
     accepted only to match the ATen call signature.
     """
-    logger.debug("GEMS_ENFLAME CONSTANT_PAD_ND_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 CONSTANT_PAD_ND_BACKWARD")
     if not isinstance(pad, (list, tuple)):
         pad = pad.tolist()
     if self.numel() == 0:

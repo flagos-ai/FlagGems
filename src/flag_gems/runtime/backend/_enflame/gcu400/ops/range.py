@@ -279,7 +279,7 @@ def _launch_range(result, start, step, size, device, dtype):
 
 
 def range(start, end, *, dtype=None, layout=None, device=None, pin_memory=None):
-    logger.debug("GEMS_ENFLAME RANGE")
+    logger.debug("GEMS_ENFLAME_GCU400 RANGE")
     if dtype == torch.bfloat16:
         raise RuntimeError("torch.range does not support bfloat16 on CUDA")
     start = float(start)

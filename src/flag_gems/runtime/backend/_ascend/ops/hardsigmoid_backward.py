@@ -182,7 +182,7 @@ def _grid_for(n, block):
 
 
 def hardsigmoid_backward(grad_output, self):
-    logger.debug("GEMS HARDSIGMOID_BACKWARD")
+    logger.debug("GEMS_ASCEND HARDSIGMOID_BACKWARD")
     if (
         grad_output.shape == self.shape
         and grad_output.dtype is self.dtype

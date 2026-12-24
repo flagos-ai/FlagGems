@@ -1,3 +1,4 @@
+import importlib
 import os
 
 import pytest
@@ -22,6 +23,14 @@ def test_clone(shape, dtype):
 
 
 @pytest.mark.clone
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason=(
+        "Ascend torch_npu converts non-contiguous dense tensors to contiguous "
+        "when copying to CPU / building the reference, so stride comparison "
+        "against the reference differs from the preserved NPU layout"
+    ),
+)
 @pytest.mark.parametrize(
     "case",
     [
@@ -114,6 +123,14 @@ def test_clone_autograd_non_contiguous():
 
 
 @pytest.mark.clone
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason=(
+        "Ascend torch_npu converts non-contiguous dense tensors to contiguous "
+        "when copying to CPU / building the reference, so stride comparison "
+        "against the reference differs from the preserved NPU layout"
+    ),
+)
 @pytest.mark.parametrize("memory_format", [None, "contiguous", "preserve"])
 @pytest.mark.parametrize("transpose", [False, True])
 def test_clone_under_torch_compile(memory_format, transpose):
@@ -145,6 +162,18 @@ def test_clone_under_torch_compile(memory_format, transpose):
 
 
 @pytest.mark.clone
+def test_clone_capped_grid_unaligned_tail(monkeypatch):
+    # Exercise the generic capped-grid planner with a bounded legal tensor.
+    clone_ops = importlib.import_module("flag_gems.ops.clone")
+    monkeypatch.setattr(clone_ops, "_MAX_GRID_X", 2)
+    source = torch.arange(3 * 1024 + 7, dtype=torch.int32, device="cpu")
+    inp = source.to(flag_gems.device)
+    actual = clone_ops.clone(inp)
+    assert actual.data_ptr() != inp.data_ptr()
+    utils.gems_assert_equal(actual, source)
+
+
+@pytest.mark.clone
 @pytest.mark.skipif(
     os.getenv("FLAGGEMS_AUDIT_LARGE_MEMORY") != "1",
     reason="requires more than 4 GiB for the input and clone",
@@ -161,3 +190,26 @@ def test_clone_wide_flat_offsets():
     assert actual[0].item() == 23
     assert actual[boundary - 1].item() == 31
     assert actual[boundary].item() == 47
+
+
+@pytest.mark.clone
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Tests for Ascend clone kernel"
+)
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (73728 * 1024,),
+        (1024, 65537),
+        (64, 1024, 1025),
+    ],
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_clone_ascend_large_shapes(shape, dtype):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.clone(ref_inp)
+    res_out = flag_gems.clone(inp)
+
+    utils.gems_assert_equal(res_out, ref_out)

@@ -123,6 +123,8 @@ def verify(inputs, p, strided):
 @pytest.mark.parametrize("variant", [0, 1, 2])
 @pytest.mark.parametrize("strided", [False, True])
 def test_vjp(op, dtype, variant, strided):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip("enflame GCU has no native FP64 arithmetic")
     torch.manual_seed(20261123)
     inputs, p = make_case("unsafe_masked_index_put_accumulate", dtype, variant, strided)
     verify(inputs, p, strided)
@@ -218,6 +220,8 @@ def close(a, b, dtype):
 @pytest.mark.unsafe_masked_index_put_accumulate_backward
 @pytest.mark.parametrize("dtype", _test_unsafe_masked_index_put_accumulate_edges_DTYPES)
 def test_masked_broadcast(dtype):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip("enflame GCU has no native FP64 arithmetic")
     x = torch.randn(3, 4, device=flag_gems.device, dtype=dtype, requires_grad=True)
     idx = [None, torch.tensor([0, 2], device=x.device)]
     mask = torch.tensor([[True], [False], [True]], device=x.device)
@@ -293,6 +297,8 @@ def _graph(op, dtype, variant):
 @pytest.mark.parametrize("variant", [0, 1, 2])
 @pytest.mark.parametrize("layout", ["dense", "offset", "strided"])
 def test_prepared_fresh_gradients(op, dtype, variant, layout):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip("enflame GCU has no native FP64 arithmetic")
     xs, refs, y, expected = _graph("unsafe_masked_index_put_accumulate", dtype, variant)
     for _ in range(3):
         if layout == "offset":
@@ -359,6 +365,8 @@ def test_prepared_current_stream_and_hooks(op, monkeypatch):
     "dtype", _test_unsafe_masked_index_put_accumulate_prepared_DTYPES
 )
 def test_prepared_saved_tensor_hook_layout(op, dtype):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip("enflame GCU has no native FP64 arithmetic")
 
     def pack(tensor):
         storage = torch.empty(

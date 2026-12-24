@@ -18,9 +18,27 @@ import os
 from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
+
+from .clone import _clone_flat_kernel
+from .index_put_impl_backward_ import (
+    _LAUNCH_COPY,
+    _LAUNCH_NO_OPTS,
+    _LAUNCH_NW2,
+    _LAUNCH_NW4,
+    _cdiv,
+    _copy_zero_kernel,
+    _gather_block_c,
+    _gather_block_i,
+    _gather_kernel,
+    _launch_cached,
+    _next_pow2,
+    _scatter_rows_kernel,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +200,10 @@ def generate_index_put_kernel(
                 code.writeline(
                     f"cur_index{i} = tl.load(indices{i}_ptr + {' + '.join(comp)}, "
                     "mask=mask0, other=0)"
+                )
+                code.writeline(
+                    f"cur_index{i} = tl.where(cur_index{i} < 0, "
+                    f"cur_index{i} + input_shape{i}, cur_index{i})"
                 )
             code.newline()
             index_mask = [
@@ -373,6 +395,7 @@ class IndexPutFunction:
     def __init__(self):
         self.pid = os.getpid()
         self.overloads: Mapping[str, Callable] = {}
+        self.kernels: Mapping[str, Any] = {}
 
     def __call__(self, *args, **kwargs):
         inp, tensor_indices, values, accumulate = args[:4]
@@ -418,6 +441,7 @@ class IndexPutFunction:
             spec.loader.exec_module(m)
             overload = getattr(m, "_index_put_wrapper")
             self.overloads[key] = overload
+            self.kernels[key] = getattr(m, "_index_put_jit_function")
 
         i32_addr = _offsets_fit_int32(inp, tensor_indices, values)
         return overload(
@@ -441,8 +465,244 @@ class IndexPutFunction:
 _index_put_func = IndexPutFunction()
 
 
+def _fast_copy_contiguous(src, dst):
+    n_elements = src.numel()
+    block_size = 8192
+    grid_size = 48
+    grid = (min(grid_size, _cdiv(n_elements, block_size)),)
+    _launch_cached(
+        _clone_flat_kernel,
+        grid,
+        (src, dst, n_elements),
+        ("BLOCK_SIZE", "GRID_SIZE"),
+        (block_size, grid_size),
+        _LAUNCH_COPY,
+        key=(
+            src.dtype,
+            dst.dtype,
+            (src.data_ptr() & 15) == 0,
+            (dst.data_ptr() & 15) == 0,
+            n_elements,
+        ),
+    )
+
+
+def _fast_scatter_1d(out, idx, values):
+    inp_rank = out.ndim
+    M = idx.numel()
+    inner = 1
+    for size in out.shape[1:]:
+        inner *= size
+    block_c = min(1024, _next_pow2(max(inner, 1)))
+    col_blocks = _cdiv(inner, block_c)
+    if col_blocks <= 255:
+        sub = out.shape[0]
+        k = max(1, min(32, _next_pow2(_cdiv(M, 32))))
+        _launch_cached(
+            _scatter_rows_kernel,
+            (_cdiv(M, k), col_blocks),
+            (values, out, idx, M, sub, inner),
+            ("BLOCK_C", "K"),
+            (block_c, k),
+            _LAUNCH_NW2,
+            key=(values.dtype, idx.dtype, M, sub, inner, block_c, k),
+        )
+        return
+    key = f"inp_rank_{inp_rank}_indices_len_1_index_rank_1"
+    entry = _index_put_func.kernels.get(key)
+    if entry is None:
+        _index_put_func(out, [idx], values, False, False)
+        entry = _index_put_func.kernels.get(key)
+        if entry is None:
+            return
+    block_size1 = min(256, _next_pow2(max(inner, 1)))
+    if inp_rank == 1:
+        base0 = BLOCK_SIZE0_FULL
+        block_size0 = 64 if M <= 512 else min(base0, _next_pow2(max(M, 1)))
+    else:
+        block_size0 = BLOCK_SIZE0
+    total_tiles = _cdiv(M, block_size0) * _cdiv(inner, block_size1)
+    grid_x = min(GRID_CAP, total_tiles)
+    grid = (grid_x, _cdiv(total_tiles, grid_x))
+    i32_addr = max(out.numel(), values.numel(), idx.numel()) <= (1 << 31)
+    rt_args = (
+        out,
+        idx,
+        values,
+        *out.shape,
+        *idx.shape,
+        *out.stride(),
+        *idx.stride(),
+        *values.stride(),
+        M,
+        inner,
+        grid_x,
+    )
+    _launch_cached(
+        entry,
+        grid,
+        rt_args,
+        (
+            "IS_ACCUMULATE",
+            "UNIQUE_WRITER",
+            "I32_ADDR",
+            "BLOCK_SIZE0",
+            "BLOCK_SIZE1",
+            "GRID_CAP",
+        ),
+        (
+            False,
+            False,
+            i32_addr,
+            block_size0,
+            block_size1,
+            GRID_CAP,
+        ),
+        _LAUNCH_NO_OPTS,
+    )
+
+
+def _try_fast_index_put_1d(inp, indices, values, accumulate):
+    if accumulate or not isinstance(indices, (list, tuple)) or len(indices) != 1:
+        return None
+    idx = indices[0]
+    if not (
+        isinstance(inp, torch.Tensor)
+        and isinstance(idx, torch.Tensor)
+        and isinstance(values, torch.Tensor)
+    ):
+        return None
+    if idx.dtype not in (torch.int64, torch.int32) or idx.ndim != 1:
+        return None
+    if inp.ndim < 1 or inp.is_complex() or values.dtype != inp.dtype:
+        return None
+    if idx.device != inp.device or values.device != inp.device:
+        return None
+    if not (inp.is_contiguous() and idx.is_contiguous() and values.is_contiguous()):
+        return None
+    M = idx.numel()
+    if tuple(values.shape) != (M,) + tuple(inp.shape[1:]):
+        return None
+    if inp.numel() == 0:
+        return torch.empty_like(inp)
+    if M == 0:
+        out = torch.empty_like(inp)
+        _fast_copy_contiguous(inp, out)
+        return out
+    if (inp.data_ptr() & 15) or (idx.data_ptr() & 15) or (values.data_ptr() & 15):
+        return None
+    out = torch.empty_like(inp)
+    _fast_copy_contiguous(inp, out)
+    _fast_scatter_1d(out, idx, values)
+    return out
+
+
+def index_put_backward(grad_output, indices, inp_size, accumulate=False):
+    """Backward of ``index_put`` with respect to ``inp`` and ``values``."""
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_PUT_BACKWARD")
+    idx_list = list(indices) if indices is not None else []
+    if (
+        len(idx_list) == 1
+        and isinstance(grad_output, torch.Tensor)
+        and isinstance(idx_list[0], torch.Tensor)
+        and grad_output.ndim >= 1
+        and not grad_output.is_complex()
+        and grad_output.is_contiguous()
+        and idx_list[0].dtype in (torch.int64, torch.int32)
+        and idx_list[0].ndim == 1
+        and idx_list[0].is_contiguous()
+        and idx_list[0].device == grad_output.device
+        and (grad_output.data_ptr() & 15) == 0
+        and (idx_list[0].data_ptr() & 15) == 0
+    ):
+        idx = idx_list[0]
+        M = idx.numel()
+        sub = grad_output.shape[0]
+        inner = grad_output.numel() // sub if sub > 0 else 0
+        if inner > 0:
+            grad_values = torch.empty(
+                (M,) + tuple(grad_output.shape[1:]),
+                dtype=grad_output.dtype,
+                device=grad_output.device,
+            )
+            block_c = _gather_block_c(inner)
+            zero_self = False
+            if accumulate:
+                grad_inp = grad_output
+            else:
+                grad_inp = torch.empty_like(grad_output)
+                block_q = max(1, min(4096 // block_c, 64))
+                grid_c = (
+                    _cdiv(sub, block_q),
+                    min(_cdiv(inner, block_c), 255),
+                )
+                _launch_cached(
+                    _copy_zero_kernel,
+                    grid_c,
+                    (grad_output, grad_inp, grad_inp, sub, inner),
+                    ("COPY_ONLY", "BLOCK_Q", "BLOCK_C"),
+                    (True, block_q, block_c),
+                    _LAUNCH_NW4,
+                    key=(
+                        grad_output.dtype,
+                        grad_inp.dtype,
+                        sub,
+                        inner,
+                        block_q,
+                        block_c,
+                    ),
+                )
+                zero_self = M > 0
+            if M > 0:
+                block_i = _gather_block_i(M, block_c)
+                grid = (
+                    triton.cdiv(M, block_i),
+                    min(triton.cdiv(inner, block_c), 255),
+                )
+                _launch_cached(
+                    _gather_kernel,
+                    grid,
+                    (
+                        grad_output,
+                        grad_values,
+                        grad_inp,
+                        idx,
+                        idx,
+                        idx,
+                        idx,
+                        M,
+                        inner,
+                        grad_output.stride(0),
+                        0,
+                        0,
+                        0,
+                        grad_output.shape[0],
+                        1,
+                        1,
+                        1,
+                    ),
+                    ("N_IDX", "ZERO_SELF", "BLOCK_I", "BLOCK_C"),
+                    (1, zero_self, block_i, block_c),
+                    _LAUNCH_NW4,
+                    key=(
+                        grad_output.dtype,
+                        idx.dtype,
+                        M,
+                        inner,
+                        grad_output.stride(0),
+                        grad_output.shape[0],
+                        block_c,
+                        block_i,
+                    ),
+                )
+            return grad_inp, grad_values
+    from flag_gems.ops.index_put import index_put_backward as _common_backward
+
+    return _common_backward(grad_output, idx_list, inp_size, accumulate)
+
+
 def index_put(inp, indices, values, accumulate=False):
-    logger.debug("GEMS_ENFLAME INDEX_PUT")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_PUT")
 
     if (
         torch.is_grad_enabled()
@@ -460,6 +720,9 @@ def index_put(inp, indices, values, accumulate=False):
             out, list(indices), values, accumulate
         )
 
+    fast_out = _try_fast_index_put_1d(inp, indices, values, accumulate)
+    if fast_out is not None:
+        return fast_out
     out = inp.clone()
     return index_put_(out, indices, values, accumulate)
 
@@ -580,72 +843,69 @@ def _prepare_index_put(inp, indices, values):
     return inp_view, tensors, values, unique_writer, perm_order, values_inv_perm
 
 
+# Masked flat cast avoids the DTE tail overrun of the pointwise copy_ on this backend.
+@triton.jit
+def _cast_copy_flat_kernel(
+    src_ptr,
+    dst_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+    GRID_SIZE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_tiles = tl.cdiv(n_elements, BLOCK_SIZE)
+    for tile_id in tl.range(pid, num_tiles, GRID_SIZE):
+        offsets = tile_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
+        value = tl.load(src_ptr + offsets, mask=mask, other=0)
+        tl.store(dst_ptr + offsets, value.to(dst_ptr.dtype.element_ty), mask=mask)
+
+
+def _cast_copy_flat(src, dst):
+    n_elements = src.numel()
+    grid_size = 48
+    block_size = 32768 if n_elements >= (1 << 18) else 8192
+    grid = (min(grid_size, triton.cdiv(n_elements, block_size)),)
+    _cast_copy_flat_kernel[grid](
+        src,
+        dst,
+        n_elements,
+        BLOCK_SIZE=block_size,
+        GRID_SIZE=grid_size,
+        num_warps=4,
+    )
+
+
 def index_put_(inp, indices, values, accumulate=False):
-    logger.debug("GEMS_ENFLAME INDEX_PUT_")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_PUT_")
 
     inp_view, tensors, values, unique_writer, _, _ = _prepare_index_put(
         inp, indices, values
     )
-    _index_put_func(inp_view, tensors, values, accumulate, unique_writer)
+    if inp_view.numel() == 0 or tensors[0].numel() == 0:
+        return inp
+    if (
+        accumulate
+        and inp_view.dtype in (torch.float16, torch.bfloat16)
+        and inp_view.is_contiguous()
+    ):
+        work = torch.empty(inp_view.shape, dtype=torch.float32, device=inp_view.device)
+        _cast_copy_flat(inp_view, work)
+        _index_put_func(work, tensors, values, accumulate, unique_writer)
+        _cast_copy_flat(work, inp_view)
+    else:
+        _index_put_func(inp_view, tensors, values, accumulate, unique_writer)
 
     return inp
 
 
 def _index_put_impl_(inp, indices, values, accumulate=False, unsafe=False):
-    logger.debug("GEMS_ENFLAME _INDEX_PUT_IMPL_")
+    logger.debug("GEMS_ENFLAME_GCU400 _INDEX_PUT_IMPL_")
 
     # The `unsafe` parameter is a hint to PyTorch for bounds checking.
     # Our implementation always performs bounds checking, so we ignore this parameter.
     # This is consistent with how PyTorch handles it internally.
-
-    # Coordinates expanded by torch.where(bool mask) are naturally unique, so accumulation has no address contention
-    # and plain read-modify-write can replace low-throughput scalar atomics; integer indices may duplicate, so keep the
-    # atomic path.
-    unique_writer = False
-    indices = list(indices)
-    if len(indices) == 1 and indices[0].dtype == torch.bool:
-        unique_writer = True
-        mask = indices[0]
-
-        if mask.device != inp.device:
-            mask = mask.to(inp.device)
-
-        indices = list(torch.where(mask))
-
-        K = indices[0].numel()
-        target_shape = (K,) + inp.shape[len(indices) :]
-
-        if values.numel() == 1:
-            values = torch.full(
-                target_shape, values.item(), dtype=inp.dtype, device=inp.device
-            )
-        elif values.numel() == K:
-            values = values.reshape((K,)).expand(target_shape)
-
-    indices = [
-        (
-            index.to(inp.device)
-            if index is not None and index.device != inp.device
-            else index
-        )
-        for index in indices
-    ]
-
-    target_shape = get_max_rank_shape(indices)
-    broadcast_indices(indices, target_shape)
-    target_shape += inp.shape[len(indices) :]
-    # Filter out None values for kernel call (only tensor indices)
-    # Must be done AFTER broadcast_indices, as broadcast may create new tensors
-    tensor_indices = [idx for idx in indices if idx is not None]
-    if not tensor_indices:
-        raise ValueError("At least one non-None index tensor is required")
-
-    if values.device != inp.device:
-        values = values.to(inp.device)
-    values = torch.broadcast_to(values, target_shape)
-
-    _index_put_func(inp, tensor_indices, values, accumulate, unique_writer)
-    return inp
+    return index_put_(inp, indices, values, accumulate=accumulate)
 
 
 def _install_torch_index_put_shims() -> None:

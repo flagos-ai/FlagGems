@@ -45,13 +45,6 @@ _SUPPORTED_DTYPES = {torch.float16, torch.bfloat16, torch.float32}
 # MUSA libdevice implements rint (round-half-to-even); nearbyint raises
 # NotImplementedError and round() is round-half-away, so only rint is usable.
 
-# 2**63: ATen converts the rounded value to int64, so values at or beyond this
-# magnitude overflow.  The target's conversion sends positive overflow to the
-# int minimum (clamped to quant_min) and negative overflow to the quant_max
-# side, which also covers +inf / -inf.
-_P63 = tl.constexpr(9223372036854775808.0)
-_N63 = tl.constexpr(-9223372036854775808.0)
-
 _BLOCK = 1024
 
 
@@ -59,18 +52,10 @@ _BLOCK = 1024
 def _quant(x, scale, inv_scale, zero_point, quant_min, quant_max):
     """ATen-equivalent fake quant for one fp32 value; returns (result, keep)."""
     u = _ld.rint(x * inv_scale) + zero_point
-    isnan = u != u
-    keep = ((u >= quant_min) & (u <= quant_max)) | (
-        isnan & (quant_min <= 0.0) & (0.0 <= quant_max)
-    )
-    # ATen's int64 conversion maps NaN to 0 and sends out-of-range magnitudes
-    # (including +-inf) past the quantization range in a fixed direction.
-    u = tl.where(
-        isnan,
-        0.0,
-        tl.where(u >= _P63, quant_min, tl.where(u < _N63, quant_max, u)),
-    )
-    q = tl.maximum(tl.minimum(u, quant_max), quant_min)
+    keep = (u >= quant_min) & (u <= quant_max)
+    # Match ATen's non-finite handling: comparisons against NaN are false and
+    # clamping with max/min maps NaN to quant_min (same as the generic kernel).
+    q = tl.minimum(tl.maximum(u, quant_min), quant_max)
     return (q - zero_point) * scale, keep
 
 

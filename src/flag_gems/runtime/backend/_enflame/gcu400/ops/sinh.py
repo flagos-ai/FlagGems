@@ -20,7 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry, pointwise_dynamic
+from flag_gems.utils import libentry, pointwise_dynamic, tl_extra_shim
 
 logger = logging.getLogger(__name__)
 
@@ -93,9 +93,8 @@ def sinh_twoexp16_flat_kernel(
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def sinh_kernel(x):
-    # sinh(x) = (exp(x) - exp(-x)) / 2
     x_f32 = x.to(tl.float32)
-    return (tl.exp(x_f32) - tl.exp(-x_f32)) * 0.5
+    return tl_extra_shim.sinh(x_f32)
 
 
 def _choose_block(N_total, itemsize):
@@ -155,7 +154,7 @@ def _launch_sinh_flat(inp, out, N_total, itemsize, dtype):
 
 
 def sinh(A):
-    logger.debug("GEMS_ENFLAME SINH")
+    logger.debug("GEMS_ENFLAME_GCU400 SINH")
     if A.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         return sinh_kernel(A)
     inp = A if A.is_contiguous() else A.contiguous()
@@ -169,7 +168,7 @@ def sinh(A):
 
 
 def sinh_(A):
-    logger.debug("GEMS_ENFLAME SINH_")
+    logger.debug("GEMS_ENFLAME_GCU400 SINH_")
     if A.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         sinh_kernel(A, out0=A)
         return A

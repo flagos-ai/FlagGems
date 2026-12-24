@@ -19,9 +19,13 @@ Semantics: for every pair (t, s) in (self, scalars):
 The op mutates every tensor in ``self`` and returns ``None``.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAXDIM = 8
 _MAXT = 8
@@ -403,6 +407,7 @@ def _try_multi(tensors, scalars):
 
 
 def foreach_minimum_scalar_list_(self, scalars):
+    logger.debug("GEMS_METAX FOREACH_MINIMUM_SCALAR_LIST_")
     tensors = self
     if isinstance(tensors, torch.Tensor):
         tensors = [tensors]

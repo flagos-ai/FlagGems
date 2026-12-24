@@ -136,7 +136,7 @@ def silu_and_mul_out(A, B, out):
     # Reuse the out0 path of the enflame-specialized codegen: the generic out implementation
     # in pointwise_dynamic measures 2.4x slower on large shapes; the specialized version shares the same efficient
     # kernels as the main op
-    logger.debug("GEMS_ENFLAME SILU_AND_MUL_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SILU_AND_MUL_OUT")
     if _flat_eligible(A, B, out):
         _launch_flat(A, B, out)
         return out
@@ -148,7 +148,7 @@ class SiluAndMul(torch.autograd.Function):
     @staticmethod
     def forward(ctx, A, B):
         ctx.save_for_backward(A, B)
-        logger.debug("GEMS_ENFLAME SILU_AND_MUL_FORWARD")
+        logger.debug("GEMS_ENFLAME_GCU400 SILU_AND_MUL_FORWARD")
         return silu_and_mul_kernel(A, B)
 
     def backward(ctx, grad_output):
@@ -161,7 +161,7 @@ def silu_and_mul(A, B):
     # Inference / no-grad paths use the codegen out0 channel directly, skipping autograd.Function.apply
     # context construction overhead (measured 15.2us -> 3.9us on small shapes); gradient cases keep the original
     # semantics
-    logger.debug("GEMS_ENFLAME SILU_AND_MUL")
+    logger.debug("GEMS_ENFLAME_GCU400 SILU_AND_MUL")
     if not torch.is_grad_enabled() or not (A.requires_grad or B.requires_grad):
         out = torch.empty_like(A)
         if _flat_eligible(A, B, out):

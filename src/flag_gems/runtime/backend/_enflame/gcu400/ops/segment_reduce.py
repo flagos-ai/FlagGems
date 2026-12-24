@@ -1805,7 +1805,7 @@ def segment_reduce(
     unsafe=False,
     initial=None,
 ):
-    logger.debug("GEMS_ENFLAME SEGMENT_REDUCE")
+    logger.debug("GEMS_ENFLAME_GCU400 SEGMENT_REDUCE")
     _check_reduce_and_dtype(data, reduce)
     axis = _wrap_axis(axis, data.dim())
     if indices is not None:
@@ -1877,7 +1877,7 @@ def segment_reduce_out(
     initial=None,
     out,
 ):
-    logger.debug("GEMS_ENFLAME SEGMENT_REDUCE_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SEGMENT_REDUCE_OUT")
     result = segment_reduce(
         data,
         reduce,
@@ -1906,7 +1906,7 @@ def _segment_reduce_backward(
     initial=None,
     out_buffer=None,
 ):
-    logger.debug("GEMS_ENFLAME _SEGMENT_REDUCE_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 _SEGMENT_REDUCE_BACKWARD")
     # out_buffer lets the *_out variants receive the kernel result in place
     # instead of computing a temporary plus a full copy_.
     reuse_buffer = (
@@ -2024,7 +2024,7 @@ def _segment_reduce_backward_out(
     initial=None,
     out,
 ):
-    logger.debug("GEMS_ENFLAME _SEGMENT_REDUCE_BACKWARD_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 _SEGMENT_REDUCE_BACKWARD_OUT")
     buffer = None
     if out.is_contiguous() and out.dtype == grad.dtype and out.numel() == data.numel():
         buffer = out.reshape(-1)

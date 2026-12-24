@@ -30,14 +30,26 @@ logger = logging.getLogger(__name__)
 def _clone_kernel(
     src_ptr, dst_ptr, n_elements, BLOCK_SIZE: tl.constexpr, WIDE_OFFSETS: tl.constexpr
 ):
+    # grid.x is capped by several backends (65535 on Enflame GCU), so a
+    # program walks a contiguous chunk of the tensor instead of one tile.
     pid = tl.program_id(axis=0)
+    lanes = tl.arange(0, BLOCK_SIZE)
     if WIDE_OFFSETS:
         pid = pid.to(tl.int64)
-    block_start = pid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-    vals = tl.load(src_ptr + offsets, mask=mask)
-    tl.store(dst_ptr + offsets, vals, mask=mask)
+        n_elements = n_elements.to(tl.int64)
+        lanes = lanes.to(tl.int64)
+    num_prog = tl.num_programs(axis=0)
+    # Partition complete tiles, not arbitrary element ranges, so every program
+    # owns a disjoint aligned range even when grid.x is capped.
+    n_tiles = (n_elements - 1) // BLOCK_SIZE + 1
+    chunk_tiles = (n_tiles + num_prog - 1) // num_prog
+    start_tile = pid * chunk_tiles
+    end_tile = tl.minimum(start_tile + chunk_tiles, n_tiles)
+    for tile in tl.range(start_tile, end_tile):
+        offsets = tile * BLOCK_SIZE + lanes
+        mask = offsets < n_elements
+        vals = tl.load(src_ptr + offsets, mask=mask)
+        tl.store(dst_ptr + offsets, vals, mask=mask)
 
 
 class _CloneFunction(torch.autograd.Function):
@@ -75,12 +87,22 @@ def _allocate_preserve_format(inp: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(inp, memory_format=torch.preserve_format)
 
 
+# grid.x is capped by several backends (65535 on Enflame GCU).
+_MAX_GRID_X = 65535
+
+
 def _launch_copy(src: torch.Tensor, dst: torch.Tensor):
     n_elements = src.numel()
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+    block = 1024
+    n_tiles = triton.cdiv(n_elements, block)
+    grid = (min(n_tiles, _MAX_GRID_X),)
+    # Both the scalar bound and the lane offsets must fit signed int32.
+    # At 2**31 the bound itself already needs int64, even though its last
+    # valid element index still fits in int32.
+    wide_offsets = n_elements >= 2**31
     with torch_device_fn.device(src.device):
         _clone_kernel[grid](
-            src, dst, n_elements, BLOCK_SIZE=1024, WIDE_OFFSETS=n_elements > 2**31
+            src, dst, n_elements, BLOCK_SIZE=block, WIDE_OFFSETS=wide_offsets
         )
 
 

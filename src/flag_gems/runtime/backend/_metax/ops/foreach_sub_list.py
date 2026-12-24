@@ -20,10 +20,14 @@ computed entirely by @triton.jit kernels. The host wrapper performs metadata
 reads, output allocation and launches only.
 """
 
+import logging
+
 import numpy as np
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_RANK = 8
 _BLOCK = 1024
@@ -399,6 +403,7 @@ def _launch_multi(group):
 
 
 def foreach_sub_list(self, other, alpha=1, inplace=False, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_SUB_LIST")
     if not isinstance(self, (list, tuple)):
         raise TypeError(
             "foreach_sub_list() expects a sequence of tensors as the first argument"
