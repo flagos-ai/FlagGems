@@ -840,6 +840,24 @@ def test_foreach_clamp_scalar_rejects_bool(core):
         _gems(f"_foreach_{core}.Scalar")(inp, True)
 
 
+@pytest.mark.foreach_add
+@pytest.mark.foreach_add_scalar
+@pytest.mark.foreach_add_scalar_list
+@pytest.mark.parametrize("scalar", [-0.125, 0.5, 3.0])
+def test_foreach_add_fp16_common_scalar_matches_scalar_list(scalar):
+    # Use exactly representable scalar values. On Ascend the common scalar
+    # must take the typed array ABI, just like a non-uniform scalar list.
+    inp_cpu = [torch.arange(n, dtype=torch.float16) / 32 for n in (17, 65)]
+    inp = [t.to(flag_gems.device) for t in inp_cpu]
+    values = [scalar] * len(inp)
+    expected = torch._foreach_add(inp_cpu, scalar)
+    common = _gems("_foreach_add.Scalar")(inp, scalar)
+    listed = _gems("_foreach_add.ScalarList")(inp, values)
+    for out, ref, list_out in zip(common, expected, listed):
+        utils.gems_assert_equal(out, ref)
+        utils.gems_assert_equal(list_out, ref)
+
+
 @pytest.mark.foreach_copy_
 @pytest.mark.parametrize("count", [1, 16, 17, 35])
 @pytest.mark.parametrize(
@@ -881,7 +899,7 @@ def test_foreach_copy_conversion(dst_dtype):
     torch.ops.aten._foreach_copy_.default([expected], [source])
     actual = torch.empty(source.shape, dtype=dst_dtype, device=flag_gems.device)
     assert flag_gems._foreach_copy_([actual], [source.to(flag_gems.device)]) is None
-    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_equal(actual, utils.to_reference(expected))
 
 
 @pytest.mark.foreach_copy_
@@ -892,7 +910,7 @@ def test_foreach_copy_broadcast_and_independent_strides():
     actual = torch.full((4, 8), -17.0, device=flag_gems.device)
     view = actual[:, ::2]
     assert flag_gems._foreach_copy_([view], [source.to(flag_gems.device)]) is None
-    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_equal(actual, utils.to_reference(expected))
 
 
 @pytest.mark.foreach_copy_
@@ -915,7 +933,7 @@ def test_foreach_copy_forwards_non_blocking_transfer(non_blocking):
     dst = torch.empty(source.shape, device=flag_gems.device)
     assert flag_gems._foreach_copy_([dst], [source], non_blocking=non_blocking) is None
     torch.cuda.synchronize()
-    utils.gems_assert_equal(dst, source)
+    utils.gems_assert_equal(dst, utils.to_reference(source))
 
 
 @pytest.mark.foreach_copy_
@@ -942,7 +960,7 @@ def test_foreach_copy_graph_replay_keeps_no_temporary_metadata():
     ]
     graph.replay()
     for dst, src in zip(dsts, srcs):
-        utils.gems_assert_equal(dst, src)
+        utils.gems_assert_equal(dst, utils.to_reference(src))
     del scratch
 
 
@@ -955,7 +973,7 @@ def test_foreach_copy_grid_y_boundary():
     source = torch.ones((1 << 26) + 1, dtype=torch.bool, device=flag_gems.device)
     dst = torch.zeros_like(source)
     assert flag_gems._foreach_copy_([dst], [source]) is None
-    utils.gems_assert_equal(dst, source)
+    utils.gems_assert_equal(dst, utils.to_reference(source))
 
 
 @pytest.mark.foreach_copy_
@@ -968,7 +986,7 @@ def test_foreach_copy_public_entry_log(caplog):
     assert any(
         "GEMS _FOREACH_COPY_" in record.getMessage() for record in caplog.records
     )
-    utils.gems_assert_equal(dst, src)
+    utils.gems_assert_equal(dst, utils.to_reference(src))
 
 
 @pytest.mark.foreach_copy_
@@ -1003,8 +1021,8 @@ def test_foreach_copy_partial_alias_rejected_before_writes():
     expected = shared.clone()
     with pytest.raises(RuntimeError, match="source and destination overlap"):
         flag_gems._foreach_copy_([first, shared[1:]], [source, shared[:-1]])
-    utils.gems_assert_equal(first, torch.full_like(first, 11))
-    utils.gems_assert_equal(shared, expected)
+    utils.gems_assert_equal(first, utils.to_reference(torch.full_like(first, 11)))
+    utils.gems_assert_equal(shared, utils.to_reference(expected))
 
 
 @pytest.mark.foreach_copy_
@@ -1019,7 +1037,7 @@ def test_foreach_copy_updates_version_once(count, strided):
     assert flag_gems._foreach_copy_(dsts, srcs) is None
     assert [dst._version - v for dst, v in zip(dsts, before)] == [1] * count
     for dst, src in zip(dsts, srcs):
-        utils.gems_assert_equal(dst, src)
+        utils.gems_assert_equal(dst, utils.to_reference(src))
 
 
 @pytest.mark.foreach_copy_
@@ -1051,7 +1069,7 @@ def test_foreach_copy_capped_grid_covers_multiple_tiles(monkeypatch):
     assert module.foreach_copy_(targets, sources) is None
     assert grids == [(4, 1, 1)]
     for actual, expected in zip(targets, sources):
-        utils.gems_assert_equal(actual, expected)
+        utils.gems_assert_equal(actual, utils.to_reference(expected))
 
 
 @pytest.fixture
