@@ -17,20 +17,40 @@ import logging
 
 import torch
 import triton
+import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+# INT_TO_FLOAT matches ATen: integral inputs promote to the default float dtype
+# (torch.special.erfcx(int8) -> float32).  ATen's own erfcx dispatches only
+# float32/float64, so float inputs keep their dtype and the kernel computes at
+# the input precision via libdevice erfcx.
+@pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def special_erfcx_func(x):
+    # INT_TO_FLOAT promotes integral *outputs* but the kernel still receives the
+    # raw int payload, so cast non-float loads to float32 for libdevice erfcx
+    # (fp32/fp64 only).  float64 keeps its precision via the compile-time branch.
+    if x.dtype.is_int():
+        xf = x.to(tl.float32)
+    else:
+        xf = x
     # Use libdevice erfcx for accurate computation
-    return tl_extra_shim.erfcx(x)
+    return tl_extra_shim.erfcx(xf)
 
 
 def special_erfcx(x):
     logger.debug("GEMS SPECIAL_ERFCX")
-    assert x.dtype == torch.float32, "special_erfcx only supports float32"
+    # ATen's erfcx dispatches only float32/float64 (fp16/bf16/fp8 raise
+    # NotImplementedError); integral inputs are promoted to float32 by
+    # INT_TO_FLOAT inside the kernel, so they pass through here.
+    assert x.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float8_e4m3fn,
+        torch.float8_e5m2,
+    ), "special_erfcx only supports float32/float64 and integer dtypes"
     return special_erfcx_func(x)
