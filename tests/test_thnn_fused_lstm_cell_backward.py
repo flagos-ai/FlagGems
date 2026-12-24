@@ -63,6 +63,11 @@ def _skip_unsupported_reshaped_workspace():
             "reference leg unavailable: Ascend native aclnnThnnFusedLstmCellBackward "
             "requires the original (batch, 4 * hidden) workspace storage shape"
         )
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "reference leg unavailable: enflame native fused LSTM cell backward "
+            "requires the original (batch, 4 * hidden) workspace shape"
+        )
 
 
 def _skip_unsupported_empty_shape(shape):
@@ -73,6 +78,11 @@ def _skip_unsupported_empty_shape(shape):
         pytest.skip(
             "reference leg unavailable: Ascend native aclnnThnnFusedLstmCellBackward "
             "does not support empty shapes (batch == 0 or hidden == 0)"
+        )
+    if flag_gems.vendor_name == "enflame" and shape[0] == 0:
+        pytest.skip(
+            "reference leg unavailable: enflame native fused LSTM cell backward "
+            "returns uninitialized bias gradients for an empty batch"
         )
 
 
@@ -87,6 +97,11 @@ def _skip_unsupported_empty_shape(shape):
     ],
 )
 def test_thnn_fused_lstm_cell_backward_rejects_unsupported_dtype(dtype):
+    if flag_gems.vendor_name == "enflame" and not cfg.TO_CPU:
+        pytest.skip(
+            "reference leg unavailable: enflame native _thnn_fused_lstm_cell_backward "
+            "aborts on unsupported dtypes instead of raising RuntimeError"
+        )
     if flag_gems.vendor_name == "kunlunxin":
         if dtype == torch.complex128:
             pytest.skip("Kunlunxin target storage converts complex128 to complex64")
@@ -172,10 +187,6 @@ def _assert_outputs(result, reference, dtype, batch_size):
 
 
 @pytest.mark.skipif(cfg.TO_CPU, reason="native fused LSTM cell is CUDA-only")
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="enflame: no aten reference for fused LSTM backward",
-)
 @pytest.mark.thnn_fused_lstm_cell_backward
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("shape", SHAPES)
@@ -190,10 +201,6 @@ def test_thnn_fused_lstm_cell_backward(dtype, shape, has_bias):
 
 
 @pytest.mark.skipif(cfg.TO_CPU, reason="native fused LSTM cell is CUDA-only")
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="enflame: no aten reference for fused LSTM backward",
-)
 @pytest.mark.thnn_fused_lstm_cell_backward
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("has_grad_hy,has_grad_cy", GRAD_MODES)
@@ -214,10 +221,6 @@ def test_thnn_fused_lstm_cell_backward_optional_grads(dtype, has_grad_hy, has_gr
 
 
 @pytest.mark.skipif(cfg.TO_CPU, reason="native fused LSTM cell is CUDA-only")
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="enflame: no aten reference for fused LSTM backward",
-)
 @pytest.mark.thnn_fused_lstm_cell_backward
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_thnn_fused_lstm_cell_backward_noncontiguous(dtype):
@@ -235,10 +238,6 @@ def test_thnn_fused_lstm_cell_backward_noncontiguous(dtype):
 
 
 @pytest.mark.skipif(cfg.TO_CPU, reason="native fused LSTM cell is CUDA-only")
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="enflame: no aten reference for fused LSTM backward",
-)
 @pytest.mark.thnn_fused_lstm_cell_backward
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("has_bias", [False, True])
@@ -281,10 +280,6 @@ def test_thnn_fused_lstm_cell_backward_end_to_end(dtype, has_bias):
 
 
 @pytest.mark.skipif(cfg.TO_CPU, reason="native fused LSTM cell is CUDA-only")
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="enflame: no aten reference for fused LSTM backward",
-)
 @pytest.mark.thnn_fused_lstm_cell_backward
 @pytest.mark.parametrize(
     "batch_size,hidden_size,workspace_shape",
@@ -318,10 +313,6 @@ def test_thnn_fused_lstm_cell_backward_flat_workspace(
 
 
 @pytest.mark.skipif(cfg.TO_CPU, reason="native fused LSTM cell is CUDA-only")
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="enflame: no aten reference for fused LSTM backward",
-)
 @pytest.mark.thnn_fused_lstm_cell_backward
 @pytest.mark.parametrize("workspace_shape", [(1, 80), (10, 8), (20, 4)])
 def test_thnn_fused_lstm_cell_backward_reshaped_workspace(workspace_shape):
@@ -338,10 +329,6 @@ def test_thnn_fused_lstm_cell_backward_reshaped_workspace(workspace_shape):
 
 
 @pytest.mark.skipif(cfg.TO_CPU, reason="native fused LSTM cell is CUDA-only")
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="enflame: no aten reference for fused LSTM backward",
-)
 @pytest.mark.thnn_fused_lstm_cell_backward
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("shape", [(64, 256), (48, 1368)])
@@ -359,10 +346,6 @@ def test_thnn_fused_lstm_cell_backward_large_bias_shape(dtype, shape):
 
 
 @pytest.mark.skipif(cfg.TO_CPU, reason="native fused LSTM cell is CUDA-only")
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="enflame: no aten reference for fused LSTM backward",
-)
 @pytest.mark.thnn_fused_lstm_cell_backward
 @pytest.mark.parametrize("shape", [(0, 8), (2, 0)])
 def test_thnn_fused_lstm_cell_backward_empty(shape):
@@ -375,10 +358,6 @@ def test_thnn_fused_lstm_cell_backward_empty(shape):
 
 
 @pytest.mark.skipif(cfg.TO_CPU, reason="native fused LSTM cell is CUDA-only")
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="enflame: no aten reference for fused LSTM backward",
-)
 @pytest.mark.thnn_fused_lstm_cell_backward
 def test_thnn_fused_lstm_cell_backward_special_values():
     device = flag_gems.device
