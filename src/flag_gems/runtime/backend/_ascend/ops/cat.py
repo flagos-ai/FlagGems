@@ -23,11 +23,11 @@ def _cat_copy_flat_kernel(
     OUTPUT_OFFSET: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    lanes = tl.arange(0, BLOCK_SIZE)
+    lanes = tl.arange(0, BLOCK_SIZE).to(tl.int64)
     for block in range(
         tl.program_id(0), tl.cdiv(n_elements, BLOCK_SIZE), tl.num_programs(0)
     ):
-        offsets = block * BLOCK_SIZE + lanes
+        offsets = tl.cast(block, tl.int64) * BLOCK_SIZE + lanes
         mask = offsets < n_elements
 
         values = tl.load(
