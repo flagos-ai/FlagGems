@@ -142,3 +142,23 @@ def test_make_dual_copy_out():
 
     assert res_ret is res_out
     utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.make_dual_copy
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="KLX lazy negative views"
+)
+@pytest.mark.parametrize(
+    "dtype",
+    utils.FLOAT_DTYPES + [torch.complex64],
+)
+@pytest.mark.parametrize("step", [1, 2])
+def test_make_dual_copy_neg_view(dtype, step):
+    base = torch.arange(512, dtype=torch.float32).reshape(16, 32).to(dtype)
+    primal = torch._neg_view(base.to(flag_gems.device)[:, ::step])
+    assert primal.is_neg()
+    tangent = torch.zeros_like(primal)
+    result = flag_gems._make_dual_copy(primal, tangent, 0)
+    expected = _ref(torch._neg_view(base[:, ::step]), torch.zeros_like(base[:, ::step]))
+    assert not result.is_neg() and result.data_ptr() != primal.data_ptr()
+    utils.gems_assert_equal(result.cpu(), expected)

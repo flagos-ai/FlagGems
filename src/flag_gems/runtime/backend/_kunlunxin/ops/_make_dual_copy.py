@@ -268,11 +268,22 @@ _SMALL_FAST_MAX = 1 << 16
 
 def run(primal, tangent=None, level=0, out=None, *args, **kwargs):
     """Return an independent copy of ``primal`` (values, shape and dtype)."""
+    negate = primal.is_neg()
+    if negate:
+        # KLX resolve_neg can copy the physical values unchanged.
+        primal = torch._neg_view(primal)
     if primal.is_conj():
         # Conjugate views carry an unresolved bit: integer views and
         # view_as_real reject them, and native _make_dual_copy returns the
         # conjugated logical values. Materialize those values before copying.
         primal = primal.resolve_conj()
+    if negate:
+        from flag_gems import neg
+
+        if primal.is_complex():
+            primal = torch.view_as_complex(neg(torch.view_as_real(primal)))
+        elif primal.dtype != torch.bool:
+            primal = neg(primal)
     if out is None and args:
         out = args[0]
     if out is not None and (
