@@ -335,6 +335,15 @@ def coalesce_backward(grad_output: torch.Tensor, self_: torch.Tensor) -> torch.T
         raise NotImplementedError(
             f"coalesce_backward does not support values dtype {self_._values().dtype}"
         )
+    if self_.dense_dim() > 0 or grad_output.dense_dim() > 0:
+        raise NotImplementedError(
+            "coalesce_backward does not support hybrid COO tensors with dense "
+            f"dimensions: self_ has {self_.dense_dim()} and grad_output has "
+            f"{grad_output.dense_dim()} dense dimensions. The restore kernels "
+            "stream one value per stored coordinate, while hybrid values are "
+            "(nnz, D...) dense blocks; extending the copy/search kernels to "
+            "complete dense blocks is tracked separately."
+        )
     S = self_.sparse_dim()
     if S > _MAX_SPARSE_DIM:
         raise NotImplementedError(

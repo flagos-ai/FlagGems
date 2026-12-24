@@ -337,3 +337,37 @@ def test_coalesce_backward_rejects_fp8_values():
     )
     with pytest.raises((NotImplementedError, RuntimeError, TypeError)):
         flag_gems.coalesce_backward(grad_output, inp)
+
+
+@pytest.mark.coalesce_backward
+def test_coalesce_backward_rejects_hybrid_dense_dim():
+    # This suite is validated on the device path; --ref=cpu moves the native
+    # reference to CPU and the device-only restore is skipped there.
+    if utils.TO_CPU:
+        pytest.skip("reference-device suite; skipped under --ref=cpu")
+    # Hybrid COO (dense_dim > 0): values are (nnz, D...)-shaped dense blocks
+    # while the restore kernels stream one scalar per stored coordinate, so
+    # the case must be rejected with a clear NotImplementedError instead of
+    # silently returning an uninitialized dense tail.
+    shape, nnz, seed = (4, 4), 8, 9026
+    dense_size = 3
+    inp = _make_sparse_input(shape, nnz, torch.float32, seed)
+    # Rebuild with 1 sparse dim + 1 dense dim: indices (1, nnz), values (nnz, D).
+    idx1 = inp._indices()[0:1].contiguous()
+    dense_vals = torch.randn(
+        nnz, dense_size, dtype=torch.float32, device=inp._values().device
+    )
+    hybrid = torch.sparse_coo_tensor(
+        idx1, dense_vals, (shape[0] * shape[1], dense_size), is_coalesced=True
+    )
+    assert hybrid.dense_dim() == 1
+    assert hybrid._values().shape == (nnz, dense_size)
+    with pytest.raises(NotImplementedError, match="dense"):
+        flag_gems.coalesce_backward(_to_device(hybrid), hybrid)
+    # grad_output carrying the dense tail must also be rejected, even when
+    # self_ is a plain COO tensor of the same overall shape.
+    plain_2d = _make_sparse_input(
+        (shape[0] * shape[1], dense_size), nnz, torch.float32, seed + 1
+    )
+    with pytest.raises(NotImplementedError, match="dense"):
+        flag_gems.coalesce_backward(_to_device(hybrid), plain_2d)
