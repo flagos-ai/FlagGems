@@ -664,6 +664,48 @@ def test_accuracy_foreach_bool(core, left):
     gems_assert_close(res[0], ref[0], torch.bool)
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        case
+        for case in PARAMS
+        if _key_parts(case.values[0])[0] in ("add", "mul")
+        and _key_parts(case.values[0])[1] in ("List", "Scalar", "ScalarList")
+    ],
+)
+def test_accuracy_foreach_bool_storage(key):
+    """Boolean payloads retain logical arithmetic at odd offsets and tails."""
+    _, overload, inplace = _key_parts(key)
+    device = flag_gems.device
+    bases = [torch.arange(n + 1) % 3 != 0 for n in (3, 1031)]
+    # Keep the sliced offset in device storage rather than transferring an
+    # already sliced CPU tensor, which could allocate a fresh aligned buffer.
+    device_bases = [base.to(device) for base in bases]
+    inp = [base[1:] for base in device_bases]
+    host = [base[1:] for base in bases]
+    if overload == "List":
+        ref_other = [torch.arange(t.numel()) % 2 == 0 for t in host]
+        other = [t.to(device) for t in ref_other]
+    elif overload == "Scalar":
+        other = ref_other = True
+    else:
+        other = ref_other = [True, False]
+
+    expected = _aten(key)(host, ref_other)
+    actual = _gems(key)(inp, other)
+    if inplace:
+        assert actual is None
+        expected, actual = host, inp
+    for out, ref in zip(actual, expected):
+        assert out.dtype is torch.bool
+        utils.gems_assert_equal(out, ref)
+    for device_base, host_base in zip(device_bases, bases):
+        utils.gems_assert_equal(device_base[:1], host_base[:1])
+    if not inplace:
+        for src, ref in zip(inp, host):
+            utils.gems_assert_equal(src, ref)
+
+
 @pytest.mark.parametrize("alpha", [1, 2, 2.5, -1.0])
 def test_accuracy_foreach_add_alpha(alpha):
     """``alpha`` scales the second operand, applied inside the kernel.
