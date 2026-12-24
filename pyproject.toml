@@ -65,7 +65,8 @@ classifiers = [
 ]
 
 dependencies = [
-    "packaging>=26.0",
+    # NGC images include DALI, which requires packaging<=25.0.
+    "packaging>=25.0",
     "PyYAML==6.0.1",
     "sqlalchemy>=1.4.31,<2.1",
     # python 3.10 requires numpy < 2, while upper layer requires numpy>2 ..
@@ -92,6 +93,15 @@ ascend-cann900 = [
     "torch-npu==2.10.0",
     "torchaudio==2.10.0+cpu",
     "torchvision==0.25.0+cpu",
+    "decorator==5.2.1",
+    "attrs==25.3.0",
+    "psutil==7.0.0",
+    "flagtree==0.7.1a1+ascend3.5",
+]
+
+ascend-flagos = [
+    "numpy==1.26.4",
+    "torch==2.10.0+cpu",
     "decorator==5.2.1",
     "attrs==25.3.0",
     "psutil==7.0.0",
@@ -160,6 +170,18 @@ hygon-dtk2604 = [
     "torch==2.9.0+das.opt1.dtk2604",
     "flash_attn==2.8.3+das.opt1.dtk2604.torch290",
     "flagtree==0.7.0+hcu3.6",
+]
+
+hygon-dtk2610 = [
+    "amdsmi==7.0.2",
+    "apex==1.7.0+dtk2610.torch2130.2610221147.gfa848d",
+    "flagcx==0.14.1+dtk2610",
+    "flash_attn==2.8.4+dtk2610.torch2130.2612011409.g42325a",
+    "numpy==1.26.4",
+    "torch==2.13.0+dtk2610.2610261432.gefb4e1",
+    "torchaudio==2.11.0+dtk2610.torch2130.2610221109.g1da530",
+    "torchvision==0.28.0+dtk2610.torch2130.2610212003.gac691b",
+    "flagtree==0.7.1a1+hcu3.6",
 ]
 
 iluvatar-corex450 = [
@@ -265,18 +287,17 @@ thead-ppu210 = [
     "torch==2.10.0+v0.1.0.ppu2.1.1",
     "torchaudio==2.10.0+v0.1.0.ppu2.1.1",
     "torchvision==0.25.0+v0.1.0.ppu2.1.1",
-    "triton==3.5.0+v0.2.0.ppu2.1.1",
     "flagtree==0.7.1+ppu3.6",
 ]
 
 tsingmicro-tsm563 = [
-    "flagcx==0.14.1+tsm5.6.3",
     "numpy==1.26.4",
     "torch==2.13.0+cpu",
     "torchvision==0.28.0+cpu",
     "torchaudio==2.11.0+cpu",
     "torch_txda==0.1.0+20261109.4367a021",
     "txops==0.1.0+20261109.e94d9509",
+    "flagcx==0.14.1+tsm5.6.3",
     "flagtree==0.7.0+tsingmicro3.6",
 ]
 # --- END auto-generated from backends.yaml ---
@@ -337,10 +358,12 @@ thead = [
 test = [
     "distro==1.9.0",
     "coverage==7.15.2",
-    # torch.library.opcheck imports torch.testing._internal.optests, whose
-    # inductor codecache path imports torch.utils._filelock; runtime images
-    # that install torch with --no-deps do not provide this transitive dep.
-    "filelock>=3.12.0,<4.0.0",
+    # torch.export imports torch._inductor.codecache -> torch.utils._filelock,
+    # which imports the `filelock` package. Some vendor runtime images ship
+    # torch without its filelock dependency, and the tests that exercise
+    # torch.export/torch.compile fail there before any kernel runs. Declare it
+    # with the test tooling so `pip install .[test]` makes those tests runnable.
+    "filelock>=3.12",
     "openpyxl==3.1.5",
     "pandas==2.3.3",
     "pytest==9.0.3",
