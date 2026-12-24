@@ -49,8 +49,10 @@ def _bn_bwd_stats_kernel(
     land inside the fp32 validator tolerance (debug+eval verified).
     """
     c = tl.program_id(0)
-    mu = tl.load(mean_ptr + c)
-    rstd = tl.load(invstd_ptr + c)
+    # Saved statistics may be fp32 or fp64; cast in-kernel to the fp32
+    # compute dtype the host code previously produced via ``.to``.
+    mu = tl.load(mean_ptr + c).to(tl.float32)
+    rstd = tl.load(invstd_ptr + c).to(tl.float32)
     acc_g = tl.zeros((BLOCK,), dtype=tl.float32)
     acc_gx = tl.zeros((BLOCK,), dtype=tl.float32)
     base = c * s
@@ -101,8 +103,8 @@ def _bn_bwd_input_kernel(
     offs = n * strideN + c * s + idx
     g = tl.load(go_ptr + offs, mask=m, other=0.0).to(tl.float32)
     x = tl.load(x_ptr + offs, mask=m, other=0.0).to(tl.float32)
-    mu = tl.load(mean_ptr + c)
-    rstd = tl.load(invstd_ptr + c)
+    mu = tl.load(mean_ptr + c).to(tl.float32)
+    rstd = tl.load(invstd_ptr + c).to(tl.float32)
     a = tl.load(a_ptr + c)
     b = tl.load(b_ptr + c)
     if HAS_W:
@@ -140,8 +142,8 @@ def _bn_bwd_fused_kernel(
     """
     n = tl.program_id(0)
     c = tl.program_id(1)
-    mu = tl.load(mean_ptr + c)
-    rstd = tl.load(invstd_ptr + c)
+    mu = tl.load(mean_ptr + c).to(tl.float32)
+    rstd = tl.load(invstd_ptr + c).to(tl.float32)
 
     # --- channel stats over all N*s elements (identical tree to B512) ---
     acc_g = tl.zeros((SGBLOCK,), dtype=tl.float32)
@@ -244,8 +246,11 @@ def batch_norm_with_update_backward(
         if input.is_contiguous()
         else input.reshape(N, C, s).contiguous()
     )
-    save_mean_f32 = save_mean.to(torch.float32)
-    save_invstd_f32 = save_invstd.to(torch.float32)
+    # Saved statistics are already the ATen accumulation dtype (fp32, or fp64
+    # for fp64 inputs); the kernels cast them to fp32 in-register, so no
+    # host-side conversion op is needed on the kernel path.
+    saved_mean = save_mean
+    saved_invstd = save_invstd
 
     a_buf = torch.empty((C,), dtype=torch.float32, device=dev)
     b_buf = torch.empty((C,), dtype=torch.float32, device=dev)
@@ -255,7 +260,10 @@ def batch_norm_with_update_backward(
     if need_gw:
         grad_weight = torch.empty((C,), dtype=weight.dtype, device=dev)
     if need_gb:
-        grad_bias = torch.empty((C,), dtype=grad_out.dtype, device=dev)
+        # ATen computes both parameter gradients in the weight dtype; fall
+        # back to grad_out only when there is no affine weight at all.
+        gb_dtype = grad_weight.dtype if grad_weight is not None else grad_out.dtype
+        grad_bias = torch.empty((C,), dtype=gb_dtype, device=dev)
 
     # Small-shape fused path: one launch covers stats + grad_input when each
     # channel fits in one gi block (s <= 1024) and the whole tensor is small.
@@ -267,8 +275,8 @@ def batch_norm_with_update_backward(
             grad_out_3d,
             input_3d,
             grad_input,
-            save_mean_f32,
-            save_invstd_f32,
+            saved_mean,
+            saved_invstd,
             weight if has_w else a_buf,
             grad_weight if grad_weight is not None else a_buf,
             grad_bias if grad_bias is not None else a_buf,
@@ -295,8 +303,8 @@ def batch_norm_with_update_backward(
     _bn_bwd_stats_kernel[(C,)](
         grad_out_3d,
         input_3d,
-        save_mean_f32,
-        save_invstd_f32,
+        saved_mean,
+        saved_invstd,
         grad_weight if grad_weight is not None else a_buf,
         grad_bias if grad_bias is not None else a_buf,
         a_buf,
@@ -321,8 +329,8 @@ def batch_norm_with_update_backward(
             grad_out_3d,
             input_3d,
             grad_input,
-            save_mean_f32,
-            save_invstd_f32,
+            saved_mean,
+            saved_invstd,
             weight if has_w else a_buf,
             a_buf,
             b_buf,
