@@ -341,7 +341,7 @@ def huber_loss_out(
     *,
     out: torch.Tensor,
 ):
-    logger.debug("GEMS_ENFLAME HUBER_LOSS_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 HUBER_LOSS_OUT")
     reduction = _normalize_reduction(reduction)
     val = _huber_loss_compute(self, target, reduction, delta, out.dtype)
     if reduction == 0:

@@ -120,7 +120,7 @@ def geometric_(self, p=0.5, *, generator=None):
 
 
 def _geometric_impl(self, p, *, generator=None):
-    logger.debug("GEMS_ENFLAME GEOMETRIC_")
+    logger.debug("GEMS_ENFLAME_GCU400 GEOMETRIC_")
     N = volume(self.shape)
     if N == 0:
         return self

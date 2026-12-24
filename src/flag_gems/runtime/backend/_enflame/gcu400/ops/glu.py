@@ -196,7 +196,7 @@ def glu_backward_kernel(grad_output, a, b):
 
 def glu_backward(grad_output, self, dim=-1):
     assert self.shape[dim] % 2 == 0, "Split dimension must be even"
-    logger.debug("GEMS_ENFLAME GLU_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 GLU_BACKWARD")
     # Split into a and b, then materialize them contiguously: the enflame
     # block-pointer pointwise path cannot handle the non-contiguous views that
     # torch.chunk produces along a non-outer dim.

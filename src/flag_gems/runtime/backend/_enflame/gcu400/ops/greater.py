@@ -369,7 +369,7 @@ def greater(A, B):
 
 
 def greater_out(A, B, *, out=None):
-    logger.debug("GEMS_ENFLAME GREATER_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 GREATER_OUT")
     if out is None:
         return greater(A, B)
     if (

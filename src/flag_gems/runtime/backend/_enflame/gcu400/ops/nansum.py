@@ -369,7 +369,7 @@ def nansum(inp, dim=None, keepdim=False, *, dtype=None):
 
 
 def nansum_out(inp, dim=None, keepdim=False, *, dtype=None, out=None):
-    logger.debug("GEMS_ENFLAME NANSUM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 NANSUM_OUT")
     result = nansum(inp, dim=dim, keepdim=keepdim, dtype=dtype)
     out.copy_(result)
     return out

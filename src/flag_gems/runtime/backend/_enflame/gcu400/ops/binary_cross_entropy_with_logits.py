@@ -535,7 +535,7 @@ def binary_cross_entropy_with_logits(
 def binary_cross_entropy_with_logits_(
     self, target, weight=None, pos_weight=None, reduction=1
 ):
-    logger.debug("GEMS_ENFLAME BINARY_CROSS_ENTROPY_WITH_LOGITS_")
+    logger.debug("GEMS_ENFLAME_GCU400 BINARY_CROSS_ENTROPY_WITH_LOGITS_")
     if _can_use_fused(self, target, weight, pos_weight):
         _launch_fused(self, target, self)
         out = self

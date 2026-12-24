@@ -149,7 +149,7 @@ def special_gammaln(A):
 
 
 def special_gammaln_out(A, *, out=None):
-    logger.debug("GEMS_ENFLAME SPECIAL_GAMMALN_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_GAMMALN_OUT")
     if out is None:
         return special_gammaln(A)
     _check(A, out)

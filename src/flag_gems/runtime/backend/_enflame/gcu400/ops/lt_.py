@@ -38,7 +38,9 @@ _INPLACE_MIN_N = 1 << 18
 @pointwise_dynamic(promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def lt_func(x, y):
-    return x.to(tl.float32) < y
+    # An int1 result cannot be stored into an fp8 receiver on this backend
+    # (the vector bool->fp8 convert symbol is not linked); select fp32 0/1.
+    return tl.where(x.to(tl.float32) < y.to(tl.float32), 1.0, 0.0).to(tl.float32)
 
 
 @triton.jit(do_not_specialize=["N"])
@@ -99,11 +101,12 @@ def lt_(A, B):
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def lt_func_scalar(x, y):
-    return x.to(tl.float32) < y
+    # See lt_func: the fp32 select keeps the in-place fp8 store linkable.
+    return tl.where(x.to(tl.float32) < y.to(tl.float32), 1.0, 0.0).to(tl.float32)
 
 
 def lt_scalar_(A, B):
-    logger.debug("GEMS_ENFLAME LT_SCALAR_")
+    logger.debug("GEMS_ENFLAME_GCU400 LT_SCALAR_")
     if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
         n = A.numel()
         if n >= _INPLACE_MIN_N:

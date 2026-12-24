@@ -112,7 +112,7 @@ def special_modified_bessel_i1(self: torch.Tensor):
 
 
 def special_modified_bessel_i1_out(self: torch.Tensor, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME SPECIAL_MODIFIED_BESSEL_I1_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_MODIFIED_BESSEL_I1_OUT")
     x = self
     if out.dtype != x.dtype:
         raise TypeError("out dtype must match input dtype")

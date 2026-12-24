@@ -303,11 +303,9 @@ def _embedding_backward_atomic(
     grad_inputs = torch.zeros(
         (num_weights, N), device=grad_outputs.device, dtype=acc_dtype
     )
-    grad_out = grad_outputs.reshape(M, N)
+    grad_out = grad_outputs
 
-    gather_index = indices.reshape(-1)
-    if gather_index.dtype != torch.int32:
-        gather_index = gather_index.to(torch.int32)
+    gather_index = indices if indices.dtype == torch.int32 else indices.to(torch.int32)
 
     block_n = min(triton.next_power_of_2(N), _EMBEDDING_BLOCK_MAX)
     row_blocks = triton.cdiv(M, _EMBEDDING_BACKWARD_ROWS)
@@ -357,6 +355,69 @@ def _embedding_backward_atomic(
     return grad_inputs.to(dtype) if acc_dtype != dtype else grad_inputs
 
 
+@triton.jit
+def _embedding_backward_gather_kernel(
+    grad_out_ptr,
+    grad_in_ptr,
+    index_ptr,
+    M,
+    V,
+    N: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    PADDING_IDX: tl.constexpr,
+    SCALE: tl.constexpr,
+    OUT_DTYPE: tl.constexpr,
+    SIMPLE: tl.constexpr,
+):
+    """Single-kernel path for tiny problems: each program reduces one destination row
+    by scanning all source indices instead of building per-row buckets."""
+    pid = tl.program_id(0)
+    n_prog = tl.num_programs(0)
+    cols = tl.arange(0, BLOCK_N)
+    c_mask = cols < N
+    if SIMPLE:
+        r = pid
+        s = tl.arange(0, BLOCK_S)
+        s_mask = s < M
+        iv = tl.load(index_ptr + s, mask=s_mask, other=PADDING_IDX).to(tl.int32)
+        match = s_mask & (iv == r)
+        if PADDING_IDX >= 0:
+            match = match & (r != PADDING_IDX)
+        val = tl.load(
+            grad_out_ptr + s[:, None] * N + cols[None, :],
+            mask=match[:, None] & c_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        acc = tl.sum(val, axis=0)
+        if SCALE:
+            cnt = tl.sum(tl.where(match, 1, 0)).to(tl.float32)
+            acc = acc / tl.maximum(cnt, 1.0)
+        tl.store(grad_in_ptr + r * N + cols, acc.to(OUT_DTYPE), mask=c_mask)
+    else:
+        for r in tl.range(pid, V, n_prog):
+            acc = tl.zeros([BLOCK_N], tl.float32)
+            cnt_vec = tl.zeros([BLOCK_S], tl.int32)
+            for s0 in range(0, M, BLOCK_S):
+                s = s0 + tl.arange(0, BLOCK_S)
+                s_mask = s < M
+                iv = tl.load(index_ptr + s, mask=s_mask, other=PADDING_IDX).to(tl.int32)
+                match = s_mask & (iv == r)
+                if PADDING_IDX >= 0:
+                    match = match & (r != PADDING_IDX)
+                cnt_vec += tl.where(match, 1, 0)
+                val = tl.load(
+                    grad_out_ptr + s[:, None] * N + cols[None, :],
+                    mask=match[:, None] & c_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                acc += tl.sum(val, axis=0)
+            if SCALE:
+                cnt = tl.sum(cnt_vec).to(tl.float32)
+                acc = acc / tl.maximum(cnt, 1.0)
+            tl.store(grad_in_ptr + r * N + cols, acc.to(OUT_DTYPE), mask=c_mask)
+
+
 # Per-destination-row bucket layout is [V, M]: M is the worst-case bucket size,
 # which avoids a cross-program prefix sum.
 _OUT_TL_DTYPE = {
@@ -370,6 +431,7 @@ _OUT_TL_DTYPE = {
 def _embedding_backward_scatter_kernel(
     index_ptr,
     cursor_ptr,
+    prev_ptr,
     perm_ptr,
     CAP,
     M,
@@ -384,7 +446,9 @@ def _embedding_backward_scatter_kernel(
         s_mask = s < M
         idx = tl.load(index_ptr + s, mask=s_mask, other=PADDING_IDX)
         hit = s_mask & (idx != PADDING_IDX)
-        slot = tl.atomic_add(cursor_ptr + idx, 1, mask=hit)
+        old_total = tl.atomic_add(cursor_ptr + idx, 1, mask=hit)
+        prev_total = tl.load(prev_ptr + idx, mask=hit, other=0)
+        slot = old_total - prev_total
         tl.store(perm_ptr + idx * CAP + slot, s, mask=hit)
 
 
@@ -394,6 +458,8 @@ def _embedding_backward_reduce_kernel(
     grad_in_ptr,
     perm_ptr,
     cursor_ptr,
+    prev_ptr,
+    next_prev_ptr,
     CAP,
     V,
     N: tl.constexpr,
@@ -408,23 +474,32 @@ def _embedding_backward_reduce_kernel(
     n_prog = tl.num_programs(0)
     cols_base = tl.arange(0, BLOCK_N)
     for r in tl.range(pid, V, n_prog):
-        cnt = tl.load(cursor_ptr + r)
-        cnt = tl.minimum(tl.maximum(cnt, 0), CAP)
+        total = tl.load(cursor_ptr + r)
+        prev_total = tl.load(prev_ptr + r)
+        cnt = tl.minimum(tl.maximum(total - prev_total, 0), CAP)
         base = perm_ptr + r * CAP
         for col_start in range(0, N, BLOCK_N):
             cols = col_start + cols_base
             c_mask = cols < N
             acc = tl.zeros([BLOCK_N], tl.float32)
-            for j0 in range(0, cnt, ROWS):
-                j = j0 + tl.arange(0, ROWS)
-                j_mask = j < cnt
-                src = tl.load(base + j, mask=j_mask, other=0)
-                value = tl.load(
-                    grad_out_ptr + src[:, None] * N + cols[None, :],
-                    mask=j_mask[:, None] & c_mask[None, :],
-                    other=0.0,
-                ).to(tl.float32)
-                acc += tl.sum(value, axis=0)
+            if ROWS == 1:
+                for j in range(0, cnt):
+                    src = tl.load(base + j)
+                    acc += tl.load(
+                        grad_out_ptr + src * N + cols, mask=c_mask, other=0.0
+                    ).to(tl.float32)
+            else:
+                for j0 in range(0, cnt, 2):
+                    j1 = tl.minimum(j0 + 1, tl.maximum(cnt - 1, 0))
+                    src0 = tl.load(base + j0)
+                    src1 = tl.load(base + j1)
+                    val0 = tl.load(
+                        grad_out_ptr + src0 * N + cols, mask=c_mask, other=0.0
+                    ).to(tl.float32)
+                    val1 = tl.load(
+                        grad_out_ptr + src1 * N + cols, mask=c_mask, other=0.0
+                    ).to(tl.float32)
+                    acc += val0 + tl.where((j0 + 1) < cnt, val1, 0.0)
             if SCALE:
                 acc = acc / tl.maximum(cnt, 1).to(tl.float32)
             tl.store(
@@ -432,6 +507,7 @@ def _embedding_backward_reduce_kernel(
                 acc.to(OUT_DTYPE),
                 mask=c_mask,
             )
+        tl.store(next_prev_ptr + r, total)
 
 
 # Fall back to the atomic path above the launcher / bucket-buffer limits.
@@ -440,6 +516,48 @@ _DET_MAX_M = 262144
 _DET_MAX_PERM = 16 * 1024 * 1024
 _REDUCE_GRID = 48
 _SCATTER_GRID = 48
+_BACKWARD_WORKSPACE = {}
+_BACKWARD_WORKSPACE_MAX = 8
+
+
+_GATHER_MAX_WORK = 8192
+_GATHER_MAX_N = 256
+
+
+def _embedding_backward_gather(
+    grad_outputs, indices, num_weights, padding_idx, scale_grad_by_freq
+):
+    M = indices.numel()
+    N = grad_outputs.shape[-1]
+    dtype = grad_outputs.dtype
+    device = grad_outputs.device
+    idx = indices if indices.dtype == torch.int32 else indices.to(torch.int32)
+    pad = -1 if padding_idx is None else int(padding_idx)
+    grad_in = torch.empty((num_weights, N), device=device, dtype=dtype)
+    block_s = min(triton.next_power_of_2(M), 16)
+    block_n = triton.next_power_of_2(N)
+    simple = num_weights <= 48 and M <= block_s
+    if simple:
+        num_warps = 1 if num_weights >= 8 else 4
+    else:
+        num_warps = 4
+    with torch_device_fn.device(device):
+        _embedding_backward_gather_kernel[(min(48, num_weights),)](
+            grad_outputs,
+            grad_in,
+            idx,
+            M,
+            num_weights,
+            N,
+            block_s,
+            block_n,
+            pad,
+            scale_grad_by_freq,
+            _OUT_TL_DTYPE[dtype],
+            simple,
+            num_warps=num_warps,
+        )
+    return grad_in
 
 
 def _embedding_backward_deterministic(
@@ -449,26 +567,58 @@ def _embedding_backward_deterministic(
     N = grad_outputs.shape[-1]
     dtype = grad_outputs.dtype
     device = grad_outputs.device
-    grad_out = grad_outputs.reshape(M, N)
-    idx = indices.reshape(-1)
-    if idx.dtype != torch.int32:
-        idx = idx.to(torch.int32)
+    grad_out = grad_outputs
+    idx = indices if indices.dtype == torch.int32 else indices.to(torch.int32)
     pad = -1 if padding_idx is None else int(padding_idx)
     V = num_weights
     cap = M
 
     grad_in = torch.empty((V, N), device=device, dtype=dtype)
-    cursor = torch.zeros((V,), device=device, dtype=torch.int32)
-    perm = torch.empty((V * cap,), device=device, dtype=torch.int32)
+    key = (device, V, cap)
+    workspace = _BACKWARD_WORKSPACE.get(key)
+    if workspace is None:
+        cursor = torch.empty((V,), device=device, dtype=torch.int32)
+        prev0 = torch.empty((V,), device=device, dtype=torch.int32)
+        prev1 = torch.empty((V,), device=device, dtype=torch.int32)
+        perm = torch.empty((V * cap,), device=device, dtype=torch.int32)
+        cursor.zero_()
+        prev0.zero_()
+        if len(_BACKWARD_WORKSPACE) >= _BACKWARD_WORKSPACE_MAX:
+            _BACKWARD_WORKSPACE.clear()
+        workspace = [cursor, prev0, prev1, perm, 0]
+        _BACKWARD_WORKSPACE[key] = workspace
+    parity = workspace[4]
+    cursor = workspace[0]
+    prev_cur = workspace[1 + parity]
+    prev_next = workspace[2 - parity]
+    workspace[4] = 1 - parity
+    perm = workspace[3]
 
-    block_m = min(triton.next_power_of_2(M), 64)
+    if M <= 16:
+        block_m = 2
+    elif M <= 256:
+        block_m = 8
+    else:
+        block_m = 32
     block_n = min(triton.next_power_of_2(N), _EMBEDDING_BLOCK_MAX)
+    if dtype == torch.float32:
+        reduce_rows = 1
+        if N <= 128:
+            reduce_warps = 1
+        elif N <= 512:
+            reduce_warps = 2
+        else:
+            reduce_warps = 4
+    else:
+        reduce_rows = 2
+        reduce_warps = 4
     with torch_device_fn.device(device):
         _embedding_backward_scatter_kernel[
             (min(_SCATTER_GRID, triton.cdiv(M, block_m)),)
         ](
             idx,
             cursor,
+            prev_cur,
             perm,
             cap,
             M,
@@ -481,15 +631,17 @@ def _embedding_backward_deterministic(
             grad_in,
             perm,
             cursor,
+            prev_cur,
+            prev_next,
             cap,
             V,
             N,
             block_n,
-            2,
+            reduce_rows,
             pad,
             scale_grad_by_freq,
             _OUT_TL_DTYPE[dtype],
-            num_warps=4,
+            num_warps=reduce_warps,
         )
     return grad_in
 
@@ -508,13 +660,20 @@ def embedding_backward(
     buckets the source rows per destination row and sums each bucket without
     atomics; the atomic path is used only above the bucket / launch limits.
     """
-    logger.debug("GEMS_ENFLAME EMBEDDING_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 EMBEDDING_BACKWARD")
     assert not sparse, "Currently do not support sparse format"
 
-    grad_outputs = grad_outputs.contiguous()
-    indices = indices.contiguous()
+    if not grad_outputs.is_contiguous():
+        grad_outputs = grad_outputs.contiguous()
+    if not indices.is_contiguous():
+        indices = indices.contiguous()
     M = indices.numel()
     V = num_weights
+    N = grad_outputs.shape[-1]
+    if M > 0 and 0 < N <= _GATHER_MAX_N and 0 < V and V * M * N <= _GATHER_MAX_WORK:
+        return _embedding_backward_gather(
+            grad_outputs, indices, num_weights, padding_idx, scale_grad_by_freq
+        )
     if (
         M > 0
         and grad_outputs.shape[-1] > 0

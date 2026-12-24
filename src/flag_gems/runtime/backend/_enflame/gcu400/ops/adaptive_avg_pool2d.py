@@ -309,7 +309,7 @@ def adaptive_avg_pool2d(input: torch.Tensor, output_size):
 
 
 def _adaptive_avg_pool2d_out(input: torch.Tensor, output_size, *, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME _ADAPTIVE_AVG_POOL2D_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 _ADAPTIVE_AVG_POOL2D_OUT")
     if out.dtype != input.dtype:
         raise RuntimeError(
             f"Expected out tensor to have dtype {input.dtype}, "

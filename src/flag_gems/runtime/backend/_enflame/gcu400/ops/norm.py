@@ -219,5 +219,5 @@ def norm_scalaropt_dim(x, p, dim, keepdim=False):
 
 
 def norm_scalar(x, p=2):
-    logger.debug("GEMS_ENFLAME NORM_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 NORM_SCALAR")
     return norm(x, p=p, dim=None, keepdim=False)

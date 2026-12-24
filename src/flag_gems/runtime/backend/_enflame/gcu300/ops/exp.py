@@ -39,5 +39,5 @@ def exp_(A):
 
 
 def exp_out(A, out):
-    logger.debug("GEMS_ENFLAME EXP_OUT")
+    logger.debug("GEMS_ENFLAME_GCU300 EXP_OUT")
     return exp_func(A, out0=out)

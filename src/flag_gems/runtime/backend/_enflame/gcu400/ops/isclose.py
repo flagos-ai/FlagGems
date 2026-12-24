@@ -282,7 +282,7 @@ def allclose(
     atol=1e-08,
     equal_nan: bool = False,
 ) -> bool:
-    logger.debug("GEMS_ENFLAME ALLCLOSE")
+    logger.debug("GEMS_ENFLAME_GCU400 ALLCLOSE")
     if A.dtype != B.dtype or rtol < 0 or atol < 0 or A.is_quantized or B.is_quantized:
         return all(isclose(A, B, rtol, atol, equal_nan)).item()
     if _is_fused_fast_path(A, B):

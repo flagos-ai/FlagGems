@@ -103,7 +103,7 @@ def ne_func_scalar(x, y):
 
 
 def ne_scalar(A, B):
-    logger.debug("GEMS_ENFLAME NE_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU300 NE_SCALAR")
     if _is_float64_scalar(A):
         return torch.ne(A.cpu(), B).to(A.device)
     if A.is_contiguous() and A.numel() > SMALL_THRESHOLD and A.is_floating_point():

@@ -509,8 +509,54 @@ def _prepare_out(out, shape, device, inputs):
     return copy_back
 
 
+class _SpecialZeta(torch.autograd.Function):
+    """zeta backward matching ATen: the s operand (x) has no implemented
+    derivative; d/dq = -s * zeta(s + 1, q)."""
+
+    @staticmethod
+    def forward(ctx, x, q):
+        ctx.save_for_backward(x, q)
+        dtype = _promoted_dtype(x, q)
+        shape = torch.broadcast_shapes(
+            _cast_tensor(x, dtype).shape, _cast_tensor(q, dtype).shape
+        )
+        return _compute_result(
+            _cast_tensor(x, dtype),
+            _cast_tensor(q, dtype),
+            shape,
+            x.device if torch.is_tensor(x) else q.device,
+            dtype,
+            x_is_tensor=True,
+            q_is_tensor=True,
+        )
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        x, q = ctx.saved_tensors
+        grad_x = grad_q = None
+        if ctx.needs_input_grad[0]:
+            raise NotImplementedError(
+                "the derivative for 'zeta' with respect to input is not implemented"
+            )
+        if ctx.needs_input_grad[1]:
+            # d/dq Hurwitz zeta(s, q) = -s * zeta(s + 1, q), computed elementwise
+            # after broadcasting s to the result shape.
+            s_b = torch.broadcast_to(x, torch.broadcast_shapes(x.shape, q.shape))
+            grad_q = (
+                -grad_output
+                * s_b.to(grad_output.dtype)
+                * special_zeta((s_b.to(grad_output.dtype) + 1.0), q)
+            )
+        return grad_x, grad_q
+
+
 def special_zeta(x, q):
     logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_ZETA")
+    if torch.is_grad_enabled() and (
+        (torch.is_tensor(x) and x.requires_grad)
+        or (torch.is_tensor(q) and q.requires_grad)
+    ):
+        return _SpecialZeta.apply(x, q)
     _validate_tensor_devices(x, q)
     dtype = _promoted_dtype(x, q)
     x_compute = _cast_tensor(x, dtype)
@@ -528,7 +574,7 @@ def special_zeta(x, q):
 
 
 def special_zeta_out(x, q, out):
-    logger.debug("GEMS_ENFLAME SPECIAL_ZETA_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_ZETA_OUT")
     device = _validate_tensor_devices(x, q)
     dtype = _promoted_dtype(x, q)
     shape = torch.broadcast_shapes(x.shape, q.shape)
@@ -557,7 +603,7 @@ def special_zeta_out(x, q, out):
 
 
 def special_zeta_tensor_scalar(x, q):
-    logger.debug("GEMS_ENFLAME SPECIAL_ZETA_TENSOR_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_ZETA_TENSOR_SCALAR")
     dtype = _promoted_dtype(x, q)
     x_compute = _cast_tensor(x, dtype)
     return _compute_result(
@@ -572,7 +618,7 @@ def special_zeta_tensor_scalar(x, q):
 
 
 def special_zeta_tensor_scalar_out(x, q, out):
-    logger.debug("GEMS_ENFLAME SPECIAL_ZETA_TENSOR_SCALAR_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_ZETA_TENSOR_SCALAR_OUT")
     dtype = _promoted_dtype(x, q)
     copy_back = _prepare_out(out, x.shape, x.device, (x,))
     x_compute = _cast_tensor(x, dtype)
@@ -598,7 +644,7 @@ def special_zeta_tensor_scalar_out(x, q, out):
 
 
 def special_zeta_scalar_tensor(x, q):
-    logger.debug("GEMS_ENFLAME SPECIAL_ZETA_SCALAR_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_ZETA_SCALAR_TENSOR")
     dtype = _promoted_dtype(x, q)
     q_compute = _cast_tensor(q, dtype)
     return _compute_result(
@@ -613,7 +659,7 @@ def special_zeta_scalar_tensor(x, q):
 
 
 def special_zeta_scalar_tensor_out(x, q, out):
-    logger.debug("GEMS_ENFLAME SPECIAL_ZETA_SCALAR_TENSOR_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_ZETA_SCALAR_TENSOR_OUT")
     dtype = _promoted_dtype(x, q)
     copy_back = _prepare_out(out, q.shape, q.device, (q,))
     q_compute = _cast_tensor(q, dtype)

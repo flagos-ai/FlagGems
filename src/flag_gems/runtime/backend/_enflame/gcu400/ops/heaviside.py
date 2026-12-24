@@ -23,7 +23,7 @@ from flag_gems.utils import pointwise_dynamic
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(is_tensor=[True, True], promotion_methods=[(0, 1, "INT_TO_FLOAT")])
+@pointwise_dynamic(is_tensor=[True, True], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def heaviside_func(x, values):
     zeros = x - x
@@ -39,6 +39,6 @@ def heaviside(input, values):
 
 
 def heaviside_out(input, values, out):
-    logger.debug("GEMS_ENFLAME HEAVISIDE_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 HEAVISIDE_OUT")
     heaviside_func(input, values, out0=out)
     return out

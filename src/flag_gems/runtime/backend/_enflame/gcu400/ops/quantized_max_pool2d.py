@@ -960,7 +960,7 @@ def quantized_max_pool2d_out(
     the native quantized ``copy_``: ``Tensor.copy_`` on quantized tensors
     redispatches to ATen, which would add a native O(n) pass after the kernel.
     """
-    logger.debug("GEMS_ENFLAME QUANTIZED_MAX_POOL2D_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 QUANTIZED_MAX_POOL2D_OUT")
 
     # The functional result's shape, dtype and device are all known without
     # running the kernel, so the resize and the two checks happen in ATen's

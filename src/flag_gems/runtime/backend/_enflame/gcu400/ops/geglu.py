@@ -191,7 +191,7 @@ def dgeglu(
     input_tensor: torch.Tensor,
     quantizer: Optional[Any] = None,
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME DGEGLU")
+    logger.debug("GEMS_ENFLAME_GCU400 DGEGLU")
     shape = input_tensor.shape
     half = shape[-1] // 2
     if half == 0:

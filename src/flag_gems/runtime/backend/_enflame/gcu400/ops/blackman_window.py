@@ -140,7 +140,7 @@ def blackman_window_periodic(
     device=None,
     pin_memory=None,
 ):
-    logger.debug("GEMS_ENFLAME BLACKMAN_WINDOW_PERIODIC")
+    logger.debug("GEMS_ENFLAME_GCU400 BLACKMAN_WINDOW_PERIODIC")
     return blackman_window(
         window_length,
         periodic,

@@ -93,7 +93,7 @@ def linalg_vecdot(x, y, dim=-1):
 
 
 def linalg_vecdot_out(x, y, dim=-1, out=None):
-    logger.debug("GEMS_ENFLAME LINALG_VECDOT_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_VECDOT_OUT")
     if out is None:
         return linalg_vecdot(x, y, dim=dim)
     res = linalg_vecdot(x, y, dim=dim)

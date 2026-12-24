@@ -307,7 +307,7 @@ def _conj_physical(input: torch.Tensor) -> torch.Tensor:
 
 
 def _conj_physical_out(input: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME _CONJ_PHYSICAL_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 _CONJ_PHYSICAL_OUT")
     if not _handle_locally(input):
         return _GENERIC_CONJ_PHYSICAL_OUT(input, out=out)
 

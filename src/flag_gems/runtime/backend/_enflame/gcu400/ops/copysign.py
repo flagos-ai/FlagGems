@@ -332,5 +332,5 @@ def copysign(input, other, *, out=None):
 
 
 def copysign_out(input, other, *, out=None):
-    logger.debug("GEMS_ENFLAME COPYSIGN_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 COPYSIGN_OUT")
     return copysign(input, other, out=out)

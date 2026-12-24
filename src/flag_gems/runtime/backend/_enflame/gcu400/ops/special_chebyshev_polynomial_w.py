@@ -346,5 +346,5 @@ def special_chebyshev_polynomial_w_out(x, n, out):
 
     ATen wrapper: special_chebyshev_polynomial_w.out(Tensor x, Scalar n, *, Tensor(a!) out) -> Tensor(a!)
     """
-    logger.debug("GEMS_ENFLAME SPECIAL_CHEBYSHEV_POLYNOMIAL_W_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_CHEBYSHEV_POLYNOMIAL_W_OUT")
     return _run(x, n, out)

@@ -104,7 +104,7 @@ def arcsinh_(x: torch.Tensor):
 
 
 def arcsinh_out(x: torch.Tensor, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME ARCSINH_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCSINH_OUT")
     x_contig = x.to(out.dtype).contiguous()
 
     if out.is_contiguous():

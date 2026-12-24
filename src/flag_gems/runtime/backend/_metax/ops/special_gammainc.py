@@ -178,6 +178,16 @@ def special_gammainc(a: torch.Tensor, x: torch.Tensor, *, out: torch.Tensor = No
         )
 
     if out is None:
-        out = torch.empty_like(a)
+        # torch.special.gammainc broadcasts its operands; expand both inputs to
+        # their common shape (the contiguous() inside the launcher materialises
+        # the broadcast views).
+        out = torch.empty(
+            torch.broadcast_shapes(a.shape, x.shape),
+            dtype=a.dtype,
+            device=a.device,
+        )
+    shape = out.shape
+    a = a.expand(shape)
+    x = x.expand(shape)
     _launch_gammainc_metax(out, a, x)
     return out

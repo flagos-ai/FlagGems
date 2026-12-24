@@ -651,7 +651,7 @@ def aminmax(inp, dim=None, keepdim=False, *, out=None):
     # The shared forward autograd Function calls the shared aminmax_backward
     # directly, so the backend override is only reached if this entry point owns
     # the autograd graph; reuse the shared Triton forward for the reduction.
-    logger.debug("GEMS_ENFLAME AMINMAX")
+    logger.debug("GEMS_ENFLAME_GCU400 AMINMAX")
     if out is None and torch.is_grad_enabled() and inp.requires_grad:
         return AminmaxFunction.apply(inp, dim, keepdim)
     from flag_gems.ops.aminmax import _aminmax_impl

@@ -386,5 +386,5 @@ def row_indices_copy(self: torch.Tensor):
 
 def row_indices_copy_out(self: torch.Tensor, *, out: torch.Tensor):
     if _DEBUG_ENABLED:
-        logger.debug("GEMS_ENFLAME ROW_INDICES_COPY_OUT")
+        logger.debug("GEMS_ENFLAME_GCU400 ROW_INDICES_COPY_OUT")
     return _row_indices_copy_impl(self, out=out)

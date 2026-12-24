@@ -55,7 +55,7 @@ def cross(input, other, dim=None):
 
 
 def cross_out(input, other, dim=None, *, out):
-    logger.debug("GEMS_ENFLAME CROSS_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 CROSS_OUT")
     resolved_dim = _default_dim(input, other) if dim is None else dim
     _, output_shape = _validate_inputs(input, other, resolved_dim)
     if out.dtype != input.dtype:

@@ -51,6 +51,6 @@ def special_log_ndtr(A):
 
 
 def special_log_ndtr_(A):
-    logger.debug("GEMS_ENFLAME SPECIAL_LOG_NDTR_")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_LOG_NDTR_")
     special_log_ndtr_func(A, out0=A)
     return A

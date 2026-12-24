@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 class WeightNorm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, v, g, dim=0):
-        logger.debug("GEMS_ENFLAME WEIGHT_NORM")
+        logger.debug("GEMS_ENFLAME_GCU400 WEIGHT_NORM")
         dim = dim % v.ndim
         can_use_fused = dim == 0 or dim == v.ndim - 1
         if can_use_fused:
@@ -53,7 +53,7 @@ class WeightNorm(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
-        logger.debug("GEMS_ENFLAME WEIGHT_NORM_BACKWARD")
+        logger.debug("GEMS_ENFLAME_GCU400 WEIGHT_NORM_BACKWARD")
         v, g, norm = ctx.saved_tensors
         dim = ctx.dim
         if ctx.can_use_fused:

@@ -836,7 +836,7 @@ def _ctc_loss_backward_out(
     out: Optional[torch.Tensor] = None,
 ):
     """Out variant of _ctc_loss_backward."""
-    logger.debug("GEMS_ENFLAME _CTC_LOSS_BACKWARD_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 _CTC_LOSS_BACKWARD_OUT")
 
     grad_log_probs = _ctc_loss_backward(
         grad,

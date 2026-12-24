@@ -34,41 +34,45 @@ def nanmean_kernel_1(
     inp,
     mid_sum,
     mid_cnt,
-    out,
     M,
-    BLOCK_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    EVEN: tl.constexpr,
+    CNT16: tl.constexpr,
 ):
-    # Persistent partial pass (2026-11-17 probe, gcu400): grid-stride tiles,
-    # per-tile immediate dual 1D trees.  Count tree input is 16-bit (2B/elem)
-    # with fp32 accumulation -- the i32 count tree measured ~15x slower on
-    # (1024,1024,512) fp16 (9.84ms vs 0.96ms row analogue).  fp32 partials.
-    if tl.constexpr(out.dtype.element_ty == tl.float32):
-        value_dtype = tl.float32
-        cnt_in_dtype = tl.float32
-    elif tl.constexpr(out.dtype.element_ty == tl.float16):
+    if tl.constexpr(inp.dtype.element_ty == tl.float16):
         value_dtype = tl.float16
-        cnt_in_dtype = tl.float16
-    elif tl.constexpr(out.dtype.element_ty == tl.bfloat16):
+    elif tl.constexpr(inp.dtype.element_ty == tl.bfloat16):
         value_dtype = tl.bfloat16
-        cnt_in_dtype = tl.float16
     else:
         value_dtype = tl.float32
-        cnt_in_dtype = tl.float32
 
     pid = tl.program_id(0)
-    num_prog = tl.num_programs(0)
-    num_tile = (M + BLOCK_SIZE - 1) // BLOCK_SIZE
-    for tile_id in tl.range(pid, num_tile, num_prog):
-        offset = tile_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        mask = offset < M
-        # masked load without other: on gcu400, fp32 masked load + other on large tiles
-        # silently returns wrong values (compiler_issues bucket); masked lanes are backed up by valid = mask & (x==x).
-        x = tl.load(inp + offset, mask=mask).to(value_dtype)
-        valid = mask & (x == x)
-        x0 = tl.where(valid, x, tl.zeros([BLOCK_SIZE], dtype=x.dtype))
-        vh = valid.to(cnt_in_dtype)
-        tl.store(mid_sum + tile_id, tl.sum(x0, axis=0, dtype=tl.float32))
-        tl.store(mid_cnt + tile_id, tl.sum(vh, axis=0, dtype=tl.float32))
+    step = tl.num_programs(0)
+    TILE: tl.constexpr = BLOCK_M * BLOCK_N
+    num_tile = (M + TILE - 1) // TILE
+    rows = tl.arange(0, BLOCK_M)[:, None]
+    cols = tl.arange(0, BLOCK_N)[None, :]
+    sum_acc = tl.zeros([BLOCK_M], dtype=tl.float32)
+    cnt_acc = tl.zeros([BLOCK_M], dtype=tl.float32)
+    for tile_id in tl.range(pid, num_tile, step):
+        offs = tile_id * TILE + rows * BLOCK_N + cols
+        if EVEN:
+            x = tl.load(inp + offs).to(value_dtype)
+            valid = x == x
+        else:
+            mask = offs < M
+            x = tl.load(inp + offs, mask=mask).to(value_dtype)
+            valid = mask & (x == x)
+        x0 = tl.where(valid, x, tl.zeros([BLOCK_M, BLOCK_N], dtype=value_dtype))
+        sum_acc += tl.sum(x0, axis=1, dtype=tl.float32)
+        if CNT16:
+            cnt_acc += tl.sum(valid.to(tl.float16), axis=1).to(tl.float32)
+        else:
+            cnt_acc += tl.sum(valid.to(tl.float32), axis=1, dtype=tl.float32)
+    offs_m = tl.arange(0, BLOCK_M)
+    tl.store(mid_sum + pid * BLOCK_M + offs_m, sum_acc)
+    tl.store(mid_cnt + pid * BLOCK_M + offs_m, cnt_acc)
 
 
 @libentry()
@@ -163,22 +167,27 @@ def _nanmean_global(inp, *, dtype=None, out_flat=None):
             )
         return out
 
-    # Partial + merge (2026-11-17 probe, gcu400): block 64K elem (2B) / 32K (4B),
-    # grid capped at 48 persistent programs, nw4; merge single-program nw1.
-    # Old sqrt-split (grid = cdiv(M, 4096) one-tile programs + 32K-wide merge)
-    # measured 0.254ms on (4096,4096) fp16 vs 0.065ms here (-74%).
-    element_size = inp.element_size()
-    block_size = (
-        NANMEAN_GLOBAL_BLOCK_2B if element_size == 2 else NANMEAN_GLOBAL_BLOCK_4B
-    )
-    block_size = min(triton.next_power_of_2(M), block_size)
-    mid_size = triton.cdiv(M, block_size)
+    block_m = NANMEAN_GLOBAL_BLOCK_M
+    block_n = NANMEAN_GLOBAL_BLOCK_N
+    tile = block_m * block_n
+    grid = min(triton.cdiv(M, tile), NANMEAN_MAX_GRID)
+    mid_size = grid * block_m
     mid_sum = torch.empty(mid_size, dtype=torch.float32, device=inp.device)
     mid_cnt = torch.empty(mid_size, dtype=torch.float32, device=inp.device)
+    even = (M % tile) == 0
+    cnt16 = inp.element_size() <= 2 and block_n <= 2048
 
     with torch_device_fn.device(inp.device):
-        nanmean_kernel_1[(min(mid_size, NANMEAN_MAX_GRID), 1, 1)](
-            inp, mid_sum, mid_cnt, out, M, block_size, num_warps=NANMEAN_GLOBAL_NWARPS
+        nanmean_kernel_1[(grid,)](
+            inp,
+            mid_sum,
+            mid_cnt,
+            M,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            EVEN=even,
+            CNT16=cnt16,
+            num_warps=NANMEAN_GLOBAL_NWARPS,
         )
         block_mid = triton.next_power_of_2(mid_size)
         nanmean_kernel_2[(1,)](
@@ -191,8 +200,9 @@ def _nanmean_global(inp, *, dtype=None, out_flat=None):
 # Tile/grid parameters of the same origin as gcu400 sum/mean.py row reduction (calibrated by probes on 2026-11-17).
 # grid cap 48 (GCU400 has 48 SPs): persistent strided loop, always <= 48.
 NANMEAN_MAX_GRID = 48
-NANMEAN_GLOBAL_BLOCK_2B = 65536
-NANMEAN_GLOBAL_BLOCK_4B = 32768
+# fp16 accumulation of 0/1 masks is exact only up to 2048 lanes.
+NANMEAN_GLOBAL_BLOCK_M = 32
+NANMEAN_GLOBAL_BLOCK_N = 1024
 NANMEAN_GLOBAL_NWARPS = 4
 # Row-reduction tile byte budget: fp16 64KB / fp32 128KB (probes measured 64x512 fp16 nw4
 # (1024,1024,512) optimal at 0.96ms; a 128KB tile is worse at 1.20ms). Per tile, the nan mechanism
@@ -200,18 +210,28 @@ NANMEAN_GLOBAL_NWARPS = 4
 # so a 64KB tile => ~333KB < the 448KB threshold for two concurrent programs per SP.
 NANMEAN_ROW_TILE_BYTES_2B = 65536
 NANMEAN_ROW_TILE_BYTES_4B = 131072
-NANMEAN_ROW_MAX_WIDTH = 4096
+NANMEAN_ROW_MAX_WIDTH_2B = 1024
+NANMEAN_ROW_MAX_WIDTH_4B = 4096
 # Task kernel (non-last-dimension reduction) column-width cap 512 (same as mean.py: the axis reduction tree has a known
 # slow path for contiguous dimension <=256); when B*cdiv(N,bn) is below 32, shrink bn down to 128 to
 # increase parallel tasks (measured on (4096,4096) dim=0: bn128/bm256/nw1 is optimal at 0.073ms).
 NANMEAN_TASK_MAX_WIDTH = 512
 NANMEAN_TASK_MIN_WIDTH = 128
 NANMEAN_TASK_MIN_TASKS = 32
+NANMEAN_TASK_B1_MAX_WIDTH = 1024
+NANMEAN_TASK_B1_MAX_ROWS = 32
+NANMEAN_TASK_SPLIT_TRIGGER = 48
+NANMEAN_TASK_SPLIT_TARGET = 32
+NANMEAN_TASK_SPLIT_MIN_ELEMS = 1 << 18
 
 
 def _row_params(element_size, M, N):
-    """Row-reduction hyperparameters: bn = min(np2(N), 4096), bm from the byte budget and 48-way spreading."""
-    block_n = min(triton.next_power_of_2(N), NANMEAN_ROW_MAX_WIDTH)
+    """Row-reduction hyperparameters: bn = min(np2(N), per-dtype width cap),
+    bm from the byte budget and 48-way spreading."""
+    max_width = (
+        NANMEAN_ROW_MAX_WIDTH_4B if element_size >= 4 else NANMEAN_ROW_MAX_WIDTH_2B
+    )
+    block_n = min(triton.next_power_of_2(N), max_width)
     tile_budget = (
         NANMEAN_ROW_TILE_BYTES_4B if element_size >= 4 else NANMEAN_ROW_TILE_BYTES_2B
     )
@@ -231,6 +251,11 @@ def _row_params(element_size, M, N):
 
 def _task_params(element_size, B, M, N):
     """Non-last-dim reduction hyperparameters: a task is (batch, column tile), the grid strides over tasks."""
+    if B == 1 and M * N >= NANMEAN_TASK_SPLIT_MIN_ELEMS:
+        block_n = min(triton.next_power_of_2(N), NANMEAN_TASK_B1_MAX_WIDTH)
+        block_m = max(1, min(triton.next_power_of_2(M), NANMEAN_TASK_B1_MAX_ROWS))
+        grid = min(NANMEAN_MAX_GRID, triton.cdiv(N, block_n))
+        return block_m, block_n, grid, 4
     block_n = min(triton.next_power_of_2(N), NANMEAN_TASK_MAX_WIDTH)
     while (
         block_n > NANMEAN_TASK_MIN_WIDTH
@@ -262,6 +287,8 @@ def nanmean_dim_inner_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     EVEN: tl.constexpr,
+    CNT16: tl.constexpr,
+    BPTR: tl.constexpr,
 ):
     """Row reduction with the reduced dim innermost: persistent row-tile walk, grid <= 48.
 
@@ -290,33 +317,62 @@ def nanmean_dim_inner_kernel(
     pid = tl.program_id(0)
     step = tl.num_programs(0)
     num_tile = (M + BLOCK_M - 1) // BLOCK_M
+    if BPTR:
+        bp = tl.make_block_ptr(
+            base=inp,
+            shape=(M, N),
+            strides=(N, 1),
+            offsets=(pid * BLOCK_M, 0),
+            block_shape=(BLOCK_M, BLOCK_N),
+            order=(1, 0),
+        )
     for tile_id in tl.range(pid, num_tile, step):
         rows = tile_id * BLOCK_M + tl.arange(0, BLOCK_M)
         row_mask = rows < M
         sum_acc = tl.zeros([BLOCK_M], dtype=tl.float32)
         cnt_acc = tl.zeros([BLOCK_M], dtype=tl.float32)
-
-        for start_n in tl.range(0, N, BLOCK_N):
-            cols = start_n + tl.arange(0, BLOCK_N)
-            if EVEN:
-                val = tl.load(inp + rows[:, None] * N + cols[None, :]).to(value_dtype)
-                valid = val == val
-            else:
-                mask = row_mask[:, None] & (cols[None, :] < N)
-                val = tl.load(inp + rows[:, None] * N + cols[None, :], mask=mask).to(
-                    value_dtype
-                )
-                valid = mask & (val == val)
+        if BPTR:
+            val = tl.load(bp).to(value_dtype)
+            valid = val == val
             x0 = tl.where(valid, val, tl.zeros([BLOCK_M, BLOCK_N], dtype=val.dtype))
-            vh = valid.to(cnt_in_dtype)
             sum_acc += tl.sum(x0, axis=1, dtype=tl.float32)
-            cnt_acc += tl.sum(vh, axis=1, dtype=tl.float32)
-
-        result = sum_acc / cnt_acc
-        if EVEN:
-            tl.store(out + rows, result.to(out.dtype.element_ty))
+            if CNT16:
+                cnt_acc += tl.sum(valid.to(tl.float16), axis=1).to(tl.float32)
+            else:
+                vh = valid.to(cnt_in_dtype)
+                cnt_acc += tl.sum(vh, axis=1, dtype=tl.float32)
+            tl.store(
+                out + rows,
+                (sum_acc / cnt_acc).to(out.dtype.element_ty),
+            )
+            bp = tl.advance(bp, (step * BLOCK_M, 0))
         else:
-            tl.store(out + rows, result.to(out.dtype.element_ty), row_mask)
+            for start_n in tl.range(0, N, BLOCK_N):
+                cols = start_n + tl.arange(0, BLOCK_N)
+                if EVEN:
+                    val = tl.load(inp + rows[:, None] * N + cols[None, :]).to(
+                        value_dtype
+                    )
+                    valid = val == val
+                else:
+                    mask = row_mask[:, None] & (cols[None, :] < N)
+                    val = tl.load(
+                        inp + rows[:, None] * N + cols[None, :], mask=mask
+                    ).to(value_dtype)
+                    valid = mask & (val == val)
+                x0 = tl.where(valid, val, tl.zeros([BLOCK_M, BLOCK_N], dtype=val.dtype))
+                sum_acc += tl.sum(x0, axis=1, dtype=tl.float32)
+                if CNT16:
+                    cnt_acc += tl.sum(valid.to(tl.float16), axis=1).to(tl.float32)
+                else:
+                    vh = valid.to(cnt_in_dtype)
+                    cnt_acc += tl.sum(vh, axis=1, dtype=tl.float32)
+
+            result = sum_acc / cnt_acc
+            if EVEN:
+                tl.store(out + rows, result.to(out.dtype.element_ty))
+            else:
+                tl.store(out + rows, result.to(out.dtype.element_ty), row_mask)
 
 
 @libentry()
@@ -324,12 +380,17 @@ def nanmean_dim_inner_kernel(
 def nanmean_dim_task_kernel(
     inp,
     out,
+    p_sum,
+    p_cnt,
     B,
     M,
     N,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     EVEN: tl.constexpr,
+    CNT16: tl.constexpr,
+    MODE: tl.constexpr,
+    SPLIT: tl.constexpr,
 ):
     """Non-last-dim single-dim reduction: a task is (batch, column tile), reducing axis=0 per M chunk.
 
@@ -353,44 +414,84 @@ def nanmean_dim_task_kernel(
     pid = tl.program_id(0)
     step = tl.num_programs(0)
     num_k_tile = (N + BLOCK_N - 1) // BLOCK_N
-    num_task = B * num_k_tile
-    for task_id in tl.range(pid, num_task, step):
-        b_index = task_id // num_k_tile
-        k_tile = task_id % num_k_tile
+    num_slot = B * num_k_tile
+    if MODE == 2:
+        k_tile = pid % num_k_tile
+        b_index = pid // num_k_tile
         n_offset = k_tile * BLOCK_N + tl.arange(0, BLOCK_N)
-        n_mask = n_offset < N
-        base = b_index * M * N
-        sum_acc = tl.zeros([BLOCK_N], dtype=tl.float32)
-        cnt_acc = tl.zeros([BLOCK_N], dtype=tl.float32)
-
-        for i_start in tl.range(0, M, BLOCK_M):
-            m_offset = i_start + tl.arange(0, BLOCK_M)
-            if EVEN:
-                val = tl.load(
-                    inp + base + m_offset[:, None] * N + n_offset[None, :]
-                ).to(value_dtype)
-                valid = val == val
-            else:
-                mask = (m_offset[:, None] < M) & n_mask[None, :]
-                val = tl.load(
-                    inp + base + m_offset[:, None] * N + n_offset[None, :],
-                    mask=mask,
-                ).to(value_dtype)
-                valid = mask & (val == val)
-            x0 = tl.where(valid, val, tl.zeros([BLOCK_M, BLOCK_N], dtype=val.dtype))
-            vh = valid.to(cnt_in_dtype)
-            sum_acc += tl.sum(x0, axis=0, dtype=tl.float32)
-            cnt_acc += tl.sum(vh, axis=0, dtype=tl.float32)
-
-        out_ptrs = out + b_index * N + n_offset
-        if EVEN:
-            tl.store(out_ptrs, (sum_acc / cnt_acc).to(out.dtype.element_ty))
+        slots = pid * SPLIT + tl.arange(0, SPLIT)
+        offs = slots[:, None] * BLOCK_N + tl.arange(0, BLOCK_N)[None, :]
+        sv = tl.load(p_sum + offs)
+        cv = tl.load(p_cnt + offs)
+        s = tl.sum(sv, axis=0, dtype=tl.float32)
+        c = tl.sum(cv, axis=0, dtype=tl.float32)
+        tl.store(
+            out + b_index * N + n_offset,
+            (s / c).to(out.dtype.element_ty),
+            n_offset < N,
+        )
+    else:
+        if MODE == 1:
+            num_task = num_slot * SPLIT
+            m_blocks = (M + BLOCK_M - 1) // BLOCK_M
+            blocks_per = (m_blocks + SPLIT - 1) // SPLIT
         else:
-            tl.store(
-                out_ptrs,
-                (sum_acc / cnt_acc).to(out.dtype.element_ty),
-                n_mask,
-            )
+            num_task = num_slot
+        for task_id in tl.range(pid, num_task, step):
+            if MODE == 1:
+                s_index = task_id % SPLIT
+                slot = task_id // SPLIT
+                k_tile = slot % num_k_tile
+                b_index = slot // num_k_tile
+                start_blk = s_index * blocks_per
+                end_blk = tl.minimum(start_blk + blocks_per, m_blocks)
+            else:
+                k_tile = task_id % num_k_tile
+                b_index = task_id // num_k_tile
+                start_blk = 0
+                end_blk = (M + BLOCK_M - 1) // BLOCK_M
+            n_offset = k_tile * BLOCK_N + tl.arange(0, BLOCK_N)
+            n_mask = n_offset < N
+            base = b_index * M * N
+            sum_acc = tl.zeros([BLOCK_N], dtype=tl.float32)
+            cnt_acc = tl.zeros([BLOCK_N], dtype=tl.float32)
+
+            for blk in tl.range(start_blk, end_blk):
+                m_offset = blk * BLOCK_M + tl.arange(0, BLOCK_M)
+                if EVEN:
+                    val = tl.load(
+                        inp + base + m_offset[:, None] * N + n_offset[None, :]
+                    ).to(value_dtype)
+                    valid = val == val
+                else:
+                    mask = (m_offset[:, None] < M) & n_mask[None, :]
+                    val = tl.load(
+                        inp + base + m_offset[:, None] * N + n_offset[None, :],
+                        mask=mask,
+                    ).to(value_dtype)
+                    valid = mask & (val == val)
+                x0 = tl.where(valid, val, tl.zeros([BLOCK_M, BLOCK_N], dtype=val.dtype))
+                sum_acc += tl.sum(x0, axis=0, dtype=tl.float32)
+                if CNT16:
+                    cnt_acc += tl.sum(valid.to(tl.float16), axis=0).to(tl.float32)
+                else:
+                    vh = valid.to(cnt_in_dtype)
+                    cnt_acc += tl.sum(vh, axis=0, dtype=tl.float32)
+
+            if MODE == 1:
+                base_tid = task_id * BLOCK_N
+                tl.store(p_sum + base_tid + tl.arange(0, BLOCK_N), sum_acc)
+                tl.store(p_cnt + base_tid + tl.arange(0, BLOCK_N), cnt_acc)
+            else:
+                out_ptrs = out + b_index * N + n_offset
+                if EVEN:
+                    tl.store(out_ptrs, (sum_acc / cnt_acc).to(out.dtype.element_ty))
+                else:
+                    tl.store(
+                        out_ptrs,
+                        (sum_acc / cnt_acc).to(out.dtype.element_ty),
+                        n_mask,
+                    )
 
 
 def _normalize_dims(dim, ndim):
@@ -433,6 +534,8 @@ def _launch_row(inp, out_flat, M, N, dtype):
     element_size = inp.element_size()
     block_m, block_n, grid, num_warps = _row_params(element_size, M, N)
     even = (M % block_m == 0) and (N % block_n == 0)
+    cnt16 = element_size <= 2 and block_n <= 2048 and num_warps >= 2
+    bptr = even and (N == block_n) and block_n >= 16 and block_m >= 16
     with torch_device_fn.device(inp.device):
         nanmean_dim_inner_kernel[(grid,)](
             inp,
@@ -442,6 +545,8 @@ def _launch_row(inp, out_flat, M, N, dtype):
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             EVEN=even,
+            CNT16=cnt16,
+            BPTR=bptr,
             num_warps=num_warps,
         )
 
@@ -459,23 +564,78 @@ def _launch_task(inp, out_flat, B, M, N, dtype):
         # divide evenly and take the EVEN path, so they are unaffected.
         while block_m > 1 and block_m * block_n > 8192:
             block_m //= 2
-        grid = min(NANMEAN_MAX_GRID, B * triton.cdiv(N, block_n))
-    with torch_device_fn.device(inp.device):
-        nanmean_dim_task_kernel[(grid,)](
-            inp,
-            out_flat,
-            B,
-            M,
-            N,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            EVEN=even,
-            num_warps=num_warps,
+    base_tasks = B * triton.cdiv(N, block_n)
+    grid = min(NANMEAN_MAX_GRID, base_tasks)
+    split = 1
+    if (
+        base_tasks < NANMEAN_TASK_SPLIT_TRIGGER
+        and M * N >= NANMEAN_TASK_SPLIT_MIN_ELEMS
+    ):
+        split = triton.next_power_of_2(
+            triton.cdiv(NANMEAN_TASK_SPLIT_TARGET, base_tasks)
         )
+        m_blocks = triton.cdiv(M, block_m)
+        while split > 1 and split > m_blocks:
+            split //= 2
+    cnt16 = element_size <= 2 and B == 1 and block_m <= 2048
+    with torch_device_fn.device(inp.device):
+        if split > 1:
+            total = base_tasks * split
+            p_sum = torch.empty(total * block_n, dtype=torch.float32, device=inp.device)
+            p_cnt = torch.empty(total * block_n, dtype=torch.float32, device=inp.device)
+            nanmean_dim_task_kernel[(min(NANMEAN_MAX_GRID, total),)](
+                inp,
+                out_flat,
+                p_sum,
+                p_cnt,
+                B,
+                M,
+                N,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                EVEN=even,
+                CNT16=cnt16,
+                MODE=1,
+                SPLIT=split,
+                num_warps=num_warps,
+            )
+            nanmean_dim_task_kernel[(base_tasks,)](
+                inp,
+                out_flat,
+                p_sum,
+                p_cnt,
+                B,
+                M,
+                N,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                EVEN=even,
+                CNT16=cnt16,
+                MODE=2,
+                SPLIT=split,
+                num_warps=1,
+            )
+        else:
+            nanmean_dim_task_kernel[(grid,)](
+                inp,
+                out_flat,
+                out_flat,
+                out_flat,
+                B,
+                M,
+                N,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                EVEN=even,
+                CNT16=cnt16,
+                MODE=0,
+                SPLIT=1,
+                num_warps=num_warps,
+            )
 
 
 def nanmean_dim(inp, dim=None, keepdim=False, *, dtype=None, out_flat=None):
-    logger.debug("GEMS_ENFLAME NANMEAN_DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 NANMEAN_DIM")
     if dtype is None:
         dtype = inp.dtype
 
@@ -736,7 +896,7 @@ def nanmean(inp, dim=None, keepdim=False, *, dtype=None, out_flat=None):
 
 
 def nanmean_out(inp, dim=None, keepdim=False, *, dtype=None, out=None):
-    logger.debug("GEMS_ENFLAME NANMEAN_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 NANMEAN_OUT")
     if out is None:
         raise RuntimeError("nanmean(): missing required out tensor")
     if torch.is_grad_enabled() and (inp.requires_grad or out.requires_grad):

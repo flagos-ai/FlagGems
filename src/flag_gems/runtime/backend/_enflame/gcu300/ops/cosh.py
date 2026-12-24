@@ -41,7 +41,7 @@ def cosh_(A):
 
 
 def cosh_out(A, *, out=None):
-    logger.debug("GEMS_ENFLAME COSH_OUT")
+    logger.debug("GEMS_ENFLAME_GCU300 COSH_OUT")
     if out is None:
         return cosh_func(A)
     cosh_func(A, out0=out)

@@ -443,5 +443,5 @@ def replication_pad2d_backward(grad_output, self, padding):
 
 
 def replication_pad2d_backward_grad_input(grad_output, self, padding, *, grad_input):
-    logger.debug("GEMS_ENFLAME REPLICATION_PAD2D_BACKWARD_GRAD_INPUT")
+    logger.debug("GEMS_ENFLAME_GCU400 REPLICATION_PAD2D_BACKWARD_GRAD_INPUT")
     return _replication_pad2d_backward_impl(grad_output, self, padding, out=grad_input)

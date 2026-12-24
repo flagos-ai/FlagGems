@@ -63,6 +63,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
+
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -97,13 +99,26 @@ def _launch_with_retry(launch, attempts=4, delay=1.0):
 @pointwise_dynamic(promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def ge_func(x, y):
-    return x.to(tl.float32) >= y
+    if x.dtype.is_fp64() or y.dtype.is_fp64():
+        return x.to(tl.float64) >= y.to(tl.float64)
+    elif x.dtype.is_floating() or y.dtype.is_floating():
+        return x.to(tl.float32) >= y.to(tl.float32)
+    elif x.dtype.is_int_unsigned() or y.dtype.is_int_unsigned():
+        return x.to(tl.uint64) >= y.to(tl.uint64)
+    else:
+        return x.to(tl.int64) >= y.to(tl.int64)
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def ge_func_scalar(x, y):
-    return x.to(tl.float32) >= y
+    if x.dtype.is_fp16() or x.dtype.is_bf16():
+        y = y.to(x.dtype)
+    if y.dtype.is_floating() or x.dtype.is_floating():
+        if x.dtype.is_fp64() or y.dtype.is_fp64():
+            return x.to(tl.float64) >= y.to(tl.float64)
+        return x.to(tl.float32) >= y.to(tl.float32)
+    return x.to(tl.int64) >= y.to(tl.int64)
 
 
 @triton.jit
@@ -311,6 +326,8 @@ def _ge_scalar_launch(A, out, n, scalar):
 
 def ge(A, B):
     logger.debug("GEMS_ENFLAME_GCU400 GE")
+    if not isinstance(B, torch.Tensor):
+        return ge_scalar(A, B)
     if (
         A.dtype == B.dtype
         and A.dtype in _FLOAT_DTYPES
@@ -321,13 +338,22 @@ def ge(A, B):
         out = torch.empty_like(A, dtype=torch.bool)
         if _ge_cmp_run(A, B, out):
             return out
-    return ge_func(A, B)
+    out = torch.empty(
+        torch.broadcast_shapes(A.shape, B.shape),
+        dtype=torch.bool,
+        device=A.device,
+    )
+    ge_func(A, B, out0=out)
+    return out
 
 
 def ge_scalar(A, B):
-    logger.debug("GEMS_ENFLAME GE_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 GE_SCALAR")
+    B = wrap_scalar_to_dtype(B, A.dtype)
     if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
         out = torch.empty_like(A, dtype=torch.bool)
         if _ge_scalar_launch(A, out, A.numel(), float(B)):
             return out
-    return ge_func_scalar(A, B)
+    out = torch.empty(A.shape, dtype=torch.bool, device=A.device)
+    ge_func_scalar(A, B, out0=out)
+    return out

@@ -88,7 +88,7 @@ def embedding_backward(
     scale_grad_by_freq=False,
     sparse=False,
 ):
-    logger.debug("GEMS_ENFLAME EMBEDDING_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU300 EMBEDDING_BACKWARD")
     assert not sparse, "Currently do not support sparse format"
 
     need_restore_int64 = grad_outputs.dtype == torch.int64

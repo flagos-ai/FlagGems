@@ -352,7 +352,7 @@ def special_airy_ai(A):
 
 
 def special_airy_ai_out(A, *, out=None):
-    logger.debug("GEMS_ENFLAME SPECIAL_AIRY_AI_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_AIRY_AI_OUT")
     if out is None:
         return special_airy_ai_func(A)
     special_airy_ai_func(A, out0=out)

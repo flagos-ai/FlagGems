@@ -52,13 +52,16 @@ def _euclidean_dist_mm_kernel(
     miscompiles on this backend (two broadcasts of reduction vectors in one
     expression -> wrong result; verified), whereas the stepwise form is exact.
     """
-    pid_n = tle.program_id(0)
-    pid_m = tle.program_id(1)
-    rn = pid_n * BN + tl.arange(0, BN)
-    rm = pid_m * BM + tl.arange(0, BM)
+    pid_b = tle.program_id(0)
+    pid_n = tle.program_id(1)
+    pid_m = tle.program_id(2)
+    ln = pid_n * BN + tl.arange(0, BN)
+    lm = pid_m * BM + tl.arange(0, BM)
+    rn = pid_b * N + ln
+    rm = pid_b * M + lm
     if not EVEN:
-        nmask = rn < N
-        mmask = rm < M
+        nmask = ln < N
+        mmask = lm < M
     acc = tl.zeros((BN, BM), dtype=tl.float32)
     n1 = tl.zeros((BN,), dtype=tl.float32)
     n2 = tl.zeros((BM,), dtype=tl.float32)
@@ -91,10 +94,10 @@ def _euclidean_dist_mm_kernel(
     # with the same semantics (negative -> 0, NaN -> 0).
     dist = tl.sqrt(tl.maximum(dist2, 0.0))
     if EVEN:
-        tl.store(out_ptr + rn[:, None] * stride_out + rm[None, :], dist)
+        tl.store(out_ptr + rn[:, None] * stride_out + lm[None, :], dist)
     else:
         tl.store(
-            out_ptr + rn[:, None] * stride_out + rm[None, :],
+            out_ptr + rn[:, None] * stride_out + lm[None, :],
             dist,
             mask=nmask[:, None] & mmask[None, :],
         )
@@ -103,18 +106,26 @@ def _euclidean_dist_mm_kernel(
 def _euclidean_dist(x1, x2):
     logger.debug("GEMS_KUNLUNXIN _EUCLIDEAN_DIST")
 
-    assert x1.ndim == 2, "x1 must be a 2D tensor"
-    assert x2.ndim == 2, "x2 must be a 2D tensor"
-    assert x1.shape[1] == x2.shape[1], "x1 and x2 must have the same number of columns"
+    assert x1.ndim >= 2, "x1 must be at least a 2D tensor"
+    assert x2.ndim >= 2, "x2 must be at least a 2D tensor"
+    assert (
+        x1.shape[-1] == x2.shape[-1]
+    ), "x1 and x2 must have the same number of columns"
 
-    N, D = x1.shape
-    M = x2.shape[0]
+    N, D = x1.shape[-2:]
+    M = x2.shape[-2]
 
-    x1 = x1.contiguous()
-    x2 = x2.contiguous()
-    output = torch.empty((N, M), dtype=x1.dtype, device=x1.device)
+    batch_shape = torch.broadcast_shapes(x1.shape[:-2], x2.shape[:-2])
+    batch_size = 1
+    for d in batch_shape:
+        batch_size *= d
 
-    if N == 0 or M == 0:
+    x1 = x1.expand(*batch_shape, N, D).contiguous().reshape(batch_size * N, D)
+    x2 = x2.expand(*batch_shape, M, D).contiguous().reshape(batch_size * M, D)
+
+    output = torch.empty((*batch_shape, N, M), dtype=x1.dtype, device=x1.device)
+
+    if output.numel() == 0:
         return output
 
     # BK >= 16 so tl.dot is legal even for tiny D, with kk < D masking the pad
@@ -146,7 +157,7 @@ def _euclidean_dist(x1, x2):
     even = N % BN == 0 and M % BM == 0 and D % BK == 0
 
     with torch_device_fn.device(x1.device):
-        grid = (triton.cdiv(N, BN), triton.cdiv(M, BM))
+        grid = (batch_size, triton.cdiv(N, BN), triton.cdiv(M, BM))
         # When N/M/D divide the tile sizes evenly, the EVEN specialization
         # drops the load/store masks for another 2-6% on the small path
         # (4.85 vs 5.16 us at 64x128, 5.71 vs 5.85 us at 128x256).
@@ -168,7 +179,7 @@ def _euclidean_dist(x1, x2):
             D,
             x1.stride(0),
             x2.stride(0),
-            output.stride(0),
+            output.stride(-2),
         )
         last_error = None
         for attempt in range(3):

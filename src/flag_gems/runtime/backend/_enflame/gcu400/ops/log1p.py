@@ -140,7 +140,7 @@ def log1p_(x: torch.Tensor):
 
 
 def log1p_out(x: torch.Tensor, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME LOG1P_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG1P_OUT")
     x_contig = x.to(out.dtype).contiguous()
 
     if out.is_contiguous():

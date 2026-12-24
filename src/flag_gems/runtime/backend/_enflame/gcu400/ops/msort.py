@@ -345,7 +345,7 @@ def msort(inp):
 
 
 def msort_out(inp, *, out):
-    logger.debug("GEMS_ENFLAME MSORT.OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 MSORT.OUT")
     if inp.is_complex():
         raise RuntimeError('"msort" not implemented for complex dtypes')
     if out.dtype != inp.dtype:

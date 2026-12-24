@@ -719,7 +719,7 @@ def _launch_cumprod_backward_line_kernels(
 
 
 def cumprod_backward(grad, input, dim, output):
-    logger.debug("GEMS_ENFLAME CUMPROD_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 CUMPROD_BACKWARD")
     ndim = input.ndim
     dim = int(dim)
     if dim < 0:
