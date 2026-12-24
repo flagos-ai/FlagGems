@@ -666,6 +666,18 @@ int_mm:
     - [64, 4096, 4096]
     - [192, 1024, 1024]
   shape_desc: "M, N, K"
+
+# Same shapes as the generic benchmark/core_shapes.yaml entry.  The platform
+# file replaces, rather than extends, the generic config, so a missing entry
+# would silently fall back to consts.DEFAULT_SHAPES.
+narrow_copy_backward:
+  shapes:
+    - [5, 7]
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+  shape_desc: "Frozen backward30 narrow input shape"
+
 # sparse_csr_prod only accepts 2-D CSR inputs; shapes match
 # benchmark/test_sparse_csr_prod.py SPARSE_CSR_PROD_SHAPES.
 sparse_csr_prod:
