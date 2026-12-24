@@ -544,6 +544,16 @@ def _rank2_sigma_kernel(
     tl.store(Out + idx_raw, res)
 
 
+@triton.jit
+def _rank2_small_sq(a0, a1, aa, bb, ab, l0):
+    # Project off the longer vector before squaring. Subtracting the
+    # two Gram products loses the small singular value for near-parallel rows.
+    pivot = tl.maximum(aa, bb)
+    coeff = ab / tl.where(pivot > 0.0, pivot, 1.0)
+    residual = tl.where(aa >= bb, a1 - coeff * a0, a0 - coeff * a1)
+    return tl.sum(residual * residual, axis=0) * (pivot / tl.where(l0 > 0.0, l0, 1.0))
+
+
 @libentry()
 @triton.jit
 def _rank2_rows_kernel(X, Out, L: tl.constexpr, W0: tl.constexpr, W1: tl.constexpr):
@@ -559,8 +569,7 @@ def _rank2_rows_kernel(X, Out, L: tl.constexpr, W0: tl.constexpr, W1: tl.constex
     diff = aa - bb
     root = tl.sqrt(diff * diff + 4.0 * ab * ab)
     l0 = tl.maximum(0.5 * (aa + bb + root), 0.0)
-    det = tl.maximum(aa * bb - ab * ab, 0.0)
-    l1 = tl.where(l0 > 1.0e-30, det / l0, 0.0)
+    l1 = _rank2_small_sq(a0, a1, aa, bb, ab, l0)
     s0 = tl.sqrt(l0)
     s1 = tl.sqrt(l1)
     tl.store(Out + b, W0 * s0 + W1 * s1)
@@ -581,8 +590,7 @@ def _rank2_cols_kernel(X, Out, L: tl.constexpr, W0: tl.constexpr, W1: tl.constex
     diff = aa - bb
     root = tl.sqrt(diff * diff + 4.0 * ab * ab)
     l0 = tl.maximum(0.5 * (aa + bb + root), 0.0)
-    det = tl.maximum(aa * bb - ab * ab, 0.0)
-    l1 = tl.where(l0 > 1.0e-30, det / l0, 0.0)
+    l1 = _rank2_small_sq(a0, a1, aa, bb, ab, l0)
     s0 = tl.sqrt(l0)
     s1 = tl.sqrt(l1)
     tl.store(Out + b, W0 * s0 + W1 * s1)
@@ -606,8 +614,7 @@ def _rank2_rows_pad_kernel(
     diff = aa - bb
     root = tl.sqrt(diff * diff + 4.0 * ab * ab)
     l0 = tl.maximum(0.5 * (aa + bb + root), 0.0)
-    det = tl.maximum(aa * bb - ab * ab, 0.0)
-    l1 = tl.where(l0 > 1.0e-30, det / l0, 0.0)
+    l1 = _rank2_small_sq(a0, a1, aa, bb, ab, l0)
     s0 = tl.sqrt(l0)
     s1 = tl.sqrt(l1)
     tl.store(Out + b, W0 * s0 + W1 * s1)
@@ -631,8 +638,7 @@ def _rank2_cols_pad_kernel(
     diff = aa - bb
     root = tl.sqrt(diff * diff + 4.0 * ab * ab)
     l0 = tl.maximum(0.5 * (aa + bb + root), 0.0)
-    det = tl.maximum(aa * bb - ab * ab, 0.0)
-    l1 = tl.where(l0 > 1.0e-30, det / l0, 0.0)
+    l1 = _rank2_small_sq(a0, a1, aa, bb, ab, l0)
     s0 = tl.sqrt(l0)
     s1 = tl.sqrt(l1)
     tl.store(Out + b, W0 * s0 + W1 * s1)

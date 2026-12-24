@@ -582,3 +582,18 @@ def test_out(shape, dtype, ord, keepdim):
         reduce_dim=_reduce_dim(shape, ord) if _is_svd(ord) else 1,
         atol=_get_atol(dtype, ord),
     )
+
+
+@_KLX_ONLY
+@pytest.mark.linalg_matrix_norm
+@pytest.mark.parametrize("length", [2, 3])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_klx_small_singular_value(length, transpose):
+    a = torch.zeros((2, length), dtype=torch.float32)
+    a[:, 0] = 4096.0
+    a[1, 1] = 1.0
+    if transpose:
+        a = a.t().contiguous()
+    expected = torch.linalg.matrix_norm(a, ord=-2)
+    result = flag_gems.linalg_matrix_norm(a.to(flag_gems.device), -2)
+    utils.gems_assert_close(result.cpu(), expected, torch.float32)
