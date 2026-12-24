@@ -638,6 +638,55 @@ def median_select_kernel(
 
 @libentry()
 @triton.jit
+def median_flat_select_kernel(
+    inp,
+    out_values,
+    N: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    KEY_BITS: tl.constexpr,
+):
+    """Single-launch flat median for one contiguous row (32-bit key dtypes)."""
+    cols = tl.arange(0, BLOCK_N)
+    pad = cols >= N
+    is_float: tl.constexpr = inp.dtype.element_ty.is_floating()
+    if is_float:
+        raw = tl.load(inp + cols, mask=~pad, other=0.0)
+        vals = raw.to(tl.float32)
+    else:
+        raw = tl.load(inp + cols, mask=~pad, other=0)
+        if inp.dtype.element_ty.primitive_bitwidth < 32:
+            vals = raw.to(tl.int32)
+        else:
+            vals = raw
+    keys = _median_keys(vals, KEY_BITS)
+    keys = tl.where(pad, 0xFFFFFFFF, keys)
+    if is_float:
+        nan = (~pad) & _median_is_nan(vals)
+        has_nan = tl.max(nan.to(tl.int32), axis=0) != 0
+        first_nan = tl.min(tl.where(nan, cols, BLOCK_N), axis=0)
+    lo = tl.min(keys, axis=0)
+    hi = tl.max(keys, axis=0)
+    target = (N - 1) // 2
+    for _ in tl.range(0, KEY_BITS):
+        mid = ((lo.to(tl.int64) + hi.to(tl.int64)) // 2).to(tl.uint32)
+        le = tl.sum((keys <= mid).to(tl.int32), axis=0)
+        go_left = le > target
+        active = lo < hi
+        hi = tl.where(go_left & active, mid, hi)
+        lo = tl.where(~go_left & active, mid + 1, lo)
+    match = (~pad) & (keys == lo)
+    ridx = tl.min(tl.where(match, cols, BLOCK_N), axis=0)
+    if is_float:
+        ridx = tl.where(has_nan, first_nan, ridx)
+    ridx = tl.minimum(ridx, N - 1)
+    rval = tl.load(inp + ridx)
+    if is_float:
+        rval = tl.where(has_nan, float("nan"), rval)
+    tl.store(out_values, rval)
+
+
+@libentry()
+@triton.jit
 def median_bool_row_kernel(
     inp,
     out_values,
@@ -717,9 +766,18 @@ def _empty_flat_result(inp):
 
 
 def _reduction_rows(inp, dim, M, N):
-    if dim == inp.ndim - 1:
-        return inp.reshape(M, N)
-    return torch.movedim(inp, dim, -1).contiguous().reshape(M, N)
+    # ``movedim(...).contiguous()`` and ``reshape`` on a non-contiguous input
+    # take the native XPU strided-copy path.  That path hangs the card with a
+    # NOC idle timeout for large 4-byte tensors (e.g. a float32 (144, 8192)
+    # reduction over dim 0), so materialise the rows with the Triton copy
+    # kernel instead, as ``_median_flat_impl`` already does for non-contiguous
+    # input.
+    view = inp if dim == inp.ndim - 1 else torch.movedim(inp, dim, -1)
+    if view.is_contiguous():
+        return view.reshape(M, N)
+    staged = torch.empty(view.shape, dtype=inp.dtype, device=inp.device)
+    _gems_copy_(staged, view)
+    return staged.reshape(M, N)
 
 
 def _key_bits(dtype):
@@ -1387,7 +1445,8 @@ def _median_dim_impl(inp, dim, keepdim, out=None):
         return MedianResult(values=values, indices=indices)
 
     if out is None:
-        # Allocate in keepdim shape; the reduction kernels produce (M,) rows.
+        # The select kernels emit flat (M,) rows, so stage in keepdim layout
+        # and squeeze afterwards when keepdim=False.
         values = torch.empty(keepdim_shape, dtype=inp.dtype, device=inp.device)
         indices = torch.empty(keepdim_shape, dtype=torch.long, device=inp.device)
     else:
@@ -1435,6 +1494,40 @@ def _write_flat_out(out, result):
     return out
 
 
+_FAST_FLAT_DTYPES = (
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.int8,
+    torch.uint8,
+    torch.int16,
+    torch.int32,
+)
+_FAST_FLAT_MAX_N = 4096
+
+
+def _median_flat_fast(flat, n, out):
+    block_n = max(64, triton.next_power_of_2(n))
+    if out is None:
+        values = torch.empty((), dtype=flat.dtype, device=flat.device)
+    else:
+        values = out
+        if tuple(values.shape) != ():
+            values.resize_(())
+    with torch_device_fn.device(flat.device):
+        median_flat_select_kernel[(1,)](
+            flat,
+            values,
+            n,
+            block_n,
+            32,
+            num_warps=4,
+            num_stages=1,
+            buffer_size_limit=2048,
+        )
+    return values
+
+
 def _median_flat_impl(inp, out=None):
     if inp.numel() == 0:
         result = _empty_flat_result(inp)
@@ -1442,16 +1535,22 @@ def _median_flat_impl(inp, out=None):
             return _write_flat_out(out, result)
         return result
 
-    flat = inp.reshape(-1)
-    if not flat.is_contiguous():
-        # ``reshape`` may return a strided view (e.g. a ``[:, ::2]`` slice is
-        # flattenable with stride 2).  The select kernels assume unit-stride
-        # rows, so they would read the raw storage instead of the logical row.
-        # Stage the values into a contiguous buffer with the Triton copy.
-        staged = torch.empty(flat.shape, dtype=flat.dtype, device=flat.device)
-        _gems_copy_(staged, flat)
-        flat = staged
-    result = _median_dim_impl(flat, 0, False).values
+    n = inp.numel()
+    if inp.is_contiguous():
+        flat = inp
+    else:
+        flat = inp.reshape(-1)
+        if not flat.is_contiguous():
+            # ``reshape`` may return a strided view (e.g. a ``[:, ::2]`` slice is
+            # flattenable with stride 2).  The select kernels assume unit-stride
+            # rows, so they would read the raw storage instead of the logical row.
+            # Stage the values into a contiguous buffer with the Triton copy.
+            staged = torch.empty(flat.shape, dtype=flat.dtype, device=flat.device)
+            _gems_copy_(staged, flat)
+            flat = staged
+    if inp.dtype in _FAST_FLAT_DTYPES and n <= _FAST_FLAT_MAX_N:
+        return _median_flat_fast(flat, n, out)
+    result = _median_dim_impl(flat.reshape(-1), 0, False).values
     if out is None:
         return result
     return _write_flat_out(out, result)

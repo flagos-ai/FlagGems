@@ -67,7 +67,21 @@ def check_unary(name, dtype, shape, strided, expanded_grad):
 @pytest.mark.atan_backward
 @pytest.mark.atan
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-@pytest.mark.parametrize("shape", [(), (0,), (2, 0, 3), (257,), (17, 33), (2, 3, 5)])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (),
+        (0,),
+        (2, 0, 3),
+        (257,),
+        (17, 33),
+        (2, 3, 5),
+        # Divisible by 2048 (unmasked fallback tile) and by 8192/16384
+        # (unmasked full tiles) to exercise both fast backward paths.
+        (64, 64),
+        (1024, 1024),
+    ],
+)
 @pytest.mark.parametrize("strided", [False, True])
 @pytest.mark.parametrize("expanded_grad", [False, True])
 def test_atan_backward(dtype, shape, strided, expanded_grad):

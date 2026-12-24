@@ -13,6 +13,7 @@ from flag_gems.utils.code_utils import write_atomic
 
 from ..utils.advanced_indices import checked_advanced_indices
 from .gather import _word_buffer
+from .index_select import launch_contiguous_index_select
 from .nonzero import nonzero
 
 logger = logging.getLogger(__name__)
@@ -105,14 +106,14 @@ import triton.language as tl
 from flag_gems.utils import libentry
 
 @libentry()
-@triton.jit
-def _advanced_gather(inp, {pointers}, out, numel,
+@triton.jit(do_not_specialize=["window_start", "window_end"])
+def _advanced_gather(inp, {pointers}, out, numel, window_start, window_end,
     shape: tl.constexpr, products: tl.constexpr, input_strides: tl.constexpr,
     basic_axes: tl.constexpr, basic_output_axes: tl.constexpr,
     index_axes: tl.constexpr, index_strides: tl.constexpr,
     insertion: tl.constexpr, index_rank: tl.constexpr,
     INPUT_WIDE: tl.constexpr, INDEX_WIDE: tl.constexpr,
-    WORDS: tl.constexpr, BLOCK: tl.constexpr):
+    WINDOW_INDEX: tl.constexpr, WORDS: tl.constexpr, BLOCK: tl.constexpr):
     lanes = tl.arange(0, BLOCK)
     start = tl.program_id(0) * BLOCK
     valid = lanes < numel - start
@@ -130,6 +131,9 @@ def _advanced_gather(inp, {pointers}, out, numel,
         coordinate = offsets // products[insertion + axis] % shape[insertion + axis]
         metadata_offset += coordinate.to(metadata_dtype{index}) * index_strides[{index}][axis]
     selected = tl.load(index{index} + tl.where(valid, metadata_offset, 0), valid, other=0)
+    if WINDOW_INDEX == {index}:
+        valid = valid & (selected >= window_start) & (selected < window_end)
+        selected = tl.where(valid, selected - window_start, 0)
     input_offset += selected.to(input_dtype) * input_strides[index_axes[{index}]]
 """
     body += """    input_offset = tl.where(valid, input_offset, 0)
@@ -146,6 +150,24 @@ def _advanced_gather(inp, {pointers}, out, numel,
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module._advanced_gather
+
+
+def _gather_windows(inp, positions, words, input_wide, output_size):
+    """Keep offsets within i32 by rebasing dense row tables on device views."""
+    limit = 2**31 - 1
+    if input_wide and output_size * words <= limit:
+        for item, axis in enumerate(positions):
+            if inp.size(axis) <= 1 or not inp.movedim(axis, 0).is_contiguous():
+                continue
+            # The indexed axis covers contiguous rows, including the case
+            # where a transpose has moved that axis away from dimension 0.
+            rows = limit // (inp.stride(axis) * words)
+            if 0 < rows < inp.size(axis):
+                for start in range(0, inp.size(axis), rows):
+                    end = min(start + rows, inp.size(axis))
+                    yield inp.narrow(axis, start, end - start), (item, start, end)
+                return
+    yield inp, (-1, 0, 0)
 
 
 def index(inp, indices):
@@ -166,6 +188,12 @@ def index(inp, indices):
     )
     out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
     if out.numel():
+        if (
+            len(tensors) == 1
+            and tensors[0].ndim == 1
+            and launch_contiguous_index_select(inp, positions[0], tensors[0], out)
+        ):
+            return out
         products = tuple(math.prod(shape[axis + 1 :]) for axis in range(len(shape)))
         words = max(inp.element_size() // 4, 1)
         # Normalized coordinates are nonnegative and within their input axes.
@@ -179,24 +207,30 @@ def index(inp, indices):
         index_wide = tuple(
             not _offsets_fit_i32(tensor.shape, tensor.stride()) for tensor in tensors
         )
-        _gather_kernel(len(tensors))[(triton.cdiv(out.numel(), 512),)](
-            _word_buffer(inp, words),
-            *tensors,
-            _word_buffer(out, words),
-            out.numel(),
-            shape=shape,
-            products=products,
-            input_strides=tuple(inp.stride()),
-            basic_axes=basic_axes,
-            basic_output_axes=basic_output_axes,
-            index_axes=positions,
-            index_strides=tuple(tuple(tensor.stride()) for tensor in tensors),
-            insertion=insertion,
-            index_rank=len(index_shape),
-            INPUT_WIDE=input_wide,
-            INDEX_WIDE=index_wide,
-            WORDS=words,
-            BLOCK=512,
-            num_warps=1,
-        )
+        for view, (window_index, start, end) in _gather_windows(
+            inp, positions, words, input_wide, out.numel()
+        ):
+            _gather_kernel(len(tensors))[(triton.cdiv(out.numel(), 512),)](
+                _word_buffer(view, words),
+                *tensors,
+                _word_buffer(out, words),
+                out.numel(),
+                start,
+                end,
+                shape=shape,
+                products=products,
+                input_strides=tuple(inp.stride()),
+                basic_axes=basic_axes,
+                basic_output_axes=basic_output_axes,
+                index_axes=positions,
+                index_strides=tuple(tuple(tensor.stride()) for tensor in tensors),
+                insertion=insertion,
+                index_rank=len(index_shape),
+                INPUT_WIDE=input_wide and window_index == -1,
+                INDEX_WIDE=index_wide,
+                WINDOW_INDEX=window_index,
+                WORDS=words,
+                BLOCK=512,
+                num_warps=1,
+            )
     return out
