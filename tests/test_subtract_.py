@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+
 import pytest
 import torch
 
@@ -175,6 +177,18 @@ SUBTRACT_ALPHAS = [
 ]
 
 
+def _subtract_alpha_reference(inp, alpha):
+    # Ascend's native subtract can return a finite result for NaN alpha.
+    # CPU ATen preserves the nonfinite alpha contract (including 0 * inf).
+    if (
+        flag_gems.vendor_name == "ascend"
+        and isinstance(alpha, float)
+        and not math.isfinite(alpha)
+    ):
+        return inp.cpu().double()
+    return utils.to_reference(inp, True)
+
+
 @pytest.mark.subtract
 @pytest.mark.parametrize("alpha", SUBTRACT_ALPHAS)
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
@@ -191,8 +205,8 @@ def test_subtract_alpha_params(shape, alpha, dtype):
             pytest.skip("int64-range scalar overflows fp16 in ATen")
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     inp2 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp1 = utils.to_reference(inp1, True)
-    ref_inp2 = utils.to_reference(inp2, True)
+    ref_inp1 = _subtract_alpha_reference(inp1, alpha)
+    ref_inp2 = _subtract_alpha_reference(inp2, alpha)
 
     if isinstance(alpha, bool):
         # ATen rejects a bool alpha unless the result dtype is bool.
@@ -218,8 +232,8 @@ def test_subtract__alpha_params(shape, alpha, dtype):
             pytest.skip("int64-range scalar overflows fp16 in ATen")
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     inp2 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp1 = utils.to_reference(inp1.clone(), True)
-    ref_inp2 = utils.to_reference(inp2, True)
+    ref_inp1 = _subtract_alpha_reference(inp1.clone(), alpha)
+    ref_inp2 = _subtract_alpha_reference(inp2, alpha)
 
     if isinstance(alpha, bool):
         # ATen rejects a bool alpha unless the result dtype is bool.
