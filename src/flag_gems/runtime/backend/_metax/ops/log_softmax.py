@@ -156,30 +156,25 @@ def log_softmax_backward_kernel(
     pid_k = ext.program_id(1)
     m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     n_split_offset = tl.arange(0, BLOCK_N_SPLIT)
-    n_offset = tl.arange(0, BLOCK_N)
-    all_offsets = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
-    out_grad_ptrs_all = out_grad_ptr + all_offsets
-    all_mask = m_offset[:, None] < M and n_offset[None, :] < N
-    out_grad_all = tl.load(out_grad_ptrs_all, mask=all_mask).to(tl.float32)
-    scale = tl.sum(out_grad_all, 1)
-    # use for loop to split N dim to reduce register cost
-    for n in range(0, tl.cdiv(BLOCK_N, BLOCK_N_SPLIT)):
-        offsets = (
-            m_offset[:, None] * N * K
-            + n_split_offset[None, :] * K
-            + n * BLOCK_N_SPLIT * K
-            + pid_k
-        )
-        mask = m_offset[:, None] < M and n_split_offset[None, :] + n * BLOCK_N_SPLIT < N
-        out_ptrs = out_ptr + offsets
-        out = tl.load(out_ptrs, mask=mask).to(tl.float32)
-        exp_out = tl.exp(out.to(tl.float32))
-        out_grad_ptrs = out_grad_ptr + offsets
-        out_grad = tl.load(out_grad_ptrs, mask=mask).to(tl.float32)
-
-        in_grad = out_grad - exp_out * scale[:, None]
-        in_grad_ptrs = in_grad_ptr + offsets
-        tl.store(in_grad_ptrs, in_grad, mask=mask)
+    # BLOCK_N is capped by heur_block_n to keep private memory below 4 KiB per
+    # thread, so it is a tile size, not the reduction length. Walk the whole
+    # reduction axis with BLOCK_N_SPLIT tiles: first sum out_grad per row, then
+    # write grad - exp(out) * sum.
+    scale = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    for n0 in range(0, N, BLOCK_N_SPLIT):
+        n_off = n0 + n_split_offset
+        mask = (m_offset[:, None] < M) & (n_off[None, :] < N)
+        offsets = m_offset[:, None] * N * K + n_off[None, :] * K + pid_k
+        grad_sum = tl.load(out_grad_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        scale += tl.sum(grad_sum, 1)
+    for n0 in range(0, N, BLOCK_N_SPLIT):
+        n_off = n0 + n_split_offset
+        mask = (m_offset[:, None] < M) & (n_off[None, :] < N)
+        offsets = m_offset[:, None] * N * K + n_off[None, :] * K + pid_k
+        out = tl.load(out_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        out_grad = tl.load(out_grad_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        in_grad = out_grad - tl.exp(out) * scale[:, None]
+        tl.store(in_grad_ptr + offsets, in_grad, mask=mask)
 
 
 def log_softmax(self, dim, half_to_float=False):

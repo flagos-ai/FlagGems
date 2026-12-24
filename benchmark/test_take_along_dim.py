@@ -15,6 +15,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts, utils
 
 
@@ -51,5 +53,24 @@ def test_take_along_dim_out():
         input_fn=_take_along_dim_out_input_fn,
         torch_op=torch.take_along_dim,
         dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()
+
+
+def take_backward_input_fn(shape, dtype, device):
+    inp = torch.randn(shape, dtype=dtype, device=device)
+    idx = torch.randint(0, shape[-1] if len(shape) else 1, shape, device=device)
+    yield inp, idx
+
+
+@pytest.mark.take_backward
+def test_take_backward():
+    bench = base.GenericBenchmark(
+        input_fn=take_backward_input_fn,
+        op_name="take_backward",
+        torch_op=torch.take,
+        gems_op=flag_gems.take,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
     )
     bench.run()

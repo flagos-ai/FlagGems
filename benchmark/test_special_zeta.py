@@ -181,3 +181,29 @@ def test_special_zeta_scalar_tensor_out():
         dtypes=_ZETA_DTYPES,
     )
     bench.run()
+
+
+def zeta_backward_input_fn(shape, dtype, device):
+    x = torch.rand(shape, dtype=dtype, device=device) + 1.0
+    q = torch.rand(shape, dtype=dtype, device=device) + 1.0
+    yield x, q
+
+
+class _ZetaQBackwardBenchmark(base.GenericBenchmark):
+    def unpack_to_args_kwargs(self, input_tuple):
+        args, kwargs = super().unpack_to_args_kwargs(input_tuple)
+        args[0].requires_grad_(False)
+        return args, kwargs
+
+
+@pytest.mark.special_zeta_backward
+def test_special_zeta_backward():
+    bench = _ZetaQBackwardBenchmark(
+        input_fn=zeta_backward_input_fn,
+        op_name="special_zeta_backward",
+        torch_op=torch.special.zeta,
+        gems_op=flag_gems.special_zeta,
+        dtypes=_ZETA_DTYPES,
+        is_backward=True,
+    )
+    bench.run()

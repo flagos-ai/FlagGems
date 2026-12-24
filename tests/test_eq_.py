@@ -268,6 +268,10 @@ def test_eq_scalar__wrapped_number(dtype):
 )
 def test_eq_scalar__special_scalars(dtype, scalar):
     # bool/int/float scalar boundaries through the in-place scalar entry.
+    if flag_gems.vendor_name == "enflame" and dtype in utils.FP8_DTYPES:
+        pytest.skip(
+            "enflame topsaten aten::eq_.Scalar returns NOT_SUPPORT for fp8 tensors"
+        )
     inp = _make_eq_inplace_input(dtype, (16, 16), -1.0, 1.0)
     snapshot = inp.float().cpu().clone()
 
