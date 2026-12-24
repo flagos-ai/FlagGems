@@ -19,6 +19,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+BWD_NOT_SUPPORT = flag_gems.vendor_name in ("ascend")
+
 
 @pytest.mark.as_strided_scatter
 # Covers contiguous, sparse-stride, overlapping, scalar, and default-offset views.
@@ -96,6 +98,7 @@ AS_STRIDED_SCATTER_BACKWARD_CASES = [
 ]
 
 
+@pytest.mark.skipif(BWD_NOT_SUPPORT, reason="bwd is not supported in current vendor")
 @pytest.mark.as_strided_scatter_backward
 @pytest.mark.parametrize(
     "size,stride,storage_offset,self_len", AS_STRIDED_SCATTER_BACKWARD_CASES
@@ -124,6 +127,7 @@ def test_as_strided_scatter_backward(dtype, size, stride, storage_offset, self_l
     utils.gems_assert_close(result_src, expected_src, dtype)
 
 
+@pytest.mark.skipif(BWD_NOT_SUPPORT, reason="bwd is not supported in current vendor")
 @pytest.mark.as_strided_scatter_backward
 def test_as_strided_scatter_backward_registered_dispatch():
     size, stride, storage_offset, self_len = AS_STRIDED_SCATTER_BACKWARD_CASES[1]
@@ -160,6 +164,7 @@ def test_as_strided_scatter_backward_registered_dispatch():
     utils.gems_assert_close(result[1], expected[1], torch.float32)
 
 
+@pytest.mark.skipif(BWD_NOT_SUPPORT, reason="bwd is not supported in current vendor")
 @pytest.mark.as_strided_scatter_backward
 def test_as_strided_scatter_backward_selective_gradients():
     size, stride, storage_offset, self_len = AS_STRIDED_SCATTER_BACKWARD_CASES[2]
@@ -185,6 +190,7 @@ def test_as_strided_scatter_backward_selective_gradients():
         utils.gems_assert_close(result, expected, torch.float32)
 
 
+@pytest.mark.skipif(BWD_NOT_SUPPORT, reason="bwd is not supported in current vendor")
 @pytest.mark.as_strided_scatter_backward
 def test_as_strided_scatter_backward_noncontiguous_grad():
     base = torch.randn((13, 17), device=flag_gems.device)
@@ -208,11 +214,8 @@ def test_as_strided_scatter_backward_noncontiguous_grad():
     utils.gems_assert_close(result[1], expected[1], torch.float32)
 
 
+@pytest.mark.skipif(BWD_NOT_SUPPORT, reason="bwd is not supported in current vendor")
 @pytest.mark.as_strided_scatter_backward
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason="CUDA profiler cannot measure NPU kernel launches",
-)
 def test_as_strided_scatter_backward_single_kernel():
     from torch.profiler import ProfilerActivity, profile
 
