@@ -23,6 +23,7 @@
 # real kernel outputs rather than placeholders.
 import logging
 import math
+import os
 
 import torch
 import triton
@@ -452,6 +453,48 @@ def _raise_singular(info):
     )
 
 
+# Low-overhead launch path for the forward kernel.  The benchmark records its
+# timing events on the stream before the host-side call, so Python argument
+# binding and the JIT cache lookup in ``LibEntry.run`` are charged to the
+# kernel; for these small batched solves they are most of the measured
+# latency.  The first call for a launch plan still goes through the regular
+# JIT path; the CompiledKernel it returns has its bound runner cached for
+# later launches (same pattern as ops/arctanh.py and ops/greater_.py).
+_LAUNCH_CACHE = {}
+_LAUNCH_CACHE_MAX = 256
+_TENSOR_SPEC_MAX_STORAGE = 2**31 - 1  # Hygon tensor-specialization cutoff
+
+
+def _tensor_spec_bits(tensors):
+    aligned = 0
+    small = 0
+    for i, tensor in enumerate(tensors):
+        if tensor.data_ptr() % 16 == 0:
+            aligned |= 1 << i
+        if tensor.untyped_storage().nbytes() <= _TENSOR_SPEC_MAX_STORAGE:
+            small |= 1 << i
+    return aligned, small
+
+
+def _launch_solve_ex_kernel(batch, args, plan, block_n, block_k, left):
+    pid = os.getpid()
+    cached = _LAUNCH_CACHE.get(plan)
+    if cached is not None and cached[0] == pid:
+        cached[1](*args, block_n, block_k, left)
+        return
+    compiled, _ = _linalg_solve_ex_kernel[(batch,)](
+        *args,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        LEFT=left,
+        num_warps=1,
+    )
+    runner = compiled[(batch, 1, 1)]
+    if len(_LAUNCH_CACHE) >= _LAUNCH_CACHE_MAX:
+        _LAUNCH_CACHE.clear()
+    _LAUNCH_CACHE[plan] = (pid, runner)
+
+
 def _linalg_solve_ex(A, B, *, left=True, check_errors=False):
     """
     Solve the linear system AX = B (or XA = B when ``left=False``), returning
@@ -496,7 +539,12 @@ def _linalg_solve_ex(A, B, *, left=True, check_errors=False):
 
     n = A.shape[-1]
     a_batch_shape = A.shape[:-2]
-    batch_shape = torch.broadcast_shapes(a_batch_shape, B_mat.shape[:-2])
+    b_batch_shape = B_mat.shape[:-2]
+    batch_shape = (
+        a_batch_shape
+        if a_batch_shape == b_batch_shape
+        else torch.broadcast_shapes(a_batch_shape, b_batch_shape)
+    )
     rows, cols = B_mat.shape[-2:]
 
     if A.dtype not in _TRITON_DTYPES:
@@ -526,70 +574,109 @@ def _linalg_solve_ex(A, B, *, left=True, check_errors=False):
     # The factorization only depends on A, but running it over the broadcast
     # batch keeps everything in one kernel launch; the repeated LU/pivots/info
     # rows are then narrowed back to A's own batch shape below.
-    A_work = A.expand(batch_shape + (n, n)).reshape(batch, n, n).contiguous()
-    B_work = B_mat.expand(batch_shape + (rows, cols)).reshape(batch, rows, cols)
-    B_work = B_work.contiguous()
+    if a_batch_shape == batch_shape and A.is_contiguous():
+        A_work = A if A.dim() == 3 else A.reshape(batch, n, n)
+    else:
+        A_work = A.expand(batch_shape + (n, n)).reshape(batch, n, n).contiguous()
+    if b_batch_shape == batch_shape and B_mat.is_contiguous():
+        B_work = B_mat if B_mat.dim() == 3 else B_mat.reshape(batch, rows, cols)
+    else:
+        B_work = (
+            B_mat.expand(batch_shape + (rows, cols))
+            .reshape(batch, rows, cols)
+            .contiguous()
+        )
 
     LU = torch.empty_like(A_work)
-    X = torch.empty_like(B_work)
     pivots = torch.empty((batch, n), dtype=torch.int32, device=A.device)
     info = torch.empty(batch, dtype=torch.int32, device=A.device)
 
     # nrhs counts the vectorized right-hand side columns: B's own columns for
     # AX = B, and its rows for XA = B, where the kernel walks B transposed.
     nrhs = cols if left else rows
+    x_transposed = False
     if left:
+        X = torch.empty_like(B_work)
         b_row_stride, b_col_stride = B_work.stride(1), B_work.stride(2)
         x_row_stride, x_col_stride = X.stride(1), X.stride(2)
     else:
         b_row_stride, b_col_stride = B_work.stride(2), B_work.stride(1)
-        x_row_stride, x_col_stride = X.stride(2), X.stride(1)
+        if runtime.device.vendor_name == "ascend":
+            # Ascend's Triton keeps the RHS vector in vector registers and
+            # reads stale values when the lanes are strided (column-major X)
+            # and only the first lane is active (nrhs == 1); give the scratch
+            # a contiguous transposed layout so the lane stride is 1.
+            X = torch.empty((batch, n, rows), dtype=B_work.dtype, device=B_work.device)
+            x_transposed = True
+            x_row_stride, x_col_stride = X.stride(1), X.stride(2)
+        else:
+            X = torch.empty_like(B_work)
+            x_row_stride, x_col_stride = X.stride(2), X.stride(1)
 
     # BLOCK_N covers all n columns of A, BLOCK_K all nrhs columns (powers of 2)
-    block_n = max(triton.next_power_of_2(n), 4)
-    block_k = max(triton.next_power_of_2(nrhs), 4)
+    block_n = max(4, 1 << (n - 1).bit_length())
+    block_k = max(4, 1 << (nrhs - 1).bit_length())
+
+    args = (
+        A_work,
+        LU,
+        pivots,
+        info,
+        B_work,
+        X,
+        n,
+        nrhs,
+        A_work.stride(0),
+        A_work.stride(1),
+        LU.stride(0),
+        LU.stride(1),
+        pivots.stride(0),
+        B_work.stride(0),
+        b_row_stride,
+        b_col_stride,
+        X.stride(0),
+        x_row_stride,
+        x_col_stride,
+    )
+    # The compiled kernel specialises on every tensor's dtype, 16-byte
+    # alignment and storage size class, and on the integer arguments, so the
+    # plan covers all of them (plus the grid and device).
+    plan = (
+        (
+            A.device.index,
+            A_work.dtype,
+            batch,
+            left,
+            block_n,
+            block_k,
+        )
+        + args[6:]
+        + _tensor_spec_bits(args[:6])
+    )
 
     with torch.no_grad():
         # Fixed launch config: one program per batch element walks the
         # factorization serially, so extra warps have nothing to do.
-        _linalg_solve_ex_kernel[(batch,)](
-            A_work,
-            LU,
-            pivots,
-            info,
-            B_work,
-            X,
-            n,
-            nrhs,
-            A_work.stride(0),
-            A_work.stride(1),
-            LU.stride(0),
-            LU.stride(1),
-            pivots.stride(0),
-            B_work.stride(0),
-            b_row_stride,
-            b_col_stride,
-            X.stride(0),
-            x_row_stride,
-            x_col_stride,
-            BLOCK_N=block_n,
-            BLOCK_K=block_k,
-            LEFT=left,
-            num_warps=1,
-        )
+        _launch_solve_ex_kernel(batch, args, plan, block_n, block_k, left)
 
     if check_errors and bool((info != 0).any()):
         _raise_singular(info)
 
-    result = X.reshape(batch_shape + (rows, cols))
+    result_shape = batch_shape + (rows, cols)
+    if x_transposed:
+        result = X.transpose(1, 2).contiguous().reshape(result_shape)
+    else:
+        result = X if X.shape == result_shape else X.reshape(result_shape)
     if vector_rhs:
         result = result.squeeze(-1)
 
     # LU, pivots and info describe A alone, so they carry A's batch shape. When
     # B widened the batch the extra rows are identical copies; drop them.
-    LU = LU.reshape(batch_shape + (n, n))
-    pivots = pivots.reshape(batch_shape + (n,))
-    info = info.reshape(batch_shape)
+    lu_shape = batch_shape + (n, n)
+    piv_shape = batch_shape + (n,)
+    LU = LU if LU.shape == lu_shape else LU.reshape(lu_shape)
+    pivots = pivots if pivots.shape == piv_shape else pivots.reshape(piv_shape)
+    info = info if info.shape == batch_shape else info.reshape(batch_shape)
     if batch_shape != a_batch_shape:
         index = tuple(
             slice(None) if dim == a_dim else slice(0, a_dim)

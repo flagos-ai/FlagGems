@@ -91,6 +91,7 @@ def scatter_input_fn_factory(reduce=None):
     return inner
 
 
+@pytest.mark.scatter
 @pytest.mark.scatter_src
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -106,6 +107,7 @@ def test_scatter_src():
     bench.run()
 
 
+@pytest.mark.scatter_
 @pytest.mark.scatter_src_
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
