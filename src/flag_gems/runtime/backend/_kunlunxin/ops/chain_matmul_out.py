@@ -307,4 +307,9 @@ def chain_matmul_out(matrices, *args, out):
     logger.debug("GEMS_KUNLUNXIN CHAIN_MATMUL_OUT")
     mats, dtype, device = _parse_matrices(matrices, *args)
     _check_out(out, dtype, device, (mats[0].shape[0], mats[-1].shape[1]))
+    if any(torch._C._is_alias_of(out, a) for a in mats):
+        # Writing tile-by-tile directly into a buffer that aliases an input
+        # would race with the kernel's reads; finish in a temporary first.
+        result = _chain(mats, torch.empty(out.shape, dtype=dtype, device=device))
+        return _copy_into(result, out)
     return _chain(mats, out)
