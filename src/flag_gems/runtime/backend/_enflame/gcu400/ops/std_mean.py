@@ -2068,62 +2068,275 @@ def _std_backward_kernel_v2(
     NATIVE_EMPTY_DIM_CORRECTION_ONE: tl.constexpr,
     ZERO_STD_GRAD: tl.constexpr,
     BLOCK: tl.constexpr,
+    FAST_MODE: tl.constexpr = 0,
+    N_RED: tl.constexpr = 1,
+    K_INNER: tl.constexpr = 1,
+    BK: tl.constexpr = 1,
+    BN: tl.constexpr = 1,
+    EXACT: tl.constexpr = 0,
+    ROWS_TILE: tl.constexpr = 1,
 ):
     pid = tl.program_id(0)
     num_programs = tl.num_programs(0)
-    num_tiles = (size + BLOCK - 1) // BLOCK
     compute_dtype = tl.float64 if x.type.element_ty == tl.float64 else tl.float32
-    for tile in range(pid, num_tiles, num_programs):
-        offsets = tile * BLOCK + tl.arange(0, BLOCK)
-        mask = offsets < size
-        x_offset = tl.full((BLOCK,), 0, tl.int64)
-        mean_offset = tl.full((BLOCK,), 0, tl.int64)
-        std_offset = tl.full((BLOCK,), 0, tl.int64)
-        grad_std_offset = tl.full((BLOCK,), 0, tl.int64)
-        grad_mean_offset = tl.full((BLOCK,), 0, tl.int64)
-        for i in tl.static_range(len(SHAPE)):
-            coordinate = (offsets // INNER_SIZE[i]) % SHAPE[i]
-            x_offset += coordinate * X_STRIDE[i]
-            mean_offset += coordinate * MEAN_STRIDE[i]
-            std_offset += coordinate * STD_STRIDE[i]
-            grad_std_offset += coordinate * GRAD_STD_STRIDE[i]
-            grad_mean_offset += coordinate * GRAD_MEAN_STRIDE[i]
-        x_value = tl.load(x + x_offset, mask=mask, other=0)
-        result = tl.full((BLOCK,), 0.0, compute_dtype)
-        if HAS_GRAD_MEAN:
-            grad_mean_value = tl.load(grad_mean + grad_mean_offset, mask=mask, other=0)
-            result += grad_mean_value.to(compute_dtype) / count
-        if HAS_GRAD_STD:
-            mean_value = tl.load(mean + mean_offset, mask=mask, other=0)
-            grad_std_value = tl.load(grad_std + grad_std_offset, mask=mask, other=0)
-            delta = x_value.to(compute_dtype) - mean_value.to(compute_dtype)
-            if NATIVE_EMPTY_DIM_CORRECTION_ONE:
-                std_part = tl.where(
-                    delta == 0,
-                    float("nan"),
-                    tl.where(delta > 0, float("inf"), -float("inf"))
-                    * grad_std_value.to(compute_dtype),
-                )
+    if FAST_MODE == 1:
+        tiles_per_row: tl.constexpr = (N_RED + BN - 1) // BN
+        rows = size // N_RED
+        if ROWS_TILE == 1:
+            num_tiles = rows * tiles_per_row
+            for tile in range(pid, num_tiles, num_programs):
+                row = tile // tiles_per_row
+                col = (tile - row * tiles_per_row) * BN
+                cols = col + tl.arange(0, BN)
+                offs = row * N_RED + cols
+                if EXACT:
+                    x_value = tl.load(x + offs).to(compute_dtype)
+                else:
+                    mask = cols < N_RED
+                    x_value = tl.load(x + offs, mask=mask, other=0).to(compute_dtype)
+                result = tl.zeros((BN,), dtype=compute_dtype)
+                if HAS_GRAD_MEAN:
+                    grad_mean_value = tl.load(grad_mean + row).to(compute_dtype)
+                    result += grad_mean_value / count
+                if HAS_GRAD_STD:
+                    mean_value = tl.load(mean + row).to(compute_dtype)
+                    grad_std_value = tl.load(grad_std + row).to(compute_dtype)
+                    std_value = tl.load(std + row).to(compute_dtype)
+                    delta = x_value - mean_value
+                    scale = grad_std_value / (denominator * std_value)
+                    scale = tl.where(std_value == 0, 0.0, scale)
+                    result += delta * scale
+                if EXACT:
+                    tl.store(out + offs, result)
+                else:
+                    tl.store(out + offs, result, mask=mask)
+        else:
+            row_tiles = (rows + ROWS_TILE - 1) // ROWS_TILE
+            num_tiles = row_tiles * tiles_per_row
+            r_lane = tl.arange(0, ROWS_TILE)
+            c_lane = tl.arange(0, BN)
+            for tile in range(pid, num_tiles, num_programs):
+                rt = tile // tiles_per_row
+                col = (tile - rt * tiles_per_row) * BN
+                r_idx = rt * ROWS_TILE + r_lane
+                cols = col + c_lane
+                rmask = r_idx < rows
+                offs = r_idx[:, None] * N_RED + cols[None, :]
+                mask = rmask[:, None] & (cols < N_RED)[None, :]
+                x_value = tl.load(x + offs, mask=mask, other=0).to(compute_dtype)
+                result = tl.zeros((ROWS_TILE, BN), dtype=compute_dtype)
+                if HAS_GRAD_MEAN:
+                    grad_mean_value = tl.load(
+                        grad_mean + r_idx, mask=rmask, other=0
+                    ).to(compute_dtype)
+                    result += (grad_mean_value / count)[:, None]
+                if HAS_GRAD_STD:
+                    mean_value = tl.load(mean + r_idx, mask=rmask, other=0).to(
+                        compute_dtype
+                    )
+                    grad_std_value = tl.load(grad_std + r_idx, mask=rmask, other=0).to(
+                        compute_dtype
+                    )
+                    std_value = tl.load(std + r_idx, mask=rmask, other=0).to(
+                        compute_dtype
+                    )
+                    scale = grad_std_value / (denominator * std_value)
+                    scale = tl.where(std_value == 0, 0.0, scale)
+                    result += (x_value - mean_value[:, None]) * scale[:, None]
+                tl.store(out + offs, result, mask=mask)
+    elif FAST_MODE == 2:
+        n_tiles: tl.constexpr = (N_RED + BN - 1) // BN
+        k_tiles: tl.constexpr = (K_INNER + BK - 1) // BK
+        rows_m = size // (N_RED * K_INNER)
+        total_tiles = rows_m * n_tiles * k_tiles
+        k_lane = tl.arange(0, BK)
+        n_lane = tl.arange(0, BN)
+        for tile in range(pid, total_tiles, num_programs):
+            kt = tile % k_tiles
+            rest = tile // k_tiles
+            nt = rest % n_tiles
+            m = rest // n_tiles
+            kk = kt * BK + k_lane
+            nn = nt * BN + n_lane
+            p_offs = m * K_INNER + kk
+            x_offs = (m * N_RED + nn)[:, None] * K_INNER + kk[None, :]
+            if EXACT:
+                x_value = tl.load(x + x_offs).to(compute_dtype)
             else:
-                std_value = tl.load(std + std_offset, mask=mask, other=0)
-                if ZERO_STD_GRAD:
+                mask = (nn < N_RED)[:, None] & (kk < K_INNER)[None, :]
+                x_value = tl.load(x + x_offs, mask=mask, other=0).to(compute_dtype)
+            result = tl.zeros((BN, BK), dtype=compute_dtype)
+            if HAS_GRAD_MEAN:
+                if EXACT:
+                    grad_mean_value = tl.load(grad_mean + p_offs).to(compute_dtype)
+                else:
+                    grad_mean_value = tl.load(
+                        grad_mean + p_offs, mask=kk < K_INNER, other=0
+                    ).to(compute_dtype)
+                result += (grad_mean_value / count)[None, :]
+            if HAS_GRAD_STD:
+                if EXACT:
+                    mean_value = tl.load(mean + p_offs).to(compute_dtype)
+                    grad_std_value = tl.load(grad_std + p_offs).to(compute_dtype)
+                    std_value = tl.load(std + p_offs).to(compute_dtype)
+                else:
+                    k_mask = kk < K_INNER
+                    mean_value = tl.load(mean + p_offs, mask=k_mask, other=0).to(
+                        compute_dtype
+                    )
+                    grad_std_value = tl.load(
+                        grad_std + p_offs, mask=k_mask, other=0
+                    ).to(compute_dtype)
+                    std_value = tl.load(std + p_offs, mask=k_mask, other=0).to(
+                        compute_dtype
+                    )
+                delta = x_value - mean_value[None, :]
+                scale = grad_std_value / (denominator * std_value)
+                scale = tl.where(std_value == 0, 0.0, scale)
+                result += delta * scale[None, :]
+            if EXACT:
+                tl.store(out + x_offs, result)
+            else:
+                tl.store(out + x_offs, result, mask=mask)
+    else:
+        num_tiles = (size + BLOCK - 1) // BLOCK
+        for tile in range(pid, num_tiles, num_programs):
+            offsets = tile * BLOCK + tl.arange(0, BLOCK)
+            mask = offsets < size
+            x_offset = tl.full((BLOCK,), 0, tl.int64)
+            mean_offset = tl.full((BLOCK,), 0, tl.int64)
+            std_offset = tl.full((BLOCK,), 0, tl.int64)
+            grad_std_offset = tl.full((BLOCK,), 0, tl.int64)
+            grad_mean_offset = tl.full((BLOCK,), 0, tl.int64)
+            for i in tl.static_range(len(SHAPE)):
+                coordinate = (offsets // INNER_SIZE[i]) % SHAPE[i]
+                x_offset += coordinate * X_STRIDE[i]
+                mean_offset += coordinate * MEAN_STRIDE[i]
+                std_offset += coordinate * STD_STRIDE[i]
+                grad_std_offset += coordinate * GRAD_STD_STRIDE[i]
+                grad_mean_offset += coordinate * GRAD_MEAN_STRIDE[i]
+            x_value = tl.load(x + x_offset, mask=mask, other=0)
+            result = tl.full((BLOCK,), 0.0, compute_dtype)
+            if HAS_GRAD_MEAN:
+                grad_mean_value = tl.load(
+                    grad_mean + grad_mean_offset, mask=mask, other=0
+                )
+                result += grad_mean_value.to(compute_dtype) / count
+            if HAS_GRAD_STD:
+                mean_value = tl.load(mean + mean_offset, mask=mask, other=0)
+                grad_std_value = tl.load(grad_std + grad_std_offset, mask=mask, other=0)
+                delta = x_value.to(compute_dtype) - mean_value.to(compute_dtype)
+                if NATIVE_EMPTY_DIM_CORRECTION_ONE:
                     std_part = tl.where(
-                        std_value == std_value,
-                        tl.full((BLOCK,), 0.0, compute_dtype),
+                        delta == 0,
                         float("nan"),
+                        tl.where(delta > 0, float("inf"), -float("inf"))
+                        * grad_std_value.to(compute_dtype),
                     )
                 else:
-                    std_part = (
-                        grad_std_value.to(compute_dtype)
-                        * delta
-                        / (denominator * std_value.to(compute_dtype))
-                    )
-                    std_part = tl.where(std_value == 0, 0.0, std_part)
-            result += std_part
-        tl.store(out + offsets, result, mask=mask)
+                    std_value = tl.load(std + std_offset, mask=mask, other=0)
+                    if ZERO_STD_GRAD:
+                        std_part = tl.where(
+                            std_value == std_value,
+                            tl.full((BLOCK,), 0.0, compute_dtype),
+                            float("nan"),
+                        )
+                    else:
+                        std_part = (
+                            grad_std_value.to(compute_dtype)
+                            * delta
+                            / (denominator * std_value.to(compute_dtype))
+                        )
+                        std_part = tl.where(std_value == 0, 0.0, std_part)
+                result += std_part
+            tl.store(out + offsets, result, mask=mask)
 
 
 _MAX_BACKWARD_GRID = 65535
+_BACKWARD_PLAN_CACHE = {}
+
+
+def _backward_plan(
+    shape,
+    keep_shape,
+    is_complex,
+    contiguous,
+    blocked,
+    zero_std_grad,
+    denominator,
+    count,
+):
+    key = (
+        shape,
+        keep_shape,
+        is_complex,
+        contiguous,
+        blocked,
+        zero_std_grad,
+        denominator == 0.0,
+        count,
+    )
+    plan = _BACKWARD_PLAN_CACHE.get(key)
+    if plan is not None:
+        return plan
+    size = math.prod(shape) if shape else 1
+    fast_mode = 0
+    n_red = 1
+    k_inner = 1
+    bk = 1
+    bn = 1
+    exact = False
+    rows_tile = 1
+    grid = (min(triton.cdiv(size, 256), _MAX_BACKWARD_GRID),)
+    can_fast = (
+        not is_complex
+        and contiguous
+        and not blocked
+        and not zero_std_grad
+        and denominator != 0.0
+        and count > 0
+    )
+    if can_fast:
+        active = [d for d in range(len(shape)) if shape[d] != 1]
+        reduced = [keep_shape[d] == 1 for d in active]
+        red_idx = [i for i, flag in enumerate(reduced) if flag]
+        if red_idx:
+            first_red = red_idx[0]
+            suffix = all(reduced[first_red:])
+            if suffix:
+                fast_mode = 1
+                n_red = count
+                rows = size // n_red
+                bn = min(triton.next_power_of_2(n_red), 4096)
+                if rows == 1 and n_red >= (1 << 20):
+                    bn = 8192
+                if rows >= 8 and bn >= 2048 and n_red % bn == 0:
+                    rows_tile = 4
+                exact = n_red % bn == 0
+                tiles = triton.cdiv(rows, rows_tile) * triton.cdiv(n_red, bn)
+                grid = (min(tiles, 48),)
+            elif len(red_idx) == 1:
+                fast_mode = 2
+                d = active[first_red]
+                n_red = shape[d]
+                k_inner = size // (math.prod(shape[:d]) * n_red)
+                bk = min(triton.next_power_of_2(k_inner), 512)
+                bn = min(
+                    triton.next_power_of_2(n_red),
+                    max(1, 32768 // bk),
+                )
+                exact = (n_red % bn == 0) and (k_inner % bk == 0)
+                tiles = (
+                    size
+                    // (n_red * k_inner)
+                    * triton.cdiv(n_red, bn)
+                    * triton.cdiv(k_inner, bk)
+                )
+                grid = (min(tiles, 48),)
+    plan = (fast_mode, n_red, k_inner, bk, bn, exact, grid, rows_tile)
+    if len(_BACKWARD_PLAN_CACHE) < 1024:
+        _BACKWARD_PLAN_CACHE[key] = plan
+    return plan
 
 
 def _std_backward_impl(
@@ -2163,8 +2376,18 @@ def _std_backward_impl(
         grad_mean = grad_mean.expand(expanded_shape)
     grad = torch.empty(shape, dtype=x.dtype, device=x.device)
     if grad.numel():
+        size = grad.numel()
+        fast_mode, n_red, k_inner, bk, bn, exact, grid, rows_tile = _backward_plan(
+            shape,
+            tuple(keep_shape),
+            is_complex,
+            x.is_contiguous(),
+            native_empty_dim_correction_one,
+            zero_std_grad,
+            denominator,
+            count,
+        )
         inner_size = tuple(math.prod(shape[i + 1 :]) for i in range(len(shape)))
-        grid = (min(triton.cdiv(grad.numel(), 256), _MAX_BACKWARD_GRID),)
         _std_backward_kernel_v2[grid](
             x,
             mean,
@@ -2175,7 +2398,7 @@ def _std_backward_impl(
             denominator,
             count,
             SHAPE=shape,
-            size=grad.numel(),
+            size=size,
             INNER_SIZE=inner_size,
             X_STRIDE=tuple(x.stride()),
             MEAN_STRIDE=tuple(mean.stride()),
@@ -2193,6 +2416,14 @@ def _std_backward_impl(
             NATIVE_EMPTY_DIM_CORRECTION_ONE=native_empty_dim_correction_one,
             ZERO_STD_GRAD=zero_std_grad,
             BLOCK=256,
+            FAST_MODE=fast_mode,
+            N_RED=n_red,
+            K_INNER=k_inner,
+            BK=bk,
+            BN=bn,
+            EXACT=exact,
+            ROWS_TILE=rows_tile,
+            num_warps=2 if (fast_mode == 2 or rows_tile > 1) else 4,
         )
     if is_complex:
         grad = torch.view_as_complex(grad)

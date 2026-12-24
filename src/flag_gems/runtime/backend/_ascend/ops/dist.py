@@ -136,10 +136,10 @@ def _pow_1_over_p(total, frac_hi, frac_lo, n_abs, n_neg, P_KIND: tl.constexpr):
 BLOCK_SIZE = 4096
 
 # Large inputs use a persistent two-stage reduction: stage-1 launches at most
-# MAX_GRID programs (the chip has < 40 vector cores; more programs than cores
-# just serialize), each looping over BLOCK_SIZE tiles with a grid stride, and
-# stage-2 reduces the <= MAX_GRID partials.
-MAX_GRID = 40
+# MAX_GRID programs, each looping over BLOCK_SIZE tiles with a grid stride, and
+# stage-2 reduces the <= MAX_GRID partials.  48 measured faster than 40 on a
+# 16M-element reduction; more than that only serialises on the vector cores.
+MAX_GRID = 48
 
 # Below this many elements a single program with an internal loop produces
 # the scalar in one launch (measured on 910b; one extra launch costs ~0.1ms).
@@ -306,28 +306,39 @@ def dist_general_kernel_1(
 @libentry()
 @triton.jit
 def dist_max_kernel_1(X, Y, Mid, N, GRID, BLOCK_SIZE: tl.constexpr):
+    # A masked lane loads 0 from both operands, so its |diff| is 0 and cannot
+    # win the maximum (|diff| >= 0 everywhere); the per-tile select is
+    # unnecessary, and dropping it measures ~20% faster on a 16M input.
     pid = tl.program_id(0)
     offsets = tl.arange(0, BLOCK_SIZE)
     acc = tl.full((BLOCK_SIZE,), -float("inf"), dtype=tl.float32)
     for start in range(pid * BLOCK_SIZE, N, GRID * BLOCK_SIZE):
         idx = start + offsets
         mask = idx < N
-        diff = _load_abs_diff(X, Y, idx, mask)
-        acc = tl.maximum(acc, tl.where(mask, diff, -float("inf")))
+        a = tl.load(X + idx, mask=mask, other=0.0).to(tl.float32)
+        b = tl.load(Y + idx, mask=mask, other=0.0).to(tl.float32)
+        diff = a - b
+        acc = tl.maximum(acc, tl.where(diff < 0, -diff, diff))
     tl.store(Mid + pid, tl.max(acc))
 
 
 @libentry()
 @triton.jit
 def dist_min_kernel_1(X, Y, Mid, N, GRID, BLOCK_SIZE: tl.constexpr):
+    # Masked lanes must never win the minimum, and there is no |diff| value
+    # that is always larger, so this one keeps the mask select; the loads
+    # still avoid _load_abs_diff's extra select.
     pid = tl.program_id(0)
     offsets = tl.arange(0, BLOCK_SIZE)
     acc = tl.full((BLOCK_SIZE,), float("inf"), dtype=tl.float32)
     for start in range(pid * BLOCK_SIZE, N, GRID * BLOCK_SIZE):
         idx = start + offsets
         mask = idx < N
-        diff = _load_abs_diff(X, Y, idx, mask)
-        acc = tl.minimum(acc, tl.where(mask, diff, float("inf")))
+        a = tl.load(X + idx, mask=mask, other=0.0).to(tl.float32)
+        b = tl.load(Y + idx, mask=mask, other=0.0).to(tl.float32)
+        diff = a - b
+        ad = tl.where(diff < 0, -diff, diff)
+        acc = tl.minimum(acc, tl.where(mask, ad, float("inf")))
     tl.store(Mid + pid, tl.min(acc))
 
 
