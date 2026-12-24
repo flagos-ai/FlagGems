@@ -473,6 +473,19 @@ concat_and_cache_mla:
     - [512, 64, 42, 16, 8]
   shape_desc: "kv_lora_rank, qk_rope_head_dim, num_tokens, block_size, num_blocks"
 
+median:
+  shapes:
+    - [2]
+    - [64]
+    - [65]
+    - [128]
+    - [256]
+    - [257]
+    - [1024]
+    - [4096]
+    - [4, 8, 16, 8]
+  shape_desc: "input shape"
+
 nanmedian:
   shapes:
     - [64]
