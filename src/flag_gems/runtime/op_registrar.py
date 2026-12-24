@@ -235,10 +235,20 @@ class GeneralOpRegistrar:
         A ``(dispatch_key, impl)`` pair selects a dedicated implementation for
         that key.  A pair targeting the current device key replaces the
         default device implementation instead of registering it twice.
+        A generic ``("Autograd", fallthrough_kernel)`` entry is scoped to the
+        active backend's ``Autograd<reg_key>`` key so other backends (such as
+        CPU or Meta) keep their native autograd formulas.
         """
+        extra_dispatch_keys = tuple(extra_dispatch_keys)
         device_fn = fn
         device_overridden = False
         dispatch_impls = []
+        backend_autograd_key = f"Autograd{self.reg_key}" if self.reg_key else None
+        has_explicit_backend_autograd = backend_autograd_key is not None and any(
+            (spec[0] if isinstance(spec, tuple) and len(spec) == 2 else spec)
+            == backend_autograd_key
+            for spec in extra_dispatch_keys
+        )
 
         for dispatch_spec in extra_dispatch_keys:
             if isinstance(dispatch_spec, tuple):
@@ -250,6 +260,15 @@ class GeneralOpRegistrar:
                 dispatch_key, dispatch_fn = dispatch_spec
             else:
                 dispatch_key, dispatch_fn = dispatch_spec, fn
+
+            if (
+                dispatch_key == "Autograd"
+                and backend_autograd_key is not None
+                and dispatch_fn is torch.library.fallthrough_kernel
+            ):
+                if has_explicit_backend_autograd:
+                    continue
+                dispatch_key = backend_autograd_key
 
             if dispatch_key == self.reg_key:
                 if device_overridden:
