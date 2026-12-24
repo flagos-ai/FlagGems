@@ -109,6 +109,15 @@ outer:
     - [8192, 8192]
     - [10240, 10240]  #from perf
 
+linalg_matrix_norm:
+  shapes:
+    - [256, 512]
+    - [2, 2048]
+    - [4, 32, 64]
+    - [16, 2, 2048]
+    - [8, 4, 32, 32]
+  shape_desc: "(*B), M, N"
+
 single_dim_shapes: &single_dim_shapes
   shapes:
     - [64]
