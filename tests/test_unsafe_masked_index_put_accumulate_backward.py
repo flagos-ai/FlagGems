@@ -19,6 +19,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from triton import knobs
 
 import flag_gems
+from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 
@@ -56,11 +57,9 @@ def make_case(
 
 
 def forward(inputs, p):
-    x = inputs[0]
-    _ = p["op"]
-    return torch.ops.aten._unsafe_masked_index_put_accumulate.default(
-        x, p["mask"], p["indices"], inputs[1]
-    )
+    x, values = inputs
+    op = torch.ops.aten._unsafe_masked_index_put_accumulate.default
+    return op(x, p["mask"], p["indices"], values)
 
 
 def candidate(g, inputs, p, result):
@@ -80,9 +79,7 @@ def to_cpu(value):
     return value
 
 
-DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
-if not utils.fp64_is_supported:
-    DTYPES = [dt for dt in DTYPES if dt != torch.float64]
+DTYPES = utils.ALL_FLOAT_DTYPES
 TOL = {
     torch.float16: (0.002, 0.0005),
     torch.bfloat16: (0.016, 0.003),
@@ -125,8 +122,6 @@ def verify(inputs, p, strided):
 @pytest.mark.parametrize("variant", [0, 1, 2])
 @pytest.mark.parametrize("strided", [False, True])
 def test_vjp(op, dtype, variant, strided):
-    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
-        pytest.skip("enflame GCU has no native FP64 arithmetic")
     torch.manual_seed(20261123)
     inputs, p = make_case("unsafe_masked_index_put_accumulate", dtype, variant, strided)
     verify(inputs, p, strided)
@@ -202,7 +197,7 @@ def test_registered_forward_backward(op):
         torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
 
 
-_test_unsafe_masked_index_put_accumulate_edges_DTYPES = DTYPES
+_test_unsafe_masked_index_put_accumulate_edges_DTYPES = utils.ALL_FLOAT_DTYPES
 
 
 def close(a, b, dtype):
@@ -220,13 +215,11 @@ def close(a, b, dtype):
 @pytest.mark.unsafe_masked_index_put_accumulate_backward
 @pytest.mark.parametrize("dtype", _test_unsafe_masked_index_put_accumulate_edges_DTYPES)
 def test_masked_broadcast(dtype):
-    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
-        pytest.skip("enflame GCU has no native FP64 arithmetic")
     x = torch.randn(3, 4, device=flag_gems.device, dtype=dtype, requires_grad=True)
     idx = [None, torch.tensor([0, 2], device=x.device)]
     mask = torch.tensor([[True], [False], [True]], device=x.device)
     v = torch.randn((), device=x.device, dtype=dtype, requires_grad=True)
-    y = torch.ops.aten._unsafe_masked_index_put_accumulate.default(x, mask, idx, v)
+    y = forward((x, v), {"mask": mask, "indices": idx})
     g = torch.randn_like(y)
     want = torch.autograd.grad(y, (x, v), g)
     actual = flag_gems.unsafe_masked_index_put_accumulate_backward(g, x, mask, idx, v)
@@ -267,7 +260,7 @@ def test_index_autograd(op, dtype, strided):
 _test_unsafe_masked_index_put_accumulate_prepared_OPS = [
     "unsafe_masked_index_put_accumulate"
 ]
-_test_unsafe_masked_index_put_accumulate_prepared_DTYPES = DTYPES
+_test_unsafe_masked_index_put_accumulate_prepared_DTYPES = utils.ALL_FLOAT_DTYPES
 
 
 def _graph(op, dtype, variant):
@@ -295,8 +288,6 @@ def _graph(op, dtype, variant):
 @pytest.mark.parametrize("variant", [0, 1, 2])
 @pytest.mark.parametrize("layout", ["dense", "offset", "strided"])
 def test_prepared_fresh_gradients(op, dtype, variant, layout):
-    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
-        pytest.skip("enflame GCU has no native FP64 arithmetic")
     xs, refs, y, expected = _graph("unsafe_masked_index_put_accumulate", dtype, variant)
     for _ in range(3):
         if layout == "offset":
@@ -328,14 +319,14 @@ def test_prepared_current_stream_and_hooks(op, monkeypatch):
     xs, refs, y, expected = _graph(
         "unsafe_masked_index_put_accumulate", torch.float32, 0
     )
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
+    stream = torch_device_fn.Stream()
+    stream.wait_stream(torch_device_fn.current_stream())
     events = []
     monkeypatch.setattr(
         knobs.runtime, "launch_enter_hook", lambda metadata: events.append(metadata)
     )
     for value in (2.0, -3.0, 0.5):
-        with torch.cuda.stream(stream):
+        with torch_device_fn.stream(stream):
             g = torch.full_like(y, value)
             got = torch.autograd.grad(y, xs, g, retain_graph=True)
             want = torch.autograd.grad(expected, refs, g, retain_graph=True)
@@ -363,8 +354,6 @@ def test_prepared_current_stream_and_hooks(op, monkeypatch):
     "dtype", _test_unsafe_masked_index_put_accumulate_prepared_DTYPES
 )
 def test_prepared_saved_tensor_hook_layout(op, dtype):
-    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
-        pytest.skip("enflame GCU has no native FP64 arithmetic")
 
     def pack(tensor):
         storage = torch.empty(
