@@ -35,10 +35,9 @@ def _reshape_alias_copy_contig_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     """Linear copy used when the described view is contiguous."""
-    pid = tl.program_id(axis=0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    pid = tl.program_id(axis=0).to(tl.int64)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     mask = offsets < n_elements
-    offsets = offsets.to(tl.int64)
     values = tl.load(src_ptr + offsets, mask=mask)
     tl.store(dst_ptr + offsets, values, mask=mask)
 
@@ -73,10 +72,9 @@ def _reshape_alias_copy_strided_kernel(
     The source offset is recovered by decomposing that index along the
     (row-major) destination dims and applying the source strides.
     """
-    pid = tl.program_id(axis=0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    pid = tl.program_id(axis=0).to(tl.int64)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     mask = offsets < n_elements
-    offsets = offsets.to(tl.int64)
 
     src_strides = [s0, s1, s2, s3, s4, s5, s6, s7]
     dims = [d0, d1, d2, d3, d4, d5, d6, d7]
