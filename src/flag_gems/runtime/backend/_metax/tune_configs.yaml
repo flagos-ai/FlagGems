@@ -38,6 +38,26 @@ attention:
   stages:
   - 1
 
+# MetaX C550 has a 64KB shared-memory limit per block.  The generic (nvidia)
+# attention_bwd configs start at BLOCK_N1/BLOCK_M2 = 128 with num_stages >= 2,
+# which need 128KB and fail with OutOfResources (#2849).  These smaller tiles
+# fit the limit; LibTuner's retry picks the smallest fitting candidate.
+attention_bwd:
+- gen: true
+  param_map:
+    META: metas
+    num_warps: warps
+    num_stages: stages
+  metas:
+  - {BLOCK_M1: 32, BLOCK_N1: 64, BLOCK_M2: 64, BLOCK_N2: 32}
+  - {BLOCK_M1: 32, BLOCK_N1: 32, BLOCK_M2: 32, BLOCK_N2: 32}
+  - {BLOCK_M1: 64, BLOCK_N1: 64, BLOCK_M2: 64, BLOCK_N2: 32}
+  warps:
+  - 8
+  stages:
+  - 1
+  - 2
+
 baddbmm:
 - META:
     TILE_M: 32

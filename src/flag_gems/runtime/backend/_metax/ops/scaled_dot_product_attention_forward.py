@@ -550,8 +550,10 @@ class ScaleDotProductAttention(torch.autograd.Function):
     # the MetaX-configured forward above so the autograd-aware entry point
     # (flag_gems.scaled_dot_product_attention, which the accuracy tests and
     # training use) also gets a config that fits C550 at head_dim=256. The
-    # backward kernel (_attn_bwd) is unaffected by this issue and prunes its own
-    # oversized configs, so it reuses the generic backward unchanged.
+    # backward reuses the generic kernel: MetaX supplies 64KB-fitting tile
+    # configs for it in _metax/tune_configs.yaml (attention_bwd) and passes
+    # causal_delta so the causal mask matches the forward's lower-right
+    # alignment on non-square inputs (#2849).
     @staticmethod
     def forward(
         ctx,
@@ -588,6 +590,10 @@ class ScaleDotProductAttention(torch.autograd.Function):
         is_causal = ctx.causal
         enable_gqa = ctx.enable_gqa
         sm_scale = ctx.sm_scale
+        # The forward kernel applies lower-right causal alignment for
+        # non-square inputs (key j visible iff j <= i + kv_len - q_len), so the
+        # backward mask must use the same offset.
+        causal_delta = key.shape[2] - query.shape[2]
         dq, dk, dv = _generic_attention.scaled_dot_product_attention_backward(
             do,
             query,
@@ -600,6 +606,7 @@ class ScaleDotProductAttention(torch.autograd.Function):
             is_causal=is_causal,
             scale=sm_scale,
             enable_gqa=enable_gqa,
+            causal_delta=causal_delta,
         )
         return dq, dk, dv, None, None, None, None, None
 
