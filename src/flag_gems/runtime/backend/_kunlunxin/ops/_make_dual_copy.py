@@ -280,9 +280,16 @@ def run(primal, tangent=None, level=0, out=None, *args, **kwargs):
     if negate:
         from flag_gems import neg
 
+        if primal.dtype == torch.bool:
+            # ATen has no neg implementation for bool (neg_cpu is not
+            # implemented), so a negative bool view has no materialized value;
+            # native _make_dual_copy rejects it instead of copying raw storage.
+            raise NotImplementedError(
+                "_make_dual_copy does not support negative torch.bool views"
+            )
         if primal.is_complex():
             primal = torch.view_as_complex(neg(torch.view_as_real(primal)))
-        elif primal.dtype != torch.bool:
+        else:
             primal = neg(primal)
     if out is None and args:
         out = args[0]
