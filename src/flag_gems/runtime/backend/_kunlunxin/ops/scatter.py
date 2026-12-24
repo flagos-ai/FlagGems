@@ -622,15 +622,75 @@ def _tle_scatter_src(inp, dim, index, src):
         return None
 
 
+def _reduce_needs_fp32_workspace(inp, reduce):
+    # bfloat16 atomics are unsupported on this backend, and Triton rejects
+    # fp16 atomic_mul. Accumulate those reductions in an fp32 workspace and
+    # round the result back to the input dtype.
+    if reduce == "add":
+        return inp.dtype == torch.bfloat16
+    if reduce == "multiply":
+        return inp.dtype in (torch.bfloat16, torch.float16)
+    return False
+
+
+def _scatter_reduce_workspace(inp, dim, index, src, reduce, inplace):
+    # Cast through FlagGems' Triton cast/copy ops instead of torch's native
+    # casts so the FP32 workspace and the round back stay on the Gems path.
+    from .copy import copy_ as _copy_into
+    from .to import to_copy as _to_copy
+
+    out = _to_copy(inp, dtype=torch.float32, device=inp.device)
+    if has_internal_overlapping(out) == MemOverlap.Yes:
+        out = out.contiguous()
+    src_work = _to_copy(src, dtype=torch.float32, device=src.device)
+
+    src_strided = src_work.as_strided(index.shape, src_work.stride())
+    inp_restrided = restride_dim(out, dim, index.shape)
+    dim_size = out.size(dim)
+    dim_stride = out.stride(dim)
+    N = index.numel()
+
+    int32_size_dim = lambda x: x.stride(dim) * x.size(dim) < 2**32
+    use_int32_offset = all(map(int32_size_dim, (out, index, src_work)))
+    _scatter_func(
+        src_strided,
+        index,
+        inp_restrided,
+        out,
+        dim_size,
+        dim_stride,
+        N,
+        reduce,
+        int32_offset=use_int32_offset,
+    )
+
+    casted = _to_copy(out, dtype=inp.dtype, device=inp.device)
+    if inplace:
+        _copy_into(inp, casted)
+        return inp
+    return casted
+
+
 def scatter(inp, dim, index, src, reduce=None):
     logger.debug("GEMS_KUNLUNXIN SCATTER")
+    if (
+        reduce is None
+        and isinstance(src, torch.Tensor)
+        and (
+            inp.ndim == 0
+            or index.ndim == 0
+            or src.ndim == 0
+            or (torch.is_grad_enabled() and (inp.requires_grad or src.requires_grad))
+        )
+    ):
+        from flag_gems.ops.scatter import _scatter_autograd
+
+        return _scatter_autograd([inp, src], {"dim": dim, "index": index})
     if dim < 0:
         dim += inp.ndim
 
-    if reduce is not None:
-        assert inp.dtype not in (
-            torch.bfloat16,
-        ), "Unsupported operation: reduce scatter bfloat tensors."
+    if _reduce_needs_fp32_workspace(inp, reduce):
+        return _scatter_reduce_workspace(inp, dim, index, src, reduce, inplace=False)
 
     if reduce is None:
         # The TLE LM-staging path allocates its own output and, when the index
@@ -675,14 +735,12 @@ def scatter_(inp, dim, index, src, reduce=None):
         dim += inp.ndim
     out = inp
 
-    if reduce is not None:
-        assert inp.dtype not in (
-            torch.bfloat16,
-        ), "Unsupported operation: reduce scatter bfloat tensors."
-
     assert (
         has_internal_overlapping(out) != MemOverlap.Yes
     ), "Unsupported operation: trying to inplace write to an internally overlapping tensor."
+
+    if _reduce_needs_fp32_workspace(inp, reduce):
+        return _scatter_reduce_workspace(inp, dim, index, src, reduce, inplace=True)
 
     src_restrided = src.as_strided(index.shape, src.stride())
     inp_restrided = restride_dim(inp, dim, index.shape)

@@ -102,7 +102,7 @@ def scalar_reduce_forward(inp, dim, index, src, reduce, *, include_self=True):
             reduce,
             include_self,
             enable_fp_fusion=False,
-            debug=inp.device.type != "npu",
+            debug=inp.device.type != "npu" and flag_gems.vendor_name != "kunlunxin",
         )
     return out
 
@@ -271,6 +271,7 @@ def reduce_src(
     DIM: tl.constexpr,
     REDUCE: tl.constexpr,
     B: tl.constexpr,
+    SAFE_INDEX: tl.constexpr = False,
 ):
     XTYPE: tl.constexpr = tl.float64 if S.dtype.element_ty == tl.float64 else tl.float32
     if N == 1 and NX == 1:
@@ -308,6 +309,9 @@ def reduce_src(
         c = (0 if XSHAPE[DIM] == 1 else index) if d == DIM else coords[d]
         target += c * XCS[d]
     valid = live & (index >= 0) & (index < XSHAPE[DIM])
+    if SAFE_INDEX:
+        # XPU indirect loads need a valid address even on masked lanes.
+        target = tl.where(index < 0, 0, tl.where(index >= XSHAPE[DIM], 0, target))
     readable = live if XSHAPE[DIM] == 1 else valid
     dist = tl.load(A + target, readable, other=0).to(XTYPE)
     if REDUCE == "prod":
@@ -467,12 +471,19 @@ def scatter_reduction(
     if index.shape != src.shape:
         raise RuntimeError("scatter backward requires src.shape == index.shape")
     dim %= self.ndim
+    if flag_gems.vendor_name == "kunlunxin":
+        from flag_gems.utils.kernel_utils import copy_tensor
+
+        grad, self, index, src, result = (
+            t if t.is_contiguous() else copy_tensor(t)
+            for t in (grad, self, index, src, result)
+        )
     dx = torch.empty(self.shape, dtype=self.dtype, device=self.device)
     ds = (
         torch.empty(src.shape, dtype=src.dtype, device=src.device) if need_src else None
     )
     if (
-        self.device.type == "npu"
+        (self.device.type == "npu" or flag_gems.vendor_name == "kunlunxin")
         and need_src
         and self.numel() == src.numel() == 1
         and self.dtype != torch.float64
@@ -517,7 +528,16 @@ def scatter_reduction(
         _zero_scatter_counts[triton.cdiv(2 * self.numel(), 256),](
             counts, self.numel(), 256
         )
-        if src.numel():
+        if (
+            src.numel()
+            and flag_gems.vendor_name == "kunlunxin"
+            and dim == src.ndim - 1
+            and src.shape[:-1] == self.shape[:-1]
+        ):
+            from _kunlunxin.ops.scatter_reduce import count_rows
+
+            count_rows(index, src, result, counts, dim, reduce)
+        elif src.numel():
             _scatter_counts[triton.cdiv(src.numel(), 256),](
                 index,
                 src,
@@ -572,7 +592,15 @@ def scatter_reduction(
             reduce,
             include_self,
             wide,
-            min(256, triton.next_power_of_2(max(1, src.shape[dim]))),
+            min(
+                256,
+                triton.next_power_of_2(
+                    max(
+                        64 if flag_gems.vendor_name == "kunlunxin" else 1,
+                        src.shape[dim],
+                    )
+                ),
+            ),
             enable_fp_fusion=False,
         )
     if need_src and src.numel():
@@ -593,6 +621,7 @@ def scatter_reduction(
             dim,
             reduce,
             256,
+            SAFE_INDEX=flag_gems.vendor_name == "kunlunxin",
             enable_fp_fusion=False,
         )
     return (dx, ds)
@@ -687,7 +716,8 @@ def prepare_index(inputs, p, slots):
     shape, dtype, device, n = (tuple(x.shape), x.dtype, x.device, x.numel())
     if not p.get("need_src", True):
         return None
-    if device.type == "npu":
+    # KLX cannot lower tl.histogram. Keep the histogram-free gather path.
+    if device.type == "npu" or flag_gems.vendor_name == "kunlunxin":
         # CANN may count masked histogram lanes in bin zero. Only the
         # sum with include_self=True uses a plain gather without a histogram.
         if p["reduce"] != "sum" or not p["include_self"]:
@@ -2779,6 +2809,14 @@ def scatter_reduce(
             _use_product_lock=_use_product_lock,
             _product_grid_limit=_product_grid_limit,
         )
+    if (
+        flag_gems.vendor_name == "kunlunxin"
+        and torch.is_grad_enabled()
+        and (inp.requires_grad or src.requires_grad)
+    ):
+        from _kunlunxin.ops.scatter_reduce import scatter_reduce as backend_reduce
+
+        return backend_reduce(inp, dim, index, src, reduce, include_self=include_self)
     return _scatter_autograd(
         _scatter_reduce_forward_impl,
         [inp, src],

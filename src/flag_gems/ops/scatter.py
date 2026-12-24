@@ -22,6 +22,7 @@ import torch
 import triton
 import triton.language as tl
 
+import flag_gems
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 from flag_gems.utils.index_autograd import _overwrite_rows, index_autograd
@@ -68,6 +69,7 @@ def gather_kernel(
     SIZE: tl.constexpr,
     CLEAR: tl.constexpr,
     B: tl.constexpr,
+    SINK: tl.constexpr = -1,
 ):
     # A scalar update can only address element zero. Avoid generating a
     # vector gather with a constant address, unsupported by CANN lowering.
@@ -93,7 +95,16 @@ def gather_kernel(
             address += c * XS[d]
         else:
             address += c * GS[d]
-    if CLEAR:
+    if SINK >= 0:
+        # XPU indirect stores may ignore a non-prefix mask. Redirect invalid
+        # writes to the spare element and guard reads before dereferencing.
+        safe = tl.where(index < 0, SINK, tl.where(index >= SIZE, SINK, address))
+        if CLEAR:
+            tl.store(O + safe, 0, live)
+        else:
+            value = tl.load(G + tl.where(safe == SINK, 0, safe), live, other=0)
+            tl.store(O + i, tl.where(safe == SINK, 0, value), live)
+    elif CLEAR:
         tl.store(O + address, 0, valid)
     else:
         value = tl.load(G + address, valid, other=0)
@@ -101,6 +112,8 @@ def gather_kernel(
 
 
 def gather(grad, dim, index):
+    if flag_gems.vendor_name == "kunlunxin" and not grad.is_contiguous():
+        grad = copy_tensor(grad)
     dim %= grad.ndim
     out = torch.empty(index.shape, dtype=grad.dtype, device=grad.device)
     if index.numel():
@@ -117,13 +130,35 @@ def gather(grad, dim, index):
             grad.shape[dim],
             False,
             256,
+            grad.numel() if flag_gems.vendor_name == "kunlunxin" else -1,
         )
     return out
 
 
+def _scatter_copy(x):
+    if flag_gems.vendor_name != "kunlunxin":
+        return copy_tensor(x), -1
+    buf = torch.empty(x.numel() + 1, dtype=x.dtype, device=x.device)
+    out = buf[:-1].view(x.shape)
+    from flag_gems.utils.kernel_utils import _copy_kernel
+
+    if x.numel():
+        _copy_kernel[(triton.cdiv(x.numel(), 256),)](
+            x,
+            out,
+            x.numel(),
+            tuple(x.shape),
+            tuple(x.stride()),
+            x.is_contiguous(),
+            False,
+            256,
+        )
+    return out, x.numel()
+
+
 def clear(grad, dim, index):
     dim %= grad.ndim
-    out = copy_tensor(grad)
+    out, sink = _scatter_copy(grad)
     if index.numel():
         gather_kernel[triton.cdiv(index.numel(), 256),](
             grad,
@@ -138,6 +173,7 @@ def clear(grad, dim, index):
             grad.shape[dim],
             True,
             256,
+            sink,
         )
     return out
 
@@ -155,6 +191,7 @@ def scatter_set_kernel(
     DIM: tl.constexpr,
     SIZE: tl.constexpr,
     B: tl.constexpr,
+    SINK: tl.constexpr = -1,
 ):
     i = tl.program_id(0) * B + tl.arange(0, B)
     live = i < N
@@ -169,7 +206,12 @@ def scatter_set_kernel(
         c = (0 if SIZE == 1 else index) if d == DIM else coords[d]
         target += c * XS[d]
     value = tl.load(S + offset(i, SHAPE, SS), live, other=0)
-    tl.store(O + target, value, live & (index >= 0) & (index < SIZE))
+    valid = live & (index >= 0) & (index < SIZE)
+    if SINK >= 0:
+        target = tl.where(index < 0, SINK, tl.where(index >= SIZE, SINK, target))
+        tl.store(O + target, value, live)
+    else:
+        tl.store(O + target, value, valid)
 
 
 def scatter_forward(self, dim, index, src):
@@ -188,7 +230,9 @@ def scatter_forward(self, dim, index, src):
                 raise RuntimeError(
                     "scatter index exceeds src or non-scatter input dimensions"
                 )
-    out = copy_tensor(self)
+    if flag_gems.vendor_name == "kunlunxin":
+        self, src, index = self.contiguous(), src.contiguous(), index.contiguous()
+    out, sink = _scatter_copy(self)
     if index.numel():
         scatter_set_kernel[triton.cdiv(index.numel(), 256),](
             src,
@@ -202,6 +246,7 @@ def scatter_forward(self, dim, index, src):
             dim,
             self.shape[dim],
             256,
+            sink,
         )
     return out
 
@@ -233,7 +278,8 @@ def prepare_index(inputs, p, slots):
     x = inputs[0]
     # CANN's masked histogram can count invalid lanes in bin zero.
     # Use the bounds-checked clear and gather kernels on this backend.
-    if x.device.type == "npu":
+    # KLX cannot lower tl.histogram. Use the general VJP on that backend.
+    if x.device.type == "npu" or flag_gems.vendor_name == "kunlunxin":
         return None
     shape, dtype, device, n = (tuple(x.shape), x.dtype, x.device, x.numel())
     index, src = (p["index"], inputs[1])
@@ -279,6 +325,8 @@ def _invoke(inputs, p):
 
 def _vjp(grad, inputs, p):
     dim, index = p["dim"], p["index"]
+    if flag_gems.vendor_name == "kunlunxin" and not index.is_contiguous():
+        index = copy_tensor(index)
     dx = clear(grad, dim, index)
     if not p["need_src"]:
         return dx, None

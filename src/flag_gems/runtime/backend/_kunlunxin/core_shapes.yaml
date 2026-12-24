@@ -284,6 +284,19 @@ scatter_reduce.two:
     - [4096, 4096]
   shape_desc: "M, N"
 
+# The in-place overload runs the same output-centric kernel and the same
+# benchmark input generator (dim=-1, index/source shape == input shape), so it
+# inherits the same runnable matrix. Without this key the platform file falls
+# through the MRO to TensorSelectBenchmark, whose [1024, 65536] entry is not
+# runnable (BLOCK=65536).
+scatter_reduce_two_:
+  shapes:
+    - [64, 64]
+    - [256, 256]
+    - [1024, 1024]
+    - [4096, 4096]
+  shape_desc: "M, N"
+
 EmbeddingBenchmark:
   shapes:
     - [4, 4]
