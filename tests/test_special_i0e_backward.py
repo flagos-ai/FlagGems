@@ -21,7 +21,8 @@ from . import accuracy_utils as utils
 
 _GENERIC = getattr(flag_gems.special_i0e, "attaches_autograd", False)
 needs_generic = pytest.mark.skipif(
-    not _GENERIC, reason="The active backend provides its own forward implementation"
+    not _GENERIC,
+    reason="The generic autograd path in #12930 is replaced by a backend override",
 )
 _DTYPES = utils.FLOAT_DTYPES
 
@@ -62,6 +63,7 @@ def test_special_i0e_backward(shape, dtype):
 @needs_generic
 @pytest.mark.parametrize("dtype", _DTYPES)
 def test_special_i0e_backward_strides(dtype):
+    # Odd, unequal dimensions expose swapped strides and partial tiles.
     x = (
         torch.empty((19, 13), device=flag_gems.device, dtype=dtype)
         .uniform_(-5.0, 5.0)
@@ -111,7 +113,11 @@ def test_special_i0e_backward_negative_views():
     # Both arguments have a negative bit but unchanged underlying storage.
     x = torch.tensor([-1.25, 0.0, 0.2, 2.0], device=flag_gems.device)
     grad = torch.tensor([1.0, 2.0, -3.0, 0.5], device=x.device)
-    _check_backward(torch._neg_view(-x), torch._neg_view(grad))
+    # The imaginary part of a conjugate is a lazy negative view.
+    inp = torch.view_as_complex(torch.stack((x, -x), dim=-1)).conj().imag
+    upstream = torch.view_as_complex(torch.stack((x, grad), dim=-1)).conj().imag
+    assert inp.is_neg() and upstream.is_neg()
+    _check_backward(inp, upstream)
 
 
 @pytest.mark.special_i0e_backward
@@ -173,7 +179,7 @@ def test_special_i0e_forward_only_override(monkeypatch):
 @needs_generic
 @pytest.mark.skipif(
     not utils.fp64_is_supported or flag_gems.vendor_name != "nvidia",
-    reason="requires NVIDIA fp64",
+    reason="The FP64 regression in #12930 requires NVIDIA double precision",
 )
 def test_special_i0e_backward_fp64():
     x = torch.tensor(

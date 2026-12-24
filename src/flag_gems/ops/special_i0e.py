@@ -185,6 +185,7 @@ def _special_i0e_backward(grad, x):
     n = grad.numel()
     if n:
         with torch_device_fn.device(grad.device):
+            # Grid-stride over 1K tiles to respect the 65535-program limit.
             _special_i0e_backward_kernel[(min(triton.cdiv(n, 1024), 65535),)](
                 grad,
                 x,
