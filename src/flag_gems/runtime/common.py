@@ -46,7 +46,6 @@ class vendors(Enum):
 
 DEFAULT_STRATEGIES = {
     "addmm_hygon": ["default"] * 3,
-    "mm_w8a8_fp8_hygon": ["default"] * 6,
     "bmm_hygon": ["default"] * 15,
     "baddbmm_hygon": ["default"] * 18,
     "baddbmm_packed": ["default"] * 18,
@@ -119,6 +118,7 @@ DEFAULT_STRATEGIES = {
         "default",
     ],
     "mm_tma_transposed_direct": ["default", "default", "default", "default"],
+    "mm_w8a8_fp8_hygon": ["default"] * 6,
     "mm_w8a8_fp8_general_tma": [
         "align32",
         "align32",
@@ -213,7 +213,6 @@ DEFAULT_STRATEGIES = {
 
 OP_KEY_ORDERS = {
     "addmm_hygon": ["M", "N", "K"],
-    "mm_w8a8_fp8_hygon": ["M", "N", "K", "SA_SCALAR", "SB_SCALAR", "DEVICE"],
     "bmm_hygon": [
         "BATCH",
         "M",
@@ -501,6 +500,7 @@ OP_KEY_ORDERS = {
     "mm_sqmma": ["M", "N", "K", "dtype"],
     "mm_general_tma": ["M", "N", "K", "stride_am", "stride_bk", "dtype"],
     "mm_tma_transposed_direct": ["M", "N", "K", "stride_bk"],
+    "mm_w8a8_fp8_hygon": ["M", "N", "K", "SA_SCALAR", "SB_SCALAR", "DEVICE"],
     "mm_w8a8_fp8_general_tma": ["M", "N", "K", "stride_am", "stride_bk", "dtype"],
     "mm_warp_specialized_tma": ["M", "N", "K", "stride_bk"],
     "mv": ["M", "N"],
