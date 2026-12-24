@@ -248,17 +248,23 @@ def test_not_equal_scalar_strided_views(view):
         inp = torch.randn(8, 5, device=flag_gems.device).t()
         scalar = 0.5
     elif view == "permute":
-        inp = torch.randint(-2, 3, (2, 3, 8), dtype=torch.int64, device=flag_gems.device).permute(2, 0, 1)
+        inp = torch.randint(
+            -2, 3, (2, 3, 8), dtype=torch.int64, device=flag_gems.device
+        ).permute(2, 0, 1)
         scalar = 0
     elif view == "slice":
-        inp = torch.arange(60, dtype=torch.int32, device=flag_gems.device).reshape(6, 10)[:, ::2]
+        inp = torch.arange(60, dtype=torch.int32, device=flag_gems.device).reshape(
+            6, 10
+        )[:, ::2]
         scalar = 3
     elif view == "expand":
         wide = torch.randint(0, 2, (3, 4), device=flag_gems.device)
         inp = wide.unsqueeze(0).expand(5, -1, -1)
         scalar = 1
     elif view == "negative_scalar":
-        inp = torch.randint(-2, 3, (4, 6), dtype=torch.int32, device=flag_gems.device).t()
+        inp = torch.randint(
+            -2, 3, (4, 6), dtype=torch.int32, device=flag_gems.device
+        ).t()
         scalar = -1
     else:
         inp = torch.tensor([[True, False], [False, True]], device=flag_gems.device).t()
