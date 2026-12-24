@@ -659,6 +659,17 @@ channel_shuffle_backward:
     - [4, 96, 128, 128]
   shape_desc: "backward input shape"
 
+# In-place atanh backward autograd benchmark shapes; mirrors the generic
+# benchmark/core_shapes.yaml entry (the KLX platform file replaces the generic
+# one, so the entry must be repeated here).
+atanh_backward_:
+  shapes:
+    - [257]
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+  shape_desc: "backward input shape"
+
 # Top-K MoE load-balancing loss shapes; order matches
 # benchmark/test_moe_load_balance_loss.py get_input_iter unpack (T, N_e, K).
 moe_load_balance_loss:
@@ -798,3 +809,13 @@ cosine_embedding_loss:
     - [4096, 4096]
     - [1024, 65536]
   shape_desc: "N, D"
+
+# norm_scalaropt_dim benchmark shapes: same set as GenericBenchmarkExcluse1D
+# (benchmark/test_norm.py uses GenericBenchmarkExcluse1D with p=2, dim=-1).
+norm_scalaropt_dim:
+  shapes:
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+    - [64, 512, 512]
+  shape_desc: "input shape"

@@ -233,6 +233,7 @@ from ._scaled_dot_product_fused_attention_overrideable import (
 from ._slow_conv2d_forward import _slow_conv2d_forward  # noqa: F401
 from ._sobol_engine_ff_ import _sobol_engine_ff_  # noqa: F401
 from ._sparse_mm_reduce_impl import _sparse_mm_reduce_impl  # noqa: F401
+from ._sparse_semi_structured_apply import _sparse_semi_structured_apply  # noqa: F401
 from ._sparse_semi_structured_apply_dense import (  # noqa: F401
     _sparse_semi_structured_apply_dense,
 )
@@ -288,6 +289,9 @@ from ._validate_sparse_coo_tensor_args import (  # noqa: F401
 )
 from ._validate_sparse_csc_tensor_args import (  # noqa: F401
     _validate_sparse_csc_tensor_args,
+)
+from ._validate_sparse_csr_tensor_args import (  # noqa: F401
+    _validate_sparse_csr_tensor_args,
 )
 from ._weight_norm_differentiable_backward import (  # noqa: F401
     weight_norm_differentiable_backward,
@@ -879,7 +883,8 @@ from .multiply_ import multiply_
 from .mv import mv, mv_cluster  # noqa: F401
 from .mvlgamma import mvlgamma
 from .mvlgamma_ import mvlgamma_
-from .nan_to_num import nan_to_num, nan_to_num_
+from .nan_to_num import nan_to_num
+from .nan_to_num_inplace import nan_to_num_
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
 from .nanquantile import (  # noqa: F401
     nanquantile,
@@ -1533,6 +1538,7 @@ __all__ = [
     "_segment_reduce_backward_out",
     "_slow_conv2d_forward",
     "_sparse_mm_reduce_impl",
+    "_sparse_semi_structured_apply",
     "_sparse_semi_structured_apply_dense",
     "_sparse_semi_structured_linear",
     "_sparse_softmax",
@@ -1568,6 +1574,7 @@ __all__ = [
     "_validate_sparse_compressed_tensor_args",
     "_validate_sparse_coo_tensor_args",
     "_validate_sparse_csc_tensor_args",
+    "_validate_sparse_csr_tensor_args",
     "_weight_norm",
     "_wrapped_linear_prepack",
     "_wrapped_quantized_linear_prepacked",
