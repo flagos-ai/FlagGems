@@ -1074,6 +1074,17 @@ def test_mm_w8a8_fp8_hygon_additional_assembly_dispatch(shape, family):
 @pytest.mark.parametrize(
     "shape,block_m,family",
     [
+        *[
+            ((m, n, k), 16, (family, 16, bn))
+            for m in (1, 2, 4)
+            for n, k, family, bn in (
+                (1792, 5120, "LOCAL_SPLIT_K", 32),
+                (4096, 1280, "LOCAL_SPLIT_K", 64),
+                (5120, 8192, "LOCAL_SPLIT_K_WIDE", 96),
+                (4608, 5120, "LOCAL_SPLIT_K_WIDE", 96),
+                (5120, 2304, "LOCAL_SPLIT_K_WIDE", 96),
+            )
+        ],
         ((512, 1792, 5120), 128, ("DIRECT_LDS", 128, 128)),
         ((8, 4608, 5120), 16, ("LOCAL_SPLIT_K_WIDE", 16, 96)),
         ((16, 4608, 5120), 16, ("LOCAL_SPLIT_K_WIDE", 16, 96)),
@@ -1117,6 +1128,8 @@ def test_mm_w8a8_fp8_hygon_extended_assembly_graph(shape, block_m, family):
     assert eligible == (
         family
         in (
+            op._Plan(op._Algorithm.LOCAL_SPLIT_K, 16, 32),
+            op._Plan(op._Algorithm.LOCAL_SPLIT_K, 16, 64),
             op._Plan(op._Algorithm.LOCAL_SPLIT_K_WIDE, 16, 96),
             op._Plan(op._Algorithm.DIRECT_LDS_SMALL_M, 32, 96),
             op._Plan(op._Algorithm.DIRECT_LDS, 128, 128),
@@ -1336,10 +1349,15 @@ def test_mm_w8a8_fp8_hygon_projection_domains():
         assert not op._matches_shape(
             op._Plan(op._Algorithm.DIRECT_LDS, 192, 128), m, 1792, 5120
         )
-    for m in (7, 17):
-        assert not op._matches_shape(
-            op._Plan(op._Algorithm.LOCAL_SPLIT_K, 16, 64), m, 4096, 1280
-        )
+    for family, n, k in (
+        (op._Plan(op._Algorithm.LOCAL_SPLIT_K, 16, 32), 1792, 5120),
+        (op._Plan(op._Algorithm.LOCAL_SPLIT_K, 16, 64), 4096, 1280),
+        (op._Plan(op._Algorithm.LOCAL_SPLIT_K_WIDE, 16, 96), 5120, 8192),
+    ):
+        for m in (3, 5, 6, 7, 17):
+            assert not op._matches_shape(family, m, n, k)
+        for m in (1, 2, 4):
+            assert not op._matches_shape(family, m, n + 32, k)
     assert not op._matches_shape(
         op._Plan(op._Algorithm.DIRECT_LDS, 192, 128), 768, 1792, 4096
     )

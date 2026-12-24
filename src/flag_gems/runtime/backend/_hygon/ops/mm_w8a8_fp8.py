@@ -2865,8 +2865,11 @@ def _asm_gemm(
         col_scale0 = tl.load(SB + col, active, 0.0)
         col_scale1 = tl.load(SB + col + 16, active, 0.0)
         row_scales = ()
-        for j in tl.static_range(SMALL_M_ROWS // 4):
-            row_scales += (tl.load(SA + row + 4 * j, active, 0.0),)
+        for j in tl.static_range((SMALL_M_ROWS + 3) // 4):
+            valid = active
+            if SMALL_M_ROWS % 4:
+                valid = active & (row + 4 * j < SMALL_M_ROWS)
+            row_scales += (tl.load(SA + row + 4 * j, valid, 0.0),)
         wave = tid // 64
         lane = tid % 64
         if SMALL_M_BLOCK_N == 96:
@@ -2934,17 +2937,20 @@ def _asm_gemm(
     elif SMALL_M_BLOCK_N == 96 and SMALL_M_ROWS > 16:
         _store_direct_small(values, SA, SB, C, SMALL_M_ROWS, SMALL_M_N, tid)
     elif SMALL_M_ROWS:
-        for j in tl.static_range(SMALL_M_ROWS // 4):
+        for j in tl.static_range((SMALL_M_ROWS + 3) // 4):
+            valid = active
+            if SMALL_M_ROWS % 4:
+                valid = active & (row + 4 * j < SMALL_M_ROWS)
             offset = (row + 4 * j) * SMALL_M_N + col
             tl.store(
                 C + offset,
                 values[(j // 4) * 8 + j % 4] * (col_scale0 * row_scales[j]),
-                active,
+                valid,
             )
             tl.store(
                 C + offset + 16,
                 values[4 + (j // 4) * 8 + j % 4] * (col_scale1 * row_scales[j]),
-                active,
+                valid,
             )
 
 
@@ -3104,7 +3110,9 @@ def _shape_supported(plan, m, n, k):
         # BN32 has a fixed K loop. BN96 needs complete 256-byte panels
         # or pairs of 128-byte panels, with at least one refill and drain.
         valid_k = k == 5120 if bn == 32 else k >= 1024 and k % 256 == 0
-        return n % 32 == 0 and m % 4 == 0 and bm - 16 < m <= bm and valid_k
+        # BM16 local split masks the final group of four output rows.
+        rows_ok = m % 4 == 0 or (bm == 16 and m in (1, 2))
+        return n % 32 == 0 and rows_ok and bm - 16 < m <= bm and valid_k
     if k % 256:
         return False
     if a == _Algorithm.WS_RECT and bm == 256:

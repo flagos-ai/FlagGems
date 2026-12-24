@@ -115,10 +115,12 @@ tiles:
     - bm: 16
       bn: 64
       shapes:
+        - {m_values: [1, 2, 4], n: 4096, k: 1280}
         - {m: [8, 16], n: 4096, k: 1280}
     - bm: 16
       bn: 32
       shapes:
+        - {m_values: [1, 2, 4], n: 1792, k: 5120}
         - {m: [8, 16], m_multiple: 8, n: [1024, 2048], k: 5120}
     - bm: 32
       bn: 32
@@ -128,8 +130,11 @@ tiles:
     - bm: 16
       bn: 96
       shapes:
+        - {m_values: [1, 2, 4], n: 5120, k: 8192}
         - {m: [8, 16], m_multiple: 8, n: [4096, 6144], k: 8192}
+        - {m_values: [1, 2, 4], n: 4608, k: 5120}
         - {m: [8, 16], m_multiple: 8, n: 4608, k: 5120}
+        - {m_values: [1, 2, 4], n: 5120, k: 2304}
         - {m: [8, 16], m_multiple: 8, n: 5120, k: 2304}
   DIRECT_LDS_SMALL_M:
     - bm: 32
