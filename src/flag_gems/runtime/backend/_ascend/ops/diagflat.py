@@ -34,11 +34,15 @@ Every output element and every returned gradient is produced by a device kernel;
 the wrapper only validates arguments, allocates, computes grids and launches.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton on this target)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -164,6 +168,7 @@ class _DiagflatFn(torch.autograd.Function):
 
 
 def diagflat(self, offset=0):
+    logger.debug("GEMS_ASCEND DIAGFLAT")
     if not isinstance(self, torch.Tensor):
         raise TypeError("diagflat: argument 'self' must be a Tensor")
     if isinstance(offset, bool) or not isinstance(offset, int):

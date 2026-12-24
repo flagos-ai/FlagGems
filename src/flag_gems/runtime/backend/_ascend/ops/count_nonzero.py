@@ -50,16 +50,17 @@ def count_nonzero_kernel(x_ptr, out_ptr, N, numel, BLOCK_SIZE: tl.constexpr):
 
     for task_index in range(tasks_per_worker):
         task_id = pid + task_index * n_workers
+        task_valid = task_id < n_tasks
         nonzero_count = tl.full((), value=0, dtype=out_ptr.dtype.element_ty)
         for start_n in range(0, N, BLOCK_SIZE):
             cols_offsets = start_n + tl.arange(0, BLOCK_SIZE)
             offset = task_id * N + cols_offsets
-            mask = offset < numel and cols_offsets < N
+            mask = task_valid & (offset < numel) & (cols_offsets < N)
             x = tl.load(x_ptr + offset, mask=mask, other=0)
             is_nonzero = (x != 0).to(tl.int64)
             nonzero_count += tl.sum(is_nonzero)
 
-        tl.store(out_ptr + task_id, nonzero_count)
+        tl.store(out_ptr + task_id, nonzero_count, mask=task_valid)
 
 
 @libentry()
@@ -71,7 +72,7 @@ def count_nonzero_combin_kernel_1(x_ptr, out_ptr, N, numel, BLOCK_SIZE: tl.const
     for start_n in range(0, N, BLOCK_SIZE):
         cols_offsets = start_n + tl.arange(0, BLOCK_SIZE)
         offset = pid_x * N + cols_offsets
-        mask = offset < numel and cols_offsets < N
+        mask = (offset < numel) & (cols_offsets < N)
         x = tl.load(x_ptr + offset, mask=mask, other=0)
         nonzero_count += tl.sum(x)
     tl.store(out_ptr + pid_x, nonzero_count)
@@ -86,7 +87,7 @@ def count_nonzero_combin_kernel(
     pid_y = ext.program_id(1)
     cols_offsets = pid_y * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     offset = pid_x * N + cols_offsets
-    mask = offset < numel and cols_offsets < N
+    mask = (offset < numel) & (cols_offsets < N)
     x = tl.load(x_ptr + offset, mask=mask, other=0)
     is_nonzero = (x != 0).to(tl.int64)
     nonzero_count = tl.sum(is_nonzero)
@@ -95,11 +96,20 @@ def count_nonzero_combin_kernel(
 
 def count_nonzero(x, dim=None):
     logger.debug("GEMS_ASCEND COUNT_NONZERO")
+    if dim is not None and x.ndim == 0:
+        assert dim in (-1, 0), "Invalid dim"
+        dim = None
+
     if dim is not None:
         assert dim >= -x.ndim and dim < x.ndim, "Invalid dim"
+        dim = dim % x.ndim
         shape = x.shape
-        BLOCK_SIZE = 8192
         numel = x.numel()
+        if numel == 0:
+            out_shape = list(shape)
+            del out_shape[dim]
+            return torch.zeros(out_shape, dtype=torch.int64, device=x.device)
+        BLOCK_SIZE = 8192
         x = dim_compress(x, dim)
         x = x.contiguous().flatten()
         combin_shape = list(shape)
@@ -133,6 +143,8 @@ def count_nonzero(x, dim=None):
     else:
         x = x.contiguous().flatten()
         numel = x.numel()
+        if numel == 0:
+            return torch.zeros((), dtype=torch.int64, device=x.device)
 
         out = torch.zeros(1, dtype=torch.int32, device=x.device)
 
