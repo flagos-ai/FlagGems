@@ -209,6 +209,7 @@ from ._neg_view_copy import _neg_view_copy, _neg_view_copy_out
 from ._nested_tensor_from_mask_left_aligned import (  # noqa: F401
     _nested_tensor_from_mask_left_aligned,
 )
+from ._nested_view_from_buffer_backward import _nested_view_from_buffer_backward
 from ._nested_view_from_buffer_copy import _nested_view_from_buffer_copy
 from ._nested_view_from_jagged_copy import _nested_view_from_jagged_copy
 from ._new_zeros_with_same_feature_meta import _new_zeros_with_same_feature_meta
@@ -315,11 +316,12 @@ from .adaptive_max_pool2d import adaptive_max_pool2d
 from .adaptive_max_pool2d_backward import adaptive_max_pool2d_backward
 from .adaptive_max_pool3d import adaptive_max_pool3d
 from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
-from .add import add, add_
+from .add import add, add_, add_backward
 from .add_relu import _add_relu, _add_relu_  # noqa: F401
 from .addbmm import addbmm, addbmm_  # noqa: F401
 from .addcdiv import addcdiv, addcdiv_, addcdiv_out
 from .addcmul import addcmul, addcmul_, addcmul_out
+from .addcmul_backward import addcmul_backward
 from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out  # noqa: F401
 from .addmm_ import addmm_
 from .addmm_activation import _addmm_activation
@@ -334,6 +336,7 @@ from .all import all, all_dim, all_dims
 from .alpha_dropout import alpha_dropout  # noqa: F401
 from .alpha_dropout_ import alpha_dropout_  # noqa: F401
 from .amax import amax
+from .amax_backward import amax_backward
 from .amin import amin, amin_
 from .aminmax import aminmax
 from .aminmax_reduce_all import _aminmax
@@ -495,6 +498,10 @@ from .cov import cov
 from .cudnn_batch_norm import cudnn_batch_norm  # noqa: F401
 from .cudnn_batch_norm_backward import cudnn_batch_norm_backward  # noqa: F401
 from .cudnn_convolution import cudnn_convolution  # noqa: F401
+from .cudnn_convolution_relu import (  # noqa: F401
+    cudnn_convolution_relu,
+    cudnn_convolution_relu_out,
+)
 from .cudnn_convolution_transpose import cudnn_convolution_transpose  # noqa: F401
 from .cudnn_ctc_loss import cudnn_ctc_loss  # noqa: F401
 from .cudnn_grid_sampler_backward import (  # noqa: F401
@@ -625,6 +632,7 @@ from .foreach_div import (  # noqa: F401
 )
 from .foreach_erf import _foreach_erf, _foreach_erf_  # noqa: F401
 from .foreach_log1p import _foreach_log1p, _foreach_log1p_  # noqa: F401
+from .foreach_maximum_backward import foreach_maximum_backward  # noqa: F401
 from .fractional_max_pool2d import fractional_max_pool2d, fractional_max_pool2d_backward
 from .fractional_max_pool3d import fractional_max_pool3d
 from .fractional_max_pool3d_backward import fractional_max_pool3d_backward
@@ -758,6 +766,12 @@ from .linalg_lu_factor_ex import linalg_lu_factor_ex, linalg_lu_factor_ex_out
 from .linalg_lu_solve import linalg_lu_solve
 from .linalg_matrix_exp import linalg_matrix_exp, linalg_matrix_exp_out
 from .linalg_matrix_norm import linalg_matrix_norm, linalg_matrix_norm_out
+from .linalg_matrix_rank import (
+    linalg_matrix_rank,
+    linalg_matrix_rank_out,
+    linalg_matrix_rank_tol,
+    linalg_matrix_rank_tol_out,
+)
 from .linalg_multi_dot import linalg_multi_dot_out
 from .linalg_multi_dot_kernel import linalg_multi_dot
 from .linalg_norm import linalg_norm
@@ -857,6 +871,7 @@ from .multi_margin_loss import (
     multi_margin_loss_backward_out,
     multi_margin_loss_out,
 )
+from .multilabel_margin_loss import multilabel_margin_loss
 from .multilabel_margin_loss_forward import multilabel_margin_loss_forward
 from .multinomial import multinomial
 from .multiply import multiply
@@ -1048,6 +1063,11 @@ from .softshrink import softshrink, softshrink_out
 from .sort import sort, sort_stable
 from .sparse_bsc_tensor_unsafe import sparse_bsc_tensor_unsafe  # noqa: F401
 from .sparse_compressed_tensor import sparse_compressed_tensor  # noqa: F401
+from .sparse_coo_tensor_with_dims_and_tensors import (  # noqa: F401
+    sparse_coo_tensor_with_dims_and_tensors,
+    sparse_coo_tensor_with_dims_and_tensors_backward,
+    sparse_coo_tensor_with_dims_and_tensors_out,
+)
 from .sparse_csr_prod import sparse_csr_prod, sparse_csr_prod_out  # noqa: F401
 from .sparse_sampled_addmm import (  # noqa: F401
     sparse_sampled_addmm,
@@ -1145,6 +1165,7 @@ from .square_ import square_
 from .squeeze_copy import squeeze_copy  # noqa: F401
 from .sspaddmm import sspaddmm, sspaddmm_out  # noqa: F401
 from .stack import stack
+from .stage_deepseek_v4_mega_moe_inputs import stage_deepseek_v4_mega_moe_inputs
 from .std import std
 from .std_mean import std_mean_correction  # noqa: F401
 from .sub import sub, sub_, subtract, subtract_
@@ -1493,6 +1514,7 @@ __all__ = [
     "_neg_view_copy_out",
     "_nested_tensor_from_mask",
     "_nested_tensor_from_mask_left_aligned",
+    "_nested_view_from_buffer_backward",
     "_nested_view_from_buffer_copy",
     "_nested_view_from_jagged_copy",
     "_new_zeros_with_same_feature_meta",
@@ -1569,6 +1591,7 @@ __all__ = [
     "adaptive_max_pool3d_backward",
     "add",
     "add_",
+    "add_backward",
     "addbmm",
     "addbmm_",
     "addcdiv",
@@ -1576,6 +1599,7 @@ __all__ = [
     "addcdiv_out",
     "addcmul",
     "addcmul_",
+    "addcmul_backward",
     "addcmul_out",
     "addmm",
     "addmm_",
@@ -1595,6 +1619,7 @@ __all__ = [
     "alpha_dropout",
     "alpha_dropout_",
     "amax",
+    "amax_backward",
     "amin",
     "amin_",
     "aminmax",
@@ -1847,6 +1872,7 @@ __all__ = [
     "fmod_scalar_",
     "fmod_tensor",
     "fmod_tensor_",
+    "foreach_maximum_backward",
     "fractional_max_pool2d",
     "fractional_max_pool2d_backward",
     "fractional_max_pool3d",
@@ -2005,6 +2031,10 @@ __all__ = [
     "linalg_matrix_exp_out",
     "linalg_matrix_norm",
     "linalg_matrix_norm_out",
+    "linalg_matrix_rank",
+    "linalg_matrix_rank_out",
+    "linalg_matrix_rank_tol",
+    "linalg_matrix_rank_tol_out",
     "linalg_multi_dot",
     "linalg_multi_dot_out",
     "linalg_norm",
@@ -2118,6 +2148,7 @@ __all__ = [
     "multi_margin_loss_backward",
     "multi_margin_loss_backward_out",
     "multi_margin_loss_out",
+    "multilabel_margin_loss",
     "multilabel_margin_loss_forward",
     "multinomial",
     "multiply",
@@ -2338,6 +2369,9 @@ __all__ = [
     "softshrink_out",
     "sort",
     "sort_stable",
+    "sparse_coo_tensor_with_dims_and_tensors",
+    "sparse_coo_tensor_with_dims_and_tensors_backward",
+    "sparse_coo_tensor_with_dims_and_tensors_out",
     "sparse_csr_prod",
     "sparse_csr_prod_out",
     "special_bessel_j0",
@@ -2416,6 +2450,7 @@ __all__ = [
     "square_out",
     "squeeze_copy",
     "stack",
+    "stage_deepseek_v4_mega_moe_inputs",
     "std",
     "std_mean_correction",
     "sub",
