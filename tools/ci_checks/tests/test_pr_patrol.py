@@ -1568,6 +1568,52 @@ def test_unittest_required_is_fully_ignored(patrol, kind, result):
     ]
 
 
+@pytest.mark.parametrize("conclusion", ["CANCELLED", "STARTUP_FAILURE"])
+def test_ci_infra_conclusions_are_classified_for_maintainer_triage(patrol, conclusion):
+    from datetime import datetime, timezone
+
+    check = {
+        "__typename": "CheckRun",
+        "name": "backend-tests / nvidia / test",
+        "status": "COMPLETED",
+        "conclusion": conclusion,
+    }
+    pr = classification_pr([check])
+    label, _, failures = patrol.classify_pr(pr, datetime.now(timezone.utc))
+    assert label == "status/ci-infra"
+    assert failures == [f"backend-tests / nvidia / test ({conclusion})"]
+    assert patrol.summarize_checks(pr) == ("failed", "MISSING", failures)
+
+
+@pytest.mark.parametrize("conclusion", ["TIMED_OUT", "ACTION_REQUIRED"])
+def test_timeout_and_approval_are_not_ci_infra(patrol, conclusion):
+    from datetime import datetime, timezone
+
+    check = {
+        "__typename": "CheckRun",
+        "name": "backend-tests / nvidia / test",
+        "status": "COMPLETED",
+        "conclusion": conclusion,
+    }
+    label, _, failures = patrol.classify_pr(
+        classification_pr([check]), datetime.now(timezone.utc)
+    )
+    assert label == "status/ci-failed"
+    assert failures == [f"backend-tests / nvidia / test ({conclusion})"]
+
+
+def test_only_pr_author_can_request_ci_infra(patrol):
+    comments = [
+        {"user": {"login": "reviewer"}, "body": "@github-actions ci-infra"},
+        {"user": {"login": "author"}, "body": "unrelated"},
+    ]
+    assert not patrol.author_requested_ci_infra(comments, "author")
+    comments.append(
+        {"user": {"login": "author"}, "body": "@GitHub-Actions   CI-INFRA please"}
+    )
+    assert patrol.author_requested_ci_infra(comments, "author")
+
+
 def lifecycle_comment(
     patrol,
     activity,
