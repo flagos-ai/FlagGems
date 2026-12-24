@@ -438,7 +438,10 @@ def _pad_right(values: Sequence[int], total: int, fill_value: int) -> list[int]:
 @libentry()
 @triton.jit
 def _roll_flat_kernel(inp_ptr, out_ptr, numel, shift, BLOCK: tl.constexpr):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offsets = (
+        tl.program_id(0).to(tl.int64) * BLOCK
+        + tl.arange(0, BLOCK).to(tl.int64)
+    )
     mask = offsets < numel
     split = numel - shift
     src_offsets = offsets + split
@@ -458,7 +461,10 @@ def _roll_single_dim_kernel(
     dim_stride,
     BLOCK: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offsets = (
+        tl.program_id(0).to(tl.int64) * BLOCK
+        + tl.arange(0, BLOCK).to(tl.int64)
+    )
     mask = offsets < numel
 
     dim_index = (offsets // dim_stride) % dim_size
@@ -472,7 +478,10 @@ def _roll_single_dim_kernel(
 @libentry()
 @triton.jit
 def _roll_last_dim_kernel(inp_ptr, out_ptr, numel, width, shift, BLOCK: tl.constexpr):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offsets = (
+        tl.program_id(0).to(tl.int64) * BLOCK
+        + tl.arange(0, BLOCK).to(tl.int64)
+    )
     mask = offsets < numel
     column = offsets % width
     row_start = offsets - column
@@ -505,7 +514,10 @@ def _roll_multi_dim_kernel(
     DIMS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offsets = (
+        tl.program_id(0).to(tl.int64) * BLOCK
+        + tl.arange(0, BLOCK).to(tl.int64)
+    )
     mask = offsets < numel
     source_offsets = offsets
 
