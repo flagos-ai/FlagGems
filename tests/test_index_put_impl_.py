@@ -271,15 +271,29 @@ def test__index_put_impl__mixed_none_indices(dtype, accumulate):
 
     # 3D interior tensor index: x[:, ids, :] = scalar (Mamba state clearing pattern)
     inp_3d = torch.randn((4, 6, 8), dtype=dtype, device=device)
-    ref_3d = utils.to_reference(inp_3d, upcast=accumulate).clone()
     val_0 = torch.tensor(0.0, dtype=dtype, device=device)
-    torch.ops.aten._index_put_impl_.default(
-        ref_3d,
-        [None, utils.to_reference(ids), None],
-        utils.to_reference(val_0, upcast=accumulate),
-        accumulate,
-        False,
-    )
+    if flag_gems.vendor_name == "ascend":
+        # Native Ascend _index_put_impl_ can interpret the interior index
+        # [None, ids, None] along the trailing axis instead. Use the intended
+        # axis explicitly on an independent CPU copy; ids are unique here.
+        ref_3d = inp_3d.cpu().clone()
+        if accumulate:
+            ref_3d = ref_3d.to(torch.float64)
+        cpu_ids = ids.cpu()
+        cpu_value = val_0.cpu().to(ref_3d.dtype)
+        if accumulate:
+            ref_3d[:, cpu_ids, :] += cpu_value
+        else:
+            ref_3d[:, cpu_ids, :] = cpu_value
+    else:
+        ref_3d = utils.to_reference(inp_3d, upcast=accumulate).clone()
+        torch.ops.aten._index_put_impl_.default(
+            ref_3d,
+            [None, utils.to_reference(ids), None],
+            utils.to_reference(val_0, upcast=accumulate),
+            accumulate,
+            False,
+        )
     flag_gems._index_put_impl_(
         inp_3d, [None, ids, None], val_0, accumulate=accumulate, unsafe=False
     )
