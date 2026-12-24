@@ -16,10 +16,11 @@ import math
 import os
 from contextlib import contextmanager
 
-import flag_gems
 import numpy as np
 import pytest
 import torch
+
+import flag_gems
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -354,7 +355,7 @@ def test_operator_contract_rms_norm_crosses_int32_element_offset():
 
 @pytest.mark.rms_norm
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("width", [17, 4097])
+@pytest.mark.parametrize("width", [1, 17, 4097])
 @pytest.mark.parametrize("with_weight", [False, True])
 def test_review_rms_norm_default_eps_public(dtype, width, with_weight, monkeypatch):
     source = torch.full((2, width), 1e-4, dtype=dtype)

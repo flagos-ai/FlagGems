@@ -19,6 +19,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+
 from flag_gems.ops.rms_norm import rms_norm as default_rms_norm
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -192,12 +193,21 @@ def rms_norm_flat_kernel(
 ):
     pid = ext.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
-    x = tl.load(X + offs).to(tl.float32)
+    if xnumel % BLOCK:
+        mask = offs < xnumel
+        safe_offs = tl.minimum(offs, xnumel - 1)
+        x = tl.load(X + safe_offs).to(tl.float32)
+    else:
+        x = tl.load(X + offs).to(tl.float32)
     rrms = 1.0 / tl.sqrt(x * x + eps)
     w = tl.load(W)
     y = (x * rrms).to(Y.dtype.element_ty) * w
-    tl.store(Y + offs, y)
-    tl.store(INV_RMS + offs, rrms)
+    if xnumel % BLOCK:
+        tl.store(Y + offs, y, mask=mask)
+        tl.store(INV_RMS + offs, rrms, mask=mask)
+    else:
+        tl.store(Y + offs, y)
+        tl.store(INV_RMS + offs, rrms)
 
 
 @libentry()
@@ -459,6 +469,10 @@ def rms_norm_grad_kernel(
     tl.store(dw_ptr, dw_partial, mask=mask)
 
 
+def _exact_tile_width(N):
+    return N > 0 and (N & (N - 1)) == 0
+
+
 def _rms_norm_tile_m(N, M):
     """TILE_M for the unmasked 2D tile kernel, or None if not applicable.
 
@@ -469,6 +483,9 @@ def _rms_norm_tile_m(N, M):
       (1024,1024) tm=32 63-73us    | (4096,4096) tm=16 557-728us
       (10000,256) tm=16 292-318us  (tm=32 does not divide 10000)
     """
+    # tl.arange(0, N) in the 2D kernels must have power-of-two width.
+    if not _exact_tile_width(N):
+        return None
     if N <= 256:
         for cand in (32, 16):
             if M % cand == 0:
@@ -541,7 +558,7 @@ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
                 # _rms_norm_tile_m docstring for the measured table).
                 grid = (M // TILE_M,)
                 rms_norm_tile2d_kernel[grid](y, inv_rms, x, weight, eps, TILE_M, N)
-            elif N <= MULTIROW_N and M >= MULTIROW_M:
+            elif _exact_tile_width(N) and N <= MULTIROW_N and M >= MULTIROW_M:
                 # Small N + many rows, M not divisible by any TILE_M candidate:
                 # batched masked multi-row fallback (correct, slower than the
                 # unmasked tile above, still better than per-row launches).

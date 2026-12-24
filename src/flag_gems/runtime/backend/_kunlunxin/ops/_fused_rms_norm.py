@@ -25,6 +25,7 @@ from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 
 from .rms_norm import (
+    _exact_tile_width,
     _row_block_size,
     rms_norm_backward,
     rms_norm_flat_kernel,
@@ -55,6 +56,8 @@ SMALL_SHAPE_LIMIT = 16384
 
 def _fused_tile_m(N, M):
     """TILE_M for the unmasked 2D tile kernel, or None if not applicable."""
+    if not _exact_tile_width(N):
+        return None
     if N <= 256:
         for cand in (32, 16):
             if M % cand == 0:
@@ -119,7 +122,7 @@ def _fused_rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
                 rms_norm_tile2d_kernel[(M // TILE_M,)](
                     y, inv_rms, x, weight, eps, TILE_M, N
                 )
-            elif N <= MULTIROW_N and M >= MULTIROW_M:
+            elif _exact_tile_width(N) and N <= MULTIROW_N and M >= MULTIROW_M:
                 TILE_M = builtins.max(1, TILE_BUDGET // N)
                 rms_norm_multirow_kernel[(triton.cdiv(M, TILE_M),)](
                     y, inv_rms, x, weight, M, eps, TILE_M, N

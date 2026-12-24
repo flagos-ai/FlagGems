@@ -14,10 +14,11 @@
 
 import math
 
-import flag_gems
 import pytest
 import torch
 import torch.nn.functional as F
+
+import flag_gems
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -103,6 +104,15 @@ LAYER_NORM_FORWARD_SHAPES = LAYER_NORM_SHAPES + LAYER_NORM_MEDIUM_SHAPES
 LAYER_NORM_BACKWARD_CASES = [(shape, shape[1:]) for shape in LAYER_NORM_SHAPES]
 
 
+def _layer_norm_reference(tensor, upcast=False):
+    # PTPU native normalization rejects the statistics/training path.
+    # Keep the candidate on Sunrise and use the independent CPU reference.
+    if flag_gems.vendor_name == "sunrise" and tensor is not None:
+        ref = tensor.cpu()
+        return ref.to(torch.float64) if upcast else ref
+    return utils.to_reference(tensor, upcast)
+
+
 @pytest.mark.native_layer_norm
 # Cover one-, two-, and three-dimensional normalized suffixes of equal size.
 @pytest.mark.parametrize(
@@ -135,10 +145,10 @@ def test_native_layer_norm(shape, normalized_shape, dtype, affine, caplog):
     eps = 1e-5
 
     ref_result = torch.ops.aten.native_layer_norm.default(
-        utils.to_reference(inp, True),
+        _layer_norm_reference(inp, True),
         normalized_shape,
-        utils.to_reference(weight, True),
-        utils.to_reference(bias, True),
+        _layer_norm_reference(weight, True),
+        _layer_norm_reference(bias, True),
         eps,
     )
 
@@ -192,9 +202,9 @@ def test_layer_norm(shape, dtype, wb_none):
         res_bias = torch.randn(shape[1:], dtype=dtype, device=flag_gems.device)
     eps = 1e-5
 
-    ref_inp = utils.to_reference(res_inp, True)
-    ref_weight = utils.to_reference(res_weight, True)
-    ref_bias = utils.to_reference(res_bias, True)
+    ref_inp = _layer_norm_reference(res_inp, True)
+    ref_weight = _layer_norm_reference(res_weight, True)
+    ref_bias = _layer_norm_reference(res_bias, True)
 
     ref_out = torch.layer_norm(
         ref_inp,
@@ -227,10 +237,10 @@ def test_layer_norm_fp32_affine(shape, dtype):
     weight = torch.randn(shape[-1], device=flag_gems.device, dtype=torch.float32)
     bias = torch.randn_like(weight)
     ref = torch.nn.functional.layer_norm(
-        utils.to_reference(inp, True),
+        _layer_norm_reference(inp, True),
         (shape[-1],),
-        utils.to_reference(weight, True),
-        utils.to_reference(bias, True),
+        _layer_norm_reference(weight, True),
+        _layer_norm_reference(bias, True),
         1e-6,
     )
     result, _, _ = flag_gems.layer_norm(inp, (shape[-1],), weight, bias, 1e-6)
@@ -247,9 +257,9 @@ def test_native_layer_norm_statistics(shape, dtype):
     res_weight = torch.randn(normalized_shape, dtype=dtype, device=flag_gems.device)
     res_bias = torch.randn(normalized_shape, dtype=dtype, device=flag_gems.device)
 
-    ref_inp = utils.to_reference(res_inp, True)
-    ref_weight = utils.to_reference(res_weight, True)
-    ref_bias = utils.to_reference(res_bias, True)
+    ref_inp = _layer_norm_reference(res_inp, True)
+    ref_weight = _layer_norm_reference(res_weight, True)
+    ref_bias = _layer_norm_reference(res_bias, True)
     ref_out, ref_mean, ref_rstd = torch.ops.aten.native_layer_norm(
         ref_inp,
         normalized_shape,
@@ -323,12 +333,12 @@ def test_layer_norm_backward(monkeypatch, shape, normalized_shape, dtype, wb_non
         1e-5,
     )
 
-    ref_inp = utils.to_reference(res_inp, True)
-    ref_grad = utils.to_reference(res_grad, True)
-    ref_mean = utils.to_reference(res_mean, True)
-    ref_rstd = utils.to_reference(res_rstd, True)
-    ref_weight = utils.to_reference(res_weight, True)
-    ref_bias = utils.to_reference(res_bias, True)
+    ref_inp = _layer_norm_reference(res_inp, True)
+    ref_grad = _layer_norm_reference(res_grad, True)
+    ref_mean = _layer_norm_reference(res_mean, True)
+    ref_rstd = _layer_norm_reference(res_rstd, True)
+    ref_weight = _layer_norm_reference(res_weight, True)
+    ref_bias = _layer_norm_reference(res_bias, True)
 
     (
         ref_in_grad,
@@ -414,12 +424,12 @@ def _test_layer_norm_backward_case(
         1e-5,
     )
 
-    ref_inp = utils.to_reference(res_inp, True)
-    ref_grad = utils.to_reference(res_grad, True)
-    ref_mean = utils.to_reference(res_mean, True)
-    ref_rstd = utils.to_reference(res_rstd, True)
-    ref_weight = utils.to_reference(res_weight, True)
-    ref_bias = utils.to_reference(res_bias, True)
+    ref_inp = _layer_norm_reference(res_inp, True)
+    ref_grad = _layer_norm_reference(res_grad, True)
+    ref_mean = _layer_norm_reference(res_mean, True)
+    ref_rstd = _layer_norm_reference(res_rstd, True)
+    ref_weight = _layer_norm_reference(res_weight, True)
+    ref_bias = _layer_norm_reference(res_bias, True)
     (
         ref_in_grad,
         ref_weight_grad,
@@ -489,15 +499,15 @@ def test_layer_norm_backward_from_forward(shape, normalized_shape, dtype, wb_non
     # Direct backward tests use an upcast reference with shared forward statistics.
     # Keep this forward/backward reference in the input dtype so existing
     # forward rounding is not attributed to the backward implementation.
-    ref_inp = utils.to_reference(res_inp.detach().clone()).requires_grad_()
-    ref_grad = utils.to_reference(res_grad)
+    ref_inp = _layer_norm_reference(res_inp.detach().clone()).requires_grad_()
+    ref_grad = _layer_norm_reference(res_grad)
     ref_weight = (
-        utils.to_reference(res_weight.detach().clone()).requires_grad_()
+        _layer_norm_reference(res_weight.detach().clone()).requires_grad_()
         if res_weight is not None
         else None
     )
     ref_bias = (
-        utils.to_reference(res_bias.detach().clone()).requires_grad_()
+        _layer_norm_reference(res_bias.detach().clone()).requires_grad_()
         if res_bias is not None
         else None
     )
@@ -536,13 +546,13 @@ def test_layer_norm_backward_from_forward(shape, normalized_shape, dtype, wb_non
         # attributed to the backward kernel instead of the reference.
         ref_in_grad, ref_weight_grad, ref_bias_grad = (
             torch.ops.aten.native_layer_norm_backward(
-                utils.to_reference(res_grad, True),
-                utils.to_reference(res_inp, True),
+                _layer_norm_reference(res_grad, True),
+                _layer_norm_reference(res_inp, True),
                 normalized_shape,
-                utils.to_reference(res_mean, True),
-                utils.to_reference(res_rstd, True),
-                utils.to_reference(res_weight, True),
-                utils.to_reference(res_bias, True),
+                _layer_norm_reference(res_mean, True),
+                _layer_norm_reference(res_rstd, True),
+                _layer_norm_reference(res_weight, True),
+                _layer_norm_reference(res_bias, True),
                 [True, not wb_none, not wb_none],
             )
         )
@@ -803,13 +813,13 @@ def test_layer_norm_saved_statistics_backward(shape, norm, dtype):
         grad, tensor, norm, mean, rstd, weight, bias, (True, True, True)
     )
     expected = torch.ops.aten.native_layer_norm_backward(
-        utils.to_reference(grad, True),
-        utils.to_reference(tensor, True),
+        _layer_norm_reference(grad, True),
+        _layer_norm_reference(tensor, True),
         norm,
-        utils.to_reference(mean, True),
-        utils.to_reference(rstd, True),
-        utils.to_reference(weight, True),
-        utils.to_reference(bias, True),
+        _layer_norm_reference(mean, True),
+        _layer_norm_reference(rstd, True),
+        _layer_norm_reference(weight, True),
+        _layer_norm_reference(bias, True),
         (True, True, True),
     )
     for actual_grad, expected_grad in zip(actual, expected):
@@ -852,10 +862,10 @@ def test_native_layer_norm_fp32_statistics(shape, dtype):
     bias = torch.randn_like(weight)
 
     _, ref_mean, ref_rstd = torch.ops.aten.native_layer_norm(
-        utils.to_reference(inp, True),
+        _layer_norm_reference(inp, True),
         normalized_shape,
-        utils.to_reference(weight, True),
-        utils.to_reference(bias, True),
+        _layer_norm_reference(weight, True),
+        _layer_norm_reference(bias, True),
         1e-5,
     )
     _, res_mean, res_rstd = flag_gems.native_layer_norm(
@@ -881,10 +891,10 @@ def test_layer_norm_nvidia_paths(shape, dtype):
     bias = torch.randn_like(weight)
 
     ref_out = torch.layer_norm(
-        utils.to_reference(inp, True),
+        _layer_norm_reference(inp, True),
         normalized_shape,
-        weight=utils.to_reference(weight, True),
-        bias=utils.to_reference(bias, True),
+        weight=_layer_norm_reference(weight, True),
+        bias=_layer_norm_reference(bias, True),
         eps=1e-5,
     )
     res_out, mean, rstd = flag_gems.layer_norm(
@@ -910,10 +920,10 @@ def test_layer_norm_fp32_affine_noncontiguous(shape, dtype):
     bias = torch.randn_like(weight)
 
     ref_out = torch.nn.functional.layer_norm(
-        utils.to_reference(inp, True),
+        _layer_norm_reference(inp, True),
         (shape[-1],),
-        utils.to_reference(weight, True),
-        utils.to_reference(bias, True),
+        _layer_norm_reference(weight, True),
+        _layer_norm_reference(bias, True),
         1e-6,
     )
     res_out, _, _ = flag_gems.layer_norm(inp, (shape[-1],), weight, bias, 1e-6)

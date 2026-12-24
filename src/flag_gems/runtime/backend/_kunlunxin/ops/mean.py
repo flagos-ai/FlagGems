@@ -18,6 +18,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+
 from flag_gems.ops.mean import _mean_dtype
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
