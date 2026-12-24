@@ -20,7 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry, pointwise_dynamic
+from flag_gems.utils import libentry, pointwise_dynamic, tl_extra_shim
 
 logger = logging.getLogger(__name__)
 
@@ -93,9 +93,8 @@ def sinh_twoexp16_flat_kernel(
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def sinh_kernel(x):
-    # sinh(x) = (exp(x) - exp(-x)) / 2
     x_f32 = x.to(tl.float32)
-    return (tl.exp(x_f32) - tl.exp(-x_f32)) * 0.5
+    return tl_extra_shim.sinh(x_f32)
 
 
 def _choose_block(N_total, itemsize):

@@ -27,12 +27,6 @@ launch grid never exceeds the 65535 core-dim limit.
 import logging
 
 import torch
-
-try:  # torch_npu must be imported before triton on the Ascend backend
-    import torch_npu  # noqa: F401
-except Exception:  # pragma: no cover - only relevant on non-Ascend hosts
-    pass
-
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl

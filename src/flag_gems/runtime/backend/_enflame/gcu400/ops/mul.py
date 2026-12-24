@@ -149,7 +149,14 @@ def mul_scalar_kernel(
         mask = offsets < n_elements
         x = tl.load(x_ptr + offsets, mask=mask)
         x = _widen_fp8(x, x_ptr.dtype.element_ty)
-        out = x & scalar if IS_BOOL else x * scalar
+        if IS_BOOL:
+            out = x & scalar
+        elif (x_ptr.dtype.element_ty == tl.float16) | (
+            x_ptr.dtype.element_ty == tl.bfloat16
+        ):
+            out = (x.to(tl.float32) * scalar).to(x.dtype)
+        else:
+            out = x * scalar
         tl.store(output_ptr + offsets, out, mask=mask)
 
 
@@ -670,13 +677,27 @@ def mul_scalar_contig_kernel(
         if EVEN:
             x = tl.load(x_ptr + offsets)
             x = _widen_fp8(x, x_ptr.dtype.element_ty)
-            out = x & scalar if IS_BOOL else x * scalar
+            if IS_BOOL:
+                out = x & scalar
+            elif (x_ptr.dtype.element_ty == tl.float16) | (
+                x_ptr.dtype.element_ty == tl.bfloat16
+            ):
+                out = (x.to(tl.float32) * scalar).to(x.dtype)
+            else:
+                out = x * scalar
             tl.store(output_ptr + offsets, out)
         else:
             mask = offsets < n_elements
             x = tl.load(x_ptr + offsets, mask=mask)
             x = _widen_fp8(x, x_ptr.dtype.element_ty)
-            out = x & scalar if IS_BOOL else x * scalar
+            if IS_BOOL:
+                out = x & scalar
+            elif (x_ptr.dtype.element_ty == tl.float16) | (
+                x_ptr.dtype.element_ty == tl.bfloat16
+            ):
+                out = (x.to(tl.float32) * scalar).to(x.dtype)
+            else:
+                out = x * scalar
             tl.store(output_ptr + offsets, out, mask=mask)
 
 
