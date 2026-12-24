@@ -875,6 +875,35 @@ def test_foreach_add_fp16_common_scalar_matches_scalar_list(scalar):
 
 
 @pytest.mark.foreach_copy_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend single-copy provider contract"
+)
+def test_ascend_foreach_copy_uses_registered_provider(monkeypatch):
+    module = importlib.import_module("flag_gems.ops._foreach_binary")
+    provider = flag_gems.copy_
+    calls = []
+
+    def counted(dst, src, non_blocking=False):
+        calls.append((dst.shape, non_blocking))
+        return provider(dst, src, non_blocking=non_blocking)
+
+    def unsupported_group(*args, **kwargs):
+        pytest.fail("Ascend selected the unsupported grouped copy compiler path")
+
+    monkeypatch.setattr(flag_gems, "copy_", counted)
+    monkeypatch.setattr(module, "_group_kernel", unsupported_group)
+    sources = [torch.arange(n, dtype=torch.float16) for n in (128, 7, 24)]
+    srcs = [source.to(flag_gems.device) for source in sources]
+    dsts = [torch.empty_like(source) for source in srcs]
+    before = [dst._version for dst in dsts]
+    assert module.foreach_copy_(dsts, srcs) is None
+    assert calls == [(source.shape, False) for source in sources]
+    assert [dst._version - version for dst, version in zip(dsts, before)] == [1] * 3
+    for dst, source in zip(dsts, sources):
+        utils.gems_assert_equal(dst, source)
+
+
+@pytest.mark.foreach_copy_
 @pytest.mark.parametrize("count", [1, 16, 17, 35])
 @pytest.mark.parametrize(
     "dtype",
