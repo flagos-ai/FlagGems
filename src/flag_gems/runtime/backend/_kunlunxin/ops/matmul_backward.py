@@ -31,11 +31,13 @@ rounded once, exactly like the upcast path.
 
 Tiling is exact: the kernels load/store full tiles without masks (TritonXPU
 mis-lowers masked loads/stores whose addresses leave the allocation), so the
-fast path only runs when the M/N/K of both products are multiples of the
-selected block sizes. Everything else -- ragged shapes, other dtypes (bf16's
-``tl.trans`` dot miscompiles at 128/256-tile width), vectors and broadcast
-batches -- keeps the generic semantics (including its fp32 upcast, which the
-broadcast reductions need for accuracy).
+fast path only runs when the M/N/K of both products are positive multiples of
+the selected block sizes. Empty inputs (any zero extent) are handled as
+explicit zero/empty gradients because the XPU compiler leaves the accumulator
+undefined for a zero-trip K loop. Everything else -- ragged shapes, other
+dtypes (bf16's ``tl.trans`` dot miscompiles at 128/256-tile width), vectors and
+broadcast batches -- keeps the generic semantics (including its fp32 upcast,
+which the broadcast reductions need for accuracy).
 """
 
 import logging
@@ -172,6 +174,8 @@ def _fast_path_config(self, other, grad):
 
     m, k = self.shape
     n = other.shape[1]
+    if m == 0 or k == 0 or n == 0:
+        return None
     # grad_self: (m, k) = grad (m, n) @ other (k, n)^T, contraction n
     # grad_other: (k, n) = self (m, k)^T @ grad (m, n), contraction m
     cfg_self = _block_config(m, k, self.dtype)
@@ -234,8 +238,55 @@ def _matmul_backward_2d(grad, self, other, mask, cfg):
     return grad_self, grad_other
 
 
+def _empty_matmul_grad_shapes_match(grad, self, other):
+    """Whether ``grad`` has the forward ``matmul(self, other)`` shape."""
+    dim_self, dim_other = self.dim(), other.dim()
+    if dim_self == 0 or dim_other == 0:
+        return False
+    a = self.unsqueeze(-2) if dim_self == 1 else self
+    b = other.unsqueeze(-1) if dim_other == 1 else other
+    if a.shape[-1] != b.shape[-2]:
+        return False
+    try:
+        batch = torch.broadcast_shapes(a.shape[:-2], b.shape[:-2])
+    except RuntimeError:
+        return False
+    tail = []
+    if dim_self != 1:
+        tail.append(a.shape[-2])
+    if dim_other != 1:
+        tail.append(b.shape[-1])
+    return tuple(grad.shape) == tuple(batch) + tuple(tail)
+
+
+def _matmul_backward_zero_extent(self, other, mask):
+    """Explicit zero/empty gradients when an operand or grad is empty.
+
+    A zero extent makes every gradient either empty or an all-zero tensor.
+    The tiled GEMM kernels (and the vendor ``mm`` fallback) cannot produce the
+    empty sum when K == 0 because the XPU compiler leaves the accumulator
+    undefined for a zero-trip K loop, so materialise the result directly.
+    """
+    need_self, need_other = bool(mask[0]), bool(mask[1])
+    grad_self = grad_other = None
+    device = self.device
+    with torch_device_fn.device(device):
+        if need_self:
+            grad_self = torch.zeros(self.shape, dtype=self.dtype, device=device)
+        if need_other:
+            grad_other = torch.zeros(other.shape, dtype=other.dtype, device=device)
+    return grad_self, grad_other
+
+
 def matmul_backward(grad, self, other, mask):
     logger.debug("GEMS_KUNLUNXIN MATMUL_BACKWARD")
+    if (
+        self.dtype in (torch.float16, torch.float32, torch.bfloat16)
+        and self.dtype == other.dtype == grad.dtype
+        and (self.numel() == 0 or other.numel() == 0 or grad.numel() == 0)
+        and _empty_matmul_grad_shapes_match(grad, self, other)
+    ):
+        return _matmul_backward_zero_extent(self, other, mask)
     cfg = _fast_path_config(self, other, grad)
     if cfg is None:
         return _generic_matmul_backward(grad, self, other, mask)
