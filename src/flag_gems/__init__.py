@@ -3275,6 +3275,7 @@ _FULL_CONFIG = (
             (f"Autograd{backend_info.dispatch_key}",),
         )
         if vendor_name == "nvidia"
+        and getattr(special_log_ndtr, "attaches_autograd", False)
         else ("special_log_ndtr", special_log_ndtr)
     ),
     ("special_log_softmax", special_log_softmax),

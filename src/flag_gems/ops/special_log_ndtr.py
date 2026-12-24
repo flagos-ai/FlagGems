@@ -96,19 +96,21 @@ def _special_log_ndtr_backward_kernel(
     result_stride: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = idx < n
-    grad_offset = (
-        idx if grad_stride is None else strided_offset(idx, shape, grad_stride)
-    )
-    grad = tl.load(grad_ptr + grad_offset, mask, other=0.0)
-    x_offset = idx if x_stride is None else strided_offset(idx, shape, x_stride)
-    x = tl.load(x_ptr + x_offset, mask, other=0.0)
-    result_offset = (
-        idx if result_stride is None else strided_offset(idx, shape, result_stride)
-    )
-    result = tl.load(result_ptr + result_offset, mask, other=0.0)
-    tl.store(out_ptr + idx, _special_log_ndtr_derivative(grad, x, result), mask)
+    start = tl.program_id(0).to(tl.int64) * BLOCK
+    for base in range(start, n, tl.num_programs(0) * BLOCK):
+        idx = base + tl.arange(0, BLOCK)
+        mask = idx < n
+        grad_offset = (
+            idx if grad_stride is None else strided_offset(idx, shape, grad_stride)
+        )
+        grad = tl.load(grad_ptr + grad_offset, mask, other=0.0)
+        x_offset = idx if x_stride is None else strided_offset(idx, shape, x_stride)
+        x = tl.load(x_ptr + x_offset, mask, other=0.0)
+        result_offset = (
+            idx if result_stride is None else strided_offset(idx, shape, result_stride)
+        )
+        result = tl.load(result_ptr + result_offset, mask, other=0.0)
+        tl.store(out_ptr + idx, _special_log_ndtr_derivative(grad, x, result), mask)
 
 
 def _special_log_ndtr_backward(grad, x, result):
@@ -116,7 +118,7 @@ def _special_log_ndtr_backward(grad, x, result):
     n = grad.numel()
     if n:
         with torch_device_fn.device(grad.device):
-            _special_log_ndtr_backward_kernel[(triton.cdiv(n, 1024),)](
+            _special_log_ndtr_backward_kernel[(min(triton.cdiv(n, 1024), 65535),)](
                 grad,
                 x,
                 result,
@@ -131,6 +133,32 @@ def _special_log_ndtr_backward(grad, x, result):
     return out
 
 
+@pointwise_dynamic(num_outputs=2, promotion_methods=[(0, "DEFAULT"), (0, "DEFAULT")])
+@triton.jit
+def _special_log_ndtr_double_backward(gg, grad, x, result):
+    scale = -gg * _special_log_ndtr_derivative(grad, x, result)
+    return scale * x, scale
+
+
+class _SpecialLogNdtrBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, grad, x, result):
+        ctx.save_for_backward(grad, x, result)
+        return _special_log_ndtr_backward(grad, x, result)
+
+    @staticmethod
+    def backward(ctx, gg):
+        grad, x, result = ctx.saved_tensors
+        gg = gg.resolve_neg()
+        dg = (
+            _special_log_ndtr_backward(gg, x, result)
+            if ctx.needs_input_grad[0]
+            else None
+        )
+        dx, dy = _special_log_ndtr_double_backward(gg, grad, x, result)
+        return dg, dx, dy
+
+
 class _SpecialLogNdtrFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x):
@@ -139,14 +167,17 @@ class _SpecialLogNdtrFunction(torch.autograd.Function):
         return result
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
     def backward(ctx, grad):
         x, result = ctx.saved_tensors
+        grad = grad.resolve_neg()
+        if torch.is_grad_enabled():
+            return _SpecialLogNdtrBackward.apply(grad, x, result)
         return _special_log_ndtr_backward(grad, x, result)
 
 
 def special_log_ndtr(A):
     logger.debug("GEMS SPECIAL_LOG_NDTR")
+    A = A.resolve_neg()
     if A.dtype not in (torch.float32,):
         raise ValueError("special_log_ndtr only supports float32")
     if A.requires_grad and torch.is_grad_enabled():
