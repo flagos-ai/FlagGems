@@ -104,6 +104,21 @@ def _minimum_fn(a, b):
 
 
 @triton.jit
+def _pow_slow(base, exponent):
+    result = _pow(base.to(tl.float32), exponent.to(tl.float32))
+    # Do not rely on a backend pow intrinsic to implement these ATen
+    # identities for non-finite values. Use the original operand values:
+    # rounding a nearby base to one or a tiny exponent to zero is not an
+    # identity, and the existing fp32 arithmetic otherwise stays unchanged.
+    identity = (base == 1) | (exponent == 0)
+    if exponent.dtype.is_floating():
+        identity = identity | (
+            (base == -1) & ((exponent == float("inf")) | (exponent == -float("inf")))
+        )
+    return tl.where(identity, 1.0, result)
+
+
+@triton.jit
 def _pow_fn(a, b):
     # The shim's ``pow`` needs floating point operands; integral foreach pow is
     # promoted by the executor before the call, so the cast here only affects
@@ -186,11 +201,11 @@ def _pow_fn(a, b):
         if tl.min(af) >= 1.1754943508222875e-38:
             r = tl.where((af == 1.0) | (bf == 0.0), 1.0, tl.exp2(tl.log2(af) * bf))
         else:
-            r = _pow(af, bf)
+            r = _pow_slow(a, b)
     else:
-        # Integral results use ``powf`` unchanged: the last-bit difference
-        # changes the value once truncated to an integer.
-        r = _pow(af, bf)
+        # Keep the existing integral conversion and final truncation;
+        # only exact mathematical identities are handled separately.
+        r = _pow_slow(a, b)
     return r
 
 
@@ -210,9 +225,9 @@ def _rpow_fn(a, b):
         if bf >= 1.1754943508222875e-38:
             r = tl.where((bf == 1.0) | (af == 0.0), 1.0, tl.exp2(tl.log2(bf) * af))
         else:
-            r = _pow(bf, af)
+            r = _pow_slow(b, a)
     else:
-        r = _pow(bf, af)
+        r = _pow_slow(b, a)
     return r
 
 
