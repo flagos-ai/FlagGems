@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.triton_lang_extension import fmod
 
 logger = logging.getLogger(__name__)
 
@@ -67,11 +68,24 @@ def rem_st(x, y):
 )
 @triton.jit
 def remainder_backward_kernel(grad_output, self, other):
-    # div_rn matches aten::div's correctly rounded quotient before floor.
-    if (self.dtype == tl.float64) | (other.dtype == tl.float64):
-        quotient = tl.floor(self.to(tl.float64) / other.to(tl.float64))
-    else:
-        quotient = tl.floor(tl.math.div_rn(self.to(tl.float32), other.to(tl.float32)))
+    # ATen uses floor division with fmod correction, which differs from
+    # floor(x / y) when a quotient just below an integer rounds up to it.
+    dtype: tl.constexpr = (
+        tl.float64
+        if (self.dtype == tl.float64) | (other.dtype == tl.float64)
+        else tl.float32
+    )
+    x = self.to(dtype)
+    y = other.to(dtype)
+    rem = fmod(x, y)
+    div = (x - rem) / y
+    div = tl.where((rem != 0) & ((rem < 0) != (y < 0)), div - 1, div)
+    quotient = tl.floor(div)
+    quotient = tl.where(div - quotient > 0.5, quotient + 1, quotient)
+    ratio = x / y
+    quotient = tl.where(div == 0, ratio * 0.0, quotient)
+    quotient = tl.where(y == 0, ratio, quotient)
+    quotient = quotient.to((self + other).dtype)
     return grad_output, -grad_output * quotient
 
 

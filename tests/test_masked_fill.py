@@ -197,6 +197,14 @@ def test_masked_fill_precise_scalar_and_complex(dtype):
         and flag_gems.vendor_name == "mthreads"
     ):
         pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    if (
+        dtype in (torch.float64, torch.complex128)
+        and flag_gems.vendor_name == "enflame"
+    ):
+        pytest.skip(
+            "enflame GCU400 has no native FP64 arithmetic; "
+            "device transfer narrows Double to Float so exact FP64 fill is unreachable"
+        )
     value = 1.0000000000001 if not dtype.is_complex else 1.0000000000001 + 2j
     source = torch.tensor([3, 4, 5], dtype=dtype)
     mask_cpu = torch.tensor([True, False, True])
