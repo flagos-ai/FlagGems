@@ -477,6 +477,7 @@ from .convert_indices_from_csr_to_coo import (  # noqa: F401
 from .convert_indices_from_csr_to_coo_out import (  # noqa: F401
     _convert_indices_from_csr_to_coo_out,
 )
+from .convolution import convolution  # noqa: F401
 from .convolution_double_backward import _convolution_double_backward  # noqa: F401
 from .convolution_overrideable_backward import convolution_overrideable_backward
 from .copy import copy, copy_
