@@ -23,6 +23,17 @@ ceil_backward:
     - [4096, 4096]
   shape_desc: backward input shape
 
+# This platform file replaces the generic benchmark/core_shapes.yaml entirely,
+# so the master cat_backward entry must be mirrored here. The benchmark builds
+# the second input as (shape[0] + 1, shape[1]); keep the 2-D master shapes.
+cat_backward:
+  shapes:
+    - [1, 64]
+    - [64, 64]
+    - [1024, 64]
+    - [8192, 64]
+  shape_desc: backward input shape
+
 # The generic benchmark/core_shapes.yaml has dedicated atan_backward cases.
 # This platform file replaces that file wholesale, so without an explicit
 # entry the benchmark falls back to the generic ``Benchmark`` class shapes and
