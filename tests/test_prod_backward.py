@@ -457,6 +457,44 @@ def test_product_single_zero_against_float64_derivative(value):
 
 @pytest.mark.prod
 @pytest.mark.prod_backward
+@pytest.mark.parametrize("dim", [None, -1])
+@pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.parametrize("shape, zero_idx", [(255, 0), (256, 253), (257, 256)])
+def test_product_single_zero_short_row_positions(dim, strided, shape, zero_idx):
+    # Exact binary16 values with an independently computed exclusive product.
+    # A near-tail nonzero derivative in a single-zero row must be exactly zero.
+    reference_input = torch.full((shape,), 1.0009765625, dtype=torch.float64)
+    reference_input[zero_idx] = 0
+    grad = 0.75
+    reference = torch.zeros_like(reference_input, dtype=torch.float16)
+    reference[zero_idx] = (
+        reference_input[reference_input != 0].prod().to(torch.float16) * grad
+    )
+    host_input = reference_input.to(torch.float16).to(flag_gems.device)
+    if strided:
+        backing = torch.empty(
+            (shape, 2), dtype=host_input.dtype, device=host_input.device
+        )
+        backing[:, 1] = host_input
+        host_input = backing[:, 1]
+    host_input.requires_grad_()
+    output = (
+        flag_gems.prod(host_input)
+        if dim is None
+        else flag_gems.prod_dim(host_input, dim)
+    )
+    (actual,) = torch.autograd.grad(output, host_input, torch.full_like(output, grad))
+    utils.gems_assert_close(
+        actual, utils.to_reference(reference.to(host_input.device)), host_input.dtype
+    )
+    # A tolerance on the complementary rows would hide stray writes.
+    actual_cpu = actual.cpu()
+    mask = torch.arange(shape) != zero_idx
+    utils.gems_assert_equal(actual_cpu[mask], torch.zeros_like(actual_cpu[mask]))
+
+
+@pytest.mark.prod
+@pytest.mark.prod_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("dim", [None, -1])
 @pytest.mark.parametrize("zeros", [0, 1, 2])

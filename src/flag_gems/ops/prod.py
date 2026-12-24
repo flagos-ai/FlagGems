@@ -439,6 +439,32 @@ def make_product_plan(inp, dim, keepdim):
         out = torch.empty(shape, dtype=dtype, device=device)
         if not x.numel():
             return out
+        # XPU short singleton rows do not need a scan or a prefix allocation.
+        # Cap the independent reductions' per-program work at 4 * 512 values;
+        # larger or batched rows retain the existing linear-work scan.
+        if runtime.device.vendor_name == "kunlunxin" and rows == 1 and n <= 512:
+            from flag_gems.runtime.backend._kunlunxin.ops.prod_backward import (
+                _product_gradient_short_row,
+            )
+
+            with torch_device_fn.device(device):
+                _product_gradient_short_row[(triton.cdiv(n, 4),)](
+                    x,
+                    grad,
+                    y,
+                    zeros,
+                    out,
+                    n,
+                    rsh,
+                    tuple(x.stride(i) for i in dims),
+                    ors,
+                    dim is None,
+                    triton.next_power_of_2(n),
+                    4,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
+            return out
         prefix = torch.empty(shape, dtype=dtype, device=device)
         gos = (
             tuple((grad.stride(i) for i in outer)) if keepdim else tuple(grad.stride())
