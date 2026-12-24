@@ -662,6 +662,20 @@ def _binary_wide_body(
     tl.store(out_ptr + idx, _binary_pack4(r0, r1, r2, r3), mask=mask)
 
 
+# Ascend's Triton-to-Linalg lowering cannot reinterpret an i1 pointer loaded
+# from integer metadata as an i8 pointer. Use the bool storage's native byte
+# representation, as the existing Ascend pointwise/foreach providers do.
+_ASCEND_BOOL_BYTE_STORAGE = tl.constexpr(_runtime_device.vendor_name == "ascend")
+
+
+@triton.jit
+def _binary_storage_pointer(raw, DT: tl.constexpr):
+    if _ASCEND_BOOL_BYTE_STORAGE and DT == tl.int1:
+        return raw.to(tl.pointer_type(tl.uint8))
+    else:
+        return raw.to(tl.pointer_type(DT))
+
+
 @triton.jit
 def _binary_narrow_body(
     a_raw,
@@ -683,19 +697,24 @@ def _binary_narrow_body(
     """
     offset = tl.program_id(1) * BLOCK
 
-    a_ptr = a_raw.to(tl.pointer_type(A_DT))
-    b_ptr = b_raw.to(tl.pointer_type(B_DT))
-    out_ptr = out_raw.to(tl.pointer_type(OUT_DT))
+    a_ptr = _binary_storage_pointer(a_raw, A_DT)
+    b_ptr = _binary_storage_pointer(b_raw, B_DT)
+    out_ptr = _binary_storage_pointer(out_raw, OUT_DT)
 
     idx = offset + tl.arange(0, BLOCK)
     mask = idx < n_elements
-    a = tl.load(a_ptr + idx, mask=mask, other=0)
+    # Restore the logical dtype before promotion or alpha scaling. In
+    # particular, bool arithmetic must still reach the original int1 math.
+    a = tl.load(a_ptr + idx, mask=mask, other=0).to(A_DT)
     if B_SCALAR:
-        b = tl.load(b_ptr)
+        b = tl.load(b_ptr).to(B_DT)
     else:
-        b = tl.load(b_ptr + idx, mask=mask, other=0)
+        b = tl.load(b_ptr + idx, mask=mask, other=0).to(B_DT)
     b = (b * ALPHA).to(OUT_DT) if ALPHA != 1 else b.to(OUT_DT)
-    tl.store(out_ptr + idx, fn(a.to(OUT_DT), b).to(OUT_DT), mask=mask)
+    result = fn(a.to(OUT_DT), b).to(OUT_DT)
+    if _ASCEND_BOOL_BYTE_STORAGE and OUT_DT == tl.int1:
+        result = result.to(tl.uint8)
+    tl.store(out_ptr + idx, result, mask=mask)
 
 
 @triton.jit
@@ -879,8 +898,8 @@ def _binary_scalar_narrow_body(
     t = tl.program_id(0)
     offset = tl.program_id(1) * BLOCK
 
-    a_ptr = a_raw.to(tl.pointer_type(A_DT))
-    out_ptr = out_raw.to(tl.pointer_type(OUT_DT))
+    a_ptr = _binary_storage_pointer(a_raw, A_DT)
+    out_ptr = _binary_storage_pointer(out_raw, OUT_DT)
     if SCALAR_BY_VALUE:
         s = scalar_value.to(S_DT)
     else:
@@ -890,8 +909,11 @@ def _binary_scalar_narrow_body(
 
     idx = offset + tl.arange(0, BLOCK)
     mask = idx < n_elements
-    a = tl.load(a_ptr + idx, mask=mask, other=0)
-    tl.store(out_ptr + idx, fn(a.to(OUT_DT), s.to(OUT_DT)).to(OUT_DT), mask=mask)
+    a = tl.load(a_ptr + idx, mask=mask, other=0).to(A_DT)
+    result = fn(a.to(OUT_DT), s.to(OUT_DT)).to(OUT_DT)
+    if _ASCEND_BOOL_BYTE_STORAGE and OUT_DT == tl.int1:
+        result = result.to(tl.uint8)
+    tl.store(out_ptr + idx, result, mask=mask)
 
 
 @triton.jit
