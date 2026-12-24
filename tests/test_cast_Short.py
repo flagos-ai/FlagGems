@@ -107,7 +107,9 @@ def test_cast_Short_strided(dtype, layout):
 
 
 @pytest.mark.cast_Short
-@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+@pytest.mark.parametrize(
+    "dtype", [torch.complex64, pytest.param(torch.complex128, marks=_SKIP_FP64)]
+)
 @pytest.mark.parametrize("conjugated", [False, True])
 def test_cast_Short_complex_real_component(dtype, conjugated):
     # Nonzero imaginary parts must not contribute to the int16 result.

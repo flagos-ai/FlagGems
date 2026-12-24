@@ -139,6 +139,15 @@ nll_loss_forward_backward:
     - [2048, 1024]
   shape_desc: "N, C"
 
+# benchmark/test_nll_loss2d_forward_backward.py yields 4-D (N, C, H, W) shapes.
+nll_loss2d_forward_backward:
+  shapes:
+    - [2, 7, 3, 5]
+    - [4, 16, 16, 16]
+    - [8, 64, 32, 32]
+    - [8, 128, 64, 64]
+  shape_desc: "N, C, H, W"
+
 # benchmark/test_cat_backward.py builds the second input as (shape[0] + 1, shape[1]),
 # so the 3-D DEFAULT_SHAPES entries raise a rank-mismatch before the op runs.
 cat_backward:
@@ -148,6 +157,16 @@ cat_backward:
     - [1024, 1024]
     - [4096, 4096]
   shape_desc: "M, N"
+
+# benchmark/test_block_diag_backward.py builds the second input as (shape[0] + 1, shape[1]),
+# so the 3-D DEFAULT_SHAPES entries fail the rank check before the op runs.
+block_diag_backward:
+  shapes:
+    - [1, 1]
+    - [32, 16]
+    - [256, 128]
+    - [1024, 512]
+  shape_desc: "backward input shape"
 
 gelu_backward:
   shapes:
@@ -211,6 +230,21 @@ BlasBenchmark:
     - [16, 2048, 2048, 2048]
     - [16, 4096, 4096, 4096]
   shape_desc: "B, M, N, K"   # shapes are defined as (B, M, N, K)
+
+# benchmark/test_bmm.py unpacks each shape as (batch, m, n, k); the generic
+# DEFAULT_SHAPES entries raise ValueError before the op is benchmarked.
+bmm_w8a8_fp8:
+  shapes:
+    - [2, 16, 32, 64]
+    - [4, 64, 64, 128]
+    - [2, 128, 128, 256]
+    - [4, 256, 256, 512]
+    - [8, 512, 512, 1024]
+    - [8, 1024, 1024, 2048]
+    - [8, 2048, 2048, 4096]
+    - [4, 4096, 4096, 16384]
+    - [8, 4096, 4096, 16384]
+  shape_desc: "B, M, N, K"
 
 bmm_w8a8:
   # Official per-channel INT8 BMM performance cases from benchmark/test_bmm_w8a8.py.
@@ -944,3 +978,98 @@ foreach_norm_backward:
     - [64, 512, 512]
     - [1024, 4096]
   shape_desc: "self shape"
+
+# Native roll aborts with "Call TOPSOP fail" above the 2 GiB int32-offset domain;
+# keep the generic shape ladder below that limit like softmax_backward.
+roll:
+  shapes:
+    - [1048576] # 1024 * 1024
+    - [64, 64]
+    - [4096, 4096]
+    - [64, 512, 512]
+    - [256, 1024, 1024]
+
+# The shared 1024**3 shapes push the native torch.take baseline past the benchmark timeout; keep 2-D/3-D shapes only.
+take: &take_shapes
+  shapes:
+    - [64, 64]
+    - [4096, 4096]
+    - [64, 512, 512]
+  shape_desc: "M, N"
+
+take_out:
+  <<: *take_shapes
+
+ormqr_backward:
+  shapes:
+    - [8, 4, 3]
+    - [32, 16, 16]
+    - [64, 32, 32]
+    - [128, 64, 64]
+  shape_desc: "Frozen backward30 ormqr input shape"
+
+# Pin the shared cholesky_inverse_backward (batch, n) ladder; the generic Benchmark shapes expand to 4096^3 factors and OOM.
+cholesky_inverse_backward:
+  shapes:
+    - [1, 4]
+    - [2, 16]
+    - [4, 32]
+    - [2, 64]
+  shape_desc: "backward input shape"
+
+# The shared Benchmark 1024**3 shapes dominate this operator's benchmark runtime and can exceed the timeout; keep the 2-D/3-D ladder only.
+tanh_backward:
+  shapes:
+    - [64, 64]
+    - [4096, 4096]
+    - [64, 512, 512]
+  shape_desc: "M, N"
+
+# Without this entry the generic 1024**3 shapes overflow the launch grid and stall the benchmark.
+to_copy_backward:
+  shapes:
+    - [64]
+    - [1024]
+    - [65536]
+    - [1024, 1024]
+    - [64, 64, 256]
+  shape_desc: "M, N, K"
+
+# The shared 1024**3 shapes push the native torch.normal baseline past the benchmark timeout; keep the 2-D/3-D ladder only.
+normal_: &normal_shapes
+  shapes:
+    - [64, 64]
+    - [4096, 4096]
+    - [64, 512, 512]
+  shape_desc: "M, N"
+
+normal_float_float_:
+  <<: *normal_shapes
+
+normal_float_tensor:
+  <<: *normal_shapes
+
+normal_tensor_float:
+  <<: *normal_shapes
+
+normal_tensor_tensor:
+  <<: *normal_shapes
+
+# The shared 1024**3 shapes push the native torch cauchy baseline past the benchmark timeout; keep the 2-D/3-D ladder only.
+cauchy_: &cauchy_shapes
+  shapes:
+    - [64, 64]
+    - [4096, 4096]
+    - [64, 512, 512]
+  shape_desc: "M, N"
+
+cauchy:
+  <<: *cauchy_shapes
+
+upsample_bilinear2d_aa:
+  shapes:
+    - [1, 3, 64, 64]
+    - [1, 3, 128, 128]
+    - [2, 3, 128, 128]
+    - [8, 16, 64, 64]
+  shape_desc: "N, C, H, W"
