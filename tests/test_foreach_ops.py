@@ -662,14 +662,16 @@ def test_accuracy_foreach_bool(core, left, record_property):
 
     # ``add``/``mul`` accept bool here; ``sub`` is the only refusal in this set.
     res = _gems(f"_foreach_{core}.List")(inp, [torch.tensor(other, device=device)])
-    ref_operand = torch.tensor(other, device=ref_inp[0].device)
-    ref = getattr(torch, f"_foreach_{core}")(ref_inp, [ref_operand])
     if flag_gems.vendor_name == "ascend":
         # Ascend's native bool add can report a noncanonical numeric result
-        # for True + True. Keep its storage as a diagnostic, but use the
-        # independent ATen CPU truth table as the accuracy reference.
-        native_bytes = ref[0].view(torch.uint8).cpu().tolist()
-        record_property("native_bool_reference_storage", native_bytes)
+        # for True + True. Keep its storage as a diagnostic. Native bool
+        # foreach mul is unsupported, so do not invoke that device reference.
+        if core == "add":
+            ref_operand = torch.tensor(other, device=ref_inp[0].device)
+            native_ref = torch._foreach_add(ref_inp, [ref_operand])
+            native_bytes = native_ref[0].view(torch.uint8).cpu().tolist()
+            record_property("native_bool_reference_storage", native_bytes)
+        # Independent ATen CPU truth table for both supported FlagGems ops.
         ref = getattr(torch, f"_foreach_{core}")(
             [torch.tensor(left, dtype=torch.bool, device="cpu")],
             [torch.tensor(other, dtype=torch.bool, device="cpu")],
@@ -678,6 +680,9 @@ def test_accuracy_foreach_bool(core, left, record_property):
         # actual result's storage before any bool-to-CPU conversion as well.
         assert res[0].dtype is torch.bool
         utils.gems_assert_equal(res[0].view(torch.uint8), ref[0].view(torch.uint8))
+    else:
+        ref_operand = torch.tensor(other, device=ref_inp[0].device)
+        ref = getattr(torch, f"_foreach_{core}")(ref_inp, [ref_operand])
     gems_assert_close(res[0], ref[0], torch.bool)
 
 
