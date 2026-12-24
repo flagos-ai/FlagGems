@@ -11,23 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Kunlunxin (XPU) specialization of aten::_sparse_softmax_backward_data.
-
-The native sparse kernel is unavailable on this backend and the generic
-Triton implementation does not compile on XPU (runtime-bound loop inside the
-coalescer, global atomics in the reduction, generic segmented scan).
-This implementation keeps all sparse bookkeeping on device:
-
-* row-major sparse keys are computed with a static-unrolled Triton kernel and
-  sorted with the vendor dense sort kernel captured before ``use_gems``;
-* boundary flags / compact group slots / unique coordinates are produced by
-  small Triton kernels writing padded buffers (no data-dependent masks);
-* duplicate coalescing and group sums use the vendor dense scatter-add kernel
-  captured before ``use_gems`` (no hand-rolled atomics);
-* the per-element backward formulas are Triton elementwise kernels, and the
-  hybrid dense-last-dim reduction uses the vendor dense reduce captured before
-  ``use_gems`` or a 1-D segmented scatter for other hybrid dims.
-"""
+"""Sparse softmax backward using device-side FlagGems and Triton operations."""
 
 import logging
 
@@ -35,66 +19,13 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
+import flag_gems
 
 logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _ELEM_BLOCK = 4096
 
-# Capture the vendor dense kernels at import time (before any use_gems()/
-# enable() override is installed on the device dispatch key).  They are used as
-# dense primitives; call_boxed bypasses the dispatcher so the overrides do not
-# re-enter.
-_DISPATCH_KEY = runtime.device.dispatch_key
-_KEYSET = torch._C.DispatchKeySet(getattr(torch._C.DispatchKey, _DISPATCH_KEY))
-
-
-def _capture(op):
-    try:
-        return torch.library.get_kernel(op, _DISPATCH_KEY)
-    except Exception:  # pragma: no cover - defensive fallback
-        return None
-
-
-_N_SORT = _capture(torch.ops.aten.sort.default)
-_N_INDEX_SELECT = _capture(torch.ops.aten.index_select.default)
-_N_SCATTER_ADD = _capture(torch.ops.aten.scatter_add_.default)
-_N_SUM = _capture(torch.ops.aten.sum.dim_IntList)
-_N_EQUAL = _capture(torch.ops.aten.equal.default)
-_N_SEARCHSORTED = _capture(torch.ops.aten.searchsorted.Tensor)
-_N_NONZERO = _capture(torch.ops.aten.nonzero.default)
-
-
-def _native_sort(keys):
-    return _N_SORT.call_boxed(_KEYSET, keys, -1, False)
-
-
-def _native_index_select(src, dim, index):
-    return _N_INDEX_SELECT.call_boxed(_KEYSET, src, dim, index)
-
-
-def _native_scatter_add(dst, dim, index, src):
-    return _N_SCATTER_ADD.call_boxed(_KEYSET, dst, dim, index, src)
-
-
-def _native_sum_dim1(x):
-    return _N_SUM.call_boxed(_KEYSET, x, [1], True)
-
-
-def _native_equal(a, b):
-    return bool(_N_EQUAL.call_boxed(_KEYSET, a, b))
-
-
-def _native_searchsorted(seq, values):
-    return _N_SEARCHSORTED.call_boxed(_KEYSET, seq, values)
-
-
-def _native_nonzero(x):
-    return _N_NONZERO.call_boxed(_KEYSET, x)
-
-
-# ---------------------------------------------------------------------------
 # Triton kernels
 # ---------------------------------------------------------------------------
 
@@ -414,11 +345,11 @@ def _group_boundaries(sorted_keys, nnz, device):
 
 
 def _compact_results(sorted_keys, perm, idx, flags, nnz, need_idx, n):
-    starts = _native_nonzero(flags[:n]).reshape(-1)
-    ukeys = _native_index_select(sorted_keys, 0, starts)
+    starts = flag_gems.nonzero(flags[:n]).reshape(-1)
+    ukeys = flag_gems.index_select(sorted_keys, 0, starts)
     if need_idx:
-        orig = _native_index_select(perm, 0, starts)
-        out_idx = _native_index_select(idx, 1, orig)
+        orig = flag_gems.index_select(perm, 0, starts)
+        out_idx = flag_gems.index_select(idx, 1, orig)
     else:
         out_idx = None
     return ukeys, out_idx
@@ -438,20 +369,20 @@ def _coalesce_arrays(
 ):
     """Coalesce one sparse COO operand (nnz > 0, sparse_dim > 0, uncoalesced)."""
     keys = _compute_keys(idx, nnz, sparse_dim, sstrides, key_dtype, device)
-    sorted_keys, perm = _native_sort(keys)
+    sorted_keys, perm = flag_gems.sort(keys)
     flags, slots, ngroups = _group_boundaries(sorted_keys, nnz, device)
     ukeys, out_idx = _compact_results(sorted_keys, perm, idx, flags, nnz, need_idx, nnz)
-    sorted_vals = _native_index_select(vals2d, 0, perm)
+    sorted_vals = flag_gems.index_select(vals2d, 0, perm)
     D = int(vals2d.shape[1])
     uvals = sorted_vals
     if ngroups != nnz:
         buf = _zeros_flat(ngroups * D, vals2d.dtype, device)
         uvals = buf.view(ngroups, D)
         if D == 1:
-            _native_scatter_add(uvals.view(-1), 0, slots[:nnz], sorted_vals.view(-1))
+            flag_gems.scatter_add_(uvals.view(-1), 0, slots[:nnz], sorted_vals.view(-1))
         else:
             sidx = slots[:nnz].view(nnz, 1).expand(nnz, D)
-            _native_scatter_add(uvals, 0, sidx, sorted_vals)
+            flag_gems.scatter_add_(uvals, 0, sidx, sorted_vals)
     return ukeys, uvals, out_idx, ngroups
 
 
@@ -468,11 +399,11 @@ def _coalesce_shared(
 ):
     """Coalesce two operands with identical raw indices using one sort."""
     keys = _compute_keys(idx, nnz, sparse_dim, sstrides, key_dtype, device)
-    sorted_keys, perm = _native_sort(keys)
+    sorted_keys, perm = flag_gems.sort(keys)
     flags, slots, ngroups = _group_boundaries(sorted_keys, nnz, device)
     ukeys, out_idx = _compact_results(sorted_keys, perm, idx, flags, nnz, True, nnz)
-    sorted_o = _native_index_select(o_vals2d, 0, perm)
-    sorted_g = _native_index_select(g_vals2d, 0, perm)
+    sorted_o = flag_gems.index_select(o_vals2d, 0, perm)
+    sorted_g = flag_gems.index_select(g_vals2d, 0, perm)
     D = int(o_vals2d.shape[1])
     if ngroups == nnz:
         uov = sorted_o
@@ -482,8 +413,8 @@ def _coalesce_shared(
         uov = buf[: ngroups * D].view(ngroups, D)
         ugv = buf[ngroups * D : 2 * ngroups * D].view(ngroups, D)
         if D == 1:
-            _native_scatter_add(uov.view(-1), 0, slots[:nnz], sorted_o.view(-1))
-            _native_scatter_add(
+            flag_gems.scatter_add_(uov.view(-1), 0, slots[:nnz], sorted_o.view(-1))
+            flag_gems.scatter_add_(
                 ugv.view(-1),
                 0,
                 slots[:nnz],
@@ -491,8 +422,8 @@ def _coalesce_shared(
             )
         else:
             sidx = slots[:nnz].view(nnz, 1).expand(nnz, D)
-            _native_scatter_add(uov, 0, sidx, sorted_o)
-            _native_scatter_add(ugv, 0, sidx, sorted_g)
+            flag_gems.scatter_add_(uov, 0, sidx, sorted_o)
+            flag_gems.scatter_add_(ugv, 0, sidx, sorted_g)
     return ukeys, uov, ugv, out_idx, ngroups
 
 
@@ -504,10 +435,10 @@ def _sd0_coalesce(vals2d, nnz, device):
     uv = buf.view(1, D)
     z = _zeros_flat(nnz, torch.int64, device)
     if D == 1:
-        _native_scatter_add(uv.view(-1), 0, z, vals2d.view(-1))
+        flag_gems.scatter_add_(uv.view(-1), 0, z, vals2d.view(-1))
     else:
         sidx = z.view(nnz, 1).expand(nnz, D)
-        _native_scatter_add(uv, 0, sidx, vals2d)
+        flag_gems.scatter_add_(uv, 0, sidx, vals2d)
     return uv
 
 
@@ -525,9 +456,9 @@ def _join_grad_dy(
         return torch.empty((0, D), dtype=g_vals2d.dtype, device=device)
     if ug == 0:
         return _zeros_flat(uo * D, g_vals2d.dtype, device).view(uo, D)
-    if uo == ug and _native_equal(o_keys, g_keys):
+    if uo == ug and flag_gems.equal(o_keys, g_keys):
         return g_vals2d
-    pos = _native_searchsorted(g_keys, o_keys)
+    pos = flag_gems.searchsorted(g_keys, o_keys)
     pad_u = _pad_len(uo)
     gm_pad = torch.empty(pad_u, dtype=torch.int64, device=device)
     _match_kernel[(pad_u // _BLOCK,)](o_keys, g_keys, pos, gm_pad, uo, ug, BLOCK=_BLOCK)
@@ -619,8 +550,8 @@ def _sparse_softmax_backward_data(grad_output, output, dim, self, out=None):
     g_idx = grad_output._indices()
     o_vals = output._values()
     g_vals = grad_output._values()
-    o_vals2d = o_vals.reshape(nnz_o, D)
-    g_vals2d = g_vals.reshape(nnz_g, D)
+    o_vals2d = o_vals.contiguous().view(nnz_o, D)
+    g_vals2d = g_vals.contiguous().view(nnz_g, D)
 
     strides, _ = _row_major_strides(size)
     sstrides = _sparse_strides(size, sd)
@@ -635,7 +566,7 @@ def _sparse_softmax_backward_data(grad_output, output, dim, self, out=None):
         if sd == 0:
             raw_equal = nnz_o == nnz_g
         else:
-            raw_equal = _native_equal(g_idx, o_idx)
+            raw_equal = flag_gems.equal(g_idx, o_idx)
 
     o_coalesced = bool(output.is_coalesced())
     g_coalesced = bool(grad_output.is_coalesced())
@@ -729,7 +660,7 @@ def _sparse_softmax_backward_data(grad_output, output, dim, self, out=None):
                 y_flat, dy_flat, prod_flat, n_elem, BLOCK=_ELEM_BLOCK
             )
             prod2d = prod_flat.view(uo, D)
-            s = _native_sum_dim1(prod2d)
+            s = flag_gems.sum_dim(prod2d, [1], True)
             s_flat = s.reshape(-1)
             out_flat = torch.empty(n_elem, dtype=dtype, device=device)
             _apply_row_kernel[((n_elem + _ELEM_BLOCK - 1) // _ELEM_BLOCK,)](
@@ -766,8 +697,8 @@ def _sparse_softmax_backward_data(grad_output, output, dim, self, out=None):
                 BLOCK=_ELEM_BLOCK,
             )
             gsum = _zeros_flat(group_domain, dtype, device)
-            _native_scatter_add(gsum, 0, gkey_flat, contrib_flat)
-            s_flat = _native_index_select(gsum, 0, gkey_flat)
+            flag_gems.scatter_add_(gsum, 0, gkey_flat, contrib_flat)
+            s_flat = flag_gems.index_select(gsum, 0, gkey_flat)
             out_flat = torch.empty(n_elem, dtype=dtype, device=device)
             _apply_kernel[((n_elem + _ELEM_BLOCK - 1) // _ELEM_BLOCK,)](
                 y_flat, dy_flat, s_flat, out_flat, n_elem, BLOCK=_ELEM_BLOCK

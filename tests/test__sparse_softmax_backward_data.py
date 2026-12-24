@@ -807,3 +807,18 @@ def test_sparse_softmax_backward_uncoalesced_strided_values():
     utils.gems_assert_close(
         res.values(), utils.to_reference(ref.values()), torch.float32
     )
+
+
+@pytest.mark.sparse_softmax_backward_data
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="KLX strided COO values")
+def test_matching_indices_strided_values():
+    device = flag_gems.device
+    idx = torch.tensor([[0, 0], [0, 1]], device=device)
+    values = torch.tensor([1.0, 99.0, 3.0, 99.0], device=device)[::2]
+    grad = torch.sparse_coo_tensor(idx, values, (1, 2), is_coalesced=True)
+    out = torch.sparse_coo_tensor(
+        idx, torch.tensor([0.25, 0.75], device=device), (1, 2), is_coalesced=True
+    )
+    res = flag_gems._sparse_softmax_backward_data(grad, out, 1, out)
+    expected = torch.tensor([-0.375, 0.375], device=device)
+    utils.gems_assert_equal(res._values(), utils.to_reference(expected))
