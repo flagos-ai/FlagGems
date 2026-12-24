@@ -12,7 +12,12 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.index_put import _index_put_impl_ as _generic_index_put_impl
-from flag_gems.ops.index_put import broadcast_indices, get_max_rank_shape
+from flag_gems.ops.index_put import (
+    _index_put_prepared,
+    _prepare,
+    broadcast_indices,
+    get_max_rank_shape,
+)
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.code_cache import code_cache_dir
@@ -526,30 +531,66 @@ def _check_fast_write_operands(inp, indices, values):
     _check_kunlun_indices(inp, tuple(range(len(indices))), indices, True)
 
 
+def _ordered_row_put(inp, indices, values):
+    _check_fast_write_operands(inp, indices, values)
+    row_width = inp.numel() // inp.shape[0]
+    block = min(1024, triton.next_power_of_2(row_width))
+    with torch_device_fn.device(inp.device):
+        _index_put_ordered_rows_kernel[(1,)](
+            inp,
+            indices[0],
+            values,
+            indices[0].numel(),
+            inp.shape[0],
+            row_width=row_width,
+            BLOCK=block,
+        )
+    return inp
+
+
+def _can_use_prefix_mask_rows(inp, indices, values, accumulate):
+    return (
+        not accumulate
+        and inp.ndim >= 2
+        and inp.is_contiguous()
+        and len(indices) == 1
+        and isinstance(indices[0], torch.Tensor)
+        and indices[0].dtype == torch.bool
+        and indices[0].ndim == 1
+        and isinstance(values, torch.Tensor)
+        and values.ndim == inp.ndim
+        and values.is_contiguous()
+        and tuple(values.shape[1:]) == tuple(inp.shape[1:])
+    )
+
+
 def _index_put_impl_(inp, indices, values, accumulate=False, unsafe=False):
     logger.debug("GEMS_KUNLUNXIN _INDEX_PUT_IMPL_")
 
     indices = list(indices)
     if _can_use_last_write_rows(inp, indices, values, accumulate):
-        _check_fast_write_operands(inp, indices, values)
-        row_width = inp.numel() // inp.shape[0]
-        block = min(1024, triton.next_power_of_2(row_width))
-        with torch_device_fn.device(inp.device):
-            _index_put_ordered_rows_kernel[(1,)](
-                inp,
-                indices[0],
-                values,
-                indices[0].numel(),
-                inp.shape[0],
-                row_width=row_width,
-                BLOCK=block,
-            )
-        return inp
+        return _ordered_row_put(inp, indices, values)
 
     if _can_use_bool_blend(inp, indices, values, accumulate):
         out = _bool_blend(inp, indices[0], values, accumulate)
         if out is not None:
             return out
+
+    if _can_use_prefix_mask_rows(inp, indices, values, accumulate):
+        # A one-dimensional prefix mask selects whole rows. Normalize exactly
+        # once, then let the established ordered-row writer handle narrow
+        # selections instead of the flattened indirect scatter.
+        assert_no_overlap(inp, values)
+        assert_no_overlap(inp, indices[0])
+        if torch._debug_has_internal_overlap(inp) == 1:
+            raise RuntimeError("index_put destination has internal overlap")
+        view, axes, tensors, prepared = _prepare(inp, indices, values)
+        rows = [tensors[0].contiguous()]
+        if _can_use_last_write_rows(inp, rows, prepared, accumulate):
+            return _ordered_row_put(inp, rows, prepared)
+        # Preserve the generic route for large/broadcast/empty selections,
+        # reusing the already normalized coordinates instead of recomputing.
+        return _index_put_prepared(inp, view, axes, tensors, prepared, accumulate)
 
     kind, index_shape = _eligible_kind(inp, indices, values, accumulate)
     if kind is not None:

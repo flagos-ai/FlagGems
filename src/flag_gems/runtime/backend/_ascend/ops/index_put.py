@@ -46,6 +46,7 @@ from flag_gems.runtime.backend._ascend.tensorview import (
     tile_fits_ub,
     tile_rows_for_ub,
 )
+from flag_gems.utils.memory_overlap import assert_no_overlap
 
 logger = logging.getLogger(__name__)
 
@@ -282,7 +283,7 @@ if HAS_TENSORVIEW:
             accumulate,
         )
 
-    def index_put_(inp, indices, values, accumulate=False):
+    def _index_put_vendor_inplace(inp, indices, values, accumulate=False):
         if not _tv_eligible(inp, indices, values, accumulate):
             return _index_put__generic(inp, indices, values, accumulate)
         return tensorview_call(
@@ -297,26 +298,51 @@ if HAS_TENSORVIEW:
 
 else:
     _index_put_vendor_forward = _index_put_generic
-    index_put_ = _index_put__generic
+    _index_put_vendor_inplace = _index_put__generic
 
 
-def _row_index_put_forward(inp, indices, values, accumulate):
-    from .index_add import _assert_index_in_bounds, index_add
-    from .index_copy_ import index_copy
+def _narrow_row_overwrite(inp, indices, accumulate):
+    # For rows below the backend's write granule use the existing normalized
+    # row-copy path, which is also used for single-row autograd. Never send
+    # raw negative indices to a narrow scatter.
+    return (
+        not accumulate
+        and inp.ndim >= 1
+        and inp.is_contiguous()
+        and inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and _integer_row_index(indices)
+        and indices[0].ndim == 1
+        and 0 < math.prod(inp.shape[1:]) * inp.element_size() < _SCATTER_GRANULE_BYTES
+    )
+
+
+def _row_index_put_forward(inp, indices, values, accumulate, *, inplace=False):
+    from .index_add import _assert_index_in_bounds, index_add, index_add_
+    from .index_copy_ import index_copy, index_copy_
 
     # Reuse the existing index-put metadata and broadcast contract, then the
     # established backend row copy/add operations.
+    if inplace:
+        if not isinstance(values, torch.Tensor):
+            raise TypeError("values must be a tensor")
+        assert_no_overlap(inp, values)
+        for index in indices:
+            assert_no_overlap(inp, index)
+        if torch._debug_has_internal_overlap(inp) == 1:
+            raise RuntimeError("index_put destination has internal overlap")
     _, axes, tensors, values = _prepare(inp, indices, values)
     assert axes == (0,)
     rows = _normalized_rows(inp, tensors[0])
     if rows.numel() == 0 or values.numel() == 0:
-        return inp.clone()
+        return inp if inplace else inp.clone()
     values = values.reshape((rows.numel(), *inp.shape[1:])).contiguous()
     if accumulate:
-        return index_add(inp, 0, rows, values)
+        return (index_add_ if inplace else index_add)(inp, 0, rows, values)
     # The index-copy device path masks invalid positions. Preserve eager
     # index-put validation by reusing the backend bounds check before writing.
     _assert_index_in_bounds(rows, inp.size(0))
+    if inplace:
+        return index_copy_(inp, 0, rows, values)
     return index_copy(inp, 0, rows, values)
 
 
@@ -335,4 +361,14 @@ def index_put(inp, indices, values, accumulate=False):
         return VendorIndexPutImplBackwardFunction.apply(
             inp, indices, values, accumulate, _index_put_grad_forward
         )
+    if _narrow_row_overwrite(inp, indices, accumulate):
+        return _row_index_put_forward(inp, indices, values, accumulate)
     return _index_put_vendor_forward(inp, indices, values, accumulate)
+
+
+def index_put_(inp, indices, values, accumulate=False):
+    logger.debug("GEMS_ASCEND INDEX_PUT_")
+    indices = list(indices)
+    if _narrow_row_overwrite(inp, indices, accumulate):
+        return _row_index_put_forward(inp, indices, values, accumulate, inplace=True)
+    return _index_put_vendor_inplace(inp, indices, values, accumulate)

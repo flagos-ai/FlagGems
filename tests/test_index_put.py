@@ -1085,10 +1085,16 @@ def test_index_put__negative_index_wraps(op_name, input_shape):
     index = torch.tensor([-1, -3, 0], dtype=torch.int64, device=device)
     values = torch.ones((3,) + input_shape[1:], dtype=torch.float32, device=device)
 
-    ref_inp = utils.to_reference(inp).clone()
-    torch.index_put_(
-        ref_inp, [utils.to_reference(index)], utils.to_reference(values), False
-    )
+    # Use the independent CPU reference for negative-index normalization on
+    # Ascend; there is no need to run the same negative-index scatter in the
+    # native reference implementation to check these exact expected values.
+    if flag_gems.vendor_name == "ascend":
+        ref_inp = inp.cpu().clone()
+        ref_index, ref_values = index.cpu(), values.cpu()
+    else:
+        ref_inp = utils.to_reference(inp).clone()
+        ref_index, ref_values = utils.to_reference(index), utils.to_reference(values)
+    torch.index_put_(ref_inp, [ref_index], ref_values, False)
 
     out = getattr(flag_gems, op_name)(inp, [index], values, False)
     utils.gems_assert_close(out, ref_inp, torch.float32)
