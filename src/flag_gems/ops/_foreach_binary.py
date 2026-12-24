@@ -43,6 +43,7 @@ from flag_gems.utils.foreach import (
     foreach_binary_scalar,
     foreach_ternary,
 )
+from flag_gems.utils.pow_special import pow_special
 
 # The same device function ``ops/pow.py`` uses; ``tl.math.pow`` does not exist
 # in this Triton version.
@@ -104,18 +105,48 @@ def _minimum_fn(a, b):
 
 
 @triton.jit
+def _apply_pow_special(base, exponent, result):
+    # Use the original values, before the fp32 arithmetic cast rounds a
+    # nearby fp64 base to one or a tiny exponent to zero.
+    identity = (base == 1) | (exponent == 0)
+    if base.dtype.is_floating() and exponent.dtype.is_floating():
+        if base.dtype == tl.float64 or exponent.dtype == tl.float64:
+            x = base.to(tl.float64)
+            y = exponent.to(tl.float64)
+        else:
+            x = base.to(tl.float32)
+            y = exponent.to(tl.float32)
+        ax = tl.abs(x)
+        inf = float("inf")
+        y_inf = tl.abs(y) == inf
+        y_int = y == tl.floor(y)
+        yh2 = y * 0.5
+        y_odd = y_int & (tl.floor(yh2) != yh2)
+        # The backend's power primitive need not implement the C99
+        # non-finite/zero and negative-base domain contracts. Reuse the same
+        # established special-value policy as the standalone Ascend pow.
+        special = (
+            (ax == 0.0)
+            | (ax == inf)
+            | y_inf
+            | (x != x)
+            | (y != y)
+            | ((x < 0.0) & ~y_int)
+        )
+        result = tl.where(special, pow_special(x, y, ax, y_int | y_inf, y_odd), result)
+        # A negative unit base has exact magnitude one. In particular, an
+        # odd fp64 integer beyond the fp32 integer range must retain its sign.
+        result = tl.where(
+            (x == -1.0) & y_int & ~y_inf, tl.where(y_odd, -1.0, 1.0), result
+        )
+        identity = identity | ((base == -1) & y_inf)
+    return tl.where(identity, 1.0, result)
+
+
+@triton.jit
 def _pow_slow(base, exponent):
     result = _pow(base.to(tl.float32), exponent.to(tl.float32))
-    # Do not rely on a backend pow intrinsic to implement these ATen
-    # identities for non-finite values. Use the original operand values:
-    # rounding a nearby base to one or a tiny exponent to zero is not an
-    # identity, and the existing fp32 arithmetic otherwise stays unchanged.
-    identity = (base == 1) | (exponent == 0)
-    if exponent.dtype.is_floating():
-        identity = identity | (
-            (base == -1) & ((exponent == float("inf")) | (exponent == -float("inf")))
-        )
-    return tl.where(identity, 1.0, result)
+    return _apply_pow_special(base, exponent, result)
 
 
 @triton.jit
@@ -200,6 +231,8 @@ def _pow_fn(a, b):
         # infinite base (``exp2(inf * 0)`` is NaN, ``pow(inf, 0)`` is 1).
         if tl.min(af) >= 1.1754943508222875e-38:
             r = tl.where((af == 1.0) | (bf == 0.0), 1.0, tl.exp2(tl.log2(af) * bf))
+            if a.dtype == tl.float64:
+                r = _apply_pow_special(a, b, r)
         else:
             r = _pow_slow(a, b)
     else:
@@ -224,6 +257,8 @@ def _rpow_fn(a, b):
     if b.dtype.is_floating():
         if bf >= 1.1754943508222875e-38:
             r = tl.where((bf == 1.0) | (af == 0.0), 1.0, tl.exp2(tl.log2(bf) * af))
+            if b.dtype == tl.float64:
+                r = _apply_pow_special(b, a, r)
         else:
             r = _pow_slow(b, a)
     else:
