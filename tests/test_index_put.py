@@ -722,6 +722,48 @@ def test_index_put_backward_single_grad_operand(accumulate, requires_grad, dtype
     utils.gems_assert_close(actual, expected, dtype)
 
 
+@pytest.mark.index_put_backward
+@pytest.mark.parametrize("accumulate", [False, True])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "rows, value_shape",
+    [
+        ([1, -1, 1], (3, 4)),
+        ([], (0, 4)),
+        ([1, 4], (1, 4)),
+        ([1, 4], ()),
+        ([[1, 2], [2, 4]], (2, 2, 4)),
+    ],
+)
+def test_index_put_row_backward_contract(rows, value_shape, accumulate, dtype):
+    x_cpu = torch.arange(24, dtype=dtype).reshape(6, 4) / 8
+    # Equal duplicate-row values make the overwrite forward unambiguous;
+    # repeated indices still contribute separately to grad_values.
+    v_cpu = torch.full(value_shape, 0.5, dtype=dtype)
+    index_cpu = torch.tensor(rows, dtype=torch.int64)
+    x = x_cpu.to(flag_gems.device).requires_grad_()
+    v = v_cpu.to(flag_gems.device).requires_grad_()
+    index = index_cpu.to(flag_gems.device)
+    grad_cpu = torch.arange(24, dtype=dtype).reshape(6, 4) / 16
+    grad = grad_cpu.to(flag_gems.device)
+    a = x_cpu.double().requires_grad_()
+    b = v_cpu.double().requires_grad_()
+    ref = torch.index_put(a, (index_cpu,), b, accumulate)
+    expected = torch.autograd.grad(ref, (a, b), grad_cpu.double())
+    out = flag_gems.index_put(x, (index,), v, accumulate=accumulate)
+    actual = torch.autograd.grad(out, (x, v), grad)
+    utils.gems_assert_equal(out, ref.to(dtype))
+    for result, gold in zip(actual, expected):
+        utils.gems_assert_equal(result, gold.to(dtype))
+
+    # The standalone helper returns the unreduced selection gradient.
+    direct_dx, direct_dv = flag_gems.index_put_backward(
+        grad, (index,), x.shape, accumulate
+    )
+    utils.gems_assert_equal(direct_dx, expected[0].to(dtype))
+    utils.gems_assert_equal(direct_dv, grad_cpu[index_cpu])
+
+
 @pytest.mark.index_put
 @pytest.mark.index_put_
 @pytest.mark.parametrize("width, count", [(3, 0), (3, 1), (3, 3), (4, 4)])

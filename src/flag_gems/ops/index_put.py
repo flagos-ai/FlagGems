@@ -72,16 +72,20 @@ def _index_put_needs_autograd(inp, values):
 def index_put(inp, indices, values, accumulate=False):
     logger.debug("GEMS INDEX_PUT")
     if _index_put_needs_autograd(inp, values):
-        # This Torch build has no standalone ``aten::_index_put_impl_backward_``
-        # schema, so a differentiable forward is routed through the FlagGems
-        # autograd bridge to reach the Triton backward kernel.
+        indices = list(indices)
+        if _integer_row_index(indices):
+            return VendorIndexPutImplBackwardFunction.apply(
+                inp, indices, values, accumulate, _index_put_common_forward
+            )
+        # Preserve the existing general Triton backward dispatch.
         from flag_gems.ops.index_put_impl_backward_ import IndexPutImplBackwardFunction
 
         out = inp.clone()
-        return IndexPutImplBackwardFunction.apply(
-            out, list(indices), values, accumulate
-        )
+        return IndexPutImplBackwardFunction.apply(out, indices, values, accumulate)
+    return _index_put_common_forward(inp, indices, values, accumulate)
 
+
+def _index_put_common_forward(inp, indices, values, accumulate):
     view, axes, tensors, values = _prepare(inp, indices, values)
     out = clone_strided(inp)
     # normalize_indices only adds singleton axes for scalar boolean indices.
@@ -89,6 +93,97 @@ def index_put(inp, indices, values, accumulate=False):
     # from an expanded source. The normalized indices/values are reused.
     out_view = out.view(view.shape) if view.ndim != inp.ndim else out
     return _index_put_prepared(out, out_view, axes, tensors, values, accumulate)
+
+
+def _integer_row_index(indices):
+    return (
+        len(indices) == 1
+        and isinstance(indices[0], torch.Tensor)
+        and indices[0].dtype in (torch.int32, torch.int64)
+    )
+
+
+def _normalized_rows(inp, index):
+    # index_put permits negative row indices; index_select/index_copy do not.
+    # Keep invalid values invalid rather than silently mapping them into bounds.
+    index = index.to(device=inp.device, dtype=torch.int64).reshape(-1)
+    return torch.where(index < 0, index + inp.size(0), index).contiguous()
+
+
+def _row_index_put_backward(grad, index, accumulate, need_input=True, need_values=True):
+    from flag_gems import index_fill as device_index_fill
+    from flag_gems import index_select as device_index_select
+
+    rows = _normalized_rows(grad, index)
+    grad_inp = grad_values = None
+    if need_input:
+        grad_inp = (
+            grad
+            if accumulate or rows.numel() == 0
+            else device_index_fill(grad, 0, rows, 0)
+        )
+    if need_values:
+        shape = (*index.shape, *grad.shape[1:])
+        if rows.numel() == 0 or grad.numel() == 0:
+            grad_values = torch.empty(shape, dtype=grad.dtype, device=grad.device)
+        else:
+            grad_values = device_index_select(grad, 0, rows).reshape(shape)
+    return grad_inp, grad_values
+
+
+class VendorIndexPutImplBackwardFunction(torch.autograd.Function):
+    """Preserve an existing backend forward and implement its actual VJP.
+
+    The raw backend writes into fresh output storage; the bridge registers both
+    differentiable operands. For dim-0 integer indexing, use the established
+    vendor fill/gather operations instead of a separate scatter flags kernel.
+    """
+
+    @staticmethod
+    def forward(ctx, inp, indices, values, accumulate, forward_impl):
+        result = forward_impl(inp, indices, values, accumulate)
+        ctx.index_slots = tuple(index is not None for index in indices)
+        ctx.save_for_backward(*(i for i in indices if i is not None))
+        ctx.values_shape = values.shape
+        ctx.values_device = values.device
+        ctx.values_dtype = values.dtype
+        ctx.accumulate = accumulate
+        ctx.forward_impl = forward_impl
+        return result
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        saved = iter(ctx.saved_tensors)
+        indices = [next(saved) if slot else None for slot in ctx.index_slots]
+        need_input, need_values = ctx.needs_input_grad[0], ctx.needs_input_grad[2]
+        if _integer_row_index(indices):
+            grad_inp, grad_values = _row_index_put_backward(
+                grad_output, indices[0], ctx.accumulate, need_input, need_values
+            )
+        else:
+            # The general ATen formula preserves None slots, mask indices and
+            # broadcast index placement. Reuse the real backend gather/put.
+            from flag_gems import index as device_index
+
+            grad_inp = grad_values = None
+            selected = None
+            if need_values or (need_input and not ctx.accumulate):
+                selected = device_index(grad_output, indices)
+            if need_input:
+                grad_inp = (
+                    grad_output
+                    if ctx.accumulate
+                    else ctx.forward_impl(
+                        grad_output, indices, torch.zeros_like(selected), False
+                    )
+                )
+            if need_values:
+                grad_values = selected
+        if need_values:
+            grad_values = grad_values.sum_to_size(ctx.values_shape).to(
+                device=ctx.values_device, dtype=ctx.values_dtype
+            )
+        return grad_inp, None, grad_values, None, None
 
 
 def index_put_backward(grad_output, indices, inp_size, accumulate=False):
@@ -99,11 +194,15 @@ def index_put_backward(grad_output, indices, inp_size, accumulate=False):
     accumulation the ``inp`` gradient zeroes the assigned positions first.
     """
     logger.debug("GEMS INDEX_PUT_BACKWARD")
+    indices = list(indices)
+    if _integer_row_index(indices):
+        return _row_index_put_backward(grad_output, indices[0], accumulate)
+    joined = cat(indices, dim=0)
     if accumulate:
         grad_inp = grad_output
     else:
-        grad_inp = index_fill(grad_output, 0, cat(list(indices), dim=0), 0)
-    grad_values = index_select(grad_output, 0, cat(list(indices), dim=0))
+        grad_inp = index_fill(grad_output, 0, joined, 0)
+    grad_values = index_select(grad_output, 0, joined)
     return grad_inp, grad_values
 
 

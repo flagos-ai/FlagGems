@@ -28,7 +28,13 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.index_put import _index_put_needs_autograd
+from flag_gems.ops.index_put import (
+    VendorIndexPutImplBackwardFunction,
+    _index_put_needs_autograd,
+    _integer_row_index,
+    _normalized_rows,
+    _prepare,
+)
 from flag_gems.ops.index_put import index_put as _index_put_generic
 from flag_gems.ops.index_put import index_put_ as _index_put__generic
 from flag_gems.runtime import torch_device_fn
@@ -263,12 +269,8 @@ if HAS_TENSORVIEW:
                 return False
         return True
 
-    def index_put(inp, indices, values, accumulate=False):
-        # TensorView writes directly to the clone; they do not register the
-        # values operand with autograd. Use the common autograd bridge.
-        if _index_put_needs_autograd(inp, values) or not _tv_eligible(
-            inp, indices, values, accumulate
-        ):
+    def _index_put_vendor_forward(inp, indices, values, accumulate):
+        if not _tv_eligible(inp, indices, values, accumulate):
             return _index_put_generic(inp, indices, values, accumulate)
         return tensorview_call(
             "INDEX_PUT",
@@ -294,5 +296,42 @@ if HAS_TENSORVIEW:
         )
 
 else:
-    index_put = _index_put_generic
+    _index_put_vendor_forward = _index_put_generic
     index_put_ = _index_put__generic
+
+
+def _row_index_put_forward(inp, indices, values, accumulate):
+    from .index_add import _assert_index_in_bounds, index_add
+    from .index_copy_ import index_copy
+
+    # Reuse the existing index-put metadata and broadcast contract, then the
+    # established backend row copy/add operations.
+    _, axes, tensors, values = _prepare(inp, indices, values)
+    assert axes == (0,)
+    rows = _normalized_rows(inp, tensors[0])
+    if rows.numel() == 0 or values.numel() == 0:
+        return inp.clone()
+    values = values.reshape((rows.numel(), *inp.shape[1:])).contiguous()
+    if accumulate:
+        return index_add(inp, 0, rows, values)
+    # The index-copy device path masks invalid positions. Preserve eager
+    # index-put validation by reusing the backend bounds check before writing.
+    _assert_index_in_bounds(rows, inp.size(0))
+    return index_copy(inp, 0, rows, values)
+
+
+def _index_put_grad_forward(inp, indices, values, accumulate):
+    if _integer_row_index(indices):
+        # The standalone row operations retain the established backend
+        # precision and validation; do not force the generic index-put kernel.
+        return _row_index_put_forward(inp, indices, values, accumulate)
+    return _index_put_vendor_forward(inp, indices, values, accumulate)
+
+
+def index_put(inp, indices, values, accumulate=False):
+    indices = list(indices)
+    if _index_put_needs_autograd(inp, values):
+        return VendorIndexPutImplBackwardFunction.apply(
+            inp, indices, values, accumulate, _index_put_grad_forward
+        )
+    return _index_put_vendor_forward(inp, indices, values, accumulate)
