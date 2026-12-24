@@ -114,13 +114,28 @@ def _build_args(core, overload, shapes, dtype, device):
     }[overload]
 
 
-def _to_ref(value):
-    """``to_reference`` applied through lists and tensors, leaving numbers alone."""
+def _to_ref(value, *, cpu=False):
+    """Place references together, leaving scalar values and dtypes unchanged."""
     if isinstance(value, torch.Tensor):
-        return to_reference(value)
+        return value.cpu() if cpu else to_reference(value)
     if isinstance(value, (list, tuple)):
-        return [_to_ref(v) for v in value]
+        return [_to_ref(v, cpu=cpu) for v in value]
     return value
+
+
+def _ternary_cpu_reference(core, overload, dtype, args):
+    # Ascend's native foreach ternary Tensor path lowers CPU scalar tensors to
+    # a scalar-list operator requiring matching input/scalar dtype (aclnn
+    # ForeachAddcdivScalarList). ATen permits an FP32 CPU scalar tensor with
+    # low-precision input lists, so use the independent CPU reference for this
+    # mixed-dtype contract without casting the tested inputs.
+    return (
+        flag_gems.vendor_name == "ascend"
+        and core in TERNARY
+        and overload == "Tensor"
+        and dtype in (torch.float16, torch.bfloat16)
+        and args[-1].dtype != dtype
+    )
 
 
 def _compare(res, ref, dtype):
@@ -321,8 +336,9 @@ def test_accuracy_foreach_ops(key, dtype):
     # ``to_reference`` may hand back the same object, so in-place references are
     # built from clones: otherwise both calls mutate the same storage and the
     # operator effectively runs twice.
-    ref_inp = [to_reference(t.clone()) for t in inp]
-    ref_args = _to_ref(args)
+    cpu_ref = _ternary_cpu_reference(core, overload, dtype, args)
+    ref_inp = _to_ref([t.clone() for t in inp], cpu=cpu_ref)
+    ref_args = _to_ref(args, cpu=cpu_ref)
 
     ref_out = _aten(key)(ref_inp, *ref_args)
     res_out = ALL_WRAPPERS[key](inp, *args)
