@@ -15,6 +15,7 @@
 import ast
 import importlib.util
 import inspect
+import math
 import random
 import time
 from contextlib import contextmanager
@@ -473,6 +474,26 @@ def test_mthreads_index_put__generated_kernel_widens_offsets_and_caps_grid(monke
     _assert_index_put_grid(kernel)
 
 
+def _read_physical_rows_cpu(storage, guard, rows, stride, width):
+    # Read small contiguous views of the physical backing, independently of
+    # any advanced gather implementation or the operator's logical indexing.
+    result = []
+    for row in rows:
+        offset = guard + row * stride
+        view = storage.narrow(0, offset, width)
+        assert view.storage_offset() == offset
+        assert view.data_ptr() == storage.data_ptr() + offset * storage.element_size()
+        result.append(view.cpu())
+    return torch.stack(result)
+
+
+def _assert_prefix_untouched(storage, guard):
+    # Preserve the entire prefix check with bounded temporary storage.
+    for offset in range(0, guard, 2**24):
+        chunk = storage.narrow(0, offset, min(2**24, guard - offset))
+        assert chunk.eq(17).all().item()
+
+
 @pytest.mark.index_put_
 @pytest.mark.parametrize("op_name", _INDEX_PUT_ENTRIES)
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
@@ -487,7 +508,7 @@ def test_index_put__large_strided_offset(op_name, index_dtype, accumulate):
     row = (guard + stride - 1) // stride
     size = guard + (row + 1) * stride + 1
     if torch.cuda.mem_get_info()[0] < size * 4 + 2**30:
-        pytest.skip("requires ~9 GiB of free memory including the guard")
+        pytest.skip("requires the full backing allocation plus 1 GiB scratch")
 
     storage = torch.full((size,), 17, dtype=torch.float32, device=flag_gems.device)
     try:
@@ -498,17 +519,24 @@ def test_index_put__large_strided_offset(op_name, index_dtype, accumulate):
         values = torch.tensor([[1], [2], [3]], dtype=inp.dtype, device=inp.device)
         expected = values + 17 if accumulate else values
 
-        # Native ATen is the width/semantics control on the same strided view.
-        getattr(torch.ops.aten, op_name).default(inp, [index], values, accumulate)
-        torch.testing.assert_close(inp[index], expected, rtol=0, atol=0)
-        inp[index] = 17
+        # Kunlun native ATen does not preserve this large strided selection.
+        # Keep the candidate checked on all devices using physical readback
+        # and the independent, analytically known values. Other platforms
+        # also retain the original same-device native control.
+        if flag_gems.vendor_name != "kunlunxin":
+            getattr(torch.ops.aten, op_name).default(inp, [index], values, accumulate)
+            utils.gems_assert_equal(inp[index], utils.to_reference(expected))
+            inp[index] = 17
 
         getattr(flag_gems, op_name)(inp, [index], values, accumulate)
         torch.cuda.synchronize()
 
-        torch.testing.assert_close(inp[index], expected, rtol=0, atol=0)
+        physical = _read_physical_rows_cpu(
+            storage, guard, [row - 1, row, row + 1], stride, 1
+        )
+        utils.gems_assert_equal(physical, expected.cpu())
         # A wrapped int32 offset lands in the prefix guard; it must stay intact.
-        assert storage[:guard].eq(17).all().item()
+        _assert_prefix_untouched(storage, guard)
     finally:
         del storage
 
@@ -541,17 +569,21 @@ def test_index_put__bf16_strided_boundary(op_name, index_dtype):
             (len(rows), 16, 128, 256), dtype=inp.dtype, device=inp.device
         )[..., ::2]
 
-        values.fill_(3)
-        getattr(torch.ops.aten, op_name).default(inp, [index], values, False)
-        torch.testing.assert_close(inp[index], values, rtol=0, atol=0)
-        inp[index] = 17
+        if flag_gems.vendor_name != "kunlunxin":
+            values.fill_(3)
+            getattr(torch.ops.aten, op_name).default(inp, [index], values, False)
+            utils.gems_assert_equal(inp[index], utils.to_reference(values))
+            inp[index] = 17
 
         values.fill_(7)
         getattr(flag_gems, op_name)(inp, [index], values, False)
         torch.cuda.synchronize()
 
-        torch.testing.assert_close(inp[index], values, rtol=0, atol=0)
-        assert storage[:guard].eq(17).all().item()
+        physical = _read_physical_rows_cpu(storage, guard, rows, stride, width).view(
+            values.shape
+        )
+        utils.gems_assert_equal(physical, values.cpu())
+        _assert_prefix_untouched(storage, guard)
     finally:
         del storage
 
@@ -696,6 +728,54 @@ def test_index_put_duplicate_accumulate():
     )
     assert actual is x
     utils.gems_assert_close(actual, expected, torch.float32, atol=1e-5)
+
+
+@pytest.mark.index_put_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="XPU ordered slice schedule"
+)
+@pytest.mark.parametrize("op_name", _INDEX_PUT_ENTRIES)
+@pytest.mark.parametrize("separated", [False, True])
+def test_kunlun_index_put_ordered_duplicate_strided_slices(op_name, separated):
+    shape = (3, 1031, 5)
+    backing = torch.arange(3 * 1031 * 10, dtype=torch.float32).reshape(3, 1031, 10) / 8
+    base = backing[..., 1::2]
+    dev_backing = backing.to(flag_gems.device)
+    dest = dev_backing[..., 1::2]
+    first = torch.tensor([[0], [0], [-1]])
+    if separated:
+        indices = [first, None, torch.tensor([[1, 1, -1]])]
+        selected_shape = (3, 3, 1031)
+    else:
+        indices = [first, torch.tensor([[1, 1, -1]]), None]
+        selected_shape = (3, 3, 5)
+    values_backing = torch.empty((*selected_shape, 2), dtype=base.dtype)
+    values_backing[..., 1] = (
+        torch.arange(math.prod(selected_shape)).reshape(selected_shape) % 7 - 3
+    ) / 8
+    values = values_backing[..., 1]
+    torch.ops.aten._index_put_impl_.default(base, indices, values, True, False)
+    device_indices = [i.to(dest.device) if i is not None else None for i in indices]
+    device_values = values_backing.to(dest.device)[..., 1]
+    result = getattr(flag_gems, op_name)(dest, device_indices, device_values, True)
+    assert result is dest
+    utils.gems_assert_equal(dev_backing.cpu(), backing)
+
+
+@pytest.mark.index_put_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="XPU last-write fast path"
+)
+def test_kunlun_index_put_empty_slice_no_fast_launch():
+    import importlib
+
+    backend = importlib.import_module(
+        "flag_gems.runtime.backend._kunlunxin.ops.index_put_impl"
+    )
+    inp = torch.empty((3, 0), dtype=torch.float32)
+    indices = [torch.tensor([0, 2])]
+    values = torch.empty((2, 0), dtype=inp.dtype)
+    assert not backend._can_use_last_write_rows(inp, indices, values, False)
 
 
 @pytest.mark.index_put

@@ -16,6 +16,7 @@
 
 import functools
 import importlib.util
+import math
 
 import torch
 import triton
@@ -89,6 +90,64 @@ def normalize_indices(inp, indices):
     return inp, axes, tensors, shape
 
 
+def _emit_kunlun_ordered_add(code, order, before, axes, index_rank, negative, scalar):
+    """The XPU row-ordered 1-D accumulation schedule over a logical selection.
+
+    Each program owns disjoint unindexed coordinates. It visits index
+    positions in their logical order, as in the XPU index_put specialization.
+    The caller already checked every index synchronously on XPU.
+    """
+    slice_dims = [d for d, axis in enumerate(order) if axis is not None]
+    index_dims = list(range(before, before + index_rank))
+    slice_volume = " * ".join(f"dim{d}" for d in slice_dims)
+    index_volume = " * ".join(f"dim{d}" for d in index_dims) or "1"
+    code.writeline(f"slice_volume = {slice_volume}")
+    code.writeline(f"index_volume = {index_volume}")
+    code.writeline("n_tiles = tl.cdiv(slice_volume, BLOCK)")
+    code.writeline("pid = tl.program_id(0).to(tl.int64)")
+    code.writeline("n_progs = tl.num_programs(0).to(tl.int64)")
+    code.writeline("n_owned = tl.cdiv(tl.maximum(n_tiles - pid, 0), n_progs)")
+    code.writeline("lane = tl.arange(0, BLOCK).to(tl.int64)")
+    code.writeline("for step in range(0, n_owned * index_volume):")
+    with code.indent():
+        code.writeline("tile = pid + (step // index_volume).to(tl.int64) * n_progs")
+        code.writeline("linear = tile * BLOCK + lane")
+        code.writeline("active = linear < slice_volume")
+        code.writeline("rem = linear")
+        for d in reversed(slice_dims):
+            code.writeline(f"coord{d} = rem % dim{d}")
+            code.writeline(f"rem = rem // dim{d}")
+        code.writeline("idx_rem = (step % index_volume).to(tl.int64)")
+        for d in reversed(index_dims):
+            code.writeline(f"coord{d} = idx_rem % dim{d}")
+            code.writeline(f"idx_rem = idx_rem // dim{d}")
+        code.writeline("base_offset = tl.full((BLOCK,), 0, tl.int64)")
+        for d in slice_dims:
+            code.writeline(f"base_offset += coord{d} * stride{order[d]}")
+        for i, axis in enumerate(axes):
+            expr = (
+                " + ".join(f"coord{before + d} * is{i}_{d}" for d in range(index_rank))
+                or "0"
+            )
+            code.writeline(f"idx{i} = tl.load(index{i} + ({expr})).to(tl.int64)")
+            if negative:
+                code.writeline(
+                    f"idx{i} = tl.where(idx{i} < 0, idx{i} + size{axis}, idx{i})"
+                )
+            code.writeline(f"base_offset += idx{i} * stride{axis}")
+        expr = " + ".join(f"coord{d} * other_stride{d}" for d in range(len(order)))
+        code.writeline(f"other_offset = {expr}")
+        if scalar:
+            code.writeline("value = tl.load(other)")
+        else:
+            code.writeline("value = tl.load(other + other_offset, active, 0)")
+        # The XPU atomic predicate must be a single range comparison. Bounds
+        # were checked before launch; no padding lane writes even a zero.
+        code.writeline(
+            "tl.atomic_add(base + base_offset, value, active, sem='relaxed')"
+        )
+
+
 def _kernel_source(rank, axes, index_rank, mode, negative, *, kunlun=False):
     out_rank = rank - len(axes) + index_rank
     _, order, before = selection_layout([1] * rank, axes, [1] * index_rank)
@@ -104,14 +163,27 @@ def _kernel_source(rank, axes, index_rank, mode, negative, *, kunlun=False):
     code.writeline("import triton.language as tl")
     code.writeline("from flag_gems.utils import libentry")
     code.writeline("@libentry()")
-    # Checks remain active without TRITON_DEBUG; invalid lanes are also masked.
-    code.writeline(f"@triton.jit(debug=True, do_not_specialize={runtime_args!r})")
+    # Other backends assert on device. XPU uses its synchronous scalar
+    # assertion before launch and cannot link the Triton device assertion.
+    code.writeline(
+        f"@triton.jit(debug={not kunlun}, do_not_specialize={runtime_args!r})"
+    )
     args = (
         pointers
         + [f"{arg}: tl.int64" for arg in runtime_args]
         + ["BLOCK: tl.constexpr"]
     )
     code.writeline(f"def kernel({', '.join(args)}):")
+    if (
+        kunlun
+        and mode in ("add", "add_scalar")
+        and any(axis is not None for axis in order)
+    ):
+        with code.indent():
+            _emit_kunlun_ordered_add(
+                code, order, before, axes, index_rank, negative, mode == "add_scalar"
+            )
+        return code.getvalue()
     with code.indent():
         code.writeline("start = tl.program_id(0).to(tl.int64) * BLOCK")
         code.writeline("step = tl.num_programs(0).to(tl.int64) * BLOCK")
@@ -171,8 +243,9 @@ def _kernel_source(rank, axes, index_rank, mode, negative, *, kunlun=False):
                 else:
                     code.writeline("value = tl.load(other + other_offset, valid, 0)")
                 if mode in ("add", "add_scalar"):
+                    atomic_mask = "active" if kunlun else "valid"
                     code.writeline(
-                        "tl.atomic_add(base + base_offset, value, valid, sem='relaxed')"
+                        f"tl.atomic_add(base + base_offset, value, {atomic_mask}, sem='relaxed')"
                     )
                 else:
                     code.writeline("tl.store(base + base_offset, value, valid)")
@@ -185,9 +258,9 @@ def _index_kernel(rank, axes, index_rank, mode, negative, *, kunlun=False):
     key = f"{rank}_{'_'.join(map(str, axes))}_{index_rank}_{mode}_{int(negative)}"
     if kunlun:
         key += "_kunlun"
-    path = code_cache_dir() / f"logical_index_v1_{key}.py"
+    path = code_cache_dir() / f"logical_index_v2_{key}.py"
     write_atomic(path, code)
-    spec = importlib.util.spec_from_file_location(f"logical_index_v1_{key}", path)
+    spec = importlib.util.spec_from_file_location(f"logical_index_v2_{key}", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.kernel
@@ -232,8 +305,23 @@ def launch_index(base, axes, indices, other, mode="gather", negative=True):
     ]
     for index in indices:
         args.extend(index.stride())
+    block = 256
+    grid = min(triton.cdiv(n, block), 65535)
+    if kunlun and mode in ("add", "add_scalar"):
+        if len(axes) == base.ndim:
+            # Flat atomic updates preserve the XPU single-program schedule.
+            block = min(256, triton.next_power_of_2(n))
+            grid = 1
+        else:
+            # One owner per unindexed slice tile visits all indexed positions
+            # in order. The shared layout determines the slice, not axis names.
+            slice_volume = math.prod(
+                base.shape[d] for d in range(base.ndim) if d not in axes
+            )
+            block = min(1024, triton.next_power_of_2(slice_volume))
+            grid = min(triton.cdiv(slice_volume, block), 65535)
     with torch_device_fn.device(base.device):
-        kernel[(min(triton.cdiv(n, 256), 65535),)](*args, n, BLOCK=256)
+        kernel[(grid,)](*args, n, BLOCK=block)
     return other
 
 

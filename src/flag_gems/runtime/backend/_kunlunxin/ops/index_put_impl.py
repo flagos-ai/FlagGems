@@ -17,6 +17,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
+from flag_gems.utils.indexing_kernels import _check_kunlun_indices
 from flag_gems.utils.memory_overlap import assert_no_overlap
 
 logger = logging.getLogger(__name__)
@@ -33,9 +34,9 @@ def _index_put_ordered_rows_kernel(
     row_width: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    column = tl.arange(0, BLOCK)
+    column = tl.arange(0, BLOCK).to(tl.int64)
     for update in range(n_indices):
-        target_row = tl.load(indices + update)
+        target_row = tl.load(indices + update).to(tl.int64)
         target_row = tl.where(target_row < 0, target_row + n_rows, target_row)
         offsets = target_row * row_width + column
         value_offsets = update * row_width + column
@@ -47,7 +48,14 @@ def _can_use_last_write_rows(inp, indices, values, accumulate):
     if accumulate or len(indices) != 1:
         return False
     index = indices[0]
-    if index is None or index.dtype == torch.bool or index.ndim != 1:
+    if (
+        index is None
+        or index.dtype not in (torch.int32, torch.int64)
+        or index.ndim != 1
+        or index.device != inp.device
+        or values.device != inp.device
+        or values.dtype != inp.dtype
+    ):
         return False
     if (
         not inp.is_contiguous()
@@ -61,7 +69,11 @@ def _can_use_last_write_rows(inp, indices, values, accumulate):
         inp.shape[1:]
     ):
         return False
-    return index.numel() <= 64 and inp.numel() // inp.shape[0] <= 1024
+    return (
+        inp.shape[0] > 0
+        and 0 < index.numel() <= 64
+        and 0 < inp.numel() // inp.shape[0] <= 1024
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -185,9 +197,7 @@ def _bool_blend(inp, mask, values, accumulate):
         else:
             counts = torch.zeros((tile,), dtype=torch.int32, device=inp.device)
             base = torch.empty((tile,), dtype=torch.int32, device=inp.device)
-            _mask_count_kernel[(nb,)](
-                mask, counts, numel, BLOCK=block, PARTIAL=partial
-            )
+            _mask_count_kernel[(nb,)](mask, counts, numel, BLOCK=block, PARTIAL=partial)
             _mask_scan_kernel[(1,)](counts, base, TILE=tile)
             selected = int(base[nb].item())
             if values.numel() != selected:
@@ -265,7 +275,9 @@ def _gen_flat_kernel(inp_rank, indices_len, index_rank, name, code):
         code.writelines(args)
     code.writeline("):")
     with code.indent():
-        code.writeline("off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)")
+        code.writeline(
+            "off = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)"
+        )
         code.writeline("m0 = off < M")
         code.writeline("safe = tl.where(m0, off, 0)")
         _emit_decode(
@@ -275,7 +287,7 @@ def _gen_flat_kernel(inp_rank, indices_len, index_rank, name, code):
             terms = " + ".join(
                 f"idx{j} * indices{i}_stride{j}" for j in range(index_rank)
             )
-            code.writeline(f"ci{i} = tl.load(indices{i}_ptr + {terms})")
+            code.writeline(f"ci{i} = tl.load(indices{i}_ptr + {terms}).to(tl.int64)")
             code.writeline(
                 f"ci{i} = tl.where(ci{i} < 0, ci{i} + input_shape{i}, ci{i})"
             )
@@ -325,8 +337,8 @@ def _gen_row_kernel(inp_rank, indices_len, index_rank, name, code):
         code.writelines(args)
     code.writeline("):")
     with code.indent():
-        code.writeline("row = tl.program_id(0)")
-        code.writeline("blk = tl.program_id(1)")
+        code.writeline("row = tl.program_id(0).to(tl.int64)")
+        code.writeline("blk = tl.program_id(1).to(tl.int64)")
         _emit_decode(
             code, "idx", "row", [f"index_shape{j}" for j in range(index_rank)], True
         )
@@ -334,7 +346,7 @@ def _gen_row_kernel(inp_rank, indices_len, index_rank, name, code):
             terms = " + ".join(
                 f"idx{j} * indices{i}_stride{j}" for j in range(index_rank)
             )
-            code.writeline(f"ci{i} = tl.load(indices{i}_ptr + {terms})")
+            code.writeline(f"ci{i} = tl.load(indices{i}_ptr + {terms}).to(tl.int64)")
             code.writeline(
                 f"ci{i} = tl.where(ci{i} < 0, ci{i} + input_shape{i}, ci{i})"
             )
@@ -344,7 +356,7 @@ def _gen_row_kernel(inp_rank, indices_len, index_rank, name, code):
         code.writeline(f"ok = {bounds}")
         dterms = " + ".join(f"ci{i} * input_stride{i}" for i in range(indices_len))
         code.writeline(f"base = {dterms}")
-        code.writeline("cols = blk * BLOCK + tl.arange(0, BLOCK)")
+        code.writeline("cols = blk * BLOCK + tl.arange(0, BLOCK).to(tl.int64)")
         vbase = " + ".join(f"idx{j} * values_stride{j}" for j in range(index_rank))
         code.writeline(f"vbase = {vbase}")
         code.writeline("if VCOL_LINEAR:")
@@ -393,7 +405,7 @@ class _GeneratedKernels:
             _gen_flat_kernel(inp_rank, indices_len, index_rank, name, code)
         else:
             _gen_row_kernel(inp_rank, indices_len, index_rank, name, code)
-        file_path = code_cache_dir() / f"kx_index_put_impl_{key}.py"
+        file_path = code_cache_dir() / f"kx_index_put_impl_v2_{key}.py"
         write_atomic(file_path, code.getvalue())
         spec = importlib.util.spec_from_file_location(
             f"_kx_ipi_mod_{key}", str(file_path)
@@ -424,11 +436,11 @@ def _eligible_kind(inp, indices, values, accumulate):
     if len(indices) > inp.ndim:
         return None, None
     for index in indices:
-        if index.dtype in (torch.bool, torch.int8):
+        if index.dtype not in (torch.int32, torch.int64):
             return None, None
         if index.device != inp.device:
             return None, None
-    if values.device != inp.device:
+    if values.device != inp.device or values.dtype != inp.dtype:
         return None, None
     index_shape = tuple(get_max_rank_shape(list(indices)))
     if _prod(index_shape) == 0:
@@ -440,6 +452,8 @@ def _eligible_kind(inp, indices, values, accumulate):
         if accumulate or _prod(index_shape) < _FLAT_MIN_M:
             return None, None
         return "flat", index_shape
+    if accumulate:
+        return None, None
     if not inp.is_contiguous():
         return None, None
     if _row_block(_prod(inp.shape[len(indices) :])) == 0:
@@ -503,11 +517,21 @@ def _try_row(inp, tensor_indices, values, accumulate, index_shape):
     return inp
 
 
+def _check_fast_write_operands(inp, indices, values):
+    assert_no_overlap(inp, values)
+    for index in indices:
+        assert_no_overlap(inp, index)
+    if torch._debug_has_internal_overlap(inp) == 1:
+        raise RuntimeError("index_put destination has internal overlap")
+    _check_kunlun_indices(inp, tuple(range(len(indices))), indices, True)
+
+
 def _index_put_impl_(inp, indices, values, accumulate=False, unsafe=False):
     logger.debug("GEMS_KUNLUNXIN _INDEX_PUT_IMPL_")
 
     indices = list(indices)
     if _can_use_last_write_rows(inp, indices, values, accumulate):
+        _check_fast_write_operands(inp, indices, values)
         row_width = inp.numel() // inp.shape[0]
         block = min(1024, triton.next_power_of_2(row_width))
         with torch_device_fn.device(inp.device):
@@ -529,6 +553,7 @@ def _index_put_impl_(inp, indices, values, accumulate=False, unsafe=False):
 
     kind, index_shape = _eligible_kind(inp, indices, values, accumulate)
     if kind is not None:
+        _check_fast_write_operands(inp, indices, values)
         norm = list(indices)
         broadcast_indices(norm, list(index_shape))
         target_shape = list(index_shape) + list(inp.shape[len(norm) :])

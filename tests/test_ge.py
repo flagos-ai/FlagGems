@@ -87,7 +87,10 @@ def test_ge_native_nondifferentiability(dtype, shape, strided, operand):
 def test_ge_scalar_rounding_no_grad(dtype):
     x = torch.tensor([1.0], device=flag_gems.device, dtype=dtype, requires_grad=True)
     threshold = 1.0001
-    ref = torch.ge(utils.to_reference(x), threshold)
+    # Ascend compares the unrounded Python scalar in FP32. Use ATen's
+    # wrapped-number semantics at the input precision for this boundary.
+    ref_x = x.cpu() if flag_gems.vendor_name == "ascend" else utils.to_reference(x)
+    ref = torch.ge(ref_x, threshold)
     for fn in (flag_gems.ge, flag_gems.ge_scalar):
         out = fn(x, threshold)
         utils.gems_assert_equal(out, ref)
@@ -98,7 +101,7 @@ def test_ge_scalar_rounding_no_grad(dtype):
 @pytest.mark.ge_scalar
 def test_ge_wrapped_integer_scalar():
     x = torch.tensor([-2, -1, 0], device=flag_gems.device, dtype=torch.int8)
-    ref = torch.ge(utils.to_reference(x), 255)
+    ref = torch.ge(x.cpu(), 255)
     for fn in (flag_gems.ge, flag_gems.ge_scalar):
         utils.gems_assert_equal(fn(x, 255), ref)
 
