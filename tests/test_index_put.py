@@ -13,8 +13,10 @@
 # limitations under the License.
 
 import ast
+import importlib.util
 import random
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -405,6 +407,64 @@ def test_index_put__generated_grid_is_capped_and_stride_covers_all_tiles():
     loop = next(node for node in ast.walk(kernel) if isinstance(node, ast.For))
     assert isinstance(loop.iter, ast.Call)
     assert ast.unparse(loop.iter).endswith("ext.num_programs(axis=0))")
+    wrapper = next(
+        node
+        for node in module.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_index_put_wrapper"
+    )
+    launch_grid = next(
+        node.value
+        for node in ast.walk(wrapper)
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "grid"
+            for target in node.targets
+        )
+    )
+    assert "65535" in ast.unparse(launch_grid)
+
+
+def test_mthreads_index_put__generated_kernel_widens_offsets_and_caps_grid():
+    """The MUSA codegen must carry the int64 widening and the grid cap.
+
+    The mthreads backend overrides `index_put` with its own code generator, so
+    the generic kernel's int64 fix (#6892 / issue #6411) and grid-x fold
+    (#6538) do not reach it automatically. Without both, an int32 index on a
+    tensor whose element range exceeds 2**31 wraps `index * input_stride` into
+    a negative pointer offset, which MUSA reports as an illegal memory access
+    during the eager engine warmup. See Issue #11114.
+    """
+    source_path = (
+        Path(__file__).resolve().parents[1]
+        / "src/flag_gems/runtime/backend/_mthreads/ops/index_put.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "_mthreads_index_put_under_test", source_path
+    )
+    backend_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(backend_module)
+
+    inp = torch.empty((1,), device=flag_gems.device)
+    index = torch.empty((1,), dtype=torch.int64, device=flag_gems.device)
+    code = backend_module.generate_code(
+        (inp, [index], inp), "_index_put_wrapper", "_index_put_jit", IndentedBuffer()
+    ).getvalue()
+    module = ast.parse(code)
+    kernel = next(
+        node
+        for node in module.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_index_put_jit"
+    )
+    kernel_src = ast.unparse(kernel)
+    # The loaded index is widened before it is multiplied by input_stride.
+    assert "tl.load(" in kernel_src
+    assert ".to(tl.int64)" in kernel_src
+    # Negative indices wrap to a real position instead of being dropped.
+    assert "tl.where(" in kernel_src
+    # The kernel strides over the tiles that do not fit the launch grid.
+    loop = next(node for node in ast.walk(kernel) if isinstance(node, ast.For))
+    assert ast.unparse(loop.iter).endswith("ext.num_programs(axis=0))")
+
     wrapper = next(
         node
         for node in module.body

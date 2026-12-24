@@ -442,6 +442,10 @@ def test_groupnorm_padded_batches(dtype, seed, variant, strided):
     check_case("native_group_norm_backward", dtype, (5, 6, 3, 1), strided, variant)
 
 
+@pytest.mark.skipif(
+    not utils.fp64_is_supported,
+    reason="hw=1 fp32 backward requires the CPU FP64 reference",
+)
 @pytest.mark.groupnorm
 @pytest.mark.group_norm_backward
 @pytest.mark.native_group_norm_backward
@@ -477,6 +481,10 @@ def test_hw1_fixed_seed_fp64_derivative(seed, strided, mask):
             assert actual[index] is None
 
 
+@pytest.mark.skipif(
+    not utils.fp64_is_supported,
+    reason="hw=1 fp32 backward requires the CPU FP64 reference",
+)
 @pytest.mark.groupnorm
 @pytest.mark.group_norm_backward
 @pytest.mark.native_group_norm_backward

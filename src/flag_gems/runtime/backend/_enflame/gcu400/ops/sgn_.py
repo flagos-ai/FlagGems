@@ -21,6 +21,8 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
+from .sgn import _sgn_impl
+
 logger = logging.getLogger(__name__)
 
 NUM_SIPS = 24
@@ -79,7 +81,9 @@ def sgn_(*args, **kwargs):
         torch.uint8,
     }
     if unsupported or x.dtype not in supported_dtypes:
-        return torch.ops.aten.sgn_(x)
+        # aten.sgn_ is unusable on this backend (aborts for float8 and int8/uint8
+        # in place) and re-enters the registered kernel, so use the shared impl.
+        return _sgn_impl(x, x)
 
     N_total = x.numel()
     if N_total == 0:

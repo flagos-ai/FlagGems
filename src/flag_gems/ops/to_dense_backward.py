@@ -43,6 +43,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
+
 logger = logging.getLogger(__name__)
 
 _CBLOCK = 4096
@@ -134,7 +136,12 @@ def to_dense_backward(grad, input, masked_grad=None):
 
     k = input.sparse_dim()
     if masked:
-        base = grad.sparse_mask(input)
+        if runtime.device.vendor_name == "mthreads":
+            # MUSA's sparse_mask corrupts the compressed index arrays; the COO
+            # path is correct and the conversions below restore the layout.
+            base = grad.sparse_mask(input.to_sparse_coo())
+        else:
+            base = grad.sparse_mask(input)
     elif input.dense_dim() == 0 and grad.dim() > k:
         base = (
             grad.to_sparse_csr() if layout == torch.sparse_csr else grad.to_sparse_csc()

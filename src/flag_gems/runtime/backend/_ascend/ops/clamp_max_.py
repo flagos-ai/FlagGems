@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.clamp_max import _convert_scalar
+
 logger = logging.getLogger(__name__)
 
 _MAX_GRID_LARGE = 65535
@@ -35,7 +37,7 @@ def clamp_max_gs(in_ptr, N, max_value, BLOCK: tl.constexpr):
         offs = start + tl.arange(0, BLOCK)
         mask = offs < N
         x = tl.load(in_ptr + offs, mask=mask)
-        y = tl.minimum(x, mv)
+        y = tl.minimum(x, mv, propagate_nan=tl.PropagateNan.ALL)
         tl.store(in_ptr + offs, y, mask=mask)
 
 
@@ -55,12 +57,13 @@ def clamp_max_bp(in_ptr, N, max_value, BLOCK: tl.constexpr):
             order=(0,),
         )
         x = tl.load(blk, boundary_check=(0,))
-        y = tl.minimum(x, mv)
+        y = tl.minimum(x, mv, propagate_nan=tl.PropagateNan.ALL)
         tl.store(blk, y, boundary_check=(0,))
 
 
 def clamp_max_(A, max_value):
     logger.debug("GEMS_ASCEND CLAMP_MAX_")
+    max_value = _convert_scalar(max_value, A.dtype)
     N = A.numel()
     if N == 0:
         return A

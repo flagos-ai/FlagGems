@@ -40,6 +40,8 @@ def test_fix__byte(shape, dtype):
     # ATen fix_ accepts integer dtypes and leaves them unchanged.
     inp = utils.randint_in_range(shape, dtype).to(flag_gems.device)
     ref_inp = utils.to_reference(inp.clone())
+    if flag_gems.vendor_name == "ascend":
+        ref_inp = ref_inp.cpu()
 
     ref_out = ref_inp.fix_()
     res_out = flag_gems.fix_(inp)

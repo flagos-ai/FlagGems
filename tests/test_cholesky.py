@@ -189,9 +189,12 @@ def test_cholesky_not_positive_definite_raises(dtype):
     inp = -_spd((4, 4), dtype)
     with pytest.raises(torch.linalg.LinAlgError):
         flag_gems.cholesky(inp)
+    ref_inp = utils.to_reference(inp)
+    if flag_gems.vendor_name == "enflame" and ref_inp.device.type != "cpu":
+        pytest.skip("enflame GCU aten::cholesky aborts on non-positive-definite input")
     # torch must raise the same class of error for the same input
     with pytest.raises(torch.linalg.LinAlgError):
-        _reference_cholesky(utils.to_reference(inp))
+        _reference_cholesky(ref_inp)
 
 
 @pytest.mark.cholesky

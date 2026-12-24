@@ -30,6 +30,12 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def fmod_func(x, y):
+    # Integer dtypes take the native remainder: the fp32 roundtrip loses the
+    # C-division-by-zero contract (ATen yields -1 / 255 there, the fp32 path
+    # yields 0) and int64 values above 2**24 would round in the fp32 cast.
+    # Native % matches ATen's srem semantics exactly (sign follows dividend).
+    if x.dtype.is_int() or y.dtype.is_int():
+        return x % y
     # Convert to float32 for computation to avoid libdevice float16/bfloat16 issues
     dtype = x.dtype
     x_fp32 = x.to(tl.float32)
@@ -41,6 +47,11 @@ def fmod_func(x, y):
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def fmod_func_tensor_scalar(x, y):
+    if x.dtype.is_int():
+        # The scalar y carries no dtype of its own; cast it into the tensor's
+        # window (wrapped-number semantics) before the remainder so Triton's
+        # int32 promotion cannot trip the signedness check against uint8.
+        return (x % y.to(x.dtype)).to(x.dtype)
     # Convert to float32 for computation to avoid libdevice float16/bfloat16 issues
     dtype = x.dtype
     x_fp32 = x.to(tl.float32)
@@ -114,8 +125,17 @@ class _FmodScalar(torch.autograd.Function):
         return grad, None
 
 
+def _reject_bool(*operands):
+    # ATen has no fmod kernel for bool ("fmod_cuda" not implemented for
+    # 'Bool'); mirror that instead of computing on a silently promoted path.
+    for op in operands:
+        if isinstance(op, torch.Tensor) and op.dtype == torch.bool:
+            raise NotImplementedError("\"fmod_cuda\" not implemented for 'Bool'")
+
+
 def fmod_tensor(A, B):
     logger.debug("GEMS FMOD_TENSOR")
+    _reject_bool(A, B)
     if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
         return _FmodTensor.apply(A, B)
     return fmod_func(A, B)
@@ -123,6 +143,7 @@ def fmod_tensor(A, B):
 
 def fmod_scalar(A, B):
     logger.debug("GEMS FMOD_SCALAR")
+    _reject_bool(A)
     if torch.is_grad_enabled() and A.requires_grad:
         return _FmodScalar.apply(A, B)
     return fmod_func_tensor_scalar(A, B)
@@ -130,9 +151,11 @@ def fmod_scalar(A, B):
 
 def fmod_tensor_(A, B):
     logger.debug("GEMS FMOD_TENSOR_")
+    _reject_bool(A, B)
     return fmod_func(A, B, out0=A)
 
 
 def fmod_scalar_(A, B):
     logger.debug("GEMS FMOD_SCALAR_")
+    _reject_bool(A)
     return fmod_func_tensor_scalar(A, B, out0=A)

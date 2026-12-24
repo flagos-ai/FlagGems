@@ -17,7 +17,7 @@ import torch
 
 import flag_gems
 
-from . import base, consts
+from . import base, consts, utils
 
 # torch.randn has no FP8 implementation, so FP8 inputs are built from an FP32
 # tensor; int8/uint8 go through the existing truncating path.
@@ -127,8 +127,8 @@ def conj_physical_backward__case_fn(shape, dtype):
 
 def conj_physical_backward__build_inputs_fn(plan, dtype, device):
     (shape,) = plan.builder_args
-    grad_output = torch.randn(shape, dtype=dtype, device=device)
-    inp = torch.randn(shape, dtype=dtype, device=device)
+    grad_output = utils.randn(shape, dtype=dtype, device=device)
+    inp = utils.randn(shape, dtype=dtype, device=device)
     return grad_output, inp
 
 
