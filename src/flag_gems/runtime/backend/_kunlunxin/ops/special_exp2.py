@@ -20,6 +20,8 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.runtime import torch_device_fn
+
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 try:
@@ -232,30 +234,31 @@ _IS_16BIT = (torch.float16, torch.bfloat16)
 def _special_exp2_sdnn(x, numel):
     out = torch.empty_like(x)
     try:
-        if x.dtype == torch.float16:
-            tile = _SDNN_TILE_F16
-            _special_exp2_sdnn_f16_kernel[(triton.cdiv(numel, tile),)](
-                x,
-                out,
-                numel,
-                tl.float16,
-                tile,
-                is_sdnn=True,
-                num_stages=2,
-                exp_range=_SDNN_EXP_RANGE_F16,
-            )
-        else:
-            tile = _SDNN_TILE_BF16
-            _special_exp2_sdnn_bf16_kernel[(triton.cdiv(numel, tile),)](
-                x,
-                out,
-                numel,
-                tl.bfloat16,
-                tile,
-                is_sdnn=True,
-                num_stages=2,
-                exp_range=_SDNN_EXP_RANGE_BF16,
-            )
+        with torch_device_fn.device(x.device):
+            if x.dtype == torch.float16:
+                tile = _SDNN_TILE_F16
+                _special_exp2_sdnn_f16_kernel[(triton.cdiv(numel, tile),)](
+                    x,
+                    out,
+                    numel,
+                    tl.float16,
+                    tile,
+                    is_sdnn=True,
+                    num_stages=2,
+                    exp_range=_SDNN_EXP_RANGE_F16,
+                )
+            else:
+                tile = _SDNN_TILE_BF16
+                _special_exp2_sdnn_bf16_kernel[(triton.cdiv(numel, tile),)](
+                    x,
+                    out,
+                    numel,
+                    tl.bfloat16,
+                    tile,
+                    is_sdnn=True,
+                    num_stages=2,
+                    exp_range=_SDNN_EXP_RANGE_BF16,
+                )
         return out
     except Exception as exc:  # pragma: no cover - SDNN unsupported device
         logger.warning(
