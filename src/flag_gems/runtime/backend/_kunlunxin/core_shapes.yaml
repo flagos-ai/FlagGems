@@ -115,6 +115,16 @@ cdist_backward:
     - [8, 64, 128]
   shape_desc: "batch, n1, dim"
 
+# Same frozen backward30 pointwise input set as the generic core_shapes.yaml.
+# This platform file replaces the generic one, so the entry must be repeated.
+neg_backward:
+  shapes:
+    - [257]
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+  shape_desc: "Frozen backward30 pointwise input shape"
+
 vdot:
   <<: *single_dim_shapes
 
