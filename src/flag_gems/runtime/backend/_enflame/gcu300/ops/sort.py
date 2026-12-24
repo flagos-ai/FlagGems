@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 from triton.language.core import _unwrap_if_constexpr
 
+from flag_gems.ops.sort import index_autograd
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -456,12 +457,27 @@ def sort_kernel(
 
 def sort(inp, dim=-1, descending=False):
     # We only implement stable radix sort here
-    logger.debug("GEMS_ENFLAME SORT")
-    return sort_stable(inp, stable=False, dim=dim, descending=descending)
+    logger.debug("GEMS_ENFLAME_GCU300 SORT")
+    return index_autograd(
+        "sort", _sort_forward_impl, [inp], {"dim": dim, "descending": descending}
+    )
 
 
 def sort_stable(inp, *, stable, dim=-1, descending=False):
-    logger.debug("GEMS_ENFLAME SORT_STABLE")
+    logger.debug("GEMS_ENFLAME_GCU300 SORT_STABLE")
+    return index_autograd(
+        "sort",
+        _sort_stable_forward_impl,
+        [inp],
+        {"dim": dim, "descending": descending, "stable": stable},
+    )
+
+
+def _sort_forward_impl(inp, dim=-1, descending=False):
+    return _sort_stable_forward_impl(inp, stable=False, dim=dim, descending=descending)
+
+
+def _sort_stable_forward_impl(inp, *, stable, dim=-1, descending=False):
 
     _ = stable
     sort_elem_cnt = inp.shape[dim]

@@ -106,6 +106,7 @@ _SWAP_PERMS = {}
 
 def mT(self):
     """Return the zero-copy transposed view of ``self`` (last two dims)."""
+    logger.debug("GEMS_ENFLAME_GCU400 MT")
     # Zero-cost type guard: a non-Tensor argument has no ``dim``, exactly like
     # the generic copy's "must be Tensor" rejection (custom message kept).
     try:

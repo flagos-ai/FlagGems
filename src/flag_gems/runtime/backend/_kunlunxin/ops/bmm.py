@@ -167,11 +167,31 @@ def bmm_kernel(
 
 def bmm(A, B):
     logger.debug("GEMS_KUNLUNXIN BMM")
+    assert A.shape[0] == B.shape[0], "Batch dim mismatch"
+    assert A.shape[2] == B.shape[1], "K dim mismatch"
     batch, M, K = A.shape
     _, _, N = B.shape
     A = A.contiguous()
     B = B.contiguous()
     out = torch.empty((batch, M, N), dtype=A.dtype, device=A.device)
+
+    if K == 0:
+        # The tiled kernel has no K iteration to run here, and the XPU
+        # compiler leaves the accumulator undefined, so fill the empty-sum
+        # result explicitly.
+        if batch > 0 and M > 0 and N > 0:
+            stride_cb, stride_cm, stride_cn = out.stride()
+            with torch_device_fn.device(A.device):
+                _bmm_out_zero_kernel[(M, batch)](
+                    out,
+                    N,
+                    stride_cb,
+                    stride_cm,
+                    stride_cn,
+                    BLOCK_N=256,
+                    num_warps=4,
+                )
+        return out
 
     grid_fn = lambda meta: (
         triton.cdiv(meta["M"], meta["TILE_M"]),
@@ -183,6 +203,131 @@ def bmm(A, B):
     return out
 
 
+# --- p80 bmm_out candidate (source sha256 5ac9a90de16e6b61fc5491c2f302434542d42a6321044c49c4437469d803a398) ---
+
+
+@triton.jit
+def _bmm_out_kernel(
+    A,
+    Bm,
+    C,
+    M,
+    N,
+    K,
+    stride_ab,
+    stride_am,
+    stride_ak,
+    stride_bb,
+    stride_bk,
+    stride_bn,
+    stride_cb,
+    stride_cm,
+    stride_cn,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    SUPER: tl.constexpr,
+    SUPER_M: tl.constexpr,
+    SUPER_N: tl.constexpr,
+    TRANSPOSED: tl.constexpr,
+    NO_MASK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    pid_b = tl.program_id(1)
+
+    num_pid_m = tl.cdiv(M, BLOCK_M)
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    if SUPER:
+        # 2-D super-block rasterization: consecutive tiles of one core come
+        # from a SUPER_M x SUPER_N tile rectangle, so both operands are reused.
+        num_super_n = num_pid_n // SUPER_N
+        super_id = pid // (SUPER_M * SUPER_N)
+        pid_in = pid % (SUPER_M * SUPER_N)
+        sid_m = super_id // num_super_n
+        sid_n = super_id % num_super_n
+        pid_m = sid_m * SUPER_M + pid_in // SUPER_N
+        pid_n = sid_n * SUPER_N + pid_in % SUPER_N
+    else:
+        num_pid_in_group = GROUP_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+        pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+        pid_n = (pid % num_pid_in_group) // group_size_m
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_m = tl.max_contiguous(tl.multiple_of(offs_m, BLOCK_M), BLOCK_M)
+    offs_n = tl.max_contiguous(tl.multiple_of(offs_n, BLOCK_N), BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+
+    a_ptrs = (
+        A
+        + pid_b * stride_ab
+        + (offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak)
+    )
+    b_ptrs = (
+        Bm
+        + pid_b * stride_bb
+        + (offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn)
+    )
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    if NO_MASK:
+        for k0 in range(0, tl.cdiv(K, BLOCK_K)):
+            a = tl.load(a_ptrs)
+            b = tl.load(b_ptrs)
+            acc = tl.dot(a, b, acc)
+            a_ptrs += BLOCK_K * stride_ak
+            b_ptrs += BLOCK_K * stride_bk
+    else:
+        for k0 in range(0, tl.cdiv(K, BLOCK_K)):
+            k_rem = K - k0 * BLOCK_K
+            a_mask = (offs_m[:, None] < M) & (offs_k[None, :] < k_rem)
+            b_mask = (offs_k[:, None] < k_rem) & (offs_n[None, :] < N)
+            a = tl.load(a_ptrs, mask=a_mask, other=0.0)
+            b = tl.load(b_ptrs, mask=b_mask, other=0.0)
+            acc = tl.dot(a, b, acc)
+            a_ptrs += BLOCK_K * stride_ak
+            b_ptrs += BLOCK_K * stride_bk
+
+    base = C + pid_b * stride_cb
+    if TRANSPOSED:
+        # innermost out stride is stride_cm, so store the transposed tile
+        c_ptrs = base + offs_n[:, None] * stride_cn + offs_m[None, :] * stride_cm
+        if NO_MASK:
+            tl.store(c_ptrs, tl.trans(acc).to(C.dtype.element_ty))
+        else:
+            c_mask = (offs_n[:, None] < N) & (offs_m[None, :] < M)
+            tl.store(c_ptrs, tl.trans(acc).to(C.dtype.element_ty), mask=c_mask)
+    else:
+        c_ptrs = base + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
+        if NO_MASK:
+            tl.store(c_ptrs, acc.to(C.dtype.element_ty))
+        else:
+            c_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+            tl.store(c_ptrs, acc.to(C.dtype.element_ty), mask=c_mask)
+
+
+@triton.jit
+def _bmm_out_zero_kernel(
+    C,
+    N,
+    stride_cb,
+    stride_cm,
+    stride_cn,
+    BLOCK_N: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_b = tl.program_id(1)
+    row = C + pid_b * stride_cb + pid_m * stride_cm
+    zeros = tl.zeros((BLOCK_N,), dtype=C.dtype.element_ty)
+    for n0 in range(0, tl.cdiv(N, BLOCK_N)):
+        offs_n = n0 * BLOCK_N + tl.arange(0, BLOCK_N)
+        tl.store(row + offs_n * stride_cn, zeros, mask=offs_n < N)
+
+
 def bmm_out(A, B, out):
     logger.debug("GEMS_KUNLUNXIN BMM_OUT")
     assert A.shape[0] == B.shape[0] == out.shape[0], "Batch dim mismatch"
@@ -190,11 +335,86 @@ def bmm_out(A, B, out):
     batch, M, K = A.shape
     _, _, N = B.shape
 
-    grid_fn = lambda meta: (
-        triton.cdiv(meta["M"], meta["TILE_M"]),
-        triton.cdiv(meta["N"], meta["TILE_N"]),
-        batch,
-    )
+    if batch == 0 or M == 0 or N == 0:
+        return out
+
+    stride_cb, stride_cm, stride_cn = out.stride()
+
+    if K == 0:
+        _bmm_out_zero_kernel[(M, batch)](
+            out,
+            N,
+            stride_cb,
+            stride_cm,
+            stride_cn,
+            BLOCK_N=256,
+            num_warps=4,
+        )
+        return out
+
+    stride_ab, stride_am, stride_ak = A.stride()
+    stride_bb, stride_bk, stride_bn = B.stride()
+
+    if M % 256 == 0 and N % 256 == 0:
+        BLOCK_M = 256
+        BLOCK_N = 256
+    else:
+        BLOCK_M = 128
+        BLOCK_N = 128
+
+    if K % 256 == 0:
+        BLOCK_K = 256
+        num_stages = 2
+    elif K % 128 == 0:
+        BLOCK_K = 128
+        num_stages = 2
+    else:
+        BLOCK_K = 64
+        num_stages = 3
+
+    num_warps = 8
+    no_mask = (M % BLOCK_M == 0) and (N % BLOCK_N == 0) and (K % BLOCK_K == 0)
+    GROUP_M = 8
+
+    num_pid_m = (M + BLOCK_M - 1) // BLOCK_M
+    num_pid_n = (N + BLOCK_N - 1) // BLOCK_N
+    SUPER_M = 4
+    SUPER_N = 4
+    if num_pid_m % SUPER_M == 0 and num_pid_n % SUPER_N == 0:
+        super_mode = True
+    else:
+        SUPER_M = 1
+        SUPER_N = 1
+        super_mode = False
+
+    grid = (num_pid_m * num_pid_n, batch)
     with torch_device_fn.device(A.device):
-        bmm_kernel[grid_fn](A, B, out, M, N, K)
+        _bmm_out_kernel[grid](
+            A,
+            B,
+            out,
+            M,
+            N,
+            K,
+            stride_ab,
+            stride_am,
+            stride_ak,
+            stride_bb,
+            stride_bk,
+            stride_bn,
+            stride_cb,
+            stride_cm,
+            stride_cn,
+            BLOCK_M=BLOCK_M,
+            BLOCK_N=BLOCK_N,
+            BLOCK_K=BLOCK_K,
+            GROUP_M=GROUP_M,
+            SUPER=super_mode,
+            SUPER_M=SUPER_M,
+            SUPER_N=SUPER_N,
+            TRANSPOSED=(stride_cn != 1 and stride_cm == 1),
+            NO_MASK=no_mask,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
     return out

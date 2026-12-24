@@ -22,7 +22,7 @@ import triton
 import triton.language as tl
 from torch.autograd.graph import increment_version
 
-from flag_gems.ops._foreach_copy import (
+from flag_gems.ops._foreach_binary import (
     _copy_validated_pairs,
     _has_inter_pair_alias,
     _launch_group,

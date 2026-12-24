@@ -75,6 +75,11 @@ def check(op, x, g, **kw):
 @pytest.mark.parametrize("shape", [(), (0,), (257,), (3, 7), (2, 17, 31)])
 @pytest.mark.parametrize("strided", [False, True])
 def test_vjp(op, dtype, shape, strided):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip(
+            "enflame GCU has no native FP64 arithmetic; the FP64 softshrink_backward "
+            "kernel cannot compile on this backend"
+        )
     torch.manual_seed(20261123)
     x, g = (value(shape, dtype, strided), value(shape, dtype, strided))
     before = (x.clone(), g.clone())
@@ -89,6 +94,11 @@ def test_vjp(op, dtype, shape, strided):
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("lambd", [0.0, 0.5, 2.0])
 def test_softshrink_boundaries(dtype, lambd):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip(
+            "enflame GCU has no native FP64 arithmetic; the FP64 softshrink_backward "
+            "kernel cannot compile on this backend"
+        )
     x = torch.tensor(
         [-3.0, -lambd, 0.0, lambd, 3.0, float("nan")],
         device=flag_gems.device,
@@ -126,6 +136,15 @@ def test_backward_input_device_guard():
 )
 @pytest.mark.parametrize("layout", ["contiguous", "strided", "broadcast"])
 def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, layout):
+    if flag_gems.vendor_name == "enflame" and (
+        grad_dtype == torch.float64
+        or saved_dtype == torch.float64
+        or destination == torch.float64
+    ):
+        pytest.skip(
+            "enflame GCU has no native FP64 arithmetic; the FP64 softshrink_backward "
+            "kernel cannot compile on this backend"
+        )
     shape = (3, 5)
     x = torch.linspace(
         -1.1, 1.1, 15, device=flag_gems.device, dtype=saved_dtype
@@ -172,6 +191,20 @@ def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, lay
 @pytest.mark.parametrize("layout", ["contiguous", "strided", "broadcast"])
 def test_backward_integral_promotion(pair, destination, layout):
     grad_dtype, saved_dtype = pair
+    if flag_gems.vendor_name == "enflame" and (
+        grad_dtype == torch.float64
+        or saved_dtype == torch.float64
+        or destination == torch.float64
+        or (
+            grad_dtype == torch.int64
+            and saved_dtype == torch.int64
+            and destination is not None
+        )
+    ):
+        pytest.skip(
+            "enflame GCU: FP64 softshrink_backward cannot compile, and native aten "
+            "softshrink_backward.grad_input is not implemented for int64 self"
+        )
     base = torch.arange(30, device=flag_gems.device).reshape(3, 10)
     grad = (base % 3).to(grad_dtype)
     x = (base.to(torch.float64) / 7.0 - 2.0).to(saved_dtype)
@@ -212,6 +245,13 @@ def test_backward_integral_promotion(pair, destination, layout):
     + [("strided_out", target) for target in [*utils.FLOAT_DTYPES, torch.float64]],
 )
 def test_backward_scalar_precision(dtype, parameter, layout, target_dtype):
+    if flag_gems.vendor_name == "enflame" and (
+        dtype == torch.float64 or target_dtype == torch.float64
+    ):
+        pytest.skip(
+            "enflame GCU has no native FP64 arithmetic; the FP64 softshrink_backward "
+            "kernel cannot compile on this backend"
+        )
     values = [
         parameter - 1e-12,
         parameter,
@@ -348,6 +388,11 @@ def test_registered_backward_schema(op, out, monkeypatch):
 @pytest.mark.softshrink_backward_out
 @pytest.mark.parametrize("op", ["softshrink"])
 def test_out_partial_overlap(op):
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "native aten softshrink_backward.grad_input does not detect partial "
+            "overlap on GCU"
+        )
     base = torch.randn(33, device=flag_gems.device)
     g = base[:31]
     target = base[1:32]

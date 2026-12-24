@@ -29,9 +29,13 @@ Architecture: pairs are classified on the host into
   launch per pair using an int64 descriptor table.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 MAX_DIMS = 8
 META = 32
@@ -410,8 +414,9 @@ def _is_two_step(dd, sd):
 # entry point
 # ---------------------------------------------------------------------------
 def foreach_copy_(self, src, non_blocking=False):
+    logger.debug("GEMS_METAX FOREACH_COPY_")
     # Shared checked copy path keeps pointer metadata in kernel arguments,
     # including across graph capture/replay and tensor-list shape changes.
-    from flag_gems.ops._foreach_copy import foreach_copy_
+    from flag_gems.ops._foreach_binary import foreach_copy_
 
     return foreach_copy_(self, src, non_blocking=non_blocking)

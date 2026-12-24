@@ -708,7 +708,7 @@ def _put_impl(inp, index, source, accumulate=False):
 
 
 def put_(inp, index, source, accumulate=False):
-    logger.debug("GEMS_ENFLAME PUT_")
+    logger.debug("GEMS_ENFLAME_GCU400 PUT_")
 
     # Validation order mirrors ATen: device, then index dtype, then source
     # dtype, then numel, then the memory-overlap checks. Measured against

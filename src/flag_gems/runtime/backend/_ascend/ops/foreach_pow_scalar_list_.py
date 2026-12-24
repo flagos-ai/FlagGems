@@ -35,11 +35,14 @@ compile time (``MODE``/``FLAGS``): exponent 0.5 becomes a single vector sqrt and
 the general path keeps ATen's 0/1/integral/odd/NaN cases as static branches.
 """
 
+import logging
 import math
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # Exponent special cases, resolved per call (compile-time).
 _M_GENERIC = tl.constexpr(0)
@@ -77,6 +80,9 @@ def _pow_apply(x, p, MODE: tl.constexpr, FLAGS: tl.constexpr):
     if FLAGS & 4:  # p == 0
         return tl.full(x.shape, 1.0, tl.float32)
     y = tl.exp2(p * tl.log2(tl.abs(x)))
+    # IEEE ``pow(1, p) == 1`` for every p, including +-inf; the exp2 identity
+    # turns that into ``exp2(inf * 0)`` -> NaN without this guard.
+    y = tl.where(x == 1.0, 1.0, y)
     if FLAGS & 2:  # odd integer exponent keeps the sign of a negative base
         y = tl.where(x < 0.0, -y, y)
     if (FLAGS & 1) == 0:  # negative base with a non-integral exponent -> NaN
@@ -351,6 +357,7 @@ def _flags(p):
 
 
 def foreach_pow_scalar_list_(self, exponent):
+    logger.debug("GEMS_ASCEND FOREACH_POW_SCALAR_LIST_")
     tensors = list(self)
     n_tensors = len(tensors)
     if n_tensors == 0:
@@ -433,3 +440,7 @@ def foreach_pow_scalar_list_(self, exponent):
                 t, n, p, MODE=_M_GENERIC, FLAGS=_flags(p), BLOCK=_BLOCK
             )
     return None
+
+
+# Generic wrapper name for GeneralOpRegistrar._resolve_live_override.
+_foreach_pow__ScalarList = foreach_pow_scalar_list_

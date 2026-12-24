@@ -123,6 +123,19 @@ def _fpow(a, s):
 
 
 @triton.jit
+def _fsqrt(a, s):
+    """``pow(x, 0.5)`` -- ATen's XPU native computes it as ``sqrt`` (verified
+    2026-12-07: ``pow(x, 0.5)`` and ``sqrt(x)`` agree on ``-0.0``, ``-1``,
+    ``+-inf`` and ``nan``), and the generic ``exp2(log2(a) * s)`` route is
+    ~3-5x slower than the native sqrt on the large shapes.  The host picks
+    this kernel only when every scalar in the bucket is exactly ``0.5``.
+    """
+    if a.dtype == tl.float64:
+        return tl.sqrt(a)
+    return tl.sqrt(a.to(tl.float32))
+
+
+@triton.jit
 def _fpow_rev(a, s):
     # pow.ScalarAndTensor: ``a`` is the exponent list element, ``s`` the base.
     if a.dtype == tl.float64:
@@ -219,6 +232,42 @@ def _pw_pow(a, s):
     return _fpow(a, s)
 
 
+# ``pow(x, 0.5)`` fast path: the codegen kernel with the default
+# ``isCloseVectorization=False`` lowers ``tl.sqrt`` to ``llvm.sqrt.v16f32``
+# which the XPU LLVM backend re-packs into 128 scalar ``sqrt.f.rn`` +
+# vextract/vor (0.72x fp16 / 0.64x fp32 on 16.7M, 2026-12-07).  Closing the
+# vectorizer keeps the sqrt on scalar registers (0.82x fp16 / 0.89x fp32 /
+# 1.12x bf16 -- the last already beats torch, whose native sqrt is the
+# saturated-bandwidth floor), so this one kernel gets its own config.
+_PW_CONFIG_VEC = CodeGenConfig(
+    512,
+    (65536, 65536, 65536),
+    32,
+    True,
+    prefer_1d_tile=True,
+    buffer_size_limit=4096,
+    isCloseVectorization=True,
+    unroll_num=8,
+    kunlunAutoGrid=True,
+)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, False],
+    promotion_methods=[(0, 1, "DEFAULT")],
+    config=_PW_CONFIG_VEC,
+)
+@triton.jit
+def _pw_sqrt_vec(a, s):
+    return _fsqrt(a, s)
+
+
+@_pw
+@triton.jit
+def _pw_sqrt(a, s):
+    return _fsqrt(a, s)
+
+
 @_pw
 @triton.jit
 def _pw_pow_rev(a, s):
@@ -233,6 +282,9 @@ _PW_FOR = {
     _fmul: _pw_mul,
     _fdiv: _pw_div,
     _fpow: _pw_pow,
+    # ``_fsqrt`` maps to the vectorizer-closed kernel (see _PW_CONFIG_VEC);
+    # the default-config ``_pw_sqrt`` is kept only for API compatibility.
+    _fsqrt: _pw_sqrt_vec,
     _fpow_rev: _pw_pow_rev,
 }
 
@@ -839,7 +891,16 @@ def _launch1(
     # bf16 has no hardware ALU on XPU3 and the hand-written kernel below runs it
     # at 3.3x the fp16 rate; the codegen path does not pay that penalty.  See
     # the "bf16 large-shape route" block above for the measurements.
-    if src.dtype is torch.bfloat16 and dst.dtype is torch.bfloat16:
+    # ``_fsqrt`` (the pow(x, 0.5) fast path) is also routed through codegen for
+    # every dtype: the hand-written kernel lowers ``llvm.sqrt.v16f32`` to 128
+    # scalar ``sqrt.f.rn`` + vextract/vor re-packing (measured 0.69x fp16 /
+    # 0.63x fp32 on 16.7M), while the codegen path measures 0.72x / 0.64x and
+    # skips the re-packing on bf16 (0.84x).
+    if (src.dtype is torch.bfloat16 and dst.dtype is torch.bfloat16) or (
+        fn is _fsqrt
+        and src.dtype in (torch.float16, torch.float32)
+        and dst.dtype is src.dtype
+    ):
         pw = _PW_FOR.get(fn)
         if pw is not None:
             pw(src, val, out0=dst)
@@ -857,7 +918,12 @@ def _launch1(
     else:
         tile_size = MAX_TILE
         num_tiles = triton.cdiv(n, tile_size)
-    num_ctas = 12 if num_tiles > 1 else 1
+    # 12 CTA was the original clamp_max recipe; a wider grid (up to 128 CTA)
+    # reaches the native copy bandwidth on the 16.7M-element shapes (measured
+    # 1775 GB/s vs 12-CTA ~1000 GB/s, 2026-12-07) at no cost on smaller sizes.
+    num_ctas = min(128, max(12, triton.cdiv(num_tiles, 4)))
+    if num_tiles == 1:
+        num_ctas = 1
     tiles_per_cta = triton.cdiv(num_tiles, num_ctas)
     num_warps = 16 if tile_size >= 4096 else (8 if tile_size >= 2048 else 4)
     _foreach1_kernel[(num_ctas,)](
@@ -1030,7 +1096,14 @@ def _apply_scalar(name: str, self, scalars, inplace: bool):
         bucket[2].append(float(v))
 
     for (_dev, _in_dt, _out_dt), (srcs, dsts, vals) in buckets.items():
-        _launch(srcs, dsts, vals, fn)
+        # ``pow(x, 0.5)`` is computed as ``sqrt`` by ATen's XPU native; the
+        # generic ``exp2(log2(a) * s)`` route is ~3-5x slower on large shapes.
+        # Only take the fast path when the whole bucket is exactly 0.5 (a mixed
+        # ``ScalarList`` keeps the generic kernel).
+        if fn is _fpow and all(v == 0.5 for v in vals):
+            _launch(srcs, dsts, vals, _fsqrt)
+        else:
+            _launch(srcs, dsts, vals, fn)
 
     for dst_view, staged in writebacks:
         dst_view.copy_(staged)

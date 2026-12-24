@@ -317,8 +317,15 @@ def _less_scalar_run(A, scalar, n):
     return False
 
 
+# The bool store path cannot cast back to a float8 element type.
+def _is_fp8(t):
+    return t.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+
+
 def less_(A, B):
-    logger.debug("GEMS_ENFLAME LESS_")
+    logger.debug("GEMS_ENFLAME_GCU400 LESS_")
+    if _is_fp8(A):
+        raise NotImplementedError("less_ is not implemented for fp8 inputs")
     if (
         A.numel() >= _SMALL_N
         and A.device == B.device
@@ -335,7 +342,9 @@ def less_(A, B):
 
 
 def less_scalar_(A, B):
-    logger.debug("GEMS_ENFLAME LESS_SCALAR_")
+    logger.debug("GEMS_ENFLAME_GCU400 LESS_SCALAR_")
+    if _is_fp8(A):
+        raise NotImplementedError("less_ is not implemented for fp8 inputs")
     if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
         n = A.numel()
         if n >= _SMALL_N:

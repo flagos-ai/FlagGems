@@ -144,7 +144,7 @@ def _replicate_on_host(src, ext, strd, srcrow, tgt_dense, sp_new, F, nnz, nnz_ne
 
 
 def sparse_broadcast_to_copy(self, size, out=None):
-    logger.debug("GEMS_ENFLAME SPARSE BROADCAST TO COPY")
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_BROADCAST_TO_COPY BROADCAST TO COPY")
     result = _sparse_broadcast_to_copy_impl(self, size)
     if out is not None:
         out.copy_(result)

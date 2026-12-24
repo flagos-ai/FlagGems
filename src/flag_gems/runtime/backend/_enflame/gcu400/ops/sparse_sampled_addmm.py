@@ -5,6 +5,10 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.sparse_sampled_addmm import _grad_to_dense, _sample_grad_kernel
+from flag_gems.ops.sparse_sampled_addmm import (
+    _SparseSampledAddmm as _CommonSparseSampledAddmm,
+)
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -25,9 +29,11 @@ _SAMPLED_ADDMM_DTYPES = {
 
 def _broadcast_sparse_csr(input, shape):
     if input.shape == shape:
+        # torch_gcu's sparse CSR front end leaks freshly allocated index buffers
+        # (~nnz * 8 bytes) per call; indices are read-only, so share them.
         return torch.sparse_csr_tensor(
-            input.crow_indices().clone(),
-            input.col_indices().clone(),
+            input.crow_indices(),
+            input.col_indices(),
             input.values().clone(),
             size=input.shape,
             dtype=input.dtype,
@@ -115,11 +121,11 @@ _MAX_ACC_ELEMS = 32768
 # batches measured 2.3x slower than the per-batch sequence (100.6ms vs 41.0ms).
 _SLOT_MAP_BUDGET_BYTES = 128 << 20
 
-# Budget for the dense scratch buffer of the two-stage epilogue.  Below it, storing
-# the tile densely and folding it onto the values in value order is clearly cheaper
-# than one dependent random access per nonzero; above it the dense buffer would
-# rival the operator's own footprint, so the slot-map epilogue stays in charge.
-_DENSE_EPI_BUDGET_BYTES = 384 << 20
+# Budget for the dense scratch buffer of the two-stage epilogue.  The dense path
+# (coalesced tile store, then a value-order fold) is cheaper than the per-nonzero
+# scatter at every benchmarked shape; it is bounded only by device memory, and the
+# largest case (16 x 4096^3, fp32 scratch) needs 1 GiB of the 144 GiB board.
+_DENSE_EPI_BUDGET_BYTES = 2 << 30
 
 
 @libentry()
@@ -430,29 +436,22 @@ def _select_kernel_config(B, M, N, K, dtype):
             block_m //= 2
         else:
             block_n //= 2
-    even = even and M % block_m == 0 and N % block_n == 0
-    # The shared table keeps a 64-deep K block for 16-bit operands (``bmm`` can
-    # live with it because the accumulation stays narrow).  Here the accumulator
-    # is always fp32, and on the mid-size batched shapes the 64-deep block leaves
-    # the MMA pipeline short: widening K to 128 with two stages measured 1.843 ->
-    # 1.753 ms on (16,1024,1024)x(16,1024,1024) and 6.093 -> 5.258 ms on
-    # (16,2048,2048)x(16,2048,2048) at 10% density, both fp16.
-    if (
-        dtype in (torch.float16, torch.bfloat16)
-        and block_k == 64
-        and K > 64
-        and block_m * block_n <= _MAX_ACC_ELEMS
-    ):
-        block_k = 128
-        num_stages = 2
-        even = even and K % block_k == 0
     tiles = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
     if tiles > _MAX_GRID_1D:
         # Fall back to wide tiles when a single batch would overflow grid.x.
         block_m, block_n, tiles = _pick_dot_blocks(M, N)
         block_k = _dot_block(K, 64)
         num_warps, num_stages = 4, 2
-        even = M % block_m == 0 and N % block_n == 0 and K % block_k == 0
+    # GCU400's tl.dot pipeline silently corrupts the second warp slice for
+    # 128x256 tiles and for K blocks wider than 32 at 1024/2048; keep the
+    # matrix-unit tile inside the exact 128x128x32, 2-warp, single-stage region.
+    block_m = min(block_m, 128)
+    block_n = min(block_n, 128)
+    block_k = min(block_k, 32)
+    num_warps = min(num_warps, 2)
+    num_stages = 1
+    tiles = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
+    even = M % block_m == 0 and N % block_n == 0 and K % block_k == 0
     return block_m, block_n, block_k, num_warps, num_stages, even, tiles
 
 
@@ -591,7 +590,13 @@ def _sparse_sampled_addmm_impl(input, mat1, mat2, *, beta=1.0, alpha=1.0, out=No
     dense_epi = B * M * N * dense_dtype.itemsize <= _DENSE_EPI_BUDGET_BYTES
     # One launch for the whole batch needs a batch-wide addressable scratch, so it is
     # only possible while the per-batch overhead it saves is worth the footprint.
-    batch_grouped = B > 1 and B * M * N * 4 <= _SLOT_MAP_BUDGET_BYTES
+    # The dense scratch is allocated whole-batch, so with the dense epilogue a single
+    # launch can address every batch; the slot map instead only pays for a grouped
+    # launch while a ``B x M x N`` int32 map fits its own budget.
+    if dense_epi:
+        batch_grouped = B > 1
+    else:
+        batch_grouped = B > 1 and B * M * N * 4 <= _SLOT_MAP_BUDGET_BYTES
     num_batches = B if batch_grouped else 1
     dense_buf = None
     idx_map = None
@@ -604,7 +609,14 @@ def _sparse_sampled_addmm_impl(input, mat1, mat2, *, beta=1.0, alpha=1.0, out=No
 
     grid_fill = (min(M * num_batches, _MAX_GRID_1D),)
     grid_dot = (min(tiles_per_batch * num_batches, _MAX_GRID_1D),)
-    grid_gather = (min(B * M, _MAX_GRID_1D),)
+    # Rows carry only ~nnz/row values, so one program per row launches thousands
+    # of tiny programs; cap the grid and let each program own several rows.
+    grid_gather = (min(B * M, 192),)
+    # The fold walks one CSR row's nonzero run per inner iteration.  Size the row
+    # block just above the average run so a typical row fills it in one pass
+    # instead of leaving most lanes masked, clamped to the kernel's range.
+    avg_run = (nnz_per_batch / M) if M else 1.0
+    gather_block = 1 << max(7, min(10, math.ceil(math.log2(max(1.0, avg_run * 1.25)))))
 
     logger.debug(
         "GEMS SPARSE_SAMPLED_ADDMM, [shape info]: batch=%s, M=%s, N=%s, K=%s, "
@@ -681,7 +693,7 @@ def _sparse_sampled_addmm_impl(input, mat1, mat2, *, beta=1.0, alpha=1.0, out=No
     # Conservative retry used when the swept tiles do not fit the DSM budget.
     fb_m = _clamp_tile(M, _SAFE_FALLBACK_CONFIG[0])
     fb_n = _clamp_tile(N, _SAFE_FALLBACK_CONFIG[1])
-    fb_k = _clamp_tile(K, _SAFE_FALLBACK_CONFIG[2], floor=16)
+    fb_k = min(_clamp_tile(K, _SAFE_FALLBACK_CONFIG[2], floor=16), 32)
     fb_tiles = triton.cdiv(M, fb_m) * triton.cdiv(N, fb_n)
     fallback_launch = dict(
         BLOCK_M=fb_m,
@@ -694,8 +706,8 @@ def _sparse_sampled_addmm_impl(input, mat1, mat2, *, beta=1.0, alpha=1.0, out=No
         EVEN=(M % fb_m == 0 and N % fb_n == 0 and K % fb_k == 0),
         IS_FP64=is_fp64,
         MANUAL_DOT=manual_dot,
-        num_warps=_SAFE_FALLBACK_CONFIG[3],
-        num_stages=_SAFE_FALLBACK_CONFIG[4],
+        num_warps=2,
+        num_stages=1,
     )
     fallback_grid = (min(fb_tiles * num_batches, _MAX_GRID_1D),)
 
@@ -753,7 +765,7 @@ def _sparse_sampled_addmm_impl(input, mat1, mat2, *, beta=1.0, alpha=1.0, out=No
                 crow_2d.stride(0),
                 col_2d.stride(0),
                 nnz_per_batch,
-                BLOCK=256,
+                BLOCK=gather_block,
             )
         elif batch_grouped:
             _build_slot_map(0)
@@ -772,8 +784,74 @@ def _sparse_sampled_addmm_impl(input, mat1, mat2, *, beta=1.0, alpha=1.0, out=No
     return out
 
 
+class _SparseSampledAddmm(_CommonSparseSampledAddmm):
+    """Forward runs the shared implementation; the backward keeps the GEMMs
+    on the GCU-specific Triton ``bmm``/``mul``/``sum_dim`` kernels."""
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from .bmm import bmm
+        from .mul import mul
+        from .sum import sum_dim
+
+        input, mat1, mat2 = ctx.saved_tensors
+        grad_input = grad_mat1 = grad_mat2 = None
+        if ctx.needs_input_grad[0]:
+            if grad_output.layout == torch.strided:
+                grad_input = mul(grad_output, ctx.beta)
+            else:
+                grad_input = torch.sparse_csr_tensor(
+                    grad_output.crow_indices(),
+                    grad_output.col_indices(),
+                    mul(grad_output.values(), ctx.beta),
+                    size=grad_output.shape,
+                    device=input.device,
+                    dtype=input.dtype,
+                )
+            if input.dim() == 2 and grad_output.dim() > 2:
+                grad_input = sum_dim(
+                    _grad_to_dense(grad_input), list(range(grad_output.dim() - 2))
+                )
+        if ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
+            grad_dense = _grad_to_dense(grad_output)
+            sampled = torch.zeros_like(grad_dense)
+            rows, cols = grad_dense.shape[-2:]
+            batches = math.prod(grad_dense.shape[:-2])
+            pattern = _broadcast_sparse_csr(input, grad_dense.shape)
+            if rows and pattern._nnz() and batches:
+                with torch_device_fn.device(input.device):
+                    _sample_grad_kernel[(batches * rows,)](
+                        pattern.crow_indices(),
+                        pattern.col_indices(),
+                        grad_dense,
+                        sampled,
+                        rows,
+                        cols,
+                        pattern._nnz(),
+                        BLOCK=256,
+                    )
+            sampled = mul(sampled, ctx.alpha).reshape(batches, rows, cols)
+            if ctx.needs_input_grad[1]:
+                right = mat2.reshape(batches, mat2.shape[-2], cols)
+                grad_mat1 = bmm(sampled, right.transpose(-1, -2)).reshape(mat1.shape)
+            if ctx.needs_input_grad[2]:
+                left = mat1.reshape(batches, rows, mat1.shape[-1])
+                grad_mat2 = bmm(left.transpose(-1, -2), sampled).reshape(mat2.shape)
+        return grad_input, grad_mat1, grad_mat2, None, None
+
+
 def sparse_sampled_addmm(input, mat1, mat2, *, beta=1.0, alpha=1.0):
-    logger.debug("GEMS_ENFLAMESPARSE_SAMPLED_ADDMM")
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_SAMPLED_ADDMM")
+    if torch.is_grad_enabled() and (
+        (
+            torch.is_tensor(input)
+            and input.requires_grad
+            and input.layout == torch.sparse_csr
+        )
+        or (torch.is_tensor(mat1) and mat1.requires_grad)
+        or (torch.is_tensor(mat2) and mat2.requires_grad)
+    ):
+        return _SparseSampledAddmm.apply(input, mat1, mat2, beta, alpha)
     return _sparse_sampled_addmm_impl(input, mat1, mat2, beta=beta, alpha=alpha)
 
 

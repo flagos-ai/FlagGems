@@ -89,14 +89,14 @@ def _launch_cos(inp, out):
 
 
 def cos(A):
-    logger.debug("GEMS_ENFLAME COS")
+    logger.debug("GEMS_ENFLAME_GCU400 COS")
     if _is_fast_path_applicable(A):
         return _launch_cos(A, torch.empty_like(A))
     return cos_func(A)
 
 
 def cos_(A):
-    logger.debug("GEMS_ENFLAME COS_")
+    logger.debug("GEMS_ENFLAME_GCU400 COS_")
     if _is_fast_path_applicable(A):
         return _launch_cos(A, A)
     cos_func(A, out0=A)

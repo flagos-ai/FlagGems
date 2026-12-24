@@ -222,7 +222,7 @@ def histogramdd(input, bins, range=None, weight=None, density=False):
         tuple: (hist, bin_edges) where hist has shape (bins[0], bins[1], ..., bins[D-1])
                and bin_edges is a list of D edge tensors
     """
-    logger.debug("GEMS_ENFLAME HISTOGRAMDD")
+    logger.debug("GEMS_ENFLAME_GCU400 HISTOGRAMDD")
 
     if input.dtype not in [torch.float32, torch.float64]:
         raise NotImplementedError(
