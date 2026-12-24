@@ -234,7 +234,6 @@ from ._sparse_sum_backward import (  # noqa: F401
     _sparse_sum_backward,
     _sparse_sum_backward_out,
 )
-from ._spsolve import spsolve
 from ._thnn_differentiable_gru_cell_backward import (  # noqa: F401
     _thnn_differentiable_gru_cell_backward,
 )
@@ -1089,6 +1088,7 @@ from .special_zeta import (
 )
 from .split_copy import split_copy
 from .split_with_sizes_copy import split_with_sizes_copy  # noqa: F401
+from .spsolve import spsolve
 from .sqrt import sqrt, sqrt_
 from .square import square, square_out
 from .square_ import square_

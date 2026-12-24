@@ -102,10 +102,12 @@ def _csr_to_dense_cm_kernel(
         mask = offs < end
         cols = tl.load(col_ptr + offs, mask=mask, other=0).to(tl.int64)
         vals = tl.load(val_ptr + offs, mask=mask, other=0.0)
-        # Length mask only: a conjoined store mask is miscompiled on this
-        # backend and silently drops the first nnz entry.
+        # KLX can drop entry zero with a combined scatter mask. Redirect
+        # invalid columns to the allocated RHS slot, overwritten before solve.
+        valid = (cols >= 0) & (cols < n_cols)
+        safe_cols = tl.where(valid, cols, LDA)
         tl.store(
-            dense_ptr + cols * LDA + row64,
+            dense_ptr + safe_cols * LDA + row64,
             vals.to(dense_ptr.dtype.element_ty),
             mask=mask,
         )
