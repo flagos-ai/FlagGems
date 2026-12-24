@@ -367,6 +367,11 @@ def test_coalesce_backward_rejects_fp8_values():
     # reference to CPU and the device-only restore is skipped there.
     if utils.TO_CPU:
         pytest.skip("reference-device suite; skipped under --ref=cpu")
+    if flag_gems.vendor_name == "ascend":
+        pytest.skip(
+            "Ascend has no aclnnInplaceZero for float8_e4m3fn (161002): the fp8 "
+            "fixture dies at torch.zeros before the op under test runs."
+        )
     indices = torch.zeros((1, 3), dtype=torch.long, device=flag_gems.device)
     values = torch.zeros(3, dtype=torch.float8_e4m3fn, device=flag_gems.device)
     inp = torch.sparse_coo_tensor(indices, values, (4,), device=flag_gems.device)
