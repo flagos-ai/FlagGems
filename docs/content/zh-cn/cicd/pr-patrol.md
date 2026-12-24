@@ -42,7 +42,7 @@ GitHub 调度可能导致实际启动时间延后。实现位于 `.github/script
 | `status/needs-cla` | 存在 `license/cla` 检查且尚未通过。 |
 | `status/changes-requested` | 仍有评审意见等待作者回复或更新。 |
 | `status/ci-failed` | 适用范围内的检查以 `FAILURE` 结论失败（即测试或构建真实失败）。 |
-| `status/ci-infra` | **适用范围内的检查因基础设施问题失败（`TIMED_OUT`、`CANCELLED`、`STARTUP_FAILURE`、`ACTION_REQUIRED`），或作者通过评论 `@github-actions ci-infra` 上报了基础设施故障；已路由给 CI 维护者处理。** |
+| `status/ci-infra` | **适用范围内的检查因基础设施问题失败（`CANCELLED`、`STARTUP_FAILURE`），或作者通过评论 `@github-actions ci-infra` 上报了基础设施故障；已路由给 CI 维护者处理。** |
 | **`status/ready-to-merge`** | **PR 可合并且状态为 clean，`rule-check-required` 已通过，评审已批准且无未解决的讨论。** |
 | `status/first-time-contributor` | 首次贡献者的 PR 尚无实质性 CI 检查结果，或缺少 `rule-check-required` 结果。 |
 | `status/no-ci-results` | 尚无实质性 CI 检查（仅包含 CLA、triage 或 collect 检查不计入）。 |
@@ -61,7 +61,7 @@ GitHub 调度可能导致实际启动时间延后。实现位于 `.github/script
 - **`unittest-required`**：完全不参与 CI 分类，也不计入实质性检查数量。
 
 CI 失败分为两类：`FAILURE` 结论（测试或构建真实失败）保持 `status/ci-failed`；
-仅剩基础设施类结论（超时、被取消、启动失败、待审批）时自动归类为
+仅剩基础设施类结论（被取消、启动失败）时自动归类为
 `status/ci-infra`。作者认为失败属于 CI 自身问题时，可在 PR 评论
 `@github-actions ci-infra` 上报：巡检会将标签改为 `status/ci-infra`，并将 CI
 维护者（当前为 @103yiran）设为 assignee 和 review 请求对象。该标签在 CI 仍

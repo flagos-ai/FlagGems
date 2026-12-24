@@ -47,7 +47,7 @@ refer to the latest PR commit.
 | `status/needs-cla` | A `license/cla` check is present and has not passed. |
 | `status/changes-requested` | Review feedback still awaits an author response or update. |
 | `status/ci-failed` | An applicable check concluded `FAILURE` — a genuine test or build failure. |
-| `status/ci-infra` | **An applicable check failed from an infrastructure problem (`TIMED_OUT`, `CANCELLED`, `STARTUP_FAILURE`, `ACTION_REQUIRED`), or the author reported a CI infrastructure fault by commenting `@github-actions ci-infra`; routed to the CI maintainers.** |
+| `status/ci-infra` | **An applicable check failed from an infrastructure problem (`CANCELLED`, `STARTUP_FAILURE`), or the author reported a CI infrastructure fault by commenting `@github-actions ci-infra`; routed to the CI maintainers.** |
 | **`status/ready-to-merge`** | **The PR is mergeable and clean, `rule-check-required` passed, required reviews are approved, and no review threads remain unresolved.** |
 | `status/first-time-contributor` | A first-time author has no substantive CI results or no `rule-check-required` result. |
 | `status/no-ci-results` | There are no substantive CI checks; CLA, triage, and collect checks alone do not qualify. |
@@ -70,8 +70,8 @@ rules):
 
 CI failures are split into two kinds: checks that concluded `FAILURE` (genuine test
 or build breakage) keep `status/ci-failed`, while failure sets consisting only of
-infrastructure conclusions (timeout, cancellation, startup failure, awaiting
-approval) classify automatically as `status/ci-infra`. When an author believes a
+infrastructure conclusions (cancellation, startup failure) classify automatically
+as `status/ci-infra`. When an author believes a
 failure is caused by CI itself rather than their change, they can comment
 `@github-actions ci-infra` on the PR: patrol then sets the `status/ci-infra` label
 and assigns the CI maintainers (currently @103yiran) as assignee and requested
