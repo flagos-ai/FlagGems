@@ -164,6 +164,11 @@ def test_tan_backward_strided(dtype):
     reason="Requires native FP64; an FP32 fallback cannot validate FP64 precision",
 )
 def test_tan_float64_precision(monkeypatch):
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU has no native FP64 arithmetic and the Triton compiler "
+            "cannot legalize float64 tan, so the 1e-12 tolerance is unreachable"
+        )
     # Keep the 1e-12 relative tolerance so a float32 round trip fails this test.
     monkeypatch.setitem(flag_gems.testing.RESOLUTION, torch.float64, 1e-12)
     inp = torch.linspace(

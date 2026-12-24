@@ -6,6 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .double_die import is_stream_capturing
+
 
 @triton.jit
 def float32_to_fp8e4m3_rne(value):
@@ -46,7 +48,8 @@ def ceil_scale_power_of_two(value):
 def allocate_group_quant_outputs(x, groups_per_row, dtype, column_major, dual):
     rows = x.shape[0]
     scale_shape = [groups_per_row, rows] if column_major else [rows, groups_per_row]
-    if dual and rows > 1:
+    single_owner = rows <= 1 or (rows <= 16 and is_stream_capturing(x.device))
+    if dual and not single_owner:
         q = torch.ops.lpu.empty_with_format(
             list(x.shape),
             dtype=dtype,
