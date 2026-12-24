@@ -246,7 +246,12 @@ def test_arctanh_special_values(dtype):
         dtype=dtype,
         device=flag_gems.device,
     )
-    ref_values = utils.to_reference(values, True)
+    if IS_KUNLUNXIN:
+        # Native XPU ATen arctanh loses the sign of -0.0, so build the
+        # reference on CPU to check against ATen's CPU semantics.
+        ref_values = utils.to_reference(values.cpu(), True)
+    else:
+        ref_values = utils.to_reference(values, True)
 
     ref_out = torch.arctanh(ref_values)
     res_out = flag_gems.arctanh(values)
