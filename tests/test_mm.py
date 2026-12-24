@@ -76,6 +76,38 @@ def test_mm(M, N, K, dtype, b_column_major):
 
 
 @pytest.mark.mm
+@pytest.mark.mm_out
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="NVIDIA Ampere Stream-K")
+@pytest.mark.parametrize("dtype", GEMM_DTYPES)
+@pytest.mark.parametrize("m,n,k", [(16, 256, 2048), (65, 257, 2049)])
+def test_mm_streamk_low_precision_partial_accumulation(dtype, m, n, k):
+    # The exact same bounded CPU operands feed all calls and the FP64 oracle.
+    gen = torch.Generator(device="cpu").manual_seed(908195)
+    a_host = torch.randn((m, k), generator=gen, dtype=dtype)
+    b_host = torch.randn((k, n), generator=gen, dtype=dtype)
+    a, b = a_host.to(flag_gems.device), b_host.to(flag_gems.device)
+    module = importlib.import_module("flag_gems.ops.mm")
+    if not module.streamk_scenario(a, b, m, n, k):
+        pytest.skip("This device does not select the cooperative Stream-K path")
+    reference = torch.mm(
+        utils.to_reference(a_host, True), utils.to_reference(b_host, True)
+    )
+    first = flag_gems.mm(a, b)
+    utils.gems_assert_close(first, reference, dtype, reduce_dim=k, atol=_mm_atol_base())
+    for _ in range(3):
+        actual = flag_gems.mm(a, b)
+        utils.gems_assert_equal(actual, first)
+    # Also keep the non-contiguous, caller-owned mm_out storage contract.
+    backing = torch.full((m, 2 * n), 123, dtype=dtype, device=a.device)
+    out = backing[:, ::2]
+    untouched = utils.to_reference(backing[:, 1::2]).clone()
+    assert flag_gems.mm_out(a, b, out=out) is out
+    utils.gems_assert_close(out, reference, dtype, reduce_dim=k, atol=_mm_atol_base())
+    utils.gems_assert_equal(out, first)
+    utils.gems_assert_equal(backing[:, 1::2], untouched)
+
+
+@pytest.mark.mm
 @pytest.mark.parametrize("dtype", GEMM_DTYPES)
 def test_mm_broadcast_stride_zero(dtype):
     """Regression test: broadcast tensors (stride=0) must not crash TMA path."""
