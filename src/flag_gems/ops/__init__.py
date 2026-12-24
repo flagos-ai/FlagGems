@@ -1623,10 +1623,11 @@ from flag_gems.ops.scaled_grouped_mm import scaled_grouped_mm
 from flag_gems.ops.scaled_mm import scaled_mm, scaled_mm_out
 from flag_gems.ops.scaled_softmax import scaled_softmax_backward, scaled_softmax_forward
 from flag_gems.ops.scatter import scatter, scatter_, scatter_backward
-from flag_gems.ops.scatter_add import scatter_add, scatter_add_
+from flag_gems.ops.scatter_add import scatter_add, scatter_add_, scatter_add_backward
 from flag_gems.ops.scatter_reduce import (
     scatter_reduce,
     scatter_reduce_,
+    scatter_reduce_backward,
     scatter_reduce_out,
 )
 from flag_gems.ops.searchsorted import (
@@ -1846,7 +1847,7 @@ from flag_gems.ops.special_zeta import (
 )
 from flag_gems.ops.split_copy import split_copy
 from flag_gems.ops.split_with_sizes_copy import split_with_sizes_copy
-from flag_gems.ops.sqrt import sqrt, sqrt_
+from flag_gems.ops.sqrt import sqrt, sqrt_, sqrt_backward
 from flag_gems.ops.square import square, square_, square_out
 from flag_gems.ops.squeeze import squeeze
 from flag_gems.ops.squeeze_ import squeeze_, squeeze__dim, squeeze__dims
@@ -1929,7 +1930,7 @@ from flag_gems.ops.unique_consecutive import unique_consecutive
 from flag_gems.ops.unique_dim import unique_dim
 from flag_gems.ops.unique_dim_consecutive import unique_dim_consecutive
 from flag_gems.ops.unsafe_index import unsafe_index, unsafe_index_backward
-from flag_gems.ops.unsafe_index_put import unsafe_index_put
+from flag_gems.ops.unsafe_index_put import unsafe_index_put, unsafe_index_put_backward
 from flag_gems.ops.unsafe_view import unsafe_view, unsafe_view_backward
 from flag_gems.ops.upsample_bicubic2d import upsample_bicubic2d
 from flag_gems.ops.upsample_bicubic2d_aa import _upsample_bicubic2d_aa
@@ -1971,10 +1972,13 @@ from flag_gems.ops.value_selecting_reduction_backward import (
     value_selecting_reduction_backward,
 )
 from flag_gems.ops.values import _values as values
+from flag_gems.ops.values_backward import values_backward
+from flag_gems.ops.values_coo import values_coo
 from flag_gems.ops.values_copy import values_copy, values_copy_out
 from flag_gems.ops.vander import vander
 from flag_gems.ops.var import var, var_correction, var_dim
 from flag_gems.ops.var_mean import var_mean
+from flag_gems.ops.var_mean_backward import var_mean_backward
 from flag_gems.ops.vdot import vdot
 from flag_gems.ops.vdot_backward import vdot_backward
 from flag_gems.ops.vector_norm import (
@@ -3567,9 +3571,11 @@ __all__ = [
     "scatter_",
     "scatter_add",
     "scatter_add_",
+    "scatter_add_backward",
     "scatter_backward",
     "scatter_reduce",
     "scatter_reduce_",
+    "scatter_reduce_backward",
     "scatter_reduce_out",
     "searchsorted",
     "searchsorted_out",
@@ -3771,6 +3777,7 @@ __all__ = [
     "spsolve",
     "sqrt",
     "sqrt_",
+    "sqrt_backward",
     "square",
     "square_",
     "square_out",
@@ -3882,6 +3889,7 @@ __all__ = [
     "unsafe_index",
     "unsafe_index_backward",
     "unsafe_index_put",
+    "unsafe_index_put_backward",
     "unsafe_masked_index_backward",
     "unsafe_masked_index_put_accumulate_backward",
     "unsafe_view",
@@ -3909,6 +3917,8 @@ __all__ = [
     "upsample_trilinear3d_backward",
     "value_selecting_reduction_backward",
     "values",
+    "values_backward",
+    "values_coo",
     "values_copy",
     "values_copy_out",
     "vander",
@@ -3916,6 +3926,7 @@ __all__ = [
     "var_correction",
     "var_dim",
     "var_mean",
+    "var_mean_backward",
     "vdot",
     "vdot_backward",
     "vector_norm",
