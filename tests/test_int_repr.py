@@ -170,20 +170,14 @@ def to_reference(inp, upcast=False):
     """
     if inp is None:
         return None
-    if inp.is_quantized and flag_gems.vendor_name == "ascend":
-        # ascend cannot allocate a device quantized tensor: aten::empty_strided
-        # (used by clone) and aten::empty_quantized (used by
-        # _make_*_quantized_tensor) are not registered for the Quantizednpu
-        # backend.  Only the quantized reference oracle needs such an
-        # allocation, so skip here rather than the whole module.
-        pytest.skip(
-            "ascend cannot allocate a device quantized tensor "
-            "(aten::empty_strided/empty_quantized are not registered for the "
-            "Quantizednpu backend), so the int_repr reference oracle cannot be "
-            "built"
-        )
     if inp.layout != torch.strided or inp.is_quantized or inp.is_nested:
-        reference = inp.detach().clone()
+        try:
+            reference = inp.detach().clone()
+        except NotImplementedError:
+            # Some quantized backends do not register the allocation op the
+            # clone needs (Quantizednpu has no aten::empty_strided), so the
+            # independent oracle cannot be built there.
+            pytest.skip("backend cannot clone the input for the reference oracle")
     else:
         reference = torch.empty(0, dtype=inp.dtype, device=inp.device).set_(
             inp.untyped_storage().clone(),
@@ -309,6 +303,23 @@ def _skip_unbuildable_layout(layout):
             "kunlunxin backend cannot build this quantized view (device "
             "clone / as_strided raise invalid device function / NOT "
             "IMPLEMENTED), so the device int_repr kernel cannot be exercised"
+        )
+
+
+def _apply_quantized_layout(inp, layout):
+    """Apply a view to a quantized tensor, skipping if the backend cannot.
+
+    Quantized backends register only a subset of the view ops (Quantizednpu
+    has no ``aten::as_strided``), so some views raise ``NotImplementedError``
+    instead of producing a view.  Skip only those views; everything the
+    backend can build still runs.
+    """
+    try:
+        return _apply_layout(inp, layout)
+    except NotImplementedError:
+        pytest.skip(
+            f"backend cannot build the quantized {layout!r} view: the view "
+            "op is not registered for the quantized backend"
         )
 
 
@@ -440,7 +451,7 @@ def test_int_repr(shape, value_range, qdtype):
 def test_int_repr_result_is_independent_of_input_storage(qdtype, layout):
     _skip_unbuildable_layout(layout)
     base = _quantized_input((2, 19, 7), qdtype, ["-1", "1"])
-    inp = _apply_layout(base, layout)
+    inp = _apply_quantized_layout(base, layout)
     if flag_gems.vendor_name == "kunlunxin" and layout == "transposed":
         # The device cannot clone a transposed quantized view (the clone raises
         # ``CUDA error: invalid device function``), so snapshot the expected
@@ -538,7 +549,7 @@ def test_int_repr_out_writes_into_shifted_buffer(qdtype):
     buffer's region uninitialized.
     """
     base = _quantized_input((2, 3, 4), qdtype, ["-1", "1"])
-    inp = _apply_layout(base, "strided_last")
+    inp = _apply_quantized_layout(base, "strided_last")
     out_dtype = _QUANTIZED_TO_INT[qdtype]
     sentinel = _sentinel(out_dtype)
     before = int_repr_snapshot(inp)
@@ -579,7 +590,7 @@ def test_int_repr_out_writes_into_shifted_buffer(qdtype):
 def test_int_repr_reads_layout(layout, shape, qdtype):
     _skip_unbuildable_layout(layout)
     base = _quantized_input(shape, qdtype, ["-1", "1"])
-    inp = _apply_layout(base, layout)
+    inp = _apply_quantized_layout(base, layout)
     if flag_gems.vendor_name == "kunlunxin" and layout in (
         "transposed",
         "offset_slice",
