@@ -17,55 +17,71 @@
 # flag_gems names so the backend registrar can pick them up.
 
 # SPDX-License-Identifier: Apache-2.0
-"""Triton 向零截断 (torch.fix) —— 保留特殊值语义，支持非连续输入。
+"""Triton truncation toward zero (torch.fix), preserving special values for non-contiguous inputs.
 
-数值做法：`trunc(x) = copysign(floor(|x|), x)`，即先取幅值的 floor，再把
-符号位原样贴回（符号位回填同时保证 NaN/Inf 与 -0.0 逐位一致）。
-* fp16/bf16：幅值与符号位都在 16-bit 域处理（`u & 0x7FFF` / `u & 0x8000`，
-  2 条 16-bit 向量指令），只有 floor 需要 fp32。实测 16.7M 元素 44.8us ->
-  35.1us，比原来的“先整段 upcast 到 fp32 再做位技巧”少掉两条 fp32 指令。
-* fp32：直接在 fp32 域做同样的掩码与 floor。
+Numerical approach: `trunc(x) = copysign(floor(|x|), x)`: floor the absolute
+value first, then restore the original sign bit. Restoring the sign bit also
+preserves NaN/Inf and -0.0 bit-for-bit.
+* fp16/bf16: process the magnitude and sign bit in the 16-bit domain
+  (`u & 0x7FFF` / `u & 0x8000`, two 16-bit vector instructions), and use fp32
+  only for floor. In measurements, 16.7M elements improved from 44.8us to
+  35.1us by avoiding the two fp32 instructions used by the previous approach,
+  which upcast the entire input before applying the bit manipulation.
+* fp32: apply the same masking and floor directly in the fp32 domain.
 
-注：Ascend 后端把 `x.to(int32).to(x.dtype)` 这对转换整个消掉了（fp16 来回
-转换退化成恒等），magic number 的 `(x+C)-C` 也会被常量折叠，libdevice 的
-trunc/rint 在 fp16 上没有实现，所以整数截断路线在本后端都不可用。
+Note: The Ascend backend eliminates the `x.to(int32).to(x.dtype)` conversion
+pair entirely (the fp16 round trip becomes an identity). The magic-number
+expression `(x+C)-C` is also constant-folded, and libdevice does not implement
+trunc/rint for fp16, so integer-conversion truncation is not usable here.
 
-性能做法：
-* 小图：一个 program 处理一个 tile，无掩码（BLOCK 整除 n 时）；
-  且至少切成 4 个 program，否则只用一个核；
-* 大图：persistent 多 tile 内核，program 数取设备 vector_core_num
-  （运行期查询，按可用 tile 数封顶），每个 program 顺序流过多个 tile；
-  循环流水由 tl.range(num_stages=2) 写在内核体里（不放进 launch），
-  这样 warmup 仍是已验证的简单调用，能拿到缓存的 raw launch；
-* 大图只有在确实拿到缓存 raw launch 时才走 persistent，否则回落到单 tile
-  内核，避免 JIT 派发开销把中/小规模拖慢；
-* 宿主侧只 warmup 一次，之后直接用已编译产物与启动元数据；
-  每次重新分配输出、重新读取数据指针与当前流。
-  raw launch 的参数个数由内核全部形参决定（张量实参给 data_ptr，
-  constexpr 形参同样占一个位置），所以按 entry 记录的常量尾参数展开。
+Performance approach:
+* Small inputs: one program processes one tile without masking when BLOCK
+  divides n, and the input is split into at least four programs; otherwise,
+  only one core is used.
+* Large inputs: use a persistent multi-tile kernel. The number of programs is
+  based on the device vector_core_num, capped by the available tile count, and
+  each program streams through multiple tiles.
+  The loop pipeline is expressed with `tl.range(num_stages=2)` in the kernel
+  body rather than in the launch, so warmup remains a validated simple call and
+  can obtain the cached raw launch.
+* Large inputs use the persistent path only when a cached raw launch is
+  available; otherwise, they fall back to the single-tile kernel to avoid
+  slowing medium and small inputs with JIT dispatch overhead.
+* The host warms up only once and then reuses the compiled artifact and launch
+  metadata. It reallocates the output for each call, checks pointer alignment,
+  and reads the current stream.
+  The raw launch requires tensor arguments so the profiler can read their
+  shapes. constexpr arguments also occupy argument slots, so the recorded
+  trailing constants are expanded from the entry.
 """
 
 import logging
 
 import torch
-import torch_npu
 import triton
 import triton.language as tl
+
+from flag_gems.runtime import torch_device_fn
+
+from .. import native_runtime
 
 logger = logging.getLogger(__name__)
 
 _OK_DTYPE = frozenset((torch.float16, torch.bfloat16, torch.float32))
 _empty_like = torch.empty_like
-# 8192 个 fp32 lane 是 UB(196KB) 的上限：floor 的中间结果同时存活时
-# 16384 会 overflow；16-bit 也只是输入输出各占一半，同样取 8192。
+# 8192 fp32 lanes are the UB (196KB) limit: 16384 overflows when floor's
+# intermediate results are live at the same time. The 16-bit path uses the same
+# limit because input and output each consume half the space.
 _MAX_BLOCK = 8192
-_LOOP_MIN_N = 8 * _MAX_BLOCK  # >= 8 tiles 才考虑 persistent 路径
+_LOOP_MIN_N = 8 * _MAX_BLOCK  # Consider the persistent path only for >= 8 tiles.
 
-_RAW = getattr(torch_npu._C, "_npu_getCurrentRawStreamNoWait", None)
+_RAW = native_runtime.get_raw_stream_no_wait()
 if _RAW is None:
 
     def _raw_stream(dev):
-        return torch.npu.current_stream(dev).npu_stream
+        from triton.runtime import driver
+
+        return driver.active.get_current_stream(dev)
 
 else:
     _raw_stream = _RAW
@@ -73,7 +89,7 @@ else:
 
 @triton.jit
 def _trunc(v, IS16: tl.constexpr):
-    """向零截断，保留 NaN/Inf 与零的符号位（逐位与 torch CPU 参考一致）。"""
+    """Truncate toward zero while preserving NaN/Inf and zero sign bits."""
     if IS16:
         u = v.to(tl.uint16, bitcast=True)
         fl = tl.floor((u & 0x7FFF).to(v.dtype, bitcast=True).to(tl.float32))
@@ -133,7 +149,7 @@ def _fix_strided(
 
 @triton.jit
 def _fix_loop(X, Y, TILES: tl.constexpr, BLOCK: tl.constexpr, IS16: tl.constexpr):
-    """persistent，n 是 BLOCK 的整数倍；按实际启动 program 数跨步。"""
+    """Persistent kernel for n divisible by BLOCK; stride by launched programs."""
     pid = tl.program_id(0)
     step = tl.num_programs(0)
     for tile in tl.range(pid, TILES, step, num_stages=2):
@@ -144,7 +160,7 @@ def _fix_loop(X, Y, TILES: tl.constexpr, BLOCK: tl.constexpr, IS16: tl.constexpr
 def _fix_loop_tail(
     X, Y, N: tl.constexpr, TILES: tl.constexpr, BLOCK: tl.constexpr, IS16: tl.constexpr
 ):
-    """persistent + 一个掩码尾块（0 号 program 负责）。"""
+    """Persistent kernel with a masked tail tile handled by program 0."""
     pid = tl.program_id(0)
     step = tl.num_programs(0)
     for tile in tl.range(pid, TILES - 1, step, num_stages=2):
@@ -158,7 +174,7 @@ def _fix_loop_tail(
 
 @triton.jit
 def _fix_loop_p(X, Y, TILES: tl.constexpr, BLOCK: tl.constexpr, IS16: tl.constexpr):
-    """同上，流水交给编译器默认值（tl.range 不带 num_stages）。"""
+    """Same as above, with pipeline staging left to the compiler default."""
     pid = tl.program_id(0)
     step = tl.num_programs(0)
     for tile in tl.range(pid, TILES, step):
@@ -186,14 +202,14 @@ _L2 = {}
 
 
 def _vector_cores(dev):
-    """设备 vector 核数；查询失败时返回 0（改由任务规模推导 program 数）。"""
+    """Return device vector-core count, or 0 so the workload can infer it."""
     try:
         return _CORES[dev]
     except KeyError:
         pass
     cores = 0
     try:
-        props = torch.npu.get_device_properties(dev)
+        props = torch_device_fn.get_device_properties(dev)
         for attr in ("vector_core_num", "multi_processor_count"):
             value = getattr(props, attr, None)
             if value:
@@ -206,13 +222,13 @@ def _vector_cores(dev):
 
 
 def _l2_bytes(dev):
-    """设备 L2 容量（字节）；查询失败返回 0。"""
+    """Return device L2 capacity in bytes, or 0 if the query fails."""
     try:
         return _L2[dev]
     except KeyError:
         pass
     try:
-        size = int(torch.npu.get_device_properties(dev).L2_cache_size)
+        size = int(torch_device_fn.get_device_properties(dev).L2_cache_size)
     except Exception:
         size = 0
     _L2[dev] = size
@@ -220,11 +236,13 @@ def _l2_bytes(dev):
 
 
 def _is16(self, n):
-    """16-bit 幅值/符号位路径的选择。
+    """Choose the 16-bit magnitude/sign-bit path.
 
-    该路径幅值与符号位都在 16-bit 域（2 条 16-bit 指令），实测 16.7M 元素
-    比 fp32 域位技巧快约 20%；但数据从 HBM 流出、计算被带宽掩盖时，它多出
-    的一条依赖链反而慢约 1.5%。所以按 L2 规则：in+out 装得进 L2 才用。
+    This path processes magnitude and sign bits in the 16-bit domain using two
+    16-bit instructions. It is about 20% faster than the fp32 bit-manipulation
+    path for 16.7M elements, but its extra dependency chain is about 1.5% slower
+    when HBM traffic hides the computation. Use it only when input and output
+    fit in L2.
     """
     dtype = self.dtype
     if dtype is torch.float32:
@@ -238,7 +256,9 @@ def _is16(self, n):
 def _grid_for(tiles, dev):
     cores = _vector_cores(dev)
     if cores <= 0:
-        cores = max(1, tiles // 32)  # 任务规模推导，不硬编码物理核数
+        cores = max(
+            1, tiles // 32
+        )  # Infer from workload size; do not hard-code core count.
     return tiles if tiles < cores else cores
 
 
@@ -253,7 +273,7 @@ def _usable(compiled):
 
 
 def _build_loop(self, out, n, dev):
-    """尝试编译 persistent 内核并缓存 raw launch；失败返回 None。"""
+    """Compile and cache a persistent kernel raw launch; return None on failure."""
     block = _MAX_BLOCK
     is16 = _is16(self, n)
     tiles = (n + block - 1) // block
@@ -281,7 +301,7 @@ def _build_loop(self, out, n, dev):
                 continue
         except Exception:
             continue
-        # 形参顺序 X, Y, <extra>, TILES, BLOCK, IS16 -> raw launch 尾参数与之对齐
+        # Match raw-launch trailing arguments to X, Y, <extra>, TILES, BLOCK, IS16.
         return [
             gridx,
             kern[(gridx,)],
@@ -299,13 +319,13 @@ def _build_loop(self, out, n, dev):
 
 
 def _build_tile(self, out, n, dev):
-    """一个 program 一个 tile（小图，以及 persistent 不可用时的回落）。"""
+    """One program per tile for small inputs and persistent-path fallback."""
     is16 = _is16(self, n)
     low = n & -n
     if low >= 512:
         block = low if low < _MAX_BLOCK else _MAX_BLOCK
-        # 小图只发一个 program 会闲着其余核：至多 1024 元素一个 program
-        # （实测 n=4096 时 1024x4 比 4096x1 快 1.34us -> 1.11us）。
+        # A single program leaves other cores idle for small inputs: use at most
+        # 1024 elements per program (for n=4096, 1024x4 measured 1.11us vs 1.34us).
         while block > 1024 and n // block < 4:
             block //= 2
         masked = False
@@ -345,10 +365,10 @@ def _build_tile(self, out, n, dev):
 
 
 def _build(self, out, n):
-    """编译一次并缓存启动元数据。
+    """Compile once and cache launch metadata.
 
     entry = [gridx, jit, launch, func, meta, dev, block, mode, n, cexpr, tailargs]
-    mode: 0/1 单 tile（无掩码/掩码） 2/3 persistent（整块/带尾块）
+    mode: 0/1 single tile (unmasked/masked); 2/3 persistent (full/tail tile)
     """
     dev = self.device.index
     entry = None

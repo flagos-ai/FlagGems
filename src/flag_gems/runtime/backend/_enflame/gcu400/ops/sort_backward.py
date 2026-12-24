@@ -209,6 +209,7 @@ def _make_sort_gradient(shape, dtype, device, n, dim, index_dtype):
 class IndexBackwardFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, op, raw, p, *inputs):
+        ctx.set_materialize_grads(False)
         result = _invoke("sort", raw, inputs, p)
         x = inputs[0]
         index = result[1]
@@ -222,6 +223,8 @@ class IndexBackwardFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad, *unused):
+        if grad is None:
+            return None, None, None, None
         if torch.is_grad_enabled():
             return _once_backward(ctx, grad, *unused)
         # Re-read saved_tensors each VJP for hooks and index version checks.
