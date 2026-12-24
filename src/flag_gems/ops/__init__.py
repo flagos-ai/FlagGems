@@ -1627,6 +1627,7 @@ from flag_gems.ops.scatter_add import scatter_add, scatter_add_, scatter_add_bac
 from flag_gems.ops.scatter_reduce import (
     scatter_reduce,
     scatter_reduce_,
+    scatter_reduce_backward,
     scatter_reduce_out,
 )
 from flag_gems.ops.searchsorted import (
@@ -3574,6 +3575,7 @@ __all__ = [
     "scatter_backward",
     "scatter_reduce",
     "scatter_reduce_",
+    "scatter_reduce_backward",
     "scatter_reduce_out",
     "searchsorted",
     "searchsorted_out",
