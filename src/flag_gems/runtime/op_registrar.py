@@ -19,6 +19,16 @@ import torch
 from . import backend, common, error
 from .backend.device_finder import DeviceDetector
 
+# Preserve include/exclude selections made before overloads had their own names.
+OVERLOAD_PARENTS = {
+    "_softmax": "softmax",
+    "mul.Scalar": "mul",
+    "div.Scalar_mode": "div_mode",
+    "div.Tensor_mode": "div_mode",
+    "div_.Scalar_mode": "div_mode_",
+    "div_.Tensor_mode": "div_mode_",
+}
+
 
 class GeneralOpRegistrar:
     def __init__(
@@ -72,14 +82,16 @@ class GeneralOpRegistrar:
         self.include_config = []
 
         if self.full_config_by_func:
+            seen = set()
             for name in self.include_ops:
                 for config_item in self.full_config_by_func.get(name, []):
                     op_name, func = config_item[0], config_item[1]
                     # respect optional condition functions
                     if not self._config_enabled(config_item):
                         continue
-                    if op_name in self.cpp_patched_ops:
+                    if op_name in self.cpp_patched_ops or op_name in seen:
                         continue
+                    seen.add(op_name)
                     self.include_config.append(self._normalized_config(config_item))
         else:
             # fallback: scan provided config and match by func name or op name
@@ -89,6 +101,7 @@ class GeneralOpRegistrar:
                 if (
                     func_name not in self.include_ops
                     and op_name not in self.include_ops
+                    and OVERLOAD_PARENTS.get(op_name) not in self.include_ops
                 ):
                     continue
                 if not self._config_enabled(config_item):
@@ -155,7 +168,7 @@ class GeneralOpRegistrar:
         #
         # The dispatch key alone is ambiguous for naming purposes: several
         # overloads of one op (e.g. "_softmax" and "_softmax.out") share a
-        # dispatch-key prefix but are bound to distinct functions (softmax
+        # dispatch-key prefix but are bound to distinct functions (_softmax
         # vs. softmax_out). To avoid colliding those onto the same module
         # attribute, look the key up in the authoritative _FULL_CONFIG to
         # find its originally-bound function, and resolve by *that*
@@ -221,6 +234,7 @@ class GeneralOpRegistrar:
                 item[0],
                 item[0].split(".", 1)[0],
                 item[1].__name__,
+                OVERLOAD_PARENTS.get(item[0]),
             }.intersection(self.exclude_ops)
             and item[0] not in self.cpp_patched_ops
         ]

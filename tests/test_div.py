@@ -225,7 +225,7 @@ def _make_nonzero_int_tensor(shape, dtype):
 
 
 DIV_MODE_FLOAT_CASES = (
-    [(None, dtype) for dtype in utils.FLOAT_DTYPES]
+    [(None, dtype) for dtype in utils.ALL_FLOAT_DTYPES]
     + [("floor", dtype) for dtype in utils.FLOAT_DTYPES]
     + [("trunc", torch.float32)]
 )
@@ -265,7 +265,7 @@ def test_div_tensor_mode_float(shape, rounding_mode, dtype):
     ref_inp2 = utils.to_reference(inp2, False)
 
     ref_out = utils.ref_div_rounding(ref_inp1, ref_inp2, rounding_mode)
-    res_out = flag_gems.div_mode(inp1, inp2, rounding_mode=rounding_mode)
+    res_out = flag_gems.div_tensor_mode(inp1, inp2, rounding_mode=rounding_mode)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
@@ -284,7 +284,7 @@ def test_div_tensor_mode_int(shape, rounding_mode, dtype):
     ref_inp2 = utils.to_reference(inp2, False)
 
     ref_out = utils.ref_div_rounding(ref_inp1, ref_inp2, rounding_mode)
-    res_out = flag_gems.div_mode(inp1, inp2, rounding_mode=rounding_mode)
+    res_out = flag_gems.div_tensor_mode(inp1, inp2, rounding_mode=rounding_mode)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -311,7 +311,7 @@ def test_div_tensor_mode_float_(shape, rounding_mode, dtype):
     ref_inp2 = utils.to_reference(inp2, False)
 
     ref_out = utils.ref_div_rounding(ref_inp1, ref_inp2, rounding_mode)
-    res_out = flag_gems.div_mode_(inp1, inp2, rounding_mode=rounding_mode)
+    res_out = flag_gems.div_tensor_mode_(inp1, inp2, rounding_mode=rounding_mode)
 
     assert res_out is inp1
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
@@ -331,7 +331,7 @@ def test_div_tensor_mode_int_(shape, rounding_mode, dtype):
     ref_inp2 = utils.to_reference(inp2, False)
 
     ref_out = utils.ref_div_rounding(ref_inp1, ref_inp2, rounding_mode)
-    res_out = flag_gems.div_mode_(inp1, inp2, rounding_mode=rounding_mode)
+    res_out = flag_gems.div_tensor_mode_(inp1, inp2, rounding_mode=rounding_mode)
 
     assert res_out is inp1
     utils.gems_assert_equal(res_out, ref_out)
@@ -358,7 +358,7 @@ def test_div_scalar_mode_float(shape, rounding_mode, dtype):
     ref_inp = utils.to_reference(inp, False)
 
     ref_out = utils.ref_div_rounding(ref_inp, scalar, rounding_mode)
-    res_out = flag_gems.div_mode(inp, scalar, rounding_mode=rounding_mode)
+    res_out = flag_gems.div_scalar_mode(inp, scalar, rounding_mode=rounding_mode)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
@@ -376,7 +376,7 @@ def test_div_scalar_mode_int(shape, rounding_mode, dtype):
     ref_inp = utils.to_reference(inp, False)
 
     ref_out = utils.ref_div_rounding(ref_inp, scalar, rounding_mode)
-    res_out = flag_gems.div_mode(inp, scalar, rounding_mode=rounding_mode)
+    res_out = flag_gems.div_scalar_mode(inp, scalar, rounding_mode=rounding_mode)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -402,7 +402,7 @@ def test_div_scalar_mode_float_(shape, rounding_mode, dtype):
     ref_inp = utils.to_reference(inp.clone(), False)
 
     ref_out = utils.ref_div_rounding(ref_inp, scalar, rounding_mode)
-    res_out = flag_gems.div_mode_(inp, scalar, rounding_mode=rounding_mode)
+    res_out = flag_gems.div_scalar_mode_(inp, scalar, rounding_mode=rounding_mode)
 
     assert res_out is inp
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
@@ -421,10 +421,56 @@ def test_div_scalar_mode_int_(shape, rounding_mode, dtype):
     ref_inp = utils.to_reference(inp.clone(), False)
 
     ref_out = utils.ref_div_rounding(ref_inp, scalar, rounding_mode)
-    res_out = flag_gems.div_mode_(inp, scalar, rounding_mode=rounding_mode)
+    res_out = flag_gems.div_scalar_mode_(inp, scalar, rounding_mode=rounding_mode)
 
     assert res_out is inp
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.div_scalar_mode
+@pytest.mark.div_scalar_mode_
+def test_div_scalar_mode_floor_boundary():
+    # The fp32 quotient can round up to the next integer before floor.
+    x = torch.tensor([-1.02700007, -2.70800018, -0.625, 0.0], dtype=torch.float32)
+    expected = torch.div(x, 0.001, rounding_mode="floor")
+    buf = torch.zeros((4, 2), device=flag_gems.device)
+    view = buf[:, 0]
+    view.copy_(x)
+    result = flag_gems.div_scalar_mode(view, 0.001, rounding_mode="floor")
+    utils.gems_assert_equal(result, expected)
+    assert flag_gems.div_scalar_mode_(view, 0.001, rounding_mode="floor") is view
+    utils.gems_assert_equal(view, expected)
+    utils.gems_assert_equal(buf[:, 1], torch.zeros_like(x))
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param("div_tensor_mode", marks=pytest.mark.div_tensor_mode),
+        pytest.param("div_tensor_mode_", marks=pytest.mark.div_tensor_mode_),
+        pytest.param("div_scalar_mode", marks=pytest.mark.div_scalar_mode),
+        pytest.param("div_scalar_mode_", marks=pytest.mark.div_scalar_mode_),
+    ],
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=utils._SKIP_FP64)]
+)
+@pytest.mark.parametrize("shape", [(128,), (32, 64), (4, 8, 16)])
+@pytest.mark.parametrize("rounding_mode", ["floor", "trunc"])
+def test_div_mode_overload(name, dtype, shape, rounding_mode, caplog):
+    op = getattr(flag_gems, name)
+    # Signed integers exercise both sides of each rounding boundary exactly.
+    n = int(np.prod(shape))
+    values = torch.arange(-n // 2, n // 2, dtype=dtype).reshape(shape)
+    expected = torch.div(values, 3.0, rounding_mode=rounding_mode)
+    inp = values.to(flag_gems.device)
+    other = torch.full_like(inp, 3.0) if "tensor" in name else 3.0
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
+        result = op(inp, other, rounding_mode=rounding_mode)
+    assert f"{utils.gems_log_prefix(op)} {name.upper()}" in caplog.messages
+    if name.endswith("_"):
+        assert result is inp
+    utils.gems_assert_equal(result, expected)
 
 
 # div.Tensor with true_divide
