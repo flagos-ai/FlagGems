@@ -68,7 +68,8 @@ def _can_use_last_write_rows(inp, indices, values, accumulate):
         or not values.is_contiguous()
     ):
         return False
-    if inp.ndim < 2 or values.ndim != inp.ndim:
+    # A rank-one tensor is also an ordered row sequence (row width one).
+    if inp.ndim < 1 or values.ndim != inp.ndim:
         return False
     if values.shape[0] != index.numel() or tuple(values.shape[1:]) != tuple(
         inp.shape[1:]

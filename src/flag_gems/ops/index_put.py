@@ -113,7 +113,7 @@ def _integer_row_index(indices):
     )
 
 
-def _normalized_rows(inp, index):
+def _normalized_rows(inp, index, axis=0):
     # index_put permits negative row indices; index_select/index_copy do not.
     # Keep invalid values invalid rather than silently mapping them into bounds.
     from flag_gems import where_self
@@ -121,7 +121,7 @@ def _normalized_rows(inp, index):
     index = index.to(device=inp.device, dtype=torch.int64).reshape(-1)
     if index.numel() == 0:
         return index.contiguous()
-    return where_self(index < 0, index + inp.size(0), index).contiguous()
+    return where_self(index < 0, index + inp.size(axis), index).contiguous()
 
 
 def _row_index_put_backward(grad, index, accumulate, need_input=True, need_values=True):

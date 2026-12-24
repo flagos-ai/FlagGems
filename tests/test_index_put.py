@@ -635,11 +635,17 @@ def test_index_put__single_element_index(input_shape, index_dim, dtype):
     indices = [None] * len(input_shape)
     indices[index_dim] = index
     ref_slices = [slice(None)] * len(input_shape)
-    ref_slices[index_dim] = utils.to_reference(index)
-    # clone so the reference stays independent of the tensor under test when
-    # to_reference() returns the input itself (non-CPU reference mode)
-    ref_inp = utils.to_reference(inp).clone()
-    ref_values = utils.to_reference(values)
+    # The independent CPU slice assignment avoids executing the same index
+    # scatter in Ascend's native reference implementation.
+    if flag_gems.vendor_name == "ascend":
+        ref_slices[index_dim] = index.cpu()
+        ref_inp = inp.cpu().clone()
+        ref_values = values.cpu()
+    else:
+        ref_slices[index_dim] = utils.to_reference(index)
+        # Clone when to_reference() returns the original tensor.
+        ref_inp = utils.to_reference(inp).clone()
+        ref_values = utils.to_reference(values)
     # the write SGLang performs, and what `aten::index_put_` receives for it
     ref_inp[tuple(ref_slices)] = ref_values
     flag_gems.index_put_(inp, indices, values, False)

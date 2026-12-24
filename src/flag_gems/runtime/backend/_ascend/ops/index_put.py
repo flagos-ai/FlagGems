@@ -316,6 +316,64 @@ def _narrow_row_overwrite(inp, indices, accumulate):
     )
 
 
+def _check_index_put_write_operands(inp, indices, values):
+    if not isinstance(values, torch.Tensor):
+        raise TypeError("values must be a tensor")
+    assert_no_overlap(inp, values)
+    for index in indices:
+        if index is not None:
+            assert_no_overlap(inp, index)
+    if torch._debug_has_internal_overlap(inp) == 1:
+        raise RuntimeError("index_put destination has internal overlap")
+
+
+def _single_nonleading_axis(inp, indices, values, accumulate):
+    # A single index along a nonleading axis with exact slice-shaped values
+    # is an index_copy, rather than a general advanced-index scatter.
+    if (
+        accumulate
+        or not inp.is_contiguous()
+        or inp.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or not isinstance(values, torch.Tensor)
+        or values.dtype != inp.dtype
+        or not values.is_contiguous()
+    ):
+        return None
+    indexed = [(axis, index) for axis, index in enumerate(indices) if index is not None]
+    if len(indexed) != 1:
+        return None
+    axis, index = indexed[0]
+    if (
+        not 0 < axis < inp.ndim
+        or len(indices) > inp.ndim
+        or not isinstance(index, torch.Tensor)
+        or index.dtype not in (torch.int32, torch.int64)
+        or index.ndim != 1
+        or index.numel() != 1
+        or inp.size(axis) == 0
+    ):
+        return None
+    shape = (*inp.shape[:axis], 1, *inp.shape[axis + 1 :])
+    return axis if tuple(values.shape) == shape else None
+
+
+def _axis_index_copy(inp, indices, values, axis, *, inplace=False):
+    from .index_add import _assert_index_in_bounds
+    from .index_copy_ import index_copy, index_copy_
+
+    if inplace:
+        _check_index_put_write_operands(inp, indices, values)
+    _, axes, tensors, prepared = _prepare(inp, indices, values)
+    assert axes == (axis,)
+    if prepared.numel() == 0:
+        return inp if inplace else inp.clone()
+    rows = _normalized_rows(inp, tensors[0], axis=axis)
+    _assert_index_in_bounds(rows, inp.size(axis))
+    return (index_copy_ if inplace else index_copy)(
+        inp, axis, rows, prepared.contiguous()
+    )
+
+
 def _row_index_put_forward(inp, indices, values, accumulate, *, inplace=False):
     from .index_add import _assert_index_in_bounds, index_add, index_add_
     from .index_copy_ import index_copy, index_copy_
@@ -323,13 +381,7 @@ def _row_index_put_forward(inp, indices, values, accumulate, *, inplace=False):
     # Reuse the existing index-put metadata and broadcast contract, then the
     # established backend row copy/add operations.
     if inplace:
-        if not isinstance(values, torch.Tensor):
-            raise TypeError("values must be a tensor")
-        assert_no_overlap(inp, values)
-        for index in indices:
-            assert_no_overlap(inp, index)
-        if torch._debug_has_internal_overlap(inp) == 1:
-            raise RuntimeError("index_put destination has internal overlap")
+        _check_index_put_write_operands(inp, indices, values)
     _, axes, tensors, values = _prepare(inp, indices, values)
     assert axes == (0,)
     rows = _normalized_rows(inp, tensors[0])
@@ -363,6 +415,9 @@ def index_put(inp, indices, values, accumulate=False):
         )
     if _narrow_row_overwrite(inp, indices, accumulate):
         return _row_index_put_forward(inp, indices, values, accumulate)
+    axis = _single_nonleading_axis(inp, indices, values, accumulate)
+    if axis is not None:
+        return _axis_index_copy(inp, indices, values, axis)
     return _index_put_vendor_forward(inp, indices, values, accumulate)
 
 
@@ -371,4 +426,7 @@ def index_put_(inp, indices, values, accumulate=False):
     indices = list(indices)
     if _narrow_row_overwrite(inp, indices, accumulate):
         return _row_index_put_forward(inp, indices, values, accumulate, inplace=True)
+    axis = _single_nonleading_axis(inp, indices, values, accumulate)
+    if axis is not None:
+        return _axis_index_copy(inp, indices, values, axis, inplace=True)
     return _index_put_vendor_inplace(inp, indices, values, accumulate)
