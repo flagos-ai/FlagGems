@@ -71,7 +71,7 @@ def zeros(size, *, dtype=None, layout=None, device=None, pin_memory=None):
 
     out = torch.empty(size, device=device, dtype=dtype)
     if out.is_complex():
-        zero_(out)
+        _zero_impl(out)
         return out
     N = volume(size)
     if N == 0:
@@ -81,13 +81,57 @@ def zeros(size, *, dtype=None, layout=None, device=None, pin_memory=None):
     return out
 
 
-def zero_(x: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS ZERO_")
-    if x.numel() == 0:
+class ZeroFunction(torch.autograd.Function):
+    """Autograd bridge for ``zero_``.
+
+    ``_FULL_CONFIG`` registers this module's ``zero_`` at *both* the device key
+    and the backend-specific Autograd key (``AutogradCUDA`` on NVIDIA; the same
+    wiring ``gt_``/``ge_`` use).  The Autograd registration is what lets the
+    Triton ``zero_backward`` kernel run: without it ATen's ``ZeroBackward0``
+    owns the differentiable path and our backward is never reached.
+
+    Two invariants follow from that wiring and are why ``zero_`` and not this
+    Function does the guard and the version bump:
+
+    * With a kernel registered at the Autograd key, ``ADInplaceOrView`` never
+      runs (the Autograd key wins and does not fall back through it), so the
+      "leaf Variable ... in an in-place operation" check has to happen before
+      anything is written.  Doing it first also leaves the tensor's data
+      untouched on rejection, which is what native does.
+    * The version counter therefore advances exactly once, from ``mark_dirty``
+      in the differentiable path and from the explicit ``increment_version``
+      in the plain path.  Relying on ``ADInplaceOrView`` to bump it *in
+      addition* to ``mark_dirty`` -- the previous wiring -- produced a delta of
+      2 where native advances by 1.
+    """
+
+    @staticmethod
+    def forward(ctx, self):
+        # ``mark_dirty`` records the in-place write on the autograd node so the
+        # double-backward / saved-tensor checks stay correct, and it advances
+        # the version counter for this path.
+        ctx.mark_dirty(self)
+        # Toggling grad off keeps the launch itself from being recorded again;
+        # the Triton kernel allocates nothing and does not recurse into zero_.
+        with torch.no_grad():
+            _zero_impl(self)
+        return self
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from flag_gems.ops.zero_backward import zero_backward
+
+        return zero_backward(grad_output)
+
+
+def _zero_impl(x: torch.Tensor) -> torch.Tensor:
+    N = x.numel()
+    if N == 0:
         return x
     if x.dtype.is_complex:
         # Both components are zero regardless of the conjugate bit.
-        zero_(torch.view_as_real(torch.conj(x) if x.is_conj() else x))
+        real_view = torch.view_as_real(torch.conj(x) if x.is_conj() else x)
+        _zero_impl(real_view)
         return x
     if not x.is_contiguous():
         # fill imports sum, which imports zero_; defer this dependency until
@@ -100,18 +144,57 @@ def zero_(x: torch.Tensor) -> torch.Tensor:
         # The generic `fill_scalar_` is called directly rather than through
         # `x.fill_(0)`: some vendor overrides of `fill_` still store flat
         # offsets and would reintroduce the same defect on a strided view.
+        # The *private* ``_fill_scalar_`` is used rather than the public
+        # ``fill_scalar_``: the public wrapper advances the version counter,
+        # and this helper must stay a raw write so the single bump happens at
+        # the one place the operator is entered (``ZeroFunction``'s
+        # ``mark_dirty`` or ``zero_``'s ``increment_version``), matching
+        # native's +1.
         #
         # Imported here rather than at module scope to keep
         # `zeros -> fill -> sum -> zeros` from closing at import time:
         # `fill` pulls in `sum` for its backward, and `sum.sum_out` calls
         # `zero_`.  At module scope this makes `import flag_gems` fail.
-        from flag_gems.ops.fill import fill_scalar_ as _fill_scalar_
+        from flag_gems.ops.fill import _fill_scalar_
 
         _fill_scalar_(x, 0)
-        return x
-    N = x.numel()
-    if N == 0:
         return x
     with torch_device_fn.device(x.device.index):
         zeros_kernel[_zeros_grid(N)](x, N, BLOCK_SIZE=_BLOCK_SIZE)
     return x
+
+
+def zero_(x: torch.Tensor) -> torch.Tensor:
+    logger.debug("GEMS ZERO_")
+    # Launch-planning tests call this with a metadata-only stand-in exposing
+    # only dtype/device/numel/is_contiguous, so probe for ``requires_grad``
+    # instead of assuming a real Tensor. A stand-in is never differentiable.
+    if torch.is_grad_enabled() and getattr(x, "requires_grad", False):
+        # Reject the calls native rejects *before* the kernel writes, so a
+        # rejected call leaves the data bit-identical.  This Function is
+        # registered at the Autograd key, so ADInplaceOrView does not run and
+        # would not have raised for us (see ``ZeroFunction``).
+        if x.is_leaf:
+            raise RuntimeError(
+                "a leaf Variable that requires grad is being used in an "
+                "in-place operation."
+            )
+        if x._base is not None and x._base.is_leaf:
+            raise RuntimeError(
+                "a view of a leaf Variable that requires grad is being used "
+                "in an in-place operation."
+            )
+        return ZeroFunction.apply(x)
+    # No autograd node is built on this path, so the write has to bump the
+    # version counter itself.  The device-key registration means
+    # ADInplaceOrView does not do it for us either, and bumping here is what
+    # keeps the delta at native's +1 instead of the +2 that ``mark_dirty`` plus
+    # an ``ADInplaceOrView`` bump produced.  Same probe as above: a
+    # metadata-only stand-in has no version counter.
+    _zero_impl(x)
+    if isinstance(x, torch.Tensor):
+        torch.autograd.graph.increment_version(x)
+    return x
+
+
+zero_.attaches_autograd = True
