@@ -222,6 +222,39 @@ def test_foreach_div_backward_zero_denominator():
     assert torch.equal(torch.isnan(go[0]), torch.isnan(ref_go))
 
 
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+@pytest.mark.foreach_div_backward
+def test_foreach_div_backward_zero_denominator_complex(dtype):
+    """Complex 0/0 follows the c10 zero-denominator rule (complex inf/nan).
+
+    ``grad/other`` and ``-grad*((self/other)/other).conj()`` both reduce to a
+    complex division by zero; the c10 ``operator/=`` yields ``a/|c|, b/|d|``
+    there -- finite numerators give +-inf, zero numerators give nan -- which is
+    exactly what ATen's tensor-level complex division produces.
+    """
+    device = flag_gems.device
+    # numerator 0 and finite, denominator 0: (nan+nanj) and (+-inf +- inf j)
+    a = torch.tensor(
+        [0 + 0j, 1 + 0j, 0 + 1j, 1 + 1j, 0 + 0j, 2 + 3j, 0 + 2j, 5 + 0j],
+        dtype=dtype,
+        device=device,
+    )
+    b = torch.zeros((8,), dtype=dtype, device=device)
+    g = torch.tensor(
+        [1 + 1j, 1 + 0j, 1 + 0j, 1 + 0j, 0 + 0j, 1 + 1j, 1 + 0j, 0 + 1j],
+        dtype=dtype,
+        device=device,
+    )
+    ref_gs = g.cpu() / b.cpu().conj()
+    ref_go = -g.cpu() * (((a.cpu() / b.cpu()) / b.cpu()).conj())
+    gs, go = flag_gems.foreach_div_backward([g], [a], [b])
+    for got, ref in ((gs[0], ref_gs), (go[0], ref_go)):
+        assert torch.equal(torch.isnan(got.cpu().real), torch.isnan(ref.real))
+        assert torch.equal(torch.isnan(got.cpu().imag), torch.isnan(ref.imag))
+        assert torch.equal(torch.isinf(got.cpu().real), torch.isinf(ref.real))
+        assert torch.equal(torch.isinf(got.cpu().imag), torch.isinf(ref.imag))
+
+
 @pytest.mark.foreach_div_backward
 def test_foreach_div_backward_sixteen():
     """A sixteen-position list, the shape the optimizer benchmark targets."""

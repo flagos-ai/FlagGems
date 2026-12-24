@@ -101,15 +101,14 @@ def _cdiv_c10(ar, ai, br, bi):
     scl = 1.0 / tl.where(use_br, br + bi * rat, br * rat + bi)
     real = tl.where(use_br, (ar + ai * rat) * scl, (ar * rat + ai) * scl)
     imag = tl.where(use_br, (ai - ar * rat) * scl, (ai * rat - ar) * scl)
-    # The zero/zero case: ATen yields (a/|c|, b/|d|), a complex inf/nan.  The
-    # scalar-lane form cannot use ``.any()``, so fold the correction into the
-    # same where: when both components are zero, rat/scl are nan already and
-    # the branches below take over through the mask.
+    # The zero/zero case, verbatim from c10 ``operator/=``: "divide by zeros
+    # should yield a complex inf or nan" -- ``real = a/|c|`` and
+    # ``imag = b/|d|`` with the *actual* zero magnitudes, so a finite numerator
+    # gives +-inf and a zero numerator gives nan (0/0), exactly the IEEE
+    # inf/nan pattern ATen's tensor-level complex division produces.
     both_zero = (abs_br == 0.0) & (abs_bi == 0.0)
-    safe_abs_br = tl.where(both_zero, 1.0, abs_br)
-    safe_abs_bi = tl.where(both_zero, 1.0, abs_bi)
-    real = tl.where(both_zero, ar / safe_abs_br, real)
-    imag = tl.where(both_zero, ai / safe_abs_bi, imag)
+    real = tl.where(both_zero, ar / abs_br, real)
+    imag = tl.where(both_zero, ai / abs_bi, imag)
     return real, imag
 
 
@@ -302,6 +301,13 @@ def _launch_group(
     max_numel = max(numels)
     grad_self_buffers: List[torch.Tensor] = [None] * nt
     grad_other_buffers: List[torch.Tensor] = [None] * nt
+    # Staging storage: every contiguous copy staged for the launch is kept
+    # referenced here until after the kernel returns.  Only the raw
+    # ``data_ptr()`` goes into the metadata, so a copy dropped right after
+    # staging would let the caching allocator reuse (and the kernel then read
+    # or clobber) freed memory -- a dangling pointer by the time the launch
+    # runs.  The output buffers are already anchored by the *_buffers lists.
+    staged_inputs: List[torch.Tensor] = []
     grads_run: List[int] = []
     selves_run: List[int] = []
     others_run: List[int] = []
@@ -311,6 +317,9 @@ def _launch_group(
         g = grad_list[i].contiguous()
         a = self_list[i].contiguous()
         b = other_list[i].contiguous()
+        staged_inputs.append(g)
+        staged_inputs.append(a)
+        staged_inputs.append(b)
         # The kernel writes through flat pointers, so the outputs must be
         # contiguous; ``empty_like`` would preserve a non-contiguous input's
         # strides and misplace the elements.
@@ -363,6 +372,10 @@ def _launch_group(
             BLOCK=block,
             num_warps=_NUM_WARPS,
         )
+    # ``staged_inputs`` (and ``meta``) are still referenced here, so every
+    # buffer the metadata points at stayed alive through the launch; they are
+    # only reclaimed after this return.
+    del staged_inputs, meta
     return grad_self_buffers, grad_other_buffers
 
 
