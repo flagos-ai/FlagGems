@@ -27,6 +27,11 @@ from . import accuracy_utils as utils
 from . import conftest as cfg
 from .accuracy_utils import _SKIP_FP64
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend BiShengIR does not implement tl.sort used by median forward kernels",
+)
+
 if cfg.QUICK_MODE:
     FLOAT_DTYPES = [torch.float32]
     DTYPES = [torch.float32, torch.int32]
