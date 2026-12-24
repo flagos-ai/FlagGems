@@ -49,6 +49,8 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.flagtune import _flagtune_state_key
 from flag_gems.utils.libentry import LibTuner, LibTunerRunMode, libentry
 
+from . import _fp8_host
+
 _FLOATS = (torch.float16, torch.bfloat16, torch.float32)
 _FP8 = (torch.float8_e4m3fn, torch.float8_e5m2)
 
@@ -3646,12 +3648,10 @@ def _get_tuner(families=(), buffered=False):
 # single-kernel recipes. A pipeline may otherwise allocate a split-K workspace
 # or launch a separate reduction and cannot itself be wrapped by LibEntry.
 _LAUNCHES = OrderedDict()
-_LAUNCH_MODE = os.getenv("FLAGGEMS_HYGON_FP8_LAUNCH_MODE", "compiled")
+_host_check = None
 
 
 def _launch_key(a, b, sa, sb, out, m, n, k):
-    if _LAUNCH_MODE not in ("plan", "compiled"):
-        return None
     if torch.cuda.is_current_stream_capturing():
         return None
     knobs = getattr(triton, "knobs", None)
@@ -3683,7 +3683,6 @@ def _launch_key(a, b, sa, sb, out, m, n, k):
         (out.stride(), sa.stride(0), sb.stride(0)) if m == 1 or n == 1 else (),
         _asm_gemm,
         _mm_w8a8_fp8_kernel,
-        _LAUNCH_MODE,
         os.environ.get("FLAGGEMS_HYGON_FP8_WS_WIDE"),
         os.environ.get("FLAGGEMS_HYGON_FP8_K11_LAB"),
         _flagtune_state_key(),
@@ -3701,7 +3700,8 @@ class _LaunchPlan:
     static_args: tuple
     options: dict
     entry: object = None
-    launch: object = None
+    kernel: object = None
+    native: object = None
 
     def valid(self):
         t = self.tuner
@@ -3738,11 +3738,12 @@ class _LaunchPlan:
             str(a.device),
         )
         t._last_benchmark_meta = {}
-        if self.launch is not None:
-            if self.jit is _mm_w8a8_fp8_kernel:
-                self.launch(a, b, sa, sb, out, *self.static_args)
-            else:
-                self.launch(a, b, out, sa, sb, *self.static_args)
+        # Only a pre-submit rejection may fall through to LibEntry.
+        if (
+            self.native is not None
+            and not _fp8_host.hooks_active()
+            and self.native(a, b, out, sa, sb)
+        ):
             return
         tensors = (
             (a, b, sa, sb, out)
@@ -3759,11 +3760,11 @@ class _LaunchPlan:
         kernel, defaults = self.entry.run(
             *tensors, *self.static_args, grid=self.grid, warmup=False, **self.options
         )
-        if (
-            _LAUNCH_MODE != "compiled"
-            or kernel is None
-            or getattr(kernel.metadata, "tle_node_buffer_bindings", "")
-        ):
+        if self.kernel is not None or kernel is None:
+            return
+        # Keep the module alive for the lifetime of its HIP function pointer.
+        self.kernel = kernel
+        if getattr(kernel.metadata, "tle_node_buffer_bindings", ""):
             return
         # An exact plan fixes all arguments except the five live pointers.
         # Retain LibEntry for any ABI that cannot be bound this way.
@@ -3773,14 +3774,12 @@ class _LaunchPlan:
             for p in remaining
         ):
             return
-        constants = tuple(
-            self.options[p.name] if p.name in self.options else defaults[p.name]
-            for p in remaining
-        )
-        self.launch = kernel[(self.grid + (1, 1))[:3]]
-        self.static_args += constants
-        self.entry = None
-        self.options = {}
+        grid = (self.grid + (1, 1))[:3]
+        scalars = self.static_args if self.jit is _mm_w8a8_fp8_kernel else None
+        bound = _fp8_host.bind(kernel, grid, tensors[0].device.index, scalars)
+        if bound is not None:
+            global _host_check
+            self.native, _host_check = bound
 
 
 def _remember_launch(key, tuner):
@@ -3909,8 +3908,7 @@ def mm_w8a8_fp8_out(a, b, scale_a, scale_b, *, out):
     # Only flatten contiguous scales here. The generic path handles strided
     # scales and retains the public API's errors for malformed inputs.
     if (
-        _LAUNCH_MODE != "off"
-        and all(
+        all(
             type(x) in (torch.Tensor, torch.nn.Parameter)
             for x in (a, b, scale_a, scale_b, out)
         )
@@ -3920,7 +3918,11 @@ def mm_w8a8_fp8_out(a, b, scale_a, scale_b, *, out):
         and scale_b.is_contiguous()
     ):
         sa, sb = scale_a.view(-1), scale_b.view(-1)
-        if _asm_eligible(a, b, sa, sb, out):
+        if _host_check is None:
+            eligible = _asm_eligible(a, b, sa, sb, out)
+        else:
+            eligible = _host_check(a, b, sa, sb, out) and _is_gfx938(a.device)
+        if eligible:
             return _run(
                 a, b, sa, sb, out, a.shape[0], b.shape[1], a.shape[1], eligible=True
             )

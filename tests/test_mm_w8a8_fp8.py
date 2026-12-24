@@ -1541,7 +1541,7 @@ def test_mm_w8a8_fp8_hygon_derived_plans(monkeypatch):
 
 @pytest.mark.mm_w8a8
 @pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
-@pytest.mark.parametrize("mode", ["plan", "compiled"])
+@pytest.mark.parametrize("fallback", [False, True])
 @pytest.mark.parametrize(
     "family_name,m,n,k",
     [
@@ -1550,9 +1550,10 @@ def test_mm_w8a8_fp8_hygon_derived_plans(monkeypatch):
         ("DIRECT_LDS", 504, 1792, 5120),
     ],
 )
-def test_mm_w8a8_fp8_hygon_launch_cache(monkeypatch, mode, family_name, m, n, k):
+def test_mm_w8a8_fp8_hygon_launch_cache(monkeypatch, fallback, family_name, m, n, k):
     op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
-    monkeypatch.setattr(op, "_LAUNCH_MODE", mode)
+    if fallback:
+        monkeypatch.setattr(op._fp8_host, "bind", lambda *args: None)
     monkeypatch.setattr(op, "_LAUNCHES", type(op._LAUNCHES)())
     monkeypatch.setenv("USE_FLAGTUNE", "0")
     default_sk1 = family_name == "DEFAULT"
@@ -1614,8 +1615,22 @@ def test_mm_w8a8_fp8_hygon_launch_cache(monkeypatch, mode, family_name, m, n, k)
                     atol=0.01,
                 )
                 sa.mul_(0.5)
-            assert (plan.launch is not None) == (mode == "compiled")
-            assert (plan.entry is not None) == (mode == "plan")
+            assert plan.kernel is not None
+            if fallback:
+                assert plan.native is None
+            elif plan.native is not None:
+                assert op._host_check is not None
+                # A rejected submission must execute through LibEntry once.
+                with monkeypatch.context() as rejected:
+                    rejected.setattr(plan, "native", lambda *args: False)
+                    result.fill_(float("nan"))
+                    op.mm_w8a8_fp8_out(updated, b, sa, sb, out=result)
+                    torch.testing.assert_close(
+                        result,
+                        _scaled_fp8_reference(updated, b, sa, sb).to(result.dtype),
+                        rtol=0.01,
+                        atol=0.01,
+                    )
             assert not any(torch.is_tensor(x) for x in plan.static_args)
         torch.cuda.current_stream().wait_stream(stream)
     with monkeypatch.context() as strict:
