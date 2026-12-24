@@ -24,6 +24,7 @@ to Feishu.
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -52,6 +53,7 @@ PROBLEM_STATUSES = {
     "status/needs-rebase",
     "status/changes-requested",
     "status/ci-failed",
+    "status/ci-infra",
     "status/needs-info",
 }
 REVIEW_STATUSES = {
@@ -62,6 +64,15 @@ REVIEW_STATUSES = {
 PR_PAGE_SIZE = 10
 GITHUB_MAX_ATTEMPTS = 3
 GITHUB_RETRY_HTTP_CODES = {500, 502, 503, 504}
+
+# CI-failure triage: "test failures" (the change itself) vs "CI infrastructure
+# problems" (runners, workflow plumbing, approval gating). Authors may escalate
+# a misclassified failure by commenting the command below on the PR.
+CI_INFRA_LABEL = "status/ci-infra"
+CI_INFRA_COMMAND = "@github-actions ci-infra"
+CI_INFRA_COMMAND_RE = re.compile(r"@github-actions\s+ci-infra\b", re.IGNORECASE)
+CI_INFRA_CONCLUSIONS = {"TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "ACTION_REQUIRED"}
+CI_MAINTAINERS = ["103yiran"]
 
 STATUS_LABELS = {
     "status/stale": (
@@ -90,6 +101,10 @@ STATUS_LABELS = {
         "Review feedback awaits author response or changes",
     ),
     "status/ci-failed": ("e99695", "Latest commit has failed or cancelled checks"),
+    "status/ci-infra": (
+        "5319e7",
+        "CI infrastructure failure reported by the author; routed to CI maintainers",
+    ),
     "status/first-time-contributor": (
         "fbca04",
         "First-time contributor; approve pending CI execution",
@@ -146,11 +161,7 @@ nodes {
 ACTIVITY_HISTORY_QUERY = (
     "query($owner: String!, $repo: String!, $number: Int!, $before: String!) {"
     "repository(owner:$owner, name:$repo) { pullRequest(number:$number) {"
-    "timelineItems(last:100, before:$before, "
-    + ACTIVITY_TIMELINE_ARGS
-    + ") {"
-    + ACTIVITY_TIMELINE_FIELDS
-    + "}}}}"
+    "timelineItems(last:100, before:$before, " + ACTIVITY_TIMELINE_ARGS + ") {" + ACTIVITY_TIMELINE_FIELDS + "}}}}"
 )
 
 OPEN_PRS_QUERY = """
@@ -241,14 +252,12 @@ query($owner: String!,$repo: String!, $cursor: String, $pageSize: Int!, $include
 }
 """
 
-OPEN_PRS_QUERY = OPEN_PRS_QUERY.replace(
-    "ACTIVITY_ARGS", ACTIVITY_TIMELINE_ARGS
-).replace("ACTIVITY_FIELDS", ACTIVITY_TIMELINE_FIELDS)
+OPEN_PRS_QUERY = OPEN_PRS_QUERY.replace("ACTIVITY_ARGS", ACTIVITY_TIMELINE_ARGS).replace(
+    "ACTIVITY_FIELDS", ACTIVITY_TIMELINE_FIELDS
+)
 
 
-def github_request(
-    method: str, url: str, token: str, payload: Optional[Dict[str, Any]] = None
-) -> Any:
+def github_request(method: str, url: str, token: str, payload: Optional[Dict[str, Any]] = None) -> Any:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {
         "Authorization": f"Bearer {token}",
@@ -264,9 +273,7 @@ def github_request(
         return json.loads(raw) if raw else None
 
 
-def retry_safe_request(
-    method: str, url: str, token: str, payload: Optional[Dict[str, Any]] = None
-) -> Any:
+def retry_safe_request(method: str, url: str, token: str, payload: Optional[Dict[str, Any]] = None) -> Any:
     """Retry only operations whose callers guarantee safe replay."""
     for attempt in range(1, GITHUB_MAX_ATTEMPTS + 1):
         try:
@@ -293,9 +300,7 @@ def retry_safe_request(
         time.sleep(delay)
 
 
-def graphql_query(
-    token: str, owner: str, repo: str, query: str, variables: Dict[str, Any]
-) -> Dict[str, Any]:
+def graphql_query(token: str, owner: str, repo: str, query: str, variables: Dict[str, Any]) -> Dict[str, Any]:
     res = retry_safe_request(
         "POST",
         "https://api.github.com/graphql",
@@ -311,20 +316,24 @@ def parse_iso_dt(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def summarize_checks(pr: Dict[str, Any]) -> Tuple[str, str, List[str]]:
-    """Return (ci_state, required_check_state, failed_checks)."""
+def summarize_checks(pr: Dict[str, Any]) -> Tuple[str, str, List[str], List[str]]:
+    """Return (ci_state, required_check_state, test_failed_checks, infra_failed_checks).
+
+    test_failed_checks: check runs whose conclusion is FAILURE (genuine test breakage).
+    infra_failed_checks: runs whose conclusion indicates an infrastructure problem
+        (TIMED_OUT, CANCELLED, STARTUP_FAILURE, ACTION_REQUIRED).
+    """
     commits = (pr.get("commits") or {}).get("nodes") or []
     if not commits:
-        return "none", "MISSING", []
-    rollup = ((commits[0].get("commit") or {}).get("statusCheckRollup") or {}).get(
-        "contexts"
-    ) or {}
+        return "none", "MISSING", [], []
+    rollup = ((commits[0].get("commit") or {}).get("statusCheckRollup") or {}).get("contexts") or {}
     nodes = rollup.get("nodes") or []
     if not nodes:
-        return "none", "MISSING", []
+        return "none", "MISSING", [], []
 
     req_state = "MISSING"
-    failed: List[str] = []
+    test_failed: List[str] = []
+    infra_failed: List[str] = []
     substantive_count = 0
 
     labels = {n["name"] for n in (pr.get("labels") or {}).get("nodes") or []}
@@ -349,30 +358,24 @@ def summarize_checks(pr: Dict[str, Any]) -> Tuple[str, str, List[str]]:
                     req_state = "IN_PROGRESS"
             if name not in ("license/cla", "triage", "collect"):
                 substantive_count += 1
-            if (
-                conclusion
-                in (
-                    "FAILURE",
-                    "TIMED_OUT",
-                    "CANCELLED",
-                    "ACTION_REQUIRED",
-                )
-                and name not in ignored_failures
-            ):
-                failed.append(f"{name} ({conclusion})")
+            if name not in ignored_failures:
+                if conclusion == "FAILURE":
+                    test_failed.append(f"{name} ({conclusion})")
+                elif conclusion in CI_INFRA_CONCLUSIONS:
+                    infra_failed.append(f"{name} ({conclusion})")
         elif typename == "StatusContext":
             name = ctx.get("context") or ""
             state = (ctx.get("state") or "").upper()
             if name not in ("license/cla", "triage", "collect"):
                 substantive_count += 1
             if state in ("FAILURE", "ERROR") and name not in ignored_failures:
-                failed.append(f"{name} ({state})")
+                test_failed.append(f"{name} ({state})")
 
-    if failed:
-        return "failed", req_state, failed
+    if test_failed or infra_failed:
+        return "failed", req_state, test_failed, infra_failed
     if substantive_count == 0:
-        return "none", req_state, []
-    return "ok", req_state, []
+        return "none", req_state, [], []
+    return "ok", req_state, [], []
 
 
 def awaiting_review_followup(pr: Dict[str, Any]) -> bool:
@@ -385,9 +388,7 @@ def awaiting_review_followup(pr: Dict[str, Any]) -> bool:
     commits = (pr.get("commits") or {}).get("nodes") or []
     commit = (commits[-1].get("commit") or {}) if commits else {}
     commit_author = ((commit.get("author") or {}).get("user") or {}).get("login")
-    updated = (
-        commit.get("committedDate") if author and commit_author == author else None
-    )
+    updated = commit.get("committedDate") if author and commit_author == author else None
     responses = [updated] if updated else []
     nodes = threads.get("nodes") or []
     for thread in nodes:
@@ -397,9 +398,7 @@ def awaiting_review_followup(pr: Dict[str, Any]) -> bool:
             if (c.get("author") or {}).get("__typename") == "User"
         ]
         responses.extend(
-            c["createdAt"]
-            for c in comments
-            if author and c["author"].get("login") == author and c.get("createdAt")
+            c["createdAt"] for c in comments if author and c["author"].get("login") == author and c.get("createdAt")
         )
         if thread.get("isResolved"):
             continue
@@ -410,26 +409,21 @@ def awaiting_review_followup(pr: Dict[str, Any]) -> bool:
             updated and latest.get("createdAt") and updated > latest["createdAt"]
         ):
             return False
-    blockers = [
-        r for r in reviews.get("nodes") or [] if r.get("state") == "CHANGES_REQUESTED"
-    ]
+    blockers = [r for r in reviews.get("nodes") or [] if r.get("state") == "CHANGES_REQUESTED"]
     if pr.get("reviewDecision") == "CHANGES_REQUESTED":
         if nodes and all(t.get("isResolved") for t in nodes):
             return True
         if not blockers:
             return bool(nodes) and all(t.get("isResolved") for t in nodes)
         for review in blockers:
-            if not review.get("submittedAt") or not any(
-                t > review["submittedAt"] for t in responses
-            ):
+            if not review.get("submittedAt") or not any(t > review["submittedAt"] for t in responses):
                 return False
     return True
 
 
 def has_human_review(pr: Dict[str, Any]) -> bool:
     return any(
-        (r.get("author") or {}).get("__typename") == "User"
-        and r.get("state") not in ("PENDING", "DISMISSED")
+        (r.get("author") or {}).get("__typename") == "User" and r.get("state") not in ("PENDING", "DISMISSED")
         for r in (pr.get("latestReviews") or {}).get("nodes") or []
     ) or bool((pr.get("reviewThreads") or {}).get("nodes"))
 
@@ -444,7 +438,7 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
     threads = (pr.get("reviewThreads") or {}).get("nodes") or []
     unresolved_count = sum(1 for t in threads if not t.get("isResolved"))
 
-    ci_state, req_state, failed_checks = summarize_checks(pr)
+    ci_state, req_state, test_failed_checks, infra_failed_checks = summarize_checks(pr)
     body_ok, missing_body = check_pr_body(pr.get("body") or "", pr.get("createdAt"))
 
     reasons: List[str] = []
@@ -488,10 +482,30 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
             return "status/changes-requested", detail, []
 
     if ci_state == "failed" or req_state == "FAILURE":
+        current_labels = {n["name"] for n in (pr.get("labels") or {}).get("nodes") or []}
+        # Automatically classify as ci-infra when only infrastructure conclusions
+        # are present (TIMED_OUT, CANCELLED, STARTUP_FAILURE, ACTION_REQUIRED).
+        # Keep the label sticky once set, until a new commit clears CI entirely.
+        if infra_failed_checks and not test_failed_checks and req_state != "FAILURE":
+            return (
+                CI_INFRA_LABEL,
+                f"CI infrastructure failure(s): {', '.join(infra_failed_checks[:5])}",
+                infra_failed_checks,
+            )
+        if CI_INFRA_LABEL in current_labels:
+            # Author already reported a CI infra issue on this commit; keep the
+            # label while CI is still failing so the maintainer can triage.
+            all_failing = test_failed_checks + infra_failed_checks
+            return (
+                CI_INFRA_LABEL,
+                f"CI failures under CI-maintainer triage: {', '.join(all_failing[:5])}",
+                all_failing,
+            )
+        all_failing = test_failed_checks + infra_failed_checks
         return (
             "status/ci-failed",
-            f"Failed or cancelled check(s): {', '.join(failed_checks[:5])}",
-            failed_checks,
+            f"Failed or cancelled check(s): {', '.join(all_failing[:5])}",
+            all_failing,
         )
 
     if (
@@ -507,9 +521,7 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
             [],
         )
 
-    if author_assoc in ("FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR") and (
-        ci_state == "none" or req_state == "MISSING"
-    ):
+    if author_assoc in ("FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR") and (ci_state == "none" or req_state == "MISSING"):
         return (
             "status/first-time-contributor",
             "First-time contributor; patrol checks for CI execution awaiting approval",
@@ -553,9 +565,7 @@ def ensure_labels(owner: str, repo: str, token: str, dry_run: bool) -> None:
     for name, (color, desc) in STATUS_LABELS.items():
         url = f"https://api.github.com/repos/{owner}/{repo}/labels"
         try:
-            github_request(
-                "POST", url, token, {"name": name, "color": color, "description": desc}
-            )
+            github_request("POST", url, token, {"name": name, "color": color, "description": desc})
         except urllib.error.HTTPError as exc:
             if exc.code != 422:  # 422 = label already exists
                 raise
@@ -573,9 +583,7 @@ def sync_pr_labels(
     current = {n["name"] for n in ((pr.get("labels") or {}).get("nodes") or [])}
     if managed_labels is None:
         managed_labels = set(STATUS_LABELS) | RETIRED_STATUS_LABELS
-    to_remove = [
-        lbl for lbl in current if lbl in managed_labels and lbl != target_label
-    ]
+    to_remove = [lbl for lbl in current if lbl in managed_labels and lbl != target_label]
     changed = False
     if target_label is not None and target_label not in current:
         changed = True
@@ -626,8 +634,7 @@ def upsert_status_comment(
             for c in comments["nodes"]
             if BOT_MARKER in (c.get("body") or "")
             and (c.get("author") or {}).get("__typename") == "Bot"
-            and (c.get("author") or {}).get("login")
-            in ("github-actions", "github-actions[bot]")
+            and (c.get("author") or {}).get("login") in ("github-actions", "github-actions[bot]")
         ),
         None,
     )
@@ -636,8 +643,7 @@ def upsert_status_comment(
         page = 1
         while True:
             url = (
-                f"https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}"
-                f"/comments?per_page=100&page={page}"
+                f"https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}" f"/comments?per_page=100&page={page}"
             )
             older = retry_safe_request("GET", url, token) or []
             existing = next(
@@ -674,15 +680,13 @@ def upsert_status_comment(
         patch_url = f"https://api.github.com/repos/{owner}/{repo}/issues/comments/{existing['databaseId']}"
         retry_safe_request("PATCH", patch_url, token, {"body": body})
     else:
-        post_url = (
-            f"https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}/comments"
-        )
+        post_url = f"https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}/comments"
         github_request("POST", post_url, token, {"body": body})
     return True
 
 
 def build_comment(label: str, reason: str, updated_str: str) -> str:
-    return (
+    base = (
         f"{BOT_MARKER}\n"
         f"### FlagGems PR Patrol Status\n\n"
         f"- **Status label**: `{label}`\n"
@@ -691,6 +695,22 @@ def build_comment(label: str, reason: str, updated_str: str) -> str:
         "> To update this status, address the items above or edit the PR description; "
         "this card updates when the status or reason changes."
     )
+    if label == "status/ci-failed":
+        base += (
+            "\n\n"
+            "> **CI failure tip:** If the failure above is caused by a CI infrastructure problem "
+            "(runner crash, network timeout, build-system error) rather than your change, "
+            f"comment `{CI_INFRA_COMMAND}` on this PR to route it to the CI maintainers "
+            f"({', '.join('@' + m for m in CI_MAINTAINERS)})."
+        )
+    elif label == CI_INFRA_LABEL:
+        base += (
+            "\n\n"
+            f"> **CI infrastructure issue:** This PR has been routed to the CI maintainers "
+            f"({', '.join('@' + m for m in CI_MAINTAINERS)}) for investigation. "
+            "No action is required from the author at this time."
+        )
+    return base
 
 
 def build_summary_markdown(
@@ -737,9 +757,7 @@ def build_summary_markdown(
     if inactive_prs:
         lines.extend(["", "#### Oldest Human Activity (Top 15)", ""])
         for pr in sorted(inactive_prs, key=lambda p: p["last_human_activity"])[:15]:
-            lines.append(
-                f"- [#{pr['number']} {pr['title']}]({pr['url']}): {pr['last_human_activity']} (UTC)"
-            )
+            lines.append(f"- [#{pr['number']} {pr['title']}]({pr['url']}): {pr['last_human_activity']} (UTC)")
 
     if ready_prs:
         lines.extend(["", "### Ready-to-Merge Review List (Top 15)", ""])
@@ -764,9 +782,7 @@ def write_step_summary(markdown: str) -> None:
         f.write(markdown + "\n")
 
 
-def upsert_dashboard_issue(
-    owner: str, repo: str, markdown: str, token: str, dry_run: bool
-) -> None:
+def upsert_dashboard_issue(owner: str, repo: str, markdown: str, token: str, dry_run: bool) -> None:
     if dry_run:
         print("::notice::Dry run: skipping dashboard issue update.")
         return
@@ -795,17 +811,12 @@ def upsert_dashboard_issue(
     for issue in issues:
         if issue.get("pull_request"):
             continue
-        if (
-            DASHBOARD_MARKER in (issue.get("body") or "")
-            or issue.get("title") == DASHBOARD_ISSUE_TITLE
-        ):
+        if DASHBOARD_MARKER in (issue.get("body") or "") or issue.get("title") == DASHBOARD_ISSUE_TITLE:
             existing_number = issue["number"]
             break
 
     if existing_number:
-        patch_url = (
-            f"https://api.github.com/repos/{owner}/{repo}/issues/{existing_number}"
-        )
+        patch_url = f"https://api.github.com/repos/{owner}/{repo}/issues/{existing_number}"
         retry_safe_request("PATCH", patch_url, token, {"body": markdown})
         print(f"Updated dashboard issue #{existing_number}.")
     else:
@@ -823,9 +834,7 @@ def upsert_dashboard_issue(
         print(f"Created dashboard issue #{created['number']}.")
 
 
-def send_feishu_summary(
-    repo: str, counts: Counter, ready_prs: List[Dict[str, Any]], now_str: str
-) -> None:
+def send_feishu_summary(repo: str, counts: Counter, ready_prs: List[Dict[str, Any]], now_str: str) -> None:
     app_id = os.environ.get("FEISHU_APP_ID", "").strip()
     app_secret = os.environ.get("FEISHU_APP_SECRET", "").strip()
     chat_id = os.environ.get("FEISHU_CHAT_ID", "").strip()
@@ -846,13 +855,9 @@ def send_feishu_summary(
         return
 
     lines = [f"**{lbl}**: {counts[lbl]}" for lbl in STATUS_LABELS]
-    ready_lines = [
-        f"- [#{p['number']} {p['title']}]({p['url']})" for p in ready_prs[:15]
-    ]
+    ready_lines = [f"- [#{p['number']} {p['title']}]({p['url']})" for p in ready_prs[:15]]
     if ready_lines:
-        lines.append(
-            "\n**Ready-to-Merge Review List (Top 15)**:\n" + "\n".join(ready_lines)
-        )
+        lines.append("\n**Ready-to-Merge Review List (Top 15)**:\n" + "\n".join(ready_lines))
 
     card_content = {
         "config": {"wide_screen_mode": True},
@@ -904,9 +909,7 @@ def fetch_open_prs(
                 "repo": repo,
                 "cursor": cursor,
                 "includeComments": include_comments,
-                "pageSize": (
-                    min(PR_PAGE_SIZE, max_prs - len(prs)) if max_prs else PR_PAGE_SIZE
-                ),
+                "pageSize": (min(PR_PAGE_SIZE, max_prs - len(prs)) if max_prs else PR_PAGE_SIZE),
             },
         )
         conn = data["repository"]["pullRequests"]
@@ -950,9 +953,7 @@ def last_human_activity(pr: Dict[str, Any], nodes: List[Dict[str, Any]]) -> date
     return max(dates)
 
 
-def fetch_last_human_activity(
-    token: str, owner: str, repo: str, pr: Dict[str, Any]
-) -> datetime:
+def fetch_last_human_activity(token: str, owner: str, repo: str, pr: Dict[str, Any]) -> datetime:
     connection = pr["activity"]
     nodes = list(connection["nodes"])
     while connection["pageInfo"]["hasPreviousPage"]:
@@ -977,9 +978,7 @@ def api_pages(url: str, token: str, key: Optional[str] = None):
     page = 1
     separator = "&" if "?" in url else "?"
     while True:
-        response = retry_safe_request(
-            "GET", f"{url}{separator}per_page=100&page={page}", token
-        )
+        response = retry_safe_request("GET", f"{url}{separator}per_page=100&page={page}", token)
         items = response[key] if key else response
         yield from items
         if len(items) < 100:
@@ -991,15 +990,77 @@ FRESH_ACTIVITY_QUERY = (
     "query($owner:String!, $repo:String!, $number:Int!) {"
     "repository(owner:$owner, name:$repo) { pullRequest(number:$number) {"
     "number state headRefOid createdAt lastEditedAt editor {login __typename} "
-    "activity: timelineItems(last:20, "
-    + ACTIVITY_TIMELINE_ARGS
-    + ") {"
-    + ACTIVITY_TIMELINE_FIELDS
-    + "}}}}"
+    "activity: timelineItems(last:20, " + ACTIVITY_TIMELINE_ARGS + ") {" + ACTIVITY_TIMELINE_FIELDS + "}}}}"
 )
 
 
-def lifecycle_notice(owner, repo, pr, label, activity, stage, now, token, dry_run):
+def issue_comments(owner, repo, pr, token):
+    """Return the PR's comments as {body, created_at, user} dicts."""
+    connection = pr.get("comments")
+    if connection is not None and not connection["pageInfo"]["hasPreviousPage"]:
+        return [
+            {"body": c["body"], "created_at": c["createdAt"], "user": c.get("author")}
+            for c in connection["nodes"] or []
+        ]
+    return list(
+        api_pages(
+            f"https://api.github.com/repos/{owner}/{repo}/issues/{pr['number']}/comments",
+            token,
+        )
+    )
+
+
+def find_identical_notice(comments, body):
+    """Return an existing bot comment whose body is exactly `body`, else None."""
+    for comment in comments:
+        user = comment.get("user") or {}
+        if user.get("login") not in ("github-actions", "github-actions[bot]"):
+            continue
+        if (comment.get("body") or "") == body:
+            return comment
+    return None
+
+
+def author_requested_ci_infra(comments) -> bool:
+    """True if any human comment asks the bot to route the failure as CI infra."""
+    for comment in comments:
+        user = comment.get("user") or {}
+        if user.get("login") in ("github-actions", "github-actions[bot]"):
+            continue
+        if CI_INFRA_COMMAND_RE.search(comment.get("body") or ""):
+            return True
+    return False
+
+
+def route_to_ci_maintainers(owner, repo, pr, token, dry_run) -> bool:
+    """Hand the PR over to the CI maintainers as assignees and reviewers."""
+    print(
+        f"PR #{pr['number']}: "
+        f"{'would route' if dry_run else 'routing'} to CI maintainers "
+        f"({', '.join('@' + m for m in CI_MAINTAINERS)}).",
+        flush=True,
+    )
+    if dry_run:
+        return False
+    base = f"https://api.github.com/repos/{owner}/{repo}"
+    # Both endpoints tolerate replay: re-adding an existing assignee or a
+    # already-requested reviewer is a no-op on GitHub's side.
+    retry_safe_request(
+        "POST",
+        f"{base}/issues/{pr['number']}/assignees",
+        token,
+        {"assignees": CI_MAINTAINERS},
+    )
+    retry_safe_request(
+        "POST",
+        f"{base}/pulls/{pr['number']}/requested_reviewers",
+        token,
+        {"reviewers": CI_MAINTAINERS},
+    )
+    return True
+
+
+def lifecycle_notice(owner, repo, pr, label, activity, stage, now, token, dry_run, comments):
     """Persist each phase in a separate bot comment; its server timestamp starts the clock."""
     state = {"stage": stage, "label": label, "activity": activity.isoformat()}
     if stage == "stale":
@@ -1007,43 +1068,64 @@ def lifecycle_notice(owner, repo, pr, label, activity, stage, now, token, dry_ru
             "This PR is now marked `status/stale`. It will be closed after 30 further days "
             "without human activity. Please reply, review, or update it to keep it active."
         )
+    elif label == CI_INFRA_LABEL:
+        message = (
+            f"This PR needs attention: `{label}`. CI maintainers "
+            f"({', '.join('@' + m for m in CI_MAINTAINERS)}) are requested to triage the "
+            "CI infrastructure failure. After 30 days without human activity following this "
+            "reminder it will be marked `status/stale`, then closed after another 30 days "
+            "without human activity."
+        )
     else:
         message = (
             f"This PR needs attention: `{label}`. After 30 days without human activity "
             "following this reminder it will be marked `status/stale`, then closed after "
-            "another 30 days without human activity."
+            "another 30 days without human activity. If the CI failure is an infrastructure "
+            f"problem rather than a test failure, comment `{CI_INFRA_COMMAND}` to route it "
+            "to the CI maintainers."
         )
     body = LIFECYCLE_MARKER + json.dumps(state, sort_keys=True) + " -->\n" + message
     print(
         f"PR #{pr['number']}: {'would send' if dry_run else 'sending'} {stage} reminder.",
         flush=True,
     )
-    if not dry_run:
-        github_request(
-            "POST",
-            f"https://api.github.com/repos/{owner}/{repo}/issues/{pr['number']}/comments",
-            token,
-            {"body": body},
+    if dry_run:
+        return
+    url = f"https://api.github.com/repos/{owner}/{repo}/issues/{pr['number']}/comments"
+    # The notice body is deterministic, so an exact-body match proves the comment
+    # exists. Re-verify before every (re)send: GitHub may create a comment yet
+    # still answer 5xx, and replaying the POST blind would duplicate it.
+    for attempt in range(1, GITHUB_MAX_ATTEMPTS + 1):
+        if find_identical_notice(comments, body) is not None:
+            print(
+                f"PR #{pr['number']}: identical {stage} notice already present; not reposting.",
+                flush=True,
+            )
+            return
+        try:
+            github_request("POST", url, token, {"body": body})
+            return
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            if code not in GITHUB_RETRY_HTTP_CODES or attempt == GITHUB_MAX_ATTEMPTS:
+                raise
+            exc.close()
+        delay = 2**attempt
+        print(
+            f"::warning::PR #{pr['number']}: failed to post {stage} notice "
+            f"(HTTP {code}); rechecking for duplicates and retrying in {delay}s "
+            f"(attempt {attempt + 1}/{GITHUB_MAX_ATTEMPTS}).",
+            file=sys.stderr,
         )
+        time.sleep(delay)
+        comments = issue_comments(owner, repo, pr, token)
 
 
-def apply_inactivity_lifecycle(
-    owner, repo, pr, label, reason, activity, now, token, dry_run
-):
+def apply_inactivity_lifecycle(owner, repo, pr, label, reason, activity, now, token, dry_run):
     """Return (label, reason, closed). Never close without a recorded stale warning."""
     if label not in PROBLEM_STATUSES | REVIEW_STATUSES:
         return label, reason, False
-    connection = pr.get("comments")
-    if connection is not None and not connection["pageInfo"]["hasPreviousPage"]:
-        comments = (
-            {"body": c["body"], "created_at": c["createdAt"], "user": c.get("author")}
-            for c in connection["nodes"]
-        )
-    else:
-        comments = api_pages(
-            f"https://api.github.com/repos/{owner}/{repo}/issues/{pr['number']}/comments",
-            token,
-        )
+    comments = issue_comments(owner, repo, pr, token)
     notices = []
     for comment in comments:
         if (comment.get("user") or {}).get("login") not in (
@@ -1056,9 +1138,7 @@ def apply_inactivity_lifecycle(
             continue
         try:
             state = json.loads(body[len(LIFECYCLE_MARKER) :].split(" -->", 1)[0])
-            if not isinstance(state, dict) or not isinstance(
-                state.get("activity"), str
-            ):
+            if not isinstance(state, dict) or not isinstance(state.get("activity"), str):
                 continue
             started = parse_iso_dt(comment["created_at"])
             if (
@@ -1118,13 +1198,11 @@ def apply_inactivity_lifecycle(
             if (now - started).total_seconds() < NOTICE_DAYS * 86400:
                 return label, reason, False
         else:
-            lifecycle_notice(
-                owner, repo, pr, label, activity, "reminder", now, token, dry_run
-            )
+            lifecycle_notice(owner, repo, pr, label, activity, "reminder", now, token, dry_run, comments)
             return label, reason, False
     elif (now - activity).total_seconds() < STALE_DAYS * 86400:
         return label, reason, False
-    lifecycle_notice(owner, repo, pr, label, activity, "stale", now, token, dry_run)
+    lifecycle_notice(owner, repo, pr, label, activity, "stale", now, token, dry_run, comments)
     return (
         "status/stale",
         "Stale warning issued; 30 days to respond before closure",
@@ -1132,9 +1210,7 @@ def apply_inactivity_lifecycle(
     )
 
 
-def approve_pending_ci(
-    owner: str, repo: str, pr: Dict[str, Any], token: str, dry_run: bool
-) -> int:
+def approve_pending_ci(owner: str, repo: str, pr: Dict[str, Any], token: str, dry_run: bool) -> int:
     """Approve each genuinely waiting run once per scan, regardless of PR category."""
     if pr.get("isDraft"):
         return 0
@@ -1144,9 +1220,7 @@ def approve_pending_ci(
     if not source_repo:
         return 0
     base = f"https://api.github.com/repos/{owner}/{repo}"
-    query = urllib.parse.urlencode(
-        {"event": "pull_request", "status": "action_required", "head_sha": sha}
-    )
+    query = urllib.parse.urlencode({"event": "pull_request", "status": "action_required", "head_sha": sha})
     runs = [
         run
         for run in api_pages(f"{base}/actions/runs?{query}", token, "workflow_runs")
@@ -1166,9 +1240,7 @@ def approve_pending_ci(
         if run["id"] in seen:
             continue
         seen.add(run["id"])
-        jobs = retry_safe_request(
-            "GET", f"{base}/actions/runs/{run['id']}/jobs?per_page=1", token
-        )
+        jobs = retry_safe_request("GET", f"{base}/actions/runs/{run['id']}/jobs?per_page=1", token)
         if jobs["total_count"] == 0:
             waiting.append(run)
     if not waiting:
@@ -1201,18 +1273,10 @@ def approve_pending_ci(
 def main() -> int:
     parser = argparse.ArgumentParser(description="FlagGems automated PR patrol.")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
-    parser.add_argument(
-        "--dry-run", action="store_true", help="Do not mutate GitHub state."
-    )
-    parser.add_argument(
-        "--comment", action="store_true", help="Upsert status card comments."
-    )
-    parser.add_argument(
-        "--dashboard", action="store_true", help="Upsert tracking dashboard issue."
-    )
-    parser.add_argument(
-        "--max-prs", type=int, default=0, help="Limit number of PRs to process."
-    )
+    parser.add_argument("--dry-run", action="store_true", help="Do not mutate GitHub state.")
+    parser.add_argument("--comment", action="store_true", help="Upsert status card comments.")
+    parser.add_argument("--dashboard", action="store_true", help="Upsert tracking dashboard issue.")
+    parser.add_argument("--max-prs", type=int, default=0, help="Limit number of PRs to process.")
     parser.add_argument(
         "--inactivity",
         action="store_true",
@@ -1239,12 +1303,8 @@ def main() -> int:
 
     ensure_labels(owner, repo, token, args.dry_run)
     started = time.monotonic()
-    prs = fetch_open_prs(
-        token, owner, repo, args.max_prs, args.comment or args.inactivity
-    )
-    print(
-        f"Fetched all {len(prs)} PRs in {time.monotonic() - started:.1f}s.", flush=True
-    )
+    prs = fetch_open_prs(token, owner, repo, args.max_prs, args.comment or args.inactivity)
+    print(f"Fetched all {len(prs)} PRs in {time.monotonic() - started:.1f}s.", flush=True)
 
     counts: Counter = Counter()
     ready_prs: List[Dict[str, Any]] = []
@@ -1258,6 +1318,14 @@ def main() -> int:
     for index, pr in enumerate(prs, 1):
         activity = fetch_last_human_activity(token, owner, repo, pr)
         label, reason, _ = classify_pr(pr, now)
+        # Author command: route a ci-failed PR to the CI maintainers when the
+        # author believes the failure is an infrastructure issue, not their change.
+        if label == "status/ci-failed":
+            pr_comments = issue_comments(owner, repo, pr, token)
+            if author_requested_ci_infra(pr_comments):
+                label = CI_INFRA_LABEL
+                reason = "CI infrastructure issue reported by the author; routed to CI maintainers"
+                route_to_ci_maintainers(owner, repo, pr, token, args.dry_run)
         if args.inactivity:
             label, reason, closed = apply_inactivity_lifecycle(
                 owner, repo, pr, label, reason, activity, now, token, args.dry_run
@@ -1266,9 +1334,7 @@ def main() -> int:
                 closed_count += 1
                 continue
         if label == "status/stale":
-            inactive_prs.append(
-                {**pr, "last_human_activity": activity.strftime("%Y-%m-%d %H:%M:%S")}
-            )
+            inactive_prs.append({**pr, "last_human_activity": activity.strftime("%Y-%m-%d %H:%M:%S")})
         if args.approve_ci:
             approved_runs += approve_pending_ci(owner, repo, pr, token, args.dry_run)
         counts[label] += 1
@@ -1296,9 +1362,7 @@ def main() -> int:
                 flush=True,
             )
 
-    print(
-        f"Processed {len(prs)} PRs (label changes: {changed_count}, closed: {closed_count})."
-    )
+    print(f"Processed {len(prs)} PRs (label changes: {changed_count}, closed: {closed_count}).")
     print(
         f"CI runs approved{' (planned)' if args.dry_run else ''}: {approved_runs}.",
         flush=True,
@@ -1325,9 +1389,7 @@ def main() -> int:
         try:
             send_feishu_summary(args.repo, counts, ready_prs, now_str)
         except Exception as exc:
-            print(
-                f"::warning::Feishu summary failed (non-fatal): {exc}", file=sys.stderr
-            )
+            print(f"::warning::Feishu summary failed (non-fatal): {exc}", file=sys.stderr)
     return 0
 
 
