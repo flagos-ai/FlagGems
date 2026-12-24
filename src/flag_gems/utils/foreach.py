@@ -355,17 +355,17 @@ _PACK_BF16 = tl.constexpr(_PACK_BF16_OK)
 # to fp16 and fp32 lower fine, so bf16 keeps the device-array route.
 _BF16_SCALAR_BY_VALUE = _runtime_device.vendor_name == "nvidia"
 
-# Ascend cannot link the direct FP64-to-FP16 cast (__truncdfhf2). Preserve
-# the same host conversion by using the already-supported typed scalar array
-# for that dtype; the NVIDIA and other verified by-value routes are unchanged.
-_FP16_SCALAR_BY_VALUE = _runtime_device.vendor_name != "ascend"
+# Ascend cannot link the FP64-to-FP16/FP32 casts (__truncdfhf2/__truncdfsf2).
+# Use the existing typed scalar array for these dtypes, preserving the same
+# host rounding. Other backends keep their verified by-value routes.
+_FP64_NARROW_SCALAR_BY_VALUE = _runtime_device.vendor_name != "ascend"
 
 
 def _scalar_by_value_supported(dtype):
     if dtype is torch.bfloat16:
         return _BF16_SCALAR_BY_VALUE
-    if dtype is torch.float16:
-        return _FP16_SCALAR_BY_VALUE
+    if dtype in (torch.float16, torch.float32):
+        return _FP64_NARROW_SCALAR_BY_VALUE
     return True
 
 
