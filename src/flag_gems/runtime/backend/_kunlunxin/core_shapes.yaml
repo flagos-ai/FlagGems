@@ -809,3 +809,13 @@ cosine_embedding_loss:
     - [4096, 4096]
     - [1024, 65536]
   shape_desc: "N, D"
+
+# norm_scalaropt_dim benchmark shapes: same set as GenericBenchmarkExcluse1D
+# (benchmark/test_norm.py uses GenericBenchmarkExcluse1D with p=2, dim=-1).
+norm_scalaropt_dim:
+  shapes:
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+    - [64, 512, 512]
+  shape_desc: "input shape"
