@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic, tl_extra_shim
 
@@ -141,8 +142,35 @@ def atan_kernel(x):
     return _atan(x.to(tl.float32))
 
 
+@triton.jit
+def _atan_dense(A, Out, COUNT, WIDE: tl.constexpr, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    if WIDE:
+        pid = pid.to(tl.int64)
+    pos = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = pos < COUNT
+    x = tl.load(A + pos, mask, 0).to(tl.float32)
+    tl.store(Out + pos, _atan(x), mask)
+
+
 def atan(A):
     logger.debug("GEMS ATAN")
+    if (
+        runtime.device.vendor_name == "nvidia"
+        and A.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and A.is_contiguous()
+        and not A.is_neg()
+        and not (torch.is_grad_enabled() and A.requires_grad)
+    ):
+        out = torch.empty_like(A)
+        count = A.numel()
+        if count:
+            block = 256 if count < 65536 else 1024
+            with torch_device_fn.device(A.device):
+                _atan_dense[(triton.cdiv(count, block),)](
+                    A, out, count, count >= 2**31, block, num_warps=4
+                )
+        return out
     return unary_autograd(A, "atan", atan_kernel)
 
 
