@@ -39,6 +39,8 @@ import torch
 import triton
 import triton.language as tl
 
+import flag_gems
+
 logger = logging.getLogger(__name__)
 
 
@@ -562,50 +564,37 @@ def _next_pow2(n):
 
 
 def _keys_from_indices(indices, sd, weights):
-    """Row-major compressed key per stored entry (host metadata pass)."""
-    if sd <= 0:
-        n = int(indices.shape[1]) if indices.dim() == 2 else 0
-        return [0] * n
-    rows = indices[:sd].cpu().tolist()
-    n = len(rows[0]) if rows and rows[0] is not None else 0
-    keys = [0] * n
-    for s in range(sd):
-        ws = int(weights[s])
-        if ws == 0:
-            continue
-        row = rows[s]
-        for i in range(n):
-            keys[i] += int(row[i]) * ws
+    keys = torch.zeros(indices.shape[1], device=indices.device, dtype=torch.int64)
+    for axis in range(sd):
+        if weights[axis]:
+            keys = flag_gems.add(keys, flag_gems.mul(indices[axis], int(weights[axis])))
     return keys
 
 
+def _groups(keys):
+    n = keys.numel()
+    if not n:
+        return keys, torch.zeros(1, dtype=torch.int32, device=keys.device)
+    ordered, perm = flag_gems.sort(keys)
+    boundary = torch.ones(n, dtype=torch.bool, device=keys.device)
+    boundary[1:] = flag_gems.ne(ordered[1:], ordered[:-1])
+    starts = flag_gems.nonzero(boundary).reshape(-1)
+    offsets = torch.empty(starts.numel() + 1, dtype=torch.int32, device=keys.device)
+    offsets[:-1].copy_(starts)
+    offsets[-1] = n
+    return perm, offsets
+
+
 def _coalesce_indices(indices, n_dup, sd, sparse_sizes, device):
-    w = _strides(sparse_sizes)
-    keys = _keys_from_indices(indices, sd, w)
-    order = sorted(range(n_dup), key=keys.__getitem__)
-    starts = []
-    uniq = []
-    prev = None
-    for pos, idx in enumerate(order):
-        k = keys[idx]
-        if pos == 0 or k != prev:
-            starts.append(pos)
-            uniq.append(k)
-            prev = k
-    starts.append(n_dup)
-    total = len(uniq)
-    if sd > 0 and total > 0:
-        rows = []
-        for s in range(sd):
-            ws = int(w[s])
-            sz = int(sparse_sizes[s])
-            rows.append([(k // ws) % sz for k in uniq])
-        cidx = torch.tensor(rows, dtype=torch.int64, device=device)
+    keys = _keys_from_indices(indices, sd, _strides(sparse_sizes))
+    perm, starts = _groups(keys)
+    total = starts.numel() - 1
+    if sd and total:
+        first = flag_gems.index_select(perm, 0, starts[:-1].long())
+        cidx = flag_gems.index_select(indices, 1, first).contiguous()
     else:
         cidx = torch.empty((sd, total), dtype=torch.int64, device=device)
-    perm = torch.tensor(order, dtype=torch.int64, device=device)
-    gstart = torch.tensor(starts, dtype=torch.int32, device=device)
-    return cidx, perm, gstart, None, total
+    return cidx, perm, starts, None, total
 
 
 def _coalesce_values(values, plan):
@@ -688,21 +677,14 @@ def _plan_pooled(plan, dim, size, sd, dense_shape, dnumel, nnz, device):
     sparse_sizes = size[:sd]
     w_pool = _strides(sparse_sizes, skip=dim)
     keys = _keys_from_indices(plan.indices, sd, w_pool)
-    G = (max(keys) + 1) if keys else 0
+    G = int(flag_gems.max(keys).item()) + 1 if nnz else 0
     S = 0
-    patA = False
-    patB = False
-    if G > 0 and len(keys) % G == 0:
-        S = len(keys) // G
-        patA = True
-        patB = True
-        for i, k in enumerate(keys):
-            if patA and k != i // S:
-                patA = False
-            if patB and k != i % G:
-                patB = False
-            if not patA and not patB:
-                break
+    patA = patB = False
+    if G > 0 and nnz % G == 0:
+        S = nnz // G
+        seq = flag_gems.arange(nnz, device=device, dtype=torch.int64)
+        patA = flag_gems.equal(keys, seq // S)
+        patB = flag_gems.equal(keys, seq % G)
     plan.pool_G = G
     plan.pool_S = S
     D = dnumel
@@ -749,22 +731,10 @@ def _plan_pooled(plan, dim, size, sd, dense_shape, dnumel, nnz, device):
             plan.A_OFF = OFF
             plan.A_TWO = TWO
             return
-    order = sorted(range(nnz), key=keys.__getitem__)
-    starts = []
-    ng = 0
-    prev = None
-    for pos, idx in enumerate(order):
-        k = keys[idx]
-        if pos == 0 or k != prev:
-            starts.append(pos)
-            ng += 1
-            prev = k
-    starts.append(nnz)
+    plan.fb_perm, plan.fb_start = _groups(keys)
     plan.kind = "pool_fb"
-    plan.fb_G = ng
+    plan.fb_G = plan.fb_start.numel() - 1
     plan.fb_W = _next_pow2(D)
-    plan.fb_start = torch.tensor(starts, dtype=torch.int32, device=device)
-    plan.fb_perm = torch.tensor(order, dtype=torch.int64, device=device)
 
 
 def _build_plan(self, dim, out_dtype):
@@ -830,13 +800,6 @@ def _get_plan(self, dim, out_dtype, idx, coalesced):
         try:
             if idx.data_ptr() == _CACHE_IDX_PTR and idx._version == _CACHE_IDX_VER:
                 return _CACHE_PLAN
-            cached_idx = _CACHE_PLAN.indices
-            if cached_idx is not None:
-                if (
-                    idx.data_ptr() == _CACHE_IDX_PTR
-                    and idx._version == cached_idx._version
-                ):
-                    return _CACHE_PLAN
         except Exception:
             pass
     plan = _build_plan(self, dim, out_dtype)
@@ -1154,11 +1117,12 @@ def _join_grad(plan, grad_out):
     if gn == 0:
         return torch.zeros((nnz, dnumel), dtype=gdtype, device=device)
     gkeys = _keys_from_indices(gidx, sd, weights)
-    pos = {k: j for j, k in enumerate(gkeys)}
-    src_list = [pos.get(k, -1) for k in ykeys]
-    if gn == nnz and all(src_list[i] == i for i in range(nnz)):
+    if gn == nnz and flag_gems.equal(gkeys, ykeys):
         return gvals
-    src = torch.tensor(src_list, dtype=torch.int32, device=device)
+    pos = flag_gems.searchsorted(gkeys, ykeys)
+    safe = flag_gems.clamp_max(pos, gn - 1)
+    matched = flag_gems.index_select(gkeys, 0, safe) == ykeys
+    src = flag_gems.where_self(matched, safe, torch.full_like(safe, -1)).int()
     dy = torch.empty((nnz, dnumel), dtype=gdtype, device=device)
     BD = 1024
     nblk = (dnumel + BD - 1) // BD

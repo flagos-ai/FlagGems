@@ -44,18 +44,10 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import device, torch_device_fn
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
-
-# XPU's tl.sin is a reduced-precision intrinsic that returns 0 at multiples of
-# pi (instead of the ~1e-7 residue of sinf(float32(pi) * x)) and drifts ~1e-5
-# near poles, which breaks the reflection term -pi^2 / sin^2(pi*x) against
-# ATen.  Use Cody-Waite range reduction plus a degree-13 Taylor polynomial on
-# that backend; every other vendor keeps Triton's original tl.sin so the
-# bit-exact CUDA path is unchanged.
-_XPU_ACCURATE_SIN = device.vendor_name == "kunlunxin"
 
 # 512 elems per block with 4 warps measured best on H20-3e overall: BLOCK=1024
 # is ~2us faster at 4096x4096 but leaves only 4 CTAs for a 64x64 tensor, which
@@ -65,36 +57,7 @@ _NUM_WARPS = 4
 
 
 @triton.jit
-def _sin_f32_accurate(a):
-    """Accurate fp32 sin(a) without the XPU tl.sin intrinsic.
-
-    Three-part Cody-Waite reduction uses FMA so the residual keeps the
-    rounding of sinf(pi_float32 * x) at exact multiples of pi; the degree-13
-    Taylor tail is < 2e-9 on |r| <= pi/2.
-    """
-    inv_pi = tl.full([], 0.31830987334251404, tl.float32)
-    p1 = tl.full([], 3.1415927410125732, tl.float32)
-    p2 = tl.full([], -8.742277657347586e-08, tl.float32)
-    p3 = tl.full([], -3.552713678800501e-15, tl.float32)
-    nf = tl.floor(a * inv_pi + 0.5)
-    r = tl.fma(-nf, p1, a)
-    r = tl.fma(-nf, p2, r)
-    r = tl.fma(-nf, p3, r)
-    r2 = r * r
-    c3 = tl.full([], -0.1666666716337204, tl.float32)
-    c5 = tl.full([], 0.008333333767950535, tl.float32)
-    c7 = tl.full([], -0.00019841270113829523, tl.float32)
-    c9 = tl.full([], 2.7557318844628753e-06, tl.float32)
-    c11 = tl.full([], -2.5052107943679403e-08, tl.float32)
-    c13 = tl.full([], 1.6059044372074283e-10, tl.float32)
-    poly = c3 + r2 * (c5 + r2 * (c7 + r2 * (c9 + r2 * (c11 + r2 * c13))))
-    s = r + (r * r2) * poly
-    ni = nf.to(tl.int32)
-    return tl.where((ni & 1) != 0, -s, s)
-
-
-@triton.jit
-def _trigamma_f32(x, ACCURATE_SIN: tl.constexpr):
+def _trigamma_f32(x):
     """fp32 trigamma, mirroring ATen's CUDA ``calc_trigamma<float>``.
 
     Every constant is materialised with ``tl.full`` so Triton does not fold the
@@ -107,10 +70,7 @@ def _trigamma_f32(x, ACCURATE_SIN: tl.constexpr):
     c42 = tl.full([], 1.0 / 42.0, tl.float32)
 
     reflect = x < 0.5
-    if ACCURATE_SIN:
-        s = _sin_f32_accurate(pi * x)
-    else:
-        s = tl.sin(pi * x)
+    s = tl.sin(pi * x)
     # Reflection: trigamma(x) = -pi^2 / sin^2(pi*x) + trigamma(1 - x)
     result = tl.where(reflect, -(pi * pi) / (s * s), 0.0)
     y = tl.where(reflect, 1.0 - x, x)
@@ -161,7 +121,6 @@ def digamma_backward_kernel(
     n_elements,
     BLOCK_SIZE: tl.constexpr,
     IS64: tl.constexpr,
-    ACCURATE_SIN: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -176,7 +135,7 @@ def digamma_backward_kernel(
         # Compute polygamma in fp32, materialise it in the input dtype, then
         # multiply -- this reproduces ATen's per-op fp32-compute/fp16-store
         # rounding for float16/bfloat16 exactly.
-        poly = _trigamma_f32(x.to(tl.float32), ACCURATE_SIN)
+        poly = _trigamma_f32(x.to(tl.float32))
         poly = poly.to(o_ptr.dtype.element_ty)
         grad_input = g * poly
 
@@ -210,7 +169,6 @@ def digamma_backward(grad_output: torch.Tensor, x: torch.Tensor):
             n_elements,
             BLOCK_SIZE=_BLOCK,
             IS64=x.dtype == torch.float64,
-            ACCURATE_SIN=_XPU_ACCURATE_SIN,
             num_warps=_NUM_WARPS,
         )
     return grad_input

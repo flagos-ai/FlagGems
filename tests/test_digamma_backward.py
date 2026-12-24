@@ -77,16 +77,8 @@ def test_digamma_backward_non_contiguous(dtype):
     assert not x.is_contiguous()
     grad = torch.randn(x.shape, dtype=dtype, device=flag_gems.device)
 
-    if flag_gems.vendor_name == "kunlunxin":
-        # The P800 native digamma hangs on non-contiguous XPU inputs; build the
-        # oracle on the host from the same transposed base while the candidate
-        # still consumes the strided device tensor.
-        ref_inp = utils.to_reference(base.detach().cpu(), True).t()
-        ref_inp.requires_grad_(True)
-        ref_grad = utils.to_reference(grad.detach().cpu(), True)
-    else:
-        ref_inp = utils.to_reference(x, True).requires_grad_(True)
-        ref_grad = utils.to_reference(grad, True)
+    ref_inp = utils.to_reference(x, True).requires_grad_(True)
+    ref_grad = utils.to_reference(grad, True)
     (ref_grad_in,) = torch.autograd.grad(torch.digamma(ref_inp), ref_inp, ref_grad)
 
     res_inp = x.clone().requires_grad_(True)

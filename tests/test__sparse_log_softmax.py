@@ -825,3 +825,17 @@ def test__sparse_log_softmax_backward_support_diff(
     # support: this is the contract the fused kernels must not break.
     assert res_grad._nnz() == ref_grad._nnz()
     assert res_grad.is_coalesced() == ref_grad.is_coalesced()
+
+
+@pytest.mark.sparse_log_softmax
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="KLX grouping cache")
+def test_sparse_log_softmax_modified_indices():
+    x = torch.sparse_coo_tensor(
+        torch.tensor([[0, 0], [0, 1]]), torch.ones(2), (2, 2), is_coalesced=True
+    ).to(flag_gems.device)
+    flag_gems._sparse_log_softmax(x, 1, False)
+    x._indices()[0, 1] = 1
+    got = flag_gems._sparse_log_softmax(x, 1, False)
+    utils.gems_assert_equal(
+        got._values(), utils.to_reference(torch.zeros_like(x._values()))
+    )

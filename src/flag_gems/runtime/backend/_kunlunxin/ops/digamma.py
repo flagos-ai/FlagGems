@@ -38,7 +38,6 @@
 # a wrong cot near the poles).
 import logging
 
-import torch
 import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
@@ -117,16 +116,4 @@ def digamma_func(x):
 
 def digamma(A):
     logger.debug("GEMS_KUNLUNXIN DIGAMMA")
-    # Mirror the generic digamma entry's autograd bridge: differentiable real
-    # inputs go through ``DigammaFunction`` so the Triton trigamma backward is
-    # reached; plain forward calls keep the kunlunxin kernel.
-    if (
-        isinstance(A, torch.Tensor)
-        and A.requires_grad
-        and torch.is_grad_enabled()
-        and not A.is_complex()
-    ):
-        from flag_gems.ops.digamma_backward import DigammaFunction
-
-        return DigammaFunction.apply(A)
     return digamma_func(A)
