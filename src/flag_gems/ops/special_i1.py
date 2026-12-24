@@ -173,6 +173,7 @@ def _special_i1_backward(grad, x):
     n = grad.numel()
     if n:
         with torch_device_fn.device(grad.device):
+            # Grid-stride over 1K tiles to respect the 65535-program limit.
             _special_i1_backward_kernel[(min(triton.cdiv(n, 1024), 65535),)](
                 grad,
                 x,
@@ -244,6 +245,7 @@ def _launch_special_i1(x: torch.Tensor, out: torch.Tensor):
     if n_elements == 0:
         return
 
+    # Use the same tile as the contiguous backward load.
     BLOCK_SIZE = 1024
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     with torch_device_fn.device(x.device):

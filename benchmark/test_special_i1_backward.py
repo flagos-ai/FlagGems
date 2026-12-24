@@ -30,13 +30,14 @@ class SpecialI1BackwardBenchmark(base.Benchmark):
 @pytest.mark.special_i1_backward
 @pytest.mark.skipif(
     not getattr(flag_gems.special_i1, "attaches_autograd", False),
-    reason="This benchmark measures the generic Triton backward",
+    reason="The benchmark in #12931 measures the generic backward, unavailable with this override",
 )
 def test_special_i1_backward():
     bench = SpecialI1BackwardBenchmark(
         op_name="special_i1_backward",
         torch_op=torch.special.i1,
         gems_op=flag_gems.special_i1,
+        # The native CUDA i1 backward lacks FP16 and BF16.
         dtypes=[torch.float32],
         is_backward=True,
     )
