@@ -32,6 +32,7 @@ import triton
 import triton.language as tl
 from torch.autograd.graph import increment_version
 
+from flag_gems.runtime import device as _runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import tl_extra_shim
 from flag_gems.utils.code_cache import code_cache_dir
@@ -143,6 +144,43 @@ def _apply_pow_special(base, exponent, result):
     return tl.where(identity, 1.0, result)
 
 
+_ASCEND_POW_ZERO_BITS = tl.constexpr(_runtime_device.vendor_name == "ascend")
+
+
+@triton.jit
+def _pow_preserve_negative_zero(base, exponent, result):
+    # Keep the sign bit after the final storage-dtype rounding. A floating
+    # negation/select can canonicalize -0 on Ascend even though all ordinary
+    # values are correct. The operands have already been promoted to OUT_DT.
+    # Only repair the C99 negative-zero result for a negative base and finite
+    # odd integer exponent; leave all other values and existing signs alone.
+    if base.dtype == tl.float16 or base.dtype == tl.bfloat16:
+        raw_dtype: tl.constexpr = tl.int16
+        sign_mask: tl.constexpr = -32768
+    elif base.dtype == tl.float32:
+        raw_dtype: tl.constexpr = tl.int32
+        sign_mask: tl.constexpr = -2147483648
+    elif base.dtype == tl.float64:
+        raw_dtype: tl.constexpr = tl.int64
+        sign_mask: tl.constexpr = -9223372036854775808
+    else:
+        return result.to(base.dtype)
+    raw = result.to(base.dtype).to(raw_dtype, bitcast=True)
+    negative = base.to(raw_dtype, bitcast=True) < 0
+    if exponent.dtype == tl.float64:
+        y = exponent
+    else:
+        y = exponent.to(tl.float32)
+    half = y * 0.5
+    odd = (tl.abs(y) < float("inf")) & (y == tl.floor(y)) & (half != tl.floor(half))
+    zero = (raw == 0) | (raw == sign_mask)
+    return (
+        tl.where(zero & negative & odd, sign_mask, raw)
+        .to(raw_dtype)
+        .to(base.dtype, bitcast=True)
+    )
+
+
 @triton.jit
 def _pow_slow(base, exponent):
     result = _pow(base.to(tl.float32), exponent.to(tl.float32))
@@ -233,8 +271,13 @@ def _pow_fn(a, b):
             r = tl.where((af == 1.0) | (bf == 0.0), 1.0, tl.exp2(tl.log2(af) * bf))
             if a.dtype == tl.float64:
                 r = _apply_pow_special(a, b, r)
+            if _ASCEND_POW_ZERO_BITS:
+                # Match the slow arm's storage dtype across the dynamic guard.
+                r = r.to(a.dtype)
         else:
             r = _pow_slow(a, b)
+            if _ASCEND_POW_ZERO_BITS:
+                r = _pow_preserve_negative_zero(a, b, r)
     else:
         # Keep the existing integral conversion and final truncation;
         # only exact mathematical identities are handled separately.
@@ -259,8 +302,12 @@ def _rpow_fn(a, b):
             r = tl.where((bf == 1.0) | (af == 0.0), 1.0, tl.exp2(tl.log2(bf) * af))
             if b.dtype == tl.float64:
                 r = _apply_pow_special(b, a, r)
+            if _ASCEND_POW_ZERO_BITS:
+                r = r.to(b.dtype)
         else:
             r = _pow_slow(b, a)
+            if _ASCEND_POW_ZERO_BITS:
+                r = _pow_preserve_negative_zero(b, a, r)
     else:
         r = _pow_slow(b, a)
     return r
