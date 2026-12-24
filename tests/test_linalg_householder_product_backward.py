@@ -243,3 +243,33 @@ def test_linalg_householder_product_backward_empty():
     utils.gems_assert_close(
         res_tau, utils.to_reference(torch.empty_like(res_tau)), torch.float32
     )
+
+
+@pytest.mark.linalg_householder_product_backward
+def test_linalg_householder_product_backward_triangle():
+    # Three coordinate reflections. For r > j, dL/dh[r,j] is
+    # -2 * (grad[r,j] - grad[j,r]) in the square part and -2 * grad[r,j]
+    # in the last row. The upper triangle of h must be ignored.
+    h = torch.tensor(
+        [[1.0, 2.0, 3.0], [0.0, 4.0, 5.0], [0.0, 0.0, 6.0], [0.0, 0.0, 0.0]],
+        dtype=torch.float32,
+        device=flag_gems.device,
+        requires_grad=True,
+    )
+    tau = torch.full((3,), 2.0, dtype=h.dtype, device=h.device, requires_grad=True)
+    grad = torch.arange(12, dtype=h.dtype, device=h.device).reshape(4, 3)
+    q = flag_gems.linalg_householder_product(h, tau)
+    dh, dtau = torch.autograd.grad(q, (h, tau), grad)
+
+    expected = torch.tensor(
+        [[0.0, 0.0, 0.0], [-4.0, 0.0, 0.0], [-8.0, -4.0, 0.0], [-18.0, -20.0, -22.0]],
+        dtype=h.dtype,
+        device="cpu",
+    )
+    torch.testing.assert_close(dh.cpu(), expected, atol=0, rtol=0)
+    torch.testing.assert_close(
+        dtau.cpu(),
+        torch.tensor([0.0, -4.0, -8.0], dtype=h.dtype, device="cpu"),
+        atol=0,
+        rtol=0,
+    )
