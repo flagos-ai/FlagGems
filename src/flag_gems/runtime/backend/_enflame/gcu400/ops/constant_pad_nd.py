@@ -299,7 +299,7 @@ def _build_plan(in_shape, pad_list):
 
 
 def _constant_pad_nd_impl(inp, pad_list, value=0):
-    logger.debug("GEMS_ENFLAME CONSTANT_PAD_ND")
+    logger.debug("GEMS_ENFLAME_GCU400 CONSTANT_PAD_ND")
     in_shape = tuple(inp.shape)
     pad_key = tuple(int(x) for x in pad_list)
     key = (in_shape, pad_key)
@@ -404,6 +404,7 @@ class _ConstantPadNdFunction(torch.autograd.Function):
 
 
 def constant_pad_nd(inp, pad_list, value=0):
+    logger.debug("GEMS_ENFLAME_GCU400 CONSTANT_PAD_ND")
     if torch.is_grad_enabled() and inp.requires_grad:
         return _ConstantPadNdFunction.apply(inp, pad_list, value)
     return _constant_pad_nd_impl(inp, pad_list, value)

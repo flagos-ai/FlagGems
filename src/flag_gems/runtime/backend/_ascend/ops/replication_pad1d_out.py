@@ -41,11 +41,15 @@ clamped to stay in bounds (a masked Ascend store still issues full-vector
 addresses, so out-of-range addresses fault even when masked off).
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton in this env)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_FAST_W = 512
 _I32_MAX = 1 << 31
@@ -210,6 +214,7 @@ def _pick_rt(rows):
 
 
 def replication_pad1d_out(input, padding, out):
+    logger.debug("GEMS_ASCEND REPLICATION_PAD1D_OUT")
     left, right = _padding_pair(padding)
     if input.dim() not in (2, 3):
         raise ValueError("replication_pad1d expects a 2D or 3D input")

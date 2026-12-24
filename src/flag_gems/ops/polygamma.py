@@ -15,13 +15,15 @@
 
 import logging
 import math
+from dataclasses import replace
 
 import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
@@ -44,13 +46,18 @@ def linear_offset(index, shape: tl.constexpr, strides: tl.constexpr):
 _CODE = {}
 
 
+_HAS_FP64 = tl.constexpr(device.support_fp64)
+
+
 @triton.jit
 def _polygamma_value(g, x, order: tl.constexpr, scale: tl.constexpr):
     # Repeated reciprocal powers accumulate order-dependent FP32 error.
     # Use FP64 for large orders as well as double inputs, then round the
     # derivative to the input dtype before multiplying the upstream gradient.
     dtype: tl.constexpr = (
-        tl.float64 if x.dtype == tl.float64 or order > 16 else tl.float32
+        tl.float64
+        if x.dtype == tl.float64 or (_HAS_FP64 and order > 16)
+        else tl.float32
     )
     q = x.to(dtype)
     s = order
@@ -58,10 +65,22 @@ def _polygamma_value(g, x, order: tl.constexpr, scale: tl.constexpr):
     # Keep order-dependent multiplication in an ordinary loop rather than
     # expanding n+1 operations into the Triton source for each order.
     for i in range(16):
-        inverse = 1.0 / (q + i)
-        power = inverse
-        for j in range(order - 1):
-            power *= inverse
+        if not _HAS_FP64 and order > 16:
+            # Invert after multiplying to avoid magnifying reciprocal error.
+            # Splitting the power keeps the intermediate denominator in range.
+            base = q + i
+            half_power = base
+            for j in range(order // 2 - 1):
+                half_power *= base
+            inv_half = 1.0 / half_power
+            power = inv_half * inv_half
+            if order % 2:
+                power /= base
+        else:
+            inverse = 1.0 / (q + i)
+            power = inverse
+            for j in range(order - 1):
+                power *= inverse
         total += power
     w = q + 16.0
     inverse = 1.0 / w
@@ -185,7 +204,6 @@ def make_polygamma_plan(x, n):
 
 
 _pow = tl_extra_shim.pow
-_lgamma = tl_extra_shim.lgamma
 logger = logging.getLogger(__name__)
 if hasattr(tl_extra_shim, "fast_dividef"):
     _fast_dividef = tl_extra_shim.fast_dividef
@@ -367,18 +385,21 @@ def trigamma_func(x):
 
 
 @pointwise_dynamic(
-    is_tensor=[True, False, False], promotion_methods=[(0, "INT_TO_FLOAT")]
+    is_tensor=[True, False, False],
+    promotion_methods=[(0, "INT_TO_FLOAT")],
+    # The zeta expansion exceeds the Ascend 910B unified buffer at tile 512.
+    config=(
+        replace(get_codegen_config(), max_tile_size=256)
+        if device.vendor_name == "ascend"
+        else None
+    ),
 )
 @triton.jit
-def polygamma_zeta_func(x, s, sign):
-    # polygamma(n, x) = (-1)^(n+1) * n! * zeta(n + 1, x) for n >= 2, with
-    # s = n + 1 and sign = (-1)^(n+1). Cephes Euler-Maclaurin Hurwitz zeta in
-    # float32, the same algorithm PyTorch's CPU/CUDA kernels use. The n! factor
-    # is computed here as exp(lgamma(n + 1)) in float32 (matches torch's
-    # kernels) rather than via a torch call in the wrapper.
+def polygamma_zeta_func(x, s, scale):
+    # Cephes Euler-Maclaurin expansion of the Hurwitz zeta function.
     q = x.to(tl.float32)
     s = s.to(tl.float32)
-    scale = sign.to(tl.float32) * tl.exp(_lgamma(s))
+    scale = scale.to(tl.float32)
     total = _pow(q, -s)
     a = q
     for _ in range(9):
@@ -432,22 +453,35 @@ def polygamma_zeta_func(x, s, sign):
 
 
 def _polygamma_zeta_args(n):
-    # s = n + 1, sign = (-1)^(n+1). The n! factor is folded into the kernel
-    # (see polygamma_zeta_func) so no torch call is needed here.
-    return float(n + 1), 1.0 if n % 2 == 1 else -1.0
+    # Round the exact factorial once instead of amplifying lgamma error
+    # through exp. 35! already exceeds the FP32 range of this kernel.
+    factor = float(math.factorial(n)) if n <= 34 else math.inf
+    return float(n + 1), factor if n % 2 else -factor
 
 
 # ---------------------------------------------------------------------------
 # Entry points
 # ---------------------------------------------------------------------------
 def polygamma(n, A):
+    logger.debug("GEMS POLYGAMMA")
     if torch.is_grad_enabled() and A.requires_grad:
         return _PolygammaFunction.apply(n, A, False)
     return _polygamma_raw(n, A)
 
 
 def polygamma_(A, n):
-    return _polygamma_inplace_raw(A, n)
+    logger.debug("GEMS POLYGAMMA_")
+    if torch.is_grad_enabled() and A.requires_grad:
+        if A.is_leaf or (
+            A._base is not None and A._base.is_leaf and A._base.requires_grad
+        ):
+            raise RuntimeError(
+                "a leaf Variable that requires grad is being used in an in-place operation."
+            )
+        return _PolygammaFunction.apply(n, A, True)
+    result = _polygamma_inplace_raw(A, n)
+    torch.autograd.graph.increment_version(A)
+    return result
 
 
 def _polygamma_inplace_raw(A, n):
@@ -463,8 +497,8 @@ def _polygamma_inplace_raw(A, n):
             return _launch_raw(trigamma_kernel_small, trigamma_kernel, A, A)
         trigamma_func(A, out0=A)
     else:
-        s, sign = _polygamma_zeta_args(n)
-        polygamma_zeta_func(A, s, sign, out0=A)
+        s, scale = _polygamma_zeta_args(n)
+        polygamma_zeta_func(A, s, scale, out0=A)
     return A
 
 
@@ -481,8 +515,8 @@ def polygamma_out(n, A, out):
             return _launch_raw(trigamma_kernel_small, trigamma_kernel, A, out)
         trigamma_func(A, out0=out)
     else:
-        s, sign = _polygamma_zeta_args(n)
-        polygamma_zeta_func(A, s, sign, out0=out)
+        s, scale = _polygamma_zeta_args(n)
+        polygamma_zeta_func(A, s, scale, out0=out)
     return out
 
 
@@ -502,8 +536,8 @@ def _polygamma_raw(n, A):
                 trigamma_kernel_small, trigamma_kernel, A, torch.empty_like(A)
             )
         return trigamma_func(A)
-    s, sign = _polygamma_zeta_args(n)
-    return polygamma_zeta_func(A, s, sign)
+    s, scale = _polygamma_zeta_args(n)
+    return polygamma_zeta_func(A, s, scale)
 
 
 class _PolygammaFunction(torch.autograd.Function):

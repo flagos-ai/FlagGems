@@ -28,7 +28,7 @@ fixed persistent grid, so
 The logger name is pinned by
 ``tests/test_validate_sparse_bsc_tensor_args.py::test_..._dispatch``, which also
 requires a record whose message is exactly the portable wording. The backend
-convention additionally requires the ``GEMS_ENFLAME`` token on every message, so
+convention additionally requires the ``GEMS_ENFLAME_GCU400`` token on every message, so
 both records are emitted (see the wrapper below).
 """
 
@@ -44,7 +44,7 @@ logger = logging.getLogger("flag_gems.ops._validate_sparse_bsc_tensor_args")
 def _validate_sparse_bsc_tensor_args(
     ccol_indices, row_indices, values, size, check_pinning=None
 ):
-    # The Enflame backend convention requires the "GEMS_ENFLAME" token, while
+    # The Enflame backend convention requires the "GEMS_ENFLAME_GCU400" token, while
     # tests/test_validate_sparse_bsc_tensor_args.py::test_..._dispatch verifies
     # the ATen dispatch by matching the portable wording with an equality check.
     # A single message cannot satisfy both, and the shared test must not be

@@ -153,6 +153,7 @@ def _block(input):
 
 
 def to_dense_backward(grad, input, masked_grad=None):
+    logger.debug("GEMS_ENFLAME_GCU400 TO_DENSE_BACKWARD")
     if not torch.is_tensor(grad):
         raise TypeError("to_dense_backward: grad must be a Tensor")
     masked = _norm_masked(masked_grad)

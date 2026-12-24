@@ -19,15 +19,13 @@ Copies the packed values buffer into fresh storage with a Triton kernel and
 returns a jagged-layout nested tensor view over that fresh copy.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
-try:  # ensure the PrivateUse1 (Ascend) backend is registered
-    import torch_npu  # noqa: F401
-except Exception:  # pragma: no cover - only used on non-NPU hosts
-    pass
-
+logger = logging.getLogger(__name__)
 
 _BLOCK = 4096
 
@@ -162,6 +160,7 @@ def nested_view_from_jagged_copy(
     min_seqlen=None,
     max_seqlen=None,
 ):
+    logger.debug("GEMS_ASCEND NESTED_VIEW_FROM_JAGGED_COPY")
     from torch.nested._internal.nested_tensor import NestedTensor
 
     values_copy = torch.empty(tuple(self.shape), dtype=self.dtype, device=self.device)

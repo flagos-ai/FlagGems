@@ -61,7 +61,7 @@ def _conj_from_storage(input: torch.Tensor) -> torch.Tensor:
 
 
 def _conj(input: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_KUNLUNXIN CONJ")
+    logger.debug("GEMS_KUNLUNXIN _CONJ")
     if not input.is_complex():
         raise RuntimeError("_conj only supports complex tensors")
 

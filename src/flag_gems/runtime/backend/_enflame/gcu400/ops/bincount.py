@@ -595,7 +595,7 @@ def _count_unweighted_exact(input_contig, n, minlength, needed_size, device):
 
 def bincount(input, weights=None, minlength=0):
     """Count the frequency of each value in an array of non-negative ints."""
-    logger.debug("GEMS_ENFLAME BINCOUNT")
+    logger.debug("GEMS_ENFLAME_GCU400 BINCOUNT")
 
     assert input.dim() == 1, "input must be a 1-D tensor"
     assert minlength >= 0, "minlength must be non-negative"

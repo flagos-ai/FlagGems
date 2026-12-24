@@ -72,7 +72,7 @@ def _embedding_bag_per_sample_weights_backward(
     ``padding_idx`` play no part here); the implementation does a gather-mul-sum on
     a ``[ROWS, BLOCK_D]`` 2D tile.
     """
-    logger.debug("GEMS_ENFLAME: _embedding_bag_per_sample_weights_backward")
+    logger.debug("GEMS_ENFLAME_GCU400: _embedding_bag_per_sample_weights_backward")
 
     assert indices.dtype in (
         torch.int32,

@@ -15,7 +15,7 @@
 import pytest
 import torch
 
-from flag_gems.ops.div_backward import DivFunction
+import flag_gems
 
 from . import base, consts
 
@@ -63,7 +63,7 @@ def test_div_backward():
     bench = DivBackwardBenchmark(
         op_name="div_backward",
         torch_op=torch.div,
-        gems_op=DivFunction.apply,
+        gems_op=flag_gems.DivFunction.apply,
         dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )
