@@ -463,6 +463,16 @@ body:
   validations:
     required: true
 
+- type: input
+  id: container_image
+  attributes:
+    label: Container image
+    description: |
+      If you benchmarked inside a container, paste the image name and tag
+      (e.g. harbor.baai.ac.cn/flaggems/flaggems-test-iluvatar-bi-v150:20261014).
+      Leave empty if you ran directly on the host.
+    placeholder: registry/image:tag
+
 - type: textarea
   attributes:
     label: Operator(s) affected
