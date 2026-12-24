@@ -737,7 +737,6 @@ def test_index_put_duplicate_accumulate():
 @pytest.mark.parametrize("op_name", _INDEX_PUT_ENTRIES)
 @pytest.mark.parametrize("separated", [False, True])
 def test_kunlun_index_put_ordered_duplicate_strided_slices(op_name, separated):
-    shape = (3, 1031, 5)
     backing = torch.arange(3 * 1031 * 10, dtype=torch.float32).reshape(3, 1031, 10) / 8
     base = backing[..., 1::2]
     dev_backing = backing.to(flag_gems.device)
