@@ -372,3 +372,16 @@ def test_linalg_slogdet_backward_identity_and_vendor_override_guard():
         (("linalg_slogdet", _vendor_forward_only),)
     )
     assert len(rebound[0]) == 2
+
+
+@pytest.mark.linalg_slogdet_backward
+def test_linalg_slogdet_backward_large_batch_grid_boundary():
+    """A batch of 65,536 2x2 identities must chunk past the 65,535 grid limit."""
+    device = flag_gems.device
+    eye = torch.eye(2, dtype=torch.float32, device=device)
+    A = eye.expand(65536, 2, 2).contiguous()
+    grad_logabsdet = torch.ones((65536,), dtype=torch.float32, device=device)
+
+    res_grad = flag_gems.linalg_slogdet_backward(grad_logabsdet, A)
+    assert res_grad.shape == (65536, 2, 2)
+    utils.gems_assert_close(res_grad[-1], utils.to_reference(eye), torch.float32)

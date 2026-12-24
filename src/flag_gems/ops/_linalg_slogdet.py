@@ -305,19 +305,25 @@ def linalg_slogdet_backward(grad_logabsdet, A):
     grad_A = torch.empty(A.shape, dtype=A.dtype, device=A.device)
     if batch_size == 0 or n == 0:
         return grad_A
-    A_work = A if A.is_contiguous() else A.contiguous()
+    A_flat = (A if A.is_contiguous() else A.contiguous()).reshape(batch_size, n, n)
+    grad_A_flat = grad_A.reshape(batch_size, n, n)
     grad = grad_logabsdet.contiguous().reshape(-1)
+    grad_stride = 1 if grad_logabsdet.dim() > 0 else 0
+    block_n = _slogdet_backward_block(n)
     with torch_device_fn.device(A.device):
-        _slogdet_backward_kernel[(batch_size,)](
-            A_work,
-            grad,
-            grad_A,
-            n,
-            n * n,
-            1 if grad_logabsdet.dim() > 0 else 0,
-            _slogdet_backward_block(n),
-            num_warps=_SLOGDET_BACKWARD_WARPS,
-        )
+        for start in range(0, batch_size, _SLOGDET_BACKWARD_MAX_GRID):
+            end = min(start + _SLOGDET_BACKWARD_MAX_GRID, batch_size)
+            grad_slice = grad[start:end] if grad_stride else grad
+            _slogdet_backward_kernel[(end - start,)](
+                A_flat[start:end],
+                grad_slice,
+                grad_A_flat[start:end],
+                n,
+                n * n,
+                grad_stride,
+                block_n,
+                num_warps=_SLOGDET_BACKWARD_WARPS,
+            )
     return grad_A
 
 
@@ -332,6 +338,7 @@ _SLOGDET_BACKWARD_WARPS = 4
 # BLOCK_N >= n is correct.  The floor of 8 keeps small matrices off a padded
 # 16x16 tile without changing the numerics.
 _SLOGDET_BACKWARD_BLOCK_MIN = 8
+_SLOGDET_BACKWARD_MAX_GRID = 65535
 
 
 def _slogdet_backward_block(n):
