@@ -1091,7 +1091,16 @@ _FULL_CONFIG = (
             else ()
         ),
     ),
-    ("_unsafe_index_put", unsafe_index_put),
+    (
+        "_unsafe_index_put",
+        unsafe_index_put,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if unsafe_index_put is _ops.unsafe_index_put
+            else ()
+        ),
+    ),
     (
         "_unsafe_masked_index",
         _unsafe_masked_index,
