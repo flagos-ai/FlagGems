@@ -1048,6 +1048,32 @@ def test_foreach_pow_signed_zero_raw_witness():
     ), f"Signed-zero stage(s): {errors!r}\nRaw witnesses: {observations!r}"
 
 
+@pytest.mark.foreach_add
+@pytest.mark.foreach_add_scalar
+@pytest.mark.foreach_add_scalar_list
+@pytest.mark.parametrize(
+    "dtype", [d for d in _POW_SPECIAL_DTYPES if d in (torch.float16, torch.bfloat16)]
+)
+@pytest.mark.parametrize("size, offset", [(7, 0), (8, 0), (8, 1)])
+def test_foreach_binary_packed_signed_lanes(dtype, size, offset):
+    # A negative 16-bit lane must not overwrite the higher bits of the next
+    # lane when widened to an int64 word. Compare the independent CPU values
+    # and exact storage for narrow, packed, and unaligned view inputs.
+    host = torch.tensor([-8.0, -1.0, 2.0, 3.0, 4.0, -5.0, 6.0, -7.0, 8.0], dtype=dtype)
+    bases = [host.to(flag_gems.device)[offset : offset + size]]
+    reference = [host[offset : offset + size]]
+    zeros = [torch.zeros_like(bases[0])]
+    for overload, other, cpu_other in (
+        ("List", zeros, [torch.zeros_like(reference[0])]),
+        ("Scalar", 0.0, 0.0),
+        ("ScalarList", [0.0], [0.0]),
+    ):
+        actual = _gems(f"_foreach_add.{overload}")(bases, other)[0]
+        expected = torch._foreach_add(reference, cpu_other)[0]
+        utils.gems_assert_equal(actual, expected)
+        utils.gems_assert_equal(_pow_raw_bits(actual), _pow_raw_bits(expected))
+
+
 @pytest.mark.foreach_pow
 @pytest.mark.foreach_pow_scalar
 @pytest.mark.parametrize("dtype", _POW_SPECIAL_DTYPES)
