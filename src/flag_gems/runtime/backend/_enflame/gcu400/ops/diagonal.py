@@ -53,7 +53,19 @@ _SCATTER_BLOCK = 1024
 
 
 @triton.jit
-def _zero_fill_kernel(out_ptr, numel, BLOCK: tl.constexpr, WIDE: tl.constexpr):
+def _zero_fill_kernel(
+    out_ptr,
+    src_ptr,
+    numel,
+    base_pos,
+    diag_len,
+    diag_stride,
+    src_stride,
+    BLOCK: tl.constexpr,
+    WIDE: tl.constexpr,
+    FUSED: tl.constexpr,
+    TMAX: tl.constexpr,
+):
     step = tl.num_programs(0) * BLOCK
     for base in range(tl.program_id(0) * BLOCK, numel, step):
         offsets = base + tl.arange(0, BLOCK)
@@ -63,6 +75,19 @@ def _zero_fill_kernel(out_ptr, numel, BLOCK: tl.constexpr, WIDE: tl.constexpr):
         tl.store(
             out_ptr + offsets, tl.zeros((BLOCK,), dtype=out_ptr.dtype.element_ty), mask
         )
+        if FUSED:
+            tl.debug_barrier()
+            lo_num = base - base_pos
+            t_lo = tl.where(lo_num > 0, (lo_num + diag_stride - 1) // diag_stride, 0)
+            hi_num = base + BLOCK - 1 - base_pos
+            t_hi = tl.where(hi_num >= 0, hi_num // diag_stride, -1)
+            t_hi = tl.minimum(t_hi, diag_len - 1)
+            tt = t_lo + tl.arange(0, TMAX)
+            valid = (tt <= t_hi) & (tt < diag_len) & (tt >= t_lo) & (tt >= 0)
+            pos = base_pos + tt * diag_stride
+            valid = valid & (pos >= base) & (pos < base + BLOCK)
+            vals = tl.load(src_ptr + tt * src_stride, mask=valid, other=0)
+            tl.store(out_ptr + pos, vals, mask=valid)
 
 
 @triton.jit
@@ -82,31 +107,25 @@ def _diag_scatter_tiled_kernel(
 ):
     """2D tiled copy of the diagonal block into ``grad_input``.
 
-    A rank-2 diagonal view has one axis that is contiguous in the incoming
-    gradient and (usually) the other axis contiguous in the destination, so a
-    linear enumeration always pays an uncoalesced access on one side.  Walking
-    a ``BLOCK_R x BLOCK_C`` tile keeps the loads coalesced along the
-    source-contiguous axis and the stores coalesced along the
-    destination-contiguous axis, which measured ~6x faster than the linear
-    scatter at the same element count.
+    A rank-2 diagonal view has one axis that is unit-stride in the destination,
+    so that axis stays innermost for both the load and the store; making the
+    other axis innermost leaves the stores strided on this backend.
     """
     pid = tl.program_id(0)
     num_col_tiles = tl.cdiv(num_cols, BLOCK_C)
-    rows = (pid // num_col_tiles) * BLOCK_R + tl.arange(0, BLOCK_R)
-    cols = (pid % num_col_tiles) * BLOCK_C + tl.arange(0, BLOCK_C)
-    mask = (rows[:, None] < num_rows) & (cols[None, :] < num_cols)
-    src_offsets = rows[:, None] * SRC_ROW + cols[None, :] * SRC_COL
+    row_tile = pid // num_col_tiles
+    col_tile = pid - row_tile * num_col_tiles
+    rows = row_tile * BLOCK_R + tl.arange(0, BLOCK_R)
+    cols = col_tile * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = (cols[:, None] < num_cols) & (rows[None, :] < num_rows)
+    src_offsets = rows[None, :] * SRC_ROW + cols[:, None] * SRC_COL
     if WIDE:
         src_offsets = src_offsets.to(tl.int64)
     values = tl.load(src_ptr + src_offsets, mask=mask)
-    # Store transposed: this backend drops lanes of a masked rank-2 store
-    # whose innermost axis is not unit-stride (the tiled path only handles
-    # layouts whose destination-contiguous axis is the *outer* one), so walk
-    # the destination-contiguous axis as the innermost one instead.
-    dst_offsets_t = base_offset + cols[:, None] * DST_COL + rows[None, :] * DST_ROW
+    dst_offsets = base_offset + cols[:, None] * DST_COL + rows[None, :] * DST_ROW
     if WIDE:
-        dst_offsets_t = dst_offsets_t.to(tl.int64)
-    tl.store(dst_ptr + dst_offsets_t, tl.trans(values), mask=tl.trans(mask))
+        dst_offsets = dst_offsets.to(tl.int64)
+    tl.store(dst_ptr + dst_offsets, values, mask=mask)
 
 
 @triton.jit
@@ -208,6 +227,60 @@ def _tiled_scatter_shape(num_rows, num_cols, element_size):
     return block_r, block_c
 
 
+def _launch_rank2_fused(grad_output, grad_input, input_sizes, offset, dim1, dim2, wide):
+    """Single-pass zero fill + diagonal write for rank-2 inputs.
+
+    Returns ``True`` when the fused kernel was launched.  Only contiguous
+    rank-2 destinations whose per-block diagonal count stays small take this
+    path; rank 1/3+ views keep the two-kernel route.
+    """
+    if wide or len(input_sizes) != 2:
+        return False
+    if grad_output.ndim != 1:
+        return False
+    d1 = dim1 % 2
+    d2 = dim2 % 2
+    if d1 == d2:
+        return False
+    off = -offset if d1 > d2 else offset
+    rows, cols = input_sizes
+    numel = rows * cols
+    if numel == 0:
+        return False
+    if off >= 0:
+        diag_len = min(rows, cols - off)
+        base_pos = off
+    else:
+        diag_len = min(rows + off, cols)
+        base_pos = (-off) * cols
+    if diag_len <= 0:
+        return False
+    step = cols + 1
+    block = min(32768, max(1024, triton.next_power_of_2(numel)))
+    tmax = triton.next_power_of_2(triton.cdiv(block, step) + 1)
+    while tmax > 128 and block > 256:
+        block //= 2
+        tmax = triton.next_power_of_2(triton.cdiv(block, step) + 1)
+    if tmax > 128:
+        return False
+    grid = (min(_NUM_CTAS, triton.cdiv(numel, block)),)
+    _zero_fill_kernel[grid](
+        grad_input,
+        grad_output,
+        numel,
+        base_pos,
+        diag_len,
+        step,
+        grad_output.stride(0),
+        BLOCK=block,
+        WIDE=False,
+        FUSED=True,
+        TMAX=tmax,
+        num_warps=1,
+    )
+    return True
+
+
 def _launch_tiled_scatter(
     grad_output, grad_input, diag_shape, diag_strides, base_offset, wide
 ):
@@ -262,10 +335,28 @@ def diagonal_backward(grad_output, input_sizes, offset, dim1, dim2):
     if numel == 0:
         return grad_input
 
-    block = _zero_fill_block(numel, grad_output.element_size())
     wide = numel >= 2**31
+    if _launch_rank2_fused(
+        grad_output, grad_input, input_sizes, offset, dim1, dim2, wide
+    ):
+        return grad_input
+
+    block = _zero_fill_block(numel, grad_output.element_size())
     zero_grid = (min(_NUM_CTAS, triton.cdiv(numel, block)),)
-    _zero_fill_kernel[zero_grid](grad_input, numel, BLOCK=block, WIDE=wide, num_warps=1)
+    _zero_fill_kernel[zero_grid](
+        grad_input,
+        grad_output,
+        numel,
+        0,
+        0,
+        1,
+        1,
+        BLOCK=block,
+        WIDE=wide,
+        FUSED=False,
+        TMAX=1,
+        num_warps=1,
+    )
 
     diag_shape, diag_strides, base_offset = _diagonal_view_meta(
         input_sizes, offset, dim1, dim2

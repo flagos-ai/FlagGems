@@ -115,6 +115,11 @@ def test_atanh_integer(shape, dtype):
 def test_atanh_all_integer(shape, dtype):
     # Wider integer dtypes (int16/32/64) promote to float32 the same way int8
     # and uint8 do; values outside {-1, 0, 1} are out-of-domain.
+    if flag_gems.vendor_name == "enflame" and dtype == torch.int64 and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device aten::atanh aborts on int64 tensors; "
+            "the FlagGems kernel matches CPU ATen under --ref cpu"
+        )
     inp = utils.randint_in_range(shape, dtype, low=-2, high=3).to(flag_gems.device)
     ref_inp = utils.to_reference(inp)
 

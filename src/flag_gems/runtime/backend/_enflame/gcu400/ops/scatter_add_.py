@@ -21,7 +21,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
 from flag_gems.utils import dim_compress
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer
@@ -31,30 +30,6 @@ from .scatter import is_last_dim_flat, scatter_last_dim
 
 logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Native topsaten delegation (precedent set in mm.py)
-#
-# On GCU400, `tl.atomic_add` is lowered to a per-element extern call (`tops_atomic_add_*`),
-# measured at the machine level at ~0.45G updates/s of serialization, independent of grid/num_warps/BLOCK/dtype
-# (seven-axis probe calibration, 2026-11-16). The native topsaten scatter kernel (transpose +
-# dedicated lastdim/rows kernel) reaches 0.8~3G updates/s for large-row shapes, while Triton has
-# no equivalent primitive (no DSM scatter-add, no fast atomics). Hence atomically dense shapes with
-# enough rows delegate directly to the native aten::scatter_add_ kernel captured at import time
-# (zero dispatch overhead via call_boxed), which also fixes the dim!=last large-shape grid.x>65535 crash.
-# ---------------------------------------------------------------------------
-_NATIVE_SCATTER_ADD_ = None
-_DEVICE_KEYSET = None
-if hasattr(torch.library, "get_kernel"):
-    try:
-        _NATIVE_SCATTER_ADD_ = torch.library.get_kernel(
-            torch.ops.aten.scatter_add_.default, runtime.device.dispatch_key
-        )
-        _DEVICE_KEYSET = torch._C.DispatchKeySet(
-            getattr(torch._C.DispatchKey, runtime.device.dispatch_key)
-        )
-    except Exception:  # noqa: B902
-        _NATIVE_SCATTER_ADD_ = None
-
 # Budget for the one-hot comparison-reduction kernel for last-dim scatter_add: out[m,c] = inp[m,c] +
 # sum_j src[m,j] * (index[m,j] == c). Comparison reduction measures ~570G MAC/s, far above
 # the 0.45G/s atomic wall; the cost per update is proportional to the out row width N, so enable it only when both N and
@@ -63,10 +38,6 @@ if hasattr(torch.library, "get_kernel"):
 # native 778us; beyond N>=2048 the per-update cost overtakes the atomic path).
 _SCATTER_ADD_ONEHOT_MACS = 1 << 28
 _SCATTER_ADD_ONEHOT_MAX_N = 1024
-# For the last-dim flat layout, native parallelism grows with row count (at 256 rows native is slower than
-# the atomic path: (256,256) atomic 346us vs native 387us; from 512 rows native consistently
-# wins: (512,512) 778 vs 1248us), so keep the atomic path below the row-count threshold.
-_SCATTER_ADD_NATIVE_MIN_ROWS = 512
 
 
 @triton.jit
@@ -81,17 +52,20 @@ def scatter_add_kernel_1(
     LOOP: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    block_start = pid * BLOCK_SIZE * LOOP
+    num_progs = tl.num_programs(0)
     arange = tl.arange(0, BLOCK_SIZE)
-    offsets = block_start + arange
-    mask = offsets < n_elements
-    for loop_iter in tl.static_range(LOOP):
-        src_index_offsets = block_start + arange
-        src_tensor = tl.load(src_ptr + src_index_offsets, mask=mask, other=0)
-        index_tensor = tl.load(index_ptr + src_index_offsets, mask=mask, other=0)
-        out_offsets = src_index_offsets // index_dim_n * inp_dim_n + index_tensor
-        tl.atomic_add(out_ptr + out_offsets, src_tensor, mask=mask, sem="relaxed")
-        block_start += BLOCK_SIZE
+    for block_base in range(
+        pid * BLOCK_SIZE * LOOP, n_elements, num_progs * BLOCK_SIZE * LOOP
+    ):
+        block_start = block_base
+        for loop_iter in tl.static_range(LOOP):
+            src_index_offsets = block_start + arange
+            mask = src_index_offsets < n_elements
+            src_tensor = tl.load(src_ptr + src_index_offsets, mask=mask, other=0)
+            index_tensor = tl.load(index_ptr + src_index_offsets, mask=mask, other=0)
+            out_offsets = src_index_offsets // index_dim_n * inp_dim_n + index_tensor
+            tl.atomic_add(out_ptr + out_offsets, src_tensor, mask=mask, sem="relaxed")
+            block_start += BLOCK_SIZE
 
 
 def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
@@ -387,10 +361,13 @@ def scatter_add_0(inp, dim, index, src):
     # with a 2D grid.
     # The generic path uses a flat offset with runtime integer div/mod via row=offset//ncols / col=offset%ncols,
     # and the offset is int64; on GCU both add substantial time on top of the atomic accumulation.
+    # grid.y hard limit is 255 on GCU400; keep the one-row-per-program fast path within it
     if (
         out.ndim == 2
         and index.ndim == 2
         and index.shape[0] == out.shape[0]
+        and index.shape[0] <= 255
+        and triton.cdiv(index.shape[1], 256) <= 65535
         and index.is_contiguous()
         and out.is_contiguous()
         and src_strided.stride(1) == 1
@@ -577,14 +554,6 @@ def scatter_add_onehot(
     return out
 
 
-def _native_ok(x, index):
-    return (
-        _NATIVE_SCATTER_ADD_ is not None
-        and x.device.type == runtime.device.name
-        and index.dtype == torch.long
-    )
-
-
 def scatter_add_1(x, dim, index, src):
     logger.debug("GEMS_ENFLAME_GCU400 SCATTER_ADD_1")
     index_dim_n = index.size(dim)
@@ -598,7 +567,9 @@ def scatter_add_1(x, dim, index, src):
         index = dim_compress(index, dim)
 
     all_elem = max(x.numel(), index.numel())
-    grid = lambda meta: (triton.cdiv(all_elem, meta["BLOCK_SIZE"] * meta["LOOP"]),)
+    grid = lambda meta: (
+        min(triton.cdiv(all_elem, meta["BLOCK_SIZE"] * meta["LOOP"]), 65535),
+    )
 
     dtype_convert = False
     if x.dtype == torch.float16 or x.dtype == torch.bfloat16:
@@ -613,7 +584,8 @@ def scatter_add_1(x, dim, index, src):
         order.insert(dim, x.ndim - 1)
         if dtype_convert:
             return origin.copy_(x.to(src.dtype).permute(order))
-        return x.permute(order)
+        origin.copy_(x.permute(order))
+        return origin
     else:
         # The last-dim branch must also write back origin: after dtype conversion x is a new tensor,
         # returning it directly breaks the in-place contract (generic version uses the same origin.copy_)
@@ -651,21 +623,9 @@ def scatter_add_(x, dim, index, src):
         ):
             scatter_add_onehot(x, index, src_view, x)
             return x
-        # with enough rows the native dedicated kernel consistently wins (atomic wall 0.45G/s vs 0.8~3G/s)
-        if _native_ok(x, index) and rows >= _SCATTER_ADD_NATIVE_MIN_ROWS:
-            _NATIVE_SCATTER_ADD_.call_boxed(_DEVICE_KEYSET, x, dim, index, src)
-            return x
         # Accumulate directly in the original dtype: an FP32 intermediate adds three extra full passes of traffic while
         # the atomic count is unchanged
         scatter_last_dim(x, dim, index, src_view, True)
-        return x
-
-    # Non-last-dim / non-flat layouts: the current Triton path (the generated kernel's i64 div/mod chain
-    # + atomics) is uniformly slower than native in measurements (dim!=last 4.6~32x, including ~3x on small 3D shapes),
-    # and scatter_add_1's grid.x=cdiv(N,256) exceeds the 65535 hard limit on large shapes and directly
-    # raises OutOfResources — always delegate when native is available.
-    if _native_ok(x, index):
-        _NATIVE_SCATTER_ADD_.call_boxed(_DEVICE_KEYSET, x, dim, index, src)
         return x
 
     if equal_count == x.dim() and index.shape == src.shape and dim == x.ndim - 1:

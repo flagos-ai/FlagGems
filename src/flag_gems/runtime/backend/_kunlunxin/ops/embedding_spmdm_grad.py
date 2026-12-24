@@ -11,22 +11,22 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Kunlunxin override for ``embedding_spmdm_grad``.
 
-The generic table-gradient kernel accumulates contributions with
-``tl.atomic_add``. On this XPU backend floating-point ``tl.atomic_add`` is
-unreliable: conflicting updates are silently dropped (nondeterministic
-mismatches whenever two bag positions share an index), with or without a
-lane mask.
+"""Kunlunxin XPU block-atomic-free embedding_spmdm backward.
 
-The override keeps the generic validation and replaces both kernels:
+Table gradient is computed as a dense coefficient GEMM:
+    C[v, b] = sum_{s: indices[b, s] == v} (w[b, s] or 1)
+    grad_table = C[V, B] @ grad_output[B, D]
+C is materialised without atomics by comparing each bag's padded index vector
+with itself (one small 2D reduction per (bag-block, position) program, with
+the first matching position owning the write for each (v, b)), and the
+dense GEMM is launched on the backend-local ``mm_kernel`` directly with
+host-padded operands.
 
-* table gradient: a conflict-free gather, one program per (embedding row,
-  d-block) scanning every (batch, bag) sample, with clamped loads and an
-  arithmetic mask (no atomics, deterministic result);
-* weights gradient: clamped loads with an arithmetic mask instead of masked
-  ``tl.load(..., other=0.0)``, which on this XPU backend can return live
-  memory for tail lanes when the embedding dimension is not a power of two.
+Per-sample weight gradient is obtained from the small dense matrix
+    H[v, b] = <table[v, :], grad_output[b, :]> = table @ grad_output.T
+followed by a flat scalar gather at (indices[b, s], b).  Both GEMMs reuse the
+XPU matrix engine path already present in this backend (``from .mm import ...``).
 """
 
 import logging
@@ -40,158 +40,238 @@ from flag_gems.ops.embedding_spmdm_grad import (
     _validate_grad_output,
 )
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
+
+from .mm import _launch_kernel, mm_kernel
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["embedding_spmdm_grad"]
+_COEFF_BB = 64
+_OUT_BLOCK = 256
+_COPY_BLOCK = 4096
 
 
-@libentry()
-@triton.jit(
-    do_not_specialize=[
-        "num_samples",
-        "embedding_dim",
-        "bag_size",
-        "stride_grad_batch",
-        "stride_grad_dim",
-        "stride_indices_batch",
-        "stride_indices_bag",
-        "stride_weights_batch",
-        "stride_weights_bag",
-        "stride_grad_table_row",
-        "stride_grad_table_dim",
-    ]
-)
-def _embedding_spmdm_grad_table_kernel(
-    grad_output,
-    indices,
-    per_sample_weights,
-    grad_embedding_table,
-    num_samples,
-    embedding_dim,
-    bag_size,
-    stride_grad_batch,
-    stride_grad_dim,
-    stride_indices_batch,
-    stride_indices_bag,
-    stride_weights_batch,
-    stride_weights_bag,
-    stride_grad_table_row,
-    stride_grad_table_dim,
-    HAS_WEIGHTS: tl.constexpr,
-    BLOCK_D: tl.constexpr,
+@triton.jit
+def _pad_copy_kernel(
+    src,
+    dst,
+    B,
+    S,
+    sb,
+    ss,
+    IS_W: tl.constexpr,
+    SPAD: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
-    """Row-parallel, atomic-free embedding-table gradient.
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    p = off % SPAD
+    b = off // SPAD
+    bc = tl.minimum(b, B - 1)
+    pc = tl.minimum(p, S - 1)
+    v = tl.load(src + bc * sb + pc * ss)
+    valid = (b < B) & (p < S)
+    if IS_W:
+        v = tl.where(valid, v.to(tl.float32), 0.0).to(dst.dtype.element_ty)
+    else:
+        v = tl.where(valid, v.to(tl.int32), -1)
+    tl.store(dst + off, v)
 
-    Each program owns one embedding row and a BLOCK_D slice of the embedding
-    dimension, scans all ``batch * bag_size`` samples, and accumulates the
-    grad_output rows whose index selects this row.
-    """
-    row = tl.program_id(0)
-    block_d = tl.program_id(1)
-    offsets_d = block_d * BLOCK_D + tl.arange(0, BLOCK_D)
-    mask_d = offsets_d < embedding_dim
-    safe_d = tl.minimum(offsets_d, embedding_dim - 1)
 
-    acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
-    for sample in range(0, num_samples):
-        bag = sample // bag_size
-        position = sample - bag * bag_size
-        index = tl.load(
-            indices + bag * stride_indices_batch + position * stride_indices_bag
-        ).to(tl.int64)
-        hit = index == row
-        gv = tl.load(
-            grad_output + bag * stride_grad_batch + safe_d * stride_grad_dim
-        ).to(tl.float32)
-        gv = tl.where(mask_d, gv, 0.0)
-        if HAS_WEIGHTS:
-            scale = tl.load(
-                per_sample_weights
-                + bag * stride_weights_batch
-                + position * stride_weights_bag
-            ).to(tl.float32)
-            gv = gv * scale
-        acc += tl.where(hit, gv, 0.0)
+@triton.jit
+def _coeff_kernel(
+    idx_in,
+    w_in,
+    C,
+    V,
+    K,
+    M_pad,
+    S,
+    sb_i,
+    sb_w,
+    HAS_W: tl.constexpr,
+    BB: tl.constexpr,
+    SPAD: tl.constexpr,
+    NQ: tl.constexpr,
+):
+    pid_b = tl.program_id(0)
+    p = tl.program_id(1)
+    b = pid_b * BB + tl.arange(0, BB)
+    q = tl.arange(0, SPAD)
+    ptr_base_b = b
 
+    if NQ == 1:
+        ptr_off = ptr_base_b[:, None] * sb_i + q[None, :]
+        idx_tile = tl.load(idx_in + ptr_off).to(tl.int32)
+        ivp = tl.load(idx_in + ptr_base_b * sb_i + p).to(tl.int32)
+        valid_idx = (idx_tile >= 0) & (idx_tile < V)
+        eq = (idx_tile == ivp[:, None]) & valid_idx
+        earlier = tl.sum(tl.where(eq & (q[None, :] < p), 1.0, 0.0), axis=1)
+        if HAS_W:
+            w_tile = tl.load(w_in + ptr_base_b[:, None] * sb_w + q[None, :]).to(
+                tl.float32
+            )
+            prod = tl.where(eq, w_tile, 0.0)
+        else:
+            prod = tl.where(eq, 1.0, 0.0)
+        acc = tl.sum(prod, axis=1)
+    else:
+        # XPU3 cannot carry a ``tl.sum(2-D tile, axis=1)`` result across a
+        # loop ('arith.addf' encoding mismatch), so long bags walk the bag
+        # positions with 1-D vector updates instead of chunked reductions.
+        ivp = tl.load(idx_in + ptr_base_b * sb_i + p).to(tl.int32)
+        acc = tl.zeros((BB,), dtype=tl.float32)
+        earlier = tl.zeros((BB,), dtype=tl.float32)
+        for qpos in tl.range(0, S):
+            qpos = qpos.to(tl.int32)
+            iq = tl.load(idx_in + ptr_base_b * sb_i + qpos).to(tl.int32)
+            valid_q = (iq >= 0) & (iq < V)
+            eq = (iq == ivp) & valid_q
+            if HAS_W:
+                wq = tl.load(w_in + ptr_base_b * sb_w + qpos).to(tl.float32)
+                acc = tl.where(eq, acc + wq, acc)
+            else:
+                acc = tl.where(eq, acc + 1.0, acc)
+            earlier = tl.where(eq & (qpos < p), earlier + 1.0, earlier)
+
+    valid = (ivp >= 0) & (ivp < V)
+    trow = tl.where(valid, ivp, M_pad + p)
+    val = tl.where(valid, acc, 0.0)
+    # Duplicate indices in a bag compute the same C[v, b] in every matching
+    # position program; only the first matching position stores it, so the
+    # write is race-free.  Invalid indices go to the per-position sink rows.
     tl.store(
-        grad_embedding_table
-        + row * stride_grad_table_row
-        + offsets_d * stride_grad_table_dim,
-        acc.to(grad_embedding_table.dtype.element_ty),
-        mask=mask_d,
+        C + trow * K + ptr_base_b,
+        val.to(C.dtype.element_ty),
+        mask=earlier == 0.0,
     )
 
 
-@libentry()
-@triton.jit(
-    do_not_specialize=[
-        "num_samples",
-        "num_embeddings",
-        "embedding_dim",
-        "bag_size",
-        "stride_grad_batch",
-        "stride_grad_dim",
-        "stride_table_row",
-        "stride_table_dim",
-        "stride_indices_batch",
-        "stride_indices_bag",
-        "stride_grad_weights_batch",
-        "stride_grad_weights_bag",
-    ]
-)
-def _embedding_spmdm_grad_weights_kernel(
-    grad_output,
-    embedding_table,
-    indices,
-    grad_per_sample_weights,
-    num_embeddings,
-    embedding_dim,
-    bag_size,
-    num_samples,
-    stride_grad_batch,
-    stride_grad_dim,
-    stride_table_row,
-    stride_table_dim,
-    stride_indices_batch,
-    stride_indices_bag,
-    stride_grad_weights_batch,
-    stride_grad_weights_bag,
-    NUM_D_BLOCKS: tl.constexpr,
-    BLOCK_D: tl.constexpr,
+@triton.jit
+def _pad2d_kernel(
+    src,
+    dst,
+    rows,
+    cols,
+    Mp,
+    Np,
+    sb,
+    ss,
+    BLOCK: tl.constexpr,
 ):
-    """Per-sample-weight gradient: dot(grad_output[bag], table[index])."""
-    sample = tl.program_id(0)
-    bag = sample // bag_size
-    position = sample - bag * bag_size
-    index = tl.load(
-        indices + bag * stride_indices_batch + position * stride_indices_bag
-    ).to(tl.int64)
-    valid = (sample < num_samples) & (index >= 0) & (index < num_embeddings)
-    safe_index = tl.where(valid, index, 0)
-    accumulator = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    total = Mp * Np
+    o = tl.minimum(off, total - 1)
+    r = o // Np
+    c = o - r * Np
+    rc = tl.minimum(r, rows - 1)
+    cc = tl.minimum(c, cols - 1)
+    v = tl.load(src + rc * sb + cc * ss)
+    valid = (r < rows) & (c < cols)
+    v = tl.where(valid, v.to(tl.float32), 0.0).to(dst.dtype.element_ty)
+    tl.store(dst + off, v)
 
-    for block in range(NUM_D_BLOCKS):
-        offsets_d = block * BLOCK_D + tl.arange(0, BLOCK_D)
-        mask_d = offsets_d < embedding_dim
-        safe_d = tl.minimum(offsets_d, embedding_dim - 1)
-        grad = tl.load(
-            grad_output + bag * stride_grad_batch + safe_d * stride_grad_dim
-        ).to(tl.float32)
-        table = tl.load(
-            embedding_table + safe_index * stride_table_row + safe_d * stride_table_dim
-        ).to(tl.float32)
-        accumulator += tl.where(mask_d & valid, grad * table, 0.0)
 
-    result = tl.sum(accumulator, axis=0)
-    tl.store(
-        grad_per_sample_weights
-        + bag * stride_grad_weights_batch
-        + position * stride_grad_weights_bag,
-        result.to(grad_per_sample_weights.dtype.element_ty),
-        mask=sample < num_samples,
+@triton.jit
+def _copy_cast_out_kernel(
+    src,
+    dst,
+    V,
+    src_stride,
+    D: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    total = V * D
+    o = tl.minimum(off, total - 1)
+    r = o // D
+    c = o - r * D
+    v = tl.load(src + r * src_stride + c)
+    tl.store(dst + off, v.to(dst.dtype.element_ty))
+
+
+@triton.jit
+def _gather_weights_kernel(
+    idx_in,
+    H,
+    out,
+    V,
+    M,
+    S_C: tl.constexpr,
+    H_stride,
+    sb,
+    ss,
+    BLOCK: tl.constexpr,
+):
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    o = tl.minimum(off, M - 1)
+    b = o // S_C
+    p = o - b * S_C
+    iv = tl.load(idx_in + b * sb + p * ss).to(tl.int32)
+    valid = (iv >= 0) & (iv < V)
+    ivc = tl.minimum(tl.maximum(iv, 0), V - 1)
+    val = tl.load(H + ivc * H_stride + b)
+    val = tl.where(valid, val.to(tl.float32), 0.0).to(out.dtype.element_ty)
+    tl.store(out + off, val)
+
+
+def _pad2d(src, Mp, Np, rows, cols, sb, ss, device, dtype):
+    total = Mp * Np
+    buf = torch.empty(
+        ((total + _OUT_BLOCK - 1) // _OUT_BLOCK) * _OUT_BLOCK,
+        device=device,
+        dtype=dtype,
     )
+    with torch_device_fn.device(device):
+        _pad2d_kernel[(buf.numel() // _OUT_BLOCK,)](
+            src,
+            buf,
+            rows,
+            cols,
+            Mp,
+            Np,
+            sb,
+            ss,
+            BLOCK=_OUT_BLOCK,
+        )
+    return buf[:total].view(Mp, Np)
+
+
+def _pad_rows(src, B, S, B_pad, PADW, sb, ss, device, dtype, is_w):
+    total = B_pad * PADW
+    buf = torch.empty(total, device=device, dtype=dtype)
+    with torch_device_fn.device(device):
+        _pad_copy_kernel[(total // 512,)](
+            src,
+            buf,
+            B,
+            S,
+            sb,
+            ss,
+            IS_W=is_w,
+            SPAD=PADW,
+            BLOCK=512,
+        )
+    return buf.view(B_pad, PADW)
+
+
+def _next_pow2(n):
+    return 1 << (n - 1).bit_length()
+
+
+def _largest_divisor_pow2(n, hi, lo=16):
+    p = 1 << (n.bit_length() - 1)
+    while p > hi:
+        p >>= 1
+    while p > lo and n % p != 0:
+        p >>= 1
+    return max(p, 1)
+
+
+def _launch_mm(a, b, c, M, N, K, bm, bn, bk, device):
+    # mm_kernel takes the (bm, bn, bk) tiles explicitly and reads/writes the
+    # host-padded buffers unmasked; every padded extent is a multiple of
+    # those tiles and all operands are row-major contiguous buffers.
+    with torch_device_fn.device(device):
+        _launch_kernel(mm_kernel, a, b, c, M, N, K, tl.float32, device, (bm, bn, bk))
 
 
 def embedding_spmdm_grad(
@@ -200,6 +280,26 @@ def embedding_spmdm_grad(
     indices: torch.Tensor,
     per_sample_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Return gradients for the embedding table and optional sample weights.
+
+    Kunlunxin (XPU) override of the generic ``embedding_spmdm_grad`` with the
+    same argument/return contract.  The table gradient is computed without
+    atomics as a dense coefficient GEMM followed by a table GEMM; the
+    per-sample-weight gradient is gathered from ``table @ grad_output.T``.
+
+    Args:
+        grad_output: upstream gradient of shape ``[B, D]`` and same dtype
+            as ``embedding_table``.
+        embedding_table: the same table passed to ``embedding_spmdm``.
+        indices: the same ``[B, S]`` index matrix passed to the forward.
+        per_sample_weights: the same weight tensor passed to the forward,
+            or ``None`` if the forward was unweighted.
+
+    Returns:
+        Tuple ``(grad_embedding_table, grad_per_sample_weights)`` where
+        ``grad_per_sample_weights`` is ``None`` when ``per_sample_weights``
+        itself was ``None``.
+    """
     logger.debug("GEMS_KUNLUNXIN EMBEDDING_SPMDM_GRAD")
     num_embeddings, embedding_dim, batch_size, bag_size = (
         _validate_embedding_spmdm_grad_inputs(
@@ -208,63 +308,222 @@ def embedding_spmdm_grad(
     )
     _validate_grad_output(grad_output, embedding_table, batch_size, embedding_dim)
 
-    num_samples = batch_size * bag_size
-    grad_embedding_table = torch.empty_like(embedding_table)
-    # BLOCK_D > 64 inside the sample loop trips TritonXPUUnrollControl.
-    table_block_d = min(64, triton.next_power_of_2(embedding_dim))
-    table_grid = (
-        num_embeddings,
-        triton.cdiv(embedding_dim, table_block_d),
-    )
-    weights_arg = (
-        per_sample_weights if per_sample_weights is not None else embedding_table
-    )
-    weights_strides = (
-        per_sample_weights.stride() if per_sample_weights is not None else (0, 0)
-    )
+    V = num_embeddings
+    D = embedding_dim
+    B = batch_size
+    S = bag_size
+    device = embedding_table.device
+    in_dtype = grad_output.dtype
+    has_w = per_sample_weights is not None
 
-    with torch_device_fn.device(embedding_table.device):
-        _embedding_spmdm_grad_table_kernel[table_grid](
-            grad_output,
+    # ---------------- coefficient matrix C[V, B] ----------------
+    SPAD = 32 if S <= 32 else 64
+    NQ = 1 if S <= SPAD else (S + SPAD - 1) // SPAD
+    PADW = SPAD if NQ == 1 else NQ * SPAD
+    B_pad = ((B + _COEFF_BB - 1) // _COEFF_BB) * _COEFF_BB
+
+    # table mm blocks (the padded extents are exact multiples of these tiles)
+    bm_t = 256
+    bn_t = max(16, min(128, _next_pow2(D)))
+    bk_t = _largest_divisor_pow2(B_pad, 256, 64)
+    M_pad_t = ((V + bm_t - 1) // bm_t) * bm_t
+    N_pad_t = ((D + bn_t - 1) // bn_t) * bn_t
+    K_pad_t = B_pad  # divisible by bk_t by construction
+
+    use_fp32_c = (
+        in_dtype == torch.float32
+        or (in_dtype == torch.bfloat16 and S > 255)
+        or (in_dtype == torch.float16 and S > 2047)
+    )
+    c_dtype = torch.float32 if use_fp32_c else in_dtype
+
+    C = torch.zeros((M_pad_t + S, K_pad_t), dtype=c_dtype, device=device)
+
+    # indices argument for coeff kernel (padded only when needed)
+    idx_direct = indices.is_contiguous() and PADW == S and K_pad_t == B
+    if idx_direct:
+        idx_arg = indices
+        sb_i = S
+    else:
+        idx_arg = _pad_rows(
             indices,
-            weights_arg,
-            grad_embedding_table,
-            num_samples,
-            embedding_dim,
-            bag_size,
-            *grad_output.stride(),
-            *indices.stride(),
-            *weights_strides,
-            *grad_embedding_table.stride(),
-            HAS_WEIGHTS=per_sample_weights is not None,
-            BLOCK_D=table_block_d,
+            B,
+            S,
+            K_pad_t,
+            PADW,
+            indices.stride(0),
+            indices.stride(1),
+            device,
+            torch.int32,
+            False,
+        )
+        sb_i = PADW
+
+    if has_w:
+        w_direct = per_sample_weights.is_contiguous() and PADW == S and K_pad_t == B
+        if w_direct:
+            w_arg = per_sample_weights
+            sb_w = S
+        else:
+            w_arg = _pad_rows(
+                per_sample_weights,
+                B,
+                S,
+                K_pad_t,
+                PADW,
+                per_sample_weights.stride(0),
+                per_sample_weights.stride(1),
+                device,
+                in_dtype,
+                True,
+            )
+            sb_w = PADW
+    else:
+        w_arg = idx_arg
+        sb_w = sb_i
+
+    with torch_device_fn.device(device):
+        _coeff_kernel[(K_pad_t // _COEFF_BB, S)](
+            idx_arg,
+            w_arg,
+            C,
+            V,
+            K_pad_t,
+            M_pad_t,
+            S,
+            sb_i,
+            sb_w,
+            HAS_W=has_w,
+            BB=_COEFF_BB,
+            SPAD=SPAD,
+            NQ=NQ,
         )
 
-    if per_sample_weights is None:
-        return grad_embedding_table, None
-
-    grad_per_sample_weights = torch.empty(
-        per_sample_weights.shape,
-        dtype=per_sample_weights.dtype,
-        device=per_sample_weights.device,
+    # ---------------- table GEMM C[V, B] @ grad_output[B, D] ----------------
+    g_direct = (
+        grad_output.is_contiguous()
+        and K_pad_t == B
+        and N_pad_t == D
+        and grad_output.stride(0) == N_pad_t
+        and grad_output.stride(1) == 1
     )
-    weights_block_d = min(256, triton.next_power_of_2(embedding_dim))
-    num_d_blocks = triton.cdiv(embedding_dim, weights_block_d)
-    with torch_device_fn.device(embedding_table.device):
-        _embedding_spmdm_grad_weights_kernel[(num_samples,)](
+    if g_direct:
+        G_arg = grad_output
+    else:
+        G_arg = _pad2d(
             grad_output,
+            K_pad_t,
+            N_pad_t,
+            B,
+            D,
+            grad_output.stride(0),
+            grad_output.stride(1),
+            device,
+            in_dtype,
+        )
+
+    need_cast = c_dtype != in_dtype
+    exact_t = M_pad_t == V and N_pad_t == D and not need_cast
+    if exact_t:
+        grad_table = torch.empty((V, D), dtype=in_dtype, device=device)
+        out_c = grad_table
+    else:
+        out_c = torch.empty((M_pad_t, N_pad_t), dtype=c_dtype, device=device)
+
+    _launch_mm(C, G_arg, out_c, M_pad_t, N_pad_t, K_pad_t, bm_t, bn_t, bk_t, device)
+
+    if not exact_t:
+        total = V * D
+        flat = torch.empty(
+            ((total + _COPY_BLOCK - 1) // _COPY_BLOCK) * _COPY_BLOCK,
+            dtype=in_dtype,
+            device=device,
+        )
+        with torch_device_fn.device(device):
+            _copy_cast_out_kernel[(flat.numel() // _COPY_BLOCK,)](
+                out_c, flat, V, N_pad_t, D=D, BLOCK=_COPY_BLOCK
+            )
+        grad_table = flat[:total].view(V, D)
+
+    if not has_w:
+        return grad_table, None
+
+    # ---------------- weight gradient ----------------
+    # H[V, B] = table[V, D] @ grad_output.T[D, B]
+    bm_h = 256
+    bn_h = max(16, min(128, _next_pow2(B)))
+    bk_h = max(16, min(128, _next_pow2(D)))
+    M_pad_h = ((V + bm_h - 1) // bm_h) * bm_h
+    N_pad_h = ((B + bn_h - 1) // bn_h) * bn_h
+    K_pad_h = ((D + bk_h - 1) // bk_h) * bk_h
+
+    a_direct = (
+        embedding_table.is_contiguous()
+        and M_pad_h == V
+        and K_pad_h == D
+        and embedding_table.stride(0) == D
+        and embedding_table.stride(1) == 1
+    )
+    if a_direct:
+        A_h = embedding_table
+    else:
+        A_h = _pad2d(
             embedding_table,
-            indices,
-            grad_per_sample_weights,
-            num_embeddings,
-            embedding_dim,
-            bag_size,
-            num_samples,
-            *grad_output.stride(),
-            *embedding_table.stride(),
-            *indices.stride(),
-            *grad_per_sample_weights.stride(),
-            NUM_D_BLOCKS=num_d_blocks,
-            BLOCK_D=weights_block_d,
+            M_pad_h,
+            K_pad_h,
+            V,
+            D,
+            embedding_table.stride(0),
+            embedding_table.stride(1),
+            device,
+            in_dtype,
         )
-    return grad_embedding_table, grad_per_sample_weights
+    # grad_output.t() is column-major for a row-major grad_output.  Only reuse
+    # it when it is already a dense row-major view; otherwise materialise a
+    # contiguous (K_pad_h, N_pad_h) buffer exactly like the padded table
+    # operand above so both GEMM operands are row-major contiguous.
+    gt = grad_output.t()
+    b_direct = (
+        K_pad_h == D and N_pad_h == B and gt.stride(0) == N_pad_h and gt.stride(1) == 1
+    )
+    if b_direct:
+        B_h = gt
+    else:
+        B_h = _pad2d(
+            gt,
+            K_pad_h,
+            N_pad_h,
+            D,
+            B,
+            gt.stride(0),
+            gt.stride(1),
+            device,
+            in_dtype,
+        )
+    H = torch.empty((M_pad_h, N_pad_h), dtype=in_dtype, device=device)
+    _launch_mm(A_h, B_h, H, M_pad_h, N_pad_h, K_pad_h, bm_h, bn_h, bk_h, device)
+
+    M = B * S
+    w_buf = torch.empty(
+        ((M + _OUT_BLOCK - 1) // _OUT_BLOCK) * _OUT_BLOCK,
+        dtype=in_dtype,
+        device=device,
+    )
+    with torch_device_fn.device(device):
+        _gather_weights_kernel[(w_buf.numel() // _OUT_BLOCK,)](
+            indices,
+            H,
+            w_buf,
+            V,
+            M,
+            S_C=S,
+            H_stride=N_pad_h,
+            sb=indices.stride(0),
+            ss=indices.stride(1),
+            BLOCK=_OUT_BLOCK,
+        )
+    grad_weights = w_buf[:M].view(B, S)
+    return grad_table, grad_weights
+
+
+__all__ = ["embedding_spmdm_grad"]

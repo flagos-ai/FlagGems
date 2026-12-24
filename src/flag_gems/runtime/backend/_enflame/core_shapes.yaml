@@ -1034,3 +1034,51 @@ to_copy_backward:
     - [1024, 1024]
     - [64, 64, 256]
   shape_desc: "M, N, K"
+
+# The shared 1024**3 shapes push the native torch.normal baseline past the benchmark timeout; keep the 2-D/3-D ladder only.
+normal_: &normal_shapes
+  shapes:
+    - [64, 64]
+    - [4096, 4096]
+    - [64, 512, 512]
+  shape_desc: "M, N"
+
+normal_float_float_:
+  <<: *normal_shapes
+
+normal_float_tensor:
+  <<: *normal_shapes
+
+normal_tensor_float:
+  <<: *normal_shapes
+
+normal_tensor_tensor:
+  <<: *normal_shapes
+
+# The shared 1024**3 shapes push the native torch cauchy baseline past the benchmark timeout; keep the 2-D/3-D ladder only.
+cauchy_: &cauchy_shapes
+  shapes:
+    - [64, 64]
+    - [4096, 4096]
+    - [64, 512, 512]
+  shape_desc: "M, N"
+
+cauchy:
+  <<: *cauchy_shapes
+
+# benchmark/test_pixel_shuffle_backward.py requires a 4-D (N, C, H, W) input; the generic 2-D fallback aborts before the op runs. Pin the shared 4-D ladder.
+pixel_shuffle_backward:
+  shapes:
+    - [2, 8, 4, 4]
+    - [4, 32, 16, 16]
+    - [8, 64, 64, 64]
+    - [8, 128, 64, 64]
+  shape_desc: "N, C, H, W"
+
+upsample_bilinear2d_aa:
+  shapes:
+    - [1, 3, 64, 64]
+    - [1, 3, 128, 128]
+    - [2, 3, 128, 128]
+    - [8, 16, 64, 64]
+  shape_desc: "N, C, H, W"

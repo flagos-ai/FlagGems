@@ -499,8 +499,10 @@ def test_dense_self_and_other_gradients(dtype, needs, scalar):
 def test_inplace_broadcast_cannot_expand_destination(self_shape, other_shape):
     x = torch.empty(self_shape, device=flag_gems.device)
     b = torch.empty(other_shape, device=x.device)
+    # Native Ascend ne_ returns early for empty tensors before checking shape.
+    ref_x, ref_b = (x.cpu(), b.cpu()) if x.numel() == 0 else (x, b)
     with pytest.raises(RuntimeError):
-        x.clone().ne_(b)
+        ref_x.clone().ne_(ref_b)
     with pytest.raises(RuntimeError):
         generic.ne_(x, b)
 
