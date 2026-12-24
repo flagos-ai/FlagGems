@@ -80,10 +80,6 @@ def feature_dropout_kernel(
     # covers the whole tensor, keeping many warps resident per CU.
     off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     if MODE == 0:
-        if EXACT:
-            x = tl.load(X + off)
-        else:
-            x = tl.load(X + off, mask=off < numel, other=0.0)
         if ROW_SHIFT == 0:
             idx = off
         elif ROW_SHIFT > 0:
@@ -94,11 +90,31 @@ def feature_dropout_kernel(
         h = h ^ (h >> 16)
         h = h * 0x735A2D97
         keep = (h >> 8).to(tl.int32) >= thr
-        y = tl.where(keep, x * scale, 0.0)
-        if EXACT:
-            tl.store(Y + off, y)
+        if ROW_SHIFT == 0:
+            # spatial == 1: keep varies per element, so masking the load saves
+            # no bytes (every cache line still holds kept elements). Load in
+            # full and select, keeping the access maximally vectorised.
+            if EXACT:
+                x = tl.load(X + off)
+            else:
+                x = tl.load(X + off, mask=off < numel, other=0.0)
+            y = tl.where(keep, x * scale, 0.0)
+            if EXACT:
+                tl.store(Y + off, y)
+            else:
+                tl.store(Y + off, y, mask=off < numel)
         else:
-            tl.store(Y + off, y, mask=off < numel)
+            # spatial > 1: keep is uniform across each contiguous row span, so
+            # fold it into the load mask -- a dropped row's elements are never
+            # fetched from HBM (at p=0.5 this moves ~1.5x instead of 2x bytes).
+            # other=0.0 makes dropped lanes store exact zeros after scaling.
+            if EXACT:
+                x = tl.load(X + off, mask=keep, other=0.0)
+                tl.store(Y + off, x * scale)
+            else:
+                m = off < numel
+                x = tl.load(X + off, mask=keep & m, other=0.0)
+                tl.store(Y + off, x * scale, mask=m)
     elif MODE == 1:
         if EXACT:
             tl.store(Y + off, tl.load(X + off))
