@@ -175,6 +175,10 @@ def test_conv_transpose1d_groups(
 
 
 @pytest.mark.conv_transpose1d
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="unbatched 2-D path is implemented by the Kunlunxin override",
+)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_conv_transpose1d_unbatched(dtype):
     in_channels, input_width = 4, 16
