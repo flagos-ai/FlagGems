@@ -26545,6 +26545,22 @@ ops:
   - LinearAlg
   stages:
   - stable: '2.0'
+- id: var_mean_backward
+  description: |
+    The backward computation of `var_mean()`, combining the variance term `2 * grad_var * (x - mean) / (N - correction)`
+    with the mean term `grad_mean / N`. ATen has no `var_mean_backward` schema, so this is reached through
+    `VarMeanFunction.backward` in `flag_gems.ops.var_mean` rather than a standalone dispatch entry; the Autograd
+    fallthrough registered for `var_mean.correction` lets that wrapper own the differentiable path. fp16/bf16 and
+    fp32 inputs accumulate in fp32, fp64 inputs keep fp64.
+  for:
+  - var_mean.correction
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6.0'
 - id: vdot
   description: Computes the dot product of two 1D vectors along a dimension.
   for:
