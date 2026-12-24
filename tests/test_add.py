@@ -70,6 +70,10 @@ def test_add_alpha_one(shape, dtype, caplog):
     reason="Issues #3897: TX81 does not support complex32 dtype",
 )
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "mthreads",
+    reason="MUSA torch_musa lacks ComplexHalf kernels and mixed complex reference support",
+)
 @pytest.mark.parametrize("complex_dtype", utils.COMPLEX_DTYPES)
 @pytest.mark.parametrize(
     "other_type", ["complex", "float_tensor", "int_tensor", "int_scalar"]
@@ -329,6 +333,10 @@ def test_add_backward_registered_dispatch(dtype):
 
 
 @pytest.mark.add_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "mthreads",
+    reason="MUSA torch_musa lacks ComplexHalf kernels and mixed complex reference support",
+)
 @pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
 def test_add_backward_complex(dtype):
     if flag_gems.vendor_name == "enflame" and dtype == torch.complex32:
