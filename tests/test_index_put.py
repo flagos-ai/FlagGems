@@ -1160,6 +1160,34 @@ def test_index_put_mask_overwrite_partial_tile(size, dtype):
 @pytest.mark.index_put
 @pytest.mark.index_put_
 @pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend row accumulate provider"
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.float16] + ([torch.bfloat16] if utils.bf16_is_supported else [])
+)
+@pytest.mark.parametrize("op_name", ["index_put", "index_put_"])
+@pytest.mark.parametrize("rows", [[0, -1, 0, 2], [0, -1, 1, 2]])
+def test_index_put_half_accumulate_row_broadcast(dtype, op_name, rows):
+    base = torch.full((5, 24), 0.25, dtype=dtype, device="cpu")
+    index = torch.tensor(rows, dtype=torch.int64, device="cpu")
+    values = torch.tensor([128.0, 0.125, -128.0, 0.5], dtype=dtype, device="cpu")[
+        :, None
+    ]
+    # Accumulate in fp32 and cast only after all repeated updates, as in the
+    # public half index_put contract. Dyadic values make ordering irrelevant.
+    expected = torch.index_put(base.float(), (index,), values.float(), True).to(dtype)
+    dst = base.to(flag_gems.device).clone()
+    actual = getattr(flag_gems, op_name)(
+        dst, [index.to(flag_gems.device)], values.to(flag_gems.device), True
+    )
+    utils.gems_assert_equal(actual.cpu(), expected)
+    utils.gems_assert_equal(dst.cpu(), expected if op_name == "index_put_" else base)
+    assert (actual is dst) == (op_name == "index_put_")
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.skipif(
     flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin eager bounds contract"
 )
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])

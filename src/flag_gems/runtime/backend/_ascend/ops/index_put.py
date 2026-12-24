@@ -272,11 +272,11 @@ if HAS_TENSORVIEW:
 
     def _index_put_vendor_forward(inp, indices, values, accumulate):
         if not _tv_eligible(inp, indices, values, accumulate):
-            return _index_put_generic(inp, indices, values, accumulate)
+            return _index_put_row_fallback(inp, indices, values, accumulate)
         return tensorview_call(
             "INDEX_PUT",
             _index_put_tensorview,
-            _index_put_generic,
+            _index_put_row_fallback,
             inp,
             indices,
             values,
@@ -285,11 +285,11 @@ if HAS_TENSORVIEW:
 
     def _index_put_vendor_inplace(inp, indices, values, accumulate=False):
         if not _tv_eligible(inp, indices, values, accumulate):
-            return _index_put__generic(inp, indices, values, accumulate)
+            return _index_put_row_fallback_(inp, indices, values, accumulate)
         return tensorview_call(
             "INDEX_PUT_",
             _index_put__tensorview,
-            _index_put__generic,
+            _index_put_row_fallback_,
             inp,
             indices,
             values,
@@ -297,8 +297,68 @@ if HAS_TENSORVIEW:
         )
 
 else:
-    _index_put_vendor_forward = _index_put_generic
-    _index_put_vendor_inplace = _index_put__generic
+
+    def _index_put_vendor_forward(inp, indices, values, accumulate):
+        return _index_put_row_fallback(inp, indices, values, accumulate)
+
+    def _index_put_vendor_inplace(inp, indices, values, accumulate=False):
+        return _index_put_row_fallback_(inp, indices, values, accumulate)
+
+
+def _fp32_row_accumulate_eligible(inp, indices, values, accumulate):
+    from .index_add import _contiguous_suffix_block_config
+
+    if (
+        not accumulate
+        or inp.ndim < 2
+        or inp.numel() == 0
+        or not inp.is_contiguous()
+        or inp.dtype not in (torch.float16, torch.bfloat16)
+        or not _integer_row_index(indices)
+        or indices[0].ndim != 1
+        or indices[0].numel() <= 2
+        or not isinstance(values, torch.Tensor)
+        or values.dtype != inp.dtype
+    ):
+        return False
+    # Use the existing row-tiled index_add provider, not its short-index or
+    # narrow flat schedule. Its launch configuration defines the supported
+    # complete-row shape (and launch-axis limits) for fp32 accumulation.
+    width = math.prod(inp.shape[1:])
+    count = indices[0].numel()
+    # The row kernel computes source offsets from int32 row/column coordinates.
+    # Larger selections retain the shared int64 logical-coordinate path.
+    if width < 16 or max(inp.numel(), count * width) > (1 << 31) - 1:
+        return False
+    config = _contiguous_suffix_block_config(count, width, 4)
+    if config is None:
+        return False
+    _, _, row_blocks, row_blocks_per_program = config
+    # The launch includes one intentionally unused group.
+    if triton.cdiv(row_blocks, row_blocks_per_program) + 1 > 65535:
+        return False
+    if inp.device.type == "npu":
+        with torch_device_fn.device(inp.device):
+            if torch_device_fn.is_current_stream_capturing():
+                # index_add's eager bounds validation cannot run on replay.
+                return False
+    return True
+
+
+def _index_put_row_fallback(inp, indices, values, accumulate):
+    if _fp32_row_accumulate_eligible(inp, indices, values, accumulate):
+        return _row_index_put_forward(
+            inp, indices, values, accumulate, fp32_accumulate=True
+        )
+    return _index_put_generic(inp, indices, values, accumulate)
+
+
+def _index_put_row_fallback_(inp, indices, values, accumulate=False):
+    if _fp32_row_accumulate_eligible(inp, indices, values, accumulate):
+        return _row_index_put_forward(
+            inp, indices, values, accumulate, inplace=True, fp32_accumulate=True
+        )
+    return _index_put__generic(inp, indices, values, accumulate)
 
 
 def _narrow_row_overwrite(inp, indices, values, accumulate):
@@ -503,7 +563,9 @@ def _axis_index_put(inp, indices, values, axis, *, accumulate=False, inplace=Fal
     return (index_copy_ if inplace else index_copy)(inp, axis, rows, prepared)
 
 
-def _row_index_put_forward(inp, indices, values, accumulate, *, inplace=False):
+def _row_index_put_forward(
+    inp, indices, values, accumulate, *, inplace=False, fp32_accumulate=False
+):
     from .index_add import _assert_index_in_bounds, index_add, index_add_
     from .index_copy_ import index_copy, index_copy_
 
@@ -518,6 +580,18 @@ def _row_index_put_forward(inp, indices, values, accumulate, *, inplace=False):
         return inp if inplace else inp.clone()
     values = values.reshape((rows.numel(), *inp.shape[1:])).contiguous()
     if accumulate:
+        if fp32_accumulate:
+            # The generic index_put accumulate uses fp32 scratch for half
+            # storage. Keep that precision and reuse the row-contiguous
+            # index_add kernel; each complete source row has a contiguous
+            # one-dimensional atomic update. Cast back exactly once.
+            work = inp.float()
+            index_add_(work, 0, rows, values.float())
+            if inplace:
+                from flag_gems import copy_
+
+                return copy_(inp, work)
+            return work.to(inp.dtype)
         return (index_add_ if inplace else index_add)(inp, 0, rows, values)
     # The index-copy device path masks invalid positions. Preserve eager
     # index-put validation by reusing the backend bounds check before writing.
@@ -533,7 +607,15 @@ def _index_put_grad_forward(inp, indices, values, accumulate):
     ):
         # The standalone row operations retain the established backend
         # precision and validation; do not force the generic index-put kernel.
-        return _row_index_put_forward(inp, indices, values, accumulate)
+        return _row_index_put_forward(
+            inp,
+            indices,
+            values,
+            accumulate,
+            fp32_accumulate=_fp32_row_accumulate_eligible(
+                inp, indices, values, accumulate
+            ),
+        )
     return _index_put_vendor_forward(inp, indices, values, accumulate)
 
 
