@@ -161,7 +161,11 @@ nodes {
 ACTIVITY_HISTORY_QUERY = (
     "query($owner: String!, $repo: String!, $number: Int!, $before: String!) {"
     "repository(owner:$owner, name:$repo) { pullRequest(number:$number) {"
-    "timelineItems(last:100, before:$before, " + ACTIVITY_TIMELINE_ARGS + ") {" + ACTIVITY_TIMELINE_FIELDS + "}}}}"
+    "timelineItems(last:100, before:$before, "
+    + ACTIVITY_TIMELINE_ARGS
+    + ") {"
+    + ACTIVITY_TIMELINE_FIELDS
+    + "}}}}"
 )
 
 OPEN_PRS_QUERY = """
@@ -252,12 +256,14 @@ query($owner: String!,$repo: String!, $cursor: String, $pageSize: Int!, $include
 }
 """
 
-OPEN_PRS_QUERY = OPEN_PRS_QUERY.replace("ACTIVITY_ARGS", ACTIVITY_TIMELINE_ARGS).replace(
-    "ACTIVITY_FIELDS", ACTIVITY_TIMELINE_FIELDS
-)
+OPEN_PRS_QUERY = OPEN_PRS_QUERY.replace(
+    "ACTIVITY_ARGS", ACTIVITY_TIMELINE_ARGS
+).replace("ACTIVITY_FIELDS", ACTIVITY_TIMELINE_FIELDS)
 
 
-def github_request(method: str, url: str, token: str, payload: Optional[Dict[str, Any]] = None) -> Any:
+def github_request(
+    method: str, url: str, token: str, payload: Optional[Dict[str, Any]] = None
+) -> Any:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {
         "Authorization": f"Bearer {token}",
@@ -273,7 +279,9 @@ def github_request(method: str, url: str, token: str, payload: Optional[Dict[str
         return json.loads(raw) if raw else None
 
 
-def retry_safe_request(method: str, url: str, token: str, payload: Optional[Dict[str, Any]] = None) -> Any:
+def retry_safe_request(
+    method: str, url: str, token: str, payload: Optional[Dict[str, Any]] = None
+) -> Any:
     """Retry only operations whose callers guarantee safe replay."""
     for attempt in range(1, GITHUB_MAX_ATTEMPTS + 1):
         try:
@@ -300,7 +308,9 @@ def retry_safe_request(method: str, url: str, token: str, payload: Optional[Dict
         time.sleep(delay)
 
 
-def graphql_query(token: str, owner: str, repo: str, query: str, variables: Dict[str, Any]) -> Dict[str, Any]:
+def graphql_query(
+    token: str, owner: str, repo: str, query: str, variables: Dict[str, Any]
+) -> Dict[str, Any]:
     res = retry_safe_request(
         "POST",
         "https://api.github.com/graphql",
@@ -326,7 +336,9 @@ def summarize_checks(pr: Dict[str, Any]) -> Tuple[str, str, List[str], List[str]
     commits = (pr.get("commits") or {}).get("nodes") or []
     if not commits:
         return "none", "MISSING", [], []
-    rollup = ((commits[0].get("commit") or {}).get("statusCheckRollup") or {}).get("contexts") or {}
+    rollup = ((commits[0].get("commit") or {}).get("statusCheckRollup") or {}).get(
+        "contexts"
+    ) or {}
     nodes = rollup.get("nodes") or []
     if not nodes:
         return "none", "MISSING", [], []
@@ -388,7 +400,9 @@ def awaiting_review_followup(pr: Dict[str, Any]) -> bool:
     commits = (pr.get("commits") or {}).get("nodes") or []
     commit = (commits[-1].get("commit") or {}) if commits else {}
     commit_author = ((commit.get("author") or {}).get("user") or {}).get("login")
-    updated = commit.get("committedDate") if author and commit_author == author else None
+    updated = (
+        commit.get("committedDate") if author and commit_author == author else None
+    )
     responses = [updated] if updated else []
     nodes = threads.get("nodes") or []
     for thread in nodes:
@@ -398,7 +412,9 @@ def awaiting_review_followup(pr: Dict[str, Any]) -> bool:
             if (c.get("author") or {}).get("__typename") == "User"
         ]
         responses.extend(
-            c["createdAt"] for c in comments if author and c["author"].get("login") == author and c.get("createdAt")
+            c["createdAt"]
+            for c in comments
+            if author and c["author"].get("login") == author and c.get("createdAt")
         )
         if thread.get("isResolved"):
             continue
@@ -409,21 +425,26 @@ def awaiting_review_followup(pr: Dict[str, Any]) -> bool:
             updated and latest.get("createdAt") and updated > latest["createdAt"]
         ):
             return False
-    blockers = [r for r in reviews.get("nodes") or [] if r.get("state") == "CHANGES_REQUESTED"]
+    blockers = [
+        r for r in reviews.get("nodes") or [] if r.get("state") == "CHANGES_REQUESTED"
+    ]
     if pr.get("reviewDecision") == "CHANGES_REQUESTED":
         if nodes and all(t.get("isResolved") for t in nodes):
             return True
         if not blockers:
             return bool(nodes) and all(t.get("isResolved") for t in nodes)
         for review in blockers:
-            if not review.get("submittedAt") or not any(t > review["submittedAt"] for t in responses):
+            if not review.get("submittedAt") or not any(
+                t > review["submittedAt"] for t in responses
+            ):
                 return False
     return True
 
 
 def has_human_review(pr: Dict[str, Any]) -> bool:
     return any(
-        (r.get("author") or {}).get("__typename") == "User" and r.get("state") not in ("PENDING", "DISMISSED")
+        (r.get("author") or {}).get("__typename") == "User"
+        and r.get("state") not in ("PENDING", "DISMISSED")
         for r in (pr.get("latestReviews") or {}).get("nodes") or []
     ) or bool((pr.get("reviewThreads") or {}).get("nodes"))
 
@@ -482,7 +503,9 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
             return "status/changes-requested", detail, []
 
     if ci_state == "failed" or req_state == "FAILURE":
-        current_labels = {n["name"] for n in (pr.get("labels") or {}).get("nodes") or []}
+        current_labels = {
+            n["name"] for n in (pr.get("labels") or {}).get("nodes") or []
+        }
         # Automatically classify as ci-infra when only infrastructure conclusions
         # are present (TIMED_OUT, CANCELLED, STARTUP_FAILURE, ACTION_REQUIRED).
         # Keep the label sticky once set, until a new commit clears CI entirely.
@@ -521,7 +544,9 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
             [],
         )
 
-    if author_assoc in ("FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR") and (ci_state == "none" or req_state == "MISSING"):
+    if author_assoc in ("FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR") and (
+        ci_state == "none" or req_state == "MISSING"
+    ):
         return (
             "status/first-time-contributor",
             "First-time contributor; patrol checks for CI execution awaiting approval",
@@ -565,7 +590,9 @@ def ensure_labels(owner: str, repo: str, token: str, dry_run: bool) -> None:
     for name, (color, desc) in STATUS_LABELS.items():
         url = f"https://api.github.com/repos/{owner}/{repo}/labels"
         try:
-            github_request("POST", url, token, {"name": name, "color": color, "description": desc})
+            github_request(
+                "POST", url, token, {"name": name, "color": color, "description": desc}
+            )
         except urllib.error.HTTPError as exc:
             if exc.code != 422:  # 422 = label already exists
                 raise
@@ -583,7 +610,9 @@ def sync_pr_labels(
     current = {n["name"] for n in ((pr.get("labels") or {}).get("nodes") or [])}
     if managed_labels is None:
         managed_labels = set(STATUS_LABELS) | RETIRED_STATUS_LABELS
-    to_remove = [lbl for lbl in current if lbl in managed_labels and lbl != target_label]
+    to_remove = [
+        lbl for lbl in current if lbl in managed_labels and lbl != target_label
+    ]
     changed = False
     if target_label is not None and target_label not in current:
         changed = True
@@ -634,7 +663,8 @@ def upsert_status_comment(
             for c in comments["nodes"]
             if BOT_MARKER in (c.get("body") or "")
             and (c.get("author") or {}).get("__typename") == "Bot"
-            and (c.get("author") or {}).get("login") in ("github-actions", "github-actions[bot]")
+            and (c.get("author") or {}).get("login")
+            in ("github-actions", "github-actions[bot]")
         ),
         None,
     )
@@ -643,7 +673,8 @@ def upsert_status_comment(
         page = 1
         while True:
             url = (
-                f"https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}" f"/comments?per_page=100&page={page}"
+                f"https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}"
+                f"/comments?per_page=100&page={page}"
             )
             older = retry_safe_request("GET", url, token) or []
             existing = next(
@@ -680,7 +711,9 @@ def upsert_status_comment(
         patch_url = f"https://api.github.com/repos/{owner}/{repo}/issues/comments/{existing['databaseId']}"
         retry_safe_request("PATCH", patch_url, token, {"body": body})
     else:
-        post_url = f"https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}/comments"
+        post_url = (
+            f"https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}/comments"
+        )
         github_request("POST", post_url, token, {"body": body})
     return True
 
@@ -757,7 +790,9 @@ def build_summary_markdown(
     if inactive_prs:
         lines.extend(["", "#### Oldest Human Activity (Top 15)", ""])
         for pr in sorted(inactive_prs, key=lambda p: p["last_human_activity"])[:15]:
-            lines.append(f"- [#{pr['number']} {pr['title']}]({pr['url']}): {pr['last_human_activity']} (UTC)")
+            lines.append(
+                f"- [#{pr['number']} {pr['title']}]({pr['url']}): {pr['last_human_activity']} (UTC)"
+            )
 
     if ready_prs:
         lines.extend(["", "### Ready-to-Merge Review List (Top 15)", ""])
@@ -782,7 +817,9 @@ def write_step_summary(markdown: str) -> None:
         f.write(markdown + "\n")
 
 
-def upsert_dashboard_issue(owner: str, repo: str, markdown: str, token: str, dry_run: bool) -> None:
+def upsert_dashboard_issue(
+    owner: str, repo: str, markdown: str, token: str, dry_run: bool
+) -> None:
     if dry_run:
         print("::notice::Dry run: skipping dashboard issue update.")
         return
@@ -811,12 +848,17 @@ def upsert_dashboard_issue(owner: str, repo: str, markdown: str, token: str, dry
     for issue in issues:
         if issue.get("pull_request"):
             continue
-        if DASHBOARD_MARKER in (issue.get("body") or "") or issue.get("title") == DASHBOARD_ISSUE_TITLE:
+        if (
+            DASHBOARD_MARKER in (issue.get("body") or "")
+            or issue.get("title") == DASHBOARD_ISSUE_TITLE
+        ):
             existing_number = issue["number"]
             break
 
     if existing_number:
-        patch_url = f"https://api.github.com/repos/{owner}/{repo}/issues/{existing_number}"
+        patch_url = (
+            f"https://api.github.com/repos/{owner}/{repo}/issues/{existing_number}"
+        )
         retry_safe_request("PATCH", patch_url, token, {"body": markdown})
         print(f"Updated dashboard issue #{existing_number}.")
     else:
@@ -834,7 +876,9 @@ def upsert_dashboard_issue(owner: str, repo: str, markdown: str, token: str, dry
         print(f"Created dashboard issue #{created['number']}.")
 
 
-def send_feishu_summary(repo: str, counts: Counter, ready_prs: List[Dict[str, Any]], now_str: str) -> None:
+def send_feishu_summary(
+    repo: str, counts: Counter, ready_prs: List[Dict[str, Any]], now_str: str
+) -> None:
     app_id = os.environ.get("FEISHU_APP_ID", "").strip()
     app_secret = os.environ.get("FEISHU_APP_SECRET", "").strip()
     chat_id = os.environ.get("FEISHU_CHAT_ID", "").strip()
@@ -855,9 +899,13 @@ def send_feishu_summary(repo: str, counts: Counter, ready_prs: List[Dict[str, An
         return
 
     lines = [f"**{lbl}**: {counts[lbl]}" for lbl in STATUS_LABELS]
-    ready_lines = [f"- [#{p['number']} {p['title']}]({p['url']})" for p in ready_prs[:15]]
+    ready_lines = [
+        f"- [#{p['number']} {p['title']}]({p['url']})" for p in ready_prs[:15]
+    ]
     if ready_lines:
-        lines.append("\n**Ready-to-Merge Review List (Top 15)**:\n" + "\n".join(ready_lines))
+        lines.append(
+            "\n**Ready-to-Merge Review List (Top 15)**:\n" + "\n".join(ready_lines)
+        )
 
     card_content = {
         "config": {"wide_screen_mode": True},
@@ -909,7 +957,9 @@ def fetch_open_prs(
                 "repo": repo,
                 "cursor": cursor,
                 "includeComments": include_comments,
-                "pageSize": (min(PR_PAGE_SIZE, max_prs - len(prs)) if max_prs else PR_PAGE_SIZE),
+                "pageSize": (
+                    min(PR_PAGE_SIZE, max_prs - len(prs)) if max_prs else PR_PAGE_SIZE
+                ),
             },
         )
         conn = data["repository"]["pullRequests"]
@@ -953,7 +1003,9 @@ def last_human_activity(pr: Dict[str, Any], nodes: List[Dict[str, Any]]) -> date
     return max(dates)
 
 
-def fetch_last_human_activity(token: str, owner: str, repo: str, pr: Dict[str, Any]) -> datetime:
+def fetch_last_human_activity(
+    token: str, owner: str, repo: str, pr: Dict[str, Any]
+) -> datetime:
     connection = pr["activity"]
     nodes = list(connection["nodes"])
     while connection["pageInfo"]["hasPreviousPage"]:
@@ -978,7 +1030,9 @@ def api_pages(url: str, token: str, key: Optional[str] = None):
     page = 1
     separator = "&" if "?" in url else "?"
     while True:
-        response = retry_safe_request("GET", f"{url}{separator}per_page=100&page={page}", token)
+        response = retry_safe_request(
+            "GET", f"{url}{separator}per_page=100&page={page}", token
+        )
         items = response[key] if key else response
         yield from items
         if len(items) < 100:
@@ -990,7 +1044,11 @@ FRESH_ACTIVITY_QUERY = (
     "query($owner:String!, $repo:String!, $number:Int!) {"
     "repository(owner:$owner, name:$repo) { pullRequest(number:$number) {"
     "number state headRefOid createdAt lastEditedAt editor {login __typename} "
-    "activity: timelineItems(last:20, " + ACTIVITY_TIMELINE_ARGS + ") {" + ACTIVITY_TIMELINE_FIELDS + "}}}}"
+    "activity: timelineItems(last:20, "
+    + ACTIVITY_TIMELINE_ARGS
+    + ") {"
+    + ACTIVITY_TIMELINE_FIELDS
+    + "}}}}"
 )
 
 
@@ -1060,7 +1118,9 @@ def route_to_ci_maintainers(owner, repo, pr, token, dry_run) -> bool:
     return True
 
 
-def lifecycle_notice(owner, repo, pr, label, activity, stage, now, token, dry_run, comments):
+def lifecycle_notice(
+    owner, repo, pr, label, activity, stage, now, token, dry_run, comments
+):
     """Persist each phase in a separate bot comment; its server timestamp starts the clock."""
     state = {"stage": stage, "label": label, "activity": activity.isoformat()}
     if stage == "stale":
@@ -1121,7 +1181,9 @@ def lifecycle_notice(owner, repo, pr, label, activity, stage, now, token, dry_ru
         comments = issue_comments(owner, repo, pr, token)
 
 
-def apply_inactivity_lifecycle(owner, repo, pr, label, reason, activity, now, token, dry_run):
+def apply_inactivity_lifecycle(
+    owner, repo, pr, label, reason, activity, now, token, dry_run
+):
     """Return (label, reason, closed). Never close without a recorded stale warning."""
     if label not in PROBLEM_STATUSES | REVIEW_STATUSES:
         return label, reason, False
@@ -1138,7 +1200,9 @@ def apply_inactivity_lifecycle(owner, repo, pr, label, reason, activity, now, to
             continue
         try:
             state = json.loads(body[len(LIFECYCLE_MARKER) :].split(" -->", 1)[0])
-            if not isinstance(state, dict) or not isinstance(state.get("activity"), str):
+            if not isinstance(state, dict) or not isinstance(
+                state.get("activity"), str
+            ):
                 continue
             started = parse_iso_dt(comment["created_at"])
             if (
@@ -1198,11 +1262,24 @@ def apply_inactivity_lifecycle(owner, repo, pr, label, reason, activity, now, to
             if (now - started).total_seconds() < NOTICE_DAYS * 86400:
                 return label, reason, False
         else:
-            lifecycle_notice(owner, repo, pr, label, activity, "reminder", now, token, dry_run, comments)
+            lifecycle_notice(
+                owner,
+                repo,
+                pr,
+                label,
+                activity,
+                "reminder",
+                now,
+                token,
+                dry_run,
+                comments,
+            )
             return label, reason, False
     elif (now - activity).total_seconds() < STALE_DAYS * 86400:
         return label, reason, False
-    lifecycle_notice(owner, repo, pr, label, activity, "stale", now, token, dry_run, comments)
+    lifecycle_notice(
+        owner, repo, pr, label, activity, "stale", now, token, dry_run, comments
+    )
     return (
         "status/stale",
         "Stale warning issued; 30 days to respond before closure",
@@ -1210,7 +1287,9 @@ def apply_inactivity_lifecycle(owner, repo, pr, label, reason, activity, now, to
     )
 
 
-def approve_pending_ci(owner: str, repo: str, pr: Dict[str, Any], token: str, dry_run: bool) -> int:
+def approve_pending_ci(
+    owner: str, repo: str, pr: Dict[str, Any], token: str, dry_run: bool
+) -> int:
     """Approve each genuinely waiting run once per scan, regardless of PR category."""
     if pr.get("isDraft"):
         return 0
@@ -1220,7 +1299,9 @@ def approve_pending_ci(owner: str, repo: str, pr: Dict[str, Any], token: str, dr
     if not source_repo:
         return 0
     base = f"https://api.github.com/repos/{owner}/{repo}"
-    query = urllib.parse.urlencode({"event": "pull_request", "status": "action_required", "head_sha": sha})
+    query = urllib.parse.urlencode(
+        {"event": "pull_request", "status": "action_required", "head_sha": sha}
+    )
     runs = [
         run
         for run in api_pages(f"{base}/actions/runs?{query}", token, "workflow_runs")
@@ -1240,7 +1321,9 @@ def approve_pending_ci(owner: str, repo: str, pr: Dict[str, Any], token: str, dr
         if run["id"] in seen:
             continue
         seen.add(run["id"])
-        jobs = retry_safe_request("GET", f"{base}/actions/runs/{run['id']}/jobs?per_page=1", token)
+        jobs = retry_safe_request(
+            "GET", f"{base}/actions/runs/{run['id']}/jobs?per_page=1", token
+        )
         if jobs["total_count"] == 0:
             waiting.append(run)
     if not waiting:
@@ -1273,10 +1356,18 @@ def approve_pending_ci(owner: str, repo: str, pr: Dict[str, Any], token: str, dr
 def main() -> int:
     parser = argparse.ArgumentParser(description="FlagGems automated PR patrol.")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
-    parser.add_argument("--dry-run", action="store_true", help="Do not mutate GitHub state.")
-    parser.add_argument("--comment", action="store_true", help="Upsert status card comments.")
-    parser.add_argument("--dashboard", action="store_true", help="Upsert tracking dashboard issue.")
-    parser.add_argument("--max-prs", type=int, default=0, help="Limit number of PRs to process.")
+    parser.add_argument(
+        "--dry-run", action="store_true", help="Do not mutate GitHub state."
+    )
+    parser.add_argument(
+        "--comment", action="store_true", help="Upsert status card comments."
+    )
+    parser.add_argument(
+        "--dashboard", action="store_true", help="Upsert tracking dashboard issue."
+    )
+    parser.add_argument(
+        "--max-prs", type=int, default=0, help="Limit number of PRs to process."
+    )
     parser.add_argument(
         "--inactivity",
         action="store_true",
@@ -1303,8 +1394,12 @@ def main() -> int:
 
     ensure_labels(owner, repo, token, args.dry_run)
     started = time.monotonic()
-    prs = fetch_open_prs(token, owner, repo, args.max_prs, args.comment or args.inactivity)
-    print(f"Fetched all {len(prs)} PRs in {time.monotonic() - started:.1f}s.", flush=True)
+    prs = fetch_open_prs(
+        token, owner, repo, args.max_prs, args.comment or args.inactivity
+    )
+    print(
+        f"Fetched all {len(prs)} PRs in {time.monotonic() - started:.1f}s.", flush=True
+    )
 
     counts: Counter = Counter()
     ready_prs: List[Dict[str, Any]] = []
@@ -1334,7 +1429,9 @@ def main() -> int:
                 closed_count += 1
                 continue
         if label == "status/stale":
-            inactive_prs.append({**pr, "last_human_activity": activity.strftime("%Y-%m-%d %H:%M:%S")})
+            inactive_prs.append(
+                {**pr, "last_human_activity": activity.strftime("%Y-%m-%d %H:%M:%S")}
+            )
         if args.approve_ci:
             approved_runs += approve_pending_ci(owner, repo, pr, token, args.dry_run)
         counts[label] += 1
@@ -1362,7 +1459,9 @@ def main() -> int:
                 flush=True,
             )
 
-    print(f"Processed {len(prs)} PRs (label changes: {changed_count}, closed: {closed_count}).")
+    print(
+        f"Processed {len(prs)} PRs (label changes: {changed_count}, closed: {closed_count})."
+    )
     print(
         f"CI runs approved{' (planned)' if args.dry_run else ''}: {approved_runs}.",
         flush=True,
@@ -1389,7 +1488,9 @@ def main() -> int:
         try:
             send_feishu_summary(args.repo, counts, ready_prs, now_str)
         except Exception as exc:
-            print(f"::warning::Feishu summary failed (non-fatal): {exc}", file=sys.stderr)
+            print(
+                f"::warning::Feishu summary failed (non-fatal): {exc}", file=sys.stderr
+            )
     return 0
 
 
