@@ -30,13 +30,14 @@ class SpecialNdtriBackwardBenchmark(base.Benchmark):
 @pytest.mark.special_ndtri_backward
 @pytest.mark.skipif(
     not getattr(flag_gems.special_ndtri, "attaches_autograd", False),
-    reason="This benchmark measures the generic Triton backward",
+    reason="The benchmark in #12934 measures the generic backward, unavailable with this override",
 )
 def test_special_ndtri_backward():
     bench = SpecialNdtriBackwardBenchmark(
         op_name="special_ndtri_backward",
         torch_op=torch.special.ndtri,
         gems_op=flag_gems.special_ndtri,
+        # ATen ndtri supports FP32 and FP64 only.
         dtypes=[torch.float32]
         + ([torch.float64] if flag_gems.runtime.device.support_fp64 else []),
         is_backward=True,

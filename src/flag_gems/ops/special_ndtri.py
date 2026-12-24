@@ -182,7 +182,9 @@ def _pick(n):
     if runtime_device.vendor_name == "nvidia":
         # Keep the double-precision quantile within the register budget.
         return (min(triton.cdiv(n, 256), 65535),), 256
-    if n < _BIG_TOTAL:
+    # The large 16K tile exceeds the 910B unified buffer for the
+    # rational approximation. Reuse the 1K tile and grid-stride loop.
+    if runtime_device.vendor_name == "ascend" or n < _BIG_TOTAL:
         block = _BLOCK
         ctas = (n + block - 1) // block
         return (ctas if ctas < _MAX_CTAS else _MAX_CTAS,), block
@@ -296,6 +298,7 @@ def _special_ndtri_backward(grad, result):
     n = grad.numel()
     if n:
         with torch_device_fn.device(grad.device):
+            # Grid-stride over 1K tiles to respect the 65535-program limit.
             _special_ndtri_backward_kernel[(min(triton.cdiv(n, 1024), 65535),)](
                 grad,
                 result,
