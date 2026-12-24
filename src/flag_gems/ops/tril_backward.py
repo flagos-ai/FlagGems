@@ -30,30 +30,18 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
 
 logger = logging.getLogger(__name__)
 
 
-@triton.autotune(
-    configs=[
-        triton.Config({"BLOCK_M": 32, "BLOCK_N": 32}, num_warps=2, num_stages=1),
-        triton.Config({"BLOCK_M": 32, "BLOCK_N": 128}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK_M": 32, "BLOCK_N": 256}, num_warps=8, num_stages=1),
-        triton.Config({"BLOCK_M": 16, "BLOCK_N": 256}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK_M": 16, "BLOCK_N": 512}, num_warps=8, num_stages=1),
-        triton.Config({"BLOCK_M": 8, "BLOCK_N": 512}, num_warps=8, num_stages=1),
-        triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK_M": 64, "BLOCK_N": 128}, num_warps=8, num_stages=1),
-        triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=8, num_stages=1),
-        triton.Config({"BLOCK_M": 4, "BLOCK_N": 256}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK_M": 8, "BLOCK_N": 128}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK_M": 16, "BLOCK_N": 128}, num_warps=4, num_stages=1),
-    ],
-    key=["M", "N", "diag"],
-)
+# Ascend 910B limits coreDim even for a one-dimensional launch.
+_GRID_LIMIT = 65535 if device.vendor_name == "ascend" else None
+
+
 @triton.jit
-def _tril_backward_kernel(
+def _tril_backward_tile(
+    pid,
     g_ptr,
     o_ptr,
     M,
@@ -69,14 +57,6 @@ def _tril_backward_kernel(
     WIDE: tl.constexpr,
     CONTIG: tl.constexpr,
 ):
-    # The whole grid is folded onto the single program-id axis x. CUDA caps
-    # ``gridDim.y`` and ``.z`` at 65535, and the batch count is a free product of
-    # leading dimensions -- a (65536, 1, 1) input alone overflows ``.z`` and the
-    # launch fails with "invalid argument". ``gridDim.x`` allows 2**31-1
-    # programs, so the block index is decomposed here instead (the same shape as
-    # ``col2im_backward._tile_kernel``). ``pid_n`` varies fastest so consecutive
-    # programs still share a row band and keep the stores coalesced.
-    pid = tl.program_id(0)
     num_n = tl.cdiv(N, BLOCK_N)
     pid_n = pid % num_n
     rest = pid // num_n
@@ -141,6 +121,85 @@ def _tril_backward_kernel(
             tl.store(o_ptr + dst, val, mask=bmask)
 
 
+@triton.autotune(
+    configs=[
+        triton.Config({"BLOCK_M": 32, "BLOCK_N": 32}, num_warps=2, num_stages=1),
+        triton.Config({"BLOCK_M": 32, "BLOCK_N": 128}, num_warps=4, num_stages=1),
+        triton.Config({"BLOCK_M": 32, "BLOCK_N": 256}, num_warps=8, num_stages=1),
+        triton.Config({"BLOCK_M": 16, "BLOCK_N": 256}, num_warps=4, num_stages=1),
+        triton.Config({"BLOCK_M": 16, "BLOCK_N": 512}, num_warps=8, num_stages=1),
+        triton.Config({"BLOCK_M": 8, "BLOCK_N": 512}, num_warps=8, num_stages=1),
+        triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=4, num_stages=1),
+        triton.Config({"BLOCK_M": 64, "BLOCK_N": 128}, num_warps=8, num_stages=1),
+        triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=8, num_stages=1),
+        triton.Config({"BLOCK_M": 4, "BLOCK_N": 256}, num_warps=4, num_stages=1),
+        triton.Config({"BLOCK_M": 8, "BLOCK_N": 128}, num_warps=4, num_stages=1),
+        triton.Config({"BLOCK_M": 16, "BLOCK_N": 128}, num_warps=4, num_stages=1),
+    ],
+    key=["M", "N", "diag"],
+)
+@triton.jit
+def _tril_backward_kernel(
+    g_ptr,
+    o_ptr,
+    B,
+    M,
+    N,
+    diag,
+    srow,
+    scol,
+    sbatch,
+    BATCH_SHAPE: tl.constexpr,
+    BATCH_STRIDES: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    WIDE: tl.constexpr,
+    CONTIG: tl.constexpr,
+    GRID_STRIDE: tl.constexpr,
+):
+    # Flatten batch and both tile axes to avoid CUDA grid.y/z limits.
+    pid = tl.program_id(0)
+    if GRID_STRIDE:
+        # Tile counts depend on the current autotune candidate.
+        total = tl.cast(B, tl.int64) * tl.cdiv(M, BLOCK_M) * tl.cdiv(N, BLOCK_N)
+        for tile in range(pid, total, tl.num_programs(0)):
+            _tril_backward_tile(
+                tile,
+                g_ptr,
+                o_ptr,
+                M,
+                N,
+                diag,
+                srow,
+                scol,
+                sbatch,
+                BATCH_SHAPE,
+                BATCH_STRIDES,
+                BLOCK_M,
+                BLOCK_N,
+                WIDE,
+                CONTIG,
+            )
+    else:
+        _tril_backward_tile(
+            pid,
+            g_ptr,
+            o_ptr,
+            M,
+            N,
+            diag,
+            srow,
+            scol,
+            sbatch,
+            BATCH_SHAPE,
+            BATCH_STRIDES,
+            BLOCK_M,
+            BLOCK_N,
+            WIDE,
+            CONTIG,
+        )
+
+
 def _batch_uniform(grad):
     """True when batch index * one stride addresses every batch slice."""
     d = grad.dim()
@@ -182,12 +241,14 @@ def tril_backward(
             batch_strides = grad.stride()[:-2]
 
     def grid(meta):
-        return (triton.cdiv(N, meta["BLOCK_N"]) * triton.cdiv(M, meta["BLOCK_M"]) * B,)
+        tiles = triton.cdiv(N, meta["BLOCK_N"]) * triton.cdiv(M, meta["BLOCK_M"]) * B
+        return (min(tiles, _GRID_LIMIT) if _GRID_LIMIT is not None else tiles,)
 
     with torch_device_fn.device(grad.device):
         _tril_backward_kernel[grid](
             grad,
             out,
+            B,
             M,
             N,
             int(diagonal),
@@ -198,5 +259,6 @@ def tril_backward(
             BATCH_STRIDES=batch_strides,
             WIDE=grad.numel() >= (1 << 31),
             CONTIG=contig,
+            GRID_STRIDE=_GRID_LIMIT is not None,
         )
     return out

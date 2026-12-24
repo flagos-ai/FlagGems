@@ -323,6 +323,7 @@ def _product_gradient(
     G,
     Y,
     ZEROS,
+    ANY_ZEROS,
     PREFIX,
     OUT,
     N: tl.constexpr,
@@ -350,10 +351,10 @@ def _product_gradient(
     zeros = tl.load(ZEROS + row)
     dtype: tl.constexpr = X.dtype.element_ty
     index = tl.arange(0, B)
-    if SHIFT_STORES and ROWS == 1:
-        # A singleton zero count is already in a scalar register. Do not
-        # introduce a second reduction geometry beside the Kunlun scan.
-        any_zeros = zeros > 0
+    if SHIFT_STORES:
+        # The XPU scan must not also reduce a different row-vector geometry.
+        # A separate kernel computed the global flag for batched reductions.
+        any_zeros = zeros > 0 if ROWS == 1 else tl.load(ANY_ZEROS) != 0
     else:
         rows = tl.arange(0, BR)
         any_zeros = tl.sum(tl.load(ZEROS + rows, rows < ROWS, other=0), 0) > 0
@@ -439,35 +440,135 @@ def make_product_plan(inp, dim, keepdim):
         out = torch.empty(shape, dtype=dtype, device=device)
         if not x.numel():
             return out
-        # XPU short singleton rows do not need a scan or a prefix allocation.
-        # Each program reduces at most 512 values to one output. Larger or
-        # batched rows retain the existing linear-work scan.
-        if runtime.device.vendor_name == "kunlunxin" and rows == 1 and n <= 512:
+        gos = (
+            tuple((grad.stride(i) for i in outer)) if keepdim else tuple(grad.stride())
+        )
+        kunlun_scan = runtime.device.vendor_name == "kunlunxin"
+        any_zeros = zeros
+        if kunlun_scan and rows > 1:
+            from flag_gems.runtime.backend._kunlunxin.ops.prod_backward import (
+                _product_any_zeros,
+            )
+
+            any_zeros = torch.empty((), dtype=torch.int32, device=device)
+            with torch_device_fn.device(device):
+                _product_any_zeros[(1,)](
+                    zeros,
+                    any_zeros,
+                    rows,
+                    min(256, triton.next_power_of_2(rows)),
+                    num_warps=4,
+                )
+
+        # XPU short rows avoid scan layout conversion and scratch storage.
+        # For batched rows bound the per-element direct reduction to 32 values;
+        # long singleton rows retain the existing tested <=512-value shortcut.
+        if kunlun_scan and (n <= 32 or (rows == 1 and n <= 512)):
             from flag_gems.runtime.backend._kunlunxin.ops.prod_backward import (
                 _product_gradient_short_row,
             )
 
+            short_grid = (n,) if rows == 1 else (rows, n)
             with torch_device_fn.device(device):
-                _product_gradient_short_row[(n,)](
+                _product_gradient_short_row[short_grid](
                     x,
                     grad,
                     y,
                     zeros,
+                    any_zeros,
                     out,
                     n,
+                    osh,
                     rsh,
+                    tuple(x.stride(i) for i in outer),
                     tuple(x.stride(i) for i in dims),
+                    gos,
+                    oos,
                     ors,
+                    rows,
                     dim is None,
                     triton.next_power_of_2(n),
                     num_warps=4,
                     enable_fp_fusion=False,
                 )
             return out
+        if kunlun_scan:
+            from flag_gems.runtime.backend._kunlunxin.ops.prod_backward import (
+                _product_gradient_long_batched_zero,
+                _product_gradient_long_rows,
+                _product_tile_products,
+            )
+
+            block = 256
+            chunks = triton.cdiv(n, block)
+            products = torch.empty((rows, chunks), dtype=torch.float32, device=device)
+            xos = tuple(x.stride(i) for i in outer)
+            xrs = tuple(x.stride(i) for i in dims)
+            tile_grid = (rows, chunks)
+            with torch_device_fn.device(device):
+                _product_tile_products[tile_grid](
+                    x,
+                    zeros,
+                    any_zeros,
+                    products,
+                    n,
+                    osh,
+                    rsh,
+                    xos,
+                    xrs,
+                    rows,
+                    chunks,
+                    block,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
+                _product_gradient_long_rows[tile_grid](
+                    x,
+                    grad,
+                    y,
+                    zeros,
+                    any_zeros,
+                    products,
+                    out,
+                    n,
+                    osh,
+                    rsh,
+                    xos,
+                    xrs,
+                    gos,
+                    oos,
+                    ors,
+                    rows,
+                    chunks,
+                    dim is None,
+                    block,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
+                if rows > 1:
+                    groups = min(n, 65535)
+                    zero_grid = (rows, groups, triton.cdiv(n, groups))
+                    _product_gradient_long_batched_zero[zero_grid](
+                        x,
+                        grad,
+                        any_zeros,
+                        products,
+                        out,
+                        n,
+                        osh,
+                        rsh,
+                        xos,
+                        xrs,
+                        gos,
+                        oos,
+                        ors,
+                        chunks,
+                        block,
+                        num_warps=4,
+                        enable_fp_fusion=False,
+                    )
+            return out
         prefix = torch.empty(shape, dtype=dtype, device=device)
-        gos = (
-            tuple((grad.stride(i) for i in outer)) if keepdim else tuple(grad.stride())
-        )
         constants = (
             n,
             osh,
@@ -495,10 +596,9 @@ def make_product_plan(inp, dim, keepdim):
             y.data_ptr() & 15,
             zeros.data_ptr() & 15,
         )
-        args = (x, grad, y, zeros, prefix, out, *constants)
-        kunlun_scan = constants[-1]
         stages = ((1, (rows, 1, 1)), (2, grid)) if kunlun_scan else ((0, grid),)
         with torch_device_fn.device(device):
+            args = (x, grad, y, zeros, any_zeros, prefix, out, *constants)
             # The Kunlun reverse scan consumes a prefix produced by other
             # lanes. Kernel launch order provides a global-memory handoff
             # without relying on an intra-kernel scratch-memory barrier.

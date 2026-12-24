@@ -800,8 +800,8 @@ def test_review_sum_complex_out_public(dim):
         out = torch.empty((), dtype=torch.complex64, device=flag_gems.device)
         entry_name, overload = "sum_out", torch.ops.aten.sum.out
     else:
-        backing = torch.full(
-            (2, 2), -17 + 3j, dtype=torch.complex64, device=flag_gems.device
+        backing = torch.full((2, 2), -17 + 3j, dtype=torch.complex64).to(
+            flag_gems.device
         )
         out = backing[:, 1]
         entry_name, overload = "sum_dim_out", torch.ops.aten.sum.IntList_out
@@ -970,3 +970,30 @@ def test_evas_sum_float_to_integer(dtype):
     result = flag_gems.sum_dim_out(x, 1, out=out)
     assert result is out
     utils.gems_assert_equal(out, src.sum(1, dtype=dtype))
+
+
+@pytest.mark.sum
+@pytest.mark.parametrize("dim", [None, [], ()])
+@pytest.mark.parametrize("keepdim", [False, True])
+@pytest.mark.parametrize("shape", [(3, 4), (0, 4), ()])
+def test_sum_dim_optional_dimension(dim, keepdim, shape):
+    source = torch.ones(shape, dtype=torch.float32)
+    expected = torch.sum(source, dim=dim, keepdim=keepdim)
+    actual = flag_gems.sum_dim(source.to(flag_gems.device), dim=dim, keepdim=keepdim)
+    utils.gems_assert_equal(actual, expected)
+
+
+@pytest.mark.sum
+@pytest.mark.sum_backward
+@pytest.mark.parametrize("shape", [(3, 4), (0, 4), ()])
+@pytest.mark.parametrize("dim", [None, [], ()])
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_sum_dim_optional_dimension_gradient(shape, dim, keepdim):
+    source = torch.ones(shape, dtype=torch.float32, requires_grad=True)
+    x = source.detach().to(flag_gems.device).requires_grad_(True)
+    expected = torch.sum(source, dim=dim, keepdim=keepdim)
+    actual = flag_gems.sum_dim(x, dim=dim, keepdim=keepdim)
+    (ref_grad,) = torch.autograd.grad(expected, source, torch.ones_like(expected))
+    (grad,) = torch.autograd.grad(actual, x, torch.ones_like(actual))
+    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_equal(grad, ref_grad)

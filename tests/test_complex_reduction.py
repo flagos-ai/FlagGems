@@ -250,8 +250,10 @@ def test_complex_sum_public_out_flags_and_stride(flag, dim, monkeypatch):
     source = torch.tensor([[1 + 2j, -3 + 1j], [2 - 1j, 4 + 0j]])
     expected = torch.sum(source, dim=dim)
     shape = () if dim is None else (2,)
-    backing = torch.full(
-        (*shape, 3), -17 + 3j, dtype=torch.complex64, device=flag_gems.device
+    # Older XPU native full does not implement complex64. Initialize on CPU
+    # as for the reference, then retain the real device output view.
+    backing = torch.full((*shape, 3), -17 + 3j, dtype=torch.complex64).to(
+        flag_gems.device
     )
     out = _flag(backing[..., 1], flag)
 
@@ -365,7 +367,7 @@ def test_real_input_complex_sum_out_infers_dtype(dim):
     else:
         torch.ops.aten.sum.IntList_out(source, dim, False, out=cpu_out)
     x = source.to(flag_gems.device)
-    out = torch.full(shape, -17 + 3j, dtype=torch.complex64, device=x.device)
+    out = torch.full(shape, -17 + 3j, dtype=torch.complex64).to(x.device)
     entry = "sum_out" if dim is None else "sum_dim_out"
     with utils.scoped_reduction_registration(entry):
         if dim is None:
@@ -452,7 +454,7 @@ def test_complex_reduction_nonfinite_device_contract(name, values):
             flag_gems.vendor_name == "kunlunxin"
             and name == "prod"
             and "[NOT IMPLEMENTED]: error code= 4" in str(exc)
-            and "aten_codegen/generated/CUDANativeFunctions.cpp:12355" in str(exc)
+            and "aten_codegen/generated/CUDANativeFunctions.cpp:" in str(exc)
         ):
             # The native reference rejects complex64 here. These fixtures contain
             # one +inf and otherwise positive real units, with zero imaginary

@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 # from flag_gems import runtime
+from flag_gems.ops.sum import _Sum, _sum_needs_autograd, _SumDim
 from flag_gems.ops.zeros import zero_
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
@@ -1108,6 +1109,12 @@ def _reduce_bool(inp, dim=None, keepdim=False, *, product=False):
 
 def sum(inp, *, dtype=None):
     logger.debug("GEMS_KUNLUNXIN SUM")
+    if dtype is not torch.bool and _sum_needs_autograd(inp, dtype):
+        return _Sum.apply(inp, dtype, _sum_impl)
+    return _sum_impl(inp, dtype=dtype)
+
+
+def _sum_impl(inp, *, dtype=None):
     if inp.is_complex() or (dtype is not None and dtype.is_complex):
         return complex_reduction(inp, None, False, dtype=dtype, operation="sum")
     if dtype is torch.bool:
@@ -1148,16 +1155,25 @@ def sum_out(inp, *, dtype=None, out):
 
 def sum_dim(inp, dim=None, keepdim=False, *, dtype=None, scale=1.0):
     logger.debug("GEMS_KUNLUNXIN SUM_DIM")
+    if scale == 1.0 and dtype is not torch.bool and _sum_needs_autograd(inp, dtype):
+        if inp.ndim == 0:
+            normalize_dims(inp, dim)
+        return _SumDim.apply(inp, dim, keepdim, dtype, _sum_dim_impl)
+    return _sum_dim_impl(inp, dim, keepdim, dtype=dtype, scale=scale)
+
+
+def _sum_dim_impl(inp, dim=None, keepdim=False, *, dtype=None, scale=1.0):
     if inp.is_complex() or (dtype is not None and dtype.is_complex):
         result = complex_reduction(inp, dim, keepdim, dtype=dtype, operation="sum")
         return result if scale == 1.0 else result * scale
     if dtype is torch.bool and scale == 1.0:
         return _reduce_bool(inp, dim, keepdim)
     out_dtype = _resolve_out_dtype(inp.dtype, dtype)
+    full_reduce = dim is None or (isinstance(dim, (tuple, list)) and not dim)
 
     if inp.numel() == 0:
         out_shape = list(inp.shape)
-        if dim is None or dim == []:
+        if full_reduce:
             out_shape = [1] * len(out_shape) if keepdim else []
         else:
             dims = dim if isinstance(dim, (list, tuple)) else [dim]
@@ -1171,12 +1187,13 @@ def sum_dim(inp, dim=None, keepdim=False, *, dtype=None, scale=1.0):
         zero_(out)
         return out
 
-    if dim == []:
-        if not keepdim:
-            return sum(inp, dtype=dtype)
-        else:
-            dim_num = inp.ndim
-            return torch.reshape(sum(inp, dtype=dtype), [1] * dim_num)
+    if full_reduce:
+        if scale != 1.0:
+            raise NotImplementedError(
+                "kunlunxin sum: scale != 1 is only supported on the tle row/fold paths"
+            )
+        result = sum(inp, dtype=dtype)
+        return result.reshape([1] * inp.ndim) if keepdim else result
 
     shape = list(inp.shape)
     dims = (dim,) if isinstance(dim, int) else dim
