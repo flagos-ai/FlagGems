@@ -145,16 +145,15 @@ def _apply_pow_special(base, exponent, result):
     return tl.where(identity, 1.0, result)
 
 
-_ASCEND_POW_ZERO_BITS = tl.constexpr(_runtime_device.vendor_name == "ascend")
+_POW_ZERO_BITS = tl.constexpr(_runtime_device.vendor_name in ("ascend", "nvidia"))
 
 
 @triton.jit
-def _pow_preserve_negative_zero(base, exponent, result):
-    # Keep the sign bit after the final storage-dtype rounding. A floating
-    # negation/select can canonicalize -0 on Ascend even though all ordinary
-    # values are correct. The operands have already been promoted to OUT_DT.
-    # Only repair the C99 negative-zero result for a negative base and finite
-    # odd integer exponent; leave all other values and existing signs alone.
+def _pow_restore_negative_zero(base, result, odd):
+    # Keep the sign bit after storage-dtype rounding. A floating negation or
+    # select can canonicalize -0 on Ascend and NVIDIA even though the ordinary
+    # values are correct. Only change a zero for a negative base and finite odd
+    # integer exponent; leave every other raw result unchanged.
     if base.dtype == tl.float16 or base.dtype == tl.bfloat16:
         raw_dtype: tl.constexpr = tl.int16
         sign_mask: tl.constexpr = -32768
@@ -168,18 +167,23 @@ def _pow_preserve_negative_zero(base, exponent, result):
         return result.to(base.dtype)
     raw = result.to(base.dtype).to(raw_dtype, bitcast=True)
     negative = base.to(raw_dtype, bitcast=True) < 0
-    if exponent.dtype == tl.float64:
-        y = exponent
-    else:
-        y = exponent.to(tl.float32)
-    half = y * 0.5
-    odd = (tl.abs(y) < float("inf")) & (y == tl.floor(y)) & (half != tl.floor(half))
     zero = (raw == 0) | (raw == sign_mask)
     return (
         tl.where(zero & negative & odd, sign_mask, raw)
         .to(raw_dtype)
         .to(base.dtype, bitcast=True)
     )
+
+
+@triton.jit
+def _pow_preserve_negative_zero(base, exponent, result):
+    if exponent.dtype == tl.float64:
+        y = exponent
+    else:
+        y = exponent.to(tl.float32)
+    half = y * 0.5
+    odd = (tl.abs(y) < float("inf")) & (y == tl.floor(y)) & (half != tl.floor(half))
+    return _pow_restore_negative_zero(base, result, odd)
 
 
 @triton.jit
@@ -255,6 +259,12 @@ def _pow_fn(a, b):
         # ``b == 0`` is pinned to 1 because ``exp2(-inf * 0)`` is NaN while
         # ``pow(0, 0)`` and ``pow(nan, 0)`` are 1.
         r = tl.where(bf == 0.0, 1.0, r)
+        if _POW_ZERO_BITS:
+            # Reuse the existing parity computation on NVIDIA's fast half
+            # path; the magnitude and nonzero sign formula stay unchanged.
+            r = _pow_restore_negative_zero(
+                a, r, (bf == bi) & odd & (tl.abs(bf) < float("inf"))
+            )
     elif a.dtype.is_floating():
         # ``powf`` dominates the kernel time and is itself ``exp2(y * log2 x)``
         # plus the fixups a negative base needs.  On a block of normal, positive
@@ -272,12 +282,12 @@ def _pow_fn(a, b):
             r = tl.where((af == 1.0) | (bf == 0.0), 1.0, tl.exp2(tl.log2(af) * bf))
             if a.dtype == tl.float64:
                 r = _apply_pow_special(a, b, r)
-            if _ASCEND_POW_ZERO_BITS:
+            if _POW_ZERO_BITS:
                 # Match the slow arm's storage dtype across the dynamic guard.
                 r = r.to(a.dtype)
         else:
             r = _pow_slow(a, b)
-            if _ASCEND_POW_ZERO_BITS:
+            if _POW_ZERO_BITS:
                 r = _pow_preserve_negative_zero(a, b, r)
     else:
         # Keep the existing integral conversion and final truncation;
@@ -303,11 +313,11 @@ def _rpow_fn(a, b):
             r = tl.where((bf == 1.0) | (af == 0.0), 1.0, tl.exp2(tl.log2(bf) * af))
             if b.dtype == tl.float64:
                 r = _apply_pow_special(b, a, r)
-            if _ASCEND_POW_ZERO_BITS:
+            if _POW_ZERO_BITS:
                 r = r.to(b.dtype)
         else:
             r = _pow_slow(b, a)
-            if _ASCEND_POW_ZERO_BITS:
+            if _POW_ZERO_BITS:
                 r = _pow_preserve_negative_zero(b, a, r)
     else:
         r = _pow_slow(b, a)
