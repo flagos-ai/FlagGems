@@ -17,7 +17,6 @@ import logging
 import torch
 import triton
 import triton.language as tl
-
 from flag_gems.ops.logcumsumexp import logcumsumexp_out as default_logcumsumexp_out
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
