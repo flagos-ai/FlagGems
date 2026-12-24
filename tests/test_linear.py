@@ -190,6 +190,34 @@ def test_linear_bias_cancellation(dtype, features, batch):
 
 @pytest.mark.linear
 @pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Regression for XPU FP32 matrix-engine accumulator precision",
+)
+@pytest.mark.parametrize("features", [64, 256, 513])
+@pytest.mark.parametrize("batch", [1, 32])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_linear_fp32_direct_strided_cancellation(features, batch, with_bias):
+    x_storage = torch.zeros((batch, features * 2), dtype=torch.float32)
+    w_storage = torch.zeros((33, features * 2), dtype=torch.float32)
+    b_storage = torch.full((66,), -1.0, dtype=torch.float32)
+    cpu_input = x_storage[:, ::2]
+    cpu_weight = w_storage[:, ::2]
+    cpu_input[:, :2] = 1
+    cpu_weight[:, 0] = 1
+    cpu_weight[::2, 1] = 2**-22
+    cpu_weight[1::2, 1] = -(2**-22)
+    cpu_bias = b_storage[::2] if with_bias else None
+    expected = torch.nn.functional.linear(cpu_input, cpu_weight, cpu_bias)
+    inp = x_storage.to(flag_gems.device)[:, ::2]
+    weight = w_storage.to(flag_gems.device)[:, ::2]
+    bias = b_storage.to(flag_gems.device)[::2] if with_bias else None
+    assert inp.stride(-1) == weight.stride(-1) == 2
+    actual = flag_gems.linear(inp, weight, bias)
+    utils.gems_assert_equal(actual.cpu(), expected)
+
+
+@pytest.mark.linear
+@pytest.mark.skipif(
     flag_gems.vendor_name != "ascend", reason="Non-vector bias is Ascend-specific"
 )
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
