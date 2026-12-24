@@ -20,6 +20,58 @@ _MAX_UNROLLED_REDUCTION = 32
 _DIRECT_BLOCK_SIZE = 16
 _LAUNCH_PLAN_ALIGNMENT = 16
 
+# Kunlunxin: the generated Triton gradient kernels either fail to compile
+# (unstructured tts.gather in the dot kernel) or return wrong values (masked
+# loads with mixed lanes return garbage on XPU), so delegate the gradient
+# computation to the native aten convolution_backward kernel captured before
+# FlagGems registers its overrides -- the same pattern as
+# ``_kunlunxin/ops/cudnn_convolution_relu.py``.  The generic host contract
+# (validation, output allocation, out= resizing, aliasing) is kept.
+_IS_KUNLUNXIN = runtime_device.vendor_name == "kunlunxin"
+_CAN_CAPTURE_NATIVE_KERNEL = _IS_KUNLUNXIN and hasattr(torch.library, "get_kernel")
+if _CAN_CAPTURE_NATIVE_KERNEL:
+    _NATIVE_KEY_SET = torch._C.DispatchKeySet(
+        getattr(torch._C.DispatchKey, runtime_device.dispatch_key)
+    )
+    _NATIVE_CONVOLUTION_BACKWARD = torch.library.get_kernel(
+        torch.ops.aten.convolution_backward.default, runtime_device.dispatch_key
+    )
+
+
+def _kunlunxin_native_backward(
+    grad_output,
+    input,
+    weight,
+    bias_sizes,
+    stride,
+    padding,
+    dilation,
+    transposed,
+    output_padding,
+    groups,
+    output_mask,
+    dx,
+    dw,
+    db,
+):
+    results = _NATIVE_CONVOLUTION_BACKWARD.call_boxed(
+        _NATIVE_KEY_SET,
+        grad_output,
+        input,
+        weight,
+        None if bias_sizes is None else list(bias_sizes),
+        list(stride),
+        list(padding),
+        list(dilation),
+        transposed,
+        list(output_padding),
+        groups,
+        list(output_mask),
+    )
+    for result, out in zip(results, (dx, dw, db)):
+        if out is not None and result is not None:
+            out.copy_(result)
+
 
 @triton.jit
 def _spatial_offset(
@@ -2338,6 +2390,24 @@ def _convolution_backward_uncached(
             for result in (dx, dw, db):
                 if result is not None and result.numel():
                     fill_scalar_(result, 0)
+            return dx, dw, db
+        if _IS_KUNLUNXIN and _CAN_CAPTURE_NATIVE_KERNEL:
+            _kunlunxin_native_backward(
+                grad_output,
+                input,
+                weight,
+                bias_sizes,
+                stride,
+                padding,
+                dilation,
+                transposed,
+                output_padding,
+                groups,
+                output_mask,
+                dx,
+                dw,
+                db,
+            )
             return dx, dw, db
         acc = tl.float64 if input.dtype == torch.float64 else tl.float32
         # Bound logical indices, strided offsets and the expanded convolution
