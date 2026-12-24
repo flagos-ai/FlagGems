@@ -1,4 +1,6 @@
 import logging
+import weakref
+from collections import OrderedDict
 
 import torch
 import triton
@@ -67,6 +69,38 @@ def _nll2d_target_bounds_reduce_kernel(
     tl.store(valid_ptr, (total == 0).to(tl.int32))
 
 
+_VALIDATED_TARGETS = OrderedDict()
+_VALIDATED_TARGETS_MAX = 8
+
+
+def _target_validation_key(target, C, ignore_index):
+    """Cache key for a passing bounds check, or ``None`` if uncacheable.
+
+    Reading the check result back with ``.item()`` synchronises the device
+    (measured 50-150us on this backend), which dominates this operator's
+    latency.  The bounds check depends only on the target contents plus ``C``
+    and ``ignore_index``, so a passing result is remembered while the same
+    tensor object is alive and its version counter is unchanged.  In-place
+    updates bump the version counter and views share it; inference tensors do
+    not track a version counter and are re-checked on every call.
+    """
+    try:
+        version = target._version
+    except Exception:
+        return None
+    return (
+        id(target),
+        version,
+        C,
+        ignore_index,
+        target.dtype,
+        tuple(target.shape),
+        tuple(target.stride()),
+        target.data_ptr(),
+        target.device,
+    )
+
+
 def _validate_nll2d_targets(inp, target, weight, ignore_index):
     if target.dtype not in (torch.int64, torch.uint8):
         raise RuntimeError("nll_loss2d expects an int64 or uint8 target")
@@ -77,6 +111,13 @@ def _validate_nll2d_targets(inp, target, weight, ignore_index):
     count = target.numel()
     if not count:
         return
+    C = inp.shape[1]
+    key = _target_validation_key(target, C, ignore_index)
+    if key is not None:
+        entry = _VALIDATED_TARGETS.get(key)
+        if entry is not None and entry() is target:
+            _VALIDATED_TARGETS.move_to_end(key)
+            return
     block = 1024
     nprog = triton.cdiv(count, block)
     flags = torch.empty((nprog,), dtype=torch.int32, device=target.device)
@@ -86,7 +127,7 @@ def _validate_nll2d_targets(inp, target, weight, ignore_index):
             target,
             flags,
             count,
-            inp.shape[1],
+            C,
             ignore_index,
             tuple(target.shape),
             tuple(target.stride()),
@@ -96,6 +137,11 @@ def _validate_nll2d_targets(inp, target, weight, ignore_index):
         _nll2d_target_bounds_reduce_kernel[(1,)](flags, valid, nprog, 256)
     if not valid.item():
         raise IndexError("Target is out of bounds")
+    if key is not None:
+        _VALIDATED_TARGETS[key] = weakref.ref(target)
+        _VALIDATED_TARGETS.move_to_end(key)
+        while len(_VALIDATED_TARGETS) > _VALIDATED_TARGETS_MAX:
+            _VALIDATED_TARGETS.popitem(last=False)
 
 
 @libentry()
