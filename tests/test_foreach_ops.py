@@ -1048,6 +1048,23 @@ def test_foreach_pow_signed_zero_raw_witness():
     ), f"Signed-zero stage(s): {errors!r}\nRaw witnesses: {observations!r}"
 
 
+@pytest.mark.foreach_pow
+def test_foreach_pow_bounded_launch_contract():
+    # Host-side metadata only: no huge device allocations or fault replay.
+    module = importlib.import_module("flag_gems.ops._foreach_binary")
+    executor = importlib.import_module("flag_gems.utils.foreach")
+    expected = 256 if flag_gems.vendor_name == "ascend" else None
+    limits = executor._BINARY_BLOCK_LIMITS
+    assert limits.get(module._pow_fn) == expected
+    assert limits.get(module._rpow_fn) == expected
+    assert module._add_fn not in limits
+    assert executor._bounded_binary_grid(3, 128, 256) == (3, 1)
+    for nt, n in ((3, 1 << 24), (65537, 4097), (128, 1 << 24)):
+        gx, gy = executor._bounded_binary_grid(nt, n, 256)
+        assert 0 < gx <= nt and 0 < gy <= (n + 255) // 256
+        assert gx * gy <= 65535
+
+
 @pytest.mark.foreach_add
 @pytest.mark.foreach_add_scalar
 @pytest.mark.foreach_add_scalar_list
