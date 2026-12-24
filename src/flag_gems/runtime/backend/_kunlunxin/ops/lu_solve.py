@@ -20,17 +20,51 @@
 # directly, which on this backend reaches the generic register-resident XPU
 # kernel: its integer pivot-select chain fails to compile once the system
 # outgrows the 128-lane tile (arith.select operand type mismatch).  The
-# kunlunxin linalg_lu_solve override is built around this backend's 1-D tile
-# limits and handles the solve itself, so this module keeps the ATen call
-# contract (B first, batch broadcast, out=) and delegates the numerics to it.
+# Kunlunxin backend uses blocked LU substitution for ragged matrices and
+# triangular solves for large, aligned systems.
 
 import logging
 
 import torch
+import triton
+import triton.language as tl
+
+from flag_gems.runtime import torch_device_fn
 
 from .linalg_lu_solve import linalg_lu_solve
+from .linalg_solve_triangular import linalg_solve_triangular
+from .lu_unpack import _perm_kernel
 
 logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _permute_rhs_kernel(B, perm, result, n, k, total, BLOCK: tl.constexpr):
+    # perm maps each original row to its final destination after LAPACK swaps.
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < total
+    # Clamp the tail lanes so their addresses stay in bounds; the mask keeps
+    # them from duplicating the final element's store.
+    idx = tl.minimum(offs, total - 1)
+    row = idx // k
+    dest = tl.load(perm + row)
+    dst = ((row // n) * n + dest) * k + idx % k
+    tl.store(result + dst, tl.load(B + idx), mask=mask)
+
+
+def _solve_aligned(lu, pivots, rhs):
+    batch, n, k = rhs.shape
+    permutation = torch.empty((batch, n), dtype=torch.int32, device=lu.device)
+    row_tile = 64
+    _perm_kernel[(triton.cdiv(n, row_tile), batch)](
+        pivots, permutation, n, n, pivots.stride(0), pivots.stride(1), row_tile
+    )
+    swapped = torch.empty_like(rhs)
+    _permute_rhs_kernel[(triton.cdiv(rhs.numel(), 256),)](
+        rhs, permutation, swapped, n, k, rhs.numel(), BLOCK=256
+    )
+    intermediate = linalg_solve_triangular(lu, swapped, upper=False, unitriangular=True)
+    return linalg_solve_triangular(lu, intermediate, upper=True)
 
 
 def _lu_solve_impl(B, LU_data, LU_pivots, out):
@@ -75,11 +109,14 @@ def _lu_solve_impl(B, LU_data, LU_pivots, out):
     LU_v = LU_data.expand(batch_shape + LU_data.shape[-2:]).reshape(batch, m, m)
     PIV_v = LU_pivots.expand(batch_shape + (m,)).reshape(batch, m)
 
-    # Delegate to the linalg_lu_solve kernels.  They allocate their own
-    # contiguous output in the flat (batch, m, n_rhs) layout, so the result can
-    # be returned as a view when no ``out`` buffer is supplied instead of being
-    # copied into a second allocation like the generic entry does.
-    X = linalg_lu_solve(LU_v, PIV_v, B_v).reshape(org_shape)
+    # The triangular solver uses 64-row tiles. Ragged orders take a
+    # much slower tail path there, so keep them on the panel solver.
+    if m > 256 and m % 64 == 0 and B.dtype == torch.float32:
+        with torch_device_fn.device(B.device):
+            X = _solve_aligned(LU_v, PIV_v, B_v.contiguous())
+    else:
+        X = linalg_lu_solve(LU_v, PIV_v, B_v)
+    X = X.reshape(org_shape)
 
     if out is None:
         return X
