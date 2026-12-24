@@ -771,6 +771,7 @@ from flag_gems.ops.conv3d import conv3d
 from flag_gems.ops.conv_depthwise2d import _conv_depthwise2d
 from flag_gems.ops.conv_depthwise2d_backward import conv_depthwise2d_backward
 from flag_gems.ops.conv_depthwise3d import conv_depthwise3d
+from flag_gems.ops.conv_depthwise3d_backward import conv_depthwise3d_backward
 from flag_gems.ops.conv_tbc import conv_tbc, conv_tbc_out
 from flag_gems.ops.conv_tbc_backward import conv_tbc_backward
 from flag_gems.ops.conv_transpose1d import conv_transpose1d
@@ -807,6 +808,7 @@ from flag_gems.ops.copysign_ import copysign_
 from flag_gems.ops.copysign_backward import copysign_backward
 from flag_gems.ops.corrcoef import corrcoef
 from flag_gems.ops.cos import cos, cos_
+from flag_gems.ops.cos_backward import cos_backward
 from flag_gems.ops.cosh import cosh, cosh_, cosh_out
 from flag_gems.ops.cosh_backward import cosh_backward
 from flag_gems.ops.cosine_embedding_loss import cosine_embedding_loss
@@ -841,6 +843,9 @@ from flag_gems.ops.cudnn_convolution_relu import (
     cudnn_convolution_relu_out,
 )
 from flag_gems.ops.cudnn_convolution_transpose import cudnn_convolution_transpose
+from flag_gems.ops.cudnn_convolution_transpose_backward import (
+    cudnn_convolution_transpose_backward,
+)
 from flag_gems.ops.cudnn_ctc_loss import cudnn_ctc_loss
 from flag_gems.ops.cudnn_grid_sampler import cudnn_grid_sampler, cudnn_grid_sampler_out
 from flag_gems.ops.cudnn_grid_sampler_backward import (
@@ -1617,7 +1622,7 @@ from flag_gems.ops.scalar_tensor import scalar_tensor
 from flag_gems.ops.scaled_grouped_mm import scaled_grouped_mm
 from flag_gems.ops.scaled_mm import scaled_mm, scaled_mm_out
 from flag_gems.ops.scaled_softmax import scaled_softmax_backward, scaled_softmax_forward
-from flag_gems.ops.scatter import scatter, scatter_
+from flag_gems.ops.scatter import scatter, scatter_, scatter_backward
 from flag_gems.ops.scatter_add import scatter_add, scatter_add_
 from flag_gems.ops.scatter_reduce import (
     scatter_reduce,
@@ -1907,6 +1912,7 @@ from flag_gems.ops.tril_backward import tril_backward
 from flag_gems.ops.trilinear import _trilinear, _trilinear_out, trilinear_backward
 from flag_gems.ops.triplet_margin_loss import triplet_margin_loss
 from flag_gems.ops.triu import triu, triu_
+from flag_gems.ops.triu_backward import triu_backward
 from flag_gems.ops.true_divide import true_divide, true_divide_tensor
 from flag_gems.ops.true_divide_ import true_divide_, true_divide_tensor_
 from flag_gems.ops.trunc_ import trunc, trunc_
@@ -1970,6 +1976,7 @@ from flag_gems.ops.vander import vander
 from flag_gems.ops.var import var, var_correction, var_dim
 from flag_gems.ops.var_mean import var_mean
 from flag_gems.ops.vdot import vdot
+from flag_gems.ops.vdot_backward import vdot_backward
 from flag_gems.ops.vector_norm import (
     linalg_vector_norm,
     linalg_vector_norm_backward,
@@ -1992,6 +1999,7 @@ from flag_gems.ops.where import (  # noqa: F401
     where_self,
     where_self_out,
 )
+from flag_gems.ops.where_backward import where_backward
 from flag_gems.ops.xlogy import (
     xlogy,
     xlogy_out,
@@ -2001,6 +2009,7 @@ from flag_gems.ops.xlogy import (
     xlogy_tensor_scalar_out,
 )
 from flag_gems.ops.xlogy_ import xlogy_, xlogy_tensor_scalar_
+from flag_gems.ops.xlogy_backward import xlogy_backward
 from flag_gems.ops.zero import zero, zero_out
 from flag_gems.ops.zero_backward import zero_backward
 from flag_gems.ops.zeros import zero_, zeros
@@ -2671,6 +2680,7 @@ __all__ = [
     "conv3d",
     "conv_depthwise2d_backward",
     "conv_depthwise3d",
+    "conv_depthwise3d_backward",
     "conv_tbc",
     "conv_tbc_backward",
     "conv_tbc_out",
@@ -2695,6 +2705,7 @@ __all__ = [
     "corrcoef",
     "cos",
     "cos_",
+    "cos_backward",
     "cosh",
     "cosh_",
     "cosh_backward",
@@ -2725,6 +2736,7 @@ __all__ = [
     "cudnn_convolution_relu",
     "cudnn_convolution_relu_out",
     "cudnn_convolution_transpose",
+    "cudnn_convolution_transpose_backward",
     "cudnn_ctc_loss",
     "cudnn_grid_sampler",
     "cudnn_grid_sampler_backward",
@@ -3555,6 +3567,7 @@ __all__ = [
     "scatter_",
     "scatter_add",
     "scatter_add_",
+    "scatter_backward",
     "scatter_reduce",
     "scatter_reduce_",
     "scatter_reduce_out",
@@ -3844,6 +3857,7 @@ __all__ = [
     "triplet_margin_loss",
     "triu",
     "triu_",
+    "triu_backward",
     "triu_indices",
     "true_divide",
     "true_divide_",
@@ -3903,6 +3917,7 @@ __all__ = [
     "var_dim",
     "var_mean",
     "vdot",
+    "vdot_backward",
     "vector_norm",
     "version",
     "view_as_complex_copy",
@@ -3914,12 +3929,14 @@ __all__ = [
     "weight_norm_differentiable_backward",
     "weight_norm_interface",
     "weight_norm_interface_backward",
+    "where_backward",
     "where_scalar_other",
     "where_scalar_self",
     "where_self",
     "where_self_out",
     "xlogy",
     "xlogy_",
+    "xlogy_backward",
     "xlogy_out",
     "xlogy_scalar_tensor",
     "xlogy_scalar_tensor_out",
