@@ -75,6 +75,7 @@ def _special_erfcx_backward(grad, x, result):
     n = grad.numel()
     if n:
         with torch_device_fn.device(grad.device):
+            # Grid-stride over 1K tiles to respect the 65535-program limit.
             _special_erfcx_backward_kernel[(min(triton.cdiv(n, 1024), 65535),)](
                 grad,
                 x,

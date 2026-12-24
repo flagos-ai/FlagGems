@@ -30,13 +30,14 @@ class SpecialErfcxBackwardBenchmark(base.Benchmark):
 @pytest.mark.special_erfcx_backward
 @pytest.mark.skipif(
     not getattr(flag_gems.special_erfcx, "attaches_autograd", False),
-    reason="This benchmark measures the generic Triton backward",
+    reason="The benchmark in #12929 measures the generic backward, unavailable with this override",
 )
 def test_special_erfcx_backward():
     bench = SpecialErfcxBackwardBenchmark(
         op_name="special_erfcx_backward",
         torch_op=torch.special.erfcx,
         gems_op=flag_gems.special_erfcx,
+        # The generic erfcx forward supports only FP32.
         dtypes=[torch.float32],
         is_backward=True,
     )
