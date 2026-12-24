@@ -368,7 +368,7 @@ def _run_scalar(t, s):
         arg = int(s)
     block = _block_for(n)
     _ne_scalar_kernel[_grid(n, block)](
-        t,
+        t.contiguous(),
         out,
         arg,
         n,

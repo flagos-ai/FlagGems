@@ -155,8 +155,11 @@ def cast_Char(self, non_blocking=False):
             )
             # Larger blocks cut the discrete-access overhead that dominates the
             # flat path on XPU (measured 0.076x -> 0.24x at 16.7M elements);
-            # keep small inputs on a small block to avoid masking waste.
-            block = min(16384, triton.next_power_of_2(n))
+            # keep small inputs on a small block to avoid masking waste. Cap at
+            # 2048: a wider tile trips ConvertTritonXPUToLLVM on the float ->
+            # int8 lowering ("triton_xpu.unpack reached lowering without a
+            # bufPtr"), the same cap cast_Byte uses.
+            block = min(2048, triton.next_power_of_2(n))
             _cast_char_kernel[(triton.cdiv(n, block),)](src, out, n, 1, BLOCK=block)
         else:
             strides = _infer_dense_strides(tuple(self.size()), self.stride())
@@ -165,9 +168,9 @@ def cast_Char(self, non_blocking=False):
             )
             mult = _uniform_multiple(tuple(self.size()), self.stride(), strides)
             if mult is not None:
-                # 4096 measured fastest for the stride-multiple path
-                # (fp16 0.71x / fp32 0.88x at 512Ki elements).
-                block = min(4096, triton.next_power_of_2(n))
+                # Same 2048 tile cap as the flat path above: wider tiles fail to
+                # lower for floating-point sources on this backend.
+                block = min(2048, triton.next_power_of_2(n))
                 _cast_char_kernel[(triton.cdiv(n, block),)](
                     src, out, n, mult, BLOCK=block
                 )

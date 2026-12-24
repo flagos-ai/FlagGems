@@ -294,7 +294,6 @@ def _flat_scalar_launch(a, out, s, n):
 
 
 def _bcast_args(shape, sa, sb):
-    # Kernels peel off the trailing dimensions before using the leading index.
     dims = list(shape)
     asts = list(sa)
     bsts = list(sb)
