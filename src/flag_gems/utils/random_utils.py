@@ -64,19 +64,40 @@ def philox_backend_seed_offset(increment, generator=None):
         else:
             generator = torch_device_fn.default_generators[device]
     state_copy = generator.get_state()
+    state_view = state_copy.view(torch.int64)
+    aligned_increment = (increment + 3) // 4 * 4
     # TODO[kunlunxin]: we will upgrade torch version in 2025.04
     if flag_gems.vendor_name in ("kunlunxin", "aipu"):
-        c0, c1 = state_copy.view(torch.int64)[-2], state_copy.view(torch.int64)[-1]
+        c0, c1 = state_view[-2], state_view[-1]
+        seed, offset = int(c0), int(c1)
+        c1 += aligned_increment
     elif flag_gems.vendor_name == "spacemit":
-        state_view = state_copy.view(torch.int64)
         c0 = state_view[-2].item()
         c1 = state_view[-1].item()
+        seed, offset = int(c0), int(c1)
+        state_view[-1] = offset + aligned_increment
+    elif state_view.numel() == 2:
+        c0, c1 = state_view
+        seed, offset = int(c0), int(c1)
+        c1 += aligned_increment
+    elif state_view.numel() >= 627:
+        # 5056-byte MT19937 generator state (632 int64 slots, e.g. CPU or
+        # FlagOS PrivateUse1 Generator): slot 0 stores uint64 the_initial_seed
+        # and slots 3..626 store state[0..623] whose low 32 bits survive
+        # get_state()/set_state() round-trips without breaking MT19937
+        # left/seeded/next invariants.
+        seed = int(state_view[0])
+        lo = int(state_view[625]) & 0xFFFFFFFF
+        hi = int(state_view[626]) & 0xFFFFFFFF
+        uoffset = (hi << 32) | lo
+        offset = uoffset - (1 << 64) if uoffset >= (1 << 63) else uoffset
+        new_uoffset = (uoffset + aligned_increment) & 0xFFFFFFFFFFFFFFFF
+        state_view[625] = new_uoffset & 0xFFFFFFFF
+        state_view[626] = (new_uoffset >> 32) & 0xFFFFFFFF
     else:
-        c0, c1 = state_copy.view(torch.int64)
-
-    seed, offset = int(c0), int(c1)
-    increment = (increment + 3) // 4 * 4
-    c1 += increment
+        c0, c1 = state_view[-2], state_view[-1]
+        seed, offset = int(c0), int(c1)
+        c1 += aligned_increment
     # get_state returns a new tensor, so it needs set_state to update the actual generator state.
     generator.set_state(state_copy)
     return seed, offset
