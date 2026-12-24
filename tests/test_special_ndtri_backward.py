@@ -28,8 +28,17 @@ needs_generic = pytest.mark.skipif(
 _DTYPES = [torch.float32] + ([torch.float64] if utils.fp64_is_supported else [])
 
 
-def _check_backward(x, grad, *, dispatch=False):
+def _quantile_reference(x):
+    # The derivative magnifies a one-ulp quantile error in the tails. Keep
+    # the reference in double precision even on devices without FP64.
     ref = utils.to_reference(x.detach(), True)
+    if ref.dtype != torch.float64:
+        return ref.to(device="cpu", dtype=torch.float64)
+    return ref
+
+
+def _check_backward(x, grad, *, dispatch=False):
+    ref = _quantile_reference(x)
     ref.requires_grad_(True)
     expected = torch.autograd.grad(torch.special.ndtri(ref), ref, grad.to(ref))[0]
 
@@ -105,7 +114,7 @@ def test_special_ndtri_backward_tail():
     x = torch.tensor(
         [1e-12, 1e-20, 1e-38], dtype=torch.float32, device=flag_gems.device
     )
-    ref = utils.to_reference(x, True).requires_grad_()
+    ref = _quantile_reference(x).requires_grad_()
     expected = torch.autograd.grad(torch.special.ndtri(ref).sum(), ref)[0]
     x.requires_grad_()
     actual = torch.autograd.grad(flag_gems.special_ndtri(x).sum(), x)[0]

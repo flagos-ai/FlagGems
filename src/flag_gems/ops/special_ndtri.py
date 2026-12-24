@@ -52,7 +52,7 @@ def _ndtri_math(p):
         return tl_extra_shim.normcdfinv(p.to(tl.float64)).to(p.dtype)
 
     # fp32 rational approximation (Acklam). The branch split is moved from
-    # 0.02425 to 0.1 because the measured fp32 error of the central rational
+    # 0.02425 to 0.125 because the measured fp32 error of the central rational
     # branch reaches ~9e-5 near its boundary, while the symmetric tail branch
     # stays at ~1e-6 all the way out to p = 1e-10..1e-38.
     # symmetric tail: work on pp = min(p, 1 - p) so a single log covers both
@@ -61,20 +61,24 @@ def _ndtri_math(p):
     pp = tl.where(lo, p, 1.0 - p)
     s = tl.where(lo, 1.0, -1.0)
     q = tl.sqrt(-2.0 * tl.log(pp))
-    num = -7.784894002430293e-03
-    num = -3.223964580411365e-01 + num * q
-    num = -2.400758277161838e00 + num * q
-    num = -2.549732539343734e00 + num * q
-    num = 4.374664141464968e00 + num * q
-    num = 2.938163982698783e00 + num * q
-    den = 7.784695709041462e-03
-    den = 3.224671290700398e-01 + den * q
-    den = 2.445134137142996e00 + den * q
-    den = 3.754408661907416e00 + den * q
-    den = 1.0 + den * q
-    tail = s * num / den
+    # Recenter Acklam's tail R(q) at q=3. For h=q-3 the same rational
+    # function is R(q) = (R(3) + 3) - q + h*C(h)/D(h), with D(0)=1.
+    # Evaluating only the small correction as a quotient limits rounding
+    # error before the VJP exponentiates the squared quantile.
+    h = q - 3.0
+    corr = -4.547324517076378e-09
+    corr = -0.0001258008238420321 + corr * h
+    corr = -0.005766941561212377 + corr * h
+    corr = -0.05748548238773403 + corr * h
+    corr = -0.140956704723239 + corr * h
+    den = 0.0001785210180954322
+    den = 0.009537166846503634 + den * h
+    den = 0.1322669289941616 + den * h
+    den = 0.641475584443684 + den * h
+    den = 1.0 + den * h
+    tail = s * ((0.7133796621733375 - q) + h * (corr / den))
 
-    # central branch for |p - 1/2| <= 0.4
+    # central branch for |p - 1/2| <= 0.375
     d = p - 0.5
     r = d * d
     cnum = -3.969683028665376e01
@@ -91,7 +95,7 @@ def _ndtri_math(p):
     cden = 1.0 + cden * r
     cen = cnum * d / cden
 
-    x = tl.where((p >= 0.1) & (p <= 0.9), cen, tail)
+    x = tl.where((p >= 0.125) & (p <= 0.875), cen, tail)
     # neither rational form reaches the exact end points by itself
     x = tl.where(p == 0.0, _NINF, x)
     x = tl.where(p == 1.0, _INF, x)
