@@ -720,6 +720,14 @@ def scaled_dot_product_cudnn_attention_backward(
             "does not support varlen"
         )
     lse = logsumexp.squeeze(-1) if logsumexp.ndim == 4 else logsumexp
+    # Dense callers can supply dO with the head and sequence axes swapped
+    # relative to the saved output. Keep the normal layout when ambiguous.
+    if (
+        grad_out.ndim == 4
+        and grad_out.shape != out.shape
+        and grad_out.transpose(1, 2).shape == out.shape
+    ):
+        grad_out = grad_out.transpose(1, 2)
     grad_out_bshd = grad_out.permute(0, 2, 1, 3).contiguous()
     query_bshd = query.permute(0, 2, 1, 3).contiguous()
     key_bshd = key.permute(0, 2, 1, 3).contiguous()

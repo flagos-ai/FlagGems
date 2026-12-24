@@ -1515,6 +1515,9 @@ def test_scaled_dot_product_cudnn_attention_backward_dense_empty_cumseq(dtype):
         )
 
     for got, ref in zip(backward(cum_q, cum_k), backward(None, None)):
+        if flag_gems.vendor_name == "kunlunxin" and utils.TO_CPU:
+            # Both calls run on device. gems_assert_close moves only got to CPU.
+            ref = ref.cpu()
         utils.gems_assert_close(got, ref, dtype, equal_nan=True)
 
 
