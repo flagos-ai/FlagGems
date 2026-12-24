@@ -81,26 +81,31 @@ def floating_to_uint(x, descending: tl.constexpr = False):
     udtype = get_int_t(num_bits, False)
     ux = x.to(udtype, bitcast=True)
 
+    # torch's sort treats -0.0 and +0.0 as equal, so both must map to the same
+    # radix key. Canonicalise the negative-zero bit pattern with a bitwise
+    # comparison: a float comparison cannot be used because the backend
+    # miscompiles `-0.0 == 0`.
+    neg_zero = tl.full((), value=one_zeros(num_bits), dtype=udtype)
+    ux = tl.where(ux == neg_zero, tl.full((), value=0, dtype=udtype), ux)
+
     sign_bit_mask_v: tl.constexpr = one_zeros(num_bits)
     sign_bit_mask = tl.full((), value=sign_bit_mask_v, dtype=udtype)
-    all_ones = sign_bit_mask | tl.full((), value=zero_ones(num_bits), dtype=udtype)
-    # Ascending order key: 1000...0 for positive, 1111...1 for negative.
-    negative = (ux & sign_bit_mask) != 0
-    key = tl.where(negative, ux ^ all_ones, ux ^ sign_bit_mask)
-    # torch's stable sort treats -0.0 and +0.0 as equal and keeps their input
-    # order (both ascending and descending); map both onto the +0.0 key.  Test
-    # the raw bits: on XPU a floating `x == 0` flushes subnormals and would
-    # otherwise also canonicalize tiny/2 and -tiny/2 onto the zero key.
-    key = tl.where(ux == 0, sign_bit_mask, key)
-    key = tl.where(ux == sign_bit_mask, sign_bit_mask, key)
-    # Every NaN compares greater than +inf and equal to every other NaN, so a
-    # canonical maximum key keeps the stable order among NaNs.  Without this,
-    # a negative NaN (sign bit set) would sort as the smallest value.
-    key = tl.where(x != x, all_ones, key)
-    # Descending is the exact reverse of the ascending key order.
+    rshift_bits = tl.full((), value=num_bits - 1, dtype=udtype)
+    all_ones = ~tl.full((), value=0, dtype=udtype)
+    mask = tl.where((ux >> rshift_bits) != 0, all_ones, sign_bit_mask)
     if descending:
-        key = key ^ all_ones
-    return key.to(udtype, bitcast=True)
+        out = ux ^ (~mask)
+    else:
+        out = ux ^ mask
+    # All NaNs compare equal in torch's sort and are placed after every number
+    # ascending (before every number descending), so they need one extreme key
+    # regardless of their sign bit.
+    is_nan = x != x
+    if descending:
+        out = tl.where(is_nan, tl.full((), value=0, dtype=udtype), out)
+    else:
+        out = tl.where(is_nan, all_ones, out)
+    return out.to(udtype, bitcast=True)
 
 
 @triton.jit
