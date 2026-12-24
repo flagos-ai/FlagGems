@@ -322,3 +322,37 @@ def test_fused_rms_norm_backward_no_weight(shape, dtype):
     assert res_dx.dtype == dtype
     assert res_dx.shape == inp.shape
     utils.gems_assert_close(res_dx, ref_dx, dtype)
+
+
+@pytest.mark.fused_rms_norm
+@pytest.mark.fused_rms_norm_backward
+@pytest.mark.parametrize("width", [4097, 8193])
+@pytest.mark.parametrize("has_weight", [False, True])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_fused_rms_norm_wide_row_boundary(width, has_weight, dtype):
+    # Independent high-precision CPU reference; non-divisible widths cover
+    # the last partial block in both forward and backward.
+    x = torch.randn((3, width), dtype=dtype, device=flag_gems.device)
+    weight = (
+        torch.randn(width, dtype=dtype, device=flag_gems.device) if has_weight else None
+    )
+    dy = torch.randn_like(x)
+    x_ref = x.cpu().double()
+    w_ref = weight.cpu().double() if has_weight else None
+    dy_ref = dy.cpu().double()
+    inv = torch.rsqrt(x_ref.square().mean(-1) + 1e-5)
+    norm = x_ref * inv[:, None]
+    expected = norm * w_ref if has_weight else norm
+    out, rstd = flag_gems._fused_rms_norm(x, [width], weight, 1e-5)
+    utils.gems_assert_close(out, expected, dtype)
+    utils.gems_assert_close(rstd, inv, torch.float32)
+    dx, dw = flag_gems._fused_rms_norm_backward(
+        dy, x, [width], rstd, weight, (True, has_weight)
+    )
+    g = dy_ref * w_ref if has_weight else dy_ref
+    dx_ref = (g - norm * (norm * g).mean(-1, keepdim=True)) * inv[:, None]
+    utils.gems_assert_close(dx, dx_ref, dtype)
+    if has_weight:
+        utils.gems_assert_close(dw, (dy_ref * norm).sum(0), dtype, reduce_dim=3)
+    else:
+        assert dw is None
