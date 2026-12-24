@@ -1049,6 +1049,36 @@ def test_foreach_pow_signed_zero_raw_witness():
 
 
 @pytest.mark.foreach_pow
+@pytest.mark.foreach_pow_scalar
+@pytest.mark.parametrize("dtype", _POW_SPECIAL_DTYPES)
+def test_foreach_pow_underflow_signed_zero(dtype):
+    # Finite negative bases also produce -0 after the *storage* cast for odd
+    # powers. A repair limited to input -0 or infinite bases would miss these.
+    if dtype == torch.float64:
+        # Isolate the storage-sign contract from the existing FP32 opmath
+        # conversion: these finite bases are exactly representable in FP32,
+        # while their fifteenth powers underflow even in FP64.
+        tiny, huge, odd = 2.0**-100, 2.0**100, 15.0
+    else:
+        tiny, huge, odd = torch.finfo(dtype).tiny, torch.finfo(dtype).max, 3.0
+    for magnitude, exponent in ((tiny, odd), (huge, -odd)):
+        cpu = torch.tensor([-magnitude, magnitude] * 4, dtype=dtype)
+        actual = _gems("_foreach_pow.Scalar")([cpu.to(flag_gems.device)], exponent)[0]
+        expected = torch._foreach_pow([cpu], exponent)[0]
+        assert torch.all(expected == 0)
+        utils.gems_assert_equal(actual, expected)
+        utils.gems_assert_equal(_pow_raw_bits(actual), _pow_raw_bits(expected))
+    exponents = torch.tensor([odd, odd + 1, odd + 2, odd + 3] * 2, dtype=dtype)
+    expected = torch._foreach_pow(-tiny, [exponents])[0]
+    actual = _gems("_foreach_pow.ScalarAndTensor")(
+        -tiny, [exponents.to(flag_gems.device)]
+    )[0]
+    assert torch.all(expected == 0)
+    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_equal(_pow_raw_bits(actual), _pow_raw_bits(expected))
+
+
+@pytest.mark.foreach_pow
 def test_foreach_pow_bounded_launch_contract():
     # Host-side metadata only: no huge device allocations or fault replay.
     module = importlib.import_module("flag_gems.ops._foreach_binary")
