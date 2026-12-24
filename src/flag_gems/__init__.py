@@ -2754,9 +2754,32 @@ _FULL_CONFIG = (
         None,
         (AUTOGRAD_BACKEND_DISPATCH_KEY,) if polygamma_ is _ops.polygamma_ else (),
     ),
-    ("pow.Scalar", pow_scalar),
-    ("pow.Tensor_Scalar", pow_tensor_scalar),
-    ("pow.Tensor_Tensor", pow_tensor_tensor),
+    (
+        "pow.Scalar",
+        pow_scalar,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if pow_scalar is _ops.pow_scalar else (),
+    ),
+    (
+        "pow.Tensor_Scalar",
+        pow_tensor_scalar,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if pow_tensor_scalar is _ops.pow_tensor_scalar
+            else ()
+        ),
+    ),
+    (
+        "pow.Tensor_Tensor",
+        pow_tensor_tensor,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if pow_tensor_tensor is _ops.pow_tensor_tensor
+            else ()
+        ),
+    ),
     ("pow_.Scalar", pow_tensor_scalar_),
     ("pow_.Tensor", pow_tensor_tensor_),
     ("prelu", prelu),
