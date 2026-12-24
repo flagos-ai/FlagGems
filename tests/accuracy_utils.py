@@ -18,11 +18,10 @@ import random
 from contextlib import contextmanager
 from pathlib import Path
 
+import flag_gems
 import numpy as np
 import pytest
 import torch
-
-import flag_gems
 
 from .conftest import QUICK_MODE, TO_CPU
 from .kernelgen_test_utils import fp8_is_supported as _fp8_compiles_on_device
@@ -461,16 +460,19 @@ def to_cpu(res, ref):
 def gems_assert_close(
     res, ref, dtype, equal_nan=False, reduce_dim=1, atol=1e-4, *, torch_tolerances=None
 ):
-    if torch_tolerances is None:
-        res = to_cpu(res, ref)
+    # Preserve explicitly requested native Torch tolerances (including its
+    # defaults) and the original reference dtype, without changing the usual
+    # project comparison path.
+    if torch_tolerances is not None:
+        assert res.dtype == (torch.float32 if dtype is None else dtype)
+        rtol, torch_atol = torch_tolerances
+        torch.testing.assert_close(
+            res, ref, rtol=rtol, atol=torch_atol, equal_nan=equal_nan
+        )
+        return
+    res = to_cpu(res, ref)
     flag_gems.testing.assert_close(
-        res,
-        ref,
-        dtype,
-        equal_nan=equal_nan,
-        reduce_dim=reduce_dim,
-        atol=atol,
-        torch_tolerances=torch_tolerances,
+        res, ref, dtype, equal_nan=equal_nan, reduce_dim=reduce_dim, atol=atol
     )
 
 

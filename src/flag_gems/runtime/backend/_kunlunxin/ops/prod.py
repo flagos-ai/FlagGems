@@ -557,6 +557,10 @@ def prod(inp, *, dtype=None):
     logger.debug("GEMS_KUNLUNXIN PROD")
     if inp.is_complex() or (dtype is not None and dtype.is_complex):
         return complex_reduction(inp, None, False, dtype=dtype, operation="prod")
+    if dtype is torch.bool:
+        from .sum import _reduce_bool
+
+        return _reduce_bool(inp, product=True)
     if dtype is None:
         dtype = torch.int64 if not inp.dtype.is_floating_point else inp.dtype
     numel = inp.numel()
@@ -581,6 +585,10 @@ def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS_KUNLUNXIN PROD_DIM")
     if inp.is_complex() or (dtype is not None and dtype.is_complex):
         return complex_reduction(inp, dim, keepdim, dtype=dtype, operation="prod")
+    if dtype is torch.bool:
+        from .sum import _reduce_bool
+
+        return _reduce_bool(inp, dim, keepdim, product=True)
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     if dtype is None:
         dtype = torch.int64 if not inp.dtype.is_floating_point else inp.dtype

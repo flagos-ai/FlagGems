@@ -20,14 +20,13 @@ import sys
 from contextlib import contextmanager
 from datetime import datetime
 
+import flag_gems
 import pytest
 import torch
 
 # TODO(Qiming): Try remove this line
 # import torch  # noqa: F401
 import yaml
-
-import flag_gems
 from flag_gems.cli_override import add_override_arguments, apply_overrides_from_args
 from flag_gems.testing.reference import validate_ref_as_candidate_options
 

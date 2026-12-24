@@ -94,6 +94,24 @@ def _complex_product(ar, ai, av, br, bi, bv):
     return real, imag, av | bv
 
 
+@triton.jit
+def _cast_real_component(
+    real, imag, TARGET_DTYPE: tl.constexpr, ACC_DTYPE: tl.constexpr
+):
+    if TARGET_DTYPE == tl.int1:
+        return ((real != 0) | (imag != 0)).to(ACC_DTYPE)
+    elif TARGET_DTYPE == tl.uint8:
+        # c10::convert<uint8_t> converts the real component through int64
+        # to avoid backend-dependent negative float -> unsigned casts.
+        return real.to(tl.int64).to(tl.uint8).to(ACC_DTYPE)
+    elif TARGET_DTYPE == tl.float16 or TARGET_DTYPE == tl.bfloat16:
+        # c10::Half/BFloat16 constructors take float. Preserve the
+        # intermediate rounding when the source component is FP64.
+        return real.to(tl.float32).to(TARGET_DTYPE).to(ACC_DTYPE)
+    else:
+        return real.to(TARGET_DTYPE).to(ACC_DTYPE)
+
+
 @libentry()
 @triton.jit
 def _reduce_complex_tile(
@@ -116,10 +134,12 @@ def _reduce_complex_tile(
     PRODUCT: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    SEPARATE_TAIL: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
-    split = pid % SPLIT
-    rows = (pid // SPLIT) * BLOCK_M + tl.arange(0, BLOCK_M)
+    grid_split = SPLIT - 1 if SEPARATE_TAIL else SPLIT
+    split = pid % grid_split
+    rows = (pid // grid_split) * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = split * BLOCK_N + tl.arange(0, BLOCK_N)
     row_offset = _strided_offset(rows, ROW_SHAPE, ROW_STRIDES)
     col_offset = _strided_offset(cols, RED_SHAPE, RED_STRIDES)
@@ -139,18 +159,7 @@ def _reduce_complex_tile(
         imag = -imag
     acc_dtype: tl.constexpr = partial.dtype.element_ty
     if FIRST_STAGE:
-        if TARGET_DTYPE == tl.int1:
-            real = ((real != 0) | (imag != 0)).to(acc_dtype)
-        elif TARGET_DTYPE == tl.uint8:
-            # c10::convert<uint8_t> converts the real component through int64
-            # to avoid backend-dependent negative float -> unsigned casts.
-            real = real.to(tl.int64).to(tl.uint8).to(acc_dtype)
-        elif TARGET_DTYPE == tl.float16 or TARGET_DTYPE == tl.bfloat16:
-            # c10::Half/BFloat16 constructors take float. Preserve the
-            # intermediate rounding when the source component is FP64.
-            real = real.to(tl.float32).to(TARGET_DTYPE).to(acc_dtype)
-        else:
-            real = real.to(TARGET_DTYPE).to(acc_dtype)
+        real = _cast_real_component(real, imag, TARGET_DTYPE, acc_dtype)
         if OUTPUT_COMPLEX:
             imag = imag.to(TARGET_DTYPE).to(acc_dtype)
     else:
@@ -192,6 +201,58 @@ def _reduce_complex_tile(
 
 @libentry()
 @triton.jit
+def _xpu_copy_singleton_partial(
+    source,
+    partial,
+    M,
+    N,
+    SPLIT,
+    ROW_SHAPE: tl.constexpr,
+    ROW_STRIDES: tl.constexpr,
+    RED_SHAPE: tl.constexpr,
+    RED_STRIDES: tl.constexpr,
+    INPUT_COMPLEX: tl.constexpr,
+    OUTPUT_COMPLEX: tl.constexpr,
+    INPUT_CONJ: tl.constexpr,
+    INPUT_NEG: tl.constexpr,
+    FIRST_STAGE: tl.constexpr,
+    TARGET_DTYPE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # The singleton is already a complete partial. Move one real/imag
+    # pair per row, using the same one-dimensional tiles as short rows.
+    # A 2-D [1, 1] lowering exceeds the Kunlun compiler's uni_sram limit.
+    rows = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    valid = rows < M
+    last = tl.full((BLOCK,), 0, tl.int64) + (N - 1)
+    offsets = _strided_offset(rows, ROW_SHAPE, ROW_STRIDES) + _strided_offset(
+        last, RED_SHAPE, RED_STRIDES
+    )
+    if INPUT_COMPLEX:
+        offsets = 2 * offsets
+    real = tl.load(source + offsets, valid, other=0)
+    if INPUT_COMPLEX and (OUTPUT_COMPLEX or (FIRST_STAGE and TARGET_DTYPE == tl.int1)):
+        imag = tl.load(source + offsets + 1, valid, other=0)
+        if INPUT_CONJ:
+            imag = -imag
+    else:
+        imag = tl.full((BLOCK,), 0, real.dtype)
+    if INPUT_NEG:
+        real, imag = -real, -imag
+    acc_dtype: tl.constexpr = partial.dtype.element_ty
+    if FIRST_STAGE:
+        real = _cast_real_component(real, imag, TARGET_DTYPE, acc_dtype)
+        if OUTPUT_COMPLEX:
+            imag = imag.to(TARGET_DTYPE).to(acc_dtype)
+    if not OUTPUT_COMPLEX:
+        imag = tl.full((BLOCK,), 0, acc_dtype)
+    destination = 2 * (rows * SPLIT + SPLIT - 1)
+    tl.store(partial + destination, real, valid)
+    tl.store(partial + destination + 1, imag, valid)
+
+
+@libentry()
+@triton.jit
 def _xpu_short_complex_rows(
     source,
     partial,
@@ -203,27 +264,41 @@ def _xpu_short_complex_rows(
     CONJ: tl.constexpr,
     NEG: tl.constexpr,
     PRODUCT: tl.constexpr,
+    OUTPUT_COMPLEX: tl.constexpr,
+    FIRST_STAGE: tl.constexpr,
+    TARGET_DTYPE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     # On XPU a padded tuple reduction can drop non-leading values of a
-    # short conjugated row. Vectorize across rows, folding only live columns.
+    # short row. Vectorize across rows, folding only live columns. Partial
+    # inputs already have the accumulator dtype; do not cast them again.
     rows = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     active = rows < M
     offset = 2 * _strided_offset(rows, ROW_SHAPE, ROW_STRIDES)
-    real = tl.full((BLOCK,), 0, tl.float32)
-    imag = tl.full((BLOCK,), 0, tl.float32)
+    acc_dtype: tl.constexpr = partial.dtype.element_ty
+    real = tl.full((BLOCK,), 0, acc_dtype)
+    imag = tl.full((BLOCK,), 0, acc_dtype)
     for col in tl.static_range(WIDTH):
         address = source + offset + 2 * col * STRIDE
         a = tl.load(address, active, other=0)
-        b = tl.load(address + 1, active, other=0)
-        if CONJ:
-            b = -b
+        if OUTPUT_COMPLEX or (FIRST_STAGE and TARGET_DTYPE == tl.int1):
+            b = tl.load(address + 1, active, other=0)
+            if CONJ:
+                b = -b
+        else:
+            b = tl.full((BLOCK,), 0, tl.float32)
         if NEG:
             a, b = -a, -b
+        if FIRST_STAGE and not OUTPUT_COMPLEX:
+            a = _cast_real_component(a, b, TARGET_DTYPE, acc_dtype)
+            b = tl.full((BLOCK,), 0, acc_dtype)
         if col == 0:
             real, imag = a, b
         elif PRODUCT:
-            real, imag = real * a - imag * b, real * b + imag * a
+            if OUTPUT_COMPLEX:
+                real, imag = real * a - imag * b, real * b + imag * a
+            else:
+                real = real * a
         else:
             real, imag = real + a, imag + b
     tl.store(partial + 2 * rows, real, active)
@@ -274,6 +349,9 @@ def _finish_complex_reduction(
     if OUTPUT_COMPLEX:
         tl.store(output + 2 * index, real, valid)
         tl.store(output + 2 * index + 1, imag, valid)
+    elif tl.constexpr(output.dtype.element_ty == tl.int1):
+        # A non-zero count is true even when its low byte is zero.
+        tl.store(output + index, real != 0, valid)
     else:
         tl.store(output + index, real, valid)
 
@@ -389,31 +467,63 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
                     partial = torch.empty(
                         (M, split, 2), dtype=acc_dtype, device=inp.device
                     )
-                    if (
+                    short_input_row = (
                         xpu
                         and first_stage
-                        and inp.dtype == dtype == torch.complex64
-                        and M > 1
+                        and inp.dtype == torch.complex64
+                        # Cast each live element before folding, including
+                        # both components when converting to bool.
+                        and dtype
+                        in (
+                            torch.complex64,
+                            torch.float32,
+                            torch.int16,
+                            torch.uint8,
+                            torch.bool,
+                        )
+                        # A single complex row can lose its non-leading
+                        # lane. For prod, fold exactly one pair so association
+                        # is unchanged.
+                        and (
+                            M > 1 or (dtype == torch.complex64 and (xpu_sum or N == 2))
+                        )
                         and len(red_shape) == 1
                         and 2 <= N <= 8
-                    ):
+                    )
+                    # A pair needs exactly one product combine, without
+                    # padded tuple lanes or a change in association.
+                    short_partial_row = (
+                        xpu
+                        and not first_stage
+                        and (stage_n == 2 or (xpu_sum and 2 <= stage_n <= 8))
+                    )
+                    if short_input_row or short_partial_row:
                         _xpu_short_complex_rows[(triton.cdiv(M, 128),)](
                             source,
                             partial,
                             M,
                             row_shape,
                             row_strides,
-                            WIDTH=N,
+                            WIDTH=stage_n,
                             STRIDE=red_strides[0],
-                            CONJ=inp.is_conj(),
-                            NEG=inp.is_neg(),
+                            CONJ=inp.is_conj() if first_stage else False,
+                            NEG=inp.is_neg() if first_stage else False,
                             PRODUCT=operation == "prod",
+                            OUTPUT_COMPLEX=dtype.is_complex,
+                            FIRST_STAGE=first_stage,
+                            TARGET_DTYPE=_TRITON_DTYPE[component_dtype],
                             BLOCK=128,
                             num_warps=4,
                             enable_fp_fusion=False,
                         )
                         break
-                    _reduce_complex_tile[(triton.cdiv(M, block_m) * split,)](
+                    # XPU can include padded lanes when a tiled reduction
+                    # has just one valid element. Write that last partial
+                    # separately, without padding; the row stride stays SPLIT.
+                    separate_tail = xpu and split > 1 and stage_n % _BLOCK_N == 1
+                    row_blocks = triton.cdiv(M, block_m)
+                    full_tiles = split - 1 if separate_tail else split
+                    _reduce_complex_tile[(row_blocks * full_tiles,)](
                         source,
                         partial,
                         M,
@@ -433,10 +543,32 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
                         XPU_SUM=xpu_sum,
                         BLOCK_M=block_m,
                         BLOCK_N=_BLOCK_N,
+                        SEPARATE_TAIL=separate_tail,
                         num_warps=4,
                         enable_fp_fusion=False,
                         **tile_options,
                     )
+                    if separate_tail:
+                        _xpu_copy_singleton_partial[(triton.cdiv(M, 128),)](
+                            source,
+                            partial,
+                            M,
+                            stage_n,
+                            split,
+                            row_shape,
+                            row_strides,
+                            red_shape,
+                            red_strides,
+                            INPUT_COMPLEX=inp.is_complex() if first_stage else True,
+                            OUTPUT_COMPLEX=dtype.is_complex,
+                            INPUT_CONJ=inp.is_conj() if first_stage else False,
+                            INPUT_NEG=inp.is_neg() if first_stage else False,
+                            FIRST_STAGE=first_stage,
+                            TARGET_DTYPE=_TRITON_DTYPE[component_dtype],
+                            BLOCK=128,
+                            num_warps=4,
+                            enable_fp_fusion=False,
+                        )
                     if split == 1:
                         break
                     source = partial

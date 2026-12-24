@@ -21,6 +21,7 @@ from .accuracy_utils import (
     FLOAT_DTYPES,
     POINTWISE_SHAPES,
     gems_assert_close,
+    gems_assert_equal,
     to_reference,
 )
 
@@ -54,3 +55,12 @@ def test_rsub_scalar(shape, dtype):
     res_out = flag_gems.rsub_scalar(inp1, inp2)
 
     gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.rsub
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+def test_evas_rsub_wide_integer():
+    x = torch.tensor([-(2**42) + 3, -1, 0, 2**37 + 5])
+    y = torch.tensor([7, -5, 3, -9])
+    actual = flag_gems.rsub_tensor(x.to(flag_gems.device), y.to(flag_gems.device))
+    gems_assert_equal(actual, torch.rsub(x, y))
