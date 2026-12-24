@@ -390,14 +390,28 @@ def _unpack4(v, DT: tl.constexpr):
     )
 
 
+_ASCEND_PACK_SIGNED_LANE = tl.constexpr(_runtime_device.vendor_name == "ascend")
+
+
+@triton.jit
+def _pack_lane16(v):
+    # Ascend can sign-extend the widened 16-bit bitcast even when the source
+    # is declared unsigned. Clear every bit above the original lane explicitly
+    # (as in the existing Ascend masked-scatter packing), before combining
+    # adjacent lanes. Other backends retain their original widening.
+    if _ASCEND_PACK_SIGNED_LANE:
+        return v.to(tl.int16, bitcast=True).to(tl.int64) & 0xFFFF
+    return v.to(tl.uint16, bitcast=True).to(tl.int64)
+
+
 @triton.jit
 def _pack4(a, b, c, d):
     """Inverse of :func:`_unpack4`; the four values must be 16 bits wide."""
     return (
-        a.to(tl.uint16, bitcast=True).to(tl.int64)
-        | (b.to(tl.uint16, bitcast=True).to(tl.int64) << 16)
-        | (c.to(tl.uint16, bitcast=True).to(tl.int64) << 32)
-        | (d.to(tl.uint16, bitcast=True).to(tl.int64) << 48)
+        _pack_lane16(a)
+        | (_pack_lane16(b) << 16)
+        | (_pack_lane16(c) << 32)
+        | (_pack_lane16(d) << 48)
     )
 
 
@@ -611,10 +625,10 @@ def _binary_unpack4(v, DT: tl.constexpr):
 def _binary_pack4(a, b, c, d):
     """Inverse of :func:`_binary_unpack4`; the four values are 16 bits wide."""
     return (
-        a.to(tl.uint16, bitcast=True).to(tl.int64)
-        | (b.to(tl.uint16, bitcast=True).to(tl.int64) << 16)
-        | (c.to(tl.uint16, bitcast=True).to(tl.int64) << 32)
-        | (d.to(tl.uint16, bitcast=True).to(tl.int64) << 48)
+        _pack_lane16(a)
+        | (_pack_lane16(b) << 16)
+        | (_pack_lane16(c) << 32)
+        | (_pack_lane16(d) << 48)
     )
 
 
