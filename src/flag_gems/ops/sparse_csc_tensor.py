@@ -44,7 +44,6 @@ import triton.language as tl
 logger = logging.getLogger(__name__)
 
 _BLOCK_ELEMS = 1024
-_MAX_BLOCK = 4096
 
 # Bound method / constant hoists. The size-supplied path is pure host dispatch
 # between two CUDA events, so an avoided attribute lookup is the only lever
@@ -54,18 +53,22 @@ _FLOAT32 = torch.float32
 
 
 @triton.jit
-def _plain_max_kernel(ptr, out_ptr, n, BLOCK: tl.constexpr):
+def _plain_max_kernel(ptr, out_ptr, n, n_iter, BLOCK: tl.constexpr):
     """Running max over a non-negative index buffer, folded onto ``out_ptr[0]``.
 
-    Only used by the size-inference overload. ``other=-1`` is the identity for
-    the maximum of a non-negative index range, so fully masked programs write
-    a harmless ``-1``.
+    Only used by the size-inference overload. Every block reuses the caller's
+    out buffer with a running maximum so the reduction needs no atomics; the
+    single-program loop keeps the whole index buffer covered. ``other=-1`` is
+    the identity for the maximum of a non-negative index range, so masked lanes
+    never lower the result.
     """
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n
-    x = tl.load(ptr + offs, mask=mask, other=-1).to(tl.int64)
-    tl.atomic_max(out_ptr, tl.max(x, axis=0))
+    acc = tl.full([BLOCK], -1, tl.int64)
+    for i in range(n_iter):
+        offs = i * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n
+        x = tl.load(ptr + offs, mask=mask, other=-1).to(tl.int64)
+        acc = tl.maximum(acc, x)
+    tl.store(out_ptr + tl.arange(0, 1), tl.max(acc, axis=0, keep_dims=True))
 
 
 def _infer_size(ccol_indices, row_indices, values):
@@ -88,8 +91,8 @@ def _infer_size(ccol_indices, row_indices, values):
     batch = tuple(values.shape[:-1])
     flat = row_indices.reshape(-1)
     acc = torch.full((1,), -1, dtype=torch.int64, device=flat.device)
-    grid = (min(triton.cdiv(n, _BLOCK_ELEMS), _MAX_BLOCK),)
-    _plain_max_kernel[grid](flat, acc, n, BLOCK=_BLOCK_ELEMS)
+    n_iter = triton.cdiv(n, _BLOCK_ELEMS)
+    _plain_max_kernel[(1,)](flat, acc, n, n_iter, BLOCK=_BLOCK_ELEMS)
     rows = int(acc.item()) + 1
     del acc
     return list(batch) + [rows, cols]

@@ -122,7 +122,7 @@ def _flat_path_ok(t):
 
 
 def i0(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME I0")
+    logger.debug("GEMS_ENFLAME_GCU400 I0")
     if x.device.type != flag_gems.device:
         raise ValueError(f"i0: input tensor must be on {flag_gems.device} device")
     if not _flat_path_ok(x):
@@ -135,7 +135,7 @@ def i0(x: torch.Tensor):
 
 
 def i0_out(x: torch.Tensor, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME I0_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 I0_OUT")
     if x.device.type != flag_gems.device or out.device.type != flag_gems.device:
         raise ValueError(
             f"i0_out: input and output tensors must be on {flag_gems.device} device"
@@ -155,7 +155,7 @@ def i0_out(x: torch.Tensor, out: torch.Tensor):
 
 
 def i0_(*args, **kwargs):
-    logger.debug("GEMS_ENFLAME I0_")
+    logger.debug("GEMS_ENFLAME_GCU400 I0_")
     x = args[0] if args else kwargs.get("self", kwargs.get("input", None))
     if x is None:
         raise ValueError(

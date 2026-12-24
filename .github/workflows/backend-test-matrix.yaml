@@ -1,0 +1,101 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+name: Backend Test Matrix
+
+on:
+  workflow_call:
+    inputs:
+      targets:
+        description: 'JSON array of {backend} or {alias} requests, optionally with total_shards'
+        type: string
+        default: '[]'
+      labels:
+        description: 'JSON array of PR labels; selects enabled matching backends'
+        type: string
+        default: '[]'
+      test_mode:
+        description: 'changed, full, ondemand, or experimental'
+        type: string
+        default: changed
+      changed_files:
+        type: string
+        default: ''
+      ascend_changed_files:
+        type: string
+        default: ''
+      ascend_operator_markers:
+        type: string
+        default: ''
+      ops:
+        type: string
+        default: ''
+      run_tag:
+        type: string
+        required: true
+      checkout_ref:
+        type: string
+        default: ''
+      baseline_ref:
+        type: string
+        default: master
+      quick_tests:
+        type: boolean
+        default: false
+      coverage:
+        description: 'Upload coverage artifacts for full runs'
+        type: boolean
+        default: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      has_targets: ${{ steps.resolve.outputs.has_targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - id: resolve
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        env:
+          TARGETS: ${{ inputs.targets }}
+          LABELS: ${{ inputs.labels }}
+          TEST_MODE: ${{ inputs.test_mode }}
+          OPS: ${{ inputs.ops }}
+        with:
+          script: |
+            const fs = require('fs');
+            const {resolveBackendTests} = require('./.github/scripts/resolve_backend_tests.cjs');
+            if (!['changed', 'full', 'ondemand', 'experimental'].includes(process.env.TEST_MODE)) {
+              throw new Error(`Invalid test mode: ${process.env.TEST_MODE}`);
+            }
+            if (process.env.TEST_MODE === 'ondemand' && !/^[a-zA-Z0-9_]+$/.test(process.env.OPS)) {
+              throw new Error('ondemand requires one operator identifier');
+            }
+            const matrix = resolveBackendTests(
+              JSON.parse(fs.readFileSync('.github/backends.json', 'utf8')),
+              JSON.parse(process.env.TARGETS), JSON.parse(process.env.LABELS), context.repo.owner + '/' + context.repo.repo,
+              fs.readFileSync('src/flag_gems/backends.yaml', 'utf8'),
+            );
+            core.setOutput('matrix', JSON.stringify(matrix));
+            core.setOutput('has_targets', matrix.include.length > 0 ? 'true' : 'false');
+
+  test:
+    needs: resolve
+    if: needs.resolve.outputs.has_targets == 'true'
+    name: ${{ matrix.backend }}${{ matrix.shard_index != '' && format(' / shard {0}', matrix.shard_index) || '' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    uses: ./.github/workflows/backend-test.yaml
+    with:
+      target: ${{ toJSON(matrix) }}
+      test_mode: ${{ inputs.test_mode }}
+      changed_files: ${{ matrix.backend == 'ascend-cann900' && inputs.ascend_changed_files || inputs.changed_files }}
+      operator_markers: ${{ matrix.backend == 'ascend-cann900' && inputs.ascend_operator_markers || '' }}
+      ops: ${{ inputs.ops }}
+      run_tag: ${{ inputs.run_tag }}
+      checkout_ref: ${{ inputs.checkout_ref }}
+      baseline_ref: ${{ inputs.baseline_ref }}
+      quick_tests: ${{ inputs.quick_tests }}
+      coverage: ${{ inputs.coverage }}

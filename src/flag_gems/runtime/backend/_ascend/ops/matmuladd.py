@@ -41,16 +41,14 @@ Two specializations:
   backend a masked load still issues addresses for the whole vector).
 """
 
+import logging
+
 import torch
-
-try:  # torch_npu must be imported before triton in this environment
-    import torch_npu  # noqa: F401
-except Exception:  # pragma: no cover
-    torch_npu = None
-
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -290,6 +288,7 @@ def _pick_tiles(es, M, N, K, num_cores):
 
 
 def matmuladd(input, other, bias):
+    logger.debug("GEMS_ASCEND MATMULADD")
     if input.ndim != 2 or other.ndim != 2:
         raise AssertionError("Incompatible dimensions")
     M, K = input.shape

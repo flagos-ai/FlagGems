@@ -42,7 +42,7 @@ def _compute_output_numel(x, dims):
 
 
 def tile(inp, dims):
-    logger.debug("GEMS_TSINGMICRO TILE")
+    logger.debug("GEMS_TSINGMICRO_TX82 TILE")
     out_numel = _compute_output_numel(inp, dims)
     precision_token = (
         set_precision_mode("1") if out_numel > _F32_PRECISION_NUMEL_THRESHOLD else None

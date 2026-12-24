@@ -139,7 +139,7 @@ def as_strided_scatter_backward(
     storage_offset=None,
 ):
     """Compute both as-strided scatter adjoints with one tiled Triton kernel."""
-    logger.debug("GEMS_ENFLAME AS_STRIDED_SCATTER_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 AS_STRIDED_SCATTER_BACKWARD")
     if not self.is_contiguous():
         raise RuntimeError(
             "as_strided_scatter backward is currently only supported for contiguous inputs"

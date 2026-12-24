@@ -29,7 +29,7 @@ def bitwise_right_shift_kernel(a, b):
 
 
 def bitwise_right_shift(self, other, *, out=None):
-    logger.debug("GEMS_TSINGMICRO BITWISE_RIGHT_SHIFT")
+    logger.debug("GEMS_TSINGMICRO_TX82 BITWISE_RIGHT_SHIFT")
     if out is None:
         return bitwise_right_shift_kernel(self, other)
     bitwise_right_shift_kernel(self, other, out0=out)
@@ -37,5 +37,5 @@ def bitwise_right_shift(self, other, *, out=None):
 
 
 def bitwise_right_shift_(self, other, *, out=None):
-    logger.debug("GEMS_TSINGMICRO BITWISE_RIGHT_SHIFT_")
+    logger.debug("GEMS_TSINGMICRO_TX82 BITWISE_RIGHT_SHIFT_")
     return bitwise_right_shift_kernel(self, other, out0=self)

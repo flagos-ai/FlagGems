@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import random
+import sys
 import time
 
 import numpy as np
@@ -20,6 +21,7 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -161,7 +163,7 @@ def test_index_with_none_basic_indexing(input_shape, index_pos, dtype):
     indices = [None] * len(input_shape)
 
     # Add a single tensor index at the specified position
-    idx = torch.randint(0, input_shape[index_pos], (8,), device=flag_gems.device)
+    idx = utils.random_indices(input_shape[index_pos], (8,))
     indices[index_pos] = idx
 
     ref_inp = utils.to_reference(inp)
@@ -280,7 +282,12 @@ def test_index_1d_special_case(dtype):
     """Test 1D input special case (uses gather)"""
 
     inp = torch.randn((128,), dtype=dtype, device=flag_gems.device)
-    idx = torch.randint(0, 128, (16,), device=flag_gems.device)
+    if flag_gems.vendor_name == "evas":
+        idx_cpu = utils.randint_in_range((16,), torch.long, low=0, high=inp.size(0))
+        idx_cpu[0], idx_cpu[-1] = 0, inp.size(0) - 1
+        idx = idx_cpu.to(inp.device)
+    else:
+        idx = torch.randint(0, 128, (16,), device=flag_gems.device)
     indices = [idx]
 
     ref_inp = utils.to_reference(inp)
@@ -315,13 +322,33 @@ def test_index_error_too_many_indices(dtype):
     """Test error handling: too many indices"""
 
     inp = torch.randn((32, 64), dtype=dtype, device=flag_gems.device)
-    idx1 = torch.randint(0, 32, (8,), device=flag_gems.device)
-    idx2 = torch.randint(0, 64, (8,), device=flag_gems.device)
-    idx3 = torch.randint(0, 32, (8,), device=flag_gems.device)
-    indices = [idx1, idx2, idx3]  # Too many for 2D tensor
+    indices = [utils.random_indices(size, (8,)) for size in (32, 64, 32)]
 
     with pytest.raises(IndexError, match="too many indices"):
         flag_gems.index(inp, indices)
+
+
+@pytest.mark.index
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+@pytest.mark.parametrize("capturing", [False, True])
+def test_evas_index_row_tail(monkeypatch, capturing):
+    monkeypatch.setattr(torch.lpu, "is_current_stream_capturing", lambda: capturing)
+    x = torch.arange(5 * 259).reshape(5, 259) + 2**38
+    idx = torch.tensor([4, 0, 2, 4])
+    backend = sys.modules[flag_gems.index.__module__]
+    original = backend.launch_contiguous_index_select
+    used_fast_path = False
+
+    def track_path(*args, **kwargs):
+        nonlocal used_fast_path
+        result = original(*args, **kwargs)
+        used_fast_path = result is True
+        return result
+
+    monkeypatch.setattr(backend, "launch_contiguous_index_select", track_path)
+    actual = flag_gems.index(x.to(flag_gems.device), [idx.to(flag_gems.device)])
+    utils.gems_assert_equal(actual, x[idx])
+    assert used_fast_path
 
 
 @pytest.mark.index
@@ -340,7 +367,7 @@ def test_index_int32_offset_overflow():
         # The GCU cuda-shim requires a query without a device argument.
         device_api = torch.cuda
     else:
-        device_api = flag_gems.runtime.torch_device_fn
+        device_api = torch_device_fn
     if not hasattr(device_api, "mem_get_info"):
         pytest.skip("Large-index test requires a device free-memory query")
     free_bytes, _ = device_api.mem_get_info()
@@ -348,10 +375,28 @@ def test_index_int32_offset_overflow():
         pytest.skip("not enough free device memory for the int32-offset case")
 
     rows = 2**28 + 1
-    inp = torch.zeros((rows, 8), dtype=torch.int8, device=flag_gems.device)
-    idx = torch.tensor([2**28], dtype=torch.int32, device=flag_gems.device)
+    if flag_gems.vendor_name == "evas":
+        # Initialize on the host so a slice write cannot allocate a second
+        # table-sized device buffer on backends that stage view updates.
+        host_inp = torch.zeros((rows, 8), dtype=torch.int8, device="cpu")
+        # Distinct rows on either side of 2**31 expose wrapped offsets and
+        # accidental overwrites when the backend reads in multiple windows.
+        host_inp[-3:].copy_(
+            torch.arange(1, 25, dtype=torch.int8, device="cpu").reshape(3, 8)
+        )
+        inp = host_inp.to(flag_gems.device)
+        ref_inp = host_inp if cfg.TO_CPU else inp
+        del host_inp
+        idx = torch.tensor(
+            [2**28, 2**28 - 2, 0, 2**28 - 1, 2**28],
+            dtype=torch.int32,
+            device=flag_gems.device,
+        )
+    else:
+        inp = torch.zeros((rows, 8), dtype=torch.int8, device=flag_gems.device)
+        idx = torch.tensor([2**28], dtype=torch.int32, device=flag_gems.device)
 
-    ref_inp = utils.to_reference(inp)
+        ref_inp = utils.to_reference(inp)
     ref_idx = utils.to_reference(idx)
 
     # Contiguous input takes the linearized adjacent-index kernel.
@@ -363,6 +408,41 @@ def test_index_int32_offset_overflow():
     ref_out_t = torch.ops.aten.index(ref_inp.t(), [None, ref_idx])
     out_t = flag_gems.index(inp.t(), [None, idx])
     utils.gems_assert_close(out_t, ref_out_t, torch.int8)
+
+
+INDEX_BACKWARD_CASES = [
+    ((2**24,), ((2**16,),)),
+    ((32, 32), ((8,), (8,))),
+    ((512, 512, 512), ((2, 128),)),
+    ((64, 64, 64), ((2, 8), (2, 8))),
+]
+
+
+@pytest.mark.index_backward
+@pytest.mark.parametrize("input_shape, indices_shape", INDEX_BACKWARD_CASES)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_index_backward(input_shape, indices_shape, dtype):
+    inp = torch.randn(
+        input_shape, dtype=dtype, device=flag_gems.device, requires_grad=True
+    )
+    indices = gen_indices(input_shape, indices_shape, True)
+
+    res_out = flag_gems.index(inp, indices)
+    ref_indices = [utils.to_reference(index, False) for index in indices]
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch.ops.aten.index(ref_inp, ref_indices)
+
+    out_grad = torch.randn_like(res_out)
+    ref_out_grad = utils.to_reference(out_grad, True)
+
+    (res_dx,) = torch.autograd.grad(res_out, inp, out_grad)
+    (ref_dx,) = torch.autograd.grad(ref_out, ref_inp, ref_out_grad)
+    utils.gems_assert_close(res_dx, ref_dx, dtype)
+
+    # The public backward primitive scatters the gradient with accumulation.
+    res_direct = flag_gems.index_backward(out_grad, indices, input_shape)
+    utils.gems_assert_close(res_direct, ref_dx, dtype)
 
 
 @pytest.mark.index
@@ -380,7 +460,7 @@ def test_index_large_strided_int32_offset(index_dtype, use_graph):
     guard = 2**31
     row_size = 16 * 128 * 128
     elements = guard + (shape[0] - 1) * strides[0] + row_size
-    free_bytes, _ = torch.cuda.mem_get_info()
+    free_bytes, _ = torch_device_fn.mem_get_info()
     if free_bytes < elements * 2 + 1024**3:
         pytest.skip("requires memory for a guarded BF16 large-offset regression")
 
@@ -404,31 +484,31 @@ def test_index_large_strided_int32_offset(index_dtype, use_graph):
             return flag_gems.index(state, [indices])
 
         if use_graph:
-            stream = torch.cuda.Stream()
-            stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream):
+            stream = torch_device_fn.Stream()
+            stream.wait_stream(torch_device_fn.current_stream())
+            with torch_device_fn.stream(stream):
                 for _ in range(2):
                     actual = invoke()
-            torch.cuda.current_stream().wait_stream(stream)
-            torch.cuda.synchronize()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            torch_device_fn.current_stream().wait_stream(stream)
+            torch_device_fn.synchronize()
+            graph = torch_device_fn.CUDAGraph()
+            with torch_device_fn.graph(graph):
                 actual = invoke()
             for delta in (20, 40):
                 for position, slot in enumerate(slots):
                     state[slot].fill_(11 + position + delta)
                     expected[position].fill_(11 + position + delta)
                 graph.replay()
-                torch.cuda.synchronize()
+                torch_device_fn.synchronize()
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         else:
             actual = invoke()
-            torch.cuda.synchronize()
+            torch_device_fn.synchronize()
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     finally:
         graph = actual = expected = state = backing = indices = packed_indices = None
         gc.collect()
-        torch.cuda.empty_cache()
+        torch_device_fn.empty_cache()
 
 
 def _index_strided_view(raw, layout):
@@ -464,7 +544,8 @@ def test_index_noncontiguous_leading(dtype, layout, mode):
 
 @pytest.mark.index
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend strided negative indexing"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="strided negative indexing regression",
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("layout", ["transpose", "slice"])
@@ -543,7 +624,8 @@ def test_index_mask_coordinate_order(payload_dtype, mask_dtype, pattern):
 
 @pytest.mark.index
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend advanced indexing metadata"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="advanced indexing metadata regression",
 )
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int64])
 @pytest.mark.parametrize("mode", ["scalar", "nonleading", "nonadjacent", "broadcast"])
@@ -633,7 +715,8 @@ def test_index_out_of_bounds_block_tail(count, bad):
 
 @pytest.mark.index
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend strided negative indexing"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="strided negative indexing regression",
 )
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int64])
 @pytest.mark.parametrize("layout", ["transpose", "slice"])
@@ -658,7 +741,8 @@ def test_index_noncontiguous_suffix_tail(dtype, layout, paired):
 
 @pytest.mark.index
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend sparse strided indexing"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="sparse strided indexing regression",
 )
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("extent", [1025, 4097])

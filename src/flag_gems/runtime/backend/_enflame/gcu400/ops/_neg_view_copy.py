@@ -27,19 +27,11 @@ sign bit exactly as ``aten::neg`` does.  Integer dtypes use unary minus, which
 is the exact two's-complement wrap of ATen.
 """
 
-# Optimization variant R14: BLOCK=2048 on the strided path. The non-contiguous out path doubles the tile to reduce
-# per-element divisions in strided decomposition.
-# Only the flat path's tile and grid partitioning change; the strided path and argument validation follow the baseline.
-
-import logging
-
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems.utils import libentry
-
-logger = logging.getLogger(__name__)
 
 _SUPPORTED = frozenset(
     (
@@ -427,7 +419,6 @@ def _neg_view_copy(self: torch.Tensor, *, out: torch.Tensor = None) -> torch.Ten
     """
     if out is not None:
         return _neg_view_copy_out(self, out=out)
-    logger.debug("GEMS_ENFLAME _NEG_VIEW_COPY")
     if not isinstance(self, torch.Tensor):
         raise TypeError("_neg_view_copy expects a torch.Tensor input")
     if self.dtype not in _SUPPORTED:
@@ -441,7 +432,6 @@ def _neg_view_copy(self: torch.Tensor, *, out: torch.Tensor = None) -> torch.Ten
 
 def _neg_view_copy_out(self: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
     """``aten::_neg_view_copy.out``: write ``-self`` into ``out``."""
-    logger.debug("GEMS_ENFLAME _NEG_VIEW_COPY_OUT")
     if not isinstance(self, torch.Tensor):
         raise TypeError("_neg_view_copy expects a torch.Tensor input")
     if self.dtype not in _SUPPORTED:

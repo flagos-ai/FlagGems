@@ -34,6 +34,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend.tensorview import (
     HAS_TENSORVIEW,
     has_no_duplicates,
+    next_pow2,
     tensorview_call,
     tile_fits_ub,
     tile_rows_for_ub,
@@ -66,9 +67,12 @@ if HAS_TENSORVIEW:
     ):
         tile = tl.program_id(0)
         offsets = tile * BLOCK_T + tl.arange(0, BLOCK_T)
-        rows = tl.load(index + offsets, mask=offsets < num_indices, other=-1).to(
-            tl.int32
-        )
+        valid = offsets < num_indices
+        rows = tl.load(index + offsets, mask=valid, other=-1).to(tl.int32)
+        # Negative indices are offsets from the end of the row dimension, as in
+        # PyTorch. Wrapping only the loaded lanes keeps the -1 sentinel (out of
+        # bounds for the store) on the tile tail. See Issue #7205.
+        rows = tl.where(valid & (rows < 0), rows + num_rows, rows)
 
         values_view = tle_exp.make_partition_view(
             values,
@@ -108,9 +112,11 @@ if HAS_TENSORVIEW:
     ):
         tile = tl.program_id(0)
         offsets = tile * BLOCK_T + tl.arange(0, BLOCK_T)
-        rows = tl.load(index + offsets, mask=offsets < num_indices, other=-1).to(
-            tl.int32
-        )
+        valid = offsets < num_indices
+        rows = tl.load(index + offsets, mask=valid, other=-1).to(tl.int32)
+        # Negative indices wrap. The accumulate gate rejects them and takes the
+        # generic path, but keep the kernel consistent for direct callers.
+        rows = tl.where(valid & (rows < 0), rows + num_rows, rows)
 
         values_view = tle_exp.make_partition_view(
             values,
@@ -147,7 +153,7 @@ if HAS_TENSORVIEW:
         if block_t is None:
             # Accumulating also keeps the destination tile live.
             block_t = tile_rows_for_ub(
-                triton.next_power_of_2(width) * out.element_size(),
+                next_pow2(width) * out.element_size(),
                 2 if accumulate else 1,
                 TV_BLOCK_T,
             )
@@ -159,7 +165,7 @@ if HAS_TENSORVIEW:
         # num_indices rows would be a PyTorch copy in a host function, and
         # those shapes go to the generic path instead.
         values = values.reshape(num_indices, width).contiguous()
-        grid = (triton.cdiv(num_indices, block_t),)
+        grid = (-(-num_indices // block_t),)
         kernel = index_put_accumulate_tv_kernel if accumulate else index_put_tv_kernel
         with torch_device_fn.device(out.device):
             kernel[grid](
@@ -170,7 +176,7 @@ if HAS_TENSORVIEW:
                 num_rows,
                 WIDTH=width,
                 BLOCK_T=block_t,
-                BLOCK_WIDTH=triton.next_power_of_2(width),
+                BLOCK_WIDTH=next_pow2(width),
             )
         return out
 
@@ -220,7 +226,7 @@ if HAS_TENSORVIEW:
         # A wide collapsed row overflows UB, which is a compile error. Same
         # row_bytes and live_tiles the launch uses.
         if not tile_fits_ub(
-            triton.next_power_of_2(math.prod(row_shape)) * inp.element_size(),
+            next_pow2(math.prod(row_shape)) * inp.element_size(),
             2 if accumulate else 1,
         ):
             return False
@@ -244,6 +250,12 @@ if HAS_TENSORVIEW:
                 with torch_device_fn.device(inp.device):
                     if torch_device_fn.is_current_stream_capturing():
                         return False
+            # has_no_duplicates scatters the raw index, which rejects negative
+            # values, and wrapping changes which rows collide (-1 and
+            # num_rows-1 name the same row). Let the generic path, which wraps
+            # in-kernel, handle them.
+            if bool((index < 0).any().item()):
+                return False
             # Concurrent tiles read the destination row before either writes it,
             # so a repeated index would drop one of the accumulates.
             if not has_no_duplicates(index, inp.shape[0]):

@@ -477,7 +477,7 @@ def foreach_norm_backward(
     (``norm_backward(grads[i], self[i], ord, result[i])``) with the grad
     list first, matching the ``div_backward`` entry point convention.
     """
-    logger.debug("GEMS _FOREACH_NORM_BACKWARD")
+    logger.debug("GEMS FOREACH_NORM_BACKWARD")
     grad_list = list(check_tensor_list(grad_output))
     self_list = list(check_tensor_list(self_))
     if len(grad_list) != len(self_list):

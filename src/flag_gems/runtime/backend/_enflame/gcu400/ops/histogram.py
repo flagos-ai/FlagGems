@@ -348,7 +348,7 @@ def histogram_bin_ct(self, bins=100, *, range=None, weight=None, density=False):
         hist: histogram counts (shape: [bins])
         bin_edges: bin edges (shape: [bins+1])
     """
-    logger.debug("GEMS_ENFLAME HISTOGRAM.BIN_CT")
+    logger.debug("GEMS_ENFLAME_GCU400 HISTOGRAM.BIN_CT")
 
     if self.dtype not in (torch.float32, torch.float64):
         raise NotImplementedError(
@@ -462,7 +462,7 @@ def histogram_bins_tensor(self, bins, *, weight=None, density=False):
         hist: histogram counts (shape: [bins.numel()-1])
         bin_edges: bin edges (a copy of bins)
     """
-    logger.debug("GEMS_ENFLAME HISTOGRAM.BINS_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 HISTOGRAM.BINS_TENSOR")
 
     if self.dtype not in (torch.float32, torch.float64):
         raise NotImplementedError(

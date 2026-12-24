@@ -233,7 +233,7 @@ def _multinomial_prefix(prob):
 
 
 def multinomial(prob, n_samples, with_replacement=False, *, gen=None):
-    logger.debug("GEMS_ENFLAME MULTINOMIAL")
+    logger.debug("GEMS_ENFLAME_GCU400 MULTINOMIAL")
     assert prob.dtype in (torch.float16, torch.float32, torch.bfloat16, torch.float64)
     assert 0 < prob.dim() <= 2, "prob_dist must be 1 or 2 dim"
     n_categories = prob.size(-1)

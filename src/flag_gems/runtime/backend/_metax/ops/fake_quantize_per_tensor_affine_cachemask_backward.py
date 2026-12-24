@@ -105,7 +105,7 @@ def _launch(g, m, out, n):
 
 
 def fake_quantize_per_tensor_affine_cachemask_backward(grad, mask):
-    logger.debug("GEMS_METAX FAKE_QUANTIZE_CACHEMASK_BACKWARD")
+    logger.debug("GEMS_METAX FAKE_QUANTIZE_PER_TENSOR_AFFINE_CACHEMASK_BACKWARD")
     global _DEV
     n = grad.numel()
     if n == 0:

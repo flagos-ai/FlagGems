@@ -37,12 +37,12 @@ def acosh_func(x):
 
 
 def acosh(A):
-    logger.debug("GEMS_TSINGMICRO ACOSH")
+    logger.debug("GEMS_TSINGMICRO_TX81 ACOSH")
     return acosh_func(A)
 
 
 def acosh_(A):
-    logger.debug("GEMS_TSINGMICRO ACOSH_")
+    logger.debug("GEMS_TSINGMICRO_TX81 ACOSH_")
     # ATen rejects in-place acosh on integer and bool inputs (the float result
     # cannot be cast back into the output buffer); mirror that instead of
     # silently truncating.

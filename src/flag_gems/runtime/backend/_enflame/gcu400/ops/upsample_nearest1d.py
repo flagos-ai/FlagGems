@@ -305,7 +305,7 @@ def upsample_nearest1d(
     output_size: Optional[Tuple[int]] = None,
     scales: Optional[float] = None,
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME UPSAMPLE_NEAREST1D")
+    logger.debug("GEMS_ENFLAME_GCU400 UPSAMPLE_NEAREST1D")
     assert input.device.type == device
     assert input.ndim == 3, "The ndim of input must be 3"
     assert (

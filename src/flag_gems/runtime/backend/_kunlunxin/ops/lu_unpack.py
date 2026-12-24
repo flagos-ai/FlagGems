@@ -39,11 +39,14 @@ different regimes on this device:
     doubled read of the diagonal block costs no bandwidth.
 """
 
+import logging
 import types
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -929,6 +932,7 @@ def _empty_lu_unpack_result(LU_data, LU_pivots, unpack_data, unpack_pivots):
 
 def lu_unpack(LU_data, LU_pivots, unpack_data=True, unpack_pivots=True):
     """Kunlunxin `lu_unpack`: candidate forward + fused packed-LU backward."""
+    logger.debug("GEMS_KUNLUNXIN LU_UNPACK")
     m, n = LU_data.shape[-2], LU_data.shape[-1]
     if m == 0 or n == 0:
         return _empty_lu_unpack_result(LU_data, LU_pivots, unpack_data, unpack_pivots)

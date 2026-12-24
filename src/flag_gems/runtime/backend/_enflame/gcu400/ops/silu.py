@@ -212,9 +212,13 @@ def _launch_flat(kernel, args, n_total, block, num_warps):
 
 
 def silu(self):
-    logger.debug("GEMS_ENFLAME SILU")
+    logger.debug("GEMS_ENFLAME_GCU400 SILU")
     if not isinstance(self, torch.Tensor):
         raise TypeError("silu(): expected a Tensor")
+    if torch.is_grad_enabled() and self.requires_grad:
+        from flag_gems.ops.silu import silu as _public
+
+        return _public(self)
     if self.dtype not in _FLAT_DTYPES or self.numel() >= _INT32_SAFE_LIMIT:
         from flag_gems.ops.silu import silu as _public
 
@@ -234,12 +238,17 @@ def silu(self):
 
 
 def silu_backward(grad_output, self):
-    logger.debug("GEMS_ENFLAME SILU_BACKWARD")
-    # Mixed dtype/device needs the generic promotion logic; everything
-    # else goes through the flat kernel.
-    if self.dtype != grad_output.dtype or self.device != grad_output.device:
-        return silu_backward_kernel(self, grad_output)
-    if self.dtype not in _FLAT_DTYPES or self.numel() >= _INT32_SAFE_LIMIT:
+    logger.debug("GEMS_ENFLAME_GCU400 SILU_BACKWARD")
+    # The flat kernel assumes equal shape and dtype (no broadcasting or
+    # mixed-dtype promotion); those cases keep the generic promotion path.
+    fast = (
+        self.shape == grad_output.shape
+        and self.dtype == grad_output.dtype
+        and self.device == grad_output.device
+        and self.dtype in _FLAT_DTYPES
+        and self.numel() < _INT32_SAFE_LIMIT
+    )
+    if not fast:
         from flag_gems.ops.silu import silu_backward as _public
 
         return _public(grad_output, self)
@@ -260,8 +269,60 @@ def silu_backward(grad_output, self):
     return out
 
 
+def silu_backward_out(grad_output, self, *, grad_input):
+    logger.debug("GEMS_ENFLAME_GCU400 SILU_BACKWARD_OUT")
+    from flag_gems.ops.silu import silu_backward_out as _public
+    from flag_gems.utils.shape_utils import broadcast_shapes
+
+    target = grad_input
+    # aten grad_input computes in fp32 opmath and casts to the destination
+    # dtype; casting inputs to the destination first is one ULP off for
+    # reduced-precision destinations, so keep the fp32 opmath flat path.
+    flat_ok = (
+        isinstance(target, torch.Tensor)
+        and target.dtype in _FLAT_DTYPES
+        and grad_output.dtype in _FLAT_DTYPES
+        and self.dtype in _FLAT_DTYPES
+        and target.device == grad_output.device
+        and target.device == self.device
+        and not torch._C._overlaps(target, grad_output)
+        and not torch._C._overlaps(target, self)
+    )
+    if flat_ok:
+        shape = (
+            tuple(grad_output.shape)
+            if grad_output.shape == self.shape
+            else tuple(broadcast_shapes([grad_output.shape, self.shape]))
+        )
+        target.resize_(shape)
+        n_total = target.numel()
+        if n_total and n_total < _INT32_SAFE_LIMIT:
+            inp = self.broadcast_to(shape).contiguous()
+            grad = grad_output.broadcast_to(shape).contiguous()
+            out = (
+                target
+                if target.is_contiguous()
+                else torch.empty(shape, dtype=target.dtype, device=target.device)
+            )
+            block, num_warps = _choose_block_silu_backward(
+                n_total, target.element_size()
+            )
+            with torch_device_fn.device(target.device):
+                _launch_flat(
+                    silu_backward_flat_kernel,
+                    (inp, grad, out),
+                    n_total,
+                    block,
+                    num_warps,
+                )
+            if out is not target:
+                target.copy_(out)
+        return target
+    return _public(grad_output, self, grad_input=grad_input)
+
+
 def silu_(A):
-    logger.debug("GEMS_ENFLAME SILU_")
+    logger.debug("GEMS_ENFLAME_GCU400 SILU_")
     if not isinstance(A, torch.Tensor):
         raise TypeError("silu_(): expected a Tensor")
     if A.dtype not in _FLAT_DTYPES or A.numel() >= _INT32_SAFE_LIMIT:
