@@ -19,7 +19,7 @@ The ``log10_backward`` marker times ``torch.autograd.grad`` on the forward
 result, so ``run`` is a differentiable log10.  torch's eager composite backward
 is ``mul`` (x * ln10) then ``div`` -- two dispatches plus a full-size
 intermediate.  Here the backward is a single kernel, ``dx = g / (x * ln10)``,
-computed in fp32 and rounded once.
+with the denominator rounded to the input dtype before division.
 
 Data movement: the contiguous fast paths stage GM -> UB with
 ``tle.dsa.copy`` on a ``tl.make_block_ptr`` GM operand.  The UB -> GM
@@ -29,6 +29,8 @@ to lower on this FlagTree/CANN build ('hivm.hir.load op only support src == gm
 and dst != gm'), and the copy op has no mask for tails.  That fallback is
 limited to the store side of the affected accesses.
 """
+
+import logging
 
 import torch
 
@@ -40,6 +42,8 @@ except Exception:  # pragma: no cover
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _LN10 = tl.constexpr(2.302585092994046)
 _INV_LN10 = tl.constexpr(0.4342944819032518)
@@ -85,6 +89,12 @@ def _log10_fwd_fast(x_ptr, o_ptr, n, BLOCK: tl.constexpr):
 
 
 @triton.jit
+def _log10_vjp(x, grad, DTYPE: tl.constexpr):
+    denominator = (x * _LN10).to(DTYPE, fp_downcast_rounding="rtne").to(tl.float32)
+    return tl.div_rn(grad, denominator)
+
+
+@triton.jit
 def _log10_bwd_fast(x_ptr, g_ptr, o_ptr, n, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     npr = tl.num_programs(0)
@@ -106,7 +116,10 @@ def _log10_bwd_fast(x_ptr, g_ptr, o_ptr, n, BLOCK: tl.constexpr):
         xv = tle.dsa.to_tensor(xb).to(tl.float32)
         gv = tle.dsa.to_tensor(gb).to(tl.float32)
         offs = off + tl.arange(0, BLOCK)
-        tl.store(o_ptr + offs, (gv / (xv * _LN10)).to(o_ptr.dtype.element_ty))
+        tl.store(
+            o_ptr + offs,
+            _log10_vjp(xv, gv, x_ptr.dtype.element_ty).to(o_ptr.dtype.element_ty),
+        )
 
     rem = n - full * BLOCK
     if pid == 0:
@@ -118,7 +131,9 @@ def _log10_bwd_fast(x_ptr, g_ptr, o_ptr, n, BLOCK: tl.constexpr):
             xv = tl.load(x_ptr + idx, mask=m, other=0.0).to(tl.float32)
             gv = tl.load(g_ptr + idx, mask=m, other=0.0).to(tl.float32)
             tl.store(
-                o_ptr + idx, (gv / (xv * _LN10)).to(o_ptr.dtype.element_ty), mask=m
+                o_ptr + idx,
+                _log10_vjp(xv, gv, x_ptr.dtype.element_ty).to(o_ptr.dtype.element_ty),
+                mask=m,
             )
 
 
@@ -191,7 +206,11 @@ def _log10_bwd_gen(
     go = i0 * GS0 + i1 * GS1 + i2 * GS2 + i3 * GS3
     xv = tl.load(x_ptr + xo, mask=m, other=0.0).to(tl.float32)
     gv = tl.load(g_ptr + go, mask=m, other=0.0).to(tl.float32)
-    tl.store(o_ptr + idx, (gv / (xv * _LN10)).to(o_ptr.dtype.element_ty), mask=m)
+    tl.store(
+        o_ptr + idx,
+        _log10_vjp(xv, gv, x_ptr.dtype.element_ty).to(o_ptr.dtype.element_ty),
+        mask=m,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -352,4 +371,5 @@ class _Log10(torch.autograd.Function):
 
 
 def log10_backward(self):
+    logger.debug("GEMS_ASCEND LOG10_BACKWARD")
     return _Log10.apply(self)

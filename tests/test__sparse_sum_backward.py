@@ -929,3 +929,8 @@ def test_sparse_sum_backward_dispatch():
     assert res_out is o
     assert torch.equal(res._indices().cpu(), ref._indices().cpu())
     assert torch.equal(res_out._values().cpu(), ref._values().cpu())
+
+
+if flag_gems.vendor_name == "enflame":
+    # tools/run_tests.py resolves the leading-underscore operator id to this marker name.
+    pytestmark = [pytest.mark.underscore_sparse_sum_backward]
