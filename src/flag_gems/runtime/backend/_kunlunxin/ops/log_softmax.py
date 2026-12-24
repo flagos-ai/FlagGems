@@ -172,7 +172,7 @@ FWD_CHUNK_BN = 8192  # big-N chunk width (tl.sum/tl.max lane-safety bound)
 FWD_TAIL_PIECE = 4096  # masked 1D tail pieces kept <= 4096 lanes (exact)
 # TILE_M buckets per N (probed XPU 5). Non-power-of-2 N < 64 needs TILE_M>=64
 # to compile correctly; handled in the dispatch.
-FWD_N_TILE_M = [(16, 64), (64, 32), (256, 16), (1024, 16), (4096, 8)]
+FWD_N_TILE_M = [(16, 64), (64, 32), (256, 16), (512, 64), (1024, 32), (4096, 16)]
 
 
 @libentry()
@@ -264,7 +264,11 @@ FWD_CHUNK_BN = 8192  # big-N chunk width (tl.sum/tl.max lane-safety bound)
 FWD_TAIL_PIECE = 4096  # masked 1D tail pieces kept <= 4096 lanes (exact)
 # TILE_M buckets per N (probed XPU 5). Non-power-of-2 N < 64 needs TILE_M>=64
 # to compile correctly; handled in the dispatch.
-FWD_N_TILE_M = [(16, 64), (64, 32), (256, 16), (1024, 16), (4096, 8)]
+# Probed on XPU 3 (2026-12-24): larger tiles cut the cross-core row reduction
+# (N=512 -> 64 rows/program: 432->248us, N=1024 -> 32 rows: 27.7->24.4us).
+# fp32 N=4096 uses the same 16-row tile with buffer_size_limit=4096 (306 vs
+# 335us at the 2048 default; see _fwd_singlepass).
+FWD_N_TILE_M = [(16, 64), (64, 32), (256, 16), (512, 64), (1024, 32), (4096, 16)]
 FWD_KEY_MAX_N = 64  # singlepass rows wider than this use the exact tl.max
 
 
@@ -651,6 +655,9 @@ def _fwd_singlepass(out, inp, M, N):
             break
     if (N & (N - 1)) and N < 64:
         tile_m = 64  # tiny odd-N tiles miscompile below 64 rows
+    buf = 2048
+    if N > 2048 and inp.dtype == torch.float32:
+        buf = 4096  # fp32 [16, N] tile needs the larger per-core buffer (306 vs 335us)
     nfull, tail = divmod(M, tile_m)
     log_softmax_kernel_singlepass[(nfull, 1, 1)](
         out,
@@ -660,7 +667,7 @@ def _fwd_singlepass(out, inp, M, N):
         TILE_M=tile_m,
         NEED_MASK=False,
         USE_KEY=use_key,
-        buffer_size_limit=2048,
+        buffer_size_limit=buf,
         num_warps=8,
     )
     if tail:

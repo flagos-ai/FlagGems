@@ -891,3 +891,15 @@ softplus_backward_out:
     - [16, 16, 64, 64]
     - [32, 64, 64, 128]
   shape_desc: "N, C, H, W (backward input shape)"
+
+# log_softmax_out benchmark shapes: same set as GenericBenchmarkExcluse1D
+# (benchmark/test_log_softmax.py uses GenericBenchmarkExcluse1D; 2-D cases
+# reduce over dim=1 -> M,N; the 3-D case (64,512,512) reduces over dim=1 ->
+# M=64, N=512, K=512 interior-dim path).
+log_softmax_out:
+  shapes:
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+    - [64, 512, 512]
+  shape_desc: "input shape"
