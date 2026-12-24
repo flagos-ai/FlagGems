@@ -31,8 +31,7 @@ def _assert_cdist_fb_close(res_out, ref_out, dtype, p):
     # fp32 (|diff|^(p-1) amplifies small differences), so even ATen CUDA vs
     # CPU disagree at the ~1e-2 relative level. Use a relaxed tolerance there.
     if p < 1.0:
-        res_out = res_out.to(device=ref_out.device)
-        torch.testing.assert_close(res_out, ref_out, atol=1e-2, rtol=1e-2)
+        utils.gems_assert_close(res_out, ref_out, dtype, atol=1e-2)
     else:
         utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -237,6 +236,46 @@ def test_cdist_forward_backward_autograd_chain(dtype, p):
     )
     res_gx1, res_gx2 = flag_gems.cdist_forward_backward(
         res_grad, x1.detach(), x2.detach(), p, res_out.detach()
+    )
+
+    utils.gems_assert_close(res_gx1, ref_gx1, dtype)
+    utils.gems_assert_close(res_gx2, ref_gx2, dtype)
+
+
+@pytest.mark.cdist_forward_backward
+def test_cdist_forward_backward_p2_cancellation(dtype=torch.float32):
+    """p == 2 with large offsets: the GEMM form s*xk - G@xr cancels.
+
+    grad_x1[m,d] = sum_n grad[m,n]*diff[m,n,d]/cdist[m,n]. With large
+    near-equal coordinates the per-term result is tiny while s*xk and
+    G@xr are large, so subtracting them in a separate step loses the
+    leading bits (ATen -0.707 came out as -0.386 in the elementwise-vs-
+    GEMM comparison). The elementwise kernel subtracts diff directly, so
+    the two formulations must agree within the standard tolerance.
+    """
+    batch, n1, n2, dim = 1, 4, 4, 8
+    big = 1000.0
+    base = torch.randn(batch, n1, dim, dtype=dtype)
+    x1 = (base * 0.01 + big).to(dtype).to(flag_gems.device)
+    x2 = (
+        (torch.randn(batch, n2, dim, dtype=dtype) * 0.01 + big)
+        .to(dtype)
+        .to(flag_gems.device)
+    )
+
+    ref_x1 = utils.to_reference(x1)
+    ref_x2 = utils.to_reference(x2)
+    ref_cdist = torch.cdist(ref_x1, ref_x2, p=2.0)
+    res_cdist = ref_cdist.clone().to(flag_gems.device)
+    ref_grad = torch.randn(ref_cdist.shape, dtype=dtype, device=ref_cdist.device)
+    res_grad = ref_grad.clone().to(flag_gems.device)
+
+    ref_gx1 = torch.ops.aten._cdist_backward(ref_grad, ref_x1, ref_x2, 2.0, ref_cdist)
+    ref_gx2 = torch.ops.aten._cdist_backward(
+        ref_grad.transpose(-2, -1), ref_x2, ref_x1, 2.0, ref_cdist.transpose(-2, -1)
+    )
+    res_gx1, res_gx2 = flag_gems.cdist_forward_backward(
+        res_grad, x1, x2, 2.0, res_cdist
     )
 
     utils.gems_assert_close(res_gx1, ref_gx1, dtype)

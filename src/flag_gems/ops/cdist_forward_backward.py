@@ -25,7 +25,9 @@
 #       term = grad * sign(diff) * (|diff| / cdist) ** (p - 1)
 #       grad_x1[b,m,d] =  sum_n term
 #       grad_x2[b,n,d] = -sum_m term
-#   p == 2 uses term = grad * diff / cdist (no transcendentals).
+#   p == 2 uses term = grad * diff / cdist (no transcendentals); the
+#   elementwise subtraction avoids the catastrophic cancellation of the
+#   GEMM form s*xk - G@xr when the two terms are large and near-equal.
 #   p == 1 uses term = grad * sign(diff).
 import logging
 import math
@@ -129,7 +131,17 @@ def _cdist_bwd_kernel(
 
             diff = xk[:, None, :] - xr[None, :, :]  # [BM, BN, BD]
             if P_MODE == 1:
-                term = g[:, :, None] * diff / c[:, :, None]
+                # p == 2: avoid the GEMM form s*xk - G@xr — subtracting two
+                # large near-equal terms loses the leading bits and
+                # catastrophically cancels. term = grad * diff / cdist keeps
+                # the subtraction elementwise, where it is exact enough.
+                # A zero distance makes the division 0/0 (diff == 0 there too),
+                # so guard c == 0 lanes to a zero contribution, matching ATen.
+                c3 = c[:, :, None]
+                c_zero = c3 == 0.0
+                c_safe = tl.where(c_zero, 1.0, c3)
+                term = g[:, :, None] * diff / c_safe
+                term = tl.where(c_zero, 0.0, term)
             elif P_MODE == 2:
                 sg = tl.where(diff > 0.0, 1.0, 0.0) - tl.where(diff < 0.0, 1.0, 0.0)
                 term = g[:, :, None] * sg
@@ -177,102 +189,6 @@ _BM = 16
 _BN = 16
 _BD = 32
 _WARPS = 8
-
-
-@libentry()
-@triton.jit
-def _cdist_bwd_p2(
-    GRAD,
-    XK,
-    XR,
-    C,
-    OUT,
-    K,
-    R,
-    D,
-    sgb,
-    sgk,
-    sgr,
-    sxkb,
-    sxkk,
-    sxkd,
-    sxrb,
-    sxrr,
-    sxrd,
-    scb,
-    sck,
-    scr,
-    sob,
-    sok,
-    sod,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BD: tl.constexpr,
-):
-    """GEMM-form p==2 backward (hardware reduction, no broadcast/reduce).
-
-    G[k, r] = grad / cdist (cdist == 0 lanes contribute zero):
-      grad_x1[b,m,d] = s1[m]*x1[m,d] - sum_n G[m,n]*x2[n,d]
-      grad_x2[b,n,d] = s2[n]*x2[n,d] - sum_m G[m,n]*x1[m,d]
-    The second gradient uses diff=(x2-x1); the host swaps operands so both
-    launches share the same s*xk - G@xr form with rows = kept index k.
-    """
-    pid_k = tl.program_id(0)
-    pid_d = tl.program_id(1)
-    pid_b = tl.program_id(2)
-
-    rk = pid_k * BM + tl.arange(0, BM)
-    rd = pid_d * BD + tl.arange(0, BD)
-    kmask = rk < K
-    dmask = rd < D
-
-    xk = tl.load(
-        XK + pid_b * sxkb + rk[:, None] * sxkk + rd[None, :] * sxkd,
-        mask=kmask[:, None] & dmask[None, :],
-        other=0.0,
-    ).to(
-        tl.float32
-    )  # [BM, BD]
-
-    acc = tl.zeros((BM, BD), dtype=tl.float32)
-    s = tl.zeros((BM,), dtype=tl.float32)
-
-    for r0 in range(0, R, BN):
-        rn = r0 + tl.arange(0, BN)
-        rmask = rn < R
-        g = tl.load(
-            GRAD + pid_b * sgb + rk[:, None] * sgk + rn[None, :] * sgr,
-            mask=kmask[:, None] & rmask[None, :],
-            other=0.0,
-        ).to(
-            tl.float32
-        )  # [BM, BN]
-        c = tl.load(
-            C + pid_b * scb + rk[:, None] * sck + rn[None, :] * scr,
-            mask=kmask[:, None] & rmask[None, :],
-            other=1.0,
-        ).to(
-            tl.float32
-        )  # [BM, BN]
-        c = tl.where(c == 0.0, 1.0, c)
-        G = g / c
-        xr = tl.load(
-            XR + pid_b * sxrb + rn[:, None] * sxrr + rd[None, :] * sxrd,
-            mask=rmask[:, None] & dmask[None, :],
-            other=0.0,
-        ).to(
-            tl.float32
-        )  # [BN, BD]
-        acc = tl.dot(G, xr, acc, input_precision="ieee")
-        s += tl.sum(G, axis=1)
-
-    res = s[:, None] * xk - acc
-
-    tl.store(
-        OUT + pid_b * sob + rk[:, None] * sok + rd[None, :] * sod,
-        res.to(OUT.dtype.element_ty),
-        mask=kmask[:, None] & dmask[None, :],
-    )
 
 
 def _p_mode(pf):
@@ -341,52 +257,6 @@ def cdist_forward_backward(grad, x1, x2, p, cdist):
     pm1 = pf - 1.0
 
     with torch_device_fn.device(x1.device):
-        if pm == 1:
-            # p == 2: GEMM-form kernel (hardware reduction, no broadcast/reduce).
-            # Both launches use the same s*xk - G@xr form; the second swaps
-            # operands so diff=(x2-x1) carries the sign.
-            for out, xk_t, xr_t, swap in (
-                (out1, x1, x2, False),
-                (out2, x2, x1, True),
-            ):
-                gsb = grad.stride(0)
-                if swap:
-                    gsk, gsr = grad.stride(2), grad.stride(1)
-                    csk, csr = cdist.stride(2), cdist.stride(1)
-                else:
-                    gsk, gsr = grad.stride(1), grad.stride(2)
-                    csk, csr = cdist.stride(1), cdist.stride(2)
-                _cdist_bwd_p2[(triton.cdiv(xk_t.shape[1], bm), grid_d, B)](
-                    grad,
-                    xk_t,
-                    xr_t,
-                    cdist,
-                    out,
-                    xk_t.shape[1],
-                    xr_t.shape[1],
-                    D,
-                    gsb,
-                    gsk,
-                    gsr,
-                    xk_t.stride(0),
-                    xk_t.stride(1),
-                    xk_t.stride(2),
-                    xr_t.stride(0),
-                    xr_t.stride(1),
-                    xr_t.stride(2),
-                    cdist.stride(0),
-                    csk,
-                    csr,
-                    out.stride(0),
-                    out.stride(1),
-                    out.stride(2),
-                    BM=bm,
-                    BN=bn,
-                    BD=bd,
-                    num_warps=_WARPS,
-                )
-            return out1, out2
-
         # grad_x1: kept axis = M (x1 rows), reduction over N
         _cdist_bwd_kernel[(triton.cdiv(M, bm), grid_d, B)](
             grad,
