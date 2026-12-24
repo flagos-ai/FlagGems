@@ -472,6 +472,8 @@ def _linalg_det(A):
         - pivots is the int32 pivot buffer containing 1-indexed pivot rows
     """
     logger.debug("GEMS_ENFLAME_GCU400 _LINALG_DET")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _LinalgDetFunction.apply(A)
     if A.dtype not in (torch.float32, torch.float64):
         raise ValueError(
             f"_linalg_det only supports float32 and float64, got {A.dtype}"
@@ -593,6 +595,291 @@ def _linalg_det(A):
         LU.reshape(A.shape).to(orig_dtype),
         pivots.reshape(batch_shape + (n,)),
     )
+
+
+@triton.jit
+def _det_singular_adjugate(w, rows, N):
+    """Compute adj(A.T) by rank-revealing Gauss-Jordan elimination."""
+    block: tl.constexpr = w.shape[0]
+    r = (rows[:, None] == rows[None, :]).to(w.dtype)
+    active = rows < N
+    pos = tl.zeros((block,), dtype=tl.int32)
+    missing = 0
+    missing_col = 0
+
+    for k in range(N):
+        col = tl.sum(tl.where(rows[None, :] == k, w, 0.0), axis=1)
+        score = tl.where(active, tl.abs(col), -1.0)
+        best = tl.max(score, axis=0)
+        if best > 0.0:
+            pr = tl.min(tl.where(score == best, rows, block), axis=0)
+            pivot = tl.sum(tl.where(rows == pr, col, 0.0), axis=0)
+            swaps = tl.sum((active & (rows < pr)).to(tl.int32), axis=0)
+            # Fold the signed pivot into r every step so representable cofactors do not underflow.
+            signed_pivot = tl.where(swaps % 2 == 0, pivot, -pivot)
+            is_pivot = rows[:, None] == pr
+            uw = tl.sum(tl.where(is_pivot, w, 0.0), axis=0) / pivot
+            ur = tl.sum(tl.where(is_pivot, r, 0.0), axis=0) / pivot
+            w = tl.where(is_pivot, uw[None, :], w - col[:, None] * uw[None, :])
+            r = (
+                tl.where(is_pivot, ur[None, :], r - col[:, None] * ur[None, :])
+                * signed_pivot
+            )
+            active = active & (rows != pr)
+            pos = tl.where(rows == pr, k, pos)
+        else:
+            missing += 1
+            missing_col = k
+
+    if missing == 1:
+        pr = tl.min(tl.where(active, rows, block), axis=0)
+        v = tl.sum(tl.where(rows[None, :] == missing_col, w, 0.0), axis=1)
+        left = tl.sum(tl.where((rows == pr)[:, None], r, 0.0), axis=0)
+        right = tl.where(rows == pr, 1.0, -v)
+        sign = tl.where((N - 1 - missing_col) % 2 == 0, 1.0, -1.0)
+        r = sign * right[:, None] * left[None, :]
+        pos = tl.where(rows == pr, missing_col, pos)
+    elif missing == 0:
+        pass
+    else:
+        r = tl.full((block, block), 0, w.dtype)
+        pos = rows
+
+    return pos, r
+
+
+@libentry()
+@triton.jit
+def _det_backward_kernel(
+    A,
+    DET,
+    GRAD,
+    OUT,
+    N,
+    EPS,
+    BLOCK_N: tl.constexpr,
+):
+    """One program per matrix: one pivoted Gauss-Jordan sweep of ``[A^T | I]``."""
+    pid = tle.program_id(0)
+    base = pid * N * N
+    rows = tl.arange(0, BLOCK_N)
+    rmask = rows < N
+    tile = rmask[:, None] & rmask[None, :]
+
+    det = tl.load(DET + pid)
+    grad = tl.load(GRAD + pid)
+
+    w = tl.load(A + base + rows[None, :] * N + rows[:, None], mask=tile, other=0.0)
+    if det == 0.0:
+        pos, adjugate = _det_singular_adjugate(w, rows, N)
+        tl.store(
+            OUT + base + pos[:, None] * N + rows[None, :],
+            grad * adjugate,
+            mask=tile,
+        )
+    else:
+        r = tl.where(rows[:, None] == rows[None, :], w * 0.0 + 1.0, w * 0.0)
+        active = rmask
+        pos = tl.zeros((BLOCK_N,), dtype=tl.int32)
+
+        for k in range(0, N):
+            colv = tl.sum(tl.where(rows[None, :] == k, w, 0.0), axis=1)
+            score = tl.where(active, tl.abs(colv), -1.0)
+            best = tl.max(score, axis=0)
+            pr = tl.min(tl.where(score == best, rows, BLOCK_N), axis=0)
+            pr = tl.where(
+                best < 0.0, tl.min(tl.where(active, rows, BLOCK_N), axis=0), pr
+            )
+            pivot = tl.sum(tl.where(rows == pr, colv, 0.0), axis=0)
+            safe = tl.where(pivot == 0.0, EPS, pivot)
+            un = tl.sum(tl.where(rows[:, None] == pr, w, 0.0), axis=0) / safe
+            vn = tl.sum(tl.where(rows[:, None] == pr, r, 0.0), axis=0) / safe
+            mult = tl.where(rows == pr, colv * 0.0, colv)
+            w = tl.where(
+                rows[:, None] == pr, un[None, :], w - mult[:, None] * un[None, :]
+            )
+            r = tl.where(
+                rows[:, None] == pr, vn[None, :], r - mult[:, None] * vn[None, :]
+            )
+            active = active & (rows != pr)
+            pos = tl.where(rows == pr, k, pos)
+
+        tl.store(
+            OUT + base + pos[:, None] * N + rows[None, :], det * grad * r, mask=tile
+        )
+
+
+_DET_BACKWARD_MAX_N = 128
+
+
+@libentry()
+@triton.jit
+def _det_backward_lu_kernel(
+    LU,
+    PIVOTS,
+    DET,
+    GRAD,
+    OUT,
+    N,
+    BLOCK_N: tl.constexpr,
+):
+    """One program solves one column of A^{-T} from the saved LU factors."""
+    pid = tle.program_id(0)
+    bid = pid // N
+    col = pid % N
+    base = bid * N * N
+    det = tl.load(DET + bid)
+    if det != 0.0:
+        rows = tl.arange(0, BLOCK_N)
+        rmask = rows < N
+        v = (rows == col).to(tl.float32)
+        for k in range(N):
+            x = tl.sum(tl.where(rows == k, v, 0.0), 0)
+            x = x / tl.load(LU + base + k * N + k)
+            coefficients = tl.load(LU + base + k * N + rows, mask=rmask, other=0.0)
+            v = tl.where(rows > k, v - coefficients * x, v)
+            v = tl.where(rows == k, x, v)
+        for step in range(N):
+            k = N - 1 - step
+            x = tl.sum(tl.where(rows == k, v, 0.0), 0)
+            coefficients = tl.load(LU + base + k * N + rows, mask=rmask, other=0.0)
+            v = tl.where(rows < k, v - coefficients * x, v)
+        pos = rows
+        for step in range(N):
+            k = N - 1 - step
+            pivot = tl.load(PIVOTS + bid * N + k) - 1
+            pos = tl.where(pos == k, pivot, tl.where(pos == pivot, k, pos))
+        tl.store(
+            OUT + base + pos * N + col,
+            v * (det * tl.load(GRAD + bid)),
+            mask=rmask,
+        )
+
+
+@libentry()
+@triton.jit
+def _det_backward_singular_kernel(
+    A,
+    DET,
+    GRAD,
+    OUT,
+    N,
+    BLOCK_N: tl.constexpr,
+):
+    """Adjugate gradient for matrices whose saved determinant underflowed."""
+    pid = tle.program_id(0)
+    if tl.load(DET + pid) == 0.0:
+        base = pid * N * N
+        rows = tl.arange(0, BLOCK_N)
+        rmask = rows < N
+        tile = rmask[:, None] & rmask[None, :]
+        w = tl.load(A + base + rows[None, :] * N + rows[:, None], mask=tile, other=0.0)
+        grad = tl.load(GRAD + pid)
+        pos, adjugate = _det_singular_adjugate(w, rows, N)
+        tl.store(
+            OUT + base + pos[:, None] * N + rows[None, :],
+            grad * adjugate,
+            mask=tile,
+        )
+
+
+class _LinalgDetFunction(torch.autograd.Function):
+    """Autograd wrapper giving ``_linalg_det`` a Triton backward."""
+
+    @staticmethod
+    def forward(ctx, A):
+        result, LU, pivots = _linalg_det(A)
+        n = A.shape[-1]
+        ctx.use_lu_path = 64 < n <= _DET_BACKWARD_MAX_N
+        if ctx.use_lu_path:
+            ctx.save_for_backward(A, result, LU, pivots)
+        else:
+            ctx.save_for_backward(A, result)
+        ctx.mark_non_differentiable(LU, pivots)
+        return result, LU, pivots
+
+    @staticmethod
+    def backward(ctx, grad_result, grad_LU, grad_pivots):
+        if ctx.use_lu_path:
+            A, det, LU, pivots = ctx.saved_tensors
+            return linalg_det_backward(grad_result, A, det, LU=LU, pivots=pivots)
+        A, det = ctx.saved_tensors
+        return linalg_det_backward(grad_result, A, det)
+
+
+def linalg_det_backward(grad_result, A, det, LU=None, pivots=None):
+    """Return the matrix gradient using the saved determinant of a real matrix."""
+    if A.dtype not in (torch.float32, torch.float64):
+        raise TypeError("linalg_det_backward only supports float32 and float64")
+    if grad_result is None:
+        return None
+    n = A.shape[-1]
+    if n > _DET_BACKWARD_MAX_N:
+        raise NotImplementedError(
+            "_linalg_det backward currently supports matrices up to "
+            f"{_DET_BACKWARD_MAX_N} x {_DET_BACKWARD_MAX_N}, got {n} x {n}"
+        )
+    orig_dtype = A.dtype
+    downcast = orig_dtype == torch.float64 and not _HAS_FP64
+    work_dtype = torch.float32 if downcast else orig_dtype
+    grad_input = torch.empty(
+        A.shape,
+        dtype=work_dtype,
+        device=A.device,
+        memory_format=torch.contiguous_format,
+    )
+    if n == 0 or A.numel() == 0:
+        return grad_input.to(orig_dtype)
+    if downcast:
+        A_work = A.detach().to(torch.float32)
+        det_work = det.detach().to(torch.float32)
+        grad_work = grad_result.detach().to(torch.float32)
+    else:
+        A_work, det_work, grad_work = A, det, grad_result
+    batch = math.prod(A.shape[:-2]) if A.dim() > 2 else 1
+    block_n = triton.next_power_of_2(n)
+    if n > 64 and LU is not None and pivots is not None:
+        if downcast:
+            LU_work = LU.detach().to(torch.float32)
+        else:
+            LU_work = LU
+        with torch_device_fn.device(A.device):
+            _det_backward_lu_kernel[(batch * n,)](
+                LU_work.contiguous().reshape(-1),
+                pivots.contiguous().reshape(-1),
+                det_work.contiguous().reshape(-1),
+                grad_work.contiguous().reshape(-1),
+                grad_input.reshape(-1),
+                n,
+                BLOCK_N=block_n,
+                num_warps=4,
+                num_stages=1,
+            )
+            _det_backward_singular_kernel[(batch,)](
+                A_work.contiguous().reshape(-1),
+                det_work.contiguous().reshape(-1),
+                grad_work.contiguous().reshape(-1),
+                grad_input.reshape(-1),
+                n,
+                BLOCK_N=block_n,
+                num_warps=4,
+                num_stages=1,
+            )
+        return grad_input.to(orig_dtype)
+    num_warps = min(8, max(1, (block_n * block_n * 8) // 8192))
+    with torch_device_fn.device(A.device):
+        _det_backward_kernel[(batch,)](
+            A_work.contiguous().reshape(-1),
+            det_work.contiguous().reshape(-1),
+            grad_work.contiguous().reshape(-1),
+            grad_input.reshape(-1),
+            n,
+            torch.finfo(work_dtype).eps,
+            BLOCK_N=block_n,
+            num_warps=num_warps,
+            num_stages=1,
+        )
+    return grad_input.to(orig_dtype)
 
 
 # ---------------------------------------------------------------------------

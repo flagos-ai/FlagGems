@@ -48,6 +48,8 @@ Tile budgets are expressed in elements because the UB cost is dominated by the
 int32 compare/accumulate materialisation (~8-12 bytes per element).
 """
 
+import logging
+
 import torch
 
 try:  # must be imported before triton on this stack
@@ -58,6 +60,8 @@ except Exception:  # pragma: no cover
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _TILE_ELEMS = 8192  # elements per staged tile of the 2-D passes
 _THIN_ELEMS = 2048  # ... when the tile is thinner than a 32B burst
@@ -450,6 +454,7 @@ def _run_flat(x, dst, numel, itemsize):
 
 
 def any_dims(inp, dim=None, keepdim=False):
+    logger.debug("GEMS_ASCEND ANY_DIMS")
     x = inp
     if x.dtype == torch.bool:
         try:
