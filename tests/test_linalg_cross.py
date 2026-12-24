@@ -80,6 +80,11 @@ def _assert_cross_close(result, reference, dtype):
     ],
 )
 def test_linalg_cross(input_shape, other_shape, dim, dtype):
+    if flag_gems.vendor_name == "enflame" and dtype.is_complex and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side aten torch.linalg.cross does not support complex "
+            "dtypes (op_aten_cross.h:411 data type not support)"
+        )
     input = _randn(input_shape, dtype)
     other = _randn(other_shape, dtype)
     ref_input = _to_cross_reference(input, dtype)
@@ -94,6 +99,11 @@ def test_linalg_cross(input_shape, other_shape, dim, dtype):
 @pytest.mark.linalg_cross_out
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
 def test_linalg_cross_noncontiguous_input_and_out(dtype):
+    if flag_gems.vendor_name == "enflame" and dtype.is_complex and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side aten torch.linalg.cross does not support complex "
+            "dtypes (op_aten_cross.h:411 data type not support)"
+        )
     input = _randn((2, 4, 3), dtype).transpose(1, 2)
     other = _randn((1, 4, 3), dtype).transpose(1, 2)
     out = torch.empty((2, 4, 3), dtype=dtype, device=flag_gems.device).transpose(1, 2)
@@ -121,6 +131,11 @@ def test_linalg_cross_rejects_different_input_ranks():
 @pytest.mark.linalg_cross
 @pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
 def test_linalg_cross_conjugated_view(dtype):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side aten torch.linalg.cross does not support complex "
+            "dtypes (op_aten_cross.h:411 data type not support)"
+        )
     input = _randn((2, 3, 4), dtype).conj()
     other = _randn((1, 3, 4), dtype)
     ref_input = utils.to_reference(input)

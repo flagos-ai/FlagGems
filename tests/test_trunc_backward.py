@@ -195,3 +195,20 @@ def test_trunc_backward_kernel_ran(dtype):
         if event.device_time_total > 0
     ]
     assert any("zeros_kernel" in name for name, _ in launches), launches
+
+
+@pytest.mark.trunc_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend gradient storage")
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_trunc_backward_expanded_gradient(dtype):
+    base = torch.randn((1, 17), device=flag_gems.device, dtype=dtype)
+    grad = base.expand(37, -1)
+    before = utils.to_reference(base.clone())
+    version = grad._version
+    result = flag_gems.trunc_backward(grad)
+    assert result.shape == grad.shape and result.dtype == grad.dtype
+    assert result.device == grad.device and result.is_contiguous()
+    assert result.data_ptr() != grad.data_ptr()
+    assert grad._version == version
+    utils.gems_assert_equal(base, before)
+    utils.gems_assert_equal(result, torch.zeros_like(before.expand_as(grad)))
