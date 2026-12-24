@@ -76,6 +76,75 @@ def test_mm(M, N, K, dtype, b_column_major):
 
 
 @pytest.mark.mm
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "metax", reason="MetaX split-K tuning contract"
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    "k,split_k,allow_async", [(2047, 16, False), (2048, 16, True), (2047, 1, True)]
+)
+def test_metax_mm_masked_fp32_partial_pruning(
+    monkeypatch, dtype, k, split_k, allow_async
+):
+    # This is a CPU/meta selector test, not a compile of a rejected pipeline.
+    # Both half-input and fp32-input split K write the same fp32 workspace.
+    from importlib import import_module
+    from types import SimpleNamespace
+
+    provider = import_module("flag_gems.runtime.backend._metax.ops.mm")
+    monkeypatch.setattr(
+        provider,
+        "get_device_properties",
+        lambda _index: SimpleNamespace(
+            multi_processor_count=128, shared_memory_per_block=64 * 1024
+        ),
+    )
+    m, n = 64, 256
+    a = torch.empty((m, k), dtype=dtype, device="meta")
+    b = torch.empty((k, n), dtype=dtype, device="meta")
+    out = torch.empty(
+        (m, n), dtype=torch.float32 if split_k > 1 else dtype, device="meta"
+    )
+    args = dict(
+        A=a,
+        B=b,
+        C=out,
+        M=m,
+        N=n,
+        K=k,
+        SAM=k,
+        SAK=1,
+        SBK=n,
+        SBN=1,
+        SCM=n,
+        SCN=1,
+        SPLIT_K=split_k,
+    )
+    configs = [
+        triton.Config(
+            dict(
+                BM=16,
+                BN=32,
+                BK=64,
+                GROUP_M=1,
+                TRANSPOSE=False,
+                STATIC_K=False,
+                pipeline=pipeline,
+                scenario="",
+            ),
+            num_warps=4,
+            num_stages=2,
+        )
+        for pipeline in ("basic", "cpasync")
+    ]
+    selected = provider._prune_gemm(configs, args)
+    assert [cfg.kwargs["pipeline"] for cfg in selected] == (
+        ["basic", "cpasync"] if allow_async else ["basic"]
+    )
+    assert len(configs) == 2  # Runtime pruning must not mutate the YAML candidate pool.
+
+
+@pytest.mark.mm
 @pytest.mark.mm_out
 @pytest.mark.mm_streamk
 @pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="NVIDIA Ampere Stream-K")

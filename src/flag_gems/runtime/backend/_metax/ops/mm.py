@@ -156,13 +156,14 @@ def _prune_gemm(configs, named_args, **kwargs):
             # Masked edges make this layout spill heavily with deeper stages.
             continue
         if (
-            size == 4
+            args["C"].dtype == torch.float32
             and args.get("SPLIT_K", 1) > 1
             and k % (bk * args["SPLIT_K"]) != 0
             and meta["pipeline"].startswith("cpasync")
         ):
-            # This FlagTree backend's genSwiMask asserts on the masked FP32
-            # split-K async pipeline. The basic pipeline handles the same tail.
+            # genSwiMask rejects the masked async FP32 partial path, including
+            # FP16/BF16 inputs writing the same FP32 split-K workspace. The
+            # basic pipeline handles the tail; retain async complete panels.
             continue
         if meta["STATIC_K"] and bm != bn and size != 4:
             continue
