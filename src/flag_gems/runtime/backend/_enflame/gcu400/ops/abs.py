@@ -145,7 +145,7 @@ def _flat_path_ok(A):
 
 
 def abs(A):
-    logger.debug("GEMS_ENFLAME ABS")
+    logger.debug("GEMS_ENFLAME_GCU400 ABS")
     # The tuned flat kernel is inference only: it cannot attach an autograd
     # node. Differentiable calls must go through the AbsFunction so the
     # result carries grad_fn and abs_backward receives the saved input.
@@ -161,7 +161,7 @@ def abs(A):
 
 
 def abs_(A):
-    logger.debug("GEMS_ENFLAME ABS_")
+    logger.debug("GEMS_ENFLAME_GCU400 ABS_")
     if not _flat_path_ok(A):
         from flag_gems.ops.abs import abs_ as _public
 
@@ -173,16 +173,19 @@ def abs_(A):
 def _choose_backward_launch(n_total, itemsize):
     """Return (block, num_warps, grid_cap) for the flat abs-backward kernel."""
     if n_total <= 8192:
-        return max(triton.next_power_of_2(n_total), 64), 4, NUM_SIPS * 2
-    if n_total <= 65536:
-        return 8192, 8, NUM_SIPS * 2
-    if n_total <= 524288:
-        return 32768, 8, NUM_SIPS * 2
-    if itemsize == 4:
-        return 65536, 8, NUM_SIPS * 2
-    if n_total > (1 << 28):
-        return 131072, 2, NUM_SIPS * 2
-    return 65536, 2, NUM_SIPS
+        block = 1 << (max(n_total, 1) - 1).bit_length()
+        return max(block, 64), 4, NUM_SIPS * 2
+    if n_total <= (1 << 22):
+        if itemsize == 4:
+            return 4096, 4, NUM_SIPS * 2
+        return 8192, 4, NUM_SIPS * 2
+    return 32768, 2, NUM_SIPS * 2
+
+
+# Compiled launcher cache keyed by dtype/device/grid/tile/pointer-alignment;
+# saved tensors, incoming grads and the output are supplied per call.
+_ABS_BWD_LAUNCHERS = {}
+_ABS_BWD_LAUNCHER_CAP = 256
 
 
 def _launch_abs_backward(grad_output, x, out):
@@ -190,11 +193,32 @@ def _launch_abs_backward(grad_output, x, out):
     if n_total == 0:
         return
     block, num_warps, grid_cap = _choose_backward_launch(n_total, x.element_size())
-    grid_size = min(triton.cdiv(n_total, block), grid_cap)
+    grid_size = min((n_total + block - 1) // block, grid_cap)
+    device_index = x.device.index
+    key = (
+        x.dtype,
+        device_index,
+        block,
+        num_warps,
+        grid_size,
+        grad_output.data_ptr() % 16 == 0,
+        x.data_ptr() % 16 == 0,
+        out.data_ptr() % 16 == 0,
+    )
+    launcher = _ABS_BWD_LAUNCHERS.get(key)
+    if launcher is not None:
+        if device_index == torch_device_fn.current_device():
+            launcher(grad_output, x, out, n_total, block)
+        else:
+            with torch_device_fn.device(x.device):
+                launcher(grad_output, x, out, n_total, block)
+        return
+    kernel = abs_backward_flat_kernel.fn
+    same_device = device_index == torch_device_fn.current_device()
     for attempt in range(3):
         try:
-            with torch_device_fn.device(x.device):
-                abs_backward_flat_kernel[(grid_size,)](
+            if same_device:
+                compiled = kernel[(grid_size,)](
                     grad_output,
                     x,
                     out,
@@ -202,12 +226,25 @@ def _launch_abs_backward(grad_output, x, out):
                     BLOCK=block,
                     num_warps=num_warps,
                 )
+            else:
+                with torch_device_fn.device(x.device):
+                    compiled = kernel[(grid_size,)](
+                        grad_output,
+                        x,
+                        out,
+                        n_total,
+                        BLOCK=block,
+                        num_warps=num_warps,
+                    )
+            if len(_ABS_BWD_LAUNCHERS) >= _ABS_BWD_LAUNCHER_CAP:
+                _ABS_BWD_LAUNCHERS.pop(next(iter(_ABS_BWD_LAUNCHERS)))
+            _ABS_BWD_LAUNCHERS[key] = compiled[(grid_size, 1, 1)]
             return
         except Exception as exc:
             if attempt == 2:
                 raise
             logger.warning(
-                "GEMS_ENFLAME abs_backward flat kernel launch failed (attempt %d): %s",
+                "GEMS_ENFLAME_GCU400 abs_backward flat kernel launch failed (attempt %d): %s",
                 attempt + 1,
                 exc,
             )
@@ -215,7 +252,7 @@ def _launch_abs_backward(grad_output, x, out):
 
 def abs_backward(grad_output, input):
     """Fused gradient of real abs: ``grad_output * sign(input)``."""
-    logger.debug("GEMS_ENFLAME ABS_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ABS_BACKWARD")
     if grad_output.device != input.device:
         raise ValueError("abs_backward: grad_output and input must be on one device")
     if grad_output.shape != input.shape:
@@ -223,9 +260,11 @@ def abs_backward(grad_output, input):
     if grad_output.dtype != input.dtype:
         raise ValueError("abs_backward: grad_output and input must have the same dtype")
 
-    input = input.contiguous()
-    grad_output = grad_output.contiguous()
-    grad_input = torch.empty_like(input, memory_format=torch.contiguous_format)
+    if not input.is_contiguous():
+        input = input.contiguous()
+    if not grad_output.is_contiguous():
+        grad_output = grad_output.contiguous()
+    grad_input = torch.empty_like(input)
     n_elements = input.numel()
     if n_elements == 0:
         return grad_input
@@ -235,11 +274,7 @@ def abs_backward(grad_output, input):
 
         return _public_backward(grad_output, input)
 
-    _launch_abs_backward(
-        grad_output.reshape(-1),
-        input.reshape(-1),
-        grad_input.reshape(-1),
-    )
+    _launch_abs_backward(grad_output, input, grad_input)
     return grad_input
 
 

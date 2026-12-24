@@ -135,7 +135,7 @@ def _vstack_gs48_kernel(
 def vstack(
     tensors: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]],
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME VSTACK")
+    logger.debug("GEMS_ENFLAME_GCU400 VSTACK")
     n = len(tensors)
     if n == 0:
         raise RuntimeError("vstack expected a non-empty TensorList")

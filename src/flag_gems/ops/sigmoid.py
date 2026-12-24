@@ -90,7 +90,7 @@ def _launch_thead_fp32_contiguous(x, out):
 
 
 def sigmoid(self):
-    logger.debug("GEMS SIGMOID_FORWARD")
+    logger.debug("GEMS SIGMOID")
     if _use_thead_fp32_contiguous(self):
         return _launch_thead_fp32_contiguous(self, torch.empty_like(self))
     output = sigmoid_forward(self)
@@ -104,7 +104,7 @@ def sigmoid_backward(grad_output, output):
 
 
 def sigmoid_(A):
-    logger.debug("GEMS SIGMOID__FORWARD")
+    logger.debug("GEMS SIGMOID_")
     if _use_thead_fp32_contiguous(A):
         return _launch_thead_fp32_contiguous(A, A)
     out = sigmoid_forward(A, out0=A)

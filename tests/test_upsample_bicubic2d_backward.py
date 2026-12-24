@@ -36,12 +36,14 @@ DTYPES = [
     pytest.param(
         torch.float64,
         marks=pytest.mark.skipif(
-            flag_gems.vendor_name in ("ascend", "iluvatar", "enflame")
+            flag_gems.vendor_name in ("ascend", "iluvatar", "enflame", "kunlunxin")
             or (flag_gems.vendor_name == "mthreads" and not _CPU_REFERENCE),
             reason=(
                 "Ascend rejects FP64; Iluvatar FP64 arithmetic is incorrect; "
                 "MUSA FP64 kernel is tested against CPU because muDNN rejects DOUBLE; "
-                "enflame/GCU does not support FP64/FP4/COMPLEX128"
+                "enflame/GCU does not support FP64/FP4/COMPLEX128; "
+                "kunlunxin reports fp64_enabled=False and silently stores "
+                "FP64 tensors as FP32"
             ),
         ),
     ),

@@ -474,26 +474,14 @@ def _cudnn_attn_bwd_dkv_dual_dim(
 # DS key omitted it, letting bias-tuned configs leak into dense shapes).
 # ---------------------------------------------------------------------------
 _CUDNN_DQ_CONFIGS = [
-    triton.Config({"BLOCK_M": 32, "BLOCK_N": 64}, num_warps=4, num_stages=2),
-    triton.Config({"BLOCK_M": 64, "BLOCK_N": 32}, num_warps=4, num_stages=2),
-    triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=4, num_stages=2),
-    triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=4, num_stages=3),
-    triton.Config({"BLOCK_M": 64, "BLOCK_N": 128}, num_warps=4, num_stages=2),
-    triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=4, num_stages=2),
-    triton.Config({"BLOCK_M": 64, "BLOCK_N": 128}, num_warps=4, num_stages=3),
-    triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=4, num_stages=3),
-    triton.Config({"BLOCK_M": 128, "BLOCK_N": 128}, num_warps=4, num_stages=2),
     # GCU400 (L600) low-warp tiles (verified on the identical kernel body by
     # the flash_attention_backward gcu400 tune, -34%..-50% for the dq kernel).
     triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=2, num_stages=2),
-    triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=2, num_stages=3),
     triton.Config({"BLOCK_M": 64, "BLOCK_N": 128}, num_warps=2, num_stages=2),
     # num_warps=8 tiles from the public space: the recorded baseline tuned
     # causal D=128 shapes onto these, and they remain reachable now that
     # IS_CAUSAL is part of the autotune key.
     triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=8, num_stages=3),
-    triton.Config({"BLOCK_M": 64, "BLOCK_N": 128}, num_warps=8, num_stages=3),
-    triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=8, num_stages=3),
 ]
 
 _CUDNN_DKV_CONFIGS = [
@@ -502,16 +490,7 @@ _CUDNN_DKV_CONFIGS = [
     # causal, and the 2-warp (128, 128) tile wins the bias shapes.
     triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=2, num_stages=2),
     triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=2, num_stages=3),
-    triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=1, num_stages=2),
-    triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=1, num_stages=3),
     triton.Config({"BLOCK_M": 128, "BLOCK_N": 128}, num_warps=2, num_stages=2),
-    triton.Config({"BLOCK_M": 128, "BLOCK_N": 128}, num_warps=4, num_stages=2),
-    triton.Config({"BLOCK_M": 64, "BLOCK_N": 128}, num_warps=2, num_stages=2),
-    triton.Config({"BLOCK_M": 64, "BLOCK_N": 128}, num_warps=1, num_stages=2),
-    triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=2, num_stages=2),
-    triton.Config({"BLOCK_M": 256, "BLOCK_N": 64}, num_warps=2, num_stages=2),
-    triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=4, num_stages=2),
-    triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=4, num_stages=2),
 ]
 
 
@@ -1509,7 +1488,7 @@ def cudnn_attention_backward(
     layout additionally provides 4x better memory coalescing for Q/K/V
     seq-dim loads (stride=D vs stride=H*D in BSHD).
     """
-    logger.debug("GEMS_ENFLAME CUDNN_ATTENTION_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 CUDNN_ATTENTION_BACKWARD")
 
     lse = logsumexp.float()
     if lse.ndim == 4 and lse.shape[-1] == 1:

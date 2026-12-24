@@ -21,9 +21,13 @@ launch. A dedicated low-argument kernel covers the common case of a short list
 of identically shaped contiguous tensors, where the host launch path dominates.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_SLOTS = 8
 _SMALL_TOTAL = 262144
@@ -535,6 +539,7 @@ def _resolve_scalar(sc):
 
 
 def foreach_mul_tensor_(self, other):
+    logger.debug("GEMS_METAX FOREACH_MUL_TENSOR_")
     if isinstance(self, torch.Tensor):
         tensors = (self,)
     elif isinstance(self, (list, tuple)):

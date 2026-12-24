@@ -29,11 +29,14 @@ Dynamic-extent dsa.copy does not legalize on this toolchain, and masked accesses
 scalarize, so both are confined to the tiny path.
 """
 
+import logging
+
 import torch
-import torch_npu  # noqa: F401  (must be imported before triton in this environment)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # torch dtype -> triton element type (bool is read/written as int8, 0/1 bytes)
 _TL_DTYPE = {
@@ -141,6 +144,7 @@ def _ne_small_kernel(
 
 
 def ne_scalar(A, B):
+    logger.debug("GEMS_ASCEND NE_SCALAR")
     if not isinstance(A, torch.Tensor):
         A = torch.as_tensor(A)
     if not A.is_contiguous():

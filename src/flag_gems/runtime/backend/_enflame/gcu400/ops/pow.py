@@ -632,7 +632,7 @@ def _pow_tensor_tensor_impl(A, exponent, out=None):
 
 
 def pow_tensor_tensor(A, exponent):
-    logger.debug("GEMS_ENFLAME POW_TENSOR_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 POW_TENSOR_TENSOR")
     a_s = _scalar_value(A)
     e_s = _scalar_value(exponent)
     if a_s is not None and e_s is not None:
@@ -649,7 +649,7 @@ def pow_tensor_tensor(A, exponent):
 
 
 def pow_tensor_tensor_(A, exponent):
-    logger.debug("GEMS_ENFLAME POW_TENSOR_TENSOR_")
+    logger.debug("GEMS_ENFLAME_GCU400 POW_TENSOR_TENSOR_")
     a_s = _scalar_value(A)
     e_s = _scalar_value(exponent)
     if a_s is not None:
@@ -666,19 +666,19 @@ def pow_tensor_tensor_(A, exponent):
 
 
 def pow_tensor_scalar(A, exponent):
-    logger.debug("GEMS_ENFLAME POW_TENSOR_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 POW_TENSOR_SCALAR")
     return _pow_tensor_base_scalar(A, exponent)
 
 
 def pow_tensor_scalar_(A, exponent):
-    logger.debug("GEMS_ENFLAME POW_TENSOR_SCALAR_")
+    logger.debug("GEMS_ENFLAME_GCU400 POW_TENSOR_SCALAR_")
     if _flat_guard(A, A.dtype) and A.is_contiguous():
         return _pow_tensor_base_scalar(A, exponent, out=A)
     return pow_func_tensor_scalar(A, exponent, out0=A)
 
 
 def pow_scalar(A, exponent):
-    logger.debug("GEMS_ENFLAME POW_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 POW_SCALAR")
     a_s = _scalar_value(A)
     if a_s is None:
         return pow_func_scalar_tensor(A, exponent)

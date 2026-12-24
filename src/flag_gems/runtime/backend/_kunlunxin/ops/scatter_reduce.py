@@ -705,7 +705,7 @@ def scatter_reduce(inp, dim, index, src, reduce, *, include_self=True):
 
 
 def scatter_reduce_(inp, dim, index, src, reduce, *, include_self=True):
-    logger.debug("GEMS_KUNLUNXIN SCATTER_REDUCE_TWO_")
+    logger.debug("GEMS_KUNLUNXIN SCATTER_REDUCE_")
     result = scatter_reduce(inp, dim, index, src, reduce, include_self=include_self)
     inp.copy_(result)
     return inp

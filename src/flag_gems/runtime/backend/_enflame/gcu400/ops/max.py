@@ -60,6 +60,7 @@ def max_kernel_1_grid(
     mid,
     M,
     BLOCK_SIZE: tl.constexpr,
+    EVEN: tl.constexpr,
 ):
     pid = tl.program_id(0)
     num_progs = tl.num_programs(0)
@@ -68,20 +69,22 @@ def max_kernel_1_grid(
     min_val = get_dtype_min(dtype)
 
     acc = tl.full([BLOCK_SIZE], value=min_val, dtype=dtype)
-    nan_seen = tl.zeros([BLOCK_SIZE], dtype=tl.int32)
 
-    block_id = pid
-    while block_id * BLOCK_SIZE < M:
+    num_blocks = tl.cdiv(M, BLOCK_SIZE)
+    for block_id in tl.range(pid, num_blocks, num_progs):
         offset = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        mask = offset < M
-        vals = tl.load(inp + offset, mask=mask, other=min_val)
-        nan_seen = nan_seen | (vals != vals).to(tl.int32)
-        acc = tl.where(vals > acc, vals, acc)
-        block_id += num_progs
+        if EVEN:
+            vals = tl.load(inp + offset)
+        else:
+            vals = tl.load(inp + offset, mask=offset < M, other=min_val)
+        if tl.constexpr(dtype.is_floating()):
+            acc = tl.maximum(acc, vals, propagate_nan=tl.PropagateNan.ALL).to(dtype)
+        else:
+            acc = tl.where(vals > acc, vals, acc)
 
     max_val = tl.max(acc)
     if tl.constexpr(dtype.is_floating()):
-        max_val = tl.where(tl.max(nan_seen) > 0, float("nan"), max_val)
+        max_val = tl.where(tl.max((acc != acc).to(tl.int32)) > 0, float("nan"), max_val)
     tl.store(mid + pid, max_val)
 
 
@@ -109,11 +112,19 @@ def max_kernel_inner_1d(
     out_index,
     M,
     N,
+    BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    num_stages: tl.constexpr = 1,
+    EVEN_M: tl.constexpr,
+    EVEN_N: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    step = tl.num_programs(0)
+    tx = tl.program_id(0)
+    ty = tl.program_id(1)
+    tz = tl.program_id(2)
+    nx = tl.num_programs(0)
+    ny = tl.num_programs(1)
+    nz = tl.num_programs(2)
+    tile_id = tx + nx * (ty + ny * tz)
+    num_progs = nx * ny * nz
 
     dtype = inp.type.element_ty
     min_value = get_dtype_min(dtype)
@@ -130,28 +141,43 @@ def max_kernel_inner_1d(
         acc_dtype = tl.int32
     else:
         acc_dtype = dtype
+    acc_min = get_dtype_min(acc_dtype)
 
-    for row_id in tl.range(pid, M, step, num_stages=num_stages):
-        max_vals = tl.full([BLOCK_N], value=get_dtype_min(acc_dtype), dtype=acc_dtype)
-        max_idxs = tl.zeros([BLOCK_N], dtype=tl.int32)
+    num_tiles = tl.cdiv(M, BLOCK_M)
+    for tile_id in tl.range(tile_id, num_tiles, num_progs):
+        rows = tile_id * BLOCK_M + tl.arange(0, BLOCK_M)
+        row_mask = rows < M
+        base = rows[:, None] * N
 
-        base = row_id * N
+        max_vals = tl.full([BLOCK_M, BLOCK_N], value=acc_min, dtype=acc_dtype)
+        max_idxs = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.int32)
+
         for col_off in tl.range(0, N, BLOCK_N):
             n_offset = col_off + tl.arange(0, BLOCK_N)
-            mask = n_offset < N
-            x = tl.load(inp + base + n_offset, mask=mask, other=min_value).to(acc_dtype)
+            if EVEN_M and EVEN_N:
+                x = tl.load(inp + base + n_offset[None, :]).to(acc_dtype)
+            else:
+                x = tl.load(
+                    inp + base + n_offset[None, :],
+                    mask=row_mask[:, None] & (n_offset[None, :] < N),
+                    other=min_value,
+                ).to(acc_dtype)
 
             update = x > max_vals
             max_vals = tl.where(update, x, max_vals)
-            max_idxs = tl.where(update, n_offset, max_idxs)
+            max_idxs = tl.where(update, n_offset[None, :], max_idxs)
 
-        final_max = tl.max(max_vals, axis=0)
-        eq_mask = max_vals == final_max
+        final_max = tl.max(max_vals, axis=1)
+        eq_mask = max_vals == final_max[:, None]
         max_idxs_masked = tl.where(eq_mask, max_idxs, 2147483647)
-        final_idx = tl.min(max_idxs_masked, axis=0)
+        final_idx = tl.min(max_idxs_masked, axis=1)
 
-        tl.store(out_value + row_id, final_max.to(dtype))
-        tl.store(out_index + row_id, final_idx)
+        if EVEN_M:
+            tl.store(out_value + rows, final_max.to(dtype))
+            tl.store(out_index + rows, final_idx.to(tl.int64))
+        else:
+            tl.store(out_value + rows, final_max.to(dtype), mask=row_mask)
+            tl.store(out_index + rows, final_idx.to(tl.int64), mask=row_mask)
 
 
 @libentry()
@@ -166,10 +192,13 @@ def max_kernel_non_inner(
     num_k_tiles,
     BLOCK_K: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    num_stages: tl.constexpr = 1,
 ):
-    pid = tl.program_id(0)
-    num_prog = tl.num_programs(0)
+    px = tl.program_id(0)
+    py = tl.program_id(1)
+    pz = tl.program_id(2)
+    nx = tl.num_programs(0)
+    ny = tl.num_programs(1)
+    work_id = px + nx * (py + ny * pz)
     total_work = M * num_k_tiles
 
     dtype = inp.type.element_ty
@@ -184,7 +213,7 @@ def max_kernel_non_inner(
     min_value = get_dtype_min(acc_dtype)
     orig_min = get_dtype_min(dtype)
 
-    for work_id in tl.range(pid, total_work, num_prog, num_stages=num_stages):
+    if work_id < total_work:
         m = work_id // num_k_tiles
         k_tile = work_id % num_k_tiles
         k_offset = k_tile * BLOCK_K + tl.arange(0, BLOCK_K)
@@ -214,11 +243,11 @@ def max_kernel_non_inner(
 
         out_offset = m * K + k_offset
         tl.store(out_value + out_offset, max_vals.to(dtype), k_mask)
-        tl.store(out_index + out_offset, max_idxs, k_mask)
+        tl.store(out_index + out_offset, max_idxs.to(tl.int64), k_mask)
 
 
 def max(inp):
-    logger.debug("GEMS_ENFLAME MAX")
+    logger.debug("GEMS_ENFLAME_GCU400 MAX")
 
     if torch.is_grad_enabled() and inp.requires_grad:
         return MaxFunction.apply(inp)
@@ -227,18 +256,28 @@ def max(inp):
         inp = inp.contiguous()
     M = inp.numel()
     dtype = inp.dtype
+    # A single-warp int64 reduction links the tops_redmax_v1/v2_si64 builtin
+    # into an ICALL relocation the GCU400 toolchain cannot resolve, so the
+    # int64 dtype launches four warps.
+    num_warps = 4 if dtype == torch.int64 else 1
 
     if M <= 10 * 1024 * 1024:
-        bsize = 16384
+        bsize = 8192
         num_programs = min(triton.cdiv(M, bsize), 48)
         block_mid = triton.next_power_of_2(num_programs)
         mid = torch.empty((num_programs,), dtype=dtype, device=inp.device)
         out = torch.empty([], dtype=dtype, device=inp.device)
+        k1_warps = 4
         with torch_device_fn.device(inp.device):
             max_kernel_1_grid[(num_programs,)](
-                inp, mid, M, BLOCK_SIZE=bsize, num_warps=1
+                inp,
+                mid,
+                M,
+                BLOCK_SIZE=bsize,
+                EVEN=M % bsize == 0,
+                num_warps=k1_warps,
             )
-            max_kernel_2[(1,)](mid, out, num_programs, block_mid, num_warps=1)
+            max_kernel_2[(1,)](mid, out, num_programs, block_mid, num_warps=num_warps)
     else:
         block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
         mid_size = triton.cdiv(M, block_size)
@@ -246,28 +285,36 @@ def max(inp):
         mid = torch.empty((mid_size,), dtype=dtype, device=inp.device)
         out = torch.empty([], dtype=dtype, device=inp.device)
         with torch_device_fn.device(inp.device):
-            max_kernel_1_simple[(mid_size, 1, 1)](inp, mid, M, block_size, num_warps=1)
-            max_kernel_2[(1, 1, 1)](mid, out, mid_size, block_mid, num_warps=1)
+            max_kernel_1_simple[(mid_size, 1, 1)](
+                inp, mid, M, block_size, num_warps=num_warps
+            )
+            max_kernel_2[(1, 1, 1)](mid, out, mid_size, block_mid, num_warps=num_warps)
     return out
 
 
-# gcu400 miscompiles a reduction whose lane vector reaches 512 B: the reduce
-# silently covers only part of the axis (the value becomes the max over a
-# subset and the index matches that wrong value).  Measured on
-# max_kernel_inner_1d, (4096, 256) dim=1: BLOCK_N=128 with fp32 and
-# BLOCK_N=256 with fp16/bf16 are wrong for ~94% of the rows, while 64 fp32
-# lanes and 128 fp16 lanes are exact.  Cap the reduction width at 256 B.
-_MAX_REDUCTION_BYTES = 256
+def _grid_3d(work):
+    gx = min(work, 65535)
+    rest = triton.cdiv(work, gx)
+    gy = min(rest, 255)
+    rest2 = triton.cdiv(rest, gy)
+    gz = min(rest2, 255)
+    return (gx, gy, gz)
 
 
-def _reduction_cap(inp):
-    # NB: the module-level ``max`` op shadows the builtin, so no max() here.
-    cap = _MAX_REDUCTION_BYTES // inp.element_size()
-    return cap if cap > 16 else 16
+def _inner_config(M, N):
+    # 2D tile over rows x columns: BLOCK_N up to 512 lanes with BLOCK_M rows
+    # keeps the value/index accumulators inside the DSM budget while each row
+    # covers the reduction in one or two chunks.
+    block_n = min(triton.next_power_of_2(N), 512)
+    block_m = min(triton.next_power_of_2(M), 32)
+    while block_m > 8 and triton.cdiv(M, block_m) < 8:
+        block_m //= 2
+    num_warps = 1 if block_n <= 64 else 2
+    return block_m, block_n, num_warps
 
 
 def max_dim(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME MAX_DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 MAX_DIM")
 
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     if torch.is_grad_enabled() and inp.requires_grad:
@@ -292,24 +339,30 @@ def max_dim(inp, dim=None, keepdim=False):
         # avoiding device sync and Python overhead from two torch.squeeze calls.
         shape_list.pop(dim)
     out_value = torch.empty(shape_list, dtype=inp.dtype, device=inp.device)
-    # GCU400 Triton int32 indices store only 4 bytes per lane; writing directly into an int64
-    # output tensor yields many zeros, so use an int32 buffer for kernel writes and convert to int64 once.
-    out_index = torch.empty(shape_list, dtype=torch.int32, device=inp.device)
+    out_index = torch.empty(shape_list, dtype=torch.int64, device=inp.device)
 
     if K == 1:
-        BLOCK_N = min(triton.next_power_of_2(N), _reduction_cap(inp))
-        grid_m = min(M, 48)
-        num_stages = 3 if M > grid_m else 1
+        BLOCK_M, BLOCK_N, num_warps = _inner_config(M, N)
+        num_tiles = triton.cdiv(M, BLOCK_M)
+        # A 16-bit accumulator miscompiles across grid-stride iterations of the
+        # 2D tile (fp32 and integer accumulators stay exact), so 16-bit dtypes
+        # keep a full one-tile-per-program grid while the rest is capped at 48.
+        if inp.dtype in (torch.float16, torch.bfloat16):
+            grid = _grid_3d(num_tiles)
+        else:
+            grid = _grid_3d(min(num_tiles, 48))
         with torch_device_fn.device(inp.device):
-            max_kernel_inner_1d[(grid_m,)](
+            max_kernel_inner_1d[grid](
                 inp,
                 out_value,
                 out_index,
                 M,
                 N,
+                BLOCK_M=BLOCK_M,
                 BLOCK_N=BLOCK_N,
-                num_stages=num_stages,
-                num_warps=1,
+                EVEN_M=M % BLOCK_M == 0,
+                EVEN_N=N % BLOCK_N == 0,
+                num_warps=num_warps,
             )
     else:
         # BLOCK_K is the width of the loop-carried accumulator (output
@@ -330,17 +383,27 @@ def max_dim(inp, dim=None, keepdim=False):
             torch.float16: 2,
             torch.bfloat16: 2,
         }
-        BLOCK_K = min(
-            triton.next_power_of_2(K), min(512 // _acc_bpes.get(inp.dtype, 8), 128)
-        )
-        BLOCK_N = min(triton.next_power_of_2(N), _reduction_cap(inp))
+        # int64 accumulators miscompile above 128 lanes; the narrower 4-byte and
+        # 2-byte dtypes stay exact at 256 lanes.
+        acc_bytes = _acc_bpes.get(inp.dtype, 8)
+        max_acc_lanes = 128 if acc_bytes == 8 else 256
+        # A 512-lane 4-byte accumulator tiles the whole K row contiguously; it
+        # only pays off once the plane count fills the grid and stays exact for
+        # the 4-byte units (2-byte fp16/bf16 lanes are capped at 256).
+        if acc_bytes == 4 and M >= 256 and K >= 512:
+            BLOCK_K = min(triton.next_power_of_2(K), 512)
+            BLOCK_N = min(triton.next_power_of_2(N), 64)
+            num_warps = 4
+        else:
+            BLOCK_K = min(triton.next_power_of_2(K), max_acc_lanes)
+            BLOCK_N = min(triton.next_power_of_2(N), 128)
+            num_warps = 2
 
         num_k_tiles = triton.cdiv(K, BLOCK_K)
-        total_work = M * num_k_tiles
-        grid_size = min(total_work, 48)
+        grid = _grid_3d(M * num_k_tiles)
 
         with torch_device_fn.device(inp.device):
-            max_kernel_non_inner[(grid_size,)](
+            max_kernel_non_inner[grid](
                 inp,
                 out_value,
                 out_index,
@@ -350,15 +413,14 @@ def max_dim(inp, dim=None, keepdim=False):
                 num_k_tiles,
                 BLOCK_K=BLOCK_K,
                 BLOCK_N=BLOCK_N,
-                num_stages=1,
                 # num_warps=1 miscompiles the second grid-stride iteration
                 # (total_work > 48): the last work items return the max over a
                 # subset (measured on (200, 2560, 3) dim=0 fp32: k = 6144..7678
-                # wrong, max err 2.0).  4 warps is exact.
-                num_warps=4,
+                # wrong, max err 2.0).  2 warps is exact on the 3D grid.
+                num_warps=num_warps,
             )
 
-    return MaxOut(values=out_value, indices=out_index.to(torch.int64))
+    return MaxOut(values=out_value, indices=out_index)
 
 
 class MaxFunction(torch.autograd.Function):
@@ -415,8 +477,10 @@ class MaxDimFunction(torch.autograd.Function):
 # gradient. The kernels below take an int32 index and cap the grid, striding
 # inside the kernel instead of growing a grid axis.
 _MAX_GRID = 65535
+# GCU400 launches 48 programs per wave; a second wave of scatter programs costs
+# more than the stride loop inside one wave.
+_MAX_SCATTER_GRID = 48
 _INDEX_SAFE_LIMIT = 0x7FFFFFFF
-_SHARE_BLOCK = 2048
 
 
 @libentry()
@@ -455,21 +519,46 @@ def max_backward_scatter_lastdim_kernel(
     reduction,
     rows,
     BLOCK: tl.constexpr,
+    FULL_ROW: tl.constexpr = False,
+    BLOCK_R: tl.constexpr = 16,
+    BLOCK_C: tl.constexpr = 64,
 ):
     """Scatter the values gradient onto the argmax of each row (innermost dim).
 
     One lane per row, so the whole launch moves ``rows`` elements regardless of
-    how wide the reduction is.
+    how wide the reduction is.  With ``FULL_ROW`` the kernel writes the whole
+    slab as one tile pass (the tile that owns the argmax holds the gradient,
+    every other element is zero), which fuses the fill and scatter launches
+    for small outputs.
     """
     pid = tl.program_id(0)
     num_pids = tl.num_programs(0)
-    lane = tl.arange(0, BLOCK)
-    for start in tl.range(pid * BLOCK, rows, num_pids * BLOCK):
-        row = start + lane
-        keep = row < rows
-        index = tl.load(index_ptr + row, mask=keep, other=0)
-        grad = tl.load(grad_ptr + row, mask=keep, other=0.0)
-        tl.store(out_ptr + row * reduction + index, grad, mask=keep)
+    if FULL_ROW:
+        lane_r = tl.arange(0, BLOCK_R)
+        lane_c = tl.arange(0, BLOCK_C)
+        num_tiles = tl.cdiv(rows, BLOCK_R)
+        for tile in tl.range(pid, num_tiles, num_pids):
+            row = tile * BLOCK_R + lane_r
+            keep_r = row < rows
+            index = tl.load(index_ptr + row, mask=keep_r, other=0).to(tl.int32)
+            grad = tl.load(grad_ptr + row, mask=keep_r, other=0.0)
+            for col_off in tl.range(0, reduction, BLOCK_C):
+                col = col_off + lane_c
+                val = tl.where(col[None, :] == index[:, None], grad[:, None], 0.0)
+                keep = keep_r[:, None] & (col[None, :] < reduction)
+                tl.store(
+                    out_ptr + row[:, None] * reduction + col[None, :],
+                    val.to(out_ptr.dtype.element_ty),
+                    mask=keep,
+                )
+    else:
+        lane = tl.arange(0, BLOCK)
+        for start in tl.range(pid * BLOCK, rows, num_pids * BLOCK):
+            row = start + lane
+            keep = row < rows
+            index = tl.load(index_ptr + row, mask=keep, other=0).to(tl.int32)
+            grad = tl.load(grad_ptr + row, mask=keep, other=0.0)
+            tl.store(out_ptr + row * reduction + index, grad, mask=keep)
 
 
 @libentry()
@@ -498,66 +587,108 @@ def max_backward_scatter_tile_kernel(
         for start in tl.range(0, inner, BLOCK):
             column = start + lane
             keep = column < inner
-            index = tl.load(index_ptr + base + column, mask=keep, other=0)
+            index = tl.load(index_ptr + base + column, mask=keep, other=0).to(tl.int32)
             grad = tl.load(grad_ptr + base + column, mask=keep, other=0.0)
             tl.store(target + index * inner + column, grad, mask=keep)
 
 
 @libentry()
 @triton.jit
-def evenly_distribute_count_kernel(
+def evenly_distribute_slab_kernel(
     inp_ptr,
+    grad_ptr,
     result_ptr,
-    count_ptr,
+    partial_ptr,
+    out_ptr,
     n_elements,
     BLOCK: tl.constexpr,
+    EVEN: tl.constexpr,
 ):
-    """Count the positions holding the maximum (a NaN maximum matches every NaN)."""
+    """Write the unscaled gradient at matching positions and record local counts.
+
+    A NaN maximum matches every NaN, so the predicate mirrors ATen's
+    ``(self == result) | (self.isnan() & result.isnan())``. Each program keeps
+    its own count in a plain store slot (no atomic, deterministic sum).
+    """
     pid = tl.program_id(0)
     num_pids = tl.num_programs(0)
     lane = tl.arange(0, BLOCK)
     result = tl.load(result_ptr)
     nan_result = result != result
+    grad = tl.load(grad_ptr)
+    zero = tl.zeros_like(grad)
+    acc = tl.zeros((BLOCK,), dtype=tl.int32)
     for start in tl.range(pid * BLOCK, n_elements, num_pids * BLOCK):
         offsets = start + lane
-        mask = offsets < n_elements
-        values = tl.load(inp_ptr + offsets, mask=mask, other=0.0)
-        hits = ((values == result) | ((values != values) & nan_result)) & mask
-        tl.atomic_add(count_ptr, tl.sum(hits.to(tl.int32), axis=0))
+        if EVEN:
+            values = tl.load(inp_ptr + offsets)
+            hits = (values == result) | ((values != values) & nan_result)
+            tl.store(
+                out_ptr + offsets,
+                tl.where(hits, grad, zero).to(out_ptr.dtype.element_ty),
+            )
+        else:
+            mask = offsets < n_elements
+            values = tl.load(inp_ptr + offsets, mask=mask, other=0.0)
+            hits = ((values == result) | ((values != values) & nan_result)) & mask
+            tl.store(
+                out_ptr + offsets,
+                tl.where(hits, grad, zero).to(out_ptr.dtype.element_ty),
+                mask=mask,
+            )
+        acc += hits.to(tl.int32)
+    tl.store(partial_ptr + pid, tl.sum(acc, axis=0))
 
 
 @libentry()
 @triton.jit
-def evenly_distribute_fill_kernel(
+def evenly_distribute_scale_kernel(
     inp_ptr,
     grad_ptr,
     result_ptr,
-    count_ptr,
+    partial_ptr,
     out_ptr,
     n_elements,
     BLOCK: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+    EVEN: tl.constexpr,
 ):
-    """Write one equal share of the upstream gradient on every matching position."""
+    """Replace the matches with ``grad / count`` in programs that saw a match."""
     pid = tl.program_id(0)
     num_pids = tl.num_programs(0)
-    lane = tl.arange(0, BLOCK)
-    result = tl.load(result_ptr)
-    nan_result = result != result
-    count = tl.load(count_ptr).to(tl.int32)
-    # The quotient is evaluated in float32, which keeps an even split exact for
-    # the 16-bit and 32-bit dtypes that GCU400 supports natively.
-    share = tl.load(grad_ptr).to(tl.float32) / count.to(tl.float32)
-    zero = tl.zeros_like(share)
-    for start in tl.range(pid * BLOCK, n_elements, num_pids * BLOCK):
-        offsets = start + lane
-        mask = offsets < n_elements
-        values = tl.load(inp_ptr + offsets, mask=mask, other=0.0)
-        match = ((values == result) | ((values != values) & nan_result)) & mask
-        tl.store(
-            out_ptr + offsets,
-            tl.where(match, share, zero).to(out_ptr.dtype.element_ty),
-            mask=mask,
-        )
+    partials = tl.arange(0, BLOCK_P)
+    pmask = partials < num_pids
+    count = tl.sum(tl.load(partial_ptr + partials, mask=pmask, other=0), axis=0)
+    if count > 1:
+        local = tl.load(partial_ptr + pid)
+        if local > 0:
+            # The quotient is evaluated in float32, which keeps an even split
+            # exact for the 16-bit and 32-bit dtypes GCU400 supports natively.
+            share = tl.load(grad_ptr).to(tl.float32) / count.to(tl.float32)
+            zero = tl.zeros_like(share)
+            result = tl.load(result_ptr)
+            nan_result = result != result
+            lane = tl.arange(0, BLOCK)
+            for start in tl.range(pid * BLOCK, n_elements, num_pids * BLOCK):
+                offsets = start + lane
+                if EVEN:
+                    values = tl.load(inp_ptr + offsets)
+                    hits = (values == result) | ((values != values) & nan_result)
+                    tl.store(
+                        out_ptr + offsets,
+                        tl.where(hits, share, zero).to(out_ptr.dtype.element_ty),
+                    )
+                else:
+                    mask = offsets < n_elements
+                    values = tl.load(inp_ptr + offsets, mask=mask, other=0.0)
+                    hits = (
+                        (values == result) | ((values != values) & nan_result)
+                    ) & mask
+                    tl.store(
+                        out_ptr + offsets,
+                        tl.where(hits, share, zero).to(out_ptr.dtype.element_ty),
+                        mask=mask,
+                    )
 
 
 def _backward_geometry(inp, dim):
@@ -572,19 +703,15 @@ def _backward_geometry(inp, dim):
     return outer, reduction, inner
 
 
-def _fill_config(n_elements, itemsize):
-    """Streaming tile for the zero fill, tuned per element size on GCU400.
+def _fill_config(n_elements):
+    """Streaming tile for the zero fill, tuned on GCU400.
 
-    A 2-byte stream needs the widest tile (131072 lanes) to keep the write
-    engines busy, while a 4-byte stream peaks at 32768 lanes with two warps.
+    The grid stays within the 24 GCU400 SIPs; spreading the same stream over
+    more programs adds launch/scheduling overhead without adding bandwidth.
     """
-    if itemsize == 2:
-        if n_elements > (1 << 21):
-            return 131072, 4
-        return 16384, 4
     if n_elements > (1 << 21):
-        return 32768, 2
-    return 16384, 4
+        return 32768, 2, 24
+    return 16384, 4, 48
 
 
 def max_backward(grad_output, self, result, indices, dim):
@@ -600,7 +727,7 @@ def max_backward(grad_output, self, result, indices, dim):
     Inputs above the int32 offset range, and float64 inputs, keep the generic
     implementation; those shapes are beyond what GCU400 runs anyway.
     """
-    logger.debug("GEMS_ENFLAME MAX_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 MAX_BACKWARD")
     outer, reduction, inner = _backward_geometry(self, dim)
     if self.numel() == 0:
         return torch.empty(self.shape, dtype=self.dtype, device=self.device)
@@ -610,16 +737,32 @@ def max_backward(grad_output, self, result, indices, dim):
         return generic_max_backward(grad_output, self, result, indices, dim)
 
     grad = grad_output.contiguous()
-    # The argmax is int64, but GCU400 mis-narrows an int64 lane vector inside the
-    # kernel (measured: [0, 1, 5, 7] came back as [0, 5, <garbage>, <garbage>]),
-    # so the index is narrowed on the host instead. The index tensor holds
-    # outer * inner elements, far fewer than the slab the kernel writes.
-    index = indices.contiguous().to(torch.int32)
+    # The argmax index is int64; loading it and narrowing with .to(tl.int32)
+    # inside the kernel avoids a separate host cast launch for the tiny index.
+    index = indices.contiguous()
     out = torch.empty(self.shape, dtype=self.dtype, device=self.device)
     n_elements = out.numel()
     with torch_device_fn.device(self.device):
-        block, num_warps = _fill_config(n_elements, out.element_size())
-        fill_grid = min(triton.cdiv(n_elements, block), _MAX_GRID)
+        if inner == 1 and n_elements <= (1 << 14):
+            rows = outer
+            block_r = min(triton.next_power_of_2(rows), 16)
+            block_c = min(triton.next_power_of_2(reduction), 1024)
+            scatter_grid = min(triton.cdiv(rows, block_r), 48)
+            max_backward_scatter_lastdim_kernel[(scatter_grid,)](
+                grad,
+                index,
+                out,
+                reduction,
+                rows,
+                BLOCK=0,
+                FULL_ROW=True,
+                BLOCK_R=block_r,
+                BLOCK_C=block_c,
+                num_warps=1,
+            )
+            return out
+        block, num_warps, fill_cap = _fill_config(n_elements)
+        fill_grid = min(triton.cdiv(n_elements, block), fill_cap)
         max_backward_fill_kernel[(fill_grid,)](
             out,
             n_elements,
@@ -643,7 +786,9 @@ def max_backward(grad_output, self, result, indices, dim):
             scatter_block = triton.next_power_of_2(inner)
             if scatter_block > 1024:
                 scatter_block = 1024
-            scatter_grid = min(outer, _MAX_GRID)
+            # One wave on the GCU400 SIPs; a second wave of scatter programs
+            # costs more than striding over planes inside one wave.
+            scatter_grid = min(outer, _MAX_SCATTER_GRID)
             max_backward_scatter_tile_kernel[(scatter_grid,)](
                 grad,
                 index,
@@ -656,16 +801,34 @@ def max_backward(grad_output, self, result, indices, dim):
     return out
 
 
+def _share_config(n_elements):
+    """Tile/grid/warps for the evenly-distribute passes, tuned on GCU400."""
+    if n_elements <= 65536:
+        block, num_warps = 1024, 1
+        cap = 48
+    elif n_elements <= 262144:
+        block, num_warps = 8192, 4
+        cap = 24
+    elif n_elements <= (1 << 20):
+        block, num_warps = 8192, 4
+        cap = 48
+    else:
+        block, num_warps = 32768, 4
+        cap = 48
+    return block, min(triton.cdiv(n_elements, block), cap), num_warps
+
+
 def evenly_distribute_backward(grad_output, self, result):
     """Gradient of a full reduction such as ``torch.max(self)``.
 
     Every position holding the maximum receives an equal share of the upstream
     gradient; ties and (when the maximum is NaN) every NaN are matched with
     ATen's ``(self == result) | (self.isnan() & result.isnan())`` predicate, so
-    the count is exactly the number of matched elements. The count is accumulated
-    with an atomic add, which keeps both launches on a capped grid.
+    the count is exactly the number of matched elements. The first pass writes
+    the unscaled gradient and records a per-program count, and the second pass
+    divides only in programs that saw a match.
     """
-    logger.debug("GEMS_ENFLAME EVENLY_DISTRIBUTE_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 EVENLY_DISTRIBUTE_BACKWARD")
     inp = self if self.is_contiguous() else self.contiguous()
     n_elements = inp.numel()
     out = torch.empty_like(inp)
@@ -678,13 +841,33 @@ def evenly_distribute_backward(grad_output, self, result):
 
     grad = grad_output.contiguous().reshape(())
     value = result.contiguous().reshape(())
-    count = torch.zeros((1,), dtype=torch.int32, device=inp.device)
-    grid = min(triton.cdiv(n_elements, _SHARE_BLOCK), _MAX_GRID)
+    block, grid, num_warps = _share_config(n_elements)
+    even = n_elements % block == 0
+    block_p = triton.next_power_of_2(grid)
+    block_p = block_p if block_p > 1 else 2
+    partial = torch.empty((grid,), dtype=torch.int32, device=inp.device)
     with torch_device_fn.device(inp.device):
-        evenly_distribute_count_kernel[(grid,)](
-            inp, value, count, n_elements, BLOCK=_SHARE_BLOCK
+        evenly_distribute_slab_kernel[(grid,)](
+            inp,
+            grad,
+            value,
+            partial,
+            out,
+            n_elements,
+            BLOCK=block,
+            EVEN=even,
+            num_warps=num_warps,
         )
-        evenly_distribute_fill_kernel[(grid,)](
-            inp, grad, value, count, out, n_elements, BLOCK=_SHARE_BLOCK
+        evenly_distribute_scale_kernel[(grid,)](
+            inp,
+            grad,
+            value,
+            partial,
+            out,
+            n_elements,
+            BLOCK=block,
+            BLOCK_P=block_p,
+            EVEN=even,
+            num_warps=num_warps,
         )
     return out

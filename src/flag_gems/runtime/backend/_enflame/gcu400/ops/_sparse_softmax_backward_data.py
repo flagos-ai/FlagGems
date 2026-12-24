@@ -32,10 +32,10 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.sort import sort
 from flag_gems.runtime.backend._enflame.gcu400.ops._sparse_log_softmax import (
     _seg_boundaries,
 )
+from flag_gems.runtime.backend._enflame.gcu400.ops.sort import sort
 
 logger = logging.getLogger(__name__)
 
@@ -468,10 +468,9 @@ def _sparse_softmax_backward_data(grad_output, output, dim, self, out=None):
         )
         grid_out = _grid_for(nnz * D)
 
-        # A negative dim keeps every stored coordinate in the reduction key, so
-        # the only grouping left is by the entry itself; a non-negative dim
+        # Every negative dim uses the entry-local form; a non-negative dim
         # drops its own digit and entries sharing a key are summed together.
-        local = int(dim) < 0 and k == sparse_dim - 1
+        local = int(dim) < 0
         steps = max(1, min(62, (max(nnz_g * D, 1) - 1).bit_length() + 1))
         # Coalesced gradients of the same sparse structure keep the element
         # order of the output, so the grad row is read at the same index.

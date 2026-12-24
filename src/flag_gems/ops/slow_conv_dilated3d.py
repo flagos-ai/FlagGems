@@ -51,7 +51,9 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.dot_precision import dot_input_precision
 
 logger = logging.getLogger(__name__)
 
@@ -247,8 +249,15 @@ def _fill_bias_or_zero(out, bias):
 
 
 def _slow_conv_dilated3d_impl(
-    self, weight, kernel_size, bias, stride, padding, dilation, out
+    self, weight, kernel_size, bias, stride, padding, dilation, out, launch=None
 ):
+    """Shared host logic for the forward and ``out`` variants.
+
+    ``launch`` lets a vendor backend swap the device kernel while keeping the
+    validation, ``out``/unbatched contracts and the empty-contraction path
+    unchanged; it defaults to the generic Triton launcher.
+    """
+    device_launch = _launch if launch is None else launch
     kernel_size = _as_triple(kernel_size, "kernel sizes")
     stride = _as_triple(stride, "strides")
     padding = _as_triple(padding, "pads")
@@ -347,7 +356,7 @@ def _slow_conv_dilated3d_impl(
         # Empty contraction: the output is exactly the pre-filled buffer.
         _fill_bias_or_zero(target, bias_c)
     else:
-        _launch(
+        device_launch(
             inp,
             weight_c,
             bias_c,
@@ -406,15 +415,34 @@ def _launch(
         fp64 = False
     else:
         raise RuntimeError(f"slow_conv_dilated3d: unsupported dtype {dtype}")
+    if (
+        dtype == torch.float32
+        and runtime.device.vendor_name == "metax"
+        and CIN * KD * KH * KW >= 1024
+    ):
+        # The fp64 reference sums a deep contraction; fp32 accumulation drifts
+        # ~2.7e-4 from it even with the IEEE dot. Reuse the fp64-accumulator
+        # path (each BK chunk still contracts in fp32) for deep fp32 shapes.
+        fp64 = True
 
     BLOCK_CO, BLOCK_P, BK = _pick_blocks(N, COUT, CIN, P_TOTAL, KD * KH * KW, dtype)
     if dtype == torch.float32:
-        prec = 1 if CIN * KD * KH * KW >= 1024 else 0
+        # Backends that do not implement tf32x3 (Hygon, Enflame) report only
+        # ieee; PREC=0 keeps the same IEEE dot the small-K branch already uses.
+        prec = (
+            1
+            if CIN * KD * KH * KW >= 1024 and dot_input_precision("tf32x3") == "tf32x3"
+            else 0
+        )
+        if runtime.device.vendor_name == "metax":
+            # MACA's tf32x3 path is not accurate enough for this op.
+            prec = 0
     elif fp64:
         prec = 0
     else:
         prec = 2
     num_warps = 8 if BLOCK_CO * BLOCK_P > 2048 else 4
+    stage_args = {"num_stages": 1} if runtime.device.vendor_name == "metax" else {}
 
     grid = (triton.cdiv(P_TOTAL, BLOCK_P), triton.cdiv(COUT, BLOCK_CO), N)
     with torch_device_fn.device(inp.device):
@@ -452,6 +480,7 @@ def _launch(
             BLOCK_P=BLOCK_P,
             BK=BK,
             num_warps=num_warps,
+            **stage_args,
         )
 
 

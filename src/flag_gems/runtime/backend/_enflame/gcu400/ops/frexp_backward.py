@@ -12,12 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems.runtime import device
 from flag_gems.utils import pointwise_dynamic
+
+logger = logging.getLogger(__name__)
 
 device = device.name
 
@@ -118,6 +122,7 @@ def _frexp_backward_impl(grad_output, exponent):
 
 
 def frexp_backward(grad_output, exponent):
+    logger.debug("GEMS_ENFLAME_GCU400 FREXP_BACKWARD")
     if (
         grad_output.device.type == device
         and grad_output.dtype in _FAST_DTYPES

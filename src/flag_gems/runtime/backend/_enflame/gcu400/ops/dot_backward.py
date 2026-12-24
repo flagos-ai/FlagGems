@@ -41,13 +41,13 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
 _BLOCK = 32768
-_NUM_WARPS = 2
+_BLOCK_16 = 16384
+_NUM_WARPS = 4
 _NUM_GRID = 48
 
 
@@ -64,37 +64,60 @@ def _dot_backward_kernel(
     GRAD_SCALAR: tl.constexpr,
     IS64: tl.constexpr,
     EVEN: tl.constexpr,
+    SINGLE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
     step = BLOCK * GRID
-    if GRAD_SCALAR:
+    if SINGLE:
+        offsets = tl.arange(0, BLOCK)
+        if GRAD_SCALAR:
+            grad = tl.load(grad_ptr)
+            dt = grad_ptr.dtype.element_ty
+            if EVEN:
+                x = tl.load(self_ptr + offsets)
+                y = tl.load(other_ptr + offsets)
+                tl.store(grad_self_ptr + offsets, (grad * y).to(dt))
+                tl.store(grad_other_ptr + offsets, (grad * x).to(dt))
+            else:
+                mask = offsets < n_elements
+                x = tl.load(self_ptr + offsets, mask=mask)
+                y = tl.load(other_ptr + offsets, mask=mask)
+                tl.store(grad_self_ptr + offsets, (grad * y).to(dt), mask=mask)
+                tl.store(grad_other_ptr + offsets, (grad * x).to(dt), mask=mask)
+        else:
+            dt = grad_ptr.dtype.element_ty
+            if EVEN:
+                grad = tl.load(grad_ptr + offsets)
+                x = tl.load(self_ptr + offsets)
+                y = tl.load(other_ptr + offsets)
+                tl.store(grad_self_ptr + offsets, (grad * y).to(dt))
+                tl.store(grad_other_ptr + offsets, (grad * x).to(dt))
+            else:
+                mask = offsets < n_elements
+                grad = tl.load(grad_ptr + offsets, mask=mask)
+                x = tl.load(self_ptr + offsets, mask=mask)
+                y = tl.load(other_ptr + offsets, mask=mask)
+                tl.store(grad_self_ptr + offsets, (grad * y).to(dt), mask=mask)
+                tl.store(grad_other_ptr + offsets, (grad * x).to(dt), mask=mask)
+    elif GRAD_SCALAR:
         grad = tl.load(grad_ptr)
-        g32 = grad.to(tl.float32)
         dt = grad_ptr.dtype.element_ty
         for base in tl.range(pid * BLOCK, n_elements, step):
             offsets = base + tl.arange(0, BLOCK)
             if EVEN:
                 x = tl.load(self_ptr + offsets)
                 y = tl.load(other_ptr + offsets)
-                if IS64:
-                    grad_self = grad * y
-                    grad_other = grad * x
-                else:
-                    grad_self = (g32 * y.to(tl.float32)).to(dt)
-                    grad_other = (g32 * x.to(tl.float32)).to(dt)
+                grad_self = (grad * y).to(dt)
+                grad_other = (grad * x).to(dt)
                 tl.store(grad_self_ptr + offsets, grad_self)
                 tl.store(grad_other_ptr + offsets, grad_other)
             else:
                 mask = offsets < n_elements
                 x = tl.load(self_ptr + offsets, mask=mask)
                 y = tl.load(other_ptr + offsets, mask=mask)
-                if IS64:
-                    grad_self = grad * y
-                    grad_other = grad * x
-                else:
-                    grad_self = (g32 * y.to(tl.float32)).to(dt)
-                    grad_other = (g32 * x.to(tl.float32)).to(dt)
+                grad_self = (grad * y).to(dt)
+                grad_other = (grad * x).to(dt)
                 tl.store(grad_self_ptr + offsets, grad_self, mask=mask)
                 tl.store(grad_other_ptr + offsets, grad_other, mask=mask)
     else:
@@ -105,13 +128,8 @@ def _dot_backward_kernel(
                 grad = tl.load(grad_ptr + offsets)
                 x = tl.load(self_ptr + offsets)
                 y = tl.load(other_ptr + offsets)
-                if IS64:
-                    grad_self = grad * y
-                    grad_other = grad * x
-                else:
-                    g32 = grad.to(tl.float32)
-                    grad_self = (g32 * y.to(tl.float32)).to(dt)
-                    grad_other = (g32 * x.to(tl.float32)).to(dt)
+                grad_self = (grad * y).to(dt)
+                grad_other = (grad * x).to(dt)
                 tl.store(grad_self_ptr + offsets, grad_self)
                 tl.store(grad_other_ptr + offsets, grad_other)
             else:
@@ -119,50 +137,51 @@ def _dot_backward_kernel(
                 grad = tl.load(grad_ptr + offsets, mask=mask)
                 x = tl.load(self_ptr + offsets, mask=mask)
                 y = tl.load(other_ptr + offsets, mask=mask)
-                if IS64:
-                    grad_self = grad * y
-                    grad_other = grad * x
-                else:
-                    g32 = grad.to(tl.float32)
-                    grad_self = (g32 * y.to(tl.float32)).to(dt)
-                    grad_other = (g32 * x.to(tl.float32)).to(dt)
+                grad_self = (grad * y).to(dt)
+                grad_other = (grad * x).to(dt)
                 tl.store(grad_self_ptr + offsets, grad_self, mask=mask)
                 tl.store(grad_other_ptr + offsets, grad_other, mask=mask)
 
 
 def _dot_backward_impl(grad_output: torch.Tensor, x: torch.Tensor, y: torch.Tensor):
     """Equal-shape contiguous Triton path."""
-    grad_contig = grad_output.contiguous()
-    x_contig = x.contiguous()
-    y_contig = y.contiguous()
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if not y.is_contiguous():
+        y = y.contiguous()
+    if not grad_output.is_contiguous():
+        grad_output = grad_output.contiguous()
 
     grad_x = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     grad_y = torch.empty(y.shape, dtype=y.dtype, device=y.device)
 
-    n_elements = x_contig.numel()
+    n_elements = x.numel()
     if n_elements == 0:
         return grad_x, grad_y
 
-    grad_scalar = grad_contig.numel() == 1 and grad_contig.dim() <= 1
+    grad_scalar = grad_output.numel() == 1 and grad_output.dim() <= 1
 
-    block = _BLOCK if n_elements >= _BLOCK else triton.next_power_of_2(n_elements)
+    is_f32 = x.dtype == torch.float32
+    is_16b = x.element_size() == 2
+    prefer = _BLOCK_16 if is_16b else _BLOCK
+    block = prefer if n_elements >= prefer else triton.next_power_of_2(n_elements)
     grid_n = min(_NUM_GRID, triton.cdiv(n_elements, block))
-    grid = (grid_n,)
-    with torch_device_fn.device(x.device):
-        _dot_backward_kernel[grid](
-            grad_contig,
-            x_contig,
-            y_contig,
-            grad_x,
-            grad_y,
-            n_elements,
-            grid_n,
-            GRAD_SCALAR=grad_scalar,
-            IS64=(x.dtype == torch.float64),
-            EVEN=(n_elements % block == 0),
-            BLOCK=block,
-            num_warps=_NUM_WARPS,
-        )
+    num_warps = _NUM_WARPS if (is_f32 or is_16b) else 2
+    _dot_backward_kernel[(grid_n,)](
+        grad_output,
+        x,
+        y,
+        grad_x,
+        grad_y,
+        n_elements,
+        grid_n,
+        GRAD_SCALAR=grad_scalar,
+        IS64=(x.dtype == torch.float64),
+        EVEN=(n_elements % block == 0),
+        SINGLE=(grid_n == 1),
+        BLOCK=block,
+        num_warps=num_warps,
+    )
     return grad_x, grad_y
 
 
@@ -183,7 +202,7 @@ def dot_backward(
         ``grad_self = grad_output * tensor`` and
         ``grad_tensor = grad_output * self_``.
     """
-    logger.debug("GEMS_ENFLAME DOT_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 DOT_BACKWARD")
     if not isinstance(grad_output, torch.Tensor):
         raise TypeError("dot_backward expects grad_output to be a torch.Tensor")
     if not isinstance(self_, torch.Tensor) or not isinstance(tensor, torch.Tensor):
