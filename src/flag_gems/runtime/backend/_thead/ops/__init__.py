@@ -27,6 +27,7 @@ from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
 from .addmm import addmm, addmm_out
 from .addmm_ import addmm_
 from .addmv_ import addmv_
+from .argmax import argmax
 from .as_strided_scatter import as_strided_scatter
 from .baddbmm import baddbmm, baddbmm_out
 from .baddbmm_ import baddbmm_
@@ -36,6 +37,7 @@ from .cat import cat, cat_out
 from .cauchy import cauchy_
 from .cholesky_inverse import cholesky_inverse
 from .compute_linear_combination import _compute_linear_combination
+from .conj import _conj
 from .conv2d import conv2d
 from .conv_tbc_backward import conv_tbc_backward
 from .conv_transpose1d import (  # noqa: F401
@@ -113,6 +115,7 @@ from .router_gemm import router_gemm
 from .scatter_reduce_ import scatter_reduce, scatter_reduce_, scatter_reduce_out
 from .searchsorted import searchsorted
 from .softplus_backward import softplus_backward
+from .sort import sort, sort_stable
 from .special_chebyshev_polynomial_t import special_chebyshev_polynomial_t
 from .special_chebyshev_polynomial_u import special_chebyshev_polynomial_u
 from .special_chebyshev_polynomial_w import (
@@ -144,6 +147,7 @@ from .upsample_lanczos2d_aa_vec import _upsample_lanczos2d_aa_vec
 __all__ = [
     "_adaptive_avg_pool3d_backward",
     "_compute_linear_combination",
+    "_conj",
     "_conv_depthwise2d",
     "_embedding_bag",
     "_embedding_bag_forward_only",
@@ -160,6 +164,7 @@ __all__ = [
     "addmm_",
     "addmm_out",
     "addmv_",
+    "argmax",
     "as_strided_scatter",
     "baddbmm",
     "baddbmm_",
@@ -239,6 +244,8 @@ __all__ = [
     "scatter_reduce_out",
     "searchsorted",
     "softplus_backward",
+    "sort",
+    "sort_stable",
     "special_chebyshev_polynomial_t",
     "special_chebyshev_polynomial_u",
     "special_chebyshev_polynomial_w",

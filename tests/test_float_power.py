@@ -66,6 +66,34 @@ def _assert_result(result, reference):
         )
 
 
+def _float_power_reference(kind, *args):
+    """Exact float64 std::pow reference for the non-out float_power tests.
+
+    The vendor aten float_power returns float32 (and its CPU copy evaluates an
+    fp32 powf), so on Iluvatar it is not a float64 oracle. Compute the
+    reference from the exact host doubles with CPU torch.pow (std::pow
+    semantics, the same oracle the out tests already use there); the float64
+    tolerance in _assert_result stays unchanged.
+    """
+    if flag_gems.vendor_name == "iluvatar":
+        promoted = tuple(
+            _out_raw_cpu(arg).double() if isinstance(arg, torch.Tensor) else arg
+            for arg in args
+        )
+        return torch.pow(*promoted)
+    native = {
+        "tensor_tensor": torch.ops.aten.float_power.Tensor_Tensor,
+        "tensor_scalar": torch.ops.aten.float_power.Tensor_Scalar,
+        "scalar_tensor": torch.ops.aten.float_power.Scalar,
+    }[kind]
+    return native(
+        *(
+            utils.to_reference(arg) if isinstance(arg, torch.Tensor) else arg
+            for arg in args
+        )
+    )
+
+
 @pytest.mark.float_power
 @pytest.mark.float_power_tensor_tensor
 @pytest.mark.parametrize("shapes", TENSOR_TENSOR_SHAPES)
@@ -73,9 +101,7 @@ def _assert_result(result, reference):
 def test_float_power_tensor_tensor(shapes, dtype):
     base = _make_input(shapes[0], dtype, positive=True)
     exponent = _make_input(shapes[1], dtype)
-    ref = torch.ops.aten.float_power.Tensor_Tensor(
-        utils.to_reference(base), utils.to_reference(exponent)
-    )
+    ref = _float_power_reference("tensor_tensor", base, exponent)
 
     result = flag_gems.float_power_tensor_tensor(base, exponent)
 
@@ -95,9 +121,7 @@ def test_float_power_tensor_tensor_noncontiguous_and_special_values():
         dtype=torch.float32,
         device=flag_gems.device,
     ).T
-    ref = torch.ops.aten.float_power.Tensor_Tensor(
-        utils.to_reference(base), utils.to_reference(exponent)
-    )
+    ref = _float_power_reference("tensor_tensor", base, exponent)
 
     result = flag_gems.float_power_tensor_tensor(base, exponent)
 
@@ -111,7 +135,7 @@ def test_float_power_tensor_tensor_noncontiguous_and_special_values():
 @pytest.mark.parametrize("exponent", [2.0, -0.5])
 def test_float_power_tensor_scalar(shape, dtype, exponent):
     base = _make_input(shape, dtype, positive=True)
-    ref = torch.ops.aten.float_power.Tensor_Scalar(utils.to_reference(base), exponent)
+    ref = _float_power_reference("tensor_scalar", base, exponent)
 
     result = flag_gems.float_power_tensor_scalar(base, exponent)
 
@@ -125,7 +149,7 @@ def test_float_power_tensor_scalar(shape, dtype, exponent):
 @pytest.mark.parametrize("base", [2.0, -2.0])
 def test_float_power_scalar_tensor(shape, dtype, base):
     exponent = _make_input(shape, dtype)
-    ref = torch.ops.aten.float_power.Scalar(base, utils.to_reference(exponent))
+    ref = _float_power_reference("scalar_tensor", base, exponent)
 
     result = flag_gems.float_power_scalar_tensor(base, exponent)
 
