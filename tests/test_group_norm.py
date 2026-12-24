@@ -227,6 +227,7 @@ def test_group_norm_large_constant(caplog):
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
         result = op(x, *args)
     assert f"{utils.gems_log_prefix(op)} GROUP_NORM" in caplog.text
-    expected = torch.native_group_norm(utils.to_reference(x), *args)
+    # Native NPU FP32 can return a nonzero output for this constant input.
+    expected = torch.native_group_norm(x.cpu().double(), *args)
     for actual, ref in zip(result, expected):
         utils.gems_assert_close(actual, ref, x.dtype)
