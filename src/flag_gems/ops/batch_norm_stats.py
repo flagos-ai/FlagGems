@@ -26,6 +26,86 @@ from flag_gems.utils import libentry
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
+def _channel_moments(
+    base_ptr,
+    batch_dim,
+    spatial_dim,
+    batch_stride,
+    spatial_stride,
+    spatial_steps,
+    center,
+    BLOCK_B: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+):
+    sum_x = tl.zeros((BLOCK_B, BLOCK_S), dtype=tl.float32)
+    sum_x2 = tl.zeros((BLOCK_B, BLOCK_S), dtype=tl.float32)
+    batch_offsets = tl.arange(0, BLOCK_B)
+    spatial_offsets = tl.arange(0, BLOCK_S)
+    for batch_step in range(tl.cdiv(batch_dim, BLOCK_B)):
+        batch = batch_step * BLOCK_B + batch_offsets
+        for spatial_step in range(spatial_steps):
+            spatial = spatial_step * BLOCK_S + spatial_offsets
+            mask = (batch[:, None] < batch_dim) & (spatial[None, :] < spatial_dim)
+            ptr = (
+                base_ptr
+                + batch[:, None] * batch_stride
+                + spatial[None, :] * spatial_stride
+            )
+            x = tl.load(ptr, mask=mask, other=0.0).to(tl.float32)
+            x = tl.where(mask, x - center, 0.0)
+            sum_x += x
+            sum_x2 += x * x
+    return tl.sum(sum_x), tl.sum(sum_x2)
+
+
+@triton.jit
+def _channel_stats(
+    base_ptr,
+    batch_dim,
+    spatial_dim,
+    batch_stride,
+    spatial_stride,
+    spatial_steps,
+    count,
+    eps,
+    BLOCK_B: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+):
+    total_sum, total_sum_sq = _channel_moments(
+        base_ptr,
+        batch_dim,
+        spatial_dim,
+        batch_stride,
+        spatial_stride,
+        spatial_steps,
+        0.0,
+        BLOCK_B,
+        BLOCK_S,
+    )
+    mean = total_sum / count
+    mean_sq = mean * mean
+    var = total_sum_sq / count - mean_sq
+    # Recenter when the raw moments overflow or the subtraction loses precision.
+    # The residual mean corrects rounding in the first-pass mean.
+    if var < 0.125 * mean_sq or not (var < float("inf")):
+        residual_sum, residual_sum_sq = _channel_moments(
+            base_ptr,
+            batch_dim,
+            spatial_dim,
+            batch_stride,
+            spatial_stride,
+            spatial_steps,
+            mean,
+            BLOCK_B,
+            BLOCK_S,
+        )
+        residual_mean = residual_sum / count
+        var = residual_sum_sq / count - residual_mean * residual_mean
+    var = tl.maximum(var, 0.0, propagate_nan=tl.PropagateNan.ALL)
+    return mean, 1.0 / tl.sqrt(var + eps)
+
+
 @libentry()
 @triton.jit
 def batch_norm_stats_kernel_multi_channel(
@@ -51,45 +131,23 @@ def batch_norm_stats_kernel_multi_channel(
     pid = tl.program_id(axis=0)
     feat_start = pid * CHANNELS_PER_PROG
 
-    count = batch_dim * spatial_dim
-    fcount = count.to(tl.float32)
-
-    spatial_offsets = tl.arange(0, BLOCK_S)
-    spatial_mask = spatial_offsets < spatial_dim
-
-    m_num_steps = tl.cdiv(batch_dim, BLOCK_B)
+    count = (batch_dim * spatial_dim).to(tl.float32)
 
     for _c in tl.static_range(CHANNELS_PER_PROG):
         feat_idx = feat_start + _c
         if feat_idx < channel_dim:
-            _sum = tl.zeros([BLOCK_B, BLOCK_S], dtype=tl.float32)
-            _sum_sq = tl.zeros([BLOCK_B, BLOCK_S], dtype=tl.float32)
-
-            base_ptr = input_pointer + feat_idx * input_feat_stride
-
-            for m_step in range(0, m_num_steps):
-                batch_offset = m_step * BLOCK_B + tl.arange(0, BLOCK_B)
-                batch_mask = batch_offset < batch_dim
-
-                mask = batch_mask[:, None] & spatial_mask[None, :]
-
-                curr_ptr = (
-                    base_ptr
-                    + input_batch_stride * batch_offset[:, None]
-                    + input_spatial_stride * spatial_offsets[None, :]
-                )
-
-                x = tl.load(curr_ptr, mask=mask, other=0.0).to(tl.float32)
-                _sum += tl.where(mask, x, 0.0)
-                _sum_sq += tl.where(mask, x * x, 0.0)
-
-            total_sum = tl.sum(_sum)
-            total_sum_sq = tl.sum(_sum_sq)
-
-            mean = total_sum / fcount
-            var = total_sum_sq / fcount - mean * mean
-            invstd = 1.0 / tl.sqrt(var + eps)
-
+            mean, invstd = _channel_stats(
+                input_pointer + feat_idx * input_feat_stride,
+                batch_dim,
+                spatial_dim,
+                input_batch_stride,
+                input_spatial_stride,
+                1,
+                count,
+                eps,
+                BLOCK_B,
+                BLOCK_S,
+            )
             tl.store(mean_pointer + feat_idx, mean)
             tl.store(invstd_pointer + feat_idx, invstd)
 
@@ -117,42 +175,19 @@ def batch_norm_stats_kernel(
     # Each program handles one channel
     feat_pid = tl.program_id(axis=0)
 
-    # Accumulate sum and sum_sq using tiled reduction over batch and spatial dims
-    _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-    _sum_sq = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-
-    m_num_steps = tl.cdiv(batch_dim, BLOCK_M)
-    n_num_steps = tl.cdiv(spatial_dim, BLOCK_N)
-
-    for m_step in range(0, m_num_steps):
-        batch_offset = m_step * BLOCK_M + tl.arange(0, BLOCK_M)
-        batch_mask = batch_offset < batch_dim
-
-        for n_step in range(0, n_num_steps):
-            spatial_offset = n_step * BLOCK_N + tl.arange(0, BLOCK_N)
-            spatial_mask = spatial_offset < spatial_dim
-
-            mask = batch_mask[:, None] & spatial_mask[None, :]
-
-            curr_input_pointer = (
-                input_pointer
-                + input_feat_stride * feat_pid
-                + input_batch_stride * batch_offset[:, None]
-                + input_spatial_stride * spatial_offset[None, :]
-            )
-
-            x = tl.load(curr_input_pointer, mask=mask, other=0.0).to(tl.float32)
-            _sum += tl.where(mask, x, 0.0)
-            _sum_sq += tl.where(mask, x * x, 0.0)
-
-    # Reduce across the block
-    total_sum = tl.sum(_sum)
-    total_sum_sq = tl.sum(_sum_sq)
-
     count = (batch_dim * spatial_dim).to(tl.float32)
-    mean = total_sum / count
-    var = total_sum_sq / count - mean * mean
-    invstd = 1.0 / tl.sqrt(var + eps)
+    mean, invstd = _channel_stats(
+        input_pointer + feat_pid * input_feat_stride,
+        batch_dim,
+        spatial_dim,
+        input_batch_stride,
+        input_spatial_stride,
+        tl.cdiv(spatial_dim, BLOCK_N),
+        count,
+        eps,
+        BLOCK_M,
+        BLOCK_N,
+    )
 
     # Store results
     tl.store(mean_pointer + feat_pid, mean)
