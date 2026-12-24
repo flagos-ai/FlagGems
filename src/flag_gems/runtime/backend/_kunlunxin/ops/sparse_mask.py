@@ -356,6 +356,9 @@ def _gather_nd(
     indices, source, out, nnz, sparse_strides, dense_strides, dense_sizes, D
 ):
     grid = (triton.cdiv(nnz, _ND_BLOCK),)
+    # The kernel decomposes the row-major dense offset from the last axis
+    # backwards; pass the trailing geometry in reverse order so multi-axis
+    # dense blocks map to the correct strides.
     _gather_nd_kernel[grid](
         indices,
         source,
@@ -363,8 +366,8 @@ def _gather_nd(
         nnz,
         int(indices.stride(0)),
         *_pad8(sparse_strides),
-        *_pad8(dense_strides),
-        *_pad8(dense_sizes),
+        *_pad8(list(reversed(dense_strides))),
+        *_pad8(list(reversed(dense_sizes))),
         D,
         P=len(sparse_strides),
         Q=len(dense_sizes),
@@ -395,6 +398,7 @@ def _scatter_nd(
     indices, source, out, nnz, sparse_strides, dense_strides, dense_sizes, D, acc=False
 ):
     grid = (triton.cdiv(nnz, _ND_BLOCK),)
+    # Mirror _gather_nd: decompose row-major dense offsets from the last axis.
     _scatter_nd_kernel[grid](
         indices,
         source,
@@ -402,8 +406,8 @@ def _scatter_nd(
         nnz,
         int(indices.stride(0)),
         *_pad8(sparse_strides),
-        *_pad8(dense_strides),
-        *_pad8(dense_sizes),
+        *_pad8(list(reversed(dense_strides))),
+        *_pad8(list(reversed(dense_sizes))),
         D,
         P=len(sparse_strides),
         Q=len(dense_sizes),
