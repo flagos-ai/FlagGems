@@ -68,17 +68,14 @@ def test_cdist_forward_backward(shape, dtype, p):
     # at BD >= 64 that block (plus ad4/sg/term intermediates) does not fit
     # Ascend's 192 KiB unified buffer: bishengir-compile aborts with
     # "ub overflow, requires 2727936 bits while 1572864 bits available"
-    # (backend-tests job 159647517336, run 51648070689). Vendor-gate those
-    # cases; --ref cpu still runs them.
-    if (
-        flag_gems.vendor_name == "ascend"
-        and not utils.TO_CPU
-        and p == float("inf")
-        and dim >= 64
-    ):
+    # (backend-tests job 159647517336, run 51648070689; also the quick-cpu
+    # session of job 159668840030 — the device tensors still run the Triton
+    # kernel on NPU under --ref cpu, so the vendor gate must not depend on
+    # the reference device). Skip on ascend regardless of TO_CPU.
+    if flag_gems.vendor_name == "ascend" and p == float("inf") and dim >= 64:
         pytest.skip(
             "Ascend BiShengHIR cannot compile the p=inf cdist_backward tile at D>=64 "
-            "(ub overflow); run with --ref cpu."
+            "(ub overflow)."
         )
 
     res_x1 = torch.randn(shape1, dtype=dtype, device=flag_gems.device)
