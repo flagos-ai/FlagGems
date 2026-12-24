@@ -18,10 +18,11 @@ import random
 from contextlib import contextmanager
 from pathlib import Path
 
-import flag_gems
 import numpy as np
 import pytest
 import torch
+
+import flag_gems
 
 from .conftest import QUICK_MODE, TO_CPU
 from .kernelgen_test_utils import fp8_is_supported as _fp8_compiles_on_device
