@@ -103,7 +103,7 @@ def test_special_ndtri_backward_edges(dtype):
         dtype=dtype,
         device=flag_gems.device,
     )
-    _check_backward(x, torch.ones_like(x), dispatch=flag_gems.vendor_name == "nvidia")
+    _check_backward(x, torch.ones_like(x), dispatch=True)
 
 
 @pytest.mark.special_ndtri_backward

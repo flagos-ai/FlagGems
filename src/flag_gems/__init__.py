@@ -3283,15 +3283,10 @@ _FULL_CONFIG = (
     ("special_multigammaln", special_multigammaln),
     ("special_ndtr", special_ndtr),
     (
-        (
-            "special_ndtri",
-            special_ndtri,
-            None,
-            (f"Autograd{backend_info.dispatch_key}",),
-        )
-        if vendor_name == "nvidia"
-        and getattr(special_ndtri, "attaches_autograd", False)
-        else ("special_ndtri", special_ndtri)
+        "special_ndtri",
+        _ops.special_ndtri,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("special_psi", special_psi),
     ("special_psi.out", special_psi_out),
