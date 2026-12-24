@@ -912,14 +912,140 @@ _POW_SPECIAL_DTYPES = tuple(
 )
 
 
+def _pow_storage_dtype(dtype):
+    return {
+        torch.float16: torch.int16,
+        torch.bfloat16: torch.int16,
+        torch.float32: torch.int32,
+        torch.float64: torch.int64,
+    }[dtype]
+
+
+def _pow_raw_bits(tensor):
+    # Reinterpret on the original device, before moving the integer bits.
+    # A floating device-to-host copy must not determine the sign verdict.
+    return tensor.view(_pow_storage_dtype(tensor.dtype)).cpu()
+
+
 def _assert_pow_special_values(actual, expected):
     assert actual.dtype == expected.dtype
     utils.gems_assert_equal(actual, expected, equal_nan=True)
-    # Numerical equality does not distinguish +0 from -0.
     zeros = expected == 0
     utils.gems_assert_equal(
-        torch.signbit(actual.cpu()[zeros]), torch.signbit(expected[zeros])
+        _pow_raw_bits(actual)[zeros], _pow_raw_bits(expected)[zeros]
     )
+
+
+@pytest.mark.foreach_pow
+@pytest.mark.foreach_pow_scalar
+@pytest.mark.foreach_pow_list
+@pytest.mark.foreach_pow_scalar_and_tensor
+def test_foreach_pow_signed_zero_raw_witness():
+    # Separate input transfer, the real foreach kernel and output transfer.
+    # Collect all small legal cases before asserting, so the first failure
+    # does not hide the raw evidence from another dtype or packed layout.
+    observations = []
+    errors = []
+
+    def compare(actual, expected, label, stage, equal_nan=False):
+        try:
+            utils.gems_assert_equal(actual, expected, equal_nan=equal_nan)
+        except AssertionError:
+            errors.append((label, stage))
+
+    def check(actual, expected, *, label):
+        zeros = expected == 0
+        raw = _pow_raw_bits(actual)[zeros]
+        expected_raw = _pow_raw_bits(expected)[zeros]
+        float_roundtrip = _pow_raw_bits(actual.cpu())[zeros]
+        observations.append(
+            (
+                label,
+                "expected zero bits",
+                expected_raw.tolist(),
+                "device zero bits",
+                raw.tolist(),
+                "float roundtrip",
+                float_roundtrip.tolist(),
+            )
+        )
+        compare(raw, expected_raw, label, "device raw zero bits")
+        compare(float_roundtrip, raw, label, "floating output transfer")
+        compare(actual, expected, label, "ordinary values", equal_nan=True)
+
+    for dtype in _POW_SPECIAL_DTYPES:
+        storage_dtype = _pow_storage_dtype(dtype)
+        for size in (7, 8):
+            bases = torch.tensor(
+                [-float("inf"), -1.0, -0.0, 0.0, 1.0, float("inf"), float("nan"), -0.0][
+                    :size
+                ],
+                dtype=dtype,
+                device="cpu",
+            )
+            expected_input = bases.view(storage_dtype)
+            native = bases.to(flag_gems.device)
+            native_bits = _pow_raw_bits(native)
+            raw_input = expected_input.to(flag_gems.device).view(dtype)
+            raw_input_bits = _pow_raw_bits(raw_input)
+            zeros = bases == 0
+            label = (str(dtype), size)
+            observations.append(
+                (
+                    label,
+                    "expected input zero bits",
+                    expected_input[zeros].tolist(),
+                    "native transfer zero bits",
+                    native_bits[zeros].tolist(),
+                    "integer transfer zero bits",
+                    raw_input_bits[zeros].tolist(),
+                )
+            )
+            compare(
+                native_bits[zeros],
+                expected_input[zeros],
+                label,
+                "floating input transfer",
+            )
+            compare(raw_input_bits, expected_input, label, "integer input transfer")
+            for exponent in (3.0, -3.0):
+                raw_gold = torch._foreach_pow([bases], exponent)[0]
+                # The native-input arm has a separate gold based on the
+                # actual input bytes, even if its floating transfer changed.
+                native_gold = torch._foreach_pow([native_bits.view(dtype)], exponent)[0]
+                check(
+                    _gems("_foreach_pow.Scalar")([native], exponent)[0],
+                    native_gold,
+                    label=(label, exponent, "Scalar/native input"),
+                )
+                check(
+                    _gems("_foreach_pow.Scalar")([raw_input], exponent)[0],
+                    raw_gold,
+                    label=(label, exponent, "Scalar/raw input"),
+                )
+            exponents = torch.full_like(bases, 3.0)
+            check(
+                _gems("_foreach_pow.List")(
+                    [raw_input], [exponents.to(flag_gems.device)]
+                )[0],
+                torch._foreach_pow([bases], [exponents])[0],
+                label=(label, "List/raw input"),
+            )
+            reverse_exponent = torch.tensor(
+                [3.0, -3.0, 2.0, -2.0, float("inf"), -float("inf"), 0.0, 1.0][:size],
+                dtype=dtype,
+            )
+            for scalar_base in (-0.0, -float("inf")):
+                check(
+                    _gems("_foreach_pow.ScalarAndTensor")(
+                        scalar_base, [reverse_exponent.to(flag_gems.device)]
+                    )[0],
+                    torch._foreach_pow(scalar_base, [reverse_exponent])[0],
+                    label=(label, scalar_base, "ScalarAndTensor"),
+                )
+    assert (
+        not errors
+    ), f"Signed-zero stage(s): {errors!r}\nRaw witnesses: {observations!r}"
 
 
 @pytest.mark.foreach_pow
