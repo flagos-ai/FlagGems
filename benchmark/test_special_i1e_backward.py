@@ -28,6 +28,10 @@ class SpecialI1EBackwardBenchmark(base.Benchmark):
 
 
 @pytest.mark.special_i1e_backward
+@pytest.mark.skipif(
+    not getattr(flag_gems.special_i1e, "attaches_autograd", False),
+    reason="This benchmark measures the generic Triton backward",
+)
 def test_special_i1e_backward():
     bench = SpecialI1EBackwardBenchmark(
         op_name="special_i1e_backward",

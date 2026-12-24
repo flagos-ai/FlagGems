@@ -23429,7 +23429,7 @@ ops:
   stages:
   - alpha: '5.4'
 - id: special_i1e_backward
-  description: First-order gradient of torch.special.i1e through autograd.
+  description: First and second derivatives of torch.special.i1e through autograd.
   for:
   - special_i1e
   labels:
