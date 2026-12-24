@@ -119,7 +119,7 @@ def _chebyshev_u_scalar_kernel(
     for block_id in tl.range(program_id, (N_total + BLOCK - 1) // BLOCK, num_programs):
         offsets = block_id * BLOCK + lane_offsets
         mask = offsets < N_total
-        x_value = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        x_value = tl.load(x_ptr + offsets, mask=mask, other=0).to(tl.float32)
         result = _chebyshev_u_scalar_poly(x_value, POLYNOMIAL_ORDER)
         tl.store(out_ptr + offsets, result.to(out_ptr.dtype.element_ty), mask=mask)
 
@@ -133,7 +133,7 @@ def _chebyshev_u_tensor_kernel(x_ptr, n_ptr, out_ptr, N_total, BLOCK: tl.constex
     for block_id in tl.range(program_id, (N_total + BLOCK - 1) // BLOCK, num_programs):
         offsets = block_id * BLOCK + lane_offsets
         mask = offsets < N_total
-        x_value = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        x_value = tl.load(x_ptr + offsets, mask=mask, other=0).to(tl.float32)
         n_value = tl.load(n_ptr + offsets, mask=mask, other=0)
         result = _chebyshev_u_tensor_poly(x_value, n_value)
         tl.store(out_ptr + offsets, result.to(out_ptr.dtype.element_ty), mask=mask)
@@ -149,7 +149,12 @@ def special_chebyshev_polynomial_u(x, n):
     bounded by ``NUM_SIPS * 2`` with in-kernel striding for large tensors.
     """
     logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_CHEBYSHEV_POLYNOMIAL_U")
-    assert x.dtype == torch.float32, f"unsupported dtype {x.dtype}"
+    input_dtype = x.dtype
+    # ATen promotes int8/uint8 inputs to float32 (wrapped-number semantics).
+    out_dtype = (
+        torch.float32 if input_dtype in (torch.int8, torch.uint8) else input_dtype
+    )
+    assert out_dtype == torch.float32, f"unsupported dtype {input_dtype}"
 
     n_is_scalar = not isinstance(n, torch.Tensor)
     x_contiguous = x.contiguous()
@@ -187,7 +192,7 @@ def special_chebyshev_polynomial_u(x, n):
             f"got values in [{min_order}, {max_order}]"
         )
 
-    out = torch.empty_like(x_contiguous)
+    out = torch.empty_like(x_contiguous, dtype=out_dtype)
     if n_total == 0:
         return out
 
