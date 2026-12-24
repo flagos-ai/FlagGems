@@ -60,6 +60,8 @@ per leading-dimension row (ch_axis == 0).
 """
 
 import logging
+import math
+import struct
 
 import torch
 import triton
@@ -82,6 +84,21 @@ _BLOCK_MIN = 1024
 _BLOCK_MAX = 4096
 
 
+def _f32(v):
+    return struct.unpack("f", struct.pack("f", float(v)))[0]
+
+
+def _reciprocal_fp32(values):
+    """Correctly-rounded fp32 reciprocal of a host-side float sequence.
+
+    Python double division rounded to fp32 via struct gives IEEE
+    round-to-nearest division of the fp32 values -- the same result the
+    fp32 IEEE division would produce, without relying on the vendor's
+    in-kernel division lowering.
+    """
+    return [_f32(1.0 / v) if v != 0.0 else math.copysign(math.inf, v) for v in values]
+
+
 def _pick_block(n):
     block = 1 << max(10, (n - 1).bit_length())
     if block > _BLOCK_MAX:
@@ -97,6 +114,7 @@ def _fused_moving_avg_obs_fq_helper_backward_kernel(
     grad_ptr,
     self_ptr,
     scale_ptr,
+    inv_ptr,
     zp_ptr,
     out_ptr,
     n_elements,
@@ -120,10 +138,10 @@ def _fused_moving_avg_obs_fq_helper_backward_kernel(
         x = tl.load(self_ptr + offsets, mask=valid, other=0.0).to(mask_ty)
         if PER_CHANNEL:
             c = offsets // inner
-            sc = tl.load(scale_ptr + c, mask=valid, other=1.0).to(mask_ty)
+            inv = tl.load(inv_ptr + c, mask=valid, other=1.0).to(mask_ty)
             z = tl.load(zp_ptr + c, mask=valid, other=0).to(mask_ty)
         else:
-            sc = tl.load(scale_ptr).to(mask_ty)
+            inv = tl.load(inv_ptr).to(mask_ty)
             z = tl.load(zp_ptr).to(mask_ty)
         # The native ATen backward derives the mask lanes from a
         # reciprocal-multiply, not a division: ``x * (1/scale)`` with both
@@ -133,10 +151,14 @@ def _fused_moving_avg_obs_fq_helper_backward_kernel(
         # keeps x=50.291770935058594 / scale=0.1968366801738739 at 255
         # (native grad 1) where an fp32 div_rn yields 255.5 -> rint 256
         # -> grad 0 (regression case in the test file).
-        # Both ops are plain Triton primitives (round-half-to-even spelled
-        # out explicitly) because the vendor libdevice shims (Ascend cann)
-        # lack div_rn/rint and return None at trace time.
-        inv = 1.0 / sc
+        # The reciprocal is precomputed on the host (correctly rounded
+        # fp32 via python struct) and passed in as a tensor: some vendor
+        # backends (Ascend cann) lower the in-kernel fp32 division ``1.0 /
+        # sc`` to an approximate reciprocal whose ~2**-7 relative error
+        # flips the mask boundary lanes (the vendor libdevice also lacks
+        # div_rn/rint, returning None at trace time).  The multiply itself
+        # is correctly rounded on every backend, so with an exact inv the
+        # rint result below is bit-identical to the native reference.
         r = x * inv
         fl = tl.floor(r)
         frac = r - fl
@@ -256,11 +278,43 @@ def fused_moving_avg_obs_fq_helper_backward(
 
     block = _pick_block(n)
     nblocks = (n + block - 1) // block
+    # The mask's reciprocal is derived on the host and passed in as a tensor:
+    # the mask lanes must match the native ATen backward, which multiplies by
+    # a correctly-rounded fp32 reciprocal, and some vendor backends (Ascend
+    # cann) lower the in-kernel fp32 division ``1.0 / sc`` to an approximate
+    # reciprocal instead. Host-side python double division rounded to fp32
+    # via struct is correctly rounded everywhere, and ``torch.tensor`` is a
+    # creation call (no compute kernel), so the host isolation rule holds.
+    if fq:
+        if is_fp64:
+            inv_scale = torch.tensor(
+                [
+                    1.0 / v if v != 0.0 else math.copysign(math.inf, v)
+                    for v in scale.detach().cpu().reshape(-1).tolist()
+                ],
+                dtype=torch.float64,
+                device=scale.device,
+            ).reshape(scale.shape)
+        elif per_channel:
+            inv_scale = torch.tensor(
+                _reciprocal_fp32(scale.detach().cpu().reshape(-1).tolist()),
+                dtype=torch.float32,
+                device=scale.device,
+            ).reshape(scale.shape)
+        else:
+            s = _f32(scale.item())
+            inv_scale = torch.full(
+                (1,),
+                _f32(1.0 / s) if s != 0.0 else math.copysign(math.inf, s),
+                dtype=torch.float32,
+                device=scale.device,
+            )
     with torch_device_fn.device(grad_c.device):
         _fused_moving_avg_obs_fq_helper_backward_kernel[(nblocks,)](
             grad_c,
             self_c,
             scale.contiguous() if fq else scale,
+            inv_scale if fq else scale,
             zero_point.contiguous() if fq else zero_point,
             out,
             n,
