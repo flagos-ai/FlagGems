@@ -326,13 +326,10 @@ def parse_iso_dt(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def summarize_checks(pr: Dict[str, Any]) -> Tuple[str, str, List[str], List[str]]:
-    """Return (ci_state, required_check_state, test_failed_checks, infra_failed_checks).
-
-    test_failed_checks: check runs whose conclusion is FAILURE (genuine test breakage).
-    infra_failed_checks: runs whose conclusion indicates an infrastructure problem
-        (TIMED_OUT, CANCELLED, STARTUP_FAILURE, ACTION_REQUIRED).
-    """
+def _summarize_checks_by_failure_type(
+    pr: Dict[str, Any],
+) -> Tuple[str, str, List[str], List[str]]:
+    """Return CI state, required state, non-infra failures, and infra failures."""
     commits = (pr.get("commits") or {}).get("nodes") or []
     if not commits:
         return "none", "MISSING", [], []
@@ -371,10 +368,10 @@ def summarize_checks(pr: Dict[str, Any]) -> Tuple[str, str, List[str], List[str]
             if name not in ("license/cla", "triage", "collect"):
                 substantive_count += 1
             if name not in ignored_failures:
-                if conclusion == "FAILURE":
-                    test_failed.append(f"{name} ({conclusion})")
-                elif conclusion in CI_INFRA_CONCLUSIONS:
+                if conclusion in CI_INFRA_CONCLUSIONS:
                     infra_failed.append(f"{name} ({conclusion})")
+                elif conclusion in ("FAILURE", "TIMED_OUT", "ACTION_REQUIRED"):
+                    test_failed.append(f"{name} ({conclusion})")
         elif typename == "StatusContext":
             name = ctx.get("context") or ""
             state = (ctx.get("state") or "").upper()
@@ -388,6 +385,14 @@ def summarize_checks(pr: Dict[str, Any]) -> Tuple[str, str, List[str], List[str]
     if substantive_count == 0:
         return "none", req_state, [], []
     return "ok", req_state, [], []
+
+
+def summarize_checks(pr: Dict[str, Any]) -> Tuple[str, str, List[str]]:
+    """Return the backward-compatible combined CI failure summary."""
+    state, required, non_infra_failed, infra_failed = _summarize_checks_by_failure_type(
+        pr
+    )
+    return state, required, non_infra_failed + infra_failed
 
 
 def awaiting_review_followup(pr: Dict[str, Any]) -> bool:
@@ -459,7 +464,9 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
     threads = (pr.get("reviewThreads") or {}).get("nodes") or []
     unresolved_count = sum(1 for t in threads if not t.get("isResolved"))
 
-    ci_state, req_state, test_failed_checks, infra_failed_checks = summarize_checks(pr)
+    ci_state, req_state, test_failed_checks, infra_failed_checks = (
+        _summarize_checks_by_failure_type(pr)
+    )
     body_ok, missing_body = check_pr_body(pr.get("body") or "", pr.get("createdAt"))
 
     reasons: List[str] = []
@@ -507,8 +514,8 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
             n["name"] for n in (pr.get("labels") or {}).get("nodes") or []
         }
         # Automatically classify as ci-infra when only infrastructure conclusions
-        # are present (TIMED_OUT, CANCELLED, STARTUP_FAILURE, ACTION_REQUIRED).
-        # Keep the label sticky once set, until a new commit clears CI entirely.
+        # are present (CANCELLED or STARTUP_FAILURE). Keep the label sticky once
+        # set, until a new commit clears CI entirely.
         if infra_failed_checks and not test_failed_checks and req_state != "FAILURE":
             return (
                 CI_INFRA_LABEL,
@@ -1079,11 +1086,13 @@ def find_identical_notice(comments, body):
     return None
 
 
-def author_requested_ci_infra(comments) -> bool:
-    """True if any human comment asks the bot to route the failure as CI infra."""
+def author_requested_ci_infra(comments, author_login: Optional[str]) -> bool:
+    """True if the PR author asks the bot to route the failure as CI infra."""
+    if not author_login:
+        return False
     for comment in comments:
         user = comment.get("user") or {}
-        if user.get("login") in ("github-actions", "github-actions[bot]"):
+        if user.get("login") != author_login:
             continue
         if CI_INFRA_COMMAND_RE.search(comment.get("body") or ""):
             return True
@@ -1415,9 +1424,11 @@ def main() -> int:
         label, reason, _ = classify_pr(pr, now)
         # Author command: route a ci-failed PR to the CI maintainers when the
         # author believes the failure is an infrastructure issue, not their change.
-        if label == "status/ci-failed":
+        if label == "status/ci-failed" and pr.get("comments") is not None:
             pr_comments = issue_comments(owner, repo, pr, token)
-            if author_requested_ci_infra(pr_comments):
+            if author_requested_ci_infra(
+                pr_comments, (pr.get("author") or {}).get("login")
+            ):
                 label = CI_INFRA_LABEL
                 reason = "CI infrastructure issue reported by the author; routed to CI maintainers"
                 route_to_ci_maintainers(owner, repo, pr, token, args.dry_run)
