@@ -121,4 +121,4 @@ if flag_gems.vendor_name == "enflame":
             )
             bench.run()
 
-    test_kaiser_window_periodic.pytestmark = pytest.mark.kaiser_window_periodic
+    test_kaiser_window_periodic.pytestmark = [pytest.mark.kaiser_window_periodic]
