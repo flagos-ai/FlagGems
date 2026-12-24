@@ -54,6 +54,12 @@ def test_prelu_kernel_backward_per_channel(shape, dtype):
     ref_grad_output = utils.to_reference(grad_output)
     ref_x = utils.to_reference(x)
     ref_weight = utils.to_reference(weight)
+    if flag_gems.vendor_name == "kunlunxin":
+        # Native XPU aten._prelu_kernel_backward only supports scalar weight
+        # and aborts on per-channel weight, so compute the oracle on CPU.
+        ref_grad_output = ref_grad_output.cpu()
+        ref_x = ref_x.cpu()
+        ref_weight = ref_weight.cpu()
 
     ref_out = torch.ops.aten._prelu_kernel_backward(ref_grad_output, ref_x, ref_weight)
     res_out = flag_gems._prelu_kernel_backward(grad_output, x, weight)
