@@ -1292,19 +1292,20 @@ def _linalg_qr(A, mode="reduced", *, out=None):
             sAb, sAm, sAn = m * n, n, 1
 
     if m > 8192:
-        Q, R = _tsqr(A, sAb, sAm, sAn, B, m, n, mode, orig_dtype, device)
-        if mode == "r":
+        with torch_device_fn.device(A.device):
+            Q, R = _tsqr(A, sAb, sAm, sAn, B, m, n, mode, orig_dtype, device)
+            if mode == "r":
+                if out is not None:
+                    out[1].copy_(R.reshape(out[1].shape))
+                    return out[0], out[1]
+                return Q, R.reshape(*batch_shape, k, n)
             if out is not None:
+                out[0].copy_(Q.reshape(out[0].shape))
                 out[1].copy_(R.reshape(out[1].shape))
                 return out[0], out[1]
-            return Q, R.reshape(*batch_shape, k, n)
-        if out is not None:
-            out[0].copy_(Q.reshape(out[0].shape))
-            out[1].copy_(R.reshape(out[1].shape))
-            return out[0], out[1]
-        return Q.reshape(*batch_shape, m, Q.shape[-1]), R.reshape(
-            *batch_shape, R.shape[-2], n
-        )
+            return Q.reshape(*batch_shape, m, Q.shape[-1]), R.reshape(
+                *batch_shape, R.shape[-2], n
+            )
 
     with torch_device_fn.device(device):
         mp = max(64, _p2(m))
