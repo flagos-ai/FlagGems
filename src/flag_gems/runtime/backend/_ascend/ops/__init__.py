@@ -182,6 +182,7 @@ from .fake_quantize_per_tensor_affine_cachemask_out import (
     fake_quantize_per_tensor_affine_cachemask_out,
 )
 from .feature_dropout import feature_dropout
+from .feature_dropout_ import feature_dropout_
 from .fft_ifftshift import fft_ifftshift
 from .fill import fill_scalar, fill_scalar_, fill_tensor, fill_tensor_
 from .fill_diagonal_ import fill_diagonal_
@@ -782,6 +783,7 @@ __all__ = [
     "fake_quantize_per_tensor_affine_cachemask",
     "fake_quantize_per_tensor_affine_cachemask_out",
     "feature_dropout",
+    "feature_dropout_",
     "fft_ifftshift",
     "fill_diagonal_",
     "fill_scalar",
