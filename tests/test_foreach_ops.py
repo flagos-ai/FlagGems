@@ -653,6 +653,9 @@ def test_accuracy_foreach_bool(core, left, record_property):
     if core == "sub":
         with pytest.raises(RuntimeError):
             _gems("_foreach_sub.List")(inp, [torch.tensor(other, device=device)])
+        if flag_gems.vendor_name == "ascend":
+            # Native Ascend accepts bool subtraction, while ATen rejects it.
+            ref_inp = [torch.tensor(left, dtype=torch.bool, device="cpu")]
         with pytest.raises(RuntimeError):
             torch._foreach_sub(ref_inp, [torch.tensor(other, device=ref_inp[0].device)])
         return
@@ -668,8 +671,8 @@ def test_accuracy_foreach_bool(core, left, record_property):
         native_bytes = ref[0].view(torch.uint8).cpu().tolist()
         record_property("native_bool_reference_storage", native_bytes)
         ref = getattr(torch, f"_foreach_{core}")(
-            [torch.tensor(left, dtype=torch.bool)],
-            [torch.tensor(other, dtype=torch.bool)],
+            [torch.tensor(left, dtype=torch.bool, device="cpu")],
+            [torch.tensor(other, dtype=torch.bool, device="cpu")],
         )
         # Bool equality alone can hide noncanonical nonzero bytes. Check the
         # actual result's storage before any bool-to-CPU conversion as well.
@@ -777,8 +780,11 @@ def test_accuracy_foreach_copy_mixed_dtype(inplace, src_dtype):
     if inplace:
         inp = [torch.ones((16,), dtype=torch.float16, device=device)]
         src = [_make_source(src_dtype)]
-        ref_dst = [to_reference(t) for t in inp]
+        ref_dst = [to_reference(t).clone() for t in inp]
         ref_src = [to_reference(t) for t in src]
+        if flag_gems.vendor_name == "ascend" and src_dtype == torch.bool:
+            ref_dst = [t.cpu() for t in ref_dst]
+            ref_src = [t.cpu() for t in ref_src]
         torch._foreach_copy_(ref_dst, ref_src)
         assert _gems("_foreach_copy_")(inp, src) is None
         assert inp[0].dtype == ref_dst[0].dtype
@@ -786,9 +792,12 @@ def test_accuracy_foreach_copy_mixed_dtype(inplace, src_dtype):
     else:
         inp = [torch.ones((16,), dtype=torch.float16, device=device)]
         src = [_make_source(src_dtype)]
-        ref = torch.ops.aten._foreach_copy(
-            [to_reference(t) for t in inp], [to_reference(t) for t in src]
-        )
+        ref_dst = [to_reference(t) for t in inp]
+        ref_src = [to_reference(t) for t in src]
+        if flag_gems.vendor_name == "ascend" and src_dtype == torch.bool:
+            ref_dst = [t.cpu() for t in ref_dst]
+            ref_src = [t.cpu() for t in ref_src]
+        ref = torch.ops.aten._foreach_copy(ref_dst, ref_src)
         res = _gems("_foreach_copy")(inp, src)
         assert res[0].dtype == ref[0].dtype == torch.float16
         assert torch.equal(res[0].cpu(), ref[0].cpu())
@@ -877,12 +886,17 @@ def test_accuracy_foreach_pow_bool_base(exponent):
     device = flag_gems.device
     inp = [torch.tensor([True, True, False], dtype=torch.bool, device=device)]
     ref_inp = [to_reference(t) for t in inp]
+    if flag_gems.vendor_name == "ascend":
+        # The bool overloads require ATen's exact value and dtype contract.
+        ref_inp = [torch.tensor([True, True, False], dtype=torch.bool, device="cpu")]
 
     res = _gems("_foreach_pow.Scalar")(inp, exponent)
     ref = _foreach_ref(torch._foreach_pow, ref_inp, exponent)
 
     assert res[0].dtype == ref[0].dtype, f"{res[0].dtype} != {ref[0].dtype}"
     assert res[0].cpu().tolist() == ref[0].cpu().tolist()
+    if flag_gems.vendor_name == "ascend" and ref[0].dtype == torch.bool:
+        utils.gems_assert_equal(res[0].view(torch.uint8), ref[0].view(torch.uint8))
 
 
 @pytest.mark.foreach_pow
@@ -988,6 +1002,8 @@ def test_foreach_copy_typed_groups(count, dtype):
     assert flag_gems._foreach_copy_(dsts, srcs) is None
     for actual, want in zip(dsts, expected):
         utils.gems_assert_equal(actual, want)
+        if flag_gems.vendor_name == "ascend" and dtype == torch.bool:
+            utils.gems_assert_equal(actual.view(torch.uint8), want.view(torch.uint8))
 
 
 @pytest.mark.foreach_copy_
@@ -1003,6 +1019,8 @@ def test_foreach_copy_conversion(dst_dtype):
     actual = torch.empty(source.shape, dtype=dst_dtype, device=flag_gems.device)
     assert flag_gems._foreach_copy_([actual], [source.to(flag_gems.device)]) is None
     utils.gems_assert_equal(actual, utils.to_reference(expected))
+    if flag_gems.vendor_name == "ascend" and dst_dtype == torch.bool:
+        utils.gems_assert_equal(actual.view(torch.uint8), expected.view(torch.uint8))
 
 
 @pytest.mark.foreach_copy_
