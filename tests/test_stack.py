@@ -241,3 +241,55 @@ def test__stack_zero_sized(shape, dim):
 
     assert res_out.shape == ref_out.shape
     assert res_out.numel() == 0
+
+
+@pytest.mark.stack
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX transposed stack")
+@pytest.mark.parametrize(
+    "count, rows, cols, dim",
+    [
+        (1, 1500, 1280, 0),
+        (2, 1280, 1500, -3),
+        (3, 33, 65, 0),
+        (4, 64, 32, -3),
+        (5, 513, 769, 0),
+    ],
+)
+def test_metax_transposed_stack(count, rows, cols, dim, caplog):
+    base = torch.randn(
+        count, cols + 2, rows, device=flag_gems.device, dtype=torch.float16
+    )
+    before = base.cpu()
+    matrices = tuple(x[1:-1].t() for x in base)
+    expected = torch.stack([x[1:-1].t() for x in before], dim)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.stack)):
+        actual = flag_gems.stack(matrices, dim)
+    assert "GEMS_METAX STACK tiled transpose" in caplog.messages
+    assert actual.is_contiguous() and actual.dtype == torch.float16
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(base.cpu(), before, rtol=0, atol=0)
+
+
+@pytest.mark.stack
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX transposed stack")
+@pytest.mark.parametrize("case", ["layout", "dim", "dtype", "grad", "small"])
+def test_metax_transposed_stack_fallback(case, caplog):
+    dtype = torch.float32 if case == "dtype" else torch.float16
+    dim = 1 if case == "dim" else 0
+    rows = 31 if case == "small" else 33
+    a, b = [
+        torch.randn(65, rows, device=flag_gems.device, dtype=dtype).t()
+        for _ in range(2)
+    ]
+    if case == "layout":
+        b = b.contiguous()
+    if case == "grad":
+        a.requires_grad_()
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.stack)):
+        actual = flag_gems.stack([a, b], dim)
+    assert "GEMS_METAX STACK tiled transpose" not in caplog.messages
+    expected = torch.stack([a.detach().cpu(), b.cpu()], dim)
+    torch.testing.assert_close(actual.detach().cpu(), expected, rtol=0, atol=0)
+    if case == "grad":
+        grad = torch.autograd.grad(actual, a, torch.ones_like(actual))[0]
+        torch.testing.assert_close(grad, torch.ones_like(a), rtol=0, atol=0)

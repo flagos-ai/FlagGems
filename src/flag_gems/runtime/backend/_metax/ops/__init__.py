@@ -291,6 +291,7 @@ from .special_scaled_modified_bessel_k0 import special_scaled_modified_bessel_k0
 from .special_shifted_chebyshev_polynomial_w import (
     special_shifted_chebyshev_polynomial_w,
 )
+from .stack import stack
 from .standard_gamma_grad import standard_gamma_grad
 from .tanh import tanh
 from .to_copy import to_copy
@@ -609,6 +610,7 @@ __all__ = [
     "special_round_out",
     "special_scaled_modified_bessel_k0",
     "special_shifted_chebyshev_polynomial_w",
+    "stack",
     "standard_gamma_grad",
     "tanh",
     "to_copy",

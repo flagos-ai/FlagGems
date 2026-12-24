@@ -137,3 +137,38 @@ def test_stack_backward():
         is_backward=True,
     )
     bench.run()
+
+
+class MetaXTransposedStackBenchmark(base.Benchmark):
+    DEFAULT_SHAPE_DESC = "count, rows, columns"
+
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [
+            (1, 1500, 1280),
+            (2, 1500, 1280),
+            (4, 1500, 1280),
+            (2, 1280, 1500),
+            (5, 513, 769),
+        ]
+
+    def get_input_iter(self, dtype):
+        for count, rows, cols in self.shapes:
+            matrices = [
+                torch.randn(cols, rows, device=self.device, dtype=dtype).t()
+                for _ in range(count)
+            ]
+            yield matrices, 0
+
+    def record_shapes(self, matrices, dim):
+        return len(matrices), *matrices[0].shape
+
+
+@pytest.mark.stack
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX transposed stack")
+def test_metax_transposed_stack():
+    MetaXTransposedStackBenchmark(
+        op_name="stack",
+        torch_op=torch.stack,
+        gems_op=flag_gems.stack,
+        dtypes=[torch.float16],
+    ).run()
