@@ -43,7 +43,22 @@ BOT_MARKER = "<!-- flaggems-pr-bot:status-card -->"
 DASHBOARD_MARKER = "<!-- flaggems-pr-bot:dashboard -->"
 DASHBOARD_LABEL = "pr-patrol"
 DASHBOARD_ISSUE_TITLE = "PR Daily Patrol Dashboard"
-STALE_DAYS = 90
+STALE_DAYS = 60
+NOTICE_DAYS = 30
+LIFECYCLE_MARKER = "<!-- flaggems-pr-bot:lifecycle-v1 "
+PROBLEM_STATUSES = {
+    "status/draft",
+    "status/needs-cla",
+    "status/needs-rebase",
+    "status/changes-requested",
+    "status/ci-failed",
+    "status/needs-info",
+}
+REVIEW_STATUSES = {
+    "status/needs-review",
+    "status/needs-rereview",
+    "status/ready-to-merge",
+}
 PR_PAGE_SIZE = 10
 GITHUB_MAX_ATTEMPTS = 3
 GITHUB_RETRY_HTTP_CODES = {500, 502, 503, 504}
@@ -51,7 +66,7 @@ GITHUB_RETRY_HTTP_CODES = {500, 502, 503, 504}
 STATUS_LABELS = {
     "status/stale": (
         "d4c5f9",
-        "No other actionable problems; no human activity for over 90 days",
+        "Inactive after a reminder; closes after 30 further days without human activity",
     ),
     "status/draft": ("ededed", "Draft PR; author has not requested review"),
     "status/needs-cla": (
@@ -173,6 +188,7 @@ query($owner: String!,$repo: String!, $cursor: String, $pageSize: Int!, $include
           }
           nodes {
             databaseId
+            createdAt
             body
             author { login __typename }
           }
@@ -318,6 +334,8 @@ def summarize_checks(pr: Dict[str, Any]) -> Tuple[str, str, List[str]]:
         ignored_failures.add("backend-tests / ascend-cann900 / test")
     for ctx in nodes:
         typename = ctx.get("__typename")
+        if (ctx.get("name") or ctx.get("context")) == "unittest-required":
+            continue
         if typename == "CheckRun":
             name = ctx.get("name") or ""
             status = (ctx.get("status") or "").upper()
@@ -709,7 +727,7 @@ def build_summary_markdown(
         [
             "",
             "### Stale PRs",
-            f"- **No other actionable problems and no human activity for over {STALE_DAYS} days**: "
+            "- **Stale PRs awaiting activity**: "
             f"**{counts['status/stale']}** "
             f"([View](https://github.com/{repo}/pulls?q={activity_query}))",
             "- Human comments/edits, reviews, attributed commits and PR lifecycle events count; bot activity does not.",
@@ -969,6 +987,151 @@ def api_pages(url: str, token: str, key: Optional[str] = None):
         page += 1
 
 
+FRESH_ACTIVITY_QUERY = (
+    "query($owner:String!, $repo:String!, $number:Int!) {"
+    "repository(owner:$owner, name:$repo) { pullRequest(number:$number) {"
+    "number state headRefOid createdAt lastEditedAt editor {login __typename} "
+    "activity: timelineItems(last:20, "
+    + ACTIVITY_TIMELINE_ARGS
+    + ") {"
+    + ACTIVITY_TIMELINE_FIELDS
+    + "}}}}"
+)
+
+
+def lifecycle_notice(owner, repo, pr, label, activity, stage, now, token, dry_run):
+    """Persist each phase in a separate bot comment; its server timestamp starts the clock."""
+    state = {"stage": stage, "label": label, "activity": activity.isoformat()}
+    if stage == "stale":
+        message = (
+            "This PR is now marked `status/stale`. It will be closed after 30 further days "
+            "without human activity. Please reply, review, or update it to keep it active."
+        )
+    else:
+        message = (
+            f"This PR needs attention: `{label}`. After 30 days without human activity "
+            "following this reminder it will be marked `status/stale`, then closed after "
+            "another 30 days without human activity."
+        )
+    body = LIFECYCLE_MARKER + json.dumps(state, sort_keys=True) + " -->\n" + message
+    print(
+        f"PR #{pr['number']}: {'would send' if dry_run else 'sending'} {stage} reminder.",
+        flush=True,
+    )
+    if not dry_run:
+        github_request(
+            "POST",
+            f"https://api.github.com/repos/{owner}/{repo}/issues/{pr['number']}/comments",
+            token,
+            {"body": body},
+        )
+
+
+def apply_inactivity_lifecycle(
+    owner, repo, pr, label, reason, activity, now, token, dry_run
+):
+    """Return (label, reason, closed). Never close without a recorded stale warning."""
+    if label not in PROBLEM_STATUSES | REVIEW_STATUSES:
+        return label, reason, False
+    connection = pr.get("comments")
+    if connection is not None and not connection["pageInfo"]["hasPreviousPage"]:
+        comments = (
+            {"body": c["body"], "created_at": c["createdAt"], "user": c.get("author")}
+            for c in connection["nodes"]
+        )
+    else:
+        comments = api_pages(
+            f"https://api.github.com/repos/{owner}/{repo}/issues/{pr['number']}/comments",
+            token,
+        )
+    notices = []
+    for comment in comments:
+        if (comment.get("user") or {}).get("login") not in (
+            "github-actions",
+            "github-actions[bot]",
+        ):
+            continue
+        body = comment.get("body") or ""
+        if not body.startswith(LIFECYCLE_MARKER):
+            continue
+        try:
+            state = json.loads(body[len(LIFECYCLE_MARKER) :].split(" -->", 1)[0])
+            if not isinstance(state, dict) or not isinstance(
+                state.get("activity"), str
+            ):
+                continue
+            started = parse_iso_dt(comment["created_at"])
+            if (
+                state.get("stage") in ("reminder", "stale")
+                and parse_iso_dt(state["activity"]) == activity
+                and started >= activity
+            ):
+                notices.append((started, state))
+        except (ValueError, TypeError, KeyError):
+            continue
+    started, state = max(notices, key=lambda pair: pair[0]) if notices else (None, {})
+    stage = state.get("stage")
+    if stage == "stale":
+        if (now - started).total_seconds() >= NOTICE_DAYS * 86400:
+            # Refresh timeline metadata and head before taking the closing action.
+            fresh = graphql_query(
+                token,
+                owner,
+                repo,
+                FRESH_ACTIVITY_QUERY,
+                {"owner": owner, "repo": repo, "number": pr["number"]},
+            )
+            current = fresh["repository"]["pullRequest"]
+            if (
+                current["state"] != "OPEN"
+                or current["headRefOid"] != pr["headRefOid"]
+                or fetch_last_human_activity(token, owner, repo, current) > activity
+            ):
+                print(
+                    f"PR #{pr['number']}: state/head/activity changed; closing skipped.",
+                    flush=True,
+                )
+                return label, reason, False
+            print(
+                f"PR #{pr['number']}: {'would close' if dry_run else 'closing'} after stale warning.",
+                flush=True,
+            )
+            if not dry_run:
+                retry_safe_request(
+                    "PATCH",
+                    f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr['number']}",
+                    token,
+                    {"state": "closed"},
+                )
+            return (
+                "status/stale",
+                "30 days without human activity after stale warning",
+                not dry_run,
+            )
+        return (
+            "status/stale",
+            "Awaiting human activity within 30 days of stale warning",
+            False,
+        )
+    if label in PROBLEM_STATUSES:
+        if stage == "reminder" and state.get("label") == label:
+            if (now - started).total_seconds() < NOTICE_DAYS * 86400:
+                return label, reason, False
+        else:
+            lifecycle_notice(
+                owner, repo, pr, label, activity, "reminder", now, token, dry_run
+            )
+            return label, reason, False
+    elif (now - activity).total_seconds() < STALE_DAYS * 86400:
+        return label, reason, False
+    lifecycle_notice(owner, repo, pr, label, activity, "stale", now, token, dry_run)
+    return (
+        "status/stale",
+        "Stale warning issued; 30 days to respond before closure",
+        False,
+    )
+
+
 def approve_pending_ci(
     owner: str, repo: str, pr: Dict[str, Any], token: str, dry_run: bool
 ) -> int:
@@ -1051,6 +1214,11 @@ def main() -> int:
         "--max-prs", type=int, default=0, help="Limit number of PRs to process."
     )
     parser.add_argument(
+        "--inactivity",
+        action="store_true",
+        help="Send inactivity reminders, mark stale, and close after the warning period.",
+    )
+    parser.add_argument(
         "--approve-ci",
         action="store_true",
         help="Approve waiting CI runs during this scan, independently of PR classification.",
@@ -1071,7 +1239,9 @@ def main() -> int:
 
     ensure_labels(owner, repo, token, args.dry_run)
     started = time.monotonic()
-    prs = fetch_open_prs(token, owner, repo, args.max_prs, args.comment)
+    prs = fetch_open_prs(
+        token, owner, repo, args.max_prs, args.comment or args.inactivity
+    )
     print(
         f"Fetched all {len(prs)} PRs in {time.monotonic() - started:.1f}s.", flush=True
     )
@@ -1082,24 +1252,22 @@ def main() -> int:
     changed_count = 0
     comment_changes = 0
     approved_runs = 0
+    closed_count = 0
     processing_started = time.monotonic()
 
     for index, pr in enumerate(prs, 1):
         activity = fetch_last_human_activity(token, owner, repo, pr)
         label, reason, _ = classify_pr(pr, now)
-        stale = (now - activity).total_seconds() > STALE_DAYS * 86400 and label in {
-            "status/needs-review",
-            "status/needs-rereview",
-            "status/ready-to-merge",
-        }
-        if stale:
+        if args.inactivity:
+            label, reason, closed = apply_inactivity_lifecycle(
+                owner, repo, pr, label, reason, activity, now, token, args.dry_run
+            )
+            if closed:
+                closed_count += 1
+                continue
+        if label == "status/stale":
             inactive_prs.append(
                 {**pr, "last_human_activity": activity.strftime("%Y-%m-%d %H:%M:%S")}
-            )
-            label = "status/stale"
-            reason = (
-                f"No other actionable problems and no human activity for over {STALE_DAYS} days "
-                f"(last: {activity.isoformat()})"
             )
         if args.approve_ci:
             approved_runs += approve_pending_ci(owner, repo, pr, token, args.dry_run)
@@ -1128,7 +1296,9 @@ def main() -> int:
                 flush=True,
             )
 
-    print(f"Processed {len(prs)} open PRs (label changes: {changed_count}).")
+    print(
+        f"Processed {len(prs)} PRs (label changes: {changed_count}, closed: {closed_count})."
+    )
     print(
         f"CI runs approved{' (planned)' if args.dry_run else ''}: {approved_runs}.",
         flush=True,
@@ -1138,7 +1308,7 @@ def main() -> int:
 
     summary_md = build_summary_markdown(
         args.repo,
-        len(prs),
+        len(prs) - closed_count,
         changed_count,
         counts,
         ready_prs,
