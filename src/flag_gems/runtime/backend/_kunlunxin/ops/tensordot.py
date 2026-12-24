@@ -18,11 +18,15 @@ import logging
 import math
 
 import torch
+import triton
 
 import flag_gems
 from flag_gems import runtime
 from flag_gems.ops.tensordot import _invert_permutation, _resolve_contraction
-from flag_gems.runtime.backend._kunlunxin.ops.mm import mm_out as _mm_out
+from flag_gems.runtime import torch_device_fn
+
+from .linear import _linear_fused_kernel_nomask
+from .mm import mm_out as _mm_out
 
 logger = logging.getLogger(__name__)
 
@@ -30,8 +34,94 @@ logger = logging.getLogger(__name__)
 _SUPPORTED_DTYPES = {torch.float16, torch.float32, torch.bfloat16}
 
 
+def _fused_gemm_config(M, N, K, dtype):
+    """Tile config for the KLX fused Triton GEMM on tile-aligned shapes.
+
+    The small/balanced regime (up to 1024x1024x4096) uses the existing KLX
+    mask-free fused GEMM kernel from ``linear.py``: one launch, static
+    full-tile DMA loads, fp32 accumulation.  Tiles are chosen per dtype and
+    size tier for the P800 matrix engine; ``use_trans`` selects the transposed
+    B-operand load form (measured fastest for bf16).  Returns None for shapes
+    outside this regime or not divisible by the selected tiles, so the caller
+    falls back to the backend ``mm_out``.
+    """
+    if dtype not in _SUPPORTED_DTYPES or M > 1024 or N > 1024 or K > 4096:
+        return None
+    if dtype == torch.bfloat16:
+        if M <= 128 and N <= 128:
+            cfg = (64, 64, 64 if K <= 256 else 256, True, 4, 2)
+        elif M <= 256 and N <= 256:
+            cfg = (64, 128, 64 if K <= 256 else 256, True, 4, 2)
+        elif M <= 512 and N <= 512:
+            cfg = (128, 256, 64 if K <= 512 else 128, True, 8, 2)
+        elif M > 512 and N > 512:
+            cfg = (256, 128, 128, True, 8, 7 if K >= 1024 else 2)
+        else:
+            cfg = (256, 256, 128 if K <= 512 else 256, True, 8, 2)
+    elif dtype == torch.float32:
+        if M <= 256 and N <= 256:
+            cfg = (64, 64, 64 if K <= 256 else 128, False, 4, 2)
+        elif M <= 512 and N <= 512:
+            cfg = (128, 256, 128 if K <= 512 else 256, False, 4, 2)
+        elif M > 512 and N > 512:
+            cfg = (256, 512, 128, False, 8, 2)
+        else:
+            cfg = (256, 256, 128, False, 8, 2)
+    else:  # float16
+        if M <= 128 and N <= 128:
+            cfg = (64, 64, 128 if K <= 256 else 256, False, 4, 2)
+        elif M <= 256 and N <= 256:
+            cfg = (128, 128, 128 if K <= 256 else 256, True, 4, 2)
+        elif M <= 1024 and N <= 1024 and not (M > 512 and N > 512):
+            cfg = (128, 128, 128, False, 4, 2)
+        elif M > 512 and N > 512:
+            cfg = (256, 256, 512 if K >= 512 else 128, False, 8, 1)
+        else:
+            return None
+    bm, bn, bk, use_trans, num_warps, num_stages = cfg
+    if M % bm or N % bn:
+        return None
+    if K % bk:
+        for alt in (256, 128, 64):
+            if alt < bk and K % alt == 0:
+                bk = alt
+                break
+        else:
+            return None
+    return (bm, bn, bk, use_trans, num_warps, num_stages)
+
+
+def _fused_gemm(a, b, out, M, N, K, cfg):
+    bm, bn, bk, use_trans, num_warps, num_stages = cfg
+    w = b.t()
+    grid = (triton.cdiv(M, bm) * triton.cdiv(N, bn),)
+    with torch_device_fn.device(a.device):
+        _linear_fused_kernel_nomask[grid](
+            a,
+            w,
+            a,
+            out,
+            M,
+            N,
+            K,
+            a.stride(0),
+            a.stride(1),
+            w.stride(0),
+            w.stride(1),
+            out.stride(0),
+            out.stride(1),
+            bm,
+            bn,
+            bk,
+            False,
+            use_trans,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+
+
 def _matmul_2d(a, b, out=None):
-    """(M, K) x (K, N) -> (M, N) through the vendor GEMM (KLX mm fallback)."""
+    """(M, K) x (K, N) -> (M, N) through the KLX Gems GEMM kernels."""
     M, K = a.shape
     N = b.shape[1]
     if M == 0 or N == 0:
@@ -48,8 +138,20 @@ def _matmul_2d(a, b, out=None):
         return torch.zeros((M, N), device=a.device, dtype=a.dtype)
     if out is None:
         out = torch.empty((M, N), device=a.device, dtype=a.dtype)
+    cfg = _fused_gemm_config(M, N, K, a.dtype)
+    if cfg is not None:
+        _fused_gemm(a, b, out, M, N, K, cfg)
+        return out
     _mm_out(a, b, out=out)
     return out
+
+
+def _collapse_to_2d(t, perm, rows, cols):
+    if perm == list(range(t.ndim)):
+        if not t.is_contiguous():
+            t = t.contiguous()
+        return t.reshape(rows, cols)
+    return t.permute(perm).contiguous().reshape(rows, cols)
 
 
 def _tensordot_impl(self, other, dims_self, dims_other):
@@ -96,11 +198,14 @@ def _tensordot_impl(self, other, dims_self, dims_other):
     # Reorder so contracted dims are collapsed into a single axis:
     #   self  -> (free_self..., contracted...)  reshaped to (M, K)
     #   other -> (contracted..., free_other...) reshaped to (K, N)
-    a2d = self.permute(free_self + dims_self).contiguous().reshape(M, K)
-    b2d = other.permute(dims_other + free_other).contiguous().reshape(K, N)
+    a2d = _collapse_to_2d(self, free_self + dims_self, M, K)
+    b2d = _collapse_to_2d(other, dims_other + free_other, K, N)
 
     result_shape = tuple(free_self_sizes + free_other_sizes)
-    return _matmul_2d(a2d, b2d).reshape(result_shape)
+    result = _matmul_2d(a2d, b2d)
+    if tuple(result.shape) != result_shape:
+        result = result.reshape(result_shape)
+    return result
 
 
 class TensordotFunction(torch.autograd.Function):
