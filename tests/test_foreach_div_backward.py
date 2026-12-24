@@ -155,6 +155,15 @@ def test_foreach_div_backward_per_op_rounding(dtype):
 
 @pytest.mark.foreach_div_backward
 @pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason=(
+        "Ascend native torch._foreach_div rejects complex values "
+        "(aclnnForeachDivList 161002: DT_COMPLEX64 not in the operator "
+        "prototype SupportInfo [FLOAT16/FLOAT/BFLOAT16]); the reference "
+        "graph cannot be built on device. Run with --ref cpu."
+    ),
+)
 def test_foreach_div_backward_complex(dtype):
     """Complex lists: grad_self = grad / conj(other) and
     grad_other = -grad * ((self/other)/other).conj(), compared at the
