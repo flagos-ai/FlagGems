@@ -384,6 +384,10 @@ def test_max_backward_full_reduction_nan(dtype):
 
 @pytest.mark.max_backward
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend max/max_dim vendor override is forward-only",
+)
 def test_max_backward_autograd_dispatch(dtype):
     """The FlagGems autograd entries must run the FlagGems Triton backward.
 

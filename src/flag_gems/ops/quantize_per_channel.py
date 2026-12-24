@@ -264,11 +264,24 @@ def _quantize_per_channel_impl(input, scales, zero_points, axis, dtype):
     # any conversion, like ATen's ``check_zero_points_cuda``.
     _check_zero_points_on_host(zero_points, q_min, q_max, use_float_zero_point)
     if use_float_zero_point:
-        scales_k = scales.to(torch.float32).contiguous()
-        zero_points_k = zero_points.to(torch.float32).contiguous()
+        # Convert through the host: device-side fp64 <-> fp32 casts are not
+        # usable on every target (Iluvatar BI-V150 reads back zeros).
+        scales_k = scales.cpu().to(torch.float32).to(scales.device).contiguous()
+        zero_points_k = (
+            zero_points.cpu().to(torch.float32).to(zero_points.device).contiguous()
+        )
     else:
-        scales_k = scales.to(torch.float64).contiguous()
+        if scales.dtype == torch.float64:
+            scales_k = scales.contiguous()
+        else:
+            # A device-side fp32 -> fp64 cast is not usable on every target;
+            # the scale vector is small, so convert through the host instead.
+            scales_k = scales.cpu().to(torch.float64).to(scales.device).contiguous()
         zero_points_k = zero_points.to(torch.int64).contiguous()
+    # The kernel computes in fp32 (matching the native fp32 reciprocal
+    # multiply); build the fp32 scale view through the host as well so no
+    # device fp64 -> fp32 cast is needed.
+    scales32_k = scales.cpu().to(torch.float32).to(scales.device).contiguous()
 
     shape_axis = input.shape[axis]
     stride_axis = input.stride(axis)
@@ -289,7 +302,7 @@ def _quantize_per_channel_impl(input, scales, zero_points, axis, dtype):
         with torch_device_fn.device(input.device):
             quantize_per_channel_kernel[grid](
                 input,
-                scales_k,
+                scales32_k,
                 zero_points_k,
                 int_out,
                 n_elements,
