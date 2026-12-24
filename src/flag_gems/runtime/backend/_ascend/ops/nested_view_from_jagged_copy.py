@@ -23,12 +23,6 @@ import torch
 import triton
 import triton.language as tl
 
-try:  # ensure the PrivateUse1 (Ascend) backend is registered
-    import torch_npu  # noqa: F401
-except Exception:  # pragma: no cover - only used on non-NPU hosts
-    pass
-
-
 _BLOCK = 4096
 
 

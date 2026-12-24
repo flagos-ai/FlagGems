@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 import weakref
+from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -1877,6 +1878,88 @@ def test_flagtree_policy_is_bypassed_when_cost_model_is_disabled(monkeypatch):
     assert best_config.kwargs["BLOCK"] == 8
     assert list(timings.values()) == [[8]]
     assert called is False
+
+
+class BackendCompilerError(libentry_mod._TritonError):
+    """A backend compiler's own failure type, outside RuntimeError.
+
+    FlagTree ascend raises MLIRCompilationError this way for bishengir's
+    "cc overflow", after auto-multi-buffer and code motion have both been
+    retried off.
+    """
+
+
+requires_triton_error = pytest.mark.skipif(
+    libentry_mod._TritonError is RuntimeError,
+    reason="this Triton layout exposes no triton.errors.TritonError",
+)
+
+
+@requires_triton_error
+def test_bench_treats_backend_compile_error_as_non_candidate(monkeypatch):
+    """A config the backend compiler rejects must not abort tuning.
+
+    Issue #11814: addmm's 256x256x256 candidate overflows the 910C AI-core UB
+    on a column-major weight, and the resulting TritonError escaped `bench()`,
+    killing vLLM's whole engine during warmup.
+    """
+    rejected = triton.Config({"BLOCK": 32})
+    legal = triton.Config({"BLOCK": 16})
+    kernel = _single_run_tuner(monkeypatch, [rejected, legal])
+    launches = []
+
+    def measure(*args, config, **kwargs):
+        if config.kwargs == rejected.kwargs:
+            raise BackendCompilerError("cc overflow, requires 2097152 bits")
+        return [float(config.kwargs["BLOCK"])] * 3
+
+    def launch(*args, **kwargs):
+        launches.append(kwargs["BLOCK"])
+        return kwargs["BLOCK"]
+
+    monkeypatch.setattr(kernel, "_bench", measure)
+    monkeypatch.setattr(kernel.fn, "run", launch)
+
+    assert kernel.run(16) == 16
+    assert launches == [16]
+    assert kernel.nargs is None
+
+
+def test_bench_still_raises_backend_compile_error_when_strict(monkeypatch):
+    """Strict benchmarking reports the compile failure instead of hiding it.
+
+    The cost model turns strictness on while it measures, so a compile error
+    must stay visible there rather than silently collapse to inf.
+    """
+    rejected = triton.Config({"BLOCK": 32})
+    legal = triton.Config({"BLOCK": 16})
+    kernel = _single_run_tuner(monkeypatch, [rejected, legal])
+    kernel._flagtune_strict_benchmark = True
+
+    def measure(*args, config, **kwargs):
+        raise BackendCompilerError("cc overflow, requires 2097152 bits")
+
+    monkeypatch.setattr(kernel, "_bench", measure)
+
+    with pytest.raises(BackendCompilerError, match="cc overflow"):
+        kernel.run(16)
+
+
+def _single_run_tuner(monkeypatch, configs):
+    """A libtuner whose caches are in-memory so one run exercises bench()."""
+
+    # The tuner binds its ConfigCache at construction time, so swap the module
+    # cache first: a kernel defined earlier in the session with the same source
+    # and configs would otherwise hand this tuner a warm best-config entry and
+    # skip bench() altogether.
+    monkeypatch.setattr(libentry_mod, "libcache", defaultdict(dict))
+
+    @libtuner(configs, key=["M"])
+    @triton.jit
+    def kernel(M, BLOCK: tl.constexpr):
+        pass
+
+    return kernel
 
 
 def test_benchmark_success_count_tracks_finite_uncached_benchmarks(monkeypatch):
