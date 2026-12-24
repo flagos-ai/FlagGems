@@ -40,6 +40,18 @@ _COALESCE_BACKWARD_DTYPES = [
     torch.bool,
 ]
 
+# The fixture's reference side calls the native aten.coalesce to build the
+# coalesced upstream gradient. aclnnCoalesceSparse only accepts values of
+# FLOAT / FLOAT16 / INT32 (SupportInfo list in the 161002 trace, backend-tests
+# job 159491828426): other payload dtypes raise
+# "The dtype or format of the actual input or output parameter of the
+# operator is inconsistent with that defined in the operator prototype
+# OpDef". Gate those cases to the CPU reference, like the sibling
+# test_searchsorted.py vendor gate.
+_NATIVE_REF_COALESCE_UNUSUPPORTED = (
+    flag_gems.vendor_name == "ascend" and not utils.TO_CPU
+)
+
 # (shape, nnz, seed) descriptors with duplicate coordinates: coalescing merges
 # the duplicates, so the backward exercises the key-match restore path.
 # Small coordinate spaces keep the duplicate ratio high.
@@ -201,6 +213,16 @@ def test_coalesce_backward_duplicate_input(case, dtype):
     # reference to CPU and the device-only restore is skipped there.
     if utils.TO_CPU:
         pytest.skip("reference-device suite; skipped under --ref=cpu")
+    # The reference builds the coalesced gradient with the native
+    # aten.coalesce, whose Ascend kernel rejects int8 values (161002).
+    if _NATIVE_REF_COALESCE_UNUSUPPORTED and dtype not in (
+        torch.float16,
+        torch.float32,
+        torch.int32,
+    ):
+        pytest.skip(
+            "Ascend native aten.coalesce rejects this values dtype (161002); run with --ref cpu."
+        )
     shape, nnz, seed = case
     inp = _make_sparse_input(shape, nnz, dtype, seed)
     assert not inp.is_coalesced()
@@ -223,6 +245,14 @@ def test_coalesce_backward_identity_input(case, dtype):
     # reference to CPU and the device-only restore is skipped there.
     if utils.TO_CPU:
         pytest.skip("reference-device suite; skipped under --ref=cpu")
+    if _NATIVE_REF_COALESCE_UNUSUPPORTED and dtype not in (
+        torch.float16,
+        torch.float32,
+        torch.int32,
+    ):
+        pytest.skip(
+            "Ascend native aten.coalesce rejects this values dtype (161002); run with --ref cpu."
+        )
     shape, nnz, seed = case
     inp = _make_unique_sparse_input(shape, nnz, dtype, seed)
     ref_inp = utils.to_reference(inp)
@@ -249,6 +279,14 @@ def test_coalesce_backward_coalesced_input(case, dtype):
     # reference to CPU and the device-only restore is skipped there.
     if utils.TO_CPU:
         pytest.skip("reference-device suite; skipped under --ref=cpu")
+    if _NATIVE_REF_COALESCE_UNUSUPPORTED and dtype not in (
+        torch.float16,
+        torch.float32,
+        torch.int32,
+    ):
+        pytest.skip(
+            "Ascend native aten.coalesce rejects this values dtype (161002); run with --ref cpu."
+        )
     shape, nnz, seed = case
     inp = _make_sparse_input(shape, nnz, dtype, seed).coalesce()
     assert inp.is_coalesced()
