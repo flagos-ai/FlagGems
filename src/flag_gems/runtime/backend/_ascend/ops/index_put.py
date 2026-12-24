@@ -28,6 +28,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.index_put import _index_put_needs_autograd
 from flag_gems.ops.index_put import index_put as _index_put_generic
 from flag_gems.ops.index_put import index_put_ as _index_put__generic
 from flag_gems.runtime import torch_device_fn
@@ -263,7 +264,11 @@ if HAS_TENSORVIEW:
         return True
 
     def index_put(inp, indices, values, accumulate=False):
-        if not _tv_eligible(inp, indices, values, accumulate):
+        # TensorView writes directly to the clone; they do not register the
+        # values operand with autograd. Use the common autograd bridge.
+        if _index_put_needs_autograd(inp, values) or not _tv_eligible(
+            inp, indices, values, accumulate
+        ):
             return _index_put_generic(inp, indices, values, accumulate)
         return tensorview_call(
             "INDEX_PUT",

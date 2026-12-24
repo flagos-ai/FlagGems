@@ -665,13 +665,24 @@ def test_index_put_backward(shape, dim, accumulate, dtype):
     )
 
     res_out = flag_gems.index_put(inp, (index,), values, accumulate=accumulate)
-    ref_index = utils.to_reference(index, False)
-    ref_inp = utils.to_reference(inp, True)
-    ref_values = utils.to_reference(values, True)
+    # Use an independent CPU reference for Ascend's backward comparison;
+    # avoid relying on NPU-native autograd/repr during numerical validation.
+    if flag_gems.vendor_name == "ascend":
+        ref_index = index.cpu()
+        ref_inp = inp.detach().cpu().double().requires_grad_()
+        ref_values = values.detach().cpu().double().requires_grad_()
+    else:
+        ref_index = utils.to_reference(index, False)
+        ref_inp = utils.to_reference(inp, True)
+        ref_values = utils.to_reference(values, True)
     ref_out = torch.index_put(ref_inp, (ref_index,), ref_values, accumulate=accumulate)
 
     out_grad = torch.randn_like(res_out)
-    ref_out_grad = utils.to_reference(out_grad, True)
+    ref_out_grad = (
+        out_grad.cpu().double()
+        if flag_gems.vendor_name == "ascend"
+        else utils.to_reference(out_grad, True)
+    )
 
     res_dinp, res_dval = torch.autograd.grad(res_out, (inp, values), out_grad)
     ref_dinp, ref_dval = torch.autograd.grad(
@@ -685,6 +696,30 @@ def test_index_put_backward(shape, dim, accumulate, dtype):
     )
     utils.gems_assert_close(res_dinp_direct, ref_dinp, dtype)
     utils.gems_assert_close(res_dval_direct, ref_dval, dtype)
+
+
+@pytest.mark.index_put_backward
+@pytest.mark.parametrize("accumulate", [False, True])
+@pytest.mark.parametrize("requires_grad", [(True, False), (False, True)])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_index_put_backward_single_grad_operand(accumulate, requires_grad, dtype):
+    inp = torch.randn((16, 32), device=flag_gems.device, dtype=dtype).requires_grad_(
+        requires_grad[0]
+    )
+    values = torch.randn((4, 32), device=flag_gems.device, dtype=dtype).requires_grad_(
+        requires_grad[1]
+    )
+    index = torch.tensor([1, 3, 6, 9], device=flag_gems.device)
+    out = flag_gems.index_put(inp, (index,), values, accumulate=accumulate)
+    grad = torch.randn_like(out)
+    ref_inp = inp.detach().cpu().double().requires_grad_(requires_grad[0])
+    ref_val = values.detach().cpu().double().requires_grad_(requires_grad[1])
+    ref = torch.index_put(ref_inp, (index.cpu(),), ref_val, accumulate=accumulate)
+    operand = inp if requires_grad[0] else values
+    ref_operand = ref_inp if requires_grad[0] else ref_val
+    (actual,) = torch.autograd.grad(out, operand, grad)
+    (expected,) = torch.autograd.grad(ref, ref_operand, grad.cpu().double())
+    utils.gems_assert_close(actual, expected, dtype)
 
 
 @pytest.mark.index_put

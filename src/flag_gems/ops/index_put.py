@@ -58,16 +58,20 @@ def _prepare(inp, indices, values):
     return view, axes, tensors, values
 
 
-def index_put(inp, indices, values, accumulate=False):
-    logger.debug("GEMS INDEX_PUT")
-    if (
+def _index_put_needs_autograd(inp, values):
+    return (
         torch.is_grad_enabled()
         and isinstance(inp, torch.Tensor)
         and (
             inp.requires_grad
             or (isinstance(values, torch.Tensor) and values.requires_grad)
         )
-    ):
+    )
+
+
+def index_put(inp, indices, values, accumulate=False):
+    logger.debug("GEMS INDEX_PUT")
+    if _index_put_needs_autograd(inp, values):
         # This Torch build has no standalone ``aten::_index_put_impl_backward_``
         # schema, so a differentiable forward is routed through the FlagGems
         # autograd bridge to reach the Triton backward kernel.

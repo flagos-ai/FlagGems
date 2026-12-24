@@ -14,6 +14,7 @@
 
 import logging
 
+from flag_gems.ops.index_put import _index_put_needs_autograd
 from flag_gems.ops.index_put import index_put as _common_index_put
 from flag_gems.ops.index_put import index_put_ as _common_index_put_
 
@@ -27,7 +28,13 @@ def index_put(inp, indices, values, accumulate=False):
     indices = list(indices)
     # `_index_put_impl_` fast paths assume all-tensor indices (no None markers);
     # route the general cases (empty / None markers) to the common implementation.
-    if not indices or any(index is None for index in indices):
+    # Raw vendor writes into a clone do not create a dependency on values.
+    # Reuse the common differentiable forward and backward registration.
+    if (
+        _index_put_needs_autograd(inp, values)
+        or not indices
+        or any(index is None for index in indices)
+    ):
         return _common_index_put(inp, indices, values, accumulate)
     out = inp.clone()
     return _index_put_impl_(out, indices, values, accumulate)
