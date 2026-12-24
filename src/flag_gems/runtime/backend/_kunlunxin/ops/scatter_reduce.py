@@ -1057,6 +1057,11 @@ def _tle_scatter_reduce_fast(inp, dim, index, src, out, reduce, include_self):
         _scatter_reduce_validate_kernel[(vgrid,)](
             index, bad_flags, K, n_index, BLOCK=vblock
         )
+        if any(bad_flags.tolist()):
+            raise RuntimeError(
+                f"index is out of bounds for dimension 1 with size {K} "
+                f"in scatter_reduce (reduce={reduce})"
+            )
         _tle_scatter_reduce_kernel[(R // XR,)](
             inp_desc,
             idx_desc,
@@ -1069,11 +1074,6 @@ def _tle_scatter_reduce_fast(inp, dim, index, src, out, reduce, include_self):
             INCLUDE_SELF=include_self,
             NEED_COUNT=need_count,
             IN_DT=_TLE_FAST_DTYPES[inp.dtype],
-        )
-    if any(bad_flags.tolist()):
-        raise RuntimeError(
-            f"index is out of bounds for dimension 1 with size {K} "
-            f"in scatter_reduce (reduce={reduce})"
         )
     return True
 

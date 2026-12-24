@@ -17,6 +17,8 @@ import torch
 
 import flag_gems
 
+from . import accuracy_utils as utils
+
 
 @pytest.mark.skipif(
     flag_gems.vendor_name != "kunlunxin",
@@ -47,5 +49,4 @@ def test_scatter_reduce_tle_fast_path_invalid_index(variant, bad_index):
         else:
             out = torch.empty_like(inp)
             flag_gems.scatter_reduce_out(inp, 1, index, src, "sum", out=out)
-    if variant != "inplace":
-        torch.testing.assert_close(inp, original_inp, rtol=0, atol=0)
+    utils.gems_assert_equal(inp, utils.to_reference(original_inp))
