@@ -333,14 +333,10 @@ body:
 
 
       def _report_kunlunxin():
-          if torch is None:
-              return
-          _smi_out = _sh(['xpu-smi', 'show', '-d']) or _sh(['xpu-smi'])
-          if _smi_out is None:
-              return
           torch_xmlir = _import_opt('torch_xmlir')
-          if torch_xmlir is not None:
-              print('torch_xmlir:', torch_xmlir.__version__)
+          if torch_xmlir is None:
+              return
+          print('torch_xmlir:', torch_xmlir.__version__)
 
           _xre = os.environ.get('XRE_VERSION')
           if not _xre:
@@ -357,22 +353,34 @@ body:
                       pass
           print('XRE:', _xre or 'unknown')
 
+          _smi_out = _sh(['xpu-smi', 'show', '-d'])
           _drv = None
-          _m = re.search(r'[Dd]river\s+[Vv]ersion\s*[:\|]?\s*(\S+)', _smi_out)
-          if _m:
-              _drv = _m.group(1)
+          if _smi_out:
+              _m = re.search(r'[Dd]river\s+[Vv]ersion\s*[:\|]?\s*(\S+)', _smi_out)
+              if _m:
+                  _drv = _m.group(1)
+          if _drv is None:
+              _smi_out2 = _sh(['xpu-smi'])
+              if _smi_out2:
+                  _m = re.search(r'[Dd]river\s+[Vv]ersion\s*[:\|]?\s*(\S+)', _smi_out2)
+                  if _m:
+                      _drv = _m.group(1)
+                  if _smi_out is None:
+                      _smi_out = _smi_out2
           print('XPU driver:', _drv or 'unknown')
 
           try:
-              _count = torch.cuda.device_count()
+              _count = torch_xmlir.xpu.device_count()
               print('XPU count:', _count)
               for i in range(_count):
-                  _p = torch.cuda.get_device_properties(i)
-                  _mem = _p.total_memory // 1024**3
-                  print(f'XPU {i}: {_p.name}, {_mem} GiB')
+                  _p = torch_xmlir.xpu.get_device_properties(i)
+                  _mem = getattr(_p, 'total_memory', 0) // 1024**3
+                  _name = getattr(_p, 'name', 'unknown')
+                  print(f'XPU {i}: {_name}, {_mem} GiB')
           except Exception as _exc:
               print('XPU device query failed:', _exc)
-              print('xpu-smi:\n' + _smi_out.strip())
+              if _smi_out:
+                  print('xpu-smi:\n' + _smi_out.strip())
 
 
       def _report_iluvatar():
@@ -428,34 +436,6 @@ body:
               print('ixsmi:\n' + _smi_out.strip())
 
 
-      def _report_cambricon():
-          torch_mlu = _import_opt('torch_mlu')
-          if torch_mlu is None:
-              return
-          print('torch_mlu:', torch_mlu.__version__)
-
-          _smi_out = _sh(['cnmon'])
-          _drv = None
-          if _smi_out:
-              _m = re.search(r'[Dd]river\s+[Vv]ersion\s*[:\|]?\s*(\S+)', _smi_out)
-              if _m:
-                  _drv = _m.group(1)
-          print('MLU driver:', _drv or 'unknown')
-
-          try:
-              _count = torch_mlu.mlu.device_count()
-              print('MLU count:', _count)
-              for i in range(_count):
-                  _p = torch_mlu.mlu.get_device_properties(i)
-                  _name = getattr(_p, 'name', 'unknown')
-                  _mem = getattr(_p, 'total_memory', 0) // 1024**3
-                  print(f'MLU {i}: {_name}, {_mem} GiB')
-          except Exception as _exc:
-              print('MLU device query failed:', _exc)
-              if _smi_out:
-                  print('cnmon:\n' + _smi_out.strip())
-
-
       for _report in (
           _report_host,
           _report_cuda_like,
@@ -465,7 +445,6 @@ body:
           _report_hygon,
           _report_kunlunxin,
           _report_iluvatar,
-          _report_cambricon,
       ):
           try:
               _report()
