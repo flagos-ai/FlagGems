@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.clamp_max import _convert_scalar
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +31,9 @@ def _num_vectorcore():
     try:
         from triton.runtime import driver
 
-        props = driver.active.utils.get_device_properties(torch.npu.current_device())
+        props = driver.active.utils.get_device_properties(
+            torch_device_fn.current_device()
+        )
         return int(props["num_vectorcore"])
     except Exception:
         return 40
