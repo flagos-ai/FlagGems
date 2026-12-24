@@ -217,19 +217,71 @@ def test_repeat_backward_single_kernel():
     if flag_gems.vendor_name == "kunlunxin" and ProfilerActivity.CPU in activities:
         trace.append(ProfilerActivity.CPU)
     with profile(activities=trace) as prof:
-        torch.autograd.grad(out, inp, grad)
+        (actual,) = torch.autograd.grad(out, inp, grad)
         flag_gems.runtime.torch_device_fn.synchronize()
 
+    ref_inp = inp.detach().cpu().requires_grad_()
+    (expected,) = torch.autograd.grad(ref_inp.repeat(*repeats), ref_inp, grad.cpu())
+    utils.gems_assert_close(
+        actual, expected, inp.dtype, reduce_dim=math.prod(repeats), atol=1e-3
+    )
     launches = kernel_launches(prof)
     if not launches and flag_gems.vendor_name == "kunlunxin":
         # Distinguish a missing trace from a missing backward kernel.
         with profile(activities=trace) as control:
             torch.add(inp.detach(), 1)
             flag_gems.runtime.torch_device_fn.synchronize()
-        pytest.fail(f"No device launches; native add: {kernel_launches(control)}")
+        control_launches = kernel_launches(control)
+        if not control_launches:
+            pytest.skip(
+                "XPU profiler reports no device records even for native add; "
+                "numeric backward passed, hardware launch count unavailable"
+            )
+        pytest.fail(
+            f"No repeat backward device launches; native add: {control_launches}"
+        )
     backward = [item for item in launches if "repeat_backward" in item[0].lower()]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.repeat_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlun shared backward entry contract"
+)
+def test_kunlun_repeat_backward_launch_entry(monkeypatch):
+    # The vendor's repeat autograd bridge calls the common backward module.
+    # Observe the actual launch entry and delegate to the original kernel;
+    # this is separate from hardware profiler event counting.
+    import importlib
+
+    common = importlib.import_module("flag_gems.ops.repeat")
+    kernel = common.repeat_backward_kernel
+    launches = []
+
+    class LaunchProbe:
+        def __getitem__(self, grid):
+            run = kernel[grid]
+
+            def counted(*args, **kwargs):
+                launches.append(grid)
+                return run(*args, **kwargs)
+
+            return counted
+
+    monkeypatch.setattr(common, "repeat_backward_kernel", LaunchProbe())
+    inp = torch.randn(
+        (32, 64), dtype=torch.float32, device=flag_gems.device, requires_grad=True
+    )
+    repeats = (2, 3)
+    # Bounded binary fractions ensure all six replica sums are exact.
+    grad_cpu = ((torch.arange(64 * 192) % 13 - 6) / 16).reshape(64, 192)
+    out = flag_gems.repeat(inp, repeats)
+    (actual,) = torch.autograd.grad(out, inp, grad_cpu.to(inp.device))
+    ref = inp.detach().cpu().requires_grad_()
+    (expected,) = torch.autograd.grad(ref.repeat(*repeats), ref, grad_cpu)
+    assert len(launches) == 1, launches
+    utils.gems_assert_equal(actual, expected)
 
 
 @pytest.mark.repeat_backward
