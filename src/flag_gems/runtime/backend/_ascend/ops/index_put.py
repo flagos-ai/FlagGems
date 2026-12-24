@@ -357,8 +357,37 @@ def _single_nonleading_axis(inp, indices, values, accumulate):
     return axis if tuple(values.shape) == shape else None
 
 
-def _axis_index_copy(inp, indices, values, axis, *, inplace=False):
-    from .index_add import _assert_index_in_bounds
+def _short_scalar_add_axis(inp, indices, values, accumulate):
+    # Reuse the non-atomic index_add short-index writer for a scalar applied
+    # to one or two whole slices. Its duplicate-index order is explicit.
+    if (
+        not accumulate
+        or inp.dtype != torch.float32
+        or not inp.is_contiguous()
+        or inp.numel() == 0
+        or not isinstance(values, torch.Tensor)
+        or values.dtype != inp.dtype
+        or values.ndim != 0
+    ):
+        return None
+    indexed = [(axis, index) for axis, index in enumerate(indices) if index is not None]
+    if len(indexed) != 1:
+        return None
+    axis, index = indexed[0]
+    if (
+        not 0 < axis < inp.ndim
+        or len(indices) > inp.ndim
+        or not isinstance(index, torch.Tensor)
+        or index.dtype not in (torch.int32, torch.int64)
+        or index.ndim != 1
+        or not 1 <= index.numel() <= 2
+    ):
+        return None
+    return axis
+
+
+def _axis_index_put(inp, indices, values, axis, *, accumulate=False, inplace=False):
+    from .index_add import _assert_index_in_bounds, index_add, index_add_
     from .index_copy_ import index_copy, index_copy_
 
     if inplace:
@@ -369,9 +398,10 @@ def _axis_index_copy(inp, indices, values, axis, *, inplace=False):
         return inp if inplace else inp.clone()
     rows = _normalized_rows(inp, tensors[0], axis=axis)
     _assert_index_in_bounds(rows, inp.size(axis))
-    return (index_copy_ if inplace else index_copy)(
-        inp, axis, rows, prepared.contiguous()
-    )
+    prepared = prepared.contiguous()
+    if accumulate:
+        return (index_add_ if inplace else index_add)(inp, axis, rows, prepared)
+    return (index_copy_ if inplace else index_copy)(inp, axis, rows, prepared)
 
 
 def _row_index_put_forward(inp, indices, values, accumulate, *, inplace=False):
@@ -416,8 +446,10 @@ def index_put(inp, indices, values, accumulate=False):
     if _narrow_row_overwrite(inp, indices, accumulate):
         return _row_index_put_forward(inp, indices, values, accumulate)
     axis = _single_nonleading_axis(inp, indices, values, accumulate)
+    if axis is None:
+        axis = _short_scalar_add_axis(inp, indices, values, accumulate)
     if axis is not None:
-        return _axis_index_copy(inp, indices, values, axis)
+        return _axis_index_put(inp, indices, values, axis, accumulate=accumulate)
     return _index_put_vendor_forward(inp, indices, values, accumulate)
 
 
@@ -427,6 +459,10 @@ def index_put_(inp, indices, values, accumulate=False):
     if _narrow_row_overwrite(inp, indices, accumulate):
         return _row_index_put_forward(inp, indices, values, accumulate, inplace=True)
     axis = _single_nonleading_axis(inp, indices, values, accumulate)
+    if axis is None:
+        axis = _short_scalar_add_axis(inp, indices, values, accumulate)
     if axis is not None:
-        return _axis_index_copy(inp, indices, values, axis, inplace=True)
+        return _axis_index_put(
+            inp, indices, values, axis, accumulate=accumulate, inplace=True
+        )
     return _index_put_vendor_inplace(inp, indices, values, accumulate)
