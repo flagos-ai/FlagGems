@@ -763,7 +763,7 @@ def test_upsample_nearest2d_backward_klx_wide_axis_boundary():
         grad_output, output_size, input_size
     )
     assert actual.device == grad_output.device
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    utils.gems_assert_equal(actual.cpu(), expected)
     expected_column9 = torch.zeros_like(expected)
     expected_column9[0, 0, 0, 9] = 1.0
-    torch.testing.assert_close(expected, expected_column9, rtol=0, atol=0)
+    utils.gems_assert_equal(expected, expected_column9)
