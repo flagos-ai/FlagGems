@@ -458,19 +458,10 @@ def to_cpu(res, ref):
     return res
 
 
-def gems_assert_close(
-    res, ref, dtype, equal_nan=False, reduce_dim=1, atol=1e-4, *, torch_tolerances=None
-):
-    if torch_tolerances is None:
-        res = to_cpu(res, ref)
+def gems_assert_close(res, ref, dtype, equal_nan=False, reduce_dim=1, atol=1e-4):
+    res = to_cpu(res, ref)
     flag_gems.testing.assert_close(
-        res,
-        ref,
-        dtype,
-        equal_nan=equal_nan,
-        reduce_dim=reduce_dim,
-        atol=atol,
-        torch_tolerances=torch_tolerances,
+        res, ref, dtype, equal_nan=equal_nan, reduce_dim=reduce_dim, atol=atol
     )
 
 

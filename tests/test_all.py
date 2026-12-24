@@ -516,7 +516,7 @@ def test_operator_contract_all_transposed(dtype, dim):
     expected = torch.all(x.cpu(), dim=dim)
     actual = flag_gems.all_dim(x, dim=dim)
     assert actual.dtype == expected.dtype
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_equal(actual.cpu(), expected)
 
 
 @pytest.mark.all_dims
@@ -527,7 +527,7 @@ def test_operator_contract_all_empty_axes(shape, dim):
     x = torch.ones(shape, dtype=torch.uint8, device=flag_gems.device)
     expected = torch.all(x.cpu(), dim=dim)
     actual = flag_gems.all_dims(x, dim=dim)
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_equal(actual.cpu(), expected)
 
 
 @pytest.mark.all
@@ -537,7 +537,7 @@ def test_operator_contract_all_uint8_global(data):
     actual = flag_gems.all(cpu.to(flag_gems.device))
     expected = torch.all(cpu)
     assert actual.dtype == torch.uint8
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    utils.gems_assert_equal(actual.cpu(), expected)
 
 
 @pytest.mark.all_dims
@@ -548,7 +548,7 @@ def test_operator_contract_all_empty_axes_no_reduce_launch(
 ):
     cpu = torch.empty(shape, dtype=torch.uint8)
     actual = flag_gems.all_dims(cpu.to(flag_gems.device), dim=dim, keepdim=True)
-    torch.testing.assert_close(actual.cpu(), torch.all(cpu, dim=dim, keepdim=True))
+    utils.gems_assert_equal(actual.cpu(), torch.all(cpu, dim=dim, keepdim=True))
     assert not checked_launches
 
 
@@ -578,4 +578,4 @@ def test_all_global_layout_includes_only_logical_values(dtype, layout, has_zero)
         index = (0,) * ref.ndim
         ref[index] = 0
         actual[index] = 0
-    torch.testing.assert_close(flag_gems.all(actual).cpu(), torch.all(ref))
+    utils.gems_assert_equal(flag_gems.all(actual).cpu(), torch.all(ref))

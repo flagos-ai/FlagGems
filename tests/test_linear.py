@@ -319,7 +319,7 @@ def test_operator_contract_linear_bias_stride():
     w = torch.zeros((2, 2), device=flag_gems.device)
     bias = torch.tensor([1.0, 99.0, 2.0, 99.0], device=flag_gems.device)[::2]
     expected = torch.nn.functional.linear(x.cpu(), w.cpu(), bias.cpu())
-    torch.testing.assert_close(flag_gems.linear(x, w, bias).cpu(), expected)
+    utils.gems_assert_equal(flag_gems.linear(x, w, bias).cpu(), expected)
 
 
 @pytest.mark.linear
@@ -332,7 +332,7 @@ def test_operator_contract_linear_empty(shape, has_bias):
     expected = torch.nn.functional.linear(
         x.cpu(), w.cpu(), None if bias is None else bias.cpu()
     )
-    torch.testing.assert_close(flag_gems.linear(x, w, bias).cpu(), expected)
+    utils.gems_assert_equal(flag_gems.linear(x, w, bias).cpu(), expected)
 
 
 @pytest.mark.linear
@@ -382,7 +382,7 @@ def test_review_linear_broadcast_bias(m, k, bias_kind, monkeypatch):
         assert "linear" in flag_gems.all_registered_keys()
         actual = torch.ops.aten.linear.default(x, weight, bias)
     assert calls == [True]
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    utils.gems_assert_equal(actual.cpu(), expected)
 
 
 @pytest.mark.linear
@@ -409,9 +409,7 @@ def test_review_linear_nd_bias_version_contract(bias_shape, contiguous):
         with pytest.raises(RuntimeError):
             flag_gems.linear(x, weight, bias)
     else:
-        torch.testing.assert_close(
-            flag_gems.linear(x, weight, bias).cpu(), expected, rtol=0, atol=0
-        )
+        utils.gems_assert_equal(flag_gems.linear(x, weight, bias).cpu(), expected)
 
 
 @pytest.mark.linear
@@ -489,6 +487,6 @@ def test_review_linear_ascend_legal_bias_dispatch(shape, n, bias_shape, transpos
         assert "linear" in flag_gems.all_registered_keys()
         actual = torch.ops.aten.linear.default(x, weight, bias)
 
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
-    torch.testing.assert_close(bias.cpu(), cpu_bias, rtol=0, atol=0)
+    utils.gems_assert_equal(actual.cpu(), expected)
+    utils.gems_assert_equal(bias.cpu(), cpu_bias)
     assert torch.all(backing[..., 0].cpu() == -17)
