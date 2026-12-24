@@ -3251,9 +3251,10 @@ _FULL_CONFIG = (
     ("special_i1", special_i1),
     ("special_i1.out", special_i1_out),
     (
-        ("special_i1e", special_i1e, None, (f"Autograd{backend_info.dispatch_key}",))
-        if vendor_name == "nvidia" and getattr(special_i1e, "attaches_autograd", False)
-        else ("special_i1e", special_i1e)
+        "special_i1e",
+        _ops.special_i1e,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("special_i1e.out", special_i1e_out),
     ("special_laguerre_polynomial_l", special_laguerre_polynomial_l),
