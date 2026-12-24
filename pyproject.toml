@@ -172,6 +172,18 @@ hygon-dtk2604 = [
     "flagtree==0.7.0+hcu3.6",
 ]
 
+hygon-dtk2610 = [
+    "amdsmi==7.0.2",
+    "apex==1.7.0+dtk2610.torch2130.2610221147.gfa848d",
+    "flagcx==0.14.1+dtk2610",
+    "flash_attn==2.8.4+dtk2610.torch2130.2612011409.g42325a",
+    "numpy==1.26.4",
+    "torch==2.13.0+dtk2610.2610261432.gefb4e1",
+    "torchaudio==2.11.0+dtk2610.torch2130.2610221109.g1da530",
+    "torchvision==0.28.0+dtk2610.torch2130.2610212003.gac691b",
+    "flagtree==0.7.1a1+hcu3.6",
+]
+
 iluvatar-corex450 = [
     "torch==2.10.0+corex.4.5.0.20260804",
     "torchaudio==2.10.0+corex.4.5.0.20260804",
@@ -275,18 +287,17 @@ thead-ppu210 = [
     "torch==2.10.0+v0.1.0.ppu2.1.1",
     "torchaudio==2.10.0+v0.1.0.ppu2.1.1",
     "torchvision==0.25.0+v0.1.0.ppu2.1.1",
-    "triton==3.5.0+v0.2.0.ppu2.1.1",
     "flagtree==0.7.1+ppu3.6",
 ]
 
 tsingmicro-tsm563 = [
-    "flagcx==0.14.1+tsm5.6.3",
     "numpy==1.26.4",
     "torch==2.13.0+cpu",
     "torchvision==0.28.0+cpu",
     "torchaudio==2.11.0+cpu",
     "torch_txda==0.1.0+20261109.4367a021",
     "txops==0.1.0+20261109.e94d9509",
+    "flagcx==0.14.1+tsm5.6.3",
     "flagtree==0.7.0+tsingmicro3.6",
 ]
 # --- END auto-generated from backends.yaml ---

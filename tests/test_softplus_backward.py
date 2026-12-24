@@ -104,11 +104,6 @@ def check(op, x, g, **kw):
 @pytest.mark.parametrize("shape", [(), (0,), (257,), (3, 7), (2, 17, 31)])
 @pytest.mark.parametrize("strided", [False, True])
 def test_vjp(op, dtype, shape, strided):
-    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
-        pytest.skip(
-            "enflame GCU aten reference softplus_backward rejects float64 "
-            "(no native FP64 arithmetic)"
-        )
     torch.manual_seed(20261123)
     x, g = (value(shape, dtype, strided), value(shape, dtype, strided))
     before = (x.clone(), g.clone())
@@ -133,11 +128,6 @@ def test_vjp(op, dtype, shape, strided):
     "beta,threshold", [(0.5, 5.0), (2.0, 10.0), (-1.0, 2.0), (0.0, 0.0)]
 )
 def test_softplus_parameters(dtype, beta, threshold):
-    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
-        pytest.skip(
-            "enflame GCU aten reference softplus_backward rejects float64 "
-            "(no native FP64 arithmetic)"
-        )
     x = torch.tensor(
         [-30.0, -1.0, 0.0, 1.0, 2.0, 10.0, 30.0], device=flag_gems.device, dtype=dtype
     )
@@ -290,13 +280,6 @@ def test_backward_integral_promotion(pair, destination, layout):
     + [("strided_out", target) for target in DTYPES],
 )
 def test_backward_scalar_precision(dtype, parameter, layout, target_dtype):
-    if flag_gems.vendor_name == "enflame" and (
-        dtype == torch.float64 or target_dtype == torch.float64
-    ):
-        pytest.skip(
-            "enflame GCU aten reference softplus_backward rejects float64 "
-            "inputs and float64 destinations (no native FP64 arithmetic)"
-        )
     threshold = 1.23456789012345
     boundary = threshold / parameter
     values = [boundary - 1e-12, boundary, boundary + 1e-12, -5.0, 0.0, 7.0]

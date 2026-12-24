@@ -64,6 +64,10 @@ def test_fft_rfft():
     bench.run()
 
 
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason="aten and cpu dosenot support",
+)
 @pytest.mark.fft_r2c
 def test__fft_r2c():
     bench = FftRfftBenchmark(
