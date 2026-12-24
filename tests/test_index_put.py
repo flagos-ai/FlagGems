@@ -18,8 +18,9 @@ import inspect
 import math
 import random
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -405,7 +406,7 @@ def test_index_put__large_n_grid(op_name, accumulate):
     assert torch.all(inp == expected).item()
 
 
-def _assert_index_put_grid(kernel):
+def _assert_index_put_grid(kernel, monkeypatch):
     step = next(
         node.value
         for node in kernel.body
@@ -416,22 +417,36 @@ def _assert_index_put_grid(kernel):
     assert "tl.num_programs(0)" in ast.unparse(step)
     assert ast.unparse(loop.iter) == "range(start, n, step)"
 
-    launch = ast.parse(inspect.getsource(launch_index))
-    grid = next(
-        node.slice
-        for node in ast.walk(launch)
-        if isinstance(node, ast.Subscript)
-        and isinstance(node.value, ast.Name)
-        and node.value.id == "kernel"
+    # Call the real host planner using metadata-only tensors. Capture grid
+    # and block at the kernel ABI instead of matching an inlined expression.
+    module = importlib.import_module("flag_gems.utils.indexing_kernels")
+    calls = []
+
+    class CaptureKernel:
+        def __getitem__(self, grid):
+            def capture(*args, BLOCK):
+                calls.append((grid, args[-1], BLOCK))
+
+            return capture
+
+    monkeypatch.setattr(module, "_index_kernel", lambda *args, **kw: CaptureKernel())
+    monkeypatch.setattr(
+        module, "torch_device_fn", SimpleNamespace(device=lambda _: nullcontext())
     )
-    assert "65535" in ast.unparse(grid)
+    monkeypatch.setattr(module, "device", SimpleNamespace(vendor_name="nvidia"))
+    base = torch.empty(1, device="meta")
+    for n in (1, 256, 257, 65535 * 256, 65535 * 256 + 1):
+        other = torch.empty(n, device="meta")
+        index = torch.empty(n, dtype=torch.int64, device="meta")
+        assert launch_index(base, (0,), [index], other, mode="put") is other
+        assert calls[-1] == ((min((n + 255) // 256, 65535),), n, 256)
 
 
-def test_index_put__logical_grid_is_capped_and_stride_covers_all_tiles():
+def test_index_put__logical_grid_is_capped_and_stride_covers_all_tiles(monkeypatch):
     """The logical-index kernel walks further tiles when its grid is capped."""
     module = ast.parse(_kernel_source(1, (0,), 1, "put", True))
     kernel = next(node for node in module.body if isinstance(node, ast.FunctionDef))
-    _assert_index_put_grid(kernel)
+    _assert_index_put_grid(kernel, monkeypatch)
 
 
 @pytest.mark.index_put_
@@ -471,7 +486,7 @@ def test_mthreads_index_put__generated_kernel_widens_offsets_and_caps_grid(monke
     wrap = kernel_src.index("idx0 = tl.where(idx0 < 0, idx0 + size0, idx0)")
     offset = kernel_src.index("base_offset += idx0 * stride0")
     assert load < widen < wrap < offset
-    _assert_index_put_grid(kernel)
+    _assert_index_put_grid(kernel, monkeypatch)
 
 
 def _read_physical_rows_cpu(storage, guard, rows, stride, width):
