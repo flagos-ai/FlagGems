@@ -904,6 +904,58 @@ def test_accuracy_foreach_pow_bool_base(exponent):
         utils.gems_assert_equal(res[0].view(torch.uint8), ref[0].view(torch.uint8))
 
 
+_POW_SPECIAL_DTYPES = tuple(
+    dict.fromkeys(
+        [*utils.PRIMARY_FLOAT_DTYPES, *utils.FLOAT_DTYPES]
+        + ([torch.float64] if fp64_is_supported else [])
+    )
+)
+
+
+def _assert_pow_special_values(actual, expected):
+    assert actual.dtype == expected.dtype
+    utils.gems_assert_equal(actual, expected, equal_nan=True)
+    # Numerical equality does not distinguish +0 from -0.
+    zeros = expected == 0
+    utils.gems_assert_equal(
+        torch.signbit(actual.cpu()[zeros]), torch.signbit(expected[zeros])
+    )
+
+
+@pytest.mark.foreach_pow
+@pytest.mark.foreach_pow_scalar
+@pytest.mark.parametrize("dtype", _POW_SPECIAL_DTYPES)
+@pytest.mark.parametrize(
+    "exponent", [0.0, float("inf"), -float("inf"), float("nan"), 3.0, -3.0]
+)
+def test_foreach_pow_slow_special_values(dtype, exponent):
+    bases = torch.tensor(
+        [-float("inf"), -1.0, -0.0, 0.0, 1.0, float("inf"), float("nan")],
+        dtype=dtype,
+        device="cpu",
+    )
+    expected = torch._foreach_pow([bases], exponent)[0]
+    actual = _gems("_foreach_pow.Scalar")([bases.to(flag_gems.device)], exponent)[0]
+    _assert_pow_special_values(actual, expected)
+
+
+@pytest.mark.foreach_pow
+@pytest.mark.foreach_pow_scalar_and_tensor
+@pytest.mark.parametrize("dtype", _POW_SPECIAL_DTYPES)
+@pytest.mark.parametrize("base", [-1.0, -0.0, 1.0, float("nan")])
+def test_foreach_reverse_pow_slow_special_values(dtype, base):
+    exponents = torch.tensor(
+        [0.0, float("inf"), -float("inf"), float("nan"), 3.0, -3.0],
+        dtype=dtype,
+        device="cpu",
+    )
+    expected = torch._foreach_pow(base, [exponents])[0]
+    actual = _gems("_foreach_pow.ScalarAndTensor")(
+        base, [exponents.to(flag_gems.device)]
+    )[0]
+    _assert_pow_special_values(actual, expected)
+
+
 @pytest.mark.foreach_pow
 @pytest.mark.foreach_pow_list
 def test_foreach_pow_list_rejects_bool():
