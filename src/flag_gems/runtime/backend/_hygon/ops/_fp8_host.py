@@ -15,32 +15,19 @@
 """gfx938 host adapter for single-launch FP8 GEMM plans."""
 
 import logging
-from functools import lru_cache
-from pathlib import Path
 
 import triton
 
 logger = logging.getLogger(__name__)
 
 
-@lru_cache(maxsize=1)
 def _extension():
-    try:
-        from torch.utils.cpp_extension import ROCM_HOME, load_inline
+    # Older and non-HCU builds may provide c_operators without this adapter.
+    from flag_gems import config
 
-        sdk = Path(ROCM_HOME or "/opt/dtk")
-        return load_inline(
-            name="_flaggems_gfx938_fp8_host",
-            cpp_sources=_SOURCE,
-            with_cuda=False,
-            no_implicit_headers=True,
-            extra_include_paths=[str(sdk / "include")],
-            extra_cflags=["-O2", "-D__HIP_PLATFORM_AMD__", "-DUSE_ROCM=1"],
-            extra_ldflags=["-ltorch_hip", f"-L{sdk / 'lib'}", "-lamdhip64"],
-        )
-    except Exception as exc:
-        logger.warning("FP8 host adapter unavailable, using Triton: %s", exc)
+    if not config.use_c_extension:
         return None
+    return getattr(config.c_operators, "_hygon_fp8_host", None)
 
 
 def hooks_active():
@@ -110,6 +97,9 @@ def _scalar_args(src, scalars):
 def bind(kernel, grid, device, scalars=None):
     """Called after LibEntry has already launched. Never retry that launch."""
     try:
+        ext = _extension()
+        if ext is None:
+            return None
         launcher = kernel.run
         meta = kernel.metadata
         target = meta.target
@@ -146,10 +136,7 @@ def bind(kernel, grid, device, scalars=None):
                 if attrs["tt.pointer_range"] != 32:
                     return None
                 ranges |= 1 << i
-        ext = _extension()
-        if ext is None:
-            return None
-        submit = ext.bind(
+        submit = ext.Launch(
             kernel.function,
             *grid,
             meta.num_warps * 64,
@@ -163,86 +150,3 @@ def bind(kernel, grid, device, scalars=None):
     except Exception as exc:
         logger.debug("Unsupported FP8 host ABI, using Triton: %s", exc)
         return None
-
-
-_SOURCE = r"""
-#include <array>
-#include <cstdint>
-#include <stdexcept>
-#include <vector>
-#include <pybind11/stl.h>
-#include <hip/hip_runtime_api.h>
-#include <torch/csrc/autograd/python_variable.h>
-#include <torch/csrc/inductor/aoti_torch/c/shim.h>
-
-namespace py = pybind11;
-
-static bool eligible(py::handle A, py::handle B, py::handle SA, py::handle SB, py::handle C) {
-    for (auto h : {A, B, SA, SB, C}) {
-        if (!THPVariable_CheckExact(h.ptr())) return false;
-    }
-    const auto& a = THPVariable_Unpack(A.ptr());
-    const auto& b = THPVariable_Unpack(B.ptr());
-    const auto& sa = THPVariable_Unpack(SA.ptr());
-    const auto& sb = THPVariable_Unpack(SB.ptr());
-    const auto& c = THPVariable_Unpack(C.ptr());
-    if (!a.is_cuda() || a.dim() != 2 || b.dim() != 2 || c.dim() != 2 ||
-        sa.dim() != 1 || sb.dim() != 1) return false;
-    const auto m = a.size(0), k = a.size(1), n = b.size(1);
-    if (b.size(0) != k || c.size(0) != m || c.size(1) != n ||
-        sa.size(0) != m || sb.size(0) != n ||
-        a.scalar_type() != at::kFloat8_e4m3fn || b.scalar_type() != a.scalar_type() ||
-        c.scalar_type() != at::kBFloat16 || sa.scalar_type() != at::kFloat ||
-        sb.scalar_type() != at::kFloat || a.stride(0) != k || a.stride(1) != 1 ||
-        b.stride(0) != 1 || b.stride(1) != k || !c.is_contiguous() ||
-        !sa.is_contiguous() || !sb.is_contiguous()) return false;
-    for (auto t : {&a, &b, &c, &sa, &sb}) {
-        if (t->device() != a.device() || (reinterpret_cast<uintptr_t>(t->const_data_ptr()) & 15))
-            return false;
-    }
-    return true;
-}
-
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("eligible", &eligible);
-    m.def("bind", [](uintptr_t fn, unsigned x, unsigned y, unsigned z, unsigned threads,
-                     unsigned shared, int device, unsigned ranges, bool tiled,
-                     std::vector<int32_t> scalars) {
-        if (scalars.size() > 9) throw py::value_error("unexpected FP8 argument count");
-        return py::cpp_function([=](py::handle a, py::handle b, py::handle c,
-                                    py::handle sa, py::handle sb) {
-            std::array<uintptr_t, 5> p{};
-            unsigned i = 0;
-            // Pointer attributes use the compiled signature order.
-            using Handles = std::array<py::handle, 5>;
-            for (auto h : tiled ? Handles{a, b, sa, sb, c} : Handles{a, b, c, sa, sb}) {
-                if (!THPVariable_CheckExact(h.ptr())) return false;
-                const auto& t = THPVariable_Unpack(h.ptr());
-                if (!t.is_cuda() || t.get_device() != device) return false;
-                p[i] = reinterpret_cast<uintptr_t>(t.const_data_ptr());
-                if (!p[i] || (p[i] & 15) ||
-                    ((ranges & (1u << i)) && t.storage().nbytes() > INT32_MAX)) return false;
-                ++i;
-            }
-            int current;
-            void* stream;
-            if (hipGetDevice(&current) != hipSuccess || current != device ||
-                aoti_torch_get_current_cuda_stream(device, &stream)) return false;
-            hipStreamCaptureStatus capture;
-            auto s = static_cast<hipStream_t>(stream);
-            if (hipStreamIsCapturing(s, &capture) != hipSuccess ||
-                capture != hipStreamCaptureStatusNone) return false;
-            uintptr_t global_scratch = 0, profile_scratch = 0;
-            void* args[5 + 9 + 2] = {&p[0], &p[1], &p[2], &p[3], &p[4]};
-            for (const auto& value : scalars) args[i++] = const_cast<int32_t*>(&value);
-            args[i++] = &global_scratch;
-            args[i] = &profile_scratch;
-            auto status = hipModuleLaunchKernel(reinterpret_cast<hipFunction_t>(fn),
-                                                x, y, z, threads, 1, 1, shared, s, args, nullptr);
-            // Submission may already have happened. Never fall back on a launch error.
-            if (status != hipSuccess) throw std::runtime_error(hipGetErrorString(status));
-            return true;
-        });
-    });
-}
-"""

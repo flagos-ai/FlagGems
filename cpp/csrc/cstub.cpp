@@ -17,12 +17,32 @@
 #include "torch/python.h"
 
 #include "flag_gems/operators.h"
+#ifdef FLAGGEMS_USE_HCU
+#include "flag_gems/hygon_fp8_host.h"
+#endif
 
 namespace py = pybind11;
 
 // TODO: use pytorch's argparse utilities to generate CPython bindings, since it is more efficient than
 // bindings provided by torch library, since it is in a boxed fashion
 PYBIND11_MODULE(c_operators, m) {
+#ifdef FLAGGEMS_USE_HCU
+  auto fp8 = m.def_submodule("_hygon_fp8_host");
+  fp8.def("eligible", &flag_gems::hygon_fp8::eligible);
+  using Launch = flag_gems::hygon_fp8::Launch;
+  py::class_<Launch>(fp8, "Launch")
+      .def(py::init<uintptr_t,
+                    unsigned,
+                    unsigned,
+                    unsigned,
+                    unsigned,
+                    unsigned,
+                    int,
+                    unsigned,
+                    bool,
+                    std::vector<int32_t>>())
+      .def("__call__", &Launch::operator());
+#endif
 #ifdef FLAGGEMS_POINTWISE_DYNAMIC
   // add
   m.def(

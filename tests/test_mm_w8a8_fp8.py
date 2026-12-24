@@ -1100,7 +1100,7 @@ def test_mm_w8a8_fp8_hygon_additional_assembly_dispatch(shape, family):
         ((1016, 32768, 1280), 256, ("WS_WIDE", 256, 256)),
     ],
 )
-def test_mm_w8a8_fp8_hygon_extended_assembly_graph(shape, block_m, family):
+def test_mm_w8a8_fp8_hygon_extended_assembly_graph(monkeypatch, shape, block_m, family):
     op = importlib.import_module(flag_gems.mm_w8a8_fp8_out.__module__)
     family = op._Plan(op._Algorithm[family[0]], *family[1:])
     m, n, k = shape
@@ -1136,11 +1136,26 @@ def test_mm_w8a8_fp8_hygon_extended_assembly_graph(shape, block_m, family):
         )
         or op._supports_asm_launch(12)
     )
-    flag_gems.mm_w8a8_fp8_out(a, b, sa, sb, out=out)
     if eligible:
         groups, buffered = op._candidate_groups(a, b, sa, sb, out)
         assert family in groups
-        assert op._config_plan(op._get_tuner(groups, buffered).best_config) in groups
+        tuner = op._get_tuner(groups, buffered)
+        if m in (1, 2, 4):
+            # Generic split-K can win a timing race. Exercise the requested
+            # assembly kernel without writing a forced winner to the shared DB.
+            monkeypatch.setattr(op, "_LAUNCHES", type(op._LAUNCHES)())
+            tuner.apply_flagtune()
+            args = (a, b, sa, sb, out, m, n, k, m == 1, n == 1, str(a.device))
+            key = tuner.get_key(dict(zip(op._ARGS, args)))
+            cfg = op._eligible_variants(family, m, n, k)[0]
+            monkeypatch.setattr(tuner, "cache", {key: cfg})
+    flag_gems.mm_w8a8_fp8_out(a, b, sa, sb, out=out)
+    if eligible:
+        selected = op._config_plan(tuner.best_config)
+        if m in (1, 2, 4):
+            assert selected == family
+        else:
+            assert selected in groups
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         flag_gems.mm_w8a8_fp8_out(a, b, sa, sb, out=out)
@@ -1634,9 +1649,10 @@ def test_mm_w8a8_fp8_hygon_launch_cache(monkeypatch, fallback, family_name, m, n
                 )
                 sa.mul_(0.5)
             assert plan.kernel is not None
-            if fallback:
+            if fallback or op._fp8_host._extension() is None:
                 assert plan.native is None
-            elif plan.native is not None:
+            else:
+                assert plan.native is not None
                 assert op._host_check is not None
                 # A rejected submission must execute through LibEntry once.
                 with monkeypatch.context() as rejected:

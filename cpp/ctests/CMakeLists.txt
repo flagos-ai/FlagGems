@@ -57,6 +57,13 @@ target_link_libraries(test_triton_reduction
   PRIVATE Torch::Torch operators GTest::gtest GTest::gtest_main)
 add_test(NAME test_triton_reduction COMMAND test_triton_reduction)
 
+if(FLAGGEMS_BACKEND STREQUAL "HCU")
+  add_executable(test_hygon_fp8_host test_hygon_fp8_host.cpp)
+  target_link_libraries(test_hygon_fp8_host
+    PRIVATE Torch::Torch operators GTest::gtest GTest::gtest_main)
+  add_test(NAME test_hygon_fp8_host COMMAND test_hygon_fp8_host)
+endif()
+
 add_executable(test_triton_mm test_triton_mm.cpp)
 target_link_libraries(test_triton_mm
   PRIVATE Torch::Torch operators GTest::gtest GTest::gtest_main)
