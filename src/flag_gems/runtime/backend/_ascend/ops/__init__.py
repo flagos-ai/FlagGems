@@ -135,6 +135,7 @@ from .cosh_ import cosh_
 from .cosh_out import cosh_out
 from .cosine_embedding_loss import cosine_embedding_loss
 from .count_nonzero import count_nonzero
+from .cov import cov
 from .cross import cross
 from .cross_out import cross_out
 from .cudnn_convolution import cudnn_convolution
@@ -739,6 +740,7 @@ __all__ = [
     "cosh_out",
     "cosine_embedding_loss",
     "count_nonzero",
+    "cov",
     "cross",
     "cross_out",
     "cudnn_convolution",
