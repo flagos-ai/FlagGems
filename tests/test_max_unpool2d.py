@@ -338,3 +338,63 @@ def test_max_unpool2d_rejects_indices_shape_mismatch():
     indices = torch.zeros((1, 1, 2, 1), dtype=torch.int64, device=flag_gems.device)
     with pytest.raises(RuntimeError, match="same shape"):
         flag_gems.max_unpool2d(pooled, indices, [4, 4])
+
+
+@pytest.mark.max_unpool2d_backward
+def test_max_unpool2d_kunlunxin_dispatch():
+    if flag_gems.vendor_name != "kunlunxin":
+        pytest.skip("kunlunxin vendor dispatch only")
+    assert flag_gems.max_unpool2d.__module__.endswith("_kunlunxin.ops.max_unpool2d")
+    assert flag_gems.max_unpool2d_backward.__module__.endswith(
+        "_kunlunxin.ops.max_unpool2d"
+    )
+
+
+@pytest.mark.max_unpool2d_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_max_unpool2d_backward_non_int64_indices(dtype):
+    if flag_gems.vendor_name != "kunlunxin":
+        pytest.skip("kunlunxin non-int64 fallback only")
+
+    shape, pool_cfg = (2, 3, 8, 8), (2, 2, 0)
+    _, pooled, indices, output_size = _pool_indices(shape, pool_cfg, dtype)
+    indices32 = indices.to(torch.int32)
+    assert indices32.dtype == torch.int32
+
+    res_pooled = pooled.detach().clone().requires_grad_(True)
+    res_out = flag_gems.max_unpool2d(res_pooled, indices32, output_size)
+    out_grad = torch.randn_like(res_out)
+    (res_grad,) = torch.autograd.grad(res_out, res_pooled, out_grad)
+
+    ref_pooled = utils.to_reference(pooled, True).detach().requires_grad_(True)
+    ref_out = torch.ops.aten.max_unpool2d(
+        ref_pooled, utils.to_reference(indices.to(torch.int64)), output_size
+    )
+    (ref_grad,) = torch.autograd.grad(
+        ref_out, ref_pooled, utils.to_reference(out_grad, True)
+    )
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_close(res_grad, ref_grad, dtype)
+
+    res_grad_entry = flag_gems.max_unpool2d_backward(
+        out_grad, pooled, indices32, output_size
+    )
+    assert res_grad_entry.shape == pooled.shape
+    assert res_grad_entry.dtype == pooled.dtype
+    utils.gems_assert_close(res_grad_entry, ref_grad, dtype)
+
+
+@pytest.mark.max_unpool2d_backward
+def test_max_unpool2d_backward_zero_spatial_output():
+    if flag_gems.vendor_name != "kunlunxin":
+        pytest.skip("kunlunxin flat-path zero-output guard")
+
+    pooled = torch.randn((2, 3, 2, 2), device=flag_gems.device)
+    indices = torch.zeros(pooled.shape, dtype=torch.int64, device=flag_gems.device)
+    grad_output = torch.empty((2, 3, 0, 4), device=flag_gems.device)
+
+    grad = flag_gems.max_unpool2d_backward(grad_output, pooled, indices)
+    assert grad.shape == pooled.shape
+    assert grad.dtype == pooled.dtype
+    torch.testing.assert_close(grad, torch.zeros_like(pooled), rtol=0, atol=0)

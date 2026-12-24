@@ -137,6 +137,7 @@ def _backward_geometry(grad_shape, indices_shape, indices_dtype):
         indices_dtype is torch.int64
         and len(grad_shape) == 4
         and len(indices_shape) == 4
+        and total_out > 0
         and total_out + 8 * out_plane < 2**31
         and numel < 2**31
     )
@@ -193,6 +194,12 @@ def _max_unpool2d_backward_impl(grad_output, indices, pooled_shape):
         fast,
     ) = geo
 
+    if total_out == 0:
+        # Empty grad_output: the masked gather returns zeros, but launching
+        # with a zero-sized source buffer can still trip the device.
+        grad_input4d.zero_()
+        return grad_input4d.squeeze(0) if unbatched else grad_input4d
+
     if numel:
         if fast:
             _max_unpool2d_backward_flat_kernel[(grid,)](
@@ -212,7 +219,8 @@ def _max_unpool2d_backward_impl(grad_output, indices, pooled_shape):
             )
         else:
             # Fallback for layouts outside the flat fast path (non-int64
-            # indices, oversized tensors): per-plane gather.
+            # indices, oversized tensors, zero-spatial output): per-plane
+            # gather.
             if indices4d.dtype != torch.int64:
                 indices4d = indices4d.to(torch.int64)
             if pooled_plane != 0:

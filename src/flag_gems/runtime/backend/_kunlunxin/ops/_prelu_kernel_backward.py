@@ -1,4 +1,5 @@
 import logging
+import threading
 import weakref
 
 import torch
@@ -16,24 +17,45 @@ logger = logging.getLogger(__name__)
 
 _SCALAR_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
-# Host mirror of a single-element weight tensor. A device->host read (`.item()`)
-# drains the queue on every call, which costs more than the kernel itself on
-# small shapes; cache the value against the tensor identity and its version
-# counter so in-place mutations re-read. The weakref keeps the cache from
-# pinning the tensor's storage alive.
-_SCALAR_WEIGHT_CACHE = {}
+
+# Host mirror of a single-element weight tensor. The kernel takes the scalar by
+# value because loading a 1-element pointer inside the kernel inserts a
+# gm2lm+mfence per program on this backend and measured 1.4-2.2x slower on the
+# fast path. Filling the host mirror costs one `.item()` sync per cache miss
+# (including the first call); the cache amortizes it across repeated calls with
+# the same weight.
+#
+# Staleness: PyTorch's `_version` counter catches regular in-place mutations
+# (`fill_`, `copy_`, view/detach writes), but writes through `.data` or a raw
+# storage alias bypass the counter and are not detected; callers using those
+# unsafe mutations must not rely on the cached fast path. The storage itself is
+# thread-local and keyed by device and tensor identity, and the weakref keeps
+# the cache from pinning tensor storage alive.
+class _ScalarWeightCache(threading.local):
+    def __init__(self):
+        self.entries = {}
+
+
+_SCALAR_WEIGHT_CACHE = _ScalarWeightCache()
 
 
 def _cached_scalar_weight(weight):
-    key = id(weight)
+    key = (weight.device, id(weight))
+    entries = _SCALAR_WEIGHT_CACHE.entries
     version = weight._version
-    entry = _SCALAR_WEIGHT_CACHE.get(key)
-    if entry is not None and entry[0]() is weight and entry[1] == version:
-        return entry[2]
+    data_ptr = weight.data_ptr()
+    entry = entries.get(key)
+    if (
+        entry is not None
+        and entry[0]() is weight
+        and entry[1] == version
+        and entry[2] == data_ptr
+    ):
+        return entry[3]
     value = float(weight.item())
-    if len(_SCALAR_WEIGHT_CACHE) >= 64:
-        _SCALAR_WEIGHT_CACHE.clear()
-    _SCALAR_WEIGHT_CACHE[key] = (weakref.ref(weight), version, value)
+    if len(entries) >= 64:
+        entries.clear()
+    entries[key] = (weakref.ref(weight), version, data_ptr, value)
     return value
 
 
@@ -48,14 +70,20 @@ def _prelu_kernel_backward_scalar_kernel(
     n_elements,
     TILE: tl.constexpr,
     NEED_MASK: tl.constexpr,
+    USE_BITS: tl.constexpr,
 ):
     """Scalar-weight fast path, one flat 1-D tile per program.
 
     The arithmetic runs in fp32: a half-precision `tl.where` on two tensor
-    operands lowers to the slow scalar select on this backend, while the
-    widened form matches the device's native `_prelu_kernel_backward` bit for
-    bit. `x > 0` deliberately keeps the device compare's flush-to-zero
-    semantics.
+    operands lowers to the slow scalar select on this backend. For fp32
+    inputs, positivity uses the same signed-IEEE semantics as the broadcast
+    path's bit test: the fp32 compare flushes positive subnormals to zero,
+    while a direct int bitcast/compare de-vectorizes this fast path. Reading
+    the raw fp32 bits through the same pointer as int32, converting them
+    numerically to fp32 and guarding NaNs with the original value gives the
+    exact `(bits > 0) & (bits <= 0x7F800000)` predicate while keeping the
+    `tl.where` condition a vectorized fp32 compare. For fp16/bf16 the widened
+    compare matches the broadcast path.
     """
     pid = tl.program_id(0)
     offsets = pid * TILE + tl.arange(0, TILE)
@@ -66,7 +94,17 @@ def _prelu_kernel_backward_scalar_kernel(
     else:
         grad_output = tl.load(grad_output_ptr + offsets).to(tl.float32)
         x = tl.load(x_ptr + offsets).to(tl.float32)
-    positive = x > 0.0
+    if USE_BITS:
+        xb_ptr = x_ptr.to(tl.pointer_type(tl.int32))
+        if NEED_MASK:
+            bits = tl.load(xb_ptr + offsets, mask=mask)
+        else:
+            bits = tl.load(xb_ptr + offsets)
+        numeric_bits = bits.to(tl.float32)
+        finite = (x * 0.0) == 0.0
+        positive = tl.where(finite, numeric_bits, x) > 0.0
+    else:
+        positive = x > 0.0
     grad_input = tl.where(positive, grad_output, grad_output * weight)
     grad_weight = tl.where(positive, 0.0, grad_output * x)
     if NEED_MASK:
@@ -110,6 +148,7 @@ def _prelu_kernel_backward_scalar(grad_output, x, weight):
             n,
             TILE=tile,
             NEED_MASK=need_mask,
+            USE_BITS=(x.dtype == torch.float32),
             num_warps=num_warps,
             buffer_size_limit=2048,
         )
@@ -124,14 +163,17 @@ def _prelu_kernel_backward_scalar(grad_output, x, weight):
 @triton.jit
 def _prelu_kernel_backward_tensor_func(grad_output, x, weight):
     g = grad_output.to(tl.float32)
-    x = x.to(tl.float32)
+    x_f = x.to(tl.float32)
     weight = weight.to(tl.float32)
-    # XPU floating comparisons flush f32/bf16 subnormals to zero. Signed IEEE
-    # bits order positive finite values and +inf below every positive NaN.
-    bits = x.to(tl.int32, bitcast=True)
-    positive = (bits > 0) & (bits <= 0x7F800000)
+    if x.dtype == tl.float32:
+        # Same signed-IEEE predicate as the scalar fast path: XPU fp32
+        # compares flush subnormals to zero, so classify the raw fp32 bits.
+        bits = x.to(tl.int32, bitcast=True)
+        positive = (bits > 0) & (bits <= 0x7F800000)
+    else:
+        positive = x_f > 0.0
     grad_input = tl.where(positive, g, g * weight)
-    grad_weight = tl.where(positive, 0.0, g * x)
+    grad_weight = tl.where(positive, 0.0, g * x_f)
     return grad_input, grad_weight
 
 
