@@ -148,6 +148,7 @@ from .deg2rad_ import deg2rad_
 from .deg2rad_out import deg2rad_out
 from .diag import diag
 from .diag_embed import diag_embed
+from .diagflat import diagflat
 from .diagonal import diagonal_backward
 from .diagonal_copy import diagonal_copy
 from .diagonal_scatter import diagonal_scatter
@@ -753,6 +754,7 @@ __all__ = [
     "deg2rad_out",
     "diag",
     "diag_embed",
+    "diagflat",
     "diagonal_backward",
     "diagonal_copy",
     "diagonal_scatter",
