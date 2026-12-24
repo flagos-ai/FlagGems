@@ -27,10 +27,14 @@ separate (N, C) mask tensor, applies it out of place, and copies back
 (4 device launches, ~4x the memory traffic for f16/bf16).
 """
 
+import logging
+
 import torch_npu  # noqa: F401  (must be imported before triton in this environment)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # int32-safe odd multipliers (0x9E3779B1 and 0x2545F491 mod 2^32).
 _MUL1 = tl.constexpr(-1640531527)
@@ -239,6 +243,7 @@ def _strided_launch(input, n, scale, thr, seed, S, zero):
 
 
 def feature_dropout_(input, p, train=True):
+    logger.debug("GEMS_ASCEND FEATURE_DROPOUT_")
     if not train or p == 0:
         return input
     if p == 1:

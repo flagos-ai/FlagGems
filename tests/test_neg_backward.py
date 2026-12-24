@@ -635,7 +635,7 @@ def test_neg_compile_inplace_preserves_values_and_gradient(
     flag_gems.vendor_name in ("enflame", "ascend"),
     reason=(
         "torch.library.opcheck autograd_registration_check is NYI for devices "
-        "other than CPU/CUDA/XPU"
+        "other than CPU/CUDA/XPU (enflame/ascend)"
     ),
 )
 def test_neg_graph_operator_registration(_neg_compile_registration, strided, inplace):

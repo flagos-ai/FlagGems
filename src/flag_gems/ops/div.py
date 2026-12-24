@@ -235,10 +235,31 @@ def _int_floordiv(x, y):
     # whereas in Pytorch x // 0 returns -1 if x >=0 and -2 if x < 0
     # but this special case is coalesced into the c1 and c2 check so
     # there's extra handling.
-    r = x % y
+    bits: tl.constexpr = x.dtype.primitive_bitwidth
+    if bits == 64:
+        # 64-bit division by zero already matches ATen's CUDA reference on
+        # this hardware; keep the original formula.
+        r = x % y
+        c1 = r != 0
+        c2 = (x < 0) ^ (y < 0)
+        return tl.where(c1 & c2, x // y - 1, x // y)
+    # Guard the divisor before the modulo/division. Dividing by zero is
+    # undefined in Triton and on Iluvatar int16 it produces wrong results
+    # (and poisons the subsequent tl.where), so zero-divisor lanes divide by
+    # 1 and are replaced with Pytorch's result afterwards.
+    is_zero = y == 0
+    y_safe = tl.where(is_zero, 1, y)
+    r = x % y_safe
     c1 = r != 0
-    c2 = (x < 0) ^ (y < 0)
-    return tl.where(c1 & c2, x // y - 1, x // y)
+    c2 = (x < 0) ^ (y_safe < 0)
+    q = tl.where(c1 & c2, x // y_safe - 1, x // y_safe)
+    # Match ATen CUDA floor_divide for a zero divisor. int16/int32 return -1
+    # if x >= 0 else -2; int8/uint8 return 0 when x == 0 and -1 otherwise.
+    if bits == 8:
+        zero_div = tl.where(x == 0, 0, -1)
+    else:
+        zero_div = tl.where(x < 0, -2, -1)
+    return tl.where(is_zero, zero_div.to(q.dtype), q)
 
 
 # TO be consistent with python, numpy and torch, we have to implement it in the

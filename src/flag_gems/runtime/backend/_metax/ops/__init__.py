@@ -1,3 +1,4 @@
+from ._conj import _conj
 from ._nested_view_from_buffer_copy import _nested_view_from_buffer_copy
 from ._thnn_fused_lstm_cell_backward_impl import _thnn_fused_lstm_cell_backward_impl
 from .adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
@@ -9,6 +10,7 @@ from .alpha_dropout import alpha_dropout
 from .amax import amax
 from .arange import arange, arange_start
 from .arccosh_ import arccosh_
+from .argmax import argmax
 from .as_strided_scatter import as_strided_scatter
 from .avg_pool3d import avg_pool3d_backward
 from .baddbmm import baddbmm, baddbmm_out
@@ -237,6 +239,7 @@ from .new_ones import new_ones
 from .nonzero import nonzero
 from .nonzero_numpy import nonzero_numpy
 from .nuclear_norm import nuclear_norm
+from .one_hot import one_hot
 from .ones import ones
 from .ones_like import ones_like
 from .ormqr import ormqr
@@ -306,6 +309,7 @@ from .zeros_like import zeros_like
 
 __all__ = [
     "_adaptive_avg_pool2d_backward",
+    "_conj",
     "_conv_depthwise2d",
     "_convolution_double_backward",
     "_embedding_bag",
@@ -328,6 +332,7 @@ __all__ = [
     "arange",
     "arange_start",
     "arccosh_",
+    "argmax",
     "as_strided_scatter",
     "avg_pool3d_backward",
     "baddbmm",
@@ -555,6 +560,7 @@ __all__ = [
     "nonzero",
     "nonzero_numpy",
     "nuclear_norm",
+    "one_hot",
     "ones",
     "ones_like",
     "ormqr",
