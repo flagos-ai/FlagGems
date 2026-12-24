@@ -124,13 +124,23 @@ def test_dot_backward_large_bf16_scalar_in_place_update():
     g = torch.ones((), dtype=torch.bfloat16, device=flag_gems.device)
 
     grad_x, grad_y = flag_gems.dot_backward(g, x, y)
-    assert torch.equal(grad_x, torch.ones_like(x))
-    assert torch.equal(grad_y, torch.ones_like(y))
+    for actual in (grad_x, grad_y):
+        utils.gems_assert_equal(actual, utils.to_reference(torch.ones_like(x)))
 
-    torch.empty_like(g).set_(g.untyped_storage(), 0, (), ()).fill_(2)
-    grad_x, grad_y = flag_gems.dot_backward(g, x, y)
-    assert torch.equal(grad_x, torch.full_like(x, 2))
-    assert torch.equal(grad_y, torch.full_like(y, 2))
+    alias = torch.empty_like(g).set_(g.untyped_storage(), 0, (), ())
+    alias.fill_(2)
+    for actual in flag_gems.dot_backward(g, x, y):
+        utils.gems_assert_equal(actual, utils.to_reference(torch.full_like(x, 2)))
+
+    g.zero_()
+    flag_gems.dot_backward(g, x, y)
+    version = g._version
+    alias.copy_(torch.tensor(-0.0, dtype=g.dtype))
+    assert torch.signbit(g.cpu())
+    assert g._version == version
+    for actual in flag_gems.dot_backward(g, x, y):
+        utils.gems_assert_equal(actual, utils.to_reference(torch.zeros_like(x)))
+        assert torch.signbit(actual.cpu()).all()
 
 
 @pytest.mark.dot_backward
