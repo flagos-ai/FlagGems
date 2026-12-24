@@ -190,11 +190,20 @@ def _masked_fill(inp, mask, value, *, out=None):
             # This synchronization is necessary for narrowing conversions in
             # eager mode; that value-dependent path is not graph-capturable.
             if value.device.type != "cpu":
+                device_module = getattr(torch, value.device.type, None)
                 is_capturing = getattr(
-                    torch_device_fn, "is_current_stream_capturing", None
+                    device_module, "is_current_stream_capturing", None
                 )
-                with torch_device_fn.device(inp.device):
-                    if is_capturing is not None and is_capturing():
+                with torch_device_fn.device(value.device):
+                    capturing = False
+                    if is_capturing is not None:
+                        try:
+                            capturing = is_capturing()
+                        except RuntimeError as exc:
+                            # CPU-only PyTorch exposes a dummy CUDA capture API.
+                            if "_cuda_isCurrentStreamCapturing" not in str(exc):
+                                raise
+                    if capturing:
                         raise RuntimeError(
                             "masked_fill checked device-scalar conversion is not "
                             "supported during graph capture; use a scalar tensor "
