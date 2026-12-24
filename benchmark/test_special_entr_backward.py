@@ -30,7 +30,7 @@ class SpecialEntrBackwardBenchmark(base.Benchmark):
 @pytest.mark.special_entr_backward
 @pytest.mark.skipif(
     not getattr(flag_gems.special_entr, "attaches_autograd", False),
-    reason="This benchmark measures the generic Triton backward",
+    reason="The benchmark in #12928 measures the generic backward, unavailable with this override",
 )
 def test_special_entr_backward():
     bench = SpecialEntrBackwardBenchmark(
