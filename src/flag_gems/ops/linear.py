@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import os
 
 import torch
 import triton
@@ -23,6 +24,10 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 
 logger = logging.getLogger(__name__)
+_SM90_REPLAY = tl.constexpr(
+    runtime.device.vendor_name == "hygon"
+    and os.environ.get("FLAGGEMS_HYGON_BF16_LINEAR_SM90") == "1"
+)
 
 
 _GEMV_MAX_M = 5
@@ -35,6 +40,34 @@ _GEMV_NUM_STAGES = 3
 
 # Score threshold on M*(N*K)**1.5 for materialising an fp32 weight as (K, N).
 _TRANSPOSE_MIN_SCORE = 1.5e11
+
+
+@triton.jit
+def _aligned_group(left, right, acc):
+    # SM90 aligns each group before normalizing the product significands.
+    ea = tl.abs(left).to(tl.int32, bitcast=True) >> 23
+    eb = tl.abs(right).to(tl.int32, bitcast=True) >> 23
+    ec = tl.abs(acc).to(tl.int32, bitcast=True) >> 23
+    products = left[:, None, :] * right[None, :, :]
+    ep = ea[:, None, :] + eb[None, :, :] - 127
+    exponent = tl.maximum(ec, tl.max(tl.where(products == 0.0, 0, ep), 2))
+    # Retain two guard bits and truncate the group result toward zero.
+    unit = ((tl.maximum(26, tl.minimum(exponent, 254)) - 25) << 23).to(
+        tl.float32, bitcast=True
+    )
+    scale = 1.0 / unit
+    total = tl.sum((products * scale[:, :, None]).to(tl.int32), 2)
+    total += (acc * scale).to(tl.int32)
+    rounded = total.to(tl.float32)
+    overshoot = tl.abs(rounded.to(tl.int32)) > tl.abs(total)
+    bits = rounded.to(tl.int32, bitcast=True) - overshoot.to(tl.int32)
+    result = bits.to(tl.float32, bitcast=True) * unit
+    ordinary = acc + tl.sum(products, 2)
+    return tl.where(
+        (exponent >= 26) & (exponent < 254) & (tl.abs(ordinary) < float("inf")),
+        result,
+        ordinary,
+    )
 
 
 @libentry()
@@ -79,6 +112,38 @@ def linear_kernel(
 
     offs_m = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)).to(tl.int64)
     offs_n = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)).to(tl.int64)
+    if (
+        _SM90_REPLAY
+        and input_ptr.dtype.element_ty == tl.bfloat16
+        and weight_ptr.dtype.element_ty == tl.bfloat16
+        and output_ptr.dtype.element_ty == tl.bfloat16
+        and BLOCK_SIZE_N >= 4
+    ):
+        for start in range(0, BLOCK_SIZE_N, 4):
+            cols = (pid_n * BLOCK_SIZE_N + start + tl.arange(0, 4)).to(tl.int64)
+            acc = tl.zeros((BLOCK_SIZE_M, 4), tl.float32)
+            for group in range(0, tl.cdiv(K, 16)):
+                kk = group * 16 + tl.arange(0, 16)
+                a = tl.load(
+                    input_ptr + offs_m[:, None] * stride_im + kk[None, :] * stride_ik,
+                    (offs_m[:, None] < M) & (kk[None, :] < K),
+                    0.0,
+                ).to(tl.float32)
+                b = tl.load(
+                    weight_ptr + cols[:, None] * stride_wn + kk[None, :] * stride_wk,
+                    (cols[:, None] < N) & (kk[None, :] < K),
+                    0.0,
+                ).to(tl.float32)
+                acc = _aligned_group(a, b, acc)
+            if BIAS:
+                bias = tl.load(bias_ptr + cols * stride_bn, cols < N, 0.0)
+                acc += bias[None, :]
+            tl.store(
+                output_ptr + offs_m[:, None] * stride_om + cols[None, :] * stride_on,
+                acc,
+                (offs_m[:, None] < M) & (cols[None, :] < N),
+            )
+        return
     offs_k = tl.arange(0, BLOCK_SIZE_K)
 
     input_ptrs = input_ptr + (offs_m[:, None] * stride_im + offs_k[None, :] * stride_ik)
