@@ -251,8 +251,10 @@ def _ne_scalar_kernel(
             # Decompose the flat row-major output offset into per-dim indices
             # against the input strides, from the last dim first; the linear
             # load below is only valid for a row-major contiguous input.
-            idx = offs.to(tl.int64)
-            ox = tl.zeros((BLOCK,), dtype=tl.int64)
+            # int32 like _ne_strided_kernel: int64 div/mod does not compile
+            # on the Ascend backend.
+            idx = offs
+            ox = tl.zeros((BLOCK,), dtype=tl.int32)
             i7 = idx % s7
             idx = idx // s7
             ox += i7 * sx7
