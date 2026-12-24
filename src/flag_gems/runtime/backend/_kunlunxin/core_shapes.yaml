@@ -23,6 +23,32 @@ ceil_backward:
     - [4096, 4096]
   shape_desc: backward input shape
 
+# This platform file replaces the generic benchmark/core_shapes.yaml entirely,
+# so the master cat_backward entry must be mirrored here. The benchmark builds
+# the second input as (shape[0] + 1, shape[1]); keep the 2-D master shapes.
+cat_backward:
+  shapes:
+    - [1, 64]
+    - [64, 64]
+    - [1024, 64]
+    - [8192, 64]
+  shape_desc: backward input shape
+
+# The generic benchmark/core_shapes.yaml has dedicated atan_backward cases.
+# This platform file replaces that file wholesale, so without an explicit
+# entry the benchmark falls back to the generic ``Benchmark`` class shapes and
+# silently drops [257] and [1024, 1024].  Keep the master shapes here.
+atan_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
+
 fractional_max_pool2d_backward:
   shapes:
     - [4, 3, 224, 224]
@@ -31,6 +57,16 @@ fractional_max_pool2d_backward:
     - [64, 256, 14, 14]
     - [128, 512, 7, 7]
   shape_desc: "N, C, H, W"
+
+amax_backward:
+  # Same shapes as the generic benchmark/core_shapes.yaml entry.
+  shapes:
+    - [64, 64]
+    - [65, 129]
+    - [256, 512]
+    - [1024, 1024]
+    - [64, 512, 64]
+  shape_desc: M, N
 
 fractional_max_pool2d:
   shapes:
@@ -66,6 +102,15 @@ smooth_l1_loss:
     - [4096, 4096]
     - [64, 512, 512]
   shape_desc: "(B), M, N"
+
+addcmul_backward:
+  # Mirrors benchmark/core_shapes.yaml: launch-bound, mid-sized and
+  # bandwidth-bound backward points.
+  shapes:
+    - [4096]
+    - [1048576]
+    - [16777216]
+  shape_desc: "N"
 
 outer:
   shapes:
@@ -336,6 +381,16 @@ nll_loss_forward_backward:
     - [2048, 1024]
   shape_desc: "Frozen backward30 nll input shape"
 
+# atan2_backward: same core shapes as the generic master file.  Without this
+# entry the platform file falls through to the Benchmark class shapes, which
+# are a different workload from the official core set.
+atan2_backward:
+  shapes:
+    - [257]
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+
 # the default shapes info
 Benchmark:
   shapes:
@@ -448,6 +503,19 @@ concat_and_cache_mla:
   shapes:
     - [512, 64, 42, 16, 8]
   shape_desc: "kv_lora_rank, qk_rope_head_dim, num_tokens, block_size, num_blocks"
+
+median:
+  shapes:
+    - [2]
+    - [64]
+    - [65]
+    - [128]
+    - [256]
+    - [257]
+    - [1024]
+    - [4096]
+    - [4, 8, 16, 8]
+  shape_desc: "input shape"
 
 nanmedian:
   shapes:
@@ -629,6 +697,18 @@ int_mm:
     - [64, 4096, 4096]
     - [192, 1024, 1024]
   shape_desc: "M, N, K"
+
+# Same shapes as the generic benchmark/core_shapes.yaml entry.  The platform
+# file replaces, rather than extends, the generic config, so a missing entry
+# would silently fall back to consts.DEFAULT_SHAPES.
+narrow_copy_backward:
+  shapes:
+    - [5, 7]
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+  shape_desc: "Frozen backward30 narrow input shape"
+
 # sparse_csr_prod only accepts 2-D CSR inputs; shapes match
 # benchmark/test_sparse_csr_prod.py SPARSE_CSR_PROD_SHAPES.
 sparse_csr_prod:

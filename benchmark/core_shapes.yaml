@@ -730,6 +730,18 @@ median_dim_values:
     - [[8, 64, 384, 64], 2, false]
   shape_desc: "input shape or [input shape, dim, keepdim]"
 
+native_layer_norm_backward:
+  shapes:
+  - - 2
+    - 32
+  - - 32
+    - 128
+  - - 256
+    - 1024
+  - - 1024
+    - 4096
+  shape_desc: Frozen backward30 layer_norm input shape
+
 # The unary _foreach_* family is keyed by benchmark class rather than by
 # operator name: the sixty registered operators share one executor and one
 # shape policy, and base.Benchmark.set_shapes already falls back to the class
@@ -1033,6 +1045,26 @@ sparse_sum:
     - [4096, 256]
   shape_desc: "M, N"   # 2-D sparse COO shapes; density is set by the benchmark input fn
 
+pixel_unshuffle_backward:
+  shapes:
+  - - 2
+    - 8
+    - 4
+    - 4
+  - - 4
+    - 32
+    - 16
+    - 16
+  - - 8
+    - 64
+    - 64
+    - 64
+  - - 8
+    - 128
+    - 64
+    - 64
+  shape_desc: Frozen backward30 pixel input shape
+
 sparse_sampled_addmm:
   shapes:
     - [2, 128, 128, 128]
@@ -1092,6 +1124,17 @@ MvAndOuterBenchmark:
     - [4096, 4096]
     - [8192, 8192]
     - [10240, 10240]  #from perf
+
+normal_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: Frozen backward30 pointwise input shape
 
 mm_self_transpose:
   shapes:
@@ -1278,6 +1321,17 @@ ConcatBenchmark:
     - [512, 1024]
     - [512, 2048]
   shape_desc: "((B), M, N) * 3"
+
+pow_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: Frozen backward30 pointwise input shape
 
 TensorRepeatBenchmark:
   shapes:
@@ -1483,6 +1537,14 @@ huber_loss:
     - [3072, 65536]
   shape_desc: "M, N"
 
+sinh_backward:
+  shapes:
+  - - 257
+  - - 4096
+  - - 1048576
+  - - 16777216
+  shape_desc: Fixed accepted backward input shape
+
 # frobenius_norm is a reduction op whose kernel tiles (M rows x N cols): tiny
 # reduction widths (N << BLOCK_N) previously fell back to the wide-tile
 # vector_norm config family and ran an order of magnitude slower than eager
@@ -1555,6 +1617,18 @@ GenericBenchmark4DOnly:
     - [1024, 1024,4,8]
     - [4096, 4096,4,8]
     - [1024, 65536,4,8]
+
+unsafe_index_put_backward:
+  shapes:
+  - - 4
+    - 16
+  - - 16
+    - 32
+  - - 64
+    - 64
+  - - 128
+    - 128
+  shape_desc: Fixed accepted backward input shape
 
 IndexReduceBenchmark:
   shapes:
@@ -1734,6 +1808,18 @@ ScaledDotProductFusedAttentionOverrideableBenchmark:
     - [1, 16, 256, 64]
   shape_desc: "B, H, S, D"
 
+scatter_backward:
+  shapes:
+  - - 4
+    - 16
+  - - 16
+    - 32
+  - - 64
+    - 64
+  - - 128
+    - 128
+  shape_desc: Fixed accepted backward input shape
+
 KronBenchmark:
   shapes:
     - [16, 16]
@@ -1757,6 +1843,18 @@ IndexPutAccTrueBenchmark:
     - [[1024, 1024], [[64], [64]], [64], False]
     - [[512, 512, 512], [[128], [128], [128]], [128], False]
     - [[512, 512, 512], [[2, 128], [2, 128], [2, 128]], [2, 128], False]
+
+scatter_reduce_backward:
+  shapes:
+  - - 4
+    - 16
+  - - 16
+    - 32
+  - - 64
+    - 64
+  - - 128
+    - 128
+  shape_desc: Fixed accepted backward input shape
 
 glu:
   shapes:
@@ -1844,6 +1942,18 @@ RWKVBenchmark:
 RWKVSparsityBenchmark:
   shapes:
     - [1]
+
+scatter_add_backward:
+  shapes:
+  - - 4
+    - 16
+  - - 16
+    - 32
+  - - 64
+    - 64
+  - - 128
+    - 128
+  shape_desc: Fixed accepted backward input shape
 
 FusedRecurrentGatedDeltaRuleBenchmark:
   shapes:
