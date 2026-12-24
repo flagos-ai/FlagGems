@@ -41,12 +41,13 @@ GitHub 调度可能导致实际启动时间延后。实现位于 `.github/script
 | `status/needs-rebase` | GitHub 检测到合并冲突。 |
 | `status/needs-cla` | 存在 `license/cla` 检查且尚未通过。 |
 | `status/changes-requested` | 仍有评审意见等待作者回复或更新。 |
-| `status/ci-failed` | 适用范围内的检查失败、超时、被取消或需要进一步操作。 |
-| `status/ready-to-merge` | PR 可合并且状态为 clean，`rule-check-required` 已通过，评审已批准且无未解决的讨论。 |
+| `status/ci-failed` | 适用范围内的检查以 `FAILURE` 结论失败（即测试或构建真实失败）。 |
+| `status/ci-infra` | **适用范围内的检查因基础设施问题失败（`TIMED_OUT`、`CANCELLED`、`STARTUP_FAILURE`、`ACTION_REQUIRED`），或作者通过评论 `@github-actions ci-infra` 上报了基础设施故障；已路由给 CI 维护者处理。** |
+| **`status/ready-to-merge`** | **PR 可合并且状态为 clean，`rule-check-required` 已通过，评审已批准且无未解决的讨论。** |
 | `status/first-time-contributor` | 首次贡献者的 PR 尚无实质性 CI 检查结果，或缺少 `rule-check-required` 结果。 |
 | `status/no-ci-results` | 尚无实质性 CI 检查（仅包含 CLA、triage 或 collect 检查不计入）。 |
-| `status/needs-rereview` | 必需 CI 和描述校验通过；作者已回应评审意见，或已有人工评审记录，等待复查。 |
-| `status/needs-review` | 必需 CI 和描述校验通过，尚无人工评审记录，等待首次评审。 |
+| **`status/needs-rereview`** | **必需 CI 和描述校验通过；作者已回应评审意见，或已有人工评审记录，等待复查。** |
+| **`status/needs-review`** | **必需 CI 和描述校验通过，尚无人工评审记录，等待首次评审。** |
 | `status/needs-info` | 缺少 PR 描述中的必填章节，或必需检查尚未通过。 |
 | `status/stale` | 已进入无活动提醒阶段；见下文 60 天 / 30 天生命周期规则。 |
 
@@ -58,6 +59,14 @@ GitHub 调度可能导致实际启动时间延后。实现位于 `.github/script
 - **`backend-tests / enflame-tops1929 / test`**：对所有 PR 均忽略其失败，
   不受厂商标签影响；其他 Enflame 检查的失败仍计入分类。
 - **`unittest-required`**：完全不参与 CI 分类，也不计入实质性检查数量。
+
+CI 失败分为两类：`FAILURE` 结论（测试或构建真实失败）保持 `status/ci-failed`；
+仅剩基础设施类结论（超时、被取消、启动失败、待审批）时自动归类为
+`status/ci-infra`。作者认为失败属于 CI 自身问题时，可在 PR 评论
+`@github-actions ci-infra` 上报：巡检会将标签改为 `status/ci-infra`，并将 CI
+维护者（当前为 @103yiran）设为 assignee 和 review 请求对象。该标签在 CI 仍
+失败期间保持不变，新提交使 CI 恢复正常后自动回到常规分类。上表中需要仓库侧
+处理的状态（等待评审、等待复查、可合并、CI 基础设施排查）已**加粗**标示。
 
 PR 描述校验按模板生效时间兼容历史 PR：模板生效前创建的 PR 豁免必填章节校验。
 巡检分类用于辅助分流，是否合并仍由维护者决定。
@@ -91,7 +100,7 @@ PR 的打开状态、草稿状态和 head 提交。已执行完毕的失败测�
 | 原分类 | 提醒与 stale 转换 | 自动关闭 |
 |---|---|---|
 | `status/needs-review`、`status/needs-rereview`、`status/ready-to-merge` | 至少 60 天无人工活动：标记 `status/stale` 并发送 stale 提醒。 | stale 提醒后再过 30 天无人工活动。 |
-| `status/draft`、`status/needs-cla`、`status/needs-rebase`、`status/changes-requested`、`status/ci-failed`、`status/needs-info` | 首次扫描到时发送处理提醒；提醒后 30 天无人工活动：标记 `status/stale` 并发送 stale 提醒。 | stale 提醒后再过 30 天无人工活动。 |
+| `status/draft`、`status/needs-cla`、`status/needs-rebase`、`status/changes-requested`、`status/ci-failed`、`status/ci-infra`、`status/needs-info` | 首次扫描到时发送处理提醒；提醒后 30 天无人工活动：标记 `status/stale` 并发送 stale 提醒。其中 `status/ci-infra` 的提醒会 @ CI 维护者。 | stale 提醒后再过 30 天无人工活动。 |
 | `status/first-time-contributor`、`status/no-ci-results` | 不参与此生命周期的自动 stale 和关闭；需排查 CI 执行情况。 | 不自动关闭。 |
 
 生命周期机制与保护措施：
