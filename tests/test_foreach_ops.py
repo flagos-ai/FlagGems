@@ -926,7 +926,8 @@ def _assert_pow_special_values(actual, expected):
 @pytest.mark.foreach_pow_scalar
 @pytest.mark.parametrize("dtype", _POW_SPECIAL_DTYPES)
 @pytest.mark.parametrize(
-    "exponent", [0.0, float("inf"), -float("inf"), float("nan"), 3.0, -3.0]
+    "exponent",
+    [0.0, float("inf"), -float("inf"), float("nan"), 2.0, -2.0, 3.0, -3.0],
 )
 def test_foreach_pow_slow_special_values(dtype, exponent):
     bases = torch.tensor(
@@ -940,12 +941,46 @@ def test_foreach_pow_slow_special_values(dtype, exponent):
 
 
 @pytest.mark.foreach_pow
+@pytest.mark.foreach_pow_list
+@pytest.mark.parametrize("dtype", _POW_SPECIAL_DTYPES)
+@pytest.mark.parametrize("exponent", [0.5, -0.5])
+def test_foreach_pow_tensor_fractional_special_values(dtype, exponent):
+    # Tensor-exponent pow has the C99 contract for negative infinity and
+    # signed zero. CPU scalar pow may instead lower +/-0.5 to sqrt/rsqrt
+    # (except fp16), so compare the real List overload to its own gold.
+    bases = torch.tensor(
+        [-float("inf"), -2.0, -1.0, -0.0, 0.0, 1.0, float("inf"), float("nan")],
+        dtype=dtype,
+        device="cpu",
+    )
+    exponents = torch.full_like(bases, exponent)
+    expected = torch._foreach_pow([bases], [exponents])[0]
+    actual = _gems("_foreach_pow.List")(
+        [bases.to(flag_gems.device)], [exponents.to(flag_gems.device)]
+    )[0]
+    _assert_pow_special_values(actual, expected)
+
+
+@pytest.mark.foreach_pow
 @pytest.mark.foreach_pow_scalar_and_tensor
 @pytest.mark.parametrize("dtype", _POW_SPECIAL_DTYPES)
-@pytest.mark.parametrize("base", [-1.0, -0.0, 1.0, float("nan")])
+@pytest.mark.parametrize(
+    "base", [-float("inf"), -1.0, -0.0, 0.0, 1.0, float("inf"), float("nan")]
+)
 def test_foreach_reverse_pow_slow_special_values(dtype, base):
     exponents = torch.tensor(
-        [0.0, float("inf"), -float("inf"), float("nan"), 3.0, -3.0],
+        [
+            0.0,
+            float("inf"),
+            -float("inf"),
+            float("nan"),
+            2.0,
+            -2.0,
+            3.0,
+            -3.0,
+            0.5,
+            -0.5,
+        ],
         dtype=dtype,
         device="cpu",
     )
@@ -954,6 +989,57 @@ def test_foreach_reverse_pow_slow_special_values(dtype, base):
         base, [exponents.to(flag_gems.device)]
     )[0]
     _assert_pow_special_values(actual, expected)
+
+
+@pytest.mark.foreach_pow
+@pytest.mark.foreach_pow_scalar
+@pytest.mark.parametrize("dtype", _POW_SPECIAL_DTYPES)
+@pytest.mark.parametrize("exponent", [float("inf"), -float("inf"), 0.5, -0.5])
+def test_foreach_pow_negative_magnitude_special(dtype, exponent):
+    # For a finite negative base an infinite power is determined by the
+    # magnitude, while a finite noninteger power is outside the real domain.
+    bases = torch.tensor([-2.0, -1.0, -0.5], dtype=dtype, device="cpu")
+    expected = torch._foreach_pow([bases], exponent)[0]
+    actual = _gems("_foreach_pow.Scalar")([bases.to(flag_gems.device)], exponent)[0]
+    _assert_pow_special_values(actual, expected)
+
+
+@pytest.mark.foreach_pow
+@pytest.mark.foreach_pow_scalar
+@pytest.mark.foreach_pow_scalar_and_tensor
+@pytest.mark.skipif(
+    not fp64_is_supported, reason="FP64 is not supported on this backend"
+)
+def test_foreach_pow_fp64_special_uses_unrounded_operands():
+    one = torch.tensor(1.0, dtype=torch.float64)
+    lo = torch.nextafter(one, torch.tensor(0.0, dtype=one.dtype))
+    hi = torch.nextafter(one, torch.tensor(2.0, dtype=one.dtype))
+    tiny = torch.nextafter(torch.zeros_like(one), one)
+    bases = torch.stack([lo, one, hi, torch.tensor(float("inf"), dtype=one.dtype)])
+    for exponent in (float("inf"), -float("inf"), float("nan"), tiny.item()):
+        expected = torch._foreach_pow([bases], exponent)[0]
+        actual = _gems("_foreach_pow.Scalar")([bases.to(flag_gems.device)], exponent)[0]
+        _assert_pow_special_values(actual, expected)
+    for base in (lo.item(), hi.item(), float("inf")):
+        exponents = torch.tensor(
+            [float("inf"), -float("inf"), float("nan"), tiny.item()], dtype=one.dtype
+        )
+        expected = torch._foreach_pow(base, [exponents])[0]
+        actual = _gems("_foreach_pow.ScalarAndTensor")(
+            base, [exponents.to(flag_gems.device)]
+        )[0]
+        _assert_pow_special_values(actual, expected)
+    # The fp32 conversion cannot distinguish these neighboring large integer
+    # exponents, but signed-zero/infinity and negative unit results can.
+    exponents = torch.tensor(
+        [2**24, 2**24 + 1, -(2**24), -(2**24 + 1)], dtype=one.dtype
+    )
+    for base in (-0.0, -1.0, -float("inf")):
+        expected = torch._foreach_pow(base, [exponents])[0]
+        actual = _gems("_foreach_pow.ScalarAndTensor")(
+            base, [exponents.to(flag_gems.device)]
+        )[0]
+        _assert_pow_special_values(actual, expected)
 
 
 @pytest.mark.foreach_pow
