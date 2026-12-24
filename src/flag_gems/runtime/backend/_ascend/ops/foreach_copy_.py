@@ -33,11 +33,15 @@ Launch strategies:
     pipelined per-pair launches hide their host cost behind device work.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton import knobs as _knobs
 from triton.runtime import driver as _driver
+
+logger = logging.getLogger(__name__)
 
 _MAXDIM = 8
 _MAXSLOTS = 8
@@ -545,8 +549,9 @@ def _copy_pair(dst, src):
 
 
 def foreach_copy_(self, src, non_blocking=False):
+    logger.debug("GEMS_ASCEND FOREACH_COPY_")
     # Shared checked copy path keeps pointer metadata in kernel arguments,
     # including across graph capture/replay and tensor-list shape changes.
-    from flag_gems.ops._foreach_copy import foreach_copy_
+    from flag_gems.ops._foreach_binary import foreach_copy_
 
     return foreach_copy_(self, src, non_blocking=non_blocking)

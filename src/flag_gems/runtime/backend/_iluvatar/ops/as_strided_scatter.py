@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 MAX_DIMS = tl.constexpr(8)
 BLOCK = 1024
@@ -326,6 +330,7 @@ def _fill_kernel(
 # entry point
 # ---------------------------------------------------------------------------
 def as_strided_scatter(self, src, size, stride, storage_offset=None):
+    logger.debug("GEMS_ILUVATAR AS_STRIDED_SCATTER")
     size = _to_int_list(size)
     stride = _to_int_list(stride)
     so = 0 if storage_offset is None else _to_int(storage_offset)

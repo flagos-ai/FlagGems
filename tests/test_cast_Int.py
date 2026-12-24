@@ -38,7 +38,7 @@ TARGET = torch.int32
 
 def make_input(shape, dtype):
     if dtype.is_floating_point:
-        return torch.randn(shape, device=flag_gems.device, dtype=dtype)
+        return utils.randn(shape, device=flag_gems.device, dtype=dtype)
     return torch.randint(-512, 512, shape, device=flag_gems.device).to(dtype)
 
 
@@ -91,7 +91,13 @@ def test_cast_Int_strided(dtype, layout):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
 @pytest.mark.parametrize("layout", ["contiguous", "transpose", "slice"])
 def test_cast_Int_dense_extra(dtype, layout):
-    x = torch.randn((3, 4, 5), device=flag_gems.device, dtype=dtype)
+    if flag_gems.vendor_name == "enflame" and dtype == torch.complex64:
+        pytest.skip(
+            "aten::_cast_Int on complex64 SIGABRTs on enflame GCU "
+            "(torch_gcu to(int32)/copy_ Check failed); native reference is "
+            "unavailable, so --ref cpu cannot avoid it"
+        )
+    x = utils.randn((3, 4, 5), device=flag_gems.device, dtype=dtype)
     if layout == "transpose":
         x = x.transpose(0, 2)
     elif layout == "slice":

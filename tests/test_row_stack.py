@@ -137,7 +137,13 @@ def test_row_stack_memory_format(shape, memory_format, dtype):
 
 
 @pytest.mark.row_stack
-@pytest.mark.parametrize("dtype", [torch.float32, torch.int32])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.float32,
+        torch.int32,
+    ],
+)
 def test_row_stack_mixed_dtype_promotion(dtype):
     """Mixed dtypes follow ATen's type promotion instead of being rejected."""
     use_cpu_reference = flag_gems.vendor_name == "iluvatar" and dtype == torch.float32
@@ -148,8 +154,13 @@ def test_row_stack_mixed_dtype_promotion(dtype):
     else:
         a = torch.randint(0, 100, (3, 4), dtype=dtype, device=flag_gems.device)
         b = torch.randint(0, 100, (2, 4), dtype=other, device=flag_gems.device)
-    ref_a = a.cpu() if use_cpu_reference else utils.to_reference(a)
-    ref_b = b.cpu() if use_cpu_reference else utils.to_reference(b)
+    if (
+        flag_gems.vendor_name == "iluvatar" and dtype == torch.float32
+    ) or use_cpu_reference:
+        ref_a, ref_b = a.cpu(), b.cpu()
+    else:
+        ref_a = utils.to_reference(a)
+        ref_b = utils.to_reference(b)
 
     ref_out = torch.row_stack([ref_a, ref_b])
     res_out = flag_gems.row_stack([a, b])
@@ -157,6 +168,8 @@ def test_row_stack_mixed_dtype_promotion(dtype):
     if use_cpu_reference:
         assert res_out.device == a.device
     assert res_out.dtype == ref_out.dtype
+    assert res_out.device == a.device
+    assert res_out.shape == ref_out.shape
     utils.gems_assert_equal(res_out, ref_out)
 
 
@@ -195,6 +208,8 @@ def test_row_stack_out_memory_format(shape, memory_format, dtype):
     ATen keeps the out tensor's layout when it is already the derived format,
     and re-imposes the derived format when the shape had to be resized.
     """
+    if flag_gems.vendor_name == "ascend" and memory_format != torch.contiguous_format:
+        pytest.skip("Ascend supports only contiguous/preserve input memory formats")
     if (
         flag_gems.vendor_name == "kunlunxin"
         and memory_format != torch.contiguous_format
@@ -298,16 +313,17 @@ def test_row_stack_out_dtype_cast():
 
     assert ret is out
     assert out.dtype == torch.float64
+    assert out.device == inp[0].device
     utils.gems_assert_equal(out, ref_out)
 
 
 @pytest.mark.row_stack_out
 def test_row_stack_out_non_castable_dtype_raises():
-    """Matching ATen, an impossible cast raises TypeError."""
+    """An impossible cast is rejected (exception class varies by backend)."""
     inp = [torch.randn((2, 3), device=flag_gems.device) for _ in range(2)]
     out = torch.empty((4, 3), dtype=torch.int32, device=flag_gems.device)
 
-    with pytest.raises(TypeError):
+    with pytest.raises((TypeError, RuntimeError)):
         flag_gems.row_stack_out(inp, out=out)
 
 

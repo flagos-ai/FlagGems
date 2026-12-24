@@ -59,7 +59,7 @@ def mul_func_scalar(x, y):
 
 
 def mul(A, B):
-    logger.debug("GEMS_ENFLAME MUL")
+    logger.debug("GEMS_ENFLAME_GCU300 MUL")
     if _is_float64_scalar(A, B):
         device = A.device if isinstance(A, torch.Tensor) else B.device
         A_cpu = A.cpu() if isinstance(A, torch.Tensor) else A
@@ -82,7 +82,7 @@ def mul(A, B):
 
 
 def mul_(A, B):
-    logger.debug("GEMS_ENFLAME MUL_")
+    logger.debug("GEMS_ENFLAME_GCU300 MUL_")
     if _is_float64_scalar(A, B):
         A_cpu = A.cpu()
         B_cpu = B.cpu() if isinstance(B, torch.Tensor) else B

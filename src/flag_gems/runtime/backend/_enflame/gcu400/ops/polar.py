@@ -18,8 +18,10 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.polar import _validate_polar_inputs, linear_offset, sum_to_shape
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
+from flag_gems.utils import libentry, tl_extra_shim
+from flag_gems.utils.shape_utils import broadcast_shapes
 
 from ..utils.pointwise_dynamic import CodeGenConfig, pointwise_dynamic
 
@@ -183,13 +185,7 @@ def polar_kernel(abs, angle):
     return real, imag
 
 
-def polar(abs, angle):
-    logger.debug("GEMS_ENFLAME POLAR")
-    if not _polar_flat_applicable(abs, angle):
-        output = torch.empty((*abs.shape, 2), dtype=abs.dtype, device=abs.device)
-        polar_kernel(abs, angle, out0=output[..., 0], out1=output[..., 1])
-        return torch.view_as_complex(output)
-
+def _polar_flat_forward(abs, angle):
     num_pairs = abs.numel()
     output = torch.empty((*abs.shape, 2), dtype=abs.dtype, device=abs.device)
     if num_pairs == 0:
@@ -223,3 +219,98 @@ def polar(abs, angle):
             logger.warning(
                 "polar flat kernel launch failed (attempt %d): %s", attempt + 1, exc
             )
+
+
+def polar_forward(abs, angle, shape):
+    if not _polar_flat_applicable(abs, angle):
+        output = torch.empty((*shape, 2), dtype=abs.dtype, device=abs.device)
+        if output.numel():
+            polar_kernel(abs, angle, out0=output[..., 0], out1=output[..., 1])
+        return torch.view_as_complex(output)
+    return _polar_flat_forward(abs, angle)
+
+
+def polar(abs, angle):
+    logger.debug("GEMS_ENFLAME_GCU400 POLAR")
+    _validate_polar_inputs(abs, angle)
+    if torch.is_grad_enabled() and (abs.requires_grad or angle.requires_grad):
+        return PolarFunction.apply(abs, angle)
+    return polar_forward(abs, angle, broadcast_shapes([abs.shape, angle.shape]))
+
+
+@triton.jit
+def _polar_backward_kernel(
+    A,
+    T,
+    GR,
+    GI,
+    DA,
+    DT,
+    N: tl.constexpr,
+    SH: tl.constexpr,
+    AS: tl.constexpr,
+    TS: tl.constexpr,
+    GRS: tl.constexpr,
+    GIS: tl.constexpr,
+    B: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    ar = tl.arange(0, B)
+    num_blocks = (N + B - 1) // B
+    for block_id in tl.range(pid, num_blocks, num_progs):
+        index = block_id * B + ar
+        mask = index < N
+        a = tl.load(A + linear_offset(index, SH, AS), mask, other=0)
+        t = tl.load(T + linear_offset(index, SH, TS), mask, other=0)
+        cosine, sine = (tl_extra_shim.cos(t), tl_extra_shim.sin(t))
+        gr = tl.load(GR + linear_offset(index, SH, GRS), mask, other=0)
+        gi = tl.load(GI + linear_offset(index, SH, GIS), mask, other=0)
+        sign = tl.where(a > 0, 1, tl.where(a < 0, -1, 0))
+        da = (gr * cosine + gi * sine) * sign
+        dt = a * (gi * cosine - gr * sine)
+        tl.store(DA + index, da, mask)
+        tl.store(DT + index, dt, mask)
+
+
+def polar_backward(radius, angle, grad):
+    _validate_polar_inputs(radius, angle)
+    shape = tuple(grad.shape)
+    a, t = (radius.expand(shape), angle.expand(shape))
+    gr, gi = (grad.real, grad.imag)
+    da = torch.empty(shape, dtype=radius.dtype, device=radius.device)
+    dt = torch.empty(shape, dtype=angle.dtype, device=angle.device)
+    if grad.numel():
+        with torch_device_fn.device(radius.device):
+            grid = min(triton.cdiv(grad.numel(), 256), 65535)
+            _polar_backward_kernel[(grid,)](
+                a,
+                t,
+                gr,
+                gi,
+                da,
+                dt,
+                grad.numel(),
+                shape,
+                tuple(a.stride()),
+                tuple(t.stride()),
+                tuple(gr.stride()),
+                tuple(gi.stride()),
+                256,
+                enable_fp_fusion=False,
+            )
+    return (sum_to_shape(da, radius.shape), sum_to_shape(dt, angle.shape))
+
+
+class PolarFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, radius, angle):
+        ctx.save_for_backward(radius, angle)
+        return polar_forward(
+            radius, angle, broadcast_shapes([radius.shape, angle.shape])
+        )
+
+    @staticmethod
+    def backward(ctx, grad):
+        radius, angle = ctx.saved_tensors
+        return polar_backward(radius, angle, grad)

@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _NUM_WARPS = 4
@@ -408,6 +412,7 @@ def _tensor_list(a_list, b_list):
 
 
 def foreach_clamp_max_list(self, other):
+    logger.debug("GEMS_METAX FOREACH_CLAMP_MAX_LIST")
     if isinstance(self, torch.Tensor):
         self = [self]
     if isinstance(other, torch.Tensor):

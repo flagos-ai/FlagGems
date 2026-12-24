@@ -24,6 +24,8 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable_to, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 
+from .gemm_common import addmm_gemv_nn, addmm_gemv_nt
+
 # Reuse the warp-specialized mm building blocks.  addmm is a single GEMM with
 # a bias epilogue, so it shares the tuned 256x256x64 tile pipeline, the
 # column-panel rasterization and the TLE producer with mm; only the consumer
@@ -36,6 +38,9 @@ from .mm import (  # noqa: E402
     _WS_PANEL_WIDTH,
     _WS_STAGES,
     TLE_WS_ON,
+    _ws_bias_tile_fits,
+    _ws_descriptor_pre_hook,
+    _ws_full_panel,
     _ws_mm_producer,
     _ws_rasterization_2d_column,
 )
@@ -82,7 +87,6 @@ _ADDMM_TLE_ON = (
     and is_tle_supported(_ADDMM_TLE_PRIMITIVES)
 )
 
-
 EXPAND_CONFIG_FILENAME = os.path.normpath(
     os.path.join(os.path.dirname(__file__), "..", "addmm_mthreads_expand.yaml")
 )
@@ -118,8 +122,442 @@ def _prepare_bias(bias, out):
         return bias, 0, bias.stride(0), True, False
     if bias_is_scalar:
         return bias, 0, 0, False, True
-    bias = bias.broadcast_to(out.shape)
+    if bias.shape != out.shape:
+        bias = bias.broadcast_to(out.shape)
     return bias, bias.stride(0), bias.stride(1), False, False
+
+
+def _launch_addmm_gemv(
+    bias,
+    mat1,
+    mat2,
+    out,
+    alpha,
+    beta,
+    *,
+    block_n,
+    block_k,
+    num_warps,
+    separate_rows,
+):
+    m, k = mat1.shape
+    n = mat2.shape[1]
+    if out is None:
+        out = torch.empty((m, n), dtype=mat1.dtype, device=mat1.device)
+    bias, stride_bias_m, stride_bias_n, _, _ = _prepare_bias(bias, out)
+    if separate_rows and n > 1 and mat2.is_contiguous():
+        # Adjacent columns in NN layout share the K loop and can reduce once.
+        kernel = addmm_gemv_nn
+        grid = lambda meta: (triton.cdiv(n, meta["BLOCK_N"]), m, 1)
+        row_as_batch = False
+    else:
+        kernel = addmm_gemv_nt
+        grid = lambda meta: (triton.cdiv(n, meta["BLOCK_N"]), m if separate_rows else 1)
+        row_as_batch = separate_rows
+
+    with torch_device_fn.device(mat1.device):
+        kernel[grid](
+            mat1,
+            mat2,
+            bias,
+            out,
+            alpha,
+            beta,
+            mat1.stride(0) if row_as_batch else 0,
+            mat1.stride(0),
+            mat1.stride(1),
+            0,
+            mat2.stride(0),
+            mat2.stride(1),
+            stride_bias_m if row_as_batch else 0,
+            stride_bias_m,
+            stride_bias_n,
+            out.stride(0) if row_as_batch else 0,
+            out.stride(0),
+            out.stride(1),
+            M=1 if row_as_batch else m,
+            N=n,
+            K=k,
+            BATCH=1,
+            LOGICAL_M=m,
+            DEFAULT_BLOCK_N=block_n,
+            DEFAULT_BLOCK_K=block_k,
+            DEFAULT_WARPS=num_warps,
+            FUSE_BIAS=True,
+            BETA_ZERO=float(beta) == 0.0,
+        )
+    return out
+
+
+def _gemv_config(bias, mat1, mat2, out):
+    m, k = mat1.shape
+    n = mat2.shape[1]
+    row_gemv = (3 <= m <= 256 and 1 <= n <= 4) or (3 <= m <= 16384 and n == 1)
+    if not (1 <= m <= 2 or row_gemv):
+        return None
+    trans_b = mat2.stride() == (1, k)
+    if not (
+        mat1.dtype in (torch.float16, torch.bfloat16)
+        and mat2.dtype == mat1.dtype
+        and bias.dtype == mat1.dtype
+        and mat1.device == mat2.device == bias.device
+        and mat1.stride() == (k, 1)
+        and (mat2.is_contiguous() or trans_b)
+    ):
+        return None
+    if out is not None and not (
+        out.dtype == mat1.dtype
+        and out.device == mat1.device
+        and out.shape == (m, n)
+        and out.is_contiguous()
+        and _out_is_disjoint(out, bias, mat1, mat2)
+    ):
+        return None
+
+    # For a narrow output, each row has enough arithmetic to run independently.
+    # Use the GEMV batch dimension as the row index and share a single B matrix.
+    if row_gemv and 256 <= k <= 16384:
+        if m >= 1024:
+            return (1, min(2048, triton.next_power_of_2(k)), 4, True)
+        return (1, min(4096, triton.next_power_of_2(k)), 8, True)
+    if 1 <= m <= 2 and 0 < n <= 4096 and 64 <= k <= 16384:
+        reduction_tile = triton.next_power_of_2(k)
+        if n <= 4:
+            # A single long row and just a few columns leave at most four
+            # programs. Use more warps to reduce K in one iteration.
+            if m == 1 and k > 8192:
+                return (1, reduction_tile, 16, False)
+            return (1, min(4096, reduction_tile), 8, False)
+        if k <= 512:
+            return (16, reduction_tile, 4, False)
+        if trans_b and n <= 64:
+            return (1, min(2048, reduction_tile), 4, False)
+        if trans_b and m == 1 and n <= 256:
+            return (1, min(1024, reduction_tile), 2, False)
+        if n <= 64:
+            return (1, min(4096, reduction_tile), 8, False)
+        # Group columns for wider row-major B matrices.
+        return (4, min(512, reduction_tile), 4, False)
+    return None
+
+
+def _out_is_disjoint(out, *inputs):
+    return out is None or all(not torch._C._overlaps(out, tensor) for tensor in inputs)
+
+
+_SMALL_M_BM = tl.constexpr(64)
+_SMALL_M_BN = tl.constexpr(64)
+
+
+@triton.jit
+def _small_m_bm64_bn64_bk64_s2_consumer(
+    a_reader,
+    b_reader,
+    bias,
+    out,
+    pid_m,
+    pid_n,
+    alpha,
+    beta,
+    stride_bias_m,
+    stride_bias_n,
+    stride_out_m,
+    stride_out_n,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K_TILES: tl.constexpr,
+    TRANS_B: tl.constexpr,
+    BIAS_IS_VECTOR: tl.constexpr,
+    BIAS_IS_SCALAR: tl.constexpr,
+    BETA_ZERO: tl.constexpr,
+):
+    accumulator = tl.zeros((_SMALL_M_BM, _SMALL_M_BN), dtype=tl.float32)
+    for k_iter in tl.range(0, K_TILES, num_stages=1):
+        a_ready = a_reader.wait(k_iter)
+        b_ready = b_reader.wait(k_iter)
+        # A single SQMMA per tile keeps the loop-carried accumulator layout consistent.
+        accumulator = tle.gpu.wgmma(
+            a_ready.slot.a, b_ready.slot.b, accumulator, trans_b=TRANS_B
+        )
+        accumulator = tle.gpu.wgmma_wait(0, accumulator)
+        a_reader.release(k_iter)
+        b_reader.release(k_iter)
+
+    rows = pid_m * _SMALL_M_BM + tl.arange(0, _SMALL_M_BM)
+    columns = pid_n * _SMALL_M_BN + tl.arange(0, _SMALL_M_BN)
+    mask = (rows[:, None] < M) & (columns[None, :] < N)
+    if BETA_ZERO:
+        output = accumulator * alpha
+    else:
+        if BIAS_IS_SCALAR:
+            bias_tile = tl.load(bias).to(tl.float32)
+        elif BIAS_IS_VECTOR:
+            bias_tile = tl.load(
+                bias + columns * stride_bias_n,
+                mask=columns < N,
+                other=0.0,
+            ).to(tl.float32)[None, :]
+        else:
+            bias_tile = tl.load(
+                bias + rows[:, None] * stride_bias_m + columns[None, :] * stride_bias_n,
+                mask=mask,
+                other=0.0,
+            ).to(tl.float32)
+        output = accumulator * alpha + bias_tile * beta
+    tl.store(
+        out + rows[:, None] * stride_out_m + columns[None, :] * stride_out_n,
+        output.to(out.dtype.element_ty),
+        mask=mask,
+    )
+
+
+@libentry()
+@triton.jit(do_not_specialize=["alpha", "beta"])
+def _addmm_bm64_bn64_bk64_s2_small_m_ws_kernel(
+    a_desc,
+    b_desc,
+    bias,
+    out,
+    alpha,
+    beta,
+    stride_bias_m,
+    stride_bias_n,
+    stride_out_m,
+    stride_out_n,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    NUM_SLOTS: tl.constexpr,
+    TRANS_B: tl.constexpr,
+    BIAS_IS_VECTOR: tl.constexpr,
+    BIAS_IS_SCALAR: tl.constexpr,
+    BETA_ZERO: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    b_rows: tl.constexpr = _SMALL_M_BN if TRANS_B else BLOCK_K
+    b_columns: tl.constexpr = BLOCK_K if TRANS_B else _SMALL_M_BN
+    a_smem = tle.gpu.alloc(
+        (NUM_SLOTS, _SMALL_M_BM, BLOCK_K),
+        dtype=a_desc.dtype,
+        scope=tle.gpu.smem,
+        nv_mma_shared_layout=True,
+    )
+    b_smem = tle.gpu.alloc(
+        (NUM_SLOTS, b_rows, b_columns),
+        dtype=b_desc.dtype,
+        scope=tle.gpu.smem,
+        nv_mma_shared_layout=True,
+    )
+    a_pipe = tle.pipe(
+        capacity=NUM_SLOTS,
+        scope="cta",
+        name="addmm_small_m_bm64_bn64_bk64_s2_a",
+        a=a_smem,
+    )
+    b_pipe = tle.pipe(
+        capacity=NUM_SLOTS,
+        scope="cta",
+        name="addmm_small_m_bm64_bn64_bk64_s2_b",
+        b=b_smem,
+    )
+    k_tiles: tl.constexpr = tl.cdiv(K, BLOCK_K)
+    tle.gpu.warp_specialize(
+        [
+            (
+                _small_m_bm64_bn64_bk64_s2_consumer,
+                (
+                    a_pipe.reader(),
+                    b_pipe.reader(),
+                    bias,
+                    out,
+                    pid_m,
+                    pid_n,
+                    alpha,
+                    beta,
+                    stride_bias_m,
+                    stride_bias_n,
+                    stride_out_m,
+                    stride_out_n,
+                    M,
+                    N,
+                    k_tiles,
+                    TRANS_B,
+                    BIAS_IS_VECTOR,
+                    BIAS_IS_SCALAR,
+                    BETA_ZERO,
+                ),
+            ),
+            (
+                _ws_mm_producer,
+                (
+                    a_pipe.writer(),
+                    b_pipe.writer(),
+                    a_desc,
+                    b_desc,
+                    K,
+                    pid_m,
+                    pid_n,
+                    _SMALL_M_BM,
+                    _SMALL_M_BN,
+                    BLOCK_K,
+                    TRANS_B,
+                    False,
+                    False,
+                ),
+            ),
+        ],
+        worker_num_warps=[4],
+        worker_num_regs=[24],
+    )
+
+
+def _addmm_small_m_descriptor_hook(args):
+    block_k = args["BLOCK_K"]
+    args["a_desc"].block_shape = [64, block_k]
+    args["b_desc"].block_shape = [64, block_k] if args["TRANS_B"] else [block_k, 64]
+
+
+if _ADDMM_TLE_ON:
+    _addmm_small_m_tuned_kernel = libentry()(
+        libtuner(
+            configs=[
+                triton.Config(
+                    {"BLOCK_K": 64, "NUM_SLOTS": 2},
+                    num_warps=8,
+                    num_stages=2,
+                    pre_hook=_addmm_small_m_descriptor_hook,
+                )
+            ],
+            key=[
+                "M",
+                "N",
+                "K",
+                "TRANS_B",
+                "BIAS_IS_VECTOR",
+                "BIAS_IS_SCALAR",
+                "BETA_ZERO",
+            ],
+            flagtune_op_name="addmm",
+            flagtune_expand_op_name="addmm_mthreads_small_m_ws",
+            flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
+            flagtune_pre_hook=_addmm_small_m_descriptor_hook,
+            flagtune_op_id="flaggems/addmm",
+            flagtune_variant="small_m_ws",
+            policy="flagtune",
+            use_cuda_graph=True,
+            rep=5,
+        )(_addmm_bm64_bn64_bk64_s2_small_m_ws_kernel.fn)
+    )
+
+
+def _launch_addmm_bm64_bn64_bk64_s2_small_m_ws(
+    bias,
+    mat1,
+    mat2,
+    out,
+    alpha,
+    beta,
+):
+    m, k = mat1.shape
+    n = mat2.shape[1]
+    if out is None:
+        out = torch.empty((m, n), dtype=mat1.dtype, device=mat1.device)
+    bias, stride_bias_m, stride_bias_n, bias_is_vector, bias_is_scalar = _prepare_bias(
+        bias, out
+    )
+    trans_b = mat2.stride(0) == 1 and mat2.stride(1) == k
+    # Keep graph tuning on narrow outputs with at most four column tiles.
+    # Repeated MUSA graph replay of the wide catalog path can fault even with
+    # its original single configuration, while the ordinary launch is valid.
+    kernel = _addmm_small_m_tuned_kernel
+    launch_config = {}
+    if n > 256:
+        kernel = _addmm_bm64_bn64_bk64_s2_small_m_ws_kernel
+        launch_config = dict(BLOCK_K=64, NUM_SLOTS=2, num_warps=8, num_stages=2)
+    a_desc = TensorDescriptor.from_tensor(mat1, [64, 64])
+    if trans_b:
+        b_desc = TensorDescriptor(mat2, [n, k], [k, 1], [64, 64])
+    else:
+        b_desc = TensorDescriptor.from_tensor(mat2, [64, 64])
+    with torch_device_fn.device(mat1.device):
+        kernel[(triton.cdiv(n, 64), triton.cdiv(m, 64))](
+            a_desc,
+            b_desc,
+            bias,
+            out,
+            alpha,
+            beta,
+            stride_bias_m,
+            stride_bias_n,
+            out.stride(0),
+            out.stride(1),
+            M=m,
+            N=n,
+            K=k,
+            TRANS_B=trans_b,
+            BIAS_IS_VECTOR=bias_is_vector,
+            BIAS_IS_SCALAR=bias_is_scalar,
+            BETA_ZERO=float(beta) == 0.0,
+            enable_backend_opt=True,
+            disable_max_ilp_scheduler=True,
+            **launch_config,
+        )
+    return out
+
+
+def _small_m_tle_eligible(bias, mat1, mat2, out):
+    m, k = mat1.shape
+    n = mat2.shape[1]
+    if (
+        not _ADDMM_TLE_ON
+        or mat2.shape[0] != k
+        or not (16 <= m <= 512 and 16 <= n <= 4096 and 512 <= k <= 8192)
+        or mat1.dtype not in (torch.float16, torch.bfloat16)
+        or mat2.dtype != mat1.dtype
+        or bias.dtype != mat1.dtype
+        or bias.device != mat1.device
+        or mat2.device != mat1.device
+        or mat1.device.type != "musa"
+        or mat1.stride() != (k, 1)
+    ):
+        return False
+
+    trans_b = mat2.stride() == (1, k)
+    if not (trans_b or mat2.stride() == (n, 1)):
+        return False
+    # TME requires 16-byte base addresses and 4-byte leading strides for
+    # half-precision descriptors. A dense view can still have an offset base.
+    if k % 2 or (not trans_b and n % 2) or mat1.data_ptr() % 16 or mat2.data_ptr() % 16:
+        return False
+
+    # A short M grid benefits from the smaller tile. For more M tiles,
+    # bound K and N so larger row-major problems retain the wider pipeline.
+    if m > 128 and (
+        k > 2048 or not (64 < n <= 512 or (trans_b and m <= 256 and n > 512))
+    ):
+        return False
+
+    # Wide S5000 BF16 NT graphs can fault on a partial row tile after
+    # the first tile. Keep those layouts on the generic ADDMM path.
+    if (
+        trans_b
+        and n > 256
+        and m > 64
+        and m % 64
+        and mat1.dtype == torch.bfloat16
+        and torch_device_fn.get_device_name(mat1.device) == "MTT S5000"
+    ):
+        return False
+
+    return out is None or (
+        out.dtype == mat1.dtype
+        and out.device == mat1.device
+        and out.shape == (m, n)
+        and out.is_contiguous()
+        and _out_is_disjoint(out, bias, mat1, mat2)
+    )
 
 
 @libentry()
@@ -141,7 +579,26 @@ def _prepare_bias(bias, out):
             num_warps=4,
         ),
     ],
-    key=["M", "N", "K"],
+    key=[
+        "M",
+        "N",
+        "K",
+        "stride_am",
+        "stride_ak",
+        "stride_bk",
+        "stride_bn",
+        "stride_im",
+        "stride_in",
+        "stride_cm",
+        "stride_cn",
+        "BETA_ZERO",
+    ],
+    flagtune_op_name="addmm",
+    flagtune_expand_op_name="addmm_mthreads_fma",
+    flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
+    flagtune_op_id="flaggems/addmm",
+    flagtune_variant="fma",
+    policy="flagtune",
     warmup=5,
     rep=5,
 )
@@ -169,6 +626,7 @@ def addmm_kernel(
     BLOCK_SIZE_K: tl.constexpr,
     BIAS_IS_VECTOR: tl.constexpr,
     BIAS_IS_SCALAR: tl.constexpr,
+    BETA_ZERO: tl.constexpr,
     IS_FP64: tl.constexpr = False,
 ):
     pid_m = ext.program_id(0)
@@ -205,21 +663,23 @@ def addmm_kernel(
     offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     c_ptrs = c_ptr + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
     c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
-    if BIAS_IS_VECTOR:
-        bias = tl.load(
-            i_ptr + stride_in * offs_cn,
-            mask=offs_cn < N,
-            other=0.0,
-        )[None, :]
-    elif BIAS_IS_SCALAR:
-        bias = tl.load(i_ptr)
+    if BETA_ZERO:
+        result = accumulator * alpha
     else:
-        i_ptrs = i_ptr + stride_im * offs_cm[:, None] + stride_in * offs_cn[None, :]
-        bias = tl.load(i_ptrs, mask=c_mask, other=0.0)
+        if BIAS_IS_VECTOR:
+            bias = tl.load(
+                i_ptr + stride_in * offs_cn,
+                mask=offs_cn < N,
+                other=0.0,
+            )[None, :]
+        elif BIAS_IS_SCALAR:
+            bias = tl.load(i_ptr)
+        else:
+            i_ptrs = i_ptr + stride_im * offs_cm[:, None] + stride_in * offs_cn[None, :]
+            bias = tl.load(i_ptrs, mask=c_mask, other=0.0)
+        result = accumulator * alpha + bias * beta
 
-    accumulator = accumulator * alpha + bias * beta
-    c = accumulator.to(c_ptr.dtype.element_ty)
-    tl.store(c_ptrs, c, mask=c_mask)
+    tl.store(c_ptrs, result.to(c_ptr.dtype.element_ty), mask=c_mask)
 
 
 def addmm_fma(bias, mat1, mat2, *, beta=1, alpha=1, out=None):
@@ -244,14 +704,15 @@ def addmm_fma(bias, mat1, mat2, *, beta=1, alpha=1, out=None):
         out = torch.empty((M, N), device=mat1.device, dtype=mat1.dtype)
     else:
         assert out.shape == (M, N), "Incompatible output shape"
+    beta_zero = float(beta) == 0.0
     bias_is_vector = bias.ndim == 1 and bias.shape[0] == N
     bias_is_scalar = not bias_is_vector and bias.numel() == 1
-    if bias_is_vector:
-        bias_stride_m = 0
-        bias_stride_n = bias.stride(0)
-    elif bias_is_scalar:
+    if beta_zero or bias_is_scalar:
         bias_stride_m = 0
         bias_stride_n = 0
+    elif bias_is_vector:
+        bias_stride_m = 0
+        bias_stride_n = bias.stride(0)
     else:
         bias = bias.broadcast_to(out.shape).contiguous()
         bias_stride_m = bias.stride(0)
@@ -282,6 +743,7 @@ def addmm_fma(bias, mat1, mat2, *, beta=1, alpha=1, out=None):
             out.stride(1),
             BIAS_IS_VECTOR=bias_is_vector,
             BIAS_IS_SCALAR=bias_is_scalar,
+            BETA_ZERO=beta_zero,
             IS_FP64=mat1.dtype == torch.float64,
         )
     return out
@@ -510,6 +972,24 @@ def addmm_sqmma_descriptor_pre_hook(nargs):
     nargs["c_desc"].block_shape = [nargs["BLOCK_SIZE_M"], nargs["BLOCK_SIZE_N"]]
 
 
+def _prune_addmm_sqmma_configs(configs, named_args, **kwargs):
+    a = named_args["a_desc"].base
+    if (
+        a.dtype != torch.bfloat16
+        or torch_device_fn.get_device_name(a.device) != "MTT S5000"
+    ):
+        return configs
+    return [
+        config
+        for config in configs
+        if a.element_size()
+        * config.num_stages
+        * config.kwargs["BLOCK_SIZE_K"]
+        * (config.kwargs["BLOCK_SIZE_M"] + config.kwargs["BLOCK_SIZE_N"])
+        <= 192 * 1024
+    ]
+
+
 @libentry()
 @libtuner(
     configs=[
@@ -532,14 +1012,17 @@ def addmm_sqmma_descriptor_pre_hook(nargs):
             pre_hook=addmm_sqmma_descriptor_pre_hook,
         ),
     ],
-    key=["M", "N", "K"],
-    strategy=["default", "default", "default"],
+    key=["M", "N", "K", "stride_im", "stride_in", "BETA_ZERO"],
     warmup=5,
     rep=5,
     flagtune_op_name="addmm",
-    flagtune_expand_op_name="addmm_sqmma",
+    prune_configs_by={"early_config_prune": _prune_addmm_sqmma_configs},
+    flagtune_expand_op_name="addmm_mthreads_sqmma",
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
     flagtune_pre_hook=addmm_sqmma_descriptor_pre_hook,
+    flagtune_op_id="flaggems/addmm",
+    flagtune_variant="sqmma",
+    policy="flagtune",
 )
 @triton.jit(do_not_specialize=["alpha", "beta"])
 def addmm_sqmma_kernel(
@@ -560,6 +1043,7 @@ def addmm_sqmma_kernel(
     BLOCK_SIZE_K: tl.constexpr,
     BIAS_IS_VECTOR: tl.constexpr,
     BIAS_IS_SCALAR: tl.constexpr,
+    BETA_ZERO: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
@@ -579,19 +1063,24 @@ def addmm_sqmma_kernel(
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
-    if BIAS_IS_VECTOR:
-        bias = tl.load(
-            bias_ptr + offs_n * stride_in,
-            mask=offs_n < N,
-            other=0.0,
-        )[None, :]
-    elif BIAS_IS_SCALAR:
-        bias = tl.load(bias_ptr)
+    if BETA_ZERO:
+        result = alpha * accumulator
     else:
-        bias_ptrs = bias_ptr + offs_m[:, None] * stride_im + offs_n[None, :] * stride_in
-        bias = tl.load(bias_ptrs, mask=mask, other=0.0)
-    result = (alpha * accumulator + beta * bias).to(c_desc.dtype)
-    tl.store_tensor_descriptor(c_desc, [offs_am, offs_bn], result)
+        if BIAS_IS_VECTOR:
+            bias = tl.load(
+                bias_ptr + offs_n * stride_in,
+                mask=offs_n < N,
+                other=0.0,
+            )[None, :]
+        elif BIAS_IS_SCALAR:
+            bias = tl.load(bias_ptr)
+        else:
+            bias_ptrs = (
+                bias_ptr + offs_m[:, None] * stride_im + offs_n[None, :] * stride_in
+            )
+            bias = tl.load(bias_ptrs, mask=mask, other=0.0)
+        result = alpha * accumulator + beta * bias
+    tl.store_tensor_descriptor(c_desc, [offs_am, offs_bn], result.to(c_desc.dtype))
 
 
 def addmm_sqmma(mat1, mat2, bias, elem_type, alpha, beta, M, N, K, out=None):
@@ -638,6 +1127,7 @@ def addmm_sqmma(mat1, mat2, bias, elem_type, alpha, beta, M, N, K, out=None):
         str(a_type).split(".")[-1],
         BIAS_IS_VECTOR=bias_is_vector,
         BIAS_IS_SCALAR=bias_is_scalar,
+        BETA_ZERO=float(beta) == 0.0,
     )
     return out
 
@@ -671,6 +1161,7 @@ def _ws_addmm_consumer(
     block_k: tl.constexpr,
     BIAS_IS_VECTOR: tl.constexpr,
     BIAS_IS_SCALAR: tl.constexpr,
+    BETA_ZERO: tl.constexpr,
 ):
     offset_m = pid_m * block_m + tl.arange(0, block_m)
     offset_n = pid_n * block_n + tl.arange(0, block_n)
@@ -691,23 +1182,26 @@ def _ws_addmm_consumer(
         a_reader.release(k_iter)
         b_reader.release(k_iter)
 
-    if BIAS_IS_VECTOR:
-        bias = tl.load(
-            bias_ptr + offset_n * stride_in,
-            mask=offset_n < N,
-            other=0.0,
-        )[None, :]
-    elif BIAS_IS_SCALAR:
-        bias = tl.load(bias_ptr)
+    if BETA_ZERO:
+        result = alpha * acc
     else:
-        bias_ptrs = (
-            bias_ptr + offset_m[:, None] * stride_im + offset_n[None, :] * stride_in
-        )
-        bias = tl.load(bias_ptrs, mask=mask, other=0.0)
+        if BIAS_IS_VECTOR:
+            bias = tl.load(
+                bias_ptr + offset_n * stride_in,
+                mask=offset_n < N,
+                other=0.0,
+            )[None, :]
+        elif BIAS_IS_SCALAR:
+            bias = tl.load(bias_ptr)
+        else:
+            bias_ptrs = (
+                bias_ptr + offset_m[:, None] * stride_im + offset_n[None, :] * stride_in
+            )
+            bias = tl.load(bias_ptrs, mask=mask, other=0.0)
+        result = alpha * acc + beta * bias
 
-    result = (alpha * acc + beta * bias).to(c_ptr.dtype.element_ty)
     c_block_ptr = c_ptr + N * offset_m[:, None] + offset_n[None, :]
-    tl.store(c_block_ptr, result, mask=mask)
+    tl.store(c_block_ptr, result.to(c_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit
@@ -731,6 +1225,7 @@ def addmm_sqmma_ws_kernel(
     full_panel: tl.constexpr,
     BIAS_IS_VECTOR: tl.constexpr,
     BIAS_IS_SCALAR: tl.constexpr,
+    BETA_ZERO: tl.constexpr,
 ):
     raw_bx = tl.program_id(axis=0)
     raw_by = tl.program_id(axis=1)
@@ -783,6 +1278,7 @@ def addmm_sqmma_ws_kernel(
                     block_k,
                     BIAS_IS_VECTOR,
                     BIAS_IS_SCALAR,
+                    BETA_ZERO,
                 ),
             ),
             (
@@ -803,6 +1299,86 @@ def addmm_sqmma_ws_kernel(
         ],
         worker_num_warps=[4],
         worker_num_regs=[24],
+    )
+
+
+def _addmm_ws_candidates(configs, named_args, **kwargs):
+    args = {**named_args, **kwargs}
+    broadcast = args["BIAS_IS_VECTOR"] or args["BIAS_IS_SCALAR"]
+    if configs and not configs[0].kwargs:
+        bm, bn, bk, stages = (
+            (_WS_BLOCK_M, _WS_BLOCK_N, _WS_BLOCK_K, _WS_STAGES)
+            if broadcast
+            else (_WS_BIAS_BLOCK_M, _WS_BIAS_BLOCK_N, _WS_BIAS_BLOCK_K, _WS_BIAS_STAGES)
+        )
+        return [
+            triton.Config(
+                dict(
+                    block_m=bm,
+                    block_n=bn,
+                    block_k=bk,
+                    panel_width=_WS_PANEL_WIDTH,
+                    pipeline_stages=stages,
+                ),
+                num_warps=_WS_NUM_WARPS,
+                num_stages=stages,
+                pre_hook=_ws_descriptor_pre_hook,
+            )
+        ]
+
+    # A 2-D bias stages an additional output tile alongside the two TME rings.
+    itemsize = args["c_ptr"].element_size()
+    bias_bytes = itemsize if not broadcast and not args["BETA_ZERO"] else 0
+    # A full BF16 bias tile on S5000 faults during Graph replay with this
+    # two-stage SQMMA tile, across panel widths and both input layouts.
+    restrict_full_bias = (
+        bias_bytes
+        and args["c_ptr"].dtype == torch.bfloat16
+        and torch_device_fn.get_device_name(args["c_ptr"].device) == "MTT S5000"
+    )
+    return [
+        config
+        for config in configs
+        if _ws_bias_tile_fits(config.kwargs, itemsize, bias_bytes)
+        and not (
+            restrict_full_bias
+            and config.kwargs["block_m"] == 256
+            and config.kwargs["block_n"] == 256
+            and config.kwargs["block_k"] == 32
+            and config.kwargs["pipeline_stages"] == 2
+        )
+    ]
+
+
+if TLE_WS_ON:
+    addmm_ws_tuned_kernel = libentry()(
+        libtuner(
+            configs=[
+                triton.Config({}, num_warps=_WS_NUM_WARPS, num_stages=stages)
+                for stages in (_WS_STAGES, _WS_BIAS_STAGES)
+            ],
+            key=[
+                "M",
+                "N",
+                "K",
+                "stride_im",
+                "stride_in",
+                "BIAS_IS_VECTOR",
+                "BIAS_IS_SCALAR",
+                "BETA_ZERO",
+            ],
+            flagtune_op_name="addmm",
+            flagtune_expand_op_name="addmm_mthreads_ws",
+            flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
+            flagtune_pre_hook=_ws_descriptor_pre_hook,
+            flagtune_op_id="flaggems/addmm",
+            flagtune_variant="sqmma_ws",
+            policy="flagtune",
+            prune_configs_by={"early_config_prune": _addmm_ws_candidates},
+            disable_aabs=True,
+            use_cuda_graph=True,
+            rep=5,
+        )(triton.heuristics({"full_panel": _ws_full_panel})(addmm_sqmma_ws_kernel))
     )
 
 
@@ -828,37 +1404,22 @@ def addmm_sqmma_ws(mat1, mat2, bias, alpha, beta, M, N, K, out=None):
     if not mat2.is_contiguous():
         mat2 = mat2.contiguous()
     assert mat1.dtype == mat2.dtype, "Mat A and Mat B should have the same dtype"
-    if out is None:
+    # Tuning replays the kernel. Preserve aliased operands until the final launch.
+    destination = out
+    if out is None or not _out_is_disjoint(out, mat1, mat2, bias):
         out = torch.empty((M, N), dtype=mat1.dtype, device=device)
     bias, stride_im, stride_in, bias_is_vector, bias_is_scalar = _prepare_bias(
         bias, out
     )
-    # A full 2-D bias tile forces an epilogue layout conversion that needs one
-    # block_m x block_n staging buffer on top of the TME ring.  mm's 3-stage
-    # 256x256x64 ring already fills the 192 KiB part, so a broadcast bias keeps
-    # that tile while a full bias switches to a narrower, deeper-K ring that
-    # leaves room for the epilogue.
-    if bias_is_vector or bias_is_scalar:
-        block_m, block_n, block_k, stages = (
-            _WS_BLOCK_M,
-            _WS_BLOCK_N,
-            _WS_BLOCK_K,
-            _WS_STAGES,
-        )
-    else:
-        block_m, block_n, block_k, stages = (
-            _WS_BIAS_BLOCK_M,
-            _WS_BIAS_BLOCK_N,
-            _WS_BIAS_BLOCK_K,
-            _WS_BIAS_STAGES,
-        )
-    # The SQMMA consumer stores straight into a row-major buffer of the operand
-    # dtype, so `out` must already match the operands; callers gate on that.
-    desc_a = TensorDescriptor.from_tensor(mat1, [block_m, block_k])
-    desc_b = TensorDescriptor.from_tensor(mat2, [block_k, block_n])
-    grid = (triton.cdiv(N, block_n), triton.cdiv(M, block_m), 1)
+    desc_a = TensorDescriptor.from_tensor(mat1, [1, 1])
+    desc_b = TensorDescriptor.from_tensor(mat2, [1, 1])
+    grid = lambda meta: (
+        triton.cdiv(N, meta["block_n"]),
+        triton.cdiv(M, meta["block_m"]),
+        1,
+    )
     with torch_device_fn.device(mat1.device):
-        addmm_sqmma_ws_kernel[grid](
+        addmm_ws_tuned_kernel[grid](
             desc_a,
             desc_b,
             out,
@@ -870,17 +1431,13 @@ def addmm_sqmma_ws(mat1, mat2, bias, alpha, beta, M, N, K, out=None):
             beta,
             stride_im,
             stride_in,
-            block_m,
-            block_n,
-            block_k,
-            _WS_PANEL_WIDTH,
-            stages,
-            grid[0] % _WS_PANEL_WIDTH == 0,
-            bias_is_vector,
-            bias_is_scalar,
-            num_warps=_WS_NUM_WARPS,
-            num_stages=stages,
+            BIAS_IS_VECTOR=bias_is_vector,
+            BIAS_IS_SCALAR=bias_is_scalar,
+            BETA_ZERO=float(beta) == 0.0,
         )
+    if destination is not None and out is not destination:
+        destination.copy_(out)
+        return destination
     return out
 
 
@@ -2371,6 +2928,37 @@ def _addmm_impl(bias, mat1, mat2, out, beta, alpha):
     if _matches_core_half_dot_contract(bias, mat1, mat2, out, beta, alpha):
         return _launch_core_half_dot(bias, mat1, mat2, out)
 
+    gemv_config = _gemv_config(bias, mat1, mat2, out)
+    if gemv_config is not None:
+        block_n, block_k, num_warps, separate_rows = gemv_config
+        return _launch_addmm_gemv(
+            bias,
+            mat1,
+            mat2,
+            out,
+            alpha,
+            beta,
+            block_n=block_n,
+            block_k=block_k,
+            num_warps=num_warps,
+            separate_rows=separate_rows,
+        )
+
+    if _small_m_tle_eligible(bias, mat1, mat2, out):
+        return _launch_addmm_bm64_bn64_bk64_s2_small_m_ws(
+            bias,
+            mat1,
+            mat2,
+            out,
+            alpha,
+            beta,
+        )
+
+    # With few M rows and wide NT weights, the descriptor paths spend more
+    # time materializing B than the strided kernel spends reading it directly.
+    if 0 < M <= 128 and N >= 8192 and K >= 512 and mat2.stride() == (1, K):
+        return addmm_fma(bias, mat1, mat2, alpha=alpha, beta=beta, out=out)
+
     tle_result = try_addmm_tle(bias, mat1, mat2, out, beta, alpha)
     if tle_result is not None:
         return tle_result
@@ -2457,7 +3045,7 @@ def addmm_dtype_out(bias, mat1, mat2, out_dtype, *, beta=1, alpha=1, out):
     if bias.dtype != out_dtype and bias.dtype != mat1.dtype:
         raise RuntimeError("self dtype must match either out_dtype or mat1 dtype")
 
-    bias_c = bias.to(out_dtype)
+    bias_c = bias if float(beta) == 0.0 else bias.to(out_dtype)
     M, K = mat1.shape
     _, N = mat2.shape
     a_dtype = mat1.dtype
