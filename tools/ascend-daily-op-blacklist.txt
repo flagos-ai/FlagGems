@@ -403,7 +403,6 @@ tests/test_polygamma_backward.py  # Ascend polygamma forward drops autograd grap
 
 # --- Failures reproduced from daily run 50121173192 ---
 tests/test_cholesky_inverse_backward.py  # Forward kernel cannot compile on Ascend; cholesky_inverse forward is already excluded
-tests/test_cholesky_solve.py::test_cholesky_solve_backward_alternating_broadcast  # Native factor-gradient matmul rejects rank-7 operands
 
 # --- Ascend daily run 50660493616 ---
 tests/test_addcdiv.py::test_addcdiv_backward_broadcast_bfloat16_rounding  # BF16 backward differs by 1 ULP even against the CPU reference
