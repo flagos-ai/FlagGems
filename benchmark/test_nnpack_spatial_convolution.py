@@ -53,6 +53,11 @@ _KERNEL_PAD_STRIDE = [
 
 
 class NnpackSpatialConvolutionBenchmark(base.GenericBenchmark):
+    # aten::_nnpack_spatial_convolution is the NNPACK CPU engine, so the
+    # baseline runs on the host by construction; --kernel-check must verify the
+    # FlagGems candidate instead.
+    cpu_only_baseline = True
+
     DEFAULT_SHAPES = _DEFAULT_SHAPES
     DEFAULT_SHAPE_DESC = "N, C, H, W"
 

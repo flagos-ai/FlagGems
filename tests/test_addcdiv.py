@@ -226,13 +226,16 @@ def test_addcdiv_backward_single_input(required_input, dtype):
 
 
 @pytest.mark.addcdiv_backward
-@pytest.mark.skipif(
-    flag_gems.vendor_name in ("ascend", "enflame"),
-    reason="CUDA device profiling is unavailable on this backend",
-)
 def test_addcdiv_backward_fused_kernel_count():
     """The three addcdiv gradients are emitted by one Triton kernel."""
-    from torch.profiler import ProfilerActivity, profile
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "torch.profiler does not populate GCU device_time_total on enflame backend"
+        )
+    from torch.profiler import ProfilerActivity, profile, supported_activities
+
+    if ProfilerActivity.CUDA not in supported_activities():
+        pytest.skip("CUDA kernel profiling is unavailable")
 
     shape = (4096,)
     dtype = torch.float16
