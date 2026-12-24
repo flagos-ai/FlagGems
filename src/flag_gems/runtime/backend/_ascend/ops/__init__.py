@@ -192,6 +192,7 @@ from .flip import flip
 from .float_power_ import float_power_tensor_scalar_, float_power_tensor_tensor_
 from .float_power_scalar_tensor_out import float_power_scalar_tensor_out
 from .floor import floor
+from .floor_divide import floor_divide, floor_divide_
 from .floor_out import floor_out
 from .foreach_abs import foreach_abs
 from .foreach_abs_ import foreach_abs_
@@ -795,6 +796,8 @@ __all__ = [
     "float_power_tensor_scalar_",
     "float_power_tensor_tensor_",
     "floor",
+    "floor_divide",
+    "floor_divide_",
     "floor_out",
     "foreach_abs",
     "foreach_abs_",
