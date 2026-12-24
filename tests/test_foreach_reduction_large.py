@@ -64,3 +64,18 @@ def test_large_foreach_norm_multichunk_on_device():
     expected = torch._foreach_norm(reference, 2)
     for got, want in zip(actual, expected):
         utils.gems_assert_close(got, want, torch.float32)
+
+
+@pytest.mark.foreach_norm_scalar
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="KLX direct norm tile limit"
+)
+@pytest.mark.parametrize("delta", [-128, 128])
+def test_klx_foreach_norm_final_tile_limit(delta):
+    # Both lengths select the smallest 128-element tile. One more chunk
+    # than 2**20 would make the rounded final reduction exceed Triton's limit.
+    n = (1 << 27) + delta
+    x = torch.ones(n, dtype=torch.float32, device=flag_gems.device)
+    result = flag_gems._foreach_norm([x], 2)[0]
+    expected = torch.tensor(n**0.5, dtype=torch.float32)
+    utils.gems_assert_close(result.cpu(), expected, torch.float32)

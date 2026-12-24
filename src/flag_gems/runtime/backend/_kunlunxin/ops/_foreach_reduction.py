@@ -50,6 +50,7 @@ from flag_gems.ops._foreach_reduction import (
     _launch,
     _reduction_chunks,
 )
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import tl_extra_shim
 from flag_gems.utils.foreach import _device_meta, check_tensor_list, tl_dtype
 
@@ -629,38 +630,42 @@ def _norm_direct(
 
     in_dt = tl_dtype(in_dtype)
     chunks = n // block
+    # Bound the final tl.arange before allocating scratch or launching stage 1.
+    if chunks > (1 << 20):
+        return None
     warps = _norm_direct_warps(block)
-    if chunks == 1:
-        _norm_direct_final_kernel[(nt, 1)](
+    with torch_device_fn.device(device):
+        if chunks == 1:
+            _norm_direct_final_kernel[(nt, 1)](
+                *ptrs,
+                *out_ptrs,
+                in_dt,
+                in_dt,
+                block,
+                num_warps=warps,
+                **_NORM_DIRECT_OPTS,
+            )
+            return outs
+
+        partial = torch.empty(nt * chunks, dtype=torch.float32, device=device)
+        _norm_direct_stage1_kernel[(nt, chunks)](
             *ptrs,
-            *out_ptrs,
-            in_dt,
+            partial,
             in_dt,
             block,
+            chunks,
             num_warps=warps,
             **_NORM_DIRECT_OPTS,
         )
+        _norm_direct_finish_kernel[(nt,)](
+            partial,
+            *out_ptrs,
+            chunks,
+            in_dt,
+            triton.next_power_of_2(chunks),
+            num_warps=4,
+        )
         return outs
-
-    partial = torch.empty(nt * chunks, dtype=torch.float32, device=device)
-    _norm_direct_stage1_kernel[(nt, chunks)](
-        *ptrs,
-        partial,
-        in_dt,
-        block,
-        chunks,
-        num_warps=warps,
-        **_NORM_DIRECT_OPTS,
-    )
-    _norm_direct_finish_kernel[(nt,)](
-        partial,
-        *out_ptrs,
-        chunks,
-        in_dt,
-        triton.next_power_of_2(chunks),
-        num_warps=4,
-    )
-    return outs
 
 
 def _pow_sum_list(
