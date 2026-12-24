@@ -21,64 +21,88 @@ weight: 62
 
 # FlagGems PR Review
 
-## Prepare the PR
+This guide defines the human PR review workflow for FlagGems, how human review complements CI, and how reviewers operate the `$flaggems-pr-review` agent skill. Agent-specific execution rules and defect checklists live in the [review skill](https://github.com/flagos-ai/FlagGems/blob/master/.agents/skills/flaggems-pr-review/SKILL.md).
 
-- Open a draft and fill in the PR template. Describe the motivation or root cause, affected operators and backends, and any change to backward compatibility and the migration path. Link the issue or name the supporting maintainer as the template specifies. For a cross-backend design or a public API change, link the design discussion when available. Mark the PR ready for review when the description, code and tests are ready. [PR template](https://github.com/flagos-ai/FlagGems/blob/master/.github/PULL_REQUEST_TEMPLATE.md)
-- Keep the diff focused. For a bug fix, identify the smallest supported case that demonstrates the failure and ensure the regression test exercises that case. If adapting external code, record the source path and revision and preserve the applicable license and attribution.
-- Run `pre-commit run --all-files` and the relevant tests. Every operator change needs both numerical accuracy verification and performance benchmarking. Attach commands, results, tested commits and environment details, and disclose gaps in hardware or case coverage. If an agent helped prepare the PR, use the template's **Agent details** field to record the assistance and what a person verified.
+## 1. Author preparation (before requesting review)
 
-## Review the affected paths
+- Open a **draft PR** and fill in the [PR template](https://github.com/flagos-ai/FlagGems/blob/master/.github/PULL_REQUEST_TEMPLATE.md) (especially **PR Category**, **Type of Change**, **Affected Backends**, **Summary**, **Verification**, and **Performance**). Link the issue or supporting maintainer, note any BC break and migration path, and record AI assistance and human verification under **Agent details**.
+- Keep the PR focused on one concern. Avoid unrequested edits to `.github/workflows/` or `tools/ci_checks/`, and keep vendor-specific workarounds out of shared `src/flag_gems/ops/`. Submit new vLLM-specific fused operators to [FlagGems-vllm](https://github.com/flagos-ai/FlagGems-vllm). If adapting external code, record the source URL/path, revision, and license.
+- Run `pre-commit run --all-files` and the relevant accuracy/benchmark suites before marking **Ready for review**. Attach exact commands, raw pass/fail summaries, tested commit SHAs, and hardware/software versions, and disclose any uncovered hardware or cases.
 
-Read the PR description, linked design or issue, review threads and diff. Record the base and head under review. Follow the changed code through the normal entry point, caller, registration, backend selection and tests as applicable. Check guards and fallbacks before reporting a candidate. Ask the relevant owners to review cross-cutting changes, especially shared backend, C++ and public API changes. [.github/CODEOWNERS](https://github.com/flagos-ai/FlagGems/blob/master/.github/CODEOWNERS)
+## 2. Human review workflow
 
-| Area | What to verify |
-| --- | --- |
-| ATen semantics and API compatibility | Check the exact overload and supported arguments, dtype promotion and accumulation, output shape/dtype/device, strides and layout, mutation, aliasing and `out=` semantics. Check autograd, backward, error handling and determinism when the affected contract includes them. Verify public behavior against native ATen, including any intentional incompatibility and its documented migration path. |
-| Host wrapper and dispatch | Follow the affected Python and C++ entry points. Host wrappers launch device kernels and may query metadata, allocate or initialize tensors with PyTorch, and call other FlagGems ops. PyTorch compute is prohibited, including through helpers. Check for unexpected device transfers or synchronization and recursion through ATen dispatch. For registration changes, verify the exports, sorted `__all__`, `_FULL_CONFIG` for ATen registrations, the entry in `conf/operators.yaml` (or `conf/deprecated_operators.yaml` for a deprecated operator), and matching test markers. |
-| Triton kernel | Trace grid, tiles, offsets and masks through every load and store. Check zero-sized inputs, tail tiles, strides, large-index arithmetic, reduction identities and accumulator casts wherever the operator admits them. Follow ownership of writes, atomics and synchronization across programs or launches. In autotuned paths, check specialization keys and restoration or initialization of mutated buffers where required. |
-| Backend portability | Shared baseline kernels must work on NVIDIA Ampere with official upstream Triton, for example on A100. Keep vendor-specific implementations under `src/flag_gems/runtime/backend/_<vendor>/`. Check which backends select the changed path and whether the generic and vendor implementations were exercised where applicable. Submit new vLLM-specific fused operators to FlagGems-vllm. [FlagGems-vllm](https://github.com/flagos-ai/FlagGems-vllm) |
-| Tests, benchmarks and CI | Confirm that tests and benchmarks for dispatchable operators reach the intended implementation through `flag_gems.<op>` or the applicable public entry point, and that a native reference bypasses Gems dispatch. Check that the selected test nodes, markers and CI jobs cover the relevant configurations. For workflow changes, review permissions and how fork code, credentials and artifacts are handled. |
-| Docs and packaging | Check commands, links and claims against the implementation. For paired documentation, check both languages. For dependency, build or packaging changes, check supported configurations and the relevant build or install results. |
+```mermaid
+flowchart LR
+    A["1. Check CI & Triage"] --> B["2. Run $flaggems-pr-review"]
+    B --> C["3. Human Verification"]
+    C --> D["4. Post Concise English Comments"]
+    D --> E["5. Follow-up & Converge"]
+    E --> F["6. Approve & Merge"]
+```
 
-## Evidence for operator changes
+1. **Check CI and triage scope**. Verify that `rule-check / rule-check-required` passed on the current head commit—it is **strictly required** and a PR cannot be merged if it fails. For unit tests, check the jobs relevant to the diff (`triton-test` for generic ops, relevant `vendor/*` jobs for backend overrides, `cpp-op` for C++):
+   - Always ignore failures in `backend-tests / enflame-tops1929 / test`.
+   - When the PR does **not** have the `vendor/ascend` label, failures in `backend-tests / ascend-cann900 / test` and `unittest-required` can be ignored (still check the other relevant test jobs such as `triton-test` or the target vendor's job).
+   If static rules fail, ask the author to fix CI first (maintainers can comment `/fix-sort` for export/YAML sorting or `/test <operator>:<runner>` for on-demand device runs). Route shared `src/flag_gems/`, `cpp/`, `tools/`, or public API changes to the relevant [.github/CODEOWNERS](https://github.com/flagos-ai/FlagGems/blob/master/.github/CODEOWNERS).
+2. **Run `$flaggems-pr-review` for initial triage (optional, recommended)**. Invoke the skill locally on the PR number/URL, branch, or working-tree diff to trace entry points, check CI blind spots, and draft verified candidate findings.
+3. **Verify as a human reviewer**. Treat agent output as a draft, never an automatic verdict. Inspect the cited `path:line` and surrounding code yourself, confirm that each blocker is real and non-redundant, and decide the final severity (**Blocking**, **Needs verification**, or **Suggestion**).
+4. **Post actionable feedback on GitHub**. Only after human confirmation, post concise **English** inline comments anchored to the relevant lines (2–4 sentences: trigger, impact, and concrete fix), and place cross-file or evidence gaps in the top-level review summary.
+5. **Converge on follow-up reviews**. Verify prior blockers first, focus on the interdiff since the last reviewed commit, and check for unaddressed maintainer comments. Do not move goalposts on unchanged, already-covered code unless a concrete defect is found.
+6. **Approve and merge**. Recommend merge once all blockers are resolved, required accuracy and performance evidence matches the current head, `rule-check / rule-check-required` passes, and all applicable test checks pass (applying the CI exceptions in step 1). FlagGems requires approval from at least one project member before merge. [Contribution overview](../contribution/overview.md), [Governance](https://github.com/flagos-ai/FlagGems/blob/master/GOVERNANCE.md)
 
-- **Accuracy**. Compare with native ATen or a suitable CPU reference using the same inputs. Cover the affected dtypes, shapes and layouts, including a boundary that exercises the changed branch. Check applicable special values, gradients or mutation. Use the repository's test helpers and justify any tolerance change with the expected numerical behavior and observed error. Record the test node or command, reference, device, dtype, case, tolerance and result. Prefer an existing meaningful test when it already covers the case. [Operator testing](../testing/unittest.md)
-- **Performance**. Use the repository benchmark harness for the operator and identify the baseline revision or implementation. Use comparable hardware, software versions, shapes, dtypes and settings for both runs. Record the benchmark command, device, PyTorch and compiler versions, warmup and timing scope, and before/after latency or throughput with units. Cover representative workloads and sensitive boundaries. Account for asynchronous execution, exclude one-time compilation and tuning from steady-state timings, and reset mutable inputs where needed. Include meaningful regressions alongside improvements. [Benchmark workloads](../testing/benchmark-cases.md)
-- **Hardware and CI**. Isolate assigned devices on shared nodes. Verify that the check ran on the reviewed head and inspect the jobs, cases and skips that matter to the diff. A skipped, pending or unavailable run leaves its coverage unverified. When a result predates a relevant code change, ask for a rerun on the current head. Record the command or CI job that would close each material gap. [Device visibility](../contribution/device-visibility.md), [PR checks](../cicd/pull-request.md)
+## 3. CI coverage vs. human review focus
 
-For example, run the Softmax accuracy test and benchmark with the following commands in a configured device environment. For a before/after comparison, run the same benchmark on the base and head with matching settings.
+Do not spend review effort duplicating checks that `rule-check` and `unittest` already enforce when CI is green. Focus human and agent review on **what CI cannot verify**:
+
+| Area | Guaranteed by CI (skip when green) | Focus of human & agent review (CI blind spots) |
+| --- | --- | --- |
+| Style, exports & metadata | `pre-commit` (`black`, `isort`, `flake8`, `clang-format`, fullwidth punctuation), sorted `__all__` & `_FULL_CONFIG`, `operators.yaml` schema/stage version, `check_exported_symbols`, `check_aten_operators`, `check_operator_markers`, PR body template check. | Exact ATen overload & API compatibility (signature, defaults, return/exception parity, intentional BC breaks & migration path), specialized dispatch keys (e.g., quantized keys), and dead code or unused new arguments. |
+| Host isolation & logging | Direct `torch.<op>()`, `torch.nn.functional.*`, and `torch.ops.aten.*` calls on added lines (`check_no_torch_fallback`); `logger.debug` presence (`check_api_logs`); shared-symbol import existence (`check_backend_imports`). | Every `# allow-torch-compute` opt-out; indirect PyTorch compute (tensor methods, helper wrappers, placeholder identity kernels); unexpected host-device sync (`.item()`, `.cpu()`); O(batch) Python launch loops; bare `except Exception`; unbounded global scratch caches; behavioral breaks in shared helpers used by other vendors. |
+| ATen semantics, autograd & Triton kernels | Generic A100 upstream-Triton execution on changed ops (`triton-test`) and triggered `vendor/*` jobs when labeled. | **Autograd/`grad_fn`** preservation (especially vendor fast paths, `create_graph`, empty-input early returns); FP64 precision & BF16/FP16 rounding/tie behavior; special values (`NaN`, `±inf`, `-0.0`, integer div-by-0, `ignore_index`); layout/aliasing/`out=`/stride-0 in-place views; masked-lane garbage (`other=`), tail masks, `int64` widening before multiplying, hardware tile/SRAM/UB/grid caps (e.g., Ascend 65535 `coreDim`), atomics, and vendor workarounds leaking into generic `src/flag_gems/ops/`. |
+| Tests, benchmarks & evidence | No `use_gems()` in tests (`check_kernelgen_tests`), no direct `flag_gems.ops.*` imports (`check_direct_ops_imports`), >= 1 selected accuracy test per derived op (`pytest_required_tests`), benchmark file existence warning. | Every `# noqa: flag_gems_dispatch` opt-out; **branch reachability** (do tests actually hit new fast paths, thresholds, and fallbacks?); `caplog` dispatch checks & `utils.gems_assert_close`/`gems_assert_equal` (no weakened tolerances or broad skips); static markers (`--collect-marks`); vendor `core_shapes.yaml` replacement & `--reference-only` compatibility; accuracy-before-benchmark gate, commit-SHA match, and unverified hardware/skip gaps. |
+
+## 4. Evidence required for operator changes
+
+- **Accuracy (gate before benchmarking)**. Compare against native ATen or CPU (`--ref cpu`) on the same inputs across affected dtypes, shapes, layouts, boundaries, special values, and gradients. Record exact command, raw pass/fail summary, commit SHA, device, tolerance, and skips. Do not accept benchmark numbers if accuracy failed or is missing on the reviewed head, and do not blame a "stale Triton cache" without clean-cache verification. [Operator testing](../testing/unittest.md)
+- **Performance**. Run the repository benchmark harness on comparable hardware/software for both baseline and head commits. Record exact command, baseline/head SHAs, device, PyTorch/Triton versions, warmup/timing scope, and raw before/after metrics with units (reporting regressions alongside gains). [Benchmark workloads](../testing/benchmark-cases.md)
+- **Hardware and CI**. Isolate assigned devices on shared nodes. A skipped, pending, or stale CI run leaves coverage unverified—state the exact command or `/test <operator>:<runner>` job needed to close the gap. [Device visibility](../contribution/device-visibility.md), [PR checks](../cicd/pull-request.md)
 
 ```bash
 python -m pytest tests/test_softmax.py::test_softmax
+python tools/repro_dispatch.py tests/test_softmax.py --output-dir /tmp/flag-gems-softmax
 python -m pytest benchmark/test_softmax.py::test_softmax -s
 ```
 
-## Findings and review outcome
+## 5. Finding severity
 
-| Label | Use when |
+| Label | Meaning |
 | --- | --- |
-| **Blocking** | The reviewed change introduces a substantiated correctness, memory, compatibility, portability or CI issue, or a reproducible material performance regression. A demonstrated violation of a required repository rule also blocks. |
-| **Needs verification** | The conclusion depends on missing evidence. Name the affected case and the test, benchmark or log that would settle it. If the missing evidence is required for merge, keep the PR pending until it is available. |
-| **Suggestion** | An optional readability or maintainability improvement with no material impact on the change's behavior or validation. |
+| **Blocking** | Substantiated correctness, memory, autograd, compatibility, portability, or CI defect; reproducible material performance regression; or verified violation of a mandatory repo rule (e.g., host-side PyTorch compute, dispatch bypass). Must be resolved before merge. |
+| **Needs verification** | Missing or stale evidence (untested hardware, skipped critical cases, unverified benchmark/accuracy). Name the exact command, log, or CI job needed to settle it; blocks merge if required for the change. |
+| **Suggestion** | Optional readability or maintainability improvement with no material behavioral impact. |
 
-Lead with the highest-impact findings. For each finding, give a changed `path:line` when available, the triggering input or configuration, the observable impact, the supporting code or test result and a way to fix or verify it. Combine findings with the same root cause. Put missing evidence without a specific line in the review summary. Use a brief verification statement when there are no actionable findings and identify any material coverage gaps.
+## 6. Operating the `$flaggems-pr-review` skill
 
-This example shows a blocking finding for a hypothetical kernel.
+Invoke `$flaggems-pr-review` inside a FlagGems checkout to assist with PR review:
 
-> **Blocking** `src/flag_gems/ops/example.py:47` — The last program stores a full tile when the supported input length is `BLOCK + 1`, writing past the output. The grid rounds up and this store has no tail mask. Mask the store with `offsets < n_elements` and add the `BLOCK + 1` case through the ATen entry point.
+- **What to pass**:
+  - GitHub PR: PR number or URL (e.g., `$flaggems-pr-review 12832`).
+  - Local branch or range: branch name and intended base when known (e.g., `$flaggems-pr-review HEAD against origin/master`).
+  - Working tree: ask to review staged or unstaged local changes before opening a PR.
+  - Follow-up round: point to the same PR after new commits so the agent checks prior blockers and the interdiff.
+- **Human-in-the-loop rule**:
+  - By default, the skill returns findings **only in the local conversation** (in your language) and never writes to GitHub.
+  - Review each finding yourself, verify the cited code, and remove anything inaccurate or unnecessary.
+  - Only after your confirmation, ask the agent to post approved inline comments (in concise English) or submit a formal GitHub review.
 
-Request changes for substantiated blockers. Ask the author to respond to findings and recheck the affected code and evidence after updates. Before recommending merge, verify that blockers are resolved, the required accuracy and performance evidence is available for operator changes, and the required CI checks pass. FlagGems requires approval from at least one project member before merge. [Contribution overview](../contribution/overview.md), [Governance](https://github.com/flagos-ai/FlagGems/blob/master/GOVERNANCE.md)
-
-## Review skill
-
-Use `$flaggems-pr-review` in a FlagGems checkout with a PR number or URL, a local branch or commit range, or a working-tree diff. Include the intended base when known. The skill produces findings and a recommendation for the reviewer. [Skill](https://github.com/flagos-ai/FlagGems/blob/master/.agents/skills/flaggems-pr-review/SKILL.md)
+For the agent's full execution protocol and FlagGems defect checklist, see [SKILL.md](https://github.com/flagos-ai/FlagGems/blob/master/.agents/skills/flaggems-pr-review/SKILL.md) and [review-checklist.md](https://github.com/flagos-ai/FlagGems/blob/master/.agents/skills/flaggems-pr-review/references/review-checklist.md).
 
 ## References
 
-- PyTorch's review skill informed line-level findings, caller tracing and backward compatibility checks. [PyTorch PR review skill](https://github.com/pytorch/pytorch/blob/010e007f61122d407d7b65a91e5018bde694ec51/.agents/skills/pr-review/SKILL.md)
-- vLLM informed reproducible PR evidence and review routing by area. [vLLM PR template](https://github.com/vllm-project/vllm/blob/cbf4ad9817a80865de8816768009316e54c03d10/.github/PULL_REQUEST_TEMPLATE.md), [vLLM reviewers](https://github.com/vllm-project/vllm/blob/cbf4ad9817a80865de8816768009316e54c03d10/docs/community/reviewers.md)
-- SGLang informed focused regression coverage and workload-specific performance validation. [SGLang contribution guide](https://github.com/sgl-project/sglang/blob/1f138f779b6aaa44f5508876a24ecd9ee6d6752b/docs/docs/developer_guide/contribution_guide.mdx)
-- Triton Ascend informed target-backend validation and review of compilation and CI failures. [Triton Ascend contribution guide](https://github.com/triton-lang/triton-ascend/blob/b892435710f38aff3a44fd652299ab15fea8a0f7/docs/en/community/CONTRIBUTING.md)
-- TensorRT-LLM informed scrutiny of public API changes and tests for new paths. [TensorRT-LLM contribution rules](https://github.com/NVIDIA/TensorRT-LLM/blob/f3359bed21e162a2e7d76f14645aed9d7b45017a/CONTRIBUTING.md), [TensorRT-LLM PR template](https://github.com/NVIDIA/TensorRT-LLM/blob/f3359bed21e162a2e7d76f14645aed9d7b45017a/.github/pull_request_template.md)
-- Megatron-LM informed commit-specific validation, code provenance and verification of determinism where promised. [Megatron-LM PR template](https://github.com/NVIDIA/Megatron-LM/blob/3f2cc46bde016836de7562f61361f938cb493420/.github/pull_request_template.md)
-- CANNBot informed tracing host and kernel execution, confirming candidate findings and recording accuracy and performance evidence. [DSL code reviewer](https://gitcode.com/cann/cannbot-skills/blob/58329f820d7e00561e4bed8a29d0bc138d0b4e04/ops/cannbot-dsl-code-reviewer/SKILL.md), [Triton operator verifier](https://gitcode.com/cann/cannbot-skills/blob/58329f820d7e00561e4bed8a29d0bc138d0b4e04/ops/triton-op-verifier/SKILL.md)
+- [PyTorch PR review skill](https://github.com/pytorch/pytorch/blob/010e007f61122d407d7b65a91e5018bde694ec51/.agents/skills/pr-review/SKILL.md) — CI-blind-spot focus, fact-checking, re-review convergence, and BC checks.
+- [vLLM PR template](https://github.com/vllm-project/vllm/blob/cbf4ad9817a80865de8816768009316e54c03d10/.github/PULL_REQUEST_TEMPLATE.md), [vLLM reviewers](https://github.com/vllm-project/vllm/blob/cbf4ad9817a80865de8816768009316e54c03d10/docs/community/reviewers.md) — reproducible raw evidence, inline comment inspection, and area routing.
+- [SGLang contribution guide](https://github.com/sgl-project/sglang/blob/1f138f779b6aaa44f5508876a24ecd9ee6d6752b/docs/docs/developer_guide/contribution_guide.mdx) — focused regression tests and multi-backend hot-path hygiene.
+- [Triton Ascend contribution guide](https://github.com/triton-lang/triton-ascend/blob/b892435710f38aff3a44fd652299ab15fea8a0f7/docs/en/community/CONTRIBUTING.md) — target-backend validation and CI failure triage.
+- [TensorRT-LLM contribution rules](https://github.com/NVIDIA/TensorRT-LLM/blob/f3359bed21e162a2e7d76f14645aed9d7b45017a/CONTRIBUTING.md), [TensorRT-LLM PR template](https://github.com/NVIDIA/TensorRT-LLM/blob/f3359bed21e162a2e7d76f14645aed9d7b45017a/.github/pull_request_template.md) — single-concern PRs and public API scrutiny.
+- [Megatron-LM PR template](https://github.com/NVIDIA/Megatron-LM/blob/3f2cc46bde016836de7562f61361f938cb493420/.github/pull_request_template.md) — commit-bound evidence, dropping invalidated findings without hedging, and determinism checks.
+- [CANNBot DSL code reviewer](https://gitcode.com/cann/cannbot-skills/blob/58329f820d7e00561e4bed8a29d0bc138d0b4e04/ops/cannbot-dsl-code-reviewer/SKILL.md), [Triton operator verifier](https://gitcode.com/cann/cannbot-skills/blob/58329f820d7e00561e4bed8a29d0bc138d0b4e04/ops/triton-op-verifier/SKILL.md) — hard execution rules, accuracy-before-benchmark gating, and evidence-cited verification.
