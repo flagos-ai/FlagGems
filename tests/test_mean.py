@@ -96,17 +96,97 @@ def test_mean_empty_rejects_non_floating_dtype():
             torch.mean(inp, dtype=torch.int32)
 
 
+@pytest.mark.mean
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "spacemit", reason="SpacemiT flat reduction"
+)
+@pytest.mark.parametrize(
+    "start, stop, step",
+    [pytest.param(1, 3, 1, id="two-elements"), pytest.param(0, 2048, 2, id="strided")],
+)
+def test_mean_spacemit(start, stop, step, caplog):
+    # A transpose alone would still visit every storage element.
+    values = torch.arange(start, stop, dtype=torch.float32, device=flag_gems.device)
+    inp = values[::step]
+    ref = torch.mean(utils.to_reference(inp, True))
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.mean)):
+        out = flag_gems.mean(inp)
+    assert f"{utils.gems_log_prefix(flag_gems.mean)} MEAN" in caplog.text
+    utils.gems_assert_close(out, ref, inp.dtype)
+
+
 @pytest.mark.mean_dim
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend mean_dim regression"
+    flag_gems.vendor_name not in ("ascend", "spacemit"),
+    reason="Ascend and SpacemiT support dim=None",
 )
 @pytest.mark.parametrize("dim", [None, [], ()])
 @pytest.mark.parametrize("keepdim", [False, True])
-def test_mean_dim_reduce_all(dim, keepdim):
+def test_mean_dim_reduce_all(dim, keepdim, caplog):
     inp = torch.randn((2, 3), device=flag_gems.device).t()
     ref = torch.mean(inp.cpu(), dim=dim, keepdim=keepdim)
-    out = flag_gems.mean_dim(inp, dim, keepdim)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.mean_dim)):
+        out = flag_gems.mean_dim(inp, dim, keepdim)
+    assert f"{utils.gems_log_prefix(flag_gems.mean_dim)} MEAN_DIM" in caplog.text
+    assert out.shape == ref.shape
     utils.gems_assert_close(out, ref, inp.dtype)
+
+
+@pytest.mark.mean_dim
+@pytest.mark.skipif(flag_gems.vendor_name != "spacemit", reason="SpacemiT reduction")
+@pytest.mark.parametrize(
+    "shape, dim",
+    [
+        pytest.param((), 0, id="scalar"),
+        pytest.param((2, 0), [1], id="empty-reduction"),
+        pytest.param((0, 3), -1, id="empty-output"),
+        pytest.param((2, 3, 4), (2, -3), id="non-adjacent"),
+        pytest.param((513, 513), -1, id="grid-tail"),
+        pytest.param((1, 2048, 8, 8), [2, 3], id="global-pooling"),
+    ],
+)
+@pytest.mark.parametrize("keepdim", [True, False])
+def test_mean_dim_spacemit(shape, dim, keepdim, caplog):
+    inp = torch.randn(shape, generator=torch.Generator().manual_seed(42)).to(
+        flag_gems.device
+    )
+    ref = torch.mean(utils.to_reference(inp, True), dim=dim, keepdim=keepdim)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.mean_dim)):
+        out = flag_gems.mean_dim(inp, dim, keepdim)
+    assert f"{utils.gems_log_prefix(flag_gems.mean_dim)} MEAN_DIM" in caplog.text
+    assert out.shape == ref.shape
+    utils.gems_assert_close(out, ref, inp.dtype, equal_nan=True)
+
+
+@pytest.mark.mean_dim
+@pytest.mark.skipif(flag_gems.vendor_name != "spacemit", reason="SpacemiT reduction")
+@pytest.mark.parametrize(
+    "dim, error",
+    [
+        (2, IndexError),
+        ([-3], IndexError),
+        ([-1, 1], RuntimeError),
+        ([True], TypeError),
+    ],
+)
+def test_mean_dim_invalid_axes_spacemit(dim, error):
+    inp = torch.ones((2, 3), device=flag_gems.device)
+    with pytest.raises(error):
+        flag_gems.mean_dim(inp, dim)
+
+
+@pytest.mark.mean_dim
+@pytest.mark.skipif(flag_gems.vendor_name != "spacemit", reason="SpacemiT reduction")
+def test_mean_dim_integer_input_spacemit(caplog):
+    inp = torch.arange(12, dtype=torch.int32, device=flag_gems.device).reshape(4, 3).t()
+    with pytest.raises(RuntimeError, match="dtype"):
+        flag_gems.mean_dim(inp, [1])
+
+    ref = torch.mean(inp.cpu(), dim=1, dtype=torch.float32)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.mean_dim)):
+        out = flag_gems.mean_dim(inp, 1, dtype=torch.float32)
+    assert f"{utils.gems_log_prefix(flag_gems.mean_dim)} MEAN_DIM" in caplog.text
+    utils.gems_assert_close(out, ref, torch.float32)
 
 
 @pytest.mark.mean_dim
@@ -428,9 +508,8 @@ def test_mean_backward_public_rejects_complex(grad_dtype, input_dtype):
 
 @pytest.mark.mean_dim
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend",
-    reason="only the Ascend mean_dim accepts dim=None; the generic mean_dim"
-    " requires an int, an iterable of ints or []",
+    flag_gems.vendor_name not in ("ascend", "spacemit"),
+    reason="The generic mean_dim requires an int, an iterable of ints or []",
 )
 @pytest.mark.parametrize("keepdim", [False, True])
 def test_mean_dim_none_keepdim(keepdim):
