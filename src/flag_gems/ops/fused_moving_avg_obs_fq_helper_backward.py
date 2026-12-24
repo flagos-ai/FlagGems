@@ -64,7 +64,6 @@ import logging
 import torch
 import triton
 import triton.language as tl
-import triton.language.extra.libdevice as libdevice
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -132,10 +131,17 @@ def _fused_moving_avg_obs_fq_helper_backward_kernel(
         # ``fake_quantize_per_tensor_affine_cachemask``).  The two disagree
         # exactly when x/scale lands on a .5 tie: the reciprocal-multiply
         # keeps x=50.291770935058594 / scale=0.1968366801738739 at 255
-        # (native grad 1) where the fp32 div_rn yields 255.5 -> rint 256
+        # (native grad 1) where an fp32 div_rn yields 255.5 -> rint 256
         # -> grad 0 (regression case in the test file).
-        inv = libdevice.div_rn(1.0 + x * 0, sc)
-        q = libdevice.rint(x * inv) + z
+        # Both ops are plain Triton primitives (round-half-to-even spelled
+        # out explicitly) because the vendor libdevice shims (Ascend cann)
+        # lack div_rn/rint and return None at trace time.
+        inv = 1.0 / sc
+        r = x * inv
+        fl = tl.floor(r)
+        frac = r - fl
+        # round half to even: frac==0.5 rounds up only when fl is odd
+        q = fl + ((frac > 0.5) | ((frac == 0.5) & ((fl % 2) != 0))).to(mask_ty) + z
         in_range = (q >= quant_min) & (q <= quant_max)
         out = grad.to(mask_ty) * in_range.to(mask_ty)
     else:
