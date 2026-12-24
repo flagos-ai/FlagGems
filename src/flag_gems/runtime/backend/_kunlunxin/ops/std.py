@@ -258,7 +258,9 @@ def _std_flat_merge_kernel(Tmp, Out, N, NB, correction, BLOCK: tl.constexpr):
 
 
 def _std_flat(x, out, N, correction):
-    if _std_flat_tle(out, x, N, correction):
+    # FP32 flat descriptor reductions can corrupt partials on the XRE
+    # CI toolchain. Use the centered pointer reduction for this dtype.
+    if x.dtype != torch.float32 and _std_flat_tle(out, x, N, correction):
         return
     BLOCK = 8192
     stage = 8192
