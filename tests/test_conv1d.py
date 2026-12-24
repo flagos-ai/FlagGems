@@ -134,3 +134,34 @@ def test_conv1d_dilation(shape, kernel, stride, padding, dtype, dilation):
     )
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.conv1d
+@pytest.mark.skipif(flag_gems.vendor_name == "tsingmicro", reason="Issue #4131")
+@pytest.mark.parametrize(
+    "channels,length,outputs,kernel,stride,padding,groups,with_bias",
+    [
+        (4, 31, 8, 4, (1,), "same", 2, False),
+        (4, 32, 1, 3, 2, "valid", 1, True),
+        (128, 3000, 1280, 3, 1, 1, 1, True),
+        (1280, 3000, 1280, 3, 2, (1,), 1, True),
+    ],
+)
+def test_conv1d_unbatched(
+    channels, length, outputs, kernel, stride, padding, groups, with_bias
+):
+    kwargs = {"device": flag_gems.device, "dtype": torch.float16}
+    x = torch.randn((channels, length), **kwargs)
+    weight = torch.randn((outputs, channels // groups, kernel), **kwargs)
+    weight /= (channels // groups * kernel) ** 0.5
+    bias = torch.randn((outputs,), **kwargs) if with_bias else None
+    params = {"stride": stride, "padding": padding, "groups": groups}
+    ref = torch.nn.functional.conv1d(
+        utils.to_reference(x, True),
+        utils.to_reference(weight, True),
+        utils.to_reference(bias, True) if with_bias else None,
+        **params,
+    )
+    result = flag_gems.conv1d(x, weight, bias, **params)
+    assert result.shape == ref.shape
+    utils.gems_assert_close(result, ref, x.dtype)
