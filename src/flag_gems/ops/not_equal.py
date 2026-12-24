@@ -450,11 +450,6 @@ def _run_scalar(t, s):
     out = torch.empty(t.shape, dtype=torch.bool, device=t.device)
     if n == 0:
         return out
-    # The flat kernel reads storage offsets 0..n-1. A non-contiguous tensor's
-    # logical layout differs from its storage order, so materialise a
-    # C-contiguous copy first. The output keeps the original shape.
-    if not t.is_contiguous():
-        t = t.contiguous()
     if isinstance(s, bool):
         s = int(s)
     if isinstance(s, float):
