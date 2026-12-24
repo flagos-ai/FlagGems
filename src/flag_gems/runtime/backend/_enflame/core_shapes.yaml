@@ -1065,3 +1065,12 @@ cauchy_: &cauchy_shapes
 
 cauchy:
   <<: *cauchy_shapes
+
+# benchmark/test_pixel_shuffle_backward.py requires a 4-D (N, C, H, W) input; the generic 2-D fallback aborts before the op runs. Pin the shared 4-D ladder.
+pixel_shuffle_backward:
+  shapes:
+    - [2, 8, 4, 4]
+    - [4, 32, 16, 16]
+    - [8, 64, 64, 64]
+    - [8, 128, 64, 64]
+  shape_desc: "N, C, H, W"

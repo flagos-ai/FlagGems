@@ -428,7 +428,7 @@ def _launch_r3_pack16(x, out, r, Cout, C, H, W, n):
     )
 
 
-def pixel_shuffle(input, upscale_factor):
+def _pixel_shuffle_forward(input, upscale_factor):
     logger.debug("GEMS_ENFLAME_GCU400 PIXEL_SHUFFLE")
     r = int(upscale_factor)
     assert input.ndim == 4
@@ -483,3 +483,23 @@ def pixel_shuffle(input, upscale_factor):
                 W_out,
             )
     return output
+
+
+class PixelShuffleFunction(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, input, upscale_factor):
+        ctx.upscale_factor = int(upscale_factor)
+        return _pixel_shuffle_forward(input, ctx.upscale_factor)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from .pixel_unshuffle import pixel_unshuffle
+
+        return pixel_unshuffle(grad_output, ctx.upscale_factor), None
+
+
+def pixel_shuffle(input, upscale_factor):
+    if torch.is_grad_enabled() and input.requires_grad:
+        return PixelShuffleFunction.apply(input, upscale_factor)
+    return _pixel_shuffle_forward(input, upscale_factor)

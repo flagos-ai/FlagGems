@@ -42,6 +42,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
+
 logger = logging.getLogger(__name__)
 
 # Transforms at or below this length take the rotation fast path.
@@ -68,6 +70,16 @@ def _fft_rfft_aten_shim(self, n=None, dim=-1, norm=None):
         )
     return torch.ops.aten.fft_rfft.default.redispatch(
         _ATEN_PU1_KEYSET, self, n, dim, norm
+    )
+
+
+if runtime.device.vendor_name == "enflame":
+    _FFT_RFFT_ATEN_LIB = torch.library.Library("aten", "IMPL")
+    _FFT_RFFT_ATEN_LIB.impl(
+        "fft_rfft",
+        _fft_rfft_aten_shim,
+        "AutogradPrivateUse1",
+        allow_override=True,
     )
 
 

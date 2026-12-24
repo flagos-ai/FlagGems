@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+import flag_gems.ops
 from flag_gems import runtime
 from flag_gems.utils import libentry
 
@@ -205,7 +206,7 @@ def dot_kernel_fp32(
     tl.atomic_add(out_ptr, out)
 
 
-def vdot(input: Tensor, other: Tensor):
+def vdot_impl(input: Tensor, other: Tensor):
     logger.debug("GEMS_ENFLAME_GCU400 VDOT")
 
     assert (
@@ -330,3 +331,40 @@ def vdot(input: Tensor, other: Tensor):
             BLOCK_SIZE=reduce_bs,
         )
         return output
+
+
+class VdotFunction(torch.autograd.Function):
+    """Autograd node for ``torch.vdot``; backward runs the Triton vdot_backward kernel.
+
+    Native VdotBackward0 multiplies a conj view of the upstream gradient,
+    which returns wrong complex values on GCU.
+    """
+
+    @staticmethod
+    def forward(ctx, self, other):
+        ctx.save_for_backward(self, other)
+        return vdot_impl(self, other)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        self_t, other = ctx.saved_tensors
+        from flag_gems.ops.vdot_backward import vdot_backward
+
+        return vdot_backward(grad_output, self_t, other)
+
+
+def vdot(input: Tensor, other: Tensor):
+    if (
+        torch.is_grad_enabled()
+        and isinstance(input, torch.Tensor)
+        and isinstance(other, torch.Tensor)
+        and (input.requires_grad or other.requires_grad)
+    ):
+        return VdotFunction.apply(input, other)
+    return vdot_impl(input, other)
+
+
+vdot.attaches_autograd = True
+
+# Publish the override at the generic path so the _FULL_CONFIG vdot entry keeps its Autograd fallthrough.
+flag_gems.ops.vdot = vdot

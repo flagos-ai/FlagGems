@@ -92,21 +92,21 @@ def _asinh_derivative(x, g):
     if dtype == tl.float64:
         value = x
         grad = g.to(tl.float64)
-    else:
-        value = x.to(tl.float32)
-        grad = g.to(tl.float32)
-    square = tl_extra_shim.mul_rn(value, value).to(dtype).to(value.dtype)
-    denominator = (
-        tl_extra_shim.add_rn(square, tl.full((), 1.0, value.dtype))
-        .to(dtype)
-        .to(value.dtype)
-    )
-    if dtype == tl.float64:
-        scale = tl_extra_shim.rsqrt(denominator)
-    else:
-        scale = tl.rsqrt(denominator).to(dtype).to(value.dtype)
-    result = grad * scale
-    return result
+        square = tl_extra_shim.mul_rn(value, value).to(dtype).to(value.dtype)
+        denominator = (
+            tl_extra_shim.add_rn(square, tl.full((), 1.0, value.dtype))
+            .to(dtype)
+            .to(value.dtype)
+        )
+        return grad * tl_extra_shim.rsqrt(denominator)
+    if dtype == tl.float32:
+        square = tl_extra_shim.mul_rn(x, x)
+        denominator = tl_extra_shim.add_rn(square, tl.full((), 1.0, dtype))
+        return g * tl.rsqrt(denominator)
+    square = x * x
+    denominator = square + 1.0
+    scale = tl.rsqrt(denominator.to(tl.float32)).to(dtype)
+    return g * scale
 
 
 @triton.jit
@@ -122,20 +122,37 @@ def _asinh_backward_kernel(
     GC: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    xo = i if XC else strided_offset(i, SHAPE, XS)
-    go = i if GC else strided_offset(i, SHAPE, GS)
-    x = tl.load(X + xo, i < N, other=0)
-    g = tl.load(G + go, i < N, other=0)
-    result = _asinh_derivative(x, g)
-    tl.store(O + i, result, i < N)
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    num_blocks = (N + BLOCK - 1) // BLOCK
+    for block_id in tl.range(pid, num_blocks, num_progs):
+        i = block_id * BLOCK + tl.arange(0, BLOCK)
+        xo = i if XC else strided_offset(i, SHAPE, XS)
+        go = i if GC else strided_offset(i, SHAPE, GS)
+        x = tl.load(X + xo, i < N, other=0)
+        g = tl.load(G + go, i < N, other=0)
+        result = _asinh_derivative(x, g)
+        tl.store(O + i, result, i < N)
+
+
+def _asinh_backward_launch(x_or_n):
+    n = x_or_n if isinstance(x_or_n, int) else x_or_n.numel()
+    if n <= 4096:
+        block, num_warps = 1024, 2
+    elif n <= 2097152:
+        block, num_warps = 4096, 4
+    else:
+        block, num_warps = 32768, 2
+    grid = (min(triton.cdiv(n, block), _GRID_SIZE), 1, 1)
+    return grid, block, num_warps
 
 
 def _asinh_backward(x, grad):
     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     if x.numel():
+        grid, block, num_warps = _asinh_backward_launch(x.numel())
         with torch_device_fn.device(x.device):
-            _asinh_backward_kernel[triton.cdiv(x.numel(), 512),](
+            _asinh_backward_kernel[grid](
                 x,
                 grad,
                 out,
@@ -145,17 +162,20 @@ def _asinh_backward(x, grad):
                 tuple(grad.stride()),
                 x.is_contiguous(),
                 grad.is_contiguous(),
-                512,
+                block,
+                num_warps=num_warps,
             )
     return out
 
 
 @lru_cache(maxsize=128)
 def _cached_asinh_launch(shape, strides, dtype, device, n):
+    grid, block, num_warps = _asinh_backward_launch(n)
     return PreparedLaunch(
         _asinh_backward_kernel,
-        (triton.cdiv(n, 512), 1, 1),
-        (n, shape, strides, strides, True, True, 512),
+        grid,
+        (n, shape, strides, strides, True, True, block),
+        {"num_warps": num_warps},
     )
 
 

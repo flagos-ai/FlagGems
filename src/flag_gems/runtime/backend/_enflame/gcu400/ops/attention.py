@@ -287,7 +287,6 @@ def _attn_nomax_step(
     MASKED: tl.constexpr,
     DEFER_SUM: tl.constexpr,
     PV_F32: tl.constexpr,
-    mask_cond,
 ):
     offs_n = tl.arange(0, BLOCK_N)
     pos = start_n + offs_n
@@ -315,12 +314,9 @@ def _attn_nomax_step(
     # into Q instead rounds Q in the input dtype (bf16/fp16), which was enough
     # error to flip the final bf16/fp16 rounding on a few elements per tile.
     qk = qk * sm_scale
-    p = tl.exp(qk)
     if MASKED:
-        if mask_cond:
-            # Mask p after exp: masked lanes contribute 0 to both the row sum and
-            # the PV dot, and the exp call stays on finite input.
-            p = tl.where(offs_m[:, None] >= pos[None, :], p, 0.0)
+        qk = tl.where(offs_m[:, None] >= pos[None, :], qk, -float("inf"))
+    p = tl.exp(qk)
     if PV_F32:
         # HEAD_DIM < 128 (dispatched: 64).  The 16-bit tl.dot whose N axis is
         # only 64 wide compiles to ~13.7 TFLOPS on GCU400 while the same-shape
@@ -396,6 +392,7 @@ def _attn_nomax_rowblock(
     LSE_BASE_E: tl.constexpr,
     PV_F32: tl.constexpr,
     Q_GT_KV: tl.constexpr,
+    KBLOCKS: tl.constexpr,
 ):
     offs_m = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, HEAD_DIM)
@@ -445,10 +442,10 @@ def _attn_nomax_rowblock(
                 MASKED=True,
                 DEFER_SUM=DEFER_SUM,
                 PV_F32=PV_F32,
-                mask_cond=(start_n >= off_end),
             )
     else:
-        for start_n in tl.range(0, KV_CTX, BLOCK_N):
+        for kb in tl.static_range(KBLOCKS):
+            start_n = kb * BLOCK_N
             acc, p_sum, l_i = _attn_nomax_step(
                 acc,
                 p_sum,
@@ -470,7 +467,6 @@ def _attn_nomax_rowblock(
                 MASKED=False,
                 DEFER_SUM=DEFER_SUM,
                 PV_F32=PV_F32,
-                mask_cond=True,
             )
 
     if DEFER_SUM:
@@ -527,6 +523,7 @@ def _attn_fwd_nomax(
     LSE_BASE_E: tl.constexpr,
     PV_F32: tl.constexpr,
     Q_GT_KV: tl.constexpr,
+    KBLOCKS: tl.constexpr,
 ):
     # Fast path for the mask-free, evenly divisible case (causal or not).
     #
@@ -596,6 +593,7 @@ def _attn_fwd_nomax(
                 LSE_BASE_E=LSE_BASE_E,
                 PV_F32=PV_F32,
                 Q_GT_KV=Q_GT_KV,
+                KBLOCKS=KBLOCKS,
             )
             round_idx += 1
             # Per-head row order shares KV streams; the rotation balances rows.
@@ -652,6 +650,7 @@ def _attn_fwd_nomax(
                 LSE_BASE_E=LSE_BASE_E,
                 PV_F32=PV_F32,
                 Q_GT_KV=Q_GT_KV,
+                KBLOCKS=KBLOCKS,
             )
 
 
@@ -1614,7 +1613,7 @@ def scaled_dot_product_attention_forward(
         ):
             # Causal masks only the diagonal tile, so the per-step row-sum tree
             # stays cheap and avoids the [BLOCK_M, BLOCK_N] p_sum tile in-loop.
-            defer_sum = not causal_fast
+            defer_sum = (not causal_fast) or HEAD_DIM_K == 128
             # The fp32 upcast PV dot is required for fp16/fp32 inputs at
             # HEAD_DIM 64: the fp32 softmax row is rounded down to fp16 there.
             # bf16 inputs are exempt because bf16 values are exactly
@@ -1636,6 +1635,9 @@ def scaled_dot_product_attention_forward(
             )
             grid_m = q_ctx // block_m
             total_work = grid_m * query.shape[0] * q_head_num
+            # The full private/shared tag pool wins on short non-causal rows where
+            # the kernel fits one hardware slot; larger extents lose occupancy.
+            single_kernel_slot = not causal_fast and HEAD_DIM_K == 128 and q_ctx <= 1024
             _attn_fwd_nomax[(min(total_work, 48),)](
                 query,
                 key,
@@ -1671,8 +1673,10 @@ def scaled_dot_product_attention_forward(
                 LSE_BASE_E=lse_base_e,
                 PV_F32=pv_f32,
                 Q_GT_KV=q_ctx > kv_ctx,
+                KBLOCKS=kv_ctx // block_n,
                 num_warps=num_warps,
                 num_stages=2,
+                single_kernel_slot=single_kernel_slot,
             )
             return o, M
 
@@ -2151,6 +2155,7 @@ def flash_attention_forward(
             )
             pv_f32 = HEAD_DIM_K != 128
             total_work = seq_len // block_m * batch * num_heads
+            single_kernel_slot = not is_causal and HEAD_DIM_K == 128 and seq_len <= 1024
             _attn_fwd_nomax[(min(total_work, 48),)](
                 q_bh,
                 k_bh,
@@ -2186,8 +2191,10 @@ def flash_attention_forward(
                 LSE_BASE_E=True,
                 PV_F32=pv_f32,
                 Q_GT_KV=False,
+                KBLOCKS=seq_len // block_n,
                 num_warps=num_warps,
                 num_stages=2,
+                single_kernel_slot=single_kernel_slot,
             )
             out = o_bh.transpose(1, 2)
             philox_args = torch.empty((2,), dtype=torch.int64, device=query.device)
