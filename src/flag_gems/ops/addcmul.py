@@ -46,8 +46,11 @@ def _addcmul_kernel(x, t1, t2, value):
 @triton.jit
 def addcmul_backward_kernel(grad_output, tensor1, tensor2, value):
     grad_self = grad_output
-    scaled_tensor2 = (tensor2.to(tl.float32) * value).to(tensor2.dtype)
-    scaled_tensor1 = (tensor1.to(tl.float32) * value).to(tensor1.dtype)
+    # Do not round the scaled operands back to the input dtype: tensor2 may be
+    # an integer tensor whose product with a fractional scalar must stay float,
+    # and narrow float operands should not round before the final multiply.
+    scaled_tensor2 = tensor2.to(tl.float32) * value
+    scaled_tensor1 = tensor1.to(tl.float32) * value
     grad_tensor1 = grad_output * scaled_tensor2
     grad_tensor2 = grad_output * scaled_tensor1
     return grad_self, grad_tensor1, grad_tensor2

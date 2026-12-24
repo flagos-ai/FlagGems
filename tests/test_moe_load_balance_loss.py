@@ -33,7 +33,11 @@ def _reference(gate_logits, top_k, attention_mask=None):
     logits = utils.to_reference(gate_logits.detach(), True)
     num_tokens, num_experts = logits.shape
     probabilities = torch.softmax(logits, dim=-1)
-    selected_experts = torch.topk(logits, top_k, dim=-1).indices
+    # Stable descending sort resolves ties to the lowest index, matching the
+    # operator's selection paths on every dtype and tile size.
+    selected_experts = torch.argsort(logits, dim=-1, descending=True, stable=True)[
+        :, :top_k
+    ]
 
     if attention_mask is None:
         valid = torch.ones(num_tokens, dtype=logits.dtype, device=logits.device)
@@ -106,6 +110,73 @@ def test_moe_load_balance_loss_matches_reference(
 
     assert actual.shape == torch.Size([])
     assert actual.dtype == torch.float32
+    _assert_close(actual, expected, num_experts)
+
+
+@pytest.mark.moe_load_balance_loss
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("masked", (False, True))
+@pytest.mark.parametrize(
+    "num_tokens,num_experts",
+    (
+        (8192, 64),
+        (16384, 128),
+        (8193, 64),
+        (10000, 128),
+    ),
+)
+def test_bitset_histogram_path(num_tokens, num_experts, masked, dtype):
+    """Cover the wide-shape bitset histogram, including non-power-of-two T."""
+    torch.manual_seed(2028)
+    logits = torch.randn(
+        num_tokens,
+        num_experts,
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    attention_mask = None
+    if masked:
+        attention_mask = torch.ones(
+            num_tokens, dtype=torch.bool, device=flag_gems.device
+        )
+        attention_mask[3::5] = False
+
+    actual = flag_gems.moe_load_balance_loss(logits, 2, attention_mask)
+    expected = _reference(logits, 2, attention_mask)
+    _assert_close(actual, expected, num_experts)
+
+
+@pytest.mark.moe_load_balance_loss
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize(
+    "num_experts,top_k",
+    (
+        (8, 2),
+        (32, 2),
+        (8, 5),
+        (32, 5),
+    ),
+)
+def test_repeated_logits_ties_resolve_to_lowest_index(dtype, num_experts, top_k):
+    """Tied logits at the top-k boundary must pick the lowest expert index."""
+    torch.manual_seed(2029)
+    num_tokens = 32
+    logits = torch.full(
+        (num_tokens, num_experts),
+        -8.0,
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    for j in range(top_k - 1):
+        logits[:, j] = 8.0 - j
+    # Even rows tie for the last top-k slot; odd rows make the lower index
+    # strictly better so the two tie policies change the loss.
+    logits[0::2, top_k - 1] = 3.0
+    logits[0::2, top_k] = 3.0
+    logits[1::2, top_k - 1] = 4.0
+
+    actual = flag_gems.moe_load_balance_loss(logits, top_k)
+    expected = _reference(logits, top_k)
     _assert_close(actual, expected, num_experts)
 
 
