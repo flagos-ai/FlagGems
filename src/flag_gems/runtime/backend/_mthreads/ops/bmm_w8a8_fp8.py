@@ -19,19 +19,20 @@ from .mm_w8a8_fp8 import _HAS_WS, _launch_prepared, mm_w8a8_fp8_out
 logger = logging.getLogger(__name__)
 
 
-def _has_validated_tme_compiler(*, ws=False, small_grid=False):
-    # These builds passed repeated Graph replay with the runtime K-partition
-    # loop below. Unknown builds use masked loads until independently validated.
+def _has_validated_compiler(*, ws=False, small_grid=False, gemv=False):
+    # Restrict each fast path to builds tested with changing-input graph replay.
+    # Older builds retain their existing descriptor and warp-specialized paths.
+    packed = ("0.7.1.dev20261222", "0.7.1.dev20261224")
+    if small_grid:
+        packed += ("0.7.1.dev20261221",)
     pins = {
         "flagtree": ("0.7.0+mthreads3.6",),
         "flagtree-mthreads-musa5.3.0": (
-            ("0.7.1.dev20261221", "0.7.1.dev20261222", "0.7.1.dev20261224")
-            if small_grid
-            else ("0.7.1.dev20261207",)
+            packed if small_grid or gemv else ("0.7.1.dev20261207",)
         ),
     }
     for name, versions in pins.items():
-        if (ws or small_grid) and name == "flagtree":
+        if (ws or small_grid or gemv) and name == "flagtree":
             continue
         try:
             dist = distribution(name)
@@ -47,10 +48,10 @@ def _has_validated_tme_compiler(*, ws=False, small_grid=False):
     return False
 
 
-_VALIDATED_TME_COMPILER = _has_validated_tme_compiler()
-# Only the packed small-grid loop has been validated on the newer builds.
-_SMALL_GRID_TME = _has_validated_tme_compiler(small_grid=True)
-_HAS_CHANNEL_WS = _HAS_WS and _has_validated_tme_compiler(ws=True)
+_VALIDATED_TME_COMPILER = _has_validated_compiler()
+_SMALL_GRID_TME = _has_validated_compiler(small_grid=True)
+_PACKED_GEMV = _has_validated_compiler(gemv=True)
+_HAS_CHANNEL_WS = _HAS_WS and _has_validated_compiler(ws=True)
 
 if _HAS_CHANNEL_WS:
     import triton.experimental.tle.language as tle
@@ -263,6 +264,36 @@ def _channel_bmm_kernel(
     offset = batch.to(tl.int64) * C_BATCH
     ptr = C + offset + rm[:, None].to(tl.int64) * CM + rn[None, :] * CN
     tl.store(ptr, acc, (rm[:, None] < M) & (rn[None, :] < N))
+
+
+@libentry()
+@triton.jit
+def _channel_gemv_kernel(
+    A,
+    B,
+    SA,
+    SB,
+    C,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    tl.static_assert(N % BLOCK_N == 0 and K % BLOCK_K == 0)
+    cols = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    rk = tl.arange(0, BLOCK_K)
+    acc = tl.zeros((BLOCK_N, BLOCK_K), tl.float32)
+    for i in tl.static_range(0, K // BLOCK_K):
+        k = i * BLOCK_K + rk
+        x = tl.load(A + k)
+        y = tl.load(B + cols[:, None] * K + k[None, :])
+        # Broadcast before widening for vectorized conversion on MUSA.
+        # All E4M3 values fit FP16. Multiply and accumulate in FP32.
+        acc += x[None, :].to(tl.float16).to(tl.float32) * y.to(tl.float16).to(
+            tl.float32
+        )
+    value = tl.sum(acc, axis=1)
+    tl.store(C + cols, value * tl.load(SA) * tl.load(SB + cols))
 
 
 def _requires_wide_offsets(*tensors):
@@ -481,6 +512,31 @@ def bmm_w8a8_fp8(
             raise ValueError("Channel scales must be FP32 tensors on the input device")
     if out.dtype != out_dtype:
         raise ValueError("out_dtype must match out.dtype")
+    # A single packed row needs no descriptor, masks or split-K workspace.
+    # Keep wider projections on MM as the four-column tiles lose throughput.
+    if (
+        _PACKED_GEMV
+        and batch == rows == 1
+        and reduction == 4096
+        and 768 <= columns <= 1536
+        and columns % 4 == 0
+        and A.dtype == B.dtype == torch.float8_e4m3fn
+        and out_dtype == torch.bfloat16
+        and A.is_contiguous()
+        and B.stride() == (columns * reduction, 1, reduction)
+        and B_scale.stride(2) == 1
+        and out.is_contiguous()
+        and A.data_ptr() % 16 == B.data_ptr() % 16 == 0
+    ):
+        with torch_device_fn.device(A.device):
+            _launch_prepared(
+                _channel_gemv_kernel,
+                (columns // 4,),
+                (A, B, A_scale, B_scale, out, columns, reduction, 4, 1024),
+                dict(num_warps=8, num_stages=1),
+                tensors=5,
+            )
+        return out
     if _supports_channel_kernel(A, B, A_scale, B_scale, out):
         # BMM owns its dispatch and batching; standalone MM retains its policy.
         with torch_device_fn.device(A.device):
