@@ -798,7 +798,9 @@ def _median_key_select(rows, N):
     block_n = triton.next_power_of_2(N)
     if block_n > KEY_BLOCK_LIMIT:
         return _median_key_select_chunked(rows, N, key_bits)
-    if key_bits == 64 and block_n > 16384:
+    if block_n > 16384 and (key_bits == 64 or rows.dtype.is_floating_point):
+        # Wide floating rows (block_n == 32768) mis-select in the single-block
+        # key kernel on XPU; the chunked path stays correct at these widths.
         return _median_key_select_chunked(rows, N, key_bits)
     block_n = max(64, block_n)
     key_dtype = torch.uint64 if key_bits == 64 else torch.uint32
@@ -876,7 +878,9 @@ def _median_key_select_chunked(rows, N, key_bits):
     totals are reduced over the slice counts (host-loop binary search).
     """
     M = rows.shape[0]
-    CHUNK = KEY_BLOCK_LIMIT
+    # Float key extraction is only reliable up to 16384 lanes per block on
+    # XPU; keep wide floating rows on 16384-lane chunks.
+    CHUNK = 16384 if rows.dtype.is_floating_point else KEY_BLOCK_LIMIT
     nfull = N // CHUNK
     partial = N - nfull * CHUNK
     nall = nfull + (1 if partial else 0)
