@@ -435,6 +435,24 @@ def test_xlogy_tensor_scalar_params(shape, val, dtype):
 
 
 @pytest.mark.xlogy_tensor_scalar
+@pytest.mark.parametrize("size", [1024, 1025, 131072], ids=["even", "tail", "large"])
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.float32, torch.bfloat16, torch.int8]
+)
+def test_xlogy_tensor_scalar_nan_takes_precedence_over_zero(size, dtype):
+    if flag_gems.vendor_name != "kunlunxin":
+        return
+
+    x = torch.tensor([0, 1, -1], dtype=dtype).repeat((size + 2) // 3)[:size]
+    x = x.to(flag_gems.device)
+    scalar = float("nan")
+    expected = torch.xlogy(utils.to_reference(x, True), scalar)
+    actual = flag_gems.xlogy_tensor_scalar(x, scalar)
+    result_dtype = dtype if dtype.is_floating_point else torch.float32
+    utils.gems_assert_close(actual, expected, result_dtype, equal_nan=True)
+
+
+@pytest.mark.xlogy_tensor_scalar
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_xlogy_tensor_scalar_zero_and_special_scalar(shape, dtype):

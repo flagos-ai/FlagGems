@@ -764,7 +764,9 @@ def _xlogy_ts_masked(
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_elements
     x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    r = tl.where(x == 0.0, 0.0, x * tl.log(y_val))
+    prod = x * tl.log(y_val)
+    r = tl.where(x == 0.0, 0.0, prod)
+    r = tl.where(y_val != y_val, prod, r)
     tl.store(o_ptr + offs, r.to(o_ptr.dtype.element_ty), mask=mask)
 
 
@@ -794,7 +796,10 @@ def _xlogy_ts_even(
     else:
         xf = x.to(tl.float32)
         if ZERO_SEL:
-            r = tl.where(xf == 0.0, 0.0, xf * lb).to(o_ptr.dtype.element_ty)
+            prod = xf * lb
+            r = tl.where(xf == 0.0, 0.0, prod)
+            r = tl.where(y_val != y_val, prod, r)
+            r = r.to(o_ptr.dtype.element_ty)
         else:
             r = (xf * lb).to(o_ptr.dtype.element_ty)
     tl.store(o_ptr + offs, r)
