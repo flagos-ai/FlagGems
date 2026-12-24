@@ -21,6 +21,8 @@ import triton.language as tl
 
 import flag_gems
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import tl_extra_shim
+from flag_gems.utils.kernel_utils import strided_offset
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +35,11 @@ def special_i1_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     mask = offsets < n_elements
 
     x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+    tl.store(out_ptr + offsets, _i1_value(x), mask=mask)
+
+
+@triton.jit
+def _i1_value(x):
     x_f32 = x.to(tl.float32)
     ax = tl.abs(x_f32)
 
@@ -62,7 +69,7 @@ def special_i1_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     q = -0.00362018 + t * q
     q = -0.03988024 + t * q
     q = 0.39894228 + t * q
-    pref = tl.exp(ax) / tl.sqrt(tl.maximum(ax, 1e-20))
+    pref = tl_extra_shim.exp(ax) / tl.sqrt(tl.maximum(ax, 1e-20))
     ans_large = pref * q
     # I1 is odd
     ans_large = tl.where(x_f32 < 0, -ans_large, ans_large)
@@ -70,8 +77,113 @@ def special_i1_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     is_small = ax <= 3.75
     ans = tl.where(is_small, ans_small, ans_large)
 
-    # Cast back to input dtype and store
-    tl.store(out_ptr + offsets, ans.to(x.dtype), mask=mask)
+    return ans
+
+
+@triton.jit
+def _special_i1_derivative(grad, x):
+    """Fused d/dx I1(x) = I0(x) - I1(x) / x, evaluated in fp32."""
+    x_f32 = x.to(tl.float32)
+    grad_f32 = grad.to(tl.float32)
+    ax = tl.abs(x_f32)
+
+    i1 = _i1_value(x)
+    safe_ax = tl.maximum(ax, 1e-20)
+
+    # The same two regions as the I0 forward, without an intermediate tensor.
+    z = x_f32 / 3.75
+    z2 = z * z
+    i0_small = 1.0 + z2 * (
+        3.5156229
+        + z2
+        * (
+            3.0899424
+            + z2 * (1.2067492 + z2 * (0.2659732 + z2 * (0.0360768 + z2 * 0.0045813)))
+        )
+    )
+
+    zb = 3.75 / safe_ax
+    i0_big = 0.39894228 + zb * (
+        0.01328592
+        + zb
+        * (
+            0.00225319
+            + zb
+            * (
+                -0.00157565
+                + zb
+                * (
+                    0.00916281
+                    + zb
+                    * (
+                        -0.02057706
+                        + zb * (0.02635537 + zb * (-0.01647633 + zb * 0.00392377))
+                    )
+                )
+            )
+        )
+    )
+    i0_large = tl_extra_shim.exp(ax) * i0_big / tl.sqrt(safe_ax)
+
+    i0 = tl.where(ax <= 3.75, i0_small, i0_large)
+
+    # ATen takes the limiting derivative for tiny and unordered inputs.
+    regular = ax > 1.1920928955078125e-7
+    derivative = i0 - i1 / tl.where(regular, x_f32, 1.0)
+    return grad_f32 * tl.where(regular, derivative, 0.5)
+
+
+@triton.jit
+def _special_i1_backward_kernel(
+    grad_ptr,
+    x_ptr,
+    out_ptr,
+    n,
+    shape: tl.constexpr,
+    grad_stride: tl.constexpr,
+    x_stride: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < n
+    grad_offset = (
+        idx if grad_stride is None else strided_offset(idx, shape, grad_stride)
+    )
+    grad = tl.load(grad_ptr + grad_offset, mask, other=0.0)
+    x_offset = idx if x_stride is None else strided_offset(idx, shape, x_stride)
+    x = tl.load(x_ptr + x_offset, mask, other=0.0)
+    tl.store(out_ptr + idx, _special_i1_derivative(grad, x), mask)
+
+
+def _special_i1_backward(grad, x):
+    out = torch.empty(grad.shape, device=grad.device, dtype=grad.dtype)
+    n = grad.numel()
+    if n:
+        with torch_device_fn.device(grad.device):
+            _special_i1_backward_kernel[(triton.cdiv(n, 1024),)](
+                grad,
+                x,
+                out,
+                n,
+                tuple(grad.shape),
+                None if grad.is_contiguous() else grad.stride(),
+                None if x.is_contiguous() else x.stride(),
+                1024,
+            )
+    return out
+
+
+class _SpecialI1Function(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor):
+        ctx.save_for_backward(x)
+        return _special_i1_forward(x)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_output):
+        (x,) = ctx.saved_tensors
+        return _special_i1_backward(grad_output, x)
 
 
 def _launch_special_i1(x: torch.Tensor, out: torch.Tensor):
@@ -92,8 +204,7 @@ def _launch_special_i1(x: torch.Tensor, out: torch.Tensor):
         special_i1_kernel[grid](x, out, n_elements, BLOCK_SIZE=BLOCK_SIZE)
 
 
-def special_i1(self: torch.Tensor):
-    logger.debug("GEMS SPECIAL_I1")
+def _special_i1_forward(self: torch.Tensor):
     x = self
     x_c = x.contiguous()
     out = torch.empty_like(x_c)
@@ -102,6 +213,13 @@ def special_i1(self: torch.Tensor):
         return out
     else:
         return out.view_as(x)
+
+
+def special_i1(self: torch.Tensor):
+    logger.debug("GEMS SPECIAL_I1")
+    if self.requires_grad and torch.is_grad_enabled():
+        return _SpecialI1Function.apply(self)
+    return _special_i1_forward(self)
 
 
 def special_i1_out(self: torch.Tensor, out: torch.Tensor):
@@ -118,3 +236,6 @@ def special_i1_out(self: torch.Tensor, out: torch.Tensor):
     if out_c.data_ptr() != out.data_ptr():
         out.copy_(out_c)
     return out
+
+
+special_i1.attaches_autograd = True
