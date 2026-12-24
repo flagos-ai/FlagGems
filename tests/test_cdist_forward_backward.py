@@ -36,6 +36,20 @@ def _assert_cdist_fb_close(res_out, ref_out, dtype, p):
         utils.gems_assert_close(res_out, ref_out, dtype)
 
 
+def _cdist_backward_ref(grad, x1, x2, p, dist):
+    """Native ``aten._cdist_backward`` with contiguous grad/dist staging.
+
+    The Ascend op-plugin wrapper rejects non-contiguous ``grad``/``dist``
+    arguments ("_cdist_backward requires dist to be contiguous",
+    backend-tests job 159439478141); the transposed operands of the swapped
+    reference call are staged to contiguous copies first.  The values are
+    unchanged, so the reference is identical on every backend.
+    """
+    return torch.ops.aten._cdist_backward(
+        grad.contiguous(), x1, x2, p, dist.contiguous()
+    )
+
+
 @pytest.mark.cdist_forward_backward
 @pytest.mark.parametrize("shape", CDIST_FB_SHAPES)
 # _cdist_backward uses intermediate fp32 accumulation; only float32 is numerically stable
@@ -59,7 +73,7 @@ def test_cdist_forward_backward(shape, dtype, p):
     res_grad = ref_grad.clone().to(flag_gems.device)
 
     ref_gx1 = torch.ops.aten._cdist_backward(ref_grad, ref_x1, ref_x2, p, ref_cdist)
-    ref_gx2 = torch.ops.aten._cdist_backward(
+    ref_gx2 = _cdist_backward_ref(
         ref_grad.transpose(-2, -1), ref_x2, ref_x1, p, ref_cdist.transpose(-2, -1)
     )
     res_gx1, res_gx2 = flag_gems.cdist_forward_backward(
@@ -92,7 +106,7 @@ def test_cdist_forward_backward_zero_distance(p, dtype=torch.float32):
     res_grad = ref_grad.clone().to(flag_gems.device)
 
     ref_gx1 = torch.ops.aten._cdist_backward(ref_grad, ref_x1, ref_x2, p, ref_cdist)
-    ref_gx2 = torch.ops.aten._cdist_backward(
+    ref_gx2 = _cdist_backward_ref(
         ref_grad.transpose(-2, -1), ref_x2, ref_x1, p, ref_cdist.transpose(-2, -1)
     )
     res_gx1, res_gx2 = flag_gems.cdist_forward_backward(
@@ -123,7 +137,7 @@ def test_cdist_forward_backward_padded_lanes_no_nan(dtype=torch.float32):
     res_grad = ref_grad.clone().to(flag_gems.device)
 
     ref_gx1 = torch.ops.aten._cdist_backward(ref_grad, ref_x1, ref_x2, 5.0, ref_cdist)
-    ref_gx2 = torch.ops.aten._cdist_backward(
+    ref_gx2 = _cdist_backward_ref(
         ref_grad.transpose(-2, -1), ref_x2, ref_x1, 5.0, ref_cdist.transpose(-2, -1)
     )
     res_gx1, res_gx2 = flag_gems.cdist_forward_backward(
@@ -151,7 +165,7 @@ def test_cdist_forward_backward_p_zero(dtype=torch.float32):
     res_grad = ref_grad.clone().to(flag_gems.device)
 
     ref_gx1 = torch.ops.aten._cdist_backward(ref_grad, ref_x1, ref_x2, 0.0, ref_cdist)
-    ref_gx2 = torch.ops.aten._cdist_backward(
+    ref_gx2 = _cdist_backward_ref(
         ref_grad.transpose(-2, -1), ref_x2, ref_x1, 0.0, ref_cdist.transpose(-2, -1)
     )
     res_gx1, res_gx2 = flag_gems.cdist_forward_backward(
@@ -189,7 +203,7 @@ def test_cdist_forward_backward_partial_zero_diff(p, dtype=torch.float32):
     res_grad = ref_grad.clone().to(flag_gems.device)
 
     ref_gx1 = torch.ops.aten._cdist_backward(ref_grad, ref_x1, ref_x2, p, ref_cdist)
-    ref_gx2 = torch.ops.aten._cdist_backward(
+    ref_gx2 = _cdist_backward_ref(
         ref_grad.transpose(-2, -1), ref_x2, ref_x1, p, ref_cdist.transpose(-2, -1)
     )
     res_gx1, res_gx2 = flag_gems.cdist_forward_backward(
@@ -271,7 +285,7 @@ def test_cdist_forward_backward_p2_cancellation(dtype=torch.float32):
     res_grad = ref_grad.clone().to(flag_gems.device)
 
     ref_gx1 = torch.ops.aten._cdist_backward(ref_grad, ref_x1, ref_x2, 2.0, ref_cdist)
-    ref_gx2 = torch.ops.aten._cdist_backward(
+    ref_gx2 = _cdist_backward_ref(
         ref_grad.transpose(-2, -1), ref_x2, ref_x1, 2.0, ref_cdist.transpose(-2, -1)
     )
     res_gx1, res_gx2 = flag_gems.cdist_forward_backward(
