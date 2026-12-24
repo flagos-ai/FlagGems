@@ -86,7 +86,7 @@ _SKIP_COMPLEX = pytest.mark.skipif(
     not complex_is_supported, reason="Complex tensors are not supported on this backend"
 )
 _SKIP_CUDA_PROFILER_ON_NPU = pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
+    flag_gems.vendor_name in ("ascend", "tsingmicro"),
     reason="CUDA profiler cannot measure NPU kernel launches",
 )
 
@@ -487,6 +487,10 @@ def to_reference(inp, upcast=False):
     if inp is None:
         return None
     ref_inp = inp
+    # torch_txda cannot convert Byte (uint8) to float, which breaks both the
+    # device reference and torch.isclose on uint8; compare those on CPU.
+    if flag_gems.vendor_name == "tsingmicro" and inp.dtype == torch.uint8:
+        ref_inp = ref_inp.to("cpu")
     if TO_CPU:
         ref_inp = ref_inp.to("cpu")
     if upcast:
