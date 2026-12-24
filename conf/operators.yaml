@@ -20682,6 +20682,17 @@ ops:
   - Tensor
   stages:
   - stable: '4.2'
+- id: scatter_add_backward
+  description: First-order backward of scatter_add, using saved forward state.
+  for:
+  - scatter_add
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: scatter_backward
   description: First-order backward of scatter, using saved forward state.
   for:
@@ -20730,6 +20741,17 @@ ops:
   - Tensor
   stages:
   - stable: '3.0'
+- id: scatter_reduce_backward
+  description: First-order backward of scatter_reduce, using saved forward state.
+  for:
+  - scatter_reduce.two
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: scatter_reduce_two
   description: 'Applies a reduction to source values scattered at the indices specified
     by `index`.
@@ -24079,6 +24101,18 @@ ops:
   - Math
   stages:
   - stable: '4.0'
+- id: sqrt_backward
+  description: Backward of real sqrt using the saved result; grad / (2 * result).
+  for:
+  - sqrt
+  labels:
+  - KernelGen
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: square
   description: Returns a new tensor with the square of the elements of input.
   for:
@@ -25794,6 +25828,17 @@ ops:
   - Tensor
   stages:
   - beta: '5.5'
+- id: unsafe_index_put_backward
+  description: First-order backward of unsafe_index_put, using saved forward state.
+  for:
+  - _unsafe_index_put
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: unsafe_masked_index
   description: Gathers elements from self at given indices where mask is True, filling
     unmasked positions with a scalar value.
@@ -26444,6 +26489,23 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: values_backward
+  description: The backward computation of `values()` on a coalesced sparse COO tensor,
+    exercised through the autograd of the forward operator. ATen has no
+    `values_backward` schema, so this is reached via `_ValuesFunction.backward` in
+    `flag_gems.ops.values_coo` (registered at the Autograd key of `aten::values`)
+    rather than a standalone dispatch entry. The gradient w.r.t. the sparse input
+    reuses its `indices()` and stores a copy of the dense upstream gradient as its
+    `values()`.
+  for:
+  - values
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6.0'
 - id: values_copy
   description: 'Returns a fresh non-aliasing copy of the stored values of a compressed
     sparse tensor (CSR/CSC/BSR/BSC).
@@ -26533,6 +26595,22 @@ ops:
   - LinearAlg
   stages:
   - stable: '2.0'
+- id: var_mean_backward
+  description: |
+    The backward computation of `var_mean()`, combining the variance term `2 * grad_var * (x - mean) / (N - correction)`
+    with the mean term `grad_mean / N`. ATen has no `var_mean_backward` schema, so this is reached through
+    `VarMeanFunction.backward` in `flag_gems.ops.var_mean` rather than a standalone dispatch entry; the Autograd
+    fallthrough registered for `var_mean.correction` lets that wrapper own the differentiable path. fp16/bf16 and
+    fp32 inputs accumulate in fp32, fp64 inputs keep fp64.
+  for:
+  - var_mean.correction
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6.0'
 - id: vdot
   description: Computes the dot product of two 1D vectors along a dimension.
   for:
