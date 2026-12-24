@@ -355,6 +355,19 @@ _PACK_BF16 = tl.constexpr(_PACK_BF16_OK)
 # to fp16 and fp32 lower fine, so bf16 keeps the device-array route.
 _BF16_SCALAR_BY_VALUE = _runtime_device.vendor_name == "nvidia"
 
+# Ascend BiShengIR fails to link ``arith.truncf`` from ``f64`` to narrower
+# floating types (undefined ``__truncdfhf2`` / ``__truncdfsf2`` in libdevice),
+# so Ascend keeps non-fp64 scalars on the host-cast device-array route as well.
+_NARROW_SCALAR_BY_VALUE = _runtime_device.vendor_name != "ascend"
+
+
+def _allow_scalar_by_value(s_dtype: torch.dtype) -> bool:
+    if s_dtype is torch.float64:
+        return True
+    if not _NARROW_SCALAR_BY_VALUE:
+        return False
+    return s_dtype is not torch.bfloat16 or _BF16_SCALAR_BY_VALUE
+
 # ``fast_logf`` / ``fast_log2f`` / ``fast_log10f`` / ``fast_sinf`` / ``fast_cosf``
 # / ``fast_tanf`` / ``fast_expf`` are CUDA libdevice entry points.  HIP does not
 # export them (``AttributeError`` while the JIT hashes the function) and MUSA
@@ -843,19 +856,6 @@ def foreach_binary_kernel_p4(
 
 
 @triton.jit
-def _cast_scalar_arg(scalar_value, S_DT: tl.constexpr):
-    """Cast a ``tl.float64`` scalar kernel argument to ``S_DT``.
-
-    Avoid direct ``f64 -> f16`` truncation, which lowers to the undefined
-    ``__truncdfhf2`` libcall on Ascend BiShengIR. Routing ``float16`` through
-    ``tl.float32`` also matches ATen's ``f64 -> f32 -> f16`` conversion.
-    """
-    if S_DT == tl.float16:
-        return scalar_value.to(tl.float32).to(S_DT)
-    return scalar_value.to(S_DT)
-
-
-@triton.jit
 def _binary_scalar_narrow_body(
     a_raw,
     out_raw,
@@ -881,7 +881,7 @@ def _binary_scalar_narrow_body(
     a_ptr = a_raw.to(tl.pointer_type(A_DT))
     out_ptr = out_raw.to(tl.pointer_type(OUT_DT))
     if SCALAR_BY_VALUE:
-        s = _cast_scalar_arg(scalar_value, S_DT)
+        s = scalar_value.to(S_DT)
     else:
         s = tl.load(scalar_ptr + t)
     s = (s * ALPHA).to(S_DT) if ALPHA != 1 else s
@@ -1018,7 +1018,7 @@ def foreach_binary_scalar_kernel_p4(
     out_ptr = tl.load(meta_ptr + NT + t).to(tl.pointer_type(tl.int64))
     n_elements = tl.load(meta_ptr + 2 * NT + t)
     if SCALAR_BY_VALUE:
-        s = _cast_scalar_arg(scalar_value, S_DT)
+        s = scalar_value.to(S_DT)
     else:
         s = tl.load(scalar_ptr + t)
     s = (s * ALPHA).to(S_DT) if ALPHA != 1 else s
@@ -1075,7 +1075,7 @@ def _ternary_narrow_body(
     c_ptr = c_raw.to(tl.pointer_type(A_DT))
     out_ptr = out_raw.to(tl.pointer_type(OUT_DT))
     if SCALAR_BY_VALUE:
-        s = _cast_scalar_arg(scalar_value, S_DT)
+        s = scalar_value.to(S_DT)
     else:
         s = tl.load(scalar_ptr + t)
 
@@ -1239,7 +1239,7 @@ def foreach_ternary_kernel_p4(
     out_ptr = tl.load(meta_ptr + 3 * NT + t).to(tl.pointer_type(tl.int64))
     n_elements = tl.load(meta_ptr + 4 * NT + t)
     if SCALAR_BY_VALUE:
-        s = _cast_scalar_arg(scalar_value, S_DT)
+        s = scalar_value.to(S_DT)
     else:
         s = tl.load(scalar_ptr + t)
     s = s.to(OUT_DT)
@@ -3245,9 +3245,7 @@ def _launch_scalar_group(
     # the broadcast forms; only a real list needs the equality scan.
     if common is None:
         common = _common_scalar(vals)
-    by_value = common is not None and (
-        s_dtype is not torch.bfloat16 or _BF16_SCALAR_BY_VALUE
-    )
+    by_value = common is not None and _allow_scalar_by_value(s_dtype)
     if by_value:
         scalar_buf = meta  # unused by the kernel; keeps the pointer slot valid
         scalar_value = common
@@ -3818,9 +3816,7 @@ def _launch_ternary_group(
     # device buffer.  The ``.ScalarList`` form still needs the array.
     if common is None:
         common = _common_scalar(v_l)
-    by_value = common is not None and (
-        s_dtype is not torch.bfloat16 or _BF16_SCALAR_BY_VALUE
-    )
+    by_value = common is not None and _allow_scalar_by_value(s_dtype)
     if by_value:
         scalar_buf = meta  # unused by the kernel; keeps the pointer slot valid
         scalar_value = common
