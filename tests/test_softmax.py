@@ -14,6 +14,7 @@
 
 import random
 import time
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -207,7 +208,7 @@ def test_softmax_backward_split_reduction(shape, dtype):
 
 @pytest.mark.softmax_backward
 @pytest.mark.softmax_backward_data
-@pytest.mark.parametrize("dim", [0, -1, -3])
+@pytest.mark.parametrize("dim", [0, 1, -1, -3])
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_softmax_backward_dim_and_empty(dtype, dim):
     """Negative dims follow ATen normalisation; an empty reduction returns empty."""
@@ -281,16 +282,20 @@ def test_softmax_backward_half_to_float(dtype):
     res_grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     res_out = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
 
-    # Device-to-device on purpose: the ATen backward rejects a float32
-    # grad_output with a bfloat16 `input_dtype` ("expected input and grad types
-    # to match"), so this mixed descriptor cannot be expressed through a
-    # CPU reference and is checked against the native kernel directly.
+    res_in_grad = flag_gems.softmax_backward(res_grad, res_out, 1, dtype)
+    assert res_in_grad.dtype == dtype
+    if flag_gems.vendor_name == "ascend":
+        # torch-npu can return fp32 for the mixed descriptor. Compute the
+        # formula in fp32, then round once to the forward input dtype.
+        ref_in_grad = torch.ops.aten._softmax_backward_data(
+            res_grad.cpu().float(), res_out.cpu(), 1, torch.float32
+        )
+        utils.gems_assert_close(res_in_grad, ref_in_grad.to(dtype), dtype, atol=1e-3)
+        return
+
     ref_in_grad = torch.ops.aten._softmax_backward_data(
         res_grad.float(), res_out, 1, dtype
     )
-    res_in_grad = flag_gems.softmax_backward(res_grad, res_out, 1, dtype)
-
-    assert res_in_grad.dtype == dtype
     # Keep both sides on the device: `gems_assert_close` compares descriptors
     # too, and `--ref cpu` cannot host the float32 grad_output / half
     # input_dtype combination this test is about.
@@ -301,21 +306,28 @@ def test_softmax_backward_half_to_float(dtype):
 
 @pytest.mark.softmax_backward
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason="The Ascend override uses different kernels and does not use CUDA profiling",
-)
 def test_softmax_backward_kernel_attribution(dtype):
-    """The row-dominant core shape must run the split kernels, not one CTA/row."""
+    """Check the backend's launch path for a single long row."""
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
             "GCU torch.profiler does not report device_time_total for kernel events"
         )
-    from torch.profiler import ProfilerActivity, profile
-
     shape = (1048576,)
     saved_out = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+
+    if flag_gems.vendor_name == "ascend":
+        # Ascend has a dedicated inner kernel. Observe its real launch without
+        # requesting CUDA profiler activities on an NPU.
+        kernel = flag_gems.softmax_backward.__globals__["softmax_backward_kernel_inner"]
+        with patch.object(kernel, "run", wraps=kernel.run) as launch:
+            result = flag_gems.softmax_backward(grad, saved_out, 0, dtype)
+            flag_gems.runtime.torch_device_fn.synchronize()
+        launch.assert_called_once()
+        assert result.data_ptr() == launch.call_args.args[2].data_ptr()
+        return
+
+    from torch.profiler import ProfilerActivity, profile
 
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         flag_gems.softmax_backward(grad, saved_out, 0, dtype)
@@ -350,6 +362,9 @@ def test_softmax_backward_out_and_strided_grad(dtype):
 
     ref_grad = utils.to_reference(strided_grad, True)
     ref_out = utils.to_reference(saved_out, True)
+    # Upcasting the reference may materialize it on Ascend. Check the actual
+    # gradient given to the out variant, including the transposed axes.
+    assert strided_grad.stride(0) < strided_grad.stride(1)
     assert not strided_grad.is_contiguous()
     ref = torch.ops.aten._softmax_backward_data(ref_grad, ref_out, 1, ref_grad.dtype)
     out = torch.empty(shape, dtype=dtype, device=flag_gems.device)

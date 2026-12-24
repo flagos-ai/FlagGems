@@ -25,12 +25,7 @@ from flag_gems.utils.codegen_config_utils import CodeGenConfig
 logger = logging.getLogger(__name__)
 
 
-try:
-    import torch_npu  # noqa: F401
-
-    atan2 = tl_extra_shim.atan2
-except ImportError:  # noqa: E722
-    atan2 = tl_extra_shim.atan2
+atan2 = tl_extra_shim.atan2
 
 config_ = CodeGenConfig(
     256,

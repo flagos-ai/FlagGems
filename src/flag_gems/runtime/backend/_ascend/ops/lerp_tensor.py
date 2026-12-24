@@ -36,7 +36,6 @@ exact two-branch form because its callers use |w| > 0.5.
 import logging
 
 import torch
-import torch_npu  # noqa: F401  (must be imported before triton on this backend)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl

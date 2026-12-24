@@ -43,7 +43,11 @@ class AsinhBackwardBenchmark(base.Benchmark):
 
     def get_input_iter(self, dtype):
         for shape in self.shapes:
-            yield (torch.rand(shape, device=flag_gems.device, dtype=dtype),)
+            inp = torch.rand(shape, device=flag_gems.device, dtype=dtype)
+            if flag_gems.vendor_name == "enflame":
+                # The backward harness differentiates w.r.t. inputs that require grad.
+                inp.requires_grad_(True)
+            yield (inp,)
 
 
 @pytest.mark.asinh
