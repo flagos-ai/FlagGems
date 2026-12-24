@@ -12,8 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -91,6 +95,7 @@ def fused_adam_(
     amsgrad,
     maximize,
 ):
+    logger.debug("GEMS_ASCEND FUSED_ADAM_")
     if amsgrad or maximize or weight_decay != 0.0:
         raise ValueError("branch absent from the FlagGems source test")
     BLOCK_SIZE = 4096

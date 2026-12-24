@@ -318,7 +318,7 @@ def fractional_max_pool3d_backward(
     output_size,
     indices: torch.Tensor,
 ):
-    logger.debug("GEMS_GCU400 FRACTIONAL_MAX_POOL3D_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 FRACTIONAL_MAX_POOL3D_BACKWARD")
     if isinstance(output_size, int):
         out_d = out_h = out_w = output_size
     else:

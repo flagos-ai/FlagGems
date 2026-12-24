@@ -20,6 +20,8 @@ refuses a bool list outright and a fractional ``alpha`` for integral operands;
 both refusals are reproduced here.
 """
 
+import logging
+
 import torch
 
 from ._foreach_binary_list import (
@@ -31,6 +33,8 @@ from ._foreach_binary_list import (
     promote,
     same_length,
 )
+
+logger = logging.getLogger(__name__)
 
 _BOOL_ERROR = (
     "Subtraction, the `-` operator, with two bool tensors is not supported. "
@@ -57,6 +61,7 @@ def _check_list(xs, alpha):
 
 
 def foreach_sub_list(self, other, *, alpha=1):
+    logger.debug("GEMS_ASCEND FOREACH_SUB_LIST")
     xs = check_tensor_list(self, "self")
     ys = check_tensor_list(other, "other")
     same_length(xs, ys)
@@ -81,6 +86,7 @@ def foreach_sub_list(self, other, *, alpha=1):
 
 
 def foreach_sub_list_(self, other, *, alpha=1):
+    logger.debug("GEMS_ASCEND FOREACH_SUB_LIST_")
     xs = check_tensor_list(self, "self")
     ys = check_tensor_list(other, "other")
     same_length(xs, ys)

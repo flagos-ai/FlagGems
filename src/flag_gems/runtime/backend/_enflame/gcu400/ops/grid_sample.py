@@ -4662,7 +4662,7 @@ def grid_sample(
         >>> print(output.shape)
         torch.Size([1, 3, 64, 64])
     """
-    logger.debug("GEMS_ENFLAME GRID_SAMPLE")
+    logger.debug("GEMS_ENFLAME_GCU400 GRID_SAMPLE")
     # Validate inputs
     _validate_grid_sample_input(input, grid, mode, padding_mode)
 
@@ -4732,7 +4732,7 @@ def grid_sample(
             else:  # reflection
                 kernel = grid_sample_2d_bicubic_reflection_kernel
         else:  # unsupported mode
-            logger.info(f"GEMS_ENFLAME grid_sample mode '{mode}' not supported")
+            logger.info(f"GEMS_ENFLAME_GCU400 grid_sample mode '{mode}' not supported")
             raise NotImplementedError
 
         # Launch kernel with appropriate grid size
@@ -5001,7 +5001,7 @@ def grid_sample(
                     kernel = grid_sample_3d_trilinear_reflection_kernel
         else:  # unsupported mode for 5D
             logger.info(
-                f"GEMS_ENFLAME grid_sample mode '{mode}' not supported for 5D input"
+                f"GEMS_ENFLAME_GCU400 grid_sample mode '{mode}' not supported for 5D input"
             )
             raise NotImplementedError("Unsupported mode for 5D input")
 

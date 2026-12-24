@@ -307,6 +307,7 @@ def _launch_softshrink_kernel(x: torch.Tensor, out: torch.Tensor, lambd: float):
 
 
 def softshrink(self, lambd=0.5):
+    logger.debug("GEMS SOFTSHRINK")
     return pointwise_autograd(self, "softshrink", _softshrink_forward_impl, lambd)
 
 

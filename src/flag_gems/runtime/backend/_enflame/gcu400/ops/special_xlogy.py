@@ -198,14 +198,14 @@ def special_xlogy_func(x, y):
 
 
 def special_xlogy(A, B):
-    logger.debug("GEMS_ENFLAME SPECIAL_XLOGY")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_XLOGY")
     if _xlogy_flat_applicable(A, B):
         return _launch_xlogy_flat(A, B, None)
     return special_xlogy_func(A, B)
 
 
 def special_xlogy_(A, B):
-    logger.debug("GEMS_ENFLAME SPECIAL_XLOGY_")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_XLOGY_")
     if _xlogy_flat_applicable(A, B):
         return _launch_xlogy_flat(A, B, A)
     return special_xlogy_func(A, B, out0=A)

@@ -111,6 +111,7 @@ class _GeometricInplace(torch.autograd.Function):
 
 
 def geometric_(self, p=0.5, *, generator=None):
+    logger.debug("GEMS_ENFLAME_GCU400 GEOMETRIC_")
     if torch.is_grad_enabled() and self.requires_grad:
         return _GeometricInplace.apply(self, p, generator)
     result = _geometric_impl(self, p, generator=generator)
@@ -119,7 +120,7 @@ def geometric_(self, p=0.5, *, generator=None):
 
 
 def _geometric_impl(self, p, *, generator=None):
-    logger.debug("GEMS_ENFLAME GEOMETRIC_")
+    logger.debug("GEMS_ENFLAME_GCU400 GEOMETRIC_")
     N = volume(self.shape)
     if N == 0:
         return self
@@ -146,7 +147,7 @@ def _geometric_impl(self, p, *, generator=None):
 
 
 def geometric(self, p=0.5, *, generator=None):
-    logger.debug("GEMS_ENFLAME GEOMETRIC")
+    logger.debug("GEMS_ENFLAME_GCU400 GEOMETRIC")
     out = torch.empty_like(self)
     N = volume(out.shape)
     block = _pick_block(N)

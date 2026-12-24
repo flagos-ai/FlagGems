@@ -122,7 +122,7 @@ def dropout_backward_kernel(
 
 
 def dropout(input, p, train=True):
-    logger.debug("GEMS_CAMBRICON NATIVE_DROPOUT_FORWARD")
+    logger.debug("GEMS_CAMBRICON DROPOUT")
     if not train or p == 0:
         out = input.clone()
         mask = torch.ones_like(input, dtype=torch.bool)

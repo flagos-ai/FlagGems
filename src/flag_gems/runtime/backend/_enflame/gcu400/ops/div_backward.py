@@ -132,7 +132,7 @@ def div_backward(
         Tuple ``(grad_self, grad_other)`` matching the shapes of ``self_`` and
         ``other``.
     """
-    logger.debug("GEMS_ENFLAME DIV_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 DIV_BACKWARD")
     if not isinstance(grad_output, torch.Tensor):
         raise TypeError("div_backward expects grad_output to be a torch.Tensor")
     if not isinstance(self_, torch.Tensor) or not isinstance(other, torch.Tensor):

@@ -58,15 +58,11 @@ common semantics); launches keep the three-attempt retry that absorbs the extern
 occasional cold-compile failure.
 """
 
-import logging
-
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems.ops._nested_view_from_jagged import _nested_view_from_jagged
-
-logger = logging.getLogger(__name__)
 
 # --- TUNING PARAMS START ---
 _TINY_N = 1024
@@ -115,36 +111,7 @@ def _nvj_copy_kernel(
             tl.store(dst_ptr + offsets, tl.load(src_ptr + offsets))
 
 
-def _launch_with_toolchain_retry(grid, args, launch_kwargs):
-    """Retry the launch on the occasional cold-compile failure (compiler_problems/P02)."""
-    for attempt in range(_TOOLCHAIN_COMPILE_RETRIES):
-        try:
-            return _nvj_copy_kernel[grid](*args, **launch_kwargs)
-        except Exception as error:
-            if attempt == _TOOLCHAIN_COMPILE_RETRIES - 1:
-                raise
-            logger.debug(
-                "_nested_view_from_jagged_copy: retrying Triton launch after "
-                "toolchain failure (attempt %d): %r",
-                attempt,
-                error,
-            )
-
-
-def _launch_copy(src, dst, n_lanes, tile_bytes, num_warps):
-    block = max(tile_bytes // src.element_size(), 64)
-    num_tiles = triton.cdiv(n_lanes, block)
-    grid = (min(max(num_tiles, 1), _GRID_CAP),)
-    _launch_with_toolchain_retry(
-        grid,
-        (src, dst, n_lanes),
-        {
-            "BLOCK_X": block,
-            "MASKED": bool(n_lanes % block),
-            "IDX64": bool(n_lanes > _FLAT_I32_MAX_ELEMENTS),
-            "num_warps": num_warps,
-        },
-    )
+_LAUNCH_PLAN_CACHE = {}
 
 
 def _launch_values_copy(src: torch.Tensor, dst: torch.Tensor) -> None:
@@ -158,21 +125,57 @@ def _launch_values_copy(src: torch.Tensor, dst: torch.Tensor) -> None:
     """
     n_elements = dst.numel()
     itemsize = dst.element_size()
-    total_bytes = n_elements * itemsize
-    if total_bytes <= _SMALL_TILE_BYTES:
-        # Launch-bound: a single exactly-sized block, no stranded lanes.
-        lanes = max(triton.next_power_of_2(n_elements), 64)
-        _launch_copy(src, dst, n_elements, lanes * itemsize, _TINY_WARPS)
-        return
-    target = max(_SMALL_TILE_BYTES, min(_MEDIUM_TILE_BYTES, total_bytes // 32))
-    tile_bytes = 1 << (target.bit_length() - 1)
-    _launch_copy(
-        src,
-        dst,
-        n_elements,
-        tile_bytes,
-        _MEDIUM_WARPS if itemsize <= 2 else 4,
-    )
+    plan = _LAUNCH_PLAN_CACHE.get((n_elements, itemsize))
+    if plan is None:
+        total_bytes = n_elements * itemsize
+        if total_bytes <= _SMALL_TILE_BYTES:
+            # Launch-bound: a single exactly-sized block, no stranded lanes.
+            block = max(triton.next_power_of_2(n_elements), 64)
+            num_warps = _TINY_WARPS
+        else:
+            tiles_target = 128 if itemsize <= 2 else 32
+            target = max(
+                _SMALL_TILE_BYTES,
+                min(_MEDIUM_TILE_BYTES, total_bytes // tiles_target),
+            )
+            block = max((1 << (target.bit_length() - 1)) // itemsize, 64)
+            num_warps = _MEDIUM_WARPS if itemsize <= 2 else 4
+        plan = (
+            block,
+            num_warps,
+            bool(n_elements % block),
+            n_elements > _FLAT_I32_MAX_ELEMENTS,
+        )
+        _LAUNCH_PLAN_CACHE[(n_elements, itemsize)] = plan
+    block, num_warps, masked, idx64 = plan
+    num_tiles = (n_elements + block - 1) // block
+    grid = (num_tiles if num_tiles < _GRID_CAP else _GRID_CAP,)
+    try:
+        _nvj_copy_kernel[grid](
+            src,
+            dst,
+            n_elements,
+            BLOCK_X=block,
+            MASKED=masked,
+            IDX64=idx64,
+            num_warps=num_warps,
+        )
+    except Exception:
+        for attempt in range(1, _TOOLCHAIN_COMPILE_RETRIES):
+            try:
+                _nvj_copy_kernel[grid](
+                    src,
+                    dst,
+                    n_elements,
+                    BLOCK_X=block,
+                    MASKED=masked,
+                    IDX64=idx64,
+                    num_warps=num_warps,
+                )
+                return
+            except Exception:
+                if attempt == _TOOLCHAIN_COMPILE_RETRIES - 1:
+                    raise
 
 
 def _nested_view_from_jagged_copy(
@@ -188,8 +191,6 @@ def _nested_view_from_jagged_copy(
     splitting the packed jagged dimension into batch elements according to
     `offsets` / `lengths`. The `_copy` variant owns a fresh copy of the buffer,
     which is produced here by a Triton kernel before building the nested view."""
-    logger.debug("GEMS_ENFLAME _NESTED_VIEW_FROM_JAGGED_COPY")
-
     src = self.contiguous() if not self.is_contiguous() else self
     values_copy = torch.empty_like(src)
     n_elements = values_copy.numel()

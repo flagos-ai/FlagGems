@@ -66,6 +66,14 @@ def _assert_same_quantized(res, ref):
 @pytest.mark.make_per_channel_quantized_tensor
 @pytest.mark.parametrize("shape,axis", _SHAPES_AXES)
 @pytest.mark.parametrize("dtype", _QINT)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin",
+    reason=(
+        "kunlunxin: q_per_channel_scales() stores float32 on the device (the "
+        "backend has no float64), while the reference stores float64; the "
+        "native aten::_make_per_channel_quantized_tensor behaves identically"
+    ),
+)
 def test_make_per_channel_quantized_tensor(shape, axis, dtype):
     inp = _rand_int(shape, dtype)
     n = shape[axis]
@@ -106,6 +114,14 @@ def test_make_per_channel_quantized_tensor_float_zero_points(shape, axis, dtype)
 
 @pytest.mark.make_per_channel_quantized_tensor
 @pytest.mark.parametrize("dtype", _QINT)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin",
+    reason=(
+        "kunlunxin: q_per_channel_scales() stores float32 on the device (the "
+        "backend has no float64), while the reference stores float64; the "
+        "native aten::_make_per_channel_quantized_tensor behaves identically"
+    ),
+)
 def test_make_per_channel_quantized_tensor_noncontiguous(dtype):
     inp = _rand_int((16, 32), dtype)[:, ::2]
     n = inp.shape[1]
@@ -122,6 +138,14 @@ def test_make_per_channel_quantized_tensor_noncontiguous(dtype):
 
 
 @pytest.mark.make_per_channel_quantized_tensor
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin",
+    reason=(
+        "kunlunxin: q_per_channel_scales() stores float32 on the device (the "
+        "backend has no float64), while the reference stores float64; the "
+        "native aten::_make_per_channel_quantized_tensor behaves identically"
+    ),
+)
 def test_make_per_channel_quantized_tensor_empty():
     inp = torch.empty((0, 4), dtype=torch.int8, device=flag_gems.device)
     scales = torch.rand(4, device=flag_gems.device) + 0.5
@@ -162,6 +186,14 @@ def _float_reference(inp, scales, zero_points, axis, qdtype):
 @pytest.mark.make_per_channel_quantized_tensor
 @pytest.mark.parametrize("shape,axis", [((4, 8), 0), ((2, 3, 4), 1), ((16, 32), -1)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin",
+    reason=(
+        "kunlunxin: q_per_channel_scales() stores float32 on the device (the "
+        "backend has no float64), while the reference stores float64; the "
+        "native aten::_make_per_channel_quantized_tensor behaves identically"
+    ),
+)
 def test_make_per_channel_quantized_tensor_float_input(shape, axis, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device) * 8.0
     n = shape[axis]

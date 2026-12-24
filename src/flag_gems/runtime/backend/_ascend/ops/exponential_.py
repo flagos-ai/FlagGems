@@ -114,6 +114,7 @@ class _ExponentialInplace(torch.autograd.Function):
 
 
 def exponential_(x, lambd: float = 1.0, *, generator=None, gen=None):
+    logger.debug("GEMS_ASCEND EXPONENTIAL_")
     if gen is not None:
         if generator is not None:
             raise TypeError("Specify only one of generator and gen")

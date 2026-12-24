@@ -38,11 +38,14 @@ The comparison is done in the operands' own dtype (identical to the promoted
 dtype for the benchmarked cases), which is bit-exact for `>=`.
 """
 
+import logging
+
 import torch
-import torch_npu  # noqa: F401  (must precede `import triton` on this runtime)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_GRID = 65535
 
@@ -143,6 +146,7 @@ def _ge_generic_kernel(a_ptr, b_ptr, out_ptr, n, BLOCK: tl.constexpr):
 
 
 def greater_equal(A, B):
+    logger.debug("GEMS_ASCEND GREATER_EQUAL")
     if not isinstance(A, torch.Tensor):
         A = torch.tensor(A, device=B.device if isinstance(B, torch.Tensor) else None)
     if not isinstance(B, torch.Tensor):

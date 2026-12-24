@@ -594,7 +594,7 @@ def _embedding_bag(
             include_last_offset,
             padding_idx,
         )
-    logger.debug("GEMS_ENFLAME _EMBEDDING_BAG")
+    logger.debug("GEMS_ENFLAME_GCU400 _EMBEDDING_BAG")
     return _embedding_bag_impl(
         weight,
         indices,
@@ -624,7 +624,7 @@ def _embedding_bag_forward_only(
     include_last_offset=False,
     padding_idx=-1,
 ):
-    logger.debug("GEMS_ENFLAME _EMBEDDING_BAG_FORWARD_ONLY")
+    logger.debug("GEMS_ENFLAME_GCU400 _EMBEDDING_BAG_FORWARD_ONLY")
     return _embedding_bag_impl(
         weight,
         indices,
@@ -654,7 +654,7 @@ def embedding_bag(
     # implementation and validation with aten._embedding_bag.
     from flag_gems import _embedding_bag
 
-    logger.debug("GEMS_ENFLAME EMBEDDING_BAG")
+    logger.debug("GEMS_ENFLAME_GCU400 EMBEDDING_BAG")
     return _embedding_bag(
         weight,
         indices,

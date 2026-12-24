@@ -33,9 +33,13 @@ Architecture:
     fp64 keeps the precise 1/sqrt
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:  # runtime knobs (launch hooks) live here on Triton 3.x
     _RT = triton.knobs.runtime
@@ -357,6 +361,7 @@ def _launch_pack(ts, n):
 
 
 def foreach_rsqrt_(self):
+    logger.debug("GEMS_METAX FOREACH_RSQRT_")
     tensors = self
     if tensors is None:
         tensors = []

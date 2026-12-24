@@ -81,7 +81,7 @@ def xlogy_func_scalar_tensor(x, y):
 
 
 def xlogy(self, other):
-    logger.debug("GEMS XLOGY")
+    logger.debug("GEMS_ASCEND XLOGY")
     return xlogy_func(self, other)
 
 

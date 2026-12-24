@@ -148,7 +148,7 @@ def special_chebyshev_polynomial_u(x, n):
     uses a compile-time-specialized scalar-order kernel, and keeps the grid
     bounded by ``NUM_SIPS * 2`` with in-kernel striding for large tensors.
     """
-    logger.debug("GEMS_ENFLAME SPECIAL_CHEBYSHEV_POLYNOMIAL_U")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_CHEBYSHEV_POLYNOMIAL_U")
     assert x.dtype == torch.float32, f"unsupported dtype {x.dtype}"
 
     n_is_scalar = not isinstance(n, torch.Tensor)

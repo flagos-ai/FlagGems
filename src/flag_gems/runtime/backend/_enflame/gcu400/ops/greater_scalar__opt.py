@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 
 def greater_scalar(A, B):
-    logger.debug("GEMS_ENFLAME GREATER_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 GREATER_SCALAR")
     out = _gt_scalar_fast(A, B)
     if out is not None:
         return out

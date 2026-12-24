@@ -28,9 +28,13 @@ Iteration 2: the whole tensor list is packed into a single launch per dtype.
   ``tl.math.erf`` and rounded back to the tensor dtype.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 16384
 _BLOCK_STRIDED = 2048
@@ -261,6 +265,7 @@ def _launch_gappy(t):
 
 
 def foreach_erf_(self):
+    logger.debug("GEMS_ASCEND FOREACH_ERF_")
     if not isinstance(self, (list, tuple)):
         raise TypeError(
             "argument 'self' (position 1) must be tuple of Tensors, not "
