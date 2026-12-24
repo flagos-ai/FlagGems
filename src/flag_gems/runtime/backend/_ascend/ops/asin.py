@@ -20,6 +20,8 @@ import triton
 import triton.language as tl
 from triton.runtime import driver
 
+from flag_gems.runtime import torch_device_fn
+
 logger = logging.getLogger(__name__)
 
 # asin polynomial constants (degree-3 minimax fit of the cephes-style identity
@@ -62,7 +64,9 @@ def _asin_kernel(
         a = tl.sqrt(z)
         poly = (((c3 * z + c2) * z + c1) * z + c0) * z * a + a
         res = tl.where(hi, PIO2 - (poly + poly), poly)
-        res = tl.where(xf < 0.0, -res, res)
+        # Restore the input sign bit, including for negative zero.
+        sign = xf.to(tl.int32, bitcast=True) & (-2147483647 - 1)
+        res = (res.to(tl.int32, bitcast=True) ^ sign).to(tl.float32, bitcast=True)
         tl.store(out_ptr + offs, res.to(out_ptr.type.element_ty), mask=mask)
 
 
@@ -74,7 +78,7 @@ def _num_vectorcore():
     if _NUM_VECTORCORE is None:
         try:
             props = driver.active.utils.get_device_properties(
-                torch.npu.current_device()
+                torch_device_fn.current_device()
             )
             _NUM_VECTORCORE = int(props["num_vectorcore"])
         except Exception:
@@ -84,6 +88,10 @@ def _num_vectorcore():
 
 def asin(x):
     logger.debug("GEMS_ASCEND ASIN")
+    if torch.is_grad_enabled() and x.requires_grad:
+        from flag_gems.ops.asin import AsinFunction
+
+        return AsinFunction.apply(x)
     # aten promotes integer inputs to float32; storing back into the input
     # dtype would truncate the result and lose the out-of-domain NaNs.
     out_dtype = x.dtype if x.is_floating_point() else torch.float32

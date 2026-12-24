@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -35,7 +37,9 @@ def _num_vectorcore():
         return _NUM_VECTORCORE
     n = 20
     try:
-        props = _driver.active.utils.get_device_properties(torch.npu.current_device())
+        props = _driver.active.utils.get_device_properties(
+            torch_device_fn.current_device()
+        )
         n = int(props.get("num_vectorcore", props.get("num_aicore", n)))
     except Exception:
         pass
