@@ -461,7 +461,7 @@ def test_where_backward_transposed_operand_values(dtype):
         # ``requires_grad_`` on the transposed tensor preserves its strides, so
         # the backward really sees a non-contiguous operand of shape (7, 5).
         leaf_self = self_t.detach().clone().requires_grad_(True)
-        leaf_other = other.detach().clone().requires_grad_(True)
+        leaf_other = other.detach().requires_grad_(True)
         out = torch.where(cond, leaf_self, leaf_other)
         _check_where_grad_fn(out)
         res_self, res_other = torch.autograd.grad(out, (leaf_self, leaf_other), grad)
