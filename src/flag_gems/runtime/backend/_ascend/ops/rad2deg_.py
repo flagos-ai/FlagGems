@@ -38,10 +38,9 @@ Codex将冷启动改为只编译后执行一次，隔离设备缓存并保留pro
 import triton
 import triton.language as tl
 
-try:  # 10x cheaper than the Triton driver wrapper, same value (raw rtStream_t)
-    from torch_npu._C import _npu_getCurrentRawStreamNoWait as _get_stream
-except Exception:  # pragma: no cover
-    _get_stream = None
+from .. import native_runtime
+
+_get_stream = native_runtime.get_raw_stream_no_wait()
 
 if _get_stream is None:  # pragma: no cover
 

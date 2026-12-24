@@ -498,6 +498,10 @@ jobs:
           backend: ${{ needs.preprocess.outputs.backend }}
           vllm-version: '0.21.0'
           gpu-check-script: ${{ needs.preprocess.outputs.gpu_check }}
+      - name: Soft-reset XPU (prevent NOC errors)
+        shell: bash --login -e -o pipefail {0}
+        run: |
+          xpu-smi -r || echo "xpu-smi soft reset failed; continuing"
       - uses: flagos-ai/FlagOps/actions/run-ondemand-test@main
         with:
           test-command: |

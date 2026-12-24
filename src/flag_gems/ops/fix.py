@@ -67,6 +67,8 @@ def _launch_fix_kernel(x: torch.Tensor, out: torch.Tensor, block_size: int = 102
     ), "Only contiguous tensors are supported"
 
     n_elements = x.numel()
+    if n_elements == 0:
+        return
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
 
     # For floating point types, perform truncation toward zero.

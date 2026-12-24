@@ -188,7 +188,11 @@ class GeneralOpRegistrar:
             self._normalized_config(item)
             for item in self.config
             if self._config_enabled(item)
-            and item[1].__name__ not in self.exclude_ops
+            and not {
+                item[0],
+                item[0].split(".", 1)[0],
+                item[1].__name__,
+            }.intersection(self.exclude_ops)
             and item[0] not in self.cpp_patched_ops
         ]
 
@@ -248,6 +252,11 @@ class GeneralOpRegistrar:
                 )
             except Exception:
                 pass
+
+        if self.device.vendor in (
+            common.vendors.ASCEND,
+            common.vendors.CAMBRICON,
+        ):
             try:
                 self.lib.impl(key, device_fn, device_key, allow_override=True)
             except TypeError:
@@ -258,6 +267,75 @@ class GeneralOpRegistrar:
 
         for dispatch_key, dispatch_fn in dispatch_impls:
             self.lib.impl(key, dispatch_fn, dispatch_key)
+
+        if (
+            key in self._COMPLEX_REDUCTIONS
+            and self.device.vendor == common.vendors.KUNLUNXIN
+        ):
+            self._register_kunlun_reduction_views(key)
+
+    _COMPLEX_REDUCTIONS = {
+        "sum",
+        "sum.dim_IntList",
+        "sum.out",
+        "sum.IntList_out",
+        "mean",
+        "mean.dim",
+        "prod",
+        "prod.dim_int",
+    }
+
+    def _register_kunlun_reduction_views(self, key):
+        import torch
+
+        get_kernel = getattr(torch.library, "get_kernel", None)
+        if get_kernel is None:
+            warnings.warn(
+                "KunlunXin complex view routing requires torch.library.get_kernel; "
+                "using the native math-bit fallback."
+            )
+            return
+
+        name, _, overload = key.partition(".")
+        op = getattr(getattr(torch.ops.aten, name), overload or "default")
+        device = self.device.name
+        negative = torch._C.DispatchKey.Negative
+        conjugate = torch._C.DispatchKey.Conjugate
+
+        def handler(native):
+            def dispatch(keys, inp, *args, **kwargs):
+                # Math-bit registrations are global, including other devices
+                # and real reductions. Keep their original boxed paths.
+                out = kwargs.get("out")
+                dtype = kwargs.get("dtype")
+                if (
+                    inp.device.type == device
+                    and inp.layout == torch.strided
+                    and (
+                        out is None
+                        or (out.device == inp.device and out.layout == torch.strided)
+                    )
+                    and (
+                        inp.is_complex()
+                        or (out is not None and out.is_complex())
+                        or (dtype is not None and dtype.is_complex)
+                    )
+                ):
+                    # complex_reduction consumes lazy input/output flags itself.
+                    # The native fallbacks can first clone/copy the view.
+                    return op.redispatch(
+                        keys.remove(negative).remove(conjugate), inp, *args, **kwargs
+                    )
+                return native.call_boxed(keys, inp, *args, **kwargs)
+
+            return dispatch
+
+        # Capture both original handlers before installing either override.
+        # Own the overrides in the same Library as the device entry.
+        bits = ("Negative", "Conjugate")
+        native_handlers = [(bit, get_kernel(op, bit)) for bit in bits]
+        for bit, native in native_handlers:
+            self.lib.impl(key, handler(native), bit, with_keyset=True)
 
     def for_each(self):
         for key, func, extra_dispatch_keys in self.config:

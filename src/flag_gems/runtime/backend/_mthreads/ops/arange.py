@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import logging
-import math
 from typing import Optional
 
 import torch
@@ -21,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.arange import _prepare_arange_args
 from flag_gems.ops.arange import arange_start as default_arange_start
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -61,9 +61,6 @@ def arange_kernel(
     if USE_INT64:
         offsets = offsets.to(tl.int64)
         n_elements = tl.full((1,), n_elements, tl.int64)
-    else:
-        offsets = offsets.to(tl.int32)
-        n_elements = tl.full((1,), n_elements, tl.int32)
     mask = offsets < n_elements
 
     if IS_FLOAT:
@@ -85,17 +82,6 @@ def _normalize_scalar(value):
     if isinstance(value, torch.Tensor):
         return value.item()
     return value
-
-
-def _compute_size(start, end, step, is_float_dtype: bool) -> int:
-    if step == 0:
-        raise ValueError("arange(): step must be non-zero.")
-    if is_float_dtype:
-        size = math.ceil((end - start) / step)
-    else:
-        sgn = (step > 0) - (step < 0)
-        size = (end - start + step - sgn) // step
-    return int(size) if size > 0 else 0
 
 
 def _use_triton(dtype: torch.dtype, device: torch.device, size: int) -> bool:
@@ -143,8 +129,8 @@ def arange_start(
     end = _normalize_scalar(end)
     step = _normalize_scalar(step)
 
-    if dtype is None:
-        dtype = torch.int64
+    original_start, original_end, original_step = start, end, step
+    start, end, step, size, dtype = _prepare_arange_args(start, end, step, dtype)
     if pin_memory is None:
         pin_memory = False
     if device is None:
@@ -152,28 +138,14 @@ def arange_start(
     else:
         device = torch.device(device)
 
-    # Handle int64 dtype with float parameters - convert to int
-    if dtype is torch.int64:
-        if (
-            isinstance(start, float)
-            or isinstance(end, float)
-            or isinstance(step, float)
-        ):
-            start = int(start) if isinstance(start, float) else start
-            end = int(end) if isinstance(end, float) else end
-            step = int(step) if isinstance(step, float) else step
-            if step == 0:
-                raise RuntimeError("step must be nonzero")
-
-    is_float_dtype = torch.is_floating_point(torch.tensor(0, dtype=dtype))
+    is_float_dtype = dtype.is_floating_point
     use_int64 = dtype == torch.int64
-    size = _compute_size(start, end, step, is_float_dtype)
 
     if not _use_triton(dtype, device, size):
         return default_arange_start(
-            start,
-            end,
-            step,
+            original_start,
+            original_end,
+            original_step,
             dtype=dtype,
             layout=layout,
             device=device,

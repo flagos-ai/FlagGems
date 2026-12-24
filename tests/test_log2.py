@@ -92,6 +92,10 @@ def test_log2(shape, dtype):
 
 
 @pytest.mark.log2
+@pytest.mark.skipif(
+    not utils.complex_is_supported,
+    reason="Complex tensors are not supported on this backend",
+)
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", LOG2_COMPLEX_DTYPES)
 def test_log2_complex(shape, dtype):
@@ -123,6 +127,10 @@ def test_log2_complex(shape, dtype):
 
 
 @pytest.mark.log2_
+@pytest.mark.skipif(
+    not utils.complex_is_supported,
+    reason="Complex tensors are not supported on this backend",
+)
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", LOG2_COMPLEX_DTYPES)
 def test_log2__complex(shape, dtype):

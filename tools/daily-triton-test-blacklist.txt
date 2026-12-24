@@ -1,4 +1,4 @@
-# NVIDIA daily python-op only; PR and other backend tests remain enabled.
+# NVIDIA daily triton-test only; PR and other backend tests remain enabled.
 # Run 45737751466; GPU 3 first-parameter-only recheck still fails these cases.
 tests/test_nested_tensor_size.py # Jagged dispatch missing; ragged size/scalar semantics incorrect.
 # Local full-suite recheck: CUDA illegal access poisons subsequent tests.
@@ -15,3 +15,5 @@ tests/test_fused_experts_impl.py # vllm._C ops (silu_and_mul etc.) not compiled 
 tests/test_cudnn_rnn_backward.py # _cudnn_rnn_backward bf16 path: autograd engine rejects tensors lacking grad_fn.
 # Daily scan 2026-12-04: NGC torch image enables TF32 for cuBLAS by default.
 tests/test_euclidean_dist.py # torch._euclidean_dist reference is matmul-based and loses ~1e-3 under TF32; the FlagGems kernel is exact.
+# Daily scan 2026-12-09: importing flag_gems fails on this runner's torch (tests/conftest.py cannot load).
+tests/test_cholesky.py # src/flag_gems/ops/cholesky.py:36 calls torch.ops.aten.cholesky.default at import; AttributeError: '_OpNamespace' 'aten' object has no attribute 'cholesky'.

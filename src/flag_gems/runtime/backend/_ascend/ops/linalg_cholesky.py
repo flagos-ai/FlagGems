@@ -56,12 +56,6 @@ global barrier and only 2-3 tiles are ever live:
 """
 
 import torch
-
-try:  # torch_npu has to be imported before triton on this target
-    import torch_npu  # noqa: F401
-except Exception:  # pragma: no cover - non NPU hosts
-    pass
-
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
