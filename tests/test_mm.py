@@ -77,6 +77,7 @@ def test_mm(M, N, K, dtype, b_column_major):
 
 @pytest.mark.mm
 @pytest.mark.mm_out
+@pytest.mark.mm_streamk
 @pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="NVIDIA Ampere Stream-K")
 @pytest.mark.parametrize("dtype", GEMM_DTYPES)
 @pytest.mark.parametrize("m,n,k", [(16, 256, 2048), (65, 257, 2049)])
