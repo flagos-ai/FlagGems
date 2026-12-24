@@ -329,6 +329,9 @@ def masked_fill_value_grad_kernel(grad_output, expand_mask, zero):
     return tl.where(expand_mask == 1, grad_output, zero)
 
 
+_MAX_GRID = 65535
+
+
 @triton.jit
 def masked_fill_backward_flat_kernel(
     grad_ptr,
@@ -340,23 +343,29 @@ def masked_fill_backward_flat_kernel(
     INT64: tl.constexpr,
 ):
     """Flat ``grad_output`` with a mask of the same shape and layout."""
-    if INT64:
-        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-    else:
-        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    if EVEN:
-        grad = tl.load(grad_ptr + offs)
-        keep = tl.load(mask_ptr + offs)
-        tl.store(out_ptr + offs, tl.where(keep, tl.zeros((BLOCK,), grad.dtype), grad))
-    else:
-        in_bounds = offs < n_elements
-        grad = tl.load(grad_ptr + offs, mask=in_bounds, other=0.0)
-        keep = tl.load(mask_ptr + offs, mask=in_bounds, other=0)
-        tl.store(
-            out_ptr + offs,
-            tl.where(keep, tl.zeros((BLOCK,), grad.dtype), grad),
-            mask=in_bounds,
-        )
+    pid = tl.program_id(0)
+    stride = tl.num_programs(0)
+    num_blocks = tl.cdiv(n_elements, BLOCK)
+    for block_idx in range(pid, num_blocks, stride):
+        if INT64:
+            offs = block_idx.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        else:
+            offs = block_idx * BLOCK + tl.arange(0, BLOCK)
+        if EVEN:
+            grad = tl.load(grad_ptr + offs)
+            keep = tl.load(mask_ptr + offs)
+            tl.store(
+                out_ptr + offs, tl.where(keep, tl.zeros((BLOCK,), grad.dtype), grad)
+            )
+        else:
+            in_bounds = offs < n_elements
+            grad = tl.load(grad_ptr + offs, mask=in_bounds, other=0.0)
+            keep = tl.load(mask_ptr + offs, mask=in_bounds, other=0)
+            tl.store(
+                out_ptr + offs,
+                tl.where(keep, tl.zeros((BLOCK,), grad.dtype), grad),
+                mask=in_bounds,
+            )
 
 
 @triton.jit
@@ -375,23 +384,29 @@ def masked_fill_backward_wrap_kernel(
     Only leading dimensions may be broadcast: the mask is contiguous and its
     trailing run is a suffix of ``grad_output.shape``.
     """
-    if INT64:
-        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-    else:
-        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    if EVEN:
-        grad = tl.load(grad_ptr + offs)
-        keep = tl.load(mask_ptr + (offs % MASK_N))
-        tl.store(out_ptr + offs, tl.where(keep, tl.zeros((BLOCK,), grad.dtype), grad))
-    else:
-        in_bounds = offs < n_elements
-        grad = tl.load(grad_ptr + offs, mask=in_bounds, other=0.0)
-        keep = tl.load(mask_ptr + (offs % MASK_N), mask=in_bounds, other=0)
-        tl.store(
-            out_ptr + offs,
-            tl.where(keep, tl.zeros((BLOCK,), grad.dtype), grad),
-            mask=in_bounds,
-        )
+    pid = tl.program_id(0)
+    stride = tl.num_programs(0)
+    num_blocks = tl.cdiv(n_elements, BLOCK)
+    for block_idx in range(pid, num_blocks, stride):
+        if INT64:
+            offs = block_idx.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        else:
+            offs = block_idx * BLOCK + tl.arange(0, BLOCK)
+        if EVEN:
+            grad = tl.load(grad_ptr + offs)
+            keep = tl.load(mask_ptr + (offs % MASK_N))
+            tl.store(
+                out_ptr + offs, tl.where(keep, tl.zeros((BLOCK,), grad.dtype), grad)
+            )
+        else:
+            in_bounds = offs < n_elements
+            grad = tl.load(grad_ptr + offs, mask=in_bounds, other=0.0)
+            keep = tl.load(mask_ptr + (offs % MASK_N), mask=in_bounds, other=0)
+            tl.store(
+                out_ptr + offs,
+                tl.where(keep, tl.zeros((BLOCK,), grad.dtype), grad),
+                mask=in_bounds,
+            )
 
 
 @triton.jit
@@ -404,18 +419,21 @@ def masked_fill_backward_sum_flat_kernel(
     INT64: tl.constexpr,
 ):
     """Partial sums of the upstream gradient over the selected positions."""
-    if INT64:
-        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-    else:
-        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    in_bounds = offs < n_elements
-    grad = tl.load(grad_ptr + offs, mask=in_bounds, other=0.0)
-    keep = tl.load(mask_ptr + offs, mask=in_bounds, other=0)
-    if grad_ptr.dtype.element_ty == tl.float64:
-        values = tl.where(keep, grad.to(tl.float64), 0.0)
-    else:
-        values = tl.where(keep, grad.to(tl.float32), 0.0)
-    tl.store(part_ptr + tl.program_id(0), tl.sum(values))
+    pid = tl.program_id(0)
+    stride = tl.num_programs(0)
+    num_blocks = tl.cdiv(n_elements, BLOCK)
+    acc_dtype = tl.float64 if grad_ptr.dtype.element_ty == tl.float64 else tl.float32
+    acc = tl.zeros((BLOCK,), dtype=acc_dtype)
+    for block_idx in range(pid, num_blocks, stride):
+        if INT64:
+            offs = block_idx.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        else:
+            offs = block_idx * BLOCK + tl.arange(0, BLOCK)
+        in_bounds = offs < n_elements
+        grad = tl.load(grad_ptr + offs, mask=in_bounds, other=0.0)
+        keep = tl.load(mask_ptr + offs, mask=in_bounds, other=0)
+        acc += tl.where(keep, grad.to(acc_dtype), 0.0)
+    tl.store(part_ptr + pid, tl.sum(acc))
 
 
 @triton.jit
@@ -429,18 +447,21 @@ def masked_fill_backward_sum_wrap_kernel(
     INT64: tl.constexpr,
 ):
     """Partial sums with a mask that repeats every ``MASK_N`` elements."""
-    if INT64:
-        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-    else:
-        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    in_bounds = offs < n_elements
-    grad = tl.load(grad_ptr + offs, mask=in_bounds, other=0.0)
-    keep = tl.load(mask_ptr + (offs % MASK_N), mask=in_bounds, other=0)
-    if grad_ptr.dtype.element_ty == tl.float64:
-        values = tl.where(keep, grad.to(tl.float64), 0.0)
-    else:
-        values = tl.where(keep, grad.to(tl.float32), 0.0)
-    tl.store(part_ptr + tl.program_id(0), tl.sum(values))
+    pid = tl.program_id(0)
+    stride = tl.num_programs(0)
+    num_blocks = tl.cdiv(n_elements, BLOCK)
+    acc_dtype = tl.float64 if grad_ptr.dtype.element_ty == tl.float64 else tl.float32
+    acc = tl.zeros((BLOCK,), dtype=acc_dtype)
+    for block_idx in range(pid, num_blocks, stride):
+        if INT64:
+            offs = block_idx.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        else:
+            offs = block_idx * BLOCK + tl.arange(0, BLOCK)
+        in_bounds = offs < n_elements
+        grad = tl.load(grad_ptr + offs, mask=in_bounds, other=0.0)
+        keep = tl.load(mask_ptr + (offs % MASK_N), mask=in_bounds, other=0)
+        acc += tl.where(keep, grad.to(acc_dtype), 0.0)
+    tl.store(part_ptr + pid, tl.sum(acc))
 
 
 def masked_fill(inp, mask, value):
@@ -540,7 +561,7 @@ def _masked_fill_input_grad(grad_output, mask):
             # ``(BLOCK, EVEN, INT64)`` otherwise.
             consts = (wrap, block, even, int64) if wrap else (block, even, int64)
             with torch_device_fn.device(grad_output.device):
-                kernel[(triton.cdiv(numel, block),)](
+                kernel[(min(triton.cdiv(numel, block), _MAX_GRID),)](
                     grad_output, mask, out, numel, *consts, num_warps=warps
                 )
             return out
@@ -577,7 +598,7 @@ def _masked_fill_value_grad(grad_output, mask):
 
     if wrap is not None and numel > 0:
         block, warps = _flat_tile(numel)
-        num_parts = triton.cdiv(numel, block)
+        num_parts = min(triton.cdiv(numel, block), _MAX_GRID)
         acc_dtype = (
             torch.float64 if grad_output.dtype == torch.float64 else torch.float32
         )

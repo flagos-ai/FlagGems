@@ -677,3 +677,35 @@ def test_masked_fill_backward_fp64_value_grad():
     (res_gv,) = torch.autograd.grad(out, val, grad_out)
     expected = torch.tensor(1.0, dtype=torch.float64, device=flag_gems.device)
     utils.gems_assert_close(res_gv, utils.to_reference(expected), torch.float64)
+
+
+@pytest.mark.masked_fill_backward
+@pytest.mark.parametrize("broadcast_mask", [False, True])
+def test_masked_fill_backward_grid_stride_forced_limit(monkeypatch, broadcast_mask):
+    """Grid-stride loops must cover the last tile and scalar value grad under a small grid."""
+    import importlib
+
+    mf_mod = importlib.import_module("flag_gems.ops.masked_fill")
+    monkeypatch.setattr(mf_mod, "_MAX_GRID", 4)
+    device = flag_gems.device
+    shape = (9, 1024) if broadcast_mask else (9237,)
+    inp = torch.randn(shape, dtype=torch.float32, device=device, requires_grad=True)
+    mask_shape = (1024,) if broadcast_mask else shape
+    mask = (torch.arange(mask_shape[0], device=device) % 3) == 0
+    val = torch.tensor(1.5, dtype=torch.float32, device=device, requires_grad=True)
+    grad_out = torch.randn(shape, dtype=torch.float32, device=device)
+
+    out = flag_gems.masked_fill(inp, mask, val)
+    res_gi, res_gv = torch.autograd.grad(out, (inp, val), grad_out)
+
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    ref_val = utils.to_reference(val.detach()).requires_grad_()
+    ref_out = torch.masked_fill(ref_inp, utils.to_reference(mask), ref_val)
+    ref_gi, ref_gv = torch.autograd.grad(
+        ref_out, (ref_inp, ref_val), utils.to_reference(grad_out)
+    )
+    utils.gems_assert_close(res_gi, ref_gi, torch.float32)
+    utils.gems_assert_close(
+        res_gi.reshape(-1)[-64:], ref_gi.reshape(-1)[-64:], torch.float32
+    )
+    utils.gems_assert_close(res_gv, ref_gv, torch.float32, reduce_dim=inp.numel())
