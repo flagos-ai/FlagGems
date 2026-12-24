@@ -771,6 +771,15 @@ def flash_fwd_splitkv_kernel_heur_num_warps(args):
     return 4
 
 
+def flash_fwd_splitkv_kernel_heur_num_stages(args):
+    # MetaX C550 allows 64KB of shared memory per block; the default 3-stage
+    # pipeline needs 72KB at head_dim=128 and raises OutOfResources (#2811).
+    # A single stage fits both supported head dimensions.
+    if runtime.device.vendor_name == "metax":
+        return 1
+    return 3
+
+
 @libentry()
 @triton.heuristics(
     values={
@@ -778,7 +787,7 @@ def flash_fwd_splitkv_kernel_heur_num_warps(args):
         "BLOCK_N": block_n_splitkv_heuristic_spec_args,
         "BLOCK_K": flash_fwd_splitkv_kernel_heur_block_k,
         "num_warps": flash_fwd_splitkv_kernel_heur_num_warps,
-        "num_stages": lambda args: 3,
+        "num_stages": flash_fwd_splitkv_kernel_heur_num_stages,
         "PRE_LOAD_V": lambda args: True,
         "IS_EVEN_MN": is_even_mn_spec_args,
     }

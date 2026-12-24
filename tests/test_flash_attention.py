@@ -133,8 +133,9 @@ def torch_flash_fwd(
     k = k.transpose(1, 2)
     v = v.transpose(1, 2)
 
-    if vendor_name == "ascend":
-        # The native ATen FlashAttention reference is unavailable on Ascend.
+    if vendor_name in ("ascend", "metax"):
+        # The native ATen FlashAttention reference is unavailable on Ascend;
+        # MetaX's build lacks flash-attention kernels for windowed attention.
         window_size = (
             extra_kwargs.get("window_size_left", -1),
             extra_kwargs.get("window_size_right", -1),
@@ -472,7 +473,6 @@ def attn_bias_from_alibi_slopes(slopes, seqlen_q, seqlen_k, causal=False):
     reason="Issue #2809: The operator fails this test on Nvidia at least."
 )
 @pytest.mark.skipif(cfg.TO_CPU, reason="Unsupported in CPU mode")
-@pytest.mark.skipif(vendor_name == "metax", reason="Issue #2811: Not supported")
 @pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2810: RuntimeError")
 @pytest.mark.skipif(vendor_name == "mthreads", reason="Issue #2812: Not working")
 @pytest.mark.skipif(vendor_name == "tsingmicro", reason="Issue #4083: Not working")
@@ -735,7 +735,6 @@ def test_flash_attention_forward_gqa_alibi_softcap(
 
 @pytest.mark.skipif(cfg.TO_CPU, reason="Unsupported in CPU mode")
 @pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2810: RuntimeError")
-@pytest.mark.skipif(vendor_name == "metax", reason="Issue #2811: Not working")
 @pytest.mark.skipif(vendor_name == "mthreads", reason="Issue #2812: Not working")
 @pytest.mark.skipif(vendor_name == "kunlunxin", reason="Issue #2814: Not working")
 @pytest.mark.skipif(vendor_name == "tsingmicro", reason="Issue #4083: Not working")
@@ -811,7 +810,6 @@ def test_flash_attention_foward_splitkv(
 
 @pytest.mark.skipif(cfg.TO_CPU, reason="Unsupported in CPU mode")
 @pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2810: RuntimeError")
-@pytest.mark.skipif(vendor_name == "metax", reason="Issue #2811: Not working")
 @pytest.mark.skipif(vendor_name == "mthreads", reason="Issue #2812: Not working")
 @pytest.mark.skipif(vendor_name == "kunlunxin", reason="Issue #2814: Not working")
 @pytest.mark.skipif(vendor_name == "cambricon", reason="Issue #5254: Not supported")
