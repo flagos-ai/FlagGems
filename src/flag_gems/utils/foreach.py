@@ -644,9 +644,10 @@ def _binary_wide_body(
     ALPHA: tl.constexpr,
     B_SCALAR: tl.constexpr,
     BLOCK: tl.constexpr,
+    tile,
 ):
     """Four 16-bit elements per lane; same semantics as the narrow body."""
-    offset = tl.program_id(1) * (BLOCK // 4)
+    offset = tile * (BLOCK // 4)
 
     a_ptr = tl.load(meta_ptr + t).to(tl.pointer_type(tl.int64))
     b_raw = tl.load(meta_ptr + NT + t)
@@ -703,13 +704,14 @@ def _binary_narrow_body(
     ALPHA: tl.constexpr,
     B_SCALAR: tl.constexpr,
     BLOCK: tl.constexpr,
+    tile,
 ):
     """The element-indexed body: one operand element per lane.
 
     The metadata is passed in already loaded: re-reading it here would leave two
     identical loads in the two arms of the caller's alignment branch.
     """
-    offset = tl.program_id(1) * BLOCK
+    offset = tile * BLOCK
 
     a_ptr = _binary_storage_pointer(a_raw, A_DT)
     b_ptr = _binary_storage_pointer(b_raw, B_DT)
@@ -729,6 +731,69 @@ def _binary_narrow_body(
     if _ASCEND_BOOL_BYTE_STORAGE and OUT_DT == tl.int1:
         result = result.to(tl.uint8)
     tl.store(out_ptr + idx, result, mask=mask)
+
+
+@triton.jit
+def _binary_dispatch_tile(
+    meta_ptr,
+    t,
+    a_raw,
+    b_raw,
+    out_raw,
+    n_elements,
+    fn: tl.constexpr,
+    NT: tl.constexpr,
+    A_DT: tl.constexpr,
+    B_DT: tl.constexpr,
+    OUT_DT: tl.constexpr,
+    ALPHA: tl.constexpr,
+    B_SCALAR: tl.constexpr,
+    BLOCK: tl.constexpr,
+    tile,
+):
+    # Bit-splitting a word is only well defined when all three dtypes are 16
+    # bits wide; for anything else this folds to the narrow body at compile time.
+    IS16: tl.constexpr = (
+        (A_DT.primitive_bitwidth == 16)
+        & (B_DT.primitive_bitwidth == 16)
+        & (OUT_DT.primitive_bitwidth == 16)
+        & (_PACK_BF16 or A_DT != tl.bfloat16)
+    )
+    if IS16:
+        if (((a_raw | b_raw | out_raw) & 7) == 0) & ((n_elements & 3) == 0):
+            _binary_wide_body(
+                meta_ptr, t, fn, NT, A_DT, B_DT, OUT_DT, ALPHA, B_SCALAR, BLOCK, tile
+            )
+        else:
+            _binary_narrow_body(
+                a_raw,
+                b_raw,
+                out_raw,
+                n_elements,
+                fn,
+                A_DT,
+                B_DT,
+                OUT_DT,
+                ALPHA,
+                B_SCALAR,
+                BLOCK,
+                tile,
+            )
+    else:
+        _binary_narrow_body(
+            a_raw,
+            b_raw,
+            out_raw,
+            n_elements,
+            fn,
+            A_DT,
+            B_DT,
+            OUT_DT,
+            ALPHA,
+            B_SCALAR,
+            BLOCK,
+            tile,
+        )
 
 
 @triton.jit
@@ -789,47 +854,63 @@ def foreach_binary_kernel(
     out_raw = tl.load(meta_ptr + 2 * NT + t)
     n_elements = tl.load(meta_ptr + 3 * NT + t)
 
-    # Bit-splitting a word is only well defined when all three dtypes are 16
-    # bits wide; for anything else this folds to the narrow body at compile time.
-    IS16: tl.constexpr = (
-        (A_DT.primitive_bitwidth == 16)
-        & (B_DT.primitive_bitwidth == 16)
-        & (OUT_DT.primitive_bitwidth == 16)
-        & (_PACK_BF16 or A_DT != tl.bfloat16)
+    _binary_dispatch_tile(
+        meta_ptr,
+        t,
+        a_raw,
+        b_raw,
+        out_raw,
+        n_elements,
+        fn,
+        NT,
+        A_DT,
+        B_DT,
+        OUT_DT,
+        ALPHA,
+        B_SCALAR,
+        BLOCK,
+        tl.program_id(1),
     )
-    if IS16:
-        if (((a_raw | b_raw | out_raw) & 7) == 0) & ((n_elements & 3) == 0):
-            _binary_wide_body(
-                meta_ptr, t, fn, NT, A_DT, B_DT, OUT_DT, ALPHA, B_SCALAR, BLOCK
-            )
-        else:
-            _binary_narrow_body(
+
+
+@triton.jit
+def foreach_binary_bounded_kernel(
+    meta_ptr,
+    fn: tl.constexpr,
+    NT: tl.constexpr,
+    A_DT: tl.constexpr,
+    B_DT: tl.constexpr,
+    OUT_DT: tl.constexpr,
+    ALPHA: tl.constexpr,
+    B_SCALAR: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Resource-limited binary specializations retain the same tile math."""
+    for t in range(tl.program_id(0), NT, tl.num_programs(0)):
+        a_raw = tl.load(meta_ptr + t)
+        b_raw = tl.load(meta_ptr + NT + t)
+        out_raw = tl.load(meta_ptr + 2 * NT + t)
+        n_elements = tl.load(meta_ptr + 3 * NT + t)
+        for tile in range(
+            tl.program_id(1), tl.cdiv(n_elements, BLOCK), tl.num_programs(1)
+        ):
+            _binary_dispatch_tile(
+                meta_ptr,
+                t,
                 a_raw,
                 b_raw,
                 out_raw,
                 n_elements,
                 fn,
+                NT,
                 A_DT,
                 B_DT,
                 OUT_DT,
                 ALPHA,
                 B_SCALAR,
                 BLOCK,
+                tile.to(tl.int64),
             )
-    else:
-        _binary_narrow_body(
-            a_raw,
-            b_raw,
-            out_raw,
-            n_elements,
-            fn,
-            A_DT,
-            B_DT,
-            OUT_DT,
-            ALPHA,
-            B_SCALAR,
-            BLOCK,
-        )
 
 
 @triton.jit
@@ -903,14 +984,15 @@ def _binary_scalar_narrow_body(
     ALPHA: tl.constexpr,
     SCALAR_BY_VALUE: tl.constexpr,
     BLOCK: tl.constexpr,
+    t,
+    tile,
 ):
     """The element-indexed body: one operand element per lane.
 
     The metadata is passed in already loaded: re-reading it here would leave two
     identical loads in the two arms of the caller's alignment branch.
     """
-    t = tl.program_id(0)
-    offset = tl.program_id(1) * BLOCK
+    offset = tile * BLOCK
 
     a_ptr = _binary_storage_pointer(a_raw, A_DT)
     out_ptr = _binary_storage_pointer(out_raw, OUT_DT)
@@ -928,6 +1010,86 @@ def _binary_scalar_narrow_body(
     if _ASCEND_BOOL_BYTE_STORAGE and OUT_DT == tl.int1:
         result = result.to(tl.uint8)
     tl.store(out_ptr + idx, result, mask=mask)
+
+
+@triton.jit
+def _binary_scalar_dispatch_tile(
+    meta_ptr,
+    t,
+    a_raw,
+    out_raw,
+    n_elements,
+    scalar_ptr,
+    scalar_value: tl.float64,
+    fn: tl.constexpr,
+    NT: tl.constexpr,
+    A_DT: tl.constexpr,
+    OUT_DT: tl.constexpr,
+    S_DT: tl.constexpr,
+    ALPHA: tl.constexpr,
+    SCALAR_BY_VALUE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    tile,
+):
+    # Packing a word only round-trips when both the operand and the result are
+    # 16 bits wide; for anything else this folds to the narrow body at compile
+    # time.
+    IS16: tl.constexpr = (
+        (A_DT.primitive_bitwidth == 16)
+        & (OUT_DT.primitive_bitwidth == 16)
+        & (_PACK_BF16 or A_DT != tl.bfloat16)
+    )
+    if IS16:
+        if (((a_raw | out_raw) & 7) == 0) & ((n_elements & 3) == 0):
+            _binary_scalar_wide_body(
+                meta_ptr,
+                scalar_ptr,
+                scalar_value,
+                fn,
+                NT,
+                A_DT,
+                OUT_DT,
+                S_DT,
+                ALPHA,
+                SCALAR_BY_VALUE,
+                BLOCK,
+                t,
+                tile,
+            )
+        else:
+            _binary_scalar_narrow_body(
+                a_raw,
+                out_raw,
+                n_elements,
+                scalar_ptr,
+                scalar_value,
+                fn,
+                A_DT,
+                OUT_DT,
+                S_DT,
+                ALPHA,
+                SCALAR_BY_VALUE,
+                BLOCK,
+                t,
+                tile,
+            )
+    else:
+        _binary_scalar_narrow_body(
+            a_raw,
+            out_raw,
+            n_elements,
+            scalar_ptr,
+            scalar_value,
+            fn,
+            A_DT,
+            OUT_DT,
+            S_DT,
+            ALPHA,
+            SCALAR_BY_VALUE,
+            BLOCK,
+            t,
+            tile,
+        )
 
 
 @triton.jit
@@ -978,63 +1140,28 @@ def foreach_binary_scalar_kernel(
     out_raw = tl.load(meta_ptr + NT + t)
     n_elements = tl.load(meta_ptr + 2 * NT + t)
 
-    # Packing a word only round-trips when both the operand and the result are
-    # 16 bits wide; for anything else this folds to the narrow body at compile
-    # time.
-    IS16: tl.constexpr = (
-        (A_DT.primitive_bitwidth == 16)
-        & (OUT_DT.primitive_bitwidth == 16)
-        & (_PACK_BF16 or A_DT != tl.bfloat16)
+    _binary_scalar_dispatch_tile(
+        meta_ptr,
+        t,
+        a_raw,
+        out_raw,
+        n_elements,
+        scalar_ptr,
+        scalar_value,
+        fn,
+        NT,
+        A_DT,
+        OUT_DT,
+        S_DT,
+        ALPHA,
+        SCALAR_BY_VALUE,
+        BLOCK,
+        tl.program_id(1),
     )
-    if IS16:
-        if (((a_raw | out_raw) & 7) == 0) & ((n_elements & 3) == 0):
-            foreach_binary_scalar_kernel_p4(
-                meta_ptr,
-                scalar_ptr,
-                scalar_value,
-                fn,
-                NT,
-                A_DT,
-                OUT_DT,
-                S_DT,
-                ALPHA,
-                SCALAR_BY_VALUE,
-                BLOCK,
-            )
-        else:
-            _binary_scalar_narrow_body(
-                a_raw,
-                out_raw,
-                n_elements,
-                scalar_ptr,
-                scalar_value,
-                fn,
-                A_DT,
-                OUT_DT,
-                S_DT,
-                ALPHA,
-                SCALAR_BY_VALUE,
-                BLOCK,
-            )
-    else:
-        _binary_scalar_narrow_body(
-            a_raw,
-            out_raw,
-            n_elements,
-            scalar_ptr,
-            scalar_value,
-            fn,
-            A_DT,
-            OUT_DT,
-            S_DT,
-            ALPHA,
-            SCALAR_BY_VALUE,
-            BLOCK,
-        )
 
 
 @triton.jit
-def foreach_binary_scalar_kernel_p4(
+def foreach_binary_scalar_bounded_kernel(
     meta_ptr,
     scalar_ptr,
     scalar_value: tl.float64,
@@ -1047,9 +1174,52 @@ def foreach_binary_scalar_kernel_p4(
     SCALAR_BY_VALUE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
+    """Resource-limited scalar specializations retain the same tile math."""
+    for t in range(tl.program_id(0), NT, tl.num_programs(0)):
+        a_raw = tl.load(meta_ptr + t)
+        out_raw = tl.load(meta_ptr + NT + t)
+        n_elements = tl.load(meta_ptr + 2 * NT + t)
+        for tile in range(
+            tl.program_id(1), tl.cdiv(n_elements, BLOCK), tl.num_programs(1)
+        ):
+            _binary_scalar_dispatch_tile(
+                meta_ptr,
+                t,
+                a_raw,
+                out_raw,
+                n_elements,
+                scalar_ptr,
+                scalar_value,
+                fn,
+                NT,
+                A_DT,
+                OUT_DT,
+                S_DT,
+                ALPHA,
+                SCALAR_BY_VALUE,
+                BLOCK,
+                tile.to(tl.int64),
+            )
+
+
+@triton.jit
+def _binary_scalar_wide_body(
+    meta_ptr,
+    scalar_ptr,
+    scalar_value: tl.float64,
+    fn: tl.constexpr,
+    NT: tl.constexpr,
+    A_DT: tl.constexpr,
+    OUT_DT: tl.constexpr,
+    S_DT: tl.constexpr,
+    ALPHA: tl.constexpr,
+    SCALAR_BY_VALUE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    t,
+    tile,
+):
     """Four 16-bit elements per lane; :func:`foreach_binary_scalar_kernel` semantics."""
-    t = tl.program_id(0)
-    offset = tl.program_id(1) * (BLOCK // 4)
+    offset = tile * (BLOCK // 4)
 
     a_ptr = tl.load(meta_ptr + t).to(tl.pointer_type(tl.int64))
     out_ptr = tl.load(meta_ptr + NT + t).to(tl.pointer_type(tl.int64))
@@ -1073,6 +1243,38 @@ def foreach_binary_scalar_kernel_p4(
             fn(a3.to(OUT_DT), s.to(OUT_DT)).to(OUT_DT),
         ),
         mask=mask,
+    )
+
+
+@triton.jit
+def foreach_binary_scalar_kernel_p4(
+    meta_ptr,
+    scalar_ptr,
+    scalar_value: tl.float64,
+    fn: tl.constexpr,
+    NT: tl.constexpr,
+    A_DT: tl.constexpr,
+    OUT_DT: tl.constexpr,
+    S_DT: tl.constexpr,
+    ALPHA: tl.constexpr,
+    SCALAR_BY_VALUE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Four 16-bit elements per lane; :func:`foreach_binary_scalar_kernel` semantics."""
+    _binary_scalar_wide_body(
+        meta_ptr,
+        scalar_ptr,
+        scalar_value,
+        fn,
+        NT,
+        A_DT,
+        OUT_DT,
+        S_DT,
+        ALPHA,
+        SCALAR_BY_VALUE,
+        BLOCK,
+        tl.program_id(0),
+        tl.program_id(1),
     )
 
 
@@ -2805,6 +3007,22 @@ def _launch_binary_kernel(
 _GRID_CACHE: Dict[Tuple[int, int], Tuple[int, Tuple[int, int]]] = {}
 _GRID_CACHE_LIMIT = 64
 
+# Resource caps are explicitly registered by an operator implementation, not
+# inferred from shapes or kernel names. No other operation changes its plan.
+_BINARY_BLOCK_LIMITS: Dict[Callable, int] = {}
+
+
+def _register_binary_block_limit(fn: Callable, block: int) -> None:
+    _BINARY_BLOCK_LIMITS[fn] = block
+
+
+def _bounded_binary_grid(nt: int, max_numel: int, block: int) -> Tuple[int, int]:
+    # The Ascend flattened coreDim limit is 65535. The bounded kernels stride
+    # both axes; reducing the grid cannot drop a tensor or a partial tile.
+    grid_x = min(nt, 65535)
+    grid_y = min(triton.cdiv(max_numel, block), 65535 // grid_x)
+    return grid_x, grid_y
+
 
 def _launch_binary_group(
     a_list: List[torch.Tensor],
@@ -2854,6 +3072,30 @@ def _launch_binary_group(
     # built plus the three dtypes and the pack threshold, so an identical
     # metadata tensor answers the previous call's answer.
     d_dt = d_list[0].dtype
+    limit = _BINARY_BLOCK_LIMITS.get(fn)
+    if limit is not None and d_dt.is_floating_point:
+        grid = _bounded_binary_grid(nt, max_numel, limit)
+        kernel = (
+            foreach_binary_kernel
+            if grid == (nt, triton.cdiv(max_numel, limit))
+            else foreach_binary_bounded_kernel
+        )
+        _launch_binary_kernel(
+            meta,
+            grid,
+            nt,
+            fn,
+            tl_dtype(a_dt),
+            tl_dtype(b_dt),
+            tl_dtype(d_dt),
+            alpha,
+            b_scalar,
+            limit,
+            kernel,
+        )
+        _STATS.executor_launches += 1
+        _STATS.groups += 1
+        return
     plan = _LAST_BINARY_PLAN[0]
     if (
         plan is not None
@@ -3244,14 +3486,20 @@ def _launch_scalar_group(
     # derive their block from ``_pick_block(numels)`` and their second
     # dimension from a ceiling division of the same two numbers, so the entry
     # is interchangeable.
-    cached_grid = _GRID_CACHE.get((nt, max_numel))
-    if cached_grid is None:
-        block = _pick_block(numels)
-        cached_grid = (block, (nt, -(-max_numel // block)))
-        if len(_GRID_CACHE) >= _GRID_CACHE_LIMIT:
-            _GRID_CACHE.pop(next(iter(_GRID_CACHE)))
-        _GRID_CACHE[(nt, max_numel)] = cached_grid
-    block, grid = cached_grid
+    limit = _BINARY_BLOCK_LIMITS.get(fn)
+    if limit is not None and not out_dt.is_floating_point:
+        limit = None
+    if limit is not None:
+        block, grid = limit, _bounded_binary_grid(nt, max_numel, limit)
+    else:
+        cached_grid = _GRID_CACHE.get((nt, max_numel))
+        if cached_grid is None:
+            block = _pick_block(numels)
+            cached_grid = (block, (nt, -(-max_numel // block)))
+            if len(_GRID_CACHE) >= _GRID_CACHE_LIMIT:
+                _GRID_CACHE.pop(next(iter(_GRID_CACHE)))
+            _GRID_CACHE[(nt, max_numel)] = cached_grid
+        block, grid = cached_grid
     # An in-place call writes back into its inputs, so the destination run
     # repeats the pointer run already read above instead of reading it again.
     ptrs = list(map(_DATA_PTR, srcs))
@@ -3281,11 +3529,18 @@ def _launch_scalar_group(
             device, non_blocking=True
         )
         scalar_value = 0.0
-    kernel = (
-        foreach_binary_scalar_kernel_p4
-        if _pack_ok((in_dt, out_dt), max_numel, values)
-        else foreach_binary_scalar_kernel
-    )
+    if limit is not None:
+        kernel = (
+            foreach_binary_scalar_kernel
+            if grid == (nt, triton.cdiv(max_numel, block))
+            else foreach_binary_scalar_bounded_kernel
+        )
+    else:
+        kernel = (
+            foreach_binary_scalar_kernel_p4
+            if _pack_ok((in_dt, out_dt), max_numel, values)
+            else foreach_binary_scalar_kernel
+        )
     _launch_scalar_kernel(
         meta,
         scalar_buf,
