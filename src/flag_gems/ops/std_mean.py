@@ -1290,7 +1290,7 @@ def _real_dtype(dtype):
 
 
 def _has_names(inp):
-    return any(name is not None for name in inp.names)
+    return any(name is not None for name in getattr(inp, "names", ()))
 
 
 def _canonical_dim(ndim, dim):
@@ -1854,18 +1854,218 @@ def _std_mean_impl(
     return out_std, out_mean
 
 
+@triton.jit
+def _std_backward_kernel_v2(
+    x,
+    mean,
+    std,
+    grad_std,
+    grad_mean,
+    out,
+    denominator,
+    count,
+    SHAPE: tl.constexpr,
+    size,
+    INNER_SIZE: tl.constexpr,
+    X_STRIDE: tl.constexpr,
+    MEAN_STRIDE: tl.constexpr,
+    STD_STRIDE: tl.constexpr,
+    GRAD_STD_STRIDE: tl.constexpr,
+    GRAD_MEAN_STRIDE: tl.constexpr,
+    HAS_GRAD_STD: tl.constexpr,
+    HAS_GRAD_MEAN: tl.constexpr,
+    NATIVE_EMPTY_DIM_CORRECTION_ONE: tl.constexpr,
+    ZERO_STD_GRAD: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < size
+    x_offset = tl.full((BLOCK,), 0, tl.int64)
+    mean_offset = tl.full((BLOCK,), 0, tl.int64)
+    std_offset = tl.full((BLOCK,), 0, tl.int64)
+    grad_std_offset = tl.full((BLOCK,), 0, tl.int64)
+    grad_mean_offset = tl.full((BLOCK,), 0, tl.int64)
+    for i in tl.static_range(len(SHAPE)):
+        coordinate = (offsets // INNER_SIZE[i]) % SHAPE[i]
+        x_offset += coordinate * X_STRIDE[i]
+        mean_offset += coordinate * MEAN_STRIDE[i]
+        std_offset += coordinate * STD_STRIDE[i]
+        grad_std_offset += coordinate * GRAD_STD_STRIDE[i]
+        grad_mean_offset += coordinate * GRAD_MEAN_STRIDE[i]
+    x_value = tl.load(x + x_offset, mask=mask, other=0)
+    compute_dtype = tl.float64 if x.dtype.element_ty == tl.float64 else tl.float32
+    result = tl.full((BLOCK,), 0.0, compute_dtype)
+    if HAS_GRAD_MEAN:
+        grad_mean_value = tl.load(grad_mean + grad_mean_offset, mask=mask, other=0)
+        result += grad_mean_value.to(compute_dtype) / count
+    if HAS_GRAD_STD:
+        mean_value = tl.load(mean + mean_offset, mask=mask, other=0)
+        grad_std_value = tl.load(grad_std + grad_std_offset, mask=mask, other=0)
+        delta = x_value.to(compute_dtype) - mean_value.to(compute_dtype)
+        if NATIVE_EMPTY_DIM_CORRECTION_ONE:
+            std_part = tl.where(
+                delta == 0,
+                float("nan"),
+                tl.where(delta > 0, float("inf"), -float("inf"))
+                * grad_std_value.to(compute_dtype),
+            )
+        else:
+            std_value = tl.load(std + std_offset, mask=mask, other=0)
+            if ZERO_STD_GRAD:
+                std_part = tl.where(
+                    std_value == std_value,
+                    tl.full((BLOCK,), 0.0, compute_dtype),
+                    float("nan"),
+                )
+            else:
+                std_part = (
+                    grad_std_value.to(compute_dtype)
+                    * delta
+                    / (denominator * std_value.to(compute_dtype))
+                )
+                std_part = tl.where(std_value == 0, 0.0, std_part)
+        result += std_part
+    tl.store(out + offsets, result, mask=mask)
+
+
+def _std_backward_impl(
+    x,
+    mean,
+    std,
+    grad_std,
+    grad_mean,
+    keep_shape,
+    denominator,
+    count,
+    native_empty_dim_correction_one=False,
+    zero_std_grad=False,
+):
+    mean = mean.reshape(keep_shape)
+    std = std.reshape(keep_shape)
+    shape = tuple(x.shape)
+    input_shape = shape
+    is_complex = x.is_complex()
+    if is_complex:
+        x = torch.view_as_real(x)
+        mean = torch.view_as_real(mean)
+        std = std.unsqueeze(-1)
+        shape = shape + (2,)
+    expanded_shape = input_shape + ((2,) if is_complex else ())
+    mean = mean.expand(expanded_shape)
+    std = std.expand(expanded_shape)
+    if grad_std is not None:
+        grad_std = grad_std.reshape(keep_shape)
+        if is_complex:
+            grad_std = grad_std.unsqueeze(-1)
+        grad_std = grad_std.expand(expanded_shape)
+    if grad_mean is not None:
+        grad_mean = grad_mean.reshape(keep_shape)
+        if is_complex:
+            grad_mean = torch.view_as_real(grad_mean)
+        grad_mean = grad_mean.expand(expanded_shape)
+    grad = torch.empty(shape, dtype=x.dtype, device=x.device)
+    if grad.numel():
+        inner_size = tuple(math.prod(shape[i + 1 :]) for i in range(len(shape)))
+        _std_backward_kernel_v2[(triton.cdiv(grad.numel(), 256),)](
+            x,
+            mean,
+            std,
+            grad_std,
+            grad_mean,
+            grad,
+            denominator,
+            count,
+            SHAPE=shape,
+            size=grad.numel(),
+            INNER_SIZE=inner_size,
+            X_STRIDE=tuple(x.stride()),
+            MEAN_STRIDE=tuple(mean.stride()),
+            STD_STRIDE=tuple(std.stride()),
+            GRAD_STD_STRIDE=(
+                tuple(grad_std.stride()) if grad_std is not None else (0,) * len(shape)
+            ),
+            GRAD_MEAN_STRIDE=(
+                tuple(grad_mean.stride())
+                if grad_mean is not None
+                else (0,) * len(shape)
+            ),
+            HAS_GRAD_STD=grad_std is not None,
+            HAS_GRAD_MEAN=grad_mean is not None,
+            NATIVE_EMPTY_DIM_CORRECTION_ONE=native_empty_dim_correction_one,
+            ZERO_STD_GRAD=zero_std_grad,
+            BLOCK=256,
+        )
+    if is_complex:
+        grad = torch.view_as_complex(grad)
+    return grad
+
+
+class _StdMean(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, correction, keepdim):
+        ctx.set_materialize_grads(False)
+        dims = _normalize_dims(dim, inp.ndim)
+        ctx.count = math.prod(inp.shape[d] for d in dims)
+        effective_correction = 1.0 if correction is None else correction
+        ctx.denominator = max(0.0, ctx.count - effective_correction)
+        # ATen's empty-dim backward uses 1 - correction as the denominator
+        # (with correction=0 treated as 1), rather than N - correction.
+        if isinstance(dim, (tuple, list)) and len(dim) == 0:
+            ctx.denominator = (
+                1.0 if effective_correction == 0 else 1.0 - effective_correction
+            )
+        ctx.native_empty_dim_correction_one = (
+            isinstance(dim, (tuple, list))
+            and len(dim) == 0
+            and effective_correction == 1.0
+        )
+        ctx.zero_std_grad = (
+            dim is not None
+            and not (isinstance(dim, (tuple, list)) and len(dim) == 0)
+            and dims[-1] == inp.ndim - 1
+            and ctx.count - effective_correction <= 0
+        )
+        ctx.keep_shape = [1 if d in dims else size for d, size in enumerate(inp.shape)]
+        std, mean = _std_mean_impl(inp, dims, correction, keepdim)
+        ctx.save_for_backward(inp, mean, std)
+        return std, mean
+
+    @staticmethod
+    def backward(ctx, grad_std, grad_mean):
+        inp, mean, std = ctx.saved_tensors
+        grad = _std_backward_impl(
+            inp,
+            mean,
+            std,
+            grad_std,
+            grad_mean,
+            ctx.keep_shape,
+            ctx.denominator,
+            ctx.count,
+            native_empty_dim_correction_one=ctx.native_empty_dim_correction_one,
+            zero_std_grad=ctx.zero_std_grad,
+        )
+        return grad, None, None, None
+
+
 def std_mean(inp, unbiased=True):
     logger.debug("GEMS STD_MEAN")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _StdMean.apply(inp, None, 1.0 if unbiased else 0.0, False)
     return _std_mean_impl(inp, None, 1.0 if unbiased else 0.0, False)
 
 
 def std_mean_dim(inp, dim, unbiased=True, keepdim=False):
     logger.debug("GEMS STD_MEAN.DIM")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _StdMean.apply(inp, dim, 1.0 if unbiased else 0.0, keepdim)
     return _std_mean_impl(inp, dim, 1.0 if unbiased else 0.0, keepdim)
 
 
 def std_mean_correction(inp, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS STD_MEAN.CORRECTION")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _StdMean.apply(inp, dim, correction, keepdim)
     return _std_mean_impl(inp, dim, correction, keepdim)
 
 

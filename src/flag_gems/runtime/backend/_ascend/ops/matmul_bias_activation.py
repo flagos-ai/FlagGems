@@ -24,9 +24,13 @@ Semantics follow the FlagGems reference callable:
   - accumulation in fp32, bias add + relu in fp32, single cast at store
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -203,6 +207,7 @@ def _broadcastable_to(s1, s2):
 
 
 def matmul_bias_activation(input, weight, bias):
+    logger.debug("GEMS_ASCEND MATMUL_BIAS_ACTIVATION")
     assert input.shape[1] == weight.shape[0], "Incompatible dimensions"
     M, K = input.shape
     N = weight.shape[1]

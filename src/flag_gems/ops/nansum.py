@@ -271,6 +271,7 @@ def _nansum_global(inp, *, dtype=None):
 
 
 def nansum(inp, dim=None, keepdim=False, *, dtype=None):
+    logger.debug("GEMS NANSUM")
     if inp.is_floating_point() and inp.requires_grad:
         return NansumFunction.apply(inp, dim, keepdim, dtype)
     return nansum_impl(inp, dim=dim, keepdim=keepdim, dtype=dtype)
@@ -326,8 +327,8 @@ def _nansum_heur_tile_k(args):
     MAX_TILE_K = 8192
     if args["input_ptr"].element_size() == 1:
         MAX_TILE_K = 256
-    NUM_SMS = torch.cuda.get_device_properties(
-        torch.cuda.current_device()
+    NUM_SMS = torch_device_fn.get_device_properties(
+        torch_device_fn.current_device()
     ).multi_processor_count
 
     if args["M"] <= 4:
@@ -435,8 +436,8 @@ def _nansum_heur_tile_n_inner(args):
 
 
 def _nansum_heur_tile_m_inner(args):
-    NUM_SMS = torch.cuda.get_device_properties(
-        torch.cuda.current_device()
+    NUM_SMS = torch_device_fn.get_device_properties(
+        torch_device_fn.current_device()
     ).multi_processor_count
 
     if args["M"] <= NUM_SMS * 16 or args["N"] > 256:

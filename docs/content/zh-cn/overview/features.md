@@ -19,17 +19,6 @@ weight: 10
  limitations under the License.
  -->
 
-
-<!--
-# Features Overview
-
-## Rich Collection of Operators
-
-FlagGems features a large collection of PyTorch compatible operators.
-Refer to [operator supported](../references/operators.md) and
-[experimental operators](../references/experimental.md)
-for list of formally supported operators and experimental operators.
--->
 # 功能特性概览
 
 ## 丰富的算子生态

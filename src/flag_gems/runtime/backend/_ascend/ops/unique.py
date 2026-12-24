@@ -871,8 +871,18 @@ def _unique2(
     return_counts: bool = False,
 ):
     logger.debug("GEMS_ASCEND UNIQUE2")
+    numel = in0.numel()
+    if numel == 0:
+        data_out = torch.empty(0, dtype=in0.dtype, device=in0.device)
+        inverse_indices = (
+            torch.empty(in0.shape, dtype=torch.int64, device=in0.device)
+            if return_inverse
+            else torch.empty(0, dtype=torch.int64, device=in0.device)
+        )
+        counts = torch.empty(0, dtype=torch.int64, device=in0.device)
+        return data_out, inverse_indices, counts
     sorted_data, sorted_indices = torch.sort(in0.ravel())
-    if in0.numel() <= 8192:
+    if numel <= 8192:
         data_out, inverse_indices, counts = simple_unique_flat(
             sorted_data, sorted_indices, return_inverse, return_counts
         )
@@ -880,8 +890,10 @@ def _unique2(
         data_out, inverse_indices, counts = sorted_indices_unique_flat(
             sorted_data, sorted_indices, return_counts
         )
-    return (
-        data_out,
-        inverse_indices if inverse_indices is None else inverse_indices.view_as(in0),
-        counts,
-    )
+    if return_inverse:
+        inverse_out = inverse_indices.view_as(in0)
+    else:
+        inverse_out = torch.empty(0, dtype=torch.int64, device=in0.device)
+    if counts is None:
+        counts = torch.empty(0, dtype=torch.int64, device=in0.device)
+    return data_out, inverse_out, counts

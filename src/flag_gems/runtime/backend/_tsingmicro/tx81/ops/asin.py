@@ -32,12 +32,12 @@ def asin_kernel(x):
 
 
 def asin(x):
-    logger.debug("GEMS_TSINGMICRO ASIN")
+    logger.debug("GEMS_TSINGMICRO_TX81 ASIN")
     y = asin_kernel(x)
     return y
 
 
 def asin_(x):
-    logger.debug("GEMS_TSINGMICRO ASIN_")
+    logger.debug("GEMS_TSINGMICRO_TX81 ASIN_")
     asin_kernel(x, out0=x)
     return x

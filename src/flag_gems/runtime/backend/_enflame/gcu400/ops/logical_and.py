@@ -253,7 +253,7 @@ def _fast_pair(A, B):
 def logical_and(A, B):
     # With the global 64-bit switch always on, the int64 narrow-storage compatibility branch has no trigger condition
     # and converges to one kernel call.
-    logger.debug("GEMS_ENFLAME LOGICAL_AND")
+    logger.debug("GEMS_ENFLAME_GCU400 LOGICAL_AND")
     if _fast_pair(A, B):
         out = torch.empty_like(A, dtype=torch.bool)
         n_total = out.numel()
@@ -318,7 +318,7 @@ def _logical_and_inplace_kernel(A, B, N, BLOCK: tl.constexpr):
 def logical_and_(A, B):
     from flag_gems.runtime import torch_device_fn
 
-    logger.debug("GEMS_ENFLAME LOGICAL_AND_")
+    logger.debug("GEMS_ENFLAME_GCU400 LOGICAL_AND_")
     if A.numel() == 0:
         return A
     # Broadcast to A's shape and expand into a contiguous tensor so the kernel can use 1D flat offsets.
