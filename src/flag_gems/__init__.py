@@ -3809,6 +3809,7 @@ __all__ = [
     "log_softmax_backward",
     "logaddexp2_backward",
     "logaddexp_backward",
+    "masked_fill_backward",
     "max_pool3d_backward",
     "maximum_backward",
     "mean_backward",
