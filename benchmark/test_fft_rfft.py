@@ -50,6 +50,13 @@ class FftRfftBenchmark(base.Benchmark):
 
 
 @pytest.mark.fft_rfft
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "torch_gcu aten::fft_rfft rejects float16 (Unsupported dtype Half), "
+        "so the native FP16 baseline cannot be timed"
+    ),
+)
 def test_fft_rfft():
     bench = FftRfftBenchmark(
         op_name="fft_rfft",

@@ -20,9 +20,6 @@ import torch
 import flag_gems
 
 from . import base, consts
-from .conftest import Config
-
-vendor_name = flag_gems.vendor_name
 
 # (input shape, weight shape, padding, output_padding, stride, dilation, groups)
 # Weight follows the transposed-conv layout (C_in, C_out / groups, kH, kW).
@@ -46,15 +43,6 @@ class CudnnConvolutionTransposeBackwardBenchmark(base.GenericBenchmarkExcluse1D)
         self.shape_desc = (
             "N, C, H, W; C_in, C_out/g, kH, kW; pad, opad, stride, dil, groups"
         )
-
-    def _measure_input(self, input, case_id=None, dtype=None):
-        if vendor_name == "enflame":
-            Config.skip_native = True
-            Config.native_baseline_skip_reason = (
-                "aten::cudnn_convolution_transpose has no GCU kernel, so the "
-                "native baseline cannot be timed"
-            )
-        return super()._measure_input(input, case_id=case_id, dtype=dtype)
 
 
 def cudnn_convolution_transpose_backward_case_fn(shape, dtype):
@@ -161,6 +149,13 @@ def cudnn_convolution_transpose_backward_torch_op(
 
 
 @pytest.mark.cudnn_convolution_transpose_backward
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "aten::cudnn_convolution_transpose has no GCU kernel, so the "
+        "native baseline cannot be timed"
+    ),
+)
 def test_cudnn_convolution_transpose_backward():
     bench = CudnnConvolutionTransposeBackwardBenchmark(
         case_fn=cudnn_convolution_transpose_backward_case_fn,

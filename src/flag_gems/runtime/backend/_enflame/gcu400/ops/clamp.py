@@ -360,7 +360,9 @@ def _clamp_tensor_fallback(A, mini, maxi):
         res = clamp_func_tensor(A_work, lo, hi)
     if A_work is A:
         return res
-    out = torch.empty_like(A)
+    # A tensor bound can promote the result dtype (e.g. int32 input with a
+    # float32 bound), so allocate with res.dtype rather than A.dtype.
+    out = torch.empty_like(res)
     out.copy_(res)
     return out
 

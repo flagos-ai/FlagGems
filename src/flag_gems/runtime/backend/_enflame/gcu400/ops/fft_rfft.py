@@ -42,45 +42,10 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
-
 logger = logging.getLogger(__name__)
 
 # Transforms at or below this length take the rotation fast path.
 ROT_MAX_N = 16
-
-# torch_gcu's native aten::fft_rfft path throws "Unsupported dtype
-# Half" (P21) directly for Half; the accuracy-gate reference leg and any bare torch.fft.rfft(half) call will fail.
-# fft_rfft is a CompositeImplicitAutograd math kernel on PrivateUse1,
-# which cannot be taken over from the Python side; following the cumprod precedent, register a dtype-dispatch shim at
-# the higher-priority
-# AutogradPrivateUse1: upcast float16 to float32, then
-# redispatch into the native f32 domain for computation (consistent with the accuracy gate's `--ref cpu` reference
-# upcast semantics
-# and cuFFT Half's f32 accumulation convention, with reference independence preserved); all other dtypes redispatch
-# unchanged - f32 eager numerics and timing are bit-for-bit identical (the benchmark native baseline leg
-# is unaffected), and the autograd graph is still built through composite math as usual.
-_ATEN_PU1_KEYSET = torch._C.DispatchKeySet(torch._C.DispatchKey.PrivateUse1)
-
-
-def _fft_rfft_aten_shim(self, n=None, dim=-1, norm=None):
-    if self.dtype == torch.float16:
-        return torch.ops.aten.fft_rfft.default.redispatch(
-            _ATEN_PU1_KEYSET, self.float(), n, dim, norm
-        )
-    return torch.ops.aten.fft_rfft.default.redispatch(
-        _ATEN_PU1_KEYSET, self, n, dim, norm
-    )
-
-
-if runtime.device.vendor_name == "enflame":
-    _FFT_RFFT_ATEN_LIB = torch.library.Library("aten", "IMPL")
-    _FFT_RFFT_ATEN_LIB.impl(
-        "fft_rfft",
-        _fft_rfft_aten_shim,
-        "AutogradPrivateUse1",
-        allow_override=True,
-    )
 
 
 @triton.jit(do_not_specialize=["n"])

@@ -396,6 +396,10 @@ def fmod_scalar(A, B):
     if torch.is_grad_enabled() and A.requires_grad:
         return _FmodScalar.apply(A, B)
     if not A.dtype.is_floating_point and not A.dtype.is_complex:
+        if not isinstance(B, int):
+            # ATen promotes an integer tensor with a floating-point scalar to
+            # the result type before fmod (int32 [5, -5], 2.5 -> float32 [0, -0]).
+            return fmod_scalar(A.to(torch.result_type(A, B)), B)
         y = torch.full((), _wrap_int_scalar(B, A.dtype), dtype=A.dtype, device=A.device)
         return _fmod_broadcast_func(A, y)
     inp = A if A.is_contiguous() else A.contiguous()
@@ -406,6 +410,15 @@ def fmod_scalar_(A, B):
     logger.debug("GEMS_ENFLAME_GCU400 FMOD_SCALAR_")
     _reject_bool(A)
     if not A.dtype.is_floating_point and not A.dtype.is_complex:
+        if not isinstance(B, int):
+            promoted = torch.result_type(A, B)
+            raise RuntimeError(
+                "result type %s can't be cast to the desired output type %s"
+                % (
+                    str(promoted).removeprefix("torch.").capitalize(),
+                    str(A.dtype).removeprefix("torch.").capitalize(),
+                )
+            )
         A.copy_(fmod_scalar(A, B))
         return A
     if not A.is_contiguous():
