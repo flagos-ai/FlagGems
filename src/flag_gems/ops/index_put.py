@@ -91,6 +91,11 @@ def index_put(inp, indices, values, accumulate=False):
 
 
 def _index_put_common_forward(inp, indices, values, accumulate):
+    indices = list(indices)
+    if inp.device.type == "npu":
+        masked = _scalar_mask_index_put(inp, indices, values, accumulate, inplace=False)
+        if masked is not None:
+            return masked
     view, axes, tensors, values = _prepare(inp, indices, values)
     out = clone_strided(inp)
     # normalize_indices only adds singleton axes for scalar boolean indices.
@@ -215,16 +220,17 @@ def index_put_backward(grad_output, indices, inp_size, accumulate=False):
     return grad_inp, grad_values
 
 
-def _scalar_mask_index_put_(inp, indices, values, accumulate):
+def _scalar_mask_index_put(inp, indices, values, accumulate, *, inplace):
     # A single prefix boolean mask selects each destination at most once.
     # Ascend can use its established dense select/copy path instead of a
     # scatter with shared/noncontiguous coordinate views. This is equivalent
-    # for a scalar value and retains the original destination storage.
+    # for a scalar value and retains the original destination layout.
     if (
         len(indices) != 1
         or not isinstance(indices[0], torch.Tensor)
         or indices[0].dtype != torch.bool
         or indices[0].ndim == 0
+        or not isinstance(values, torch.Tensor)
         or values.ndim != 0
     ):
         return None
@@ -237,7 +243,11 @@ def _scalar_mask_index_put_(inp, indices, values, accumulate):
     if tuple(mask.shape) != tuple(inp.shape[: mask.ndim]):
         raise IndexError("boolean mask shape does not match indexed dimensions")
     if inp.numel() == 0:
-        return inp
+        return (
+            inp
+            if inplace
+            else torch.empty_like(inp, memory_format=torch.preserve_format)
+        )
 
     from flag_gems import add, copy_, where_self
 
@@ -247,7 +257,14 @@ def _scalar_mask_index_put_(inp, indices, values, accumulate):
     condition = condition.expand(inp.shape).contiguous()
     data = inp.contiguous()
     update = add(data, values) if accumulate else values
-    return copy_(inp, where_self(condition, update, data))
+    result = where_self(condition, update, data)
+    if inplace:
+        return copy_(inp, result)
+    if result.stride() == inp.stride():
+        return result
+    # Match the ordinary out-of-place clone's preserve_format contract.
+    out = torch.empty_like(inp, memory_format=torch.preserve_format)
+    return copy_(out, result)
 
 
 def index_put_(inp, indices, values, accumulate=False):
@@ -275,7 +292,7 @@ def index_put_(inp, indices, values, accumulate=False):
     if torch._debug_has_internal_overlap(inp) == 1:
         raise RuntimeError("index_put destination has internal overlap")
     if inp.device.type == "npu":
-        masked = _scalar_mask_index_put_(inp, indices, values, accumulate)
+        masked = _scalar_mask_index_put(inp, indices, values, accumulate, inplace=True)
         if masked is not None:
             return masked
     view, axes, tensors, values = _prepare(inp, indices, values)

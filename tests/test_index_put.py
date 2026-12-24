@@ -860,6 +860,17 @@ def test_ascend_scalar_mask_inplace_preserves_storage(
         )
         utils.gems_assert_equal(dev_storage, reference)
 
+    # The functional entry must also avoid scatter for a scalar prefix mask.
+    original = storage.to(flag_gems.device)
+    src = original[..., 1]
+    expected = storage[..., 1].index_put((mask,), scalar, accumulate=accumulate)
+    actual = flag_gems.index_put(
+        src, [mask.to(src.device)], scalar.to(src.device), accumulate
+    )
+    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_equal(original, storage)
+    assert actual.stride() == expected.stride()
+
 
 @pytest.mark.index_put_
 def test_index_put_duplicate_accumulate():
@@ -956,13 +967,21 @@ def test_index_put_overlap_guard_precedes_prepare(monkeypatch, operand):
 
 @pytest.mark.index_put
 @pytest.mark.parametrize("expanded", [False, True])
-def test_index_put_boolean_normalized_once_public(monkeypatch, expanded):
+@pytest.mark.parametrize("prefix_mask", [False, True])
+def test_index_put_boolean_normalized_once_public(monkeypatch, expanded, prefix_mask):
     import importlib
 
     common = importlib.import_module("flag_gems.ops.index_put")
-    cpu = torch.tensor([1.0]).expand(4) if expanded else torch.arange(4.0)
+    shape = (4, 3) if prefix_mask else (4,)
+    cpu = (
+        torch.tensor(1.0).expand(shape)
+        if expanded
+        else torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
+    )
     mask = torch.tensor([True, False, True, False])
-    values = torch.tensor([7.0, 9.0])
+    values = (
+        torch.arange(6.0).reshape(2, 3) + 7 if prefix_mask else torch.tensor([7.0, 9.0])
+    )
     expected = torch.ops.aten.index_put.default(cpu, [mask], values, False)
     original = common.normalize_indices
     calls = []
@@ -972,8 +991,22 @@ def test_index_put_boolean_normalized_once_public(monkeypatch, expanded):
         return original(*args, **kwargs)
 
     monkeypatch.setattr(common, "normalize_indices", counted)
+    blend_hits = []
+    if flag_gems.vendor_name == "kunlunxin":
+        vendor = importlib.import_module(
+            "flag_gems.runtime.backend._kunlunxin.ops.index_put_impl"
+        )
+        original_blend = vendor._bool_blend
+
+        def counted_blend(*args, **kwargs):
+            result = original_blend(*args, **kwargs)
+            if result is not None:
+                blend_hits.append(True)
+            return result
+
+        monkeypatch.setattr(vendor, "_bool_blend", counted_blend)
     inp = (
-        torch.tensor([1.0], device=flag_gems.device).expand(4)
+        torch.tensor(1.0, device=flag_gems.device).expand(shape)
         if expanded
         else cpu.to(flag_gems.device)
     )
@@ -982,7 +1015,11 @@ def test_index_put_boolean_normalized_once_public(monkeypatch, expanded):
         actual = torch.ops.aten.index_put.default(
             inp, [mask.to(flag_gems.device)], values.to(flag_gems.device), False
         )
-    assert len(calls) == 1
+    # The vendor full-mask blend consumes the mask without coordinate
+    # normalization; count the actual successful alternative, never both.
+    assert len(calls) + len(blend_hits) == 1
+    if prefix_mask:
+        assert len(calls) == 1 and not blend_hits
     utils.gems_assert_close(actual, expected, expected.dtype, atol=1e-5)
     utils.gems_assert_equal(inp, cpu)
 
