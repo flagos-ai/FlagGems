@@ -54,6 +54,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cann import extension as _al
 
+from flag_gems.ops.scatter_add import _scatter_autograd
+
 _MAXR = 8
 _COPY_BLOCK = 8192
 _MAX_GRID_X = 65535  # device grid-dimension limit (Ascend coreDim <= 65535)
@@ -709,10 +711,17 @@ def _run(inp, dim, index, src, out):
     return _run_generic(inp, d, index, src, out)
 
 
+def _invoke_scatter_add(inputs, params):
+    inp, src = inputs
+    out = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
+    return _run(inp, params["dim"], params["index"], src, out)
+
+
 def scatter_add(inp, dim, index, src):
     logger.debug("GEMS_ASCEND SCATTER_ADD")
-    out = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
-    return _run(inp, dim, index, src, out)
+    return _scatter_autograd(
+        [inp, src], {"dim": dim, "index": index}, invoke=_invoke_scatter_add
+    )
 
 
 def scatter_add_(x, dim, index, src):
