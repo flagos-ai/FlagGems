@@ -210,17 +210,7 @@ def _repeat_by_successive_dims(x, sizes, in_shape, out_shape):
     return x.reshape(out_shape)
 
 
-def repeat(inp, sizes):
-    logger.debug("GEMS_TSINGMICRO_TX81 REPEAT")
-    if inp.ndim == 0 and len(sizes) == 0:
-        from flag_gems.ops.repeat import repeat as common_repeat
-
-        return common_repeat(inp, sizes)
-    if torch.is_grad_enabled() and inp.requires_grad:
-        from flag_gems.ops.repeat import RepeatAutogradFunction
-
-        # The autograd forward calls this backend again under no_grad.
-        return RepeatAutogradFunction.apply(inp, sizes, repeat)
+def _repeat_impl(inp, sizes):
     x, sizes, in_shape, out_shape = _normalize_shapes(inp, sizes)
 
     if any(d == 0 for d in out_shape):
@@ -258,3 +248,113 @@ def repeat(inp, sizes):
         out_shape,
     )
     return _repeat_by_successive_dims(x, sizes, in_shape, out_shape)
+
+
+@libentry()
+@triton.jit
+def repeat_backward_kernel(
+    grad_ptr,
+    grad_input_ptr,
+    n_input,
+    INPUT_SHAPE: tl.constexpr,
+    REPEATS: tl.constexpr,
+    GRAD_STRIDES: tl.constexpr,
+    N_REPEATS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Fold the repeated copies of the forward output back into the input shape."""
+    input_index = tle.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    input_mask = input_index < n_input
+    if tl.constexpr(grad_ptr.dtype.element_ty == tl.float64):
+        accumulation_dtype = tl.float64
+    else:
+        accumulation_dtype = tl.float32
+    parts = tl.zeros([BLOCK], accumulation_dtype)
+
+    for replica in range(0, N_REPEATS.value):
+        replica_remainder = replica
+        input_remainder = input_index
+        grad_offset = tl.zeros([BLOCK], tl.int64)
+        for axis in tl.static_range(len(INPUT_SHAPE.value) - 1, -1, -1):
+            input_coordinate = input_remainder % INPUT_SHAPE.value[axis]
+            input_remainder = input_remainder // INPUT_SHAPE.value[axis]
+            replica_coordinate = replica_remainder % REPEATS.value[axis]
+            replica_remainder = replica_remainder // REPEATS.value[axis]
+            output_coordinate = (
+                replica_coordinate * INPUT_SHAPE.value[axis] + input_coordinate
+            )
+            grad_offset += output_coordinate * GRAD_STRIDES.value[axis]
+        parts += tl.load(grad_ptr + grad_offset, mask=input_mask, other=0.0).to(
+            accumulation_dtype
+        )
+
+    tl.store(grad_input_ptr + input_index, parts, mask=input_mask)
+
+
+def repeat_backward(grad, repeats, input_shape):
+    """Sum every repeated copy of ``grad`` back into ``input_shape``."""
+    logger.debug("GEMS_TSINGMICRO REPEAT_BACKWARD")
+    repeats = tuple(int(r) for r in repeats)
+    input_shape = tuple(int(s) for s in input_shape)
+    assert len(repeats) >= len(input_shape), (
+        "Number of dimensions of repeat dims can not be smaller than "
+        "number of dimensions of tensor"
+    )
+    padded_shape = (1,) * (len(repeats) - len(input_shape)) + input_shape
+    expected_shape = tuple(s * r for s, r in zip(padded_shape, repeats))
+    # The kernel walks grad by the offsets it derives from repeats/input_shape,
+    # so a grad of any other shape would address out of bounds.
+    if tuple(grad.shape) != expected_shape:
+        raise RuntimeError(
+            f"repeat_backward: grad has shape {tuple(grad.shape)}, expected "
+            f"{expected_shape} for repeats={repeats} and input_shape={input_shape}"
+        )
+
+    n_input = _prod(input_shape)
+    n_repeats = _prod(repeats)
+    if n_input == 0:
+        return torch.empty(input_shape, dtype=grad.dtype, device=grad.device)
+    if n_repeats == 0:
+        # A zero repeat keeps no copy of the input, so its gradient is zeros.
+        return torch.zeros(input_shape, dtype=grad.dtype, device=grad.device)
+
+    grad_input = torch.empty(input_shape, dtype=grad.dtype, device=grad.device)
+    block = 256
+    with torch_device_fn.device(grad.device.index), _maybe_i64_index(grad.numel()):
+        repeat_backward_kernel[(triton.cdiv(n_input, block),)](
+            grad,
+            grad_input,
+            n_input,
+            INPUT_SHAPE=padded_shape,
+            REPEATS=repeats,
+            GRAD_STRIDES=tuple(grad.stride()),
+            N_REPEATS=n_repeats,
+            BLOCK=block,
+            num_warps=4,
+        )
+    return grad_input
+
+
+class RepeatAutogradFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, sizes):
+        ctx.input_shape = tuple(inp.shape)
+        ctx.sizes = tuple(int(s) for s in sizes)
+        return _repeat_impl(inp, sizes)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return repeat_backward(grad_output, ctx.sizes, ctx.input_shape), None
+
+
+def repeat(inp, sizes):
+    logger.debug("GEMS_TSINGMICRO_TX81 REPEAT")
+    if inp.ndim == 0 and len(sizes) == 0:
+        # A scalar repeated zero times in rank-space is a fresh scalar copy.
+        # Reuse the same shared clone as the common forward (identity VJP).
+        from flag_gems.ops.clone import clone
+
+        return clone(inp)
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return RepeatAutogradFunction.apply(inp, sizes)
+    return _repeat_impl(inp, sizes)
