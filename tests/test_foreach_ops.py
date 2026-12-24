@@ -638,7 +638,7 @@ def _assert_foreach_close(res, ref, dtype):
         pytest.param([False, False, True], id="ff_t"),
     ],
 )
-def test_accuracy_foreach_bool(core, left):
+def test_accuracy_foreach_bool(core, left, record_property):
     """bool arithmetic matches ATen per operator, including its refusals.
 
     ATen defines bool ``add`` as logical or and bool ``mul`` as logical and, but
@@ -661,6 +661,20 @@ def test_accuracy_foreach_bool(core, left):
     res = _gems(f"_foreach_{core}.List")(inp, [torch.tensor(other, device=device)])
     ref_operand = torch.tensor(other, device=ref_inp[0].device)
     ref = getattr(torch, f"_foreach_{core}")(ref_inp, [ref_operand])
+    if flag_gems.vendor_name == "ascend":
+        # Ascend's native bool add can report a noncanonical numeric result
+        # for True + True. Keep its storage as a diagnostic, but use the
+        # independent ATen CPU truth table as the accuracy reference.
+        native_bytes = ref[0].view(torch.uint8).cpu().tolist()
+        record_property("native_bool_reference_storage", native_bytes)
+        ref = getattr(torch, f"_foreach_{core}")(
+            [torch.tensor(left, dtype=torch.bool)],
+            [torch.tensor(other, dtype=torch.bool)],
+        )
+        # Bool equality alone can hide noncanonical nonzero bytes. Check the
+        # actual result's storage before any bool-to-CPU conversion as well.
+        assert res[0].dtype is torch.bool
+        utils.gems_assert_equal(res[0].view(torch.uint8), ref[0].view(torch.uint8))
     gems_assert_close(res[0], ref[0], torch.bool)
 
 
@@ -699,6 +713,8 @@ def test_accuracy_foreach_bool_storage(key):
     for out, ref in zip(actual, expected):
         assert out.dtype is torch.bool
         utils.gems_assert_equal(out, ref)
+        if flag_gems.vendor_name == "ascend":
+            utils.gems_assert_equal(out.view(torch.uint8), ref.view(torch.uint8))
     for device_base, host_base in zip(device_bases, bases):
         utils.gems_assert_equal(device_base[:1], host_base[:1])
     if not inplace:
