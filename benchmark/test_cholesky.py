@@ -63,7 +63,9 @@ def test_cholesky():
         op_name="cholesky",
         torch_op=torch.linalg.cholesky,
         gems_op=flag_gems.cholesky,
-        # Cholesky only supports float32/float64; fp16/bf16 not supported by PyTorch
-        dtypes=[torch.float32, torch.float64],
+        # Match the linalg_cholesky benchmark and accuracy tests: FP64 is
+        # only executable on devices that advertise support for it.
+        dtypes=[torch.float32]
+        + ([torch.float64] if flag_gems.runtime.device.support_fp64 else []),
     )
     bench.run()
