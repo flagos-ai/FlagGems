@@ -107,14 +107,23 @@ def conj_physical_backward(grad_output: torch.Tensor) -> torch.Tensor:
     if n_elements == 0:
         return out
 
-    # The int64 reinterpretation requires contiguous storage; a transposed or
-    # otherwise strided view is materialized first.
-    src = grad_output if grad_output.is_contiguous() else grad_output.contiguous()
+    # The int64 reinterpretation requires contiguous storage without a lazy
+    # conj bit: a conjugate view of a contiguous tensor still reports
+    # ``is_contiguous() == True``, and ``.contiguous()`` keeps the conj bit, so
+    # ``view(torch.int64)`` would raise ("view is not supported for conjugate
+    # view tensors when converting to a different dtype"). Resolve the conj
+    # bit with ``resolve_conj()`` first; the materialized conjugate is then
+    # conjugated by the kernel's sign-bit flip, matching
+    # ``conj_physical(conj_physical(v)) == v``.
+    if grad_output.is_conj():
+        src = grad_output.resolve_conj()
+    else:
+        src = grad_output if grad_output.is_contiguous() else grad_output.contiguous()
     out = out if out.is_contiguous() else out.contiguous()
     x = src.view(torch.int64).reshape(-1)
     y = out.view(torch.int64).reshape(-1)
     with torch_device_fn.device(grad_output.device):
-        if grad_output.dtype == torch.complex64:
+        if src.dtype == torch.complex64:
             grid = (triton.cdiv(n_elements, _BLOCK_SIZE),)
             _conj_physical_backward_c64_kernel[grid](
                 x,

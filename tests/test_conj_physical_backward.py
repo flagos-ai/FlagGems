@@ -105,7 +105,7 @@ def test_conj_physical_backward_zero_conjugate(dtype):
     ref_out = torch.conj_physical(data)
     res_out = flag_gems.conj_physical_backward(data)
 
-    assert torch.equal(res_out, ref_out)
+    utils.gems_assert_equal(res_out, ref_out)
 
 
 @pytest.mark.conj_physical_backward
@@ -124,3 +124,20 @@ def test_conj_physical_backward_autograd(dtype):
     # to_reference relocates the reference, which in --ref=cpu mode is where
     # gems_assert_equal's to_cpu places the result side.
     utils.gems_assert_equal(res_grad, utils.to_reference(ref_grad))
+
+
+@pytest.mark.conj_physical_backward
+@pytest.mark.parametrize("dtype", COMPLEX_BACKWARD_DTYPES)
+def test_conj_physical_backward_conj_view(dtype):
+    # A conj view of a contiguous tensor reports is_contiguous() == True and
+    # .contiguous() keeps the conj bit, so the int64 bitcast in the wrapper
+    # used to raise ("view is not supported for conjugate view tensors when
+    # converting to a different dtype"). The conj bit must be resolved first.
+    base = torch.randn((64, 64), dtype=dtype, device=flag_gems.device)
+    grad_output = base.conj()
+    assert grad_output.is_conj() and grad_output.is_contiguous()
+
+    ref_out = torch.conj_physical(grad_output)
+    res_out = flag_gems.conj_physical_backward(grad_output)
+
+    utils.gems_assert_close(res_out, utils.to_reference(ref_out), dtype)
