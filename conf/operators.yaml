@@ -1067,6 +1067,18 @@ ops:
   - Math
   stages:
   - alpha: '5.1'
+- id: addcdiv_backward
+  description: Computes all three addcdiv input gradients in one fused Triton launch.
+  for:
+  - addcdiv
+  labels:
+  - aten
+  - KernelGen
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: addcdiv_out
   description: 'A variant of `addcdiv()` that assigns the output to the given `out`
     parameter..
@@ -1291,6 +1303,18 @@ ops:
   - BLAS
   stages:
   - alpha: '5.4'
+- id: addmv_backward
+  description: Computes all three addmv input gradients in one fused tiled Triton launch.
+  for:
+  - addmv
+  labels:
+  - aten
+  - KernelGen
+  - BLAS
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.6'
 - id: addmv_out
   description: 'Performs a matrix-vector product of the matrix `mat` and the vector
     `vec`.
@@ -2174,6 +2198,30 @@ ops:
   stages:
   - beta: '5.0'
   - stable: '5.3'
+- id: asinh_backward
+  description: First-order gradient of asinh through autograd, computed by a fused
+    Triton kernel. There is no separate aten::asinh_backward operator.
+  for:
+  - asinh
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
+- id: asinh_backward_
+  description: Extended first-order gradient for asinh_; validated against the out-of-place
+    PyTorch operation.
+  for:
+  - asinh_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: assert_async
   description: 'A utility used to perform data-dependent assertions on GPU tensors
 
@@ -2734,6 +2782,41 @@ ops:
   - Tensor
   stages:
   - beta: '5.3'
+- id: bernoulli_backward
+  description: First-order autograd rule for bernoulli implemented with Triton kernels
+    or zero-copy gradient views.
+  for:
+  - bernoulli
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
+- id: bernoulli_backward_
+  description: First-order autograd rule for bernoulli_ implemented with Triton kernels
+    or zero-copy gradient views.
+  for:
+  - bernoulli_.float
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
+- id: bernoulli_tensor_backward_
+  description: First-order gradients of in-place Bernoulli sampling with Tensor probabilities.
+  for:
+  - bernoulli_.Tensor
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: bf16_paged_mqa_logits
   description: 'Compute multi-head weighted ReLU attention logits on paged BF16
 
@@ -3419,6 +3502,18 @@ ops:
   - Distribution
   stages:
   - beta: '5.3'
+- id: cauchy_backward_
+  description: First-order autograd rule for cauchy_ implemented with Triton kernels
+    or zero-copy gradient views.
+  for:
+  - cauchy_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: ccol_indices
   description: Returns the compressed column pointer array of a sparse CSC tensor
     as a zero-copy alias of the internal ccol storage, shaped `batch_dims + (ncols
@@ -3698,6 +3793,18 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: cholesky_inverse_backward
+  description: First-order autograd rule for cholesky_inverse implemented with Triton
+    kernels or zero-copy gradient views.
+  for:
+  - cholesky_inverse
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: cholesky_solve
   description: 'Solves a system of linear equations with a symmetric positive-definite
     matrix
@@ -3711,6 +3818,19 @@ ops:
   - BLAS
   stages:
   - alpha: '5.4'
+- id: cholesky_solve_backward
+  description: The backward computation of `cholesky_solve()`, computing the gradients
+    of the solution with respect to the right-hand side and to the Cholesky factor.
+    Exercised through the autograd of the forward operator.
+  for:
+  - cholesky_solve
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.6'
 - id: cholesky_solve_helper
   description: 'Solves a positive-definite linear system using its lower- or upper-triangular
 
@@ -3740,14 +3860,8 @@ ops:
   stages:
   - alpha: '5.4'
 - id: choose_qparams_optimized
-  description: 'Chooses optimized quantization parameters (scale and zero-point) for
-    a tensor
-
-    by searching candidate value ranges and selecting the pair that minimizes the
-
-    quantization error.
-
-    '
+  description: Searches candidate quantization ranges for the input prefix and returns
+    the selected upper and lower bounds.
   for:
   - choose_qparams_optimized
   labels:
@@ -3819,6 +3933,21 @@ ops:
   - Math
   stages:
   - stable: '2.2'
+- id: clamp_backward
+  description: The backward computation of `clamp()`, exercised through the autograd
+    of the forward operator. ATen has no `clamp_backward` schema, so this is reached
+    via `ClampFunction.backward` in `flag_gems.ops.clamp` rather than a standalone
+    dispatch entry.
+  for:
+  - clamp
+  labels:
+  - aten
+  - pointwise
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6.0'
 - id: clamp_max
   description: 'Clamps all elements in `input` to be smaller or equal `max`.
 
@@ -4418,6 +4547,19 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.5'
+- id: conv_depthwise3d_backward
+  description: The backward computation of `conv_depthwise3d()`, producing the gradients
+    with respect to the input tensor, the depthwise weight and the bias. Exercised
+    through the autograd of the forward operator.
+  for:
+  - conv_depthwise3d
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6.0'
 - id: conv_tbc
   description: Applies a 1D convolution over an input with time-batch-channel (T,
     B, C) layout.
@@ -4884,6 +5026,19 @@ ops:
   - Math
   stages:
   - stable: '2.2'
+- id: cos_backward
+  description: The backward computation of `cos()`, exercised through the autograd
+    of the forward operator.
+  for:
+  - cos
+  labels:
+  - aten
+  - pointwise
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6.0'
 - id: cosh
   description: Returns a new tensor with the hyperbolic cosine of the elements of
     `input`.
@@ -5331,6 +5486,28 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: cudnn_convolution_transpose_backward
+  description: |
+    Gradient of a transposed cuDNN convolution with respect to its input tensor,
+    returning only `grad_input`. This Torch build exposes no
+    `aten::cudnn_convolution_transpose_backward` schema (only the forward
+    `aten::cudnn_convolution_transpose`), so the operator is a package-level
+    helper rather than a dispatcher registration: it is reached through the
+    `CudnnConvolutionTranspose` autograd bridge in
+    `flag_gems/ops/cudnn_convolution_transpose.py`, whose `backward` calls it to
+    produce the input gradient, and it stays directly callable as
+    `flag_gems.cudnn_convolution_transpose_backward`. The ATen op it stands in
+    for returns `(grad_input, grad_weight)`; this helper serves the
+    `grad_input` half that autograd consumes.
+  for:
+    - cudnn_convolution_transpose
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - NeuralNetwork
+  stages:
+    - alpha: '5.6.0'
 - id: cudnn_ctc_loss
   description: |
     Triton kernel implementation of the cuDNN connectionist temporal
@@ -6510,6 +6687,27 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: embedding_renorm_backward
+  description: |
+    Backward pass of the row renormalization applied by
+    `aten::embedding_renorm_`: the VJP of the per-row scaling map
+    `y = c * x` with `c = max_norm/(norm+eps)` for rows whose
+    norm_type-norm exceeds max_norm and `c = 1` otherwise, i.e.
+    `grad_weight = c * g - C * (sum_j g_j x_j) * |x|^(p-1) sign(x)` with
+    `C = max_norm/(norm+eps)^2 * norm^(1-p)` for rescaled rows and
+    `grad_weight = g` for unselected rows. Exposed as an explicit entry
+    point because `aten::embedding_renorm_` is non-differentiable (this
+    Torch build raises NotImplementedError) and no
+    `embedding_renorm_backward` schema exists.
+  for:
+  - embedding_renorm_backward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6.0'
 - id: embedding_sparse_backward
   description: 'Calculates the sparse gradient of the weight matrix for an embedding
 
@@ -6737,6 +6935,24 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: erfc_backward
+  description: |
+    Backward pass for `erfc`: the gradient with respect to the input is
+    `grad_output * -2/sqrt(pi) * exp(-(x*x))`. Each intermediate (x^2, exp,
+    scalar mul, grad mul) is rounded to the storage dtype, matching ATen's
+    per-op rounding order bit-exactly. Exposed through a
+    `torch.autograd.Function` bridge because this Torch build has no
+    standalone `aten::erfc_backward` schema.
+  for:
+  - erfc_backward
+  labels:
+  - aten
+  - KernelGen
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6.0'
 - id: erfinv
   description: Computes the inverse error function of `input`.
   for:
@@ -6791,6 +7007,27 @@ ops:
   - Math
   stages:
   - alpha: '5.3'
+- id: euclidean_dist_backward
+  description: 'Backward pass of the pairwise Euclidean distance: reproduces the
+    native autograd formula grad_x1[i, d] = x1[i, d] * ratio.sum(-1)[i] -
+    (ratio @ x2)[i, d] (and the transposed form for grad_x2), where ratio =
+    grad / dist with zero-distance pairs contributing zero. The distance
+    matrix is rebuilt with the same padded-GEMM structure ATen uses
+    (x1_ = [-2*x1 | sq1 | 1], x2_ = [x2 | 1 | sq2], one K = D + 2 matmul).
+    Explicit entry point only: this PR adds no ATen bridge, so
+    torch._euclidean_dist(...).backward() keeps using ATen''s native
+    EuclideanDistBackward0 and the helper is reachable by direct call
+    (flag_gems.euclidean_dist_backward), like deg2rad_backward.'
+  for:
+  - euclidean_dist_backward
+  labels:
+  - aten
+  - KernelGen
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6.0'
 - id: exp
   description: Returns a new tensor with the exponential of the elements of the input
     tensor `input`.
@@ -7208,6 +7445,23 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.3'
+- id: fft_c2r_backward
+  description: >-
+    Backward of the onesided complex-to-real inverse FFT (aten::_fft_c2r, used
+    by torch.fft.irfft), computed as the onesided rfft of grad_output with the
+    interior bins doubled. Exposed as an explicit entry point
+    (flag_gems.fft_c2r_backward); this Torch build has no standalone
+    aten::fft_c2r_backward schema, so torch.fft.irfft keeps ATen's manual
+    backward.
+  for:
+  - fft_c2r_backward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: fft_ifftshift
   description: Shifts the zero-frequency component to the beginning of the tensor,
     the inverse of torch.fft.fftshift().
@@ -10514,7 +10768,7 @@ ops:
   - stable: '3.0'
 - id: grouped_gemm_w8a8
   description: 'Grouped NT GEMM with unpadded expert rows, FP32 scales and caller-owned
-    BF16 output. Supports per-row/per-channel INT8 scales on Ascend, PPU, and
+    BF16 output. Supports per-row/per-channel INT8 scales on Ascend, Hygon, PPU, and
     MetaX, E4M3FN/FNUZ per-row/per-channel scales on MetaX, and E4M3FN block
     scales on NVIDIA Hopper and MThreads through grouped_gemm_w8a8_fp8.'
   for:
@@ -10630,13 +10884,14 @@ ops:
   stages:
   - stable: '2.0'
 - id: gt_backward_
-  description: Backward of in-place greater-than comparison, returning zero gradients
-    for floating-point receiver and tensor operand.
+  description: Backward of the in-place `gt_` comparison. Returns zero gradients
+    for the floating-point receiver and tensor operand.
   for:
   - gt_.Scalar
   - gt_.Tensor
   labels:
   - aten
+  - KernelGen
   - pointwise
   kind:
   - Math
@@ -11555,6 +11810,18 @@ ops:
   - KernelGen
   kind:
   - Tensor
+  stages:
+  - alpha: '5.6'
+- id: index_backward
+  description: Backward of index. Accumulates the output gradient at the indexed positions into the
+    input gradient.
+  for:
+  - index
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Reduction
   stages:
   - alpha: '5.6'
 - id: index_copy
@@ -12747,6 +13014,18 @@ ops:
   - LinearAlg
   stages:
   - alpha: '5.4'
+- id: linalg_det_backward
+  description: The backward computation of the determinant, exercised through autograd.
+  for:
+  - _linalg_det
+  labels:
+  - aten
+  - LinearAlg
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - beta: '5.6'
 - id: linalg_det_out
   description: 'A variant of linalg_det that writes the determinant to the provided
     out tensor.
@@ -12776,6 +13055,18 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: linalg_eig_backward
+  description: |
+    Computes input gradients of the eigenvalue decomposition through the linalg_eig autograd wrapper.
+  for:
+    - linalg_eig
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - Math
+  stages:
+    - beta: '5.6'
 - id: linalg_eigh
   description: 'Computes the eigenvalue decomposition of a symmetric (or Hermitian)
     matrix or a batch of matrices.
@@ -13433,6 +13724,18 @@ ops:
   - LinearAlg
   stages:
   - alpha: '5.5'
+- id: linalg_pinv_backward
+  description: |
+    Computes input gradients of the Moore-Penrose pseudoinverse through the linalg_pinv autograd wrapper.
+  for:
+    - linalg_pinv
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - LinearAlg
+  stages:
+    - alpha: '5.6'
 - id: linalg_polar
   description: Computes the right polar decomposition A = U @ H.
   for:
@@ -13553,6 +13856,20 @@ ops:
   - LinearAlg
   stages:
   - alpha: '5.5'
+- id: linalg_solve_ex_backward
+  description: 'The backward computation of `_linalg_solve_ex`, exercised through
+    the autograd of the forward operator. Saves the LU factorization and pivots
+    and replays them to produce grad_A = -gB X^H and grad_B = A^{-H} gX with a
+    fused Triton triangular solve.'
+  for:
+  - _linalg_solve_ex
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - LinearAlg
+  stages:
+  - beta: '5.6'
 - id: linalg_solve_triangular
   description: 'Solves a triangular system of linear equations with a unique solution,
     returning
@@ -13711,6 +14028,20 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.5'
+- id: linalg_vector_norm_backward
+  description: |
+    The backward computation of the vector norm, exercised through autograd and implemented with Triton kernels.
+  for:
+    - linalg_vector_norm
+  labels:
+    - aten
+    - KernelGen
+    - Reduction
+  kind:
+    - LinearAlg
+    - NeuralNetwork
+  stages:
+    - alpha: '5.6'
 - id: linear
   description: 'Applies a linear transformation to the incoming data: y = x @ W^T
     + b.
@@ -14047,6 +14378,18 @@ ops:
   stages:
   - alpha: '2.0'
   - stable: '3.0'
+- id: log_softmax_backward
+  description: The backward computation of `_log_softmax()`, exercised through the
+    autograd of the forward operator.
+  for:
+  - _log_softmax
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '5.6'
 - id: log_softmax_backward_data
   description: 'Computes the gradient of the input tensor with respect to a `log_softmax`
     operation
@@ -14142,6 +14485,19 @@ ops:
   - Math
   stages:
   - beta: '5.4'
+- id: logaddexp_backward
+  description: The backward computation of `logaddexp()`, exercised through
+    the autograd of the forward operator.
+  for:
+  - logaddexp
+  labels:
+  - aten
+  - pointwise
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - beta: '5.6'
 - id: logaddexp_out
   description: A variant of `logaddexp` that allows the output to be assigned to an
     `out` tensor.
@@ -14877,6 +15233,19 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.5'
+- id: matmul
+  description: Matrix product of two tensors, following `torch.matmul` semantics.
+    Reuses the existing FlagGems mv, mm, and bmm operators for vector, matrix,
+    and broadcasted batch products.
+  for:
+  - matmul
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.6'
 - id: matmul_backward
   description: Computes gradients for matrix multiplication backward pass.
   for:
@@ -14898,6 +15267,17 @@ ops:
   - BLAS
   stages:
   - alpha: '5.4'
+- id: matmul_out
+  description: A variant of `matmul()` that writes the result into the out tensor.
+  for:
+  - matmul.out
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.6'
 - id: matmuladd
   description: Computes matrix multiplication followed by bias addition.
   for:
@@ -15094,6 +15474,18 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.5'
+- id: max_pool3d_backward
+  description: The backward computation of `max_pool3d()`, exercised through the autograd
+    of the forward operator.
+  for:
+  - max_pool3d_with_indices_backward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '5.6'
 - id: max_pool3d_with_indices
   description: Applies a 3D max pooling over an input signal composed of several input
     planes.
@@ -15204,6 +15596,20 @@ ops:
   - LinearAlg
   stages:
   - stable: '1.0'
+- id: mean_backward
+  description: The backward computation of `mean()`, exercised through
+    the autograd of the forward operator.
+  for:
+  - mean
+  - mean.dim
+  labels:
+  - aten
+  - Reduction
+  - KernelGen
+  kind:
+  - LinearAlg
+  stages:
+  - beta: '5.6'
 - id: mean_dim
   description: 'Returns the mean value of each row of the `input` tensor in the given
     dimension `dim`.
@@ -15506,6 +15912,18 @@ ops:
   stages:
   - stable: '1.0'
   cpp: '4.0'
+- id: mm_backward
+  description: The backward computation of `mm()`, exercised through
+    the autograd of the forward operator.
+  for:
+  - mm
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - BLAS
+  stages:
+  - beta: '5.6'
 - id: mm_out
   description: A variant of `mm()` with `out` specified.
   for:
@@ -15569,6 +15987,20 @@ ops:
   - LinearAlg
   stages:
   - beta: '5.3'
+- id: mode_backward
+  description: The backward computation of `mode()`, exercised through the autograd
+    of the forward operator. `indices` is an integer output with no gradient, so the
+    only differentiable output is `values`.
+  for:
+  - mode
+  labels:
+  - aten
+  - KernelGen
+  - Reduction
+  kind:
+  - LinearAlg
+  stages:
+  - beta: '5.6'
 - id: moe_load_balance_loss
   description: 'Top-K Mixture-of-Experts load-balancing auxiliary loss L_ib = N_e
     * sum_i f_i P_i, where f_i is expert i''s Top-K assignment frequency and P_i its
@@ -15877,6 +16309,19 @@ ops:
   - BLAS
   stages:
   - stable: '2.0'
+- id: mv_backward
+  description: Computes both input gradients of matrix-vector multiplication with
+    one fused Triton kernel.
+  for:
+  - mv
+  labels:
+  - aten
+  - KernelGen
+  - linalg
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.6'
 - id: mvlgamma
   description: 'Computes the multivariate log-gamma function element-wise (out-of-place).
 
@@ -15933,6 +16378,17 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: nan_to_num_backward
+  description: Triton backward implementation and autograd contract for nan_to_num.
+  for:
+  - nan_to_num
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: nanmean
   description: 'Computes the mean of all non-`NaN` elements along the specified dimensions,
 
@@ -16169,6 +16625,21 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: native_batch_norm_legit_backward
+  description: 'The backward computation of `_native_batch_norm_legit()`, exercised
+    through the autograd of the forward operator. Returns the gradients with respect
+    to the normalized input, the weight and the bias.
+
+    '
+  for:
+  - _native_batch_norm_legit
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '5.6'
 - id: native_batch_norm_legit_functional
   description: 'Functional version of batch normalization that returns the saved mean
     and inverse standard deviation, along with updated running estimates.
@@ -16368,6 +16839,18 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: ne_backward_
+  description: Triton backward implementation and autograd contract for ne_.
+  for:
+  - ne_.Tensor
+  - ne_.Scalar
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: ne_scalar
   description: The scalar version of `ne()`.
   for:
@@ -16611,6 +17094,19 @@ ops:
   - Tensor
   stages:
   - alpha: 5.5.0
+- id: nested_tensor_from_mask_backward
+  description: The backward computation of `_nested_tensor_from_mask`, exercised
+    through autograd. Scatters the packed gradient rows of the nested values buffer
+    back to the padded dense (N, L, D) source layout, zero-filling padding rows.
+  for:
+  - _nested_tensor_from_mask
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - beta: '5.6'
 - id: nested_tensor_from_mask_left_aligned
   description: 'Checks whether a 3D tensor `t` (N * L * D) combined with a 2D boolean
     padding
@@ -16957,6 +17453,17 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '2.2'
+- id: nll_loss2d_forward_backward
+  description: Triton backward implementation and autograd contract for nll_loss2d_forward.
+  for:
+  - nll_loss2d_forward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: nll_loss_backward
   description: Compute the negative log likelihood loss. This is the backward case.
   for:
@@ -17200,6 +17707,30 @@ ops:
   - Tensor
   stages:
   - alpha: '5.3'
+- id: normal_backward
+  description: Triton backward implementation and autograd contract for normal_tensor_tensor.
+  for:
+  - normal.Tensor_Tensor
+  - normal.Tensor_float
+  - normal.float_Tensor
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
+- id: normal_backward_
+  description: Triton backward implementation and autograd contract for normal_.
+  for:
+  - normal_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: normal_float_float_
   description: 'Returns a tensor of random numbers drawn from separate normal distributions
 
@@ -17483,6 +18014,17 @@ ops:
   - LinearAlg
   stages:
   - alpha: '5.4'
+- id: ormqr_backward
+  description: Triton backward implementation and autograd contract for ormqr.
+  for:
+  - ormqr
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: outer
   description: 'Computes outer product of self and the input vector.
 
@@ -17742,6 +18284,17 @@ ops:
   stages:
   - beta: '5.0'
   - stable: '5.3'
+- id: pixel_shuffle_backward
+  description: Triton backward implementation and autograd contract for pixel_shuffle.
+  for:
+  - pixel_shuffle
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: pixel_unshuffle
   description: 'Rearranges elements from a low-resolution feature map with many channels
 
@@ -17824,6 +18377,17 @@ ops:
   - Math
   stages:
   - stable: '3.0'
+- id: polar_backward
+  description: Triton backward implementation and autograd contract for polar.
+  for:
+  - polar
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: polygamma
   description: 'Computes the n-th derivative of the digamma function of the input
     (the polygamma function),
@@ -17861,6 +18425,17 @@ ops:
   - Math
   stages:
   - alpha: '5.6'
+- id: polygamma_backward_
+  description: Triton backward implementation and autograd contract for polygamma_.
+  for:
+  - polygamma_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: polygamma_out
   description: A variant of `polygamma` that allows the output to be assigned to the
     `out` tensor.
@@ -18072,6 +18647,18 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: put_backward
+  description: Computes the input and source gradients of put through the
+    autograd of the forward operator.
+  for:
+  - put
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.6'
 - id: put_out
   description: 'A variant of `put()` that writes the result into the `out` tensor.
 
@@ -18423,6 +19010,64 @@ ops:
   - Distribution
   stages:
   - stable: '2.1'
+- id: random_
+  description: 'Fills `self` tensor in place with numbers sampled from the discrete
+    uniform distribution. Without `from`/`to` the range is the dtype''s full
+    representable integer interval (for floating point dtypes this is `[0, 2**mantissa]`
+    so every value is exactly representable).
+
+    '
+  for:
+  - random_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Distribution
+  stages:
+  - alpha: '5.6'
+- id: random_backward_
+  description: |
+    First-order autograd rule for random_. The vector-Jacobian product is zero,
+    independent of the upstream gradient, and is computed by a Triton fill.
+  for:
+  - random_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Distribution
+  stages:
+  - alpha: '5.6'
+- id: random_from_
+  description: 'Fills `self` tensor in place with numbers sampled from the discrete
+    uniform distribution over `[from, to)`, or over `[from, dtype_max]` when `to`
+    is omitted.
+
+    '
+  for:
+  - random_.from
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Distribution
+  stages:
+  - alpha: '5.6'
+- id: random_to_
+  description: 'Fills `self` tensor in place with numbers sampled from the discrete
+    uniform distribution over `[0, to)`.
+
+    '
+  for:
+  - random_.to
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Distribution
+  stages:
+  - alpha: '5.6'
 - id: randperm
   description: Returns a random permutation of integers from `0` to `n - 1`.
   for:
@@ -18696,6 +19341,19 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '2.2'
+- id: relu_backward
+  description: Computes the input gradient of ReLU through the forward operator's autograd.
+  for:
+  - relu
+  labels:
+  - aten
+  - Activation
+  - KernelGen
+  - pointwise
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: remainder
   description: 'Computes Python''s modulus operation entrywise. The result has the
     same sign
@@ -19598,6 +20256,19 @@ ops:
   - Math
   stages:
   - alpha: '5.6'
+- id: rsub_backward
+  description: Computes gradients for the Tensor and Scalar overloads of rsub through autograd.
+  for:
+  - rsub.Scalar
+  - rsub.Tensor
+  labels:
+  - aten
+  - KernelGen
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: rsub_scalar
   description: Substracts `other`, scaled by `alpha`, from `input`. This is the scalar
     version.
@@ -20011,6 +20682,17 @@ ops:
   - Tensor
   stages:
   - stable: '4.2'
+- id: scatter_backward
+  description: First-order backward of scatter, using saved forward state.
+  for:
+  - scatter.src
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: scatter_reduce
   description: 'Writes all values from the tensor `src` into provided tensor at the
     indices
@@ -20631,6 +21313,17 @@ ops:
   - Math
   stages:
   - stable: '2.2'
+- id: sin_backward
+  description: First-order backward of sin, using saved forward state.
+  for:
+  - sin
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: sinc
   description: 'Computes the normalized sinc function `sin(π·x) / (π·x)` for each
     element of the input.
@@ -21452,6 +22145,20 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: sparse_compressed_tensor_backward
+  description: Backward of sparse_compressed_tensor through autograd; the values tensor
+    receives the gradient of the output's values and the integer index tensors are
+    non-differentiable, matching ATen.
+  for:
+  - sparse_compressed_tensor.comp_plain_value
+  - sparse_compressed_tensor.comp_plain_value_size
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: sparse_compressed_tensor_unsafe
   description: 'Assembles a sparse compressed (CSR/CSC/BSR/BSC) tensor from its stored
     components without validating the compressed indices; the payload dtype conversion
@@ -21744,6 +22451,17 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: sparse_mask_backward
+  description: Scatter sparse-mask gradients to dense inputs or the unique stored COO coordinates.
+  for:
+  - sparse_mask
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.6'
 - id: sparse_mask_projection
   description: 'Projects the stored entries of a sparse COO tensor onto the support
     of a boolean mask COO tensor; with accumulate_matches the values are multiplied
@@ -21867,6 +22585,19 @@ ops:
   - BLAS
   stages:
   - alpha: '5.4'
+- id: sparse_sampled_addmm_backward
+  description: Backward of sparse_sampled_addmm through autograd; the sparse input's
+    values receive beta * grad_output.values() and the dense mat1/mat2 receive
+    alpha * (grad_output masked to the input sparsity) @ other.T, matching ATen.
+  for:
+  - sparse_sampled_addmm
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: sparse_sampled_addmm_out
   description: 'A variant of sparse_sampled_addmm that assigns the result to the provided
     sparse CSR out tensor.
@@ -21987,6 +22718,21 @@ ops:
   - Reduction
   stages:
   - alpha: '5.5'
+- id: sparse_softmax_backward
+  description: The backward computation of `torch.ops.aten._sparse_softmax()`, exercised
+    through the autograd of the forward operator and the independent
+    `_sparse_softmax_backward_data` schema; every negative dim argument takes the
+    entry-local gradient form.
+  for:
+  - _sparse_softmax_backward_data
+  - _sparse_softmax_backward_data.out
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Reduction
+  stages:
+  - beta: '5.6'
 - id: sparse_softmax_backward_data
   description: 'Computes the gradient of stored values for sparse COO softmax as y
     * (dy - sum(dy * y)) pooled over the entries that share the reduced coordinate,
@@ -22020,6 +22766,22 @@ ops:
   - BLAS
   stages:
   - alpha: 5.5.0
+- id: sparse_sparse_matmul_backward
+  description: The backward computation of `_sparse_sparse_matmul()`, exercised
+    through the autograd of the forward operator. One SpGEMM against the
+    transposed other operand is projected onto the saved operand's stored COO
+    support for each requested gradient, matching the ATen composite in
+    `FunctionsManual.cpp`.
+  for:
+  - _sparse_sparse_matmul
+  labels:
+  - aten
+  - BLAS
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - beta: '5.6'
 - id: sparse_sum
   description: |
     Sparse COO sum (``aten::_sparse_sum``): sums a sparse COO tensor. The default
@@ -23180,6 +23942,18 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: special_zeta_backward
+  description: Backward of special.zeta through autograd. The derivative with
+    respect to s is not implemented; d/dq zeta(s, q) = -s * zeta(s+1, q).
+  for:
+  - special_zeta
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: special_zeta_out
   description: Tensor/tensor variant of `special_zeta` that writes to `out`.
   for:
@@ -23441,6 +24215,18 @@ ops:
   - Tensor
   stages:
   - stable: '2.2'
+- id: stack_backward
+  description: Backward of stack through autograd; the gradient of each input
+    tensor is the upstream gradient narrowed along the stacked dim.
+  for:
+  - stack
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: stage_deepseek_v4_mega_moe_inputs
   description: 'Stages DeepSeekV4 Mega-MoE inputs by quantizing hidden states to FP8
 
@@ -23468,6 +24254,18 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: standard_gamma_backward
+  description: The backward computation of `_standard_gamma()`, exercised through
+    the autograd of the stochastic forward operator.
+  for:
+  - _standard_gamma
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - beta: '5.6'
 - id: standard_gamma_grad
   description: Triton kernel implementation for _standard_gamma_grad.
   for:
@@ -23496,6 +24294,18 @@ ops:
   - Reduction
   stages:
   - stable: '4.0'
+- id: std_backward
+  description: Backward of std through autograd; d/dx = grad * (x - mean) /
+    ((N - correction) * std), broadcast back to the input shape.
+  for:
+  - std
+  labels:
+  - aten
+  - reduction
+  kind:
+  - Reduction
+  stages:
+  - alpha: '5.6'
 - id: std_mean
   description: Calculates the standard deviation and mean over all input elements.
   for:
@@ -23633,6 +24443,19 @@ ops:
   - Math
   stages:
   - stable: '2.2'
+- id: sub_backward
+  description: Backward of sub through autograd; d/dA = grad, d/dB = -conj(alpha)*grad
+    for complex outputs (-alpha*grad for real outputs), each reduced to the operand
+    shape for broadcast inputs.
+  for:
+  - sub.Tensor
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: subtract
   description: Subtracts `other`, scaled by `alpha`, from `input`.
   for:
@@ -23668,6 +24491,18 @@ ops:
   stages:
   - stable: '2.0'
   cpp: '4.0'
+- id: sum_backward
+  description: Backward of sum through autograd; the input gradient is the upstream
+    gradient expanded to the input shape.
+  for:
+  - sum
+  labels:
+  - aten
+  - reduction
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: sum_dim
   description: 'Returns the sum of each row of the `input` tensor in the given dimension
     `dim`.
@@ -23950,6 +24785,17 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '4.1'
+- id: tan_backward
+  description: Backward of tan through autograd; d/dx tan(x) = grad * (1 + tan(x)^2).
+  for:
+  - tan
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: tanh
   description: Returns a new tensor with the hyperbolic tangent of the elements of
     `input`.
@@ -24143,6 +24989,7 @@ ops:
   - _thnn_fused_lstm_cell_backward
   labels:
   - aten
+  - NoCPU
   - KernelGen
   kind:
   - NeuralNetwork
@@ -24497,6 +25344,20 @@ ops:
   - BLAS
   stages:
   - beta: '5.3'
+- id: tril_backward
+  description: |
+    The backward computation of `tril()`, keeping the incoming gradient inside
+    the band the forward kept. ATen has no `tril_backward` schema, so this is
+    reached through the autograd of the forward operator.
+  for:
+    - tril
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - Math
+  stages:
+    - alpha: '5.6.0'
 - id: tril_indices
   description: Returns the row and column coordinates of the lower-triangular part
     of a `row` by `col` matrix in row-major order.
@@ -24533,6 +25394,18 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: trilinear_backward
+  description: Computes the three input gradients of `_trilinear` in one fused
+    Triton kernel.
+  for:
+  - _trilinear
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: trilinear_out
   description: A variant of `_trilinear()` that explicitly assigns the output to the
     `out` parameter.
@@ -24582,6 +25455,19 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '5.0'
+- id: triu_backward
+  description: |
+    The backward computation of `triu()`, keeping the incoming gradient inside the band the forward kept.
+    ATen has no `triu_backward` schema, so this is reached through the autograd of the forward operator.
+  for:
+    - triu
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - Math
+  stages:
+    - alpha: '5.6.0'
 - id: triu_indices
   description: Returns the row and column coordinates of the upper-triangular part
     of a `row` by `col` matrix in row-major order.
@@ -24800,6 +25686,21 @@ ops:
   - Distribution
   stages:
   - stable: '2.1'
+- id: uniform_backward
+  description: The backward computation of `uniform_()`, exercised through the autograd
+    of the forward operator. ATen has no `uniform_backward` schema, so this is reached
+    via `_UniformInplace.backward` in `flag_gems.ops.uniform` rather than a standalone
+    dispatch entry. Resampling severs the graph, so the gradient it returns is identically
+    zero.
+  for:
+  - uniform_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6.0'
 - id: unique2
   description: Returns the unique elements of the input tensor. This is an internal
     PyTorch function.
@@ -24861,6 +25762,17 @@ ops:
   - Reduction
   stages:
   - beta: '5.4'
+- id: unsafe_index_backward
+  description: First-order backward of unsafe_index, using saved forward state.
+  for:
+  - _unsafe_index.Tensor
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: unsafe_index_put
   description: 'Puts values from the tensor `values` into the tensor `input` using
     the indices specified
@@ -24894,6 +25806,17 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: unsafe_masked_index_backward
+  description: First-order backward of unsafe_masked_index, using saved forward state.
+  for:
+  - _unsafe_masked_index
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: unsafe_masked_index_put_accumulate
   description: 'Reads values and indices tensors, performs masked scatter accumulation
     on
@@ -24923,6 +25846,28 @@ ops:
   - Math
   stages:
   - alpha: '5.6'
+- id: unsafe_view
+  description: Reshape a tensor while sharing storage and keeping an independent version counter.
+  for:
+  - _unsafe_view
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
+- id: unsafe_view_backward
+  description: First-order backward of unsafe_view, using saved forward state.
+  for:
+  - _unsafe_view
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: upsample_bicubic2d
   description: A variant of `upsample()` that has `mode` set to `bicubic`.
   for:
@@ -25598,6 +26543,22 @@ ops:
   - BLAS
   stages:
   - stable: '2.2'
+- id: vdot_backward
+  description: |
+    The backward computation of `torch.vdot(self, other)`. `vdot` conjugates its first operand, so the
+    partials are `conj(grad) * other` and `grad * self`; the complex case is computed from the real and
+    imaginary lanes rather than by casting the storage.
+    ATen has no `aten::vdot_backward` schema, so the derivative is reached through the autograd
+    `Function` of `vdot` (registered with an Autograd fallthrough).
+  for:
+    - vdot
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - BLAS
+  stages:
+    - alpha: '5.6.0'
 - id: vector_norm
   description: Computes a vector norm.
   for:
@@ -25816,6 +26777,22 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '3.0'
+- id: where_backward
+  description: |
+    The backward computation of `torch.where(condition, self, other)`: route the upstream gradient to
+    whichever operand the condition selected, then reduce each masked gradient over the axes that
+    operand broadcast in, so both results keep their operand's own shape.
+    ATen has no `aten::where_backward` schema, so the derivative is reached through the autograd
+    `Function` of `where.self` (registered with an Autograd fallthrough).
+  for:
+    - where.self
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - Math
+  stages:
+    - alpha: '5.6.0'
 - id: where_self
   description: 'Returns a LongTensor. This operation is identical to `torch.nonzero(condition,
     as_tuple=True)`.
@@ -25892,6 +26869,22 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: xlogy_backward
+  description: |
+    The backward computation of `torch.xlogy(self, other)`: `grad * log(other)` for `self` and
+    `grad * self / other` for `other`, each reduced over the axes that operand broadcast in and
+    returned in that operand's own dtype (mixed fp16/fp32 inputs keep their dtypes).
+    ATen has no `aten::xlogy_backward` schema, so the derivative is reached through the autograd
+    `Function` of `xlogy.Tensor` (registered with an Autograd fallthrough).
+  for:
+    - xlogy.Tensor
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - Math
+  stages:
+    - alpha: '5.6.0'
 - id: xlogy_out
   description: A variant of `xlogy` that allows the output to be assigned to an `out`
     tensor.
@@ -25989,6 +26982,21 @@ ops:
   - Tensor
   stages:
   - stable: '5.0'
+- id: zero_backward
+  description: The backward computation of `zero_()`, exercised through the autograd
+    of the forward operator. ATen has no `zero_backward` schema, so this is reached
+    via `ZeroFunction.backward` in `flag_gems.ops.zeros` rather than a standalone
+    dispatch entry. The forward discards the input, so the gradient it returns is
+    identically zero.
+  for:
+  - zero_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6.0'
 - id: zero_out
   description: Fills tensor with zeros but assign the output to the `out` tensor.
   for:
