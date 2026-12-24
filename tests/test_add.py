@@ -575,3 +575,110 @@ def test_add_inplace_cpu_scalar_destination_stays_on_cpu():
     with pytest.raises(RuntimeError, match="same device"):
         flag_gems.add_(destination, other)
     utils.gems_assert_equal(destination, torch.tensor(3.0))
+
+
+@pytest.mark.add
+@utils._SKIP_COMPLEX
+@pytest.mark.skipif(
+    flag_gems.add is not flag_gems.ops.add,
+    reason="requires the generic add implementation",
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Issues #3267: Ascend NPU does not support complex32 dtype",
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issues #3897: TX81 does not support complex32 dtype",
+)
+@pytest.mark.parametrize(
+    "shape_a, shape_b",
+    [((4, 6), (4, 6)), ((3, 1, 5), (1, 4, 5)), ((), ())],
+)
+@pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
+@pytest.mark.parametrize(
+    "other_type", ["complex", "float_tensor", "float_scalar", "int_scalar"]
+)
+@pytest.mark.parametrize("alpha", [1j, 0.5 + 0.5j])
+def test_add_complex_alpha(shape_a, shape_b, dtype, other_type, alpha, caplog):
+    inp = utils.randn(shape_a, dtype=dtype, device=flag_gems.device)
+    if other_type == "complex":
+        other = utils.randn(shape_b, dtype=dtype, device=flag_gems.device)
+    elif other_type == "float_tensor":
+        real_dtype = torch.float32 if dtype == torch.complex64 else torch.float16
+        other = torch.randn(shape_b, dtype=real_dtype, device=flag_gems.device)
+    elif other_type == "float_scalar":
+        other = 2.5
+    else:
+        other = 2
+    ref_inp = utils.to_reference(inp, True)
+    ref_other = (
+        utils.to_reference(other, True) if isinstance(other, torch.Tensor) else other
+    )
+
+    ref_out = torch.add(ref_inp, ref_other, alpha=alpha)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.add)):
+        res_out = flag_gems.add(inp, other, alpha=alpha)
+
+    assert f"{utils.gems_log_prefix(flag_gems.add)} ADD" in caplog.text
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.add
+@utils._SKIP_COMPLEX
+@pytest.mark.skipif(
+    flag_gems.add is not flag_gems.ops.add,
+    reason="requires the generic add implementation",
+)
+def test_add_rejects_complex_alpha_for_real_tensors():
+    inp = torch.randn((4, 6), dtype=torch.float32, device=flag_gems.device)
+    with pytest.raises(RuntimeError, match="alpha must not be complex"):
+        flag_gems.add(inp, inp, alpha=1j)
+
+
+@pytest.mark.add_backward
+@utils._SKIP_COMPLEX
+@pytest.mark.skipif(
+    flag_gems.add is not flag_gems.ops.add,
+    reason="requires the generic add implementation",
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Issues #3267: Ascend NPU does not support complex32 dtype",
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issues #3897: TX81 does not support complex32 dtype",
+)
+@pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
+@pytest.mark.parametrize("other_type", ["complex", "float_tensor"])
+@pytest.mark.parametrize("alpha", [1j, 0.5 + 0.5j])
+def test_add_backward_complex_alpha(dtype, other_type, alpha, caplog):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.complex32:
+        pytest.skip(
+            "Native torch_gcu complex32 add autograd reference aborts on device"
+        )
+    inp = utils.randn((4, 6), dtype=dtype, device=flag_gems.device)
+    if other_type == "complex":
+        other = utils.randn((4, 6), dtype=dtype, device=flag_gems.device)
+    else:
+        real_dtype = torch.float32 if dtype == torch.complex64 else torch.float16
+        other = torch.randn((4, 6), dtype=real_dtype, device=flag_gems.device)
+    grad = utils.randn((4, 6), dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    ref_other = utils.to_reference(other.detach()).requires_grad_()
+    res_inp = inp.detach().requires_grad_()
+    res_other = other.detach().requires_grad_()
+
+    ref_grads = torch.autograd.grad(
+        torch.add(ref_inp, ref_other, alpha=alpha),
+        (ref_inp, ref_other),
+        utils.to_reference(grad),
+    )
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.add)):
+        res_out = flag_gems.add(res_inp, res_other, alpha=alpha)
+        res_grads = torch.autograd.grad(res_out, (res_inp, res_other), grad)
+
+    assert f"{utils.gems_log_prefix(flag_gems.add)} ADD" in caplog.text
+    utils.gems_assert_close(res_grads[0], ref_grads[0], dtype)
+    utils.gems_assert_close(res_grads[1], ref_grads[1], other.dtype)
