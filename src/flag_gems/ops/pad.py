@@ -501,6 +501,15 @@ def pad(self, pad, mode="constant", value=None):
                 pad_l <= input_size and pad_r <= input_size
             ), "Padding value causes wrapping around more than once."
 
+    if self.is_complex():
+        from flag_gems.ops.stack import stack
+
+        parts = torch.view_as_real(self.resolve_conj())
+        scalar = complex(value)
+        real = _pad_func(parts[..., 0], pad, mode, float(scalar.real))
+        imag = _pad_func(parts[..., 1], pad, mode, float(scalar.imag))
+        return torch.view_as_complex(stack([real, imag], dim=-1))
+
     out = _pad_func(self, pad, mode, float(value))
     return out
 
