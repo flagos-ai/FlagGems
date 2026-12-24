@@ -127,6 +127,14 @@ def _make_int_input(dtype, shape, low, high):
     return inp
 
 
+def _scalar_reference(inp, scalar):
+    # Native Ascend gt_ can abort at int32 limits and treats negative
+    # scalars differently from ATen's wrapped uint8 comparisons.
+    if flag_gems.vendor_name == "ascend" and isinstance(scalar, int):
+        return inp.cpu().clone()
+    return utils.to_reference(inp.clone())
+
+
 # Spec type-5 scalar params: bool, int (positive/negative/zero/boundary) and
 # float (positive/negative/0.0/-0.0/boundary, incl. nan/inf).
 GT_SCALAR_PARAMS = [
@@ -231,7 +239,7 @@ def test_gt_scalar__int_range(shape, dtype, value_range):
 def test_gt_scalar__float_scalar_params(shape, dtype, param):
     _, scalar = param
     inp1 = _make_float_input(dtype, shape, -1.0, 1.0)
-    ref_inp1 = utils.to_reference(inp1.clone())
+    ref_inp1 = _scalar_reference(inp1, scalar)
 
     ref_out = ref_inp1.gt_(scalar)
     res_out = flag_gems.gt_scalar_(inp1, scalar)
@@ -256,7 +264,7 @@ def test_gt_scalar__int_scalar_params(shape, dtype, param):
     # scalar into the tensor's dtype before comparing, and the kernel mirrors
     # that (see src/flag_gems/utils/scalar_utils.py).
     inp1 = _make_int_input(dtype, shape, -1.0, 1.0)
-    ref_inp1 = utils.to_reference(inp1.clone())
+    ref_inp1 = _scalar_reference(inp1, scalar)
 
     ref_out = ref_inp1.gt_(scalar)
     res_out = flag_gems.gt_scalar_(inp1, scalar)

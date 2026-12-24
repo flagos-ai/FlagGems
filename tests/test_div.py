@@ -23,7 +23,87 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+def _strided_division_view(buffer, layout):
+    if layout == "step":
+        return buffer[:, ::2]
+    if layout == "column":
+        return buffer[:, 3:4]
+    if layout == "transpose":
+        return buffer.t()
+    if layout == "permute":
+        return buffer.permute(2, 0, 1)
+    return buffer[1:4, 3:19:2]
+
+
+STRIDED_DIVISION_SHAPES = [
+    ("step", (3, 16)),
+    ("column", (3, 8)),
+    ("transpose", (3, 8)),
+    ("permute", (2, 3, 8)),
+    ("offset", (4, 20)),
+]
+STRIDED_DIVISION_DTYPES = list(utils.FLOAT_DTYPES)
+if flag_gems.runtime.device.support_fp64:
+    STRIDED_DIVISION_DTYPES.append(torch.float64)
+
+
+@pytest.mark.true_divide_
+@pytest.mark.div_tensor_
+@pytest.mark.div_scalar_
+@pytest.mark.parametrize("api", ["true_divide_", "true_divide_tensor_"])
+@pytest.mark.parametrize("layout,shape", STRIDED_DIVISION_SHAPES)
+@pytest.mark.parametrize("dtype", STRIDED_DIVISION_DTYPES)
+@pytest.mark.parametrize("divisor", [0.7, -2.5])
+@pytest.mark.parametrize(
+    "other_kind", ["python", "scalar_tensor", "singleton", "same_shape", "broadcast"]
+)
+def test_true_divide_inplace_strided_storage(
+    api, layout, shape, dtype, divisor, other_kind, caplog
+):
+    original = torch.arange(1, int(np.prod(shape)) + 1, dtype=torch.float64)
+    original = original.reshape(shape).to(dtype)
+    expected = original.clone()
+    actual = original.to(flag_gems.device)
+    ref_view = _strided_division_view(expected, layout)
+    view = _strided_division_view(actual, layout)
+    assert not view.is_contiguous()
+    metadata = (view.shape, view.stride(), view.storage_offset(), view.data_ptr())
+
+    if other_kind == "python":
+        ref_other = divisor
+        other = divisor
+    else:
+        other_shape = {
+            "scalar_tensor": (),
+            "singleton": (1,) * view.ndim,
+            "same_shape": tuple(view.shape),
+            "broadcast": (1,) * (view.ndim - 1) + (view.shape[-1],),
+        }[other_kind]
+        ref_other = torch.full(other_shape, divisor, dtype=dtype)
+        other = ref_other.to(view.device)
+    ref_view.div_(ref_other)
+    operator = getattr(flag_gems, api)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(operator)):
+        result = operator(view, other)
+    assert f"{utils.gems_log_prefix(operator)} TRUE_DIVIDE_" in caplog.text
+    assert result is view
+    assert (
+        view.shape,
+        view.stride(),
+        view.storage_offset(),
+        view.data_ptr(),
+    ) == metadata
+    assert result.dtype == dtype and result.device == actual.device
+    utils.gems_assert_close(actual.cpu(), expected, dtype)
+
+    selected = torch.zeros(shape, dtype=torch.bool)
+    _strided_division_view(selected, layout).fill_(True)
+    unchanged = actual.cpu()[~selected] == original[~selected]
+    utils.gems_assert_close(unchanged, torch.ones_like(unchanged), torch.bool, atol=0)
+
+
 # div.Tensor with true_divide
+@pytest.mark.div
 @pytest.mark.div_tensor
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -40,6 +120,7 @@ def test_div_tensor_tensor(shape, dtype):
 
 
 # div_.Tensor with true_divide_
+@pytest.mark.div_
 @pytest.mark.div_tensor_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -74,11 +155,34 @@ DIV_MODE_FLOAT_CASES = (
 )
 
 
+def _skip_ascend_float_floor(rounding_mode, dtype):
+    if (
+        flag_gems.vendor_name == "ascend"
+        and rounding_mode == "floor"
+        and dtype.is_floating_point
+    ):
+        pytest.skip(
+            "Ascend CANN 9.1.1 BiShengIR fails to lower float floor division "
+            "(linalg.map is illegal)"
+        )
+
+
 # div.Tensor_mode with rounding_mode keyword
 @pytest.mark.div_tensor_mode
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode,dtype", DIV_MODE_FLOAT_CASES)
 def test_div_tensor_mode_float(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
+    if (
+        flag_gems.vendor_name == "enflame"
+        and rounding_mode is not None
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "enflame device-side torch.div rounding_mode reference is approximate "
+            "near integer boundaries; the FlagGems kernel matches the exact CPU "
+            "reference, so this case needs --ref cpu on enflame"
+        )
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     inp2 = _make_nonzero_float_tensor(shape, dtype)
     ref_inp1 = utils.to_reference(inp1, False)
@@ -95,6 +199,7 @@ def test_div_tensor_mode_float(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("rounding_mode", ["trunc", "floor"])
 @pytest.mark.parametrize("dtype", utils.INT_DTYPES)
 def test_div_tensor_mode_int(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     inp1 = torch.randint(-100, 100, shape, dtype=dtype, device="cpu").to(
         flag_gems.device
     )
@@ -113,6 +218,17 @@ def test_div_tensor_mode_int(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode,dtype", DIV_MODE_FLOAT_CASES)
 def test_div_tensor_mode_float_(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
+    if (
+        flag_gems.vendor_name == "enflame"
+        and rounding_mode is not None
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "enflame device-side torch.div rounding_mode reference is approximate "
+            "near integer boundaries; the FlagGems kernel matches the exact CPU "
+            "reference, so this case needs --ref cpu on enflame"
+        )
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     inp2 = _make_nonzero_float_tensor(shape, dtype)
     ref_inp1 = utils.to_reference(inp1.clone(), False)
@@ -130,6 +246,7 @@ def test_div_tensor_mode_float_(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("rounding_mode", ["trunc", "floor"])
 @pytest.mark.parametrize("dtype", utils.INT_DTYPES)
 def test_div_tensor_mode_int_(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     inp1 = torch.randint(-100, 100, shape, dtype=dtype, device="cpu").to(
         flag_gems.device
     )
@@ -149,6 +266,17 @@ def test_div_tensor_mode_int_(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode,dtype", DIV_MODE_FLOAT_CASES)
 def test_div_scalar_mode_float(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
+    if (
+        flag_gems.vendor_name == "enflame"
+        and rounding_mode is not None
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "enflame device-side torch.div rounding_mode reference is approximate "
+            "near integer boundaries; the FlagGems kernel matches the exact CPU "
+            "reference, so this case needs --ref cpu on enflame"
+        )
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     scalar = -2.5
     ref_inp = utils.to_reference(inp, False)
@@ -164,6 +292,7 @@ def test_div_scalar_mode_float(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("rounding_mode", ["trunc", "floor"])
 @pytest.mark.parametrize("dtype", utils.INT_DTYPES)
 def test_div_scalar_mode_int(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     inp = torch.randint(-100, 100, shape, dtype=dtype, device="cpu").to(
         flag_gems.device
     )
@@ -181,6 +310,17 @@ def test_div_scalar_mode_int(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode,dtype", DIV_MODE_FLOAT_CASES)
 def test_div_scalar_mode_float_(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
+    if (
+        flag_gems.vendor_name == "enflame"
+        and rounding_mode is not None
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "enflame device-side torch.div rounding_mode reference is approximate "
+            "near integer boundaries; the FlagGems kernel matches the exact CPU "
+            "reference, so this case needs --ref cpu on enflame"
+        )
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     scalar = -2.5
     ref_inp = utils.to_reference(inp.clone(), False)
@@ -197,6 +337,7 @@ def test_div_scalar_mode_float_(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("rounding_mode", ["trunc", "floor"])
 @pytest.mark.parametrize("dtype", utils.INT_DTYPES)
 def test_div_scalar_mode_int_(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     inp = torch.randint(-100, 100, shape, dtype=dtype, device="cpu").to(
         flag_gems.device
     )
@@ -323,8 +464,8 @@ def test_div_complex_complex(shape, complex_dtype):
     if flag_gems.vendor_name == "mthreads" and complex_dtype == torch.complex32:
         pytest.skip("mthreads does not support complex32 dtype")
 
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
-    inp2 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp2 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
 
     ref_inp1 = utils.to_reference(inp1, True)
     ref_inp2 = utils.to_reference(inp2, True)
@@ -361,7 +502,7 @@ def test_div_complex_float_tensor(shape, complex_dtype):
     if flag_gems.vendor_name == "mthreads" and complex_dtype == torch.complex32:
         pytest.skip("mthreads does not support complex32 dtype")
 
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
 
     if complex_dtype == torch.complex64:
         float_dtype = torch.float32
@@ -414,7 +555,7 @@ def test_div_complex_float_tensor(shape, complex_dtype):
 def test_div_tensor_int(shape, complex_dtype):
     if flag_gems.vendor_name == "mthreads" and complex_dtype == torch.complex32:
         pytest.skip("mthreads does not support complex32 dtype")
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
     inp2 = torch.randint(1, 20, shape, device=flag_gems.device)
 
     # mthreads native torch.div returns incorrect results for complex / int,
@@ -453,7 +594,7 @@ def test_div_tensor_int(shape, complex_dtype):
 def test_div_complex_int_scalar(shape, complex_dtype):
     if flag_gems.vendor_name == "mthreads" and complex_dtype == torch.complex32:
         pytest.skip("mthreads does not support complex32 dtype")
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
     inp2 = 3
 
     ref_inp1 = utils.to_reference(inp1, True)
@@ -538,7 +679,14 @@ ROUNDING_MODES = ["trunc", "floor"]
 @pytest.mark.parametrize("rounding_mode", ROUNDING_MODES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_div_mode_tensor(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     # div.Tensor_mode: div_mode(Tensor, Tensor, rounding_mode=...)
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side torch.div rounding_mode reference is approximate "
+            "near integer boundaries; the FlagGems kernel matches the exact CPU "
+            "reference, so this case needs --ref cpu on enflame"
+        )
     if rounding_mode == "trunc" and dtype in (torch.float16, torch.bfloat16):
         pytest.skip(
             "trunc_divide uses libdevice.div_rn which only supports float32/float64"
@@ -579,7 +727,14 @@ def test_div_mode_tensor(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("rounding_mode", ROUNDING_MODES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_div_mode_scalar(shape, scalar, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     # div.Scalar_mode: div_mode(Tensor, scalar, rounding_mode=...)
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side torch.div rounding_mode reference is approximate "
+            "near integer boundaries; the FlagGems kernel matches the exact CPU "
+            "reference, so this case needs --ref cpu on enflame"
+        )
     if rounding_mode == "trunc" and dtype in (torch.float16, torch.bfloat16):
         pytest.skip(
             "trunc_divide uses libdevice.div_rn which only supports float32/float64"
@@ -620,7 +775,14 @@ def test_div_mode_scalar(shape, scalar, rounding_mode, dtype):
 @pytest.mark.parametrize("rounding_mode", ROUNDING_MODES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_div_mode_tensor_(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     # div_.Tensor_mode: div_mode_(Tensor, Tensor, rounding_mode=...)
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side torch.div rounding_mode reference is approximate "
+            "near integer boundaries; the FlagGems kernel matches the exact CPU "
+            "reference, so this case needs --ref cpu on enflame"
+        )
     if rounding_mode == "trunc" and dtype in (torch.float16, torch.bfloat16):
         pytest.skip(
             "trunc_divide uses libdevice.div_rn which only supports float32/float64"
@@ -672,7 +834,14 @@ def test_div_mode_tensor_(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("rounding_mode", ROUNDING_MODES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_div_mode_scalar_(shape, scalar, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     # div_.Scalar_mode: div_mode_(Tensor, scalar, rounding_mode=...)
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side torch.div rounding_mode reference is approximate "
+            "near integer boundaries; the FlagGems kernel matches the exact CPU "
+            "reference, so this case needs --ref cpu on enflame"
+        )
     if rounding_mode == "trunc" and dtype in (torch.float16, torch.bfloat16):
         pytest.skip(
             "trunc_divide uses libdevice.div_rn which only supports float32/float64"
@@ -875,6 +1044,12 @@ def test_div_scalar_low_precision_value_ranges(shape, rng, dtype):
             .to(flag_gems.device)
         )
     else:
+        if flag_gems.vendor_name == "enflame":
+            pytest.skip(
+                "FlagGems true_divide follows aten fp8 type promotion and returns "
+                "float8, matching the shared kernel; this case asserts a float32 "
+                "result computed in fp32 to avoid fp8 overflow"
+            )
         info = torch.finfo(dtype)
         lo = -1.0 if rng[1] is None else rng[1]
         hi = info.max if rng[2] is None else rng[2]

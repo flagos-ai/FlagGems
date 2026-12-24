@@ -478,6 +478,12 @@ def lookup_base_record_ex(base_data, op_name, dtype, shape_detail, variant=None)
                     None,
                     f"operator '{op_name}' shape key {key!r} has no matching dtype {dtype}",
                 )
+            # A placeholder row (e.g. the collector bound this legacy case to
+            # another dtype) has no latency; report it as unsupported instead
+            # of returning a record without a measurement.
+            reason = _unsupported_baseline_reason(rec)
+            if reason:
+                return None, f"baseline row is marked unsupported: {reason}"
             return rec, None
         first_shape = _first_tensor_shape(shape_detail)
         if first_shape is None:

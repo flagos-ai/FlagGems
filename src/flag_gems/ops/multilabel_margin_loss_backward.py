@@ -66,6 +66,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -87,6 +88,9 @@ _BLOCK_T = 64
 # still spreads over enough programs; the 16-wide fallback gives a one-row,
 # large-class shape enough programs to cover the device.
 _GRAD_BLOCK_CANDIDATES = (128, 64, 32, 16)
+# Ascend's unified buffer cannot hold the 128-wide pair tile: the lowered kernel
+# needs 2146304 bits against the 1572864 available, so the tile starts at 64.
+_ASCEND_GRAD_BLOCK_CANDIDATES = (64, 32, 16)
 # Below this many programs the grid cannot cover the device, so a narrower tile
 # is preferred even though it loads the other-class operand more times.
 _MIN_GRAD_PROGRAMS = 512
@@ -98,6 +102,7 @@ def _membership_kernel(
     t_ptr,
     m_ptr,
     C,
+    rows,
     trs,
     tcs,
     BLOCK_T: tl.constexpr,
@@ -107,29 +112,44 @@ def _membership_kernel(
 
     ``is_target`` only records *whether* a class is active, so the per-id counts
     the gradient weights both of its terms by are recovered from ``target`` here.
+    Rows walk grid-stride so a tall input stays within the backend's grid.x cap.
     """
-    row = tl.program_id(0)
     tile = tl.program_id(1)
-    bt = row * trs
-    stop = C
-    for t0 in range(0, C, BLOCK_T):
-        offs = t0 + tl.arange(0, BLOCK_T)
-        m = offs < C
-        tb = tl.load(t_ptr + bt + offs * tcs, mask=m, other=-1)
-        stop = tl.minimum(stop, tl.min(tl.where(m & (tb < 0), offs, C), axis=0))
-    offs = tile * BLOCK + tl.arange(0, BLOCK)
-    cm = offs < C
-    cnt = tl.zeros((BLOCK,), dtype=tl.int32)
-    for t0 in range(0, stop, BLOCK_T):
-        jj = t0 + tl.arange(0, BLOCK_T)
-        jm = jj < stop
-        # -2 can never equal a class offset, so masked-off lanes contribute
-        # nothing to the count.  The comparison tile is only BLOCK_T x BLOCK.
-        ids = tl.load(t_ptr + bt + jj * tcs, mask=jm, other=-2)
-        cnt += tl.sum(
-            ((ids[:, None] == offs[None, :]) & jm[:, None]).to(tl.int32), axis=0
-        )
-    tl.store(m_ptr + row * C + offs, cnt, mask=cm)
+    for row in range(tl.program_id(0), rows, tl.num_programs(0)):
+        bt = row * trs
+        stop = C
+        for t0 in range(0, C, BLOCK_T):
+            offs = t0 + tl.arange(0, BLOCK_T)
+            m = offs < C
+            tb = tl.load(t_ptr + bt + offs * tcs, mask=m, other=-1)
+            stop = tl.minimum(stop, tl.min(tl.where(m & (tb < 0), offs, C), axis=0))
+        offs = tile * BLOCK + tl.arange(0, BLOCK)
+        cm = offs < C
+        cnt = tl.zeros((BLOCK,), dtype=tl.int32)
+        for t0 in range(0, stop, BLOCK_T):
+            jj = t0 + tl.arange(0, BLOCK_T)
+            jm = jj < stop
+            # -2 can never equal a class offset, so masked-off lanes contribute
+            # nothing to the count.  The comparison tile is only BLOCK_T x BLOCK.
+            ids = tl.load(t_ptr + bt + jj * tcs, mask=jm, other=-2)
+            cnt += tl.sum(
+                ((ids[:, None] == offs[None, :]) & jm[:, None]).to(tl.int32), axis=0
+            )
+        tl.store(m_ptr + row * C + offs, cnt, mask=cm)
+
+
+@triton.jit
+def _round_bf16_rne(x):
+    """Round fp32 ``x`` to the nearest bfloat16 value, returned as fp32.
+
+    Ascend's Triton keeps bfloat16 arithmetic in fp32 registers and folds the
+    bfloat16 cast away, so the hinge test must round explicitly to match the
+    native ``scalar_t`` arithmetic (where ``1 - x`` rounds to bfloat16 before
+    the partner value is added).
+    """
+    u = x.to(tl.uint32, bitcast=True)
+    bias = 0x7FFF + ((u >> 16) & 1)
+    return ((u + bias) & 0xFFFF0000).to(tl.float32, bitcast=True)
 
 
 @libentry()
@@ -141,6 +161,7 @@ def _grad_kernel(
     g_ptr,
     go_ptr,
     C,
+    rows,
     srs,
     scs,
     irs,
@@ -148,6 +169,7 @@ def _grad_kernel(
     gos,
     n_mean,
     ACC64: tl.constexpr,
+    IS_BF16: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """d(loss)/dx for one (row, class tile) pair (see the module docstring).
@@ -160,102 +182,125 @@ def _grad_kernel(
     own class is an active target, and the other-class term needs those where it
     is the non-target partner.  One pass over the other axis yields both.
     """
-    row = tl.program_id(0)
     tile = tl.program_id(1)
-    bx = row * srs
-    bi = row * irs
-    rb = row * C
     if ACC64:
         acc_ty: tl.constexpr = tl.float64
     else:
         acc_ty: tl.constexpr = tl.float32
-    factor = tl.load(go_ptr + row * gos).to(acc_ty)
-    scale = 1.0 / (tl.full((), 1.0, dtype=acc_ty) * C * n_mean)
-    weight = scale * factor
+    for row in range(tl.program_id(0), rows, tl.num_programs(0)):
+        bx = row * srs
+        bi = row * irs
+        rb = row * C
+        factor = tl.load(go_ptr + row * gos).to(acc_ty)
+        scale = 1.0 / (tl.full((), 1.0, dtype=acc_ty) * C * n_mean)
+        weight = scale * factor
 
-    offs = tile * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < C
-    mult = tl.load(m_ptr + rb + offs, mask=mask, other=0)
-    is_target_own = mult > 0
-    # ``other=1.0`` marks padding lanes as targets, so they never enter the
-    # non-target set of either term.
-    it_own = tl.load(it_ptr + bi + offs * ics, mask=mask, other=1.0)
-    non_target_own = mask & (it_own == 0.0)
-    x_own = tl.load(x_ptr + bx + offs * scs, mask=mask, other=0.0)
-    if ACC64:
-        acc = tl.zeros((BLOCK,), dtype=tl.float64)
-        mult_own = mult.to(tl.float64)
-    else:
-        acc = tl.zeros((BLOCK,), dtype=tl.float32)
-        mult_own = mult.to(tl.float32)
+        offs = tile * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < C
+        mult = tl.load(m_ptr + rb + offs, mask=mask, other=0)
+        is_target_own = mult > 0
+        # ``other=1.0`` marks padding lanes as targets, so they never enter the
+        # non-target set of either term.
+        it_own = tl.load(it_ptr + bi + offs * ics, mask=mask, other=1.0)
+        non_target_own = mask & (it_own == 0.0)
+        x_own = tl.load(x_ptr + bx + offs * scs, mask=mask, other=0.0)
+        if ACC64:
+            acc = tl.zeros((BLOCK,), dtype=tl.float64)
+            mult_own = mult.to(tl.float64)
+        else:
+            acc = tl.zeros((BLOCK,), dtype=tl.float32)
+            mult_own = mult.to(tl.float32)
 
-    # A tile holding no active target contributes nothing to the first term, and
-    # one holding no non-target class nothing to the second, whatever the other
-    # operand is; checking once here keeps the whole pair outer product out of
-    # the loop for the all-target and empty-prefix rows.
-    any_own_target = tl.sum(is_target_own.to(tl.int32), axis=0) != 0
-    any_own_non_target = tl.sum(non_target_own.to(tl.int32), axis=0) != 0
+        # A tile holding no active target contributes nothing to the first term, and
+        # one holding no non-target class nothing to the second, whatever the other
+        # operand is; checking once here keeps the whole pair outer product out of
+        # the loop for the all-target and empty-prefix rows.
+        any_own_target = tl.sum(is_target_own.to(tl.int32), axis=0) != 0
+        any_own_non_target = tl.sum(non_target_own.to(tl.int32), axis=0) != 0
 
-    if any_own_target or any_own_non_target:
-        for other0 in range(0, C, BLOCK):
-            offs_other = other0 + tl.arange(0, BLOCK)
-            mask_other = offs_other < C
-            mult_other = tl.load(m_ptr + rb + offs_other, mask=mask_other, other=0)
-            it_other = tl.load(
-                it_ptr + bi + offs_other * ics, mask=mask_other, other=1.0
-            )
-            non_target_other = mask_other & (it_other == 0.0)
-            is_target_other = mult_other > 0
-            # The streamed tile pairs with the own tile through the first term
-            # only where it holds a non-target class, and through the second only
-            # where it holds an active target. A tile that offers neither is
-            # skipped before its operand is even read.
-            need_first = any_own_target and (
-                tl.sum(non_target_other.to(tl.int32), axis=0) != 0
-            )
-            need_second = any_own_non_target and (
-                tl.sum(is_target_other.to(tl.int32), axis=0) != 0
-            )
-            if need_first or need_second:
-                x_other = tl.load(
-                    x_ptr + bx + offs_other * scs, mask=mask_other, other=0.0
+        if any_own_target or any_own_non_target:
+            for other0 in range(0, C, BLOCK):
+                offs_other = other0 + tl.arange(0, BLOCK)
+                mask_other = offs_other < C
+                mult_other = tl.load(m_ptr + rb + offs_other, mask=mask_other, other=0)
+                it_other = tl.load(
+                    it_ptr + bi + offs_other * ics, mask=mask_other, other=1.0
                 )
-                if need_first:
-                    # Pairs with the own class as the active target and the other
-                    # class as the non-target partner. Hinge in the input element
-                    # type, exactly as the native kernel.
-                    one_own = tl.full((BLOCK,), 1.0, x_ptr.dtype.element_ty)
-                    margin_own = ((one_own - x_own)[:, None] + x_other[None, :]).to(
-                        x_ptr.dtype.element_ty
+                non_target_other = mask_other & (it_other == 0.0)
+                is_target_other = mult_other > 0
+                # The streamed tile pairs with the own tile through the first term
+                # only where it holds a non-target class, and through the second only
+                # where it holds an active target. A tile that offers neither is
+                # skipped before its operand is even read.
+                need_first = any_own_target and (
+                    tl.sum(non_target_other.to(tl.int32), axis=0) != 0
+                )
+                need_second = any_own_non_target and (
+                    tl.sum(is_target_other.to(tl.int32), axis=0) != 0
+                )
+                if need_first or need_second:
+                    x_other = tl.load(
+                        x_ptr + bx + offs_other * scs, mask=mask_other, other=0.0
                     )
-                    hinge_own = margin_own > 0.0
-                    own_as_target = (
-                        hinge_own & is_target_own[:, None] & non_target_other[None, :]
-                    )
-                    acc -= tl.sum(
-                        tl.where(own_as_target, mult_own[:, None], 0.0), axis=1
-                    )
-                if need_second:
-                    # The mirrored set: the other class is the active target and
-                    # the own class is the non-target partner.
-                    if ACC64:
-                        mult_other_w = mult_other.to(tl.float64)
-                    else:
-                        mult_other_w = mult_other.to(tl.float32)
-                    one_other = tl.full((BLOCK,), 1.0, x_ptr.dtype.element_ty)
-                    margin_other = ((one_other - x_other)[:, None] + x_own[None, :]).to(
-                        x_ptr.dtype.element_ty
-                    )
-                    hinge_other = margin_other > 0.0
-                    own_as_non_target = (
-                        hinge_other & is_target_other[:, None] & non_target_own[None, :]
-                    )
-                    acc += tl.sum(
-                        tl.where(own_as_non_target, mult_other_w[:, None], 0.0),
-                        axis=0,
-                    )
+                    if need_first:
+                        # Pairs with the own class as the active target and the other
+                        # class as the non-target partner. Hinge in the input element
+                        # type, exactly as the native kernel.
+                        one_own = tl.full((BLOCK,), 1.0, x_ptr.dtype.element_ty)
+                        diff_own = one_own - x_own
+                        if IS_BF16:
+                            # Round both steps to bf16 explicitly; see
+                            # _round_bf16_rne. Same numeric result as native
+                            # scalar_t arithmetic and as other backends.
+                            diff_own = _round_bf16_rne(diff_own.to(tl.float32))
+                            margin_own = _round_bf16_rne(
+                                diff_own[:, None] + x_other.to(tl.float32)[None, :]
+                            )
+                            hinge_own = margin_own > 0.0
+                        else:
+                            margin_own = (diff_own[:, None] + x_other[None, :]).to(
+                                x_ptr.dtype.element_ty
+                            )
+                            hinge_own = margin_own > 0.0
+                        own_as_target = (
+                            hinge_own
+                            & is_target_own[:, None]
+                            & non_target_other[None, :]
+                        )
+                        acc -= tl.sum(
+                            tl.where(own_as_target, mult_own[:, None], 0.0), axis=1
+                        )
+                    if need_second:
+                        # The mirrored set: the other class is the active target and
+                        # the own class is the non-target partner.
+                        if ACC64:
+                            mult_other_w = mult_other.to(tl.float64)
+                        else:
+                            mult_other_w = mult_other.to(tl.float32)
+                        one_other = tl.full((BLOCK,), 1.0, x_ptr.dtype.element_ty)
+                        diff_other = one_other - x_other
+                        if IS_BF16:
+                            diff_other = _round_bf16_rne(diff_other.to(tl.float32))
+                            margin_other = _round_bf16_rne(
+                                diff_other[:, None] + x_own.to(tl.float32)[None, :]
+                            )
+                            hinge_other = margin_other > 0.0
+                        else:
+                            margin_other = (diff_other[:, None] + x_own[None, :]).to(
+                                x_ptr.dtype.element_ty
+                            )
+                            hinge_other = margin_other > 0.0
+                        own_as_non_target = (
+                            hinge_other
+                            & is_target_other[:, None]
+                            & non_target_own[None, :]
+                        )
+                        acc += tl.sum(
+                            tl.where(own_as_non_target, mult_other_w[:, None], 0.0),
+                            axis=0,
+                        )
 
-    tl.store(g_ptr + rb + offs, acc * weight, mask=mask)
+        tl.store(g_ptr + rb + offs, acc * weight, mask=mask)
 
 
 def _grad_block_for(rows, n_classes):
@@ -266,11 +311,16 @@ def _grad_block_for(rows, n_classes):
     the device; otherwise a narrower one trades repeated loads of the streamed
     operand for parallelism, which is what the few-row benchmark shapes need.
     """
-    for block in _GRAD_BLOCK_CANDIDATES:
+    candidates = (
+        _ASCEND_GRAD_BLOCK_CANDIDATES
+        if runtime.device.vendor_name == "ascend"
+        else _GRAD_BLOCK_CANDIDATES
+    )
+    for block in candidates:
         tiles = -(-n_classes // block)
         if rows * tiles >= _MIN_GRAD_PROGRAMS:
             return block
-    smallest = _GRAD_BLOCK_CANDIDATES[-1]
+    smallest = candidates[-1]
     # A class axis narrower than the smallest tile cannot be split further, so
     # the tile shrinks to its power-of-two width instead.
     if n_classes < smallest:
@@ -387,11 +437,15 @@ def multilabel_margin_loss_backward(
     with torch_device_fn.device(self.device):
         mult = torch.empty((rows, n_classes), dtype=torch.int32, device=self.device)
         block = _grad_block_for(rows, n_classes)
-        grid = (rows, triton.cdiv(n_classes, block))
+        # Ascend caps every grid dimension at 65535 (coreDim); the kernels walk
+        # rows grid-stride, so a tall input launches from the capped grid.
+        grid_x = min(rows, 65535) if runtime.device.vendor_name == "ascend" else rows
+        grid = (grid_x, triton.cdiv(n_classes, block))
         _membership_kernel[grid](
             target,
             mult,
             n_classes,
+            rows,
             trs,
             tcs,
             BLOCK_T=_BLOCK_T,
@@ -409,6 +463,7 @@ def multilabel_margin_loss_backward(
             grad_input,
             grad_output,
             n_classes,
+            rows,
             srs,
             scs,
             irs,
@@ -416,6 +471,11 @@ def multilabel_margin_loss_backward(
             gos,
             n_mean,
             ACC64=acc64,
+            IS_BF16=(self.dtype == torch.bfloat16),
             BLOCK=block,
+            # On MetaX the fp64 accumulator path keeps more live values per
+            # thread than the other dtypes; use the widest CTA (512 threads on
+            # the C550) to stay inside the per-thread private-memory budget.
+            num_warps=(8 if acc64 and runtime.device.vendor_name == "metax" else 4),
         )
     return grad_input.reshape(self.shape)
