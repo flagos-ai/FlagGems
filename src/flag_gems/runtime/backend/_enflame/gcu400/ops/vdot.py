@@ -207,8 +207,6 @@ def dot_kernel_fp32(
 
 
 def vdot_impl(input: Tensor, other: Tensor):
-    logger.debug("GEMS_ENFLAME_GCU400 VDOT")
-
     assert (
         input.dtype == other.dtype
     ), f"Input tensors must have the same dtype. Got {input.dtype} and {other.dtype}."
@@ -354,6 +352,7 @@ class VdotFunction(torch.autograd.Function):
 
 
 def vdot(input: Tensor, other: Tensor):
+    logger.debug("GEMS_ENFLAME_GCU400 VDOT")
     if (
         torch.is_grad_enabled()
         and isinstance(input, torch.Tensor)
