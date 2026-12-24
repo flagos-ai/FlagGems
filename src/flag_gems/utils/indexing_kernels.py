@@ -270,15 +270,20 @@ def _check_kunlun_indices(base, axes, indices, negative):
     # XPU cannot link the Triton device assertion. Check the same bounds
     # before writing through the backend's existing scalar assertion path.
     import flag_gems
+    from flag_gems.ops.ge import ge_scalar
+    from flag_gems.ops.lt import lt_scalar
 
+    # The Kunlunxin comparison overrides narrow integer operands to fp32.
+    # Bounds checks cannot round an index or a bound: just below a large
+    # positive bound this can reject a legal index, and at the negative
+    # boundary it can accept an illegal one. Reuse the shared comparisons'
+    # exact signed integer path rather than the performance override.
     for axis, index in zip(axes, indices):
         size = base.shape[axis]
         lower = -size if negative else 0
         if index.dtype == torch.int32 and size > torch.iinfo(torch.int32).max:
             index = index.to(torch.int64)
-        valid = flag_gems.logical_and(
-            flag_gems.ge_scalar(index, lower), flag_gems.lt_scalar(index, size)
-        )
+        valid = flag_gems.logical_and(ge_scalar(index, lower), lt_scalar(index, size))
         flag_gems._assert_async(flag_gems.all(valid), "index out of bounds")
 
 

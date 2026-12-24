@@ -27,7 +27,11 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.utils.indexing_kernels import _kernel_source, launch_index
+from flag_gems.utils.indexing_kernels import (
+    _check_kunlun_indices,
+    _kernel_source,
+    launch_index,
+)
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -1151,3 +1155,23 @@ def test_index_put_mask_overwrite_partial_tile(size, dtype):
     result = flag_gems.index_put_(dst, indices, src, False)
     assert result is dst
     utils.gems_assert_equal(result.cpu(), expected)
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin eager bounds contract"
+)
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("bound", [1 << 24, 1 << 28])
+def test_kunlun_integer_bounds_preserve_legal_edges(dtype, bound):
+    # Only the eight valid indices reside on the device. Shape metadata is
+    # sufficient for the guard; no destination storage or scatter is needed.
+    base = torch.empty((bound,), dtype=torch.uint8, device="meta")
+    index = torch.tensor(
+        [-bound, -bound + 1, -1, 0, 1, bound - 8, bound - 2, bound - 1],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    _check_kunlun_indices(base, (0,), [index], True)
+    _check_kunlun_indices(base, (0,), [index[4:]], False)

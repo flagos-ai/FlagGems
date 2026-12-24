@@ -49,6 +49,10 @@ def _index_put_ordered_rows_kernel(
         tl.store(inp + offsets, value, mask=column < row_width)
 
 
+_ORDERED_ROW_MAX_UPDATES = 64
+_ORDERED_ROW_MAX_WIDTH = 1024
+
+
 def _can_use_last_write_rows(inp, indices, values, accumulate):
     if accumulate or len(indices) != 1:
         return False
@@ -77,9 +81,68 @@ def _can_use_last_write_rows(inp, indices, values, accumulate):
         return False
     return (
         inp.shape[0] > 0
-        and 0 < index.numel() <= 64
-        and 0 < inp.numel() // inp.shape[0] <= 1024
+        and 0 < index.numel() <= _ORDERED_ROW_MAX_UPDATES
+        and 0 < inp.numel() // inp.shape[0] <= _ORDERED_ROW_MAX_WIDTH
     )
+
+
+def _ordered_nonleading_axis(inp, indices, values, accumulate):
+    # A narrow non-leading axis overwrite can reuse the established ordered
+    # row writer if both the index and the full staged input fit its bounds.
+    # The staging volume is bounded by the same row count/width limits.
+    if (
+        accumulate
+        or inp.ndim < 2
+        or inp.numel() == 0
+        or not inp.is_contiguous()
+        or inp.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or not isinstance(values, torch.Tensor)
+        or values.dtype != inp.dtype
+        or len(indices) > inp.ndim
+    ):
+        return None
+    indexed = [(axis, index) for axis, index in enumerate(indices) if index is not None]
+    if len(indexed) != 1:
+        return None
+    axis, index = indexed[0]
+    if (
+        axis == 0
+        or not isinstance(index, torch.Tensor)
+        or index.dtype not in (torch.int32, torch.int64)
+        or index.ndim != 1
+        or not 0 < index.numel() <= _ORDERED_ROW_MAX_UPDATES
+        or not 0 < inp.size(axis) <= _ORDERED_ROW_MAX_UPDATES
+        or not 0 < inp.numel() // inp.size(axis) <= _ORDERED_ROW_MAX_WIDTH
+    ):
+        return None
+    return axis
+
+
+def _ordered_nonleading_rows(inp, indices, values, axis):
+    from flag_gems import copy_
+
+    # Validate the original operands before creating independent staging
+    # storage; the row writer also checks the bounds on the normalized index.
+    assert_no_overlap(inp, values)
+    for index in indices:
+        if index is not None:
+            assert_no_overlap(inp, index)
+    if torch._debug_has_internal_overlap(inp) == 1:
+        raise RuntimeError("index_put destination has internal overlap")
+    _, axes, tensors, prepared = _prepare(inp, indices, values)
+    assert axes == (axis,)
+    rows = [tensors[0].contiguous()]
+    moved = inp.movedim(axis, 0)
+    work = torch.empty_like(moved, memory_format=torch.contiguous_format)
+    copy_(work, moved)
+    row_values = prepared.movedim(axis, 0)
+    if not row_values.is_contiguous():
+        dense = torch.empty_like(row_values, memory_format=torch.contiguous_format)
+        copy_(dense, row_values)
+        row_values = dense
+    assert _can_use_last_write_rows(work, rows, row_values, False)
+    _ordered_row_put(work, rows, row_values)
+    return copy_(inp, work.movedim(0, axis))
 
 
 # ---------------------------------------------------------------------------
@@ -569,6 +632,9 @@ def _index_put_impl_(inp, indices, values, accumulate=False, unsafe=False):
     logger.debug("GEMS_KUNLUNXIN _INDEX_PUT_IMPL_")
 
     indices = list(indices)
+    axis = _ordered_nonleading_axis(inp, indices, values, accumulate)
+    if axis is not None:
+        return _ordered_nonleading_rows(inp, indices, values, axis)
     if _can_use_last_write_rows(inp, indices, values, accumulate):
         return _ordered_row_put(inp, indices, values)
 

@@ -21,13 +21,20 @@ from flag_gems.ops.index_put import (
 from flag_gems.ops.index_put import index_put as _common_index_put
 from flag_gems.ops.index_put import index_put_ as _common_index_put_
 
-from .index_put_impl import _index_put_impl_
+from .index_put_impl import (
+    _index_put_impl_,
+    _ordered_nonleading_axis,
+    _ordered_nonleading_rows,
+)
 
 logger = logging.getLogger(__name__)
 
 
 def _index_put_vendor_forward(inp, indices, values, accumulate):
     # Keep the established vendor forward and ordered duplicate-row path.
+    axis = _ordered_nonleading_axis(inp, indices, values, accumulate)
+    if axis is not None:
+        return _ordered_nonleading_rows(inp.clone(), indices, values, axis)
     if not indices or any(index is None for index in indices):
         return _common_index_put(inp, indices, values, accumulate)
     out = inp.clone()
@@ -47,6 +54,9 @@ def index_put(inp, indices, values, accumulate=False):
 def index_put_(inp, indices, values, accumulate=False):
     logger.debug("GEMS_KUNLUNXIN INDEX_PUT_")
     indices = list(indices)
+    axis = _ordered_nonleading_axis(inp, indices, values, accumulate)
+    if axis is not None:
+        return _ordered_nonleading_rows(inp, indices, values, axis)
     if not indices or any(index is None for index in indices):
         return _common_index_put_(inp, indices, values, accumulate)
     return _index_put_impl_(inp, indices, values, accumulate)
