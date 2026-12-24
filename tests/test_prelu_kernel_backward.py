@@ -20,6 +20,23 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+def _check_prelu_kernel_backward(grad_output, x, weight):
+    # Ascend reduces grad_weight and rejects last-dimension weights.
+    # CPU ATen returns the per-element gradients expected from this kernel.
+    if flag_gems.vendor_name == "ascend":
+        ref_args = (grad_output.cpu(), x.cpu(), weight.cpu())
+    else:
+        ref_args = tuple(utils.to_reference(t) for t in (grad_output, x, weight))
+    ref_input, ref_weight = torch.ops.aten._prelu_kernel_backward(*ref_args)
+
+    # The override key omits the leading underscore of the built-in operator.
+    op = getattr(flag_gems, "prelu_kernel_backward", flag_gems._prelu_kernel_backward)
+    grad_input, grad_weight = op(grad_output, x, weight)
+    assert grad_input.device == grad_weight.device == x.device
+    utils.gems_assert_close(grad_input, ref_input, x.dtype)
+    utils.gems_assert_close(grad_weight, ref_weight, x.dtype)
+
+
 @pytest.mark.prelu_kernel_backward
 @pytest.mark.parametrize("shape", utils.SPECIAL_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -29,16 +46,7 @@ def test_prelu_kernel_backward(shape, dtype):
     x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     weight = torch.tensor([0.25], dtype=dtype, device=flag_gems.device)
 
-    ref_grad_output = utils.to_reference(grad_output)
-    ref_x = utils.to_reference(x)
-    ref_weight = utils.to_reference(weight)
-
-    ref_out = torch.ops.aten._prelu_kernel_backward(ref_grad_output, ref_x, ref_weight)
-    res_out = flag_gems._prelu_kernel_backward(grad_output, x, weight)
-
-    # Check both outputs
-    utils.gems_assert_close(res_out[0], ref_out[0], dtype)
-    utils.gems_assert_close(res_out[1], ref_out[1], dtype)
+    _check_prelu_kernel_backward(grad_output, x, weight)
 
 
 @pytest.mark.prelu_kernel_backward
@@ -51,13 +59,4 @@ def test_prelu_kernel_backward_per_channel(shape, dtype):
     x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     weight = torch.randn(C, dtype=dtype, device=flag_gems.device)
 
-    ref_grad_output = utils.to_reference(grad_output)
-    ref_x = utils.to_reference(x)
-    ref_weight = utils.to_reference(weight)
-
-    ref_out = torch.ops.aten._prelu_kernel_backward(ref_grad_output, ref_x, ref_weight)
-    res_out = flag_gems._prelu_kernel_backward(grad_output, x, weight)
-
-    # Check both outputs
-    utils.gems_assert_close(res_out[0], ref_out[0], dtype)
-    utils.gems_assert_close(res_out[1], ref_out[1], dtype)
+    _check_prelu_kernel_backward(grad_output, x, weight)
