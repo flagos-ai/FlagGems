@@ -126,11 +126,16 @@ def _fused_moving_avg_obs_fq_helper_backward_kernel(
         else:
             sc = tl.load(scale_ptr).to(mask_ty)
             z = tl.load(zp_ptr).to(mask_ty)
-        # IEEE round-to-nearest division: the mask boundary can sit on an
-        # exact quantization step, where the approximate div.full.f32
-        # lowering of '/' would flip elements the ATen reference keeps
-        # (same care as the FlagGems forward kernel).
-        q = libdevice.rint(libdevice.div_rn(x, sc)) + z
+        # The native ATen backward derives the mask lanes from a
+        # reciprocal-multiply, not a division: ``x * (1/scale)`` with both
+        # operands in the mask dtype (same formula as
+        # ``fake_quantize_per_tensor_affine_cachemask``).  The two disagree
+        # exactly when x/scale lands on a .5 tie: the reciprocal-multiply
+        # keeps x=50.291770935058594 / scale=0.1968366801738739 at 255
+        # (native grad 1) where the fp32 div_rn yields 255.5 -> rint 256
+        # -> grad 0 (regression case in the test file).
+        inv = libdevice.div_rn(1.0 + x * 0, sc)
+        q = libdevice.rint(x * inv) + z
         in_range = (q >= quant_min) & (q <= quant_max)
         out = grad.to(mask_ty) * in_range.to(mask_ty)
     else:

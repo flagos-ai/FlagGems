@@ -85,11 +85,14 @@ def _native_autograd_ref(
 def _formula_ref(x, go, scale, zero_point, quant_min, quant_max, fq=True):
     """Explicit mask formula in the gradient's dtype.
 
-    The mask is ``round(x/scale) + zero_point`` inside ``[quant_min,
-    quant_max]`` (computed in float32, IEEE division as on the device), and
-    the gradient is a dtype-local ``grad * {0, 1}`` multiply.  This mirrors
-    the historical ATen backward and was verified bit-exact against the
-    native autograd chain for the configurations exercised here.
+    The mask is ``round(x * (1/scale)) + zero_point`` inside
+    ``[quant_min, quant_max]`` -- the reciprocal-multiply the native ATen
+    backward computes (``aten divides nowhere``: it multiplies by the fp32
+    reciprocal, so ``x / scale`` is not bit-equivalent and must not be
+    used), and the gradient is a dtype-local ``grad * {0, 1}`` multiply.
+    This mirrors the historical ATen backward and was verified bit-exact
+    against the native autograd chain for the configurations exercised
+    here.
     """
     if not fq:
         return go.clone(), torch.ones_like(go, dtype=torch.bool)
@@ -103,7 +106,8 @@ def _formula_ref(x, go, scale, zero_point, quant_min, quant_max, fq=True):
         shape[0] = -1
         ref_scale = ref_scale.reshape(shape)
         ref_zp = ref_zp.reshape(shape)
-    q = torch.round(ref_x / ref_scale) + ref_zp
+    inv = torch.tensor(1.0, dtype=torch.float32) / ref_scale
+    q = torch.round(ref_x * inv) + ref_zp
     mask = (q >= quant_min) & (q <= quant_max)
     grad = (ref_go * mask.to(torch.float32)).to(go.dtype)
     return grad, mask
@@ -483,3 +487,32 @@ def test_fused_moving_avg_obs_fq_helper_backward_fp64_full_precision(per_channel
     mask = (q >= 0) & (q <= 255)
     ref_grad = go * mask.to(torch.float64)
     utils.gems_assert_equal(res_grad.cpu(), ref_grad.cpu())
+
+
+@pytest.mark.fused_moving_avg_obs_fq_helper_backward
+def test_fused_moving_avg_obs_fq_helper_backward_reciprocal_mul_regression():
+    """Regression: fp32 div_rn(x, scale) + rint diverges from the native
+    reciprocal-multiply exactly on a .5 mask-boundary tie.
+
+    x = 50.291770935058594, scale = 0.1968366801738739, zp = 0, qmin/qmax = 0/255:
+    the exact fp32 quotient is 255.49999568...; the fp32 reciprocal
+    1/scale = 5.080353736877441 gives x * (1/scale) = 255.49998474 -> rint 255
+    (native grad 1), while IEEE div_rn rounds the quotient up to 255.5 ->
+    rint 256 -> grad 0.  The kernel therefore follows the
+    reciprocal-multiply, and this case pins that choice.
+    """
+    dev = flag_gems.device
+    x = torch.tensor([50.291770935058594], dtype=torch.float32, device=dev)
+    go = torch.ones(1, dtype=torch.float32, device=dev)
+    scale = torch.full((1,), 0.1968366801738739, dtype=torch.float32, device=dev)
+    zero_point = torch.zeros((1,), dtype=torch.int32, device=dev)
+
+    res_grad, _ = flag_gems.fused_moving_avg_obs_fq_helper_backward(
+        go, x, scale, zero_point, 0, 255, True, True
+    )
+    # The reciprocal-multiply keeps this lane inside the mask (q = 255).
+    assert res_grad.item() == 1.0
+
+    # And the reciprocal-multiply reference formula agrees.
+    ref_grad, _ = _formula_ref(x, go, scale, zero_point, 0, 255)
+    assert ref_grad.item() == 1.0
