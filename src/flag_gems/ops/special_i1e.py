@@ -34,6 +34,7 @@ _NVIDIA = tl.constexpr(runtime_device.vendor_name == "nvidia")
 # spills registers and collapses memory throughput; the grid is simply capped
 # and the kernel walks the remainder with a grid-stride loop.
 _MAX_GRID = 65535
+# Limit per-lane register pressure to 16 elements with four warps.
 _BLOCK = 2048
 _NUM_WARPS = 4
 
@@ -390,6 +391,7 @@ def _special_i1e_backward(grad, x):
     n = grad.numel()
     if n:
         with torch_device_fn.device(grad.device):
+            # Grid-stride over 1K tiles to respect the 65535-program limit.
             _special_i1e_backward_kernel[(min(triton.cdiv(n, 1024), 65535),)](
                 grad,
                 x,
