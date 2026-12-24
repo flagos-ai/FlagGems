@@ -811,6 +811,16 @@ def pytest_runtest_makereport(item, call):
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_logreport(report):
+    skipped_ids = []
+    if report.when == "call":
+        # Validate skips even when JSON recording is disabled.
+        prefix = report.nodeid + "::"
+        selected = getattr(Config, "case_ids", None)
+        skipped_ids = sorted(
+            case_id
+            for case_id in getattr(Config, "skipped_case_ids", ())
+            if case_id.startswith(prefix) and (selected is None or case_id in selected)
+        )
     if Config.reference_only:
         if report.outcome in {"failed", "skipped"}:
             Config.reference_records.append(
@@ -822,19 +832,21 @@ def pytest_runtest_logreport(report):
                     "pytest_phase": report.when,
                 }
             )
-        return
-    skipped_ids = []
-    if report.when == "call":
-        # Validate skips even when JSON recording is disabled.
-        prefix = report.nodeid + "::"
-        selected = getattr(Config, "case_ids", None)
-        skipped_ids = sorted(
-            case_id
-            for case_id in getattr(Config, "skipped_case_ids", ())
-            if case_id.startswith(prefix) and (selected is None or case_id in selected)
+        # Case iterators drop skipped workloads before yielding, so record them
+        # here for the reference report and the --case-id validation.
+        Config.reference_records.extend(
+            {
+                "case_id": case_id,
+                "nodeid": report.nodeid,
+                "operator": report.opid,
+                "status": "SKIP",
+                "reason": "Skipped by benchmark case iterator",
+            }
+            for case_id in skipped_ids
         )
-        if skipped_ids:
-            Config.matched_skipped_case_ids.update(skipped_ids)
+        return
+    if skipped_ids:
+        Config.matched_skipped_case_ids.update(skipped_ids)
     if not Config.record_json:
         return
 

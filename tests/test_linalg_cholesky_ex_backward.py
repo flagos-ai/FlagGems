@@ -134,20 +134,16 @@ def test_linalg_cholesky_ex_backward_uses_autograd_function():
     L, info = flag_gems.linalg_cholesky_ex(inp)
     ref_L, _ = torch.linalg.cholesky_ex(ref_inp)
     assert L.requires_grad and L.grad_fn is not None
-    if flag_gems.vendor_name == "kunlunxin":
-        assert type(L.grad_fn).__name__ == "_CholeskyExAutogradBackward"
-    else:
-        assert type(L.grad_fn).__name__.startswith("_CholeskyExBackward")
+    assert type(L.grad_fn).__name__.startswith("_CholeskyExBackward")
     assert not info.requires_grad
 
     torch.manual_seed(4)
     grad_out = torch.randn((8, 8), dtype=torch.float32, device=DEVICE)
     ref_grad_out = utils.to_reference(grad_out, True)
 
-    if flag_gems.vendor_name == "kunlunxin":
-        module = sys.modules[flag_gems.linalg_cholesky_ex.__module__]
-    else:
-        module = sys.modules["flag_gems.ops.linalg_cholesky_ex"]
+    # ``flag_gems.linalg_cholesky_ex`` is re-exported as a function at package
+    # level, so reach the helpers of whichever module implements it.
+    module = sys.modules[flag_gems.linalg_cholesky_ex.__module__]
     original = module.linalg_cholesky_ex_backward
     calls = []
 
@@ -201,23 +197,19 @@ def test_linalg_cholesky_ex_backward_requires_grad_mode():
 def test_linalg_cholesky_ex_backward_empty(shape):
     """Empty batches and 0x0 matrices produce an empty gradient, never a launch."""
     inp = torch.zeros(shape, dtype=torch.float32, device=DEVICE).requires_grad_()
-    ref_inp = utils.to_reference(inp.detach(), True).requires_grad_()
+    # The native backward behind the device reference launches a bmm that
+    # rejects an empty batch paired with a non-empty matrix, so cross-check
+    # against the CPU reference on every backend.
+    ref_inp = utils.to_reference(inp.detach(), True).cpu().requires_grad_()
     L, info = flag_gems.linalg_cholesky_ex(inp)
     ref_L, _ = torch.linalg.cholesky_ex(ref_inp)
     (grad,) = torch.autograd.grad(L.sum(), (inp,), allow_unused=True)
-    # The reference backward is a best-effort cross-check: the vendor
-    # cholesky_ex backward launches a bmm that rejects an empty batch paired
-    # with a non-empty matrix (e.g. (0, 3, 3)) on XPU, so only compare against
-    # the reference when every batch dim is non-empty.
-    ref_grad = None
-    if all(d > 0 for d in shape[:-2]):
-        (ref_grad,) = torch.autograd.grad(ref_L.sum(), (ref_inp,), allow_unused=True)
+    (ref_grad,) = torch.autograd.grad(ref_L.sum(), (ref_inp,), allow_unused=True)
     assert grad is None or grad.shape == shape
     assert ref_grad is None or ref_grad.shape == shape
     assert info.shape == shape[:-2]
-    if all(d > 0 for d in shape[:-2]):
-        if ref_grad is None:
-            assert grad is None
-        else:
-            assert grad is not None
-            utils.gems_assert_close(grad, ref_grad, torch.float32)
+    if ref_grad is None:
+        assert grad is None
+    else:
+        assert grad is not None
+        utils.gems_assert_close(grad, ref_grad, torch.float32)

@@ -332,7 +332,7 @@ def linalg_cholesky_ex_backward(grad_output, result, upper=False):
     return out
 
 
-class _CholeskyExAutograd(torch.autograd.Function):
+class _CholeskyExBackwardVendor(torch.autograd.Function):
     """First-order autograd entry, mirroring the generic implementation.
 
     ``forward`` runs the vendor factorisation; ``autograd.Function.forward``
@@ -368,7 +368,7 @@ def linalg_cholesky_ex(self, upper=False, check_errors=False):
     # Route differentiable inputs through the FlagGems autograd node so the
     # backward runs in Triton instead of ATen's ``cholesky_backward``.
     if torch.is_grad_enabled() and self.requires_grad and self.is_floating_point():
-        return _CholeskyExAutograd.apply(self, bool(upper), bool(check_errors))
+        return _CholeskyExBackwardVendor.apply(self, bool(upper), bool(check_errors))
     return _linalg_cholesky_ex_forward(self, upper=upper, check_errors=check_errors)
 
 

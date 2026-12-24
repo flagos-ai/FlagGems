@@ -267,10 +267,13 @@ def test_reference_selection_keeps_its_own_skip_contract(recording, available):
     config.reference_only = True
     config.case_ids = [case_id]
     config.skipped_case_ids.add(case_id)
-    config.reference_records.append({"case_id": case_id, "status": "SKIP"})
     if available:
         config.available_case_ids.add(case_id)
     conftest.pytest_runtest_logreport(report)
+    assert [
+        (r["case_id"], r["nodeid"], r["operator"], r["status"])
+        for r in config.reference_records
+    ] == [(case_id, report.nodeid, report.opid, "SKIP")]
     session, _ = _session()
     conftest.pytest_sessionfinish(session, session.exitstatus)
     assert session.exitstatus == (
