@@ -12,23 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Kunlunxin tensordot: collapse the contraction to a single 2D GEMM.
-
-The generic implementation runs its own Triton GEMM, which is slower than the
-native vendor GEMM on this backend for every core shape/dtype, and its K loop
-leaves the accumulator uninitialized when the contracted extent is zero.
-Here the collapsed 2D contraction is sent to the native ``aten::mm.out`` kernel
-captured before FlagGems registers its overrides (same pattern as the other
-kunlunxin native-delegation ops).  Layouts the captured kernel cannot take
-(non-contiguous or unaligned operands) fall back to the tuned KLX mm kernel;
-a zero-length contraction is produced directly as zeros.
-"""
+"""Kunlunxin tensordot via the backend GEMM and device reductions."""
 
 import logging
 import math
 
 import torch
 
+import flag_gems
 from flag_gems import runtime
 from flag_gems.ops.tensordot import _invert_permutation, _resolve_contraction
 from flag_gems.runtime.backend._kunlunxin.ops.mm import mm_out as _mm_out
@@ -37,38 +28,6 @@ logger = logging.getLogger(__name__)
 
 # dtypes the KLX matrix kernels and this operator's contract support.
 _SUPPORTED_DTYPES = {torch.float16, torch.float32, torch.bfloat16}
-
-_CAN_CAPTURE_NATIVE_KERNEL = hasattr(torch.library, "get_kernel")
-_NATIVE_MM_OUT = None
-_NATIVE_KEY_SET = None
-if _CAN_CAPTURE_NATIVE_KERNEL:
-    try:
-        _NATIVE_MM_OUT = torch.library.get_kernel(
-            torch.ops.aten.mm.out, runtime.device.dispatch_key
-        )
-        _NATIVE_KEY_SET = torch._C.DispatchKeySet(
-            getattr(torch._C.DispatchKey, runtime.device.dispatch_key)
-        )
-    except Exception:  # noqa: B902 - capture is an optimization, not a contract
-        _NATIVE_MM_OUT = None
-        _NATIVE_KEY_SET = None
-
-
-def _can_use_native(a, b, out):
-    # call_boxed bypasses the dispatcher's layout/alignment checks, so only
-    # hand it plain contiguous row-major operands with 16-byte aligned storage.
-    return (
-        _NATIVE_MM_OUT is not None
-        and a.is_cuda
-        and a.dtype in _SUPPORTED_DTYPES
-        and b.dtype == a.dtype
-        and out.dtype == a.dtype
-        and a.device == b.device == out.device
-        and a.is_contiguous()
-        and b.is_contiguous()
-        and out.is_contiguous()
-        and ((a.data_ptr() | b.data_ptr() | out.data_ptr()) & 15) == 0
-    )
 
 
 def _matmul_2d(a, b, out=None):
@@ -89,9 +48,6 @@ def _matmul_2d(a, b, out=None):
         return torch.zeros((M, N), device=a.device, dtype=a.dtype)
     if out is None:
         out = torch.empty((M, N), device=a.device, dtype=a.dtype)
-    if _can_use_native(a, b, out):
-        _NATIVE_MM_OUT.call_boxed(_NATIVE_KEY_SET, a, b, out=out)
-        return out
     _mm_out(a, b, out=out)
     return out
 
@@ -197,7 +153,7 @@ class TensordotFunction(torch.autograd.Function):
             ).contiguous()
             for d in dims_self:
                 if self_orig_sizes[d] == 1 and self_e.shape[d] != 1:
-                    grad_self = grad_self.sum(d, keepdim=True)
+                    grad_self = flag_gems.sum_dim(grad_self, [d], keepdim=True)
 
         if ctx.needs_input_grad[1]:
             a2d = self_e.permute(free_self + dims_self).contiguous().reshape(M, K)
@@ -210,7 +166,7 @@ class TensordotFunction(torch.autograd.Function):
             ).contiguous()
             for d in dims_other:
                 if other_orig_sizes[d] == 1 and other_e.shape[d] != 1:
-                    grad_other = grad_other.sum(d, keepdim=True)
+                    grad_other = flag_gems.sum_dim(grad_other, [d], keepdim=True)
 
         return grad_self, grad_other, None, None
 
