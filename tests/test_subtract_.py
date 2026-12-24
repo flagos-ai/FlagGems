@@ -276,6 +276,53 @@ def test_subtract_int_dtype_edges(shape, dtype):
     utils.gems_assert_close(res_out, ref_out.cpu(), dtype)
 
 
+@pytest.mark.subtract
+@pytest.mark.subtract_
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES + utils.ALL_INT_DTYPES)
+@pytest.mark.parametrize("alpha", [-3, 1, 3])
+@pytest.mark.parametrize("strided", [False, True])
+def test_ascend_subtract_integer_wrap(dtype, alpha, strided):
+    if flag_gems.vendor_name != "ascend":
+        pytest.skip("Ascend integer provider regression")
+    info = torch.iinfo(dtype)
+    a = torch.tensor([info.max, info.min, 0, 1], dtype=dtype).view(2, 2)
+    b = torch.tensor([1, info.max, info.max, info.min], dtype=dtype)
+    b = b.view(2, 2)
+    if strided:
+        a, b = a.t(), b.t()
+    expected = torch.subtract(a, b, alpha=alpha)
+    x, y = a.to(flag_gems.device), b.to(flag_gems.device)
+    utils.gems_assert_equal(flag_gems.subtract(x, y, alpha=alpha), expected)
+    utils.gems_assert_equal(x, a)
+    ptr, strides = x.data_ptr(), x.stride()
+    out = flag_gems.subtract_(x, y, alpha=alpha)
+    assert out is x and out.data_ptr() == ptr and out.stride() == strides
+    utils.gems_assert_equal(out, expected)
+
+
+@pytest.mark.subtract
+@pytest.mark.subtract_
+@pytest.mark.parametrize(
+    "left_dtype,right_dtype", [(torch.int32, torch.int8), (torch.int8, torch.int32)]
+)
+def test_ascend_subtract_mixed_integer_wrap(left_dtype, right_dtype):
+    if flag_gems.vendor_name != "ascend":
+        pytest.skip("Ascend integer provider regression")
+    a_info, b_info = torch.iinfo(left_dtype), torch.iinfo(right_dtype)
+    a = torch.tensor([a_info.min, a_info.max, 0, 1], dtype=left_dtype)
+    b = torch.tensor(
+        [b_info.max, b_info.min, b_info.max, b_info.min], dtype=right_dtype
+    )
+    expected = torch.subtract(a, b, alpha=3)
+    expected_inplace = a.clone().subtract_(b, alpha=3)
+    x, y = a.to(flag_gems.device), b.to(flag_gems.device)
+    utils.gems_assert_equal(flag_gems.subtract(x, y, alpha=3), expected)
+    original = x.data_ptr()
+    result = flag_gems.subtract_(x, y, alpha=3)
+    assert result is x and result.data_ptr() == original
+    utils.gems_assert_equal(result, expected_inplace)
+
+
 # Broadcast shapes: 1-D and multi-D other against the wider base.
 SUBTRACT_BROADCAST_CASES = [
     ((16, 128, 64, 60), (60,)),

@@ -217,6 +217,10 @@ def run(A, B, *, alpha=1):
     if isinstance(alpha, torch.Tensor):
         alpha = alpha.item()
     validate_alpha(A, B, alpha, inplace=True, subtract=True)
+    if not (A.dtype.is_floating_point or A.dtype.is_complex):
+        from .subtract import _subtract_integral
+
+        return _subtract_integral(A, B, alpha, inplace=True)
     n = A.numel()
     if n == 0:
         return A
