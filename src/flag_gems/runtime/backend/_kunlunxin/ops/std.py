@@ -104,27 +104,42 @@ def _tle_std_flat_moments_kernel(
     q_ptrs = tle.gpu.local_ptr(q_lmem, (tl.arange(0, XBLOCK),))
     acc_s = tl.zeros([XBLOCK], dtype=tl.float32)
     acc_q = tl.zeros([XBLOCK], dtype=tl.float32)
+    origin_buf = tle.gpu.alloc(
+        [XBLOCK, 1], dtype=IN_DTYPE, layout=None, scope=tle.gpu.lmem
+    )
+    tle.gpu.copy(a_desc, origin_buf, [XBLOCK, 1], [row_off, 0])
+    origin = tle.gpu.local_ptr(
+        origin_buf, (tl.arange(0, XBLOCK)[:, None], tl.full((XBLOCK, 1), 0, tl.int32))
+    )
+    anchor = tl.load(origin).to(tl.float32)
     for coff in tl.range(0, N, YBLOCK):
         tle.gpu.copy(a_desc, a_lmem, [XBLOCK, YBLOCK], [row_off, coff])
         v = tl.load(a_ptrs).to(tl.float32)
+        v = v - anchor
         acc_s += tl.sum(v, axis=1)
         acc_q += tl.sum(v * v, axis=1)
-    tl.store(s_ptrs, acc_s)
-    tl.store(q_ptrs, acc_q)
+    # Store row mean offsets and centered sums of squares for a stable merge.
+    mean = acc_s / N
+    tl.store(s_ptrs, mean)
+    tl.store(q_ptrs, acc_q - mean * acc_s)
     tle.gpu.copy(s_lmem, s_desc, [XBLOCK], [row_off])
     tle.gpu.copy(q_lmem, q_desc, [XBLOCK], [row_off])
 
 
 @libentry()
 @triton.jit(do_not_specialize=["N", "NB", "correction"])
-def _tle_std_flat_merge_kernel(S, Q, Out, N, NB, correction, BLOCK: tl.constexpr):
+def _tle_std_flat_merge_kernel(X, S, Q, Out, N, NB, correction, BLOCK: tl.constexpr):
     off = tl.arange(0, BLOCK)
     mask = off < NB
     s = tl.load(S + off, mask=mask, other=0.0)
     q = tl.load(Q + off, mask=mask, other=0.0)
-    total_s = tl.sum(s, axis=0)
-    total_q = tl.sum(q, axis=0)
-    var = (total_q - total_s * total_s / N) / tl.maximum(N - correction, 1e-12)
+    anchor = tl.load(X + off * (N // NB), mask=mask, other=0.0).to(tl.float32)
+    delta = tl.where(mask, (anchor - tl.load(X).to(tl.float32)) + s, 0.0)
+    avg = tl.sum(delta, axis=0) / NB
+    centered = tl.where(mask, delta - avg, 0.0)
+    var = tl.sum(q + (N // NB) * centered * centered, axis=0) / tl.maximum(
+        N - correction, 1e-12
+    )
     tl.store(Out, tl.sqrt(tl.maximum(var, 0.0)).to(Out.dtype.element_ty))
 
 
@@ -174,7 +189,7 @@ def _std_flat_tle(flat, x, N, correction):
                 isCloseCoreTiling=False,
             )
             _tle_std_flat_merge_kernel[(1,)](
-                part_s, part_q, flat, N, rows, correction, _npo2(rows)
+                x, part_s, part_q, flat, N, rows, correction, _npo2(rows)
             )
     except Exception as exc:  # noqa: BLE001
         _TLE_FLAT_BROKEN = True
@@ -199,6 +214,9 @@ def _std_flat_partial_kernel(
         x = tl.load(X + off, mask=off < N, other=0.0).to(tl.float32)
     else:
         x = tl.load(X + off).to(tl.float32)
+    x = x - tl.load(X).to(tl.float32)
+    if NEED_MASK:
+        x = tl.where(off < N, x, 0.0)
     tl.store(Tmp + pid, tl.sum(x, axis=0))
     tl.store(Tmp + NB + pid, tl.sum(x * x, axis=0))
 
@@ -230,7 +248,7 @@ def _std_flat_merge_kernel(Tmp, Out, N, NB, correction, BLOCK: tl.constexpr):
     q = tl.load(Tmp + NB + off, mask=mask, other=0.0)
     total_s = tl.sum(s, axis=0)
     total_q = tl.sum(q, axis=0)
-    var = (total_q - total_s * total_s / N) / tl.maximum(N - correction, 1e-12)
+    var = (total_q - (total_s / N) * total_s) / tl.maximum(N - correction, 1e-12)
     std_dev = tl.sqrt(tl.maximum(var, 0.0))
     tl.store(Out, std_dev.to(Out.dtype.element_ty))
 
@@ -264,6 +282,16 @@ def _std_flat(x, out, N, correction):
 
 @libentry()
 @triton.jit(do_not_specialize=["correction"])
+def _std_short_row(X, Out, correction, WIDTH: tl.constexpr):
+    row = tl.program_id(0)
+    v = tl.load(X + row * WIDTH + tl.arange(0, WIDTH)).to(tl.float32)
+    centered = v - tl.sum(v, axis=0) / WIDTH
+    var = tl.sum(centered * centered, axis=0) / (WIDTH - correction)
+    tl.store(Out + row, tl.sqrt(var).to(Out.dtype.element_ty))
+
+
+@libentry()
+@triton.jit(do_not_specialize=["correction"])
 def _std_row_kernel(
     X,
     Out,
@@ -287,16 +315,28 @@ def _std_row_kernel(
             # fold the bounds test into a 0/1 weight on the value instead.
             w = (cols < N).to(tl.float32)
             cols = tl.minimum(cols, N - 1)
-            x = tl.load(X + rows_c[:, None] * N + cols[None, :]).to(tl.float32)
+            x = tl.load(X + rows_c[:, None] * N + cols[None, :]).to(
+                tl.float32
+            ) - tl.load(
+                X + tl.broadcast_to(rows_c[:, None] * N, (BLOCK_M, BLOCK_N))
+            ).to(
+                tl.float32
+            )
             acc_s += x * w[None, :]
             acc_q += x * x * w[None, :]
         else:
-            x = tl.load(X + rows_c[:, None] * N + cols[None, :]).to(tl.float32)
+            x = tl.load(X + rows_c[:, None] * N + cols[None, :]).to(
+                tl.float32
+            ) - tl.load(
+                X + tl.broadcast_to(rows_c[:, None] * N, (BLOCK_M, BLOCK_N))
+            ).to(
+                tl.float32
+            )
             acc_s += x
             acc_q += x * x
     total_s = tl.sum(acc_s, axis=1)
     total_q = tl.sum(acc_q, axis=1)
-    var = (total_q - total_s * total_s / N) / tl.maximum(N - correction, 1e-12)
+    var = (total_q - (total_s / N) * total_s) / tl.maximum(N - correction, 1e-12)
     std_dev = tl.sqrt(tl.maximum(var, 0.0))
     if NEED_MASK:
         tl.store(Out + rows, std_dev.to(Out.dtype.element_ty), rows < M)
@@ -305,6 +345,10 @@ def _std_row_kernel(
 
 
 def _std_row_pointer(x, out, M, N, correction):
+    if N <= 1024 and N & (N - 1) == 0 and M >= 32:
+        with torch_device_fn.device(x.device):
+            _std_short_row[(M,)](x, out, correction, N)
+        return
     block_n = min(_npo2(N), 2048)
     block_m = max(1, min(_npo2(M), _TILE_LANES_PAIR // block_n))
     need_mask = (M % block_m != 0) or (N % block_n != 0)
@@ -372,13 +416,22 @@ def _tle_std_row_kernel(
     c_ptrs = tle.gpu.local_ptr(c_buf, (tl.arange(0, XBLOCK),))
     acc_s = tl.zeros([XBLOCK], dtype=tl.float32)
     acc_q = tl.zeros([XBLOCK], dtype=tl.float32)
+    origin_buf = tle.gpu.alloc(
+        [XBLOCK, 1], dtype=IN_DTYPE, layout=None, scope=tle.gpu.lmem
+    )
+    tle.gpu.copy(a_desc, origin_buf, [XBLOCK, 1], [row_off, 0])
+    origin = tle.gpu.local_ptr(
+        origin_buf, (tl.arange(0, XBLOCK)[:, None], tl.full((XBLOCK, 1), 0, tl.int32))
+    )
+    anchor = tl.load(origin).to(tl.float32)
     for coff in tl.range(0, N, YBLOCK, num_stages=NS):
         tle.gpu.copy(a_desc, a_lmem, [XBLOCK, YBLOCK], [row_off, coff])
         v = tl.load(a_ptrs).to(tl.float32)
+        v = v - anchor
         s, q = tl.reduce((v, v * v), 1, _add_pairs)
         acc_s += s
         acc_q += q
-    var = (acc_q - acc_s * acc_s / N) / tl.maximum(N - correction, 1e-12)
+    var = (acc_q - (acc_s / N) * acc_s) / tl.maximum(N - correction, 1e-12)
     tl.store(c_ptrs, tl.sqrt(tl.maximum(var, 0.0)).to(OUT_DTYPE))
     tle.gpu.copy(c_buf, c_desc, [XBLOCK], [row_off])
 
@@ -448,12 +501,8 @@ def _std_row_tle(flat, x, M, N, correction, plan):
 #
 # For a contiguous [B, N, K] input reduced over the middle axis, stage one
 # tiles the contiguous K columns as [NBLOCK, KBLOCK] and folds the N rows into
-# NBLOCK partial planes, writing sum and sum of squares planes (one output LM
-# buffer is reused for both copies; a second output LM buffer trips the
-# vectorizer on this toolchain). Stage two folds the NBLOCK planes into the
-# final result, batching NBUF DMA copies per dma_wait so the tiny one-row
-# transfer is not serialized by a fence after every row. Both moments live in
-# fp32 partials regardless of the input dtype.
+# NBLOCK partial planes, storing each group's mean and centered sum of
+# squares in FP32. Stage two combines within- and between-group variance.
 # ---------------------------------------------------------------------------
 
 
@@ -489,11 +538,20 @@ def _tle_std_mid_stage1_kernel(
     c_ptrs = tle.gpu.local_ptr(c_lmem, (n_ids, k_ids))
     acc_s = tl.zeros([NBLOCK, KBLOCK], tl.float32)
     acc_q = tl.zeros([NBLOCK, KBLOCK], tl.float32)
+    # Each lane owns one strided group. Center it on its first sample.
+    origin = tle.gpu.alloc(
+        [NBLOCK, KBLOCK], dtype=IN_DTYPE, layout=None, scope=tle.gpu.lmem
+    )
+    tle.gpu.copy(a_desc, origin, [NBLOCK, KBLOCK], [b * N, k_off])
+    anchor = tl.load(tle.gpu.local_ptr(origin, (n_ids, k_ids))).to(tl.float32)
     for noff in tl.range(0, N, NBLOCK, num_stages=NUM_STAGES):
         tle.gpu.copy(a_desc, a_lmem, [NBLOCK, KBLOCK], [b * N + noff, k_off])
-        v = tl.load(a_ptrs).to(tl.float32)
+        v = tl.load(a_ptrs).to(tl.float32) - anchor
         acc_s += v
         acc_q += v * v
+    mean = acc_s / (N // NBLOCK)
+    acc_q = acc_q - mean * acc_s
+    acc_s = mean + anchor
     tl.store(c_ptrs, acc_s)
     tle.gpu.copy(c_lmem, s_desc, [NBLOCK, KBLOCK], [0, b * K + k_off])
     tl.store(c_ptrs, acc_q)
@@ -526,6 +584,13 @@ def _tle_std_mid_stage2_kernel(
     c_ptrs = tle.gpu.local_ptr(c_lmem, (n_ids, k_ids))
     acc_s = tl.zeros([1, KBLOCK], tl.float32)
     acc_q = tl.zeros([1, KBLOCK], tl.float32)
+    # Combine equal-sized groups using within- and between-group variance.
+    origin = tle.gpu.alloc(
+        [1, KBLOCK], dtype=tl.float32, layout=None, scope=tle.gpu.lmem
+    )
+    tle.gpu.copy(s_desc, origin, [1, KBLOCK], [0, k_off])
+    anchor = tl.load(tle.gpu.local_ptr(origin, (n_ids, k_ids)))
+    group_size = Count // Nred
     if NBUF == 1:
         s0 = tle.gpu.alloc(
             [1, KBLOCK], dtype=tl.float32, layout=None, scope=tle.gpu.lmem
@@ -537,7 +602,9 @@ def _tle_std_mid_stage2_kernel(
         p_q0 = tle.gpu.local_ptr(q0, (n_ids, k_ids))
         for noff in tl.range(0, Nred, 1):
             tle.gpu.copy(s_desc, s0, [1, KBLOCK], [noff, k_off])
-            acc_s += tl.load(p_s0)
+            d0 = tl.load(p_s0) - anchor
+            acc_s += d0
+            acc_q += group_size * (d0 * d0)
             tle.gpu.copy(q_desc, q0, [1, KBLOCK], [noff, k_off])
             acc_q += tl.load(p_q0)
     elif NBUF == 2:
@@ -563,7 +630,10 @@ def _tle_std_mid_stage2_kernel(
             tle.gpu.copy(s_desc, s1, [1, KBLOCK], [base + 1, k_off], sync=False)
             tle.gpu.copy(q_desc, q1, [1, KBLOCK], [base + 1, k_off], sync=False)
             tle.gpu.dma_wait()
-            acc_s += tl.load(p_s0) + tl.load(p_s1)
+            d0 = tl.load(p_s0) - anchor
+            d1 = tl.load(p_s1) - anchor
+            acc_s += d0 + d1
+            acc_q += group_size * (d0 * d0 + d1 * d1)
             acc_q += tl.load(p_q0) + tl.load(p_q1)
     else:
         s0 = tle.gpu.alloc(
@@ -608,9 +678,16 @@ def _tle_std_mid_stage2_kernel(
             tle.gpu.copy(s_desc, s3, [1, KBLOCK], [base + 3, k_off], sync=False)
             tle.gpu.copy(q_desc, q3, [1, KBLOCK], [base + 3, k_off], sync=False)
             tle.gpu.dma_wait()
-            acc_s += tl.load(p_s0) + tl.load(p_s1) + tl.load(p_s2) + tl.load(p_s3)
+            d0 = tl.load(p_s0) - anchor
+            d1 = tl.load(p_s1) - anchor
+            d2 = tl.load(p_s2) - anchor
+            d3 = tl.load(p_s3) - anchor
+            acc_s += d0 + d1 + d2 + d3
+            acc_q += group_size * (d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3)
             acc_q += tl.load(p_q0) + tl.load(p_q1) + tl.load(p_q2) + tl.load(p_q3)
-    var = (acc_q - acc_s * acc_s / Count) / tl.maximum(Count - correction, 1e-12)
+    var = (acc_q - (acc_s / Nred) * acc_s * group_size) / tl.maximum(
+        Count - correction, 1e-12
+    )
     tl.store(c_ptrs, tl.sqrt(tl.maximum(var, 0.0)).to(OUT_DTYPE))
     tle.gpu.copy(c_lmem, c_desc, [1, KBLOCK], [0, k_off])
 
@@ -638,7 +715,7 @@ def _tle_mid_plan(b, n, k, itemsize):
         nblock >>= 1
     if nblock < 2 or n % nblock:
         return None
-    nstages = 4 if nblock > 1 else 1
+    nstages = 3
     plane = b * k
     kb2 = min(_npo2(plane), 4096)
     while kb2 > _TLE_CORE_NUM and (kb2 > plane or plane // kb2 < 4):

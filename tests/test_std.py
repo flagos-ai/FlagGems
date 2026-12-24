@@ -80,3 +80,18 @@ def test_std(shape, dim, correction, keepdim, dtype):
     ref_out = torch.std(ref_inp, dim=dim, correction=correction, keepdim=keepdim)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.std
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="KLX shifted moments")
+@pytest.mark.parametrize("values", [(2.0**63, 3.0 * 2**62), (10000.0, 10001.0)])
+@pytest.mark.parametrize("dim", [None, 1, 0])
+def test_klx_std_shifted_moments(values, dim):
+    x = torch.tensor(values, dtype=torch.float32)
+    if dim is not None:
+        x = x.repeat(8, 1)
+        if dim == 0:
+            x = x.t().contiguous()
+    expected = torch.std(x, dim=dim, correction=0)
+    actual = flag_gems.std(x.to(flag_gems.device), dim=dim, correction=0)
+    utils.gems_assert_close(actual.cpu(), expected, x.dtype)
