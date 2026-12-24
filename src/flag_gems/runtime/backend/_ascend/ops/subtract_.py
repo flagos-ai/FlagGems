@@ -54,6 +54,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.arithmetic_contracts import validate_alpha
+
 logger = logging.getLogger(__name__)
 
 _BLOCK_TINY = 512
@@ -212,6 +214,9 @@ def _launch_generic(A, B, alpha, n):
 
 
 def run(A, B, *, alpha=1):
+    if isinstance(alpha, torch.Tensor):
+        alpha = alpha.item()
+    validate_alpha(A, B, alpha, inplace=True, subtract=True)
     n = A.numel()
     if n == 0:
         return A

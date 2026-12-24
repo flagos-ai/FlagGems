@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.arithmetic_contracts import validate_alpha
+
 logger = logging.getLogger(__name__)
 
 _MAX_GRID = 65535
@@ -97,6 +99,7 @@ def subtract(A, B, *, alpha=1):
     logger.debug("GEMS_ASCEND SUBTRACT")
     if isinstance(alpha, torch.Tensor):
         alpha = alpha.item()
+    validate_alpha(A, B, alpha, subtract=True)
     alpha = float(alpha)
 
     out_dtype = torch.promote_types(A.dtype, B.dtype)

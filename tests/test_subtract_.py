@@ -61,18 +61,20 @@ def test_subtract_float_alpha_rejected(dtype, alpha):
 @pytest.mark.subtract_
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
 @pytest.mark.parametrize("alpha", [0.5, 1.0])
-def test_subtract__float_alpha_rejected(dtype, alpha):
+@pytest.mark.parametrize("scalar_other", [False, True])
+def test_subtract__float_alpha_rejected(dtype, alpha, scalar_other):
     """The in-place variant rejects floating alpha before modifying its input."""
     inp1 = torch.randint(-50, 50, (4,), dtype=torch.int32, device=flag_gems.device).to(
         dtype
     )
     original = inp1.clone()
+    other = 2 if scalar_other else torch.full_like(inp1, 2)
     with pytest.raises(
         RuntimeError,
         match="argument alpha must not be a floating point number",
     ):
-        flag_gems.subtract_(inp1, 2, alpha=alpha)
-    utils.gems_assert_equal(inp1, original)
+        flag_gems.subtract_(inp1, other, alpha=alpha)
+    utils.gems_assert_equal(inp1, utils.to_reference(original))
 
 
 @pytest.mark.subtract_
