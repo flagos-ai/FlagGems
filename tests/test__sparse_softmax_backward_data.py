@@ -810,7 +810,9 @@ def test_sparse_softmax_backward_uncoalesced_strided_values():
 
 
 @pytest.mark.sparse_softmax_backward_data
-@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="KLX strided COO values")
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="KLX strided COO values"
+)
 def test_matching_indices_strided_values():
     device = flag_gems.device
     idx = torch.tensor([[0, 0], [0, 1]], device=device)
