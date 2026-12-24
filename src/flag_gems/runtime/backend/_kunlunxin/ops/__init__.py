@@ -289,6 +289,9 @@ from ._validate_sparse_coo_tensor_args import (  # noqa: F401
 from ._validate_sparse_csc_tensor_args import (  # noqa: F401
     _validate_sparse_csc_tensor_args,
 )
+from ._validate_sparse_csr_tensor_args import (  # noqa: F401
+    _validate_sparse_csr_tensor_args,
+)
 from ._weight_norm_differentiable_backward import (  # noqa: F401
     weight_norm_differentiable_backward,
 )
@@ -710,7 +713,12 @@ from .index_copy_ import (  # noqa: F401  (registered via _FULL_CONFIG)
 from .index_fill import index_fill, index_fill_  # noqa: F401
 from .index_put import index_put, index_put_
 from .index_put_impl import _index_put_impl_
-from .index_reduce import index_reduce, index_reduce_, index_reduce_out
+from .index_reduce import index_reduce_
+from .index_reduce_functional import (
+    index_reduce,
+    index_reduce_backward,
+    index_reduce_out,
+)
 from .index_select import index_select
 from .index_select_backward import index_select_backward
 from .indices_copy import indices_copy_out  # noqa: F401
@@ -874,7 +882,8 @@ from .multiply_ import multiply_
 from .mv import mv, mv_cluster  # noqa: F401
 from .mvlgamma import mvlgamma
 from .mvlgamma_ import mvlgamma_
-from .nan_to_num import nan_to_num, nan_to_num_
+from .nan_to_num import nan_to_num
+from .nan_to_num_inplace import nan_to_num_
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
 from .nanquantile import (  # noqa: F401
     nanquantile,
@@ -1563,6 +1572,7 @@ __all__ = [
     "_validate_sparse_compressed_tensor_args",
     "_validate_sparse_coo_tensor_args",
     "_validate_sparse_csc_tensor_args",
+    "_validate_sparse_csr_tensor_args",
     "_weight_norm",
     "_wrapped_linear_prepack",
     "_wrapped_quantized_linear_prepacked",
@@ -1947,6 +1957,7 @@ __all__ = [
     "index_put_",
     "index_reduce",
     "index_reduce_",
+    "index_reduce_backward",
     "index_reduce_out",
     "index_select",
     "index_select_backward",

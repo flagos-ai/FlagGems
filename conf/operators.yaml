@@ -16786,6 +16786,17 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: native_layer_norm_backward
+  description: Triton backward implementation and autograd contract for layer_norm_backward.
+  for:
+  - native_layer_norm_backward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: native_multi_head_attention
   description: 'Triton kernel implementation of the native multi-head attention forward
     pass, including the fused qkv projection, scaled dot-product attention and output
@@ -18311,6 +18322,17 @@ ops:
   stages:
   - beta: '5.0'
   - stable: '5.3'
+- id: pixel_unshuffle_backward
+  description: Triton backward implementation and autograd contract for pixel_unshuffle.
+  for:
+  - pixel_unshuffle
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: pixel_unshuffle_out
   description: A variant of `pixel_unshuffle` that assigns the output to the `out`
     tensor.
@@ -18457,6 +18479,19 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.4'
+- id: pow_backward
+  description: Triton backward implementation and autograd contract for pow_tensor_tensor.
+  for:
+  - pow.Tensor_Tensor
+  - pow.Tensor_Scalar
+  - pow.Scalar
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: pow_scalar
   description: 'Takes the power of each element in `input` with `exponent` and returns
     a tensor with the result.
@@ -21401,6 +21436,17 @@ ops:
   stages:
   - beta: '5.0'
   - stable: '5.3'
+- id: sinh_backward
+  description: First-order backward of sinh, using saved forward state.
+  for:
+  - sinh
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: slice_backward
   description: 'An automatic differentiation (autograd) function that computes the
     gradient of a tensor slicing operation
