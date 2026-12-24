@@ -397,6 +397,94 @@ def _short_scalar_add_axis(inp, indices, values, accumulate):
     return axis
 
 
+def _dense_scalar_axes(inp, indices, values, accumulate):
+    # Scalar overwrite of a dense-enough, multi-axis selection can use a
+    # logical predicate rather than indirect sub-granule stores. Do not
+    # materialize a full dense result for a sparse selection.
+    if (
+        accumulate
+        or inp.ndim < 2
+        or inp.numel() == 0
+        or not inp.is_contiguous()
+        or inp.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or not isinstance(values, torch.Tensor)
+        or values.ndim != 0
+        or len(indices) > inp.ndim
+    ):
+        return None
+    indexed = [(axis, index) for axis, index in enumerate(indices) if index is not None]
+    if (
+        len(indexed) < 2
+        or indexed[-1][0] != inp.ndim - 1
+        or any(
+            not isinstance(index, torch.Tensor)
+            or index.dtype not in (torch.int32, torch.int64)
+            for _, index in indexed
+        )
+    ):
+        return None
+    try:
+        index_shape = torch.broadcast_shapes(*(index.shape for _, index in indexed))
+    except RuntimeError:
+        return None  # Let the normal normalization path report its index error.
+    count = math.prod(index_shape)
+    if count == 0:
+        return None
+    axes = tuple(axis for axis, _ in indexed)
+    indexed_volume = math.prod(inp.size(axis) for axis in axes)
+    selected = count * (inp.numel() // indexed_volume)
+    # Bound dense materialization (one result and the boolean predicate)
+    # against the write-granule volume of the sparse selection. This is a
+    # workspace/workload guard, not a claim that dense execution is cheaper.
+    dense_bytes = inp.numel() * (inp.element_size() + 1) + count * indexed_volume
+    if dense_bytes > selected * _SCATTER_GRANULE_BYTES:
+        return None
+    if inp.device.type == "npu":
+        with torch_device_fn.device(inp.device):
+            if torch_device_fn.is_current_stream_capturing():
+                # The eager bounds check below must not be elided on replay.
+                return None
+    return axes
+
+
+def _dense_scalar_axes_overwrite(inp, indices, values, axes, *, inplace=False):
+    from flag_gems import any_dim, arange, copy_, eq, logical_and, where_self
+
+    from .index_add import _assert_index_in_bounds
+
+    if inplace:
+        _check_index_put_write_operands(inp, indices, values)
+    _, normalized_axes, tensors, prepared = _prepare(inp, indices, values)
+    assert normalized_axes == axes
+    rows = []
+    for axis, index in zip(axes, tensors):
+        row = _normalized_rows(inp, index, axis=axis)
+        _assert_index_in_bounds(row, inp.size(axis))
+        rows.append(row)
+    # Keep tuple identity across axes. Reducing each axis independently
+    # would erroneously select the Cartesian product of distinct tuples.
+    predicate = None
+    for axis, row in zip(axes, rows):
+        shape = [1] * (inp.ndim + 1)
+        shape[axis + 1] = inp.size(axis)
+        positions = arange(
+            inp.size(axis), dtype=torch.int64, device=inp.device
+        ).reshape(shape)
+        selected = eq(positions, row.reshape((-1, *((1,) * inp.ndim))))
+        predicate = selected if predicate is None else logical_and(predicate, selected)
+    condition = any_dim(predicate, dim=0).expand(inp.shape).contiguous()
+    # _prepare has already validated and moved the scalar, and its expanded
+    # view has the same value in every legal selection position.
+    scalar = prepared[(0,) * prepared.ndim]
+    result = where_self(condition, scalar, inp)
+    if inplace:
+        return copy_(inp, result)
+    if result.stride() == inp.stride():
+        return result
+    out = torch.empty_like(inp, memory_format=torch.preserve_format)
+    return copy_(out, result)
+
+
 def _axis_index_put(inp, indices, values, axis, *, accumulate=False, inplace=False):
     from .index_add import _assert_index_in_bounds, index_add, index_add_
     from .index_copy_ import index_copy, index_copy_
@@ -456,6 +544,9 @@ def index_put(inp, indices, values, accumulate=False):
         return VendorIndexPutImplBackwardFunction.apply(
             inp, indices, values, accumulate, _index_put_grad_forward
         )
+    axes = _dense_scalar_axes(inp, indices, values, accumulate)
+    if axes is not None:
+        return _dense_scalar_axes_overwrite(inp, indices, values, axes)
     if _narrow_row_overwrite(inp, indices, values, accumulate):
         return _row_index_put_forward(inp, indices, values, accumulate)
     axis = _single_nonleading_axis(inp, indices, values, accumulate)
@@ -469,6 +560,9 @@ def index_put(inp, indices, values, accumulate=False):
 def index_put_(inp, indices, values, accumulate=False):
     logger.debug("GEMS_ASCEND INDEX_PUT_")
     indices = list(indices)
+    axes = _dense_scalar_axes(inp, indices, values, accumulate)
+    if axes is not None:
+        return _dense_scalar_axes_overwrite(inp, indices, values, axes, inplace=True)
     if _narrow_row_overwrite(inp, indices, values, accumulate):
         return _row_index_put_forward(inp, indices, values, accumulate, inplace=True)
     axis = _single_nonleading_axis(inp, indices, values, accumulate)
@@ -479,3 +573,10 @@ def index_put_(inp, indices, values, accumulate=False):
             inp, indices, values, axis, accumulate=accumulate, inplace=True
         )
     return _index_put_vendor_inplace(inp, indices, values, accumulate)
+
+
+def _index_put_impl_(inp, indices, values, accumulate=False, unsafe=False):
+    logger.debug("GEMS_ASCEND _INDEX_PUT_IMPL_")
+    # Match the common checked implementation's unsafe contract, while
+    # preserving the same Ascend selection as the public in-place operator.
+    return index_put_(inp, indices, values, accumulate)

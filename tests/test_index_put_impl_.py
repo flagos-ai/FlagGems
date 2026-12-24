@@ -125,7 +125,7 @@ def test__index_put_impl__acc_false(
             values_shape, dtype=dtype, device=flag_gems.device, requires_grad=False
         )
 
-    ref_inp = utils.to_reference(inp)
+    ref_inp = utils.to_reference(inp).clone()
     ref_indices = [utils.to_reference(index) for index in indices]
     ref_values = utils.to_reference(values)
     torch._index_put_impl_(ref_inp, ref_indices, ref_values, accumulate, unsafe=False)
@@ -161,7 +161,7 @@ def test__index_put_impl__acc_true(
             values_shape, dtype=dtype, device=flag_gems.device, requires_grad=False
         )
 
-    ref_inp = utils.to_reference(inp, upcast=True)
+    ref_inp = utils.to_reference(inp, upcast=True).clone()
     ref_indices = [utils.to_reference(index) for index in indices]
     ref_values = utils.to_reference(values, upcast=True)
     torch._index_put_impl_(ref_inp, ref_indices, ref_values, accumulate, unsafe=False)
@@ -180,7 +180,7 @@ def test__index_put_impl__unsafe_param(dtype, unsafe):
     indices = [torch.randint(0, 32, (8,), device=flag_gems.device)]
     values = torch.randn((8, 64), dtype=dtype, device=flag_gems.device)
 
-    ref_inp = utils.to_reference(inp)
+    ref_inp = utils.to_reference(inp).clone()
     ref_indices = [utils.to_reference(index) for index in indices]
     ref_values = utils.to_reference(values)
     torch._index_put_impl_(
@@ -230,7 +230,7 @@ def test__index_put_impl__mixed_none_indices(dtype, accumulate):
         torch.randn((3, 2), dtype=dtype, device=device),
     ):
         inp = torch.full((3, 5), 1.25, dtype=dtype, device=device)
-        ref_inp = utils.to_reference(inp, upcast=accumulate)
+        ref_inp = utils.to_reference(inp, upcast=accumulate).clone()
         ref_ids = utils.to_reference(ids)
         ref_values = utils.to_reference(values, upcast=accumulate)
         torch.ops.aten._index_put_impl_.default(
@@ -243,7 +243,7 @@ def test__index_put_impl__mixed_none_indices(dtype, accumulate):
 
     # 3D interior tensor index: x[:, ids, :] = scalar (Mamba state clearing pattern)
     inp_3d = torch.randn((4, 6, 8), dtype=dtype, device=device)
-    ref_3d = utils.to_reference(inp_3d, upcast=accumulate)
+    ref_3d = utils.to_reference(inp_3d, upcast=accumulate).clone()
     val_0 = torch.tensor(0.0, dtype=dtype, device=device)
     torch.ops.aten._index_put_impl_.default(
         ref_3d,
@@ -260,7 +260,7 @@ def test__index_put_impl__mixed_none_indices(dtype, accumulate):
     # 3D non-contiguous tensor indices: x[i0, :, i2] = scalar
     i0 = torch.tensor([0, 2], dtype=torch.int64, device=device)
     inp_nc = torch.randn((4, 6, 5), dtype=dtype, device=device)
-    ref_nc = utils.to_reference(inp_nc, upcast=accumulate)
+    ref_nc = utils.to_reference(inp_nc, upcast=accumulate).clone()
     torch.ops.aten._index_put_impl_.default(
         ref_nc,
         [utils.to_reference(i0), None, utils.to_reference(ids)],
@@ -278,7 +278,7 @@ def test__index_put_impl__mixed_none_indices(dtype, accumulate):
         [False, True, False, False, True], dtype=torch.bool, device=device
     )
     inp_m = torch.randn((3, 5), dtype=dtype, device=device)
-    ref_m = utils.to_reference(inp_m, upcast=accumulate)
+    ref_m = utils.to_reference(inp_m, upcast=accumulate).clone()
     torch.ops.aten._index_put_impl_.default(
         ref_m,
         [None, utils.to_reference(mask)],
