@@ -188,6 +188,16 @@ def _sparse_semi_structured_addmm(
 
     output_dtype = out_dtype if out_dtype is not None else mat1.dtype
 
+    # Empty extents: return the empty result directly (no zero-grid launches).
+    if M == 0 or N == 0:
+        return torch.empty((M, N), device=mat1.device, dtype=output_dtype)
+    # K == 0 has only the beta * input term.  The dense mm fallback launches a
+    # zero-program K grid and leaves its preallocated output uninitialised, so
+    # fold the zero product through the existing epilogue explicitly.
+    if K == 0:
+        acc = torch.zeros((M, N), device=mat1.device, dtype=mat1.dtype)
+        return _finish_addmm(acc, input_tensor.contiguous(), alpha, beta, output_dtype)
+
     contiguous = (
         input_tensor.is_contiguous()
         and mat1.is_contiguous()
