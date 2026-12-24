@@ -20,6 +20,8 @@ import math
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
+
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import get_device_properties, libentry
 from flag_gems.utils import triton_lang_extension as tle
@@ -29,7 +31,6 @@ from flag_gems.utils.reduction_helpers import (
     normalize_dims,
     prepare_out,
 )
-from triton.language.extra import libdevice
 
 device = device.name
 logger = logging.getLogger(__name__)

@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+
 from flag_gems.ops.logcumsumexp import logcumsumexp_out as default_logcumsumexp_out
 
 logger = logging.getLogger(__name__)

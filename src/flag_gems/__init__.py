@@ -16,6 +16,8 @@
 import warnings
 
 import torch
+from packaging.version import parse as _parse_version
+
 from flag_gems import deprecated as _deprecated
 from flag_gems import testing  # noqa: F401
 from flag_gems import runtime
@@ -37,7 +39,6 @@ from flag_gems.runtime import flagtune
 from flag_gems.runtime.backend import SpecOpRegistrar
 from flag_gems.runtime.is_same_size_compile import _scope_is_same_size_rule
 from flag_gems.runtime.op_registrar import GeneralOpRegistrar
-from packaging.version import parse as _parse_version
 
 try:
     from flag_gems._version import commit_id as _commit_id
