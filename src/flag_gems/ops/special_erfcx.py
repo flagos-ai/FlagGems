@@ -53,19 +53,21 @@ def _special_erfcx_backward_kernel(
     result_stride: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = idx < n
-    grad_offset = (
-        idx if grad_stride is None else strided_offset(idx, shape, grad_stride)
-    )
-    grad = tl.load(grad_ptr + grad_offset, mask, other=0.0)
-    x_offset = idx if x_stride is None else strided_offset(idx, shape, x_stride)
-    x = tl.load(x_ptr + x_offset, mask, other=0.0)
-    result_offset = (
-        idx if result_stride is None else strided_offset(idx, shape, result_stride)
-    )
-    result = tl.load(result_ptr + result_offset, mask, other=0.0)
-    tl.store(out_ptr + idx, _special_erfcx_derivative(grad, x, result), mask)
+    start = tl.program_id(0).to(tl.int64) * BLOCK
+    for base in range(start, n, tl.num_programs(0) * BLOCK):
+        idx = base + tl.arange(0, BLOCK)
+        mask = idx < n
+        grad_offset = (
+            idx if grad_stride is None else strided_offset(idx, shape, grad_stride)
+        )
+        grad = tl.load(grad_ptr + grad_offset, mask, other=0.0)
+        x_offset = idx if x_stride is None else strided_offset(idx, shape, x_stride)
+        x = tl.load(x_ptr + x_offset, mask, other=0.0)
+        result_offset = (
+            idx if result_stride is None else strided_offset(idx, shape, result_stride)
+        )
+        result = tl.load(result_ptr + result_offset, mask, other=0.0)
+        tl.store(out_ptr + idx, _special_erfcx_derivative(grad, x, result), mask)
 
 
 def _special_erfcx_backward(grad, x, result):
@@ -73,7 +75,7 @@ def _special_erfcx_backward(grad, x, result):
     n = grad.numel()
     if n:
         with torch_device_fn.device(grad.device):
-            _special_erfcx_backward_kernel[(triton.cdiv(n, 1024),)](
+            _special_erfcx_backward_kernel[(min(triton.cdiv(n, 1024), 65535),)](
                 grad,
                 x,
                 result,
@@ -88,6 +90,28 @@ def _special_erfcx_backward(grad, x, result):
     return out
 
 
+@pointwise_dynamic(num_outputs=2, promotion_methods=[(0, "DEFAULT"), (0, "DEFAULT")])
+@triton.jit
+def _special_erfcx_double_backward(gg, grad, x, result):
+    scale = 2.0 * grad * gg
+    return scale * result, scale * x
+
+
+class _SpecialErfcxBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, grad, x, result):
+        ctx.save_for_backward(grad, x, result)
+        return _special_erfcx_backward(grad, x, result)
+
+    @staticmethod
+    def backward(ctx, gg):
+        grad, x, result = ctx.saved_tensors
+        gg = gg.resolve_neg()
+        dg = _special_erfcx_backward(gg, x, result) if ctx.needs_input_grad[0] else None
+        dx, dy = _special_erfcx_double_backward(gg, grad, x, result)
+        return dg, dx, dy
+
+
 class _SpecialErfcxFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x):
@@ -96,14 +120,17 @@ class _SpecialErfcxFunction(torch.autograd.Function):
         return result
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
     def backward(ctx, grad):
         x, result = ctx.saved_tensors
+        grad = grad.resolve_neg()
+        if torch.is_grad_enabled():
+            return _SpecialErfcxBackward.apply(grad, x, result)
         return _special_erfcx_backward(grad, x, result)
 
 
 def special_erfcx(x):
     logger.debug("GEMS SPECIAL_ERFCX")
+    x = x.resolve_neg()
     assert x.dtype == torch.float32, "special_erfcx only supports float32"
     if torch.is_grad_enabled() and x.requires_grad:
         return _SpecialErfcxFunction.apply(x)

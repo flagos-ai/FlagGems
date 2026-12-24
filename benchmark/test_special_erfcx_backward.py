@@ -28,6 +28,10 @@ class SpecialErfcxBackwardBenchmark(base.Benchmark):
 
 
 @pytest.mark.special_erfcx_backward
+@pytest.mark.skipif(
+    not getattr(flag_gems.special_erfcx, "attaches_autograd", False),
+    reason="This benchmark measures the generic Triton backward",
+)
 def test_special_erfcx_backward():
     bench = SpecialErfcxBackwardBenchmark(
         op_name="special_erfcx_backward",
