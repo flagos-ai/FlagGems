@@ -151,7 +151,8 @@ def test_quantile_native_out_under_registration(scalar_out, monkeypatch):
         torch.quantile(source, q, dim=-1) for source, q in zip(inputs, out_qs)
     ]
     non_out_ref = torch.quantile(first, tensor_qs[0], dim=-1)
-    assert not torch.equal(*references)
+    with pytest.raises(AssertionError):
+        utils.gems_assert_equal(*references)
 
     x = first.to(flag_gems.device, copy=True)
     q = tensor_qs[0].to(flag_gems.device, copy=True)
