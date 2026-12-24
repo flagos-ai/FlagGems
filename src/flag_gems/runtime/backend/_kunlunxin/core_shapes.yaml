@@ -47,6 +47,16 @@ fractional_max_pool2d_backward:
     - [128, 512, 7, 7]
   shape_desc: "N, C, H, W"
 
+amax_backward:
+  # Same shapes as the generic benchmark/core_shapes.yaml entry.
+  shapes:
+    - [64, 64]
+    - [65, 129]
+    - [256, 512]
+    - [1024, 1024]
+    - [64, 512, 64]
+  shape_desc: M, N
+
 fractional_max_pool2d:
   shapes:
     - [4, 3, 32, 32]
@@ -360,6 +370,16 @@ nll_loss_forward_backward:
     - [2048, 1024]
   shape_desc: "Frozen backward30 nll input shape"
 
+# atan2_backward: same core shapes as the generic master file.  Without this
+# entry the platform file falls through to the Benchmark class shapes, which
+# are a different workload from the official core set.
+atan2_backward:
+  shapes:
+    - [257]
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+
 # the default shapes info
 Benchmark:
   shapes:
@@ -472,6 +492,19 @@ concat_and_cache_mla:
   shapes:
     - [512, 64, 42, 16, 8]
   shape_desc: "kv_lora_rank, qk_rope_head_dim, num_tokens, block_size, num_blocks"
+
+median:
+  shapes:
+    - [2]
+    - [64]
+    - [65]
+    - [128]
+    - [256]
+    - [257]
+    - [1024]
+    - [4096]
+    - [4, 8, 16, 8]
+  shape_desc: "input shape"
 
 nanmedian:
   shapes:
@@ -653,6 +686,18 @@ int_mm:
     - [64, 4096, 4096]
     - [192, 1024, 1024]
   shape_desc: "M, N, K"
+
+# Same shapes as the generic benchmark/core_shapes.yaml entry.  The platform
+# file replaces, rather than extends, the generic config, so a missing entry
+# would silently fall back to consts.DEFAULT_SHAPES.
+narrow_copy_backward:
+  shapes:
+    - [5, 7]
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+  shape_desc: "Frozen backward30 narrow input shape"
+
 # sparse_csr_prod only accepts 2-D CSR inputs; shapes match
 # benchmark/test_sparse_csr_prod.py SPARSE_CSR_PROD_SHAPES.
 sparse_csr_prod:
