@@ -891,3 +891,14 @@ softplus_backward_out:
     - [16, 16, 64, 64]
     - [32, 64, 64, 128]
   shape_desc: "N, C, H, W (backward input shape)"
+
+# max_pool2d_with_indices benchmark shapes (N, C, H, W), same as the
+# _MAX_POOL2D_SHAPES_4D list in benchmark/test_max_pool2d.py.
+max_pool2d_with_indices:
+  shapes:
+    - [4, 3, 224, 224]
+    - [16, 64, 56, 56]
+    - [32, 128, 28, 28]
+    - [64, 256, 14, 14]
+    - [128, 512, 7, 7]
+  shape_desc: "N, C, H, W"
