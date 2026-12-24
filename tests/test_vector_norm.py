@@ -114,11 +114,12 @@ def test_accuracy_vectornorm(shape, ord, dim, keepdim, dtype):
     )
 
 
-# Full-dimension L2 sizes >= 4M: the flat reduction path splits the input into
-# 32768-wide stage-1 blocks plus 8192-wide residue chunks, so these cases cover
-# both a length divisible by 8192 (4M, 4096x4096) and one with a non-zero
-# residue tail (4M+1, 4M+2048). The previous matrix only reached 1M elements
-# for full-dimension reductions.
+# Full-dimension L2 sizes >= 4M: the flat reduction path picks a variable
+# phase-1 width ncols = min(4096, max(512, ...)) and splits n = R * ncols + r,
+# so these cases cover lengths divisible by ncols (4M, 4096x4096, 4M+2048) and
+# a non-zero residue tail (4M+1); they also include lengths not divisible by
+# 8192. The previous matrix only reached 1M elements for full-dimension
+# reductions.
 _FULL_L2_LARGE_SHAPES = [
     (2048, 2048),
     (2048, 2049),
