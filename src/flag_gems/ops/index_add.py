@@ -21,7 +21,10 @@ from numbers import Number, Real
 from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.ops.index_select import index_select
 from flag_gems.ops.neg import neg
 from flag_gems.runtime import torch_device_fn
@@ -399,6 +402,120 @@ def _launch_index_add(out, dim, index, src, alpha):
     return out
 
 
+@triton.jit
+def _index_add_inverse_init(Inverse, Status, D, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    dst = pid * BLOCK + tl.arange(0, BLOCK)
+    tl.store(Inverse + dst, -1, dst < D)
+    if pid == 0:
+        tl.store(Status, 0)
+
+
+@triton.jit
+def _index_add_inverse(Index, Inverse, Status, S, D, BLOCK: tl.constexpr):
+    src = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    dst = tl.load(Index + src, src < S, 0)
+    valid = (dst >= 0) & (dst < D)
+    previous = tl.atomic_xchg(
+        Inverse + dst.to(tl.int32), src, (src < S) & valid, sem="relaxed"
+    )
+    invalid = tl.max(((src < S) & ~valid).to(tl.int32), 0)
+    repeated = tl.max(
+        tl.where((src < S) & valid, previous != -1, False).to(tl.int32), 0
+    )
+    status = invalid | (repeated << 1)
+    if status != 0:
+        tl.atomic_or(Status, status, sem="relaxed")
+
+
+@triton.jit
+def _index_add_gather(
+    X,
+    Src,
+    Out,
+    Inverse,
+    N,
+    ALPHA,
+    INNER: tl.constexpr,
+    S: tl.constexpr,
+    D: tl.constexpr,
+    WIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if WIDE:
+        pid = pid.to(tl.int64)
+    pos = pid * BLOCK + tl.arange(0, BLOCK)
+    row = pos // INNER
+    src_index = tl.load(Inverse + row % D, pos < N, -1)
+    selected = src_index >= 0
+    active = pos < N
+    src_pos = (row // D * S + src_index) * INNER + pos % INNER
+    update = tl.load(Src + src_pos, active & selected, 0).to(tl.float32) * ALPHA
+    if X.dtype.element_ty == tl.float16:
+        update = update.to(tl.float16).to(tl.float32)
+    original = tl.load(X + pos, active, 0)
+    value = (original.to(tl.float32) + update).to(original.dtype)
+    value = tl.where(selected, value, original)
+    tl.store(Out + pos, value, active)
+
+
+def _try_index_add_gather(inp, dim, index, src, alpha):
+    # The inverse table takes two launches. Keep the existing scatter for
+    # small tensors where preparing the table costs more than the update.
+    if (
+        runtime.device.vendor_name != "nvidia"
+        or not inp.is_cuda
+        or inp.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or inp.ndim == 0
+        or inp.numel() < 128 * 1024
+        or not (inp.is_contiguous() and src.is_contiguous() and index.is_contiguous())
+        or (inp.is_neg() or src.is_neg() or index.is_neg())
+    ):
+        return None, False
+
+    source_size = index.numel()
+    dest_size = inp.size(dim)
+    if source_size > dest_size or dest_size > 65536 or source_size * 8 < dest_size:
+        return None, False
+
+    inner = math.prod(inp.shape[dim + 1 :])
+    inv = torch.empty(dest_size, dtype=torch.int32, device=inp.device)
+    status = torch.empty((), dtype=torch.int32, device=inp.device)
+    count = inp.numel()
+    with torch_device_fn.device(inp.device):
+        _index_add_inverse_init[(triton.cdiv(dest_size, 256),)](
+            inv, status, dest_size, 256, num_warps=4
+        )
+        _index_add_inverse[(triton.cdiv(source_size, 256),)](
+            index, inv, status, source_size, dest_size, 256, num_warps=4
+        )
+        flags = status.item()
+        if flags & 1:
+            raise AssertionError("0 <= index < self.size(dim)")
+        if flags:
+            # Bounds were checked even when duplicate indices need scatter.
+            return None, True
+        out = torch.empty_like(inp)
+        block = 1024
+        _index_add_gather[(triton.cdiv(count, block),)](
+            inp,
+            src,
+            out,
+            inv,
+            count,
+            alpha,
+            inner,
+            source_size,
+            dest_size,
+            count >= 2**31,
+            block,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    return out, True
+
+
 def _index_add_impl(inp, dim, index, src, alpha=1):
     logger.debug("GEMS INDEX_ADD")
     dim = _validate_index_add_args(inp, dim, index, src)
@@ -406,8 +523,12 @@ def _index_add_impl(inp, dim, index, src, alpha=1):
     if src.numel() == 0:
         return inp.clone(memory_format=torch.contiguous_format)
 
+    out, checked = _try_index_add_gather(inp, dim, index, src, alpha)
+    if out is not None:
+        return out
     index = _resolve_kernel_tensor(index).reshape(-1)
-    _assert_index_in_bounds(index, inp.size(dim) if inp.ndim else 1)
+    if not checked:
+        _assert_index_in_bounds(index, inp.size(dim) if inp.ndim else 1)
     work_inp = _resolve_kernel_tensor(inp)
     work_src = _resolve_kernel_tensor(src)
     needs_cast = inp.dtype == torch.bfloat16
