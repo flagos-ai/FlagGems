@@ -23,6 +23,17 @@ ceil_backward:
     - [4096, 4096]
   shape_desc: backward input shape
 
+# This platform file replaces the generic benchmark/core_shapes.yaml entirely,
+# so the master cat_backward entry must be mirrored here. The benchmark builds
+# the second input as (shape[0] + 1, shape[1]); keep the 2-D master shapes.
+cat_backward:
+  shapes:
+    - [1, 64]
+    - [64, 64]
+    - [1024, 64]
+    - [8192, 64]
+  shape_desc: backward input shape
+
 # The generic benchmark/core_shapes.yaml has dedicated atan_backward cases.
 # This platform file replaces that file wholesale, so without an explicit
 # entry the benchmark falls back to the generic ``Benchmark`` class shapes and
@@ -46,6 +57,16 @@ fractional_max_pool2d_backward:
     - [64, 256, 14, 14]
     - [128, 512, 7, 7]
   shape_desc: "N, C, H, W"
+
+amax_backward:
+  # Same shapes as the generic benchmark/core_shapes.yaml entry.
+  shapes:
+    - [64, 64]
+    - [65, 129]
+    - [256, 512]
+    - [1024, 1024]
+    - [64, 512, 64]
+  shape_desc: M, N
 
 fractional_max_pool2d:
   shapes:
@@ -360,6 +381,45 @@ nll_loss_forward_backward:
     - [2048, 1024]
   shape_desc: "Frozen backward30 nll input shape"
 
+# atan2_backward: same core shapes as the generic master file.  Without this
+# entry the platform file falls through to the Benchmark class shapes, which
+# are a different workload from the official core set.
+atan2_backward:
+  shapes:
+    - [257]
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+
+# Dedicated NLL2D cases from the generic core_shapes.yaml.  The KLX platform
+# file replaces the generic shape config, so without these entries
+# `nll_loss2d_forward[_backward]` falls back to `Benchmark`'s 2-D/3-D shapes,
+# which are invalid for aten nll_loss2d_forward (4-D N, C, H, W only).
+nll_loss2d_forward:
+  shapes:
+    - [64, 64, 4, 8]
+    - [256, 256, 4, 8]
+    - [1024, 1024, 4, 8]
+    - [4096, 4096, 4, 8]
+    - [1024, 65536, 4, 8]
+  shape_desc: "N, C, H, W"
+
+nll_loss2d_backward:
+  shapes:
+    - [2, 7, 3, 5]
+    - [4, 16, 16, 16]
+    - [8, 64, 32, 32]
+    - [8, 128, 64, 64]
+  shape_desc: "Frozen backward30 nll2d input shape"
+
+nll_loss2d_forward_backward:
+  shapes:
+    - [2, 7, 3, 5]
+    - [4, 16, 16, 16]
+    - [8, 64, 32, 32]
+    - [8, 128, 64, 64]
+  shape_desc: "Frozen backward30 nll2d input shape"
+
 # the default shapes info
 Benchmark:
   shapes:
@@ -472,6 +532,19 @@ concat_and_cache_mla:
   shapes:
     - [512, 64, 42, 16, 8]
   shape_desc: "kv_lora_rank, qk_rope_head_dim, num_tokens, block_size, num_blocks"
+
+median:
+  shapes:
+    - [2]
+    - [64]
+    - [65]
+    - [128]
+    - [256]
+    - [257]
+    - [1024]
+    - [4096]
+    - [4, 8, 16, 8]
+  shape_desc: "input shape"
 
 nanmedian:
   shapes:
@@ -615,6 +688,17 @@ channel_shuffle_backward:
     - [4, 96, 128, 128]
   shape_desc: "backward input shape"
 
+# In-place atanh backward autograd benchmark shapes; mirrors the generic
+# benchmark/core_shapes.yaml entry (the KLX platform file replaces the generic
+# one, so the entry must be repeated here).
+atanh_backward_:
+  shapes:
+    - [257]
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+  shape_desc: "backward input shape"
+
 # Top-K MoE load-balancing loss shapes; order matches
 # benchmark/test_moe_load_balance_loss.py get_input_iter unpack (T, N_e, K).
 moe_load_balance_loss:
@@ -653,6 +737,18 @@ int_mm:
     - [64, 4096, 4096]
     - [192, 1024, 1024]
   shape_desc: "M, N, K"
+
+# Same shapes as the generic benchmark/core_shapes.yaml entry.  The platform
+# file replaces, rather than extends, the generic config, so a missing entry
+# would silently fall back to consts.DEFAULT_SHAPES.
+narrow_copy_backward:
+  shapes:
+    - [5, 7]
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+  shape_desc: "Frozen backward30 narrow input shape"
+
 # sparse_csr_prod only accepts 2-D CSR inputs; shapes match
 # benchmark/test_sparse_csr_prod.py SPARSE_CSR_PROD_SHAPES.
 sparse_csr_prod:
@@ -742,3 +838,23 @@ cosine_embedding_loss:
     - [4096, 4096]
     - [1024, 65536]
   shape_desc: "N, D"
+
+# norm_scalaropt_dim benchmark shapes: same set as GenericBenchmarkExcluse1D
+# (benchmark/test_norm.py uses GenericBenchmarkExcluse1D with p=2, dim=-1).
+norm_scalaropt_dim:
+  shapes:
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+    - [64, 512, 512]
+  shape_desc: "input shape"
+
+# nested_tensor_from_tensor_list benchmark shapes: each case is a list of
+# component shapes (all share the trailing dimension), matching
+# benchmark/test_nested_tensor_from_tensor_list.py set_shapes.
+nested_tensor_from_tensor_list:
+  shapes:
+    - [[2048, 4096], [2048, 4096], [2048, 4096]]
+    - [[64, 512, 512], [32, 512, 512], [96, 512, 512]]
+    - [[1024, 1024], [2048, 1024], [512, 1024], [1536, 1024]]
+  shape_desc: "list of component shapes"
