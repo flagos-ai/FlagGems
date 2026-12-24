@@ -850,12 +850,19 @@ def _has_inter_pair_alias(pairs):
     return False
 
 
+def _supports_grouped_copy(device):
+    # Ascend's current TTIR verifier rejects the captured scalar state in the
+    # generated grid-stride copy body. Reuse its established single-copy
+    # provider while leaving grouped launches on the other devices unchanged.
+    return device.type not in ("cpu", "meta", "npu")
+
+
 def _flat_eligible(dst, src):
     return (
         dst.layout == torch.strided
         and src.layout == torch.strided
         and dst.device == src.device
-        and dst.device.type not in ("cpu", "meta")
+        and _supports_grouped_copy(dst.device)
         and dst.dtype in _FLAT_DTYPES
         and src.dtype in _FLAT_DTYPES
         and dst.shape == src.shape
@@ -917,7 +924,7 @@ def _try_dense_copy(dsts, srcs, block_for_size=None):
     src_dtype = srcs[0].dtype
     dst_dtype = dsts[0].dtype
     if (
-        device.type in ("cpu", "meta")
+        not _supports_grouped_copy(device)
         or src_dtype not in _FLAT_DTYPES
         or dst_dtype not in _FLAT_DTYPES
     ):
@@ -987,11 +994,17 @@ def _copy_validated_pairs(pairs, non_blocking):
     from flag_gems.ops.copy import copy_
 
     def copy_one(dst, src):
+        provider = copy_
+        if dst.device.type == "npu":
+            # Use the selected Ascend copy implementation for its flat and
+            # strided paths; it already owns the device-specific ABI.
+            from flag_gems import copy_ as provider
+
         if dst.is_inference():
-            copy_(dst, src, non_blocking=non_blocking)
+            provider(dst, src, non_blocking=non_blocking)
         else:
             version = dst._version
-            copy_(dst, src, non_blocking=non_blocking)
+            provider(dst, src, non_blocking=non_blocking)
             if dst._version == version:
                 increment_version(dst)
 
