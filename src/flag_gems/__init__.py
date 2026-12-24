@@ -3290,6 +3290,7 @@ _FULL_CONFIG = (
             (f"Autograd{backend_info.dispatch_key}",),
         )
         if vendor_name == "nvidia"
+        and getattr(special_ndtri, "attaches_autograd", False)
         else ("special_ndtri", special_ndtri)
     ),
     ("special_psi", special_psi),

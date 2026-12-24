@@ -19,6 +19,10 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+_GENERIC = getattr(flag_gems.special_ndtri, "attaches_autograd", False)
+needs_generic = pytest.mark.skipif(
+    not _GENERIC, reason="The active backend provides its own forward implementation"
+)
 _DTYPES = [torch.float32] + ([torch.float64] if utils.fp64_is_supported else [])
 
 
@@ -43,6 +47,7 @@ def _check_backward(x, grad, *, dispatch=False):
 
 
 @pytest.mark.special_ndtri_backward
+@needs_generic
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("shape", [*utils.POINTWISE_SHAPES, (3, 0)])
 def test_special_ndtri_backward(shape, dtype):
@@ -51,6 +56,7 @@ def test_special_ndtri_backward(shape, dtype):
 
 
 @pytest.mark.special_ndtri_backward
+@needs_generic
 @pytest.mark.parametrize("dtype", _DTYPES)
 def test_special_ndtri_backward_strides(dtype):
     x = (
@@ -64,6 +70,7 @@ def test_special_ndtri_backward_strides(dtype):
 
 
 @pytest.mark.special_ndtri_backward
+@needs_generic
 @pytest.mark.parametrize("dtype", _DTYPES)
 def test_special_ndtri_backward_edges(dtype):
     x = torch.tensor(
@@ -88,6 +95,7 @@ def test_special_ndtri_backward_edges(dtype):
 
 
 @pytest.mark.special_ndtri_backward
+@needs_generic
 def test_special_ndtri_backward_tail():
     # A single ulp in the fp32 quantile at p=1e-38 is amplified by
     # exp(quantile**2 / 2). Compare against an upcast native gradient.
@@ -99,3 +107,67 @@ def test_special_ndtri_backward_tail():
     x.requires_grad_()
     actual = torch.autograd.grad(flag_gems.special_ndtri(x).sum(), x)[0]
     torch.testing.assert_close(actual.cpu(), expected.float().cpu(), rtol=2e-5, atol=0)
+
+
+@pytest.mark.special_ndtri_backward
+@needs_generic
+def test_special_ndtri_backward_negative_views():
+    # Both arguments have a negative bit but unchanged underlying storage.
+    x = torch.tensor([0.15, 0.25, 0.5, 0.8], device=flag_gems.device)
+    grad = torch.tensor([1.0, 2.0, -3.0, 0.5], device=x.device)
+    _check_backward(torch._neg_view(-x), torch._neg_view(grad))
+
+
+@pytest.mark.special_ndtri_backward
+@needs_generic
+@pytest.mark.parametrize("variable_grad", [False, True])
+def test_special_ndtri_double_backward(variable_grad):
+    x = torch.tensor([0.15, 0.25, 0.5, 0.8], device=flag_gems.device)
+    grad = torch.tensor([-0.5, 1.0, 0.25, 1.5], device=x.device)
+    gg = torch.tensor([2.0, -1.0, 0.5, 1.25], device=x.device)
+
+    def second(op, inp, g, v):
+        inp = inp.detach().requires_grad_()
+        g = g.detach().requires_grad_(variable_grad)
+        (dx,) = torch.autograd.grad(op(inp), inp, g, create_graph=True)
+        targets = (inp, g) if variable_grad else (inp,)
+        return torch.autograd.grad(dx, targets, v)
+
+    expected = second(
+        torch.special.ndtri,
+        utils.to_reference(x),
+        utils.to_reference(grad),
+        utils.to_reference(gg),
+    )
+    actual = second(flag_gems.special_ndtri, x, grad, gg)
+    for value, ref in zip(actual, expected):
+        utils.gems_assert_close(value, ref, x.dtype)
+
+
+@pytest.mark.special_ndtri_backward
+@needs_generic
+def test_special_ndtri_forward_only_override(monkeypatch):
+    # A vendor override may implement only forward and rely on ATen autograd.
+    original = flag_gems.special_ndtri
+
+    def special_ndtri(x):
+        with torch.no_grad():
+            return original(x)
+
+    x = torch.tensor([0.25, 0.75], device=flag_gems.device, requires_grad=True)
+    ref = utils.to_reference(x.detach()).requires_grad_()
+    native = torch.special.ndtri(ref)
+    expected = torch.autograd.grad(native.sum(), ref)[0]
+    monkeypatch.setattr(flag_gems, "special_ndtri", special_ndtri)
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["special_ndtri"])
+        assert "special_ndtri" in flag_gems.current_work_registrar.get_all_keys()
+        y = torch.special.ndtri(x)
+        assert type(y.grad_fn) is type(native.grad_fn)
+        actual = torch.autograd.grad(y.sum(), x)[0]
+        cpu = torch.tensor([0.5], requires_grad=True, device="cpu")
+        assert torch.special.ndtri(cpu).grad_fn is not None
+    finally:
+        lib._destroy()
+    utils.gems_assert_close(actual, expected, x.dtype)

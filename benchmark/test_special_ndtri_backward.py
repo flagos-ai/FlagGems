@@ -28,6 +28,10 @@ class SpecialNdtriBackwardBenchmark(base.Benchmark):
 
 
 @pytest.mark.special_ndtri_backward
+@pytest.mark.skipif(
+    not getattr(flag_gems.special_ndtri, "attaches_autograd", False),
+    reason="This benchmark measures the generic Triton backward",
+)
 def test_special_ndtri_backward():
     bench = SpecialNdtriBackwardBenchmark(
         op_name="special_ndtri_backward",

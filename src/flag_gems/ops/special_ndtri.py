@@ -21,7 +21,7 @@ import triton.language as tl
 
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import tl_extra_shim
+from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 from flag_gems.utils.kernel_utils import strided_offset
 
 logger = logging.getLogger(__name__)
@@ -201,6 +201,11 @@ _SUPPORTED_DTYPES = (torch.float32, torch.float64)
 
 
 def _special_ndtri_forward(x):
+    with torch_device_fn.device(x.device):
+        return _special_ndtri_forward_impl(x)
+
+
+def _special_ndtri_forward_impl(x):
     """Raw Triton forward. No autograd tracking, no recursion."""
     if x.dtype not in _SUPPORTED_DTYPES:
         raise NotImplementedError(
@@ -271,17 +276,19 @@ def _special_ndtri_backward_kernel(
     result_stride: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = idx < n
-    grad_offset = (
-        idx if grad_stride is None else strided_offset(idx, shape, grad_stride)
-    )
-    grad = tl.load(grad_ptr + grad_offset, mask, other=0.0)
-    result_offset = (
-        idx if result_stride is None else strided_offset(idx, shape, result_stride)
-    )
-    result = tl.load(result_ptr + result_offset, mask, other=0.0)
-    tl.store(out_ptr + idx, _special_ndtri_derivative(grad, result), mask)
+    start = tl.program_id(0).to(tl.int64) * BLOCK
+    for base in range(start, n, tl.num_programs(0) * BLOCK):
+        idx = base + tl.arange(0, BLOCK)
+        mask = idx < n
+        grad_offset = (
+            idx if grad_stride is None else strided_offset(idx, shape, grad_stride)
+        )
+        grad = tl.load(grad_ptr + grad_offset, mask, other=0.0)
+        result_offset = (
+            idx if result_stride is None else strided_offset(idx, shape, result_stride)
+        )
+        result = tl.load(result_ptr + result_offset, mask, other=0.0)
+        tl.store(out_ptr + idx, _special_ndtri_derivative(grad, result), mask)
 
 
 def _special_ndtri_backward(grad, result):
@@ -289,7 +296,7 @@ def _special_ndtri_backward(grad, result):
     n = grad.numel()
     if n:
         with torch_device_fn.device(grad.device):
-            _special_ndtri_backward_kernel[(triton.cdiv(n, 1024),)](
+            _special_ndtri_backward_kernel[(min(triton.cdiv(n, 1024), 65535),)](
                 grad,
                 result,
                 out,
@@ -302,6 +309,27 @@ def _special_ndtri_backward(grad, result):
     return out
 
 
+@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+@triton.jit
+def _special_ndtri_double_backward(gg, grad, result):
+    return gg * result * _special_ndtri_derivative(grad, result)
+
+
+class _SpecialNdtriBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, grad, result):
+        ctx.save_for_backward(grad, result)
+        return _special_ndtri_backward(grad, result)
+
+    @staticmethod
+    def backward(ctx, gg):
+        grad, result = ctx.saved_tensors
+        gg = gg.resolve_neg()
+        dg = _special_ndtri_backward(gg, result) if ctx.needs_input_grad[0] else None
+        dx = _special_ndtri_double_backward(gg, grad, result)
+        return dg, dx
+
+
 class _SpecialNdtriFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x):
@@ -310,14 +338,17 @@ class _SpecialNdtriFunction(torch.autograd.Function):
         return result
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
     def backward(ctx, grad):
         (result,) = ctx.saved_tensors
+        grad = grad.resolve_neg()
+        if torch.is_grad_enabled():
+            return _SpecialNdtriBackward.apply(grad, result)
         return _special_ndtri_backward(grad, result)
 
 
 def special_ndtri(self):
     logger.debug("GEMS SPECIAL_NDTRI")
+    self = self.resolve_neg()
     if not (self.requires_grad and torch.is_grad_enabled()):
         return _special_ndtri_forward(self)
     return _SpecialNdtriFunction.apply(self)

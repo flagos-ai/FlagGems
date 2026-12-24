@@ -23735,7 +23735,7 @@ ops:
   stages:
   - alpha: '5.4'
 - id: special_ndtri_backward
-  description: First-order gradient of torch.special.ndtri through autograd.
+  description: First and second derivatives of torch.special.ndtri through autograd.
   for:
   - special_ndtri
   labels:
