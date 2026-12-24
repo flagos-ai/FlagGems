@@ -243,10 +243,14 @@ def _scalar_mask_index_put(inp, indices, values, accumulate, *, inplace):
     if tuple(mask.shape) != tuple(inp.shape[: mask.ndim]):
         raise IndexError("boolean mask shape does not match indexed dimensions")
     if inp.numel() == 0:
+        # The empty destination has no data to copy. ATen preserves its exact
+        # strides, including noncanonical strides on zero-sized dimensions.
         return (
             inp
             if inplace
-            else torch.empty_like(inp, memory_format=torch.preserve_format)
+            else torch.empty_strided(
+                inp.shape, inp.stride(), dtype=inp.dtype, device=inp.device
+            )
         )
 
     from flag_gems import add, copy_, where_self

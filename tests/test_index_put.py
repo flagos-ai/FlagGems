@@ -993,9 +993,12 @@ def test_index_put_boolean_normalized_once_public(monkeypatch, expanded, prefix_
     monkeypatch.setattr(common, "normalize_indices", counted)
     blend_hits = []
     if flag_gems.vendor_name == "kunlunxin":
-        vendor = importlib.import_module(
-            "flag_gems.runtime.backend._kunlunxin.ops.index_put_impl"
-        )
+        # The runtime imports vendor ops through its selected module name
+        # (e.g. _kunlunxin.ops), not necessarily the package-qualified alias.
+        # Follow the public registered callable to the actual implementation.
+        dispatch = importlib.import_module(flag_gems.index_put.__module__)
+        vendor = importlib.import_module(dispatch._index_put_impl_.__module__)
+        assert vendor._index_put_impl_ is dispatch._index_put_impl_
         original_blend = vendor._bool_blend
 
         def counted_blend(*args, **kwargs):
