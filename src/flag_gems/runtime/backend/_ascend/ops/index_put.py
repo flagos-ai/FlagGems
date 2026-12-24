@@ -301,18 +301,29 @@ else:
     _index_put_vendor_inplace = _index_put__generic
 
 
-def _narrow_row_overwrite(inp, indices, accumulate):
+def _narrow_row_overwrite(inp, indices, values, accumulate):
     # For rows below the backend's write granule use the existing normalized
-    # row-copy path, which is also used for single-row autograd. Never send
-    # raw negative indices to a narrow scatter.
-    return (
-        not accumulate
-        and inp.ndim >= 1
-        and inp.is_contiguous()
-        and inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
-        and _integer_row_index(indices)
-        and indices[0].ndim == 1
-        and 0 < math.prod(inp.shape[1:]) * inp.element_size() < _SCATTER_GRANULE_BYTES
+    # row-copy path. A one-dimensional leading mask has the same row-copy
+    # contract after _prepare converts it to unique, ordered row indices.
+    # Scalar masks retain the existing dense select path.
+    if (
+        accumulate
+        or inp.ndim < 1
+        or not inp.is_contiguous()
+        or inp.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or len(indices) != 1
+        or not isinstance(indices[0], torch.Tensor)
+        or indices[0].ndim != 1
+        or not (
+            0 < math.prod(inp.shape[1:]) * inp.element_size() < _SCATTER_GRANULE_BYTES
+        )
+    ):
+        return False
+    return _integer_row_index(indices) or (
+        indices[0].dtype == torch.bool
+        and inp.numel() > 0
+        and isinstance(values, torch.Tensor)
+        and values.ndim > 0
     )
 
 
@@ -429,7 +440,9 @@ def _row_index_put_forward(inp, indices, values, accumulate, *, inplace=False):
 
 
 def _index_put_grad_forward(inp, indices, values, accumulate):
-    if _integer_row_index(indices):
+    if _integer_row_index(indices) or _narrow_row_overwrite(
+        inp, indices, values, accumulate
+    ):
         # The standalone row operations retain the established backend
         # precision and validation; do not force the generic index-put kernel.
         return _row_index_put_forward(inp, indices, values, accumulate)
@@ -443,7 +456,7 @@ def index_put(inp, indices, values, accumulate=False):
         return VendorIndexPutImplBackwardFunction.apply(
             inp, indices, values, accumulate, _index_put_grad_forward
         )
-    if _narrow_row_overwrite(inp, indices, accumulate):
+    if _narrow_row_overwrite(inp, indices, values, accumulate):
         return _row_index_put_forward(inp, indices, values, accumulate)
     axis = _single_nonleading_axis(inp, indices, values, accumulate)
     if axis is None:
@@ -456,7 +469,7 @@ def index_put(inp, indices, values, accumulate=False):
 def index_put_(inp, indices, values, accumulate=False):
     logger.debug("GEMS_ASCEND INDEX_PUT_")
     indices = list(indices)
-    if _narrow_row_overwrite(inp, indices, accumulate):
+    if _narrow_row_overwrite(inp, indices, values, accumulate):
         return _row_index_put_forward(inp, indices, values, accumulate, inplace=True)
     axis = _single_nonleading_axis(inp, indices, values, accumulate)
     if axis is None:
