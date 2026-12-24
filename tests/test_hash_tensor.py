@@ -29,7 +29,7 @@ def _reference_hash(inp, dims, *, keepdim):
 
     # Iluvatar's CPU and device builds return uint32. For ATen mode 0,
     # XOR-reduce the 64-bit element representations on CPU without that truncation.
-    inp = inp.cpu()
+    inp = inp.detach().cpu()
     bits = (
         inp.double().numpy().view(np.int64)
         if inp.is_floating_point()
@@ -72,50 +72,49 @@ def test_hash_tensor(shape, dtype, dim, keepdim):
 
 
 @pytest.mark.hash_tensor
+@pytest.mark.hash_tensor_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("dim", [[0], [-1], [0, 2]])
 @pytest.mark.parametrize("keepdim", [False, True])
-def test_hash_tensor_native_nondifferentiability(dtype, dim, keepdim):
-    inp = torch.randn((3, 4, 5), dtype=dtype, device=flag_gems.device).requires_grad_()
-    ref_inp = utils.to_reference(inp)
-    # Only the native comparison is conditional. Always exercise FlagGems so a
-    # missing local ATen schema cannot hide a kernel or autograd regression.
-    res_out = flag_gems.hash_tensor(inp, dim, keepdim=keepdim, mode=0)
-    assert res_out.dtype == torch.uint64
-    assert not res_out.requires_grad
-    assert res_out.grad_fn is None
-    weights = torch.randn(res_out.shape, device=flag_gems.device, requires_grad=True)
+@pytest.mark.parametrize("strided", [False, True])
+def test_hash_tensor_native_nondifferentiability(dtype, dim, keepdim, strided):
+    inp = torch.randn((3, 4, 5), dtype=dtype, device=flag_gems.device)
+    if strided:
+        inp = inp.transpose(0, 2)
+    inp.requires_grad_()
+    out = flag_gems.hash_tensor(inp, dim, keepdim=keepdim, mode=0)
+    assert out.dtype == torch.uint64
+    assert not out.requires_grad and out.grad_fn is None
+
+    # A floating consumer of the hash must not reconnect it to the input.
+    weights = torch.randn(out.shape, device=out.device, requires_grad=True)
+    value = out.to(torch.float32)
     inp_grad, weight_grad = torch.autograd.grad(
-        (res_out.to(torch.float32) * weights).sum(), (inp, weights), allow_unused=True
+        (value * weights).sum(), (inp, weights), allow_unused=True
     )
     assert inp_grad is None
-    torch.testing.assert_close(weight_grad.cpu(), res_out.to(torch.float32).cpu())
-    if not hasattr(torch.ops.aten, "hash_tensor"):
-        pytest.skip(
-            "Native aten::hash_tensor schema unavailable; FlagGems checks passed"
-        )
-    ref_out = torch.ops.aten.hash_tensor(ref_inp, dim, keepdim=keepdim, mode=0)
-    utils.gems_assert_equal(res_out, ref_out)
-    assert ref_out.dtype == torch.uint64
-    assert not ref_out.requires_grad
-    assert ref_out.grad_fn is None
-    native_out = torch.ops.aten.hash_tensor(inp, dim, keepdim=keepdim, mode=0)
-    native_weights = torch.randn(
-        native_out.shape, device=flag_gems.device, requires_grad=True
-    )
-    native_grad, _ = torch.autograd.grad(
-        (native_out.to(torch.float32) * native_weights).sum(),
-        (inp, native_weights),
-        allow_unused=True,
-    )
-    assert native_grad is None
+    torch.testing.assert_close(weight_grad.cpu(), value.cpu(), rtol=0, atol=0)
+
+    if flag_gems.vendor_name != "iluvatar" and not hasattr(
+        torch.ops.aten, "hash_tensor"
+    ):
+        pytest.skip("Native aten::hash_tensor schema unavailable after FlagGems checks")
+    ref = _reference_hash(inp, dim, keepdim=keepdim)
+    assert ref.dtype == torch.uint64
+    assert not ref.requires_grad and ref.grad_fn is None
+    _assert_equal(out, ref, inp.device)
 
 
 @pytest.mark.hash_tensor
+@pytest.mark.hash_tensor_backward
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
-def test_hash_tensor_requires_grad_rejects_integer(dtype):
-    with pytest.raises(RuntimeError, match="only Tensors of floating point"):
-        torch.ones((4, 8), dtype=dtype, device=flag_gems.device).requires_grad_()
+def test_hash_tensor_integer_output_has_no_grad(dtype):
+    inp = torch.arange(32, device=flag_gems.device, dtype=dtype).reshape(4, 8)
+    out = flag_gems.hash_tensor(inp, [-1], mode=0)
+    assert out.dtype == torch.uint64
+    assert not out.requires_grad and out.grad_fn is None
+    with pytest.raises(RuntimeError):
+        out.requires_grad_()
 
 
 @pytest.mark.hash_tensor

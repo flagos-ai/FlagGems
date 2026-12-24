@@ -23,6 +23,21 @@ ceil_backward:
     - [4096, 4096]
   shape_desc: backward input shape
 
+# The generic benchmark/core_shapes.yaml has dedicated atan_backward cases.
+# This platform file replaces that file wholesale, so without an explicit
+# entry the benchmark falls back to the generic ``Benchmark`` class shapes and
+# silently drops [257] and [1024, 1024].  Keep the master shapes here.
+atan_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
+
 fractional_max_pool2d_backward:
   shapes:
     - [4, 3, 224, 224]
@@ -66,6 +81,15 @@ smooth_l1_loss:
     - [4096, 4096]
     - [64, 512, 512]
   shape_desc: "(B), M, N"
+
+addcmul_backward:
+  # Mirrors benchmark/core_shapes.yaml: launch-bound, mid-sized and
+  # bandwidth-bound backward points.
+  shapes:
+    - [4096]
+    - [1048576]
+    - [16777216]
+  shape_desc: "N"
 
 outer:
   shapes:
@@ -436,6 +460,14 @@ index:
     - [[512, 512, 512], [[2, 128]]]
     - [[64, 64, 64], [[2, 8], [2, 8]]]
 
+unsafe_index:
+  shapes:
+    - [[268435456], [[65536]]]
+    - [[32, 32], [[8], [8]]]
+    - [[32, 32], [[8], [2, 8]]]
+    - [[32, 32], [[2, 8]]]
+    - [[512, 512, 512], [[2, 128], [2, 128], [2, 128]]]
+
 concat_and_cache_mla:
   shapes:
     - [512, 64, 42, 16, 8]
@@ -474,6 +506,20 @@ nanmedian_dim_values:
     - [256, 4096]
     - [16, 131072]
   shape_desc: "M, N"
+
+# Copied verbatim from benchmark/core_shapes.yaml: the KLX platform file
+# replaces the whole configuration, so a missing op entry would fall back to
+# the generic Benchmark class shapes instead of the master backward shapes.
+nansum_backward:
+  shapes:
+  - - 257
+  - - 32
+    - 128
+  - - 256
+    - 1024
+  - - 1024
+    - 4096
+  shape_desc: Frozen backward30 reduction input shape
 
 per_token_group_quant_fp8:
   shapes:
@@ -590,3 +636,109 @@ moe_load_balance_loss_mask:
     - [16384, 64, 4]
     - [32768, 128, 8]
   shape_desc: "T, N_e, K"
+
+# int_mm consumes 3-element shapes (M, N, K) and neither the generic
+# benchmark/core_shapes.yaml nor this file had an entry, so IntMMBenchmark fell
+# back to consts.DEFAULT_SHAPES and benchmark/test_int_mm.py:33 died with
+# "not enough values to unpack (expected 3, got 2)" before any kernel ran.
+# The set spans int8 GEMM use: decode (M=1), small-batch decode (M=16/64) and
+# the prefill/GEMM shape from IntMMBenchmark.set_more_shapes (512, 4096, 4096,
+# merged automatically).  Per-shape Gems Speedup is reported for all of them in
+# harness/solution/int_mm/flow.md - large-M shapes are compute bound and stay
+# below 1x because XPU3 has no usable int8 tl.dot (see ops/int_mm.py).
+int_mm:
+  shapes:
+    - [1, 4096, 4096]
+    - [16, 4096, 4096]
+    - [64, 4096, 4096]
+    - [192, 1024, 1024]
+  shape_desc: "M, N, K"
+# sparse_csr_prod only accepts 2-D CSR inputs; shapes match
+# benchmark/test_sparse_csr_prod.py SPARSE_CSR_PROD_SHAPES.
+sparse_csr_prod:
+  shapes:
+    - [1024, 1024]
+    - [4096, 512]
+    - [512, 4096]
+  shape_desc: "M, N (CSR)"
+
+# sparse_softmax is a sparse COO operator: descriptors are (sparse shape, nnz,
+# softmax dim), matching benchmark/test__sparse_softmax.py _SPARSE_SOFTMAX_SHAPES.
+sparse_softmax:
+  shapes:
+    - [[1024, 1024], 0, 1]
+    - [[1024, 1024], 262144, 1]
+    - [[1024, 1024], 1048576, 1]
+    - [[4096, 4096], 1048576, 1]
+    - [[2048, 2048, 64], 1048576, 2]
+    - [[256, 256, 256], 1048576, 2]
+  shape_desc: "sparse_shape, nnz, dim"
+
+# embedding_spmdm / embedding_spmdm_grad benchmark shapes (V, D, B, S); order
+# matches benchmark/test_embedding_spmdm*.py ``_input_fn`` unpack.
+embedding_spmdm:
+  shapes:
+    - [1024, 32, 64, 8]
+    - [1024, 64, 64, 16]
+    - [4096, 64, 128, 32]
+    - [4096, 128, 128, 32]
+    - [8192, 128, 256, 16]
+    - [8192, 256, 256, 32]
+    - [16384, 128, 512, 64]
+    - [32768, 256, 256, 64]
+    - [65536, 128, 1024, 32]
+    - [131072, 64, 2048, 16]
+  shape_desc: "V, D, B, S"
+
+embedding_spmdm_weighted:
+  shapes:
+    - [1024, 32, 64, 8]
+    - [1024, 64, 64, 16]
+    - [4096, 64, 128, 32]
+    - [4096, 128, 128, 32]
+    - [8192, 128, 256, 16]
+    - [8192, 256, 256, 32]
+    - [16384, 128, 512, 64]
+    - [32768, 256, 256, 64]
+    - [65536, 128, 1024, 32]
+    - [131072, 64, 2048, 16]
+  shape_desc: "V, D, B, S"
+
+embedding_spmdm_grad:
+  shapes:
+    - [1024, 32, 64, 8]
+    - [1024, 64, 64, 16]
+    - [4096, 64, 128, 32]
+    - [4096, 128, 128, 32]
+    - [8192, 128, 256, 16]
+    - [8192, 256, 256, 32]
+    - [16384, 128, 512, 64]
+    - [32768, 256, 256, 64]
+    - [65536, 128, 1024, 32]
+    - [131072, 64, 2048, 16]
+  shape_desc: "V, D, B, S"
+
+embedding_spmdm_grad_weighted:
+  shapes:
+    - [1024, 32, 64, 8]
+    - [1024, 64, 64, 16]
+    - [4096, 64, 128, 32]
+    - [4096, 128, 128, 32]
+    - [8192, 128, 256, 16]
+    - [8192, 256, 256, 32]
+    - [16384, 128, 512, 64]
+    - [32768, 256, 256, 64]
+    - [65536, 128, 1024, 32]
+    - [131072, 64, 2048, 16]
+  shape_desc: "V, D, B, S"
+
+# cosine_embedding_loss benchmark shapes: (N, D) inputs with 1-D (N,) target.
+# Mirrors the generic GenericBenchmark2DOnly shape set (same 5 shapes/order).
+cosine_embedding_loss:
+  shapes:
+    - [64, 64]
+    - [256, 256]
+    - [1024, 1024]
+    - [4096, 4096]
+    - [1024, 65536]
+  shape_desc: "N, D"

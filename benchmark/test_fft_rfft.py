@@ -66,3 +66,22 @@ def test_fft_rfft():
     )
     bench.set_gems(flag_gems.fft_rfft)
     bench.run()
+
+
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason="aten and cpu dosenot support",
+)
+@pytest.mark.fft_r2c
+def test__fft_r2c():
+    bench = FftRfftBenchmark(
+        op_name="_fft_r2c",
+        torch_op=torch.ops.aten.fft_rfft.default,
+        dtypes=(
+            [torch.float16, torch.float32, torch.float64]
+            if flag_gems.runtime.device.support_fp64
+            else [torch.float16, torch.float32]
+        ),
+    )
+    bench.set_gems(flag_gems.fft_rfft)
+    bench.run()
