@@ -113,6 +113,27 @@ def _select(
 
 
 @triton.jit
+def merge_sorted_parts(
+    C, Y, Indices, PARTS: tl.constexpr, K: tl.constexpr, DESC: tl.constexpr
+):
+    row = tl.program_id(0).to(tl.int64)
+    rank = tl.arange(0, K)
+    base = C + row * PARTS * K
+    reverse = K - 1 - rank
+    # Opposite orders make the pairwise maxima a bitonic sequence of the best K.
+    # Keep two independent chains to overlap the shuffle steps within a wave.
+    left = tl.load(base + rank)
+    right = tl.load(base + K + reverse)
+    for part in range(2, PARTS, 2):
+        first = tl.load(base + part * K + reverse)
+        second = tl.load(base + (part + 1) * K + rank, part + 1 < PARTS, other=0)
+        left = tl.bitonic_merge(tl.maximum(left, first), descending=True)
+        right = tl.bitonic_merge(tl.maximum(right, second), descending=False)
+    winners = tl.bitonic_merge(tl.maximum(left, right), descending=True)
+    _store(winners, Y, Indices, row * K + rank, rank < K, DESC, False)
+
+
+@triton.jit
 def _merge(
     C,
     D,
@@ -228,7 +249,7 @@ def topk_w8a16_fp8(
         raise ValueError("k must satisfy 0 <= k <= N")
     if n >= 2147483647:
         raise ValueError("N must be smaller than 2**31-1")
-    if x_scale.shape != x_fp8.shape[:-1] + (triton.cdiv(n, group_size),):
+    if x_scale.shape != x_fp8.shape[:-1] + ((n + group_size - 1) // group_size,):
         raise ValueError(
             "x_scale shape must match the leading dimensions and ceil(N/group_size)"
         )
@@ -257,14 +278,19 @@ def topk_w8a16_fp8(
             )
         return values, indices
     wide = n > 65535
-    block = min(triton.next_power_of_2(n), max(1024, 2 * triton.next_power_of_2(k)))
-    # Avoid sorting a full 1024-element tile for small K on long rows.
-    if n >= 4096 and k <= 64:
+    # A single wave can merge a bounded number of sorted, power-of-two runs.
+    block = 512 if k <= 64 else 1024
+    merge_sorted = 4096 <= n <= 32 * block and 32 <= k <= 256 and k & (k - 1) == 0
+    if merge_sorted:
+        warps = 2 if k <= 64 else 4
+    elif n >= 4096 and k <= 64:
         block = 256 if k <= 32 else 512
-    parts = triton.cdiv(n, block)
-    # One row per program keeps short-row workloads spread across the CUs.
-    rows = 1 if n <= 128 else (4 if n <= 256 else 1)
-    warps = 2 if n <= 128 or (n >= 4096 and k <= 64) else 4
+        warps = 2
+    else:
+        block = min(triton.next_power_of_2(n), max(1024, 2 * triton.next_power_of_2(k)))
+        warps = 2 if n <= 128 else 4
+    parts = (n + block - 1) // block
+    rows = 4 if 128 < n <= 256 else 1
     candidate_dtype = torch.uint64 if wide else torch.uint32
     candidates = (
         torch.empty((m, parts * k), device=x.device, dtype=candidate_dtype)
@@ -272,7 +298,7 @@ def topk_w8a16_fp8(
         else values
     )
     with torch_device_fn.device(x.device):
-        _select[(triton.cdiv(m, rows), parts)](
+        _select[((m + rows - 1) // rows, parts)](
             x,
             scales,
             candidates,
@@ -291,6 +317,11 @@ def topk_w8a16_fp8(
             num_warps=warps,
             enable_fp_fusion=False,
         )
+        if merge_sorted:
+            merge_sorted_parts[(m,)](
+                candidates, values, indices, parts, k, largest, num_warps=1
+            )
+            return values, indices
         count = parts * k
         while parts > 1:
             merge_block = min(

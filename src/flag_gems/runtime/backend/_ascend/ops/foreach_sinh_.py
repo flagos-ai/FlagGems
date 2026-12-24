@@ -39,9 +39,13 @@ Design notes
   (both branches are materialized) and dominated a compute-bound core.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _TL_DTYPE = {
     torch.float16: tl.float16,
@@ -372,6 +376,7 @@ def _check_view(t):
 
 
 def foreach_sinh_(self, *args, **kwargs):
+    logger.debug("GEMS_ASCEND FOREACH_SINH_")
     if isinstance(self, torch.Tensor):
         seq = (self,)
     elif isinstance(self, (list, tuple)):

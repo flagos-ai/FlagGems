@@ -31,9 +31,13 @@ roundoff on general matrices. Outputs retain the input dtype; this path does
 not require FP64 support from the device.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _TILE_MAX = 128
 
@@ -320,6 +324,7 @@ def _launch(a2d, dst, n):
 
 
 def linalg_tensorinv(A, ind=2, *, out=None):
+    logger.debug("GEMS_ILUVATAR LINALG_TENSORINV")
     if not isinstance(A, torch.Tensor):
         A = torch.as_tensor(A)
     ind = int(ind)

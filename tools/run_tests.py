@@ -128,10 +128,12 @@ import yaml
 
 import flag_gems
 
-if __package__:
-    from .performance_report import parse_perf_data
-else:
-    from performance_report import parse_perf_data
+try:
+    # Imported as a module (e.g. `from tools import run_tests`).
+    from . import consts
+except ImportError:
+    # Run as a script (`python tools/run_tests.py`): tools/ is on sys.path.
+    import consts
 
 getcontext().prec = 18
 RED = "\033[31m"
@@ -170,6 +172,23 @@ def perror(msg, **kwargs):
 
 def pwarn(msg, **kwargs):
     print(f"{YELLOW}[WARN]{NC} {msg}", flush=True, **kwargs)
+
+
+def resolve_base_data_path(path):
+    """Resolve a baseline path passed by CI to a file pytest can open later."""
+    if not path:
+        return None
+
+    candidate = Path(path).expanduser()
+    if candidate.is_absolute():
+        return str(candidate)
+
+    for root in (ROOT, ROOT / "tools"):
+        resolved = root / candidate
+        if resolved.is_file():
+            return str(resolved)
+
+    return path
 
 
 def ensure_dir(p):
@@ -362,6 +381,24 @@ def _probe_torch():
     except Exception:
         pass
 
+    if dev_count > 0:
+        return
+
+    try:
+        # Is this an EVAS LPU?
+        import torch_lpu  # noqa: F401
+
+        if hasattr(torch, "lpu"):
+            dev_count = torch.lpu.device_count()
+            ENV_INFO["torch"]["device_count"] = dev_count
+            pinfo(f"Torch LPU device count ... {dev_count}")
+            if dev_count > 0:
+                dev_name = torch.lpu.get_device_name()
+                ENV_INFO["torch"]["device_name"] = dev_name
+                pinfo(f"Torch LPU device name ... {dev_name}")
+    except Exception:
+        pass
+
 
 def _probe_triton():
     try:
@@ -526,6 +563,29 @@ def _read_ppu_version():
     return None
 
 
+def _read_evas_version():
+    """Read EVAS runtime version from the ``Runtime_Version:`` field of ``ev-smi``."""
+    ev_smi = shutil.which("ev-smi")
+    if not ev_smi:
+        sdk_root = os.environ.get("EVAS_SDK_ROOT")
+        if sdk_root:
+            candidate = Path(sdk_root) / "tools" / "ev-smi" / "bin" / "ev-smi"
+            if candidate.is_file():
+                ev_smi = str(candidate)
+    if not ev_smi:
+        return None
+    try:
+        out = subprocess.run(
+            [ev_smi], capture_output=True, text=True, timeout=30
+        ).stdout
+        m = re.search(r"Runtime_Version:\s*([\d.]+)", out)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return None
+
+
 def _probe_sdk():
     """Probe the accelerator SDK version.
 
@@ -567,6 +627,9 @@ def _probe_sdk():
         elif vendor == "enflame":
             name = "TOPS"
             version = _read_tops_version()
+        elif vendor == "evas":
+            name = "EVAS"
+            version = _read_evas_version()
         elif vendor == "thead":
             name = "PPU"
             version = _read_ppu_version()
@@ -610,6 +673,7 @@ def get_env(gpu_ids):
         "kunlunxin": ["CUDA_VISIBLE_DEVICES"],
         "sunrise": ["TANG_VISIBLE_DEVICES"],
         "enflame": ["TOPS_VISIBLE_DEVICES"],
+        "evas": ["EV_SET_DEVICES"],
     }
 
     env_vars = vendor_env_map.get(vendor, None)
@@ -761,6 +825,182 @@ def parse_accuracy_data(result_file):
     return result
 
 
+_PERF_OUTCOME_PRIORITY = {"skipped": 0, "passed": 1, "failed": 2}
+
+
+def _normalize_perf_key(key):
+    """Normalize a benchmark result key for operator matching.
+
+    ``benchmark/conftest.py`` records timing details under the benchmark's
+    ``op_name`` but records the pass/fail outcome under the first pytest marker
+    mapped back to an operator id. The two spellings can differ from the
+    operator id being parsed (``copy_from_and_resize`` vs
+    ``underscore_copy_from_and_resize``, ``_linalg_eigvals`` vs
+    ``linalg_eigvals``), so strip the ``underscore_`` marker prefix, leading
+    underscores and the dot separator before comparing.
+    """
+    key = key.replace(".", "_")
+    while key.startswith("underscore_"):
+        key = key[len("underscore_") :]
+    return key.lstrip("_")
+
+
+def _perf_entries_for_op(raw_data, op):
+    """Select the benchmark result entries grouped under the requested marker.
+
+    The result file is produced by a single ``-m <marker>`` run, so every entry
+    belongs to the requested marker group. Tests selected by that marker can be
+    filed under sibling keys (e.g. ``<op>`` plus ``<op>_grad_input``, or
+    ``histogram.bin_ct`` / ``histogram.bins_tensor``), so collect every entry
+    whose normalized key is ``op`` or starts with ``<op>_``: a failing sibling
+    case has to count even when the default case passes.
+    """
+    normalized_op = _normalize_perf_key(op)
+    entries = []
+    for key, entry in raw_data.items():
+        if not isinstance(entry, dict):
+            continue
+        normalized_key = _normalize_perf_key(key)
+        if normalized_key == normalized_op or normalized_key.startswith(
+            normalized_op + "_"
+        ):
+            entries.append(entry)
+    return entries
+
+
+def parse_perf_data(op, result_file):
+    raw_data = {}
+    try:
+        with result_file.open("r") as f:
+            raw_data = json.load(f)
+    except (json.JSONDecodeError, ValueError):
+        return {
+            "status": "Error",
+            "reason": f"Invalid JSON in {result_file}",
+        }
+
+    entries = _perf_entries_for_op(raw_data, op)
+    if not entries:
+        return {"status": "NotFound"}
+
+    # Details and outcome may be filed under different key spellings; pick the
+    # strongest outcome recorded for this operator.
+    outcome = None
+    for entry in entries:
+        if "result" not in entry:
+            continue
+        if outcome is None or _PERF_OUTCOME_PRIORITY.get(
+            entry.get("result"), -1
+        ) > _PERF_OUTCOME_PRIORITY.get(outcome.get("result"), -1):
+            outcome = entry
+
+    result = outcome.get("result", "NotFound") if outcome else "NotFound"
+    if result in ["failed", "skipped"]:
+        return {
+            "status": result.title(),
+            "reason": outcome.get("reason", "Unknown"),
+            "test_case": outcome.get("test_case", "Unknown"),
+        }
+
+    bench_res = {}
+    records = []
+    for entry in entries:
+        records.extend(entry.get("details") or [])
+
+    # Collect, deduplicated, every "no baseline match" reason reported by the
+    # benchmark layer (op / shape / dtype missing). Only populated when
+    # --base-data was passed and some shape failed to match.
+    base_miss_reasons = []
+    seen_reasons = set()
+
+    for item in records:
+        dtype = consts.DTYPE_MAP.get(item["dtype"], item["dtype"])
+        # An operator may have several sub-tests emitting entries for the same
+        # dtype (e.g. histogram.bin_ct and histogram.bins_tensor), so merge
+        # per-dtype details instead of letting the last group overwrite.
+        bench_entry = bench_res.setdefault(
+            dtype, {"result": "Unknown", "details": {}, "speedup": None}
+        )
+        details = bench_entry["details"]
+        for res in item.get("result", []):
+            shape = str(res.get("shape_detail", "Unknown")).replace(" ", "")
+            details.setdefault(shape, {})
+            details[shape]["base"] = res.get("latency_base", 0.0)
+            details[shape]["gems"] = res.get("latency", 0.0)
+            # Two ratios may be present: "speedup" is the on-machine
+            # gems-vs-torch ratio (always computed), "compared_speedup" is the
+            # vs-baseline ratio (only when --base-data matched this
+            # op/shape/dtype). summary.json reports a single value per shape; how
+            # we pick between the two is controlled by CFG.speedup_source:
+            #   - "speedup" (default): prefer the on-machine ratio, fall back to
+            #     compared_speedup only when speedup is missing.
+            #   - "compared_speedup": prefer the vs-baseline ratio, fall back to
+            #     the on-machine ratio when compared_speedup is missing.
+            # Without --base-data, compared_speedup is always None, so only the
+            # on-machine speedup is available regardless of the option.
+            # "origin" names the on-machine gems-vs-torch ratio (res["speedup"]);
+            # "nv_baseline" names the vs-baseline ratio (res["compared_speedup"],
+            # only present when --base-data matched). CFG.speedup_source picks
+            # which one to prefer; the other is a fallback. speedup_source below
+            # records the source actually used after fallback, so each shape says
+            # where its number came from.
+            measured = res.get("speedup", 0.0)
+            compared = res.get("compared_speedup", None)
+            if getattr(CFG, "speedup_source", "origin") == "nv_baseline":
+                if compared is not None:
+                    speedup, used = compared, "nv_baseline"
+                else:
+                    speedup, used = measured, "origin"
+            else:
+                if measured is not None:
+                    speedup, used = measured, "origin"
+                else:
+                    speedup, used = compared, "nv_baseline"
+            # Latency-only records (no reference implementation on this
+            # machine) carry speedup=None. Keep the None per shape and leave it
+            # out of the mean instead of counting it as 0; its source is unknown.
+            if speedup is None:
+                used = None
+            details[shape]["speedup"] = speedup
+            details[shape]["speedup_source"] = used
+            miss = res.get("base_miss_reason", None)
+            if miss:
+                details[shape]["base_miss_reason"] = miss
+                if miss not in seen_reasons:
+                    seen_reasons.add(miss)
+                    base_miss_reasons.append(miss)
+
+    for bench_entry in bench_res.values():
+        # Average the final merged shape rows so a row overwritten by a later
+        # measurement of the same shape is not counted twice.
+        speedups = [
+            row["speedup"]
+            for row in bench_entry["details"].values()
+            if isinstance(row.get("speedup"), (int, float))
+        ]
+        if speedups:
+            bench_entry["result"] = "OK"
+            bench_entry["speedup"] = sum(speedups) / len(speedups)
+        elif bench_entry["details"]:
+            # Only latency was measured (no valid speedup for any shape):
+            # report Unknown with the latency details and no speedup.
+            bench_entry["result"] = "Unknown"
+            bench_entry["speedup"] = None
+        else:
+            bench_entry["result"] = "Unknown"
+            bench_entry["details"] = {}
+            bench_entry["speedup"] = 0
+
+    record = {
+        "status": result.title(),
+        "data": bench_res,
+        "test_case": outcome.get("test_case", "Unknown") if outcome else "Unknown",
+    }
+    if base_miss_reasons:
+        record["base_miss_reasons"] = base_miss_reasons
+    return record
+
+
 def op_marker(op):
     """Return the pytest marker name for an operator id.
 
@@ -864,6 +1104,14 @@ def run_benchmark_q(gpu_id, op):
         f"--output benchmark_{op}.json --continue-on-collection-errors"
     )
     if getattr(CFG, "base_data", None):
+        # Use "--base-data=<path>" (with '=') rather than a space-separated
+        # value. pytest resolves rootdir BEFORE conftest registers this option,
+        # so a space-separated absolute path (e.g. one living outside the repo)
+        # is mistaken for a positional test path, dragging rootdir to that
+        # path's directory. Then pytest.ini is not found and every custom option
+        # (--level/--record/--base-data) becomes "unrecognized". Gluing the
+        # value with '=' keeps it a single '--'-prefixed token that early
+        # parsing ignores, so rootdir stays inside the repo.
         cmd += f" --base-data={shlex.quote(CFG.base_data)}"
     code = run_cmd(op, cmd, cwd=benchmark_dir, env=env, flavor="performance")
     dur = time.time() - dur
@@ -1386,6 +1634,31 @@ def main():
         help="Save each test's stdout/stderr to log files (default: discard)",
     )
     parser.add_argument(
+        "--base-data",
+        required=False,
+        default=None,
+        metavar="FILE",
+        help=(
+            "Path to an NVIDIA baseline JSON (e.g. op_perf_baseline.json). "
+            "When provided, benchmarks show an extra 'vs Base' column. "
+            "If omitted, behavior is unchanged."
+        ),
+    )
+    parser.add_argument(
+        "--speedup-source",
+        choices=["origin", "nv_baseline"],
+        default="origin",
+        help=(
+            "Which ratio summary.json reports per shape when --base-data is set. "
+            "'origin' (default): prefer the on-machine gems-vs-torch speedup and "
+            "fall back to the vs-baseline ratio only when the on-machine one is "
+            "absent. 'nv_baseline': prefer the vs-baseline ratio and fall back to "
+            "the on-machine speedup. Without --base-data only the on-machine ratio "
+            "exists, so this option has no effect. Each shape's "
+            "'speedup_source' field records the source actually used."
+        ),
+    )
+    parser.add_argument(
         "--quick",
         action="store_true",
         default=False,
@@ -1397,17 +1670,12 @@ def main():
         default="auto",
         help="ANSI color output mode: auto (TTY only), always, never. Default: auto",
     )
-    parser.add_argument(
-        "--base-data",
-        metavar="FILE",
-        default=None,
-        help="Optional ops-baseline JSON; matched external speedup wins in summaries.",
-    )
     OPTS = parser.parse_args()
-    CFG.base_data = str(Path(OPTS.base_data).resolve()) if OPTS.base_data else None
     CFG.dump_output = OPTS.dump_output
     CFG.quick = OPTS.quick
     CFG.start = OPTS.start
+    CFG.base_data = resolve_base_data_path(OPTS.base_data)
+    CFG.speedup_source = OPTS.speedup_source
 
     # Apply color mode (IS_TTY controls cursor-based footer, USE_COLORS controls ANSI colors)
     global USE_COLORS, RED, GREEN, YELLOW, CYAN, DIM, NC

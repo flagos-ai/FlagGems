@@ -33,10 +33,14 @@ Scheduling:
   * non-contiguous and complex tensors fall back to per-tensor launches.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _NUM_WARPS = 4
@@ -537,6 +541,7 @@ def _flat_ok(t):
 
 
 def foreach_log10(self):
+    logger.debug("GEMS_METAX FOREACH_LOG10")
     tensors = self if isinstance(self, (list, tuple)) else list(self)
     nt = len(tensors)
     if nt == 0:

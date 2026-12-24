@@ -206,8 +206,10 @@ def _fill_any(t):
         _fill_device(t)
         torch_device_fn.synchronize()
     else:
-        # Transport initialized data to pageable host storage.
-        scratch = torch.empty(t.shape, dtype=t.dtype, device=runtime_device.name)
+        # Pageable host storage cannot be addressed by an accelerator kernel. The
+        # zeros are still produced by the device kernel; this is only the
+        # transport of an already-computed zero buffer into the host result.
+        scratch = torch.empty(tuple(t.shape), dtype=t.dtype, device=runtime_device.name)
         _fill_device(scratch)
         t.copy_(scratch)
 

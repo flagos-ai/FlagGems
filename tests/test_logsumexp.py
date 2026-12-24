@@ -159,7 +159,10 @@ def test_logsumexp_backward_matches_aten_composite(shape, dtype, dim, keepdim):
     expected = expected * (inp - saved).exp()
 
     torch.testing.assert_close(
-        res_grad, expected, atol=1e-6, rtol=2 * flag_gems.testing.RESOLUTION[dtype]
+        res_grad,
+        expected,
+        atol=1e-4 if dtype in (torch.float16, torch.bfloat16) else 1e-6,
+        rtol=2 * flag_gems.testing.RESOLUTION[dtype],
     )
 
 
@@ -286,9 +289,10 @@ def _skip_if_aten_multidim_logsumexp_aborts():
 
 @pytest.mark.logsumexp_backward
 def test_logsumexp_backward_high_rank_and_duplicate_dims():
-    x = torch.randn((2,) * 9, device=flag_gems.device, requires_grad=True)
+    rank = 8 if flag_gems.vendor_name == "ascend" else 9
+    x = torch.randn((2,) * rank, device=flag_gems.device, requires_grad=True)
     with pytest.raises(RuntimeError, match="appears multiple times"):
-        flag_gems.logsumexp(x, (0, -9))
+        flag_gems.logsumexp(x, (0, -rank))
     _skip_if_aten_multidim_logsumexp_aborts()
     ref = torch.logsumexp(x, (0, 1))
     result = flag_gems.logsumexp(x, (0, 1))

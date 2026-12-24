@@ -35,6 +35,38 @@ def test_true_divide(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
+@pytest.mark.div_tensor
+@pytest.mark.parametrize("reverse", [False, True])
+def test_true_divide_broadcast_singleton_axis(reverse):
+    # Keep distinct values behind the view so a nonzero broadcast stride
+    # gives a deterministic mismatch without reading past the allocation.
+    values = torch.arange(1, 17, dtype=torch.float32, device=flag_gems.device).view(
+        2, 8
+    )
+    column = values[:, :1]
+    lhs, rhs = (column, values) if reverse else (values, column)
+    ref = torch.true_divide(
+        utils.to_reference(lhs, False), utils.to_reference(rhs, False)
+    )
+    result = flag_gems.true_divide(lhs, rhs)
+    utils.gems_assert_close(result, ref, values.dtype)
+
+
+@pytest.mark.div_tensor_
+def test_true_divide_inplace_router_normalization():
+    weights = torch.arange(1, 17, dtype=torch.float32, device=flag_gems.device).view(
+        2, 8
+    )
+    ref = utils.to_reference(weights.clone(), False)
+    ref = ref / ref.sum(dim=-1, keepdim=True)
+    sums = weights.flatten().clone()
+    denominator = sums[:2].view(2, 1)
+    denominator.copy_(weights.sum(dim=-1, keepdim=True))
+    result = flag_gems.true_divide_(weights, denominator)
+    assert result is weights
+    utils.gems_assert_close(result, ref, weights.dtype)
+
+
 @pytest.mark.div_tensor_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)

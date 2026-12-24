@@ -28,7 +28,8 @@ Specialized div for mthreads backend.
    RNE floating-point division. But mthreads Triton does not provide a hardware
    div_rn, so the fallback floor(x/y + 0.5) is used, which incorrectly rounds the
    quotient to the nearest integer before truncation.
-   Fix: use trunc(x / y) directly, since standard float division is already RNE.
+   Fix: compute the correctly rounded fp32 quotient with an fma-refined reciprocal
+   (MUSA's `/` is not correctly rounded) and truncate that.
 
 3. Floor division:
    The common op uses floor(div_rn(x, y)), which has the same div_rn fallback issue.
@@ -36,6 +37,7 @@ Specialized div for mthreads backend.
 """
 
 import logging
+import math
 
 import torch
 import triton
@@ -110,28 +112,62 @@ def true_divide_(A, B):
 
 
 # ---- Trunc division specialization ----
-# The common op uses trunc(div_rn(x, y)), but mthreads lacks hardware div_rn,
-# causing the fallback floor(x/y + 0.5) to incorrectly round the quotient to
-# the nearest integer. Standard float `/` is already IEEE 754 RNE, so we use
-# trunc(x / y) directly.
+# The common op uses trunc(div_rn(x, y)), but mthreads lacks hardware div_rn.
+# MUSA's `/` is not correctly rounded either (1 ulp off near boundaries), so
+# trunc(x / y) can flip across integers. Compute a correctly rounded fp32
+# quotient with an fma-refined reciprocal instead.
+
+
+@triton.jit
+def _div_rn_f32(x, y):
+    """Correctly rounded fp32 division; subnormal divisors are rescaled."""
+    yi = y.to(tl.int32, bitcast=True) & 0x7FFFFFFF
+    tiny_y = (yi != 0) & (yi < 0x00800000)
+    scale = tl.where(tiny_y, 16777216.0, 1.0)
+    xs = x * scale
+    ys = y * scale
+    one = tl.full((), 1.0, tl.float32)
+    q0 = one / ys
+    r0 = tl.math.fma(-q0, ys, one)
+    rcp = tl.math.fma(q0, r0, q0)
+    q = xs * rcp
+    r = tl.math.fma(-q, ys, xs)
+    q2 = tl.math.fma(r, rcp, q)
+    plain = xs / ys
+    finite_x = (xs - xs) == 0.0
+    finite_y = (ys - ys) == 0.0
+    valid = (ys != 0.0) & finite_x & finite_y & ((q2 - q2) == 0.0)
+    res = tl.where(valid, q2, plain)
+    overflowed_scale = tiny_y & ((xs - xs) != 0.0) & ((x - x) == 0.0)
+    signs = tl.where((x < 0) ^ (y < 0), -float("inf"), float("inf"))
+    return tl.where(overflowed_scale, signs, res)
+
+
+@triton.jit
+def _trunc_div_float(x, y):
+    if x.dtype == tl.float32:
+        return trunc(_div_rn_f32(x, y))
+    return trunc(x / y)
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def trunc_div_func(x, y):
-    return trunc(x / y)
+    return _trunc_div_float(x, y)
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def trunc_div_func_tensor_scalar(x, y):
-    return trunc(x / tl.cast(y, x.dtype))
+    yv = tl.cast(y, x.dtype) + tl.zeros_like(x)
+    return _trunc_div_float(x, yv)
 
 
 @pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def trunc_div_func_scalar_tensor(x, y):
-    return trunc(tl.cast(x, y.dtype) / y)
+    xv = tl.cast(x, y.dtype) + tl.zeros_like(y)
+    return _trunc_div_float(xv, y)
 
 
 # Integer truncation division: Triton's // on integers is C-style (truncates toward zero)
@@ -238,8 +274,17 @@ def trunc_divide(A, B):
             return trunc_div_func_tensor_scalar(A, B)
         else:
             return trunc_div_int_func_tensor_scalar(A, B)
-    else:
-        return trunc_div_func_scalar_tensor(A, B)
+    elif isinstance(B, torch.Tensor):
+        if B.is_floating_point() or isinstance(A, float):
+            return trunc_div_func_scalar_tensor(A, B)
+        else:
+            return trunc_div_int_func_scalar_tensor(A, B)
+    if isinstance(A, float) or isinstance(B, float):
+        return torch.tensor(float(math.trunc(A / B)))
+    q = abs(A) // abs(B)
+    if (A < 0) != (B < 0):
+        q = -q
+    return torch.tensor(q)
 
 
 def trunc_divide_(A, B):
@@ -262,8 +307,11 @@ def floor_divide(A, B):
         return floor_div_func(A, B)
     elif isinstance(A, torch.Tensor):
         return floor_div_func_tensor_scalar(A, B)
-    else:
+    elif isinstance(B, torch.Tensor):
         return floor_div_func_scalar_tensor(A, B)
+    else:
+        # Both scalar (matches the generic implementation).
+        return torch.tensor(A // B)
 
 
 def floor_divide_(A, B):

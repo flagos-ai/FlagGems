@@ -37,6 +37,8 @@ reasons, both fixed here:
 The projection GEMMs (ih/hh) are reused unchanged; they are already fast.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
@@ -49,6 +51,8 @@ from flag_gems.ops.lstm_cell import (
     _lstm_cell_hh_kernel,
     _lstm_cell_ih_kernel,
 )
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["lstm_cell"]
 
@@ -190,6 +194,7 @@ def _combine_block_h(hidden_size):
 
 def lstm_cell(input, hx, w_ih, w_hh, b_ih=None, b_hh=None):
     """Single LSTM cell step (Kunlunxin override, wide-tile combine kernel)."""
+    logger.debug("GEMS_KUNLUNXIN LSTM_CELL")
     if len(hx) != 2:
         raise RuntimeError("lstm_cell expects two hidden states")
     h_prev, c_prev = hx[0], hx[1]

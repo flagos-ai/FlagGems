@@ -367,7 +367,7 @@ def fused_indexer_q_rope_quant(
     a (values, scales) tuple (MXFP4). This matches the union type accepted
     by `SparseAttnIndexer.forward_*`.
     """
-    logger.debug("GEMS_ENFLAME FUSED_INDEXER_Q_ROPE_QUANT")
+    logger.debug("GEMS_ENFLAME_GCU400 FUSED_INDEXER_Q_ROPE_QUANT")
     assert positions.ndim == 1
     assert index_q.ndim == 3
     assert index_q_cos_sin_cache.ndim == 2

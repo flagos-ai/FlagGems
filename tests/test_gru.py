@@ -47,6 +47,28 @@ else:
     torch.backends.cudnn.allow_tf32 = False
     torch.backends.cuda.matmul.allow_tf32 = False
 
+
+def _reference(tensor):
+    # On kunlunxin the on-device native GRU differs from an fp32 CPU reference
+    # by up to ~1.5e-4 for the shapes tested here, exceeding the 1e-4
+    # tolerance even when the candidate matches CPU to ~1e-6.  Use the same
+    # CPU reference as --ref cpu there, in both reference modes.
+    return (
+        tensor.cpu()
+        if flag_gems.vendor_name in ("ascend", "kunlunxin")
+        else utils.to_reference(tensor)
+    )
+
+
+def _reference_on_compare_device(ref):
+    # When the reference ran on CPU (kunlunxin without --ref cpu), move it back
+    # to the candidate's device so the shared comparison still checks device,
+    # dtype and shape contracts.
+    if VENDOR == "kunlunxin" and not utils.TO_CPU:
+        return ref.to(flag_gems.device)
+    return ref
+
+
 _GRU_INPUT_SHAPES = [
     (6, 7, 10, 6, 2),
     (1, 7, 10, 6, 2),
@@ -106,9 +128,9 @@ def test_gru(
     h0 = torch.randn(state_shape, device=flag_gems.device, dtype=dtype)
     params = tuple(gru._flat_weights)
 
-    ref_input = utils.to_reference(input)
-    ref_h0 = utils.to_reference(h0)
-    ref_params = tuple(utils.to_reference(param) for param in params)
+    ref_input = _reference(input)
+    ref_h0 = _reference(h0)
+    ref_params = tuple(_reference(param) for param in params)
     ref_out, ref_hn = torch.gru(
         ref_input,
         ref_h0,
@@ -120,6 +142,8 @@ def test_gru(
         bidirectional,
         batch_first,
     )
+    ref_out = _reference_on_compare_device(ref_out)
+    ref_hn = _reference_on_compare_device(ref_hn)
 
     res_out, res_hn = flag_gems.gru(
         input,
@@ -207,10 +231,10 @@ def test_gru_data(
     data = packed.data
     batch_sizes = packed.batch_sizes
 
-    ref_data = utils.to_reference(data)
-    ref_batch_sizes = utils.to_reference(batch_sizes)
-    ref_h0 = utils.to_reference(h0)
-    ref_params = tuple(utils.to_reference(param) for param in params)
+    ref_data = _reference(data)
+    ref_batch_sizes = _reference(batch_sizes)
+    ref_h0 = _reference(h0)
+    ref_params = tuple(_reference(param) for param in params)
     ref_out, ref_hn = torch.ops.aten.gru.data(
         ref_data,
         ref_batch_sizes,
@@ -222,6 +246,8 @@ def test_gru_data(
         False,
         bidirectional,
     )
+    ref_out = _reference_on_compare_device(ref_out)
+    ref_hn = _reference_on_compare_device(ref_hn)
     res_out, res_hn = flag_gems.gru_data(
         data,
         batch_sizes,

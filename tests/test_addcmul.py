@@ -81,6 +81,10 @@ def test_addcmul_out_broadcast(inp_shape, t1_shape, t2_shape, out_shape, dtype):
 
     v = float(np.float32(random.random()))
 
+    # XDNN requires the out buffer and inputs to have the same dtype. The
+    # independent CPU reference supports the upcast inputs and the requested out dtype.
+    if flag_gems.vendor_name == "kunlunxin":
+        ref_inp, ref_t1, ref_t2 = ref_inp.cpu(), ref_t1.cpu(), ref_t2.cpu()
     ref_out_tensor = torch.randn(out_shape, dtype=dtype, device=ref_inp.device)
     ref_result = torch.addcmul(ref_inp, ref_t1, ref_t2, value=v, out=ref_out_tensor)
 
@@ -91,6 +95,8 @@ def test_addcmul_out_broadcast(inp_shape, t1_shape, t2_shape, out_shape, dtype):
     assert list(res_out_tensor.shape) == list(
         broadcast_shape
     ), f"out tensor was not resized: expected {broadcast_shape}, got {res_out_tensor.shape}"
+    if flag_gems.vendor_name == "kunlunxin":
+        res_result = res_result.cpu()
     utils.gems_assert_close(res_result, ref_result, dtype)
 
 
@@ -257,8 +263,71 @@ def test_addcmul_backward_noncontiguous(dtype):
 
 
 @pytest.mark.addcmul_backward
+def test_addcmul_backward_mixed_dtype_scalar_promotion():
+    shape = (4,)
+    inp = torch.full(shape, 2.0, dtype=torch.float32, device=flag_gems.device)
+    tensor1 = torch.full(shape, 4.0, dtype=torch.float32, device=flag_gems.device)
+    tensor2 = torch.tensor([3], dtype=torch.int32, device=flag_gems.device)
+    grad = torch.ones(shape, dtype=torch.float32, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    ref_tensor1 = utils.to_reference(tensor1.detach()).requires_grad_()
+    ref_tensor2 = utils.to_reference(tensor2.detach())
+    ref_grad = utils.to_reference(grad)
+
+    ref_out = torch.addcmul(ref_inp, ref_tensor1, ref_tensor2, value=0.5)
+    ref_grads = torch.autograd.grad(ref_out, (ref_inp, ref_tensor1), ref_grad)
+
+    res_inp = inp.detach().requires_grad_()
+    res_tensor1 = tensor1.detach().requires_grad_()
+    res_out = flag_gems.addcmul(res_inp, res_tensor1, tensor2, value=0.5)
+    res_grads = torch.autograd.grad(res_out, (res_inp, res_tensor1), grad)
+
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+    for result, reference in zip(res_grads, ref_grads):
+        utils.gems_assert_close(result, reference, torch.float32)
+
+    direct_grads = flag_gems.addcmul_backward(grad, tensor1, tensor2, value=0.5)
+    expected = (
+        ref_grad,
+        ref_grad * ref_tensor2 * 0.5,
+        ref_grad * ref_tensor1 * 0.5,
+    )
+    for result, reference in zip(direct_grads, expected):
+        utils.gems_assert_close(result, reference, torch.float32)
+
+
+@pytest.mark.addcmul_backward
+def test_addcmul_backward_fast_plan_scalar_type():
+    shape = (4096,)
+    grad = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    tensor1 = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    tensor2 = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    ref_grad = utils.to_reference(grad)
+    ref_tensor1 = utils.to_reference(tensor1)
+    ref_tensor2 = utils.to_reference(tensor2)
+
+    # Consecutive calls on the same dense layout must not reuse an int-value
+    # compiled plan for a float value (or vice versa).
+    for value in (1, 0.5):
+        direct_grads = flag_gems.addcmul_backward(grad, tensor1, tensor2, value=value)
+        expected = (
+            ref_grad,
+            ref_grad * ref_tensor2 * value,
+            ref_grad * ref_tensor1 * value,
+        )
+        for result, reference in zip(direct_grads, expected):
+            utils.gems_assert_close(result, reference, torch.float32)
+
+
+@pytest.mark.addcmul_backward
+@utils._SKIP_CUDA_PROFILER_ON_NPU
 def test_addcmul_backward_fused_kernel_count():
     """The three addcmul gradients are emitted by one Triton kernel."""
+    if flag_gems.vendor_name in ("enflame", "kunlunxin"):
+        pytest.skip(
+            "torch.profiler does not populate device_time_total for accelerator "
+            "kernel events on this backend, so the launch count cannot be observed"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     shape = (4096,)

@@ -12,6 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Kunlunxin copysign: same-shape contiguous integer-word fast path.
+
+The fast path comes from the KernelGen candidate. It transfers only the sign
+bit through wider integer words (two 16-bit lanes per int32 word for fp16/bf16,
+one lane per word for fp32), which is bit-exact with ``aten::copysign`` and
+avoids the fp32 abs/compare/select round trip of the pointwise kernel.
+
+Only the common, performance-relevant case -- same dtype, same shape,
+contiguous floating tensors -- uses those kernels. Scalar ``other``,
+broadcasting, non-contiguous operands, mixed/integral dtypes and autograd use
+the following paths:
+
+* the pointwise fallbacks below follow the existing Kunlunxin copysign kernel
+  and keep all sign-bit work on fp32->int32, so they avoid the u16 bitcast that
+  TritonXPUDtypeConvert rejects on this backend;
+* ``_prepare_copysign_args`` (generic FlagGems) owns the ATen dtype/weak-scalar
+  promotion rules;
+* the autograd wrapper mirrors the generic one, keeping ``copysign``
+  differentiable through ``flag_gems.ops.copysign_backward``.
+"""
+
 import logging
 
 import torch
@@ -19,38 +40,42 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
-from flag_gems.utils import libentry
+from flag_gems.ops.copysign import _copysign_common_dtype, _prepare_copysign_args
+from flag_gems.ops.copysign import copysign as _generic_copysign
+from flag_gems.ops.copysign import copysign_out as _generic_copysign_out
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 
-# Integer views keep every memory access same-width as the fp operand so we can
-# do pure sign-bit manipulation without an in-kernel bitcast (which trips
-# TritonXPUDtypeConvert on bf16/f16). Same approach as the merged copysign_
-# in-place kernel; this file extends it to the out-variant.
-_INT_VIEW = {2: torch.int16, 4: torch.int32, 8: torch.int64}
+_BLOCK = 1024
+_NUM_WARPS = 4
 
+# Per-dtype probe for LARGE inputs: (word mode, BLOCK in words, num_warps).
+_BIG_CONFIG = {
+    torch.float16: (0, 65536, 4),
+    torch.bfloat16: (0, 65536, 4),
+    torch.float32: (2, 65536, 4),
+}
+_WORDS_PER_ELEM = {0: 2, 1: 2, 2: 1}
+# Tiny inputs are launch-bound: one program whose block exactly covers the word
+# count, so the mask-free EVEN path is used.
+_SMALL_WORDS = {
+    torch.float16: 2048,
+    torch.bfloat16: 2048,
+    torch.float32: 4096,
+}
+# num_warps for the tiny single-program launch (fp16 probes 2; others keep 4).
+_SMALL_WARPS = {
+    torch.float16: 2,
+    torch.bfloat16: 4,
+    torch.float32: 4,
+}
+# Small inputs: one 1024-element tile per program (launch-bound regime).
+_SMALL_BLOCK = 1024
+_SMALL_LIMIT = 1 << 16
 
-def _unwrap_if_constexpr(o):
-    return o.value if isinstance(o, tl.constexpr) else o
-
-
-@tl.constexpr
-def _get_uint_dtype(num_bits):
-    num_bits = _unwrap_if_constexpr(num_bits)
-    return tl.core.get_int_dtype(num_bits, False)
-
-
-@tl.constexpr
-def _get_sign_bit_mask(num_bits):
-    num_bits = _unwrap_if_constexpr(num_bits)
-    return 1 << (num_bits - 1)
-
-
-# Reduced buffer_size_limit: the bf16 path widens `other` to fp32 (doubling the
-# temp footprint) and additionally allocates a uint32 view + mask, which
-# overflows XPU uni_sram at larger shapes under the default pointwise config.
+# Same tuned pointwise config as the existing Kunlunxin copysign fallback.
 config_ = CodeGenConfig(
     512,
     (65536, 65536, 65536),
@@ -64,6 +89,63 @@ config_ = CodeGenConfig(
 )
 
 
+@triton.jit
+def _sign_f32(a, b):
+    # Same-width fp32 -> int32 bitcast only: the u16 bf16/fp16 bitcast trips
+    # TritonXPUDtypeConvert on this backend. -0.0 and NaN keep their sign bit.
+    af = tl.abs(a.to(tl.float32))
+    bneg = b.to(tl.float32).to(tl.int32, bitcast=True) < 0
+    return tl.where(bneg, -af, af)
+
+
+@triton.jit
+def _word_sign(a, b, MODE: tl.constexpr):
+    if MODE == 0:
+        return (a & 2147450879) | (b & -2147450880)
+    elif MODE == 1:
+        return (a & 9223372034707292159) | (b & -9223372034707292160)
+    else:
+        return (a & 2147483647) | (b & -2147483648)
+
+
+@triton.jit
+def _word_kernel(
+    self_ptr,
+    other_ptr,
+    out_ptr,
+    m,
+    BLOCK: tl.constexpr,
+    MODE: tl.constexpr,
+    EVEN: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    if EVEN:
+        a = tl.load(self_ptr + offs)
+        b = tl.load(other_ptr + offs)
+        tl.store(out_ptr + offs, _word_sign(a, b, MODE))
+    else:
+        mask = offs < m
+        a = tl.load(self_ptr + offs, mask=mask)
+        b = tl.load(other_ptr + offs, mask=mask)
+        tl.store(out_ptr + offs, _word_sign(a, b, MODE), mask=mask)
+
+
+@triton.jit
+def _flat_kernel(
+    self_ptr, other_ptr, out_ptr, n, BLOCK: tl.constexpr, EVEN: tl.constexpr
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    if EVEN:
+        a = tl.load(self_ptr + offs)
+        b = tl.load(other_ptr + offs)
+        tl.store(out_ptr + offs, _sign_f32(a, b))
+    else:
+        mask = offs < n
+        a = tl.load(self_ptr + offs, mask=mask)
+        b = tl.load(other_ptr + offs, mask=mask)
+        tl.store(out_ptr + offs, _sign_f32(a, b), mask=mask)
+
+
 @pointwise_dynamic(
     is_tensor=[True, True],
     promotion_methods=[(0, 1, "DEFAULT")],
@@ -71,159 +153,169 @@ config_ = CodeGenConfig(
 )
 @triton.jit
 def copysign_func(input, other):
-    # Compute magnitude of input, apply sign of other. Do all work in fp32:
-    # bf16 in-place output otherwise miscompiles under TritonXPUDtypeConvert
-    # (both the bitcast path and native-bf16 arithmetic + tl.where + negate
-    # trip the pass). fp32 intermediate + explicit final cast mirrors log2_.
-    inp_f32 = input.to(tl.float32)
-    oth_f32 = other.to(tl.float32)
-    abs_val = tl.abs(inp_f32)
-    signed = tl.where(oth_f32 < 0.0, -abs_val, abs_val)
-    return signed.to(input.dtype)
+    # Broadcast / non-contiguous fallback. All computation is done in fp32 and
+    # only same-width int32 bitcasts are used (see _sign_f32).
+    return _sign_f32(input, other).to(input.dtype)
 
 
-# In-place copysign_ fast path (XPU): integer bit-domain copysign.
-# Measured on XPU 3 the float compare+select body is ~8-10x slower than
-# ATen on large fp16/bf16 tensors, while a pure 2-op integer body
-# ((abs bits of a) ^ (sign bit of b)) costs ~3x less. bf16 must widen to
-# fp32 bits first (native u16 bit path overflows uni_sram / trips
-# TritonXPUDtypeConvert); fp32 uses the native-width u32 path. The XOR
-# form keeps the payload at two ALU ops; measured identical to AND+OR.
 @pointwise_dynamic(
-    is_tensor=[True, True],
+    is_tensor=[True, False],
     promotion_methods=[(0, 1, "DEFAULT")],
     config=config_,
 )
 @triton.jit
-def copysign_bit_func(input, other):
-    if input.dtype == tl.float16:
-        ua = input.to(tl.uint16, bitcast=True)
-        ub = other.to(tl.uint16, bitcast=True)
-        r = (ua & 0x7FFF) ^ (ub & 0x8000)
-        return r.to(input.dtype, bitcast=True)
-    elif input.dtype == tl.bfloat16:
-        # bf16 widening keeps bf16 bits in the HIGH half of u32, so the
-        # fp32 bit pattern of the result is already exact; the final
-        # value conversion to bf16 is lossless.
-        ua = input.to(tl.float32).to(tl.uint32, bitcast=True)
-        ub = other.to(tl.float32).to(tl.uint32, bitcast=True)
-        r = (ua & 0x7FFFFFFF) ^ (ub & 0x80000000)
-        v = r.to(tl.float32, bitcast=True)
-        return v.to(input.dtype)
-    else:
-        ua = input.to(tl.uint32, bitcast=True)
-        ub = other.to(tl.uint32, bitcast=True)
-        r = (ua & 0x7FFFFFFF) ^ (ub & 0x80000000)
-        return r.to(input.dtype, bitcast=True)
+def copysign_func_scalar(input, other):
+    # Python scalar `other`; -0.0 is negative through its sign bit.
+    return _sign_f32(input, other).to(input.dtype)
 
 
-# Out-variant of the merged _copysign_inplace_kernel (copysign_.py): pure
-# sign-bit manipulation on integer views, out = (|a| bits) | (sign bit of b).
-# A fixed small CTA count with large contiguous tiles keeps the kernel
-# memory-bound instead of launch-bound (the pointwise path launches tens of
-# thousands of tiny CTAs on large tensors).
-@libentry()
-@triton.jit(do_not_specialize=["num_tasks"])
-def _copysign_kernel(
-    A,
-    B,
-    OUT,
-    num_tasks,
-    TILE: tl.constexpr,
-    TILES_PER_CTA: tl.constexpr,
-    ONE_TILE: tl.constexpr,
-):
-    ity = A.type.element_ty
-    num_bits: tl.constexpr = ity.primitive_bitwidth
-    # signed-safe constants: the sign-bit-only value is -(1<<(w-1));
-    # clear_mask = all bits except the sign bit.
-    sign_mask: tl.constexpr = -(1 << (num_bits - 1))
-    clear_mask: tl.constexpr = (1 << (num_bits - 1)) - 1
-
-    pid = tl.program_id(0)
-    if ONE_TILE:
-        tid = pid * TILE + tl.arange(0, TILE)
-        mask = tid < num_tasks
-        a_bits = tl.load(A + tid, mask=mask)
-        b_bits = tl.load(B + tid, mask=mask)
-        out_bits = (a_bits & clear_mask) | (b_bits & sign_mask)
-        tl.store(OUT + tid, out_bits, mask=mask)
-    else:
-        num_ctas = tl.num_programs(0)
-        for j in range(0, TILES_PER_CTA):
-            tile_id = pid + j * num_ctas
-            tid = tile_id * TILE + tl.arange(0, TILE)
-            mask = tid < num_tasks
-            a_bits = tl.load(A + tid, mask=mask)
-            b_bits = tl.load(B + tid, mask=mask)
-            out_bits = (a_bits & clear_mask) | (b_bits & sign_mask)
-            tl.store(OUT + tid, out_bits, mask=mask)
+def _same_dtype_shape_contiguous(input, other):
+    if not isinstance(other, torch.Tensor):
+        return False
+    if input.dtype not in _BIG_CONFIG or other.dtype != input.dtype:
+        return False
+    if input.shape != other.shape:
+        return False
+    return input.is_contiguous() and other.is_contiguous()
 
 
-def _copysign_run(input, other, out):
-    num_tasks = input.numel()
-    if num_tasks == 0:
+def _fast_eligible(input, other):
+    """Whether the packed-word / flat kernels preserve the ATen contract."""
+    if not _same_dtype_shape_contiguous(input, other):
+        return False
+    # A raw kernel launch would silently drop the backward for a differentiable
+    # input; the autograd wrapper below owns that case.
+    if torch.is_grad_enabled() and (input.requires_grad or other.requires_grad):
+        return False
+    return True
+
+
+def _word_aligned(t, mode):
+    """Integer view is only legal when the storage offset/pointer allow it."""
+    ratio = _WORDS_PER_ELEM[mode]
+    if ratio == 1:
+        return True
+    return t.data_ptr() % 4 == 0 and t.storage_offset() % ratio == 0
+
+
+def _launch_words(input, other, out, n, mode, block, warps):
+    """Sign transfer through wider integer words (two elements per lane for 16-bit)."""
+    a_w = input.view(-1).view(torch.int32)
+    b_w = other.view(-1).view(torch.int32)
+    o_w = out.view(-1).view(torch.int32)
+    m = n // _WORDS_PER_ELEM[mode]
+    even = (m % block) == 0
+    grid = (triton.cdiv(m, block),)
+    _word_kernel[grid](
+        a_w, b_w, o_w, m, BLOCK=block, MODE=mode, EVEN=even, num_warps=warps
+    )
+
+
+def _launch_flat(input, other, out, n, block, warps):
+    even = (n % block) == 0
+    grid = (triton.cdiv(n, block),)
+    _flat_kernel[grid](input, other, out, n, BLOCK=block, EVEN=even, num_warps=warps)
+
+
+def _launch_fast(input, other, out):
+    n = input.numel()
+    if out is None:
+        out = torch.empty_like(input)
+    if n == 0:
         return out
-    ity = _INT_VIEW[input.element_size()]
-    a = input.view(ity)
-    b = (
-        other.view(ity)
-        if other.dtype == input.dtype
-        else other.to(input.dtype).view(ity)
+
+    mode, large_block, warps = _BIG_CONFIG[input.dtype]
+    wordy = (
+        (n % _WORDS_PER_ELEM[mode]) == 0
+        and _word_aligned(input, mode)
+        and _word_aligned(other, mode)
+        and _word_aligned(out, mode)
     )
-    o = out.view(ity)
-    num_ctas = 12
-    num_tiles = num_ctas
-    tile = triton.next_power_of_2(triton.cdiv(num_tasks, num_tiles))
-    tiles_per_cta = triton.cdiv(num_tiles, num_ctas)
-    _copysign_kernel[(num_ctas, 1, 1)](
-        a,
-        b,
-        o,
-        num_tasks,
-        TILE=tile,
-        TILES_PER_CTA=tiles_per_cta,
-        ONE_TILE=tiles_per_cta == 1,
-    )
+    if wordy:
+        if n > _SMALL_LIMIT:
+            block = large_block
+        else:
+            block = _SMALL_WORDS[input.dtype]
+            warps = _SMALL_WARPS.get(input.dtype, warps)
+        _launch_words(input, other, out, n, mode, block, warps)
+        return out
+
+    block = _SMALL_BLOCK if n <= _SMALL_LIMIT else _BLOCK
+    _launch_flat(input, other, out, n, block, _NUM_WARPS)
     return out
+
+
+def _apply_fallback(input, other, out=None):
+    input, other = _prepare_copysign_args(input, other)
+    func = copysign_func if isinstance(other, torch.Tensor) else copysign_func_scalar
+    if out is None:
+        return func(input, other)
+    func(input, other, out0=out)
+    return out
+
+
+class CopysignFunction(torch.autograd.Function):
+    """Differentiable forward path; mirrors ``flag_gems.ops.copysign``."""
+
+    @staticmethod
+    def forward(ctx, input, other):
+        ctx.save_for_backward(input)
+        ctx.other = other
+        input, other = _prepare_copysign_args(input, other)
+        func = (
+            copysign_func if isinstance(other, torch.Tensor) else copysign_func_scalar
+        )
+        return func(input, other)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (input,) = ctx.saved_tensors
+        from .copysign_backward_klx import copysign_backward
+
+        grad_input = copysign_backward(grad_output, input, ctx.other)
+        grad_other = None
+        if isinstance(ctx.other, torch.Tensor) and ctx.other.requires_grad:
+            grad_other = torch.zeros_like(
+                ctx.other, memory_format=torch.contiguous_format
+            )
+        return grad_input, grad_other
+
+
+def _needs_autograd(input, other):
+    if not torch.is_grad_enabled():
+        return False
+    return input.requires_grad or (
+        isinstance(other, torch.Tensor) and other.requires_grad
+    )
 
 
 def copysign(input, other, *, out=None):
     logger.debug("GEMS_KUNLUNXIN COPYSIGN")
-    if out is None:
-        if other.shape != input.shape:
-            # other may broadcast (scalar or different shape): the fixed-CTA
-            # kernel indexes both operands by the same flat id, so arbitrary
-            # other shapes go to the pointwise path.
-            return copysign_func(input, other)
-        out = torch.empty_like(input)
-    return copysign_out(input, other, out=out)
+    if out is not None:
+        return copysign_out(input, other, out=out)
+    if _copysign_common_dtype(input, other) not in _BIG_CONFIG:
+        # fp64/other exotic floats: the fp32 sign test below would lose
+        # magnitude precision. Keep the generic dtype-width bitcast contract.
+        return _generic_copysign(input, other)
+    if _needs_autograd(input, other):
+        return CopysignFunction.apply(input, other)
+    if _fast_eligible(input, other):
+        return _launch_fast(input, other, None)
+    return _apply_fallback(input, other)
 
 
 def copysign_out(input, other, *, out=None):
     logger.debug("GEMS_KUNLUNXIN COPYSIGN_OUT")
     if out is None:
-        if other.shape != input.shape:
-            return copysign_func(input, other)
-        out = torch.empty_like(input)
-    if other.shape != input.shape:
-        # out= variant with broadcast: the caller-sized out is filled by the
-        # pointwise path, which broadcasts `other` to the result shape.
-        copysign_func(input, other, out0=out)
-        return out
-    if not (input.is_contiguous() and other.is_contiguous() and out.is_contiguous()):
-        # non-contiguous: compute into contiguous temps then copy into out
-        a_c = input.contiguous()
-        b_c = other if other.dtype == input.dtype else other.to(input.dtype)
-        b_c = b_c.contiguous()
-        out_c = torch.empty_like(a_c)
-        _copysign_run(a_c, b_c, out_c)
-        out.copy_(out_c)
-        return out
-    return _copysign_run(input, other, out)
-
-
-def copysign_(input, other):
-    logger.debug("GEMS_KUNLUNXIN COPYSIGN_")
-    copysign_bit_func(input, other, out0=input)
-    return input
+        return copysign(input, other)
+    if _copysign_common_dtype(input, other) not in _BIG_CONFIG:
+        return _generic_copysign_out(input, other, out=out)
+    if (
+        _fast_eligible(input, other)
+        and out.dtype == input.dtype
+        and out.shape == input.shape
+        and out.is_contiguous()
+        and _word_aligned(out, _BIG_CONFIG[input.dtype][0])
+    ):
+        return _launch_fast(input, other, out)
+    return _apply_fallback(input, other, out=out)

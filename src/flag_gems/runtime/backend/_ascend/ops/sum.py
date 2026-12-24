@@ -26,6 +26,8 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 
+from .copy import copy_
+
 logger = logging.getLogger(__name__)
 
 # Ascend's local buffer is smaller than the tile selected by the generic
@@ -127,12 +129,15 @@ def sum(inp, *, dtype=None):
     logger.debug("GEMS_ASCEND SUM")
     dtype = _sum_dtype(inp, dtype)
     out = torch.empty([], dtype=dtype, device=inp.device)
-    return sum_out(inp, dtype=dtype, out=out)
+    return _sum_into(inp, out, dtype)
 
 
 def sum_out(inp, *, dtype=None, out):
     logger.debug("GEMS_ASCEND SUM_OUT")
-    dtype = _sum_dtype(inp, dtype, out)
+    return _sum_into(inp, out, _sum_dtype(inp, dtype, out))
+
+
+def _sum_into(inp, out, dtype):
     inp = _cast_accum_dtype(inp, dtype)
     inp = inp.contiguous()
     M = inp.numel()
@@ -387,4 +392,11 @@ def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
 
 def sum_dim_out(inp, dim=None, keepdim=False, *, dtype=None, out):
     logger.debug("GEMS_ASCEND SUM_DIM_OUT")
+    if not out.is_contiguous():
+        # The reduction kernels write a contiguous result. Copy into the
+        # caller's view without modifying the other elements of its storage.
+        dtype = _sum_dtype(inp, dtype, out)
+        result = sum_dim_comm(inp, dim, keepdim, dtype=dtype)
+        out.resize_(result.shape)
+        return copy_(out, result)
     return sum_dim_comm(inp, dim, keepdim, dtype=dtype, out=out)

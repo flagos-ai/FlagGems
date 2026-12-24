@@ -29,11 +29,11 @@ def cos_func(x):
 
 
 def cos(A):
-    logger.debug("GEMS_TSINGMICRO COS")
+    logger.debug("GEMS_TSINGMICRO_TX82 COS")
     return cos_func(A)
 
 
 def cos_(A):
-    logger.debug("GEMS_TSINGMICRO COS_")
+    logger.debug("GEMS_TSINGMICRO_TX82 COS_")
     cos_func(A, out0=A)
     return A

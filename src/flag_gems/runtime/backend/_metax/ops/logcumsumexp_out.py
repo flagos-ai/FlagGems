@@ -463,6 +463,7 @@ def _lce_generic32(
 
 
 def logcumsumexp_out(inp, dim=1, *, dtype=None, out):
+    logger.debug("GEMS_METAX LOGCUMSUMEXP_OUT")
     nd = inp.dim()
     dim = dim % nd
     shp = inp.shape

@@ -270,13 +270,18 @@ def _pad8(seq, fill):
 
 
 def special_bessel_y0(A):
-    logger.debug("GEMS_ENFLAME SPECIAL_BESSEL_Y0")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_BESSEL_Y0")
     x = A
-    if x.dtype not in (torch.float32, torch.float64):
+    # ATen promotes integral inputs to float32 (wrapped-number semantics) and
+    # only rejects non-floating dtypes; fp8 has no CUDA kernel in ATen either.
+    out_dtype = x.dtype
+    if x.dtype in (torch.int8, torch.uint8):
+        out_dtype = torch.float32
+    elif x.dtype not in (torch.float32, torch.float64):
         raise TypeError(
             f"special_bessel_y0: unsupported dtype {x.dtype}, only float32 and float64 are supported"
         )
-    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    out = torch.empty(x.shape, dtype=out_dtype, device=x.device)
     n = x.numel()
     if n == 0:
         return out
@@ -286,6 +291,9 @@ def special_bessel_y0(A):
         block = _BLOCK_BIG
     else:
         block = min(max(_BLOCK, triton.next_power_of_2(n)), _BLOCK_BIG)
+    # Wide byte-element tiles with a single warp fault the GCU sip on load.
+    if x.dtype in (torch.int8, torch.uint8):
+        block = _BLOCK
     nblocks = triton.cdiv(n, block)
     if nblocks <= _TARGET_ITERS:
         grid_n = nblocks

@@ -19,6 +19,21 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+# torch_xmlir on Kunlunxin aborts inside the native autograd engine when it
+# walks the aten::convolution backward graph (std::bad_alloc for both
+# aten::convolution_backward and torch.autograd.grad), so the reference is
+# built on CPU there regardless of whether ``--ref cpu`` is passed -- the same
+# scheme ``accuracy_utils`` uses for other vendor-broken eager references. The
+# fp64 upcast matches the shared CPU-reference path.
+_CPU_REFERENCE = flag_gems.vendor_name == "kunlunxin"
+
+
+def _reference_tensor(t):
+    if _CPU_REFERENCE:
+        return t.double().cpu()
+    return utils.to_reference(t, True)
+
+
 # Backward cases cover direct and transposed convolution, 1D/2D/3D, groups,
 # stride, padding and dilation. Channels stay >= 16 (plus contractions of at
 # least 16) so the FlagGems im2col kernels have enough K for tl.dot; small
@@ -82,8 +97,8 @@ def test_convolution_overrideable_backward(
     weight = torch.randn(kernel, dtype=dtype, device=flag_gems.device)
     output_padding = [0] * (len(shape) - 2)
 
-    ref_inp = utils.to_reference(inp, True).requires_grad_(True)
-    ref_weight = utils.to_reference(weight, True)
+    ref_inp = _reference_tensor(inp).requires_grad_(True)
+    ref_weight = _reference_tensor(weight)
 
     ref_out = _forward_reference(
         ref_inp,
@@ -96,7 +111,7 @@ def test_convolution_overrideable_backward(
         groups,
     )
     out_grad = torch.randn(ref_out.shape, dtype=dtype, device=flag_gems.device)
-    ref_grad = utils.to_reference(out_grad, True)
+    ref_grad = _reference_tensor(out_grad)
     (ref_in_grad,) = torch.autograd.grad(ref_out, ref_inp, ref_grad)
 
     res_in_grad = flag_gems.convolution_overrideable_backward(

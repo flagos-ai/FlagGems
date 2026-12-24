@@ -39,11 +39,14 @@ fp32 error, i.e. more than the pytest rtol=1e-7, so an "exact" fp64-quality
 result would be reported as a mismatch.
 """
 
+import logging
 import math
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 BLOCK = 1024
 
@@ -87,6 +90,7 @@ def _pow_scalar_tensor_kernel(
 
 def float_power_scalar_tensor_out(A, exponent, *extra, out=None):
     # out may be given by keyword (reference form) or positionally
+    logger.debug("GEMS_ASCEND FLOAT_POWER_SCALAR_TENSOR_OUT")
     if out is None and extra:
         out = extra[0]
     if out is None:

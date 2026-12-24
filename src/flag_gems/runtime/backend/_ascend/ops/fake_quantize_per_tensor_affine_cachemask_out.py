@@ -277,7 +277,7 @@ def fake_quantize_per_tensor_affine_cachemask(
 def fake_quantize_per_tensor_affine_cachemask_out(
     input, scale, zero_point, quant_min, quant_max, *, out0, out1
 ):
-    logger.debug("GEMS FAKE_QUANTIZE_PER_TENSOR_AFFINE_CACHEMASK_OUT")
+    logger.debug("GEMS_ASCEND FAKE_QUANTIZE_PER_TENSOR_AFFINE_CACHEMASK_OUT")
     if out0.dtype != input.dtype:
         raise RuntimeError(
             f"Expected out tensor to have dtype {input.dtype}, but got {out0.dtype} instead"

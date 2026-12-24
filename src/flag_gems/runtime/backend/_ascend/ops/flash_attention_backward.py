@@ -656,7 +656,7 @@ def flash_attention_backward(
     window_size_left=None,
     window_size_right=None,
 ):
-    logger.debug("GEMS ASCEND FLASH_ATTENTION_BACKWARD")
+    logger.debug("GEMS_ASCEND FLASH_ATTENTION_BACKWARD")
     dense_inputs = (
         triton.__version__ == "3.5.1"
         and query.ndim == key.ndim == 4

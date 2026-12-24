@@ -34,6 +34,10 @@ Native behaviour measured on the CUDA/NVIDIA backend (torch 2.8):
   * an empty self still supplies its dtype/device defaults.
 """
 
+import importlib
+import types
+from contextlib import contextmanager
+
 import pytest
 import torch
 
@@ -432,9 +436,76 @@ def test_new_zeros_out_fake_tensor():
 
     op = torch.ops.aten.new_zeros.out
     previous_rule = registry.find_torch_dispatch_rule(op, FakeTensorMode)
-    with flag_gems.use_gems(include=["new_zeros_out"]):
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        flag_gems.only_enable(lib=lib, include=["new_zeros_out"])
         with FakeTensorMode(allow_fallback_kernels=False):
             src = torch.empty((2,), device="cpu")
             out = torch.empty((3, 7), dtype=torch.float64, device="cpu")
             assert op(src, out.shape, out=out) is out
     assert registry.find_torch_dispatch_rule(op, FakeTensorMode) is previous_rule
+
+
+def test_fill_any_uses_active_privateuse1_device(monkeypatch):
+    module = importlib.import_module("flag_gems.ops.new_zeros")
+    module = importlib.reload(module)
+    monkeypatch.setattr(module, "runtime_device", types.SimpleNamespace(name="npu"))
+
+    tensor = types.SimpleNamespace(
+        device=types.SimpleNamespace(type="npu"),
+        numel=lambda: 4,
+        is_pinned=lambda: False,
+    )
+    filled = []
+    contexts = []
+
+    @contextmanager
+    def device_context(device):
+        contexts.append(device)
+        yield
+
+    monkeypatch.setattr(
+        module, "torch_device_fn", types.SimpleNamespace(device=device_context)
+    )
+    monkeypatch.setattr(module, "_fill_device", filled.append)
+    monkeypatch.setattr(
+        module.torch,
+        "empty",
+        lambda *args, **kwargs: pytest.fail("accelerator tensor must fill in place"),
+    )
+
+    module._fill_any(tensor)
+
+    assert filled == [tensor]
+    assert contexts == [tensor.device]
+
+
+def test_fill_any_stages_pageable_host_output_on_active_device(monkeypatch):
+    module = importlib.import_module("flag_gems.ops.new_zeros")
+    module = importlib.reload(module)
+    monkeypatch.setattr(module, "runtime_device", types.SimpleNamespace(name="npu"))
+
+    copied = []
+    host = types.SimpleNamespace(
+        shape=(2, 3),
+        dtype=torch.float32,
+        device=types.SimpleNamespace(type="cpu"),
+        numel=lambda: 6,
+        is_pinned=lambda: False,
+        copy_=copied.append,
+    )
+    scratch = object()
+    allocations = []
+
+    def fake_empty(shape, *, dtype, device):
+        allocations.append((shape, dtype, device))
+        return scratch
+
+    filled = []
+    monkeypatch.setattr(module.torch, "empty", fake_empty)
+    monkeypatch.setattr(module, "_fill_device", filled.append)
+
+    module._fill_any(host)
+
+    assert allocations == [((2, 3), torch.float32, "npu")]
+    assert filled == [scratch]
+    assert copied == [scratch]
