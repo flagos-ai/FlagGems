@@ -21,22 +21,22 @@ def special_entr_func(x):
     # entr(nan) = nan
     zero = tl.zeros([], tl.float32)
     neg_inf = tl.zeros([], tl.float32) + float("-inf")
-    x_fp32 = x.to(tl.float32)
+    xf = x if x.dtype == tl.float64 else x.to(tl.float32)
 
     # Compute -x * log(x) for x > 0
-    entr_positive = -x_fp32 * tl.log(x_fp32)
+    entr_positive = -xf * tl_extra_shim.log(xf)
 
     # For x < 0, result is -inf (log of negative is nan, so entr is -inf)
     # For x == 0, result is 0
-    result = tl.where(x_fp32 > zero, entr_positive, neg_inf)
+    result = tl.where(xf > zero, entr_positive, neg_inf)
 
     # Handle x == 0 case: set result to 0 if x is exactly 0
-    # Note: x_fp32 == zero would be False for very small values, which is correct
-    result = tl.where(x_fp32 == zero, zero, result)
+    # Note: xf == zero would be False for very small values, which is correct
+    result = tl.where(xf == zero, zero, result)
 
     # Handle nan: if x is nan, propagate nan
-    is_nan = x_fp32 != x_fp32
-    result = tl.where(is_nan, x_fp32, result)
+    is_nan = xf != xf
+    result = tl.where(is_nan, xf, result)
     return result
 
 
@@ -59,15 +59,17 @@ def _special_entr_backward_kernel(
     x_stride: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = idx < n
-    grad_offset = (
-        idx if grad_stride is None else strided_offset(idx, shape, grad_stride)
-    )
-    grad = tl.load(grad_ptr + grad_offset, mask, other=0.0)
-    x_offset = idx if x_stride is None else strided_offset(idx, shape, x_stride)
-    x = tl.load(x_ptr + x_offset, mask, other=0.0)
-    tl.store(out_ptr + idx, _special_entr_derivative(grad, x), mask)
+    start = tl.program_id(0).to(tl.int64) * BLOCK
+    for base in range(start, n, tl.num_programs(0) * BLOCK):
+        idx = base + tl.arange(0, BLOCK)
+        mask = idx < n
+        grad_offset = (
+            idx if grad_stride is None else strided_offset(idx, shape, grad_stride)
+        )
+        grad = tl.load(grad_ptr + grad_offset, mask, other=0.0)
+        x_offset = idx if x_stride is None else strided_offset(idx, shape, x_stride)
+        x = tl.load(x_ptr + x_offset, mask, other=0.0)
+        tl.store(out_ptr + idx, _special_entr_derivative(grad, x), mask)
 
 
 def _special_entr_backward(grad, x):
@@ -75,7 +77,7 @@ def _special_entr_backward(grad, x):
     n = grad.numel()
     if n:
         with torch_device_fn.device(grad.device):
-            _special_entr_backward_kernel[(triton.cdiv(n, 1024),)](
+            _special_entr_backward_kernel[(min(triton.cdiv(n, 1024), 65535),)](
                 grad,
                 x,
                 out,
@@ -88,6 +90,27 @@ def _special_entr_backward(grad, x):
     return out
 
 
+@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+@triton.jit
+def _special_entr_double_backward(gg, grad, x):
+    return -(gg * grad) / x
+
+
+class _SpecialEntrBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, grad, x):
+        ctx.save_for_backward(grad, x)
+        return _special_entr_backward(grad, x)
+
+    @staticmethod
+    def backward(ctx, gg):
+        grad, x = ctx.saved_tensors
+        gg = gg.resolve_neg()
+        dg = _special_entr_backward(gg, x) if ctx.needs_input_grad[0] else None
+        dx = _special_entr_double_backward(gg, grad, x)
+        return dg, dx
+
+
 class _SpecialEntrFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x):
@@ -95,14 +118,17 @@ class _SpecialEntrFunction(torch.autograd.Function):
         return special_entr_func(x)
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
-    def backward(ctx, grad_output):
+    def backward(ctx, grad):
         (x,) = ctx.saved_tensors
-        return _special_entr_backward(grad_output, x)
+        grad = grad.resolve_neg()
+        if torch.is_grad_enabled():
+            return _SpecialEntrBackward.apply(grad, x)
+        return _special_entr_backward(grad, x)
 
 
 def special_entr(A):
     logger.debug("GEMS SPECIAL_ENTR")
+    A = A.resolve_neg()
     if A.requires_grad and torch.is_grad_enabled():
         return _SpecialEntrFunction.apply(A)
     return special_entr_func(A)

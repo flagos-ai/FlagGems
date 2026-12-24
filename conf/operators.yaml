@@ -23112,7 +23112,7 @@ ops:
   stages:
   - alpha: '5.5'
 - id: special_entr_backward
-  description: First-order gradient of torch.special.entr through autograd.
+  description: First and second derivatives of torch.special.entr through autograd.
   for:
   - special_entr
   labels:
