@@ -31,37 +31,33 @@ def _product_gradient_short_row(
     ORS: tl.constexpr,
     GLOBAL: tl.constexpr,
     REDUCE_BLOCK: tl.constexpr,
-    OUT_BLOCK: tl.constexpr,
 ):
-    # For short single rows, independent exclusive products avoid the
-    # cross-lane scan and its scratch handoff. Bound the quadratic work
-    # via the host's short-row geometry, not a particular input value.
-    out_col = tl.program_id(0) * OUT_BLOCK + tl.arange(0, OUT_BLOCK)
-    safe_out = tl.minimum(out_col, N - 1)
-    out_offset = linear_offset(safe_out, RSH, ORS)
-    out_mask = out_col < N
+    # One program owns one output. A scalar pointer/store and 1-D reductions
+    # avoid the XPU layout conversion between a reducing 2-D tile and a
+    # non-reducing output vector. There is no inter-program scratch.
+    out_col = tl.program_id(0).to(tl.int64)
+    out_offset = linear_offset(out_col, RSH, ORS)
     dtype: tl.constexpr = X.dtype.element_ty
     zeros = tl.load(ZEROS)
     g = tl.load(G).to(tl.float32)
-    if zeros == 0:
-        y = tl.load(Y).to(tl.float32)
-        x = tl.load(X + linear_offset(safe_out, RSH, XRS)).to(tl.float32)
-        ratio = (y / x).to(dtype).to(tl.float32)
-        tl.store(OUT + out_offset, g * ratio, out_mask)
-    elif GLOBAL and zeros > 1:
-        tl.store(OUT + out_offset, 0, out_mask)
-    else:
-        col = tl.arange(0, REDUCE_BLOCK)
-        safe_col = tl.minimum(col, N - 1)
-        x = tl.load(X + linear_offset(safe_col, RSH, XRS)).to(tl.float32)
-        valid = col < N
-        left_values = tl.where(
-            valid[None, :] & (col[None, :] < out_col[:, None]), x[None, :], 1.0
-        )
-        right_values = tl.where(
-            valid[None, :] & (col[None, :] > out_col[:, None]), x[None, :], 1.0
-        )
-        left = tl.reduce(left_values, 1, reduce_mul).to(dtype).to(tl.float32)
-        right = tl.reduce(right_values, 1, reduce_mul).to(dtype).to(tl.float32)
-        derivative = (left * right).to(dtype).to(tl.float32)
-        tl.store(OUT + out_offset, g * derivative, out_mask)
+    # XPU lowers the vector reductions in the top-level program body.
+    # A runtime if around tt.reduce is unsupported by this backend.
+    col = tl.arange(0, REDUCE_BLOCK).to(tl.int64)
+    safe_col = tl.minimum(col, N - 1)
+    x = tl.load(X + linear_offset(safe_col, RSH, XRS)).to(tl.float32)
+    valid = col < N
+    left_values = tl.where(valid & (col < out_col), x, 1.0)
+    right_values = tl.where(valid & (col > out_col), x, 1.0)
+    left = tl.reduce(left_values, 0, reduce_mul).to(dtype).to(tl.float32)
+    right = tl.reduce(right_values, 0, reduce_mul).to(dtype).to(tl.float32)
+    derivative = (left * right).to(dtype).to(tl.float32)
+    zero_result = g * derivative
+    if GLOBAL:
+        zero_result = tl.where(zeros > 1, 0.0, zero_result)
+
+    y = tl.load(Y).to(tl.float32)
+    value = tl.load(X + linear_offset(out_col, RSH, XRS)).to(tl.float32)
+    denominator = tl.where(zeros == 0, value, 1.0)
+    ratio = (y / denominator).to(dtype).to(tl.float32)
+    result = tl.where(zeros == 0, g * ratio, zero_result)
+    tl.store(OUT + out_offset, result)
