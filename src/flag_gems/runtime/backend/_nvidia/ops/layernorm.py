@@ -54,7 +54,6 @@ from typing import Optional, Sequence, Tuple
 
 import torch
 import triton
-
 from flag_gems import runtime
 from flag_gems.ops.layernorm import (
     layer_norm_loop_kernel,

@@ -18,7 +18,6 @@ import logging
 import torch
 import triton
 import triton.language as tl
-
 from flag_gems.ops.mean import _mean_dtype
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
@@ -28,12 +27,14 @@ from flag_gems.utils.complex_reduction import complex_reduction
 from ..utils.block_size_utils import get_block_size_1d
 from .sum import (
     _TLE_ACC_DTYPE,
+    _TLE_CORE_NUM,
     _TLE_FLAT_COLS,
     _TLE_FLAT_ONESHOT,
     _flat_partials_kernel,
     _npo2,
     _resolve_acc_dtype,
     _sum_row_pointer,
+    _tle_row_geom,
     _tle_sum_flat,
 )
 from .sum import sum_dim as _sum_dim_tle
@@ -275,8 +276,24 @@ def mean_dim(x, dim, keepdim=False, *, dtype=None):
     # aten call.  Anything outside the gate below falls through to the original
     # path, unchanged.
     if len(dim) == 1 and x.is_contiguous() and x.dtype in _TLE_FAST_DTYPES:
-        N_tle = shape[dim[0]]
-        if N_tle > 1 and x.numel() // N_tle > 1:
+        d_norm = dim[0] % x.ndim
+        N_tle = shape[d_norm]
+        M_tle = x.numel() // N_tle
+        K_tle = 1
+        for _s in shape[d_norm + 1 :]:
+            K_tle *= _s
+        # _tle_sum_row_kernel faults (-714) when M_tle is not a multiple of its
+        # XBLOCK on Kunlunxin XPU, and _tle_sum_mid only handles K_tle >= _TLE_CORE_NUM.
+        # Keep incompatible shapes on mean_dim_kernel so they never poison XPU context.
+        use_tle_mid = (
+            d_norm != x.ndim - 1
+            and K_tle >= _TLE_CORE_NUM
+            and M_tle >= 4 * _TLE_CORE_NUM
+        )
+        use_tle_row = (
+            M_tle > 1 and M_tle % _tle_row_geom(M_tle, N_tle, x.element_size())[0] == 0
+        )
+        if N_tle > 1 and M_tle > 1 and (use_tle_mid or use_tle_row):
             try:
                 # One launch total: `scale` is folded into the sum kernel before its
                 # store, so `mean = sum * (1/N)` needs no second elementwise op. That

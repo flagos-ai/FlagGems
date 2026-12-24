@@ -18,8 +18,6 @@ import math
 import torch
 import triton
 import triton.language as tl
-from triton.experimental.tle.language import dsa
-
 from flag_gems.ops.layernorm import layer_norm as common_layer_norm
 from flag_gems.ops.layernorm import (
     layer_norm_loop_kernel,
@@ -31,6 +29,7 @@ from flag_gems.runtime.backend._ascend.utils import CORE_NUM
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.libentry import LibEntry
 from flag_gems.utils.reduction_helpers import fill_scalar_
+from triton.experimental.tle.language import dsa
 
 from .mm import _blockified
 

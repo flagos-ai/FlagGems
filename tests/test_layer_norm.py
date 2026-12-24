@@ -14,11 +14,10 @@
 
 import math
 
+import flag_gems
 import pytest
 import torch
 import torch.nn.functional as F
-
-import flag_gems
 
 from . import accuracy_utils as utils
 from . import conftest as cfg

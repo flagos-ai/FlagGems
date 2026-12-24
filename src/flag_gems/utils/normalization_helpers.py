@@ -15,7 +15,6 @@
 """Public RMS norm argument normalization shared by vendor entry points."""
 
 import torch
-
 from flag_gems.utils.reduction_helpers import accumulation_dtype, fill_scalar_
 
 

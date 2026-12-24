@@ -19,7 +19,6 @@ import math
 import torch
 import triton
 import triton.language as tl
-
 from flag_gems.ops.rms_norm import rms_norm as default_rms_norm
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry

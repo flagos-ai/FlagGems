@@ -13,12 +13,14 @@
 # limitations under the License.
 
 import logging
-import math
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
+from flag_gems.ops.arange import _prepare_arange_args
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 
@@ -42,28 +44,37 @@ def arange_start(
     start, end, step=1, *, dtype=None, layout=None, device=None, pin_memory=None
 ):
     logger.debug("GEMS_METAX ARANGE")
-    if dtype is torch.int64:
-        sgn = (step > 0) - (step < 0)
-        size = int((end - start + step - sgn) // step)
-    else:
-        size = int(math.ceil((end - start) / step))
+    start, end, step, size, dtype = _prepare_arange_args(start, end, step, dtype)
 
     BLOCK_SIZE = 1024
     grid = triton.cdiv(size, BLOCK_SIZE)
 
-    if dtype is None:
-        dtype = torch.int64
+    if dtype == torch.float64:
+        from flag_gems.ops.arange import arange_start as common_arange_start
+
+        return common_arange_start(
+            start,
+            end,
+            step,
+            dtype=dtype,
+            layout=layout,
+            device=device,
+            pin_memory=pin_memory,
+        )
 
     if pin_memory is None:
         pin_memory = False
 
     if device is None:
         device = (
-            device.name
+            runtime.device.name
         )  # Note(Zhengzekang): Torch default value is CPU, but triton is target to GPU.
 
     result = torch.empty((size,), device=device, dtype=dtype, pin_memory=pin_memory)
-    arange_func[grid,](result, start, end, step, size, BLOCK_SIZE)
+    if size == 0:
+        return result
+    with torch_device_fn.device(result.device):
+        arange_func[grid,](result, start, end, step, size, BLOCK_SIZE)
     return result
 
 

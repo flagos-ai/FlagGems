@@ -16,11 +16,10 @@ import math
 import os
 from contextlib import contextmanager
 
+import flag_gems
 import numpy as np
 import pytest
 import torch
-
-import flag_gems
 
 from . import accuracy_utils as utils
 from . import conftest as cfg

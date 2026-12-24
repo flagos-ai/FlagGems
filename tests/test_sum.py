@@ -651,10 +651,7 @@ def test_reduction_half_partial_accumulation(name, values):
     x = torch.tensor(values, dtype=torch.float16, device=flag_gems.device)
     expected = getattr(torch, name)(x.cpu())
     utils.gems_assert_close(
-        getattr(flag_gems, name)(x).cpu(),
-        expected,
-        expected.dtype,
-        torch_tolerances=(None, None),
+        getattr(flag_gems, name)(x).cpu(), expected, expected.dtype, atol=1e-5
     )
 
 
@@ -676,9 +673,7 @@ def test_reduction_sum_out_resize_and_stride(dim, empty):
         actual = flag_gems.sum_dim_out(x, dim=dim, out=out)
         assert torch.all(backing[:, 0].cpu() == -17)
     assert actual is out
-    utils.gems_assert_close(
-        out.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
-    )
+    utils.gems_assert_close(out.cpu(), expected, expected.dtype, atol=1e-5)
 
 
 @pytest.mark.sum_dim
@@ -690,12 +685,9 @@ def test_reduction_empty_reduction_identity(name, shape, dim):
     x = torch.empty(shape, device=flag_gems.device)
     expected = getattr(torch, name)(x.cpu(), dim=dim)
     actual = getattr(flag_gems, name + "_dim")(x, dim=dim)
+    atol = 1e-7 if expected.dtype == torch.float64 else 1e-5
     utils.gems_assert_close(
-        actual.cpu(),
-        expected,
-        expected.dtype,
-        equal_nan=True,
-        torch_tolerances=(None, None),
+        actual.cpu(), expected, expected.dtype, equal_nan=True, atol=atol
     )
 
 
@@ -742,11 +734,7 @@ def test_review_reduction_complex_public_contract(
         actual = getattr(torch, name)(x, **kwargs)
     assert calls == [True]
     utils.gems_assert_close(
-        actual.cpu(),
-        expected,
-        expected.dtype,
-        equal_nan=True,
-        torch_tolerances=(None, None),
+        actual.cpu(), expected, expected.dtype, equal_nan=True, atol=1e-5
     )
 
 
@@ -775,15 +763,13 @@ def test_review_sum_complex_out_public(dim):
             overload(x, out=out) if dim is None else overload(x, dim, False, out=out)
         )
     assert actual is out
-    utils.gems_assert_close(
-        actual.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
-    )
+    utils.gems_assert_close(actual.cpu(), expected, expected.dtype, atol=1e-5)
     if dim is not None:
         utils.gems_assert_close(
             backing[:, 0].cpu(),
             torch.full((2,), -17 + 3j, dtype=torch.complex64),
             backing.dtype,
-            torch_tolerances=(None, None),
+            atol=1e-5,
         )
 
 
@@ -810,6 +796,11 @@ def test_sum_dim_out_preserves_strided_buffer(shape, dim):
 
 
 def _bool_reduction_reference(op, inp, *args, **kwargs):
+    if flag_gems.vendor_name == "kunlunxin" and kwargs.get("dtype") is torch.bool:
+        # Native XPU rejects an explicit bool reduction dtype. Keep the device
+        # result and use the corresponding CPU ATen operation as its reference.
+        expected = op(inp.cpu(), *args, **kwargs)
+        return expected if utils.TO_CPU else expected.to(inp.device)
     try:
         expected = op(inp, *args, **kwargs)
     except RuntimeError as exc:
@@ -879,6 +870,34 @@ def test_explicit_bool_sum_across_tiles(width, dim):
     utils.gems_assert_equal(count, expected_count)
 
 
+@pytest.mark.sum_dim
+@pytest.mark.sum_dim_out
+@pytest.mark.skipif(not utils.complex_is_supported, reason="Complex storage required")
+def test_explicit_bool_sum_complex_raw_storage():
+    # Two non-zero elements must produce byte 1, and 256 must not wrap to 0.
+    data = torch.zeros((6, 513), dtype=torch.complex64)
+    data[0, :256] = 1j
+    data[1, ::512] = 1j
+    data[2, -1] = complex(0, float("nan"))
+    data[3, 0] = complex(float("nan"), 0)
+    data[4, :512] = 0.25
+    expected = torch.sum(data, dim=1, dtype=torch.bool)
+    inp = data.to(flag_gems.device)
+    bank = torch.ones((6, 3), dtype=torch.bool, device=inp.device)
+    out = bank[:, 1]
+    with utils.scoped_reduction_registration("sum_dim", "sum_dim_out"):
+        keys = flag_gems.all_registered_keys()
+        assert "sum.dim_IntList" in keys and "sum.IntList_out" in keys
+        result = torch.sum(inp, dim=1, dtype=torch.bool)
+        returned = torch.ops.aten.sum.IntList_out(inp, [1], False, out=out)
+    assert result.dtype == torch.bool
+    assert returned is out
+    utils.gems_assert_equal(result.view(torch.uint8).cpu(), expected.view(torch.uint8))
+    reference = torch.ones((6, 3), dtype=torch.bool)
+    reference[:, 1] = expected
+    utils.gems_assert_equal(bank.view(torch.uint8).cpu(), reference.view(torch.uint8))
+
+
 @pytest.mark.sum_dim_out
 def test_explicit_bool_sum_strided_out():
     inp = torch.full((2, 256), 0.25, device=flag_gems.device)
@@ -893,3 +912,92 @@ def test_explicit_bool_sum_strided_out():
     assert actual is out
     utils.gems_assert_equal(out, expected)
     utils.gems_assert_equal(backing[:, 0], torch.zeros_like(expected))
+
+
+@pytest.mark.sum
+@pytest.mark.sum_dim_out
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+@pytest.mark.parametrize("dtype", [torch.int64, torch.int32, torch.bool])
+def test_evas_sum_float_to_integer(dtype):
+    src = torch.tensor([[0.6, 0.6], [-1.9, 3.1]])
+    x = src.to(flag_gems.device)
+    utils.gems_assert_equal(flag_gems.sum(x, dtype=dtype), src.sum(dtype=dtype))
+    out = torch.empty(2, dtype=dtype, device=x.device)
+    result = flag_gems.sum_dim_out(x, 1, out=out)
+    assert result is out
+    utils.gems_assert_equal(out, src.sum(1, dtype=dtype))
+
+
+@pytest.mark.sum_out
+@pytest.mark.sum_dim_out
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+def test_evas_sum_out_bool_and_int_contract():
+    device = flag_gems.device
+    m_cpu = torch.tensor([[True, True, False], [True, True, True]], dtype=torch.bool)
+    expected = torch.tensor([2, 3], dtype=torch.int64)
+    m = m_cpu.to(device)
+
+    # Empty out tensor must resize to (2,) with exact int64 counts.
+    out_empty = torch.empty(0, dtype=torch.int64, device=device)
+    ret = flag_gems.sum_dim_out(m, -1, out=out_empty)
+    assert ret is out_empty
+    assert out_empty.shape == (2,)
+    assert out_empty.dtype == torch.int64
+    assert torch.equal(out_empty.cpu(), expected)
+
+    # Wrong-shaped (2, 2) out must resize to (2,), not broadcast to two rows.
+    out_wrong = torch.full((2, 2), -1, dtype=torch.int64, device=device)
+    ret = flag_gems.sum_dim_out(m, -1, out=out_wrong)
+    assert ret is out_wrong
+    assert out_wrong.shape == (2,)
+    assert torch.equal(out_wrong.cpu(), expected)
+
+    # Non-contiguous strided out preserves strides and untouched memory.
+    base = torch.full((5,), -7, dtype=torch.int64, device=device)
+    out_nc = base[::2][:2]
+    ret = flag_gems.sum_dim_out(m, -1, out=out_nc)
+    assert ret is out_nc
+    assert out_nc.shape == (2,)
+    assert out_nc.stride() == (2,)
+    assert torch.equal(out_nc.cpu(), expected)
+    assert base.cpu().tolist() == [2, -7, 3, -7, -7]
+
+    # Implicit dtype honors out.dtype; explicit mismatch fails without resizing.
+    out_i32 = torch.empty(0, dtype=torch.int32, device=device)
+    ret = flag_gems.sum_dim_out(m, -1, out=out_i32)
+    assert ret is out_i32
+    assert out_i32.shape == (2,)
+    assert out_i32.dtype == torch.int32
+    assert out_i32.cpu().tolist() == [2, 3]
+
+    out_bad_dtype = torch.empty((2, 2), dtype=torch.int64, device=device)
+    with pytest.raises(RuntimeError):
+        flag_gems.sum_dim_out(m, -1, dtype=torch.int32, out=out_bad_dtype)
+    assert out_bad_dtype.shape == (2, 2)
+
+    out_cpu = torch.empty((2, 2), dtype=torch.int64)
+    with pytest.raises(RuntimeError):
+        flag_gems.sum_dim_out(m, -1, out=out_cpu)
+    assert out_cpu.shape == (2, 2)
+
+    # Scalar sum_out with empty and wrong-shape out.
+    out_s0 = torch.empty(0, dtype=torch.int64, device=device)
+    assert flag_gems.sum_out(m, out=out_s0) is out_s0
+    assert out_s0.shape == ()
+    assert out_s0.cpu().item() == 5
+
+    out_s1 = torch.empty((2, 2), dtype=torch.int64, device=device)
+    assert flag_gems.sum_out(m, out=out_s1) is out_s1
+    assert out_s1.shape == ()
+    assert out_s1.cpu().item() == 5
+
+    # Aliased out (both resizing self-out and overlapping slice out).
+    x_alias = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int64, device=device)
+    assert flag_gems.sum_dim_out(x_alias, -1, out=x_alias) is x_alias
+    assert x_alias.shape == (2,)
+    assert x_alias.cpu().tolist() == [6, 15]
+
+    x_alias2 = torch.tensor([[1, 2], [3, 4]], dtype=torch.int64, device=device)
+    row0 = x_alias2[0]
+    assert flag_gems.sum_dim_out(x_alias2, -1, out=row0) is row0
+    assert row0.cpu().tolist() == [3, 7]
