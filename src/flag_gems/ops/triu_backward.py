@@ -30,11 +30,9 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import device, torch_device_fn
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
-
-_GRID_LIMIT = 65535 if device.vendor_name == "ascend" else None
 
 
 def _num_sm(device) -> int:
@@ -63,7 +61,6 @@ def _triu_bwd_rows_kernel(
     BLOCK_N: tl.constexpr,
     NUM_C: tl.constexpr,
     I64: tl.constexpr,
-    GRID_STRIDE: tl.constexpr,
 ):
     """Contiguous case: flat (R, N) view, `ROWS` rows per program.
 
@@ -87,52 +84,44 @@ def _triu_bwd_rows_kernel(
     # "invalid argument". gridDim.x allows 2**31-1 programs, so the row block is
     # decomposed here instead (cf. ``col2im_backward._tile_kernel``); the column
     # block varies fastest so consecutive programs still share a row band.
-    first_pid = tl.program_id(0)
-    step = tl.num_programs(0)
-    total = tl.cdiv(R.to(tl.int64) if I64 else R, ROWS) * NUM_C
-    for iteration in range(tl.cdiv(total - first_pid, step) if GRID_STRIDE else 1):
-        pid = first_pid + iteration * step
-        pid_c = pid % NUM_C
-        pid_r = pid // NUM_C
+    pid = tl.program_id(0)
+    pid_c = pid % NUM_C
+    pid_r = pid // NUM_C
 
-        c0 = pid_c * BLOCK_N
-        c1 = c0 + BLOCK_N
-        cols = c0 + tl.arange(0, BLOCK_N)
-        if I64:
-            cols = cols.to(tl.int64)
-        cin = c1 <= N
+    c0 = pid_c * BLOCK_N
+    c1 = c0 + BLOCK_N
+    cols = c0 + tl.arange(0, BLOCK_N)
+    if I64:
+        cols = cols.to(tl.int64)
+    cin = c1 <= N
 
-        r0 = pid_r * ROWS
-        for k in tl.static_range(ROWS):
-            r = r0 + k
-            if r < R:
-                i = r % M
-                lo = i + DIAG
-                lo = tl.minimum(tl.maximum(lo, 0), N)
-                if I64:
-                    off = r.to(tl.int64) * N + cols
+    r0 = pid_r * ROWS
+    for k in tl.static_range(ROWS):
+        r = r0 + k
+        if r < R:
+            i = r % M
+            lo = i + DIAG
+            lo = tl.minimum(tl.maximum(lo, 0), N)
+            if I64:
+                off = r.to(tl.int64) * N + cols
+            else:
+                off = r * N + cols
+            if c1 <= lo:
+                z = tl.zeros([BLOCK_N], dtype=o_ptr.dtype.element_ty)
+                if cin:
+                    tl.store(o_ptr + off, z)
                 else:
-                    off = r * N + cols
-                if c1 <= lo:
-                    z = tl.zeros([BLOCK_N], dtype=o_ptr.dtype.element_ty)
-                    if cin:
-                        tl.store(o_ptr + off, z)
-                    else:
-                        tl.store(o_ptr + off, z, mask=cols < N)
-                elif c0 >= lo:
-                    if cin:
-                        tl.store(o_ptr + off, tl.load(g_ptr + off))
-                    else:
-                        m = cols < N
-                        tl.store(
-                            o_ptr + off, tl.load(g_ptr + off, mask=m, other=0), mask=m
-                        )
+                    tl.store(o_ptr + off, z, mask=cols < N)
+            elif c0 >= lo:
+                if cin:
+                    tl.store(o_ptr + off, tl.load(g_ptr + off))
                 else:
                     m = cols < N
-                    mm = m & (cols >= lo)
-                    tl.store(
-                        o_ptr + off, tl.load(g_ptr + off, mask=mm, other=0), mask=m
-                    )
+                    tl.store(o_ptr + off, tl.load(g_ptr + off, mask=m, other=0), mask=m)
+            else:
+                m = cols < N
+                mm = m & (cols >= lo)
+                tl.store(o_ptr + off, tl.load(g_ptr + off, mask=mm, other=0), mask=m)
 
 
 @triton.jit
@@ -158,41 +147,36 @@ def _triu_bwd_strided_kernel(
     ST4,
     ST5,
     ST6,
-    total,
     NDIM: tl.constexpr,
     BLOCK_N: tl.constexpr,
     NUM_C: tl.constexpr,
-    GRID_STRIDE: tl.constexpr,
 ):
     """General strided fallback.  pid_r enumerates the flattened
     (leading dims, M) index space; the leading-dim offset is resolved once per
     program from the scalar program id, so per-element work stays one strided
     load plus one contiguous store into the dense output."""
     # Fold column blocks into grid.x to avoid the 65535 limit on grid.y.
+    pid = tl.program_id(0)
+    pid_r = (pid // NUM_C).to(tl.int64)
+    # Even a small view can span more than 2**31 elements with a large SCOL.
+    pid_c = (pid % NUM_C).to(tl.int64)
+
+    i = pid_r % M
+    rem = pid_r // M
+    base = i * SROW
+
     sh = [SH0, SH1, SH2, SH3, SH4, SH5, SH6]
     st = [ST0, ST1, ST2, ST3, ST4, ST5, ST6]
-    first_pid = tl.program_id(0)
-    step = tl.num_programs(0)
-    for iteration in range(tl.cdiv(total - first_pid, step) if GRID_STRIDE else 1):
-        pid = first_pid + iteration * step
-        pid_r = (pid // NUM_C).to(tl.int64)
-        # Even a small view can span more than 2**31 elements with a large SCOL.
-        pid_c = (pid % NUM_C).to(tl.int64)
+    for d in tl.static_range(NDIM - 2, 0, -1):
+        idx = rem % sh[d - 1]
+        rem = rem // sh[d - 1]
+        base = base + idx * st[d - 1]
 
-        i = pid_r % M
-        rem = pid_r // M
-        base = i * SROW
-
-        for d in tl.static_range(NDIM - 2, 0, -1):
-            idx = rem % sh[d - 1]
-            rem = rem // sh[d - 1]
-            base = base + idx * st[d - 1]
-
-        cols = pid_c * BLOCK_N + tl.arange(0, BLOCK_N)
-        inb = cols < N
-        m = inb & ((cols - i) >= DIAG)
-        val = tl.load(g_ptr + base + cols * SCOL, mask=m, other=0)
-        tl.store(o_ptr + pid_r * N + cols, val, mask=inb)
+    cols = pid_c * BLOCK_N + tl.arange(0, BLOCK_N)
+    inb = cols < N
+    m = inb & ((cols - i) >= DIAG)
+    val = tl.load(g_ptr + base + cols * SCOL, mask=m, other=0)
+    tl.store(o_ptr + pid_r * N + cols, val, mask=inb)
 
 
 def _pad7(seq, pad):
@@ -226,13 +210,17 @@ def _plan(n_elem, n, n_rows, n_sm):
 
 
 def _launch_rows(g, out, M, N, diag, R, n_elem, n_sm):
-    """Fold the grid onto x and cap it at Ascend's coreDim limit."""
+    """Launch ``_triu_bwd_rows_kernel`` with the whole grid folded onto x.
+
+    ``gridDim.y`` caps at 65535 and ``cdiv(R, ROWS)`` easily exceeds that, so the
+    row-block axis is folded into ``gridDim.x`` (which allows 2**31-1 programs)
+    and decomposed in the kernel; ``NUM_C`` is the divisor it divides back out.
+    """
     block_n, rows, warps = _plan(n_elem, N, R, n_sm)
     num_c = triton.cdiv(N, block_n)
-    total = num_c * triton.cdiv(R, rows)
-    launched = total if _GRID_LIMIT is None else min(total, _GRID_LIMIT)
+    grid = (num_c * triton.cdiv(R, rows),)
     with torch_device_fn.device(g.device):
-        _triu_bwd_rows_kernel[(launched,)](
+        _triu_bwd_rows_kernel[grid](
             g,
             out,
             M,
@@ -243,7 +231,6 @@ def _launch_rows(g, out, M, N, diag, R, n_elem, n_sm):
             BLOCK_N=block_n,
             NUM_C=num_c,
             I64=n_elem > 2**31,
-            GRID_STRIDE=launched < total,
             num_warps=warps,
             num_stages=1,
         )
@@ -292,10 +279,8 @@ def triu_backward(
     std = _pad7(stride[:-2], 0)
     block_n, _, warps = _plan(n_elem, N, R, n_sm)
     num_c = triton.cdiv(N, block_n)
-    total = R * num_c
-    launched = total if _GRID_LIMIT is None else min(total, _GRID_LIMIT)
     with torch_device_fn.device(g.device):
-        _triu_bwd_strided_kernel[(launched,)](
+        _triu_bwd_strided_kernel[(R * num_c,)](
             g,
             out,
             M,
@@ -305,11 +290,9 @@ def triu_backward(
             scol,
             *shp,
             *std,
-            total,
             NDIM=len(shape),
             BLOCK_N=block_n,
             NUM_C=num_c,
-            GRID_STRIDE=launched < total,
             num_warps=warps,
             num_stages=1,
         )
