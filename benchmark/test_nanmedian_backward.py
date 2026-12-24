@@ -134,7 +134,6 @@ class BackwardBenchmark(base.Benchmark):
         return (args, kwargs)
 
 
-@pytest.mark.nanmedian
 @pytest.mark.nanmedian_backward
 def test_backward():
     BackwardBenchmark("nanmedian_backward").run()

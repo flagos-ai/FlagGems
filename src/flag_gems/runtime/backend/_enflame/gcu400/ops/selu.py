@@ -117,7 +117,7 @@ def _choose_block(N_total, itemsize):
 
 
 def selu(*args, **kwargs):
-    logger.debug("GEMS_ENFLAME SELU")
+    logger.debug("GEMS_ENFLAME_GCU400 SELU")
     x = None
     if len(args) > 0:
         x = args[0]

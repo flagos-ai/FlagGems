@@ -1,14 +1,75 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
 import triton
 import triton.language as tl
+from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.ops.copysign_ import copysign_ as _generic_copysign_
 from flag_gems.utils import libentry
+
+from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 
 _INT_VIEW = {2: torch.int16, 4: torch.int32, 8: torch.int64}
+_FAST_DTYPES = {torch.float16, torch.bfloat16, torch.float32}
+
+config_ = CodeGenConfig(
+    512,
+    (65536, 65536, 65536),
+    32,
+    True,
+    prefer_1d_tile=True,
+    buffer_size_limit=2048,
+    isCloseVectorization=True,
+    kunlunAutoGrid=True,
+    unroll_num=8,
+)
+
+
+@triton.jit
+def _sign_f32(a, b):
+    # Same-width fp32 -> int32 bitcast only; u16 bitcasts trip
+    # TritonXPUDtypeConvert on this backend.
+    af = tl.abs(a.to(tl.float32))
+    bneg = b.to(tl.float32).to(tl.int32, bitcast=True) < 0
+    return tl.where(bneg, -af, af)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, True],
+    promotion_methods=[(0, 1, "DEFAULT")],
+    config=config_,
+)
+@triton.jit
+def copysign_inplace_func(input, other):
+    return _sign_f32(input, other).to(input.dtype)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, False],
+    promotion_methods=[(0, 1, "DEFAULT")],
+    config=config_,
+)
+@triton.jit
+def copysign_inplace_func_scalar(input, other):
+    # Python scalar `other`; -0.0 is negative through its sign bit.
+    return _sign_f32(input, other).to(input.dtype)
 
 
 @libentry()
@@ -75,10 +136,23 @@ def _copysign_run(input, other):
 def copysign_(input, other):
     """In-place copysign specialized for XPU: integer sign-bit kernel."""
     logger.debug("GEMS_KUNLUNXIN COPYSIGN_")
-    if not input.is_contiguous() or not other.is_contiguous():
-        input_c = input.contiguous()
-        other_c = other.contiguous()
-        _copysign_run(input_c, other_c)
-        input.copy_(input_c)
-        return input
-    return _copysign_run(input, other)
+    if input.dtype not in _FAST_DTYPES:
+        # fp64/integral in-place: keep the generic contract (integral raises).
+        return _generic_copysign_(input, other)
+    if (
+        isinstance(other, torch.Tensor)
+        and other.shape == input.shape
+        and input.is_contiguous()
+        and other.is_contiguous()
+    ):
+        return _copysign_run(input, other)
+
+    # Scalar / broadcast / non-contiguous operand: pointwise fallback with the
+    # same KLX-safe fp32 sign test. The fixed-CTA kernel can only index
+    # identical flat shapes.
+    if isinstance(other, torch.Tensor):
+        oth = other if other.dtype == input.dtype else other.to(input.dtype)
+        copysign_inplace_func(input, oth, out0=input)
+    else:
+        copysign_inplace_func_scalar(input, other, out0=input)
+    return input

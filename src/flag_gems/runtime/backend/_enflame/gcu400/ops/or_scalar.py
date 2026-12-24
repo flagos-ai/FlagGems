@@ -33,5 +33,5 @@ def or_scalar(self, other):
     top-level name (``gcu400.ops...``), so
     tests/accuracy_utils.gems_log_prefix derives "GEMS" for this module.
     """
-    logger.debug("GEMS_ENFLAME OR_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 OR_SCALAR")
     return bitwise_or_scalar(self, other)

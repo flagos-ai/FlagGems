@@ -220,7 +220,7 @@ def _assemble(crow, col, values, size, dtype):
 
 def sparse_csr_prod(self, dim, keepdim=False, *, dtype=None):
     """Multiply a sparse CSR tensor along ``dim``, returning sparse CSR."""
-    logger.debug("GEMS_ENFLAME SPARSE_CSR_PROD")
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_CSR_PROD")
     if self.layout != torch.sparse_csr:
         raise RuntimeError("_sparse_csr_prod expects a sparse CSR input")
     if not keepdim:
@@ -337,7 +337,7 @@ def sparse_csr_prod(self, dim, keepdim=False, *, dtype=None):
 
 def sparse_csr_prod_out(self, dim, keepdim=False, *, dtype=None, out):
     """Out form: rewrite ``out`` with the reduced descriptor and return it."""
-    logger.debug("GEMS_ENFLAME SPARSE_CSR_PROD OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_CSR_PROD OUT")
     built = sparse_csr_prod(self, dim, keepdim, dtype=dtype)
     # ``copy_`` between compressed tensors requires an identical stored-element
     # count; anything else raises exactly like the native out kernel.

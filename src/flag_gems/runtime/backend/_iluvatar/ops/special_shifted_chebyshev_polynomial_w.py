@@ -49,7 +49,7 @@ def shifted_chebyshev_polynomial_w_kernel(x, n):
 
 
 def special_shifted_chebyshev_polynomial_w(x: torch.Tensor, n: torch.Tensor):
-    logger.debug("ILUVATAR GEMS SPECIAL_SHIFTED_CHEBYSHEV_POLYNOMIAL_W")
+    logger.debug("GEMS_ILUVATAR SPECIAL_SHIFTED_CHEBYSHEV_POLYNOMIAL_W")
     if torch.any(n > 19):
         raise ValueError(
             "n must be <= 19, got values up to {}. "
