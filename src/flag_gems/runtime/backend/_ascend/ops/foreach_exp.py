@@ -20,7 +20,11 @@ rides the shared ``c_exp`` body.  This also removes the generic executor's
 compile failure for the bool/complex cases.
 """
 
+import logging
+
 from ._foreach_unary_fused import OP_EXP, _run, _Spec
+
+logger = logging.getLogger(__name__)
 
 _SPEC = _Spec(
     OP_EXP,
@@ -33,6 +37,7 @@ _SPEC = _Spec(
 
 
 def foreach_exp(self):
+    logger.debug("GEMS_ASCEND FOREACH_EXP")
     return _run(_SPEC, self, inplace=False)
 
 

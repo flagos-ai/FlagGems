@@ -101,7 +101,7 @@ def test__ctc_loss_backward_accuracy(T, N, S, C, dtype):
     gems_args, ref_args, _, _ = _make_case(T, N, S, C, dtype)
 
     ref_grad = torch.ops.aten._ctc_loss_backward(*ref_args, blank=0)
-    res_grad = flag_gems.ops._ctc_loss_backward(*gems_args, blank=0)
+    res_grad = flag_gems._ctc_loss_backward(*gems_args, blank=0)
 
     assert res_grad.shape == ref_grad.shape
     gems_assert_close(res_grad, ref_grad, dtype)
@@ -144,7 +144,7 @@ def test__ctc_loss_backward_zero_infinity(dtype):
         blank=0,
         zero_infinity=True,
     )
-    res_grad = flag_gems.ops._ctc_loss_backward(
+    res_grad = flag_gems._ctc_loss_backward(
         grad_output,
         log_probs,
         targets,
@@ -166,7 +166,7 @@ def test__ctc_loss_backward_tensor_overload(dtype):
     _, _, gems_args, ref_args = _make_case(20, 4, 8, 10, dtype)
 
     ref_grad = torch.ops.aten._ctc_loss_backward.Tensor(*ref_args, blank=0)
-    res_grad = flag_gems.ops._ctc_loss_backward(*gems_args, blank=0)
+    res_grad = flag_gems._ctc_loss_backward(*gems_args, blank=0)
 
     gems_assert_close(res_grad, ref_grad, dtype)
 
@@ -180,7 +180,7 @@ def test__ctc_loss_backward_out(dtype):
     torch.ops.aten._ctc_loss_backward.out(*ref_args, blank=0, out=ref_out)
 
     res_out = torch.empty_like(gems_args[1])
-    returned = flag_gems.ops._ctc_loss_backward_out(*gems_args, blank=0, out=res_out)
+    returned = flag_gems._ctc_loss_backward_out(*gems_args, blank=0, out=res_out)
 
     # the out variant must write in place and hand back the same tensor
     assert returned.data_ptr() == res_out.data_ptr()
@@ -198,7 +198,7 @@ def test__ctc_loss_backward_out_resize(dtype):
     torch.ops.aten._ctc_loss_backward.out(*ref_args, blank=0, out=ref_out)
 
     res_out = torch.empty(0, dtype=dtype, device=flag_gems.device)
-    flag_gems.ops._ctc_loss_backward_out(*gems_args, blank=0, out=res_out)
+    flag_gems._ctc_loss_backward_out(*gems_args, blank=0, out=res_out)
 
     assert res_out.shape == gems_args[1].shape
     gems_assert_close(res_out, ref_out, dtype)

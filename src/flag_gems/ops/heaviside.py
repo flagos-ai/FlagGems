@@ -23,7 +23,11 @@ from flag_gems.utils import pointwise_dynamic
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(is_tensor=[True, True], promotion_methods=[(0, 1, "INT_TO_FLOAT")])
+# ATen's heaviside preserves the common input dtype: TensorIterator runs it
+# without opmath, so int8/uint8 inputs yield int8/uint8 outputs (values must
+# therefore be integral and in-range, matching the native "heaviside is not
+# yet implemented for tensors with different dtypes" restriction).
+@pointwise_dynamic(is_tensor=[True, True], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def heaviside_func(x, values):
     zeros = x - x

@@ -39,9 +39,13 @@ and for non-overlapping-and-dense tensors (transposed dense views included) and
 is fully coalesced.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:  # Triton >= 3 dispatches libdevice per backend
     from triton.language.extra import libdevice
@@ -411,6 +415,7 @@ def _asin_many(ts, nums, is64):
 
 
 def foreach_asin_(self=None, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_ASIN_")
     tensors = self
     if tensors is None:
         tensors = kwargs.get("tensors", kwargs.get("input"))

@@ -33,6 +33,7 @@ def softshrink_backward_kernel(grad_output, self, lambd):
 
 
 def softshrink_backward(grad_output, self, lambd=0.5):
+    logger.debug("GEMS SOFTSHRINK_BACKWARD")
     from flag_gems.ops.softshrink import softshrink_backward as backward_impl
 
     return backward_impl(grad_output, self, lambd)

@@ -29,7 +29,7 @@ def ne_func(x, y):
 
 
 def ne(A, B):
-    logger.debug("GEMS_TSINGMICRO NE")
+    logger.debug("GEMS_TSINGMICRO_TX82 NE")
     return ne_func(A, B)
 
 

@@ -5,6 +5,14 @@ from . import base, consts
 
 
 class HeavisideBenchmark(base.GenericBenchmark):
+    def record_shapes(self, inp, values, *out):
+        variant = "out" if out else "default"
+        return {
+            "shape": list(inp.shape),
+            "variant": variant,
+            "baseline_key": f"{list(inp.shape)}:{variant}",
+        }
+
     def set_more_shapes(self):
         return None
 

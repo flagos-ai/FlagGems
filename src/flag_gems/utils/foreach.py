@@ -279,6 +279,14 @@ def _pick_block(
 
 _PACK_DTYPES = frozenset((torch.float16, torch.bfloat16))
 
+# A packed word is split by bitcasting a 16-bit value, which the XPU lowering
+# cannot carry for bf16 (``TritonXPUDtypeConvert`` fails with "Cannot bitcast
+# data-type of size 16 to data-type of size 32").  The four-wide kernels are
+# selected from ``_PACK_MIN_ELEMS`` upward, so bf16 must also be rejected here,
+# at the selection predicate, and not only in the in-kernel ``_PACK_BF16``
+# gate that the element-indexed kernels use.
+_PACK_BF16_OK = _runtime_device.vendor_name != "kunlunxin"
+
 # Below this element count the acceptance latency is host-bound, so the guard
 # below (one Python ``reduce`` over the metadata values, ~1.2us at this list
 # size) would show up as a regression rather than being hidden behind the
@@ -325,6 +333,8 @@ def _pack_ok(
     for dt in dtypes:
         if dt not in _PACK_DTYPES:
             return False
+        if dt is torch.bfloat16 and not _PACK_BF16_OK:
+            return False
     return not (reduce(or_, values, 0) & 7)
 
 
@@ -335,7 +345,7 @@ def _pack_ok(
 
 # Four-wide 16-bit access decodes bf16 words with ``tt.bitcast``; backends
 # whose lowering cannot carry a 16-bit bitcast keep the element-indexed body.
-_PACK_BF16 = tl.constexpr(_runtime_device.vendor_name != "kunlunxin")
+_PACK_BF16 = tl.constexpr(_PACK_BF16_OK)
 
 # A by-value scalar is cast inside the kernel with ``.to(S_DT)``, which for a
 # bf16 output is ``arith.truncf ... : f64 to bf16``.  Only the CUDA backend

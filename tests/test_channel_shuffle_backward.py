@@ -20,6 +20,27 @@ from torch.utils._python_dispatch import TorchDispatchMode
 import flag_gems
 
 from . import accuracy_utils as utils
+from .conftest import TO_CPU
+
+
+def _cpu_reference():
+    # ``--ref cpu`` is a test convention, not an automatic redirect: the
+    # reference graph has to be built on CPU explicitly.  Only the Kunlunxin
+    # path is changed -- elsewhere the on-device reference is kept as-is.
+    return TO_CPU and flag_gems.vendor_name == "kunlunxin"
+
+
+def _reference_leaf(t):
+    # Move the values to CPU first: a device->CPU ``copy_`` directly into a
+    # gapped (non-dense) CPU destination is unreliable on XPU and leaves stale
+    # elements.  Then re-apply the source layout on the CPU side so strided /
+    # channels_last inputs are not silently densified in the reference.
+    dense = t.to("cpu")
+    if tuple(dense.stride()) == tuple(t.stride()):
+        return dense
+    out = torch.empty_strided(t.size(), t.stride(), dtype=t.dtype, device="cpu")
+    out.copy_(dense)
+    return out
 
 
 def compare_gradients(
@@ -38,7 +59,11 @@ def compare_gradients(
         (*actual_out.shape, 2), device=actual_out.device, dtype=actual_out.dtype
     )[..., 1]
     actual = torch.autograd.grad(actual_out, inputs, grad)
-    expected = torch.autograd.grad(expected_out, refs, grad)
+    # Same upstream gradient values, on the reference's device.
+    ref_grad = (
+        grad if grad.device == expected_out.device else grad.to(expected_out.device)
+    )
+    expected = torch.autograd.grad(expected_out, refs, ref_grad)
     for got, want, source in zip(actual, expected, inputs):
         assert got.shape == source.shape
         assert got.dtype == source.dtype
@@ -71,7 +96,12 @@ def test_channel_shuffle_backward(dtype, shape, groups, layout):
     if layout == "channels_last" and len(shape) == 4:
         x = x.to(memory_format=torch.channels_last)
     x = x.detach().requires_grad_()
-    ref = x.detach().clone().requires_grad_()
+    if _cpu_reference():
+        # Independent CPU leaf with the same values, so the reference graph
+        # never goes through the device stack under test.
+        ref = _reference_leaf(x.detach()).requires_grad_()
+    else:
+        ref = x.detach().clone().requires_grad_()
     compare_gradients(
         flag_gems.channel_shuffle(x, groups),
         torch.channel_shuffle(ref, groups),

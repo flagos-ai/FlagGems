@@ -50,6 +50,7 @@ from .consts import (
 )
 from .gemm_shapes import blas_cases, input_metadata
 from .reference import reference_failure
+from .utils import randn, randn_like
 
 torch_backend_device = flag_gems.runtime.torch_backend_device
 torch_device_fn = flag_gems.runtime.torch_device_fn
@@ -71,6 +72,26 @@ else:
 # deliberately out of scope ("native skips RoPE for padded rows", ...). Such a
 # shape is not a missing baseline -- it must be skipped, not failed.
 _UNSUPPORTED_ROW_PREFIX = "baseline row is marked unsupported:"
+
+
+def measure_calls(fn, *, warmup_calls=0, repeat_calls=1):
+    """Synchronized wall-time sample with explicit counts, without calibration.
+
+    This is a readiness measurement, not headline kernel timing. In particular,
+    zero warmup and one repeat invokes fn exactly once on every backend.
+    """
+    if type(warmup_calls) is not int or warmup_calls < 0:
+        raise ValueError("warmup_calls must be a nonnegative integer")
+    if type(repeat_calls) is not int or repeat_calls < 1:
+        raise ValueError("repeat_calls must be a positive integer")
+    for _ in range(warmup_calls):
+        fn()
+    torch_device_fn.synchronize()
+    start = time.perf_counter()
+    for _ in range(repeat_calls):
+        fn()
+    torch_device_fn.synchronize()
+    return (time.perf_counter() - start) * 1000 / repeat_calls
 
 
 def get_iter_count(fn):
@@ -111,6 +132,7 @@ class Benchmark:
     # host-side view/metadata ops). --kernel-check records an exempt entry
     # instead of failing; it never fabricates an invoked kernel.
     kernel_check_exempt = False
+    hygon_native_cache_flush = False
     DEFAULT_METRICS = consts.DEFAULT_METRICS
     DEFAULT_DTYPES = consts.FLOAT_DTYPES
     DEFAULT_SHAPES = consts.DEFAULT_SHAPES
@@ -375,7 +397,7 @@ class Benchmark:
         xs = None
         if self.is_backward:
             out = fn()
-            dout = torch.randn_like(out)
+            dout = randn_like(out)
             # fn = lambda: out.backward(dout, retain_graph=True)
             xs = list(filter(lambda x: torch.is_tensor(x) and x.requires_grad, args))
             fn = lambda: torch.autograd.grad(
@@ -644,6 +666,14 @@ class Benchmark:
         Config.executed_case_ids.update(executed)
         return results
 
+    def _cache_flush_exclusions(self):
+        if self.op_name == "zero_":
+            return []
+        if vendor_name == "hygon" and self.hygon_native_cache_flush:
+            # Hygon's native zero_ redispatches to fill_ during cache flushing.
+            return ["zero_", "fill_scalar_", "fill_tensor_"]
+        return ["zero_"]
+
     def _candidate_call(self):
         """Resolve the same callable and dispatch scope for candidate-only modes."""
         if getattr(Config, "ref_as_candidate", False):
@@ -661,9 +691,7 @@ class Benchmark:
         dispatch = (
             nullcontext()
             if override is not None or self.gems_op
-            else flag_gems.use_gems(
-                exclude=[] if self.op_name == "zero_" else ["zero_"]
-            )
+            else flag_gems.use_gems(exclude=self._cache_flush_exclusions())
         )
         return op, dispatch, override is not None
 
@@ -1013,6 +1041,28 @@ class Benchmark:
                 break
         return executed
 
+    def _usable_latency(self, value, label, dtype):
+        """Return *value* if it is a real measurement, else None.
+
+        The Ascend profiler reports 0 when it collects no device-side kernel
+        time (``No profiling data on the device side``), and a wall clock can
+        round a sub-tick operator to 0 as well. Neither is a timing: dividing
+        by it raises ZeroDivisionError in the tflops metric and the
+        EPS-guarded speedup would report a bogus ratio. Such timings are
+        dropped so the dependent metrics stay unset and the benchmark run
+        completes normally.
+        """
+        if value is None:
+            return None
+        if math.isfinite(value) and value > 0.0:
+            return value
+        print(
+            f"\033[33mUNMEASURED\033[0m: Operator={self.op_name} dtype={dtype} "
+            f"{label}={value!r}; no usable timing was collected, dependent "
+            "metrics are left unset"
+        )
+        return None
+
     def _measure_input(self, input, case_id=None, dtype=None):
         metric = BenchmarkMetrics(case_id=case_id)
         # Attach profiling time-share metadata when --model-profile was
@@ -1073,6 +1123,12 @@ class Benchmark:
                             "Benchmark did not invoke the injected candidate"
                         )
                     metric.candidate_source = "override"
+            # A zero, negative or non-finite timing is not a measurement; see
+            # _usable_latency. Drop it before any ratio divides by it.
+            metric.latency = self._usable_latency(metric.latency, "latency", dtype)
+            metric.latency_base = self._usable_latency(
+                metric.latency_base, "latency_base", dtype
+            )
             if "speedup" in self.to_bench_metrics:
                 if metric.latency_base is not None and metric.latency is not None:
                     metric.speedup = (metric.latency_base + self.EPS) / (
@@ -1524,7 +1580,7 @@ class TexGluBackwardBenchmark(TexGluBenchmark):
             out_shape = list(shape)
             out_shape[-1] = out_shape[-1] // 2
 
-            grad_out = torch.randn(out_shape, dtype=dtype, device=self.device)
+            grad_out = randn(out_shape, dtype=dtype, device=self.device)
 
             yield grad_out, inp, None
 
@@ -1554,7 +1610,7 @@ class TexGluBackwardBenchmark(TexGluBenchmark):
         plan = case.builder_args[0]
         shape, grad_out_shape = plan.builder_args
         inp = generate_tensor_input(shape, case.dtype, self.device)
-        grad_out = torch.randn(grad_out_shape, dtype=case.dtype, device=self.device)
+        grad_out = randn(grad_out_shape, dtype=case.dtype, device=self.device)
         return grad_out, inp, plan.params["quantizer"]
 
     def get_tflops(self, op, *args, **kwargs):
@@ -1812,10 +1868,12 @@ class UnaryPointwiseBenchmark(Benchmark):
 
 
 class UnaryPointwiseOutBenchmark(UnaryPointwiseBenchmark):
+    output_dtype = None
+
     def get_input_iter(self, cur_dtype) -> Generator:
         for shape in self.shapes:
             inp = generate_tensor_input(shape, cur_dtype, self.device)
-            out = torch.empty_like(inp)
+            out = torch.empty_like(inp, dtype=self.output_dtype)
             yield inp, {"out": out}
 
     def supports_cases(self) -> bool:
@@ -1840,7 +1898,7 @@ class UnaryPointwiseOutBenchmark(UnaryPointwiseBenchmark):
     def build_inputs(self, case: BenchmarkCaseSpec):
         shape = case.builder_args[0].builder_args[0]
         inp = generate_tensor_input(shape, case.dtype, self.device)
-        out = torch.empty_like(inp)
+        out = torch.empty_like(inp, dtype=self.output_dtype)
         return inp, {"out": out}
 
 
@@ -1851,11 +1909,7 @@ class BoolUnaryPointwiseOutBenchmark(UnaryPointwiseOutBenchmark):
     output is allocated with torch.bool instead of the input dtype.
     """
 
-    def get_input_iter(self, cur_dtype) -> Generator:
-        for shape in self.shapes:
-            inp = generate_tensor_input(shape, cur_dtype, self.device)
-            out = torch.empty(inp.shape, dtype=torch.bool, device=self.device)
-            yield inp, {"out": out}
+    output_dtype = torch.bool
 
 
 class MarginRankingLossBenchmark(GenericBenchmark):
@@ -1904,7 +1958,7 @@ def generate_tensor_input(shape, dtype, device):
     elif dtype in consts.BOOL_DTYPES:
         return torch.randint(0, 2, size=shape, dtype=dtype, device="cpu").to(device)
     elif dtype in consts.COMPLEX_DTYPES:
-        return torch.randn(shape, dtype=dtype, device=device)
+        return randn(shape, dtype=dtype, device=device)
 
 
 def binary_input_fn(shape, cur_dtype, device):

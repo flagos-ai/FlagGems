@@ -134,6 +134,7 @@ def test_numpy_T_strided_and_expanded(shape):
 
 
 @pytest.mark.numpy_T
+@utils._SKIP_COMPLEX
 def test_numpy_T_lazy_conj_bit_forwarded():
     # A lazy conj base keeps its bit through the reversal (the public API has
     # no lazy-neg constructor, so only the conj bit is constructible here).

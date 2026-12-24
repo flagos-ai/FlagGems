@@ -231,7 +231,7 @@ def _launch_strided(x, out, n):
 
 
 def cast_Float(self, non_blocking=False):
-    logger.debug("GEMS_ENFLAME CAST_FLOAT")
+    logger.debug("GEMS_ENFLAME_GCU400 CAST_FLOAT")
     if self.dtype == torch.float32:
         return self
     if self.is_complex() and self.device.type == "gcu":

@@ -432,6 +432,12 @@ def test_accuracy_ccol_indices_copy_coo_falls_through_to_native():
         (3, 3),
     )
     ref_inp = _ref_pair(inp)
+    if ref_inp.device.type == "npu":
+        with pytest.raises(RuntimeError, match="aten::ccol_indices_copy"):
+            torch.ops.aten.ccol_indices_copy(ref_inp)
+        with pytest.raises(NotImplementedError, match="aten::ccol_indices_copy"):
+            flag_gems.ccol_indices_copy(inp)
+        return
     with pytest.raises(NotImplementedError) as native_exc:
         torch.ops.aten.ccol_indices_copy(ref_inp)
     with pytest.raises(NotImplementedError) as exc:

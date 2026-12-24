@@ -200,7 +200,7 @@ def _broadcast_stride(t, shape):
 
 
 def softshrink_backward(grad_output, self, lambd):
-    logger.debug("GEMS_ENFLAME SOFTSHRINK_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU300 SOFTSHRINK_BACKWARD")
     if isinstance(lambd, torch.Tensor):
         lambd = lambd.item()
     lambd = float(lambd)
