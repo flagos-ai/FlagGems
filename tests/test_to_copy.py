@@ -206,6 +206,12 @@ def test_to_copy_dtype_cast(shape, target_dtype):
     [torch.preserve_format, torch.contiguous_format],
 )
 def test_to_copy_preserve_strides(memory_format):
+    if flag_gems.vendor_name == "ascend" and memory_format is torch.preserve_format:
+        pytest.skip(
+            "known NPU issue: torch_npu aten::_to_copy keeps gapped stride while "
+            "empty_like(preserve_format) returns base layout (see "
+            "tools/ascend-daily-op-blacklist.txt)"
+        )
     base = torch.randn((8, 16), dtype=torch.float32, device=flag_gems.device)
     x = base.transpose(0, 1)[::2]
     if IS_KUNLUNXIN and utils.TO_CPU and memory_format is torch.preserve_format:
