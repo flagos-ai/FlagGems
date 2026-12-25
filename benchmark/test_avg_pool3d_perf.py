@@ -19,11 +19,17 @@ import torch
 
 from . import base, consts, utils
 
+AVG_POOL3D_SHAPES = [
+    (4, 3, 16, 56, 56),
+    (8, 64, 8, 28, 28),
+    (16, 128, 4, 14, 14),
+    (32, 256, 4, 7, 7),
+]
 
-def avg_pool3d_input_fn(shape, dtype, device):
-    inp = utils.generate_tensor_input(shape, dtype, device)
+
+def avg_pool3d_params(shape):
     # Common case
-    yield inp, {
+    yield {
         "kernel_size": 3,
         "stride": 2,
         "padding": 1,
@@ -33,7 +39,7 @@ def avg_pool3d_input_fn(shape, dtype, device):
     }
     if base.Config.bench_level == consts.BenchLevel.COMPREHENSIVE:
         # With count_include_pad=False
-        yield inp, {
+        yield {
             "kernel_size": 3,
             "stride": 2,
             "padding": 1,
@@ -42,7 +48,7 @@ def avg_pool3d_input_fn(shape, dtype, device):
             "divisor_override": None,
         }
         # With ceil_mode
-        yield inp, {
+        yield {
             "kernel_size": 3,
             "stride": 2,
             "padding": 1,
@@ -52,7 +58,7 @@ def avg_pool3d_input_fn(shape, dtype, device):
         }
         # With divisor_override
         if shape[-3] >= 2 and shape[-2] >= 2 and shape[-1] >= 2:
-            yield inp, {
+            yield {
                 "kernel_size": 2,
                 "stride": 1,
                 "padding": 0,
@@ -62,16 +68,15 @@ def avg_pool3d_input_fn(shape, dtype, device):
             }
 
 
+def avg_pool3d_input_fn(shape, dtype, device):
+    inp = utils.generate_tensor_input(shape, dtype, device)
+    for params in avg_pool3d_params(shape):
+        yield inp, params
+
+
 class AvgPool3dBenchmark(base.GenericBenchmark):
     def get_input_iter(self, dtype) -> Generator:
-        shapes_5d = [
-            (4, 3, 16, 56, 56),
-            (8, 64, 8, 28, 28),
-            (16, 128, 4, 14, 14),
-            (32, 256, 4, 7, 7),
-        ]
-
-        for shape in shapes_5d:
+        for shape in AVG_POOL3D_SHAPES:
             yield from self.input_fn(shape, dtype, self.device)
 
 
@@ -82,24 +87,5 @@ def test_perf_avg_pool3d():
         op_name="avg_pool3d",
         torch_op=torch.ops.aten.avg_pool3d,
         dtypes=consts.FLOAT_DTYPES,
-    )
-    bench.run()
-
-
-@pytest.mark.skip_native(
-    vendors=["enflame"],
-    reason=(
-        "torch_gcu has no PrivateUse1 kernel for aten::avg_pool3d_backward; its CPU fallback "
-        "cannot serve the benchmark, so there is no native baseline"
-    ),
-)
-@pytest.mark.avg_pool3d_backward
-def test_perf_avg_pool3d_backward():
-    bench = AvgPool3dBenchmark(
-        input_fn=avg_pool3d_input_fn,
-        op_name="avg_pool3d",
-        torch_op=torch.ops.aten.avg_pool3d,
-        dtypes=consts.FLOAT_DTYPES,
-        is_backward=True,
     )
     bench.run()

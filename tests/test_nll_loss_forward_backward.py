@@ -27,6 +27,13 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+def _reference_on_cpu(tensors):
+    """Kunlunxin's native nll_loss kernels reject zero-length inputs on device."""
+    return flag_gems.vendor_name == "kunlunxin" and any(
+        isinstance(x, torch.Tensor) and x.numel() == 0 for x in tensors
+    )
+
+
 @dataclass
 class Case:
     args: tuple
@@ -217,6 +224,8 @@ def assert_tree(actual, expected, reduce_dim=1):
 
 def reference_inputs(op, case, differentiable):
     refs = clone_inputs(case, differentiable, reference=True)
+    if _reference_on_cpu(refs):
+        refs = tuple(x.cpu() if isinstance(x, torch.Tensor) else x for x in refs)
     return refs
 
 
@@ -242,10 +251,13 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
             ).expand(expected.shape)
         if case.grad_nan and grad.numel():
             grad = torch.full_like(grad, float("nan"))
+        ref_grad = utils.to_reference(grad)
+        if _reference_on_cpu(refs):
+            ref_grad = ref_grad.cpu()
         expected_grad = torch.autograd.grad(
             expected,
             tuple((refs[i] for i in case.grad_inputs)),
-            utils.to_reference(grad),
+            ref_grad,
             allow_unused=True,
         )
     lib = None
@@ -351,6 +363,15 @@ def check_stream(op):
     "shape,strided,variant", list(accuracy_specs("nll_loss_forward_backward"))
 )
 def test_backward(dtype, shape, strided, variant):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and (variant == 2 or shape[0] == 0)
+    ):
+        pytest.skip(
+            "enflame device-side aten::nll_loss_forward/backward aborts on "
+            "all-ignored targets with reduction=sum and rejects zero-length inputs"
+        )
     check_case("nll_loss_forward_backward", dtype, shape, strided, variant)
 
 
@@ -383,6 +404,9 @@ def test_saved_hooks_and_fresh_data(hooks):
 @pytest.mark.nllloss
 @pytest.mark.nll_loss_forward
 @pytest.mark.nll_loss_forward_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend", reason="This test inspects the CUDA stream"
+)
 def test_nondefault_stream():
     check_stream("nll_loss_forward_backward")
 

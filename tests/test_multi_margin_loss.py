@@ -405,6 +405,9 @@ def test_multi_margin_loss_requires_vector_weight():
 
 @pytest.mark.multi_margin_loss
 def test_multi_margin_loss_out_of_bounds_target_in_subprocess():
+    if flag_gems.vendor_name == "ascend":
+        _check_synchronous_target_validation(backward=False)
+        return
     # A CUDA device assert poisons its process context, so the invalid launch
     # must never share the pytest process used by the remaining accuracy cases.
     code = """
@@ -436,6 +439,9 @@ flag_gems.runtime.torch_device_fn.synchronize()
 
 @pytest.mark.multi_margin_loss
 def test_multi_margin_loss_backward_out_of_bounds_target_in_subprocess():
+    if flag_gems.vendor_name == "ascend":
+        _check_synchronous_target_validation(backward=True)
+        return
     code = """
 import torch
 import flag_gems
@@ -464,3 +470,20 @@ flag_gems.runtime.torch_device_fn.synchronize()
         "out-of-bounds backward target completed successfully\n"
         f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
     )
+
+
+def _check_synchronous_target_validation(backward):
+    inp = torch.randn((2, 7), device=flag_gems.device, dtype=torch.float32)
+    target = torch.tensor([0, 1], device=inp.device)
+    if backward:
+        grad = torch.randn((2,), device=inp.device, dtype=inp.dtype)
+        op = flag_gems.ops.multi_margin_loss_backward
+        args = (grad, inp, target)
+    else:
+        op = flag_gems.ops.multi_margin_loss
+        args = (inp, target)
+
+    op(*args, 1, 1.0, None, 0)
+    target[1] = 7
+    with pytest.raises(RuntimeError, match="target index is out of bounds"):
+        op(*args, 1, 1.0, None, 0)

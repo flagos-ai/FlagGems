@@ -16,15 +16,6 @@
 
 [<img width="2182" height="602" alt="github+banner-20260130" src="/FlagGems/images/banner-20260130.png" />](https://flagos.io/)
 
-<!--
-# FlagGems Overview
-
-## About FlagGems
-
-*FlagGems* is a high-performance general operator library implemented
-in the [Triton](https://github.com/openai/triton) language.
-It aims to provide a suite of kernel functions to accelerate LLM training and inference.
--->
 # FlagGems 简介
 
 ## 关于 FlagGems

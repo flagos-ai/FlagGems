@@ -39,7 +39,7 @@ def __lshift__(self, other, *, out=None):
     and returned.
     """
     if logger.getEffectiveLevel() <= 10:
-        logger.debug("GEMS_ENFLAME LSHIFT")
+        logger.debug("GEMS_ENFLAME_GCU400 LSHIFT")
     if out is None:
         return bitwise_left_shift(self, other)
     return bitwise_left_shift_out(self, other, out)

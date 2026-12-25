@@ -135,6 +135,7 @@ def test_reciprocal_backward_noncontiguous(dtype):
 
 
 @pytest.mark.reciprocal_backward
+@utils._SKIP_CUDA_PROFILER_ON_NPU
 def test_reciprocal_backward_single_kernel():
     if flag_gems.vendor_name == "enflame":
         pytest.skip(

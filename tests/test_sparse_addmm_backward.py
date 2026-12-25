@@ -32,13 +32,11 @@ from .conftest import QUICK_MODE
 # rejects fp16/bf16 (``sampled_addmm_out_sparse_csr`` / ``addmm_sparse_cuda``
 # are not implemented for Half/BFloat16), so those cases compare against the
 # same mathematical reference in float64 instead of native autograd.
-#
 # The enflame backend demotes Double to Float and rejects float64 arithmetic,
 # so only the float64 combinations are dropped there.
-if flag_gems.vendor_name == "enflame":
-    DTYPES = utils.FLOAT_DTYPES
-else:
-    DTYPES = utils.FLOAT_DTYPES + [torch.float64]
+DTYPES = (
+    utils.FLOAT_DTYPES if flag_gems.vendor_name == "enflame" else utils.ALL_FLOAT_DTYPES
+)
 
 # Native ATen builds the sparse gradient for CSR and COO only: CSC raises
 # ``sparse_addmm_sparse_backward: unsupported combination of layouts``.  The
@@ -105,6 +103,10 @@ def _bias_for(kind, M, N, dtype, device):
     return torch.randn((M, N), dtype=dtype, device=device)
 
 
+def _cpu_reference():
+    return utils.TO_CPU or flag_gems.vendor_name == "ascend"
+
+
 def _reference_grads(grad_output, bias, mat1, mat2, beta, alpha):
     """First-order gradients in float64 from the stored pattern.
 
@@ -112,17 +114,21 @@ def _reference_grads(grad_output, bias, mat1, mat2, beta, alpha):
     at the stored coordinates, exactly what ATen's ``sparse_sampled_addmm`` /
     ``sparse_mask`` combination produces.
     """
-    go = utils.to_reference(grad_output, True)
-    ref_bias = utils.to_reference(bias, True)
-    ref_mat2 = utils.to_reference(mat2, True)
-    dense = utils.to_reference(mat1.to_dense(), True)
+    if _cpu_reference():
+        go = grad_output.cpu().double()
+        ref_mat2 = mat2.cpu().double()
+        dense = mat1.cpu().to_dense().double()
+    else:
+        go = utils.to_reference(grad_output, True)
+        ref_mat2 = utils.to_reference(mat2, True)
+        dense = utils.to_reference(mat1.to_dense(), True)
     pattern = dense != 0
     grad_self = beta * go
-    if ref_bias.shape != grad_self.shape:
-        while grad_self.dim() > ref_bias.dim():
+    if bias.shape != grad_self.shape:
+        while grad_self.dim() > bias.dim():
             grad_self = grad_self.sum(0)
-        for dim in range(ref_bias.dim()):
-            if ref_bias.shape[dim] == 1 and grad_self.shape[dim] > 1:
+        for dim in range(bias.dim()):
+            if bias.shape[dim] == 1 and grad_self.shape[dim] > 1:
                 grad_self = grad_self.sum(dim, keepdim=True)
     grad_mat1 = alpha * (go @ ref_mat2.t())
     grad_mat1 = (grad_mat1 * pattern).to(dense.dtype)
@@ -179,7 +185,7 @@ def test_sparse_addmm_backward(M, N, K, layout, sparsity, beta, alpha, dtype):
 
     # Compare on the dense grid: stored order is layout-specific (CSR and CSC
     # enumerate entries differently) but the values must match elementwise.
-    got_dense = grads[1].to_dense()
+    got_dense = (grads[1].cpu() if _cpu_reference() else grads[1]).to_dense()
     utils.gems_assert_close(got_dense, ref_mat1.to(dtype), dtype, atol=atol)
 
 
@@ -202,14 +208,16 @@ def test_sparse_addmm_backward_matches_native_autograd(dtype):
         bias = torch.randn((M, N), dtype=dtype, device=device)
         grad_output = torch.randn((M, N), dtype=dtype, device=device)
 
-        ref_bias = bias.detach().clone().requires_grad_(True)
-        ref_mat1 = _detach_requires_grad(mat1)
-        ref_mat2 = mat2.detach().clone().requires_grad_(True)
+        ref_bias = bias.cpu() if _cpu_reference() else bias
+        ref_mat1 = _detach_requires_grad(mat1.cpu() if _cpu_reference() else mat1)
+        ref_mat2 = mat2.cpu() if _cpu_reference() else mat2
+        ref_bias = ref_bias.detach().clone().requires_grad_(True)
+        ref_mat2 = ref_mat2.detach().clone().requires_grad_(True)
         ref_out = torch.ops.aten._sparse_addmm(
             ref_bias, ref_mat1, ref_mat2, beta=1.5, alpha=0.75
         )
         native = torch.autograd.grad(
-            ref_out, (ref_bias, ref_mat1, ref_mat2), grad_output
+            ref_out, (ref_bias, ref_mat1, ref_mat2), grad_output.to(ref_out.device)
         )
 
         grads, _ = _gems_grads(grad_output, bias, mat1, mat2, 1.5, 0.75)
@@ -223,7 +231,7 @@ def test_sparse_addmm_backward_matches_native_autograd(dtype):
         # The layouts enumerate stored entries differently, so compare the
         # gradient on the dense grid rather than raw storage order.
         utils.gems_assert_close(
-            grads[1].to_dense(),
+            (grads[1].cpu() if _cpu_reference() else grads[1]).to_dense(),
             utils.to_reference(native[1].to_dense()),
             dtype,
             atol=atol,
@@ -251,6 +259,55 @@ def test_sparse_addmm_backward_broadcast(bias_kind, dtype):
 
 
 @pytest.mark.sparse_addmm_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend bias reduction")
+@pytest.mark.parametrize(
+    "bias_kind,m,n", [("scalar", 16, 16), ("col", 256, 256), ("row", 31, 257)]
+)
+def test_sparse_addmm_backward_expanded_grad(bias_kind, m, n):
+    device = flag_gems.device
+    dtype = torch.float32
+    mat1 = _make_sparse(m, 16, dtype, device, 0.5, "csr")
+    mat2 = torch.randn((16, n), dtype=dtype, device=device)
+    bias = _bias_for(bias_kind, m, n, dtype, device)
+
+    # A sum backward can supply an expanded gradient. Keep the unused rows
+    # distinct so a flat read produces a deterministic, incorrect answer.
+    storage = torch.arange(m * n, dtype=dtype, device=device).reshape(m, n)
+    grad = storage[:1].expand(m, n)
+    assert grad.stride(0) == 0
+    actual, _, _ = flag_gems.sparse_addmm_backward(
+        grad, bias, mat1, mat2, beta=1.5, needs_input_grad=(True, False, False)
+    )
+    expected = grad.cpu().sum_to_size(bias.shape) * 1.5
+    utils.gems_assert_equal(actual, expected)
+
+
+@pytest.mark.sparse_addmm_backward
+def test_sparse_addmm_backward_large_vector_bias():
+    """Vector bias spanning >65,535 tiles of 32 columns must chunk cleanly."""
+    device = flag_gems.device
+    dtype = torch.float32
+    m, n = 2, 1 << 21
+    mat1 = _make_sparse(m, 1, dtype, device, 0.5, "csr")
+    mat2 = torch.zeros((1, n), dtype=dtype, device=device)
+    bias = torch.zeros((n,), dtype=dtype, device=device)
+    grad = torch.empty((m, n), dtype=dtype, device=device)
+    grad[0].fill_(1.0)
+    grad[1].fill_(2.0)
+    tail = torch.arange(64, dtype=dtype, device=device)
+    grad[0, -64:] = tail
+    grad[1, -64:] = tail * 0.5
+
+    actual, _, _ = flag_gems.sparse_addmm_backward(
+        grad, bias, mat1, mat2, beta=2.0, needs_input_grad=(True, False, False)
+    )
+    assert actual.shape == (n,)
+    expected_tail = (tail * 1.5 * 2.0).cpu()
+    utils.gems_assert_close(actual[-64:], expected_tail, dtype)
+    utils.gems_assert_close(actual[:64], torch.full((64,), 6.0, dtype=dtype), dtype)
+
+
+@pytest.mark.sparse_addmm_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_sparse_addmm_backward_needs_input_grad(dtype):
     """Only requested inputs get a gradient; the others stay ``None``."""
@@ -261,14 +318,12 @@ def test_sparse_addmm_backward_needs_input_grad(dtype):
     bias = torch.randn((M, N), dtype=dtype, device=device)
     grad_output = torch.randn((M, N), dtype=dtype, device=device)
 
-    from flag_gems.ops._sparse_addmm_backward import sparse_addmm_backward
-
-    grad_self, grad_mat1, grad_mat2 = sparse_addmm_backward(
+    grad_self, grad_mat1, grad_mat2 = flag_gems.sparse_addmm_backward(
         grad_output, bias, mat1, mat2, beta=1.0, alpha=1.0
     )
     assert grad_self is not None and grad_mat1 is not None and grad_mat2 is not None
 
-    grad_self, grad_mat1, grad_mat2 = sparse_addmm_backward(
+    grad_self, grad_mat1, grad_mat2 = flag_gems.sparse_addmm_backward(
         grad_output,
         bias,
         mat1,
@@ -323,10 +378,15 @@ def test_sparse_addmm_backward_dispatch(dtype):
     assert "_SparseAddmmFunctionBackward" in type(out.grad_fn).__name__
     grads = torch.autograd.grad(out, (bias,), grad_output)
 
-    assert torch.equal(grads[0], 1.5 * grad_output)
+    expected = grad_output.cpu() if _cpu_reference() else grad_output
+    utils.gems_assert_equal(grads[0], 1.5 * expected)
 
 
 @pytest.mark.sparse_addmm_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="ProfilerActivity.CUDA is only available on NVIDIA hardware",
+)
 @pytest.mark.parametrize("dtype", [torch.float32])
 def test_sparse_addmm_backward_single_kernel_attribution(dtype):
     """The FlagGems backward launches Triton kernels, not ATen's sparse ones."""
@@ -385,8 +445,9 @@ def test_sparse_addmm_backward_empty_pattern(dtype):
     assert grads[1].layout is torch.sparse_csr
     assert grads[1].values().numel() == 0
     assert grads[1].shape == (M, K)
-    assert torch.equal(grads[2], torch.zeros((K, N), dtype=dtype, device=device))
-    assert torch.equal(grads[0], grad_output)
+    expected = grad_output.cpu() if _cpu_reference() else grad_output
+    utils.gems_assert_equal(grads[2], expected.new_zeros((K, N)))
+    utils.gems_assert_equal(grads[0], expected)
 
 
 @pytest.mark.sparse_addmm_backward
@@ -401,8 +462,13 @@ def test_sparse_addmm_backward_inference_unchanged(dtype):
 
     out = flag_gems._sparse_addmm(bias, mat1, mat2, beta=1.5, alpha=0.75)
     assert out.grad_fn is None
-    ref = 1.5 * utils.to_reference(bias, True) + 0.75 * (
-        utils.to_reference(mat1.to_dense(), True) @ utils.to_reference(mat2, True)
-    )
+    if _cpu_reference():
+        ref = 1.5 * bias.cpu().double() + 0.75 * (
+            mat1.cpu().to_dense().double() @ mat2.cpu().double()
+        )
+    else:
+        ref = 1.5 * utils.to_reference(bias, True) + 0.75 * (
+            utils.to_reference(mat1.to_dense(), True) @ utils.to_reference(mat2, True)
+        )
     atol = 2e-2 if dtype in (torch.float16, torch.bfloat16) else 1e-4
     utils.gems_assert_close(out, ref.to(dtype), dtype, atol=atol)

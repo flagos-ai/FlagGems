@@ -36,22 +36,32 @@ logger = logging.getLogger(__name__)
 
 # --- TUNING PARAMS START ---
 # Generated per optimization round; all compile-time / launch-time config, semantics unchanged.
-LANE_BYTES = 4096
+LANE_BYTES = 8192
+MAX_BLOCK = 2048
+MAX_BLOCK_NARROW = 1024
 MIN_BLOCK = 64
-MAX_BLOCK = 4096
-NUM_WARPS = 1
-NUM_STAGES = 1
-# Row packing folds several whole view rows into one program block, which is only possible while
-# the diagonal length is a power of two (the block width stays a power of two as well).
-PACK_ROWS = 1
+NUM_WARPS = 4
+NUM_STAGES = 2
+UNROLL_SINGLE_ROW = 1
+UNROLL_SHORT_ROW = 2
+UNROLL_GENERAL = 1
+UNROLL_NARROW_BLOCK = 1024
+CONTIG_MIN_ELEMS = 1 << 17
+# Small transfers fill the machine with one packed block per tile of this many blocks.
+SMALL_SHAPE_BLOCKS = 16
+# Persistent grid with a pipelined grid-stride loop amortizes launch and overlaps gather loads.
+FIXED_GRID = 48
+FIXED_GRID_NARROW = 24
 # --- TUNING PARAMS END ---
 
-# Launch modes: one view row per block, several packed rows per block, or the masked flat path
-# used when the diagonal length is not a power of two. The kernel only sees the numbers, since
-# Triton kernels cannot read plain module globals.
+# Launch modes: one whole view row per iteration, or the masked flat path. The kernel only sees
+# the numbers, since Triton kernels cannot read plain module globals.
 MODE_SINGLE_ROW = tl.constexpr(0)
-MODE_PACKED_ROWS = tl.constexpr(1)
-MODE_GENERAL = tl.constexpr(2)
+MODE_GENERAL = tl.constexpr(1)
+
+WIDE_NONE = tl.constexpr(0)
+WIDE_CAST = tl.constexpr(1)
+WIDE_FULL = tl.constexpr(2)
 
 # A tensor ranks up to 8, so the diagonal view keeps at most 6 axes. Padding a shorter rank with
 # size 1 / stride 0 keeps the decomposition branch-free.
@@ -81,79 +91,103 @@ def _diag_embed_backward_kernel(
     T5: tl.constexpr,
     N_TOTAL: tl.constexpr,
     MODE: tl.constexpr,
+    ROWS_PER_BLOCK: tl.constexpr,
+    ROW_SHIFT: tl.constexpr,
     WIDE: tl.constexpr,
+    N_BLOCKS: tl.constexpr,
+    GRID: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+    UNROLL: tl.constexpr,
+    CONTIG: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Gather the diagonal into the contiguous gradient, one flat block per program.
+    """Gather the diagonal into the contiguous gradient, one flat block per loop step.
 
-    ``MODE`` picks how the block maps onto the view rows: one row per block, several whole rows
-    per block (``DIAG_LEN`` a power of two), or the masked flat path.
+    ``MODE`` picks how a block maps onto the view rows: one whole row per step, or the masked
+    flat path. A persistent ``GRID``-wide program set walks the blocks with a pipelined loop so
+    consecutive steps overlap their scattered loads.
     """
     pid = tl.program_id(axis=0)
     lane = tl.arange(0, BLOCK)
-
-    if MODE == MODE_SINGLE_ROW:
-        blocks_per_row: tl.constexpr = DIAG_LEN // BLOCK
-        row = pid // blocks_per_row
-        diagonal_index = (pid % blocks_per_row) * BLOCK + lane
-        flat_index = row * DIAG_LEN + diagonal_index
-    elif MODE == MODE_PACKED_ROWS:
-        rows_per_block: tl.constexpr = BLOCK // DIAG_LEN
-        # ``DIAG_LEN`` is a power of two here, so both ops are shifts.
-        row = pid * rows_per_block + lane // DIAG_LEN
-        diagonal_index = lane % DIAG_LEN
-        flat_index = pid * BLOCK + lane
+    if CONTIG:
+        blocks_per_prog: tl.constexpr = N_BLOCKS // GRID
+        extra_progs: tl.constexpr = N_BLOCKS % GRID
+        start_block = pid * blocks_per_prog + tl.minimum(pid, extra_progs)
+        end_block = start_block + blocks_per_prog + tl.where(pid < extra_progs, 1, 0)
+        step: tl.constexpr = 1
     else:
-        flat_index = pid * BLOCK + lane
-        valid = flat_index < N_TOTAL
-        row = flat_index // DIAG_LEN
-        diagonal_index = flat_index % DIAG_LEN
+        start_block = pid
+        end_block = N_BLOCKS
+        step: tl.constexpr = GRID
+    for block_id in tl.range(
+        start_block, end_block, step, num_stages=NUM_STAGES, loop_unroll_factor=UNROLL
+    ):
+        if ROWS_PER_BLOCK > 0:
+            row = block_id * ROWS_PER_BLOCK + (lane >> ROW_SHIFT)
+            diagonal_index = lane & (DIAG_LEN - 1)
+            flat_index = block_id * BLOCK + lane
+        elif MODE == MODE_SINGLE_ROW:
+            blocks_per_row: tl.constexpr = DIAG_LEN // BLOCK
+            row = block_id // blocks_per_row
+            diagonal_index = (block_id % blocks_per_row) * BLOCK + lane
+            flat_index = row * DIAG_LEN + diagonal_index
+        else:
+            flat_index = block_id * BLOCK + lane
+            valid = flat_index < N_TOTAL
+            row = flat_index // DIAG_LEN
+            diagonal_index = flat_index % DIAG_LEN
 
-    if N_VIEW > 0:
-        # View-row -> grad_output offset. The view index is row-major, so the decomposition runs
-        # from the last axis backwards; padding (size 1, stride 0) contributes nothing, so all six
-        # axes are unrolled unconditionally.
-        remaining = row
-        coord_5 = remaining % S5
-        remaining = remaining // S5
-        coord_4 = remaining % S4
-        remaining = remaining // S4
-        coord_3 = remaining % S3
-        remaining = remaining // S3
-        coord_2 = remaining % S2
-        remaining = remaining // S2
-        coord_1 = remaining % S1
-        remaining = remaining // S1
-        coord_0 = remaining % S0
-        row_base = (
-            coord_0 * T0
-            + coord_1 * T1
-            + coord_2 * T2
-            + coord_3 * T3
-            + coord_4 * T4
-            + coord_5 * T5
-        )
-    else:
-        row_base = tl.zeros_like(row)
+        if N_VIEW == 1:
+            # One view axis: row is already its coordinate, so the mod-chain is redundant.
+            row_base = row * T0
+        elif N_VIEW > 0:
+            # View-row -> grad_output offset. The view index is row-major, so the decomposition
+            # runs from the last axis backwards; padding (size 1, stride 0) contributes nothing,
+            # so all six axes are unrolled unconditionally.
+            remaining = row
+            coord_5 = remaining % S5
+            remaining = remaining // S5
+            coord_4 = remaining % S4
+            remaining = remaining // S4
+            coord_3 = remaining % S3
+            remaining = remaining // S3
+            coord_2 = remaining % S2
+            remaining = remaining // S2
+            coord_1 = remaining % S1
+            remaining = remaining // S1
+            coord_0 = remaining % S0
+            row_base = (
+                coord_0 * T0
+                + coord_1 * T1
+                + coord_2 * T2
+                + coord_3 * T3
+                + coord_4 * T4
+                + coord_5 * T5
+            )
+        else:
+            row_base = tl.zeros_like(row)
 
-    if WIDE:
-        source = (
-            row_base.to(tl.int64)
-            + diagonal_index.to(tl.int64) * DIAG_STRIDE
-            + DIAG_BASE
-        )
-        destination = flat_index.to(tl.int64)
-    else:
-        source = row_base + diagonal_index * DIAG_STRIDE + DIAG_BASE
-        destination = flat_index
+        if WIDE == WIDE_FULL:
+            source = (
+                row_base.to(tl.int64)
+                + diagonal_index.to(tl.int64) * DIAG_STRIDE
+                + DIAG_BASE
+            )
+            destination = flat_index.to(tl.int64)
+        elif WIDE == WIDE_CAST:
+            source = (row_base + diagonal_index * DIAG_STRIDE + DIAG_BASE).to(tl.int64)
+            destination = flat_index.to(tl.int64)
+        else:
+            source = row_base + diagonal_index * DIAG_STRIDE + DIAG_BASE
+            destination = flat_index
 
-    if MODE == MODE_GENERAL:
-        value = tl.load(grad_output_ptr + source, mask=valid, other=0)
-        tl.store(grad_input_ptr + destination, value, mask=valid)
-    else:
-        # Both row modes tile the output exactly, so every lane is a valid gather.
-        value = tl.load(grad_output_ptr + source)
-        tl.store(grad_input_ptr + destination, value)
+        if MODE == MODE_GENERAL:
+            value = tl.load(grad_output_ptr + source, mask=valid, other=0)
+            tl.store(grad_input_ptr + destination, value, mask=valid)
+        else:
+            # The row mode tiles the output exactly, so every lane is a valid gather.
+            value = tl.load(grad_output_ptr + source)
+            tl.store(grad_input_ptr + destination, value)
 
 
 def _highest_power_of_two_divisor(value):
@@ -163,26 +197,56 @@ def _highest_power_of_two_divisor(value):
     return divisor
 
 
-def _choose_block(diag_len, element_size):
+def _choose_block(diag_len, element_size, n_total):
     """Pick the block of lanes and the launch mode that folds the diagonal onto blocks.
 
-    * A power-of-two ``diag_len`` lets whole view rows be packed into one program, up to the lane
-      budget: few rows per wave costs a per-lane shift to recover the row number, but cuts the
-      program count (and so the number of waves) by the same factor.
-    * A diagonal carrying a small odd factor cannot be packed; it keeps the widest dividing block
-      when one exists, otherwise the masked flat path (a 1-lane block would idle the machine).
+    * A power-of-two ``diag_len`` that fills the budget tiles one view row per block. A narrower
+      row is packed several to a block for wider elements when the packed grid still fills the
+      persistent program set; exact division keeps the unmasked row path.
+    * A diagonal carrying a small odd factor cannot fill a block with whole rows; it keeps the
+      widest dividing block when one exists, otherwise the masked flat path (a 1-lane block would
+      idle the machine).
     """
     lane_target = max(MIN_BLOCK, LANE_BYTES // max(element_size, 1))
-    budget = min(MAX_BLOCK, triton.next_power_of_2(lane_target))
+    max_block = MAX_BLOCK if element_size > 2 else MAX_BLOCK_NARROW
+    budget = min(max_block, triton.next_power_of_2(lane_target))
     divisor = _highest_power_of_two_divisor(diag_len)
     if divisor == diag_len:
-        # Power-of-two diagonal: pack as many whole rows as the budget allows.
-        if PACK_ROWS and budget > diag_len:
-            return budget - budget % diag_len, MODE_PACKED_ROWS
-        return min(budget, diag_len), MODE_SINGLE_ROW
+        if diag_len >= budget:
+            return budget, MODE_SINGLE_ROW, 0, 0
+        if n_total // SMALL_SHAPE_BLOCKS <= budget:
+            packed = max(
+                diag_len, triton.next_power_of_2(max(1, n_total // SMALL_SHAPE_BLOCKS))
+            )
+            if packed > diag_len and packed <= budget and n_total % packed == 0:
+                return (
+                    packed,
+                    MODE_SINGLE_ROW,
+                    packed // diag_len,
+                    diag_len.bit_length() - 1,
+                )
+        if element_size > 2 and n_total // budget >= FIXED_GRID:
+            if n_total % budget == 0:
+                return (
+                    budget,
+                    MODE_SINGLE_ROW,
+                    budget // diag_len,
+                    diag_len.bit_length() - 1,
+                )
+            return budget, MODE_GENERAL, 0, 0
+        # Narrow rows pack only past one full persistent wave, where the extra loop steps
+        # overlap the gather latency.
+        if n_total % budget == 0 and n_total // budget > FIXED_GRID:
+            return (
+                budget,
+                MODE_SINGLE_ROW,
+                budget // diag_len,
+                diag_len.bit_length() - 1,
+            )
+        return diag_len, MODE_SINGLE_ROW, 0, 0
     if divisor >= MIN_BLOCK:
-        return min(divisor, MAX_BLOCK, budget), MODE_SINGLE_ROW
-    return budget, MODE_GENERAL
+        return min(divisor, max_block), MODE_SINGLE_ROW, 0, 0
+    return budget, MODE_GENERAL, 0, 0
 
 
 def _diag_embed_backward_impl(
@@ -222,14 +286,34 @@ def _diag_embed_backward_impl(
     # an element-offset check misses buffers above 2 GiB (e.g. 1025x1025x1024
     # fp16), whose byte addressing overflows and faults with a device Sip error.
     element_size = grad_output.element_size()
-    wide = largest_offset * element_size >= 2**31 or n_total >= 2**31
+    if largest_offset >= 2**31 or n_total >= 2**31:
+        wide = 2
+    elif largest_offset * element_size >= 2**31:
+        wide = 1
+    else:
+        wide = 0
 
     grad_input = torch.empty(
         view_sizes + [diag_len], dtype=grad_output.dtype, device=grad_output.device
     )
 
-    block, mode = _choose_block(diag_len, grad_output.element_size())
-    grid = (triton.cdiv(n_total, block),)
+    block, mode, rows_per_block, row_shift = _choose_block(
+        diag_len, element_size, n_total
+    )
+    n_blocks = triton.cdiv(n_total, block)
+    if int(mode) == int(MODE_SINGLE_ROW):
+        if rows_per_block > 0 and element_size <= 2:
+            unroll = UNROLL_SHORT_ROW
+        else:
+            unroll = (
+                UNROLL_SINGLE_ROW if block >= UNROLL_NARROW_BLOCK else UNROLL_SHORT_ROW
+            )
+    else:
+        unroll = UNROLL_GENERAL
+    contig = n_total >= CONTIG_MIN_ELEMS
+    grid_target = FIXED_GRID_NARROW if (element_size <= 2 and contig) else FIXED_GRID
+    nprog = min(grid_target, n_blocks)
+    grid = (nprog,)
     with torch_device_fn.device(grad_output.device):
         _diag_embed_backward_kernel[grid](
             grad_output,
@@ -252,7 +336,14 @@ def _diag_embed_backward_impl(
             T5=srcs[5],
             N_TOTAL=n_total,
             MODE=mode,
+            ROWS_PER_BLOCK=rows_per_block,
+            ROW_SHIFT=row_shift,
             WIDE=wide,
+            N_BLOCKS=n_blocks,
+            GRID=nprog,
+            NUM_STAGES=NUM_STAGES,
+            UNROLL=unroll,
+            CONTIG=contig,
             BLOCK=block,
             num_warps=NUM_WARPS,
             num_stages=NUM_STAGES,
@@ -268,7 +359,7 @@ def diag_embed_backward(
     dim2: int = -1,
 ):
     """Gradient of ``torch.diag_embed``: the diagonal of the upstream gradient."""
-    logger.debug("GEMS_GCU400 DIAG_EMBED_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 DIAG_EMBED_BACKWARD")
 
     rank = x.ndim + 1
     a = dim1 % rank

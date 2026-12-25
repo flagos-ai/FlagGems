@@ -633,8 +633,22 @@ def test_values_copy_backward(case, dtype):
     # Nonuniform upstream, so a swapped or partially reduced gradient cannot pass.
     upstream = _make_input(dtype, res_out.shape, ["-1", "1"]) * 3.0 + 1.0
     ref_upstream = utils.to_reference(upstream).detach()
-    ref_grad = torch.autograd.grad(ref_out, ref_values, grad_outputs=ref_upstream)[0]
-    res_grad = torch.autograd.grad(res_out, values, grad_outputs=upstream)[0]
+    if flag_gems.vendor_name == "kunlunxin":
+        # Native KLX cannot backpropagate a sparse CSR/CSC/BSR/BSC gradient
+        # through a dense stored-values leaf: the constructor backward calls
+        # XDNN index_add with a (kbool, kint64) pair, which is unimplemented.
+        # The same identity gradient is available at the sparse input, so take
+        # it there on both the native reference and the candidate and compare
+        # the stored values; the copy semantics and exact assertions are kept.
+        ref_grad = torch.autograd.grad(ref_out, ref_inp, grad_outputs=ref_upstream)[
+            0
+        ].values()
+        res_grad = torch.autograd.grad(res_out, inp, grad_outputs=upstream)[0].values()
+    else:
+        ref_grad = torch.autograd.grad(ref_out, ref_values, grad_outputs=ref_upstream)[
+            0
+        ]
+        res_grad = torch.autograd.grad(res_out, values, grad_outputs=upstream)[0]
 
     _assert_sparse_equal(res_grad, ref_grad)
 

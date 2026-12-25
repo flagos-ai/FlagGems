@@ -37,11 +37,14 @@ host dispatch, so the contiguous in-place case reuses a pre-bound
 of re-entering the JIT binder/specialization machinery for every call.
 """
 
+import logging
 import math
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _GIDX = 10  # log2(_BLOCK)
@@ -339,4 +342,5 @@ def run(self, lambd=1.0, generator=None):
 
 def exponential_(x, lambd: float = 1.0, *, generator=None):
     """In-place exponential sampling; see the module docstring for the contract."""
+    logger.debug("GEMS_KUNLUNXIN EXPONENTIAL_")
     return run(x, lambd, generator)

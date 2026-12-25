@@ -44,7 +44,7 @@ def sparse_coo_tensor_unsafe(
     device=None,
     pin_memory=None,
 ):
-    logger.debug("GEMS SPARSE COO TENSOR UNSAFE")
+    logger.debug("GEMS SPARSE_COO_TENSOR_UNSAFE COO TENSOR UNSAFE")
 
     # Delegate to the FlagGems low-level COO constructor instead of calling the
     # native aten op. The native unsafe constructor ignores `dtype` and keeps

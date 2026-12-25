@@ -19,6 +19,16 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.pow import (
+    _dense_pow_tensor_gradients,
+    _DensePowBackwardPlan,
+    linear_offset,
+    scalar_tensor_gradient,
+    tensor_scalar_gradient,
+    tensor_tensor_base_gradient,
+    tensor_tensor_exponent_gradient,
+    tensor_tensor_gradient,
+)
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 
@@ -29,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 NUM_SIPS = 24
 INT32_MAX = torch.iinfo(torch.int32).max
+_MAX_GRID_X = 65535
 _LN2 = 0.6931471805599453
 # Integer-split threshold for tensor^scalar fp32: |n| <= 8 validated bad=0
 # against torch native (16.7M randn, rtol 1.3e-6); |n| >= 100 diverges because
@@ -631,8 +642,7 @@ def _pow_tensor_tensor_impl(A, exponent, out=None):
     return out
 
 
-def pow_tensor_tensor(A, exponent):
-    logger.debug("GEMS_ENFLAME POW_TENSOR_TENSOR")
+def _pow_tensor_tensor_raw(A, exponent):
     a_s = _scalar_value(A)
     e_s = _scalar_value(exponent)
     if a_s is not None and e_s is not None:
@@ -648,8 +658,206 @@ def pow_tensor_tensor(A, exponent):
     return _pow_tensor_tensor_impl(A, exponent)
 
 
+def _pow_scalar_raw(A, exponent):
+    a_s = _scalar_value(A)
+    if a_s is None:
+        return pow_func_scalar_tensor(A, exponent)
+    return _pow_scalar_base(a_s, exponent)
+
+
+@triton.jit(do_not_specialize=["NROWS"])
+def _sum_broadcast_gsl(
+    G,
+    OUT,
+    NROWS,
+    N: tl.constexpr,
+    OSH: tl.constexpr,
+    OSTR: tl.constexpr,
+    RSH: tl.constexpr,
+    RSTR: tl.constexpr,
+    B: tl.constexpr,
+):
+    # Grid-stride form of the shared _sum_broadcast: its launch uses
+    # grid=(prod(OSH),) which exceeds the GCU400 grid.x cap of 65535.
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    dtype: tl.constexpr = tl.float64 if G.dtype.element_ty == tl.float64 else tl.float32
+    cols = tl.arange(0, B)
+    for row in tl.range(pid, NROWS, num_progs):
+        base = linear_offset(row, OSH, OSTR)
+        acc = tl.full((B,), 0, dtype)
+        for start in range(tl.cdiv(N, B)):
+            col = start * B + cols
+            off = base + linear_offset(col, RSH, RSTR)
+            value = tl.load(G + off, col < N, other=0).to(dtype)
+            acc += value
+        tl.store(OUT + row, tl.sum(acc, 0))
+
+
+def _sum_to_shape_grid_safe(grad, shape):
+    shape = tuple(shape)
+    if tuple(grad.shape) == shape:
+        return grad
+    expanded = (1,) * (grad.ndim - len(shape)) + shape
+    dims = tuple(
+        (i for i in range(grad.ndim) if expanded[i] == 1 and grad.shape[i] != 1)
+    )
+    outer = tuple((i for i in range(grad.ndim) if i not in dims))
+    osh = tuple((grad.shape[i] for i in outer))
+    rsh = tuple((grad.shape[i] for i in dims))
+    out = torch.empty(shape, dtype=grad.dtype, device=grad.device)
+    if out.numel():
+        nrows = math.prod(osh)
+        grid = (min(nrows, _MAX_GRID_X),)
+        with torch_device_fn.device(grad.device):
+            _sum_broadcast_gsl[grid](
+                grad,
+                out,
+                nrows,
+                math.prod(rsh),
+                osh,
+                tuple((grad.stride(i) for i in outer)),
+                rsh,
+                tuple((grad.stride(i) for i in dims)),
+                256,
+            )
+    return out
+
+
+class _GcuDensePowBackwardPlan(_DensePowBackwardPlan):
+    """Dense plan whose broadcast-sum reduction stays within grid.x <= 65535.
+
+    The shared plan launches ``_sum_broadcast`` with ``grid=(width, 1, 1)``,
+    which exceeds the GCU400 grid.x cap of 65535 for wide rows such as
+    ``x=(2, 65536)``.  The pointwise gradient kernel is unchanged; only the
+    reduction over rows uses the grid-stride variant.
+    """
+
+    def run(self, x, exponent, result, grad):
+        dx = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+        de = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+        args = (x, exponent, result, grad, dx, de)
+        key = tuple(t.data_ptr() & 15 for t in args)
+        launch = self.pointwise.get(key)
+        if launch is None:
+            grid = (triton.cdiv(self.n, 1024), 1, 1)
+            compiled = _dense_pow_tensor_gradients[grid](
+                *args, self.n, self.width, 1024
+            )
+            launch = compiled[grid]
+            if len(self.pointwise) >= 16:
+                self.pointwise.clear()
+            self.pointwise[key] = launch
+        else:
+            launch(*args, self.n, self.width, 1024)
+        if self.height == 1:
+            return dx, de.view(self.exp_shape)
+        reduced = torch.empty(self.exp_shape, dtype=self.dtype, device=self.device)
+        grid = (min(self.width, _MAX_GRID_X),)
+        _sum_broadcast_gsl[grid](
+            de,
+            reduced,
+            self.width,
+            self.height,
+            (self.width,),
+            (1,),
+            (self.height,),
+            (self.width,),
+            256,
+        )
+        return dx, reduced
+
+
+class _PowTensorTensor(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, x, exponent):
+        result = _pow_tensor_tensor_raw(x, exponent)
+        ctx.save_for_backward(x, exponent, result)
+        ctx.dense_plan = None
+        if (
+            all(ctx.needs_input_grad)
+            and x.dtype in (torch.float16, torch.float32, torch.bfloat16)
+            and x.dtype == exponent.dtype == result.dtype
+            and x.ndim > 0
+            and exponent.ndim == 1
+            and x.numel() > 0
+            and x.shape[-1] == exponent.numel()
+            and x.is_contiguous()
+            and exponent.is_contiguous()
+            and result.is_contiguous()
+        ):
+            ctx.dense_plan = _GcuDensePowBackwardPlan(x, exponent, result)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, exponent, result = ctx.saved_tensors
+        need_x, need_exponent = ctx.needs_input_grad
+        if need_x and need_exponent and ctx.dense_plan is not None:
+            values = ctx.dense_plan(x, exponent, result, grad)
+            if values is not None:
+                return values
+        if not need_exponent:
+            dx = tensor_tensor_base_gradient(x, exponent, grad)
+            return _sum_to_shape_grid_safe(dx, x.shape), None
+        if not need_x:
+            de = tensor_tensor_exponent_gradient(x, exponent, result, grad)
+            return None, _sum_to_shape_grid_safe(de, exponent.shape)
+        dx, de = tensor_tensor_gradient(x, exponent, result, grad)
+        return (
+            _sum_to_shape_grid_safe(dx, x.shape),
+            _sum_to_shape_grid_safe(de, exponent.shape),
+        )
+
+
+class _PowTensorScalar(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, x, exponent):
+        ctx.save_for_backward(x)
+        ctx.exponent = exponent
+        return _pow_tensor_base_scalar(x, exponent)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (x,) = ctx.saved_tensors
+        return (tensor_scalar_gradient(x, ctx.exponent, grad, ctx.exponent, 0.0), None)
+
+
+class _PowScalarTensor(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, base, exponent):
+        result = _pow_scalar_raw(base, exponent)
+        ctx.save_for_backward(exponent, result)
+        ctx.base = base
+        return result
+
+    @staticmethod
+    def backward(ctx, grad):
+        exponent, result = ctx.saved_tensors
+        return (
+            None,
+            scalar_tensor_gradient(ctx.base, exponent, result, grad, 0.0, False),
+        )
+
+
+def pow_tensor_tensor(A, exponent):
+    logger.debug("GEMS_ENFLAME_GCU400 POW_TENSOR_TENSOR")
+    if torch.is_grad_enabled() and (
+        (torch.is_tensor(A) and A.requires_grad)
+        or (torch.is_tensor(exponent) and exponent.requires_grad)
+    ):
+        return _PowTensorTensor.apply(A, exponent)
+    return _pow_tensor_tensor_raw(A, exponent)
+
+
+pow_tensor_tensor.attaches_autograd = True
+
+
 def pow_tensor_tensor_(A, exponent):
-    logger.debug("GEMS_ENFLAME POW_TENSOR_TENSOR_")
+    logger.debug("GEMS_ENFLAME_GCU400 POW_TENSOR_TENSOR_")
     a_s = _scalar_value(A)
     e_s = _scalar_value(exponent)
     if a_s is not None:
@@ -666,20 +874,27 @@ def pow_tensor_tensor_(A, exponent):
 
 
 def pow_tensor_scalar(A, exponent):
-    logger.debug("GEMS_ENFLAME POW_TENSOR_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 POW_TENSOR_SCALAR")
+    if torch.is_grad_enabled() and torch.is_tensor(A) and A.requires_grad:
+        return _PowTensorScalar.apply(A, exponent)
     return _pow_tensor_base_scalar(A, exponent)
 
 
+pow_tensor_scalar.attaches_autograd = True
+
+
 def pow_tensor_scalar_(A, exponent):
-    logger.debug("GEMS_ENFLAME POW_TENSOR_SCALAR_")
+    logger.debug("GEMS_ENFLAME_GCU400 POW_TENSOR_SCALAR_")
     if _flat_guard(A, A.dtype) and A.is_contiguous():
         return _pow_tensor_base_scalar(A, exponent, out=A)
     return pow_func_tensor_scalar(A, exponent, out0=A)
 
 
 def pow_scalar(A, exponent):
-    logger.debug("GEMS_ENFLAME POW_SCALAR")
-    a_s = _scalar_value(A)
-    if a_s is None:
-        return pow_func_scalar_tensor(A, exponent)
-    return _pow_scalar_base(a_s, exponent)
+    logger.debug("GEMS_ENFLAME_GCU400 POW_SCALAR")
+    if torch.is_grad_enabled() and torch.is_tensor(exponent) and exponent.requires_grad:
+        return _PowScalarTensor.apply(A, exponent)
+    return _pow_scalar_raw(A, exponent)
+
+
+pow_scalar.attaches_autograd = True

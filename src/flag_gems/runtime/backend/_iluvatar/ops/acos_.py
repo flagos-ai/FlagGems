@@ -12,10 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 import triton.language.extra.libdevice as libdevice
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -77,6 +81,7 @@ def _acos_strided_kernel(
 
 
 def acos_(A):
+    logger.debug("GEMS_ILUVATAR ACOS_")
     n = A.numel()
     if n == 0:
         return A

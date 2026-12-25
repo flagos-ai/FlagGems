@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 def baddbmm_(self, batch1, batch2, *, beta=1, alpha=1):
-    logger.debug("GEMS_ENFLAME BADDBMM_")
+    logger.debug("GEMS_ENFLAME_GCU400 BADDBMM_")
     # In-place fast path: reuse the gcu400 baddbmm kernel with C == bias ==
     # self. Every program reads only its own bias tile before storing the
     # same tile, so the aliasing is safe; this removes the temporary

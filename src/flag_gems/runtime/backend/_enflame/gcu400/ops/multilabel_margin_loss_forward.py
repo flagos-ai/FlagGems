@@ -937,7 +937,7 @@ class _MultilabelMarginLossForward(torch.autograd.Function):
 def multilabel_margin_loss_forward(
     input: torch.Tensor, target: torch.Tensor, reduction=1
 ):
-    logger.debug("GEMS_ENFLAME MULTILABEL_MARGIN_LOSS_FORWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 MULTILABEL_MARGIN_LOSS_FORWARD")
     if torch.is_grad_enabled() and input.requires_grad:
         return _MultilabelMarginLossForward.apply(input, target, reduction)
     return _forward_impl(input, target, _normalize_reduction(reduction))

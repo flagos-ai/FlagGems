@@ -203,9 +203,11 @@ def _launch_zeros(out):
         block, num_warps = triton.next_power_of_2(n_total), 4
     elif n_total <= 65536:
         block, num_warps = 8192, 4
+    elif out.element_size() == 4:
+        block, num_warps = 32768, 1
     else:
         block, num_warps = 32768, 2
-    grid_size = min(triton.cdiv(n_total, block), NUM_SIPS * 2)
+    grid_size = min(triton.cdiv(n_total, block), NUM_SIPS)
     with torch_device_fn.device(out.device):
         floor_backward_zero_kernel[(grid_size,)](
             out,
@@ -248,7 +250,7 @@ class _FloorFunction(torch.autograd.Function):
 
 
 def floor(A):
-    logger.debug("GEMS_ENFLAME FLOOR")
+    logger.debug("GEMS_ENFLAME_GCU400 FLOOR")
     if torch.is_grad_enabled() and A.requires_grad:
         return _FloorFunction.apply(A)
     if not _flat_eligible(A):
