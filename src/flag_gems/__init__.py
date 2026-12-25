@@ -42,7 +42,7 @@ from flag_gems.patches import patch_empty_vllm  # noqa: F401
 from flag_gems.runtime import flagtune
 from flag_gems.runtime.backend import SpecOpRegistrar
 from flag_gems.runtime.is_same_size_compile import _scope_is_same_size_rule
-from flag_gems.runtime.op_registrar import GeneralOpRegistrar
+from flag_gems.runtime.op_registrar import OVERLOAD_PARENTS, GeneralOpRegistrar
 
 try:
     from flag_gems._version import commit_id as _commit_id
@@ -778,7 +778,7 @@ _FULL_CONFIG = (
         _sobol_engine_initialize_state_,
     ),
     ("_sobol_engine_scramble_", _sobol_engine_scramble_),
-    ("_softmax", softmax),
+    ("_softmax", _softmax),
     ("_softmax.out", softmax_out),
     ("_softmax_backward_data", softmax_backward),
     ("_softmax_backward_data.out", softmax_backward_out),
@@ -1350,6 +1350,7 @@ _FULL_CONFIG = (
         None,
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
+    ("aminmax.out", aminmax_out),
     (
         "angle",
         angle,
@@ -1856,13 +1857,13 @@ _FULL_CONFIG = (
     ("dist", dist),
     ("div.out", true_divide_out),
     ("div.Scalar", true_divide),
-    ("div.Scalar_mode", div_mode),
+    ("div.Scalar_mode", div_scalar_mode),
     ("div.Tensor", true_divide),
-    ("div.Tensor_mode", div_mode),
+    ("div.Tensor_mode", div_tensor_mode),
     ("div_.Scalar", true_divide_),
-    ("div_.Scalar_mode", div_mode_),
+    ("div_.Scalar_mode", div_scalar_mode_),
     ("div_.Tensor", true_divide_),
-    ("div_.Tensor_mode", div_mode_),
+    ("div_.Tensor_mode", div_tensor_mode_),
     ("divide.Scalar", true_divide),
     ("divide.Scalar_mode", div_mode),
     ("divide.Tensor", divide),
@@ -2610,7 +2611,7 @@ _FULL_CONFIG = (
     ("msort", msort),
     ("msort.out", msort_out),
     ("mT", mT),
-    ("mul.Scalar", mul),
+    ("mul.Scalar", mul_scalar),
     (
         "mul.Tensor",
         mul,
@@ -3797,6 +3798,9 @@ for _item in _FULL_CONFIG:
     fn = _item[1]
     func_name = fn.__name__ if hasattr(fn, "__name__") else str(fn)
     FULL_CONFIG_BY_FUNC.setdefault(func_name, []).append(_item)
+    _parent = OVERLOAD_PARENTS.get(_item[0])
+    if _parent and _parent != func_name:
+        FULL_CONFIG_BY_FUNC.setdefault(_parent, []).append(_item)
 
 # Friendly names for only_enable(include=[...]) when the registered impl is *.out
 for _alias, _target in (

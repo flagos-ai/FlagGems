@@ -500,6 +500,18 @@ ops:
   - BLAS
   stages:
   - alpha: 5.5.0
+- id: _softmax
+  description: 'aten::_softmax. Thin wrapper around `softmax`: same reduction,
+    with `half_to_float` selecting a float32 result for fp16 and bf16 inputs.'
+  for:
+  - _softmax
+  labels:
+  - aten
+  - nn.functional
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: _stack
   description: 'Concatenates a sequence of tensors along a new dimension. This is
     the
@@ -1631,6 +1643,17 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: aminmax_out
+  description: 'aten::aminmax.out. Writes the minimum and maximum of `aminmax`
+    into supplied tensors.'
+  for:
+  - aminmax.out
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.6'
 - id: amp_foreach_non_finite_check_and_unscale_
   description: 'Checks gradient tensors for non-finite values (inf or nan) and
 
@@ -6261,8 +6284,6 @@ ops:
 
     '
   for:
-  - div.Scalar_mode
-  - div.Tensor_mode
   - divide.Scalar_mode
   - divide.Tensor_mode
   labels:
@@ -6275,8 +6296,6 @@ ops:
 - id: div_mode_
   description: The in-place version of `div_mode()`.
   for:
-  - div_.Scalar_mode
-  - div_.Tensor_mode
   - divide_.Scalar_mode
   - divide_.Tensor_mode
   labels:
@@ -6320,6 +6339,29 @@ ops:
   - Math
   stages:
   - stable: '2.1'
+- id: div_scalar_mode
+  description: 'aten::div.Scalar_mode. Divides a tensor by a scalar with an optional
+    `rounding_mode`, reusing `div_mode`.'
+  for:
+  - div.Scalar_mode
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
+- id: div_scalar_mode_
+  description: The in-place version of `div_scalar_mode()`.
+  for:
+  - div_.Scalar_mode
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: div_tensor
   description: 'Divides each element of the input `input` by the corresponding element
     of `other`.
@@ -6349,6 +6391,29 @@ ops:
   - Math
   stages:
   - stable: '2.1'
+- id: div_tensor_mode
+  description: 'aten::div.Tensor_mode. Divides a tensor by another tensor with an
+    optional `rounding_mode`, reusing `div_mode`.'
+  for:
+  - div.Tensor_mode
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
+- id: div_tensor_mode_
+  description: The in-place version of `div_tensor_mode()`.
+  for:
+  - div_.Tensor_mode
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: divide
   description: An alias of `div()` for element-wise division.
   for:
@@ -16165,6 +16230,17 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: mul_scalar
+  description: 'aten::mul.Scalar. Multiplies a tensor by a scalar, reusing `mul`.'
+  for:
+  - mul.Scalar
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: multi_margin_loss
   description: Computes the multi-class margin loss with optional class weights.
   for:
