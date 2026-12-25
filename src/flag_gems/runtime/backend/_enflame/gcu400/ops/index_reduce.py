@@ -672,7 +672,7 @@ def _restore_dim(out, inp, dim):
 
 
 def index_reduce_(inp, dim, index, source, reduce, *, include_self=True):
-    logger.debug("GEMS_ENFLAME INDEX_REDUCE_")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_REDUCE_")
     return _index_reduce_impl(
         inp,
         dim,
@@ -1062,7 +1062,7 @@ def _index_reduce_out(
 
 
 def index_reduce(inp, dim, index, source, reduce, *, include_self=True):
-    logger.debug("GEMS_ENFLAME INDEX_REDUCE")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_REDUCE")
     return IndexReduceOpFunction.apply(inp, dim, index, source, reduce, include_self)
 
 
@@ -1110,7 +1110,7 @@ def _axis_view(v, ndim, d):
 
 def index_reduce_backward(grad_out, out, inp, source, dim, index, reduce, include_self):
     """Gradient of index_reduce for prod / mean / amax / amin."""
-    logger.debug("GEMS_ENFLAME INDEX_REDUCE_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_REDUCE_BACKWARD")
     ndim = inp.ndim
     d = dim % ndim
     M = inp.size(d)
@@ -1255,7 +1255,7 @@ def index_reduce_backward(grad_out, out, inp, source, dim, index, reduce, includ
 
 
 def index_reduce_out(inp, dim, index, source, reduce, *, include_self=True, out=None):
-    logger.debug("GEMS_ENFLAME INDEX_REDUCE_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_REDUCE_OUT")
     return _index_reduce_out(
         index_reduce_,
         inp,

@@ -21,9 +21,13 @@ block with the same fused kernel and applies tl.dot based updates for the
 trailing columns.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Fused (register-resident) pivoted Gauss-Jordan on an n x n block.
@@ -393,6 +397,7 @@ def _blocked_inverse(A, out, n, batch, sb, sm, sn):
 
 def inverse(self):
     """Equivalent of torch.inverse / aten::inverse for float32/float64."""
+    logger.debug("GEMS_METAX INVERSE")
     A = self
     if not isinstance(A, torch.Tensor):
         raise RuntimeError("inverse: expected a Tensor")

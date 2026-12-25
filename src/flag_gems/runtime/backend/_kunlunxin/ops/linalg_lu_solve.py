@@ -31,9 +31,13 @@ Measured constraints of this target (Kunlunxin P800 / flagtree Triton 3.6):
   * torch.linalg.lu_factor returns 1-based pivot indices.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _W = 128  # widest 1-D tile this backend lowers correctly
 
@@ -694,6 +698,7 @@ def _batch_stride(t, dims):
 
 
 def linalg_lu_solve(LU, pivots, B, *, left=True, adjoint=False):
+    logger.debug("GEMS_KUNLUNXIN LINALG_LU_SOLVE")
     n = int(LU.shape[-1])
     m = int(pivots.shape[-1])
     bdims = LU.dim() - 2

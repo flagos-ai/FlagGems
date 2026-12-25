@@ -35,11 +35,14 @@ compile time (``MODE``/``FLAGS``): exponent 0.5 becomes a single vector sqrt and
 the general path keeps ATen's 0/1/integral/odd/NaN cases as static branches.
 """
 
+import logging
 import math
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # Exponent special cases, resolved per call (compile-time).
 _M_GENERIC = tl.constexpr(0)
@@ -354,6 +357,7 @@ def _flags(p):
 
 
 def foreach_pow_scalar_list_(self, exponent):
+    logger.debug("GEMS_ASCEND FOREACH_POW_SCALAR_LIST_")
     tensors = list(self)
     n_tensors = len(tensors)
     if n_tensors == 0:

@@ -3676,7 +3676,11 @@ def _fused_jacobi_singular_values(input):
     # cost tracks the chunk count rather than the tile size. Keep the 2-warp
     # setting: 4 warps measured ~5% faster at k=64 but degraded the 64x64
     # accuracy (-19% on the top singular value), so it is not a safe trade.
-    num_warps = 1 if tile <= 512 else 2
+    # A 1024-wide row tile has to stay on a single warp: its 2-warp launch makes
+    # the driver report a KMD Sip exception and abort the process for the
+    # 1024x64 shape, while 4 warps is both slower (75.9 ms vs 35.5 ms at k=64)
+    # and inaccurate on narrow tiles.
+    num_warps = 1 if tile <= 512 or block_r >= 1024 else 2
     s_view = s.reshape(batch, k)
     with torch_device_fn.device(input.device):
         _fused_jacobi_svals_kernel[(batch,)](
@@ -4415,7 +4419,7 @@ def _should_use_gram(batch, m, n):
 
 
 def svd(input, some=True, compute_uv=True):
-    logger.debug("GEMS_ENFLAME SVD")
+    logger.debug("GEMS_ENFLAME_GCU400 SVD")
     if (
         (input.device.type == flag_gems.device)
         and input.dtype == torch.complex64
@@ -4507,7 +4511,7 @@ def svd(input, some=True, compute_uv=True):
 # defect-family workaround as the complex randn/isclose shims in add.py).
 def _install_complex_to_shim():
     current = torch.Tensor.to
-    if getattr(current, "_flaggems_gcu_complex_to_safe", False):
+    if getattr(torch, "_flaggems_gcu_shim_svd_to", False):
         return
 
     def _complex_safe_to(self, *args, **kwargs):
@@ -4539,6 +4543,7 @@ def _install_complex_to_shim():
 
     _complex_safe_to._flaggems_gcu_complex_to_safe = True
     torch.Tensor.to = _complex_safe_to
+    torch._flaggems_gcu_shim_svd_to = True
 
 
 # torch_gcu also cannot multiply a Python complex scalar with a real gcu

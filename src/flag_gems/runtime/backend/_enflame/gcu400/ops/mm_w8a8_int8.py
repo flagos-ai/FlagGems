@@ -56,6 +56,11 @@ _MAX_GEMV_K = 256
 # GCU400 single-dimension grid limit; exceeding it causes OutOfResources at launch.
 _MAX_GRID_X = 65535
 
+# GCU400 has 24 SIPs; grids above one wave run two programs per SIP, where a
+# BM*BN*BK tile volume above 2^22 silently corrupts multi-iteration K loops.
+_NUM_SIPS = 24
+_MAX_MULTIWAVE_TILE_VOLUME = 1 << 22
+
 
 @libentry()
 @triton.jit
@@ -77,6 +82,7 @@ def _w8a8_int8_gemm_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    K_ITERS: tl.constexpr,
     GROUP_M: tl.constexpr,
     A_SCALAR: tl.constexpr,
     B_SCALAR: tl.constexpr,
@@ -85,6 +91,7 @@ def _w8a8_int8_gemm_kernel(
     EVEN_M: tl.constexpr,
     EVEN_N: tl.constexpr,
     EVEN_K: tl.constexpr,
+    B_K_CONTIG: tl.constexpr,
 ):
     # Grouped tile order: consecutive program ids stay inside one M band so the
     # B tiles they touch are reused by the L2 while the A rows stay in cache.
@@ -104,54 +111,106 @@ def _w8a8_int8_gemm_kernel(
 
     # Strides are passed in, so row-major, column-major and broadcast (stride 0)
     # inputs are all handled without a host-side repack.
-    a_ptrs = (
-        a_ptr
-        + offs_m[:, None].to(tl.int64) * stride_am
-        + offs_k[None, :].to(tl.int64) * stride_ak
-    )
-    b_ptrs = (
-        b_ptr
-        + offs_k[:, None].to(tl.int64) * stride_bk
-        + offs_n[None, :].to(tl.int64) * stride_bn
-    )
+    a_row = a_ptr + offs_m[:, None].to(tl.int64) * stride_am
+    a_k = offs_k[None, :].to(tl.int64) * stride_ak
+    if B_K_CONTIG:
+        # B is K-contiguous (stride_bk == 1): load the [N, K] transpose tile row-major for contiguous DMA.
+        b_row = b_ptr + offs_n[:, None].to(tl.int64) * stride_bn
+        b_k = offs_k[None, :].to(tl.int64) * stride_bk
+    else:
+        b_row = b_ptr + offs_k[:, None].to(tl.int64) * stride_bk
+        b_col = offs_n[None, :].to(tl.int64) * stride_bn
 
     if ACC_INT64:
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int64)
     else:
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
 
-    for k in range(0, tl.cdiv(K, BLOCK_K)):
+    for k in range(0, K_ITERS):
         k_remaining = K - k * BLOCK_K
+        k_step = k * BLOCK_K
         if EVEN_M and EVEN_K:
-            a = tl.load(a_ptrs)
+            a = tl.load(a_row + k_step.to(tl.int64) * stride_ak + a_k)
+        elif EVEN_K:
+            a = tl.load(
+                a_row + k_step.to(tl.int64) * stride_ak + a_k,
+                mask=offs_m[:, None] < M,
+                other=0,
+            )
+        elif EVEN_M:
+            a = tl.load(
+                a_row + k_step.to(tl.int64) * stride_ak + a_k,
+                mask=offs_k[None, :] < k_remaining,
+                other=0,
+            )
         else:
             a = tl.load(
-                a_ptrs,
+                a_row + k_step.to(tl.int64) * stride_ak + a_k,
                 mask=(offs_m[:, None] < M) & (offs_k[None, :] < k_remaining),
                 other=0,
             )
-        if EVEN_N and EVEN_K:
-            b = tl.load(b_ptrs)
+        if B_K_CONTIG:
+            if EVEN_N and EVEN_K:
+                bt = tl.load(b_row + k_step.to(tl.int64) * stride_bk + b_k)
+            elif EVEN_K:
+                bt = tl.load(
+                    b_row + k_step.to(tl.int64) * stride_bk + b_k,
+                    mask=offs_n[:, None] < N,
+                    other=0,
+                )
+            elif EVEN_N:
+                bt = tl.load(
+                    b_row + k_step.to(tl.int64) * stride_bk + b_k,
+                    mask=offs_k[None, :] < k_remaining,
+                    other=0,
+                )
+            else:
+                bt = tl.load(
+                    b_row + k_step.to(tl.int64) * stride_bk + b_k,
+                    mask=(offs_n[:, None] < N) & (offs_k[None, :] < k_remaining),
+                    other=0,
+                )
+            if ACC_INT64:
+                acc += tl.dot(a, tl.trans(bt), out_dtype=tl.int32).to(tl.int64)
+            else:
+                acc = tl.dot(a, tl.trans(bt), acc, out_dtype=tl.int32)
         else:
-            b = tl.load(
-                b_ptrs,
-                mask=(offs_n[None, :] < N) & (offs_k[:, None] < k_remaining),
-                other=0,
-            )
-        if ACC_INT64:
-            acc += tl.dot(a, b, out_dtype=tl.int32).to(tl.int64)
-        else:
-            acc = tl.dot(a, b, acc, out_dtype=tl.int32)
-        a_ptrs += BLOCK_K * stride_ak
-        b_ptrs += BLOCK_K * stride_bk
+            if EVEN_N and EVEN_K:
+                b = tl.load(b_row + k_step.to(tl.int64) * stride_bk + b_col)
+            elif EVEN_K:
+                b = tl.load(
+                    b_row + k_step.to(tl.int64) * stride_bk + b_col,
+                    mask=offs_n[None, :] < N,
+                    other=0,
+                )
+            elif EVEN_N:
+                b = tl.load(
+                    b_row + k_step.to(tl.int64) * stride_bk + b_col,
+                    mask=offs_k[:, None] < k_remaining,
+                    other=0,
+                )
+            else:
+                b = tl.load(
+                    b_row + k_step.to(tl.int64) * stride_bk + b_col,
+                    mask=(offs_n[None, :] < N) & (offs_k[:, None] < k_remaining),
+                    other=0,
+                )
+            if ACC_INT64:
+                acc += tl.dot(a, b, out_dtype=tl.int32).to(tl.int64)
+            else:
+                acc = tl.dot(a, b, acc, out_dtype=tl.int32)
 
     # Dequantize once, in FP32: dot * scale_a[row] * scale_b[col] + bias[col].
     if A_SCALAR:
         sa = tl.load(sa_ptr) + tl.zeros((BLOCK_M,), dtype=tl.float32)
+    elif EVEN_M:
+        sa = tl.load(sa_ptr + offs_m)
     else:
         sa = tl.load(sa_ptr + offs_m, mask=offs_m < M, other=0.0)
     if B_SCALAR:
         sb = tl.load(sb_ptr) + tl.zeros((BLOCK_N,), dtype=tl.float32)
+    elif EVEN_N:
+        sb = tl.load(sb_ptr + offs_n)
     else:
         sb = tl.load(sb_ptr + offs_n, mask=offs_n < N, other=0.0)
 
@@ -327,72 +386,65 @@ def _tile_config(m, n, k):
         )
         return block_m, block_n, block_k, num_warps, num_stages, group_m
 
-    # tile sweep (re-measured with batch10, 6 shapes × 3 candidates, see work/mm_w8a8_int8/probe_tile_matrix.py):
-    # BLOCK_M=256/BLOCK_K=128 dominates across the board when m≥256
-    # (4096³: 3.44ms vs 10.18ms@128x128x64, 256x1024x1024: 0.029 vs 0.071ms),
-    # BLOCK_K=128 already pays off at k≥1024 (0.044 vs 0.066ms at k=2048, 1.7x at k=3584),
-    # but for m≤64, BLOCK_M should still hug m, otherwise idle MMA rows eat up the gain
-    # (64x2048x2048: 64x128x128 = 0.046ms, 32x128x64 = 0.130ms).
     if m <= 16:
         block_m = 16
-        num_warps = 4
-    elif m <= 64:
+    elif m <= 384:
         block_m = 64
-        num_warps = 8
-    elif m <= 128:
+    elif m <= 512:
         block_m = 128
-        num_warps = 8
     else:
         block_m = 256
-        num_warps = 8
-    # Square tile (BLOCK_M=BLOCK_N=256): for m>128 it minimizes repeated reads of B,
-    # while maximizing MMA reuse per program. Measured on GCU400 (batch10, 4096³):
-    # 256x256x256 = 0.727ms / 189 TF, 256x128x256 = 1.171ms, 512x128x256 = 0.771ms;
-    # On 1024x4096x4096, 0.200ms vs 0.316ms (256x128x256).
-    block_n = 256 if (m > 128 and n >= 256) else 128
-    # BLOCK_K=512 gives wrong, run-to-run varying results on GCU400 for large K, so cap it at 256.
-    if k >= 512:
-        block_k = 256
-    elif k >= 128:
-        block_k = 128
-    elif k < 64:
-        block_k = 32
+    if n < 128:
+        block_n = 64 if n > 64 else 32
+    elif m <= 16 and triton.cdiv(m, block_m) * triton.cdiv(n, 128) > 48:
+        block_n = 256
     else:
-        block_k = 64
-    num_stages = 2
-
-    # Small square shapes (both M and N at most 512): on shapes like 384 the 256
-    # square tile wastes too much on padding (384 = 256 + 128, the last block is
-    # only half full). Stepping down to a 128 square tile measured 384^3 going from
-    # 0.0137ms/8.3 TF to 0.0094ms/12.0 TF (+46%). Once either M or N exceeds 512
-    # the reuse advantage of the 256 square tile dominates again, so keep it.
-    if m <= 512 and n <= 512 and block_m > 128:
-        block_m = 128
         block_n = 128
-        num_warps = 4
-        # A 128 square tile already fits the shared-memory/pipeline budget, and a
-        # single stage saves one layer of synchronisation: measured on 384^3,
-        # num_stages=1 -> 0.0094ms/12.0 TF, num_stages=2 -> 0.0134ms.
-        num_stages = 1
-        # Same K-tile cap as the main tier above: 512 is not a usable BLOCK_K here.
-        if k >= 256:
-            block_k = max(block_k, 256)
-
-    # Extremely narrow N (n < 128, mask active throughout the tile) paired with a 256-wide K tile falls into GCU's
+    # Extremely narrow N (n < 128, mask active throughout the tile) paired with a wide K tile falls into GCU's
     # silently-wrong-value zone: measurements show 256x1x2048 has 45/256 wrong elements (max absolute difference 8.75).
     # Such shapes fall back to the verified BLOCK_K=128.
     if n < 128:
-        block_k = min(block_k, 128)
+        block_k = 128 if k >= 128 else (64 if k >= 64 else 32)
+    elif k >= 384:
+        block_k = 512
+    elif k >= 256:
+        block_k = 256
+    elif k >= 128:
+        block_k = 128
+    elif k >= 64:
+        block_k = 64
+    else:
+        block_k = 32
+    num_warps = 2
+    num_stages = 2
 
     # INT64 accumulation doubles accumulator register usage, and a 256-row tile hits the resource limit.
     if k > _MAX_K_WITHOUT_INT32_OVERFLOW:
         block_m = min(block_m, 128)
         block_n = min(block_n, 128)
-    if n < 128:
-        block_n = 64 if n > 64 else 32
-    if num_warps > 4 and (block_m * block_n) < 8192:
-        num_warps = 4
-    return block_m, block_n, block_k, num_warps, num_stages, _GROUP_M
+    # Balance the per-wave A/B working set: 2-row groups for small grids, 6 for moderate squares.
+    grid_m = triton.cdiv(m, block_m)
+    grid_n = triton.cdiv(n, block_n)
+    if (
+        grid_m * grid_n > _NUM_SIPS
+        and triton.cdiv(k, block_k) > 1
+        and block_m * block_n * block_k > _MAX_MULTIWAVE_TILE_VOLUME
+    ):
+        while block_m * block_n * block_k > _MAX_MULTIWAVE_TILE_VOLUME and block_k > 64:
+            block_k //= 2
+        while block_m * block_n * block_k > _MAX_MULTIWAVE_TILE_VOLUME and block_n > 32:
+            block_n //= 2
+        while block_m * block_n * block_k > _MAX_MULTIWAVE_TILE_VOLUME and block_m > 16:
+            block_m //= 2
+        grid_m = triton.cdiv(m, block_m)
+        grid_n = triton.cdiv(n, block_n)
+    if grid_m <= 8:
+        group_m = 2
+    elif grid_m <= 16 and grid_n <= 32:
+        group_m = 6
+    else:
+        group_m = 2
+    return block_m, block_n, block_k, num_warps, num_stages, group_m
 
 
 def _check_inputs(a, b, scale_a, scale_b, bias):
@@ -465,7 +517,7 @@ def _launch(a, b, scale_a, scale_b, bias, out, m, n, k):
 
     block_m, block_n, block_k, num_warps, num_stages, group_m = _tile_config(m, n, k)
     # GCU400's grid.x limit is 65535, while tile counts along m/n multiply directly.
-    # Large-N shapes (e.g. 8192x152064x3584 → 64×1188 = 76032) would directly
+    # Large-N shapes (e.g. 8192x152064x3584 -> 64x1188 = 76032) would directly
     # OutOfResources, so chunk along N and launch segment by segment: tile size, register usage, and
     # numerics are unchanged, just a few more launches.
     blocks_m = triton.cdiv(m, block_m)
@@ -509,10 +561,12 @@ def _launch(a, b, scale_a, scale_b, bias, out, m, n, k):
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             BLOCK_K=block_k,
+            K_ITERS=triton.cdiv(k, block_k),
             GROUP_M=group_m,
             EVEN_M=m % block_m == 0,
             EVEN_N=width % block_n == 0,
             EVEN_K=k % block_k == 0,
+            B_K_CONTIG=b_view.stride(0) == 1,
             num_warps=num_warps,
             num_stages=num_stages,
             **epilogue,

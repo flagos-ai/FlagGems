@@ -156,7 +156,7 @@ def unpack_seq_triton(
     # block_t/block_d are accepted for signature compatibility with the
     # generic implementation; the fixed-grid flat-run kernel derives its
     # own tiling and ignores them.
-    logger.debug("GEMS_ENFLAME UNPACK_SEQ_TRITON")
+    logger.debug("GEMS_ENFLAME_GCU400 UNPACK_SEQ_TRITON")
     original_shape = packed_tensor.shape
     if len(original_shape) > 3:
         B, Lmax = original_shape[:2]

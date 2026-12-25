@@ -88,6 +88,9 @@ def arccosh_kernel(
         y = tl.log(
             x + tl.minimum(q, 3.4028234663852886e38) * tl.rsqrt(tl.maximum(q, 1e-30))
         )
+        # x*x overflows fp32 above 1e19, and x<1 cancels to finite/-inf, so branch explicitly.
+        y = tl.where(x > 1.0e19, tl.log(x) + 0.6931471805599453, y)
+        y = tl.where(x >= 1.0, y, float("nan"))
         if EVEN:
             tl.store(out_ptr + off, y)
         else:
@@ -140,7 +143,7 @@ def _out_dtype(input):
 
 
 def arccosh(A):
-    logger.debug("GEMS_ENFLAME ARCCOSH")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCCOSH")
     x = A if A.is_contiguous() else A.contiguous()
     out = torch.empty(x.shape, dtype=_out_dtype(x), device=x.device)
     _launch(x, out)
@@ -148,7 +151,7 @@ def arccosh(A):
 
 
 def arccosh_out(A, out):
-    logger.debug("GEMS_ENFLAME ARCCOSH_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCCOSH_OUT")
     x = A if A.is_contiguous() else A.contiguous()
     if out.is_contiguous() and out.numel() == x.numel():
         _launch(x, out)

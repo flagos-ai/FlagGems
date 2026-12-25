@@ -41,6 +41,44 @@ def test_log1p(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, res_out.dtype)
 
 
+# The full value-range sweep. Integer inputs are promoted to float32 by both
+# ATen and the kernel, so the reference handles them directly; the boundary
+# cases (x <= -1 for signed ints) are covered by the special-value test below.
+LOG1P_RANGE_DTYPES = utils.FLOAT_DTYPES + utils.ALL_INT_DTYPES + utils.BYTE_DTYPES
+
+
+@pytest.mark.log1p
+@pytest.mark.parametrize("dtype", LOG1P_RANGE_DTYPES)
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("value_range", utils.VALUE_RANGES)
+def test_log1p_value_ranges(shape, dtype, value_range):
+    torch.manual_seed(0)
+    inp = utils.make_range_input(shape, dtype, value_range)
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch.log1p(ref_inp)
+    res_out = flag_gems.log1p(inp)
+    assert res_out.dtype == ref_out.dtype
+    utils.gems_assert_close(res_out, ref_out, res_out.dtype, equal_nan=True)
+
+
+@pytest.mark.log1p
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_log1p_noncontiguous(dtype):
+    """A transposed, strided view must produce the same values as its copy."""
+    torch.manual_seed(0)
+    base = torch.rand((32, 64, 3), dtype=dtype, device=flag_gems.device)
+    inp = base.permute(2, 0, 1)[::2]
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch.log1p(ref_inp)
+    res_out = flag_gems.log1p(inp)
+    utils.gems_assert_close(res_out, ref_out, res_out.dtype)
+
+
+# log1p is defined over floats in ATen, but the CUDA kernel promotes integral
+# inputs to float first, so 1-byte ints are also accepted. Byte-int inputs stay
+# in [0, 100) to keep log1p finite and away from the domain boundary.
+
+
 @pytest.mark.log1p_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -51,6 +89,44 @@ def test_log1p_(shape, dtype):
     ref_out = ref_inp.log1p_()
     res_out = flag_gems.log1p_(inp)
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.log1p_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("value_range", utils.VALUE_RANGES)
+def test_log1p__value_ranges(shape, dtype, value_range):
+    torch.manual_seed(0)
+    inp = utils.make_range_input(shape, dtype, value_range)
+    ref_inp = utils.to_reference(inp.clone())
+    ref_out = ref_inp.log1p_()
+    res_out = flag_gems.log1p_(inp)
+    assert res_out is inp
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+# ATen has no fp8 log1p, so the reference is computed in fp32 on the upcast
+# input and re-encoded to fp8. Away from the x == -1 domain boundary the
+# kernel matches that re-encoding bit for bit (the boundary saturates to the
+# dtype minimum instead of -inf, which e4m3fn cannot represent anyway), so the
+# sweep is restricted to (0, 1) where both sides stay finite and in range.
+@pytest.mark.log1p
+@pytest.mark.skipif(
+    not utils.FP8_DTYPES,
+    reason="float8 coverage requires PyTorch float8 support on this device",
+)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+def test_log1p_float8(dtype, shape):
+    torch.manual_seed(0)
+    span = torch.empty(shape, dtype=torch.float64, device="cpu").uniform_()
+    inp = span.to(dtype).to(flag_gems.device)
+    ref_out = torch.log1p(utils.to_reference(inp, upcast=True)).to(dtype)
+    res_out = flag_gems.log1p(inp)
+    assert res_out.dtype == dtype
+    utils.gems_assert_equal(
+        res_out.view(torch.uint8), utils.to_reference(ref_out).view(torch.uint8)
+    )
 
 
 QUICK_MODE = utils.QUICK_MODE

@@ -39,7 +39,7 @@ def is_nonzero(A: torch.Tensor) -> bool:
     Returns:
         bool: True if the element is non-zero, False otherwise.
     """
-    logger.debug("GEMS_TSINGMICRO IS_NONZERO")
+    logger.debug("GEMS_TSINGMICRO_TX82 IS_NONZERO")
     if A.numel() != 1:
         raise RuntimeError("bool value of Tensor with more than one value is ambiguous")
     result = is_nonzero_func(A)

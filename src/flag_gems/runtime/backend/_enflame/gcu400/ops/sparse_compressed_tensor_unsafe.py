@@ -149,7 +149,9 @@ def sparse_compressed_tensor_unsafe(
     device=None,
     pin_memory=None,
 ):
-    logger.debug("GEMS_ENFLAME SPARSE COMPRESSED TENSOR UNSAFE")
+    logger.debug(
+        "GEMS_ENFLAME_GCU400 SPARSE_COMPRESSED_TENSOR_UNSAFE COMPRESSED TENSOR UNSAFE"
+    )
     if layout is None:
         raise RuntimeError(
             "sparse_compressed_tensor_unsafe(): specified layout must be one of "

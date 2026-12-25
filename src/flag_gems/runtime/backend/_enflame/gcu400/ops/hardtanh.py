@@ -212,6 +212,7 @@ def _launch_flat(X, Y, numel, min_val, max_val, block, num_warps, body, grid_cap
 
 
 def hardtanh(A, min_val=-1.0, max_val=1.0):
+    logger.debug("GEMS_ENFLAME_GCU400 HARDTANH")
     if not isinstance(A, torch.Tensor):
         raise TypeError("hardtanh(): expected a Tensor")
     if A.dtype not in _FLAT_DTYPES:
@@ -241,7 +242,7 @@ def hardtanh(A, min_val=-1.0, max_val=1.0):
 
 
 def hardtanh_out(A, min_val=-1.0, max_val=1.0, *, out=None):
-    logger.debug("GEMS_ENFLAME HARDTANH_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 HARDTANH_OUT")
     if out is None:
         return hardtanh(A, min_val, max_val)
     if not isinstance(A, torch.Tensor) or not isinstance(out, torch.Tensor):

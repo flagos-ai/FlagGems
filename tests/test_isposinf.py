@@ -27,6 +27,11 @@ def test_isposinf(shape, dtype):
 def test_isposinf_int(shape, dtype):
     # Integer dtypes can never hold inf, so the result is all-False; ATen
     # accepts them and the gems kernel matches.
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "native torch.isposinf aborts (SIGABRT) on int8/uint8 GCU device "
+            "tensors; the device reference is unavailable on this backend"
+        )
     low = 0 if dtype is torch.uint8 else -100
     inp = torch.randint(low, 101, shape, dtype=dtype, device="cpu").to(flag_gems.device)
     ref_out = torch.isposinf(utils.to_reference(inp))

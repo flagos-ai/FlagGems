@@ -21,9 +21,13 @@ If a row's indices turn out not to be non-decreasing, that row falls back to the
 inside the same kernel, and the semantics stay correct.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["cummaxmin_backward"]
 
@@ -200,6 +204,7 @@ def _zero_fill(numel, dtype, device):
 
 
 def cummaxmin_backward(grad_output, input, indices, dim):
+    logger.debug("GEMS_ENFLAME_GCU400 CUMMAXMIN_BACKWARD")
     ndim = grad_output.ndim
     if dim < 0:
         dim += ndim

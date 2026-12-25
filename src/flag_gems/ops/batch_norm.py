@@ -90,23 +90,26 @@ def _fused(
             g = tl.load(G + linear_offset(logical, SH, GS), valid, other=0).to(
                 tl.float32
             )
-            product = (g * (x - mean)).to(X.dtype.element_ty).to(tl.float32)
+            # Keep moment sums and shuffled partials in the accumulation dtype.
+            # Rounding each partial back to FP16/BF16 amplifies cancellation in
+            # dx and loses accuracy against the wide-precision BN reference.
+            product = g * (x - mean)
             ds += product
             db += g
     lane = tid % 32
     for shift in tl.static_range(5):
         delta = 16 >> shift
         partner = tl.where(lane + delta < 32, tid + delta, tid)
-        ds += tl.gather(ds, partner, 0).to(X.dtype.element_ty).to(tl.float32)
-        db += tl.gather(db, partner, 0).to(X.dtype.element_ty).to(tl.float32)
+        ds += tl.gather(ds, partner, 0)
+        db += tl.gather(db, partner, 0)
     leaders = tl.arange(0, 32)
     ds = tl.where(leaders < 16, tl.gather(ds, leaders % 16 * 32, 0), 0)
     db = tl.where(leaders < 16, tl.gather(db, leaders % 16 * 32, 0), 0)
     for shift in tl.static_range(5):
         delta = 16 >> shift
         partner = tl.where(leaders + delta < 32, leaders + delta, leaders)
-        ds += tl.gather(ds, partner, 0).to(X.dtype.element_ty).to(tl.float32)
-        db += tl.gather(db, partner, 0).to(X.dtype.element_ty).to(tl.float32)
+        ds += tl.gather(ds, partner, 0)
+        db += tl.gather(db, partner, 0)
     dot = tl.sum(tl.where(leaders == 0, ds, 0), 0)
     sums = tl.sum(tl.where(leaders == 0, db, 0), 0)
     inv = tl.load(RSTD + ch * RS).to(tl.float32)
@@ -1250,7 +1253,7 @@ def batch_norm(
     momentum=0.1,
     eps=1e-05,
 ):
-    logger.debug("GEMS BATCHNORM_FORWARD")
+    logger.debug("GEMS BATCH_NORM")
 
     input_3d = make_3d_for_bn(input)
 

@@ -17,6 +17,8 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from triton import knobs
+from triton.runtime import driver as _triton_driver
 
 from flag_gems.runtime import torch_device_fn  # noqa: F401
 from flag_gems.utils import libentry
@@ -34,6 +36,30 @@ _GRID_SIZE = 48
 # Persistent-grid programs for the flat high-rank pad path.  grid.x must stay
 # <= 65535 on GCU400; a strided loop covers the remaining tiles.
 _MAX_PROGRAMS = 2048
+
+# Compiled launcher handles keyed by every factor Triton specialises on; the
+# tensors and scalars are still passed fresh on each call.
+_LAUNCH_CACHE = {}
+_LAUNCH_CACHE_MAX = 256
+
+
+def _launch_cached(cache_key, build, grid_x, args):
+    runtime = knobs.runtime
+    if runtime.launch_enter_hook.calls or runtime.launch_exit_hook.calls:
+        return False
+    entry = _LAUNCH_CACHE.get(cache_key)
+    if entry is None:
+        entry = build()
+        if entry is None:
+            return False
+        if len(_LAUNCH_CACHE) >= _LAUNCH_CACHE_MAX:
+            _LAUNCH_CACHE.clear()
+        _LAUNCH_CACHE[cache_key] = entry
+    run, function, packed = entry
+    driver = _triton_driver.active
+    stream = driver.get_current_stream(driver.get_current_device())
+    run(grid_x, 1, 1, stream, function, packed, None, None, None, *args)
+    return True
 
 
 @triton.jit(do_not_specialize=["value"])
@@ -209,7 +235,9 @@ def _build_rows_plan(in_shape, out_shape, valid_start, valid_end):
         )
         rank = 3
     if rank == 1:
-        block_c = 8192
+        # Small 1D outputs are launch-bound, so cap the block at what the row
+        # actually needs instead of a fixed 8192-wide tile.
+        block_c = min(8192, max(256, triton.next_power_of_2(out_last)))
         unroll = 4
     else:
         block_c = min(2048, triton.next_power_of_2(out_last))
@@ -299,7 +327,7 @@ def _build_plan(in_shape, pad_list):
 
 
 def _constant_pad_nd_impl(inp, pad_list, value=0):
-    logger.debug("GEMS_ENFLAME CONSTANT_PAD_ND")
+    logger.debug("GEMS_ENFLAME_GCU400 CONSTANT_PAD_ND")
     in_shape = tuple(inp.shape)
     pad_key = tuple(int(x) for x in pad_list)
     key = (in_shape, pad_key)
@@ -319,6 +347,7 @@ def _constant_pad_nd_impl(inp, pad_list, value=0):
         return _generic_pad(inp, pad_list, mode="constant", value=value)
     out = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
     src = inp.contiguous()
+    aligned = (src.data_ptr() % 16 == 0, out.data_ptr() % 16 == 0)
     if kind == "flat":
         _, _, out_numel, block, nprog, meta_host = plan
         mkey = (in_shape, pad_key, str(inp.device))
@@ -326,6 +355,45 @@ def _constant_pad_nd_impl(inp, pad_list, value=0):
         if meta is None:
             meta = torch.tensor(meta_host, dtype=torch.int32, device=inp.device)
             _META_CACHE[mkey] = meta
+        lkey = (
+            "flat",
+            key,
+            inp.dtype,
+            inp.device.index,
+            aligned,
+            type(value),
+            meta.data_ptr() % 16 == 0,
+        )
+        args = (
+            src.data_ptr(),
+            out.data_ptr(),
+            value,
+            out_numel,
+            meta.data_ptr(),
+            len(in_shape),
+            block,
+            nprog,
+        )
+
+        def build_flat():
+            compiled = _pad_flat_kernel[(nprog,)](
+                src,
+                out,
+                value,
+                out_numel,
+                meta,
+                NDIM=len(in_shape),
+                BLOCK=block,
+                NPROG=nprog,
+                num_warps=4,
+            )
+            inner = compiled[0] if isinstance(compiled, tuple) else compiled
+            if inner is None:
+                return None
+            return (inner.run, inner.function, inner.packed_metadata)
+
+        if _launch_cached(lkey, build_flat, nprog, args):
+            return out
         _pad_flat_kernel[(nprog,)](
             src,
             out,
@@ -359,6 +427,61 @@ def _constant_pad_nd_impl(inp, pad_list, value=0):
         unroll,
         nprog,
     ) = rows
+    lkey = ("rows", key, inp.dtype, inp.device.index, aligned, type(value))
+    args = (
+        src.data_ptr(),
+        out.data_ptr(),
+        value,
+        n_rows,
+        o1,
+        n0,
+        n1,
+        in_last,
+        out_last,
+        pad_left,
+        vs0,
+        ve0,
+        vs1,
+        ve1,
+        ncb,
+        rank,
+        block_c,
+        nprog,
+        ncb == 1,
+        unroll,
+    )
+
+    def build_rows():
+        compiled = constant_pad_nd_rows_kernel.fn[(nprog, 1, 1)](
+            src,
+            out,
+            value,
+            n_rows,
+            o1,
+            n0,
+            n1,
+            in_last,
+            out_last,
+            pad_left,
+            vs0,
+            ve0,
+            vs1,
+            ve1,
+            ncb,
+            rank,
+            block_c,
+            nprog,
+            ncb == 1,
+            unroll,
+            num_warps=2,
+        )
+        inner = compiled[0] if isinstance(compiled, tuple) else compiled
+        if inner is None:
+            return None
+        return (inner.run, inner.function, inner.packed_metadata)
+
+    if _launch_cached(lkey, build_rows, nprog, args):
+        return out
     constant_pad_nd_rows_kernel[(nprog,)](
         src,
         out,
@@ -404,6 +527,7 @@ class _ConstantPadNdFunction(torch.autograd.Function):
 
 
 def constant_pad_nd(inp, pad_list, value=0):
+    logger.debug("GEMS_ENFLAME_GCU400 CONSTANT_PAD_ND")
     if torch.is_grad_enabled() and inp.requires_grad:
         return _ConstantPadNdFunction.apply(inp, pad_list, value)
     return _constant_pad_nd_impl(inp, pad_list, value)
