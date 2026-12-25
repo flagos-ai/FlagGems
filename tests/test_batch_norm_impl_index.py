@@ -175,5 +175,5 @@ def test_batch_norm_impl_index_strided_running_stats(shape, dtype):
     utils.gems_assert_close(res_save_var, ref_save_var, dtype)
     utils.gems_assert_close(running_mean, ref_running_mean, dtype)
     utils.gems_assert_close(running_var, ref_running_var, dtype)
-    utils.gems_assert_equal(untouched_mean, running_mean_buf[1::2])
-    utils.gems_assert_equal(untouched_var, running_var_buf[1::2])
+    utils.gems_assert_equal(untouched_mean.cpu(), running_mean_buf[1::2].cpu())
+    utils.gems_assert_equal(untouched_var.cpu(), running_var_buf[1::2].cpu())
