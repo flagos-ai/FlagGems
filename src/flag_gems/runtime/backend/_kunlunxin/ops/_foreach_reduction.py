@@ -31,6 +31,7 @@ dtype: an fp32 accumulator would lose precision for fp64 and int64 inputs, and
 ATen keeps the input dtype for the zero-dimensional result.
 """
 
+import importlib
 import logging
 from typing import Any, List, Optional, Sequence
 
@@ -593,6 +594,132 @@ def _norm_direct_finish_kernel(
     tl.store(o, tl.sqrt(tl.sum(partial)))
 
 
+# Large homogeneous lists go through the tile-language row-reduce already tuned
+# in ``vector_norm``: each tensor is viewed as ``(rows, 4096)`` and the TLE
+# descriptor copy pipelines the GM -> LM loads across the row block, while the
+# fp32 row squares are folded by one finish launch.  Measured on P800 for
+# 16 x (4096, 4096) (do_bench median, native = 377/384/790us):
+#   fp16 386us (0.98x native, 1.53x faster than the direct path's 590us),
+#   bf16 371us (1.04x native), fp32 627us (1.27x native, was 0.86x).
+# Smaller tensors, shapes that do not tile exactly, or a backend without the
+# TLE extension keep the direct-pointer path below unchanged.
+_TLE_NORM_NCOLS = 4096
+_TLE_NORM_MIN_NUMEL = 1 << 23
+_TLE_NORM_MAX_ROWS = 4096
+_TLE_NORM_RUNTIME_OK = [True]
+
+
+class _TlePtrBase:
+    """Minimal descriptor base for ``TensorDescriptor``.
+
+    ``from_tensor`` re-reads shape/stride on every call and would need a
+    descriptor cache to avoid 32 Python-side builds per list; this lightweight
+    base keeps the descriptor construction cheap without pinning any tensor.
+    """
+
+    __slots__ = ("ptr", "dtype", "n")
+
+    def __init__(self, ptr: int, dtype: torch.dtype, numel: int):
+        self.ptr = ptr
+        self.dtype = dtype
+        self.n = numel
+
+    def data_ptr(self) -> int:
+        return self.ptr
+
+    def numel(self) -> int:
+        return self.n
+
+    def element_size(self) -> int:
+        return self.dtype.itemsize
+
+    def is_floating_point(self) -> bool:
+        return self.dtype.is_floating_point
+
+
+def _try_norm_tle(
+    tensors: List[torch.Tensor],
+    out_ptrs: List[int],
+    device: torch.device,
+    in_dtype: torch.dtype,
+    in_dt,
+    n: int,
+) -> bool:
+    """Large-list L2 via the TLE row-reduce; False means fall back to direct."""
+    if not _TLE_NORM_RUNTIME_OK[0]:
+        return False
+    if in_dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return False
+    if n < _TLE_NORM_MIN_NUMEL or n % _TLE_NORM_NCOLS:
+        return False
+    rows = n // _TLE_NORM_NCOLS
+    if rows > _TLE_NORM_MAX_ROWS:
+        return False
+    try:
+        vn = importlib.import_module(f"{__package__}.vector_norm")
+        if not getattr(vn, "_TLE_GPU_OK", False):
+            return False
+        plan = vn._tle_norm_plan(rows, _TLE_NORM_NCOLS, in_dtype)
+        if plan is None:
+            return False
+        xb, yb, ns = plan
+        if rows % xb or _TLE_NORM_NCOLS % yb:
+            return False
+        need_pad = _TLE_NORM_NCOLS % yb != 0
+        tail = vn._tle_tail(_TLE_NORM_NCOLS, yb)
+    except (ImportError, AttributeError):
+        _TLE_NORM_RUNTIME_OK[0] = False
+        return False
+
+    nt = len(tensors)
+    partial = torch.empty_strided(
+        (nt * rows,), (1,), dtype=torch.float32, device=device
+    )
+    part_ptr = partial.data_ptr()
+    try:
+        with torch_device_fn.device(device):
+            for i, t in enumerate(tensors):
+                a_desc = vn.TensorDescriptor(
+                    _TlePtrBase(t.data_ptr(), in_dtype, n),
+                    [rows, _TLE_NORM_NCOLS],
+                    [_TLE_NORM_NCOLS, 1],
+                    [xb, yb],
+                )
+                c_desc = vn.TensorDescriptor(
+                    _TlePtrBase(part_ptr + i * rows * 4, torch.float32, rows),
+                    [rows],
+                    [1],
+                    [xb],
+                )
+                vn._tle_norm_row_kernel[(triton.cdiv(rows, xb),)](
+                    a_desc,
+                    c_desc,
+                    _TLE_NORM_NCOLS,
+                    xb,
+                    yb,
+                    ns,
+                    vn._TLE_NORM_DTYPE[in_dtype],
+                    need_pad,
+                    TAIL=tail,
+                    SQ_ONLY=True,
+                    isCloseCoreTiling=False,
+                )
+            _norm_direct_finish_kernel[(nt,)](
+                partial,
+                *out_ptrs,
+                rows,
+                in_dt,
+                triton.next_power_of_2(rows),
+                num_warps=4,
+            )
+        return True
+    except Exception:
+        # A toolchain without the TLE lowering can raise at compile time;
+        # disable it once for the process and let the direct path take over.
+        _TLE_NORM_RUNTIME_OK[0] = False
+        return False
+
+
 def _norm_direct(
     tensors: List[torch.Tensor],
     numels: List[int],
@@ -633,6 +760,8 @@ def _norm_direct(
     # Bound the final tl.arange before allocating scratch or launching stage 1.
     if chunks > (1 << 20):
         return None
+    if _try_norm_tle(tensors, out_ptrs, device, in_dtype, in_dt, n):
+        return outs
     warps = _norm_direct_warps(block)
     with torch_device_fn.device(device):
         if chunks == 1:
