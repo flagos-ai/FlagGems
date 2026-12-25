@@ -57,7 +57,11 @@ try:
     #
     # Release builds (no ".dev") are left untouched. This does not change the
     # filename or metadata version, which stay bound to `version` above.
-    if ".dev" in __version__ and _commit_id:
+    #
+    # setuptools-scm dev builds since v9 embed the commit in the local version
+    # segment already (e.g. '5.6.0.dev0+g6d39eecbd'), so only append the commit
+    # id when it is not already present, avoiding a doubled '+g<hash>+g<hash>'.
+    if ".dev" in __version__ and _commit_id and _commit_id not in __version__:
         __version__ = f"{__version__}+{_commit_id}"
 except ImportError:
     try:
@@ -2741,7 +2745,16 @@ _FULL_CONFIG = (
         None,
         (AUTOGRAD_BACKEND_DISPATCH_KEY,) if pixel_shuffle is _ops.pixel_shuffle else (),
     ),
-    ("pixel_unshuffle", pixel_unshuffle),
+    (
+        "pixel_unshuffle",
+        pixel_unshuffle,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if pixel_unshuffle is _ops.pixel_unshuffle
+            else ()
+        ),
+    ),
     ("pixel_unshuffle.out", pixel_unshuffle_out),
     ("poisson", poisson, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("poisson_nll_loss", poisson_nll_loss),
@@ -2754,9 +2767,32 @@ _FULL_CONFIG = (
         None,
         (AUTOGRAD_BACKEND_DISPATCH_KEY,) if polygamma_ is _ops.polygamma_ else (),
     ),
-    ("pow.Scalar", pow_scalar),
-    ("pow.Tensor_Scalar", pow_tensor_scalar),
-    ("pow.Tensor_Tensor", pow_tensor_tensor),
+    (
+        "pow.Scalar",
+        pow_scalar,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if pow_scalar is _ops.pow_scalar else (),
+    ),
+    (
+        "pow.Tensor_Scalar",
+        pow_tensor_scalar,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if pow_tensor_scalar is _ops.pow_tensor_scalar
+            else ()
+        ),
+    ),
+    (
+        "pow.Tensor_Tensor",
+        pow_tensor_tensor,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if pow_tensor_tensor is _ops.pow_tensor_tensor
+            else ()
+        ),
+    ),
     ("pow_.Scalar", pow_tensor_scalar_),
     ("pow_.Tensor", pow_tensor_tensor_),
     ("prelu", prelu),
@@ -2903,9 +2939,27 @@ _FULL_CONFIG = (
     ("relu6", relu6),
     ("relu6_", relu6_),
     ("relu_", relu_),
-    ("remainder.Scalar", remainder),
+    (
+        "remainder.Scalar",
+        remainder,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if remainder is _ops.remainder
+            else ()
+        ),
+    ),
     ("remainder.Scalar_Tensor", remainder),
-    ("remainder.Tensor", remainder),
+    (
+        "remainder.Tensor",
+        remainder,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if remainder is _ops.remainder
+            else ()
+        ),
+    ),
     ("remainder_.Scalar", remainder_),
     ("remainder_.Tensor", remainder_),
     (
@@ -3088,9 +3142,18 @@ _FULL_CONFIG = (
     ("silu_backward.grad_input", silu_backward_out),
     ("sin", sin, None, (AUTOGRAD_BACKEND_DISPATCH_KEY,) if sin is _ops.sin else ()),
     ("sin_", sin_),
-    ("sinc", sinc),
+    ("sinc", sinc, None, (AUTOGRAD_BACKEND_DISPATCH_KEY,) if sinc is _ops.sinc else ()),
     ("sinc_", sinc_),
-    ("sinh", sinh),
+    (
+        "sinh",
+        sinh,
+        None,
+        (
+            (f"Autograd{backend_info.dispatch_key}",)
+            if sinh.__module__ == "flag_gems.ops.sinh"
+            else ()
+        ),
+    ),
     ("sinh_", sinh_),
     ("slice_backward", slice_backward),
     ("slice_copy.Tensor", slice_copy),
@@ -3880,12 +3943,23 @@ __all__ = [
     "linalg_eigh_backward",
     "linalg_solve_ex_backward",
     "linalg_svd_backward",
+    "log10_backward",
+    "log1p_backward",
+    "log2_backward",
     "log_softmax_backward",
     "logaddexp2_backward",
     "logaddexp_backward",
+    "logcumsumexp_backward",
+    "logsumexp_backward",
+    "lu_unpack_backward",
+    "max_backward",
     "max_pool3d_backward",
+    "max_unpool2d_backward",
+    "max_unpool3d_backward",
     "maximum_backward",
     "mean_backward",
+    "median_backward",
+    "min_backward",
     "minimum_backward",
     "mm_backward",
     "mode_backward",
