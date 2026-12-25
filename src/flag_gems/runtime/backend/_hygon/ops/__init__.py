@@ -183,6 +183,7 @@ from ._fused_rms_norm_backward import (
 from ._masked_scale import _masked_scale
 from ._native_batch_norm_legit_no_training import _native_batch_norm_legit_no_training
 from ._native_multi_head_attention import _native_multi_head_attention
+from ._sample_dirichlet import _sample_dirichlet
 from ._scaled_dot_product_attention_math_for_mps import (
     _scaled_dot_product_attention_math_for_mps,
 )
@@ -587,6 +588,7 @@ __all__ = [
     "_masked_scale",
     "_native_batch_norm_legit_no_training",
     "_native_multi_head_attention",
+    "_sample_dirichlet",
     "_scaled_dot_product_attention_math_for_mps",
     "_scaled_dot_product_flash_attention",
     "_sparse_softmax_backward_data",
