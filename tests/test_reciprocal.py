@@ -312,6 +312,33 @@ def test_reciprocal_negative_view(dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
+@pytest.mark.reciprocal
+@utils._SKIP_FP64
+def test_reciprocal_float64_keeps_its_digits():
+    # ATen computes in double. A float32 computation is off by 1e-8, and it turns
+    # the reciprocal of 1e-300 into an infinity.
+    inp = torch.tensor(
+        [0.1, 3.0, 1e-300, -7.25, 1e300], dtype=torch.float64, device=flag_gems.device
+    )
+
+    res_out = flag_gems.reciprocal(inp)
+
+    torch.testing.assert_close(
+        res_out.cpu(), torch.reciprocal(inp.cpu()), rtol=1e-13, atol=0
+    )
+
+
+@pytest.mark.reciprocal
+@utils._SKIP_FP64
+def test_number_over_float64_tensor(registered_reciprocal):
+    # ``number / tensor`` is ``tensor.reciprocal() * number`` in PyTorch.
+    inp = torch.tensor([0.1, 3.0, 1e-300], dtype=torch.float64, device=flag_gems.device)
+
+    res_out = 1.0 / inp
+
+    torch.testing.assert_close(res_out.cpu(), 1.0 / inp.cpu(), rtol=1e-13, atol=0)
+
+
 @pytest.mark.reciprocal_backward
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
