@@ -36,6 +36,16 @@ device = device.name
 
 
 @libentry()
+@triton.jit(do_not_specialize=["n_elements"])
+def cast_kernel(inp, out, n_elements, BLOCK_SIZE: tl.constexpr):
+    pid = ext.program_id(0)
+    offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offset < n_elements
+    vals = tl.load(inp + offset, mask=mask)
+    tl.store(out + offset, vals.to(out.type.element_ty), mask=mask)
+
+
+@libentry()
 @triton.jit(do_not_specialize=["n_elements", "part_num"])
 def scan_part_sum_kernel(
     inp,
@@ -50,13 +60,14 @@ def scan_part_sum_kernel(
     mask = offset < n_elements
 
     inp_ptrs = inp + offset
-    inp_vals = tl.load(inp_ptrs, mask=mask)
+    inp_vals = tl.load(inp_ptrs, mask=mask, other=0)
     if (
-        tl.constexpr(inp_vals.dtype.is_int64())
-        or tl.constexpr(inp_vals.dtype.is_uint64())
-    ) or tl.constexpr(inp_vals.dtype.is_fp64()):
+        tl.constexpr(out.type.element_ty.is_int64())
+        or tl.constexpr(out.type.element_ty.is_uint64())
+        or tl.constexpr(out.type.element_ty.is_fp64())
+    ):
         inp_vals = inp_vals
-    elif tl.constexpr(inp_vals.dtype.is_int()):
+    elif tl.constexpr(out.type.element_ty.is_int()):
         inp_vals = inp_vals.to(tl.int32)
     else:
         inp_vals = inp_vals.to(tl.float32)
@@ -65,10 +76,10 @@ def scan_part_sum_kernel(
     part_sum_via_sum = tl.sum(inp_vals)
 
     out_ptrs = out + offset
-    tl.store(out_ptrs, result, mask=mask)
+    tl.store(out_ptrs, result.to(out.type.element_ty), mask=mask)
 
     partial_sum_ptrs = partial_sum + pid
-    tl.store(partial_sum_ptrs, part_sum_via_sum)
+    tl.store(partial_sum_ptrs, part_sum_via_sum.to(partial_sum.type.element_ty))
 
 
 @libentry()
@@ -120,13 +131,14 @@ def scan_part_sum_abc_kernel(
 
     mask = b_idx < B
     inp_ptrs = inp + offset
-    inp_vals = tl.load(inp_ptrs, mask=mask)
+    inp_vals = tl.load(inp_ptrs, mask=mask, other=0)
     if (
-        tl.constexpr(inp_vals.dtype.is_int64())
-        or tl.constexpr(inp_vals.dtype.is_uint64())
-    ) or tl.constexpr(inp_vals.dtype.is_fp64()):
+        tl.constexpr(out.type.element_ty.is_int64())
+        or tl.constexpr(out.type.element_ty.is_uint64())
+        or tl.constexpr(out.type.element_ty.is_fp64())
+    ):
         inp_vals = inp_vals
-    elif tl.constexpr(inp_vals.dtype.is_int()):
+    elif tl.constexpr(out.type.element_ty.is_int()):
         inp_vals = inp_vals.to(tl.int32)
     else:
         inp_vals = inp_vals.to(tl.float32)
@@ -135,10 +147,10 @@ def scan_part_sum_abc_kernel(
     part_sum_via_sum = tl.sum(inp_vals)
 
     out_ptrs = out + offset
-    tl.store(out_ptrs, result, mask=mask)
+    tl.store(out_ptrs, result.to(out.type.element_ty), mask=mask)
 
     partial_sum_ptrs = partial_sum + part_offset
-    tl.store(partial_sum_ptrs, part_sum_via_sum)
+    tl.store(partial_sum_ptrs, part_sum_via_sum.to(partial_sum.type.element_ty))
 
 
 @libentry()
@@ -214,21 +226,27 @@ def scan_then_fan(inp, out, A, B, C, dtype):
 
 def cumsum(inp, dim=1, *, dtype=None):
     logger.debug("GEMS_ASCEND CUMSUM")
-    assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
-    shape = inp.shape
-    dim = dim % inp.ndim
-    M = 1
-    N = shape[dim]
-    for i in range(dim):
-        M *= shape[i]
+    if inp.ndim == 0:
+        if dim not in (0, -1):
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of [-1, 0], but got {dim})"
+            )
+    else:
+        assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
+        dim = dim % inp.ndim
+
     inp = inp.contiguous()
 
     if dtype is None:
         dtype = inp.dtype
-        if dtype is torch.bool:
+        if dtype in (
+            torch.bool,
+            torch.int8,
+            torch.int16,
+            torch.int32,
+            torch.uint8,
+        ):
             dtype = torch.int64
-    if inp.dtype in (torch.int8, torch.int16, torch.int32, torch.uint8):
-        dtype = torch.int64
     out = torch.empty_like(inp, dtype=dtype)
 
     # Empty tensor: return early to avoid the zero-size division below
@@ -236,11 +254,35 @@ def cumsum(inp, dim=1, *, dtype=None):
     if inp.numel() == 0:
         return out
 
-    K = inp.numel() // M // N
-
     compute_dtype = out.dtype
-    if inp.dtype == torch.float16 or inp.dtype == torch.bfloat16:
+    if out.dtype in (torch.float16, torch.bfloat16):
         compute_dtype = torch.float32
+    elif out.dtype in (torch.bool, torch.int8, torch.int16, torch.uint8):
+        compute_dtype = torch.int32
+
+    if inp.ndim == 0:
+        with torch_device_fn.device(inp.device):
+            cast_kernel[(1,)](inp.reshape(1), out.reshape(1), 1, BLOCK_SIZE=1)
+        return out
+
+    # BiShengIR does not lower in-kernel int/float -> 64-bit casts feeding
+    # tl.cumsum; pre-cast into the 64-bit target dtype before scanning.
+    if out.dtype in (torch.int64, torch.float64) and inp.dtype != out.dtype:
+        cast_inp = torch.empty_like(inp, dtype=out.dtype)
+        n_elements = inp.numel()
+        block_size = min(1024, triton.next_power_of_2(n_elements))
+        with torch_device_fn.device(inp.device):
+            cast_kernel[(triton.cdiv(n_elements, block_size),)](
+                inp, cast_inp, n_elements, BLOCK_SIZE=block_size
+            )
+        inp = cast_inp
+
+    shape = inp.shape
+    M = 1
+    N = shape[dim]
+    for i in range(dim):
+        M *= shape[i]
+    K = inp.numel() // M // N
 
     if M == 1 and K == 1:
         scan_then_fan_col(inp, out, N, compute_dtype)
