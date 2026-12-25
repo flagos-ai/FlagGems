@@ -45,6 +45,7 @@ from pathlib import Path
 
 import yaml
 
+SAFE_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 SRC = Path("src/flag_gems")
 OPERATORS_YAML = Path("conf/operators.yaml")
 DEPRECATED_YAML = Path("conf/deprecated_operators.yaml")
@@ -77,7 +78,7 @@ PUBLIC_API = {
 
 
 def read_operators(source: str) -> dict[str, dict]:
-    data = yaml.safe_load(source) or {}
+    data = yaml.load(source, Loader=SAFE_YAML_LOADER) or {}
     return {op["id"]: op for op in data.get("ops", []) if "id" in op}
 
 
@@ -88,7 +89,7 @@ def _read_ids(path: Path) -> set[str]:
 
 
 def read_missing_export_ids() -> set[str]:
-    ids = yaml.safe_load(MISSING_EXPORTS_YAML.read_text())
+    ids = yaml.load(MISSING_EXPORTS_YAML.read_text(), Loader=SAFE_YAML_LOADER)
     if not isinstance(ids, list) or not all(isinstance(op_id, str) for op_id in ids):
         raise ValueError(f"{MISSING_EXPORTS_YAML} must contain a list of IDs")
     unique_ids = set(ids)

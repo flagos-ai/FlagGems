@@ -52,9 +52,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         if: github.event_name != 'merge_group'
         with:
-          # fetch-depth 0 required by derive_changed_operators.py (base...head
-          # diff). On ubuntu-latest a full clone is fast via GitHub's own network.
+          # Keep merge-base history for base...head diffs. Fetch file contents
+          # on demand for checkout and comparisons against the PR base.
           fetch-depth: 0
+          filter: blob:none
 
       - name: Set up Python
         if: github.event_name != 'merge_group'
