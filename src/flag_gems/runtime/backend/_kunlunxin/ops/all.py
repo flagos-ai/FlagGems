@@ -22,6 +22,11 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import (
+    contiguous_cast,
+    fill_scalar_,
+    normalize_dims,
+)
 
 try:
     import triton.experimental.tle.language as tle
@@ -686,29 +691,6 @@ def reduce_all(a, b):
 
 @libentry()
 @triton.jit
-def all_elem_s1(inp, mid, n, BLOCK: tl.constexpr):
-    pid = ext.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n
-    v = tl.load(inp + offs, mask=mask, other=1)
-    nz = tl.where(mask, v != 0, True)
-    r = tl.reduce(nz, axis=0, combine_fn=reduce_all)
-    tl.store(mid + pid, r)
-
-
-@libentry()
-@triton.jit
-def all_elem_s2(mid, out, n, BLOCK: tl.constexpr):
-    offs = tl.arange(0, BLOCK)
-    mask = offs < n
-    v = tl.load(mid + offs, mask=mask, other=1)
-    nz = tl.where(mask, v != 0, True)
-    r = tl.reduce(nz, axis=0, combine_fn=reduce_all)
-    tl.store(out, r)
-
-
-@libentry()
-@triton.jit
 def all_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr):
     """Stage-2 global all reduction (shared with isclose.py)."""
     offset = tl.arange(0, BLOCK_MID)
@@ -726,21 +708,17 @@ def all(inp):
     # hit `TritonXPUUnrollControl` uni_sram overflows, and a failed compile is only
     # paid for *per call* -- the fallback then masked it into an 8 s/call benchmark
     # cell. The row path below is unaffected; see evidence/all-dim-20260916/ §5.
-    if inp.is_contiguous():
-        return _global_all(inp)
-    n = inp.numel()
-    out = torch.empty_strided((), (), dtype=torch.bool, device=inp.device)
-    block_size = 2048
-    mid_size = triton.cdiv(n, block_size)
-    mid = torch.empty((mid_size,), dtype=torch.bool, device=inp.device)
-    with torch_device_fn.device(inp.device):
-        all_elem_s1[(mid_size, 1)](inp, mid, n, block_size, buffer_size_limit=2048)
-        if mid_size == 1:
-            return mid.reshape([])
-        all_elem_s2[(1, 1)](
-            mid, out, mid_size, triton.next_power_of_2(mid_size), buffer_size_limit=2048
-        )
-    return out
+    dtype = torch.uint8 if inp.dtype == torch.uint8 else torch.bool
+    if not inp.numel():
+        return fill_scalar_(torch.empty((), dtype=dtype, device=inp.device), 1)
+    # The flat kernel must only see logical elements. Its packed-bool route
+    # needs both a complete word and a word-aligned start.
+    widen = inp.dtype == torch.uint8 or (
+        inp.dtype == torch.bool and (inp.numel() % 4 or inp.storage_offset() % 4)
+    )
+    source = contiguous_cast(inp, torch.float32 if widen else inp.dtype)
+    result = _global_all(source)
+    return result.to(dtype) if dtype == torch.uint8 else result
 
 
 def _per_row_all(inp, M, N, out_shape):
@@ -762,7 +740,9 @@ def _per_row_all(inp, M, N, out_shape):
     # element) and view the bytes as words.
     key = (M, N, inp.dtype)
     src_ok = inp.dtype in (torch.float16, torch.float32, torch.bfloat16, torch.bool)
-    src = inp if (inp.is_contiguous() and N >= 2 and src_ok) else None
+    # The descriptor path needs a full minimum column tile. Let the
+    # pointer kernels handle shorter rows instead of shrinking it below 8.
+    src = inp if inp.ndim == 2 and inp.is_contiguous() and N >= 8 and src_ok else None
     if _TLE_MIN_AVAILABLE and src is not None and key not in _TLE_MIN_FAILED:
         try:
             out = _tle_min_row(src, M, N)
@@ -813,56 +793,37 @@ def _per_row_all(inp, M, N, out_shape):
 
 def all_dim(inp, dim=None, keepdim=False):
     logger.debug("GEMS_KUNLUNXIN ALL_DIM")
-    shape = list(inp.shape)
-    orig_ndim = inp.ndim
-
-    if dim is None:
-        out = all(inp)
-        if keepdim:
-            out = torch.reshape(out, [1] * orig_ndim)
-        return out
-
-    assert dim >= -orig_ndim and dim < orig_ndim, "Invalid dim"
-    dim = dim % orig_ndim
-    N = shape[dim]
-    inp = dim_compress(inp, dim)
-    shape[dim] = 1
-    M = inp.numel() // N
-
-    if M == 1:
-        out = all(inp).reshape(shape)
-    else:
-        out = _per_row_all(inp, M, N, shape)
-
-    if not keepdim and out.ndim > 0:
-        out = out.squeeze(dim) if dim < out.ndim else out
-    return out
+    return all_dims(inp, dim, keepdim)
 
 
 def all_dims(inp, dim=None, keepdim=False):
     logger.debug("GEMS_KUNLUNXIN ALL_DIMS")
-
-    if dim is None or isinstance(dim, int):
-        return all_dim(inp, dim=dim, keepdim=keepdim)
-    orig_ndim = inp.ndim
-    assert ((i >= -orig_ndim and i < orig_ndim) for i in dim), "Invalid dim"
-
-    shape = list(inp.shape)
-    dim = [d % orig_ndim for d in dim]
-    inp = dim_compress(inp, dim)
-    N = 1
-    for i in dim:
-        N *= shape[i]
-        shape[i] = 1
-    M = inp.numel() // N
-
-    if M == 1:
-        out = all(inp).reshape(shape)
-    else:
-        out = _per_row_all(inp, M, N, shape)
-
+    if dim is None:
+        out = all(inp)
+        return out.reshape([1] * inp.ndim) if keepdim else out
+    dims = [] if dim == [] or dim == () else normalize_dims(inp, dim)
+    if inp.ndim == 0:
+        return all(inp)
+    shape = [1 if d in dims else size for d, size in enumerate(inp.shape)]
     if not keepdim:
-        for d in sorted(dim, reverse=True):
-            if out.ndim > 0:
-                out = out.squeeze(dim=d)
-    return out
+        shape = [size for d, size in enumerate(shape) if d not in dims]
+    dtype = torch.uint8 if inp.dtype == torch.uint8 else torch.bool
+    if not inp.numel():
+        return fill_scalar_(torch.empty(shape, dtype=dtype, device=inp.device), 1)
+
+    N = 1
+    for d in dims:
+        N *= inp.shape[d]
+    M = inp.numel() // N
+    if M == 1:
+        return all(inp).reshape(shape)
+
+    # A logical flatten must not opt a higher-rank input into the 2-D
+    # descriptor launch. The pointer kernels already index M x N linearly.
+    source = dim_compress(inp, dims)
+    if dtype == torch.uint8 or (
+        source.dtype == torch.bool and (N < 8 or source.storage_offset() % 4)
+    ):
+        source = contiguous_cast(source, torch.float32)
+    out = _per_row_all(source, M, N, shape)
+    return out.to(dtype) if dtype == torch.uint8 else out
