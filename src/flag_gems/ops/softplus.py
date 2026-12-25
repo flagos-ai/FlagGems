@@ -277,6 +277,9 @@ def softplus(self, beta=1.0, threshold=20.0):
     return pointwise_autograd(self, _softplus_forward_impl, beta, threshold)
 
 
+softplus.attaches_autograd = True
+
+
 def softplus_backward(grad_output, self, beta=1.0, threshold=20.0):
     return _run(grad_output, self, beta, threshold)
 

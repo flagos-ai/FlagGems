@@ -416,6 +416,9 @@ def sort(inp, dim=-1, descending=False):
     return sort_stable(inp, stable=True, dim=dim, descending=descending)
 
 
+sort.attaches_autograd = True
+
+
 def sort_stable(inp, *, stable, dim=-1, descending=False):
     logger.debug("GEMS_KUNLUNXIN SORT_STABLE")
     return index_autograd(
@@ -424,6 +427,9 @@ def sort_stable(inp, *, stable, dim=-1, descending=False):
         [inp],
         {"stable": bool(stable), "dim": dim, "descending": descending},
     )
+
+
+sort_stable.attaches_autograd = True
 
 
 def _sort_stable_forward(inp, *, stable, dim=-1, descending=False):

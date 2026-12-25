@@ -276,6 +276,9 @@ def neg(A):
     return neg_func(A)
 
 
+neg.attaches_autograd = True
+
+
 def neg_(A):
     if _needs_graph_op(A):
         return torch.ops.flag_gems._neg_inplace_graph_v1.default(A)

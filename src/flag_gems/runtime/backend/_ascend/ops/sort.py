@@ -376,11 +376,17 @@ def sort(inp, dim=-1, descending=False):
     )
 
 
+sort.attaches_autograd = True
+
+
 def sort_stable(inp, *, stable, dim=-1, descending=False):
     logger.debug("GEMS_ASCEND SORT_STABLE")
     return index_autograd(
         "sort", _sort_impl, [inp], {"dim": dim, "descending": descending}
     )
+
+
+sort_stable.attaches_autograd = True
 
 
 def _sort_impl(inp, dim, descending):
