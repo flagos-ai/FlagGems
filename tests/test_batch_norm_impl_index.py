@@ -93,3 +93,83 @@ def test__batch_norm_impl_index(shape, dtype, affine):
     utils.gems_assert_close(res_save_var, ref_save_var, dtype)
     utils.gems_assert_close(running_mean, ref_running_mean, dtype)
     utils.gems_assert_close(running_var, ref_running_var, dtype)
+
+
+@pytest.mark.batch_norm_impl_index
+@pytest.mark.skipif(
+    not IS_KUNLUNXIN,
+    reason="strided running-stat views are a Kunlunxin regression test",
+)
+@pytest.mark.parametrize("shape", [(8, 8, 4, 4), (8, 6, 4, 4), (64, 6, 4, 4)])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_batch_norm_impl_index_strided_running_stats(shape, dtype):
+    C = shape[1]
+
+    inp = torch.randn(size=shape, dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(size=(C,), dtype=dtype, device=flag_gems.device)
+    bias = torch.randn(size=(C,), dtype=dtype, device=flag_gems.device)
+    running_mean_buf = torch.zeros(2 * C, dtype=dtype, device=flag_gems.device)
+    running_var_buf = torch.ones(2 * C, dtype=dtype, device=flag_gems.device)
+    running_mean_buf[1::2] = 0.5
+    running_var_buf[1::2] = 0.5
+    running_mean = running_mean_buf[::2]
+    running_var = running_var_buf[::2]
+    untouched_mean = running_mean_buf[1::2].clone()
+    untouched_var = running_var_buf[1::2].clone()
+
+    ref_inp = utils.to_reference(inp, True)
+    ref_weight = utils.to_reference(weight, True)
+    ref_bias = utils.to_reference(bias, True)
+    ref_running_mean = utils.to_reference(running_mean, True)
+    ref_running_var = utils.to_reference(running_var, True)
+
+    if IS_KUNLUNXIN and ref_inp.device.type != "cpu":
+        ref_inp = ref_inp.cpu()
+        ref_weight = ref_weight.cpu()
+        ref_bias = ref_bias.cpu()
+        ref_running_mean = ref_running_mean.cpu()
+        ref_running_var = ref_running_var.cpu()
+
+    (
+        ref_out,
+        ref_save_mean,
+        ref_save_var,
+        ref_reserve,
+        ref_impl_index,
+    ) = torch._batch_norm_impl_index(
+        ref_inp,
+        ref_weight,
+        ref_bias,
+        ref_running_mean,
+        ref_running_var,
+        True,
+        0.1,
+        1e-5,
+        True,
+    )
+
+    (
+        res_out,
+        res_save_mean,
+        res_save_var,
+        res_reserve,
+        res_impl_index,
+    ) = flag_gems._batch_norm_impl_index(
+        inp,
+        weight,
+        bias,
+        running_mean,
+        running_var,
+        True,
+        0.1,
+        1e-5,
+        True,
+    )
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_close(res_save_mean, ref_save_mean, dtype)
+    utils.gems_assert_close(res_save_var, ref_save_var, dtype)
+    utils.gems_assert_close(running_mean, ref_running_mean, dtype)
+    utils.gems_assert_close(running_var, ref_running_var, dtype)
+    utils.gems_assert_equal(untouched_mean, running_mean_buf[1::2])
+    utils.gems_assert_equal(untouched_var, running_var_buf[1::2])
