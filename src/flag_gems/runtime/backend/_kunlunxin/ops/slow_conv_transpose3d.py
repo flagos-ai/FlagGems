@@ -57,7 +57,6 @@ load.
 
 import importlib
 import logging
-import sys
 
 import torch
 import triton
@@ -396,6 +395,47 @@ def _sct3d_scatter_kernel(
 
 
 # ---------------------------------------------------------------------------
+# 5. constant / bias fill: the empty-contraction branch returns the broadcast
+#    bias (or zero) over the output layout, filled by a device kernel rather
+#    than a host-side ``zero_()`` / ``copy_()``.
+# ---------------------------------------------------------------------------
+@triton.jit
+def _sct3d_fill_kernel(
+    o_ptr,
+    b_ptr,
+    TOTAL,
+    W_OUT,
+    H_OUT,
+    D_OUT,
+    C_OUT,
+    OSN,
+    OSC,
+    OSD,
+    OSH,
+    OSW,
+    B_SN,
+    HAS_BIAS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    ok = off < TOTAL
+    ow = off % W_OUT
+    t = off // W_OUT
+    oh = t % H_OUT
+    t = t // H_OUT
+    od = t % D_OUT
+    t = t // D_OUT
+    co = t % C_OUT
+    nb = t // C_OUT
+    if HAS_BIAS:
+        v = tl.load(b_ptr + co * B_SN, mask=ok, other=0.0)
+    else:
+        v = tl.zeros((BLOCK,), dtype=o_ptr.dtype.element_ty)
+    dst = nb * OSN + co * OSC + od * OSD + oh * OSH + ow * OSW
+    tl.store(o_ptr + dst, v, mask=ok)
+
+
+# ---------------------------------------------------------------------------
 # host side
 # ---------------------------------------------------------------------------
 def _pow2(value, lo, hi):
@@ -413,15 +453,32 @@ def _tiles(w_out, c_out, k_tot):
     return block_m, block_co, block_k
 
 
-def _bias_or_zero(target, bias):
-    """Pre-fill ``target`` the way native pre-fills its buffer."""
-    if target.numel() == 0:
+def _fill_output(out, bias, N, C_OUT, D_OUT, H_OUT, W_OUT):
+    """Fill ``out`` with the broadcast bias (or zero) through a device kernel."""
+    total = N * C_OUT * D_OUT * H_OUT * W_OUT
+    if total == 0:
         return
-    if bias is None:
-        target.zero_()
-    else:
-        bias_view = bias.reshape(1, -1, 1, 1, 1)
-        target.copy_(bias_view.expand_as(target))
+    o_sn, o_sc, o_sd, o_sh, o_sw = out.stride()
+    has_bias = bias is not None
+    b_sn = bias.stride(0) if has_bias else 0
+    _sct3d_fill_kernel[(triton.cdiv(total, _PREP_BLOCK),)](
+        out,
+        bias if has_bias else out,
+        total,
+        W_OUT,
+        H_OUT,
+        D_OUT,
+        C_OUT,
+        o_sn,
+        o_sc,
+        o_sd,
+        o_sh,
+        o_sw,
+        b_sn,
+        HAS_BIAS=has_bias,
+        BLOCK=_PREP_BLOCK,
+        num_warps=4,
+    )
 
 
 def _launch(
@@ -691,7 +748,6 @@ def slow_conv_transpose3d(
 
     shape = (N, C_out, D_out, H_out, W_out)
     expected = shape[1:] if unbatched else shape
-    wrote_out = False
     if out is not None:
         if not torch.is_tensor(out):
             raise TypeError("slow_conv_transpose3d: out must be a Tensor")
@@ -700,11 +756,10 @@ def slow_conv_transpose3d(
                 "slow_conv_transpose3d: out shape %s does not match expected %s"
                 % (tuple(out.shape), expected)
             )
-        if out.is_contiguous():
-            target = out.unsqueeze(0) if unbatched else out
-            wrote_out = True
-        else:
-            target = torch.empty(shape, device=x.device, dtype=x.dtype)
+        # The kernels index the output through its strides (the scatter kernel
+        # handles ``OSW != 1``), so a supplied out buffer is written in place
+        # regardless of its layout.
+        target = out.unsqueeze(0) if unbatched else out
     else:
         target = torch.empty(shape, device=x.device, dtype=x.dtype)
 
@@ -717,19 +772,21 @@ def slow_conv_transpose3d(
     if P_TOTAL <= 0:
         # A non-positive output extent is illegal in native; leave an empty
         # tensor (no kernel launch) rather than reading a negative bound.
+        if out is not None:
+            return out
         target = torch.empty(
             (N, C_out) + tuple(max(v, 0) for v in (D_out, H_out, W_out)),
             device=x.device,
             dtype=x.dtype,
         )
-        shape = target.shape
-        expected = shape[1:] if unbatched else shape
-    elif N == 0 or C_out == 0:
+        return target[0] if unbatched else target
+
+    if N == 0 or C_out == 0:
         pass
     elif C_in == 0 or x.numel() == 0:
         # Empty contraction, or an empty spatial extent made non-empty by the
-        # padding: the output is exactly the pre-filled buffer.
-        _bias_or_zero(target, bias_c)
+        # padding: the output is exactly the bias/zero fill.
+        _fill_output(target, bias_c, N, C_out, D_out, H_out, W_out)
     else:
         _launch(
             x,
@@ -752,16 +809,5 @@ def slow_conv_transpose3d(
         )
 
     if out is not None:
-        if not wrote_out:
-            out.copy_(target[0] if unbatched else target)
         return out
     return target[0] if unbatched else target
-
-
-# ``flag_gems.ops.<name>`` is resolved by attribute, and the generic module
-# exports the generic implementation there, so mirror the registrar's global
-# replacement on the ``flag_gems.ops`` namespace as well.  ``sys.modules`` is
-# used instead of an import to stay clear of the import cycle during start-up.
-_gems_ops = sys.modules.get("flag_gems.ops")
-if _gems_ops is not None:
-    setattr(_gems_ops, "slow_conv_transpose3d", slow_conv_transpose3d)

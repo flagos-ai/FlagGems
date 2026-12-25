@@ -1409,6 +1409,38 @@ def _patch_lu_unpack_ops_module():
 
 _patch_lu_unpack_ops_module()
 
+_slow_conv_transpose3d_ops_patched = False
+
+
+def _patch_slow_conv_transpose3d_ops_module():
+    """Route ``flag_gems.ops.slow_conv_transpose3d`` to the vendor kernel.
+
+    ``SpecOpRegistrar`` only swaps the top-level ``flag_gems.<name>``, but
+    ``benchmark/test_slow_conv_transpose3d.py`` passes
+    ``flag_gems.ops.slow_conv_transpose3d`` directly as ``gems_op``.  Same
+    process-global, idempotent pattern as ``_patch_lu_unpack_ops_module``.
+    """
+    global _slow_conv_transpose3d_ops_patched
+    if _slow_conv_transpose3d_ops_patched:
+        return
+    _slow_conv_transpose3d_ops_patched = True
+
+    import importlib
+
+    try:
+        _generic_module = importlib.import_module("flag_gems.ops.slow_conv_transpose3d")
+    except ImportError:
+        return
+    _generic_module.slow_conv_transpose3d = slow_conv_transpose3d
+
+    import flag_gems
+
+    if getattr(flag_gems, "ops", None) is not None:
+        setattr(flag_gems.ops, "slow_conv_transpose3d", slow_conv_transpose3d)
+
+
+_patch_slow_conv_transpose3d_ops_module()
+
 # Importing from the submodule above rebinds this name to the module; rebind
 # the function so the vendor override is registered.
 special_scaled_modified_bessel_k0 = _scaled_bessel_k0_fn
