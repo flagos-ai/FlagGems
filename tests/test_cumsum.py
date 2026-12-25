@@ -50,12 +50,14 @@ def test_cumsum(shape, dtype):
 
     dim = 1 if shape == utils.REDUCTION_SHAPES[-1] else -1
     if dtype in utils.INT_DTYPES:
-        inp = torch.randint(-3, 3, shape, device=flag_gems.device).to(dtype)
-        # Native Enflame cumsum rejects the valid int64-promoted integer
-        # output before the FlagGems operation can be tested.
-        ref_inp = (
-            inp.cpu() if flag_gems.vendor_name == "enflame" else utils.to_reference(inp)
-        )
+        if flag_gems.vendor_name == "enflame":
+            # Native GCU Long-to-Short conversion and integer promotion are
+            # unsupported; construct the same valid typed fixture on CPU.
+            ref_inp = torch.randint(-3, 3, shape, dtype=dtype)
+            inp = ref_inp.to(flag_gems.device)
+        else:
+            inp = torch.randint(-3, 3, shape, device=flag_gems.device).to(dtype)
+            ref_inp = utils.to_reference(inp)
     else:
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
         ref_inp = utils.to_reference(inp, True)

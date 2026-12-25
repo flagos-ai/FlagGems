@@ -43,8 +43,15 @@ random.seed(time.time() // 100)
 def test_cumsum_(shape, dtype):
     dim = 1 if shape == utils.REDUCTION_SHAPES[-1] else -1
     if dtype in utils.INT_DTYPES:
-        inp = torch.randint(-3, 3, shape, device=flag_gems.device).to(dtype)
-        ref_inp = utils.to_reference(inp)
+        if flag_gems.vendor_name == "enflame":
+            # Avoid an unsupported native narrowing cast before the tested
+            # scan. Independently clone the reference for the in-place call.
+            host = torch.randint(-3, 3, shape, dtype=dtype)
+            inp = host.to(flag_gems.device)
+            ref_inp = host.clone()
+        else:
+            inp = torch.randint(-3, 3, shape, device=flag_gems.device).to(dtype)
+            ref_inp = utils.to_reference(inp).clone()
     else:
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
         ref_inp = utils.to_reference(inp, True)
@@ -58,14 +65,16 @@ def test_cumsum_(shape, dtype):
 
 @pytest.mark.cumsum_
 @pytest.mark.parametrize("dtype", [torch.int8, torch.uint8, torch.int64, torch.float64])
-def test_operator_contract_cumsum_inplace_dtype_and_strided_alias(dtype):
+@pytest.mark.parametrize("strided", [False, True])
+def test_operator_contract_cumsum_inplace_dtype_and_strided_alias(dtype, strided):
     if dtype == torch.float64 and flag_gems.vendor_name == "mthreads":
         pytest.skip("MThreads does not implement FP64 storage arithmetic")
     source = torch.arange(24).to(dtype).reshape(4, 6)
     expected = source.clone()
-    expected[:, ::2].cumsum_(0)
+    expected_view = expected[:, ::2] if strided else expected
+    expected_view.cumsum_(0)
     backing = source.to(flag_gems.device)
-    view = backing[:, ::2]
+    view = backing[:, ::2] if strided else backing
     actual = flag_gems.cumsum_(view, 0)
     assert actual is view
     utils.gems_assert_equal(backing.cpu(), expected)

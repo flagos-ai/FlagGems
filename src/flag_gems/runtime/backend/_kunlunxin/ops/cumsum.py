@@ -725,8 +725,14 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
         K *= size
     M //= K
 
+    # Exact aliasing is safe: row/flat/MM tiles load before storing to their
+    # disjoint addresses; grouped scans finish the sums pass first, and the
+    # middle-axis path materializes its complete prefixes before copying back.
+    # A different view of overlapping storage still needs a temporary.
     direct = (
-        out is not None and out.is_contiguous() and not torch._C._is_alias_of(inp, out)
+        out is not None
+        and out.is_contiguous()
+        and (out is inp or not torch._C._is_alias_of(inp, out))
     )
     work = (
         prepare_out(out, shape, dtype, inp.device)
