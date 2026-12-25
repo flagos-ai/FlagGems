@@ -278,6 +278,8 @@ def pytest_configure(config):
         except AttributeError:
             pass
 
+    if flag_gems.vendor_name == "kunlunxin":
+        config.pluginmanager.set_blocked("repeat")
     # On MThreads, ATen conv runs with TF32 operands by default
     # (torch.backends.mudnn.allow_tf32 is True), so the device reference
     # carries ~1e-3 error while the kernels under test compute ieee fp32 --

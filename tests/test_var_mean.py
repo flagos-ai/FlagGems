@@ -107,7 +107,8 @@ def test_operator_contract_var_mean_strided_fp64(dim):
             ref,
             torch.float64,
             equal_nan=True,
-            torch_tolerances=(1e-5, 1e-5),
+            rtol=1e-5,
+            atol=1e-5,
         )
 
 

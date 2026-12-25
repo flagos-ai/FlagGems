@@ -95,6 +95,7 @@ NO_QUICK_CPU_TESTS=(
 NO_KERNEL_CHECK_TESTS=(
   "benchmark/test_is_same_size.py" # Native is_same_size only compares shapes.
   "benchmark/test_rms_norm_w8a16_fp8.py"
+  "benchmark/test_clone_backward.py" # Native backward returns the upstream gradient.
   "benchmark/test_pin_memory.py" # Pinning and its copy run on the host.
 )
 
@@ -116,20 +117,24 @@ SHARED_SMOKE_TESTS=(
   tests/test_shape_utils.py
   tests/test_tensor_wrapper.py
 )
+DAILY_DESELECT_ARGS=()
 declare -A DAILY_TRITON_TEST_BLACKLIST=()
 if $FULL_RUN && [[ "${DAILY_TRITON_TEST:-}" == "1" ]]; then
-  while read -r test_file _reason; do
-    [[ -z "$test_file" || "$test_file" == \#* ]] && continue
-    DAILY_TRITON_TEST_BLACKLIST["$test_file"]=1
+  while read -r test_selector _reason; do
+    [[ -z "$test_selector" || "$test_selector" == \#* ]] && continue
+    if [[ "$test_selector" == *::* ]]; then
+      DAILY_DESELECT_ARGS+=("--deselect=$test_selector")
+    else
+      DAILY_TRITON_TEST_BLACKLIST["$test_selector"]=1
+    fi
   done < "$(dirname "${BASH_SOURCE[0]}")/daily-triton-test-blacklist.txt"
 fi
 declare -A ASCEND_DAILY_OP_BLACKLIST=()
-ASCEND_DAILY_DESELECT_ARGS=()
 if $FULL_RUN && [[ "${BACKEND:-}" == *ascend* ]]; then
   while read -r test_selector _reason; do
     [[ -z "$test_selector" || "$test_selector" == \#* ]] && continue
     if [[ "$test_selector" == *::* ]]; then
-      ASCEND_DAILY_DESELECT_ARGS+=("--deselect=$test_selector")
+      DAILY_DESELECT_ARGS+=("--deselect=$test_selector")
     else
       ASCEND_DAILY_OP_BLACKLIST["$test_selector"]=1
     fi
@@ -266,7 +271,7 @@ run_batch() {
   fi
   echo "Running ${label} for batch of $# files:"
   printf '  %s\n' "$@"
-  timeout "$timeout_s" coverage run -m pytest -s $flags $extra_flags "${ASCEND_DAILY_DESELECT_ARGS[@]}" "$@"
+  timeout "$timeout_s" coverage run -m pytest -s $flags $extra_flags "${DAILY_DESELECT_ARGS[@]}" "$@"
   local rc=$?
   if [[ $rc -ne 0 ]]; then
     if [[ $rc -eq 124 ]]; then
@@ -369,14 +374,15 @@ fi
 # Skipped for full-range daily runs (CHANGED_FILES == __ALL__) because the GPU
 # accuracy run already covers all files; running them again on CPU reference
 # doubles the runtime for negligible extra signal in that context.
-if ! $FULL_RUN; then
-  for item in "${TEST_CASES_CPU[@]}"; do
-    echo "Running quick-cpu mode unit tests for ${item}"
-    if ! coverage run -m pytest -s ${EXTRA_OPTS} ${item} --ref=cpu --quick; then
-      if $FAIL_FAST; then exit 1; fi
-      FAILURES+=("${item} (quick-cpu)")
-    fi
-  done
+if ! $FULL_RUN && [[ ${#TEST_CASES_CPU[@]} -gt 0 ]]; then
+  # Batch the quick-cpu pass into one pytest process: its per-file startup
+  # dominates on PRs that touch many test files, and the GPU pass above
+  # already reports individual failures before this lane runs.
+  echo "Running quick-cpu mode unit tests for ${#TEST_CASES_CPU[@]} files: ${TEST_CASES_CPU[*]}"
+  if ! coverage run -m pytest -s ${EXTRA_OPTS} "${TEST_CASES_CPU[@]}" --ref=cpu --quick; then
+    if $FAIL_FAST; then exit 1; fi
+    FAILURES+=("quick-cpu (${#TEST_CASES_CPU[@]} files): ${TEST_CASES_CPU[*]}")
+  fi
 fi
 
 # Run benchmark test if necessary

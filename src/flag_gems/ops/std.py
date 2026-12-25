@@ -461,13 +461,14 @@ class _Std(torch.autograd.Function):
         ctx.denominator = max(0.0, n - effective_correction)
         # ATen's empty-dim backward uses 1 - correction as the denominator
         # (with correction=0 treated as 1), rather than N - correction.
-        if isinstance(dim, (tuple, list)) and len(dim) == 0:
+        if x.ndim != 0 and isinstance(dim, (tuple, list)) and len(dim) == 0:
             ctx.denominator = (
                 1.0 if effective_correction == 0 else 1.0 - effective_correction
             )
         ctx.keep_shape = [1 if d in dims else size for d, size in enumerate(x.shape)]
         ctx.native_empty_dim_correction_one = (
-            isinstance(dim, (tuple, list))
+            x.ndim != 0
+            and isinstance(dim, (tuple, list))
             and len(dim) == 0
             and effective_correction == 1.0
         )
@@ -513,6 +514,9 @@ def std(x, dim=None, *, correction=None, keepdim=False):
 
 
 def _std_impl(x, dim=None, *, correction=None, keepdim=False):
+    if x.ndim == 0 and dim is not None:
+        return std_mean_correction(x, dim, correction=correction, keepdim=keepdim)[0]
+
     effective_correction = 1.0 if correction is None else float(correction)
     dims = normalize_dims(x, dim)
     shape = [1 if d in dims else size for d, size in enumerate(x.shape)]

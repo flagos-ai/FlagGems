@@ -36,6 +36,10 @@ def test_infinitely_differentiable_gelu_backward(shape, dtype):
         ref_grad = grad.cpu().double()
         ref_self = self_input.cpu().double()
 
+    if flag_gems.vendor_name == "enflame" and ref_grad.dtype == dtype:
+        ref_grad = grad.cpu().double()
+        ref_self = self_input.cpu().double()
+
     ref_out = torch.ops.aten.infinitely_differentiable_gelu_backward(ref_grad, ref_self)
     # Call the FlagGems implementation directly. The KernelGen gate forbids
     # use_gems(), and dispatching through torch.ops would otherwise run the

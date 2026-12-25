@@ -224,6 +224,10 @@ def var_mean_kernel_2(
 def var_mean(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_CAMBRICON VAR_MEAN")
     check_variance_dtype(x.dtype, "var_mean")
+    if x.numel() == 0:
+        from flag_gems.ops.var_mean import _var_mean_forward
+
+        return _var_mean_forward(x, dim, correction=correction, keepdim=keepdim)
     if correction is None:
         correction = 1.0
 

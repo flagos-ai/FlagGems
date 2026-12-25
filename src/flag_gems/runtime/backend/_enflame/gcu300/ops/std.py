@@ -298,6 +298,11 @@ def _std_dim_non_inner_kernel(
 def std(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_ENFLAME_GCU300 STD")
     check_variance_dtype(x.dtype, "std")
+    if x.ndim == 0 and dim is not None:
+        # Scalars have no physical axis; the shared path validates 0/-1.
+        from flag_gems import std_mean_correction
+
+        return std_mean_correction(x, dim, correction=correction, keepdim=keepdim)[0]
     effective_correction = 1.0 if correction is None else float(correction)
     original_shape = x.shape
     input_ndim = x.ndim

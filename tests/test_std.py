@@ -127,7 +127,8 @@ def test_operator_contract_std_strided_fp64(dim):
         expected,
         torch.float64,
         equal_nan=True,
-        torch_tolerances=(1e-5, 1e-5),
+        rtol=1e-5,
+        atol=1e-5,
     )
 
 
@@ -233,3 +234,49 @@ def test_std_preserves_nonfinite_variance_for_dim_correction(layout):
     ref = torch.std(source, dim=dim, correction=3)
     got = flag_gems.std(source.to(flag_gems.device), dim=dim, correction=3)
     utils.gems_assert_equal(got, ref, equal_nan=True)
+
+
+@pytest.mark.std
+@pytest.mark.parametrize("dim", [0, -1])
+@pytest.mark.parametrize("keepdim", [True, False])
+@pytest.mark.parametrize("correction", [0, None], ids=["biased", "default"])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+def test_std_scalar_explicit_dim(dim, keepdim, correction, dtype):
+    inp = torch.tensor(3.25, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+    kwargs = {} if correction is None else {"correction": correction}
+
+    res_out = flag_gems.std(inp, dim=dim, keepdim=keepdim, **kwargs)
+    ref_out = torch.std(ref_inp, dim=dim, keepdim=keepdim, **kwargs)
+
+    assert res_out.shape == ref_out.shape == torch.Size([])
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.std
+@pytest.mark.std_backward
+@pytest.mark.parametrize("dim", [0, -1, []])
+@pytest.mark.parametrize("correction", [0, 1])
+@pytest.mark.parametrize("keepdim", [False, True])
+@pytest.mark.parametrize("value", [3.25, float("nan")])
+def test_std_backward_scalar_explicit_dim(dim, correction, keepdim, value):
+    ref_inp = torch.tensor(value, requires_grad=True)
+    inp = ref_inp.detach().to(flag_gems.device).requires_grad_()
+    expected = torch.std(ref_inp, dim=dim, correction=correction, keepdim=keepdim)
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["std"])
+        actual = torch.std(inp, dim=dim, correction=correction, keepdim=keepdim)
+    finally:
+        lib._destroy()
+    assert actual.shape == expected.shape == torch.Size([])
+    assert type(actual.grad_fn).__name__ == "_StdBackward"
+    utils.gems_assert_close(actual.cpu(), expected, torch.float32, equal_nan=True)
+    actual_grad = torch.autograd.grad(actual, inp)[0]
+    expected_grad = torch.autograd.grad(expected, ref_inp)[0]
+    utils.gems_assert_close(
+        actual_grad.cpu(), expected_grad, torch.float32, equal_nan=True
+    )

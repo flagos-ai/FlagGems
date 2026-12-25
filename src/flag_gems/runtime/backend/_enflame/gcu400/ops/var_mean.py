@@ -157,6 +157,10 @@ def _dim_path_geometry(reduction_len):
 def var_mean(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_ENFLAME_GCU400 VAR_MEAN")
     check_variance_dtype(x.dtype, "var_mean")
+    if x.numel() == 0:
+        from flag_gems.ops.var_mean import _var_mean_forward
+
+        return _var_mean_forward(x, dim, correction=correction, keepdim=keepdim)
     if correction is None:
         correction = 1.0
 
@@ -242,3 +246,260 @@ def var_mean(x, dim=None, *, correction=None, keepdim=False):
         var = var.squeeze(dim=dim)
         mean = mean.squeeze(dim=dim)
     return var, mean
+
+
+_MAX_BWD_BLOCK = 4096
+_MAX_BWD_GRID = 65535
+
+
+def _bwd_next_pow2(n):
+    p = 1
+    while p < n:
+        p *= 2
+    return p
+
+
+def _bwd_tile(n):
+    return min(_MAX_BWD_BLOCK, max(16, _bwd_next_pow2(n)))
+
+
+@triton.jit
+def _vm_bwd_coefficients(
+    gv, gm, N, correction: tl.constexpr, ACC64: tl.constexpr, EMPTY_DIMS: tl.constexpr
+):
+    dtype: tl.constexpr = tl.float64 if ACC64 else tl.float32
+    gv = gv.to(dtype)
+    gm = gm.to(dtype)
+    n = tl.full((), N, dtype)
+    extent = tl.full((), 1, dtype) if EMPTY_DIMS else n
+    dof = extent - tl.full((), correction, dtype)
+    return gv, (2.0 * gv) / dof, gm / n
+
+
+@triton.jit
+def _vm_bwd_row_kernel(
+    x_ptr,
+    out_ptr,
+    gv_ptr,
+    gm_ptr,
+    N,
+    ROWS,
+    correction: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    EXACT: tl.constexpr,
+    I64: tl.constexpr,
+    ACC64: tl.constexpr,
+    DEGEN: tl.constexpr,
+    EMPTY_DIMS: tl.constexpr,
+):
+    # Grid is clamped to 65535, so each program strides over rows.
+    pid = tl.program_id(0)
+    step = tl.num_programs(0)
+    et = out_ptr.dtype.element_ty
+    for row in tl.range(pid, ROWS, step):
+        if I64:
+            base = row.to(tl.int64) * N
+        else:
+            base = row * N
+
+        gv, a, c0 = _vm_bwd_coefficients(
+            tl.load(gv_ptr + row),
+            tl.load(gm_ptr + row),
+            N,
+            correction,
+            ACC64,
+            EMPTY_DIMS,
+        )
+
+        if EXACT:
+            cols = tl.arange(0, BLOCK_K)
+            raw = tl.load(x_ptr + base + cols)
+            x = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+            mean = tl.sum(x, 0) / N
+            if DEGEN:
+                res = gv * tl.where(x == mean, float("nan"), float("inf"))
+            else:
+                res = a * (x - mean) + c0
+            tl.store(out_ptr + base + cols, res.to(et))
+        else:
+            if ACC64:
+                acc = tl.zeros([BLOCK_K], dtype=tl.float64)
+            else:
+                acc = tl.zeros([BLOCK_K], dtype=tl.float32)
+            for k0 in range(0, N, BLOCK_K):
+                cols = k0 + tl.arange(0, BLOCK_K)
+                raw = tl.load(x_ptr + base + cols, mask=cols < N, other=0.0)
+                acc = acc + (raw.to(tl.float64) if ACC64 else raw.to(tl.float32))
+            mean = tl.sum(acc, 0) / N
+            for k0 in range(0, N, BLOCK_K):
+                cols = k0 + tl.arange(0, BLOCK_K)
+                mask = cols < N
+                raw = tl.load(x_ptr + base + cols, mask=mask, other=0.0)
+                x = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+                if DEGEN:
+                    res = gv * tl.where(x == mean, float("nan"), float("inf"))
+                else:
+                    res = a * (x - mean) + c0
+                tl.store(out_ptr + base + cols, res.to(et), mask=mask)
+
+
+@triton.jit
+def _vm_bwd_gen_kernel(
+    x_ptr,
+    out_ptr,
+    gv_ptr,
+    gm_ptr,
+    N,
+    GROUPS,
+    correction: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    NKEEP: tl.constexpr,
+    NRED: tl.constexpr,
+    KEEP_SHAPE: tl.constexpr,
+    KEEP_STRIDE: tl.constexpr,
+    RED_SHAPE: tl.constexpr,
+    RED_STRIDE: tl.constexpr,
+    ACC64: tl.constexpr,
+    DEGEN: tl.constexpr,
+    EMPTY_DIMS: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    step = tl.num_programs(0)
+    et = out_ptr.dtype.element_ty
+    for j in tl.range(pid, GROUPS, step):
+        gv, a, c0 = _vm_bwd_coefficients(
+            tl.load(gv_ptr + j), tl.load(gm_ptr + j), N, correction, ACC64, EMPTY_DIMS
+        )
+
+        # Reversed so the row-major decode matches grad_var's group ordering.
+        base = 0
+        rem = j
+        for i in tl.static_range(NKEEP):
+            s = KEEP_SHAPE[i]
+            st = KEEP_STRIDE[i]
+            base = base + (rem % s).to(tl.int64) * st
+            rem = rem // s
+
+        if ACC64:
+            acc = tl.zeros([BLOCK_K], dtype=tl.float64)
+        else:
+            acc = tl.zeros([BLOCK_K], dtype=tl.float32)
+        for k0 in range(0, N, BLOCK_K):
+            t = k0 + tl.arange(0, BLOCK_K)
+            rt = t
+            off = base + tl.zeros([BLOCK_K], dtype=tl.int64)
+            for i in tl.static_range(NRED):
+                s = RED_SHAPE[i]
+                st = RED_STRIDE[i]
+                off = off + (rt % s).to(tl.int64) * st
+                rt = rt // s
+            raw = tl.load(x_ptr + off, mask=t < N, other=0.0)
+            acc = acc + (raw.to(tl.float64) if ACC64 else raw.to(tl.float32))
+
+        mean = tl.sum(acc, 0) / N
+
+        for k0 in range(0, N, BLOCK_K):
+            t = k0 + tl.arange(0, BLOCK_K)
+            rt = t
+            off = base + tl.zeros([BLOCK_K], dtype=tl.int64)
+            for i in tl.static_range(NRED):
+                s = RED_SHAPE[i]
+                st = RED_STRIDE[i]
+                off = off + (rt % s).to(tl.int64) * st
+                rt = rt // s
+            m = t < N
+            raw = tl.load(x_ptr + off, mask=m, other=0.0)
+            xv = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+            if DEGEN:
+                res = gv * tl.where(xv == mean, float("nan"), float("inf"))
+            else:
+                res = a * (xv - mean) + c0
+            tl.store(out_ptr + off, res.to(et), mask=m)
+
+
+def var_mean_backward(
+    grad_var: torch.Tensor,
+    grad_mean: torch.Tensor,
+    self: torch.Tensor,
+    dim=None,
+    correction: float = 1.0,
+    keepdim: bool = False,
+) -> torch.Tensor:
+    logger.debug("GEMS_ENFLAME_GCU400 VAR_MEAN_BACKWARD")
+    x = self
+    ndim = x.ndim
+    shape = list(x.shape)
+
+    empty_dims = isinstance(dim, (tuple, list)) and not dim
+    red = sorted(normalize_dims(x, dim))
+    red_set = set(red)
+    keep = [d for d in range(ndim) if d not in red_set]
+
+    N = 1
+    for d in red:
+        N *= shape[d]
+
+    out = torch.empty_like(x)
+    if out.numel() == 0:
+        return out
+    gv = grad_var.contiguous().reshape(-1)
+    gm = grad_mean.contiguous().reshape(-1)
+
+    corr = 1.0 if correction is None else float(correction)
+    acc64 = x.dtype == torch.float64
+    degen = (dim is None or ndim == 0) and (N - corr) <= 0
+
+    # View layouts with holes or stride 0 get dense copies so strides are valid.
+    if x.stride() != out.stride():
+        x = x.contiguous()
+        out = torch.empty_like(x)
+
+    p = len(red)
+    if x.is_contiguous() and red == list(range(ndim - p, ndim)):
+        block = _bwd_tile(N)
+        rows = out.numel() // N
+        _vm_bwd_row_kernel[(min(rows, _MAX_BWD_GRID),)](
+            x,
+            out,
+            gv,
+            gm,
+            N,
+            rows,
+            corr,
+            BLOCK_K=block,
+            EXACT=block == N,
+            I64=bool(out.numel() >= 2**31),
+            ACC64=acc64,
+            DEGEN=degen,
+            EMPTY_DIMS=empty_dims,
+            num_warps=4,
+        )
+        return out
+
+    keep_shape = tuple(shape[d] for d in reversed(keep))
+    keep_stride = tuple(x.stride(d) for d in reversed(keep))
+    red_shape = tuple(shape[d] for d in red)
+    red_stride = tuple(x.stride(d) for d in red)
+    groups = out.numel() // N
+
+    _vm_bwd_gen_kernel[(min(groups, _MAX_BWD_GRID),)](
+        x,
+        out,
+        gv,
+        gm,
+        N,
+        groups,
+        corr,
+        BLOCK_K=_bwd_tile(N) if N <= 1024 else 1024,
+        NKEEP=len(keep),
+        NRED=len(red),
+        KEEP_SHAPE=keep_shape,
+        KEEP_STRIDE=keep_stride,
+        RED_SHAPE=red_shape,
+        RED_STRIDE=red_stride,
+        ACC64=acc64,
+        DEGEN=degen,
+        EMPTY_DIMS=empty_dims,
+        num_warps=4,
+    )
+    return out
