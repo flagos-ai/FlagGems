@@ -150,10 +150,10 @@ def test_batch_norm_gather_stats_with_counts_running_stats(num_segments):
     )
     # The call below updates the running statistics in place.
     ref_mean, ref_invstd, ref_counts = (
-        t.double().cpu() for t in (mean, invstd, counts)
+        t.cpu().double() for t in (mean, invstd, counts)
     )
     ref_running_mean, ref_running_var = (
-        t.double().cpu() for t in (running_mean, running_var)
+        t.cpu().double() for t in (running_mean, running_var)
     )
     ref_out = _combined_stats_with_counts(ref_mean, ref_invstd, ref_counts, 1e-5)
     ref_running_mean, ref_running_var = _running_stats(

@@ -130,11 +130,11 @@ def test_batch_norm_gather_stats_running_stats(num_segments):
     running_mean = torch.randn(C, dtype=torch.float32, device=flag_gems.device)
     running_var = torch.rand(C, dtype=torch.float32, device=flag_gems.device) + 0.1
 
-    ref_out = _combined_stats(mean.double().cpu(), invstd.double().cpu(), 1e-5)
+    ref_out = _combined_stats(mean.cpu().double(), invstd.cpu().double(), 1e-5)
     ref_running_mean, ref_running_var = _running_stats(
         *ref_out,
-        running_mean.double().cpu(),
-        running_var.double().cpu(),
+        running_mean.cpu().double(),
+        running_var.cpu().double(),
         count * num_segments,
         1e-5,
     )
@@ -161,7 +161,7 @@ def test_batch_norm_gather_stats_running_stats_large_count():
     running_mean = torch.zeros(C, dtype=torch.float32, device=flag_gems.device)
     running_var = torch.ones(C, dtype=torch.float32, device=flag_gems.device)
 
-    ref_out = _combined_stats(mean.double().cpu(), invstd.double().cpu(), 1e-5)
+    ref_out = _combined_stats(mean.cpu().double(), invstd.cpu().double(), 1e-5)
     n = count * num_segments
     ref_running_var = (1.0 / (ref_out[1] ** 2) - 1e-5) * n / (n - 1)
 
