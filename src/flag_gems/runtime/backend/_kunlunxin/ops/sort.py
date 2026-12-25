@@ -237,13 +237,6 @@ def scatter_kernel(
 
 @libentry()
 @triton.jit
-def init_indices_kernel(indices, total, N, BLOCK_SIZE: tl.constexpr):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    tl.store(indices + offsets, offsets % N, mask=offsets < total)
-
-
-@libentry()
-@triton.jit
 def init_sort_buffers_kernel(
     source, values, indices, total, N, BLOCK_SIZE: tl.constexpr
 ):
@@ -446,8 +439,31 @@ def uint_to_value(u: tl.tensor, src_code: tl.constexpr, descending: tl.constexpr
 
 
 @triton.jit
+def _pack_key_value(raw16_ptr, val, val_u, idx, col, src_code: tl.constexpr):
+    col_u = col.to(tl.uint64)
+    if src_code == 1:
+        # bf16: radix reads bits 48..63.  Keep the original bf16 bits in
+        # bits 32..47 (unused by the radix digits) so unpack can restore
+        # -0.0 signs and NaN payloads without reloading the source.  The raw
+        # bits are loaded through an int16 view because Triton's bf16 type
+        # cannot be bitcast to a 16-bit integer directly.
+        orig = tl.load(raw16_ptr + idx).to(tl.uint64) & 0xFFFF
+        key16 = (val_u >> 16).to(tl.uint64)
+        return (key16 << 48) | (orig << 32) | col_u
+    elif src_code == 2:
+        # fp16: radix reads bits 32..47.  Store the original bits in 48..63,
+        # which the radix passes never inspect.
+        orig = val.to(tl.uint16, bitcast=True).to(tl.uint64)
+        key16 = val_u.to(tl.uint64) & 0xFFFF
+        return (orig << 48) | (key16 << 32) | col_u
+    else:
+        return (val_u.to(tl.uint32).to(tl.uint64) << 32) | col_u
+
+
+@triton.jit
 def build_packed_kernel(
     arr_ptr,
+    raw16_ptr,
     packed_ptr,
     M,
     N,
@@ -456,6 +472,7 @@ def build_packed_kernel(
     descending: tl.constexpr,
     GRID_N: tl.constexpr,
     EVEN: tl.constexpr,
+    src_code: tl.constexpr,
 ):
     pid = tl.program_id(0)
     row_idx = pid // GRID_N
@@ -468,22 +485,25 @@ def build_packed_kernel(
         # range and issues one DMA per lane: measured 2.06 ns/element for this
         # kernel vs 0.05 ns/element with the plain affine index (40x).  So the
         # whole radix chain is specialised on `N % BLOCK_N == 0`.
-        val = tl.load(arr_ptr + row_start + n_offset)
+        elem = row_start + n_offset
+        val = tl.load(arr_ptr + elem)
         val_u = convert_to_uint_preverse_order(val, descending)
-        packed = (val_u.to(tl.uint32).to(tl.uint64) << 32) | n_offset.to(tl.uint64)
-        tl.store(packed_ptr + row_start + n_offset, packed)
+        packed = _pack_key_value(raw16_ptr, val, val_u, elem, n_offset, src_code)
+        tl.store(packed_ptr + elem, packed)
     else:
         n_safe = tl.minimum(n_offset, N - 1)
-        val = tl.load(arr_ptr + row_start + n_safe)
+        elem = row_start + n_safe
+        val = tl.load(arr_ptr + elem)
         val_u = convert_to_uint_preverse_order(val, descending)
-        packed = (val_u.to(tl.uint32).to(tl.uint64) << 32) | n_safe.to(tl.uint64)
+        packed = _pack_key_value(raw16_ptr, val, val_u, elem, n_safe, src_code)
         # NOTE(kunlunxin): store with the *clamped* index and no mask.  A masked
         # (or `tl.where`-redirected) store over a piecewise-affine index vector is
         # coalesced into one block DMA here, which drops the redirect and lets the
         # tail lanes of row r stomp slot 0 of row r + 1.  Clamping is idempotent:
         # every tail lane writes the value of element N - 1, exactly like the
         # active lane that owns that slot.
-        tl.store(packed_ptr + row_start + n_safe, packed)
+        elem_safe = row_start + n_safe
+        tl.store(packed_ptr + elem_safe, packed)
 
 
 @triton.jit
@@ -668,7 +688,8 @@ def fused_pass_kernel(
 
 @triton.jit
 def unpack_packed_kernel(
-    p_ptr,
+    p32_ptr,
+    arr_ptr,
     value_ptr,
     idx_ptr,
     M,
@@ -685,22 +706,48 @@ def unpack_packed_kernel(
     block_idx = pid % GRID_N
     row_start = row_idx * N
     n_offset = block_idx * BLOCK_N + tl.arange(0, BLOCK_N)
+    # Read the packed 64-bit words as 32-bit halves: the low half holds the
+    # original column and the high half the transformed key (plus, for 16-bit
+    # floats, the original element bits).  This also avoids a 64-bit shift in
+    # the unpack stage, which the XPU compiler mis-types for blocks >= 256.
     if EVEN:
-        packed = tl.load(p_ptr + row_start + n_offset)
+        elem = row_start + n_offset
+        dest = elem.to(tl.int64)
     else:
-        packed = tl.load(p_ptr + row_start + tl.minimum(n_offset, N - 1))
-    packed_u = packed.to(tl.uint64, bitcast=True)
-    # Same reasoning as build_packed_kernel: an affine destination must be
-    # stored with the clamped index (idempotent) instead of a redirect.
-    if EVEN:
-        dest = (row_start + n_offset).to(tl.int64)
+        elem = row_start + tl.minimum(n_offset, N - 1)
+        dest = elem.to(tl.int64)
+    word = elem * 2
+    col = tl.load(p32_ptr + word).to(tl.int64)
+    high = tl.load(p32_ptr + word + 1).to(tl.uint32, bitcast=True)
+    tl.store(idx_ptr + dest, col)
+    if src_code == 1:
+        # bf16: original bits live in bits 32..47 of the packed word and are
+        # written through the int16 view of the value buffer.
+        tl.store(value_ptr + dest, (high & 0xFFFF).to(tl.int16))
+    elif src_code == 2:
+        # fp16: original bits live in bits 48..63 of the packed word.
+        value = ((high >> 16) & 0xFFFF).to(tl.uint16).to(tl.float16, bitcast=True)
+        tl.store(value_ptr + dest, value)
     else:
-        dest = (row_start + tl.minimum(n_offset, N - 1)).to(tl.int64)
-    tl.store(idx_ptr + dest, (packed_u & 0xFFFFFFFF).to(tl.int64))
-    tl.store(
-        value_ptr + dest,
-        uint_to_value((packed_u >> 32).to(tl.uint32), src_code, descending),
-    )
+        value = uint_to_value(high, src_code, descending)
+        if src_code == 0:
+            # fp32: floating_to_uint maps -0.0 onto +0.0 and collapses every
+            # NaN onto a single extreme key, so the key alone cannot rebuild
+            # the original bit pattern.  Reload those elements from the source
+            # row so values stay bit-identical to torch.sort's gather
+            # semantics; ordinary elements keep using key reconstruction.
+            if descending:
+                zero_key: tl.constexpr = 0x7FFFFFFF
+                nan_key: tl.constexpr = 0
+            else:
+                zero_key: tl.constexpr = 0x80000000
+                nan_key: tl.constexpr = 0xFFFFFFFF
+            zero_key_t = tl.full((), value=zero_key, dtype=tl.uint32)
+            nan_key_t = tl.full((), value=nan_key, dtype=tl.uint32)
+            is_special = (high == zero_key_t) | (high == nan_key_t)
+            original = tl.load(arr_ptr + row_start + col, mask=is_special, other=value)
+            value = tl.where(is_special, original, value)
+        tl.store(value_ptr + dest, value)
 
 
 def radix_sort_packed(arr, k_bits=4, descending=False, key_base=0, key_bits=32):
@@ -740,10 +787,17 @@ def radix_sort_packed(arr, k_bits=4, descending=False, key_base=0, key_bits=32):
     packed_out = _padded(torch.int64)
     values = _padded(arr.dtype)
     indices = _padded(torch.int64)
+    src_code = _SRC_CODE[arr.dtype]
+    # bf16 carries its raw bits through the packed word via an int16 view
+    # (metadata-only) so unpack can restore -0.0 and NaN payloads exactly.
+    is_bf16 = src_code == 1
+    raw16 = arr.view(torch.int16) if is_bf16 else arr
+    value_store = values.view(torch.int16) if is_bf16 else values
 
     with torch_device_fn.device(arr.device):
         build_packed_kernel[grid](
             arr,
+            raw16,
             packed_in,
             M,
             N,
@@ -752,6 +806,7 @@ def radix_sort_packed(arr, k_bits=4, descending=False, key_base=0, key_bits=32):
             descending,
             GRID_N=grid_n,
             EVEN=even,
+            src_code=src_code,
         )
         if grid_n == 1:
             for p in range(num_passes):
@@ -813,15 +868,16 @@ def radix_sort_packed(arr, k_bits=4, descending=False, key_base=0, key_bits=32):
                 packed_in, packed_out = packed_out, packed_in
 
         unpack_packed_kernel[grid](
-            packed_in,
-            values,
+            packed_in.view(torch.int32),
+            arr,
+            value_store,
             indices,
             M,
             N,
             trash,
             BLOCK_N,
             GRID_N=grid_n,
-            src_code=_SRC_CODE[arr.dtype],
+            src_code=src_code,
             descending=descending,
             EVEN=even,
         )
@@ -900,17 +956,14 @@ def _sort_stable_forward(inp, *, stable, dim=-1, descending=False):
     _ = stable
     _check_dim(dim, inp.ndim)
     if inp.ndim == 0:
-        return inp.clone(), torch.zeros_like(inp, dtype=torch.int64)
+        return inp.clone(), torch.zeros(inp.shape, dtype=torch.int64, device=inp.device)
     sort_elem_cnt = inp.shape[dim]
-    if sort_elem_cnt == 0 or inp.numel() == 0:
-        return inp, torch.empty_like(inp, dtype=torch.int64)
-    if sort_elem_cnt == 1:
-        indices = torch.empty_like(inp, dtype=torch.int64)
-        with torch_device_fn.device(inp.device):
-            init_indices_kernel[(triton.cdiv(inp.numel(), 256),)](
-                indices, inp.numel(), 1, BLOCK_SIZE=256
-            )
-        return inp, indices
+    if sort_elem_cnt == 0 or inp.numel() == 0 or sort_elem_cnt == 1:
+        # Return fresh, non-aliasing outputs: torch.sort never aliases its
+        # input, and IndexBackwardFunction's output must not share storage with
+        # an input that may be mutated in-place after the forward pass.  The
+        # indices are contiguous zeros because every element sorts to slot 0.
+        return inp.clone(), torch.zeros(inp.shape, dtype=torch.int64, device=inp.device)
 
     if dim < 0:
         dim = dim + inp.ndim

@@ -447,6 +447,36 @@ def test_sort_backward_saves_indices_and_allows_input_mutation(dtype):
 
 @pytest.mark.sort
 @pytest.mark.sort_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin early-return path"
+)
+@pytest.mark.parametrize("shape,dim", [((3, 1), -1), ((1, 4), 0)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_kunlunxin_singleton_sort_backward_allows_input_mutation(shape, dim, dtype):
+    value = torch.randn(shape, device=flag_gems.device, dtype=dtype, requires_grad=True)
+    reference = value.detach().clone().requires_grad_()
+    saved_dtypes = []
+
+    def pack(tensor):
+        saved_dtypes.append(tensor.dtype)
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        actual = flag_gems.sort_stable(value, stable=True, dim=dim)[0]
+    assert actual.data_ptr() != value.data_ptr()
+    assert saved_dtypes == [torch.int64]
+    expected = torch.sort(reference, stable=True, dim=dim)[0]
+    with torch.no_grad():
+        value.add_(1)
+        reference.add_(1)
+    incoming = torch.randn_like(actual)
+    got = torch.autograd.grad(actual, value, incoming)[0]
+    want = torch.autograd.grad(expected, reference, incoming)[0]
+    torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+@pytest.mark.sort
+@pytest.mark.sort_backward
 def test_sort_backward_preserves_index_version_check():
     for candidate in (False, True):
         value = torch.randn((3, 7), device=flag_gems.device, requires_grad=True)
