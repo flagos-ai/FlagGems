@@ -83,21 +83,40 @@ def test_fake_quantize_tensor_qparams_extreme_values(dtype, enabled):
     scale = torch.tensor(0.1, dtype=torch.float32)
     zero = torch.tensor(3, dtype=torch.int32)
     flag = torch.tensor(enabled, dtype=torch.int64)
+    inp_dev = inp.to(flag_gems.device)
+    scale_dev = scale.to(flag_gems.device)
+    zero_dev = zero.to(flag_gems.device)
+    flag_dev = flag.to(flag_gems.device)
+    ref_inp = utils.to_reference(inp_dev)
+    ref_scale = utils.to_reference(scale_dev)
+    ref_zero = utils.to_reference(zero_dev)
+    ref_flag = utils.to_reference(flag_dev)
     expected = torch.ops.aten._fake_quantize_per_tensor_affine_cachemask_tensor_qparams(
-        inp, scale, zero, flag, QUANT_MIN, QUANT_MAX
+        ref_inp, ref_scale, ref_zero, ref_flag, QUANT_MIN, QUANT_MAX
     )
     actual = flag_gems._fake_quantize_per_tensor_affine_cachemask_tensor_qparams(
-        inp.to(flag_gems.device),
-        scale.to(flag_gems.device),
-        zero.to(flag_gems.device),
-        flag.to(flag_gems.device),
+        inp_dev,
+        scale_dev,
+        zero_dev,
+        flag_dev,
         QUANT_MIN,
         QUANT_MAX,
     )
+    if utils.TO_CPU and enabled:
+        # On x86_64 CPU, ATen casts +inf / large floats directly to int64_t
+        # (C++ UB -> INT64_MIN -> QUANT_MIN), whereas CUDA and FlagGems clamp
+        # positive overflow to QUANT_MAX. Verify those elements explicitly.
+        pos_overflow = (inp.float() / scale.float()) >= 2**62
+        expected_out = expected[0].clone()
+        expected_out[pos_overflow] = torch.tensor(
+            (QUANT_MAX - zero.item()) * scale.item(), dtype=dtype
+        )
+    else:
+        expected_out = expected[0].cpu()
     torch.testing.assert_close(
-        actual[0].cpu(), expected[0], rtol=0, atol=0, equal_nan=True
+        actual[0].cpu(), expected_out, rtol=0, atol=0, equal_nan=True
     )
-    torch.testing.assert_close(actual[1].cpu(), expected[1], rtol=0, atol=0)
+    torch.testing.assert_close(actual[1].cpu(), expected[1].cpu(), rtol=0, atol=0)
     if not enabled:
         bits = torch.int32 if dtype == torch.float32 else torch.int16
         assert torch.equal(actual[0].cpu().view(bits), inp.view(bits))
