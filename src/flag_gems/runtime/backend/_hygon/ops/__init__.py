@@ -350,6 +350,7 @@ from .pow import (
     pow_tensor_tensor,
     pow_tensor_tensor_,
 )
+from .quantize_per_channel import quantize_per_channel
 from .randperm import randperm
 from .reflection_pad1d_backward import reflection_pad1d_backward
 from .reflection_pad3d_backward import reflection_pad3d_backward
@@ -746,6 +747,7 @@ __all__ = [
     "pow_tensor_scalar_",
     "pow_tensor_tensor",
     "pow_tensor_tensor_",
+    "quantize_per_channel",
     "randperm",
     "reflection_pad1d_backward",
     "reflection_pad3d_backward",
