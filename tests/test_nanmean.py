@@ -261,7 +261,14 @@ def test_nanmean_out_resizes_and_returns_out():
     ref_inp = utils.to_reference(inp)
     out = torch.empty((0,), dtype=torch.float16, device=flag_gems.device)
     ref_out = torch.empty((0,), dtype=torch.float16, device=ref_inp.device)
-    reference = torch.nanmean(ref_inp, dim=1, out=ref_out)
+    if flag_gems.vendor_name == "kunlunxin" and utils.TO_CPU:
+        # An fp16 out makes the CPU reference round every term to fp16 before
+        # the sum, while the XPU op accumulates the fp32 terms; keep the fp32
+        # terms in the reference so that it matches what the device computes.
+        ref_out = torch.nanmean(ref_inp, dim=1).to(torch.float16)
+        reference = ref_out
+    else:
+        reference = torch.nanmean(ref_inp, dim=1, out=ref_out)
     returned = flag_gems.nanmean_out(inp, dim=1, out=out)
     assert returned is out
     assert reference is ref_out
