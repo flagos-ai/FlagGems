@@ -100,8 +100,11 @@ class TunedConfigLoader(object):
         return cls._instance
 
     def __init__(self):
-        if not hasattr(self, "initialized"):
-            self.initialized = True
+        if hasattr(self, "initialized"):
+            return
+        # Guard reentrant imports, but never cache a failed initialization.
+        self.initialized = True
+        try:
             self.device = DeviceDetector()
             # primitive_yaml_config is simply the dictionary returned by yaml
             # and is reserved from being an attr for vendor customizability
@@ -132,6 +135,9 @@ class TunedConfigLoader(object):
             if self.device.vendor_name == "hygon":
                 self.triton_config_default["num_ldmatrixes"] = 0
             self.expand_config_registry = self._build_expand_registry()
+        except BaseException:
+            type(self)._instance = None
+            raise
 
     def update_config_from_arch(self):
         try:

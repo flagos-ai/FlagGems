@@ -97,13 +97,15 @@ class DeviceDetector:
 
     def __new__(cls, *args, **kargs):
         if cls._instance is None:
-            cls._instance = super(DeviceDetector, cls).__new__(cls)
             cls._instance = super().__new__(cls)
         return cls._instance
 
     def __init__(self, vendor_name=None):
-        if not hasattr(self, "initialized"):
-            self.initialized = True
+        if hasattr(self, "initialized"):
+            return
+        # Guard reentrant imports, but never cache a failed initialization.
+        self.initialized = True
+        try:
             # A list of all available vendor names.
             self.vendor_list = vendors.get_all_vendors().keys()
             # A dataclass instance, get the vendor information based on the provided or default vendor name.
@@ -131,6 +133,9 @@ class DeviceDetector:
             self.support_int64 = self.info.int64_enabled
             self.support_fp8 = self.info.fp8_enabled
             self.support_complex = self.info.complex_enabled
+        except BaseException:
+            type(self)._instance = None
+            raise
 
     def get_vendor(self, vendor_name=None) -> tuple:
         vendor_from_env = self._get_vendor_from_env()
