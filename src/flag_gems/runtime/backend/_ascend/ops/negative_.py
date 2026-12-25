@@ -156,7 +156,8 @@ def _neg_strided_kernel(
 
 
 def _block_elems(itemsize, n):
-    blk = TILE_BYTES // itemsize
+    # Byte negation widens intermediates and overflows UB at 32K elements.
+    blk = 8192 if itemsize == 1 else TILE_BYTES // itemsize
     if blk < 1:
         blk = 1
     if n < blk:
