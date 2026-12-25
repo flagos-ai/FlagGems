@@ -31,12 +31,13 @@ def test_reciprocal():
     bench.run()
 
 
-@pytest.mark.skip_native(
-    vendors=["enflame"],
+@pytest.mark.skipif(
+    flag_gems.vendor_name in ("cambricon", "enflame", "kunlunxin", "tsingmicro"),
     reason=(
-        "aten::neg of a complex tensor aborts the process on this device "
-        "(tests/test_detach_copy.py); the native reciprocal was not tried there "
-        "and is left out of the timing"
+        "these backends register a reciprocal that takes real values only; the "
+        "native reciprocal of a complex tensor was not tried on Enflame either "
+        "(aten::neg of a complex tensor aborts the process there, "
+        "tests/test_detach_copy.py)"
     ),
 )
 @pytest.mark.reciprocal
