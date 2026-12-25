@@ -47,6 +47,30 @@ def test_pow_tensor_tensor(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
+@pytest.mark.pow_tensor_tensor
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_pow_tensor_tensor_negative_base_integer_exponent(dtype):
+    if flag_gems.vendor_name != "kunlunxin":
+        pytest.skip("KLX big-tile pow fast path negative-base regression test")
+    bases = torch.tensor(
+        [-4.0, -2.0, -1.5, -1.0, -0.5],
+        dtype=dtype,
+    )
+    exponents = torch.tensor(
+        [0.0, 1.0, 2.0, 3.0, -1.0, -2.0, -3.0],
+        dtype=dtype,
+    )
+    inp1 = bases.repeat_interleave(exponents.numel()).to(flag_gems.device)
+    inp2 = exponents.repeat(bases.numel()).to(flag_gems.device)
+
+    ref_inp1 = utils.to_reference(inp1, True)
+    ref_inp2 = utils.to_reference(inp2, True)
+    ref_out = torch.pow(ref_inp1, ref_inp2)
+    res_out = flag_gems.pow_tensor_tensor(inp1, inp2)
+
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
 @pytest.mark.pow_tensor_tensor_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)

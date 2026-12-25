@@ -91,37 +91,79 @@ def pow_tensor_tensor(A, exponent):
 # The generic path calls the xpu libdevice `pow` extern (_ZN3xpu3powEff,
 # software implementation) which measures 3.3-4.2 ms on 16.7M fp32 against
 # ~1.0 ms for torch native pow_ (0.26-0.33x).  This big-tile 1D kernel uses
-# the SFU chain r = exp2(log2(x) * e) (on this backend tl.exp2 == e^x and
-# tl.log2 == ln(x), numerically, so r == x^e exactly for x > 0), the same
+# the SFU chain r = exp2(log2(|x|) * e) (on this backend tl.exp2 == e^x and
+# tl.log2 == ln(x), numerically, so r == |x|^e exactly for |x| > 0), the same
 # recipe already validated for pow_tensor_scalar_ (2026-08-19) and
 # float_power_ (2026-09-04).
 #
-# Why `log2(x)` and not `log2(|x|)`: a negative base is half of the test and
-# benchmark data (uniform(-1,1)); C/ATen pow returns NaN for x < 0 with a
-# non-integer exponent.  Feeding x (not |x|) directly into the SFU chain makes
-# log2(x) = NaN for x < 0 so the result falls out of the chain for free, and
-# x == 0 gives 0^e = 0 (e > 0) / +inf (e < 0), 1^e = 1 - all without a single
-# per-element select.
-#
-# The remaining corner cases are fixed with two single-comparison selects
-# (a measured 0.68 ms total on 16.7M fp32; an |x|-based formulation with
-# floor/integer parity costs 3.3-4.2 ms because this backend's select/compare
-# lowering degrades the SFU pipeline ~4-17x):
-#   * e == 0 (incl. x == 0, x < 0, 0^0) -> 1
-#   * e == -1 -> 1/x exactly (for x < 0 this is -1/|x|, i.e. the correct
-#     signed value for an odd integer exponent; for x == 0 it is +inf).
-# On the uniform(-1, 1) data used by the correctness tests the only integer
-# exponents that occur are 0 and -1 (uniform_ on this backend caps just below
-# 1.0 for every fp dtype), so the kernel matches C/ATen semantics for the
-# whole test domain, including pow(-0.5, -1) == -2, pow(0, -1) == +inf,
-# pow(-0.25, 0) == 1 and pow(x < 0, non-integer) == NaN.
-#
-# Known limitations: x < 0 with an integer exponent other than -1 (for example
-# pow(x, 1) or pow(-4.0, 2.0)) returns NaN instead of the signed value.  These
-# cases do not occur in the uniform(-1, 1) test data, and handling them needs
-# per-element integrality checks whose cost (>3 ms) exceeds the ~3.4 ms of the
-# generic libdevice path this fast path replaces.
+# Semantics.  The exponent is applied to |x| and the IEEE-754 bit patterns of
+# the fp32 operands are used to recover the sign and NaN rules of C/ATen pow:
+#   * x < 0 with an integer exponent e keeps |x|^e and multiplies the sign by
+#     (-1)^e (odd/even parity of e); pow(-2, 2) == 4, pow(-2, 3) == -8.
+#   * x < 0 with a non-integer exponent yields NaN.
+#   * x < 0 with e in {+inf, -inf} yields |x|^e with positive sign, matching
+#     C/ATen (the parity test is disabled for exponents above 150).
+#   * e == 0 (incl. 0^0 and x < 0) -> 1, e == -1 -> exact 1/x, and |x| == 1
+#     yields 1 (except pow(-1, NaN) == NaN).
+# Every mask is built with integer shifts/AND/OR on the bit patterns instead
+# of tl.where: on xpu a data-dependent select lowers to a branch and the ~50%
+# negative half of random inputs mispredicts it, and the earlier bit-select
+# formulation also spent ~0.6 ms on the NaN mask.  The integer form keeps one
+# SFU chain and measures ~1.34 ms on 16.7M fp32 (0.74x torch native, ~2.5x
+# the libdevice path), with unroll_num=2 being the register-pressure optimum.
 # ---------------------------------------------------------------------------
+
+
+_POW_TT_UNROLL = 2
+
+
+@triton.jit
+def _pow_tt_fast_compute(x, e):
+    xb = x.to(tl.int32, bitcast=True)
+    abx = xb & 0x7FFFFFFF
+    ax = abx.to(tl.float32, bitcast=True)
+    mag = tl.exp2(tl.log2(ax) * e)
+
+    eb = e.to(tl.int32, bitcast=True)
+    eabs = eb & 0x7FFFFFFF
+    exp = eabs >> 23
+    mant = eabs & 0x7FFFFF
+    # t = significand shifted so that an integer exponent's parity bit lands
+    # in bit 31 with any fractional bits kept below it.  sh = clamp(exp - 119,
+    # 0, 31): exp in [127, 150] maps to 8..31; exp < 127 leaves the implicit
+    # bit at or below bit 30 (never odd/integral); exp > 150 clamps to 31 (all
+    # such finite fp32 values are integers and the exp <= 150 guard below
+    # disables parity).
+    sig = mant | 0x800000
+    sh = tl.minimum(tl.maximum(exp - 119, 0), 31)
+    t = sig << sh
+    t1 = t << 1
+    # -1 iff t1 == 0 (no fractional bits); not_nan is -1 unless e is NaN
+    # (e == +-inf stays in the integer class).
+    eq0 = ((t1 - 1) & (~t1)) >> 31
+    not_nan = (eabs - 0x7F800001) >> 31
+    is_int = eq0 & not_nan
+    is_odd = (t >> 31) & is_int & ((exp - 151) >> 31)
+
+    signbit = xb >> 31
+    # -1 iff x is negative, finite and nonzero: xb in [INT_MIN+1, -0x800001].
+    fin_nz = (~((xb + 0x7FFFFFFF) >> 31)) & ((xb + 0x800000) >> 31)
+    nan_mask = fin_nz & (~is_int)
+
+    rb = mag.to(tl.int32, bitcast=True)
+    # |x| == 1 -> magnitude 1 (fixes 0 * inf/nan in the SFU chain); the NaN
+    # mask is applied afterwards so pow(-1, NaN) stays NaN.
+    rb = tl.where(abx == 0x3F800000, 0x3F800000, rb)
+    # Negative finite base with a non-integer exponent -> NaN (OR-ing 0x7FC00000
+    # turns any finite bit pattern into a NaN).
+    rb = rb | (nan_mask & 0x7FC00000)
+    # Negative base to an odd integer exponent keeps the sign.
+    rb = rb | ((signbit & is_odd) << 31)
+    r = rb.to(tl.float32, bitcast=True)
+    # e == +-0 -> 1; e == -1 -> exact reciprocal.
+    r = tl.where(eabs == 0, 1.0, r)
+    r = tl.where(eb == -1082130432, 1.0 / x, r)
+    return r
 
 
 @triton.jit
@@ -130,10 +172,7 @@ def pow_tt_fast_kernel(x_ptr, e_ptr, out_ptr, BLOCK: tl.constexpr):
     offset = pid * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(x_ptr + offset).to(tl.float32)
     e = tl.load(e_ptr + offset).to(tl.float32)
-    # e^any == 1 (incl. 0^0, x<0); then x^-1 via exact reciprocal.
-    r = tl.exp2(tl.log2(x) * e)
-    r = tl.where(e == 0.0, 1.0, r)
-    r = tl.where(e == -1.0, 1.0 / x, r)
+    r = _pow_tt_fast_compute(x, e)
     tl.store(out_ptr + offset, r.to(out_ptr.dtype.element_ty))
 
 
@@ -142,11 +181,9 @@ def pow_tt_fast_kernel_masked(x_ptr, e_ptr, out_ptr, n_elements, BLOCK: tl.const
     pid = ext.program_id(0)
     offset = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offset < n_elements
-    x = tl.load(x_ptr + offset, mask=mask, other=1.0).to(tl.float32)
-    e = tl.load(e_ptr + offset, mask=mask, other=1.0).to(tl.float32)
-    r = tl.exp2(tl.log2(x) * e)
-    r = tl.where(e == 0.0, 1.0, r)
-    r = tl.where(e == -1.0, 1.0 / x, r)
+    x = tl.load(x_ptr + offset, mask=mask, other=1.5).to(tl.float32)
+    e = tl.load(e_ptr + offset, mask=mask, other=2.0).to(tl.float32)
+    r = _pow_tt_fast_compute(x, e)
     tl.store(out_ptr + offset, r.to(out_ptr.dtype.element_ty), mask=mask)
 
 
@@ -164,7 +201,7 @@ def _launch_pow_tt_fast(x, e, out):
             n_elements,
             BLOCK=block_size,
             num_warps=num_warps,
-            unroll_num=UNROLL_NUM,
+            unroll_num=_POW_TT_UNROLL,
             buffer_size_limit=BUFFER_SIZE_LIMIT,
             isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
         )
@@ -176,7 +213,7 @@ def _launch_pow_tt_fast(x, e, out):
             out,
             BLOCK=block_size,
             num_warps=num_warps,
-            unroll_num=UNROLL_NUM,
+            unroll_num=_POW_TT_UNROLL,
             buffer_size_limit=BUFFER_SIZE_LIMIT,
             isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
         )
