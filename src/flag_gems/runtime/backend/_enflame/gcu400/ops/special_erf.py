@@ -18,7 +18,7 @@
 # The log prefix stays ``GEMS`` because the arch package is imported under its
 # short top-level name (``gcu400.ops...``), so
 # tests/accuracy_utils.gems_log_prefix derives "GEMS" for this module (P23: a
-# committed ``GEMS_ENFLAME`` prefix flips the caplog gate red under the
+# committed ``GEMS_ENFLAME_GCU400`` prefix flips the caplog gate red under the
 # short-name import mechanism).
 import logging
 
@@ -108,6 +108,6 @@ def _launch(x, out):
 
 
 def special_erf(x):
-    logger.debug("GEMS_ENFLAME SPECIAL_ERF")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_ERF")
     inp = x if x.is_contiguous() else x.contiguous()
     return _launch(inp, torch.empty_like(inp))

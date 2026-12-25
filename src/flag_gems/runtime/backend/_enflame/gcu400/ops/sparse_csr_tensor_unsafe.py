@@ -123,7 +123,7 @@ def sparse_csr_tensor_unsafe(
     device=None,
     pin_memory=None,
 ):
-    logger.debug("GEMS_ENFLAME SPARSE CSR TENSOR UNSAFE")
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_CSR_TENSOR_UNSAFE CSR TENSOR UNSAFE")
 
     out_values = values
     if dtype is not None and out_values.dtype != dtype:

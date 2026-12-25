@@ -369,7 +369,9 @@ def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexp
         mask = row_mask and col_mask
 
         a = tl.load(X + cols, mask, other=0.0).to(tl.float32)
-        _sum += pow(tl.abs(a), ord)
+        # Masked columns load as 0.0; for a negative order pow(0, ord) is +inf
+        # and would poison the row sum, so exclude them explicitly.
+        _sum += tl.where(mask, pow(tl.abs(a), ord), 0.0)
     sum = tl.sum(_sum, axis=1)
     out = pow(sum, 1 / ord)[:, None]
     tl.store(Out, out, row_mask)
@@ -681,7 +683,9 @@ def _l2_flat_final_kernel(Partial, Out, N, VEC: tl.constexpr):
         total += tl.sum(tl.load(Partial + off + tl.arange(0, VEC)).to(tl.float64))
     for off in tl.range(0, N - full):
         total += tl.load(Partial + full + off).to(tl.float64)
-    tl.store(Out, tl.sqrt(total))
+    # The fp64 sqrt intrinsic is not linked on this backend (ld.lld:
+    # undefined symbol sqrt); the fp32 sqrt adds < 1 ulp of fp32 error.
+    tl.store(Out, tl.sqrt(total.to(tl.float32)))
 
 
 @libentry()
@@ -718,7 +722,7 @@ def _l2_flat_merge_tail_final_kernel(
         ft += tl.sum(tl.load(Partial + off + tl.arange(0, VEC)).to(tl.float64))
     for off in tl.range(0, MID_PREV - fullp):
         ft += tl.load(Partial + fullp + off).to(tl.float64)
-    tl.store(Out, tl.sqrt(ft))
+    tl.store(Out, tl.sqrt(ft.to(tl.float32)))
 
 
 def _l2_flat(x, out):
@@ -992,6 +996,12 @@ _TLE_NORM_DTYPE = {
     torch.float32: tl.float32,
 }
 
+# The single-row `tle.gpu` descriptor copy in `_tle_norm_row_kernel` raises a
+# device kernel exception on this XPU (status 719/299/721, "A kernel exception
+# has occurred") for flat `vector_norm(x, 2)` -- reproduced on (1, 2) fp16,
+# (1024,) and (65536,).  Keep the exact mask-free `_l2_flat` path instead.
+_TLE_FLAT_OK = False
+
 # Flat all-dims L2 sizes handled by the single-launch [1, n] TLE path (one
 # program, YBLOCK <= 32768 lanes): below this the whole tensor streams through
 # one program faster than the two-launch row-reduce + scalarise path (whose
@@ -1080,11 +1090,16 @@ if _TLE_GPU_OK:
         a_lmem = tle.gpu.alloc(
             [XBLOCK, YBLOCK], dtype=DTYPE, layout=None, scope=tle.gpu.lmem
         )
-        c_lmem = tle.gpu.alloc([XBLOCK], dtype=c_dtype, layout=None, scope=tle.gpu.lmem)
+        # Stage the per-row statistics in the cluster-shared SM and copy them
+        # out with one coalesced transfer. The LM strip writeback costs
+        # +10..22us on KL3 (narrow-writeback contention on one GM cache line);
+        # switching to missing scope measured [64,64] f16 14.1 -> 5.5us,
+        # [1024,1024] f16 10.9 -> 7.7us, [4096,4096] f16 32.0 -> 28.9us.
+        c_smem = tle.gpu.alloc([XBLOCK], dtype=c_dtype, layout=None, scope=tle.gpu.smem)
         row_ids = tl.broadcast_to(tl.arange(0, XBLOCK)[:, None], (XBLOCK, YBLOCK))
         col_ids = tl.broadcast_to(tl.arange(0, YBLOCK)[None, :], (XBLOCK, YBLOCK))
         a_ptrs = tle.gpu.local_ptr(a_lmem, (row_ids, col_ids))
-        c_ptrs = tle.gpu.local_ptr(c_lmem, (tl.arange(0, XBLOCK),))
+        c_ptrs = tle.gpu.local_ptr(c_smem, (tl.arange(0, XBLOCK),))
         acc = tl.zeros([XBLOCK], tl.float32)
         if NEED_PAD:
             n_full = (N // YBLOCK) * YBLOCK
@@ -1115,19 +1130,21 @@ if _TLE_GPU_OK:
         else:
             nrm = tl.sqrt(acc)
         tl.store(c_ptrs, nrm.to(c_dtype))
-        tle.gpu.copy(c_lmem, c_desc, [XBLOCK], [row_off])
+        tle.gpu.copy(c_smem, c_desc, [XBLOCK], [row_off])
 
 
 def _tle_norm_plan(m, n, dtype):
     """(XBLOCK, YBLOCK, NS) for the tle.gpu row-reduce, or None when the shape
-    should stay on the tuned l2_dim path.
+    stays on the l2_dim / generic paths.
 
-    One stage buffer is capped at 128 KB (XBLOCK*YBLOCK*esize): that is the
-    measured sweet spot on KL3 and, with NS=2 rotated slots, sits at ~4 KB/core
-    inside the pipeline pass's 8000 B/core LM budget. Measured aspect choices:
-    [256, 256] f16 / [256, 128] f32 for wide-M; for m < 1024, m/8-row blocks
-    keep the 12 clusters busy -- [600, 40999] f32 goes 256 -> 294us, 128 ->
-    137us, 64 -> 92us. YBLOCK is a power of two (the XPU mis-lowering
+    Tuned on KL3 with the SM-staged statistics writeback: the input stage is
+    sized to ~128 KB per stage (so the [XBLOCK, YBLOCK] buffer stays in the LM
+    budget with NS=2), YBLOCK targets ~n//4 clamped to [64, 512] so the row
+    loop pipelines 4+ stages, and XBLOCK follows from the remaining stage
+    budget. Measured (SM stats): [64, 64] f16 (64, 64) 5.5us; [1024, 1024]
+    f16 (128, 256) 7.7us / f32 (128, 256) 8.7us; [4096, 4096] f16 (128, 512)
+    28.9us / f32 (128, 256) 46.2us; [32768, 512] f16 (512, 128) 34.0us /
+    f32 (256, 128) 50.8us. YBLOCK is a power of two (the XPU mis-lowering
     documented above); the column tail is handled by the kernel's zero-fill
     epilogue, so no divisibility is required.
     """
@@ -1135,20 +1152,26 @@ def _tle_norm_plan(m, n, dtype):
         return None
     if dtype not in _TLE_NORM_DTYPE:
         return None
-    if m < 1 or n < 64:
-        return None
-    if m * n < _DIM_MIN_WORK or m * n >= _DIM_MAX_INDEX:
+    if m < 64 or n < 64 or m * n >= _DIM_MAX_INDEX:
         return None
     esz = dtype.itemsize
-    if m >= 1024:
-        xb = 256
+    if m <= 4096:
+        # small / medium M: a 128-row (or m-sized) block keeps >= 8 programs
+        # for the 12 clusters while the YBLOCK follows the stage budget.
+        xb = builtins.min(128, 1 << (m.bit_length() - 1))
+        yb_cap = 256 if n <= 1024 else 512
+        yb = (128 * 1024) // (xb * esz)
+        yb = 1 << (builtins.min(n, yb_cap, yb).bit_length() - 1)
     else:
-        xb = 1 << (int(max(m // 8, 16)).bit_length() - 1)
-    yb = (128 * 1024) // (xb * esz)
-    yb = 1 << (int(builtins.min(n, yb)).bit_length() - 1)
-    if yb > 1024:
-        yb = 1024
-    if yb < 64:
+        # large M: tile the row loop over ~n//4 columns and let XBLOCK grow to
+        # fill the ~128 KB stage (fewer, larger programs beat more small ones).
+        yb = builtins.min(n, 512, builtins.max(64, n // 4))
+        yb = 1 << (yb.bit_length() - 1)
+        xb = 1 << (((128 * 1024) // (yb * esz)).bit_length() - 1)
+        xb = builtins.min(xb, 1024, 1 << (m.bit_length() - 1))
+    if yb < 64 or xb < 1:
+        return None
+    if xb * yb * esz > 256 * 1024:
         return None
     return (xb, yb, 2)
 
@@ -1189,7 +1212,7 @@ def _tle_flat(x, out, dtype):
     Column tails are exact via the kernel's zero-fill epilogue (clamped
     descriptor copy), so no divisibility of n is required.
     """
-    if not _TLE_GPU_OK or dtype not in _TLE_NORM_DTYPE:
+    if not _TLE_GPU_OK or not _TLE_FLAT_OK or dtype not in _TLE_NORM_DTYPE:
         return False
     # dtype promotion (e.g. vector_norm(x_fp16, 2, dtype=torch.float32)) would
     # build the input descriptor from x.dtype while the LM buffer is allocated
@@ -1198,6 +1221,10 @@ def _tle_flat(x, out, dtype):
     if dtype != x.dtype:
         return False
     n = x.numel()
+    # A (1, n) TMA descriptor requires the outer stride to be 16-byte aligned.
+    elem_bytes = x.element_size()
+    if n <= _TLE_FLAT_SINGLE_MAX and (n * elem_bytes) % 16 != 0:
+        return False
     if n <= _TLE_FLAT_SINGLE_MAX:
         # Single-launch small flat L2: ONE program streams [1, YBLOCK] tiles
         # (XBLOCK=1 so the row axis never overruns), squares + reduces the
@@ -1238,8 +1265,11 @@ def _tle_flat(x, out, dtype):
     plan = _tle_norm_plan(R, ncols, dtype)
     if plan is None:
         return False
-    xb, yb, ns = plan
+    # The tail-row and phase-2 descriptors need 16-byte-aligned outer strides.
     m2 = R + (1 if r else 0)
+    if (r and (r * elem_bytes) % 16 != 0) or (m2 * 4) % 16 != 0:
+        return False
+    xb, yb, ns = plan
     # Cached f32 scratch (see the cache block comment above); `empty` is NOT
     # usable here -- it is intercepted by the gems empty op and JIT-recompiles
     # per call on this XPU (~100ms/call class, see layernorm.py).
@@ -1333,6 +1363,25 @@ def _tle_flat(x, out, dtype):
     return True
 
 
+_TLE_RUNTIME_OK = [True]
+
+
+def _tle_flat_safe(x, out, dtype):
+    """_tle_flat with a one-shot fallback to the legacy flat kernels.
+
+    The tile-language kernel can fail to *compile* on a driver/toolchain where
+    the TLE extension still imports (make_range is not legalised), so a
+    runtime compile error disables the fast path for the rest of the process.
+    """
+    if not _TLE_RUNTIME_OK[0]:
+        return False
+    try:
+        return _tle_flat(x, out, dtype)
+    except RuntimeError:
+        _TLE_RUNTIME_OK[0] = False
+        return False
+
+
 @functools.lru_cache(maxsize=1024)
 def _l2_dim_plan(m, n, wide=False):
     if m < 1 or n < _DIM_MIN_N:
@@ -1417,11 +1466,17 @@ def _l2_trailing_dim(x, dim, keepdim, dtype):
     m = 1
     for d in range(ndim - len(red)):
         m *= x.shape[d]
+    kept = list(x.shape[: ndim - len(red)])
+    tle_plan = _tle_norm_plan(m, n, dtype)
+    if tle_plan is not None:
+        out = _tle_norm_launch(x, m, n, *tle_plan, dtype)
+        if keepdim:
+            return out.view(kept + [1] * len(red))
+        return out.view(kept)
     plan = _l2_dim_plan(m, n, x.dtype in (torch.float16, torch.bfloat16))
     if plan is None:
         return None
     out = _l2_dim_launch(x, m, n, plan, dtype)
-    kept = list(x.shape[: ndim - len(red)])
     if keepdim:
         return out.view(kept + [1] * len(red))
     return out.view(kept)
@@ -1464,7 +1519,7 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
                 out = torch.empty_strided(
                     shape, [1] * len(shape), dtype=dtype, device=x.device
                 )
-                if not _tle_flat(x, out, dtype):
+                if not _tle_flat_safe(x, out, dtype):
                     _l2_flat(x, out)
                 if not keepdim:
                     out = out.squeeze(dim=dim)

@@ -118,8 +118,7 @@ def uniform_kernel(
 UNROLL = 4
 
 
-def uniform_(self, from_=0.0, to=1.0, *, generator=None):
-    logger.debug("GEMS UNIFORM")
+def _uniform_impl(self, from_=0.0, to=1.0, *, generator=None):
     N = volume(self.shape)
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)
 
@@ -129,6 +128,82 @@ def uniform_(self, from_=0.0, to=1.0, *, generator=None):
     )
     with torch_device_fn.device(self.device):
         uniform_kernel[grid_fn](self, N, philox_seed, philox_offset, from_, to)
+    return self
+
+
+class _UniformInplace(torch.autograd.Function):
+    """Autograd bridge for ``uniform_``.
+
+    ``_FULL_CONFIG`` registers ``flag_gems.uniform_`` at *both* the device key
+    and the backend-specific Autograd key (``AutogradCUDA`` on NVIDIA; the same
+    wiring ``gt_``/``ge_`` use).  Without the Autograd registration ATen's
+    ``UniformBackward0`` owns the differentiable path and our Triton
+    ``uniform_backward`` kernel never runs.
+
+    Two invariants follow from that wiring and are why ``uniform_`` itself does
+    the guard and the version bump:
+
+    * With a kernel registered at the Autograd key, ``ADInplaceOrView`` does
+      not run, so the "leaf Variable ... in an in-place operation" check has to
+      happen before the kernel samples anything.  Rejecting first also matches
+      native twice over: the data is left untouched *and* no philox counters
+      are drawn from the generator, so a rejected call does not perturb the
+      RNG stream.
+    * The version counter advances exactly once -- from ``mark_dirty`` on the
+      differentiable path and from the explicit ``increment_version`` on the
+      plain path -- instead of the +2 that ``mark_dirty`` plus an
+      ``ADInplaceOrView`` bump produced.
+
+    The RNG behaviour is unchanged for accepted calls: the forward still draws
+    ``numel`` philox counters from the generator (or the given ``generator``),
+    so the sampled values -- and the generator's resulting state -- match a
+    native ``uniform_`` call exactly.
+    """
+
+    @staticmethod
+    def forward(ctx, self, from_, to, generator):
+        # ``mark_dirty`` records the in-place write on the autograd node and
+        # advances the version counter for this path.
+        ctx.mark_dirty(self)
+        # Toggling grad off keeps the launch itself from being recorded again;
+        # the Triton kernel allocates nothing and does not recurse into
+        # ``uniform_``.
+        with torch.no_grad():
+            _uniform_impl(self, from_, to, generator=generator)
+        return self
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from flag_gems.ops.uniform_backward import uniform_backward
+
+        return uniform_backward(grad_output), None, None, None
+
+
+def uniform_(self, from_=0.0, to=1.0, *, generator=None):
+    logger.debug("GEMS UNIFORM_")
+    if torch.is_grad_enabled() and self.requires_grad:
+        # Reject what native rejects *before* sampling, so a rejected call
+        # leaves the data bit-identical and does not advance the RNG stream.
+        # This function is registered at the Autograd key, so ADInplaceOrView
+        # does not run and would not have raised for us (see
+        # ``_UniformInplace``).
+        if self.is_leaf:
+            raise RuntimeError(
+                "a leaf Variable that requires grad is being used in an "
+                "in-place operation."
+            )
+        if self._base is not None and self._base.is_leaf:
+            raise RuntimeError(
+                "a view of a leaf Variable that requires grad is being used "
+                "in an in-place operation."
+            )
+        return _UniformInplace.apply(self, from_, to, generator)
+    # No autograd node is built on this path, so the write has to bump the
+    # version counter itself.  The Autograd-key registration means
+    # ADInplaceOrView does not do it for us either, and bumping here is what
+    # keeps the delta at native's +1.
+    _uniform_impl(self, from_, to, generator=generator)
+    torch.autograd.graph.increment_version(self)
     return self
 
 

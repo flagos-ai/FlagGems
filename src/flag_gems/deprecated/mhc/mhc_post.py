@@ -246,14 +246,3 @@ def mhc_post(
             HC=hc,
         )
     return out
-
-
-def mhc_post_ref(
-    x: torch.Tensor,
-    residual: torch.Tensor,
-    post_layer_mix: torch.Tensor,
-    comb_res_mix: torch.Tensor,
-) -> torch.Tensor:
-    """PyTorch reference implementation."""
-    y = x.unsqueeze(-2) * post_layer_mix + torch.bmm(comb_res_mix.mT, residual.float())
-    return y.type_as(x)

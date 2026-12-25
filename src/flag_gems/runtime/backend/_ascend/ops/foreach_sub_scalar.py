@@ -38,9 +38,13 @@ by `tl.num_programs(0)`: on this target one-block-per-program launches with
 work in a capped grid-stride loop is correct.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 4096
 _BLOCK_HALF = 8192
@@ -330,6 +334,7 @@ def _launch_dense(items, fp32_op):
 
 
 def foreach_sub_scalar(self, scalar):
+    logger.debug("GEMS_ASCEND FOREACH_SUB_SCALAR")
     tensors = [self] if torch.is_tensor(self) else list(self)
     if not tensors:
         raise RuntimeError("Tensor list must have at least one tensor.")

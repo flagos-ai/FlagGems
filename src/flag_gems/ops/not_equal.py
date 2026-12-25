@@ -19,23 +19,45 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import device
+from flag_gems.runtime import device as _runtime_device
 from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
-device = device.name
+device = _runtime_device.name
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def not_equal_func(x, y):
-    return x.to(tl.float32) != y.to(tl.float32)
+    # Same float32 relay as ne_func in ne.py: Triton's store path rejects
+    # int1 -> fp8 casts, so the boolean result is widened to float32 (where
+    # 0.0/1.0 round-trip exactly through every destination dtype) to keep the
+    # in-place not_equal_ working when the self tensor is a float8 tensor.
+    # The comparison itself stays in an exact type per operand class: fp32
+    # rounds integers above 2**24 and truncates fp64. tl.where keeps the
+    # result in float32 so a bfloat16 destination does not fold it into an
+    # int1 -> bfloat16 cast (invalid llvm.uitofp on MACA).
+    if x.dtype.is_fp64() or y.dtype.is_fp64():
+        result = x.to(tl.float64) != y.to(tl.float64)
+    elif x.dtype.is_floating() or y.dtype.is_floating():
+        result = x.to(tl.float32) != y.to(tl.float32)
+    else:
+        result = x.to(tl.int64) != y.to(tl.int64)
+    return tl.where(result, 1.0, 0.0)
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def not_equal_func_scalar(x, y):
-    return x.to(tl.float32) != y.to(tl.float32)
+    # See not_equal_func: exact comparison per operand class, widened to
+    # float32 so the result stores cleanly into a float8 self tensor.
+    if x.dtype.is_fp64() or y.dtype.is_fp64():
+        result = x.to(tl.float64) != y.to(tl.float64)
+    elif x.dtype.is_floating() or y.dtype.is_floating():
+        result = x.to(tl.float32) != y.to(tl.float32)
+    else:
+        result = x.to(tl.int64) != y.to(tl.int64)
+    return tl.where(result, 1.0, 0.0)
 
 
 # Code for the comparison dtype used inside the kernels.
@@ -139,16 +161,29 @@ def _ne_flat_kernel(
             _ne_tile(a_ptr, b_ptr, o_ptr, start, lim, BLOCK, CAST)
 
 
-# Fixed launch shape, re-swept on gcu:2 with triton.testing.do_bench (the
-# harness timer for this op): one warp owns a BLOCK-wide tile, so BLOCK is the
-# per-lane DMA size and sets bandwidth.  Worst case is the fp16/bf16 5-byte
-# traffic (2 read + 2 read + 1 bool write): 16384 -> 403 GB/s (old),
-# 65536 -> 416 GB/s, 131072 -> 412 GB/s; fp32 9-byte traffic: 65536 -> 437 GB/s,
-# 131072 -> 432 GB/s; 1G elements: 65536 -> 467/468 GB/s vs torch 450/458.
-# Small tensors use an exact-size tile in one program (4096 elem: BLOCK=256
-# grid=16 was 23.3 us, BLOCK=4096 grid=1 is 13.9 us, torch 16.8 us).
+# Fixed launch shape: one warp owns a BLOCK-wide tile, so BLOCK is the
+# per-lane DMA size and sets bandwidth.
 _BIG_BLOCK = 65536
 _BIG_CAP = 96
+
+
+def _num_warps_for(block):
+    """Warp count for a launch of this BLOCK size.
+
+    4 warps per 65536-element tile (16 KB per lane, fp16). A single warp
+    gives each thread a 2048-element slice of the unrolled loop and
+    register allocation becomes the bottleneck.
+    """
+    if block >= 32768:
+        if _runtime_device.vendor_name == "nvidia":
+            return 4
+        if _runtime_device.vendor_name == "metax":
+            # MetaX C550 caps private local memory at 4 KB/thread; a 64-lane
+            # warp on a 65536-element tile spills past that limit (measured
+            # 5-7 KB/thread). Eight warps (512 threads) on a 32768-element
+            # tile keep the slice at 64 elements/thread, inside the budget.
+            return 8
+    return 1
 
 
 @triton.jit(do_not_specialize=["n"])
@@ -255,37 +290,42 @@ def _ne_strided_kernel(
         oa = tl.zeros((BLOCK,), dtype=tl.int32)
         ob = tl.zeros((BLOCK,), dtype=tl.int32)
 
-        i0 = idx % s0
-        idx = idx // s0
-        oa += i0 * sa0
-        ob += i0 * sb0
-        i1 = idx % s1
-        idx = idx // s1
-        oa += i1 * sa1
-        ob += i1 * sb1
-        i2 = idx % s2
-        idx = idx // s2
-        oa += i2 * sa2
-        ob += i2 * sb2
-        i3 = idx % s3
-        idx = idx // s3
-        oa += i3 * sa3
-        ob += i3 * sb3
-        i4 = idx % s4
-        idx = idx // s4
-        oa += i4 * sa4
-        ob += i4 * sb4
-        i5 = idx % s5
-        idx = idx // s5
-        oa += i5 * sa5
-        ob += i5 * sb5
+        # Decompose from the LAST dim first: the flat index is row-major, so
+        # the trailing dim varies fastest and its index is idx % s7. Going in
+        # the reverse order (i0 first) paired the outermost-dim index with the
+        # outermost stride as if it were the fastest-varying one, transposing
+        # every broadcast read.
+        i7 = idx % s7
+        idx = idx // s7
+        oa += i7 * sa7
+        ob += i7 * sb7
         i6 = idx % s6
         idx = idx // s6
         oa += i6 * sa6
         ob += i6 * sb6
-        i7 = idx % s7
-        oa += i7 * sa7
-        ob += i7 * sb7
+        i5 = idx % s5
+        idx = idx // s5
+        oa += i5 * sa5
+        ob += i5 * sb5
+        i4 = idx % s4
+        idx = idx // s4
+        oa += i4 * sa4
+        ob += i4 * sb4
+        i3 = idx % s3
+        idx = idx // s3
+        oa += i3 * sa3
+        ob += i3 * sb3
+        i2 = idx % s2
+        idx = idx // s2
+        oa += i2 * sa2
+        ob += i2 * sb2
+        i1 = idx % s1
+        idx = idx // s1
+        oa += i1 * sa1
+        ob += i1 * sb1
+        i0 = idx % s0
+        oa += i0 * sa0
+        ob += i0 * sb0
 
         a = tl.load(a_ptr + oa, mask=mask, other=0.0)
         b = tl.load(b_ptr + ob, mask=mask, other=0.0)
@@ -318,10 +358,19 @@ def _broadcast_strides(t, out_shape):
 
 
 def _run_scalar(t, s):
+    if not t.is_contiguous():
+        # MetaX mcPyTorch host-to-device copies of 4-D tensors land in NHWC
+        # strides (non-contiguous); the flat scalar kernel needs a dense buffer.
+        t = t.contiguous()
     n = t.numel()
     out = torch.empty(t.shape, dtype=torch.bool, device=t.device)
     if n == 0:
         return out
+    # The flat kernel reads storage offsets 0..n-1. A non-contiguous tensor's
+    # logical layout differs from its storage order, so materialise a
+    # C-contiguous copy first. The output keeps the original shape.
+    if not t.is_contiguous():
+        t = t.contiguous()
     if isinstance(s, bool):
         s = int(s)
     if isinstance(s, float):
@@ -337,14 +386,14 @@ def _run_scalar(t, s):
         arg = int(s)
     block = _block_for(n)
     _ne_scalar_kernel[_grid(n, block)](
-        t,
+        t.contiguous(),
         out,
         arg,
         n,
         BLOCK=block,
         CAST=cast,
         USE_I64=n > _INT32_MAX,
-        num_warps=1,
+        num_warps=_num_warps_for(block),
     )
     return out
 
@@ -371,11 +420,22 @@ def _ne_run(self, other):
         )
         if n <= _INT32_MAX:
             block = _BIG_BLOCK
+            if _runtime_device.vendor_name == "metax":
+                # 65536-element tiles exceed the 4 KB/thread private-memory
+                # cap for 1-byte dtypes; 32768 at 8 warps keeps 64 elems/thread.
+                block = 32768
             while block > n and block > 64:  # launch-bound sizes: exact tiles
                 block //= 2
             grid = (min(triton.cdiv(n, block), _BIG_CAP),)
             _ne_flat_big[grid](
-                a, b, out, n, CAST=cast, BLOCK=block, CAP=_BIG_CAP, num_warps=1
+                a,
+                b,
+                out,
+                n,
+                CAST=cast,
+                BLOCK=block,
+                CAP=_BIG_CAP,
+                num_warps=_num_warps_for(block),
             )
         else:
             block = _block_for(n)
@@ -387,7 +447,7 @@ def _ne_run(self, other):
                 BLOCK=block,
                 CAST=cast,
                 USE_I64=n > _INT32_MAX,
-                num_warps=1,
+                num_warps=_num_warps_for(block),
             )
         return out
 
@@ -410,6 +470,7 @@ def _ne_run(self, other):
     cast = (
         0
         if a.dtype is b.dtype
+        and a.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2)
         else _DTYPE_CODE.get(torch.promote_types(a.dtype, b.dtype), 1)
     )
     block = 1024
@@ -444,7 +505,7 @@ def _ne_run(self, other):
         shp[7],
         BLOCK=block,
         CAST=cast,
-        num_warps=1,
+        num_warps=_num_warps_for(block),
     )
     return out
 

@@ -33,9 +33,13 @@ Untouched columns (n_i == 0):
                         the single-writer scan path.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _RED_PROD = 0
 _RED_MEAN = 1
@@ -728,6 +732,7 @@ def _overlaps(a, b):
 def index_reduce_out(
     self, dim, index, source, reduce, *extra, include_self=True, out=None, **kw
 ):
+    logger.debug("GEMS_ILUVATAR INDEX_REDUCE_OUT")
     for a in extra:
         if isinstance(a, torch.Tensor):
             out = a

@@ -65,7 +65,8 @@ classifiers = [
 ]
 
 dependencies = [
-    "packaging>=26.0",
+    # NGC images include DALI, which requires packaging<=25.0.
+    "packaging>=25.0",
     "PyYAML==6.0.1",
     "sqlalchemy>=1.4.31,<2.1",
     # python 3.10 requires numpy < 2, while upper layer requires numpy>2 ..
@@ -98,6 +99,15 @@ ascend-cann900 = [
     "flagtree==0.7.1a1+ascend3.5",
 ]
 
+ascend-flagos = [
+    "numpy==1.26.4",
+    "torch==2.10.0+cpu",
+    "decorator==5.2.1",
+    "attrs==25.3.0",
+    "psutil==7.0.0",
+    "flagtree==0.7.1a1+ascend3.5",
+]
+
 biren-br2xx = [
     "torch==2.12.0+cpu",
     "torch-supa==1.0.0.21200+br2xx",
@@ -124,7 +134,8 @@ cambricon-neuware472 = [
 
 enflame-tops1106 = [
     "enflame-modelopt==3.6.20260615+torch.2.11.0",
-    "numpy==2.3.5",
+    "flagcx==0.14.0+tops1.10.6",
+    "numpy==1.26.4",
     "pyefml==1.10.6",
     "torch==2.11.0+cpu",
     "torchaudio==2.11.0+cpu",
@@ -137,14 +148,15 @@ enflame-tops1106 = [
     "flagtree==0.7.1+enflame3.6",
 ]
 
-enflame-tops1910 = [
-    "pyefml==1.9.10",
-    "torch==2.10.0+cpu",
-    "torchaudio==2.10.0+cpu",
-    "torchvision==0.25.0+cpu",
-    "torch-gcu==2.10.0+3.7.20260408",
-    "flash-attn==2.7.2+torch.2.10.0.gcu.3.4.20260506",
-    "flagtree==0.6.0+enflame3.6",
+enflame-tops1929 = [
+    "flagcx==0.14.1+tops1.9.29",
+    "numpy==1.26.4",
+    "pyefml==1.9.29",
+    "torch==2.13.0+cpu",
+    "torchaudio==2.11.0+cpu",
+    "torchvision==0.28.0+cpu",
+    "torch-gcu==2.13.0+3.8.20261020",
+    "flagtree==0.7.0+enflame3.6",
 ]
 
 evas-epoch100 = [
@@ -158,6 +170,18 @@ hygon-dtk2604 = [
     "torch==2.9.0+das.opt1.dtk2604",
     "flash_attn==2.8.3+das.opt1.dtk2604.torch290",
     "flagtree==0.7.0+hcu3.6",
+]
+
+hygon-dtk2610 = [
+    "amdsmi==7.0.2",
+    "apex==1.7.0+dtk2610.torch2130.2610221147.gfa848d",
+    "flagcx==0.14.1+dtk2610",
+    "flash_attn==2.8.4+dtk2610.torch2130.2612011409.g42325a",
+    "numpy==1.26.4",
+    "torch==2.13.0+dtk2610.2610261432.gefb4e1",
+    "torchaudio==2.11.0+dtk2610.torch2130.2610221109.g1da530",
+    "torchvision==0.28.0+dtk2610.torch2130.2610212003.gac691b",
+    "flagtree==0.7.1a1+hcu3.6",
 ]
 
 iluvatar-corex450 = [
@@ -263,18 +287,17 @@ thead-ppu210 = [
     "torch==2.10.0+v0.1.0.ppu2.1.1",
     "torchaudio==2.10.0+v0.1.0.ppu2.1.1",
     "torchvision==0.25.0+v0.1.0.ppu2.1.1",
-    "triton==3.5.0+v0.2.0.ppu2.1.1",
     "flagtree==0.7.1+ppu3.6",
 ]
 
 tsingmicro-tsm563 = [
-    "flagcx==0.14.1+tsm5.6.3",
     "numpy==1.26.4",
     "torch==2.13.0+cpu",
     "torchvision==0.28.0+cpu",
     "torchaudio==2.11.0+cpu",
     "torch_txda==0.1.0+20261109.4367a021",
     "txops==0.1.0+20261109.e94d9509",
+    "flagcx==0.14.1+tsm5.6.3",
     "flagtree==0.7.0+tsingmicro3.6",
 ]
 # --- END auto-generated from backends.yaml ---
@@ -309,8 +332,16 @@ metax = [
 ]
 
 mthreads = [
+    # MATE's FP8 grouped GEMM baseline needs the separately packaged mubin data.
+    "mate==0.2.8.post2",
+    "mate-mubin==0.2.8.post2",
+    "tilelang-musa==0.1.12+musa.5",
+    "apache-tvm-ffi==0.1.11.post1+musa.1",
+    # tvm_ffi imports ml_dtypes during test collection; 0.6 wheels require
+    # the NumPy 2 ABI, but the prepared MUSA image uses NumPy 1.26.
+    "ml_dtypes==0.5.4",
     "scikit-learn>=1.4,<2.0",
-    "torchada==0.1.54",
+    # optest prepares the image-provided torchada before installing this extra.
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
 ]
@@ -327,6 +358,12 @@ thead = [
 test = [
     "distro==1.9.0",
     "coverage==7.15.2",
+    # torch.export imports torch._inductor.codecache -> torch.utils._filelock,
+    # which imports the `filelock` package. Some vendor runtime images ship
+    # torch without its filelock dependency, and the tests that exercise
+    # torch.export/torch.compile fail there before any kernel runs. Declare it
+    # with the test tooling so `pip install .[test]` makes those tests runnable.
+    "filelock>=3.12",
     "openpyxl==3.1.5",
     "pandas==2.3.3",
     "pytest==9.0.3",
@@ -380,6 +417,7 @@ flaggems-flagtune-compare = "flag_gems.flagtune.offline.cli.compare:main"
 
 "flag_gems" = ["backends.yaml"]
 "flag_gems.runtime" = ["*/**/*.yaml"]
+"flag_gems.runtime.backend._ascend.ops" = ["_convolution_load3d.cpp"]
 "flag_gems.runtime.backend._metax" = ["stft_fft_shim.cpp"]
 "flag_gems.flagtune.inference" = ["manifest.json"]
 "flag_gems.flagtune.offline.contracts" = ["configs/*.yaml"]
@@ -396,6 +434,10 @@ version_scheme = "only-version"
 index-strategy = "unsafe-best-match"
 
 [tool.uv.sources]
+mate = { index = "mthreads", extra = "mthreads" }
+mate-mubin = { index = "mthreads", extra = "mthreads" }
+tilelang-musa = { index = "mthreads", extra = "mthreads" }
+apache-tvm-ffi = { index = "mthreads", extra = "mthreads" }
 lmslim = { index = "hygon-dtk2610", extra = "hygon" }
 lightop = { index = "hygon-dtk2610", extra = "hygon" }
 mctlassex = { index = "metax", extra = "metax" }
@@ -408,4 +450,9 @@ explicit = true
 [[tool.uv.index]]
 name = "metax"
 url = "https://repos.metax-tech.com/r/maca-pypi/simple/"
+explicit = true
+
+[[tool.uv.index]]
+name = "mthreads"
+url = "https://dl.mthreads.com/repo/api/pypi/pypi/simple"
 explicit = true

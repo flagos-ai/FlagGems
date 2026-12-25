@@ -44,10 +44,13 @@ Two kernels:
                      row index with unrolled scalar divmods)
 """
 
+import logging
+
 import torch
-import torch_npu  # noqa: F401  (must precede triton in this toolchain)
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _TL_DTYPE = {
     torch.bool: tl.int1,
@@ -279,6 +282,7 @@ def _as_tensor(x, like):
 
 
 def greater_out(A, B, *, out=None):
+    logger.debug("GEMS_ASCEND GREATER_OUT")
     if not torch.is_tensor(A) or not torch.is_tensor(B):
         if not torch.is_tensor(A) and not torch.is_tensor(B):
             A = torch.as_tensor(A, device="npu")

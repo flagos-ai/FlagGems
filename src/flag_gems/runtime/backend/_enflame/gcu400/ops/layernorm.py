@@ -739,7 +739,7 @@ def weight_bias_backward_kernel(
 
 
 def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
-    logger.debug("GEMS_ENFLAME LAYERNORM_FORWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 LAYERNORM_FORWARD")
 
     N = math.prod(normalized_shape)
     M = input.numel() // N
@@ -910,7 +910,42 @@ def layer_norm_backward(
     bias=None,
     output_mask=None,
 ):
-    logger.debug("GEMS_ENFLAME LAYERNORM_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 LAYERNORM_BACKWARD")
+
+    if output_mask is None:
+        output_mask = (True, weight is not None, bias is not None)
+
+    N = math.prod(normalized_shape)
+    if N == 0:
+        if (output_mask[1] and weight is None) or (output_mask[2] and bias is None):
+            raise RuntimeError("tensor does not have a device")
+        return (
+            (
+                torch.empty_like(input, memory_format=torch.contiguous_format)
+                if output_mask[0]
+                else None
+            ),
+            (
+                torch.empty_like(weight, memory_format=torch.contiguous_format)
+                if output_mask[1]
+                else None
+            ),
+            (
+                torch.empty_like(bias, memory_format=torch.contiguous_format)
+                if output_mask[2]
+                else None
+            ),
+        )
+
+    tensors = (grad_out, input, mean, rstd, weight, bias)
+    if not all(t is None or t.is_contiguous() for t in tensors) and not any(
+        t is not None and t.is_neg() for t in tensors
+    ):
+        from flag_gems.ops.layernorm import layer_norm_backward as _generic_backward
+
+        return _generic_backward(
+            grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
+        )
 
     grad_out = grad_out.contiguous()
     input = input.contiguous()
@@ -923,7 +958,6 @@ def layer_norm_backward(
     # multi-axis normalized_shape (e.g. (16,) over (64, 16, 64, 16)) using
     # input.shape[0] as M shrinks M and inflates N, so the kernels then index
     # the [N]-element weight/bias out of bounds and write NaN.
-    N = math.prod(normalized_shape)
     M = input.numel() // N
 
     if output_mask[0]:
