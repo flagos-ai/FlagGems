@@ -14,11 +14,13 @@
 
 import inspect
 import itertools
+import os
 import random
 
 import numpy as np
 import pytest
 import torch
+import triton
 
 import flag_gems
 
@@ -688,3 +690,126 @@ def test_bmm_empty_expanded_output(shape):
     assert result is out
     assert (out.shape, out.stride(), out.storage_offset()) == before
     utils.gems_assert_equal(out, torch.bmm(a.cpu(), b.cpu()))
+
+
+def _hopper_attention_product_inputs(d):
+    def rnd(*shape):
+        return torch.randn(shape, device=d, dtype=torch.float32)
+
+    return (rnd(8, 1025, 64), rnd(8, 1025, 64).transpose(1, 2))
+
+
+@pytest.mark.bmm
+def test_hopper_attention_product(caplog):
+    if (
+        not torch.cuda.is_available()
+        or torch.cuda.get_device_properties(0).major != 9
+        or torch.cuda.get_device_properties(0).multi_processor_count != 132
+        or triton.__version__ not in ("3.2.0", "3.6.0", "3.7.1")
+    ):
+        pytest.skip("requires validated H100 stack")
+    from flag_gems.runtime.backend._nvidia.hopper.ops.bmm import (
+        try_attention_product as fn,
+    )
+
+    prev = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        d = flag_gems.device
+        args = _hopper_attention_product_inputs(d)
+        from .accuracy_utils import gems_assert_close
+
+        q, k = args
+        assert fn(q[:, :1024], k[:, :, :1024]) is None
+        s = flag_gems.bmm(q, k)
+        gems_assert_close(s, torch.bmm(q, k), torch.float32, reduce_dim=64)
+        v = q.clone()
+        gems_assert_close(
+            flag_gems.bmm(s, v), torch.bmm(s, v), torch.float32, reduce_dim=1025
+        )
+        output = torch.full_like(v, float("nan"))
+        ver = output._version
+        assert fn(s, v, out=output) is output
+        assert output._version == ver + 1
+        gems_assert_close(output, torch.bmm(s, v), torch.float32, reduce_dim=1025)
+        output.fill_(float("nan"))
+        ver = output._version
+        caplog.clear()
+        with caplog.at_level("DEBUG"):
+            assert torch.bmm(s, v, out=output) is output
+        if os.getenv("FLAGGEMS_REPRO_MODE") == "flag_gems_dispatch":
+            assert "GEMS_NVIDIA_HOPPER BMM_OUT" in caplog.messages
+        assert output._version == ver + 1
+        gems_assert_close(output, torch.bmm(s, v), torch.float32, reduce_dim=1025)
+        snapshot = v.clone()
+        assert fn(s, v, out=v) is None and torch.equal(v, snapshot)
+        assert fn(s, v, out=output[:, :-1]) is None
+        assert fn(s, v, out=output.detach().requires_grad_()) is None
+        assert fn(s, v.detach().requires_grad_()) is None
+        torch.backends.cuda.matmul.allow_tf32 = False
+        assert fn(q, k) is None
+
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev
+
+
+def _hopper_shared_projection_inputs(d):
+    def rnd(*shape):
+        return torch.randn(shape, device=d, dtype=torch.float32)
+
+    return (rnd(8, 128, 1024).transpose(0, 1), rnd(3072, 1024).T.expand(128, -1, -1))
+
+
+@pytest.mark.bmm
+def test_hopper_shared_projection():
+    if (
+        not torch.cuda.is_available()
+        or torch.cuda.get_device_properties(0).major != 9
+        or torch.cuda.get_device_properties(0).multi_processor_count != 132
+        or triton.__version__ not in ("3.2.0", "3.6.0", "3.7.1")
+    ):
+        pytest.skip("requires validated H100 stack")
+    from flag_gems.runtime.backend._nvidia.hopper.ops.bmm import (
+        try_shared_projection as fn,
+    )
+
+    prev = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        d = flag_gems.device
+        args = _hopper_shared_projection_inputs(d)
+        from .accuracy_utils import gems_assert_close
+
+        x, w = args
+        assert fn(x, w.detach().requires_grad_()) is None
+        for u in [x, x.contiguous()]:
+            u = u.detach().requires_grad_()
+            y = flag_gems.bmm(u, w)
+            ref = torch.bmm(u, w)
+            gems_assert_close(y, ref, torch.float32, reduce_dim=1024)
+            g = torch.randn_like(y)
+            gems_assert_close(
+                torch.autograd.grad(y, u, g)[0],
+                torch.autograd.grad(ref, u, g)[0],
+                torch.float32,
+                reduce_dim=3072,
+            )
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev
+
+
+@pytest.mark.bmm
+@pytest.mark.skipif(
+    os.getenv("FLAGGEMS_TEST_LARGE_BMM") != "1",
+    reason="opt in on an idle GPU with at least 11 GiB free",
+)
+def test_bmm_large_batch_stride():
+    # A constant input makes the reduced weight gradient exact across the boundary.
+    batch = 704
+    device = flag_gems.device
+    w = torch.ones((3072, 1024), device=device, requires_grad=True)
+    a = torch.ones((14, batch, 1024), device=device).transpose(0, 1).requires_grad_()
+    y = flag_gems.bmm(a, w.T.expand(batch, -1, -1))
+    dx, dw = torch.autograd.grad(y, (a, w), torch.ones_like(y))
+    assert torch.all(dx == 3072)
+    assert torch.all(dw == batch * 14)

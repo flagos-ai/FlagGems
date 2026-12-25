@@ -14,6 +14,7 @@
 
 import triton
 
+from .bmm import bmm, bmm_out  # noqa: F401
 from .cauchy import cauchy_  # noqa: F401
 from .flash_attention_backward import flash_attention_backward  # noqa: F401
 
@@ -50,6 +51,8 @@ if triton.__version__ >= "3.6.0":
 
 __all__ = [
     "argmax",
+    "bmm",
+    "bmm_out",
     "bmm_w8a8",
     "cauchy_",
     "fill_scalar",
