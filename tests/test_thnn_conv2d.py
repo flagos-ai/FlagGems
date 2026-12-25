@@ -25,6 +25,9 @@ rather than bit-exactness; float64 and the half precisions use their own
 accumulation modes.
 """
 
+import importlib
+import sys
+
 import pytest
 import torch
 
@@ -206,8 +209,22 @@ def test_thnn_conv2d_wide_output_tail(shape, out_channels, dtype):
 @pytest.mark.thnn_conv2d
 @pytest.mark.parametrize("shape,out_channels", _LARGE_CHANNEL_SHAPES)
 @pytest.mark.parametrize("dtype", DTYPES)
-def test_thnn_conv2d_large_channels(shape, out_channels, dtype):
+def test_thnn_conv2d_large_channels(shape, out_channels, dtype, monkeypatch):
     """Larger channel counts are tiled along K and N instead of one big dot."""
+    # The generic thnn_conv2d switches fp32 dot inputs to "tf32" when
+    # K_total >= 256 regardless of allow_tf32 (the module fixture only disables
+    # reference TF32); pin the candidate to "tf32x3" here so this K-tiling sweep
+    # compares full-precision accumulation on all backends.
+    thnn_mod = sys.modules.get("flag_gems.ops.thnn_conv2d")
+    if thnn_mod is None:
+        thnn_mod = importlib.import_module("flag_gems.ops.thnn_conv2d")
+    if thnn_mod is not None and hasattr(thnn_mod, "dot_input_precision"):
+        monkeypatch.setattr(
+            thnn_mod,
+            "dot_input_precision",
+            lambda preferred: "tf32x3" if preferred == "tf32" else preferred,
+        )
+
     inp, weight, bias = _conv_operands(shape, out_channels, dtype, 3)
 
     ref_out = _native(
