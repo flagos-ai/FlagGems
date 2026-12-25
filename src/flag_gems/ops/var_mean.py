@@ -195,6 +195,7 @@ def _var_mean_forward(x, dim, *, correction, keepdim):
     if dim is None or len(dim) == x.ndim:
         dim = list(range(x.ndim))
         shape = [1] * x.ndim
+        x = x.contiguous()
         N = x.numel()
         var = torch.empty(shape, dtype=x.dtype, device=x.device)
         mean = torch.empty(shape, dtype=x.dtype, device=x.device)

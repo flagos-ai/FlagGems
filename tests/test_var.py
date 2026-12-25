@@ -156,3 +156,12 @@ def test_accuracy_var_correction(shape, dim, correction, keepdim, dtype):
     ref_out = torch.var(ref_inp, dim=dim, correction=correction, keepdim=keepdim)
 
     _assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.var
+def test_var_full_reduction_noncontiguous():
+    base = torch.full((4, 6), 100.0, device=flag_gems.device)
+    base[:, :3] = torch.arange(1.0, 13.0, device=flag_gems.device).reshape(4, 3)
+    inp = base[:, :3]
+    ref_out = torch.var(utils.to_reference(inp))
+    utils.gems_assert_close(flag_gems.var(inp), ref_out, torch.float32)

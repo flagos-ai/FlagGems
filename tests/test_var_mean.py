@@ -63,3 +63,14 @@ def test_var_mean(shape, dim, correction, keepdim, dtype):
 
     utils.gems_assert_close(res_mean, ref_mean, dtype)
     utils.gems_assert_close(res_var, ref_var, dtype)
+
+
+@pytest.mark.var_mean
+def test_var_mean_full_reduction_noncontiguous():
+    base = torch.full((4, 6), 100.0, device=flag_gems.device)
+    base[:, :3] = torch.arange(1.0, 13.0, device=flag_gems.device).reshape(4, 3)
+    inp = base[:, :3]
+    ref_var, ref_mean = torch.var_mean(utils.to_reference(inp))
+    res_var, res_mean = flag_gems.var_mean(inp)
+    utils.gems_assert_close(res_var, ref_var, torch.float32)
+    utils.gems_assert_close(res_mean, ref_mean, torch.float32)

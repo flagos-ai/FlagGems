@@ -317,3 +317,32 @@ def test_amin_backward_single_kernel():
     backward = [(name, count) for name, count in launches if "amin" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.amin
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_amin_full_reduction_noncontiguous(dtype):
+    # The flattened reduction kernel addresses the input linearly, so for a view
+    # whose storage still holds the discarded columns it read those elements
+    # instead. The values outside the view would change the result.
+    base = torch.full((4, 6), -100.0, dtype=dtype, device=flag_gems.device)
+    base[:, :3] = torch.arange(1, 13, dtype=dtype, device=flag_gems.device).reshape(
+        4, 3
+    )
+    inp = base[:, :3]
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.amin(ref_inp)
+    res_out = flag_gems.amin(inp)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.amin_
+def test_amin_inplace_full_reduction_noncontiguous():
+    base = torch.full((4, 6), -100.0, device=flag_gems.device)
+    base[:, :3] = torch.arange(1.0, 13.0, device=flag_gems.device).reshape(4, 3)
+    flag_gems.amin_(base[:, :3])
+    expected = torch.full((4, 6), -100.0, device=flag_gems.device)
+    expected[:, :3] = 1.0
+    utils.gems_assert_equal(base, utils.to_reference(expected))

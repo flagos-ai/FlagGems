@@ -243,3 +243,22 @@ def test_amax_backward_contiguous_permutation():
     dx = torch.autograd.grad(got, x, torch.ones_like(got))[0]
     dx_ref = torch.autograd.grad(expected, ref, torch.ones_like(expected))[0]
     utils.gems_assert_equal(dx, dx_ref)
+
+
+@pytest.mark.amax
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_amax_full_reduction_noncontiguous(dtype):
+    # The flattened reduction kernel addresses the input linearly, so for a view
+    # whose storage still holds the discarded columns it read those elements
+    # instead. The values outside the view would change the result.
+    base = torch.full((4, 6), 100.0, dtype=dtype, device=flag_gems.device)
+    base[:, :3] = torch.arange(1, 13, dtype=dtype, device=flag_gems.device).reshape(
+        4, 3
+    )
+    inp = base[:, :3]
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.amax(ref_inp)
+    res_out = flag_gems.amax(inp)
+
+    utils.gems_assert_equal(res_out, ref_out)
