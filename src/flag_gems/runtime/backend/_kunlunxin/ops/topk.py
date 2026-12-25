@@ -90,55 +90,86 @@ def _get_iinfo_val(
             return _MIN_INT64_VAL
 
 
+@triton.jit
+def _compact_topk(packed, valid, k, dst):
+    # Find the largest signed key with at least k entries at or above it.
+    # A short tail has fewer than k real keys, so its threshold is INT_MIN.
+    keys = (packed >> 32).to(tl.int32)
+    positive = tl.sum((keys >= 0).to(tl.int32), axis=0)
+    threshold = tl.where(positive >= k, 0, _MIN_INT32_VAL)
+    for bit in range(31):
+        trial = threshold | (1 << (30 - bit))
+        count = tl.sum((keys >= trial).to(tl.int32), axis=0)
+        threshold = tl.where(count >= k, trial, threshold)
+
+    # Prefix sums preserve column order across rounds, including cutoff ties.
+    higher = keys > threshold
+    equal = keys == threshold
+    needed = k - tl.sum(higher.to(tl.int32), axis=0)
+    take = valid & (higher | (equal & (tl.cumsum(equal.to(tl.int32), 0) <= needed)))
+    offsets = tl.cumsum(take.to(tl.int32), 0) - 1
+    tl.store(dst + tl.maximum(offsets, 0), packed, mask=take)
+
+
 @libentry()
 @triton.jit
-def topk_stage1_kernel(
+def _topk_kernel(
     y_ptr,
     index_ptr,
     x_ptr,
     k,
     N: tl.constexpr,
+    OUT_N: tl.constexpr,
     CHUNK_SIZE: tl.constexpr,
     DESCENDING: tl.constexpr,
+    MERGE: tl.constexpr,
+    COMPACT: tl.constexpr,
 ):
-    cur_batch = ext.program_id(0)
-    cur_chunk_idx = ext.program_id(1)
-    chunk_num = ext.num_programs(1)
-
-    y_ptr += cur_batch * chunk_num * k + cur_chunk_idx * k
-    index_ptr += cur_batch * chunk_num * k + cur_chunk_idx * k
-
-    chunk_offset = cur_chunk_idx * CHUNK_SIZE
-    x_ptr += cur_batch * N + chunk_offset
-
+    chunks: tl.constexpr = tl.cdiv(N, CHUNK_SIZE)
+    pid = ext.program_id(0)
+    row = pid // chunks
+    chunk = pid % chunks
+    start = chunk * CHUNK_SIZE
+    src = row * N + start
+    dst = row * OUT_N + chunk * k
     cols = tl.arange(0, CHUNK_SIZE)
-    mask = (chunk_offset + cols) < N
+    valid = start + cols < N
+    data = tl.load(x_ptr + src + cols, mask=valid, other=0)
+    if MERGE:
+        packed = data
+    else:
+        # Signed FP32 order in the high word, smaller original index first
+        # in the low word. Canonical NaN sorts above +inf, below INT64_MAX.
+        bits = data.to(tl.float32).to(tl.int32, bitcast=True)
+        keys = bits ^ tl.where(bits < 0, 0x7FFFFFFF, 0)
+        keys = tl.where((bits & 0x7FFFFFFF) > 0x7F800000, 0x7FC00000, keys)
+        if not DESCENDING:
+            keys = -keys
+        packed = (keys.to(tl.int64) << 32) | (_MAX_INT32_VAL - start - cols).to(
+            tl.int64
+        )
+    packed = tl.where(valid, packed, _MIN_INT64_VAL)
 
-    mask_val = _get_finfo_val(x_ptr.dtype.element_ty, return_max=not DESCENDING)
-    x_val = tl.load(x_ptr + cols, mask=mask, other=mask_val).to(tl.float32)
-    for k_idx in range(k):
-        if DESCENDING:
-            chunk_select_val = tl.max(x_val)
-            chunk_select_idx = tl.argmax(x_val, axis=0)
+    if COMPACT:
+        _compact_topk(packed, valid, k, y_ptr + dst)
+        return
+
+    # Every packed key is unique. Carry only the last winner and avoid
+    # scalar indexed loads of values or indices after the reduction.
+    prev = _MAX_INT64_VAL
+    count = k if N <= CHUNK_SIZE else tl.minimum(k, N - start)
+    for rank in range(count):
+        best = tl.max(tl.where(packed < prev, packed, _MIN_INT64_VAL), axis=0)
+        if index_ptr is None:
+            tl.store(y_ptr + dst + rank, best)
         else:
-            chunk_select_val = tl.min(x_val)
-            chunk_select_idx = tl.argmin(x_val, axis=0)
-
-        tl.store(y_ptr + k_idx, chunk_select_val)
-        tl.store(index_ptr + k_idx, chunk_select_idx + chunk_offset)
-
-        if DESCENDING:
-            x_val = tl.where(
-                cols == chunk_select_idx,
-                _get_finfo_val(tl.float32, return_max=False),
-                x_val,
-            )
-        else:
-            x_val = tl.where(
-                cols == chunk_select_idx,
-                _get_finfo_val(tl.float32, return_max=True),
-                x_val,
-            )
+            key = (best >> 32).to(tl.int32)
+            if not DESCENDING:
+                key = -key
+            raw = key ^ tl.where(key < 0, 0x7FFFFFFF, 0)
+            tl.store(y_ptr + dst + rank, raw.to(tl.float32, bitcast=True))
+            tl.store(index_ptr + dst + rank, _MAX_INT32_VAL - best.to(tl.int32))
+        prev = best
 
 
 """
@@ -251,43 +282,6 @@ def argsort(x, ids, dim: tl.constexpr, descending: core.constexpr):
     return x, ids
 
 
-@libentry()
-@triton.jit
-def topk_stage2_kernel(
-    y_ptr,
-    index_ptr,
-    chunk_x,
-    chunk_index,
-    sort_dim: tl.constexpr,
-    k: tl.constexpr,
-    N: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-    DESCENDING: tl.constexpr,
-):
-    cur_batch = ext.program_id(0)
-    chunk_x += cur_batch * N
-    chunk_index += cur_batch * N
-    y_ptr += cur_batch * k
-    index_ptr += cur_batch * k
-
-    cols = tl.arange(0, BLOCK_SIZE)
-    mask = cols < N
-
-    mask_val = _get_finfo_val(chunk_x.dtype.element_ty, return_max=not DESCENDING)
-    mask_index_val = _MIN_INT32_VAL if DESCENDING else _MAX_INT32_VAL
-
-    chunk_x_val = tl.load(chunk_x + cols, mask=mask, other=mask_val).to(tl.float32)
-    chunk_index_val = tl.load(chunk_index + cols, mask=mask, other=mask_index_val).to(
-        tl.int32
-    )
-
-    sorted_chunk_x, sorted_chunk_index = argsort(
-        chunk_x_val, chunk_index_val, 0, descending=DESCENDING
-    )
-    tl.store(y_ptr + cols, sorted_chunk_x, mask=cols < k)
-    tl.store(index_ptr + cols, sorted_chunk_index, mask=cols < k)
-
-
 def topk(x, k, dim=-1, largest=True, sorted=True):
     logger.debug("GEMS_KUNLUNXIN TOPK")
     # If dim equals to last dim, we set it to -1.
@@ -297,61 +291,59 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
     assert dim == x.ndim - 1, "Currently only support topk in last dimension"
     assert sorted, "Currently only support sorted == True"
 
-    descending = True
-    if not largest:
-        descending = False
-
-    topk_elem_cnt = x.shape[dim]
-    batch_size = math.prod(x.shape) // topk_elem_cnt
-
-    # Note(Zhengzekang): Maybe we should add a heuristic search in selecting a proper chunk size.
-    if topk_elem_cnt < 1024:
-        chunk_size = 256
-    else:
-        chunk_size = 1024
-
-    # Note(Zhengzekang): We should promise chunk_size is larger than k.
-    if chunk_size < k:
-        chunk_size = triton.next_power_of_2(k)
-
-    chunk_num = triton.cdiv(topk_elem_cnt, chunk_size)
-
-    stage1_out = torch.empty(batch_size * chunk_num * k, device=x.device, dtype=x.dtype)
-    stage1_out_idx = torch.empty(
-        batch_size * chunk_num * k, device=x.device, dtype=torch.int64
-    )
-
-    out_shape = x.shape[:-1] + (k,)
-    stage2_out = torch.empty(out_shape, device=x.device, dtype=x.dtype)
-    stage2_out_idx = torch.empty(out_shape, device=x.device, dtype=torch.int64)
-
-    with torch_device_fn.device(x.device):
-        topk_stage1_kernel[
-            batch_size,
-            chunk_num,
-        ](
-            stage1_out,  # pointer to the output
-            stage1_out_idx,  # pointer to the output
-            x,  # pointer to the input
-            k,
-            topk_elem_cnt,
-            chunk_size,
-            descending,
-        )
-    stage2_elem_cnt = chunk_num * k
-    BLOCK_SIZE = triton.next_power_of_2(stage2_elem_cnt)
-
-    with torch_device_fn.device(x.device):
-        topk_stage2_kernel[batch_size,](
-            stage2_out,
-            stage2_out_idx,
-            stage1_out,
-            stage1_out_idx,
-            dim,
-            k,
-            stage2_elem_cnt,
-            BLOCK_SIZE,
-            descending,
+    width = x.shape[-1]
+    if not 0 <= k <= width:
+        raise RuntimeError("selected index k out of range")
+    rows = math.prod(x.shape[:-1])
+    if k == 0 or rows == 0:
+        shape = x.shape[:-1] + (k,)
+        return (
+            torch.empty(shape, device=x.device, dtype=x.dtype),
+            torch.empty(shape, device=x.device, dtype=torch.int64),
         )
 
-    return (stage2_out, stage2_out_idx)
+    # Bound the selection tile and avoid narrowing wider types to FP32.
+    if k > 2048 or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        from .sort import radix_sort_low_mem
+
+        values, indices = radix_sort_low_mem(x.contiguous(), descending=largest)
+        return values[..., :k].contiguous(), indices[..., :k].contiguous()
+
+    values = x.contiguous()
+    merge = False
+    with torch_device_fn.device(x.device):
+        while True:
+            chunk_size = min(4096, max(64, triton.next_power_of_2(width)))
+            chunks = triton.cdiv(width, chunk_size)
+            tail = width - (chunks - 1) * chunk_size
+            out_width = (chunks - 1) * k + min(k, tail)
+            # Pay for 32 threshold scans only when they replace at least
+            # as many full-tile selections and shrink the candidate set.
+            compact = k >= 32 and width >= 4 * k
+            final = chunks == 1 and not compact
+            shape = x.shape[:-1] + (out_width,)
+            # The k best entries of each chunk suffice for the next round.
+            # Keep intermediate pairs packed, and unpack only the final row.
+            out = torch.empty(
+                shape, device=x.device, dtype=x.dtype if final else torch.int64
+            )
+            out_idx = (
+                torch.empty(shape, device=x.device, dtype=torch.int64)
+                if final
+                else None
+            )
+            _topk_kernel[rows * chunks,](
+                out,
+                out_idx,
+                values,
+                k,
+                width,
+                out_width,
+                chunk_size,
+                largest,
+                merge,
+                compact,
+            )
+            if final:
+                return out, out_idx
+            values, width, merge = out, out_width, True
