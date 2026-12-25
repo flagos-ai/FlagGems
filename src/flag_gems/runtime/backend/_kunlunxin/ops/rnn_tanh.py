@@ -37,8 +37,10 @@ Design notes for this backend:
 * Reductions along axis 0 are not supported; every reduction reduces axis 1
   with the weight tile loaded as ``[output, reduction]``.
 
-Autograd is not provided by this override (the generic backward also reaches
-``tl.dot`` and cannot run here); only forward is implemented.
+Autograd: forward tensors are wrapped in a ``torch.autograd.Function`` so
+direct calls under ``torch.is_grad_enabled()`` keep a graph instead of silently
+detaching; backward is not implemented for this backend and raises
+``NotImplementedError``.
 """
 
 import logging
@@ -47,9 +49,16 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.random_utils import (
+    philox_backend_seed_offset,
+    uint_to_uniform_float,
+)
+
 logger = logging.getLogger(__name__)
 
 _TILE_CAP = 128  # largest tile edge that compiles on this backend
+_DROPOUT_BLOCK = 1024
 
 
 # --------------------------------------------------------------------------- #
@@ -110,6 +119,7 @@ def _proj_kernel(
     st_wi,
     BLOCK_HC: tl.constexpr,
     BLOCK_KK: tl.constexpr,
+    KCHK: tl.constexpr,
     BLOCK_R: tl.constexpr,
     PAD_HC: tl.constexpr,
     PAD_K: tl.constexpr,
@@ -119,21 +129,43 @@ def _proj_kernel(
 
     o_off = pc * BLOCK_HC + tl.arange(0, BLOCK_HC)
     o_mask = o_off < tl.full([BLOCK_HC], H, tl.int32)
-    k_off = tl.arange(0, BLOCK_KK)
-    k_mask = k_off < tl.full([BLOCK_KK], IN_DIM, tl.int32)
 
-    wv = _ld2(
-        w_ih_ptr + o_off[:, None] * st_wh + k_off[None, :] * st_wi,
-        o_mask[:, None] & k_mask[None, :],
-        PAD_HC or PAD_K,
-    )
-    for r in tl.static_range(0, BLOCK_R):
-        tn = r0 + r
-        t = tn // N
-        n = tn % N
-        xv = _ld1(x_ptr + t * st_xt + n * st_xn + k_off * st_xi, k_mask, PAD_K)
-        acc = tl.sum(wv * xv[None, :], axis=1)
-        _st1(pre_ptr + tn * H + o_off, acc, o_mask, PAD_HC)
+    if KCHK == 1:
+        # Fast path used by the common ``IN_DIM <= _TILE_CAP`` shapes: load the
+        # single weight tile once and reuse it across the row unroll.
+        k_off = tl.arange(0, BLOCK_KK)
+        k_mask = k_off < tl.full([BLOCK_KK], IN_DIM, tl.int32)
+        wv = _ld2(
+            w_ih_ptr + o_off[:, None] * st_wh + k_off[None, :] * st_wi,
+            o_mask[:, None] & k_mask[None, :],
+            PAD_HC or PAD_K,
+        )
+        for r in tl.static_range(0, BLOCK_R):
+            tn = r0 + r
+            t = tn // N
+            n = tn % N
+            xv = _ld1(x_ptr + t * st_xt + n * st_xn + k_off * st_xi, k_mask, PAD_K)
+            acc = tl.sum(wv * xv[None, :], axis=1)
+            _st1(pre_ptr + tn * H + o_off, acc, o_mask, PAD_HC)
+    else:
+        # Chunk the reduction dimension so every tile edge stays within
+        # ``_TILE_CAP`` for layers with large feature sizes.
+        for r in tl.static_range(0, BLOCK_R):
+            tn = r0 + r
+            t = tn // N
+            n = tn % N
+            acc = tl.zeros([BLOCK_HC], dtype=tl.float32)
+            for j in tl.static_range(0, KCHK):
+                k_off = j * BLOCK_KK + tl.arange(0, BLOCK_KK)
+                k_mask = k_off < tl.full([BLOCK_KK], IN_DIM, tl.int32)
+                xv = _ld1(x_ptr + t * st_xt + n * st_xn + k_off * st_xi, k_mask, PAD_K)
+                wv = _ld2(
+                    w_ih_ptr + o_off[:, None] * st_wh + k_off[None, :] * st_wi,
+                    o_mask[:, None] & k_mask[None, :],
+                    PAD_HC or PAD_K,
+                )
+                acc += tl.sum(wv * xv[None, :], axis=1)
+            _st1(pre_ptr + tn * H + o_off, acc, o_mask, PAD_HC)
 
 
 # --------------------------------------------------------------------------- #
@@ -228,7 +260,7 @@ def _copy3d_kernel(
     t = tl.program_id(0)
     n = tl.program_id(1)
     ts = (T - 1 - t) if FLIP_T else t
-    c = tl.arange(0, BC)
+    c = tl.program_id(2) * BC + tl.arange(0, BC)
     m = c < tl.full([BC], C, tl.int32)
     v = tl.load(src + ts * st_st + n * st_sn + c * st_sh, mask=m, other=0)
     tl.store(
@@ -252,28 +284,55 @@ def _copy2d_kernel(
     BC: tl.constexpr,
 ):
     r = tl.program_id(0)
-    c = tl.arange(0, BC)
+    c = tl.program_id(1) * BC + tl.arange(0, BC)
     m = c < tl.full([BC], C, tl.int32)
     v = tl.load(src + r * st_sr + c * st_sc, mask=m, other=0)
     tl.store(dst + r * st_dr + c * st_dc, v.to(dst.dtype.element_ty), mask=m)
 
 
 @triton.jit
-def _copy1d_kernel(src, dst, C: tl.constexpr, BC: tl.constexpr):
-    c = tl.arange(0, BC)
+def _copy1d_kernel(
+    src,
+    dst,
+    st_src,
+    st_dst,
+    C: tl.constexpr,
+    BC: tl.constexpr,
+):
+    c = tl.program_id(0) * BC + tl.arange(0, BC)
     m = c < tl.full([BC], C, tl.int32)
-    v = tl.load(src + c, mask=m, other=0)
-    tl.store(dst + c, v.to(dst.dtype.element_ty), mask=m)
+    v = tl.load(src + c * st_src, mask=m, other=0)
+    tl.store(dst + c * st_dst, v.to(dst.dtype.element_ty), mask=m)
 
 
 @triton.jit
-def _dropout_kernel(x_ptr, out_ptr, n_elem, p, seed, BLOCK: tl.constexpr):
-    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    m = off < tl.full([BLOCK], n_elem, tl.int32)
+def _dropout_store(x_ptr, out_ptr, off, n_elem, keep, scale):
+    m = off < n_elem
     x = tl.load(x_ptr + off, mask=m, other=0.0)
-    keep = tl.rand(seed, off) > p
-    y = tl.where(keep, x / (1.0 - p), 0.0)
+    y = tl.where(keep, x * scale, 0.0)
     tl.store(out_ptr + off, y.to(out_ptr.dtype.element_ty), mask=m)
+
+
+@triton.jit(do_not_specialize=["p", "seed", "offset"])
+def _dropout_kernel(x_ptr, out_ptr, n_elem, p, seed, offset, BLOCK: tl.constexpr):
+    seed = seed.to(tl.int64)
+    offset = offset.to(tl.int64)
+    c0 = (offset & 0xFFFFFFFF).to(tl.uint32)
+    c1 = ((offset >> 32) & 0xFFFFFFFF).to(tl.uint32)
+    pid = tl.program_id(0)
+    lane = tl.arange(0, BLOCK)
+    c = c0 + (pid * BLOCK + lane).to(tl.uint32)
+    zero = c * 0
+    r0, r1, r2, r3 = tl.philox(seed, c, c1, zero, zero)
+    scale = 1.0 / (1.0 - p)
+    off0 = pid * (4 * BLOCK) + lane
+    off1 = off0 + BLOCK
+    off2 = off1 + BLOCK
+    off3 = off2 + BLOCK
+    _dropout_store(x_ptr, out_ptr, off0, n_elem, uint_to_uniform_float(r0) > p, scale)
+    _dropout_store(x_ptr, out_ptr, off1, n_elem, uint_to_uniform_float(r1) > p, scale)
+    _dropout_store(x_ptr, out_ptr, off2, n_elem, uint_to_uniform_float(r2) > p, scale)
+    _dropout_store(x_ptr, out_ptr, off3, n_elem, uint_to_uniform_float(r3) > p, scale)
 
 
 # --------------------------------------------------------------------------- #
@@ -306,7 +365,10 @@ def _params_unpack(params, has_biases):
 
 
 def _copy_3d(src, dst, T, N, C, sstr, dstr, flip=False):
-    _copy3d_kernel[(T, N)](
+    if T == 0 or N == 0 or C == 0:
+        return
+    blk, nch, _ = _tiles(C, _TILE_CAP)
+    _copy3d_kernel[(T, N, nch)](
         src,
         dst,
         sstr[0],
@@ -317,14 +379,17 @@ def _copy_3d(src, dst, T, N, C, sstr, dstr, flip=False):
         dstr[2],
         T,
         C=C,
-        BC=_next_pow2(C),
+        BC=blk,
         FLIP_T=flip,
         num_warps=4,
     )
 
 
 def _copy_2d(src, dst, rows, C, sstr, dstr):
-    _copy2d_kernel[(rows,)](
+    if rows == 0 or C == 0:
+        return
+    blk, nch, _ = _tiles(C, _TILE_CAP)
+    _copy2d_kernel[(rows, nch)](
         src,
         dst,
         sstr[0],
@@ -332,13 +397,43 @@ def _copy_2d(src, dst, rows, C, sstr, dstr):
         dstr[0],
         dstr[1],
         C=C,
-        BC=_next_pow2(C),
+        BC=blk,
         num_warps=4,
     )
 
 
-def _copy_1d(src, dst, C):
-    _copy1d_kernel[(1,)](src, dst, C=C, BC=_next_pow2(C), num_warps=1)
+def _copy_1d(src, dst, C, st_src=None, st_dst=None):
+    if C == 0:
+        return
+    if st_src is None:
+        st_src = src.stride(0)
+    if st_dst is None:
+        st_dst = dst.stride(0)
+    blk, nch, _ = _tiles(C, _TILE_CAP)
+    _copy1d_kernel[(nch,)](
+        src,
+        dst,
+        st_src,
+        st_dst,
+        C=C,
+        BC=blk,
+        num_warps=1,
+    )
+
+
+def _dropout_shape(nelem):
+    grid = (triton.cdiv(nelem, 4 * _DROPOUT_BLOCK),)
+    # Every program consumes one Philox counter per lane, over the full
+    # ``BLOCK`` even when the final group is masked, so reserve the complete
+    # counter range for each layer.
+    counters = grid[0] * _DROPOUT_BLOCK
+    return grid, counters
+
+
+def _dropout_rng(num_counters, enabled):
+    if not enabled or num_counters <= 0:
+        return 0, 0
+    return philox_backend_seed_offset(num_counters)
 
 
 def _pad_weights_2d(w, Hp, Ip):
@@ -350,7 +445,7 @@ def _pad_weights_2d(w, Hp, Ip):
 def _proj(x, w_ih, N, T, IN_DIM, H, st_xt, st_xn, st_xi):
     pre = torch.empty((T * N, H), dtype=torch.float32, device=x.device)
     phc, pnch, ppad_hc = _tiles(H, _TILE_CAP)
-    pkk = _next_pow2(IN_DIM)
+    pkk, pkch, ppad_k = _tiles(IN_DIM, _TILE_CAP)
     nrows = T * N
     pr = 1
     if nrows >= 512:
@@ -363,6 +458,8 @@ def _proj(x, w_ih, N, T, IN_DIM, H, st_xt, st_xn, st_xi):
             if nrows % cand == 0:
                 pr = cand
                 break
+    if nrows == 0:
+        return pre
     _proj_kernel[(nrows // pr, pnch)](
         x,
         w_ih,
@@ -377,9 +474,10 @@ def _proj(x, w_ih, N, T, IN_DIM, H, st_xt, st_xn, st_xi):
         st_wi=w_ih.stride(1),
         BLOCK_HC=phc,
         BLOCK_KK=pkk,
+        KCHK=pkch,
         BLOCK_R=pr,
         PAD_HC=ppad_hc,
-        PAD_K=pkk != IN_DIM,
+        PAD_K=ppad_k,
         num_warps=4,
     )
     return pre
@@ -501,8 +599,8 @@ def _dir_forward(
         if Hp != H:
             b_ih_t = torch.zeros((Hp,), dtype=b_ih.dtype, device=dev)
             b_hh_t = torch.zeros((Hp,), dtype=b_hh.dtype, device=dev)
-            _copy_1d(b_ih, b_ih_t, H)
-            _copy_1d(b_hh, b_hh_t, H)
+            _copy_1d(b_ih, b_ih_t, H, st_src=b_ih.stride(0), st_dst=1)
+            _copy_1d(b_hh, b_hh_t, H, st_src=b_hh.stride(0), st_dst=1)
         else:
             b_ih_t, b_hh_t = b_ih, b_hh
     else:
@@ -552,46 +650,156 @@ def _dir_forward(
         )
 
 
-def run(
+def _validate(
     input,
-    hx=None,
-    params=None,
-    has_biases=True,
-    num_layers=1,
-    dropout=0.0,
-    train=False,
-    bidirectional=False,
-    batch_first=False,
+    hx,
+    params,
+    has_biases,
+    num_layers,
+    dropout,
+    bidirectional,
+    batch_first,
 ):
-    """Applies an Elman RNN with tanh activation (aten::rnn_tanh.input)."""
-    logger.debug("GEMS_KUNLUNXIN RNN_TANH")
-    if params is None:
-        raise ValueError("params must be provided")
-    if hx is None:
-        raise ValueError("hx must be provided to match torch.rnn_tanh schema")
-    if dropout < 0.0 or dropout > 1.0:
-        raise ValueError("dropout must be between 0 and 1")
+    """Validate ATen ``rnn_tanh.input`` metadata and parameter tensors."""
+    if not torch.is_tensor(input):
+        raise RuntimeError("rnn_tanh: input must be a torch.Tensor")
+    if input.ndim != 3:
+        raise RuntimeError(f"rnn_tanh: expected a 3-D input, got {input.ndim}-D")
+    if not torch.is_tensor(hx):
+        raise RuntimeError("rnn_tanh: hx must be a torch.Tensor")
+    if hx.ndim != 3:
+        raise RuntimeError(f"rnn_tanh: expected a 3-D hidden state, got {hx.ndim}-D")
+    if num_layers <= 0:
+        raise RuntimeError("rnn_tanh: num_layers must be greater than zero")
+    if not (0.0 <= dropout <= 1.0):
+        raise RuntimeError("rnn_tanh: dropout must be in the range [0, 1]")
 
-    params = tuple(params)
+    if batch_first:
+        batch_size, seq_len, input_size = input.shape
+    else:
+        seq_len, batch_size, input_size = input.shape
+    if seq_len == 0:
+        raise RuntimeError("Expected sequence length to be larger than 0 in RNN")
+
     directions = 2 if bidirectional else 1
+    params_per_state = 4 if has_biases else 2
+    expected_params = num_layers * directions * params_per_state
+    if len(params) != expected_params:
+        raise RuntimeError(
+            f"rnn_tanh: expected {expected_params} parameters, got {len(params)}"
+        )
+
+    hidden_size = hx.shape[2]
+    if hidden_size <= 0:
+        raise RuntimeError("rnn_tanh: hidden_size must be greater than zero")
+    expected_hx = (num_layers * directions, batch_size, hidden_size)
+    if tuple(hx.shape) != expected_hx:
+        raise RuntimeError(
+            f"rnn_tanh: hidden state has an invalid shape: expected "
+            f"{expected_hx}, got {tuple(hx.shape)}"
+        )
+    if hx.device != input.device:
+        raise RuntimeError(
+            f"rnn_tanh: hx is on {hx.device}, but input is on {input.device}"
+        )
+    if hx.dtype != input.dtype:
+        raise RuntimeError(f"rnn_tanh: hx has dtype {hx.dtype}, expected {input.dtype}")
+
+    feat = directions * hidden_size
+    for state in range(num_layers * directions):
+        layer = state // directions
+        in_size = input_size if layer == 0 else feat
+        w_ih, w_hh, b_ih, b_hh = _params_unpack(
+            params[state * params_per_state :], has_biases
+        )
+        tensors = [("weight_ih", w_ih), ("weight_hh", w_hh)]
+        if has_biases:
+            tensors += [("bias_ih", b_ih), ("bias_hh", b_hh)]
+        for name, tensor in tensors:
+            if not torch.is_tensor(tensor):
+                raise RuntimeError(
+                    f"rnn_tanh: state {state} {name} must be a torch.Tensor"
+                )
+            if tensor.device != input.device:
+                raise RuntimeError(
+                    f"rnn_tanh: state {state} {name} is on {tensor.device}, "
+                    f"but input is on {input.device}"
+                )
+            if tensor.dtype != input.dtype:
+                raise RuntimeError(
+                    f"rnn_tanh: state {state} {name} has dtype {tensor.dtype}, "
+                    f"expected {input.dtype}"
+                )
+        expected_w_ih = (hidden_size, in_size)
+        if tuple(w_ih.shape) != expected_w_ih:
+            raise RuntimeError(
+                f"rnn_tanh: state {state} weight_ih has shape {tuple(w_ih.shape)}, "
+                f"expected {expected_w_ih}"
+            )
+        expected_w_hh = (hidden_size, hidden_size)
+        if tuple(w_hh.shape) != expected_w_hh:
+            raise RuntimeError(
+                f"rnn_tanh: state {state} weight_hh has shape {tuple(w_hh.shape)}, "
+                f"expected {expected_w_hh}"
+            )
+        if has_biases:
+            expected_bias = (hidden_size,)
+            if tuple(b_ih.shape) != expected_bias:
+                raise RuntimeError(
+                    f"rnn_tanh: state {state} bias_ih has shape "
+                    f"{tuple(b_ih.shape)}, expected {expected_bias}"
+                )
+            if tuple(b_hh.shape) != expected_bias:
+                raise RuntimeError(
+                    f"rnn_tanh: state {state} bias_hh has shape "
+                    f"{tuple(b_hh.shape)}, expected {expected_bias}"
+                )
+    return seq_len, batch_size, input_size, hidden_size, directions, feat
+
+
+def _run_impl(
+    input,
+    hx,
+    params,
+    has_biases,
+    num_layers,
+    dropout,
+    train,
+    bidirectional,
+    batch_first,
+):
     if batch_first:
         batch_size, seq_len, input_size = input.shape
         in_st = (input.stride(1), input.stride(0), input.stride(2))
     else:
         seq_len, batch_size, input_size = input.shape
         in_st = input.stride()
-    if seq_len == 0:
-        raise RuntimeError("Expected sequence length to be larger than 0 in RNN")
 
+    directions = 2 if bidirectional else 1
     H = hx.shape[-1]
     feat = directions * H
-    apply_dropout = bool(train) and dropout > 0.0
+    if batch_size == 0:
+        out_shape = (0, seq_len, feat) if batch_first else (seq_len, 0, feat)
+        return (
+            torch.empty(out_shape, dtype=input.dtype, device=input.device),
+            hx.clone(),
+        )
 
     hy = torch.empty(
         (num_layers * directions, batch_size, H),
         dtype=input.dtype,
         device=input.device,
     )
+
+    apply_dropout = bool(train) and dropout > 0.0 and num_layers > 1
+    if apply_dropout:
+        drop_grid, counters_per_layer = _dropout_shape(seq_len * batch_size * feat)
+        total_counters = (num_layers - 1) * counters_per_layer
+        dropout_seed, dropout_offset = _dropout_rng(total_counters, True)
+    else:
+        drop_grid = None
+        counters_per_layer = 0
+        dropout_seed, dropout_offset = 0, 0
 
     cur = input
     cur_st = in_st
@@ -632,9 +840,16 @@ def run(
                     cur = torch.zeros_like(layer_out)
                 else:
                     cur = torch.empty_like(layer_out)
-                    nelem = layer_out.numel()
-                    _dropout_kernel[(triton.cdiv(nelem, 1024),)](
-                        layer_out, cur, nelem, dropout, 0, BLOCK=1024
+                    base_offset = dropout_offset + layer * counters_per_layer
+                    _dropout_kernel[drop_grid](
+                        layer_out,
+                        cur,
+                        layer_out.numel(),
+                        dropout,
+                        dropout_seed,
+                        base_offset,
+                        BLOCK=_DROPOUT_BLOCK,
+                        num_warps=4,
                     )
             else:
                 cur = layer_out
@@ -657,6 +872,82 @@ def run(
     else:
         output = final_out
     return output, hy
+
+
+class _RnnTanhFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        input,
+        hx,
+        has_biases,
+        num_layers,
+        dropout,
+        train,
+        bidirectional,
+        batch_first,
+        *params,
+    ):
+        return _run_impl(
+            input,
+            hx,
+            params,
+            has_biases,
+            num_layers,
+            dropout,
+            train,
+            bidirectional,
+            batch_first,
+        )
+
+    @staticmethod
+    def backward(ctx, grad_output, grad_hidden):
+        raise NotImplementedError(
+            "rnn_tanh backward is not implemented for the Kunlunxin backend"
+        )
+
+
+def run(
+    input,
+    hx=None,
+    params=None,
+    has_biases=True,
+    num_layers=1,
+    dropout=0.0,
+    train=False,
+    bidirectional=False,
+    batch_first=False,
+):
+    """Applies an Elman RNN with tanh activation (aten::rnn_tanh.input)."""
+    logger.debug("GEMS_KUNLUNXIN RNN_TANH")
+    if params is None:
+        raise ValueError("params must be provided")
+    if hx is None:
+        raise ValueError("hx must be provided to match torch.rnn_tanh schema")
+
+    params = tuple(params)
+    _validate(
+        input,
+        hx,
+        params,
+        has_biases,
+        num_layers,
+        dropout,
+        bidirectional,
+        batch_first,
+    )
+    with torch_device_fn.device(input.device):
+        return _RnnTanhFunction.apply(
+            input,
+            hx,
+            has_biases,
+            num_layers,
+            dropout,
+            train,
+            bidirectional,
+            batch_first,
+            *params,
+        )
 
 
 rnn_tanh = run
