@@ -48,8 +48,8 @@ from flag_gems.ops.linalg_eigh import (
     _complex_to_real_embedding_kernel,
     _eigh_bwd_mm_kernel,
     _jacobi_eigh_extract_diag_kernel,
-    _symmetrise_by_uplo,
 )
+from flag_gems.ops.linalg_eigh import _symmetrise_by_uplo as _common_symmetrise_by_uplo
 from flag_gems.ops.linalg_eigh import linalg_eigh as _common_linalg_eigh
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -64,6 +64,31 @@ _EIGH_BWD_FUSED_MAX_N = _COMMON_EIGH_BWD_FUSED_MAX_N
 # order is a multiple of 16, so ``order * order`` is a multiple of 256 and this
 # block divides it exactly (no mask is needed).
 _EIGH_BWD_ELEMS = 256
+
+
+def _symmetrise_by_uplo(A, UPLO):
+    """Build the full symmetric/Hermitian matrix from the chosen triangle.
+
+    Real inputs use the generic helper unchanged.  For complex inputs the
+    kunlunxin eager wrapper rejects bool -> complex casts when multiplying by
+    the triangle mask, so multiply by an equivalent real 0/1 mask instead.
+    """
+    if not A.is_complex():
+        return _common_symmetrise_by_uplo(A, UPLO)
+
+    n = A.shape[-1]
+    idx = torch.arange(n, device=A.device)
+    if UPLO == "U":
+        tri_mask = idx[None, :] >= idx[:, None]
+    else:
+        tri_mask = idx[None, :] <= idx[:, None]
+    tri = A * tri_mask.to(A.real.dtype)
+    sym = tri + tri.mH
+    # The diagonal was mirrored (doubled); restore it from the triangle value.
+    sym = sym.clone()
+    sym.diagonal(dim1=-2, dim2=-1).copy_(tri.diagonal(dim1=-2, dim2=-1))
+    return sym
+
 
 # ---------------------------------------------------------------------------
 # kunlunxin flat Jacobi.

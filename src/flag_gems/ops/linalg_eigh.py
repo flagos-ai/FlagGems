@@ -19,7 +19,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 
@@ -531,11 +530,7 @@ def _symmetrise_by_uplo(A, UPLO):
     else:
         tri_mask = idx[None, :] <= idx[:, None]  # lower triangle incl. diagonal
 
-    if A.is_complex() and runtime.device.vendor_name == "kunlunxin":
-        # The kunlunxin eager wrapper rejects bool -> complex casts; a real
-        # 0/1 mask multiplies complex identically and stays on device.
-        tri_mask = tri_mask.to(A.real.dtype)
-    tri = A * tri_mask  # mask broadcast; elementwise mul, no kernel override issue
+    tri = A * tri_mask  # bool mask broadcast; elementwise mul, no kernel override issue
     if A.is_complex():
         sym = tri + tri.mH
     else:
@@ -1146,9 +1141,9 @@ def _eigh_backward_launch(grad_w, grad_v, w, v):
         grad_v_use = grad_v_use.to(work)
     if order != n:
         work_v = _eigh_bwd_pad(work_v, order)
-        # The pads must be far from the spectrum and pairwise distinct:
-        # equal pad eigenvalues would make their own gap zero, and that
-        # reciprocal would leak non-finite values into the padded block.
+        # The pads must be far from the spectrum and pairwise distinct: equal
+        # pad eigenvalues would make their own gap zero, and that reciprocal
+        # would leak non-finite values into the padded block.
         hi = work_w.max(dim=-1, keepdim=True).values
         span = hi - work_w.min(dim=-1, keepdim=True).values
         step = (span + 1.0) * torch.arange(
