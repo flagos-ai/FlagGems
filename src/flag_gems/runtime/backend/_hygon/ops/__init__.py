@@ -235,6 +235,7 @@ from .conv_tbc import conv_tbc
 from .conv_tbc_backward import conv_tbc_backward
 from .convolution_overrideable import convolution_overrideable
 from .convolution_overrideable_out import convolution_overrideable_out
+from .cudnn_batch_norm_backward import cudnn_batch_norm_backward
 from .cudnn_convolution import cudnn_convolution
 from .dequantize import dequantize
 from .diagonal_scatter import diagonal_scatter
@@ -640,6 +641,7 @@ __all__ = [
     "conv_tbc_backward",
     "convolution_overrideable",
     "convolution_overrideable_out",
+    "cudnn_batch_norm_backward",
     "cudnn_convolution",
     "dequantize",
     "diagonal_scatter",
