@@ -131,6 +131,16 @@ def _fused_rms_norm_forward(x, normalized_shape, weight=None, eps=1e-5):
         if N == 0:
             fill_scalar_(inv_rms, float("nan"))
         return y, inv_rms
+    # Ascend's single-row tile can exceed UB. Reuse its existing bounded
+    # row-loop kernels with the fused, rather than standalone, rounding mode.
+    if runtime.device.vendor_name == "ascend" and N > 4096:
+        from flag_gems.runtime.backend._ascend.ops.rms_norm import (
+            _fused_rms_norm_forward_bounded,
+        )
+
+        return _fused_rms_norm_forward_bounded(
+            y, inv_rms, x, None if weight is None else weight.contiguous(), M, N, eps
+        )
     # MetaX cannot launch a single 65536-lane row on a normal 40999-wide
     # input. Reuse the bounded RMS loop (the MetaX configs use 512/1024
     # columns), preserving this fused operator's FP32 multiply before the
@@ -358,7 +368,22 @@ def _fused_rms_norm_backward(
     if output_mask[0]:
         dx = torch.empty_like(x)
         with torch_device_fn.device(x.device):
-            if runtime.device.vendor_name == "metax" and N > 4096:
+            if runtime.device.vendor_name == "ascend" and N > 4096:
+                from flag_gems.runtime.backend._ascend.ops.rms_norm import (
+                    _fused_rms_norm_dx_bounded,
+                )
+
+                _fused_rms_norm_dx_bounded(
+                    dx,
+                    dy,
+                    rstd,
+                    x,
+                    None if weight is None else weight.contiguous(),
+                    M,
+                    N,
+                    eps,
+                )
+            elif runtime.device.vendor_name == "metax" and N > 4096:
                 from flag_gems.ops.rms_norm import rms_norm_grad_dx_loop_kernel
 
                 rms_norm_grad_dx_loop_kernel[M,](

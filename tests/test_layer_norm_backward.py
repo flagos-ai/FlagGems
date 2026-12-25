@@ -234,6 +234,14 @@ def assert_tree(actual, expected, reduce_dim=1):
 
 def reference_inputs(op, case, differentiable):
     refs = clone_inputs(case, differentiable, reference=True)
+    if flag_gems.vendor_name == "enflame":
+        # GCU's native backward rejects mixed-precision saved statistics
+        # and can return invalid affine gradients for empty rows. Preserve
+        # the exact saved statistic values and evaluate ATen on CPU.
+        return tuple(
+            x.detach().cpu().double() if isinstance(x, torch.Tensor) else x
+            for x in refs
+        )
     if utils.TO_CPU:
         refs = tuple(
             (
@@ -267,7 +275,7 @@ def reference_output(op, case, refs):
     )
     # Ascend returns FP32 parameter gradients. As in test_layer_norm_backward,
     # check the generic kernel against the reference in the input dtype.
-    if utils.TO_CPU or flag_gems.vendor_name == "ascend":
+    if utils.TO_CPU or flag_gems.vendor_name in ("ascend", "enflame"):
         return tuple(
             (x.to(case.args[0].dtype) if x is not None else None for x in result)
         )
@@ -404,17 +412,6 @@ def check_stream(op):
     "shape,strided,variant", list(accuracy_specs("native_layer_norm_backward"))
 )
 def test_backward(dtype, shape, strided, variant):
-    if (
-        flag_gems.vendor_name == "enflame"
-        and not utils.TO_CPU
-        and shape == (0, 5)
-        and variant != 1
-    ):
-        pytest.skip(
-            "enflame device aten native_layer_norm_backward returns garbage "
-            "grad_weight/grad_bias for empty input with affine tensors; "
-            "CPU reference matches the kernel"
-        )
     check_case("native_layer_norm_backward", dtype, shape, strided, variant)
 
 
@@ -465,6 +462,7 @@ def _restore_registrar_state():
         flag_gems.current_work_registrar = previous
 
 
+@pytest.mark.layer_norm_backward
 @pytest.mark.native_layer_norm_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize(
@@ -531,6 +529,7 @@ def test_empty_normalized_dimension(dtype, shape, normalized, affine, mask):
                 torch.testing.assert_close(got, ref, atol=0, rtol=0)
 
 
+@pytest.mark.layer_norm_backward
 @pytest.mark.native_layer_norm_backward
 @pytest.mark.parametrize(
     "layout",

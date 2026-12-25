@@ -466,6 +466,10 @@ def _ln_bwd_fused_columns(
 
 def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     logger.debug("GEMS_HYGON LAYERNORM_FORWARD")
+    if input.dtype == torch.float64:
+        from flag_gems.ops.layernorm import layer_norm as generic_forward
+
+        return generic_forward(input, normalized_shape, weight, bias, eps)
     if input.numel() == 0:
         from flag_gems.ops.layernorm import layer_norm as generic_forward
         from flag_gems.utils.reduction_helpers import contiguous_cast
@@ -550,7 +554,7 @@ def layer_norm_backward(
     output_mask=None,
 ):
     logger.debug("GEMS_HYGON LAYERNORM_BACKWARD")
-    if input.numel() == 0:
+    if input.numel() == 0 or input.dtype == torch.float64:
         from flag_gems.ops.layernorm import layer_norm_backward as generic_backward
 
         return generic_backward(
@@ -725,6 +729,7 @@ def native_layer_norm(
         and 0 < rows <= 32
         and weight is not None
         and bias is not None
+        and input.dtype in (torch.float16, torch.bfloat16, torch.float32)
         and input.dtype == weight.dtype == bias.dtype
         and input.device == weight.device == bias.device
         and weight.numel() == bias.numel() == width

@@ -93,3 +93,59 @@ def test_fused_rms_norm_empty_forward_backward(shape, normalized, dtype):
             utils.gems_assert_equal(dw.cpu(), torch.zeros_like(weight_cpu))
         else:
             assert dw is None
+
+
+@pytest.mark.fused_rms_norm
+@pytest.mark.fused_rms_norm_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend UB-bounded fused RMS path"
+)
+@pytest.mark.parametrize("shape", [(2, 4097), (3, 8193), (200, 40999)])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("has_weight", [False, True])
+def test_ascend_fused_rms_norm_wide_bounded(shape, dtype, has_weight):
+    m, n = shape
+    source = ((torch.arange(m * n).reshape(shape) % 127 - 63) / 512).to(dtype)
+    grad_cpu = ((torch.arange(m * n).reshape(shape) % 31 - 15) / 512).to(dtype)
+    weight_cpu = ((torch.arange(n) % 113 - 56) / 128).to(dtype) if has_weight else None
+    x64, dy64 = source.double(), grad_cpu.double()
+    inv64 = torch.rsqrt(x64.square().mean(-1) + 1e-5)
+    norm64 = x64 * inv64[:, None]
+    if has_weight:
+        weight64 = weight_cpu.double()
+        expected_y = norm64 * weight64
+        weighted_dy = dy64 * weight64
+        expected_dw = (dy64 * norm64).sum(0)
+    else:
+        expected_y = norm64
+        weighted_dy = dy64
+        expected_dw = None
+    expected_dx = (
+        weighted_dy - norm64 * (norm64 * weighted_dy).mean(-1, keepdim=True)
+    ) * inv64[:, None]
+    x = source.to(flag_gems.device)
+    dy = grad_cpu.to(x.device)
+    weight = weight_cpu.to(x.device) if has_weight else None
+    y, rstd = flag_gems._fused_rms_norm(x, [n], weight, 1e-5)
+    second_y, second_rstd = flag_gems._fused_rms_norm(x, [n], weight, 1e-5)
+    utils.gems_assert_close(y.cpu(), expected_y, dtype)
+    utils.gems_assert_close(rstd.cpu(), inv64, torch.float32)
+    utils.gems_assert_equal(y.cpu(), second_y.cpu())
+    utils.gems_assert_equal(rstd.cpu(), second_rstd.cpu())
+    masks = (
+        ((True, True), (True, False), (False, True), (False, False))
+        if has_weight
+        else ((True, False), (False, False))
+    )
+    for mask in masks:
+        dx, dw = flag_gems._fused_rms_norm_backward(dy, x, [n], rstd, weight, mask)
+        if mask[0]:
+            assert dx.shape == shape
+            utils.gems_assert_close(dx.cpu(), expected_dx, dtype)
+        else:
+            assert dx is None
+        if mask[1]:
+            assert dw.shape == (n,)
+            utils.gems_assert_close(dw.cpu(), expected_dw, dtype, reduce_dim=m)
+        else:
+            assert dw is None

@@ -8,7 +8,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
-from flag_gems.utils.reduction_helpers import fill_scalar_
+from flag_gems.utils.reduction_helpers import contiguous_cast, fill_scalar_
 
 logger = logging.getLogger(__name__)
 
@@ -1176,7 +1176,7 @@ def layer_norm_backward(
     # These tiny shapes are host-bound: every redundant dispatched op on the
     # wrapper is pure overhead. Only call .contiguous() when actually needed.
     def _cont(t):
-        return t if (t is None or t.is_contiguous()) else t.contiguous()
+        return t if t is None else contiguous_cast(t)
 
     grad_out = _cont(grad_out)
     input = _cont(input)
