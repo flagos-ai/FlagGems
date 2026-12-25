@@ -41,6 +41,7 @@ from .adaptive_avg_pool3d_out import (
     adaptive_avg_pool3d,
     adaptive_avg_pool3d_out,
 )
+from .adaptive_max_pool2d import adaptive_max_pool2d
 from .adaptive_max_pool3d import adaptive_max_pool3d
 from .add import add
 from .add_relu_ import add_relu_
@@ -660,6 +661,7 @@ __all__ = [
     "adaptive_avg_pool3d",
     "adaptive_avg_pool3d_backward_grad_input",
     "adaptive_avg_pool3d_out",
+    "adaptive_max_pool2d",
     "adaptive_max_pool3d",
     "add",
     "add_relu_",
