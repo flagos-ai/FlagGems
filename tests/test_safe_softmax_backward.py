@@ -98,11 +98,12 @@ def test_safe_softmax_backward_all_neg_inf_rows(dtype):
     grad_output = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
     res_grad_input = flag_gems.safe_softmax_backward(grad_output, output, dim, dtype)
-    assert torch.equal(
-        res_grad_input[3], torch.zeros(32, dtype=dtype, device=flag_gems.device)
+    ref_degenerate = utils.to_reference(
+        torch.zeros(32, dtype=dtype, device=flag_gems.device), True
     )
-    assert torch.equal(
-        res_grad_input[17], torch.zeros(32, dtype=dtype, device=flag_gems.device)
+    utils.gems_assert_equal(utils.to_reference(res_grad_input[3], True), ref_degenerate)
+    utils.gems_assert_equal(
+        utils.to_reference(res_grad_input[17], True), ref_degenerate
     )
 
     ref_grad_output = utils.to_reference(grad_output, True)
@@ -148,11 +149,15 @@ def test_safe_softmax_backward_non_contiguous(dtype):
 @pytest.mark.safe_softmax_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_safe_softmax_backward_empty(dtype):
-    grad_output = torch.empty((0, 4), dtype=dtype, device=flag_gems.device)
-    output = torch.empty((0, 4), dtype=dtype, device=flag_gems.device)
-    res_grad_input = flag_gems.safe_softmax_backward(grad_output, output, 1, dtype)
-    assert res_grad_input.shape == (0, 4)
-    assert res_grad_input.dtype == dtype
+    # Empty tensors on both ends: an outer extent of 0 (D > 0) and a zero-sized
+    # reduction axis (D == 0).  The latter used to ZeroDivisionError on
+    # ``outer = numel // (D * inner)`` before the empty check ran.
+    for shape in [(0, 4), (2, 0)]:
+        grad_output = torch.empty(shape, dtype=dtype, device=flag_gems.device)
+        output = torch.empty(shape, dtype=dtype, device=flag_gems.device)
+        res_grad_input = flag_gems.safe_softmax_backward(grad_output, output, 1, dtype)
+        assert res_grad_input.shape == shape
+        assert res_grad_input.dtype == dtype
 
 
 @pytest.mark.safe_softmax_backward
@@ -193,14 +198,10 @@ def test_safe_softmax_backward_autograd(shape_dim, dtype):
 
 @pytest.mark.safe_softmax_backward
 def test_safe_softmax_backward_dispatch():
-    """The bridge is reachable from the dispatched FlagGems ``_safe_softmax``
-    forward.  Unlike the global ``flag_gems.use_gems()`` context manager, a
-    private Library tears the override down in ``finally`` and leaves the
-    native chain measured above untouched."""
-    from flag_gems.ops._safe_softmax import (  # noqa: flag_gems_dispatch
-        _SafeSoftmaxFunction,
-    )
-
+    """The bridge is reachable from the real ATen dispatch entry.  Unlike the
+    global ``flag_gems.use_gems()`` context manager, a private Library tears
+    the override down in ``finally`` and leaves the native chain measured
+    above untouched."""
     shape, dim = (64, 32), 1
     inp = torch.rand(shape, dtype=torch.float32, device=flag_gems.device) * 12.0 - 6.0
     inp[5, :] = float("-inf")
@@ -214,8 +215,15 @@ def test_safe_softmax_backward_dispatch():
     lib = torch.library.Library("aten", "IMPL")
     try:
         flag_gems.only_enable(lib=lib, include=["_safe_softmax"])
+        # Route through the real ATen dispatch entry: calling
+        # ``_SafeSoftmaxFunction.apply`` directly would hide a registration
+        # failure of the Autograd fallthrough.
+        assert (
+            flag_gems._safe_softmax is flag_gems.ops._safe_softmax
+            or flag_gems.vendor_name == "ascend"
+        ), "_SafeSoftmaxFunctionBackward registration expected on this backend"
         x = inp.clone().requires_grad_(True)
-        out = _SafeSoftmaxFunction.apply(x, dim)
+        out = torch.ops.aten._safe_softmax(x, dim)
         (res_grad_input,) = torch.autograd.grad(out, (x,), (grad_output,))
     finally:
         lib._destroy()

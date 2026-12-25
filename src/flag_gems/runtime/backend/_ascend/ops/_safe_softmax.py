@@ -229,7 +229,10 @@ class _SafeSoftmaxFunction(_SafeSoftmaxFunction):
     def forward(ctx, x, dim, dtype=None):
         out = _safe_softmax_forward(x, dim, dtype)
         ctx.dim = dim
-        ctx.output_dtype = out.dtype
+        # ATen's derivative passes self.scalar_type() as input_dtype, so the
+        # gradient must come back in the *input* dtype (which differs from
+        # out.dtype when the forward converts via the ``dtype`` argument).
+        ctx.input_dtype = x.dtype
         # Stash the forward output for the backward; it is a saved tensor, so
         # autograd keeps it alive without holding the whole graph.
         ctx.save_for_backward(out)
@@ -237,4 +240,8 @@ class _SafeSoftmaxFunction(_SafeSoftmaxFunction):
 
 
 def _safe_softmax(x: torch.Tensor, dim: int = -1, dtype: torch.dtype = None):
-    return _SafeSoftmaxFunction.apply(x, dim, dtype)
+    # Only route through the Function when a gradient can actually flow;
+    # inference-mode / requires_grad=False calls keep the plain forward.
+    if torch.is_grad_enabled() and x.requires_grad:
+        return _SafeSoftmaxFunction.apply(x, dim, dtype)
+    return _safe_softmax_forward(x, dim, dtype)

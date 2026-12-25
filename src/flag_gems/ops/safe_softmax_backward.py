@@ -47,6 +47,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import device as runtime_device
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
@@ -77,8 +78,16 @@ def _safe_softmax_backward_kernel(
     cols = tl.arange(0, BLOCK)
     offs = base[:, None] + cols[None, :] * inner
     mask = rmask[:, None] & (cols[None, :] < D)
-    go = tl.load(grad_output_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    out = tl.load(output_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    # fp32 accumulation matches at::acc_type for half/bfloat16; fp64 inputs
+    # keep the native double width -- the upstream gradient can exceed the
+    # fp32 dynamic range (e.g. 1e40) and must not overflow to NaN.  Only used
+    # when the device actually executes fp64 arithmetic.
+    if output_ptr.dtype.element_ty == tl.float64:
+        ACC_DTYPE: tl.constexpr = tl.float64
+    else:
+        ACC_DTYPE: tl.constexpr = tl.float32
+    go = tl.load(grad_output_ptr + offs, mask=mask, other=0.0).to(ACC_DTYPE)
+    out = tl.load(output_ptr + offs, mask=mask, other=0.0).to(ACC_DTYPE)
     scale = tl.sum(out * go, axis=1)
     grad = out * (go - scale[:, None])
     tl.store(grad_input_ptr + offs, grad.to(grad_input_ptr.dtype.element_ty), mask=mask)
@@ -93,9 +102,11 @@ def safe_softmax_backward(grad_output, output, dim, input_dtype):
     if dim < 0:
         dim += output.dim()
     assert 0 <= dim < output.dim(), "Invalid dim for safe softmax backward"
-    assert (
-        input_dtype == output.dtype or input_dtype is None
-    ), "safe softmax backward expects grad_input in the forward input dtype"
+
+    # ATen's _safe_softmax derivative passes self.scalar_type() as input_dtype,
+    # which may differ from output.dtype (the forward may convert via the
+    # ``dtype`` argument); the gradient must be returned in that input dtype.
+    target_dtype = output.dtype if input_dtype is None else input_dtype
 
     grad_output = grad_output.contiguous()
     output = output.contiguous()
@@ -105,10 +116,11 @@ def safe_softmax_backward(grad_output, output, dim, input_dtype):
     inner = 1
     for d in range(dim + 1, output.dim()):
         inner *= shape[d]
-    outer = output.numel() // (D * inner)
 
     if output.numel() == 0 or D == 0:
-        return torch.empty_like(output, dtype=output.dtype)
+        return torch.empty_like(output, dtype=target_dtype)
+
+    outer = output.numel() // (D * inner)
 
     # On ascend the strided non-inner reduction overflows the Unified Buffer
     # at compile time.  Gradient along ``dim`` is invariant under a transpose
@@ -128,7 +140,7 @@ def safe_softmax_backward(grad_output, output, dim, input_dtype):
             input_dtype,
         ).permute(inv_perm)
 
-    grad_input = torch.empty_like(output, dtype=output.dtype)
+    grad_input = torch.empty_like(output, dtype=target_dtype)
 
     BLOCK = triton.next_power_of_2(D)
     # Multi-row tiles only for 16-bit dtypes with narrow rows: one-row programs
@@ -142,16 +154,17 @@ def safe_softmax_backward(grad_output, output, dim, input_dtype):
         rows_per_prog = 1
     num_warps = 8 if rows_per_prog * BLOCK >= 4096 else 4
 
-    grid = (triton.cdiv(outer * inner, rows_per_prog),)
-    _safe_softmax_backward_kernel[grid](
-        grad_output,
-        output,
-        grad_input,
-        D,
-        inner,
-        outer * inner,
-        ROWS=rows_per_prog,
-        BLOCK=BLOCK,
-        num_warps=num_warps,
-    )
+    with torch_device_fn.device(grad_output.device):
+        grid = (triton.cdiv(outer * inner, rows_per_prog),)
+        _safe_softmax_backward_kernel[grid](
+            grad_output,
+            output,
+            grad_input,
+            D,
+            inner,
+            outer * inner,
+            ROWS=rows_per_prog,
+            BLOCK=BLOCK,
+            num_warps=num_warps,
+        )
     return grad_input

@@ -637,7 +637,19 @@ _FULL_CONFIG = (
         "_safe_softmax",
         _safe_softmax,
         None,
-        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        # Autograd fallthrough: the _SafeSoftmaxFunction wrapper owns the
+        # differentiable path and runs this PR's Triton backward.  Only the
+        # generic implementation (and the Ascend subclass) supplies a backward
+        # through the wrapper, so a forward-only vendor override keeps ATen's
+        # native autograd.  The fallthrough must be backend-scoped: a generic
+        # `Autograd` kernel is a catch-all that every backend hits, so it would
+        # also replace AutogradCPU's formula and CPU tensors would silently
+        # lose their autograd node.
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if _safe_softmax is _ops._safe_softmax or vendor_name == "ascend"
+            else ()
+        ),
     ),
     ("_sample_dirichlet", _sample_dirichlet),
     ("_saturate_weight_to_fp16", _saturate_weight_to_fp16),
