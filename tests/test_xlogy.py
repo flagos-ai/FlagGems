@@ -509,6 +509,26 @@ def test_xlogy_scalar_tensor_int_dtypes(shape, rng, dtype):
     utils.gems_assert_close(res_out, ref_out, torch.float32, equal_nan=True)
 
 
+def _xlogy_high_precision_reference(t):
+    """float64 reference for ``t`` in the scalar-amplified test (kunlunxin).
+
+    ``utils.to_reference(..., upcast=True)`` only reaches float64 when the
+    device advertises fp64; kunlunxin advertises none, so there the "upcast"
+    stays float32 and the reference would be ATen's own fp32 device kernel.
+    That kernel's ``log`` loses up to ~1e-4 of relative accuracy next to
+    ``y == 1``, and ``XLOGY_PARAMS`` multiplies it by 2**31 / 2**63, which
+    turns the comparison into a measurement of ATen's rounding instead of the
+    gem's (the gem's log1p series is exact there).  The host always has fp64,
+    so evaluate the reference on the CPU; ``gems_assert_close`` casts both
+    sides back to the tested dtype before comparing.  Other vendors keep the
+    usual reference path.
+    """
+    ref = utils.to_reference(t, True)
+    if flag_gems.vendor_name == "kunlunxin" and ref.dtype != torch.float64:
+        ref = ref.cpu().to(torch.float64)
+    return ref
+
+
 @pytest.mark.xlogy_scalar_tensor
 @pytest.mark.parametrize("val", XLOGY_PARAMS)
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
@@ -518,7 +538,7 @@ def test_xlogy_scalar_tensor_params(shape, val, dtype):
         pytest.skip("int64-range scalar overflows fp16 in ATen")
     y = torch.rand(shape, dtype=dtype, device=flag_gems.device) * 5.0 + 0.01
 
-    ref_y = utils.to_reference(y, True)
+    ref_y = _xlogy_high_precision_reference(y)
     ref_out = torch.xlogy(val, ref_y)
     res_out = flag_gems.xlogy_scalar_tensor(val, y)
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)

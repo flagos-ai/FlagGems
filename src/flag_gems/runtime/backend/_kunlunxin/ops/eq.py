@@ -248,6 +248,89 @@ def _eq_scalar_tiled(A, wrapped):
     return out.view(torch.bool).reshape(A.shape)
 
 
+# ---------------------------------------------------------------------------
+# eq_scalar LARGE-shape flat path (numel > _EQ_SCALAR_MID_NUMEL).
+#
+# Above the mid band the generic pointwise_dynamic path was kept because it used
+# to beat the hand kernel there. On the current toolchain it no longer does:
+# measured on 16.7M fp16 (4096x4096, do_bench) the generic path is 54.8us vs the
+# torch baseline 30.6us (0.56x), while a flat kernel with the SAME DMA shape
+# knobs as config_scalar_bigtile_ -- TILE=131072, buffer_size_limit=16384,
+# unroll_num=16 -- runs in 37.8us (0.82x). The knobs are what matter: without
+# buffer_size_limit/unroll_num the same flat kernel collapses to ~80us (0.38x),
+# i.e. it loses the "one big gm2lm -> chunked compute -> one big lm2gm" shape.
+# A mask over an exact-multiple grid costs ~0.5% here (constexpr MASKED still
+# selects an unmasked binary for the common 4096x4096 / 64x512x512 cases).
+#
+# Compare domain must stay native for half inputs: fp16 compared as fp16 runs
+# 37.8us, the same data widened to fp32 (`x.to(f32) == s`) runs 53.7us. bf16
+# reuses the fp16 bitcast (equality is a bit relation, see the guard below)
+# and lands at 0.84x; fp32 (TILE 65536) 0.76x vs 0.72x generic.
+# torch baseline latency is unchanged (~31us); the gap is memory efficiency of
+# the generated kernel, not a changed reference.
+_EQ_SCALAR_LARGE_TILE_HALF = 131072
+_EQ_SCALAR_LARGE_TILE_F32 = 65536
+_EQ_SCALAR_LARGE_BSL = 16384
+_EQ_SCALAR_LARGE_UNROLL = 16
+
+
+@triton.jit
+def eq_scalar_flat_kernel(
+    out_ptr,
+    x_ptr,
+    scalar,
+    numel,
+    TILE: tl.constexpr,
+    MASKED: tl.constexpr,
+    HALF: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    off = pid * TILE + tl.arange(0, TILE)
+    if MASKED:
+        mask = off < numel
+        x = tl.load(x_ptr + off, mask=mask)
+    else:
+        x = tl.load(x_ptr + off)
+    if HALF:
+        res = x == scalar.to(tl.float16)
+    else:
+        res = x.to(tl.float32) == scalar.to(tl.float32)
+    if MASKED:
+        # fresh mask expression: a masked store is the last use of `mask` in
+        # this program (reusing a mask after a masked store is unsafe on XPU3).
+        mask2 = off < numel
+        tl.store(out_ptr + off, res.to(tl.int8), mask=mask2)
+    else:
+        tl.store(out_ptr + off, res.to(tl.int8))
+
+
+def _eq_scalar_flat(A, scalar, half):
+    numel = A.numel()
+    tile = _EQ_SCALAR_LARGE_TILE_HALF if half else _EQ_SCALAR_LARGE_TILE_F32
+    out = torch.empty(numel, dtype=torch.int8, device=A.device)
+    grid = (triton.cdiv(numel, tile),)
+    os.environ["TRITONXPU_COMPARE_FUSION"] = "1"
+    os.environ["TRITONXPU_FP16_FAST"] = "1"
+    try:
+        eq_scalar_flat_kernel[grid](
+            out,
+            A.reshape(-1),
+            scalar,
+            numel,
+            TILE=tile,
+            MASKED=(numel % tile) != 0,
+            HALF=half,
+            num_warps=32,
+            isCloseMemoryAsync=False,
+            buffer_size_limit=_EQ_SCALAR_LARGE_BSL,
+            unroll_num=_EQ_SCALAR_LARGE_UNROLL,
+        )
+    finally:
+        del os.environ["TRITONXPU_COMPARE_FUSION"]
+        del os.environ["TRITONXPU_FP16_FAST"]
+    return out.view(torch.bool).reshape(A.shape)
+
+
 def eq_scalar(A, B):
     logger.debug("GEMS_KUNLUNXIN EQ_SCALAR")
     if not A.dtype.is_floating_point:
@@ -303,6 +386,24 @@ def eq_scalar(A, B):
                 del os.environ["TRITONXPU_COMPARE_FUSION"]
                 del os.environ["TRITONXPU_FP16_FAST"]
                 return res
+    # Large-shape flat path (numel > _EQ_SCALAR_MID_NUMEL): contiguous
+    # fp16/bf16/fp32 with a finite wrapped scalar. The generic pointwise_dynamic
+    # program shape is ~30% behind a flat kernel carrying the same DMA knobs on
+    # the current toolchain (16.7M fp16: 54.8us generic vs 37.8us flat, torch
+    # baseline 30.6us). See the block comment above eq_scalar_flat_kernel.
+    if (
+        A.is_contiguous()
+        and A.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and A.numel() > _EQ_SCALAR_MID_NUMEL
+    ):
+        if A.dtype == torch.bfloat16:
+            s_finite, s_val = _wrap_bf16_as_fp16(B)
+            if s_finite:
+                return _eq_scalar_flat(A.view(torch.float16), s_val, True)
+        else:
+            wrapped_finite, wrapped = _wrap_to_dtype(B, A.dtype)
+            if wrapped_finite:
+                return _eq_scalar_flat(A, wrapped, A.dtype == torch.float16)
     # bf16 -> fp16 BITCAST fast path (equality only). Reinterpret the 2-byte
     # bf16 buffer as fp16 and compare in fp16, routing bf16 through the 32-lane
     # fp16 vcmpf fusion instead of the slow 16-lane bf16->f32 widened compare
