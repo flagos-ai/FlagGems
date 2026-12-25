@@ -22,6 +22,24 @@ from . import accuracy_utils as utils
 IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
 
+def _ref(t):
+    """Reference tensor for the backward oracle.
+
+    A broadcast operand's gradient is a multi-axis reduction. On kunlunxin the
+    device ATen multi-axis reduction accumulates the reduced axes in a
+    different order than CPU ATen, so FP32 broadcast gradients differ by 1-2
+    ulp between the device and CPU references (the same discrepancy described
+    in the enflame branch below). The kernel follows ATen's CPU SumKernel
+    order, so on kunlunxin the oracle runs on CPU: this keeps the default and
+    ``--ref cpu`` runs on the same deterministic reference without weakening
+    the bitwise comparison. Other vendors keep the device reference.
+    """
+    ref = utils.to_reference(t)
+    if IS_KUNLUNXIN:
+        ref = ref.cpu()
+    return ref
+
+
 @pytest.mark.fmax_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize(
@@ -71,14 +89,14 @@ def test_fmax_backward(shapes, dtype):
             b.view(-1)[1] = 2
             a.view(-1)[2] = 2
             b.view(-1)[2] = float("nan")
-    a_ref = utils.to_reference(a).detach().requires_grad_()
-    b_ref = utils.to_reference(b).detach().requires_grad_()
+    a_ref = _ref(a).detach().requires_grad_()
+    b_ref = _ref(b).detach().requires_grad_()
     a = a.detach().requires_grad_()
     b = b.detach().requires_grad_()
     grad = torch.randn(
         torch.broadcast_shapes(a_shape, b_shape), dtype=dtype, device=flag_gems.device
     )
-    torch.fmax(a_ref, b_ref).backward(utils.to_reference(grad))
+    torch.fmax(a_ref, b_ref).backward(_ref(grad))
     flag_gems.fmax(a, b).backward(grad)
     utils.gems_assert_equal(a.grad, a_ref.grad)
     utils.gems_assert_equal(b.grad, b_ref.grad)
@@ -142,9 +160,9 @@ def test_fmax_backward_broadcast_large_plus_small_grad():
             dtype=torch.float32,
             device=flag_gems.device,
         )
-        a_ref = utils.to_reference(a).detach().requires_grad_()
-        b_ref = utils.to_reference(b)
-        torch.fmax(a_ref, b_ref).backward(utils.to_reference(grad))
+        a_ref = _ref(a).detach().requires_grad_()
+        b_ref = _ref(b)
+        torch.fmax(a_ref, b_ref).backward(_ref(grad))
         flag_gems.fmax(a, b).backward(grad)
         utils.gems_assert_equal(a.grad, a_ref.grad)
         assert a.grad.item() == 1.0
