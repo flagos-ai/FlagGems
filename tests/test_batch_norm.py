@@ -315,3 +315,101 @@ def test_native_batch_norm_mismatched_running_stats(missing):
             0.1,
             1e-5,
         )
+
+
+@pytest.mark.native_batch_norm
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="the per-dtype fused plan budget is a kunlunxin path",
+)
+@pytest.mark.parametrize(
+    "dtype, expected_plan",
+    [
+        pytest.param(torch.float32, (64, 16, 1, 11), id="float32"),
+        pytest.param(torch.float16, (64, 16, 1, 11), id="float16"),
+        pytest.param(torch.bfloat16, None, id="bfloat16"),
+    ],
+)
+def test_native_batch_norm_fused_plan_budget(dtype, expected_plan, caplog, monkeypatch):
+    import sys
+
+    nbn_impl = sys.modules[flag_gems.native_batch_norm.__module__]
+    shape = (16, 16, 8, 88)  # N=16, C=16, S=704
+    batch_dim, feat_dim = shape[0], shape[1]
+    spatial_dim = math.prod(shape[2:])
+    assert (
+        nbn_impl._nbn_fused_plan(
+            batch_dim,
+            feat_dim,
+            spatial_dim,
+            max_nit=nbn_impl._nbn_max_nit(dtype),
+        )
+        == expected_plan
+    )
+
+    # Track real launches of the fused kernel: fp32/fp16 must take the
+    # S=704 plan, while bfloat16 must stay on the two-launch fallback.
+    fused_calls = []
+    real_fused_kernel = nbn_impl.native_batch_norm_fused_kernel
+
+    class _CountingFusedKernel:
+        def __getitem__(self, grid):
+            fused_calls.append(grid)
+            return real_fused_kernel[grid]
+
+    monkeypatch.setattr(
+        nbn_impl,
+        "native_batch_norm_fused_kernel",
+        _CountingFusedKernel(),
+    )
+
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(feat_dim, dtype=dtype, device=flag_gems.device)
+    bias = torch.randn_like(weight)
+    running_mean = torch.zeros(feat_dim, dtype=dtype, device=flag_gems.device)
+    running_var = torch.ones(feat_dim, dtype=dtype, device=flag_gems.device)
+
+    # Match test_native_batch_norm: KLX eager updates running_var with the
+    # biased variance, so the reference uses the CPU training contract.
+    ref_inp = inp.cpu().double()
+    ref_weight = weight.cpu().double()
+    ref_bias = bias.cpu().double()
+    ref_running_mean = running_mean.cpu().double()
+    ref_running_var = running_var.cpu().double()
+    ref_result = torch.ops.aten.native_batch_norm.default(
+        ref_inp,
+        ref_weight,
+        ref_bias,
+        ref_running_mean,
+        ref_running_var,
+        True,
+        0.1,
+        1e-5,
+    )
+
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.native_batch_norm)
+    ):
+        result = flag_gems.native_batch_norm(
+            inp,
+            weight,
+            bias,
+            running_mean,
+            running_var,
+            True,
+            0.1,
+            1e-5,
+        )
+
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.native_batch_norm)} NATIVE_BATCH_NORM"
+        in caplog.text
+    )
+    assert fused_calls == ([] if expected_plan is None else [(1,)])
+    assert len(result) == len(ref_result) == 3
+    reduce_dim = math.prod(shape) // feat_dim
+    utils.gems_assert_close(result[0], ref_result[0], dtype, reduce_dim=reduce_dim)
+    utils.gems_assert_close(result[1], ref_result[1], dtype, reduce_dim=reduce_dim)
+    utils.gems_assert_close(result[2], ref_result[2], dtype, reduce_dim=reduce_dim)
+    utils.gems_assert_close(running_mean, ref_running_mean, dtype)
+    utils.gems_assert_close(running_var, ref_running_var, dtype)
