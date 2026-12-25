@@ -131,8 +131,9 @@ class GeneralOpRegistrar:
         # it (an ``autograd.Function`` wrapper builds the node itself). When a
         # backend override replaces that implementation with a forward-only
         # one, the formula is gone and the call returns a tensor with no
-        # ``grad_fn`` -- gradients silently disappear. Drop the fallthrough and
-        # let ATen own the backward for the override.
+        # ``grad_fn`` -- gradients silently disappear. A plain backend Autograd
+        # key would also register the replacement in place of ATen's formula.
+        # Drop both while keeping any explicit per-key implementations.
         if (
             getattr(fn, "attaches_autograd", False)
             and not getattr(resolved, "attaches_autograd", False)
@@ -141,7 +142,8 @@ class GeneralOpRegistrar:
             extra = tuple(
                 spec
                 for spec in extra
-                if not self._is_generic_autograd_fallthrough(spec)
+                if spec != f"Autograd{self.reg_key}"
+                and not self._is_generic_autograd_fallthrough(spec)
             )
         return (key, resolved, extra)
 
@@ -290,10 +292,30 @@ class GeneralOpRegistrar:
                 # Older torch versions don't support allow_override
                 self.lib.impl(key, device_fn, device_key)
         else:
-            self.lib.impl(key, device_fn, device_key)
+            try:
+                self.lib.impl(key, device_fn, device_key)
+            except RuntimeError as err:
+                # The Kunlunxin vendor torch ships a persistent Python shim
+                # only for aten::cudnn_batch_norm (which its torch lacks);
+                # use_gems()/only_enable() must still be able to take it over
+                # while the context is active.  Other registrations keep the
+                # normal duplicate-kernel error.
+                if (
+                    self.device.vendor == common.vendors.KUNLUNXIN
+                    and key == "cudnn_batch_norm"
+                    and "already a kernel registered from python" in str(err)
+                ):
+                    self.lib.impl(key, device_fn, device_key, allow_override=True)
+                else:
+                    raise
 
         for dispatch_key, dispatch_fn in dispatch_impls:
             self.lib.impl(key, dispatch_fn, dispatch_key)
+
+        if key == "new_zeros.out":
+            from flag_gems.runtime.new_zeros_fake import register_new_zeros_out_fake
+
+            register_new_zeros_out_fake(self.lib)
 
     def for_each(self):
         for key, func, extra_dispatch_keys in self.config:

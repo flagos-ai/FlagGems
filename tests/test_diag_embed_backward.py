@@ -100,12 +100,17 @@ def test_diag_embed_backward_use_gems_entry():
     ref_grad_out = utils.to_reference(grad_out, True)
     (ref_grad,) = torch.autograd.grad(torch.diag_embed(ref_inp), ref_inp, ref_grad_out)
 
-    # only_enable is the CI-compliant activation for the test framework
-    # (use_gems() is banned in test files); it rides the same registration
-    # path and is idempotent for an already-registered op, so no teardown.
-    flag_gems.only_enable(include=["diag_embed"])
-    res_inp = inp.detach().requires_grad_(True)
-    res_out = torch.diag_embed(res_inp)
-    (res_grad,) = torch.autograd.grad(res_out, res_inp, grad_out)
+    # Keep the dispatcher override local: later tests need native diag_embed
+    # for complex tensors, which the FlagGems implementation does not support.
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=["diag_embed"])
+        res_inp = inp.detach().requires_grad_(True)
+        res_out = torch.diag_embed(res_inp)
+        (res_grad,) = torch.autograd.grad(res_out, res_inp, grad_out)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
     utils.gems_assert_equal(res_grad, ref_grad.to(torch.float32))

@@ -45,6 +45,22 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _native_reference(x, thread_masks):
+    try:
+        return torch.ops.aten._sparse_semi_structured_apply(x, thread_masks)
+    except NotImplementedError as exc:
+        # On these backends ATen may fall back to a missing CPU kernel.
+        missing_cpu = (
+            "Could not run 'aten::_sparse_semi_structured_apply' "
+            "with arguments from the 'CPU' backend"
+        )
+        if flag_gems.vendor_name in ("ascend", "kunlunxin") and str(exc).startswith(
+            missing_cpu
+        ):
+            pytest.skip(missing_cpu)
+        raise
+
+
 # aten has no CPU kernel for this op, so the CPU-reference (quick-cpu) mode
 # cannot compute a reference; the suite runs in normal mode only.
 @pytest.mark.skipif(cfg.TO_CPU, reason="Unsupported in CPU mode")
@@ -58,7 +74,7 @@ def test__sparse_semi_structured_apply(M, K, dtype):
     )
     ref_x = utils.to_reference(x)
     ref_thread_masks = utils.to_reference(thread_masks)
-    ref0, ref1 = torch.ops.aten._sparse_semi_structured_apply(ref_x, ref_thread_masks)
+    ref0, ref1 = _native_reference(ref_x, ref_thread_masks)
     res0, res1 = flag_gems._sparse_semi_structured_apply(x, thread_masks)
     assert res0.shape == ref0.shape
     assert res1.shape == ref1.shape
@@ -71,6 +87,6 @@ def test_sparse_semi_structured_apply_dispatch():
     """Smoke-test the dispatcher path."""
     x = torch.randn(32, 64, dtype=torch.float16, device=flag_gems.device)
     tm = torch.randint(0, 256, (4, 8, 8), dtype=torch.uint8, device=flag_gems.device)
+    ref0, ref1 = _native_reference(x, tm)
     res0, res1 = flag_gems._sparse_semi_structured_apply(x, tm)
-    ref0, ref1 = torch.ops.aten._sparse_semi_structured_apply(x, tm)
     assert torch.equal(res0.cpu(), ref0.cpu()) and torch.equal(res1.cpu(), ref1.cpu())
