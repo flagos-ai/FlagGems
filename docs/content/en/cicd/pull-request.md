@@ -54,61 +54,71 @@ for the asynchronous triage workflows.
 
 ## 2. `rule-check.yaml` — static rule checks
 
-**Trigger:** `pull_request` on `opened`, `reopened`, `synchronize`; also
-`push` to `master`.
+The workflow runs for PRs to `master` on `opened`, `reopened`,
+`synchronize`, and `edited`. It also runs for pushes to `master` and
+`merge_group` events for that branch.
 
-A single job, `rule-check-required`, runs on `ubuntu-latest` (15-minute
-timeout) and executes the steps below in order. It uses a plain
-`actions/checkout` with full history, because the changed-operator step diffs
-the PR base against its head.
+The `rule-check-required` job runs on GitHub-hosted `ubuntu-latest` with a
+15-minute timeout. Checkout uses `fetch-depth: 0` to retain the commit history
+needed for `base...head` diffs. The `blob:none` filter downloads file contents
+as checkout and the checks need them.
 
-First it runs `pre-commit`, the same hooks contributors run locally via
-`pre-commit install`. On a PR only the files the PR changed are linted
-(`--from-ref`/`--to-ref`); on a push to `master` the whole tree is linted. A
-hook failure fails the job immediately.
+PRs and pushes run CPU-only tests for CI tooling and rules. On a PR,
+`pre-commit` checks the changed files using `--from-ref` and `--to-ref`.
+On a push to `master`, it checks the whole tree.
 
-On pull requests it then runs lightweight Python scripts from
-`tools/ci_checks/`. `derive_changed_operators.py` maps the files changed
-between the PR base and head to operator IDs using `conf/operators.yaml` and
-`conf/deprecated_operators.yaml`, and the operator-scoped steps only run when
-it finds changes:
+For PRs, `derive_changed_operators.py` maps changed files to IDs from
+`conf/operators.yaml` and `conf/deprecated_operators.yaml`. Steps scoped to
+operator changes run when the workflow detects changed operators or inventory
+metadata.
 
 | Step | Runs when | Enforces |
 |---|---|---|
-| `check-operators-yaml` | operators changed | New/changed operators are registered correctly in `conf/operators.yaml` |
-| `check-init-exports` | every PR | Operators exported in `__init__.py` are registered and vice versa |
-| `check-backend-imports` | every PR | Vendor backend code still imports names that exist in shared code (`utils/`, `runtime/`, `ops/`), so a rename can't break a vendor whose own CI never runs |
-| `check-kernelgen-tests` | operators changed | Test files don't call `use_gems()` (bypasses reference comparison) |
-| `check-operator-markers` | operators changed | Each operator has a test file and a matching `@pytest.mark.<id>` |
-| `check-aten-operators` | operators changed | `for:` entries in `operators.yaml` match valid ATen operator names |
-| `check-no-torch-fallback` | every PR | Lines added by the PR in operator code don't call PyTorch compute APIs (see below) |
-| `check-api-logs` | operators changed | *(warning-only)* operators follow the API logging convention |
-| `check-benchmark-coverage` | operators changed | *(warning-only)* changed operators have a benchmark file |
+| `check-operators-yaml` | Operator changes | Required metadata, unique IDs, sort order, and stage versions for newly added operators |
+| `check-init-exports` | Every PR | Ordering and duplicate checks for `__all__` and `_FULL_CONFIG` |
+| `check-exported-symbols` | Every PR | Operator exports are declared in the inventories, and active operator IDs have exact, same-named exports |
+| `check-backend-imports` | Every PR | Vendor imports from shared FlagGems code still resolve |
+| `check-direct-ops-imports` | Every PR | Tests and benchmarks use the top-level `flag_gems.<name>` API for dispatchable operators |
+| `check-kernelgen-tests` | Operator changes | Changed test code follows the restriction on calling `use_gems()` |
+| `check-operator-markers` | Operator changes | Each checked operator has a test with its expected pytest marker |
+| `check-aten-operators` | Operator changes | ATen names in the `for` field follow the naming rules |
+| `check-no-torch-fallback` | Every PR | New lines in operator code follow the restrictions on PyTorch compute calls |
+| `check-api-logs` | Operator changes | Changed operator functions identified by their registered IDs log with the expected prefix and operator name |
+| `check-benchmark-coverage` | Operator changes | Missing benchmark coverage produces a warning |
 
-The blocking checks above (all except the last two) run with
-`continue-on-error`, so one failure doesn't hide the others. A final
-`Verify required checks passed` step then fails the job if any of them failed.
-The two warning-only scripts always exit 0 and emit `::warning` annotations
-instead.
+The blocking checks in the table run with `continue-on-error` so the job can
+report multiple failures. The final `Verify required checks passed` step fails
+the job if any blocking check failed. The job also checks the PR description
+against the template.
 
-`check-no-torch-fallback` checks only the lines a PR adds under `ops/`,
+`check-exported-symbols` compares each `id` in `conf/operators.yaml` verbatim
+with the `__all__` entries of operator packages under `src/flag_gems`,
+including any leading underscore. The `for` field describes ATen schemas.
+`conf/operators_without_exports.yaml` tracks existing IDs without an exact
+export. The check fails if a missing ID is outside the list or a listed ID
+still lacks an export after a change to its metadata or implementation. It
+also fails when an active ID loses its last matching export. Remove an entry
+from the list when the ID gains a matching export or leaves
+`conf/operators.yaml`.
+
+Run `python tools/ci_checks/check_exported_symbols.py` from the repository
+root to audit all IDs, including those already on the list.
+
+`check-no-torch-fallback` checks only lines a PR adds under `ops/`,
 `fused/`, `experimental_ops/` and the vendor `ops/`, `fused/`, `fla/`
-directories, so existing violations are not reported. It flags calls to
-`torch.<op>()`, `torch.nn.functional.*` and `torch.ops.aten.*`. Allocation and
-metadata helpers (`torch.empty`, `torch.zeros`, `torch.cuda.*`, ...) are
-allowed. Append `# allow-torch-compute` to a line to exempt it; reviewers
-should question every use. The same check runs locally as a `pre-commit` hook
-that compares the working tree with `HEAD`; in CI that comparison is empty, so
-the dedicated step above is what enforces it.
+directories. It flags calls to `torch.<op>()`, `torch.nn.functional.*` and
+`torch.ops.aten.*`. Allocation and metadata helpers such as `torch.empty`,
+`torch.zeros` and `torch.cuda.*` are allowed. The `# allow-torch-compute`
+comment exempts an individual line. The local pre-commit hook compares the
+working tree with `HEAD`, while the CI step compares the PR revisions.
 
-Steps that don't apply to a PR are skipped, not failed, and the job itself
-always exists. Branch protection can therefore require
-`rule-check / rule-check-required` directly.
+In the merge queue, the workflow reports the same
+`rule-check / rule-check-required` status with the steps skipped. Branch
+protection can require that job directly.
 
-`ci-report-feishu.yaml` listens for `rule-check` completion (`workflow_run`)
-and posts a summary to a Feishu Bitable, including for PRs from forks (since
-`workflow_run` also executes in the base repo context with access to
-secrets).
+`ci-report-feishu.yaml` listens for `rule-check` completion
+(`workflow_run`) and posts a summary to a Feishu Bitable, including for PRs
+from forks.
 
 ## 3. `unittest.yaml` — operator and backend tests
 
