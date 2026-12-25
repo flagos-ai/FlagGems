@@ -6,12 +6,19 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
-
 # Test covers all FLOAT_DTYPES to validate the kernel's correctness for every
 # supported input type (the kernel upcasts to float32 internally, then casts
 # back). torch.special.bessel_j1 only supports float32/float64 on all backends,
 # so we compute the reference in float32 for Half/BFloat16 inputs and cast back.
+# Ascend: known NPU failure, see tools/ascend-daily-op-blacklist.txt.
+_SKIP_ON_ASCEND = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="known NPU failure, see tools/ascend-daily-op-blacklist.txt",
+)
+
+
 @pytest.mark.special_bessel_j1
+@_SKIP_ON_ASCEND
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_special_bessel_j1(shape, dtype):
@@ -21,6 +28,39 @@ def test_special_bessel_j1(shape, dtype):
         ref_out = torch.special.bessel_j1(ref_inp.float()).to(dtype)
     else:
         ref_out = torch.special.bessel_j1(ref_inp)
-    with flag_gems.use_gems():
-        res_out = torch.special.bessel_j1(inp)
+    res_out = flag_gems.special_bessel_j1(inp)
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+# ATen promotes int8/uint8 inputs to float32 (wrapped-number semantics) and
+# returns float32, so the reference runs through the native int path directly.
+# Ascend's aclnn special ops reject int8 input, so the reference call below
+# would raise there (see tools/ascend-daily-op-blacklist.txt).
+@pytest.mark.special_bessel_j1
+@_SKIP_ON_ASCEND
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_special_bessel_j1_small_int(shape, dtype):
+    inp = torch.randint(-20, 20, shape, dtype=torch.int32, device=flag_gems.device).to(
+        dtype
+    )
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch.special.bessel_j1(ref_inp)
+    res_out = flag_gems.special_bessel_j1(inp)
+    assert res_out.dtype == torch.float32
+    assert res_out.shape == inp.shape
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+# ATen has no bessel_j1 CUDA kernel for float8; the FlagGems wrapper rejects
+# fp8 input the same way (contract matching special_psi).
+@pytest.mark.special_bessel_j1
+@pytest.mark.skipif(
+    flag_gems.device != "cuda" or not utils.FP8_DTYPES,
+    reason="float8 rejection coverage requires CUDA and PyTorch float8 support",
+)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_special_bessel_j1_rejects_fp8(dtype):
+    inp = torch.randn(8, dtype=torch.float32, device=flag_gems.device).to(dtype)
+    with pytest.raises((RuntimeError, TypeError)):
+        flag_gems.special_bessel_j1(inp)

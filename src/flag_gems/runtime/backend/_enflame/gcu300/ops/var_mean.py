@@ -62,7 +62,7 @@ def var_mean_welford_kernel(
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         col_mask = cols < N
-        mask = row_mask and col_mask
+        mask = row_mask & col_mask
 
         x = tl.load(X + cols, mask, other=0.0).to(tl.float32)
 
@@ -144,7 +144,7 @@ def var_mean_kernel_2(
 
 
 def var_mean(x, dim=None, *, correction=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME VAR_MEAN")
+    logger.debug("GEMS_ENFLAME_GCU300 VAR_MEAN")
     if correction is None:
         correction = 1.0
 

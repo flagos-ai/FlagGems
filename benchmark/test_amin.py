@@ -31,6 +31,31 @@ def test_amin(dtype):
     bench.run()
 
 
+@pytest.mark.amin_
+@pytest.mark.parametrize("dtype", consts.FLOAT_DTYPES)
+def test_amin_(dtype):
+    bench = base.UnaryReductionBenchmark(
+        op_name="amin_",
+        torch_op=lambda *a: a[0].copy_(torch.amin(*a, keepdim=True)),
+        dtypes=[dtype],
+        is_inplace=True,
+        gems_op=flag_gems.amin_,
+    )
+    bench.run()
+
+
+@pytest.mark.amin_backward
+def test_amin_backward():
+    bench = base.UnaryReductionBenchmark(
+        op_name="amin_backward",
+        torch_op=torch.amin,
+        gems_op=flag_gems.amin,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
+    )
+    bench.run()
+
+
 def amin_dim_input_fn(shape, dtype, device):
     inp = utils.generate_tensor_input(shape, dtype, device)
     dim = 1 if len(shape) > 1 else 0
@@ -45,18 +70,5 @@ def test_amin_dim(dtype):
         torch_op=torch.amin,
         input_fn=amin_dim_input_fn,
         dtypes=[dtype],
-    )
-    bench.run()
-
-
-@pytest.mark.amin_
-@pytest.mark.parametrize("dtype", consts.FLOAT_DTYPES)
-def test_amin_(dtype):
-    bench = base.UnaryReductionBenchmark(
-        op_name="amin_",
-        torch_op=lambda *a: a[0].copy_(torch.amin(*a, keepdim=True)),
-        dtypes=[dtype],
-        is_inplace=True,
-        gems_op=flag_gems.amin_,
     )
     bench.run()

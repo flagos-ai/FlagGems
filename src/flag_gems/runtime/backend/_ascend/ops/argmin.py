@@ -151,6 +151,8 @@ def argmin(inp, dim=None, keepdim=False, *, dtype=None):
                 mid_size,
                 block_mid,
             )
+        if keepdim:
+            out = out.reshape([1] * inp.ndim)
         return out
     else:
         assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"

@@ -25,6 +25,19 @@ from ..utils.config_utils import MAX_GRID_DIM
 
 logger = logging.getLogger(__name__)
 
+# Launch geometry for the dim-reduction path.
+#   * The program tile is kept at 32768 elements: larger tiles spill and much
+#     larger tiles fail to compile, smaller tiles leave the vector units idle.
+#   * BLOCK_N bounds the number of accumulation steps per lane (N / BLOCK_N) and
+#     BLOCK_M = 32768 / BLOCK_N therefore trades row parallelism for column
+#     width. Measured on GCU400 the best split moves towards wider row tiles for
+#     short reductions and towards wider column tiles for long reductions.
+_DIM_PATH_ELEMS_PER_TILE = 32768
+_DIM_PATH_BLOCK_M_CAP = 128
+_DIM_PATH_MIN_BLOCK_N = 256
+_DIM_PATH_MAX_BLOCK_N = 1024
+_DIM_PATH_NUM_WARPS = 4
+
 
 @libentry()
 @triton.jit(do_not_specialize=["correction"])
@@ -117,8 +130,30 @@ def var_mean_global_kernel_2(
     tl.store(Var, var)
 
 
+def _dim_path_geometry(reduction_len):
+    """Pick (BLOCK_N, BLOCK_M) for a reduction of length ``reduction_len``.
+
+    Short reductions are covered by a single column tile so that no accumulate
+    loop is entered at all. For longer ones the column tile is widened up to
+    ``_DIM_PATH_MAX_BLOCK_N``, which cuts the per-lane accumulate depth to about
+    1/16 of the reduction length, and BLOCK_M absorbs the remaining tile budget.
+    """
+    if reduction_len <= _DIM_PATH_MIN_BLOCK_N:
+        block_n = triton.next_power_of_2(reduction_len)
+    else:
+        block_n = min(
+            _DIM_PATH_MAX_BLOCK_N,
+            max(_DIM_PATH_MIN_BLOCK_N, triton.next_power_of_2(reduction_len) // 16),
+        )
+    block_m = max(
+        1,
+        min(_DIM_PATH_BLOCK_M_CAP, _DIM_PATH_ELEMS_PER_TILE // block_n),
+    )
+    return block_n, block_m
+
+
 def var_mean(x, dim=None, *, correction=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME VAR_MEAN")
+    logger.debug("GEMS_ENFLAME_GCU400 VAR_MEAN")
     if correction is None:
         correction = 1.0
 
@@ -146,7 +181,7 @@ def var_mean(x, dim=None, *, correction=None, keepdim=False):
         mid_sum = torch.empty([mid_size], dtype=torch.float32, device=x.device)
         mid_sum2 = torch.empty([mid_size], dtype=torch.float32, device=x.device)
 
-        grid_size = min(mid_size, 24)
+        grid_size = min(mid_size, 8)
 
         with torch_device_fn.device(x.device):
             var_mean_global_kernel_1[(grid_size, 1, 1)](
@@ -181,8 +216,7 @@ def var_mean(x, dim=None, *, correction=None, keepdim=False):
         var = torch.empty(shape, dtype=x.dtype, device=x.device)
         mean = torch.empty(shape, dtype=x.dtype, device=x.device)
 
-        BLOCK_N = min(triton.next_power_of_2(N), 2048)
-        BLOCK_M = max(1, min(128, 32768 // BLOCK_N))
+        BLOCK_N, BLOCK_M = _dim_path_geometry(N)
 
         num_stages = 1
 
@@ -199,10 +233,259 @@ def var_mean(x, dim=None, *, correction=None, keepdim=False):
                 BLOCK_M=BLOCK_M,
                 BLOCK_N=BLOCK_N,
                 num_stages=num_stages,
-                num_warps=1,
+                num_warps=_DIM_PATH_NUM_WARPS,
             )
 
     if not keepdim:
         var = var.squeeze(dim=dim)
         mean = mean.squeeze(dim=dim)
     return var, mean
+
+
+_MAX_BWD_BLOCK = 4096
+_MAX_BWD_GRID = 65535
+
+
+def _bwd_next_pow2(n):
+    p = 1
+    while p < n:
+        p *= 2
+    return p
+
+
+def _bwd_tile(n):
+    return min(_MAX_BWD_BLOCK, max(16, _bwd_next_pow2(n)))
+
+
+@triton.jit
+def _vm_bwd_coefficients(gv, gm, N, correction: tl.constexpr, ACC64: tl.constexpr):
+    dtype: tl.constexpr = tl.float64 if ACC64 else tl.float32
+    gv = gv.to(dtype)
+    gm = gm.to(dtype)
+    n = tl.full((), N, dtype)
+    dof = n - tl.full((), correction, dtype)
+    return gv, (2.0 * gv) / dof, gm / n
+
+
+@triton.jit
+def _vm_bwd_row_kernel(
+    x_ptr,
+    out_ptr,
+    gv_ptr,
+    gm_ptr,
+    N,
+    ROWS,
+    correction: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    EXACT: tl.constexpr,
+    I64: tl.constexpr,
+    ACC64: tl.constexpr,
+    DEGEN: tl.constexpr,
+):
+    # Grid is clamped to 65535, so each program strides over rows.
+    pid = tl.program_id(0)
+    step = tl.num_programs(0)
+    et = out_ptr.dtype.element_ty
+    for row in tl.range(pid, ROWS, step):
+        if I64:
+            base = row.to(tl.int64) * N
+        else:
+            base = row * N
+
+        gv, a, c0 = _vm_bwd_coefficients(
+            tl.load(gv_ptr + row), tl.load(gm_ptr + row), N, correction, ACC64
+        )
+
+        if EXACT:
+            cols = tl.arange(0, BLOCK_K)
+            raw = tl.load(x_ptr + base + cols)
+            x = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+            mean = tl.sum(x, 0) / N
+            if DEGEN:
+                res = gv * tl.where(x == mean, float("nan"), float("inf"))
+            else:
+                res = a * (x - mean) + c0
+            tl.store(out_ptr + base + cols, res.to(et))
+        else:
+            if ACC64:
+                acc = tl.zeros([BLOCK_K], dtype=tl.float64)
+            else:
+                acc = tl.zeros([BLOCK_K], dtype=tl.float32)
+            for k0 in range(0, N, BLOCK_K):
+                cols = k0 + tl.arange(0, BLOCK_K)
+                raw = tl.load(x_ptr + base + cols, mask=cols < N, other=0.0)
+                acc = acc + (raw.to(tl.float64) if ACC64 else raw.to(tl.float32))
+            mean = tl.sum(acc, 0) / N
+            for k0 in range(0, N, BLOCK_K):
+                cols = k0 + tl.arange(0, BLOCK_K)
+                mask = cols < N
+                raw = tl.load(x_ptr + base + cols, mask=mask, other=0.0)
+                x = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+                if DEGEN:
+                    res = gv * tl.where(x == mean, float("nan"), float("inf"))
+                else:
+                    res = a * (x - mean) + c0
+                tl.store(out_ptr + base + cols, res.to(et), mask=mask)
+
+
+@triton.jit
+def _vm_bwd_gen_kernel(
+    x_ptr,
+    out_ptr,
+    gv_ptr,
+    gm_ptr,
+    N,
+    GROUPS,
+    correction: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    NKEEP: tl.constexpr,
+    NRED: tl.constexpr,
+    KEEP_SHAPE: tl.constexpr,
+    KEEP_STRIDE: tl.constexpr,
+    RED_SHAPE: tl.constexpr,
+    RED_STRIDE: tl.constexpr,
+    ACC64: tl.constexpr,
+    DEGEN: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    step = tl.num_programs(0)
+    et = out_ptr.dtype.element_ty
+    for j in tl.range(pid, GROUPS, step):
+        gv, a, c0 = _vm_bwd_coefficients(
+            tl.load(gv_ptr + j), tl.load(gm_ptr + j), N, correction, ACC64
+        )
+
+        # Reversed so the row-major decode matches grad_var's group ordering.
+        base = 0
+        rem = j
+        for i in tl.static_range(NKEEP):
+            s = KEEP_SHAPE[i]
+            st = KEEP_STRIDE[i]
+            base = base + (rem % s).to(tl.int64) * st
+            rem = rem // s
+
+        if ACC64:
+            acc = tl.zeros([BLOCK_K], dtype=tl.float64)
+        else:
+            acc = tl.zeros([BLOCK_K], dtype=tl.float32)
+        for k0 in range(0, N, BLOCK_K):
+            t = k0 + tl.arange(0, BLOCK_K)
+            rt = t
+            off = base + tl.zeros([BLOCK_K], dtype=tl.int64)
+            for i in tl.static_range(NRED):
+                s = RED_SHAPE[i]
+                st = RED_STRIDE[i]
+                off = off + (rt % s).to(tl.int64) * st
+                rt = rt // s
+            raw = tl.load(x_ptr + off, mask=t < N, other=0.0)
+            acc = acc + (raw.to(tl.float64) if ACC64 else raw.to(tl.float32))
+
+        mean = tl.sum(acc, 0) / N
+
+        for k0 in range(0, N, BLOCK_K):
+            t = k0 + tl.arange(0, BLOCK_K)
+            rt = t
+            off = base + tl.zeros([BLOCK_K], dtype=tl.int64)
+            for i in tl.static_range(NRED):
+                s = RED_SHAPE[i]
+                st = RED_STRIDE[i]
+                off = off + (rt % s).to(tl.int64) * st
+                rt = rt // s
+            m = t < N
+            raw = tl.load(x_ptr + off, mask=m, other=0.0)
+            xv = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+            if DEGEN:
+                res = gv * tl.where(xv == mean, float("nan"), float("inf"))
+            else:
+                res = a * (xv - mean) + c0
+            tl.store(out_ptr + off, res.to(et), mask=m)
+
+
+def var_mean_backward(
+    grad_var: torch.Tensor,
+    grad_mean: torch.Tensor,
+    self: torch.Tensor,
+    dim=None,
+    correction: float = 1.0,
+    keepdim: bool = False,
+) -> torch.Tensor:
+    logger.debug("GEMS_ENFLAME_GCU400 VAR_MEAN_BACKWARD")
+    x = self
+    ndim = x.ndim
+    shape = list(x.shape)
+
+    if ndim == 0 or dim is None:
+        red = list(range(ndim))
+    elif isinstance(dim, int):
+        red = [dim % ndim]
+    else:
+        red = sorted({int(d) % ndim for d in dim})
+    red_set = set(red)
+    keep = [d for d in range(ndim) if d not in red_set]
+
+    N = 1
+    for d in red:
+        N *= shape[d]
+
+    out = torch.empty_like(x)
+    if out.numel() == 0:
+        return out
+    gv = grad_var.contiguous().reshape(-1)
+    gm = grad_mean.contiguous().reshape(-1)
+
+    corr = 1.0 if correction is None else float(correction)
+    acc64 = x.dtype == torch.float64
+    degen = dim is None and (N - corr) <= 0
+
+    # View layouts with holes or stride 0 get dense copies so strides are valid.
+    if x.stride() != out.stride():
+        x = x.contiguous()
+        out = torch.empty_like(x)
+
+    p = len(red)
+    if x.is_contiguous() and red == list(range(ndim - p, ndim)):
+        block = _bwd_tile(N)
+        rows = out.numel() // N
+        _vm_bwd_row_kernel[(min(rows, _MAX_BWD_GRID),)](
+            x,
+            out,
+            gv,
+            gm,
+            N,
+            rows,
+            corr,
+            BLOCK_K=block,
+            EXACT=block == N,
+            I64=bool(out.numel() >= 2**31),
+            ACC64=acc64,
+            DEGEN=degen,
+            num_warps=4,
+        )
+        return out
+
+    keep_shape = tuple(shape[d] for d in reversed(keep))
+    keep_stride = tuple(x.stride(d) for d in reversed(keep))
+    red_shape = tuple(shape[d] for d in red)
+    red_stride = tuple(x.stride(d) for d in red)
+    groups = out.numel() // N
+
+    _vm_bwd_gen_kernel[(min(groups, _MAX_BWD_GRID),)](
+        x,
+        out,
+        gv,
+        gm,
+        N,
+        groups,
+        corr,
+        BLOCK_K=_bwd_tile(N) if N <= 1024 else 1024,
+        NKEEP=len(keep),
+        NRED=len(red),
+        KEEP_SHAPE=keep_shape,
+        KEEP_STRIDE=keep_stride,
+        RED_SHAPE=red_shape,
+        RED_STRIDE=red_stride,
+        ACC64=acc64,
+        DEGEN=degen,
+        num_warps=4,
+    )
+    return out
