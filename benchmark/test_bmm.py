@@ -297,92 +297,27 @@ def test_bmm_w8a8_fp8():
     bench.run()
 
 
-def _hopper_attention_product_inputs(d):
-    def rnd(*shape):
-        return torch.randn(shape, device=d, dtype=torch.float32)
-
-    return (rnd(8, 1025, 64), rnd(8, 1025, 64).transpose(1, 2))
-
-
 @pytest.mark.bmm
-def test_hopper_attention_product():
+def test_hopper_attention_product(monkeypatch):
+    if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
+        pytest.skip("requires NVIDIA CUDA")
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
     if (
-        not torch.cuda.is_available()
-        or torch.cuda.get_device_properties(0).major != 9
-        or torch.cuda.get_device_properties(0).multi_processor_count != 132
+        props.major != 9
+        or props.multi_processor_count != 132
         or triton.__version__ not in ("3.2.0", "3.6.0", "3.7.1")
     ):
         pytest.skip("requires validated H100 stack")
-    from flag_gems.runtime.backend._nvidia.hopper.ops.bmm import (
-        try_attention_product as fn,
-    )
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", True)
 
-    from .base import Benchmark
+    class HopperBmm(base.Benchmark):
+        def get_input_iter(self, dtype):
+            yield from _input_fn(8, 1025, 1025, 64, dtype, self.device, True)
+            yield from _input_fn(16, 2049, 64, 2049, dtype, self.device, False)
+            x = torch.randn(8, 128, 1024, device=self.device, dtype=dtype)
+            w = torch.randn(3072, 1024, device=self.device, dtype=dtype)
+            yield x.transpose(0, 1), w.T.expand(128, -1, -1)
 
-    prev = torch.backends.cuda.matmul.allow_tf32
-    try:
-        torch.backends.cuda.matmul.allow_tf32 = True
-        d = flag_gems.device
-        args = _hopper_attention_product_inputs(d)
-
-        if fn(*args) is None:
-            pytest.skip("unsupported specialization")
-
-        class Target(Benchmark):
-            def get_input_iter(self, dtype):
-                yield args
-                a = torch.randn((16, 2049, 2049), device=d, dtype=dtype)
-                v = torch.randn((16, 2049, 64), device=d, dtype=dtype)
-                yield a, v
-
-        bench = Target(
-            op_name="bmm", torch_op=torch.bmm, dtypes=[torch.float32], is_inplace=False
-        )
-        bench.set_gems(flag_gems.bmm)
-        bench.run()
-    finally:
-        torch.backends.cuda.matmul.allow_tf32 = prev
-
-
-def _hopper_shared_projection_inputs(d):
-    def rnd(*shape):
-        return torch.randn(shape, device=d, dtype=torch.float32)
-
-    return (rnd(8, 128, 1024).transpose(0, 1), rnd(3072, 1024).T.expand(128, -1, -1))
-
-
-@pytest.mark.bmm
-def test_hopper_shared_projection():
-    if (
-        not torch.cuda.is_available()
-        or torch.cuda.get_device_properties(0).major != 9
-        or torch.cuda.get_device_properties(0).multi_processor_count != 132
-        or triton.__version__ not in ("3.2.0", "3.6.0", "3.7.1")
-    ):
-        pytest.skip("requires validated H100 stack")
-    from flag_gems.runtime.backend._nvidia.hopper.ops.bmm import (
-        try_shared_projection as fn,
-    )
-
-    from .base import Benchmark
-
-    prev = torch.backends.cuda.matmul.allow_tf32
-    try:
-        torch.backends.cuda.matmul.allow_tf32 = True
-        d = flag_gems.device
-        args = _hopper_shared_projection_inputs(d)
-
-        if fn(*args) is None:
-            pytest.skip("unsupported specialization")
-
-        class Target(Benchmark):
-            def get_input_iter(self, dtype):
-                yield args
-
-        bench = Target(
-            op_name="bmm", torch_op=torch.bmm, dtypes=[torch.float32], is_inplace=False
-        )
-        bench.set_gems(flag_gems.bmm)
-        bench.run()
-    finally:
-        torch.backends.cuda.matmul.allow_tf32 = prev
+    HopperBmm(
+        op_name="bmm", torch_op=torch.bmm, gems_op=flag_gems.bmm, dtypes=[torch.float32]
+    ).run()
