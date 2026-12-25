@@ -267,6 +267,17 @@ def test_not_equal_scalar_spec_float(shape, dtype, param):
     # Spec type-5 params through the scalar entry point: nan != nan is True
     # on both sides, so equal_nan must be set for the nan scalar.
     _, scalar = param
+    # The native torch_npu scalar path aborts (SIGABRT, no Python traceback)
+    # for a float16 tensor compared against exactly INT32_MIN, in torch_npu's
+    # own scalar promotion and before FlagGems is called.  bf16/fp32, every
+    # integer dtype and float16 vs INT32_MIN+1 all work, and the same call on
+    # CPU returns normally.  Skip it rather than take the module down.
+    if (
+        flag_gems.vendor_name == "ascend"
+        and dtype == torch.float16
+        and (scalar == -(2**31))
+    ):
+        pytest.skip("torch_npu aborts on float16 vs INT32_MIN (upstream bug)")
     inp1 = spec_float_input(dtype, shape, -1.0, 1.0)
     ref_inp1 = utils.to_reference(inp1)
 
