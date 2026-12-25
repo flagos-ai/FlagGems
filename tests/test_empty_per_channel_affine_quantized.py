@@ -41,6 +41,11 @@ from . import accuracy_utils as utils
 
 IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
+_ASCEND_UNSUPPORTED = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="torch_npu has no Quantizednpu kernel for aten::_empty_per_channel_affine_quantized",
+)
+
 pytestmark = [pytest.mark.empty_per_channel_affine_quantized]
 
 _QUANTIZED_DTYPES = [torch.quint8, torch.qint8, torch.qint32]
@@ -109,6 +114,7 @@ def _assert_matches_reference(res, ref, *, size, dtype, axis, scales, zero_point
     assert int_repr.device == res.device
 
 
+@_ASCEND_UNSUPPORTED
 @pytest.mark.skipif(
     flag_gems.vendor_name == "enflame",
     reason="GCU400: fp64 cases are skipped; quantized scales/zero_points need fp64 device tensors",
@@ -152,6 +158,7 @@ def test_empty_per_channel_affine_quantized(shape, dtype):
     assert res_out.qscheme() == torch.per_channel_affine
 
 
+@_ASCEND_UNSUPPORTED
 @pytest.mark.skipif(
     flag_gems.vendor_name == "enflame",
     reason="GCU400: fp64 cases are skipped; quantized scales/zero_points need fp64 device tensors",
@@ -187,6 +194,7 @@ def test_empty_per_channel_affine_quantized_axis(axis):
     )
 
 
+@_ASCEND_UNSUPPORTED
 @pytest.mark.skipif(
     flag_gems.vendor_name == "enflame",
     reason="GCU400: fp64 cases are skipped; quantized scales/zero_points need fp64 device tensors",
@@ -242,6 +250,7 @@ def test_empty_per_channel_affine_quantized_device_default_cpu():
     assert tuple(res_out.shape) == shape
 
 
+@_ASCEND_UNSUPPORTED
 @pytest.mark.skipif(
     flag_gems.vendor_name == "enflame",
     reason="GCU400: fp64 cases are skipped; quantized scales/zero_points need fp64 device tensors",
@@ -359,6 +368,8 @@ if IS_KUNLUNXIN:
     @pytest.mark.parametrize("n_channels", [64, 128])
     @pytest.mark.parametrize("scales_dtype", [torch.float64, torch.float32])
     def test_empty_per_channel_affine_quantized_small_scale(n_channels, scales_dtype):
+        if utils.TO_CPU:
+            pytest.skip("reference-device suite; skipped under --ref=cpu")
         shape = (4, n_channels)
         scales = _scales(n_channels, flag_gems.device, dtype=scales_dtype)
         zero_points = _zero_points(n_channels, flag_gems.device)
