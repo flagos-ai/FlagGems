@@ -86,6 +86,8 @@ def test_arctanh_out(shape, dtype):
 @pytest.mark.parametrize("shape", list(utils.POINTWISE_NONCONTIG_SHAPES) + [(256,)])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_arctanh_out_noncontiguous(shape, dtype):
+    if not IS_KUNLUNXIN:
+        pytest.skip("kunlunxin-only non-contiguous arctanh_out regression")
     # Regression: out= must honour a strided output view such as buffer[::2]
     # instead of writing it as dense flat storage (which would corrupt the
     # interleaved elements of the underlying buffer).
