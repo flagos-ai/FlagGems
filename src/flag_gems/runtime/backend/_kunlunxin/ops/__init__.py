@@ -26,9 +26,11 @@ from ._cholesky_solve_helper import _cholesky_solve_helper
 from ._compute_linear_combination import _compute_linear_combination
 from ._compute_linear_combination_out import _compute_linear_combination_out
 from ._conj import _conj  # noqa: F401
+from ._convert_weight_to_int4pack import _convert_weight_to_int4pack  # noqa: F401
 from ._convolution_mode import _convolution_mode  # noqa: F401
 from ._ctc_loss import _ctc_loss, _ctc_loss_out
 from ._ctc_loss_backward import _ctc_loss_backward, _ctc_loss_backward_out
+from ._cummax_helper import _cummax_helper
 from ._dirichlet_grad import _dirichlet_grad, _dirichlet_grad_into  # noqa: F401
 from ._dyn_quant_pack_4bit_weight import _dyn_quant_pack_4bit_weight
 from ._embedding_bag_dense_backward import _embedding_bag_dense_backward
@@ -206,6 +208,7 @@ from ._native_batch_norm_legit import (
 )
 from ._native_batch_norm_legit_no_training import _native_batch_norm_legit_no_training
 from ._neg_view_copy import _neg_view_copy, _neg_view_copy_out
+from ._nested_select_backward import _nested_select_backward  # noqa: F401
 from ._nested_tensor_from_mask_left_aligned import (  # noqa: F401
     _nested_tensor_from_mask_left_aligned,
 )
@@ -288,6 +291,9 @@ from ._validate_compressed_sparse_indices import (  # noqa: F401
 from ._validate_sparse_bsc_tensor_args import (  # noqa: F401
     _validate_sparse_bsc_tensor_args,
 )
+from ._validate_sparse_bsr_tensor_args import (  # noqa: F401
+    _validate_sparse_bsr_tensor_args,
+)
 from ._validate_sparse_compressed_tensor_args import (  # noqa: F401
     _validate_sparse_compressed_tensor_args,
 )
@@ -337,8 +343,8 @@ from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out  # noqa: F401
 from .addmm_ import addmm_
 from .addmm_activation import _addmm_activation
 from .addmm_activation_out import _addmm_activation_out
-from .addmv import addmv, addmv_, addmv_out  # noqa: F401
-from .addr import addr
+from .addmv import addmv, addmv_, addmv_backward, addmv_out  # noqa: F401
+from .addr import addr, addr_backward
 from .addr_ import addr_
 from .affine_grid_generator import affine_grid_generator  # noqa: F401
 from .affine_grid_generator_backward import affine_grid_generator_backward  # noqa: F401
@@ -512,6 +518,10 @@ from .cov import cov
 from .cudnn_batch_norm import cudnn_batch_norm  # noqa: F401
 from .cudnn_batch_norm_backward import cudnn_batch_norm_backward  # noqa: F401
 from .cudnn_convolution import cudnn_convolution  # noqa: F401
+from .cudnn_convolution_add_relu import (  # noqa: F401
+    cudnn_convolution_add_relu,
+    cudnn_convolution_add_relu_out,
+)
 from .cudnn_convolution_relu import (  # noqa: F401
     cudnn_convolution_relu,
     cudnn_convolution_relu_out,
@@ -609,6 +619,7 @@ from .feature_alpha_dropout import feature_alpha_dropout
 from .feature_alpha_dropout_ import feature_alpha_dropout_
 from .feature_dropout import feature_dropout, feature_dropout_
 from .fft_ifftshift import fft_ifftshift
+from .fft_irfftn import fft_irfftn  # noqa: F401
 from .fft_rfft import fft_rfft  # noqa: F401
 from .fill import (
     fill_scalar,
@@ -744,6 +755,7 @@ from .infinitely_differentiable_gelu_backward import (
     infinitely_differentiable_gelu_backward,
 )
 from .int_mm import int_mm, int_mm_out  # noqa: F401
+from .int_repr import int_repr
 from .inverse import inverse
 from .ior_scalar import ior_scalar
 from .ior_tensor import ior_tensor
@@ -1087,7 +1099,7 @@ from .smooth_l1_loss import smooth_l1_loss, smooth_l1_loss_backward, smooth_l1_l
 from .soft_margin_loss import soft_margin_loss, soft_margin_loss_out  # noqa: F401
 from .soft_margin_loss_backward import soft_margin_loss_backward
 from .softmax import softmax, softmax_backward, softmax_backward_out, softmax_out
-from .softplus import softplus, softplus_backward
+from .softplus import softplus, softplus_backward, softplus_backward_out
 from .softshrink import softshrink, softshrink_out
 from .sort import sort, sort_stable
 from .sparse_broadcast_to_copy import sparse_broadcast_to_copy  # noqa: F401
@@ -1443,12 +1455,14 @@ __all__ = [
     "_compute_linear_combination_out",
     "_conj",
     "_conv_depthwise2d",
+    "_convert_weight_to_int4pack",
     "_convolution_double_backward",
     "_convolution_mode",
     "_ctc_loss",
     "_ctc_loss_backward",
     "_ctc_loss_backward_out",
     "_ctc_loss_out",
+    "_cummax_helper",
     "_dyn_quant_pack_4bit_weight",
     "_embedding_bag",
     "_embedding_bag_dense_backward",
@@ -1593,6 +1607,7 @@ __all__ = [
     "_native_batch_norm_legit_out",
     "_neg_view_copy",
     "_neg_view_copy_out",
+    "_nested_select_backward",
     "_nested_tensor_from_mask",
     "_nested_tensor_from_mask_left_aligned",
     "_nested_tensor_from_tensor_list",
@@ -1653,6 +1668,7 @@ __all__ = [
     "_upsample_nearest_exact3d_backward_grad_input",
     "_validate_compressed_sparse_indices",
     "_validate_sparse_bsc_tensor_args",
+    "_validate_sparse_bsr_tensor_args",
     "_validate_sparse_compressed_tensor_args",
     "_validate_sparse_coo_tensor_args",
     "_validate_sparse_csc_tensor_args",
@@ -1694,9 +1710,11 @@ __all__ = [
     "addmm_out",
     "addmv",
     "addmv_",
+    "addmv_backward",
     "addmv_out",
     "addr",
     "addr_",
+    "addr_backward",
     "affine_grid_generator_backward",
     "alias_copy",
     "alias_copy_out",
@@ -1935,6 +1953,7 @@ __all__ = [
     "feature_dropout",
     "feature_dropout_",
     "fft_ifftshift",
+    "fft_irfftn",
     "fft_rfft",
     "fill_scalar",
     "fill_scalar_",
@@ -2055,6 +2074,7 @@ __all__ = [
     "indices_copy_out",
     "infinitely_differentiable_gelu_backward",
     "inplace_fused_experts",
+    "int_repr",
     "inverse",
     "ior_scalar",
     "ior_tensor",
@@ -2465,6 +2485,7 @@ __all__ = [
     "softmax_out",
     "softplus",
     "softplus_backward",
+    "softplus_backward_out",
     "softshrink",
     "softshrink_out",
     "sort",
@@ -2912,6 +2933,38 @@ def _patch_cumsum_backward_ops_module():
 _patch_cumsum_backward_ops_module()
 
 
+# --- Route aten::upsample_bilinear2d_backward.grad_input to Gems ----------------
+# The native XPU kernel rejects a mismatched ``grad_input`` dtype with a
+# torch_xmlir ``ValueError: Check failed, expected dtype Float but got dtype
+# Half`` where the ATen contract (and the FlagGems wrapper) raises
+# ``RuntimeError``.  Registering the Gems wrapper for the CUDA dispatch key at
+# import time makes the op follow the ATen error contract both inside and
+# outside ``use_gems()`` scopes; ``use_gems()`` re-registers the same function
+# for the same key, so there is no conflict.
+_upsample_bilinear2d_backward_aten_lib = None
+
+
+def _patch_upsample_bilinear2d_backward_aten():
+    global _upsample_bilinear2d_backward_aten_lib
+    if _upsample_bilinear2d_backward_aten_lib is not None:
+        return
+
+    import torch
+
+    from flag_gems.ops.upsample_bilinear2d_backward import (
+        upsample_bilinear2d_backward_grad_input as _gems_grad_input,
+    )
+
+    _upsample_bilinear2d_backward_aten_lib = torch.library.Library("aten", "IMPL")
+    _upsample_bilinear2d_backward_aten_lib.impl(
+        "upsample_bilinear2d_backward.grad_input",
+        _gems_grad_input,
+        "CUDA",
+        allow_override=True,
+    )
+
+
+_patch_upsample_bilinear2d_backward_aten()
 # Kunlunxin has no vendor FFT library, so point the STFT path at the Triton
 # direct-DFT engine.  Imported and executed here (not at package import) so the
 # shared flag_gems.ops.stft module, when already imported, can be patched too.
