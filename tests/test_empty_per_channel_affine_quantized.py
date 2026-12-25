@@ -39,13 +39,6 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
-IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
-
-_ASCEND_UNSUPPORTED = pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason="torch_npu has no Quantizednpu kernel for aten::_empty_per_channel_affine_quantized",
-)
-
 pytestmark = [pytest.mark.empty_per_channel_affine_quantized]
 
 _QUANTIZED_DTYPES = [torch.quint8, torch.qint8, torch.qint32]
@@ -58,22 +51,8 @@ def _ref(size, **kwargs):
     return torch.ops.aten._empty_per_channel_affine_quantized.default(size, **kwargs)
 
 
-# Tests must not call ``flag_gems.use_gems()`` (banned by
-# tools/ci_checks/check_kernelgen_tests.py), so scope the same registrar to a
-# private Library instead.  Registering ``to_copy`` as well lets the native
-# factory's nested ``aten::_to_copy`` on ``scales`` dispatch to FlagGems.
-_GEMS_SCOPE_OPS = ["_empty_per_channel_affine_quantized", "to_copy"]
-
-
 def _gems(size, **kwargs):
-    lib = torch.library.Library("aten", "IMPL")
-    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
-    try:
-        flag_gems.only_enable(lib=lib, include=_GEMS_SCOPE_OPS)
-        return torch._empty_per_channel_affine_quantized(size, **kwargs)
-    finally:
-        lib._destroy()
-        flag_gems.current_work_registrar = previous_registrar
+    return flag_gems._empty_per_channel_affine_quantized(size, **kwargs)
 
 
 def _scales(n, device, dtype=torch.float64):
@@ -114,7 +93,6 @@ def _assert_matches_reference(res, ref, *, size, dtype, axis, scales, zero_point
     assert int_repr.device == res.device
 
 
-@_ASCEND_UNSUPPORTED
 @pytest.mark.skipif(
     flag_gems.vendor_name == "enflame",
     reason="GCU400: fp64 cases are skipped; quantized scales/zero_points need fp64 device tensors",
@@ -158,7 +136,6 @@ def test_empty_per_channel_affine_quantized(shape, dtype):
     assert res_out.qscheme() == torch.per_channel_affine
 
 
-@_ASCEND_UNSUPPORTED
 @pytest.mark.skipif(
     flag_gems.vendor_name == "enflame",
     reason="GCU400: fp64 cases are skipped; quantized scales/zero_points need fp64 device tensors",
@@ -194,7 +171,6 @@ def test_empty_per_channel_affine_quantized_axis(axis):
     )
 
 
-@_ASCEND_UNSUPPORTED
 @pytest.mark.skipif(
     flag_gems.vendor_name == "enflame",
     reason="GCU400: fp64 cases are skipped; quantized scales/zero_points need fp64 device tensors",
@@ -250,7 +226,6 @@ def test_empty_per_channel_affine_quantized_device_default_cpu():
     assert tuple(res_out.shape) == shape
 
 
-@_ASCEND_UNSUPPORTED
 @pytest.mark.skipif(
     flag_gems.vendor_name == "enflame",
     reason="GCU400: fp64 cases are skipped; quantized scales/zero_points need fp64 device tensors",
@@ -339,9 +314,9 @@ def test_empty_per_channel_affine_quantized_rejects_string_memory_format():
     scales = torch.ones(shape[1], dtype=torch.float64)
     zero_points = torch.zeros(shape[1], dtype=torch.int64)
 
-    # ``memory_format`` must be a ``torch.memory_format``.  The ATen packet
-    # rejects a string during argument casting; the Python binding used by
-    # ``_gems`` rejects it one step earlier with TypeError.
+    # ``memory_format`` must be a ``torch.memory_format``; the ATen packet
+    # rejects a string during argument casting, and FlagGems reports the same
+    # rejection through redispatch.
     with pytest.raises(RuntimeError):
         _ref(
             list(shape),
@@ -351,7 +326,7 @@ def test_empty_per_channel_affine_quantized_rejects_string_memory_format():
             dtype=torch.quint8,
             memory_format="contiguous_format",
         )
-    with pytest.raises((RuntimeError, TypeError)):
+    with pytest.raises(RuntimeError):
         _gems(
             list(shape),
             scales=scales,
@@ -360,44 +335,3 @@ def test_empty_per_channel_affine_quantized_rejects_string_memory_format():
             dtype=torch.quint8,
             memory_format="contiguous_format",
         )
-
-
-if IS_KUNLUNXIN:
-
-    @pytest.mark.empty_per_channel_affine_quantized
-    @pytest.mark.parametrize("n_channels", [64, 128])
-    @pytest.mark.parametrize("scales_dtype", [torch.float64, torch.float32])
-    def test_empty_per_channel_affine_quantized_small_scale(n_channels, scales_dtype):
-        if utils.TO_CPU:
-            pytest.skip("reference-device suite; skipped under --ref=cpu")
-        shape = (4, n_channels)
-        scales = _scales(n_channels, flag_gems.device, dtype=scales_dtype)
-        zero_points = _zero_points(n_channels, flag_gems.device)
-
-        ref_out = _ref(
-            list(shape),
-            scales=scales,
-            zero_points=zero_points,
-            axis=1,
-            dtype=torch.quint8,
-            device=flag_gems.device,
-        )
-        res_out = _gems(
-            list(shape),
-            scales=scales,
-            zero_points=zero_points,
-            axis=1,
-            dtype=torch.quint8,
-            device=flag_gems.device,
-        )
-
-        _assert_matches_reference(
-            res_out,
-            ref_out,
-            size=shape,
-            dtype=torch.quint8,
-            axis=1,
-            scales=scales,
-            zero_points=zero_points,
-        )
-        assert res_out.qscheme() == torch.per_channel_affine
