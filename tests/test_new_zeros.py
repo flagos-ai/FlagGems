@@ -373,7 +373,7 @@ def test_new_zeros_out_rejects_populated_compressed_buffer(layout):
         torch.ops.aten.new_zeros.out(src, (3, 3), out=ref_out)
     with pytest.raises(RuntimeError, match="same number of specified elements"):
         flag_gems.new_zeros_out(src, (3, 3), out=out)
-    torch.testing.assert_close(out.to_dense(), before)
+    utils.gems_assert_equal(out.to_dense(), before)
 
 
 @pytest.mark.new_zeros_out
@@ -391,7 +391,7 @@ def test_new_zeros_out_view_preserves_the_backing_buffer(gapped):
     assert result is out
     assert out.stride() == ref_out.stride()
     assert out.storage_offset() == ref_out.storage_offset()
-    torch.testing.assert_close(dev.cpu(), cpu, rtol=0, atol=0)
+    utils.gems_assert_equal(dev.cpu(), cpu)
 
 
 @pytest.mark.new_zeros_out
@@ -420,9 +420,9 @@ def test_new_zeros_out_lazy_complex_view(negative, conjugate):
     actual = flag_gems.new_zeros_out(src.to(gems_device), out.shape, out=out)
 
     assert actual is out
-    torch.testing.assert_close(dev.cpu(), cpu, rtol=0, atol=0)
-    torch.testing.assert_close(torch.signbit(dev.cpu().real), torch.signbit(cpu.real))
-    torch.testing.assert_close(torch.signbit(dev.cpu().imag), torch.signbit(cpu.imag))
+    utils.gems_assert_equal(dev.cpu(), cpu)
+    utils.gems_assert_equal(torch.signbit(dev.cpu().real), torch.signbit(cpu.real))
+    utils.gems_assert_equal(torch.signbit(dev.cpu().imag), torch.signbit(cpu.imag))
 
 
 @pytest.mark.new_zeros_out
