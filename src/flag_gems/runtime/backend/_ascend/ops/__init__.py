@@ -119,6 +119,7 @@ from .bucketize import bucketize
 from .cast_Short import cast_Short  # noqa: F401
 from .cat import cat, cat_out
 from .ceil_out import ceil_out
+from .chalf import chalf
 from .cholesky_solve import cholesky_solve, cholesky_solve_out
 from .choose_qparams_optimized import choose_qparams_optimized
 from .chunk_cat import chunk_cat
@@ -757,6 +758,7 @@ __all__ = [
     "cat",
     "cat_out",
     "ceil_out",
+    "chalf",
     "cholesky_solve",
     "cholesky_solve_out",
     "choose_qparams_optimized",
