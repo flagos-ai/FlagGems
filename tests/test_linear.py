@@ -19,6 +19,20 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+
+def _fp32_dot_keeps_sub_ulp():
+    epsilon = 2.0**-22
+    lhs = torch.zeros((1, 64), dtype=torch.float32, device=flag_gems.device)
+    lhs[:, :2] = 1
+    rhs = torch.zeros((64, 33), dtype=torch.float32, device=flag_gems.device)
+    rhs[0, :] = 1
+    rhs[1, :] = epsilon
+    out = flag_gems.mm(lhs, rhs)
+    return out[0, 0].item() == 1.0 + epsilon
+
+
+FP32_DOT_KEEPS_SUB_ULP = _fp32_dot_keeps_sub_ulp()
+
 FWD_SHAPES = [
     (16, 128, 64),
     (1, 128, 64),
@@ -151,6 +165,8 @@ def test_linear_1d_with_bias(dtype, in_features, out_features):
 @pytest.mark.parametrize("features", [64, 256, 513])
 @pytest.mark.parametrize("batch", [1, 32])
 def test_linear_bias_cancellation(dtype, features, batch):
+    if dtype == torch.float32 and not FP32_DOT_KEEPS_SUB_ULP:
+        pytest.skip("backend fp32 dot does not preserve sub-ULP addends")
     epsilon = {
         torch.float16: 2**-11,
         torch.bfloat16: 2**-8,

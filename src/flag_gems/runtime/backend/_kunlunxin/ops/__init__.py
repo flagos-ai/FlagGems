@@ -225,6 +225,7 @@ from ._pdist_backward import _pdist_backward
 from ._pdist_forward import _pdist_forward, pdist
 from ._prelu_kernel import _prelu_kernel  # noqa: F401
 from ._prelu_kernel_backward import _prelu_kernel_backward  # noqa: F401
+from ._rowwise_prune import _rowwise_prune  # noqa: F401
 from ._scaled_dot_product_efficient_attention import (
     _scaled_dot_product_efficient_attention,
 )
@@ -475,6 +476,7 @@ from .col2im import col2im
 from .col_indices_copy import col_indices_copy, col_indices_copy_out
 from .column_stack import column_stack, column_stack_out
 from .concatenate import concatenate
+from .conj import conj
 from .conj_physical import conj_physical
 from .conj_physical_ import conj_physical_  # noqa: F401
 from .conj_physical_backward_ import conj_physical_backward_
@@ -1088,6 +1090,7 @@ from .softmax import softmax, softmax_backward, softmax_backward_out, softmax_ou
 from .softplus import softplus, softplus_backward
 from .softshrink import softshrink, softshrink_out
 from .sort import sort, sort_stable
+from .sparse_broadcast_to_copy import sparse_broadcast_to_copy  # noqa: F401
 from .sparse_bsc_tensor_unsafe import sparse_bsc_tensor_unsafe  # noqa: F401
 from .sparse_compressed_tensor import sparse_compressed_tensor  # noqa: F401
 from .sparse_coo_tensor import sparse_coo_tensor  # noqa: F401
@@ -1606,6 +1609,7 @@ __all__ = [
     "_pdist_forward",
     "_resize_output",
     "_resize_output_",
+    "_rowwise_prune",
     "_safe_softmax",
     "_scaled_dot_product_efficient_attention",
     "_scaled_dot_product_fused_attention_overrideable",
@@ -1822,6 +1826,7 @@ __all__ = [
     "column_stack",
     "column_stack_out",
     "concatenate",
+    "conj",
     "conj_physical",
     "conj_physical_backward_",
     "constant_pad_nd",
@@ -2464,6 +2469,7 @@ __all__ = [
     "softshrink_out",
     "sort",
     "sort_stable",
+    "sparse_broadcast_to_copy",
     "sparse_coo_tensor",
     "sparse_coo_tensor_with_dims_and_tensors",
     "sparse_coo_tensor_with_dims_and_tensors_backward",
