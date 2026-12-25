@@ -706,6 +706,16 @@ def hopper_tf32(monkeypatch):
     monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", True)
 
 
+def _attention_reference(x):
+    ref = utils.to_reference(x)
+    if not cfg.TO_CPU:
+        return ref
+    # CPU bmm has no TF32 mode. Round the finite test inputs to 11 significant
+    # bits independently of the kernel, then accumulate in double precision.
+    mantissa, exponent = torch.frexp(ref.double())
+    return torch.ldexp(torch.round(mantissa * 2048), exponent - 11)
+
+
 @pytest.mark.bmm
 def test_hopper_attention_product(caplog, hopper_tf32):
     from flag_gems.runtime.backend._nvidia.hopper.ops.bmm import (
@@ -718,16 +728,16 @@ def test_hopper_attention_product(caplog, hopper_tf32):
     assert fn(q, k) is not None
     assert fn(q[:, :1024], k[:, :, :1024]) is None
     s = flag_gems.bmm(q, k)
-    utils.gems_assert_close(s, torch.bmm(q, k), torch.float32, reduce_dim=64)
+    ref_s = torch.bmm(_attention_reference(q), _attention_reference(k))
+    utils.gems_assert_close(s, ref_s, torch.float32, reduce_dim=64)
     v = q.clone()
-    utils.gems_assert_close(
-        flag_gems.bmm(s, v), torch.bmm(s, v), torch.float32, reduce_dim=1025
-    )
+    ref_av = torch.bmm(_attention_reference(s), _attention_reference(v))
+    utils.gems_assert_close(flag_gems.bmm(s, v), ref_av, torch.float32, reduce_dim=1025)
     output = torch.full_like(v, float("nan"))
     ver = output._version
     assert fn(s, v, out=output) is output
     assert output._version == ver + 1
-    utils.gems_assert_close(output, torch.bmm(s, v), torch.float32, reduce_dim=1025)
+    utils.gems_assert_close(output, ref_av, torch.float32, reduce_dim=1025)
     output.fill_(float("nan"))
     ver = output._version
     caplog.clear()
@@ -736,7 +746,7 @@ def test_hopper_attention_product(caplog, hopper_tf32):
     if os.getenv("FLAGGEMS_REPRO_MODE") == "flag_gems_dispatch":
         assert "GEMS_NVIDIA_HOPPER BMM_OUT" in caplog.messages
     assert output._version == ver + 1
-    utils.gems_assert_close(output, torch.bmm(s, v), torch.float32, reduce_dim=1025)
+    utils.gems_assert_close(output, ref_av, torch.float32, reduce_dim=1025)
     snapshot = v.clone()
     assert fn(s, v, out=v) is None and torch.equal(v, snapshot)
     assert fn(s, v, out=output[:, :-1]) is None
@@ -757,15 +767,17 @@ def test_hopper_shared_projection(hopper_tf32):
     w = torch.randn(3072, 1024, device=d).T.expand(128, -1, -1)
     assert fn(x, w) is not None
     assert fn(x, w.detach().requires_grad_()) is None
+    ref_w = utils.to_reference(w[0]).expand_as(w)
     for u in [x, x.contiguous()]:
         u = u.detach().requires_grad_()
         y = flag_gems.bmm(u, w)
-        ref = torch.bmm(u, w)
+        ref_u = utils.to_reference(u)
+        ref = torch.bmm(ref_u, ref_w)
         utils.gems_assert_close(y, ref, torch.float32, reduce_dim=1024)
         g = torch.randn_like(y)
         utils.gems_assert_close(
             torch.autograd.grad(y, u, g)[0],
-            torch.autograd.grad(ref, u, g)[0],
+            torch.autograd.grad(ref, ref_u, utils.to_reference(g))[0],
             torch.float32,
             reduce_dim=3072,
         )
