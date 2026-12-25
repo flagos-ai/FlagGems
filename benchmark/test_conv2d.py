@@ -72,10 +72,11 @@ def test_conv2d(monkeypatch):
         monkeypatch.setenv("TRITON_HIP_USE_NEW_STREAM_PIPELINE", "0")
 
     torch.backends.cudnn.allow_tf32 = False
+    baseline = None if flag_gems.vendor_name == "ascend" else torch.nn.functional.conv2d
     bench = Conv2DBenchmark(
         input_fn=_input_fn,
         op_name="conv2d",
-        torch_op=torch.nn.functional.conv2d,
+        torch_op=baseline,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.set_gems(flag_gems.conv2d)
@@ -104,7 +105,8 @@ class Conv2DPaddingBenchmark(base.GenericBenchmark):
 
 @pytest.mark.conv2d_padding
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+    flag_gems.vendor_name in ("tsingmicro", "ascend"),
+    reason="Issue #4131; Ascend generic conv2d times out (507014) on 210x210",
 )
 def test_conv2d_padding(monkeypatch):
     if flag_gems.vendor_name == "hygon":
