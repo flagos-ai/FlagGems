@@ -90,6 +90,9 @@ class HistogramddBenchmark(base.GenericBenchmark):
     # No speedup column: the baseline is CPU-only, so the ratio would compare two
     # different devices. See the module docstring above.
     DEFAULT_METRICS = ["latency_base", "latency"]
+    # The baseline is a CPU-only aten op (no device kernel), so --kernel-check
+    # must profile the FlagGems candidate instead.
+    cpu_only_baseline = True
 
     def set_shapes(self, shape_file_path=None):
         # Override the default (gigabyte-scale) shapes with point-cloud sizes

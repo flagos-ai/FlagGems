@@ -10,48 +10,6 @@ import triton.language as tl
 if not hasattr(torch, "float8_e8m0fnu"):
     torch.float8_e8m0fnu = torch.float8_e4m3fn
 
-# Harness JSON-compat shim.  The FlagGems correctness suite parametrizes ord
-# with float("inf")/float("-inf"); the installed record plugin
-# (flaggems_tests/conftest.py) writes those raw values as "Infinity" tokens
-# into the accuracy report, and the eval service's JSON response encoder
-# (allow_nan=False) then crashes with "Out of range float values are not JSON
-# compliant".  This shim sanitizes non-finite floats to their string spellings
-# in the pytest subprocess's JSON writes only (the server-side ABI import does
-# not have pytest in sys.modules, so it is untouched).  It never alters any
-# computed value, tolerance check, or measurement.
-import json as _json
-import sys as _sys
-
-
-def _sanitize_json(o):
-    if isinstance(o, float):
-        if o != o:
-            return "nan"
-        if o == float("inf"):
-            return "inf"
-        if o == float("-inf"):
-            return "-inf"
-        return o
-    if isinstance(o, dict):
-        return {k: _sanitize_json(v) for k, v in o.items()}
-    if isinstance(o, (list, tuple)):
-        return [_sanitize_json(v) for v in o]
-    return o
-
-
-if "pytest" in _sys.modules:
-    _orig_dump = _json.dump
-    _orig_dumps = _json.dumps
-
-    def _safe_dump(obj, fp, *args, **kwargs):
-        return _orig_dump(_sanitize_json(obj), fp, *args, **kwargs)
-
-    def _safe_dumps(obj, *args, **kwargs):
-        return _orig_dumps(_sanitize_json(obj), *args, **kwargs)
-
-    _json.dump = _safe_dump
-    _json.dumps = _safe_dumps
-
 
 # ---------------------------------------------------------------------------
 # Kernel A: reduce over the LAST dim (contiguous rows), S == 1.
