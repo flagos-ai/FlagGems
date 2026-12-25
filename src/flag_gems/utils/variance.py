@@ -37,6 +37,40 @@ def check_variance_dtype(dtype, op):
     raise RuntimeError(f"{op}: Unsupported dtype {dtype}")
 
 
+def std_backward_contract(count, ndim, dim, dims, correction, is_complex):
+    """Return the denominator and existing exceptional backward launch rules."""
+    effective = 1.0 if correction is None else correction
+    dof = count - effective
+    empty_dims = ndim != 0 and isinstance(dim, (tuple, list)) and len(dim) == 0
+    explicit_dims = ndim != 0 and dim is not None and not empty_dims
+    if empty_dims:
+        # ATen distinguishes dim=[] from dim=None in the backward formula.
+        denominator = 1.0 if effective == 0 else 1.0 - effective
+    elif explicit_dims and not is_complex and dof < 0:
+        # Real explicit-axis backward uses the signed denominator. When
+        # dof < 0 and std is Inf, finite gradients are zero; at dof == 0
+        # they are NaN. Do not clamp these distinct cases to the same zero.
+        denominator = dof
+    else:
+        denominator = max(0.0, dof)
+    # Preserve the existing complex degenerate rule; the real signed
+    # denominator follows its own independently verified ATen contract.
+    zero_std_grad = (
+        is_complex
+        and explicit_dims
+        and bool(dims)
+        and dims[-1] == ndim - 1
+        and dof <= 0
+    )
+    explicit_negative_dof = not is_complex and explicit_dims and dof < 0
+    return (
+        denominator,
+        empty_dims and effective == 1.0,
+        zero_std_grad,
+        explicit_negative_dof,
+    )
+
+
 @triton.jit
 def welford_combine(mean_x, count_x, M_x, mean_y, count_y, M_y):
     """Merge Welford partials using Chan's formula and empty identities."""

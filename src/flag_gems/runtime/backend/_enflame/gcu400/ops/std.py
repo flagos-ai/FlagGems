@@ -29,6 +29,7 @@ from flag_gems.utils.shape_utils import can_use_int32_index
 from flag_gems.utils.variance import (
     check_variance_dtype,
     sqrt_variance,
+    std_backward_contract,
     variance_shift,
     welford_combine,
 )
@@ -577,6 +578,7 @@ def _std_backward_kernel(
     HAS_GRAD_STD: tl.constexpr,
     HAS_GRAD_MEAN: tl.constexpr,
     NATIVE_EMPTY_DIM_CORRECTION_ONE: tl.constexpr,
+    PROPAGATE_EMPTY_DIM_NAN: tl.constexpr,
     ZERO_STD_GRAD: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -607,8 +609,14 @@ def _std_backward_kernel(
             grad_std_value = tl.load(grad_std + grad_std_offset, mask=mask, other=0)
             delta = x_value.to(compute_dtype) - mean_value.to(compute_dtype)
             if NATIVE_EMPTY_DIM_CORRECTION_ONE:
+                invalid_delta = delta == 0
+                if PROPAGATE_EMPTY_DIM_NAN:
+                    std_value = tl.load(std + std_offset, mask=mask, other=0)
+                    invalid_delta = (
+                        invalid_delta | (delta != delta) | (std_value != std_value)
+                    )
                 std_part = tl.where(
-                    delta == 0,
+                    invalid_delta,
                     float("nan"),
                     tl.where(delta > 0, float("inf"), -float("inf"))
                     * grad_std_value.to(compute_dtype),
@@ -698,6 +706,7 @@ def _std_backward_impl(
             HAS_GRAD_STD=grad_std is not None,
             HAS_GRAD_MEAN=grad_mean is not None,
             NATIVE_EMPTY_DIM_CORRECTION_ONE=native_empty_dim_correction_one,
+            PROPAGATE_EMPTY_DIM_NAN=native_empty_dim_correction_one and not is_complex,
             ZERO_STD_GRAD=zero_std_grad,
             BLOCK=256,
         )
@@ -715,28 +724,13 @@ class _Std(torch.autograd.Function):
         n = 1
         for d in dims:
             n *= x.shape[d]
-        effective_correction = 1.0 if correction is None else correction
-        ctx.denominator = max(0.0, n - effective_correction)
-        # ATen's empty-dim backward uses 1 - correction as the denominator
-        # (with correction=0 treated as 1), rather than N - correction.
-        if x.ndim != 0 and isinstance(dim, (tuple, list)) and len(dim) == 0:
-            ctx.denominator = (
-                1.0 if effective_correction == 0 else 1.0 - effective_correction
-            )
+        (
+            ctx.denominator,
+            ctx.native_empty_dim_correction_one,
+            ctx.zero_std_grad,
+            _,
+        ) = std_backward_contract(n, x.ndim, dim, dims, correction, x.is_complex())
         ctx.keep_shape = [1 if d in dims else size for d, size in enumerate(x.shape)]
-        ctx.native_empty_dim_correction_one = (
-            x.ndim != 0
-            and isinstance(dim, (tuple, list))
-            and len(dim) == 0
-            and effective_correction == 1.0
-        )
-        ctx.zero_std_grad = (
-            dim is not None
-            and not (isinstance(dim, (tuple, list)) and len(dim) == 0)
-            and bool(dims)
-            and dims[-1] == x.ndim - 1
-            and n - effective_correction <= 0
-        )
         std, mean = std_mean_correction(x, dims, correction=correction, keepdim=keepdim)
         ctx.save_for_backward(x, mean, std)
         return std

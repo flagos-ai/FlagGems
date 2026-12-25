@@ -173,12 +173,12 @@ def _make_input(shape, dtype, noncontiguous=False):
 
 def _reference_input(inp):
     inp = _without_names(inp)
-    if flag_gems.vendor_name == "ascend" and inp.dtype == getattr(
-        torch, "complex32", None
-    ):
-        # The NPU copy kernel rejects noncontiguous complex32 tensors. Copy
-        # their real components before constructing the high-precision reference.
-        components = utils.to_reference(torch.view_as_real(inp), upcast=True)
+    if flag_gems.vendor_name in ("ascend", "enflame") and inp.is_complex():
+        # Ascend's native std_mean rejects complex tensors. Enflame's native
+        # copy cannot promote complex32, and its public complex std_mean bridge
+        # invokes Gems itself. Independently compute the CPU FP64 reference from
+        # the actual represented real/imaginary components, including strided views.
+        components = torch.view_as_real(inp).cpu().to(torch.float64).contiguous()
         return torch.view_as_complex(components)
     return utils.to_reference(inp, upcast=True)
 
@@ -203,7 +203,15 @@ def _assert_std_mean(result, reference, dtype, *, equal_nan=False, atol=1e-4):
     result_std, result_mean = result
     reference_std, reference_mean = reference
     std_dtype = _std_dtype(dtype)
-    if IS_KUNLUNXIN and dtype.is_complex:
+    if flag_gems.vendor_name in ("ascend", "enflame") and dtype.is_complex:
+        expected_device = "npu" if flag_gems.vendor_name == "ascend" else "gcu"
+        assert result_std.device.type == result_mean.device.type == expected_device
+        result_std, reference_std = result_std.cpu(), reference_std.cpu()
+        result_mean = torch.view_as_complex(
+            torch.view_as_real(_without_names(result_mean)).cpu().contiguous()
+        )
+        reference_mean = reference_mean.cpu()
+    elif IS_KUNLUNXIN and dtype.is_complex:
         result_std, reference_std = result_std.cpu(), reference_std.cpu()
         result_mean, reference_mean = result_mean.cpu(), reference_mean.cpu()
 
@@ -804,4 +812,89 @@ def test_std_mean_backward_scalar_virtual_axis(dim, correction, keepdim, dtype):
     assert all(t.shape == torch.Size([]) and t.dtype == dtype for t in actual)
     for got, ref in zip(actual, expected):
         utils.gems_assert_equal(got.cpu(), ref, equal_nan=True)
+    utils.gems_assert_equal(grad.cpu(), want, equal_nan=True)
+
+
+@pytest.mark.std_mean_correction
+@pytest.mark.skipif(
+    not IS_KUNLUNXIN, reason="Kunlun vendor StdMean backward registration"
+)
+@pytest.mark.parametrize("shape,dim", [((), None), ((), [-1]), ((32769,), None)])
+def test_kunlun_std_mean_registered_backward(shape, dim, dispatch_through_gems):
+    if shape:
+        source = (torch.arange(shape[0], dtype=torch.float32) % 7 - 3) / 8
+    else:
+        source = torch.tensor(3.25, dtype=torch.float32)
+    reference = source.double().requires_grad_()
+    expected = torch.std_mean(reference, dim=dim, correction=0)
+    (want,) = torch.autograd.grad(
+        expected, reference, tuple(torch.ones_like(t) for t in expected)
+    )
+
+    x = source.to(flag_gems.device).requires_grad_()
+    with dispatch_through_gems("std_mean_correction", "std_mean.correction"):
+        actual = torch.ops.aten.std_mean.correction(x, dim=dim, correction=0)
+        assert type(actual[0].grad_fn).__name__ == "_StdMeanBackward"
+        assert actual[0].grad_fn is actual[1].grad_fn
+        (grad,) = torch.autograd.grad(
+            actual, x, tuple(torch.ones_like(t) for t in actual)
+        )
+    for got, ref in zip((*actual, grad), (*expected, want)):
+        assert got.shape == ref.shape and got.dtype == source.dtype
+        utils.gems_assert_close(got.cpu(), ref, source.dtype)
+
+
+@pytest.mark.std_mean_backward
+@pytest.mark.std_mean_correction
+@pytest.mark.std_mean
+@pytest.mark.parametrize("dim,count", [(0, 2), (-1, 4), ((0, 2), 8), (None, 32)])
+@pytest.mark.parametrize("extra_correction", [0, 1])
+def test_std_mean_backward_real_degenerate_dof(dim, count, extra_correction):
+    # Dyadic pairs and a two-row shift keep each expected mean exact,
+    # while every selected reduction has nonzero variance.
+    source = torch.tensor([1.0, -1.0]).repeat(16).reshape(2, 4, 4)
+    source = source + torch.arange(2).reshape(2, 1, 1)
+    reference = source.clone().requires_grad_()
+    x = source.to(flag_gems.device).requires_grad_()
+    correction = count + extra_correction
+    expected = torch.std_mean(reference, dim=dim, correction=correction)
+    actual = flag_gems.std_mean_correction(x, dim=dim, correction=correction)
+    assert all(t.dtype == source.dtype for t in actual)
+    for index in (0, 1):
+        utils.gems_assert_equal(actual[index].cpu(), expected[index], equal_nan=True)
+    # For nonpositive degrees of freedom, mean-only remains a valid gradient.
+    # Infinite or NaN upstream values must follow ATen, not force a finite zero.
+    for indices, value in (
+        ((0,), 1.0),
+        ((0,), float("inf")),
+        ((1,), 1.0),
+        ((0, 1), 1.0),
+    ):
+        got = tuple(actual[i] for i in indices)
+        ref = tuple(expected[i] for i in indices)
+        (grad,) = torch.autograd.grad(
+            got, x, tuple(torch.full_like(t, value) for t in got), retain_graph=True
+        )
+        (want,) = torch.autograd.grad(
+            ref,
+            reference,
+            tuple(torch.full_like(t, value) for t in ref),
+            retain_graph=True,
+        )
+        utils.gems_assert_equal(grad.cpu(), want, equal_nan=True)
+
+
+@pytest.mark.std_mean_backward
+@pytest.mark.std_mean_correction
+@pytest.mark.std_mean
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_std_mean_backward_empty_dim_nonfinite_delta(value):
+    source = torch.arange(8, dtype=torch.float32)
+    source[0] = value
+    reference = source.clone().requires_grad_()
+    x = source.to(flag_gems.device).requires_grad_()
+    expected = torch.std_mean(reference, dim=[], correction=1)
+    actual = flag_gems.std_mean_correction(x, dim=[], correction=1)
+    (want,) = torch.autograd.grad(expected[0], reference)
+    (grad,) = torch.autograd.grad(actual[0], x)
     utils.gems_assert_equal(grad.cpu(), want, equal_nan=True)

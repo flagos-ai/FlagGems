@@ -313,3 +313,34 @@ def test_enflame_std_centered_native_paths(dim, dtype):
     utils.gems_assert_close(first, expected, dtype, atol=1e-5)
     utils.gems_assert_close(second, expected, dtype, atol=1e-5)
     utils.gems_assert_equal(first, second)
+
+
+@pytest.mark.std
+@pytest.mark.std_backward
+@pytest.mark.parametrize("dim,count", [(0, 2), (-1, 4), ((0, 2), 8), (None, 32)])
+@pytest.mark.parametrize("extra_correction", [0, 1])
+def test_std_backward_real_degenerate_dof(dim, count, extra_correction):
+    # Dyadic pairs and a two-row shift keep each expected mean exact,
+    # while every selected reduction has nonzero variance.
+    source = torch.tensor([1.0, -1.0]).repeat(16).reshape(2, 4, 4)
+    source = source + torch.arange(2).reshape(2, 1, 1)
+    reference = source.clone().requires_grad_()
+    x = source.to(flag_gems.device).requires_grad_()
+    correction = count + extra_correction
+    expected = torch.std(reference, dim=dim, correction=correction)
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["std"])
+        actual = torch.std(x, dim=dim, correction=correction)
+    finally:
+        lib._destroy()
+    assert actual.dtype == source.dtype
+    utils.gems_assert_equal(actual.cpu(), expected, equal_nan=True)
+    for value in (1.0, float("inf"), float("nan")):
+        (grad,) = torch.autograd.grad(
+            actual, x, torch.full_like(actual, value), retain_graph=True
+        )
+        (want,) = torch.autograd.grad(
+            expected, reference, torch.full_like(expected, value), retain_graph=True
+        )
+        utils.gems_assert_equal(grad.cpu(), want, equal_nan=True)

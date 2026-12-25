@@ -27,6 +27,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.shape_utils import can_use_int32_index
+from flag_gems.utils.variance import std_backward_contract
 
 logger = logging.getLogger(__name__)
 
@@ -1875,6 +1876,7 @@ def _std_backward_kernel_v2(
     HAS_GRAD_STD: tl.constexpr,
     HAS_GRAD_MEAN: tl.constexpr,
     NATIVE_EMPTY_DIM_CORRECTION_ONE: tl.constexpr,
+    PROPAGATE_EMPTY_DIM_NAN: tl.constexpr,
     ZERO_STD_GRAD: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -1903,8 +1905,14 @@ def _std_backward_kernel_v2(
         grad_std_value = tl.load(grad_std + grad_std_offset, mask=mask, other=0)
         delta = x_value.to(compute_dtype) - mean_value.to(compute_dtype)
         if NATIVE_EMPTY_DIM_CORRECTION_ONE:
+            invalid_delta = delta == 0
+            if PROPAGATE_EMPTY_DIM_NAN:
+                std_value = tl.load(std + std_offset, mask=mask, other=0)
+                invalid_delta = (
+                    invalid_delta | (delta != delta) | (std_value != std_value)
+                )
             std_part = tl.where(
-                delta == 0,
+                invalid_delta,
                 float("nan"),
                 tl.where(delta > 0, float("inf"), -float("inf"))
                 * grad_std_value.to(compute_dtype),
@@ -1992,6 +2000,7 @@ def _std_backward_impl(
             HAS_GRAD_STD=grad_std is not None,
             HAS_GRAD_MEAN=grad_mean is not None,
             NATIVE_EMPTY_DIM_CORRECTION_ONE=native_empty_dim_correction_one,
+            PROPAGATE_EMPTY_DIM_NAN=native_empty_dim_correction_one and not is_complex,
             ZERO_STD_GRAD=zero_std_grad,
             BLOCK=256,
         )
@@ -2002,7 +2011,7 @@ def _std_backward_impl(
 
 class _StdMean(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, inp, dim, correction, keepdim):
+    def forward(ctx, inp, dim, correction, keepdim, forward_impl):
         ctx.set_materialize_grads(False)
         dims = _normalize_dims(dim, inp.ndim)
         if inp.ndim == 0:
@@ -2010,29 +2019,16 @@ class _StdMean(torch.autograd.Function):
             # nonexistent physical shape/stride or apply non-scalar rules.
             dims = []
         ctx.count = math.prod(inp.shape[d] for d in dims)
-        effective_correction = 1.0 if correction is None else correction
-        ctx.denominator = max(0.0, ctx.count - effective_correction)
-        # ATen's empty-dim backward uses 1 - correction as the denominator
-        # (with correction=0 treated as 1), rather than N - correction.
-        if inp.ndim != 0 and isinstance(dim, (tuple, list)) and len(dim) == 0:
-            ctx.denominator = (
-                1.0 if effective_correction == 0 else 1.0 - effective_correction
-            )
-        ctx.native_empty_dim_correction_one = (
-            inp.ndim != 0
-            and isinstance(dim, (tuple, list))
-            and len(dim) == 0
-            and effective_correction == 1.0
-        )
-        ctx.zero_std_grad = (
-            dim is not None
-            and not (isinstance(dim, (tuple, list)) and len(dim) == 0)
-            and bool(dims)
-            and dims[-1] == inp.ndim - 1
-            and ctx.count - effective_correction <= 0
+        (
+            ctx.denominator,
+            ctx.native_empty_dim_correction_one,
+            ctx.zero_std_grad,
+            _,
+        ) = std_backward_contract(
+            ctx.count, inp.ndim, dim, dims, correction, inp.is_complex()
         )
         ctx.keep_shape = [1 if d in dims else size for d, size in enumerate(inp.shape)]
-        std, mean = _std_mean_impl(inp, dims, correction, keepdim)
+        std, mean = forward_impl(inp, dims, correction, keepdim)
         ctx.save_for_backward(inp, mean, std)
         return std, mean
 
@@ -2051,27 +2047,31 @@ class _StdMean(torch.autograd.Function):
             native_empty_dim_correction_one=ctx.native_empty_dim_correction_one,
             zero_std_grad=ctx.zero_std_grad,
         )
-        return grad, None, None, None
+        return grad, None, None, None, None
 
 
 def std_mean(inp, unbiased=True):
     logger.debug("GEMS STD_MEAN")
     if torch.is_grad_enabled() and inp.requires_grad:
-        return _StdMean.apply(inp, None, 1.0 if unbiased else 0.0, False)
+        return _StdMean.apply(
+            inp, None, 1.0 if unbiased else 0.0, False, _std_mean_impl
+        )
     return _std_mean_impl(inp, None, 1.0 if unbiased else 0.0, False)
 
 
 def std_mean_dim(inp, dim, unbiased=True, keepdim=False):
     logger.debug("GEMS STD_MEAN.DIM")
     if torch.is_grad_enabled() and inp.requires_grad:
-        return _StdMean.apply(inp, dim, 1.0 if unbiased else 0.0, keepdim)
+        return _StdMean.apply(
+            inp, dim, 1.0 if unbiased else 0.0, keepdim, _std_mean_impl
+        )
     return _std_mean_impl(inp, dim, 1.0 if unbiased else 0.0, keepdim)
 
 
 def std_mean_correction(inp, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS STD_MEAN.CORRECTION")
     if torch.is_grad_enabled() and inp.requires_grad:
-        return _StdMean.apply(inp, dim, correction, keepdim)
+        return _StdMean.apply(inp, dim, correction, keepdim, _std_mean_impl)
     return _std_mean_impl(inp, dim, correction, keepdim)
 
 
