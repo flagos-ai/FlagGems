@@ -818,6 +818,10 @@ def _gi_dot_kernel(
     mci = ci < CI
     co = tl.arange(0, BLOCK_CO)
     mco = co < CO
+    # The padding lanes of co/ci are masked off; clamp them once up front so
+    # every load address stays inside weight/grad_output.
+    safe_co = tl.minimum(co, CO - 1)
+    safe_ci = tl.minimum(ci, CI - 1)
 
     # A *dynamic* tap loop rather than tl.static_range(KH) x tl.static_range(KW):
     # fully unrolling the 9 tap bodies keeps nine address/mask vectors live at
@@ -837,17 +841,28 @@ def _gi_dot_kernel(
         # Taps that land outside the output plane are excluded entirely
         # (masked load), so they contribute an exact zero.
         ok = mhw & okh & okw
+        # Clamp every load index into its tensor extent. The pipelined tap loop
+        # may prefetch a masked-off lane anyway, and an address past the end of
+        # grad_output/weight can surface as a NaN through the tensor-core dot.
+        # The mask is unchanged, and for active lanes the clamped index equals
+        # the original one, so valid results are untouched.
+        safe_oh = tl.minimum(tl.maximum(oh, 0), HO - 1)
+        safe_ow = tl.minimum(tl.maximum(ow, 0), WO - 1)
         a = tl.load(
-            w_ptr + co[None, :] * SW_CO + ci[:, None] * SW_CI + kh * SW_KH + kw * SW_KW,
+            w_ptr
+            + safe_co[None, :] * SW_CO
+            + safe_ci[:, None] * SW_CI
+            + kh * SW_KH
+            + kw * SW_KW,
             mask=mci[:, None] & mco[None, :],
             other=0.0,
         )
         b = tl.load(
             go_ptr
             + n * SGO_N
-            + co[:, None] * SGO_CO
-            + tl.maximum(oh, 0)[None, :] * SGO_HO
-            + tl.maximum(ow, 0)[None, :] * SGO_WO,
+            + safe_co[:, None] * SGO_CO
+            + safe_oh[None, :] * SGO_HO
+            + safe_ow[None, :] * SGO_WO,
             mask=mco[:, None] & ok[None, :],
             other=0.0,
         )
@@ -915,6 +930,10 @@ def _gw_dot_kernel(
     rem = jj - cij * KK
     khj = rem // KW
     kwj = rem - khj * KW
+    # Padding lanes of co/cij are masked off; clamp them once up front so their
+    # load addresses stay inside the buffers.
+    safe_co = tl.minimum(co, CO - 1)
+    safe_cij = tl.minimum(cij, CI - 1)
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     gb_acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
@@ -925,14 +944,19 @@ def _gw_dot_kernel(
     for k0 in range(k_begin, k_end, BLOCK_K):
         kk = k0 + tl.arange(0, BLOCK_K)
         mk = kk < k_end
-        n = kk // HW
-        r = kk - n * HW
+        # Clamp the load indices to their tensor extents: the tail tile and the
+        # padding lanes of co/cij otherwise form addresses past the end of the
+        # buffers, which a masked prefetch can still turn into NaN. Active lanes
+        # are unchanged, so the mask remains the sole correctness predicate.
+        safe_kk = tl.minimum(kk, K - 1)
+        n = safe_kk // HW
+        r = safe_kk - n * HW
         ho = r // WO
         wo = r - ho * WO
         a = tl.load(
             go_ptr
             + n[None, :] * SGO_N
-            + co[:, None] * SGO_CO
+            + safe_co[:, None] * SGO_CO
             + ho[None, :] * SGO_HO
             + wo[None, :] * SGO_WO,
             mask=mco[:, None] & mk[None, :],
@@ -941,12 +965,14 @@ def _gw_dot_kernel(
         ih = ho[:, None] * SH - PH + khj[None, :]
         iw = wo[:, None] * SW - PW + kwj[None, :]
         ok = mk[:, None] & mj[None, :] & (ih >= 0) & (ih < H) & (iw >= 0) & (iw < W)
+        safe_ih = tl.minimum(tl.maximum(ih, 0), H - 1)
+        safe_iw = tl.minimum(tl.maximum(iw, 0), W - 1)
         b = tl.load(
             x_ptr
             + n[:, None] * SX_N
-            + cij[None, :] * SX_CI
-            + tl.maximum(ih, 0) * SX_H
-            + tl.maximum(iw, 0) * SX_W,
+            + safe_cij[None, :] * SX_CI
+            + safe_ih * SX_H
+            + safe_iw * SX_W,
             mask=ok,
             other=0.0,
         )
