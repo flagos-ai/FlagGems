@@ -15,10 +15,9 @@
 """Kunlunxin XPU3 override of `aten::_scaled_dot_product_attention_math_for_mps`.
 
 Shares the mask-free kernel of the sibling math override.  The generic kernel
-fails to lower here for two reasons: masked 2-D loads feeding `tl.dot`
-(`ConvertTritonSDNNToLLVM`) and `tl.where(l_i == 0.0, 1.0, l_i)`
-(`LLVM ERROR: Invalid selectType_: cannot invert non-select EW funct`).  Both
-are absent from the shared kernel (see
+fails to lower here for two reasons: masked 2-D loads feeding `tl.dot`, and
+`tl.where(l_i == 0.0, 1.0, l_i)`, whose select cannot be inverted during
+lowering.  Both are absent from the shared kernel (see
 ``_scaled_dot_product_attention_math.py``).
 """
 
@@ -61,3 +60,7 @@ def _scaled_dot_product_attention_math_for_mps(
         scale=scale,
         causal_diag=0,
     )
+
+
+# conf/operators.yaml registers this operator without the leading underscore.
+scaled_dot_product_attention_math_for_mps = _scaled_dot_product_attention_math_for_mps

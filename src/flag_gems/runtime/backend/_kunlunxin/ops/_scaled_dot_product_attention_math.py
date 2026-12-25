@@ -17,11 +17,10 @@
 Why the generic kernel cannot be used here
 ------------------------------------------
 * It feeds masked 2-D loads straight into `tl.dot`, which fails to lower in
-  `ConvertTritonSDNNToLLVM`.
+  the compiler's dot-lowering pass.
 * It uses a float select on the softmax denominator
   (`tl.where(l == 0.0, 1.0, l)`), which the sibling `_for_mps` generic kernel
-  reports as `LLVM ERROR: Invalid selectType_: cannot invert non-select EW
-  funct`.
+  also trips: the select cannot be inverted during lowering.
 * Even after removing those, it miscompiles a `tl.dot` whose operand is a
   *register-derived* tile: the PV product `dot(exp2(dot(q, k^T)), v)` came back
   with order-1 relative error for fp16/bf16/fp32 in a standalone probe, while
@@ -781,3 +780,7 @@ def _scaled_dot_product_attention_math(
     return _sdpa_math_impl(
         query, key, value, attn_mask=attn_mask, is_causal=is_causal, scale=scale
     )
+
+
+# conf/operators.yaml registers this operator without the leading underscore.
+scaled_dot_product_attention_math = _scaled_dot_product_attention_math

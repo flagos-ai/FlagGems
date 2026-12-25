@@ -229,9 +229,13 @@ from ._pdist_forward import _pdist_forward, pdist
 from ._prelu_kernel import _prelu_kernel  # noqa: F401
 from ._prelu_kernel_backward import _prelu_kernel_backward  # noqa: F401
 from ._rowwise_prune import _rowwise_prune  # noqa: F401
-from ._scaled_dot_product_attention_math import _scaled_dot_product_attention_math
+from ._scaled_dot_product_attention_math import (
+    _scaled_dot_product_attention_math,
+    scaled_dot_product_attention_math,
+)
 from ._scaled_dot_product_attention_math_for_mps import (
     _scaled_dot_product_attention_math_for_mps,
+    scaled_dot_product_attention_math_for_mps,
 )
 from ._scaled_dot_product_efficient_attention import (
     _scaled_dot_product_efficient_attention,
@@ -2431,6 +2435,8 @@ __all__ = [
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_backward",
     "scaled_dot_product_attention_forward",
+    "scaled_dot_product_attention_math",
+    "scaled_dot_product_attention_math_for_mps",
     "scaled_dot_product_efficient_attention_backward",
     "scaled_grouped_mm",
     "scaled_softmax_backward",
