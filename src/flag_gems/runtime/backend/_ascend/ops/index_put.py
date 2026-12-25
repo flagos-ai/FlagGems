@@ -458,12 +458,12 @@ def _short_scalar_add_axis(inp, indices, values, accumulate):
 
 
 def _dense_scalar_axes(inp, indices, values, accumulate):
-    # Scalar overwrite of a dense-enough, multi-axis selection can use a
-    # logical predicate rather than indirect sub-granule stores. Do not
-    # materialize a full dense result for a sparse selection.
+    # A dense-enough scalar multi-axis selection can use joint logical
+    # predicates instead of indirect sub-granule stores. The short FP32
+    # accumulate route evaluates at most two ordered adds, matching the
+    # existing short single-axis index_add contract.
     if (
-        accumulate
-        or inp.ndim < 2
+        inp.ndim < 2
         or inp.numel() == 0
         or not inp.is_contiguous()
         or inp.dtype not in (torch.float16, torch.bfloat16, torch.float32)
@@ -490,6 +490,9 @@ def _dense_scalar_axes(inp, indices, values, accumulate):
     count = math.prod(index_shape)
     if count == 0:
         return None
+    if accumulate and (inp.dtype != torch.float32 or count > 2):
+        # The general accumulation path owns wide scratch and long lists.
+        return None
     axes = tuple(axis for axis, _ in indexed)
     indexed_volume = math.prod(inp.size(axis) for axis in axes)
     selected = count * (inp.numel() // indexed_volume)
@@ -507,8 +510,10 @@ def _dense_scalar_axes(inp, indices, values, accumulate):
     return axes
 
 
-def _dense_scalar_axes_overwrite(inp, indices, values, axes, *, inplace=False):
-    from flag_gems import any_dim, arange, copy_, eq, logical_and, where_self
+def _dense_scalar_axes_update(
+    inp, indices, values, axes, *, accumulate=False, inplace=False
+):
+    from flag_gems import add, any_dim, arange, copy_, eq, logical_and, where_self
 
     from .index_add import _assert_index_in_bounds
 
@@ -532,11 +537,22 @@ def _dense_scalar_axes_overwrite(inp, indices, values, axes, *, inplace=False):
         ).reshape(shape)
         selected = eq(positions, row.reshape((-1, *((1,) * inp.ndim))))
         predicate = selected if predicate is None else logical_and(predicate, selected)
-    condition = any_dim(predicate, dim=0).expand(inp.shape).contiguous()
     # _prepare has already validated and moved the scalar, and its expanded
     # view has the same value in every legal selection position.
     scalar = prepared[(0,) * prepared.ndim]
-    result = where_self(condition, scalar, inp)
+    if accumulate:
+        # One dense update per short logical tuple. Repeated tuple indices
+        # must add once per occurrence (not OR their predicates or multiply
+        # the scalar by the count), and each FP32 addition rounds as before.
+        # These are ordinary contiguous pointwise operations with no atomics
+        # or indirect sub-granule writes.
+        result = inp
+        for i in range(predicate.shape[0]):
+            condition = predicate[i].expand(inp.shape).contiguous()
+            result = where_self(condition, add(result, scalar), result)
+    else:
+        condition = any_dim(predicate, dim=0).expand(inp.shape).contiguous()
+        result = where_self(condition, scalar, inp)
     if inplace:
         return copy_(inp, result)
     if result.stride() == inp.stride():
@@ -602,6 +618,11 @@ def _row_index_put_forward(
 
 
 def _index_put_grad_forward(inp, indices, values, accumulate):
+    axes = _dense_scalar_axes(inp, indices, values, accumulate) if accumulate else None
+    if axes is not None:
+        return _dense_scalar_axes_update(
+            inp, indices, values, axes, accumulate=accumulate
+        )
     if _integer_row_index(indices) or _narrow_row_overwrite(
         inp, indices, values, accumulate
     ):
@@ -628,7 +649,9 @@ def index_put(inp, indices, values, accumulate=False):
         )
     axes = _dense_scalar_axes(inp, indices, values, accumulate)
     if axes is not None:
-        return _dense_scalar_axes_overwrite(inp, indices, values, axes)
+        return _dense_scalar_axes_update(
+            inp, indices, values, axes, accumulate=accumulate
+        )
     if _narrow_row_overwrite(inp, indices, values, accumulate):
         return _row_index_put_forward(inp, indices, values, accumulate)
     axis = _single_nonleading_axis(inp, indices, values, accumulate)
@@ -644,7 +667,9 @@ def index_put_(inp, indices, values, accumulate=False):
     indices = list(indices)
     axes = _dense_scalar_axes(inp, indices, values, accumulate)
     if axes is not None:
-        return _dense_scalar_axes_overwrite(inp, indices, values, axes, inplace=True)
+        return _dense_scalar_axes_update(
+            inp, indices, values, axes, accumulate=accumulate, inplace=True
+        )
     if _narrow_row_overwrite(inp, indices, values, accumulate):
         return _row_index_put_forward(inp, indices, values, accumulate, inplace=True)
     axis = _single_nonleading_axis(inp, indices, values, accumulate)

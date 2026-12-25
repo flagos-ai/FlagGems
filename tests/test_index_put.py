@@ -819,6 +819,40 @@ def test_index_put_checked_broadcast(kind, accumulate):
     utils.gems_assert_close(x, expected, expected.dtype, atol=0)
 
 
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.parametrize("shape", [(2, 3, 4), (3, 5, 3), (2, 2, 3, 4)])
+@pytest.mark.parametrize("duplicate", [False, True])
+@pytest.mark.parametrize("scalar", [7.0, -1e20, float("nan"), float("inf"), -0.0])
+def test_index_put_short_joint_scalar_accumulate(shape, duplicate, scalar):
+    # Distinct joint tuples must not form a Cartesian product. Duplicate
+    # tuples add twice, in order, even when multiplication by a count would
+    # give a different rounded value or sign.
+    source = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
+    source[(0,) * len(shape)] = 1e20
+    source.flatten()[-2::2] = -0.0
+    indices = [None] * len(shape)
+    indices[0] = torch.tensor([0, 0 if duplicate else -1])
+    indices[-1] = torch.tensor([0, 0 if duplicate else -1])
+    v_cpu = torch.tensor(scalar, dtype=torch.float32)
+    gold = torch.ops.aten._index_put_impl_.default(
+        source.clone(), indices, v_cpu, True, False
+    )
+    dev = flag_gems.device
+    ix = [i.to(dev) if i is not None else None for i in indices]
+    x = source.to(dev)
+    value = v_cpu.to(dev)
+    actual = flag_gems.index_put(x, ix, value, accumulate=True)
+    utils.gems_assert_equal(actual.cpu(), gold, equal_nan=True)
+    utils.gems_assert_equal(x.cpu(), source, equal_nan=True)
+    assert not torch._C._is_alias_of(actual, x)
+    result = flag_gems._index_put_impl_(x, ix, value, True, False)
+    assert result is x
+    utils.gems_assert_equal(x.cpu(), gold, equal_nan=True)
+    zero = gold == 0
+    utils.gems_assert_equal(torch.signbit(x.cpu()[zero]), torch.signbit(gold[zero]))
+
+
 @pytest.mark.index_put_
 @pytest.mark.index_put
 @pytest.mark.parametrize("accumulate", [False, True])
