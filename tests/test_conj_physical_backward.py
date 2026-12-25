@@ -50,8 +50,8 @@ REAL_PASSTHROUGH_DTYPES = [
 @pytest.mark.parametrize("dtype", COMPLEX_BACKWARD_DTYPES)
 def test_conj_physical_backward(shape, dtype):
     # complex inputs: gradient is the materialized conjugate of grad_output.
-    real = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
-    imag = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    real = utils.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    imag = utils.randn(shape, dtype=torch.float32, device=flag_gems.device)
     grad_output = torch.complex(real, imag).to(dtype)
     ref_grad_output = utils.to_reference(grad_output)
 
@@ -69,7 +69,7 @@ def test_conj_physical_backward_real_passthrough(dtype):
     # on non-complex tensors -- this differs from conj_backward, which
     # raises on real dtypes. All real dtypes take the same guard, so a
     # fp32/fp64 sample covers it.
-    grad_output = torch.randn((1024,), dtype=dtype, device=flag_gems.device)
+    grad_output = utils.randn((1024,), dtype=dtype, device=flag_gems.device)
     res_out = flag_gems.conj_physical_backward(grad_output)
     assert res_out is grad_output
 
@@ -83,7 +83,7 @@ def test_conj_physical_backward_real_passthrough(dtype):
 @pytest.mark.parametrize("dtype", COMPLEX_BACKWARD_DTYPES)
 def test_conj_physical_backward_non_contiguous(dtype):
     # A transposed view exercises the .contiguous() path in the wrapper.
-    base = torch.randn((64, 64), dtype=dtype, device=flag_gems.device)
+    base = utils.randn((64, 64), dtype=dtype, device=flag_gems.device)
     grad_output = base.t()
     assert not grad_output.is_contiguous()
 
@@ -105,7 +105,9 @@ def test_conj_physical_backward_zero_conjugate(dtype):
     ref_out = torch.conj_physical(data)
     res_out = flag_gems.conj_physical_backward(data)
 
-    utils.gems_assert_equal(res_out, ref_out)
+    # to_reference relocates the reference, which in --ref=cpu mode is where
+    # gems_assert_equal's to_cpu places the result side.
+    utils.gems_assert_equal(res_out, utils.to_reference(ref_out))
 
 
 @pytest.mark.conj_physical_backward
@@ -113,11 +115,11 @@ def test_conj_physical_backward_zero_conjugate(dtype):
 def test_conj_physical_backward_autograd(dtype):
     # Autograd bridge: driving torch.conj_physical through the autograd engine
     # must produce the same gradient as the direct Triton wrapper.
-    inp = torch.randn((1024,), dtype=dtype, device=flag_gems.device, requires_grad=True)
+    inp = utils.randn((1024,), dtype=dtype, device=flag_gems.device, requires_grad=True)
     out = torch.conj_physical(inp)
     assert out.requires_grad and out.grad_fn is not None
 
-    grad_output = torch.randn_like(out)
+    grad_output = utils.randn_like(out)
     (res_grad,) = torch.autograd.grad(out, (inp,), (grad_output,))
 
     ref_grad = torch.conj_physical(grad_output)
@@ -133,7 +135,7 @@ def test_conj_physical_backward_conj_view(dtype):
     # .contiguous() keeps the conj bit, so the int64 bitcast in the wrapper
     # used to raise ("view is not supported for conjugate view tensors when
     # converting to a different dtype"). The conj bit must be resolved first.
-    base = torch.randn((64, 64), dtype=dtype, device=flag_gems.device)
+    base = utils.randn((64, 64), dtype=dtype, device=flag_gems.device)
     grad_output = base.conj()
     assert grad_output.is_conj() and grad_output.is_contiguous()
 
