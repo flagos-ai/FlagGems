@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
 
@@ -34,6 +35,9 @@ _FLOAT8_E8M0FNU = getattr(torch, "float8_e8m0fnu", None)
 
 # 4096 x int32 = 16 KB per program at 4 warps.
 _FLAT_COPY_BLOCK = 4096
+# grid.x is capped by several backends (65535 on Enflame GCU); the kernel
+# grid-strides from this cap so a large tensor still launches.
+_MAX_GRID_X = 65535
 # Offsets are int32, so the last masked tile must still fit in an int32.
 _FLAT_COPY_MAX_ELEMS = 2**31 - 1 - _FLAT_COPY_BLOCK
 
@@ -66,22 +70,30 @@ def _flat_copy_kernel(
     dst_ptr,
     n_elements,
     BLOCK_SIZE: tl.constexpr,
-    NEED_MASK: tl.constexpr,
 ):
     """Bounded-tile flat copy for contiguous same-dtype tensors.
 
     ``_copy_kernel`` tiles by shape with a fixed 512-element tile, which leaves
     only 8 B (fp16) or 4 B (bool/int8) per thread and loses bandwidth; a flat
-    tile keeps the accesses contiguous and 128-bit wide. ``NEED_MASK`` splits
-    the exact-multiple case (masked accesses are slower) from the tail.
+    tile keeps the accesses contiguous and 128-bit wide.
+
+    The grid is capped at the backend's grid.x limit, so a program walks a
+    contiguous chunk of the tensor (chunk partitioning keeps DRAM locality; a
+    pid-interleaved stride costs ~25x on a 4 GB copy). Partition complete tiles
+    so every program owns a disjoint aligned range and the final tensor tail
+    is the only partial tile. Computing the ceiling in tile units also avoids
+    overflowing an int32 element count near the flat-copy limit.
     """
     pid = tl.program_id(0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    if NEED_MASK:
+    num_prog = tl.num_programs(0)
+    n_tiles = (n_elements - 1) // BLOCK_SIZE + 1
+    chunk_tiles = (n_tiles + num_prog - 1) // num_prog
+    start_tile = pid * chunk_tiles
+    end_tile = tl.minimum(start_tile + chunk_tiles, n_tiles)
+    for tile in tl.range(start_tile, end_tile):
+        offsets = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_elements
         tl.store(dst_ptr + offsets, tl.load(src_ptr + offsets, mask=mask), mask=mask)
-    else:
-        tl.store(dst_ptr + offsets, tl.load(src_ptr + offsets))
 
 
 def _int32_viewable(tensor: torch.Tensor) -> bool:
@@ -128,18 +140,67 @@ def _flat_copy(
         view = view.view(torch.int32)
         out = out.view(torch.int32)
 
-    grid = ((n_elements + _FLAT_COPY_BLOCK - 1) // _FLAT_COPY_BLOCK,)
-    need_mask = n_elements % _FLAT_COPY_BLOCK != 0
+    n_tiles = (n_elements + _FLAT_COPY_BLOCK - 1) // _FLAT_COPY_BLOCK
+    # grid.x is capped by several backends (65535 on Enflame GCU); the kernel
+    # grid-strides from there.
+    grid = (min(n_tiles, _MAX_GRID_X),)
     device_index = view.device.index
     if (
         _current_device is None
         or device_index is None
         or _current_device() == device_index
     ):
-        _flat_copy_kernel[grid](view, out, n_elements, _FLAT_COPY_BLOCK, need_mask)
+        _flat_copy_kernel[grid](view, out, n_elements, _FLAT_COPY_BLOCK)
     else:
         with torch_device_fn.device(device_index):
-            _flat_copy_kernel[grid](view, out, n_elements, _FLAT_COPY_BLOCK, need_mask)
+            _flat_copy_kernel[grid](view, out, n_elements, _FLAT_COPY_BLOCK)
+
+
+@triton.jit(do_not_specialize=["width", "src_row_stride", "dst_row_stride"])
+def _ppu_row_copy_kernel(
+    src, dst, width, src_row_stride, dst_row_stride, BLOCK: tl.constexpr
+):
+    row = tl.program_id(1).to(tl.int64)
+    col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = col < width
+    values = tl.load(src + row * src_row_stride + col, mask=valid, other=0)
+    tl.store(dst + row * dst_row_stride + col, values, mask=valid)
+
+
+def _ppu_row_copy_supported(dst: torch.Tensor, src: torch.Tensor) -> bool:
+    # Non-overlapping pitched rows, a common 810E Prefill view.
+    # Broadcast, layout conversion and other backends keep existing dispatch.
+    if (
+        runtime_device.vendor_name != "thead"
+        or dst.ndim != 2
+        or src.shape != dst.shape
+        or dst.dtype != src.dtype
+        or dst.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        return False
+    rows, width = dst.shape
+    return (
+        0 < rows <= 65535
+        and 0 < width <= 2**31 - 512
+        and src.stride(1) == dst.stride(1) == 1
+        and src.stride(0) >= width
+        and dst.stride(0) >= width
+    )
+
+
+def _ppu_row_copy(dst: torch.Tensor, src: torch.Tensor) -> None:
+    rows, width = dst.shape
+    grid = (triton.cdiv(width, 512), rows)
+    args = (src, dst, width, src.stride(0), dst.stride(0), 512)
+    if (
+        _current_device is None
+        or dst.device.index is None
+        or _current_device() == dst.device.index
+    ):
+        _ppu_row_copy_kernel[grid](*args)
+    else:
+        with torch_device_fn.device(dst.device.index):
+            _ppu_row_copy_kernel[grid](*args)
 
 
 def _can_use_triton(dst: torch.Tensor, src: torch.Tensor) -> bool:
@@ -237,6 +298,18 @@ def copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
     plan = _flat_copy_plan(dst, src)
     if plan is not None:
         _flat_copy(dst, src, *plan)
+        return dst
+
+    # An expanded destination can map several output elements to one address.
+    if torch._debug_has_internal_overlap(dst) == 1:
+        raise RuntimeError(
+            "unsupported operation: more than one element of the written-to tensor "
+            "refers to a single memory location. Please clone() the tensor before "
+            "performing the operation."
+        )
+
+    if _ppu_row_copy_supported(dst, src):
+        _ppu_row_copy(dst, src)
         return dst
 
     if src.shape != dst.shape:
