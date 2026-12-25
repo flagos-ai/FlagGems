@@ -73,6 +73,7 @@ from flag_gems.ops._ctc_loss import _ctc_loss, _ctc_loss_out
 from flag_gems.ops._ctc_loss_backward import _ctc_loss_backward, _ctc_loss_backward_out
 from flag_gems.ops._cummax_helper import _cummax_helper
 from flag_gems.ops._cummin_helper import _cummin_helper
+from flag_gems.ops._cummin_helper import _cummin_helper as cummin_helper
 from flag_gems.ops._dimI import _dimI
 from flag_gems.ops._dirichlet_grad import _dirichlet_grad
 from flag_gems.ops._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
@@ -2760,6 +2761,7 @@ __all__ = [
     "cummax",
     "cummaxmin_backward",
     "cummin",
+    "cummin_helper",
     "cumprod",
     "cumprod_",
     "cumprod_backward",
