@@ -251,7 +251,15 @@ def _mean_backward_check(
     if inp is None:
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     inp.requires_grad_(True)
-    ref_inp = utils.to_reference(inp, True)
+    empty_input = inp.numel() == 0
+    if empty_input:
+        # Empty reductions have a defined ATen result even when native device
+        # mean returns the wrong value. Use an independent CPU FP64 reference.
+        ref_inp = (
+            inp.detach().to(device="cpu", dtype=torch.float64).requires_grad_(True)
+        )
+    else:
+        ref_inp = utils.to_reference(inp, True)
 
     res_out = _mean_forward(
         flag_gems.mean_dim if dim is not None else flag_gems.mean,
@@ -266,7 +274,11 @@ def _mean_backward_check(
     assert res_out.grad_fn is not None
 
     out_grad = torch.randn(res_out.shape, dtype=res_out.dtype, device=flag_gems.device)
-    ref_grad = utils.to_reference(out_grad, True)
+    ref_grad = (
+        out_grad.to(device="cpu", dtype=ref_out.dtype)
+        if empty_input
+        else utils.to_reference(out_grad, True)
+    )
     ref_grad_inp = torch.autograd.grad(ref_out, ref_inp, ref_grad)[0]
     res_grad_inp = torch.autograd.grad(res_out, inp, out_grad)[0]
 
@@ -446,13 +458,17 @@ def test_mean_dim_none_keepdim(keepdim):
 
 @pytest.mark.mean_dim
 @pytest.mark.parametrize("dim", [0, 1, [0, 1], None])
-def test_reduction_mean_explicit_dtype(dim):
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.float32, pytest.param(torch.float64, marks=utils._SKIP_FP64)],
+)
+def test_reduction_mean_explicit_dtype(dim, dtype):
     x = torch.full((2, 2), 2**30, dtype=torch.int32, device=flag_gems.device)
-    expected = torch.mean(x.cpu(), dim=dim, keepdim=True, dtype=torch.float64)
-    actual = flag_gems.mean_dim(x, dim=dim, keepdim=True, dtype=torch.float64)
-    utils.gems_assert_close(
-        actual.cpu(), expected, expected.dtype, torch_tolerances=(0, 0)
-    )
+    expected = torch.mean(x.cpu(), dim=dim, keepdim=True, dtype=dtype)
+    actual = flag_gems.mean_dim(x, dim=dim, keepdim=True, dtype=dtype)
+    assert actual.dtype == dtype
+    assert actual.device == x.device
+    utils.gems_assert_equal(actual.cpu(), expected)
 
 
 def _assert_ascend_fp64_mean(actual, expected, device):
@@ -463,12 +479,8 @@ def _assert_ascend_fp64_mean(actual, expected, device):
     assert actual_words.device == device
     assert actual_words.data_ptr() == actual.data_ptr()
     assert actual_words.shape == (2 * actual.numel(),)
-    utils.gems_assert_close(
-        actual.cpu(), expected, torch.float64, torch_tolerances=(0, 0)
-    )
-    utils.gems_assert_close(
-        actual_words.cpu(), expected_words, torch.int32, torch_tolerances=(0, 0)
-    )
+    utils.gems_assert_equal(actual.cpu(), expected)
+    utils.gems_assert_equal(actual_words.cpu(), expected_words)
 
 
 @pytest.mark.mean

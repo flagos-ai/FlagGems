@@ -366,9 +366,13 @@ def _native_layer_norm_native_layer_norm_layer_norm_backward(
             ),
         )
     M = input.numel() // N
+    # The fused backward keeps several FP32 intermediates for the entire tile.
+    # Bound its live elements on Ascend 910B; larger tiles use the existing
+    # row/affine reductions which stream bounded subsets of the input.
+    small_tile_limit = 4096 if runtime.device.vendor_name == "ascend" else 16384
     if (
         M > 0
-        and triton.next_power_of_2(M) * triton.next_power_of_2(N) <= 16384
+        and triton.next_power_of_2(M) * triton.next_power_of_2(N) <= small_tile_limit
         and all(
             (
                 tensor is None or tensor.is_contiguous()

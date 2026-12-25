@@ -217,11 +217,113 @@ def reduce_values(x, dim, keepdim, *, product=False, p=2):
 
 
 @triton.jit
+def _product_scan_tile_load(
+    X,
+    xb,
+    col,
+    N: tl.constexpr,
+    RSH: tl.constexpr,
+    XRS: tl.constexpr,
+    EXPLICIT_PAD: tl.constexpr,
+):
+    if EXPLICIT_PAD:
+        # Kunlun scan tails must not depend on a masked load's fill value.
+        # Use an in-row address for padding lanes, then select the identity.
+        valid = col < N
+        safe_col = tl.minimum(col, N - 1)
+        value = tl.load(X + xb + linear_offset(safe_col, RSH, XRS)).to(tl.float32)
+        return tl.where(valid, value, 1.0)
+    return tl.load(X + xb + linear_offset(col, RSH, XRS), col < N, other=1).to(
+        tl.float32
+    )
+
+
+@triton.jit
+def _product_grad_scan(
+    X,
+    PREFIX,
+    OUT,
+    g,
+    xb,
+    ob,
+    scan_tiles,
+    N: tl.constexpr,
+    RSH: tl.constexpr,
+    XRS: tl.constexpr,
+    ORS: tl.constexpr,
+    dtype: tl.constexpr,
+    B: tl.constexpr,
+    SHIFT_STORES: tl.constexpr,
+    SCAN_STAGE: tl.constexpr = 0,
+):
+    index = tl.arange(0, B)
+    if SCAN_STAGE != 2:
+        carry = tl.full((), 1, tl.float32)
+        for chunk in range(scan_tiles):
+            col = chunk * B + index
+            x = _product_scan_tile_load(X, xb, col, N, RSH, XRS, SHIFT_STORES)
+            if SHIFT_STORES:
+                # Scan aligned previous inputs instead of shifting stores. Each
+                # valid lane writes its own output and no scalar edge store aliases
+                # a masked vector destination.
+                previous = tl.maximum(col - 1, 0)
+                prev_x = _product_scan_tile_load(X, xb, previous, N, RSH, XRS, True)
+                prev_x = tl.where(index == 0, 1.0, prev_x)
+                exclusive = tl.associative_scan(prev_x, 0, reduce_mul)
+                tl.store(
+                    PREFIX + ob + linear_offset(col, RSH, ORS),
+                    carry * exclusive,
+                    col < N,
+                )
+            else:
+                inclusive = tl.associative_scan(x, 0, reduce_mul)
+                exclusive = tl.gather(inclusive, tl.maximum(index - 1, 0), 0)
+                exclusive = tl.where(index == 0, 1, exclusive)
+                tl.store(
+                    PREFIX + ob + linear_offset(col, RSH, ORS),
+                    carry * exclusive,
+                    col < N,
+                )
+            carry = carry * tl.reduce(x, 0, reduce_mul)
+    if SCAN_STAGE != 1:
+        carry = tl.full((), 1, tl.float32)
+        for chunk in range(scan_tiles):
+            col = (tl.cdiv(N, B) - 1 - chunk) * B + index
+            x = _product_scan_tile_load(X, xb, col, N, RSH, XRS, SHIFT_STORES)
+            if SHIFT_STORES:
+                # Reverse lane order and read the following input directly.
+                # Every lane writes its own exclusive suffix; this works for a
+                # partial tile, including the one-element tail, without an edge store.
+                first = (tl.cdiv(N, B) - 1 - chunk) * B
+                rev_col = first + (B - 1 - index)
+                next_x = _product_scan_tile_load(X, xb, rev_col + 1, N, RSH, XRS, True)
+                next_x = tl.where(index == 0, 1.0, next_x)
+                exclusive = tl.associative_scan(next_x, 0, reduce_mul)
+                offset = linear_offset(rev_col, RSH, ORS)
+                mask = rev_col < N
+                left = tl.load(PREFIX + ob + offset, mask, other=1).to(tl.float32)
+                right = (carry * exclusive).to(dtype).to(tl.float32)
+                derivative = (left * right).to(dtype).to(tl.float32)
+                tl.store(OUT + ob + offset, g * derivative, mask)
+            else:
+                inclusive = tl.associative_scan(x, 0, reduce_mul, reverse=True)
+                exclusive = tl.gather(inclusive, tl.minimum(index + 1, B - 1), 0)
+                exclusive = tl.where(index == B - 1, 1, exclusive)
+                right = (carry * exclusive).to(dtype).to(tl.float32)
+                offset = linear_offset(col, RSH, ORS)
+                left = tl.load(PREFIX + ob + offset, col < N, other=1).to(tl.float32)
+                derivative = (left * right).to(dtype).to(tl.float32)
+                tl.store(OUT + ob + offset, g * derivative, col < N)
+            carry = carry * tl.reduce(x, 0, reduce_mul)
+
+
+@triton.jit
 def _product_gradient(
     X,
     G,
     Y,
     ZEROS,
+    ANY_ZEROS,
     PREFIX,
     OUT,
     N: tl.constexpr,
@@ -237,6 +339,8 @@ def _product_gradient(
     GLOBAL: tl.constexpr,
     B: tl.constexpr,
     SPLIT: tl.constexpr,
+    SHIFT_STORES: tl.constexpr,
+    SCAN_STAGE: tl.constexpr = 0,
 ):
     row = tl.program_id(0)
     xb = linear_offset(row, OSH, XOS)
@@ -247,55 +351,69 @@ def _product_gradient(
     zeros = tl.load(ZEROS + row)
     dtype: tl.constexpr = X.dtype.element_ty
     index = tl.arange(0, B)
-    rows = tl.arange(0, BR)
-    any_zeros = tl.sum(tl.load(ZEROS + rows, rows < ROWS, other=0), 0) > 0
-    if not any_zeros:
-        for chunk in range(tl.cdiv(N, B * SPLIT)):
-            col = (chunk * SPLIT + tl.program_id(1)) * B + index
-            x = tl.load(X + xb + linear_offset(col, RSH, XRS), col < N, other=1).to(
-                tl.float32
-            )
-            ratio = (y / x).to(dtype).to(tl.float32)
-            tl.store(OUT + ob + linear_offset(col, RSH, ORS), g * ratio, col < N)
-    elif tl.program_id(1) == 0:
-        if GLOBAL and zeros > 1:
-            for chunk in range(tl.cdiv(N, B)):
-                col = chunk * B + index
-                tl.store(OUT + ob + linear_offset(col, RSH, ORS), 0, col < N)
-        else:
-            carry = tl.full((), 1, tl.float32)
-            for chunk in range(tl.cdiv(N, B)):
-                col = chunk * B + index
+    if SHIFT_STORES:
+        # The XPU scan must not also reduce a different row-vector geometry.
+        # A separate kernel computed the global flag for batched reductions.
+        any_zeros = zeros > 0 if ROWS == 1 else tl.load(ANY_ZEROS) != 0
+    else:
+        rows = tl.arange(0, BR)
+        any_zeros = tl.sum(tl.load(ZEROS + rows, rows < ROWS, other=0), 0) > 0
+    if SCAN_STAGE != 1:
+        if not any_zeros:
+            for chunk in range(tl.cdiv(N, B * SPLIT)):
+                col = (chunk * SPLIT + tl.program_id(1)) * B + index
                 x = tl.load(X + xb + linear_offset(col, RSH, XRS), col < N, other=1).to(
                     tl.float32
                 )
-                inclusive = tl.associative_scan(x, 0, reduce_mul)
-                exclusive = tl.gather(inclusive, tl.maximum(index - 1, 0), 0)
-                exclusive = tl.where(index == 0, 1, exclusive)
-                tl.store(
-                    PREFIX + ob + linear_offset(col, RSH, ORS),
-                    carry * exclusive,
-                    col < N,
+                ratio = (y / x).to(dtype).to(tl.float32)
+                tl.store(OUT + ob + linear_offset(col, RSH, ORS), g * ratio, col < N)
+        elif tl.program_id(1) == 0:
+            if GLOBAL and zeros > 1:
+                for chunk in range(tl.cdiv(N, B)):
+                    col = chunk * B + index
+                    tl.store(OUT + ob + linear_offset(col, RSH, ORS), 0, col < N)
+            elif not SHIFT_STORES:
+                _product_grad_scan(
+                    X,
+                    PREFIX,
+                    OUT,
+                    g,
+                    xb,
+                    ob,
+                    tl.cdiv(N, B),
+                    N,
+                    RSH,
+                    XRS,
+                    ORS,
+                    dtype,
+                    B,
+                    SHIFT_STORES,
                 )
-                carry = carry * tl.reduce(x, 0, reduce_mul)
-            carry = tl.full((), 1, tl.float32)
-            for chunk in range(tl.cdiv(N, B)):
-                col = (tl.cdiv(N, B) - 1 - chunk) * B + index
-                x = tl.load(X + xb + linear_offset(col, RSH, XRS), col < N, other=1).to(
-                    tl.float32
-                )
-                inclusive = tl.associative_scan(x, 0, reduce_mul, reverse=True)
-                exclusive = tl.gather(inclusive, tl.minimum(index + 1, B - 1), 0)
-                exclusive = tl.where(index == B - 1, 1, exclusive)
-                right = (carry * exclusive).to(dtype).to(tl.float32)
-                left = tl.load(
-                    PREFIX + ob + linear_offset(col, RSH, ORS), col < N, other=1
-                ).to(tl.float32)
-                derivative = (left * right).to(dtype).to(tl.float32)
-                tl.store(
-                    OUT + ob + linear_offset(col, RSH, ORS), g * derivative, col < N
-                )
-                carry = carry * tl.reduce(x, 0, reduce_mul)
+    if SHIFT_STORES:
+        # FlagTree's XPU backend lowers scans in a top-level tile loop, not
+        # inside a runtime conditional. Make rows which do not need the
+        # prefix/suffix passes use a zero-trip loop instead.
+        scan_enabled = any_zeros & (tl.program_id(1) == 0)
+        if GLOBAL:
+            scan_enabled = scan_enabled & (zeros <= 1)
+        scan_tiles = tl.where(scan_enabled, tl.cdiv(N, B), 0)
+        _product_grad_scan(
+            X,
+            PREFIX,
+            OUT,
+            g,
+            xb,
+            ob,
+            scan_tiles,
+            N,
+            RSH,
+            XRS,
+            ORS,
+            dtype,
+            B,
+            SHIFT_STORES,
+            SCAN_STAGE,
+        )
 
 
 _CODE = {}
@@ -322,10 +440,135 @@ def make_product_plan(inp, dim, keepdim):
         out = torch.empty(shape, dtype=dtype, device=device)
         if not x.numel():
             return out
-        prefix = torch.empty(shape, dtype=dtype, device=device)
         gos = (
             tuple((grad.stride(i) for i in outer)) if keepdim else tuple(grad.stride())
         )
+        kunlun_scan = runtime.device.vendor_name == "kunlunxin"
+        any_zeros = zeros
+        if kunlun_scan and rows > 1:
+            from flag_gems.runtime.backend._kunlunxin.ops.prod_backward import (
+                _product_any_zeros,
+            )
+
+            any_zeros = torch.empty((), dtype=torch.int32, device=device)
+            with torch_device_fn.device(device):
+                _product_any_zeros[(1,)](
+                    zeros,
+                    any_zeros,
+                    rows,
+                    min(256, triton.next_power_of_2(rows)),
+                    num_warps=4,
+                )
+
+        # XPU short rows avoid scan layout conversion and scratch storage.
+        # For batched rows bound the per-element direct reduction to 32 values;
+        # long singleton rows retain the existing tested <=512-value shortcut.
+        if kunlun_scan and (n <= 32 or (rows == 1 and n <= 512)):
+            from flag_gems.runtime.backend._kunlunxin.ops.prod_backward import (
+                _product_gradient_short_row,
+            )
+
+            short_grid = (n,) if rows == 1 else (rows, n)
+            with torch_device_fn.device(device):
+                _product_gradient_short_row[short_grid](
+                    x,
+                    grad,
+                    y,
+                    zeros,
+                    any_zeros,
+                    out,
+                    n,
+                    osh,
+                    rsh,
+                    tuple(x.stride(i) for i in outer),
+                    tuple(x.stride(i) for i in dims),
+                    gos,
+                    oos,
+                    ors,
+                    rows,
+                    dim is None,
+                    triton.next_power_of_2(n),
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
+            return out
+        if kunlun_scan:
+            from flag_gems.runtime.backend._kunlunxin.ops.prod_backward import (
+                _product_gradient_long_batched_zero,
+                _product_gradient_long_rows,
+                _product_tile_products,
+            )
+
+            block = 256
+            chunks = triton.cdiv(n, block)
+            products = torch.empty((rows, chunks), dtype=torch.float32, device=device)
+            xos = tuple(x.stride(i) for i in outer)
+            xrs = tuple(x.stride(i) for i in dims)
+            tile_grid = (rows, chunks)
+            with torch_device_fn.device(device):
+                _product_tile_products[tile_grid](
+                    x,
+                    zeros,
+                    any_zeros,
+                    products,
+                    n,
+                    osh,
+                    rsh,
+                    xos,
+                    xrs,
+                    rows,
+                    chunks,
+                    block,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
+                _product_gradient_long_rows[tile_grid](
+                    x,
+                    grad,
+                    y,
+                    zeros,
+                    any_zeros,
+                    products,
+                    out,
+                    n,
+                    osh,
+                    rsh,
+                    xos,
+                    xrs,
+                    gos,
+                    oos,
+                    ors,
+                    rows,
+                    chunks,
+                    dim is None,
+                    block,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
+                if rows > 1:
+                    groups = min(n, 65535)
+                    zero_grid = (rows, groups, triton.cdiv(n, groups))
+                    _product_gradient_long_batched_zero[zero_grid](
+                        x,
+                        grad,
+                        any_zeros,
+                        products,
+                        out,
+                        n,
+                        osh,
+                        rsh,
+                        xos,
+                        xrs,
+                        gos,
+                        oos,
+                        ors,
+                        chunks,
+                        block,
+                        num_warps=4,
+                        enable_fp_fusion=False,
+                    )
+            return out
+        prefix = torch.empty(shape, dtype=dtype, device=device)
         constants = (
             n,
             osh,
@@ -340,6 +583,7 @@ def make_product_plan(inp, dim, keepdim):
             dim is None,
             256,
             split,
+            runtime.device.vendor_name == "kunlunxin",
         )
         key = (
             device,
@@ -352,16 +596,25 @@ def make_product_plan(inp, dim, keepdim):
             y.data_ptr() & 15,
             zeros.data_ptr() & 15,
         )
-        args = (x, grad, y, zeros, prefix, out, *constants)
+        stages = ((1, (rows, 1, 1)), (2, grid)) if kunlun_scan else ((0, grid),)
         with torch_device_fn.device(device):
-            launch = _CODE.get(key)
-            if launch is None:
-                compiled = _product_gradient[grid](
-                    *args, num_warps=4, enable_fp_fusion=False
-                )
-                _CODE[key] = compiled[grid]
-            else:
-                launch(*args)
+            args = (x, grad, y, zeros, any_zeros, prefix, out, *constants)
+            # The Kunlun reverse scan consumes a prefix produced by other
+            # lanes. Kernel launch order provides a global-memory handoff
+            # without relying on an intra-kernel scratch-memory barrier.
+            for stage, stage_grid in stages:
+                stage_key = (key, stage) if kunlun_scan else key
+                # Cached launchers need constexpr arguments explicitly,
+                # including stage 0 that the JIT's cold binding can default.
+                stage_args = (*args, stage)
+                launch = _CODE.get(stage_key)
+                if launch is None:
+                    compiled = _product_gradient[stage_grid](
+                        *stage_args, num_warps=4, enable_fp_fusion=False
+                    )
+                    _CODE[stage_key] = compiled[stage_grid]
+                else:
+                    launch(*stage_args)
         return out
 
     return backward

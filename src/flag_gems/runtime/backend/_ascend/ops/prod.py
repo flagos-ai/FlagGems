@@ -69,7 +69,12 @@ def prod(inp, *, dtype=None):
     logger.debug("GEMS_ASCEND PROD")
     # The optimized Ascend tree multiplies in FP32. The shared kernels
     # convert to the requested dtype first and promote integer inputs to int64.
-    if not inp.is_floating_point() or (dtype is not None and dtype != inp.dtype):
+    # They also attach the product backward when gradients are requested.
+    if (
+        not inp.is_floating_point()
+        or (dtype is not None and dtype != inp.dtype)
+        or (torch.is_grad_enabled() and inp.requires_grad)
+    ):
         from flag_gems.ops.prod import prod as typed_prod
 
         return typed_prod(inp, dtype=dtype)
@@ -226,7 +231,11 @@ def prod_kernel(
 
 def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS PROD_DIM")
-    if not inp.is_floating_point() or (dtype is not None and dtype != inp.dtype):
+    if (
+        not inp.is_floating_point()
+        or (dtype is not None and dtype != inp.dtype)
+        or (torch.is_grad_enabled() and inp.requires_grad)
+    ):
         from flag_gems.ops.prod import prod_dim as typed_prod_dim
 
         return typed_prod_dim(inp, dim, keepdim, dtype=dtype)

@@ -401,7 +401,8 @@ def test_operator_contract_rms_norm_forward(width):
         flag_gems.rms_norm(x, (width,), w, 1e-5).cpu(),
         ref,
         ref.dtype,
-        torch_tolerances=(2e-5, 2e-5),
+        rtol=2e-5,
+        atol=2e-5,
     )
 
 
@@ -419,9 +420,7 @@ def test_operator_contract_rms_norm_crosses_int32_element_offset():
     # Independent scalar reference; do not allocate a second full-size FP32 tensor.
     expected = torch.full((3, width), (1 + 1e-5) ** -0.5, dtype=x.dtype)
     sample = actual[[0, rows // 2, rows - 1]].cpu()
-    utils.gems_assert_close(
-        sample, expected, expected.dtype, torch_tolerances=(None, None)
-    )
+    utils.gems_assert_close(sample, expected, expected.dtype, atol=1e-5)
 
 
 @pytest.mark.rms_norm
@@ -436,7 +435,7 @@ def test_review_rms_norm_default_eps_public(dtype, width, with_weight, monkeypat
     explicit = torch.ops.aten.rms_norm.default(
         source, [width], cpu_weight, torch.finfo(torch.float32).eps
     )
-    utils.gems_assert_close(expected, explicit, explicit.dtype, torch_tolerances=(0, 0))
+    utils.gems_assert_equal(expected, explicit)
     x = source.to(flag_gems.device)
     weight = None if cpu_weight is None else cpu_weight.to(flag_gems.device)
     original = flag_gems.rms_norm
@@ -452,9 +451,7 @@ def test_review_rms_norm_default_eps_public(dtype, width, with_weight, monkeypat
         assert "rms_norm" in flag_gems.all_registered_keys()
         actual = torch.ops.aten.rms_norm.default(x, [width], weight, None)
     assert calls == [True]
-    utils.gems_assert_close(
-        actual.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
-    )
+    utils.gems_assert_close(actual.cpu(), expected, expected.dtype, atol=1e-5)
 
 
 @pytest.mark.rms_norm
@@ -484,6 +481,4 @@ def test_review_rms_norm_empty_public_default(shape, with_weight):
     weight = None if cpu_weight is None else cpu_weight.to(flag_gems.device)
     with _registered_dispatch("rms_norm"):
         actual = torch.ops.aten.rms_norm.default(x, [width], weight, None)
-    utils.gems_assert_close(
-        actual.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
-    )
+    utils.gems_assert_close(actual.cpu(), expected, expected.dtype, atol=1e-5)
