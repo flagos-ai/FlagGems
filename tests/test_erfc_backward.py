@@ -65,19 +65,17 @@ def _assert_backward(res_grad, ref_grad):
     non-NVIDIA vendors gets an explicit ``rtol=4e-3`` (two ULPs plus margin)
     through ``torch.testing.assert_close`` directly; the 1e-3 ``atol`` still
     pins the near-zero tail.  bf16's ``RESOLUTION`` rtol of 0.016 already
-    spans several ULPs, and fp32 keeps the tight default since one ULP there
-    is negligible.
+    spans several ULPs (kept at ``atol=1e-3``), and fp32 falls back to the
+    ``gems_assert_close`` default (``atol=1e-4``) since one ULP there is
+    negligible.
     """
     if utils.TO_CPU or flag_gems.vendor_name != "nvidia":
         if res_grad.dtype == torch.float16:
             torch.testing.assert_close(res_grad, ref_grad, atol=1e-3, rtol=4e-3)
+        elif res_grad.dtype == torch.bfloat16:
+            utils.gems_assert_close(res_grad, ref_grad, res_grad.dtype, atol=1e-3)
         else:
-            utils.gems_assert_close(
-                res_grad,
-                ref_grad,
-                res_grad.dtype,
-                atol=None if res_grad.dtype == torch.float32 else 1e-3,
-            )
+            utils.gems_assert_close(res_grad, ref_grad, res_grad.dtype)
     else:
         utils.gems_assert_equal(res_grad, ref_grad)
 
