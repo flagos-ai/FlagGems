@@ -778,3 +778,30 @@ def test_std_mean_rows_nonfinite(dtype, case):
             torch.isneginf(mean) if case == "negative_inf" else torch.isposinf(mean)
         )
         assert (torch.isnan(mean) | signed_inf).all()
+
+
+@pytest.mark.std_mean
+@pytest.mark.parametrize("dim", [None, 0, -1, [0], [-1], []])
+@pytest.mark.parametrize("correction", [0, 1, None, 2, -1])
+@pytest.mark.parametrize("keepdim", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_std_mean_backward_scalar_virtual_axis(dim, correction, keepdim, dtype):
+    # CPU native is the scalar forward/backward contract. A 0/-1 is a
+    # virtual axis; an empty dim list must not introduce a physical axis.
+    source = torch.tensor(3.25, dtype=dtype)
+    reference = source.clone().requires_grad_()
+    expected = torch.std_mean(
+        reference, dim=dim, correction=correction, keepdim=keepdim
+    )
+    (want,) = torch.autograd.grad(
+        expected, reference, tuple(torch.ones_like(t) for t in expected)
+    )
+    x = source.to(flag_gems.device).requires_grad_()
+    actual = flag_gems.std_mean_correction(
+        x, dim=dim, correction=correction, keepdim=keepdim
+    )
+    (grad,) = torch.autograd.grad(actual, x, tuple(torch.ones_like(t) for t in actual))
+    assert all(t.shape == torch.Size([]) and t.dtype == dtype for t in actual)
+    for got, ref in zip(actual, expected):
+        utils.gems_assert_equal(got.cpu(), ref, equal_nan=True)
+    utils.gems_assert_equal(grad.cpu(), want, equal_nan=True)

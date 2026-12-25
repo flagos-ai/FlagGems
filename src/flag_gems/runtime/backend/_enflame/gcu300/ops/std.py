@@ -313,6 +313,12 @@ def _std_dim_non_inner_kernel(
 def std(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_ENFLAME_GCU300 STD")
     check_variance_dtype(x.dtype, "std")
+    if torch.is_grad_enabled() and x.requires_grad:
+        # The native fast kernels are forward-only. Reuse the established
+        # std-specific autograd bridge, including its virtual scalar axes.
+        from flag_gems.ops.std import std as generic_std
+
+        return generic_std(x, dim=dim, correction=correction, keepdim=keepdim)
     if x.ndim == 0 and dim is not None:
         # Scalars have no physical axis; the shared path validates 0/-1.
         from flag_gems import std_mean_correction

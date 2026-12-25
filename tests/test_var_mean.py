@@ -169,6 +169,9 @@ def test_var_mean_large_partial_precision_and_gradient(
     x = x.detach().requires_grad_()
     with dispatch_through_gems("var_mean", "var_mean.correction"):
         var, mean = torch.ops.aten.var_mean.correction(x, dim=None, correction=0)
+        if flag_gems.vendor_name == "kunlunxin":
+            assert type(var.grad_fn).__name__ == "VarMeanFunctionBackward"
+            assert var.grad_fn is mean.grad_fn
         (grad,) = torch.autograd.grad(
             (var, mean), x, (torch.ones_like(var), torch.ones_like(mean))
         )

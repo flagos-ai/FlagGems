@@ -160,8 +160,8 @@ class VarMeanFunction(torch.autograd.Function):
 
     ``_FULL_CONFIG`` overrides the device key of ``aten::var_mean.correction``
     and lets the Autograd key fall through, so without a bridge the
-    differentiable path would be lost entirely. This Function runs the Triton
-    forward and routes the gradient through ``flag_gems.ops.var_mean_backward``.
+    differentiable path would be lost entirely. This Function runs the selected raw forward provider
+    and routes the gradient through ``flag_gems.ops.var_mean_backward``.
 
     ``aten::var_mean`` (``unbiased``) and ``aten::var_mean.dim`` are
     CompositeImplicitAutograd kernels that decompose into ``var_mean.correction``,
@@ -169,12 +169,12 @@ class VarMeanFunction(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, x, dim, correction, keepdim):
+    def forward(ctx, x, dim, correction, keepdim, forward_impl):
         ctx.dim = dim
         ctx.correction = correction
         ctx.keepdim = keepdim
         ctx.save_for_backward(x)
-        return _var_mean_forward(x, dim, correction=correction, keepdim=keepdim)
+        return forward_impl(x, dim, correction=correction, keepdim=keepdim)
 
     @staticmethod
     def backward(ctx, grad_var, grad_mean):
@@ -189,6 +189,7 @@ class VarMeanFunction(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -197,7 +198,7 @@ def var_mean(x, dim=None, *, correction=None, keepdim=False):
     if correction is None:
         correction = 1.0
     if torch.is_grad_enabled() and x.requires_grad:
-        return VarMeanFunction.apply(x, dim, correction, keepdim)
+        return VarMeanFunction.apply(x, dim, correction, keepdim, _var_mean_forward)
     return _var_mean_forward(x, dim, correction=correction, keepdim=keepdim)
 
 

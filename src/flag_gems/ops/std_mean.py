@@ -2005,23 +2005,29 @@ class _StdMean(torch.autograd.Function):
     def forward(ctx, inp, dim, correction, keepdim):
         ctx.set_materialize_grads(False)
         dims = _normalize_dims(dim, inp.ndim)
+        if inp.ndim == 0:
+            # A valid 0/-1 is a virtual axis. Validate it, but never index a
+            # nonexistent physical shape/stride or apply non-scalar rules.
+            dims = []
         ctx.count = math.prod(inp.shape[d] for d in dims)
         effective_correction = 1.0 if correction is None else correction
         ctx.denominator = max(0.0, ctx.count - effective_correction)
         # ATen's empty-dim backward uses 1 - correction as the denominator
         # (with correction=0 treated as 1), rather than N - correction.
-        if isinstance(dim, (tuple, list)) and len(dim) == 0:
+        if inp.ndim != 0 and isinstance(dim, (tuple, list)) and len(dim) == 0:
             ctx.denominator = (
                 1.0 if effective_correction == 0 else 1.0 - effective_correction
             )
         ctx.native_empty_dim_correction_one = (
-            isinstance(dim, (tuple, list))
+            inp.ndim != 0
+            and isinstance(dim, (tuple, list))
             and len(dim) == 0
             and effective_correction == 1.0
         )
         ctx.zero_std_grad = (
             dim is not None
             and not (isinstance(dim, (tuple, list)) and len(dim) == 0)
+            and bool(dims)
             and dims[-1] == inp.ndim - 1
             and ctx.count - effective_correction <= 0
         )

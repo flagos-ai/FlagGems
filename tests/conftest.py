@@ -166,6 +166,11 @@ def dispatch_through_gems(monkeypatch):
             return original(*args, **kwargs)
 
         observed.__name__ = original.__name__
+        # The registrar consults this precise flag when deciding whether a
+        # provider-owned Autograd key may fall through. Observing a call
+        # must not silently change how the selected operator differentiates.
+        if getattr(original, "attaches_autograd", False):
+            observed.attaches_autograd = True
         with monkeypatch.context() as patch:
             patch.setattr(flag_gems, op_name, observed)
             lib = torch.library.Library("aten", "IMPL")

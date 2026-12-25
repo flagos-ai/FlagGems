@@ -17,6 +17,7 @@ import math
 
 import torch
 
+from flag_gems.ops.var_mean import VarMeanFunction
 from flag_gems.utils import dim_compress
 from flag_gems.utils.reduction_helpers import fill_scalar_, normalize_dims
 from flag_gems.utils.variance import check_variance_dtype
@@ -28,6 +29,21 @@ logger = logging.getLogger(__name__)
 
 def var_mean(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_KUNLUNXIN VAR_MEAN")
+    correction = 1.0 if correction is None else correction
+    if torch.is_grad_enabled() and x.requires_grad:
+        # Reuse the normal precision-preserving backward bridge. Native
+        # autograd differentiates using its rounded mean, which loses the
+        # centered residual for large common offsets.
+        return VarMeanFunction.apply(x, dim, correction, keepdim, _var_mean_forward)
+    return _var_mean_forward(x, dim, correction=correction, keepdim=keepdim)
+
+
+# The shared registrar should retain the Autograd fallthrough for this
+# provider, which attaches its own backward node.
+var_mean.attaches_autograd = True
+
+
+def _var_mean_forward(x, dim, *, correction, keepdim):
     check_variance_dtype(x.dtype, "var_mean")
     dims = normalize_dims(x, dim)
     correction = 1.0 if correction is None else float(correction)
