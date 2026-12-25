@@ -1029,18 +1029,34 @@ def _gw_dot_reduce_kernel(
     mco = co < CO
     jj = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     mj = jj < CIKK
-    ss = tl.arange(0, BLOCK_S)
-    ms = ss < SPLIT_K
 
-    v = tl.load(
-        part_ptr
-        + ss[:, None, None] * SP_PID
-        + co[None, :, None] * SP_CO
-        + jj[None, None, :],
-        mask=ms[:, None, None] & mco[None, :, None] & mj[None, None, :],
-        other=0.0,
-    )
-    acc = tl.sum(v, axis=0)
+    # Reduce the split-K partials in chunks of BLOCK_S along the S axis. A
+    # single 3-D load of the whole (SPLIT_K, BLOCK_M, BLOCK_N) slab overflows
+    # the UB on backends with a small on-chip scratchpad (e.g. Ascend), where
+    # split_k can be large for small outputs; chunking keeps the live tile
+    # small while accumulating the exact same sum.
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    gb_acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    for s0 in range(0, SPLIT_K, BLOCK_S):
+        ss = s0 + tl.arange(0, BLOCK_S)
+        ms = ss < SPLIT_K
+        v = tl.load(
+            part_ptr
+            + ss[:, None, None] * SP_PID
+            + co[None, :, None] * SP_CO
+            + jj[None, None, :],
+            mask=ms[:, None, None] & mco[None, :, None] & mj[None, None, :],
+            other=0.0,
+        )
+        acc += tl.sum(v, axis=0)
+        if HAS_B:
+            if tl.program_id(1) == 0:
+                bp = tl.load(
+                    gbp_ptr + ss[:, None] * SGB_PID + co[None, :],
+                    mask=ms[:, None] & mco[None, :],
+                    other=0.0,
+                )
+                gb_acc += tl.sum(bp, axis=0)
 
     KK = KH * KW
     cij = jj // KK
@@ -1063,12 +1079,6 @@ def _gw_dot_reduce_kernel(
     # pid_n == 0 program owns gb, so exactly one program performs this.
     if HAS_B:
         if tl.program_id(1) == 0:
-            bp = tl.load(
-                gbp_ptr + ss[:, None] * SGB_PID + co[None, :],
-                mask=ms[:, None] & mco[None, :],
-                other=0.0,
-            )
-            gb_acc = tl.sum(bp, axis=0)
             tl.store(gb_ptr + co, gb_acc.to(gb_ptr.dtype.element_ty), mask=mco)
 
 
@@ -1234,8 +1244,17 @@ def _slow_conv2d_backward_dot(
             if ow is not None
             else torch.empty((co, ci, kh, kw), dtype=self.dtype, device=self.device)
         )
+        # Reuse the caller-provided grad_bias buffer (out2 / grad_bias=) when
+        # present so the returned tensor is that exact object; allocating a
+        # fresh buffer silently left the supplied `out` untouched (NaN sentinel).
         gb = (
-            torch.empty((co,), dtype=self.dtype, device=self.device) if fuse_b else None
+            (
+                ob
+                if ob is not None
+                else torch.empty((co,), dtype=self.dtype, device=self.device)
+            )
+            if fuse_b
+            else None
         )
         cikk = ci * kh * kw
         block_m = 32 if co >= 32 else 16
@@ -1317,7 +1336,7 @@ def _slow_conv2d_backward_dot(
                 KW=kw,
                 BLOCK_M=block_m,
                 BLOCK_N=block_n,
-                BLOCK_S=_next_pow2(split_k),
+                BLOCK_S=min(16, _next_pow2(split_k)),
                 num_warps=4,
             )
         elif fuse_b:
