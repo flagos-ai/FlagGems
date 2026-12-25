@@ -16,7 +16,6 @@
 import logging
 
 import torch
-import torch_npu  # noqa: F401  (must be imported before triton in this environment)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
@@ -213,8 +212,11 @@ def smooth_l1_loss_backward(grad_output, input, target, reduction=1, beta=1.0):
 
     cdiv = (n + _BLOCK - 1) // _BLOCK
 
+    # Partial DMA tiles can leave lanes undefined on Ascend. Use masked
+    # loads for tails when the four-dimensional stride path can handle them.
     if (
-        i_v.is_contiguous()
+        (n % _BLOCK == 0 or len(out_shape) > 4)
+        and i_v.is_contiguous()
         and t_v.is_contiguous()
         and (g_scalar or g_v.is_contiguous())
     ):

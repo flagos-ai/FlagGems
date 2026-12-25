@@ -38,6 +38,8 @@ def test_fix_byte(shape, dtype):
     # ATen fix accepts integer dtypes and leaves them unchanged.
     inp = utils.randint_in_range(shape, dtype).to(flag_gems.device)
     ref_inp = utils.to_reference(inp)
+    if flag_gems.vendor_name == "ascend":
+        ref_inp = ref_inp.cpu()
 
     ref_out = torch.fix(ref_inp)
     res_out = flag_gems.fix(inp)
@@ -136,6 +138,9 @@ def test_fix_range(shape, dtype, value_range):
         utils.gems_assert_close(res_out.float(), ref_out.float(), torch.float32)
     else:
         ref_inp = utils.to_reference(inp)
+        if flag_gems.vendor_name == "ascend" and not dtype.is_floating_point:
+            # aclnnTrunc accepts floating inputs only.
+            ref_inp = ref_inp.cpu()
         ref_out = torch.fix(ref_inp)
         res_out = flag_gems.fix(inp)
         utils.gems_assert_close(res_out, ref_out, dtype)
