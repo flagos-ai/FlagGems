@@ -190,3 +190,42 @@ def test_enflame_cumsum_integer_promotion(dtype, strided):
     ref_view.cumsum_(1)
     assert flag_gems.cumsum_(view, 1) is view
     utils.gems_assert_equal(actual.cpu(), original)
+
+
+@pytest.mark.cumsum
+@pytest.mark.cumsum_out
+@pytest.mark.cumsum_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "enflame", reason="GCU wide integer carry lowering"
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.int32] + ([torch.int64] if utils.int64_is_supported else [])
+)
+@pytest.mark.parametrize("strided", [False, True])
+def test_enflame_cumsum_word_carry_and_modular_overflow(dtype, strided):
+    limits = torch.iinfo(dtype)
+    pattern = torch.tensor(
+        [limits.max, limits.max, 1, limits.min, -1, 7, -9], dtype=dtype
+    )
+    size = 2 * 513 * 5
+    source = pattern.repeat((size + pattern.numel() - 1) // pattern.numel())[:size]
+    source = source.reshape(2, 513, 5)
+    actual = source.to(flag_gems.device)
+    view = actual[..., 1::2] if strided else actual
+    ref = source[..., 1::2] if strided else source
+    expected = ref.cumsum(1)
+    utils.gems_assert_equal(flag_gems.cumsum(view, 1).cpu(), expected)
+    # Cross-tile carry must be exact, including signed overflow. The
+    # strided destination must retain every untouched backing element.
+    expected_storage = torch.full((*expected.shape, 2), 123, dtype=expected.dtype)
+    backing = expected_storage.to(view.device)
+    out = backing[..., 1]
+    expected_storage[..., 1] = expected
+    assert flag_gems.cumsum_out(view, 1, dtype=torch.int64, out=out) is out
+    utils.gems_assert_equal(backing.cpu(), expected_storage)
+
+    original = source.clone()
+    ref_view = original[..., 1::2] if strided else original
+    ref_view.cumsum_(1)
+    assert flag_gems.cumsum_(view, 1) is view
+    utils.gems_assert_equal(actual.cpu(), original)

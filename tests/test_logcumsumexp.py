@@ -395,6 +395,35 @@ def test_operator_contract_logcumsumexp_stable_prefix(values, dim):
     )
 
 
+@pytest.mark.logcumsumexp
+@pytest.mark.parametrize("dim", [0, 1])
+@pytest.mark.parametrize("count", [33, 4097])
+def test_operator_contract_logcumsumexp_prefix_max_across_tiles(dim, count):
+    # The final giant maximum must not erase the earlier prefix. Test both
+    # the innermost path and independent inner lanes, including a chunk tail.
+    rows = torch.stack(
+        (torch.linspace(-0.25, 0.25, count), torch.full((count,), 1000.0)), dim=0
+    )
+    rows[0, -1] = 1000.0
+    rows[1, 0] = -float("inf")
+    rows[1, -1] = float("inf")
+    source = rows.T.contiguous() if dim == 0 else rows
+    expected = torch.logcumsumexp(source.double(), dim)
+    actual = flag_gems.logcumsumexp(source.to(flag_gems.device), dim)
+    repeat = flag_gems.logcumsumexp(source.to(flag_gems.device), dim)
+    utils.gems_assert_equal(actual.cpu(), repeat.cpu(), equal_nan=True)
+    utils.gems_assert_close(actual.cpu(), expected, source.dtype, equal_nan=True)
+    # The short early finite prefixes must not be hidden by a large
+    # high-offset tail or a reduction-wide relative norm.
+    if dim == 0:
+        first_row = actual.cpu()[:-1, 0]
+        first_gold = expected[:-1, 0]
+    else:
+        first_row = actual.cpu()[0, :-1]
+        first_gold = expected[0, :-1]
+    utils.gems_assert_close(first_row, first_gold, source.dtype, atol=1e-5)
+
+
 @pytest.mark.logcumsumexp_out
 def test_operator_contract_logcumsumexp_long_strided_out():
     x = torch.linspace(-1000, 1000, 17001, device=flag_gems.device)

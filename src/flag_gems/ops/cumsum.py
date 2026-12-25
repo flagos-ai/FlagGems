@@ -242,6 +242,89 @@ def scan_then_fan(inp, out, A, B, C, dtype):
             add_base_sum_abc_kernel[grid](out, partial_sum, B, C, part_num, BLOCK_SIZE)
 
 
+@triton.jit
+def _gcu_scan_add_words(lo_a, hi_a, lo_b, hi_b):
+    # Exact two's-complement addition modulo 2**64. GCU300 does not
+    # lower vector i64 addition; the unsigned carry stays in 32-bit ALU.
+    lo = (lo_a + lo_b).to(tl.uint32)
+    hi = (hi_a + hi_b + (lo < lo_a).to(tl.uint32)).to(tl.uint32)
+    return lo, hi
+
+
+@triton.jit
+def _gcu_integer_scan_words(inp, out, ROWS, N, K, BLOCK: tl.constexpr):
+    lane = tl.arange(0, BLOCK)
+    pid = tl.program_id(0).to(tl.int64)
+    step = tl.num_programs(0)
+    for row in range(pid, ROWS, step):
+        base = (row // K) * N * K + row % K
+        carry_lo = tl.full((), 0, tl.uint32)
+        carry_hi = tl.full((), 0, tl.uint32)
+        for start in range(0, N, BLOCK):
+            active = start + lane < N
+            # Keep the scalar row/tile base 64-bit. The host bounds the
+            # lane offsets (including word reinterpretation) to int32.
+            safe_lane = tl.minimum(lane, N - 1 - start).to(tl.int32)
+            offset = safe_lane * K.to(tl.int32)
+            tile_base = base + start.to(tl.int64) * K
+            if inp.dtype.element_ty == tl.int64:
+                # The GCU integer storage ABI uses little-endian words.
+                ip = inp.to(tl.pointer_type(tl.uint32)) + 2 * tile_base
+                lo = tl.load(ip + 2 * offset, active, 0)
+                hi = tl.load(ip + 2 * offset + 1, active, 0)
+            else:
+                value = tl.load(inp + tile_base + offset, active, 0)
+                lo = value.to(tl.uint32)
+                hi = tl.where(value < 0, 0xFFFFFFFF, 0).to(tl.uint32)
+            lo = tl.where(active, lo, 0).to(tl.uint32)
+            hi = tl.where(active, hi, 0).to(tl.uint32)
+            lo, hi = tl.associative_scan((lo, hi), 0, _gcu_scan_add_words)
+            lo, hi = _gcu_scan_add_words(carry_lo, carry_hi, lo, hi)
+            if out.dtype.element_ty == tl.int64:
+                # Pack bitwise, not by vector int64 addition. One ordinary
+                # full-width store owns each result, never two halfword writes.
+                packed = lo.to(tl.uint64) | (hi.to(tl.uint64) << 32)
+                tl.store(
+                    out + tile_base + offset,
+                    packed.to(tl.int64, bitcast=True),
+                    active,
+                )
+            else:
+                # A narrower integer result is exactly the low modular word.
+                tl.store(out + tile_base + offset, lo.to(out.dtype.element_ty), active)
+            # Masked tail lanes contribute zero, so the final lane carries
+            # the full tile's prefix. Extract it without a wide integer sum.
+            carry_lo = tl.sum(tl.where(lane == BLOCK - 1, lo, 0), 0).to(tl.uint32)
+            carry_hi = tl.sum(tl.where(lane == BLOCK - 1, hi, 0), 0).to(tl.uint32)
+
+
+@triton.jit
+def _gcu_integer_scan_scalar(inp, out, ROWS, N, K):
+    # Very large strides cannot be represented by a vector i32 lane offset.
+    # GCU scalar i64 arithmetic is supported; retain exact legal addressing.
+    pid = tl.program_id(0).to(tl.int64)
+    step = tl.num_programs(0)
+    for row in range(pid, ROWS, step):
+        base = (row // K) * N * K + row % K
+        total = tl.full((), 0, tl.int64)
+        for i in range(0, N):
+            offset = base + i.to(tl.int64) * K
+            total += tl.load(inp + offset).to(tl.int64)
+            tl.store(out + offset, total)
+
+
+def _gcu_scan_wide_integer(inp, out, M, N, K):
+    # The cap also covers two-word input addresses. Each program owns
+    # complete independent logical scan rows, including cross-tile carry.
+    block = 256
+    rows = M * K
+    grid = (min(rows, 65535),)
+    if K > ((1 << 31) - 1) // (2 * block):
+        _gcu_integer_scan_scalar[grid](inp, out, rows, N, K, num_warps=1)
+    else:
+        _gcu_integer_scan_words[grid](inp, out, rows, N, K, BLOCK=block, num_warps=4)
+
+
 @libentry()
 @triton.jit
 def _scan_transposed_fp32(
@@ -395,7 +478,14 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
         work = torch.empty(original_shape, dtype=work_dtype, device=inp.device)
     if inp.numel():
         with torch_device_fn.device(inp.device):
-            if K == 1:
+            if (
+                device == "gcu"
+                and dtype
+                in (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64)
+                and (K > 1 or N > _ROW_SCAN_TILE_LIMIT)
+            ):
+                _gcu_scan_wide_integer(inp, work, M, N, K)
+            elif K == 1:
                 reduce_then_scan_row(inp, work, M, N, compute_dtype)
             else:
                 scan_then_fan(inp, work, M, N, K, compute_dtype)
