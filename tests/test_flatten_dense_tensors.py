@@ -22,6 +22,8 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 # Each entry is one tensor list. The single-tensor entries check the zero-copy
 # view fast path, the two-to-four contiguous entries check the 2-D grid kernel,
 # and the five-plus entries check the metadata fallback. Mixed ranks and
@@ -121,6 +123,56 @@ def test_flatten_dense_tensors_shapes(shapes, dtype):
     assert res_out.shape == ref_out.shape
     # The op only moves elements, so the result must match bit for bit.
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.flatten_dense_tensors
+@pytest.mark.parametrize(
+    "shapes",
+    [
+        [(8192,), (4096,)],
+        [(4096,), (8192,)],
+        [(8192,), (4096,), (8192,)],
+        [(8192,), (8192,)],
+        [(4096,), (4096,)],
+    ],
+)
+def test_flatten_dense_tensors_block_aligned_sizes(shapes):
+    # On Kunlunxin's contiguous fast path FP32 uses a 4096-element tile. Every
+    # size here is a multiple of the tile, so the unequal inputs used to take
+    # the unmasked path and read/write past the shorter tensors' storage;
+    # unequal block-aligned sizes must stay masked while equal ones may stay
+    # unmasked.
+    inp = _make_inputs(shapes, torch.float32)
+
+    ref_out = _reference(inp)
+    res_out = flag_gems.flatten_dense_tensors(inp)
+    assert res_out.device == inp[0].device
+
+    assert res_out.shape == ref_out.shape
+    utils.gems_assert_equal(res_out, ref_out)
+
+    if IS_KUNLUNXIN:
+        # The contiguous fused path writes chunks on a shared grid. A backing
+        # buffer with a guard region after the flattened output turns any
+        # out-of-bounds store from the shorter tensors into a visible
+        # corruption instead of silent allocator damage.
+        from flag_gems.runtime.backend._kunlunxin.ops.flatten_dense_tensors import (
+            _fused_contig,
+        )
+
+        total = sum(t.numel() for t in inp)
+        guard = 4096
+        backing = torch.randn(
+            total + guard, dtype=torch.float32, device=flag_gems.device
+        )
+        guard_before = backing[total:].clone()
+        out = backing[:total]
+        _fused_contig(inp, out)
+        utils.gems_assert_equal(out, ref_out)
+        assert torch.equal(backing[total:], guard_before), (
+            "flatten_dense_tensors wrote past the output for block-aligned "
+            "unequal input sizes"
+        )
 
 
 @pytest.mark.flatten_dense_tensors

@@ -195,7 +195,12 @@ def _fused_contig(ts, out):
     nums = [t.numel() for t in ts]
     esize = ts[0].element_size()
     block = 16384 if esize <= 2 else 4096
-    masked = any(num % block != 0 for num in nums)
+    # Every tensor runs on the same chunk grid, so the unmasked path is only
+    # safe when all tensors have the same size and that size is a whole number
+    # of blocks. Unequal sizes otherwise leave the shorter tensors with fewer
+    # chunks than max_chunks and read/write past their storage.
+    equal_sizes = all(num == nums[0] for num in nums)
+    masked = not equal_sizes or nums[0] % block != 0
     max_chunks = max((num + block - 1) // block for num in nums)
     ptrs = [t.data_ptr() for t in ts] + [0] * (8 - npt)
     offs = offsets + [0] * (8 - npt)
