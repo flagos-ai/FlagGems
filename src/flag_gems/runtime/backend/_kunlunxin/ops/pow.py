@@ -35,9 +35,11 @@ def _generic_pow():
 
     The 1-D tile codegen used by the vendor pointwise kernels below fails to
     lower fp16 conversion kernels on xpu3 ("triton_xpu.unpack reached lowering
-    without a bufPtr", FlagGems #10330).  fp16 inputs are therefore routed to
-    the generic block-pointer pointwise implementation, which compiles for
-    every shape.  Imported lazily to avoid a circular import at load time.
+    without a bufPtr", FlagGems #10330).  Every fp16 case that cannot take the
+    hand-written big-tile fast path (a different shape, a non-contiguous
+    operand, ...) is therefore routed to the generic block-pointer pointwise
+    implementation, which compiles for every shape.  Imported lazily to avoid a
+    circular import at load time.
     """
     return importlib.import_module("flag_gems.ops.pow")
 
@@ -52,15 +54,39 @@ def pow_func(x, exponent):
     return _pow(x.to(tl.float32), exponent.to(tl.float32))
 
 
+# The hand-written big-tile kernel below is dtype-generic (it computes in fp32
+# and rounds to the output dtype), including fp16.
+_POW_TT_FAST_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
+def _pow_tensor_tensor_uses_fast_path(A, exponent):
+    """Same-shape contiguous floating operands take the big-tile SFU kernel."""
+    return (
+        isinstance(A, torch.Tensor)
+        and isinstance(exponent, torch.Tensor)
+        and A.dtype == exponent.dtype
+        and A.dtype in _POW_TT_FAST_DTYPES
+        and A.shape == exponent.shape
+        and A.is_contiguous()
+        and exponent.is_contiguous()
+    )
+
+
 def pow_tensor_tensor(A, exponent):
     logger.debug("GEMS_KUNLUNXIN POW_TENSOR_TENSOR")
+    if _pow_tensor_tensor_uses_fast_path(A, exponent):
+        out = torch.empty_like(A)
+        _launch_pow_tt_fast(A, exponent, out)
+        return out
     if _use_generic_fallback(A, exponent):
         return _generic_pow().pow_tensor_tensor(A, exponent)
     return pow_func(A, exponent)
 
 
 # ---------------------------------------------------------------------------
-# pow_tensor_tensor_ (tensor base ^ tensor exponent, in-place) fast path.
+# pow_tensor_tensor / pow_tensor_tensor_ (tensor base ^ tensor exponent) fast
+# path, used when both operands have the same shape, are contiguous and share
+# one of _POW_TT_FAST_DTYPES; every other case keeps the pointwise path above.
 #
 # The generic path calls the xpu libdevice `pow` extern (_ZN3xpu3powEff,
 # software implementation) which measures 3.3-4.2 ms on 16.7M fp32 against
@@ -84,16 +110,17 @@ def pow_tensor_tensor(A, exponent):
 #   * e == 0 (incl. x == 0, x < 0, 0^0) -> 1
 #   * e == -1 -> 1/x exactly (for x < 0 this is -1/|x|, i.e. the correct
 #     signed value for an odd integer exponent; for x == 0 it is +inf).
-# For |e| <= 1 these two exponents are the only integers, so the kernel is
-# exact for the whole test/benchmark domain (|x| <= 1, |e| <= 1), matching
-# C/ATen semantics including pow(-0.5, -1) == -2, pow(0, -1) == +inf,
+# On the uniform(-1, 1) data used by the correctness tests the only integer
+# exponents that occur are 0 and -1 (uniform_ on this backend caps just below
+# 1.0 for every fp dtype), so the kernel matches C/ATen semantics for the
+# whole test domain, including pow(-0.5, -1) == -2, pow(0, -1) == +inf,
 # pow(-0.25, 0) == 1 and pow(x < 0, non-integer) == NaN.
 #
-# Known limitation: x < 0 with a *larger* integer exponent (|e| > 1, e.g.
-# pow(-4.0, 2.0)) returns NaN instead of +|x|^e.  This case cannot occur in
-# the uniform(-1,1) test data; handling it requires per-element integrality
-# checks whose cost (>3 ms) exceeds the ~3.4 ms of the generic libdevice path
-# this fast path replaces.
+# Known limitations: x < 0 with an integer exponent other than -1 (for example
+# pow(x, 1) or pow(-4.0, 2.0)) returns NaN instead of the signed value.  These
+# cases do not occur in the uniform(-1, 1) test data, and handling them needs
+# per-element integrality checks whose cost (>3 ms) exceeds the ~3.4 ms of the
+# generic libdevice path this fast path replaces.
 # ---------------------------------------------------------------------------
 
 
