@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import contextmanager
+
 import pytest
 import torch
 
@@ -37,6 +39,18 @@ def _quantile_reference(x):
     return ref
 
 
+@contextmanager
+def _enable_special_ndtri():
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["special_ndtri"])
+        yield
+    finally:
+        flag_gems.current_work_registrar = previous_registrar
+        lib._destroy()
+
+
 def _check_backward(x, grad, *, dispatch=False):
     ref = _quantile_reference(x)
     ref.requires_grad_(True)
@@ -44,12 +58,8 @@ def _check_backward(x, grad, *, dispatch=False):
 
     x.requires_grad_(True)
     if dispatch:
-        lib = torch.library.Library("aten", "IMPL")
-        try:
-            flag_gems.only_enable(lib=lib, include=["special_ndtri"])
+        with _enable_special_ndtri():
             out = torch.special.ndtri(x)
-        finally:
-            lib._destroy()
     else:
         out = flag_gems.special_ndtri(x)
     assert type(out.grad_fn).__name__ == "_SpecialNdtriFunctionBackward"
@@ -109,22 +119,31 @@ def test_special_ndtri_backward_edges(dtype):
 @pytest.mark.special_ndtri_backward
 @needs_generic
 def test_special_ndtri_backward_tail():
-    # A single ulp in the fp32 quantile at p=1e-38 is amplified by
-    # exp(quantile**2 / 2). Compare against an upcast native gradient.
+    # Check cancellation near the old 1/8 split and rounding in the far
+    # tail, where exp(quantile**2 / 2) amplifies a single FP32 ulp.
     x = torch.tensor(
-        [1e-12, 1e-20, 1e-38], dtype=torch.float32, device=flag_gems.device
+        [0.12512928, 0.12344305, 0.03125, 1e-12, 1e-20, 1.206129e-31, 1e-38],
+        dtype=torch.float32,
+        device=flag_gems.device,
     )
     ref = _quantile_reference(x).requires_grad_()
-    expected = torch.autograd.grad(torch.special.ndtri(ref).sum(), ref)[0]
+    ref_out = torch.special.ndtri(ref)
+    expected = torch.autograd.grad(ref_out.sum(), ref)[0]
     x.requires_grad_()
-    actual = torch.autograd.grad(flag_gems.special_ndtri(x).sum(), x)[0]
-    torch.testing.assert_close(
-        actual.to(expected.device), expected.float(), rtol=2e-5, atol=0
+    out = flag_gems.special_ndtri(x)
+    utils.gems_assert_close(out, ref_out, x.dtype, atol=0)
+    actual = torch.autograd.grad(out.sum(), x)[0]
+    expected = expected.float()
+    # Comparing the relative error to zero keeps the bound at exactly 2e-5.
+    relative_error = (actual.to(expected.device) - expected) / expected
+    utils.gems_assert_close(
+        relative_error, torch.zeros_like(relative_error), torch.float32, atol=2e-5
     )
 
 
 @pytest.mark.special_ndtri_backward
 @needs_generic
+@utils._SKIP_COMPLEX
 def test_special_ndtri_backward_negative_views():
     # Both arguments have a negative bit but unchanged underlying storage.
     x = torch.tensor([0.15, 0.25, 0.5, 0.8], device=flag_gems.device)
@@ -177,15 +196,11 @@ def test_special_ndtri_forward_only_override(monkeypatch):
     native = torch.special.ndtri(ref)
     expected = torch.autograd.grad(native.sum(), ref)[0]
     monkeypatch.setattr(flag_gems, "special_ndtri", special_ndtri)
-    lib = torch.library.Library("aten", "IMPL")
-    try:
-        flag_gems.only_enable(lib=lib, include=["special_ndtri"])
+    with _enable_special_ndtri():
         assert "special_ndtri" in flag_gems.current_work_registrar.get_all_keys()
         y = torch.special.ndtri(x)
         assert type(y.grad_fn) is type(native.grad_fn)
         actual = torch.autograd.grad(y.sum(), x)[0]
         cpu = torch.tensor([0.5], requires_grad=True, device="cpu")
         assert torch.special.ndtri(cpu).grad_fn is not None
-    finally:
-        lib._destroy()
     utils.gems_assert_close(actual, expected, x.dtype)

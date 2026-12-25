@@ -40,27 +40,22 @@ _MIN_PROGRAMS = 64
 # so that every CTA runs several tiles of the grid-stride loop.
 _MAX_CTAS = 512
 
-_IS_NVIDIA = tl.constexpr(runtime_device.vendor_name == "nvidia")
 _INF = tl.constexpr(float("inf"))
 _NINF = tl.constexpr(float("-inf"))
 
 
 @triton.jit
 def _ndtri_math(p):
-    if _IS_NVIDIA:
-        # The exponential in the VJP amplifies forward errors in the tails.
-        return tl_extra_shim.normcdfinv(p.to(tl.float64)).to(p.dtype)
+    if p.dtype == tl.float64:
+        return tl_extra_shim.normcdfinv(p)
 
-    # fp32 rational approximation (Acklam). The branch split is moved from
-    # 0.02425 to 0.125 because the measured fp32 error of the central rational
-    # branch reaches ~9e-5 near its boundary, while the symmetric tail branch
-    # stays at ~1e-6 all the way out to p = 1e-10..1e-38.
-    # symmetric tail: work on pp = min(p, 1 - p) so a single log covers both
-    # tails (1 - p is exact for p > 1/2 by Sterbenz).
+    # FP32 Acklam approximation. Fold the two tails onto a single
+    # probability so that both use the same logarithm.
     lo = p < 0.5
     pp = tl.where(lo, p, 1.0 - p)
     s = tl.where(lo, 1.0, -1.0)
-    q = tl.sqrt(-2.0 * tl.log(pp))
+    u = -2.0 * tl.log(pp)
+    q = tl.sqrt(u)
     # Recenter Acklam's tail R(q) at q=3. For h=q-3 the same rational
     # function is R(q) = (R(3) + 3) - q + h*C(h)/D(h), with D(0)=1.
     # Evaluating only the small correction as a quotient limits rounding
@@ -76,26 +71,31 @@ def _ndtri_math(p):
     den = 0.1322669289941616 + den * h
     den = 0.641475584443684 + den * h
     den = 1.0 + den * h
-    tail = s * ((0.7133796621733375 - q) + h * (corr / den))
+    # Apply the Newton correction for sqrt(u) to the small term before
+    # subtracting q. Rounding it away can push tail gradients past 2e-5.
+    residual = tl.fma(-q, q, u) / (2.0 * q)
+    tail = s * ((0.7133796621733375 + h * (corr / den) - residual) - q)
 
-    # central branch for |p - 1/2| <= 0.375
+    # Write Acklam's central P(r)/Q(r) as P(0) + r*C(t)/D(t).
+    # Shift both polynomials to t = (15/32)^2 - r and normalize D(0)=1.
+    # All terms are then positive for pp >= 1/32, avoiding cancellation.
     d = p - 0.5
     r = d * d
-    cnum = -3.969683028665376e01
-    cnum = 2.209460984245205e02 + cnum * r
-    cnum = -2.759285104469687e02 + cnum * r
-    cnum = 1.383577518672690e02 + cnum * r
-    cnum = -3.066479806614716e01 + cnum * r
-    cnum = 2.506628277459239e00 + cnum * r
-    cden = -5.447609879822406e01
-    cden = 1.615858368580409e02 + cden * r
-    cden = -1.556989798598866e02 + cden * r
-    cden = 6.680131188771972e01 + cden * r
-    cden = -1.328068155288572e01 + cden * r
-    cden = 1.0 + cden * r
-    cen = cnum * d / cden
+    t = pp * (1.0 - pp) - 0.0302734375  # 31/1024
+    cnum = 23800.176287704024
+    cnum = 24318.4247529623 + cnum * t
+    cnum = 5174.9893366191845 + cnum * t
+    cnum = 341.55481814824293 + cnum * t
+    cnum = 6.677388870249936 + cnum * t
+    cden = 13386.479335571841
+    cden = 24999.862697286047 + cden * t
+    cden = 9824.607493300768 + cden * t
+    cden = 1276.9789016378777 + cden * t
+    cden = 62.472951658945696 + cden * t
+    cden = 1.0 + cden * t
+    cen = d * 2.506628277459239 + (d * r) * (cnum / cden)
 
-    x = tl.where((p >= 0.125) & (p <= 0.875), cen, tail)
+    x = tl.where(pp >= 0.03125, cen, tail)
     # neither rational form reaches the exact end points by itself
     x = tl.where(p == 0.0, _NINF, x)
     x = tl.where(p == 1.0, _INF, x)
@@ -181,11 +181,13 @@ def _pad8(shape, stride):
     return [1] * pad + [int(v) for v in shape], [0] * pad + [int(v) for v in stride]
 
 
-def _pick(n):
+def _pick(n, dt):
     """(grid.x, BLOCK) for a launch over n elements; the kernel is grid-stride."""
-    if runtime_device.vendor_name == "nvidia":
-        # Keep the double-precision quantile within the register budget.
-        return (min(triton.cdiv(n, 256), 65535),), 256
+    if dt == torch.float64 or runtime_device.vendor_name == "nvidia":
+        # FP64 normcdfinv needs a smaller tile. For NVIDIA FP32, use a
+        # full grid of 1K tiles to avoid register spills with 16K tiles.
+        block = 256 if dt == torch.float64 else _BLOCK
+        return (min(triton.cdiv(n, block), 65535),), block
     # The large 16K tile exceeds the 910B unified buffer for the
     # rational approximation. Reuse the 1K tile and grid-stride loop.
     if runtime_device.vendor_name == "ascend" or n < _BIG_TOTAL:
@@ -224,7 +226,7 @@ def _special_ndtri_forward_impl(x):
     if n == 0:
         return out
 
-    grid, block = _pick(n)
+    grid, block = _pick(n, dt)
     even = n % block == 0
 
     if dt is torch.float64 and x.device.type == "gcu":
