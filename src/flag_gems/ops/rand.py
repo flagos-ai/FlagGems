@@ -33,10 +33,11 @@ device_ = device
 @triton.jit
 def _uint_to_uniform_float_for_dtype(x, dtype: tl.constexpr):
     # A significand-sized integer grid stays below one after the output cast.
+    # The shifted bits fit in int32, which Ascend can convert to float32.
     if dtype == tl.float16:
-        return (x >> 21).to(tl.float32) * (1.0 / 2048.0)
+        return (x >> 21).to(tl.int32, bitcast=True).to(tl.float32) * (1.0 / 2048.0)
     elif dtype == tl.bfloat16:
-        return (x >> 24).to(tl.float32) * (1.0 / 256.0)
+        return (x >> 24).to(tl.int32, bitcast=True).to(tl.float32) * (1.0 / 256.0)
     else:
         return uint_to_uniform_float(x)
 
