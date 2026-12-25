@@ -136,7 +136,7 @@ def test_masked_scatter_broadcasts_input():
     actual = flag_gems.masked_scatter(
         inp.to(flag_gems.device), mask.to(flag_gems.device), src.to(flag_gems.device)
     )
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_equal(actual.cpu(), expected)
 
 
 @pytest.mark.masked_scatter_
@@ -153,7 +153,7 @@ def test_masked_scatter_strided_inplace(n):
         view, mask.to(flag_gems.device), source.to(flag_gems.device)
     )
     assert result is view
-    torch.testing.assert_close(base.cpu(), expected)
+    utils.gems_assert_equal(base.cpu(), expected)
 
 
 @pytest.mark.masked_scatter
@@ -175,4 +175,4 @@ def test_masked_scatter_boolean_tail_public(size, all_false):
             mask.to(flag_gems.device),
             source.to(flag_gems.device),
         )
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_equal(actual.cpu(), expected)
