@@ -19,6 +19,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 
 @pytest.mark.fmax_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -124,3 +126,27 @@ def test_fmax_backward_grad_fn():
     result.backward(grad)
     utils.gems_assert_equal(a.grad, a_ref.grad)
     utils.gems_assert_equal(b.grad, b_ref.grad)
+
+
+@pytest.mark.fmax_backward
+def test_fmax_backward_broadcast_large_plus_small_grad():
+    # Upstream gradient with a large cancelling pair around a small residual.
+    # The reduction must not let a fixed lane order let 1e8 swallow the +1.
+    if IS_KUNLUNXIN:
+        a = torch.tensor(
+            1.0, dtype=torch.float32, device=flag_gems.device, requires_grad=True
+        )
+        b = torch.zeros(8, dtype=torch.float32, device=flag_gems.device)
+        grad = torch.tensor(
+            [1e8, -1e8, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            dtype=torch.float32,
+            device=flag_gems.device,
+        )
+        a_ref = utils.to_reference(a).detach().requires_grad_()
+        b_ref = utils.to_reference(b)
+        torch.fmax(a_ref, b_ref).backward(utils.to_reference(grad))
+        flag_gems.fmax(a, b).backward(grad)
+        utils.gems_assert_equal(a.grad, a_ref.grad)
+        assert a.grad.item() == 1.0
+    else:
+        pytest.skip("kunlunxin reduction-order regression")
