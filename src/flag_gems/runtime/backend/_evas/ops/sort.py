@@ -7,6 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.sort import index_autograd
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.tensor_wrapper import StridedBuffer
@@ -299,6 +300,15 @@ def _buffers(tensor):
 
 def sort_stable(inp, *, stable, dim=-1, descending=False):
     logger.debug("GEMS_EVAS SORT_STABLE")
+    return index_autograd(
+        "sort",
+        _sort_stable_forward_impl,
+        [inp],
+        {"dim": dim, "descending": descending, "stable": stable},
+    )
+
+
+def _sort_stable_forward_impl(inp, *, stable, dim=-1, descending=False):
     if inp.device.type != "lpu":
         raise NotImplementedError("EVAS sort requires an LPU input")
     if inp.dtype not in (
@@ -428,4 +438,10 @@ def sort_stable(inp, *, stable, dim=-1, descending=False):
 
 def sort(inp, dim=-1, descending=False):
     logger.debug("GEMS_EVAS SORT")
-    return sort_stable(inp, stable=False, dim=dim, descending=descending)
+    return index_autograd(
+        "sort", _sort_forward_impl, [inp], {"dim": dim, "descending": descending}
+    )
+
+
+def _sort_forward_impl(inp, dim=-1, descending=False):
+    return _sort_stable_forward_impl(inp, stable=False, dim=dim, descending=descending)
