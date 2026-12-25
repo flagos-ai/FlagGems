@@ -17,6 +17,7 @@ Two properties this file tests that a naive parameterization would miss:
   are what would catch that.
 """
 
+import gc
 import logging
 
 import pytest
@@ -835,3 +836,88 @@ def test_foreach_clamp_scalar_rejects_bool(core):
     inp = [torch.tensor([True, False], dtype=torch.bool, device=device)]
     with pytest.raises(RuntimeError):
         _gems(f"_foreach_{core}.Scalar")(inp, True)
+
+
+@pytest.mark.foreach_copy_
+@pytest.mark.skipif(
+    flag_gems.device != "cuda" or not hasattr(torch.cuda, "CUDAGraph"),
+    reason="CUDA graph capture test requires CUDA",
+)
+def test_foreach_copy_cuda_graph_capture_and_replay():
+    """Issue #12572: foreach metadata H2D upload must be pinned during CUDA graph capture."""
+    dsts_a = [torch.zeros(128, dtype=torch.bfloat16, device="cuda") for _ in range(4)]
+    srcs_a = [torch.ones(128, dtype=torch.bfloat16, device="cuda") for _ in range(4)]
+    dsts_b = [torch.zeros(64, dtype=torch.float32, device="cuda") for _ in range(3)]
+    srcs_b = [
+        torch.full((64,), float(i + 1), dtype=torch.float32, device="cuda")
+        for i in range(3)
+    ]
+
+    graph_a = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph_a):
+        _gems("_foreach_copy_")(dsts_a, srcs_a)
+
+    graph_b = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph_b):
+        _gems("_foreach_copy_")(dsts_b, srcs_b)
+
+    # Encourage GC of any unretained host staging tensors before replaying.
+    gc.collect()
+
+    graph_a.replay()
+    graph_b.replay()
+    torch.cuda.synchronize()
+    for d, s in zip(dsts_a, srcs_a):
+        torch.testing.assert_close(d, s)
+    for d, s in zip(dsts_b, srcs_b):
+        torch.testing.assert_close(d, s)
+
+    # Mutate sources in-place and replay out of capture order to verify no aliasing.
+    for i, s in enumerate(srcs_a):
+        s.fill_(float(i + 2) * 1.5)
+    for i, s in enumerate(srcs_b):
+        s.fill_(-float(i + 1) * 0.5)
+    graph_b.replay()
+    graph_a.replay()
+    torch.cuda.synchronize()
+    for d, s in zip(dsts_a, srcs_a):
+        torch.testing.assert_close(d, s)
+    for d, s in zip(dsts_b, srcs_b):
+        torch.testing.assert_close(d, s)
+
+
+@pytest.mark.foreach_copy_
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.skipif(
+    flag_gems.device != "cuda" or not hasattr(torch.cuda, "CUDAGraph"),
+    reason="CUDA graph capture test requires CUDA",
+)
+def test_foreach_scalar_list_and_ternary_cuda_graph_capture(dtype):
+    """Scalar-list binary and ternary uploads must also be pinned during CUDA graph capture."""
+    scalars = [0.5, 1.0, 1.5, 2.0]
+    dst_add = [torch.ones(128, dtype=dtype, device="cuda") for _ in range(4)]
+    dst_cmul = [torch.ones(128, dtype=dtype, device="cuda") for _ in range(4)]
+    t1 = [torch.full((128,), 2.0, dtype=dtype, device="cuda") for _ in range(4)]
+    t2 = [torch.full((128,), 3.0, dtype=dtype, device="cuda") for _ in range(4)]
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _gems("_foreach_add_.ScalarList")(dst_add, scalars)
+        _gems("_foreach_addcmul_.ScalarList")(dst_cmul, t1, t2, scalars)
+
+    gc.collect()
+    for d in dst_add:
+        d.fill_(1.0)
+    for d in dst_cmul:
+        d.fill_(1.0)
+
+    graph.replay()
+    torch.cuda.synchronize()
+    for d, sc in zip(dst_add, scalars):
+        torch.testing.assert_close(
+            d, torch.full_like(d, 1.0 + sc), rtol=1e-2, atol=1e-2
+        )
+    for d, sc in zip(dst_cmul, scalars):
+        torch.testing.assert_close(
+            d, torch.full_like(d, 1.0 + 6.0 * sc), rtol=1e-2, atol=1e-2
+        )
