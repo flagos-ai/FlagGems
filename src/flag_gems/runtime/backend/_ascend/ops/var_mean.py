@@ -95,7 +95,7 @@ def var_mean_welford_kernel(
 
     # 计算加权平均值
     weighted_sum = tl.sum(_mean * _count, axis=1)  # shape: (BLOCK_M,)
-    offset_mean = weighted_sum / tl.maximum(total_count, 1)  # shape: (BLOCK_M,)
+    mean = weighted_sum / tl.maximum(total_count, 1)  # shape: (BLOCK_M,)
 
     # 计算方差累积值
     # 对于每个元素，计算其对总体方差的贡献

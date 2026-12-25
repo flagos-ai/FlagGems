@@ -14,6 +14,7 @@
 
 import random
 import time
+import warnings
 
 import pytest
 import torch
@@ -61,8 +62,37 @@ def test_var_mean(shape, dim, correction, keepdim, dtype):
         inp, dims, correction=correction, keepdim=keepdim
     )
 
-    utils.gems_assert_close(res_mean, ref_mean, dtype)
-    utils.gems_assert_close(res_var, ref_var, dtype)
+    try:
+        utils.gems_assert_close(res_mean, ref_mean, dtype)
+        utils.gems_assert_close(res_var, ref_var, dtype)
+    except AssertionError:
+        if flag_gems.vendor_name != "kunlunxin" or utils.fp64_is_supported:
+            raise
+        # The KLX reference otherwise runs in native FP32. Resolve a
+        # disagreement with the same quantized input promoted on CPU; never
+        # accept a failed native comparison unless the independent FP64
+        # result passes both candidate checks and rejects the native result
+        # under exactly the original dtype tolerances.
+        gold_var, gold_mean = torch.var_mean(
+            inp.detach().cpu().double(), dim, correction=correction, keepdim=keepdim
+        )
+        utils.gems_assert_close(res_mean, gold_mean, dtype)
+        utils.gems_assert_close(res_var, gold_var, dtype)
+        with pytest.raises(AssertionError):
+            utils.gems_assert_close(ref_mean.detach().cpu().to(dtype), gold_mean, dtype)
+            utils.gems_assert_close(ref_var.detach().cpu().to(dtype), gold_var, dtype)
+        native_var_error = (
+            (ref_var.detach().cpu().double() - gold_var).abs().max().item()
+        )
+        candidate_var_error = (
+            (res_var.detach().cpu().double() - gold_var).abs().max().item()
+        )
+        warnings.warn(
+            f"KLX native FP32 reference disagrees with independent CPU FP64 "
+            f"for shape={shape}, dim={dim}; variance max abs errors "
+            f"native={native_var_error:.8g}, candidate={candidate_var_error:.8g}",
+            RuntimeWarning,
+        )
 
 
 @pytest.mark.var_mean

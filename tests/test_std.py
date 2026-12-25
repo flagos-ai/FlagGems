@@ -285,3 +285,26 @@ def test_std_backward_scalar_explicit_dim(dim, correction, keepdim, value):
     utils.gems_assert_close(
         actual_grad.cpu(), expected_grad, torch.float32, equal_nan=True
     )
+
+
+@pytest.mark.std
+@pytest.mark.skipif(flag_gems.vendor_name != "enflame", reason="GCU centered std")
+@pytest.mark.parametrize("dim", [None, 0, 1, [0, 1]])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_enflame_std_centered_native_paths(dim, dtype):
+    # Preserve wide finite magnitude, low-precision finite standard deviation,
+    # and an uneven tail across each actual GCU native reduction direction.
+    if dtype == torch.float16:
+        values = ((torch.arange(4099 * 13) % 2) * 2 - 1).reshape(4099, 13) * 400
+    elif dtype == torch.bfloat16:
+        values = (torch.arange(4099 * 13) % 7).reshape(4099, 13) / 4 + 100
+    else:
+        values = torch.full((4099, 13), float(2**70))
+    source = values.to(dtype)
+    expected = torch.std(source.double(), dim=dim, correction=0.25).to(dtype)
+    x = source.to(flag_gems.device)
+    first = flag_gems.std(x, dim=dim, correction=0.25).cpu()
+    second = flag_gems.std(x, dim=dim, correction=0.25).cpu()
+    utils.gems_assert_close(first, expected, dtype, atol=1e-5)
+    utils.gems_assert_close(second, expected, dtype, atol=1e-5)
+    utils.gems_assert_equal(first, second)
