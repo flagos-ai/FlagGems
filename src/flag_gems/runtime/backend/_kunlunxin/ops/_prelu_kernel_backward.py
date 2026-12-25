@@ -201,11 +201,18 @@ def _prelu_kernel_backward(*args, **kwargs):
             f"{flag_gems.device} tensors for Triton kernel."
         )
 
+    # Match the generic operator's dtype contract: mixed-dtype inputs are
+    # normalized to x.dtype before choosing the scalar fast path or the
+    # broadcast fallback, so both outputs keep x.dtype instead of the
+    # promoted dtype from pointwise_dynamic.
+    if weight.dtype != x.dtype:
+        weight = weight.to(dtype=x.dtype)
+    if grad_output.dtype != x.dtype:
+        grad_output = grad_output.to(dtype=x.dtype)
+
     if (
         weight.numel() == 1
         and x.dtype in _SCALAR_DTYPES
-        and grad_output.dtype == x.dtype
-        and weight.dtype == x.dtype
         and grad_output.shape == x.shape
         and grad_output.is_contiguous()
         and x.is_contiguous()

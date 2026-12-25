@@ -111,3 +111,30 @@ def test_prelu_kernel_backward_special_values(per_channel):
 
     utils.gems_assert_close(res_out[0], ref_out[0], torch.float32, equal_nan=True)
     utils.gems_assert_close(res_out[1], ref_out[1], torch.float32, equal_nan=True)
+
+
+@pytest.mark.prelu_kernel_backward
+@pytest.mark.parametrize("per_channel", [False, True])
+def test_prelu_kernel_backward_mixed_dtypes(per_channel):
+    """Mixed dtype inputs must normalize to x.dtype like the generic op."""
+    if flag_gems.vendor_name != "kunlunxin":
+        pytest.skip("covers kunlunxin mixed-dtype normalization")
+
+    shape = (4, 8)
+    x = torch.randn(shape, dtype=torch.float16, device=flag_gems.device)
+    grad_output = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    if per_channel:
+        weight = torch.randn(shape[-1], dtype=torch.bfloat16, device=flag_gems.device)
+    else:
+        weight = torch.randn(1, dtype=torch.bfloat16, device=flag_gems.device)
+
+    res_out = flag_gems._prelu_kernel_backward(grad_output, x, weight)
+    assert res_out[0].dtype == x.dtype
+    assert res_out[1].dtype == x.dtype
+
+    ref_grad_output, ref_x, ref_weight = _cpu_reference(
+        grad_output.to(x.dtype), x, weight.to(x.dtype)
+    )
+    ref_out = torch.ops.aten._prelu_kernel_backward(ref_grad_output, ref_x, ref_weight)
+    utils.gems_assert_close(res_out[0], ref_out[0], x.dtype)
+    utils.gems_assert_close(res_out[1], ref_out[1], x.dtype)
