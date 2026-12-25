@@ -3124,7 +3124,7 @@ _FULL_CONFIG = (
     ("silu_backward.grad_input", silu_backward_out),
     ("sin", sin, None, (AUTOGRAD_BACKEND_DISPATCH_KEY,) if sin is _ops.sin else ()),
     ("sin_", sin_),
-    ("sinc", sinc),
+    ("sinc", sinc, None, (AUTOGRAD_BACKEND_DISPATCH_KEY,) if sinc is _ops.sinc else ()),
     ("sinc_", sinc_),
     (
         "sinh",
