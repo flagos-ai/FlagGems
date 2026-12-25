@@ -120,7 +120,7 @@ def _launch_cosh_inplace(A, num_elements, is_fp32):
 
 
 def cosh_(A):
-    logger.debug("GEMS_ENFLAME COSH_")
+    logger.debug("GEMS_ENFLAME_GCU400 COSH_")
     num_elements = A.numel()
     if num_elements == 0:
         return A

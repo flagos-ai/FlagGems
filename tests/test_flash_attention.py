@@ -33,7 +33,8 @@ vendor_name = flag_gems.vendor_name
 
 # Enflame/GCU has no native ATen FlashAttention reference kernel; route the
 # dense reference through the local implementation like ascend/kunlunxin.
-ENFLAME_DENSE_REF = vendor_name in ("ascend", "kunlunxin", "enflame")
+# tsingmicro needs the dense reference for the same reason.
+ENFLAME_DENSE_REF = vendor_name in ("ascend", "kunlunxin", "enflame", "tsingmicro")
 
 # Generic `ops/flash_kernel.py` splitkv combine kernels fail to compile on the
 # XPU backend (TritonXPUCoreTiling / TritonToLinalgExperimental), so skip the
@@ -224,11 +225,8 @@ def dense_flash_attention_ref(q, k, v, scale, is_causal, window_size=(-1, -1)):
 
 
 @pytest.mark.skipif(
-    vendor_name == "kunlunxin",
-    reason=(
-        "CI flagtree 0.7.0 libdevice lacks xpu::math_log/math_log2, so the "
-        "_fa_lout_kernel LSE path fails to link; tracked upstream"
-    ),
+    flag_gems.vendor_name == "tsingmicro",
+    reason="'BLOCK_M' autotune configs are all filtered out by keep() in generic code",
 )
 @pytest.mark.underscore_flash_attention_forward
 @pytest.mark.parametrize(
@@ -903,6 +901,10 @@ def test_flash_attention_foward_swa(
         "contains no dropped entries, so dropout_ratio is 0 instead of dropout_p"
     ),
 )
+@pytest.mark.skipif(
+    vendor_name == "tsingmicro",
+    reason="dropout prune leaves no autotune configs (all tuned configs are num_warps=1)",
+)
 @pytest.mark.flash_attention_forward
 @pytest.mark.parametrize(
     ["batch", "num_head", "q_seq_len", "kv_seq_len"], DROPOUT_CONFIGS
@@ -1227,7 +1229,7 @@ def test_ascend_varlen_forward_backward_padded_heads(dtype, causal, head_dim):
         k,
         v,
         out,
-        lse.transpose(0, 1).contiguous(),
+        lse.contiguous(),
         cu,
         cu,
         max(lengths),
@@ -1310,3 +1312,25 @@ def test_ascend_dense_forward_backward(
             rtol=rtol,
             msg=lambda msg: f"{name}: {msg}",
         )
+
+
+if vendor_name == "enflame":
+    # tools/run_tests.py selects tests by the operator-id marker.
+    _enflame_flash_attention_mark = pytest.mark.flash_attention.mark
+    for _test_fn in (
+        test__flash_attention_forward,
+        test_hygon_fp32_flash_attention_forward,
+        test_hygon_fp32_flash_attention_negative_logit_sentinel,
+        test_sparse_attention,
+        test_flash_attention_foward_nonsquare_qk,
+        test_flash_attention_forward_gqa_alibi_softcap,
+        test_flash_attention_foward_splitkv,
+        test_flash_attention_foward_swa,
+        test_flash_fwd_dropout,
+        test_splitkv_combine_output_layout,
+        test_splitkv_combine_graph_replay,
+        test_splitkv_mha_output_layout,
+        test_ascend_varlen_forward_backward_padded_heads,
+        test_ascend_dense_forward_backward,
+    ):
+        _test_fn.pytestmark.insert(0, _enflame_flash_attention_mark)

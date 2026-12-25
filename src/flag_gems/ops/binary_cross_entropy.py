@@ -174,9 +174,9 @@ def _normalize_reduction(reduction):
 
 
 def _check_tensors(input: torch.Tensor, target: torch.Tensor):
-    if not (input.is_cuda and target.is_cuda):
+    if input.device.type == "cpu":
         raise AssertionError(
-            "binary_cross_entropy: input and target must be CUDA tensors for Triton kernel."
+            "binary_cross_entropy: input and target must be accelerator tensors."
         )
     if input.device != target.device:
         raise AssertionError(
@@ -299,8 +299,6 @@ def binary_cross_entropy_out(
         else:
             out = torch.empty((), device=input.device, dtype=input.dtype)
     else:
-        if not out.is_cuda:
-            raise AssertionError("binary_cross_entropy_out: out must be a CUDA tensor.")
         if red == 0:
             if out.numel() != n_elements:
                 raise AssertionError(

@@ -23,10 +23,15 @@ the generic implementation (cast discards the imaginary component).
 All non-complex inputs are forwarded to the generic Triton kernel.
 """
 
+import logging
+
 import torch
+
+logger = logging.getLogger(__name__)
 
 
 def cast_Short(self, non_blocking=False):
+    logger.debug("GEMS_ASCEND CAST_SHORT")
     if not isinstance(self, torch.Tensor):
         raise TypeError(
             "_cast_Short(): argument 'self' must be a Tensor, not "

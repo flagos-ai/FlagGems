@@ -28,7 +28,7 @@ def _functional_sym_constrain_range_for_size(*args, **kwargs):
     no device kernel is launched (same contract as metadata-only ops such as
     ``aten::alias``) and the dep_token is returned as-is.
     """
-    logger.debug("GEMS_ENFLAME FUNCTIONAL_SYM_CONSTRAIN_RANGE_FOR_SIZE")
+    logger.debug("GEMS_ENFLAME_GCU400 FUNCTIONAL_SYM_CONSTRAIN_RANGE_FOR_SIZE")
     tensor_arg = None
     for a in args:
         if isinstance(a, torch.Tensor):

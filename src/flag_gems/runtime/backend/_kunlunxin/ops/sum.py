@@ -569,12 +569,20 @@ def _tle_sum_dim(inp, out, M, N, scale=1.0):
     if not inp.is_contiguous() or not out.is_contiguous():
         return False
     geom = _tle_row_geom(M, N, inp.element_size())
-    plan = _tle_row_plan(M, N, N, inp.dtype, out.dtype, geom, scale)
+    xblock, yblock, _ = geom
+    # _tle_sum_row_kernel faults (-714) when M % xblock != 0 on Kunlunxin XPU;
+    # run TLE only on full xblock-aligned rows and fall back to the pointer
+    # kernel for any remaining tail rows (or all rows when M < xblock).
+    main_rows = (M // xblock) * xblock
+    if main_rows == 0:
+        return False
     a = inp if inp.ndim == 2 and inp.shape[0] == M else inp.view(M, N)
     c = out if out.ndim == 1 else out.view(M)
+    main_geom = (xblock, yblock, main_rows // xblock)
+    plan = _tle_row_plan(main_rows, N, N, inp.dtype, out.dtype, main_geom, scale)
     with torch_device_fn.device(inp.device):
         try:
-            _tle_row_reduce(a, c, plan)
+            _tle_row_reduce(a[:main_rows], c[:main_rows], plan)
         except Exception as exc:  # noqa: BLE001
             # flagtree cannot legalize the tle row kernel's 2D local_ptr range; a
             # failed launch leaves `out` untouched, so retry on the pointer path and
@@ -584,6 +592,12 @@ def _tle_sum_dim(inp, out, M, N, scale=1.0):
                 "GEMS_KUNLUNXIN SUM_DIM tle unavailable (%s); pointer path", exc
             )
             return False
+    if main_rows < M:
+        if inp.dtype not in _TLE_ACC_DTYPE or out.dtype not in _TLE_TL_DTYPE:
+            raise NotImplementedError(
+                f"kunlunxin sum: no tle path for dtype {inp.dtype} -> {out.dtype}"
+            )
+        _sum_row_pointer(a[main_rows:], c[main_rows:], M - main_rows, N, scale)
     return True
 
 
@@ -608,11 +622,19 @@ def _flat_stage(inp, acc_dtype, use_tle):
         rows = n // cols
         if rows < 2:
             break
+        stage_use_tle = False
+        if use_tle:
+            geom = _tle_row_geom(rows, cols, cur.element_size())
+            xblock, yblock, _ = geom
+            main_rows = (rows // xblock) * xblock
+            if main_rows > 0:
+                stage_use_tle = True
+                rows = main_rows
+                geom = (xblock, yblock, main_rows // xblock)
         main = rows * cols
         tail = n - main
         nxt = torch.empty((rows + tail,), dtype=acc_dtype, device=inp.device)
-        if use_tle:
-            geom = _tle_row_geom(rows, cols, cur.element_size())
+        if stage_use_tle:
             plan = _tle_row_plan(rows, cols, cols, cur.dtype, acc_dtype, geom)
             _tle_row_reduce(cur[:main].view(rows, cols), nxt[:rows], plan)
         else:
@@ -944,7 +966,7 @@ def _tle_sum_mid(inp, out, dims, N, scale=1.0):
     # insisting on a wide grid more than doubled it. Four programs is where the curve
     # flattens.
     kblock2 = min(_npo2(plane), _TLE_FOLD_TILE)
-    while kblock2 > 1 and (kblock2 > plane or plane // kblock2 < 4):
+    while kblock2 > _TLE_CORE_NUM and (kblock2 > plane or plane // kblock2 < 4):
         kblock2 >>= 1
     with torch_device_fn.device(inp.device):
         try:

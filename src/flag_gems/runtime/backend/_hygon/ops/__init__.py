@@ -173,6 +173,7 @@ from ._foreach_tanh import _foreach_tanh as _foreach_tanh
 from ._foreach_tanh_ import _foreach_tanh_ as _foreach_tanh_
 from ._foreach_trunc import _foreach_trunc as _foreach_trunc
 from ._foreach_trunc_ import _foreach_trunc_ as _foreach_trunc_
+from ._fused_rms_norm import _fused_rms_norm as _fused_rms_norm
 from ._fused_rms_norm_backward import (
     _fused_rms_norm_backward as _fused_rms_norm_backward,
 )
@@ -193,9 +194,11 @@ from .addmm_ import addmm_
 from .addmv_ import addmv_
 from .addr import addr
 from .any import any, any_dim, any_dims
+from .arccosh_ import arccosh_
+from .argmax import argmax
 from .argsort import argsort
 from .as_strided_scatter import as_strided_scatter
-from .attention import (
+from .attention import (  # noqa: F401
     ScaleDotProductAttention,
     flash_attention_forward,
     flash_attn_varlen_func,
@@ -219,6 +222,7 @@ from .clamp import clamp, clamp_, clamp_min, clamp_min_, clamp_tensor, clamp_ten
 from .conj_physical import conj_physical
 from .conv2d import conv2d
 from .conv_depthwise2d import conv_depthwise2d
+from .conv_tbc import conv_tbc
 from .conv_tbc_backward import conv_tbc_backward
 from .convolution_overrideable import convolution_overrideable
 from .convolution_overrideable_out import convolution_overrideable_out
@@ -270,7 +274,8 @@ from .gcd_ import gcd_
 from .gelu import gelu, gelu_, gelu_backward
 from .greater_ import greater_
 from .grid_sampler_3d import grid_sampler_3d
-from .hadamard_transform import hadamard_transform
+from .grouped_gemm_w8a8 import grouped_gemm_w8a8
+from .hadamard_transform import hadamard_transform  # noqa: F401
 from .hardsigmoid_backward import hardsigmoid_backward
 from .hash_tensor import hash_tensor
 from .histc import histc
@@ -289,7 +294,6 @@ from .ldexp import ldexp
 from .ldexp_ import ldexp_
 from .ldl_factor_ex import ldl_factor_ex
 from .lerp import lerp_scalar, lerp_scalar_, lerp_tensor, lerp_tensor_
-from .lift_fresh import lift_fresh
 from .linalg_ldl_factor import ldl_factor, linalg_ldl_factor
 from .linalg_lstsq import linalg_lstsq
 from .linalg_matrix_norm import linalg_matrix_norm, linalg_matrix_norm_out
@@ -304,10 +308,10 @@ from .log_normal_ import log_normal_
 from .lstm import lstm
 from .masked_scale import masked_scale
 from .masked_scatter_backward import masked_scatter_backward
-from .matmul_bf16 import matmul_bf16
+from .matmul_bf16 import matmul_bf16  # noqa: F401
 from .matmul_bias_activation import matmul_bias_activation
-from .matmul_int8 import matmul_int8
-from .max_pool3d_with_indices import (
+from .matmul_int8 import matmul_int8  # noqa: F401
+from .max_pool3d_with_indices import (  # noqa: F401
     max_pool3d_backward,
     max_pool3d_with_indices,
     pool3d_output_size,
@@ -316,7 +320,7 @@ from .max_unpool2d import max_unpool2d
 from .median import median_dim, median_dim_values
 from .mixed_dtypes_linear import mixed_dtypes_linear
 from .mm import mm
-from .mm_w8a8_int8 import mm_w8a8_int8, mm_w8a8_int8_out
+from .mm_w8a8_int8 import mm_w8a8_int8, mm_w8a8_int8_out  # noqa: F401
 from .mse_loss_backward import mse_loss_backward
 from .mul import mul, mul_
 from .multiply_ import multiply_
@@ -326,7 +330,7 @@ from .nan_to_num import nan_to_num
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
 from .nansum import nansum, nansum_out
 from .nll_loss2d import nll_loss2d
-from .nll_loss_backward import heur_block_n, nll_loss_backward
+from .nll_loss_backward import heur_block_n, nll_loss_backward  # noqa: F401
 from .nll_loss_nd import nll_loss_forward, nll_loss_nd_backward
 from .nonzero_numpy import nonzero_numpy
 from .norm_scalaropt_dim import norm_scalaropt_dim
@@ -334,7 +338,6 @@ from .nuclear_norm import nuclear_norm
 from .or_tensor import or_tensor
 from .ormqr import ormqr
 from .pad_sequence import pad_sequence
-from .per_token_group_quant_fp8 import SUPPORTED_FP8_DTYPE, per_token_group_quant_fp8
 from .pow import (
     pow_scalar,
     pow_tensor_scalar,
@@ -347,7 +350,7 @@ from .reflection_pad1d_backward import reflection_pad1d_backward
 from .reflection_pad3d_backward import reflection_pad3d_backward
 from .renorm import renorm
 from .renorm_ import renorm_ as renorm_
-from .repeat import repeat
+from .repeat import repeat, repeat_backward
 from .repeat_interleave import (
     repeat_interleave_self_int,
     repeat_interleave_self_tensor,
@@ -359,7 +362,8 @@ from .replication_pad2d_backward import (
     replication_pad2d_backward_grad_input,
 )
 from .replication_pad3d_backward import replication_pad3d_backward
-from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8
+from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8  # noqa: F401
+from .router_gemm import router_gemm
 from .rrelu_with_noise import rrelu_with_noise, rrelu_with_noise_
 from .scalar_tensor import scalar_tensor
 from .scatter import scatter, scatter_
@@ -411,7 +415,7 @@ from .thnn_fused_gru_cell_backward import (
     _thnn_fused_gru_cell_backward_out,
 )
 from .tile import tile
-from .topk_w8a16_fp8 import topk_w8a16_fp8
+from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .true_divide import true_divide as true_divide
 from .true_divide import true_divide_tensor as true_divide_tensor
@@ -424,7 +428,7 @@ from .upsample_linear1d import upsample_linear1d
 from .upsample_nearest2d import upsample_nearest2d
 from .upsample_nearest_exact2d_backward import upsample_nearest_exact2d_backward
 from .vdot import vdot
-from .weight_norm import (
+from .weight_norm import (  # noqa: F401
     weight_norm,
     weight_norm_except_dim,
     weight_norm_except_dim_backward,
@@ -559,6 +563,7 @@ __all__ = [
     "_foreach_tanh_",
     "_foreach_trunc",
     "_foreach_trunc_",
+    "_fused_rms_norm",
     "_fused_rms_norm_backward",
     "_masked_scale",
     "_native_batch_norm_legit_no_training",
@@ -581,6 +586,8 @@ __all__ = [
     "any",
     "any_dim",
     "any_dims",
+    "arccosh_",
+    "argmax",
     "argsort",
     "as_strided_scatter",
     "avg_pool1d",
@@ -607,6 +614,7 @@ __all__ = [
     "conj_physical",
     "conv2d",
     "conv_depthwise2d",
+    "conv_tbc",
     "conv_tbc_backward",
     "convolution_overrideable",
     "convolution_overrideable_out",
@@ -649,10 +657,10 @@ __all__ = [
     "gelu_backward",
     "greater_",
     "grid_sampler_3d",
+    "grouped_gemm_w8a8",
     "hadamard_transform",
     "hardsigmoid_backward",
     "hash_tensor",
-    "heur_block_n",
     "histc",
     "igamma",
     "index_add",
@@ -678,7 +686,6 @@ __all__ = [
     "lerp_scalar_",
     "lerp_tensor",
     "lerp_tensor_",
-    "lift_fresh",
     "linalg_ldl_factor",
     "linalg_lstsq",
     "linalg_matrix_norm",
@@ -693,10 +700,7 @@ __all__ = [
     "lstm",
     "masked_scale",
     "masked_scatter_backward",
-    "matmul_bf16",
     "matmul_bias_activation",
-    "matmul_int8",
-    "max_pool3d_backward",
     "max_pool3d_with_indices",
     "max_unpool2d",
     "median_dim",
@@ -729,8 +733,6 @@ __all__ = [
     "or_tensor",
     "ormqr",
     "pad_sequence",
-    "per_token_group_quant_fp8",
-    "pool3d_output_size",
     "pow_scalar",
     "pow_tensor_scalar",
     "pow_tensor_scalar_",
@@ -744,6 +746,7 @@ __all__ = [
     "renorm",
     "renorm_",
     "repeat",
+    "repeat_backward",
     "repeat_interleave_self_int",
     "repeat_interleave_self_tensor",
     "repeat_interleave_tensor",
@@ -752,13 +755,13 @@ __all__ = [
     "replication_pad2d_backward_grad_input",
     "replication_pad3d_backward",
     "rms_norm_w8a16_fp8",
+    "router_gemm",
     "rrelu_with_noise",
     "rrelu_with_noise_",
     "scalar_tensor",
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_backward",
     "scaled_dot_product_attention_forward",
-    "ScaleDotProductAttention",
     "scatter",
     "scatter_",
     "scatter_add",
@@ -795,7 +798,6 @@ __all__ = [
     "special_shifted_chebyshev_polynomial_u",
     "special_shifted_chebyshev_polynomial_v",
     "split_with_sizes_copy",
-    "SUPPORTED_FP8_DTYPE",
     "tile",
     "topk_w8a16_fp8",
     "triangular_solve",
@@ -814,8 +816,6 @@ __all__ = [
     "upsample_nearest_exact2d_backward",
     "vdot",
     "weight_norm",
-    "weight_norm_except_dim",
-    "weight_norm_except_dim_backward",
     "weight_norm_interface",
     "weight_norm_interface_backward",
 ]

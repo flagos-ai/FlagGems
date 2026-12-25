@@ -20,11 +20,6 @@ from torch.nested._internal.nested_tensor import _nt_view_dummy
 import flag_gems
 
 from . import accuracy_utils as utils
-from . import conftest as cfg
-
-pytestmark = pytest.mark.skipif(
-    cfg.TO_CPU, reason="CUDA-only op; no CPU reference implementation"
-)
 
 
 def _make_inputs(B, T, trailing_dims, ragged_idx, dtype, device):
@@ -61,7 +56,7 @@ def test_nested_from_padded_tensor_3d(dtype, B, T, D):
 
     assert res_out.is_nested
     assert ref_out.is_nested
-    assert res_out.size() == ref_out.size()
+    _assert_same_nested_layout(res_out, ref_out)
     utils.gems_assert_close(res_out.values(), ref_out.values(), dtype)
     utils.gems_assert_equal(res_out.offsets(), ref_out.offsets())
 
@@ -85,7 +80,7 @@ def test_nested_from_padded_tensor_2d(dtype, B, T):
 
     assert res_out.is_nested
     assert ref_out.is_nested
-    assert res_out.size() == ref_out.size()
+    _assert_same_nested_layout(res_out, ref_out)
     utils.gems_assert_close(res_out.values(), ref_out.values(), dtype)
     utils.gems_assert_equal(res_out.offsets(), ref_out.offsets())
 
@@ -109,7 +104,7 @@ def test_nested_from_padded_tensor_sum_s(dtype, B, T, D):
         padded, offsets, dummy, 1, None, None, sum_S
     )
 
-    assert res_out.size() == ref_out.size()
+    _assert_same_nested_layout(res_out, ref_out)
     assert res_out.values().numel() == ref_out.values().numel() == sum_S * D
     utils.gems_assert_close(res_out.values(), ref_out.values(), dtype)
     utils.gems_assert_equal(res_out.offsets(), ref_out.offsets())
@@ -157,7 +152,7 @@ def test_nested_from_padded_tensor_cache_invalidation(dtype):
     ref_out = torch.ops.aten._nested_from_padded_tensor(
         ref_padded, ref_offsets, dummy, 1, None, None, None
     )
-    assert res2.size() == ref_out.size()
+    _assert_same_nested_layout(res2, ref_out)
     assert res2.values().numel() == ref_out.values().numel()
     utils.gems_assert_close(res2.values(), ref_out.values(), dtype)
     utils.gems_assert_equal(res2.offsets(), ref_out.offsets())
@@ -188,6 +183,180 @@ def test_nested_from_padded_tensor_ragged_idx(dtype):
 
     assert res_out.is_nested
     assert ref_out.is_nested
-    assert res_out.size() == ref_out.size()
+    _assert_same_nested_layout(res_out, ref_out)
     utils.gems_assert_close(res_out.values(), ref_out.values(), dtype)
     utils.gems_assert_equal(res_out.offsets(), ref_out.offsets())
+
+
+def _assert_same_nested_layout(res_out, ref_out):
+    """Compare jagged layouts without relying on symbolic ``.size()``.
+
+    ``size()`` on a jagged nested tensor exposes per-tensor symbolic ragged
+    extents, so two independently constructed (but identically laid out)
+    tensors never compare equal. The packed values shape together with the
+    offsets (asserted separately) determine every component size, so compare
+    those concrete pieces instead.
+    """
+    assert res_out.is_nested and ref_out.is_nested
+    assert res_out.values().shape == ref_out.values().shape
+
+
+def _make_padded_grad_case(shape, lengths, ragged_idx, dtype, device):
+    """Build a padded tensor plus ``offsets`` for a backward test.
+
+    ``offsets`` is int64 here because the jagged-tensor backward materialises
+    the dense gradient through ``aten::_jagged_to_padded_dense_forward``, which
+    only accepts int64 offsets. The int32 packed path is covered by the forward
+    tests above.
+    """
+    padded = torch.randn(shape, dtype=dtype, device=device)
+    offsets = torch.tensor(
+        [0] + np.cumsum(lengths).tolist(), dtype=torch.int64, device=device
+    )
+    return padded, offsets
+
+
+def _make_matched_grads(ref_out, res_out, seed):
+    """Upstream gradients with identical values for the reference and Gems outputs.
+
+    With ``--ref cpu`` the reference output lives on the host while the Gems
+    output lives on the device, and the jagged shape metadata is tied to each
+    output's own construction. Generate one canonical value buffer and copy it
+    into a ``randn_like`` grad for each side so both backwards consume exactly
+    the same numbers.
+    """
+    torch.manual_seed(seed)
+    values = torch.randn(tuple(ref_out.values().shape), dtype=torch.float32)
+    values = values.to(ref_out.dtype)
+    ref_grad = torch.randn_like(ref_out)
+    ref_grad._values.copy_(values.to(ref_out.device))
+    res_grad = torch.randn_like(res_out)
+    res_grad._values.copy_(values.to(res_out.device))
+    return ref_grad, res_grad
+
+
+@pytest.mark.nested_from_padded_tensor_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("B,T,D", [(2, 8, 4), (8, 32, 16), (3, 5, 4)])
+def test_nested_from_padded_tensor_backward_3d(dtype, B, T, D):
+    """The FlagGems forward must expose a Triton-backed autograd backward."""
+    lengths = [max(1, (i * 7) % T + 1) for i in range(B)]
+    padded, offsets = _make_padded_grad_case(
+        (B, T, D), lengths, 1, dtype, flag_gems.device
+    )
+    dummy = _nt_view_dummy()
+
+    ref_padded = utils.to_reference(padded.detach()).requires_grad_(True)
+    gems_padded = padded.detach().clone().requires_grad_(True)
+
+    ref_out = torch.ops.aten._nested_from_padded_tensor(
+        ref_padded, utils.to_reference(offsets), dummy, 1, None, None, None
+    )
+    res_out = flag_gems._nested_from_padded_tensor(
+        gems_padded, offsets, dummy, 1, None, None, None
+    )
+
+    assert res_out.is_nested
+    assert res_out.requires_grad
+    assert type(res_out.grad_fn).__name__ == "NestedFromPaddedTensorFunctionBackward"
+
+    ref_out_grad, res_out_grad = _make_matched_grads(ref_out, res_out, 17)
+    (ref_grad,) = torch.autograd.grad(ref_out, ref_padded, ref_out_grad)
+    (res_grad,) = torch.autograd.grad(res_out, gems_padded, res_out_grad)
+
+    assert res_grad.shape == ref_grad.shape
+    assert res_grad.dtype == ref_grad.dtype
+    utils.gems_assert_close(res_grad, ref_grad, dtype)
+
+    # Padding positions must be exact zeros, matching ATen's zero fill.
+    for b, length in enumerate(lengths):
+        if length < T:
+            assert res_grad[b, length:].abs().sum().item() == 0
+
+
+@pytest.mark.nested_from_padded_tensor_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_nested_from_padded_tensor_backward_zero_length(dtype):
+    """A component with zero real rows still produces a fully zero gradient."""
+    B, T, D = 3, 5, 4
+    lengths = [0, 2, T]
+    padded, offsets = _make_padded_grad_case(
+        (B, T, D), lengths, 1, dtype, flag_gems.device
+    )
+    dummy = _nt_view_dummy()
+
+    ref_padded = utils.to_reference(padded.detach()).requires_grad_(True)
+    gems_padded = padded.detach().clone().requires_grad_(True)
+    ref_out = torch.ops.aten._nested_from_padded_tensor(
+        ref_padded, utils.to_reference(offsets), dummy, 1, None, None, None
+    )
+    res_out = flag_gems._nested_from_padded_tensor(
+        gems_padded, offsets, dummy, 1, None, None, None
+    )
+
+    ref_out_grad, res_out_grad = _make_matched_grads(ref_out, res_out, 23)
+    (ref_grad,) = torch.autograd.grad(ref_out, ref_padded, ref_out_grad)
+    (res_grad,) = torch.autograd.grad(res_out, gems_padded, res_out_grad)
+
+    utils.gems_assert_close(res_grad, ref_grad, dtype)
+    assert res_grad[0].abs().sum().item() == 0
+
+
+@pytest.mark.nested_from_padded_tensor_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_nested_from_padded_tensor_backward_ragged_idx(dtype):
+    """ragged_idx=2 on a 4-D padded tensor keeps the interleaved layout."""
+    B, H, T, D = 2, 3, 4, 2
+    lengths = [1, T]
+    padded, offsets = _make_padded_grad_case(
+        (B, H, T, D), lengths, 2, dtype, flag_gems.device
+    )
+    dummy = _nt_view_dummy()
+
+    ref_padded = utils.to_reference(padded.detach()).requires_grad_(True)
+    gems_padded = padded.detach().clone().requires_grad_(True)
+    ref_out = torch.ops.aten._nested_from_padded_tensor(
+        ref_padded, utils.to_reference(offsets), dummy, 2, None, None, None
+    )
+    res_out = flag_gems._nested_from_padded_tensor(
+        gems_padded, offsets, dummy, 2, None, None, None
+    )
+
+    ref_out_grad, res_out_grad = _make_matched_grads(ref_out, res_out, 29)
+    (ref_grad,) = torch.autograd.grad(ref_out, ref_padded, ref_out_grad)
+    (res_grad,) = torch.autograd.grad(res_out, gems_padded, res_out_grad)
+
+    assert res_grad.shape == ref_grad.shape
+    utils.gems_assert_close(res_grad, ref_grad, dtype)
+    for b, length in enumerate(lengths):
+        if length < T:
+            assert res_grad[b, :, length:].abs().sum().item() == 0
+
+
+@pytest.mark.nested_from_padded_tensor_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_nested_from_padded_tensor_backward_needs_input_grad(dtype):
+    """A padded tensor that does not require grad keeps the plain forward path."""
+    B, T, D = 2, 6, 3
+    lengths = [4, 6]
+    padded, offsets = _make_padded_grad_case(
+        (B, T, D), lengths, 1, dtype, flag_gems.device
+    )
+    dummy = _nt_view_dummy()
+
+    res_out = flag_gems._nested_from_padded_tensor(
+        padded, offsets, dummy, 1, None, None, None
+    )
+    assert not res_out.requires_grad
+    assert res_out.grad_fn is None
+
+    ref_out = torch.ops.aten._nested_from_padded_tensor(
+        utils.to_reference(padded),
+        utils.to_reference(offsets),
+        dummy,
+        1,
+        None,
+        None,
+        None,
+    )
+    utils.gems_assert_close(res_out.values(), ref_out.values(), dtype)

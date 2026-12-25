@@ -22,10 +22,14 @@ axis 1 the chunk.  Gappy views, which cannot be addressed by a flat index, keep
 their own rank-specialised strided launch.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+
+logger = logging.getLogger(__name__)
 
 _WARPS = 4
 _CAP = 16
@@ -343,6 +347,7 @@ def _run_general(tensors):
 
 
 def foreach_acos_(self):
+    logger.debug("GEMS_METAX FOREACH_ACOS_")
     if not isinstance(self, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")
     count = len(self)

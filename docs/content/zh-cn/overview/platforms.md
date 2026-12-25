@@ -19,10 +19,6 @@ weight: 20
  limitations under the License.
  -->
 
-
-<!--
-# Platforms Supported
--->
 # 支持的硬件平台
 
 *FlagGems* 已支持 10 余种不同的加速硬件后端。目前正式支持及开发中的硬件平台及其数据类型支持状态汇总如下：

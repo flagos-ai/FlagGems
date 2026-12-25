@@ -19,11 +19,6 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
-pytestmark = pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="enflame/GCU lacks the TransformerEngine reference implementation",
-)
-
 try:
     from transformer_engine.pytorch import cpp_extensions as tex
 
@@ -91,7 +86,11 @@ if TE_OP is None:
 def test_geglu(shape, dtype):
     input_tensor = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
-    if flag_gems.vendor_name == "kunlunxin":
+    if flag_gems.vendor_name == "enflame":
+        # GCU has no fp64: torch silently promotes Double to Float on the
+        # device, so the fp64 reference must be built on CPU to stay exact.
+        ref_out = _reference_geglu(input_tensor.cpu())
+    elif flag_gems.vendor_name == "kunlunxin":
         ref_out = TE_OP(input_tensor, None, None, TORCH_TO_TE_DTYPE[dtype])
     else:
         ref_out = TE_OP(input_tensor, None)

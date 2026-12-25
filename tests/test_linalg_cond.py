@@ -21,6 +21,65 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+
+def _missing_cpu_lapack(inp):
+    """MUSA CPU builds can lack LAPACK, so linear-algebra references fall back
+    to NumPy. This mirrors the MUSA reference pattern used on master
+    (tests/test_inverse.py, test_linalg_lu_solve.py, test_det.py)."""
+    return (
+        flag_gems.vendor_name == "mthreads"
+        and inp.device.type == "cpu"
+        and not torch._C.has_lapack
+    )
+
+
+def _reference_input(inp, upcast=False):
+    # On MUSA the reference is taken on CPU; other vendors keep the existing
+    # device/--ref cpu behaviour.
+    source = inp.cpu() if flag_gems.vendor_name == "mthreads" else inp
+    return utils.to_reference(source, upcast)
+
+
+def _from_numpy(value):
+    import numpy as np
+
+    return torch.from_numpy(np.array(value, copy=True))
+
+
+def _assert_target_abi(actual, reference, inp):
+    if isinstance(actual, (tuple, list)):
+        assert isinstance(reference, (tuple, list)) and len(actual) == len(reference)
+        for value, expected in zip(actual, reference):
+            _assert_target_abi(value, expected, inp)
+        return
+    assert isinstance(actual, torch.Tensor)
+    assert actual.device == inp.device
+    assert actual.dtype == inp.dtype
+    assert actual.shape == reference.shape
+    assert actual.untyped_storage()._cdata != inp.untyped_storage()._cdata
+
+
+def _for_comparison(actual, reference, inp):
+    # Inspect the requested target ABI before CPU observation/value comparison.
+    _assert_target_abi(actual, reference, inp)
+    return actual.cpu() if flag_gems.vendor_name == "mthreads" else actual
+
+
+def _reference_cond(inp, p=None):
+    if _missing_cpu_lapack(inp):
+        import numpy as np
+
+        array = inp.detach().numpy()
+        if p == "nuc":
+            value = np.linalg.norm(array, ord="nuc", axis=(-2, -1)) * np.linalg.norm(
+                np.linalg.inv(array), ord="nuc", axis=(-2, -1)
+            )
+        else:
+            value = np.linalg.cond(array, p=p)
+        return _from_numpy(value)
+    return torch.linalg.cond(inp, p=p)
+
+
 # Matrix shapes for linalg_cond tests
 LINALG_COND_SHAPES = [(2, 2), (4, 4), (8, 8), (16, 16), (32, 32)]
 LINALG_COND_SHAPES_SVD = [(2, 3), (4, 4), (4, 6), (8, 8), (16, 16)]
@@ -58,13 +117,15 @@ def _make_moderate_cond_matrix(shape, dtype, device):
 def test_linalg_cond(shape, dtype):
     # Test with p=None (2-norm via Jacobi SVD)
     A = _make_moderate_cond_matrix(shape, dtype, flag_gems.device)
-    ref_A = utils.to_reference(A)
+    ref_A = _reference_input(A, True)
 
-    ref_out = torch.linalg.cond(ref_A)
-    res_out = torch.linalg.cond(A)
+    ref_out = _reference_cond(ref_A)
+    res_out = flag_gems.linalg_cond(A)
 
     # Use relative comparison for condition numbers
-    utils.gems_assert_close(res_out, ref_out, dtype, atol=1.0)
+    utils.gems_assert_close(
+        _for_comparison(res_out, ref_out, A), ref_out, dtype, atol=1.0
+    )
 
 
 @pytest.mark.linalg_cond
@@ -74,13 +135,15 @@ def test_linalg_cond(shape, dtype):
 def test_linalg_cond_with_p(shape, dtype, p):
     # Test with various p values that require square matrices
     A = _make_moderate_cond_matrix(shape, dtype, flag_gems.device)
-    ref_A = utils.to_reference(A)
+    ref_A = _reference_input(A, True)
 
-    ref_out = torch.linalg.cond(ref_A, p=p)
-    res_out = torch.linalg.cond(A, p=p)
+    ref_out = _reference_cond(ref_A, p=p)
+    res_out = flag_gems.linalg_cond(A, p=p)
 
     # Use relative comparison for condition numbers
-    utils.gems_assert_close(res_out, ref_out, dtype, atol=1.0)
+    utils.gems_assert_close(
+        _for_comparison(res_out, ref_out, A), ref_out, dtype, atol=1.0
+    )
 
 
 @pytest.mark.linalg_cond
@@ -95,10 +158,82 @@ def test_linalg_cond_svd(shape, dtype, p):
     k = min(m, n)
     eye_k = torch.eye(k, dtype=dtype, device=flag_gems.device)
     A[..., :k, :k] = A[..., :k, :k] + k * eye_k
-    ref_A = utils.to_reference(A)
+    ref_A = _reference_input(A, True)
 
-    ref_out = torch.linalg.cond(ref_A, p=p)
-    res_out = torch.linalg.cond(A, p=p)
+    ref_out = _reference_cond(ref_A, p=p)
+    res_out = flag_gems.linalg_cond(A, p=p)
 
     # Use relative comparison for condition numbers
-    utils.gems_assert_close(res_out, ref_out, dtype, atol=1.0)
+    utils.gems_assert_close(
+        _for_comparison(res_out, ref_out, A), ref_out, dtype, atol=1.0
+    )
+
+
+@pytest.mark.linalg_cond
+@pytest.mark.parametrize(
+    "shape,p",
+    [
+        ((8, 8), float("-inf")),
+        ((2, 8, 8), None),
+        ((2, 2, 5, 5), 1),
+        ((7, 5), 2),
+        ((5, 7), -2),
+        ((36, 36), 1),
+        ((36, 36), "fro"),
+        ((72, 72), None),
+    ],
+)
+def test_linalg_cond_batched_and_extended(shape, p):
+    m, n = shape[-2], shape[-1]
+    if m == n:
+        A = _make_moderate_cond_matrix(shape, torch.float32, flag_gems.device)
+    else:
+        A = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+        k = min(m, n)
+        A[..., :k, :k] += k * torch.eye(k, dtype=torch.float32, device=flag_gems.device)
+    ref_out = _reference_cond(_reference_input(A, True), p=p)
+    res_out = flag_gems.linalg_cond(A, p=p)
+    utils.gems_assert_close(
+        _for_comparison(res_out, ref_out, A), ref_out, torch.float32, atol=1.0
+    )
+
+
+@pytest.mark.linalg_cond
+@pytest.mark.parametrize("p", [None, 1, "fro"])
+def test_linalg_cond_noncontiguous_and_readonly(p):
+    base = _make_moderate_cond_matrix((2, 16, 16), torch.float32, flag_gems.device)
+    for A in (base.transpose(-2, -1), base[:, ::2, ::2]):
+        A_orig = A.clone()
+        ref_out = _reference_cond(_reference_input(A, True), p=p)
+        res_out = flag_gems.linalg_cond(A, p=p)
+        utils.gems_assert_close(
+            _for_comparison(res_out, ref_out, A), ref_out, torch.float32, atol=1.0
+        )
+        assert torch.equal(A, A_orig)
+
+
+@pytest.mark.linalg_cond
+def test_linalg_cond_edge_cases(caplog):
+    device = flag_gems.device
+    edge_mats = [torch.tensor([[3.5]], dtype=torch.float32, device=device)]
+    if flag_gems.vendor_name == "ascend":
+        edge_mats.extend(
+            [
+                torch.zeros((3, 3), dtype=torch.float32, device=device),
+                torch.diag(
+                    torch.tensor([3.0, 1.0, 0.0], dtype=torch.float32, device=device)
+                ),
+                torch.empty((0, 4, 4), dtype=torch.float32, device=device),
+                torch.empty((2, 0, 0), dtype=torch.float32, device=device),
+            ]
+        )
+    with caplog.at_level("DEBUG"):
+        for A in edge_mats:
+            for p in (None, -2, 1, float("-inf"), "fro", "nuc"):
+                ref_out = _reference_cond(_reference_input(A, False), p=p)
+                res_out = flag_gems.linalg_cond(A, p=p)
+                utils.gems_assert_equal(
+                    _for_comparison(res_out, ref_out, A), ref_out, equal_nan=True
+                )
+    if flag_gems.vendor_name == "ascend":
+        assert "GEMS_ASCEND LINALG_COND" in caplog.text

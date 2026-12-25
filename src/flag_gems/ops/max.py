@@ -30,6 +30,20 @@ from flag_gems.utils.limits import get_dtype_min
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
+def _maximum_with_nan(a, b):
+    return tl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
+
+
+@triton.jit
+def _reduce_max_with_nan(x):
+    if x.dtype.is_floating():
+        if x.dtype.primitive_bitwidth < 32:
+            x = x.to(tl.float32)
+        return tl.reduce(x, 0, _maximum_with_nan)
+    return tl.max(x, 0)
+
+
 @libentry()
 @triton.jit
 def max_kernel_1(
@@ -44,7 +58,7 @@ def max_kernel_1(
     mask = offset < M
     min_value = get_dtype_min(inp.type.element_ty)
     inp_val = tl.load(inp_ptrs, mask=mask, other=min_value)
-    max_val = tl.max(inp_val)
+    max_val = _reduce_max_with_nan(inp_val)
     mid_ptr = mid + pid
     tl.store(mid_ptr, max_val)
 
@@ -57,7 +71,7 @@ def max_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr):
     mask = offset < mid_size
     min_value = get_dtype_min(mid.type.element_ty)
     mid_val = tl.load(mid_ptrs, mask=mask, other=min_value)
-    max_val = tl.max(mid_val)
+    max_val = _reduce_max_with_nan(mid_val)
     tl.store(out, max_val)
 
 
@@ -238,6 +252,7 @@ def max_backward_lastdim_kernel(
     grad_ptr,
     index_ptr,
     out_ptr,
+    rows,
     N,
     BLOCK: tl.constexpr,
 ):
@@ -246,16 +261,17 @@ def max_backward_lastdim_kernel(
     Program ``(o, pid)`` owns the ``BLOCK``-long slice ``[pid*BLOCK, pid*BLOCK +
     BLOCK)`` of row ``o`` and writes ``grad[o]`` at ``indices[o]`` and zero
     elsewhere, so the output is produced in a single pass: no zero-fill launch
-    followed by a scatter. The block index is the second grid axis because the
-    row count easily exceeds the 65535 limit of a CUDA y dimension.
+    followed by a scatter. A grid-strided loop over ``rows`` keeps ``grid[0]``
+    within 65535 for backends such as Ascend NPU.
     """
-    row = ext.program_id(0)
     offsets = ext.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < N
-    grad = tl.load(grad_ptr + row)
-    index = tl.load(index_ptr + row)
-    value = tl.where(offsets.to(tl.int64) == index, grad, tl.zeros_like(grad))
-    tl.store(out_ptr + row.to(tl.int64) * N + offsets, value, mask=mask)
+    num_p = ext.num_programs(0)
+    for row in range(ext.program_id(0), rows, num_p):
+        grad = tl.load(grad_ptr + row)
+        index = tl.load(index_ptr + row)
+        value = tl.where(offsets.to(tl.int64) == index, grad, tl.zeros_like(grad))
+        tl.store(out_ptr + row.to(tl.int64) * N + offsets, value, mask=mask)
 
 
 @libentry()
@@ -315,9 +331,13 @@ def evenly_distribute_count_kernel(
     offsets = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < n_elements
     result = tl.load(result_ptr)
-    nan_result = result != result
+    result_cmp = result.to(tl.float32) if result.dtype == tl.bfloat16 else result
+    nan_result = result_cmp != result_cmp
     values = tl.load(inp_ptr + offsets, mask=mask, other=0.0)
-    hits = ((values == result) | ((values != values) & nan_result)) & mask
+    values_cmp = values.to(tl.float32) if values.dtype == tl.bfloat16 else values
+    hits = (
+        (values_cmp == result_cmp) | ((values_cmp != values_cmp) & nan_result)
+    ) & mask
     tl.atomic_add(count_ptr, tl.sum(hits.to(tl.int32), axis=0))
 
 
@@ -336,9 +356,13 @@ def evenly_distribute_fill_kernel(
     offsets = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < n_elements
     result = tl.load(result_ptr)
-    nan_result = result != result
+    result_cmp = result.to(tl.float32) if result.dtype == tl.bfloat16 else result
+    nan_result = result_cmp != result_cmp
     values = tl.load(inp_ptr + offsets, mask=mask, other=0.0)
-    match = ((values == result) | ((values != values) & nan_result)) & mask
+    values_cmp = values.to(tl.float32) if values.dtype == tl.bfloat16 else values
+    match = (
+        (values_cmp == result_cmp) | ((values_cmp != values_cmp) & nan_result)
+    ) & mask
     scaled = _even_share(tl.load(grad_ptr), tl.load(count_ptr), out_ptr)
     tl.store(
         out_ptr + offsets,
@@ -383,9 +407,13 @@ def evenly_distribute_slab_kernel(
     offsets = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < n_elements
     result = tl.load(result_ptr)
-    nan_result = result != result
+    result_cmp = result.to(tl.float32) if result.dtype == tl.bfloat16 else result
+    nan_result = result_cmp != result_cmp
     values = tl.load(inp_ptr + offsets, mask=mask, other=0.0)
-    hits = ((values == result) | ((values != values) & nan_result)) & mask
+    values_cmp = values.to(tl.float32) if values.dtype == tl.bfloat16 else values
+    hits = (
+        (values_cmp == result_cmp) | ((values_cmp != values_cmp) & nan_result)
+    ) & mask
     tl.store(partial_ptr + pid, tl.sum(hits.to(tl.int32), axis=0))
     tl.store(
         partial_ptr + n_partials + pid,
@@ -429,11 +457,15 @@ def evenly_distribute_scale_kernel(
         tl.store(out_ptr + target, scaled.to(out_ptr.dtype.element_ty))
     elif local > 1:
         result = tl.load(result_ptr)
-        nan_result = result != result
+        result_cmp = result.to(tl.float32) if result.dtype == tl.bfloat16 else result
+        nan_result = result_cmp != result_cmp
         offsets = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         mask = offsets < n_elements
         values = tl.load(inp_ptr + offsets, mask=mask, other=0.0)
-        match = ((values == result) | ((values != values) & nan_result)) & mask
+        values_cmp = values.to(tl.float32) if values.dtype == tl.bfloat16 else values
+        match = (
+            (values_cmp == result_cmp) | ((values_cmp != values_cmp) & nan_result)
+        ) & mask
         tl.store(
             out_ptr + offsets,
             tl.where(match, scaled, tl.zeros_like(scaled)).to(out_ptr.dtype.element_ty),
@@ -473,8 +505,8 @@ def _backward_geometry(inp, dim):
     return outer, reduction, inner
 
 
-def max_backward(grad_output, self, result, indices, dim):
-    """Gradient of ``torch.max(self, dim, keepdim)`` with respect to ``self``.
+def max_backward(grad_output, self, result, indices=None, dim=None):
+    """Gradient of torch.max, with saved indices for the dim overload.
 
     ``grad_output`` holds the upstream gradient of the values output (already
     squeezed when the forward used ``keepdim=True``) and ``indices`` holds the
@@ -486,6 +518,10 @@ def max_backward(grad_output, self, result, indices, dim):
     it. Non-contiguous ``self`` is fine because only its geometry is used and the
     result is freshly allocated in the standard layout.
     """
+    if dim is None:
+        return evenly_distribute_backward(grad_output, self, result)
+    if indices is None:
+        raise ValueError("max_backward requires indices when dim is specified")
     logger.debug("GEMS MAX_BACKWARD")
     outer, reduction, inner = _backward_geometry(self, dim)
     dim = dim + self.ndim if dim < 0 else dim
@@ -500,8 +536,8 @@ def max_backward(grad_output, self, result, indices, dim):
             block = triton.next_power_of_2(reduction)
             if block > 1024:
                 block = 1024
-            grid = (rows, triton.cdiv(reduction, block))
-            max_backward_lastdim_kernel[grid](grad, index, out, reduction, block)
+            grid = (min(rows, 65535), triton.cdiv(reduction, block))
+            max_backward_lastdim_kernel[grid](grad, index, out, rows, reduction, block)
         else:
             columns = 1 << _bit_length(inner - 1)
             if columns > _TILE_COLUMNS_MAX:

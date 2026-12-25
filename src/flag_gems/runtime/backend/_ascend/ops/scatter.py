@@ -23,6 +23,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cann import extension as _al
 
+from flag_gems.ops.scatter import LEGACY_REDUCTIONS
+from flag_gems.ops.scatter import scatter as _generic_scatter
 from flag_gems.utils import libentry
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
@@ -31,6 +33,8 @@ from flag_gems.utils.shape_utils import (
     has_internal_overlapping,
     restride_dim,
 )
+
+from .scatter_reduce import _scatter_reduce_with_segments
 
 logger = logging.getLogger(__name__)
 
@@ -707,8 +711,32 @@ def _scatter_reduce_bf16(inp, dim, index, src, reduce, inplace):
     return work.to(torch.bfloat16)
 
 
+# Ascend lacks bool atomics. Sum and product on 0/1 values preserve OR and
+# AND respectively when scatter_reduce casts the result back to bool.
+_SCATTER_REDUCE_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.bool)
+
+
 def scatter(inp, dim, index, src, reduce=None):
-    logger.debug("GEMS SCATTER")
+    logger.debug("GEMS_ASCEND SCATTER")
+    if (
+        reduce is None
+        and torch.is_grad_enabled()
+        and (inp.requires_grad or src.requires_grad)
+    ):
+        return _generic_scatter(inp, dim, index, src)
+    # Normalize only scalar layouts. The existing kernels expect a real axis.
+    if min(inp.ndim, index.ndim, src.ndim) == 0 and all(
+        t.ndim <= 1 and t.numel() == 1 for t in (inp, index, src)
+    ):
+        if dim not in (-1, 0):
+            raise IndexError("dimension out of range for scalar scatter")
+        return scatter(
+            inp.reshape(1), dim, index.reshape(1), src.reshape(1), reduce=reduce
+        ).reshape(inp.shape)
+    if reduce in LEGACY_REDUCTIONS and inp.dtype in _SCATTER_REDUCE_DTYPES:
+        return _scatter_reduce_with_segments(
+            inp, dim, index, src, LEGACY_REDUCTIONS[reduce], include_self=True
+        )
     if reduce is not None and inp.dtype == torch.bfloat16:
         return _scatter_reduce_bf16(inp, dim, index, src, reduce, inplace=False)
 
@@ -725,13 +753,16 @@ def scatter(inp, dim, index, src, reduce=None):
 
 
 def scatter_(inp, dim, index, src, reduce=None):
-    logger.debug("GEMS SCATTER_")
+    logger.debug("GEMS_ASCEND SCATTER_")
     out_contiguous = inp.is_contiguous()
     if not out_contiguous:
         assert (
             has_internal_overlapping(inp) != MemOverlap.Yes
         ), "Unsupported operation: trying to inplace write to an internally overlapping tensor."
 
+    if reduce in LEGACY_REDUCTIONS and inp.dtype in _SCATTER_REDUCE_DTYPES:
+        inp.copy_(scatter(inp, dim, index, src, reduce))
+        return inp
     if reduce is not None and inp.dtype == torch.bfloat16:
         return _scatter_reduce_bf16(inp, dim, index, src, reduce, inplace=True)
 

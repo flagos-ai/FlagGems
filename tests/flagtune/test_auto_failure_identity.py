@@ -14,6 +14,7 @@
 
 import importlib
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -21,6 +22,7 @@ import triton
 
 lib = importlib.import_module("flag_gems.utils.libentry")
 cm = lib.cost_model
+_REAL_AVAILABILITY = cm.available
 
 
 @pytest.fixture
@@ -46,7 +48,7 @@ def models(monkeypatch):
     )
     configs = [triton.Config({"BLOCK": 1}), triton.Config({"BLOCK": 2})]
     monkeypatch.setattr(cm, "runtime_candidates", lambda *a: configs)
-    attempts, broken = [], set()
+    attempts, fallbacks, broken = [], [], set()
 
     def ensure(model):
         key = (model.platform_key, model.op_id, model.variant, model.dtype_key)
@@ -58,11 +60,12 @@ def models(monkeypatch):
     monkeypatch.setattr(cm, "ensure_proposer", ensure)
     monkeypatch.setattr(cm, "run_proposer", lambda *a: (configs[1], {}))
 
-    def tuner(device="cuda:0", dtype="bfloat16", output="bfloat16"):
+    def tuner(device="cuda:0", dtype="bfloat16", output="bfloat16", share_model=False):
         current = SimpleNamespace(
             _flagtune_op_name="mm",
             _flagtune_op_id="flaggems/mm",
             _flagtune_variant="gemv_ppu",
+            _flagtune_share_ascend_model=share_model,
             arg_names=["A", "B", "C", "scratch"],
             nargs={
                 name: SimpleNamespace(device=device, dtype=value)
@@ -78,6 +81,10 @@ def models(monkeypatch):
         return current
 
     def run(current):
+        def fallback(_tuner, _bench, _args, _kwargs, op_name):
+            fallbacks.append(op_name)
+            return configs[0], {}
+
         return cm.run_policy(
             current,
             None,
@@ -87,7 +94,7 @@ def models(monkeypatch):
             supports_cost_model=True,
             infer_tensor_dtypes=lib._infer_tensor_dtypes,
             default_policy=lambda *a: (configs[0], {}),
-            legacy_fallback=lambda *a: (configs[0], {}),
+            legacy_fallback=fallback,
         )[0]
 
     return SimpleNamespace(
@@ -97,8 +104,215 @@ def models(monkeypatch):
         platform=platform,
         broken=broken,
         attempts=attempts,
+        fallbacks=fallbacks,
         configs=configs,
         error=errors.ModelUnavailableError,
+    )
+
+
+@pytest.mark.parametrize(
+    "module, distribution",
+    [("xgboost", "xgboost"), ("sklearn", "scikit-learn")],
+)
+@pytest.mark.parametrize("error_type", [ModuleNotFoundError, OSError, ValueError])
+def test_predictor_dependency_failure_is_shared_across_models(
+    models, monkeypatch, module, distribution, error_type
+):
+    dependencies = pytest.importorskip("triton.flagtune._dependencies")
+    errors = importlib.import_module("triton.flagtune.runtime.errors")
+    monkeypatch.setattr(cm, "available", _REAL_AVAILABILITY)
+    monkeypatch.setattr(cm, "_FLAGTUNE_AVAILABILITY", None)
+    imports = []
+    import_error = (
+        ModuleNotFoundError(module, name=module)
+        if error_type is ModuleNotFoundError
+        else error_type(f"{distribution} failed to initialize")
+    )
+
+    def import_dependency(name):
+        imports.append(name)
+        if name == module:
+            raise import_error
+
+    monkeypatch.setattr(dependencies, "import_module", import_dependency)
+    mm = models.tuner()
+    mul = models.tuner()
+    mul._flagtune_op_name = "mul"
+    mul._flagtune_op_id = "flaggems/mul"
+    mul._flagtune_variant = "scalar"
+
+    assert models.run(mm) is models.configs[0]
+    models.now[0] = cm._AUTO_RETRY_SECONDS
+    assert models.run(mul) is models.configs[0]
+    assert imports.count(module) == 1
+    assert models.attempts == []
+    assert models.fallbacks == ["mm", "mul"]
+    assert not cm._COST_MODEL_IDENTITIES
+    assert not cm._COST_MODEL_RETRY_AFTER
+    assert not cm._COST_MODEL_DISABLED_OPS
+
+    monkeypatch.setenv("USE_FLAGTUNE_COST_MODEL", "1")
+    with pytest.raises(errors.ModelValidationError, match=distribution) as error:
+        models.run(mm)
+    assert isinstance(error.value.__cause__, dependencies.FlagTuneDependencyError)
+    assert error.value.__cause__.__cause__ is import_error
+    assert imports.count(module) == 1
+    assert models.attempts == []
+    assert models.fallbacks == ["mm", "mul"]
+
+
+def test_predictor_preflight_initializes_once_under_concurrency(monkeypatch, caplog):
+    dependencies = pytest.importorskip("triton.flagtune._dependencies")
+    checked = threading.Event()
+    waiting = threading.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+    entries = []
+    checks = []
+
+    class ObservedLock:
+        def __enter__(self):
+            entries.append(True)
+            if len(entries) == 2:
+                waiting.set()
+            lock.acquire()
+
+        def __exit__(self, *_args):
+            lock.release()
+
+    def check_dependencies(_feature):
+        checks.append(True)
+        checked.set()
+        assert release.wait(timeout=10)
+        raise dependencies.FlagTuneDependencyError("missing XGBoost")
+
+    monkeypatch.setattr(cm, "_FLAGTUNE_AVAILABILITY", None)
+    monkeypatch.setattr(cm, "_FLAGTUNE_AVAILABILITY_LOCK", ObservedLock())
+    monkeypatch.setattr(dependencies, "require_xgboost", check_dependencies)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(cm.available)
+        try:
+            assert checked.wait(timeout=10)
+            second = pool.submit(cm.available)
+            assert waiting.wait(timeout=10)
+        finally:
+            release.set()
+        first_result = first.result(timeout=10)
+        assert second.result(timeout=10) is first_result
+
+    assert first_result[0] is False
+    assert cm.available() is first_result
+    assert len(entries) == 2
+    assert len(checks) == 1
+    assert [record.message for record in caplog.records].count("missing XGBoost") == 1
+
+
+def test_unbound_failure_lookup_does_not_resolve_tensor_dtypes(models, monkeypatch):
+    current = models.tuner()
+
+    def unexpected_resolver(arguments):
+        pytest.fail("unbound selection must not inspect tensor dtypes")
+
+    monkeypatch.setattr(current, "_flagtune_dtype_resolver", unexpected_resolver)
+    key = cm.failure_key(current, {})
+    assert key == (lib.device.vendor_name + ":", "flaggems/mm", "gemv_ppu", "")
+    assert models.attempts == []
+
+
+def test_missing_fused_model_keeps_unfused_model_enabled(models):
+    current = models.tuner()
+    current.arg_names.append("Bias")
+    current.nargs["Bias"] = current.nargs["C"]
+    current.nargs["FUSE_ADDMM"] = True
+    current._flagtune_dtype_resolver = lambda arguments: tuple(
+        arguments[name].dtype
+        for name in (
+            ("A", "B", "Bias", "C") if arguments["FUSE_ADDMM"] else ("A", "B", "C")
+        )
+    )
+    fused = ("thead-zw810e", "flaggems/mm", "gemv_ppu", "bf16-bf16-bf16-bf16")
+    unfused = (*fused[:3], "bf16-bf16-bf16")
+    models.broken.add(fused)
+
+    assert models.run(current) is models.configs[0]
+    current.nargs["FUSE_ADDMM"] = False
+    assert models.run(current) is models.configs[1]
+    assert models.attempts == [fused, unfused]
+    assert cm._COST_MODEL_DISABLED_OPS == {fused}
+
+
+@pytest.mark.parametrize(
+    ("share_model", "native_missing", "expected_platforms"),
+    [
+        (False, True, ["huawei-ascend910b4"]),
+        (True, True, ["huawei-ascend910b4", "huawei-ascend910-9382"]),
+        (True, False, ["huawei-ascend910b4"]),
+    ],
+)
+def test_ascend_sharing_is_opt_in_per_tuner(
+    models, share_model, native_missing, expected_platforms
+):
+    native_key = ("huawei-ascend910b4", "flaggems/mm", "gemv_ppu", "bf16-bf16-bf16")
+    models.platform[0] = native_key[0]
+    if native_missing:
+        models.broken.add(native_key)
+
+    config = models.run(models.tuner(device="npu:0", share_model=share_model))
+
+    assert models.attempts == [
+        (platform, *native_key[1:]) for platform in expected_platforms
+    ]
+    used_default = native_missing and len(expected_platforms) == 1
+    assert config is models.configs[0 if used_default else 1]
+
+
+def test_native_model_miss_does_not_disable_shared_lookup(models):
+    native_key = ("huawei-ascend910b4", "flaggems/mm", "gemv_ppu", "bf16-bf16-bf16")
+    models.platform[0] = native_key[0]
+    models.broken.add(native_key)
+    native_only = models.tuner(device="npu:0")
+    sharing = models.tuner(device="npu:0", share_model=True)
+
+    assert models.run(native_only) is models.configs[0]
+    assert models.run(sharing) is models.configs[1]
+    assert models.run(native_only) is models.configs[0]
+    assert models.attempts == [
+        native_key,
+        native_key,
+        ("huawei-ascend910-9382", *native_key[1:]),
+    ]
+
+
+def test_libtuner_sharing_option_separates_best_config_cache(models, monkeypatch):
+    monkeypatch.setattr(lib, "device", SimpleNamespace(vendor_name="ascend"))
+
+    @triton.jit
+    def empty_kernel():
+        pass
+
+    options = {
+        "configs": [triton.Config({})],
+        "key": [],
+        "policy": "flagtune",
+        "flagtune_op_id": "flaggems/mm",
+        "flagtune_variant": "gemv_ppu",
+    }
+    native_only = lib.libtuner(**options)(empty_kernel)
+    sharing = lib.libtuner(**options, flagtune_share_ascend_model=True)(empty_kernel)
+    assert not native_only._flagtune_share_ascend_model
+    assert sharing._flagtune_share_ascend_model
+    assert native_only.config_table_name == sharing.config_table_name
+
+    for tuner in (native_only, sharing):
+        tuner._set_configs_and_strategy(
+            options["configs"], "default", mode="cost_model"
+        )
+    assert "_ascend_native_model" in native_only.config_table_name
+    assert (
+        native_only.config_table_name.replace(
+            "_ascend_native_model", "_ascend_shared_model"
+        )
+        == sharing.config_table_name
     )
 
 

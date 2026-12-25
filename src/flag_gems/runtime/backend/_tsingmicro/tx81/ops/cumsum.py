@@ -241,7 +241,7 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
 
 
 def cumsum(inp, dim=1, *, dtype=None):
-    logger.debug("GEMS_TSINGMICRO CUMSUM")
+    logger.debug("GEMS_TSINGMICRO_TX81 CUMSUM")
     return cumsum_wrapper(inp, dim, dtype)
 
 

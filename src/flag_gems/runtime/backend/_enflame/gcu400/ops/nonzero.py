@@ -499,7 +499,7 @@ def nonzero_compact_kernel(
 
 
 def nonzero(inp, *, as_tuple=False):
-    logger.debug("GEMS_ENFLAME NONZERO")
+    logger.debug("GEMS_ENFLAME_GCU400 NONZERO")
 
     inp_ndim = inp.ndim
 

@@ -24,6 +24,17 @@ _SKIP_FP64 = pytest.mark.skipif(
     reason="enflame/GCU does not support FP64/FP4/COMPLEX128",
 )
 
+
+@pytest.fixture(autouse=True)
+def _skip_ascend_double(request):
+    if (
+        flag_gems.vendor_name == "ascend"
+        and not utils.fp64_is_supported
+        and request.node.originalname != "test_cast_Double_cpu"
+    ):
+        pytest.skip("_cast_Double requires an FP64 output on the device")
+
+
 # The reference leg of this module always calls the device-side aten
 # _cast_Double, which goes through the backend copy kernel.  For complex input
 # that copy is reported as unsupported and the backend aborts the whole process
@@ -195,7 +206,11 @@ def test_cast_Double_negative_view():
 @pytest.mark.cast_Double
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_cast_Double_cpu(dtype):
-    assert_cast(make_input((17,), dtype).cpu())
+    if dtype.is_floating_point:
+        inp = torch.randn(17, dtype=dtype, device="cpu")
+    else:
+        inp = torch.randint(-512, 512, (17,), device="cpu").to(dtype)
+    assert_cast(inp)
 
 
 @pytest.mark.cast_Double

@@ -138,6 +138,24 @@ jobs:
           echo "COV_DATE=${COV_DATE}" >> "$GITHUB_ENV"
           echo "COV_COUNT=${published}" >> "$GITHUB_ENV"
 
+          # GitHub Pages rejects artifacts larger than 10GB, and one day of
+          # HTML reports is roughly 6GB. Keep only the newest
+          # KEEP_DAYS dates (by the YYYYMMDD prefix of COVERAGE_ID) and drop
+          # the older HTML reports. The small *-summary.md tables are kept.
+          KEEP_DAYS=1
+          mapfile -t keep_dates < <(
+            ls docs/static/coverage | grep -E '^[0-9]{8}' | cut -c1-8 | sort -ur | head -n "${KEEP_DAYS}"
+          )
+          for old in docs/static/coverage/*/; do
+            old_id=$(basename "$old")
+            [[ "$old_id" =~ ^[0-9]{8} ]] || continue
+            old_date=${old_id:0:8}
+            if [[ " ${keep_dates[*]} " != *" ${old_date} "* ]]; then
+              echo "Pruning old coverage report ${old_id}"
+              rm -fr "$old"
+            fi
+          done
+
       - id: commit-change
         if: ${{ steps.download.outputs.result == 'HAS_DATA' }}
         run: |

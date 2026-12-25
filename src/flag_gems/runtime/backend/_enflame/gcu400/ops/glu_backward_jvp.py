@@ -765,7 +765,7 @@ def _out_dtype_of(tensors):
 
 
 def glu_backward_jvp(grad_x, grad_glu, x, dgrad_glu, dx, dim, out=None):
-    logger.debug("GEMS_ENFLAME GLU_BACKWARD_JVP")
+    logger.debug("GEMS_ENFLAME_GCU400 GLU_BACKWARD_JVP")
 
     tensors = (grad_x, grad_glu, x, dgrad_glu, dx)
     for t in tensors:

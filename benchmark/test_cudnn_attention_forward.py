@@ -189,23 +189,15 @@ def _cudnn_attn_fwd_gems(
     )
 
 
-@pytest.mark.skip_native(
-    vendors=["enflame"],
-    reason=(
-        "torch_gcu has no PrivateUse1 kernel for aten::cudnn_attention_forward; its CPU fallback "
-        "cannot serve the benchmark, so there is no native baseline"
-    ),
-)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason=(
-        "enflame: with the native leg skipped there is no baseline to compare against, and the "
-        "gems-only leg still has to compile the whole attention autotune space for every "
-        "(KV_CTX, HEAD_DIM, dtype) key, which costs minutes of cold Triton compile to produce a "
-        "latency number without any reference"
-    ),
-)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "thead",
+    reason=(
+        "T-Head ACDNN cuDNN Frontend rejects aten::_cudnn_attention_forward "
+        "(CUDNN_ATTR_TENSOR_IS_BY_VALUE ACDNN_STATUS_BAD_PARAM; bias mask not "
+        "supported below cudnn 8.9.6), so no baseline exists on this vendor"
+    ),
+)
 @pytest.mark.cudnn_attention_forward
 def test_perf_cudnn_attention_forward():
     bench = CudnnAttentionForwardBenchmark(
@@ -215,4 +207,18 @@ def test_perf_cudnn_attention_forward():
         dtypes=[torch.float16, torch.bfloat16],
     )
     bench.set_gems(_cudnn_attn_fwd_gems)
+    if flag_gems.vendor_name == "enflame":
+        from .conftest import Config
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(Config, "skip_native", True)
+            patch.setattr(
+                Config,
+                "native_baseline_skip_reason",
+                "torch_gcu has no kernel for aten::_cudnn_attention_forward "
+                "(CUDA-only; the CPU backend fallback raises NotImplementedError), "
+                "so the native baseline cannot be timed",
+            )
+            bench.run()
+        return
     bench.run()

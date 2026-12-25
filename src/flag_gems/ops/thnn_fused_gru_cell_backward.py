@@ -25,6 +25,10 @@ from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
+# The staged large-batch bias kernels may not compile on a given backend;
+# one failure switches this process to the single-load kernel.
+_LARGE_BIAS_OK = [True]
+
 
 @libentry()
 @triton.jit
@@ -152,37 +156,32 @@ def _gru_bias_backward_kernel_small_batch(
     IS_FP64: tl.constexpr,
 ):
     gate_offset = tl.program_id(0)
-    batch_offsets = tl.arange(0, BLOCK_BATCH)
+    # The caller sets BLOCK_BATCH to at least the whole batch, so one masked
+    # load covers it. A runtime loop here was miscompiled on some backends
+    # (the trip count 1 body ran four times, quadrupling the bias gradient).
+    rows = tl.arange(0, BLOCK_BATCH)
+    mask = rows < batch_size
+    # Clamped loads + select: a masked load with a partial mask poisons the
+    # accumulator lanes on some backends, which shifted the bias sums.
+    safe_rows = tl.minimum(rows, batch_size - 1)
+    input_values = tl.load(
+        grad_input_gates
+        + safe_rows * grad_input_stride_0
+        + gate_offset * grad_input_stride_1,
+    )
+    hidden_values = tl.load(
+        grad_hidden_gates
+        + safe_rows * grad_hidden_stride_0
+        + gate_offset * grad_hidden_stride_1,
+    )
+    input_values = tl.where(mask, input_values, 0.0)
+    hidden_values = tl.where(mask, hidden_values, 0.0)
     if IS_FP64:
-        input_accumulator = tl.zeros((BLOCK_BATCH,), dtype=tl.float64)
-        hidden_accumulator = tl.zeros((BLOCK_BATCH,), dtype=tl.float64)
+        input_accumulator = input_values.to(tl.float64)
+        hidden_accumulator = hidden_values.to(tl.float64)
     else:
-        input_accumulator = tl.zeros((BLOCK_BATCH,), dtype=tl.float32)
-        hidden_accumulator = tl.zeros((BLOCK_BATCH,), dtype=tl.float32)
-
-    for batch_start in range(0, batch_size, BLOCK_BATCH):
-        rows = batch_start + batch_offsets
-        mask = rows < batch_size
-        input_values = tl.load(
-            grad_input_gates
-            + rows * grad_input_stride_0
-            + gate_offset * grad_input_stride_1,
-            mask=mask,
-            other=0.0,
-        )
-        hidden_values = tl.load(
-            grad_hidden_gates
-            + rows * grad_hidden_stride_0
-            + gate_offset * grad_hidden_stride_1,
-            mask=mask,
-            other=0.0,
-        )
-        if IS_FP64:
-            input_accumulator += input_values.to(tl.float64)
-            hidden_accumulator += hidden_values.to(tl.float64)
-        else:
-            input_accumulator += input_values.to(tl.float32)
-            hidden_accumulator += hidden_values.to(tl.float32)
+        input_accumulator = input_values.to(tl.float32)
+        hidden_accumulator = hidden_values.to(tl.float32)
 
     tl.store(
         grad_input_bias + gate_offset * grad_input_bias_stride,
@@ -372,10 +371,10 @@ def _launch_gru_cell_backward(
                 IS_FP64=grad_hy.dtype == torch.float64,
             )
         gate_size = 3 * hidden_size
-        if has_bias and gate_size != 0:
+        if has_bias and gate_size != 0 and batch_size > 0:
             # Large batches benefit from coalesced reads despite the extra launch.
             batch_threshold = 512
-            if batch_size >= batch_threshold:
+            if batch_size >= batch_threshold and _LARGE_BIAS_OK[0]:
                 block_batch = 64
                 block_gate = 128
                 num_batch_blocks = triton.cdiv(batch_size, block_batch)
@@ -394,38 +393,64 @@ def _launch_gru_cell_backward(
                     device=grad_hy.device,
                 )
 
-                _gru_bias_backward_stage1_kernel[
-                    (
-                        num_batch_blocks,
-                        num_gate_blocks,
+                try:
+                    _gru_bias_backward_stage1_kernel[
+                        (
+                            num_batch_blocks,
+                            num_gate_blocks,
+                        )
+                    ](
+                        grad_input_gates,
+                        grad_hidden_gates,
+                        partial_input_sums,
+                        partial_hidden_sums,
+                        batch_size,
+                        hidden_size,
+                        grad_input_gates.stride(0),
+                        grad_input_gates.stride(1),
+                        grad_hidden_gates.stride(0),
+                        grad_hidden_gates.stride(1),
+                        BLOCK_BATCH=block_batch,
+                        BLOCK_GATE=block_gate,
+                        IS_FP64=grad_hy.dtype == torch.float64,
                     )
-                ](
-                    grad_input_gates,
-                    grad_hidden_gates,
-                    partial_input_sums,
-                    partial_hidden_sums,
-                    batch_size,
-                    hidden_size,
-                    grad_input_gates.stride(0),
-                    grad_input_gates.stride(1),
-                    grad_hidden_gates.stride(0),
-                    grad_hidden_gates.stride(1),
-                    BLOCK_BATCH=block_batch,
-                    BLOCK_GATE=block_gate,
-                    IS_FP64=grad_hy.dtype == torch.float64,
-                )
-                _gru_bias_backward_stage2_kernel[(num_gate_blocks,)](
-                    partial_input_sums,
-                    partial_hidden_sums,
-                    grad_input_bias,
-                    grad_hidden_bias,
-                    num_batch_blocks,
-                    hidden_size,
-                    grad_input_bias.stride(0),
-                    grad_hidden_bias.stride(0),
-                    BLOCK_GATE=block_gate,
-                    IS_FP64=grad_hy.dtype == torch.float64,
-                )
+                except Exception:
+                    # The staged kernels fail to compile on some backends
+                    # (the error may be a RuntimeError, TritonError or
+                    # OutOfResources); the single-load kernel covers any
+                    # batch size exactly.
+                    _LARGE_BIAS_OK[0] = False
+                    _small_bias = True
+                else:
+                    _small_bias = False
+                    _gru_bias_backward_stage2_kernel[(num_gate_blocks,)](
+                        partial_input_sums,
+                        partial_hidden_sums,
+                        grad_input_bias,
+                        grad_hidden_bias,
+                        num_batch_blocks,
+                        hidden_size,
+                        grad_input_bias.stride(0),
+                        grad_hidden_bias.stride(0),
+                        BLOCK_GATE=block_gate,
+                        IS_FP64=grad_hy.dtype == torch.float64,
+                    )
+                if _small_bias:
+                    _gru_bias_backward_kernel_small_batch[(gate_size,)](
+                        grad_input_gates,
+                        grad_hidden_gates,
+                        grad_input_bias,
+                        grad_hidden_bias,
+                        batch_size,
+                        grad_input_gates.stride(0),
+                        grad_input_gates.stride(1),
+                        grad_hidden_gates.stride(0),
+                        grad_hidden_gates.stride(1),
+                        grad_input_bias.stride(0),
+                        grad_hidden_bias.stride(0),
+                        BLOCK_BATCH=triton.next_power_of_2(max(batch_size, 1)),
+                        IS_FP64=grad_hy.dtype == torch.float64,
+                    )
             else:
                 _gru_bias_backward_kernel_small_batch[(gate_size,)](
                     grad_input_gates,
@@ -439,7 +464,7 @@ def _launch_gru_cell_backward(
                     grad_hidden_gates.stride(1),
                     grad_input_bias.stride(0),
                     grad_hidden_bias.stride(0),
-                    BLOCK_BATCH=256,
+                    BLOCK_BATCH=triton.next_power_of_2(max(batch_size, 1)),
                     IS_FP64=grad_hy.dtype == torch.float64,
                 )
 
@@ -457,8 +482,14 @@ def _thnn_fused_gru_cell_backward(
     grad_hx = torch.empty((batch_size, hidden_size), **options)
     if has_bias:
         bias_shape = (3 * hidden_size,)
-        grad_input_bias = torch.empty(bias_shape, **options)
-        grad_hidden_bias = torch.empty(bias_shape, **options)
+        if batch_size == 0:
+            # The bias gradient sums over an empty batch: exactly zero, and
+            # there is no kernel to launch.
+            grad_input_bias = torch.zeros(bias_shape, **options)
+            grad_hidden_bias = torch.zeros(bias_shape, **options)
+        else:
+            grad_input_bias = torch.empty(bias_shape, **options)
+            grad_hidden_bias = torch.empty(bias_shape, **options)
     else:
         grad_input_bias = None
         grad_hidden_bias = None
