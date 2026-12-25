@@ -36,6 +36,9 @@ _FALLBACK_KEYSET = torch._C.DispatchKeySet(
     torch._C.DispatchKey.CompositeExplicitAutograd
 )
 
+# ATen multiplies a number into these in float32 and rounds the product once.
+_HALF_DTYPES = (torch.float16, torch.bfloat16)
+
 
 @lru_cache(maxsize=None)
 def _mul_vector_cores(device_index):
@@ -1102,8 +1105,17 @@ def mul_broadcast_func(a, b, out=None):
         if _can_use_contiguous_scalar(b_t, output):
             return _launch_scalar(b_t, a, output, dtype)
 
+    # Multiplication is commutative: with a number next to a tensor, the tensor
+    # comes first.
+    if isinstance(b, torch.Tensor) and not isinstance(a, (torch.Tensor, complex)):
+        a, b = b, a
     a_t = _as_tensor(a, device=device, dtype=dtype)
-    b_t = _as_tensor(b, device=device, dtype=dtype)
+    if not isinstance(b, (torch.Tensor, complex)) and a_t.dtype in _HALF_DTYPES:
+        # As the kernel of the contiguous path does: the product is rounded once.
+        # Rounded to the half dtype first, a number like 1e-8 is zero.
+        b_t = torch.tensor(b, device=device, dtype=torch.float32)
+    else:
+        b_t = _as_tensor(b, device=device, dtype=dtype)
     output = _real_output(a_t, b_t, out=out)
 
     if _can_use_contiguous_tensor_tensor(a_t, b_t, output):
