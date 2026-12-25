@@ -254,7 +254,10 @@ def test_clone_negative_view(dtype, layout):
         res_out = flag_gems.clone(view, memory_format=memory_format)
 
         utils.gems_assert_equal(res_out, ref_out)
-        assert not res_out.is_neg()
+        # The bit state is that of the clone of ATen on this device. A backend whose
+        # copy_ keeps the bit on its result (Enflame GCU) gets the same from both.
+        native = torch.clone(view, memory_format=memory_format)
+        assert res_out.is_neg() == native.is_neg()
         assert res_out.stride() == ref_out.stride()
 
 
