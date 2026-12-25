@@ -18,6 +18,7 @@ from flag_gems.runtime.backend._enflame.gcu400.ops.clip__opt import (
     clip_func_max,
     clip_func_min,
 )
+from flag_gems.utils.type_utils import convert_scalar_to_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,10 @@ def clip_(A, mini=None, maxi=None):
     logger.debug("GEMS_ENFLAME_GCU400 CLIP_")
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
+    if maxi is not None:
+        maxi = convert_scalar_to_dtype(maxi, A.dtype)
+    if mini is not None:
+        mini = convert_scalar_to_dtype(mini, A.dtype)
     if _flat_eligible(A, mini, maxi):
         plan = _flat_plan(A)
         if plan is not None:

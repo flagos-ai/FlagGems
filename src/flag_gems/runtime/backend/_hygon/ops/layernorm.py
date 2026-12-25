@@ -14,6 +14,7 @@
 
 import logging
 import math
+from functools import lru_cache
 from typing import Optional, Sequence, Tuple
 
 import torch
@@ -707,6 +708,28 @@ def layer_norm_backward(
     return in_grad, weight_grad, bias_grad
 
 
+@lru_cache(maxsize=128)
+def small_row_launcher(device: int, dtype: torch.dtype, rows: int, width: int):
+    # Keep the launch plan independent of tensor lifetimes and the current stream.
+    grid = (rows, 1, 1)
+    with torch_device_fn.device(device):
+        kernel = layer_norm_persistent_kernel.jit_function.warmup(
+            dtype,
+            dtype,
+            dtype,
+            dtype,
+            torch.float32,
+            torch.float32,
+            rows,
+            width,
+            1e-5,
+            triton.next_power_of_2(width),
+            grid=grid,
+            num_warps=4,
+        )
+    return kernel[grid]
+
+
 def native_layer_norm(
     input: torch.Tensor,
     normalized_shape: Sequence[int],
@@ -715,6 +738,43 @@ def native_layer_norm(
     eps: float = 1e-5,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     logger.debug("GEMS_HYGON NATIVE_LAYER_NORM")
-    output, mean, rstd = layer_norm(input, normalized_shape, weight, bias, eps)
     stats_shape = input.shape[: -len(normalized_shape)] + (1,) * len(normalized_shape)
+    width = math.prod(normalized_shape)
+    rows = math.prod(stats_shape)
+    # FP32 uses the stable moments path in layer_norm for nearly constant inputs.
+    # The dtype-only warmup assumes aligned pointers and 32-bit tile offsets.
+    if (
+        input.dtype != torch.float32
+        and 128 < width <= 16384
+        and 0 < rows <= 32
+        and weight is not None
+        and bias is not None
+        and input.dtype == weight.dtype == bias.dtype
+        and input.device == weight.device == bias.device
+        and weight.numel() == bias.numel() == width
+        and input.numel() == rows * width
+        and input.is_contiguous()
+        and weight.is_contiguous()
+        and bias.is_contiguous()
+        and (input.data_ptr() | weight.data_ptr() | bias.data_ptr()) % 16 == 0
+        and input.get_device() == torch_device_fn.current_device()
+    ):
+        output = torch.empty_like(input)
+        mean = torch.empty(stats_shape, device=input.device, dtype=torch.float32)
+        rstd = torch.empty_like(mean)
+        launch = small_row_launcher(input.get_device(), input.dtype, rows, width)
+        launch(
+            input,
+            output,
+            weight,
+            bias,
+            mean,
+            rstd,
+            rows,
+            width,
+            float(eps),
+            triton.next_power_of_2(width),
+        )
+        return output, mean, rstd
+    output, mean, rstd = layer_norm(input, normalized_shape, weight, bias, eps)
     return output, mean.view(stats_shape), rstd.view(stats_shape)

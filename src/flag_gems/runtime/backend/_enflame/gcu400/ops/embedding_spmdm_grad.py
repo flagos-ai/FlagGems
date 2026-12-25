@@ -34,8 +34,11 @@ logger = logging.getLogger(__name__)
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _SUPPORTED_INDEX_DTYPES = (torch.int32, torch.int64)
 
-# Bag positions per program; larger chunks trade atomic concurrency for reuse.
-_POSITION_CHUNK = 8
+_OUT_TL_DTYPE = {
+    torch.float16: tl.float16,
+    torch.bfloat16: tl.bfloat16,
+    torch.float32: tl.float32,
+}
 
 
 def _validate_embedding_spmdm_grad_inputs(
@@ -89,151 +92,348 @@ def _validate_embedding_spmdm_grad_inputs(
 @libentry()
 @triton.jit
 def embedding_spmdm_grad_table_kernel(
-    grad_output,
-    indices,
-    per_sample_weights,
-    grad_embedding_table,
+    grad_output_ptr,
+    indices_ptr,
+    weights_ptr,
+    grad_table_ptr,
+    cursor_ptr,
+    perm_ptr,
+    go_ext_ptr,
     num_embeddings,
     embedding_dim,
-    stride_grad_batch,
-    stride_grad_dim,
-    stride_indices_batch,
-    stride_indices_bag,
-    stride_weights_batch,
-    stride_weights_bag,
-    stride_grad_table_row,
-    stride_grad_table_dim,
-    HAS_WEIGHTS: tl.constexpr,
-    BAG_SIZE: tl.constexpr,
+    num_samples,
+    cap,
+    go_total,
+    stride_go_b,
+    stride_go_d,
+    stride_idx_b,
+    stride_idx_p,
+    stride_w_b,
+    stride_w_p,
+    MODE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    PAD_BLOCK: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    NUM_D_BLOCKS: tl.constexpr,
+    BAG_SIZE: tl.constexpr,
+    INDEX_CONTIG: tl.constexpr,
+    USE_SHIFT: tl.constexpr,
+    BAG_SHIFT: tl.constexpr,
+    COPY_PAD: tl.constexpr,
     EVEN_D: tl.constexpr,
-    POSITION_CHUNK: tl.constexpr,
+    EVEN_V: tl.constexpr,
+    SCALED: tl.constexpr,
+    OUT_DTYPE: tl.constexpr,
 ):
-    """Accumulate the embedding-table gradient via ``tl.atomic_add``.
-
-    Each program handles one ``(bag, d_block, position chunk)`` triple: it
-    loads ``grad_output[bag, d_block]`` once, optionally scales it by the
-    per-sample weights, and adds it into
-    ``grad_embedding_table[indices[bag, s], d_block]`` for each position in
-    the chunk.
-    """
-    bag = tl.program_id(0)
-    block_d = tl.program_id(1)
-    position_start = tl.program_id(2) * POSITION_CHUNK
-
-    offsets_d = block_d * BLOCK_D + tl.arange(0, BLOCK_D)
-    mask_d = offsets_d < embedding_dim
-
-    values = tl.load(
-        grad_output + bag * stride_grad_batch + offsets_d * stride_grad_dim,
-        mask=mask_d,
-        other=0.0,
-    ).to(tl.float32)
-
-    for offset in tl.static_range(POSITION_CHUNK):
-        position = position_start + offset
-        if position < BAG_SIZE:
-            index = tl.load(
-                indices + bag * stride_indices_batch + position * stride_indices_bag
-            ).to(tl.int32)
-            valid_index = (index >= 0) & (index < num_embeddings)
-            contribution = values
-            if HAS_WEIGHTS:
-                scale = tl.load(
-                    per_sample_weights
-                    + bag * stride_weights_batch
-                    + position * stride_weights_bag
-                ).to(tl.float32)
-                contribution = values * scale
-
-            table_dst = (
-                grad_embedding_table
-                + index * stride_grad_table_row
-                + offsets_d * stride_grad_table_dim
-            )
-            if EVEN_D:
-                # Uniform range check avoids a per-lane atomic mask on GCU400.
-                if valid_index:
-                    tl.atomic_add(table_dst, contribution)
+    if MODE == 0:
+        pid = tl.program_id(0)
+        nprog = tl.num_programs(0)
+        if COPY_PAD:
+            offs_c = tl.arange(0, BLOCK_C)
+            for i0 in range(pid * BLOCK_C, go_total, nprog * BLOCK_C):
+                idx = i0 + offs_c
+                m = idx < go_total
+                v = tl.load(grad_output_ptr + idx, mask=m, other=0.0)
+                tl.store(go_ext_ptr + idx, v, mask=m)
+            if pid == 0:
+                cols = tl.arange(0, PAD_BLOCK)
+                tl.store(
+                    go_ext_ptr + go_total + cols,
+                    tl.zeros((PAD_BLOCK,), OUT_DTYPE),
+                    mask=cols < embedding_dim,
+                )
+        for s0 in range(pid * BLOCK_M, num_samples, nprog * BLOCK_M):
+            s = s0 + tl.arange(0, BLOCK_M)
+            s_mask = s < num_samples
+            if INDEX_CONTIG:
+                idx = tl.load(indices_ptr + s, mask=s_mask, other=0).to(tl.int32)
             else:
-                tl.atomic_add(table_dst, contribution, mask=mask_d & valid_index)
+                bag = s // BAG_SIZE
+                pos = s - bag * BAG_SIZE
+                idx = tl.load(
+                    indices_ptr + bag * stride_idx_b + pos * stride_idx_p,
+                    mask=s_mask,
+                    other=0,
+                ).to(tl.int32)
+            valid = s_mask & (idx >= 0) & (idx < num_embeddings)
+            slot = tl.atomic_add(cursor_ptr + idx, 1, mask=valid, sem="relaxed")
+            tl.store(
+                perm_ptr + slot * num_embeddings + idx,
+                s,
+                mask=valid & (slot < cap),
+            )
+    elif MODE == 1:
+        pid = tl.program_id(0)
+        nprog = tl.num_programs(0)
+        offs_r = tl.arange(0, BLOCK_R)
+        offs_d = tl.arange(0, BLOCK_D)
+        num_rb = num_embeddings // BLOCK_R
+        for rb in range(pid, num_rb, nprog):
+            rows = rb * BLOCK_R + offs_r
+            cnt = tl.load(cursor_ptr + rows)
+            tl.store(cursor_ptr + rows, tl.zeros((BLOCK_R,), tl.int32))
+            cnt_use = tl.minimum(cnt, cap)
+            max_cnt = tl.max(cnt_use, axis=0)
+            acc = tl.zeros((BLOCK_R, BLOCK_D), tl.float32)
+            for j in range(0, max_cnt):
+                active = j < cnt_use
+                s = tl.load(
+                    perm_ptr + j * num_embeddings + rows,
+                    mask=active,
+                    other=num_samples,
+                ).to(tl.int32)
+                bag = s >> BAG_SHIFT
+                g = tl.load(
+                    go_ext_ptr + bag[:, None] * embedding_dim + offs_d[None, :],
+                ).to(tl.float32)
+                if SCALED:
+                    pos = s - (bag << BAG_SHIFT)
+                    w = tl.load(
+                        weights_ptr + bag * stride_w_b + pos * stride_w_p,
+                        mask=active,
+                        other=0.0,
+                    ).to(tl.float32)
+                    acc += g * w[:, None]
+                else:
+                    acc += g
+            tl.store(
+                grad_table_ptr + rows[:, None] * embedding_dim + offs_d[None, :],
+                acc.to(OUT_DTYPE),
+            )
+    else:
+        pid = tl.program_id(0)
+        nprog = tl.num_programs(0)
+        offs_r = tl.arange(0, BLOCK_R)
+        offs_d = tl.arange(0, BLOCK_D)
+        num_row_blocks = tl.cdiv(num_embeddings, BLOCK_R)
+        for rb in range(pid, num_row_blocks, nprog):
+            rows = rb * BLOCK_R + offs_r
+            row_mask = rows < num_embeddings
+            if EVEN_V:
+                cnt_raw = tl.load(cursor_ptr + rows)
+            else:
+                cnt_raw = tl.load(cursor_ptr + rows, mask=row_mask, other=0)
+            tl.store(
+                cursor_ptr + rows,
+                tl.zeros((BLOCK_R,), tl.int32),
+                mask=row_mask,
+            )
+            cnt_use = tl.minimum(cnt_raw, cap)
+            max_cnt = tl.max(cnt_use, axis=0)
+            for db in tl.static_range(NUM_D_BLOCKS):
+                cols = db * BLOCK_D + offs_d
+                d_mask = cols < embedding_dim
+                acc = tl.zeros((BLOCK_R, BLOCK_D), tl.float32)
+                for j in range(0, max_cnt):
+                    slot_active = (
+                        (j < cnt_use) if EVEN_V else (row_mask & (j < cnt_use))
+                    )
+                    s = tl.load(
+                        perm_ptr + j * num_embeddings + rows,
+                        mask=slot_active,
+                        other=0,
+                    ).to(tl.int32)
+                    if USE_SHIFT:
+                        bag = s >> BAG_SHIFT
+                        pos = s - (bag << BAG_SHIFT)
+                    else:
+                        bag = s // BAG_SIZE
+                        pos = s - bag * BAG_SIZE
+                    if EVEN_D:
+                        g = tl.load(
+                            grad_output_ptr
+                            + bag[:, None] * stride_go_b
+                            + cols[None, :] * stride_go_d,
+                            mask=slot_active[:, None],
+                            other=0.0,
+                        ).to(tl.float32)
+                    else:
+                        g = tl.load(
+                            grad_output_ptr
+                            + bag[:, None] * stride_go_b
+                            + cols[None, :] * stride_go_d,
+                            mask=slot_active[:, None] & d_mask[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                    if SCALED:
+                        w = tl.load(
+                            weights_ptr + bag * stride_w_b + pos * stride_w_p,
+                            mask=slot_active,
+                            other=0.0,
+                        ).to(tl.float32)
+                        acc += g * w[:, None]
+                    else:
+                        acc += g
+                if EVEN_D:
+                    if EVEN_V:
+                        tl.store(
+                            grad_table_ptr
+                            + rows[:, None] * embedding_dim
+                            + cols[None, :],
+                            acc.to(OUT_DTYPE),
+                        )
+                    else:
+                        tl.store(
+                            grad_table_ptr
+                            + rows[:, None] * embedding_dim
+                            + cols[None, :],
+                            acc.to(OUT_DTYPE),
+                            mask=row_mask[:, None],
+                        )
+                else:
+                    tl.store(
+                        grad_table_ptr + rows[:, None] * embedding_dim + cols[None, :],
+                        acc.to(OUT_DTYPE),
+                        mask=row_mask[:, None] & d_mask[None, :],
+                    )
 
 
 @libentry()
 @triton.jit
 def embedding_spmdm_grad_weights_kernel(
-    grad_output,
-    embedding_table,
-    indices,
-    grad_per_sample_weights,
+    grad_output_ptr,
+    table_ptr,
+    indices_ptr,
+    grad_w_ptr,
     num_embeddings,
-    embedding_dim,
+    embed_dim,
     num_samples,
-    stride_grad_batch,
-    stride_grad_dim,
-    stride_table_row,
-    stride_table_dim,
-    stride_indices_batch,
-    stride_indices_bag,
-    stride_grad_weights_batch,
-    stride_grad_weights_bag,
+    stride_go_b,
+    stride_go_d,
+    stride_table_r,
+    stride_table_d,
+    stride_idx_b,
+    stride_idx_p,
     BAG_SIZE: tl.constexpr,
-    NUM_D_BLOCKS: tl.constexpr,
-    SAMPLES_PER_PROGRAM: tl.constexpr,
+    USE_SHIFT: tl.constexpr,
+    BAG_SHIFT: tl.constexpr,
+    INDEX_CONTIG: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    NUM_D_BLOCKS: tl.constexpr,
+    EVEN_D: tl.constexpr,
+    EVEN_S: tl.constexpr,
+    OUT_DTYPE: tl.constexpr,
 ):
-    """Compute the per-sample-weight gradient.
-
-    Each program handles ``SAMPLES_PER_PROGRAM`` samples and computes::
-
-            grad_per_sample_weights[i] = <grad_output[bag(i)], table[idx(i)]>
-
-    using a streaming reduction over the embedding dimension.  There are
-    no conflicting writes, so this kernel does not need atomics.  Samples
-    stay one per loop iteration (scalar index, 1D tile): a 2D
-    ``(SAMPLES, D)`` tile with tail masks trips a GCU400 toolchain link
-    error (i8 mask conversion), while the loop keeps the same reduction
-    shape and still cuts the program count several-fold.
-    """
-    sample_base = tl.program_id(0) * SAMPLES_PER_PROGRAM
-    for k in tl.static_range(SAMPLES_PER_PROGRAM):
-        sample = sample_base + k
-        # Tail lanes of the last program clamp the sample id so every address
-        # stays in bounds; their store is masked below.
-        sample_clamped = tl.minimum(sample, num_samples - 1)
-        bag = sample_clamped // BAG_SIZE
-        position = sample_clamped - bag * BAG_SIZE
-        index = tl.load(
-            indices + bag * stride_indices_batch + position * stride_indices_bag
-        ).to(tl.int32)
-        valid = (sample < num_samples) & (index >= 0) & (index < num_embeddings)
-        accumulator = tl.zeros((BLOCK_D,), dtype=tl.float32)
-
-        for block in range(NUM_D_BLOCKS):
-            offsets_d = block * BLOCK_D + tl.arange(0, BLOCK_D)
-            mask_d = (offsets_d < embedding_dim) & valid
-            grad = tl.load(
-                grad_output + bag * stride_grad_batch + offsets_d * stride_grad_dim,
-                mask=mask_d,
-                other=0.0,
-            ).to(tl.float32)
-            table = tl.load(
-                embedding_table
-                + index * stride_table_row
-                + offsets_d * stride_table_dim,
-                mask=mask_d,
-                other=0.0,
-            ).to(tl.float32)
-            accumulator += grad * table
-
-        result = tl.sum(accumulator, axis=0)
-        tl.store(
-            grad_per_sample_weights
-            + bag * stride_grad_weights_batch
-            + position * stride_grad_weights_bag,
-            result,
-            mask=sample < num_samples,
-        )
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    offs_s = tl.arange(0, BLOCK_S)
+    offs_d = tl.arange(0, BLOCK_D)
+    num_blocks = tl.cdiv(num_samples, BLOCK_S)
+    for b in range(pid, num_blocks, nprog):
+        s = b * BLOCK_S + offs_s
+        if EVEN_S:
+            if USE_SHIFT:
+                bag = s >> BAG_SHIFT
+                pos = s - (bag << BAG_SHIFT)
+            else:
+                bag = s // BAG_SIZE
+                pos = s - bag * BAG_SIZE
+            if INDEX_CONTIG:
+                idx = tl.load(indices_ptr + s).to(tl.int32)
+            else:
+                idx = tl.load(indices_ptr + bag * stride_idx_b + pos * stride_idx_p).to(
+                    tl.int32
+                )
+            valid = (idx >= 0) & (idx < num_embeddings)
+        else:
+            s_mask = s < num_samples
+            if USE_SHIFT:
+                bag = s >> BAG_SHIFT
+                pos = s - (bag << BAG_SHIFT)
+            else:
+                bag = s // BAG_SIZE
+                pos = s - bag * BAG_SIZE
+            if INDEX_CONTIG:
+                idx = tl.load(indices_ptr + s, mask=s_mask, other=0).to(tl.int32)
+            else:
+                idx = tl.load(
+                    indices_ptr + bag * stride_idx_b + pos * stride_idx_p,
+                    mask=s_mask,
+                    other=0,
+                ).to(tl.int32)
+            valid = s_mask & (idx >= 0) & (idx < num_embeddings)
+        dot = tl.zeros((BLOCK_S,), tl.float32)
+        for db in tl.static_range(NUM_D_BLOCKS):
+            cols = db * BLOCK_D + offs_d
+            if EVEN_S:
+                if EVEN_D:
+                    g = tl.load(
+                        grad_output_ptr
+                        + bag[:, None] * stride_go_b
+                        + cols[None, :] * stride_go_d
+                    ).to(tl.float32)
+                    idx_safe = tl.minimum(tl.maximum(idx, 0), num_embeddings - 1)
+                    t = tl.load(
+                        table_ptr
+                        + idx_safe[:, None] * stride_table_r
+                        + cols[None, :] * stride_table_d
+                    ).to(tl.float32)
+                    dot += tl.sum(g * t, axis=1)
+                else:
+                    d_mask = cols < embed_dim
+                    g = tl.load(
+                        grad_output_ptr
+                        + bag[:, None] * stride_go_b
+                        + cols[None, :] * stride_go_d,
+                        mask=d_mask[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    t = tl.load(
+                        table_ptr
+                        + idx[:, None] * stride_table_r
+                        + cols[None, :] * stride_table_d,
+                        mask=valid[:, None] & d_mask[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    dot += tl.sum(g * t, axis=1)
+            else:
+                s_mask = s < num_samples
+                if EVEN_D:
+                    g = tl.load(
+                        grad_output_ptr
+                        + bag[:, None] * stride_go_b
+                        + cols[None, :] * stride_go_d,
+                        mask=s_mask[:, None],
+                        other=0.0,
+                    ).to(tl.float32)
+                    t = tl.load(
+                        table_ptr
+                        + idx[:, None] * stride_table_r
+                        + cols[None, :] * stride_table_d,
+                        mask=valid[:, None],
+                        other=0.0,
+                    ).to(tl.float32)
+                    dot += tl.sum(g * t, axis=1)
+                else:
+                    d_mask = cols < embed_dim
+                    g = tl.load(
+                        grad_output_ptr
+                        + bag[:, None] * stride_go_b
+                        + cols[None, :] * stride_go_d,
+                        mask=s_mask[:, None] & d_mask[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    t = tl.load(
+                        table_ptr
+                        + idx[:, None] * stride_table_r
+                        + cols[None, :] * stride_table_d,
+                        mask=valid[:, None] & d_mask[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    dot += tl.sum(g * t, axis=1)
+        if EVEN_S:
+            if EVEN_D:
+                dot = dot * valid.to(tl.float32)
+            tl.store(grad_w_ptr + s, dot.to(OUT_DTYPE))
+        else:
+            tl.store(
+                grad_w_ptr + s,
+                dot.to(OUT_DTYPE),
+                mask=s < num_samples,
+            )
 
 
 def _validate_grad_output(
@@ -255,6 +455,82 @@ def _validate_grad_output(
         raise TypeError("grad_output must have the same dtype as embedding_table")
 
 
+_SCRATCH_CACHE: dict = {}
+_GO_EXT_CACHE: dict = {}
+
+
+def _get_scratch(device, num_embeddings, cap):
+    key = (device, num_embeddings, cap)
+    entry = _SCRATCH_CACHE.get(key)
+    if entry is None:
+        cursor = torch.zeros((num_embeddings,), dtype=torch.int32, device=device)
+        perm = torch.empty((cap, num_embeddings), dtype=torch.int32, device=device)
+        entry = (cursor, perm)
+        _SCRATCH_CACHE[key] = entry
+    return entry
+
+
+def _get_go_ext(device, batch_size, embedding_dim, dtype):
+    key = (device, batch_size, embedding_dim, dtype)
+    go_ext = _GO_EXT_CACHE.get(key)
+    if go_ext is None:
+        go_ext = torch.empty(
+            (batch_size + 1, embedding_dim), dtype=dtype, device=device
+        )
+        _GO_EXT_CACHE[key] = go_ext
+    return go_ext
+
+
+def _choose_scatter_block_m(num_samples: int) -> int:
+    if num_samples <= 2048:
+        return 16
+    if num_samples <= 4096:
+        return 32
+    return 64
+
+
+def _choose_reduce_sentinel_config(
+    num_embeddings: int, block_d: int, scaled: bool, is_fp32: bool
+) -> tuple[int, int]:
+    if num_embeddings <= 1024:
+        return 32, 1
+    if block_d >= 256:
+        return 64, 2
+    if block_d <= 64:
+        if num_embeddings >= 65536:
+            return 256, 2
+        return 128, (2 if scaled or is_fp32 else 1)
+    if num_embeddings <= 4096:
+        return 128, (2 if scaled and not is_fp32 else 1)
+    if num_embeddings <= 8192:
+        if is_fp32:
+            return 128, 1
+        return 64, 1
+    if is_fp32 or not scaled:
+        return 128, 1
+    return 128, 2
+
+
+def _choose_weights_config(
+    num_samples: int, block_d: int, is_fp32: bool
+) -> tuple[int, int]:
+    if num_samples <= 512:
+        return 32, 1
+    if num_samples <= 1024:
+        return 64, 2
+    if block_d >= 256:
+        return 128, 4
+    if num_samples <= 4096:
+        if block_d <= 64:
+            return (256, 2) if is_fp32 else (128, 2)
+        return (256, 4) if is_fp32 else (64, 4)
+    if num_samples <= 8192:
+        return 64, 4
+    if is_fp32 and block_d >= 128:
+        return 256, 4
+    return 256, 2
+
+
 def embedding_spmdm_grad(
     grad_output: torch.Tensor,
     embedding_table: torch.Tensor,
@@ -265,7 +541,7 @@ def embedding_spmdm_grad(
 
     The table gradient is always produced.  The sample-weight gradient is
     produced only when ``per_sample_weights`` was present in the forward
-    call.  Internally these are two independent Triton kernels because the
+    call.  Internally these are independent Triton kernels because the
     former is a conflicting scatter-add and the latter is a conflict-free
     dot product.
 
@@ -289,99 +565,222 @@ def embedding_spmdm_grad(
         )
     )
     _validate_grad_output(grad_output, embedding_table, batch_size, embedding_dim)
-
-    # Triton 3.x does not support low-precision atomic_add on every backend
-    # and the ordering of competing writes through atomic_add is not
-    # guaranteed to match the reference.  Accumulate all low-precision
-    # inputs (fp16, bf16) in fp32 and cast back at the end so that
-    # reorderings of the writes do not leak into the final result.
-    grad_table_dtype = (
-        torch.float32
-        if embedding_table.dtype in (torch.float16, torch.bfloat16)
-        else embedding_table.dtype
-    )
-    grad_embedding_table_acc = torch.zeros(
-        (num_embeddings, embedding_dim),
-        dtype=grad_table_dtype,
-        device=embedding_table.device,
-    )
+    dtype = embedding_table.dtype
+    out_tl = _OUT_TL_DTYPE[dtype]
     num_samples = batch_size * bag_size
-    table_block_d = min(256, triton.next_power_of_2(embedding_dim))
-    # One program per (bag, d_block); the bag is widened into a grid axis so the
-    # atomic stream of a single bag is not serialized on one program.
-    position_chunk = min(bag_size, _POSITION_CHUNK)
-    table_grid = (
-        batch_size,
-        triton.cdiv(embedding_dim, table_block_d),
-        triton.cdiv(bag_size, position_chunk),
+    has_w = per_sample_weights is not None
+    if num_embeddings * num_samples <= 4 * 1024 * 1024:
+        cap = num_samples
+    else:
+        cap = min(64, max(1, num_samples))
+
+    device = embedding_table.device
+    grad_table = torch.empty(
+        (num_embeddings, embedding_dim), dtype=dtype, device=device
     )
-    weights_arg = (
-        per_sample_weights if per_sample_weights is not None else embedding_table
+    cursor, perm = _get_scratch(device, num_embeddings, cap)
+    grad_w = (
+        torch.empty((batch_size, bag_size), dtype=dtype, device=device)
+        if has_w
+        else None
     )
-    weights_strides = (
-        per_sample_weights.stride() if per_sample_weights is not None else (0, 0)
+    if has_w:
+        w_ptr = per_sample_weights
+        w_strides = per_sample_weights.stride()
+    else:
+        w_ptr = embedding_table
+        w_strides = (0, 0)
+
+    index_contig = indices.is_contiguous() and indices.stride(1) == 1
+    use_shift = (bag_size & (bag_size - 1)) == 0
+    bag_shift = (bag_size.bit_length() - 1) if use_shift else 0
+    block_m = _choose_scatter_block_m(num_samples)
+    block_d = min(256, triton.next_power_of_2(embedding_dim))
+    num_d_blocks = triton.cdiv(embedding_dim, block_d)
+    even_d = embedding_dim == block_d
+    go_total = batch_size * embedding_dim
+
+    sentinel_block_r, sentinel_nw = _choose_reduce_sentinel_config(
+        num_embeddings, block_d, has_w, dtype == torch.float32
+    )
+    if sentinel_block_r > max(1, num_embeddings):
+        sentinel_block_r = max(1, triton.next_power_of_2(num_embeddings))
+    use_sentinel = (
+        grad_output.is_contiguous()
+        and even_d
+        and block_d <= 256
+        and num_d_blocks == 1
+        and use_shift
+        and num_embeddings >= sentinel_block_r
+        and num_embeddings % sentinel_block_r == 0
+    )
+    go_ext = (
+        _get_go_ext(device, batch_size, embedding_dim, dtype)
+        if use_sentinel
+        else grad_table
     )
 
-    with torch_device_fn.device(embedding_table.device):
-        embedding_spmdm_grad_table_kernel[table_grid](
-            grad_output,
-            indices,
-            weights_arg,
-            grad_embedding_table_acc,
-            num_embeddings,
-            embedding_dim,
-            *grad_output.stride(),
-            *indices.stride(),
-            *weights_strides,
-            *grad_embedding_table_acc.stride(),
-            HAS_WEIGHTS=per_sample_weights is not None,
-            BAG_SIZE=bag_size,
-            BLOCK_D=table_block_d,
-            EVEN_D=embedding_dim % table_block_d == 0,
-            POSITION_CHUNK=position_chunk,
-            num_warps=4,
-        )
-
-    grad_embedding_table = (
-        grad_embedding_table_acc.to(embedding_table.dtype)
-        if grad_embedding_table_acc.dtype != embedding_table.dtype
-        else grad_embedding_table_acc
-    )
-    if per_sample_weights is None:
-        return grad_embedding_table, None
-
-    grad_per_sample_weights = torch.empty(
-        per_sample_weights.shape,
-        dtype=per_sample_weights.dtype,
-        device=per_sample_weights.device,
-    )
-    weights_block_d = min(256, triton.next_power_of_2(embedding_dim))
-    num_d_blocks = triton.cdiv(embedding_dim, weights_block_d)
-    # 32 samples per program amortizes the launch while the unrolled body stays
-    # compact enough to compile.
-    samples_per_program = 32
-    with torch_device_fn.device(embedding_table.device):
-        embedding_spmdm_grad_weights_kernel[
-            (triton.cdiv(num_samples, samples_per_program),)
+    with torch_device_fn.device(device):
+        embedding_spmdm_grad_table_kernel.fn[
+            (min(48, triton.cdiv(num_samples, block_m)),)
         ](
             grad_output,
-            embedding_table,
             indices,
-            grad_per_sample_weights,
+            w_ptr,
+            grad_table,
+            cursor,
+            perm,
+            go_ext,
             num_embeddings,
             embedding_dim,
             num_samples,
-            *grad_output.stride(),
-            *embedding_table.stride(),
-            *indices.stride(),
-            *grad_per_sample_weights.stride(),
+            cap,
+            go_total,
+            grad_output.stride(0),
+            grad_output.stride(1),
+            indices.stride(0),
+            indices.stride(1),
+            w_strides[0],
+            w_strides[1],
+            MODE=0,
+            BLOCK_M=block_m,
+            BLOCK_C=1024,
+            PAD_BLOCK=256,
+            BLOCK_D=block_d,
+            BLOCK_R=1,
+            NUM_D_BLOCKS=1,
             BAG_SIZE=bag_size,
-            NUM_D_BLOCKS=num_d_blocks,
-            SAMPLES_PER_PROGRAM=samples_per_program,
-            BLOCK_D=weights_block_d,
-            num_warps=1,
+            INDEX_CONTIG=index_contig,
+            USE_SHIFT=use_shift,
+            BAG_SHIFT=bag_shift,
+            COPY_PAD=use_sentinel,
+            EVEN_D=True,
+            EVEN_V=True,
+            SCALED=has_w,
+            OUT_DTYPE=out_tl,
+            num_warps=4,
         )
-    return grad_embedding_table, grad_per_sample_weights
+
+        if use_sentinel:
+            nb = num_embeddings // sentinel_block_r
+            embedding_spmdm_grad_table_kernel.fn[(min(48, nb),)](
+                grad_output,
+                indices,
+                w_ptr,
+                grad_table,
+                cursor,
+                perm,
+                go_ext,
+                num_embeddings,
+                embedding_dim,
+                num_samples,
+                cap,
+                go_total,
+                grad_output.stride(0),
+                grad_output.stride(1),
+                indices.stride(0),
+                indices.stride(1),
+                w_strides[0],
+                w_strides[1],
+                MODE=1,
+                BLOCK_M=1,
+                BLOCK_C=1,
+                PAD_BLOCK=1,
+                BLOCK_D=block_d,
+                BLOCK_R=sentinel_block_r,
+                NUM_D_BLOCKS=1,
+                BAG_SIZE=bag_size,
+                INDEX_CONTIG=False,
+                USE_SHIFT=use_shift,
+                BAG_SHIFT=bag_shift,
+                COPY_PAD=False,
+                EVEN_D=True,
+                EVEN_V=True,
+                SCALED=has_w,
+                OUT_DTYPE=out_tl,
+                num_warps=sentinel_nw,
+            )
+        else:
+            if num_embeddings <= 1024:
+                block_r = min(32, max(1, triton.next_power_of_2(num_embeddings)))
+                reduce_nw = 1
+            else:
+                block_r = min(128, max(1, triton.next_power_of_2(num_embeddings)))
+                reduce_nw = 2
+            even_v = num_embeddings % block_r == 0
+            n_row_blocks = triton.cdiv(num_embeddings, block_r)
+            embedding_spmdm_grad_table_kernel.fn[(min(48, n_row_blocks),)](
+                grad_output,
+                indices,
+                w_ptr,
+                grad_table,
+                cursor,
+                perm,
+                go_ext,
+                num_embeddings,
+                embedding_dim,
+                num_samples,
+                cap,
+                go_total,
+                grad_output.stride(0),
+                grad_output.stride(1),
+                indices.stride(0),
+                indices.stride(1),
+                w_strides[0],
+                w_strides[1],
+                MODE=2,
+                BLOCK_M=1,
+                BLOCK_C=1,
+                PAD_BLOCK=1,
+                BLOCK_D=block_d,
+                BLOCK_R=block_r,
+                NUM_D_BLOCKS=num_d_blocks,
+                BAG_SIZE=bag_size,
+                INDEX_CONTIG=False,
+                USE_SHIFT=use_shift,
+                BAG_SHIFT=bag_shift,
+                COPY_PAD=False,
+                EVEN_D=even_d,
+                EVEN_V=even_v,
+                SCALED=has_w,
+                OUT_DTYPE=out_tl,
+                num_warps=reduce_nw,
+            )
+
+        if has_w:
+            block_s_w, weights_nw = _choose_weights_config(
+                num_samples, block_d, dtype == torch.float32
+            )
+            even_s = num_samples % block_s_w == 0
+            embedding_spmdm_grad_weights_kernel.fn[
+                (min(65535, triton.cdiv(num_samples, block_s_w)),)
+            ](
+                grad_output,
+                embedding_table,
+                indices,
+                grad_w,
+                num_embeddings,
+                embedding_dim,
+                num_samples,
+                grad_output.stride(0),
+                grad_output.stride(1),
+                embedding_table.stride(0),
+                embedding_table.stride(1),
+                indices.stride(0),
+                indices.stride(1),
+                BAG_SIZE=bag_size,
+                USE_SHIFT=use_shift,
+                BAG_SHIFT=bag_shift,
+                INDEX_CONTIG=index_contig,
+                BLOCK_D=block_d,
+                BLOCK_S=block_s_w,
+                NUM_D_BLOCKS=num_d_blocks,
+                EVEN_D=even_d,
+                EVEN_S=even_s,
+                OUT_DTYPE=out_tl,
+                num_warps=weights_nw,
+            )
+    return grad_table, grad_w
 
 
 __all__ = ["embedding_spmdm_grad"]

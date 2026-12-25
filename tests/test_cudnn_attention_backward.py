@@ -37,6 +37,27 @@ ATEN_REFERENCE_SKIP_REASON = (
     "kernel to use as reference"
 )
 
+# T-Head ACDNN cuDNN Frontend cannot run the native cudnn attention reference:
+# aten::_scaled_dot_product_cudnn_attention fails with
+# CUDNN_ATTR_TENSOR_IS_BY_VALUE -> ACDNN_STATUS_BAD_PARAM and repeated vendor
+# calls segfault the process (exit -11). No native forward state or
+# aten::_cudnn_attention_backward reference can be produced on this vendor.
+THEAD_ACDNN_UNSUPPORTED = flag_gems.vendor_name == "thead"
+
+THEAD_ACDNN_SKIP_REASON = (
+    "T-Head ACDNN cuDNN Frontend rejects "
+    "aten::_scaled_dot_product_cudnn_attention "
+    "(CUDNN_ATTR_TENSOR_IS_BY_VALUE ACDNN_STATUS_BAD_PARAM; repeated calls "
+    "segfault), so the native forward/backward reference cannot run on this "
+    "vendor"
+)
+
+
+def _skip_acdnn_unsupported():
+    """Skip cases whose native cudnn attention reference cannot run on T-Head."""
+    if THEAD_ACDNN_UNSUPPORTED:
+        pytest.skip(THEAD_ACDNN_SKIP_REASON)
+
 
 def _skip_without_aten_reference():
     """Skip cases whose reference is the CUDA-only aten backward."""
@@ -46,6 +67,7 @@ def _skip_without_aten_reference():
         )
     if ATEN_REFERENCE_UNSUPPORTED:
         pytest.skip(ATEN_REFERENCE_SKIP_REASON)
+    _skip_acdnn_unsupported()
 
 
 def make_qkv(batch, num_head, q_seq_len, kv_seq_len, head_size, dtype, device):
@@ -259,6 +281,7 @@ def test_cudnn_attention_backward_dropout_pos_rejected(dtype):
         pytest.skip(
             "_cudnn_attention_backward is CUDA-only, cannot run in quick-cpu mode"
         )
+    _skip_acdnn_unsupported()
 
     batch, num_head, q_seq_len, kv_seq_len, head_size = 1, 2, 64, 64, 64
     scale = float(1.0 / math.sqrt(head_size))
@@ -884,6 +907,7 @@ def test_cudnn_attention_backward_onesided_cumseq_rejected(dtype, pass_q, pass_k
         pytest.skip(
             "_cudnn_attention_backward is CUDA-only, cannot run in quick-cpu mode"
         )
+    _skip_acdnn_unsupported()
 
     batch, num_head, q_seq_len, kv_seq_len, head_size = 1, 2, 64, 64, 64
     scale = float(1.0 / math.sqrt(head_size))
@@ -964,6 +988,7 @@ def test_cudnn_attention_backward_varlen_rejected(dtype, head_size, value_head_s
         pytest.skip(
             "_cudnn_attention_backward is CUDA-only, cannot run in quick-cpu mode"
         )
+    _skip_acdnn_unsupported()
 
     batch, num_head, q_seq_len, kv_seq_len = 1, 2, 64, 64
     scale = float(1.0 / math.sqrt(head_size))

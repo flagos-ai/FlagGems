@@ -100,6 +100,31 @@ def prev_multiple_of(a, b):
     return tl.cdiv(a, b) * b - b
 
 
+def _prune_mm_fma(configs, args, **kwargs):
+    a = args["A"]
+    if (
+        a.dtype != torch.bfloat16
+        or args["B"].dtype != a.dtype
+        or args["stride_ak"] != 1
+        or min(args["stride_bk"], args["stride_bn"]) != 1
+        or torch_device_fn.get_device_name(a.device) != "MTT S5000"
+    ):
+        return configs
+    selected = []
+    for config in configs:
+        tile = config.kwargs
+        bk, bn = tile["BLOCK_K"], tile["BLOCK_N"]
+        stages = config.num_stages
+        # For a sub-tile output width, contiguous K on B stages both
+        # operands. A contiguous output dimension keeps a single B tile.
+        b_stages = stages if args["stride_bk"] == 1 else 1
+        shared = 2 * bk * (tile["BLOCK_M"] * stages + bn * b_stages)
+        if args["N"] < bn and args["K"] >= bk * stages and shared > 192 * 1024:
+            continue
+        selected.append(config)
+    return selected
+
+
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("mm"),
@@ -110,6 +135,10 @@ def prev_multiple_of(a, b):
     flagtune_op_name="mm",
     flagtune_expand_op_name="mm",
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
+    flagtune_op_id="flaggems/mm",
+    prune_configs_by={"early_config_prune": _prune_mm_fma},
+    flagtune_variant="fma",
+    policy="flagtune",
 )
 @triton.jit
 def mm_kernel(
@@ -207,6 +236,9 @@ def mm_kernel(
     flagtune_op_name="mm",
     flagtune_expand_op_name="gemv",
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
+    flagtune_op_id="flaggems/mm",
+    flagtune_variant="gemv",
+    policy="flagtune",
 )
 @triton.jit
 def gemv_kernel(
@@ -402,10 +434,25 @@ def sqmma_descriptor_pre_hook(nargs):
 
 
 def _prune_sqmma_configs(configs, named_args, **kwargs):
-    """Use the wider N tile only for measured large GEMM shapes."""
+    """Filter tiles by shared memory before selecting the preferred N tile."""
     M = named_args["M"]
     N = named_args["N"]
     K = named_args["K"]
+    if (
+        named_args.get("dtype") == "bfloat16"
+        and torch_device_fn.get_device_name(named_args["a_desc"].base.device)
+        == "MTT S5000"
+    ):
+        # Each SQMMA pipeline stage holds one BF16 tile of A and one of B.
+        configs = [
+            config
+            for config in configs
+            if 2
+            * config.num_stages
+            * config.kwargs["BLOCK_K"]
+            * (config.kwargs["BLOCK_M"] + config.kwargs["BLOCK_N"])
+            <= 192 * 1024
+        ]
     large = M >= 2048 and N >= 2048 and K >= 2048
     preferred_block_n = 256 if large else 128
     pruned = [
@@ -439,6 +486,9 @@ def _prune_sqmma_configs(configs, named_args, **kwargs):
     flagtune_expand_op_name="mm_sqmma",
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
     flagtune_pre_hook=sqmma_descriptor_pre_hook,
+    flagtune_op_id="flaggems/mm",
+    flagtune_variant="sqmma",
+    policy="flagtune",
 )
 @triton.jit
 def mm_sqmma_kernel(
@@ -508,6 +558,20 @@ def mm_sqmma(A, B, M, N, K, C=None):
 
 
 @libentry()
+@libtuner(
+    configs=[
+        triton.Config(
+            {"BLOCK_M": 32, "BLOCK_N": 32, "BLOCK_K": 128}, num_warps=4, num_stages=1
+        )
+    ],
+    key=["M", "N", "K", "stride_am", "stride_ak", "stride_bk", "stride_bn"],
+    flagtune_op_name="mm",
+    flagtune_expand_op_name="mm_mthreads_splitk",
+    flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
+    flagtune_op_id="flaggems/mm",
+    flagtune_variant="splitk",
+    policy="flagtune",
+)
 @triton.jit
 def mm_splitk_kernel(
     A,
@@ -565,20 +629,23 @@ def mm_splitk_reduce_kernel(
     tl.store(C + offsets, tl.sum(values, axis=0), offsets < SIZE)
 
 
-def mm_small(a, b, c=None, *, skip_empty_splits=False):
+def mm_small(a, b, c=None, *, kernel=mm_splitk_kernel, skip_empty_splits=False):
     M, K = a.shape
     N = b.shape[1]
     if c is None:
         c = torch.empty((M, N), device=a.device, dtype=a.dtype)
-    # Reduce the FP32 partials once, avoiding low-precision atomics and an
-    # output memset. Router GEMM caps the grid to K tiles with work.
-    block_k = 128
-    split_k = 32
-    if skip_empty_splits:
-        split_k = min(split_k, max(1, triton.cdiv(K, block_k)))
+    # Populate the S5000 MPs even for small output grids. Keep partials in
+    # FP32 and reduce once, avoiding low-precision atomics and an output memset.
+    # Router GEMM uses 128 as its reference K tile when capping the split grid.
+    split_k = min(32, max(1, triton.cdiv(K, 128))) if skip_empty_splits else 32
     partial = torch.empty((split_k, M, N), device=a.device, dtype=torch.float32)
     with torch_device_fn.device(a.device):
-        mm_splitk_kernel[(triton.cdiv(M, 32), triton.cdiv(N, 32), split_k)](
+        grid = lambda meta: (
+            triton.cdiv(M, meta["BLOCK_M"]),
+            triton.cdiv(N, meta["BLOCK_N"]),
+            split_k,
+        )
+        kernel[grid](
             a,
             b,
             partial,
@@ -589,12 +656,7 @@ def mm_small(a, b, c=None, *, skip_empty_splits=False):
             a.stride(1),
             b.stride(0),
             b.stride(1),
-            BLOCK_M=32,
-            BLOCK_N=32,
-            BLOCK_K=block_k,
             SPLIT_K=split_k,
-            num_warps=4,
-            num_stages=1,
         )
         mm_splitk_reduce_kernel[(triton.cdiv(M * N, 256),)](
             partial, c, M * N, split_k, BLOCK=256, num_warps=4
@@ -758,6 +820,7 @@ def mm_sqmma_ws_kernel(
     COMBINED_PIPE: tl.constexpr = False,
     UNROLL_K: tl.constexpr = True,
     PRODUCER_REGS: tl.constexpr = 24,
+    S5000_BF16: tl.constexpr = False,
 ):
     if panel_width > 0:
         raw_bx = tl.program_id(axis=0)
@@ -848,6 +911,105 @@ def mm_sqmma_ws_kernel(
     )
 
 
+def _ws_full_panel(args):
+    return triton.cdiv(args["N"], args["block_n"]) % args["panel_width"] == 0
+
+
+def _ws_bias_tile_fits(tile, operand_bytes, bias_bytes, *, vector_bias_bytes=0):
+    """Check the pipeline rings and bias staging against shared memory."""
+    bm, bn, bk = tile["block_m"], tile["block_n"], tile["block_k"]
+    ring_bytes = (bm + bn) * bk * tile["pipeline_stages"] * operand_bytes
+    return ring_bytes + bn * (bm * bias_bytes + vector_bias_bytes) <= 192 * 1024
+
+
+def _ws_descriptor_pre_hook(args):
+    bm, bn, bk = args["block_m"], args["block_n"], args["block_k"]
+    args["a_desc"].block_shape = [bm, bk]
+    args["b_desc"].block_shape = [bk, bn]
+
+
+def _prune_mm_ws(configs, args, **kwargs):
+    if not args.get("S5000_BF16", kwargs.get("S5000_BF16", False)):
+        return configs
+    selected = []
+    for config in configs:
+        tile = config.kwargs
+        if tile["block_m"] == 256 and not tile["UNROLL_K"]:
+            # The two-row CTA grid faults on S5000 with a long dynamic
+            # reduction and this full 192 KiB pair of pipeline rings.
+            if (
+                (tile["block_n"], tile["block_k"], tile["pipeline_stages"])
+                == (128, 128, 2)
+                and (config.num_warps, config.num_stages) == (16, 3)
+                and tile["block_m"] < args["M"] <= 2 * tile["block_m"]
+                and args["K"] >= 16 * tile["block_k"]
+            ):
+                continue
+            if tile["block_k"] == 64:
+                continue
+            if (
+                tile["block_k"] == 32
+                and tile["pipeline_stages"] == 2
+                and (config.num_warps, config.num_stages) == (16, 3)
+            ):
+                # The 128-column tile also faults with a long dynamic K
+                # loop when a second CTA covers a partial row tile.
+                if (
+                    tile["block_n"] == 128
+                    and tile["block_m"] < args["M"] < 2 * tile["block_m"]
+                    and args["K"] >= 64 * tile["block_k"]
+                ):
+                    continue
+                # Partial row tiles can fault during short, dynamically
+                # looped reductions in either weight layout on S5000.
+                if (
+                    tile["block_n"] == 256
+                    and tile["panel_width"] >= 4
+                    and args["M"] > tile["block_m"]
+                    and args["M"] % tile["block_m"]
+                    and args["K"] <= 8 * tile["block_k"]
+                ):
+                    continue
+                if args["M"] < tile["block_m"] and (
+                    tile["block_n"],
+                    tile["panel_width"],
+                ) == (128, 16):
+                    continue
+        selected.append(config)
+    return selected
+
+
+if TLE_WS_ON:
+    mm_ws_tuned_kernel = libentry()(
+        libtuner(
+            configs=[
+                triton.Config(
+                    {
+                        "block_m": _WS_BLOCK_M,
+                        "block_n": _WS_BLOCK_N,
+                        "block_k": _WS_BLOCK_K,
+                        "panel_width": _WS_PANEL_WIDTH,
+                        "pipeline_stages": _WS_STAGES,
+                        "UNROLL_K": True,
+                    },
+                    num_stages=_WS_STAGES,
+                    num_warps=_WS_NUM_WARPS,
+                    pre_hook=_ws_descriptor_pre_hook,
+                )
+            ],
+            key=["M", "N", "S5000_BF16", "K"],
+            prune_configs_by={"early_config_prune": _prune_mm_ws},
+            flagtune_op_name="mm",
+            flagtune_expand_op_name="mm_mthreads_ws",
+            flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
+            flagtune_pre_hook=_ws_descriptor_pre_hook,
+            flagtune_op_id="flaggems/mm",
+            flagtune_variant="sqmma_ws",
+            policy="flagtune",
+        )(triton.heuristics({"full_panel": _ws_full_panel})(mm_sqmma_ws_kernel))
+    )
+
+
 def is_tle_ws_compatible(a, b, M, N, K):
     """Warp-specialized SQMMA needs the TLE frontend and half-tile shapes."""
     return (
@@ -874,22 +1036,20 @@ def mm_sqmma_ws(A, B, M, N, K, C=None):
         )
     desc_a = TensorDescriptor.from_tensor(A, [_WS_BLOCK_M, _WS_BLOCK_K])
     desc_b = TensorDescriptor.from_tensor(B, [_WS_BLOCK_K, _WS_BLOCK_N])
-    grid = (triton.cdiv(N, _WS_BLOCK_N), triton.cdiv(M, _WS_BLOCK_M), 1)
-    mm_sqmma_ws_kernel[grid](
+    grid = lambda meta: (
+        triton.cdiv(N, meta["block_n"]),
+        triton.cdiv(M, meta["block_m"]),
+        1,
+    )
+    mm_ws_tuned_kernel[grid](
         desc_a,
         desc_b,
         C,
         M,
         N,
         K,
-        _WS_BLOCK_M,
-        _WS_BLOCK_N,
-        _WS_BLOCK_K,
-        _WS_PANEL_WIDTH,
-        _WS_STAGES,
-        grid[0] % _WS_PANEL_WIDTH == 0,
-        num_warps=_WS_NUM_WARPS,
-        num_stages=_WS_STAGES,
+        S5000_BF16=A.dtype == torch.bfloat16
+        and torch_device_fn.get_device_name(device) == "MTT S5000",
     )
     return C
 
@@ -1636,6 +1796,7 @@ def mm_stream_tme_kernel(
     DTYPE: tl.constexpr,
     CACHE_A: tl.constexpr = False,
     LEADER_ONLY: tl.constexpr = False,
+    S5000_BF16: tl.constexpr = False,
 ):
     aa = tle.gpu.alloc((STAGES, BLOCK_M, BLOCK_K), A.dtype)
     if TRANS_B:
@@ -2319,16 +2480,13 @@ def mm_single_consumer_kernel(
     )
 
 
-def mm_tme_narrow(a, b, c=None):
-    """Use enough narrow tiles to fill the device without an extra launch."""
-    m, k = a.shape
-    n = b.shape[1]
-    trans_b = b.stride(0) == 1
-    if c is None:
-        c = torch.empty((m, n), dtype=a.dtype, device=a.device)
-    stream = k >= 512 and (
+def _use_narrow_stream(m, n, k, trans_b):
+    return k >= 512 and (
         (m <= 8 and (trans_b or n > 512)) or (8 < m <= 128 and n <= 512)
     )
+
+
+def _narrow_tile(m, n, k, stream):
     if stream:
         bm, bn, bk = (32, 32, 256) if m <= 8 else (16, 64, 256)
     elif k < 512 or (m > 256 and max(m, n) <= 512):
@@ -2340,6 +2498,18 @@ def mm_tme_narrow(a, b, c=None):
     else:
         bm, bk = 64, 128
         bn = 64 if triton.cdiv(m, 64) * triton.cdiv(n, 64) <= 32 else 128
+    return bm, bn, bk
+
+
+def mm_tme_narrow(a, b, c=None):
+    """Use enough narrow tiles to fill the device without an extra launch."""
+    m, k = a.shape
+    n = b.shape[1]
+    trans_b = b.stride(0) == 1
+    if c is None:
+        c = torch.empty((m, n), dtype=a.dtype, device=a.device)
+    stream = _use_narrow_stream(m, n, k, trans_b)
+    bm, bn, bk = _narrow_tile(m, n, k, stream)
 
     a_desc = TensorDescriptor.from_tensor(a, [bm, bk])
     b_desc = TensorDescriptor.from_tensor(
@@ -2347,7 +2517,27 @@ def mm_tme_narrow(a, b, c=None):
     )
     with torch_device_fn.device(a.device):
         grid = (triton.cdiv(m, bm), triton.cdiv(n, bn))
-        if stream:
+        if (
+            stream
+            and a.dtype == torch.bfloat16
+            and (torch_device_fn.get_device_name(a.device) == "MTT S5000")
+        ):
+            mm_narrow_stream_tuned[grid](
+                a_desc,
+                b_desc,
+                c,
+                m,
+                n,
+                k,
+                SPLIT_K=1,
+                TRANS_B=trans_b,
+                CONSUMER_WARPS=4,
+                DTYPE=a.dtype,
+                CACHE_A=m > 8,
+                LEADER_ONLY=True,
+                enable_backend_opt=True,
+            )
+        elif stream:
             mm_stream_tme_kernel[grid](
                 a_desc,
                 b_desc,
@@ -2411,6 +2601,8 @@ def mm_stream_configs():
                 "BLOCK_K": 128,
                 "STAGES": stages,
                 "LEADER_ONLY": leader,
+                "INNER_CACHE": 1,
+                "OUTER_CACHE": 0,
             },
             num_warps=4,
             num_stages=1,
@@ -2436,6 +2628,41 @@ def mm_stream_prune(configs, args, **kwargs):
     selected = []
     for config in configs:
         meta = config.kwargs
+        # This three-stage uncached TME stream can lose its barrier during
+        # repeated S5000 BF16 replay on compact transposed-weight outputs.
+        if (
+            args.get("S5000_BF16", False)
+            and trans_b
+            and n <= 4096
+            and args["SPLIT_K"] == 1
+            and (meta["BLOCK_M"], meta["BLOCK_N"], meta["BLOCK_K"]) == (32, 128, 128)
+            and meta["STAGES"] == 3
+            and meta["LEADER_ONLY"]
+            and meta["INNER_CACHE"] == meta["OUTER_CACHE"] == 0
+            and config.num_warps == 4
+        ):
+            continue
+        # These leader-only schedules can fault on intermediate-width NT grids.
+        # The inner-cache-only schedule failed on a 16-tile K reduction.
+        policy = (
+            meta["BLOCK_N"],
+            meta["STAGES"],
+            meta["INNER_CACHE"],
+            meta["OUTER_CACHE"],
+        )
+        if (
+            args.get("S5000_BF16", False)
+            and trans_b
+            and 8192 < n < 32768
+            and args["SPLIT_K"] == 1
+            and (meta["BLOCK_M"], meta["BLOCK_K"], config.num_warps) == (32, 128, 4)
+            and meta["LEADER_ONLY"]
+            and (
+                policy in {(64, 3, 1, 0), (128, 2, 2, 2)}
+                or (k == 16 * meta["BLOCK_K"] and policy == (64, 3, 2, 0))
+            )
+        ):
+            continue
         if trans_b:
             if n >= 32768:
                 if (
@@ -2457,11 +2684,27 @@ def mm_stream_prune(configs, args, **kwargs):
             # the NN candidate set exposed async-barrier failures during tuning.
             bn = 64 if n < 4096 or k >= 8192 else 128
             stages = 3 if n < 4096 else 2
+            # Very wide NN grids can lose the producer barrier on replay.
+            wide_nn_leader = (
+                args.get("S5000_BF16", False) and n > 1024 * bn and bn == 128
+            )
+            # This cache policy can lose the producer barrier on the
+            # leader-only schedule for very wide NN output.
+            if (
+                wide_nn_leader
+                and args["SPLIT_K"] == 1
+                and (meta["BLOCK_M"], meta["BLOCK_N"], meta["BLOCK_K"])
+                == (32, 128, 128)
+                and meta["STAGES"] == 2
+                and meta["LEADER_ONLY"]
+                and (meta["INNER_CACHE"], meta["OUTER_CACHE"]) == (2, 0)
+            ):
+                continue
             if (
                 meta["BLOCK_M"] != 32
                 or meta["BLOCK_N"] != bn
                 or meta["STAGES"] != stages
-                or meta["LEADER_ONLY"]
+                or meta["LEADER_ONLY"] != wide_nn_leader
             ):
                 continue
         selected.append(config)
@@ -2473,8 +2716,17 @@ if TLE_MM_ON:
     mm_stream_tuned_kernel = libentry()(
         libtuner(
             configs=mm_stream_configs(),
-            key=["M", "N", "K", "TRANS_B", "DTYPE", "SPLIT_K"],
+            key=["N", "M", "S5000_BF16", "K", "TRANS_B", "DTYPE", "SPLIT_K"],
             strategy="default",
+            flagtune_op_name="mm",
+            flagtune_expand_op_name="mm_mthreads_stream",
+            flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
+            flagtune_pre_hook=mm_stream_descriptor_pre_hook,
+            flagtune_op_id="flaggems/mm",
+            flagtune_variant="tme_stream",
+            # Split-K stores FP32 partials; the public MM result uses DTYPE.
+            flagtune_dtype_resolver=lambda args: (args["DTYPE"],) * 3,
+            policy="flagtune",
             prune_configs_by={"early_config_prune": mm_stream_prune},
             warmup=5,
             rep=15,
@@ -2488,6 +2740,53 @@ def mm_tme_descriptor_pre_hook(args):
     args["B"].block_shape = [bn, bk] if args["TRANS_B"] else [bk, bn]
     tail = args["BLOCK_TAIL"] or 32
     args["B_tail"].block_shape = [tail, bk] if args["TRANS_B"] else [bk, tail]
+
+
+def _prune_mm_narrow_stream_configs(configs, args, **kwargs):
+    tile = _narrow_tile(args["M"], args["N"], args["K"], True)
+    return [
+        config
+        for config in configs
+        if tuple(config.kwargs[name] for name in ("BLOCK_M", "BLOCK_N", "BLOCK_K"))
+        == tile
+        and 2 * (tile[0] + tile[1]) * tile[2] * config.kwargs["STAGES"] <= 192 * 1024
+    ]
+
+
+if TLE_MM_ON:
+    mm_narrow_stream_tuned = libentry()(
+        libtuner(
+            configs=[
+                triton.Config(
+                    dict(
+                        BLOCK_M=bm,
+                        BLOCK_N=bn,
+                        BLOCK_K=256,
+                        STAGES=4,
+                        INNER_CACHE=1,
+                        OUTER_CACHE=0,
+                    ),
+                    num_stages=1,
+                    num_warps=4,
+                    pre_hook=mm_stream_descriptor_pre_hook,
+                )
+                for bm, bn in ((32, 32), (16, 64))
+            ],
+            key=["M", "N", "K", "TRANS_B"],
+            policy="flagtune",
+            flagtune_op_name="mm",
+            flagtune_op_id="flaggems/mm",
+            flagtune_variant="narrow_stream",
+            flagtune_expand_op_name="mm_mthreads_narrow_stream",
+            flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
+            flagtune_pre_hook=mm_stream_descriptor_pre_hook,
+            flagtune_dtype_resolver=lambda args: (args["DTYPE"],) * 3,
+            prune_configs_by={"early_config_prune": _prune_mm_narrow_stream_configs},
+            benchmark_mode="replay",
+            warmup=5,
+            rep=20,
+        )(mm_stream_tme_kernel.fn)
+    )
 
 
 def mm_tme_configs():
@@ -2541,12 +2840,75 @@ def mm_tme_prune(configs, args, **kwargs):
     m, n = args["M"], args["N"]
     trans_b, split_k = args["TRANS_B"], args["SPLIT_K"]
     num_sms = args["NUM_SMS"]
+    # Either A-cache policy can fault on the four-stage 64-row stream during
+    # replay, including long reductions over multiple row tiles.
+    check_replay = (
+        args.get("S5000_BF16", kwargs.get("S5000_BF16", False)) and split_k == 1
+    )
     selected = []
     for config in configs:
         meta = config.kwargs
         algorithm = meta["ALGORITHM"]
         bm, bn, bk = meta["BLOCK_M"], meta["BLOCK_N"], meta["BLOCK_K"]
         tail = meta["BLOCK_TAIL"]
+        long_reduction = args["K"] >= 4 * meta["STAGES"] * bk
+        multiple_row_tiles = long_reduction and m >= 2 * bm
+        partial_second_tile = long_reduction and bm < m < 2 * bm
+        if (
+            check_replay
+            and algorithm == 1
+            and meta["STAGES"] == 4
+            and (
+                (
+                    (
+                        trans_b
+                        or multiple_row_tiles
+                        or (partial_second_tile and not meta["CACHE_A"])
+                    )
+                    and (bm, bn, bk, meta["CONSUMER_WARPS"]) == (128, 256, 64, 16)
+                    and meta["LEADER_ONLY"]
+                )
+                or (
+                    (
+                        trans_b
+                        or (args["K"] > n and m >= 2 * bm and m % bm != 0)
+                        or (long_reduction and m > bm)
+                        or (m < bm and args["K"] <= 2 * meta["STAGES"] * bk)
+                    )
+                    and (bm, bn, bk, meta["CONSUMER_WARPS"]) == (64, 64, 64, 4)
+                )
+            )
+        ):
+            continue
+        # This unrotated ILP stream can fault with the uncached A path
+        # when K spans four pipeline traversals, in either weight layout.
+        if (
+            check_replay
+            and algorithm == 2
+            and (bm, bn, bk, tail) == (64, 128, 64, 32)
+            and meta["STAGES"] == 4
+            and meta["CONSUMER_WARPS"] == 8
+            and meta["LEADER_ONLY"]
+            and not meta["CACHE_A"]
+            and not meta["ROTATE_K"]
+            and triton.cdiv(args["K"], bk) == 4 * meta["STAGES"]
+        ):
+            continue
+        # Four-stage, unrotated ILP can fault during replay on partial M
+        # tiles of wide NT outputs, even after a successful timed launch.
+        if (
+            check_replay
+            and trans_b
+            and args["K"] < n
+            and m >= bm
+            and m % bm != 0
+            and algorithm == 2
+            and (bm, bn, bk, tail) == (128, 64, 64, 64)
+            and meta["STAGES"] == 4
+            and meta["CONSUMER_WARPS"] == 8
+            and not meta["ROTATE_K"]
+        ):
+            continue
         if split_k > 1:
             if algorithm == 1 and bn == 256 and bm in (64, 128):
                 selected.append(config)
@@ -2570,6 +2932,25 @@ def mm_tme_prune(configs, args, **kwargs):
                 tiles320, num_sms
             )
             if m <= 128:
+                # With a short M tile and a partial final 256-column tile,
+                # the three-stage NT schedule can lose its replay barrier.
+                if (
+                    check_replay
+                    and trans_b
+                    and not wide
+                    and m < 128
+                    and n % 256
+                    and args["K"] < n
+                ):
+                    if (
+                        algorithm == 2
+                        and (bm, bn, bk, tail) == (128, 64, 64, 64)
+                        and meta["STAGES"] == 4
+                        and meta["CONSUMER_WARPS"] == 8
+                        and not meta["ROTATE_K"]
+                    ):
+                        selected.append(config)
+                    continue
                 target = (256, 64) if wide else (128, 128)
                 if (
                     algorithm == 2
@@ -2625,6 +3006,7 @@ def mm_tme_kernel(
     CACHE_A: tl.constexpr,
     ROTATE_K: tl.constexpr,
     CONSUMER_WARPS: tl.constexpr,
+    S5000_BF16: tl.constexpr = False,
 ):
     if ALGORITHM == 1:
         mm_stream_tme_device(
@@ -2692,8 +3074,17 @@ if TLE_MM_ON:
     mm_tme_kernel = libentry()(
         libtuner(
             configs=mm_tme_configs(),
-            key=["M", "N", "K", "TRANS_B", "DTYPE", "SPLIT_K", "NUM_SMS"],
+            key=["N", "S5000_BF16", "K", "M", "TRANS_B", "DTYPE", "SPLIT_K", "NUM_SMS"],
             strategy="default",
+            flagtune_op_name="mm",
+            flagtune_expand_op_name="mm_mthreads_tme",
+            flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
+            flagtune_pre_hook=mm_tme_descriptor_pre_hook,
+            flagtune_op_id="flaggems/mm",
+            flagtune_variant="tme",
+            # B_tail aliases B, and C holds FP32 partials when using Split-K.
+            flagtune_dtype_resolver=lambda args: (args["DTYPE"],) * 3,
+            policy="flagtune",
             prune_configs_by={"early_config_prune": mm_tme_prune},
             warmup=5,
             rep=15,
@@ -2701,7 +3092,68 @@ if TLE_MM_ON:
     )
 
 
+def _use_s5000_nt_single(a, b, out):
+    m, k = a.shape
+    n = b.shape[1]
+    # Restrict this route to full N/K tiles and the tested alignment.
+    return (
+        a.dtype == b.dtype == torch.bfloat16
+        and 2 <= m <= 8
+        and 8192 <= n <= 16384
+        and 1024 <= k <= 4096
+        and n % 128 == 0
+        and k % 256 == 0
+        and a.is_contiguous()
+        and b.t().is_contiguous()
+        and a.data_ptr() % 256 == b.data_ptr() % 256 == 0
+        and (out is None or out.data_ptr() % 256 == 0)
+        and torch_device_fn.get_device_name(a.device) == "MTT S5000"
+    )
+
+
+@triton.jit
+def mm_tme_nt_single_kernel(
+    a_desc,
+    w_desc,
+    c,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    col = tl.program_id(0) * BLOCK_N
+    acc = tl.zeros((32, BLOCK_N), tl.float32)
+    for tile in range(K // BLOCK_K):
+        a = tl.load_tensor_descriptor(a_desc, [0, tile * BLOCK_K])
+        w = tl.load_tensor_descriptor(w_desc, [col, tile * BLOCK_K])
+        acc = tl.dot(a, tl.trans(w), acc)
+    rows = tl.arange(0, 32)
+    cols = col + tl.arange(0, BLOCK_N)
+    tl.store(
+        c + rows[:, None] * N + cols[None, :], acc.to(tl.bfloat16), rows[:, None] < M
+    )
+
+
+def _mm_tme_nt_single(a, b, out):
+    m, k = a.shape
+    n = b.shape[1]
+    if out is None:
+        out = torch.empty((m, n), dtype=a.dtype, device=a.device)
+    a_desc = TensorDescriptor.from_tensor(a, [32, 128])
+    w_desc = TensorDescriptor.from_tensor(b.t(), [32, 128])
+    grid = (triton.cdiv(n, 32),)
+    with torch_device_fn.device(a.device):
+        mm_tme_nt_single_kernel[grid](
+            a_desc, w_desc, out, m, n, k, 32, 128, num_warps=4, num_stages=1
+        )
+    return out
+
+
 def mm_tme(a, b, c=None):
+    # Small NT shapes can fault in the multistage producer/barrier path.
+    if _use_s5000_nt_single(a, b, c):
+        return _mm_tme_nt_single(a, b, c)
     m, k = a.shape
     n = b.shape[1]
     if n <= 1024:
@@ -2741,16 +3193,14 @@ def mm_tme(a, b, c=None):
                 SPLIT_K=split_k,
                 TRANS_B=trans_b,
                 CONSUMER_WARPS=4,
-                INNER_CACHE=1,
-                OUTER_CACHE=0,
                 DTYPE=a.dtype,
+                S5000_BF16=a.dtype == torch.bfloat16
+                and torch_device_fn.get_device_name(a.device) == "MTT S5000",
                 CACHE_A=False,
                 enable_backend_opt=True,
             )
         else:
-            num_sms = torch.musa.get_device_properties(
-                a.device.index
-            ).multi_processor_count
+            properties = torch.musa.get_device_properties(a.device.index)
             b_tail_desc = TensorDescriptor(b, b_shape, b_strides, [1, 1])
             mm_tme_kernel[
                 lambda meta: (
@@ -2769,7 +3219,8 @@ def mm_tme(a, b, c=None):
                 trans_b,
                 a.dtype,
                 split_k,
-                num_sms,
+                properties.multi_processor_count,
+                S5000_BF16=a.dtype == torch.bfloat16 and properties.name == "MTT S5000",
                 enable_backend_opt=True,
             )
         if split_k > 1:
@@ -2788,23 +3239,58 @@ def _mm_large_descriptor_hook(nargs):
     nargs["b_tail_desc"].block_shape = [tail, bk] if nt else [bk, tail]
 
 
+def _prune_mm_wide_configs(configs, args, **kwargs):
+    return [
+        cfg
+        for cfg in configs
+        if 2
+        * (512 + cfg.kwargs["BLOCK_TAIL"])
+        * cfg.kwargs["BLOCK_K"]
+        * cfg.kwargs["STAGES"]
+        <= 192 * 1024
+    ]
+
+
 # Reuse the existing TLE kernel; only validated shared-memory sizes enter tuning.
 if TLE_MM_ON:
+    _mm_large_default_configs = [
+        triton.Config(
+            {"BLOCK_K": bk, "STAGES": stages, "BLOCK_TAIL": tail, "GROUP_M": 4},
+            num_warps=16,
+            num_stages=1,
+            pre_hook=_mm_large_descriptor_hook,
+        )
+        for bk, stages, tail in ((64, 2, 64), (32, 4, 64), (32, 5, 32))
+    ]
     mm_large_tle_tuned = libentry()(
         libtuner(
-            configs=[
-                triton.Config(
-                    {"BLOCK_K": bk, "STAGES": stages, "BLOCK_TAIL": tail, "GROUP_M": 4},
-                    num_warps=16,
-                    num_stages=1,
-                    pre_hook=_mm_large_descriptor_hook,
-                )
-                for bk, stages, tail in ((64, 2, 64), (32, 4, 64), (32, 5, 32))
-            ],
+            configs=_mm_large_default_configs,
+            key=["M", "N", "K", "TRANS_B", "DTYPE"],
+            warmup=5,
+            rep=5,
+        )(mm_wide_tle_kernel.fn)
+    )
+    mm_large_tle_model = libentry()(
+        libtuner(
+            configs=_mm_large_default_configs,
             key=["M", "N", "K", "TRANS_B", "DTYPE"],
             strategy=["default"] * 5,
             warmup=5,
-            rep=5,
+            rep=20,
+            policy="flagtune",
+            flagtune_op_name="mm",
+            flagtune_op_id="flaggems/mm",
+            flagtune_variant="wide_tle",
+            flagtune_expand_op_name="mm_mthreads_wide_tle",
+            flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
+            flagtune_pre_hook=_mm_large_descriptor_hook,
+            prune_configs_by={"early_config_prune": _prune_mm_wide_configs},
+            benchmark_mode="replay",
+            flagtune_dtype_resolver=lambda args: (
+                args["DTYPE"],
+                args["DTYPE"],
+                args["C"].dtype,
+            ),
         )(mm_wide_tle_kernel.fn)
     )
 
@@ -3071,7 +3557,13 @@ def mm_large_half(a, b, M, N, K, trans_b, c=None):
                 enable_backend_opt=True,
             )
         else:
-            mm_large_tle_tuned[
+            kernel = mm_large_tle_tuned
+            if (
+                dtype == c.dtype == torch.bfloat16
+                and torch_device_fn.get_device_name(a.device) == "MTT S5000"
+            ):
+                kernel = mm_large_tle_model
+            kernel[
                 lambda meta: (
                     triton.cdiv(M, 256) * triton.cdiv(N, 256 + meta["BLOCK_TAIL"]),
                 )
