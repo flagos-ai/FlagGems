@@ -69,18 +69,36 @@ def cudnn_convolution_transpose_backward_build_inputs_fn(plan, dtype, device):
     weight = torch.randn(weight_shape, dtype=dtype, device=device)
     # grad_output must have the forward output's shape; take it from the
     # reference forward so the case parameters stay single-sourced.
-    out_shape = torch.cudnn_convolution_transpose(
-        inp,
-        weight,
-        padding=(padding, padding),
-        output_padding=(output_padding, output_padding),
-        stride=(stride, stride),
-        dilation=(dilation, dilation),
-        groups=groups,
-        benchmark=False,
-        deterministic=False,
-        allow_tf32=False,
-    ).shape
+    if flag_gems.vendor_name == "enflame":
+        # aten::cudnn_convolution_transpose has no GCU kernel; derive the shape.
+        out_h = (
+            (inp_shape[2] - 1) * stride
+            - 2 * padding
+            + dilation * (weight_shape[2] - 1)
+            + output_padding
+            + 1
+        )
+        out_w = (
+            (inp_shape[3] - 1) * stride
+            - 2 * padding
+            + dilation * (weight_shape[3] - 1)
+            + output_padding
+            + 1
+        )
+        out_shape = (inp_shape[0], weight_shape[1] * groups, out_h, out_w)
+    else:
+        out_shape = torch.cudnn_convolution_transpose(
+            inp,
+            weight,
+            padding=(padding, padding),
+            output_padding=(output_padding, output_padding),
+            stride=(stride, stride),
+            dilation=(dilation, dilation),
+            groups=groups,
+            benchmark=False,
+            deterministic=False,
+            allow_tf32=False,
+        ).shape
     grad_output = torch.randn(out_shape, dtype=dtype, device=device)
     # ABI: (grad_output, input, weight, padding, output_padding, stride,
     #       dilation, groups, benchmark, deterministic, allow_tf32)
@@ -131,6 +149,13 @@ def cudnn_convolution_transpose_backward_torch_op(
 
 
 @pytest.mark.cudnn_convolution_transpose_backward
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "aten::cudnn_convolution_transpose has no GCU kernel, so the "
+        "native baseline cannot be timed"
+    ),
+)
 def test_cudnn_convolution_transpose_backward():
     bench = CudnnConvolutionTransposeBackwardBenchmark(
         case_fn=cudnn_convolution_transpose_backward_case_fn,
