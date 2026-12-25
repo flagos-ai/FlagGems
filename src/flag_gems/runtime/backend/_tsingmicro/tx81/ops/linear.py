@@ -129,7 +129,7 @@ def _linear_kernel(
 
 
 def linear(input, weight, bias=None):
-    logger.debug("GEMS_TSINGMICRO LINEAR")
+    logger.debug("GEMS_TSINGMICRO_TX81 LINEAR")
     single_1d = input.dim() == 1
     if single_1d:
         input = input.unsqueeze(0)

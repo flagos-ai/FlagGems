@@ -28,9 +28,13 @@ pointer arguments and the tile offset keeps the canonical
 ``program_id(0) * BLOCK + arange`` form that lowers to 128-bit vector accesses.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _GROUP = 4  # tensors per launch
 _MAX_RANK = 8
@@ -291,6 +295,7 @@ def _launch_group(ins, outs, values, m):
 
 
 def foreach_add_scalar_list(self, scalars):
+    logger.debug("GEMS_METAX FOREACH_ADD_SCALAR_LIST")
     tensors = [self] if isinstance(self, torch.Tensor) else list(self)
     n = len(tensors)
     values = _scalar_values(scalars, n)

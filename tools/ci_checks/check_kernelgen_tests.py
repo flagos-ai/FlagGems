@@ -135,6 +135,12 @@ def main():
         default="",
     )
     parser.add_argument(
+        "--changed-files-file",
+        default="",
+        help="Path to a file holding the --changed-files value; use this when "
+        "the list is too large for one command-line argument",
+    )
+    parser.add_argument(
         "--all",
         action="store_true",
         help="Check all test files (full scan)",
@@ -151,6 +157,8 @@ def main():
         help="Head commit SHA. See --base.",
     )
     args = parser.parse_args()
+    if args.changed_files_file:
+        args.changed_files = Path(args.changed_files_file).read_text().strip()
 
     # Only restrict to PR-added lines in incremental (changed-files) mode.
     # A full scan (--all) intentionally reports every violation.

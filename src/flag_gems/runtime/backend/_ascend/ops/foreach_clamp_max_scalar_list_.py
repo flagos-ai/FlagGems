@@ -26,6 +26,7 @@ A run of consecutive homogeneous entries is executed by one launch with grid
 statically typed.  Non-contiguous views go through a stride-decomposed kernel.
 """
 
+import logging
 import numbers
 
 import torch
@@ -33,6 +34,8 @@ import triton
 import triton.language as tl
 
 from .foreach_maximum_scalar_list_ import _wrap_scalar
+
+logger = logging.getLogger(__name__)
 
 _MAX_SLOTS = 16
 _MAX_GRID = 65535
@@ -322,6 +325,7 @@ def _check_scalar(value, dtype):
 
 
 def foreach_clamp_max_scalar_list_(self, scalars):
+    logger.debug("GEMS_ASCEND FOREACH_CLAMP_MAX_SCALAR_LIST_")
     tensors = self if isinstance(self, (list, tuple)) else [self]
     if len(tensors) == 0:
         raise RuntimeError("Tensor list must have at least one tensor.")

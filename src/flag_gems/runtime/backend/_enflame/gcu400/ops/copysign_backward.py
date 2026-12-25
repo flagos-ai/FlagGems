@@ -272,7 +272,7 @@ def copysign_backward(grad_output, self, other):
     from its sign bit so ``-0.0`` counts as negative. ``sign(self)`` is zero at
     both zeros. ``other`` may be a tensor or a Python scalar.
     """
-    logger.debug("GEMS_ENFLAME COPYSIGN_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 COPYSIGN_BACKWARD")
     if isinstance(other, torch.Tensor):
         other_t = other
         other_neg = False

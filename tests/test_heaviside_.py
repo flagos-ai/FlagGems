@@ -71,6 +71,11 @@ def test_heaviside_(shape, dtype, values_kind, zero_fraction):
 @pytest.mark.heaviside_
 @pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
 def test_heaviside__unsupported_dtype(dtype):
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU aborts while constructing fp8 device tensors "
+            "(torch.zeros with dtype=fp8), before heaviside_ is called"
+        )
     # The gems entrypoint rejects fp8 with RuntimeError, mirroring ATen's
     # NotImplementedError, instead of crashing inside Triton compilation.
     inp = torch.zeros(8, dtype=dtype, device=flag_gems.device)

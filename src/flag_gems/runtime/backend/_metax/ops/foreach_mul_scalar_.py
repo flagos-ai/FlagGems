@@ -35,10 +35,14 @@ Architecture
     anything else falls back to the normal JIT launch.
 """
 
+import logging
+
 import triton
 import triton.knobs as _tk
 import triton.language as tl
 from triton.runtime.driver import driver as _drvcfg
+
+logger = logging.getLogger(__name__)
 
 _MAX_RANK = 8
 _MAX_SLOTS = 8
@@ -321,6 +325,7 @@ def _launch_strided(t, s):
 
 
 def foreach_mul_scalar_(self, scalar):
+    logger.debug("GEMS_METAX FOREACH_MUL_SCALAR_")
     global _STREAM, _ENTER, _EXIT, _NOHOOK
     s = scalar if type(scalar) is float else float(scalar)
     tensors = self if type(self) is list else list(self)

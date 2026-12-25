@@ -389,7 +389,15 @@ def _launch(x, out, n):
 
 
 def special_bessel_y1(A):
-    logger.debug("GEMS_ENFLAME SPECIAL_BESSEL_Y1")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_BESSEL_Y1")
+    if A.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        raise TypeError(
+            f"special_bessel_y1: unsupported dtype {A.dtype}, only float32 and float64 are supported"
+        )
+    # ATen promotes integral inputs to float32; the libdevice path stores back
+    # into the input dtype, so upcast before dispatching.
+    if A.dtype in (torch.int8, torch.uint8):
+        A = A.float()
     if A.dtype != torch.float32:
         # float64 needs the libdevice path for its tighter tolerance; every
         # other dtype keeps the previous promotion/validation behaviour.

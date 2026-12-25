@@ -319,7 +319,7 @@ def bmm_w8a8(
     if a_is_fp8 != b_is_fp8:
         raise TypeError("Both operands must be FP8")
 
-    logger.debug("GEMS NVIDIA HOPPER BMM_W8A8 FP8")
+    logger.debug("GEMS_NVIDIA_HOPPER BMM_W8A8 HOPPER BMM_W8A8 FP8")
     A, B = activation, weight
     if A.ndim != 3 or B.ndim != 3:
         raise ValueError("Expected batched 3D FP8 matrices")

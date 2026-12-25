@@ -253,6 +253,7 @@ def _logcumsumexp_chunk_kernel(
     chunk_total,
     N,
     K,
+    rows,
     num_chunks,
     CHUNK: tl.constexpr,
     IS_FP64: tl.constexpr,
@@ -266,9 +267,16 @@ def _logcumsumexp_chunk_kernel(
 
     ``chunk_total[r, j]`` holds the logaddexp total of chunks ``0..j`` of row
     ``r``, which is what the fan-in pass consumes.
+
+    The launch is flattened to a 1D grid: on this XPU backend the
+    ``tl.associative_scan`` lowering miscomputes some programs when the launch
+    uses a 2D grid and the per-lane mask comes from ``program_id(1)`` (measured:
+    rows 2+ lost their accumulator from the tail-length lane onward on
+    N=5000/K=3; the same programs are exact when flattened to 1D).
     """
-    pid_r = tle.program_id(0)
-    pid_j = tle.program_id(1)
+    pid = tle.program_id(0)
+    pid_r = pid % rows
+    pid_j = pid // rows
     base = _row_base(pid_r, N, K)
 
     offsets = pid_j * CHUNK + tl.arange(0, CHUNK)
@@ -361,6 +369,7 @@ def _logcumsumexp_complex_chunk_kernel(
     chunk_total_i,
     N,
     K,
+    rows,
     num_chunks,
     CHUNK: tl.constexpr,
     IS_FP64: tl.constexpr,
@@ -373,9 +382,13 @@ def _logcumsumexp_complex_chunk_kernel(
     scan the interleaved re/im parts as independent real numbers and produce
     garbage (complex64 N=8192 disagreed with ATen by ~9.6, complex128 N=5000 by
     ~5.5e5). Each chunk therefore scans pairs through ``_complex_logaddexp``.
+
+    Launched on a flattened 1D grid for the same XPU reason as the real chunk
+    kernel.
     """
-    pid_r = tle.program_id(0)
-    pid_j = tle.program_id(1)
+    pid = tle.program_id(0)
+    pid_r = pid % rows
+    pid_j = pid // rows
     base = _row_base(pid_r, N, K)
 
     offsets = pid_j * CHUNK + tl.arange(0, CHUNK)
@@ -610,13 +623,14 @@ def _chunked_scan(
             carry_i = torch.empty(
                 rows, num_chunks, dtype=total_dtype, device=inp.device
             )
-            _logcumsumexp_complex_chunk_kernel[(rows, num_chunks)](
+            _logcumsumexp_complex_chunk_kernel[(rows * num_chunks,)](
                 src_view,
                 dst_view,
                 chunk_total,
                 chunk_total_i,
                 N,
                 K,
+                rows,
                 num_chunks,
                 CHUNK=chunk,
                 IS_FP64=acc_is_fp64,
@@ -644,12 +658,13 @@ def _chunked_scan(
                 num_warps=warps,
             )
             return
-        _logcumsumexp_chunk_kernel[(rows, num_chunks)](
+        _logcumsumexp_chunk_kernel[(rows * num_chunks,)](
             src_view,
             dst_view,
             chunk_total,
             N,
             K,
+            rows,
             num_chunks,
             CHUNK=chunk,
             IS_FP64=acc_is_fp64,
@@ -785,7 +800,7 @@ def _logcumsumexp_wrapper(inp, dim=1, dtype=None, out=None):
 
 
 def _logcumsumexp(inp, dim=1, *, dtype=None):
-    logger.debug("GEMS _LOGCUMSUMEXP")
+    logger.debug("GEMS_KUNLUNXIN _LOGCUMSUMEXP")
     return _logcumsumexp_wrapper(inp, dim, dtype)
 
 

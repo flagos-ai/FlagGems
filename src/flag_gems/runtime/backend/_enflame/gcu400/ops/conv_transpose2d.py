@@ -21,6 +21,7 @@ PyTorch API surface.  There are no shape-specific dispatch constants.
 """
 
 import logging
+import weakref
 
 import torch
 import triton
@@ -1085,8 +1086,8 @@ def _conv_transpose2d_scatter_no_overlap_kernel(
             other=0.0,
         )
         accum += tl.dot(
-            input_block,
-            weight_block,
+            input_block.to(tl.float32),
+            weight_block.to(tl.float32),
             input_precision=_DOT_PRECISION,
         )
 
@@ -1366,7 +1367,7 @@ def conv_transpose2d(
     groups=1,
     dilation=1,
 ):
-    logger.debug("GEMS_ENFLAME CONV_TRANSPOSE2D")
+    logger.debug("GEMS_ENFLAME_GCU400 CONV_TRANSPOSE2D")
 
     stride_h, stride_w = _pair(stride)
     padding_h, padding_w = _pair(padding)
@@ -1640,6 +1641,540 @@ def _tiled_launch_hooks_active():
     return False
 
 
+_FAST_DIRECT_TILE_ELEMS = 1024
+_FAST_DIRECT_FP32_TILE_ELEMS = 512
+_FAST_REDUCE_OUTPUT_LIMIT = 65536
+_WEIGHT_PACK_CACHE_LIMIT = 16
+_WEIGHT_PACK_CACHE = {}
+_PADDED_INPUT_CACHE_LIMIT = 8
+_PADDED_INPUT_CACHE = {}
+
+
+@libentry()
+@triton.jit
+def _conv_transpose2d_pack_weight_kernel(
+    w_ptr,
+    wp_ptr,
+    output_channels: tl.constexpr,
+    input_channels: tl.constexpr,
+    taps: tl.constexpr,
+    total: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    o = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = o < total
+    ci = o % input_channels
+    t = o // input_channels
+    co = t % output_channels
+    tap = t // output_channels
+    src = (ci * output_channels + co) * taps + tap
+    src = tl.minimum(tl.maximum(src, 0), total - 1)
+    vals = tl.load(w_ptr + src, mask=mask, other=0.0)
+    tl.store(wp_ptr + o, vals, mask=mask)
+
+
+@libentry()
+@triton.jit
+def _conv_transpose2d_pad_planes_kernel(
+    x_ptr,
+    xp_ptr,
+    PLANE: tl.constexpr,
+    HPW: tl.constexpr,
+    PAD_OFF: tl.constexpr,
+    PLANES_PER: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    pl = tl.arange(0, PLANES_PER)
+    inner = tl.arange(0, PLANE)
+    nc = pid * PLANES_PER + pl
+    vals = tl.load(x_ptr + nc[:, None] * PLANE + inner[None, :])
+    tl.store(xp_ptr + nc[:, None] * HPW + PAD_OFF + inner[None, :], vals)
+
+
+@libentry()
+@triton.jit
+def _conv_transpose2d_flat_phase_kernel(
+    x_ptr,
+    w_ptr,
+    y_ptr,
+    input_channels: tl.constexpr,
+    input_height: tl.constexpr,
+    input_width: tl.constexpr,
+    output_channels: tl.constexpr,
+    weight_height: tl.constexpr,
+    weight_width: tl.constexpr,
+    stride_height: tl.constexpr,
+    stride_width: tl.constexpr,
+    padding_height: tl.constexpr,
+    padding_width: tl.constexpr,
+    output_height: tl.constexpr,
+    output_width: tl.constexpr,
+    heavy_h: tl.constexpr,
+    heavy_w: tl.constexpr,
+    n_row_tiles: tl.constexpr,
+    log_width: tl.constexpr,
+    plane_stride: tl.constexpr,
+    row_bias: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_CI: tl.constexpr,
+    BLOCK_CO: tl.constexpr,
+    use_block_ptr: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    z = tl.program_id(2)
+    # Heavy phases (most taps) use the lowest grid z index to balance tail waves.
+    if stride_height == 2:
+        phase_h = heavy_h + (z // stride_width) * (1 - 2 * heavy_h)
+    else:
+        phase_h = z // stride_width
+    if stride_width == 2:
+        phase_w = heavy_w + (z % stride_width) * (1 - 2 * heavy_w)
+    else:
+        phase_w = z % stride_width
+    tile_h = pid % n_row_tiles
+    n = pid // n_row_tiles
+    ch0 = tile_h * BLOCK_H
+    co = tl.arange(0, BLOCK_CO)
+    ci = tl.arange(0, BLOCK_CI)
+    p = tl.arange(0, BLOCK_H * input_width)
+    lh = p >> log_width
+    lw = p & (input_width - 1)
+    ch = ch0 + lh
+    oh = ch * stride_height + phase_h
+    ow = lw * stride_width + phase_w
+    out_valid = (oh < output_height) & (ow < output_width)
+    kh_start = (phase_h + padding_height) % stride_height
+    dh0 = (phase_h + padding_height) // stride_height
+    kw_start = (phase_w + padding_width) % stride_width
+    dw0 = (phase_w + padding_width) // stride_width
+    n_kh = (weight_height - kh_start + stride_height - 1) // stride_height
+    n_kw = (weight_width - kw_start + stride_width - 1) // stride_width
+    block_p: tl.constexpr = BLOCK_H * input_width
+    acc = tl.zeros((BLOCK_CO, block_p), dtype=tl.float32)
+    for kk in range(0, n_kh):
+        kh = kh_start + kk * stride_height
+        ih = ch + (dh0 - kk)
+        v_h = (ih >= 0) & (ih < input_height)
+        base_h = (ch0 + dh0 - kk) * input_width + row_bias
+        for jj in range(0, n_kw):
+            kw = kw_start + jj * stride_width
+            iw = lw + (dw0 - jj)
+            v = v_h & (iw >= 0) & (iw < input_width)
+            base = base_h + (dw0 - jj)
+            if use_block_ptr:
+                x_block_ptr = tl.make_block_ptr(
+                    base=x_ptr + n * input_channels * plane_stride,
+                    shape=(BLOCK_CI, plane_stride),
+                    strides=(plane_stride, 1),
+                    offsets=(0, base),
+                    block_shape=(BLOCK_CI, block_p),
+                    order=(1, 0),
+                )
+                xb = tl.load(x_block_ptr, boundary_check=(1,), padding_option="zero")
+            else:
+                xb = tl.load(
+                    x_ptr
+                    + (n * input_channels + ci[:, None]) * plane_stride
+                    + (base + p)[None, :]
+                )
+            # Unmasked affine load + select keeps the vectorized load path on this backend.
+            xb = tl.where(v[None, :], xb, 0.0)
+            wt = tl.load(
+                w_ptr
+                + ((kh * weight_width + kw) * output_channels + co[:, None])
+                * input_channels
+                + ci[None, :]
+            )
+            acc += tl.dot(wt, xb, input_precision="ieee")
+    y_off = (n * output_channels + co[:, None]) * (output_height * output_width) + (
+        oh * output_width + ow
+    )[None, :]
+    tl.store(
+        y_ptr + y_off,
+        acc.to(y_ptr.dtype.element_ty),
+        mask=out_valid[None, :],
+    )
+
+
+@libentry()
+@triton.jit
+def _conv_transpose2d_flat_tap_kernel(
+    x_ptr,
+    w_ptr,
+    part_ptr,
+    batch_size: tl.constexpr,
+    input_channels: tl.constexpr,
+    input_height: tl.constexpr,
+    input_width: tl.constexpr,
+    output_channels: tl.constexpr,
+    weight_height: tl.constexpr,
+    weight_width: tl.constexpr,
+    padding_height: tl.constexpr,
+    padding_width: tl.constexpr,
+    compact_width: tl.constexpr,
+    compact_plane: tl.constexpr,
+    log_width: tl.constexpr,
+    plane: tl.constexpr,
+    n_row_tiles: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+    total: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    jj = tl.program_id(1)
+    phase = tl.program_id(2)
+    tile_h = pid % n_row_tiles
+    tmp = pid // n_row_tiles
+    n = tmp % batch_size
+    kk = tmp // batch_size
+    phase_h = phase // 1
+    phase_w = phase % 1
+    p = tile_h * BLOCK_P + tl.arange(0, BLOCK_P)
+    ch = p >> log_width
+    cw = p & (compact_width - 1)
+    kh_start = (phase_h + padding_height) % 1
+    dh0 = (phase_h + padding_height) // 1
+    kw_start = (phase_w + padding_width) % 1
+    dw0 = (phase_w + padding_width) // 1
+    kh = kh_start + kk * 1
+    kw = kw_start + jj * 1
+    ih = ch + (dh0 - kk)
+    iw = cw + (dw0 - jj)
+    v = (
+        (kh < weight_height)
+        & (kw < weight_width)
+        & (ih >= 0)
+        & (ih < input_height)
+        & (iw >= 0)
+        & (iw < input_width)
+    )
+    base_off = (dh0 - kk) * input_width + (dw0 - jj)
+    ci = tl.arange(0, input_channels)
+    co = tl.arange(0, output_channels)
+    s = tl.minimum(tl.maximum(base_off + p, 0), plane - 1)
+    xb = tl.load(x_ptr + (n * input_channels + ci[:, None]) * plane + s[None, :])
+    xb = tl.where(v[None, :] & (p < compact_plane)[None, :], xb, 0.0)
+    wt = tl.load(
+        w_ptr
+        + ((ci[None, :] * output_channels + co[:, None]) * weight_height + kh)
+        * weight_width
+        + kw
+    )
+    acc = tl.dot(wt, xb, input_precision="ieee")
+    tap = kk * weight_width + jj
+    part_off = (
+        tap * total + (n * output_channels + co[:, None]) * compact_plane + p[None, :]
+    )
+    tl.store(
+        part_ptr + part_off,
+        acc,
+        mask=(p < compact_plane)[None, :],
+    )
+
+
+@libentry()
+@triton.jit
+def _conv_transpose2d_flat_reduce_kernel(
+    part_ptr,
+    y_ptr,
+    total: tl.constexpr,
+    TAPS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    idx = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < total
+    acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    for tap in tl.static_range(0, TAPS):
+        acc += tl.load(part_ptr + tap * total + idx, mask=mask, other=0.0)
+    tl.store(y_ptr + idx, acc.to(y_ptr.dtype.element_ty), mask=mask)
+
+
+def _is_power_of_two(value):
+    return value > 0 and (value & (value - 1)) == 0
+
+
+def _fast_direct_plan(input, weight, stride, padding, output_padding):
+    if stride not in (1, 2) or output_padding >= stride:
+        return None
+    if input.dtype not in _GENERAL_TRITON_DTYPES or weight.dtype != input.dtype:
+        return None
+    batch, input_channels, input_height, input_width = input.shape
+    _, output_channels, weight_height, weight_width = weight.shape
+    for value in (
+        input_height,
+        input_width,
+        input_channels,
+        output_channels,
+    ):
+        if not _is_power_of_two(value):
+            return None
+    if input_channels < 16 or output_channels < 16:
+        return None
+    if input_width > _FAST_DIRECT_TILE_ELEMS:
+        return None
+    if input.dtype is torch.float32 and input_width > _FAST_DIRECT_FP32_TILE_ELEMS:
+        return None
+    output_height = (
+        (input_height - 1) * stride - 2 * padding + weight_height + output_padding
+    )
+    output_width = (
+        (input_width - 1) * stride - 2 * padding + weight_width + output_padding
+    )
+    if output_height <= 0 or output_width <= 0:
+        return None
+    compact_height = (output_height + stride - 1) // stride
+    compact_width = (output_width + stride - 1) // stride
+    if compact_width != input_width:
+        return None
+    dh_values = []
+    dw_values = []
+    min_shift = None
+    tap_sum = 0
+    for phase_h in range(stride):
+        kh_start = (phase_h + padding) % stride
+        dh0 = (phase_h + padding) // stride
+        n_kh = (weight_height - kh_start + stride - 1) // stride
+        for phase_w in range(stride):
+            kw_start = (phase_w + padding) % stride
+            dw0 = (phase_w + padding) // stride
+            n_kw = (weight_width - kw_start + stride - 1) // stride
+            tap_sum += n_kh * n_kw
+            for kk in range(n_kh):
+                dh = dh0 - kk
+                for jj in range(n_kw):
+                    dw = dw0 - jj
+                    dh_values.append(dh)
+                    dw_values.append(dw)
+                    flat = dh * input_width + dw
+                    if min_shift is None or flat < min_shift:
+                        min_shift = flat
+    dh_min = min(dh_values)
+    dh_max = max(dh_values)
+    dw_max = max(dw_values)
+    max_bh = min(16, input_height, _FAST_DIRECT_TILE_ELEMS // input_width)
+    if input.dtype is torch.float32:
+        # fp32 tiles need 4 bytes/element; the 64-wide fp32 flat_phase dot at
+        # block_p=1024 requires 925696B of DSM, over the 917504B hw budget.
+        max_bh = min(max_bh, max(1, _FAST_DIRECT_FP32_TILE_ELEMS // input_width))
+    block_h = 1
+    while block_h * 2 <= max_bh:
+        block_h *= 2
+    n_row_tiles = (compact_height + block_h - 1) // block_h
+    return {
+        "batch": batch,
+        "input_channels": input_channels,
+        "input_height": input_height,
+        "input_width": input_width,
+        "output_channels": output_channels,
+        "weight_height": weight_height,
+        "weight_width": weight_width,
+        "stride": stride,
+        "padding": padding,
+        "output_padding": output_padding,
+        "output_height": output_height,
+        "output_width": output_width,
+        "compact_height": compact_height,
+        "compact_width": compact_width,
+        "block_h": block_h,
+        "n_row_tiles": n_row_tiles,
+        "log_width": input_width.bit_length() - 1,
+        "tap_sum": tap_sum,
+        "min_shift": min_shift,
+        "dh_min": dh_min,
+        "dh_max": dh_max,
+        "dw_max": dw_max,
+    }
+
+
+def _packed_weight_for(weight, taps):
+    input_channels, output_channels = weight.shape[0], weight.shape[1]
+    key = (
+        weight.data_ptr(),
+        weight.shape,
+        weight.stride(),
+        weight.dtype,
+        weight.device,
+        weight._version,
+    )
+    entry = _WEIGHT_PACK_CACHE.get(key)
+    if entry is not None:
+        ref, packed = entry
+        if ref() is weight:
+            return packed
+    packed = torch.empty(
+        (taps, output_channels, input_channels),
+        device=weight.device,
+        dtype=weight.dtype,
+    )
+    total = taps * output_channels * input_channels
+    block = 256
+    _conv_transpose2d_pack_weight_kernel[(triton.cdiv(total, block),)](
+        weight,
+        packed,
+        output_channels=output_channels,
+        input_channels=input_channels,
+        taps=taps,
+        total=total,
+        BLOCK=block,
+        num_warps=4,
+    )
+    if len(_WEIGHT_PACK_CACHE) >= _WEIGHT_PACK_CACHE_LIMIT:
+        _WEIGHT_PACK_CACHE.clear()
+    _WEIGHT_PACK_CACHE[key] = (weakref.ref(weight), packed)
+    return packed
+
+
+def _padded_input_for(input, plane_height, pad_top):
+    batch, channels, height, width = input.shape
+    key = (input.device, input.dtype, input.shape, plane_height)
+    padded = _PADDED_INPUT_CACHE.get(key)
+    if padded is None:
+        padded = torch.zeros(
+            (batch, channels, plane_height, width),
+            device=input.device,
+            dtype=input.dtype,
+        )
+        if len(_PADDED_INPUT_CACHE) >= _PADDED_INPUT_CACHE_LIMIT:
+            _PADDED_INPUT_CACHE.clear()
+        _PADDED_INPUT_CACHE[key] = padded
+    planes = batch * channels
+    plane_elems = height * width
+    planes_per = 8
+    while planes_per > 1 and (planes % planes_per or plane_elems * planes_per > 65536):
+        planes_per //= 2
+    _conv_transpose2d_pad_planes_kernel[(planes // planes_per,)](
+        input,
+        padded,
+        PLANE=plane_elems,
+        HPW=plane_height * width,
+        PAD_OFF=pad_top * width,
+        PLANES_PER=planes_per,
+        num_warps=4,
+    )
+    return padded
+
+
+def _conv_transpose2d_fast_direct(input, weight, stride, padding, output_padding):
+    plan = _fast_direct_plan(input, weight, stride, padding, output_padding)
+    if plan is None:
+        return None
+    batch = plan["batch"]
+    input_channels = plan["input_channels"]
+    input_height = plan["input_height"]
+    input_width = plan["input_width"]
+    output_channels = plan["output_channels"]
+    weight_height = plan["weight_height"]
+    weight_width = plan["weight_width"]
+    output_height = plan["output_height"]
+    output_width = plan["output_width"]
+    compact_height = plan["compact_height"]
+    compact_width = plan["compact_width"]
+    block_h = plan["block_h"]
+    n_row_tiles = plan["n_row_tiles"]
+    log_width = plan["log_width"]
+    output = torch.empty(
+        (batch, output_channels, output_height, output_width),
+        device=input.device,
+        dtype=input.dtype,
+    )
+    output_elems = output.numel()
+    if output_elems == 0:
+        return output
+    taps = weight_height * weight_width
+    if stride == 1 and output_elems <= _FAST_REDUCE_OUTPUT_LIMIT:
+        compact_plane = compact_height * compact_width
+        total = output_elems
+        partial = torch.empty((taps, total), device=input.device, dtype=torch.float32)
+        block_p = block_h * compact_width
+        _conv_transpose2d_flat_tap_kernel[
+            (batch * n_row_tiles * weight_height, weight_width, 1)
+        ](
+            input,
+            weight,
+            partial,
+            batch_size=batch,
+            input_channels=input_channels,
+            input_height=input_height,
+            input_width=input_width,
+            output_channels=output_channels,
+            weight_height=weight_height,
+            weight_width=weight_width,
+            padding_height=padding,
+            padding_width=padding,
+            compact_width=compact_width,
+            compact_plane=compact_plane,
+            log_width=log_width,
+            plane=input_height * input_width,
+            n_row_tiles=n_row_tiles,
+            BLOCK_P=block_p,
+            total=total,
+            num_warps=4,
+        )
+        reduce_block = 2048
+        _conv_transpose2d_flat_reduce_kernel[(triton.cdiv(total, reduce_block),)](
+            partial,
+            output,
+            total=total,
+            TAPS=taps,
+            BLOCK=reduce_block,
+            num_warps=4,
+        )
+        return output
+    packed = _packed_weight_for(weight, taps)
+    plane_stride = input_height * input_width
+    row_bias = 0
+    use_block_ptr = plan["min_shift"] >= 0
+    source = input
+    if not use_block_ptr:
+        pad_top = 0
+        if plan["min_shift"] < 0:
+            pad_top = (-plan["min_shift"] + input_width - 1) // input_width
+        max_ch = n_row_tiles * block_h - 1
+        max_addr = (
+            (max_ch + plan["dh_max"] + pad_top) * input_width
+            + max(0, plan["dw_max"])
+            + input_width
+            - 1
+        )
+        plane_height = max(input_height + pad_top, max_addr // input_width + 1)
+        source = _padded_input_for(input, plane_height, pad_top)
+        plane_stride = plane_height * input_width
+        row_bias = pad_top * input_width
+    block_p = block_h * input_width
+    num_warps = 4 if block_p >= 512 else 2
+    heavy = (-padding) % stride if stride == 2 else 0
+    _conv_transpose2d_flat_phase_kernel[(batch * n_row_tiles, 1, stride * stride)](
+        source,
+        packed,
+        output,
+        input_channels=input_channels,
+        input_height=input_height,
+        input_width=input_width,
+        output_channels=output_channels,
+        weight_height=weight_height,
+        weight_width=weight_width,
+        stride_height=stride,
+        stride_width=stride,
+        padding_height=padding,
+        padding_width=padding,
+        output_height=output_height,
+        output_width=output_width,
+        heavy_h=heavy,
+        heavy_w=heavy,
+        n_row_tiles=n_row_tiles,
+        log_width=log_width,
+        plane_stride=plane_stride,
+        row_bias=row_bias,
+        BLOCK_H=block_h,
+        BLOCK_CI=input_channels,
+        BLOCK_CO=output_channels,
+        use_block_ptr=use_block_ptr,
+        num_warps=num_warps,
+    )
+    return output
+
+
 def _conv_transpose2d_direct(
     input,
     weight,
@@ -1652,6 +2187,18 @@ def _conv_transpose2d_direct(
     output_padding_h,
     output_padding_w,
 ):
+    if (
+        dilation_h == 1
+        and dilation_w == 1
+        and stride_h == stride_w
+        and padding_h == padding_w
+        and output_padding_h == output_padding_w
+    ):
+        fast_output = _conv_transpose2d_fast_direct(
+            input, weight, stride_h, padding_h, output_padding_h
+        )
+        if fast_output is not None:
+            return fast_output
     batch, input_channels, input_height, input_width = input.shape
     _, output_channels, weight_height, weight_width = weight.shape
     output_height = (

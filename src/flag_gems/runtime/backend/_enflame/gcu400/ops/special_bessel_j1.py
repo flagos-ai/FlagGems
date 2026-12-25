@@ -70,12 +70,14 @@ def _j1_flat_kernel(
 
 
 def special_bessel_j1(A):
-    logger.debug("GEMS_GCU400 SPECIAL_BESSEL_J1")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_BESSEL_J1")
     inp = A.contiguous() if USE_CONTIGUOUS else A
+    # Match pointwise INT_TO_FLOAT promotion: floats keep their dtype, integers promote to default float.
+    out_dtype = inp.dtype if inp.is_floating_point() else torch.get_default_dtype()
     if ALLOC_OUT_MODE:
-        out = torch.empty(tuple(inp.shape), dtype=inp.dtype, device=inp.device)
+        out = torch.empty(tuple(inp.shape), dtype=out_dtype, device=inp.device)
     else:
-        out = torch.empty_like(inp)
+        out = torch.empty(inp.shape, dtype=out_dtype, device=inp.device)
     num_elems = inp.numel()
     if num_elems == 0:
         return out

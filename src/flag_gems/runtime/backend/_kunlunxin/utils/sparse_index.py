@@ -43,6 +43,19 @@ _SCAN_BLOCK = 1024
 # tile exceeds the lane budget of the lowering on this backend, so the tile is
 # capped at 128.
 _INDEX_BLOCK = 128
+# Main tile size for CSR scan and scatter (smaller tile for small nnz).
+_CSR_SMALL_NNZ = 200000
+_CSR_SMALL_BLOCK = 2048
+_CSR_LARGE_BLOCK = 4096
+# Affine sub-tile size for CSR tails.
+_CSR_SUB_BLOCK = 256
+# Maximum elements per single-block prefix-max scan.
+_BMAX_BLOCK = 4096
+# Tile sizes for contiguous non-finite scan of the dense operand.
+_NF_LARGE_TILE = 65536
+_NF_SMALL_TILE = 16384
+_NF_SUB_TILE = 4096
+_NF_LARGE_THRESHOLD = 262144
 
 
 # --------------------------------------------------------------------------
@@ -160,15 +173,17 @@ def _gather_kernel(src_ptr, idx_ptr, dst_ptr, n, BLOCK: tl.constexpr):
     tl.store(dst_ptr + i, tl.load(src_ptr + j, mask=m, other=0), mask=m)
 
 
-@triton.jit(do_not_specialize=["n"])
-def _compact_kernel(src_ptr, pos_ptr, flag_ptr, dst_ptr, n, BLOCK: tl.constexpr):
+@triton.jit(do_not_specialize=["n", "sink"])
+def _compact_kernel(src_ptr, pos_ptr, flag_ptr, dst_ptr, n, sink, BLOCK: tl.constexpr):
+    """Write flagged lanes to ``dst[pos[i]]``, redirecting unflagged lanes to ``dst[sink]``."""
     pid = tl.program_id(0)
     i = pid * BLOCK + tl.arange(0, BLOCK)
     m = i < n
     f = tl.load(flag_ptr + i, mask=m, other=0)
     p = tl.load(pos_ptr + i, mask=m, other=0).to(tl.int32)
     v = tl.load(src_ptr + i, mask=m, other=0)
-    tl.store(dst_ptr + p, v, mask=m & (f != 0))
+    keep = m & (f != 0)
+    tl.store(dst_ptr + tl.where(keep, p, sink), v)
 
 
 @triton.jit(do_not_specialize=["n"])
@@ -213,6 +228,260 @@ def _key_kernel(rows_ptr, cols_ptr, key_ptr, n, n_cols, BLOCK: tl.constexpr):
     tl.store(key_ptr + i, r * ncols + c, mask=m)
 
 
+@triton.jit
+def _max_combine(a, b):
+    return tl.maximum(a, b)
+
+
+@triton.jit(do_not_specialize=["n"])
+def _nf_sum_direct_kernel(
+    inp_ptr, status_ptr, n, TILE: tl.constexpr, MASKED: tl.constexpr
+):
+    pid = tl.program_id(0)
+    off = pid * TILE + tl.arange(0, TILE)
+    if MASKED:
+        m = off < n
+        safe = tl.where(m, off, 0)
+        a = tl.where(m, tl.load(inp_ptr + safe).to(tl.float32), 0.0)
+    else:
+        a = tl.load(inp_ptr + off).to(tl.float32)
+    s = tl.sum(a, axis=0)
+    bits = s.to(tl.int32, bitcast=True)
+    if (bits & 0x7F800000) == 0x7F800000:
+        tl.store(status_ptr, 1)
+
+
+@triton.jit(do_not_specialize=["K", "N", "stride_k", "stride_n"])
+def _nf_sum_2d_direct_kernel(
+    inp_ptr, status_ptr, K, N, stride_k, stride_n, BLOCK_N: tl.constexpr
+):
+    r = tl.program_id(0)
+    b = tl.program_id(1)
+    j = b * BLOCK_N + tl.arange(0, BLOCK_N)
+    m = j < N
+    jc = tl.minimum(j, N - 1)
+    off = r.to(tl.int64) * stride_k + jc.to(tl.int64) * stride_n
+    a = tl.where(m, tl.load(inp_ptr + off).to(tl.float32), 0.0)
+    s = tl.sum(a, axis=0)
+    bits = s.to(tl.int32, bitcast=True)
+    if (bits & 0x7F800000) == 0x7F800000:
+        tl.store(status_ptr, 1)
+
+
+@triton.jit(do_not_specialize=["M", "nnz"])
+def _mark_row_starts_kernel(crow_ptr, rows_ptr, M, nnz, BLOCK: tl.constexpr):
+    """Write row id ``r`` at ``rows[crow[r]]`` for every non-empty row."""
+    pid = tl.program_id(0)
+    r = pid * BLOCK + tl.arange(0, BLOCK)
+    m = r < M
+    safe_r = tl.where(m, r, 0)
+    s = tl.load(crow_ptr + safe_r).to(tl.int64)
+    e = tl.load(crow_ptr + safe_r + 1).to(tl.int64)
+    active = m & (s < e)
+    dst = tl.where(active, s, nnz.to(tl.int64))
+    val = tl.where(active, r.to(tl.int32), 0)
+    tl.store(rows_ptr + dst, val)
+
+
+@triton.jit
+def _scan_b0_affine_kernel(
+    rows_ptr, bmax_ptr, col_ptr, status_ptr, BLOCK: tl.constexpr
+):
+    """Block 0 prefix-max and canonicality check (requires ``nnz > BLOCK``)."""
+    offs = tl.arange(0, BLOCK)
+    x0 = tl.load(rows_ptr + offs)
+    x1 = tl.load(rows_ptr + 1 + offs)
+    c0 = tl.load(col_ptr + offs)
+    c1 = tl.load(col_ptr + 1 + offs)
+    bad = ((x1 == 0) & (c1 <= c0)).to(tl.int32)
+    if tl.sum(bad, axis=0) != 0:
+        tl.store(status_ptr + 1, 1)
+    p = tl.associative_scan(x0, 0, _max_combine)
+    tl.store(rows_ptr + offs, p)
+    tl.store(bmax_ptr + 1, tl.max(x0, axis=0))
+
+
+@triton.jit(do_not_specialize=["e_base", "b_base"])
+def _scan_affine_blocks_kernel(
+    rows_ptr,
+    bmax_ptr,
+    col_ptr,
+    status_ptr,
+    e_base,
+    b_base,
+    BLOCK: tl.constexpr,
+    USE_I64: tl.constexpr,
+):
+    """Per-block prefix-max and canonicality check for blocks at ``e_base >= 1``."""
+    pid = tl.program_id(0)
+    if USE_I64:
+        e0 = e_base.to(tl.int64) + pid.to(tl.int64) * BLOCK
+    else:
+        e0 = e_base + pid * BLOCK
+    offs = tl.arange(0, BLOCK)
+    e = e0 + offs
+    x = tl.load(rows_ptr + e)
+    c = tl.load(col_ptr + e)
+    cp = tl.load(col_ptr + (e0 - 1) + offs)
+    bad = ((x == 0) & (c <= cp)).to(tl.int32)
+    if tl.sum(bad, axis=0) != 0:
+        tl.store(status_ptr + 1, 1)
+    p = tl.associative_scan(x, 0, _max_combine)
+    tl.store(rows_ptr + e, p)
+    tl.store(bmax_ptr + b_base + pid + 1, tl.max(x, axis=0))
+
+
+@triton.jit(do_not_specialize=["b_idx", "e_start", "rem"])
+def _scan_tiny_rem_kernel(
+    rows_ptr,
+    bmax_ptr,
+    col_ptr,
+    status_ptr,
+    b_idx,
+    e_start,
+    rem,
+    BLOCK: tl.constexpr,
+    USE_I64: tl.constexpr,
+):
+    offs = tl.arange(0, BLOCK)
+    keep = offs < rem
+    if USE_I64:
+        e = e_start.to(tl.int64) + tl.where(keep, offs, 0).to(tl.int64)
+        es = e_start.to(tl.int64)
+    else:
+        e = e_start + tl.where(keep, offs, 0)
+        es = e_start
+    x_raw = tl.load(rows_ptr + e)
+    x = tl.where(keep, x_raw, 0)
+    c = tl.load(col_ptr + e)
+    ep = tl.where(e > 0, e - 1, 0)
+    cp = tl.load(col_ptr + ep)
+    bad = (keep & (e > 0) & (x_raw == 0) & (c <= cp)).to(tl.int32)
+    if tl.sum(bad, axis=0) != 0:
+        tl.store(status_ptr + 1, 1)
+    p = tl.associative_scan(x, 0, _max_combine)
+    p0 = tl.load(rows_ptr + es)
+    tl.store(rows_ptr + e, tl.where(keep, p, p0))
+    tl.store(bmax_ptr + b_idx + 1, tl.max(x, axis=0))
+
+
+@triton.jit(do_not_specialize=["nb"])
+def _scan_bmax_shifted_kernel(bmax_ptr, nb, BLOCK: tl.constexpr):
+    """Inclusive prefix-max of ``bmax[1 : nb + 1]`` leaving ``bmax[0] == 0``."""
+    offs = tl.arange(0, BLOCK)
+    keep = offs < nb
+    safe = 1 + tl.where(keep, offs, 0)
+    x = tl.where(keep, tl.load(bmax_ptr + safe), 0)
+    p = tl.associative_scan(x, 0, _max_combine)
+    p0 = tl.load(bmax_ptr + 1)
+    tl.store(bmax_ptr + safe, tl.where(keep, p, p0))
+
+
+@triton.jit(do_not_specialize=["nb"])
+def _scan_bmax_chunk_kernel(bmax_ptr, cmax_ptr, nb, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    base = pid * BLOCK
+    offs = base + tl.arange(0, BLOCK)
+    keep = offs < nb
+    safe = 1 + tl.where(keep, offs, base)
+    x = tl.where(keep, tl.load(bmax_ptr + safe), 0)
+    p = tl.associative_scan(x, 0, _max_combine)
+    p0 = tl.load(bmax_ptr + 1 + base)
+    tl.store(bmax_ptr + safe, tl.where(keep, p, p0))
+    tl.store(cmax_ptr + pid + 1, tl.max(x, axis=0))
+
+
+@triton.jit(do_not_specialize=["nb"])
+def _apply_bmax_carry_kernel(bmax_ptr, cmax_ptr, nb, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    base = pid * BLOCK
+    offs = base + tl.arange(0, BLOCK)
+    keep = offs < nb
+    safe = 1 + tl.where(keep, offs, base)
+    v = tl.load(bmax_ptr + safe)
+    carry = tl.load(cmax_ptr + pid)
+    tl.store(bmax_ptr + safe, tl.maximum(v, carry))
+
+
+@triton.jit(do_not_specialize=["K", "e_base", "b_base"])
+def _scatter_affine_blocks_kernel(
+    local_rows_ptr,
+    bmax_ptr,
+    col_ptr,
+    val_ptr,
+    dense_ptr,
+    K,
+    e_base,
+    b_base,
+    BLOCK: tl.constexpr,
+    USE_I64: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if USE_I64:
+        e = e_base.to(tl.int64) + pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    else:
+        e = e_base + pid * BLOCK + tl.arange(0, BLOCK)
+    lr = tl.load(local_rows_ptr + e)
+    carry = tl.load(bmax_ptr + b_base + pid)
+    r = tl.maximum(lr, carry)
+    if USE_I64:
+        c = tl.load(col_ptr + e).to(tl.int64)
+        dst = r.to(tl.int64) * K.to(tl.int64) + c
+    else:
+        c = tl.load(col_ptr + e).to(tl.int32)
+        dst = r * K + c
+    v = tl.load(val_ptr + e)
+    tl.store(dense_ptr + dst, v)
+
+
+@triton.jit(do_not_specialize=["K", "b_idx", "e_start", "rem"])
+def _scatter_tiny_rem_kernel(
+    local_rows_ptr,
+    bmax_ptr,
+    col_ptr,
+    val_ptr,
+    dense_ptr,
+    K,
+    b_idx,
+    e_start,
+    rem,
+    BLOCK: tl.constexpr,
+    USE_I64: tl.constexpr,
+):
+    offs = tl.arange(0, BLOCK)
+    keep = offs < rem
+    if USE_I64:
+        e = e_start.to(tl.int64) + tl.where(keep, offs, 0).to(tl.int64)
+    else:
+        e = e_start + tl.where(keep, offs, 0)
+    lr = tl.load(local_rows_ptr + e)
+    carry = tl.load(bmax_ptr + b_idx)
+    r = tl.maximum(lr, carry)
+    if USE_I64:
+        c = tl.load(col_ptr + e).to(tl.int64)
+        dst = r.to(tl.int64) * K.to(tl.int64) + c
+    else:
+        c = tl.load(col_ptr + e).to(tl.int32)
+        dst = r * K + c
+    v = tl.load(val_ptr + e)
+    tl.store(dense_ptr + dst, v)
+
+
+@triton.jit
+def _flag_noncanon_rows_kernel(crow_ptr, col_ptr, flags_ptr):
+    r = tl.program_id(0)
+    start = tl.load(crow_ptr + r).to(tl.int64)
+    end = tl.load(crow_ptr + r + 1).to(tl.int64)
+    bad = 0
+    if end - start > 1:
+        prev = tl.load(col_ptr + start).to(tl.int64)
+        for e in range(start + 1, end):
+            cur = tl.load(col_ptr + e).to(tl.int64)
+            bad = bad | (cur <= prev).to(tl.int32)
+            prev = cur
+    tl.store(flags_ptr + r, bad)
+
+
 @triton.jit(do_not_specialize=["n", "n_rows"])
 def _scatter_dense_kernel(
     rows_ptr, cols_ptr, vals_ptr, dense_ptr, n_rows, n, BLOCK: tl.constexpr
@@ -238,18 +507,43 @@ def _eq_kernel(lhs_ptr, rhs_ptr, out_ptr, n, BLOCK: tl.constexpr):
     tl.store(out_ptr + i, (a == b).to(tl.int32), mask=m)
 
 
+# Duplicate runs up to this length are summed directly; longer runs fall back
+# to the prefix-sum difference (the direct sum stays exact, the difference can
+# lose precision once the running total dwarfs the run).
+_DIRECT_RUN = 8
+
+
 @triton.jit(do_not_specialize=["n"])
-def _range_sum_kernel(pref_ptr, lo_ptr, hi_ptr, out_ptr, n, BLOCK: tl.constexpr):
+def _range_sum_kernel(
+    vals_ptr,
+    pref_ptr,
+    lo_ptr,
+    hi_ptr,
+    out_ptr,
+    n,
+    KMAX: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
     pid = tl.program_id(0)
     i = pid * BLOCK + tl.arange(0, BLOCK)
     m = i < n
     lo = tl.load(lo_ptr + i, mask=m, other=0).to(tl.int32)
     hi = tl.load(hi_ptr + i, mask=m, other=0).to(tl.int32)
-    has_hi = m & (hi > 0)
-    has_lo = m & (lo > 0)
-    total = tl.load(pref_ptr + tl.where(has_hi, hi - 1, 0), mask=has_hi, other=0.0)
-    before = tl.load(pref_ptr + tl.where(has_lo, lo - 1, 0), mask=has_lo, other=0.0)
-    tl.store(out_ptr + i, total - before, mask=m)
+
+    # Clamp addresses and apply the range guard via ``tl.where``.
+    direct = tl.zeros((BLOCK,), dtype=tl.float32)
+    for j in range(KMAX):
+        inside = (j < hi - lo) & m
+        direct += tl.load(
+            vals_ptr + tl.where(inside, lo + j, 0), mask=m, other=0.0
+        ) * tl.where(inside, 1.0, 0.0)
+
+    total = tl.load(pref_ptr + tl.where(hi > 0, hi - 1, 0), mask=m, other=0.0)
+    before = tl.load(pref_ptr + tl.where(lo > 0, lo - 1, 0), mask=m, other=0.0)
+    diff = tl.where(lo > 0, total - before, total)
+
+    value = tl.where(hi - lo <= KMAX, direct, diff)
+    tl.store(out_ptr + i, value, mask=m)
 
 
 # --------------------------------------------------------------------------
@@ -427,6 +721,350 @@ def dense_scatter(rows, cols, values, n_rows, n_cols):
     return dense
 
 
+def _launch_nonfinite_check(x, status_view):
+    """Set ``status_view[0] = 1`` if ``x`` holds any inf/nan."""
+    n = int(x.numel())
+    if n == 0:
+        return
+    device = x.device
+    if x.is_contiguous():
+        flat = x.reshape(-1)
+        tile = _NF_LARGE_TILE if n >= _NF_LARGE_THRESHOLD else _NF_SMALL_TILE
+        nf = n // tile
+        rem = n - nf * tile
+        nf_kw = dict(
+            num_warps=8,
+            buffer_size_limit=8192,
+            unroll_num=16,
+            isCloseMemoryAsync=False,
+        )
+        if nf > 0:
+            _launch(
+                _nf_sum_direct_kernel,
+                (nf,),
+                device,
+                flat,
+                status_view,
+                n,
+                TILE=tile,
+                MASKED=False,
+                **nf_kw,
+            )
+        if rem > 0:
+            off = nf * tile
+            nf2 = rem // _NF_SUB_TILE
+            rem2 = rem - nf2 * _NF_SUB_TILE
+            if nf2 > 0:
+                _launch(
+                    _nf_sum_direct_kernel,
+                    (nf2,),
+                    device,
+                    flat[off:],
+                    status_view,
+                    rem,
+                    TILE=_NF_SUB_TILE,
+                    MASKED=False,
+                    **nf_kw,
+                )
+            if rem2 > 0:
+                t_blk = min(_NF_SUB_TILE, max(64, triton.next_power_of_2(rem2)))
+                _launch(
+                    _nf_sum_direct_kernel,
+                    (1,),
+                    device,
+                    flat[off + nf2 * _NF_SUB_TILE :],
+                    status_view,
+                    rem2,
+                    TILE=t_blk,
+                    MASKED=True,
+                )
+    else:
+        k, cols = x.shape
+        blk = min(_NF_SUB_TILE, max(64, triton.next_power_of_2(cols)))
+        _launch(
+            _nf_sum_2d_direct_kernel,
+            (k, triton.cdiv(cols, blk)),
+            device,
+            x,
+            status_view,
+            k,
+            cols,
+            x.stride(0),
+            x.stride(1),
+            BLOCK_N=blk,
+        )
+
+
+def _prefix_max_shifted_inplace(bmax, nb):
+    """Inclusive prefix-max of ``bmax[1 : nb + 1]`` leaving ``bmax[0] == 0``."""
+    if nb <= 1:
+        return
+    device = bmax.device
+    if nb <= _BMAX_BLOCK:
+        _launch(
+            _scan_bmax_shifted_kernel,
+            (1,),
+            device,
+            bmax,
+            nb,
+            BLOCK=max(64, triton.next_power_of_2(nb)),
+        )
+        return
+    nc = triton.cdiv(nb, _BMAX_BLOCK)
+    cmax = torch.zeros((nc + 1,), dtype=torch.int32, device=device)
+    _launch(
+        _scan_bmax_chunk_kernel,
+        (nc,),
+        device,
+        bmax,
+        cmax,
+        nb,
+        BLOCK=_BMAX_BLOCK,
+    )
+    _prefix_max_shifted_inplace(cmax, nc)
+    _launch(
+        _apply_bmax_carry_kernel,
+        (nc,),
+        device,
+        bmax,
+        cmax,
+        nb,
+        BLOCK=_BMAX_BLOCK,
+    )
+
+
+def csr_to_dense_and_status(crow, cols, values, other, n_rows, n_cols):
+    """Materialise CSR entries into a dense image and populate ``[nonfinite, noncanon]``.
+
+    Marks each non-empty row start in a zero-initialised buffer and derives
+    per-entry row ids via a two-level prefix-max scan. Before overwriting the
+    start marks, entry ``e >= 1`` is in the same row as ``e - 1`` iff its mark
+    is zero, so canonicality (strictly increasing columns per row) is checked
+    in the same pass. Both flags land in the returned 2-element device tensor
+    without synchronising, so the caller can enqueue the dense matmul before
+    reading them back.
+    """
+    device = values.device
+    nnz = int(values.numel())
+    use_i64 = (n_rows * n_cols >= (1 << 31)) or (nnz >= (1 << 31))
+    block = _CSR_SMALL_BLOCK if nnz < _CSR_SMALL_NNZ else _CSR_LARGE_BLOCK
+    sub = _CSR_SUB_BLOCK
+    scatter_kw = dict(num_warps=8, isCloseMemoryAsync=False)
+
+    if nnz > block:
+        n_full = nnz // block
+        rem = nnz - n_full * block
+    else:
+        n_full = 0
+        rem = nnz
+
+    if n_full > 0:
+        n_sub = rem // sub
+        rem2 = rem - n_sub * sub
+        nb = n_full + n_sub + (1 if rem2 > 0 else 0)
+    elif nnz > sub:
+        n_sub = nnz // sub
+        rem2 = nnz - n_sub * sub
+        nb = n_sub + (1 if rem2 > 0 else 0)
+    else:
+        n_sub = 0
+        rem2 = nnz
+        nb = 1 if rem2 > 0 else 0
+
+    buf = torch.zeros((nnz + 1 + nb + 3,), dtype=torch.int32, device=device)
+    rows = buf[: nnz + 1]
+    bmax_st = buf[nnz + 1 :]
+    status_view = bmax_st[nb + 1 :]
+
+    _launch_nonfinite_check(other, status_view)
+
+    dense = torch.zeros((n_rows, n_cols), dtype=values.dtype, device=device)
+    if nnz == 0:
+        return dense, status_view
+
+    m_blk = min(_CSR_LARGE_BLOCK, max(64, triton.next_power_of_2(n_rows)))
+    _launch(
+        _mark_row_starts_kernel,
+        (triton.cdiv(n_rows, m_blk),),
+        device,
+        crow,
+        rows,
+        n_rows,
+        nnz,
+        BLOCK=m_blk,
+    )
+
+    if n_full > 0:
+        _launch(
+            _scan_b0_affine_kernel,
+            (1,),
+            device,
+            rows,
+            bmax_st,
+            cols,
+            status_view,
+            BLOCK=block,
+        )
+        if n_full > 1:
+            _launch(
+                _scan_affine_blocks_kernel,
+                (n_full - 1,),
+                device,
+                rows,
+                bmax_st,
+                cols,
+                status_view,
+                block,
+                1,
+                BLOCK=block,
+                USE_I64=use_i64,
+            )
+        if n_sub > 0:
+            _launch(
+                _scan_affine_blocks_kernel,
+                (n_sub,),
+                device,
+                rows,
+                bmax_st,
+                cols,
+                status_view,
+                n_full * block,
+                n_full,
+                BLOCK=sub,
+                USE_I64=use_i64,
+            )
+        rem_start = n_full * block + n_sub * sub
+        rem_bidx = n_full + n_sub
+    elif n_sub > 0:
+        _launch(
+            _scan_b0_affine_kernel,
+            (1,),
+            device,
+            rows,
+            bmax_st,
+            cols,
+            status_view,
+            BLOCK=sub,
+        )
+        if n_sub > 1:
+            _launch(
+                _scan_affine_blocks_kernel,
+                (n_sub - 1,),
+                device,
+                rows,
+                bmax_st,
+                cols,
+                status_view,
+                sub,
+                1,
+                BLOCK=sub,
+                USE_I64=use_i64,
+            )
+        rem_start = n_sub * sub
+        rem_bidx = n_sub
+    else:
+        rem_start = 0
+        rem_bidx = 0
+
+    if rem2 > 0:
+        _launch(
+            _scan_tiny_rem_kernel,
+            (1,),
+            device,
+            rows,
+            bmax_st,
+            cols,
+            status_view,
+            rem_bidx,
+            rem_start,
+            rem2,
+            BLOCK=max(32, triton.next_power_of_2(rem2)),
+            USE_I64=use_i64,
+        )
+
+    _prefix_max_shifted_inplace(bmax_st, nb)
+
+    if n_full > 0:
+        _launch(
+            _scatter_affine_blocks_kernel,
+            (n_full,),
+            device,
+            rows,
+            bmax_st,
+            cols,
+            values,
+            dense,
+            n_cols,
+            0,
+            0,
+            BLOCK=block,
+            USE_I64=use_i64,
+            **scatter_kw,
+        )
+        if n_sub > 0:
+            _launch(
+                _scatter_affine_blocks_kernel,
+                (n_sub,),
+                device,
+                rows,
+                bmax_st,
+                cols,
+                values,
+                dense,
+                n_cols,
+                n_full * block,
+                n_full,
+                BLOCK=sub,
+                USE_I64=use_i64,
+                **scatter_kw,
+            )
+    elif n_sub > 0:
+        _launch(
+            _scatter_affine_blocks_kernel,
+            (n_sub,),
+            device,
+            rows,
+            bmax_st,
+            cols,
+            values,
+            dense,
+            n_cols,
+            0,
+            0,
+            BLOCK=sub,
+            USE_I64=use_i64,
+            **scatter_kw,
+        )
+    if rem2 > 0:
+        _launch(
+            _scatter_tiny_rem_kernel,
+            (1,),
+            device,
+            rows,
+            bmax_st,
+            cols,
+            values,
+            dense,
+            n_cols,
+            rem_bidx,
+            rem_start,
+            rem2,
+            BLOCK=max(32, triton.next_power_of_2(rem2)),
+            USE_I64=use_i64,
+            **scatter_kw,
+        )
+
+    return dense, status_view
+
+
+def flag_noncanonical_rows(crow, cols, n_rows):
+    """Per-row flag array for rows whose stored columns are not strictly increasing."""
+    flags = torch.zeros((n_rows,), dtype=torch.int32, device=crow.device)
+    if n_rows > 0:
+        _launch(_flag_noncanon_rows_kernel, (n_rows,), crow.device, crow, cols, flags)
+    return flags
+
+
 def equal_flags(lhs, rhs):
     out = torch.empty(lhs.numel(), dtype=torch.int32, device=lhs.device)
     n = int(lhs.numel())
@@ -435,19 +1073,22 @@ def equal_flags(lhs, rhs):
     return out
 
 
-def _range_sums(inclusive, lo, hi):
+def _range_sums(values, inclusive, lo, hi):
+    """Sum of ``values[lo:hi]`` per lane (direct, with a prefix fallback)."""
     n = int(lo.numel())
-    out = torch.empty(n, dtype=inclusive.dtype, device=inclusive.device)
+    out = torch.empty(n, dtype=values.dtype, device=values.device)
     if n:
         _launch(
             _range_sum_kernel,
             _grid(n),
-            inclusive.device,
+            values.device,
+            values,
             inclusive,
             lo,
             hi,
             out,
             n,
+            KMAX=_DIRECT_RUN,
             BLOCK=_INDEX_BLOCK,
         )
     return out
@@ -455,7 +1096,7 @@ def _range_sums(inclusive, lo, hi):
 
 def coalesce_triplets(rows, cols, values, n_cols):
     """Row-major unique triplets of a COO entry set; duplicates are summed."""
-    from .sort import sort as _sort
+    from ..ops.sort import sort as _sort
 
     nnz = int(rows.numel())
     if nnz == 0:
@@ -485,12 +1126,12 @@ def coalesce_triplets(rows, cols, values, n_cols):
     heads = equal_flags(lo, iota(nnz, device))
 
     acc = inclusive_scan(svals.to(torch.float32))
-    run_sum = _range_sums(acc, lo, hi).to(values.dtype)
+    run_sum = _range_sums(svals.to(torch.float32), acc, lo, hi).to(values.dtype)
     pos = exclusive_scan(heads)
 
-    urows = torch.empty(nnz, dtype=rows.dtype, device=device)
-    ucols = torch.empty(nnz, dtype=cols.dtype, device=device)
-    uvals = torch.empty(nnz, dtype=values.dtype, device=device)
+    urows = torch.empty(nnz + 1, dtype=rows.dtype, device=device)
+    ucols = torch.empty(nnz + 1, dtype=cols.dtype, device=device)
+    uvals = torch.empty(nnz + 1, dtype=values.dtype, device=device)
     for src, dst in ((srows, urows), (scols, ucols), (run_sum, uvals)):
         _launch(
             _compact_kernel,
@@ -500,6 +1141,7 @@ def coalesce_triplets(rows, cols, values, n_cols):
             pos,
             heads,
             dst,
+            nnz,
             nnz,
             BLOCK=_INDEX_BLOCK,
         )

@@ -87,6 +87,11 @@ def diff(input, n=1, dim=-1, prepend=None, append=None) -> torch.Tensor:
     if n <= 0:
         return input
 
+    # ATen rejects 0-dim input before the dim normalization; without this
+    # guard ``dim % input.ndim`` raises a bare ZeroDivisionError instead.
+    if input.ndim == 0:
+        raise RuntimeError("diff expects input to be at least one-dimensional")
+
     shape = list(input.shape)
     dim = dim % input.ndim
     reduce_len = shape[dim]
