@@ -93,5 +93,6 @@ def rand(size, *, dtype=None, layout=None, device=None, pin_memory=None):
     increment = triton.cdiv(N, UNROLL)
     with torch_device_fn.device(out.device.index):
         philox_seed, philox_offset = philox_backend_seed_offset(increment)
-        rand_kernel[grid_fn](out, N, philox_seed, philox_offset)
+        if N:
+            rand_kernel[grid_fn](out, N, philox_seed, philox_offset)
     return out
