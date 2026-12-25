@@ -147,6 +147,10 @@ def ne_scalar(A, B):
     logger.debug("GEMS_ASCEND NE_SCALAR")
     if not isinstance(A, torch.Tensor):
         A = torch.as_tensor(A)
+    if A.dtype == torch.float64 and isinstance(B, (bool, int, float)):
+        from flag_gems.runtime.backend._ascend.compare_fp64 import compare_scalar
+
+        return compare_scalar(A, B, "ne")
     if not A.is_contiguous():
         A = A.contiguous()
 
