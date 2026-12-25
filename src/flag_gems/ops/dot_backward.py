@@ -225,5 +225,11 @@ class DotFunction(torch.autograd.Function):
         needs_x, needs_y = ctx.needs_input_grad
         if not needs_x and not needs_y:
             return None, None
-        grad_x, grad_y = dot_backward(grad_output, x, y)
+        # Resolve through the backend registry (``flag_gems.dot_backward``) so a
+        # vendor override -- e.g. the kunlunxin tuned kernel -- drives this
+        # autograd bridge as well, not only callers of the explicit entry point.
+        import flag_gems
+
+        backward_fn = getattr(flag_gems, "dot_backward", dot_backward)
+        grad_x, grad_y = backward_fn(grad_output, x, y)
         return (grad_x if needs_x else None), (grad_y if needs_y else None)

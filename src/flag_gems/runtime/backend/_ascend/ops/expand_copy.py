@@ -72,7 +72,8 @@ def _canonicalize(x, size):
     m = x.dim()
     n = len(size)
     offset = n - m
-    assert offset >= 0, "len(size) must be >= x.ndim"
+    if offset < 0:
+        raise RuntimeError("len(size) must be >= x.ndim")
     x_shape = list(x.shape)
     x_stride = list(x.stride())
     out_extent = []
@@ -80,18 +81,22 @@ def _canonicalize(x, size):
     for k in range(n):
         if k < offset:
             ext = size[k]
-            assert ext >= 0, "prepended dim size must be concrete non-negative"
+            if ext < 0:
+                raise RuntimeError("prepended dim size must be concrete non-negative")
             out_extent.append(ext)
             eff_stride.append(0)
         else:
             d = k - offset
             xs = x_shape[d]
             ext = xs if size[k] == -1 else size[k]
+            if ext < 0:
+                raise RuntimeError("expanded size must be non-negative or -1")
             if xs == 1:
                 out_extent.append(ext)
                 eff_stride.append(0)
             else:
-                assert ext == xs, "non-singleton dim must match size or -1"
+                if ext != xs:
+                    raise RuntimeError("non-singleton dim must match size or -1")
                 out_extent.append(ext)
                 eff_stride.append(x_stride[d])
     return out_extent, eff_stride
