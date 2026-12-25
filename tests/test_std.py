@@ -84,11 +84,16 @@ def test_std(shape, dim, correction, keepdim, dtype):
             # Invalid case: correction=1 requires numel >= 2 for global reduction.
             return
 
-    ref_inp = utils.to_reference(inp)
+    # For BF16 on Ascend, compare the same actual input against an
+    # independent CPU FP64 reference instead of a second rounded reduction.
+    independent_ref = flag_gems.vendor_name == "ascend" and dtype == torch.bfloat16
+    ref_inp = inp.cpu().double() if independent_ref else utils.to_reference(inp)
 
     res_out = flag_gems.std(inp, dim=dim, correction=correction, keepdim=keepdim)
 
     ref_out = torch.std(ref_inp, dim=dim, correction=correction, keepdim=keepdim)
+    if independent_ref:
+        res_out, ref_out = res_out.cpu(), ref_out.to(dtype)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 

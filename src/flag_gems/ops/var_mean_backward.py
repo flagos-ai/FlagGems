@@ -36,6 +36,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.utils.reduction_helpers import normalize_dims
 
 logger = logging.getLogger(__name__)
@@ -86,7 +87,6 @@ def _vm_bwd_coefficients(
     return gv, (2.0 * gv) / dof, gm / n
 
 
-@triton.autotune(configs=_ROW_CONFIGS, key=["N"])
 @triton.jit
 def _vm_bwd_row_kernel(
     x_ptr,
@@ -152,6 +152,17 @@ def _vm_bwd_row_kernel(
             else:
                 res = a * (x - mean) + c0
             tl.store(out_ptr + base + cols, res.to(et), mask=mask)
+
+
+# These FlagTree runtimes may inject BLOCK_K into autotuning configs.
+# BLOCK_K and EXACT are a single host-derived contract; do not give the
+# backend autotuner a second owner of the tile. Other backends keep their
+# existing num_warps tuning over the same kernel.
+_ROW_FIXED_TILE = runtime.device.vendor_name in ("mthreads", "metax")
+if not _ROW_FIXED_TILE:
+    _vm_bwd_row_kernel = triton.autotune(configs=_ROW_CONFIGS, key=["N"])(
+        _vm_bwd_row_kernel
+    )
 
 
 @triton.jit
@@ -291,6 +302,7 @@ def var_mean_backward(
     p = len(red)
     if x.is_contiguous() and red == list(range(ndim - p, ndim)):
         block = _tile(N)
+        launch = {"num_warps": 4} if _ROW_FIXED_TILE else {}
         _vm_bwd_row_kernel[(out.numel() // N,)](
             x,
             out,
@@ -304,6 +316,7 @@ def var_mean_backward(
             ACC64=acc64,
             DEGEN=degen,
             EMPTY_DIMS=empty_dims,
+            **launch,
         )
         return out
 
