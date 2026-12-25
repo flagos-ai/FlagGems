@@ -128,7 +128,7 @@ def linalg_vander(x, N=None):
     n = x.shape[-1]
 
     # Flatten batch dims
-    x_flat = x.reshape(-1)
+    x_flat = x.contiguous().view(-1)
 
     # Output shape: (*, n, N)
     final_shape = batch_dims + (n, N)
@@ -144,7 +144,7 @@ def linalg_vander(x, N=None):
         # a kernel that operates purely on real dtypes. Allocate the complex
         # output via torch.empty_strided (not patched by flag_gems) since the
         # patched torch.empty kernel does not accept complex dtypes either.
-        x_ri = torch.view_as_real(x_flat.contiguous()).reshape(-1)
+        x_ri = torch.view_as_real(x_flat).reshape(-1)
 
         # Build contiguous strides for final_shape: strides[i] = prod(shape[i+1:]).
         strides = []

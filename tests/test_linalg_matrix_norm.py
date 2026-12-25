@@ -456,3 +456,12 @@ def test_out(shape, dtype, ord, keepdim):
         reduce_dim=_reduce_dim(shape, ord) if _is_svd(ord) else 1,
         atol=_get_atol(dtype, ord),
     )
+
+
+@pytest.mark.linalg_matrix_norm
+def test_linalg_matrix_norm_strided():
+    a = torch.arange(16, device=flag_gems.device, dtype=torch.float32).view(4, 4)[
+        :, ::2
+    ]
+    ref = torch.linalg.matrix_norm(utils.to_reference(a))
+    utils.gems_assert_close(flag_gems.linalg_matrix_norm(a), ref, a.dtype)

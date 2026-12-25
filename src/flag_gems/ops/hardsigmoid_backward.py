@@ -215,6 +215,8 @@ def hardsigmoid_backward(grad_output, self):
             continue
         if cdims and cg[-1] == gd * d and cs[-1] == sd * d:
             cdims[-1] *= d
+            # The merged dimension advances by the inner strides.
+            cg[-1], cs[-1] = gd, sd
         else:
             cdims.append(d)
             cg.append(gd)

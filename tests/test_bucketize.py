@@ -125,3 +125,15 @@ def test_bucketize_noncontiguous_input(dtype):
         res_out = torch.bucketize(inp, boundaries)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.bucketize
+def test_bucketize_strided_input():
+    x = torch.arange(16, device=flag_gems.device, dtype=torch.float32).view(2, 8)[
+        :, ::2
+    ]
+    boundaries = x[0].contiguous()
+    ref = torch.bucketize(
+        utils.to_reference(x.contiguous()), utils.to_reference(boundaries)
+    )
+    utils.gems_assert_equal(flag_gems.bucketize(x, boundaries), ref)

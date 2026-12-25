@@ -886,6 +886,10 @@ def _linalg_matrix_norm_impl(
         _check_matrix_norm_out(out, out_dtype, A.device)
         out.resize_(_matrix_norm_out_shape(A, dim[0], dim[1], keepdim))
 
+    # The 2-D fast paths use row-major offsets instead of tensor strides.
+    if A.ndim == 2 and dim == [0, 1] and not _svd_ord:
+        A = A.contiguous()
+
     # --- string ord: fro / nuc ----------------------------------------------
     if isinstance(ord, str):
         if ord == "fro":

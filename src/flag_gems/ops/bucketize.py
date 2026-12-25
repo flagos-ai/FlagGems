@@ -98,7 +98,7 @@ def bucketize(input, boundaries, *, out_int32=False, right=False):
         return torch.zeros_like(input, dtype=torch.int64)
 
     output_dtype = torch.int32 if out_int32 else torch.int64
-    output = torch.empty_like(input, dtype=output_dtype)
+    output = torch.empty(input.shape, device=input.device, dtype=output_dtype)
 
     n_elements = input.numel()
     n_boundaries = boundaries.numel()
@@ -109,16 +109,11 @@ def bucketize(input, boundaries, *, out_int32=False, right=False):
     num_warps = 4
     num_ctas = triton.cdiv(n_elements, BLOCK_SIZE)
 
-    # Ensure contiguous and flatten the tensors
-    input_flat = input.flatten()
-    output_flat = output.flatten()
-    boundaries = boundaries.contiguous()
-
     grid = (num_ctas, 1, 1)
     bucketize_kernel[grid](
-        input_flat,
-        boundaries,
-        output_flat,
+        input.contiguous(),
+        boundaries.contiguous(),
+        output,
         n_elements,
         n_boundaries,
         right,
@@ -126,13 +121,5 @@ def bucketize(input, boundaries, *, out_int32=False, right=False):
         BLOCK_SIZE,
         num_warps=num_warps,
     )
-
-    # Reshape output back to original shape. Must reshape output_flat, not
-    # output: when input is non-contiguous, torch.empty_like(input) preserves
-    # that layout, so output.flatten() (a few lines above) can't return a
-    # view and allocates separate storage instead. The kernel writes into
-    # that separate storage via output_flat, so reshaping output here would
-    # return the original, still-uninitialized tensor.
-    output = output_flat.reshape(input.shape)
 
     return output

@@ -537,7 +537,7 @@ def _prepare_index(inp, dim, index):
     if index.ndim == 0:
         index = index.reshape(1)
 
-    return dim, index
+    return dim, index.contiguous()
 
 
 def _prepare_tensor_value(inp, value):

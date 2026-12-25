@@ -101,3 +101,16 @@ def test_hardsigmoid_out(shape, dtype):
 
     assert res_out is out
     utils.gems_assert_close(out, ref_out, dtype)
+
+
+@pytest.mark.hardsigmoid
+@pytest.mark.hardsigmoid_out
+def test_hardsigmoid_strided():
+    x = torch.randn(3, 8, device=flag_gems.device)[:, ::2]
+    ref = torch.nn.functional.hardsigmoid(utils.to_reference(x))
+    storage = torch.full((3, 8), -1.0, device=x.device)
+    out = storage[:, ::2]
+    utils.gems_assert_close(flag_gems.hardsigmoid(x), ref, x.dtype)
+    assert flag_gems.hardsigmoid_out(x, out) is out
+    utils.gems_assert_close(out, ref, x.dtype)
+    assert (storage[:, 1::2] == -1).all()

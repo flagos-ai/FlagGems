@@ -42,6 +42,7 @@ def hardsigmoid_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
 def hardsigmoid(x: torch.Tensor):
     logger.debug("GEMS HARDSIGMOID")
+    x = x.contiguous()
     out = torch.empty_like(x)
     n_elements = x.numel()
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
@@ -53,6 +54,9 @@ def hardsigmoid(x: torch.Tensor):
 def hardsigmoid_out(x: torch.Tensor, out: torch.Tensor):
     logger.debug("GEMS HARDSIGMOID_OUT")
     assert x.numel() == out.numel()
+    if not out.is_contiguous():
+        return out.copy_(hardsigmoid(x).view(out.shape))
+    x = x.contiguous()
     n_elements = x.numel()
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     with torch_device_fn.device(x.device):

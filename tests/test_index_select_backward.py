@@ -80,3 +80,15 @@ def test_index_select_backward_1d(dtype):
     res_out = flag_gems.index_select_backward(grad, self_sizes, dim, index)
 
     utils.gems_assert_close(res_out, ref_out.to(dtype), dtype)
+
+
+@pytest.mark.index_select_backward
+def test_index_select_backward_strided_indices():
+    grad = torch.ones(4, 2, device=flag_gems.device)
+    index = torch.tensor([0, 3, 1, 3], device=grad.device)[::2]
+    ref = torch.zeros(4, 5, device=grad.device)
+    ref[:, :2] = 1
+    utils.gems_assert_equal(
+        flag_gems.index_select_backward(grad, ref.shape, 1, index),
+        utils.to_reference(ref),
+    )

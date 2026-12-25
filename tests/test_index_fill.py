@@ -564,3 +564,12 @@ def test_index_fill_backward(shape, dim, dtype):
     )
     utils.gems_assert_close(res_dinp_direct, ref_dinp, dtype)
     utils.gems_assert_close(res_dval_direct, ref_dval, dtype)
+
+
+@pytest.mark.index_fill_
+def test_index_fill_strided_indices():
+    x = torch.zeros(4, 5, device=flag_gems.device)
+    index = torch.tensor([0, 3, 1, 3], device=x.device)[::2]
+    ref = utils.to_reference(x).index_fill(1, utils.to_reference(index), 5.0)
+    flag_gems.index_fill_(x, 1, index, 5.0)
+    utils.gems_assert_equal(x, ref)

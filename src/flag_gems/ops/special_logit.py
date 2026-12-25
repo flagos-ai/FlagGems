@@ -60,6 +60,7 @@ def _special_logit_impl(input: torch.Tensor, eps=None, out: torch.Tensor = None)
         if not (0.0 <= eps <= 0.5):
             raise ValueError("eps must be in the range [0.0, 0.5].")
 
+    input = input.contiguous()
     if out is not None:
         if not isinstance(out, torch.Tensor):
             raise TypeError("out must be a torch.Tensor")
@@ -67,9 +68,7 @@ def _special_logit_impl(input: torch.Tensor, eps=None, out: torch.Tensor = None)
             raise ValueError("out tensor must have the same shape as input")
         if out.dtype != input.dtype:
             raise TypeError("For special_logit.out, out.dtype must match input.dtype")
-        result = out
-    else:
-        result = torch.empty_like(input)
+    result = out if out is not None and out.is_contiguous() else torch.empty_like(input)
 
     n_elements = result.numel()
     # 1024 is a common power-of-2 block size that balances occupancy and memory throughput.
@@ -86,6 +85,8 @@ def _special_logit_impl(input: torch.Tensor, eps=None, out: torch.Tensor = None)
             BLOCK_SIZE=BLOCK_SIZE,
         )
 
+    if out is not None and out is not result:
+        return out.copy_(result)
     return result
 
 
