@@ -233,9 +233,9 @@ def _add_impl(A, B, *, alpha=1):
     )
     if A_is_complex or B_is_complex:
         # A Python complex number takes part as a 0-dim tensor of the dtype ATen gives the result.
-        if isinstance(A, complex):
+        if isinstance(A, complex) and isinstance(B, torch.Tensor):
             A = torch.tensor(A, dtype=torch.result_type(A, B), device=B.device)
-        elif isinstance(B, complex):
+        elif isinstance(B, complex) and isinstance(A, torch.Tensor):
             B = torch.tensor(B, dtype=torch.result_type(A, B), device=A.device)
         if A_is_complex and B_is_complex:
             Ar = torch.view_as_real(A)
