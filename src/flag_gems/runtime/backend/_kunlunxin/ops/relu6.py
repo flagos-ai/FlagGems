@@ -37,10 +37,32 @@ config_ = CodeGenConfig(
 )
 
 
+@triton.jit
+def _relu6_fp32(x):
+    xf = x.to(tl.float32)
+    y = tl.minimum(tl.maximum(xf, 0), 6)
+    y = tl.where(xf != xf, xf, y)
+    return y.to(x.dtype)
+
+
+@triton.jit
+def _relu6_elem(x):
+    # XPU's min/max prefer the non-NaN operand and its vector f16/bf16 compare
+    # is unsupported, so compare in fp32 and explicitly carry NaN through.
+    if x.dtype == tl.float16:
+        return _relu6_fp32(x)
+    if x.dtype == tl.bfloat16:
+        return _relu6_fp32(x)
+    if x.dtype.is_floating():
+        y = tl.minimum(tl.maximum(x, 0), 6)
+        return tl.where(x != x, x, y).to(x.dtype)
+    return tl.minimum(tl.maximum(x, 0), 6).to(x.dtype)
+
+
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")], config=config_)
 @triton.jit
 def relu6_func(x):
-    return tl.minimum(tl.maximum(x, 0), 6)
+    return _relu6_elem(x)
 
 
 def relu6(A):
@@ -70,7 +92,7 @@ def relu6_inplace_kernel(x_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
     x = tl.load(x_ptr + offsets, mask=mask)
-    tl.store(x_ptr + offsets, tl.minimum(tl.maximum(x, 0), 6), mask=mask)
+    tl.store(x_ptr + offsets, _relu6_elem(x), mask=mask)
 
 
 @triton.jit
@@ -78,13 +100,20 @@ def relu6_inplace_kernel_unmasked(x_ptr, BLOCK_SIZE: tl.constexpr):
     pid = tl.program_id(axis=0)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     x = tl.load(x_ptr + offsets)
-    tl.store(x_ptr + offsets, tl.minimum(tl.maximum(x, 0), 6))
+    tl.store(x_ptr + offsets, _relu6_elem(x))
 
 
 def relu6_(A):
     logger.debug("GEMS_KUNLUNXIN RELU6_")
     n = A.numel()
     if n == 0:
+        return A
+    if not A.is_contiguous():
+        # The flat kernels below assume a dense 1-D layout. A non-contiguous
+        # view such as base[::2] would address raw storage and overwrite
+        # unrelated elements, so route it through the stride-aware pointwise
+        # path instead.
+        relu6_func(A, out0=A)
         return A
     block, warps, masked = _pick_block(n)
     grid = (triton.cdiv(n, block),)
