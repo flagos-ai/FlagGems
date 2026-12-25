@@ -39,7 +39,7 @@ def clip(A, mini=None, maxi=None):
     # implementation both call them `mini` / `maxi`, and callers (including the
     # operator's own test file) pass them by keyword. Keep this signature in
     # sync with `flag_gems/ops/clip.py`.
-    logger.debug("GEMS_ENFLAME CLIP")
+    logger.debug("GEMS_ENFLAME_GCU300 CLIP")
     if mini is None and maxi is None:
         return A.clone()
     if mini is None:
@@ -54,7 +54,7 @@ def clip(A, mini=None, maxi=None):
 
 
 def clip_(A, mini=None, maxi=None):
-    logger.debug("GEMS_ENFLAME CLIP_")
+    logger.debug("GEMS_ENFLAME_GCU300 CLIP_")
     if mini is None and maxi is None:
         return A
     if mini is None:

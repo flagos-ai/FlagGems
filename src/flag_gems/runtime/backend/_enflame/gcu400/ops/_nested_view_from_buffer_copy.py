@@ -43,7 +43,7 @@ def _nested_view_from_buffer_copy(
     result never aliases the buffer), so the historical per-component
     ``.clone()`` only added a second, redundant device copy per component.
     """
-    logger.debug("GEMS_ENFLAME _NESTED_VIEW_FROM_BUFFER_COPY")
+    logger.debug("GEMS_ENFLAME_GCU400 _NESTED_VIEW_FROM_BUFFER_COPY")
 
     # Metadata only: contiguous() keeps the D2H copy exact, tolist() avoids one
     # device sync per component.

@@ -20,6 +20,38 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+def _pow_reference(base, exponent, *, inplace=False):
+    """Exact pow reference at the widest precision available.
+
+    Ascend has no fp64 datapath, so ``to_reference(upcast=True)`` falls back to
+    fp32 and the native NPU pow deviates up to ~2.5e-6 from the exact result,
+    already past the fp32 tolerance (1.3e-6).  Evaluate the reference in fp64
+    on CPU there, matching the ``--ref cpu`` lane and fp64-capable backends.
+    """
+    if flag_gems.vendor_name == "ascend":
+        base = base.cpu().to(torch.float64) if isinstance(base, torch.Tensor) else base
+        exponent = (
+            exponent.cpu().to(torch.float64)
+            if isinstance(exponent, torch.Tensor)
+            else exponent
+        )
+        return torch.pow(base, exponent)
+    if inplace:
+        base = base.clone()
+    ref_base = (
+        utils.to_reference(base, True) if isinstance(base, torch.Tensor) else base
+    )
+    ref_exp = (
+        utils.to_reference(exponent, True)
+        if isinstance(exponent, torch.Tensor)
+        else exponent
+    )
+    if inplace:
+        return ref_base.pow_(ref_exp)
+    return torch.pow(ref_base, ref_exp)
+
+
+@pytest.mark.pow
 @pytest.mark.pow_tensor_tensor
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -38,15 +70,13 @@ def test_pow_tensor_tensor(shape, dtype):
         inp1 = inp1.uniform_(-1, 1)
         inp2 = inp2.uniform_(-1, 1)
 
-    ref_inp1 = utils.to_reference(inp1, True)
-    ref_inp2 = utils.to_reference(inp2, True)
-
-    ref_out = torch.pow(ref_inp1, ref_inp2)
+    ref_out = _pow_reference(inp1, inp2)
     res_out = flag_gems.pow_tensor_tensor(inp1, inp2)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
+@pytest.mark.pow_
 @pytest.mark.pow_tensor_tensor_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -63,10 +93,7 @@ def test_pow_tensor_tensor_(shape, dtype):
         inp1 = inp1.uniform_(-1, 1)
         inp2 = inp2.uniform_(-1, 1)
 
-    ref_inp1 = utils.to_reference(inp1.clone(), True)
-    ref_inp2 = utils.to_reference(inp2, True)
-
-    ref_out = ref_inp1.pow_(ref_inp2)
+    ref_out = _pow_reference(inp1, inp2, inplace=True)
     res_out = flag_gems.pow_tensor_tensor_(inp1, inp2)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
@@ -101,9 +128,7 @@ def test_pow_tensor_scalar(scalar, shape, dtype):
         else:
             inp1 = inp1.uniform_(-0.1, 0.1)
 
-    ref_inp1 = utils.to_reference(inp1, True)
-
-    ref_out = torch.pow(ref_inp1, inp2)
+    ref_out = _pow_reference(inp1, inp2)
     res_out = flag_gems.pow_tensor_scalar(inp1, inp2)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
@@ -134,9 +159,7 @@ def test_pow_tensor_scalar_(scalar, shape, dtype):
         else:
             inp1 = inp1.uniform_(-0.1, 0.1)
 
-    ref_inp1 = utils.to_reference(inp1.clone(), True)
-
-    ref_out = ref_inp1.pow_(inp2)
+    ref_out = _pow_reference(inp1, inp2, inplace=True)
     res_out = flag_gems.pow_tensor_scalar_(inp1, inp2)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
@@ -158,9 +181,7 @@ def test_pow_scalar(scalar, shape, dtype):
     if flag_gems.vendor_name == "kunlunxin":
         inp2 = inp2.uniform_(-1, 1)
 
-    ref_inp2 = utils.to_reference(inp2, True)
-
-    ref_out = torch.pow(inp1, ref_inp2)
+    ref_out = _pow_reference(inp1, inp2)
     res_out = flag_gems.pow_scalar(inp1, inp2)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)

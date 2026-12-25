@@ -110,73 +110,6 @@ def make_case(op, dtype, shape, strided=False, variant=0, benchmark=False):
     )
 
 
-def _cpu_float2_reduce(x, g, mean, dtype):
-    n, c, hw = x.shape
-    tx = min(512, max(32, 1 << (hw - 1).bit_length()))
-    ty = 512 // tx
-    tid = torch.arange(512)
-    lane = tid % 32
-    sums, dots = ([], [])
-    for ch in range(c):
-        sums_thread = torch.zeros(512)
-        dots_thread = torch.zeros(512)
-        for nb in range((n + ty - 1) // ty):
-            b = nb * ty + tid // tx
-            for sb in range((hw + tx - 1) // tx):
-                s = sb * tx + tid % tx
-                valid = (b < n) & (s < hw)
-                gx = torch.where(
-                    valid, g[b.clamp(max=n - 1), ch, s.clamp(max=hw - 1)], 0
-                )
-                xx = torch.where(
-                    valid, x[b.clamp(max=n - 1), ch, s.clamp(max=hw - 1)], 0
-                )
-                sums_thread += gx
-                dots_thread += (gx * (xx - mean[ch])).to(dtype).float()
-        for delta in (16, 8, 4, 2, 1):
-            rhs = torch.where(lane + delta < 32, tid + delta, tid)
-            sums_thread = sums_thread + sums_thread[rhs].to(dtype).float()
-            dots_thread = dots_thread + dots_thread[rhs].to(dtype).float()
-        sums_warp = torch.cat((sums_thread[::32], torch.zeros(16)))
-        dots_warp = torch.cat((dots_thread[::32], torch.zeros(16)))
-        i = torch.arange(32)
-        for delta in (16, 8, 4, 2, 1):
-            rhs = torch.where(i + delta < 32, i + delta, i)
-            sums_warp = sums_warp + sums_warp[rhs].to(dtype).float()
-            dots_warp = dots_warp + dots_warp[rhs].to(dtype).float()
-        sums.append(sums_warp[0])
-        dots.append(dots_warp[0])
-    return (torch.stack(dots), torch.stack(sums))
-
-
-def batch_norm_cpu_cuda_precision(case, refs):
-    grad, x, weight, running_mean, running_var, mean, rstd, train, eps, mask = refs
-    original = case.args[1]
-    if original.dtype not in (torch.float16, torch.bfloat16) or original.stride(1) == 1:
-        return torch.ops.aten.native_batch_norm_backward(*refs)
-    n, c = x.shape[:2]
-    hw = x.numel() // (n * c)
-    xf, gf = (x.float().reshape(n, c, hw), grad.float().reshape(n, c, hw))
-    mu = mean.float() if train else running_mean.float()
-    rs = rstd.float() if train else torch.rsqrt(running_var.float() + eps)
-    dot, sums = _cpu_float2_reduce(xf, gf, mu, original.dtype)
-    dx = dw = db = None
-    if mask[0]:
-        scale = rs * weight.float() if weight is not None else rs
-        correction = (
-            (xf - mu.reshape(1, c, 1)) * (dot * rs * rs / (n * hw)).reshape(1, c, 1)
-            + (sums / (n * hw)).reshape(1, c, 1)
-            if train
-            else 0
-        )
-        dx = ((gf - correction) * scale.reshape(1, c, 1)).reshape(x.shape)
-    if mask[1] and weight is not None:
-        dw = dot * rs
-    if mask[2]:
-        db = sums
-    return (dx, dw, db)
-
-
 class RecordCompute(TorchDispatchMode):
 
     def __init__(self):
@@ -243,7 +176,7 @@ def clone_inputs(case, needs_grad, reference=False):
     for i, x in enumerate(case.args):
         if isinstance(x, torch.Tensor):
             if reference:
-                x = utils.to_reference(x)
+                x = utils.to_reference(x, True)
             size = (
                 1
                 + x.storage_offset()
@@ -268,7 +201,7 @@ def assert_tree(actual, expected, reduce_dim=1):
         utils.gems_assert_close(
             actual,
             utils.to_reference(expected),
-            expected.dtype,
+            actual.dtype,
             reduce_dim=reduce_dim,
             equal_nan=True,
         )
@@ -282,27 +215,13 @@ def assert_tree(actual, expected, reduce_dim=1):
 
 
 def reference_inputs(op, case, differentiable):
-    refs = clone_inputs(case, differentiable, reference=True)
-    if utils.TO_CPU:
-        refs = tuple(
-            (
-                (
-                    x.float()
-                    if isinstance(x, torch.Tensor)
-                    and x.dtype in (torch.float16, torch.bfloat16)
-                    else x
-                )
-                for x in refs
-            )
-        )
-    return refs
+    # Match the wide-precision reference used by the forward/backward tests.
+    # In particular, do not emulate CUDA's intermediate FP16/BF16 rounding.
+    return clone_inputs(case, differentiable, reference=True)
 
 
 def reference_output(op, case, refs):
-    if utils.TO_CPU:
-        result = batch_norm_cpu_cuda_precision(case, refs)
-    else:
-        result = case.call(False, *refs, **case.kwargs)
+    result = case.call(False, *refs, **case.kwargs)
     mask = case.args[-1]
     result = tuple(
         (
@@ -316,10 +235,6 @@ def reference_output(op, case, refs):
             for (i, value) in enumerate(result)
         )
     )
-    if utils.TO_CPU:
-        return tuple(
-            (x.to(case.args[0].dtype) if x is not None else None for x in result)
-        )
     return result
 
 
@@ -345,11 +260,17 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
                 case, reference=torch.ops.aten.native_batch_norm_backward
             )
         recorder = RecordCompute()
+        if record:
+            # A cold Triton autotune clears its timing cache with Tensor.zero_().
+            # Record the operator's computation after compilation/tuning, rather
+            # than treating the tuning harness as native batch-norm arithmetic.
+            case.call(not dispatch, *inputs, **case.kwargs)
         with recorder if record else torch.no_grad():
             actual = case.call(not dispatch, *inputs, **case.kwargs)
         assert_tree(actual, expected, case.reduction_size)
         if record:
-            assert FORBIDDEN.isdisjoint(recorder.names), recorder.names
+            forbidden_calls = sorted(FORBIDDEN.intersection(recorder.names))
+            assert not forbidden_calls, f"Forbidden ATen calls: {forbidden_calls}"
     finally:
         if lib is not None:
             lib._destroy()
@@ -429,6 +350,25 @@ def test_dispatch_and_compute(dispatch, record):
         dispatch=dispatch,
         record=record,
     )
+
+
+@pytest.mark.batch_norm_backward
+@pytest.mark.batch_norm
+@pytest.mark.native_batch_norm_backward
+def test_compute_recording_still_rejects_native_arithmetic(monkeypatch):
+    original_call = Case.call
+
+    def call_with_native_add(self, candidate, *args, **kwargs):
+        result = original_call(self, candidate, *args, **kwargs)
+        if candidate:
+            # Keep numerical values unchanged so only the compute-path guard
+            # detects this deliberately injected native operation.
+            return (result[0] + 0, *result[1:])
+        return result
+
+    monkeypatch.setattr(Case, "call", call_with_native_add)
+    with pytest.raises(AssertionError, match="aten::add"):
+        test_dispatch_and_compute(False, True)
 
 
 @pytest.mark.batch_norm_backward
@@ -567,7 +507,17 @@ def test_native_batch_norm_backward_preserves_eval_statistics(
         1e-5,
         (True, True, True),
     )
-    expected = torch.ops.aten.native_batch_norm_backward(*args)
+    # Saved-statistics selection is a backend dispatch contract; retain the
+    # active device even in --ref=cpu mode, and only upcast the arithmetic.
+    ref_args = tuple(
+        (
+            arg.to(dtype=torch.float64 if utils.fp64_is_supported else torch.float32)
+            if isinstance(arg, torch.Tensor)
+            else arg
+        )
+        for arg in args
+    )
+    expected = torch.ops.aten.native_batch_norm_backward(*ref_args)
     actual = flag_gems.batch_norm_backward(*args)
     for got, want in zip(actual, expected):
         if want is None:
@@ -615,7 +565,17 @@ def test_native_batch_norm_backward_saved_statistics_follow_native_dispatch(
         1e-5,
         output_mask,
     )
-    expected = torch.ops.aten.native_batch_norm_backward(*args)
+    # Saved-statistics selection is a backend dispatch contract; retain the
+    # active device even in --ref=cpu mode, and only upcast the arithmetic.
+    ref_args = tuple(
+        (
+            arg.to(dtype=torch.float64 if utils.fp64_is_supported else torch.float32)
+            if isinstance(arg, torch.Tensor)
+            else arg
+        )
+        for arg in args
+    )
+    expected = torch.ops.aten.native_batch_norm_backward(*ref_args)
     actual = flag_gems.batch_norm_backward(*args)
     for got, want in zip(actual, expected):
         if want is None:

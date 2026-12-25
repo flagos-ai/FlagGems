@@ -29,11 +29,14 @@ Two architectures:
     non-divisible shapes, and trees the fused kernel cannot express.
 """
 
+import logging
+
 import torch
-import torch_npu  # noqa: F401
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------------- #
 # Kernels
@@ -588,6 +591,7 @@ def _run_fused(ops, dims, n, nh, nt, out_dtype):
 
 
 def linalg_multi_dot(tensors, out=None):
+    logger.debug("GEMS_ASCEND LINALG_MULTI_DOT")
     ts = list(tensors)
     n = len(ts)
     if n < 2:

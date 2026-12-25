@@ -20,7 +20,11 @@ rejected, matching ATen.  The body is the fp -> int conversion, which truncates
 towards zero by definition (see ``_foreach_unary_fused._real_value``).
 """
 
+import logging
+
 from ._foreach_unary_fused import OP_TRUNC, _run, _Spec
+
+logger = logging.getLogger(__name__)
 
 _SPEC = _Spec(
     OP_TRUNC,
@@ -33,6 +37,7 @@ _SPEC = _Spec(
 
 
 def foreach_trunc_(self):
+    logger.debug("GEMS_ASCEND FOREACH_TRUNC_")
     return _run(_SPEC, self, inplace=True)
 
 

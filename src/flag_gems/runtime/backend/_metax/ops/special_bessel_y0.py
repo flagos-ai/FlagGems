@@ -35,9 +35,13 @@ A bounded autotune over BLOCK/num_warps keeps the launch geometry portable
 across device families (the list is explicit, so per-call work stays constant).
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:
     from triton.language.extra import libdevice as _ld
@@ -321,6 +325,7 @@ def _out_dtype(dtype):
 
 
 def special_bessel_y0(*args, **kwargs):
+    logger.debug("GEMS_METAX SPECIAL_BESSEL_Y0")
     if args:
         x = args[0]
     else:

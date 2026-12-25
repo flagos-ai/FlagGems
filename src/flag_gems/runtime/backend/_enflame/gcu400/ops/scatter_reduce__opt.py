@@ -930,7 +930,7 @@ def _fallback_scatter_reduce(inp, dim, index, src, reduce, **kwargs):
     return result
 
 
-def scatter_reduce(
+def _scatter_reduce_forward(
     inp,
     dim,
     index,
@@ -942,7 +942,7 @@ def scatter_reduce(
     _use_product_lock=False,
     _product_grid_limit=None,
 ):
-    logger.debug("GEMS_ENFLAME SCATTER_REDUCE")
+    logger.debug("GEMS_ENFLAME_GCU400 SCATTER_REDUCE")
     if _should_canonicalize_5d(inp, dim, index, src, reduce):
         return _fallback_scatter_reduce(
             inp,
@@ -1087,6 +1087,37 @@ def scatter_reduce(
                 num_warps=8,
             )
     return out.to(inp.dtype)
+
+
+def scatter_reduce(
+    inp,
+    dim,
+    index,
+    src,
+    reduce,
+    *,
+    include_self=True,
+    _deduplicate_programs=False,
+    _use_product_lock=False,
+    _product_grid_limit=None,
+):
+    if _deduplicate_programs or _use_product_lock or _product_grid_limit is not None:
+        return _scatter_reduce_forward(
+            inp,
+            dim,
+            index,
+            src,
+            reduce,
+            include_self=include_self,
+            _deduplicate_programs=_deduplicate_programs,
+            _use_product_lock=_use_product_lock,
+            _product_grid_limit=_product_grid_limit,
+        )
+    return _generic_sr._scatter_autograd(
+        _scatter_reduce_forward,
+        [inp, src],
+        {"dim": dim, "index": index, "reduce": reduce, "include_self": include_self},
+    )
 
 
 # Reductions that the single-pass atomic kernel can carry. prod is excluded

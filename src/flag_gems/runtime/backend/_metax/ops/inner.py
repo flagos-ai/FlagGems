@@ -40,9 +40,13 @@ matrix units is measured, not assumed: the large fp16/bf16 GEMM path runs under
 a bounded autotune whose config space includes both formulations.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_LEAD = 8
 
@@ -790,6 +794,7 @@ def _launch_dot(a, b, out, K, mode):
 
 
 def inner(self, other):
+    logger.debug("GEMS_METAX INNER")
     a = self
     b = other
 

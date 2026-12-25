@@ -29,5 +29,5 @@ def logical_xor_func(x, y):
 
 
 def logical_xor(A, B):
-    logger.debug("GEMS_ENFLAME LOGICAL_XOR")
+    logger.debug("GEMS_ENFLAME_GCU300 LOGICAL_XOR")
     return logical_xor_func(A, B)

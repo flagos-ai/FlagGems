@@ -36,9 +36,13 @@ counts, other arities, mismatched classes) falls back to one lean launch per
 pair.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _NUM_WARPS = 4
@@ -556,6 +560,7 @@ def _launch_uniform(kernel, dtype, arity, args, n):
 
 
 def foreach_div_list_(self, other):
+    logger.debug("GEMS_METAX FOREACH_DIV_LIST_")
     if not isinstance(self, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")
     n_self = len(self)

@@ -145,13 +145,41 @@ def _lgamma_kernel(
     tl.store(A_ptr + offs, y.to(x.dtype), mask=mask)
 
 
+@triton.jit
+def _lgamma_out_kernel(
+    A_ptr,
+    Out_ptr,
+    n_elements,
+    F64: tl.constexpr,
+    LOWP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elements
+    x = tl.load(A_ptr + offs, mask=mask)
+    if F64:
+        xf = x.to(tl.float64)
+    else:
+        xf = x.to(tl.float32)
+    y = _lgamma_core(xf, F64, LOWP)
+    tl.store(Out_ptr + offs, y.to(x.dtype), mask=mask)
+
+
 def lgamma_(A):
+    logger.debug("GEMS_METAX LGAMMA_")
+    if not A.is_floating_point():
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type " f"{A.dtype}"
+        )
     n = A.numel()
     if n == 0:
         return A
     dtype = A.dtype
     f64 = dtype == torch.float64
-    lowp = (dtype == torch.float16) or (dtype == torch.bfloat16)
+    # The LOWP polynomial fit drifts by ~2 fp16 ulp on parts of the range,
+    # which exceeds the shared fp16 tolerance; keep the fp32 kernel path.
+    lowp = False
     BLOCK = 1024
     grid = (triton.cdiv(n, BLOCK),)
     _lgamma_kernel[grid](A, n, F64=f64, LOWP=lowp, BLOCK=BLOCK)
@@ -159,5 +187,24 @@ def lgamma_(A):
 
 
 def lgamma(A):
-    logging.debug("GEMS LGAMMA")
-    return torch.lgamma(A)
+    logger.debug("GEMS_METAX LGAMMA")
+    if not A.is_floating_point():
+        # Native lgamma promotes integral inputs to the default float dtype.
+        A = A.to(torch.get_default_dtype())
+    # The out-of-place variant must not call torch.lgamma: under
+    # flag_gems.use_gems (the perf harness' candidate dispatch) that call
+    # resolves back to this implementation and recurses until the stack
+    # overflows. Evaluate the same kernel into a fresh buffer instead.
+    out = torch.empty_like(A)
+    n = A.numel()
+    if n == 0:
+        return out
+    dtype = A.dtype
+    f64 = dtype == torch.float64
+    # The LOWP polynomial fit drifts by ~2 fp16 ulp on parts of the range,
+    # which exceeds the shared fp16 tolerance; keep the fp32 kernel path.
+    lowp = False
+    BLOCK = 1024
+    grid = (triton.cdiv(n, BLOCK),)
+    _lgamma_out_kernel[grid](A, out, n, F64=f64, LOWP=lowp, BLOCK=BLOCK)
+    return out

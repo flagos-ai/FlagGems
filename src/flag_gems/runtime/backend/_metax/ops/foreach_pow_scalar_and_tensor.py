@@ -31,10 +31,14 @@ exactly one kernel launch whose grid axis 1 carries the tensor index:
 Anything else falls back to one launch per tensor (flat or strided).
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _MAX_FUSED = 16
@@ -282,6 +286,7 @@ def _launch_deep(base, x, out):
 
 
 def foreach_pow_scalar_and_tensor(self, exponent):
+    logger.debug("GEMS_METAX FOREACH_POW_SCALAR_AND_TENSOR")
     exps = list(exponent)
     count = len(exps)
     if count == 0:

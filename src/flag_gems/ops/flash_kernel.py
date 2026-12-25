@@ -274,7 +274,7 @@ def keep(cfg, must_keep=None):
     w = cfg.num_warps
 
     # we always keep configurations in `must_keep`
-    return (BM, BN, w) in ((128, 32, 4), (128, 128, 8)) or (
+    return (BM, BN, w) in ((128, 32, 4), (128, 128, 8), (64, 16, 4), (64, 16, 8)) or (
         must_keep and cfg in must_keep
     )
 
@@ -763,13 +763,21 @@ def flash_fwd_splitkv_kernel_heur_block_k(args):
     return triton.next_power_of_2(args["d"])
 
 
+def flash_fwd_splitkv_kernel_heur_num_warps(args):
+    # MUSA miscompiles the 128-row split-KV tile with 4 warps (rows in the
+    # masked branch lose the row max); 8 warps compute it correctly.
+    if runtime.device.vendor_name == "mthreads" and args["d"] <= 128:
+        return 8
+    return 4
+
+
 @libentry()
 @triton.heuristics(
     values={
         "BLOCK_M": block_m_splitkv_heuristic_spec_args,
         "BLOCK_N": block_n_splitkv_heuristic_spec_args,
         "BLOCK_K": flash_fwd_splitkv_kernel_heur_block_k,
-        "num_warps": lambda args: 4,
+        "num_warps": flash_fwd_splitkv_kernel_heur_num_warps,
         "num_stages": lambda args: 3,
         "PRE_LOAD_V": lambda args: True,
         "IS_EVEN_MN": is_even_mn_spec_args,

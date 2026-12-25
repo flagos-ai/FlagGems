@@ -269,7 +269,7 @@ def softmax_impl(self, dim, half_to_float=False, out=None):
 
 
 def softmax(self, dim, half_to_float=False):
-    logger.debug("GEMS_TSINGMICRO SOFTMAX")
+    logger.debug("GEMS_TSINGMICRO_TX82 SOFTMAX")
 
     user_precision_priority = os.environ.get("TSM_SOFTMAX_PRECISION_MODE", None)
     # force to default mode unless the user explicitly opts into another mode

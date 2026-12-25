@@ -19,9 +19,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.deprecated.DSA.indexer_k_tiled import (
-    triton_lighting_indexer_k_tiled_interface,
-)
 
 from .torch_src.fp8_lighting_indexer import (
     ref_fp8_mqa_logits,  # , mqa_attn_return_logits_interface
@@ -188,7 +185,9 @@ def test_lighting_indexer_forward(
     )
 
     # Your operator implementation
-    your_output = triton_lighting_indexer_k_tiled_interface(q, kv, weights, ks, ke)
+    your_output = flag_gems.triton_lighting_indexer_k_tiled_interface(
+        q, kv, weights, ks, ke
+    )
 
     # Accuracy comparison
     assert_close_inf(your_output, ref_output, 1e-2)

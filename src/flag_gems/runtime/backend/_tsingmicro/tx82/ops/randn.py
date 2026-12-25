@@ -135,7 +135,7 @@ def randn_kernel(
 
 
 def randn(size, *, dtype=None, layout=None, device=None, pin_memory=None):
-    logger.debug("GEMS_TSINGMICRO RANDN (tle.dsa.tsingmicro.randn)")
+    logger.debug("GEMS_TSINGMICRO_TX82 RANDN (tle.dsa.tsingmicro.randn)")
     if dtype is None:
         dtype = torch.get_default_dtype()
     if device is None:
@@ -149,13 +149,15 @@ def randn(size, *, dtype=None, layout=None, device=None, pin_memory=None):
 
     # float64: DSA randn is float32-only; keep CPU for correctness.
     if dtype is torch.float64:
-        logger.debug("GEMS_TSINGMICRO RANDN f64 → CPU")
+        logger.debug("GEMS_TSINGMICRO_TX82 RANDN f64 → CPU")
         return _native_cpu_randn(size, dtype, device)
 
     # Small tensors: DSA launch + Box-Muller floor (~0.5ms) loses to CPU+H2D.
     if _should_cpu_fallback(N, device):
         logger.debug(
-            "GEMS_TSINGMICRO RANDN cpu fallback N=%s (max=%s)", N, _CPU_FALLBACK_MAX
+            "GEMS_TSINGMICRO_TX82 RANDN cpu fallback N=%s (max=%s)",
+            N,
+            _CPU_FALLBACK_MAX,
         )
         return _native_cpu_randn(size, dtype, device)
 
