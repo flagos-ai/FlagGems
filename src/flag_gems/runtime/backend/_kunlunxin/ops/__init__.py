@@ -1247,6 +1247,10 @@ from .upsample_nearest1d_backward import (  # noqa: F401
     upsample_nearest1d_backward_grad_input,
 )
 from .upsample_nearest2d import upsample_nearest2d
+from .upsample_nearest2d_backward import (
+    upsample_nearest2d_backward,
+    upsample_nearest2d_backward_grad_input,
+)
 from .upsample_nearest3d import upsample_nearest3d
 from .upsample_nearest3d_backward import (
     upsample_nearest3d_backward,
@@ -1329,6 +1333,49 @@ def _patch_upsample_lanczos2d_aa_ops_module():
 
 
 _patch_upsample_lanczos2d_aa_ops_module()
+
+_upsample_nearest2d_backward_ops_patched = False
+
+
+def _patch_upsample_nearest2d_backward_ops_module():
+    """Route ``flag_gems.ops.upsample_nearest2d_backward*`` to the vendor kernels.
+
+    ``SpecOpRegistrar`` only swaps the top-level ``flag_gems.<name>``, but the
+    master tests and benchmarks call ``flag_gems.ops.upsample_nearest2d_backward``
+    and ``flag_gems.ops.upsample_nearest2d_backward_grad_input`` directly.
+    """
+    global _upsample_nearest2d_backward_ops_patched
+    if _upsample_nearest2d_backward_ops_patched:
+        return
+    _upsample_nearest2d_backward_ops_patched = True
+
+    import importlib
+
+    _generic_module = importlib.import_module(
+        "flag_gems.ops.upsample_nearest2d_backward"
+    )
+    _generic_module.upsample_nearest2d_backward = upsample_nearest2d_backward
+    _generic_module.upsample_nearest2d_backward_grad_input = (
+        upsample_nearest2d_backward_grad_input
+    )
+    try:
+        import flag_gems
+    except ImportError:
+        return
+    if getattr(flag_gems, "ops", None) is not None:
+        setattr(
+            flag_gems.ops,
+            "upsample_nearest2d_backward",
+            upsample_nearest2d_backward,
+        )
+        setattr(
+            flag_gems.ops,
+            "upsample_nearest2d_backward_grad_input",
+            upsample_nearest2d_backward_grad_input,
+        )
+
+
+_patch_upsample_nearest2d_backward_ops_module()
 
 _lu_unpack_ops_patched = False
 
@@ -2558,6 +2605,8 @@ __all__ = [
     "upsample_nearest1d_backward",
     "upsample_nearest1d_backward_grad_input",
     "upsample_nearest2d",
+    "upsample_nearest2d_backward",
+    "upsample_nearest2d_backward_grad_input",
     "upsample_nearest3d",
     "upsample_nearest3d_backward",
     "upsample_nearest3d_backward_grad_input",
