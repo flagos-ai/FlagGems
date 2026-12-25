@@ -1262,6 +1262,7 @@ from .view_as_complex_copy import view_as_complex_copy  # noqa: F401
 from .view_as_real_copy import view_as_real_copy  # noqa: F401
 from .view_copy import view_copy
 from .vstack import vstack
+from .weight_int4pack_mm import weight_int4pack_mm  # noqa: F401
 from .weight_int8pack_mm import weight_int8pack_mm
 from .weight_norm import _weight_norm
 from .weightnorm import weight_norm_interface, weight_norm_interface_backward
@@ -2551,6 +2552,7 @@ __all__ = [
     "vector_norm",
     "view_copy",
     "vstack",
+    "weight_int4pack_mm",
     "weight_int8pack_mm",
     "weight_norm_interface",
     "weight_norm_interface_backward",
