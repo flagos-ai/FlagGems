@@ -28,6 +28,8 @@ gradient's ``reduce_dim`` (kH / C_out / N, as in
 ``test_convolution_backward_overrideable.py``) rather than a flat atol.
 """
 
+from contextlib import ExitStack
+
 import pytest
 import torch
 
@@ -148,8 +150,21 @@ def test_slow_conv2d_backward_dispatches_to_gems(caplog):
         [True, True, True],
     )
 
+    gems_op = flag_gems.ops._slow_conv2d_backward
+    registered_op = getattr(flag_gems, "_slow_conv2d_backward", gems_op)
+    logger_names = {
+        utils.gems_log_logger(gems_op),
+        utils.gems_log_logger(registered_op),
+    }
+    expected_markers = {
+        f"{utils.gems_log_prefix(gems_op)} _SLOW_CONV2D_BACKWARD",
+        f"{utils.gems_log_prefix(registered_op)} _SLOW_CONV2D_BACKWARD",
+    }
+
     caplog.clear()
-    with caplog.at_level("DEBUG", logger="flag_gems.ops._slow_conv2d_backward"):
+    with ExitStack() as stack:
+        for logger_name in logger_names:
+            stack.enter_context(caplog.at_level("DEBUG", logger=logger_name))
         # Tests must not call use_gems(); only_enable is the sanctioned
         # registration API and reaches the same registrar.
         previous_registrar = flag_gems.current_work_registrar
@@ -168,7 +183,7 @@ def test_slow_conv2d_backward_dispatches_to_gems(caplog):
             flag_gems.current_work_registrar = previous_registrar
             flag_gems.teardown_flaggems_logging()
 
-    assert "GEMS _SLOW_CONV2D_BACKWARD" in caplog.text
+    assert any(marker in caplog.text for marker in expected_markers)
     assert gi.device == gw.device == gb.device == inp.device
     utils.gems_assert_close(gi, ref_gi, dtype, reduce_dim=kernel_size[0])
     utils.gems_assert_close(gw, ref_gw, dtype, reduce_dim=weight_shape[0])
@@ -268,3 +283,224 @@ def test_slow_conv2d_backward_float64_exact():
         utils.gems_assert_close(
             got, expected, torch.float64, reduce_dim=kernel_size[0], atol=1e-12
         )
+
+
+# Regression for the dgrad halo sizing: W=57 is not a multiple of the dgrad
+# tile width (64), so the last tile's unmasked lanes have to stay inside the
+# zero-halo buffer.  Before the fix the kernel read past the end of that buffer
+# for the existing small stride-1 shapes as well.
+@pytest.mark.slow_conv2d_forward_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_slow_conv2d_backward_wide_stride1_halo(dtype):
+    shape, weight_shape = (2, 3, 57, 57), (4, 3, 3, 3)
+    kernel_size, stride, padding = [3, 3], [1, 1], [0, 0]
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(weight_shape, dtype=dtype, device=flag_gems.device)
+    grad_output = torch.randn(
+        (shape[0], weight_shape[0], 55, 55), dtype=dtype, device=flag_gems.device
+    )
+
+    res = flag_gems.ops._slow_conv2d_backward(
+        grad_output, inp, weight, kernel_size, stride, padding, [True, True, True]
+    )
+    ref = torch.ops.aten._slow_conv2d_backward.output_mask(
+        _reference_input(grad_output, True),
+        _reference_input(inp, True),
+        _reference_input(weight, True),
+        kernel_size,
+        stride,
+        padding,
+        [True, True, True],
+    )
+    reduce_dims = (kernel_size[0], weight_shape[0], shape[0])
+    for index, (got, expected, reduce_dim) in enumerate(zip(res, ref, reduce_dims)):
+        # grad_bias sums N*Ho*Wo = 6050 fp32 values; the default fp32 tolerance
+        # (atol=1e-4*reduce_dim, rtol=1.3e-6) is below the accumulation error
+        # for this reduction length.
+        atol = 5e-4 if index == 2 else 1e-4
+        utils.gems_assert_close(got, expected, dtype, reduce_dim=reduce_dim, atol=atol)
+
+
+# The Kunlunxin override short-circuits the empty paths; ATen and the generic
+# path return zeros for grad_weight/grad_bias when the batch is empty.
+@pytest.mark.slow_conv2d_forward_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="regression for Kunlunxin slow_conv2d_backward empty-input handling",
+)
+@pytest.mark.parametrize("call_form", ["positional", "out", "grad"])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_slow_conv2d_backward_empty_batch(dtype, call_form):
+    shape, weight_shape = (0, 3, 8, 8), (5, 3, 3, 3)
+    kernel_size, stride, padding = [3, 3], [1, 1], [1, 1]
+    inp = torch.empty(shape, dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(weight_shape, dtype=dtype, device=flag_gems.device)
+    grad_output = torch.empty(
+        (shape[0], weight_shape[0], 8, 8), dtype=dtype, device=flag_gems.device
+    )
+
+    ref = torch.ops.aten._slow_conv2d_backward.output_mask(
+        _reference_input(grad_output, True),
+        _reference_input(inp, True),
+        _reference_input(weight, True),
+        kernel_size,
+        stride,
+        padding,
+        [True, True, True],
+    )
+
+    if call_form == "positional":
+        res = flag_gems.ops._slow_conv2d_backward(
+            grad_output, inp, weight, kernel_size, stride, padding, [True, True, True]
+        )
+    else:
+        gi_out = torch.empty_like(inp)
+        # NaN sentinels detect padding/output lanes the kernels failed to write.
+        gw_out = torch.full_like(weight, float("nan"))
+        gb_out = torch.full(
+            (weight_shape[0],), float("nan"), dtype=dtype, device=flag_gems.device
+        )
+        if call_form == "out":
+            res = flag_gems.ops._slow_conv2d_backward(
+                grad_output,
+                inp,
+                weight,
+                kernel_size,
+                stride,
+                padding,
+                [True, True, True],
+                out0=gi_out,
+                out1=gw_out,
+                out2=gb_out,
+            )
+        else:
+            res = flag_gems.ops._slow_conv2d_backward(
+                grad_output,
+                inp,
+                weight,
+                kernel_size,
+                stride,
+                padding,
+                [True, True, True],
+                grad_input=gi_out,
+                grad_weight=gw_out,
+                grad_bias=gb_out,
+            )
+        assert res[0] is gi_out and res[1] is gw_out and res[2] is gb_out
+
+    gi, gw, gb = res
+    assert gi.shape == shape and gi.numel() == 0
+    assert not torch.isnan(gw).any()
+    assert not torch.isnan(gb).any()
+    reduce_dims = (kernel_size[0], weight_shape[0], shape[0])
+    for got, expected, reduce_dim in zip(res, ref, reduce_dims):
+        if got.numel() == 0:
+            assert got.shape == expected.shape
+            continue
+        utils.gems_assert_close(got, expected, dtype, reduce_dim=reduce_dim)
+
+
+# Zero spatial extent with padding keeps K = N*Ho*Wo positive while the input
+# has no elements.  The im2col gather must be skipped (an empty-input masked
+# load indexed before the buffer); grad_weight is zero and grad_bias still sums
+# grad_output.
+@pytest.mark.slow_conv2d_forward_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="regression for Kunlunxin slow_conv2d_backward empty-input handling",
+)
+@pytest.mark.parametrize(
+    "shape,weight_shape,kernel_size,stride,padding",
+    [
+        ((1, 2, 0, 0), (3, 2, 3, 3), [3, 3], [1, 1], [2, 2]),
+        ((1, 2, 0, 5), (3, 2, 1, 1), [1, 1], [1, 1], [1, 1]),
+        ((1, 2, 5, 0), (3, 2, 1, 1), [1, 1], [1, 1], [1, 1]),
+    ],
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_slow_conv2d_backward_zero_spatial_extent(
+    shape, weight_shape, kernel_size, stride, padding, dtype
+):
+    ho = (shape[2] + 2 * padding[0] - kernel_size[0]) // stride[0] + 1
+    wo = (shape[3] + 2 * padding[1] - kernel_size[1]) // stride[1] + 1
+    inp = torch.empty(shape, dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(weight_shape, dtype=dtype, device=flag_gems.device)
+    grad_output = torch.randn(
+        (shape[0], weight_shape[0], ho, wo), dtype=dtype, device=flag_gems.device
+    )
+
+    ref_grad_output = utils.to_reference(grad_output, True)
+    expected_gw = torch.zeros(
+        weight_shape, dtype=ref_grad_output.dtype, device=ref_grad_output.device
+    )
+    expected_gb = ref_grad_output.sum(dim=(0, 2, 3))
+
+    gi, gw, gb = flag_gems.ops._slow_conv2d_backward(
+        grad_output, inp, weight, kernel_size, stride, padding, [True, True, True]
+    )
+    assert gi.shape == shape and gi.numel() == 0
+    utils.gems_assert_close(gw, expected_gw, dtype, reduce_dim=weight_shape[0])
+    utils.gems_assert_close(gb, expected_gb, dtype, reduce_dim=shape[0])
+
+
+# The wrapper's two out-argument spellings (``out0/out1/out2`` for
+# ``output_mask_out`` and ``grad_input/grad_weight/grad_bias`` for
+# ``grad_input``) must both write into the caller buffers and return them.
+@pytest.mark.slow_conv2d_forward_backward
+@pytest.mark.parametrize("call_form", ["out", "grad"])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_slow_conv2d_backward_out_call_forms(call_form, dtype):
+    shape, weight_shape = (2, 3, 8, 8), (5, 3, 3, 3)
+    kernel_size, stride, padding = [3, 3], [1, 1], [1, 1]
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(weight_shape, dtype=dtype, device=flag_gems.device)
+    grad_output = torch.randn(
+        (shape[0], weight_shape[0], 8, 8), dtype=dtype, device=flag_gems.device
+    )
+
+    ref = torch.ops.aten._slow_conv2d_backward.output_mask(
+        _reference_input(grad_output, True),
+        _reference_input(inp, True),
+        _reference_input(weight, True),
+        kernel_size,
+        stride,
+        padding,
+        [True, True, True],
+    )
+
+    gi_out = torch.full_like(inp, float("nan"))
+    gw_out = torch.full_like(weight, float("nan"))
+    gb_out = torch.full(
+        (weight_shape[0],), float("nan"), dtype=dtype, device=flag_gems.device
+    )
+    if call_form == "out":
+        res = flag_gems.ops._slow_conv2d_backward(
+            grad_output,
+            inp,
+            weight,
+            kernel_size,
+            stride,
+            padding,
+            [True, True, True],
+            out0=gi_out,
+            out1=gw_out,
+            out2=gb_out,
+        )
+    else:
+        res = flag_gems.ops._slow_conv2d_backward(
+            grad_output,
+            inp,
+            weight,
+            kernel_size,
+            stride,
+            padding,
+            [True, True, True],
+            grad_input=gi_out,
+            grad_weight=gw_out,
+            grad_bias=gb_out,
+        )
+
+    assert res[0] is gi_out and res[1] is gw_out and res[2] is gb_out
+    reduce_dims = (kernel_size[0], weight_shape[0], shape[0])
+    for got, expected, reduce_dim in zip(res, ref, reduce_dims):
+        utils.gems_assert_close(got, expected, dtype, reduce_dim=reduce_dim)

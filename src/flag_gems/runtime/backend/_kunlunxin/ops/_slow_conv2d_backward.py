@@ -67,10 +67,7 @@ import torch
 import triton
 import triton.language as tl
 
-# The name pinned by the operator's dispatch test (it raises that logger to
-# DEBUG), and the vendor prefix is kept as a second line for the backend
-# logging convention.
-logger = logging.getLogger("flag_gems.ops._slow_conv2d_backward")
+logger = logging.getLogger(__name__)
 
 __all__ = ["_slow_conv2d_backward"]
 
@@ -114,6 +111,7 @@ def _got_kernel(
     a_ptr,
     GONUM,
     CO,
+    CO_PAD,
     K,
     HWOUT,
     WO,
@@ -131,14 +129,16 @@ def _got_kernel(
     r = k - n * HWOUT
     ho = r // WO
     wo = r - ho * WO
-    ok = (off < CO * K_PAD) & (co < CO) & (k < K)
+    ok = (off < CO_PAD * K_PAD) & (co < CO) & (k < K)
     # Clamped, unmasked load: a 1-D gather is exact here, and every out-of-range
     # lane is discarded by the trailing ``tl.where``.
     addr = n * SGO_N + co * SGO_CO + ho * SGO_HO + wo * SGO_WO
     addr = tl.minimum(tl.maximum(addr, 0), GONUM - 1)
     v = tl.load(go_ptr + addr)
+    # Rows past ``CO`` are written as explicit zeros so the later mask-free GEMM
+    # never feeds uninitialized padding into the matrix unit.
     v = tl.where(ok, v, 0.0)
-    tl.store(a_ptr + off, v, mask=off < CO * K_PAD)
+    tl.store(a_ptr + off, v, mask=off < CO_PAD * K_PAD)
 
 
 # --------------------------------------------------------------------------- #
@@ -208,14 +208,37 @@ def _im2col_kernel(
 
 
 # --------------------------------------------------------------------------- #
+# 2a. empty-input im2col: zero rows plus the reserved all-ones bias column
+#
+# When the conv input has no elements (``H == 0`` or ``W == 0``, e.g. padding
+# keeps a positive output size) there is nothing to gather.  The rows are still
+# materialised as zeros so the mask-free GEMMs stay in bounds, and the reserved
+# ``GB_COL`` lane stays 1.0 so ``grad_bias`` still reduces ``grad_output``.
+# --------------------------------------------------------------------------- #
+@triton.jit
+def _empty_im2col_kernel(
+    b_ptr,
+    TOTAL,
+    CIKK_PAD,
+    GB_COL,
+    BLOCK: tl.constexpr,
+):
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    j = off - (off // CIKK_PAD) * CIKK_PAD
+    v = tl.where(j == GB_COL, 1.0, 0.0).to(b_ptr.dtype.element_ty)
+    tl.store(b_ptr + off, v, mask=off < TOTAL)
+
+
+# --------------------------------------------------------------------------- #
 # 2b. dgrad prep: grad_output -> zero-halo buffer [N, C_out_pad, Hp*Wp]
 #
 # grad_input[ih] sums grad_output[oh = ih + pad - kh] over every tap, so with
 # stride 1 the whole dgrad is a set of affine taps on one halo-padded copy of
 # grad_output: every out-of-range tap lands in the zero halo, which is what lets
 # the dgrad operands stay mask-free (a masked or clamped dot operand does not
-# lower correctly here).  ``Hp = H_out + 2*(kh-1)`` (same for ``Wp``) covers
-# every ``oh + kh - 1`` an in-range ``(ih, kh)`` pair can produce.
+# lower correctly here).  ``Hp = H_out + 2*(kh-1)`` covers every ``oh + kh - 1``
+# an in-range ``(ih, kh)`` pair can produce; ``Wp`` adds tail slack for the
+# unmasked tile loads in ``_gi_dot_kernel`` (see ``_launch_gi_dot``).
 # --------------------------------------------------------------------------- #
 @triton.jit
 def _go_pad_kernel(
@@ -624,6 +647,35 @@ def _gb_kernel(
 
 
 # --------------------------------------------------------------------------- #
+# 6. zero-fill for outputs of a degenerate empty request
+# --------------------------------------------------------------------------- #
+@triton.jit
+def _zero_kernel(
+    out_ptr,
+    NUMEL,
+    BLOCK: tl.constexpr,
+):
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tl.store(
+        out_ptr + off,
+        tl.zeros([BLOCK], dtype=out_ptr.dtype.element_ty),
+        mask=off < NUMEL,
+    )
+
+
+def _fill_zero(out):
+    """Zero ``out`` on device (used when an empty input short-circuits a path)."""
+    numel = out.numel()
+    if numel > 0:
+        _zero_kernel[(triton.cdiv(numel, _PREP_BLOCK),)](
+            out,
+            numel,
+            BLOCK=_PREP_BLOCK,
+            num_warps=4,
+        )
+
+
+# --------------------------------------------------------------------------- #
 # host wrapper
 # --------------------------------------------------------------------------- #
 def _slow_conv2d_backward(
@@ -643,7 +695,6 @@ def _slow_conv2d_backward(
     out2=None,
 ):
     logger.debug("GEMS_KUNLUNXIN _SLOW_CONV2D_BACKWARD")
-    logger.debug("GEMS _SLOW_CONV2D_BACKWARD")
     for t, nm in ((grad_output, "grad_output"), (self, "self"), (weight, "weight")):
         if not isinstance(t, torch.Tensor):
             raise RuntimeError(f"_slow_conv2d_backward: {nm} must be a Tensor")
@@ -739,6 +790,7 @@ def _slow_conv2d_backward(
     if (mw or mb) and CO > 0 and K > 0:
         a_buf = _launch_got(grad_output, CO, K, HWOUT, WO, co_pad, k_pad)
 
+    did_gw = did_gb = False
     if mw and CO > 0 and CI > 0 and K > 0:
         # grad_bias rides on the grad_weight GEMM's reserved ones column.
         _launch_gw(
@@ -764,6 +816,8 @@ def _slow_conv2d_backward(
             cikk_pad,
             gb_col,
         )
+        did_gw = True
+        did_gb = mb
     elif mb and a_buf is not None:
         # Bias-only request: the grad_weight GEMM (which carries the fused bias)
         # is not launched, so reduce the materialised grad_output rows directly.
@@ -775,8 +829,16 @@ def _slow_conv2d_backward(
             BLOCK_K=256,
             num_warps=4,
         )
+        did_gb = True
 
-    if mi and H > 0 and W > 0:
+    if mw and not did_gw and gw.numel() > 0:
+        # Empty batch (``K == 0``): ATen and the generic path return zeros, not
+        # the uninitialized contents of the accumulation buffer.
+        _fill_zero(gw)
+    if mb and not did_gb and gb.numel() > 0:
+        _fill_zero(gb)
+
+    if mi and CO > 0 and N > 0 and H > 0 and W > 0 and CI > 0:
         if sh == 1 and sw == 1 and not is64:
             _launch_gi_dot(
                 grad_output,
@@ -816,6 +878,10 @@ def _slow_conv2d_backward(
                 pw,
                 is64,
             )
+    elif mi and CO == 0 and gi.numel() > 0:
+        # No output channels means every gradient input element is a sum over an
+        # empty reduction axis.
+        _fill_zero(gi)
 
     return (gi, gw, gb)
 
@@ -832,6 +898,7 @@ def _launch_got(grad_output, CO, K, HWOUT, WO, co_pad, k_pad):
         a_buf,
         grad_output.numel(),
         CO,
+        co_pad,
         K,
         HWOUT,
         WO,
@@ -881,35 +948,49 @@ def _launch_gw(
     nblk = k_pad // _BLOCK_K
 
     # ---- conv input -> im2col [k_pad, cikk_pad] -----------------------------
-    x_sn, x_sc, x_sh, x_sw = self.stride()
     b_elems = k_pad * cikk_pad
     b_buf = torch.empty(b_elems, dtype=dt, device=dev)
-    _im2col_kernel[(triton.cdiv(b_elems, _PREP_BLOCK),)](
-        self,
-        b_buf,
-        self.numel(),
-        K,
-        HWOUT,
-        WO,
-        H,
-        W,
-        CIKK,
-        x_sn,
-        x_sc,
-        x_sh,
-        x_sw,
-        k_pad,
-        cikk_pad,
-        gb_col,
-        kh * kw,
-        kw,
-        sh,
-        sw,
-        ph,
-        pw,
-        BLOCK=_PREP_BLOCK,
-        num_warps=4,
-    )
+    if self.numel() > 0:
+        x_sn, x_sc, x_sh, x_sw = self.stride()
+        _im2col_kernel[(triton.cdiv(b_elems, _PREP_BLOCK),)](
+            self,
+            b_buf,
+            self.numel(),
+            K,
+            HWOUT,
+            WO,
+            H,
+            W,
+            CIKK,
+            x_sn,
+            x_sc,
+            x_sh,
+            x_sw,
+            k_pad,
+            cikk_pad,
+            gb_col,
+            kh * kw,
+            kw,
+            sh,
+            sw,
+            ph,
+            pw,
+            BLOCK=_PREP_BLOCK,
+            num_warps=4,
+        )
+    else:
+        # Zero spatial extent: there is no element to gather and an unmasked
+        # load would index before the (empty) input buffer.  Emit zero rows and
+        # keep the reserved all-ones column so grad_bias still reduces
+        # grad_output.
+        _empty_im2col_kernel[(triton.cdiv(b_elems, _PREP_BLOCK),)](
+            b_buf,
+            b_elems,
+            cikk_pad,
+            gb_col,
+            BLOCK=_PREP_BLOCK,
+            num_warps=4,
+        )
 
     # ---- split-K partition --------------------------------------------------
     grid_mn = (co_pad // _BLOCK_M) * (cikk_pad // _BLOCK_N)
@@ -978,8 +1059,13 @@ def _launch_gi_dot(
     """grad_input as a stride-1 dgrad GEMM over a zero-halo grad_output copy."""
     dev = grad_output.device
     dt = grad_output.dtype
+    block_hw = min(max(32, _next_pow2(W)), 128)
+    # The dgrad tile loads the whole ``iw`` tile unmasked, so the halo needs
+    # slack for the out-of-range lanes of a partial last tile, not just the
+    # ``[0, W)`` span covered by the valid taps.
+    iw_tile = triton.cdiv(W, block_hw) * block_hw
     hp = HO + 2 * (kh - 1)
-    wp = WO + 2 * (kw - 1)
+    wp = max(WO + 2 * (kw - 1), pw + kw - 1 + iw_tile)
     ci_pad = triton.cdiv(CI, _BLOCK_M) * _BLOCK_M
 
     # ---- zero-halo copy of grad_output: [N, co_pad, hp*wp] ------------------
@@ -1030,7 +1116,6 @@ def _launch_gi_dot(
     )
 
     # ---- one dgrad tile per (output row, channel slice) ---------------------
-    block_hw = min(max(32, _next_pow2(W)), 128)
     gi_sn, gi_sc, gi_sh, gi_sw = gi.stride()
     _gi_dot_kernel[(triton.cdiv(W, block_hw), N * H, triton.cdiv(CI, _BLOCK_M))](
         wt,
@@ -1121,12 +1206,3 @@ def _launch_gi_fma(
         BLOCK_HW=block_hw,
         num_warps=4,
     )
-
-
-# ``flag_gems.ops.<name>`` is resolved by attribute and the backend package is
-# what the runtime registrar rewrites, so mirror the replacement on the
-# ``flag_gems.ops`` namespace as well (``sys.modules`` avoids the start-up
-# import cycle).
-_gems_ops = __import__("sys").modules.get("flag_gems.ops")
-if _gems_ops is not None:
-    setattr(_gems_ops, "_slow_conv2d_backward", _slow_conv2d_backward)
