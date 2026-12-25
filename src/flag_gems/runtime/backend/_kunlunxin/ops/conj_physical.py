@@ -16,7 +16,7 @@ import logging
 
 import torch
 
-from ._conj import _conj
+from ._conj import _conj_materialize
 from .conj_physical_backward_ import conj_physical_backward_
 from .resolve_conj import resolve_conj
 
@@ -43,7 +43,7 @@ def _conj_physical_impl(input: torch.Tensor) -> torch.Tensor:
     # bit first, since torch.view_as_real() (used by _conj) rejects unresolved
     # conj views. resolve_conj() is a no-op when the bit is not set.
     input = resolve_conj(input)
-    return _conj(input)
+    return _conj_materialize(input)
 
 
 def conj_physical(input: torch.Tensor) -> torch.Tensor:

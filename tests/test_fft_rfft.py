@@ -58,9 +58,9 @@ def test_fft_rfft(case):
     torch.manual_seed(0)
     inp = torch.randn(shape, dtype=dtype, device=DEVICE)
     ref_inp = utils.to_reference(inp)
-    if IS_ASCEND and dtype == torch.float16:
-        # torch_npu's aten.fft_rfft rejects Half ("Unsupported dtype Half"),
-        # so take the fp32 CPU reference the --ref cpu lane uses.
+    if (IS_ASCEND or flag_gems.vendor_name == "enflame") and dtype == torch.float16:
+        # torch_npu / torch_gcu's aten.fft_rfft rejects Half ("Unsupported dtype
+        # Half"), so take the fp32 CPU reference the --ref cpu lane uses.
         ref_inp = inp.cpu().float()
     elif utils.TO_CPU and dtype == torch.float16:
         ref_inp = ref_inp.float()
@@ -117,6 +117,8 @@ def _real(shape, dtype=torch.float32, seed=0):
 
 def _ref_rfft(inp, **kwargs):
     ref_inp = utils.to_reference(inp)
+    if flag_gems.vendor_name == "enflame" and inp.dtype == torch.float16:
+        ref_inp = inp.cpu().float()
     if utils.TO_CPU and inp.dtype == torch.float16:
         ref_inp = ref_inp.float()
     if flag_gems.vendor_name == "ascend":

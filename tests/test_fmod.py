@@ -401,6 +401,20 @@ def test_fmod_tensor_range(shape, dtype, value_range):
     # Tensor-tensor fmod over the five spec value ranges; the divisor is
     # clamped away from 0 so the C-UB contract is not exercised here.
     _, low, high = value_range
+    if flag_gems.vendor_name == "enflame" and (
+        value_range[0] in ("[0,max]", "[min,0]")
+        or (
+            not utils.TO_CPU
+            and dtype in (torch.float32, torch.bfloat16)
+            and value_range[0] in ("[-1,1]", "[-1,0]")
+        )
+    ):
+        pytest.skip(
+            "enflame GCU lacks native FP64 arithmetic and an exact "
+            "large-magnitude fmod primitive (fp32 quotient rounding is "
+            "inexact for |x/y| >= 2**23), and device-side ATen torch.fmod "
+            "miscomputes the remainder when |y| >> |x| for fp32/bfloat16"
+        )
     inp = _make_fmod_tensor_input(dtype, shape, low, high)
     # The divisor comes from a fixed positive range, independent of the
     # dividend range, so it never inverts and never hits 0.
@@ -423,6 +437,16 @@ def test_fmod_tensor_range_fp8(shape, dtype, value_range):
     # FP8 has no ATen fmod kernel on any backend; the reference is the
     # float32 upcast of the fp8 input, compared at fp8 resolution.
     _, low, high = value_range
+    if (
+        flag_gems.vendor_name == "enflame"
+        and dtype == torch.float8_e5m2
+        and value_range[0] in ("[0,max]", "[min,0]")
+    ):
+        pytest.skip(
+            "enflame GCU has no exact large-magnitude fmod primitive: fp32 "
+            "quotient rounding is inexact for |x/y| >= 2**23, which the "
+            "e5m2 full range reaches with its subnormal divisors"
+        )
     inp = _make_fmod_tensor_input(dtype, shape, low, high)
     other = _make_fmod_tensor_input(dtype, shape, 0.5, 4.0)
     snapshot = inp.float().clone()

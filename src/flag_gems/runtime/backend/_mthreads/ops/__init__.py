@@ -271,7 +271,7 @@ from .mul import mul, mul_
 from .multiply_ import multiply_
 from .mvlgamma import mvlgamma
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
-from .new_zeros import new_zeros
+from .new_zeros import new_zeros, new_zeros_out
 from .nll_loss2d import nll_loss2d
 from .nonzero_numpy import nonzero_numpy
 from .norm import norm, norm_scalar, norm_scalaropt_dim
@@ -636,6 +636,7 @@ __all__ = [
     "nanmedian_out",
     "native_layer_norm",
     "new_zeros",
+    "new_zeros_out",
     "nll_loss2d",
     "nonzero_numpy",
     "norm",
