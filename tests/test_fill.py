@@ -245,6 +245,296 @@ def test_fill_tensor_double_backward(value_device, inplace):
     utils.gems_assert_equal(actual, expected)
 
 
+@pytest.mark.fill_backward
+@pytest.mark.fill_backward_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "inplace",
+    [
+        pytest.param(False, marks=pytest.mark.fill_backward, id="outplace"),
+        pytest.param(True, marks=pytest.mark.fill_backward_, id="inplace"),
+    ],
+)
+def test_fill_backward_large_two_stage_value_grad(dtype, inplace):
+    """n=16384 covers the two-stage TLE value-grad branch (n % 4096 == 0)."""
+    n = 16384
+    inp = torch.randn((n,), device=flag_gems.device, dtype=dtype)
+    grad = torch.ones_like(inp)
+    ref = utils.to_reference(inp.detach(), False).requires_grad_()
+    actual = inp.detach().requires_grad_()
+    ref_grad = utils.to_reference(grad, False)
+    value = torch.tensor(2.0, device=flag_gems.device, dtype=dtype, requires_grad=True)
+    ref_value = utils.to_reference(value.detach(), False).requires_grad_()
+    native_input = ref.clone() if inplace else ref
+    gems_input = actual.clone() if inplace else actual
+    native_result = (
+        native_input.fill_(ref_value)
+        if inplace
+        else torch.fill(native_input, ref_value)
+    )
+    gems_result = (
+        flag_gems.fill_tensor_(gems_input, value)
+        if inplace
+        else flag_gems.fill_tensor(gems_input, value)
+    )
+    expected = torch.autograd.grad(native_result, (ref, ref_value), ref_grad)
+    result = torch.autograd.grad(gems_result, (actual, value), grad)
+    utils.gems_assert_equal(result[0], expected[0])
+    utils.gems_assert_close(result[1], expected[1], dtype)
+
+
+@pytest.mark.fill_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin fill zero-grad backward implementation",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("shape", [(), (1,), (1, 1), (3, 4), (16384,)])
+def test_fill_backward_zero_grad_is_private(shape, dtype):
+    """Returned zero gradient is fresh and writable, never a shared scalar view."""
+    leaf = torch.randn(shape, device=flag_gems.device, dtype=dtype, requires_grad=True)
+    value = torch.tensor(2.0, device=flag_gems.device, dtype=dtype, requires_grad=True)
+    out = flag_gems.fill_tensor(leaf, value)
+    (grad_input,) = torch.autograd.grad(out, leaf, torch.ones_like(out))
+    utils.gems_assert_equal(
+        grad_input, utils.to_reference(torch.zeros_like(grad_input), False)
+    )
+    # In-place gradient scaling/clipping must work (a stride-0 expanded view
+    # would raise here) ...
+    grad_input.mul_(0.5)
+    grad_input.add_(1.0)
+    # ... and must not corrupt any zero gradient returned by a later fill.
+    leaf2 = torch.randn(shape, device=flag_gems.device, dtype=dtype, requires_grad=True)
+    out2 = flag_gems.fill_tensor(leaf2, value)
+    (grad_input2,) = torch.autograd.grad(out2, leaf2, torch.ones_like(out2))
+    utils.gems_assert_equal(
+        grad_input2, utils.to_reference(torch.zeros_like(grad_input2), False)
+    )
+
+
+@pytest.mark.fill_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin fill zero-grad backward implementation",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("shape", [(), (1,), (1, 1)])
+def test_fill_backward_single_element_accumulation_no_crosstalk(shape, dtype):
+    """Accumulating into leaf.grad must not poison subsequent fill backward."""
+    leaf = torch.randn(shape, device=flag_gems.device, dtype=dtype, requires_grad=True)
+    value = torch.tensor(2.0, device=flag_gems.device, dtype=dtype, requires_grad=True)
+    out = flag_gems.fill_tensor(leaf, value)
+    out.backward(torch.ones_like(out))
+    utils.gems_assert_equal(
+        leaf.grad, utils.to_reference(torch.zeros_like(leaf.detach()), False)
+    )
+    # Accumulate a nonzero gradient in place into the same leaf.
+    (leaf * 4.0).sum().backward()
+    utils.gems_assert_equal(
+        leaf.grad, utils.to_reference(torch.full_like(leaf.detach(), 4.0), False)
+    )
+    fresh = torch.randn(shape, device=flag_gems.device, dtype=dtype, requires_grad=True)
+    out2 = flag_gems.fill_tensor(fresh, value)
+    out2.backward(torch.ones_like(out2))
+    utils.gems_assert_equal(
+        fresh.grad, utils.to_reference(torch.zeros_like(fresh.detach()), False)
+    )
+
+
+@pytest.mark.fill_backward
+@pytest.mark.fill_backward_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin lazy negative view handling",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("shape", [(1,), (3, 4), (16384,)])
+@pytest.mark.parametrize(
+    "inplace",
+    [
+        pytest.param(False, marks=pytest.mark.fill_backward, id="outplace"),
+        pytest.param(True, marks=pytest.mark.fill_backward_, id="inplace"),
+    ],
+)
+def test_fill_backward_negative_view_grad_output(dtype, shape, inplace):
+    if not hasattr(torch, "_neg_view"):
+        pytest.skip("torch._neg_view is unavailable")
+    numel = 1
+    for dim in shape:
+        numel *= dim
+    # Lazy negative view: logically -1 everywhere although the storage is +1.
+    grad = torch._neg_view(torch.ones(shape, device=flag_gems.device, dtype=dtype))
+    value = torch.tensor(2.0, device=flag_gems.device, dtype=dtype, requires_grad=True)
+    actual = torch.randn(shape, device=flag_gems.device, dtype=dtype).requires_grad_()
+    target = actual.clone() if inplace else actual
+    out = (
+        flag_gems.fill_tensor_(target, value)
+        if inplace
+        else flag_gems.fill_tensor(actual, value)
+    )
+    result = torch.autograd.grad(out, (actual, value), grad)
+    expected_value = utils.to_reference(
+        torch.tensor(-float(numel), device=flag_gems.device, dtype=dtype), False
+    )
+    utils.gems_assert_equal(
+        result[0], utils.to_reference(torch.zeros_like(actual), False)
+    )
+    utils.gems_assert_close(result[1], expected_value, dtype)
+
+
+@pytest.mark.fill_backward
+@pytest.mark.fill_backward_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin lazy negative view handling",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("inplace", [False, True])
+def test_fill_backward_noncontiguous_negative_view_grad_output(dtype, inplace):
+    if not hasattr(torch, "_neg_view"):
+        pytest.skip("torch._neg_view is unavailable")
+    shape = (4, 4096)
+    # Transposed storage so the negated view is non-contiguous.
+    base = torch.ones(tuple(reversed(shape)), device=flag_gems.device, dtype=dtype).T
+    grad = torch._neg_view(base)
+    assert not grad.is_contiguous()
+    value = torch.tensor(2.0, device=flag_gems.device, dtype=dtype, requires_grad=True)
+    actual = torch.randn(shape, device=flag_gems.device, dtype=dtype).requires_grad_()
+    target = actual.clone() if inplace else actual
+    out = (
+        flag_gems.fill_tensor_(target, value)
+        if inplace
+        else flag_gems.fill_tensor(actual, value)
+    )
+    result = torch.autograd.grad(out, (actual, value), grad)
+    expected_value = utils.to_reference(
+        torch.tensor(-float(shape[0] * shape[1]), device=flag_gems.device, dtype=dtype),
+        False,
+    )
+    utils.gems_assert_equal(
+        result[0], utils.to_reference(torch.zeros_like(actual), False)
+    )
+    utils.gems_assert_close(result[1], expected_value, dtype)
+
+
+@pytest.mark.fill_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin lazy negative view handling",
+)
+def test_fill_backward_conj_imag_grad_output():
+    if not hasattr(torch, "_neg_view"):
+        pytest.skip("_neg_view / lazy negative view is unavailable")
+    z = torch.randn((4, 8), dtype=torch.complex64, device=flag_gems.device)
+    grad = z.conj().imag
+    assert grad.is_neg()
+    expected_value = utils.to_reference(-z.imag.cpu().sum().to(flag_gems.device), False)
+    value = torch.tensor(
+        2.0, device=flag_gems.device, dtype=torch.float32, requires_grad=True
+    )
+    actual = torch.randn(
+        (4, 8), device=flag_gems.device, dtype=torch.float32
+    ).requires_grad_()
+    out = flag_gems.fill_tensor(actual, value)
+    result = torch.autograd.grad(out, (actual, value), grad)
+    utils.gems_assert_equal(
+        result[0], utils.to_reference(torch.zeros_like(actual), False)
+    )
+    utils.gems_assert_close(result[1], expected_value, torch.float32)
+
+
+@pytest.mark.fill_backward
+@pytest.mark.fill_backward_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin in-place autograd validation",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("tensor_value", [False, True])
+@pytest.mark.parametrize("view", [False, True])
+def test_fill_inplace_leaf_rejected_before_mutation(dtype, tensor_value, view):
+    inp = torch.randn((4, 3), device=flag_gems.device, dtype=dtype)
+    inp.requires_grad_()
+    before = utils.to_reference(inp.detach(), False).clone()
+    target = inp[:2] if view else inp
+    if tensor_value:
+        value = torch.tensor(2.0, device=flag_gems.device, dtype=dtype)
+        call = lambda: flag_gems.fill_tensor_(target, value)
+    else:
+        call = lambda: flag_gems.fill_scalar_(target, 2.0)
+    match = "view of a leaf Variable" if view else "a leaf Variable that requires grad"
+    with pytest.raises(RuntimeError, match=match):
+        call()
+    utils.gems_assert_equal(inp.detach(), before)
+
+
+@pytest.mark.fill_backward
+@pytest.mark.fill_backward_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin non-differentiable fill input handling",
+)
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64, torch.bool])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_fill_non_differentiable_input_with_grad_value(dtype, inplace):
+    inp = torch.ones((3, 4), device=flag_gems.device, dtype=dtype)
+    before = utils.to_reference(inp, False).clone()
+    expected = torch.full_like(before, True if dtype == torch.bool else 2)
+    value = torch.tensor(
+        2.0, device=flag_gems.device, dtype=torch.float32, requires_grad=True
+    )
+    if inplace:
+        out = flag_gems.fill_tensor_(inp, value)
+        assert out is inp
+        utils.gems_assert_equal(inp, expected)
+    else:
+        out = flag_gems.fill_tensor(inp, value)
+        utils.gems_assert_equal(out, expected)
+        utils.gems_assert_equal(inp, before)
+    assert not out.requires_grad
+
+
+@pytest.mark.fill_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin fill backward needs_input_grad handling",
+)
+@pytest.mark.parametrize("shape", [(0,), (3, 4), (16384,)])
+def test_fill_backward_value_only_grad(shape):
+    inp = torch.ones(shape, device=flag_gems.device)
+    value = torch.tensor(2.0, device=flag_gems.device, requires_grad=True)
+    out = flag_gems.fill_tensor(inp, value)
+    assert out.requires_grad
+    expected = utils.to_reference(
+        torch.tensor(float(inp.numel()), device=flag_gems.device), False
+    )
+    (result,) = torch.autograd.grad(out, value, torch.ones_like(out))
+    utils.gems_assert_equal(result, expected)
+
+
+@pytest.mark.fill_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin fill backward needs_input_grad handling",
+)
+@pytest.mark.parametrize("shape", [(0,), (3, 4), (16384,)])
+def test_fill_backward_input_only_grad_skips_value(shape, monkeypatch):
+    import flag_gems.runtime.backend._kunlunxin.ops.fill as fill_impl
+
+    def _unexpected_value_gradient(*args, **kwargs):
+        raise AssertionError("_value_gradient must be skipped when value needs no grad")
+
+    monkeypatch.setattr(fill_impl, "_value_gradient", _unexpected_value_gradient)
+    inp = torch.ones(shape, device=flag_gems.device)
+    inp.requires_grad_()
+    value = torch.tensor(2.0, device=flag_gems.device)
+    out = flag_gems.fill_tensor(inp, value)
+    (result,) = torch.autograd.grad(out, inp, torch.ones_like(out))
+    utils.gems_assert_equal(
+        result, utils.to_reference(torch.zeros_like(inp.detach()), False)
+    )
+
+
 FILL_SLICE_CASES = [
     # (shape, slice)
     ((4, 128), (slice(None), slice(64, None))),

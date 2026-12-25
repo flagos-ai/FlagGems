@@ -204,11 +204,15 @@ def _vg_launch(inp, out, n, block, device):
     dkey = (device, inp.dtype, out.dtype, block)
     launch = _VG_LAUNCHERS.get(dkey)
     if launch is None:
+        # The JIT launch above already ran the kernel on this first call; bind
+        # the flat launcher and return instead of falling through and launching
+        # the same reduction a second time.
         kernel = _fill_value_grad_kernel[(1,)](inp, out, n, block)
         key = (inp.dtype, out.dtype, block)
         _VG_FLAT_LAUNCHERS.bind(_fill_value_grad_kernel, key, kernel, (1,))
         launch, _ = _VG_FLAT_LAUNCHERS.acquire(_fill_value_grad_kernel, key)
         _VG_LAUNCHERS[dkey] = launch
+        return
     launch(_VG_DRIVER.get_current_stream(device), inp.data_ptr(), out.data_ptr(), n)
 
 
@@ -240,6 +244,17 @@ def _fill_value_grad_on_device(grad_output, n, device, device_index):
 
 
 def _fill_value_grad(grad_output):
+    if grad_output.is_neg():
+        # A lazy negative view (`torch._neg_view`, `conj().imag`) can report a
+        # contiguous layout while its storage still holds the un-negated
+        # values, so every sum path below would read the wrong sign from
+        # `data_ptr()`.  Materialise the logical tensor first.  Use the backend
+        # neg kernel rather than generic `resolve_neg`: the latter's bf16 path
+        # fails to compile on XPU (`TritonXPUDtypeConvert`), while this tuned
+        # kernel handles all floating dtypes and strided views.
+        from .neg import neg_func as _negate
+
+        grad_output = _negate(grad_output)
     n = grad_output.numel()
     if (
         n < 2
@@ -278,26 +293,32 @@ class _GradSum(torch.autograd.Function):
 # ---------------------------------------------------------------------------
 # Zero gradient of the input (`d self = 0` for both fill variants).
 #
-# ATen materialises this with a full-size `zeros_like`, which is one more kernel
-# of the same size as the gradient: 4.7us at 64x64 but 20us for 16.7M fp16
-# elements -- half of the whole native backward.  The value is constant, so a
-# cached device scalar broadcast to the gradient's shape (`expand_as` is pure
-# metadata, no kernel, no allocation) is exactly the same tensor numerically.
-# torch's AccumulateGrad materialises its own contiguous copy when a `.backward()`
-# actually accumulates (verified on this stack: x.grad comes back contiguous and
-# the cached scalar is left untouched), so sharing the scalar across calls is
-# safe; `torch.autograd.grad` just hands the view back.
+# Return a fresh writable zero tensor per backward call, as ATen does.  A
+# cached scalar expanded to `grad_output`'s shape is unsafe: for 1-element
+# leaves (`()`, `(1,)`, `(1, 1)`) the expansion has no internal overlap, so
+# AccumulateGrad can install the view directly as `x.grad` and a later
+# `.backward()` accumulation mutates the cached scalar in place; for larger
+# tensors `torch.autograd.grad` hands back a stride-0 view that rejects
+# in-place gradient scaling/clipping.
 # ---------------------------------------------------------------------------
-_ZERO_GRAD_CACHE = {}
 
 
-def _zero_grad_like(grad_output):
-    key = (grad_output.dtype, grad_output.device)
-    zero = _ZERO_GRAD_CACHE.get(key)
-    if zero is None:
-        zero = torch.zeros((), dtype=grad_output.dtype, device=grad_output.device)
-        _ZERO_GRAD_CACHE[key] = zero
-    return zero.expand_as(grad_output)
+def _check_inplace_input(input):
+    """Reject leaf / view-of-leaf in-place fills before mutating `input`."""
+    if not input.requires_grad:
+        return
+    if input.is_leaf:
+        raise RuntimeError(
+            "a leaf Variable that requires grad is being used in an in-place operation."
+        )
+    if input._base is not None and input._base.is_leaf and input._base.requires_grad:
+        raise RuntimeError(
+            "a view of a leaf Variable that requires grad is being used in an in-place operation."
+        )
+
+
+def _supports_autograd(input):
+    return input.is_floating_point() or input.is_complex()
 
 
 def _value_gradient(grad_output, value_device, value_dtype):
@@ -320,17 +341,20 @@ def _value_gradient(grad_output, value_device, value_dtype):
 class _FillScalarInplace(torch.autograd.Function):
     @staticmethod
     def forward(ctx, input, value):
+        _check_inplace_input(input)
         ctx.mark_dirty(input)
         return _fill_scalar_(input, value)
 
     @staticmethod
     def backward(ctx, grad_output):
-        return _zero_grad_like(grad_output), None
+        grad_input = torch.zeros_like(grad_output) if ctx.needs_input_grad[0] else None
+        return grad_input, None
 
 
 class _FillTensorInplace(torch.autograd.Function):
     @staticmethod
     def forward(ctx, input, value):
+        _check_inplace_input(input)
         ctx.value_device = value.device
         ctx.value_dtype = value.dtype
         ctx.mark_dirty(input)
@@ -338,9 +362,13 @@ class _FillTensorInplace(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        return _zero_grad_like(grad_output), _value_gradient(
-            grad_output, ctx.value_device, ctx.value_dtype
+        grad_input = torch.zeros_like(grad_output) if ctx.needs_input_grad[0] else None
+        grad_value = (
+            _value_gradient(grad_output, ctx.value_device, ctx.value_dtype)
+            if ctx.needs_input_grad[1]
+            else None
         )
+        return grad_input, grad_value
 
 
 class _FillScalar(torch.autograd.Function):
@@ -350,7 +378,8 @@ class _FillScalar(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        return _zero_grad_like(grad_output), None
+        grad_input = torch.zeros_like(grad_output) if ctx.needs_input_grad[0] else None
+        return grad_input, None
 
 
 class _FillTensor(torch.autograd.Function):
@@ -362,9 +391,13 @@ class _FillTensor(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        return _zero_grad_like(grad_output), _value_gradient(
-            grad_output, ctx.value_device, ctx.value_dtype
+        grad_input = torch.zeros_like(grad_output) if ctx.needs_input_grad[0] else None
+        grad_value = (
+            _value_gradient(grad_output, ctx.value_device, ctx.value_dtype)
+            if ctx.needs_input_grad[1]
+            else None
         )
+        return grad_input, grad_value
 
 
 # NOTE(KUNLUNXIN, 2026-09-19): the 0-d tensor `value` is materialized on the host
@@ -380,7 +413,11 @@ class _FillTensor(torch.autograd.Function):
 def fill_tensor(input, value):
     logger.debug("GEMS_KUNLUNXIN FILL")
     _check_value_0d(value)
-    if torch.is_grad_enabled() and (input.requires_grad or value.requires_grad):
+    if (
+        torch.is_grad_enabled()
+        and (input.requires_grad or value.requires_grad)
+        and _supports_autograd(input)
+    ):
         return _FillTensor.apply(input, value)
     return _fill_tensor(input, value)
 
@@ -425,7 +462,11 @@ def fill_tensor_(self, value):
     # reads `value` through `.item()`, which would drop the graph edge that the
     # mixed-dtype / double-backward tests differentiate through.
     if torch.is_grad_enabled() and (self.requires_grad or value.requires_grad):
-        return _FillTensorInplace.apply(self, value)
+        # Validate before `_fill_tensor_` writes: PyTorch's mark_dirty check
+        # would only fire after `forward` has already clobbered `self`.
+        _check_inplace_input(self)
+        if _supports_autograd(self):
+            return _FillTensorInplace.apply(self, value)
     _fill_tensor_(self, value)
     # The store bypasses the aten in-place kernel, so bump the version counter;
     # without it a later backward over a saved copy raises "variable needed for
@@ -437,6 +478,7 @@ def fill_tensor_(self, value):
 def fill_scalar_(self, value):
     logger.debug("GEMS_KUNLUNXIN FILL_SCALAR_")
     if torch.is_grad_enabled() and self.requires_grad:
+        _check_inplace_input(self)
         return _FillScalarInplace.apply(self, value)
     _fill_scalar_(self, value)
     torch.autograd.graph.increment_version(self)
