@@ -67,6 +67,9 @@ python tools/ci_checks/check_operators_yaml.py --all
 
 ## Pre-commit Integration
 
+The no-Torch-compute check also rejects `torch._refs` calls in operator code,
+including calls through imports or aliases. The PR check applies to added lines.
+
 Two checks run as local pre-commit hooks:
 
 - **check-init-exports**: triggers when `src/flag_gems/__init__.py` is modified

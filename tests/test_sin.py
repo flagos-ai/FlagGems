@@ -14,10 +14,8 @@
 
 import pytest
 import torch
-from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
 import flag_gems
-from flag_gems.ops.sin import sin
 
 from . import accuracy_utils as utils
 
@@ -33,31 +31,6 @@ def test_sin(shape, dtype):
     res_out = flag_gems.sin(inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
-
-
-@pytest.mark.sin
-@pytest.mark.parametrize("requires_grad", [False, True])
-def test_sin_fake_tensor(monkeypatch, requires_grad):
-    def forbid_pointer(tensor):
-        raise AssertionError("sin must not access FakeTensor.data_ptr()")
-
-    monkeypatch.setattr(FakeTensor, "data_ptr", forbid_pointer)
-    with FakeTensorMode():
-        inp = torch.empty((3, 5), requires_grad=requires_grad).t()
-        actual = sin(inp)
-        assert isinstance(actual, FakeTensor)
-        assert actual.shape == inp.shape
-        assert actual.stride() == inp.stride()
-        assert actual.dtype == inp.dtype
-        assert actual.device == inp.device
-        assert actual.requires_grad == requires_grad
-        if requires_grad:
-            (grad,) = torch.autograd.grad(
-                actual, inp, torch.ones_like(actual), create_graph=True
-            )
-            (grad_grad,) = torch.autograd.grad(grad, inp, torch.ones_like(grad))
-            assert isinstance(grad_grad, FakeTensor)
-            assert grad_grad.shape == inp.shape
 
 
 @pytest.mark.sin_

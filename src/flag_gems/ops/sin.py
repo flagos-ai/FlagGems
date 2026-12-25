@@ -20,7 +20,6 @@ from functools import lru_cache
 import torch
 import triton
 import triton.language as tl
-from torch._subclasses.fake_tensor import is_fake
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
@@ -131,10 +130,6 @@ def sin_backward(grad_output, self):
     return _run(_sin_backward_kernel, grad_output, self)
 
 
-def _is_abstract(tensor):
-    return tensor.is_meta or is_fake(tensor)
-
-
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def _higher_product_kernel(a, b):
@@ -147,10 +142,6 @@ class _HigherProduct(torch.autograd.Function):
     @staticmethod
     def forward(ctx, a, b):
         ctx.save_for_backward(a, b)
-        if _is_abstract(a) or _is_abstract(b):
-            from torch._refs import mul as reference_mul
-
-            return reference_mul(a, b)
         return _higher_product_kernel(a, b)
 
     @staticmethod
@@ -191,14 +182,6 @@ def _higher_flat(
 
 
 def _evaluate_higher_derivative(x, order):
-    if _is_abstract(x):
-        from torch._refs import cos as reference_cos
-        from torch._refs import neg as reference_neg
-        from torch._refs import sin as reference_sin
-
-        phase = order % 4
-        value = reference_cos(x) if phase % 2 else reference_sin(x)
-        return reference_neg(value) if phase >= 2 else value
     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     if x.numel():
         with torch_device_fn.device(x.device):
@@ -284,10 +267,6 @@ def sin_func(x):
 
 def sin(A):
     logger.debug("GEMS SIN")
-    if _is_abstract(A):
-        if torch.is_grad_enabled() and A.requires_grad:
-            return _HigherDerivative.apply(A, 0)
-        return _evaluate_higher_derivative(A, 0)
     return pointwise_autograd(A, _sin_forward_impl)
 
 
