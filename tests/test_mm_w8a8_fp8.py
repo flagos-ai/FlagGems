@@ -1096,6 +1096,14 @@ def test_mm_w8a8_fp8_hygon_additional_assembly_dispatch(shape, family):
         ((24, 5120, 2304), 32, ("DIRECT_LDS_SMALL_M", 32, 96)),
         ((32, 5120, 2304), 32, ("DIRECT_LDS_SMALL_M", 32, 96)),
         ((24, 5120, 8192), 32, ("DIRECT_LDS_SMALL_M", 32, 96)),
+        ((120, 4608, 5120), 64, ("WS_PANEL", 64, 256)),
+        ((296, 4608, 5120), 128, ("WS_PANEL", 128, 256)),
+        ((120, 5120, 2304), 128, ("WS_WIDE", 128, 256)),
+        ((264, 5120, 2304), 128, ("WS_WIDE", 128, 256)),
+        ((392, 4608, 5120), 256, ("WS_WIDE", 256, 256)),
+        ((760, 5120, 2304), 256, ("WS_WIDE", 256, 256)),
+        ((1016, 4608, 5120), 192, ("WS_TRANSPOSED", 192, 256)),
+        ((776, 5120, 2304), 192, ("WS_TRANSPOSED", 192, 256)),
         ((1016, 5120, 8192), 192, ("WS_TRANSPOSED", 192, 256)),
         ((1016, 25600, 6144), 256, ("WS_WIDE", 256, 256, True)),
         ((1016, 32768, 1280), 256, ("WS_WIDE", 256, 256)),
@@ -1134,15 +1142,19 @@ def test_mm_w8a8_fp8_hygon_extended_assembly_graph(monkeypatch, shape, block_m, 
             op._Plan(op._Algorithm.LOCAL_SPLIT_K_WIDE, 16, 96),
             op._Plan(op._Algorithm.DIRECT_LDS_SMALL_M, 32, 96),
             op._Plan(op._Algorithm.DIRECT_LDS, 128, 128),
+            op._Plan(op._Algorithm.WS_PANEL, 64, 256),
+            op._Plan(op._Algorithm.WS_PANEL, 128, 256),
+            op._Plan(op._Algorithm.WS_WIDE, 128, 256),
         )
         or op._supports_asm_launch(12)
     )
+    force_plan = m in (1, 2, 4) or (m >= 120 and (n, k) in ((4608, 5120), (5120, 2304)))
     if eligible:
         groups, buffered = op._candidate_groups(a, b, sa, sb, out)
         assert family in groups
         tuner = op._get_tuner(groups, buffered)
-        if m in (1, 2, 4):
-            # Generic split-K can win a timing race. Exercise the requested
+        if force_plan:
+            # Multiple plans can compete here. Exercise the requested
             # assembly kernel without writing a forced winner to the shared DB.
             monkeypatch.setattr(op, "_LAUNCHES", type(op._LAUNCHES)())
             tuner.apply_flagtune()
@@ -1153,7 +1165,7 @@ def test_mm_w8a8_fp8_hygon_extended_assembly_graph(monkeypatch, shape, block_m, 
     flag_gems.mm_w8a8_fp8_out(a, b, sa, sb, out=out)
     if eligible:
         selected = op._config_plan(tuner.best_config)
-        if m in (1, 2, 4):
+        if force_plan:
             assert selected == family
         else:
             assert selected in groups
@@ -1339,6 +1351,17 @@ def test_mm_w8a8_fp8_hygon_projection_candidates(m, n, k, family):
 @pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
 def test_mm_w8a8_fp8_hygon_projection_domains():
     op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    for n, k in ((4608, 5120), (5120, 2304)):
+        square = op._Plan(op._Algorithm.WS_WIDE, 256, 256)
+        transposed = op._Plan(op._Algorithm.WS_TRANSPOSED, 192, 256)
+        for m in (392, 760, 768):
+            assert op._matches_shape(square, m, n, k)
+        for m in (384, 393, 776):
+            assert not op._matches_shape(square, m, n, k)
+        for m in (776, 888, 1016):
+            assert op._matches_shape(transposed, m, n, k)
+        for m in (768, 777, 1017):
+            assert not op._matches_shape(transposed, m, n, k)
     assert op._matches_shape(op._Plan(op._Algorithm.WS_RECT, 128, 192), 256, 5120, 8192)
     for family, lo, hi in (
         (op._Plan(op._Algorithm.WS_RECT, 128, 192), 232, 256),
