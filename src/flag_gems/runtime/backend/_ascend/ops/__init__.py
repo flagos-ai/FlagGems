@@ -132,6 +132,10 @@ from .conv_tbc import conv_tbc, conv_tbc_out
 from .conv_transpose3d import conv_transpose3d
 from .convolution import convolution
 from .convolution_backward import convolution_backward, convolution_backward_out
+from .convolution_overrideable import (
+    convolution_overrideable,
+    convolution_overrideable_out,
+)
 from .copy import copy, copy_
 from .corrcoef import corrcoef
 from .cosh_ import cosh_
@@ -744,6 +748,8 @@ __all__ = [
     "convolution",
     "convolution_backward",
     "convolution_backward_out",
+    "convolution_overrideable",
+    "convolution_overrideable_out",
     "copy",
     "copy_",
     "corrcoef",
