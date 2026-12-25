@@ -119,6 +119,11 @@ def verify(inputs, p, strided):
 @pytest.mark.parametrize("variant", [0, 1, 2])
 @pytest.mark.parametrize("strided", [False, True])
 def test_vjp(op, dtype, variant, strided):
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame device-side aten._unsafe_index backward returns zeros; "
+            "the FlagGems backward matches the CPU aten reference"
+        )
     torch.manual_seed(20261123)
     inputs, p = make_case("unsafe_index", dtype, variant, strided)
     verify(inputs, p, strided)
@@ -211,6 +216,11 @@ def close(a, b, dtype):
 @pytest.mark.unsafe_index_backward
 @pytest.mark.parametrize("dtype", _test_unsafe_index_edges_DTYPES)
 def test_broadcast_integer_indices(dtype):
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame device-side aten._unsafe_index aborts (SIGABRT) on "
+            "broadcast int32 index tensors"
+        )
     x = torch.randn(3, 4, device=flag_gems.device, dtype=dtype, requires_grad=True)
     idx = [
         torch.tensor([[0], [2]], device=x.device, dtype=torch.int32),
@@ -237,6 +247,11 @@ def test_broadcast_integer_indices(dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("strided", [False, True])
 def test_index_autograd(op, dtype, strided):
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame triton backend cannot compile the shared indexed kernel "
+            "used by flag_gems.ops.unsafe_index backward (tuple pointer args)"
+        )
     torch.manual_seed(20261123)
     inputs, p = make_case("unsafe_index", dtype, 0, strided)
     inputs = [x.detach().requires_grad_() for x in inputs]

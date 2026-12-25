@@ -24,6 +24,7 @@ to Feishu.
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -52,6 +53,7 @@ PROBLEM_STATUSES = {
     "status/needs-rebase",
     "status/changes-requested",
     "status/ci-failed",
+    "status/ci-infra",
     "status/needs-info",
 }
 REVIEW_STATUSES = {
@@ -62,6 +64,15 @@ REVIEW_STATUSES = {
 PR_PAGE_SIZE = 10
 GITHUB_MAX_ATTEMPTS = 3
 GITHUB_RETRY_HTTP_CODES = {500, 502, 503, 504}
+
+# CI-failure triage: "test failures" (the change itself) vs "CI infrastructure
+# problems" (runners, workflow plumbing, approval gating). Authors may escalate
+# a misclassified failure by commenting the command below on the PR.
+CI_INFRA_LABEL = "status/ci-infra"
+CI_INFRA_COMMAND = "@github-actions ci-infra"
+CI_INFRA_COMMAND_RE = re.compile(r"@github-actions\s+ci-infra\b", re.IGNORECASE)
+CI_INFRA_CONCLUSIONS = {"CANCELLED", "STARTUP_FAILURE"}
+CI_MAINTAINERS = ["103yiran"]
 
 STATUS_LABELS = {
     "status/stale": (
@@ -90,6 +101,10 @@ STATUS_LABELS = {
         "Review feedback awaits author response or changes",
     ),
     "status/ci-failed": ("e99695", "Latest commit has failed or cancelled checks"),
+    "status/ci-infra": (
+        "5319e7",
+        "CI infrastructure failure reported by the author; routed to CI maintainers",
+    ),
     "status/first-time-contributor": (
         "fbca04",
         "First-time contributor; approve pending CI execution",
@@ -311,20 +326,23 @@ def parse_iso_dt(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def summarize_checks(pr: Dict[str, Any]) -> Tuple[str, str, List[str]]:
-    """Return (ci_state, required_check_state, failed_checks)."""
+def _summarize_checks_by_failure_type(
+    pr: Dict[str, Any],
+) -> Tuple[str, str, List[str], List[str]]:
+    """Return CI state, required state, non-infra failures, and infra failures."""
     commits = (pr.get("commits") or {}).get("nodes") or []
     if not commits:
-        return "none", "MISSING", []
+        return "none", "MISSING", [], []
     rollup = ((commits[0].get("commit") or {}).get("statusCheckRollup") or {}).get(
         "contexts"
     ) or {}
     nodes = rollup.get("nodes") or []
     if not nodes:
-        return "none", "MISSING", []
+        return "none", "MISSING", [], []
 
     req_state = "MISSING"
-    failed: List[str] = []
+    test_failed: List[str] = []
+    infra_failed: List[str] = []
     substantive_count = 0
 
     labels = {n["name"] for n in (pr.get("labels") or {}).get("nodes") or []}
@@ -349,30 +367,32 @@ def summarize_checks(pr: Dict[str, Any]) -> Tuple[str, str, List[str]]:
                     req_state = "IN_PROGRESS"
             if name not in ("license/cla", "triage", "collect"):
                 substantive_count += 1
-            if (
-                conclusion
-                in (
-                    "FAILURE",
-                    "TIMED_OUT",
-                    "CANCELLED",
-                    "ACTION_REQUIRED",
-                )
-                and name not in ignored_failures
-            ):
-                failed.append(f"{name} ({conclusion})")
+            if name not in ignored_failures:
+                if conclusion in CI_INFRA_CONCLUSIONS:
+                    infra_failed.append(f"{name} ({conclusion})")
+                elif conclusion in ("FAILURE", "TIMED_OUT", "ACTION_REQUIRED"):
+                    test_failed.append(f"{name} ({conclusion})")
         elif typename == "StatusContext":
             name = ctx.get("context") or ""
             state = (ctx.get("state") or "").upper()
             if name not in ("license/cla", "triage", "collect"):
                 substantive_count += 1
             if state in ("FAILURE", "ERROR") and name not in ignored_failures:
-                failed.append(f"{name} ({state})")
+                test_failed.append(f"{name} ({state})")
 
-    if failed:
-        return "failed", req_state, failed
+    if test_failed or infra_failed:
+        return "failed", req_state, test_failed, infra_failed
     if substantive_count == 0:
-        return "none", req_state, []
-    return "ok", req_state, []
+        return "none", req_state, [], []
+    return "ok", req_state, [], []
+
+
+def summarize_checks(pr: Dict[str, Any]) -> Tuple[str, str, List[str]]:
+    """Return the backward-compatible combined CI failure summary."""
+    state, required, non_infra_failed, infra_failed = _summarize_checks_by_failure_type(
+        pr
+    )
+    return state, required, non_infra_failed + infra_failed
 
 
 def awaiting_review_followup(pr: Dict[str, Any]) -> bool:
@@ -444,7 +464,9 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
     threads = (pr.get("reviewThreads") or {}).get("nodes") or []
     unresolved_count = sum(1 for t in threads if not t.get("isResolved"))
 
-    ci_state, req_state, failed_checks = summarize_checks(pr)
+    ci_state, req_state, test_failed_checks, infra_failed_checks = (
+        _summarize_checks_by_failure_type(pr)
+    )
     body_ok, missing_body = check_pr_body(pr.get("body") or "", pr.get("createdAt"))
 
     reasons: List[str] = []
@@ -488,10 +510,32 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
             return "status/changes-requested", detail, []
 
     if ci_state == "failed" or req_state == "FAILURE":
+        current_labels = {
+            n["name"] for n in (pr.get("labels") or {}).get("nodes") or []
+        }
+        # Automatically classify as ci-infra when only infrastructure conclusions
+        # are present (CANCELLED or STARTUP_FAILURE). Keep the label sticky once
+        # set, until a new commit clears CI entirely.
+        if infra_failed_checks and not test_failed_checks and req_state != "FAILURE":
+            return (
+                CI_INFRA_LABEL,
+                f"CI infrastructure failure(s): {', '.join(infra_failed_checks[:5])}",
+                infra_failed_checks,
+            )
+        if CI_INFRA_LABEL in current_labels:
+            # Author already reported a CI infra issue on this commit; keep the
+            # label while CI is still failing so the maintainer can triage.
+            all_failing = test_failed_checks + infra_failed_checks
+            return (
+                CI_INFRA_LABEL,
+                f"CI failures under CI-maintainer triage: {', '.join(all_failing[:5])}",
+                all_failing,
+            )
+        all_failing = test_failed_checks + infra_failed_checks
         return (
             "status/ci-failed",
-            f"Failed or cancelled check(s): {', '.join(failed_checks[:5])}",
-            failed_checks,
+            f"Failed or cancelled check(s): {', '.join(all_failing[:5])}",
+            all_failing,
         )
 
     if (
@@ -682,7 +726,7 @@ def upsert_status_comment(
 
 
 def build_comment(label: str, reason: str, updated_str: str) -> str:
-    return (
+    base = (
         f"{BOT_MARKER}\n"
         f"### FlagGems PR Patrol Status\n\n"
         f"- **Status label**: `{label}`\n"
@@ -691,6 +735,22 @@ def build_comment(label: str, reason: str, updated_str: str) -> str:
         "> To update this status, address the items above or edit the PR description; "
         "this card updates when the status or reason changes."
     )
+    if label == "status/ci-failed":
+        base += (
+            "\n\n"
+            "> **CI failure tip:** If the failure above is caused by a CI infrastructure problem "
+            "(runner crash, network timeout, build-system error) rather than your change, "
+            f"comment `{CI_INFRA_COMMAND}` on this PR to route it to the CI maintainers "
+            f"({', '.join('@' + m for m in CI_MAINTAINERS)})."
+        )
+    elif label == CI_INFRA_LABEL:
+        base += (
+            "\n\n"
+            f"> **CI infrastructure issue:** This PR has been routed to the CI maintainers "
+            f"({', '.join('@' + m for m in CI_MAINTAINERS)}) for investigation. "
+            "No action is required from the author at this time."
+        )
+    return base
 
 
 def build_summary_markdown(
@@ -999,7 +1059,77 @@ FRESH_ACTIVITY_QUERY = (
 )
 
 
-def lifecycle_notice(owner, repo, pr, label, activity, stage, now, token, dry_run):
+def issue_comments(owner, repo, pr, token):
+    """Return the PR's comments as {body, created_at, user} dicts."""
+    connection = pr.get("comments")
+    if connection is not None and not connection["pageInfo"]["hasPreviousPage"]:
+        return [
+            {"body": c["body"], "created_at": c["createdAt"], "user": c.get("author")}
+            for c in connection["nodes"] or []
+        ]
+    return list(
+        api_pages(
+            f"https://api.github.com/repos/{owner}/{repo}/issues/{pr['number']}/comments",
+            token,
+        )
+    )
+
+
+def find_identical_notice(comments, body):
+    """Return an existing bot comment whose body is exactly `body`, else None."""
+    for comment in comments:
+        user = comment.get("user") or {}
+        if user.get("login") not in ("github-actions", "github-actions[bot]"):
+            continue
+        if (comment.get("body") or "") == body:
+            return comment
+    return None
+
+
+def author_requested_ci_infra(comments, author_login: Optional[str]) -> bool:
+    """True if the PR author asks the bot to route the failure as CI infra."""
+    if not author_login:
+        return False
+    for comment in comments:
+        user = comment.get("user") or {}
+        if user.get("login") != author_login:
+            continue
+        if CI_INFRA_COMMAND_RE.search(comment.get("body") or ""):
+            return True
+    return False
+
+
+def route_to_ci_maintainers(owner, repo, pr, token, dry_run) -> bool:
+    """Hand the PR over to the CI maintainers as assignees and reviewers."""
+    print(
+        f"PR #{pr['number']}: "
+        f"{'would route' if dry_run else 'routing'} to CI maintainers "
+        f"({', '.join('@' + m for m in CI_MAINTAINERS)}).",
+        flush=True,
+    )
+    if dry_run:
+        return False
+    base = f"https://api.github.com/repos/{owner}/{repo}"
+    # Both endpoints tolerate replay: re-adding an existing assignee or a
+    # already-requested reviewer is a no-op on GitHub's side.
+    retry_safe_request(
+        "POST",
+        f"{base}/issues/{pr['number']}/assignees",
+        token,
+        {"assignees": CI_MAINTAINERS},
+    )
+    retry_safe_request(
+        "POST",
+        f"{base}/pulls/{pr['number']}/requested_reviewers",
+        token,
+        {"reviewers": CI_MAINTAINERS},
+    )
+    return True
+
+
+def lifecycle_notice(
+    owner, repo, pr, label, activity, stage, now, token, dry_run, comments
+):
     """Persist each phase in a separate bot comment; its server timestamp starts the clock."""
     state = {"stage": stage, "label": label, "activity": activity.isoformat()}
     if stage == "stale":
@@ -1007,24 +1137,57 @@ def lifecycle_notice(owner, repo, pr, label, activity, stage, now, token, dry_ru
             "This PR is now marked `status/stale`. It will be closed after 30 further days "
             "without human activity. Please reply, review, or update it to keep it active."
         )
+    elif label == CI_INFRA_LABEL:
+        message = (
+            f"This PR needs attention: `{label}`. CI maintainers "
+            f"({', '.join('@' + m for m in CI_MAINTAINERS)}) are requested to triage the "
+            "CI infrastructure failure. After 30 days without human activity following this "
+            "reminder it will be marked `status/stale`, then closed after another 30 days "
+            "without human activity."
+        )
     else:
         message = (
             f"This PR needs attention: `{label}`. After 30 days without human activity "
             "following this reminder it will be marked `status/stale`, then closed after "
-            "another 30 days without human activity."
+            "another 30 days without human activity. If the CI failure is an infrastructure "
+            f"problem rather than a test failure, comment `{CI_INFRA_COMMAND}` to route it "
+            "to the CI maintainers."
         )
     body = LIFECYCLE_MARKER + json.dumps(state, sort_keys=True) + " -->\n" + message
     print(
         f"PR #{pr['number']}: {'would send' if dry_run else 'sending'} {stage} reminder.",
         flush=True,
     )
-    if not dry_run:
-        github_request(
-            "POST",
-            f"https://api.github.com/repos/{owner}/{repo}/issues/{pr['number']}/comments",
-            token,
-            {"body": body},
+    if dry_run:
+        return
+    url = f"https://api.github.com/repos/{owner}/{repo}/issues/{pr['number']}/comments"
+    # The notice body is deterministic, so an exact-body match proves the comment
+    # exists. Re-verify before every (re)send: GitHub may create a comment yet
+    # still answer 5xx, and replaying the POST blind would duplicate it.
+    for attempt in range(1, GITHUB_MAX_ATTEMPTS + 1):
+        if find_identical_notice(comments, body) is not None:
+            print(
+                f"PR #{pr['number']}: identical {stage} notice already present; not reposting.",
+                flush=True,
+            )
+            return
+        try:
+            github_request("POST", url, token, {"body": body})
+            return
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            if code not in GITHUB_RETRY_HTTP_CODES or attempt == GITHUB_MAX_ATTEMPTS:
+                raise
+            exc.close()
+        delay = 2**attempt
+        print(
+            f"::warning::PR #{pr['number']}: failed to post {stage} notice "
+            f"(HTTP {code}); rechecking for duplicates and retrying in {delay}s "
+            f"(attempt {attempt + 1}/{GITHUB_MAX_ATTEMPTS}).",
+            file=sys.stderr,
         )
+        time.sleep(delay)
+        comments = issue_comments(owner, repo, pr, token)
 
 
 def apply_inactivity_lifecycle(
@@ -1033,17 +1196,7 @@ def apply_inactivity_lifecycle(
     """Return (label, reason, closed). Never close without a recorded stale warning."""
     if label not in PROBLEM_STATUSES | REVIEW_STATUSES:
         return label, reason, False
-    connection = pr.get("comments")
-    if connection is not None and not connection["pageInfo"]["hasPreviousPage"]:
-        comments = (
-            {"body": c["body"], "created_at": c["createdAt"], "user": c.get("author")}
-            for c in connection["nodes"]
-        )
-    else:
-        comments = api_pages(
-            f"https://api.github.com/repos/{owner}/{repo}/issues/{pr['number']}/comments",
-            token,
-        )
+    comments = issue_comments(owner, repo, pr, token)
     notices = []
     for comment in comments:
         if (comment.get("user") or {}).get("login") not in (
@@ -1119,12 +1272,23 @@ def apply_inactivity_lifecycle(
                 return label, reason, False
         else:
             lifecycle_notice(
-                owner, repo, pr, label, activity, "reminder", now, token, dry_run
+                owner,
+                repo,
+                pr,
+                label,
+                activity,
+                "reminder",
+                now,
+                token,
+                dry_run,
+                comments,
             )
             return label, reason, False
     elif (now - activity).total_seconds() < STALE_DAYS * 86400:
         return label, reason, False
-    lifecycle_notice(owner, repo, pr, label, activity, "stale", now, token, dry_run)
+    lifecycle_notice(
+        owner, repo, pr, label, activity, "stale", now, token, dry_run, comments
+    )
     return (
         "status/stale",
         "Stale warning issued; 30 days to respond before closure",
@@ -1258,6 +1422,16 @@ def main() -> int:
     for index, pr in enumerate(prs, 1):
         activity = fetch_last_human_activity(token, owner, repo, pr)
         label, reason, _ = classify_pr(pr, now)
+        # Author command: route a ci-failed PR to the CI maintainers when the
+        # author believes the failure is an infrastructure issue, not their change.
+        if label == "status/ci-failed" and pr.get("comments") is not None:
+            pr_comments = issue_comments(owner, repo, pr, token)
+            if author_requested_ci_infra(
+                pr_comments, (pr.get("author") or {}).get("login")
+            ):
+                label = CI_INFRA_LABEL
+                reason = "CI infrastructure issue reported by the author; routed to CI maintainers"
+                route_to_ci_maintainers(owner, repo, pr, token, args.dry_run)
         if args.inactivity:
             label, reason, closed = apply_inactivity_lifecycle(
                 owner, repo, pr, label, reason, activity, now, token, args.dry_run

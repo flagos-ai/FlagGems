@@ -103,6 +103,11 @@ def gems_callback(*args, plan, reducer):
     ],
 )
 def test_backward20(op, monkeypatch):
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame device-side aten._unsafe_index backward returns zeros, so "
+            "the benchmark's native gradient plan cannot be built"
+        )
     native, gems = (native_callback, gems_callback)
     bench = Backward20Benchmark(
         op_name="unsafe_index_backward",

@@ -95,6 +95,7 @@ NO_QUICK_CPU_TESTS=(
 NO_KERNEL_CHECK_TESTS=(
   "benchmark/test_is_same_size.py" # Native is_same_size only compares shapes.
   "benchmark/test_rms_norm_w8a16_fp8.py"
+  "benchmark/test_clone_backward.py" # Native backward returns the upstream gradient.
   "benchmark/test_pin_memory.py" # Pinning and its copy run on the host.
 )
 

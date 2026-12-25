@@ -174,14 +174,18 @@ def _launch_dim0(out, inp, n, src_offset, inp_numel):
         # Exact-grid flat bands: block chosen so the grid stays <= 48.
         if itemsize <= 2:
             if n <= 4096:
-                block, nw = 2048, 4
+                block, nw = 2048, 2
+            elif n <= 32768:
+                block, nw = 4096, 2
             elif n <= 65536:
                 block, nw = 8192, 4
             else:
                 block, nw = 16384, 4
         else:
             if n <= 4096:
-                block, nw = 2048, 4
+                block, nw = 2048, 2
+            elif n <= 32768:
+                block, nw = 2048, 1
             elif n <= 65536:
                 block, nw = 4096, 2
             else:
@@ -213,7 +217,9 @@ def _launch_dim0(out, inp, n, src_offset, inp_numel):
             except (RuntimeError, TypeError, NotImplementedError):
                 src_w = None
             if src_w is not None:
-                grid = (min(_PERSIST_CAP, triton.cdiv(n_words, _WORD_BLOCK)),)
+                n_tiles = triton.cdiv(n_words, _WORD_BLOCK)
+                grid_cap = 16 if n_tiles <= 32 else _PERSIST_CAP
+                grid = (min(grid_cap, n_tiles),)
                 narrow_copy_persist_kernel[grid](
                     out_w,
                     src_w,
@@ -222,7 +228,7 @@ def _launch_dim0(out, inp, n, src_offset, inp_numel):
                     I64=False,
                     BLOCK_SIZE=_WORD_BLOCK,
                     EVEN=n_words % _WORD_BLOCK == 0,
-                    num_warps=8,
+                    num_warps=4,
                 )
                 return
         # Element-lane fallback for the ramp band.
@@ -232,10 +238,7 @@ def _launch_dim0(out, inp, n, src_offset, inp_numel):
             block, nw = 32768, 2
     else:
         # Largest band: element lanes at the DRAM roof.
-        if itemsize <= 2:
-            block, nw = 65536, 2
-        else:
-            block, nw = 65536, 4
+        block, nw = 65536, 8
 
     grid = (min(_PERSIST_CAP, triton.cdiv(n, block)),)
     narrow_copy_persist_kernel[grid](
