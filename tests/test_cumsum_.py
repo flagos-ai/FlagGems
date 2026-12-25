@@ -256,3 +256,46 @@ def test_enflame_cumsum_out_strided_copy_contract(layout, out_dtype):
     input = source.to(flag_gems.device)
     assert flag_gems.cumsum_out(input, 1, dtype=out_dtype, out=actual) is actual
     utils.gems_assert_equal(live.cpu(), backing)
+
+
+@pytest.mark.cumsum_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "enflame" or utils.int64_is_supported,
+    reason="GCU300 INT64 strided output copy contract",
+)
+@pytest.mark.parametrize("shape", [(3, 17, 5), (2, 257, 7), (0, 5, 7), (1, 1, 3)])
+@pytest.mark.parametrize("layout", ["gapped", "transposed", "unit_tail"])
+def test_gcu300_cumsum_int64_strided_output_layouts(shape, layout):
+    if layout == "transposed":
+        backing_shape = (shape[0] + 1, shape[2], shape[1], 2)
+
+        def view(t):
+            return t[1:, ..., 1].transpose(-1, -2)
+
+    elif layout == "unit_tail":
+        backing_shape = (shape[0] + 1, shape[1] * 2 + 1, shape[2])
+
+        def view(t):
+            return t[1:, 1::2, :]
+
+    else:
+        backing_shape = (shape[0] + 1, shape[1], shape[2], 2)
+
+        def view(t):
+            return t[1:, ..., 1]
+
+    sentinel = torch.full(backing_shape, 123, dtype=torch.int64)
+    live = sentinel.to(flag_gems.device)
+    out = view(live)
+    assert tuple(out.shape) == shape
+    sequence = torch.arange(math.prod(shape), dtype=torch.int64) % 13 - 6
+    sequence = (sequence * (1 << 28)).to(torch.int32).reshape(shape)
+    # Reuse the same actual output allocation for two distinct legal inputs.
+    # Every hole and the prefix before the view must retain the sentinel.
+    for source in (sequence, -sequence):
+        expected_backing = sentinel.clone()
+        view(expected_backing).copy_(source.cumsum(1))
+        actual_input = source.to(flag_gems.device)
+        assert flag_gems.cumsum_out(actual_input, 1, dtype=torch.int64, out=out) is out
+        utils.gems_assert_equal(live.cpu(), expected_backing)
+        utils.gems_assert_equal(actual_input.cpu(), source)

@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.prod import linear_offset
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import get_device_properties, libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -49,6 +50,8 @@ if (
         getattr(torch._C.DispatchKey, device.dispatch_key)
     )
 
+# GCU300 is the only Enflame target without native INT64 copy support.
+_GCU300 = device.name == "gcu" and not device.support_int64
 device = device.name
 logger = logging.getLogger(__name__)
 _ROW_SCAN_TILE_LIMIT = 16384
@@ -323,6 +326,56 @@ def _gcu_scan_wide_integer(inp, out, M, N, K):
         _gcu_integer_scan_scalar[grid](inp, out, rows, N, K, num_warps=1)
     else:
         _gcu_integer_scan_words[grid](inp, out, rows, N, K, BLOCK=block, num_warps=4)
+
+
+@triton.jit
+def _gcu300_cumsum_copy_int64_out(
+    src, dst, NUMEL, SHAPE: tl.constexpr, STRIDE: tl.constexpr
+):
+    pid = tl.program_id(0).to(tl.int64)
+    step = tl.num_programs(0)
+    # Scalar loads and stores retain the full 64-bit payload and the actual
+    # logical destination address. GCU300's vector strided i64 stores can
+    # instead lower to a dense write, corrupting the backing tensor.
+    for index in range(pid, NUMEL, step):
+        offset = linear_offset(index, SHAPE, STRIDE)
+        value = tl.load(src + index)
+        tl.store(dst + offset, value)
+
+
+def _gcu300_cumsum_can_copy_int64_out(out, work):
+    if (
+        out.dtype != torch.int64
+        or work.dtype != out.dtype
+        or work.device != out.device
+        or work.shape != out.shape
+        or not work.is_contiguous()
+        or work.is_neg()
+        or out.is_neg()
+        or out.is_contiguous()
+        or out.numel() == 0
+    ):
+        return False
+    # Only write a proven non-overlapping strided destination. Size-one
+    # dimensions do not affect the proof. Ambiguous/overlapping views retain
+    # the existing copy policy instead of introducing concurrent writes.
+    span = 1
+    for stride, size in sorted(
+        (stride, size) for size, stride in zip(out.shape, out.stride()) if size > 1
+    ):
+        if stride < span:
+            return False
+        span += (size - 1) * stride
+    return True
+
+
+def _gcu300_cumsum_copy_out(out, work):
+    numel = out.numel()
+    with torch_device_fn.device(out.device):
+        _gcu300_cumsum_copy_int64_out[(min(numel, 65535),)](
+            work, out, numel, tuple(out.shape), out.stride(), num_warps=1
+        )
+    return out
 
 
 @libentry()
@@ -612,7 +665,10 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
     if out is not None:
         if work is not out:
             prepare_out(out, original_shape, dtype, inp.device)
-            copy_to(out, work)
+            if _GCU300 and _gcu300_cumsum_can_copy_int64_out(out, work):
+                _gcu300_cumsum_copy_out(out, work)
+            else:
+                copy_to(out, work)
         return out
     if work.dtype != dtype:
         return copy_to(
