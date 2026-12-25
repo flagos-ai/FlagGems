@@ -14,12 +14,12 @@
 """Kunlunxin flash-attention backward.
 
 The generic fused backward kernels do not fit the native 64-event pipeline
-budget, and the XPU Triton backend has no direct fp32-output matmul.  The
-aligned dense shapes (the benchmark family) therefore precompute the two fp16
-attention matrices with the vendor batched GEMM and run two small elementwise
-+ dot kernels that consume the saved ``out``/``logsumexp`` state.  General
+budget.  The aligned dense 16-bit shapes (the benchmark family) therefore
+precompute the two unscaled attention products in FP32 with the Gems bmm
+kernel (16-bit operand bandwidth, FP32 output) and run two small elementwise +
+dot kernels that consume the saved ``out``/``logsumexp`` state.  General
 shapes (GQA, local windows, varlen, arbitrary head dimensions/tails, empty
-inputs) use a straightforward fp32 composition over the saved state so every
+inputs) use a straightforward FP32 composition over the saved state so every
 accepted input keeps exact contract and accuracy.
 """
 
@@ -138,6 +138,18 @@ def _fa_bwd_dkv_kernel(
     tl.store(DVT + o, dvt.to(DVT.dtype.element_ty))
 
 
+@triton.jit
+def _causal_mask_kernel(OUT, S, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    total = S * S
+    in_bounds = offs < total
+    rows = offs // S
+    cols = offs % S
+    value = tl.where(cols <= rows, 1.0, 0.0).to(tl.float16)
+    tl.store(OUT + offs, value, mask=in_bounds)
+
+
 _CAUSAL_MASKS = {}
 
 
@@ -147,18 +159,64 @@ def _causal_mask(seqlen, device):
     if mask is None:
         if len(_CAUSAL_MASKS) >= 8:
             _CAUSAL_MASKS.clear()
-        mask = (
-            torch.ones((seqlen, seqlen), dtype=torch.float16, device=device)
-            .tril()
-            .contiguous()
-        )
+        mask = torch.empty((seqlen, seqlen), dtype=torch.float16, device=device)
+        block = 1024
+        grid = (triton.cdiv(seqlen * seqlen, block),)
+        _causal_mask_kernel[grid](mask, seqlen, BLOCK=block, num_warps=4)
         _CAUSAL_MASKS[key] = mask
     return mask
 
 
-# Vendor batched GEMM is used for the two attention matrices: the Triton XPU
-# GEMM reaches about half its throughput and there is no fp32-output fused
-# matmul entry.  Both lines below are pure vendor dispatch, not torch fallback.
+@triton.jit
+def _valid_mask_kernel(
+    OUT,
+    SQ,
+    SK,
+    SHIFT,
+    WL,
+    WR,
+    CAUSAL: tl.constexpr,
+    HAS_WL: tl.constexpr,
+    HAS_WR: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    total = SQ * SK
+    in_bounds = offs < total
+    rows = offs // SK
+    cols = offs % SK
+    aligned = rows + SHIFT
+    keep = in_bounds
+    if CAUSAL:
+        keep = keep & (cols <= aligned)
+    if HAS_WL:
+        keep = keep & (cols >= aligned - WL)
+    if HAS_WR:
+        keep = keep & (cols <= aligned + WR)
+    tl.store(OUT + offs, keep, mask=in_bounds)
+
+
+def _valid_mask(sq, sk, shift, wl, wr, is_causal, device):
+    valid = torch.empty((sq, sk), dtype=torch.bool, device=device)
+    block = 1024
+    grid = (triton.cdiv(sq * sk, block),)
+    _valid_mask_kernel[grid](
+        valid,
+        sq,
+        sk,
+        shift,
+        0 if wl is None or wl < 0 else wl,
+        0 if wr is None or wr < 0 else wr,
+        CAUSAL=is_causal,
+        HAS_WL=wl is not None and wl >= 0,
+        HAS_WR=wr is not None and wr >= 0,
+        BLOCK=block,
+        num_warps=4,
+    )
+    return valid
+
+
 def _fast_dense_backward(grad_out, query, key, value, out, logsumexp, scale, is_causal):
     batch, seqlen, num_heads, head_dim = query.shape
     bh = batch * num_heads
@@ -177,8 +235,14 @@ def _fast_dense_backward(grad_out, query, key, value, out, logsumexp, scale, is_
         .reshape(bh, seqlen)
     )
 
-    scores = flag_gems.bmm(q_bh, kt).contiguous()
-    dp = flag_gems.bmm(do_bh, vt).contiguous()
+    # Accumulate the unscaled QK^T and dO V^T products in FP32. FP16 inputs let
+    # the Gems bmm kernel keep FP16 operand bandwidth while the FP32 output
+    # avoids overflowing the unscaled scores (e.g. FP16 Q=K=32, D=64 sums to
+    # 65536 before scaling by 1/8).
+    scores = torch.empty((bh, seqlen, seqlen), dtype=torch.float32, device=query.device)
+    dp = torch.empty_like(scores)
+    flag_gems.bmm_out(q_bh, kt, scores)
+    flag_gems.bmm_out(do_bh, vt, dp)
 
     dq = torch.empty_like(q_work)
     dkt = torch.empty((bh, head_dim, seqlen), dtype=q_work.dtype, device=query.device)
@@ -278,38 +342,38 @@ def _seq_backward_gems(
     do_heads = dof.permute(1, 0, 2).contiguous()
     out_heads = outf.permute(1, 0, 2).contiguous()
 
-    q_index = torch.arange(sq, device=device)[:, None]
-    k_index = torch.arange(sk, device=device)[None, :]
-    aligned = q_index + (0 if causal_top_left else sk - sq)
-    valid = torch.ones((sq, sk), dtype=torch.bool, device=device)
-    if is_causal:
-        valid = valid & (k_index <= aligned)
-    if wl is not None and wl >= 0:
-        valid = valid & (k_index >= aligned - wl)
-    if wr is not None and wr >= 0:
-        valid = valid & (k_index <= aligned + wr)
+    valid = _valid_mask(
+        sq,
+        sk,
+        0 if causal_top_left else sk - sq,
+        wl,
+        wr,
+        is_causal,
+        device,
+    )
     valid3 = valid.unsqueeze(0)
 
     scores = flag_gems.bmm(q_heads, k_full.transpose(-1, -2).contiguous())
-    scores = scores * scale
+    scores = flag_gems.mul(scores, scale)
     if bias is not None:
-        scores = scores + bias.to(torch.float32)
+        scores = flag_gems.add(scores, bias.to(torch.float32))
     lse3 = lse.to(torch.float32).unsqueeze(-1)
-    diff = flag_gems.where_self(valid3, scores - lse3, torch.zeros_like(scores))
-    p = flag_gems.where_self(valid3, flag_gems.exp(diff), torch.zeros_like(scores))
+    zero_scores = flag_gems.zeros_like(scores)
+    diff = flag_gems.where_self(valid3, flag_gems.sub(scores, lse3), zero_scores)
+    p = flag_gems.where_self(valid3, flag_gems.exp(diff), zero_scores)
 
     dp = flag_gems.bmm(do_heads, v_full.transpose(-1, -2).contiguous())
     delta = flag_gems.sum_dim(flag_gems.mul(out_heads, do_heads), [-1])
-    ds = p * (dp - delta.unsqueeze(-1))
+    ds = flag_gems.mul(p, flag_gems.sub(dp, delta.unsqueeze(-1)))
     if dbias is not None:
         dbias = ds
 
-    dq_h = scale * flag_gems.bmm(ds, k_full)
-    dk_h = (
-        scale
-        * flag_gems.bmm(q_heads.transpose(-1, -2).contiguous(), ds)
+    dq_h = flag_gems.mul(flag_gems.bmm(ds, k_full), scale)
+    dk_h = flag_gems.mul(
+        flag_gems.bmm(q_heads.transpose(-1, -2).contiguous(), ds)
         .transpose(-1, -2)
-        .contiguous()
+        .contiguous(),
+        scale,
     )
     dv_h = (
         flag_gems.bmm(do_heads.transpose(-1, -2).contiguous(), p)
@@ -492,7 +556,7 @@ def flash_attention_backward(
         and query.shape == out.shape
         and query.shape == grad_out.shape
         and key.shape == value.shape
-        and query.dtype == torch.float16
+        and query.dtype in (torch.float16, torch.bfloat16)
         and key.dtype == query.dtype
         and value.dtype == query.dtype
         and out.dtype == query.dtype
