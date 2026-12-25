@@ -251,6 +251,7 @@ from .divide import divide
 from .embedding_bag import _embedding_bag, _embedding_bag_forward_only
 from .embedding_bag_backward import _embedding_bag_backward
 from .embedding_bag_dense_backward import embedding_bag_dense_backward
+from .embedding_renorm_ import embedding_renorm_
 from .expand_copy import expand_copy
 from .exponential import exponential
 from .exponential_ import exponential_
@@ -639,6 +640,7 @@ __all__ = [
     "div_mode_",
     "divide",
     "embedding_bag_dense_backward",
+    "embedding_renorm_",
     "expand_copy",
     "exponential",
     "exponential_",
