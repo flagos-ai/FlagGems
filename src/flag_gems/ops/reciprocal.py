@@ -100,7 +100,7 @@ def _reciprocal_complex_planes(source, out):
 def _without_lazy_bits(tensor):
     """The tensor that a view with a lazy conjugate or negative bit stands for.
 
-    ``view_as_real`` refuses such a view, and the kernels read the storage as it is.
+    The kernels read the storage as it is, and ``view_as_real`` refuses the conjugate bit.
     """
     if not (tensor.is_conj() or tensor.is_neg()):
         return tensor
@@ -109,24 +109,34 @@ def _without_lazy_bits(tensor):
     return materialised
 
 
+def _physical_view(tensor):
+    """``tensor`` as a view of its storage, without a lazy conjugate or negative bit.
+
+    The bits are cleared on a new view, never on the caller's tensor: ``conj`` and
+    ``resolve_conj`` are registered operators, and the former returns a copy.
+    """
+    if not (tensor.is_conj() or tensor.is_neg()):
+        return tensor
+    view = tensor.as_strided(tensor.shape, tensor.stride(), tensor.storage_offset())
+    torch._C._set_conj(view, False)
+    torch._C._set_neg(view, False)
+    return view
+
+
 def _reciprocal_impl(A, out=None):
     if out is None:
-        # In place, ``out`` is the view itself: the kernel then reads its storage,
-        # as on master. Out of place, the values the view stands for are read.
+        # Out of place, the values the view stands for are read.
         A = _without_lazy_bits(A)
     if A.is_complex():
         if out is None:
             out = torch.empty_like(A)
-        elif A.is_conj():
-            # In place, the kernel reads and writes the storage under the view,
-            # which is what a conjugate view needs: 1 / conj(z) is conj(1 / z).
-            # ``view_as_real`` refuses the conjugate bit, so the access goes
-            # through the view without it.
-            plain = A.conj()
-            _reciprocal_complex_planes(plain, plain)
-            return A
-        # The planes are written element by element, so ``out`` may be ``A`` itself.
-        _reciprocal_complex_planes(A, out)
+            _reciprocal_complex_planes(A, out)
+        else:
+            # In place, the kernel reads and writes the storage under the view, as
+            # on master. The reciprocal commutes with the conjugate and the
+            # negative, so the view then stands for the reciprocal of its values.
+            physical = _physical_view(A)
+            _reciprocal_complex_planes(physical, physical)
         return out
     compute, result = promoted_dtypes(A, kind="INT_TO_FLOAT")
     output = pointwise_output((A,), result, out)
