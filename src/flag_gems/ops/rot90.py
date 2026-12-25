@@ -143,7 +143,13 @@ def _rot90_impl(input, k, dims):
     # H20 measurements favored a 16x16 transpose tile on large contiguous matrices.
     # Smaller or strided inputs use the per-vendor autotuned block size.
     tile = 16
-    tiled = ndim == 2 and k_norm % 2 == 1 and n_elements >= 65536 and contiguous
+    tiled = (
+        runtime.device.vendor_name == "nvidia"
+        and ndim == 2
+        and k_norm % 2 == 1
+        and n_elements >= 65536
+        and contiguous
+    )
     if tiled:
         blocks = triton.cdiv(out_shape[0], tile) * triton.cdiv(out_shape[1], tile)
         grid = lambda meta: (blocks,)

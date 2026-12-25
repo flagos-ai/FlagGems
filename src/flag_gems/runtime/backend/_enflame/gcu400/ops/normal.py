@@ -23,7 +23,7 @@ from flag_gems.utils.libentry import libentry
 from flag_gems.utils.random_utils import philox_backend_seed_offset
 from flag_gems.utils.shape_utils import broadcast_shapes, volume
 
-from ._new_zeros_with_same_feature_meta import _zero_fill_stride
+from ._new_zeros_with_same_feature_meta import _zero
 from .randn import UNROLL, _fmix32, _sin_cos_reduced
 
 logger = logging.getLogger(__name__)
@@ -219,9 +219,8 @@ class _NormalInplaceFunction(torch.autograd.Function):
         shape, dtype, device, count = ctx.spec
         out = torch.empty(shape, dtype=dtype, device=device)
         if count:
-            grid = (min(triton.cdiv(count, 1024), 24),)
             with torch_device_fn.device(device):
-                _zero_fill_stride[grid](out, count, BLOCK=1024, num_warps=4)
+                _zero(out)
         return (out, None, None, None)
 
 
@@ -264,7 +263,7 @@ def _normal__raw(self, mean=0, std=1, *, generator=None):
     return self
 
 
-def normal_tensor_tensor(mean, std, *, generator=None):
+def _normal_tensor_tensor_raw(mean, std, *, generator=None):
     logger.debug("GEMS_ENFLAME_GCU400 NORMAL_TENSOR_TENSOR")
     shape = broadcast_shapes([mean.shape, std.shape])
     device = mean.device
@@ -349,7 +348,7 @@ def normal_tf_fused_kernel(
         tl.store(out_ptr + off_3, n3, mask=off_3 < N)
 
 
-def normal_tensor_float(mean, std, *, generator=None):
+def _normal_tensor_float_raw(mean, std, *, generator=None):
     logger.debug("GEMS_ENFLAME_GCU400 NORMAL_TENSOR_FLOAT")
     shape = mean.shape
     device = mean.device
@@ -429,7 +428,7 @@ def normal_ft_fused_kernel(
         tl.store(out_ptr + off_3, n3, mask=off_3 < N)
 
 
-def normal_float_tensor(mean, std, *, generator=None):
+def _normal_float_tensor_raw(mean, std, *, generator=None):
     logger.debug("GEMS_ENFLAME_GCU400 NORMAL_FLOAT_TENSOR")
     shape = std.shape
     device = std.device
@@ -460,3 +459,64 @@ def normal_float_tensor(mean, std, *, generator=None):
             num_warps=num_warps,
         )
     return out.view(shape)
+
+
+def _normal_zero_plan(*inputs):
+    specs = tuple((tuple(x.shape), x.dtype, x.device, x.numel()) for x in inputs)
+
+    def backward():
+        outputs = []
+        with torch_device_fn.device(specs[0][2]):
+            for shape, dtype, device, count in specs:
+                out = torch.empty(shape, dtype=dtype, device=device)
+                if count:
+                    _zero(out)
+                outputs.append(out)
+        return tuple(outputs)
+
+    return backward
+
+
+class _NormalFunction(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, mean, std, generator, kind):
+        ctx.tensor_positions = [
+            i for i, x in enumerate((mean, std)) if isinstance(x, torch.Tensor)
+        ]
+        tensors = tuple(x for x in (mean, std) if isinstance(x, torch.Tensor))
+        ctx.zero = _normal_zero_plan(*tensors)
+        funcs = (
+            _normal_tensor_tensor_raw,
+            _normal_tensor_float_raw,
+            _normal_float_tensor_raw,
+        )
+        return funcs[kind](mean, std, generator=generator)
+
+    @staticmethod
+    def backward(ctx, grad):
+        result = [None, None, None, None]
+        for i, value in zip(ctx.tensor_positions, ctx.zero()):
+            result[i] = value
+        return tuple(result)
+
+
+def normal_tensor_tensor(mean, std, *, generator=None):
+    tensors = (x for x in (mean, std) if isinstance(x, torch.Tensor))
+    if torch.is_grad_enabled() and any(x.requires_grad for x in tensors):
+        return _NormalFunction.apply(mean, std, generator, 0)
+    return _normal_tensor_tensor_raw(mean, std, generator=generator)
+
+
+def normal_tensor_float(mean, std, *, generator=None):
+    tensors = (x for x in (mean, std) if isinstance(x, torch.Tensor))
+    if torch.is_grad_enabled() and any(x.requires_grad for x in tensors):
+        return _NormalFunction.apply(mean, std, generator, 1)
+    return _normal_tensor_float_raw(mean, std, generator=generator)
+
+
+def normal_float_tensor(mean, std, *, generator=None):
+    tensors = (x for x in (mean, std) if isinstance(x, torch.Tensor))
+    if torch.is_grad_enabled() and any(x.requires_grad for x in tensors):
+        return _NormalFunction.apply(mean, std, generator, 2)
+    return _normal_float_tensor_raw(mean, std, generator=generator)

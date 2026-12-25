@@ -64,6 +64,10 @@ Check the [features](https://flagos-ai.github.io/FlagGems/overview/features/) do
 - Refer to the [Getting Started](https://flagos-ai.github.io/FlagGems/getting-started/) for a quick start.
 - Refer to the [usage](https://flagos-ai.github.io/FlagGems/usage/) documentation for some details on using the software.
 
+## Benchmark Results
+
+See [`FlagGems-performance.md`](./FlagGems-performance.md) in the repository root for operator benchmark results.
+
 ## Sample models for testing
 
 - Bert-base-uncased

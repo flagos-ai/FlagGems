@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(is_tensor=[True, True], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def _prelu_kernel_func(x, weight):
-    return tl.where(x >= 0, x, weight * x)
+    return tl.where(x > 0, x, weight * x)
 
 
 def _prelu_kernel(A, B):
