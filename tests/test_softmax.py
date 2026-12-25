@@ -373,3 +373,49 @@ def test_softmax_backward_out_and_strided_grad(dtype):
     )
     assert result.data_ptr() == out.data_ptr()
     utils.gems_assert_close(result, ref, dtype, reduce_dim=shape[1], equal_nan=True)
+
+
+@pytest.mark.softmax
+@pytest.mark.parametrize("rows,width", [(8192, 2049), (8192, 4097), (128, 2049)])
+def test_hopper_single_tail(rows, width):
+    if flag_gems.vendor_name != "nvidia" or torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("requires Hopper")
+    from flag_gems.runtime.backend._nvidia.hopper.ops.softmax import (
+        try_softmax_single_tail,
+    )
+
+    x = torch.randn(rows, width, device=flag_gems.device)
+    if rows < 8192:
+        assert try_softmax_single_tail(x) is None
+    x[0].fill_(-torch.inf)
+    x[1, -1] = 1000.0
+    x[2, -1] = -torch.inf
+    x.requires_grad_()
+    grad = torch.randn_like(x)
+    ref_x = utils.to_reference(x, True)
+    ref_grad = utils.to_reference(grad, True)
+    ref = torch.softmax(ref_x, dim=-1)
+    actual = flag_gems.softmax(x, -1)
+    utils.gems_assert_close(actual, ref, x.dtype, equal_nan=True)
+    dx = (
+        flag_gems.softmax_backward(grad, actual, -1, x.dtype)
+        if rows < 8192
+        else torch.autograd.grad(actual, x, grad)[0]
+    )
+    expected = torch.autograd.grad(ref, ref_x, ref_grad)[0]
+    utils.gems_assert_close(dx, expected, x.dtype, equal_nan=True)
+
+
+@pytest.mark.softmax_backward
+@pytest.mark.softmax_backward_data
+def test_split_grid_limit():
+    if flag_gems.vendor_name != "nvidia":
+        pytest.skip("CUDA grid boundary")
+    # One more than 65535 apply blocks. Avoid a second full-size reference.
+    n = 2048 * 65536
+    out = torch.full((n,), 0.5, device=flag_gems.device, dtype=torch.float16)
+    grad = torch.ones_like(out)
+    grad[::2] = -1
+    result = flag_gems.softmax_backward(grad, out, 0, out.dtype)
+    for r, g, x in zip(result.split(2**22), grad.split(2**22), out.split(2**22)):
+        assert torch.equal(r, g * x)
