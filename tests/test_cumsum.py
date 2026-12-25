@@ -44,17 +44,6 @@ random.seed(time.time() // 100)
 @pytest.mark.parametrize("shape", CUMSUM_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES + utils.INT_DTYPES)
 def test_cumsum(shape, dtype):
-    if flag_gems.vendor_name == "enflame" and dtype == torch.int16 and not utils.TO_CPU:
-        # Only the on-device reference path is affected: torch_gcu aten cumsum
-        # asserts at op_aten_cumsum.cc:144 for int16 ("output tensor's data type
-        # must match the input tensor's") and aborts, which would swallow every
-        # later test_cumsum case. With a CPU reference (--ref cpu) the reference
-        # is int64 and no aten call runs on the device, so the case is testable;
-        # flag_gems.cumsum returns the correct int16 result either way.
-        pytest.skip(
-            "enflame: the on-device torch_gcu aten cumsum reference aborts for int16 "
-            "(op_aten_cumsum.cc:144), so no device reference result can be obtained"
-        )
     if flag_gems.vendor_name == "kunlunxin":
         torch.manual_seed(0)
         torch.cuda.manual_seed_all(0)
@@ -62,7 +51,11 @@ def test_cumsum(shape, dtype):
     dim = 1 if shape == utils.REDUCTION_SHAPES[-1] else -1
     if dtype in utils.INT_DTYPES:
         inp = torch.randint(-3, 3, shape, device=flag_gems.device).to(dtype)
-        ref_inp = utils.to_reference(inp)
+        # Native Enflame cumsum rejects the valid int64-promoted integer
+        # output before the FlagGems operation can be tested.
+        ref_inp = (
+            inp.cpu() if flag_gems.vendor_name == "enflame" else utils.to_reference(inp)
+        )
     else:
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
         ref_inp = utils.to_reference(inp, True)
@@ -82,6 +75,8 @@ def test_cumsum(shape, dtype):
     # torch.cumsum), which is still asserted through res_out.dtype; vendors
     # whose cumsum keeps the input dtype are compared in that dtype.
     check_dtype = res_out.dtype
+    if flag_gems.vendor_name == "enflame" and dtype in utils.INT_DTYPES:
+        assert res_out.dtype == ref_out.dtype == torch.int64
 
     utils.gems_assert_close(res_out, ref_out, check_dtype, reduce_dim=shape[dim])
 
@@ -99,14 +94,18 @@ def test_cumsum_empty(shape, dim, dtype):
         inp = torch.zeros(shape, dtype=dtype, device=flag_gems.device)
     else:
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp)
+    ref_inp = (
+        inp.cpu()
+        if flag_gems.vendor_name == "enflame" and dtype in utils.INT_DTYPES
+        else utils.to_reference(inp)
+    )
 
     ref_out = torch.cumsum(ref_inp, dim=dim)
     res_out = flag_gems.cumsum(inp, dim=dim)
 
     assert res_out.shape == ref_out.shape
     assert res_out.numel() == 0
-    if flag_gems.vendor_name in ["aipu", "cambricon", "enflame", "tsingmicro"]:
+    if flag_gems.vendor_name in ["aipu", "cambricon", "tsingmicro"]:
         # These vendors keep the input dtype for integer inputs (no int64
         # promotion), consistent with the check_dtype override in test_cumsum.
         assert res_out.dtype == dtype
@@ -259,13 +258,20 @@ def test_mthreads_cumsum_int32_widened_loads(shape, dim, caplog):
 @pytest.mark.parametrize("dim", [0, -1])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int32])
 @pytest.mark.skipif(
-    flag_gems.cumsum is not generic_cumsum,
-    reason="Generic-only 0-D fix; vendor cumsum overrides unchanged",
+    flag_gems.cumsum is not generic_cumsum
+    and flag_gems.vendor_name not in ("kunlunxin", "enflame"),
+    reason="Backend does not yet expose the shared 0-D contract",
 )
 def test_cumsum_scalar(dim, dtype):
     # Issue 12248: a 0-D input accepts dim 0/-1 and returns a 0-D result.
     inp = torch.tensor(2, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp)
+    # MuDNN rejects one of the two valid scalar axes; independent CPU ATen
+    # is the reference while the actual operator still runs on MUSA.
+    ref_inp = (
+        inp.cpu()
+        if flag_gems.vendor_name in ("mthreads", "enflame")
+        else utils.to_reference(inp)
+    )
     ref_out = torch.cumsum(ref_inp, dim=dim)
 
     res_out = flag_gems.cumsum(inp, dim=dim)
@@ -277,8 +283,9 @@ def test_cumsum_scalar(dim, dtype):
 
 @pytest.mark.cumsum
 @pytest.mark.skipif(
-    flag_gems.cumsum is not generic_cumsum,
-    reason="Generic-only 0-D fix; vendor cumsum overrides unchanged",
+    flag_gems.cumsum is not generic_cumsum
+    and flag_gems.vendor_name not in ("kunlunxin", "enflame"),
+    reason="Backend does not yet expose the shared 0-D contract",
 )
 def test_cumsum_scalar_invalid_dim():
     inp = torch.tensor(2, dtype=torch.float32, device=flag_gems.device)
@@ -289,12 +296,19 @@ def test_cumsum_scalar_invalid_dim():
 @pytest.mark.cumsum_out
 @pytest.mark.parametrize("dim", [0, -1])
 @pytest.mark.skipif(
-    flag_gems.cumsum_out is not generic_cumsum_out,
-    reason="Generic-only 0-D fix; vendor cumsum overrides unchanged",
+    flag_gems.cumsum_out is not generic_cumsum_out
+    and flag_gems.vendor_name not in ("kunlunxin", "enflame"),
+    reason="Backend does not yet expose the shared 0-D contract",
 )
 def test_cumsum_out_scalar(dim):
     inp = torch.tensor(2, dtype=torch.int32, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp)
+    # MuDNN rejects one of the two valid scalar axes; independent CPU ATen
+    # is the reference while the actual operator still runs on MUSA.
+    ref_inp = (
+        inp.cpu()
+        if flag_gems.vendor_name in ("mthreads", "enflame")
+        else utils.to_reference(inp)
+    )
     out = torch.empty((), dtype=torch.int64, device=flag_gems.device)
     ref_out_buf = torch.empty((), dtype=torch.int64, device=ref_inp.device)
 
@@ -370,3 +384,37 @@ def test_cumsum_ascend_scalar_invalid_dim(bad_dim):
     inp = torch.tensor(2, dtype=torch.int32, device=flag_gems.device)
     with pytest.raises(IndexError):
         flag_gems.cumsum(inp, dim=bad_dim)
+
+
+@pytest.mark.cumsum
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlun scan dtype contract"
+)
+@pytest.mark.parametrize(
+    "inp_dtype",
+    [
+        torch.bool,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    ],
+)
+@pytest.mark.parametrize("out_dtype", [None, torch.int32, torch.int64, torch.float32])
+@pytest.mark.parametrize("dim", [0, -1])
+def test_kunlunxin_cumsum_dtype_layout_contract(inp_dtype, out_dtype, dim):
+    host = (torch.arange(70).reshape(2, 7, 5) % 13 - 6).to(inp_dtype)
+    if inp_dtype == torch.int32:
+        host[0, 0, 0] = 2**30
+        host[1, 0, 0] = 2**30
+    actual = host.to(flag_gems.device).transpose(1, 2)
+    expected = torch.cumsum(host.transpose(1, 2), dim, dtype=out_dtype)
+    result = flag_gems.cumsum(actual, dim, dtype=out_dtype)
+    assert result.dtype == expected.dtype
+    if expected.dtype.is_floating_point:
+        utils.gems_assert_close(result.cpu(), expected, expected.dtype)
+    else:
+        utils.gems_assert_equal(result.cpu(), expected)

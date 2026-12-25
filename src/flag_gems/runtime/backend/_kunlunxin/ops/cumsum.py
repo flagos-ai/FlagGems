@@ -8,6 +8,13 @@ from torch._prims_common import is_boolean_dtype, is_integer_dtype
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import (
+    contiguous_cast,
+    copy_to,
+    normalize_dims,
+    prepare_out,
+    reduction_dtype,
+)
 
 from ..utils.tle_copy import tle_copy
 
@@ -422,7 +429,11 @@ def _scan_rows_group_into(inp, out, M, N, GROUP=_GROUP):
     out = out.reshape(M, N)
     n_groups = (N + GROUP - 1) // GROUP
     Np = n_groups * GROUP
-    sums_dtype = torch.float32 if inp.dtype.is_floating_point else torch.int64
+    sums_dtype = (
+        torch.float64
+        if inp.dtype == torch.float64
+        else torch.float32 if inp.dtype.is_floating_point else torch.int64
+    )
     with torch_device_fn.device(inp.device):
         sums = torch.empty(M, n_groups, dtype=sums_dtype, device=inp.device)
         if Np == N:
@@ -649,7 +660,11 @@ def _scan_mid_into(inp, out, M, N, K):
         sums = torch.empty(
             R,
             n_groups,
-            dtype=torch.float32 if inp.dtype.is_floating_point else torch.int64,
+            dtype=(
+                torch.float64
+                if inp.dtype == torch.float64
+                else torch.float32 if inp.dtype.is_floating_point else torch.int64
+            ),
             device=inp.device,
         )
         out_t = torch.empty(R, Np, dtype=out.dtype, device=out.device)
@@ -672,35 +687,60 @@ def _scan_mid_into(inp, out, M, N, K):
 
 
 def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
-    assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
+    if not isinstance(dim, int):
+        raise TypeError("scan dim must be an integer")
+    dims = normalize_dims(inp, dim)
     shape = inp.shape
-    dim = dim % inp.ndim
-    M = 1
+    if dtype is None and out is not None:
+        dtype = out.dtype
+    dtype = reduction_dtype(inp, dtype)
+    if dtype == torch.bool and inp.ndim and inp.numel():
+        raise RuntimeError("cumsum is not implemented for nonempty bool outputs")
+    if out is not None and (out.dtype != dtype or out.device != inp.device):
+        raise RuntimeError("cumsum out must match the requested dtype and input device")
+
+    if not inp.ndim or not inp.numel():
+        result = torch.empty(shape, dtype=dtype, device=inp.device)
+        if inp.numel():
+            copy_to(result, inp)
+        if out is not None:
+            return copy_to(prepare_out(out, shape, dtype, inp.device), result)
+        return result
+
+    # Narrow integers retain the tuned vendor paths: every local scan/group
+    # (at most 16384 lanes) fits int32 and its cross-group sums use int64.
+    # INT32 values do not have that bound, so widen before scanning.
+    narrow_widen = dtype == torch.int64 and inp.dtype in (
+        torch.bool,
+        torch.uint8,
+        torch.int8,
+        torch.int16,
+    )
+    inp = contiguous_cast(inp, None if narrow_widen else dtype)
+    dim = dims[0]
     N = shape[dim]
-    for i in range(dim):
-        M *= shape[i]
-    inp = inp.contiguous()
+    M = inp.numel() // N
+    K = 1
+    for size in shape[dim + 1 :]:
+        K *= size
+    M //= K
 
-    if dtype is None:
-        dtype = inp.dtype
-        if is_integer_dtype(dtype) or is_boolean_dtype(dtype):
-            dtype = torch.int64
-    if out is None:
-        out = torch.empty_like(inp, dtype=dtype)
-
-    # Empty tensor: return early to avoid the zero-size division below
-    # (issue #4602), matching torch.cumsum semantics.
-    if inp.numel() == 0:
-        return out
-
-    K = inp.numel() // M // N
-
+    direct = (
+        out is not None and out.is_contiguous() and not torch._C._is_alias_of(inp, out)
+    )
+    work = (
+        prepare_out(out, shape, dtype, inp.device)
+        if direct
+        else torch.empty(shape, dtype=dtype, device=inp.device)
+    )
     if K == 1:
         with torch_device_fn.device(inp.device):
-            _scan_rows_into(inp, out, M, N)
+            _scan_rows_into(inp, work, M, N)
     else:
-        _scan_mid_into(inp, out, M, N, K)
-    return out
+        _scan_mid_into(inp, work, M, N, K)
+    if out is not None and work is not out:
+        return copy_to(prepare_out(out, shape, dtype, inp.device), work)
+    return work
 
 
 def cumsum(inp, dim=1, *, dtype=None):
