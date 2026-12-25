@@ -764,6 +764,7 @@ from .lift_fresh_copy import lift_fresh_copy
 from .linalg_cholesky import linalg_cholesky
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
+from .linalg_eigh import _linalg_eigh, linalg_eigh  # noqa: F401
 from .linalg_householder_product import linalg_householder_product
 from .linalg_inv import linalg_inv
 from .linalg_inv_ex import linalg_inv_ex
