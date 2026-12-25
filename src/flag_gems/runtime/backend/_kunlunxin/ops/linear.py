@@ -18,8 +18,12 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.linear import _bias_row_stride, _prepare_linear_bias
+from flag_gems.runtime import torch_device_fn
+
 from .addmm import addmm
 from .mm import mm
+from .zeros import zeros
 
 logger = logging.getLogger(__name__)
 
@@ -318,6 +322,80 @@ def _fused_linear(input_flat, weight, bias):
     return out
 
 
+@triton.jit
+def _linear_fp32_direct_kernel(
+    X,
+    W,
+    B,
+    Y,
+    K: tl.constexpr,
+    X0: tl.constexpr,
+    X1: tl.constexpr,
+    W0: tl.constexpr,
+    W1: tl.constexpr,
+    B0: tl.constexpr,
+    Y0: tl.constexpr,
+    Y1: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    m = tl.program_id(0)
+    n = tl.program_id(1)
+    col = tl.arange(0, BLOCK)
+    safe = tl.minimum(col, K - 1)
+    x = tl.load(X + m * X0 + safe * X1).to(tl.float32)
+    w = tl.load(W + n * W0 + safe * W1).to(tl.float32)
+    values = tl.where(col < K, x * w, 0.0)
+    acc = tl.sum(values, 0)
+    if HAS_BIAS:
+        acc += tl.load(B + n * B0).to(tl.float32)
+    tl.store(Y + m * Y0 + n * Y1, acc)
+
+
+def _use_fp32_direct(input_flat, weight, bias):
+    m, k = input_flat.shape
+    n = weight.shape[0]
+    # The XPU matrix engine loses low FP32 accumulator bits on small dot
+    # products even with allow_tf32=False. Use independent FP32 vector
+    # reductions for bounded small tiles where one output per program is
+    # practical; keep the tuned GEMM path outside this work budget.
+    return (
+        input_flat.dtype == torch.float32
+        and weight.dtype == torch.float32
+        and 0 < m * n <= 4096
+        and 0 < k <= 1024
+        and weight.ndim == 2
+        and weight.shape[1] == k
+        and (
+            bias is None
+            or (bias.dtype == torch.float32 and bias.ndim == 1 and bias.numel() == n)
+        )
+    )
+
+
+def _linear_fp32_direct(input_flat, weight, bias):
+    m, k = input_flat.shape
+    n = weight.shape[0]
+    output = torch.empty((m, n), dtype=input_flat.dtype, device=input_flat.device)
+    with torch_device_fn.device(input_flat.device):
+        _linear_fp32_direct_kernel[(m, n)](
+            input_flat,
+            weight,
+            bias if bias is not None else input_flat,
+            output,
+            k,
+            *input_flat.stride(),
+            *weight.stride(),
+            0 if bias is None else bias.stride(0),
+            *output.stride(),
+            bias is not None,
+            triton.next_power_of_2(k),
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    return output
+
+
 def _use_fused(M, N, K):
     """Route small-/skinny-M *and* small/very-skinny-N GEMMs to the fused kernel.
 
@@ -362,6 +440,7 @@ def linear(input, weight, bias=None):
     """y = x @ W^T + b on the XPU-tuned kunlunxin primitives.
 
     Routing (all compute stays in ``_kunlunxin``):
+      - Bounded small FP32 reductions: exact FP32 vector accumulation.
       - N == 1 GEMV: bias-fused ``addmm(bias, x, W.t())`` (matrix-engine path).
       - Small-/skinny-M (N > 1, M <= 256) or skinny-N (1 < N <= 1024, K <= 8192):
         a single fused ``tl.dot`` kernel (``_fused_linear``) with BM matched to M
@@ -374,21 +453,60 @@ def linear(input, weight, bias=None):
     """
     logger.debug("GEMS_KUNLUNXIN LINEAR")
 
-    input_dim = input.dim()
-    single_1d = input_dim == 1
+    if input.ndim < 1 or weight.ndim != 2:
+        raise RuntimeError("linear expects an input of rank >= 1 and a matrix weight")
+    if input.dtype != weight.dtype or input.device != weight.device:
+        raise RuntimeError(
+            "linear input and weight must have the same dtype and device"
+        )
+    if bias is not None and (bias.dtype != input.dtype or bias.device != input.device):
+        raise RuntimeError("linear bias must have the input dtype and device")
+    K = input.shape[-1]
+    if weight.shape[1] != K:
+        raise RuntimeError(f"weight {tuple(weight.shape)} is not an (N, {K}) matrix")
+    N = weight.shape[0]
+    bias = _prepare_linear_bias(bias, input, N)
+
+    single_1d = input.ndim == 1
     if single_1d:
         input = input.unsqueeze(0)
 
     batch_dims = input.shape[:-1]
-    K = input.shape[-1]
-    N = weight.shape[0]
     M = 1
     for d in batch_dims:
         M *= d
 
-    input_flat = input.reshape(M, K)
+    if M == 0 or N == 0:
+        output = torch.empty((*batch_dims, N), device=input.device, dtype=input.dtype)
+        return output.squeeze(0) if single_1d else output
+    if K == 0:
+        if bias is None:
+            output = zeros((*batch_dims, N), device=input.device, dtype=input.dtype)
+        else:
+            # A zero-inner-dimension matmul contributes exactly zero. Copy the
+            # broadcast bias into independent result storage.
+            output = bias.expand(M, N).clone().reshape(*batch_dims, N)
+        return output.squeeze(0) if single_1d else output
 
-    if _use_fused(M, N, K):
+    input_flat = input.reshape(M, K)
+    row_bias = _bias_row_stride(bias) != 0
+    if bias is not None and not row_bias:
+        # Retain the tuned fused kernel's unit-stride vector contract. Scalars,
+        # singleton and strided vectors are normalized outside that kernel.
+        bias = bias[0] if bias.ndim == 2 else bias
+        bias = bias.contiguous()
+
+    if _use_fp32_direct(input_flat, weight, None if row_bias else bias):
+        # Keep the measured vector reduction; for a row-dependent FP32 bias
+        # the separate add uses the same FP32 accumulator/output precision.
+        output = _linear_fp32_direct(input_flat, weight, None if row_bias else bias)
+        if row_bias:
+            output.add_(bias)
+    elif row_bias:
+        # The existing vendor addmm supports row-dependent broadcast input and
+        # accumulates bias before casting the result. No new fused ABI needed.
+        output = addmm(bias, input_flat, weight.t())
+    elif _use_fused(M, N, K):
         # Single-launch fused matmul + bias; W.t() handled via swapped strides.
         output = _fused_linear(input_flat, weight, bias)
     elif bias is not None and N == 1:

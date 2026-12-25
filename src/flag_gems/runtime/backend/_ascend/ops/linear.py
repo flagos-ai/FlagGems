@@ -14,6 +14,7 @@
 
 import contextlib
 import logging
+import math
 import os
 
 import torch
@@ -22,6 +23,7 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.ops.add import add_
+from flag_gems.ops.linear import _linear_bias_shape
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 
@@ -309,37 +311,33 @@ def linear(input, weight, bias=None):
     """
     logger.debug("GEMS_ASCEND LINEAR")
 
-    input_dim = input.dim()
-    if input_dim == 1:
-        # Single 1D input: treat as (1, in_features)
-        input = input.unsqueeze(0)
-        single_1d = True
-    else:
-        single_1d = False
-
-    # Flatten batch dimensions: (*, in_features) -> (batch, in_features)
     batch_dims = input.shape[:-1]
-    batch_size = 1
-    for dim in batch_dims:
-        batch_size *= dim
-    M = batch_size
-    K = input.shape[-1]  # in_features
-    N = weight.shape[0]  # out_features
+    M = math.prod(batch_dims)
+    K = input.shape[-1]
+    N = weight.shape[0]
+    output_shape = (*batch_dims, N)
 
     assert weight.dim() == 2 and weight.shape[1] == K, "incompatible dimensions"
 
-    # An empty product needs no kernel (and no operand copies) -- return first.
+    if bias is not None:
+        # Validate broadcasting before the empty shortcut, copies or a launch.
+        bias_shape = _linear_bias_shape(bias, input, N)
+        expanded_bias = bias.expand(bias_shape)
+
     if M == 0 or N == 0:
-        output = torch.empty((*batch_dims, N), device=input.device, dtype=input.dtype)
-        return output.squeeze(0) if single_1d else output
+        return torch.empty(output_shape, device=input.device, dtype=input.dtype)
 
     bias_is_vector = (
         bias is not None
         and bias.numel() == N
         and (bias.dim() == 1 or all(dim == 1 for dim in bias.shape[:-1]))
     )
-    if bias_is_vector and bias.dim() > 0 and bias.stride(-1) != 1:
-        bias = bias.contiguous()
+    if bias_is_vector:
+        if bias.dim() > 0 and bias.stride(-1) != 1:
+            bias = bias.contiguous()
+    elif bias is not None and bias.ndim > 1 and bias_shape != output_shape:
+        # A flattened addmm bias can be viewed in the unflattened output layout.
+        bias = expanded_bias.view(output_shape)
 
     input_flat = input.reshape(M, K)
     if not input_flat.is_contiguous():
@@ -396,15 +394,11 @@ def linear(input, weight, bias=None):
                 enable_auto_blockify=True,
             )
 
-    output = output.view(*batch_dims, N)
+    output = output.view(output_shape)
 
     if bias is not None and not bias_is_vector:
         add_(output, bias)
         if output.dtype != input.dtype:
             output = output.to(input.dtype)
-
-    # If original input was 1D, squeeze the batch dim
-    if single_1d:
-        output = output.squeeze(0)
 
     return output
