@@ -331,6 +331,11 @@ def test_trilinear_backward_regressions(case):
     dtype = torch.float64 if case == "fp64" else torch.float32
     if dtype == torch.float64 and not utils.fp64_is_supported:
         pytest.skip("FP64 is unavailable")
+    if flag_gems.vendor_name == "enflame" and case == "negative":
+        pytest.skip(
+            "enflame GCU has no complex64 support; the loss construction aborts "
+            "in torch.complex on device"
+        )
     empty = case in ("empty_reduced", "empty")
     shapes = ((2, 3), (2, 0), (3, 0)) if empty else ((2, 3), (2, 4), (3, 4))
     dims = [] if case == "empty" else [2] if empty else [1]

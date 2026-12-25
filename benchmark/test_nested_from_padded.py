@@ -56,6 +56,19 @@ class NestedFromPaddedBenchmark(base.Benchmark):
         # implementation which would raise.
         return [args[0].size()] + [deep_parse_shape(a) for a in args[1:]]
 
+    def _benchmark_callable(self, op, *args, **kwargs):
+        if flag_gems.vendor_name == "enflame" and self.is_backward:
+            # NestedTensorgcu has no aten::normal_ and no aten::is_same_size,
+            # so time the same backward through the output's flat values buffer.
+            out = op(*args, **kwargs).values()
+            dout = torch.randn(out.shape, dtype=out.dtype, device=out.device)
+            xs = [x for x in args if torch.is_tensor(x) and x.requires_grad]
+            fn = lambda: torch.autograd.grad(  # noqa: E731
+                (out,), xs, grad_outputs=(dout,), retain_graph=True
+            )
+            return fn, xs
+        return super()._benchmark_callable(op, *args, **kwargs)
+
     def get_input_iter(self, cur_dtype):
         for batch_size, max_len, head_dim in self.shapes:
             # Random per-batch sequence lengths in [1, max_len], with component 0
