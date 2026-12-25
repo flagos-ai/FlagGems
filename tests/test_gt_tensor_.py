@@ -344,8 +344,7 @@ def test_gt_tensor__ascend_large_grid(caplog):
     expected = receiver_cpu.gt_(other_cpu)
 
     with caplog.at_level(logging.DEBUG, logger="flag_gems.ops.gt"):
-        with flag_gems.use_gems(include=["gt_tensor_"]):
-            result = torch.ops.aten.gt_.Tensor(receiver, other)
+        result = flag_gems.gt_tensor_(receiver, other)
 
     assert result is receiver
     assert "GEMS GT_TENSOR_" in caplog.messages
