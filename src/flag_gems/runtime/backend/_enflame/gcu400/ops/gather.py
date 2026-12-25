@@ -73,11 +73,12 @@ GB_OH_GRID_CAP_LARGE = 384
 # program (rows are lanes, j is serial) and reduced by the merge kernel.
 GB_SPLIT_K = 8
 GB_SPLIT_ROWS = 128
+GB_SPLIT_ROWS_SMALL = 64
 GB_SPLIT_WARPS = 4
 GB_SPLIT_MERGE_BLOCK = 4096
 GB_SPLIT_MERGE_WARPS = 4
 GB_SPLIT_MAX_BYTES = 4 << 30
-GB_SPLIT_MIN_MACS = 1 << 28
+GB_SPLIT_MIN_MACS = 1 << 21
 
 
 @libentry()
@@ -433,6 +434,7 @@ def _gather_backward_2d(grad, index, out, dim):
     do_not_specialize=[
         "rows",
         "width",
+        "out_width",
         "seg",
         "grad_stride0",
         "idx_stride0",
@@ -445,75 +447,132 @@ def gather_backward_split_kernel(
     buf_ptr,
     rows,
     width,
+    out_width,
     seg,
     grad_stride0,
     idx_stride0,
     buf_stride0,
     ROWS: tl.constexpr,
+    EXACT: tl.constexpr,
+    ZERO_FIRST: tl.constexpr,
+    CB: tl.constexpr,
 ):
     """Atomic-free trailing-dim scatter-add over K interleaved partial buffers.
 
     Rows are the vector lanes and each program walks its j slice serially, so
     repeated indices within a row accumulate in program order; 4 consecutive j
     are deduplicated in registers so equal targets issue one read-modify-write.
+    EXACT elides the row and tail masks when rows is a multiple of ROWS and the
+    j slice is a multiple of 4. ZERO_FIRST clears this program's own partial
+    buffer slice before the scatter pass, replacing a separate zeros allocation.
     """
     r0 = tl.program_id(0) * ROWS
     s = tl.program_id(1)
     row = r0 + tl.arange(0, ROWS)
-    rmask = row < rows
     jb = tl.minimum(s * seg, width)
-    je = tl.minimum(jb + seg, width)
     ibase = row * idx_stride0
     gbase = row * grad_stride0
     obase = (
         buf_ptr + (s.to(tl.int64) * rows.to(tl.int64) + row.to(tl.int64)) * buf_stride0
     )
-    for j0 in tl.range(jb, je, 4):
-        m0 = rmask & (j0 < je)
-        m1 = rmask & (j0 + 1 < je)
-        m2 = rmask & (j0 + 2 < je)
-        m3 = rmask & (j0 + 3 < je)
-        i0 = tl.load(index_ptr + ibase + j0, mask=m0, other=-1).to(tl.int32)
-        i1 = tl.load(index_ptr + ibase + j0 + 1, mask=m1, other=-1).to(tl.int32)
-        i2 = tl.load(index_ptr + ibase + j0 + 2, mask=m2, other=-1).to(tl.int32)
-        i3 = tl.load(index_ptr + ibase + j0 + 3, mask=m3, other=-1).to(tl.int32)
-        v0 = tl.load(grad_ptr + gbase + j0, mask=m0, other=0.0).to(tl.float32)
-        v1 = tl.load(grad_ptr + gbase + j0 + 1, mask=m1, other=0.0).to(tl.float32)
-        v2 = tl.load(grad_ptr + gbase + j0 + 2, mask=m2, other=0.0).to(tl.float32)
-        v3 = tl.load(grad_ptr + gbase + j0 + 3, mask=m3, other=0.0).to(tl.float32)
-        e01 = i0 == i1
-        e02 = i0 == i2
-        e03 = i0 == i3
-        e12 = i1 == i2
-        e13 = i1 == i3
-        e23 = i2 == i3
-        f1 = ~e01
-        f2 = ~(e02 | e12)
-        f3 = ~(e03 | e13 | e23)
-        s0 = (
-            v0
-            + tl.where(e01, v1, 0.0)
-            + tl.where(e02, v2, 0.0)
-            + tl.where(e03, v3, 0.0)
-        )
-        s1 = v1 + tl.where(e12, v2, 0.0) + tl.where(e13, v3, 0.0)
-        s2 = v2 + tl.where(e23, v3, 0.0)
-        w0 = m0
-        w1 = m1 & f1
-        w2 = m2 & f2
-        w3 = m3 & f3
-        a0 = obase + i0
-        a1 = obase + i1
-        a2 = obase + i2
-        a3 = obase + i3
-        c0 = tl.load(a0, mask=w0, other=0.0)
-        c1 = tl.load(a1, mask=w1, other=0.0)
-        c2 = tl.load(a2, mask=w2, other=0.0)
-        c3 = tl.load(a3, mask=w3, other=0.0)
-        tl.store(a0, c0 + s0, mask=w0)
-        tl.store(a1, c1 + s1, mask=w1)
-        tl.store(a2, c2 + s2, mask=w2)
-        tl.store(a3, c3 + v3, mask=w3)
+    if ZERO_FIRST:
+        rmask0 = row < rows
+        for z0 in range(0, out_width, CB):
+            zc = z0 + tl.arange(0, CB)
+            zmask = (zc < out_width)[:, None] & rmask0[None, :]
+            tl.store(
+                zc[:, None] + obase[None, :],
+                tl.zeros((CB, ROWS), dtype=tl.float32),
+                mask=zmask,
+            )
+    if EXACT:
+        for j0 in tl.range(jb, jb + seg, 4):
+            i0 = tl.load(index_ptr + ibase + j0).to(tl.int32)
+            i1 = tl.load(index_ptr + ibase + j0 + 1).to(tl.int32)
+            i2 = tl.load(index_ptr + ibase + j0 + 2).to(tl.int32)
+            i3 = tl.load(index_ptr + ibase + j0 + 3).to(tl.int32)
+            v0 = tl.load(grad_ptr + gbase + j0).to(tl.float32)
+            v1 = tl.load(grad_ptr + gbase + j0 + 1).to(tl.float32)
+            v2 = tl.load(grad_ptr + gbase + j0 + 2).to(tl.float32)
+            v3 = tl.load(grad_ptr + gbase + j0 + 3).to(tl.float32)
+            e01 = i0 == i1
+            e02 = i0 == i2
+            e03 = i0 == i3
+            e12 = i1 == i2
+            e13 = i1 == i3
+            e23 = i2 == i3
+            q1 = ~e01
+            q2 = ~(e02 | e12)
+            q3 = ~(e03 | e13 | e23)
+            u0 = (
+                v0
+                + tl.where(e01, v1, 0.0)
+                + tl.where(e02, v2, 0.0)
+                + tl.where(e03, v3, 0.0)
+            )
+            u1 = v1 + tl.where(e12, v2, 0.0) + tl.where(e13, v3, 0.0)
+            u2 = v2 + tl.where(e23, v3, 0.0)
+            a0 = obase + i0
+            a1 = obase + i1
+            a2 = obase + i2
+            a3 = obase + i3
+            c0 = tl.load(a0)
+            c1 = tl.load(a1, mask=q1, other=0.0)
+            c2 = tl.load(a2, mask=q2, other=0.0)
+            c3 = tl.load(a3, mask=q3, other=0.0)
+            tl.store(a0, c0 + u0)
+            tl.store(a1, c1 + u1, mask=q1)
+            tl.store(a2, c2 + u2, mask=q2)
+            tl.store(a3, c3 + v3, mask=q3)
+    else:
+        rmask = row < rows
+        je = tl.minimum(jb + seg, width)
+        for j0 in tl.range(jb, je, 4):
+            m0 = rmask & (j0 < je)
+            m1 = rmask & (j0 + 1 < je)
+            m2 = rmask & (j0 + 2 < je)
+            m3 = rmask & (j0 + 3 < je)
+            i0 = tl.load(index_ptr + ibase + j0, mask=m0, other=-1).to(tl.int32)
+            i1 = tl.load(index_ptr + ibase + j0 + 1, mask=m1, other=-1).to(tl.int32)
+            i2 = tl.load(index_ptr + ibase + j0 + 2, mask=m2, other=-1).to(tl.int32)
+            i3 = tl.load(index_ptr + ibase + j0 + 3, mask=m3, other=-1).to(tl.int32)
+            v0 = tl.load(grad_ptr + gbase + j0, mask=m0, other=0.0).to(tl.float32)
+            v1 = tl.load(grad_ptr + gbase + j0 + 1, mask=m1, other=0.0).to(tl.float32)
+            v2 = tl.load(grad_ptr + gbase + j0 + 2, mask=m2, other=0.0).to(tl.float32)
+            v3 = tl.load(grad_ptr + gbase + j0 + 3, mask=m3, other=0.0).to(tl.float32)
+            e01 = i0 == i1
+            e02 = i0 == i2
+            e03 = i0 == i3
+            e12 = i1 == i2
+            e13 = i1 == i3
+            e23 = i2 == i3
+            f1 = ~e01
+            f2 = ~(e02 | e12)
+            f3 = ~(e03 | e13 | e23)
+            s0 = (
+                v0
+                + tl.where(e01, v1, 0.0)
+                + tl.where(e02, v2, 0.0)
+                + tl.where(e03, v3, 0.0)
+            )
+            s1 = v1 + tl.where(e12, v2, 0.0) + tl.where(e13, v3, 0.0)
+            s2 = v2 + tl.where(e23, v3, 0.0)
+            w0 = m0
+            w1 = m1 & f1
+            w2 = m2 & f2
+            w3 = m3 & f3
+            a0 = obase + i0
+            a1 = obase + i1
+            a2 = obase + i2
+            a3 = obase + i3
+            c0 = tl.load(a0, mask=w0, other=0.0)
+            c1 = tl.load(a1, mask=w1, other=0.0)
+            c2 = tl.load(a2, mask=w2, other=0.0)
+            c3 = tl.load(a3, mask=w3, other=0.0)
+            tl.store(a0, c0 + s0, mask=w0)
+            tl.store(a1, c1 + s1, mask=w1)
+            tl.store(a2, c2 + s2, mask=w2)
+            tl.store(a3, c3 + v3, mask=w3)
 
 
 @libentry()
@@ -555,18 +614,25 @@ def _gather_backward_split_eligible(self, grad, index, ndim_dim):
     return GB_SPLIT_K * rows * out_width * 4 <= GB_SPLIT_MAX_BYTES
 
 
+def _gather_backward_split_rows(rows):
+    return GB_SPLIT_ROWS_SMALL if rows <= 512 else GB_SPLIT_ROWS
+
+
 def _gather_backward_split(grad, index, self_shape):
     """Dispatch the split scatter kernel plus its merge kernel."""
     rows, width = index.shape
     out_width = self_shape[1]
     K = GB_SPLIT_K
     seg = (width + K - 1) // K
-    buf = grad.new_zeros((K, rows, out_width), dtype=torch.float32)
+    split_rows = _gather_backward_split_rows(rows)
+    exact = rows % split_rows == 0 and seg % 4 == 0 and seg * K == width
+    buf = grad.new_empty((K, rows, out_width), dtype=torch.float32)
     out = grad.new_empty(self_shape)
-    grid = ((rows + GB_SPLIT_ROWS - 1) // GB_SPLIT_ROWS, K)
+    grid = ((rows + split_rows - 1) // split_rows, K)
     n = rows * out_width
     mblock = GB_SPLIT_MERGE_BLOCK
     mgrid = (min((n + mblock - 1) // mblock, 65535),)
+    cb = min(triton.next_power_of_2(out_width), 256)
     with torch_device_fn.device(grad.device):
         gather_backward_split_kernel[grid](
             grad,
@@ -574,11 +640,15 @@ def _gather_backward_split(grad, index, self_shape):
             buf,
             rows,
             width,
+            out_width,
             seg,
             grad.stride(0),
             index.stride(0),
             out_width,
-            ROWS=GB_SPLIT_ROWS,
+            ROWS=split_rows,
+            EXACT=exact,
+            ZERO_FIRST=True,
+            CB=cb,
             num_warps=GB_SPLIT_WARPS,
         )
         gather_backward_merge_kernel[mgrid](

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from .. import native_runtime
 from .__ilshift__ import __ilshift__
 from ._adaptive_avg_pool3d_backward import (
     _adaptive_avg_pool3d_backward,
@@ -40,6 +41,7 @@ from .adaptive_avg_pool3d_out import (
     adaptive_avg_pool3d,
     adaptive_avg_pool3d_out,
 )
+from .adaptive_max_pool2d import adaptive_max_pool2d
 from .adaptive_max_pool3d import adaptive_max_pool3d
 from .add import add
 from .add_relu_ import add_relu_
@@ -56,12 +58,14 @@ from .amin import amin
 from .amin_ import amin_
 from .aminmax import _aminmax, _aminmax_out, aminmax
 from .angle import angle
-from .any import any, any_dim, any_dims
+from .any import any, any_dim
+from .any_dims import any_dims
 from .arange import arange, arange_start
 from .arccos import arccos
 from .arccos_ import arccos_
 from .arccosh_ import arccosh_
 from .arcsin import arcsin
+from .arcsin_ import arcsin_
 from .arctan import arctan
 from .arctan_ import arctan_
 from .arctanh import arctanh
@@ -126,14 +130,20 @@ from .concat import concat
 from .concatenate import concatenate
 from .conv2d import conv2d
 from .conv_tbc import conv_tbc, conv_tbc_out
+from .conv_transpose3d import conv_transpose3d
 from .convolution import convolution
 from .convolution_backward import convolution_backward, convolution_backward_out
+from .convolution_overrideable import (
+    convolution_overrideable,
+    convolution_overrideable_out,
+)
 from .copy import copy, copy_
 from .corrcoef import corrcoef
 from .cosh_ import cosh_
 from .cosh_out import cosh_out
 from .cosine_embedding_loss import cosine_embedding_loss
 from .count_nonzero import count_nonzero
+from .cov import cov
 from .cross import cross
 from .cross_out import cross_out
 from .cudnn_convolution import cudnn_convolution
@@ -146,6 +156,7 @@ from .deg2rad_ import deg2rad_
 from .deg2rad_out import deg2rad_out
 from .diag import diag
 from .diag_embed import diag_embed
+from .diagflat import diagflat
 from .diagonal import diagonal_backward
 from .diagonal_copy import diagonal_copy
 from .diagonal_scatter import diagonal_scatter
@@ -179,6 +190,7 @@ from .fake_quantize_per_tensor_affine_cachemask_out import (
     fake_quantize_per_tensor_affine_cachemask_out,
 )
 from .feature_dropout import feature_dropout
+from .feature_dropout_ import feature_dropout_
 from .fft_ifftshift import fft_ifftshift
 from .fill import fill_scalar, fill_scalar_, fill_tensor, fill_tensor_
 from .fill_diagonal_ import fill_diagonal_
@@ -187,10 +199,12 @@ from .fill_tensor_out import fill_tensor_out
 from .fix import fix
 from .flash_api import mha_fwd, mha_varlan_fwd, mha_varlan_fwd_opt  # noqa: F401
 from .flash_attention_backward import flash_attention_backward
+from .flatten_dense_tensors import flatten_dense_tensors
 from .flip import flip
 from .float_power_ import float_power_tensor_scalar_, float_power_tensor_tensor_
 from .float_power_scalar_tensor_out import float_power_scalar_tensor_out
 from .floor import floor
+from .floor_divide import floor_divide, floor_divide_
 from .floor_out import floor_out
 from .foreach_abs import foreach_abs
 from .foreach_abs_ import foreach_abs_
@@ -282,6 +296,7 @@ from .foreach_tanh_ import foreach_tanh_
 from .foreach_trunc_ import foreach_trunc_
 from .frac import frac
 from .frac_ import frac_
+from .fractional_max_pool3d import fractional_max_pool3d
 from .full import full
 from .full_like import full_like
 from .fused_adam_ import fused_adam_
@@ -296,6 +311,7 @@ from .greater_out import greater_out
 from .greater_scalar import greater_scalar
 from .greater_scalar_out import greater_scalar_out
 from .grid_sampler_2d import grid_sampler_2d
+from .grid_sampler_3d_backward import grid_sampler_3d_backward
 from .grouped_gemm_w8a8 import grouped_gemm_w8a8
 from .grouped_matmul import grouped_matmul
 from .groupnorm import group_norm, group_norm_backward
@@ -390,6 +406,7 @@ from .linspace import linspace
 from .log1p import log1p
 from .log2 import log2
 from .log2_ import log2_
+from .log2_backward import log2_backward
 from .log10_out import log10_out
 from .log_ import log_
 from .log_normal import log_normal
@@ -413,9 +430,9 @@ from .masked_scatter_backward import masked_scatter_backward
 from .masked_select import masked_select
 from .matmul_bf16 import matmul_bf16  # noqa: F401
 from .matmul_bias_activation import matmul_bias_activation
-from .matmul_int8 import matmul_int8  # noqa: F401
 from .matmuladd import matmuladd
 from .max import max, max_dim
+from .max_pool3d_with_indices_backward import max_pool3d_with_indices_backward
 from .mean import mean, mean_dim
 from .min import min, min_dim
 from .mish import mish
@@ -496,12 +513,12 @@ from .rms_norm_w8a16_int8 import rms_norm_w8a16_int8  # noqa: F401
 from .rnn_relu_cell import rnn_relu_cell  # noqa: F401
 from .rnn_tanh import rnn_tanh, rnn_tanh_data
 from .rnn_tanh_cell import rnn_tanh_cell  # noqa: F401
+from .roll import roll, roll_backward
 from .round import round, round_, round_backward
 from .round_out import round_out
 from .router_gemm import router_gemm
 from .row_indices_copy_out import row_indices_copy_out
 from .rrelu import rrelu
-from .rrelu_with_noise import rrelu_with_noise, rrelu_with_noise_
 from .rsub_scalar import rsub_scalar
 from .rsub_tensor import rsub_tensor
 from .scatter import scatter, scatter_
@@ -525,6 +542,7 @@ from .softmax_backward_data import softmax_backward_data
 from .softplus_backward import softplus_backward
 from .softshrink_backward import softshrink_backward
 from .sort import sort, sort_stable
+from .sparse_addmm_backward import _sparse_addmm, sparse_addmm_backward
 from .sparse_sampled_addmm import sparse_sampled_addmm, sparse_sampled_addmm_out
 from .special_erf import special_erf
 from .special_erfc import special_erfc
@@ -539,6 +557,7 @@ from .special_xlogy_ import special_xlogy_
 from .square_ import square_
 from .squeeze_copy import squeeze_copy
 from .stack import stack
+from .standard_gamma_grad import standard_gamma_grad
 from .subtract import subtract
 from .subtract_ import subtract_
 from .sum import sum, sum_dim, sum_dim_out, sum_out
@@ -627,6 +646,7 @@ __all__ = [
     "_scaled_dot_product_flash_attention",
     "_segment_reduce_backward",
     "_segment_reduce_backward_out",
+    "_sparse_addmm",
     "_transform_bias_rescale_qkv",
     "_trilinear",
     "_trilinear_out",
@@ -642,6 +662,7 @@ __all__ = [
     "adaptive_avg_pool3d",
     "adaptive_avg_pool3d_backward_grad_input",
     "adaptive_avg_pool3d_out",
+    "adaptive_max_pool2d",
     "adaptive_max_pool3d",
     "add",
     "add_relu_",
@@ -672,6 +693,7 @@ __all__ = [
     "arccos_",
     "arccosh_",
     "arcsin",
+    "arcsin_",
     "arctan",
     "arctan_",
     "arctanh",
@@ -726,9 +748,12 @@ __all__ = [
     "conv2d",
     "conv_tbc",
     "conv_tbc_out",
+    "conv_transpose3d",
     "convolution",
     "convolution_backward",
     "convolution_backward_out",
+    "convolution_overrideable",
+    "convolution_overrideable_out",
     "copy",
     "copy_",
     "corrcoef",
@@ -736,6 +761,7 @@ __all__ = [
     "cosh_out",
     "cosine_embedding_loss",
     "count_nonzero",
+    "cov",
     "cross",
     "cross_out",
     "cudnn_convolution",
@@ -748,6 +774,7 @@ __all__ = [
     "deg2rad_out",
     "diag",
     "diag_embed",
+    "diagflat",
     "diagonal_backward",
     "diagonal_copy",
     "diagonal_scatter",
@@ -775,6 +802,7 @@ __all__ = [
     "fake_quantize_per_tensor_affine_cachemask",
     "fake_quantize_per_tensor_affine_cachemask_out",
     "feature_dropout",
+    "feature_dropout_",
     "fft_ifftshift",
     "fill_diagonal_",
     "fill_scalar",
@@ -788,11 +816,14 @@ __all__ = [
     "flash_attention_forward",
     "flash_attn_varlen_func",
     "flash_attn_varlen_opt_func",
+    "flatten_dense_tensors",
     "flip",
     "float_power_scalar_tensor_out",
     "float_power_tensor_scalar_",
     "float_power_tensor_tensor_",
     "floor",
+    "floor_divide",
+    "floor_divide_",
     "floor_out",
     "foreach_abs",
     "foreach_abs_",
@@ -875,6 +906,7 @@ __all__ = [
     "foreach_trunc_",
     "frac",
     "frac_",
+    "fractional_max_pool3d",
     "full",
     "full_like",
     "fused_adam_",
@@ -893,6 +925,7 @@ __all__ = [
     "greater_scalar",
     "greater_scalar_out",
     "grid_sampler_2d",
+    "grid_sampler_3d_backward",
     "group_norm",
     "group_norm_backward",
     "grouped_gemm_w8a8",
@@ -999,6 +1032,7 @@ __all__ = [
     "log1p",
     "log2",
     "log2_",
+    "log2_backward",
     "log_",
     "log_normal",
     "log_normal_",
@@ -1029,6 +1063,7 @@ __all__ = [
     "matmuladd",
     "max",
     "max_dim",
+    "max_pool3d_with_indices_backward",
     "mean",
     "mean_dim",
     "min",
@@ -1118,6 +1153,8 @@ __all__ = [
     "rms_norm_w8a16_int8",
     "rnn_tanh",
     "rnn_tanh_data",
+    "roll",
+    "roll_backward",
     "round",
     "round_",
     "round_backward",
@@ -1161,6 +1198,7 @@ __all__ = [
     "softshrink_backward",
     "sort",
     "sort_stable",
+    "sparse_addmm_backward",
     "sparse_sampled_addmm",
     "sparse_sampled_addmm_out",
     "special_erf",
@@ -1176,6 +1214,7 @@ __all__ = [
     "square_",
     "squeeze_copy",
     "stack",
+    "standard_gamma_grad",
     "subtract",
     "subtract_",
     "sum",
@@ -1238,3 +1277,10 @@ __all__ = [
     "zeros",
     "zeros_like",
 ]
+
+if native_runtime.get_torch_npu() is not None:
+    from .matmul_int8 import matmul_int8  # noqa: F401
+    from .rrelu_with_noise import rrelu_with_noise, rrelu_with_noise_
+else:
+    for _name in ("rrelu_with_noise", "rrelu_with_noise_"):
+        __all__.remove(_name)
