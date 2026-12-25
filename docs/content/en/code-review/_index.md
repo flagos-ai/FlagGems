@@ -21,7 +21,7 @@ weight: 62
 
 # FlagGems PR Review
 
-This guide defines the human PR review workflow for FlagGems, how human review complements CI, and how reviewers operate the `$flaggems-pr-review` agent skill. Agent-specific execution rules and defect checklists live in the [review skill](https://github.com/flagos-ai/FlagGems/blob/master/.agents/skills/flaggems-pr-review/SKILL.md).
+This guide defines the human PR review workflow for FlagGems, how human review complements CI, and how reviewers operate the `flaggems-pr-review` agent skill. Agent-specific execution rules and defect checklists live in the [review skill](https://github.com/flagos-ai/FlagGems/blob/master/.agents/skills/flaggems-pr-review/SKILL.md).
 
 ## 1. Author preparation (before requesting review)
 
@@ -33,7 +33,7 @@ This guide defines the human PR review workflow for FlagGems, how human review c
 
 ```mermaid
 flowchart LR
-    A["1. Check CI & Triage"] --> B["2. Run $flaggems-pr-review"]
+    A["1. Check CI & Triage"] --> B["2. Run flaggems-pr-review"]
     B --> C["3. Human Verification"]
     C --> D["4. Post Concise English Comments"]
     D --> E["5. Follow-up & Converge"]
@@ -44,7 +44,7 @@ flowchart LR
    - Always ignore failures in `backend-tests / enflame-tops1929 / test`.
    - When the PR does **not** have the `vendor/ascend` label, failures in `backend-tests / ascend-cann900 / test` and `unittest-required` can be ignored (still check the other relevant test jobs such as `triton-test` or the target vendor's job).
    If static rules fail, ask the author to fix CI first (maintainers can comment `/fix-sort` for export/YAML sorting or `/test <operator>:<runner>` for on-demand device runs). Route shared `src/flag_gems/`, `cpp/`, `tools/`, or public API changes to the relevant [.github/CODEOWNERS](https://github.com/flagos-ai/FlagGems/blob/master/.github/CODEOWNERS).
-2. **Run `$flaggems-pr-review` for initial triage (optional, recommended)**. Invoke the skill locally on the PR number/URL, branch, or working-tree diff to trace entry points, check CI blind spots, and draft verified candidate findings.
+2. **Run `flaggems-pr-review` for initial triage (optional, recommended)**. Invoke the skill locally from your coding agent with a PR number/URL, branch, or working-tree diff to trace entry points, check CI blind spots, and draft verified candidate findings.
 3. **Verify as a human reviewer**. Treat agent output as a draft, never an automatic verdict. Inspect the cited `path:line` and surrounding code yourself, confirm that each blocker is real and non-redundant, and decide the final severity (**Blocking**, **Needs verification**, or **Suggestion**).
 4. **Post actionable feedback on GitHub**. Only after human confirmation, post concise **English** inline comments anchored to the relevant lines (2–4 sentences: trigger, impact, and concrete fix), and place cross-file or evidence gaps in the top-level review summary.
 5. **Converge on follow-up reviews**. Verify prior blockers first, focus on the interdiff since the last reviewed commit, and check for unaddressed maintainer comments. Do not move goalposts on unchanged, already-covered code unless a concrete defect is found.
@@ -81,13 +81,20 @@ python -m pytest benchmark/test_softmax.py::test_softmax -s
 | **Needs verification** | Missing or stale evidence (untested hardware, skipped critical cases, unverified benchmark/accuracy). Name the exact command, log, or CI job needed to settle it; blocks merge if required for the change. |
 | **Suggestion** | Optional readability or maintainability improvement with no material behavioral impact. |
 
-## 6. Operating the `$flaggems-pr-review` skill
+## 6. Operating the `flaggems-pr-review` skill
 
-Invoke `$flaggems-pr-review` inside a FlagGems checkout to assist with PR review:
+The review skill lives in `.agents/skills/flaggems-pr-review/` and is symlinked from `.claude/skills -> ../.agents/skills` for Claude Code compatibility, enabling automatic discovery across major agent tools:
+
+| Agent tool | Discovery path | How to invoke |
+| --- | --- | --- |
+| **Codex** | `.agents/skills/` | `$flaggems-pr-review 12832` |
+| **Claude Code** | `.claude/skills/` (symlink to `.agents/skills/`) | `/flaggems-pr-review 12832` or mention `flaggems-pr-review` in natural language |
+| **Antigravity (`agy`)** | `.agents/skills/` (workspace auto-discovery) | Ask in chat, e.g., "Use `flaggems-pr-review` to review PR #12832" (loaded on demand) |
+| **Other agents (Cursor, Copilot, Windsurf, etc.)** | `.agents/skills/` or explicit file read | Instruct the agent to read `.agents/skills/flaggems-pr-review/SKILL.md` before reviewing |
 
 - **What to pass**:
-  - GitHub PR: PR number or URL (e.g., `$flaggems-pr-review 12832`).
-  - Local branch or range: branch name and intended base when known (e.g., `$flaggems-pr-review HEAD against origin/master`).
+  - GitHub PR: PR number or URL (e.g., review PR `#12832`).
+  - Local branch or range: branch name and intended base when known (e.g., `HEAD` against `origin/master`).
   - Working tree: ask to review staged or unstaged local changes before opening a PR.
   - Follow-up round: point to the same PR after new commits so the agent checks prior blockers and the interdiff.
 - **Human-in-the-loop rule**:
