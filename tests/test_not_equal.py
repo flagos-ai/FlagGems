@@ -239,6 +239,43 @@ def test_not_equal_strided_tensor_and_scalar():
 
 
 @pytest.mark.not_equal
+@pytest.mark.parametrize(
+    "view",
+    ["transpose", "permute", "slice", "expand", "negative_scalar", "bool_transpose"],
+)
+def test_not_equal_scalar_strided_views(view):
+    if view == "transpose":
+        inp = torch.randn(8, 5, device=flag_gems.device).t()
+        scalar = 0.5
+    elif view == "permute":
+        inp = torch.randint(
+            -2, 3, (2, 3, 8), dtype=torch.int64, device=flag_gems.device
+        ).permute(2, 0, 1)
+        scalar = 0
+    elif view == "slice":
+        inp = torch.arange(60, dtype=torch.int32, device=flag_gems.device).reshape(
+            6, 10
+        )[:, ::2]
+        scalar = 3
+    elif view == "expand":
+        wide = torch.randint(0, 2, (3, 4), device=flag_gems.device)
+        inp = wide.unsqueeze(0).expand(5, -1, -1)
+        scalar = 1
+    elif view == "negative_scalar":
+        inp = torch.randint(
+            -2, 3, (4, 6), dtype=torch.int32, device=flag_gems.device
+        ).t()
+        scalar = -1
+    else:
+        inp = torch.tensor([[True, False], [False, True]], device=flag_gems.device).t()
+        scalar = True
+    expected = inp.cpu() != scalar
+    # Call the scalar entry point directly: flag_gems.not_equal is overridden by
+    # the Ascend backend, which would hide this kernel behind the vendor copy.
+    utils.gems_assert_equal(flag_gems.not_equal_scalar(inp, scalar), expected)
+
+
+@pytest.mark.not_equal
 @pytest.mark.parametrize("value_range", SPEC_VALUE_RANGES)
 @pytest.mark.parametrize("dtype", SPEC_FLOAT_DTYPES + SPEC_INT_DTYPES)
 def test_not_equal_spec_identical(dtype, value_range):
@@ -268,7 +305,10 @@ def test_not_equal_scalar_spec_float(shape, dtype, param):
     # on both sides, so equal_nan must be set for the nan scalar.
     _, scalar = param
     inp1 = spec_float_input(dtype, shape, -1.0, 1.0)
-    ref_inp1 = utils.to_reference(inp1)
+    # The reference stays on the CPU: torch_npu's native not_equal aborts the
+    # whole process when the scalar is exactly INT32_MIN, which would kill the
+    # Ascend test runner instead of reporting a failure.
+    ref_inp1 = utils.to_reference(inp1).to("cpu")
 
     ref_out = torch.not_equal(ref_inp1, scalar)
     res_out = flag_gems.not_equal_scalar(inp1, scalar)
@@ -286,7 +326,8 @@ def test_not_equal_scalar_spec_int(shape, dtype, param):
     # dtype's window. The kernel handles both through the fp32 cast.
     _, scalar = param
     inp1 = spec_int_input(dtype, shape, -128, 128)
-    ref_inp1 = utils.to_reference(inp1)
+    # CPU reference for the same INT32_MIN abort as the float case above.
+    ref_inp1 = utils.to_reference(inp1).to("cpu")
 
     ref_out = torch.not_equal(ref_inp1, scalar)
     res_out = flag_gems.not_equal_scalar(inp1, scalar)
