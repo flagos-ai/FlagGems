@@ -14,6 +14,7 @@
 
 from ._adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
 from ._adaptive_avg_pool3d_backward import _adaptive_avg_pool3d_backward
+from ._addmm_activation import _addmm_activation
 from ._amp_foreach_non_finite_check_and_unscale_ import (
     _amp_foreach_non_finite_check_and_unscale_,
 )
@@ -449,6 +450,7 @@ from .weight_norm import (  # noqa: F401
 __all__ = [
     "_adaptive_avg_pool2d_backward",
     "_adaptive_avg_pool3d_backward",
+    "_addmm_activation",
     "_amp_foreach_non_finite_check_and_unscale_",
     "_conj",
     "_conv_depthwise2d",
