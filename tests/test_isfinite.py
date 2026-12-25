@@ -31,6 +31,32 @@ def test_isfinite(shape, dtype):
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.isfinite(ref_inp)
-    with flag_gems.use_gems():
-        res_out = torch.isfinite(inp)
+    res_out = flag_gems.isfinite(inp)
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.isfinite
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend isfinite large-tensor regression",
+)
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (73728 * 1024,),
+        (1024, 65537),
+        (64, 1024, 1025),
+    ],
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_isfinite_ascend_large_shapes(shape, dtype):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    flat = inp.view(-1)
+    flat[0] = float("inf")
+    flat[1] = float("-inf")
+    flat[-1] = float("nan")
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.isfinite(ref_inp)
+    res_out = flag_gems.isfinite(inp)
     utils.gems_assert_equal(res_out, ref_out)

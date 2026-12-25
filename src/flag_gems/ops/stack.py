@@ -84,10 +84,40 @@ def stack_copy_func_kernel_4(
     tl.store(out_ptr + out_idx, data, mask=mask)
 
 
+class _Stack(torch.autograd.Function):
+    """stack backward: the gradient of each input tensor is the upstream gradient
+    narrowed along the stacked dim, matching ATen."""
+
+    @staticmethod
+    def forward(ctx, dim, *tensors):
+        ctx.dim = dim
+        ctx.num_tensors = len(tensors)
+        return _stack_impl(list(tensors), dim)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grads = [
+            grad_output.select(ctx.dim, i) if ctx.needs_input_grad[i + 1] else None
+            for i in range(ctx.num_tensors)
+        ]
+        # one leading None for the non-tensor dim argument
+        return (None,) + tuple(grads)
+
+
 def stack(
     tensors: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
     logger.debug("GEMS STACK")
+    if torch.is_grad_enabled() and any(
+        torch.is_tensor(t) and t.requires_grad for t in tensors
+    ):
+        return _Stack.apply(dim, *tensors)
+    return _stack_impl(tensors, dim)
+
+
+def _stack_impl(
+    tensors: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
+) -> torch.Tensor:
 
     if len(tensors) == 0:
         raise RuntimeError("stack expected a non-empty TensorList")

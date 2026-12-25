@@ -33,14 +33,14 @@ def _is_op_registered(lib_name, op_name):
 
 def _ensure_vllm_library_exists(lib_name, ops_to_check=None):
     module_map = {
-        "_C": "vllm._C",
-        "_moe_C": "vllm._moe_C",
-        "_vllm_fa3_C": "vllm.vllm_flash_attn._vllm_fa3_C",
-        "_C_cache_ops": "vllm._C_cache_ops",
+        "_C": ("vllm._C", "vllm._C_stable_libtorch"),
+        "_moe_C": ("vllm._moe_C", "vllm._moe_C_stable_libtorch"),
+        "_vllm_fa3_C": ("vllm.vllm_flash_attn._vllm_fa3_C",),
+        "_C_cache_ops": ("vllm._C_cache_ops", "vllm._C_stable_libtorch"),
     }
 
-    module_name = module_map.get(lib_name)
-    if module_name:
+    module_names = module_map.get(lib_name, ())
+    for module_name in module_names:
         imported = _try_import_vllm_extension(module_name)
         if imported:
             if ops_to_check:
@@ -155,7 +155,11 @@ def patch_vllm_lib(lib_name, fn_name, fn, key, verbose=True):
         raise ValueError(f"Library {lib_name} is not recognized.")
 
     lib = libs[lib_name]
-    lib.impl(fn_name, fn, key)
+    # Use allow_override=True to make patch_empty_vllm() idempotent: calling it
+    # multiple times should not raise RuntimeError if the kernel is already
+    # registered. This is necessary because the same ops may be registered
+    # through different code paths (e.g., flag_gems.enable() + patch_empty_vllm()).
+    lib.impl(fn_name, fn, key, allow_override=True)
 
     if verbose:
         print(f"Patched torch.ops.{lib_name}.{fn_name} with FLAGGEMS {fn.__name__}")
