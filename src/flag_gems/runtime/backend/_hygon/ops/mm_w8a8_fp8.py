@@ -204,13 +204,16 @@ class _Plan(NamedTuple):
         return triton.cdiv(m, self.bm) if grouped else 0
 
     def descriptor_stride(self, k):
-        # At K=5120 one descriptor index per row removes the residual
+        # For these projections one index per row removes the residual
         # byte offset from indexed loads and keeps bounds in row units.
         if k == 5120 and self.algorithm in (
             _Algorithm.WS_RECT,
             _Algorithm.WS_TRANSPOSED,
         ):
             return k
+        if self.algorithm == _Algorithm.WS_DEEP and self.bm == 128:
+            if (self.narrow_deep and k == 2304) or (self.packed_deep and k == 5120):
+                return k
         if self.algorithm == _Algorithm.WS_WIDE and self.bm == 256:
             return k if k == 8192 and not self.long_k else 1024
         return 1 << (k.bit_length() - 1)
@@ -3138,7 +3141,7 @@ def _shape_supported(plan, m, n, k):
     if a == _Algorithm.WS_RECT:
         return k in (5120, 8192)
     if a == _Algorithm.WS_DEEP:
-        return k in ((5120, 8192) if plan.narrow_deep else (1280, 5120))
+        return k in ((2304, 5120, 8192) if plan.narrow_deep else (1280, 5120))
     if a == _Algorithm.WS_WIDE:
         return bm != 192 or m % 32 == 0
     if a == _Algorithm.WS_PANEL:

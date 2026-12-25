@@ -1096,6 +1096,9 @@ def test_mm_w8a8_fp8_hygon_additional_assembly_dispatch(shape, family):
         ((24, 5120, 2304), 32, ("DIRECT_LDS_SMALL_M", 32, 96)),
         ((32, 5120, 2304), 32, ("DIRECT_LDS_SMALL_M", 32, 96)),
         ((24, 5120, 8192), 32, ("DIRECT_LDS_SMALL_M", 32, 96)),
+        ((120, 5120, 2304), 128, ("WS_DEEP", 128, 96)),
+        ((128, 5120, 2304), 128, ("WS_DEEP", 128, 96)),
+        ((432, 1792, 5120), 128, ("WS_DEEP", 128, 128)),
         ((120, 4608, 5120), 128, ("WS_DEEP", 128, 96)),
         ((232, 4608, 5120), 128, ("WS_RECT", 128, 192)),
         ((432, 4608, 5120), 256, ("WS_RECT", 256, 192)),
@@ -1154,7 +1157,11 @@ def test_mm_w8a8_fp8_hygon_extended_assembly_graph(monkeypatch, shape, block_m, 
         )
         or op._supports_asm_launch(12)
     )
-    force_plan = m in (1, 2, 4) or (m >= 120 and (n, k) in ((4608, 5120), (5120, 2304)))
+    force_plan = (
+        m in (1, 2, 4)
+        or family.algorithm == op._Algorithm.WS_DEEP
+        or (m >= 120 and (n, k) in ((4608, 5120), (5120, 2304)))
+    )
     if eligible:
         groups, buffered = op._candidate_groups(a, b, sa, sb, out)
         assert family in groups
@@ -1300,6 +1307,9 @@ def test_mm_w8a8_fp8_hygon_range_candidates(monkeypatch):
         (8, 4096, 1280, ("LOCAL_SPLIT_K", 16, 64)),
         (11, 4096, 1280, ("LOCAL_SPLIT_K", 16, 64)),
         (16, 4096, 1280, ("LOCAL_SPLIT_K", 16, 64)),
+        (120, 5120, 2304, ("WS_DEEP", 128, 96)),
+        (128, 5120, 2304, ("WS_DEEP", 128, 96)),
+        (432, 1792, 5120, ("WS_DEEP", 128, 128)),
         (120, 4608, 5120, ("WS_DEEP", 128, 96)),
         (128, 4608, 5120, ("WS_DEEP", 128, 96)),
         (232, 4608, 5120, ("WS_RECT", 128, 192)),
@@ -1353,7 +1363,7 @@ def test_mm_w8a8_fp8_hygon_projection_candidates(m, n, k, family):
         assert family not in groups
         return
     assert family in groups
-    if n == 5120 and op._supports_asm_launch(12):
+    if (n, k) == (5120, 8192) and op._supports_asm_launch(12):
         assert op._Plan(op._Algorithm.WS_TRANSPOSED, 192, 256) in groups
     args = (a, b, sa, sb, c, m, n, k, False, False, str(a.device))
     configs = op._prune(op._extra_configs(groups, buffered), dict(zip(op._ARGS, args)))
@@ -1375,6 +1385,15 @@ def test_mm_w8a8_fp8_hygon_projection_candidates(m, n, k, family):
 @pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
 def test_mm_w8a8_fp8_hygon_projection_domains():
     op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    narrow = op._Plan(op._Algorithm.WS_DEEP, 128, 96)
+    packed = op._Plan(op._Algorithm.WS_DEEP, 128, 128)
+    for m in (120, 128):
+        assert op._matches_shape(narrow, m, 5120, 2304)
+    for m in (112, 124, 136):
+        assert not op._matches_shape(narrow, m, 5120, 2304)
+    assert op._matches_shape(packed, 432, 1792, 5120)
+    for m in (424, 440):
+        assert not op._matches_shape(packed, m, 1792, 5120)
     for n, k in ((4608, 5120), (5120, 2304)):
         square = op._Plan(op._Algorithm.WS_WIDE, 256, 256)
         transposed = op._Plan(op._Algorithm.WS_TRANSPOSED, 192, 256)
