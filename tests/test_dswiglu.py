@@ -198,3 +198,48 @@ def test_dswiglu_large_magnitude_bf16():
     fg_grad_input = flag_gems.dswiglu(grad_output, input_tensor, quantizer=None)
 
     utils.gems_assert_close(fg_grad_input, te_grad_input, torch.bfloat16)
+
+
+@pytest.mark.dswiglu
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin fp16 negative-gate regression",
+)
+def test_dswiglu_fp16_negative_gate():
+    torch.manual_seed(42)
+    device = flag_gems.device
+
+    n = 16
+    # fp16 sigmoid subnormals/underflow: sigmoid(-20) rounds to 0 and
+    # sigmoid(-10) is subnormal in fp16; large linear inputs expose both.
+    a = torch.tensor(
+        [
+            -20.0,
+            -10.0,
+            -9.0,
+            -8.0,
+            -30.0,
+            -15.0,
+            -3.0,
+            -1.0,
+            0.0,
+            1.0,
+            2.0,
+            3.0,
+            -5.0,
+            -12.0,
+            -25.0,
+            4.0,
+        ],
+        dtype=torch.float16,
+    ).to(device)
+    b = torch.full((n,), 65504.0, dtype=torch.float16, device=device)
+    input_tensor = torch.cat([a, b]).unsqueeze(0)
+    grad_output = torch.full((1, n), 0.5, dtype=torch.float16, device=device)
+
+    te_grad_input = TE_OP(grad_output, input_tensor).to(device)
+    te_grad_input = utils.to_reference(te_grad_input)
+
+    fg_grad_input = flag_gems.dswiglu(grad_output, input_tensor, quantizer=None)
+
+    utils.gems_assert_close(fg_grad_input, te_grad_input, torch.float16)

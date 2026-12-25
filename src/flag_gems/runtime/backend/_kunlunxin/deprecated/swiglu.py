@@ -137,20 +137,18 @@ __all__ = ["swiglu", "dswiglu"]
 def _rne(x, IS_BF16: tl.constexpr):
     """Round an f32 value to the input element precision (RNE), kept as f32.
 
-    Veltkamp split: ``c = x * (2**s + 1); hi = c - (c - x)`` yields x rounded
-    to ``24 - s`` significand bits under round-to-nearest-even, with s = 13 for
-    fp16 (11 bits) and s = 16 for bf16 (8 bits).  This is bit-exact with the
-    integer bias-add RNE over the normal f32 range (verified on 5.2M values
-    including exact ties) but much faster on XPU: the uint32 shift/mask
-    sequence scalarizes, while the three f32 ops stay vectorized (~4x on the
-    swish chain).  ``x * (2**s + 1)`` overflows f32 above ~5.2e33, so callers
-    must only pass operands inside the split's range.
+    fp16 uses the hardware f32->fp16 conversion, which applies RNE over the
+    full range (normal, subnormal and underflow to zero) and matches torch's
+    fp16 cast bit-for-bit.  bf16 uses the Veltkamp split
+    ``c = x * 65537; hi = c - (c - x)`` (s = 16 for 8 significand bits), which
+    is bit-exact with integer bias-add RNE over the normal f32 range.
+    Callers keep bf16 unbounded operands inside the split's range (see
+    ``_dswiglu_core``).
     """
     if IS_BF16:
         c = x * 65537.0
-    else:
-        c = x * 8193.0
-    return c - (c - x)
+        return c - (c - x)
+    return x.to(tl.float16).to(tl.float32)
 
 
 @triton.jit
@@ -173,8 +171,8 @@ def _dswiglu_core(
     allowance and the op would fail vs the native reference.  Triton/XPU
     alone (a) rounds bf16 muls with RZ and (b) fuses ``1 + x1*(1-s)`` into
     fma, both of which prevent the same collapse.  The final products are
-    kept in f32: they only differ from the reference's last rounding by
-    <= 2^-9 relative, far inside the test rtol.
+    kept in f32: they differ from the reference's last rounding by at most a
+    couple of input-dtype ulps, inside the test tolerance.
     """
     if LOW_PREC:
         sig = _rne(tl.sigmoid(block_a), IS_BF16)
@@ -321,9 +319,9 @@ def _pick_dswiglu_plan(M, N):
     * Tiny tensors: the flat pair kernel is launch-bound; ~4 CTAs of 1K lanes
       measure ~10us vs 18-20us for one giant masked tile (and bf16 has a 55us
       codegen cliff at a 16K-lane single CTA).
-    * Integer-RNE rounding scalarizes (~1ms for 8.4M elements); the f32
-      Veltkamp split used by ``_rne`` is exact and keeps the chain off the
-      critical path.
+    * Integer-RNE rounding scalarizes (~1ms for 8.4M elements); the
+      hardware fp16 cast (fp16) and Veltkamp split (bf16) keep the chain
+      exact and off the critical path.
     """
     if N <= 0:
         return ("generic", 8192, 8)
