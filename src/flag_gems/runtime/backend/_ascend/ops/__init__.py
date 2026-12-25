@@ -208,7 +208,12 @@ from .flash_attention_backward import flash_attention_backward
 from .flatten_dense_tensors import flatten_dense_tensors
 from .flip import flip
 from .float_power_ import float_power_tensor_scalar_, float_power_tensor_tensor_
+from .float_power_scalar_tensor import float_power_scalar_tensor
 from .float_power_scalar_tensor_out import float_power_scalar_tensor_out
+from .float_power_tensor_scalar import float_power_tensor_scalar
+from .float_power_tensor_scalar_out import float_power_tensor_scalar_out
+from .float_power_tensor_tensor import float_power_tensor_tensor
+from .float_power_tensor_tensor_out import float_power_tensor_tensor_out
 from .floor import floor
 from .floor_divide import floor_divide, floor_divide_
 from .floor_out import floor_out
@@ -836,9 +841,14 @@ __all__ = [
     "flash_attn_varlen_opt_func",
     "flatten_dense_tensors",
     "flip",
+    "float_power_scalar_tensor",
     "float_power_scalar_tensor_out",
+    "float_power_tensor_scalar",
     "float_power_tensor_scalar_",
+    "float_power_tensor_scalar_out",
+    "float_power_tensor_tensor",
     "float_power_tensor_tensor_",
+    "float_power_tensor_tensor_out",
     "floor",
     "floor_divide",
     "floor_divide_",
