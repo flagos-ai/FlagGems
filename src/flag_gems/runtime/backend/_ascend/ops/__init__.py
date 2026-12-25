@@ -593,6 +593,7 @@ from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .transform_bias_rescale_qkv import transform_bias_rescale_qkv
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .trilinear import _trilinear, _trilinear_out
+from .triplet_margin_loss import triplet_margin_loss
 from .triu import triu
 from .true_divide import (
     true_divide,
@@ -1274,6 +1275,7 @@ __all__ = [
     "transform_bias_rescale_qkv",
     "triangular_solve",
     "triangular_solve_out",
+    "triplet_margin_loss",
     "triu",
     "true_divide",
     "true_divide_",
