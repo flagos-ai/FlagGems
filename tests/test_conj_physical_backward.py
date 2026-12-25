@@ -62,11 +62,11 @@ def test_conj_physical_backward(shape, dtype):
     # Not every device implements a complex comparison kernel: the Ascend NPU
     # rejects both isclose and equal for complex64 ("aclnnIsClose failed, error
     # code is 161002"), so compare the real and imaginary lanes as plain
-    # float32, the same way tests/test_conj_physical.py does.
+    # floats (view_as_real), mirroring tests/test_conj_physical.py.
     utils.gems_assert_close(
         torch.view_as_real(res_out),
         torch.view_as_real(ref_out),
-        torch.float32,
+        res_out.real.dtype,
         reduce_dim=1,
     )
 
@@ -102,11 +102,12 @@ def test_conj_physical_backward_non_contiguous(dtype):
 
     # to_reference relocates the reference to the comparison device, which in
     # --ref=cpu mode is the CPU (res follows via gems_assert_close's to_cpu).
-    # Complex lanes are compared as float32 (Ascend NPU has no complex isclose).
+    # Complex lanes are compared as plain floats (Ascend NPU has no complex
+    # isclose/equal).
     utils.gems_assert_close(
         torch.view_as_real(res_out),
         torch.view_as_real(utils.to_reference(ref_out)),
-        torch.float32,
+        res_out.real.dtype,
         reduce_dim=1,
     )
 
@@ -123,7 +124,7 @@ def test_conj_physical_backward_zero_conjugate(dtype):
 
     # to_reference relocates the reference, which in --ref=cpu mode is where
     # gems_assert_equal's to_cpu places the result side. Complex lanes are
-    # compared as float32 (Ascend NPU has no complex isclose/equal).
+    # compared as plain floats (Ascend NPU has no complex isclose/equal).
     utils.gems_assert_equal(
         torch.view_as_real(res_out),
         torch.view_as_real(utils.to_reference(ref_out)),
@@ -145,7 +146,7 @@ def test_conj_physical_backward_autograd(dtype):
     ref_grad = torch.conj_physical(grad_output)
     # to_reference relocates the reference, which in --ref=cpu mode is where
     # gems_assert_equal's to_cpu places the result side. Complex lanes are
-    # compared as float32 (Ascend NPU has no complex isclose/equal).
+    # compared as plain floats (Ascend NPU has no complex isclose/equal).
     utils.gems_assert_equal(
         torch.view_as_real(res_grad),
         torch.view_as_real(utils.to_reference(ref_grad)),
@@ -166,10 +167,11 @@ def test_conj_physical_backward_conj_view(dtype):
     ref_out = torch.conj_physical(grad_output)
     res_out = flag_gems.conj_physical_backward(grad_output)
 
-    # Complex lanes are compared as float32 (Ascend NPU has no complex isclose).
+    # Complex lanes are compared as plain floats (Ascend NPU has no complex
+    # isclose/equal).
     utils.gems_assert_close(
         torch.view_as_real(res_out),
         torch.view_as_real(utils.to_reference(ref_out)),
-        torch.float32,
+        res_out.real.dtype,
         reduce_dim=1,
     )
