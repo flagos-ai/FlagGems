@@ -37,6 +37,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.prod import linear_offset
 from flag_gems.utils.reduction_helpers import normalize_dims
 from flag_gems.utils.variance import variance_center_coordinates, variance_shift
 
@@ -45,6 +46,9 @@ logger = logging.getLogger(__name__)
 # Upper bound on the tile one program keeps in flight. Longer reductions loop
 # over the row instead of materialising the whole thing in registers.
 _MAX_BLOCK = 4096
+# A scalar center pass is bounded to at most 64 loads per logical row on XPU.
+# Wider reductions keep the established vector reduction and its tile size.
+_KUNLUN_SHORT_CENTER_LIMIT = 64
 
 
 def _next_pow2(n):
@@ -213,7 +217,12 @@ def _vm_bwd_row_kernel(
 # backend autotuner a second owner of the tile. Other backends keep their
 # existing num_warps tuning over the same kernel.
 _KUNLUN = runtime.device.vendor_name == "kunlunxin"
-_ROW_FIXED_TILE = runtime.device.vendor_name in ("mthreads", "metax", "kunlunxin")
+_ROW_FIXED_TILE = runtime.device.vendor_name in (
+    "mthreads",
+    "metax",
+    "kunlunxin",
+    "enflame",
+)
 if not _ROW_FIXED_TILE:
     _vm_bwd_row_kernel = triton.autotune(configs=_ROW_CONFIGS, key=["N"])(
         _vm_bwd_row_kernel
@@ -322,6 +331,132 @@ def _vm_bwd_gen_kernel(
         tl.store(out_ptr + off, res.to(et), mask=m)
 
 
+@triton.jit
+def _vm_bwd_kunlun_compensated_add(total, correction, value):
+    adjusted = value - correction
+    updated = total + adjusted
+    # Compensation is valid only for finite arithmetic. Preserve the ordinary
+    # IEEE sum for NaN, infinity and overflow, without a host-side value check.
+    finite = (
+        (tl.abs(total) < float("inf"))
+        & (tl.abs(value) < float("inf"))
+        & (tl.abs(updated) < float("inf"))
+    )
+    correction = tl.where(finite, (updated - total) - adjusted, 0.0)
+    return tl.where(finite, updated, total + value), correction
+
+
+@triton.jit
+def _vm_bwd_kunlun_short_centers(
+    x_ptr,
+    centers,
+    N,
+    CONTIGUOUS: tl.constexpr,
+    KEEP_SHAPE: tl.constexpr,
+    KEEP_STRIDE: tl.constexpr,
+    RED_SHAPE: tl.constexpr,
+    RED_STRIDE: tl.constexpr,
+    ACC64: tl.constexpr,
+):
+    # One program owns one complete short row and stores only two scalars.
+    # Avoid a vector reduction result broadcast back to a vector output on XPU.
+    row = tl.program_id(0).to(tl.int64)
+    base = row * N if CONTIGUOUS else linear_offset(row, KEEP_SHAPE, KEEP_STRIDE)
+    dtype: tl.constexpr = tl.float64 if ACC64 else tl.float32
+    origin = variance_shift(tl.load(x_ptr + base).to(dtype))
+
+    delta_total = tl.full((), 0.0, dtype)
+    direct_total = tl.full((), 0.0, dtype)
+    delta_correction = tl.full((), 0.0, dtype)
+    direct_correction = tl.full((), 0.0, dtype)
+    for col in range(0, N):
+        offset = col if CONTIGUOUS else linear_offset(col, RED_SHAPE, RED_STRIDE)
+        value = tl.load(x_ptr + base + offset).to(dtype)
+        delta_total, delta_correction = _vm_bwd_kunlun_compensated_add(
+            delta_total, delta_correction, value - origin
+        )
+        direct_total, direct_correction = _vm_bwd_kunlun_compensated_add(
+            direct_total, direct_correction, value
+        )
+
+    origin, offset_mean = variance_center_coordinates(
+        origin, delta_total / N, direct_total / N
+    )
+    tl.store(centers + 2 * row, origin)
+    tl.store(centers + 2 * row + 1, offset_mean)
+
+
+@triton.jit
+def _vm_bwd_kunlun_short_apply(
+    x_ptr,
+    out_ptr,
+    gv_ptr,
+    gm_ptr,
+    centers,
+    N,
+    correction: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    CONTIGUOUS: tl.constexpr,
+    KEEP_SHAPE: tl.constexpr,
+    KEEP_STRIDE: tl.constexpr,
+    RED_SHAPE: tl.constexpr,
+    RED_STRIDE: tl.constexpr,
+    ACC64: tl.constexpr,
+    EMPTY_DIMS: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    base = row * N if CONTIGUOUS else linear_offset(row, KEEP_SHAPE, KEEP_STRIDE)
+    cols = tl.arange(0, BLOCK_K)
+    safe_cols = tl.minimum(cols, N - 1)
+    offsets = (
+        safe_cols if CONTIGUOUS else linear_offset(safe_cols, RED_SHAPE, RED_STRIDE)
+    )
+    dtype: tl.constexpr = tl.float64 if ACC64 else tl.float32
+    origin = tl.load(centers + 2 * row)
+    offset_mean = tl.load(centers + 2 * row + 1)
+    _, a, c0 = _vm_bwd_coefficients(
+        tl.load(gv_ptr + row), tl.load(gm_ptr + row), N, correction, ACC64, EMPTY_DIMS
+    )
+    x = tl.load(x_ptr + base + offsets).to(dtype) - origin
+    res = a * (x - offset_mean) + c0
+    tl.store(out_ptr + base + offsets, res.to(out_ptr.dtype.element_ty), cols < N)
+
+
+def _run_kunlun_short_center_backward(
+    x, out, gv, gm, nx, correction, keep, red, empty_dims, acc64
+):
+    rows = out.numel() // nx
+    dtype = torch.float64 if acc64 else torch.float32
+    centers = torch.empty((rows, 2), dtype=dtype, device=x.device)
+    contiguous = x.is_contiguous() and red == list(range(x.ndim - len(red), x.ndim))
+    # The linear_offset helper walks its last axis first; preserve the original
+    # generic VJP reduction order (first reduced axis varies fastest).
+    stride = x.stride()
+    coordinates = {
+        "CONTIGUOUS": contiguous,
+        "KEEP_SHAPE": tuple(x.shape[d] for d in keep),
+        "KEEP_STRIDE": tuple(stride[d] for d in keep),
+        "RED_SHAPE": tuple(x.shape[d] for d in reversed(red)),
+        "RED_STRIDE": tuple(stride[d] for d in reversed(red)),
+        "ACC64": acc64,
+    }
+    with runtime.torch_device_fn.device(x.device):
+        _vm_bwd_kunlun_short_centers[(rows,)](x, centers, nx, **coordinates)
+        _vm_bwd_kunlun_short_apply[(rows,)](
+            x,
+            out,
+            gv,
+            gm,
+            centers,
+            nx,
+            correction,
+            BLOCK_K=_tile(nx),
+            EMPTY_DIMS=empty_dims,
+            **coordinates,
+        )
+    return out
+
+
 def var_mean_backward(
     grad_var: torch.Tensor,
     grad_mean: torch.Tensor,
@@ -379,6 +514,11 @@ def var_mean_backward(
     if x.stride() != out.stride():
         x = x.contiguous()
         out = torch.empty_like(x)
+
+    if _KUNLUN and not degen and N <= _KUNLUN_SHORT_CENTER_LIMIT:
+        return _run_kunlun_short_center_backward(
+            x, out, gv, gm, N, corr, keep, red, empty_dims, acc64
+        )
 
     # Trailing contiguous reduction -> single fused row kernel, no copies.
     p = len(red)

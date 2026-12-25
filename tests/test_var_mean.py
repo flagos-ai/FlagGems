@@ -20,6 +20,7 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -211,15 +212,11 @@ def test_var_mean_large_partial_precision_and_gradient(
         assert error.max() <= native_error.max() + one_ulp.max()
 
 
-@pytest.mark.var_mean_backward
-@pytest.mark.parametrize("count", [32, 33, 4097])
-@pytest.mark.parametrize("layout", ["contiguous", "transposed"])
-def test_var_mean_backward_centered_partial_coordinates(count, layout):
-    # Real stored FP32 values around a large common offset. Retaining their
-    # centered residual matters after the final output-type rounding, for
-    # both the exact/tail row and general strided paths.
+def _check_var_mean_backward_centered_partial_coordinates(count, layout, offset):
+    # Real stored FP32 values around either a common offset or zero.
+    # Retain their centered residual for exact/tail and strided paths.
     rng = torch.Generator().manual_seed(910302)
-    source = 4096.0 + 0.25 * torch.randn((2, count), generator=rng)
+    source = offset + 0.25 * torch.randn((2, count), generator=rng)
     dim = 1
     if layout == "transposed":
         source = source.T
@@ -229,22 +226,48 @@ def test_var_mean_backward_centered_partial_coordinates(count, layout):
     (expected,) = torch.autograd.grad(
         (variance, mean), gold, (torch.ones_like(variance), torch.ones_like(mean))
     )
-    x = source.to(flag_gems.device)
+    x = (
+        source.T.contiguous().to(flag_gems.device).T
+        if layout == "transposed"
+        else source.to(flag_gems.device)
+    )
+    assert x.stride() == source.stride()
     upstream = torch.ones((2,), dtype=source.dtype, device=x.device)
     actual = flag_gems.var_mean_backward(upstream, upstream, x, dim, 0, False)
     repeat = flag_gems.var_mean_backward(upstream, upstream, x, dim, 0, False)
-    utils.gems_assert_equal(actual.cpu(), repeat.cpu())
+    # Complete both submitted calls before reading back their outputs. There is
+    # deliberately no synchronization between the two backward invocations.
+    torch_device_fn.synchronize()
+    utils.gems_assert_equal(x.cpu(), source)
+    utils.gems_assert_equal(upstream.cpu(), torch.ones(2, dtype=source.dtype))
+    actual_cpu = actual.cpu()
+    repeat_cpu = repeat.cpu()
+    utils.gems_assert_equal(actual_cpu, repeat_cpu)
     rounded = expected.float()
     one_ulp = (
         (torch.nextafter(rounded, torch.full_like(rounded, float("inf"))) - rounded)
         .abs()
         .double()
     )
-    error = (actual.cpu().double() - expected).abs()
+    error = (actual_cpu.double() - expected).abs()
     assert error.max() <= 2.0 * one_ulp.max()
     utils.gems_assert_close(
-        actual.cpu(), expected, source.dtype, atol=float(2.0 * one_ulp.max())
+        actual_cpu, expected, source.dtype, atol=float(2.0 * one_ulp.max())
     )
+
+
+@pytest.mark.var_mean_backward
+@pytest.mark.parametrize("count", [32, 33, 4097, 63, 64, 65])
+@pytest.mark.parametrize("layout", ["contiguous", "transposed"])
+def test_var_mean_backward_centered_partial_coordinates(count, layout):
+    _check_var_mean_backward_centered_partial_coordinates(count, layout, 4096.0)
+
+
+@pytest.mark.var_mean_backward
+@pytest.mark.parametrize("count", [32, 33, 63, 64, 65])
+@pytest.mark.parametrize("layout", ["contiguous", "transposed"])
+def test_var_mean_backward_short_center_zero_offset(count, layout):
+    _check_var_mean_backward_centered_partial_coordinates(count, layout, 0.0)
 
 
 @pytest.mark.var_mean
