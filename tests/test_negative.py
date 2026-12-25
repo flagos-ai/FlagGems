@@ -16,6 +16,7 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.testing.reference import get_candidate
 
 from . import accuracy_utils as utils
 
@@ -28,7 +29,53 @@ def test_negative(shape, dtype):
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.negative(ref_inp)
-    with flag_gems.use_gems():
-        res_out = torch.negative(inp)
+    candidate = get_candidate("negative", reference=torch.negative)
+    res_out = candidate(inp)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.negative
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_negative_low_precision(shape, dtype):
+    # Native negative is implemented for int8/uint8; uint8 negation wraps
+    # around modulo 256, which the kernel reproduces through the same
+    # two's-complement semantics.
+    if flag_gems.vendor_name == "enflame" and dtype == torch.uint8 and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device aten::negative does not support uint8 "
+            "(TOPSATEN_STATUS_NOT_SUPPORT abort); the FlagGems kernel passes "
+            "with the CPU reference"
+        )
+    if dtype == torch.uint8:
+        inp = torch.randint(0, 200, shape, dtype=dtype, device=flag_gems.device)
+    else:
+        inp = torch.randint(-100, 100, shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.negative(ref_inp)
+    candidate = get_candidate("negative", reference=torch.negative)
+    res_out = candidate(inp)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.negative
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_negative_fp8(shape, dtype):
+    # Native CUDA negative is not implemented for fp8; FlagGems supports it
+    # (negation in float32 with an fp8 store), so the reference runs through
+    # float32 and is quantized back to the fp8 result dtype.
+    inp = (
+        torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+        .clamp(-3, 3)
+        .to(dtype)
+    )
+    ref_out = torch.negative(utils.to_reference(inp.float())).to(dtype)
+    candidate = get_candidate("negative", reference=torch.negative)
+    res_out = candidate(inp)
+
+    assert res_out.dtype == dtype
+    utils.gems_assert_close(res_out.float(), ref_out.float(), torch.float32)

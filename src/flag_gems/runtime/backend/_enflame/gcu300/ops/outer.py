@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 class Outer(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inp, weight):
-        logger.debug("GEMS_ENFLAME OUTER")
+        logger.debug("GEMS_ENFLAME_GCU300 OUTER")
         assert inp.ndim == 1 and weight.ndim == 1, "Invalid input"
         inp1 = inp[:, None]
         weight1 = weight[None, :]
@@ -38,7 +38,7 @@ class Outer(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, out_grad):
-        logger.debug("GEMS_ENFLAME OUTER_VJP")
+        logger.debug("GEMS_ENFLAME_GCU300 OUTER_VJP")
         assert out_grad.ndim == 2, "invalide out_grad shape"
 
         inp, weight = ctx.saved_tensors
@@ -50,4 +50,5 @@ class Outer(torch.autograd.Function):
 
 
 def outer(inp, weight):
+    logger.debug("GEMS_ENFLAME_GCU300 OUTER")
     return Outer.apply(inp, weight)

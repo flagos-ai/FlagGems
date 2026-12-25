@@ -13,8 +13,35 @@
 # limitations under the License.
 
 import pytest
+import torch
+
+import flag_gems
 
 from . import base, consts
+
+
+class SgnBackwardBenchmark(base.UnaryPointwiseBenchmark):
+    def unpack_to_args_kwargs(self, input_tuple):
+        args, kwargs = super().unpack_to_args_kwargs(input_tuple)
+        args = [
+            (
+                arg.requires_grad_(True)
+                if torch.is_tensor(arg) and arg.is_complex()
+                else arg
+            )
+            for arg in args
+        ]
+        return args, kwargs
+
+
+@pytest.mark.sgn
+def test_sgn():
+    bench = base.UnaryPointwiseBenchmark(
+        op_name="sgn",
+        torch_op=torch.sgn,
+        dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()
 
 
 @pytest.mark.sgn_
@@ -24,5 +51,34 @@ def test_sgn_inplace():
         torch_op=lambda a: a.sgn_(),
         dtypes=consts.FLOAT_DTYPES,
         is_inplace=True,
+    )
+    bench.run()
+
+
+@pytest.mark.sgn_out
+def test_sgn_out():
+    bench = base.UnaryPointwiseOutBenchmark(
+        op_name="sgn_out",
+        torch_op=torch.sgn,
+        dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()
+
+
+@pytest.mark.sgn_backward
+def test_sgn_backward():
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU aten::sgn complex backward aborts on device, so the "
+            "native baseline latency cannot be measured"
+        )
+    bench = SgnBackwardBenchmark(
+        op_name="sgn_backward",
+        torch_op=torch.sgn,
+        gems_op=flag_gems.sgn,
+        # Real sgn has a structurally zero derivative; benchmark the non-trivial
+        # complex derivative that the fused Triton kernel computes.
+        dtypes=consts.COMPLEX_DTYPES,
+        is_backward=True,
     )
     bench.run()

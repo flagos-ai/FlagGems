@@ -21,13 +21,25 @@ import triton
 
 import flag_gems
 from flag_gems.utils import get_device_properties
-from flag_gems.utils.pointwise_dynamic import (
-    CodeGenConfig,
-    ComplexMode,
-    FunctionSchema,
-    pointwise_dynamic,
-)
+
+if flag_gems.vendor_name == "cambricon":
+    from flag_gems.runtime.backend._cambricon.utils.pointwise_dynamic import (
+        CodeGenConfig,
+        ComplexMode,
+        FunctionSchema,
+        pointwise_dynamic,
+    )
+else:
+    from flag_gems.utils.pointwise_dynamic import (
+        CodeGenConfig,
+        ComplexMode,
+        FunctionSchema,
+        pointwise_dynamic,
+    )
+
 from flag_gems.utils.tensor_wrapper import StridedBuffer
+
+from .accuracy_utils import _SKIP_COMPLEX, _SKIP_FP64
 
 MAX_GRID_SIZES = (65535, 65535, 65535)
 MAX_GRID_SIZE_X = MAX_GRID_SIZES[0]
@@ -964,6 +976,10 @@ def test_dynamic_function_with_multithread(use_block_pointer):
     reason="Issues #4110: not working",
 )
 @pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="the process pool does not preserve the NPU device of transferred tensors",
+)
 def test_dynamic_function_with_multiprocess(use_block_pointer):
     shape = [128]
     alpha = 2.0
@@ -987,7 +1003,10 @@ def test_dynamic_function_with_multiprocess(use_block_pointer):
 
 # Complex number tests
 
-COMPLEX_DTYPES = [torch.complex64, torch.complex128]
+COMPLEX_DTYPES = [
+    pytest.param(torch.complex64, marks=_SKIP_COMPLEX),
+    pytest.param(torch.complex128, marks=[_SKIP_COMPLEX, _SKIP_FP64]),
+]
 
 
 @pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
@@ -996,6 +1015,9 @@ COMPLEX_DTYPES = [torch.complex64, torch.complex128]
     reason="Issues #3897: TX81 does not support complex32 dtype",
 )
 def test_complex_elementwise_tensor_tensor(dtype):
+    if flag_gems.vendor_name == "cambricon" and dtype == torch.complex128:
+        pytest.skip("Issue #5253: Not supported")
+
     @pointwise_dynamic(
         is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")]
     )
@@ -1021,6 +1043,9 @@ def test_complex_elementwise_tensor_tensor(dtype):
     reason="Issues #3897: TX81 does not support complex32 dtype",
 )
 def test_complex_elementwise_tensor_scalar(dtype):
+    if flag_gems.vendor_name == "cambricon" and dtype == torch.complex128:
+        pytest.skip("Issue #5253: Not supported")
+
     @pointwise_dynamic(
         is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")]
     )
@@ -1056,6 +1081,9 @@ def test_complex_elementwise_tensor_scalar(dtype):
     reason="Issues #3897: TX81 does not support complex32 dtype",
 )
 def test_complex_elementwise_broadcast(dtype):
+    if flag_gems.vendor_name == "cambricon" and dtype == torch.complex128:
+        pytest.skip("Issue #5253: Not supported")
+
     @pointwise_dynamic(
         is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")]
     )
@@ -1078,6 +1106,9 @@ def test_complex_elementwise_broadcast(dtype):
     reason="Issues #3897: TX81 does not support complex32 dtype",
 )
 def test_complex_elementwise_mixed_real_complex(dtype):
+    if flag_gems.vendor_name == "cambricon" and dtype == torch.complex128:
+        pytest.skip("Issue #5253: Not supported")
+
     @pointwise_dynamic(
         is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")]
     )
@@ -1102,6 +1133,9 @@ def test_complex_elementwise_mixed_real_complex(dtype):
     reason="Issues #3897: TX81 does not support complex32 dtype",
 )
 def test_complex_cross_tensor_tensor(dtype):
+    if flag_gems.vendor_name == "cambricon" and dtype == torch.complex128:
+        pytest.skip("Issue #5253: Not supported")
+
     @pointwise_dynamic(
         is_tensor=[True, True, True, True],
         num_outputs=2,
@@ -1135,6 +1169,9 @@ def test_complex_cross_tensor_tensor(dtype):
     reason="Issues #3897: TX81 does not support complex32 dtype",
 )
 def test_complex_cross_tensor_scalar(dtype):
+    if flag_gems.vendor_name == "cambricon" and dtype == torch.complex128:
+        pytest.skip("Issue #5253: Not supported")
+
     @pointwise_dynamic(
         is_tensor=[True, True, True, True],
         num_outputs=2,
@@ -1176,6 +1213,9 @@ def test_complex_cross_tensor_scalar(dtype):
     reason="Issues #3897: TX81 does not support complex32 dtype",
 )
 def test_complex_cross_broadcast(dtype):
+    if flag_gems.vendor_name == "cambricon" and dtype == torch.complex128:
+        pytest.skip("Issue #5253: Not supported")
+
     @pointwise_dynamic(
         is_tensor=[True, True, True, True],
         num_outputs=2,
@@ -1200,13 +1240,17 @@ def test_complex_cross_broadcast(dtype):
     torch.testing.assert_close(out, a * b)
 
 
-@pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro",
     reason="Issues #3897: TX81 does not support complex32 dtype",
 )
 def test_complex_real_inputs_bypass(dtype):
     """When all inputs are real, complex-registered kernel should still work."""
+    if flag_gems.vendor_name == "cambricon" and dtype == torch.float64:
+        pytest.skip("Issue #5253: Not supported")
 
     @pointwise_dynamic(
         is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")]
@@ -1218,9 +1262,8 @@ def test_complex_real_inputs_bypass(dtype):
     add_func.register_complex(mode=ComplexMode.ELEMENTWISE)
 
     shape = [128]
-    real_dtype = torch.float32 if dtype == torch.complex64 else torch.float64
-    a = torch.randn(shape, dtype=real_dtype, device=flag_gems.device)
-    b = torch.randn(shape, dtype=real_dtype, device=flag_gems.device)
+    a = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    b = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     alpha = 1.0
     out = add_func(a, b, alpha)
     torch.testing.assert_close(out, a + b * alpha)

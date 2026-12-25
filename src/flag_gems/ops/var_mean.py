@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
@@ -34,19 +35,6 @@ def welford_func(mean_x, count_x, M_x, mean_y, count_y, M_y):
     mc_y = mean_y * count_y
     mean = (mc_x + mc_y) / _count
     M = M_x + mc_x * mean_x + M_y + mc_y * mean_y - count * mean * mean
-    return mean, count, M
-
-
-@triton.jit
-def welford_combine(mean_x, count_x, M_x, mean_y, count_y, M_y):
-    # Numerically stable parallel-Welford (Chan) merge: the M2 update uses the
-    # difference of means, so it does not lose precision when the data mean is
-    # far from zero.
-    count = count_x + count_y
-    _count = tl.maximum(count, 1.0)
-    delta = mean_y - mean_x
-    mean = mean_x + delta * count_y / _count
-    M = M_x + M_y + delta * delta * count_x * count_y / _count
     return mean, count, M
 
 
@@ -147,6 +135,69 @@ def var_mean_kernel_2(
     var = nvar / (N - correction)
     tl.store(Mean, mean)
     tl.store(Var, var)
+
+
+class VarMeanFunction(torch.autograd.Function):
+    """Autograd bridge for ``var_mean``.
+
+    ``_FULL_CONFIG`` overrides the device key of ``aten::var_mean.correction``
+    and lets the Autograd key fall through, so without a bridge the
+    differentiable path would be lost entirely. This Function runs the Triton
+    forward and routes the gradient through ``flag_gems.ops.var_mean_backward``.
+
+    ``aten::var_mean`` (``unbiased``) and ``aten::var_mean.dim`` are
+    CompositeImplicitAutograd kernels that decompose into ``var_mean.correction``,
+    so they reach this bridge as well.
+    """
+
+    @staticmethod
+    def forward(ctx, x, dim, correction, keepdim):
+        ctx.dim = dim
+        ctx.correction = correction
+        ctx.keepdim = keepdim
+        ctx.save_for_backward(x)
+        return _var_mean_forward(x, dim, correction=correction, keepdim=keepdim)
+
+    @staticmethod
+    def backward(ctx, grad_var, grad_mean):
+        from flag_gems.ops.var_mean_backward import var_mean_backward
+
+        (x,) = ctx.saved_tensors
+        # Autograd materializes unused gradients with the reduced output shape.
+        return (
+            var_mean_backward(
+                grad_var, grad_mean, x, ctx.dim, ctx.correction, ctx.keepdim
+            ),
+            None,
+            None,
+            None,
+        )
+
+
+def var_mean(x, dim=None, *, correction=None, keepdim=False):
+    logger.debug("GEMS VAR_MEAN")
+    if correction is None:
+        correction = 1.0
+    if torch.is_grad_enabled() and x.requires_grad:
+        return VarMeanFunction.apply(x, dim, correction, keepdim)
+    return _var_mean_forward(x, dim, correction=correction, keepdim=keepdim)
+
+
+# Let the registrar drop the fallthrough for overrides installed after import.
+var_mean.attaches_autograd = True
+
+
+@triton.jit
+def welford_combine(mean_x, count_x, M_x, mean_y, count_y, M_y):
+    # Numerically stable parallel-Welford (Chan) merge: the M2 update uses the
+    # difference of means, so it does not lose precision when the data mean is
+    # far from zero.
+    count = count_x + count_y
+    _count = tl.maximum(count, 1.0)
+    delta = mean_y - mean_x
+    mean = mean_x + delta * count_y / _count
+    M = M_x + M_y + delta * delta * (count_x * (count_y / _count))
+    return mean, count, M
 
 
 @libentry()
@@ -263,10 +314,36 @@ def _var_mean_dim_kernel_non_inner(
     tl.store(Mean + out_offsets, mean.to(Mean.dtype.element_ty), mask=k_offsets < K)
 
 
-def var_mean(x, dim=None, *, correction=None, keepdim=False):
-    logger.debug("GEMS VAR MEAN")
-    if correction is None:
-        correction = 1.0
+def _var_mean_single_dim(x, dim, correction, keepdim):
+    # Reduce over N of an (M, N, K) view without the dim_compress copy.
+    shape = list(x.shape)
+    N = shape[dim]
+    M = math.prod(shape[:dim])
+    K = math.prod(shape[dim + 1 :])
+    shape[dim] = 1
+    var = torch.empty(shape, dtype=x.dtype, device=x.device)
+    mean = torch.empty(shape, dtype=x.dtype, device=x.device)
+    if N == 0:
+        var.fill_(float("nan"))
+        mean.fill_(float("nan"))
+    elif M > 0 and K > 0:
+        x = x.contiguous()
+        with torch_device_fn.device(x.device):
+            if K == 1:
+                _var_mean_dim_kernel_inner[(M, 1, 1)](var, mean, x, M, N, correction)
+            else:
+                grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]), 1)
+                _var_mean_dim_kernel_non_inner[grid](var, mean, x, M, N, K, correction)
+    if not keepdim:
+        var, mean = var.squeeze(dim), mean.squeeze(dim)
+    return var, mean
+
+
+def _var_mean_forward(x, dim, *, correction, keepdim):
+    # ``dim`` arrives as an int from the ``var_mean.dim`` overload and as a list
+    # from ``var_mean.correction``; normalise so the extent check is uniform.
+    if isinstance(dim, int):
+        dim = [dim]
 
     if dim is None or len(dim) == x.ndim:
         dim = list(range(x.ndim))
@@ -285,51 +362,16 @@ def var_mean(x, dim=None, *, correction=None, keepdim=False):
             var_mean_kernel_2[(1,)](
                 acc, average, count, var, mean, N, correction, BLOCK_NUM
             )
-    elif len(dim) == 1:
-        # Single-dim reduction: split into (M, N, K) and reduce over N with a
-        # strided kernel, avoiding the dim_compress copy. K == 1 means the
-        # reduced dim is innermost (contiguous); K > 1 means it is a middle or
-        # outer dim, where the copy used to dominate the runtime.
-        shape = list(x.shape)
-        dim = [d % x.ndim for d in dim]
-        dim0 = dim[0]
-        N = shape[dim0]
-        M = 1
-        for size in shape[:dim0]:
-            M *= size
-        K = 1
-        for size in shape[dim0 + 1 :]:
-            K *= size
-        shape[dim0] = 1
-        var = torch.empty(shape, dtype=x.dtype, device=x.device)
-        mean = torch.empty(shape, dtype=x.dtype, device=x.device)
-        if M == 0 or K == 0:
-            # A spectator dimension is empty: both outputs are valid empty
-            # tensors and there is nothing to reduce. Matches torch.
-            if not keepdim:
-                var = var.squeeze(dim=dim)
-                mean = mean.squeeze(dim=dim)
-            return var, mean
-        if N == 0:
-            # Reducing over an empty dim: mean and variance are both NaN, like
-            # torch (mean of nothing is 0/0, variance is undefined).
-            var.fill_(float("nan"))
-            mean.fill_(float("nan"))
-            if not keepdim:
-                var = var.squeeze(dim=dim)
-                mean = mean.squeeze(dim=dim)
-            return var, mean
-        x = x.contiguous()
-        with torch_device_fn.device(x.device):
-            if K == 1:
-                grid = (M, 1, 1)
-                _var_mean_dim_kernel_inner[grid](var, mean, x, M, N, correction)
-            else:
-                grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]), 1)
-                _var_mean_dim_kernel_non_inner[grid](var, mean, x, M, N, K, correction)
     else:
         shape = list(x.shape)
         dim = [d % x.ndim for d in dim]
+        # Larger inputs could overflow int32 offsets or the launch grid.
+        if (
+            len(dim) == 1
+            and runtime.device.vendor_name == "nvidia"
+            and x.numel() <= 2**28
+        ):
+            return _var_mean_single_dim(x, dim[0], correction, keepdim)
         x = dim_compress(x, dim)
         N = 1
         for i in dim:

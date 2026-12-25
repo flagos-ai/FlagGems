@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import logging
-from functools import reduce
+import math
 
 import torch
 import triton
@@ -21,7 +21,7 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
+from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
@@ -156,41 +156,83 @@ def count_nonzero_dim_kernel_inner(
     tl.store(out_ptr + pid_m, count)
 
 
+def _count_nonzero_single_dim(x, dim):
+    # Count over N of an (M, N, K) view without the dim_compress copy.
+    shape = list(x.shape)
+    N = shape[dim]
+    M = math.prod(shape[:dim])
+    K = math.prod(shape[dim + 1 :])
+    out = torch.empty(
+        shape[:dim] + shape[dim + 1 :], dtype=torch.int64, device=x.device
+    )
+    x = x.contiguous()
+    with torch_device_fn.device(x.device):
+        if K == 1:
+            count_nonzero_dim_kernel_inner[(M, 1, 1)](out, x, M, N)
+        else:
+            grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]), 1)
+            count_nonzero_dim_kernel_non_inner[grid](out, x, M, N, K)
+    return out
+
+
 def count_nonzero(x, dim=None):
-    logger.debug("GEMS COUNT NONZERO")
+    logger.debug("GEMS COUNT_NONZERO")
 
     if x.is_sparse:
         x = x.to_dense()
 
+    if dim is not None and x.ndim == 0:
+        assert dim in (-1, 0), "Invalid dim"
+        dim = None
+
     if dim is not None:
         assert dim >= -x.ndim and dim < x.ndim, "Invalid dim"
         dim = dim % x.ndim
-        # Single-dim reduction: split into (M, N, K) and count over N with a
-        # strided kernel, avoiding the dim_compress copy. K == 1 means the
-        # reduced dim is innermost (contiguous); K > 1 means it is a middle or
-        # outer dim, where the copy used to dominate the runtime.
-        shape = list(x.shape)
-        N = shape[dim]
-        M = reduce(lambda a, b: a * b, shape[:dim], 1)
-        K = reduce(lambda a, b: a * b, shape[dim + 1 :], 1)
-        out_shape = shape[:dim] + shape[dim + 1 :]
-        out = torch.zeros(out_shape, dtype=torch.int64, device=x.device)
-        if M == 0 or K == 0 or N == 0:
-            # An empty reduction dim counts to 0 (already zero-filled); an empty
-            # spectator dim gives an empty output. Both match torch.
+        shape = x.shape
+        if x.numel() == 0:
+            out_shape = list(shape)
+            del out_shape[dim]
+            return torch.zeros(out_shape, dtype=torch.int64, device=x.device)
+        # The two-stage path below splits long reductions across programs, and
+        # larger inputs could overflow int32 offsets or the launch grid.
+        if (
+            runtime.device.vendor_name == "nvidia"
+            and shape[dim] <= 65536
+            and x.numel() <= 2**28
+        ):
+            return _count_nonzero_single_dim(x, dim)
+        BLOCK_SIZE = 2048
+        numel = x.numel()
+        x = dim_compress(x, dim)
+        x = x.contiguous().flatten()
+        combin_shape = list(shape)
+        combin_shape[dim] = triton.cdiv(combin_shape[dim], BLOCK_SIZE)
+        if combin_shape[dim] != 1:
+            combin = torch.zeros(combin_shape, dtype=torch.int64, device=x.device)
+            grid = (triton.cdiv(numel, shape[dim]), combin_shape[dim], 1)
+            count_nonzero_combin_kernel[grid](
+                x, combin, shape[dim], combin_shape[dim], numel, BLOCK_SIZE
+            )
+            x = combin
+            shape = x.shape
+            numel = x.numel()
+            out_shape = list(shape)
+            del out_shape[dim]
+            out = torch.zeros(out_shape, dtype=torch.int64, device=x.device)
+            grid = lambda meta: (triton.cdiv(numel, shape[dim]),)
+            count_nonzero_combin_kernel_1[grid](x, out, shape[dim], numel)
             return out
-        x = x.contiguous()
-        with torch_device_fn.device(x.device):
-            if K == 1:
-                grid = (M, 1, 1)
-                count_nonzero_dim_kernel_inner[grid](out, x, M, N)
-            else:
-                grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]), 1)
-                count_nonzero_dim_kernel_non_inner[grid](out, x, M, N, K)
+        out_shape = list(shape)
+        del out_shape[dim]
+        out = torch.zeros(out_shape, dtype=torch.int64, device=x.device)
+        grid = lambda meta: (triton.cdiv(numel, shape[dim]),)
+        count_nonzero_kernel[grid](x, out, shape[dim], numel)
         return out
     else:
         x = x.contiguous().flatten()
         numel = x.numel()
+        if numel == 0:
+            return torch.zeros((), dtype=torch.int64, device=x.device)
 
         out = torch.zeros(1, dtype=torch.int64, device=x.device)
 

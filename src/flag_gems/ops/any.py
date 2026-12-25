@@ -106,12 +106,38 @@ def any_kernel_2(mid, out, MID_SIZE, BLOCK_MID: tl.constexpr):
 def any(inp):
     logger.debug("GEMS ANY")
     n_elements = inp.numel()
+
+    if n_elements == 0:
+        return torch.tensor(
+            False,
+            dtype=torch.uint8 if inp.dtype == torch.uint8 else torch.bool,
+            device=inp.device,
+        )
+
+    inp = inp.contiguous()
+    if runtime.device.vendor_name == "nvidia" and n_elements <= 4096:
+        out = torch.empty(
+            [],
+            dtype=torch.uint8 if inp.dtype == torch.uint8 else torch.bool,
+            device=inp.device,
+        )
+        with torch_device_fn.device(inp.device):
+            any_kernel_1[(1,)](
+                inp, out, n_elements, 1, triton.next_power_of_2(n_elements)
+            )
+        return out
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(n_elements)))
+    if runtime.device.vendor_name == "nvidia":
+        block_size = max(2048, min(16384, block_size))
     mid_size = triton.cdiv(n_elements, block_size)
     block_mid = triton.next_power_of_2(mid_size)
 
     mid = torch.empty((mid_size,), dtype=torch.bool, device=inp.device)
-    out = torch.empty([], dtype=torch.bool, device=inp.device)
+    out = torch.empty(
+        [],
+        dtype=torch.uint8 if inp.dtype == torch.uint8 else torch.bool,
+        device=inp.device,
+    )
 
     with torch_device_fn.device(inp.device):
         any_kernel_1[(mid_size, 1)](inp, mid, n_elements, mid_size, block_size)
@@ -120,8 +146,57 @@ def any(inp):
     return out
 
 
+@triton.jit
+def _dense_logic_reduction(
+    X,
+    Out,
+    N: tl.constexpr,
+    INNER: tl.constexpr,
+    BI: tl.constexpr,
+    BR: tl.constexpr,
+    WIDE: tl.constexpr,
+):
+    column = tl.program_id(0) * BI + tl.arange(0, BI)
+    outer = tl.program_id(1)
+    if WIDE:
+        outer = outer.to(tl.int64)
+    row = tl.arange(0, BR)
+    base = X + outer * N * INNER + column[None, :]
+    resolved = tl.full((BI,), False, tl.int1)
+    start = 0
+    # Every column may stop once it has seen a true value. Stop the tile
+    # when no unresolved column remains.
+    while start < N and tl.min((resolved | (column >= INNER)).to(tl.int32), 0) == 0:
+        r = start + row
+        data = tl.load(
+            base + r[:, None] * INNER,
+            (r[:, None] < N) & (column[None, :] < INNER) & ~resolved[None, :],
+            0,
+        )
+        resolved |= tl.max((data != 0).to(tl.int32), 0).to(tl.int1)
+        start += BR
+    reduced = resolved
+    tl.store(Out + outer * INNER + column, reduced, column < INNER)
+
+
+@triton.jit
+def _dense_logic_rows(
+    X, Out, M, N: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, WIDE: tl.constexpr
+):
+    pid = tl.program_id(0)
+    if WIDE:
+        pid = pid.to(tl.int64)
+    row = pid * BM + tl.arange(0, BM)
+    col = tl.arange(0, BN)
+    values = tl.load(
+        X + row[:, None] * N + col[None, :], (row[:, None] < M) & (col[None, :] < N), 0
+    )
+    reduced = tl.max((values != 0).to(tl.int32), 1)
+    tl.store(Out + row, reduced, row < M)
+
+
 def any_dim(inp, dim=None, keepdim=False):
-    logger.debug("GEMS ANY DIM")
+    logger.debug("GEMS ANY_DIM")
     shape = list(inp.shape)
     if dim is None:
         out = any(inp)
@@ -130,6 +205,50 @@ def any_dim(inp, dim=None, keepdim=False):
     else:
         assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
         dim = dim % inp.ndim
+        if (
+            runtime.device.vendor_name == "nvidia"
+            and inp.is_contiguous()
+            and not inp.is_complex()
+            and math.prod(shape[:dim]) <= 65535
+        ):
+            n = shape[dim]
+            inner = math.prod(shape[dim + 1 :])
+            outer = math.prod(shape[:dim])
+            shape[dim] = 1
+            out = torch.empty(
+                shape,
+                dtype=torch.uint8 if inp.dtype == torch.uint8 else torch.bool,
+                device=inp.device,
+            )
+            if out.numel():
+                with torch_device_fn.device(inp.device):
+                    if inner == 1 and 0 < n <= 8192:
+                        bn = triton.next_power_of_2(n)
+                        bm = max(1, min(32, 1024 // bn))
+                        _dense_logic_rows[(triton.cdiv(outer, bm),)](
+                            inp,
+                            out,
+                            outer,
+                            n,
+                            bm,
+                            bn,
+                            inp.numel() >= 2**31,
+                            num_warps=4,
+                        )
+                    else:
+                        bi = min(128, triton.next_power_of_2(inner))
+                        br = min(triton.next_power_of_2(max(n, 1)), max(16, 2048 // bi))
+                        _dense_logic_reduction[(triton.cdiv(inner, bi), outer)](
+                            inp,
+                            out,
+                            n,
+                            inner,
+                            bi,
+                            br,
+                            inp.numel() >= 2**31,
+                            num_warps=4,
+                        )
+            return out if keepdim else out.squeeze(dim)
         inp = dim_compress(inp, dim)
         N = shape[dim]
         shape[dim] = 1
@@ -370,7 +489,7 @@ def any_dims(
     dim=None,
     keepdim=False,
 ):
-    logger.debug("GEMS ANY DIMS")
+    logger.debug("GEMS ANY_DIMS")
     if dim is None or isinstance(dim, int):
         return any_dim(inp, dim=dim, keepdim=keepdim)
 

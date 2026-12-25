@@ -12,14 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ast
+import importlib.util
 import random
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 
 import flag_gems
+from flag_gems.ops.index_put import generate_code
+from flag_gems.utils.code_utils import IndentedBuffer
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -31,6 +36,8 @@ else:
 
 INDEX_PUT_SHAPE_ACC_FALSE = (
     ((2**28,), ((2**16,),), (2**16,), False),
+    # M = 2**18 requires more than 65535 programs with BLOCK_SIZE0 = 2.
+    ((2**19,), ((2**18,),), (2**18,), False),
     ((32, 32), ((8,), (8,)), (8,), False),
     ((32, 32), ((8,), (2, 8)), (8,), False),
     ((32, 32), ((2, 8),), (32,), False),
@@ -331,13 +338,390 @@ def test_index_put_mixed_none_and_tensor(input_shape, indices_config, dtype):
             ref_indices.append(unique_pool.cpu())
 
     ref_inp = utils.to_reference(inp)
+    # Kunlunxin native advanced indexing is incorrect when multiple tensor
+    # indices are mixed with slices; when the reference runs on-device, compute
+    # it on CPU and move the result back for comparison.
+    use_cpu_ref = flag_gems.vendor_name == "kunlunxin" and ref_inp.device.type != "cpu"
+    if use_cpu_ref:
+        ref_inp = ref_inp.cpu()
     target_shape = ref_inp[tuple(ref_indices)].shape
 
     values = torch.randn(target_shape, dtype=dtype, device=flag_gems.device)
     ref_values = utils.to_reference(values)
+    if use_cpu_ref:
+        ref_values = ref_values.cpu()
 
     ref_out = ref_inp.clone()
     ref_out[tuple(ref_indices)] = ref_values
+    if use_cpu_ref:
+        ref_out = ref_out.to(flag_gems.device)
 
     out = flag_gems.index_put(inp, indices, values, accumulate)
     utils.gems_assert_close(out, ref_out, dtype)
+
+
+# The next two tests guard against signed int32 address overflow in the kernel
+# shared by `index_put_` and `_index_put_impl_`. `index * input_stride` for
+# int32 indices can exceed 2**31 on large strided tensors and wrap before the
+# pointer offset is formed, silently redirecting the store to a wrapped
+# address. A `2**31`-element prefix guard contains those writes so the defect is
+# observable instead of corrupting unrelated memory. See Issue #6411.
+
+_INDEX_PUT_ENTRIES = ["index_put_", "_index_put_impl_"]
+
+
+@pytest.mark.index_put_
+@pytest.mark.parametrize("op_name", _INDEX_PUT_ENTRIES)
+@pytest.mark.parametrize("accumulate", [False, True])
+def test_index_put__large_n_grid(op_name, accumulate):
+    """Trailing tiles beyond grid.y=65535 must all receive their writes."""
+    if flag_gems.device != "cuda":
+        pytest.skip("requires CUDA-compatible memory accounting")
+    # BLOCK_SIZE1 = 2048; this extent needs 65536 trailing tiles.
+    width = 2048 * 65535 + 1
+    if torch.cuda.mem_get_info()[0] < width * 4 + 2**30:
+        pytest.skip("requires ~1.5 GiB of free memory")
+    inp = torch.empty((1, width), device=flag_gems.device, dtype=torch.float32)
+    inp.fill_(1)
+    index = torch.tensor([0], dtype=torch.int64, device=inp.device)
+    values = torch.tensor([[3.0]], dtype=inp.dtype, device=inp.device)
+    values = values.expand(1, width)
+    getattr(flag_gems, op_name)(inp, [index], values, accumulate)
+    expected = 4.0 if accumulate else 3.0
+    assert torch.all(inp == expected).item()
+
+
+def test_index_put__generated_grid_is_capped_and_stride_covers_all_tiles():
+    """Generated launches cap grid.x and walk all tiles."""
+    inp = torch.empty((1,), device=flag_gems.device)
+    index = torch.empty((1,), dtype=torch.int64, device=flag_gems.device)
+    code = generate_code(
+        (inp, [index], inp), "_index_put_wrapper", "_index_put_jit", IndentedBuffer()
+    ).getvalue()
+    module = ast.parse(code)
+    kernel = next(
+        node
+        for node in module.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_index_put_jit"
+    )
+    loop = next(node for node in ast.walk(kernel) if isinstance(node, ast.For))
+    assert isinstance(loop.iter, ast.Call)
+    assert ast.unparse(loop.iter).endswith("ext.num_programs(axis=0))")
+    wrapper = next(
+        node
+        for node in module.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_index_put_wrapper"
+    )
+    launch_grid = next(
+        node.value
+        for node in ast.walk(wrapper)
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "grid"
+            for target in node.targets
+        )
+    )
+    assert "65535" in ast.unparse(launch_grid)
+
+
+def test_mthreads_index_put__generated_kernel_widens_offsets_and_caps_grid():
+    """The MUSA codegen must carry the int64 widening and the grid cap.
+
+    The mthreads backend overrides `index_put` with its own code generator, so
+    the generic kernel's int64 fix (#6892 / issue #6411) and grid-x fold
+    (#6538) do not reach it automatically. Without both, an int32 index on a
+    tensor whose element range exceeds 2**31 wraps `index * input_stride` into
+    a negative pointer offset, which MUSA reports as an illegal memory access
+    during the eager engine warmup. See Issue #11114.
+    """
+    source_path = (
+        Path(__file__).resolve().parents[1]
+        / "src/flag_gems/runtime/backend/_mthreads/ops/index_put.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "_mthreads_index_put_under_test", source_path
+    )
+    backend_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(backend_module)
+
+    inp = torch.empty((1,), device=flag_gems.device)
+    index = torch.empty((1,), dtype=torch.int64, device=flag_gems.device)
+    code = backend_module.generate_code(
+        (inp, [index], inp), "_index_put_wrapper", "_index_put_jit", IndentedBuffer()
+    ).getvalue()
+    module = ast.parse(code)
+    kernel = next(
+        node
+        for node in module.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_index_put_jit"
+    )
+    kernel_src = ast.unparse(kernel)
+    # The loaded index is widened before it is multiplied by input_stride.
+    assert "tl.load(" in kernel_src
+    assert ".to(tl.int64)" in kernel_src
+    # Negative indices wrap to a real position instead of being dropped.
+    assert "tl.where(" in kernel_src
+    # The kernel strides over the tiles that do not fit the launch grid.
+    loop = next(node for node in ast.walk(kernel) if isinstance(node, ast.For))
+    assert ast.unparse(loop.iter).endswith("ext.num_programs(axis=0))")
+
+    wrapper = next(
+        node
+        for node in module.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_index_put_wrapper"
+    )
+    launch_grid = next(
+        node.value
+        for node in ast.walk(wrapper)
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "grid"
+            for target in node.targets
+        )
+    )
+    assert "65535" in ast.unparse(launch_grid)
+
+
+@pytest.mark.index_put_
+@pytest.mark.parametrize("op_name", _INDEX_PUT_ENTRIES)
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("accumulate", [False, True])
+def test_index_put__large_strided_offset(op_name, index_dtype, accumulate):
+    """`index * stride` must not wrap in int32 on large strided tensors."""
+    if flag_gems.device != "cuda":
+        pytest.skip("requires CUDA-compatible memory accounting")
+
+    guard = 2**31
+    stride = 102400
+    row = (guard + stride - 1) // stride
+    size = guard + (row + 1) * stride + 1
+    if torch.cuda.mem_get_info()[0] < size * 4 + 2**30:
+        pytest.skip("requires ~9 GiB of free memory including the guard")
+
+    storage = torch.full((size,), 17, dtype=torch.float32, device=flag_gems.device)
+    try:
+        inp = storage[guard:].as_strided((row + 2, 1), (stride, 1))
+        index = torch.tensor(
+            [row - 1, row, row + 1], dtype=index_dtype, device=inp.device
+        )
+        values = torch.tensor([[1], [2], [3]], dtype=inp.dtype, device=inp.device)
+        expected = values + 17 if accumulate else values
+
+        # Native ATen is the width/semantics control on the same strided view.
+        getattr(torch.ops.aten, op_name).default(inp, [index], values, accumulate)
+        torch.testing.assert_close(inp[index], expected, rtol=0, atol=0)
+        inp[index] = 17
+
+        getattr(flag_gems, op_name)(inp, [index], values, accumulate)
+        torch.cuda.synchronize()
+
+        torch.testing.assert_close(inp[index], expected, rtol=0, atol=0)
+        # A wrapped int32 offset lands in the prefix guard; it must stay intact.
+        assert storage[:guard].eq(17).all().item()
+    finally:
+        del storage
+
+
+@pytest.mark.index_put_
+@pytest.mark.parametrize("op_name", _INDEX_PUT_ENTRIES)
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_index_put__bf16_strided_boundary(op_name, index_dtype):
+    """A row whose tail crosses 2**31 must not redirect its wrapped writes."""
+    if flag_gems.device != "cuda":
+        pytest.skip("requires CUDA-compatible memory accounting")
+
+    guard = 2**31
+    stride = 294912
+    width = 16 * 128 * 128
+    rows = [7280, 7281, 7282, 7415, 9108]
+    size = guard + rows[-1] * stride + width
+    if torch.cuda.mem_get_info()[0] < size * 2 + 2**30:
+        pytest.skip("requires ~10 GiB of free memory including the guard")
+
+    storage = torch.full((size,), 17, dtype=torch.bfloat16, device=flag_gems.device)
+    try:
+        inp = storage[guard:].as_strided(
+            (rows[-1] + 1, 16, 128, 128), (stride, 16384, 128, 1)
+        )
+        index = torch.tensor(rows, dtype=index_dtype, device=inp.device)
+        # Non-contiguous index and values exercise independent offset paths.
+        index = torch.stack((index, index), dim=1)[:, 0]
+        values = torch.ones(
+            (len(rows), 16, 128, 256), dtype=inp.dtype, device=inp.device
+        )[..., ::2]
+
+        values.fill_(3)
+        getattr(torch.ops.aten, op_name).default(inp, [index], values, False)
+        torch.testing.assert_close(inp[index], values, rtol=0, atol=0)
+        inp[index] = 17
+
+        values.fill_(7)
+        getattr(flag_gems, op_name)(inp, [index], values, False)
+        torch.cuda.synchronize()
+
+        torch.testing.assert_close(inp[index], values, rtol=0, atol=0)
+        assert storage[:guard].eq(17).all().item()
+    finally:
+        del storage
+
+
+# #4020 / #4280: an index tensor holding a single element used to abort the
+# Ascend MLIR pipeline. The generated kernel receives the index extent as a
+# scalar argument, and triton specializes such an argument whose value is 1 into
+# a compile-time constant, which collapsed the block mask into a constant mask.
+# Two real workloads reach this: SGLang's Mamba cache-pool write
+# `t[:, select_index] = z` on a rank-4 tensor, and its request-id to mamba-index
+# mapping `mapping[select_index] = mamba_index_tensor` on a rank-1 tensor.
+SINGLE_ELEMENT_INDEX_CASES = (
+    ((8, 64, 1, 128), 1),
+    ((4, 8, 16, 32), 1),
+    ((4, 1, 16, 32), 1),
+    ((2, 128, 1, 64), 1),
+    ((1, 8, 16, 32), 1),
+    ((256,), 0),
+    ((4,), 0),
+)
+
+
+@pytest.mark.parametrize("input_shape, index_dim", SINGLE_ELEMENT_INDEX_CASES)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_index_put__single_element_index(input_shape, index_dim, dtype):
+    """An index tensor with one element must not break the generated kernel."""
+    inp = torch.randn(input_shape, dtype=dtype, device=flag_gems.device)
+    index = torch.randint(0, input_shape[index_dim], (1,), device=flag_gems.device)
+    values = torch.randn(
+        input_shape[:index_dim] + (1,) + input_shape[index_dim + 1 :],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    indices = [None] * len(input_shape)
+    indices[index_dim] = index
+    ref_slices = [slice(None)] * len(input_shape)
+    ref_slices[index_dim] = utils.to_reference(index)
+    # clone so the reference stays independent of the tensor under test when
+    # to_reference() returns the input itself (non-CPU reference mode)
+    ref_inp = utils.to_reference(inp).clone()
+    ref_values = utils.to_reference(values)
+    # the write SGLang performs, and what `aten::index_put_` receives for it
+    ref_inp[tuple(ref_slices)] = ref_values
+    flag_gems.index_put_(inp, indices, values, False)
+    utils.gems_assert_close(inp, ref_inp, dtype)
+
+
+INDEX_PUT_BACKWARD_CASES = [((1024, 64), 0), ((2048, 32), 0)]
+
+
+@pytest.mark.index_put_backward
+@pytest.mark.parametrize("shape, dim", INDEX_PUT_BACKWARD_CASES)
+@pytest.mark.parametrize("accumulate", [False, True])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_index_put_backward(shape, dim, accumulate, dtype):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
+    index_len = shape[dim] // 2
+    index = torch.randperm(index_len, device=flag_gems.device)
+    values = torch.randn(
+        (index_len, *shape[dim + 1 :]),
+        dtype=dtype,
+        device=flag_gems.device,
+        requires_grad=True,
+    )
+
+    res_out = flag_gems.index_put(inp, (index,), values, accumulate=accumulate)
+    ref_index = utils.to_reference(index, False)
+    ref_inp = utils.to_reference(inp, True)
+    ref_values = utils.to_reference(values, True)
+    ref_out = torch.index_put(ref_inp, (ref_index,), ref_values, accumulate=accumulate)
+
+    out_grad = torch.randn_like(res_out)
+    ref_out_grad = utils.to_reference(out_grad, True)
+
+    res_dinp, res_dval = torch.autograd.grad(res_out, (inp, values), out_grad)
+    ref_dinp, ref_dval = torch.autograd.grad(
+        ref_out, (ref_inp, ref_values), ref_out_grad
+    )
+    utils.gems_assert_close(res_dinp, ref_dinp, dtype)
+    utils.gems_assert_close(res_dval, ref_dval, dtype)
+
+    res_dinp_direct, res_dval_direct = flag_gems.index_put_backward(
+        out_grad, (index,), shape, accumulate
+    )
+    utils.gems_assert_close(res_dinp_direct, ref_dinp, dtype)
+    utils.gems_assert_close(res_dval_direct, ref_dval, dtype)
+
+
+# #7205: an empty selection used to launch a zero-sized grid, which Ascend
+# rejects (coreDim must not be 0). Both the bool-mask expansion and an empty
+# integer index reach the same generated kernel.
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.parametrize("op_name", ["index_put", "index_put_"])
+@pytest.mark.parametrize("case", ["bool_mask", "bool_mask_1d", "int_index"])
+def test_index_put__empty_selection_noop(op_name, case):
+    device = flag_gems.device
+    if case == "bool_mask":
+        inp = torch.ones((1, 1024), dtype=torch.float32, device=device)
+        indices = [torch.zeros((1, 1024), dtype=torch.bool, device=device)]
+        values = torch.tensor(0.0, dtype=torch.float32, device=device)
+    elif case == "bool_mask_1d":
+        inp = torch.ones((1024,), dtype=torch.float32, device=device)
+        indices = [torch.zeros((1024,), dtype=torch.bool, device=device)]
+        values = torch.tensor(0.0, dtype=torch.float32, device=device)
+    else:
+        inp = torch.ones((8, 4), dtype=torch.float32, device=device)
+        indices = [torch.empty((0,), dtype=torch.int64, device=device)]
+        values = torch.empty((0, 4), dtype=torch.float32, device=device)
+
+    ref_inp = utils.to_reference(inp).clone()
+    ref_indices = [utils.to_reference(index) for index in indices]
+    ref_values = utils.to_reference(values)
+    torch.index_put_(ref_inp, ref_indices, ref_values, False)
+
+    out = getattr(flag_gems, op_name)(inp, indices, values, False)
+    utils.gems_assert_close(out, ref_inp, torch.float32)
+
+
+# #7205: negative indices are offsets from the end of the dimension, as in
+# PyTorch; the generated kernel used to mask them out and silently skip the
+# write.
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.parametrize("op_name", ["index_put", "index_put_"])
+@pytest.mark.parametrize("input_shape", [(8, 4), (8,)])
+def test_index_put__negative_index_wraps(op_name, input_shape):
+    device = flag_gems.device
+    inp = torch.zeros(input_shape, dtype=torch.float32, device=device)
+    index = torch.tensor([-1, -3, 0], dtype=torch.int64, device=device)
+    values = torch.ones((3,) + input_shape[1:], dtype=torch.float32, device=device)
+
+    ref_inp = utils.to_reference(inp).clone()
+    torch.index_put_(
+        ref_inp, [utils.to_reference(index)], utils.to_reference(values), False
+    )
+
+    out = getattr(flag_gems, op_name)(inp, [index], values, False)
+    utils.gems_assert_close(out, ref_inp, torch.float32)
+
+
+# #7205: half-precision accumulate atomics round on every addition and their
+# order is unspecified, so duplicates drift from the reference and the result
+# varies run to run. The kernel now accumulates in an fp32 buffer.
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.parametrize("op_name", ["index_put", "index_put_"])
+@pytest.mark.parametrize(
+    "dtype", [torch.float16] + ([torch.bfloat16] if utils.bf16_is_supported else [])
+)
+def test_index_put__half_accumulate_duplicates(op_name, dtype):
+    device = flag_gems.device
+    utils.init_seed(0)
+    inp = torch.zeros((64, 128), dtype=dtype, device=device)
+    index = torch.randint(0, 64, (4096,), device=device)
+    values = torch.randn((4096, 128), dtype=dtype, device=device)
+
+    ref_inp = utils.to_reference(inp, upcast=True).clone()
+    ref_index = utils.to_reference(index)
+    ref_values = utils.to_reference(values, upcast=True)
+    torch.index_put_(ref_inp, [ref_index], ref_values, True)
+
+    out = getattr(flag_gems, op_name)(inp, [index], values, True)
+    utils.gems_assert_close(out, ref_inp, dtype)
