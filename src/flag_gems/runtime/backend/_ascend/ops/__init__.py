@@ -114,6 +114,7 @@ from .block_diag import block_diag
 from .bmm import bmm
 from .bmm_w8a8_int8 import bmm_w8a8_int8  # noqa: F401
 from .bmm_w8a8_int8 import bmm_w8a8_int8 as bmm_w8a8
+from .bucketize import bucketize
 from .cast_Short import cast_Short  # noqa: F401
 from .cat import cat, cat_out
 from .ceil_out import ceil_out
@@ -750,6 +751,7 @@ __all__ = [
     "block_diag",
     "bmm",
     "bmm_w8a8",
+    "bucketize",
     "cat",
     "cat_out",
     "ceil_out",
