@@ -66,7 +66,7 @@ def _i0e_value(x):
     if x.dtype == tl.float64 and _NVIDIA:
         return _scaled_bessel64(tl.abs(x), 0)
     else:
-        xf = x.to(tl.float32)
+        xf = x if x.dtype == tl.float64 else x.to(tl.float32)
         ax = tl.abs(xf)
 
         # Small region: x <= 3.75
@@ -87,7 +87,8 @@ def _i0e_value(x):
         # Large region: x > 3.75, use asymptotic expansion to avoid exp overflow
         # i0e(x) = I0(x)*exp(-|x|) ≈ (1/sqrt(|x|)) * poly(3.75/|x|)
         t = 3.75 / ax
-        q = 0.39894228 + t * (
+        # Match the 1/sqrt(2*pi) term in _i1e_math for cancellation in FP64.
+        q = 0.3989422804014327 + t * (
             0.01328592
             + t
             * (

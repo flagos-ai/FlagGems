@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import contextmanager
+
 import pytest
 import torch
 
@@ -27,6 +29,18 @@ needs_generic = pytest.mark.skipif(
 _DTYPES = utils.FLOAT_DTYPES
 
 
+@contextmanager
+def _enable_special_i0e():
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["special_i0e"])
+        yield
+    finally:
+        flag_gems.current_work_registrar = previous_registrar
+        lib._destroy()
+
+
 def _check_backward(x, grad, *, dispatch=False):
     ref = utils.to_reference(x.detach())
     # Evaluate both scaled Bessel terms before rounding their difference.
@@ -37,12 +51,8 @@ def _check_backward(x, grad, *, dispatch=False):
 
     x.requires_grad_(True)
     if dispatch:
-        lib = torch.library.Library("aten", "IMPL")
-        try:
-            flag_gems.only_enable(lib=lib, include=["special_i0e"])
+        with _enable_special_i0e():
             out = torch.special.i0e(x)
-        finally:
-            lib._destroy()
     else:
         out = flag_gems.special_i0e(x)
     assert type(out.grad_fn).__name__ == "_SpecialI0EFunctionBackward"
@@ -109,6 +119,7 @@ def test_special_i0e_backward_edges():
 
 @pytest.mark.special_i0e_backward
 @needs_generic
+@utils._SKIP_COMPLEX
 def test_special_i0e_backward_negative_views():
     # Both arguments have a negative bit but unchanged underlying storage.
     x = torch.tensor([-1.25, 0.0, 0.2, 2.0], device=flag_gems.device)
@@ -161,17 +172,13 @@ def test_special_i0e_forward_only_override(monkeypatch):
     native = torch.special.i0e(ref)
     expected = torch.autograd.grad(native.sum(), ref)[0]
     monkeypatch.setattr(flag_gems, "special_i0e", special_i0e)
-    lib = torch.library.Library("aten", "IMPL")
-    try:
-        flag_gems.only_enable(lib=lib, include=["special_i0e"])
+    with _enable_special_i0e():
         assert "special_i0e" in flag_gems.current_work_registrar.get_all_keys()
         y = torch.special.i0e(x)
         assert type(y.grad_fn) is type(native.grad_fn)
         actual = torch.autograd.grad(y.sum(), x)[0]
         cpu = torch.tensor([0.5], requires_grad=True, device="cpu")
         assert torch.special.i0e(cpu).grad_fn is not None
-    finally:
-        lib._destroy()
     utils.gems_assert_close(actual, expected, x.dtype)
 
 
@@ -188,3 +195,17 @@ def test_special_i0e_backward_fp64():
         device=flag_gems.device,
     )
     _check_backward(x, torch.ones_like(x))
+
+
+@pytest.mark.special_i0e_backward
+@needs_generic
+@utils._SKIP_FP64
+def test_special_i0e_backward_fp64_large_inputs():
+    x = torch.tensor(
+        [-1e100, -1e40, 1e40, 1e100], dtype=torch.float64, device=flag_gems.device
+    )
+    expected = torch.special.i0e(x.cpu())
+    utils.gems_assert_close(flag_gems.special_i0e(x), expected, x.dtype, atol=0)
+    # Scale out the 1/sqrt(|x|) tail so an erroneous zero in I0e cannot
+    # hide under the absolute gradient tolerance.
+    _check_backward(x, x.abs().sqrt())
