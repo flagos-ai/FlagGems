@@ -156,6 +156,7 @@ def exponential_(x, lambd: float = 1.0, *, generator=None):
     differentiable case through ``_ExponentialInplace`` and bumping the version
     counter on the plain path reproduces ATen for both.
     """
+    logger.debug("GEMS_ENFLAME_GCU400 EXPONENTIAL_")
     if torch.is_grad_enabled() and x.requires_grad:
         return _ExponentialInplace.apply(x, lambd, generator)
     result = _exponential_impl(x, lambd, generator=generator)
@@ -164,7 +165,7 @@ def exponential_(x, lambd: float = 1.0, *, generator=None):
 
 
 def _exponential_impl(x, lambd: float = 1.0, *, generator=None):
-    logger.debug("GEMS_ENFLAME EXPONENTIAL_")
+    logger.debug("GEMS_ENFLAME_GCU400 EXPONENTIAL_")
 
     dtype = x.dtype
     device = x.device

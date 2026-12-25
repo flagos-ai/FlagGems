@@ -408,7 +408,7 @@ def multilabel_margin_loss_backward(
     reduction: int,
     is_target: torch.Tensor,
 ):
-    logger.debug("GEMS_ENFLAME MULTILABEL_MARGIN_LOSS_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 MULTILABEL_MARGIN_LOSS_BACKWARD")
     if isinstance(reduction, bool) or not isinstance(reduction, int):
         raise RuntimeError(
             "multilabel_margin_loss_backward: reduction must be an integer "

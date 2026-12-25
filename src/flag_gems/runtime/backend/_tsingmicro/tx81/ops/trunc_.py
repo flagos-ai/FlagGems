@@ -38,6 +38,6 @@ def trunc(A):
 
 
 def trunc_(A):
-    logger.debug("GEMS_TSINGMICRO TRUNC_")
+    logger.debug("GEMS_TSINGMICRO_TX81 TRUNC_")
     trunc_func(A, out0=A)
     return A

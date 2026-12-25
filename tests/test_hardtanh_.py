@@ -46,6 +46,15 @@ def _hardtanh_input(shape, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", HARDTANH_DTYPES)
 def test_hardtanh_(shape, dtype):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and dtype in (torch.int8, torch.uint8)
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "device-side aten::hardtanh_ on byte dtypes returns TOPSATEN_STATUS_NOT_SUPPORT "
+            "on GCU; --ref cpu covers it"
+        )
     inp = _hardtanh_input(shape, dtype)
     # Default limits [-1, 1] would be rejected for uint8; use a non-negative
     # range there and the default elsewhere.
@@ -65,6 +74,15 @@ def test_hardtanh_(shape, dtype):
 @pytest.mark.parametrize("min_max", HARDTANH_MIN_MAX + HARDTANH_UNSIGNED_MIN_MAX)
 def test_hardtanh__explicit(shape, dtype, min_max):
     min_val, max_val = min_max
+    if (
+        flag_gems.vendor_name == "enflame"
+        and dtype in (torch.int8, torch.uint8)
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "device-side aten::hardtanh_ on byte dtypes returns TOPSATEN_STATUS_NOT_SUPPORT "
+            "on GCU; --ref cpu covers it"
+        )
     if dtype is torch.uint8 and min_val < 0:
         pytest.skip("ATen rejects hardtanh on unsigned types with negative limits")
     inp = _hardtanh_input(shape, dtype)

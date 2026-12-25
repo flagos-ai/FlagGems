@@ -29,7 +29,7 @@ from flag_gems.utils import pointwise_dynamic
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+@pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def special_airy_ai_func(x):
     xf = x.to(tl.float32)
@@ -343,16 +343,16 @@ def special_airy_ai_func(x):
     # Override for x < -20 (negative asymptotic)
     result = tl.where(xf < -20.0, neg_asym_result, result)
 
-    return result.to(x.dtype)
+    return result
 
 
 def special_airy_ai(A):
-    logger.debug("GEMS_ENFLAME SPECIAL_AIRY_AI")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_AIRY_AI")
     return special_airy_ai_func(A)
 
 
 def special_airy_ai_out(A, *, out=None):
-    logger.debug("GEMS_ENFLAME SPECIAL_AIRY_AI_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_AIRY_AI_OUT")
     if out is None:
         return special_airy_ai_func(A)
     special_airy_ai_func(A, out0=out)

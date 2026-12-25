@@ -121,7 +121,7 @@ def _launch_flat_grad(x, y, dgrad, dx, dy, limit):
 class SiluAndMulWithClamp(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, y, limit):
-        logger.debug("GEMS_ENFLAME SILU_AND_MUL_WITH_CLAMP_FORWARD")
+        logger.debug("GEMS_ENFLAME_GCU400 SILU_AND_MUL_WITH_CLAMP_FORWARD")
         x = x.contiguous()
         y = y.contiguous()
         ctx.save_for_backward(x, y)
@@ -142,7 +142,7 @@ class SiluAndMulWithClamp(torch.autograd.Function):
 
 def silu_and_mul_with_clamp(x, y, limit):
     # Inference path: avoid autograd.Function.apply graph construction.
-    logger.debug("GEMS_ENFLAME SILU_AND_MUL_WITH_CLAMP")
+    logger.debug("GEMS_ENFLAME_GCU400 SILU_AND_MUL_WITH_CLAMP")
     if not torch.is_grad_enabled() or not (x.requires_grad or y.requires_grad):
         out = torch.empty_like(x)
         _launch_flat(x.contiguous(), y.contiguous(), out, limit)
@@ -151,6 +151,6 @@ def silu_and_mul_with_clamp(x, y, limit):
 
 
 def silu_and_mul_with_clamp_out(x, y, out, limit):
-    logger.debug("GEMS_ENFLAME SILU_AND_MUL_WITH_CLAMP_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SILU_AND_MUL_WITH_CLAMP_OUT")
     _launch_flat(x.contiguous(), y.contiguous(), out, limit)
     return out
