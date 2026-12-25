@@ -103,11 +103,41 @@ def _pad_offsets_kernel(off_ptr, fo_ptr, NC, SO):
 #      copy stay in Triton and the full op measure ~5.3-5.9µs (0.97-1.05x of native,
 #      vs 0.61x before).
 #      Note the native view kernel itself asserts that the buffer is exactly packed, so
-#      the fast path only runs after checking `sum(sizes) == self.numel()`; any other
-#      input keeps the fallbacks above.  Grad-requiring inputs and dtypes the raw
-#      Triton copy cannot handle (complex, quantized) also keep the fallbacks: the
+#      the fast path only runs after checking a true packed partition (non-negative
+#      sizes summing to `self.numel()`, unit component strides, and offsets equal to
+#      the exclusive prefix sums); any other input keeps the fallbacks above.  The
+#      copy op must give independent components, so overlapping offsets or gaps must
+#      not be expressed as a view over `values`.  Grad-requiring inputs and dtypes the
+#      raw Triton copy cannot handle (complex, quantized) also keep the fallbacks: the
 #      shared `_nested_view_from_buffer` helper calls the native view kernel with an
 #      explicit CUDA-only key set, which would drop the autograd edge.
+def _is_packed_partition(
+    self_numel: int,
+    nested_size: torch.Tensor,
+    nested_strides: torch.Tensor,
+    offsets: torch.Tensor,
+    num_components: int,
+) -> bool:
+    """Return whether the components form a disjoint unit-stride partition of self."""
+    sizes = [row[0] for row in nested_size.tolist()]
+    strides = nested_strides.reshape(-1).tolist()
+    offs = offsets[:num_components].tolist()
+    if (
+        len(sizes) != num_components
+        or len(offs) != num_components
+        or any(size < 0 for size in sizes)
+        or any(stride != 1 for stride in strides)
+        or sum(sizes) != self_numel
+    ):
+        return False
+    expected_offset = 0
+    for offset, size in zip(offs, sizes):
+        if offset != expected_offset:
+            return False
+        expected_offset += size
+    return True
+
+
 def _nested_view_from_buffer_copy(
     self: torch.Tensor,
     nested_size: torch.Tensor,
@@ -152,8 +182,12 @@ def _nested_view_from_buffer_copy(
         and nested_size.device.type == "cpu"
         and nested_strides.device.type == "cpu"
         and offsets.device.type == "cpu"
-        # Cheap host-side check that equals the native packing assertion.
-        and sum(row[0] for row in nested_size.tolist()) == self.numel()
+        # Host-side check for a true packed partition: unit strides and offsets
+        # equal to the exclusive prefix sums, so the copied components are
+        # independent (a view over `values` would alias overlapping components).
+        and _is_packed_partition(
+            self.numel(), nested_size, nested_strides, offsets, num_components
+        )
     ):
         n = self.numel()
         values = torch.empty_like(self)

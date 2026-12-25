@@ -176,3 +176,52 @@ def test_nested_view_from_buffer_copy_packed_complex(dtype):
         assert res_t.shape == ref_t.shape
         ref_t_matched = ref_t if utils.TO_CPU else ref_t.to(res_t.device)
         utils.gems_assert_close(res_t, ref_t_matched, dtype)
+
+
+@pytest.mark.nested_view_from_buffer_copy
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin packed fast-path regression",
+)
+@pytest.mark.parametrize(
+    "sizes_data,strides_data,offsets_data",
+    [
+        ([[2], [2]], [[1], [1]], [0, 0]),
+        ([[2], [2]], [[2], [2]], [0, 0]),
+        ([[2], [2]], [[1], [1]], [0, 1]),
+    ],
+)
+def test_nested_view_from_buffer_copy_non_partition_mutation(
+    sizes_data, strides_data, offsets_data
+):
+    """Non-partition metadata must use the copy fallback, not a shared view.
+
+    The fast path requires unit strides and offsets equal to the exclusive
+    prefix sums; otherwise overlapping components in a view of the copied
+    buffer alias each other, unlike ATen's copy op.
+    """
+    buffer = torch.arange(4, dtype=torch.float32, device=flag_gems.device)
+    buffer_before = buffer.cpu().clone()
+    sizes = torch.tensor(sizes_data, dtype=torch.int64)
+    strides = torch.tensor(strides_data, dtype=torch.int64)
+    offsets = torch.tensor(offsets_data, dtype=torch.int64)
+
+    ref_out_cpu = torch.ops.aten._nested_view_from_buffer_copy.default(
+        buffer.cpu(), sizes, strides, offsets
+    )
+    res_out = flag_gems._nested_view_from_buffer_copy(buffer, sizes, strides, offsets)
+
+    assert res_out.is_nested
+    assert res_out.device == buffer.device
+    res_unbind = res_out.unbind()
+    ref_unbind = ref_out_cpu.unbind()
+    assert len(res_unbind) == len(ref_unbind)
+    for res_t, ref_t in zip(res_unbind, ref_unbind):
+        assert res_t.shape == ref_t.shape
+        ref_t_matched = ref_t if utils.TO_CPU else ref_t.to(res_t.device)
+        utils.gems_assert_close(res_t, ref_t_matched, torch.float32)
+
+    second_before = res_unbind[1].cpu().clone()
+    res_unbind[0][-1] = 99.0
+    utils.gems_assert_close(res_unbind[1], second_before, torch.float32)
+    utils.gems_assert_equal(buffer.cpu(), buffer_before)
