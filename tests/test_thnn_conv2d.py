@@ -222,7 +222,10 @@ def test_thnn_conv2d_large_channels(shape, out_channels, dtype):
 
     assert res_out.shape == ref_out.shape
     assert res_out.device == inp.device
-    utils.gems_assert_close(res_out, ref_out, dtype, atol=_conv_atol(dtype))
+    # With K = C_in * 3 * 3 up to 2304, fp32 accumulation order alone can shift
+    # results by ~2e-4; allow a slightly wider fp32 tolerance for this sweep.
+    atol = max(_conv_atol(dtype), 5e-4) if dtype == torch.float32 else _conv_atol(dtype)
+    utils.gems_assert_close(res_out, ref_out, dtype, atol=atol)
 
 
 @pytest.mark.thnn_conv2d
