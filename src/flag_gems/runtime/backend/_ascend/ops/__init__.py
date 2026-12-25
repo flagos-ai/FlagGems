@@ -424,6 +424,7 @@ from .matmul_bf16 import matmul_bf16  # noqa: F401
 from .matmul_bias_activation import matmul_bias_activation
 from .matmuladd import matmuladd
 from .max import max, max_dim
+from .max_unpool2d import max_unpool2d, max_unpool2d_backward
 from .mean import mean, mean_dim
 from .min import min, min_dim
 from .mish import mish
@@ -1047,6 +1048,8 @@ __all__ = [
     "matmuladd",
     "max",
     "max_dim",
+    "max_unpool2d",
+    "max_unpool2d_backward",
     "mean",
     "mean_dim",
     "min",
