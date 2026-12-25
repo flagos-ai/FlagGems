@@ -25,6 +25,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime.backend._ascend.utils.launch_cache import launch
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils.libentry import LibTuner
 from flag_gems.utils.shape_utils import volume
@@ -1374,8 +1375,260 @@ def mul_complex_broadcast_func(a, b, out=None):
     )
 
 
+@triton.jit
+def _mul_rows_kernel(
+    x, y, out, rows, WIDTH: tl.constexpr, TILE: tl.constexpr, COLUMN: tl.constexpr
+):
+    # Broadcast on chip instead of decomposing every linear output index.
+    for pid in range(tl.program_id(0), tl.cdiv(rows, TILE), tl.num_programs(0)):
+        r = pid * TILE + tl.arange(0, TILE)
+        c = tl.arange(0, WIDTH)
+        offset = r[:, None] * WIDTH + c[None, :]
+        mask = r < rows
+        a = tl.load(x + offset, mask[:, None], other=0)
+        if COLUMN:
+            b = tl.load(y + r, mask, other=0)[:, None]
+        else:
+            b = tl.load(y + c).to(tl.float32)[None, :]
+        tl.store(out + offset, a * b, mask[:, None])
+
+
+@triton.jit
+def _mul_suffix_kernel(x, y, out, n, BLOCK: tl.constexpr, PERIOD: tl.constexpr):
+    # The grid is a multiple of PERIOD. A program owns one RHS tile for
+    # its entire lifetime, so successive batches reuse the same UB buffer.
+    pid = tl.program_id(0)
+    step = tl.num_programs(0)
+    lane = tl.arange(0, BLOCK)
+    b = tl.load(y + (pid % PERIOD) * BLOCK + lane)
+    # Issue both reads before either store. Keep the main loop branch-free
+    # even when the last pair is incomplete for some programs.
+    for tile in range(pid, n // BLOCK - step, step * 2):
+        off = tile * BLOCK + lane
+        a = tl.load(x + off)
+        a1 = tl.load(x + off + step * BLOCK)
+        tl.store(out + off, a * b)
+        tl.store(out + off + step * BLOCK, a1 * b)
+    tail = n // BLOCK % (2 * step)
+    if pid < tail and pid + step >= tail:
+        off = (n // BLOCK - tail + pid) * BLOCK + lane
+        tl.store(out + off, tl.load(x + off) * b)
+
+
+@triton.jit
+def _mul_outer_kernel(x, y, out, batches, M: tl.constexpr, N: tl.constexpr):
+    row = tl.arange(0, M)
+    col = tl.arange(0, N)
+    for batch in range(tl.program_id(0), batches, tl.num_programs(0)):
+        a = tl.load(x + batch * M + row)
+        b = tl.load(y + batch * N + col)
+        tl.store(
+            out + (batch * M + row[:, None]) * N + col[None, :], a[:, None] * b[None, :]
+        )
+
+
+@triton.jit
+def _mul_flat_kernel(
+    x, y, out, n, scalar, MODE: tl.constexpr, BLOCK: tl.constexpr, FULL: tl.constexpr
+):
+    # One scalar load per program for device scalars. CPU wrapped numbers
+    # are launch arguments and never require a host-to-device tensor copy.
+    for pid in range(tl.program_id(0), tl.cdiv(n, BLOCK), tl.num_programs(0)):
+        off = pid * BLOCK + tl.arange(0, BLOCK)
+        live = True if FULL else off < n
+        a = tl.load(x + off, live, other=0)
+        if MODE == 0:
+            b = tl.load(y + off, live, other=0)
+        elif MODE == 1:
+            b = tl.load(y).to(a.dtype)
+        else:
+            b = scalar
+        tl.store(out + off, a * b, live)
+
+
+def _mul_flat(a, b, mode):
+    n = a.numel()
+    if mode == 2:
+        value = float(b)
+        b = a
+    else:
+        value = 0
+    block = min(8192, max(256, 1 << ((n - 1) // 32).bit_length()))
+    grid = (n + block - 1) // block
+    if grid > 65535:
+        return None
+    output = torch.empty_like(a)
+    launch(
+        _mul_flat_kernel,
+        min(grid, _mul_vector_cores(a.device.index)),
+        (a, b, output),
+        (n, value, mode, block, n % block == 0),
+    )
+    return output
+
+
+@triton.jit
+def _gather_i32_words(data, ids):
+    # Ascend 3.5 only supports floating-point or int8 gather sources.
+    # A numeric conversion here would lose bits of the 64-bit product.
+    words = data.to(tl.float32, bitcast=True)
+    return tl.gather(words, ids, axis=0).to(tl.int32, bitcast=True)
+
+
+@triton.jit
+def _mul_i64_kernel(
+    x, y, out, rows, K: tl.constexpr, M: tl.constexpr, TILE: tl.constexpr
+):
+    # Keep the product modulo 2**64. Native 64-bit multiply scalarizes on
+    # Ascend. Form the carry from four 16-bit partial products instead.
+    for pid in range(tl.program_id(0), tl.cdiv(rows, TILE), tl.num_programs(0)):
+        base = pid * TILE
+        word = tl.arange(0, 2)
+        pos = base * K + tl.arange(0, TILE * K)
+        pairs = tl.load(
+            x + pos[:, None] * 2 + word[None, :], (pos < rows * K)[:, None], other=0
+        )
+        a, ah = tl.split(pairs)
+        lane = tl.arange(0, TILE * K * M)
+        if M == 1:
+            b = tl.load(y)
+            bh = tl.load(y + 1)
+        else:
+            ids = lane // (M * K) * K + lane % K
+            a = _gather_i32_words(a, ids)
+            ah = _gather_i32_words(ah, ids)
+            pair = tl.load(y + tl.arange(0, M * K)[:, None] * 2 + word[None, :])
+            b, bh = tl.split(pair)
+            b = _gather_i32_words(b, lane % (M * K))
+            bh = _gather_i32_words(bh, lane % (M * K))
+        al = a & 65535
+        bl = b & 65535
+        a1 = (a >> 16) & 65535
+        b1 = (b >> 16) & 65535
+        t = a1 * bl + (((al * bl) >> 16) & 65535)
+        u = al * b1 + (t & 65535)
+        carry = a1 * b1 + ((t >> 16) & 65535) + ((u >> 16) & 65535)
+        hi = ah * b + a * bh + carry
+        value = tl.join(a * b, hi)
+        offset = base * M * K + lane
+        tl.store(
+            out + offset[:, None] * 2 + word[None, :],
+            value,
+            (offset < rows * M * K)[:, None],
+        )
+
+
+def _mul_i64(a, b):
+    if a.stride(-1) != 1 or (b.ndim and b.stride(-1) != 1):
+        return None
+    if not b.ndim:
+        rows, m, k = a.numel(), 1, 1
+        shape = a.shape
+        b = b.view(1)
+    elif a.ndim == 3 and b.ndim == 2 and a.size(1) == 1 and a.size(2) == b.size(1):
+        rows, m, k = a.size(0), b.size(0), b.size(1)
+        if m not in (2, 4) or k not in (2, 4, 8):
+            return None
+        shape = (rows, m, k)
+    else:
+        return None
+    tile = (1024 if m == 1 else 256) // (k * m)
+    grid = (rows + tile - 1) // tile
+    if grid > 65535:
+        return None
+    out = a.new_empty(shape)
+    launch(
+        _mul_i64_kernel,
+        min(grid, _mul_vector_cores(a.device.index)),
+        (a.view(torch.int32), b.view(torch.int32), out.view(torch.int32)),
+        (rows, k, m, tile),
+    )
+    return out
+
+
+def _mul_dense_broadcast(a, b):
+    if a.ndim < b.ndim:
+        a, b = b, a
+    if (
+        a.device.type != _DEVICE_NAME
+        or not a.is_contiguous()
+        or not b.is_contiguous()
+        or not 0 < a.numel() < 2**30
+    ):
+        return None
+    if a.ndim and a.dtype == b.dtype == torch.int64 and a.device == b.device:
+        return _mul_i64(a, b)
+    if not b.ndim and a.ndim:
+        if (
+            b.device.type == "cpu"
+            and b.dtype == torch.float64
+            and a.dtype in (torch.float32, torch.bfloat16)
+        ):
+            return _mul_flat(a, b, 2)
+        if b.device == a.device and a.dtype == torch.int32 and b.dtype == torch.int64:
+            return _mul_flat(a, b, 1)
+        return None
+    if a.device != b.device or a.ndim < 2 or b.numel() == 0:
+        return None
+    m, n = a.shape, b.shape
+    if a.dtype == b.dtype == torch.float32 and m == n:
+        return _mul_flat(a, b, 0)
+    if a.dtype not in (torch.float32, torch.bfloat16) or b.dtype not in (
+        torch.float32,
+        torch.bfloat16,
+    ):
+        return None
+    dtype = torch.float32 if a.dtype != b.dtype else a.dtype
+    if m[-1] == 1 and len(n) == len(m) and n[:-2] == m[:-2] and n[-2] == 1:
+        count = a.numel() * n[-1]
+        if count >= 2**30 or m[-2] * n[-1] > 20480 or n[-1] % 32 or m[-2] > 16:
+            return None
+        batches = a.numel() // m[-2]
+        output = torch.empty((*m[:-1], n[-1]), device=a.device, dtype=dtype)
+        launch(
+            _mul_outer_kernel,
+            min(_mul_vector_cores(a.device.index), batches),
+            (a, b, output),
+            (batches, m[-2], n[-1]),
+        )
+        return output
+
+    column = n[-1] == 1 and n[:-1] == m[:-1]
+    suffix = len(n) < len(m) and m[-len(n) :] == n
+    count = a.numel()
+    if not (column or suffix) or count >= 2**30:
+        return None
+    width = m[-1]
+    if suffix and 256 <= b.numel() <= 65536 and b.numel() % 256 == 0:
+        size = b.numel()
+        block = size
+        while block > 10240:
+            block //= 2
+        period = size // block
+        cores = _mul_vector_cores(a.device.index)
+        grid = min(count // block, max(1, cores // period) * period)
+        output = torch.empty_like(a, dtype=dtype)
+        launch(_mul_suffix_kernel, grid, (a, b, output), (count, block, period))
+        return output
+    if width <= 1024 and width & (width - 1) == 0 and (column or b.numel() == width):
+        rows = count // width
+        tile = (4096 if column else 16384) // width
+        output = torch.empty_like(a, dtype=dtype)
+        grid = min(
+            (rows + tile - 1) // tile,
+            _mul_vector_cores(a.device.index),
+        )
+        launch(_mul_rows_kernel, grid, (a, b, output), (rows, width, tile, column))
+        return output
+    return None
+
+
 def mul(A, B, *, out=None):
     logger.debug("GEMS_ASCEND MUL")
+    if out is None and isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
+        result = _mul_dense_broadcast(A, B)
+        if result is not None:
+            return result
     if isinstance(A, torch.Tensor) or isinstance(B, torch.Tensor):
         if (
             (isinstance(A, torch.Tensor) and A.is_complex())
