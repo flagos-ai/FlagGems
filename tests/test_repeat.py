@@ -133,10 +133,17 @@ def test_repeat_backward_registered_dispatch(dtype):
     inp = torch.randn((7, 11), dtype=dtype, device=flag_gems.device, requires_grad=True)
     repeats = (2, 3)
     grad = torch.randn((14, 33), dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
-    (ref_grad,) = torch.autograd.grad(
-        ref_inp.repeat(*repeats), ref_inp, utils.to_reference(grad)
-    )
+    # With no added leading axes the VJP is the sum of the repeated entries.
+    # For the observed MUSA BF16 mismatch use a same-input independent FP64
+    # reference to distinguish native rounding from the FlagGems reduction.
+    independent_ref = flag_gems.vendor_name == "mthreads" and dtype == torch.bfloat16
+    ref_inp = (
+        inp.detach().cpu().double()
+        if independent_ref
+        else utils.to_reference(inp.detach())
+    ).requires_grad_()
+    grad_ref = grad.cpu().double() if independent_ref else utils.to_reference(grad)
+    (ref_grad,) = torch.autograd.grad(ref_inp.repeat(*repeats), ref_inp, grad_ref)
 
     lib = torch.library.Library("aten", "IMPL")
     previous_registrar = getattr(flag_gems, "current_work_registrar", None)
