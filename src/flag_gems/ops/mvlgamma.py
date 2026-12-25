@@ -228,6 +228,8 @@ def mvlgamma_backward(grad_output: torch.Tensor, x: torch.Tensor, p: int):
     if not isinstance(p, int) or not 1 <= p <= 12:
         raise ValueError("p must be an integer between 1 and 12")
 
+    grad_output = grad_output.resolve_neg()
+    x = x.resolve_neg()
     grad_input = torch.empty_like(x, memory_format=torch.contiguous_format)
     n_elements = x.numel()
     if n_elements == 0:
@@ -282,7 +284,7 @@ def _mvlgamma_impl(A, p):
     p_tensor = torch.tensor([p], dtype=torch.int32, device=A.device)
 
     # Make input contiguous for reading
-    x = A.contiguous()
+    x = A.resolve_neg().contiguous()
 
     n_elements = x.numel()
     if n_elements == 0:

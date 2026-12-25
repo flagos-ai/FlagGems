@@ -203,4 +203,36 @@ def test_mvlgamma_backward_fp64(values, gradients):
     grad = torch.tensor(gradients, dtype=x.dtype, device=device)
     (expected,) = torch.autograd.grad(torch.mvlgamma(x, 3), x, grad)
     actual = flag_gems.mvlgamma_backward(grad, x, 3)
-    torch.testing.assert_close(actual, expected, rtol=1e-10, atol=0)
+    utils.gems_assert_close(actual, utils.to_reference(expected), torch.float64, atol=0)
+
+
+@pytest.mark.mvlgamma_backward
+@pytest.mark.skipif(
+    flag_gems.mvlgamma is not flag_gems.ops.mvlgamma,
+    reason="requires the generic mvlgamma implementation",
+)
+def test_mvlgamma_backward_lazy_negative_views():
+    x = torch._neg_view(torch.tensor([-3.5, -4.5], device=flag_gems.device))
+    grad = torch._neg_view(torch.tensor([1.0, -2.0], device=flag_gems.device))
+    ref_x = utils.to_reference(x).resolve_neg().requires_grad_()
+    ref_grad = utils.to_reference(grad).resolve_neg()
+    expected = torch.mvlgamma(ref_x, 3)
+    (expected_grad,) = torch.autograd.grad(expected, ref_x, ref_grad)
+
+    utils.gems_assert_close(flag_gems.mvlgamma(x, 3), expected, x.dtype)
+    actual_grad = flag_gems.mvlgamma_backward(grad, x, 3)
+    utils.gems_assert_close(actual_grad, expected_grad, x.dtype)
+
+
+@pytest.mark.mvlgamma_backward
+def test_mvlgamma_cpu_autograd_with_device_dispatch():
+    x = torch.tensor([3.5, 4.5], device="cpu", requires_grad=True)
+    expected = torch.autograd.grad(torch.mvlgamma(x, 3).sum(), x)[0]
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        with torch.library._scoped_library("aten", "IMPL") as lib:
+            flag_gems.only_enable(lib=lib, include=["mvlgamma"])
+            result = torch.autograd.grad(torch.mvlgamma(x, 3).sum(), x)[0]
+    finally:
+        flag_gems.current_work_registrar = previous_registrar
+    utils.gems_assert_equal(result, expected)
