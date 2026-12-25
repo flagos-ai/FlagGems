@@ -18,7 +18,7 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.argmin import argmin as common_argmin
+from flag_gems.ops.argmin import argmin as common_argmin  # noqa: flag_gems_dispatch
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
