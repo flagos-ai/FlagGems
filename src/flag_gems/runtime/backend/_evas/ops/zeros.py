@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 
 _word_types = {
     torch.int64: torch.int32,
+    torch.uint64: torch.int32,
+    torch.float64: torch.int32,
     torch.complex32: torch.int16,
     torch.complex64: torch.int32,
 }

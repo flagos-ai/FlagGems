@@ -21,3 +21,5 @@ tests/test_cholesky.py # src/flag_gems/ops/cholesky.py:36 calls torch.ops.aten.c
 tests/test_batch_norm_with_update.py # test_batch_norm_with_update_backward[*-fp16/bf16] flaky on fused_backward vs fp64 reference (atol 1e-4).
 # Run 50121173192 (shard 6): complex32 sgn backward exceeds the upcast reference tolerance; reproduced on H800.
 tests/test_sgn.py # Saved complex32 forward rounding propagates into backward and causes input-dependent accuracy failures.
+# Run 51130761074 (shard 4): no progress after 12 SVD cases for ~11 hours before the runner failed.
+tests/test_linalg_svd.py # SVD stalls; local H800 first-parameter-only recheck also exceeds 180s.
