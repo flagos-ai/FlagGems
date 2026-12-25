@@ -150,6 +150,12 @@ def test_nanmean_edge():
 def test_nanmean_empty_and_dtype():
     if flag_gems.vendor_name == "ascend" and not utils.TO_CPU:
         pytest.skip("Ascend native nanmean does not support FP64 output")
+    if flag_gems.vendor_name == "kunlunxin":
+        # XPU reports support_fp64=False and silently downgrades a float64
+        # device tensor to float32, so the requested FP64 output dtype cannot
+        # be produced on the device (a CPU reference still is float64, so
+        # this fails under --ref cpu as well).
+        pytest.skip("Kunlunxin XPU does not support FP64 output")
     inp = torch.empty((2, 0, 3), device=flag_gems.device)
     result = flag_gems.nanmean(inp, dim=1, keepdim=True, dtype=torch.float64)
     assert result.device == inp.device
