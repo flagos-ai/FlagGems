@@ -19,6 +19,15 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.pow import (
+    _DensePowBackwardPlan,
+    scalar_tensor_gradient,
+    sum_to_shape,
+    tensor_scalar_gradient,
+    tensor_tensor_base_gradient,
+    tensor_tensor_exponent_gradient,
+    tensor_tensor_gradient,
+)
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 
@@ -631,8 +640,7 @@ def _pow_tensor_tensor_impl(A, exponent, out=None):
     return out
 
 
-def pow_tensor_tensor(A, exponent):
-    logger.debug("GEMS_ENFLAME_GCU400 POW_TENSOR_TENSOR")
+def _pow_tensor_tensor_raw(A, exponent):
     a_s = _scalar_value(A)
     e_s = _scalar_value(exponent)
     if a_s is not None and e_s is not None:
@@ -646,6 +654,98 @@ def pow_tensor_tensor(A, exponent):
     if e_s is not None:
         return _pow_tensor_base_scalar(A, e_s)
     return _pow_tensor_tensor_impl(A, exponent)
+
+
+def _pow_scalar_raw(A, exponent):
+    a_s = _scalar_value(A)
+    if a_s is None:
+        return pow_func_scalar_tensor(A, exponent)
+    return _pow_scalar_base(a_s, exponent)
+
+
+class _PowTensorTensor(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, x, exponent):
+        result = _pow_tensor_tensor_raw(x, exponent)
+        ctx.save_for_backward(x, exponent, result)
+        ctx.dense_plan = None
+        if (
+            all(ctx.needs_input_grad)
+            and x.dtype in (torch.float16, torch.float32, torch.bfloat16)
+            and x.dtype == exponent.dtype == result.dtype
+            and x.ndim > 0
+            and exponent.ndim == 1
+            and x.numel() > 0
+            and x.shape[-1] == exponent.numel()
+            and x.is_contiguous()
+            and exponent.is_contiguous()
+            and result.is_contiguous()
+        ):
+            ctx.dense_plan = _DensePowBackwardPlan(x, exponent, result)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, exponent, result = ctx.saved_tensors
+        need_x, need_exponent = ctx.needs_input_grad
+        if need_x and need_exponent and ctx.dense_plan is not None:
+            values = ctx.dense_plan(x, exponent, result, grad)
+            if values is not None:
+                return values
+        if not need_exponent:
+            dx = tensor_tensor_base_gradient(x, exponent, grad)
+            return sum_to_shape(dx, x.shape), None
+        if not need_x:
+            de = tensor_tensor_exponent_gradient(x, exponent, result, grad)
+            return None, sum_to_shape(de, exponent.shape)
+        dx, de = tensor_tensor_gradient(x, exponent, result, grad)
+        return (sum_to_shape(dx, x.shape), sum_to_shape(de, exponent.shape))
+
+
+class _PowTensorScalar(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, x, exponent):
+        ctx.save_for_backward(x)
+        ctx.exponent = exponent
+        return _pow_tensor_base_scalar(x, exponent)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (x,) = ctx.saved_tensors
+        return (tensor_scalar_gradient(x, ctx.exponent, grad, ctx.exponent, 0.0), None)
+
+
+class _PowScalarTensor(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, base, exponent):
+        result = _pow_scalar_raw(base, exponent)
+        ctx.save_for_backward(exponent, result)
+        ctx.base = base
+        return result
+
+    @staticmethod
+    def backward(ctx, grad):
+        exponent, result = ctx.saved_tensors
+        return (
+            None,
+            scalar_tensor_gradient(ctx.base, exponent, result, grad, 0.0, False),
+        )
+
+
+def pow_tensor_tensor(A, exponent):
+    logger.debug("GEMS_ENFLAME_GCU400 POW_TENSOR_TENSOR")
+    if torch.is_grad_enabled() and (
+        (torch.is_tensor(A) and A.requires_grad)
+        or (torch.is_tensor(exponent) and exponent.requires_grad)
+    ):
+        return _PowTensorTensor.apply(A, exponent)
+    return _pow_tensor_tensor_raw(A, exponent)
+
+
+pow_tensor_tensor.attaches_autograd = True
 
 
 def pow_tensor_tensor_(A, exponent):
@@ -667,7 +767,12 @@ def pow_tensor_tensor_(A, exponent):
 
 def pow_tensor_scalar(A, exponent):
     logger.debug("GEMS_ENFLAME_GCU400 POW_TENSOR_SCALAR")
+    if torch.is_grad_enabled() and torch.is_tensor(A) and A.requires_grad:
+        return _PowTensorScalar.apply(A, exponent)
     return _pow_tensor_base_scalar(A, exponent)
+
+
+pow_tensor_scalar.attaches_autograd = True
 
 
 def pow_tensor_scalar_(A, exponent):
@@ -679,7 +784,9 @@ def pow_tensor_scalar_(A, exponent):
 
 def pow_scalar(A, exponent):
     logger.debug("GEMS_ENFLAME_GCU400 POW_SCALAR")
-    a_s = _scalar_value(A)
-    if a_s is None:
-        return pow_func_scalar_tensor(A, exponent)
-    return _pow_scalar_base(a_s, exponent)
+    if torch.is_grad_enabled() and torch.is_tensor(exponent) and exponent.requires_grad:
+        return _PowScalarTensor.apply(A, exponent)
+    return _pow_scalar_raw(A, exponent)
+
+
+pow_scalar.attaches_autograd = True

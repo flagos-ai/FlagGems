@@ -42,7 +42,8 @@ def make_case(
     params = {"op": "scatter_reduce"}
     dim = 1 if variant != 1 else 0
     shape = (3, 2) if dim == 1 else (2, 4)
-    index = torch.randint(0, x.shape[dim], shape, device=device)
+    index_dtype = torch.int32 if flag_gems.vendor_name == "enflame" else torch.int64
+    index = torch.randint(0, x.shape[dim], shape, device=device, dtype=index_dtype)
     values = make_tensor(shape, dtype, device, strided)
     if variant == 2:
         values.zero_()
@@ -244,7 +245,8 @@ def test_large_product_cpu64(dtype, seed, include_self):
     torch.manual_seed(seed)
     x = torch.randn(8, 128, device=flag_gems.device, dtype=dtype)
     src = torch.randn(8, 64, device=x.device, dtype=dtype)
-    index = torch.randint(0, 128, src.shape, device=x.device)
+    index_dtype = torch.int32 if flag_gems.vendor_name == "enflame" else torch.int64
+    index = torch.randint(0, 128, src.shape, device=x.device, dtype=index_dtype)
     result = torch.scatter_reduce(x, 1, index, src, "prod", include_self=include_self)
     g = torch.randn_like(result)
     actual = flag_gems.scatter_reduce_backward(
@@ -443,7 +445,11 @@ def test_scalar_scatter_vjp(op, dtype, dim, registered, ranks, pair):
         src = torch.tensor([9.0, pair[1]], device=x.device, dtype=dtype)[
             1
         ].requires_grad_()
-        index = torch.tensor([9, 0], device=x.device)[1]
+        index = torch.tensor(
+            [9, 0],
+            device=x.device,
+            dtype=torch.int32 if flag_gems.vendor_name == "enflame" else torch.int64,
+        )[1]
         x = x if ranks[0] == 0 else x.unsqueeze(0)
         index = index if ranks[1] == 0 else index.unsqueeze(0)
         src = src if ranks[2] == 0 else src.unsqueeze(0)
@@ -550,7 +556,11 @@ def test_scalar_scatter_native_unsupported_gradient_shape(
         x = torch.tensor(1.0, device=flag_gems.device, dtype=dtype)
         x = (x if self_rank == 0 else x.unsqueeze(0)).requires_grad_()
         src = torch.tensor([2.0], device=x.device, dtype=dtype, requires_grad=src_grad)
-        index = torch.tensor(0, device=x.device)
+        index = torch.tensor(
+            0,
+            device=x.device,
+            dtype=torch.int32 if flag_gems.vendor_name == "enflame" else torch.int64,
+        )
         extra = dict(reduce="sum")
         if module is torch and x.device.type == "npu":
             # CPU supports the mixed-rank forward required to check the VJP.
@@ -584,7 +594,11 @@ def test_scalar_scatter_native_unsupported_gradient_shape(
 def test_scalar_scatter_invalid_dim(op, dim):
     x = torch.tensor(1.0, device=flag_gems.device, requires_grad=True)
     src = torch.tensor(2.0, device=x.device, requires_grad=True)
-    index = torch.tensor(0, device=x.device)
+    index = torch.tensor(
+        0,
+        device=x.device,
+        dtype=torch.int32 if flag_gems.vendor_name == "enflame" else torch.int64,
+    )
     extra = dict(reduce="sum")
     # Check the PyTorch IndexError contract on CPU: ACL reports invalid
     # dimensions as backend runtime errors. Exercise FlagGems on the device.
@@ -635,7 +649,10 @@ def _restore_registrar_state():
 def test_scatter_reduce_large_source_statistics(reduce, include_self, dtype, strided):
     x = torch.randint(-2, 3, (2, 2049), device=flag_gems.device).to(dtype)
     src = torch.randint(-2, 3, (2, 4097), device=flag_gems.device).to(dtype)
-    index = torch.randint(0, 2049, src.shape, device=flag_gems.device)
+    index_dtype = torch.int32 if flag_gems.vendor_name == "enflame" else torch.int64
+    index = torch.randint(
+        0, 2049, src.shape, device=flag_gems.device, dtype=index_dtype
+    )
     if strided:
         xx = torch.empty((2, 2049, 2), dtype=dtype, device=x.device)
         ss = torch.empty((2, 4097, 2), dtype=dtype, device=x.device)
@@ -682,7 +699,8 @@ def test_scatter_reduce_linear_stats_multidimensional_offsets(
 ):
     xs = torch.randint(-2, 3, (8, 1, 1025, 2), device=flag_gems.device).to(dtype)
     ss = torch.randint(-2, 3, (8, 1, 4097, 2), device=flag_gems.device).to(dtype)
-    ii = torch.randint(0, 1025, ss.shape, device=flag_gems.device)
+    index_dtype = torch.int32 if flag_gems.vendor_name == "enflame" else torch.int64
+    ii = torch.randint(0, 1025, ss.shape, device=flag_gems.device, dtype=index_dtype)
     x = xs[..., 1].detach().requires_grad_(True)
     src = ss[..., 1].detach().requires_grad_(True)
     index = ii[..., 1]
@@ -705,7 +723,11 @@ def test_scatter_reduce_linear_stats_multidimensional_offsets(
 def test_frozen_larger_source():
     x = torch.randn(2, 3, device=flag_gems.device, requires_grad=True)
     src = torch.randn_like(x)
-    index = torch.tensor([[0], [2]], device=x.device)
+    index = torch.tensor(
+        [[0], [2]],
+        device=x.device,
+        dtype=torch.int32 if flag_gems.vendor_name == "enflame" else torch.int64,
+    )
     y = flag_gems.ops.scatter_reduce(x, 1, index, src, "sum", include_self=True)
     ref = torch.scatter_reduce(x, 1, index, src, "sum", include_self=True)
     grad = torch.randn_like(x)
@@ -722,7 +744,11 @@ def test_scatter_reduce_padded_columns(reduce, include_self):
     # K=3 leaves a padded fourth lane. No source touches column zero.
     x = torch.ones((3, 4), device=flag_gems.device, requires_grad=True)
     src = torch.ones((3, 3), device=x.device, requires_grad=True)
-    index = torch.tensor([[1, 1, 2]] * 3, device=x.device)
+    index = torch.tensor(
+        [[1, 1, 2]] * 3,
+        device=x.device,
+        dtype=torch.int32 if flag_gems.vendor_name == "enflame" else torch.int64,
+    )
     grad = torch.full_like(x, 6.0)
     result = flag_gems.ops.scatter_reduce(
         x, 1, index, src, reduce, include_self=include_self
@@ -735,7 +761,11 @@ def test_scatter_reduce_padded_columns(reduce, include_self):
 
     # Invalid indices must only be supplied to backward. Forward would
     # perform an out-of-bounds scatter before we could inspect the VJP.
-    invalid = torch.tensor([[1, 1, -1], [1, 1, 4], [1, 1, -1]], device=x.device)
+    invalid = torch.tensor(
+        [[1, 1, -1], [1, 1, 4], [1, 1, -1]],
+        device=x.device,
+        dtype=torch.int32 if flag_gems.vendor_name == "enflame" else torch.int64,
+    )
     dx, ds = flag_gems.scatter_reduce_backward(
         grad, x, 1, invalid, src, reduce, include_self, result.detach()
     )
@@ -759,7 +789,11 @@ def test_backward_invalid_column():
 def test_registered_scatter_reduce_gradient():
     x = torch.randn(3, 2, device=flag_gems.device, requires_grad=True)
     src = torch.randn_like(x, requires_grad=True)
-    index = torch.tensor([[0, 1], [0, 2], [1, 2]], device=x.device)
+    index = torch.tensor(
+        [[0, 1], [0, 2], [1, 2]],
+        device=x.device,
+        dtype=torch.int32 if flag_gems.vendor_name == "enflame" else torch.int64,
+    )
     grad = torch.ones_like(x)
     expected = torch.autograd.grad(
         torch.scatter_reduce(x, 0, index, src, "sum", include_self=True), (x, src), grad
