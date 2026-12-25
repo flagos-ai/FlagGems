@@ -284,6 +284,7 @@ from .gcd_ import gcd_
 from .gelu import gelu, gelu_, gelu_backward
 from .greater_ import greater_
 from .grid_sampler_3d import grid_sampler_3d
+from .group_gemm import group_mm
 from .grouped_gemm_w8a8 import grouped_gemm_w8a8
 from .hadamard_transform import hadamard_transform  # noqa: F401
 from .hardsigmoid_backward import hardsigmoid_backward
@@ -679,6 +680,7 @@ __all__ = [
     "gelu_backward",
     "greater_",
     "grid_sampler_3d",
+    "group_mm",
     "grouped_gemm_w8a8",
     "hadamard_transform",
     "hardsigmoid_backward",
