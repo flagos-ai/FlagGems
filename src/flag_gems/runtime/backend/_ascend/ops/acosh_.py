@@ -21,6 +21,7 @@ import triton.language as tl
 from triton.runtime import driver
 
 from flag_gems.ops.acosh import AcoshInplaceFunction, _check_acosh_inplace
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
 
 from .acosh import acosh_value
@@ -59,7 +60,9 @@ def _acosh_kernel(
 
 def _num_vectorcore():
     try:
-        props = driver.active.utils.get_device_properties(torch.npu.current_device())
+        props = driver.active.utils.get_device_properties(
+            torch_device_fn.current_device()
+        )
         return int(props["num_vectorcore"])
     except Exception:
         return 40

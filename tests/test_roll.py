@@ -193,6 +193,7 @@ def test_roll_backward_noncontiguous(dtype):
 
 
 @pytest.mark.roll_backward
+@utils._SKIP_CUDA_PROFILER_ON_NPU
 def test_roll_backward_single_kernel():
     if flag_gems.vendor_name in ("enflame", "ascend"):
         pytest.skip(
