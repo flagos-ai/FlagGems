@@ -91,9 +91,7 @@ def test_all_target_kernels_widen_program_id_before_multiply():
     for filename, kernel_names in TARGET_KERNELS.items():
         for kernel_name in kernel_names:
             fn = _get_kernel_ast(filename, kernel_name)
-            program_id_calls = [
-                n for n in ast.walk(fn) if _is_tl_call(n, "program_id")
-            ]
+            program_id_calls = [n for n in ast.walk(fn) if _is_tl_call(n, "program_id")]
             assert program_id_calls, f"No tl.program_id found in {kernel_name}"
 
             parent_map: dict[ast.AST, ast.AST] = {}
@@ -104,9 +102,7 @@ def test_all_target_kernels_widen_program_id_before_multiply():
             for call in program_id_calls:
                 attr_parent = parent_map.get(call)
                 cast_call = parent_map.get(attr_parent) if attr_parent else None
-                assert cast_call is not None and _is_cast_to_wide_index(
-                    cast_call
-                ), (
+                assert cast_call is not None and _is_cast_to_wide_index(cast_call), (
                     f"{filename}:{kernel_name} does not widen tl.program_id() "
                     "to tl.int64/IDX before arithmetic"
                 )
@@ -120,9 +116,9 @@ def test_adaptive_avg_pool3d_tile_kernel_masks_use_widened_out64():
         for node in ast.walk(fn)
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
     }
-    assert "out" not in assigned_names, (
-        "Truncated int32 local variable `out` should be removed in favor of `out64`"
-    )
+    assert (
+        "out" not in assigned_names
+    ), "Truncated int32 local variable `out` should be removed in favor of `out64`"
     assert "out64" in assigned_names
 
 
@@ -135,14 +131,20 @@ def test_cosine_similarity_int64_offset_no_overflow():
     pid_idx = (N // BLOCK_M) - 1  # last program
 
     # Old int32 path overflows pid * D
-    pid32 = np.int32(pid_idx) * np.int32(BLOCK_M) + np.arange(BLOCK_M, dtype=np.int32)[:, None]
+    pid32 = (
+        np.int32(pid_idx) * np.int32(BLOCK_M)
+        + np.arange(BLOCK_M, dtype=np.int32)[:, None]
+    )
     cols32 = np.int32(D - BLOCK_D) + np.arange(BLOCK_D, dtype=np.int32)[None, :]
     with np.errstate(over="ignore"):
         old_offsets = pid32 * np.int32(D) + cols32
     assert np.any(old_offsets < 0), "Expected signed int32 wraparound on N*D = 2^32"
 
     # Fixed int64 path
-    pid64 = np.int64(pid_idx) * np.int64(BLOCK_M) + np.arange(BLOCK_M, dtype=np.int64)[:, None]
+    pid64 = (
+        np.int64(pid_idx) * np.int64(BLOCK_M)
+        + np.arange(BLOCK_M, dtype=np.int64)[:, None]
+    )
     cols64 = np.arange(BLOCK_D, dtype=np.int64)[None, :] + np.int64(D - BLOCK_D)
     new_offsets = pid64 * np.int64(D) + cols64
     assert int(new_offsets[-1, -1]) == N * D - 1
@@ -156,7 +158,9 @@ def test_roll_int64_offset_and_mask_no_overflow():
     pid_idx = 2_097_152  # pid * BLOCK == 2^31
 
     with np.errstate(over="ignore"):
-        old_offsets = np.int32(pid_idx) * np.int32(BLOCK) + np.arange(BLOCK, dtype=np.int32)
+        old_offsets = np.int32(pid_idx) * np.int32(BLOCK) + np.arange(
+            BLOCK, dtype=np.int32
+        )
     assert np.all(old_offsets < 0), "Expected negative int32 wraparound at 2^31"
     # Mask check old_offsets < numel evaluates True for negative wrapped offsets!
     assert np.all(old_offsets.astype(np.int64) < numel)
@@ -169,7 +173,9 @@ def test_roll_int64_offset_and_mask_no_overflow():
 
     # Tail program partially past numel
     tail_pid = numel // BLOCK
-    tail_offsets = np.int64(tail_pid) * np.int64(BLOCK) + np.arange(BLOCK, dtype=np.int64)
+    tail_offsets = np.int64(tail_pid) * np.int64(BLOCK) + np.arange(
+        BLOCK, dtype=np.int64
+    )
     tail_mask = tail_offsets < np.int64(numel)
     assert int(np.sum(tail_mask)) == numel - tail_pid * BLOCK
 
@@ -180,7 +186,9 @@ def test_adaptive_avg_pool3d_int64_offset_and_unravel_no_overflow():
     for BLOCK in (128, 64):
         pid_idx = (1 << 31) // BLOCK  # exact 2^31 boundary
         with np.errstate(over="ignore"):
-            old_out = np.int32(pid_idx) * np.int32(BLOCK) + np.arange(BLOCK, dtype=np.int32)
+            old_out = np.int32(pid_idx) * np.int32(BLOCK) + np.arange(
+                BLOCK, dtype=np.int32
+            )
         assert np.all(old_out < 0), "Expected int32 wraparound before .to(IDX)"
 
         out64 = np.int64(pid_idx) * np.int64(BLOCK) + np.arange(BLOCK, dtype=np.int64)
@@ -190,6 +198,8 @@ def test_adaptive_avg_pool3d_int64_offset_and_unravel_no_overflow():
 
         # Tail program beyond TOTAL
         tail_pid = TOTAL // BLOCK
-        tail_out64 = np.int64(tail_pid) * np.int64(BLOCK) + np.arange(BLOCK, dtype=np.int64)
+        tail_out64 = np.int64(tail_pid) * np.int64(BLOCK) + np.arange(
+            BLOCK, dtype=np.int64
+        )
         tail_mask = tail_out64 < np.int64(TOTAL)
         assert int(np.sum(tail_mask)) == TOTAL - tail_pid * BLOCK
