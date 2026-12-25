@@ -467,10 +467,13 @@ def test__linalg_svd_driver(driver):
     has to be accepted; silently dropping an *invalid* one would compute a
     result where native raises.
 
-    The expected outcome depends on the device the reference runs on, so this
-    cannot be checked against a CPU reference: the CPU backend rejects the
-    ``driver=`` keyword itself ("only supported on CUDA inputs with cuSOLVER")
-    for *every* value, including the two that are valid on CUDA.
+    The expected outcome is read off the driver, as the native kernel of
+    other devices has no driver to reject: the reference input is of float64,
+    which these backends factorize natively. The CUDA kernel does validate the
+    driver, so its message is compared where it raises. A CPU reference is of
+    no use: the CPU backend rejects the ``driver=`` keyword itself ("only
+    supported on CUDA inputs with cuSOLVER") for *every* value, including the
+    two that are valid on CUDA.
     """
     inp = torch.randn(8, 8, dtype=torch.float32, device=flag_gems.device)
     ref_inp = _reference_input(inp, True)
@@ -481,8 +484,9 @@ def test__linalg_svd_driver(driver):
     except RuntimeError as e:
         ref_err = str(e)
 
-    if ref_err is None:
+    if driver in ("gesvd", "gesvda"):
         # A valid driver still has to produce the correct factors.
+        assert ref_err is None
         res_u, res_s, res_vh = flag_gems._linalg_svd(
             inp, full_matrices=False, driver=driver
         )
@@ -492,7 +496,9 @@ def test__linalg_svd_driver(driver):
 
     with pytest.raises(RuntimeError) as exc_info:
         flag_gems._linalg_svd(inp, full_matrices=False, driver=driver)
-    assert str(exc_info.value) == ref_err
+    if ref_err is not None:
+        # The CUDA kernel validates the driver too, with this very message.
+        assert str(exc_info.value) == ref_err
     assert "unknown svd driver" in str(exc_info.value)
 
 
@@ -799,3 +805,319 @@ def test_accuracy_linalg_svd_backward_forward_unchanged():
         got_host = got.detach().float().cpu()
         plain_host = plain.detach().float().cpu()
         torch.testing.assert_close(got_host, plain_host, atol=1e-4, rtol=1.3e-6)
+
+
+# ---------------------------------------------------------------------------
+# Where the Triton SVD kernels do not reach -- every dtype but float32, and
+# the float32 shapes outside their coverage -- the factors come from the
+# native kernel of the device, and the gradient from the autograd node of
+# ``aten::_linalg_svd``. These inputs raised before.
+# ---------------------------------------------------------------------------
+
+# Beyond the max(m, n) <= 64 bound of the full_matrices path.
+FULL_MATRICES_BEYOND_TRITON = (100, 100)
+# Beyond the k <= 512 bound of every reduced path.
+REDUCED_BEYOND_TRITON = (2048, 1024)
+NATIVE_SVD_DTYPES = [
+    pytest.param(torch.float32, id="float32"),
+    pytest.param(torch.float64, marks=utils._SKIP_FP64, id="float64"),
+    pytest.param(torch.complex64, marks=utils._SKIP_COMPLEX, id="complex64"),
+    pytest.param(
+        torch.complex128,
+        marks=[utils._SKIP_COMPLEX, utils._SKIP_FP64],
+        id="complex128",
+    ),
+]
+
+
+# A backend that replaces ``linalg_svd`` or ``_linalg_svd`` with an implementation
+# of its own keeps that implementation: these tests are about the generic entries.
+_generic_entries = pytest.mark.skipif(
+    "runtime.backend" in flag_gems.linalg_svd.__module__
+    or "runtime.backend" in flag_gems._linalg_svd.__module__,
+    reason="this backend replaces linalg_svd or _linalg_svd with its own implementation",
+)
+
+
+@pytest.fixture
+def registered_svd():
+    """``aten::linalg_svd`` and ``aten::linalg_svdvals`` answered by FlagGems."""
+    library = torch.library.Library("aten", "IMPL")
+    previous = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(
+            lib=library, include=["linalg_svd", "linalg_svdvals", "_linalg_svd"]
+        )
+        yield
+    finally:
+        library._destroy()
+        flag_gems.current_work_registrar = previous
+
+
+def _matrix(shape, dtype):
+    real = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    if not dtype.is_complex:
+        return real.to(dtype)
+    imag = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    return torch.complex(real, imag).to(dtype)
+
+
+def _native_tolerance(dtype):
+    # The native factors meet LAPACK in the last digits; a float32 or
+    # complex64 factorization differs from the double reference in its own
+    # last digits, and float32 may also come from the Triton kernels.
+    if dtype in (torch.float64, torch.complex128):
+        return 1e-10
+    return 5e-3
+
+
+def _real_dtype(dtype):
+    return torch.empty((), dtype=dtype).real.dtype
+
+
+def _assert_factors_abi(result, reference, inp):
+    """Fresh tensors of the device: U and Vh of the dtype of the input, S of the real one."""
+    real = _real_dtype(inp.dtype)
+    for got, expected, dtype in zip(result, reference, (inp.dtype, real, inp.dtype)):
+        assert got.device == inp.device
+        assert got.dtype == dtype
+        assert got.shape == expected.shape
+        assert got.untyped_storage()._cdata != inp.untyped_storage()._cdata
+
+
+def _check_factors(result, reference, inp, atol):
+    _assert_factors_abi(result, reference, inp)
+    res_u, res_s, res_vh = result
+    ref_u, ref_s, ref_vh = reference
+    # Singular values are gauge invariant; so is the reconstruction, which is
+    # taken on the host to keep it out of the registered matmul kernels.
+    utils.gems_assert_close(res_s, ref_s, res_s.dtype, atol=atol)
+    reconstruction = _reconstruct(
+        res_u.detach().cpu(), res_s.detach().cpu(), res_vh.detach().cpu()
+    )
+    reference_reconstruction = _reconstruct(
+        ref_u.detach().cpu(), ref_s.detach().cpu(), ref_vh.detach().cpu()
+    )
+    # The reference factors come from the upcast input: their reconstruction is
+    # of the wider dtype, and the one of the result is compared with it.
+    utils.gems_assert_close(
+        reconstruction, reference_reconstruction, reconstruction.dtype, atol=atol
+    )
+
+
+@_generic_entries
+@pytest.mark.linalg_svd
+@pytest.mark.parametrize("dtype", NATIVE_SVD_DTYPES)
+@pytest.mark.parametrize("shape", [(6, 6), FULL_MATRICES_BEYOND_TRITON, (2, 8, 8)])
+def test_linalg_svd_other_dtype_or_shape(shape, dtype):
+    """``full_matrices=True``, the default of ``torch.linalg.svd``."""
+    torch.manual_seed(20261221)
+    inp = _matrix(shape, dtype)
+    ref_inp = _reference_input(inp, True)
+
+    ref = _reference_svd(ref_inp, full_matrices=True)
+    res = flag_gems.linalg_svd(inp, full_matrices=True)
+
+    _check_factors(res, ref, inp, _native_tolerance(dtype))
+
+
+@_generic_entries
+@pytest.mark.linalg_svd
+@pytest.mark.parametrize("dtype", NATIVE_SVD_DTYPES)
+@pytest.mark.parametrize("shape", [(3, 5), (5, 3), (2, 8, 6)])
+def test_linalg_svd_reduced_other_dtype(shape, dtype):
+    torch.manual_seed(20261222)
+    inp = _matrix(shape, dtype)
+    ref_inp = _reference_input(inp, True)
+
+    ref = _reference_svd(ref_inp, full_matrices=False)
+    res = flag_gems.linalg_svd(inp, full_matrices=False)
+
+    _check_factors(res, ref, inp, _native_tolerance(dtype))
+
+
+@_generic_entries
+@pytest.mark.linalg_svd
+def test_linalg_svd_reduced_beyond_triton():
+    torch.manual_seed(20261223)
+    inp = _matrix(REDUCED_BEYOND_TRITON, torch.float32)
+    # The reference is ATen on the same device: no registration is active in
+    # this test, and a CPU reference of this shape costs minutes under
+    # ``--ref cpu``, which the CI runs. The smaller native cases above carry
+    # the comparison against the CPU.
+    ref = tuple(
+        utils.to_reference(factor)
+        for factor in torch.linalg.svd(inp, full_matrices=False)
+    )
+    res = flag_gems.linalg_svd(inp, full_matrices=False)
+
+    _check_factors(res, ref, inp, _native_tolerance(torch.float32))
+
+
+@_generic_entries
+@pytest.mark.linalg_svd
+@pytest.mark.parametrize("dtype", NATIVE_SVD_DTYPES)
+def test_linalg_svd_singular_values_only(dtype):
+    torch.manual_seed(20261224)
+    inp = _matrix(FULL_MATRICES_BEYOND_TRITON, dtype)
+    ref_inp = _reference_input(inp, True)
+
+    ref_s = _reference_svdvals(ref_inp)
+    res_u, res_s, res_vh = flag_gems._linalg_svd(
+        inp, full_matrices=True, compute_uv=False
+    )
+
+    assert res_u.numel() == 0 and res_vh.numel() == 0
+    assert res_s.device == inp.device and res_s.dtype == _real_dtype(inp.dtype)
+    utils.gems_assert_close(res_s, ref_s, res_s.dtype, atol=_native_tolerance(dtype))
+
+
+def _host_weights(parts, seed):
+    """Weights in [0.5, 1.5) for each tensor, drawn on the host.
+
+    The reference and FlagGems may run on tensors of another device and dtype,
+    and a device generator gives other numbers than the host's for one seed.
+    Drawing on the host gives both the same loss.
+    """
+    generator = torch.Generator().manual_seed(seed)
+    weights = []
+    for part in parts:
+        real = (
+            torch.float32
+            if part.dtype in (torch.float32, torch.complex64)
+            else torch.float64
+        )
+        weights.append(
+            (torch.rand(part.shape, generator=generator) + 0.5).to(
+                device=part.device, dtype=real
+            )
+        )
+    return tuple(weights)
+
+
+def _gauge_free_loss(u, s, vh, weights):
+    """A scalar of the factors that a sign flip of a pair of singular vectors leaves unchanged."""
+    w_u, w_s, w_vh = weights
+    return (u.abs() ** 2 * w_u).sum() + (s * w_s).sum() + (vh.abs() ** 2 * w_vh).sum()
+
+
+def _separated_spectrum(shape, dtype):
+    """U diag(s) Vh of random unitary factors, with the singular values 1, 1.5, ... .
+
+    A gradient of the factors divides by the differences of the squared singular
+    values: ones that lie apart keep it within the reach of float32.
+    """
+    *batch, m, n = shape
+    k = min(m, n)
+    left, _ = _reference_qr(_matrix((*batch, m, m), dtype))
+    right, _ = _reference_qr(_matrix((*batch, n, n), dtype))
+    sigma = torch.zeros(shape, dtype=dtype, device=flag_gems.device)
+    values = torch.arange(1, k + 1, device=flag_gems.device) * 0.5 + 0.5
+    sigma[
+        ...,
+        torch.arange(k, device=flag_gems.device),
+        torch.arange(k, device=flag_gems.device),
+    ] = values.to(dtype)
+    return left @ sigma @ right.mH
+
+
+def _svd_gradient(call, inp, full_matrices):
+    u, s, vh = call(inp, full_matrices)
+    weights = _host_weights((u, s, vh), 20261225)
+    assert u.grad_fn is not None and s.grad_fn is not None and vh.grad_fn is not None
+    (grad,) = torch.autograd.grad(_gauge_free_loss(u, s, vh, weights), inp)
+    return grad.detach()
+
+
+@pytest.mark.linalg_svd
+@pytest.mark.parametrize("dtype", NATIVE_SVD_DTYPES)
+@pytest.mark.parametrize(
+    "shape, full_matrices",
+    [((8, 6), False), (FULL_MATRICES_BEYOND_TRITON, True)],
+)
+@_generic_entries
+def test_linalg_svd_gradient(shape, full_matrices, dtype):
+    """The gradient of the factors through FlagGems, against the one of ATen on the reference."""
+    torch.manual_seed(20261225)
+    inp = _separated_spectrum(shape, dtype)
+    ref_inp = _reference_input(inp, True).requires_grad_(True)
+    ref_grad = _svd_gradient(
+        lambda a, full: torch.linalg.svd(a, full_matrices=full), ref_inp, full_matrices
+    )
+    res_grad = _svd_gradient(
+        lambda a, full_matrices: flag_gems.linalg_svd(a, full_matrices=full_matrices),
+        inp.detach().clone().requires_grad_(True),
+        full_matrices,
+    )
+    got = utils.to_reference(res_grad, True).double()
+    expected = ref_grad.double()
+    relative = float((got - expected).norm() / expected.norm())
+    bound = 1e-9 if dtype in (torch.float64, torch.complex128) else 1e-3
+    assert (
+        relative < bound
+    ), f"relative error of the gradient {relative:.3e} exceeds {bound:.0e}"
+
+
+@_generic_entries
+@pytest.mark.linalg_svd
+def test_linalg_svd_registered_keeps_gradient(registered_svd):
+    """Through the registered operator, the default call has the gradient of ATen."""
+    torch.manual_seed(20261226)
+    inp = _separated_spectrum(FULL_MATRICES_BEYOND_TRITON, torch.float32)
+    ref_inp = _reference_input(inp, True).requires_grad_(True)
+    call = lambda a, full: torch.linalg.svd(a, full_matrices=full)  # noqa: E731
+    ref_grad = _svd_gradient(call, ref_inp, True)
+    res_grad = _svd_gradient(call, inp.detach().clone().requires_grad_(True), True)
+    got = utils.to_reference(res_grad, True).double()
+    relative = float((got - ref_grad.double()).norm() / ref_grad.double().norm())
+    assert (
+        relative < 1e-3
+    ), f"relative error of the gradient {relative:.3e} exceeds 1e-3"
+
+
+@pytest.mark.linalg_svd
+@pytest.mark.parametrize(
+    "shape, full_matrices, dtype",
+    [
+        ((8, 6), False, torch.float32),
+        (FULL_MATRICES_BEYOND_TRITON, True, torch.float32),
+        pytest.param((8, 6), False, torch.complex64, marks=utils._SKIP_COMPLEX),
+    ],
+)
+@_generic_entries
+def test_linalg_svd_registered_view_with_a_bit(
+    registered_svd, shape, full_matrices, dtype
+):
+    """The factors of a negative or conjugate view are the ones of the tensor it stands for."""
+    torch.manual_seed(20261227)
+    inp = _matrix(shape, dtype)
+    ref_inp = _reference_input(inp, True)
+    if dtype.is_complex:
+        view, ref_inp = inp.conj(), ref_inp.conj()
+    else:
+        view, ref_inp = torch._neg_view(inp), -ref_inp
+
+    ref = _reference_svd(ref_inp, full_matrices=full_matrices)
+    res = torch.linalg.svd(view, full_matrices=full_matrices)
+
+    _check_factors(res, ref, inp, _native_tolerance(dtype))
+    # The factors of the native road may carry the lazy conjugate bit, as ATen
+    # returns Vh of a complex matrix as a conjugated view; the values are compared.
+
+
+@_generic_entries
+@pytest.mark.linalg_svd
+def test_linalg_svd_registered_negative_view_keeps_gradient(registered_svd):
+    """Through the registered operator, the gradient of a negative view is the one of ATen."""
+    torch.manual_seed(20261228)
+    inp = _separated_spectrum((8, 6), torch.float32)
+    ref_inp = (-_reference_input(inp, True)).requires_grad_(True)
+    call = lambda a, full: torch.linalg.svd(a, full_matrices=full)  # noqa: E731
+    ref_grad = _svd_gradient(call, ref_inp, False)
+    base = inp.detach().clone().requires_grad_(True)
+    res_grad = _svd_gradient(call, torch._neg_view(base), False)
+    got = utils.to_reference(res_grad, True).double()
+    relative = float((got - ref_grad.double()).norm() / ref_grad.double().norm())
+    assert (
+        relative < 1e-3
+    ), f"relative error of the gradient {relative:.3e} exceeds 1e-3"
