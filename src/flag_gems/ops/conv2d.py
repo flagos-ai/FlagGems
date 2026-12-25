@@ -137,14 +137,18 @@ def conv2d_forward_kernel(
     )[None, :]
 
     accum = tl.zeros((BLOCK_NI_HO_WO, BLOCK_CO), dtype=ACCUM_DTYPE)
-    BLOCK_CI_COUNT = (weight_c + BLOCK_CI - 1) // BLOCK_CI
+    # tl.dot requires a reduction length >= 16. FlagTree AABS may shrink
+    # BLOCK_CI to the runtime channel count; clamp the tile back up (the host
+    # also zero-pads the channel dimension, so the extra lanes read zeros).
+    BLOCK_CI_PADDED: tl.constexpr = ((BLOCK_CI + 15) // 16) * 16
+    BLOCK_CI_COUNT = (weight_c + BLOCK_CI_PADDED - 1) // BLOCK_CI_PADDED
     for hwc in range(weight_height * weight_width * BLOCK_CI_COUNT):
-        c = (hwc % BLOCK_CI_COUNT) * BLOCK_CI
+        c = (hwc % BLOCK_CI_COUNT) * BLOCK_CI_PADDED
         hw = hwc // BLOCK_CI_COUNT
         h = hw // weight_width
         w = hw % weight_width
 
-        input_c_offset = c + tl.arange(0, BLOCK_CI)
+        input_c_offset = c + tl.arange(0, BLOCK_CI_PADDED)
         input_height_offset = (
             h * dilation_height
             - padding_height
@@ -205,9 +209,26 @@ def conv2d_forward_kernel(
     tl.store(output_pointer, accum, mask=output_mask)
 
 
+def _conv2d_backward_weight_configs():
+    """Tuned backward-weight configs that can launch on this backend."""
+    configs = runtime.get_tuned_config("conv2d_backward_weight")
+    if runtime.device.vendor_name == "metax":
+        # MACA caps private memory at 4 KB/thread. The 128x128 and 128x256
+        # (BLOCK_CI_HK_WK x BLOCK_CO) tiles request 7 KB and 13 KB/thread in
+        # this kernel and fail to launch from the autotuner; the 128x64 tile
+        # fits. Keep tiles at or below 128x64.
+        configs = [
+            config
+            for config in configs
+            if config.kwargs.get("BLOCK_CI_HK_WK", 1) * config.kwargs.get("BLOCK_CO", 1)
+            <= 128 * 64
+        ]
+    return configs
+
+
 @libentry()
 @triton.autotune(
-    configs=runtime.get_tuned_config("conv2d_backward_weight"),
+    configs=_conv2d_backward_weight_configs(),
     key=[
         "in_n",
         "input_height",
@@ -298,11 +319,14 @@ def conv2d_backward_kernel_weight(
     )[None, :]
 
     # calculate the values of the input based on the width and height of the output by looping
+    BLOCK_NO_PADDED: tl.constexpr = ((BLOCK_NO + 15) // 16) * 16
     accum = tl.zeros((BLOCK_CI_HK_WK, BLOCK_CO), dtype=ACCUM_DTYPE)
     for h in range(0, out_height):
         for w in range(0, out_width):
-            for n in range(0, in_n, BLOCK_NO):
-                output_n_offset = n + tl.arange(0, BLOCK_NO)
+            # tl.dot requires the batch tile (the reduction length) to be at
+            # least 16; AABS can shrink BLOCK_NO below that on small batches.
+            for n in range(0, in_n, BLOCK_NO_PADDED):
+                output_n_offset = n + tl.arange(0, BLOCK_NO_PADDED)
 
                 # caculate input pointer to [cin*kh*kw, *] out_grad pointer to [*, out_c], N*hout*wout as reduce dim
                 curr_out_grad_pointer = (

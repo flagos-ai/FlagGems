@@ -86,7 +86,19 @@ def _prune_mm_configs(configs, named_args, **kwargs):
         and (m <= 32 or n <= 512 or config.kwargs["BLOCK_M"] >= 32)
         and (m <= 512 or n <= 512 or k < 256 or config.kwargs["BLOCK_M"] >= 64)
     ]
-    if k == 128 and n >= 2048 and m > 16:
+    if max(m, n, k) <= 512:
+        # Bound tile area to keep small grids busy. A single reduction
+        # step needs no extra pipeline stages.
+        max_tile = 1024 if max(m, n) <= 256 else 4096
+        stages = (2,) if k <= 128 else (3, 4)
+        pruned = [
+            config
+            for config in pruned
+            if config.kwargs["BLOCK_M"] * config.kwargs["BLOCK_N"] <= max_tile
+            and config.kwargs["BLOCK_K"] >= min(max_k, 128)
+            and config.num_stages in stages
+        ]
+    elif k == 128 and n >= 2048 and m > 16:
         # The reduction fits in one step; deeper pipelines only add overhead.
         pruned = [
             config
@@ -116,7 +128,32 @@ def _prune_mm_configs(configs, named_args, **kwargs):
                 for config in pruned
                 if config.kwargs["BLOCK_M"] >= 64 and config.kwargs["BLOCK_N"] >= 64
             ]
-    return pruned
+    if k < 2048 or not ("BATCH" in args or args.get("HAS_BIAS", False)):
+        return pruned
+
+    # Tall products can fill wide eight-warp tiles. For short grids,
+    # spend the tile budget on the reduction instead of padding rows.
+    if m > 512 and n >= 128:
+        candidates = [config for config in pruned if config.num_warps == 8]
+    elif n < 1024:
+        return pruned
+    elif m <= 32:
+        candidates = [config for config in pruned if config.kwargs["BLOCK_K"] == 256]
+    elif m <= 256:
+        # Narrow row tiles need a deeper pipeline to hide load latency.
+        candidates = [
+            config
+            for config in pruned
+            if config.num_warps == 4
+            and (
+                config.num_stages == 4
+                if config.kwargs["BLOCK_M"] == 32
+                else config.num_stages >= 3 and config.kwargs["BLOCK_N"] == 64
+            )
+        ]
+    else:
+        candidates = [config for config in pruned if config.num_stages == 3]
+    return candidates or pruned
 
 
 @libentry()
@@ -432,17 +469,30 @@ def _run_mm(a, b, scale_a, scale_b, out, m, n, k, bias=None):
                 out, bias, m * n, n, bias is not None, BLOCK=1024
             )
         return out
+    # The column stride is irrelevant when B has only one column.
+    b_column_major = b.stride(0) == 1 and (n == 1 or b.stride(1) == k)
     small_long_k = m <= 8 and n <= 512 and 4096 < k <= 8192
+    # Four or fewer columns underfill AIU tiles even beyond the first 64 rows.
+    # Bound the DP4A grid to limit repeated reads on taller products.
+    narrow_long_k = m <= 512 and n <= 4 and 8192 < k <= 16384
     vector_dp4a = m == 1 and 512 <= n <= 16384 and 512 <= k <= 2048
     if (
-        ((1 < m <= 8 and n <= 512 and k <= 4096) or small_long_k or vector_dp4a)
+        (
+            (1 < m <= 8 and n <= 512 and k <= 4096)
+            or small_long_k
+            or narrow_long_k
+            or vector_dp4a
+        )
         and k % 4 == 0
         and a.is_contiguous()
-        and b.stride() == (1, k)
+        and b_column_major
         and a.data_ptr() % 4 == 0
         and b.data_ptr() % 4 == 0
     ):
-        if small_long_k:
+        if narrow_long_k:
+            # One output per CTA avoids underfilled AIU tiles and long-K spills.
+            r, warps = 1, 8
+        elif small_long_k:
             # Limit live DP4A values to avoid spills during long reductions.
             r, warps = (1 if m == 1 else 2), 4
         elif vector_dp4a:
@@ -472,7 +522,7 @@ def _run_mm(a, b, scale_a, scale_b, out, m, n, k, bias=None):
         and k <= 4096
         and n <= 16384
         and a.stride() == (k, 1)
-        and b.stride() == (1, k)
+        and b_column_major
     ):
         length = max(m, n)
         with torch_device_fn.device(a.device):
@@ -500,7 +550,7 @@ def _run_mm(a, b, scale_a, scale_b, out, m, n, k, bias=None):
         and 1024 <= k <= 4096
         and k % 4 == 0
         and a.is_contiguous()
-        and b.stride() == (1, k)
+        and b_column_major
         and a.data_ptr() % 4 == 0
         and b.data_ptr() % 4 == 0
     ):
