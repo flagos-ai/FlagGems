@@ -85,7 +85,9 @@ jobs:
         if: github.event_name != 'merge_group'
         run: |
           python -m pytest tools/ci_checks/tests/test_pr_test_selection.py \
-            tools/ci_checks/tests/test_backend_test_workflow.py -q
+            tools/ci_checks/tests/test_backend_test_workflow.py \
+            tools/ci_checks/tests/test_no_torch_fallback.py \
+            tools/ci_checks/tests/test_pr_patrol.py -q
 
       - name: Test backend matrix resolution and helper syntax
         if: github.event_name != 'merge_group'

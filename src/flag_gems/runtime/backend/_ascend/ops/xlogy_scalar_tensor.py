@@ -222,9 +222,11 @@ if _DSA is not None:
             t += step
 
 
-def _pick_launch(n, esize):
+def _pick_launch(n, esize, has_log):
     """Return (block, grid) for a contiguous 1-D launch of ``n`` elements."""
-    cap = _BLOCK_CAP_2B if esize < 4 else _BLOCK_CAP_4B
+    # The TLE zero-scalar path exceeds the 910B's 192 KiB UB at 16K elements.
+    wide_tile = esize < 4 and (_DSA is None or has_log)
+    cap = _BLOCK_CAP_2B if wide_tile else _BLOCK_CAP_4B
     block = _BLOCK_MIN
     want = (n + _MIN_PROGS - 1) // _MIN_PROGS
     while block < want and block < cap:
@@ -243,8 +245,8 @@ def _pick_launch(n, esize):
 
 def _make_entry(n, s, esize):
     """Bind one compiled specialisation to (grid, block, tile count)."""
-    block, grid, tiles = _pick_launch(n, esize)
     has_log = 1 if s != 0.0 else 0
+    block, grid, tiles = _pick_launch(n, esize, has_log)
     masked = bool(n % block)
     if _DSA is not None:
         fn = _xlogy_tle

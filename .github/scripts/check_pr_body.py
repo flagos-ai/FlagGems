@@ -21,7 +21,11 @@ import json
 import os
 import re
 import sys
-from typing import Dict, List, Tuple
+from datetime import datetime, timezone
+from typing import Dict, List, Optional, Tuple
+
+# New template and patrol merged in PR #12699. Do not retrofit older PRs.
+PR_TEMPLATE_EFFECTIVE_AT = datetime(2026, 12, 21, 12, 31, 21, tzinfo=timezone.utc)
 
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 HEADING_RE = re.compile(r"^(#{2,3})\s+(.+?)\s*$", re.MULTILINE)
@@ -74,8 +78,15 @@ def is_meaningful(content: str) -> bool:
     return True
 
 
-def check_pr_body(body: str) -> Tuple[bool, List[str]]:
+def check_pr_body(
+    body: str, created_at: Optional[str] = None
+) -> Tuple[bool, List[str]]:
     """Check PR description completeness. Returns (is_complete, missing_items)."""
+    if created_at is not None:
+        created = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+        if created < PR_TEMPLATE_EFFECTIVE_AT:
+            return True, []
+
     if not body or not strip_comments(body).strip():
         return False, ["PR description is empty or contains only template comments"]
 
@@ -94,12 +105,11 @@ def check_pr_body(body: str) -> Tuple[bool, List[str]]:
     return len(missing) == 0, missing
 
 
-def load_body_from_event(event_path: str) -> str:
-    """Read PR body from GitHub Actions event JSON."""
+def load_pr_from_event(event_path: str) -> Dict:
+    """Read PR metadata from GitHub Actions event JSON."""
     with open(event_path, "r", encoding="utf-8") as f:
         event = json.load(f)
-    pr = event.get("pull_request") or {}
-    return pr.get("body") or ""
+    return event.get("pull_request") or {}
 
 
 def main() -> int:
@@ -126,15 +136,18 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    created_at = None
     if args.body is not None:
         body = args.body
     elif args.event_path and os.path.exists(args.event_path):
-        body = load_body_from_event(args.event_path)
+        pr = load_pr_from_event(args.event_path)
+        body = pr.get("body") or ""
+        created_at = pr.get("created_at")
     else:
         print("::notice::No PR body or event payload found; skipping template check.")
         return 0
 
-    is_complete, missing = check_pr_body(body)
+    is_complete, missing = check_pr_body(body, created_at)
 
     if args.json:
         print(

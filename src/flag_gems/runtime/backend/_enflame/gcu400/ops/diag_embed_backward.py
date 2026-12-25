@@ -37,15 +37,21 @@ logger = logging.getLogger(__name__)
 # --- TUNING PARAMS START ---
 # Generated per optimization round; all compile-time / launch-time config, semantics unchanged.
 LANE_BYTES = 8192
-MIN_BLOCK = 64
 MAX_BLOCK = 2048
+MAX_BLOCK_NARROW = 1024
+MIN_BLOCK = 64
 NUM_WARPS = 4
 NUM_STAGES = 2
-UNROLL_SINGLE_ROW = 2
+UNROLL_SINGLE_ROW = 1
+UNROLL_SHORT_ROW = 2
 UNROLL_GENERAL = 1
+UNROLL_NARROW_BLOCK = 1024
 CONTIG_MIN_ELEMS = 1 << 17
+# Small transfers fill the machine with one packed block per tile of this many blocks.
+SMALL_SHAPE_BLOCKS = 16
 # Persistent grid with a pipelined grid-stride loop amortizes launch and overlaps gather loads.
 FIXED_GRID = 48
+FIXED_GRID_NARROW = 24
 # --- TUNING PARAMS END ---
 
 # Launch modes: one whole view row per iteration, or the masked flat path. The kernel only sees
@@ -85,6 +91,8 @@ def _diag_embed_backward_kernel(
     T5: tl.constexpr,
     N_TOTAL: tl.constexpr,
     MODE: tl.constexpr,
+    ROWS_PER_BLOCK: tl.constexpr,
+    ROW_SHIFT: tl.constexpr,
     WIDE: tl.constexpr,
     N_BLOCKS: tl.constexpr,
     GRID: tl.constexpr,
@@ -114,7 +122,11 @@ def _diag_embed_backward_kernel(
     for block_id in tl.range(
         start_block, end_block, step, num_stages=NUM_STAGES, loop_unroll_factor=UNROLL
     ):
-        if MODE == MODE_SINGLE_ROW:
+        if ROWS_PER_BLOCK > 0:
+            row = block_id * ROWS_PER_BLOCK + (lane >> ROW_SHIFT)
+            diagonal_index = lane & (DIAG_LEN - 1)
+            flat_index = block_id * BLOCK + lane
+        elif MODE == MODE_SINGLE_ROW:
             blocks_per_row: tl.constexpr = DIAG_LEN // BLOCK
             row = block_id // blocks_per_row
             diagonal_index = (block_id % blocks_per_row) * BLOCK + lane
@@ -125,7 +137,10 @@ def _diag_embed_backward_kernel(
             row = flat_index // DIAG_LEN
             diagonal_index = flat_index % DIAG_LEN
 
-        if N_VIEW > 0:
+        if N_VIEW == 1:
+            # One view axis: row is already its coordinate, so the mod-chain is redundant.
+            row_base = row * T0
+        elif N_VIEW > 0:
             # View-row -> grad_output offset. The view index is row-major, so the decomposition
             # runs from the last axis backwards; padding (size 1, stride 0) contributes nothing,
             # so all six axes are unrolled unconditionally.
@@ -186,24 +201,52 @@ def _choose_block(diag_len, element_size, n_total):
     """Pick the block of lanes and the launch mode that folds the diagonal onto blocks.
 
     * A power-of-two ``diag_len`` that fills the budget tiles one view row per block. A narrower
-      row is packed several to a block only for wider elements and when the packed grid still
-      fills the persistent program set.
+      row is packed several to a block for wider elements when the packed grid still fills the
+      persistent program set; exact division keeps the unmasked row path.
     * A diagonal carrying a small odd factor cannot fill a block with whole rows; it keeps the
       widest dividing block when one exists, otherwise the masked flat path (a 1-lane block would
       idle the machine).
     """
     lane_target = max(MIN_BLOCK, LANE_BYTES // max(element_size, 1))
-    budget = min(MAX_BLOCK, triton.next_power_of_2(lane_target))
+    max_block = MAX_BLOCK if element_size > 2 else MAX_BLOCK_NARROW
+    budget = min(max_block, triton.next_power_of_2(lane_target))
     divisor = _highest_power_of_two_divisor(diag_len)
     if divisor == diag_len:
         if diag_len >= budget:
-            return budget, MODE_SINGLE_ROW
+            return budget, MODE_SINGLE_ROW, 0, 0
+        if n_total // SMALL_SHAPE_BLOCKS <= budget:
+            packed = max(
+                diag_len, triton.next_power_of_2(max(1, n_total // SMALL_SHAPE_BLOCKS))
+            )
+            if packed > diag_len and packed <= budget and n_total % packed == 0:
+                return (
+                    packed,
+                    MODE_SINGLE_ROW,
+                    packed // diag_len,
+                    diag_len.bit_length() - 1,
+                )
         if element_size > 2 and n_total // budget >= FIXED_GRID:
-            return budget, MODE_GENERAL
-        return diag_len, MODE_SINGLE_ROW
+            if n_total % budget == 0:
+                return (
+                    budget,
+                    MODE_SINGLE_ROW,
+                    budget // diag_len,
+                    diag_len.bit_length() - 1,
+                )
+            return budget, MODE_GENERAL, 0, 0
+        # Narrow rows pack only past one full persistent wave, where the extra loop steps
+        # overlap the gather latency.
+        if n_total % budget == 0 and n_total // budget > FIXED_GRID:
+            return (
+                budget,
+                MODE_SINGLE_ROW,
+                budget // diag_len,
+                diag_len.bit_length() - 1,
+            )
+        return diag_len, MODE_SINGLE_ROW, 0, 0
     if divisor >= MIN_BLOCK:
-        return min(divisor, MAX_BLOCK), MODE_SINGLE_ROW
-    return budget, MODE_GENERAL
+        return min(divisor, max_block), MODE_SINGLE_ROW, 0, 0
+    return budget, MODE_GENERAL, 0, 0
 
 
 def _diag_embed_backward_impl(
@@ -254,11 +297,22 @@ def _diag_embed_backward_impl(
         view_sizes + [diag_len], dtype=grad_output.dtype, device=grad_output.device
     )
 
-    block, mode = _choose_block(diag_len, element_size, n_total)
-    unroll = UNROLL_SINGLE_ROW if int(mode) == int(MODE_SINGLE_ROW) else UNROLL_GENERAL
-    contig = n_total >= CONTIG_MIN_ELEMS
+    block, mode, rows_per_block, row_shift = _choose_block(
+        diag_len, element_size, n_total
+    )
     n_blocks = triton.cdiv(n_total, block)
-    nprog = min(FIXED_GRID, n_blocks)
+    if int(mode) == int(MODE_SINGLE_ROW):
+        if rows_per_block > 0 and element_size <= 2:
+            unroll = UNROLL_SHORT_ROW
+        else:
+            unroll = (
+                UNROLL_SINGLE_ROW if block >= UNROLL_NARROW_BLOCK else UNROLL_SHORT_ROW
+            )
+    else:
+        unroll = UNROLL_GENERAL
+    contig = n_total >= CONTIG_MIN_ELEMS
+    grid_target = FIXED_GRID_NARROW if (element_size <= 2 and contig) else FIXED_GRID
+    nprog = min(grid_target, n_blocks)
     grid = (nprog,)
     with torch_device_fn.device(grad_output.device):
         _diag_embed_backward_kernel[grid](
@@ -282,6 +336,8 @@ def _diag_embed_backward_impl(
             T5=srcs[5],
             N_TOTAL=n_total,
             MODE=mode,
+            ROWS_PER_BLOCK=rows_per_block,
+            ROW_SHIFT=row_shift,
             WIDE=wide,
             N_BLOCKS=n_blocks,
             GRID=nprog,
