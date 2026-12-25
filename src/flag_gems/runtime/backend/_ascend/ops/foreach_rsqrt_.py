@@ -19,7 +19,11 @@ In-place ``rsqrt``: an integral input is rejected because float cannot be
 narrowed back, matching ATen; complex64 writes through ``c_rsqrt``.
 """
 
+import logging
+
 from ._foreach_unary_fused import OP_RSQRT, _run, _Spec
+
+logger = logging.getLogger(__name__)
 
 _SPEC = _Spec(
     OP_RSQRT,
@@ -32,6 +36,7 @@ _SPEC = _Spec(
 
 
 def foreach_rsqrt_(self):
+    logger.debug("GEMS_ASCEND FOREACH_RSQRT_")
     return _run(_SPEC, self, inplace=True)
 
 

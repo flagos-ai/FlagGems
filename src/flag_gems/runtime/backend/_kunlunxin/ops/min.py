@@ -502,28 +502,29 @@ def min_kernel_2d(
     NEED_MASK: tl.constexpr,
 ):
     pid = ext.program_id(0)
+    dtype = inp.type.element_ty
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     inp = inp + rows * N
     out = out + rows
     row_mask = rows < M
-
-    acc = tl.full([BLOCK_M, 1], value=float("inf"), dtype=tl.float32)
+    acc_type = tl.float32 if dtype is tl.bfloat16 or dtype is tl.float16 else dtype
+    init_val = get_dtype_max(acc_type)
+    acc = tl.full([BLOCK_M, BLOCK_N], value=init_val, dtype=acc_type)
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         if NEED_MASK:
             col_mask = cols < N
             mask = row_mask and col_mask
-            a = tl.load(inp + cols, mask, other=float("inf")).to(tl.float32)
-            a = tl.where(mask, a, float("inf"))
-            blk = tl.min(a, axis=1)[:, None]
+            a = tl.load(inp + cols, mask, other=init_val).to(acc_type)
+            a = tl.where(mask, a, init_val)
         else:
-            a = tl.load(inp + cols).to(tl.float32)
-            blk = tl.min(a, axis=1)[:, None]
-        acc = tl.minimum(acc, blk)
+            a = tl.load(inp + cols).to(acc_type)
+        acc = tl.minimum(acc, a)
+    res = tl.min(acc, axis=1)[:, None]
     if NEED_MASK:
-        tl.store(out, acc, row_mask)
+        tl.store(out, res, row_mask)
     else:
-        tl.store(out, acc)
+        tl.store(out, res)
 
 
 def _pad_value(dtype):
@@ -602,11 +603,11 @@ def _min_flat(inp, out, device):
         return
     rows = numel // block
     res = numel - rows * block
-    is_fp32 = inp.dtype == torch.float32
-    bn = 1024 if not is_fp32 else 256
+    is_wide = inp.element_size() >= 4
+    bn = 1024 if not is_wide else 256
     if block % bn != 0:
         bn = next((b for b in _FAST_BN_FP32 if block % b == 0), block)
-    bm = 128 if not is_fp32 else 64
+    bm = 128 if not is_wide else 64
     if rows % bm != 0:
         bm = next(
             (
@@ -671,6 +672,7 @@ def _min_flat(inp, out, device):
 
 def min(inp):
     logger.debug("GEMS_KUNLUNXIN MIN")
+    inp = inp.contiguous().reshape(-1)
     dtype = inp.dtype
     out = torch.empty([], dtype=dtype, device=inp.device)
     # tle.raw fast path first (per-cluster SM min, 12-slot combine), compiler

@@ -156,7 +156,7 @@ def resize_as_sparse_(self: torch.Tensor, the_template: torch.Tensor) -> torch.T
     ``_indices().shape[0]`` — the same no-re-dispatch convention that module
     documents for its own body.
     """
-    logger.debug("GEMS_ENFLAME RESIZE_AS_SPARSE_")
+    logger.debug("GEMS_ENFLAME_GCU400 RESIZE_AS_SPARSE_")
     tmpl_layout = the_template.layout
     if self.layout != _SPARSE_COO or tmpl_layout not in _ALLOWED_TEMPLATE_LAYOUTS:
         raise NotImplementedError(

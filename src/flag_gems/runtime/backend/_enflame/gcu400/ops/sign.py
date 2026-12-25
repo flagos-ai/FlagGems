@@ -22,6 +22,9 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.kernel_utils import PreparedLaunch
+
+from .bernoulli import _bernoulli_zero_kernel, _zero_fill_plan
 
 logger = logging.getLogger(__name__)
 
@@ -53,16 +56,19 @@ def sign_flat_kernel(
         offsets = block_id * BLOCK + arange
         mask = offsets < n_elements
 
-        x = tl.load(x_ptr + offsets, mask=mask, other=0)
+        # other=0.0: an int sentinel turns the fp8 load default into an int32 -> fp8 cast, rejected here.
+        x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
 
         if IS_BOOL:
             result = x
         else:
             # For real dtypes: sign(x) = 1 if x>0, -1 if x<0, 0 if x==0
             # NaN: x>0 and x<0 both False -> 0-0=0 (matches torch.sign)
-            pos = x > 0
-            neg = x < 0
-            result = pos.to(x.dtype) - neg.to(x.dtype)
+            # fp32 math: fp8 subtraction and int1 -> fp8 stores are rejected on this backend.
+            xf = x.to(tl.float32)
+            pos = xf > 0
+            neg = xf < 0
+            result = pos.to(tl.float32) - neg.to(tl.float32)
 
         tl.store(out_ptr + offsets, result, mask=mask)
 
@@ -272,6 +278,13 @@ def _sign_impl(x: torch.Tensor, out: torch.Tensor):
             in_lane = x_contig.view(torch.int16)
             out_lane = out_contig.view(torch.int16)
             itemsize = 2
+        elif x_contig.dtype == torch.float64:
+            # torch_gcu backs float64 tensors with a compact float32 payload
+            # lane; alias the same storage as float32 so the kernel never
+            # emits the f64 vector loads the GCU Triton backend rejects.
+            in_lane = x_contig.reshape(-1).view(torch.float32)
+            out_lane = out_contig.reshape(-1).view(torch.float32)
+            itemsize = 4
         else:
             in_lane = x_contig
             out_lane = out_contig
@@ -308,17 +321,83 @@ def _sign_impl(x: torch.Tensor, out: torch.Tensor):
     return out
 
 
-def sign(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME SIGN")
+def _sign_forward_impl(x: torch.Tensor):
+    logger.debug("GEMS_ENFLAME_GCU400 SIGN")
     out = torch.empty_like(x)
     return _sign_impl(x, out)
 
 
+_ZERO_PLANS = {}
+_VIEW_DTYPES = {1: torch.int8, 2: torch.int16, 4: torch.int32}
+
+
+def _zero_fill(out):
+    n = out.numel()
+    if n == 0:
+        return
+    flat = out.reshape(-1)
+    itemsize = out.element_size()
+    # 64-bit element stores are unreliable on this backend, so 8-byte tensors
+    # are zeroed through their two word lanes.
+    if itemsize == 8:
+        target = flat.view(torch.int32)
+    else:
+        target = flat.view(_VIEW_DTYPES[itemsize])
+    words = target.numel()
+    device_index = out.device.index or 0
+    key = (device_index, target.dtype, words)
+    fill = _ZERO_PLANS.get(key)
+    if fill is None:
+        block, grid, num_warps = _zero_fill_plan(words)
+        fill = PreparedLaunch(
+            _bernoulli_zero_kernel,
+            grid,
+            (block, words % block == 0),
+            options={"num_warps": num_warps},
+        )
+        if len(_ZERO_PLANS) >= 256:
+            _ZERO_PLANS.clear()
+        _ZERO_PLANS[key] = fill
+    if torch_device_fn.current_device() == device_index:
+        fill(target, words)
+    else:
+        with torch_device_fn.device(out.device):
+            fill(target, words)
+
+
+class PointwiseBackwardFunction(torch.autograd.Function):
+    def forward(ctx, x, raw):
+        return raw(x)
+
+    def backward(ctx, grad_output):
+        if not ctx.needs_input_grad[0] or grad_output is None:
+            return None, None
+        out = torch.empty_like(grad_output, memory_format=torch.contiguous_format)
+        _zero_fill(out)
+        return out, None
+
+
+def sign(x: torch.Tensor):
+    logger.debug("GEMS_ENFLAME_GCU400 SIGN")
+    if torch.is_grad_enabled() and x.requires_grad:
+        return PointwiseBackwardFunction.apply(x, _sign_forward_impl)
+    return _sign_forward_impl(x)
+
+
+def sign_backward(grad_output: torch.Tensor, self: torch.Tensor):
+    # sign's first-order gradient is identically zero; promote_types matches the shared dtype.
+    logger.debug("GEMS_ENFLAME_GCU400 SIGN_BACKWARD")
+    dtype = torch.promote_types(grad_output.dtype, self.dtype)
+    out = torch.empty(grad_output.shape, dtype=dtype, device=grad_output.device)
+    _zero_fill(out)
+    return out
+
+
 def sign_out(x: torch.Tensor, *, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME SIGN_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SIGN_OUT")
     return _sign_impl(x, out)
 
 
 def sign_(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME SIGN_")
+    logger.debug("GEMS_ENFLAME_GCU400 SIGN_")
     return _sign_impl(x, x)

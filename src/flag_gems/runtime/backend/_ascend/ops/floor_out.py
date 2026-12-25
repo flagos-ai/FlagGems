@@ -33,11 +33,14 @@ of serialized on a single core.  That window size is autotuned, since the
 optimum trades per-program prologue against the depth of the per-program burst.
 """
 
+import logging
+
 import torch
-import torch_npu  # noqa: F401  (must be imported before triton on this stack)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # UB budget per core is ~192 KB; a 32 KB tile pair keeps auto multi-buffering
 # (multibuffer=True) inside that budget for every supported dtype.
@@ -126,6 +129,7 @@ def _vector_cores():
 
 
 def floor_out(A, *, out=None):
+    logger.debug("GEMS_ASCEND FLOOR_OUT")
     if out is None:
         out = torch.empty_like(A)
     n = A.numel()

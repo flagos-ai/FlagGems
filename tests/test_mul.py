@@ -304,7 +304,14 @@ def test_mul_tensor_scalar_inplace_tuning(dtype, scalar, monkeypatch):
     benchmark pass and check the in-place result stays exact.
     """
     libentry = importlib.import_module("flag_gems.utils.libentry")
-    mul_ops = importlib.import_module(flag_gems.mul.__module__)
+    # EVAS handles wide integers locally and delegates floating-point mul_
+    # to the common implementation. Force tuning on the kernel it launches.
+    module = (
+        "flag_gems.ops.mul"
+        if flag_gems.vendor_name == "evas"
+        else flag_gems.mul.__module__
+    )
+    mul_ops = importlib.import_module(module)
 
     inp = torch.randn((128, 257), dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp.clone(), True)
@@ -440,8 +447,8 @@ def test_mul_complex_complex(shape, complex_dtype):
     if flag_gems.vendor_name == "mthreads" and complex_dtype == torch.complex32:
         pytest.skip("mthreads does not support complex32 dtype")
     # inp1: complex tensor
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
-    inp2 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp2 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
 
     ref_inp1 = utils.to_reference(inp1, True)
     ref_inp2 = utils.to_reference(inp2, True)
@@ -474,7 +481,7 @@ def test_mul_complex_float_tensor(shape, complex_dtype):
     if flag_gems.vendor_name == "mthreads" and complex_dtype == torch.complex32:
         pytest.skip("mthreads does not support complex32 dtype")
     # inp1: complex tensor
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
 
     if complex_dtype == torch.complex64:
         float_dtype = torch.float32
@@ -517,7 +524,7 @@ def test_mul_complex_int_tensor(shape, complex_dtype):
     if flag_gems.vendor_name == "mthreads" and complex_dtype == torch.complex32:
         pytest.skip("mthreads does not support complex32 dtype")
     # inp1: complex tensor
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
     inp2 = torch.randint(10, 20, shape, device=flag_gems.device)
 
     # mthreads torch.mul unsupport complex x int.
@@ -552,7 +559,7 @@ def test_mul_complex_int_scalar(shape, complex_dtype):
     if flag_gems.vendor_name == "mthreads" and complex_dtype == torch.complex32:
         pytest.skip("mthreads does not support complex32 dtype")
     # inp1: complex tensor
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
     inp2 = 3
 
     ref_inp1 = utils.to_reference(inp1, True)
@@ -1006,6 +1013,15 @@ _MUL_BACKWARD_UNSUPPORTED = pytest.mark.skipif(
 )
 
 
+@pytest.mark.mul
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+def test_evas_mul_wide_integer():
+    x = torch.tensor([-(2**42) + 3, -1, 0, 2**37 + 5])
+    y = torch.tensor([7, -5, 3, -9])
+    actual = flag_gems.mul(x.to(flag_gems.device), y.to(flag_gems.device))
+    utils.gems_assert_equal(actual, torch.mul(x, y))
+
+
 def _run_mul_backward_case(input, other):
     res_input = input.detach().requires_grad_()
     res_other = other.detach().requires_grad_()
@@ -1111,8 +1127,8 @@ def test_mul_backward_complex(input_shape, other_shape):
             "returns a wrong gradient for every element and the autograd call "
             "aborts the process"
         )
-    input = torch.randn(input_shape, dtype=torch.complex64, device=flag_gems.device)
-    other = torch.randn(other_shape, dtype=torch.complex64, device=flag_gems.device)
+    input = utils.randn(input_shape, dtype=torch.complex64, device=flag_gems.device)
+    other = utils.randn(other_shape, dtype=torch.complex64, device=flag_gems.device)
     _, _, _, res_grads, ref_grads = _run_mul_backward_case(input, other)
     for result, reference in zip(res_grads, ref_grads):
         utils.gems_assert_close(result, reference, torch.complex64, reduce_dim=2)

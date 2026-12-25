@@ -383,43 +383,71 @@ def _launch_rows(grad_output, inp, output, grad_input, M, N):
         while triton.cdiv(M, block_m) < 24 and block_m > 1:
             block_m //= 2
         num_warps = 2
-    grid = (min(triton.cdiv(M, block_m), 48),)
+    grid_size = min(triton.cdiv(M, block_m), 48)
     mode = _MODE_ROW_SINGLE if N <= block_n else _MODE_ROW
-    run = dict(
-        scratch_cnt=grad_input,
-        scratch_nan=grad_input,
-        M=M,
-        N=N,
-        I=0,
-        K=0,
-        J=0,
-        num_jt=0,
-    )
-    _launch(
-        mode,
-        grid,
-        num_warps,
-        grad_output,
-        inp,
-        output,
-        grad_input,
-        run,
-        BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        EVEN_M=M % block_m == 0,
-        EVEN_N=N % block_n == 0,
-    )
+    even_m = M % block_m == 0
+    even_n = N % block_n == 0
+    with torch_device_fn.device(inp.device):
+        amax_backward_kernel[(grid_size,)](
+            grad_output,
+            inp,
+            output,
+            grad_input,
+            grad_input,
+            grad_input,
+            M,
+            N,
+            0,
+            0,
+            0,
+            0,
+            mode,
+            block_m,
+            block_n,
+            64,
+            64,
+            64,
+            1,
+            even_m,
+            even_n,
+            False,
+            False,
+            (),
+            (),
+            (),
+            (),
+            (),
+            (),
+            (),
+            (),
+            num_warps=num_warps,
+        )
 
 
 def _launch_strided(grad_output, inp, output, grad_input, I, K, J):  # noqa: E741
     esize = inp.element_size()
-    block_j = min(triton.next_power_of_2(J), 512)
-    block_k = 64
-    while block_k > 8 and block_k * block_j * esize > 128 * 1024:
+    acc_bytes = 4 if inp.dtype == torch.bfloat16 else esize
+    max_block_j = min(triton.next_power_of_2(J), 512)
+    max_block_k = min(triton.next_power_of_2(K), 128)
+    block_j = max_block_j
+    block_k = max_block_k
+    # Narrow J tiles with a wide K tile degrade to a slow path on gcu400.
+    if block_j <= 128:
+        block_k = min(block_k, 64)
+    while block_k > 8 and block_k * block_j * (esize + acc_bytes) > 448 * 1024:
         block_k //= 2
+    # 4-byte tiles exceed the DSM budget at the widest J; halving J lets K double.
+    if (
+        esize == 4
+        and block_j >= 512
+        and block_k < max_block_k
+        and max_block_k * (block_j // 2) * (esize + acc_bytes) <= 448 * 1024
+    ):
+        block_j //= 2
+        block_k = max_block_k
     num_jt = triton.cdiv(J, block_j)
     total = I * num_jt
-    grid = (min(total, 512),)
+    grid = (min(total, 48),)
     run = dict(
         scratch_cnt=grad_input,
         scratch_nan=grad_input,
@@ -446,49 +474,88 @@ def _launch_strided(grad_output, inp, output, grad_input, I, K, J):  # noqa: E74
     )
 
 
+_FULL_PLAN = {}
+
+
 def _launch_full(grad_output, inp, output, grad_input, N):
-    block_n = min(8192, triton.next_power_of_2(N))
-    grid_size = min(48, max(1, triton.cdiv(N, block_n)))
-    block_g = triton.next_power_of_2(grid_size)
-    scratch_cnt = torch.empty((grid_size,), dtype=torch.int32, device=inp.device)
-    scratch_nan = torch.empty((grid_size,), dtype=torch.int32, device=inp.device)
-    run = dict(
-        scratch_cnt=scratch_cnt,
-        scratch_nan=scratch_nan,
-        M=0,
-        N=N,
-        I=0,
-        K=0,
-        J=0,
-        num_jt=0,
-    )
-    even_n = N % block_n == 0
-    _launch(
-        _MODE_FULL_COUNT,
-        (grid_size,),
-        4,
-        grad_output,
-        inp,
-        output,
-        grad_input,
-        run,
-        BLOCK_N=block_n,
-        EVEN_N=even_n,
-    )
-    _launch(
-        _MODE_FULL_WRITE,
-        (grid_size,),
-        4,
-        grad_output,
-        inp,
-        output,
-        grad_input,
-        run,
-        BLOCK_N=block_n,
-        BLOCK_G=block_g,
-        G=grid_size,
-        EVEN_N=even_n,
-    )
+    plan = _FULL_PLAN.get(N)
+    if plan is None:
+        block_n = min(32768, triton.next_power_of_2(N))
+        grid_size = min(48, max(1, triton.cdiv(N, block_n)))
+        block_g = triton.next_power_of_2(grid_size)
+        plan = (block_n, grid_size, block_g, N % block_n == 0)
+        _FULL_PLAN[N] = plan
+    block_n, grid_size, block_g, even_n = plan
+    scratch = torch.empty((grid_size,), dtype=torch.int32, device=inp.device)
+    with torch_device_fn.device(inp.device):
+        amax_backward_kernel[(grid_size,)](
+            grad_output,
+            inp,
+            output,
+            grad_input,
+            scratch,
+            scratch,
+            0,
+            N,
+            0,
+            0,
+            0,
+            0,
+            _MODE_FULL_COUNT,
+            64,
+            block_n,
+            64,
+            64,
+            64,
+            1,
+            False,
+            even_n,
+            False,
+            False,
+            (),
+            (),
+            (),
+            (),
+            (),
+            (),
+            (),
+            (),
+            num_warps=1,
+        )
+        amax_backward_kernel[(grid_size,)](
+            grad_output,
+            inp,
+            output,
+            grad_input,
+            scratch,
+            scratch,
+            0,
+            N,
+            0,
+            0,
+            0,
+            0,
+            _MODE_FULL_WRITE,
+            64,
+            block_n,
+            64,
+            64,
+            block_g,
+            grid_size,
+            False,
+            even_n,
+            False,
+            False,
+            (),
+            (),
+            (),
+            (),
+            (),
+            (),
+            (),
+            (),
+            num_warps=1,
+        )
 
 
 def _launch_generic(
@@ -554,7 +621,7 @@ def _launch_generic(
 
 def amax_backward(grad_output, inp, output, dim=None, keepdim=False):
     """Compute the tie-aware amax input gradient on GCU400."""
-    logger.debug("GEMS_ENFLAME AMAX_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 AMAX_BACKWARD")
     ndim = inp.ndim
     if dim is None or (not isinstance(dim, int) and len(dim) == 0):
         reduce_dims = tuple(range(ndim))

@@ -36,11 +36,14 @@ Fallback: output-driven atomic scatter, used only when a per-axis scale
 degenerates to zero (align_corners with a spatial size of 1).
 """
 
+import logging
 import math
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -347,6 +350,7 @@ def upsample_trilinear3d_backward(
     scales_h=None,
     scales_w=None,
 ):
+    logger.debug("GEMS_ILUVATAR UPSAMPLE_TRILINEAR3D_BACKWARD")
     go = grad_output
     if not go.is_contiguous():
         go = go.contiguous()

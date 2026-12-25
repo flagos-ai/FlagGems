@@ -107,6 +107,10 @@ def verify(inputs, p, strided):
 @pytest.mark.parametrize("variant", [0, 1, 2])
 @pytest.mark.parametrize("strided", [False, True])
 def test_vjp(op, dtype, variant, strided):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip(
+            "enflame GCU has no native FP64 arithmetic; f64 kernels fail to compile"
+        )
     torch.manual_seed(20261123)
     inputs, p = make_case("slice_scatter", dtype, variant, strided)
     verify(inputs, p, strided)
@@ -239,6 +243,10 @@ def _graph(op, dtype, variant):
 @pytest.mark.parametrize("variant", [0, 1, 2])
 @pytest.mark.parametrize("layout", ["dense", "offset", "strided"])
 def test_prepared_fresh_gradients(op, dtype, variant, layout):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip(
+            "enflame GCU has no native FP64 arithmetic; f64 kernels fail to compile"
+        )
     xs, refs, y, expected = _graph("slice_scatter", dtype, variant)
     for _ in range(3):
         if layout == "offset":
@@ -299,6 +307,10 @@ def test_prepared_current_stream_and_hooks(op, monkeypatch):
 )
 @pytest.mark.parametrize("dtype", _test_slice_scatter_prepared_DTYPES)
 def test_prepared_saved_tensor_hook_layout(op, dtype):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip(
+            "enflame GCU has no native FP64 arithmetic; f64 kernels fail to compile"
+        )
 
     def pack(tensor):
         storage = torch.empty(

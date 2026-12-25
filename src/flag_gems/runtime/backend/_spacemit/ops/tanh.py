@@ -157,6 +157,7 @@ class Tanh(torch.autograd.Function):
 
 
 def tanh(A):
+    logger.debug("GEMS_SPACEMIT TANH")
     return Tanh.apply(A)
 
 

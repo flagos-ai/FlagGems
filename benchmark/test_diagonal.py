@@ -26,6 +26,7 @@ def _input_fn(shape, dtype, device):
         yield inp, {"offset": 1, "dim1": 0, "dim2": -1},
 
 
+@pytest.mark.diagonal
 @pytest.mark.diagonal_backward
 def test_diagonal_backward():
     bench = base.GenericBenchmarkExcluse1D(

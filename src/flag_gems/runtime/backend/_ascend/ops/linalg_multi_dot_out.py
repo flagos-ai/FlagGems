@@ -23,6 +23,8 @@ result of every node is rounded back to the operand dtype (the reference
 performs one rounded ``mm`` per chain node).
 """
 
+import logging
+
 import torch
 
 try:  # On the Ascend toolchain torch_npu must be imported before triton.
@@ -33,6 +35,8 @@ except Exception:  # pragma: no cover - non-Ascend hosts
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK_M = 64
 _BLOCK_N = 64
@@ -324,6 +328,7 @@ def _chain_plan_cached(dims):
 
 
 def linalg_multi_dot_out(tensors, *, out):
+    logger.debug("GEMS_ASCEND LINALG_MULTI_DOT_OUT")
     arrays = list(tensors)
     count = len(arrays)
     if count < 2:

@@ -543,7 +543,7 @@ def topk_w8a16_fp8(
     group_size=128,
     out_dtype=torch.bfloat16,
 ):
-    logger.debug("GEMS_ENFLAME TOPK_W8A16_FP8")
+    logger.debug("GEMS_ENFLAME_GCU400 TOPK_W8A16_FP8")
     if dim < 0:
         dim += x_fp8.ndim
     assert dim == x_fp8.ndim - 1, "Currently only support topk in last dimension"

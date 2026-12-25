@@ -41,11 +41,15 @@ Implementation: TLE vec-explicit kernel, one tile stream (bandwidth bound).
   count, so each program owns many tiles and there is something to overlap.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton on this stack)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # Full-tile size (elements), identical for every dtype so all specializations
 # share one structure: 8192 elements = 32 KB for float32 and 16 KB for the
@@ -133,6 +137,7 @@ def _less_equal_scalar_kernel(a_ptr, s, n, BLOCK: tl.constexpr, NSTAGE: tl.const
 
 
 def less_equal_scalar_(A, B):
+    logger.debug("GEMS_ASCEND LESS_EQUAL_SCALAR_")
     n = A.numel()
     if n == 0:
         return A

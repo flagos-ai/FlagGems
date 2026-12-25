@@ -29,7 +29,7 @@ def log1p_func(x):
 
 
 def log1p(A):
-    logger.debug("GEMS_TSINGMICRO LOG1P")
+    logger.debug("GEMS_TSINGMICRO_TX81 LOG1P")
     return log1p_func(A)
 
 
