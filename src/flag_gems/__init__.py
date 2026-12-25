@@ -1938,7 +1938,21 @@ _FULL_CONFIG = (
     ("fill_.Tensor", fill_tensor_),
     ("fill_diagonal_", fill_diagonal_),
     ("fix", fix),
-    ("fix_", fix_),
+    (
+        "fix_",
+        fix_,
+        None,
+        (
+            # Truncation commutes with negation. Preserve the lazy view
+            # instead of materializing it with Neg, unavailable for NPU FP8.
+            (
+                (torch._C.DispatchKey.Negative.name, torch.library.fallthrough_kernel),
+                (AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),
+            )
+            if vendor_name == "ascend"
+            else ()
+        ),
+    ),
     ("flatten_dense_tensors", flatten_dense_tensors),
     ("flip", flip),
     ("fliplr", fliplr),
