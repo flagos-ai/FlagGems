@@ -52,9 +52,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         if: github.event_name != 'merge_group'
         with:
-          # fetch-depth 0 required by derive_changed_operators.py (base...head
-          # diff). On ubuntu-latest a full clone is fast via GitHub's own network.
+          # Keep merge-base history for base...head diffs. Fetch file contents
+          # on demand for checkout and comparisons against the PR base.
           fetch-depth: 0
+          filter: blob:none
 
       - name: Set up Python
         if: github.event_name != 'merge_group'
@@ -86,6 +87,7 @@ jobs:
         run: |
           python -m pytest tools/ci_checks/tests/test_pr_test_selection.py \
             tools/ci_checks/tests/test_backend_test_workflow.py \
+            tools/ci_checks/tests/test_exported_symbols.py \
             tools/ci_checks/tests/test_no_torch_fallback.py \
             tools/ci_checks/tests/test_pr_patrol.py -q
 
@@ -138,11 +140,16 @@ jobs:
         continue-on-error: true
         run: python3 tools/ci_checks/check_init_exports.py
 
-      - name: Check exported symbols are declared in operator yaml
+      - name: Check operator IDs and exported symbols
         id: check-exported-symbols
         if: github.event_name == 'pull_request'
         continue-on-error: true
-        run: python3 tools/ci_checks/check_exported_symbols.py
+        env:
+          CHANGED_OPERATORS: ${{ steps.derive.outputs.changed_operators }}
+        run: |
+          python3 tools/ci_checks/check_exported_symbols.py \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --operators "$CHANGED_OPERATORS"
 
       # Runs on every PR (not only operator changes): renaming or removing a
       # shared symbol in utils/, runtime/ or ops/ can break vendor backends
@@ -260,7 +267,7 @@ jobs:
           checks=(
             "check-operators-yaml|Check operators.yaml"
             "check-init-exports|Check __init__.py exports and registry"
-            "check-exported-symbols|Check exported symbols are declared in operator yaml"
+            "check-exported-symbols|Check operator IDs and exported symbols"
             "check-backend-imports|Check vendor backend imports against shared code"
             "check-direct-ops-imports|Check tests and benchmarks for direct ops imports"
             "check-kernelgen-tests|Check changed test files for use_gems"

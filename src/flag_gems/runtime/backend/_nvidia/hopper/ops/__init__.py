@@ -15,7 +15,9 @@
 import triton
 
 from .cauchy import cauchy_  # noqa: F401
+from .copy_ import copy_  # noqa: F401
 from .flash_attention_backward import flash_attention_backward  # noqa: F401
+from .softmax import softmax  # noqa: F401
 
 if triton.__version__ >= "3.4":
     from .argmax import argmax  # noqa: F401
@@ -52,6 +54,7 @@ __all__ = [
     "argmax",
     "bmm_w8a8",
     "cauchy_",
+    "copy_",
     "fill_scalar",
     "fill_scalar_",
     "fill_scalar_out",
@@ -66,6 +69,7 @@ __all__ = [
     "mm_w8a8_fp8_out",
     "mul",
     "router_gemm",
+    "softmax",
     "sqrt",
     "sqrt_",
 ]

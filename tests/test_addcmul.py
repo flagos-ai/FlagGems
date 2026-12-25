@@ -81,12 +81,11 @@ def test_addcmul_out_broadcast(inp_shape, t1_shape, t2_shape, out_shape, dtype):
 
     v = float(np.float32(random.random()))
 
-    # XDNN requires the out buffer and inputs to have the same dtype. The
-    # independent CPU reference supports the upcast inputs and the requested out dtype.
+    # Keep the CPU reference for Kunlunxin.
     if flag_gems.vendor_name == "kunlunxin":
         ref_inp, ref_t1, ref_t2 = ref_inp.cpu(), ref_t1.cpu(), ref_t2.cpu()
-    ref_out_tensor = torch.randn(out_shape, dtype=dtype, device=ref_inp.device)
-    ref_result = torch.addcmul(ref_inp, ref_t1, ref_t2, value=v, out=ref_out_tensor)
+    # Compute the reference in the upcast dtype. The device call checks the out buffer.
+    ref_result = torch.addcmul(ref_inp, ref_t1, ref_t2, value=v)
 
     res_out_tensor = torch.randn(out_shape, dtype=dtype, device=flag_gems.device)
     res_result = flag_gems.addcmul_out(res_inp, t1, t2, value=v, out=res_out_tensor)
