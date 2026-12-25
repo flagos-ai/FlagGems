@@ -39,7 +39,7 @@ def _cummin_helper(input, values, indices, dim):
     are promoted to int32 (the int64 scan path is not numerically reliable on
     this backend) and copied back into the original boolean buffer.
     """
-    logger.debug("GEMS_KUNLUNXIN CUMMIN_HELPER")
+    logger.debug("GEMS_KUNLUNXIN _CUMMIN_HELPER")
     assert dim >= -input.ndim and dim < input.ndim, "Invalid dim"
     shape = input.shape
     dim = dim % input.ndim
