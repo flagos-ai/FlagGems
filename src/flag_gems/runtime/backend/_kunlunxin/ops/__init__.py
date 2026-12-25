@@ -750,6 +750,7 @@ from .index_select import index_select
 from .index_select_backward import index_select_backward
 from .indices_copy import indices_copy, indices_copy_out  # noqa: F401
 from .int_mm import int_mm, int_mm_out  # noqa: F401
+from .int_repr import int_repr
 from .inverse import inverse
 from .ior_scalar import ior_scalar
 from .ior_tensor import ior_tensor
@@ -2065,6 +2066,7 @@ __all__ = [
     "indices_copy",
     "indices_copy_out",
     "inplace_fused_experts",
+    "int_repr",
     "inverse",
     "ior_scalar",
     "ior_tensor",
