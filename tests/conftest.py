@@ -535,7 +535,14 @@ def _skip_unmeasurable_launch_count_tests(items):
         elif getattr(item, "originalname", item.name) == (
             "test_abs_backward_fused_kernel_count"
         ):
-            if not _profiler_reports_kernel_time():
+            # This launch-count case is NVIDIA-only (its own skipif marker).
+            # On Kunlunxin the marker already skips the case; avoid running the
+            # profiler capability probe during collection there because it
+            # launches native kernels under torch.profiler on XPU.
+            if (
+                flag_gems.vendor_name != "kunlunxin"
+                and not _profiler_reports_kernel_time()
+            ):
                 item.add_marker(
                     pytest.mark.skip(
                         reason="device profiler reports no kernel device time on "

@@ -42,10 +42,12 @@ DTYPES = [
     pytest.param(
         torch.float64,
         marks=pytest.mark.skipif(
-            flag_gems.vendor_name in ("ascend", "mthreads", "iluvatar", "enflame"),
+            flag_gems.vendor_name
+            in ("ascend", "mthreads", "iluvatar", "enflame", "kunlunxin"),
             reason=(
-                "FP64 arithmetic unavailable on Iluvatar/enflame; native backward "
-                "rejects FP64 on Ascend/MUSA"
+                "FP64 arithmetic unavailable on Iluvatar/enflame/kunlunxin; "
+                "native backward rejects FP64 on Ascend/MUSA; kunlunxin XPU "
+                "devices silently downcast FP64 to FP32"
             ),
         ),
     ),

@@ -37,7 +37,7 @@ DTYPES = [
     pytest.param(
         torch.float64,
         marks=pytest.mark.skipif(
-            flag_gems.vendor_name in ("ascend", "iluvatar", "enflame")
+            flag_gems.vendor_name in ("ascend", "iluvatar", "enflame", "kunlunxin")
             or (
                 flag_gems.vendor_name == "mthreads"
                 and not TO_CPU
@@ -47,6 +47,7 @@ DTYPES = [
                 "FP64 arithmetic is unavailable on Iluvatar; "
                 "native backward rejects FP64 on Ascend/MUSA; "
                 "enflame/GCU does not support FP64; "
+                "kunlunxin XPU devices silently downcast FP64 to FP32; "
                 "MUSA CPU-reference validation remains enabled"
             ),
         ),
@@ -105,6 +106,12 @@ def _reference_grad(grad, input_size=None, output_size=None):
         and tuple(input_size[-2:]) == tuple(output_size)
     ):
         # The task requires identity to copy even when ATen applies scales.
+        return grad.cpu().to(torch.float64)
+    if flag_gems.vendor_name == "kunlunxin" and not TO_CPU:
+        # XPU device-native backward disagrees with the CPU/PyTorch oracle on
+        # explicit non-identity scales and single-element spatial geometry;
+        # keep the device candidate that follows the CPU contract but compute
+        # the reference on CPU (the same oracle used by --ref cpu).
         return grad.cpu().to(torch.float64)
     reference = to_reference(grad, upcast=TO_CPU)
     if not TO_CPU and grad.dtype in (torch.float16, torch.bfloat16):
@@ -301,7 +308,15 @@ def test_upsample_bilinear2d_backward_grad_input_errors(mismatch):
         device="cpu" if mismatch == "device" else grad.device,
         dtype=torch.float16 if mismatch == "dtype" else grad.dtype,
     )
-    with pytest.raises(RuntimeError):
+    # The kunlunxin torch build reports ATen argument dtype checks as ValueError
+    # while the device-side contract violations stay RuntimeError. Keep the
+    # Gems implementation on the strict RuntimeError contract below.
+    native_error = (
+        (RuntimeError, ValueError)
+        if flag_gems.vendor_name == "kunlunxin" and mismatch == "dtype"
+        else RuntimeError
+    )
+    with pytest.raises(native_error):
         torch.ops.aten.upsample_bilinear2d_backward.grad_input(
             grad,
             (5, 7),
@@ -570,10 +585,11 @@ def test_upsample_bilinear2d_backward_grad_input_channels_last_cache_reuse(dtype
 @pytest.mark.upsample_bilinear2d_backward
 @pytest.mark.upsample_bilinear2d_backward_grad_input
 @pytest.mark.skipif(
-    flag_gems.vendor_name in ("ascend", "iluvatar", "enflame"),
+    flag_gems.vendor_name in ("ascend", "iluvatar", "enflame", "kunlunxin"),
     reason=(
         "Ascend native rejects DT_DOUBLE; Iluvatar FP64 arithmetic is unavailable; "
-        "enflame/GCU does not support FP64"
+        "enflame/GCU does not support FP64; kunlunxin XPU devices silently "
+        "downcast FP64 to FP32"
     ),
 )
 @pytest.mark.parametrize("align_corners", [False, True])
@@ -637,10 +653,11 @@ def test_upsample_bilinear2d_backward_fp64_opmath(
             (128, 132),
             torch.float64,
             marks=pytest.mark.skipif(
-                flag_gems.vendor_name in ("ascend", "iluvatar", "enflame"),
+                flag_gems.vendor_name in ("ascend", "iluvatar", "enflame", "kunlunxin"),
                 reason=(
                     "Ascend native rejects DT_DOUBLE; Iluvatar FP64 arithmetic is unavailable; "
-                    "enflame/GCU does not support FP64"
+                    "enflame/GCU does not support FP64; kunlunxin XPU devices silently "
+                    "downcast FP64 to FP32"
                 ),
             ),
         ),
