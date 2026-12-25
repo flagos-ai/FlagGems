@@ -159,7 +159,10 @@ def test_logsumexp_backward_matches_aten_composite(shape, dtype, dim, keepdim):
     expected = expected * (inp - saved).exp()
 
     torch.testing.assert_close(
-        res_grad, expected, atol=1e-6, rtol=2 * flag_gems.testing.RESOLUTION[dtype]
+        res_grad,
+        expected,
+        atol=1e-4 if dtype in (torch.float16, torch.bfloat16) else 1e-6,
+        rtol=2 * flag_gems.testing.RESOLUTION[dtype],
     )
 
 

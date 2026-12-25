@@ -26,7 +26,7 @@ from flag_gems.utils.kernel_utils import PreparedLaunch, copy_tensor
 from flag_gems.utils.random_utils import philox_backend_seed_offset
 from flag_gems.utils.shape_utils import volume
 
-from .bernoulli import _bernoulli_forward, _bernoulli_zero_kernel
+from .bernoulli import _bernoulli_forward, _bernoulli_zero_kernel, _zero_fill_plan
 from .copy import copy_
 
 logger = logging.getLogger(__name__)
@@ -50,13 +50,12 @@ def check_inplace(x):
 
 def make_zero_gradient(shape, dtype, device):
     count = volume(shape)
-    block = 2048
-    grid = max(1, min(triton.cdiv(count, block), 24))
+    block, grid, num_warps = _zero_fill_plan(count)
     fill = PreparedLaunch(
         _bernoulli_zero_kernel,
         grid,
-        (block,),
-        options={"num_warps": 1},
+        (block, count % block == 0),
+        options={"num_warps": num_warps},
     )
 
     def gradient():
@@ -260,13 +259,12 @@ def _make_bernoulli_tensor_gradients(x_shape, p_shape, x_dtype, p_dtype, device,
         nx = volume(x_shape)
         np = volume(p_shape)
         total = nx + np
-        block = 2048
-        grid = max(1, min(triton.cdiv(total, block), 24))
+        block, grid, num_warps = _zero_fill_plan(total)
         fill = PreparedLaunch(
             _bernoulli_zero_kernel,
             grid,
-            (block,),
-            options={"num_warps": 1},
+            (block, total % block == 0),
+            options={"num_warps": num_warps},
         )
 
         def gradients():
