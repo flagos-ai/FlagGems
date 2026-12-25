@@ -517,4 +517,5 @@ def test_review_linear_ascend_legal_bias_dispatch(shape, n, bias_shape, transpos
 
     utils.gems_assert_equal(actual.cpu(), expected)
     utils.gems_assert_equal(bias.cpu(), cpu_bias)
-    assert torch.all(backing[..., 0].cpu() == -17)
+    sentinel = backing[..., 0].cpu()
+    utils.gems_assert_equal(sentinel, torch.full_like(sentinel, -17))
