@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.neg import neg_func
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic
 from flag_gems.utils.scalar_promotion import (
@@ -97,18 +98,6 @@ def _reciprocal_complex_planes(source, out):
     )
 
 
-def _without_lazy_bits(tensor):
-    """The tensor that a view with a lazy conjugate or negative bit stands for.
-
-    The kernels read the storage as it is, and ``view_as_real`` refuses the conjugate bit.
-    """
-    if not (tensor.is_conj() or tensor.is_neg()):
-        return tensor
-    materialised = torch.empty_like(tensor)
-    materialised.copy_(tensor)
-    return materialised
-
-
 def _physical_view(tensor):
     """``tensor`` as a view of its storage, without a lazy conjugate or negative bit.
 
@@ -121,6 +110,23 @@ def _physical_view(tensor):
     torch._C._set_conj(view, False)
     torch._C._set_neg(view, False)
     return view
+
+
+def _without_lazy_bits(tensor):
+    """The tensor that a view with a lazy conjugate or negative bit stands for.
+
+    The kernels read the storage as it is, and ``view_as_real`` refuses the conjugate bit.
+    """
+    if not (tensor.is_conj() or tensor.is_neg()):
+        return tensor
+    physical = _physical_view(tensor)
+    if not tensor.is_complex():
+        # The copy kernel of some backends leaves the negative bit out. The negation
+        # kernel reads the storage and gives it the sign on every one of them.
+        return neg_func(physical)
+    materialised = torch.empty_like(tensor)
+    materialised.copy_(tensor)
+    return materialised
 
 
 def _reciprocal_impl(A, out=None):

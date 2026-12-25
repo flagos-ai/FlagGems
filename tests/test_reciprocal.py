@@ -465,3 +465,22 @@ def test_reciprocal_backward_complex_conjugate_gradient(dtype):
     out = flag_gems.reciprocal(inp)
     (result,) = torch.autograd.grad(out, inp, _conjugate_view(grad))
     utils.gems_assert_close(result, ref_grad, dtype)
+
+
+@pytest.mark.reciprocal_backward
+@_OWN_RECIPROCAL
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_reciprocal_backward_negative_gradient(dtype):
+    """An upstream gradient that is a negative view is the gradient it stands for."""
+    inp = torch.randn((37, 5), dtype=dtype, device=flag_gems.device)
+    grad = torch.randn((37, 5), dtype=dtype, device=flag_gems.device)
+
+    ref_inp = utils.to_reference(inp).requires_grad_()
+    (ref_grad,) = torch.autograd.grad(
+        torch.reciprocal(ref_inp), ref_inp, -utils.to_reference(grad)
+    )
+
+    inp.requires_grad_()
+    out = flag_gems.reciprocal(inp)
+    (result,) = torch.autograd.grad(out, inp, torch._neg_view(grad))
+    utils.gems_assert_close(result, ref_grad, dtype)
