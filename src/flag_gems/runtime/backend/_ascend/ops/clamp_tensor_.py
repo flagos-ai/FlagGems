@@ -175,6 +175,21 @@ def _pick_block(n, itemsize):
     return block if block >= 1 else 1
 
 
+def _has_disjoint_layout(A):
+    if A.is_contiguous():
+        return True
+    # A sorted stride must clear the full address span of faster axes.
+    # This proves uniqueness for gapped views without accepting unknown overlap.
+    span = 1
+    for stride, size in sorted(
+        (stride, size) for size, stride in zip(A.shape, A.stride()) if size > 1
+    ):
+        if stride < span:
+            return False
+        span += (size - 1) * stride
+    return True
+
+
 def clamp_tensor_(A, mini=None, maxi=None, **kwargs):
     # tolerate torch's own keyword names (min= / max=) as well as mini= / maxi=
     logger.debug("GEMS_ASCEND CLAMP_TENSOR_")
@@ -185,11 +200,51 @@ def clamp_tensor_(A, mini=None, maxi=None, **kwargs):
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
 
+    bounds = tuple(b for b in (mini, maxi) if b is not None)
+    if (
+        A.dtype
+        in (
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+            torch.int8,
+            torch.uint8,
+        )
+        and all(isinstance(b, torch.Tensor) and b.dtype == A.dtype for b in bounds)
+        and any(b.shape != A.shape for b in bounds)
+    ):
+        # The flat TLE launch only accepts same-index bounds. Use the
+        # existing FlagGems strided kernel for non-expanding broadcast.
+        if any(b.device != A.device for b in bounds):
+            raise RuntimeError("clamp_tensor_: bounds must be on the input device")
+        if torch.broadcast_shapes(A.shape, *(b.shape for b in bounds)) != A.shape:
+            raise RuntimeError("clamp_tensor_: broadcasting must not expand the input")
+        if not A.numel():
+            return A
+        if not _has_disjoint_layout(A) or any(torch._C._overlaps(A, b) for b in bounds):
+            raise RuntimeError(
+                "clamp_tensor_: broadcast requires non-overlapping tensors"
+            )
+        from flag_gems.ops.clamp import clamp_tensor_ as generic_clamp_tensor_
+
+        return generic_clamp_tensor_(A, mini, maxi)
+
     n = A.numel()
     has_lo = mini is not None
     has_hi = maxi is not None
     lo = _flat_bound(_as_tensor(mini, A), A) if has_lo else A
     hi = _flat_bound(_as_tensor(maxi, A), A) if has_hi else A
+
+    # Preserve the existing in-place bound validation above. Only take the
+    # strided FP64 route for the full-shape Tensor arguments accepted here.
+    if A.dtype == torch.float64:
+        from flag_gems.runtime.backend._ascend.clamp_fp64 import supports_tensor_bounds
+
+        if supports_tensor_bounds(A, mini, maxi) and lo.shape == hi.shape == A.shape:
+            from flag_gems.ops.clamp import clamp_tensor_ as generic_clamp_tensor_
+
+            return generic_clamp_tensor_(A, mini, maxi)
 
     if n < 1024:
         # TLE dsa.copy cannot lower tiny (especially 1-element) tiles.
