@@ -62,9 +62,12 @@ def _addbmm_kernel(
     pid_m = ext.program_id(0)
     pid_n = ext.program_id(1)
 
-    offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    offs_k = tl.arange(0, BLOCK_SIZE_K)
+    # 64-bit offsets: a comprehensive addbmm shape has B*M*K > 2**31
+    # elements, so b * stride_b1_b and the row/column products overflow int32
+    # and address outside the tensor (observed as an invalid-address VMFault).
+    offs_m = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)).to(tl.int64)
+    offs_n = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)).to(tl.int64)
+    offs_k = tl.arange(0, BLOCK_SIZE_K).to(tl.int64)
 
     # Accumulator for sum over batch and K dimensions
     if IS_FP64:
@@ -74,8 +77,8 @@ def _addbmm_kernel(
 
     # Loop over batch dimension to accumulate sum_b(batch1[b] @ batch2[b])
     for b in range(B):
-        b1_base = batch1_ptr + b * stride_b1_b
-        b2_base = batch2_ptr + b * stride_b2_b
+        b1_base = batch1_ptr + b * stride_b1_b.to(tl.int64)
+        b2_base = batch2_ptr + b * stride_b2_b.to(tl.int64)
 
         a_ptrs = b1_base + offs_m[:, None] * stride_b1_m + offs_k[None, :] * stride_b1_k
         b_ptrs = b2_base + offs_k[:, None] * stride_b2_k + offs_n[None, :] * stride_b2_n

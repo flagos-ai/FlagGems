@@ -95,6 +95,7 @@ NO_QUICK_CPU_TESTS=(
 NO_KERNEL_CHECK_TESTS=(
   "benchmark/test_is_same_size.py" # Native is_same_size only compares shapes.
   "benchmark/test_rms_norm_w8a16_fp8.py"
+  "benchmark/test_clone_backward.py" # Native backward returns the upstream gradient.
   "benchmark/test_pin_memory.py" # Pinning and its copy run on the host.
   "benchmark/test_empty_per_channel_affine_quantized.py"
 )
@@ -125,10 +126,15 @@ if $FULL_RUN && [[ "${DAILY_TRITON_TEST:-}" == "1" ]]; then
   done < "$(dirname "${BASH_SOURCE[0]}")/daily-triton-test-blacklist.txt"
 fi
 declare -A ASCEND_DAILY_OP_BLACKLIST=()
+ASCEND_DAILY_DESELECT_ARGS=()
 if $FULL_RUN && [[ "${BACKEND:-}" == *ascend* ]]; then
-  while read -r test_file _reason; do
-    [[ -z "$test_file" || "$test_file" == \#* ]] && continue
-    ASCEND_DAILY_OP_BLACKLIST["$test_file"]=1
+  while read -r test_selector _reason; do
+    [[ -z "$test_selector" || "$test_selector" == \#* ]] && continue
+    if [[ "$test_selector" == *::* ]]; then
+      ASCEND_DAILY_DESELECT_ARGS+=("--deselect=$test_selector")
+    else
+      ASCEND_DAILY_OP_BLACKLIST["$test_selector"]=1
+    fi
   done < "$(dirname "${BASH_SOURCE[0]}")/ascend-daily-op-blacklist.txt"
 fi
 for item in $CHANGED_FILES; do
@@ -186,12 +192,13 @@ for item in $CHANGED_FILES; do
   fi
 done
 
+read -r -a OPS_MARKERS <<< "${OPERATOR_MARKERS:-}"
+
 # Derive pytest markers for changed implementation files. Without this a PR
 # that only touches e.g. src/flag_gems/runtime/backend/_kunlunxin/ops/foo.py
 # runs no tests at all and passes vacuously. The derive script applies the
 # #6359 marker convention (e.g. _pad_enum -> pad_enum), so the markers here
 # match those declared in the test files.
-OPS_MARKERS=()
 if [[ ${#OPS_IMPL_FILES[@]} -gt 0 ]]; then
   # Capture status explicitly: process substitution hides derivation failures.
   if ! derived_markers=$(python3 tools/ci_checks/derive_changed_operators.py \
@@ -200,7 +207,8 @@ if [[ ${#OPS_IMPL_FILES[@]} -gt 0 ]]; then
     exit 1
   fi
   if [[ -n "$derived_markers" ]]; then
-    mapfile -t OPS_MARKERS <<< "$derived_markers"
+    mapfile -t derived_marker_list <<< "$derived_markers"
+    OPS_MARKERS+=("${derived_marker_list[@]}")
   fi
 fi
 
@@ -260,7 +268,7 @@ run_batch() {
   fi
   echo "Running ${label} for batch of $# files:"
   printf '  %s\n' "$@"
-  timeout "$timeout_s" coverage run -m pytest -s $flags $extra_flags "$@"
+  timeout "$timeout_s" coverage run -m pytest -s $flags $extra_flags "${ASCEND_DAILY_DESELECT_ARGS[@]}" "$@"
   local rc=$?
   if [[ $rc -ne 0 ]]; then
     if [[ $rc -eq 124 ]]; then
@@ -321,10 +329,12 @@ fi
 # file name (e.g. _pad_enum -> marker pad_enum -> tests/test_pad_enum.py).
 if [[ ${#OPS_MARKERS[@]} -gt 0 ]]; then
   REQUIRED_MARKER_ARGS=()
+  declare -A SEEN_MARKERS=()
   # Build an "m1 or m2 or ..." marker expression.
   MARKER_EXPR=""
   for marker in "${OPS_MARKERS[@]}"; do
-    [[ -z "$marker" ]] && continue
+    [[ -z "$marker" || -n "${SEEN_MARKERS[$marker]:-}" ]] && continue
+    SEEN_MARKERS["$marker"]=1
     REQUIRED_MARKER_ARGS+=("--require-op-marker=$marker")
     if [[ -z "$MARKER_EXPR" ]]; then
       MARKER_EXPR="$marker"
@@ -361,14 +371,15 @@ fi
 # Skipped for full-range daily runs (CHANGED_FILES == __ALL__) because the GPU
 # accuracy run already covers all files; running them again on CPU reference
 # doubles the runtime for negligible extra signal in that context.
-if ! $FULL_RUN; then
-  for item in "${TEST_CASES_CPU[@]}"; do
-    echo "Running quick-cpu mode unit tests for ${item}"
-    if ! coverage run -m pytest -s ${EXTRA_OPTS} ${item} --ref=cpu --quick; then
-      if $FAIL_FAST; then exit 1; fi
-      FAILURES+=("${item} (quick-cpu)")
-    fi
-  done
+if ! $FULL_RUN && [[ ${#TEST_CASES_CPU[@]} -gt 0 ]]; then
+  # Batch the quick-cpu pass into one pytest process: its per-file startup
+  # dominates on PRs that touch many test files, and the GPU pass above
+  # already reports individual failures before this lane runs.
+  echo "Running quick-cpu mode unit tests for ${#TEST_CASES_CPU[@]} files: ${TEST_CASES_CPU[*]}"
+  if ! coverage run -m pytest -s ${EXTRA_OPTS} "${TEST_CASES_CPU[@]}" --ref=cpu --quick; then
+    if $FAIL_FAST; then exit 1; fi
+    FAILURES+=("quick-cpu (${#TEST_CASES_CPU[@]} files): ${TEST_CASES_CPU[*]}")
+  fi
 fi
 
 # Run benchmark test if necessary

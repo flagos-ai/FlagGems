@@ -22,7 +22,8 @@ import flag_gems
 from . import accuracy_utils as utils
 
 _NVIDIA_ONLY = pytest.mark.skipif(
-    flag_gems.vendor_name != "nvidia" or flag_gems.device != "cuda",
+    (flag_gems.vendor_name != "nvidia" or flag_gems.device != "cuda")
+    and flag_gems.vendor_name != "enflame",
     reason="to_copy_backward is an NVIDIA general-operator implementation",
 )
 
@@ -83,6 +84,11 @@ def test_to_copy_backward_same_dtype_reuses_gradient(dtype, transposed):
 def test_to_copy_backward_registered_dispatch(dtype):
     if utils.TO_CPU:
         pytest.skip("Triton backward suite; skipped under --ref=cpu")
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "Enflame PrivateUse1 keeps the ATen autograd formula for _to_copy: "
+            "the autograd fallthrough is configured for nvidia only"
+        )
     inp = torch.randn(
         (64, 64), dtype=dtype, device=flag_gems.device, requires_grad=True
     )
@@ -110,6 +116,10 @@ def test_to_copy_backward_registered_dispatch(dtype):
 def test_to_copy_backward_fused_kernel_count(dtype):
     if utils.TO_CPU:
         pytest.skip("Triton backward suite; skipped under --ref=cpu")
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "GCU profiler reports runtime calls without kernel names or device_time_total"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     inp = torch.randn((4096,), dtype=dtype, device=flag_gems.device, requires_grad=True)
@@ -381,6 +391,11 @@ def test_to_copy_uint8_to_int(shape, dst_dtype):
 @pytest.mark.to_copy_backward
 @_NVIDIA_ONLY
 def test_to_copy_backward_negative_view():
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "Enflame GCU400 has no native complex dtype support: "
+            "aten::complex and conj abort in torch_gcu scalar conversion"
+        )
     inp = torch.ones(
         1, device=flag_gems.device, dtype=torch.float16, requires_grad=True
     )
