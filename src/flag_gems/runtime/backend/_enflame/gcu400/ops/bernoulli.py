@@ -113,17 +113,24 @@ def _bernoulli_forward(self, *, generator=None):
 
 
 @triton.jit(do_not_specialize=["N"])
-def _bernoulli_zero_kernel(OUT, N, BLOCK: tl.constexpr):
+def _bernoulli_zero_kernel(OUT, N, BLOCK: tl.constexpr, EXACT: tl.constexpr):
     pid = tl.program_id(0)
     num_pids = tl.num_programs(0)
     num_blocks = (N + BLOCK - 1) // BLOCK
     for block_id in tl.range(pid, num_blocks, num_pids):
         offs = block_id * BLOCK + tl.arange(0, BLOCK)
-        tl.store(
-            OUT + offs,
-            tl.zeros((BLOCK,), OUT.dtype.element_ty),
-            mask=offs < N,
-        )
+        z = tl.zeros((BLOCK,), OUT.dtype.element_ty)
+        if EXACT:
+            tl.store(OUT + offs, z)
+        else:
+            tl.store(OUT + offs, z, mask=offs < N)
+
+
+def _zero_fill_plan(n):
+    # Wide tiles at large stream sizes keep the write stream at the DRAM wall.
+    if n >= 12 * 1024 * 1024:
+        return 32768, min(triton.cdiv(n, 32768), 24), 2
+    return 2048, max(1, min(triton.cdiv(n, 2048), 24)), 1
 
 
 _ZERO_CODE = {}
@@ -134,10 +141,10 @@ def _fill_bernoulli_gradient(out, n):
     key = (device_index, out.dtype, n)
     entry = _ZERO_CODE.get(key)
     if entry is None:
-        block = 2048
-        grid_x = min(triton.cdiv(n, block), 24)
+        block, grid_x, num_warps = _zero_fill_plan(n)
+        exact = n % block == 0
         compiled = _bernoulli_zero_kernel[(grid_x, 1, 1)](
-            out, n, BLOCK=block, num_warps=1
+            out, n, BLOCK=block, EXACT=exact, num_warps=num_warps
         )
         if len(_ZERO_CODE) >= 256:
             _ZERO_CODE.clear()
@@ -147,10 +154,11 @@ def _fill_bernoulli_gradient(out, n):
             compiled.packed_metadata,
             grid_x,
             block,
+            exact,
             driver.active.get_current_stream,
         )
         _ZERO_CODE[key] = entry
-    run, function, packed_metadata, grid_x, block, get_stream = entry
+    run, function, packed_metadata, grid_x, block, exact, get_stream = entry
     run(
         grid_x,
         1,
@@ -164,6 +172,7 @@ def _fill_bernoulli_gradient(out, n):
         out,
         n,
         block,
+        exact,
     )
 
 

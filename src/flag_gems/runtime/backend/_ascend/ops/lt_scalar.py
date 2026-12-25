@@ -124,6 +124,10 @@ def _tile_for(n):
 
 def lt_scalar(A, B):
     logger.debug("GEMS_ASCEND LT_SCALAR")
+    if A.dtype == torch.float64 and isinstance(B, (bool, int, float)):
+        from flag_gems.runtime.backend._ascend.compare_fp64 import compare_scalar
+
+        return compare_scalar(A, B, "lt")
     out = torch.empty(A.shape, dtype=torch.bool, device=A.device)
     n = A.numel()
     if n == 0:
