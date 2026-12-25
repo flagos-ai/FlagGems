@@ -668,6 +668,60 @@ def to_cpu(res, ref):
     return res
 
 
+def attention_backward_reference(
+    Q, K, V, dOut, attn_bias, scale, is_causal, top_left_causal=True
+):
+    """Independent float64 math reference for softmax-attention backward.
+
+    Inputs use the (B, H, S, D) layout and may live on any device.  The math
+    runs in float64 on the CPU because some devices (e.g. Iluvatar BI-V150)
+    silently return zeros from a device-side fp64 cast.  GQA/MQA head groups
+    are expanded for the math and the K/V gradients are reduced back to the
+    KV head count.  Causal masking is upper-left aligned, matching the
+    attention kernels exercised by these tests.
+
+    Returns ``(out, lse, dQ, dK, dV, dBias)`` as CPU float64 tensors; ``dBias``
+    has the score shape ``(B, H, S_q, S_k)`` (None when no bias is given).
+    """
+    q = Q.detach().cpu().double()
+    k = K.detach().cpu().double()
+    v = V.detach().cpu().double()
+    do = dOut.detach().cpu().double()
+    bias = None if attn_bias is None else attn_bias.detach().cpu().double()
+
+    hq, hk = q.shape[1], k.shape[1]
+    group = hq // hk
+    if group > 1:
+        k = k.repeat_interleave(group, dim=1)
+        v = v.repeat_interleave(group, dim=1)
+
+    sq, sk = q.shape[2], k.shape[2]
+    scores = torch.matmul(q, k.transpose(-1, -2)) * scale
+    if bias is not None:
+        scores = scores + bias
+    if is_causal:
+        # Upper-left alignment by default (flash); cuDNN/xformers-style
+        # attention uses bottom-right alignment for q_len != kv_len.
+        q_idx = torch.arange(sq)[:, None]
+        k_idx = torch.arange(sk)[None, :]
+        offset = 0 if top_left_causal else sk - sq
+        scores = scores.masked_fill(k_idx > q_idx + offset, float("-inf"))
+
+    p = torch.softmax(scores, dim=-1)
+    lse = torch.logsumexp(scores, dim=-1)
+    out = torch.matmul(p, v)
+    dv = torch.matmul(p.transpose(-1, -2), do)
+    dp = torch.matmul(do, v.transpose(-1, -2))
+    ds = p * (dp - (dp * p).sum(-1, keepdim=True))
+    dq = torch.matmul(ds, k) * scale
+    dk = torch.matmul(ds.transpose(-1, -2), q) * scale
+    if group > 1:
+        batch = dk.shape[0]
+        dk = dk.view(batch, hk, group, *dk.shape[2:]).sum(2)
+        dv = dv.view(batch, hk, group, *dv.shape[2:]).sum(2)
+    return out, lse, dq, dk, dv, ds
+
+
 def gems_assert_close(res, ref, dtype, equal_nan=False, reduce_dim=1, atol=1e-4):
     res = to_cpu(res, ref)
     flag_gems.testing.assert_close(

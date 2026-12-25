@@ -280,6 +280,16 @@ _FORWARD = {
 }
 
 
+def _top_left_causal(case):
+    if flag_gems.vendor_name == "mthreads":
+        return True
+    if case.op == _FLASH:
+        return False
+    if case.op == _CUDNN and flag_gems.vendor_name == "iluvatar":
+        return False
+    return True
+
+
 class _Case(NamedTuple):
     op: str
     dtype: torch.dtype
@@ -428,7 +438,7 @@ def _math(case, q, k, v, do=None, bias=None, state=None):
         causal=case.causal,
         left=case.left,
         right=case.right,
-        top_left_causal=case.op != _FLASH or flag_gems.vendor_name == "mthreads",
+        top_left_causal=_top_left_causal(case),
         saved_out=None if state is None else state.out,
         saved_lse=None if state is None else _canonical_lse(case, state),
         corex_state=case.op == _FLASH and flag_gems.vendor_name == "iluvatar",
@@ -662,7 +672,7 @@ def _uniform_control(case, score):
             sq,
             sk,
             case.causal,
-            case.op != _FLASH or flag_gems.vendor_name == "mthreads",
+            _top_left_causal(case),
             case.left,
             case.right,
         )
@@ -1515,7 +1525,10 @@ def test_scaled_dot_product_cudnn_attention_backward_dense_empty_cumseq(dtype):
         )
 
     for got, ref in zip(backward(cum_q, cum_k), backward(None, None)):
-        utils.gems_assert_close(got, ref, dtype, equal_nan=True)
+        # Both tensors are candidate outputs on the device; compare them on
+        # the CPU so --ref cpu (which moves the left operand) keeps devices
+        # aligned.
+        utils.gems_assert_close(got.cpu(), ref.cpu(), dtype, equal_nan=True)
 
 
 @_plan_references(_EFFICIENT)
