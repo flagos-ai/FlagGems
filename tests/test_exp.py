@@ -97,6 +97,12 @@ def test_exp_float64_precision():
 def test_exp_float64_numerical_derivative():
     if flag_gems.vendor_name == "enflame":
         pytest.skip("enflame GCU has no native FP64 arithmetic")
+    if flag_gems.vendor_name == "ascend":
+        # Same CANN fp64 exp_func MLIR vbrc verification failure as
+        # test_exp_float64_precision (job 160117550030): the fp64 exp_func
+        # forward kernel this PR leaves identical to master fails BiShengHIR
+        # verification on Ascend 910B3. Skip until the vendor compiler fixes it.
+        pytest.skip("CANN fp64 exp_func hits an MLIR vbrc verification error")
     ref_inp = torch.tensor(
         [[0.1, 0.3, 0.7], [1.0, 2.0, 10.0]],
         dtype=torch.float64,
