@@ -74,7 +74,39 @@ def _native_reference(params, grads, state_sums, steps, **kwargs):
     Using the native op as the accuracy reference (rather than a hand-written
     formula) keeps the test honest about ATen's exact semantics, including the
     corrected-lr expression and the ``found_inf`` comparison.
+
+    On Ascend the fp16 native kernel evaluates ``sqrt(state_sum) + eps`` in
+    half precision, so the default ``eps=1e-10`` underflows to 0; for the
+    random fp16 gradient that happens to be exactly zero this gives 0/0 ->
+    NaN in the reference while the fp32-opmath kernel (CUDA semantics, and
+    FlagGems) keeps eps finite (measured: grad==0 count = 1 per 1024x256
+    tensor at the failing index).  Evaluate the fp16 reference in fp32
+    opmath and cast the updated state back to fp16.
     """
+    if flag_gems.vendor_name == "ascend" and params[0].dtype == torch.float16:
+        ref_dtype = params[0].dtype
+        device = params[0].device
+        p = [t.detach().to(device="cpu", dtype=torch.float32).clone() for t in params]
+        g = [t.detach().to(device="cpu", dtype=torch.float32).clone() for t in grads]
+        s = [
+            t.detach().to(device="cpu", dtype=torch.float32).clone() for t in state_sums
+        ]
+        st = [t.detach().to(device="cpu").clone() for t in steps]
+        ref_kwargs = dict(kwargs)
+        for key in ("grad_scale", "found_inf"):
+            if ref_kwargs.get(key) is not None and torch.is_tensor(ref_kwargs[key]):
+                ref_kwargs[key] = (
+                    ref_kwargs[key].detach().to(device="cpu", dtype=torch.float32)
+                )
+        if torch.is_tensor(ref_kwargs.get("lr")):
+            ref_kwargs["lr"] = (
+                ref_kwargs["lr"].detach().to(device="cpu", dtype=torch.float32)
+            )
+        torch._fused_adagrad_(p, g, s, st, **ref_kwargs)
+        return (
+            [t.to(device=device, dtype=ref_dtype) for t in p],
+            [t.to(device=device, dtype=ref_dtype) for t in s],
+        )
     p = [t.clone() for t in params]
     g = [t.clone() for t in grads]
     s = [t.clone() for t in state_sums]

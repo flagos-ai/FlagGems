@@ -1,3 +1,4 @@
+from ._conj import _conj
 from ._nested_view_from_buffer_copy import _nested_view_from_buffer_copy
 from ._thnn_fused_lstm_cell_backward_impl import _thnn_fused_lstm_cell_backward_impl
 from .adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
@@ -9,6 +10,7 @@ from .alpha_dropout import alpha_dropout
 from .amax import amax
 from .arange import arange, arange_start
 from .arccosh_ import arccosh_
+from .argmax import argmax
 from .as_strided_scatter import as_strided_scatter
 from .avg_pool3d import avg_pool3d_backward
 from .baddbmm import baddbmm, baddbmm_out
@@ -160,6 +162,7 @@ from .gru import gru, gru_data
 from .gt_scalar_ import gt_scalar_
 from .gt_tensor_ import gt_tensor_
 from .hadamard_transform import hadamard_transform  # noqa: F401
+from .hardsigmoid_backward import hardsigmoid_backward
 from .hash_tensor import hash_tensor
 from .histc import histc
 from .index import index
@@ -236,6 +239,7 @@ from .new_ones import new_ones
 from .nonzero import nonzero
 from .nonzero_numpy import nonzero_numpy
 from .nuclear_norm import nuclear_norm
+from .one_hot import one_hot
 from .ones import ones
 from .ones_like import ones_like
 from .ormqr import ormqr
@@ -262,9 +266,11 @@ from .scaled_dot_product_attention_math_for_mps import (
 from .segment_reduce import segment_reduce, segment_reduce_out
 from .sigmoid import sigmoid
 from .silu import silu
+from .sort import sort, sort_stable
 from .special_bessel_j0 import special_bessel_j0, special_bessel_j0_out  # noqa: F401
 from .special_bessel_y0 import special_bessel_y0
 from .special_chebyshev_polynomial_t import special_chebyshev_polynomial_t
+from .special_chebyshev_polynomial_t_out import special_chebyshev_polynomial_t_out
 from .special_chebyshev_polynomial_u import special_chebyshev_polynomial_u
 from .special_chebyshev_polynomial_v import special_chebyshev_polynomial_v
 from .special_chebyshev_polynomial_w import (
@@ -278,6 +284,7 @@ from .special_hermite_polynomial_h import special_hermite_polynomial_h
 from .special_hermite_polynomial_he import special_hermite_polynomial_he
 from .special_legendre_polynomial_p import special_legendre_polynomial_p
 from .special_multigammaln import special_multigammaln
+from .special_ndtri import special_ndtri
 from .special_round import special_round
 from .special_round_out import special_round_out
 from .special_scaled_modified_bessel_k0 import special_scaled_modified_bessel_k0
@@ -303,6 +310,7 @@ from .zeros_like import zeros_like
 
 __all__ = [
     "_adaptive_avg_pool2d_backward",
+    "_conj",
     "_conv_depthwise2d",
     "_convolution_double_backward",
     "_embedding_bag",
@@ -325,6 +333,7 @@ __all__ = [
     "arange",
     "arange_start",
     "arccosh_",
+    "argmax",
     "as_strided_scatter",
     "avg_pool3d_backward",
     "baddbmm",
@@ -473,6 +482,7 @@ __all__ = [
     "gt_scalar_",
     "gt_tensor_",
     "hadamard_transform",
+    "hardsigmoid_backward",
     "hash_tensor",
     "histc",
     "index",
@@ -551,6 +561,7 @@ __all__ = [
     "nonzero",
     "nonzero_numpy",
     "nuclear_norm",
+    "one_hot",
     "ones",
     "ones_like",
     "ormqr",
@@ -576,9 +587,12 @@ __all__ = [
     "segment_reduce_out",
     "sigmoid",
     "silu",
+    "sort",
+    "sort_stable",
     "special_bessel_j0",
     "special_bessel_y0",
     "special_chebyshev_polynomial_t",
+    "special_chebyshev_polynomial_t_out",
     "special_chebyshev_polynomial_u",
     "special_chebyshev_polynomial_v",
     "special_chebyshev_polynomial_w",
@@ -590,6 +604,7 @@ __all__ = [
     "special_hermite_polynomial_he",
     "special_legendre_polynomial_p",
     "special_multigammaln",
+    "special_ndtri",
     "special_round",
     "special_round_out",
     "special_scaled_modified_bessel_k0",

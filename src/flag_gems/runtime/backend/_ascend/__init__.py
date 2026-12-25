@@ -16,6 +16,7 @@ import os
 
 from backend_utils import VendorDescriptor  # noqa: F402
 
+from .toolchain_compat import pin_mlir_bytecode_version
 from .utils import CORE_NUM  # noqa: F401
 
 # Arch key -> directory under ``_ascend`` holding that arch's specialized
@@ -102,6 +103,7 @@ vendor_info = VendorDescriptor(
     dispatch_key="PrivateUse1",
     triton_extra_name=get_triton_extra_name(),
     fp64_enabled=False,
+    fp8_enabled=False,
     complex_enabled=False,
 )
 
@@ -110,11 +112,13 @@ CUSTOMIZED_UNUSED_OPS = (
     "contiguous",
     "copy_",
     "_to_copy",
-    "sort",
-    "sort_stable",
     "topk",
     "exponential_",  # TODO: Err occurred when running Qwen3.6 vLLM with flagtree ascend3.5
 )
 
+
+# FlagTree's MLIR bytecode writer and the installed bishengir-opt can disagree
+# on the bytecode version; pin the writer before any kernel is compiled.
+pin_mlir_bytecode_version()
 
 __all__ = ["*"]

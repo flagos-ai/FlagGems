@@ -217,6 +217,11 @@ class LinalgLuFactorExBenchmark(base.Benchmark):
         for inp_shape in self.shapes:
             inp_shape = tuple(inp_shape)
             for pivot in _PIVOT_VALUES:
+                if VENDOR == "kunlunxin" and not pivot:
+                    # The vendor lu_factor_ex primitive has no no-pivot kernel:
+                    # the native call falls back to CPU and rejects pivot=False,
+                    # so there is no baseline to measure.
+                    continue
                 # Only test check_errors variations for pivot=True to keep
                 # the benchmark size manageable.
                 check_errors_list = _CHECK_ERRORS_VALUES if pivot else [False]
@@ -255,9 +260,21 @@ class LinalgLuFactorExOutBenchmark(base.Benchmark):
         for inp_shape in self.shapes:
             inp_shape = tuple(inp_shape)
             for pivot in _PIVOT_VALUES:
-                if pivot and VENDOR != "ascend":
-                    # out variant for pivot=True already covered by main benchmark
-                    continue
+                if VENDOR == "kunlunxin":
+                    # The vendor lu_factor_ex primitive has no no-pivot kernel,
+                    # and the released .out baseline records are the default
+                    # pivot=True calls, so measure exactly that call form.
+                    if not pivot:
+                        continue
+                    kwargs = {"pivot": pivot}
+                else:
+                    if pivot and VENDOR != "ascend":
+                        # Keep the original skip only for NVIDIA; on the other
+                        # non-Ascend vendors _PIVOT_VALUES is [True], so skipping
+                        # it leaves this benchmark without any input case.
+                        if VENDOR == "nvidia":
+                            continue
+                    kwargs = {}
                 k = min(inp_shape[-2], inp_shape[-1])
                 batch_shape = inp_shape[:-2]
                 inp = torch.randn(inp_shape, dtype=dtype, device=self.device)
@@ -266,24 +283,8 @@ class LinalgLuFactorExOutBenchmark(base.Benchmark):
                     (*batch_shape, k), dtype=torch.int32, device=inp.device
                 )
                 info = torch.empty(batch_shape, dtype=torch.int32, device=inp.device)
-                yield inp, {"out": (LU, pivots, info)}
-
-        if VENDOR == "enflame":
-            # Off CUDA the loop above skips every pivot value, so this benchmark
-            # would run with no input at all and an empty result crashes
-            # BenchmarkResult.__str__ (consts.py:272).  Emit the same .out case
-            # here so the call form is still measured on this backend.
-            for inp_shape in self.shapes:
-                inp_shape = tuple(inp_shape)
-                k = min(inp_shape[-2], inp_shape[-1])
-                batch_shape = inp_shape[:-2]
-                inp = torch.randn(inp_shape, dtype=dtype, device=self.device)
-                LU = torch.empty(inp.shape, dtype=dtype, device=inp.device)
-                pivots = torch.empty(
-                    (*batch_shape, k), dtype=torch.int32, device=inp.device
-                )
-                info = torch.empty(batch_shape, dtype=torch.int32, device=inp.device)
-                yield inp, {"out": (LU, pivots, info)}
+                kwargs["out"] = (LU, pivots, info)
+                yield inp, kwargs
 
 
 @pytest.mark.skip_native(
@@ -301,6 +302,14 @@ def test_linalg_lu_factor_ex_out():
         torch_op=_torch_lu_factor_ex,
         dtypes=_TEST_DTYPES,
     )
+    if VENDOR == "kunlunxin":
+        # The generic torch-op candidate path runs the native op inside
+        # flag_gems.use_gems(); the vendor .out primitive materializes its
+        # result from a lazy CPU view, and that copy is then intercepted by the
+        # FlagGems copy_ override, which refuses cross-device copies. Time the
+        # Gems out function directly instead -- the same call form the accuracy
+        # test validates.
+        bench.gems_op = flag_gems.linalg_lu_factor_ex_out
     if VENDOR == "ascend":
         bench.gems_op = flag_gems.linalg_lu_factor_ex_out
     if VENDOR == "enflame":

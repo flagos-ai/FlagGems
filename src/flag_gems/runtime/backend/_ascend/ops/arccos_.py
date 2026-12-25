@@ -93,6 +93,10 @@ def _pick_tile(numel, nvc):
 
 def arccos_(x):
     logger.debug("GEMS_ASCEND ARCCOS_")
+    if not x.dtype.is_floating_point:
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type " f"{x.dtype}"
+        )
     numel = x.numel()
     if numel == 0:
         return x
