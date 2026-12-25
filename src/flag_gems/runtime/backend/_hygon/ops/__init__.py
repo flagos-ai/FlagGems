@@ -309,6 +309,7 @@ from .linalg_solve_triangular import (
     linalg_solve_triangular_out,
 )
 from .linear import linear
+from .linear_backward import linear_backward
 from .log_normal_ import log_normal_
 from .lstm import lstm
 from .masked_scale import masked_scale
@@ -705,6 +706,7 @@ __all__ = [
     "linalg_solve_triangular",
     "linalg_solve_triangular_out",
     "linear",
+    "linear_backward",
     "log_normal_",
     "lstm",
     "masked_scale",
