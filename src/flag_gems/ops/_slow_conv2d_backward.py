@@ -48,6 +48,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.dot_precision import dot_input_precision
+
 logger = logging.getLogger(__name__)
 
 __all__ = ["_slow_conv2d_backward"]
@@ -1168,9 +1170,10 @@ def _slow_conv2d_backward_dot(
     wo = (w + 2 * pw - kw) // sw + 1
     # fp32 operands: the reference ATen SGEMM path is run with TF32 disabled by
     # the repository harness, so `tf32x3` (which decomposes into three TF32
-    # products and recovers fp32-level accuracy) is the fast accurate choice.
-    # fp16/bf16 already accumulate in fp32 natively.
-    prec = "tf32x3" if self.dtype == torch.float32 else "ieee"
+    # products and recovers fp32-level accuracy) is the fast accurate choice
+    # where the backend supports it; elsewhere (e.g. Ascend) fall back to the
+    # exact `ieee` path. fp16/bf16 already accumulate in fp32 natively.
+    prec = dot_input_precision("tf32x3" if self.dtype == torch.float32 else "ieee")
     acc_dtype = torch.float32
 
     gi = gw = gb = None
@@ -1221,7 +1224,7 @@ def _slow_conv2d_backward_dot(
     # a per-iteration cost against a fixed two-launch saving, which is why the
     # long-K fp32 cases regressed (56x56 1.2145 -> 1.5932 ms) while the short-K
     # ones did not. So fp32 keeps the standalone reduction.
-    fuse_b = mask_b and prec != "tf32x3"
+    fuse_b = mask_b and self.dtype != torch.float32
 
     if mask_w:
         gw = (
