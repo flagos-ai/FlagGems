@@ -362,3 +362,55 @@ def test_cat_meta_tensor(requires_grad):
         [torch.empty((0,), device="meta", dtype=torch.float32)], dim=0
     )
     assert empty.is_meta and empty.shape == (0,)
+
+
+@pytest.mark.cat
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend cat fast path")
+@pytest.mark.parametrize(
+    "shapes,dim,dtype",
+    [
+        ([(131, 2, 8)] * 3, -1, torch.int64),
+        ([(8201, 2, 8)] * 3, -1, torch.int64),
+        ([(300001,), (300007,)], 0, torch.float32),
+        ([(257, 1), (257, 8), (257, 16)], -1, torch.float16),
+        ([(2, 1), (2, 5)], 1, torch.int64),
+        ([(4, 3), (4, 6)], 1, torch.int32),
+        ([(1,), (1,)], 0, torch.int64),
+        ([(61,), (3,), (5,)], 0, torch.int64),
+        ([(129, 512)] * 2, 1, torch.bfloat16),
+        ([(127, 32), (1, 32), (29, 32)], 0, torch.float32),
+        ([(1,), (31,)], 0, torch.bool),
+        ([(1,), (2,), (3,), (4,), (5,)], 0, torch.int64),
+        ([(2, 7)] * 7, 0, torch.float32),
+        ([(416, 512)] * 2, 1, torch.float32),
+    ],
+)
+def test_cat_ascend_trace_tiles(shapes, dim, dtype):
+    xs = [
+        torch.randint(
+            0, 2 if dtype == torch.bool else 32, s, device=flag_gems.device
+        ).to(dtype)
+        for s in shapes
+    ]
+    expected = torch.cat(xs, dim)
+    result = flag_gems.cat(xs, dim)
+    assert torch.equal(result, expected)
+    out = torch.empty_like(expected)
+    assert flag_gems.cat_out(xs, dim, out=out) is out
+    assert torch.equal(out, expected)
+
+
+@pytest.mark.cat
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend tiled cat")
+def test_cat_ascend_trace_tile_grad():
+    xs = [
+        torch.randn((129, 16), device=flag_gems.device, dtype=torch.float16)
+        for _ in range(3)
+    ]
+    xs[0].requires_grad_()
+    xs[2].requires_grad_()
+    out = flag_gems.cat(xs, -1)
+    grad = torch.randn_like(out)
+    left, right = torch.autograd.grad(out, (xs[0], xs[2]), grad)
+    assert torch.equal(left, grad[:, :16])
+    assert torch.equal(right, grad[:, 32:])

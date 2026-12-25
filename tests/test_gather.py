@@ -183,3 +183,33 @@ def test_gather_backward(inp_shape, dim, dtype, duplicate_indices):
     res_out = flag_gems.gather_backward(grad, inp, dim, index, False)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.gather
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend gather fast path")
+@pytest.mark.parametrize(
+    "rows,width,k,dtype",
+    [
+        (4, 9, 3, torch.int32),
+        (259, 3, 4, torch.int64),
+        (129, 7, 5, torch.int64),
+        (33, 2048, 512, torch.int32),
+        (133, 2048, 512, torch.int32),
+        (16401, 3, 4, torch.int64),
+        (19, 33, 7, torch.float32),
+    ],
+)
+def test_gather_ascend_trace_tile_tail(rows, width, k, dtype):
+    src = torch.randint(-127, 127, (rows + 1, width), device=flag_gems.device)
+    if dtype == torch.int64:
+        src = src * (2**35 + 1)
+    elif dtype == torch.int32:
+        # Include values that would lose low bits in a numeric fp32 cast.
+        src = src * (2**24 + 1)
+    src = src.to(dtype)
+    idx = torch.randint(0, width, (rows, k), device=src.device)
+    expected = torch.gather(src, -1, idx)
+    out = torch.empty_like(expected)
+    result = flag_gems.gather(src, -1, idx, out=out)
+    assert result is out
+    assert torch.equal(result, expected)
