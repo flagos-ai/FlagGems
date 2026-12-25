@@ -469,8 +469,8 @@ def _launcher(kern, grid, num_warps, consts):
     grid_x = grid if isinstance(grid, int) else int(grid[0])
     key = (id(kern), grid_x, num_warps, consts)
 
-    def jit_launch(*args):
-        return kern[(grid_x,)](*args, *consts, num_warps=num_warps)
+    def jit_launch(*all_args):
+        return kern[(grid_x,)](*all_args, num_warps=num_warps)
 
     def launch(*args):
         dev = torch_device_fn.current_device()
@@ -478,7 +478,7 @@ def _launcher(kern, grid, num_warps, consts):
         if st is not None and st[0] == dev:
             st[1](*args, *consts)
             return
-        runner = _bind_runner(jit_launch(*args), grid_x, dev) or jit_launch
+        runner = _bind_runner(jit_launch(*args, *consts), grid_x, dev) or jit_launch
         _LAUNCH_STATE[key] = (dev, runner)
 
     return launch
