@@ -27,6 +27,15 @@ from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
 
+# Enflame GCU caps grid.x at 65535 and grid.y at 255; the kernels flatten the
+# (x, y) tile grid onto grid.x and grid-stride over the excess tiles.
+_MAX_GRID_X = 65535
+
+# Enflame's GCU toolkit does not support 64-bit integers: on tops1.9.10 the
+# 64-bit index path hits an LLVM UNREACHABLE (arith.trunci) in PtrAnalysis or a
+# vector-2 helper relocation link error, while 32-bit indices compile cleanly.
+_ENFLAME = tl.constexpr(device.vendor_name == "enflame")
+
 
 @triton.autotune(
     configs=runtime.get_tuned_config("upsample_bilinear2d_aa"),
@@ -53,21 +62,31 @@ def upsample_bilinear2d_aa_kernel(
     BLOCK_X: tl.constexpr,
     BLOCK_Y: tl.constexpr,
 ):
-    pid_x = tle.program_id(axis=0)
-    pid_y = tle.program_id(axis=1)
-    step_x = tle.num_programs(axis=0) * BLOCK_X
-    step_y = tle.num_programs(axis=1) * BLOCK_Y
-    # Avoid `.to(tl.int64)` on specialized scalar ints (e.g. OH=1, N=1).
-    zero64 = tle.num_programs(axis=0) * 0
+    # The (x, y) tile grid is flattened into one dimension because Enflame GCU
+    # caps grid.y at 255. Host caps grid.x at 65535; this loop grid-strides
+    # over any remaining tiles.
+    if _ENFLAME:
+        pid = tl.program_id(axis=0)
+        stride = tl.num_programs(axis=0)
+    else:
+        pid = tle.program_id(axis=0)
+        stride = tle.num_programs(axis=0)
+    # Avoid `.to(tl.int64)` on specialized scalar ints (e.g. OH=1, N=1); on
+    # Enflame `stride` is 32-bit, keeping the index arithmetic 32-bit too.
+    zero64 = stride * 0
     oh_limit = OH + zero64
     ow_limit = OW + zero64
+    tiles_x = (ow_limit + BLOCK_X - 1) // BLOCK_X
+    num_tiles = tiles_x * ((oh_limit + BLOCK_Y - 1) // BLOCK_Y)
 
     # Bilinear interpolation uses 2x2 support window when upsampling
     support_w = 1.0
     support_h = 1.0
 
-    for y_base in range(pid_y * BLOCK_Y, oh_limit, step_y):
-        oh = y_base + tl.arange(0, BLOCK_Y)
+    for tile in range(pid, num_tiles, stride):
+        tile_x = tile % tiles_x
+        tile_y = tile // tiles_x
+        oh = tile_y * BLOCK_Y + tl.arange(0, BLOCK_Y)
         mask_y_o = oh < oh_limit
         oh_safe = tl.minimum(oh, oh_limit - 1)
 
@@ -99,80 +118,77 @@ def upsample_bilinear2d_aa_kernel(
         mask_y0 = span_start_h[:, None] + 0 < IH
         mask_y1 = span_start_h[:, None] + 1 < IH
 
-        for x_base in range(pid_x * BLOCK_X, ow_limit, step_x):
-            ow = x_base + tl.arange(0, BLOCK_X)
-            mask_x_o = ow < ow_limit
-            ow_safe = tl.minimum(ow, ow_limit - 1)
-            mask_o = mask_y_o[:, None] & mask_x_o[None, :]
+        ow = tile_x * BLOCK_X + tl.arange(0, BLOCK_X)
+        mask_x_o = ow < ow_limit
+        ow_safe = tl.minimum(ow, ow_limit - 1)
+        mask_o = mask_y_o[:, None] & mask_x_o[None, :]
 
-            center_w = (ow_safe.to(tl.float32) + 0.5) * reciprocal_scale_w
-            if exact_w:
-                num_w64 = num_w + zero64
-                den_w64 = den_w + zero64
-                start_num_w = (2 * ow_safe + 1) * num_w64 - den_w64
-                end_num_w = (2 * ow_safe + 1) * num_w64 + 3 * den_w64
-                span_start_w = (tl.maximum(start_num_w, 0) // (2 * den_w64)).to(
-                    tl.int32
+        center_w = (ow_safe.to(tl.float32) + 0.5) * reciprocal_scale_w
+        if exact_w:
+            num_w64 = num_w + zero64
+            den_w64 = den_w + zero64
+            start_num_w = (2 * ow_safe + 1) * num_w64 - den_w64
+            end_num_w = (2 * ow_safe + 1) * num_w64 + 3 * den_w64
+            span_start_w = (tl.maximum(start_num_w, 0) // (2 * den_w64)).to(tl.int32)
+            span_end_w = tl.minimum((end_num_w // (2 * den_w64)).to(tl.int32), IW)
+            span_size_w = span_end_w - span_start_w
+        else:
+            span_start_w = tl.maximum(center_w - support_w + 0.5, 0).to(tl.int32)
+            span_size_w = (
+                tl.minimum(center_w + support_w + 0.5, IW) - span_start_w
+            ).to(tl.int32)
+        start_minus_center_w = span_start_w - center_w
+
+        wx0 = 1.0 - tl.abs(start_minus_center_w + 0.5)
+        wx1 = 1.0 - tl.abs(start_minus_center_w + 1.5)
+        weight_x0 = tl.where(0 < span_size_w, tl.maximum(wx0, 0), 0)
+        weight_x1 = tl.where(1 < span_size_w, tl.maximum(wx1, 0), 0)
+        weight_x_total = weight_x0 + weight_x1
+        weight_x_total = tl.where(weight_x_total != 0, weight_x_total, 1)
+        weight_x0 = weight_x0 / weight_x_total
+        weight_x1 = weight_x1 / weight_x_total
+
+        mask_x0 = span_start_w[None, :] + 0 < IW
+        mask_x1 = span_start_w[None, :] + 1 < IW
+
+        for n in range(0, N, 1):
+            for c in range(0, C, 1):
+                nc = (n + zero64) * C + c
+                offset_base = (nc * IH + span_start_h[:, None]) * IW + span_start_w[
+                    None, :
+                ]
+
+                data00 = tl.load(
+                    ptr_i + (offset_base + 0 * IW + 0),
+                    mask=(mask_y0 & mask_x0 & mask_o),
+                    other=0,
+                ).to(tl.float32)
+                data01 = tl.load(
+                    ptr_i + (offset_base + 0 * IW + 1),
+                    mask=(mask_y0 & mask_x1 & mask_o),
+                    other=0,
+                ).to(tl.float32)
+                data10 = tl.load(
+                    ptr_i + (offset_base + 1 * IW + 0),
+                    mask=(mask_y1 & mask_x0 & mask_o),
+                    other=0,
+                ).to(tl.float32)
+                data11 = tl.load(
+                    ptr_i + (offset_base + 1 * IW + 1),
+                    mask=(mask_y1 & mask_x1 & mask_o),
+                    other=0,
+                ).to(tl.float32)
+
+                row0 = data00 * weight_x0[None, :] + data01 * weight_x1[None, :]
+                row1 = data10 * weight_x0[None, :] + data11 * weight_x1[None, :]
+                result = row0 * weight_y0[:, None] + row1 * weight_y1[:, None]
+
+                offset_o = (nc * OH + oh[:, None]) * OW + ow[None, :]
+                tl.store(
+                    ptr_o + offset_o,
+                    result.to(ptr_o.dtype.element_ty),
+                    mask=mask_o,
                 )
-                span_end_w = tl.minimum((end_num_w // (2 * den_w64)).to(tl.int32), IW)
-                span_size_w = span_end_w - span_start_w
-            else:
-                span_start_w = tl.maximum(center_w - support_w + 0.5, 0).to(tl.int32)
-                span_size_w = (
-                    tl.minimum(center_w + support_w + 0.5, IW) - span_start_w
-                ).to(tl.int32)
-            start_minus_center_w = span_start_w - center_w
-
-            wx0 = 1.0 - tl.abs(start_minus_center_w + 0.5)
-            wx1 = 1.0 - tl.abs(start_minus_center_w + 1.5)
-            weight_x0 = tl.where(0 < span_size_w, tl.maximum(wx0, 0), 0)
-            weight_x1 = tl.where(1 < span_size_w, tl.maximum(wx1, 0), 0)
-            weight_x_total = weight_x0 + weight_x1
-            weight_x_total = tl.where(weight_x_total != 0, weight_x_total, 1)
-            weight_x0 = weight_x0 / weight_x_total
-            weight_x1 = weight_x1 / weight_x_total
-
-            mask_x0 = span_start_w[None, :] + 0 < IW
-            mask_x1 = span_start_w[None, :] + 1 < IW
-
-            for n in range(0, N, 1):
-                for c in range(0, C, 1):
-                    nc = (n + zero64) * C + c
-                    offset_base = (nc * IH + span_start_h[:, None]) * IW + span_start_w[
-                        None, :
-                    ]
-
-                    data00 = tl.load(
-                        ptr_i + (offset_base + 0 * IW + 0),
-                        mask=(mask_y0 & mask_x0 & mask_o),
-                        other=0,
-                    ).to(tl.float32)
-                    data01 = tl.load(
-                        ptr_i + (offset_base + 0 * IW + 1),
-                        mask=(mask_y0 & mask_x1 & mask_o),
-                        other=0,
-                    ).to(tl.float32)
-                    data10 = tl.load(
-                        ptr_i + (offset_base + 1 * IW + 0),
-                        mask=(mask_y1 & mask_x0 & mask_o),
-                        other=0,
-                    ).to(tl.float32)
-                    data11 = tl.load(
-                        ptr_i + (offset_base + 1 * IW + 1),
-                        mask=(mask_y1 & mask_x1 & mask_o),
-                        other=0,
-                    ).to(tl.float32)
-
-                    row0 = data00 * weight_x0[None, :] + data01 * weight_x1[None, :]
-                    row1 = data10 * weight_x0[None, :] + data11 * weight_x1[None, :]
-                    result = row0 * weight_y0[:, None] + row1 * weight_y1[:, None]
-
-                    offset_o = (nc * OH + oh[:, None]) * OW + ow[None, :]
-                    tl.store(
-                        ptr_o + offset_o,
-                        result.to(ptr_o.dtype.element_ty),
-                        mask=mask_o,
-                    )
 
 
 @triton.autotune(
@@ -202,21 +218,30 @@ def general_interpolate_bilinear2d_aa_kernel(
     BLOCK_X: tl.constexpr,
     BLOCK_Y: tl.constexpr,
 ):
-    pid_x = tle.program_id(axis=0)
-    pid_y = tle.program_id(axis=1)
-    step_x = tle.num_programs(axis=0) * BLOCK_X
-    step_y = tle.num_programs(axis=1) * BLOCK_Y
-    zero64 = tle.num_programs(axis=0) * 0
+    # The (x, y) tile grid is flattened into one dimension because Enflame GCU
+    # caps grid.y at 255. Host caps grid.x at 65535; this loop grid-strides
+    # over any remaining tiles.
+    if _ENFLAME:
+        pid = tl.program_id(axis=0)
+        stride = tl.num_programs(axis=0)
+    else:
+        pid = tle.program_id(axis=0)
+        stride = tle.num_programs(axis=0)
+    zero64 = stride * 0
     oh_limit = OH + zero64
     ow_limit = OW + zero64
+    tiles_x = (ow_limit + BLOCK_X - 1) // BLOCK_X
+    num_tiles = tiles_x * ((oh_limit + BLOCK_Y - 1) // BLOCK_Y)
 
     support_w = reciprocal_scale_w if (reciprocal_scale_w >= 1.0) else 1.0
     support_h = reciprocal_scale_h if (reciprocal_scale_h >= 1.0) else 1.0
     invscale_w = 1.0 / reciprocal_scale_w if (reciprocal_scale_w >= 1.0) else 1.0
     invscale_h = 1.0 / reciprocal_scale_h if (reciprocal_scale_h >= 1.0) else 1.0
 
-    for y_base in range(pid_y * BLOCK_Y, oh_limit, step_y):
-        oh = y_base + tl.arange(0, BLOCK_Y)
+    for tile in range(pid, num_tiles, stride):
+        tile_x = tile % tiles_x
+        tile_y = tile // tiles_x
+        oh = tile_y * BLOCK_Y + tl.arange(0, BLOCK_Y)
         mask_y_o = oh < oh_limit
         oh_safe = tl.minimum(oh, oh_limit - 1)
 
@@ -240,84 +265,76 @@ def general_interpolate_bilinear2d_aa_kernel(
             ).to(tl.int32)
         start_minus_center_h = span_start_h - center_h
 
-        for x_base in range(pid_x * BLOCK_X, ow_limit, step_x):
-            ow = x_base + tl.arange(0, BLOCK_X)
-            mask_x_o = ow < ow_limit
-            ow_safe = tl.minimum(ow, ow_limit - 1)
-            mask_o = mask_y_o[:, None] & mask_x_o[None, :]
+        ow = tile_x * BLOCK_X + tl.arange(0, BLOCK_X)
+        mask_x_o = ow < ow_limit
+        ow_safe = tl.minimum(ow, ow_limit - 1)
+        mask_o = mask_y_o[:, None] & mask_x_o[None, :]
 
-            center_w = (ow_safe.to(tl.float32) + 0.5) * reciprocal_scale_w
-            if exact_w:
-                num_w64 = num_w + zero64
-                den_w64 = den_w + zero64
-                if num_w >= den_w:
-                    start_num_w = (2 * ow_safe - 1) * num_w64 + den_w64
-                    end_num_w = (2 * ow_safe + 3) * num_w64 + den_w64
-                else:
-                    start_num_w = (2 * ow_safe + 1) * num_w64 - den_w64
-                    end_num_w = (2 * ow_safe + 1) * num_w64 + 3 * den_w64
-                span_start_w = (tl.maximum(start_num_w, 0) // (2 * den_w64)).to(
-                    tl.int32
-                )
-                span_end_w = tl.minimum((end_num_w // (2 * den_w64)).to(tl.int32), IW)
-                span_size_w = span_end_w - span_start_w
+        center_w = (ow_safe.to(tl.float32) + 0.5) * reciprocal_scale_w
+        if exact_w:
+            num_w64 = num_w + zero64
+            den_w64 = den_w + zero64
+            if num_w >= den_w:
+                start_num_w = (2 * ow_safe - 1) * num_w64 + den_w64
+                end_num_w = (2 * ow_safe + 3) * num_w64 + den_w64
             else:
-                span_start_w = tl.maximum(center_w - support_w + 0.5, 0).to(tl.int32)
-                span_size_w = (
-                    tl.minimum(center_w + support_w + 0.5, IW) - span_start_w
-                ).to(tl.int32)
-            start_minus_center_w = span_start_w - center_w
+                start_num_w = (2 * ow_safe + 1) * num_w64 - den_w64
+                end_num_w = (2 * ow_safe + 1) * num_w64 + 3 * den_w64
+            span_start_w = (tl.maximum(start_num_w, 0) // (2 * den_w64)).to(tl.int32)
+            span_end_w = tl.minimum((end_num_w // (2 * den_w64)).to(tl.int32), IW)
+            span_size_w = span_end_w - span_start_w
+        else:
+            span_start_w = tl.maximum(center_w - support_w + 0.5, 0).to(tl.int32)
+            span_size_w = (
+                tl.minimum(center_w + support_w + 0.5, IW) - span_start_w
+            ).to(tl.int32)
+        start_minus_center_w = span_start_w - center_w
 
-            for n in range(0, N, 1):
-                for c in range(0, C, 1):
-                    nc = (n + zero64) * C + c
-                    offset_base = (nc * IH + span_start_h[:, None]) * IW + span_start_w[
-                        None, :
-                    ]
-                    weight_y_total = tl.zeros((BLOCK_Y,), dtype=tl.float32)
-                    result = tl.zeros((BLOCK_Y, BLOCK_X), dtype=tl.float32)
+        for n in range(0, N, 1):
+            for c in range(0, C, 1):
+                nc = (n + zero64) * C + c
+                offset_base = (nc * IH + span_start_h[:, None]) * IW + span_start_w[
+                    None, :
+                ]
+                weight_y_total = tl.zeros((BLOCK_Y,), dtype=tl.float32)
+                result = tl.zeros((BLOCK_Y, BLOCK_X), dtype=tl.float32)
 
-                    for y in range(0, interpolate_h, 1):
-                        wy = tl.maximum(
-                            1.0 - tl.abs((y + start_minus_center_h + 0.5) * invscale_h),
+                for y in range(0, interpolate_h, 1):
+                    wy = tl.maximum(
+                        1.0 - tl.abs((y + start_minus_center_h + 0.5) * invscale_h),
+                        0.0,
+                    )
+                    weight_y = tl.where(y < span_size_h, wy, 0.0)
+                    weight_y_total += weight_y
+                    weight_x_total = tl.zeros((BLOCK_X,), dtype=tl.float32)
+                    buffer = tl.zeros((BLOCK_Y, BLOCK_X), dtype=tl.float32)
+                    mask_y = span_start_h[:, None] + y < IH
+
+                    for x in range(0, interpolate_w, 1):
+                        wx = tl.maximum(
+                            1.0 - tl.abs((x + start_minus_center_w + 0.5) * invscale_w),
                             0.0,
                         )
-                        weight_y = tl.where(y < span_size_h, wy, 0.0)
-                        weight_y_total += weight_y
-                        weight_x_total = tl.zeros((BLOCK_X,), dtype=tl.float32)
-                        buffer = tl.zeros((BLOCK_Y, BLOCK_X), dtype=tl.float32)
-                        mask_y = span_start_h[:, None] + y < IH
+                        weight_x = tl.where(x < span_size_w, wx, 0.0)
+                        weight_x_total += weight_x
+                        data = tl.load(
+                            ptr_i + (offset_base + y * IW + x),
+                            mask=(mask_y & (span_start_w[None, :] + x < IW) & mask_o),
+                            other=0,
+                        ).to(tl.float32)
+                        buffer += data * weight_x[None, :]
 
-                        for x in range(0, interpolate_w, 1):
-                            wx = tl.maximum(
-                                1.0
-                                - tl.abs((x + start_minus_center_w + 0.5) * invscale_w),
-                                0.0,
-                            )
-                            weight_x = tl.where(x < span_size_w, wx, 0.0)
-                            weight_x_total += weight_x
-                            data = tl.load(
-                                ptr_i + (offset_base + y * IW + x),
-                                mask=(
-                                    mask_y & (span_start_w[None, :] + x < IW) & mask_o
-                                ),
-                                other=0,
-                            ).to(tl.float32)
-                            buffer += data * weight_x[None, :]
+                    weight_x_total = tl.where(weight_x_total != 0, weight_x_total, 1.0)
+                    result += (buffer / weight_x_total[None, :]) * weight_y[:, None]
 
-                        weight_x_total = tl.where(
-                            weight_x_total != 0, weight_x_total, 1.0
-                        )
-                        result += (buffer / weight_x_total[None, :]) * weight_y[:, None]
-
-                    weight_y_total = tl.where(weight_y_total != 0, weight_y_total, 1.0)
-                    result /= weight_y_total[:, None]
-                    offset_o = (nc * OH + oh[:, None]) * OW + ow[None, :]
-                    tl.store(
-                        ptr_o + offset_o,
-                        result.to(ptr_o.dtype.element_ty),
-                        mask=mask_o,
-                    )
+                weight_y_total = tl.where(weight_y_total != 0, weight_y_total, 1.0)
+                result /= weight_y_total[:, None]
+                offset_o = (nc * OH + oh[:, None]) * OW + ow[None, :]
+                tl.store(
+                    ptr_o + offset_o,
+                    result.to(ptr_o.dtype.element_ty),
+                    mask=mask_o,
+                )
 
 
 def bilinear_scale_params(src_size, dst_size, align_corners, scale):
@@ -360,13 +377,9 @@ def _upsample_bilinear2d_aa(
     reciprocal_scale_w = float(reciprocal_scale_w)
 
     def grid(META):
-        raw_x = triton.cdiv(OW, META["BLOCK_X"])
-        raw_y = triton.cdiv(OH, META["BLOCK_Y"])
-        if raw_x * raw_y <= 65535:
-            return (raw_x, raw_y)
-        gx = min(raw_x, 256)
-        gy = min(raw_y, max(1, 65535 // gx))
-        return (gx, gy)
+        tiles_x = triton.cdiv(OW, META["BLOCK_X"])
+        tiles_y = triton.cdiv(OH, META["BLOCK_Y"])
+        return (min(tiles_x * tiles_y, _MAX_GRID_X),)
 
     with torch_device_fn.device(input.device):
         if reciprocal_scale_h >= 1.0 or reciprocal_scale_w >= 1.0:

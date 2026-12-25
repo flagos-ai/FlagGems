@@ -42,7 +42,38 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device
+
 logger = logging.getLogger(__name__)
+
+# Ascend's bishengir-compile fully unrolls a tl.static_range over NSTEPS and
+# overflows the 1.5 Mbit Unified Buffer once NSTEPS exceeds 32. A dynamic loop
+# keeps the live tile to one, but bishengir-compile rejects the dynamic form for
+# NSTEPS <= 4, so Ascend uses it only above the threshold. Other backends keep
+# the unrolled form, which removes the loop-carried branch from every step.
+_IS_ASCEND = tl.constexpr(device.vendor_name == "ascend")
+_DYNAMIC_STEPS_MIN = tl.constexpr(33)
+
+
+@triton.jit
+def _cholesky_ex_step(W, j, r, ri, cj, info):
+    col = tl.sum(tl.where(cj == j, W, 0.0), axis=1)
+    pivot = tl.sum(tl.where(r == j, col, 0.0))
+    # A non-positive or non-finite pivot means the leading minor of order j+1 is
+    # not positive definite.  Record the first such j and keep the loop going:
+    # the trailing values are discarded by the caller once info != 0.
+    bad = (pivot <= 0.0) or (pivot != pivot)
+    if bad and info == 0:
+        info = j + 1
+    scale = tl.sqrt(pivot)
+    inv = 1.0 / scale
+    col = tl.where(r > j, col * inv, 0.0)
+    col = tl.where(r == j, scale, col)
+    # column j now holds L[:, j] exactly (zeros above the diagonal)
+    W = tl.where(cj == j, col[:, None], W)
+    upd = col[:, None] * col[None, :]
+    W = tl.where((ri > j) & (cj > j), W - upd, W)
+    return W, info
 
 
 @triton.jit
@@ -94,24 +125,12 @@ def _cholesky_ex_kernel(
     # ``info`` is the 1-based index of the first non-positive pivot, matching
     # ``aten::linalg_cholesky_ex``; 0 means the factorisation succeeded.
     info = 0
-    for j in tl.static_range(NSTEPS):
-        col = tl.sum(tl.where(cj == j, W, 0.0), axis=1)
-        pivot = tl.sum(tl.where(r == j, col, 0.0))
-        # A non-positive or non-finite pivot means the leading minor of order
-        # j+1 is not positive definite.  Record the first such j and keep the
-        # loop going: the trip count is a static range, and the trailing values
-        # are discarded by the caller once info != 0.
-        bad = (pivot <= 0.0) or (pivot != pivot)
-        if bad and info == 0:
-            info = j + 1
-        scale = tl.sqrt(pivot)
-        inv = 1.0 / scale
-        col = tl.where(r > j, col * inv, 0.0)
-        col = tl.where(r == j, scale, col)
-        # column j now holds L[:, j] exactly (zeros above the diagonal)
-        W = tl.where(cj == j, col[:, None], W)
-        upd = col[:, None] * col[None, :]
-        W = tl.where((ri > j) & (cj > j), W - upd, W)
+    if _IS_ASCEND and NSTEPS >= _DYNAMIC_STEPS_MIN:
+        for j in tl.range(NSTEPS):
+            W, info = _cholesky_ex_step(W, j, r, ri, cj, info)
+    else:
+        for j in tl.static_range(NSTEPS):
+            W, info = _cholesky_ex_step(W, j, r, ri, cj, info)
 
     if UPPER:
         res = tl.trans(W)
