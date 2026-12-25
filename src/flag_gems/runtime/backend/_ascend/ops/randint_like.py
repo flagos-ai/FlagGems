@@ -46,10 +46,11 @@ import logging
 import random
 
 import torch
-import torch_npu  # noqa: F401  (must be imported before triton on this target)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +65,7 @@ def _vector_cores(dev):
         return _VC_CACHE[key]
     n = 0
     try:
-        props = torch_npu.npu.get_device_properties(dev)
+        props = torch_device_fn.get_device_properties(dev)
         n = int(getattr(props, "vector_core_num", 0) or 0)
     except Exception:  # noqa: BLE001
         n = 0
