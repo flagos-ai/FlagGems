@@ -19,10 +19,26 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 
+from ..utils.pointwise_dynamic import pointwise_dynamic
+
 logger = logging.getLogger(__name__)
 
 _UNROLL = 8
 _BUF = 4096
+
+
+@pointwise_dynamic(is_tensor=[True, False, False], promotion_methods=[(0, "DEFAULT")])
+@triton.jit
+def _hardtanh_non_contig_func(x, min_val, max_val):
+    # Stride-aware fallback: the flat-offset kernels below assume contiguous
+    # storage, so a strided view such as base[::2] would write to consecutive
+    # storage locations and clobber unrelated elements.  pointwise_dynamic
+    # derives per-dimension strides for both the load and the in-place store,
+    # so only the elements referenced by the view are updated.
+    xf = x.to(tl.float32)
+    y = tl.minimum(tl.maximum(xf, min_val), max_val)
+    y = tl.where(xf != xf, xf, y)
+    return y.to(x.dtype)
 
 
 def _pick_block(n):
@@ -65,6 +81,8 @@ def hardtanh_(A, min_val=-1.0, max_val=1.0):
     n = A.numel()
     if n == 0:
         return A
+    if not A.is_contiguous():
+        return _hardtanh_non_contig_func(A, float(min_val), float(max_val), out0=A)
     block, warps, masked = _pick_block(n)
     grid = (triton.cdiv(n, block),)
     with torch_device_fn.device(A.device):

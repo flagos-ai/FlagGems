@@ -133,6 +133,33 @@ def test_hardtanh__special_values(dtype):
 
 
 @pytest.mark.hardtanh_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_hardtanh__non_contiguous_view_inplace(dtype):
+    # Regression for the kunlunxin in-place override: a strided view such as
+    # base[::2] must only update its own elements. A flat-offset kernel would
+    # write consecutive storage slots and clobber the rest of base.
+    if IS_KUNLUNXIN:
+        n = 257
+        base = torch.randn(2 * n, dtype=dtype, device=flag_gems.device) * 3.0
+        ref_base = base.cpu().clone()
+        odd_before = base[1::2].clone()
+        ref_view = ref_base[::2]
+        torch.ops.aten.hardtanh_(ref_view, -1.0, 1.0)
+
+        view = base[::2]
+        res_out = flag_gems.hardtanh_(view, -1.0, 1.0)
+
+        assert res_out is view
+        assert res_out.stride() == (2,)
+        utils.gems_assert_close(res_out, ref_view, dtype)
+        # Elements outside the view must remain untouched.
+        utils.gems_assert_close(base[1::2].cpu(), odd_before.cpu(), dtype)
+        utils.gems_assert_close(base.cpu(), ref_base, dtype)
+    else:
+        pytest.skip("stride-aware in-place hardtanh_ is a kunlunxin path")
+
+
+@pytest.mark.hardtanh_
 @pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
 def test_hardtanh__unsupported_dtype(dtype):
     # The gems entrypoint rejects fp8 with RuntimeError, mirroring ATen's
