@@ -38,7 +38,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.runtime.backend._enflame.gcu400.ops.bmm import bmm
+from flag_gems.runtime.backend._enflame.gcu400.ops.bmm import bmm, bmm_kernel
 from flag_gems.runtime.backend._enflame.gcu400.ops.mm import mm
 from flag_gems.utils import libentry
 
@@ -113,22 +113,87 @@ def _tiny_mm(a, b):
     return out
 
 
+def _select_bmm_tile(batch, M, N, K, dtype):
+    """Tile for divisible 256-wide batched products, or None when bmm handles it."""
+    if M % 256 or N % 256:
+        return None
+    if dtype in (torch.float16, torch.bfloat16):
+        if batch >= 8 and K >= 2048 and K % 512 == 0 and dtype == torch.float16:
+            # fp16 deep-K tiles reach the board power cap sooner than bf16.
+            return 256, 256, 512, 4, 1, True
+        if K >= 256 and K % 256 == 0:
+            return 256, 256, 256, 4, 2, True
+        return None
+    if batch >= 8 and K >= 4096 and K % 256 == 0:
+        return 256, 256, 256, 4, 1, True
+    if batch >= 8 and K >= 128 and K % 256 == 0:
+        return 128, 256, 256, 2, 1, False
+    if K >= 128 and K % 128 == 0:
+        return 256, 128, 128, 2, 2, False
+    return None
+
+
+def _launch_bmm_tile(a, b, out, block_m, block_n, block_k, num_warps, num_stages, ws):
+    batch, M, K = a.shape
+    N = b.shape[2]
+    total_tiles = batch * triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
+    grid = (min(total_tiles, 24 if ws else 48),)
+    b_trans = b.stride(1) == 1 and b.stride(2) != 1
+    bmm_kernel[grid](
+        a,
+        b,
+        out,
+        batch,
+        M,
+        N,
+        K,
+        a.stride(0),
+        a.stride(1),
+        b.stride(0),
+        b.stride(1),
+        b.stride(2),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        B_TRANS=b_trans,
+        dot_out_dtype=tl.float32,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        GROUP_M=4,
+        EVEN=True,
+        WARP_SPECIALIZE=ws,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+
+
 def _linalg_bmm(a, b):
     """Batched arm: persistent block_ptr kernel when eligible, else the bmm op.
 
     bmm runs its Triton kernel at every size, so batched linalg_matmul inherits
-    the same deterministic tile tiers a plain bmm call gets. Triton GEMM
-    throughput is structurally capped at 145-165 TFLOPS where a saturated
-    native pipeline reaches 276-297 (a 10-config sweep found no tuning headroom,
-    bmm job j20261111073819_8d5ecfcd; mm/baddbmm/router_gemm alike), and this
-    backend stays on Triton there rather than delegating to a native kernel.
+    the same deterministic tile tiers a plain bmm call gets.
     """
     if not (a.is_contiguous() and b.is_contiguous()):
         return bmm(a, b)
-    out = _linalg_bmm_persistent(a, b)
-    if out is None:
-        return bmm(a, b)
-    return out
+    batch, M, K = a.shape
+    N = b.shape[2]
+    tile = _select_bmm_tile(batch, M, N, K, a.dtype)
+    if tile is not None:
+        out = torch.empty((batch, M, N), dtype=a.dtype, device=a.device)
+        try:
+            _launch_bmm_tile(a, b, out, *tile)
+            return out
+        except triton.runtime.errors.OutOfResources:
+            pass
+    fp32_small = (
+        a.element_size() > 2 and K >= 128 and M <= 512 and N <= 512 and K <= 512
+    )
+    if fp32_small:
+        out = _linalg_bmm_persistent(a, b)
+        if out is not None:
+            return out
+    return bmm(a, b)
 
 
 # Hardware DSM budget of one GCU400 cluster (same limit the bmm tile table
@@ -338,10 +403,13 @@ def _linalg_bmm_persistent(a, b):
     # bmm risks a 64x64 retry grid beyond the launch limit on the model shapes;
     # correctness first, so those problems come here even in fp32.
     grid_risk = _bmm_grid_risk(batch, M, N)
-    # fp32 otherwise keeps bmm's tier table: the 4-byte tiles fit only two
-    # 128-deep stages in DSM, and the block_ptr path measured 1.8x slower than
-    # bmm there ((2,4096,4096,4096) fp32: 8.25 ms vs 4.68 ms, 2026-11-21).
-    if a.element_size() > 2 and not grid_risk:
+    # fp32 tl.dot computes wrong values with num_warps=4 on this backend, so the
+    # fp32 small band (bmm's four-warp tier) runs here with two warps instead.
+    fp32_small = (
+        a.element_size() > 2 and K >= 128 and M <= 512 and N <= 512 and K <= 512
+    )
+    # Large fp32 keeps bmm's faster two-warp tier; only the small band is rerouted.
+    if a.element_size() > 2 and not (grid_risk or fp32_small):
         return None
     if not (_block_ptr_ok(a, 2) and _block_ptr_ok(b, 2)):
         return None
@@ -375,7 +443,7 @@ def _linalg_bmm_persistent(a, b):
         BLOCK_N=block_n,
         BLOCK_K=block_k,
         EVEN=even,
-        num_warps=4,
+        num_warps=2 if a.element_size() > 2 else 4,
         num_stages=num_stages,
     )
     return out
@@ -453,7 +521,7 @@ def _empty_matmul_out(shape, dtype, device, fold_first, fold_last):
 
 
 def _linalg_matmul_forward(input, other):
-    logger.debug("GEMS_ENFLAME LINALG_MATMUL")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_MATMUL")
 
     # Fold 1D inputs into 2D per torch.matmul semantics:
     # (K,) @ (K, N) -> (N,) and (M, K) @ (K,) -> (M,), (K,) @ (K,) -> scalar
@@ -540,5 +608,5 @@ def linalg_matmul(input, other):
 
     This is an alias for torch.linalg.matmul.
     """
-    logger.debug("GEMS_ENFLAME LINALG_MATMUL")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_MATMUL")
     return LinalgMatmulFunction.apply(input, other)

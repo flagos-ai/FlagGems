@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+import flag_gems
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -212,8 +213,132 @@ def igamma_kernel(
     tl.store(out_ptr + offsets, result, mask=mask)
 
 
+@triton.jit
+def _igamma_backward_kernel(
+    grad_ptr,
+    a_ptr,
+    x_ptr,
+    out_ptr,
+    n_elements,
+    IS_FP64: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    # 2D grid keeps large tensors within the GCU 1D grid limit; extra programs are masked out.
+    pid = tl.program_id(axis=0) + tl.program_id(axis=1) * tl.num_programs(axis=0)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+
+    grad = tl.load(grad_ptr + offsets, mask=mask, other=0.0)
+    a = tl.load(a_ptr + offsets, mask=mask, other=1.0)
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+
+    if IS_FP64:
+        grad_c = grad.to(tl.float64)
+        a_c = a.to(tl.float64)
+        x_c = x.to(tl.float64)
+    else:
+        grad_c = grad.to(tl.float32)
+        a_c = a.to(tl.float32)
+        x_c = x.to(tl.float32)
+
+    # log(Gamma(a)) by the Lanczos approximation (pure ALU, no extern calls).
+    reflect = a_c < 0.5
+    ar = tl.where(reflect, 1.0 - a_c, a_c)
+    z = ar - 1.0
+    p = (
+        0.99999999999980993
+        + 676.5203681218851 / (z + 1.0)
+        + -1259.1392167224028 / (z + 2.0)
+        + 771.32342877765313 / (z + 3.0)
+        + -176.61502916214059 / (z + 4.0)
+        + 12.507343278686905 / (z + 5.0)
+        + -0.13857109526572012 / (z + 6.0)
+        + 9.9843695780195716e-6 / (z + 7.0)
+        + 1.5056327351493116e-7 / (z + 8.0)
+    )
+    t = z + 7.5
+    lg = (z + 0.5) * tl.log(t) - t + 0.91893853320467274178032973640562 + tl.log(p)
+    log_gamma_a = tl.where(
+        reflect,
+        _LOG_PI - tl.log(tl.abs(tl.sin(3.14159265358979323846 * a_c))) - lg,
+        lg,
+    )
+
+    # d/dx P(a, x) = x^(a-1) e^(-x) / Gamma(a).
+    log_x = tl.log(tl.where(x_c > 0.0, x_c, 1.0))
+    log_pdf = (a_c - 1.0) * log_x - x_c - log_gamma_a
+    dx = grad_c * tl.exp(log_pdf)
+    at_zero = grad_c * tl.where(a_c < 1.0, float("inf"), tl.where(a_c == 1.0, 1.0, 0.0))
+    dx = tl.where(x_c == 0.0, at_zero, dx)
+
+    tl.store(out_ptr + offsets, dx, mask=mask)
+
+
+def igamma_backward(grad_out: torch.Tensor, a: torch.Tensor, x: torch.Tensor):
+    """Backward of ``igamma`` with respect to ``x``.
+
+    ``d/dx P(a, x) = x^(a-1) e^(-x) / Gamma(a)``. ``aten`` registers no
+    gradient for ``igamma``, so this is the public backward primitive used by
+    the autograd wrapper. The gradient with respect to ``a`` has no elementary
+    closed form and is not implemented (returns None).
+    """
+    logger.debug("GEMS_ENFLAME_GCU400 IGAMMA_BACKWARD")
+    if a.device.type != flag_gems.device or x.device.type != flag_gems.device:
+        raise ValueError(
+            f"igamma_backward: inputs must be on {flag_gems.device} device"
+        )
+    if grad_out.device.type != flag_gems.device:
+        raise ValueError(
+            f"igamma_backward: grad_out must be on {flag_gems.device} device"
+        )
+    if a.shape != x.shape:
+        raise ValueError("igamma_backward: a and x must have the same shape")
+    if grad_out.numel() != x.numel():
+        raise ValueError("igamma_backward: grad_out and x must have the same numel")
+
+    a_c = a.contiguous()
+    x_c = x.contiguous()
+    grad_c = grad_out.contiguous()
+    out = torch.empty_like(x_c)
+    n_elements = x_c.numel()
+    if n_elements == 0:
+        return out
+
+    block_size = 512
+    max_grid = 65535
+    num_blocks = triton.cdiv(n_elements, block_size)
+    grid = (min(num_blocks, max_grid), triton.cdiv(num_blocks, max_grid))
+    _igamma_backward_kernel[grid](
+        grad_c,
+        a_c,
+        x_c,
+        out,
+        n_elements,
+        IS_FP64=x_c.dtype == torch.float64,
+        BLOCK_SIZE=block_size,
+        num_warps=4,
+    )
+    return out
+
+
+class IgammaFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a, x):
+        ctx.save_for_backward(a, x)
+        return _igamma_forward(a, x)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        a, x = ctx.saved_tensors
+        return None, igamma_backward(grad_output, a, x)
+
+
 def igamma(a, x):
-    logger.debug("GEMS_ENFLAME IGAMMA")
+    logger.debug("GEMS_ENFLAME_GCU400 IGAMMA")
+    return IgammaFunction.apply(a, x)
+
+
+def _igamma_forward(a, x):
     if not isinstance(a, torch.Tensor):
         raise TypeError("igamma expects a torch.Tensor as the first argument")
     if not isinstance(x, torch.Tensor):

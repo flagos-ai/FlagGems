@@ -12,11 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton import knobs as _knobs
 from triton.runtime import driver as _driver
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _WARPS = 4
@@ -460,6 +464,7 @@ def _negate_tensor(t):
 
 
 def foreach_neg_(self):
+    logger.debug("GEMS_METAX FOREACH_NEG_")
     if not isinstance(self, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")
     nt = len(self)

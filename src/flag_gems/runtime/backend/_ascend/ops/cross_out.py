@@ -32,10 +32,17 @@ Why this flat kernel looks the way it does (measured on Ascend910B4 / FlagTree 0
   correct cross product then runs at ~0.075 ms, at the copy floor.
 """
 
+import logging
+
 import torch
-import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
+
+from flag_gems.runtime import torch_device_fn
+
+from .. import native_runtime
+
+logger = logging.getLogger(__name__)
 
 _ONE_THIRD = 0.3333333432674408
 
@@ -140,7 +147,7 @@ def _broadcast_strides(t, out_shape):
 
 
 _PLANS = {}
-_RAW_STREAM = getattr(torch_npu._C, "_npu_getCurrentRawStreamNoWait", None)
+_RAW_STREAM = native_runtime.get_raw_stream_no_wait()
 
 
 def _current_stream(device):
@@ -149,7 +156,9 @@ def _current_stream(device):
             return _RAW_STREAM(device)
         except TypeError:
             return _RAW_STREAM()
-    return torch.npu.current_stream(device).npu_stream
+    from triton.runtime import driver
+
+    return driver.active.get_current_stream(device)
 
 
 def _launch_flat(a, b, out, n, pa, pb, po):
@@ -397,9 +406,8 @@ def _strict_rand(*shape, **kwargs):
     out = torch.empty(shape, **kwargs)
     if out.numel():
         if generator is None:
-            import torch_npu  # noqa: F401
 
-            generator = torch.npu.default_generators[out.device.index or 0]
+            generator = torch_device_fn.default_generators[out.device.index or 0]
         seed = generator.initial_seed()
         offset = generator.get_offset()
         advance = triton.cdiv(out.numel(), 4) * 4
@@ -416,4 +424,5 @@ def _strict_rand(*shape, **kwargs):
 # FlagGems entry points
 # --------------------------------------------------------------------------- #
 def cross_out(*args, **kwargs):
+    logger.debug("GEMS_ASCEND CROSS_OUT")
     return run(*args, **kwargs)

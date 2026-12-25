@@ -20,6 +20,8 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
+pytestmark = utils._SKIP_COMPLEX
+
 IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 IS_ENFLAME = flag_gems.vendor_name == "enflame"
 
@@ -263,6 +265,20 @@ def test_accuracy_view_as_real_copy_independent_storage(dtype):
 @pytest.mark.parametrize("dtype", VIEW_AS_REAL_COMPLEX_DTYPE_PARAMS)
 def test_accuracy_view_as_real_copy_conj(dtype):
     # A lazy conjugate input must be resolved before the reinterpret.
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not cfg.TO_CPU
+        and dtype
+        in (
+            torch.complex32,
+            torch.complex64,
+        )
+    ):
+        pytest.skip(
+            "enflame: torch_gcu aten::view_as_real_copy reference does not "
+            "resolve lazy conjugate bits and raises on unresolved conjugated "
+            "tensors"
+        )
     inp = torch.randn(4, 3, dtype=dtype, device=flag_gems.device)
     conj_inp = inp.conj()
     ref_inp = utils.to_reference(conj_inp)
@@ -275,12 +291,12 @@ def test_accuracy_view_as_real_copy_conj(dtype):
 @pytest.mark.view_as_real_copy
 @_ASCEND_COMPLEX_SKIP
 def test_accuracy_view_as_real_copy_empty():
-    inp = torch.randn(0, dtype=torch.complex64, device=flag_gems.device)
+    inp = utils.randn(0, dtype=torch.complex64, device=flag_gems.device)
     res_out = flag_gems.view_as_real_copy(inp)
     assert res_out.shape == (0, 2)
     assert res_out.dtype == torch.float32
 
-    inp2 = torch.randn(3, 0, dtype=torch.complex64, device=flag_gems.device)
+    inp2 = utils.randn(3, 0, dtype=torch.complex64, device=flag_gems.device)
     res2 = flag_gems.view_as_real_copy(inp2)
     assert res2.shape == (3, 0, 2)
     ref2 = torch.ops.aten.view_as_real_copy(utils.to_reference(inp2))
@@ -290,7 +306,7 @@ def test_accuracy_view_as_real_copy_empty():
 @pytest.mark.view_as_real_copy
 @_ASCEND_COMPLEX_SKIP
 def test_accuracy_view_as_real_copy_zero_dim():
-    inp = torch.randn((), dtype=torch.complex64, device=flag_gems.device)
+    inp = utils.randn((), dtype=torch.complex64, device=flag_gems.device)
     res = flag_gems.view_as_real_copy(inp)
     assert res.shape == (2,)
     ref = torch.ops.aten.view_as_real_copy(utils.to_reference(inp))
@@ -316,7 +332,7 @@ def test_accuracy_view_as_real_copy_error_paths():
     # rank > _MAX_LEAD_RANK (5): a 6-D input. The guard lives on the
     # non-contiguous branch, so use a non-contiguous 6-D input; 5-D is the
     # highest accepted rank (covered by the high-rank strided test).
-    rank6 = torch.randn(*([2] * 6), dtype=torch.complex64, device=dev).transpose(1, 2)
+    rank6 = utils.randn(*([2] * 6), dtype=torch.complex64, device=dev).transpose(1, 2)
     assert not rank6.is_contiguous()
     with pytest.raises(RuntimeError, match="at most 5 dimensions"):
         flag_gems.view_as_real_copy(rank6)

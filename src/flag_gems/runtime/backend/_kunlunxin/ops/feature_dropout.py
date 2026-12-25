@@ -720,6 +720,7 @@ def _kg_run_channel_fallback(inp, out, nc, spatial, p, scale):
 def feature_dropout(input, p, train=True):
     # Effective parameters (same observable semantics as the reference):
     #   not train or p == 0 -> identity copy; p >= 1 (train) -> zeros.
+    logger.debug("GEMS_KUNLUNXIN FEATURE_DROPOUT")
     with torch_device_fn.device(input.device):
         if not train or p == 0:
             p_eff = -1.0

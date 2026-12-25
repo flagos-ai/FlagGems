@@ -697,7 +697,7 @@ def native_group_norm(input, weight, bias, N, C, HxW, group, eps=1e-05):
     # "GEMS_KUNLUNXIN NATIVE_GROUP_NORM" does not contain -- that mismatch alone
     # failed all 18 accuracy cases at tests/test_group_norm.py:76, before any
     # number was compared. linalg_svd.py carries the vendor tag this way.
-    logger.debug("GEMS NATIVE_GROUP_NORM (kunlunxin)")
+    logger.debug("GEMS_KUNLUNXIN NATIVE_GROUP_NORM (kunlunxin)")
 
     group_size = triton.cdiv(C, group)
     input = input.contiguous()

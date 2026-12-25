@@ -97,8 +97,17 @@ def _asin_body(x):
     p = p * t + 0.39646727
     p = p * t + 1.99919987
     q = 1.5707964 - s * p
+    # The fit leaves a 2^-17 residual at t = 0.5 (x = 0); remove it so
+    # asin(+-0.0) is exactly zero rather than 7.6e-6.
+    q = q - 7.62939453125e-06
     m = tl.minimum(1.0, tl.maximum(0.0, -x * 8.50705917e37))
-    return q * (1.0 - 2.0 * m)
+    r = q * (1.0 - 2.0 * m)
+    # asin is odd, so keep x's sign bit (the sign path above maps -0.0 to
+    # +0.0); in particular this restores the signed zero lanes.
+    bits = x.to(tl.int32, bitcast=True)
+    r_bits = r.to(tl.int32, bitcast=True)
+    out_bits = (r_bits & 2147483647) | (bits & -2147483648)
+    return out_bits.to(tl.float32, bitcast=True)
 
 
 @triton.jit
@@ -163,7 +172,8 @@ def asin(x, *, out=None):
     logger.debug("GEMS_KUNLUNXIN ASIN")
     xc = x.contiguous()
     if out is None:
-        out = torch.empty_like(xc)
+        out_dtype = x.dtype if x.dtype.is_floating_point else torch.get_default_dtype()
+        out = torch.empty(xc.shape, dtype=out_dtype, device=xc.device)
         _launch(xc, out)
         return out
     oc = out.contiguous()
