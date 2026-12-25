@@ -56,6 +56,7 @@ def test_cosine_embedding_loss(shape, dtype, reduction, margin):
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 
+
 @pytest.mark.cosine_embedding_loss
 @pytest.mark.parametrize("reduction", [0, 1, 2])
 def test_cosine_embedding_loss_small_and_zero_norm(reduction):
@@ -70,7 +71,9 @@ def test_cosine_embedding_loss_small_and_zero_norm(reduction):
         dtype=torch.float32,
         device=flag_gems.device,
     )
-    target = torch.tensor([1.0, 1.0, -1.0], dtype=torch.float32, device=flag_gems.device)
+    target = torch.tensor(
+        [1.0, 1.0, -1.0], dtype=torch.float32, device=flag_gems.device
+    )
 
     ref_out = torch.ops.aten.cosine_embedding_loss(
         utils.to_reference(inp1, upcast=True),
