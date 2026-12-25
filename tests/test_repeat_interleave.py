@@ -141,7 +141,7 @@ def test_repeat_interleave_output_size_and_strides(dim, scalar):
         dim,
         output_size=output_size,
     )
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_equal(actual.cpu(), expected)
 
 
 @pytest.mark.repeat_interleave
@@ -170,7 +170,7 @@ def test_repeat_interleave_graph_consumes_new_counts():
     counts.copy_(torch.tensor([0, 1, 2], device=counts.device))
     out.fill_(-1)
     graph.replay()
-    torch.testing.assert_close(out.cpu(), torch.tensor([20.0, 30.0, 30.0]))
+    utils.gems_assert_equal(out.cpu(), torch.tensor([20.0, 30.0, 30.0]))
 
 
 @pytest.mark.repeat_interleave
@@ -186,4 +186,4 @@ def test_repeat_interleave_zero_counts_public(counts):
         actual = torch.ops.aten.repeat_interleave.self_Tensor(
             inp.to(flag_gems.device), repeats.to(flag_gems.device), 0, output_size=total
         )
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_equal(actual.cpu(), expected)
