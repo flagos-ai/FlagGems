@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_DIMS = 8
 _MAX_TENSORS = 16
@@ -576,6 +580,7 @@ def _launch_multi(jobs, fp32_math, fast_exp, block):
 
 
 def foreach_sigmoid(self):
+    logger.debug("GEMS_METAX FOREACH_SIGMOID")
     tensors = self
     if not isinstance(tensors, (list, tuple)):
         raise TypeError(

@@ -40,11 +40,15 @@ BiShengHIR -- and the serialized copy/compare/copy chain reached only
 pinned reference implementation uses) is the data path for the whole kernel.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton in this build)
 import triton
 import triton.experimental.tle as tle  # noqa: F401  (TLE-enabled backend)
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_GRID = 65535
 _TILE_BYTES = 8192  # bytes of A per tile
@@ -184,6 +188,7 @@ def _run_strided(A, n, s):
 
 
 def less_scalar_(A, B):
+    logger.debug("GEMS_ASCEND LESS_SCALAR_")
     if isinstance(B, torch.Tensor):
         s = float(B.item())
     else:

@@ -71,7 +71,7 @@ def sinc_func(x):
 
 
 def sinc(A):
-    logger.debug("GEMS_ENFLAME SINC")
+    logger.debug("GEMS_ENFLAME_GCU400 SINC")
     if _sinc_fast_path_allowed(A):
         out = torch.empty_like(A)
         numel = A.numel()
@@ -84,7 +84,7 @@ def sinc(A):
 
 
 def sinc_(A):
-    logger.debug("GEMS_ENFLAME SINC_")
+    logger.debug("GEMS_ENFLAME_GCU400 SINC_")
     if _sinc_fast_path_allowed(A):
         numel = A.numel()
         block = _sinc_fast_path_block(numel)

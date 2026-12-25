@@ -20,7 +20,11 @@ rides the shared ``c_expm1`` body.  This also removes the generic executor's
 ``PassManager::run failed`` compile error for the bool/complex cases.
 """
 
+import logging
+
 from ._foreach_unary_fused import OP_EXPM1, _run, _Spec
+
+logger = logging.getLogger(__name__)
 
 _SPEC = _Spec(
     OP_EXPM1,
@@ -33,6 +37,7 @@ _SPEC = _Spec(
 
 
 def foreach_expm1(self):
+    logger.debug("GEMS_ASCEND FOREACH_EXPM1")
     return _run(_SPEC, self, inplace=False)
 
 

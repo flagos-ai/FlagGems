@@ -39,6 +39,12 @@ MATRIX_H_SHAPES = [
 class MatrixHBenchmark(base.Benchmark):
     """Benchmark for ``aten::matrix_H`` (zero-copy matrix conjugate transpose)."""
 
+    # matrix_H returns a transposed view with the lazy conjugate bit set; it only
+    # rewrites shape/stride/conj metadata. Neither the native baseline nor the
+    # Gems candidate launches a device kernel, so --kernel-check has nothing to
+    # profile.
+    kernel_check_exempt = True
+
     def set_shapes(self, shape_file_path=None):
         self.shapes = MATRIX_H_SHAPES
 

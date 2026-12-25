@@ -696,4 +696,5 @@ class RmsNorm(torch.autograd.Function):
 
 
 def rms_norm(x, normalized_shape, weight, eps=1e-5):
+    logger.debug("GEMS_KUNLUNXIN RMS_NORM")
     return RmsNorm.apply(x, normalized_shape, weight, eps)

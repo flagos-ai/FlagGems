@@ -618,14 +618,16 @@ def _launch_v5(A, pad_before, pad_after, value):
 
 def pad(self, pad, mode="constant", value=None):
     """Same signature as the production entry: self is the input tensor and pad is a list of length 2*ndim."""
-    logger.debug("GEMS_ENFLAME PAD")
+    logger.debug("GEMS_ENFLAME_GCU400 PAD")
     if value is None:
         value = 0.0
     rank = self.ndim
     if (
         mode == "constant"
+        and 0 < rank <= 3
+        and self.dtype.is_floating_point
+        and self.dtype != torch.float64
         and self.is_contiguous()
-        and rank <= 3
         and len(pad) == 2 * rank
     ):
         # F.pad convention: padding is given in (left, right) pairs starting from the innermost dimension

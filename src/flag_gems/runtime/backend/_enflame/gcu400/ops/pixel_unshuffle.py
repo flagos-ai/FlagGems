@@ -135,8 +135,7 @@ def _launch_pixel_unshuffle_kernel(
         )
 
 
-def pixel_unshuffle(input, downscale_factor, *, layout=None):
-    logger.debug("GEMS_ENFLAME PIXEL_UNSHUFFLE")
+def _pixel_unshuffle_forward(input, downscale_factor):
     x = input
     if not x.is_contiguous():
         x = x.contiguous()
@@ -154,8 +153,29 @@ def pixel_unshuffle(input, downscale_factor, *, layout=None):
     return out
 
 
+class PixelUnshuffleFunction(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, input, downscale_factor):
+        ctx.downscale_factor = int(downscale_factor)
+        return _pixel_unshuffle_forward(input, ctx.downscale_factor)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from .pixel_shuffle import pixel_shuffle
+
+        return pixel_shuffle(grad_output, ctx.downscale_factor), None
+
+
+def pixel_unshuffle(input, downscale_factor, *, layout=None):
+    logger.debug("GEMS_ENFLAME_GCU400 PIXEL_UNSHUFFLE")
+    if torch.is_grad_enabled() and input.requires_grad:
+        return PixelUnshuffleFunction.apply(input, downscale_factor)
+    return _pixel_unshuffle_forward(input, downscale_factor)
+
+
 def pixel_unshuffle_out(input, downscale_factor, out):
-    logger.debug("GEMS_ENFLAME PIXEL_UNSHUFFLE_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 PIXEL_UNSHUFFLE_OUT")
     x = input
     if not x.is_contiguous():
         x = x.contiguous()

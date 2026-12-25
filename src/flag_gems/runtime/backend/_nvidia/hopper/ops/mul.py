@@ -9,12 +9,13 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.mul import MulFunction, _contiguous_configs, _dtype_name
+from flag_gems.ops.mul import _launch_2d_broadcast as _launch_runtime_2d_broadcast
 from flag_gems.ops.mul import (
-    MulFunction,
-    _contiguous_configs,
-    _dtype_name,
     _mul,
     _mul_contiguous_tile,
+    _mul_launch_for_output,
+    _widen_fp8,
     mul_backward,
     mul_broadcast_get_configs,
     mul_get_configs,
@@ -23,6 +24,8 @@ from flag_gems.ops.mul import (
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils.device_info import get_sm_count
+
+from .._layout import _eligible
 
 logger = logging.getLogger(__name__)
 
@@ -111,7 +114,9 @@ def mul_contiguous_kernel(
         # NUM_SMS is nonzero only for the validated Hopper BF16 launch policy.
         if NUM_SMS > 0 and tl.cdiv(n_elements, BLOCK_SIZE) > NUM_SMS * 8:
             for block in range(
-                tl.program_id(0), tl.cdiv(n_elements, BLOCK_SIZE), tl.num_programs(0)
+                tl.program_id(0).to(tl.int64),
+                tl.cdiv(n_elements, BLOCK_SIZE),
+                tl.num_programs(0),
             ):
                 _mul_contiguous_tile(
                     x_ptr, y_ptr, output_ptr, n_elements, block, BLOCK_SIZE, EVEN_SIZE
@@ -122,15 +127,17 @@ def mul_contiguous_kernel(
                 y_ptr,
                 output_ptr,
                 n_elements,
-                tl.program_id(0),
+                tl.program_id(0).to(tl.int64),
                 BLOCK_SIZE,
                 EVEN_SIZE,
             )
     else:
-        offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_elements
         x = tl.load(x_ptr + offsets, mask=mask)
         y = tl.load(y_ptr + offsets, mask=mask)
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
+        y = _widen_fp8(y, x_ptr.dtype.element_ty)
         out = x & y if IS_BOOL else x * y
         tl.store(output_ptr + offsets, out, mask=mask)
 
@@ -167,13 +174,15 @@ def _launch_contiguous_tensor_tensor(a_t, b_t, output, dtype):
                 NUM_SMS=num_sms,
             )
             return output
-        mul_kernel[grid](
+        kernel, launch = _mul_launch_for_output(mul_kernel, output, a_t, b_t)
+        kernel[grid](
             a_t,
             b_t,
             output,
             n_elements,
             dtype=_dtype_name(dtype),
             IS_BOOL=dtype is torch.bool,
+            **launch,
         )
     return output
 
@@ -224,11 +233,14 @@ def _launch_2d_broadcast(
         and not (dtype == torch.float32 and n_elements <= 65536)
     )
 
+    if not tiled:
+        return _launch_runtime_2d_broadcast(
+            a_t, b_t, output, out_shape, a_stride, b_stride, out_stride, dtype
+        )
+
     def grid(meta):
         block = meta["BLOCK_SIZE"]
-        if not tiled or (
-            b_stride[0] == 0 and cols & (cols - 1) and n_elements <= 1048576
-        ):
+        if b_stride[0] == 0 and cols & (cols - 1) and n_elements <= 1048576:
             return (triton.cdiv(n_elements, block),)
         block_n = min(block, _next_power_of_2(cols))
         block_m = max(1, block // block_n)
@@ -253,7 +265,6 @@ def _launch_2d_broadcast(
             out_s0=out_stride[0],
             out_s1=out_stride[1],
             dtype=_dtype_name(dtype),
-            IS_BOOL=dtype is torch.bool,
             **launch,
         )
     return output
@@ -380,18 +391,20 @@ def mul_scalar_kernel(
     IS_BOOL: tl.constexpr,
     EVEN_SIZE: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     if EVEN_SIZE:
         x = tl.load(x_ptr + offsets)
         if dtype == "float32" or dtype == "bfloat16":
             x = x.to(tl.float32)
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
         value = x & scalar if IS_BOOL else x * scalar
         tl.store(output_ptr + offsets, value)
     else:
         mask = offsets < n_elements
-        x = tl.load(x_ptr + offsets, mask, other=0)
+        x = tl.load(x_ptr + offsets, mask, other=0.0)
         if dtype == "float32" or dtype == "bfloat16":
             x = x.to(tl.float32)
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
         value = x & scalar if IS_BOOL else x * scalar
         tl.store(output_ptr + offsets, value, mask)
 
@@ -410,6 +423,13 @@ def mul_scalar_kernel(
     flagtune_op_id="flaggems/mul",
     flagtune_variant="broadcast_2d",
     policy="flagtune",
+    # mul_ runs this kernel in-place (out_ptr aliases a_ptr). Autotuning
+    # benchmarks each candidate repeatedly on that same buffer, so without
+    # restoring it every trial compounds the multiply and the input overflows
+    # to inf (or underflows to 0) before the real launch. Restoring out_ptr
+    # between trials keeps the input pristine; it is harmless for out-of-place
+    # callers that pass a fresh buffer.
+    restore_value=["out_ptr"],
 )
 @triton.heuristics(
     {
@@ -433,7 +453,6 @@ def mul_broadcast_2d_kernel(
     out_s1: tl.constexpr,
     dtype: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
-    IS_BOOL: tl.constexpr,
     TILED: tl.constexpr,
     SMALL_OUTER: tl.constexpr,
 ):
@@ -449,24 +468,26 @@ def mul_broadcast_2d_kernel(
     ):
         # Small non-power-of-two outer products avoid padding each row to a tile.
         if b_s0 == 0 and n_cols & (n_cols - 1) and SMALL_OUTER:
-            offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(
+                0, BLOCK_SIZE
+            )
             mask = offsets < n_elements
-            a = tl.load(a_ptr + offsets // n_cols, mask, other=0).to(tl.float32)
-            b = tl.load(b_ptr + offsets % n_cols, mask, other=0).to(tl.float32)
+            a = tl.load(a_ptr + offsets // n_cols, mask, other=0.0).to(tl.float32)
+            b = tl.load(b_ptr + offsets % n_cols, mask, other=0.0).to(tl.float32)
             tl.store(out_ptr + offsets, a * b, mask)
         else:
             block_n: tl.constexpr = min(BLOCK_SIZE, _next_power_of_2(n_cols))
             block_m: tl.constexpr = max(1, BLOCK_SIZE // block_n)
             col_tiles: tl.constexpr = tl.cdiv(n_cols, block_n)
-            pid = tl.program_id(0)
+            pid = tl.program_id(0).to(tl.int64)
             rows = (pid // col_tiles) * block_m + tl.arange(0, block_m)
             cols = (pid % col_tiles) * block_n + tl.arange(0, block_n)
             mask = (rows[:, None] < n_elements // n_cols) & (cols[None, :] < n_cols)
-            a = tl.load(a_ptr + rows, rows < n_elements // n_cols, other=0).to(
+            a = tl.load(a_ptr + rows, rows < n_elements // n_cols, other=0.0).to(
                 tl.float32
             )
             if b_s0 == 0:
-                b = tl.load(b_ptr + cols, cols < n_cols, other=0).to(tl.float32)
+                b = tl.load(b_ptr + cols, cols < n_cols, other=0.0).to(tl.float32)
                 value = a[:, None] * b[None, :]
             else:
                 b = tl.load(
@@ -474,15 +495,6 @@ def mul_broadcast_2d_kernel(
                 ).to(tl.float32)
                 value = a[:, None] * b
             tl.store(out_ptr + rows[:, None] * n_cols + cols[None, :], value, mask)
-    else:
-        offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        mask = offsets < n_elements
-        row = offsets // n_cols
-        col = offsets % n_cols
-        a = tl.load(a_ptr + row * a_s0 + col * a_s1, mask, other=0)
-        b = tl.load(b_ptr + row * b_s0 + col * b_s1, mask, other=0)
-        value = a & b if IS_BOOL else a * b
-        tl.store(out_ptr + row * out_s0 + col * out_s1, value, mask)
 
 
 # Reuse common validation and fallbacks with this backend's launch policies.
@@ -516,6 +528,22 @@ def mul(A, B, *, out=None):
     logger.debug("GEMS_NVIDIA_HOPPER MUL")
     if (
         out is None
+        and isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and A.ndim == B.ndim == 3
+        and B.size(1) == 1
+        and A.size(0) >= 1024
+    ):
+        fn = (
+            try_train_head_mul
+            if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad)
+            else try_head_mul
+        )
+        result = fn(A, B)
+        if result is not None:
+            return result
+    if (
+        out is None
         and torch.is_grad_enabled()
         and isinstance(A, torch.Tensor)
         and isinstance(B, torch.Tensor)
@@ -523,3 +551,131 @@ def mul(A, B, *, out=None):
     ):
         return _HopperMulFunction.apply(A, B)
     return _mul(A, B, out=out, launchers=_REAL_LAUNCHERS)
+
+
+@triton.jit
+def _head_mul(X, Y, Z, H: tl.constexpr, D: tl.constexpr):
+    i = tl.program_id(0)
+    col = tl.arange(0, D)
+    idx = i * H * D + tl.arange(0, H)[:, None] * D + col[None, :]
+    tl.store(Z + idx, tl.load(X + idx) * tl.load(Y + i * D + col)[None, :])
+
+
+@triton.jit
+def _plane_mul(X, Y, Z, M, D: tl.constexpr):
+    # [tokens,heads,d] viewed over a contiguous [heads,tokens,d] buffer.
+    token = tl.program_id(0) * 8 + tl.arange(0, 8)
+    offset = token[:, None] * D + tl.arange(0, D)[None, :]
+    mask = token[:, None] < M
+    idx = tl.program_id(1) * M * D + offset
+    x = tl.load(X + idx, mask, 0.0)
+    y = tl.load(Y + offset, mask, 0.0)
+    tl.store(Z + idx, x * y, mask)
+
+
+def try_head_mul(x, y):
+    if not (
+        _eligible(x, y)
+        and x.ndim == 3
+        and y.ndim == 3
+        and x.dtype == y.dtype == torch.float32
+        and y.is_contiguous()
+        and x.numel() < 2**31
+        and not (torch.is_grad_enabled() and (x.requires_grad or y.requires_grad))
+    ):
+        return None
+    m, h, d = x.shape
+    if not (
+        m >= 1024 and h in (8, 16, 32) and d in (32, 64, 128) and y.shape == (m, 1, d)
+    ):
+        return None
+    if x.is_contiguous():
+        z = torch.empty_like(x)
+        _head_mul[(m,)](x, y, z, h, d, num_warps=4 if h * d <= 1024 else 8)
+    elif triton.__version__ == "3.6.0" and d == 64 and x.stride() == (d, m * d, 1):
+        z = torch.empty_like(x)
+        _plane_mul[((m + 7) // 8, h)](x, y, z, m, d, num_warps=2)
+    else:
+        return None
+    return z
+
+
+@triton.jit
+def _heads_grad(X, W, G, DX, DW, H: tl.constexpr, D: tl.constexpr, XS, XH, GS, GH, GD):
+    i = tl.program_id(0)
+    h = tl.arange(0, H)[:, None]
+    d = tl.arange(0, D)
+    g = tl.load(G + i.to(tl.int64) * GS + h * GH + d[None, :] * GD)
+    if DX is not None:
+        w = tl.load(W + i * D + d)
+        tl.store(DX + i * XS + h * XH + d[None, :], g * w[None, :])
+    if DW is not None:
+        x = tl.load(X + i * XS + h * XH + d[None, :])
+        tl.store(DW + i * D + d, tl.sum(g * x, 0))
+
+
+class _Heads(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w):
+        ctx.save_for_backward(x, w)
+        m, h, d = x.shape
+        z = torch.empty_like(x)
+        if x.is_contiguous():
+            _head_mul[(m,)](x, w, z, h, d, num_warps=4)
+        else:
+            _plane_mul[((m + 7) // 8, h)](x, w, z, m, d, num_warps=2)
+        return z
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, g):
+        x, w = ctx.saved_tensors
+        m, h, d = x.shape
+        g = g.resolve_neg()
+        dx = torch.empty_like(x) if ctx.needs_input_grad[0] else None
+        dw = torch.empty_like(w) if ctx.needs_input_grad[1] else None
+
+        def launch():
+            _heads_grad[(m,)](
+                x,
+                w,
+                g,
+                dx,
+                dw,
+                h,
+                d,
+                x.stride(0),
+                x.stride(1),
+                *g.stride(),
+                num_warps=4,
+            )
+
+        if torch_device_fn.current_device() == x.device.index:
+            launch()
+        else:
+            with torch_device_fn.device(x.device):
+                launch()
+        return dx, dw
+
+
+def try_train_head_mul(x, w):
+    """First-order FP32 broadcast. Return None outside the measured layout."""
+    if (
+        not _eligible(x, w, training=True)
+        or x.ndim != 3
+        or x.dtype != torch.float32
+        or w.dtype != x.dtype
+        or triton.__version__ != "3.6.0"
+    ):
+        return None
+    m, h, d = x.shape
+    if not (
+        m >= 1024
+        and (h, d) == (16, 64)
+        and x.numel() < 2**31
+        and w.shape == (m, 1, d)
+        and w.is_contiguous()
+        and (x.is_contiguous() or x.stride() == (64, m * 64, 1))
+    ):
+        return None
+    return _Heads.apply(x, w)

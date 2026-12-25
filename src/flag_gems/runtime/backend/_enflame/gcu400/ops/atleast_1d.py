@@ -61,13 +61,9 @@ paths above never call it, because for every rank the reference result is a
 view and a copy would violate the tested storage-aliasing contract.
 """
 
-import logging
-
 import torch
 import triton
 import triton.language as tl
-
-logger = logging.getLogger(__name__)
 
 # 1024 elements per program matches the sibling FlagGems metadata copy kernels
 # so the materialiser streams at DRAM speed over any dtype width.
@@ -127,13 +123,14 @@ def _view(t):
 
 def _promote(t):
     """Apply the rank rule to one sequence element, preserving storage."""
-    if type(t) is _TensorType:
+    kind = type(t)
+    if kind is _TensorType:
         return _view(t)
     if isinstance(t, torch.Tensor):
         return _view(t)
     raise TypeError(
         "atleast_1d(): expected a Tensor or a sequence of Tensors, got "
-        f"'{type(t).__name__}'"
+        f"'{kind.__name__}'"
     )
 
 
@@ -145,12 +142,12 @@ def run(self):
     the shortest path; subclasses and other sequence types fall through to the
     general ``isinstance`` checks.
     """
-    logger.debug("GEMS_ENFLAME RUN")
-    if type(self) is _TensorType:
+    kind = type(self)
+    if kind is _TensorType:
         if self.ndim == 0:
             return _tensor_view(self, 1)
         return self
-    if type(self) is list or type(self) is tuple:
+    if kind is list or kind is tuple:
         return [_promote(t) for t in self]
     if isinstance(self, torch.Tensor):
         if self.ndim == 0:

@@ -18,7 +18,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.erf_backward import ErfFunction
 
 from . import accuracy_utils as utils
 
@@ -75,7 +74,7 @@ def test_erf_backward_autograd(dtype):
     # this would exercise the native chain instead of the Triton kernel.
     torch.manual_seed(0)
     inp = torch.randn((1024,), dtype=dtype, device=flag_gems.device, requires_grad=True)
-    out = ErfFunction.apply(inp)
+    out = flag_gems.ErfFunction.apply(inp)
     assert out.requires_grad and out.grad_fn is not None
 
     grad_output = torch.randn_like(out)
@@ -123,7 +122,7 @@ def test_erf_backward_dispatch():
         # leaves the native ``torch.erf`` measured above untouched elsewhere.
         flag_gems.only_enable(lib=lib, include=["erf"])
         inp = x.clone().requires_grad_(True)
-        out = ErfFunction.apply(inp)
+        out = flag_gems.ErfFunction.apply(inp)
         (res_grad,) = torch.autograd.grad(out, (inp,), (grad_output,))
     finally:
         lib._destroy()

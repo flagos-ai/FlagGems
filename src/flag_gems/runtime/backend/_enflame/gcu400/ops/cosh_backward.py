@@ -148,7 +148,7 @@ def _launch_cosh_backward_flat(grad, x, out, N_total, itemsize, dtype):
 
 
 def cosh_backward(grad, x):
-    logger.debug("GEMS_ENFLAME COSH_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 COSH_BACKWARD")
     if (
         grad.dtype not in (torch.float16, torch.bfloat16, torch.float32)
         or grad.dtype != x.dtype

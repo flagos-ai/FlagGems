@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Kernels
@@ -294,6 +298,7 @@ def _run_tensor(x, n):
 
 
 def special_hermite_polynomial_h(x, n):
+    logger.debug("GEMS_ILUVATAR SPECIAL_HERMITE_POLYNOMIAL_H")
     if isinstance(n, (int, float)):
         n_int = int(n)
         _check_n_range(n_int)

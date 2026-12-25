@@ -51,7 +51,7 @@ def swapdims_(self: torch.Tensor, dim0: int, dim1: int) -> torch.Tensor:
     if 0 <= dim0 < max_dim and 0 <= dim1 < max_dim:
         return self.transpose_(dim0, dim1)
 
-    logger.debug("GEMS_ENFLAME SWAPDIMS_")
+    logger.debug("GEMS_ENFLAME_GCU400 SWAPDIMS_")
 
     # Normalize negative dims with aten's convention. A 0D tensor accepts only
     # 0 and -1 (both denote the sole axis), so clamp the accepted range to

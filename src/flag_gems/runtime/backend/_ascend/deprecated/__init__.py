@@ -15,7 +15,7 @@
 from .cross_entropy_loss import cross_entropy_loss
 from .flash_mla import flash_mla
 from .fused_add_rms_norm import fused_add_rms_norm
-from .fused_moe import (
+from .fused_moe import (  # noqa: F401
     dispatch_fused_moe_kernel,
     fused_experts_impl,
     inplace_fused_experts,
@@ -41,6 +41,5 @@ __all__ = [
     "dispatch_fused_moe_kernel",
     "fused_experts_impl",
     "inplace_fused_experts",
-    "invoke_fused_moe_triton_kernel",
     "outplace_fused_experts",
 ]

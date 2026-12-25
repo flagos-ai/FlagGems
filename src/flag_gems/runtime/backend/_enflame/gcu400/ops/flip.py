@@ -641,7 +641,7 @@ def _try_fast(A, out, flip_flags):
 
 
 def flip(A: torch.Tensor, dims) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME FLIP")
+    logger.debug("GEMS_ENFLAME_GCU400 FLIP")
     if torch.is_grad_enabled() and A.requires_grad:
         return _FlipFunction.apply(A, _normalize_dims(dims))
     return _flip_impl(A, dims)

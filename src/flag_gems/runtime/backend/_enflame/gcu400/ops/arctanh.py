@@ -72,6 +72,8 @@ def arctanh_kernel(x_ptr, y_ptr, N_total, BLOCK: tl.constexpr):
         x = tl.load(x_ptr + off, mask=mask).to(tl.float32)
         r = tl.rsqrt(1.0 - x)
         val = tl.log((1.0 + x) * r * r)
+        # Preserve the sign bit of +/-0.0; the identity yields +0.0 for x = -0.0.
+        val = tl.where(x == 0.0, x, val)
         y = val.to(y_ptr.dtype.element_ty) * 0.5
         tl.store(y_ptr + off, y, mask=mask)
 
@@ -94,7 +96,7 @@ def _launch(x_contig, y_contig, N_total, dtype):
 
 
 def arctanh(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME ARCTANH")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCTANH")
     if x.is_floating_point():
         result_dtype = x.dtype
     else:
@@ -110,7 +112,7 @@ def arctanh(x: torch.Tensor):
 
 
 def arctanh_out(x: torch.Tensor, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME ARCTANH_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCTANH_OUT")
     assert x.shape == out.shape, "Input and output shapes must match"
 
     # Compute in x's own precision; the kernel casts to out.dtype at the store

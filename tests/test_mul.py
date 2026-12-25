@@ -13,8 +13,13 @@
 # limitations under the License.
 
 import importlib
+import os
 import random
+import subprocess
+import sys
+import textwrap
 from contextlib import nullcontext
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -39,6 +44,82 @@ def test_mul_tensor_tensor(shape, dtype):
     res_out = flag_gems.mul(inp1, inp2)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.mul
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_mul_fp8(shape, dtype):
+    # Native CUDA has no fp8 mul kernel; the FlagGems kernel computes in
+    # float32 and casts back, matching the native CPU fp8 multiply
+    # bit-for-bit (e4m3fn overflow -> NaN, e5m2 overflow -> inf).
+    if shape == () or shape == (1,):
+        # Native CPU fp8 multiply has no kernel for 0-dim or 1-element
+        # tensors either; skip the shapes the native reference rejects.
+        pytest.skip("native CPU fp8 mul has no kernel for this shape")
+    inp1 = (torch.randn(shape, dtype=torch.float32, device="cpu") * 0.3).to(
+        dtype=dtype, device=flag_gems.device
+    )
+    inp2 = (torch.randn(shape, dtype=torch.float32, device="cpu") * 0.3).to(
+        dtype=dtype, device=flag_gems.device
+    )
+
+    ref_out = (inp1.cpu().float() * inp2.cpu().float()).to(inp1.dtype)
+    res_out = flag_gems.mul(inp1, inp2)
+
+    # gems_assert_equal compares bitwise (atol=0, rtol=0), so this also
+    # proves the fp32 intermediate reproduces the native fp8 result exactly.
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.mul
+@pytest.mark.mul_
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+@pytest.mark.parametrize("layout", ["contiguous", "2d_transpose", "nd_permute"])
+def test_mul_mthreads_fp8_overflow(dtype, layout):
+    if flag_gems.vendor_name != "mthreads":
+        pytest.skip("Mthreads FP32-to-FP8 saturation regression")
+    high = torch.finfo(dtype).max
+    a = torch.tensor([high, -high, float("nan"), -0.0, 0.0, 1.0, -1.0, 2.0])
+    b = torch.tensor([2.0, 2.0, 0.5, 2.0, -2.0, -0.0, -1.0, 2.0])
+
+    def arrange(values):
+        values = values.repeat(4).to(dtype)
+        if layout == "2d_transpose":
+            return values.reshape(8, 4).t()
+        if layout == "nd_permute":
+            return values.reshape(2, 4, 4).permute(2, 0, 1)
+        return values
+
+    a, b = arrange(a), arrange(b)
+    expected = (a.float() * b.float()).to(dtype).contiguous()
+    x, y = a.to(flag_gems.device), b.to(flag_gems.device)
+
+    def assert_result(actual):
+        actual = actual.cpu().contiguous()
+        nan = torch.isnan(expected.float())
+        utils.gems_assert_equal(torch.isnan(actual.float()), nan)
+        utils.gems_assert_equal(
+            actual.view(torch.uint8)[~nan], expected.view(torch.uint8)[~nan]
+        )
+
+    assert_result(flag_gems.mul(x, y))
+    aliased = x.clone()
+    assert flag_gems.mul_(aliased, y) is aliased
+    assert_result(aliased)
+    if layout == "contiguous":
+        aliased = x.clone()
+        lib = torch.library.Library("aten", "IMPL")
+        previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+        try:
+            flag_gems.only_enable(lib=lib, include=["mul_"])
+            assert "mul_.Tensor" in flag_gems.current_work_registrar.get_all_keys()
+            actual = torch.ops.aten.mul_.Tensor(aliased, y)
+        finally:
+            lib._destroy()
+            flag_gems.current_work_registrar = previous_registrar
+        assert actual is aliased
+        assert_result(actual)
 
 
 @pytest.mark.mul
@@ -172,6 +253,31 @@ def test_mul_tensor_tensor_(shape, dtype):
 
 @pytest.mark.mul_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_mul_fp8_(shape, dtype):
+    # In-place fp8 multiply: the kernel computes in float32 and stores back
+    # into the fp8 self tensor, matching the native CPU reference bitwise.
+    if shape == () or shape == (1,):
+        # Native CPU fp8 multiply has no kernel for 0-dim or 1-element
+        # tensors either; skip the shapes the native reference rejects.
+        pytest.skip("native CPU fp8 mul has no kernel for this shape")
+    inp1 = (torch.randn(shape, dtype=torch.float32, device="cpu") * 0.3).to(
+        dtype=dtype, device=flag_gems.device
+    )
+    inp2 = (torch.randn(shape, dtype=torch.float32, device="cpu") * 0.3).to(
+        dtype=dtype, device=flag_gems.device
+    )
+
+    ref_out = (inp1.cpu().float() * inp2.cpu().float()).to(inp1.dtype)
+    res_out = flag_gems.mul_(inp1, inp2)
+
+    assert res_out.dtype == ref_out.dtype == dtype
+    # gems_assert_equal compares bitwise (atol=0, rtol=0).
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.mul_
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("scalar", utils.SCALARS)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_mul_tensor_scalar_(shape, scalar, dtype):
@@ -198,7 +304,14 @@ def test_mul_tensor_scalar_inplace_tuning(dtype, scalar, monkeypatch):
     benchmark pass and check the in-place result stays exact.
     """
     libentry = importlib.import_module("flag_gems.utils.libentry")
-    mul_ops = importlib.import_module(flag_gems.mul.__module__)
+    # EVAS handles wide integers locally and delegates floating-point mul_
+    # to the common implementation. Force tuning on the kernel it launches.
+    module = (
+        "flag_gems.ops.mul"
+        if flag_gems.vendor_name == "evas"
+        else flag_gems.mul.__module__
+    )
+    mul_ops = importlib.import_module(module)
 
     inp = torch.randn((128, 257), dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp.clone(), True)
@@ -212,6 +325,83 @@ def test_mul_tensor_scalar_inplace_tuning(dtype, scalar, monkeypatch):
         res_out = flag_gems.mul_(inp, scalar)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.mul
+@pytest.mark.mul_
+def test_mul_contiguous_alias_expanded(tmp_path):
+    vendor = flag_gems.vendor_name
+    backend_sources = {
+        "nvidia": "_nvidia/hopper/ops/mul.py",
+        "mthreads": "_mthreads/ops/mul.py",
+        "metax": "_metax/ops/mul.py",
+    }
+    if vendor not in backend_sources or (
+        vendor == "nvidia" and torch.cuda.get_device_capability()[0] != 9
+    ):
+        pytest.skip("Requires the Hopper, Moore Threads, or MetaX mul launcher")
+
+    # A new process and empty caches prevent other mul tests from warming the
+    # contiguous fallback before this call.
+    env = {
+        **os.environ,
+        "FLAGTUNE_INCLUDE": "mul",
+        "USE_FLAGTUNE_COST_MODEL": "0",
+        "FLAGGEMS_DB_URL": f"sqlite:///{tmp_path / 'tuning.db'}",
+        "FLAGGEMS_CACHE_DIR": str(tmp_path / "gems"),
+        "TRITON_CACHE_DIR": str(tmp_path / "triton"),
+    }
+    env.pop("USE_FLAGTUNE", None)
+    package_root = str(Path(flag_gems.__file__).resolve().parent.parent)
+    env["PYTHONPATH"] = os.pathsep.join(
+        path for path in (package_root, env.get("PYTHONPATH")) if path
+    )
+    script = textwrap.dedent("""
+        import importlib
+        import sys
+        from pathlib import Path
+        from unittest.mock import Mock, patch
+
+        import torch
+
+        import flag_gems
+        from flag_gems.runtime.flagtune import TuningMode, resolve_tuning_mode
+        from flag_gems.testing import assert_equal
+
+        assert resolve_tuning_mode("mul") is TuningMode.EXPANDED
+        assert resolve_tuning_mode("mul", supports_cost_model=True) is TuningMode.EXPANDED
+        hopper = flag_gems.vendor_name == "nvidia"
+        entry = flag_gems.mul if hopper else flag_gems.mul_
+        backend = importlib.import_module(entry.__module__)
+        assert Path(backend.__file__).as_posix().endswith(sys.argv[1])
+
+        launchers = backend._REAL_LAUNCHERS
+        launch = backend._launch_contiguous_tensor_tensor
+        assert launchers[0] is launch
+        observed_launch = Mock(wraps=launch)
+
+        expected = torch.arange(1, 258, dtype=torch.float32, device="cpu") * 2
+        x = torch.arange(1, 258, dtype=torch.float32, device=flag_gems.device)
+        y = torch.full_like(x, 2)
+        # The backend dispatches through the bound tuple. Observe its
+        # contiguous entry without replacing the launcher's behavior.
+        with patch.object(backend, "_REAL_LAUNCHERS", (observed_launch, *launchers[1:])):
+            out = entry(x, y, out=x) if hopper else entry(x, y)
+
+        observed_launch.assert_called_once()
+        assert out is x
+        assert_equal(out.cpu(), expected)
+        assert_equal(y.cpu(), torch.full_like(expected, 2))
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", script, backend_sources[vendor]],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.mul
@@ -257,8 +447,8 @@ def test_mul_complex_complex(shape, complex_dtype):
     if flag_gems.vendor_name == "mthreads" and complex_dtype == torch.complex32:
         pytest.skip("mthreads does not support complex32 dtype")
     # inp1: complex tensor
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
-    inp2 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp2 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
 
     ref_inp1 = utils.to_reference(inp1, True)
     ref_inp2 = utils.to_reference(inp2, True)
@@ -291,7 +481,7 @@ def test_mul_complex_float_tensor(shape, complex_dtype):
     if flag_gems.vendor_name == "mthreads" and complex_dtype == torch.complex32:
         pytest.skip("mthreads does not support complex32 dtype")
     # inp1: complex tensor
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
 
     if complex_dtype == torch.complex64:
         float_dtype = torch.float32
@@ -334,7 +524,7 @@ def test_mul_complex_int_tensor(shape, complex_dtype):
     if flag_gems.vendor_name == "mthreads" and complex_dtype == torch.complex32:
         pytest.skip("mthreads does not support complex32 dtype")
     # inp1: complex tensor
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
     inp2 = torch.randint(10, 20, shape, device=flag_gems.device)
 
     # mthreads torch.mul unsupport complex x int.
@@ -369,7 +559,7 @@ def test_mul_complex_int_scalar(shape, complex_dtype):
     if flag_gems.vendor_name == "mthreads" and complex_dtype == torch.complex32:
         pytest.skip("mthreads does not support complex32 dtype")
     # inp1: complex tensor
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
     inp2 = 3
 
     ref_inp1 = utils.to_reference(inp1, True)
@@ -629,6 +819,173 @@ def test_mul_hopper_broadcast_survives_monkeypatched_next_power_of_2(
 
 
 @pytest.mark.mul
+@pytest.mark.mul_
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX FP8 2D kernel")
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+def test_mul_metax_fp8_broadcast_signed_zero(dtype, monkeypatch):
+    backend = importlib.import_module(flag_gems.mul_.__module__)
+    launch_2d = backend._REAL_LAUNCHERS[2]
+    seen = []
+
+    def tracked(*args, **kwargs):
+        seen.append(True)
+        return launch_2d(*args, **kwargs)
+
+    monkeypatch.setattr(
+        backend, "_REAL_LAUNCHERS", (*backend._REAL_LAUNCHERS[:2], tracked)
+    )
+    f8p1 = 0x38 if dtype is torch.float8_e4m3fn else 0x3C
+    special = 0x7F if dtype is torch.float8_e4m3fn else 0x7C
+    left_pattern = [0x00, 0x80, f8p1, f8p1 | 0x80, 0x01, 0x81, special, 0x7F]
+    right_pattern = [f8p1 | 0x80, f8p1, 0x80, 0x00, 0x81, 0x01, 0x00, 0x80]
+    if dtype is torch.float8_e5m2:
+        # Include both infinite inputs and finite products outside E5M2 range.
+        left_pattern += [0x7C, 0xFC, 0x7B, 0xFB]
+        right_pattern += [0x3C, 0xBC, 0x40, 0xC0]
+    left_codes = torch.tensor(left_pattern, dtype=torch.uint8)
+    right_codes = torch.tensor(right_pattern, dtype=torch.uint8)
+    rows, cols = 7, 17
+    left_cpu = torch.full((rows, cols * 2), f8p1, dtype=torch.uint8)
+    left_cpu[:, ::2] = left_codes[
+        (torch.arange(rows)[:, None] + torch.arange(cols)) % left_codes.numel()
+    ]
+    right_cpu = (
+        right_codes[torch.arange(cols) % right_codes.numel()].view(1, cols).view(dtype)
+    )
+    lhs32, rhs32 = left_cpu[:, ::2].view(dtype).float(), right_cpu.float()
+    product = lhs32 * rhs32
+    expected = product.to(dtype)
+    if dtype is torch.float8_e5m2:
+        assert (lhs32.isfinite() & rhs32.isfinite() & (product.abs() >= 61440)).any()
+        assert product.isinf().any()
+
+    def compare(actual):
+        got = actual.cpu()
+        wanted_nan = expected.float().isnan()
+        utils.gems_assert_equal(got.float().isnan(), wanted_nan)
+        # Equality of converted floats cannot distinguish +0 from -0.
+        utils.gems_assert_equal(
+            got.view(torch.uint8)[~wanted_nan], expected.view(torch.uint8)[~wanted_nan]
+        )
+
+    assert (expected.view(torch.uint8) == 0x80).any()
+    left = left_cpu.view(dtype).to(flag_gems.device)
+    right = right_cpu.to(flag_gems.device)
+    view = left[:, ::2]
+    compare(flag_gems.mul(view, right))
+    compare(flag_gems.mul(right, view))
+    out = torch.full_like(left_cpu, f8p1).view(dtype).to(flag_gems.device)
+    out_view = out[:, ::2]
+    assert flag_gems.mul(view, right, out=out_view) is out_view
+    compare(out_view)
+    assert flag_gems.mul_(view, right) is view
+    compare(view)
+    utils.gems_assert_equal(left.cpu().view(torch.uint8)[:, 1::2], left_cpu[:, 1::2])
+    utils.gems_assert_equal(out.cpu().view(torch.uint8)[:, 1::2], left_cpu[:, 1::2])
+    assert len(seen) == 4
+
+
+@pytest.mark.mul
+@pytest.mark.mul_
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX FP8 scalar kernel")
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.parametrize("n", [1024, 1025])
+def test_mul_metax_fp8_scalar_signed_zero(dtype, n, monkeypatch):
+    backend = importlib.import_module(flag_gems.mul_.__module__)
+    scalar_launcher = backend._REAL_LAUNCHERS[1]
+    alias_calls = []
+
+    def tracked(tensor, scalar, output, result_dtype):
+        alias_calls.append(torch._C._is_alias_of(output, tensor))
+        return scalar_launcher(tensor, scalar, output, result_dtype)
+
+    contiguous, _, broadcast = backend._REAL_LAUNCHERS
+    monkeypatch.setattr(backend, "_REAL_LAUNCHERS", (contiguous, tracked, broadcast))
+    values = [0.0, -0.0, 0.5, -1.0, float("nan")]
+    if dtype is torch.float8_e5m2:
+        values += [57344.0, -57344.0, float("inf"), float("-inf")]
+    pattern = torch.tensor(values, dtype=torch.float32)
+    physical = ((n + 1023) // 1024) * 1024 + 1
+    source = torch.full((physical,), 1.0, dtype=torch.float32)
+    source[:n] = pattern[torch.arange(n) % pattern.numel()]
+    source = source.to(dtype)
+
+    for factor in (-1.5, 1):
+        expected = (source[:n].float() * factor).to(dtype)
+        nan = expected.float().isnan()
+        bits = expected.view(torch.uint8)
+        assert int(bits[0 if factor < 0 else 1]) == 0x80
+
+        def compare(actual):
+            actual = actual.cpu()
+            utils.gems_assert_equal(actual.float().isnan(), nan)
+            utils.gems_assert_equal(actual.view(torch.uint8)[~nan], bits[~nan])
+
+        backing = source.to(flag_gems.device).clone()
+        view = backing[:n]
+        compare(flag_gems.mul(view, factor))
+        compare(flag_gems.mul(factor, view))
+        utils.gems_assert_equal(
+            backing.cpu().view(torch.uint8), source.view(torch.uint8)
+        )
+        assert flag_gems.mul_(view, factor) is view
+        compare(view)
+        utils.gems_assert_equal(
+            backing.cpu().view(torch.uint8)[n:], source.view(torch.uint8)[n:]
+        )
+
+    assert alias_calls == [False, False, True] * 2
+
+
+@pytest.mark.mul
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX E5M2 mul kernels")
+def test_mul_metax_e5m2_overflow_rounding(monkeypatch):
+    backend = importlib.import_module(flag_gems.mul_.__module__)
+    contiguous, scalar, broadcast = backend._REAL_LAUNCHERS
+    calls = []
+
+    def track(kind, launch):
+        def tracked(*args, **kwargs):
+            calls.append(kind)
+            return launch(*args, **kwargs)
+
+        return tracked
+
+    monkeypatch.setattr(
+        backend,
+        "_REAL_LAUNCHERS",
+        (track("contiguous", contiguous), track("scalar", scalar), broadcast),
+    )
+    dtype = torch.float8_e5m2
+
+    # The finite values straddle the exact round-to-nearest-even overflow tie.
+    midpoint = torch.tensor(61440.0, dtype=torch.float32)
+    below = midpoint.nextafter(torch.tensor(0.0)).item()
+    above = midpoint.nextafter(torch.tensor(float("inf"))).item()
+    unit = torch.tensor([1.0, -1.0], dtype=dtype, device="cpu").to(flag_gems.device)
+    for factor, code in ((below, 0x7B), (midpoint.item(), 0x7C), (above, 0x7C)):
+        want = torch.tensor([code, code | 0x80], dtype=torch.uint8)
+        utils.gems_assert_equal(
+            (unit.cpu().float() * factor).to(dtype).view(torch.uint8), want
+        )
+        utils.gems_assert_equal(
+            flag_gems.mul(unit, factor).cpu().view(torch.uint8), want
+        )
+
+    left = torch.tensor([0x7B, 0xFB, 0x7C, 0xFC, 0x00, 0x80, 0x7F], dtype=torch.uint8)
+    right = torch.tensor([0x40, 0x40, 0x3C, 0x3C, 0xBC, 0x3C, 0x3C], dtype=torch.uint8)
+    left, right = left.view(dtype), right.view(dtype)
+    expected = (left.float() * right.float()).to(dtype)
+    want_nan = expected.float().isnan()
+    got = flag_gems.mul(left.to(flag_gems.device), right.to(flag_gems.device)).cpu()
+    utils.gems_assert_equal(got.float().isnan(), want_nan)
+    utils.gems_assert_equal(
+        got.view(torch.uint8)[~want_nan], expected.view(torch.uint8)[~want_nan]
+    )
+    assert calls == ["scalar"] * 3 + ["contiguous"]
+
+
+@pytest.mark.mul
 @pytest.mark.skipif(
     flag_gems.vendor_name not in {"hygon", "mthreads"},
     reason="Covers the Hygon and Mthreads outer-broadcast kernels",
@@ -654,6 +1011,15 @@ _MUL_BACKWARD_UNSUPPORTED = pytest.mark.skipif(
     and flag_gems.vendor_name != "enflame",
     reason="mul_backward is an NVIDIA general-operator implementation",
 )
+
+
+@pytest.mark.mul
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+def test_evas_mul_wide_integer():
+    x = torch.tensor([-(2**42) + 3, -1, 0, 2**37 + 5])
+    y = torch.tensor([7, -5, 3, -9])
+    actual = flag_gems.mul(x.to(flag_gems.device), y.to(flag_gems.device))
+    utils.gems_assert_equal(actual, torch.mul(x, y))
 
 
 def _run_mul_backward_case(input, other):
@@ -761,8 +1127,8 @@ def test_mul_backward_complex(input_shape, other_shape):
             "returns a wrong gradient for every element and the autograd call "
             "aborts the process"
         )
-    input = torch.randn(input_shape, dtype=torch.complex64, device=flag_gems.device)
-    other = torch.randn(other_shape, dtype=torch.complex64, device=flag_gems.device)
+    input = utils.randn(input_shape, dtype=torch.complex64, device=flag_gems.device)
+    other = utils.randn(other_shape, dtype=torch.complex64, device=flag_gems.device)
     _, _, _, res_grads, ref_grads = _run_mul_backward_case(input, other)
     for result, reference in zip(res_grads, ref_grads):
         utils.gems_assert_close(result, reference, torch.complex64, reduce_dim=2)
@@ -832,3 +1198,162 @@ def test_mul_backward_fused_kernel_count(dtype):
     backward = [(name, count) for name, count in launches if "mul_backward" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.mul
+def test_mul_noncontiguous_scalar_allocates_one_output():
+    module = importlib.import_module("flag_gems.ops.mul")
+    source = torch.arange(35, dtype=torch.float32).reshape(5, 7).t()
+    x = source.to(flag_gems.device)
+    calls = []
+
+    def allocate(a, b, out=None):
+        calls.append((a.shape, b.shape))
+        return module._real_output(a, b, out=out)
+
+    actual = module.mul_broadcast_func(x, 2.0, real_output=allocate)
+    assert len(calls) == 1
+    utils.gems_assert_close(actual, source * 2, torch.float32, atol=1e-5)
+
+
+@pytest.mark.mul
+def test_mul_runtime_layouts_and_strided_output():
+    module = importlib.import_module("flag_gems.ops.mul")
+    for n in range(17, 49):
+        ref = torch.arange(n * 12, dtype=torch.float32).reshape(n, 3, 4)
+        x = ref.to(flag_gems.device).permute(1, 0, 2)
+        b = torch.ones((3, 1, 4), device=x.device) * 3
+        backing = torch.full((3, n, 8), -777.0, device=x.device)
+        out = backing[..., ::2]
+        actual = module.mul_broadcast_func(x, b, out=out)
+        assert actual is out
+        utils.gems_assert_close(
+            actual, ref.permute(1, 0, 2) * 3, torch.float32, atol=1e-5
+        )
+        utils.gems_assert_close(
+            backing[..., 1::2], torch.full((3, n, 4), -777.0), torch.float32, atol=1e-5
+        )
+
+
+@pytest.mark.mul
+@pytest.mark.skipif(
+    os.getenv("FLAGGEMS_AUDIT_LARGE_MEMORY") != "1",
+    reason="requires an explicitly provisioned >2 GiB device allocation",
+)
+def test_mul_small_numel_wide_storage_span():
+    # Three elements can overflow a signed int32 element address.
+    x = torch.empty_strided(
+        (3, 1), (2**30, 1), dtype=torch.uint8, device=flag_gems.device
+    )
+    x[0, 0], x[1, 0], x[2, 0] = 3, 5, 7
+    y = torch.full((3, 1), 2, dtype=x.dtype, device=x.device)
+    actual = flag_gems.mul(x, y)
+    utils.gems_assert_equal(actual, torch.tensor([[6], [10], [14]], dtype=x.dtype))
+
+
+@pytest.mark.mul
+@pytest.mark.parametrize("shape", [(3, 34), (3, 5, 34)])
+@pytest.mark.parametrize("dtype", [torch.int8, torch.float32, torch.complex64])
+def test_mul_inplace_strided_broadcast_once(shape, dtype):
+    base = (torch.arange(torch.Size(shape).numel()).reshape(shape) % 17 - 8).to(dtype)
+    source = base.to(flag_gems.device)
+    destination = source[..., ::2]
+    weights = torch.full((1,) * (len(shape) - 1) + (17,), 2, dtype=dtype)
+    weights_on_device = weights.to(flag_gems.device)
+    cpu = base.clone()
+    cpu[..., ::2].mul_(weights)
+    result = flag_gems.mul_(destination, weights_on_device)
+    assert result.data_ptr() == destination.data_ptr()
+    utils.gems_assert_equal(source, cpu)
+
+
+@pytest.mark.mul
+@pytest.mark.skipif(
+    os.getenv("FLAGGEMS_AUDIT_LARGE_MEMORY") != "1",
+    reason="requires an explicitly provisioned >2 GiB device allocation",
+)
+def test_mul_wide_nd_stride_after_narrow_layout():
+    shape = (2, 3, 4)
+    weights = torch.full((1, 3, 1), 2, dtype=torch.uint8, device=flag_gems.device)
+    expected = torch.empty(shape, dtype=torch.uint8)
+    expected[0].fill_(6)
+    expected[1].fill_(14)
+
+    for stride in (16, 2**31 + 1):
+        x = torch.empty_strided(
+            shape, (stride, 4, 1), dtype=torch.uint8, device=flag_gems.device
+        )
+        x[0].fill_(3)
+        x[1].fill_(7)
+        actual = flag_gems.mul(x, weights)
+        utils.gems_assert_equal(actual, expected)
+
+
+@pytest.fixture
+def hopper_device():
+    if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
+        pytest.skip("requires NVIDIA CUDA")
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if (
+        props.major != 9
+        or props.multi_processor_count != 132
+        or triton.__version__ not in ("3.2.0", "3.6.0", "3.7.1")
+    ):
+        pytest.skip("requires validated H100 stack")
+    return flag_gems.device
+
+
+@pytest.mark.mul
+def test_hopper_head_mul(hopper_device):
+    from flag_gems.runtime.backend._nvidia.hopper.ops.mul import try_head_mul as fn
+
+    d = hopper_device
+    a = torch.randn(2049, 8, 128, device=d, dtype=torch.float32)
+    b = torch.randn(2049, 1, 128, device=d, dtype=torch.float32)
+    assert fn(a, b) is not None
+    expected = utils.to_reference(a) * utils.to_reference(b)
+    utils.gems_assert_equal(flag_gems.mul(a, b), expected)
+    assert fn(a[:1], b[:1]) is None
+    assert fn(a.requires_grad_(), b) is None
+    u = torch.randn((16, 1025, 64), dtype=torch.float32, device=d).transpose(0, 1)
+    w = torch.randn((1025, 1, 64), dtype=torch.float32, device=d)
+    result = fn(u, w)
+    if triton.__version__ == "3.6.0":
+        expected = utils.to_reference(u) * utils.to_reference(w)
+        utils.gems_assert_equal(result, expected)
+        assert result.stride() == expected.stride()
+    else:
+        assert result is None
+    assert fn(u[:, :, ::2], w[:, :, ::2]) is None
+
+
+@pytest.mark.mul
+def test_train_heads(hopper_device):
+    if triton.__version__ != "3.6.0":
+        pytest.skip("training specialization requires Triton 3.6")
+    from flag_gems.runtime.backend._nvidia.hopper.ops.mul import try_train_head_mul
+
+    for trans in (False, True):
+        a = torch.randn(
+            (16, 1025, 64) if trans else (1025, 16, 64), device=hopper_device
+        )
+        if trans:
+            a = a.transpose(0, 1)
+        w = torch.randn((1025, 1, 64), device=a.device)
+        w = torch.nn.Parameter(w)
+        assert try_train_head_mul(a[:1023], w[:1023]) is None
+        for left, right in [(True, True), (False, True), (True, False)]:
+            a.requires_grad_(left)
+            w.requires_grad_(right)
+            y = flag_gems.mul(a, w)
+            ref_a, ref_w = utils.to_reference(a), utils.to_reference(w)
+            ref = ref_a * ref_w
+            params = [v for v in (a, w) if v.requires_grad]
+            refs = [v for v in (ref_a, ref_w) if v.requires_grad]
+            utils.gems_assert_equal(y, ref)
+            g = torch.randn((1025, 16, 128), device=a.device)[:, :, ::2]
+            for v, r in zip(
+                torch.autograd.grad(y, params, g),
+                torch.autograd.grad(ref, refs, utils.to_reference(g)),
+            ):
+                utils.gems_assert_close(v, r, torch.float32, reduce_dim=16)
