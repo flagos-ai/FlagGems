@@ -84,8 +84,8 @@ def test_sigmoid_fp64(name):
     if name == "sigmoid_":
         assert actual is inp
     assert actual[0].item() != actual[1].item()
-    torch.testing.assert_close(
-        actual.cpu(), expected, rtol=1e-15, atol=0, equal_nan=True
+    utils.gems_assert_close(
+        actual.cpu(), expected, torch.float64, rtol=1e-15, atol=0, equal_nan=True
     )
 
 
@@ -101,7 +101,7 @@ def test_sigmoid_backward_fp64():
     actual = flag_gems.sigmoid_backward(
         grad.to(flag_gems.device), output.to(flag_gems.device)
     )
-    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-15, atol=0)
+    utils.gems_assert_close(actual.cpu(), expected, torch.float64, rtol=1e-15, atol=0)
 
 
 @pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="T-Head FP32 sigmoid")
