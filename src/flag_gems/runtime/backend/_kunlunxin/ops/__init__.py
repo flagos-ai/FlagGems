@@ -215,6 +215,9 @@ from ._nested_tensor_from_mask_left_aligned import (  # noqa: F401
 from ._nested_tensor_from_tensor_list import _nested_tensor_from_tensor_list
 from ._nested_view_from_buffer_backward import _nested_view_from_buffer_backward
 from ._nested_view_from_buffer_copy import _nested_view_from_buffer_copy
+from ._nested_view_from_buffer_copy import (
+    _nested_view_from_buffer_copy as nested_view_from_buffer_copy,
+)
 from ._nested_view_from_jagged_copy import _nested_view_from_jagged_copy
 from ._new_zeros_with_same_feature_meta import _new_zeros_with_same_feature_meta
 from ._pack_padded_sequence import _pack_padded_sequence
@@ -2300,6 +2303,7 @@ __all__ = [
     "neg_",
     "negative",
     "negative_",
+    "nested_view_from_buffer_copy",
     "new_full",
     "new_ones",
     "new_zeros",
