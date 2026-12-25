@@ -17,11 +17,11 @@ import torch
 
 import flag_gems
 
-from . import base
+from . import base, utils
 
 
 def _input_fn(shape, dtype, device):
-    x = torch.randn(size=shape, dtype=dtype, device=device)
+    x = utils.randn(size=shape, dtype=dtype, device=device)
     if flag_gems.vendor_name == "mthreads":
         yield x.conj(),
     else:

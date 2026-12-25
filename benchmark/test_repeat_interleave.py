@@ -48,6 +48,7 @@ def repeat_interleave_self_int_input_fn(shape, dtype, device):
     yield inp, repeats,
 
 
+@pytest.mark.repeat_interleave
 @pytest.mark.repeat_interleave_self_int
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -78,6 +79,7 @@ def repeat_interleave_self_tensor_input_fn(shape, dtype, device):
 
 
 # @pytest.mark.skip(reason="This test case runs out of memory: issue #2674")
+@pytest.mark.repeat_interleave
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
@@ -106,6 +108,7 @@ def repeat_interleave_tensor_input_fn(shape, dtype, device):
 
 
 # @pytest.mark.skip(reason="This test case runs out of memory: issue #2674")
+@pytest.mark.repeat_interleave
 @pytest.mark.repeat_interleave_tensor
 def test_repeat_interleave_tensor():
     bench = RepeatInterleaveBenchmark(

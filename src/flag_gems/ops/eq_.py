@@ -30,17 +30,20 @@ def eq_func(x, y):
     # Compare in a dtype that does not discard information (fp32 rounds
     # integers above 2**24 and truncates fp64, so integer and fp64 operands
     # must stay in an exact type). The boolean result is then widened to
-    # float32: Triton's store path rejects int1/int8 -> fp8 casts, while
-    # float32 -> fp8 stores fine, so this keeps the in-place eq_ working
+    # float32 via tl.where: Triton's store path rejects int1/int8 -> fp8 casts,
+    # while float32 -> fp8 stores fine, so this keeps the in-place eq_ working
     # when the self tensor is a float8 tensor. 0.0/1.0 round-trip exactly
-    # through every destination dtype.
+    # through every destination dtype. tl.where is used instead of
+    # ``result.to(tl.float32)`` because a bfloat16 destination folds an
+    # int1 -> float32 -> bfloat16 chain into an int1 -> bfloat16 cast, which
+    # MACA's ConvertTritonGPUToLLVM lowers to an invalid llvm.uitofp.
     if x.dtype.is_fp64() or y.dtype.is_fp64():
         result = x.to(tl.float64) == y.to(tl.float64)
     elif x.dtype.is_floating() or y.dtype.is_floating():
         result = x.to(tl.float32) == y.to(tl.float32)
     else:
         result = x.to(tl.int64) == y.to(tl.int64)
-    return result.to(tl.float32)
+    return tl.where(result, 1.0, 0.0)
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
@@ -60,7 +63,7 @@ def eq_func_scalar(x, y):
         result = x.to(tl.float32) == y.to(tl.float32)
     else:
         result = x.to(tl.int64) == y.to(tl.int64)
-    return result.to(tl.float32)
+    return tl.where(result, 1.0, 0.0)
 
 
 def eq_(A, B):

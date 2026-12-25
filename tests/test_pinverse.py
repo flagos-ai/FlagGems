@@ -141,7 +141,12 @@ def test_pinverse_nonfinite(value, rcond):
             flag_gems.pinverse(inp, rcond=rcond)
         return
     ref_inp = utils.to_reference(inp)
-    if ref_inp.device.type == "cpu" and (torch.isnan(ref_inp).any() or rcond < 0):
+    # CPU pinverse (LAPACK SVD) maps an inf-containing matrix to zeros while
+    # device SVD propagates inf -> NaN; the two vendors differ for every
+    # non-finite input, not only NaN ones.
+    if ref_inp.device.type == "cpu" and (
+        not torch.isfinite(ref_inp).all() or rcond < 0
+    ):
         pytest.skip("CPU and CUDA SVD differ for this non-finite input")
     if flag_gems.vendor_name == "kunlunxin" and torch.isnan(ref_inp).any():
         pytest.skip(
@@ -171,7 +176,7 @@ def test_pinverse_invalid_input(shape, dtype):
         torch.complex128,
     ):
         pytest.skip("kunlunxin does not support FP64/COMPLEX128")
-    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp = utils.randn(shape, dtype=dtype, device=flag_gems.device)
     with pytest.raises(RuntimeError):
         flag_gems.pinverse(inp)
 
