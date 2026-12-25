@@ -381,6 +381,9 @@ def v_norm_kernel(
         if NEG2:
             # ord == -2: pow(x, -2) collapses large fp32 sums to 0 on this
             # backend; use the reciprocal-square form and gate the masked tail.
+            # The host sets NEG2 with `ord == -2`, which is also true for
+            # ord == -2.0 (Python numeric equality), so both forms share this
+            # mathematically identical path: (sum x^-2)^(-1/2) == 1/sqrt(sum).
             _sum += tl.where(mask, 1.0 / (a * a), 0.0)
         else:
             # Masked columns load as 0.0; for a negative order pow(0, ord) is
@@ -1014,11 +1017,16 @@ _TLE_NORM_DTYPE = {
     torch.float32: tl.float32,
 }
 
-# The single-row `tle.gpu` descriptor copy in `_tle_norm_row_kernel` raises a
-# device kernel exception on this XPU (status 719/299/721, "A kernel exception
-# has occurred") for flat `vector_norm(x, 2)` -- reproduced on (1, 2) fp16,
-# (1024,) and (65536,).  Keep the exact mask-free `_l2_flat` path instead.
-_TLE_FLAT_OK = False
+# Flat `vector_norm(x, 2)` TLE path: re-enabled after #11501/#11769 with the
+# crash fixed at its root (`_tle_norm_row_kernel` no longer prefetches a
+# single-row descriptor copy starting at offset N, the past-the-end copy that
+# faulted on #11501's (1024,) / (65536,) single-row shapes and reproduces here
+# for n=32768/65536/131072 fp32). The 16-byte TMA stride alignment
+# checks for every descriptor remain (an unaligned (1, n) fp16 descriptor such
+# as (1, 2) is the other #11501 repro), n < 64 bails out to the plain chunked
+# kernel, and `_tle_flat_safe` still disables the path for the process if the
+# TLE kernel fails to compile ("make_range is not legalised", #11769).
+_TLE_FLAT_OK = True
 
 # Flat all-dims L2 sizes handled by the single-launch [1, n] TLE path (one
 # program, YBLOCK <= 32768 lanes): below this the whole tensor streams through
@@ -1143,12 +1151,35 @@ if _TLE_GPU_OK:
                 v = v * v
             acc += tl.sum(v, 1)
         else:
-            for coff in tl.range(0, N, YBLOCK, num_stages=NS):
-                tle.gpu.copy(a_desc, a_lmem, [XBLOCK, YBLOCK], [row_off, coff])
+            if XBLOCK == 1:
+                # Peel the last full tile out of the pipelined loop for the
+                # single-row calls: with `tl.range(..., num_stages=NS)` over
+                # the full `N` the software pipeline prefetches one tile past
+                # the last iteration, building a descriptor copy that starts at
+                # offset N (exactly the tensor end), which faults on XPU
+                # (e.g. flat n=32768/65536/131072 fp32, #11501). Iterating to
+                # `N - YBLOCK` keeps every prefetch/copy offset < N; the peeled
+                # tile is copied once at the end (no clamping needed). The
+                # multi-row phase-1 tiles keep the plain pipelined loop.
+                n_last = N - YBLOCK
+                for coff in tl.range(0, n_last, YBLOCK, num_stages=NS):
+                    tle.gpu.copy(a_desc, a_lmem, [XBLOCK, YBLOCK], [row_off, coff])
+                    v = tl.load(a_ptrs).to(tl.float32)
+                    if SQUARE:
+                        v = v * v
+                    acc += tl.sum(v, 1)
+                tle.gpu.copy(a_desc, a_lmem, [XBLOCK, YBLOCK], [row_off, n_last])
                 v = tl.load(a_ptrs).to(tl.float32)
                 if SQUARE:
                     v = v * v
                 acc += tl.sum(v, 1)
+            else:
+                for coff in tl.range(0, N, YBLOCK, num_stages=NS):
+                    tle.gpu.copy(a_desc, a_lmem, [XBLOCK, YBLOCK], [row_off, coff])
+                    v = tl.load(a_ptrs).to(tl.float32)
+                    if SQUARE:
+                        v = v * v
+                    acc += tl.sum(v, 1)
         if SQ_ONLY:
             nrm = acc
         else:
@@ -1234,8 +1265,8 @@ def _tle_flat(x, out, dtype):
     Small tensors (n <= _TLE_FLAT_SINGLE_MAX) are one program ([1, n] view,
     XBLOCK=1: square, reduce, sqrt, store) -- a single launch.  Larger tensors
     use the row-reduce then one scalarising pass:
-      n = R * 4096 + r
-    1. (R, 4096) per-row sum of squares  -> f32 sq[R]       (full pipelined tiles)
+      n = R * ncols + r   (ncols = min(4096, max(512, n // 4096 pow2 floor)))
+    1. (R, ncols) per-row sum of squares -> f32 sq[R]       (full pipelined tiles)
     2. (1, r)    sum of squares (r tail) -> f32 sq[R]       (single row, zero-fill)
     3. (1, R(+1)) sum of squares, sqrt   -> out             (XBLOCK=1: the
        accumulation must be exact over EVERY row of phase-1, so the row axis
@@ -1252,6 +1283,10 @@ def _tle_flat(x, out, dtype):
     if dtype != x.dtype:
         return False
     n = x.numel()
+    if n < 64:
+        # Very small flat sizes do not need the descriptor path; the exact
+        # chunked kernel with a >= 64-lane vector handles them.
+        return False
     # A (1, n) TMA descriptor requires the outer stride to be 16-byte aligned.
     elem_bytes = x.element_size()
     if n <= _TLE_FLAT_SINGLE_MAX and (n * elem_bytes) % 16 != 0:
@@ -1927,6 +1962,9 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
                         buffer_size_limit=2048,
                     )
             else:
+                # NEG2 is a compile-time flag: `ord == -2` is true for both
+                # the integer -2 and the float -2.0, so both use the exact
+                # reciprocal-square path above.
                 v_norm_kernel[grid](
                     x, out, M, N, ord, NEG2=(ord == -2), isCloseUnrollControl=True
                 )

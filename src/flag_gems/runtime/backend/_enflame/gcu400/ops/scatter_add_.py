@@ -21,6 +21,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.scatter_add import _scatter_autograd
 from flag_gems.utils import dim_compress
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer
@@ -640,10 +641,7 @@ def scatter_add_(x, dim, index, src):
         return scatter_add_0(x, dim, index, src)
 
 
-def scatter_add(inp, dim, index, src):
-    """Non-in-place scatter_add: prefer the single-kernel one-hot write, else clone and go in place."""
-    logger.debug("GEMS_ENFLAME_GCU400 SCATTER_ADD")
-
+def _scatter_add_forward(inp, dim, index, src):
     src_view = src.as_strided(index.shape, src.stride())
     if is_last_dim_flat(inp, dim, index, src_view):
         width = index.shape[-1]
@@ -661,3 +659,18 @@ def scatter_add(inp, dim, index, src):
     out = inp.clone()
     scatter_add_(out, dim, index, src)
     return out
+
+
+def _scatter_add_invoke(inputs, p):
+    inp, src = inputs
+    return _scatter_add_forward(inp, p["dim"], p["index"], src)
+
+
+def scatter_add(inp, dim, index, src):
+    """Non-in-place scatter_add: prefer the single-kernel one-hot write, else clone and go in place."""
+    logger.debug("GEMS_ENFLAME_GCU400 SCATTER_ADD")
+    return _scatter_autograd(
+        [inp, src],
+        {"dim": dim, "index": index},
+        invoke=_scatter_add_invoke,
+    )

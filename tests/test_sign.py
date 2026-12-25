@@ -29,7 +29,11 @@ _INT_REF_UNSUPPORTED = (torch.int8, torch.uint8, torch.int16, torch.int32, torch
 
 
 def _skip_if_device_ref_int(dtype):
-    if not cfg.TO_CPU and dtype in _INT_REF_UNSUPPORTED:
+    if (
+        flag_gems.vendor_name != "ascend"
+        and not cfg.TO_CPU
+        and dtype in _INT_REF_UNSUPPORTED
+    ):
         pytest.skip(
             f"XPU device reference does not implement sign for {dtype}; "
             "run with --ref=cpu"
@@ -69,6 +73,14 @@ def _make_input(shape, dtype):
 
 
 def _to_reference(inp):
+    # aclnnSign on 910B rejects narrow integers. Keep the candidate on
+    # Ascend and exercise all of these inputs against CPU ATen.
+    if flag_gems.vendor_name == "ascend" and inp.dtype in (
+        torch.int8,
+        torch.uint8,
+        torch.int16,
+    ):
+        return inp.cpu()
     if (
         flag_gems.vendor_name == "enflame"
         and not utils.TO_CPU
@@ -125,7 +137,7 @@ def _sign_assert_unchanged(tensor, snapshot, *, values=True):
     metadata, payload = _sign_snapshot(tensor)
     assert metadata == snapshot[0]
     if values:
-        assert torch.equal(payload, snapshot[1])
+        utils.gems_assert_equal(payload, snapshot[1])
 
 
 def _call_sign_checked(operator, inp, *, out=None):
@@ -241,10 +253,12 @@ def test_sign(dtype, shape):
 
 @pytest.mark.sign_out
 @pytest.mark.parametrize("dtype,shape", SIGN_CASES)
-def test_sign_out(dtype, shape):
+def test_sign_out(dtype, shape, caplog):
     inp = _make_input(shape, dtype)
     out = torch.empty_like(inp)
-    _assert_matches_torch(inp, out)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.sign_out)):
+        _assert_matches_torch(inp, out)
+    assert f"{utils.gems_log_prefix(flag_gems.sign_out)} SIGN_OUT" in caplog.text
 
 
 @pytest.mark.sign_
@@ -641,3 +655,287 @@ def test_sign_rejects_complex():
     inp = torch.tensor([1 + 1j, 2 + 2j], dtype=torch.complex64, device=flag_gems.device)
     with pytest.raises(NotImplementedError):
         _call_sign_checked("sign", inp)
+
+
+@pytest.mark.sign_out
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_sign_out_special_values(dtype):
+    subnormal = torch.finfo(dtype).tiny * torch.finfo(dtype).eps
+    cpu = torch.tensor(
+        [
+            -float("nan"),
+            -float("inf"),
+            -1.0,
+            -subnormal,
+            -0.0,
+            0.0,
+            subnormal,
+            1.0,
+            float("inf"),
+            float("nan"),
+        ],
+        dtype=dtype,
+        device="cpu",
+    )
+    inp = cpu.to(flag_gems.device)
+    out = torch.empty_like(inp)
+    result = _call_sign_checked("sign_out", inp, out=out)
+    expected = torch.sign(cpu)
+    utils.gems_assert_equal(result, expected, equal_nan=False)
+    utils.gems_assert_equal(torch.signbit(result.cpu()), torch.signbit(expected))
+
+
+@pytest.mark.sign_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="checks Ascend wide integer lowering"
+)
+def test_sign_out_ascend_int64_extremes():
+    cpu = torch.tensor(
+        [-(2**63), -(2**32), -1, 0, 1, 2**32, 2**63 - 1],
+        dtype=torch.int64,
+    )
+    inp = cpu.to(flag_gems.device)
+    out = torch.empty_like(inp)
+    result = _call_sign_checked("sign_out", inp, out=out)
+    utils.gems_assert_equal(result, torch.sign(cpu), equal_nan=False)
+
+
+@pytest.mark.sign_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="checks Ascend dynamic shape coverage"
+)
+def test_sign_out_ascend_dynamic_shapes(caplog):
+    shapes = [(), (0, 5), (1023,), (1024,), (1025,), (7, 19), (2, 5, 13, 7)]
+    assert "_ascend.ops.sign_out" in flag_gems.sign_out.__module__
+    for shape in shapes:
+        inp = _make_input(shape, torch.float32)
+        expected = torch.sign(inp.cpu())
+        out = torch.empty_like(inp)
+        caplog.clear()
+        with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.sign_out)):
+            _call_sign_checked("sign_out", inp, out=out)
+        assert f"{utils.gems_log_prefix(flag_gems.sign_out)} SIGN_OUT" in caplog.text
+        utils.gems_assert_equal(out, expected, equal_nan=False)
+
+
+@pytest.mark.sign_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="checks the Ascend strided write path"
+)
+def test_sign_out_ascend_strides_and_alias():
+    cpu = torch.arange(-41, 42, dtype=torch.int32).reshape(1, 83).expand(37, 83)
+    inp = cpu[:1].to(flag_gems.device).expand_as(cpu)
+    backing = torch.full((83, 74), -13, dtype=inp.dtype, device=inp.device)
+    out = backing[:, ::2].t()
+    result = _call_sign_checked("sign_out", inp, out=out)
+    expected = torch.sign(cpu)
+    utils.gems_assert_equal(result, expected, equal_nan=False)
+    utils.gems_assert_equal(
+        backing[:, 1::2].cpu(), torch.full((83, 37), -13, dtype=cpu.dtype)
+    )
+
+    src = torch.arange(-1535, 1536, dtype=cpu.dtype).reshape(83, 37)
+    alias_backing = torch.empty_like(backing, device="cpu")
+    alias_backing[:, ::2].copy_(src)
+    alias_backing[:, 1::2].fill_(-13)
+    alias_backing = alias_backing.to(inp.device)
+    aliased = alias_backing[:, ::2].t()
+    same_view = aliased.view_as(aliased)
+    result = _call_sign_checked("sign_out", aliased, out=same_view)
+    utils.gems_assert_equal(result, torch.sign(src.t()), equal_nan=False)
+    utils.gems_assert_equal(
+        alias_backing[:, 1::2],
+        torch.full((83, 37), -13, dtype=cpu.dtype),
+        equal_nan=False,
+    )
+
+
+@pytest.mark.sign_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="checks dense Ascend alias dispatch"
+)
+@pytest.mark.parametrize("transpose", [False, True])
+def test_sign_out_ascend_dense_alias(transpose):
+    cpu = torch.arange(-2048, 2048, dtype=torch.int32).reshape(8, 512)
+    inp = cpu.to(flag_gems.device)
+    if transpose:
+        cpu, inp = cpu.t(), inp.t()
+    result = _call_sign_checked("sign_out", inp, out=inp)
+    utils.gems_assert_equal(result, torch.sign(cpu), equal_nan=False)
+
+
+@pytest.mark.sign_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="checks overlap validation in Ascend"
+)
+def test_sign_out_ascend_rejects_partial_overlap():
+    inp = _make_input((129,), torch.float32)
+    ref = inp.cpu()
+    with pytest.raises(RuntimeError, match="a single memory location"):
+        torch.sign(ref[:-1], out=ref[1:])
+    with pytest.raises(RuntimeError, match="a single memory location"):
+        _call_sign_checked("sign_out", inp[:-1], out=inp[1:])
+
+
+@pytest.mark.sign_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="checks Ascend narrow strided loads"
+)
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.float16, torch.bfloat16, torch.int16, torch.int8, torch.uint8, torch.bool],
+)
+def test_sign_out_ascend_narrow_strides(dtype):
+    data = torch.arange(-128, 129, dtype=torch.int32).repeat(37, 1).to(dtype)
+    source = torch.zeros((37, 514), dtype=dtype)
+    source[:, ::2] = data
+    inp = source.to(flag_gems.device)[:, ::2]
+    sentinel = 1 if dtype == torch.bool else 9
+    store = torch.full(source.shape, sentinel, dtype=dtype, device=inp.device)
+    out = store[:, 1::2]
+    result = _call_sign_checked("sign_out", inp, out=out)
+    utils.gems_assert_equal(result, torch.sign(data), equal_nan=False)
+    utils.gems_assert_equal(
+        store[:, ::2], torch.full(data.shape, sentinel, dtype=dtype), equal_nan=False
+    )
+
+
+@pytest.mark.sign_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="checks tiled Ascend layout paths"
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("layout", ["transpose_in", "transpose_out", "broadcast"])
+def test_sign_out_ascend_2d_tiles(dtype, layout):
+    rows, cols = 65, 273
+    cpu = torch.randn((rows, cols), dtype=dtype)
+    if layout == "transpose_in":
+        inp = cpu.t().contiguous().to(flag_gems.device).t()
+    elif layout == "broadcast":
+        cpu = cpu[:1].expand_as(cpu)
+        inp = cpu[:1].to(flag_gems.device).expand_as(cpu)
+    else:
+        inp = cpu.to(flag_gems.device)
+    out = (
+        torch.empty((cols, rows), dtype=dtype, device=inp.device).t()
+        if layout == "transpose_out"
+        else torch.empty(cpu.shape, dtype=dtype, device=inp.device)
+    )
+    result = _call_sign_checked("sign_out", inp, out=out)
+    utils.gems_assert_equal(result, torch.sign(cpu), equal_nan=False)
+
+
+@pytest.mark.sign_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="checks Ascend lazy negative views"
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("alias", [False, True])
+def test_sign_out_ascend_negative_view_signed_zero(dtype, alias):
+    cpu = torch.tensor([-float("nan"), -3.0, -0.0, 0.0, 7.0, float("inf")], dtype=dtype)
+    inp = cpu.to(flag_gems.device)._neg_view()
+    out = inp if alias else torch.empty_like(inp)._neg_view()
+    assert out.is_neg()
+    result = _call_sign_checked("sign_out", inp, out=out)
+    ref = torch.sign(-cpu)
+    utils.gems_assert_equal(result, ref, equal_nan=False)
+    utils.gems_assert_equal(
+        torch.signbit(result._neg_view().cpu()), torch.signbit(-ref)
+    )
+
+
+@pytest.mark.sign_out
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend strided tiles")
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "rows, cols, step_in, step_out, pad",
+    [
+        (47, 113, 3, 5, 1),
+        (65, 257, 2, 2, 0),
+        (32, 513, 1, 3, 5),
+        (9, 127, 7, 1, 3),
+        (3, 1, 2, 3, 0),
+    ],
+)
+def test_sign_out_ascend_sliced_storage(dtype, rows, cols, step_in, step_out, pad):
+    """Check both storage offsets, trailing padding and every gap in out."""
+    cpu = torch.randn((rows, cols * step_in + pad), dtype=dtype)
+    src = cpu.to(flag_gems.device)
+    inp = src[:, step_in - 1 : cols * step_in : step_in]
+    expected = torch.full((rows, cols * step_out + pad), -7, dtype=dtype)
+    storage = expected.to(flag_gems.device)
+    sl = slice(step_out - 1, cols * step_out, step_out)
+    out = storage[:, sl]
+    torch.sign(cpu[:, step_in - 1 : cols * step_in : step_in], out=expected[:, sl])
+    _call_sign_checked("sign_out", inp, out=out)
+    utils.gems_assert_equal(storage, expected)
+    utils.gems_assert_equal(src, cpu)
+
+
+@pytest.mark.sign_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend output validation"
+)
+def test_sign_out_ascend_rejects_expanded_output():
+    """An expanded destination must fail before any write."""
+    inp = _make_input((7, 9), torch.float32)
+    out = torch.zeros_like(inp[:1]).expand_as(inp)
+    with pytest.raises(RuntimeError, match="single memory location"):
+        torch.sign(inp.cpu(), out=out[:1].cpu().expand_as(inp))
+    with pytest.raises(RuntimeError, match="single memory location"):
+        _call_sign_checked("sign_out", inp, out=out)
+
+
+@pytest.mark.sign_out
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend output resize")
+@pytest.mark.parametrize("n", [5, 32, 33])
+@pytest.mark.parametrize("view", ["short", "same_start", "reshape", "expanded"])
+def test_sign_out_ascend_rejects_overlap_before_resize(n, view):
+    def output(buf):
+        if view == "short":
+            return buf[1:2]
+        if view == "same_start":
+            return buf[:1]
+        if view == "expanded":
+            return buf[1:2].expand(2)
+        rows = 4 if n % 4 == 0 else 1
+        return buf[1 : n + 1].view(rows, -1)
+
+    cpu = torch.arange(n + 2, dtype=torch.float32) - 14
+    buf = cpu.to(flag_gems.device)
+    out = output(buf)
+    version = out._version
+    with pytest.raises(RuntimeError, match="single memory location"):
+        torch.sign(cpu[:n], out=output(cpu))
+    with pytest.raises(RuntimeError, match="single memory location"):
+        _call_sign_checked("sign_out", buf[:n], out=out)
+    assert out._version == version
+    utils.gems_assert_equal(buf, cpu, equal_nan=False)
+
+
+@pytest.mark.sign_out
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend output resize")
+@pytest.mark.parametrize("n", [5, 32, 33])
+@pytest.mark.parametrize(
+    "src, dst, size",
+    [
+        (0, 1, 0),  # Empty view grows into the input.
+        (0, 0, 0),  # Same address after resize.
+        (2, 0, 1),  # A disjoint nonempty view grows into the input.
+        (0, -1, 1),  # Same storage, still disjoint after resize.
+    ],
+)
+def test_sign_out_ascend_resize_shared_storage(n, src, dst, size):
+    if dst == -1:
+        dst = n + 1
+    cpu = torch.arange(2 * n + 2, dtype=torch.float32) - 14
+    buf = cpu.to(flag_gems.device)
+    inp = buf[src : src + n]
+    out = buf[dst : dst + size]
+    expected = cpu.clone()
+    # Keep the reference independent of writes to the overlapping storage.
+    expected[dst : dst + n] = torch.sign(cpu[src : src + n].clone())
+    result = _call_sign_checked("sign_out", inp, out=out)
+    assert result.data_ptr() == buf[dst:].data_ptr()
+    utils.gems_assert_equal(result, expected[dst : dst + n], equal_nan=False)
+    utils.gems_assert_equal(buf, expected, equal_nan=False)
