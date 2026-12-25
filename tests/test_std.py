@@ -39,6 +39,17 @@ random.seed(time.time() // 100)
 
 
 @pytest.mark.std
+def test_std_leading_axis_uneven_partials():
+    source = (torch.arange(4099 * 13).reshape(4099, 13) % 31).float()
+    # A large constant column must survive the padded tail without 0 * inf.
+    source[:, 0] = float(2**70)
+    source[-1, 1] = 1024.0
+    expected = torch.std(source, dim=0, correction=1)
+    actual = flag_gems.std(source.to(flag_gems.device), dim=0, correction=1)
+    utils.gems_assert_close(actual, expected, torch.float32, atol=1e-5)
+
+
+@pytest.mark.std
 @pytest.mark.parametrize("shape", utils.REDUCTION_SHAPES)
 @pytest.mark.parametrize("dim", DIMS_LIST + [None])
 @pytest.mark.parametrize("correction", CORRECTION)
@@ -80,6 +91,152 @@ def test_std(shape, dim, correction, keepdim, dtype):
     ref_out = torch.std(ref_inp, dim=dim, correction=correction, keepdim=keepdim)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.std
+@pytest.mark.parametrize(
+    "values,dtype,correction",
+    [
+        ([9999.0, 10001.0], torch.float32, 1),
+        ([400.0, -400.0], torch.float16, 0),
+        ([1.0, 2.0], torch.float32, 3),
+        ([1.0, 1.0], torch.float32, 3),
+        ([float("inf")], torch.float32, 0),
+        ([float("nan"), 1.0], torch.float32, 0),
+    ],
+)
+def test_operator_contract_std_cancellation_and_correction(values, dtype, correction):
+    x_ref = torch.tensor(values, dtype=dtype)
+    expected = torch.std(x_ref, correction=correction)
+    actual = flag_gems.std(x_ref.to(flag_gems.device), correction=correction)
+    utils.gems_assert_close(actual.cpu(), expected, dtype, equal_nan=True, atol=1e-5)
+
+
+@pytest.mark.std
+@pytest.mark.skipif(not utils.fp64_is_supported, reason="Backend has no FP64")
+@pytest.mark.parametrize("dim", [None, 0, 1, [0, 1], []])
+def test_operator_contract_std_strided_fp64(dim):
+    x_ref = (torch.arange(34, dtype=torch.float64).reshape(2, 17) % 3 + 1e10).T
+    x = x_ref.T.to(flag_gems.device).T
+    expected = torch.std(x_ref, dim=dim, keepdim=True)
+    actual = flag_gems.std(x, dim=dim, keepdim=True)
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype == torch.float64
+    utils.gems_assert_close(
+        actual.cpu(),
+        expected,
+        torch.float64,
+        equal_nan=True,
+        torch_tolerances=(1e-5, 1e-5),
+    )
+
+
+@pytest.mark.std
+@pytest.mark.parametrize(
+    "shape, dim", [((4099,), None), ((3, 257), 1), ((3, 5, 257), (1, 2))]
+)
+def test_std_constant_non_power_of_two_count(shape, dim):
+    source = torch.full(shape, -float(2**70), dtype=torch.float32)
+    expected = torch.std(source, dim=dim, correction=1)
+    actual = flag_gems.std(source.to(flag_gems.device), dim=dim, correction=1)
+    utils.gems_assert_equal(actual, expected)
+
+
+@pytest.mark.std
+@pytest.mark.parametrize("size", [1, 1025, 4097])
+def test_std_welford_empty_partial_identity(size, dispatch_through_gems):
+    # The square of this finite value overflows FP32. The variance
+    # of a constant input is still zero, including a padded final partial.
+    source = torch.full((size,), float(2**70), dtype=torch.float32)
+    expected = torch.ops.aten.std.correction(source, correction=0)
+    x = source.to(flag_gems.device)
+    with dispatch_through_gems("std", "std.correction"):
+        actual = torch.ops.aten.std.correction(x, correction=0)
+    utils.gems_assert_equal(actual, expected)
+
+
+@pytest.mark.std
+@pytest.mark.parametrize(
+    "shape,dim", [((2, 0, 3), [1]), ((0, 2, 3), [1]), ((0,), None), ((), None)]
+)
+def test_operator_contract_std_empty_and_scalar(shape, dim):
+    x_ref = torch.ones(shape)
+    expected = torch.std(x_ref, dim=dim, keepdim=True)
+    actual = flag_gems.std(x_ref.to(flag_gems.device), dim=dim, keepdim=True)
+    utils.gems_assert_close(
+        actual.cpu(),
+        expected,
+        x_ref.dtype,
+        equal_nan=True,
+        atol=1e-5,
+    )
+
+
+@pytest.mark.std
+@pytest.mark.parametrize("dim", [-1, [-1, 0], []])
+def test_std_normalizes_dims(dim):
+    source = torch.arange(60, dtype=torch.float32).reshape(3, 4, 5).transpose(0, 1)
+    expected = torch.std(source, dim=dim, correction=0, keepdim=True)
+    actual = flag_gems.std(
+        source.to(flag_gems.device), dim=dim, correction=0, keepdim=True
+    )
+    utils.gems_assert_close(actual, expected, torch.float32, atol=1e-5)
+
+
+@pytest.mark.std
+@pytest.mark.parametrize(
+    "dim,error,message",
+    [
+        (3, IndexError, "Dimension out of range"),
+        (-4, IndexError, "Dimension out of range"),
+        ([-1, 2], RuntimeError, "appears multiple times"),
+    ],
+)
+def test_std_host_rejects_invalid_dims(dim, error, message):
+    from flag_gems.ops.std import std
+
+    with pytest.raises(error, match=message):
+        std(torch.ones((2, 3, 4), device="cpu"), dim=dim)
+
+
+@pytest.mark.std
+@pytest.mark.parametrize(
+    "dtype,error,message",
+    [
+        (torch.bool, RuntimeError, "support floating point and complex dtypes"),
+        (torch.int32, RuntimeError, "support floating point and complex dtypes"),
+        (torch.float8_e4m3fn, RuntimeError, "Unsupported dtype"),
+        (torch.float8_e5m2, RuntimeError, "Unsupported dtype"),
+        (torch.complex64, NotImplementedError, "complex input is not supported"),
+    ],
+)
+def test_std_host_rejects_unsupported_dtype(dtype, error, message):
+    from flag_gems.ops.std import std
+
+    source = torch.empty((2, 3), dtype=dtype, device="cpu")
+    with pytest.raises(error, match=message) as caught:
+        std(source)
+    if dtype in (torch.bool, torch.int32):
+        with pytest.raises(RuntimeError) as native:
+            torch.std(source)
+        assert str(caught.value) == str(native.value)
+
+
+@pytest.mark.std
+@pytest.mark.parametrize("layout", ["inner", "outer", "multi_dim"])
+def test_std_preserves_nonfinite_variance_for_dim_correction(layout):
+    source = torch.tensor(
+        [[1.0, 2.0], [1.0, 1.0], [float("inf"), 1.0], [float("nan"), 1.0]]
+    )
+    if layout == "outer":
+        source, dim = source.T, 0
+    elif layout == "multi_dim":
+        source, dim = source.reshape((4, 1, 2)), [1, 2]
+    else:
+        dim = -1
+    ref = torch.std(source, dim=dim, correction=3)
+    got = flag_gems.std(source.to(flag_gems.device), dim=dim, correction=3)
+    utils.gems_assert_equal(got, ref, equal_nan=True)
 
 
 @pytest.mark.std
