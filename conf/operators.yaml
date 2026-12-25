@@ -236,7 +236,8 @@ ops:
   - alpha: '5.5'
 - id: _index_put_impl_
   description: An internal C++ function that handles the heavy lifting for placing
-    values into a tensor at specific indices.
+    values into a tensor at specific indices. The same ATen operator was registered
+    as index_put_impl_ in beta 5.3; this canonical exported ID is registered in 5.6.
   for:
   - _index_put_impl_
   labels:
@@ -244,7 +245,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - beta: '5.3'
+  - beta: '5.6'
 - id: _indices
   description: Returns the coordinate (indices) tensor of a sparse COO tensor as a
     zero-copy alias of the internal indices storage, shaped (sparse_dim, nnz).
