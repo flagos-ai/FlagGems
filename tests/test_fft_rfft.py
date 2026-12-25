@@ -124,6 +124,7 @@ def test_fft_rfft(case):
         # MACA's device fft_rfft float64 disagrees with the CPU ATen kernel on
         # some transform lengths (measured on the n=12 truncation); compare
         # against the CPU oracle when the device reference is unreliable.
+        ref_inp = ref_inp.cpu()
     if flag_gems.vendor_name == "ascend":
         # Ascend aclnnIsClose does not implement complex64; compute the
         # reference on CPU so the comparison stays on CPU.
