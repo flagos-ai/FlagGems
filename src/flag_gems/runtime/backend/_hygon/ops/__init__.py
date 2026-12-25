@@ -212,6 +212,7 @@ from .avg_pool3d_backward import avg_pool3d_backward
 from .baddbmm import baddbmm, baddbmm_out
 from .baddbmm_ import baddbmm_
 from .beam_search_score import beam_search_score
+from .binary_cross_entropy import binary_cross_entropy
 from .binary_cross_entropy_backward import binary_cross_entropy_backward
 from .block_diag import block_diag
 from .bmm import bmm, bmm_out
@@ -598,6 +599,7 @@ __all__ = [
     "baddbmm_",
     "baddbmm_out",
     "beam_search_score",
+    "binary_cross_entropy",
     "binary_cross_entropy_backward",
     "block_diag",
     "bmm",
