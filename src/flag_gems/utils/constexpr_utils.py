@@ -12,25 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tuple constexprs in kernels: the older Triton wraps them, Triton 3.8 passes a plain tuple."""
+"""How a kernel reads the element of a tuple given to it as a `tl.constexpr`:
 
-import triton
+    size = shape[axis] if PLAIN_TUPLE_CONSTEXPR else shape.value[axis]
+
+Triton 3.8 hands such a tuple to the kernel as a plain tuple, the earlier
+versions wrap it in `tl.constexpr`, which not every one of them can subscript
+(Triton 3.0 and 3.2 cannot).
+
+The read is written out at each place and does not go through a function: a
+kernel before Triton 3.5 rejects the call of a plain function, and the call of
+a jit function hands back a value of run time, while the element is a constant
+of compile time wherever the kernel reads it.
+"""
+
 import triton.language as tl
 
 from flag_gems.utils.triton_version_utils import _triton_version_at_least
 
-# A kernel reads a wrapped tuple through `.value`, as the vendor forks of the older Triton need.
 PLAIN_TUPLE_CONSTEXPR = tl.constexpr(_triton_version_at_least(3, 8))
-
-
-def tuple_at(t, i):
-    """The element ``i`` of a tuple constexpr, a constant of compile time on every supported Triton.
-
-    The tuple reaches the function wrapped or plain, so the wrapped one is unwrapped first.
-    """
-    return getattr(t, "value", t)[i]
-
-
-if hasattr(triton, "constexpr_function"):
-    # From Triton 3.5 a kernel no longer calls a plain function: this one is evaluated at compile time.
-    tuple_at = triton.constexpr_function(tuple_at)

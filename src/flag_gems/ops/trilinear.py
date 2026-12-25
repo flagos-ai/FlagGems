@@ -26,7 +26,7 @@ from flag_gems.ops.copy import copy_
 from flag_gems.ops.sum import sum_dim
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
-from flag_gems.utils.constexpr_utils import tuple_at
+from flag_gems.utils.constexpr_utils import PLAIN_TUPLE_CONSTEXPR
 
 logger = logging.getLogger(__name__)
 
@@ -70,9 +70,11 @@ def trilinear_kernel(
 def _linear_offset(index, shape: tl.constexpr, strides: tl.constexpr):
     offset = 0
     for dim in tl.static_range(len(shape) - 1, -1, -1):
-        coord = index % tuple_at(shape, dim)
-        index //= tuple_at(shape, dim)
-        offset += coord * tuple_at(strides, dim)
+        coord = index % (shape[dim] if PLAIN_TUPLE_CONSTEXPR else shape.value[dim])
+        index //= shape[dim] if PLAIN_TUPLE_CONSTEXPR else shape.value[dim]
+        offset += coord * (
+            strides[dim] if PLAIN_TUPLE_CONSTEXPR else strides.value[dim]
+        )
     return offset
 
 
@@ -102,10 +104,21 @@ def _trilinear_grad_one(
     if pid < n_elements:
         output_offset = 0
         for dim in tl.static_range(len(target_shape)):
-            output_coord = (pid // tuple_at(target_divs, dim)) % tuple_at(
-                target_shape, dim
+            output_coord = (
+                pid
+                // (
+                    target_divs[dim]
+                    if PLAIN_TUPLE_CONSTEXPR
+                    else target_divs.value[dim]
+                )
+            ) % (
+                target_shape[dim] if PLAIN_TUPLE_CONSTEXPR else target_shape.value[dim]
             )
-            output_offset += output_coord * tuple_at(output_strides, dim)
+            output_offset += output_coord * (
+                output_strides[dim]
+                if PLAIN_TUPLE_CONSTEXPR
+                else output_strides.value[dim]
+            )
 
         # ATen unrolls axis 1 in its backward contraction. A reduction on
         # that axis rounds each partial product and each running sum.
@@ -123,16 +136,46 @@ def _trilinear_grad_one(
             grad_offset = tl.zeros((STEP,), dtype=tl.int64)
 
             for dim in tl.static_range(len(fixed_divs)):
-                fixed_coord = (pid // tuple_at(fixed_divs, dim)) % tuple_at(
-                    fixed_sizes, dim
+                fixed_coord = (
+                    pid
+                    // (
+                        fixed_divs[dim]
+                        if PLAIN_TUPLE_CONSTEXPR
+                        else fixed_divs.value[dim]
+                    )
+                ) % (
+                    fixed_sizes[dim]
+                    if PLAIN_TUPLE_CONSTEXPR
+                    else fixed_sizes.value[dim]
                 )
                 reduction_coord = (
-                    reduction_index // tuple_at(reduction_divs, dim)
-                ) % tuple_at(reduction_sizes, dim)
+                    reduction_index
+                    // (
+                        reduction_divs[dim]
+                        if PLAIN_TUPLE_CONSTEXPR
+                        else reduction_divs.value[dim]
+                    )
+                ) % (
+                    reduction_sizes[dim]
+                    if PLAIN_TUPLE_CONSTEXPR
+                    else reduction_sizes.value[dim]
+                )
                 common_coord = fixed_coord + reduction_coord
-                other1_offset += common_coord * tuple_at(other1_strides, dim)
-                other2_offset += common_coord * tuple_at(other2_strides, dim)
-                grad_offset += common_coord * tuple_at(grad_strides, dim)
+                other1_offset += common_coord * (
+                    other1_strides[dim]
+                    if PLAIN_TUPLE_CONSTEXPR
+                    else other1_strides.value[dim]
+                )
+                other2_offset += common_coord * (
+                    other2_strides[dim]
+                    if PLAIN_TUPLE_CONSTEXPR
+                    else other2_strides.value[dim]
+                )
+                grad_offset += common_coord * (
+                    grad_strides[dim]
+                    if PLAIN_TUPLE_CONSTEXPR
+                    else grad_strides.value[dim]
+                )
 
             grad = tl.load(grad_output_ptr + grad_offset, mask=mask, other=0.0)
             other1 = tl.load(other1_ptr + other1_offset, mask=mask, other=0.0)

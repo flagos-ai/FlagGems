@@ -22,7 +22,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
-from flag_gems.utils.constexpr_utils import tuple_at
+from flag_gems.utils.constexpr_utils import PLAIN_TUPLE_CONSTEXPR
 
 atan2 = tl_extra_shim.atan2
 
@@ -33,9 +33,15 @@ logger = logging.getLogger(__name__)
 def _logical_offset(linear, shapes: tl.constexpr, strides: tl.constexpr):
     offset = linear * 0
     for axis in tl.static_range(len(shapes) - 1, -1, -1):
-        coordinate = linear % tuple_at(shapes, axis)
-        linear = linear // tuple_at(shapes, axis)
-        offset += coordinate * tuple_at(strides, axis)
+        coordinate = linear % (
+            shapes[axis] if PLAIN_TUPLE_CONSTEXPR else shapes.value[axis]
+        )
+        linear = linear // (
+            shapes[axis] if PLAIN_TUPLE_CONSTEXPR else shapes.value[axis]
+        )
+        offset += coordinate * (
+            strides[axis] if PLAIN_TUPLE_CONSTEXPR else strides.value[axis]
+        )
     return offset
 
 

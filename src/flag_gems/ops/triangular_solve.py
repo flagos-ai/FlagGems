@@ -22,7 +22,7 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.utils import libentry
-from flag_gems.utils.constexpr_utils import PLAIN_TUPLE_CONSTEXPR, tuple_at
+from flag_gems.utils.constexpr_utils import PLAIN_TUPLE_CONSTEXPR
 
 logger = logging.getLogger(__name__)
 _warned = False
@@ -49,26 +49,34 @@ def _copy_matrix_kernel(
     src_offset = tl.full((), 0, tl.int64)
     dst_offset = tl.full((), 0, tl.int64)
     for dim in tl.static_range(len(BATCH) - 1, -1, -1):
-        coordinate = batch % tuple_at(BATCH, dim)
-        batch //= tuple_at(BATCH, dim)
-        src_offset += coordinate * tuple_at(SRC_STRIDES, dim)
-        dst_offset += coordinate * tuple_at(DST_STRIDES, dim)
+        coordinate = batch % (BATCH[dim] if PLAIN_TUPLE_CONSTEXPR else BATCH.value[dim])
+        batch //= BATCH[dim] if PLAIN_TUPLE_CONSTEXPR else BATCH.value[dim]
+        src_offset += coordinate * (
+            SRC_STRIDES[dim] if PLAIN_TUPLE_CONSTEXPR else SRC_STRIDES.value[dim]
+        )
+        dst_offset += coordinate * (
+            DST_STRIDES[dim] if PLAIN_TUPLE_CONSTEXPR else DST_STRIDES.value[dim]
+        )
     rows = row_tile * BLOCK + tl.arange(0, BLOCK)
     cols = col_tile * BLOCK + tl.arange(0, BLOCK)
     mask = (rows[:, None] < ROWS) & (cols[None, :] < COLS)
     value = tl.load(
         SRC
         + src_offset
-        + rows[:, None] * tuple_at(SRC_STRIDES, -2)
-        + cols[None, :] * tuple_at(SRC_STRIDES, -1),
+        + rows[:, None]
+        * (SRC_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else SRC_STRIDES.value[-2])
+        + cols[None, :]
+        * (SRC_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else SRC_STRIDES.value[-1]),
         mask=mask,
         other=0,
     )
     tl.store(
         DST
         + dst_offset
-        + rows[:, None] * tuple_at(DST_STRIDES, -2)
-        + cols[None, :] * tuple_at(DST_STRIDES, -1),
+        + rows[:, None]
+        * (DST_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else DST_STRIDES.value[-2])
+        + cols[None, :]
+        * (DST_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else DST_STRIDES.value[-1]),
         value,
         mask=mask,
     )
@@ -277,19 +285,22 @@ def _panel_solve_kernel(
         BATCH if PLAIN_TUPLE_CONSTEXPR else BATCH.value
     )
     A_STRIDES_SPAN: tl.constexpr = N * (
-        tuple_at(A_STRIDES, -2) + tuple_at(A_STRIDES, -1)
+        (A_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value[-2])
+        + (A_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value[-1])
     ) + BATCH_COUNT * math.fsum(A_STRIDES if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value)
     B_STRIDES_SPAN: tl.constexpr = (
-        N * tuple_at(B_STRIDES, -2)
-        + K * tuple_at(B_STRIDES, -1)
+        N * (B_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else B_STRIDES.value[-2])
+        + K * (B_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else B_STRIDES.value[-1])
         + BATCH_COUNT
         * math.fsum(B_STRIDES if PLAIN_TUPLE_CONSTEXPR else B_STRIDES.value)
     )
     C_STRIDES_SPAN: tl.constexpr = N * (
-        tuple_at(C_STRIDES, -2) + tuple_at(C_STRIDES, -1)
+        (C_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else C_STRIDES.value[-2])
+        + (C_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else C_STRIDES.value[-1])
     ) + BATCH_COUNT * math.fsum(C_STRIDES if PLAIN_TUPLE_CONSTEXPR else C_STRIDES.value)
     O_STRIDES_SPAN: tl.constexpr = N * (
-        tuple_at(O_STRIDES, -2) + tuple_at(O_STRIDES, -1)
+        (O_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else O_STRIDES.value[-2])
+        + (O_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else O_STRIDES.value[-1])
     ) + BATCH_COUNT * math.fsum(O_STRIDES if PLAIN_TUPLE_CONSTEXPR else O_STRIDES.value)
     INDEX64: tl.constexpr = (
         BATCH_COUNT * N * K > 2147483647
@@ -316,12 +327,22 @@ def _panel_solve_kernel(
     c_offset = tl.full((), 0, tl.int64)
     o_offset = tl.full((), 0, tl.int64)
     for dim in tl.static_range(len(BATCH) - 1, -1, -1):
-        coordinate = remainder % tuple_at(BATCH, dim)
-        remainder //= tuple_at(BATCH, dim)
-        a_offset += coordinate * tuple_at(A_STRIDES, dim)
-        b_offset += coordinate * tuple_at(B_STRIDES, dim)
-        c_offset += coordinate * tuple_at(C_STRIDES, dim)
-        o_offset += coordinate * tuple_at(O_STRIDES, dim)
+        coordinate = remainder % (
+            BATCH[dim] if PLAIN_TUPLE_CONSTEXPR else BATCH.value[dim]
+        )
+        remainder //= BATCH[dim] if PLAIN_TUPLE_CONSTEXPR else BATCH.value[dim]
+        a_offset += coordinate * (
+            A_STRIDES[dim] if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value[dim]
+        )
+        b_offset += coordinate * (
+            B_STRIDES[dim] if PLAIN_TUPLE_CONSTEXPR else B_STRIDES.value[dim]
+        )
+        c_offset += coordinate * (
+            C_STRIDES[dim] if PLAIN_TUPLE_CONSTEXPR else C_STRIDES.value[dim]
+        )
+        o_offset += coordinate * (
+            O_STRIDES[dim] if PLAIN_TUPLE_CONSTEXPR else O_STRIDES.value[dim]
+        )
     A += a_offset
     B += b_offset
     solve_tiles = K
@@ -336,16 +357,20 @@ def _panel_solve_kernel(
         value = tl.load(
             ORIGINAL
             + o_offset
-            + cr[:, None] * tuple_at(O_STRIDES, -2)
-            + cc[None, :] * tuple_at(O_STRIDES, -1),
+            + cr[:, None]
+            * (O_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else O_STRIDES.value[-2])
+            + cc[None, :]
+            * (O_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else O_STRIDES.value[-1]),
             mask=mask,
             other=0.0,
         )
         tl.store(
             COEFFICIENT
             + c_offset
-            + cr[:, None] * tuple_at(C_STRIDES, -2)
-            + cc[None, :] * tuple_at(C_STRIDES, -1),
+            + cr[:, None]
+            * (C_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else C_STRIDES.value[-2])
+            + cc[None, :]
+            * (C_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else C_STRIDES.value[-1]),
             value,
             mask,
         )
@@ -360,13 +385,18 @@ def _panel_solve_kernel(
             ar = N - 1 - pr if UPPER else pr
             aa = tl.load(
                 A
-                + ar[:, None] * tuple_at(A_STRIDES, -2)
-                + ar[None, :] * tuple_at(A_STRIDES, -1),
+                + ar[:, None]
+                * (A_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value[-2])
+                + ar[None, :]
+                * (A_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value[-1]),
                 (pr[:, None] < N) & (pr[None, :] < N),
                 other=0,
             )
             xp = tl.load(
-                B + ar * tuple_at(B_STRIDES, -2) + col * tuple_at(B_STRIDES, -1),
+                B
+                + ar * (B_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else B_STRIDES.value[-2])
+                + col
+                * (B_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else B_STRIDES.value[-1]),
                 pr < N,
                 other=0,
             )
@@ -376,15 +406,30 @@ def _panel_solve_kernel(
                 )
                 left = tl.load(
                     A
-                    + ar[:, None] * tuple_at(A_STRIDES, -2)
-                    + rr[None, :] * tuple_at(A_STRIDES, -1),
+                    + ar[:, None]
+                    * (A_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value[-2])
+                    + rr[None, :]
+                    * (A_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value[-1]),
                     (pr[:, None] < N) & (rows[None, :] < start),
                     other=0,
                 )
                 xp = xp - tl.sum(left * previous[None, :], 1)
             if not UNIT:
                 diag = tl.load(
-                    A + ar * (tuple_at(A_STRIDES, -2) + tuple_at(A_STRIDES, -1)),
+                    A
+                    + ar
+                    * (
+                        (
+                            A_STRIDES[-2]
+                            if PLAIN_TUPLE_CONSTEXPR
+                            else A_STRIDES.value[-2]
+                        )
+                        + (
+                            A_STRIDES[-1]
+                            if PLAIN_TUPLE_CONSTEXPR
+                            else A_STRIDES.value[-1]
+                        )
+                    ),
                     pr < N,
                     other=1,
                 )
@@ -447,13 +492,16 @@ def _prepare_inverse_kernel(
         BATCH if PLAIN_TUPLE_CONSTEXPR else BATCH.value
     )
     A_STRIDES_SPAN: tl.constexpr = N * (
-        tuple_at(A_STRIDES, -2) + tuple_at(A_STRIDES, -1)
+        (A_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value[-2])
+        + (A_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value[-1])
     ) + BATCH_COUNT * math.fsum(A_STRIDES if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value)
     C_STRIDES_SPAN: tl.constexpr = N * (
-        tuple_at(C_STRIDES, -2) + tuple_at(C_STRIDES, -1)
+        (C_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else C_STRIDES.value[-2])
+        + (C_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else C_STRIDES.value[-1])
     ) + BATCH_COUNT * math.fsum(C_STRIDES if PLAIN_TUPLE_CONSTEXPR else C_STRIDES.value)
     O_STRIDES_SPAN: tl.constexpr = N * (
-        tuple_at(O_STRIDES, -2) + tuple_at(O_STRIDES, -1)
+        (O_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else O_STRIDES.value[-2])
+        + (O_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else O_STRIDES.value[-1])
     ) + BATCH_COUNT * math.fsum(O_STRIDES if PLAIN_TUPLE_CONSTEXPR else O_STRIDES.value)
     INDEX64: tl.constexpr = (
         BATCH_COUNT * N * K > 2147483647
@@ -482,11 +530,19 @@ def _prepare_inverse_kernel(
     c_offset = tl.full((), 0, tl.int64)
     o_offset = tl.full((), 0, tl.int64)
     for dim in tl.static_range(len(BATCH) - 1, -1, -1):
-        coordinate = remainder % tuple_at(BATCH, dim)
-        remainder //= tuple_at(BATCH, dim)
-        a_offset += coordinate * tuple_at(A_STRIDES, dim)
-        c_offset += coordinate * tuple_at(C_STRIDES, dim)
-        o_offset += coordinate * tuple_at(O_STRIDES, dim)
+        coordinate = remainder % (
+            BATCH[dim] if PLAIN_TUPLE_CONSTEXPR else BATCH.value[dim]
+        )
+        remainder //= BATCH[dim] if PLAIN_TUPLE_CONSTEXPR else BATCH.value[dim]
+        a_offset += coordinate * (
+            A_STRIDES[dim] if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value[dim]
+        )
+        c_offset += coordinate * (
+            C_STRIDES[dim] if PLAIN_TUPLE_CONSTEXPR else C_STRIDES.value[dim]
+        )
+        o_offset += coordinate * (
+            O_STRIDES[dim] if PLAIN_TUPLE_CONSTEXPR else O_STRIDES.value[dim]
+        )
     A += a_offset
     solve_tiles = tl.cdiv(N, PANEL)
     if INDEX64:
@@ -508,16 +564,20 @@ def _prepare_inverse_kernel(
         value = tl.load(
             ORIGINAL
             + o_offset
-            + cr[:, None] * tuple_at(O_STRIDES, -2)
-            + cc[None, :] * tuple_at(O_STRIDES, -1),
+            + cr[:, None]
+            * (O_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else O_STRIDES.value[-2])
+            + cc[None, :]
+            * (O_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else O_STRIDES.value[-1]),
             mask=mask,
             other=0.0,
         )
         tl.store(
             COEFFICIENT
             + c_offset
-            + cr[:, None] * tuple_at(C_STRIDES, -2)
-            + cc[None, :] * tuple_at(C_STRIDES, -1),
+            + cr[:, None]
+            * (C_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else C_STRIDES.value[-2])
+            + cc[None, :]
+            * (C_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else C_STRIDES.value[-1]),
             value,
             mask,
         )
@@ -527,8 +587,10 @@ def _prepare_inverse_kernel(
         ar = N - 1 - row if UPPER else row
         a = tl.load(
             A
-            + ar[:, None] * tuple_at(A_STRIDES, -2)
-            + ar[None, :] * tuple_at(A_STRIDES, -1),
+            + ar[:, None]
+            * (A_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value[-2])
+            + ar[None, :]
+            * (A_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value[-1]),
             (row[:, None] < N) & (row[None, :] < N),
             other=0,
         )
@@ -540,7 +602,12 @@ def _prepare_inverse_kernel(
             )
         else:
             diagonal = tl.load(
-                A + ar * (tuple_at(A_STRIDES, -2) + tuple_at(A_STRIDES, -1)),
+                A
+                + ar
+                * (
+                    (A_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value[-2])
+                    + (A_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value[-1])
+                ),
                 row < N,
                 other=1,
             )
@@ -592,11 +659,12 @@ def _inverse_solve_kernel(
         BATCH if PLAIN_TUPLE_CONSTEXPR else BATCH.value
     )
     A_STRIDES_SPAN: tl.constexpr = N * (
-        tuple_at(A_STRIDES, -2) + tuple_at(A_STRIDES, -1)
+        (A_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value[-2])
+        + (A_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value[-1])
     ) + BATCH_COUNT * math.fsum(A_STRIDES if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value)
     B_STRIDES_SPAN: tl.constexpr = (
-        N * tuple_at(B_STRIDES, -2)
-        + K * tuple_at(B_STRIDES, -1)
+        N * (B_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else B_STRIDES.value[-2])
+        + K * (B_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else B_STRIDES.value[-1])
         + BATCH_COUNT
         * math.fsum(B_STRIDES if PLAIN_TUPLE_CONSTEXPR else B_STRIDES.value)
     )
@@ -622,10 +690,16 @@ def _inverse_solve_kernel(
     a_offset = tl.full((), 0, tl.int64)
     b_offset = tl.full((), 0, tl.int64)
     for dim in tl.static_range(len(BATCH) - 1, -1, -1):
-        coordinate = remainder % tuple_at(BATCH, dim)
-        remainder //= tuple_at(BATCH, dim)
-        a_offset += coordinate * tuple_at(A_STRIDES, dim)
-        b_offset += coordinate * tuple_at(B_STRIDES, dim)
+        coordinate = remainder % (
+            BATCH[dim] if PLAIN_TUPLE_CONSTEXPR else BATCH.value[dim]
+        )
+        remainder //= BATCH[dim] if PLAIN_TUPLE_CONSTEXPR else BATCH.value[dim]
+        a_offset += coordinate * (
+            A_STRIDES[dim] if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value[dim]
+        )
+        b_offset += coordinate * (
+            B_STRIDES[dim] if PLAIN_TUPLE_CONSTEXPR else B_STRIDES.value[dim]
+        )
     A += a_offset
     B += b_offset
     X += batch * N * K
@@ -643,7 +717,9 @@ def _inverse_solve_kernel(
     row = start + r
     ar = N - 1 - row if UPPER else row
     b = tl.load(
-        B + ar * tuple_at(B_STRIDES, -2) + col * tuple_at(B_STRIDES, -1),
+        B
+        + ar * (B_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else B_STRIDES.value[-2])
+        + col * (B_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else B_STRIDES.value[-1]),
         row < N,
         other=0,
     )
@@ -652,8 +728,10 @@ def _inverse_solve_kernel(
         ap = N - 1 - pr if UPPER else pr
         a = tl.load(
             A
-            + ar[:, None] * tuple_at(A_STRIDES, -2)
-            + ap[None, :] * tuple_at(A_STRIDES, -1),
+            + ar[:, None]
+            * (A_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value[-2])
+            + ap[None, :]
+            * (A_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value[-1]),
             (row[:, None] < N) & (pr[None, :] < N),
             other=0,
         )
@@ -669,8 +747,10 @@ def _inverse_solve_kernel(
     else:
         aa = tl.load(
             A
-            + ar[:, None] * tuple_at(A_STRIDES, -2)
-            + ar[None, :] * tuple_at(A_STRIDES, -1),
+            + ar[:, None]
+            * (A_STRIDES[-2] if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value[-2])
+            + ar[None, :]
+            * (A_STRIDES[-1] if PLAIN_TUPLE_CONSTEXPR else A_STRIDES.value[-1]),
             (row[:, None] < N) & (row[None, :] < N),
             other=0,
         )
@@ -681,7 +761,18 @@ def _inverse_solve_kernel(
                 diag = tl.load(
                     A
                     + (N - 1 - start - j if UPPER else start + j)
-                    * (tuple_at(A_STRIDES, -2) + tuple_at(A_STRIDES, -1)),
+                    * (
+                        (
+                            A_STRIDES[-2]
+                            if PLAIN_TUPLE_CONSTEXPR
+                            else A_STRIDES.value[-2]
+                        )
+                        + (
+                            A_STRIDES[-1]
+                            if PLAIN_TUPLE_CONSTEXPR
+                            else A_STRIDES.value[-1]
+                        )
+                    ),
                     start + j < N,
                     other=1.0,
                 )

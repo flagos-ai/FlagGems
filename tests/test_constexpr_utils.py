@@ -17,18 +17,20 @@ import triton
 import triton.language as tl
 
 import flag_gems
-from flag_gems.utils.constexpr_utils import tuple_at
+from flag_gems.utils.constexpr_utils import PLAIN_TUPLE_CONSTEXPR
 
 
 @triton.jit
 def _offset_kernel(ptr, index: tl.constexpr, strides: tl.constexpr):
     offset = 0
     for axis in tl.static_range(len(index) - 1, -1, -1):
-        offset += tuple_at(index, axis) * tuple_at(strides, axis)
+        offset += (index[axis] if PLAIN_TUPLE_CONSTEXPR else index.value[axis]) * (
+            strides[axis] if PLAIN_TUPLE_CONSTEXPR else strides.value[axis]
+        )
     tl.store(ptr, offset)
 
 
-def test_tuple_at():
+def test_read_of_tuple_constexpr():
     # Every element of two tuple constexprs, the index being the variable of a static loop.
     out = torch.empty(1, dtype=torch.int32, device=flag_gems.device)
     _offset_kernel[(1,)](out, (2, 1, 3), (24, 12, 4))
@@ -37,10 +39,14 @@ def test_tuple_at():
 
 @triton.jit
 def _last_kernel(ptr, shape: tl.constexpr):
-    tl.store(ptr, tuple_at(shape, -1) * tuple_at(shape, -2))
+    tl.store(
+        ptr,
+        (shape[-1] if PLAIN_TUPLE_CONSTEXPR else shape.value[-1])
+        * (shape[-2] if PLAIN_TUPLE_CONSTEXPR else shape.value[-2]),
+    )
 
 
-def test_tuple_at_negative_index():
+def test_read_of_tuple_constexpr_at_a_negative_index():
     out = torch.empty(1, dtype=torch.int32, device=flag_gems.device)
     _last_kernel[(1,)](out, (2, 3, 4))
     assert out.item() == 12
@@ -49,7 +55,10 @@ def test_tuple_at_negative_index():
 @triton.jit
 def _span_kernel(ptr, strides: tl.constexpr, count: tl.constexpr):
     # A kernel compares such a span at compile time, to choose the width of its index.
-    span: tl.constexpr = count * (tuple_at(strides, -2) + tuple_at(strides, -1))
+    span: tl.constexpr = count * (
+        (strides[-2] if PLAIN_TUPLE_CONSTEXPR else strides.value[-2])
+        + (strides[-1] if PLAIN_TUPLE_CONSTEXPR else strides.value[-1])
+    )
     if span > 100:
         width = 64
     else:
@@ -57,21 +66,10 @@ def _span_kernel(ptr, strides: tl.constexpr, count: tl.constexpr):
     tl.store(ptr, width)
 
 
-def test_tuple_at_is_a_constant_of_compile_time():
+def test_read_of_tuple_constexpr_is_a_constant_of_compile_time():
     # The element takes part in a comparison of compile time, which a value of run time cannot.
     out = torch.empty(1, dtype=torch.int32, device=flag_gems.device)
     _span_kernel[(1,)](out, (24, 12, 4), 2)
     assert out.item() == 32
     _span_kernel[(1,)](out, (4800, 120, 40), 2)
     assert out.item() == 64
-
-
-@triton.jit
-def _nested_kernel(ptr, nest: tl.constexpr):
-    tl.store(ptr, tuple_at(tuple_at(nest, 1), 0))
-
-
-def test_tuple_at_of_a_nested_tuple():
-    out = torch.empty(1, dtype=torch.int32, device=flag_gems.device)
-    _nested_kernel[(1,)](out, ((5,), (6,)))
-    assert out.item() == 6
