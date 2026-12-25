@@ -31,6 +31,12 @@ def _init_vllm():
             2, 1024, dtype=torch.bool, device="cuda"
         )
         fn(t, m, m, torch.full((2,), 1.2, device="cuda"))
+        # A custom op whose kernel cannot run on this device can fail silently
+        # and leave a device error that only surfaces on the next call that
+        # needs a fresh memory segment.  Probe with a large allocation here so
+        # such a device takes the fallback below instead of poisoning every
+        # later test in the pytest process (import happens during collection).
+        torch.empty(64 << 20, dtype=torch.uint8, device="cuda")
         return fn, True
     except (ImportError, RuntimeError, AttributeError):
 
