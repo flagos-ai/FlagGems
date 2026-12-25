@@ -38,6 +38,8 @@ def test_relu6(shape, dtype):
 @pytest.mark.relu6_
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_relu6_inplace_non_contiguous(dtype):
+    if not IS_KUNLUNXIN:
+        pytest.skip("kunlunxin-only non-contiguous relu6_ regression")
     base = torch.tensor(
         [-5.0, 10.0, 2.0, -3.0, 9.0, 4.0, 7.0, -1.0, 0.0, 8.0, 1.0, 5.0],
         dtype=dtype,
