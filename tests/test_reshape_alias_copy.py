@@ -50,6 +50,10 @@ else:
 def test_accuracy_reshape_alias_copy(input_shape, size, stride, dtype):
     inp = torch.randn(input_shape, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
+    if flag_gems.vendor_name == "ascend":
+        # torch_npu's aten._reshape_alias_copy ignores non-contiguous target
+        # strides and returns a contiguous reshape; use CPU reference.
+        ref_inp = ref_inp.to("cpu")
 
     ref_out = torch.ops.aten._reshape_alias_copy(ref_inp, size, stride)
     res_out = flag_gems._reshape_alias_copy(inp, size, stride)
