@@ -187,6 +187,9 @@ from ._scaled_dot_product_attention_math_for_mps import (
 from ._scaled_dot_product_flash_attention import _scaled_dot_product_flash_attention
 from ._sparse_softmax_backward_data import _sparse_softmax_backward_data
 from ._thnn_fused_lstm_cell import _thnn_fused_lstm_cell
+from ._weight_int4pack_mm_with_scales_and_zeros import (
+    _weight_int4pack_mm_with_scales_and_zeros,
+)
 from .adaptive_avg_pool2d_backward import adaptive_avg_pool2d_backward
 from .adaptive_max_pool2d_backward import adaptive_max_pool2d_backward
 from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
@@ -576,6 +579,7 @@ __all__ = [
     "_thnn_fused_gru_cell_backward_out",
     "_thnn_fused_lstm_cell",
     "_unique2",
+    "_weight_int4pack_mm_with_scales_and_zeros",
     "adaptive_avg_pool2d_backward",
     "adaptive_max_pool2d_backward",
     "adaptive_max_pool3d_backward",
