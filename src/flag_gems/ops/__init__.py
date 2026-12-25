@@ -127,7 +127,6 @@ from flag_gems.ops._foreach_binary import (
     _foreach_addcmul_Tensor,
     _foreach_clamp_max__List,
     _foreach_clamp_max__Scalar,
-    _foreach_clamp_max__ScalarList,
     _foreach_clamp_max_List,
     _foreach_clamp_max_Scalar,
     _foreach_clamp_max_ScalarList,
@@ -661,6 +660,7 @@ from flag_gems.ops.batch_norm_gather_stats import batch_norm_gather_stats
 from flag_gems.ops.batch_norm_gather_stats_with_counts import (
     batch_norm_gather_stats_with_counts,
 )
+from flag_gems.ops.batch_norm_no_update_backward import batch_norm_no_update_backward
 from flag_gems.ops.batch_norm_stats import batch_norm_stats
 from flag_gems.ops.batch_norm_update_stats import batch_norm_update_stats
 from flag_gems.ops.bernoulli import bernoulli
@@ -1010,6 +1010,7 @@ from flag_gems.ops.fmax import fmax, fmax_out
 from flag_gems.ops.fmin import fmin, fmin_backward, fmin_out
 from flag_gems.ops.fmod import fmod_scalar, fmod_scalar_, fmod_tensor, fmod_tensor_
 from flag_gems.ops.fmod_ import fmod_
+from flag_gems.ops.foreach_clamp_max_scalar_list_ import _foreach_clamp_max__ScalarList
 from flag_gems.ops.foreach_maximum_backward import (  # noqa: F401
     ForeachMaximumFunction,
     foreach_maximum_backward,
@@ -1577,7 +1578,7 @@ from flag_gems.ops.reflection_pad3d_backward import reflection_pad3d_backward
 from flag_gems.ops.relu import relu, relu_, relu_backward
 from flag_gems.ops.relu6 import relu6
 from flag_gems.ops.relu6_ import relu6_
-from flag_gems.ops.remainder import remainder, remainder_
+from flag_gems.ops.remainder import remainder, remainder_, remainder_backward
 from flag_gems.ops.renorm import renorm, renorm_backward
 from flag_gems.ops.renorm_ import renorm_
 from flag_gems.ops.repeat import repeat, repeat_backward
@@ -1665,7 +1666,7 @@ from flag_gems.ops.sign import sign, sign_, sign_backward, sign_out
 from flag_gems.ops.signbit import signbit, signbit_out
 from flag_gems.ops.silu import silu, silu_, silu_backward, silu_backward_out
 from flag_gems.ops.sin import sin, sin_, sin_backward
-from flag_gems.ops.sinc import sinc, sinc_
+from flag_gems.ops.sinc import sinc, sinc_, sinc_backward
 from flag_gems.ops.sinh import sinh, sinh_, sinh_backward
 from flag_gems.ops.slice_backward import slice_backward
 from flag_gems.ops.slice_copy import slice_copy, slice_copy_out
@@ -2574,6 +2575,7 @@ __all__ = [
     "batch_norm_gather_stats",
     "batch_norm_gather_stats_with_counts",
     "batch_norm_impl_index",
+    "batch_norm_no_update_backward",
     "batch_norm_stats",
     "batch_norm_update_stats",
     "bernoulli",
@@ -3510,6 +3512,7 @@ __all__ = [
     "relu_backward",
     "remainder",
     "remainder_",
+    "remainder_backward",
     "renorm",
     "renorm_",
     "renorm_backward",
@@ -3627,6 +3630,7 @@ __all__ = [
     "sin_backward",
     "sinc",
     "sinc_",
+    "sinc_backward",
     "sinh",
     "sinh_",
     "sinh_backward",
