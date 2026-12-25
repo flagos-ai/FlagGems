@@ -555,6 +555,7 @@ from .div import (
 )
 from .div_backward import div_backward
 from .dot import dot
+from .dot_backward import dot_backward
 from .dropout import dropout, dropout_backward  # noqa: F401
 from .dropout_ import dropout_  # noqa: F401
 from .dstack import dstack  # noqa: F401
@@ -1823,6 +1824,7 @@ __all__ = [
     "div_mode_",
     "divide",
     "dot",
+    "dot_backward",
     "dropout",
     "dstack",
     "efficient_attention_backward",
