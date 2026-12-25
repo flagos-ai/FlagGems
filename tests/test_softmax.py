@@ -392,7 +392,9 @@ def test_hopper_single_tail(rows, width):
     x[2, -1] = -torch.inf
     x.requires_grad_()
     grad = torch.randn_like(x)
-    ref = torch.softmax(x, dim=-1)
+    ref_x = utils.to_reference(x, True)
+    ref_grad = utils.to_reference(grad, True)
+    ref = torch.softmax(ref_x, dim=-1)
     actual = flag_gems.softmax(x, -1)
     utils.gems_assert_close(actual, ref, x.dtype, equal_nan=True)
     dx = (
@@ -400,7 +402,7 @@ def test_hopper_single_tail(rows, width):
         if rows < 8192
         else torch.autograd.grad(actual, x, grad)[0]
     )
-    expected = torch.autograd.grad(ref, x, grad)[0]
+    expected = torch.autograd.grad(ref, ref_x, ref_grad)[0]
     utils.gems_assert_close(dx, expected, x.dtype, equal_nan=True)
 
 
