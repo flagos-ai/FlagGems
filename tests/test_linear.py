@@ -338,7 +338,7 @@ def test_operator_contract_linear_noncontiguous_batches(dtype):
     w = torch.randn((5, 4), dtype=dtype, device=flag_gems.device)
     expected = torch.nn.functional.linear(x.cpu(), w.cpu())
     actual = flag_gems.linear(x, w)
-    torch.testing.assert_close(actual.cpu(), expected, atol=2e-3, rtol=2e-3)
+    utils.gems_assert_close(actual.cpu(), expected, dtype, atol=2e-3)
 
 
 @pytest.mark.linear
@@ -370,8 +370,8 @@ def test_operator_contract_linear_single_split_epilogue(k):
     w = torch.randn((7, k), device=flag_gems.device)
     bias = torch.randn(7, device=flag_gems.device)
     expected = torch.nn.functional.linear(x.cpu(), w.cpu(), bias.cpu())
-    torch.testing.assert_close(
-        flag_gems.linear(x, w, bias).cpu(), expected, rtol=2e-4, atol=2e-4
+    utils.gems_assert_close(
+        flag_gems.linear(x, w, bias).cpu(), expected, expected.dtype, atol=2e-4
     )
 
 
