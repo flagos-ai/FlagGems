@@ -566,31 +566,26 @@ def test_std_mean_empty_negative_correction_does_not_warn():
 @pytest.mark.parametrize("correction", [-0.5, 0.0, 1.0])
 def test_std_mean_empty_output_warning(dtype, correction):
     inp = _make_input((0, 3), dtype)
-    with warnings.catch_warnings(record=True) as native_warnings:
+    ref_inp = _reference_input(inp, correction=correction)
+    # Native Ascend omits the ATen degrees-of-freedom warning when the
+    # output has no elements. Use the CPU warning contract for this test.
+    if flag_gems.vendor_name == "ascend" or (IS_KUNLUNXIN and dtype.is_complex):
+        ref_inp = ref_inp.cpu()
+    with warnings.catch_warnings(record=True) as reference_warnings:
         warnings.simplefilter("always")
-        if IS_KUNLUNXIN and dtype.is_complex:
-            reference = torch.std_mean(
-                _reference_input(inp, correction=correction).cpu(),
-                dim=1,
-                correction=correction,
-            )
-        else:
-            reference = torch.std_mean(
-                _reference_input(inp, correction=correction),
-                dim=1,
-                correction=correction,
-            )
+        reference = torch.std_mean(ref_inp, dim=1, correction=correction)
     with warnings.catch_warnings(record=True) as gems_warnings:
         warnings.simplefilter("always")
         result = flag_gems.std_mean_correction(inp, dim=1, correction=correction)
 
     message = "degrees of freedom is <= 0"
-    native_dof = any(message in str(item.message) for item in native_warnings)
+    reference_dof = any(message in str(item.message) for item in reference_warnings)
     gems_dof = any(message in str(item.message) for item in gems_warnings)
-    assert native_dof == gems_dof
+    assert reference_dof == gems_dof
     assert result[0].dtype == _std_dtype(dtype)
     assert result[1].dtype == dtype
     for actual, expected in zip(result, reference):
+        assert actual.device == inp.device
         assert actual.shape == expected.shape == (0,)
         assert actual.numel() == 0
 
