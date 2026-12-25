@@ -24,6 +24,8 @@
   </a>
 </div>
 
+Have a FlagGems question or want to contribute? [Join the FlagOS Community Slack](https://github.com/flagos-ai/community/blob/main/README.md#slack) and ask in **#community** in English or Chinese.
+
 ## About
 
 FlagGems is part of [FlagOS](https://flagos.io/), a fully open-source system software stack
@@ -61,6 +63,10 @@ Check the [features](https://flagos-ai.github.io/FlagGems/overview/features/) do
 
 - Refer to the [Getting Started](https://flagos-ai.github.io/FlagGems/getting-started/) for a quick start.
 - Refer to the [usage](https://flagos-ai.github.io/FlagGems/usage/) documentation for some details on using the software.
+
+## Benchmark Results
+
+See [`FlagGems-performance.md`](./FlagGems-performance.md) in the repository root for operator benchmark results.
 
 ## Sample models for testing
 

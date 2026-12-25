@@ -67,11 +67,11 @@ class _Take(torch.autograd.Function):
     into the flattened input at the (flattened) index positions, matching ATen."""
 
     @staticmethod
-    def forward(ctx, input, index):
+    def forward(ctx, input, index, take_impl):
         ctx.save_for_backward(index)
         ctx.input_shape = input.shape
         ctx.input_numel = input.numel()
-        return _take_impl(input, index)
+        return take_impl(input, index)
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -93,7 +93,7 @@ class _Take(torch.autograd.Function):
                 grad_output.reshape(-1).contiguous(),
             )
             grad_input = flat.view(ctx.input_shape)
-        return grad_input, None
+        return grad_input, None, None
 
 
 def take(input, index):
@@ -101,7 +101,7 @@ def take(input, index):
     if input.device != index.device:
         raise RuntimeError("input and index must be on the same device")
     if torch.is_grad_enabled() and input.requires_grad:
-        return _Take.apply(input, index)
+        return _Take.apply(input, index, _take_impl)
     return _take_impl(input, index)
 
 

@@ -33,13 +33,14 @@ from . import kernelgen_test_utils as tu
 # flags: a dtype whose flag is False is never used to build a fixture, so no
 # workload claims to test a failure of an input this backend cannot even
 # construct.  Dtypes without a flag (fp16, int8, uint8, int32, bool) are
-# baseline and always kept.
+# baseline and always kept.  The fp8 flags check the per-encoding Triton
+# lowering: the T-Head PPU backend cannot compile float8_e4m3fn (fp8e4nv).
 _DTYPE_CONSTRUCTIBLE = {
     torch.bfloat16: utils.bf16_is_supported,
     torch.float64: utils.fp64_is_supported,
     torch.int64: utils.int64_is_supported,
-    torch.float8_e4m3fn: tu.fp8_is_supported(),
-    torch.float8_e5m2: tu.fp8_is_supported(),
+    torch.float8_e4m3fn: tu.fp8_dtype_is_supported(torch.float8_e4m3fn),
+    torch.float8_e5m2: tu.fp8_dtype_is_supported(torch.float8_e5m2),
 }
 
 

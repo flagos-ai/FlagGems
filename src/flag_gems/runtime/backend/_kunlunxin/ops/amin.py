@@ -316,6 +316,16 @@ if _HAS_TLE:
         _HAS_RAW = True
     except Exception:  # pragma: no cover - environment without tle.raw
         _HAS_RAW = False
+        # amin_ consults the raw routing dicts without a _HAS_RAW guard when
+        # selecting a fused in-place reduction, so keep them defined when the
+        # raw path could not be built.
+        _RAW_FLAT = {}
+        _RAW_FLAT1C = {}
+        _RAW_ROWS = {}
+        _RAW_MID = {}
+        _RAW_MIDPART = {}
+        _RAW_ROWFILL = {}
+        _RAW_MIDFILL = {}
 
 
 # Raw-path routing thresholds (P800, do_bench median vs torch.amin):
@@ -586,7 +596,11 @@ def amin_kernel_1(
     inp_ptrs = inp + offset
     if NEED_MASK:
         mask = offset < M
-        inp_val = tl.load(inp_ptrs, mask=mask, other=float("inf"))
+        if inp.type.element_ty == tl.int1:
+            other = True
+        else:
+            other = get_dtype_max(inp.type.element_ty)
+        inp_val = tl.load(inp_ptrs, mask=mask, other=other)
     else:
         inp_val = tl.load(inp_ptrs)
     amin_val = tl.min(inp_val)
@@ -613,16 +627,32 @@ def amin_rows_kernel(inp, out, M, NW, BLOCK_M: tl.constexpr, BLOCK_N: tl.constex
     loads (rows clamped to [0, M-1]), reduce-OUTSIDE accumulation into a
     [BLOCK_M, BLOCK_N] tile with a single final `tl.min(axis=1)`, masked row
     stores.  Exact (same validated pattern as _sum_row_full_kernel)."""
+    dtype = inp.type.element_ty
+    if (
+        dtype == tl.int8
+        or dtype == tl.uint8
+        or dtype == tl.int16
+        or dtype == tl.uint16
+        or dtype == tl.int32
+        or dtype == tl.uint32
+        or dtype == tl.int64
+        or dtype == tl.uint64
+    ):
+        ACC = dtype
+        max_value = get_dtype_max(dtype)
+    else:
+        ACC = tl.float32
+        max_value = float("inf")
     pid = ext.program_id(0)
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     rows_c = tl.where(rows < M, rows, M - 1)
     inp = inp + rows_c * NW
     out = out + rows
     row_mask = rows < M
-    acc = tl.full([BLOCK_M, BLOCK_N], value=float("inf"), dtype=tl.float32)
+    acc = tl.full([BLOCK_M, BLOCK_N], value=max_value, dtype=ACC)
     for off in range(0, NW, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
-        a = tl.load(inp + cols).to(tl.float32)
+        a = tl.load(inp + cols).to(ACC)
         acc = tl.minimum(acc, a)
     tl.store(out, tl.min(acc, axis=1)[:, None], row_mask)
 
@@ -731,9 +761,23 @@ def _amin_tle_row(src, out, M, N):
 @triton.jit
 def amin_flat_chunk_kernel(inp, out, CHUNK: tl.constexpr):
     """Unmasked exact-size 1-D chunk reduce.  Grid = number of full chunks."""
+    dtype = inp.type.element_ty
+    if (
+        dtype == tl.int8
+        or dtype == tl.uint8
+        or dtype == tl.int16
+        or dtype == tl.uint16
+        or dtype == tl.int32
+        or dtype == tl.uint32
+        or dtype == tl.int64
+        or dtype == tl.uint64
+    ):
+        ACC = dtype
+    else:
+        ACC = tl.float32
     pid = ext.program_id(0)
     off = pid * CHUNK + tl.arange(0, CHUNK)
-    a = tl.load(inp + off).to(tl.float32)
+    a = tl.load(inp + off).to(ACC)
     tl.store(out + pid, tl.min(a))
 
 
@@ -742,8 +786,24 @@ def amin_flat_chunk_kernel(inp, out, CHUNK: tl.constexpr):
 def amin_flat_tail_kernel(inp, out, start, NTAIL, TL: tl.constexpr):
     """Single-shot masked tail (NTAIL <= 8192 lanes; validated 2026-08-22).
     start is a scalar flat offset."""
+    dtype = inp.type.element_ty
+    if (
+        dtype == tl.int8
+        or dtype == tl.uint8
+        or dtype == tl.int16
+        or dtype == tl.uint16
+        or dtype == tl.int32
+        or dtype == tl.uint32
+        or dtype == tl.int64
+        or dtype == tl.uint64
+    ):
+        ACC = dtype
+        max_value = get_dtype_max(dtype)
+    else:
+        ACC = tl.float32
+        max_value = float("inf")
     off = tl.arange(0, TL)
-    a = tl.load(inp + start + off, mask=off < NTAIL, other=float("inf")).to(tl.float32)
+    a = tl.load(inp + start + off, mask=off < NTAIL, other=max_value).to(ACC)
     tl.store(out, tl.min(a))
 
 
@@ -752,9 +812,23 @@ def amin_flat_tail_kernel(inp, out, start, NTAIL, TL: tl.constexpr):
 def amin_flat_group_kernel(mid, gsum, GCHUNK: tl.constexpr):
     """Unmasked group-reduce of a zero-padded partial buffer (compresses
     8192 partials per program)."""
+    dtype = mid.type.element_ty
+    if (
+        dtype == tl.int8
+        or dtype == tl.uint8
+        or dtype == tl.int16
+        or dtype == tl.uint16
+        or dtype == tl.int32
+        or dtype == tl.uint32
+        or dtype == tl.int64
+        or dtype == tl.uint64
+    ):
+        ACC = dtype
+    else:
+        ACC = tl.float32
     pid = ext.program_id(0)
     off = pid * GCHUNK + tl.arange(0, GCHUNK)
-    a = tl.load(mid + off).to(tl.float32)
+    a = tl.load(mid + off).to(ACC)
     tl.store(gsum + pid, tl.min(a))
 
 
@@ -762,8 +836,24 @@ def amin_flat_group_kernel(mid, gsum, GCHUNK: tl.constexpr):
 @triton.jit
 def amin_flat_merge_kernel(mid, out, np, NLANES: tl.constexpr):
     """Single-shot masked merge of np partials (np <= 8192)."""
+    dtype = mid.type.element_ty
+    if (
+        dtype == tl.int8
+        or dtype == tl.uint8
+        or dtype == tl.int16
+        or dtype == tl.uint16
+        or dtype == tl.int32
+        or dtype == tl.uint32
+        or dtype == tl.int64
+        or dtype == tl.uint64
+    ):
+        ACC = dtype
+        max_value = get_dtype_max(dtype)
+    else:
+        ACC = tl.float32
+        max_value = float("inf")
     off = tl.arange(0, NLANES)
-    a = tl.load(mid + off, mask=off < np, other=float("inf")).to(tl.float32)
+    a = tl.load(mid + off, mask=off < np, other=max_value).to(ACC)
     tl.store(out, tl.min(a))
 
 
@@ -834,16 +924,46 @@ def amin_rows_masked_kernel(inp, out, M, N, BLOCK: tl.constexpr):
     family) avoid both; verified exact for fp16/fp32/bf16 on the functional
     matrix, both (600, 40999) orientations, and odd-N / multi-chunk / N<BLOCK
     edge cases."""
+    dtype = inp.type.element_ty
+    if (
+        dtype == tl.int8
+        or dtype == tl.uint8
+        or dtype == tl.int16
+        or dtype == tl.uint16
+        or dtype == tl.int32
+        or dtype == tl.uint32
+        or dtype == tl.int64
+        or dtype == tl.uint64
+    ):
+        ACC = dtype
+        max_value = get_dtype_max(dtype)
+    else:
+        ACC = tl.float32
+        max_value = float("inf")
     row = ext.program_id(0)
     start = row * N
     off = tl.arange(0, BLOCK)
-    acc = tl.full([BLOCK], value=float("inf"), dtype=tl.float32)
+    acc = tl.full([BLOCK], value=max_value, dtype=ACC)
     for s in range(0, N, BLOCK):
         cols = s + off
         m = cols < N
-        a = tl.load(inp + start + cols, mask=m, other=float("inf")).to(tl.float32)
+        # Clamp addresses instead of masking the load: a masked load whose
+        # `other` is float inf casts to a dtype-dependent junk value for
+        # integer pointers (int8 became -128, poisoning the min).
+        safe = tl.minimum(cols, N - 1)
+        a = tl.load(inp + start + safe).to(ACC)
+        a = tl.where(m, a, max_value).to(ACC)
         acc = tl.minimum(acc, a)
     tl.store(out + row, tl.min(acc, axis=0))
+
+
+def _amin_neutral(dtype):
+    """Value that never wins an amin reduction once padded into `dtype`."""
+    if dtype.is_floating_point:
+        return float("inf")
+    if dtype == torch.bool:
+        return True
+    return torch.iinfo(dtype).max
 
 
 def _amin_flat(inp, out, device):
@@ -875,7 +995,9 @@ def _amin_flat(inp, out, device):
                     )
                 else:
                     TL = triton.next_power_of_2(tail)
-                    staged = torch.zeros((TL,), dtype=inp.dtype, device=device)
+                    staged = torch.full(
+                        (TL,), _amin_neutral(inp.dtype), dtype=inp.dtype, device=device
+                    )
                     src_tail = inp[nfull * _FLAT_CHUNK :]
                     if not tle_copy(src_tail, staged[:tail]):
                         torch.ops.aten._copy_from(src_tail, staged[:tail], False)
@@ -912,7 +1034,12 @@ def _amin_flat(inp, out, device):
                 )
             else:
                 g = (nb + 8191) // 8192
-                padded = torch.zeros((g * 8192,), dtype=inp.dtype, device=device)
+                padded = torch.full(
+                    (g * 8192,),
+                    _amin_neutral(inp.dtype),
+                    dtype=inp.dtype,
+                    device=device,
+                )
                 if not tle_copy(mid, padded[:nb]):
                     torch.ops.aten._copy_from(mid, padded[:nb], False)
                 gsum = torch.empty((g,), dtype=inp.dtype, device=device)
@@ -1142,8 +1269,8 @@ def amin_(inp, dim=None, keepdim=False):
                     if _amin_inplace_midfill(inp, outer, mid, inner):
                         return inp
         result = amin(inp, dim=dim, keepdim=True)
-        # IMPLICIT broadcast writeback: copy_ from the [.,1,.] keepdim result hits
-        # the native fill-like fast path (~free), matching the benchmark torch ref.
-        # An explicit expand_as view would force the slow stride-0 gather path.
-        inp.copy_(result)
+        # Explicit broadcast writeback: an implicit-broadcast copy_ leaves the
+        # destination unchanged on this backend, while an expanded source copies
+        # correctly.
+        inp.copy_(result if result.shape == inp.shape else result.expand_as(inp))
         return inp
