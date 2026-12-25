@@ -312,6 +312,11 @@ class GeneralOpRegistrar:
         for dispatch_key, dispatch_fn in dispatch_impls:
             self.lib.impl(key, dispatch_fn, dispatch_key)
 
+        if key == "new_zeros.out":
+            from flag_gems.runtime.new_zeros_fake import register_new_zeros_out_fake
+
+            register_new_zeros_out_fake(self.lib)
+
         if (
             key in self._COMPLEX_REDUCTIONS
             and self.device.vendor == common.vendors.KUNLUNXIN

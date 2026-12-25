@@ -1,4 +1,6 @@
 import logging
+import weakref
+from collections import OrderedDict
 
 import torch
 import triton
@@ -67,6 +69,38 @@ def _nll2d_target_bounds_reduce_kernel(
     tl.store(valid_ptr, (total == 0).to(tl.int32))
 
 
+_VALIDATED_TARGETS = OrderedDict()
+_VALIDATED_TARGETS_MAX = 8
+
+
+def _target_validation_key(target, C, ignore_index):
+    """Cache key for a passing bounds check, or ``None`` if uncacheable.
+
+    Reading the check result back with ``.item()`` synchronises the device
+    (measured 50-150us on this backend), which dominates this operator's
+    latency.  The bounds check depends only on the target contents plus ``C``
+    and ``ignore_index``, so a passing result is remembered while the same
+    tensor object is alive and its version counter is unchanged.  In-place
+    updates bump the version counter and views share it; inference tensors do
+    not track a version counter and are re-checked on every call.
+    """
+    try:
+        version = target._version
+    except Exception:
+        return None
+    return (
+        id(target),
+        version,
+        C,
+        ignore_index,
+        target.dtype,
+        tuple(target.shape),
+        tuple(target.stride()),
+        target.data_ptr(),
+        target.device,
+    )
+
+
 def _validate_nll2d_targets(inp, target, weight, ignore_index):
     if target.dtype not in (torch.int64, torch.uint8):
         raise RuntimeError("nll_loss2d expects an int64 or uint8 target")
@@ -77,6 +111,13 @@ def _validate_nll2d_targets(inp, target, weight, ignore_index):
     count = target.numel()
     if not count:
         return
+    C = inp.shape[1]
+    key = _target_validation_key(target, C, ignore_index)
+    if key is not None:
+        entry = _VALIDATED_TARGETS.get(key)
+        if entry is not None and entry() is target:
+            _VALIDATED_TARGETS.move_to_end(key)
+            return
     block = 1024
     nprog = triton.cdiv(count, block)
     flags = torch.empty((nprog,), dtype=torch.int32, device=target.device)
@@ -86,7 +127,7 @@ def _validate_nll2d_targets(inp, target, weight, ignore_index):
             target,
             flags,
             count,
-            inp.shape[1],
+            C,
             ignore_index,
             tuple(target.shape),
             tuple(target.stride()),
@@ -96,6 +137,11 @@ def _validate_nll2d_targets(inp, target, weight, ignore_index):
         _nll2d_target_bounds_reduce_kernel[(1,)](flags, valid, nprog, 256)
     if not valid.item():
         raise IndexError("Target is out of bounds")
+    if key is not None:
+        _VALIDATED_TARGETS[key] = weakref.ref(target)
+        _VALIDATED_TARGETS.move_to_end(key)
+        while len(_VALIDATED_TARGETS) > _VALIDATED_TARGETS_MAX:
+            _VALIDATED_TARGETS.popitem(last=False)
 
 
 @libentry()
@@ -483,6 +529,82 @@ def _nll2d_flat_block(M):
     return None
 
 
+_NLL2D_WGT_REP_CAP = 32
+_NLL2D_WGT_REP_BUDGET = 262144
+_WEIGHT_REP_CACHE = OrderedDict()
+_WEIGHT_REP_CACHE_MAX = 4
+
+
+def _nll2d_weight_rep_factor(C):
+    """Number of weight copies used to fan out the weight gather.
+
+    A discrete gather whose lanes hit the same address serialises on this
+    backend (~4.5 ns per repeated lane), which made the weighted path up to
+    ~16x slower than the unweighted one when the target table is small.  Each
+    lane reads copy ``offset % REP`` of the weight vector instead, so lanes
+    with the same target still touch distinct addresses.  ``REP`` is a power
+    of two so the modulo stays a mask, and the replicated table is capped at
+    ~1 MiB (fp32).
+    """
+    rep = min(_NLL2D_WGT_REP_BUDGET // max(int(C), 1), _NLL2D_WGT_REP_CAP)
+    if rep < 2:
+        return 1
+    return 1 << (rep.bit_length() - 1)
+
+
+@libentry()
+@triton.jit
+def _nll2d_wgt_replicate_kernel(wgt_ptr, out_ptr, C, BLOCK: tl.constexpr):
+    pid_c = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    off = pid_c * BLOCK + tl.arange(0, BLOCK)
+    mask = off < C
+    v = tl.load(wgt_ptr + off, mask=mask)
+    tl.store(out_ptr + pid_k * C + off, v, mask=mask)
+
+
+def _nll2d_replicated_weight(weight, rep):
+    """Tile ``weight`` ``rep`` times, memoised for an unchanged weight tensor.
+
+    Replicating the table costs one small device copy, so the result is kept
+    while the same tensor object is alive and its version counter is
+    unchanged (same contract as the target-validation cache: in-place updates
+    bump the counter and views share it; inference tensors are rebuilt).
+    """
+    C = weight.numel()
+    key = None
+    try:
+        key = (
+            id(weight),
+            weight._version,
+            rep,
+            weight.dtype,
+            weight.device,
+            weight.data_ptr(),
+        )
+    except Exception:
+        key = None
+    if key is not None:
+        entry = _WEIGHT_REP_CACHE.get(key)
+        if entry is not None:
+            if entry[0]() is weight:
+                _WEIGHT_REP_CACHE.move_to_end(key)
+                return entry[1]
+            del _WEIGHT_REP_CACHE[key]
+    table = torch.empty((rep * C,), dtype=weight.dtype, device=weight.device)
+    block = 1024
+    with torch_device_fn.device(weight.device):
+        _nll2d_wgt_replicate_kernel[(triton.cdiv(C, block), rep)](
+            weight, table, C, block
+        )
+    if key is not None:
+        _WEIGHT_REP_CACHE[key] = (weakref.ref(weight), table)
+        _WEIGHT_REP_CACHE.move_to_end(key)
+        while len(_WEIGHT_REP_CACHE) > _WEIGHT_REP_CACHE_MAX:
+            _WEIGHT_REP_CACHE.popitem(last=False)
+    return table
+
+
 def _nll2d_block_d(D):
     """Largest power-of-two `BLOCK_D` in [128, 512] that exactly divides `D`.
 
@@ -742,6 +864,7 @@ def _nll2d_fwd_plain_flat_kernel(
     reduction: tl.constexpr,
     D: tl.constexpr,
     BLOCK_ND: tl.constexpr,
+    REP: tl.constexpr = 1,
 ):
     pid_nd = tl.program_id(0)
     offset_nd = pid_nd * BLOCK_ND + tl.arange(0, BLOCK_ND)
@@ -752,7 +875,13 @@ def _nll2d_fwd_plain_flat_kernel(
     if wgt_ptr is None:
         wgt_tgt = tl.where(ignore_mask, 1.0, 0.0)
     else:
+        if REP > 1:
+            # Spread lanes across `REP` copies of the small weight vector: a
+            # gather whose lanes share one address serialises per lane on this
+            # backend, and the copies keep the addresses distinct.
+            wgt_ptr = wgt_ptr + (offset_nd % REP) * C
         wgt_tgt = tl.load(wgt_ptr + tgt, mask=ignore_mask, other=0).to(tl.float32)
+        wgt_tgt = tl.where(ignore_mask, wgt_tgt, 0.0)
 
     offset_d = offset_nd % D
     offset_n = offset_nd // D
@@ -1032,10 +1161,16 @@ def _nll_loss2d_forward_raw(self, target, weight=None, reduction=1, ignore_index
     flat_block = _nll2d_flat_block(N * D)
     with torch_device_fn.device(self.device):
         if flat_block is not None:
+            wgt_rep = 1
+            wgt_table = weight
+            if weight is not None:
+                wgt_rep = _nll2d_weight_rep_factor(C)
+                if wgt_rep > 1:
+                    wgt_table = _nll2d_replicated_weight(weight, wgt_rep)
             _nll2d_fwd_plain_flat_kernel[((N * D) // flat_block, 1, 1)](
                 self_flat,
                 target_flat,
-                weight,
+                wgt_table,
                 out,
                 ignore_weight_tgt,
                 ignore_index,
@@ -1044,6 +1179,7 @@ def _nll_loss2d_forward_raw(self, target, weight=None, reduction=1, ignore_index
                 D,
                 flat_block,
                 is_use_mask_zero=True,
+                REP=wgt_rep,
             )
         elif block_d is None:
             grid = lambda meta: (triton.cdiv(N * D, meta["BLOCK_ND"]),)
