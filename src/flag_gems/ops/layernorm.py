@@ -28,6 +28,7 @@ from flag_gems.utils.layer_norm_backward import (
     legacy_layer_norm_backward,
     prev_multiple_of,
 )
+from flag_gems.utils.normalization_helpers import dense_norm_backward_operand
 from flag_gems.utils.reduction_helpers import contiguous_cast, fill_scalar_
 
 
@@ -806,6 +807,16 @@ def layer_norm_backward(
         if input.numel() and (
             input.dtype == torch.float64 or runtime.device.vendor_name == "thead"
         ):
+            if runtime.device.vendor_name == "thead":
+                # This backend already uses the dense legacy kernel. Pack its
+                # strided operands with the shared copy provider before the
+                # legacy entry, rather than dispatching native clone.
+                grad_out = dense_norm_backward_operand(grad_out)
+                input = dense_norm_backward_operand(input)
+                mean = dense_norm_backward_operand(mean)
+                rstd = dense_norm_backward_operand(rstd)
+                weight = dense_norm_backward_operand(weight)
+                bias = dense_norm_backward_operand(bias)
             return legacy_layer_norm_backward(
                 grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
             )

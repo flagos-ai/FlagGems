@@ -23,6 +23,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.normalization_helpers import dense_norm_backward_operand
 
 logger = logging.getLogger(__name__)
 
@@ -938,12 +939,12 @@ def layer_norm_backward(
             grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
         )
 
-    grad_out = grad_out.contiguous()
-    input = input.contiguous()
-    mean = mean.contiguous()
-    rstd = rstd.contiguous()
-    weight = None if weight is None else weight.contiguous()
-    bias = None if bias is None else bias.contiguous()
+    grad_out = dense_norm_backward_operand(grad_out)
+    input = dense_norm_backward_operand(input)
+    mean = dense_norm_backward_operand(mean)
+    rstd = dense_norm_backward_operand(rstd)
+    weight = dense_norm_backward_operand(weight)
+    bias = dense_norm_backward_operand(bias)
 
     # Rows are flattened over every leading axis, not just dim 0: for a
     # multi-axis normalized_shape (e.g. (16,) over (64, 16, 64, 16)) using

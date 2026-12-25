@@ -524,15 +524,17 @@ def test_empty_normalized_dimension(dtype, shape, normalized, affine, mask):
             flag_gems.layer_norm_backward(*args)
     else:
         expected = torch.ops.aten.native_layer_norm_backward(*reference_args)
-        expected = tuple(t.to(x.device) if t is not None else None for t in expected)
         actual = flag_gems.layer_norm_backward(*args)
         for got, ref in zip(actual, expected):
             if ref is None:
                 assert got is None
             else:
                 assert got.shape == ref.shape and got.dtype == ref.dtype
-                assert got.device == ref.device and got.is_contiguous()
-                utils.gems_assert_equal(got, ref)
+                assert got.device == x.device and got.is_contiguous()
+                # Check the real output device above, independently of the
+                # reference policy. --ref=cpu moves the result to CPU but
+                # never moves an already-device reference automatically.
+                utils.gems_assert_equal(got.cpu(), ref.cpu())
 
 
 @pytest.mark.layer_norm_backward

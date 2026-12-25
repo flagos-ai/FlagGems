@@ -25,6 +25,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.normalization_helpers import dense_norm_backward_operand
 from flag_gems.utils.reduction_helpers import contiguous_cast
 
 logger = logging.getLogger(__name__)
@@ -565,12 +566,12 @@ def layer_norm_backward(
 
     # Retain the dense kernel ABI, using the shared copy provider for
     # strided inputs instead of dispatched native clone operations.
-    grad_out = contiguous_cast(grad_out)
-    input = contiguous_cast(input)
-    mean = contiguous_cast(mean)
-    rstd = contiguous_cast(rstd)
-    weight = None if weight is None else contiguous_cast(weight)
-    bias = None if bias is None else contiguous_cast(bias)
+    grad_out = dense_norm_backward_operand(grad_out)
+    input = dense_norm_backward_operand(input)
+    mean = dense_norm_backward_operand(mean)
+    rstd = dense_norm_backward_operand(rstd)
+    weight = dense_norm_backward_operand(weight)
+    bias = dense_norm_backward_operand(bias)
 
     N = math.prod(normalized_shape)
     M = input.numel() // N
