@@ -939,9 +939,7 @@ def test_mul_runtime_layouts_and_strided_output():
         actual = module.mul_broadcast_func(x, b, out=out)
         assert actual is out
         utils.gems_assert_equal(actual.cpu(), ref.permute(1, 0, 2) * 3)
-        utils.gems_assert_equal(
-            backing[..., 1::2].cpu(), torch.full((3, n, 4), -777.0)
-        )
+        utils.gems_assert_equal(backing[..., 1::2].cpu(), torch.full((3, n, 4), -777.0))
 
 
 @pytest.mark.mul
