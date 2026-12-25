@@ -153,7 +153,7 @@ def _planes(tensor: torch.Tensor) -> torch.Tensor:
     ``torch.view_as_real`` refuses such a view: its planes are a real tensor set
     over the storage of the view.
     """
-    real = torch.empty(0, dtype=tensor.dtype).real.dtype
+    real = torch.empty(0, dtype=tensor.dtype, device=tensor.device).real.dtype
     return torch.empty(0, dtype=real, device=tensor.device).set_(
         tensor.untyped_storage(),
         2 * tensor.storage_offset(),
