@@ -117,11 +117,11 @@ def test_log10_int_promotes_to_float(dtype):
     utils.gems_assert_close(res_out, ref_out, torch.float32)
 
 
-def _log10_backward_reference(inp):
+def _log10_backward_reference(inp, upcast=False):
     # The NPU ATen FP16 backward can differ from the CPU reference by two ULPs.
     if flag_gems.vendor_name == "ascend" and inp.dtype == torch.float16:
         return inp.cpu()
-    return utils.to_reference(inp)
+    return utils.to_reference(inp, upcast=upcast)
 
 
 @pytest.mark.log10_backward
@@ -132,13 +132,15 @@ def test_log10_backward(shape, dtype):
     if x.ndim == 2:
         x = x.t()
     x.requires_grad_()
-    ref_x = _log10_backward_reference(x.detach()).requires_grad_()
+    ref_x = _log10_backward_reference(x.detach(), upcast=True).requires_grad_()
     grad = torch.randn_like(x, memory_format=torch.contiguous_format)
 
     out = flag_gems.log10(x)
     ref_out = torch.log10(ref_x)
     (dx,) = torch.autograd.grad(out, x, grad)
-    (ref_dx,) = torch.autograd.grad(ref_out, ref_x, _log10_backward_reference(grad))
+    (ref_dx,) = torch.autograd.grad(
+        ref_out, ref_x, _log10_backward_reference(grad, upcast=True)
+    )
 
     utils.gems_assert_close(out, ref_out, dtype)
     utils.gems_assert_close(dx, ref_dx, dtype)

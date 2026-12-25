@@ -612,11 +612,30 @@ def _sum_backward_kernel(
         tl.store(out + offsets, value.to(out.dtype.element_ty), mask=mask)
 
 
+def _grad_view_strides(input_shape, keep_shape):
+    """Strides of the broadcast grad view: keep_shape contiguous strides with 0 on broadcast axes."""
+    nd = len(input_shape)
+    strides = [0] * nd
+    acc = 1
+    for i in range(nd - 1, -1, -1):
+        strides[i] = acc
+        acc *= keep_shape[i]
+    return tuple(
+        0 if keep_shape[i] == 1 and input_shape[i] != 1 else strides[i]
+        for i in range(nd)
+    )
+
+
 def _sum_input_grad(ctx, grad_output):
+    if grad_output.dtype == ctx.input_dtype and grad_output.is_contiguous():
+        # Same dtype: broadcast view like native aten, so no elementwise kernel runs.
+        return grad_output.as_strided(ctx.input_shape, ctx.grad_strides)
+    expanded = grad_output.reshape(ctx.keep_shape).expand(ctx.input_shape)
+    if grad_output.dtype == ctx.input_dtype:
+        return expanded
     grad = torch.empty(
         ctx.input_shape, dtype=ctx.input_dtype, device=grad_output.device
     )
-    expanded = grad_output.reshape(ctx.keep_shape).expand(ctx.input_shape)
     size = ctx.input_shape.numel()
     if size:
         block = 256
@@ -643,6 +662,7 @@ class _Sum(torch.autograd.Function):
         ctx.input_shape = inp.shape
         ctx.input_dtype = inp.dtype
         ctx.keep_shape = [1] * inp.ndim
+        ctx.grad_strides = _grad_view_strides(ctx.input_shape, ctx.keep_shape)
         return _sum_impl(inp, dtype=dtype)
 
     @staticmethod
@@ -657,6 +677,7 @@ class _SumDim(torch.autograd.Function):
         ctx.input_shape = inp.shape
         ctx.input_dtype = inp.dtype
         ctx.keep_shape = [1 if d in dims else size for d, size in enumerate(inp.shape)]
+        ctx.grad_strides = _grad_view_strides(ctx.input_shape, ctx.keep_shape)
         return _sum_dim_impl(inp, dim, keepdim, dtype, None)
 
     @staticmethod

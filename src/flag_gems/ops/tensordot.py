@@ -29,11 +29,26 @@ from flag_gems.utils import triton_lang_extension as ext
 logger = logging.getLogger(__name__)
 
 
+def _prune_metax_fp64_configs(configs, named_args, **kwargs):
+    """Use a single small tile for the MetaX manual fp64 matmul path."""
+    args = {**named_args, **kwargs}
+    if args.get("MANUAL_FP64", False):
+        return [
+            triton.Config(
+                {"BLOCK_M": 32, "BLOCK_N": 32, "BLOCK_K": 16},
+                num_warps=4,
+                num_stages=1,
+            )
+        ]
+    return configs
+
+
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("mm"),
     key=["M", "N", "K"],
     strategy=["align32", "align32", "align32"],
+    prune_configs_by={"early_config_prune": _prune_metax_fp64_configs},
     warmup=5,
     rep=10,
 )
@@ -56,6 +71,7 @@ def tensordot_mm_kernel(
     BLOCK_K: tl.constexpr,
     GROUP_M: tl.constexpr,
     IS_FP64: tl.constexpr = False,
+    MANUAL_FP64: tl.constexpr = False,
     # NOTE: accepted and unused. This kernel shares the "mm" tune configs
     # (see the libtuner decorator above), and on the backends whose own mm
     # kernel implements split-K those configs carry SPLIT_K. Declaring it
@@ -87,26 +103,37 @@ def tensordot_mm_kernel(
     else:
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
-    for start_k in range(0, K, BLOCK_K):
-        rk = (start_k + tl.arange(0, BLOCK_K)).to(tl.int64)
-        mask_k = rk < K
-        a = tl.load(
-            A + (ram[:, None] * stride_am + rk[None, :] * stride_ak),
-            mask=mask_k[None, :],
-            other=0.0,
-        )
-        b = tl.load(
-            B + (rk[:, None] * stride_bk + rbn[None, :] * stride_bn),
-            mask=mask_k[:, None],
-            other=0.0,
-        )
-        if a.dtype != b.dtype:
-            a = a.to(C.dtype.element_ty)
-            b = b.to(C.dtype.element_ty)
-        if IS_FP64:
-            acc += tl.dot(a, b, allow_tf32=False)
-        else:
-            acc += tl.dot(a, b, out_dtype=tl.float32, allow_tf32=False)
+    if IS_FP64 and MANUAL_FP64:
+        # MACA's tl.dot lowering returns wrong fp64 results; accumulate the
+        # outer product one contraction step at a time instead.
+        for k in range(0, K):
+            a_col = tl.load(A + (ram * stride_am + k * stride_ak))
+            b_row = tl.load(B + (k * stride_bk + rbn * stride_bn))
+            if a_col.dtype != b_row.dtype:
+                a_col = a_col.to(C.dtype.element_ty)
+                b_row = b_row.to(C.dtype.element_ty)
+            acc += a_col[:, None] * b_row[None, :]
+    else:
+        for start_k in range(0, K, BLOCK_K):
+            rk = (start_k + tl.arange(0, BLOCK_K)).to(tl.int64)
+            mask_k = rk < K
+            a = tl.load(
+                A + (ram[:, None] * stride_am + rk[None, :] * stride_ak),
+                mask=mask_k[None, :],
+                other=0.0,
+            )
+            b = tl.load(
+                B + (rk[:, None] * stride_bk + rbn[None, :] * stride_bn),
+                mask=mask_k[:, None],
+                other=0.0,
+            )
+            if a.dtype != b.dtype:
+                a = a.to(C.dtype.element_ty)
+                b = b.to(C.dtype.element_ty)
+            if IS_FP64:
+                acc += tl.dot(a, b, allow_tf32=False)
+            else:
+                acc += tl.dot(a, b, out_dtype=tl.float32, allow_tf32=False)
 
     acc = acc.to(C.dtype.element_ty)
     rm = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
@@ -145,6 +172,8 @@ def _matmul_2d(a, b, out=None):
             out.stride(1),
             GROUP_M=8,
             IS_FP64=a.dtype == torch.float64,
+            MANUAL_FP64=a.dtype == torch.float64
+            and runtime.device.vendor_name == "metax",
         )
     return out
 
