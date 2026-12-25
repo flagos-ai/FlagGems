@@ -49,6 +49,42 @@ def _safe_softmax_kernel(
     tl.store(output_ptr + row_offset + cols, softmax, mask=mask)
 
 
+@triton.jit
+def _safe_softmax_wide_kernel(
+    input_ptr, output_ptr, n_rows, n_cols, BLOCK_SIZE: tl.constexpr
+):
+    row_id = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_SIZE)
+    n_tiles = tl.cdiv(n_cols, BLOCK_SIZE)
+    neg_inf = -float("inf")
+    row_offset = row_id * n_cols
+
+    running_max = neg_inf
+    running_sum = 0.0
+    for tile in range(n_tiles):
+        offs = tile * BLOCK_SIZE + cols
+        x = tl.load(input_ptr + row_offset + offs, mask=offs < n_cols, other=neg_inf)
+        x = x.to(tl.float32)
+        tile_max = tl.max(x, axis=0)
+        new_max = tl.maximum(running_max, tile_max)
+        safe_max = tl.where(new_max == neg_inf, 0.0, new_max)
+        running_sum = running_sum * tl.exp(running_max - safe_max) + tl.sum(
+            tl.exp(x - safe_max), axis=0
+        )
+        running_max = new_max
+
+    all_neginf = running_max == neg_inf
+    safe_final_max = tl.where(all_neginf, 0.0, running_max)
+    safe_final_sum = tl.where(all_neginf, 1.0, running_sum)
+    for tile in range(n_tiles):
+        offs = tile * BLOCK_SIZE + cols
+        mask = offs < n_cols
+        x = tl.load(input_ptr + row_offset + offs, mask=mask, other=neg_inf)
+        y = tl.exp(x.to(tl.float32) - safe_final_max) / safe_final_sum
+        y = tl.where(all_neginf, tl.zeros([BLOCK_SIZE], dtype=tl.float32), y)
+        tl.store(output_ptr + row_offset + offs, y, mask=mask)
+
+
 def _safe_softmax(x: torch.Tensor, dim: int = -1, dtype: torch.dtype = None):
     logger.debug("GEMS _SAFE_SOFTMAX")
     assert (
@@ -81,10 +117,17 @@ def _safe_softmax(x: torch.Tensor, dim: int = -1, dtype: torch.dtype = None):
             return 1
         return 1 << (v - 1).bit_length()
 
-    BLOCK_SIZE = min(4096, _next_pow2(n_cols))
     grid = lambda meta: (n_rows,)
 
-    _safe_softmax_kernel[grid](y_fp32, out_fp32, n_rows, n_cols, BLOCK_SIZE=BLOCK_SIZE)
+    if n_cols <= 4096:
+        BLOCK_SIZE = _next_pow2(n_cols)
+        _safe_softmax_kernel[grid](
+            y_fp32, out_fp32, n_rows, n_cols, BLOCK_SIZE=BLOCK_SIZE
+        )
+    else:
+        _safe_softmax_wide_kernel[grid](
+            y_fp32, out_fp32, n_rows, n_cols, BLOCK_SIZE=4096
+        )
 
     out = out_fp32
     if dtype is not None:
