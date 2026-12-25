@@ -23,7 +23,7 @@ from . import accuracy_utils as utils
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_fix_(shape, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device) * 10
-    ref_inp = utils.to_reference(inp, True)
+    ref_inp = utils.to_reference(inp.clone(), True)
 
     ref_out = ref_inp.fix_()
     res_out = flag_gems.fix_(inp)
@@ -40,6 +40,8 @@ def test_fix__byte(shape, dtype):
     # ATen fix_ accepts integer dtypes and leaves them unchanged.
     inp = utils.randint_in_range(shape, dtype).to(flag_gems.device)
     ref_inp = utils.to_reference(inp.clone())
+    if flag_gems.vendor_name == "ascend":
+        ref_inp = ref_inp.cpu()
 
     ref_out = ref_inp.fix_()
     res_out = flag_gems.fix_(inp)
@@ -76,6 +78,23 @@ FIX_INPLACE_SPEC_DTYPES = [
 ] + utils.FP8_DTYPES
 
 
+def _cast_fix_input(values, dtype):
+    if flag_gems.vendor_name == "ascend" and dtype in utils.FP8_DTYPES:
+        # 910B cannot cast between FP32 and FP8. Quantize the same input
+        # on CPU and check that its encoding reaches the device losslessly.
+        encoded = values.cpu().to(dtype).view(torch.uint8)
+        raw = encoded.to(values.device)
+        utils.gems_assert_equal(raw.cpu(), encoded)
+        return raw.view(dtype)
+    return values.to(dtype)
+
+
+def _snapshot_float(inp):
+    if flag_gems.vendor_name == "ascend" and inp.dtype in utils.FP8_DTYPES:
+        return inp.view(torch.uint8).cpu().view(inp.dtype).float()
+    return inp.float().cpu()
+
+
 def _make_fix_inplace_input(dtype, shape, low, high):
     """Sample a fix_ operand in [low, high] with both ends pinned."""
     if dtype.is_floating_point:
@@ -92,13 +111,12 @@ def _make_fix_inplace_input(dtype, shape, low, high):
         lower = values < 0.5
         inp[lower] = low + values[lower] * 2 * (0.0 - low)
         inp[~lower] = (values[~lower] - 0.5) * 2 * high
-        inp = inp.to(dtype)
         if inp.numel() > 1:
             edges = torch.tensor(
                 [low, high], dtype=torch.float32, device=flag_gems.device
-            ).to(dtype)
+            )
             inp.view(-1)[:2] = edges
-        return inp
+        return _cast_fix_input(inp, dtype)
     if high is None:
         high = torch.iinfo(dtype).max
     if low is None:
@@ -130,7 +148,7 @@ def test_fix__range(shape, dtype, value_range):
     _, low, high = value_range
     inp = _make_fix_inplace_input(dtype, shape, low, high)
     if dtype.is_floating_point:
-        snapshot = inp.float().cpu().clone()
+        snapshot = _snapshot_float(inp).clone()
     else:
         # int32 values above 2**24 lose precision in fp32; the reference for
         # integer dtypes runs on the original values.
@@ -143,7 +161,7 @@ def test_fix__range(shape, dtype, value_range):
     ref_out = torch.fix(snapshot).to(dtype)
     if dtype.is_floating_point:
         utils.gems_assert_close(
-            inp.float().cpu(), ref_out.float().cpu(), torch.float32, equal_nan=True
+            _snapshot_float(inp), ref_out.float().cpu(), torch.float32, equal_nan=True
         )
     else:
         utils.gems_assert_equal(inp.cpu(), ref_out)
@@ -155,9 +173,10 @@ def test_fix__range(shape, dtype, value_range):
 def test_fix__integer_identity(shape, dtype):
     # Integer dtypes pass through fix_ unchanged, including the dtype extremes.
     inp = _make_fix_inplace_input(dtype, shape, None, None)
+    reference = utils.to_reference(inp.clone())
     res_out = flag_gems.fix_(inp)
 
-    utils.gems_assert_equal(res_out, utils.to_reference(inp))
+    utils.gems_assert_equal(res_out, reference)
     assert res_out.dtype == dtype
 
 
@@ -174,15 +193,20 @@ def test_fix__integer_identity(shape, dtype):
 def test_fix__special_values(dtype, scenario, payload):
     # NaN propagates through trunc and -0.0 stays -0.0 for the negative
     # branch. The reference runs in fp32 for fp8 (no ATen fix_ kernel there).
-    inp = torch.tensor(payload, dtype=torch.float32, device=flag_gems.device).to(dtype)
-    snapshot = inp.float().cpu().clone()
+    inp = _cast_fix_input(
+        torch.tensor(payload, dtype=torch.float32, device=flag_gems.device), dtype
+    )
+    snapshot = _snapshot_float(inp).clone()
     ref_out = torch.fix(snapshot).to(dtype)
     res_out = flag_gems.fix_(inp)
 
     assert res_out is inp
-    utils.gems_assert_close(
-        inp.float().cpu(), ref_out.float().cpu(), torch.float32, equal_nan=True
-    )
+    actual = _snapshot_float(inp)
+    expected = ref_out.float().cpu()
+    utils.gems_assert_close(actual, expected, torch.float32, equal_nan=True)
+    if flag_gems.vendor_name == "ascend":
+        zeros = expected == 0
+        utils.gems_assert_equal(actual[zeros].signbit(), expected[zeros].signbit())
 
 
 @pytest.mark.fix_
@@ -198,7 +222,7 @@ def test_fix__infinite_values(dtype, scenario, payload):
     # +-inf propagate through trunc for the regular float dtypes (fp8 is
     # covered by the finite payload grid above).
     inp = torch.tensor(payload, dtype=torch.float32, device=flag_gems.device).to(dtype)
-    ref_out = torch.fix(inp.float().cpu()).to(dtype)
+    ref_out = torch.fix(_snapshot_float(inp)).to(dtype)
     res_out = flag_gems.fix_(inp)
 
     utils.gems_assert_close(
@@ -214,7 +238,7 @@ def test_fix__noncontiguous(dtype):
     if dtype.is_floating_point:
         inp = torch.randn(8, 18, dtype=dtype, device=flag_gems.device) * 10
         inp = inp[::2, ::3]
-        snapshot = inp.float().cpu().clone()
+        snapshot = _snapshot_float(inp).clone()
     else:
         # randn has no int64 kernel on CUDA; integers pass through fix_
         # unchanged, so the sliced layout is what this case exercises.
@@ -226,7 +250,9 @@ def test_fix__noncontiguous(dtype):
     assert res_out is inp
     ref_out = torch.fix(snapshot)
     if dtype.is_floating_point:
-        utils.gems_assert_close(inp.float().cpu(), ref_out.float().cpu(), torch.float32)
+        utils.gems_assert_close(
+            _snapshot_float(inp), ref_out.float().cpu(), torch.float32
+        )
     else:
         utils.gems_assert_equal(inp.cpu(), ref_out)
 
@@ -242,5 +268,144 @@ def test_fix__empty_and_zero_dim(dtype):
     zero_dim = torch.tensor(
         -1.5 if dtype.is_floating_point else -2, dtype=dtype, device=flag_gems.device
     )
+    expected = torch.fix(zero_dim.cpu().clone())
     res_out = flag_gems.fix_(zero_dim)
-    utils.gems_assert_equal(res_out, torch.fix(zero_dim.cpu()))
+    utils.gems_assert_equal(res_out, expected)
+
+
+@pytest.mark.fix_
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend backend coverage")
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_fix_ascend_strided_storage(dtype, caplog):
+    inp = torch.tensor(
+        [-0.5, -0.0, 17.75, -2.75, 3.5, float("inf"), float("nan"), -11.5],
+        device=flag_gems.device,
+        dtype=dtype,
+    ).repeat(21, 1)
+    ref = inp.cpu()
+    view = inp[1::2, :7].T
+    ref[1::2, :7].T.fix_()
+    metadata = (view.data_ptr(), view.storage_offset(), view.shape, view.stride())
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.fix_)):
+        out = flag_gems.fix_(view)
+    assert f"{utils.gems_log_prefix(flag_gems.fix_)} FIX_" in caplog.text
+    assert out is view
+    assert (out.data_ptr(), out.storage_offset(), out.shape, out.stride()) == metadata
+    actual = inp.cpu()
+    utils.gems_assert_equal(actual, ref, equal_nan=True)
+    non_nan = ~ref.isnan()
+    utils.gems_assert_equal(actual[non_nan].signbit(), ref[non_nan].signbit())
+
+
+@pytest.mark.fix_
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend backend coverage")
+def test_fix_ascend_version():
+    inp = torch.tensor([-0.25, -1.75, 1.75], device=flag_gems.device)
+    ref = inp.cpu().fix_()
+    version = inp._version
+    assert flag_gems.fix_(inp) is inp
+    assert inp._version == version + 1
+    actual = inp.cpu()
+    utils.gems_assert_equal(actual, ref)
+    utils.gems_assert_equal(actual.signbit(), ref.signbit())
+
+
+@pytest.mark.fix_
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend backend coverage")
+def test_fix_ascend_inplace_autograd():
+    source = torch.tensor([-0.25, -1.75, 1.75], device=flag_gems.device)
+    source.requires_grad_()
+    inp = source.clone()
+    version = inp._version
+    assert flag_gems.fix_(inp) is inp
+    with pytest.raises(RuntimeError, match="leaf Variable"):
+        flag_gems.fix_(source)
+    assert inp._version == version + 1
+    utils.gems_assert_equal(source.cpu(), torch.tensor([-0.25, -1.75, 1.75]))
+    inp.sum().backward()
+    utils.gems_assert_equal(source.grad.cpu(), torch.zeros(3))
+
+
+@pytest.mark.fix_
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend backend coverage")
+@pytest.mark.parametrize("strided", [False, True])
+def test_fix_ascend_forward_ad(strided):
+    def run(storage, op):
+        primal = storage[:, ::2] if strided else storage
+        tangent = torch.full_like(storage, 3)
+        tangent_view = tangent[:, ::2] if strided else tangent
+        with torch.autograd.forward_ad.dual_level():
+            dual = torch.autograd.forward_ad.make_dual(primal, tangent_view)
+            original = torch.autograd.forward_ad.unpack_dual(dual).tangent
+            tangent_version = original._version
+            version = dual._version
+            result = op(dual)
+            actual = torch.autograd.forward_ad.unpack_dual(result)
+            assert result is dual and result._version == version + 1
+            assert actual.tangent is not None
+            assert actual.tangent.data_ptr() == original.data_ptr()
+            assert actual.tangent._version == tangent_version + 1
+            return storage.cpu(), tangent.cpu(), actual.tangent.cpu()
+
+    values = torch.tensor([[-0.25, 0.75, -1.75, 1.75], [2.75, -0.0, 3.75, -3.75]])
+    expected = run(values.clone(), torch.Tensor.fix_)
+    actual = run(values.to(flag_gems.device), flag_gems.fix_)
+    for output, reference in zip(actual, expected):
+        utils.gems_assert_equal(output, reference)
+    utils.gems_assert_equal(actual[0].signbit(), expected[0].signbit())
+
+
+@pytest.mark.fix_
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend backend coverage")
+@pytest.mark.parametrize("kind", ["leaf", "leaf_view", "split", "chunk", "no_grad"])
+def test_fix_ascend_rejects_before_write(kind):
+    leaf = torch.tensor(
+        [-1.75, 2.25, -0.5, 3.25], device=flag_gems.device, requires_grad=True
+    )
+    base = leaf if kind in ("leaf", "leaf_view") else leaf.clone()
+    if kind == "leaf":
+        view = base
+    elif kind == "leaf_view":
+        view = base[1:]
+    elif kind == "split":
+        view = base.split(2)[0]
+    elif kind == "chunk":
+        view = base.chunk(2)[0]
+    else:
+        with torch.no_grad():
+            view = base[1:]
+    before = base.detach().cpu()
+    version = base._version
+    with pytest.raises(RuntimeError):
+        flag_gems.fix_(view)
+    assert base._version == version
+    utils.gems_assert_equal(base.detach().cpu(), before)
+
+
+@pytest.mark.fix_
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend backend coverage")
+def test_fix_ascend_inference_rejects_before_write():
+    with torch.inference_mode():
+        data = torch.tensor([-1.75, 2.25], device=flag_gems.device)
+    before = data.cpu()
+    with pytest.raises(RuntimeError, match="InferenceMode"):
+        flag_gems.fix_(data)
+    utils.gems_assert_equal(data.cpu(), before)
+
+
+@pytest.mark.fix_
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend backend coverage")
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+def test_fix_ascend_fp8_encodings(dtype):
+    # Exercise every byte, including subnormals, signed zeros and NaNs.
+    codes = torch.arange(256, dtype=torch.uint8)
+    expected = torch.fix(codes.view(dtype).float()).to(dtype).view(torch.uint8)
+    storage = torch.full((770,), 17, dtype=torch.uint8)
+    storage[1:769:3] = codes
+    device_storage = storage.to(flag_gems.device)
+    view = device_storage[1:769:3].view(dtype)
+    version = view._version
+    assert flag_gems.fix_(view) is view
+    assert view._version == version + 1
+    storage[1:769:3] = expected
+    utils.gems_assert_equal(device_storage.cpu(), storage)

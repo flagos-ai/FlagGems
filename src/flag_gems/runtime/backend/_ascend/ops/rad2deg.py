@@ -57,7 +57,6 @@ pointer (`x_ptr + base`) fails to legalize on this toolchain.
 import logging
 
 import torch
-import torch_npu  # noqa: F401  (must be imported before triton in this environment)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl

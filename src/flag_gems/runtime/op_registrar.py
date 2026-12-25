@@ -14,6 +14,8 @@
 
 import warnings
 
+import torch
+
 from . import backend, common, error
 from .backend.device_finder import DeviceDetector
 
@@ -110,13 +112,40 @@ class GeneralOpRegistrar:
     def _extra_dispatch_keys(item):
         return tuple(item[3]) if len(item) > 3 else ()
 
+    @staticmethod
+    def _is_generic_autograd_fallthrough(dispatch_spec):
+        # ``(dispatch_key, fallthrough_kernel)`` on an Autograd key replaces
+        # ATen's own backward formula for that operator.
+        return (
+            isinstance(dispatch_spec, tuple)
+            and len(dispatch_spec) == 2
+            and dispatch_spec[1] is torch.library.fallthrough_kernel
+            and str(dispatch_spec[0]).startswith(torch._C.DispatchKey.Autograd.name)
+        )
+
     def _normalized_config(self, item):
         key, fn = item[0], item[1]
-        return (
-            key,
-            self._resolve_live_override(key, fn),
-            self._extra_dispatch_keys(item),
-        )
+        resolved = self._resolve_live_override(key, fn)
+        extra = self._extra_dispatch_keys(item)
+        # An Autograd fallthrough belongs to the implementation that declared
+        # it (an ``autograd.Function`` wrapper builds the node itself). When a
+        # backend override replaces that implementation with a forward-only
+        # one, the formula is gone and the call returns a tensor with no
+        # ``grad_fn`` -- gradients silently disappear. A plain backend Autograd
+        # key would also register the replacement in place of ATen's formula.
+        # Drop both while keeping any explicit per-key implementations.
+        if (
+            getattr(fn, "attaches_autograd", False)
+            and not getattr(resolved, "attaches_autograd", False)
+            and resolved is not fn
+        ):
+            extra = tuple(
+                spec
+                for spec in extra
+                if spec != f"Autograd{self.reg_key}"
+                and not self._is_generic_autograd_fallthrough(spec)
+            )
+        return (key, resolved, extra)
 
     def _resolve_live_override(self, key, fn):
         # Config entries capture a function reference at import time. If that
@@ -263,10 +292,97 @@ class GeneralOpRegistrar:
                 # Older torch versions don't support allow_override
                 self.lib.impl(key, device_fn, device_key)
         else:
-            self.lib.impl(key, device_fn, device_key)
+            try:
+                self.lib.impl(key, device_fn, device_key)
+            except RuntimeError as err:
+                # The Kunlunxin vendor torch ships a persistent Python shim
+                # only for aten::cudnn_batch_norm (which its torch lacks);
+                # use_gems()/only_enable() must still be able to take it over
+                # while the context is active.  Other registrations keep the
+                # normal duplicate-kernel error.
+                if (
+                    self.device.vendor == common.vendors.KUNLUNXIN
+                    and key == "cudnn_batch_norm"
+                    and "already a kernel registered from python" in str(err)
+                ):
+                    self.lib.impl(key, device_fn, device_key, allow_override=True)
+                else:
+                    raise
 
         for dispatch_key, dispatch_fn in dispatch_impls:
             self.lib.impl(key, dispatch_fn, dispatch_key)
+
+        if key == "new_zeros.out":
+            from flag_gems.runtime.new_zeros_fake import register_new_zeros_out_fake
+
+            register_new_zeros_out_fake(self.lib)
+
+        if (
+            key in self._COMPLEX_REDUCTIONS
+            and self.device.vendor == common.vendors.KUNLUNXIN
+        ):
+            self._register_kunlun_reduction_views(key)
+
+    _COMPLEX_REDUCTIONS = {
+        "sum",
+        "sum.dim_IntList",
+        "sum.out",
+        "sum.IntList_out",
+        "mean",
+        "mean.dim",
+        "prod",
+        "prod.dim_int",
+    }
+
+    def _register_kunlun_reduction_views(self, key):
+        get_kernel = getattr(torch.library, "get_kernel", None)
+        if get_kernel is None:
+            warnings.warn(
+                "KunlunXin complex view routing requires torch.library.get_kernel; "
+                "using the native math-bit fallback."
+            )
+            return
+
+        name, _, overload = key.partition(".")
+        op = getattr(getattr(torch.ops.aten, name), overload or "default")
+        device = self.device.name
+        negative = torch._C.DispatchKey.Negative
+        conjugate = torch._C.DispatchKey.Conjugate
+
+        def handler(native):
+            def dispatch(keys, inp, *args, **kwargs):
+                # Math-bit registrations are global, including other devices
+                # and real reductions. Keep their original boxed paths.
+                out = kwargs.get("out")
+                dtype = kwargs.get("dtype")
+                if (
+                    inp.device.type == device
+                    and inp.layout == torch.strided
+                    and (
+                        out is None
+                        or (out.device == inp.device and out.layout == torch.strided)
+                    )
+                    and (
+                        inp.is_complex()
+                        or (out is not None and out.is_complex())
+                        or (dtype is not None and dtype.is_complex)
+                    )
+                ):
+                    # complex_reduction consumes lazy input/output flags itself.
+                    # The native fallbacks can first clone/copy the view.
+                    return op.redispatch(
+                        keys.remove(negative).remove(conjugate), inp, *args, **kwargs
+                    )
+                return native.call_boxed(keys, inp, *args, **kwargs)
+
+            return dispatch
+
+        # Capture both original handlers before installing either override.
+        # Own the overrides in the same Library as the device entry.
+        bits = ("Negative", "Conjugate")
+        native_handlers = [(bit, get_kernel(op, bit)) for bit in bits]
+        for bit, native in native_handlers:
+            self.lib.impl(key, handler(native), bit, with_keyset=True)
 
     def for_each(self):
         for key, func, extra_dispatch_keys in self.config:

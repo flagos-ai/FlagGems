@@ -21,6 +21,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
+
 logger = logging.getLogger(__name__)
 
 _BLOCK = 4096
@@ -130,7 +132,9 @@ def _num_vectorcore():
     try:
         from triton.runtime import driver
 
-        props = driver.active.utils.get_device_properties(torch.npu.current_device())
+        props = driver.active.utils.get_device_properties(
+            torch_device_fn.current_device()
+        )
         q = int(props["num_vectorcore"])
         if q > 0:
             n = q
@@ -226,7 +230,10 @@ def softplus_backward(grad_output, self=_UNSET, beta=1.0, threshold=20.0):
 
     # Value-returning contract path: run(grad_output, self, beta, threshold)
     # directly returns grad_input from the Triton backward kernel.
-    return _launch_backward(grad_output, self, beta, threshold)
+    import importlib
+
+    generic = importlib.import_module("flag_gems.ops.softplus")
+    return generic.softplus_backward(grad_output, self, beta, threshold)
 
 
 # Expose the exact public contract signature for admission introspection while

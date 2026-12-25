@@ -20,27 +20,43 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime.backend._ascend.utils import CORE_NUM
 from flag_gems.utils import libentry
 from flag_gems.utils.shape_utils import can_use_int32_index
 
 logger = logging.getLogger(__name__)
 
-_SLAB_WIDTH_SHIFT = 23
-_SLAB_GRID_SHIFT = 16
-
 
 @triton.jit
 def _reflect(coordinate, pad, length):
-    mirrored = tl.abs(coordinate - pad)
-    return tl.minimum(mirrored, 2 * (length - 1) - mirrored)
+    mirrored = tl.abs(coordinate - pad.to(coordinate.dtype))
+    edge = (length.to(coordinate.dtype) - 1) * 2
+    return tl.minimum(mirrored, edge - mirrored)
 
 
 @triton.jit
-def _slab_quotient(index, divisor, reciprocal, shift: tl.constexpr):
-    # Program indices fit in 16 bits. The rounded-up reciprocal overshoots
-    # the quotient by at most one, and the unsigned product fits in 32 bits.
-    estimate = ((index.to(tl.uint32) * reciprocal.to(tl.uint32)) >> shift).to(tl.int32)
-    return estimate - (estimate * divisor > index).to(tl.int32)
+def _lane_div(lane, reciprocal, shift):
+    return ((lane.to(tl.uint32) * reciprocal.to(tl.uint32)) >> shift).to(tl.int32)
+
+
+def _divider(block, divisor):
+    # For lane < block, rounding the reciprocal up adds < 1/divisor.
+    # With block <= 8192 the intermediate product fits in uint32.
+    shift = (block * divisor - 1).bit_length()
+    return triton.cdiv(1 << shift, divisor), shift
+
+
+@triton.jit
+def _split_axis(base, delta, size, BLOCK: tl.constexpr):
+    # Keep the potentially large quotient scalar. Vector division on Ascend
+    # can round offsets beyond the exact integer range of float32.
+    outer = base // size
+    start = base - outer * size
+    # delta < BLOCK. Large dimensions can cross at most one boundary.
+    local = tl.minimum(start, BLOCK).to(tl.int32) + delta
+    carry = local // tl.minimum(size, BLOCK).to(tl.int32)
+    carry = tl.where(size > BLOCK, (delta >= size - start).to(tl.int32), carry)
+    return outer, carry, start + delta - carry * size
 
 
 @libentry()
@@ -113,13 +129,11 @@ def _reflection_pad3d_flat(
             source_offset = offset
             destination_offset = offset
         else:
-            voxel = offset // PACK
-            w = voxel % OW
-            row = voxel // OW
-            h = row % OH
-            plane = row // OH
-            d = plane % OD
-            nc = plane // OD
+            base = block * (BLOCK // PACK)
+            delta = tl.arange(0, BLOCK) // PACK
+            row, dy, w = _split_axis(base, delta, OW, BLOCK)
+            plane, dz, h = _split_axis(row, dy, OH, BLOCK)
+            channel, dc, d = _split_axis(plane, dz, OD, BLOCK)
             if COPY:
                 iw = w
                 ih = h
@@ -129,11 +143,12 @@ def _reflection_pad3d_flat(
                 ih = _reflect(h, TOP, H)
                 id_ = _reflect(d, FRONT, D)
             if DENSE:
+                nc = channel + dc
                 source_offset = (((nc * D + id_) * H + ih) * W + iw) * PACK
                 destination_offset = offset
             else:
-                n = nc // C
-                c = nc % C
+                batch, dn, c = _split_axis(channel, dc, C, BLOCK)
+                n = batch + dn
                 source_offset = (n * SN + c * SC + id_ * SD + ih * SH + iw * SW) * PACK
                 destination_offset = (
                     n * TN + c * TC + d * TD + h * TH + w * TW
@@ -158,6 +173,35 @@ def _reflection_pad3d_flat(
         tl.store(destination + destination_offset, value, mask)
 
 
+@triton.jit
+def _slab_indices(tile, height_tiles, rows, row, iw, H, OH, W, TOP, step):
+    h_start = (tile % height_tiles) * rows
+    count = tl.minimum(rows, OH - h_start)
+    # Minimum reflected row on [lo, hi], including a crossing through zero.
+    lo = h_start - TOP
+    hi = lo + count - 1
+    start = tl.maximum(-hi, tl.minimum(tl.maximum(lo, 0), 2 * (H - 1) - hi))
+    ih = _reflect(h_start + tl.minimum(row, count.to(tl.int32) - 1), TOP, H)
+    return h_start, count, start, ((ih - start).to(tl.int32) * W + iw) * step
+
+
+@triton.jit
+def _reverse_strip(source, destination, end, length, dst, SINGLE: tl.constexpr):
+    lane = tl.arange(0, 128)
+    for start in range(0, 128 if SINGLE else length, 128):
+        base = tl.maximum(0, end - start - 127)
+        values = tl.load(source + base + lane)
+        if values.dtype == tl.int16:
+            values = values.to(tl.float16, bitcast=True)
+        index = tl.maximum(end - start - base - lane, 0)
+        data = tl.gather(values, index, 0)
+        tl.store(
+            destination + dst + start + lane,
+            data.to(destination.dtype.element_ty, bitcast=True),
+            lane < length - start,
+        )
+
+
 @libentry()
 @triton.jit(
     do_not_specialize=[
@@ -170,10 +214,15 @@ def _reflection_pad3d_flat(
         "FRONT",
         "TOP",
         "LEFT",
-        "OW_RECIPROCAL",
-        "TILES",
-        "TILES_RECIPROCAL",
-        "OD_RECIPROCAL",
+        "rows",
+        "height_tiles",
+        "tiles",
+        "width_reciprocal",
+        "width_shift",
+        "src_step",
+        "dst_step",
+        "step_reciprocal",
+        "step_shift",
     ]
 )
 def _reflection_pad3d_slab(
@@ -188,96 +237,223 @@ def _reflection_pad3d_slab(
     FRONT,
     TOP,
     LEFT,
-    OW_RECIPROCAL,
-    RECIP_SHIFT: tl.constexpr,
-    GRID_SHIFT: tl.constexpr,
-    ROWS: tl.constexpr,
-    TILES,
-    TILES_RECIPROCAL,
-    OD_RECIPROCAL,
-    IN_W: tl.constexpr,
-    OUT_W: tl.constexpr,
-    FULL_IN_WIDTH: tl.constexpr,
-    ONE_HEIGHT_TILE: tl.constexpr,
-    PACKED: tl.constexpr,
+    rows,
+    height_tiles,
+    tiles,
+    width_reciprocal,
+    width_shift,
+    src_step,
+    dst_step,
+    step_reciprocal,
+    step_shift,
+    REUSE: tl.constexpr,
+    WHOLE_PLANE: tl.constexpr,
+    STRIDED_OUT: tl.constexpr,
+    WIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
-    program = tl.program_id(0)
-    if ONE_HEIGHT_TILE:
-        plane = program
+    if src_step is None:
+        src_step = 1
+        dst_step = 1
+    lane = tl.arange(0, BLOCK)
+    row = _lane_div(lane, width_reciprocal, width_shift)
+    # Physical lanes cover the gaps too. Only the view's lanes are stored.
+    if STRIDED_OUT:
+        logical = _lane_div(lane, step_reciprocal, step_shift)
+        col = logical - row * OW
+        selected = logical * dst_step == lane
+    else:
+        col = lane - row * OW
+    iw = _reflect(col, LEFT, W)
+    if WHOLE_PLANE:
+        # Both planes fit. Build a single map for every depth and channel.
         h_start = 0
-    else:
-        plane = _slab_quotient(program, TILES, TILES_RECIPROCAL, GRID_SHIFT)
-        h_start = (program - plane * TILES) * ROWS
-    h_end = tl.minimum(h_start + ROWS, OH)
-    nc = _slab_quotient(plane, OD, OD_RECIPROCAL, GRID_SHIFT)
-    d = plane - nc * OD
-    id_ = _reflect(d, FRONT, D)
-    # A reflected interval of ROWS spans at most ROWS source rows.
-    h_first = _reflect(h_start, TOP, H)
-    h_last = _reflect(h_end - 1, TOP, H)
-    start = tl.minimum(h_first, h_last)
-    start = tl.where((h_start <= TOP) & (TOP < h_end), 0, start)
+        start = 0
+        count = OH
+        index = _reflect(tl.minimum(row, OH - 1), TOP, H) * W + iw
+    elif REUSE:
+        h_start, count, start, index = _slab_indices(
+            tl.program_id(0), height_tiles, rows, row, iw, H, OH, W, TOP, src_step
+        )
+    for tile in range(tl.program_id(0), tiles, tl.num_programs(0)):
+        if WIDE:
+            tile = tile.to(tl.int64)
+        plane = tile if WHOLE_PLANE else tile // height_tiles
+        if not REUSE and not WHOLE_PLANE:
+            h_start = (tile % height_tiles) * rows
+            count = tl.minimum(rows, OH - h_start)
+            first = _reflect(h_start, TOP, H)
+            last = _reflect(h_start + count - 1, TOP, H)
+            start = tl.minimum(first, last)
+            start = tl.where((h_start <= TOP) & (TOP < h_start + count), 0, start)
+        channel_plane = plane // OD
+        id_ = _reflect(plane % OD, FRONT, D)
+        source_offset = ((channel_plane * D + id_) * H + start) * W
 
-    row_stride = IN_W if FULL_IN_WIDTH else W
-    src = tl.make_block_ptr(
-        base=source + (nc * D + id_) * H * row_stride,
-        shape=(H, row_stride),
-        strides=(row_stride, 1),
-        offsets=(start, 0),
-        block_shape=(ROWS, IN_W),
-        order=(1, 0),
-    )
-    if FULL_IN_WIDTH:
-        value = tl.load(src, boundary_check=(0,), padding_option="zero")
-    else:
-        value = tl.load(src, boundary_check=(0, 1), padding_option="zero")
-    if value.dtype == tl.int16:
-        # A3 gather accepts FP16 payloads. Bitcasting keeps the raw BF16 words
-        # while giving gather a supported type.
-        value = value.to(tl.float16, bitcast=True)
-    if PACKED:
-        # Flatten the valid slab at runtime so different widths in the same
-        # tile share one binary and still write a contiguous output span.
-        position = tl.arange(0, ROWS * OUT_W)
-        local_row = (position * OW_RECIPROCAL) >> RECIP_SHIFT
-        row = h_start + local_row
-        column = position - local_row * OW
-        valid = row < h_end
-        ir = tl.where(valid, _reflect(row, TOP, H) - start, 0)
-        iw = tl.where(valid, _reflect(column, LEFT, row_stride), 0)
-        data = tl.gather(value.reshape(ROWS * IN_W), ir * IN_W + iw, 0)
-        dst = tl.make_block_ptr(
-            base=destination + (plane * OH + h_start) * OW,
-            shape=((h_end - h_start) * OW,),
+        # Reflection is 1-Lipschitz, so these rows fit in the same contiguous
+        # scratch span as the output. Convert only BF16 storage words for gather.
+        length = (
+            H * W
+            if WHOLE_PLANE
+            else (tl.minimum(count, H - start) * W - 1) * src_step + 1
+        )
+        src = tl.make_block_ptr(
+            base=source + source_offset * src_step,
+            shape=(length,),
             strides=(1,),
             offsets=(0,),
-            block_shape=(ROWS * OUT_W,),
+            block_shape=(BLOCK,),
             order=(0,),
         )
-        tl.store(
-            dst,
-            data.to(destination.dtype.element_ty, bitcast=True),
-            boundary_check=(0,),
-        )
+        values = tl.load(src, boundary_check=(0,), padding_option="zero")
+        if values.dtype == tl.int16:
+            values = values.to(tl.float16, bitcast=True)
+        if not REUSE and not WHOLE_PLANE:
+            ih = _reflect(h_start + tl.minimum(row, count.to(tl.int32) - 1), TOP, H)
+            index = ((ih - start).to(tl.int32) * W + iw) * src_step
+        gathered = tl.gather(values, index, 0)
+        output = gathered.to(destination.dtype.element_ty, bitcast=True)
+        base = destination + (plane * OH + h_start) * OW * dst_step
+        if STRIDED_OUT:
+            length = (count * OW - 1) * dst_step + 1
+            tl.store(base + lane, output, (lane < length) & selected)
+        else:
+            dst = tl.make_block_ptr(
+                base=base,
+                shape=(count * OW,),
+                strides=(1,),
+                offsets=(0,),
+                block_shape=(BLOCK,),
+                order=(0,),
+            )
+            tl.store(dst, output, boundary_check=(0,))
+
+
+@libentry()
+@triton.jit(
+    do_not_specialize=[
+        "D",
+        "H",
+        "W",
+        "OD",
+        "OH",
+        "OW",
+        "FRONT",
+        "TOP",
+        "LEFT",
+        "tiles",
+        "width_tiles",
+        "columns",
+        "src_step",
+        "dst_step",
+        "step_reciprocal",
+        "step_shift",
+    ]
+)
+def _reflection_pad3d_columns(
+    source,
+    destination,
+    D,
+    H,
+    W,
+    OD,
+    OH,
+    OW,
+    FRONT,
+    TOP,
+    LEFT,
+    tiles,
+    width_tiles,
+    columns,
+    BULK: tl.constexpr,
+    SINGLE: tl.constexpr,
+    src_step,
+    dst_step,
+    step_reciprocal,
+    step_shift,
+    STRIDED_OUT: tl.constexpr,
+    WIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    lane = tl.arange(0, BLOCK)
+    if STRIDED_OUT:
+        logical = _lane_div(lane, step_reciprocal, step_shift)
+        selected = logical * dst_step == lane
     else:
-        r = tl.arange(0, ROWS)
-        ow = tl.arange(0, OUT_W)
-        valid_r = r + h_start < OH
-        valid_w = ow < OW
-        ir = tl.where(valid_r, _reflect(r + h_start, TOP, H) - start, 0)
-        iw = tl.where(valid_w, _reflect(ow, LEFT, row_stride), 0)
-        offsets = ir[:, None] * IN_W + iw[None, :]
-        data = tl.gather(value.reshape(ROWS * IN_W), offsets.reshape(ROWS * OUT_W), 0)
-        dst = tl.make_block_ptr(
-            base=destination + plane * OH * OW,
-            shape=(OH, OW),
-            strides=(OW, 1),
-            offsets=(h_start, 0),
-            block_shape=(ROWS, OUT_W),
-            order=(1, 0),
-        )
-        data = data.to(destination.dtype.element_ty, bitcast=True)
-        tl.store(dst, data.reshape(ROWS, OUT_W), boundary_check=(0, 1))
+        logical = lane
+    for tile in range(tl.program_id(0), tiles, tl.num_programs(0)):
+        if WIDE:
+            tile = tile.to(tl.int64)
+        row = tile // width_tiles
+        plane = row // OH
+        ih = _reflect(row % OH, TOP, H)
+        id_ = _reflect(plane % OD, FRONT, D)
+        if BULK:
+            # The two border strips are independent of the copy tile boundaries.
+            # Only the first and last tiles of a row write them.
+            offset = ((plane // OD * D + id_) * H + ih) * W
+            col = tile % width_tiles * BLOCK
+            right = OW - W - LEFT
+            valid = lane < W - col
+            x = tl.load(source + offset + col + lane, valid, other=0)
+            y = destination + row * OW
+            tl.store(y + LEFT + col + lane, x, valid)
+            # Reverse contiguous strips in UB, independently of the copy
+            # tile boundaries. OW <= 3 * W ensures a full 128-lane read fits.
+            if col == 0:
+                _reverse_strip(source + offset, y, LEFT, LEFT, 0, SINGLE)
+            if col + BLOCK >= W:
+                _reverse_strip(source + offset, y, W - 2, right, LEFT + W, SINGLE)
+        else:
+            col = tile % width_tiles * columns
+            count = tl.minimum(columns, OW - col)
+            first = _reflect(col, LEFT, W)
+            last = _reflect(col + count - 1, LEFT, W)
+            start = tl.where(
+                (col <= LEFT) & (LEFT < col + count), 0, tl.minimum(first, last)
+            )
+            offset = (((plane // OD * D + id_) * H + ih) * W + start) * src_step
+            src = tl.make_block_ptr(
+                base=source + offset,
+                shape=((tl.minimum(count, W - start) - 1) * src_step + 1,),
+                strides=(1,),
+                offsets=(0,),
+                block_shape=(BLOCK,),
+                order=(0,),
+            )
+            values = tl.load(src, boundary_check=(0,), padding_option="zero")
+            if values.dtype == tl.int16:
+                values = values.to(tl.float16, bitcast=True)
+            iw = _reflect(col + tl.minimum(logical, count.to(tl.int32) - 1), LEFT, W)
+            data = tl.gather(values, (iw - start).to(tl.int32) * src_step, 0)
+            output = data.to(destination.dtype.element_ty, bitcast=True)
+            base = destination + (row * OW + col) * dst_step
+            if STRIDED_OUT:
+                length = (count - 1) * dst_step + 1
+                tl.store(base + lane, output, (lane < length) & selected)
+            else:
+                dst = tl.make_block_ptr(
+                    base=base,
+                    shape=(count,),
+                    strides=(1,),
+                    offsets=(0,),
+                    block_shape=(BLOCK,),
+                    order=(0,),
+                )
+                tl.store(dst, output, boundary_check=(0,))
+
+
+def _pitch(tensor):
+    """Return the element spacing of a flattened view, or zero for irregular strides."""
+    if tensor.is_contiguous():
+        return 1
+    step = tensor.stride(-1)
+    expected = step
+    for size, stride in zip(reversed(tensor.shape), reversed(tensor.stride())):
+        if size > 1 and stride != expected:
+            return 0
+        expected *= size
+    return step
 
 
 def _strides5(tensor):
@@ -316,7 +492,13 @@ def _launch(input, out, front, top, left):
     channels, depth, height, width = input.shape[-4:]
     out_depth, out_height, out_width = out.shape[-3:]
     elements = out.numel() * pack
-    block = min(2048, max(128, triton.next_power_of_2(triton.cdiv(elements, 80))))
+    cores = CORE_NUM
+    # One program per vector core reuses the width indices across tiles.
+    # Grid-stride loops cover tensors larger than the launch grid.
+    grid_limit = min(65535, cores)
+    block = min(
+        2048, max(128, triton.next_power_of_2(triton.cdiv(elements, 2 * cores)))
+    )
     dense = input.is_contiguous() and out.is_contiguous()
     copy = front == top == left == 0 and (depth, height, width) == (
         out_depth,
@@ -324,7 +506,7 @@ def _launch(input, out, front, top, left):
         out_width,
     )
     wide = (
-        elements + block - 1 >= 2**31
+        elements + 4096 >= 2**31
         or not can_use_int32_index(input)
         or not can_use_int32_index(out)
         or (
@@ -339,28 +521,86 @@ def _launch(input, out, front, top, left):
         )
     )
 
-    in_width_tile = triton.next_power_of_2(width)
-    out_width_tile = triton.next_power_of_2(out_width)
-    slab_width = max(in_width_tile, out_width_tile)
-    can_tile_slab = (
-        dense
-        and not copy
-        and not wide
+    src_step, dst_step = _pitch(input), _pitch(out)
+    span_width = max(width * src_step, out_width * dst_step)
+    # The gather path needs both spans and index vectors in UB. A long
+    # contiguous row can instead use a larger copy tile and two short strips.
+    capacity = 4096
+    if (
+        0 < src_step <= 2048
+        and 0 < dst_step <= 2048
+        and (not copy or not dense)
         and not has_view_bits
-        and slab_width <= 256
         and input.dtype in (torch.float16, torch.bfloat16, torch.float32)
-    )
-    if can_tile_slab:
-        slab_rows = min(triton.next_power_of_2(out_height), 64, 8192 // slab_width)
-        height_tiles = triton.cdiv(out_height, slab_rows)
-        depth_planes = out.numel() // (out_height * out_width)
-        slab_grid = depth_planes * height_tiles
-    else:
-        slab_grid = 0
-    # Ascend's launcher encodes the number of programs in a uint16.
-    if 0 < slab_grid <= 65535:
+    ):
+        bulk = (
+            dense
+            and span_width * 2 > capacity
+            and 0 <= left
+            and 0 <= out_width - width - left
+        )
+        if bulk or span_width > capacity:
+            capacity = 8192 if bulk else 2048
+            columns = capacity // max(src_step, dst_step)
+            width_tiles = triton.cdiv(width if bulk else out_width, columns)
+            tiles = out.numel() // out_width * width_tiles
+            with torch_device_fn.device(input.device):
+                _reflection_pad3d_columns[(min(grid_limit, tiles),)](
+                    source,
+                    destination,
+                    depth,
+                    height,
+                    width,
+                    out_depth,
+                    out_height,
+                    out_width,
+                    front,
+                    top,
+                    left,
+                    tiles,
+                    width_tiles,
+                    columns,
+                    bulk,
+                    bulk and max(left, out_width - width - left) <= 128,
+                    src_step,
+                    dst_step,
+                    *_divider(capacity, dst_step),
+                    dst_step != 1,
+                    wide,
+                    capacity,
+                    multibuffer=False,
+                )
+            return
+        slab = triton.next_power_of_2(
+            max(512, min(capacity, min(out_height, 32) * span_width))
+        )
+
+        pitch = out_width * dst_step
+        rows = min(out_height, slab // span_width)
+        height_tiles = triton.cdiv(out_height, rows)
+        planes = out.numel() // (out_height * out_width)
+        tiles = planes * height_tiles
+        # A whole number of planes per wave keeps each program on the
+        # same row strip. The input and output spans stay in the same tile.
+        grid = min(grid_limit, tiles)
+        aligned_grid = grid // height_tiles * height_tiles
+        fits_plane = (
+            dense
+            and max(height * width, out_height * out_width) <= slab
+            and height_tiles == 1
+        )
+        # Precomputing the row map delays the first load. For dense data
+        # reuse it across two or more waves with at least half a gather tile.
+        amortize = not dense or (2 * slab >= capacity and tiles >= 2 * grid)
+        whole_plane = amortize and fits_plane and slab == capacity
+        reuse = bool(amortize and not fits_plane and aligned_grid)
+        spacing = (
+            (None,) * 4 if dense else (src_step, dst_step, *_divider(slab, dst_step))
+        )
+        if reuse:
+            grid = aligned_grid
         with torch_device_fn.device(input.device):
-            _reflection_pad3d_slab[(slab_grid,)](
+            _reflection_pad3d_slab[(grid,)](
                 source,
                 destination,
                 depth,
@@ -372,26 +612,22 @@ def _launch(input, out, front, top, left):
                 front,
                 top,
                 left,
-                # Rounded-up reciprocal is exact over the padded slab:
-                # position < 8192, width <= 256, and the error is < 1/width.
-                triton.cdiv(1 << _SLAB_WIDTH_SHIFT, out_width),
-                _SLAB_WIDTH_SHIFT,
-                _SLAB_GRID_SHIFT,
-                slab_rows,
+                rows,
                 height_tiles,
-                triton.cdiv(1 << _SLAB_GRID_SHIFT, height_tiles),
-                triton.cdiv(1 << _SLAB_GRID_SHIFT, out_depth),
-                in_width_tile,
-                out_width_tile,
-                width == in_width_tile,
-                height_tiles == 1,
-                out_width != out_width_tile and slab_rows * out_width >= 1024,
-                multibuffer=slab_rows * slab_width > 4096,
+                tiles,
+                *_divider(slab, pitch),
+                *spacing,
+                reuse,
+                whole_plane,
+                dst_step != 1,
+                wide,
+                slab,
+                multibuffer=False,
             )
         return
 
     with torch_device_fn.device(input.device):
-        _reflection_pad3d_flat[(min(65535, triton.cdiv(elements, block)),)](
+        _reflection_pad3d_flat[(min(grid_limit, triton.cdiv(elements, block)),)](
             source,
             destination,
             elements,
@@ -405,8 +641,8 @@ def _launch(input, out, front, top, left):
             front,
             top,
             left,
-            *(_strides5(input) if not dense else (0,) * 5),
-            *(_strides5(out) if not dense else (0,) * 5),
+            *_strides5(input),
+            *_strides5(out),
             pack,
             dense,
             copy,

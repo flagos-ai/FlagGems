@@ -15,7 +15,7 @@
 import pytest
 import torch
 
-from flag_gems.ops.digamma_backward import DigammaFunction
+import flag_gems
 
 from . import base, consts
 
@@ -28,7 +28,7 @@ def test_digamma_backward():
     bench = base.UnaryPointwiseBenchmark(
         op_name="digamma_backward",
         torch_op=torch.digamma,
-        gems_op=DigammaFunction.apply,
+        gems_op=flag_gems.digamma,
         dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )
