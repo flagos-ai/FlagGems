@@ -282,8 +282,8 @@ def test_mul_contiguous_alias_expanded(tmp_path):
 
         assert called == [launch.__code__]
         assert out is x
-        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
-        torch.testing.assert_close(y.cpu(), torch.full_like(expected, 2), rtol=0, atol=0)
+        flag_gems.testing.assert_equal(out.cpu(), expected)
+        flag_gems.testing.assert_equal(y.cpu(), torch.full_like(expected, 2))
         """)
     result = subprocess.run(
         [sys.executable, "-c", script, backend_sources[vendor]],
@@ -924,7 +924,7 @@ def test_mul_noncontiguous_scalar_allocates_one_output():
 
     actual = module.mul_broadcast_func(x, 2.0, real_output=allocate)
     assert len(calls) == 1
-    torch.testing.assert_close(actual.cpu(), source * 2)
+    utils.gems_assert_equal(actual.cpu(), source * 2)
 
 
 @pytest.mark.mul
@@ -938,8 +938,8 @@ def test_mul_runtime_layouts_and_strided_output():
         out = backing[..., ::2]
         actual = module.mul_broadcast_func(x, b, out=out)
         assert actual is out
-        torch.testing.assert_close(actual.cpu(), ref.permute(1, 0, 2) * 3)
-        torch.testing.assert_close(
+        utils.gems_assert_equal(actual.cpu(), ref.permute(1, 0, 2) * 3)
+        utils.gems_assert_equal(
             backing[..., 1::2].cpu(), torch.full((3, n, 4), -777.0)
         )
 
@@ -957,7 +957,7 @@ def test_mul_small_numel_wide_storage_span():
     x[0, 0], x[1, 0], x[2, 0] = 3, 5, 7
     y = torch.full((3, 1), 2, dtype=x.dtype, device=x.device)
     actual = flag_gems.mul(x, y)
-    torch.testing.assert_close(
+    utils.gems_assert_equal(
         actual.cpu(), torch.tensor([[6], [10], [14]], dtype=x.dtype)
     )
 
@@ -975,7 +975,7 @@ def test_mul_inplace_strided_broadcast_once(shape, dtype):
     cpu[..., ::2].mul_(weights)
     result = flag_gems.mul_(destination, weights_on_device)
     assert result.data_ptr() == destination.data_ptr()
-    torch.testing.assert_close(source.cpu(), cpu, atol=0, rtol=0)
+    utils.gems_assert_equal(source.cpu(), cpu)
 
 
 @pytest.mark.mul
@@ -997,4 +997,4 @@ def test_mul_wide_nd_stride_after_narrow_layout():
         x[0].fill_(3)
         x[1].fill_(7)
         actual = flag_gems.mul(x, weights)
-        torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+        utils.gems_assert_equal(actual.cpu(), expected)
