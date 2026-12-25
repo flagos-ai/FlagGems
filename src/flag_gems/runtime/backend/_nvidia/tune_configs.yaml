@@ -518,6 +518,32 @@ bmm:
       GROUP_M: 2
     num_warps: 4
     num_stages: 3
+log_normal:
+  - META:
+      BLOCK: 256
+    num_warps: 8
+    num_stages: 2
+  - META:
+      BLOCK: 512
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK: 512
+    num_warps: 8
+    num_stages: 3
+  - META:
+      BLOCK: 1024
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK: 1024
+    num_warps: 8
+    num_stages: 3
+  - META:
+      BLOCK: 1024
+    num_warps: 8
+    num_stages: 4
+
 log_softmax:
   - META:
       BLOCK_M: 8
@@ -2384,6 +2410,56 @@ conv2d_forward:
     num_stages: 5
     num_warps: 2
 
+_cudnn_convolution_transpose_backward:
+  - META:
+      BLOCK_M: 16
+    num_warps: 2
+    num_stages: 3
+  - META:
+      BLOCK_M: 16
+    num_warps: 4
+    num_stages: 3
+  - META:
+      BLOCK_M: 16
+    num_warps: 8
+    num_stages: 3
+  - META:
+      BLOCK_M: 32
+    num_warps: 2
+    num_stages: 3
+  - META:
+      BLOCK_M: 32
+    num_warps: 4
+    num_stages: 3
+  - META:
+      BLOCK_M: 32
+    num_warps: 8
+    num_stages: 3
+  - META:
+      BLOCK_M: 64
+    num_warps: 2
+    num_stages: 3
+  - META:
+      BLOCK_M: 64
+    num_warps: 4
+    num_stages: 3
+  - META:
+      BLOCK_M: 64
+    num_warps: 8
+    num_stages: 3
+  - META:
+      BLOCK_M: 128
+    num_warps: 2
+    num_stages: 3
+  - META:
+      BLOCK_M: 128
+    num_warps: 4
+    num_stages: 3
+  - META:
+      BLOCK_M: 128
+    num_warps: 8
+    num_stages: 3
+
 conv2d_backward_weight:
   - META:
       BLOCK_CI_HK_WK: 32
@@ -3880,6 +3956,26 @@ quantized_max_pool1d:
       BLOCK_L: 1024
     num_warps: 8
     num_stages: 2
+
+_clamp_backward:
+  - META:
+      BLOCK: 512
+    num_warps: 2
+  - META:
+      BLOCK: 1024
+    num_warps: 4
+  - META:
+      BLOCK: 2048
+    num_warps: 4
+  - META:
+      BLOCK: 2048
+    num_warps: 8
+  - META:
+      BLOCK: 4096
+    num_warps: 8
+  - META:
+      BLOCK: 8192
+    num_warps: 8
 
 quantized_max_pool3d:
   - META:

@@ -682,7 +682,7 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
             n_rows = x.numel() // n_cols
             return _topk_small_k(x.view(n_rows, n_cols), k, x.shape[:-1] + (k,))
 
-    logger.debug("GEMS_ENFLAME TOPK")
+    logger.debug("GEMS_ENFLAME_GCU400 TOPK")
     # If dim equals to last dim, we set it to -1.
     if dim < 0:
         dim = dim + x.ndim

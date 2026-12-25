@@ -135,7 +135,13 @@ def test_reciprocal_backward_noncontiguous(dtype):
 
 
 @pytest.mark.reciprocal_backward
+@utils._SKIP_CUDA_PROFILER_ON_NPU
 def test_reciprocal_backward_single_kernel():
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU profiler reports no device kernel timings "
+            "(device_time_total stays 0), so launch-count assertions are unverifiable"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     inp = _reciprocal_input((64, 129), torch.float32).requires_grad_()

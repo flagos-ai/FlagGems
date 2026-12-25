@@ -282,7 +282,7 @@ def _launch_general(x, out, adds_list):
 
 
 def fft_ifftshift(self, dim=None):
-    logger.debug("GEMS_ENFLAME FFT_IFFTSHIFT")
+    logger.debug("GEMS_ENFLAME_GCU400 FFT_IFFTSHIFT")
 
     x = self
     ndim = x.ndim

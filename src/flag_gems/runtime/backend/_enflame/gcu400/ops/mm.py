@@ -19,6 +19,7 @@
 # which is unacceptable under the "fp16 must not regress" hard constraint, so the whole implementation is rolled back.
 # Retained optimization conclusions are in the report and optimizer_agent_gcu400.md items 44/45/46.
 
+import functools
 import logging
 
 import torch
@@ -26,6 +27,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.bmm import _matrix_gradients_kernel
 from flag_gems.utils import libentry, libtuner
 
 logger = logging.getLogger(__name__)
@@ -302,12 +304,52 @@ def _mm_config_prune(configs, named_args, **kwargs):
     # entries always survive; if even they exceed the cap (K > 64 * 512)
     # the host has already routed the call to the native kernel, and as a
     # last resort keep the largest-BK entries so the space is never empty.
+    M = named_args["M"]
+    N = named_args["N"]
     K = named_args["K"]
     kept = [cfg for cfg in configs if triton.cdiv(K, cfg.kwargs["BLOCK_K"]) <= 64]
     if not kept:
         max_bk = max(cfg.kwargs["BLOCK_K"] for cfg in configs)
         kept = [cfg for cfg in configs if cfg.kwargs["BLOCK_K"] == max_bk]
-    return kept
+    fixed_even = M % 64 == 0 and N % 64 == 0 and K % 256 == 0
+    # Keep one fixed tile so autotune compiles one kernel per specialization.
+    for cfg in kept:
+        if (
+            cfg.kwargs["BLOCK_M"] == 64
+            and cfg.kwargs["BLOCK_N"] == 64
+            and cfg.kwargs["BLOCK_K"] == 256
+            and cfg.num_warps == 2
+            and cfg.num_stages == 2
+            and fixed_even
+        ):
+            return [cfg]
+    # Masked tiles on GCU400 are capped at 128x128x128.
+    safe = [
+        cfg
+        for cfg in kept
+        if cfg.kwargs["BLOCK_M"] <= 128
+        and cfg.kwargs["BLOCK_N"] <= 128
+        and cfg.kwargs["BLOCK_K"] <= 128
+    ]
+    if not fixed_even and safe:
+        return [
+            max(
+                safe,
+                key=lambda c: c.kwargs["BLOCK_M"]
+                * c.kwargs["BLOCK_N"]
+                * c.kwargs["BLOCK_K"],
+            )
+        ]
+    for cfg in kept:
+        if (
+            cfg.kwargs["BLOCK_M"] == 64
+            and cfg.kwargs["BLOCK_N"] == 64
+            and cfg.kwargs["BLOCK_K"] == 256
+            and cfg.num_warps == 2
+            and cfg.num_stages == 2
+        ):
+            return [cfg]
+    return kept[:1]
 
 
 @libentry()
@@ -364,6 +406,8 @@ def mm_gemm_kernel(
     rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     rk = tl.arange(0, BLOCK_K)
 
+    A_base = A
+    B_base = B
     A = A + (rm[:, None] * stride_am + rk[None, :] * stride_ak)
     B = B + (rk[:, None] * stride_bk + rn[None, :] * stride_bn)
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
@@ -379,11 +423,22 @@ def mm_gemm_kernel(
             a = tl.load(A, mask_a, other=0)
             b = tl.load(B, mask_b, other=0)
         else:
-            k_remaining = K - k * BLOCK_K
-            mask_a = (rm < M)[:, None] & (rk < k_remaining)[None, :]
-            mask_b = (rk < k_remaining)[:, None] & (rn < N)[None, :]
-            a = tl.load(A, mask=mask_a, other=0)
-            b = tl.load(B, mask=mask_b, other=0)
+            rk_g = k * BLOCK_K + rk
+            k_valid = rk_g < K
+            # Clamp indices and zero the K tail via tl.where: GCU400 masked
+            # loads can read past the buffer and leak out-of-bounds values.
+            a_ptrs = A_base + (
+                tl.minimum(rm, M - 1)[:, None] * stride_am
+                + tl.minimum(rk_g, K - 1)[None, :] * stride_ak
+            )
+            b_ptrs = B_base + (
+                tl.minimum(rk_g, K - 1)[:, None] * stride_bk
+                + tl.minimum(rn, N - 1)[None, :] * stride_bn
+            )
+            a = tl.load(a_ptrs)
+            b = tl.load(b_ptrs)
+            a = tl.where(k_valid[None, :], a, tl.zeros_like(a))
+            b = tl.where(k_valid[:, None], b, tl.zeros_like(b))
         if a.dtype != b.dtype:
             # Mixed input dtypes: promote both operands to the output dtype
             # before the dot (same contract as the generic mm kernel).
@@ -428,7 +483,13 @@ def _launch_legacy_mm(a, b, c, M, K, N):
 
 
 def mm(a, b):
-    logger.debug("GEMS_ENFLAME MM")
+    logger.debug("GEMS_ENFLAME_GCU400 MM")
+    if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
+        return MmFunction.apply(a, b)
+    return _mm_forward(a, b)
+
+
+def _mm_forward(a, b):
     assert a.shape[1] == b.shape[0], "incompatible dimensions"
     M, K = a.shape
     _, N = b.shape
@@ -488,7 +549,7 @@ def mm(a, b):
 
 
 def mm_out(a, b, *, out):
-    logger.debug("GEMS_ENFLAME MM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 MM_OUT")
     assert a.shape[1] == b.shape[0], "incompatible dimensions"
     M, K = a.shape
     _, N = b.shape
@@ -621,15 +682,9 @@ _ROUTER_GEMM_CONFIGS = [
     triton.Config(
         {"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 128}, num_warps=4, num_stages=2
     ),
-    triton.Config(
-        {"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 128}, num_warps=4, num_stages=2
-    ),
     # num_warps=2 winners (DSM <= 917504B for every entry)
     triton.Config(
         {"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 256}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 256}, num_warps=2, num_stages=2
     ),
     triton.Config(
         {"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 512}, num_warps=2, num_stages=2
@@ -666,6 +721,21 @@ _ROUTER_GEMM_CONFIGS = [
     ),
     triton.Config(
         {"BLOCK_M": 64, "BLOCK_N": 32, "BLOCK_K": 512}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 2048}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 32, "BLOCK_N": 64, "BLOCK_K": 2048}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 4096}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 32, "BLOCK_N": 64, "BLOCK_K": 4096}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 2048}, num_warps=2, num_stages=2
     ),
 ]
 
@@ -708,8 +778,8 @@ def _router_gemm_heur_full_even(args):
     configs=_ROUTER_GEMM_CONFIGS,
     key=["M", "N", "K"],
     strategy=["align32", "align32", "align32"],
-    warmup=5,
-    rep=10,
+    warmup=25,
+    rep=50,
     prune_configs_by={"early_config_prune": _router_gemm_prune_configs},
 )
 @triton.heuristics(
@@ -795,7 +865,7 @@ def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     aten::_to_copy pair, which is bit-identical to the plain torch router
     path (bf16-rounded logits stored in fp32).
     """
-    logger.debug("GEMS_ENFLAME ROUTER_GEMM")
+    logger.debug("GEMS_ENFLAME_GCU400 ROUTER_GEMM")
     if x.stride(0) > 1 and x.stride(1) > 1:
         x = x.contiguous()
     M, K = x.shape
@@ -831,3 +901,146 @@ def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         GROUP_M=8,
     )
     return c
+
+
+_HOST_BOUND_LIMIT = {
+    torch.float32: 2_000_000_000,
+    torch.float16: 20_000_000_000,
+    torch.bfloat16: 20_000_000_000,
+}
+
+
+def _needs_fused_launch(dtype, m, n, k):
+    limit = _HOST_BOUND_LIMIT.get(dtype, 20_000_000_000)
+    return m * n * k < limit
+
+
+def _fused_backward_launch_config_impl(m, n, k, dtype, need_a, need_b):
+    """Cache scalar launch geometry without retaining any tensors or devices."""
+    tiles_a = triton.cdiv(m, 64) * triton.cdiv(k, 64) if need_a else 0
+    tiles_b = triton.cdiv(k, 64) * triton.cdiv(n, 64) if need_b else 0
+    return tiles_a, tiles_b
+
+
+_fused_backward_launch_config = functools.lru_cache(maxsize=256)(
+    _fused_backward_launch_config_impl
+)
+
+
+def _fused_mm_backward(grad_output, a, b, grad_a, grad_b, need_a, need_b):
+    m, k = a.shape
+    n = b.shape[1]
+    tiles_a, tiles_b = _fused_backward_launch_config(m, n, k, a.dtype, need_a, need_b)
+    if (
+        need_a
+        and need_b
+        and min(m, n, k) > 1
+        and m % 128 == 0
+        and n % 128 == 0
+        and k % 128 == 0
+        and grad_output.stride(1) == 1
+        and a.stride(1) == 1
+        and b.stride(1) == 1
+        and m * n * k < _native_mm_work_threshold(a.dtype)
+        and k < _MM_LONG_K_THRESHOLD
+        and m * k < _INT32_ELEMENT_LIMIT
+        and k * n < _INT32_ELEMENT_LIMIT
+        and m * n < _INT32_ELEMENT_LIMIT
+    ):
+        meta = (
+            1,
+            m,
+            k,
+            n,
+            0,
+            a.stride(0),
+            a.stride(1),
+            0,
+            b.stride(0),
+            b.stride(1),
+            0,
+            grad_output.stride(0),
+            grad_output.stride(1),
+        )
+        block_m, block_n, block_k = 64, 128, 128
+        grid = (
+            triton.cdiv(m, block_m) * triton.cdiv(k, block_n)
+            + triton.cdiv(k, block_m) * triton.cdiv(n, block_n),
+        )
+        _matrix_gradients_kernel[grid](
+            a,
+            b,
+            grad_output,
+            grad_a,
+            grad_b,
+            None,
+            meta,
+            1.0,
+            1.0,
+            True,
+            True,
+            False,
+            block_m,
+            block_n,
+            block_k,
+            num_warps=2,
+            num_stages=2,
+        )
+        return
+    if need_a and tiles_a > 0:
+        mm_out(grad_output, b.transpose(0, 1), out=grad_a)
+    if need_b and tiles_b > 0:
+        mm_out(a.transpose(0, 1), grad_output, out=grad_b)
+
+
+def _tuned_mm(x, y):
+    return _mm_forward(x.detach(), y.detach())
+
+
+def mm_backward(grad_output, a, b, needs_input_grad=(True, True)):
+    """First-order gradients of ``torch.mm`` for real 2-D operands."""
+    logger.debug("GEMS_ENFLAME_GCU400 MM_BACKWARD")
+    if grad_output.is_complex() or a.is_complex() or b.is_complex():
+        raise NotImplementedError(
+            "FlagGems mm backward does not support complex inputs"
+        )
+    m, k = a.shape
+    n = b.shape[1]
+    need_a = bool(needs_input_grad[0])
+    need_b = bool(needs_input_grad[1])
+    if not need_a and not need_b:
+        return None, None
+    if m != 0 and n != 0 and k != 0 and not _needs_fused_launch(a.dtype, m, n, k):
+        grad_a = _tuned_mm(grad_output, b.transpose(0, 1)) if need_a else None
+        grad_b = _tuned_mm(a.transpose(0, 1), grad_output) if need_b else None
+        return grad_a, grad_b
+    if m == 0 or k == 0 or n == 0:
+        grad_a = None
+        if need_a:
+            if m != 0 and k != 0 and n == 0:
+                grad_a = torch.zeros((m, k), dtype=a.dtype, device=a.device)
+            else:
+                grad_a = torch.empty((m, k), dtype=a.dtype, device=a.device)
+        grad_b = None
+        if need_b:
+            if k != 0 and n != 0 and m == 0:
+                grad_b = torch.zeros((k, n), dtype=b.dtype, device=b.device)
+            else:
+                grad_b = torch.empty((k, n), dtype=b.dtype, device=b.device)
+        return grad_a, grad_b
+    grad_a = torch.empty((m, k), dtype=a.dtype, device=a.device) if need_a else None
+    grad_b = torch.empty((k, n), dtype=b.dtype, device=b.device) if need_b else None
+    _fused_mm_backward(grad_output, a, b, grad_a, grad_b, need_a, need_b)
+    return grad_a, grad_b
+
+
+class MmFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a, b):
+        ctx.save_for_backward(a, b)
+        return _mm_forward(a, b)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        a, b = ctx.saved_tensors
+        return mm_backward(grad_output, a, b, ctx.needs_input_grad)

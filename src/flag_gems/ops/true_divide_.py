@@ -25,12 +25,15 @@ from flag_gems.runtime import device, torch_device_fn
 
 logger = logging.getLogger(__name__)
 
+# Large masked division tiles exceed the per-thread private-memory limit on C550.
 _USES_LEGACY_MACA = (
     device.vendor_name == "metax"
     and triton.__version__.split("+", 1)[0] == "3.0.0"
     and find_spec("triton.backends.metax") is not None
 )
-_BLOCK = 2048 if _USES_LEGACY_MACA else 16384
+_BLOCK = 4096 if device.vendor_name == "metax" else 16384
+if _USES_LEGACY_MACA:
+    _BLOCK = 2048
 _NUM_WARPS = 1
 _MAXD = 8
 _MAX_GRID = 48
@@ -376,6 +379,10 @@ def run(self, other):
     n = self.numel()
     if n == 0:
         return self
+
+    # Linear kernels ignore strides and can overwrite elements outside a view.
+    if not self.is_contiguous():
+        return _div_true_divide_(self, other)
 
     if isinstance(other, torch.Tensor):
         if other.shape == self.shape and self.is_contiguous() and other.is_contiguous():

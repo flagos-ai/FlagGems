@@ -27,7 +27,7 @@ def nonzero_numpy(inp):
 
     This is equivalent to torch.nonzero(...).T or numpy.nonzero() behavior.
     """
-    logger.debug("GEMS NONZERO_NUMPY")
+    logger.debug("GEMS_ASCEND NONZERO_NUMPY")
 
     # ``split=True`` makes the rank-2 fast path write the two coordinate
     # vectors as two contiguous buffers instead of building an interleaved

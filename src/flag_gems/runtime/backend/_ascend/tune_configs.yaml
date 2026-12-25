@@ -584,6 +584,15 @@ upsample_bicubic2d_aa:
   block_x: [512, 256, 128, 64]
   block_y: [2, 1]
 
+upsample_bilinear2d_aa:
+- gen: true
+  param_map:
+    META:
+      BLOCK_X: block_x
+      BLOCK_Y: block_y
+  block_x: [512, 256, 128, 64]
+  block_y: [2, 1]
+
 mv:
 - gen: true
   param_map:
@@ -828,6 +837,18 @@ conj_physical:
   - META:
       BLOCK_SIZE: 1024
     num_warps: 8
+
+# Compiling every unrolled 3-D stencil for multiple tile sizes dominates
+# cold-start time on Ascend. Use one configuration for each kernel.
+conv_depthwise3d_forward:
+- META:
+    BLOCK_SIZE: 256
+  num_warps: 4
+
+conv_depthwise3d_grad_input:
+- META:
+    ROWS: 1
+  num_warps: 4
 
 conv2d_forward:
 - META:

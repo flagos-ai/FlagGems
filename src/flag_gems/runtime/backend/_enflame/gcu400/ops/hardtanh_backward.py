@@ -122,7 +122,7 @@ def _bwd_config(numel, dtype):
 
 
 def hardtanh_backward(grad_output, self, min_val, max_val):
-    logger.debug("GEMS_ENFLAME HARDTANH_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 HARDTANH_BACKWARD")
     n_elements = grad_output.numel()
     if n_elements == 0:
         return grad_output

@@ -44,7 +44,7 @@ def atleast_2d(self: torch.Tensor) -> torch.Tensor:
     Returns:
         torch.Tensor: A 2-D (or higher) tensor viewing the same data.
     """
-    logger.debug("GEMS_ENFLAME ATLEAST_2D")
+    logger.debug("GEMS_ENFLAME_GCU400 ATLEAST_2D")
     # This op is a pure host-side view with no kernel to optimize; the only controllable cost is Python-side
     # dispatch overhead. Check rank only once, put the most common identity branch first, and use
     # ``self[None]`` instead of ``self.unsqueeze(0)``: the views they produce are fully equivalent,

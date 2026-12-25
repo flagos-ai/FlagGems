@@ -18,8 +18,9 @@
 
 Flags calls to torch compute APIs (torch.<op>, torch.nn.functional.*,
 torch.ops.aten.*) under src/flag_gems/{ops,fused,experimental_ops} and the
-vendor ops/fused/fla directories. Memory/creation/metadata helpers are allowed. A line may opt out
-with a trailing '# allow-torch-compute' comment, which reviewers should question.
+vendor ops/fused/fla directories. Memory/creation/metadata and view helpers
+are allowed, as is concatenation as a layout-copy exception. A line may opt
+out with a trailing '# allow-torch-compute' comment, which reviewers should question.
 """
 
 from __future__ import annotations
@@ -55,12 +56,20 @@ ALLOWED_TORCH_CALLS = {
     "ones_like",
     "arange",
     "from_numpy",
+    # Sparse tensor construction from indices and values.
+    "sparse_coo_tensor",
+    "sparse_csr_tensor",
+    "sparse_csc_tensor",
     "result_type",
     "promote_types",
     "is_grad_enabled",
     "set_grad_enabled",
     # view ops: return aliases of the input storage, no kernel launch
     "adjoint",
+    "atleast_1d",
+    "atleast_2d",
+    "atleast_3d",
+    "broadcast_tensors",
     "broadcast_to",
     "chunk",
     "detach",
@@ -88,8 +97,10 @@ ALLOWED_TORCH_CALLS = {
     "unsqueeze",
     "view_as_complex",
     "view_as_real",
-    # may return a view or, for non-contiguous input, a copy (launching a copy
-    # kernel). Allowed on purpose: the copy is layout-only, not tensor compute.
+    # Layout operations may launch copy kernels without doing tensor arithmetic.
+    "cat",
+    "concat",
+    "concatenate",
     "reshape",
     "flatten",
     "ravel",
@@ -140,6 +151,23 @@ ALLOWED_TORCH_NAMESPACES = {
     "gcu",
     "ixuca",
 }
+# ATen-only metadata queries and view operations (no device compute).
+ALLOWED_ATEN_CALLS = {
+    "torch.ops.aten._reshape_alias",
+    "torch.ops.aten.alias",
+    "torch.ops.aten.expand",
+    "torch.ops.aten.expand_as",
+    "torch.ops.aten.is_non_overlapping_and_dense",
+    "torch.ops.aten.unfold",
+    "torch.ops.aten.view",
+    "torch.ops.aten.view_as",
+}
+ALLOWED_QUALIFIED_TORCH_CALLS = {
+    "torch.nested.nested_tensor_from_jagged",
+    # Bumps the autograd version counter after a direct device-kernel mutation;
+    # it does not perform tensor computation.
+    "torch.autograd.graph.increment_version",
+}
 PRAGMA = "allow-torch-compute"
 CORE_DIRS = ("ops", "deprecated", "experimental_ops")
 VENDOR_SUBDIRS = ("ops", "deprecated", "fla")
@@ -185,10 +213,13 @@ def classify(name: str, aliases: set[str]) -> bool:
     if name.startswith("torch.nn.functional."):
         return True
     if name.startswith("torch.ops.aten."):
+        # torch.ops.aten.<op>[.<overload>]: allowed if <op> is in
+        # ALLOWED_TORCH_CALLS or is an explicit ATen-only entry.
+        op = parts[3] if len(parts) > 3 else ""
+        if op in ALLOWED_TORCH_CALLS or f"torch.ops.aten.{op}" in ALLOWED_ATEN_CALLS:
+            return False
         return True
-    # Bumps the autograd version counter after a direct device-kernel mutation;
-    # it does not perform tensor computation.
-    if name == "torch.autograd.graph.increment_version":
+    if name in ALLOWED_QUALIFIED_TORCH_CALLS:
         return False
     if parts[1] in ALLOWED_TORCH_NAMESPACES or parts[1] in ALLOWED_TORCH_CALLS:
         return False

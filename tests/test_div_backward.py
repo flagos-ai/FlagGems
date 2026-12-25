@@ -12,12 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.div import true_divide
-from flag_gems.ops.div_backward import DivFunction
 
 from . import accuracy_utils as utils
 
@@ -69,7 +69,7 @@ def test_div_backward(shape, dtype):
 
     res_a = a.clone().requires_grad_(True)
     res_b = b.clone().requires_grad_(True)
-    res_out = DivFunction.apply(res_a, res_b)
+    res_out = flag_gems.DivFunction.apply(res_a, res_b)
     assert res_out.grad_fn is not None
     assert "DivFunction" in type(res_out.grad_fn).__name__
     res_grad_a, res_grad_b = torch.autograd.grad(res_out, (res_a, res_b), grad)
@@ -191,7 +191,7 @@ def test_div_backward_zero_denominator(dtype):
 
 
 @pytest.mark.div_backward
-def test_div_backward_use_gems_entry():
+def test_div_backward_use_gems_entry(caplog):
     """Dispatch path: ``torch.div`` under ``only_enable`` runs the FlagGems
     forward, and pairing it with ``DivFunction`` drives the Triton backward.
 
@@ -217,6 +217,7 @@ def test_div_backward_use_gems_entry():
     # registers no kernel at all, which would leave this test comparing native
     # against native.  ``true_divide`` is the function bound to ``div.Tensor``.
     expected_fwd = torch.div(a, b)
+    true_divide = flag_gems.true_divide
     gems_fwd = true_divide(a, b)
 
     # A private Library scopes the registration to this test, matching the
@@ -226,17 +227,23 @@ def test_div_backward_use_gems_entry():
     lib = torch.library.Library("aten", "IMPL")
     try:
         flag_gems.only_enable(lib=lib, include=["true_divide"])
-        fwd = torch.div(a, b)
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger=true_divide.__module__):
+            fwd = torch.div(a, b)
     finally:
         lib._destroy()
 
     # Non-vacuity guard: the dispatch really went to the FlagGems kernel.
     assert torch.equal(fwd, gems_fwd)
-    assert not torch.equal(fwd, expected_fwd)
+    assert any(
+        record.name == true_divide.__module__
+        and record.funcName == true_divide.__name__
+        for record in caplog.records
+    )
 
     res_a = a.clone().requires_grad_(True)
     res_b = b.clone().requires_grad_(True)
-    res_out = DivFunction.apply(res_a, res_b)
+    res_out = flag_gems.DivFunction.apply(res_a, res_b)
     res_grad_a, res_grad_b = torch.autograd.grad(res_out, (res_a, res_b), grad)
 
     # Mirror the reference side onto the same device as the result. Under

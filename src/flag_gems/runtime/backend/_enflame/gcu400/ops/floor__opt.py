@@ -158,6 +158,18 @@ def _flat_path_ok(A):
     )
 
 
+def _flat_eligible(A):
+    return A.dtype in _FLAT_DTYPES and A.numel() < _INT32_SAFE_LIMIT
+
+
+def _floor_forward(A):
+    # stride-0 broadcast views abort the strided pointwise path on GCU400, so copy first.
+    src = A if A.is_contiguous() else A.contiguous()
+    out = torch.empty_like(src)
+    _launch_floor(src, out)
+    return out
+
+
 @libentry()
 @triton.jit(do_not_specialize=["n_total"])
 def floor_backward_zero_kernel(
@@ -191,9 +203,11 @@ def _launch_zeros(out):
         block, num_warps = triton.next_power_of_2(n_total), 4
     elif n_total <= 65536:
         block, num_warps = 8192, 4
+    elif out.element_size() == 4:
+        block, num_warps = 32768, 1
     else:
         block, num_warps = 32768, 2
-    grid_size = min(triton.cdiv(n_total, block), NUM_SIPS * 2)
+    grid_size = min(triton.cdiv(n_total, block), NUM_SIPS)
     with torch_device_fn.device(out.device):
         floor_backward_zero_kernel[(grid_size,)](
             out,
@@ -222,10 +236,8 @@ class _FloorFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, A):
-        if _flat_path_ok(A):
-            out = torch.empty_like(A)
-            _launch_floor(A, out)
-            return out
+        if _flat_eligible(A):
+            return _floor_forward(A)
         # dtype/layout outside the flat kernel: the public pointwise op runs
         # the compute (grad is off inside forward), the node is created here.
         from flag_gems.ops.floor import floor_func as _public
@@ -238,13 +250,11 @@ class _FloorFunction(torch.autograd.Function):
 
 
 def floor(A):
-    logger.debug("GEMS_ENFLAME FLOOR")
+    logger.debug("GEMS_ENFLAME_GCU400 FLOOR")
     if torch.is_grad_enabled() and A.requires_grad:
         return _FloorFunction.apply(A)
-    if not _flat_path_ok(A):
+    if not _flat_eligible(A):
         from flag_gems.ops.floor import floor_func as _public
 
         return _public(A)
-    out = torch.empty_like(A)
-    _launch_floor(A, out)
-    return out
+    return _floor_forward(A)

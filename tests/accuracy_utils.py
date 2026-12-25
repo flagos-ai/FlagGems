@@ -26,6 +26,43 @@ import flag_gems
 from .conftest import QUICK_MODE, TO_CPU
 from .kernelgen_test_utils import fp8_is_supported as _fp8_compiles_on_device
 
+
+def _is_npu_device(device):
+    return device is not None and torch.device(device).type == "npu"
+
+
+def randn(*size, dtype=None, device=None, requires_grad=False, **kwargs):
+    """torch.randn wrapper with a CPU fallback for complex tensors on NPU.
+
+    aclnnInplaceNormal does not support complex dtypes on Ascend NPU, so
+    complex random tensors are generated on CPU and moved to the target device.
+    """
+    if dtype is not None and dtype.is_complex and _is_npu_device(device):
+        out = torch.randn(*size, dtype=dtype, device="cpu", **kwargs).to(device)
+        if requires_grad:
+            out.requires_grad_(True)
+        return out
+    return torch.randn(
+        *size,
+        dtype=dtype,
+        device=device,
+        requires_grad=requires_grad,
+        **kwargs,
+    )
+
+
+def randn_like(input, **kwargs):
+    """torch.randn_like wrapper with a CPU fallback for complex tensors on NPU."""
+    dtype = kwargs.get("dtype") or input.dtype
+    if dtype.is_complex and input.device.type == "npu":
+        requires_grad = kwargs.pop("requires_grad", False)
+        out = torch.randn_like(input.cpu(), **kwargs).to(input.device)
+        if requires_grad:
+            out.requires_grad_(True)
+        return out
+    return torch.randn_like(input, **kwargs)
+
+
 fp64_is_supported = flag_gems.runtime.device.support_fp64
 bf16_is_supported = flag_gems.runtime.device.support_bf16
 int64_is_supported = flag_gems.runtime.device.support_int64
@@ -43,6 +80,13 @@ FP8_DTYPES = (
 
 _SKIP_FP64 = pytest.mark.skipif(
     not fp64_is_supported, reason="FP64 is not supported on this backend"
+)
+_SKIP_COMPLEX = pytest.mark.skipif(
+    not complex_is_supported, reason="Complex tensors are not supported on this backend"
+)
+_SKIP_CUDA_PROFILER_ON_NPU = pytest.mark.skipif(
+    flag_gems.vendor_name in ("ascend", "tsingmicro"),
+    reason="CUDA profiler cannot measure NPU kernel launches",
 )
 
 
@@ -324,6 +368,15 @@ GLU_SHAPES = (
 )
 
 
+def random_indices(high, shape):
+    """Sample int64 indices in [0, high) on the test device."""
+    # Native EVAS randint can return the exclusive upper bound.
+    if flag_gems.vendor_name == "evas":
+        indices = randint_in_range(shape, torch.long, low=0, high=high)
+        return indices.to(flag_gems.device)
+    return torch.randint(0, high, shape, device=flag_gems.device)
+
+
 def randint_in_range(shape, dtype, low=-0x7FFF, high=0x7FFF):
     """Build an integer tensor on CPU, clamped to the dtype's own value range.
 
@@ -335,6 +388,60 @@ def randint_in_range(shape, dtype, low=-0x7FFF, high=0x7FFF):
     elif dtype is torch.int8:
         low, high = max(low, -0x80), min(high, 0x7F)
     return torch.randint(low, high, shape, dtype=dtype, device="cpu")
+
+
+# The five standard value ranges for accuracy sweeps. Two-element tuples are
+# inclusive/exclusive like torch.randint; the "dtype_max"/"dtype_min" strings
+# split the dtype's range at zero so signed and unsigned types both stay valid.
+VALUE_RANGES = [
+    (-1, 1),
+    (0, 1),
+    (-1, 0),
+    ("dtype_max",),  # [0, dtype_max]
+    ("dtype_min",),  # [dtype_min, 0)
+]
+
+
+def make_range_input(shape, dtype, value_range):
+    """Build an input on the active device inside the requested value range.
+
+    Supports the five VALUE_RANGES entries for float, int and fp8 dtypes.
+    Float values are drawn in float64 and biased away from the exact range
+    endpoints so fp16 does not overflow to inf; fp8 values are drawn in fp32
+    the same way and encoded afterwards. Integer ranges are clamped to the
+    dtype's own bounds, so ("dtype_max",) covers [0, dtype_max] for both
+    signed and unsigned types.
+    """
+    if dtype in BOOL_TYPES:
+        return torch.randint(0, 2, shape, dtype=dtype, device="cpu").to(
+            flag_gems.device
+        )
+
+    if dtype.is_floating_point:
+        info = torch.finfo(dtype)
+        lo, hi = info.min, info.max
+    else:
+        info = torch.iinfo(dtype)
+        lo, hi = int(info.min), int(info.max)
+
+    if len(value_range) == 2:
+        low, high = value_range
+        low, high = max(low, lo), min(high, hi)
+    elif value_range[0] == "dtype_max":
+        low, high = max(0, lo), hi
+    else:  # "dtype_min": [dtype_min, 0)
+        low, high = lo, max(0, lo) + 1
+
+    if low >= high:
+        high = low + 1
+
+    if dtype.is_floating_point:
+        span = torch.empty(shape, dtype=torch.float64, device="cpu").uniform_()
+        vals = (low + span * (high - low)).to(dtype)
+        return vals.to(flag_gems.device)
+    return torch.randint(low, high, shape, dtype=dtype, device="cpu").to(
+        flag_gems.device
+    )
 
 
 def promoted_float_dtype(dtype, op):
@@ -379,6 +486,10 @@ def to_reference(inp, upcast=False):
     if inp is None:
         return None
     ref_inp = inp
+    # torch_txda cannot convert Byte (uint8) to float, which breaks both the
+    # device reference and torch.isclose on uint8; compare those on CPU.
+    if flag_gems.vendor_name == "tsingmicro" and inp.dtype == torch.uint8:
+        ref_inp = ref_inp.to("cpu")
     if TO_CPU:
         ref_inp = ref_inp.to("cpu")
     if upcast:
@@ -394,6 +505,29 @@ def to_reference(inp, upcast=False):
 
 
 def ref_div_rounding(a, b, rounding_mode):
+    # MUSA fp32 division is not correctly rounded, and the device aten uses the
+    # same imprecise division; compute floor/trunc references on CPU so both
+    # lanes compare against PyTorch's exact CPU semantics.
+    if flag_gems.vendor_name == "mthreads" and rounding_mode in ("floor", "trunc"):
+        orig_dtype = torch.result_type(a, b)
+        if orig_dtype in (torch.float16, torch.bfloat16):
+            wide = torch.float64 if fp64_is_supported else torch.float32
+            a = a.to(wide) if isinstance(a, torch.Tensor) else a
+            b = b.to(wide) if isinstance(b, torch.Tensor) else b
+        a_cpu = a.cpu() if isinstance(a, torch.Tensor) else a
+        b_cpu = b.cpu() if isinstance(b, torch.Tensor) else b
+        ref = torch.div(a_cpu, b_cpu, rounding_mode=rounding_mode)
+        if orig_dtype in (torch.float16, torch.bfloat16):
+            ref = ref.to(orig_dtype)
+        if not TO_CPU:
+            dev = None
+            for x in (a, b):
+                if isinstance(x, torch.Tensor) and x.device.type != "cpu":
+                    dev = x.device
+                    break
+            if dev is not None and isinstance(ref, torch.Tensor):
+                ref = ref.to(dev)
+        return ref
     # Kunlunxin eager does not implement div with a rounding_mode, or computes
     # it with fp32 opmath that differs from CPU half-precision semantics, so
     # compute the reference on CPU there. Other backends keep the on-device
@@ -436,6 +570,16 @@ def ref_fmod(a, b):
     # follows the exact remainder, which is what this reference produces.
     # Other backends keep the on-device reference (their eager implementation
     # matches it).
+    #
+    # In quick-cpu mode the float reference is also computed in float64: the
+    # vectorized ATen CPU bf16 fmod_ path (n >= 32) returns NaN for pairs whose
+    # quotient overflows fp32, where the non-vectorized path, the fp64 path and
+    # the FlagGems kernel all return the correct signed remainder (fmod is an
+    # exact operation, so fp32, fp64 and the device results agree).
+    if TO_CPU and isinstance(a, torch.Tensor) and a.dtype.is_floating_point:
+        a_cpu = a.cpu().to(torch.float64)
+        b_cpu = b.cpu().to(torch.float64) if isinstance(b, torch.Tensor) else b
+        return torch.fmod(a_cpu, b_cpu)
     if flag_gems.vendor_name != "kunlunxin":
         return torch.fmod(a, b)
     a_cpu = a.cpu().to(torch.float64) if isinstance(a, torch.Tensor) else a
@@ -446,6 +590,73 @@ def ref_fmod(a, b):
         # here lets the reference travel back to a device without fp64 support.
         ref = ref.to(a.dtype).to(a.device)
     return ref
+
+
+def ref_thnn_fused_lstm_cell(input_gates, hidden_gates, cx, input_bias, hidden_bias):
+    """Reference ``(hy, cy)`` for the fused LSTM-cell forward.
+
+    Kunlunxin: the native fused LSTM-cell forward is not a usable oracle on
+    this backend.  It has no CPU kernel (so the shared test is skipped under
+    ``--ref cpu``), and on device the fp16/bf16 forward with bias is
+    non-deterministic for identical inputs and deviates from the float64
+    formula by up to 0.9 (hy) / 1.4 (cy); without bias it is farther from the
+    formula than the kernel.  The kernel agrees with the float64 formula to
+    the dtype's rounding (fp32 1e-7, fp16 1.9e-4, bf16 1.9e-3), so here the
+    reference is that float64 formula, computed from float64 copies of the
+    ``to_reference(..., upcast=True)`` inputs on CPU (the promotion to float64
+    must be explicit because this backend advertises no fp64).  Other backends
+    keep the native aten forward (their eager implementation matches it).
+    """
+    if flag_gems.vendor_name != "kunlunxin":
+        hy, cy, _ = torch.ops.aten._thnn_fused_lstm_cell(
+            input_gates, hidden_gates, cx, input_bias, hidden_bias
+        )
+        return hy, cy
+
+    def _f64(x):
+        return to_reference(x, True).cpu().to(torch.float64)
+
+    gates = _f64(input_gates) + _f64(hidden_gates)
+    if input_bias is not None:
+        gates = gates + _f64(input_bias)
+    if hidden_bias is not None:
+        gates = gates + _f64(hidden_bias)
+    hidden_size = cx.shape[1]
+    in_gate = torch.sigmoid(gates[:, :hidden_size])
+    forget_gate = torch.sigmoid(gates[:, hidden_size : 2 * hidden_size])
+    cell_gate = torch.tanh(gates[:, 2 * hidden_size : 3 * hidden_size])
+    out_gate = torch.sigmoid(gates[:, 3 * hidden_size :])
+    cy = forget_gate * _f64(cx) + in_gate * cell_gate
+    hy = out_gate * torch.tanh(cy)
+    return hy.to(cx.dtype), cy.to(cx.dtype)
+
+
+def ref_thnn_fused_lstm_cell_backward(grad_hy, grad_cy, cx, cy, workspace, has_bias):
+    """Reference for ``aten::_thnn_fused_lstm_cell_backward``.
+
+    Kunlunxin: the native fp32 kernel returns a different result for the same
+    logical values when the inputs are strided (non-contiguous), so there the
+    reference is taken on contiguous copies of the same values; the kernel
+    under test still receives the inputs as given.  Ascend: the native wrapper
+    returns an unused bias tensor even when ``has_bias`` is false, while the
+    ATen contract (and the kernel under test) returns None for those outputs;
+    normalize that case.  Other backends keep the native call on the inputs
+    unchanged.
+    """
+    args = (grad_hy, grad_cy, cx, cy, workspace, has_bias)
+    if flag_gems.vendor_name == "kunlunxin":
+        args = tuple(
+            value.contiguous() if isinstance(value, torch.Tensor) else value
+            for value in args
+        )
+    args = tuple(
+        to_reference(value) if isinstance(value, torch.Tensor) else value
+        for value in args
+    )
+    result = torch.ops.aten._thnn_fused_lstm_cell_backward(*args)
+    if flag_gems.vendor_name == "ascend" and not has_bias:
+        result = result[:3] + (None, None)
+    return result
 
 
 def to_cpu(res, ref):
@@ -520,15 +731,22 @@ def gems_log_prefix(fn):
        injection: ``<arch>.ops.<op>`` with a bare arch name such as ``gcu300``,
        ``hopper``, ``rdna4``, or ``tx81``, outside the ``flag_gems.*`` namespace.
 
-    Cases 2 and 3 map to ``GEMS_<VENDOR>``. Both are matched on whole path
-    segments, so a module that merely shares a prefix with the vendor or arch
-    name (e.g. ``_<vendor>_extra``) stays ``GEMS``.
+    Vendor-level modules map to ``GEMS_<VENDOR>``. Arch-specific modules carry
+    the arch segment as a suffix so the hardware target is visible in the log:
+    ``_enflame/gcu400/ops`` -> ``GEMS_ENFLAME_GCU400`` and
+    ``_enflame/gcu300/ops`` -> ``GEMS_ENFLAME_GCU300``. Segments are matched on
+    whole path segments, so a module that merely shares a prefix with the
+    vendor or arch name (e.g. ``_<vendor>_extra``) stays ``GEMS``.
     """
     module_parts = fn.__module__.split(".")
-    vendor_prefix = f"GEMS_{flag_gems.vendor_name.upper()}"
-    if f"_{flag_gems.vendor_name}" in module_parts:
-        return vendor_prefix
-    if module_parts[0] in _vendor_arch_names():
+    vendor = flag_gems.vendor_name
+    vendor_prefix = f"GEMS_{vendor.upper()}"
+    arch_names = _vendor_arch_names()
+    if f"_{vendor}" in module_parts or module_parts[0] in arch_names:
+        if "deprecated" not in module_parts:
+            for part in module_parts:
+                if part in arch_names:
+                    return f"{vendor_prefix}_{part.upper()}"
         return vendor_prefix
     return "GEMS"
 
