@@ -515,6 +515,10 @@ from .cov import cov
 from .cudnn_batch_norm import cudnn_batch_norm  # noqa: F401
 from .cudnn_batch_norm_backward import cudnn_batch_norm_backward  # noqa: F401
 from .cudnn_convolution import cudnn_convolution  # noqa: F401
+from .cudnn_convolution_add_relu import (  # noqa: F401
+    cudnn_convolution_add_relu,
+    cudnn_convolution_add_relu_out,
+)
 from .cudnn_convolution_relu import (  # noqa: F401
     cudnn_convolution_relu,
     cudnn_convolution_relu_out,
