@@ -1577,7 +1577,7 @@ from flag_gems.ops.reflection_pad3d_backward import reflection_pad3d_backward
 from flag_gems.ops.relu import relu, relu_, relu_backward
 from flag_gems.ops.relu6 import relu6
 from flag_gems.ops.relu6_ import relu6_
-from flag_gems.ops.remainder import remainder, remainder_
+from flag_gems.ops.remainder import remainder, remainder_, remainder_backward
 from flag_gems.ops.renorm import renorm, renorm_backward
 from flag_gems.ops.renorm_ import renorm_
 from flag_gems.ops.repeat import repeat, repeat_backward
@@ -1665,7 +1665,7 @@ from flag_gems.ops.sign import sign, sign_, sign_backward, sign_out
 from flag_gems.ops.signbit import signbit, signbit_out
 from flag_gems.ops.silu import silu, silu_, silu_backward, silu_backward_out
 from flag_gems.ops.sin import sin, sin_, sin_backward
-from flag_gems.ops.sinc import sinc, sinc_
+from flag_gems.ops.sinc import sinc, sinc_, sinc_backward
 from flag_gems.ops.sinh import sinh, sinh_, sinh_backward
 from flag_gems.ops.slice_backward import slice_backward
 from flag_gems.ops.slice_copy import slice_copy, slice_copy_out
@@ -3510,6 +3510,7 @@ __all__ = [
     "relu_backward",
     "remainder",
     "remainder_",
+    "remainder_backward",
     "renorm",
     "renorm_",
     "renorm_backward",
@@ -3627,6 +3628,7 @@ __all__ = [
     "sin_backward",
     "sinc",
     "sinc_",
+    "sinc_backward",
     "sinh",
     "sinh_",
     "sinh_backward",

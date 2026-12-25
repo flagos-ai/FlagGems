@@ -41,6 +41,7 @@ from .adaptive_avg_pool3d_out import (
     adaptive_avg_pool3d,
     adaptive_avg_pool3d_out,
 )
+from .adaptive_max_pool2d import adaptive_max_pool2d
 from .adaptive_max_pool3d import adaptive_max_pool3d
 from .add import add
 from .add_relu_ import add_relu_
@@ -129,8 +130,13 @@ from .concat import concat
 from .concatenate import concatenate
 from .conv2d import conv2d
 from .conv_tbc import conv_tbc, conv_tbc_out
+from .conv_transpose3d import conv_transpose3d
 from .convolution import convolution
 from .convolution_backward import convolution_backward, convolution_backward_out
+from .convolution_overrideable import (
+    convolution_overrideable,
+    convolution_overrideable_out,
+)
 from .copy import copy, copy_
 from .corrcoef import corrcoef
 from .cosh_ import cosh_
@@ -290,6 +296,7 @@ from .foreach_tanh_ import foreach_tanh_
 from .foreach_trunc_ import foreach_trunc_
 from .frac import frac
 from .frac_ import frac_
+from .fractional_max_pool3d import fractional_max_pool3d
 from .full import full
 from .full_like import full_like
 from .fused_adam_ import fused_adam_
@@ -304,6 +311,7 @@ from .greater_out import greater_out
 from .greater_scalar import greater_scalar
 from .greater_scalar_out import greater_scalar_out
 from .grid_sampler_2d import grid_sampler_2d
+from .grid_sampler_3d_backward import grid_sampler_3d_backward
 from .grouped_gemm_w8a8 import grouped_gemm_w8a8
 from .grouped_matmul import grouped_matmul
 from .groupnorm import group_norm, group_norm_backward
@@ -424,6 +432,7 @@ from .matmul_bf16 import matmul_bf16  # noqa: F401
 from .matmul_bias_activation import matmul_bias_activation
 from .matmuladd import matmuladd
 from .max import max, max_dim
+from .max_pool3d_with_indices_backward import max_pool3d_with_indices_backward
 from .mean import mean, mean_dim
 from .min import min, min_dim
 from .mish import mish
@@ -504,6 +513,7 @@ from .rms_norm_w8a16_int8 import rms_norm_w8a16_int8  # noqa: F401
 from .rnn_relu_cell import rnn_relu_cell  # noqa: F401
 from .rnn_tanh import rnn_tanh, rnn_tanh_data
 from .rnn_tanh_cell import rnn_tanh_cell  # noqa: F401
+from .roll import roll, roll_backward
 from .round import round, round_, round_backward
 from .round_out import round_out
 from .router_gemm import router_gemm
@@ -652,6 +662,7 @@ __all__ = [
     "adaptive_avg_pool3d",
     "adaptive_avg_pool3d_backward_grad_input",
     "adaptive_avg_pool3d_out",
+    "adaptive_max_pool2d",
     "adaptive_max_pool3d",
     "add",
     "add_relu_",
@@ -737,9 +748,12 @@ __all__ = [
     "conv2d",
     "conv_tbc",
     "conv_tbc_out",
+    "conv_transpose3d",
     "convolution",
     "convolution_backward",
     "convolution_backward_out",
+    "convolution_overrideable",
+    "convolution_overrideable_out",
     "copy",
     "copy_",
     "corrcoef",
@@ -892,6 +906,7 @@ __all__ = [
     "foreach_trunc_",
     "frac",
     "frac_",
+    "fractional_max_pool3d",
     "full",
     "full_like",
     "fused_adam_",
@@ -910,6 +925,7 @@ __all__ = [
     "greater_scalar",
     "greater_scalar_out",
     "grid_sampler_2d",
+    "grid_sampler_3d_backward",
     "group_norm",
     "group_norm_backward",
     "grouped_gemm_w8a8",
@@ -1047,6 +1063,7 @@ __all__ = [
     "matmuladd",
     "max",
     "max_dim",
+    "max_pool3d_with_indices_backward",
     "mean",
     "mean_dim",
     "min",
@@ -1136,6 +1153,8 @@ __all__ = [
     "rms_norm_w8a16_int8",
     "rnn_tanh",
     "rnn_tanh_data",
+    "roll",
+    "roll_backward",
     "round",
     "round_",
     "round_backward",

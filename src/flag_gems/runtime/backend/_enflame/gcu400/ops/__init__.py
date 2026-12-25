@@ -535,6 +535,7 @@ from .rwkv_mm_sparsity import rwkv_mm_sparsity
 from .scatter import scatter, scatter_
 from .scatter_add_ import scatter_add, scatter_add_
 from .scatter_reduce__opt import scatter_reduce
+from .scatter_reduce_backward import scatter_reduce_backward
 from .segment_reduce import (
     _segment_reduce_backward,
     _segment_reduce_backward_out,
@@ -619,6 +620,7 @@ from .upsample_nearest1d import upsample_nearest1d
 from .upsample_nearest2d import upsample_nearest2d
 from .var import var, var_correction, var_dim
 from .var_mean import var_mean
+from .var_mean import var_mean_backward
 from .vector_norm import vector_norm
 from .vector_norm import linalg_vector_norm, linalg_vector_norm_backward
 from .view_copy import view_copy
@@ -1223,6 +1225,7 @@ from .embedding import embedding, embedding_backward
 from .embedding_bag import _embedding_bag_forward_only
 from .embedding_dense_backward import embedding_dense_backward
 from .embedding_renorm_ import embedding_renorm_
+from .embedding_renorm_backward import embedding_renorm_backward
 from .embedding_sparse_backward import embedding_sparse_backward
 from .embedding_spmdm_grad import embedding_spmdm_grad  # noqa: F401
 from .empty_affine_quantized import _empty_affine_quantized, _empty_affine_quantized_out
@@ -1776,6 +1779,7 @@ from .unique_dim_consecutive import unique_dim_consecutive
 from .unsafe_index import unsafe_index
 from .unsafe_index import unsafe_index_backward
 from .unsafe_index_put import unsafe_index_put
+from .unsafe_index_put import unsafe_index_put_backward
 from .unsafe_view import unsafe_view, unsafe_view_backward
 from .upsample_bicubic2d_aa_backward import _upsample_bicubic2d_aa_backward
 from .upsample_bicubic2d_backward import (
@@ -1806,6 +1810,7 @@ from .upsample_trilinear3d import upsample_trilinear3d
 from .upsample_trilinear3d_backward import upsample_trilinear3d_backward
 from .value_selecting_reduction_backward import value_selecting_reduction_backward
 from .values import _values as values
+from .values_backward import values_backward
 from .values_copy import values_copy, values_copy_out
 from .vander import vander
 from .vdot import vdot
@@ -2615,6 +2620,7 @@ __all__ = [
     "embedding_bag",
     "embedding_dense_backward",
     "embedding_renorm_",
+    "embedding_renorm_backward",
     "embedding_sparse_backward",
     "embedding_spmdm",
     "empty",
@@ -3359,6 +3365,7 @@ __all__ = [
     "scatter_add_",
     "scatter_reduce",
     "scatter_reduce_",
+    "scatter_reduce_backward",
     "scatter_reduce_out",
     "searchsorted",
     "searchsorted_out",
@@ -3659,6 +3666,7 @@ __all__ = [
     "unsafe_index",
     "unsafe_index_backward",
     "unsafe_index_put",
+    "unsafe_index_put_backward",
     "unsafe_masked_index_backward",
     "unsafe_masked_index_put_accumulate_backward",
     "unsafe_view",
@@ -3686,6 +3694,7 @@ __all__ = [
     "upsample_trilinear3d_backward",
     "value_selecting_reduction_backward",
     "values",
+    "values_backward",
     "values_copy",
     "values_copy_out",
     "vander",
@@ -3693,6 +3702,7 @@ __all__ = [
     "var_correction",
     "var_dim",
     "var_mean",
+    "var_mean_backward",
     "vdot",
     "vector_norm",
     "version",
@@ -3895,6 +3905,7 @@ from .squeeze_ import squeeze_, squeeze__dim, squeeze__dims  # noqa: E402, F811
 from .swapaxes import swapaxes  # noqa: E402, F811
 from .to_dense_backward import to_dense_backward  # noqa: E402, F811
 from .transpose_ import transpose_  # noqa: E402, F401, F811
+from .var_mean_backward import var_mean_backward  # noqa: E402, F811
 
 # The unpack_seq cases in tests/ and benchmark/ directly call the package
 # attribute via `from flag_gems.deprecated import unpack_seq_triton`; without
@@ -4013,3 +4024,31 @@ _flag_gems_tb_module = importlib.import_module("flag_gems.ops.tril_backward")
 _flag_gems_tb_module.tril_backward = tril_backward
 _flag_gems_tb_module._tril_backward_kernel = _tril_backward_kernel
 del _flag_gems_tb_module
+
+import flag_gems.ops as _flag_gems_ops_unsafe_index_put  # noqa: E402
+
+_flag_gems_ops_unsafe_index_put.unsafe_index_put = unsafe_index_put
+del _flag_gems_ops_unsafe_index_put
+
+# ``flag_gems.ops.scatter_reduce`` resolves its prepared small-row VJP kernel
+# and backward entry from module globals; the common kernel uses tl.gather,
+# which gcu400 only lowers for a single warp while its launch uses four.
+from .scatter_reduce_backward import _gcu_reduce_small_rows  # noqa: E402
+
+_flag_gems_sr_module = importlib.import_module("flag_gems.ops.scatter_reduce")
+
+_flag_gems_sr_module._reduce_small_rows = _gcu_reduce_small_rows
+_flag_gems_sr_module.scatter_reduce_backward = scatter_reduce_backward
+del _flag_gems_sr_module
+
+import flag_gems.ops as _flag_gems_ops_unsafe_index  # noqa: E402
+
+_flag_gems_ops_unsafe_index.unsafe_index = unsafe_index
+_flag_gems_ops_unsafe_index.unsafe_index_backward = unsafe_index_backward
+del _flag_gems_ops_unsafe_index
+
+# ``_ValuesFunction.backward`` imports ``values_backward`` from the common module at call time.
+_flag_gems_vb_module = importlib.import_module("flag_gems.ops.values_backward")
+
+_flag_gems_vb_module.values_backward = values_backward
+del _flag_gems_vb_module
