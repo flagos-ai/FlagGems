@@ -228,9 +228,19 @@ def test_fp64_pointwise_backward_and_strided_upstream_gradient():
 
 
 # complex32 is left out: ATen has no CPU kernel for the reciprocal of it.
+# Cambricon, Enflame, Kunlunxin and Tsingmicro register a reciprocal of their
+# own, which reads the storage of a view and takes real values only, so what the
+# generic kernel does with a complex tensor or a view with a bit is not tried there.
+_OWN_RECIPROCAL = pytest.mark.skipif(
+    flag_gems.vendor_name in ("cambricon", "enflame", "kunlunxin", "tsingmicro"),
+    reason="this backend registers a reciprocal that takes real values only",
+)
 COMPLEX_DTYPES = [
-    pytest.param(torch.complex64, marks=utils._SKIP_COMPLEX),
-    pytest.param(torch.complex128, marks=[utils._SKIP_COMPLEX, utils._SKIP_FP64]),
+    pytest.param(torch.complex64, marks=[utils._SKIP_COMPLEX, _OWN_RECIPROCAL]),
+    pytest.param(
+        torch.complex128,
+        marks=[utils._SKIP_COMPLEX, utils._SKIP_FP64, _OWN_RECIPROCAL],
+    ),
 ]
 
 
@@ -303,6 +313,7 @@ def test_reciprocal__complex_conjugate_view(dtype):
 
 
 @pytest.mark.reciprocal_
+@_OWN_RECIPROCAL
 @pytest.mark.parametrize("dtype", COMPLEX_DTYPES + list(utils.FLOAT_DTYPES))
 def test_reciprocal__negative_view(dtype):
     """In place, a negative view gets the negative of the reciprocal, as for ATen."""
@@ -351,6 +362,7 @@ def test_reciprocal_complex_conjugate_view(dtype):
 
 
 @pytest.mark.reciprocal
+@_OWN_RECIPROCAL
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_reciprocal_negative_view(dtype):
     """The reciprocal of a negative view is the negative of the reciprocal, as for ATen."""
