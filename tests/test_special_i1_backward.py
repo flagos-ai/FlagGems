@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import contextmanager
+
 import pytest
 import torch
 
@@ -27,6 +29,18 @@ needs_generic = pytest.mark.skipif(
 _DTYPES = utils.FLOAT_DTYPES
 
 
+@contextmanager
+def _enable_special_i1():
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["special_i1"])
+        yield
+    finally:
+        flag_gems.current_work_registrar = previous_registrar
+        lib._destroy()
+
+
 def _check_backward(x, grad, *, dispatch=False):
     ref = utils.to_reference(x.detach())
     # ATen's backward is unavailable for fp16 and bf16.
@@ -37,12 +51,8 @@ def _check_backward(x, grad, *, dispatch=False):
 
     x.requires_grad_(True)
     if dispatch:
-        lib = torch.library.Library("aten", "IMPL")
-        try:
-            flag_gems.only_enable(lib=lib, include=["special_i1"])
+        with _enable_special_i1():
             out = torch.special.i1(x)
-        finally:
-            lib._destroy()
     else:
         out = flag_gems.special_i1(x)
     assert type(out.grad_fn).__name__ == "_SpecialI1FunctionBackward"
@@ -129,6 +139,7 @@ def test_special_i1_backward_edges():
 
 @pytest.mark.special_i1_backward
 @needs_generic
+@utils._SKIP_COMPLEX
 def test_special_i1_backward_negative_views():
     # Both arguments have a negative bit but unchanged underlying storage.
     x = torch.tensor([-1.25, 0.0, 0.2, 2.0], device=flag_gems.device)
@@ -181,30 +192,48 @@ def test_special_i1_forward_only_override(monkeypatch):
     native = torch.special.i1(ref)
     expected = torch.autograd.grad(native.sum(), ref)[0]
     monkeypatch.setattr(flag_gems, "special_i1", special_i1)
-    lib = torch.library.Library("aten", "IMPL")
-    try:
-        flag_gems.only_enable(lib=lib, include=["special_i1"])
+    with _enable_special_i1():
         assert "special_i1" in flag_gems.current_work_registrar.get_all_keys()
         y = torch.special.i1(x)
         assert type(y.grad_fn) is type(native.grad_fn)
         actual = torch.autograd.grad(y.sum(), x)[0]
         cpu = torch.tensor([0.5], requires_grad=True, device="cpu")
         assert torch.special.i1(cpu).grad_fn is not None
-    finally:
-        lib._destroy()
     utils.gems_assert_close(actual, expected, x.dtype)
 
 
 @pytest.mark.special_i1_backward
 @needs_generic
-@pytest.mark.skipif(
-    not utils.fp64_is_supported or flag_gems.vendor_name != "nvidia",
-    reason="The FP64 regression in #12931 requires NVIDIA double precision",
-)
+@utils._SKIP_FP64
 def test_special_i1_backward_fp64():
-    x = torch.tensor(
-        [-100.0, -3.75, -0.25, 0.0, 0.75, 9.0, 65.0, 100.0],
+    # Use CPU ATen even when the device lacks a native FP64 i1 implementation.
+    ref = torch.tensor(
+        [
+            -700.0,
+            -100.0,
+            -16.0,
+            -3.75,
+            -0.25,
+            0.0,
+            0.75,
+            9.0,
+            16.01,
+            65.0,
+            100.0,
+            700.0,
+        ],
         dtype=torch.float64,
-        device=flag_gems.device,
+        device="cpu",
+        requires_grad=True,
     )
-    _check_backward(x, torch.ones_like(x))
+    grad = torch.ones_like(ref)
+    grad[ref == 0] = 1e100
+    grad[ref == 0.75] = -1e100
+    expected = torch.special.i1(ref)
+    (expected_grad,) = torch.autograd.grad(expected, ref, grad)
+
+    x = ref.detach().to(flag_gems.device).requires_grad_()
+    out = flag_gems.special_i1(x)
+    (actual_grad,) = torch.autograd.grad(out, x, grad.to(x))
+    utils.gems_assert_close(out, expected, x.dtype, atol=0.0)
+    utils.gems_assert_close(actual_grad, expected_grad, x.dtype, atol=0.0)

@@ -42,9 +42,41 @@ def special_i1_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
 
 @triton.jit
-def _i1_value(x):
-    if x.dtype == tl.float64 and _NVIDIA:
+def _bessel_i_fp64(x, order: tl.constexpr):
+    if _NVIDIA:
+        if order == 0:
+            return libdevice.cyl_bessel_i0(x)
         return libdevice.cyl_bessel_i1(x)
+
+    # The FP32 polynomials lose accuracy even when evaluated in FP64.
+    # Sum the power series in x^2/4 by Horner's rule up to |x| = 16.
+    ax = tl.abs(x)
+    z = x * x * 0.25
+    small = 1.0
+    for k in tl.static_range(28, 0, -1):
+        coeff = tl.full((), 1.0 / (k * (k + order)), tl.float64)
+        small = 1.0 + small * z * coeff
+    if order == 1:
+        small *= 0.5 * x
+
+    # For |x| > 16 use the asymptotic series in 1/(8|x|).
+    safe_ax = tl.maximum(ax, 16.0)
+    inv = 0.125 / safe_ax
+    series = 1.0
+    for k in tl.static_range(16, 0, -1):
+        coeff = tl.full((), ((2 * k - 1) ** 2 - 4 * order * order) / k, tl.float64)
+        series = 1.0 + series * inv * coeff
+    inv_sqrt_2pi = tl.full((), 0.3989422804014327, tl.float64)
+    large = tl_extra_shim.exp(ax) * inv_sqrt_2pi * series / tl.sqrt(safe_ax)
+    if order == 1:
+        large = tl.where(x < 0, -large, large)
+    return tl.where(ax <= 16.0, small, large)
+
+
+@triton.jit
+def _i1_value(x):
+    if x.dtype == tl.float64:
+        return _bessel_i_fp64(x, 1)
     else:
         x_f32 = x.to(tl.float32)
         ax = tl.abs(x_f32)
@@ -89,9 +121,9 @@ def _i1_value(x):
 @triton.jit
 def _special_i1_derivative(grad, x):
     """Fused d/dx I1(x) = I0(x) - I1(x) / x."""
-    if x.dtype == tl.float64 and _NVIDIA:
+    if x.dtype == tl.float64:
         regular = tl.abs(x) > 2.220446049250313e-16
-        d = libdevice.cyl_bessel_i0(x) - _i1_value(x) / tl.where(regular, x, 1.0)
+        d = _bessel_i_fp64(x, 0) - _i1_value(x) / tl.where(regular, x, 1.0)
         return grad * tl.where(regular, d, 0.5)
 
     x_f32 = x.to(tl.float32)
