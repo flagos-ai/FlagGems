@@ -42,6 +42,12 @@ def test_negative_low_precision(shape, dtype):
     # Native negative is implemented for int8/uint8; uint8 negation wraps
     # around modulo 256, which the kernel reproduces through the same
     # two's-complement semantics.
+    if flag_gems.vendor_name == "enflame" and dtype == torch.uint8 and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device aten::negative does not support uint8 "
+            "(TOPSATEN_STATUS_NOT_SUPPORT abort); the FlagGems kernel passes "
+            "with the CPU reference"
+        )
     if dtype == torch.uint8:
         inp = torch.randint(0, 200, shape, dtype=dtype, device=flag_gems.device)
     else:

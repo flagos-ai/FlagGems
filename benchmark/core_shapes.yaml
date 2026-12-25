@@ -381,6 +381,17 @@ linalg_matrix_norm_out:
     - [8, 4, 32, 32]
   shape_desc: "(*B), M, N"
 
+cauchy_backward_:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
+
 log10:
   shapes:
     - [4096, 4096]
@@ -430,6 +441,28 @@ float_power_:
     - [64, 512, 512]
     - [1024, 65536]
   shape_desc: "(B), M, N"
+
+bernoulli_tensor_backward_:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
+
+bernoulli_backward_:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
 
 trunc:
   shapes:
@@ -696,6 +729,18 @@ median_dim_values:
     - [[640, 1536], 0, false]
     - [[8, 64, 384, 64], 2, false]
   shape_desc: "input shape or [input shape, dim, keepdim]"
+
+native_layer_norm_backward:
+  shapes:
+  - - 2
+    - 32
+  - - 32
+    - 128
+  - - 256
+    - 1024
+  - - 1024
+    - 4096
+  shape_desc: Frozen backward30 layer_norm input shape
 
 # The unary _foreach_* family is keyed by benchmark class rather than by
 # operator name: the sixty registered operators share one executor and one
@@ -1000,6 +1045,26 @@ sparse_sum:
     - [4096, 256]
   shape_desc: "M, N"   # 2-D sparse COO shapes; density is set by the benchmark input fn
 
+pixel_unshuffle_backward:
+  shapes:
+  - - 2
+    - 8
+    - 4
+    - 4
+  - - 4
+    - 32
+    - 16
+    - 16
+  - - 8
+    - 64
+    - 64
+    - 64
+  - - 8
+    - 128
+    - 64
+    - 64
+  shape_desc: Frozen backward30 pixel input shape
+
 sparse_sampled_addmm:
   shapes:
     - [2, 128, 128, 128]
@@ -1059,6 +1124,17 @@ MvAndOuterBenchmark:
     - [4096, 4096]
     - [8192, 8192]
     - [10240, 10240]  #from perf
+
+normal_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: Frozen backward30 pointwise input shape
 
 mm_self_transpose:
   shapes:
@@ -1132,6 +1208,17 @@ EmbeddingBenchmark:
     - [128, 128]
     - [256, 256]
     - [1024, 1024]
+
+polygamma_backward_:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: Frozen backward30 pointwise input shape
 
 
 # Shapes chosen to span the runtime regimes ``embedding_spmdm`` encounters
@@ -1235,6 +1322,17 @@ ConcatBenchmark:
     - [512, 2048]
   shape_desc: "((B), M, N) * 3"
 
+pow_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: Frozen backward30 pointwise input shape
+
 TensorRepeatBenchmark:
   shapes:
     - [64, 64]
@@ -1258,6 +1356,14 @@ _weight_norm:
     - [64, 64]
     - [512, 512]
     - [1024, 1024]
+
+sin_backward:
+  shapes:
+  - - 257
+  - - 4096
+  - - 1048576
+  - - 16777216
+  shape_desc: Fixed accepted backward input shape
 
 # MetaX C550: reduced shapes to avoid 32-bit pointer limitation in MacaLauncher
 group_norm:
@@ -1372,6 +1478,14 @@ tril_out_sliced:
     - [512, 32, 32]
   shape_desc: "(B), M, N"
 
+sinc_backward:
+  shapes:
+  - - 257
+  - - 4096
+  - - 1048576
+  - - 16777216
+  shape_desc: Fixed accepted backward input shape
+
 GenericBenchmarkExcluse3D:
   shapes:
     - [1048576] # 1024 * 1024
@@ -1423,6 +1537,14 @@ huber_loss:
     - [3072, 65536]
   shape_desc: "M, N"
 
+sinh_backward:
+  shapes:
+  - - 257
+  - - 4096
+  - - 1048576
+  - - 16777216
+  shape_desc: Fixed accepted backward input shape
+
 # frobenius_norm is a reduction op whose kernel tiles (M rows x N cols): tiny
 # reduction widths (N << BLOCK_N) previously fell back to the wide-tile
 # vector_norm config family and ran an order of magnitude slower than eager
@@ -1439,6 +1561,18 @@ frobenius_norm:
     - [1048576, 16]
     - [65536, 64]
   shape_desc: "M, N"
+
+unsafe_index_backward:
+  shapes:
+  - - 4
+    - 16
+  - - 16
+    - 32
+  - - 64
+    - 64
+  - - 128
+    - 128
+  shape_desc: Fixed accepted backward input shape
 
 # O(N*C^2): keep the class axis representative without inheriting the generic
 # 4096x4096 and 1024x65536 cases, which are not practical for this operator.
@@ -1483,6 +1617,18 @@ GenericBenchmark4DOnly:
     - [1024, 1024,4,8]
     - [4096, 4096,4,8]
     - [1024, 65536,4,8]
+
+unsafe_index_put_backward:
+  shapes:
+  - - 4
+    - 16
+  - - 16
+    - 32
+  - - 64
+    - 64
+  - - 128
+    - 128
+  shape_desc: Fixed accepted backward input shape
 
 IndexReduceBenchmark:
   shapes:
@@ -1580,6 +1726,18 @@ ConvDepthwise2DBenchmark:
     - [2, 512, 14, 14, 3, 3, 1, 1, 1]
   shape_desc: "N, C, H, W, K_h, K_w, stride, padding, dilation"
 
+unsafe_view_backward:
+  shapes:
+  - - 4
+    - 16
+  - - 16
+    - 32
+  - - 64
+    - 64
+  - - 128
+    - 128
+  shape_desc: Fixed accepted backward input shape
+
 AttentionBenchmark:
   shapes:
     - [4, 32, 1024, 64]
@@ -1650,6 +1808,18 @@ ScaledDotProductFusedAttentionOverrideableBenchmark:
     - [1, 16, 256, 64]
   shape_desc: "B, H, S, D"
 
+scatter_backward:
+  shapes:
+  - - 4
+    - 16
+  - - 16
+    - 32
+  - - 64
+    - 64
+  - - 128
+    - 128
+  shape_desc: Fixed accepted backward input shape
+
 KronBenchmark:
   shapes:
     - [16, 16]
@@ -1673,6 +1843,18 @@ IndexPutAccTrueBenchmark:
     - [[1024, 1024], [[64], [64]], [64], False]
     - [[512, 512, 512], [[128], [128], [128]], [128], False]
     - [[512, 512, 512], [[2, 128], [2, 128], [2, 128]], [2, 128], False]
+
+scatter_reduce_backward:
+  shapes:
+  - - 4
+    - 16
+  - - 16
+    - 32
+  - - 64
+    - 64
+  - - 128
+    - 128
+  shape_desc: Fixed accepted backward input shape
 
 glu:
   shapes:
@@ -1760,6 +1942,18 @@ RWKVBenchmark:
 RWKVSparsityBenchmark:
   shapes:
     - [1]
+
+scatter_add_backward:
+  shapes:
+  - - 4
+    - 16
+  - - 16
+    - 32
+  - - 64
+    - 64
+  - - 128
+    - 128
+  shape_desc: Fixed accepted backward input shape
 
 FusedRecurrentGatedDeltaRuleBenchmark:
   shapes:
@@ -2232,6 +2426,26 @@ router_gemm:
   - [1, 64, 4096]
   - [32, 256, 7168]
   - [64, 384, 7168]
+
+# matmul runs the same (B, M, N, K) contract as mm/bmm; B=1 is the 2-D product
+# and B>1 exercises batch broadcasting plus the flattened-batch launch.
+MatmulBenchmark:
+  shapes:
+  - [1, 128, 256, 512]
+  - [1, 512, 512, 512]
+  - [1, 1024, 1024, 1024]
+  - [1, 2048, 2048, 2048]
+  - [1, 4096, 4096, 4096]
+  - [1, 1024, 4096, 1024]
+  - [1, 4096, 1024, 1024]
+  - [1, 64, 64, 4096]
+  - [1, 64, 7168, 2048]
+  - [4, 512, 512, 512]
+  - [8, 1024, 1024, 1024]
+  - [16, 512, 256, 2048]
+  - [16, 1024, 1024, 1024]
+  - [2, 65, 257, 2049]
+  shape_desc: "B, M, N, K"
 bmm:
   shapes: &id005
   - [2, 1, 64, 4096]
@@ -2370,6 +2584,25 @@ ormqr_backward:
     - 64
     - 64
   shape_desc: Frozen backward30 ormqr input shape
+pixel_shuffle_backward:
+  shapes:
+  - - 2
+    - 8
+    - 4
+    - 4
+  - - 4
+    - 32
+    - 16
+    - 16
+  - - 8
+    - 64
+    - 64
+    - 64
+  - - 8
+    - 128
+    - 64
+    - 64
+  shape_desc: Frozen backward30 pixel input shape
 
 norm_backward:
   shapes:
