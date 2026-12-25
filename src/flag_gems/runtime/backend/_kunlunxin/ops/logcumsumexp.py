@@ -21,6 +21,12 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import (
+    contiguous_cast,
+    copy_to,
+    normalize_dims,
+    prepare_out,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -330,51 +336,70 @@ def _logcumsumexp_impl(inp, dim, dtype=None, out_buffer=None):
     variant benefits from a full-tensor copy saved). K>1 uses a fresh
     destination and performs each lane's prefix with its running max.
     """
-    assert -inp.ndim <= dim < inp.ndim, "Invalid dim"
-    dim %= inp.ndim
+    if not isinstance(dim, int):
+        raise TypeError("scan dim must be an integer")
+    dims = normalize_dims(inp, dim)
     result_dtype = _result_dtype(inp, dtype)
-
-    if inp.numel() == 0:
-        if out_buffer is not None:
-            out_buffer.resize_(inp.shape)
-            return out_buffer
-        return torch.empty_like(inp, dtype=result_dtype)
-
     shape = inp.shape
-    M = 1
-    for size in shape[:dim]:
-        M *= size
-    N = shape[dim]
-    K = inp.numel() // M // N
-
-    inp = inp.contiguous()
-
-    if K == 1:
-        if out_buffer is None:
-            out = torch.empty_like(inp, dtype=result_dtype)
-        else:
-            out = out_buffer
-        with torch_device_fn.device(inp.device):
-            _scan_rows_into(inp, out, M, N)
-        return out.view(shape)
-
-    # K > 1: the same lane-wise structure as the existing stable middle-
-    # dimension backward. Each output only depends on earlier values.
-    out = torch.empty_like(inp, dtype=result_dtype)
-    block = 64
-    n_ib = triton.cdiv(K, block)
-    with torch_device_fn.device(inp.device):
-        logcumsumexp_lines_kernel[(M * n_ib,)](
-            inp,
-            out,
-            N,
-            K,
-            n_ib,
-            BLOCK=block,
-            num_warps=1,
-            num_stages=1,
+    # Validate the logical scalar/empty axes before any output resize or
+    # size division. Each scalar is an identity copy, and empty scans launch
+    # no kernel, irrespective of which dimension is empty.
+    if out_buffer is not None:
+        if out_buffer.device != inp.device or out_buffer.dtype != result_dtype:
+            raise RuntimeError("logcumsumexp out must match dtype and device")
+    alias = out_buffer is not None and torch._C._is_alias_of(inp, out_buffer)
+    read = contiguous_cast(inp, result_dtype)
+    if alias and tuple(out_buffer.shape) != tuple(shape):
+        # An output view may be resized below; keep the original input values.
+        read = read.clone()
+    if out_buffer is not None:
+        prepare_out(out_buffer, shape, result_dtype, inp.device)
+    if inp.numel() == 0:
+        return (
+            out_buffer
+            if out_buffer is not None
+            else torch.empty_like(inp, dtype=result_dtype)
         )
-    return out.view(shape)
+    if inp.ndim == 0:
+        result = torch.empty_like(inp, dtype=result_dtype)
+        copy_to(result, read)
+    else:
+        dim = dims[0]
+        M = 1
+        for size in shape[:dim]:
+            M *= size
+        N = shape[dim]
+        K = inp.numel() // M // N
+        direct = (
+            out_buffer is not None
+            and out_buffer.is_contiguous()
+            and not alias
+            and K == 1
+        )
+        result = out_buffer if direct else torch.empty_like(read, dtype=result_dtype)
+        if K == 1:
+            with torch_device_fn.device(read.device):
+                _scan_rows_into(read, result, M, N)
+        else:
+            # K > 1: each lane owns its stable running maximum/sum.
+            block = 64
+            n_ib = triton.cdiv(K, block)
+            with torch_device_fn.device(read.device):
+                logcumsumexp_lines_kernel[(M * n_ib,)](
+                    read,
+                    result,
+                    N,
+                    K,
+                    n_ib,
+                    BLOCK=block,
+                    num_warps=1,
+                    num_stages=1,
+                )
+    if out_buffer is not None:
+        if result is not out_buffer:
+            copy_to(out_buffer, result)
+        return out_buffer
+    return result.view(shape)
 
 
 # --------------------------------------------------------------- backward
@@ -639,16 +664,7 @@ class LogcumsumexpFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, inp, dim=1, dtype=None):
-        if inp.ndim == 0:
-            # A 0-D scan is the identity; mirror the generic entry's dim check
-            # and reuse the 1-D machinery through a view.
-            if dim not in (0, -1):
-                raise IndexError(
-                    "Dimension out of range (expected to be in range of [-1, 0])"
-                )
-            out = logcumsumexp_wrapper(inp.reshape(1), 0, dtype).reshape(())
-        else:
-            out = logcumsumexp_wrapper(inp, dim, dtype)
+        out = logcumsumexp_wrapper(inp, dim, dtype)
         if ctx.needs_input_grad[0]:
             ctx.save_for_backward(inp.contiguous(), out)
             ctx.dim = dim
@@ -671,44 +687,4 @@ def logcumsumexp(inp, dim=1, *, dtype=None):
 
 def logcumsumexp_out(inp, dim=1, *, dtype=None, out):
     logger.debug("GEMS_KUNLUNXIN LOGCUMSUMEXP_OUT")
-    result_dtype = _result_dtype(inp, dtype)
-    if out.dtype != result_dtype:
-        raise RuntimeError(
-            f"logcumsumexp.out: expected out dtype {result_dtype}, got {out.dtype}"
-        )
-    if tuple(out.shape) != tuple(inp.shape):
-        out.resize_(inp.shape)
-
-    inp_c = inp.contiguous()
-    out_c = out.contiguous() if not out.is_contiguous() else out
-    aliasing = out_c.data_ptr() == inp_c.data_ptr()
-
-    if (
-        inp_c.dim() == out_c.dim()
-        and tuple(inp_c.shape) == tuple(out_c.shape)
-        and not aliasing
-    ):
-        # fast path: scan directly into the provided out buffer (K==1 only,
-        # the block kernel path allocates its own destination).
-        shape = inp_c.shape
-        dim2 = dim % inp_c.ndim
-        M = 1
-        for size in shape[:dim2]:
-            M *= size
-        K = inp_c.numel() // M // shape[dim2]
-        if K == 1:
-            with torch_device_fn.device(inp_c.device):
-                _scan_rows_into(inp_c, out_c, M, shape[dim2])
-            if out_c is not out:
-                out.copy_(out_c)
-            return out
-        # K > 1 direct path does not apply; fall through to the generic flow.
-    return _generic_out_fallback(inp, dim, result_dtype, out)
-
-
-def _generic_out_fallback(inp, dim, result_dtype, out):
-    result = logcumsumexp(inp, dim, dtype=result_dtype)
-    if tuple(out.shape) != tuple(inp.shape):
-        out.resize_(inp.shape)
-    out.copy_(result)
-    return out
+    return logcumsumexp_wrapper(inp, dim, dtype, out)

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import importlib
+import math
 from contextlib import contextmanager
 
 import pytest
@@ -489,12 +490,24 @@ def test_review_logcumsumexp_public_out_stride():
 
 
 @pytest.mark.logcumsumexp_out
-@pytest.mark.parametrize("shape,dim", [((), 0), ((0,), 0), ((2, 0, 3), 1)])
+@pytest.mark.parametrize(
+    "shape,dim",
+    [
+        ((), 0),
+        ((), -1),
+        ((0,), 0),
+        ((0,), -1),
+        ((2, 0, 3), 0),
+        ((2, 0, 3), 1),
+        ((2, 0, 3), -1),
+    ],
+)
 def test_review_logcumsumexp_public_out_scalar_empty(shape, dim):
     source = torch.full(shape, 1.25, dtype=torch.float32)
     expected = torch.ops.aten.logcumsumexp.default(source, dim)
     x = source.to(flag_gems.device)
     out = torch.empty(shape, dtype=x.dtype, device=x.device)
+    utils.gems_assert_equal(flag_gems.logcumsumexp(x, dim).cpu(), expected)
     with _registered_dispatch("logcumsumexp_out"):
         assert "logcumsumexp.out" in flag_gems.all_registered_keys()
         actual = torch.ops.aten.logcumsumexp.out(x, dim, out=out)
@@ -519,3 +532,24 @@ def test_logcumsumexp_metax_cross_tile_prefix(shape):
     with _registered_dispatch("logcumsumexp"):
         got = torch.ops.aten.logcumsumexp.default(value, -1)
     utils.gems_assert_close(got.cpu(), expected, got.dtype, atol=1e-5)
+
+
+@pytest.mark.logcumsumexp
+@pytest.mark.logcumsumexp_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="XPU scalar/out layout contract"
+)
+@pytest.mark.parametrize("dim", [0, -1])
+@pytest.mark.parametrize("shape", [(), (4,), (3, 5)])
+def test_kunlun_logcumsumexp_out_alias_and_invalid_dim(shape, dim):
+    source = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
+    expected = torch.logcumsumexp(source, dim)
+    x = source.to(flag_gems.device)
+    assert flag_gems.logcumsumexp_out(x, dim, out=x) is x
+    utils.gems_assert_close(x.cpu(), expected, torch.float32, atol=1e-5)
+    # Validation precedes out resize, including scalar virtual dimensions.
+    out = torch.full((3,), -17.0, dtype=x.dtype, device=x.device)
+    bad = max(1, len(shape))
+    with pytest.raises(IndexError):
+        flag_gems.logcumsumexp_out(x, bad, out=out)
+    utils.gems_assert_equal(out.cpu(), torch.full((3,), -17.0))
