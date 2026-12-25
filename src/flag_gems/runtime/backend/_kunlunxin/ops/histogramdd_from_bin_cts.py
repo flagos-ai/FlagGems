@@ -977,3 +977,7 @@ def _histogramdd_from_bin_cts_out(
     return _histogramdd_from_bin_cts_impl(
         self, bins, range=range, weight=weight, density=density, out=out
     )
+
+
+# conf/operators.yaml registers this operator without the leading underscore.
+histogramdd_from_bin_cts = _histogramdd_from_bin_cts
