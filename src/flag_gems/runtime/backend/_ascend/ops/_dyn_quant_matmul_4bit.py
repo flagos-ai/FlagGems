@@ -243,11 +243,13 @@ def _dyn_quant_matmul_4bit(inp, packed_weights, block_size, in_features, out_fea
 # Ascend uses an explicit graph operator for fullgraph capture. Its device
 # implementation continues to launch the same two Triton kernels above,
 # without tracing into the vendor JIT or depending on its version.
+# "privateuseone" resolves to PrivateUse1 both under native torch_npu (device
+# name "npu") and Torch-FL (device name "flagos").
 _matmul_graph = torch.library.custom_op(
     "flag_gems::_dyn_quant_matmul_4bit_ascend",
     _dyn_quant_matmul_4bit,
     mutates_args=(),
-    device_types="npu",
+    device_types="privateuseone",
     schema="(Tensor inp, Tensor packed_weights, int block_size, int in_features, int out_features) -> Tensor",
 )
 

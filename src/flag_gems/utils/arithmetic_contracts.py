@@ -40,7 +40,10 @@ def validate_alpha(a, b, alpha, *, inplace=False, subtract=False):
     if not (dtype.is_floating_point or dtype.is_complex) and not isinstance(
         alpha, numbers.Integral
     ):
-        raise RuntimeError("For integral input tensors, alpha must be an integer")
+        raise RuntimeError(
+            "For integral input tensors, argument alpha must not be a floating "
+            "point number."
+        )
     if (
         not dtype.is_complex
         and isinstance(alpha, numbers.Complex)
