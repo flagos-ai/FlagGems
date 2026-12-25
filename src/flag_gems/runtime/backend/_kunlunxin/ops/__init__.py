@@ -2916,6 +2916,38 @@ def _patch_cumsum_backward_ops_module():
 _patch_cumsum_backward_ops_module()
 
 
+# --- Route aten::upsample_bilinear2d_backward.grad_input to Gems ----------------
+# The native XPU kernel rejects a mismatched ``grad_input`` dtype with a
+# torch_xmlir ``ValueError: Check failed, expected dtype Float but got dtype
+# Half`` where the ATen contract (and the FlagGems wrapper) raises
+# ``RuntimeError``.  Registering the Gems wrapper for the CUDA dispatch key at
+# import time makes the op follow the ATen error contract both inside and
+# outside ``use_gems()`` scopes; ``use_gems()`` re-registers the same function
+# for the same key, so there is no conflict.
+_upsample_bilinear2d_backward_aten_lib = None
+
+
+def _patch_upsample_bilinear2d_backward_aten():
+    global _upsample_bilinear2d_backward_aten_lib
+    if _upsample_bilinear2d_backward_aten_lib is not None:
+        return
+
+    import torch
+
+    from flag_gems.ops.upsample_bilinear2d_backward import (
+        upsample_bilinear2d_backward_grad_input as _gems_grad_input,
+    )
+
+    _upsample_bilinear2d_backward_aten_lib = torch.library.Library("aten", "IMPL")
+    _upsample_bilinear2d_backward_aten_lib.impl(
+        "upsample_bilinear2d_backward.grad_input",
+        _gems_grad_input,
+        "CUDA",
+        allow_override=True,
+    )
+
+
+_patch_upsample_bilinear2d_backward_aten()
 # Kunlunxin has no vendor FFT library, so point the STFT path at the Triton
 # direct-DFT engine.  Imported and executed here (not at package import) so the
 # shared flag_gems.ops.stft module, when already imported, can be patched too.
