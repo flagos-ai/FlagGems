@@ -36,6 +36,8 @@ def float_power_func(x, exponent):
 
 def float_power_tensor_tensor_(A, exponent):
     logger.debug("GEMS_ENFLAME_GCU400 FLOAT_POWER_TENSOR_TENSOR_")
+    if _flat_tensor_tensor_ready(A, exponent, A):
+        return _launch_flat_tensor_tensor(A, exponent, A)
     return float_power_func(A, exponent, out0=A)
 
 
@@ -108,9 +110,11 @@ _FLAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 @triton.jit
 def _float_power_flat_tensor_kernel(
     base_ptr,
+    exponent_ptr,
     out_ptr,
     num_elements,
     exponent,
+    EXPONENT_IS_TENSOR: tl.constexpr,
     BLOCK: tl.constexpr,
     GRID: tl.constexpr,
 ):
@@ -120,7 +124,67 @@ def _float_power_flat_tensor_kernel(
         offsets = tile_id * BLOCK + tl.arange(0, BLOCK)
         mask = offsets < num_elements
         base = tl.load(base_ptr + offsets, mask=mask, other=1.0).to(tl.float32)
-        tl.store(out_ptr + offsets, _pow(base, exponent), mask=mask)
+        if EXPONENT_IS_TENSOR:
+            y = tl.load(exponent_ptr + offsets, mask=mask, other=1.0).to(tl.float32)
+        else:
+            y = tl.zeros([BLOCK], dtype=tl.float32) + exponent
+        # Residual-corrected log2/exp2 polynomial pow; GCU libdevice powf is slower.
+        ax = tl.abs(base)
+        bits = ax.to(tl.int32, bitcast=True)
+        expo = (bits >> 23) & 0xFF
+        sub = expo == 0
+        bx = tl.where(sub, (ax * 16777216.0).to(tl.int32, bitcast=True), bits)
+        e = ((bx >> 23) & 0xFF) - 127 - tl.where(sub, 24, 0)
+        m = ((bx & 0x7FFFFF) | 0x3F800000).to(tl.float32, bitcast=True)
+        big = m > 1.4142135623730951
+        m = tl.where(big, m * 0.5, m)
+        e = e + big.to(tl.int32)
+        f = m - 1.0
+        u = f / (2.0 + f)
+        u2 = u * u
+        P = tl.math.fma(u2, 0.09090909361839294, 0.1111111119389534)
+        P = tl.math.fma(u2, P, 0.1428571492433548)
+        P = tl.math.fma(u2, P, 0.20000000298023224)
+        P = tl.math.fma(u2, P, 0.3333333432674408)
+        S = tl.math.fma(u2, P, 1.0)
+        log2m = 2.8853900817779268 * u * S
+        ef = e.to(tl.float32)
+        hi = log2m + ef
+        bv = hi - log2m
+        lo = (log2m - (hi - bv)) + (ef - bv)
+        prod = y * hi
+        nn = tl.floor(prod + 0.5)
+        f2 = tl.math.fma(y, hi, -nn) + y * lo
+        r = tl.math.fma(f2, 0.00015469731975722702, 0.0013400432165536532)
+        r = tl.math.fma(f2, r, 0.009618025602960432)
+        r = tl.math.fma(f2, r, 0.0555032721420727)
+        r = tl.math.fma(f2, r, 0.24022651213595572)
+        r = tl.math.fma(f2, r, 0.6931472067106247)
+        r = tl.math.fma(f2, r, 0.9999999999595475)
+        ni = nn.to(tl.int32)
+        ni_c = tl.minimum(tl.maximum(ni, -149), 127)
+        half = ni_c >> 1
+        s1 = ((half + 127) << 23).to(tl.float32, bitcast=True)
+        s2 = ((ni_c - half + 127) << 23).to(tl.float32, bitcast=True)
+        r = r * s1 * s2
+        r = tl.where(nn > 127.0, float("inf"), r)
+        r = tl.where(nn < -150.0, 0.0, r)
+        yr = (y + 12582912.0) - 12582912.0
+        integral = (yr == y) | (tl.abs(y) >= 4194304.0)
+        odd = ((yr + 12582912.0).to(tl.int32, bitcast=True) & 1) != 0
+        nan = tl.full([BLOCK], float("nan"), tl.float32)
+        is_inf = ax == float("inf")
+        y_pos = y > 0.0
+        spec_mag = tl.where(tl.where(is_inf, y_pos, ~y_pos), float("inf"), 0.0)
+        neg_zero = (base.to(tl.int32, bitcast=True) < 0) & odd
+        spec_val = tl.where(neg_zero, -spec_mag, spec_mag)
+        r = tl.where((ax == 0.0) | is_inf, spec_val, r)
+        neg_fin = (base < 0.0) & ~is_inf
+        r = tl.where(neg_fin, tl.where(integral, tl.where(odd, -r, r), nan), r)
+        r = tl.where((base == -1.0) & (tl.abs(y) == float("inf")), 1.0, r)
+        r = tl.where((base != base) | (y != y), nan, r)
+        r = tl.where((y == 0.0) | (base == 1.0), 1.0, r)
+        tl.store(out_ptr + offsets, r.to(out_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit
@@ -161,13 +225,22 @@ def _flat_out_pointer(out):
     return out.view(torch.float32).reshape(-1)
 
 
+def _flat_view(tensor):
+    if tensor.dtype == torch.float64:
+        return _f32_word_view(tensor)
+    return tensor
+
+
 def _launch_flat_tensor(base_tensor, exponent, out):
     num_elements = out.numel()
-    _float_power_flat_tensor_kernel[(_FLAT_GRID,)](
+    grid = (min(_FLAT_GRID, triton.cdiv(num_elements, _FLAT_BLOCK)),)
+    _float_power_flat_tensor_kernel[grid](
         base_tensor,
-        _flat_out_pointer(out),
+        base_tensor,
+        _flat_view(out),
         num_elements,
         float(exponent),
+        EXPONENT_IS_TENSOR=False,
         BLOCK=_FLAT_BLOCK,
         GRID=_FLAT_GRID,
         num_warps=_FLAT_NUM_WARPS,
@@ -194,6 +267,44 @@ def _has_multiplication_specialization(exponent):
     # powf, so they must not enter the flat path.
     return isinstance(exponent, bool) or (
         isinstance(exponent, (int, float)) and exponent in (1.0, 2.0, 3.0)
+    )
+
+
+def _f32_word_view(tensor):
+    # torch_gcu packs float64 tensors as float32 words; a zero-copy f32 view is
+    # the only addressable form for a GCU kernel.
+    return torch.empty(0, dtype=torch.float32, device=tensor.device).set_(
+        tensor.untyped_storage(),
+        tensor.storage_offset(),
+        tuple(tensor.shape),
+        tuple(tensor.stride()),
+    )
+
+
+def _launch_flat_tensor_tensor(base_tensor, exponent_tensor, out):
+    num_elements = out.numel()
+    grid = (min(_FLAT_GRID, triton.cdiv(num_elements, _FLAT_BLOCK)),)
+    _float_power_flat_tensor_kernel[grid](
+        _flat_view(base_tensor),
+        _flat_view(exponent_tensor),
+        _flat_view(out),
+        num_elements,
+        0.0,
+        EXPONENT_IS_TENSOR=True,
+        BLOCK=_FLAT_BLOCK,
+        GRID=_FLAT_GRID,
+        num_warps=_FLAT_NUM_WARPS,
+    )
+    return out
+
+
+def _flat_tensor_tensor_ready(base_tensor, exponent_tensor, out):
+    return (
+        base_tensor.shape == exponent_tensor.shape == out.shape
+        and base_tensor.is_contiguous()
+        and exponent_tensor.is_contiguous()
+        and out.is_contiguous()
+        and out.numel() > 0
     )
 
 
@@ -270,6 +381,8 @@ def float_power_tensor_tensor(A, exponent):
     logger.debug("GEMS_ENFLAME_GCU400 FLOAT_POWER_TENSOR_TENSOR")
     shape = torch.broadcast_shapes(A.shape, exponent.shape)
     out = torch.empty(shape, dtype=torch.float64, device=A.device)
+    if _flat_tensor_tensor_ready(A, exponent, out):
+        return _launch_flat_tensor_tensor(A, exponent, out)
     return _float_power_f64_out(
         float_power_tensor_tensor_func, (A, exponent), out, shape
     )
@@ -279,6 +392,8 @@ def float_power_tensor_tensor_out(A, exponent, *, out):
     logger.debug("GEMS_ENFLAME_GCU400 FLOAT_POWER_TENSOR_TENSOR_OUT")
     shape = torch.broadcast_shapes(A.shape, exponent.shape)
     _prepare_out(out, shape, A.device)
+    if _flat_tensor_tensor_ready(A, exponent, out):
+        return _launch_flat_tensor_tensor(A, exponent, out)
     return _float_power_f64_out(
         float_power_tensor_tensor_func, (A, exponent), out, shape
     )

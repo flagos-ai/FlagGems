@@ -57,6 +57,10 @@ def test_trunc_div(shape, dtype):
         # pin the trunc reference to CPU.
         ref_inp1 = ref_inp1.cpu()
         ref_inp2 = ref_inp2.cpu()
+    if flag_gems.vendor_name == "enflame":
+        # gcu400 device aten fp32 division is not correctly rounded at the trunc boundary.
+        ref_inp1 = ref_inp1.cpu()
+        ref_inp2 = ref_inp2.cpu()
 
     ref_out = torch.div(ref_inp1, ref_inp2, rounding_mode="trunc")
     res_out = flag_gems.div_mode(inp1, inp2, rounding_mode="trunc")
@@ -96,6 +100,10 @@ def test_trunc_divide_(shape, dtype):
     if flag_gems.vendor_name == "mthreads":
         # MUSA fp32 division is not correctly rounded (same in device aten);
         # pin the trunc reference to CPU.
+        ref_inp1 = ref_inp1.cpu()
+        ref_inp2 = ref_inp2.cpu()
+    if flag_gems.vendor_name == "enflame":
+        # gcu400 device aten fp32 division is not correctly rounded at the trunc boundary.
         ref_inp1 = ref_inp1.cpu()
         ref_inp2 = ref_inp2.cpu()
     # The reference stays in the operator's dtype: an fp64 reference disagrees
