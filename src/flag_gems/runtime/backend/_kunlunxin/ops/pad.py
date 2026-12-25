@@ -24,6 +24,15 @@ from flag_gems.utils.code_utils import IndentedBuffer
 
 logger = logging.getLogger(__name__)
 
+_EXACT_CONSTANT_DTYPES = (
+    torch.bool,
+    torch.uint8,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+)
+
 
 # --------------------------- padding wrapper genration -----------------------------------
 def parameter_for_wrapper() -> str:
@@ -535,7 +544,7 @@ def _constant_pad_fast(self, pad, value):
     return out
 
 
-def _constant_pad_int64(self, pad, value):
+def _constant_pad_integer(self, pad, value):
     if len(pad) % 2 or len(pad) > 2 * self.ndim:
         raise RuntimeError("padding length must be even and at most twice input rank")
 
@@ -559,15 +568,15 @@ def _constant_pad_int64(self, pad, value):
 
         return clone(self, memory_format=torch.contiguous_format)
 
-    # The shared masked-load kernel does not preserve int64 fills on XPU.
+    # The shared masked-load kernel does not preserve integral fills on XPU.
     # Keep the Scalar intact across fill_ and copy the cropped interior.
     return _constant_pad_fast(self, positive_pads, 0 if value is None else value)
 
 
 def pad(self, pad, mode="constant", value=None):
     logger.debug("GEMS_KUNLUNXIN PAD")
-    if mode == "constant" and self.dtype == torch.int64 and self.ndim > 0:
-        return _constant_pad_int64(self, pad, value)
+    if mode == "constant" and self.dtype in _EXACT_CONSTANT_DTYPES and self.ndim > 0:
+        return _constant_pad_integer(self, pad, value)
     if mode == "constant" and (
         self.ndim == 0
         or not self.dtype.is_floating_point
@@ -621,8 +630,8 @@ def pad(self, pad, mode="constant", value=None):
 
 
 def constant_pad_nd(self, pad_list, value=0):
-    if self.dtype == torch.int64 and self.ndim > 0:
-        return _constant_pad_int64(self, pad_list, value)
+    if self.dtype in _EXACT_CONSTANT_DTYPES and self.ndim > 0:
+        return _constant_pad_integer(self, pad_list, value)
     if (
         self.ndim == 0
         or not self.dtype.is_floating_point

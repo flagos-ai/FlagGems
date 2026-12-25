@@ -171,6 +171,15 @@ def generate_destination_passing_padding_wrapper(
         code.writeline("if out0.numel() == 0:")
         with code.indent():
             code.writeline("return out0")
+        # On Ascend an empty source need not enter the reader even when
+        # every load is masked. A positive output consists only of fills.
+        code.writeline(
+            "if mode == 'constant' and in0.device.type == 'npu' "
+            "and in0.numel() == 0:"
+        )
+        with code.indent():
+            code.writeline("from flag_gems import fill_scalar_")
+            code.writeline("return fill_scalar_(out0, value)")
         code.writeline("tiles = triton.cdiv(out0.numel(), BLOCK_SIZE)")
         code.writeline("launch_tiles = tiles")
         code.writeline("if in0.device.type in ('npu', 'gcu'):")

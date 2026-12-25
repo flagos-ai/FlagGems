@@ -187,14 +187,20 @@ def test_wide_integer_padding_strided_legal_crop(method, pads):
         ((3, 4), (-1, 2)),
         ((2, 2, 3, 4), (1, 2, 0, 1, -1, 1, 0, 0)),
         ((0,), (1, 2)),
+        ((0, 3), (1, 2)),
+        ((2, 0, 3), (0, 0, 1, 2)),
         ((3, 4), (0, 0)),
     ],
 )
 @pytest.mark.parametrize(
     "dtype,value",
     [
+        (torch.uint8, 255),
+        (torch.int8, -127),
+        (torch.int16, -32767),
         (torch.int32, 2**24 + 1),
         (torch.bool, True),
+        (torch.bool, False),
         pytest.param(
             torch.int64,
             2**53 + 1,
