@@ -326,43 +326,181 @@ def _gcu_scan_wide_integer(inp, out, M, N, K):
 
 
 @libentry()
+@triton.jit(
+    do_not_specialize=[
+        "in_axis_stride",
+        "in_outer_stride",
+        "out_axis_stride",
+        "out_outer_stride",
+    ]
+)
+def _scan_strided_2d(
+    inp,
+    out,
+    N: tl.constexpr,
+    in_axis_stride,
+    in_outer_stride,
+    out_axis_stride,
+    out_outer_stride,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offset = tl.arange(0, BLOCK_SIZE).to(tl.int64)
+    valid = offset < N
+    # Clamp inactive lane addresses even for a view on the final storage row.
+    safe_offset = tl.minimum(offset, N - 1)
+    acc_dtype: tl.constexpr = get_scan_accum_type(inp.dtype.element_ty)
+    values = tl.load(
+        inp + row * in_outer_stride + safe_offset * in_axis_stride,
+        mask=valid,
+        other=0,
+    ).to(acc_dtype)
+    prefix = tl.cumsum(values, axis=0)
+    tl.store(
+        out + row * out_outer_stride + safe_offset * out_axis_stride,
+        prefix,
+        mask=valid,
+    )
+
+
+@libentry()
 @triton.jit
-def _scan_transposed_fp32(
+def _scan_column_major(
     inp, out, N: tl.constexpr, C: tl.constexpr, BLOCK_SIZE: tl.constexpr
 ):
+    # Physically contiguous columns with a row-major result. Keep the original
+    # specialized address contract instead of the general dynamic-stride math.
     column = tl.program_id(0).to(tl.int64)
-    offset = tl.arange(0, BLOCK_SIZE)
-    valid = offset < N
-    values = tl.load(inp + column * N + offset, mask=valid, other=0.0)
+    lane = tl.arange(0, BLOCK_SIZE)
+    valid = lane < N
+    if BLOCK_SIZE != N:
+        lane = tl.minimum(lane, N - 1)
+    acc_dtype: tl.constexpr = get_scan_accum_type(inp.dtype.element_ty)
+    values = tl.load(inp + column * N + lane, mask=valid, other=0.0).to(acc_dtype)
     prefix = tl.cumsum(values, axis=0)
-    tl.store(out + offset * C + column, prefix, mask=valid)
+    tl.store(out + lane * C + column, prefix, mask=valid)
+
+
+# Direct strided stores are useful for small physical transposes. Above the
+# measured 32 MiB footprint and with at least 128 B between adjacent stores,
+# use a contiguous row scan followed by the shared tiled layout conversion.
+_MUSA_COLUMN_SCATTER_MAX_BYTES = 32 * 1024 * 1024
+_MUSA_COLUMN_SCATTER_STRIDE_BYTES = 128
 
 
 def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
     if not isinstance(dim, int):
         raise TypeError("scan dim must be an integer")
-    # Contiguous last-axis scans need neither normalization of a dimension
-    # list nor a materialized input. Keep this fast path limited to the exact
-    # FP32 and signed INT32 widening contracts; other dtypes and out/in-place
-    # use the common validator below.
-    if device == "musa" and out is None and inp.ndim and dim in (-1, inp.ndim - 1):
+    # In functional MUSA scans, native input storage is sufficient when the
+    # requested result is unchanged floating point or a signed integer widened
+    # to int64. The row kernels already accumulate half/bfloat16 in FP32 and
+    # signed integers in int64. Do not materialize a wider input first.
+    if device == "musa" and out is None and inp.ndim and not inp.is_neg():
         in_dtype = inp.dtype
-        if (
-            (in_dtype == torch.float32 and dtype in (None, torch.float32))
-            or (in_dtype == torch.int32 and dtype in (None, torch.int64))
-        ) and inp.is_contiguous():
+        same_float = in_dtype in (torch.float16, torch.bfloat16, torch.float32) and (
+            dtype is None or dtype == in_dtype
+        )
+        int_widen = in_dtype in (torch.int16, torch.int32) and (
+            dtype is None or dtype == torch.int64
+        )
+        if same_float or int_widen:
             shape = inp.shape
             numel = inp.numel()
-            if numel:
+            result_dtype = torch.int64 if int_widen else in_dtype
+            compute_dtype = accumulation_dtype(result_dtype)
+            if numel and dim in (-1, inp.ndim - 1) and inp.is_contiguous():
                 n = shape[-1]
-                result_dtype = torch.int64 if in_dtype == torch.int32 else in_dtype
                 input_device = inp.device
                 result = torch.empty(shape, dtype=result_dtype, device=input_device)
                 if torch_device_fn.current_device() == input_device.index:
-                    reduce_then_scan_row(inp, result, numel // n, n, result_dtype)
+                    reduce_then_scan_row(inp, result, numel // n, n, compute_dtype)
                     return result
                 with torch_device_fn.device(input_device):
-                    reduce_then_scan_row(inp, result, numel // n, n, result_dtype)
+                    reduce_then_scan_row(inp, result, numel // n, n, compute_dtype)
+                    return result
+            if numel and inp.ndim == 2 and -2 <= dim < 2:
+                axis = dim % 2
+                n, rows = shape[axis], shape[1 - axis]
+                strides = inp.stride()
+                # Last-axis positive-stride views obey the existing single-row
+                # tile limit. Column-major input uses the existing smaller
+                # transposed scan limit. Each program owns independent
+                # output prefixes and never writes into the input storage.
+                row_view = (
+                    axis == 1
+                    and 0 < strides[0]
+                    and 0 < strides[1]
+                    and n <= _ROW_SCAN_TILE_LIMIT
+                )
+                column_major = (
+                    axis == 0
+                    and same_float
+                    and strides == (1, shape[0])
+                    and n > 1
+                    and rows > 1
+                )
+                column_view = column_major and n <= 4096
+                wide_scatter = (
+                    column_major
+                    and numel * inp.element_size() > _MUSA_COLUMN_SCATTER_MAX_BYTES
+                    and rows * inp.element_size() >= _MUSA_COLUMN_SCATTER_STRIDE_BYTES
+                    # The registered transpose provider is tiled 32x32.
+                    # Bound even padded tile offsets to its int32 ABI.
+                    and numel + 31 * (rows + n) <= (1 << 31) - 1
+                )
+                if (
+                    column_major
+                    and (n > 4096 or wide_scatter)
+                    and rows <= (1 << 31) - 1
+                ):
+                    # A physical column occupies a contiguous row in the
+                    # transposed view, including a nonzero storage offset.
+                    # Reuse the bounded row scan and its wide block carries;
+                    # only the final layout conversion is materialized.
+                    transposed = inp.transpose(0, 1)
+                    transposed_result = torch.empty(
+                        transposed.shape, dtype=result_dtype, device=inp.device
+                    )
+                    with torch_device_fn.device(inp.device):
+                        reduce_then_scan_row(
+                            transposed, transposed_result, rows, n, compute_dtype
+                        )
+                        if wide_scatter:
+                            from flag_gems import transpose_copy
+
+                            return transpose_copy(transposed_result, 0, 1)
+                        result = torch.empty(
+                            shape, dtype=result_dtype, device=inp.device
+                        )
+                        return copy_to(result, transposed_result.transpose(0, 1))
+                if column_view and numel <= (1 << 31) - 1:
+                    result = torch.empty(shape, dtype=result_dtype, device=inp.device)
+                    tile = triton.next_power_of_2(n)
+                    with torch_device_fn.device(inp.device):
+                        _scan_column_major[(rows,)](
+                            inp,
+                            result,
+                            n,
+                            rows,
+                            tile,
+                            num_warps=8 if tile > 2048 else 4,
+                        )
+                    return result
+                if rows <= (1 << 31) - 1 and (row_view or column_view):
+                    result = torch.empty(shape, dtype=result_dtype, device=inp.device)
+                    tile = triton.next_power_of_2(n)
+                    with torch_device_fn.device(inp.device):
+                        _scan_strided_2d[(rows,)](
+                            inp,
+                            result,
+                            n,
+                            strides[axis],
+                            strides[1 - axis],
+                            result.stride(axis),
+                            result.stride(1 - axis),
+                            tile,
+                            num_warps=8 if tile > 2048 else 4,
+                        )
                     return result
     dims = normalize_dims(inp, dim)
     original_shape = inp.shape
@@ -385,24 +523,6 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
             return result
         return copy_to(prepare_out(out, original_shape, dtype, inp.device), result)
     if device == "musa" and out is None:
-        if (
-            dtype == inp.dtype == torch.float32
-            and inp.ndim == 2
-            and dims[0] == 0
-            and 1 < inp.shape[0] <= 4096
-            and inp.shape[1] > 1
-            and inp.stride() == (1, inp.shape[0])
-        ):
-            n, columns = inp.shape
-            result = torch.empty(original_shape, dtype=dtype, device=inp.device)
-            # One tile per physically contiguous column, with a contiguous
-            # logical output. Avoid a separate transpose materialization.
-            tile = triton.next_power_of_2(n)
-            with torch_device_fn.device(inp.device):
-                _scan_transposed_fp32[(columns,)](
-                    inp, result, n, columns, tile, num_warps=8 if tile > 2048 else 4
-                )
-            return result
         # Every existing integer scan widens its loaded values to int64
         # before accumulation, so this conversion is exact without a copy.
         loaded_widening = (

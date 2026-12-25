@@ -227,8 +227,11 @@ def _registered_cumsum(caplog, expected_calls):
 @pytest.mark.cumsum
 @pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA scan fast path")
 @pytest.mark.parametrize("rows,columns", [(17, 3), (513, 48), (4096, 17), (4097, 17)])
-def test_mthreads_cumsum_dense_transpose_output_layout(rows, columns, caplog):
-    storage = (torch.arange(columns * rows + 1, dtype=torch.float32) % 31) / 16
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_mthreads_cumsum_dense_transpose_output_layout(rows, columns, dtype, caplog):
+    storage = ((torch.arange(columns * rows + 1, dtype=torch.float32) % 31) / 16).to(
+        dtype
+    )
     host = storage[1:].view(columns, rows).T
     x = storage.to(flag_gems.device)[1:].view(columns, rows).T
     assert x.stride() == host.stride()
@@ -242,10 +245,11 @@ def test_mthreads_cumsum_dense_transpose_output_layout(rows, columns, caplog):
 @pytest.mark.cumsum
 @pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA scan fast path")
 @pytest.mark.parametrize(
-    "shape,dim", [((16, 257), 1), ((2, 16385), -1), ((4097, 3), 0)]
+    "shape,dim", [((16, 257), 1), ((2, 16385), -1), ((4097, 3), 0), ((2, 65539), 1)]
 )
-def test_mthreads_cumsum_int32_widened_loads(shape, dim, caplog):
-    host = torch.full(shape, 2**30, dtype=torch.int32)
+@pytest.mark.parametrize("dtype,value", [(torch.int16, 32767), (torch.int32, 2**30)])
+def test_mthreads_cumsum_widened_loads(shape, dim, dtype, value, caplog):
+    host = torch.full(shape, value, dtype=dtype)
     x = host.to(flag_gems.device)
     with _registered_cumsum(caplog, expected_calls=2):
         default = torch.ops.aten.cumsum.default(x, dim)
@@ -254,6 +258,38 @@ def test_mthreads_cumsum_int32_widened_loads(shape, dim, caplog):
     assert default.dtype == explicit.dtype == torch.int64
     utils.gems_assert_equal(default.cpu(), ref)
     utils.gems_assert_equal(explicit.cpu(), ref)
+
+
+@pytest.mark.cumsum
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA scan fast path")
+@pytest.mark.parametrize("shape", [(4, 65), (2, 1025), (2, 16384), (2, 16385)])
+@pytest.mark.parametrize("step", [1, 2, 3])
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.int16, torch.int32]
+)
+def test_mthreads_functional_row_scan_dtype_and_strided_view(
+    shape, step, dtype, caplog
+):
+    rows, width = shape
+    # The dyadic/integer pattern makes all prefixes exactly representable before
+    # the final output cast. The backing includes gaps and a nonzero offset.
+    row_width = width * step + 1
+    storage = ((torch.arange(rows * row_width + 1) % 7) - 3).to(dtype)
+    host = storage[1:].view(rows, row_width)[:, 1 : 1 + width * step : step]
+    device_storage = storage.to(flag_gems.device)
+    view = device_storage[1:].view(rows, row_width)[:, 1 : 1 + width * step : step]
+    assert view.shape == host.shape == shape
+    assert view.stride() == host.stride()
+    out_dtype = dtype if dtype.is_floating_point else torch.int64
+    with _registered_cumsum(caplog, expected_calls=2):
+        default = torch.ops.aten.cumsum.default(view, -1)
+        explicit = torch.ops.aten.cumsum.default(view, -1, dtype=out_dtype)
+    ref = torch.cumsum(host, -1, dtype=out_dtype)
+    for got in (default, explicit):
+        assert got.dtype == out_dtype and got.shape == host.shape
+        assert got.device == view.device and got.is_contiguous()
+        utils.gems_assert_equal(got.cpu(), ref)
+    utils.gems_assert_equal(device_storage.cpu(), storage)
 
 
 @pytest.mark.cumsum
