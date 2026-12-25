@@ -96,6 +96,8 @@ def rms_norm_loop_kernel(
     N,
     eps,
     TILE_N: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr = True,
+    ROUND_BEFORE_WEIGHT: tl.constexpr = True,
 ):
     if tl.constexpr(in_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
         in_ptr.dtype.element_ty == tl.bfloat16
@@ -140,10 +142,12 @@ def rms_norm_loop_kernel(
             other=0.0,
             eviction_policy="evict_first",
         ).to(cdtype)
-        w = tl.load(w_ptr + n_offsets, mask=mask, other=0.0)
-        # Cast x_normed back to input dtype before multiplying with weight
-        x_normed = (x * rrms).to(in_ptr.dtype.element_ty)
-        y = x_normed * w
+        y = x * rrms
+        if HAS_WEIGHT:
+            w = tl.load(w_ptr + n_offsets, mask=mask, other=0.0)
+            if ROUND_BEFORE_WEIGHT:
+                y = y.to(in_ptr.dtype.element_ty)
+            y = y * w
         tl.store(out_ptr + pid * N + n_offsets, y, mask=mask)
 
     for start_n in range(TILE_N, N, TILE_N):
@@ -152,10 +156,12 @@ def rms_norm_loop_kernel(
             in_ptr + pid * N + n_offsets,
             eviction_policy="evict_first",
         ).to(cdtype)
-        w = tl.load(w_ptr + n_offsets)
-        # Cast x_normed back to input dtype before multiplying with weight
-        x_normed = (x * rrms).to(in_ptr.dtype.element_ty)
-        y = x_normed * w
+        y = x * rrms
+        if HAS_WEIGHT:
+            w = tl.load(w_ptr + n_offsets)
+            if ROUND_BEFORE_WEIGHT:
+                y = y.to(in_ptr.dtype.element_ty)
+            y = y * w
         tl.store(out_ptr + pid * N + n_offsets, y)
 
 
@@ -174,6 +180,7 @@ def rms_norm_grad_dx_loop_kernel(
     N,  # number of columns in X
     eps,  # epsilon to avoid division by zero
     BLOCK_SIZE: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr = True,
 ):
     cdtype: tl.constexpr = (
         tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
@@ -193,8 +200,9 @@ def rms_norm_grad_dx_loop_kernel(
         mask = cols < N
         x = tl.load(X + cols * x_stride_c, mask, other=0.0).to(cdtype)
         dy = tl.load(DY + cols * x_stride_c, mask, other=0.0).to(cdtype)
-        w = tl.load(W + cols, mask=mask, other=0.0)
-        dy = dy * w
+        if HAS_WEIGHT:
+            w = tl.load(W + cols, mask=mask, other=0.0)
+            dy = dy * w
         normalized_buf = x * inv_rms
         row_sum_stats += normalized_buf * dy
 
@@ -206,8 +214,9 @@ def rms_norm_grad_dx_loop_kernel(
         mask = cols < N
         x = tl.load(X + cols * x_stride_c, mask, other=0.0).to(cdtype)
         dy = tl.load(DY + cols * x_stride_c, mask, other=0.0).to(cdtype)
-        w = tl.load(W + cols, mask=mask, other=0.0)
-        dy = dy * w
+        if HAS_WEIGHT:
+            w = tl.load(W + cols, mask=mask, other=0.0)
+            dy = dy * w
         normalized_buf = x * inv_rms
         norm_val = normalized_buf / N
         dx = (dy - norm_val * row_sum_stats_scalar) * inv_rms

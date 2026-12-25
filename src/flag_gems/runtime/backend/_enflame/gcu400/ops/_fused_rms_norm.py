@@ -192,6 +192,12 @@ def _fused_rms_norm_forward(x, normalized_shape, weight=None, eps=1e-5):
         tuple: (output, inv_rms) where inv_rms is 1/sqrt(mean(x^2) + eps)
     """
     logger.debug("GEMS_ENFLAME_GCU400 _FUSED_RMS_NORM_FORWARD")
+    if x.numel() == 0:
+        from flag_gems.ops._fused_rms_norm import (
+            _fused_rms_norm_forward as generic_forward,
+        )
+
+        return generic_forward(x, normalized_shape, weight, eps)
     dim = x.ndim - len(normalized_shape)
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
@@ -567,6 +573,14 @@ def _fused_rms_norm_backward(
         ``weight`` is ``None``).
     """
     logger.debug("GEMS_ENFLAME_GCU400 _FUSED_RMS_NORM_BACKWARD")
+    if input.numel() == 0:
+        from flag_gems.ops._fused_rms_norm import (
+            _fused_rms_norm_backward as generic_backward,
+        )
+
+        return generic_backward(
+            grad_out, input, normalized_shape, rstd, weight, output_mask
+        )
 
     if len(output_mask) != 2:
         raise ValueError("output_mask must contain two booleans")
@@ -580,15 +594,6 @@ def _fused_rms_norm_backward(
     want_dx = bool(output_mask[0])
     want_dw = bool(output_mask[1]) and weight is not None
     has_w = weight is not None
-
-    if M == 0 or N == 0:
-        dx = torch.empty_like(input) if want_dx else None
-        dw = (
-            torch.zeros(tuple(normalized_shape), dtype=input.dtype, device=input.device)
-            if want_dw
-            else None
-        )
-        return dx, dw
 
     x = input.contiguous()
     dy = grad_out.contiguous()

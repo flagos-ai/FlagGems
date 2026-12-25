@@ -472,7 +472,7 @@ def layer_norm_backward(
     logger.debug("GEMS_METAX LAYERNORM_BACKWARD")
 
     # The tuned kernels accumulate in FP32 and require a nonzero reduction size.
-    if input.dtype == torch.float64 or math.prod(normalized_shape) == 0:
+    if input.dtype == torch.float64 or input.numel() == 0:
         return _generic_layer_norm_backward(
             grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
         )

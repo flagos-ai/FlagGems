@@ -1164,6 +1164,14 @@ def layer_norm_backward(
     output_mask=None,
 ):
     logger.debug("GEMS_KUNLUNXIN LAYER_NORM_BACKWARD")
+    if input.numel() == 0:
+        from flag_gems.ops.layernorm import layer_norm_backward as generic_backward
+
+        return generic_backward(
+            grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
+        )
+    if output_mask is None:
+        output_mask = (True, weight is not None, bias is not None)
 
     # These tiny shapes are host-bound: every redundant dispatched op on the
     # wrapper is pure overhead. Only call .contiguous() when actually needed.

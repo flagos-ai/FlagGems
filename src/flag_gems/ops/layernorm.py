@@ -343,12 +343,12 @@ def _native_layer_norm_native_layer_norm_layer_norm_backward(
     if output_mask is None:
         output_mask = (True, weight is not None, bias is not None)
     N = math.prod(normalized_shape)
-    if N == 0:
-        # All requested tensors are empty: no reduction or GPU launch is needed.
-        # Native still requires the corresponding affine tensor when requested.
+    if input.numel() == 0:
+        # Native requires the requested affine operands even when there are no
+        # rows. If N > 0, each requested affine gradient is a vector of zeros.
         if (output_mask[1] and weight is None) or (output_mask[2] and bias is None):
             raise RuntimeError("tensor does not have a device")
-        return (
+        grads = (
             (
                 torch.empty_like(input, memory_format=torch.contiguous_format)
                 if output_mask[0]
@@ -365,6 +365,8 @@ def _native_layer_norm_native_layer_norm_layer_norm_backward(
                 else None
             ),
         )
+        _zero_affine_grads(grads[1], grads[2], N)
+        return grads
     M = input.numel() // N
     # The fused backward keeps several FP32 intermediates for the entire tile.
     # Bound its live elements on Ascend 910B; larger tiles use the existing

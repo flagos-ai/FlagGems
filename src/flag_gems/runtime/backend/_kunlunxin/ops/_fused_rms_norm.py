@@ -80,6 +80,12 @@ def _fused_rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
     (TILE_M=32 preference) without touching the shared rms_norm.py kernels.
     """
     logger.debug("GEMS_KUNLUNXIN _FUSED_RMS_NORM_FORWARD")
+    if x.numel() == 0:
+        from flag_gems.ops._fused_rms_norm import (
+            _fused_rms_norm_forward as generic_forward,
+        )
+
+        return generic_forward(x, normalized_shape, weight, eps)
     dim = x.ndim - len(normalized_shape)
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
@@ -313,6 +319,14 @@ def _fused_rms_norm_backward(
     weight gradient is discarded.
     """
     logger.debug("GEMS_KUNLUNXIN _FUSED_RMS_NORM_BACKWARD")
+    if input.numel() == 0:
+        from flag_gems.ops._fused_rms_norm import (
+            _fused_rms_norm_backward as generic_backward,
+        )
+
+        return generic_backward(
+            grad_out, input, normalized_shape, rstd, weight, output_mask
+        )
     if len(output_mask) != 2:
         raise ValueError("output_mask must contain two booleans")
     if output_mask[1] and weight is None:

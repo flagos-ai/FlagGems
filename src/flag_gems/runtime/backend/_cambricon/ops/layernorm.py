@@ -543,6 +543,14 @@ def layer_norm_backward(
     output_mask=None,
 ):
     logger.debug("GEMS_CAMBRICON LAYER_NORM_BACKWARD")
+    if input.numel() == 0:
+        from flag_gems.ops.layernorm import layer_norm_backward as generic_backward
+
+        return generic_backward(
+            grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
+        )
+    if output_mask is None:
+        output_mask = (True, weight is not None, bias is not None)
     grad_out = grad_out.contiguous()
     input = input.contiguous()
     mean = mean.contiguous()
@@ -550,8 +558,10 @@ def layer_norm_backward(
     weight = None if weight is None else weight.contiguous()
     bias = None if bias is None else bias.contiguous()
 
-    M = input.shape[0]
-    N = input.numel() // M
+    N = math.prod(normalized_shape)
+    M = input.numel() // N
+    if (output_mask[1] and weight is None) or (output_mask[2] and bias is None):
+        raise RuntimeError("tensor does not have a device")
 
     if N <= MAX_C_MLU_LAYERNORM_BACKWARD:
         in_grad = torch.empty_like(grad_out)
@@ -559,14 +569,12 @@ def layer_norm_backward(
             weight_grad = None
         else:
             weight_grad = torch.zeros(
-                (weight.shape[0],), dtype=torch.float, device=weight.device
+                weight.shape, dtype=torch.float, device=weight.device
             )
         if bias is None:
             bias_grad = None
         else:
-            bias_grad = torch.zeros(
-                (weight.shape[0],), dtype=torch.float, device=weight.device
-            )
+            bias_grad = torch.zeros(bias.shape, dtype=torch.float, device=bias.device)
         # enqueue kernel using forward pass heuristics
         # also compute partial sums for DW and DB
         grid = lambda META: (
@@ -586,9 +594,9 @@ def layer_norm_backward(
                 N=N,
             )
         if weight_grad is not None:
-            weight_grad = weight_grad.to(input.dtype)
+            weight_grad = weight_grad.to(weight.dtype)
         if bias_grad is not None:
-            bias_grad = bias_grad.to(input.dtype)
+            bias_grad = bias_grad.to(bias.dtype)
     else:
         in_grad = torch.empty_like(input)
         grid = lambda META: (
@@ -605,7 +613,7 @@ def layer_norm_backward(
             N,
         )
         if weight is None and bias is None:
-            return in_grad, None, None
+            return in_grad if output_mask[0] else None, None, None
 
         with torch_device_fn.device(input.device):
             grid = lambda META: (
@@ -624,4 +632,8 @@ def layer_norm_backward(
                 N,
             )
 
-    return in_grad, weight_grad, bias_grad
+    return (
+        in_grad if output_mask[0] else None,
+        weight_grad if output_mask[1] else None,
+        bias_grad if output_mask[2] else None,
+    )

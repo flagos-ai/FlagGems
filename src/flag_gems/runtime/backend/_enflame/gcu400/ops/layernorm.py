@@ -557,7 +557,6 @@ _LNB_NARROW_COLS = 512
 _LNB_DW_NARROW_COL_CAP = 16
 _LNB_TILE_MAX = 16384
 _LNB_ROW_CAP = 32
-_LNB_DX_ROW_CAP = 512
 _LNB_DW_ROW_CAP = 512
 
 
@@ -576,10 +575,10 @@ def _lnb_dx_tile(num_rows, row_width):
         return _LNB_DX_TILE_WIDE
     if row_width <= _LNB_NARROW_COLS:
         col = _lnb_narrow_col(row_width)
-        if col <= 32:
-            row = min(_LNB_DX_ROW_CAP, 8192 // col)
-        else:
-            row = min(_LNB_ROW_CAP, 8192 // col)
+        # The high-row-count narrow tile (e.g. 512x16) produces NaNs
+        # on the GCU400 weighted dX route. Use the existing bounded
+        # row geometry for every narrow width; dW/dB retain their own tiles.
+        row = min(_LNB_ROW_CAP, 8192 // col)
         return (max(1, row), col)
     return _LNB_DX_TILE_DEFAULT
 
@@ -740,6 +739,12 @@ def weight_bias_backward_kernel(
 
 def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     logger.debug("GEMS_ENFLAME_GCU400 LAYERNORM_FORWARD")
+    if input.numel() == 0:
+        from flag_gems.ops.layernorm import layer_norm as generic_forward
+        from flag_gems.utils.reduction_helpers import contiguous_cast
+
+        y, mean, rstd = generic_forward(input, normalized_shape, weight, bias, eps)
+        return y, contiguous_cast(mean, input.dtype), contiguous_cast(rstd, input.dtype)
 
     N = math.prod(normalized_shape)
     M = input.numel() // N
@@ -916,25 +921,11 @@ def layer_norm_backward(
         output_mask = (True, weight is not None, bias is not None)
 
     N = math.prod(normalized_shape)
-    if N == 0:
-        if (output_mask[1] and weight is None) or (output_mask[2] and bias is None):
-            raise RuntimeError("tensor does not have a device")
-        return (
-            (
-                torch.empty_like(input, memory_format=torch.contiguous_format)
-                if output_mask[0]
-                else None
-            ),
-            (
-                torch.empty_like(weight, memory_format=torch.contiguous_format)
-                if output_mask[1]
-                else None
-            ),
-            (
-                torch.empty_like(bias, memory_format=torch.contiguous_format)
-                if output_mask[2]
-                else None
-            ),
+    if input.numel() == 0:
+        from flag_gems.ops.layernorm import layer_norm_backward as generic_backward
+
+        return generic_backward(
+            grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
         )
 
     tensors = (grad_out, input, mean, rstd, weight, bias)

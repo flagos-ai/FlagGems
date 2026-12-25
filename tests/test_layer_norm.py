@@ -1097,3 +1097,55 @@ def test_operator_contract_layer_norm_narrow_fp32_rows(width, affine):
     if affine:
         reconstructed = reconstructed * w + b
     utils.gems_assert_close(observed[0], reconstructed, torch.float32)
+
+
+@pytest.mark.layer_norm_backward
+@pytest.mark.parametrize(
+    "shape,normalized",
+    [((0, 5), (5,)), ((2, 0), (0,)), ((2, 0, 3), (0, 3)), ((0, 0), (0,))],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("affine", ["none", "weight", "bias", "both"])
+def test_layer_norm_backward_empty_affine_contract(shape, normalized, dtype, affine):
+    # Independent CPU ATen reference: native Enflame is known to return
+    # uninitialized affine gradients for a zero-row input, so the existing
+    # native-device-reference skip must not omit the actual device test.
+    source = torch.empty(shape, dtype=dtype)
+    weight = (
+        torch.ones(normalized, dtype=dtype) if affine in ("weight", "both") else None
+    )
+    bias = torch.ones(normalized, dtype=dtype) if affine in ("bias", "both") else None
+    y, mean, rstd = torch.ops.aten.native_layer_norm(
+        source, normalized, weight, bias, 1e-5
+    )
+    dev = flag_gems.device
+    actual_args = (
+        y.to(dev),
+        source.to(dev),
+        normalized,
+        mean.to(dev),
+        rstd.to(dev),
+        None if weight is None else weight.to(dev),
+        None if bias is None else bias.to(dev),
+    )
+    ref_args = (y, source, normalized, mean, rstd, weight, bias)
+    for mask in (
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+        (True, True, True),
+    ):
+        if (mask[1] and weight is None) or (mask[2] and bias is None):
+            with pytest.raises(RuntimeError):
+                torch.ops.aten.native_layer_norm_backward(*ref_args, mask)
+            with pytest.raises(RuntimeError):
+                flag_gems.layer_norm_backward(*actual_args, mask)
+            continue
+        expected = torch.ops.aten.native_layer_norm_backward(*ref_args, mask)
+        actual = flag_gems.layer_norm_backward(*actual_args, mask)
+        for got, ref in zip(actual, expected):
+            if ref is None:
+                assert got is None
+            else:
+                assert got.is_contiguous()
+                utils.gems_assert_equal(got.cpu(), ref)

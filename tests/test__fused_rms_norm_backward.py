@@ -60,3 +60,36 @@ def test_fused_rms_norm_legal_tile_boundary_forward_backward(shape, dtype):
     utils.gems_assert_close(actual_rstd.cpu(), rstd.float(), torch.float32)
     utils.gems_assert_close(actual_dx.cpu(), expected_dx, dtype)
     utils.gems_assert_close(actual_dw.cpu(), expected_dw, dtype, reduce_dim=m)
+
+
+@pytest.mark.fused_rms_norm
+@pytest.mark.fused_rms_norm_backward
+@pytest.mark.parametrize(
+    "shape,normalized", [((0, 5), (5,)), ((2, 0), (0,)), ((2, 0, 3), (0, 3))]
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_fused_rms_norm_empty_forward_backward(shape, normalized, dtype):
+    source = torch.empty(shape, dtype=dtype)
+    weight_cpu = torch.ones(normalized, dtype=dtype)
+    axes = tuple(range(len(shape) - len(normalized), len(shape)))
+    reference_rstd = torch.rsqrt(source.float().square().mean(dim=axes) + 1e-5).reshape(
+        -1
+    )
+    reference_y = torch.nn.functional.rms_norm(source, normalized, weight_cpu, 1e-5)
+    x = source.to(flag_gems.device)
+    weight = weight_cpu.to(x.device)
+    y, rstd = flag_gems._fused_rms_norm(x, normalized, weight, 1e-5)
+    utils.gems_assert_equal(y.cpu(), reference_y)
+    utils.gems_assert_equal(rstd.cpu(), reference_rstd, equal_nan=True)
+    for mask in ((True, True), (True, False), (False, True), (False, False)):
+        dx, dw = flag_gems._fused_rms_norm_backward(
+            y, x, normalized, rstd, weight, mask
+        )
+        if mask[0]:
+            utils.gems_assert_equal(dx.cpu(), torch.empty_like(source))
+        else:
+            assert dx is None
+        if mask[1]:
+            utils.gems_assert_equal(dw.cpu(), torch.zeros_like(weight_cpu))
+        else:
+            assert dw is None

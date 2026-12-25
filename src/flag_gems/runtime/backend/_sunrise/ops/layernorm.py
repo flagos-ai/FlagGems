@@ -353,6 +353,12 @@ def weight_bias_backward_kernel(
 
 def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     logger.debug("GEMS_SUNRISE LAYER_NORM")
+    if input.numel() == 0:
+        from flag_gems.ops.layernorm import layer_norm as generic_forward
+        from flag_gems.utils.reduction_helpers import contiguous_cast
+
+        y, mean, rstd = generic_forward(input, normalized_shape, weight, bias, eps)
+        return y, contiguous_cast(mean, input.dtype), contiguous_cast(rstd, input.dtype)
 
     N = math.prod(normalized_shape)
     M = input.numel() // N
@@ -427,6 +433,14 @@ def layer_norm_backward(
     output_mask=None,
 ):
     logger.debug("GEMS_SUNRISE LAYER_NORM_BACKWARD")
+    if input.numel() == 0:
+        from flag_gems.ops.layernorm import layer_norm_backward as generic_backward
+
+        return generic_backward(
+            grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
+        )
+    if output_mask is None:
+        output_mask = (True, weight is not None, bias is not None)
 
     grad_out = grad_out.contiguous()
     input = input.contiguous()
@@ -435,8 +449,8 @@ def layer_norm_backward(
     weight = None if weight is None else weight.contiguous()
     bias = None if bias is None else bias.contiguous()
 
-    M = input.shape[0]
-    N = input.numel() // M
+    N = math.prod(normalized_shape)
+    M = input.numel() // N
 
     if output_mask[0]:
         in_grad = torch.empty(input.shape, dtype=input.dtype).to(device=input.device)

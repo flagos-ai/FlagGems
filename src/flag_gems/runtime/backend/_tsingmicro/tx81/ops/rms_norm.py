@@ -353,6 +353,10 @@ def rmsnorm_fwd_kernel_multirow(
 
 
 def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
+    if x.numel() == 0:
+        from flag_gems.ops.rms_norm import rms_norm_forward as generic_forward
+
+        return generic_forward(x, normalized_shape, weight, eps)
     logger.debug("GEMS_TSINGMICRO RMS_NORM_FORWARD")
     dim = x.ndim - len(normalized_shape)
     M = math.prod(x.shape[:dim])
@@ -384,6 +388,10 @@ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
 
 
 def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
+    if x.numel() == 0:
+        from flag_gems.ops.rms_norm import rms_norm_backward as generic_backward
+
+        return generic_backward(dy, x, inv_rms, normalized_shape, weight, eps)
     logger.debug("GEMS_TSINGMICRO RMS_NORM_BACKWARD")
     dim = x.ndim - len(normalized_shape)
     M = math.prod(x.shape[:dim])
