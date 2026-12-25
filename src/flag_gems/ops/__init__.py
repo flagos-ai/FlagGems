@@ -1011,6 +1011,7 @@ from flag_gems.ops.fmin import fmin, fmin_backward, fmin_out
 from flag_gems.ops.fmod import fmod_scalar, fmod_scalar_, fmod_tensor, fmod_tensor_
 from flag_gems.ops.fmod_ import fmod_
 from flag_gems.ops.foreach_clamp_max_scalar_list_ import _foreach_clamp_max__ScalarList
+from flag_gems.ops.foreach_div_backward import foreach_div_backward
 from flag_gems.ops.foreach_maximum_backward import (  # noqa: F401
     ForeachMaximumFunction,
     foreach_maximum_backward,
@@ -2908,6 +2909,7 @@ __all__ = [
     "fmod_scalar_",
     "fmod_tensor",
     "fmod_tensor_",
+    "foreach_div_backward",
     "foreach_maximum_backward",
     "foreach_norm_backward",
     "ForeachMaximumFunction",
