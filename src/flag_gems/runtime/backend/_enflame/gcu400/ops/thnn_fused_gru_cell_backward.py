@@ -484,7 +484,7 @@ def _thnn_fused_gru_cell_backward_out(
     out4: torch.Tensor,
 ):
     """out overload of GRU cell backward, signature matches the common implementation."""
-    logger.debug("GEMS_ENFLAME _THNN_FUSED_GRU_CELL_BACKWARD_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 _THNN_FUSED_GRU_CELL_BACKWARD_OUT")
     if BASELINE_MODE == 1:
         return _public_out(
             grad_hy,

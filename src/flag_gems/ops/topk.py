@@ -27,6 +27,7 @@ try:
 except ImportError:
     pass
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
@@ -88,14 +89,13 @@ def _get_iinfo_val(
         return get_dtype_min(dtype)
 
 
-@libentry()
 @triton.jit
-def topk_single_stage_kernel(
+def _topk_single_stage_kernel_impl(
     y_ptr,
     index_ptr,
     x_ptr,
-    k: tl.constexpr,
-    N: tl.constexpr,
+    k,
+    N,
     BLOCK_SIZE: tl.constexpr,
     DESCENDING: tl.constexpr,
 ):
@@ -124,12 +124,55 @@ def topk_single_stage_kernel(
 
 @libentry()
 @triton.jit
-def topk_stage1_kernel(
+def topk_single_stage_kernel(
+    y_ptr,
+    index_ptr,
+    x_ptr,
+    k: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    DESCENDING: tl.constexpr,
+):
+    _topk_single_stage_kernel_impl(
+        y_ptr,
+        index_ptr,
+        x_ptr,
+        k,
+        N,
+        BLOCK_SIZE,
+        DESCENDING,
+    )
+
+
+@libentry()
+@triton.jit(do_not_specialize=["k", "N"])
+def _topk_single_stage_kernel_runtime(
     y_ptr,
     index_ptr,
     x_ptr,
     k,
-    N: tl.constexpr,
+    N,
+    BLOCK_SIZE: tl.constexpr,
+    DESCENDING: tl.constexpr,
+):
+    _topk_single_stage_kernel_impl(
+        y_ptr,
+        index_ptr,
+        x_ptr,
+        k,
+        N,
+        BLOCK_SIZE,
+        DESCENDING,
+    )
+
+
+@triton.jit
+def _topk_stage1_kernel_impl(
+    y_ptr,
+    index_ptr,
+    x_ptr,
+    k,
+    N,
     CHUNK_SIZE: tl.constexpr,
     DESCENDING: tl.constexpr,
 ):
@@ -174,6 +217,50 @@ Refer from triton2.2 official `sort` implementation:
 https://github.com/triton-lang/triton/blob/release/2.2.x/python/triton/language/standard.py#L392-L404
 Just add indices to sort with values.
 """
+
+
+@libentry()
+@triton.jit
+def topk_stage1_kernel(
+    y_ptr,
+    index_ptr,
+    x_ptr,
+    k,
+    N: tl.constexpr,
+    CHUNK_SIZE: tl.constexpr,
+    DESCENDING: tl.constexpr,
+):
+    _topk_stage1_kernel_impl(
+        y_ptr,
+        index_ptr,
+        x_ptr,
+        k,
+        N,
+        CHUNK_SIZE,
+        DESCENDING,
+    )
+
+
+@libentry()
+@triton.jit(do_not_specialize=["k", "N"])
+def _topk_stage1_kernel_runtime(
+    y_ptr,
+    index_ptr,
+    x_ptr,
+    k,
+    N,
+    CHUNK_SIZE: tl.constexpr,
+    DESCENDING: tl.constexpr,
+):
+    _topk_stage1_kernel_impl(
+        y_ptr,
+        index_ptr,
+        x_ptr,
+        k,
+        N,
+        CHUNK_SIZE,
+        DESCENDING,
+    )
 
 
 @triton.jit
@@ -283,16 +370,15 @@ def argsort(x, ids, dim: tl.constexpr, descending: core.constexpr):
     return x, ids
 
 
-@libentry()
 @triton.jit
-def topk_stage2_kernel(
+def _topk_stage2_kernel_impl(
     y_ptr,
     index_ptr,
     chunk_x,
     chunk_index,
     sort_dim: tl.constexpr,
-    k: tl.constexpr,
-    N: tl.constexpr,
+    k,
+    N,
     BLOCK_SIZE: tl.constexpr,
     DESCENDING: tl.constexpr,
 ):
@@ -332,6 +418,58 @@ def topk_stage2_kernel(
         else:
             chunk_x_val = tl.where(cols == select_idx, float("inf"), chunk_x_val)
         available = available & (cols != select_idx)
+
+
+@libentry()
+@triton.jit
+def topk_stage2_kernel(
+    y_ptr,
+    index_ptr,
+    chunk_x,
+    chunk_index,
+    sort_dim: tl.constexpr,
+    k: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    DESCENDING: tl.constexpr,
+):
+    _topk_stage2_kernel_impl(
+        y_ptr,
+        index_ptr,
+        chunk_x,
+        chunk_index,
+        sort_dim,
+        k,
+        N,
+        BLOCK_SIZE,
+        DESCENDING,
+    )
+
+
+@libentry()
+@triton.jit(do_not_specialize=["k", "N"])
+def _topk_stage2_kernel_runtime(
+    y_ptr,
+    index_ptr,
+    chunk_x,
+    chunk_index,
+    sort_dim: tl.constexpr,
+    k,
+    N,
+    BLOCK_SIZE: tl.constexpr,
+    DESCENDING: tl.constexpr,
+):
+    _topk_stage2_kernel_impl(
+        y_ptr,
+        index_ptr,
+        chunk_x,
+        chunk_index,
+        sort_dim,
+        k,
+        N,
+        BLOCK_SIZE,
+        DESCENDING,
+    )
 
 
 if HAS_TLE:
@@ -556,6 +694,23 @@ def _get_topk_radix_tle_config(x_dtype, topk_elem_cnt, k, k_pad):
     return block_n_radix, radix_bits, num_warps
 
 
+_dispatch_topk_single_stage_kernel = (
+    _topk_single_stage_kernel_runtime
+    if runtime_device.vendor_name == "thead"
+    else topk_single_stage_kernel
+)
+_dispatch_topk_stage1_kernel = (
+    _topk_stage1_kernel_runtime
+    if runtime_device.vendor_name == "thead"
+    else topk_stage1_kernel
+)
+_dispatch_topk_stage2_kernel = (
+    _topk_stage2_kernel_runtime
+    if runtime_device.vendor_name == "thead"
+    else topk_stage2_kernel
+)
+
+
 def topk(x, k, dim=-1, largest=True, sorted=True):
     logger.debug("GEMS TOPK")
     # If dim equals to last dim, we set it to -1.
@@ -636,7 +791,7 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
         BLOCK_SIZE = triton.next_power_of_2(topk_elem_cnt)
 
         with torch_device_fn.device(x.device):
-            topk_single_stage_kernel[(batch_size,)](
+            _dispatch_topk_single_stage_kernel[(batch_size,)](
                 y_vals,
                 y_idx,
                 x,
@@ -669,7 +824,7 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
     stage2_out_idx = torch.empty(out_shape, device=x.device, dtype=torch.int64)
 
     with torch_device_fn.device(x.device):
-        topk_stage1_kernel[
+        _dispatch_topk_stage1_kernel[
             batch_size,
             chunk_num,
         ](
@@ -685,7 +840,7 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
     BLOCK_SIZE = triton.next_power_of_2(stage2_elem_cnt)
 
     with torch_device_fn.device(x.device):
-        topk_stage2_kernel[batch_size,](
+        _dispatch_topk_stage2_kernel[batch_size,](
             stage2_out,
             stage2_out_idx,
             stage1_out,

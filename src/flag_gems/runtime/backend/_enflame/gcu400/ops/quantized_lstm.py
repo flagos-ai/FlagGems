@@ -81,7 +81,7 @@ def _install_cuda_device_redirect():
         return torch.device(backend)
 
     randn = torch.randn
-    if not getattr(randn, "_flaggems_gcu_cuda_redirect", False):
+    if not getattr(torch, "_flaggems_gcu_shim_cuda_redirect_randn", False):
 
         def _cuda_redirect_randn(*args, **kwargs):
             device = kwargs.get("device")
@@ -92,9 +92,10 @@ def _install_cuda_device_redirect():
 
         _cuda_redirect_randn._flaggems_gcu_cuda_redirect = True
         torch.randn = _cuda_redirect_randn
+        torch._flaggems_gcu_shim_cuda_redirect_randn = True
 
     tensor_to = torch.Tensor.to
-    if not getattr(tensor_to, "_flaggems_gcu_cuda_redirect", False):
+    if not getattr(torch, "_flaggems_gcu_shim_cuda_redirect_to", False):
 
         def _cuda_redirect_to(self, *args, **kwargs):
             device = kwargs.get("device")
@@ -107,6 +108,7 @@ def _install_cuda_device_redirect():
 
         _cuda_redirect_to._flaggems_gcu_cuda_redirect = True
         torch.Tensor.to = _cuda_redirect_to
+        torch._flaggems_gcu_shim_cuda_redirect_to = True
 
 
 _install_cuda_device_redirect()
@@ -594,7 +596,7 @@ def quantized_lstm(
             when batch_first is set.
         hy, cy: Final states, each matching the layout of the h0 and c0 inputs.
     """
-    logger.debug("GEMS_ENFLAME QUANTIZED_LSTM")
+    logger.debug("GEMS_ENFLAME_GCU400 QUANTIZED_LSTM")
 
     cache = _PARAM_CACHE
 

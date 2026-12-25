@@ -16,15 +16,26 @@
 
 Native: ``torch.argsort``
 
-Grid: 9 collection point(s) over 1 dtype(s), taken from the shapes and inputs
-this operator's benchmark uses (M, N).
+Grid: 9 collection point(s) over 8 dtype(s), taken from the shapes and inputs
+this operator's benchmark uses (M, N).  DTYPES must mirror the benchmark
+parametrization (benchmark/test_argsort.py: INT_DTYPES + EXTRA_INT_DTYPES +
+FLOAT_DTYPES), otherwise --base-data leaves the unlisted dtypes unmatched.
 """
 
 import _common
 import torch
 
 OP_NAME = "argsort"
-DTYPES = [torch.int16]
+DTYPES = [
+    torch.int8,
+    torch.uint8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+    torch.float16,
+    torch.float32,
+    torch.bfloat16,
+]
 IS_INPLACE = False
 ATEN_NAME = "argsort"
 

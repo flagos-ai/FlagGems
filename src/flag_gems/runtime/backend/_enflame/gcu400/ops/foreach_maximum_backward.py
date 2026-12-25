@@ -216,7 +216,7 @@ def foreach_maximum_backward(
     ``self[i]`` and the scalar), grad list first, matching the
     ``div_backward`` / ``deg2rad_backward`` entry point convention.
     """
-    logger.debug("GEMS _FOREACH_MAXIMUM_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 FOREACH_MAXIMUM_BACKWARD")
     grad_list = list(check_tensor_list(grad_output))
     self_list = list(check_tensor_list(self_))
     if len(grad_list) != len(self_list):

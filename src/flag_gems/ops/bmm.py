@@ -116,7 +116,8 @@ def _matrix_gradients_kernel(
     task = tl.program_id(0)
     if task < NUM_A:
         if NEED_A and M > 0 and (K > 0):
-            batch = task // PER_A
+            # The dense gradient can exceed 2**31 elements even for a stride-zero input.
+            batch = (task // PER_A).to(tl.int64)
             tile = task % PER_A
             pm, pn = (tile // tl.cdiv(K, TN), tile % tl.cdiv(K, TN))
             _gradient_product(
@@ -141,7 +142,7 @@ def _matrix_gradients_kernel(
     elif task < NUM_A + NUM_B:
         if NEED_B and K > 0 and (N > 0):
             local = task - NUM_A
-            batch = local // PER_B
+            batch = (local // PER_B).to(tl.int64)
             tile = local % PER_B
             pm, pn = (tile // tl.cdiv(N, TN), tile % tl.cdiv(N, TN))
             _gradient_product(
@@ -551,7 +552,14 @@ def _bmm_forward(A, B):
     return out
 
 
-@matrix_contract(3, out=True, contiguous_out=False, handle_empty=False)
+# Ascend requires contiguous stores for the output tile. The contract copies
+# the result back into strided views without touching adjacent storage.
+@matrix_contract(
+    3,
+    out=True,
+    contiguous_out=runtime.device.vendor_name == "ascend",
+    handle_empty=False,
+)
 def bmm_out(A, B, out):
     logger.debug("GEMS BMM_OUT")
     assert A.shape[0] == B.shape[0] == out.shape[0], "Batch dim mismatch"
@@ -593,6 +601,7 @@ def bmm_out(A, B, out):
 
 @matrix_contract(3, handle_empty=False)
 def bmm(A, B):
+    logger.debug("GEMS BMM")
     if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
         return BmmFunction.apply(A, B)
     return _bmm_forward(A, B)

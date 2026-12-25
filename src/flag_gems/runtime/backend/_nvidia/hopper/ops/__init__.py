@@ -14,10 +14,14 @@
 
 import triton
 
+from .bmm import bmm, bmm_out  # noqa: F401
 from .cauchy import cauchy_  # noqa: F401
+from .copy_ import copy_  # noqa: F401
 from .flash_attention_backward import flash_attention_backward  # noqa: F401
+from .softmax import softmax  # noqa: F401
 
 if triton.__version__ >= "3.4":
+    from .argmax import argmax  # noqa: F401
     from .bmm_w8a8 import bmm_w8a8  # noqa: F401
     from .fill import (  # noqa: F401
         fill_scalar,
@@ -28,9 +32,15 @@ if triton.__version__ >= "3.4":
         fill_tensor_out,
     )
     from .grouped_gemm_w8a8_fp8 import grouped_gemm_w8a8_fp8  # noqa: F401
+    from .max_pool3d_backward import (  # noqa: F401
+        max_pool3d,
+        max_pool3d_backward,
+        max_pool3d_with_indices_backward,
+    )
     from .mm import mm, mm_out, router_gemm  # noqa: F401
     from .mm_w8a8_fp8 import mm_w8a8_fp8, mm_w8a8_fp8_out  # noqa: F401
     from .mul import mul  # noqa: F401
+    from .sort import sort, sort_stable  # noqa: F401
     from .sqrt import sqrt, sqrt_  # noqa: F401
 
 # The Gluon FP8 block-wise BMM kernel and fp8_einsum require Triton >= 3.6.0.
@@ -41,4 +51,28 @@ if triton.__version__ >= "3.6.0":
     except (AttributeError, ImportError):
         pass
 
-__all__ = ["*"]
+__all__ = [
+    "argmax",
+    "bmm",
+    "bmm_out",
+    "bmm_w8a8",
+    "cauchy_",
+    "copy_",
+    "fill_scalar",
+    "fill_scalar_",
+    "fill_scalar_out",
+    "fill_tensor",
+    "fill_tensor_",
+    "fill_tensor_out",
+    "flash_attention_backward",
+    "grouped_gemm_w8a8_fp8",
+    "mm",
+    "mm_out",
+    "mm_w8a8_fp8",
+    "mm_w8a8_fp8_out",
+    "mul",
+    "router_gemm",
+    "softmax",
+    "sqrt",
+    "sqrt_",
+]

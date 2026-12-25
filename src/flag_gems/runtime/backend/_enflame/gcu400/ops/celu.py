@@ -148,7 +148,7 @@ class _CeluAutograd(torch.autograd.Function):
 
 
 def celu(A, alpha=1.0):
-    logger.debug("GEMS_ENFLAME CELU")
+    logger.debug("GEMS_ENFLAME_GCU400 CELU")
     if torch.is_grad_enabled() and A.requires_grad:
         return _CeluAutograd.apply(A, alpha, False)
     inp = A.contiguous()
@@ -158,7 +158,7 @@ def celu(A, alpha=1.0):
 
 
 def celu_(A, alpha=1.0):
-    logger.debug("GEMS_ENFLAME CELU_")
+    logger.debug("GEMS_ENFLAME_GCU400 CELU_")
     if not A.is_contiguous():
         from flag_gems.ops.celu import celu_ as _generic_celu_
 

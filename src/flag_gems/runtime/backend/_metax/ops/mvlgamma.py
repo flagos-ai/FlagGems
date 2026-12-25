@@ -147,6 +147,7 @@ def _launch_config(numel, is_lowp):
 
 
 def mvlgamma(self, p):
+    logger.debug("GEMS_METAX MVLGAMMA")
     x = self
     out = torch.empty_like(x)
     numel = x.numel()

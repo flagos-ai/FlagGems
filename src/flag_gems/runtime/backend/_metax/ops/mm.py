@@ -13,6 +13,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import get_device_properties, libentry, libtuner
+from flag_gems.utils.gemm_contract import matrix_contract
 
 from .mv import mv
 
@@ -155,13 +156,14 @@ def _prune_gemm(configs, named_args, **kwargs):
             # Masked edges make this layout spill heavily with deeper stages.
             continue
         if (
-            size == 4
+            args["C"].dtype == torch.float32
             and args.get("SPLIT_K", 1) > 1
             and k % (bk * args["SPLIT_K"]) != 0
             and meta["pipeline"].startswith("cpasync")
         ):
-            # This FlagTree backend's genSwiMask asserts on the masked FP32
-            # split-K async pipeline. The basic pipeline handles the same tail.
+            # genSwiMask rejects the masked async FP32 partial path, including
+            # FP16/BF16 inputs writing the same FP32 split-K workspace. The
+            # basic pipeline handles the tail; retain async complete panels.
             continue
         if meta["STATIC_K"] and bm != bn and size != 4:
             continue
@@ -1319,7 +1321,18 @@ def _launch_mm_gemm(a, b, out, tuned, split_k):
 
 
 def mm(a, b, *, out=None):
-    logger.debug("GEMS METAX MM")
+    logger.debug("GEMS_METAX MM")
+    if out is not None:
+        return mm_out(a, b, out=out)
+    return _mm_new(a, b)
+
+
+@matrix_contract(2)
+def _mm_new(a, b):
+    return _mm_impl(a, b, out=None)
+
+
+def _mm_impl(a, b, *, out):
     assert a.shape[1] == b.shape[0], "incompatible dimensions"
     m, k = a.shape
     n = b.shape[1]
@@ -1381,6 +1394,8 @@ def mm(a, b, *, out=None):
     return out
 
 
+@matrix_contract(2, out=True, contiguous_out=True)
 def mm_out(a, b, *, out):
     # Registration filters use the function name, so keep a distinct out entry.
-    return mm(a, b, out=out)
+    logger.debug("GEMS_METAX MM_OUT")
+    return _mm_impl(a, b, out=out)

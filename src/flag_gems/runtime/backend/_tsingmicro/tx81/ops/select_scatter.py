@@ -101,7 +101,7 @@ def select_scatter_kernel(
 
 
 def select_scatter(inp, src, dim, index, chunk_elem=_CHUNK, block_size=1024):
-    logger.debug("GEMS_TSINGMICRO SELECT_SCATTER")
+    logger.debug("GEMS_TSINGMICRO_TX81 SELECT_SCATTER")
     assert -inp.ndim <= dim < inp.ndim and -inp.size(dim) <= index < inp.size(dim)
     dim, index = dim % inp.ndim, index % inp.size(dim)
     assert list(src.shape) == [s for i, s in enumerate(inp.shape) if i != dim]

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import math
 
 import torch
@@ -19,6 +20,8 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+
+logger = logging.getLogger(__name__)
 
 
 def contiguous_strides(shape):
@@ -97,6 +100,7 @@ def _sort_scatter_kernel(
 
 
 def sort_backward(grad_output, indices, dim=-1):
+    logger.debug("GEMS_ENFLAME_GCU400 SORT_BACKWARD")
     if grad_output.shape != indices.shape:
         raise RuntimeError("sort gradient and indices shapes differ")
     if indices.dtype not in (torch.int64, torch.int32):
@@ -205,6 +209,7 @@ def _make_sort_gradient(shape, dtype, device, n, dim, index_dtype):
 class IndexBackwardFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, op, raw, p, *inputs):
+        ctx.set_materialize_grads(False)
         result = _invoke("sort", raw, inputs, p)
         x = inputs[0]
         index = result[1]
@@ -218,6 +223,8 @@ class IndexBackwardFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad, *unused):
+        if grad is None:
+            return None, None, None, None
         if torch.is_grad_enabled():
             return _once_backward(ctx, grad, *unused)
         # Re-read saved_tensors each VJP for hooks and index version checks.

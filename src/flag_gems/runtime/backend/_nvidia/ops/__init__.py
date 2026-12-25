@@ -16,14 +16,18 @@ from .bf16_sort import sort_stable
 from .cudnn_batch_norm import cudnn_batch_norm, cudnn_batch_norm_out
 from .cudnn_batch_norm_backward import cudnn_batch_norm_backward
 from .embedding_bag_backward import _embedding_bag_backward
+from .kthvalue import kthvalue
 from .layernorm import layer_norm, native_layer_norm
+from .topk import topk
 
 __all__ = [
     "_embedding_bag_backward",
     "cudnn_batch_norm",
     "cudnn_batch_norm_backward",
     "cudnn_batch_norm_out",
+    "kthvalue",
     "layer_norm",
     "native_layer_norm",
     "sort_stable",
+    "topk",
 ]

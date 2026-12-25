@@ -68,27 +68,16 @@ jobs:
       shard_index: ${{ format('{0}', matrix.shard_index) }}
       timeout_minutes: 1440
 
-  # Full-range unit tests on Ascend. Runner label and GPU check script match
-  # the ascend-cann900 entry in .github/backends.json.
-  # TODO: Re-enable after the remaining tests pass in a full sharded run.
-  # ascend-op:
-  #   needs: prepare
-  #   strategy:
-  #     fail-fast: false
-  #     matrix:
-  #       shard_index: [0, 1, 2, 3, 4, 5, 6, 7]
-  #   uses: ./.github/workflows/backend-test.yaml
-  #   with:
-  #     backend: ascend-cann900
-  #     runner_label: cann9
-  #     gpu_check_script: tools/gpu_check_ascend.sh
-  #     changed_files: '__ALL__'
-  #     pr_id: ${{ needs.prepare.outputs.datetime }}${{ github.event_name == 'workflow_dispatch' && '-manual' || '' }}-ascend-shard${{ matrix.shard_index }}
-  #     total_shards: '8'
-  #     shard_index: ${{ format('{0}', matrix.shard_index) }}
-  #     quick_tests: 'true'
-  #   secrets:
-  #     RUNNER_SSH_KEY: ${{ secrets.RUNNER_SSH_KEY }}
+  # Runner, GPU checks and execution environment are resolved from backends.json.
+  ascend-op:
+    needs: prepare
+    uses: ./.github/workflows/backend-test-matrix.yaml
+    with:
+      targets: '[{"backend":"ascend-cann900","total_shards":8}]'
+      test_mode: full
+      run_tag: ${{ needs.prepare.outputs.datetime }}${{ github.event_name == 'workflow_dispatch' && '-manual' || '' }}
+      quick_tests: true
+      coverage: true
 
   examples:
     needs: prepare

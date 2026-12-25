@@ -18,6 +18,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.sin import sin_backward
+
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -122,15 +124,33 @@ def sin_func(x):
     return tl.sin(x.to(tl.float32))
 
 
-def sin(A):
-    logger.debug("GEMS_ENFLAME SIN")
+def _sin_forward(A):
     if _can_use_flat_path(A):
         return _sin_flat(A, torch.empty_like(A))
     return sin_func(A)
 
 
+class SinFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A):
+        ctx.save_for_backward(A)
+        return _sin_forward(A)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (A,) = ctx.saved_tensors
+        return sin_backward(grad_output, A)
+
+
+def sin(A):
+    logger.debug("GEMS_ENFLAME_GCU400 SIN")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return SinFunction.apply(A)
+    return _sin_forward(A)
+
+
 def sin_(A):
-    logger.debug("GEMS_ENFLAME SIN_")
+    logger.debug("GEMS_ENFLAME_GCU400 SIN_")
     if _can_use_flat_path(A):
         return _sin_flat(A, A)
     sin_func(A, out0=A)

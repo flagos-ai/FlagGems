@@ -310,7 +310,7 @@ def run_backward(cfg, grads):
 
 def chunk_backward(grads, dim=0):
     """Gradient of ``torch.chunk``: concatenate the per-chunk gradients along ``dim``."""
-    logger.debug("GEMS_ENFLAME CHUNK_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 CHUNK_BACKWARD")
     if not isinstance(grads, (list, tuple)):
         grads = [grads]
     if not grads:

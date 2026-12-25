@@ -35,6 +35,8 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from triton import knobs
+from triton.runtime import driver
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -42,6 +44,9 @@ from flag_gems.utils import libentry
 logger = logging.getLogger(__name__)
 
 NUM_SIPS = 12
+
+_LAUNCH_CACHE = {}
+_PLAN_CACHE = {}
 
 
 @libentry()
@@ -69,24 +74,75 @@ def ceil_backward_zero_kernel(
             tl.store(out_ptr + off, zeros, mask=off < n_total)
 
 
+def _plan_for(dtype, n_total, dev_index, aligned):
+    plan = _PLAN_CACHE.get((dtype, n_total, dev_index, aligned))
+    if plan is not None:
+        return plan
+    if n_total <= 8192:
+        block, num_warps = 1 << (n_total - 1).bit_length(), 4
+    elif n_total <= 65536:
+        block, num_warps = 8192, 4
+    else:
+        block, num_warps = 32768, 1
+    grid_size = (n_total + block - 1) // block
+    if grid_size > NUM_SIPS * 2:
+        grid_size = NUM_SIPS * 2
+    even = n_total % block == 0
+    in_i32 = -(2**31) <= n_total <= 2**31 - 1
+    key = (dtype, block, even, num_warps, grid_size, dev_index, aligned, in_i32)
+    plan = (key, block, even, num_warps, grid_size, n_total)
+    _PLAN_CACHE[(dtype, n_total, dev_index, aligned)] = plan
+    return plan
+
+
 def _launch_zeros(out):
     n_total = out.numel()
     if n_total == 0:
         return
-    if n_total <= 8192:
-        block, num_warps = triton.next_power_of_2(n_total), 4
-    elif n_total <= 65536:
-        block, num_warps = 8192, 4
-    else:
-        block, num_warps = 32768, 2
-    grid_size = min(triton.cdiv(n_total, block), NUM_SIPS * 2)
+    dev_index = out.device.index or 0
+    aligned = int(out.data_ptr()) & 15 == 0
+    key, block, even, num_warps, grid_size, n_total = _plan_for(
+        out.dtype, n_total, dev_index, aligned
+    )
+    entry = _LAUNCH_CACHE.get(key)
+    if (
+        entry is not None
+        and not knobs.runtime.launch_enter_hook.calls
+        and not knobs.runtime.launch_exit_hook.calls
+    ):
+        try:
+            launch, packed_metadata, function = entry
+            launch(
+                grid_size,
+                1,
+                1,
+                driver.active.get_current_stream(dev_index),
+                function,
+                packed_metadata,
+                None,
+                None,
+                None,
+                out,
+                n_total,
+                block,
+                even,
+            )
+            return
+        except Exception:
+            _LAUNCH_CACHE.pop(key, None)
     with torch_device_fn.device(out.device):
-        ceil_backward_zero_kernel[(grid_size,)](
+        compiled, _ = ceil_backward_zero_kernel[(grid_size,)](
             out,
             n_total,
             BLOCK=block,
-            EVEN=n_total % block == 0,
+            EVEN=even,
             num_warps=num_warps,
+        )
+    if compiled is not None:
+        _LAUNCH_CACHE[key] = (
+            compiled.run.launch,
+            compiled.packed_metadata,
+            compiled.function,
         )
 
 
@@ -97,7 +153,7 @@ def ceil_backward(grad_output, x):
     carries the forward input's shape/dtype/device so autograd accumulation sees
     the right layout.
     """
-    logger.debug("GEMS_ENFLAME CEIL_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 CEIL_BACKWARD")
     out = torch.empty_like(x, memory_format=torch.contiguous_format)
     if out.numel() == 0:
         return out

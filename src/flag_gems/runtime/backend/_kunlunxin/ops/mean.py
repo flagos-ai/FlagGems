@@ -19,12 +19,19 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.mean import (
+    _mean_dtype,
+    _MeanDimFunction,
+    _MeanFunction,
+    _normalize_mean_dims,
+)
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.complex_reduction import complex_reduction
 
 from ..utils.block_size_utils import get_block_size_1d
-from .sum import _resolve_acc_dtype, _tle_sum_flat
+from .sum import _TLE_CORE_NUM, _resolve_acc_dtype, _tle_row_geom, _tle_sum_flat
 from .sum import sum_dim as _sum_dim_tle
 
 logger = logging.getLogger(__name__)
@@ -54,11 +61,37 @@ def mean_scalar_kernel(inp, out, M, BLOCK_SIZE: tl.constexpr):
     tl.store(out, result)
 
 
+class _KunlunMeanFunction(_MeanFunction):
+    @staticmethod
+    def forward(ctx, inp, dtype):
+        ctx.input_shape = tuple(inp.shape)
+        ctx.input_dtype = inp.dtype
+        with torch.no_grad():
+            return mean(inp, dtype=dtype)
+
+
+class _KunlunMeanDimFunction(_MeanDimFunction):
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim, dtype):
+        ctx.input_shape = tuple(inp.shape)
+        ctx.input_dtype = inp.dtype
+        ctx.dims = _normalize_mean_dims(dim, inp.ndim)
+        with torch.no_grad():
+            return mean_dim(inp, dim, keepdim, dtype=dtype)
+
+
 def mean(inp, *, dtype=None):
+    if torch.is_grad_enabled() and inp.requires_grad:
+        if inp.is_complex() or (dtype is not None and dtype.is_complex):
+            raise NotImplementedError(
+                "FlagGems mean backward does not support complex tensors"
+            )
+        return _KunlunMeanFunction.apply(inp, dtype)
     logger.debug("GEMS_KUNLUNXIN MEAN")
+    if inp.is_complex() or (dtype is not None and dtype.is_complex):
+        return complex_reduction(inp, None, False, dtype=dtype, operation="mean")
     M = inp.numel()
-    if dtype is None:
-        dtype = inp.dtype
+    dtype = _mean_dtype(inp, dtype)
     if M == 0:
         # torch returns NaN for the mean of an empty tensor (verified against
         # CPU torch); `get_block_size_1d(0)` is not a defined launch config on
@@ -166,7 +199,7 @@ def mean_dim_kernel(X, Mean, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr)
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         col_mask = cols < N
-        mask = row_mask and col_mask
+        mask = row_mask & col_mask
 
         a = tl.load(X + cols, mask, other=0.0).to(tl.float32)
         _mean += a
@@ -174,11 +207,18 @@ def mean_dim_kernel(X, Mean, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr)
     tl.store(Mean, mean, row_mask)
 
 
-def mean_dim(x, dim, keepdim=False, *, dtype=None):
+def mean_dim(x, dim=None, keepdim=False, *, dtype=None):
+    if torch.is_grad_enabled() and x.requires_grad:
+        if x.is_complex() or (dtype is not None and dtype.is_complex):
+            raise NotImplementedError(
+                "FlagGems mean backward does not support complex tensors"
+            )
+        return _KunlunMeanDimFunction.apply(x, dim, keepdim, dtype)
     logger.debug("GEMS_KUNLUNXIN MEAN_DIM")
+    if x.is_complex() or (dtype is not None and dtype.is_complex):
+        return complex_reduction(x, dim, keepdim, dtype=dtype, operation="mean")
 
-    if dtype is None:
-        dtype = x.dtype
+    dtype = _mean_dtype(x, dtype)
     if dim is None or dim == () or dim == []:
         # `dim == ()` / `dim == []` behave like `dim is None` in torch: a full
         # reduction. keepdim then returns the (1,)*ndim shape, and without it
@@ -218,8 +258,24 @@ def mean_dim(x, dim, keepdim=False, *, dtype=None):
     # aten call.  Anything outside the gate below falls through to the original
     # path, unchanged.
     if len(dim) == 1 and x.is_contiguous() and x.dtype in _TLE_FAST_DTYPES:
-        N_tle = shape[dim[0]]
-        if N_tle > 1 and x.numel() // N_tle > 1:
+        d_norm = dim[0] % x.ndim
+        N_tle = shape[d_norm]
+        M_tle = x.numel() // N_tle
+        K_tle = 1
+        for _s in shape[d_norm + 1 :]:
+            K_tle *= _s
+        # _tle_sum_row_kernel faults (-714) when M_tle is not a multiple of its
+        # XBLOCK on Kunlunxin XPU, and _tle_sum_mid only handles K_tle >= _TLE_CORE_NUM.
+        # Keep incompatible shapes on mean_dim_kernel so they never poison XPU context.
+        use_tle_mid = (
+            d_norm != x.ndim - 1
+            and K_tle >= _TLE_CORE_NUM
+            and M_tle >= 4 * _TLE_CORE_NUM
+        )
+        use_tle_row = (
+            M_tle > 1 and M_tle % _tle_row_geom(M_tle, N_tle, x.element_size())[0] == 0
+        )
+        if N_tle > 1 and M_tle > 1 and (use_tle_mid or use_tle_row):
             try:
                 # One launch total: `scale` is folded into the sum kernel before its
                 # store, so `mean = sum * (1/N)` needs no second elementwise op. That

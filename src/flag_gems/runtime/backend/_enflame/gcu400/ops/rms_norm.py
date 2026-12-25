@@ -505,7 +505,7 @@ def rms_norm_grad_dw_kernel(
 class RmsNorm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, normalized_shape, weight, eps=1e-5):
-        logger.debug("GEMS_ENFLAME RMSNORM_FORWARD")
+        logger.debug("GEMS_ENFLAME_GCU400 RMSNORM_FORWARD")
         dim = x.ndim - len(normalized_shape)
         M = math.prod(x.shape[:dim])
         N = math.prod(normalized_shape)
@@ -612,7 +612,7 @@ class RmsNorm(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
-        logger.debug("GEMS_ENFLAME RMSNORM_BACKWARD")
+        logger.debug("GEMS_ENFLAME_GCU400 RMSNORM_BACKWARD")
         x, inv_rms, weight = ctx.saved_tensors
         normalized_shape = ctx.normalized_shape
         eps = ctx.eps
@@ -669,5 +669,5 @@ class RmsNorm(torch.autograd.Function):
 
 
 def rms_norm(x, normalized_shape, weight, eps=1e-5):
-    logger.debug("GEMS_ENFLAME RMS_NORM")
+    logger.debug("GEMS_ENFLAME_GCU400 RMS_NORM")
     return RmsNorm.apply(x, normalized_shape, weight, eps)

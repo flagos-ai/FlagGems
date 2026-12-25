@@ -53,7 +53,7 @@ def _flash_attention_forward(
     """Run the canonical ATen entry through the existing
     FlashAttention implementation.
     """
-    logger.debug("GEMS_ENFLAME _FLASH_ATTENTION_FORWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 _FLASH_ATTENTION_FORWARD")
     query = _materialize_bshd_view(query)
     key = _materialize_bshd_view(key)
     value = _materialize_bshd_view(value)
