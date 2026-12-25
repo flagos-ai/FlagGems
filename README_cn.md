@@ -80,7 +80,7 @@ FlagGems 通过对 PyTorch 的后端 ATen 算子进行覆盖重写，实现算�
 
 ## 算子性能测试结果
 
-各硬件平台的算子性能数据见仓库根目录的[算子性能测试结果（英文）](./FlagGems-performance.md)。
+各硬件平台的算子性能数据见仓库根目录的[`FlagGems-performance.md`](./FlagGems-performance.md)（英文）。
 
 ## 供测试的模型
 

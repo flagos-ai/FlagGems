@@ -66,7 +66,7 @@ Check the [features](https://flagos-ai.github.io/FlagGems/overview/features/) do
 
 ## Benchmark Results
 
-See the [operator benchmark results](./FlagGems-performance.md) in the repository root.
+See [`FlagGems-performance.md`](./FlagGems-performance.md) in the repository root for operator benchmark results.
 
 ## Sample models for testing
 
