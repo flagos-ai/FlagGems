@@ -132,6 +132,12 @@ FMOD_SCALAR_PARAMS = [
     ("float_neg_inf", float("-inf")),
 ]
 
+# Integer fmod by zero has no defined GPU result. Keep zero in the floating
+# scalar cases, where NaN is the defined result.
+FMOD_NONZERO_INT_SCALAR_PARAMS = [
+    case for case in FMOD_SCALAR_PARAMS if isinstance(case[1], int) and case[1] != 0
+]
+
 
 def _make_fmod_input(dtype, shape, low, high):
     """Sample a float tensor in [low, high] with both ends pinned."""
@@ -287,18 +293,11 @@ def test_fmod__int_range(shape, dtype, value_range):
 @pytest.mark.fmod_
 @pytest.mark.parametrize("shape", FMOD_SHAPES)
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES + utils.INT_DTYPES)
-@pytest.mark.parametrize("param", FMOD_SCALAR_PARAMS, ids=lambda p: p[0])
+@pytest.mark.parametrize("param", FMOD_NONZERO_INT_SCALAR_PARAMS, ids=lambda p: p[0])
 def test_fmod__int_scalar_params(shape, dtype, param):
     # Integer tensors with the int/bool scalar params: the wrapped-number
     # rule maps an out-of-window scalar into the tensor's dtype.
     _, name = param
-    if not (isinstance(name, (int, bool)) and not isinstance(name, float)):
-        pytest.skip("float/nan/inf scalars are covered by the float tensor tests")
-    if name in (0, False) and utils.TO_CPU:
-        # The CPU reference raises ZeroDivisionError for fmod by 0, so the
-        # div-by-zero contract can only be pinned against the CUDA
-        # reference.
-        pytest.skip("CPU reference raises ZeroDivisionError for fmod by 0")
     inp = utils.randint_in_range(shape, dtype).to(flag_gems.device)
     ref_inp = utils.to_reference(inp.clone())
 

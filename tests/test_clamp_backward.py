@@ -134,15 +134,18 @@ def test_clamp_backward_rounded_bounds(dtype, bounds):
     values = [min_below, rounded_min.item(), rounded_max.item(), max_above]
 
     inp = torch.tensor(values, dtype=dtype, device=flag_gems.device).requires_grad_()
-    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    # Native MUSA can drop the gradient at the rounded boundaries.
+    # Use CPU ATen as the independent reference for these exact positions.
+    ref_inp = torch.tensor(values, dtype=dtype, requires_grad=True)
     grad = torch.ones_like(inp)
 
     (dx,) = torch.autograd.grad(flag_gems.clamp(inp, min_value, max_value), inp, grad)
     (ref_dx,) = torch.autograd.grad(
         torch.clamp(ref_inp, min=min_value, max=max_value),
         ref_inp,
-        utils.to_reference(grad),
+        torch.ones_like(ref_inp),
     )
+    assert dx.device == inp.device
     utils.gems_assert_close(dx, ref_dx, dtype)
 
 

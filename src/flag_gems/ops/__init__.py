@@ -887,13 +887,12 @@ from flag_gems.ops.dim import dim
 from flag_gems.ops.dim_arange import _dim_arange as dim_arange
 from flag_gems.ops.dimV import _dimV as dimV
 from flag_gems.ops.dist import dist
-from flag_gems.ops.div import (
-    div_mode,
-    div_mode_,
-    floor_divide,
-    floor_divide_,
-    true_divide_out,
-)
+from flag_gems.ops.div import div_mode, div_mode_
+from flag_gems.ops.div import floor_divide
+from flag_gems.ops.div import floor_divide as floor_divide_tensor
+from flag_gems.ops.div import floor_divide_
+from flag_gems.ops.div import floor_divide_ as floor_divide_tensor_
+from flag_gems.ops.div import true_divide_out
 from flag_gems.ops.div_backward import DivFunction  # noqa: F401
 from flag_gems.ops.div_backward import div_backward
 from flag_gems.ops.divide import divide
@@ -2897,6 +2896,8 @@ __all__ = [
     "floor_",
     "floor_divide",
     "floor_divide_",
+    "floor_divide_tensor",
+    "floor_divide_tensor_",
     "floor_out",
     "fmax",
     "fmax_out",
