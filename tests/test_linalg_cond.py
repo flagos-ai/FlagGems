@@ -167,3 +167,73 @@ def test_linalg_cond_svd(shape, dtype, p):
     utils.gems_assert_close(
         _for_comparison(res_out, ref_out, A), ref_out, dtype, atol=1.0
     )
+
+
+@pytest.mark.linalg_cond
+@pytest.mark.parametrize(
+    "shape,p",
+    [
+        ((8, 8), float("-inf")),
+        ((2, 8, 8), None),
+        ((2, 2, 5, 5), 1),
+        ((7, 5), 2),
+        ((5, 7), -2),
+        ((36, 36), 1),
+        ((36, 36), "fro"),
+        ((72, 72), None),
+    ],
+)
+def test_linalg_cond_batched_and_extended(shape, p):
+    m, n = shape[-2], shape[-1]
+    if m == n:
+        A = _make_moderate_cond_matrix(shape, torch.float32, flag_gems.device)
+    else:
+        A = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+        k = min(m, n)
+        A[..., :k, :k] += k * torch.eye(k, dtype=torch.float32, device=flag_gems.device)
+    ref_out = _reference_cond(_reference_input(A, True), p=p)
+    res_out = flag_gems.linalg_cond(A, p=p)
+    utils.gems_assert_close(
+        _for_comparison(res_out, ref_out, A), ref_out, torch.float32, atol=1.0
+    )
+
+
+@pytest.mark.linalg_cond
+@pytest.mark.parametrize("p", [None, 1, "fro"])
+def test_linalg_cond_noncontiguous_and_readonly(p):
+    base = _make_moderate_cond_matrix((2, 16, 16), torch.float32, flag_gems.device)
+    for A in (base.transpose(-2, -1), base[:, ::2, ::2]):
+        A_orig = A.clone()
+        ref_out = _reference_cond(_reference_input(A, True), p=p)
+        res_out = flag_gems.linalg_cond(A, p=p)
+        utils.gems_assert_close(
+            _for_comparison(res_out, ref_out, A), ref_out, torch.float32, atol=1.0
+        )
+        assert torch.equal(A, A_orig)
+
+
+@pytest.mark.linalg_cond
+def test_linalg_cond_edge_cases(caplog):
+    device = flag_gems.device
+    edge_mats = [torch.tensor([[3.5]], dtype=torch.float32, device=device)]
+    if flag_gems.vendor_name == "ascend":
+        edge_mats.extend(
+            [
+                torch.zeros((3, 3), dtype=torch.float32, device=device),
+                torch.diag(
+                    torch.tensor([3.0, 1.0, 0.0], dtype=torch.float32, device=device)
+                ),
+                torch.empty((0, 4, 4), dtype=torch.float32, device=device),
+                torch.empty((2, 0, 0), dtype=torch.float32, device=device),
+            ]
+        )
+    with caplog.at_level("DEBUG"):
+        for A in edge_mats:
+            for p in (None, -2, 1, float("-inf"), "fro", "nuc"):
+                ref_out = _reference_cond(_reference_input(A, False), p=p)
+                res_out = flag_gems.linalg_cond(A, p=p)
+                utils.gems_assert_equal(
+                    _for_comparison(res_out, ref_out, A), ref_out, equal_nan=True
+                )
+    if flag_gems.vendor_name == "ascend":
+        assert "GEMS_ASCEND LINALG_COND" in caplog.text
