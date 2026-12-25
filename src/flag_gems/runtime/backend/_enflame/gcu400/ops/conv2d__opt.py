@@ -805,6 +805,25 @@ def _conv2d_alloc_scratch(dev, dt, shape, slack=0, zero=False):
     return torch.empty(total + slack, device=dev, dtype=dt)
 
 
+_BAND_WS_KEY = None
+_BAND_WS_BUF = None
+
+
+def _conv2d_band_scratch(dev, dt, shape, slack, pad_geom):
+    global _BAND_WS_KEY, _BAND_WS_BUF
+    key = (dev, dt, shape, slack, pad_geom)
+    buf = _BAND_WS_BUF
+    if _BAND_WS_KEY == key and buf is not None:
+        return buf, True
+    total = 1
+    for d in shape:
+        total *= d
+    buf = torch.zeros(total + slack, device=dev, dtype=dt)
+    _BAND_WS_KEY = key
+    _BAND_WS_BUF = buf
+    return buf, False
+
+
 @libentry()
 @triton.jit
 def _conv2d_fill_kernel(y_ptr, total, BLOCK: tl.constexpr):
@@ -1772,6 +1791,8 @@ def _conv2d_band_store_one(
     acc,
     ho_base,
     wo0,
+    ho_min,
+    wo_min,
     n_cur,
     g,
     OUT_H,
@@ -1785,6 +1806,7 @@ def _conv2d_band_store_one(
     EVEN_CO: tl.constexpr,
     TAIL_H: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    SHIFT: tl.constexpr,
 ):
     out_hs = OUT_W
     out_cs = OUT_H * OUT_W
@@ -1803,13 +1825,17 @@ def _conv2d_band_store_one(
     row_off = out_cs * (g * C_OUT_PG + co_m) + out_hs * (ho_base + rr)
     col_off = out_ns * n_cur + wo0 + m_off
     oa = out_ptr + row_off[:, None] + col_off[None, :]
-    if EVEN_WO and EVEN_CO and not TAIL_H:
+    if EVEN_WO and EVEN_CO and not TAIL_H and not SHIFT:
         tl.store(oa, acc_cast)
     else:
         cm = (co_m < C_OUT_PG)[:, None] if not EVEN_CO else (co_m >= 0)[:, None]
         if TAIL_H:
             cm = cm & ((ho_base + rr) < OUT_H)[:, None]
+        if SHIFT:
+            cm = cm & ((ho_base + rr) >= ho_min)[:, None]
         wm = ((wo0 + m_off) < OUT_W)[None, :] if not EVEN_WO else (m_off >= 0)[None, :]
+        if SHIFT:
+            wm = wm & ((wo0 + m_off) >= wo_min)[None, :]
         tl.store(oa, acc_cast, mask=cm & wm)
 
 
@@ -1846,6 +1872,7 @@ def _conv2d_band_gemm_multi_kernel(
     EVEN_CO: tl.constexpr = (FLAGS >> 1) & 1
     HAS_BIAS: tl.constexpr = (FLAGS >> 2) & 1
     TAIL_H: tl.constexpr = (FLAGS >> 6) & 1
+    SHIFT: tl.constexpr = (FLAGS >> 7) & 1
     M_TOTAL: tl.constexpr = R * BLOCK_CO
     K_TOTAL: tl.constexpr = K_ROWS * BLOCK_CI
     OH_BLOCKS = (OUT_H + R - 1) // R
@@ -1877,7 +1904,13 @@ def _conv2d_band_gemm_multi_kernel(
         ho_base = ho_b * R
         wo0 = wo_b * BWO
         n_base = nb * MFOLD
-        x_base = x_ptr + (g * BLOCK_CI) * x_cs + ho_base * x_hs
+        if SHIFT:
+            ho_rd = tl.minimum(ho_base, HP - K_ROWS)
+            wo_rd = tl.minimum(wo0, WP - BWO - (KW - 1))
+        else:
+            ho_rd = ho_base
+            wo_rd = wo0
+        x_base = x_ptr + (g * BLOCK_CI) * x_cs + ho_rd * x_hs
         row_k = krow * x_hs
         ci_k = ci * x_cs
         acc0 = tl.zeros((M_TOTAL, BWO), dtype=tl.float32)
@@ -1897,7 +1930,7 @@ def _conv2d_band_gemm_multi_kernel(
                 + row_k[:, None, None]
                 + ci_k[None, :, None]
                 + n_base * x_ns
-                + (wo0 + m_off)[None, None, :]
+                + (wo_rd + m_off)[None, None, :]
             )
             x0 = tl.reshape(tl.load(xa0), (K_TOTAL, BWO))
             acc0 = tl.dot(wt, x0, acc0)
@@ -1907,7 +1940,7 @@ def _conv2d_band_gemm_multi_kernel(
                     + row_k[:, None, None]
                     + ci_k[None, :, None]
                     + (n_base + 1) * x_ns
-                    + (wo0 + m_off)[None, None, :]
+                    + (wo_rd + m_off)[None, None, :]
                 )
                 x1 = tl.reshape(tl.load(xa1), (K_TOTAL, BWO))
                 acc1 = tl.dot(wt, x1, acc1)
@@ -1917,7 +1950,7 @@ def _conv2d_band_gemm_multi_kernel(
                     + row_k[:, None, None]
                     + ci_k[None, :, None]
                     + (n_base + 2) * x_ns
-                    + (wo0 + m_off)[None, None, :]
+                    + (wo_rd + m_off)[None, None, :]
                 )
                 x2 = tl.reshape(tl.load(xa2), (K_TOTAL, BWO))
                 acc2 = tl.dot(wt, x2, acc2)
@@ -1927,7 +1960,7 @@ def _conv2d_band_gemm_multi_kernel(
                     + row_k[:, None, None]
                     + ci_k[None, :, None]
                     + (n_base + 3) * x_ns
-                    + (wo0 + m_off)[None, None, :]
+                    + (wo_rd + m_off)[None, None, :]
                 )
                 x3 = tl.reshape(tl.load(xa3), (K_TOTAL, BWO))
                 acc3 = tl.dot(wt, x3, acc3)
@@ -1935,6 +1968,8 @@ def _conv2d_band_gemm_multi_kernel(
             out_ptr,
             b_ptr,
             acc0,
+            ho_rd,
+            wo_rd,
             ho_base,
             wo0,
             n_base,
@@ -1950,12 +1985,15 @@ def _conv2d_band_gemm_multi_kernel(
             EVEN_CO=EVEN_CO,
             TAIL_H=TAIL_H,
             HAS_BIAS=HAS_BIAS,
+            SHIFT=SHIFT,
         )
         if MFOLD > 1:
             _conv2d_band_store_one(
                 out_ptr,
                 b_ptr,
                 acc1,
+                ho_rd,
+                wo_rd,
                 ho_base,
                 wo0,
                 n_base + 1,
@@ -1971,12 +2009,15 @@ def _conv2d_band_gemm_multi_kernel(
                 EVEN_CO=EVEN_CO,
                 TAIL_H=TAIL_H,
                 HAS_BIAS=HAS_BIAS,
+                SHIFT=SHIFT,
             )
         if MFOLD > 2:
             _conv2d_band_store_one(
                 out_ptr,
                 b_ptr,
                 acc2,
+                ho_rd,
+                wo_rd,
                 ho_base,
                 wo0,
                 n_base + 2,
@@ -1992,12 +2033,15 @@ def _conv2d_band_gemm_multi_kernel(
                 EVEN_CO=EVEN_CO,
                 TAIL_H=TAIL_H,
                 HAS_BIAS=HAS_BIAS,
+                SHIFT=SHIFT,
             )
         if MFOLD > 3:
             _conv2d_band_store_one(
                 out_ptr,
                 b_ptr,
                 acc3,
+                ho_rd,
+                wo_rd,
                 ho_base,
                 wo0,
                 n_base + 3,
@@ -2013,6 +2057,7 @@ def _conv2d_band_gemm_multi_kernel(
                 EVEN_CO=EVEN_CO,
                 TAIL_H=TAIL_H,
                 HAS_BIAS=HAS_BIAS,
+                SHIFT=SHIFT,
             )
 
 
@@ -2245,7 +2290,7 @@ def _launch_conv2d_affine_gemm(
             mfold = mfold_hint
         else:
             if R >= 4:
-                max_n_out = bwo * (2 if dtype == torch.float32 else 4)
+                max_n_out = bwo * 2
             elif dtype == torch.float32:
                 max_n_out = 128
             else:
@@ -2261,28 +2306,66 @@ def _launch_conv2d_affine_gemm(
         nb = alloc_n // mfold
         slack = 8 + ((alloc_n - in_n) * bwo if tail_n and flat_n else 0)
         wp_alloc = ((wp_valid + 15) // 16) * 16
-        xs = _conv2d_alloc_scratch(
-            x.device, dtype, (in_n, c_total, hp_alloc, wp_alloc), slack=slack
+        k_rows_check = _conv2d_np2((R - 1) * s_h + weight_h)
+        max_row_read = (oh_blocks - 1) * R + k_rows_check - 1
+        wo_blocks_check = (out_w + bwo - 1) // bwo
+        max_col_read = (wo_blocks_check - 1) * bwo + (bwo - 1)
+        direct_x = (
+            pad_c == 0
+            and p_h == 0
+            and p_w == 0
+            and not tail_n
+            and hp_alloc == in_h
+            and wp_alloc == in_w
+            and max_row_read < in_h
+            and max_col_read < in_w
         )
-        _conv2d_fill_kernel[(grid_cap,)](xs, int(xs.numel()), BLOCK=32768, num_warps=1)
-        bw = _conv2d_np2(in_w)
-        if bw > 4095 or hp_alloc >= 65536 or wp_alloc >= 65536:
-            return None
-        bh = _conv2d_floor_pow2(min(in_h, max(1, 32768 // bw)))
-        if bh > 255:
-            bh = 128
-        exact = 1 if (in_h % bh == 0 and in_w == bw) else 0
-        meta = p_h | (p_w << 4) | (bh << 8) | (bw << 16) | (exact << 28)
-        _conv2d_prep_pad_kernel[(grid_cap,)](
-            xx,
-            xs,
-            (in_n << 16) | c_total,
-            (in_h << 16) | in_w,
-            (hp_alloc << 16) | wp_alloc,
-            META=meta,
-            num_warps=nw,
-            num_stages=1,
+        use_multi = not flat_n and not tail_n and mfold > 1 and R >= 4
+        shift_x = (
+            use_multi
+            and not direct_x
+            and pad_c == 0
+            and p_h == 0
+            and p_w == 0
+            and k_rows == R - 1 + weight_h
+            and in_h >= k_rows
+            and in_w >= bwo + weight_w - 1
         )
+        if direct_x or shift_x:
+            xs = xx
+        else:
+            xs, reused = _conv2d_band_scratch(
+                x.device,
+                dtype,
+                (in_n, c_total, hp_alloc, wp_alloc),
+                slack,
+                (p_h, p_w, in_h, in_w),
+            )
+            fill_needed = (not reused) and not (
+                p_h == 0 and p_w == 0 and hp_alloc == in_h and wp_alloc == in_w
+            )
+            if fill_needed:
+                _conv2d_fill_kernel[(grid_cap,)](
+                    xs, int(xs.numel()), BLOCK=32768, num_warps=1
+                )
+            bw = _conv2d_np2(in_w)
+            if bw > 4095 or hp_alloc >= 65536 or wp_alloc >= 65536:
+                return None
+            bh = _conv2d_floor_pow2(min(in_h, max(1, 32768 // bw)))
+            if bh > 255:
+                bh = 128
+            exact = 1 if (in_h % bh == 0 and in_w == bw) else 0
+            meta = p_h | (p_w << 4) | (bh << 8) | (bw << 16) | (exact << 28)
+            _conv2d_prep_pad_kernel[(grid_cap,)](
+                xx,
+                xs,
+                (in_n << 16) | c_total,
+                (in_h << 16) | in_w,
+                (hp_alloc << 16) | wp_alloc,
+                META=meta,
+                num_warps=nw,
+                num_stages=1,
+            )
         if c_out_pg >= 65536 or c_in_pg >= 65536:
             return None
         co_pad_b = co_blocks * block_co
@@ -2356,6 +2439,7 @@ def _launch_conv2d_affine_gemm(
             | ((1 if tail_n else 0) << 4)
             | ((1 if preload else 0) << 5)
             | ((1 if out_h % R != 0 else 0) << 6)
+            | ((1 if shift_x else 0) << 7)
         )
         m1 = (
             weight_h
@@ -2366,7 +2450,6 @@ def _launch_conv2d_affine_gemm(
             | (co_blocks << 20)
         )
         m2 = block_co | (block_ci << 8) | (bwo << 16) | (mfold << 24)
-        use_multi = not flat_n and not tail_n and mfold > 1 and R >= 4
         if use_multi:
             _conv2d_band_gemm_multi_kernel[grid](
                 xs,
@@ -2374,7 +2457,7 @@ def _launch_conv2d_affine_gemm(
                 b_ptr,
                 out,
                 (out_h << 16) | out_w,
-                (hp_alloc << 16) | wp_alloc,
+                ((in_h << 16) | in_w) if shift_x else ((hp_alloc << 16) | wp_alloc),
                 (c_out_pg << 24) | in_n,
                 META1=m1,
                 META2=m2,

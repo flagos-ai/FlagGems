@@ -55,12 +55,12 @@ from flag_gems.utils.device_info import get_max_shared_memory
 
 logger = logging.getLogger(__name__)
 
-# Hygon's clang-18 backend cannot allocate an 'f' constraint for the fp32
-# add.rn.f32 elementwise asm used to keep a separate rounding boundary in the
-# CUTLASS emulation ("couldn't allocate output register for constraint 'f'").
-# A plain add keeps the same value within fp32 tolerance there; the asm stays
-# on the backends whose assembler accepts it.
-_NATIVE_ADD_RN_ASM = tl.constexpr(runtime.device.vendor_name != "hygon")
+# Hygon's clang-18 backend and MetaX's MACA lld cannot allocate an 'f'
+# constraint for the fp32 add.rn.f32 elementwise asm used to keep a separate
+# rounding boundary in the CUTLASS emulation ("couldn't allocate output
+# register for constraint 'f'"). A plain add keeps the same value within fp32
+# tolerance there; the asm stays on the backends whose assembler accepts it.
+_NATIVE_ADD_RN_ASM = tl.constexpr(runtime.device.vendor_name not in ("hygon", "metax"))
 
 
 @lru_cache(maxsize=8)

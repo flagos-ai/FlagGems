@@ -358,6 +358,12 @@ thead = [
 test = [
     "distro==1.9.0",
     "coverage==7.15.2",
+    # torch.export imports torch._inductor.codecache -> torch.utils._filelock,
+    # which imports the `filelock` package. Some vendor runtime images ship
+    # torch without its filelock dependency, and the tests that exercise
+    # torch.export/torch.compile fail there before any kernel runs. Declare it
+    # with the test tooling so `pip install .[test]` makes those tests runnable.
+    "filelock>=3.12",
     "openpyxl==3.1.5",
     "pandas==2.3.3",
     "pytest==9.0.3",
