@@ -394,6 +394,7 @@ from .linalg_cholesky import linalg_cholesky
 from .linalg_cond import linalg_cond, linalg_cond_p_str
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
+from .linalg_eig import linalg_eig
 from .linalg_lstsq import linalg_lstsq
 from .linalg_lu import linalg_lu, linalg_lu_out
 from .linalg_lu_factor import linalg_lu_factor, linalg_lu_factor_out
@@ -1042,6 +1043,7 @@ __all__ = [
     "linalg_cross_out",
     "linalg_det",
     "linalg_det_out",
+    "linalg_eig",
     "linalg_lstsq",
     "linalg_lu",
     "linalg_lu_factor",

@@ -52,10 +52,14 @@ def test_linalg_eig(shape, dtype):
     """
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     use_cpu_reference = flag_gems.vendor_name == "mthreads"
+    # Ascend has no fp64 and torch_npu implements neither complex64 matmul
+    # (aclnnMatmul) nor complex64 isclose (aclnnIsClose), so the upcast,
+    # eigenvalue comparison and reconstruction residual run on the host.
+    is_ascend = flag_gems.vendor_name == "ascend"
     ref_inp = inp.cpu() if use_cpu_reference else utils.to_reference(inp)
 
     ref_w = _reference_eigenvalues(ref_inp)
-    res_w, res_v = flag_gems.ops.linalg_eig(inp)
+    res_w, res_v = flag_gems.linalg_eig(inp)
 
     # Eigenvalues carry no order and no fixed phase, so pair each reference
     # eigenvalue with its nearest kernel counterpart before comparing. Sorting
@@ -65,6 +69,9 @@ def test_linalg_eig(shape, dtype):
     if use_cpu_reference:
         assert res_w.device == inp.device
         ref_cpu = ref_w.to(device="cpu", dtype=torch.complex128)
+        res_cpu = res_w.cpu().to(torch.complex128)
+    elif is_ascend:
+        ref_cpu = ref_w.cpu().to(torch.complex128)
         res_cpu = res_w.cpu().to(torch.complex128)
     else:
         ref_cpu = ref_w.to(torch.complex128).cpu()
@@ -77,17 +84,19 @@ def test_linalg_eig(shape, dtype):
         remaining.remove(best)
         matched.append(res_cpu[best])
     matched_w = torch.stack(matched).to(res_w.dtype)
-    if not use_cpu_reference:
+    if not use_cpu_reference and not is_ascend:
         matched_w = matched_w.to(res_w.device)
     utils.gems_assert_close(
         matched_w,
-        ref_w,
+        ref_w.cpu() if is_ascend else ref_w,
         res_w.dtype,
         atol=1e-3,
     )
 
     # reconstruction residual A @ V - V @ diag(w)
     a_c = inp.to(res_v.dtype)
+    if is_ascend:
+        a_c, res_v, res_w = a_c.cpu(), res_v.cpu(), res_w.cpu()
     recon = a_c @ res_v - res_v @ torch.diag(res_w)
     assert torch.linalg.norm(recon).item() < 1e-2 * (shape[0] ** 0.5 + 1.0)
 
@@ -99,8 +108,11 @@ def test_linalg_eig(shape, dtype):
 def test_linalg_eig_batched(batch, n, dtype):
     inp = torch.randn(batch, n, n, dtype=dtype, device=flag_gems.device)
 
-    res_w, res_v = flag_gems.ops.linalg_eig(inp)
+    res_w, res_v = flag_gems.linalg_eig(inp)
 
     a_c = inp.to(res_v.dtype)
+    if flag_gems.vendor_name == "ascend":
+        # torch_npu's aclnnMatmul rejects DT_COMPLEX64; run the residual on CPU.
+        a_c, res_v, res_w = a_c.cpu(), res_v.cpu(), res_w.cpu()
     recon = a_c @ res_v - res_v @ torch.diag_embed(res_w)
     assert torch.linalg.norm(recon).item() < 1e-2 * (batch * n) ** 0.5
