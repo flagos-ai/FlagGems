@@ -101,10 +101,13 @@ def test_chunk_cat_multiple_tensors(dtype):
 )
 def test_chunk_cat_trailing_dims(shape, dim, num_chunks, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+    if dim < 0 and flag_gems.vendor_name == "ascend":
+        # aten::_chunk_cat of torch-npu 2.10.0 gives its shape helper the negative
+        # dim unwrapped: the helper indexes out of bounds, a segfault for -2.
+        ref_inp = inp.cpu()
 
-    ref_out = torch.ops.aten._chunk_cat(
-        [utils.to_reference(inp)], dim=dim, num_chunks=num_chunks
-    )
+    ref_out = torch.ops.aten._chunk_cat([ref_inp], dim=dim, num_chunks=num_chunks)
     res_out = flag_gems._chunk_cat([inp], dim=dim, num_chunks=num_chunks)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
@@ -172,7 +175,11 @@ def test_chunk_cat_zero_tensor():
         ([zero], [zeros]),
         ([value, zero], [value, zeros]),
     ):
-        ref_out = torch.ops.aten._chunk_cat(values, dim=0, num_chunks=2)
+        ref_out = torch.ops.aten._chunk_cat(
+            [utils.to_reference(tensor_value) for tensor_value in values],
+            dim=0,
+            num_chunks=2,
+        )
         res_out = flag_gems._chunk_cat(tensors, dim=0, num_chunks=2)
         assert not res_out._is_zerotensor()
         utils.gems_assert_close(res_out, ref_out, ref_out.dtype)
@@ -291,7 +298,11 @@ def test_chunk_cat_on_another_device():
     other = torch.device(flag_gems.device, (device_api.current_device() + 1) % count)
     inputs = [torch.randn((4, 6), device=other) for _ in range(2)]
 
-    ref_out = torch.ops.aten._chunk_cat(inputs, dim=1, num_chunks=3)
+    # torch_npu allocates the output of aten::_chunk_cat on the current device,
+    # so the reference of tensors on another device comes from the host.
+    ref_out = torch.ops.aten._chunk_cat(
+        [inp.cpu() for inp in inputs], dim=1, num_chunks=3
+    )
     res_out = flag_gems._chunk_cat(inputs, dim=1, num_chunks=3)
 
     assert res_out.device == other
