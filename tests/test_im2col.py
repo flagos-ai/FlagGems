@@ -29,7 +29,10 @@ IM2COL_CONFIGS = [
 ]
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+@pytest.mark.skipif(
+    flag_gems.runtime.device.device_count == 0,
+    reason="No accelerator device is available",
+)
 @pytest.mark.im2col
 @pytest.mark.parametrize("shape", IM2COL_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -39,7 +42,238 @@ def test_im2col(shape, dtype, kernel_size, dilation, padding, stride):
     ref_x = utils.to_reference(x)
 
     ref_out = torch.ops.aten.im2col(ref_x, kernel_size, dilation, padding, stride)
-    with flag_gems.use_gems():
-        act_out = torch.ops.aten.im2col(x, kernel_size, dilation, padding, stride)
+    act_out = flag_gems.im2col(x, kernel_size, dilation, padding, stride)
 
     utils.gems_assert_close(act_out, ref_out, dtype=dtype)
+
+
+@pytest.mark.im2col
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend dynamic im2col")
+@pytest.mark.parametrize(
+    "shape, layout, kernel, dilation, padding, stride",
+    [
+        ((1, 3, 58, 55), "contiguous", (3, 3), (1, 1), (3, 3), (1, 1)),
+        ((1, 3, 64, 60), "contiguous", (3, 3), (1, 1), (3, 3), (1, 1)),
+        ((1, 3, 127, 128), "contiguous", (3, 3), (1, 1), (3, 3), (1, 1)),
+        # Aligned and unaligned rows at the padded tile boundary.
+        ((1, 2, 30, 16), "contiguous", (3, 3), (1, 1), (1, 1), (2, 2)),
+        ((1, 2, 30, 15), "contiguous", (3, 3), (1, 1), (1, 1), (2, 2)),
+        # Partial final waves, including a plane smaller than a DMA unit.
+        ((1, 235, 17, 16), "contiguous", (3, 3), (1, 1), (1, 1), (1, 1)),
+        ((1, 203, 16, 17), "contiguous", (5, 4), (2, 2), (2, 1), (1, 2)),
+        ((1, 161, 1, 1), "contiguous", (3, 3), (1, 1), (1, 1), (1, 1)),
+        # A plane spans more than one vector, with and without spare workers.
+        ((1, 351, 22, 23), "contiguous", (3, 3), (1, 1), (1, 1), (1, 1)),
+        ((1, 277, 24, 24), "contiguous", (3, 3), (1, 1), (1, 1), (1, 1)),
+        ((1, 67, 25, 33), "contiguous", (3, 3), (1, 1), (0, 0), (1, 1)),
+        ((1, 83, 17, 19), "contiguous", (3, 3), (1, 1), (1, 1), (1, 1)),
+        ((1, 3, 6, 8196), "offset", (3, 3), (1, 1), (2, 2), (1, 1)),
+        ((3, 3, 12, 17), "contiguous", (3, 3), (1, 1), (0, 0), (2, 2)),
+        ((1, 5, 14, 17), "contiguous", (3, 3), (1, 1), (1, 1), (1, 1)),
+        ((2, 9, 104, 106), "contiguous", (3, 3), (1, 1), (1, 1), (1, 1)),
+        ((1, 2041, 18, 17), "contiguous", (3, 3), (1, 1), (1, 1), (1, 1)),
+        ((1, 181, 17, 17), "contiguous", (3, 3), (1, 1), (1, 1), (1, 1)),
+        ((2, 5, 19, 37), "contiguous", (3, 3), (1, 1), (1, 1), (1, 1)),
+        ((3, 17, 33), "transpose", (3, 2), (2, 1), (0, 2), (1, 3)),
+        ((3, 5, 23, 37), "channels_last", (5, 2), (1, 2), (2, 1), (2, 2)),
+        ((1, 4, 11, 21), "slice", (3, 3), (2, 2), (4, 3), (1, 2)),
+        ((2, 3, 11, 32), "offset", (3, 2), (1, 1), (1, 1), (1, 2)),
+        ((3, 21, 553), "contiguous", (3, 2), (2, 1), (1, 1), (1, 2)),
+        ((2, 7, 1, 9), "broadcast", (3, 3), (1, 1), (4, 4), (2, 2)),
+        ((1, 1, 2, 3), "contiguous", (1, 1), (3, 2), (4, 6), (1, 3)),
+        ((2, 3, 19, 30), "contiguous", (3, 3), (1, 1), (0, 0), (2, 2)),
+        ((1, 1, 1, 129), "contiguous", (1, 1), (1, 1), (0, 0), (1, 1)),
+        ((3, 1, 1, 17), "contiguous", (1, 1), (1, 1), (0, 0), (1, 1)),
+        ((2, 3, 17, 31), "channels_last", (1, 1), (1, 1), (0, 0), (1, 1)),
+        ((0, 3, 13, 17), "contiguous", (3, 3), (1, 1), (1, 1), (1, 1)),
+        ((1, 2, 6, 8196), "contiguous", (3, 3), (1, 1), (0, 0), (1, 2)),
+        ((3, 2, 9, 8201), "contiguous", (3, 3), (1, 1), (0, 0), (1, 2)),
+        ((1, 2, 5, 8201), "contiguous", (3, 3), (1, 1), (0, 0), (2, 2)),
+        ((1, 2, 6, 8195), "contiguous", (3, 3), (1, 1), (0, 0), (1, 2)),
+        ((1, 2, 5, 4101), "slice", (2, 3), (1, 1), (1, 1), (1, 1)),
+        ((1, 32, 193, 337), "transpose", (3, 3), (1, 1), (1, 1), (1, 1)),
+    ],
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_im2col_ascend_dynamic(
+    shape, layout, kernel, dilation, padding, stride, dtype, caplog
+):
+    if layout == "slice":
+        x = torch.randn(
+            (*shape[:-1], shape[-1] * 2 + 1), dtype=dtype, device=flag_gems.device
+        )
+        x = x[..., 1::2]
+    elif layout == "offset":
+        x = torch.randn(
+            (*shape[:-1], shape[-1] + 2), dtype=dtype, device=flag_gems.device
+        )[..., 1:-1]
+    elif layout == "broadcast":
+        x = torch.randn((shape[0], 1, *shape[2:]), dtype=dtype, device=flag_gems.device)
+        # Expand after inserting special values in the backing tensor.
+    elif layout == "channels_last":
+        n, c, h, w = shape
+        x = torch.randn((n, h, w, c), dtype=dtype, device=flag_gems.device)
+        x = x.permute(0, 3, 1, 2)
+    else:
+        x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+        if layout == "transpose":
+            x = x.transpose(-2, -1)
+
+    if x.numel():
+        x[..., 0, 0] = -0.0
+        x[..., 0, -1] = float("inf")
+        x[..., -1, -1] = float("nan")
+    if layout == "broadcast":
+        x = x.expand(shape)
+
+    attrs = (kernel, dilation, padding, stride)
+    # CPU preserves the bit patterns of special values even on devices that
+    # canonicalize NaNs in their reference implementation.
+    expected = torch.ops.aten.im2col(utils.to_reference(x).cpu(), *attrs)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.im2col)):
+        actual = flag_gems.im2col(x, *attrs)
+    assert f"{utils.gems_log_prefix(flag_gems.im2col)} IM2COL" in caplog.text
+    assert actual.device == x.device
+    assert actual.is_contiguous()
+    if x.numel():
+        assert actual.untyped_storage().data_ptr() != x.untyped_storage().data_ptr()
+    assert actual.dtype == expected.dtype
+    bits = torch.int32 if dtype == torch.float32 else torch.int16
+    utils.gems_assert_equal(actual.cpu().view(bits), expected.view(bits))
+
+
+@pytest.mark.im2col
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend im2col validation"
+)
+@pytest.mark.parametrize(
+    "shape, attrs",
+    [
+        ((3, 6), ((1, 1), (1, 1), (0, 0), (1, 1))),
+        ((1, 0, 6, 7), ((1, 1), (1, 1), (0, 0), (1, 1))),
+        ((1, 3, 0, 7), ((1, 1), (1, 1), (0, 0), (1, 1))),
+        ((1, 3, 6, 7), ((9, 11), (1, 1), (0, 0), (1, 1))),
+        ((1, 3, 6, 7), ((0, 1), (1, 1), (0, 0), (1, 1))),
+        ((1, 3, 6, 7), ((1, 1), (1, 0), (0, 0), (1, 1))),
+        ((1, 3, 6, 7), ((1, 1), (1, 1), (-1, 0), (1, 1))),
+        ((1, 3, 6, 7), ((1, 1), (1, 1), (0, 0), (0, 1))),
+    ],
+)
+def test_im2col_ascend_invalid_geometry(shape, attrs):
+    x = torch.empty(shape, device=flag_gems.device)
+    error_type = IndexError if len(shape) < 3 else RuntimeError
+    with pytest.raises(error_type):
+        torch.ops.aten.im2col(x.cpu(), *attrs)
+    with pytest.raises(ValueError):
+        flag_gems.im2col(x, *attrs)
+
+
+@pytest.mark.im2col
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend im2col defaults")
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "shape,kernel",
+    [
+        ((3, 15, 29), 1),
+        ((2, 7, 21, 33), (3, 2)),
+        ((1, 8193, 17, 17), 3),
+        ((4, 32, 384, 385), 1),
+    ],
+)
+def test_im2col_ascend_defaults(shape, kernel, dtype):
+    x = torch.randn(shape, device=flag_gems.device, dtype=dtype)
+    pair = (kernel, kernel) if isinstance(kernel, int) else kernel
+    expected = torch.ops.aten.im2col(
+        utils.to_reference(x), pair, (1, 1), (0, 0), (1, 1)
+    )
+    actual = flag_gems.im2col(x, kernel)
+    utils.gems_assert_equal(actual, expected)
+    assert actual.is_contiguous() and actual.device == x.device
+    assert actual.untyped_storage().data_ptr() != x.untyped_storage().data_ptr()
+
+
+@pytest.mark.im2col
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend im2col bit copies"
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_im2col_ascend_payloads(dtype):
+    bits = torch.int32 if dtype == torch.float32 else torch.int16
+    patterns = [0, -1, -32768, 1, 0x7FC1, 0x7E11, 0x7F80, 0x7C00]
+    if dtype == torch.float32:
+        patterns = [0, -1, -(2**31), 1, 0x7FC00001, 0x7FC00111, 0x7F800000, -8388608]
+    x = torch.tensor(patterns, dtype=bits).repeat(2, 3, 13, 2).view(dtype)
+    x = x.to(flag_gems.device)[..., 1:].transpose(-1, -2)
+    attrs = ((3, 3), (1, 2), (1, 1), (2, 2))
+    expected = torch.ops.aten.im2col(x.cpu(), *attrs)
+    actual = flag_gems.im2col(x, *attrs)
+    utils.gems_assert_equal(actual.cpu().view(bits), expected.view(bits))
+
+
+@pytest.mark.im2col
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend im2col gradients")
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "shape, stride, strided_grad",
+    [
+        ((2, 3, 55, 61), (4, 2), False),
+        ((1, 5, 17, 31), (2, 3), False),
+        ((3, 21, 29), (1, 1), True),
+    ],
+)
+def test_im2col_ascend_gradient(shape, stride, strided_grad, dtype):
+    attrs = ((3, 2), (2, 1), (2, 1), stride)
+    x = torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
+    ref_x = utils.to_reference(x, True)
+    y = flag_gems.im2col(x, *attrs)
+    ref_y = torch.ops.aten.im2col(ref_x, *attrs)
+    if strided_grad:
+        dy = torch.randn(
+            (*y.shape[:-1], y.size(-1) * 2), dtype=dtype, device=flag_gems.device
+        )[..., 1::2]
+    else:
+        dy = torch.randn_like(y)
+    (expected,) = torch.autograd.grad(ref_y, ref_x, utils.to_reference(dy, True))
+    (actual,) = torch.autograd.grad(y, x, dy)
+    utils.gems_assert_close(actual, expected, dtype)
+    direct = flag_gems.im2col_backward(dy, shape[-2:], *attrs)
+    utils.gems_assert_close(direct, expected, dtype)
+
+
+@pytest.mark.im2col
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend negative views")
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "shape,kernel,padding,stride",
+    [
+        ((3, 17, 19), 1, 0, 1),
+        ((1, 3, 17, 19), 3, 1, 2),
+        ((2, 3, 16, 17), 3, 1, 1),
+    ],
+)
+def test_im2col_ascend_negative_views(shape, kernel, padding, stride, dtype):
+    attrs = ((kernel, kernel), (1, 1), (padding, padding), (stride, stride))
+    storage = torch.randn((*shape[:-1], 2 * shape[-1]), dtype=dtype)
+    storage[..., 1] = 0.0
+    storage[..., 3] = -0.0
+    x = torch._neg_view(storage.to(flag_gems.device)[..., 1::2]).requires_grad_()
+    assert x.is_neg()
+    ref_x = (-storage[..., 1::2]).requires_grad_()
+    expected = torch.ops.aten.im2col(ref_x, *attrs)
+    actual = flag_gems.im2col(x, *attrs)
+    assert actual.device == x.device and actual.is_contiguous()
+    assert actual.untyped_storage().data_ptr() != x.untyped_storage().data_ptr()
+    bits = torch.int32 if dtype == torch.float32 else torch.int16
+    # Compare logical signed zeros and the positive zeros introduced by padding.
+    utils.gems_assert_equal(actual.cpu().view(bits), expected.view(bits))
+
+    raw = torch.randint(-2, 3, (*expected.shape[:-1], 2 * expected.size(-1))).to(dtype)
+    dy = torch._neg_view(raw.to(x.device)[..., 1::2])
+    assert dy.is_neg()
+    ref = torch.autograd.grad(expected, ref_x, -raw[..., 1::2])[0]
+    grad = torch.autograd.grad(actual, x, dy)[0]
+    direct = flag_gems.im2col_backward(dy, shape[-2:], *attrs)
+    for result in (grad, direct):
+        assert result.device == x.device
+        assert result.untyped_storage().data_ptr() != dy.untyped_storage().data_ptr()
+        utils.gems_assert_close(result.cpu(), ref, dtype)

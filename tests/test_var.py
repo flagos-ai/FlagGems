@@ -23,6 +23,15 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
+
+def _assert_close(res, ref, dtype):
+    if IS_KUNLUNXIN:
+        res, ref = res.cpu(), ref.cpu()
+    utils.gems_assert_close(res, ref, dtype)
+
+
 if cfg.QUICK_MODE:
     FLOAT_DTYPES = [torch.float32]
     DIMS_LIST = [1]
@@ -54,13 +63,14 @@ def test_accuracy_var(shape, correction, keepdim, dtype):
         return
 
     ref_inp = utils.to_reference(inp)
+    if IS_KUNLUNXIN:
+        ref_inp = ref_inp.cpu()
 
-    with flag_gems.use_gems():
-        res_out = torch.var(inp, correction=correction, keepdim=keepdim)
+    res_out = flag_gems.var(inp, correction=correction, keepdim=keepdim)
 
     ref_out = torch.var(ref_inp, correction=correction, keepdim=keepdim)
 
-    utils.gems_assert_close(res_out, ref_out, dtype)
+    _assert_close(res_out, ref_out, dtype)
 
 
 @pytest.mark.var_dim
@@ -91,13 +101,16 @@ def test_accuracy_var_dim(shape, dim, correction, keepdim, dtype):
             return
 
     ref_inp = utils.to_reference(inp)
+    if IS_KUNLUNXIN:
+        ref_inp = ref_inp.cpu()
 
-    with flag_gems.use_gems():
-        res_out = torch.var(inp, dim=dim, correction=correction, keepdim=keepdim)
+    # Direct GEMS call: the dispatcher lifts an int dim to IntList.
+    dims = dim if isinstance(dim, (list, tuple)) or dim is None else [dim]
+    res_out = flag_gems.var(inp, dim=dims, correction=correction, keepdim=keepdim)
 
     ref_out = torch.var(ref_inp, dim=dim, correction=correction, keepdim=keepdim)
 
-    utils.gems_assert_close(res_out, ref_out, dtype)
+    _assert_close(res_out, ref_out, dtype)
 
 
 @pytest.mark.var_correction
@@ -133,23 +146,27 @@ def test_accuracy_var_correction(shape, dim, correction, keepdim, dtype):
             return
 
     ref_inp = utils.to_reference(inp)
+    if IS_KUNLUNXIN:
+        ref_inp = ref_inp.cpu()
 
-    with flag_gems.use_gems():
-        res_out = torch.var(inp, dim=dim, correction=correction, keepdim=keepdim)
+    # Direct GEMS call: the dispatcher lifts an int dim to IntList.
+    dims = dim if isinstance(dim, (list, tuple)) or dim is None else [dim]
+    res_out = flag_gems.var(inp, dim=dims, correction=correction, keepdim=keepdim)
 
     ref_out = torch.var(ref_inp, dim=dim, correction=correction, keepdim=keepdim)
 
-    utils.gems_assert_close(res_out, ref_out, dtype)
+    _assert_close(res_out, ref_out, dtype)
 
 
 @pytest.mark.var_dim
 @pytest.mark.parametrize(
     "shape, dim",
     [
-        ((4, 8, 4096), 1),  # non-inner: K = 4096 spans multiple K tiles
-        ((4, 4096, 8), 1),  # non-inner: N = 4096 exercises the reduction loop
-        ((8, 4096), 1),  # inner: N = 4096 exercises the reduction loop
-        ((4096, 8), 0),  # non-inner via the outer dim
+        ((4, 8, 4096), 1),  # non-inner, several K tiles
+        ((4, 4096, 8), 1),  # non-inner, several N tiles
+        ((4096, 4096), 0),  # non-inner, several N and K tiles
+        ((4096, 8), 1),  # inner, one tile per row, many rows
+        ((3, 40000), 1),  # inner, several N tiles
     ],
 )
 @pytest.mark.parametrize("correction", [0, 1])
@@ -158,8 +175,21 @@ def test_accuracy_var_dim_multi_tile(shape, dim, correction, keepdim):
     inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
 
-    with flag_gems.use_gems():
-        res_out = torch.var(inp, dim=dim, correction=correction, keepdim=keepdim)
+    res_out = flag_gems.var_dim(inp, dim=[dim], correction=correction, keepdim=keepdim)
     ref_out = torch.var(ref_inp, dim=dim, correction=correction, keepdim=keepdim)
 
     utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.var
+def test_var_large_magnitude_no_overflow():
+    # The variance fits in float32, but count * count * delta**2 does not.
+    # Alternating signs keep the per-lane means apart until the final merge.
+    dim = 0
+    inp = torch.full((2**20, 2), 1e15, device=flag_gems.device)
+    inp[::2] = -1e15
+    ref = torch.var(inp.double(), dim=[dim]).float()
+
+    res = flag_gems.var(inp, dim=[dim])
+
+    torch.testing.assert_close(res, ref)

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
@@ -34,19 +35,6 @@ def welford_func(mean_x, count_x, M_x, mean_y, count_y, M_y):
     mc_y = mean_y * count_y
     mean = (mc_x + mc_y) / _count
     M = M_x + mc_x * mean_x + M_y + mc_y * mean_y - count * mean * mean
-    return mean, count, M
-
-
-@triton.jit
-def welford_combine(mean_x, count_x, M_x, mean_y, count_y, M_y):
-    # Numerically stable parallel-Welford (Chan) merge. Unlike welford_func
-    # above, the M2 update is expressed with the difference of means, so it does
-    # not lose precision when the data mean is far from zero.
-    count = count_x + count_y
-    _count = tl.maximum(count, 1.0)
-    delta = mean_y - mean_x
-    mean = mean_x + delta * count_y / _count
-    M = M_x + M_y + delta * delta * count_x * count_y / _count
     return mean, count, M
 
 
@@ -143,6 +131,19 @@ def var_kernel_2(
 
     var = nvar / (N - correction)
     tl.store(Var, var)
+
+
+@triton.jit
+def welford_combine(mean_x, count_x, M_x, mean_y, count_y, M_y):
+    # Numerically stable parallel-Welford (Chan) merge. Unlike welford_func
+    # above, the M2 update is expressed with the difference of means, so it does
+    # not lose precision when the data mean is far from zero.
+    count = count_x + count_y
+    _count = tl.maximum(count, 1.0)
+    delta = mean_y - mean_x
+    mean = mean_x + delta * count_y / _count
+    M = M_x + M_y + delta * delta * (count_x * (count_y / _count))
+    return mean, count, M
 
 
 @libentry()
@@ -255,6 +256,27 @@ def _var_dim_kernel_non_inner(
     tl.store(Out + out_offsets, var.to(Out.dtype.element_ty), mask=k_offsets < K)
 
 
+def _var_single_dim(x, dim, correction, keepdim):
+    # Reduce over N of an (M, N, K) view without the dim_compress copy.
+    shape = list(x.shape)
+    N = shape[dim]
+    M = math.prod(shape[:dim])
+    K = math.prod(shape[dim + 1 :])
+    shape[dim] = 1
+    var = torch.empty(shape, dtype=x.dtype, device=x.device)
+    if N == 0:
+        var.fill_(float("nan"))
+    elif M > 0 and K > 0:
+        x = x.contiguous()
+        with torch_device_fn.device(x.device):
+            if K == 1:
+                _var_dim_kernel_inner[(M, 1, 1)](var, x, M, N, correction)
+            else:
+                grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]), 1)
+                _var_dim_kernel_non_inner[grid](var, x, M, N, K, correction)
+    return var if keepdim else var.squeeze(dim)
+
+
 def var(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS VAR")
     if correction is None:
@@ -274,63 +296,28 @@ def var(x, dim=None, *, correction=None, keepdim=False):
         with torch_device_fn.device(x.device):
             var_kernel_1[(BLOCK_NUM,)](x, acc, average, count, N, BLOCK_N=BLOCK_N)
             var_kernel_2[(1,)](acc, average, count, var, N, correction, BLOCK_NUM)
-        if not keepdim:
-            var = var.squeeze(dim=dim)
-        return var
+    else:
+        shape = list(x.shape)
+        dim = [d % x.ndim for d in dim]
+        # Larger inputs could overflow int32 offsets or the launch grid.
+        if (
+            len(dim) == 1
+            and runtime.device.vendor_name == "nvidia"
+            and x.numel() <= 2**28
+        ):
+            return _var_single_dim(x, dim[0], correction, keepdim)
+        x = dim_compress(x, dim)
+        N = 1
+        for i in dim:
+            N *= shape[i]
+            shape[i] = 1
+        M = x.numel() // N
+        var = torch.empty(shape, dtype=x.dtype, device=x.device)
 
-    shape = list(x.shape)
-    dim = [d % x.ndim for d in dim]
-
-    if len(dim) == 1:
-        # Single-dim reduction: split into (M, N, K) and reduce over N with a
-        # strided kernel, avoiding the dim_compress copy. K == 1 means the
-        # reduced dim is innermost (contiguous); K > 1 means it is a middle or
-        # outer dim, where the copy used to dominate the runtime.
-        dim0 = dim[0]
-        N = shape[dim0]
-        M = 1
-        for size in shape[:dim0]:
-            M *= size
-        K = 1
-        for size in shape[dim0 + 1 :]:
-            K *= size
-        shape[dim0] = 1
-
-        out = torch.empty(shape, dtype=x.dtype, device=x.device)
-        if M == 0 or K == 0:
-            # A spectator dimension is empty: the output is a valid empty
-            # tensor and there is nothing to reduce. Matches torch.
-            return out.squeeze(dim=dim0) if not keepdim else out
-        if N == 0:
-            # Reducing over an empty dim: variance is 0/0, i.e. NaN, like torch.
-            # (A correction >= N with N > 0 is handled in the kernel, which
-            # clamps the divisor at 0 and yields +inf, also matching torch.)
-            out.fill_(float("nan"))
-            return out.squeeze(dim=dim0) if not keepdim else out
-
-        x_contiguous = x.contiguous()
+        BLOCK_N = 1024
+        grid = (M,)
         with torch_device_fn.device(x.device):
-            if K > 1:
-                grid = lambda META: (M, triton.cdiv(K, META["TILE_K"]), 1)
-                _var_dim_kernel_non_inner[grid](out, x_contiguous, M, N, K, correction)
-            else:
-                grid = (M, 1, 1)
-                _var_dim_kernel_inner[grid](out, x_contiguous, M, N, correction)
-        return out.squeeze(dim=dim0) if not keepdim else out
-
-    # Multi-dim reduction keeps the original dim_compress path.
-    x = dim_compress(x, dim)
-    N = 1
-    for i in dim:
-        N *= shape[i]
-        shape[i] = 1
-    M = x.numel() // N
-    var = torch.empty(shape, dtype=x.dtype, device=x.device)
-
-    BLOCK_N = 1024
-    grid = (M,)
-    with torch_device_fn.device(x.device):
-        var_welford_kernel[grid](x, var, M, N, correction, BLOCK_N=BLOCK_N)
+            var_welford_kernel[grid](x, var, M, N, correction, BLOCK_N=BLOCK_N)
 
     if not keepdim:
         var = var.squeeze(dim=dim)

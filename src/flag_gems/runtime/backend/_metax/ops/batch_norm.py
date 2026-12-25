@@ -440,6 +440,7 @@ def batch_norm(
     momentum=0.1,
     eps=1e-05,
 ):
+    logger.debug("GEMS_METAX BATCH_NORM")
     return BatchNorm.apply(
         input, weight, bias, running_mean, running_var, training, momentum, eps
     )

@@ -50,6 +50,38 @@ def get_device_properties():
 
 
 @lru_cache(maxsize=1)
+def get_max_shared_memory():
+    """Per-block shared-memory budget reported by the active backend, in bytes.
+
+    ``torch.cuda.get_device_properties`` does not expose the opt-in limit on
+    every vendor (Hygon returns ``None`` there while its Triton backend
+    enforces 64 KB), so ask Triton first and fall back to torch. Returns
+    ``None`` when neither source knows, leaving callers free to pick their own
+    conservative default.
+    """
+    device_id = get_device_id()
+    try:
+        import triton
+
+        props = triton.runtime.driver.active.utils.get_device_properties(device_id)
+        limit = props.get("max_shared_mem")
+        if limit:
+            return int(limit)
+    except Exception:
+        pass
+    props = get_device_properties()
+    if props is not None:
+        for attr in (
+            "shared_memory_per_block_optin",
+            "shared_memory_per_block",
+        ):
+            limit = getattr(props, attr, None)
+            if limit:
+                return int(limit)
+    return None
+
+
+@lru_cache(maxsize=1)
 def get_device_capability() -> tuple[int, int]:
     device_id = get_device_id()
     try:
@@ -108,3 +140,21 @@ def get_l2_cache_size() -> int:
 
 def get_sm_count() -> int:
     return get_device_info().sm_count
+
+
+@lru_cache(maxsize=1)
+def is_amd_radeon() -> bool:
+    """AMD Radeon (RDNA3 gfx11xx / RDNA4 gfx120x) GPU.
+
+    These have WMMA for 16-bit types but no fp32 matrix instruction, so an
+    "ieee" fp32 tl.dot is unrolled into scalar FMAs. CDNA (gfx9xx) and
+    GFX12.5 (gfx125x) are excluded, and so is every non-AMD vendor: other HIP
+    platforms such as Hygon also report torch.version.hip but are not Radeon.
+    """
+    from flag_gems import runtime
+
+    if runtime.device.vendor_name != "amd":
+        return False
+    props = get_device_properties()
+    arch = (getattr(props, "gcnArchName", "") or "").split(":")[0]
+    return arch.startswith("gfx11") or arch.startswith("gfx120")

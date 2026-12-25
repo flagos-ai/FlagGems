@@ -40,8 +40,7 @@ def test_asinh(shape, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp, True)
     ref_out = torch.asinh(ref_inp)
-    with flag_gems.use_gems():
-        res_out = torch.asinh(inp)
+    res_out = flag_gems.asinh(inp)
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
@@ -52,8 +51,7 @@ def test_asinh_various_sizes(shape, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp, True)
     ref_out = torch.asinh(ref_inp)
-    with flag_gems.use_gems():
-        res_out = torch.asinh(inp)
+    res_out = flag_gems.asinh(inp)
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
@@ -74,8 +72,7 @@ def test_asinh_edge_cases(dtype):
     inp = torch.tensor(vals, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp, True)
     ref_out = torch.asinh(ref_inp)
-    with flag_gems.use_gems():
-        res_out = torch.asinh(inp)
+    res_out = flag_gems.asinh(inp)
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
@@ -84,8 +81,7 @@ def test_asinh_empty_tensor():
     inp = torch.empty(0, dtype=torch.float32, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
     ref_out = torch.asinh(ref_inp)
-    with flag_gems.use_gems():
-        res_out = torch.asinh(inp)
+    res_out = flag_gems.asinh(inp)
     utils.gems_assert_equal(res_out, ref_out)
 
 
@@ -97,9 +93,8 @@ def test_accuracy_asinh_out(shape, dtype):
     ref_inp = utils.to_reference(inp, True)
     ref_out = torch.empty_like(ref_inp)
     torch.asinh(ref_inp, out=ref_out)
-    with flag_gems.use_gems():
-        res_out = torch.empty_like(inp)
-        torch.asinh(inp, out=res_out)
+    res_out = torch.empty_like(inp)
+    flag_gems.asinh_out(inp, out=res_out)
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
@@ -111,7 +106,24 @@ def test_asinh_(shape, dtype):
     ref_inp = utils.to_reference(inp.clone())
 
     ref_out = ref_inp.asinh_()
-    with flag_gems.use_gems():
-        res_out = inp.asinh_()
+    res_out = flag_gems.asinh_(inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.asinh_
+@pytest.mark.parametrize("transposed", [False, True], ids=["empty", "empty-transposed"])
+def test_asinh__empty_tensor(transposed):
+    shape = (2, 0) if transposed else (0,)
+    inp = torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
+    if transposed:
+        # Empty transposes still have a distinct layout to preserve.
+        inp = inp.transpose(0, 1)
+    original = inp.detach()
+    ref_out = torch.empty(inp.shape, dtype=inp.dtype, device="cpu").asinh_()
+
+    res_out = flag_gems.asinh_(inp)
+
+    utils.gems_assert_equal(res_out, ref_out)
+    assert res_out is inp
+    assert res_out.is_set_to(original)
