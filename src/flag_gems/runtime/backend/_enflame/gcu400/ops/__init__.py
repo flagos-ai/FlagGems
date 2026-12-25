@@ -113,6 +113,7 @@ from .abs import abs_backward
 from .absolute import absolute, absolute_
 from .acos import acos
 from .acosh import acosh, acosh_
+from .acosh import acosh_backward, acosh_backward_
 from .act_quant import act_quant_triton
 from .adaptive_max_pool2d_backward import adaptive_max_pool2d_backward
 from .adaptive_max_pool3d import adaptive_max_pool3d
@@ -338,6 +339,7 @@ from .grouped_mm_backward import grouped_mm_backward
 from .grouped_mm_w8a8 import grouped_mm_w8a8  # noqa: F401
 from .groupnorm import group_norm, group_norm_backward
 from .gt import gt, gt_scalar, gt_tensor_
+from .gt import gt_backward_
 from .gt_scalar__opt import gt_scalar_
 from .hadamard_transform import (  # noqa: F401
     hadamard_transform,
@@ -627,6 +629,7 @@ from .where import (  # noqa: F401
     where_self,
     where_self_out,
 )
+from .where_backward import where_backward
 from .zero import zero, zero_, zero_out
 from .zeros import zeros
 from .zeros_like import zeros_like
@@ -985,6 +988,7 @@ from ._sparse_sum import (
 )
 from ._sparse_sum_backward import _sparse_sum_backward, _sparse_sum_backward_out
 from ._sparse_sparse_matmul import _sparse_sparse_matmul, _sparse_sparse_matmul_out
+from ._sparse_sparse_matmul import sparse_sparse_matmul_backward
 from ._sparse_mm_reduce_impl import _sparse_mm_reduce_impl
 from ._sparse_mm_reduce_impl_backward import _sparse_mm_reduce_impl_backward
 from ._sparse_semi_structured_addmm import _sparse_semi_structured_addmm
@@ -1140,6 +1144,7 @@ from .conj_physical_ import conj_physical_
 from .conv_depthwise2d import _conv_depthwise2d
 from .conv_depthwise2d_backward import conv_depthwise2d_backward
 from .conv_depthwise3d import conv_depthwise3d
+from .conv_depthwise3d_backward import conv_depthwise3d_backward
 from .conv_tbc_backward import conv_tbc_backward
 from .conv_transpose1d import conv_transpose1d
 from .conv_transpose2d import conv_transpose2d
@@ -1183,6 +1188,7 @@ from .cudnn_convolution_add_relu import (
 )
 from .cudnn_convolution_relu import cudnn_convolution_relu, cudnn_convolution_relu_out
 from .cudnn_convolution_transpose import cudnn_convolution_transpose
+from .cudnn_convolution_transpose_backward import cudnn_convolution_transpose_backward
 from .cudnn_grid_sampler_backward import (
     cudnn_grid_sampler_backward,
     cudnn_grid_sampler_backward_out,
@@ -1443,6 +1449,7 @@ from .max_pool3d_with_indices_backward import max_pool3d_with_indices_backward
 from .max_unpool2d import max_unpool2d, max_unpool2d_backward
 from .max_unpool3d import max_unpool3d, max_unpool3d_backward
 from .mean import mean
+from .mean import mean_backward
 from .bf16_paged_mqa_logits import bf16_paged_mqa_logits
 from .matrix_H import matrix_H
 from .median import median, median_dim, median_dim_values, median_out
@@ -1533,6 +1540,7 @@ from .quantized_max_pool3d import quantized_max_pool3d, quantized_max_pool3d_out
 from .rand import rand
 from .rand_like import rand_like
 from .randint_like import randint_like
+from .random_ import random_, random_from_, random_to_
 from .range import range
 from .ravel import ravel
 from .real import real
@@ -1559,6 +1567,7 @@ from .rnn_relu_cell import rnn_relu_cell
 from .rnn_tanh import rnn_tanh, rnn_tanh_data
 from .rnn_tanh_cell import rnn_tanh_cell
 from .roll import roll
+from .roll import roll_backward
 from .rot90 import rot90
 from .row_indices_copy import row_indices_copy, row_indices_copy_out
 from .row_stack import row_stack, row_stack_out
@@ -1752,6 +1761,7 @@ from .trilinear import _trilinear, _trilinear_out
 from .trilinear import trilinear_backward
 from .triplet_margin_loss import triplet_margin_loss
 from .triu import triu, triu_
+from .triu_backward import triu_backward
 from .true_divide import true_divide_tensor
 from .true_divide_ import true_divide_tensor_
 from .unbind_copy import unbind_copy
@@ -1764,7 +1774,9 @@ from .unique_consecutive import unique_consecutive
 from .unique_dim import unique_dim
 from .unique_dim_consecutive import unique_dim_consecutive
 from .unsafe_index import unsafe_index
+from .unsafe_index import unsafe_index_backward
 from .unsafe_index_put import unsafe_index_put
+from .unsafe_view import unsafe_view, unsafe_view_backward
 from .upsample_bicubic2d_aa_backward import _upsample_bicubic2d_aa_backward
 from .upsample_bicubic2d_backward import (
     upsample_bicubic2d_backward,
@@ -1813,6 +1825,7 @@ from .xlogy import (
     xlogy_tensor_scalar_out,
 )
 from .xlogy_ import xlogy_, xlogy_tensor_scalar_
+from .xlogy_backward import xlogy_backward
 
 __all__ = [
     "__iand___scalar",
@@ -2230,6 +2243,8 @@ __all__ = [
     "acos_",
     "acosh",
     "acosh_",
+    "acosh_backward",
+    "acosh_backward_",
     "act_quant_triton",
     "adaptive_avg_pool1d",
     "adaptive_avg_pool2d",
@@ -2479,6 +2494,7 @@ __all__ = [
     "conv3d",
     "conv_depthwise2d_backward",
     "conv_depthwise3d",
+    "conv_depthwise3d_backward",
     "conv_tbc",
     "conv_tbc_backward",
     "conv_tbc_out",
@@ -2532,6 +2548,7 @@ __all__ = [
     "cudnn_convolution_relu",
     "cudnn_convolution_relu_out",
     "cudnn_convolution_transpose",
+    "cudnn_convolution_transpose_backward",
     "cudnn_ctc_loss",
     "cudnn_grid_sampler",
     "cudnn_grid_sampler_backward",
@@ -2749,6 +2766,7 @@ __all__ = [
     "gru_cell",
     "gru_data",
     "gt",
+    "gt_backward_",
     "gt_scalar",
     "gt_scalar_",
     "gt_tensor_",
@@ -3054,6 +3072,7 @@ __all__ = [
     "max_unpool3d_backward",
     "maximum",
     "mean",
+    "mean_backward",
     "mean_dim",
     "median",
     "median_dim",
@@ -3236,6 +3255,9 @@ __all__ = [
     "randint_like",
     "randn",
     "randn_like",
+    "random_",
+    "random_from_",
+    "random_to_",
     "randperm",
     "range",
     "ravel",
@@ -3292,6 +3314,7 @@ __all__ = [
     "rnn_tanh_cell",
     "rnn_tanh_data",
     "roll",
+    "roll_backward",
     "rot90",
     "round",
     "round_",
@@ -3440,6 +3463,7 @@ __all__ = [
     "sparse_resize_and_clear_",
     "sparse_sampled_addmm",
     "sparse_sampled_addmm_out",
+    "sparse_sparse_matmul_backward",
     "spdiags",
     "special_airy_ai",
     "special_airy_ai_out",
@@ -3610,6 +3634,7 @@ __all__ = [
     "triplet_margin_loss",
     "triu",
     "triu_",
+    "triu_backward",
     "triu_indices",
     "true_divide",
     "true_divide_",
@@ -3632,9 +3657,12 @@ __all__ = [
     "unique_dim",
     "unique_dim_consecutive",
     "unsafe_index",
+    "unsafe_index_backward",
     "unsafe_index_put",
     "unsafe_masked_index_backward",
     "unsafe_masked_index_put_accumulate_backward",
+    "unsafe_view",
+    "unsafe_view_backward",
     "upsample_bicubic2d",
     "upsample_bicubic2d_backward",
     "upsample_bicubic2d_backward_grad_input",
@@ -3678,12 +3706,14 @@ __all__ = [
     "weight_norm_differentiable_backward",
     "weight_norm_interface",
     "weight_norm_interface_backward",
+    "where_backward",
     "where_scalar_other",
     "where_scalar_self",
     "where_self",
     "where_self_out",
     "xlogy",
     "xlogy_",
+    "xlogy_backward",
     "xlogy_out",
     "xlogy_scalar_tensor",
     "xlogy_scalar_tensor_out",
