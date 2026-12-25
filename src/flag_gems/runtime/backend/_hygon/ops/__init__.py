@@ -396,6 +396,7 @@ from .silu import silu, silu_, silu_backward
 from .softplus_backward import softplus_backward as softplus_backward
 from .softshrink_backward import softshrink_backward
 from .sort import sort, sort_stable
+from .spdiags import spdiags
 from .special_bessel_j0 import special_bessel_j0
 from .special_chebyshev_polynomial_t import special_chebyshev_polynomial_t
 from .special_chebyshev_polynomial_t_out import special_chebyshev_polynomial_t_out
@@ -811,6 +812,7 @@ __all__ = [
     "softshrink_backward",
     "sort",
     "sort_stable",
+    "spdiags",
     "special_bessel_j0",
     "special_chebyshev_polynomial_t",
     "special_chebyshev_polynomial_t_out",
