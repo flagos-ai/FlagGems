@@ -19,6 +19,7 @@ from .__rshift__ import __rshift__  # noqa: F401
 from ._amp_foreach_non_finite_check_and_unscale_ import (
     _amp_foreach_non_finite_check_and_unscale_,
 )
+from ._batch_norm_impl_index import batch_norm_impl_index
 from ._batch_norm_impl_index import batch_norm_impl_index as _batch_norm_impl_index
 from ._batch_norm_no_update import _batch_norm_no_update
 from ._batch_norm_with_update_functional import _batch_norm_with_update_functional
@@ -1672,6 +1673,7 @@ __all__ = [
     "baddbmm_out",
     "batch_norm",
     "batch_norm_backward",
+    "batch_norm_impl_index",
     "batch_norm_no_update",
     "batch_norm_update_stats",
     "bernoulli",
