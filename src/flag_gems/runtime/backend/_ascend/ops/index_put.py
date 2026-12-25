@@ -387,6 +387,64 @@ def _narrow_row_overwrite(inp, indices, values, accumulate):
     )
 
 
+def _expanded_input(inp):
+    return any(
+        size > 1 and stride == 0 for size, stride in zip(inp.shape, inp.stride())
+    )
+
+
+def _expanded_short_row_update_eligible(inp, indices, values):
+    # A short, dense-enough update of a read-only expanded FP32 view can
+    # produce the independent destination directly. Do not pass that view to
+    # the TensorView clone/scatter path, or write to its aliased backing rows.
+    if (
+        inp.dtype != torch.float32
+        or inp.ndim < 1
+        or inp.numel() == 0
+        or not _expanded_input(inp)
+        or not _integer_row_index(indices)
+        or indices[0].ndim != 1
+        or not 1 <= indices[0].numel() <= 2
+        or not isinstance(values, torch.Tensor)
+        or values.dtype != inp.dtype
+    ):
+        return False
+    width = math.prod(inp.shape[1:])
+    count = indices[0].numel()
+    if not 0 < width * inp.element_size() < _SCATTER_GRANULE_BYTES:
+        return False
+    dense_bytes = inp.numel() * (inp.element_size() + 1) + count * inp.shape[0]
+    if dense_bytes > count * width * _SCATTER_GRANULE_BYTES:
+        return False
+    if inp.device.type == "npu":
+        with torch_device_fn.device(inp.device):
+            if torch_device_fn.is_current_stream_capturing():
+                return False
+    return True
+
+
+def _expanded_short_row_update(inp, indices, values, accumulate):
+    from flag_gems import add, arange, eq, where_self
+
+    from .index_add import _assert_index_in_bounds
+
+    _, axes, tensors, prepared = _prepare(inp, indices, values)
+    assert axes == (0,)
+    rows = _normalized_rows(inp, tensors[0])
+    _assert_index_in_bounds(rows, inp.size(0))
+    positions = arange(inp.size(0), dtype=torch.int64, device=inp.device)
+    positions = positions.reshape((-1, *((1,) * (inp.ndim - 1))))
+    result = inp
+    # Distinct and repeated rows both retain logical index order. Passing the
+    # original FP32 view to the typed pointwise select is read-only; every
+    # output is a fresh dense tensor, including untouched rows.
+    for i in range(rows.numel()):
+        mask = eq(positions, rows[i]).expand(inp.shape).contiguous()
+        value = prepared[i]
+        result = where_self(mask, add(result, value) if accumulate else value, result)
+    return result
+
+
 def _check_index_put_write_operands(inp, indices, values):
     if not isinstance(values, torch.Tensor):
         raise TypeError("values must be a tensor")
@@ -618,6 +676,8 @@ def _row_index_put_forward(
 
 
 def _index_put_grad_forward(inp, indices, values, accumulate):
+    if _expanded_short_row_update_eligible(inp, indices, values):
+        return _expanded_short_row_update(inp, indices, values, accumulate)
     axes = _dense_scalar_axes(inp, indices, values, accumulate) if accumulate else None
     if axes is not None:
         return _dense_scalar_axes_update(
@@ -647,6 +707,8 @@ def index_put(inp, indices, values, accumulate=False):
         return VendorIndexPutImplBackwardFunction.apply(
             inp, indices, values, accumulate, _index_put_grad_forward
         )
+    if _expanded_short_row_update_eligible(inp, indices, values):
+        return _expanded_short_row_update(inp, indices, values, accumulate)
     axes = _dense_scalar_axes(inp, indices, values, accumulate)
     if axes is not None:
         return _dense_scalar_axes_update(
@@ -665,6 +727,8 @@ def index_put(inp, indices, values, accumulate=False):
 def index_put_(inp, indices, values, accumulate=False):
     logger.debug("GEMS_ASCEND INDEX_PUT_")
     indices = list(indices)
+    if _expanded_input(inp):
+        raise RuntimeError("index_put destination has internal overlap")
     axes = _dense_scalar_axes(inp, indices, values, accumulate)
     if axes is not None:
         return _dense_scalar_axes_update(

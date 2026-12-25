@@ -988,6 +988,73 @@ def test_index_put_accepts_expanded_input_without_mutation():
     utils.gems_assert_equal(src, base.expand(3, 4))
 
 
+@pytest.mark.index_put
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend expanded short-row update"
+)
+@pytest.mark.parametrize(
+    "shape,expand_axis", [((3, 4), 0), ((4, 3, 2), 2), ((5, 7), 1)]
+)
+@pytest.mark.parametrize("rows", [[-1], [0, -1], [0, 0]])
+@pytest.mark.parametrize("accumulate", [False, True])
+def test_index_put_expanded_short_rows(shape, expand_axis, rows, accumulate):
+    if not accumulate and len(set(rows)) != len(rows):
+        # Repeated overwrite is only deterministic for equal payloads.
+        # Use identical values to keep that contract fully defined.
+        equal_values = True
+    else:
+        equal_values = False
+    seed_shape = list(shape)
+    seed_shape[expand_axis] = 1
+    base = torch.arange(math.prod(seed_shape), dtype=torch.float32).reshape(seed_shape)
+    src = base.expand(shape)
+    indices = torch.tensor(rows)
+    values = (
+        torch.arange(len(rows) * math.prod(shape[1:]), dtype=torch.float32).reshape(
+            (len(rows), *shape[1:])
+        )
+        - 3
+    )
+    if equal_values:
+        values = values[:1].expand_as(values)
+    expected = torch.index_put(src, [indices], values, accumulate)
+    device_base = base.to(flag_gems.device)
+    device_src = device_base.expand(shape)
+    actual = flag_gems.index_put(
+        device_src,
+        [indices.to(device_src.device)],
+        values.to(device_src.device),
+        accumulate,
+    )
+    assert actual.shape == expected.shape
+    assert actual.stride() == expected.stride()
+    assert not torch._C._is_alias_of(actual, device_src)
+    utils.gems_assert_equal(actual.cpu(), expected)
+    utils.gems_assert_equal(device_base.cpu(), base)
+
+
+@pytest.mark.index_put
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend expanded short-row update"
+)
+@pytest.mark.parametrize("accumulate", [False, True])
+def test_index_put_expanded_short_row_autograd(accumulate):
+    base = torch.arange(4, dtype=torch.float32).reshape(1, 4)
+    values = torch.tensor([[2.0, -1.0, 5.0, 3.0]], dtype=torch.float32)
+    row = torch.tensor([-1])
+    gold_base = base.double().requires_grad_()
+    gold_values = values.double().requires_grad_()
+    gold = torch.index_put(gold_base.expand(3, 4), [row], gold_values, accumulate)
+    grad_out = torch.arange(12, dtype=torch.float64).reshape_as(gold) / 8
+    ref_grads = torch.autograd.grad(gold, (gold_base, gold_values), grad_out)
+    x = base.to(flag_gems.device).requires_grad_()
+    v = values.to(flag_gems.device).requires_grad_()
+    out = flag_gems.index_put(x.expand(3, 4), [row.to(x.device)], v, accumulate)
+    grads = torch.autograd.grad(out, (x, v), grad_out.float().to(x.device))
+    for got, ref in zip(grads, ref_grads):
+        utils.gems_assert_equal(got.cpu(), ref.float())
+
+
 @pytest.mark.index_put_
 @pytest.mark.parametrize("operand", ["values", "indices"])
 def test_index_put_overlap_guard_precedes_prepare(monkeypatch, operand):
