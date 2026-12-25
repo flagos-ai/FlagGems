@@ -245,6 +245,10 @@ from ._sparse_softmax import (  # noqa: F401
     _sparse_softmax_int,
     _sparse_softmax_out,
 )
+from ._sparse_softmax_backward_data import (  # noqa: F401
+    _sparse_softmax_backward_data,
+    _sparse_softmax_backward_data_out,
+)
 from ._sparse_sparse_matmul import (  # noqa: F401
     _sparse_sparse_matmul,
     _sparse_sparse_matmul_out,
@@ -1560,6 +1564,8 @@ __all__ = [
     "_sparse_semi_structured_apply_dense",
     "_sparse_semi_structured_linear",
     "_sparse_softmax",
+    "_sparse_softmax_backward_data",
+    "_sparse_softmax_backward_data_out",
     "_sparse_softmax_int",
     "_sparse_softmax_out",
     "_sparse_sparse_matmul",
