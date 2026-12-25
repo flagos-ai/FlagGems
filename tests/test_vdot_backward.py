@@ -90,6 +90,11 @@ def _grad(dtype):
 
 def _native_vdot_grads(self_t, other, grad):
     """Reference partials through native ``torch.vdot`` autograd."""
+    if flag_gems.vendor_name == "enflame" and self_t.is_complex():
+        # GCU native complex multiply on a conj view returns wrong values.
+        self_t = self_t.cpu()
+        other = other.cpu()
+        grad = grad.cpu()
     ref_self = utils.to_reference(self_t.detach()).requires_grad_(True)
     ref_other = utils.to_reference(other.detach()).requires_grad_(True)
     return torch.autograd.grad(
@@ -157,8 +162,15 @@ def test_vdot_backward_complex(dtype, stride):
     utils.gems_assert_close(res_grads[1], ref_grads[1], dtype)
 
     # Spell the formula out independently of the autograd reference.
-    utils.gems_assert_close(res_grads[0], (grad.conj() * other).cpu(), dtype)
-    utils.gems_assert_close(res_grads[1], (grad * self_t).cpu(), dtype)
+    if flag_gems.vendor_name == "enflame":
+        # GCU native complex multiply on a conj view returns wrong values.
+        expected_grad_self = grad.cpu().conj() * other.cpu()
+        expected_grad_other = grad.cpu() * self_t.cpu()
+    else:
+        expected_grad_self = (grad.conj() * other).cpu()
+        expected_grad_other = (grad * self_t).cpu()
+    utils.gems_assert_close(res_grads[0], expected_grad_self, dtype)
+    utils.gems_assert_close(res_grads[1], expected_grad_other, dtype)
 
 
 @pytest.mark.vdot_backward

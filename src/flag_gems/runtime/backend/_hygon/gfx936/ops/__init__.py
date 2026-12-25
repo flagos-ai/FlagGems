@@ -14,6 +14,14 @@
 
 from .flash_attention_backward import flash_attention_backward
 from .linspace import linspace
+from .ones import ones
+from .ones_like import ones_like
 from .select_backward import select_backward
 
-__all__ = ["flash_attention_backward", "linspace", "select_backward"]
+__all__ = [
+    "flash_attention_backward",
+    "linspace",
+    "ones",
+    "ones_like",
+    "select_backward",
+]
