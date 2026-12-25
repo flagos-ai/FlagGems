@@ -338,15 +338,17 @@ def _i0e_math(ax):
 
 @triton.jit
 def _special_i1e_derivative(grad, x):
+    # I1e is odd, so the derivative is even. Promote half inputs to fp32.
+    ax = tl.abs(x) if x.dtype == tl.float64 else tl.abs(x.to(tl.float32))
+    eps: tl.constexpr = (
+        2.220446049250313e-16 if x.dtype == tl.float64 else 1.1920928955078125e-7
+    )
     if x.dtype == tl.float64 and _NVIDIA:
-        a = tl.abs(x)
-        regular = a > 2.220446049250313e-16
-        inv = 1.0 / tl.where(regular, a, 1.0)
-        d = _scaled_bessel64(a, 0) - _scaled_bessel64(a, 1) * (1.0 + inv)
+        regular = ax > eps
+        inv = 1.0 / tl.where(regular, ax, 1.0)
+        d = _scaled_bessel64(ax, 0) - _scaled_bessel64(ax, 1) * (1.0 + inv)
         return grad * tl.where(regular, d, 0.5)
-    # I1e is odd, so the derivative is even. Compute both scaled Bessel
-    # terms in fp32 before subtracting, including for half inputs.
-    ax = tl.abs(x.to(tl.float32))
+
     y = ax * ax
     # Differentiate exp(-a) * sum c_k a**(2k+1) directly for a <= 0.5.
     # Dividing the approximate forward result by a loses accuracy near zero.
@@ -356,10 +358,10 @@ def _special_i1e_derivative(grad, x):
     small = tl.exp(-ax) * ((1.0 - ax) * 0.5 + y * t)
 
     a = tl.where(ax > 0.5, ax, 1.0)
-    general = _i0e_math(a) - _i1e_math(a, False) * (1.0 + 1.0 / a)
+    general = _i0e_math(a) - _i1e_math(a, x.dtype == tl.float64) * (1.0 + 1.0 / a)
     derivative = tl.where(ax <= 0.5, small, general)
     # ATen uses the limiting value for tiny or unordered arguments.
-    return grad * tl.where(ax > 1.1920928955078125e-7, derivative, 0.5)
+    return grad * tl.where(ax > eps, derivative, 0.5)
 
 
 @triton.jit
