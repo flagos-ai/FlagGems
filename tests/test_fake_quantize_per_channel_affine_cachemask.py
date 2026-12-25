@@ -21,6 +21,8 @@ from .accuracy_utils import gems_assert_close, gems_assert_equal, to_reference
 
 ATEN_OP = torch.ops.aten.fake_quantize_per_channel_affine_cachemask
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 
 @pytest.mark.fake_quantize_per_channel_affine_cachemask
 @pytest.mark.parametrize("shape, axis", [((4, 7), 0), ((4, 7), 1), ((2, 3, 5), 1)])
@@ -109,3 +111,89 @@ def test_accuracy_fake_quantize_per_channel_affine_cachemask_empty():
     assert output.dtype == input.dtype
     assert mask.shape == input.shape
     assert mask.dtype == torch.bool
+
+
+if IS_KUNLUNXIN:
+
+    @pytest.mark.fake_quantize_per_channel_affine_cachemask
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.bfloat16])
+    @pytest.mark.parametrize("shape, axis", [((16, 64), 0), ((16, 64), 1)])
+    def test_accuracy_fake_quantize_per_channel_affine_cachemask_nonfinite(
+        shape, axis, dtype
+    ):
+        input = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+        input.view(-1)[0] = float("nan")
+        input.view(-1)[1] = float("inf")
+        input.view(-1)[2] = float("-inf")
+        channels = shape[axis]
+        scale = torch.rand(channels, dtype=torch.float32, device=flag_gems.device) + 0.1
+        zero_point = torch.zeros(channels, dtype=torch.int32, device=flag_gems.device)
+
+        ref_output, ref_mask = ATEN_OP(
+            input.cpu(), scale.cpu(), zero_point.cpu(), axis, 0, 255
+        )
+        output, mask = flag_gems.fake_quantize_per_channel_affine_cachemask(
+            input, scale, zero_point, axis, 0, 255
+        )
+
+        gems_assert_close(output, ref_output, dtype=dtype)
+        gems_assert_equal(mask, ref_mask)
+
+    @pytest.mark.fake_quantize_per_channel_affine_cachemask
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+    @pytest.mark.parametrize(
+        "scale_value", [0.3, 0.1, 0.7, 0.15, 1.0 / 3.0, 0.123456789]
+    )
+    def test_accuracy_fake_quantize_per_channel_affine_cachemask_half_integer(
+        scale_value, dtype
+    ):
+        steps = torch.arange(1, 513, dtype=torch.float32, device=flag_gems.device)
+        input = ((steps + 0.5) * scale_value).to(dtype).reshape(1, steps.numel())
+        scale = torch.full(
+            (steps.numel(),),
+            scale_value,
+            dtype=torch.float32,
+            device=flag_gems.device,
+        )
+        zero_point = torch.zeros(
+            steps.numel(), dtype=torch.int32, device=flag_gems.device
+        )
+
+        ref_output, ref_mask = ATEN_OP(
+            input.cpu(), scale.cpu(), zero_point.cpu(), 1, 0, 255
+        )
+        output, mask = flag_gems.fake_quantize_per_channel_affine_cachemask(
+            input, scale, zero_point, 1, 0, 255
+        )
+
+        gems_assert_equal(output, ref_output)
+        gems_assert_equal(mask, ref_mask)
+
+    @pytest.mark.fake_quantize_per_channel_affine_cachemask
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.bfloat16])
+    @pytest.mark.parametrize(
+        "shape, axis", [((10, 500), 1), ((13, 401), 0), ((3, 4, 333), 2)]
+    )
+    def test_accuracy_fake_quantize_per_channel_affine_cachemask_tail(
+        shape, axis, dtype
+    ):
+        input = torch.randn(shape, dtype=dtype, device=flag_gems.device) * 20
+        channels = shape[axis]
+        scale = torch.rand(channels, dtype=torch.float32, device=flag_gems.device) + 0.1
+        zero_point = torch.randint(
+            0,
+            256,
+            (channels,),
+            dtype=torch.int32,
+            device=flag_gems.device,
+        )
+
+        ref_output, ref_mask = ATEN_OP(
+            input.cpu(), scale.cpu(), zero_point.cpu(), axis, 0, 255
+        )
+        output, mask = flag_gems.fake_quantize_per_channel_affine_cachemask(
+            input, scale, zero_point, axis, 0, 255
+        )
+
+        gems_assert_close(output, ref_output, dtype=dtype)
+        gems_assert_equal(mask, ref_mask)
