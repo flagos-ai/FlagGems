@@ -26,18 +26,29 @@ This implementation therefore keeps every dot operand *mask-free, clamp-free
 and affine*, which is the only form the matrix engine handles here:
 
 * ``x`` is staged into a zero-padded, channels-last halo buffer
-  ``(N, HP, WP, C_K)`` with ``HP = H + 2*PH``, ``WP >= W + 2*PW`` and ``C_K`` a
-  power of two ``>= 16`` (channels padded with zeros).  A tap's input tile is
-  then ``[BLOCK_M, BLOCK_K]`` with a unit stride along ``C_K`` and a constant
-  row stride, i.e. a plain GEMM operand.
+  ``(N, HP, WP, C_K)`` with ``HP = H + 2*PH``, ``WP >= (t - 1)*SW + KW`` (where
+  ``t = ceil(W_out / BLOCK_M) * BLOCK_M``, so the tail of the last output tile
+  stays inside the halo) and ``C_K`` a power of two ``>= 16`` (channels padded
+  with zeros).  A tap's input tile is then ``[BLOCK_M, BLOCK_K]`` with a unit
+  stride along ``C_K`` and a constant row stride, i.e. a plain GEMM operand.
 * the weight is staged as ``(KH*KW, C_K, C_OUT_PAD)`` so the ``[BLOCK_K,
   BLOCK_N]`` operand is contiguous along the output-channel axis, and the bias
   is zero-padded to ``C_OUT_PAD``.
-* one dot per kernel tap, accumulated in fp32; ``fp32`` inputs use
-  ``input_precision="ieee"`` (``tf32x3`` is not an accepted precision here).
+* the output channels are tiled by the grid (``BLOCK_N``) and the input
+  channels are looped over (``BLOCK_K``); both dot dimensions are capped at 64
+  so the operands stay in shared memory for realistic channel counts.
+* one dot per kernel tap and channel block, accumulated in fp32; ``fp32``
+  inputs use ``input_precision="ieee"`` (``tf32x3`` is not an accepted
+  precision here).
 * the output tile is a single row segment of one image, so the store address is
   affine as well; the tail of the last segment is dropped by the (predicated)
   store mask.
+
+``float64`` is not supported by this override: the backend advertises
+``fp64_enabled=False`` and has no usable fp64 tensor-core dot, so ``float64``
+inputs raise ``TypeError``.  A negative output extent raises ``RuntimeError``
+from ``torch.empty`` (matching the generic path and ATen), while a zero extent
+returns an empty tensor.
 """
 
 import logging
@@ -107,6 +118,7 @@ def _thnn_pad_b_kernel(b_ptr, bb_ptr, C_OUT, C_OUT_PAD, BLOCK: tl.constexpr):
     do_not_specialize=[
         "N",
         "C_OUT",
+        "C_OUT_PAD",
         "C_K",
         "H_OUT",
         "W_OUT",
@@ -126,6 +138,7 @@ def _thnn_img2gemm_kernel(
     out_ptr,
     N,
     C_OUT,
+    C_OUT_PAD,
     C_K,
     H_OUT,
     W_OUT,
@@ -154,20 +167,22 @@ def _thnn_img2gemm_kernel(
 
     ow = pb * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    k = tl.arange(0, BLOCK_K)
 
     x_base = n * (C_K * PLANE) + oh * (SH * WP * C_K)
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for tap in range(0, KHW):
         tap_off = ((tap // KW) * WP + (tap % KW)) * C_K
-        a_off = x_base + tap_off + ow[:, None] * (SW * C_K) + k[None, :]
-        a = tl.load(xp_ptr + a_off)
-        b_off = tap * (C_K * BLOCK_N) + k[:, None] * BLOCK_N + offs_n[None, :]
-        b = tl.load(wp_ptr + b_off)
-        if MODE == 1:
-            acc = tl.dot(a, b, acc, input_precision=PRECISION)
-        else:
-            acc = tl.dot(a, b, acc)
+        b_tap = tap * (C_K * C_OUT_PAD)
+        for k0 in range(0, C_K, BLOCK_K):
+            k = k0 + tl.arange(0, BLOCK_K)
+            a_off = x_base + tap_off + ow[:, None] * (SW * C_K) + k[None, :]
+            a = tl.load(xp_ptr + a_off)
+            b_off = b_tap + k[:, None] * C_OUT_PAD + offs_n[None, :]
+            b = tl.load(wp_ptr + b_off)
+            if MODE == 1:
+                acc = tl.dot(a, b, acc, input_precision=PRECISION)
+            else:
+                acc = tl.dot(a, b, acc)
 
     if HAS_BIAS:
         bv = tl.load(bb_ptr + offs_n)
@@ -236,13 +251,10 @@ def thnn_conv2d(self, weight, kernel_size, bias=None, stride=1, padding=0):
 
     H_out = (H + 2 * PH - KH) // SH + 1
     W_out = (W + 2 * PW - KW) // SW + 1
-    if H_out <= 0 or W_out <= 0:
-        return torch.empty(
-            (N, C_out, max(H_out, 0), max(W_out, 0)), device=x.device, dtype=x.dtype
-        )
-
+    # A negative output extent raises in torch.empty, matching the generic path
+    # and ATen; a zero extent returns an empty plane without launching.
     out = torch.empty((N, C_out, H_out, W_out), device=x.device, dtype=x.dtype)
-    if N == 0 or C_out == 0:
+    if N == 0 or C_out == 0 or H_out == 0 or W_out == 0:
         return out
 
     dt = x.dtype
@@ -255,28 +267,38 @@ def thnn_conv2d(self, weight, kernel_size, bias=None, stride=1, padding=0):
 
     KHW = KH * KW
     # Dot tiles: K along the (padded) channel axis, N along the output
-    # channels, M along one output row.  tl.dot needs K, N, M >= 16.
-    BLOCK_K = _pow2_at_least16(C_in)
-    BLOCK_N = _pow2_at_least16(C_out)
+    # channels, M along one output row.  tl.dot needs K, N, M >= 16.  The
+    # padded channel extents are powers of two >= 16, and the dot dimensions
+    # are capped at 64 so that large channel counts are tiled (K in a loop, N
+    # over the grid) instead of blowing up one program's shared memory.
+    C_K = _pow2_at_least16(C_in)
+    C_OUT_PAD = _pow2_at_least16(C_out)
+    BLOCK_K = min(C_K, 64)
+    BLOCK_N = min(C_OUT_PAD, 64)
     BLOCK_M = 16 if W_out <= 16 else 32
     HP = H + 2 * PH
-    # Extra columns so the masked tail of the last M segment stays in-bounds.
-    WP = max(W + 2 * PW, (BLOCK_M - 1) * SW + KW)
+    # Slack so the unmasked tail of the last M segment stays inside the halo:
+    # the last lane reads column (t - 1) * SW + KW - 1.
+    t = triton.cdiv(W_out, BLOCK_M) * BLOCK_M
+    WP = max(W + 2 * PW, (t - 1) * SW + KW)
     PLANE = HP * WP
     BLOCK = 1024
 
-    xp = torch.empty((N * BLOCK_K * PLANE,), device=x.device, dtype=dt)
-    wp = torch.empty((BLOCK_N * KHW * BLOCK_K,), device=x.device, dtype=dt)
-    bb = torch.empty((BLOCK_N,), device=x.device, dtype=dt)
-    _thnn_pad_x_kernel[(triton.cdiv(N * BLOCK_K * PLANE, BLOCK),)](
-        x, xp, N, C_in, BLOCK_K, H, W, HP, WP, PH, PW, BLOCK=BLOCK
+    xp = torch.empty((N * C_K * PLANE,), device=x.device, dtype=dt)
+    wp = torch.empty((KHW * C_K * C_OUT_PAD,), device=x.device, dtype=dt)
+    bb = torch.empty((C_OUT_PAD,), device=x.device, dtype=dt)
+    _thnn_pad_x_kernel[(triton.cdiv(N * C_K * PLANE, BLOCK),)](
+        x, xp, N, C_in, C_K, H, W, HP, WP, PH, PW, BLOCK=BLOCK
     )
-    _thnn_pad_w_kernel[(triton.cdiv(BLOCK_N * KHW * BLOCK_K, BLOCK),)](
-        weight, wp, BLOCK_N, C_out, C_in, BLOCK_K, KHW, BLOCK=BLOCK
+    _thnn_pad_w_kernel[(triton.cdiv(KHW * C_K * C_OUT_PAD, BLOCK),)](
+        weight, wp, C_OUT_PAD, C_out, C_in, C_K, KHW, BLOCK=BLOCK
     )
-    _thnn_pad_b_kernel[(triton.cdiv(BLOCK_N, BLOCK),)](
-        bias if bias is not None else x, bb, C_out, BLOCK_N, BLOCK=BLOCK
-    )
+    # HAS_BIAS=False never reads bb, so the padding kernel is skipped when no
+    # bias is supplied (x is not a valid bias source).
+    if bias is not None:
+        _thnn_pad_b_kernel[(triton.cdiv(C_OUT_PAD, BLOCK),)](
+            bias, bb, C_out, C_OUT_PAD, BLOCK=BLOCK
+        )
 
     grid = (N * H_out * triton.cdiv(W_out, BLOCK_M), triton.cdiv(C_out, BLOCK_N))
     _thnn_img2gemm_kernel[grid](
@@ -286,7 +308,8 @@ def thnn_conv2d(self, weight, kernel_size, bias=None, stride=1, padding=0):
         out,
         N,
         C_out,
-        BLOCK_K,
+        C_OUT_PAD,
+        C_K,
         H_out,
         W_out,
         KHW,

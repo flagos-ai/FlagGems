@@ -90,6 +90,21 @@ _CONV_SHAPES = [
     ((8, 4, 28, 28), 4),
 ]
 
+# Widths above BLOCK_M (32) that are not multiples of it: W_out = 56 makes the
+# last output tile span columns 32..63, so the halo must cover the tile tail.
+_WIDE_SHAPES = [
+    ((1, 8, 56, 56), 16),
+]
+
+# Channel counts beyond the small test grid exercise the tiled dot path
+# (BLOCK_K / BLOCK_N capped at 64), including non-power-of-two channels that
+# rely on the zero padding of the staged halo and weight buffers.
+_LARGE_CHANNEL_SHAPES = [
+    ((1, 128, 8, 8), 128),
+    ((1, 200, 8, 8), 100),
+    ((1, 256, 8, 8), 256),
+]
+
 # (kernel, padding, stride) variants, including a non-square kernel, asymmetric
 # padding and stride 2.
 _KERNEL_PAD_STRIDE = [
@@ -149,6 +164,50 @@ def _reference(inp, weight, kernel, bias, stride, padding):
 @pytest.mark.parametrize("shape,out_channels", _CONV_SHAPES)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_thnn_conv2d(shape, out_channels, dtype):
+    inp, weight, bias = _conv_operands(shape, out_channels, dtype, 3)
+
+    ref_out = _native(
+        _reference_input(inp),
+        _reference_input(weight),
+        (3, 3),
+        _reference_input(bias),
+        [1, 1],
+        [1, 1],
+    )
+    res_out = flag_gems.thnn_conv2d(inp, weight, (3, 3), bias, [1, 1], [1, 1])
+
+    assert res_out.shape == ref_out.shape
+    assert res_out.device == inp.device
+    utils.gems_assert_close(res_out, ref_out, dtype, atol=_conv_atol(dtype))
+
+
+@pytest.mark.thnn_conv2d
+@pytest.mark.parametrize("shape,out_channels", _WIDE_SHAPES)
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_thnn_conv2d_wide_output_tail(shape, out_channels, dtype):
+    """W_out > 32 not a multiple of 32 keeps the last M-tile tail in bounds."""
+    inp, weight, bias = _conv_operands(shape, out_channels, dtype, 3)
+
+    ref_out = _native(
+        _reference_input(inp),
+        _reference_input(weight),
+        (3, 3),
+        _reference_input(bias),
+        [1, 1],
+        [1, 1],
+    )
+    res_out = flag_gems.thnn_conv2d(inp, weight, (3, 3), bias, [1, 1], [1, 1])
+
+    assert res_out.shape == ref_out.shape
+    assert res_out.device == inp.device
+    utils.gems_assert_close(res_out, ref_out, dtype, atol=_conv_atol(dtype))
+
+
+@pytest.mark.thnn_conv2d
+@pytest.mark.parametrize("shape,out_channels", _LARGE_CHANNEL_SHAPES)
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_thnn_conv2d_large_channels(shape, out_channels, dtype):
+    """Larger channel counts are tiled along K and N instead of one big dot."""
     inp, weight, bias = _conv_operands(shape, out_channels, dtype, 3)
 
     ref_out = _native(
@@ -284,6 +343,16 @@ def test_thnn_conv2d_empty(shape, out_channels, dtype):
     # still return the matching empty plane without launching.
     assert res_out.numel() == 0
     assert res_out.dtype == dtype
+
+
+@pytest.mark.thnn_conv2d
+def test_thnn_conv2d_negative_output_extent_raises():
+    """A negative output extent raises (like the generic path and ATen)."""
+    inp = torch.randn((1, 3, 1, 1), dtype=torch.float32, device=gems_device)
+    weight = torch.randn((4, 3, 3, 3), dtype=torch.float32, device=gems_device)
+
+    with pytest.raises(RuntimeError):
+        flag_gems.thnn_conv2d(inp, weight, (3, 3), None, [1, 1], [0, 0])
 
 
 @pytest.mark.thnn_conv2d
