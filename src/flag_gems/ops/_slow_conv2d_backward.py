@@ -1189,6 +1189,8 @@ def _slow_conv2d_backward_dot(
             else torch.empty((co,), dtype=self.dtype, device=self.device)
         )
         block_co = 64
+        # Non-CUDA backends (e.g. Ascend) have smaller UB; halve K to avoid overflow.
+        block_k = 256 if self.device.type == "cuda" else 128
         nsplit = 32
         part = torch.empty((nsplit, co), dtype=acc_dtype, device=self.device)
         _gb_dot_part_kernel[(triton.cdiv(co, block_co), nsplit)](
@@ -1203,7 +1205,7 @@ def _slow_conv2d_backward_dot(
             grad_output.stride(2),
             grad_output.stride(3),
             BLOCK_CO=block_co,
-            BLOCK_K=256,
+            BLOCK_K=block_k,
             num_warps=4,
         )
         _gb_dot_reduce_kernel[(triton.cdiv(co, block_co),)](
@@ -1398,6 +1400,8 @@ def _slow_conv2d_backward_dot(
             else torch.empty((co,), dtype=self.dtype, device=self.device)
         )
         block_co = 64
+        # Non-CUDA backends (e.g. Ascend) have smaller UB; halve K to avoid overflow.
+        block_k = 256 if self.device.type == "cuda" else 128
         nsplit = 32
         part = torch.empty((nsplit, co), dtype=acc_dtype, device=self.device)
         _gb_dot_part_kernel[(triton.cdiv(co, block_co), nsplit)](
@@ -1412,7 +1416,7 @@ def _slow_conv2d_backward_dot(
             grad_output.stride(2),
             grad_output.stride(3),
             BLOCK_CO=block_co,
-            BLOCK_K=256,
+            BLOCK_K=block_k,
             num_warps=4,
         )
         _gb_dot_reduce_kernel[(triton.cdiv(co, block_co),)](
