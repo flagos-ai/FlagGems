@@ -142,7 +142,10 @@ def test_flatten_dense_tensors_block_aligned_sizes(shapes):
     # the unmasked path and read/write past the shorter tensors' storage;
     # unequal block-aligned sizes must stay masked while equal ones may stay
     # unmasked.
-    inp = _make_inputs(shapes, torch.float32)
+    # Construct FP32 inputs directly so this test does not depend on the
+    # dtype dispatch in _make_inputs (which picks the integer branch when
+    # FLOAT_DTYPES is reduced to bfloat16 in QUICK_MODE CI runs).
+    inp = [torch.randn(s, dtype=torch.float32, device=flag_gems.device) for s in shapes]
 
     ref_out = _reference(inp)
     res_out = flag_gems.flatten_dense_tensors(inp)
