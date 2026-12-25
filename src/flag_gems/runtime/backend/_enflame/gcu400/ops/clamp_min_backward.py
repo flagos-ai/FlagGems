@@ -35,7 +35,7 @@ _FLAT_MAX_ELEMS = 1 << 31  # int32 flat offsets must stay < 2**31
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements", "min_value", "max_value"])
 def _clamp_min_bwd_flat_kernel(
     grad_ptr,
     self_ptr,
@@ -61,9 +61,9 @@ def _clamp_min_bwd_flat_kernel(
             g = tl.load(grad_ptr + offs)
             x = tl.load(self_ptr + offs)
             if HAS_MAX:
-                keep = (x >= min_value.to(x.dtype)) & (x <= max_value.to(x.dtype))
+                keep = (x >= min_value) & (x <= max_value)
             else:
-                keep = x >= min_value.to(x.dtype)
+                keep = x >= min_value
             out = tl.where(keep, g, 0.0)
             tl.store(out_ptr + offs, out)
         else:
@@ -71,9 +71,9 @@ def _clamp_min_bwd_flat_kernel(
             g = tl.load(grad_ptr + offs, mask=mask, other=0.0)
             x = tl.load(self_ptr + offs, mask=mask, other=0.0)
             if HAS_MAX:
-                keep = (x >= min_value.to(x.dtype)) & (x <= max_value.to(x.dtype))
+                keep = (x >= min_value) & (x <= max_value)
             else:
-                keep = x >= min_value.to(x.dtype)
+                keep = x >= min_value
             out = tl.where(keep, g, 0.0)
             tl.store(out_ptr + offs, out, mask=mask)
 
@@ -115,8 +115,9 @@ def clamp_min_backward(grad_output, self, min_value):
     n = out.numel()
     if n == 0:
         return out
-    # The bound is compared in the element dtype so f16/bf16 elements that
-    # round past the bound keep their gradient, as ATen does.
+    # Bound rounded to element dtype on host (ATen parity); integer scalars
+    # would otherwise be specialized to compile-time constants by Triton.
+    min_value = torch.tensor(min_value, dtype=x.dtype, device="cpu").item()
     if x.dtype.is_floating_point:
         block, num_warps = _choose_cfg(n, x.element_size())
     else:
@@ -152,6 +153,8 @@ def clamp_minmax_backward(grad_output, self, min_value, max_value):
     n = out.numel()
     if n == 0:
         return out
+    min_value = torch.tensor(min_value, dtype=x.dtype, device="cpu").item()
+    max_value = torch.tensor(max_value, dtype=x.dtype, device="cpu").item()
     if x.dtype.is_floating_point:
         block, num_warps = _choose_cfg(n, x.element_size())
     else:

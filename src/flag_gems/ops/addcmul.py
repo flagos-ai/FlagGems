@@ -21,6 +21,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -99,7 +101,50 @@ def addcmul_out(inp, tensor1, tensor2, *, value=1.0, out):
     return out
 
 
+@triton.jit
+def _addcmul_dense(X, A, B, Out, COUNT, VALUE, WIDE: tl.constexpr, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    if WIDE:
+        pid = pid.to(tl.int64)
+    pos = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = pos < COUNT
+    x = tl.load(X + pos, mask, 0).to(tl.float32)
+    a = tl.load(A + pos, mask, 0).to(tl.float32)
+    b = tl.load(B + pos, mask, 0).to(tl.float32)
+    tl.store(Out + pos, x + (VALUE * a) * b, mask)
+
+
 def _addcmul_impl(inp, tensor1, tensor2, value=1.0):
+    if (
+        runtime.device.vendor_name == "nvidia"
+        and type(value) in (float, int)
+        and inp.dtype == tensor1.dtype == tensor2.dtype
+        and inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and inp.device == tensor1.device == tensor2.device
+        and inp.shape == tensor1.shape == tensor2.shape
+        and inp.is_contiguous()
+        and tensor1.is_contiguous()
+        and tensor2.is_contiguous()
+        and not (inp.is_neg() or tensor1.is_neg() or tensor2.is_neg())
+    ):
+        out = torch.empty_like(inp)
+        count = inp.numel()
+        if count:
+            block = 256 if count < 65536 else 1024
+            with torch_device_fn.device(inp.device):
+                _addcmul_dense[(triton.cdiv(count, block),)](
+                    inp,
+                    tensor1,
+                    tensor2,
+                    out,
+                    count,
+                    float(value),
+                    count >= 2**31,
+                    block,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
+        return out
     broadcast_shape = torch.broadcast_shapes(inp.shape, tensor1.shape, tensor2.shape)
     dtype = torch.promote_types(
         inp.dtype, torch.promote_types(tensor1.dtype, tensor2.dtype)

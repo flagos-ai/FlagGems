@@ -16,6 +16,7 @@ import math
 
 import pytest
 import torch
+import triton
 
 import flag_gems
 
@@ -98,3 +99,53 @@ def test_mul_backward():
     )
     bench.set_gems(flag_gems.mul)
     bench.run()
+
+
+@pytest.mark.mul
+@pytest.mark.parametrize("training", [False, True])
+def test_hopper_head_mul(training):
+    if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
+        pytest.skip("requires NVIDIA CUDA")
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if (
+        props.major != 9
+        or props.multi_processor_count != 132
+        or triton.__version__ not in ("3.2.0", "3.6.0", "3.7.1")
+    ):
+        pytest.skip("requires validated H100 stack")
+    if training and triton.__version__ != "3.6.0":
+        pytest.skip("training specialization requires Triton 3.6")
+
+    class HeadMul(base.Benchmark):
+        def get_input_iter(self, dtype):
+            def rnd(*shape):
+                return torch.randn(*shape, device=self.device, dtype=dtype)
+
+            if training:
+                yield rnd(14336, 16, 64).requires_grad_(), rnd(
+                    14336, 1, 64
+                ).requires_grad_()
+            else:
+                yield rnd(2049, 8, 128), rnd(2049, 1, 128)
+                if triton.__version__ == "3.6.0":
+                    yield rnd(16, 14336, 64).transpose(0, 1), rnd(14336, 1, 64)
+
+    if training:
+        grad = torch.randn(14336, 16, 64, device=flag_gems.device)
+
+    def step(fn):
+        if not training:
+            return fn
+
+        def run(a, b):
+            with torch.enable_grad():
+                return torch.autograd.grad(fn(a, b), (a, b), grad)
+
+        return run
+
+    HeadMul(
+        op_name="mul",
+        torch_op=step(torch.mul),
+        gems_op=step(flag_gems.mul),
+        dtypes=[torch.float32],
+    ).run()
