@@ -1287,3 +1287,80 @@ def test_mul_wide_nd_stride_after_narrow_layout():
         x[1].fill_(7)
         actual = flag_gems.mul(x, weights)
         utils.gems_assert_equal(actual, expected)
+
+
+def _hopper_head_mul_inputs(d):
+    def rnd(*shape):
+        return torch.randn(shape, device=d, dtype=torch.float32)
+
+    return (rnd(2049, 8, 128), rnd(2049, 1, 128))
+
+
+@pytest.mark.mul
+def test_hopper_head_mul():
+    if (
+        not torch.cuda.is_available()
+        or torch.cuda.get_device_properties(0).major != 9
+        or torch.cuda.get_device_properties(0).multi_processor_count != 132
+        or triton.__version__ not in ("3.2.0", "3.6.0", "3.7.1")
+    ):
+        pytest.skip("requires validated H100 stack")
+    from flag_gems.runtime.backend._nvidia.hopper.ops.mul import try_head_mul as fn
+
+    prev = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        d = flag_gems.device
+        args = _hopper_head_mul_inputs(d)
+        a, b = args
+        assert torch.equal(flag_gems.mul(a, b), a * b)
+        assert fn(a[:1], b[:1]) is None
+        assert fn(a.requires_grad_(), b) is None
+        u = torch.randn((16, 1025, 64), dtype=torch.float32, device=d).transpose(0, 1)
+        w = torch.randn((1025, 1, 64), dtype=torch.float32, device=d)
+        result = fn(u, w)
+        if triton.__version__ == "3.6.0":
+            expected = u * w
+            assert torch.equal(result, expected)
+            assert result.stride() == expected.stride()
+        else:
+            assert result is None
+        assert fn(u[:, :, ::2], w[:, :, ::2]) is None
+
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev
+
+
+@pytest.mark.mul
+def test_train_heads():
+    from flag_gems.runtime.backend._nvidia.hopper.ops.mul import try_train_head_mul
+
+    if (
+        flag_gems.vendor_name != "nvidia"
+        or triton.__version__ != "3.6.0"
+        or torch.cuda.get_device_properties(0).multi_processor_count != 132
+    ):
+        pytest.skip("validated on H100 Triton 3.6")
+    from .accuracy_utils import gems_assert_close
+
+    for trans in (False, True):
+        a = torch.randn(
+            (16, 1025, 64) if trans else (1025, 16, 64), device=flag_gems.device
+        )
+        if trans:
+            a = a.transpose(0, 1)
+        w = torch.randn((1025, 1, 64), device=a.device)
+        w = torch.nn.Parameter(w)
+        assert try_train_head_mul(a[:1023], w[:1023]) is None
+        for left, right in [(True, True), (False, True), (True, False)]:
+            a.requires_grad_(left)
+            w.requires_grad_(right)
+            y = flag_gems.mul(a, w)
+            ref = a * w
+            params = [v for v in (a, w) if v.requires_grad]
+            assert torch.equal(y, ref)
+            g = torch.randn((1025, 16, 128), device=a.device)[:, :, ::2]
+            for v, r in zip(
+                torch.autograd.grad(y, params, g), torch.autograd.grad(ref, params, g)
+            ):
+                gems_assert_close(v, r, torch.float32, reduce_dim=16)
