@@ -38,7 +38,7 @@ def diag_embed(x, offset=0, dim1=-2, dim2=-1):
         torch.is_grad_enabled()
         and isinstance(x, torch.Tensor)
         and x.requires_grad
-        and x.is_floating_point()
+        and (x.is_floating_point() or x.is_complex())
     ):
         from flag_gems.ops.diag_embed_backward import DiagEmbedFunction
 
@@ -75,7 +75,12 @@ def diag_embed(x, offset=0, dim1=-2, dim2=-1):
         # so copy the real and imaginary parts through separate real-dtype
         # launches. ``view_as_real`` views share the storage of ``x`` and the
         # diagonal view, so the two copies assemble the complex output.
-        x_real = torch.view_as_real(x)  # allow-torch-compute (storage view)
+        # ``resolve_conj`` first: ``view_as_real`` raises on an unresolved
+        # conjugate view (e.g. the result of ``x.conj()`` or ``x.mH``), while
+        # ATen accepts those inputs.
+        x_real = torch.view_as_real(  # allow-torch-compute (storage view)
+            x.resolve_conj()
+        )
         out_real = torch.view_as_real(  # allow-torch-compute (storage view)
             y_diagonal_view
         )
