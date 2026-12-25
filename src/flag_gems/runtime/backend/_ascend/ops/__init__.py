@@ -318,7 +318,6 @@ from .groupnorm import group_norm, group_norm_backward
 from .gru import gru, gru_data
 from .gt_scalar import gt_scalar
 from .gt_scalar_ import gt_scalar_
-from .gt_tensor_ import gt_tensor_
 from .hadamard_transform import hadamard_transform  # noqa: F401
 from .hamming_window import (
     hamming_window,
@@ -934,7 +933,6 @@ __all__ = [
     "gru_data",
     "gt_scalar",
     "gt_scalar_",
-    "gt_tensor_",
     "hadamard_transform",
     "hamming_window",
     "hamming_window_periodic",
