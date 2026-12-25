@@ -29,10 +29,8 @@ logger = logging.getLogger(__name__)
 
 
 def _prepare_arange_args(start, end, step, dtype):
+    integer_args = all(isinstance(v, (int, torch.SymInt)) for v in (start, end, step))
     if dtype is None:
-        integer_args = all(
-            isinstance(v, (int, torch.SymInt)) for v in (start, end, step)
-        )
         dtype = torch.int64 if integer_args else torch.get_default_dtype()
     if dtype not in (
         torch.uint8,
@@ -53,9 +51,15 @@ def _prepare_arange_args(start, end, step, dtype):
         raise RuntimeError("unsupported non-finite range")
     if (dstep > 0 and dend < dstart) or (dstep < 0 and dend > dstart):
         raise RuntimeError("upper bound and lower bound inconsistent with step sign")
-    # RangeUtils.h computes every non-int64 length in double, even when the
-    # original Scalar values are Python integers. Cast before subtracting.
-    if dtype == torch.int64:
+    # RangeUtils.h takes the length of an int64 range in int64 arithmetic only
+    # when start, end and step are all integer scalars (a bool is not one), and
+    # every other length in double, even when the Scalar values are integers.
+    # A fractional bound is cut off only where ATen forms the values.
+    integer_length = dtype == torch.int64 and not any(
+        isinstance(v, bool) or not isinstance(v, (int, torch.SymInt))
+        for v in (start, end, step)
+    )
+    if integer_length:
         start, end, step = int(start), int(end), int(step)
         if step == 0:
             raise RuntimeError("step must be nonzero")
@@ -69,7 +73,9 @@ def _prepare_arange_args(start, end, step, dtype):
     else:
         start, step = int(start), int(step)
         info = torch.iinfo(torch.int64)
-        checked = (start, end, step) if dtype == torch.int64 else (start, step)
+        # ATen converts end to int64 only for the integer length of an int64
+        # range; start and step are converted wherever the output is integral.
+        checked = (start, end, step) if integer_length else (start, step)
         if any(value < info.min or value > info.max for value in checked):
             raise RuntimeError(
                 "arange scalar cannot be converted to int64 without overflow"
