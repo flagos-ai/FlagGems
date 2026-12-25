@@ -43,6 +43,18 @@ def test__batch_norm_impl_index(shape, dtype, affine):
     ref_running_mean = utils.to_reference(running_mean, True)
     ref_running_var = utils.to_reference(running_var, True)
 
+    if flag_gems.vendor_name == "kunlunxin" and not utils.TO_CPU:
+        # XPU's native _batch_norm_impl_index updates running_var with the
+        # biased variance, while ATen's CPU/CUDA contract and the FlagGems
+        # vendor kernel use the unbiased estimate (count / (count - 1)).
+        # Evaluate the reference on CPU in fp64 on Kunlunxin, as the
+        # --ref cpu lane does.
+        ref_inp = inp.cpu().to(torch.float64)
+        ref_weight = weight.cpu().to(torch.float64) if affine else None
+        ref_bias = bias.cpu().to(torch.float64) if affine else None
+        ref_running_mean = running_mean.cpu().to(torch.float64)
+        ref_running_var = running_var.cpu().to(torch.float64)
+
     (
         ref_out,
         ref_save_mean,
