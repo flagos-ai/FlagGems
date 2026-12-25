@@ -204,6 +204,13 @@ class _Plan(NamedTuple):
         return triton.cdiv(m, self.bm) if grouped else 0
 
     def descriptor_stride(self, k):
+        # At K=5120 one descriptor index per row removes the residual
+        # byte offset from indexed loads and keeps bounds in row units.
+        if k == 5120 and self.algorithm in (
+            _Algorithm.WS_RECT,
+            _Algorithm.WS_TRANSPOSED,
+        ):
+            return k
         if self.algorithm == _Algorithm.WS_WIDE and self.bm == 256:
             return k if k == 8192 and not self.long_k else 1024
         return 1 << (k.bit_length() - 1)
@@ -1929,12 +1936,24 @@ def _ws_transposed_epilogue():
     return "\n".join(code)
 
 
-def _ws_rect_large_epilogue():
+def _ws_rect_large_epilogue(m, n):
     code = [".Lout${:uid}:"]
+    if m % 256:
+        # Both consumer phases enter at .Lout. C is tile-relative, SA is global.
+        code += [
+            f"s_mul_i32 s18, s47, {2*n}",
+            "s_mov_b64 s[12:13], s[98:99]",
+            f"s_mov_b32 s14, {4*m}",
+        ]
     for q in range(12):
         code.append(f"global_load_dword v{136+q}, v250, s[96:97] offset:{64*q}")
     for t in range(8):
-        code.append(f"global_load_dword v{152+t}, v251, s[98:99] offset:{16*t}")
+        if m % 256:
+            code.append(
+                f"buffer_load_dword v{152+t}, v251, s[12:15], 0 offen offset:{16*t}"
+            )
+        else:
+            code.append(f"global_load_dword v{152+t}, v251, s[98:99] offset:{16*t}")
     code.append("s_waitcnt vmcnt(0)")
     return "\n".join(code)
 
@@ -2042,7 +2061,7 @@ def _asm_program(m, n, k, plan, writeback_flags=False):
         or plan.narrow_deep
         or (a == _Algorithm.WS_RECT and bm == 128)
     )
-    if bounded:
+    if bounded or (a == _Algorithm.WS_RECT and bm == 256 and m % bm):
         code.append("s_mov_b32 s47, s14")
     _expand_mainloop(code, schedule, plan, n, m)
     if bounded:
@@ -2050,7 +2069,7 @@ def _asm_program(m, n, k, plan, writeback_flags=False):
     if a == _Algorithm.WS_TRANSPOSED:
         code.append(_ws_transposed_epilogue())
     elif a == _Algorithm.WS_RECT and bm == 256:
-        code.append(_ws_rect_large_epilogue())
+        code.append(_ws_rect_large_epilogue(m, n))
     elif a == _Algorithm.WS_WIDE:
         cached = (bm == 256 and not plan.long_k) or writeback_flags
         code.append(_asm_epilogue(bm, cached, compiler_store))
@@ -3113,11 +3132,11 @@ def _shape_supported(plan, m, n, k):
     if k % 256:
         return False
     if a == _Algorithm.WS_RECT and bm == 256:
-        return m % bm == 0 and n % bn == 0 and k == 5120
+        return n % bn == 0 and k == 5120
     if n % 256:
         return False
     if a == _Algorithm.WS_RECT:
-        return k == 8192
+        return k in (5120, 8192)
     if a == _Algorithm.WS_DEEP:
         return k in ((5120, 8192) if plan.narrow_deep else (1280, 5120))
     if a == _Algorithm.WS_WIDE:
