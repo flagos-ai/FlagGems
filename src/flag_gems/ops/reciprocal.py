@@ -56,10 +56,15 @@ def reciprocal_complex_func(ar, ai):
     by_real = tl.abs(a) >= tl.abs(b)
     ratio = tl.where(by_real, b / a, a / b)
     denominator = tl.where(by_real, a + b * ratio, b + a * ratio)
-    return (
-        tl.where(by_real, 1.0, ratio) / denominator,
-        tl.where(by_real, -ratio, -1.0) / denominator,
-    )
+    real = tl.where(by_real, 1.0, ratio) / denominator
+    imag = tl.where(by_real, -ratio, -1.0) / denominator
+    # 1 / (0 + 0j) is an infinity with an undefined phase. ATen divides 1 and 0
+    # by |a| and |b| there, with |x| taken as ``x < 0 ? -x : x``, so that a
+    # negative zero keeps its sign; the formulas above give NaN twice.
+    zero = (a == 0.0) & (b == 0.0)
+    real = tl.where(zero, 1.0 / tl.where(a < 0, -a, a), real)
+    imag = tl.where(zero, 0.0 / tl.where(b < 0, -b, b), imag)
+    return real, imag
 
 
 @pointwise_dynamic(

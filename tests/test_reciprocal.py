@@ -255,6 +255,23 @@ def test_reciprocal_complex(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
+@pytest.mark.reciprocal
+@pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
+def test_reciprocal_complex_zero(dtype):
+    """The reciprocal of a complex zero is an infinity with an undefined phase, as for ATen."""
+    pair = {torch.complex64: torch.float32, torch.complex128: torch.float64}[dtype]
+    inp = torch.complex(
+        torch.tensor([0.0, 1.0, 0.0, -0.5], dtype=pair, device=flag_gems.device),
+        torch.tensor([0.0, 0.0, 2.0, 0.0], dtype=pair, device=flag_gems.device),
+    )
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch.reciprocal(ref_inp)
+    res_out = flag_gems.reciprocal(inp)
+
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
 @pytest.mark.reciprocal_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
