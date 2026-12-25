@@ -63,13 +63,16 @@ def _tile(n):
 
 
 @triton.jit
-def _vm_bwd_coefficients(gv, gm, N, correction: tl.constexpr, ACC64: tl.constexpr):
+def _vm_bwd_coefficients(
+    gv, gm, N, NVAR, correction: tl.constexpr, ACC64: tl.constexpr
+):
     # An untyped Python float argument would round correction to fp32 at launch.
     dtype: tl.constexpr = tl.float64 if ACC64 else tl.float32
     gv = gv.to(dtype)
     gm = gm.to(dtype)
     n = tl.full((), N, dtype)
-    dof = n - tl.full((), correction, dtype)
+    nvar = tl.full((), NVAR, dtype)
+    dof = nvar - tl.full((), correction, dtype)
     return gv, (2.0 * gv) / dof, gm / n
 
 
@@ -80,6 +83,7 @@ def _vm_bwd_row_kernel(
     gv_ptr,
     gm_ptr,
     N,
+    NVAR,
     NROWS,
     correction: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -107,7 +111,7 @@ def _vm_bwd_row_kernel(
             base = row * N
 
         gv, a, c0 = _vm_bwd_coefficients(
-            tl.load(gv_ptr + row), tl.load(gm_ptr + row), N, correction, ACC64
+            tl.load(gv_ptr + row), tl.load(gm_ptr + row), N, NVAR, correction, ACC64
         )
 
         if EXACT:
@@ -149,6 +153,7 @@ def _vm_bwd_gen_kernel(
     gv_ptr,
     gm_ptr,
     N,
+    NVAR,
     NGROUPS,
     correction: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -168,7 +173,7 @@ def _vm_bwd_gen_kernel(
 
     for j in tl.range(pid, NGROUPS, num_progs):
         gv, a, c0 = _vm_bwd_coefficients(
-            tl.load(gv_ptr + j), tl.load(gm_ptr + j), N, correction, ACC64
+            tl.load(gv_ptr + j), tl.load(gm_ptr + j), N, NVAR, correction, ACC64
         )
 
         # Flat offset of this group's first element. KEEP_SHAPE/KEEP_STRIDE are
@@ -232,18 +237,29 @@ def var_mean_backward(
     ndim = x.ndim
     shape = list(x.shape)
 
+    nvar = None
     if ndim == 0 or dim is None:
         red = list(range(ndim))
+        full_reduction = dim is None
     elif isinstance(dim, int):
         red = [dim % ndim]
+        full_reduction = False
     else:
         red = sorted({int(d) % ndim for d in dim})
+        if len(red) == 0:
+            # ATen treats an empty dim sequence as a full reduction forward but
+            # its backward divides the variance term by ``1 - correction``
+            # (unit reduction extent) while the mean term divides by numel.
+            red = list(range(ndim))
+            nvar = 1
+        full_reduction = False
     red_set = set(red)
     keep = [d for d in range(ndim) if d not in red_set]
 
     N = 1
     for d in red:
         N *= shape[d]
+    nvar_val = N if nvar is None else nvar
 
     out = torch.empty_like(x)
     if out.numel() == 0:
@@ -266,7 +282,7 @@ def var_mean_backward(
     # ``grad_var * where(x == mean, nan, inf)`` without the mean term. An explicit
     # ``dim`` instead keeps the regular formula with the signed infinities that
     # IEEE division by a non-positive denominator produces.
-    degen = dim is None and (N - corr) <= 0
+    degen = full_reduction and (nvar_val - corr) <= 0
 
     # The general kernel walks the input *and* writes the output with ``x``'s
     # strides, which is only valid when ``empty_like`` reproduced that exact
@@ -292,6 +308,7 @@ def var_mean_backward(
             gv,
             gm,
             N,
+            nvar_val,
             rows,
             corr,
             BLOCK_K=block,
@@ -317,6 +334,7 @@ def var_mean_backward(
         gv,
         gm,
         N,
+        nvar_val,
         groups,
         corr,
         BLOCK_K=_tile(N) if N <= 1024 else 1024,

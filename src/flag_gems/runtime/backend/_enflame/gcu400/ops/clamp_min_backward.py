@@ -117,7 +117,7 @@ def clamp_min_backward(grad_output, self, min_value):
         return out
     # Bound rounded to element dtype on host (ATen parity); integer scalars
     # would otherwise be specialized to compile-time constants by Triton.
-    min_value = torch.tensor(min_value, dtype=x.dtype).item()
+    min_value = torch.tensor(min_value, dtype=x.dtype, device="cpu").item()
     if x.dtype.is_floating_point:
         block, num_warps = _choose_cfg(n, x.element_size())
     else:
@@ -153,8 +153,8 @@ def clamp_minmax_backward(grad_output, self, min_value, max_value):
     n = out.numel()
     if n == 0:
         return out
-    min_value = torch.tensor(min_value, dtype=x.dtype).item()
-    max_value = torch.tensor(max_value, dtype=x.dtype).item()
+    min_value = torch.tensor(min_value, dtype=x.dtype, device="cpu").item()
+    max_value = torch.tensor(max_value, dtype=x.dtype, device="cpu").item()
     if x.dtype.is_floating_point:
         block, num_warps = _choose_cfg(n, x.element_size())
     else:

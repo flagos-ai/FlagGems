@@ -20,9 +20,10 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.pow import (
+    _dense_pow_tensor_gradients,
     _DensePowBackwardPlan,
+    linear_offset,
     scalar_tensor_gradient,
-    sum_to_shape,
     tensor_scalar_gradient,
     tensor_tensor_base_gradient,
     tensor_tensor_exponent_gradient,
@@ -38,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 NUM_SIPS = 24
 INT32_MAX = torch.iinfo(torch.int32).max
+_MAX_GRID_X = 65535
 _LN2 = 0.6931471805599453
 # Integer-split threshold for tensor^scalar fp32: |n| <= 8 validated bad=0
 # against torch native (16.7M randn, rtol 1.3e-6); |n| >= 100 diverges because
@@ -663,6 +665,109 @@ def _pow_scalar_raw(A, exponent):
     return _pow_scalar_base(a_s, exponent)
 
 
+@triton.jit(do_not_specialize=["NROWS"])
+def _sum_broadcast_gsl(
+    G,
+    OUT,
+    NROWS,
+    N: tl.constexpr,
+    OSH: tl.constexpr,
+    OSTR: tl.constexpr,
+    RSH: tl.constexpr,
+    RSTR: tl.constexpr,
+    B: tl.constexpr,
+):
+    # Grid-stride form of the shared _sum_broadcast: its launch uses
+    # grid=(prod(OSH),) which exceeds the GCU400 grid.x cap of 65535.
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    dtype: tl.constexpr = tl.float64 if G.dtype.element_ty == tl.float64 else tl.float32
+    cols = tl.arange(0, B)
+    for row in tl.range(pid, NROWS, num_progs):
+        base = linear_offset(row, OSH, OSTR)
+        acc = tl.full((B,), 0, dtype)
+        for start in range(tl.cdiv(N, B)):
+            col = start * B + cols
+            off = base + linear_offset(col, RSH, RSTR)
+            value = tl.load(G + off, col < N, other=0).to(dtype)
+            acc += value
+        tl.store(OUT + row, tl.sum(acc, 0))
+
+
+def _sum_to_shape_grid_safe(grad, shape):
+    shape = tuple(shape)
+    if tuple(grad.shape) == shape:
+        return grad
+    expanded = (1,) * (grad.ndim - len(shape)) + shape
+    dims = tuple(
+        (i for i in range(grad.ndim) if expanded[i] == 1 and grad.shape[i] != 1)
+    )
+    outer = tuple((i for i in range(grad.ndim) if i not in dims))
+    osh = tuple((grad.shape[i] for i in outer))
+    rsh = tuple((grad.shape[i] for i in dims))
+    out = torch.empty(shape, dtype=grad.dtype, device=grad.device)
+    if out.numel():
+        nrows = math.prod(osh)
+        grid = (min(nrows, _MAX_GRID_X),)
+        with torch_device_fn.device(grad.device):
+            _sum_broadcast_gsl[grid](
+                grad,
+                out,
+                nrows,
+                math.prod(rsh),
+                osh,
+                tuple((grad.stride(i) for i in outer)),
+                rsh,
+                tuple((grad.stride(i) for i in dims)),
+                256,
+            )
+    return out
+
+
+class _GcuDensePowBackwardPlan(_DensePowBackwardPlan):
+    """Dense plan whose broadcast-sum reduction stays within grid.x <= 65535.
+
+    The shared plan launches ``_sum_broadcast`` with ``grid=(width, 1, 1)``,
+    which exceeds the GCU400 grid.x cap of 65535 for wide rows such as
+    ``x=(2, 65536)``.  The pointwise gradient kernel is unchanged; only the
+    reduction over rows uses the grid-stride variant.
+    """
+
+    def run(self, x, exponent, result, grad):
+        dx = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+        de = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+        args = (x, exponent, result, grad, dx, de)
+        key = tuple(t.data_ptr() & 15 for t in args)
+        launch = self.pointwise.get(key)
+        if launch is None:
+            grid = (triton.cdiv(self.n, 1024), 1, 1)
+            compiled = _dense_pow_tensor_gradients[grid](
+                *args, self.n, self.width, 1024
+            )
+            launch = compiled[grid]
+            if len(self.pointwise) >= 16:
+                self.pointwise.clear()
+            self.pointwise[key] = launch
+        else:
+            launch(*args, self.n, self.width, 1024)
+        if self.height == 1:
+            return dx, de.view(self.exp_shape)
+        reduced = torch.empty(self.exp_shape, dtype=self.dtype, device=self.device)
+        grid = (min(self.width, _MAX_GRID_X),)
+        _sum_broadcast_gsl[grid](
+            de,
+            reduced,
+            self.width,
+            self.height,
+            (self.width,),
+            (1,),
+            (self.height,),
+            (self.width,),
+            256,
+        )
+        return dx, reduced
+
+
 class _PowTensorTensor(torch.autograd.Function):
 
     @staticmethod
@@ -682,7 +787,7 @@ class _PowTensorTensor(torch.autograd.Function):
             and exponent.is_contiguous()
             and result.is_contiguous()
         ):
-            ctx.dense_plan = _DensePowBackwardPlan(x, exponent, result)
+            ctx.dense_plan = _GcuDensePowBackwardPlan(x, exponent, result)
         return result
 
     @staticmethod
@@ -695,12 +800,15 @@ class _PowTensorTensor(torch.autograd.Function):
                 return values
         if not need_exponent:
             dx = tensor_tensor_base_gradient(x, exponent, grad)
-            return sum_to_shape(dx, x.shape), None
+            return _sum_to_shape_grid_safe(dx, x.shape), None
         if not need_x:
             de = tensor_tensor_exponent_gradient(x, exponent, result, grad)
-            return None, sum_to_shape(de, exponent.shape)
+            return None, _sum_to_shape_grid_safe(de, exponent.shape)
         dx, de = tensor_tensor_gradient(x, exponent, result, grad)
-        return (sum_to_shape(dx, x.shape), sum_to_shape(de, exponent.shape))
+        return (
+            _sum_to_shape_grid_safe(dx, x.shape),
+            _sum_to_shape_grid_safe(de, exponent.shape),
+        )
 
 
 class _PowTensorScalar(torch.autograd.Function):

@@ -26,10 +26,12 @@ from flag_gems.utils.index_autograd import _overwrite_rows, index_autograd
 from flag_gems.utils.kernel_utils import PreparedLaunch as Launch
 
 from ._unsafe_masked_index_put_accumulate import (
+    _MAX_INDEX_DIMS,
     _as_int32_indices,
     indexed,
     reduce_values,
 )
+from .unsafe_index import _unsafe_index_forward_impl
 
 logger = logging.getLogger(__name__)
 
@@ -462,7 +464,28 @@ def prepare_index(inputs, p, slots):
     return backward
 
 
+def _wide_index_grads(grad_output, indices, values_shape, accumulate):
+    """Backward for more index tensors than ``indexed`` can pack.
+
+    ``indexed()`` packs at most ``_MAX_INDEX_DIMS`` pointer slots, so a valid
+    rank-9 input with nine index tensors raises there.  The code-generated
+    ``unsafe_index_put`` / ``unsafe_index`` kernels take one pointer per index
+    and have no such limit, so route those cases through them.
+    """
+    if accumulate:
+        dx = grad_output
+    else:
+        dx = grad_output.clone()
+        zero = torch.zeros((), dtype=grad_output.dtype, device=grad_output.device)
+        unsafe_index_put_impl(dx, list(indices), zero, False)
+    dv = _unsafe_index_forward_impl(grad_output, list(indices))
+    return (dx, reduce_values(dv, values_shape))
+
+
 def _put_grads(grad_output, self, indices, values_shape, accumulate):
+    non_none = sum(index is not None for index in indices)
+    if non_none > _MAX_INDEX_DIMS:
+        return _wide_index_grads(grad_output, indices, values_shape, accumulate)
     dx = grad_output if accumulate else indexed(grad_output, self, indices, 2)
     dv = indexed(grad_output, self, indices, 0)
     return (dx, reduce_values(dv, values_shape))
