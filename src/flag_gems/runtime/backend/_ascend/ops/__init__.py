@@ -88,6 +88,7 @@ from .attention import (  # noqa: F401
     scaled_dot_product_attention_backward,
     scaled_dot_product_attention_forward,
 )
+from .avg_pool3d import avg_pool3d
 from .avg_pool3d_backward import avg_pool3d_backward
 from .baddbmm import baddbmm
 from .batch_norm_backward_elemt import batch_norm_backward_elemt
@@ -709,6 +710,7 @@ __all__ = [
     "asin_",
     "atan2_",
     "atanh_",
+    "avg_pool3d",
     "avg_pool3d_backward",
     "baddbmm",
     "batch_norm_backward_elemt",
