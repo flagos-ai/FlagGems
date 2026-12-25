@@ -19405,6 +19405,19 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: remainder_backward
+  description: Computes the input gradients of remainder through the autograd
+    of its Tensor and Scalar overloads.
+  for:
+  - remainder.Tensor
+  - remainder.Scalar
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: remainder_scalar
   description: 'Computes Python''s modulus operation entrywise. The result has the
     same sign
@@ -21406,6 +21419,17 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: sinc_backward
+  description: Backward of sinc with double backward support.
+  for:
+  - sinc
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: sinh
   description: 'Computes the hyperbolic sine (e^x - e^{-x}) / 2 element-wise.
 

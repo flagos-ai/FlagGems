@@ -224,18 +224,34 @@ def scan_then_fan(inp, out, A, B, C, dtype):
 
 
 def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
-    assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
-    dim = dim % inp.ndim
+    is_scalar = inp.ndim == 0
+    if is_scalar:
+        # PyTorch accepts dim 0 and -1 for a 0-D input and returns a 0-D result.
+        if dim not in (0, -1):
+            raise IndexError(
+                "Dimension out of range (expected to be in range of [-1, 0], "
+                f"but got {dim})"
+            )
+        dim = 0
+        # Scan the equivalent single-element 1-D view, then view the result
+        # back as 0-D below.
+        inp = inp.reshape(1)
+    else:
+        assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
+        dim = dim % inp.ndim
     inp = inp.contiguous()
     if dtype is None:
         dtype = inp.dtype
         if is_integer_dtype(dtype) or is_boolean_dtype(dtype):
             dtype = torch.int64
+    scalar_out = out
     if out is None:
         out = torch.empty_like(inp, dtype=dtype)
+    elif is_scalar:
+        out = out.reshape(1)
 
     if inp.numel() == 0:
-        return out
+        return out.reshape(()) if is_scalar else out
 
     shape = inp.shape
     M = 1
@@ -252,6 +268,8 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
     else:  # col scan
         scan_then_fan(inp, out, M, N, K, compute_dtype)
 
+    if is_scalar:
+        return scalar_out if scalar_out is not None else out.reshape(())
     return out
 
 

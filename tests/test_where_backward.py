@@ -458,10 +458,14 @@ def test_where_backward_transposed_operand_values(dtype):
     previous_registrar = getattr(flag_gems, "current_work_registrar", None)
     try:
         flag_gems.only_enable(lib=lib, include=["where_self"])
-        # ``requires_grad_`` on the transposed tensor preserves its strides, so
-        # the backward really sees a non-contiguous operand of shape (7, 5).
         leaf_self = self_t.detach().clone().requires_grad_(True)
-        leaf_other = other.detach().clone().requires_grad_(True)
+        # On Ascend, cloning this BF16 transpose produces a contiguous tensor
+        # with strides (5, 1). Detach alone keeps (1, 7), so backward sees the
+        # non-contiguous operand this test is meant to exercise.
+        leaf_other = other.detach()
+        if flag_gems.vendor_name != "ascend" or dtype != torch.bfloat16:
+            leaf_other = leaf_other.clone()
+        leaf_other.requires_grad_(True)
         out = torch.where(cond, leaf_self, leaf_other)
         _check_where_grad_fn(out)
         res_self, res_other = torch.autograd.grad(out, (leaf_self, leaf_other), grad)

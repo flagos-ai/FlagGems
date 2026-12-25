@@ -20,6 +20,9 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
+from .contiguous import contiguous as _contiguous
+from .nonzero import nonzero as _nonzero
+
 logger = logging.getLogger(__name__)
 
 # Element budget for the single-launch path.  Above it the three-kernel
@@ -31,6 +34,21 @@ _SP_MAX = 8192
 _BLOCK = 8192
 # Widest exclusive scan the single-program scan kernel will run.
 _SCAN_MAX = 32768
+
+# Element budget above which the compaction is done by *gathering* through the
+# mask's index list instead of scattering.  A discrete store costs ~1.3 us per
+# element on this device (a scattered 16.7M-lane write measured 14.1 ms while
+# the same bytes moved contiguously take ~0.1 ms), whereas a monotonic discrete
+# *load* runs at >100 GB/s, so past a few tens of thousands of lanes
+# "materialise the indices, then gather" wins.  Below the crossover the scatter
+# pipeline is cheaper because it never touches an index buffer.  Measured on
+# P800 at density ~0.62 (gems ms, park -> gather):
+#   fp32  32K::0.066->0.107  64K::0.087->0.110  128K::0.152->0.114
+#         256K::0.274->0.139  1M::0.975->0.280  16.7M::13.4(+index) -> 3.44
+#   bf16  64K::0.096->0.113  128K::0.173->0.119  1M::1.071->0.221
+# so the crossover sits between 64K and 128K.
+_GATHER_MIN = 1 << 17
+_GATHER_BLOCK = 8192
 
 
 @libentry()
@@ -131,19 +149,69 @@ def _msb_write_kernel(
     tl.store(out_ptr + tl.where(active, pos, SCRATCH + offs), g)
 
 
-def _flat_contiguous(t):
-    """Flat, contiguous view of ``t`` without leaving the device.
+@libentry()
+@triton.jit
+def _msb_gather_kernel(
+    idx_ptr,
+    grad_ptr,
+    out_ptr,
+    NNZ: tl.constexpr,
+    IDX_STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Compact by gather: ``out[j] = grad[idx[j]]`` for ``j < NNZ``.
 
-    Non-contiguous inputs are materialised through ``aten::_copy_from``, the
-    layout-transfer primitive already used elsewhere in this backend; the gems
-    ``Tensor.contiguous()`` path is deliberately avoided because on a strided
-    *source* it has been observed to wedge the card.
+    ``idx`` points at column 0 of the ``(nnz, 2)`` int64 coordinate tensor from
+    ``nonzero(mask.view(-1, 1))``, hence the stride-2 read.  Store and index
+    read are both contiguous/monotonic; only the value load is discrete, and a
+    monotonic discrete load is ~40x faster than a discrete store here (see
+    ``_GATHER_MIN``).  The rest of ``out`` is left as the caller's zeros.
+    """
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    valid = offs < NNZ
+    src = tl.load(idx_ptr + offs * IDX_STRIDE, mask=valid, other=0)
+    g = tl.load(grad_ptr + src, mask=valid)
+    tl.store(out_ptr + offs, g, mask=valid)
+
+
+def _gather_compact(grad_flat, mask_flat, numel, dtype, device):
+    """``grad_flat.masked_select(mask_flat)`` zero-padded to ``numel``, by gather.
+
+    The index list comes from the backend's own ``nonzero``.  It is fed a
+    ``(n, 1)`` view rather than the flat mask on purpose: the 1-D fast path of
+    ``nonzero`` currently emits interleaved coordinates (see
+    ``harness/solution/masked_scatter_backward/solution.md``), and only the
+    row coordinate of the 2-D result is needed.
+    """
+    out = torch.zeros(numel, dtype=dtype, device=device)
+    if mask_flat.numel():
+        coords = _nonzero(mask_flat.view(-1, 1))
+        if coords.numel():
+            col = coords[:, 0]
+            nnz = min(col.numel(), numel)
+            _msb_gather_kernel[(triton.cdiv(nnz, _GATHER_BLOCK),)](
+                col,
+                grad_flat,
+                out,
+                NNZ=nnz,
+                IDX_STRIDE=col.stride(0),
+                BLOCK=_GATHER_BLOCK,
+            )
+    return out
+
+
+def _flat_contiguous(t):
+    """Flat, contiguous view of ``t``, on device, via the backend copy kernel.
+
+    Non-contiguous inputs (transposed views, broadcast/stride-0 operands from
+    ``broadcast_tensors``) are materialised with the backend's own
+    ``contiguous``, i.e. ``empty_like`` + the Triton ``copy_`` kernel, so the
+    normalisation never drops into a torch-side layout op.
     """
     if t.is_contiguous():
         return t.reshape(-1)
-    dst = torch.empty(t.shape, dtype=t.dtype, device=t.device)
-    torch.ops.aten._copy_from(t, dst)
-    return dst.reshape(-1)
+    return _contiguous(t).reshape(-1)
 
 
 def masked_scatter_backward(grad_output, mask, sizes):
@@ -176,6 +244,11 @@ def masked_scatter_backward(grad_output, mask, sizes):
         return torch.zeros(numel, dtype=dtype, device=device).view(sizes)
 
     with torch_device_fn.device(device):
+        if numel >= _GATHER_MIN and not dtype.is_complex:
+            return _gather_compact(grad_flat, mask_flat, numel, dtype, device).view(
+                sizes
+            )
+
         if max(n, numel) <= _SP_MAX:
             block = max(64, triton.next_power_of_2(max(n, numel)))
             out = torch.zeros(numel + block, dtype=dtype, device=device)
