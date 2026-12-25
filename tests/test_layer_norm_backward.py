@@ -485,7 +485,13 @@ def test_empty_normalized_dimension(dtype, shape, normalized, affine, mask):
     b = torch.empty_like(w) if affine else None
     # Vendor libraries differ on empty dimensions and missing affine tensors.
     # Keep the full case matrix and compare against native CPU semantics there.
-    reference_x = x.cpu() if flag_gems.vendor_name in ("mthreads", "ascend") else x
+    use_cpu_reference = flag_gems.vendor_name in (
+        "mthreads",
+        "ascend",
+        "kunlunxin",
+        "enflame",
+    )
+    reference_x = x.cpu() if use_cpu_reference else x
     reference_w = w.to(reference_x.device) if w is not None else None
     reference_b = b.to(reference_x.device) if b is not None else None
     grad, mean, rstd = torch.ops.aten.native_layer_norm(
@@ -526,7 +532,7 @@ def test_empty_normalized_dimension(dtype, shape, normalized, affine, mask):
             else:
                 assert got.shape == ref.shape and got.dtype == ref.dtype
                 assert got.device == ref.device and got.is_contiguous()
-                torch.testing.assert_close(got, ref, atol=0, rtol=0)
+                utils.gems_assert_equal(got, ref)
 
 
 @pytest.mark.layer_norm_backward

@@ -25,6 +25,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import contiguous_cast
 
 logger = logging.getLogger(__name__)
 
@@ -472,7 +473,6 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
         return generic_forward(input, normalized_shape, weight, bias, eps)
     if input.numel() == 0:
         from flag_gems.ops.layernorm import layer_norm as generic_forward
-        from flag_gems.utils.reduction_helpers import contiguous_cast
 
         y, mean, rstd = generic_forward(input, normalized_shape, weight, bias, eps)
         return (
@@ -563,12 +563,14 @@ def layer_norm_backward(
     if output_mask is None:
         output_mask = (True, weight is not None, bias is not None)
 
-    grad_out = grad_out.contiguous()
-    input = input.contiguous()
-    mean = mean.contiguous()
-    rstd = rstd.contiguous()
-    weight = None if weight is None else weight.contiguous()
-    bias = None if bias is None else bias.contiguous()
+    # Retain the dense kernel ABI, using the shared copy provider for
+    # strided inputs instead of dispatched native clone operations.
+    grad_out = contiguous_cast(grad_out)
+    input = contiguous_cast(input)
+    mean = contiguous_cast(mean)
+    rstd = contiguous_cast(rstd)
+    weight = None if weight is None else contiguous_cast(weight)
+    bias = None if bias is None else contiguous_cast(bias)
 
     N = math.prod(normalized_shape)
     M = input.numel() // N
