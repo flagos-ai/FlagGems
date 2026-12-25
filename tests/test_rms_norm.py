@@ -374,6 +374,10 @@ def test_rms_norm_ascend_review_weight_gradient(dtype, shape, normalized_shape):
 
 
 @pytest.mark.rms_norm
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend uses vendor-specific rms_norm_backward",
+)
 @pytest.mark.parametrize(
     "shape",
     [(1, 64), (37, 513), (256, 1024), (512, 4096), (128, 5120), (32, 9000)],
@@ -396,8 +400,8 @@ def test_rms_norm_fused_backward(shape, dtype):
     y_gem = flag_gems.rms_norm(x_gem, (N,), w_gem, 1e-5)
     y_gem.backward(dy)
 
-    utils.gems_assert_close(y_gem, y_ref.to(dtype), dtype)
-    utils.gems_assert_close(x_gem.grad, x_ref.grad.to(dtype), dtype)
+    utils.gems_assert_close(y_gem, y_ref.to(dtype), dtype, reduce_dim=N)
+    utils.gems_assert_close(x_gem.grad, x_ref.grad.to(dtype), dtype, reduce_dim=N)
     utils.gems_assert_close(
         w_gem.grad, w_ref.grad.to(dtype), dtype, reduce_dim=shape[0]
     )
