@@ -606,6 +606,11 @@ def test_upsample_nearest2d_backward_preserves_fp64(variant):
 @pytest.mark.parametrize("case", CASES + SCALE_CASES)
 @pytest.mark.parametrize("layout", ["contiguous", "channels_last", "strided"])
 def test_upsample_nearest2d_backward_uint8(variant, case, layout):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device aten::upsample_nearest2d_backward has no uint8 kernel "
+            "(NotImplementedError 'Byte'); the FlagGems kernel passes with the CPU reference"
+        )
     shape, size, sh, sw = case
     grad_output = _tensor((*shape[:2], *size), torch.uint8, layout)
     output = _tensor(shape, torch.uint8, layout)

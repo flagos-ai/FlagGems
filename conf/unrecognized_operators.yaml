@@ -4754,6 +4754,21 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: values_coo
+  description: >-
+    Internal Autograd bridge for ``aten::values`` on a sparse COO tensor.
+    Registered at the backend-specific Autograd key so a differentiable
+    ``values()`` view routes its VJP to the FlagGems ``values_backward``
+    kernel; non-COO layouts delegate to the captured native kernel.
+  for:
+  - values
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.6.0'
+
 - id: xor_scalar_
   description: Implementation of aten::__ixor__.Scalar, exported as flag_gems.xor_scalar_.
   for:
