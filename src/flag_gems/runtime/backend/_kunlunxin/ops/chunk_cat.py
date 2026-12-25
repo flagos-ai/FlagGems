@@ -18,6 +18,9 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops._chunk_cat import _chunk_cat_impl as _generic_chunk_cat
+from flag_gems.ops._chunk_cat import _storage_copy_suffices
+
 logger = logging.getLogger(__name__)
 
 _BLOCK_SIZE = 16384
@@ -287,6 +290,13 @@ def chunk_cat(tensors: List[torch.Tensor], dim: int, num_chunks: int) -> torch.T
         )
         for tensor in tensors
     ]
+    first = tensors[0]
+    equally_shaped = all(tensor.shape == first.shape for tensor in tensors)
+    if not equally_shaped or not _storage_copy_suffices(tensors, num_chunks):
+        # The kernels copy the storage as it is and give every tensor the chunk
+        # width of the first one.
+        return _generic_chunk_cat(tensors, dim, num_chunks)
+
     dim_size = tensors[0].shape[dim]
     chunk_size = (dim_size + num_chunks - 1) // num_chunks
     num_tensors = len(tensors)

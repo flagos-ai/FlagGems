@@ -438,6 +438,24 @@ def _chunk_cat_generic(
     return output
 
 
+_INT32_MAX = 2**31 - 1
+
+
+def _storage_copy_suffices(tensors: List[torch.Tensor], num_chunks: int) -> bool:
+    """Whether copying the storage as it is, on the current device and with
+    32-bit offsets, gives the values of ATen. The vendor copies ask this
+    before they launch their own kernels."""
+    first = tensors[0]
+    return (
+        not any(
+            tensor.is_complex() or tensor.is_conj() or tensor.is_neg()
+            for tensor in tensors
+        )
+        and first.device.index == torch_device_fn.current_device()
+        and num_chunks * sum(tensor.numel() for tensor in tensors) <= _INT32_MAX
+    )
+
+
 def chunk_cat(tensors: List[torch.Tensor], dim: int, num_chunks: int) -> torch.Tensor:
     """_chunk_cat operator."""
     logger.debug("GEMS _CHUNK_CAT")

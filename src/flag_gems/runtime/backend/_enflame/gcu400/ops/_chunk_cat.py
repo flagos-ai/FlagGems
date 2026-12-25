@@ -20,6 +20,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops._chunk_cat import _chunk_cat_impl as _generic_chunk_cat
+from flag_gems.ops._chunk_cat import _storage_copy_suffices
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -336,6 +338,9 @@ def _chunk_cat_impl(
         )
         for tensor in tensors
     ]
+    if not _storage_copy_suffices(tensors, num_chunks):
+        # The kernels copy the storage as it is.
+        return _generic_chunk_cat(tensors, dim, num_chunks)
 
     if len(tensors) == 1:
         return _chunk_cat_triton(tensors[0], dim, num_chunks)
