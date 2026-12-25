@@ -800,6 +800,31 @@ _ROW_MAX_BLOCK_W = 256
 _ROW_MAX_UNROLL_K = 96
 
 
+def _fp32_dot_tile(dtype, fp32_dot, block_m, block_k):
+    """Shrink a dot tile that this target cannot assemble for fp32 inputs.
+
+    An ``ieee`` ``tl.dot`` whose operands are already fp32 (i.e. the
+    ``FP32_DOT`` widening is a no-op-``.to``) is lowered through a
+    ``tops_cvt_v0_si8_to_v1_si8`` helper as soon as the tile reaches
+    ``BLOCK_M * BLOCK_K >= 4096`` (128x32 and 256x16 both fail, 64x64 and
+    128x16 both pass).  The device linker then rejects the call with
+    ``relocation R_DTU_ADDR16_LO_ICALL cannot be used against symbol ...;
+    recompile with -fPIC`` and the kernel never loads, so the fp32 projection
+    case of ``slow_conv_dilated2d`` could not run at all.  fp16/bf16 inputs
+    reach the same ``tl.dot`` through a real ``.to(tl.float32)`` cast, take a
+    different lowering path, and compile fine, so only fp32 is narrowed.
+    """
+    if not (fp32_dot and dtype == torch.float32):
+        return block_m, block_k
+    if block_m * block_k < 4096:
+        return block_m, block_k
+    if block_m > _MIN_TILE:
+        block_m //= 2
+    if block_m * block_k >= 4096:
+        block_k = max(_MIN_TILE, block_k // 2)
+    return block_m, block_k
+
+
 def _launch_dot16(x, weight, bias, out, dims, fp32_dot):
     """Host side of the implicit-GEMM dot path (1x1 projection and general dilated tile).
 
@@ -823,6 +848,7 @@ def _launch_dot16(x, weight, bias, out, dims, fp32_dot):
         block_co = _pow2(c_out, _MIN_TILE, 128)
         block_m = 128
         block_k = min(32, max(_MIN_TILE, triton.next_power_of_2(c_in)))
+        block_m, block_k = _fp32_dot_tile(x.dtype, fp32_dot, block_m, block_k)
         grid = (triton.cdiv(hw_out, block_m), n, triton.cdiv(c_out, block_co))
         _scd2d_fwd_pd0_kernel[grid](
             x,
@@ -858,6 +884,7 @@ def _launch_dot16(x, weight, bias, out, dims, fp32_dot):
     block_co, block_m, block_k, warps, ab_tiles = _tap_tile(
         False, c_out, hw_out * n, k_tot
     )
+    block_m, block_k = _fp32_dot_tile(x.dtype, fp32_dot, block_m, block_k)
     grid = (triton.cdiv(hw_out, block_m), n, triton.cdiv(c_out, block_co))
     _scd2d_fwd_kernel[grid](
         x,
@@ -1149,7 +1176,7 @@ def slow_conv_dilated2d(
     out=None,
 ):
     """Compute ``slow_conv_dilated2d``; see ``_run`` for the argument defaults."""
-    logger.debug("GEMS_ENFLAME SLOW_CONV_DILATED2D")
+    logger.debug("GEMS_ENFLAME_GCU400 SLOW_CONV_DILATED2D")
     return _run(self, weight, kernel_size, bias, stride, padding, dilation, out)
 
 
@@ -1171,7 +1198,7 @@ def slow_conv_dilated2d_out(
     an extra full-size device copy.  Registering the overload lets the kernel
     write the destination directly.
     """
-    logger.debug("GEMS_ENFLAME SLOW_CONV_DILATED2D_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SLOW_CONV_DILATED2D_OUT")
     return _run(self, weight, kernel_size, bias, stride, padding, dilation, out)
 
 

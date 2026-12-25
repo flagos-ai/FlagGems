@@ -325,12 +325,12 @@ class CopysignFunction(torch.autograd.Function):
 
 
 def copysign(input, other, *, out=None):
-    logger.debug("GEMS_ENFLAME COPYSIGN")
+    logger.debug("GEMS_ENFLAME_GCU400 COPYSIGN")
     if out is None and torch.is_grad_enabled() and input.requires_grad:
         return CopysignFunction.apply(input, other)
     return _copysign_forward(input, other, out=out)
 
 
 def copysign_out(input, other, *, out=None):
-    logger.debug("GEMS_ENFLAME COPYSIGN_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 COPYSIGN_OUT")
     return copysign(input, other, out=out)

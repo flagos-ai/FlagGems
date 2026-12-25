@@ -34,9 +34,13 @@ Two launches per call:
     costs no additional launch.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 def _block_for(n, lo=16, hi=64):
@@ -320,6 +324,7 @@ def _ctbc_bwd_input_reduce(
 
 
 def conv_tbc_backward(self, input, weight, bias, pad):
+    logger.debug("GEMS_METAX CONV_TBC_BACKWARD")
     grad_out = self
     x = input
     w = weight

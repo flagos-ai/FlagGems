@@ -14,11 +14,13 @@
 
 import inspect
 import itertools
+import os
 import random
 
 import numpy as np
 import pytest
 import torch
+import triton
 
 import flag_gems
 
@@ -85,10 +87,15 @@ FP8_W8A8_BLOCK_SCALE_BMM_SHAPES = [
     (2, 16, 32, 64),
     (4, 64, 64, 128),
     (2, 128, 128, 256),
+    (2, 4, 64, 512),
+    (2, 136, 128, 512),
+    (2, 272, 256, 512),
 ]
 
 
 def _is_fp8e4nv_supported():
+    if flag_gems.bmm_w8a8_fp8.__module__.endswith("_mthreads.ops.bmm_w8a8_fp8"):
+        return True
     if FP8_DTYPE is None:
         return False
     if flag_gems.vendor_name == "enflame":
@@ -211,7 +218,24 @@ def _dequant_b_fp8_per_nk_block(B_fp8, B_scale, block_n=128, block_k=128):
     reason="FP8 BMM W8A8 block-scale requires CUDA fp8e4nv support",
 )
 @pytest.mark.parametrize("batch, M, N, K", FP8_W8A8_BLOCK_SCALE_BMM_SHAPES)
-def test_bmm_w8a8_fp8(batch, M, N, K):
+@pytest.mark.parametrize(
+    "channel_wise",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                not flag_gems.bmm_w8a8_fp8.__module__.endswith(
+                    "_mthreads.ops.bmm_w8a8_fp8"
+                ),
+                reason="channel-wise FP8 BMM requires a registered implementation",
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize("use_out", [False, True])
+@pytest.mark.parametrize("column_major", [False, True])
+def test_bmm_w8a8_fp8(batch, M, N, K, channel_wise, use_out, column_major):
     if flag_gems.vendor_name == "enflame" and cfg.TO_CPU:
         pytest.skip(
             "enflame GCU with --ref cpu: the reference leg stays on device "
@@ -220,15 +244,262 @@ def test_bmm_w8a8_fp8(batch, M, N, K):
     torch.manual_seed(0)
     A = torch.randn((batch, M, K), dtype=torch.bfloat16, device=flag_gems.device)
     B = torch.randn((batch, K, N), dtype=torch.bfloat16, device=flag_gems.device)
-    A_fp8, A_scale = _quantize_a_fp8_per_mk_block(A)
-    B_fp8, B_scale = _quantize_b_fp8_per_nk_block(B)
-    A_dequant = _dequant_a_fp8_per_mk_block(A_fp8, A_scale)
-    B_dequant = _dequant_b_fp8_per_nk_block(B_fp8, B_scale)
+    block_m, block_n, block_k = (1, 1, K) if channel_wise else (128, 128, 128)
+    A_fp8, A_scale = _quantize_a_fp8_per_mk_block(A, block_m, block_k)
+    B_fp8, B_scale = _quantize_b_fp8_per_nk_block(B, block_n, block_k)
+    if column_major:
+        B_fp8 = B_fp8.transpose(1, 2).contiguous().transpose(1, 2)
+    A_dequant = _dequant_a_fp8_per_mk_block(A_fp8, A_scale, block_m, block_k)
+    B_dequant = _dequant_b_fp8_per_nk_block(B_fp8, B_scale, block_n, block_k)
 
-    ref_out = torch.bmm(A_dequant, B_dequant).to(torch.bfloat16)
-    res_out = flag_gems.bmm_w8a8_fp8(A_fp8, B_fp8, A_scale, B_scale)
+    ref_A = utils.to_reference(A_dequant)
+    ref_B = utils.to_reference(B_dequant)
+    ref_out = torch.bmm(ref_A, ref_B).to(torch.bfloat16)
+    out = torch.empty_like(ref_out, device=A_fp8.device) if use_out else None
+    res_out = flag_gems.bmm_w8a8_fp8(
+        A_fp8,
+        B_fp8,
+        A_scale,
+        B_scale,
+        block_size=(block_m, block_n, block_k),
+        out=out,
+    )
 
     utils.gems_assert_close(res_out, ref_out, torch.bfloat16, reduce_dim=K)
+
+
+@pytest.mark.bmm_w8a8_fp8
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "mthreads",
+    reason="MUSA channel-wise FP8 Graph regression",
+)
+@pytest.mark.parametrize(
+    "batch, M, N, K",
+    [
+        (2, 16, 32, 64),
+        (2, 128, 128, 256),
+        (2, 4, 1024, 4096),
+        (1, 8, 1024, 4096),
+        (1, 16, 1024, 4096),
+        (3, 64, 1024, 4096),
+        (1, 128, 1024, 4096),
+        (1, 200, 1024, 4096),
+        (1, 64, 1024, 8192),
+        (1, 384, 1024, 4096),
+        (2, 496, 1024, 2048),
+        (2, 8193, 4096, 512),
+        (2, 448, 4097, 256),
+    ],
+)
+def test_bmm_w8a8_fp8_channel_graph(batch, M, N, K):
+    torch.manual_seed(0)
+
+    def inputs():
+        a = torch.randn((batch, M, K), dtype=torch.bfloat16, device=flag_gems.device)
+        b = torch.randn((batch, K, N), dtype=torch.bfloat16, device=flag_gems.device)
+        qa, sa = _quantize_a_fp8_per_mk_block(a, 1, K)
+        qb, sb = _quantize_b_fp8_per_nk_block(b, 1, K)
+        return qa, qb.transpose(1, 2).contiguous().transpose(1, 2), sa, sb
+
+    a, b, sa, sb = inputs()
+    out = torch.empty((batch, M, N), dtype=torch.bfloat16, device=a.device)
+
+    def call():
+        return flag_gems.bmm_w8a8_fp8(a, b, sa, sb, block_size=(1, 1, K), out=out)
+
+    stream = torch.musa.Stream()
+    stream.wait_stream(torch.musa.current_stream())
+    with torch.musa.stream(stream):
+        call()
+        graph = torch.musa.MUSAGraph()
+        with torch.musa.graph(graph):
+            for _ in range(32):
+                result = call()
+    torch.musa.current_stream().wait_stream(stream)
+    assert result is out
+    for _ in range(3):
+        for target, updated in zip((a, b, sa, sb), inputs()):
+            target.copy_(updated)
+        out.fill_(float("nan"))
+        for _ in range(20):
+            graph.replay()
+        torch.musa.synchronize()
+        expected = (
+            torch.bmm(a.cpu().float(), b.cpu().float()) * sa.cpu() * sb.cpu()
+        ).to(torch.bfloat16)
+        utils.gems_assert_close(out.cpu(), expected, torch.bfloat16, reduce_dim=K)
+
+
+@pytest.mark.bmm_w8a8_fp8
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "mthreads", reason="MUSA channel-wise FP8 layouts"
+)
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("k", [128, 4097])
+@pytest.mark.parametrize("padded_inputs", [False, True])
+@pytest.mark.parametrize("strided_out", [False, True])
+def test_bmm_w8a8_fp8_channel_layouts(batch, k, padded_inputs, strided_out):
+    torch.manual_seed(23)
+    m, n = 33, 80
+    pitch = k + 16 if padded_inputs else k
+    a = torch.randn((batch, m, pitch), device=flag_gems.device).to(FP8_DTYPE)
+    b = torch.randn((batch, n, pitch), device=flag_gems.device).to(FP8_DTYPE)
+    a = a[:, :, :k]
+    b = b[:, :, :k].transpose(1, 2)
+    sa = torch.rand((batch, m * 2, 1), device=a.device)[:, ::2, :]
+    sb = torch.rand((batch, 1, n * 3), device=a.device)[:, :, ::3]
+    width = n * 2 if strided_out else n
+    storage = torch.empty((batch, m, width), dtype=torch.bfloat16, device=a.device)
+    out = storage[:, :, ::2] if strided_out else storage
+    expected = (torch.bmm(a.cpu().float(), b.cpu().float()) * sa.cpu() * sb.cpu()).to(
+        out.dtype
+    )
+    actual = flag_gems.bmm_w8a8_fp8(a, b, sa, sb, block_size=(1, 1, k), out=out)
+    assert actual is out
+    utils.gems_assert_close(actual.cpu(), expected, out.dtype, reduce_dim=k)
+
+
+@pytest.mark.bmm_w8a8_fp8
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA FP8 layouts")
+@pytest.mark.parametrize(
+    "operand,m,out_dtype",
+    [
+        (name, 17, dtype)
+        for name in ("a", "b", "sa", "sb", "out")
+        for dtype in (torch.bfloat16, torch.float8_e4m3fn)
+    ]
+    + [("sb", 1, torch.bfloat16), ("out", 1, torch.bfloat16)],
+)
+def test_bmm_w8a8_fp8_large_stride(operand, m, out_dtype):
+    # Small logical tensors reach element offset 2**31 without a huge GEMM.
+    n, k = 33, 32
+    device = flag_gems.device
+    shapes = {
+        "a": (1, m, k),
+        "b": (1, k, n),
+        "sa": (1, m, 1),
+        "sb": (1, 1, n),
+        "out": (1, m, n),
+    }
+    strides = {
+        "a": (0, 1 << 27, 1),
+        "b": (0, 1, 1 << 26),
+        "sa": (0, 1 << 27, 1),
+        "sb": (0, 1, 1 << 26),
+        "out": (0, 1, 1 << 26),
+    }
+    tensors = {}
+    for name, shape in shapes.items():
+        dtype = (
+            FP8_DTYPE
+            if name in ("a", "b")
+            else (out_dtype if name == "out" else torch.float32)
+        )
+        if name == operand:
+            tensors[name] = torch.empty_strided(
+                shape, strides[name], dtype=dtype, device=device
+            )
+        else:
+            tensors[name] = torch.empty(shape, dtype=dtype, device=device)
+        if name != "out":
+            value = 0.5 if name == "sa" else 1.0
+            tensors[name].copy_(torch.full(shape, value, device=device).to(dtype))
+    actual = flag_gems.bmm_w8a8_fp8(
+        tensors["a"],
+        tensors["b"],
+        tensors["sa"],
+        tensors["sb"],
+        block_size=(1, 1, k),
+        out_dtype=out_dtype,
+        out=tensors["out"],
+    )
+    assert actual is tensors["out"]
+    torch.testing.assert_close(
+        actual.cpu().float(), torch.full((1, m, n), 16.0), rtol=0, atol=0
+    )
+
+
+@pytest.mark.bmm_w8a8_fp8
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA FP8 Graph paths")
+@pytest.mark.parametrize("portable", [False, True])
+@pytest.mark.parametrize(
+    "input_dtype,out_dtype,m,n,k",
+    [
+        (i, o, 17, 33, 128)
+        for i in (torch.float8_e4m3fn, torch.float8_e5m2)
+        for o in (torch.bfloat16, torch.float16, torch.float32)
+    ]
+    + [
+        (FP8_DTYPE, torch.float8_e4m3fn, 17, 33, 128),
+        (FP8_DTYPE, torch.float8_e5m2, 17, 33, 128),
+        (FP8_DTYPE, torch.bfloat16, 1, 32, 32),
+        (FP8_DTYPE, torch.bfloat16, 2, 32, 32),
+        (FP8_DTYPE, torch.bfloat16, 2048, 256, 1024),
+        (FP8_DTYPE, torch.bfloat16, 256, 4096, 256),
+        (FP8_DTYPE, torch.bfloat16, 384, 1024, 4096),
+        (FP8_DTYPE, torch.bfloat16, 15, 32, 32),
+        (FP8_DTYPE, torch.bfloat16, 16, 31, 32),
+        (FP8_DTYPE, torch.bfloat16, 16, 32, 31),
+    ],
+)
+def test_bmm_w8a8_fp8_dispatch_graph(
+    input_dtype, out_dtype, m, n, k, portable, monkeypatch
+):
+    import importlib
+
+    module = importlib.import_module(
+        "flag_gems.runtime.backend._mthreads.ops.bmm_w8a8_fp8"
+    )
+    if portable:
+        monkeypatch.setattr(module, "_VALIDATED_TME_COMPILER", False)
+    torch.manual_seed(31)
+    a = torch.randn((2, m, k), device=flag_gems.device).to(input_dtype)
+    b = torch.randn((2, n, k), device=a.device).to(input_dtype).transpose(1, 2)
+    sa = torch.full((2, m, 1), 0.5, device=a.device)
+    sb = torch.full((2, 1, n), 0.75, device=a.device)
+    out = torch.empty((2, m, n), dtype=out_dtype, device=a.device)
+
+    def call():
+        return flag_gems.bmm_w8a8_fp8(
+            a, b, sa, sb, block_size=(1, 1, k), out_dtype=out_dtype, out=out
+        )
+
+    stream = torch.musa.Stream()
+    stream.wait_stream(torch.musa.current_stream())
+    with torch.musa.stream(stream):
+        call()
+        graph = torch.musa.MUSAGraph()
+        with torch.musa.graph(graph):
+            result = call()
+    torch.musa.current_stream().wait_stream(stream)
+    assert result is out
+    for _ in range(2):
+        a.copy_(torch.randn(a.shape, device=a.device).to(input_dtype))
+        sa.mul_(0.5)
+        out.fill_(float("nan"))
+        for _ in range(5):
+            graph.replay()
+        torch.musa.synchronize()
+        expected = (
+            torch.bmm(a.cpu().float(), b.cpu().float()) * sa.cpu() * sb.cpu()
+        ).to(out_dtype)
+        utils.gems_assert_close(out.cpu(), expected, out_dtype, reduce_dim=k)
+
+
+@pytest.mark.bmm_w8a8_fp8
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA FP8 empty inputs")
+@pytest.mark.parametrize(
+    "batch,m,n,k", [(0, 17, 33, 32), (2, 0, 33, 32), (2, 17, 0, 32), (2, 17, 33, 0)]
+)
+def test_bmm_w8a8_fp8_empty_channel(batch, m, n, k):
+    a = torch.empty((batch, m, k), dtype=FP8_DTYPE, device=flag_gems.device)
+    b = torch.empty((batch, k, n), dtype=FP8_DTYPE, device=a.device)
+    sa = torch.ones((batch, m, 1), device=a.device)
+    sb = torch.ones((batch, 1, n), device=a.device)
+    out = flag_gems.bmm_w8a8_fp8(a, b, sa, sb, block_size=(1, 1, k))
+    torch.testing.assert_close(
+        out.cpu(), torch.zeros((batch, m, n), dtype=torch.bfloat16), rtol=0, atol=0
+    )
 
 
 EMPTY_BMM_SHAPES = [
@@ -419,3 +690,111 @@ def test_bmm_empty_expanded_output(shape):
     assert result is out
     assert (out.shape, out.stride(), out.storage_offset()) == before
     utils.gems_assert_equal(out, torch.bmm(a.cpu(), b.cpu()))
+
+
+@pytest.fixture
+def hopper_tf32(monkeypatch):
+    if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
+        pytest.skip("requires NVIDIA CUDA")
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if (
+        props.major != 9
+        or props.multi_processor_count != 132
+        or triton.__version__ not in ("3.2.0", "3.6.0", "3.7.1")
+    ):
+        pytest.skip("requires validated H100 stack")
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", True)
+
+
+def _attention_reference(x):
+    ref = utils.to_reference(x)
+    if not cfg.TO_CPU:
+        return ref
+    # CPU bmm has no TF32 mode. Round the finite test inputs to 11 significant
+    # bits independently of the kernel, then accumulate in double precision.
+    mantissa, exponent = torch.frexp(ref.double())
+    return torch.ldexp(torch.round(mantissa * 2048), exponent - 11)
+
+
+@pytest.mark.bmm
+def test_hopper_attention_product(caplog, hopper_tf32):
+    from flag_gems.runtime.backend._nvidia.hopper.ops.bmm import (
+        try_attention_product as fn,
+    )
+
+    d = flag_gems.device
+    q = torch.randn(8, 1025, 64, device=d)
+    k = torch.randn_like(q).transpose(1, 2)
+    assert fn(q, k) is not None
+    assert fn(q[:, :1024], k[:, :, :1024]) is None
+    s = flag_gems.bmm(q, k)
+    ref_s = torch.bmm(_attention_reference(q), _attention_reference(k))
+    utils.gems_assert_close(s, ref_s, torch.float32, reduce_dim=64)
+    v = q.clone()
+    ref_av = torch.bmm(_attention_reference(s), _attention_reference(v))
+    utils.gems_assert_close(flag_gems.bmm(s, v), ref_av, torch.float32, reduce_dim=1025)
+    output = torch.full_like(v, float("nan"))
+    ver = output._version
+    assert fn(s, v, out=output) is output
+    assert output._version == ver + 1
+    utils.gems_assert_close(output, ref_av, torch.float32, reduce_dim=1025)
+    output.fill_(float("nan"))
+    ver = output._version
+    caplog.clear()
+    with caplog.at_level("DEBUG"):
+        assert torch.bmm(s, v, out=output) is output
+    if os.getenv("FLAGGEMS_REPRO_MODE") == "flag_gems_dispatch":
+        assert "GEMS_NVIDIA_HOPPER BMM_OUT" in caplog.messages
+    assert output._version == ver + 1
+    utils.gems_assert_close(output, ref_av, torch.float32, reduce_dim=1025)
+    snapshot = v.clone()
+    assert fn(s, v, out=v) is None and torch.equal(v, snapshot)
+    assert fn(s, v, out=output[:, :-1]) is None
+    assert fn(s, v, out=output.detach().requires_grad_()) is None
+    assert fn(s, v.detach().requires_grad_()) is None
+    torch.backends.cuda.matmul.allow_tf32 = False
+    assert fn(q, k) is None
+
+
+@pytest.mark.bmm
+def test_hopper_shared_projection(hopper_tf32):
+    from flag_gems.runtime.backend._nvidia.hopper.ops.bmm import (
+        try_shared_projection as fn,
+    )
+
+    d = flag_gems.device
+    x = torch.randn(8, 128, 1024, device=d).transpose(0, 1)
+    w = torch.randn(3072, 1024, device=d).T.expand(128, -1, -1)
+    assert fn(x, w) is not None
+    assert fn(x, w.detach().requires_grad_()) is None
+    ref_w = utils.to_reference(w[0]).expand_as(w)
+    for u in [x, x.contiguous()]:
+        u = u.detach().requires_grad_()
+        y = flag_gems.bmm(u, w)
+        ref_u = utils.to_reference(u)
+        ref = torch.bmm(ref_u, ref_w)
+        utils.gems_assert_close(y, ref, torch.float32, reduce_dim=1024)
+        g = torch.randn_like(y)
+        utils.gems_assert_close(
+            torch.autograd.grad(y, u, g)[0],
+            torch.autograd.grad(ref, ref_u, utils.to_reference(g))[0],
+            torch.float32,
+            reduce_dim=3072,
+        )
+
+
+@pytest.mark.bmm
+@pytest.mark.skipif(
+    os.getenv("FLAGGEMS_TEST_LARGE_BMM") != "1",
+    reason="opt in on an idle GPU with at least 11 GiB free",
+)
+def test_bmm_large_batch_stride():
+    # A constant input makes the reduced weight gradient exact across the boundary.
+    batch = 704
+    device = flag_gems.device
+    w = torch.ones((3072, 1024), device=device, requires_grad=True)
+    a = torch.ones((14, batch, 1024), device=device).transpose(0, 1).requires_grad_()
+    y = flag_gems.bmm(a, w.T.expand(batch, -1, -1))
+    dx, dw = torch.autograd.grad(y, (a, w), torch.ones_like(y))
+    assert torch.all(dx == 3072)
+    assert torch.all(dw == batch * 14)

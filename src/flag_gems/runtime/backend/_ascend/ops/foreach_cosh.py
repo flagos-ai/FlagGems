@@ -19,7 +19,11 @@
 shared ``c_cosh`` body.  The fp32 body is ``0.5*(e + 1/e)``.
 """
 
+import logging
+
 from ._foreach_unary_fused import OP_COSH, _run, _Spec
+
+logger = logging.getLogger(__name__)
 
 _SPEC = _Spec(
     OP_COSH,
@@ -32,6 +36,7 @@ _SPEC = _Spec(
 
 
 def foreach_cosh(self):
+    logger.debug("GEMS_ASCEND FOREACH_COSH")
     return _run(_SPEC, self, inplace=False)
 
 

@@ -146,8 +146,11 @@ def _reduce_kernel(pds_ptr, pdz_ptr, out_s_ptr, out_z_ptr, g, gf, BLOCK: tl.cons
     for start in range(0, g, BLOCK):
         offs = start + tl.arange(0, BLOCK)
         mask = offs < g
-        ds = tl.load(pds_ptr + offs, mask=mask, other=0.0)
-        dz = tl.load(pdz_ptr + offs, mask=mask, other=0.0)
+        # A masked load with a partial tail inside a dynamic loop returns
+        # garbage on XPU; clamp the index and select the masked lanes instead.
+        safe = tl.where(mask, offs, 0)
+        ds = tl.where(mask, tl.load(pds_ptr + safe), 0.0)
+        dz = tl.where(mask, tl.load(pdz_ptr + safe), 0.0)
         acc_ds += tl.sum(ds, axis=0)
         acc_dz += tl.sum(dz, axis=0)
     tl.store(out_s_ptr, acc_ds * gf)
@@ -234,6 +237,11 @@ _TINY_LIMIT = 2 * _TINY_BLOCK
 # BLOCK=8192/nw=4 -> 54.9ms (the old autotuned pick).
 _MAIN_BLOCK = 32768
 _MAIN_WARPS = 4
+if runtime.device.vendor_name == "metax":
+    # 32768 elements per program with 4 warps is 128 values/thread; the fp32
+    # working set spills past 4 KiB/thread. Use a smaller tile and wider CTA.
+    _MAIN_BLOCK = 8192
+    _MAIN_WARPS = 8
 
 
 def _fake_quantize_learnable_per_tensor_affine_backward(

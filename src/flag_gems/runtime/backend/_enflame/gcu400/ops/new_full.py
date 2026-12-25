@@ -179,7 +179,7 @@ def new_full(
     requires_grad=False,
     pin_memory=False,
 ):
-    logger.debug("GEMS_ENFLAME NEW_FULL")
+    logger.debug("GEMS_ENFLAME_GCU400 NEW_FULL")
     if device is None:
         device = self.device
     if dtype is None:

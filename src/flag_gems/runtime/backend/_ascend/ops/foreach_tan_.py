@@ -34,9 +34,13 @@ strictly sequential per-element launches, which is exactly ATen's left-to-right
 behaviour.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 4096
 _MAX_RANK = 8
@@ -545,6 +549,7 @@ def _outer_offsets(outer_shape, outer_strides):
 
 
 def foreach_tan_(self):
+    logger.debug("GEMS_ASCEND FOREACH_TAN_")
     tensors = _check_list(self)
 
     # Single pass: validate the whole list (ATen validates before mutating) and

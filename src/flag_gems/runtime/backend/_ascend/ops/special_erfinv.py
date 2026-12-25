@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -81,6 +85,7 @@ def _erfinv_kernel(
 
 
 def special_erfinv(x):
+    logger.debug("GEMS_ASCEND SPECIAL_ERFINV")
     out = torch.empty_like(x)
     n = x.numel()
     BLOCK_SIZE = 16384 if n >= 16384 else 1024

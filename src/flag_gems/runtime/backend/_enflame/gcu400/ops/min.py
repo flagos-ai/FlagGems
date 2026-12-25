@@ -375,7 +375,7 @@ def min_kernel_inner_batch(
 
 
 def min(inp):
-    logger.debug("GEMS_ENFLAME MIN")
+    logger.debug("GEMS_ENFLAME_GCU400 MIN")
 
     if torch.is_grad_enabled() and inp.requires_grad and inp.is_floating_point():
         return MinFunction.apply(inp)
@@ -393,9 +393,12 @@ def min(inp):
             " == 0. Specify the reduction dim with the 'dim' argument."
         )
 
-    if M <= 10 * 1024 * 1024:
+    # GCU toolchain cannot link int64 cross-lane tl.min (tops_redmin_*_si64,
+    # ld.lld R_DTU_ADDR16) beyond 32 lanes; cap int64 partials at 32, keep grid-stride.
+    int64_path = dtype == torch.int64
+    if M <= 10 * 1024 * 1024 or int64_path:
         bsize = 16384
-        num_programs = _min(triton.cdiv(M, bsize), 48)
+        num_programs = _min(triton.cdiv(M, bsize), 32 if int64_path else 48)
         block_mid = triton.next_power_of_2(num_programs)
         mid = torch.empty((num_programs,), dtype=dtype, device=inp.device)
         out = torch.empty([], dtype=dtype, device=inp.device)
@@ -417,7 +420,7 @@ def min(inp):
 
 
 def min_dim(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME MIN_DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 MIN_DIM")
 
     if torch.is_grad_enabled() and inp.requires_grad and inp.is_floating_point():
         values, indices = MinDimFunction.apply(inp, dim, keepdim)

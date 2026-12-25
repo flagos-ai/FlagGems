@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 MAX_DIM = (
     8  # max dims handled by the fast int32 kernel (row loop over dims 0..MAX_DIM-1)
@@ -357,6 +361,7 @@ def _constant_pad_nd_1d(
 
 
 def constant_pad_nd(self, pad_list, value=0):
+    logger.debug("GEMS_ILUVATAR CONSTANT_PAD_ND")
     if isinstance(pad_list, torch.Tensor):
         pad_list = pad_list.tolist()
     pad = [int(p) for p in pad_list]
@@ -364,12 +369,12 @@ def constant_pad_nd(self, pad_list, value=0):
         value = value.item()
 
     ndim = self.dim()
-    k = len(pad) // 2
-    if ndim == 0:
-        if k == 0:
-            return self.clone()
-        raise ValueError("constant_pad_nd: cannot pad a 0-dim tensor")
+    if ndim == 0 or not self.dtype.is_floating_point or self.dtype == torch.float64:
+        from flag_gems.ops.pad import constant_pad_nd as common_pad
 
+        return common_pad(self, pad, value)
+
+    k = len(pad) // 2
     # Output shape: the last k dims grow by (before, after) each.
     out_shape = list(self.shape)
     for i in range(k):

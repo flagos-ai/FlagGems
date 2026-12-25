@@ -14,6 +14,7 @@
 
 import pytest
 import torch
+import triton
 
 import flag_gems
 
@@ -240,12 +241,13 @@ def test_addr_backward_empty_dimensions(M, N, dtype):
 
 
 @pytest.mark.addr_backward
+@utils._SKIP_CUDA_PROFILER_ON_NPU
 def test_addr_backward_fused_kernel_count():
     """Input and both vector gradients are emitted by one Triton launch."""
-    if flag_gems.vendor_name == "enflame":
+    if flag_gems.vendor_name in ("enflame", "ascend"):
         pytest.skip(
-            "enflame: torch.profiler does not report GCU kernel device_time_total; "
-            "single-launch contract unmeasurable on this backend"
+            "enflame/ascend: torch.profiler does not report GCU/NPU kernel "
+            "device_time_total for this backend"
         )
     from torch.profiler import ProfilerActivity, profile
 
@@ -254,6 +256,15 @@ def test_addr_backward_fused_kernel_count():
     vec1 = torch.randn((M,), dtype=dtype, device=flag_gems.device)
     vec2 = torch.randn((N,), dtype=dtype, device=flag_gems.device)
     grad = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
+
+    if (
+        flag_gems.vendor_name == "kunlunxin"
+        and triton.runtime.driver.active.get_current_target().arch == 3
+    ):
+        from .kunlunxin.test_addr_backward_kl3 import check_single_launch
+
+        check_single_launch(grad, vec1, vec2)
+        return
 
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         flag_gems.addr_backward(grad, vec1, vec2, alpha=0.75, beta=-0.5)

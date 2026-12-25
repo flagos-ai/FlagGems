@@ -136,8 +136,8 @@ def test_sub_scalar_scalar(dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("complex_dtype", utils.COMPLEX_DTYPES)
 def test_sub_complex_complex(shape, complex_dtype):
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
-    inp2 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp2 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
 
     ref_inp1 = utils.to_reference(inp1, True)
     ref_inp2 = utils.to_reference(inp2, True)
@@ -160,7 +160,7 @@ def test_sub_complex_complex(shape, complex_dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("complex_dtype", utils.COMPLEX_DTYPES)
 def test_sub_complex_float_tensor(shape, complex_dtype):
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
 
     if complex_dtype == torch.complex64:
         float_dtype = torch.float32
@@ -191,7 +191,7 @@ def test_sub_complex_float_tensor(shape, complex_dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("complex_dtype", utils.COMPLEX_DTYPES)
 def test_sub_complex_int_tensor(shape, complex_dtype):
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
     inp2 = torch.randint(10, 20, shape, device=flag_gems.device)
 
     ref_inp1 = utils.to_reference(inp1, True)
@@ -215,7 +215,7 @@ def test_sub_complex_int_tensor(shape, complex_dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("complex_dtype", utils.COMPLEX_DTYPES)
 def test_sub_complex_int_scalar(shape, complex_dtype):
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
     inp2 = torch.randint(10, 20, shape, device=flag_gems.device)
 
     ref_inp1 = utils.to_reference(inp1, True)

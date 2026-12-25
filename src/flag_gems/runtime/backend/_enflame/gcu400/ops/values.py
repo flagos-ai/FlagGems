@@ -68,7 +68,7 @@ def _values(self: torch.Tensor) -> torch.Tensor:
     """
     # Constant logging is disabled (v7 equivalent rewrite)
 
-    logger.debug("GEMS_ENFLAME _VALUES")
+    logger.debug("GEMS_ENFLAME_GCU400 _VALUES")
     if self.layout != torch.sparse_coo:
         backend_names = _NON_COO_BACKEND_NAME.get(self.layout)
         if backend_names is None:

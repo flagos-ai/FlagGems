@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 
 def floor_out(A, *, out=None):
-    logger.debug("GEMS_ENFLAME FLOOR_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 FLOOR_OUT")
     if out is None:
         from .floor__opt import floor as _floor
 

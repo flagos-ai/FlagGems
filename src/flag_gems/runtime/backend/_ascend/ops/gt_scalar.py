@@ -31,7 +31,6 @@ Paths:
 import logging
 
 import torch
-import torch_npu  # noqa: F401  (must be imported before triton on this backend)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
@@ -151,6 +150,15 @@ def _gt_strided(
 
 def gt_scalar(A, B):
     logger.debug("GEMS_ASCEND GT_SCALAR")
+    if A.dtype == torch.float64 and isinstance(B, (bool, int, float)):
+        from flag_gems.runtime.backend._ascend.compare_fp64 import compare_scalar
+
+        return compare_scalar(A, B, "gt")
+    if A.dtype != torch.float32 and not isinstance(B, torch.Tensor):
+        # The shared comparison applies ATen scalar rounding and integer wrapping.
+        from flag_gems.ops.gt import gt_scalar as shared_gt_scalar
+
+        return shared_gt_scalar(A, B)
     if isinstance(B, torch.Tensor):
         B = B.item()
     out = torch.empty(A.shape, dtype=torch.bool, device=A.device)

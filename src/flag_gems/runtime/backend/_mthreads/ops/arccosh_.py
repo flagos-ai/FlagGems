@@ -267,7 +267,7 @@ def _strided_dims(t):
 
 
 def arccosh_(self):
-    logger.debug("GEMS_MTHREADS ARCCOSH")
+    logger.debug("GEMS_MTHREADS ARCCOSH_")
     n = self.numel()
     if n == 0:
         return self

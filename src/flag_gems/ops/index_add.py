@@ -21,7 +21,10 @@ from numbers import Number, Real
 from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.ops.index_select import index_select
 from flag_gems.ops.neg import neg
 from flag_gems.runtime import torch_device_fn
@@ -450,6 +453,212 @@ def index_add(inp, dim, index, src, alpha=1):
     return IndexAddOpFunction.apply(inp, dim, index, src, alpha)
 
 
+@triton.jit
+def _index_add_dense(
+    Index,
+    Src,
+    Out,
+    Valid,
+    N,
+    INNER: tl.constexpr,
+    S: tl.constexpr,
+    D: tl.constexpr,
+    ALPHA,
+    WIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CHECK_BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if WIDE:
+        pid = pid.to(tl.int64)
+    okay = True
+    if CHECK_BLOCK:
+        i = tl.arange(0, CHECK_BLOCK)
+        checked = tl.load(Index + i, i < S, 0).to(tl.int64)
+        okay = (
+            tl.min(((i >= S) | ((checked >= 0) & (checked < D))).to(tl.int32), 0) != 0
+        )
+        if pid == 0:
+            tl.store(Valid, okay)
+    if okay:
+        pos = pid * BLOCK + tl.arange(0, BLOCK)
+        mask = pos < N
+        row = pos // INNER
+        index = tl.load(Index + row % S, mask, 0)
+        if not WIDE:
+            index = index.to(tl.int32)
+        dst = (row // S * D + index) * INNER + pos % INNER
+        value = tl.load(Src + pos, mask, 0)
+        if value.dtype == tl.bfloat16:
+            value = value.to(tl.float32)
+        tl.atomic_add(Out + dst, value * ALPHA, mask, sem="relaxed")
+
+
+def _can_check_in_scatter(out, index, src):
+    return (
+        runtime.device.vendor_name == "nvidia"
+        and out.is_cuda
+        and out.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and (out.dtype != torch.float16 or out.data_ptr() % 4 == 0)
+        and index.numel() <= 1024
+        and src.numel() <= 32768
+    )
+
+
+def _launch_inplace_index_add(out, dim, index, src, alpha, check=False):
+    # The existing address decomposition assumes contiguous source/output.
+    # Scalars use the same rank-one kernel without changing the public shape.
+    work_out = out.reshape(1) if out.ndim == 0 else out
+    src = src.reshape(1) if src.ndim == 0 else src
+    with torch_device_fn.device(out.device):
+        if (
+            runtime.device.vendor_name == "nvidia"
+            and work_out.is_cuda
+            and work_out.dtype in (torch.float16, torch.float32)
+            and (work_out.dtype != torch.float16 or work_out.data_ptr() % 4 == 0)
+        ):
+            inner = math.prod(work_out.shape[dim + 1 :])
+            count = src.numel()
+            block = 256 if count < 65536 else 512
+            valid = (
+                torch.empty((), dtype=torch.bool, device=out.device) if check else None
+            )
+            check_block = triton.next_power_of_2(index.numel()) if check else 0
+            _index_add_dense[(triton.cdiv(count, block),)](
+                index,
+                src,
+                work_out,
+                valid,
+                count,
+                inner,
+                src.size(dim),
+                work_out.size(dim),
+                alpha,
+                max(count, work_out.numel()) >= 2**31,
+                block,
+                check_block,
+                num_warps=4,
+            )
+            if check and not valid.item():
+                raise AssertionError("0 <= index < self.size(dim)")
+            return out
+    return _launch_index_add(out, dim, index, src, alpha)
+
+
+@triton.jit
+def _index_add_cast_kernel(Src, Out, N, WIDE: tl.constexpr, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    if WIDE:
+        pid = pid.to(tl.int64)
+    pos = pid * BLOCK + tl.arange(0, BLOCK)
+    value = tl.load(Src + pos, pos < N, 0)
+    tl.store(Out + pos, value, pos < N)
+
+
+def _index_add_cast(src, dst):
+    count = src.numel()
+    if count:
+        block = 1024
+        with torch_device_fn.device(src.device):
+            _index_add_cast_kernel[(triton.cdiv(count, block),)](
+                src, dst, count, count >= 2**31, block, num_warps=4
+            )
+    return dst
+
+
+@triton.jit
+def _index_add_inplace_unique_indices(Index, Seen, Status, N, D, BLOCK: tl.constexpr):
+    pos = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    index = tl.load(Index + pos, pos < N, 0)
+    valid = (index >= 0) & (index < D)
+    old = tl.atomic_xchg(Seen + index, pos + 1, (pos < N) & valid, sem="relaxed")
+    invalid = tl.max(((pos < N) & ~valid).to(tl.int32), 0)
+    repeated = tl.max(((pos < N) & valid & (old != 0)).to(tl.int32), 0)
+    status = invalid | (repeated << 1)
+    if status != 0:
+        tl.atomic_or(Status, status, sem="relaxed")
+
+
+@triton.jit
+def _index_add_inplace_unique_update(
+    Inp,
+    Src,
+    Seen,
+    N,
+    Alpha,
+    INNER: tl.constexpr,
+    S: tl.constexpr,
+    D: tl.constexpr,
+    WIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if WIDE:
+        pid = pid.to(tl.int64)
+    pos = pid * BLOCK + tl.arange(0, BLOCK)
+    row = pos // INNER
+    mapped = tl.load(Seen + row % D, pos < N, 0)
+    active = (pos < N) & (mapped > 0)
+    src_pos = (row // D * S + mapped - 1) * INNER + pos % INNER
+    update = tl.load(Src + src_pos, active, 0).to(tl.float32) * Alpha
+    if Inp.dtype.element_ty == tl.float16:
+        update = update.to(tl.float16).to(tl.float32)
+    original = tl.load(Inp + pos, active, 0)
+    tl.store(Inp + pos, original.to(tl.float32) + update, active)
+
+
+def _try_index_add_inplace_unique(inp, dim, index, src, alpha):
+    if (
+        runtime.device.vendor_name != "nvidia"
+        or not inp.is_cuda
+        or inp.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or inp.ndim == 0
+        or src.numel() < 65536
+        or not (inp.is_contiguous() and src.is_contiguous() and index.is_contiguous())
+        or (inp.is_neg() or src.is_neg() or index.is_neg())
+    ):
+        return False, False
+
+    source_size = index.numel()
+    dest_size = inp.size(dim)
+    if source_size > dest_size or dest_size > 65536:
+        return False, False
+
+    # One flag per destination plus a status word detects concurrent duplicates.
+    with torch_device_fn.device(inp.device):
+        flags = torch.zeros(dest_size + 1, dtype=torch.int32, device=inp.device)
+        status = flags[-1]
+        _index_add_inplace_unique_indices[(triton.cdiv(source_size, 256),)](
+            index, flags, status, source_size, dest_size, 256, num_warps=4
+        )
+        result = status.item()
+        if result & 1:
+            raise AssertionError("0 <= index < self.size(dim)")
+        if result:
+            return False, True
+
+        # A destination-ordered update coalesces stores even for shuffled indices.
+        count = inp.numel()
+        block = 1024
+        _index_add_inplace_unique_update[(triton.cdiv(count, block),)](
+            inp,
+            src,
+            flags,
+            count,
+            alpha,
+            math.prod(src.shape[dim + 1 :]),
+            source_size,
+            dest_size,
+            count >= 2**31,
+            block,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    if inp.dtype == torch.bfloat16:
+        torch.autograd.graph.increment_version(inp)
+    return True, True
+
+
 def index_add_(inp, dim, index, src, alpha=1):
     logger.debug("GEMS INDEX_ADD_")
     dim = _validate_index_add_args(inp, dim, index, src)
@@ -465,15 +674,27 @@ def index_add_(inp, dim, index, src, alpha=1):
     if src.numel() == 0:
         return inp
 
+    updated, checked = _try_index_add_inplace_unique(inp, dim, index, src, alpha)
+    if updated:
+        return inp
     index = _resolve_kernel_tensor(index).reshape(-1)
-    _assert_index_in_bounds(index, inp.size(dim) if inp.ndim else 1)
     work_inp = _resolve_kernel_tensor(inp)
     work_src = _resolve_kernel_tensor(src)
     needs_cast = inp.dtype == torch.bfloat16
-    out = work_inp.float() if needs_cast else work_inp
-    if needs_cast:
+    use_cast_kernel = needs_cast and runtime.device.vendor_name == "nvidia"
+    if use_cast_kernel:
+        out = _index_add_cast(work_inp, torch.empty_like(work_inp, dtype=torch.float32))
+    else:
+        out = work_inp.float() if needs_cast else work_inp
+    if needs_cast and runtime.device.vendor_name != "nvidia":
         work_src = work_src.float()
-    _launch_index_add(out, dim, index, work_src, alpha)
-    if out is not inp:
+    check = not checked and _can_check_in_scatter(out, index, work_src)
+    if not checked and not check:
+        _assert_index_in_bounds(index, inp.size(dim) if inp.ndim else 1)
+    _launch_inplace_index_add(out, dim, index, work_src, alpha, check=check)
+    if use_cast_kernel and inp.is_contiguous() and not inp.is_neg():
+        _index_add_cast(out, inp)
+        torch.autograd.graph.increment_version(inp)
+    elif out is not inp:
         inp.copy_(out.to(inp.dtype) if needs_cast else out)
     return inp

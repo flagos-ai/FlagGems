@@ -14,11 +14,20 @@
 
 import importlib
 import logging
+import math
 import os
 from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
+from flag_gems import runtime
+from flag_gems.ops.cat import cat
+from flag_gems.ops.cumsum import cumsum
+from flag_gems.ops.index_fill import index_fill
+from flag_gems.ops.index_select import index_select
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 
@@ -62,9 +71,238 @@ def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
     return code
 
 
+def _use_xpu_1d_index_put():
+    from flag_gems import runtime
+
+    return runtime.device.vendor_name == "kunlunxin"
+
+
+def _generate_index_put_kernel_xpu(
+    inp_rank, indices_len, index_rank, kernel_name, code
+):
+    """1-D kernel variant for the Kunlunxin XPU backend.
+
+    The 2-D (BLOCK_SIZE0, BLOCK_SIZE1) masked loads/stores used by the generic
+    template are miscompiled on XPU (mixed-mask loads return garbage and 2-D
+    masked stores drop lanes).  Emit 1-D lanes instead: a flat rank matches the
+    index tensor one program tile per BLOCK_SIZE0 update entries, while a row
+    update processes one index entry across a 1-D slice tile.  Accumulate uses
+    a separate kernel that serializes updates per slice tile, because float
+    atomics drop updates when programs contend on the same address.
+    """
+    flat = inp_rank == indices_len
+    non_specialize = ["M", "N"]
+    non_specialize += [f"input_shape{i}" for i in range(inp_rank)]
+    non_specialize += [
+        f"indices{i}_shape{j}" for i in range(indices_len) for j in range(index_rank)
+    ]
+
+    def emit_header(name):
+        code.writeline("@libentry()")
+        code.writeline(f"@triton.jit(do_not_specialize={non_specialize})")
+        code.writeline(f"def {name}(")
+        with code.indent():
+            args = ["input_ptr,"]
+            args += [f"indices{i}_ptr," for i in range(indices_len)]
+            args += ["values_ptr,"]
+            args += [f"input_shape{i}," for i in range(inp_rank)]
+            for i in range(indices_len):
+                args += [f"indices{i}_shape{j}," for j in range(index_rank)]
+            args += [f"input_stride{i}," for i in range(inp_rank)]
+            for i in range(indices_len):
+                args += [f"indices{i}_stride{j}," for j in range(index_rank)]
+            args += [
+                f"values_stride{i}," for i in range(index_rank + inp_rank - indices_len)
+            ]
+            args += [
+                "M,",
+                "N,",
+                "IS_ACCUMULATE: tl.constexpr,",
+                "BLOCK_SIZE0: tl.constexpr = 2,",
+                "BLOCK_SIZE1: tl.constexpr = 2048,",
+            ]
+            code.writelines(args)
+        code.writeline("):")
+
+    def emit_index_decode(source):
+        code.writeline(f"cur_idx = {source}")
+        for j in range(index_rank - 1, -1, -1):
+            code.writeline(f"indices_idx{j} = cur_idx % indices0_shape{j}")
+            code.writeline(f"cur_idx = cur_idx // indices0_shape{j}")
+
+    def emit_index_loads():
+        for i in range(indices_len):
+            comp = " + ".join(
+                f"indices_idx{j} * indices{i}_stride{j}" for j in range(index_rank)
+            )
+            code.writeline(
+                f"cur_index{i} = tl.load(indices{i}_ptr + {comp}).to(tl.int64)"
+            )
+            code.writeline(
+                f"cur_index{i} = tl.where(cur_index{i} < 0, "
+                f"cur_index{i} + input_shape{i}, cur_index{i})"
+            )
+        index_mask = " & ".join(
+            f"(cur_index{i} >= 0) & (cur_index{i} < input_shape{i})"
+            for i in range(indices_len)
+        )
+        code.writeline(f"index_mask = {index_mask}")
+
+    def emit_slice_decode():
+        code.writeline("cur_idx1 = offset1")
+        for i in range(inp_rank - 1, indices_len - 1, -1):
+            code.writeline(f"input_idx{i} = cur_idx1 % input_shape{i}")
+            code.writeline(f"cur_idx1 = cur_idx1 // input_shape{i}")
+
+    def emit_values_and_store(is_accumulate):
+        comp = [f"indices_idx{i} * values_stride{i}" for i in range(index_rank)]
+        comp += [
+            f"input_idx{indices_len + i} * values_stride{index_rank + i}"
+            for i in range(inp_rank - indices_len)
+        ]
+        code.writeline(f"values_offset = {' + '.join(comp)}")
+        code.writeline("cur_value = tl.load(values_ptr + values_offset)")
+        comp = [f"cur_index{i} * input_stride{i}" for i in range(indices_len)]
+        comp += [
+            f"input_idx{i} * input_stride{i}" for i in range(indices_len, inp_rank)
+        ]
+        code.writeline(f"input_offset = {' + '.join(comp)}")
+        if is_accumulate:
+            code.writeline(
+                "tl.atomic_add(input_ptr + input_offset, cur_value, mask=mask)"
+            )
+        else:
+            code.writeline("tl.store(input_ptr + input_offset, cur_value, mask=mask)")
+
+    # Non-accumulate kernel.
+    emit_header(kernel_name)
+    with code.indent():
+        if flat:
+            code.writeline("lane = tl.arange(0, BLOCK_SIZE0).to(tl.int64)")
+            code.writeline("num_tiles = tl.cdiv(M, BLOCK_SIZE0)")
+            code.writeline(
+                "for tile in range(ext.program_id(axis=0), num_tiles, "
+                "ext.num_programs(axis=0)):"
+            )
+            with code.indent():
+                code.writeline("offset0 = tile.to(tl.int64) * BLOCK_SIZE0 + lane")
+                code.writeline("mask0 = offset0 < M")
+                code.writeline("safe_idx = tl.where(mask0, offset0, 0)")
+                emit_index_decode("safe_idx")
+                emit_index_loads()
+                code.writeline("mask = index_mask & mask0")
+                emit_values_and_store(False)
+        else:
+            code.writeline("lane = tl.arange(0, BLOCK_SIZE1).to(tl.int64)")
+            code.writeline("num_n_tiles = tl.cdiv(N, BLOCK_SIZE1)")
+            code.writeline("num_tiles = M * num_n_tiles")
+            code.writeline(
+                "for tile in range(ext.program_id(axis=0), num_tiles, "
+                "ext.num_programs(axis=0)):"
+            )
+            with code.indent():
+                code.writeline("offset0 = (tile // num_n_tiles).to(tl.int64)")
+                code.writeline("pid1 = tile % num_n_tiles")
+                code.writeline("offset1 = pid1.to(tl.int64) * BLOCK_SIZE1 + lane")
+                code.writeline("mask1 = offset1 < N")
+                emit_index_decode("offset0")
+                emit_index_loads()
+                emit_slice_decode()
+                code.writeline("mask = index_mask & mask1")
+                emit_values_and_store(False)
+    code.newline()
+    code.newline()
+
+    # Accumulate kernel.
+    acc_name = f"{kernel_name}_acc"
+    emit_header(acc_name)
+    with code.indent():
+        if flat:
+            code.writeline("lane = tl.arange(0, BLOCK_SIZE0).to(tl.int64)")
+            code.writeline("num_tiles = tl.cdiv(M, BLOCK_SIZE0)")
+            code.writeline(
+                "for tile in range(ext.program_id(axis=0), num_tiles, "
+                "ext.num_programs(axis=0)):"
+            )
+            with code.indent():
+                code.writeline("offset0 = tile.to(tl.int64) * BLOCK_SIZE0 + lane")
+                code.writeline("mask0 = offset0 < M")
+                code.writeline("safe_idx = tl.where(mask0, offset0, 0)")
+                emit_index_decode("safe_idx")
+                emit_index_loads()
+                # Keep the atomic predicate as a single comparison; masks
+                # combined with ``&`` are mis-lowered for atomic_add on XPU.
+                # Invalid lanes add zero to element 0 instead.
+                comp = [f"indices_idx{i} * values_stride{i}" for i in range(index_rank)]
+                code.writeline(f"values_offset = {' + '.join(comp)}")
+                code.writeline(
+                    "cur_value = tl.load(values_ptr + values_offset).to("
+                    "input_ptr.dtype.element_ty)"
+                )
+                code.writeline(
+                    "cur_value = cur_value * index_mask.to("
+                    "input_ptr.dtype.element_ty)"
+                )
+                comp = [f"cur_index{i} * input_stride{i}" for i in range(indices_len)]
+                code.writeline(f"input_offset = {' + '.join(comp)}")
+                code.writeline("input_offset = input_offset * index_mask.to(tl.int64)")
+                code.writeline(
+                    "tl.atomic_add(input_ptr + input_offset, cur_value, mask=mask0)"
+                )
+        else:
+            code.writeline("lane = tl.arange(0, BLOCK_SIZE1).to(tl.int64)")
+            code.writeline("num_n_tiles = tl.cdiv(N, BLOCK_SIZE1)")
+            code.writeline("pid = ext.program_id(axis=0)")
+            code.writeline("num_progs = ext.num_programs(axis=0)")
+            code.writeline(
+                "n_owned = tl.cdiv(tl.maximum(num_n_tiles - pid, 0), num_progs)"
+            )
+            code.writeline("for step in range(0, n_owned * M):")
+            with code.indent():
+                code.writeline("ntile = pid + (step // M).to(tl.int64) * num_progs")
+                code.writeline("k = step % M")
+                code.writeline("offset1 = ntile.to(tl.int64) * BLOCK_SIZE1 + lane")
+                code.writeline("mask1 = offset1 < N")
+                emit_slice_decode()
+                code.writeline("offset0 = k.to(tl.int64)")
+                emit_index_decode("offset0")
+                emit_index_loads()
+                comp = [f"indices_idx{i} * values_stride{i}" for i in range(index_rank)]
+                comp += [
+                    f"input_idx{indices_len + i} * values_stride{index_rank + i}"
+                    for i in range(inp_rank - indices_len)
+                ]
+                code.writeline(f"values_offset = {' + '.join(comp)}")
+                code.writeline(
+                    "cur_value = tl.load(values_ptr + values_offset).to("
+                    "input_ptr.dtype.element_ty)"
+                )
+                code.writeline(
+                    "cur_value = cur_value * index_mask.to("
+                    "input_ptr.dtype.element_ty)"
+                )
+                comp = [f"cur_index{i} * input_stride{i}" for i in range(indices_len)]
+                comp += [
+                    f"input_idx{i} * input_stride{i}"
+                    for i in range(indices_len, inp_rank)
+                ]
+                code.writeline(f"input_offset = {' + '.join(comp)}")
+                code.writeline("input_offset = input_offset * index_mask.to(tl.int64)")
+                code.writeline(
+                    "tl.atomic_add(input_ptr + input_offset, cur_value, mask=mask1)"
+                )
+    code.newline()
+    code.newline()
+    return code
+
+
 def generate_index_put_kernel(
     inp_rank, indices_len, index_rank, kernel_name: str, code: IndentedBuffer
 ):
+    if _use_xpu_1d_index_put():
+        return _generate_index_put_kernel_xpu(
+            inp_rank, indices_len, index_rank, kernel_name, code
+        )
     code.writeline("@libentry()")
     # Keep every size-like argument a runtime value. triton specializes an
     # integer argument whose value is 1 into a compile-time constant, and these
@@ -161,6 +399,15 @@ def generate_index_put_kernel(
                     f"indices{i}_ptr + {' + '.join(comp)}, mask=mask0, other=0"
                     ").to(tl.int64)"
                 )
+                # PyTorch treats a negative index as an offset from the end of
+                # the dimension. Wrap it before the bounds mask below instead
+                # of dropping the write. The masked tail (mask0 == False) loads
+                # other=0, which is not negative, so it is left untouched.
+                # See Issue #7205.
+                code.writeline(
+                    f"cur_index{i} = tl.where(cur_index{i} < 0, "
+                    f"cur_index{i} + input_shape{i}, cur_index{i})"
+                )
             code.newline()
             index_mask = [
                 f"(cur_index{i} >= 0) & (cur_index{i} < input_shape{i})"
@@ -199,6 +446,87 @@ def generate_index_put_kernel(
     return code
 
 
+def _generate_index_put_wrapper_xpu(
+    inp_rank,
+    indices_len,
+    index_rank,
+    wrapper_name: str,
+    kernel_name: str,
+    code: IndentedBuffer,
+):
+    flat = inp_rank == indices_len
+
+    def emit_call(target):
+        code.writeline(f"{target}[grid](")
+        with code.indent():
+            args = ["input,"]
+            args += [f"indices[{i}]," for i in range(indices_len)]
+            args += ["values,"]
+            args += [f"input_shape[{i}]," for i in range(inp_rank)]
+            for i in range(indices_len):
+                args += [f"indices{i}_shape[{j}]," for j in range(index_rank)]
+            args += [f"input_stride[{i}]," for i in range(inp_rank)]
+            for i in range(indices_len):
+                args += [f"indices{i}_stride[{j}]," for j in range(index_rank)]
+            args += [
+                f"values_stride[{i}],"
+                for i in range(index_rank + inp_rank - indices_len)
+            ]
+            args += [
+                "M,",
+                "N,",
+                "accumulate==True,",
+                "BLOCK_SIZE0=block_size0,",
+                "BLOCK_SIZE1=block_size1,",
+            ]
+            code.writelines(args)
+        code.writeline(")")
+
+    code.writeline(f"def {wrapper_name}(input, indices, values, accumulate):")
+    with code.indent():
+        code.writeline("input_shape = input.shape")
+        code.writeline("input_stride = input.stride()")
+        for i in range(indices_len):
+            code.writeline(f"indices{i}_shape = indices[{i}].shape")
+            code.writeline(f"indices{i}_stride = indices[{i}].stride()")
+        code.writeline("values_shape = values.shape")
+        code.writeline("values_stride = values.stride()")
+        code.writeline("M = indices[0].numel()")
+        code.writeline(f"N = volume(input_shape[{indices_len}: ])")
+        code.writeline("block_size0 = min(256, max(1, triton.next_power_of_2(M)))")
+        code.writeline("block_size1 = min(1024, max(1, triton.next_power_of_2(N)))")
+        code.newline()
+        if flat:
+            code.writeline("grid = lambda meta: (")
+            with code.indent():
+                code.writeline("(1,)")
+                code.writeline("if accumulate")
+                code.writeline(
+                    "else (min(triton.cdiv(M, meta['BLOCK_SIZE0']), 65535),)"
+                )
+            code.writeline(")")
+        else:
+            code.writeline("grid = lambda meta: (")
+            with code.indent():
+                code.writeline("(min(triton.cdiv(N, meta['BLOCK_SIZE1']), 65535),)")
+                code.writeline("if accumulate")
+                code.writeline(
+                    "else (min(M * triton.cdiv(N, meta['BLOCK_SIZE1']), 65535),)"
+                )
+            code.writeline(")")
+        code.newline()
+        code.writeline("if accumulate:")
+        with code.indent():
+            emit_call(f"{kernel_name}_acc")
+        code.writeline("else:")
+        with code.indent():
+            emit_call(kernel_name)
+        code.writeline("return input")
+    code.newline()
+    code.newline()
+    return code
+
+
 def generate_index_put_wrapper(
     inp_rank,
     indices_len,
@@ -207,6 +535,10 @@ def generate_index_put_wrapper(
     kernel_name: str,
     code: IndentedBuffer,
 ):
+    if _use_xpu_1d_index_put():
+        return _generate_index_put_wrapper_xpu(
+            inp_rank, indices_len, index_rank, wrapper_name, kernel_name, code
+        )
     code.writeline(f"def {wrapper_name}(input, indices, values, accumulate):")
     with code.indent():
         code.writeline("input_shape = input.shape")
@@ -316,10 +648,100 @@ class IndexPutFunction:
             index_rank = 0
         else:
             index_rank = tensor_indices[0].ndim
-        return f"inp_rank_{inp_rank}_indices_len_{indices_len}_index_rank_{index_rank}"
+        key = f"inp_rank_{inp_rank}_indices_len_{indices_len}_index_rank_{index_rank}"
+        if _use_xpu_1d_index_put():
+            key += "_xpu1d"
+        return key
 
 
 _index_put_func = IndexPutFunction()
+
+
+@triton.jit
+def _index_put_mask_count(Mask, Counts, N, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    pos = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    take = tl.load(Mask + pos, pos < N, False)
+    tl.store(Counts + pid, tl.sum(take.to(tl.int32), 0))
+
+
+@triton.jit
+def _index_put_masked(
+    X,
+    Mask,
+    Value,
+    Counts,
+    Out,
+    N,
+    K,
+    ACCUMULATE: tl.constexpr,
+    SCALAR: tl.constexpr,
+    SINGLE_TILE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    pos = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    valid = pos < N
+    take = tl.load(Mask + pos, valid, False)
+    x = tl.load(X + pos, valid, 0)
+    if SCALAR:
+        v = tl.load(Value)
+    else:
+        local = tl.cumsum(take.to(tl.int32), 0)
+        if SINGLE_TILE:
+            tl.store(Counts, tl.sum(take.to(tl.int32), 0))
+            prior = 0
+        else:
+            prior = tl.load(Counts + pid - 1, pid > 0, 0)
+        index = prior + local - 1
+        v = tl.load(Value + index, take & (index < K), 0)
+    if ACCUMULATE:
+        v = x + v
+    tl.store(Out + pos, tl.where(take, v, x), valid)
+
+
+def _index_put_full_mask(inp, mask, values, accumulate):
+    n = inp.numel()
+    k = values.numel()
+    scalar = k == 1
+    out = torch.empty_like(inp)
+    if not n:
+        if k > 1:
+            raise RuntimeError(
+                "shape mismatch: value tensor cannot be broadcast to an empty selection"
+            )
+        return out
+    single_tile = n <= 4096
+    block = triton.next_power_of_2(n) if single_tile else 1024
+    tiles = triton.cdiv(n, block)
+    counts = values
+    with torch_device_fn.device(inp.device):
+        if not scalar:
+            counts = torch.empty(tiles, dtype=torch.int32, device=inp.device)
+            if not single_tile:
+                _index_put_mask_count[(tiles,)](mask, counts, n, block)
+                counts = cumsum(
+                    counts, 0, dtype=torch.int64 if n >= 2**31 else torch.int32
+                )
+        _index_put_masked[(tiles,)](
+            inp,
+            mask,
+            values,
+            counts,
+            out,
+            n,
+            k,
+            accumulate,
+            scalar,
+            single_tile,
+            block,
+            num_warps=4,
+        )
+        if not scalar and k != counts[-1].item():
+            raise RuntimeError(
+                "shape mismatch: value tensor does not match the number of selected elements"
+            )
+    return out
 
 
 def index_put(inp, indices, values, accumulate=False):
@@ -343,8 +765,154 @@ def index_put(inp, indices, values, accumulate=False):
             out, list(indices), values, accumulate
         )
 
+    if (
+        runtime.device.vendor_name == "nvidia"
+        and len(indices) == 1
+        and isinstance(indices[0], torch.Tensor)
+        and indices[0].dtype == torch.bool
+        and indices[0].ndim > 0
+        and indices[0].shape == inp.shape
+        and indices[0].is_contiguous()
+        and inp.is_contiguous()
+        and values.ndim <= 1
+        and values.is_contiguous()
+        and values.dtype == inp.dtype
+        and values.device == indices[0].device == inp.device
+        and not inp.is_complex()
+        and (not accumulate or inp.dtype != torch.bool)
+        and not (inp.is_neg() or values.is_neg())
+    ):
+        return _index_put_full_mask(inp, indices[0], values, accumulate)
     out = inp.clone()
+    if _try_index_put_cuda_dense(out, indices, values, accumulate):
+        return out
     return index_put_(out, indices, values, accumulate)
+
+
+def index_put_backward(grad_output, indices, inp_size, accumulate=False):
+    """Backward of ``index_put`` with respect to ``inp`` and ``values``.
+
+    With accumulation the ``inp`` gradient is the output gradient unchanged
+    and the ``values`` gradient gathers it at the indices; without
+    accumulation the ``inp`` gradient zeroes the assigned positions first.
+    """
+    logger.debug("GEMS INDEX_PUT_BACKWARD")
+    if accumulate:
+        grad_inp = grad_output
+    else:
+        grad_inp = index_fill(grad_output, 0, cat(list(indices), dim=0), 0)
+    grad_values = index_select(grad_output, 0, cat(list(indices), dim=0))
+    return grad_inp, grad_values
+
+
+@triton.jit
+def _index_put_dense(
+    X,
+    Index,
+    V,
+    COUNT,
+    WIDTH: tl.constexpr,
+    SHAPE: tl.constexpr,
+    INDEX_SHAPE: tl.constexpr,
+    INDEX_STRIDES: tl.constexpr,
+    VALUE_SHAPE: tl.constexpr,
+    VALUE_STRIDES: tl.constexpr,
+    ACCUMULATE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    WIDE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if WIDE:
+        pid = pid.to(tl.int64)
+    pos = pid * BLOCK + tl.arange(0, BLOCK)
+    i = pos // WIDTH
+    index_coordinates = ()
+    for axis in tl.static_range(len(INDEX_SHAPE) - 1, -1, -1):
+        index_coordinates = (i % INDEX_SHAPE[axis],) + index_coordinates
+        i //= INDEX_SHAPE[axis]
+    valid = pos < COUNT
+    dst = tl.full((BLOCK,), 0, pos.dtype)
+    for axis in tl.static_range(len(Index)):
+        idx_offset = tl.full((BLOCK,), 0, tl.int64)
+        for j in tl.static_range(len(INDEX_SHAPE)):
+            idx_offset += index_coordinates[j] * INDEX_STRIDES[axis][j]
+        idx = tl.load(Index[axis] + idx_offset, pos < COUNT, 0)
+        idx = tl.where(idx < 0, idx + SHAPE[axis], idx)
+        valid &= (idx >= 0) & (idx < SHAPE[axis])
+        tl.device_assert(
+            (pos >= COUNT) | ((idx >= 0) & (idx < SHAPE[axis])), "index out of bounds"
+        )
+        dst = dst * SHAPE[axis] + idx.to(pos.dtype)
+    value_offset = tl.full((BLOCK,), 0, tl.int64)
+    remaining = pos
+    for axis in tl.static_range(len(VALUE_SHAPE) - 1, -1, -1):
+        value_offset += (remaining % VALUE_SHAPE[axis]) * VALUE_STRIDES[axis]
+        remaining //= VALUE_SHAPE[axis]
+    value = tl.load(V + value_offset, valid, 0)
+    out = X + dst * WIDTH + pos % WIDTH
+    if ACCUMULATE:
+        tl.atomic_add(out, value, valid, sem="relaxed")
+    else:
+        tl.store(out, value, valid)
+
+
+def _try_index_put_cuda_dense(inp, indices, values, accumulate):
+    if (
+        runtime.device.vendor_name == "nvidia"
+        and 0 < len(indices) <= inp.ndim
+        and inp.is_contiguous()
+        and not inp.is_neg()
+        and not values.is_neg()
+        and values.device == inp.device
+        and values.dtype == inp.dtype
+        and inp.dtype
+        in (
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+            torch.int32,
+            torch.int64,
+        )
+        and (
+            not accumulate
+            or inp.dtype in (torch.float32, torch.float64, torch.int32, torch.int64)
+        )
+        and all(
+            isinstance(i, torch.Tensor)
+            and not i.is_neg()
+            and i.dtype in (torch.int64, torch.int32)
+            and i.device == inp.device
+            for i in indices
+        )
+    ):
+        index_shape = torch.broadcast_shapes(*(i.shape for i in indices))
+        indices = tuple(i.broadcast_to(index_shape) for i in indices)
+        target = (*index_shape, *inp.shape[len(indices) :])
+        values = values.broadcast_to(target)
+        if inp.numel() and values.numel():
+            width = math.prod(inp.shape[len(indices) :])
+            count = values.numel()
+            block = 128 if count < 4096 else 512
+            with torch_device_fn.device(inp.device):
+                _index_put_dense[(triton.cdiv(count, block),)](
+                    inp,
+                    tuple(indices),
+                    values,
+                    count,
+                    width,
+                    tuple(inp.shape[: len(indices)]),
+                    index_shape,
+                    tuple(i.stride() for i in indices),
+                    target,
+                    values.stride(),
+                    accumulate,
+                    block,
+                    max(inp.numel(), count) >= 2**31,
+                    num_warps=4,
+                )
+            return True
+    return False
 
 
 def index_put_(inp, indices, values, accumulate=False):
@@ -438,7 +1006,28 @@ def index_put_(inp, indices, values, accumulate=False):
         # direct broadcast
         values = values.broadcast_to(target_shape)
 
-    _index_put_func(inp_view, tensors, values, accumulate)
+    # Empty selection: there is nothing to write. Some backends reject a
+    # zero-sized launch (Ascend requires coreDim != 0), so return before the
+    # kernel is built. The broadcast above already validated the value shape.
+    # See Issue #7205.
+    if inp_view.numel() == 0 or tensors[0].numel() == 0:
+        return inp
+
+    if accumulate and inp_view.dtype in (torch.float16, torch.bfloat16):
+        # In-place atomics on a half-precision destination round on every
+        # addition, and the atomic order is unspecified, so duplicate indices
+        # both drift from the reference and make the result run-dependent.
+        # Accumulate in fp32 and cast back once; the cast copy is itself a
+        # FlagGems kernel, and atomic_add casts the loaded values to the
+        # destination dtype (fp32 here). See Issue #7205.
+        from flag_gems.ops.copy import copy_ as _copy_
+
+        work = torch.empty(inp_view.shape, dtype=torch.float32, device=inp_view.device)
+        _copy_(work, inp_view)
+        _index_put_func(work, tensors, values, accumulate)
+        _copy_(inp_view, work)
+    else:
+        _index_put_func(inp_view, tensors, values, accumulate)
 
     return inp
 

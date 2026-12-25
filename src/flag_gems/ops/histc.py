@@ -139,7 +139,11 @@ def histc(inp, bins=100, min=0, max=0):
         Tensor: Histogram represented as a tensor of shape (bins,)
     """
     logger.debug("GEMS HISTC")
+    # ATen histc returns a non-differentiable histogram, even for grad inputs.
+    return _histc_impl(inp, bins=bins, min=min, max=max)
 
+
+def _histc_impl(inp, bins=100, min=0, max=0):
     # Ensure input is contiguous
     inp = inp.contiguous()
 

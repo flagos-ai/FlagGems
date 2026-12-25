@@ -6,6 +6,8 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 
+from .copy import copy_
+
 logger = logging.getLogger(__name__)
 
 
@@ -285,14 +287,14 @@ def _replication_pad2d_backward_impl(
     if NC * H * W == 0:
         res = torch.zeros(N, C, H, W, device=x.device, dtype=x.dtype)
         if out is not None:
-            torch.ops.aten._copy_from(res.view(self.shape), out)
+            copy_(out, res.view(self.shape))
             return out
         return res.view(self.shape)
 
     if pl == 0 and pr == 0 and pt == 0 and pb == 0:
         res = go.view(N, C, H, W)
         if out is not None:
-            torch.ops.aten._copy_from(res, out)
+            copy_(out, res.view(self.shape))
             return out
         return res.view(self.shape)
 
@@ -444,7 +446,7 @@ def _replication_pad2d_backward_impl(
     res = gi.view(N, C, H, W)
 
     if out is not None:
-        torch.ops.aten._copy_from(res, out)
+        copy_(out, res.view(self.shape))
         return out
     return res.view(self.shape) if is_3d else res
 
