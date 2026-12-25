@@ -29,6 +29,7 @@ from flag_gems.utils.shape_utils import can_use_int32_index
 from flag_gems.utils.variance import (
     check_variance_dtype,
     sqrt_variance,
+    variance_shift,
     welford_combine,
 )
 
@@ -353,6 +354,14 @@ def _std_dim_kernel_non_inner_welford(
     count_acc = tl.zeros((TILE_K,), dtype=tl.float32)
     mean_acc = tl.zeros((TILE_K,), dtype=tl.float32)
     m2_acc = tl.zeros((TILE_K,), dtype=tl.float32)
+    # Keep the running mean in coordinates relative to a single finite
+    # per-column anchor. In particular, a constant 2**70 column contributes
+    # exactly zero even to the first merge with an empty accumulator.
+    origin = variance_shift(
+        tl.load(X + pid_m * N * K + columns, mask=valid_columns, other=0.0).to(
+            tl.float32
+        )
+    )
 
     for n0 in range(0, N, TILE_N):
         n_off = n0 + tl.arange(0, TILE_N)[:, None]
@@ -360,13 +369,10 @@ def _std_dim_kernel_non_inner_welford(
         x = tl.load(X + pid_m * N * K + n_off * K + k_off, mask=mask, other=0.0).to(
             tl.float32
         )
-        origin = tl.load(
-            X + pid_m * N * K + n0 * K + columns, mask=valid_columns, other=0.0
-        ).to(tl.float32)
         centered = tl.where(mask, x - origin[None, :], 0.0)
         t_count = tl.where(valid_columns, tl.minimum(TILE_N, N - n0), 0).to(tl.float32)
         offset_mean = tl.sum(centered, axis=0) / tl.maximum(t_count, 1.0)
-        t_mean = origin + offset_mean
+        t_mean = offset_mean
         delta = centered - offset_mean[None, :]
         t_m2 = tl.sum(tl.where(mask, delta * delta, 0.0), axis=0)
         # The zero-count identity must be selected before squaring the

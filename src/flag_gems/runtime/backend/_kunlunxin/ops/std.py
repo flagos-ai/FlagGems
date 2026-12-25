@@ -26,7 +26,12 @@ from flag_gems.utils.reduction_helpers import (
     fill_scalar_,
     normalize_dims,
 )
-from flag_gems.utils.variance import check_variance_dtype, sqrt_variance
+from flag_gems.utils.variance import (
+    check_variance_dtype,
+    sqrt_variance,
+    variance_mean_from_shift,
+    variance_shift,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,40 +52,78 @@ def _std_centered_moments(x, origin, mask, count):
 
 @libentry()
 @triton.jit
-def _std_flat_core_kernel(X, Tmp_mean, Tmp_m2, CHUNK: tl.constexpr):
+def _std_flat_core_kernel(
+    X, Tmp_mean, Tmp_m2, Tmp_direct, CHUNK: tl.constexpr, RETURN_MEAN: tl.constexpr
+):
     cdtype: tl.constexpr = (
         tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
     )
     pid = tl.program_id(0)
     off = pid * CHUNK + tl.arange(0, CHUNK)
     x = tl.load(X + off).to(cdtype)
-    origin = tl.load(X + pid * CHUNK).to(cdtype)
+    if RETURN_MEAN:
+        origin = variance_shift(tl.load(X).to(cdtype))
+    else:
+        origin = tl.load(X + pid * CHUNK).to(cdtype)
     centered = x - origin
     offset_mean = tl.sum(centered, axis=0) / CHUNK
     delta = centered - offset_mean
-    tl.store(Tmp_mean + pid, origin + offset_mean)
+    if RETURN_MEAN:
+        tl.store(Tmp_mean + pid, offset_mean)
+        tl.store(Tmp_direct + pid, tl.sum(x, axis=0) / CHUNK)
+    else:
+        tl.store(Tmp_mean + pid, origin + offset_mean)
     tl.store(Tmp_m2 + pid, tl.sum(delta * delta, axis=0))
 
 
 @libentry()
 @triton.jit
-def _std_flat_tail_kernel(X, Tmp_mean, Tmp_m2, start, NTAIL, TL: tl.constexpr):
+def _std_flat_tail_kernel(
+    X,
+    Tmp_mean,
+    Tmp_m2,
+    Tmp_direct,
+    start,
+    NTAIL,
+    TL: tl.constexpr,
+    RETURN_MEAN: tl.constexpr,
+):
     cdtype: tl.constexpr = (
         tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
     )
     off = tl.arange(0, TL)
     mask = off < NTAIL
     x = tl.load(X + start + off, mask=mask, other=0.0).to(cdtype)
-    origin = tl.load(X + start).to(cdtype)
-    mean, m2 = _std_centered_moments(x, origin, mask, NTAIL)
-    tl.store(Tmp_mean, mean)
+    if RETURN_MEAN:
+        origin = variance_shift(tl.load(X).to(cdtype))
+        centered = tl.where(mask, x - origin, 0.0)
+        offset_mean = tl.sum(centered, axis=0) / NTAIL
+        delta = centered - offset_mean
+        m2 = tl.sum(tl.where(mask, delta * delta, 0.0), axis=0)
+        tl.store(Tmp_mean, offset_mean)
+        tl.store(Tmp_direct, tl.sum(x, axis=0) / NTAIL)
+    else:
+        origin = tl.load(X + start).to(cdtype)
+        mean, m2 = _std_centered_moments(x, origin, mask, NTAIL)
+        tl.store(Tmp_mean, mean)
     tl.store(Tmp_m2, m2)
 
 
 @libentry()
 @triton.jit
 def _std_flat_merge_kernel(
-    Tmp_mean, Tmp_m2, Out, N, correction, nb, CHUNK: tl.constexpr, NLANES: tl.constexpr
+    X,
+    Tmp_mean,
+    Tmp_m2,
+    Tmp_direct,
+    Out,
+    Mean,
+    N,
+    correction,
+    nb,
+    CHUNK: tl.constexpr,
+    NLANES: tl.constexpr,
+    RETURN_MEAN: tl.constexpr,
 ):
     cdtype: tl.constexpr = (
         tl.float64 if Tmp_mean.dtype.element_ty == tl.float64 else tl.float32
@@ -97,13 +140,23 @@ def _std_flat_merge_kernel(
     delta = tl.where(mask, relative - center, 0.0)
     variance = tl.sum(m2 + weight * delta * delta, axis=0)
     variance = variance / tl.maximum(N - correction, 0.0)
-    tl.store(Out, sqrt_variance(variance).to(Out.dtype.element_ty))
+    if RETURN_MEAN:
+        direct = tl.load(Tmp_direct + off, mask=mask, other=0.0).to(cdtype)
+        direct_mean = tl.sum(direct * (weight / N), axis=0)
+        mean = variance_mean_from_shift(
+            variance_shift(tl.load(X).to(cdtype)), origin + center, direct_mean
+        )
+        tl.store(Out, variance.to(Out.dtype.element_ty))
+        tl.store(Mean, mean.to(Mean.dtype.element_ty))
+    else:
+        tl.store(Out, sqrt_variance(variance).to(Out.dtype.element_ty))
 
 
 @libentry()
 @triton.jit(do_not_specialize=["correction"])
 def _std_dim_row_kernel(
     Out,
+    Mean,
     X,
     M,
     N,
@@ -111,6 +164,7 @@ def _std_dim_row_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SINGLE_TILE: tl.constexpr,
+    RETURN_MEAN: tl.constexpr,
 ):
     cdtype: tl.constexpr = (
         tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
@@ -148,16 +202,23 @@ def _std_dim_row_kernel(
             sq_acc += tl.where(mask, delta * delta, 0.0)
         m2 = tl.sum(sq_acc, axis=1)[:, None]
     variance = m2 / tl.maximum(N - correction, 0.0)
-    tl.store(Out + rows, sqrt_variance(variance).to(Out.dtype.element_ty), row_mask)
+    if RETURN_MEAN:
+        tl.store(Out + rows, variance.to(Out.dtype.element_ty), row_mask)
+        tl.store(
+            Mean + rows, (origin + offset_mean).to(Mean.dtype.element_ty), row_mask
+        )
+    else:
+        tl.store(Out + rows, sqrt_variance(variance).to(Out.dtype.element_ty), row_mask)
 
 
-def _std_dim_dispatch(out, x_contiguous, M, N, effective_correction):
+def _std_dim_dispatch(out, x_contiguous, M, N, effective_correction, mean=None):
     BLOCK_N = min(8192, triton.next_power_of_2(N))
     BLOCK_M = min(128, triton.next_power_of_2(M))
     with torch_device_fn.device(x_contiguous.device):
         grid = (triton.cdiv(M, BLOCK_M), 1, 1)
         _std_dim_row_kernel[grid](
             out,
+            out if mean is None else mean,
             x_contiguous,
             M,
             N,
@@ -165,10 +226,11 @@ def _std_dim_dispatch(out, x_contiguous, M, N, effective_correction):
             BLOCK_M,
             BLOCK_N,
             SINGLE_TILE=N <= BLOCK_N,
+            RETURN_MEAN=mean is not None,
         )
 
 
-def _launch_std_flat(x, out, N, correction):
+def _launch_std_flat(x, out, N, correction, mean=None):
     CHUNK = _FLAT_CHUNK
     nfull = N // CHUNK
     tail = N % CHUNK
@@ -176,29 +238,42 @@ def _launch_std_flat(x, out, N, correction):
     dtype = accumulation_dtype(x.dtype)
     tmp_mean = torch.empty((nb,), dtype=dtype, device=x.device)
     tmp_m2 = torch.empty_like(tmp_mean)
+    tmp_direct = torch.empty_like(tmp_mean) if mean is not None else tmp_mean
     with torch_device_fn.device(x.device):
         if nfull:
             _std_flat_core_kernel[(nfull, 1, 1)](
-                x, tmp_mean, tmp_m2, CHUNK, buffer_size_limit=2048
+                x,
+                tmp_mean,
+                tmp_m2,
+                tmp_direct,
+                CHUNK,
+                RETURN_MEAN=mean is not None,
+                buffer_size_limit=2048,
             )
         if tail:
             _std_flat_tail_kernel[(1, 1, 1)](
                 x,
                 tmp_mean[nfull : nfull + 1],
                 tmp_m2[nfull : nfull + 1],
+                tmp_direct[nfull : nfull + 1],
                 nfull * CHUNK,
                 tail,
                 triton.next_power_of_2(tail),
+                RETURN_MEAN=mean is not None,
             )
         _std_flat_merge_kernel[(1, 1, 1)](
+            x,
             tmp_mean,
             tmp_m2,
+            tmp_direct,
             out,
+            out if mean is None else mean,
             N,
             correction,
             nb,
             CHUNK,
             triton.next_power_of_2(nb),
+            RETURN_MEAN=mean is not None,
         )
 
 

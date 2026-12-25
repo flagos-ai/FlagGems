@@ -30,7 +30,11 @@ from flag_gems.utils.reduction_helpers import (
     fill_scalar_,
     normalize_dims,
 )
-from flag_gems.utils.variance import check_variance_dtype
+from flag_gems.utils.variance import (
+    check_variance_dtype,
+    variance_mean_from_shift,
+    variance_shift,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +95,7 @@ def var_mean_welford_kernel(
 
     # 计算加权平均值
     weighted_sum = tl.sum(_mean * _count, axis=1)  # shape: (BLOCK_M,)
-    mean = weighted_sum / tl.maximum(total_count, 1)  # shape: (BLOCK_M,)
+    offset_mean = weighted_sum / tl.maximum(total_count, 1)  # shape: (BLOCK_M,)
 
     # 计算方差累积值
     # 对于每个元素，计算其对总体方差的贡献
@@ -183,6 +187,7 @@ def var_mean_kernel_1(
     X,
     Acc,
     Average,
+    Direct_average,
     Count,
     N,
     BLOCK_N: tl.constexpr,
@@ -191,32 +196,28 @@ def var_mean_kernel_1(
     pid = ext.program_id(0)
     offset = pid * BLOCK_N + tl.arange(0, BLOCK_N)
 
-    X = X + offset
-    Acc = Acc + pid
-    Average = Average + pid
-    Count = Count + pid
+    origin = variance_shift(tl.load(X).to(tl.float32))
     mask = offset < N
-
-    x = tl.load(X, mask, other=0.0).to(tl.float32)
-
+    x = tl.load(X + offset, mask, other=0.0).to(tl.float32)
     count = tl.sum(mask.to(tl.float32))
-    average = tl.sum(x) / count
-    # Center first: squaring the original values can overflow even when
-    # their variance is zero. Ignore inactive lanes of the last partial.
-    delta = tl.where(mask, x - average, 0.0)
-    acc = tl.sum(delta * delta)
-
-    tl.store(Average, average)
-    tl.store(Acc, acc)
-    tl.store(Count, count)
+    centered = tl.where(mask, x - origin, 0.0)
+    average = tl.sum(centered) / count
+    delta = centered - average
+    acc = tl.sum(tl.where(mask, delta * delta, 0.0))
+    tl.store(Average + pid, average)
+    tl.store(Direct_average + pid, tl.sum(x) / count)
+    tl.store(Acc + pid, acc)
+    tl.store(Count + pid, count)
 
 
 @libentry()
 @triton.heuristics(_hcu.HEURISTICS_CONFIGS["var_mean"])
 @triton.jit(do_not_specialize=["correction"])
 def var_mean_kernel_2(
+    X,
     Acc,
     Average,
+    Direct_average,
     Count,
     Var,
     Mean,
@@ -241,14 +242,20 @@ def var_mean_kernel_2(
 
     # 计算加权平均值
     weighted_sum = tl.sum(average * count)
-    mean = weighted_sum / tl.maximum(total_count, 1)
+    offset_mean = weighted_sum / tl.maximum(total_count, 1)
 
     # 计算方差累积值
     # 对于每个块，计算其对总体方差的贡献
     # 这是 Welford 算法的并行化版本
-    delta = tl.where(mask, average - mean, 0.0)
+    delta = tl.where(mask, average - offset_mean, 0.0)
     local_var_contrib = acc + count * delta * delta
     nvar = tl.sum(local_var_contrib)
+    direct = tl.load(Direct_average + offset, mask, other=0.0).to(tl.float32)
+    mean = variance_mean_from_shift(
+        variance_shift(tl.load(X).to(tl.float32)),
+        offset_mean,
+        tl.sum(direct * (count / N)),
+    )
 
     var = nvar / tl.maximum(N - correction, 0.0)
     tl.store(Mean, mean)
@@ -289,11 +296,23 @@ def var_mean(x, dim=None, *, correction=None, keepdim=False):
             [BLOCK_NUM], dtype=accumulation_dtype(x.dtype), device=x.device
         )
         average = torch.empty_like(acc)
+        direct_average = torch.empty_like(acc)
         count = torch.empty_like(acc)
         with torch_device_fn.device(x.device):
-            var_mean_kernel_1[(BLOCK_NUM,)](x, acc, average, count, N, BLOCK_N=BLOCK_N)
+            var_mean_kernel_1[(BLOCK_NUM,)](
+                x, acc, average, direct_average, count, N, BLOCK_N=BLOCK_N
+            )
             var_mean_kernel_2[(1,)](
-                acc, average, count, var, mean, N, correction, BLOCK_NUM
+                x,
+                acc,
+                average,
+                direct_average,
+                count,
+                var,
+                mean,
+                N,
+                correction,
+                BLOCK_NUM,
             )
     else:
         x = compress_dims(x, dims)

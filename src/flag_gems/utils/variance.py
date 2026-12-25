@@ -58,3 +58,18 @@ def welford_combine(mean_x, count_x, M_x, mean_y, count_y, M_y):
 def sqrt_variance(variance):
     """Clamp round-off below zero without turning NaN into zero."""
     return tl.sqrt(tl.where(variance < 0.0, 0.0, variance))
+
+
+@triton.jit
+def variance_shift(origin):
+    limit: tl.constexpr = 2.0**965 if origin.dtype == tl.float64 else 2.0**100
+    return tl.where(tl.abs(origin) <= limit, origin, 0.0)
+
+
+@triton.jit
+def variance_mean_from_shift(shift, offset_mean, direct_mean):
+    shifted_mean = shift + offset_mean
+    # An outlier anchor may nearly cancel the final offset mean. Then the
+    # independently accumulated direct mean is better conditioned.
+    use_shift = tl.abs(shifted_mean) * 8.0 >= tl.abs(shift)
+    return tl.where(use_shift, shifted_mean, direct_mean)

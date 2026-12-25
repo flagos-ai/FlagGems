@@ -21,7 +21,12 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils.reduction_helpers import normalize_dims
-from flag_gems.utils.variance import check_variance_dtype
+from flag_gems.utils.variance import (
+    check_variance_dtype,
+    variance_mean_from_shift,
+    variance_shift,
+    welford_combine,
+)
 
 from ..utils.config_utils import MAX_GRID_DIM
 
@@ -61,21 +66,29 @@ def var_mean_kernel(
         m_offset = tile_id * BLOCK_M + tl.arange(0, BLOCK_M)
         row_mask = m_offset < M
 
+        origin = variance_shift(
+            tl.load(X + m_offset * N, row_mask, other=0.0).to(tl.float32)
+        )
         _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-        _sum2 = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+        direct = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
         for col_off in tl.range(0, N, BLOCK_N):
             n_offset = col_off + tl.arange(0, BLOCK_N)
             offset = m_offset[:, None] * N + n_offset[None, :]
             mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
             x = tl.load(X + offset, mask, other=0.0).to(tl.float32)
-            _sum += x
-            _sum2 += x * x
-
-        total_sum = tl.sum(_sum, axis=1)
-        total_sum2 = tl.sum(_sum2, axis=1)
-        mean = total_sum / N
-        var = (total_sum2 - total_sum * total_sum / N) / (N - correction)
-        var = tl.maximum(var, 0.0)
+            _sum += tl.where(mask, x - origin[:, None], 0.0)
+            direct += x
+        offset_mean = tl.sum(_sum, axis=1) / N
+        mean = variance_mean_from_shift(origin, offset_mean, tl.sum(direct, axis=1) / N)
+        _m2 = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+        for col_off in tl.range(0, N, BLOCK_N):
+            n_offset = col_off + tl.arange(0, BLOCK_N)
+            offset = m_offset[:, None] * N + n_offset[None, :]
+            mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
+            x = tl.load(X + offset, mask, other=0.0).to(tl.float32)
+            delta = (x - origin[:, None]) - offset_mean[:, None]
+            _m2 += tl.where(mask, delta * delta, 0.0)
+        var = tl.sum(_m2, axis=1) / tl.maximum(N - correction, 0.0)
 
         tl.store(Mean + m_offset, mean, row_mask)
         tl.store(Var + m_offset, var, row_mask)
@@ -87,6 +100,7 @@ def var_mean_global_kernel_1(
     X,
     Mid_sum,
     Mid_sum2,
+    Mid_direct,
     M,
     BLOCK_SIZE: tl.constexpr,
     num_stages: tl.constexpr = 1,
@@ -94,26 +108,34 @@ def var_mean_global_kernel_1(
     pid = tl.program_id(0)
     num_prog = tl.num_programs(0)
     num_tile = (M + BLOCK_SIZE - 1) // BLOCK_SIZE
+    origin = variance_shift(tl.load(X).to(tl.float32))
     for tile_id in tl.range(pid, num_tile, num_prog, num_stages=num_stages):
         offset = tile_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offset < M
         x = tl.load(X + offset, mask=mask, other=0.0).to(tl.float32)
-        sum_val = tl.sum(x, axis=0)
-        sum2_val = tl.sum(x * x, axis=0)
-        tl.store(Mid_sum + tile_id, sum_val)
-        tl.store(Mid_sum2 + tile_id, sum2_val)
+        count = tl.minimum(BLOCK_SIZE, M - tile_id * BLOCK_SIZE)
+        centered = tl.where(mask, x - origin, 0.0)
+        offset_mean = tl.sum(centered, axis=0) / count
+        delta = centered - offset_mean
+        m2 = tl.sum(tl.where(mask, delta * delta, 0.0), axis=0)
+        tl.store(Mid_sum + tile_id, offset_mean)
+        tl.store(Mid_sum2 + tile_id, m2)
+        tl.store(Mid_direct + tile_id, tl.sum(x, axis=0) / count)
 
 
 @libentry()
 @triton.jit(do_not_specialize=["correction"])
 def var_mean_global_kernel_2(
+    X,
     Mid_sum,
     Mid_sum2,
+    Mid_direct,
     Var,
     Mean,
     N,
     correction,
     MID_SIZE,
+    BLOCK_SIZE: tl.constexpr,
     BLOCK_MID: tl.constexpr,
 ):
     offset = tl.arange(0, BLOCK_MID)
@@ -121,12 +143,19 @@ def var_mean_global_kernel_2(
     partial_sum = tl.load(Mid_sum + offset, mask=mask, other=0.0).to(tl.float32)
     partial_sum2 = tl.load(Mid_sum2 + offset, mask=mask, other=0.0).to(tl.float32)
 
-    total_sum = tl.sum(partial_sum)
-    total_sum2 = tl.sum(partial_sum2)
-
-    mean = total_sum / N
-    var = (total_sum2 - total_sum * total_sum / N) / (N - correction)
-    var = tl.maximum(var, 0.0)
+    count = tl.where(
+        mask, tl.minimum(BLOCK_SIZE, N - offset.to(tl.int64) * BLOCK_SIZE), 0
+    ).to(tl.float32)
+    offset_mean, _, m2 = tl.reduce(
+        (partial_sum, count, partial_sum2), axis=0, combine_fn=welford_combine
+    )
+    direct = tl.load(Mid_direct + offset, mask=mask, other=0.0).to(tl.float32)
+    mean = variance_mean_from_shift(
+        variance_shift(tl.load(X).to(tl.float32)),
+        offset_mean,
+        tl.sum(direct * (count / N)),
+    )
+    var = m2 / tl.maximum(N - correction, 0.0)
 
     tl.store(Mean, mean)
     tl.store(Var, var)
@@ -157,7 +186,7 @@ def _dim_path_geometry(reduction_len):
 def var_mean(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_ENFLAME_GCU400 VAR_MEAN")
     check_variance_dtype(x.dtype, "var_mean")
-    if x.numel() == 0:
+    if x.numel() == 0 or x.dtype == torch.float64:
         from flag_gems.ops.var_mean import _var_mean_forward
 
         return _var_mean_forward(x, dim, correction=correction, keepdim=keepdim)
@@ -187,6 +216,8 @@ def var_mean(x, dim=None, *, correction=None, keepdim=False):
 
         mid_sum = torch.empty([mid_size], dtype=torch.float32, device=x.device)
         mid_sum2 = torch.empty([mid_size], dtype=torch.float32, device=x.device)
+        mid_direct = torch.empty_like(mid_sum2)
+        x = x.contiguous()
 
         grid_size = min(mid_size, 8)
 
@@ -195,19 +226,23 @@ def var_mean(x, dim=None, *, correction=None, keepdim=False):
                 x,
                 mid_sum,
                 mid_sum2,
+                mid_direct,
                 N,
                 BLOCK_SIZE=block_size,
                 num_stages=num_stages,
                 num_warps=1,
             )
             var_mean_global_kernel_2[(1, 1, 1)](
+                x,
                 mid_sum,
                 mid_sum2,
+                mid_direct,
                 var,
                 mean,
                 N,
                 correction,
                 mid_size,
+                BLOCK_SIZE=block_size,
                 BLOCK_MID=block_mid,
                 num_warps=1,
             )

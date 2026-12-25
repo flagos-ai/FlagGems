@@ -92,6 +92,82 @@ def test_operator_contract_var_mean_partial_precision(dtype):
 
 
 @pytest.mark.var_mean
+@pytest.mark.var_mean_backward
+@pytest.mark.parametrize("seed", [910301, 910302])
+@pytest.mark.parametrize(
+    "dtype,count,offset,spread,alternating",
+    [
+        (torch.float16, 32769, 0.0, 16.0, False),
+        (torch.float32, 32769, 4096.0, 0.25, False),
+        (torch.bfloat16, 32768, 160.0, 0.4, True),
+    ],
+)
+def test_var_mean_large_partial_precision_and_gradient(
+    seed, dtype, count, offset, spread, alternating, dispatch_through_gems
+):
+    # Generate the same quantized logical values on every device. The
+    # independently promoted CPU FP64 tensor is the accuracy reference.
+    rng = torch.Generator(device="cpu").manual_seed(seed)
+    values = torch.randn(count, generator=rng) * spread + offset
+    if alternating:
+        block_id = torch.arange(count) // 1024
+        values += torch.where(block_id % 2 == 0, 0.4, -0.4)
+    source = values.to(dtype)
+    gold = source.double().requires_grad_()
+    ref_var, ref_mean = torch.var_mean(gold, dim=None, correction=0)
+    (ref_grad,) = torch.autograd.grad(
+        (ref_var, ref_mean), gold, (torch.ones_like(ref_var), torch.ones_like(ref_mean))
+    )
+
+    # Native CPU typed autograd provides an independently measured rounding
+    # envelope. The actual gradient is also compared to the FP64 gold.
+    native_x = source.detach().clone().requires_grad_()
+    native_var, native_mean = torch.var_mean(native_x, correction=0)
+    (native_grad,) = torch.autograd.grad(
+        (native_var, native_mean),
+        native_x,
+        (torch.ones_like(native_var), torch.ones_like(native_mean)),
+    )
+    x = source.to(flag_gems.device)
+    direct_var, direct_mean = flag_gems.var_mean(x, dim=None, correction=0)
+    repeat_var, repeat_mean = flag_gems.var_mean(x, dim=None, correction=0)
+    utils.gems_assert_equal(direct_var.cpu(), repeat_var.cpu())
+    utils.gems_assert_equal(direct_mean.cpu(), repeat_mean.cpu())
+    direct_grad = flag_gems.var_mean_backward(
+        torch.ones_like(direct_var), torch.ones_like(direct_mean), x, None, 0, False
+    )
+    x = x.detach().requires_grad_()
+    with dispatch_through_gems("var_mean", "var_mean.correction"):
+        var, mean = torch.ops.aten.var_mean.correction(x, dim=None, correction=0)
+        (grad,) = torch.autograd.grad(
+            (var, mean), x, (torch.ones_like(var), torch.ones_like(mean))
+        )
+    for got, ref in (
+        (direct_var, ref_var),
+        (direct_mean, ref_mean),
+        (var, ref_var),
+        (mean, ref_mean),
+    ):
+        utils.gems_assert_close(got.cpu(), ref, dtype, atol=1e-8)
+    # A gradient's scale is 1/N. Default absolute tolerance would hide an
+    # incorrect whole gradient. Bound both FP64 errors by the independently
+    # measured typed-CPU errors, plus at most one result-dtype rounding unit.
+    native_error = (native_grad.double() - ref_grad).abs()
+    rounded = ref_grad.to(dtype)
+    one_ulp = (
+        torch.nextafter(rounded, torch.full_like(rounded, float("inf"))).double()
+        - rounded.double()
+    ).abs()
+    for actual in (grad.cpu(), direct_grad.cpu()):
+        error = (actual.double() - ref_grad).abs()
+        utils.gems_assert_close(
+            actual, ref_grad, dtype, atol=float(native_error.max() + one_ulp.max())
+        )
+        assert error.norm() <= native_error.norm() + one_ulp.norm()
+        assert error.max() <= native_error.max() + one_ulp.max()
+
+
+@pytest.mark.var_mean
 @pytest.mark.skipif(not utils.fp64_is_supported, reason="Backend has no FP64")
 @pytest.mark.parametrize("dim", [None, 0, 1, [0, 1], []])
 def test_operator_contract_var_mean_strided_fp64(dim):

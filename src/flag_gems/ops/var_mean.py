@@ -30,7 +30,12 @@ from flag_gems.utils.reduction_helpers import (
     fill_scalar_,
     normalize_dims,
 )
-from flag_gems.utils.variance import check_variance_dtype, welford_combine
+from flag_gems.utils.variance import (
+    check_variance_dtype,
+    variance_mean_from_shift,
+    variance_shift,
+    welford_combine,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +87,7 @@ def var_mean_kernel_1(
     X,
     Acc,
     Average,
+    Direct_average,
     Count,
     N,
     BLOCK_N: tl.constexpr,
@@ -93,30 +99,29 @@ def var_mean_kernel_1(
     pid = ext.program_id(0)
     offset = pid * BLOCK_N + tl.arange(0, BLOCK_N)
 
-    X = X + offset
-    Acc = Acc + pid
-    Average = Average + pid
-    Count = Count + pid
+    shift = variance_shift(tl.load(X).to(cdtype))
     mask = offset < N
-
-    x = tl.load(X, mask, other=0.0).to(cdtype)
-
+    x = tl.load(X + offset, mask, other=0.0).to(cdtype)
+    centered = tl.where(mask, x - shift, 0.0)
     count = tl.sum(mask.to(tl.int64))
-    average = tl.sum(x) / count
-    delta = x - average
+    average = tl.sum(centered) / count
+    delta = centered - average
     acc = tl.sum(tl.where(mask, delta * delta, 0.0))
 
-    tl.store(Average, average)
-    tl.store(Acc, acc)
-    tl.store(Count, count)
+    tl.store(Average + pid, average)
+    tl.store(Direct_average + pid, tl.sum(x) / count)
+    tl.store(Acc + pid, acc)
+    tl.store(Count + pid, count)
 
 
 @libentry()
 @triton.heuristics(runtime.get_heuristic_config("var_mean"))
 @triton.jit(do_not_specialize=["correction"])
 def var_mean_kernel_2(
+    X,
     Acc,
     Average,
+    Direct_average,
     Count,
     Var,
     Mean,
@@ -137,8 +142,14 @@ def var_mean_kernel_2(
     average = tl.load(Average, mask, other=0.0).to(cdtype)
     count = tl.load(Count, mask, other=0)
 
-    mean, _, nvar = tl.reduce((average, count, acc), axis=0, combine_fn=welford_combine)
-
+    offset_mean, _, nvar = tl.reduce(
+        (average, count, acc), axis=0, combine_fn=welford_combine
+    )
+    direct_average = tl.load(Direct_average + offset, mask, other=0.0).to(cdtype)
+    direct_mean = tl.sum(direct_average * (count.to(cdtype) / N))
+    mean = variance_mean_from_shift(
+        variance_shift(tl.load(X).to(cdtype)), offset_mean, direct_mean
+    )
     var = nvar / tl.maximum(N - correction, 0.0)
     tl.store(Mean, mean)
     tl.store(Var, var)
@@ -226,10 +237,13 @@ def _var_mean_forward(x, dim, *, correction, keepdim):
             dtype = accumulation_dtype(x.dtype)
             acc = torch.empty((chunks,), dtype=dtype, device=x.device)
             average = torch.empty_like(acc)
+            direct_average = torch.empty_like(acc)
             count = torch.empty((chunks,), dtype=torch.int64, device=x.device)
-            var_mean_kernel_1[(chunks,)](x, acc, average, count, N, BLOCK_N=block)
+            var_mean_kernel_1[(chunks,)](
+                x, acc, average, direct_average, count, N, BLOCK_N=block
+            )
             var_mean_kernel_2[(1,)](
-                acc, average, count, var, mean, N, correction, chunks
+                x, acc, average, direct_average, count, var, mean, N, correction, chunks
             )
         else:
             var_mean_welford_kernel[(M,)](x, var, mean, M, N, correction, BLOCK_N=block)
