@@ -385,19 +385,21 @@ def test_hopper_single_tail(rows, width):
     )
 
     x = torch.randn(rows, width, device=flag_gems.device)
+    if rows < 8192:
+        assert try_softmax_single_tail(x) is None
     x[0].fill_(-torch.inf)
     x[1, -1] = 1000.0
     x[2, -1] = -torch.inf
     x.requires_grad_()
     grad = torch.randn_like(x)
     ref = torch.softmax(x, dim=-1)
-    actual = try_softmax_single_tail(x) if rows < 8192 else flag_gems.softmax(x, -1)
-    if rows < 8192:
-        assert actual is None
-        return
-    assert actual is not None
+    actual = flag_gems.softmax(x, -1)
     utils.gems_assert_close(actual, ref, x.dtype, equal_nan=True)
-    dx = torch.autograd.grad(actual, x, grad)[0]
+    dx = (
+        flag_gems.softmax_backward(grad, actual, -1, x.dtype)
+        if rows < 8192
+        else torch.autograd.grad(actual, x, grad)[0]
+    )
     expected = torch.autograd.grad(ref, x, grad)[0]
     utils.gems_assert_close(dx, expected, x.dtype, equal_nan=True)
 
