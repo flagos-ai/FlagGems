@@ -337,7 +337,7 @@ from .alpha_dropout import alpha_dropout  # noqa: F401
 from .alpha_dropout_ import alpha_dropout_  # noqa: F401
 from .amax import amax
 from .amax_backward import amax_backward
-from .amin import amin, amin_
+from .amin import amin, amin_, amin_backward
 from .aminmax import aminmax
 from .aminmax_reduce_all import _aminmax
 from .and_scalar import and_scalar
@@ -1628,6 +1628,7 @@ __all__ = [
     "amax_backward",
     "amin",
     "amin_",
+    "amin_backward",
     "aminmax",
     "and_scalar",
     "and_tensor",

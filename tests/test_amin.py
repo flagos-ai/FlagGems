@@ -285,9 +285,15 @@ def test_amin_backward_noncontiguous_and_nan():
     )
     inp[0, 0, 0] = float("nan")
     grad = torch.randn((19, 17), dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp.detach(), False).requires_grad_()
+    # Native KLX reductions drop NaNs; CPU preserves the PyTorch gradient contract.
+    reference_device = (
+        "cpu"
+        if flag_gems.vendor_name == "kunlunxin"
+        else utils.to_reference(inp, False).device
+    )
+    ref_inp = inp.detach().to(reference_device).requires_grad_()
     expected = torch.autograd.grad(
-        torch.amin(ref_inp, dim=2), ref_inp, utils.to_reference(grad, False)
+        torch.amin(ref_inp, dim=2), ref_inp, grad.to(reference_device)
     )[0]
     output = flag_gems.amin(inp, dim=(2,))
     result = flag_gems.amin_backward(grad, inp, output, dim=(2,))

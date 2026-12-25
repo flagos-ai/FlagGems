@@ -858,3 +858,15 @@ nested_tensor_from_tensor_list:
     - [[64, 512, 512], [32, 512, 512], [96, 512, 512]]
     - [[1024, 1024], [2048, 1024], [512, 1024], [1536, 1024]]
   shape_desc: "list of component shapes"
+
+amin_backward:
+  # Mirror the generic master entry: row, tail, square and batched reductions
+  # exercise the fused tie-count path. Without this entry the platform file
+  # falls back to the UnaryReductionBenchmark defaults.
+  shapes:
+    - [64, 64]
+    - [65, 129]
+    - [256, 512]
+    - [1024, 1024]
+    - [64, 512, 64]
+  shape_desc: M, N
