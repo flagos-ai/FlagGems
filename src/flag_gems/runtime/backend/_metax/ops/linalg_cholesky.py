@@ -254,6 +254,7 @@ def _transpose_kernel(
 
 def linalg_cholesky(A, upper=False):
     """Cholesky decomposition matching torch.linalg.cholesky(A, upper=upper)."""
+    logger.debug("GEMS_METAX LINALG_CHOLESKY")
     if isinstance(upper, torch.Tensor):
         up = bool(upper.item())
     else:

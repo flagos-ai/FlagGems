@@ -212,6 +212,7 @@ def gcd_out(lhs, rhs, *, out=None):
 
 
 def gcd_(A, B):
+    logger.debug("GEMS_KUNLUNXIN GCD_")
     lhs, rhs, promoted_dtype = _materialize_inputs(A, B)
     if A.is_contiguous() and A.dtype == promoted_dtype:
         _launch_gcd(lhs.reshape(-1), rhs.reshape(-1), A.reshape(-1))

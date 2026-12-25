@@ -322,7 +322,7 @@ class _SparseAddmmFunction(torch.autograd.Function):
 
 
 def _sparse_addmm(self, mat1, mat2, *, beta=1.0, alpha=1.0):
-    logger.debug("GEMS_ENFLAME _SPARSE_ADDMM")
+    logger.debug("GEMS_ENFLAME_GCU400 _SPARSE_ADDMM")
     if torch.is_grad_enabled() and (
         self.requires_grad or mat1.requires_grad or mat2.requires_grad
     ):
@@ -331,7 +331,7 @@ def _sparse_addmm(self, mat1, mat2, *, beta=1.0, alpha=1.0):
 
 
 def _sparse_addmm_out(self, mat1, mat2, *, beta=1.0, alpha=1.0, out=None):
-    logger.debug("GEMS_ENFLAME _SPARSE_ADDMM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 _SPARSE_ADDMM_OUT")
     if out is None:
         raise TypeError("_sparse_addmm(): out must be provided for out variant")
     return _sparse_addmm_impl(self, mat1, mat2, beta=beta, alpha=alpha, out=out)

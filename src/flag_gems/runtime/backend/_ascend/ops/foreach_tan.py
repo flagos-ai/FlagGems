@@ -19,7 +19,11 @@
 shared ``c_tan`` body.
 """
 
+import logging
+
 from ._foreach_unary_fused import OP_TAN, _run, _Spec
+
+logger = logging.getLogger(__name__)
 
 _SPEC = _Spec(
     OP_TAN,
@@ -32,6 +36,7 @@ _SPEC = _Spec(
 
 
 def foreach_tan(self):
+    logger.debug("GEMS_ASCEND FOREACH_TAN")
     return _run(_SPEC, self, inplace=False)
 
 

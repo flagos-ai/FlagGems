@@ -434,7 +434,7 @@ _SINGLE_BLOCK_TILE_N = 2048
 _LARGE_ROW_BITS_PER_PASS = 2
 
 
-def radix_sort(arr, k_bits=8, descending=False):
+def radix_sort(arr, k_bits=8, descending=False, with_indices=True):
     n = arr.shape[-1]
     m = arr.numel() // n
     assert n < (1 << 30), "we have not implemented 2**30 per launch"
@@ -481,13 +481,17 @@ def radix_sort(arr, k_bits=8, descending=False):
         # (measured idx_match_ratio of just 0.4%). n < 2**30 is guaranteed by the
         # assert above, so int32 is used on the wire and the result is converted back
         # to int64. This also halves the per-pass memory traffic of associate.
-        indices_in = (
-            torch.arange(0, n, dtype=torch.int32, device=arr_in.device)
-            .broadcast_to(arr.shape)
-            .contiguous()
-        )
+        if single_block or with_indices:
+            indices_in = (
+                torch.arange(0, n, dtype=torch.int32, device=arr_in.device)
+                .broadcast_to(arr.shape)
+                .contiguous()
+            )
+            indices_out = torch.empty_like(indices_in)
+        else:
+            indices_in = None
+            indices_out = None
         arr_out = torch.empty_like(arr)
-        indices_out = torch.empty_like(indices_in)
 
         if single_block:
             # One CTA per row: all n_passes rounds ping-pong inside a single kernel,
@@ -508,6 +512,8 @@ def radix_sort(arr, k_bits=8, descending=False):
                 descending,
                 TILE_N_SWEEP,
             )
+            if not with_indices:
+                return sorted_arr, None
             return sorted_arr, sorted_idx.to(torch.int64)
 
         # Multi-block path: each pass = hist (exclusive writes) + reduce_sum prefix +
@@ -568,6 +574,8 @@ def radix_sort(arr, k_bits=8, descending=False):
             arr_in, arr_out = arr_out, arr_in
             indices_in, indices_out = indices_out, indices_in
 
+    if not with_indices:
+        return arr_in, None
     return arr_in, indices_in.to(torch.int64)
 
 
@@ -606,6 +614,7 @@ def sort_kernel(
 
 
 def sort(inp, dim=-1, descending=False):
+    logger.debug("GEMS_ENFLAME_GCU400 SORT")
     return index_autograd(
         "sort", _sort_forward_impl, [inp], {"dim": dim, "descending": descending}
     )
@@ -622,12 +631,12 @@ def sort_stable(inp, *, stable, dim=-1, descending=False):
 
 def _sort_forward_impl(inp, dim=-1, descending=False):
     # We only implement stable radix sort here
-    logger.debug("GEMS_ENFLAME SORT")
+    logger.debug("GEMS_ENFLAME_GCU400 SORT")
     return _sort_stable_forward_impl(inp, stable=False, dim=dim, descending=descending)
 
 
 def _sort_stable_forward_impl(inp, *, stable, dim=-1, descending=False):
-    logger.debug("GEMS_ENFLAME SORT_STABLE")
+    logger.debug("GEMS_ENFLAME_GCU400 SORT_STABLE")
     # We only implement stable radix sort here
     _ = stable
     sort_elem_cnt = inp.shape[dim]
@@ -648,8 +657,7 @@ def _sort_stable_forward_impl(inp, *, stable, dim=-1, descending=False):
     # produces the torch.sort(stable=True) reference order. Shapes/dtypes
     # outside its VDMEM envelope fall through to the generic radix below.
     if _sort_mradix.sort_mradix_supported(inp):
-        out, out_index32 = _sort_mradix.sort_mradix(inp, inp.shape, descending)
-        out_index = out_index32.to(torch.int64)
+        out, out_index = _sort_mradix.sort_mradix(inp, inp.shape, descending)
     else:
         # The per-pass cost of radix scales with num_bins (per-bin compare + cumsum)
         # and the total work scales with 2**k * num_bits/k, while the pass count

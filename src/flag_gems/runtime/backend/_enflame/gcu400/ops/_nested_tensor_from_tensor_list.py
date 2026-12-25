@@ -304,7 +304,7 @@ def _nested_tensor_from_tensor_list(
     tensors. Each element of ``tensor_list`` becomes a component of the
     resulting nested tensor."""
 
-    logger.debug("GEMS_ENFLAME _NESTED_TENSOR_FROM_TENSOR_LIST")
+    logger.debug("GEMS_ENFLAME_GCU400 _NESTED_TENSOR_FROM_TENSOR_LIST")
     # Build each component honouring the optional dtype/device overrides. The
     # default strided construction ``torch.nested.nested_tensor`` re-dispatches
     # into this same aten op (infinite recursion once FlagGems overrides it), so

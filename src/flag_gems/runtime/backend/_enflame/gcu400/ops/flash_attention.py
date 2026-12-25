@@ -29,7 +29,7 @@ def flash_attention(
     scale=None,
     enable_gqa=False,
 ):
-    logger.debug("GEMS_ENFLAME FLASH_ATTENTION")
+    logger.debug("GEMS_ENFLAME_GCU400 FLASH_ATTENTION")
     return scaled_dot_product_attention(
         query,
         key,

@@ -32,7 +32,7 @@ def isneginf_func(x):
 
 
 def isneginf(A):
-    logger.debug("GEMS_TSINGMICRO ISNEGINF")
+    logger.debug("GEMS_TSINGMICRO_TX82 ISNEGINF")
     return isneginf_func(A)
 
 

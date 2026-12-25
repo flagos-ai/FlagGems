@@ -207,38 +207,29 @@ def _launch_zero_kernel(tensor: torch.Tensor) -> torch.Tensor:
     return tensor
 
 
-def zero(*args, **kwargs):
-    logger.debug("GEMS_ENFLAME ZERO")
-    target = None
-    if len(args) >= 1 and isinstance(args[0], torch.Tensor):
-        target = args[0]
-    elif "self" in kwargs and isinstance(kwargs["self"], torch.Tensor):
-        target = kwargs["self"]
-    elif "input" in kwargs and isinstance(kwargs["input"], torch.Tensor):
-        target = kwargs["input"]
-    elif "out" in kwargs and isinstance(kwargs["out"], torch.Tensor):
-        target = kwargs["out"]
-    else:
-        raise ValueError(
-            "zero expects a Tensor as the first argument or in kwargs as 'self', 'input', or 'out'"
+def _prepare_zero_out(self, out):
+    if out.dtype != self.dtype:
+        raise RuntimeError(
+            f"Expected out tensor to have dtype {self.dtype}, got {out.dtype}"
         )
-    return _launch_zero_kernel(target)
+    if out.device != self.device:
+        raise RuntimeError("zero.out input and output must be on the same device")
+    if out.shape != self.shape:
+        out.resize_(self.shape)
+    return out
 
 
-def zero_out(*args, **kwargs):
-    logger.debug("GEMS_ENFLAME ZERO_OUT")
-    out = None
-    if "out" in kwargs and isinstance(kwargs["out"], torch.Tensor):
-        out = kwargs["out"]
-    elif len(args) >= 1 and isinstance(args[0], torch.Tensor):
-        out = args[0]
-    else:
-        raise ValueError(
-            "zero_out expects an output Tensor as the first positional argument or 'out' kwarg"
-        )
-    return _launch_zero_kernel(out)
+def zero(self):
+    """Return a fresh zero tensor and preserve the input's values."""
+    logger.debug("GEMS_ENFLAME_GCU400 ZERO")
+    return _launch_zero_kernel(torch.empty_like(self))
+
+
+def zero_out(self, *, out):
+    logger.debug("GEMS_ENFLAME_GCU400 ZERO_OUT")
+    return _launch_zero_kernel(_prepare_zero_out(self, out))
 
 
 def zero_(x: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME ZERO_")
+    logger.debug("GEMS_ENFLAME_GCU400 ZERO_")
     return _launch_zero_kernel(x)

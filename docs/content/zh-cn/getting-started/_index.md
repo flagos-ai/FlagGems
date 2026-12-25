@@ -19,12 +19,6 @@ weight: 30
  limitations under the License.
  -->
 
-
-<!--
-# Get Started With FlagGems
-
-## 1. Install FlagGems
--->
 # 快速上手 FlagGems
 
 ## 1. 安装 FlagGems {#install-flaggems}

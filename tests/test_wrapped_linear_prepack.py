@@ -16,11 +16,7 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops._wrapped_linear_prepack import (
-    _PACK_MAGIC,
-    _PACK_VERSION,
-    unpack_linear_weight,
-)
+from flag_gems.ops._wrapped_linear_prepack import _PACK_MAGIC, _PACK_VERSION
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -53,7 +49,7 @@ def test_wrapped_linear_prepack(shape, noncontiguous):
     ).int_repr()
 
     packed = flag_gems._wrapped_linear_prepack(weight, scale, zero_point, bias)
-    actual_weight, metadata, actual_bias = unpack_linear_weight(packed, N, K)
+    actual_weight, metadata, actual_bias = flag_gems.unpack_linear_weight(packed, N, K)
 
     utils.gems_assert_equal(actual_weight, ref_quantized)
     utils.gems_assert_equal(actual_bias, ref_bias)
@@ -74,7 +70,7 @@ def test_wrapped_linear_prepack_rounds_ties_to_even_and_clamps():
     zero_point = torch.tensor(-3, device=flag_gems.device)
 
     packed = flag_gems._wrapped_linear_prepack(weight, scale, zero_point, bias)
-    actual_weight, _, _ = unpack_linear_weight(packed, 1)
+    actual_weight, _, _ = flag_gems.unpack_linear_weight(packed, 1)
     ref_weight = torch.quantize_per_tensor(
         utils.to_reference(weight), 0.5, -3, torch.qint8
     ).int_repr()

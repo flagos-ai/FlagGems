@@ -35,6 +35,6 @@ def minimum_kernel(X, Y):
 
 
 def minimum(X, Y):
-    logger.debug("GEMS_TSINGMICRO MINIMUM")
+    logger.debug("GEMS_TSINGMICRO_TX82 MINIMUM")
     assert X.device.type == device and Y.device.type == device
     return minimum_kernel(X, Y)

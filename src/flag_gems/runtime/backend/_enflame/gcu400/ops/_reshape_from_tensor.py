@@ -56,7 +56,14 @@ _TILED_ROWS = 16
 _BLOCK_J = 128
 # Contiguous-block transpose budget: the flat-load kernel keeps about this many
 # bytes of source per program, which measured fastest across dtypes on GCU400.
-_TRANS_BYTES_PER_PROGRAM = 16384
+_TRANS_BYTES_PER_PROGRAM = 8192
+_TRANS_BYTES_PER_PROGRAM_LARGE = 65536
+# Wide transposes amortize a larger per-program tile; below this the extra
+# programs keep the launch spread across more cores.
+_TRANS_LARGE_COLS = 16384
+# Tiny transposes move too little per program for the flat-load tile to win;
+# the register-tile transpose spreads the launch instead.
+_TRANS_MIN_COLS = 256
 _TRANS_MAX_ROWS = 64
 _TRANS_INT32_LIMIT = 0x7FFFFFFF
 logger = logging.getLogger(__name__)
@@ -430,10 +437,15 @@ def _is_pow2(value):
     return value > 0 and (value & (value - 1)) == 0
 
 
-def _trans_block_c(rows, itemsize):
+def _trans_block_c(rows, itemsize, cols):
     """Column block whose ``rows x block`` tile is about one program's budget."""
-    block_c = _TRANS_BYTES_PER_PROGRAM // max(rows * itemsize, 1)
-    block_c = max(16, min(block_c, 1024))
+    budget = (
+        _TRANS_BYTES_PER_PROGRAM_LARGE
+        if cols >= _TRANS_LARGE_COLS
+        else _TRANS_BYTES_PER_PROGRAM
+    )
+    block_c = budget // max(rows * itemsize, 1)
+    block_c = max(16, min(block_c, 2048))
     return 1 << (block_c.bit_length() - 1)
 
 
@@ -528,10 +540,11 @@ def _launch_copy(phys, out, conj, neg):
             and kind != _K_COMPLEX
             and _is_pow2(cs[0])
             and cs[0] <= _TRANS_MAX_ROWS
+            and cs[1] >= _TRANS_MIN_COLS
             and n <= _TRANS_INT32_LIMIT
         ):
             rows, cols = cs[0], cs[1]
-            block_c = _trans_block_c(rows, phys.element_size())
+            block_c = _trans_block_c(rows, phys.element_size(), cols)
             _rft_trans_flat_load_kernel[(triton.cdiv(cols, block_c),)](
                 src,
                 dst,
@@ -541,6 +554,7 @@ def _launch_copy(phys, out, conj, neg):
                 BR=rows,
                 FULL=(cols % block_c == 0),
                 NEG=neg_f,
+                num_warps=1,
             )
             return
 
@@ -563,6 +577,7 @@ def _launch_copy(phys, out, conj, neg):
                 KIND=kind,
                 NEG=neg_f,
                 CONJ=conj_f,
+                num_warps=1,
             )
             return
         if rank == 2 and ct[1] == 1 and cs[1] <= _TILED_ROWS and kind != _K_COMPLEX:
