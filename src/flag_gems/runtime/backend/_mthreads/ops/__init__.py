@@ -157,6 +157,7 @@ from .arctan2_ import arctan2_
 from .arctan_ import arctan_
 from .arctanh import arctanh
 from .arctanh_out import arctanh_out
+from .argmax import argmax
 from .argmin import argmin
 from .argsort import argsort
 from .atan2 import atan2
@@ -182,7 +183,10 @@ from .conv_transpose1d import (  # noqa: F401
 )
 from .conv_transpose2d import conv_transpose2d
 from .convolution_backward import convolution_backward, convolution_backward_out
-from .convolution_overrideable import convolution_overrideable
+from .convolution_overrideable import (
+    convolution_overrideable,
+    convolution_overrideable_out,
+)
 from .copy import copy_
 from .cudnn_convolution import cudnn_convolution
 from .cummaxmin_backward import cummaxmin_backward
@@ -500,6 +504,7 @@ __all__ = [
     "arctan_",
     "arctanh",
     "arctanh_out",
+    "argmax",
     "argmin",
     "argsort",
     "atan2",
@@ -525,6 +530,7 @@ __all__ = [
     "convolution_backward",
     "convolution_backward_out",
     "convolution_overrideable",
+    "convolution_overrideable_out",
     "copy_",
     "cudnn_convolution",
     "cummaxmin_backward",

@@ -43,9 +43,11 @@ from flag_gems.ops._adaptive_avg_pool3d import (
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
+from .adaptive_avg_pool3d_backward import _adaptive_avg_pool3d_backward
+
 logger = logging.getLogger(__name__)
 
-__all__ = ["_adaptive_avg_pool3d", "adaptive_avg_pool3d_out"]
+__all__ = ["_adaptive_avg_pool3d", "adaptive_avg_pool3d", "adaptive_avg_pool3d_out"]
 
 
 @libentry()
@@ -252,3 +254,65 @@ def adaptive_avg_pool3d_out(input: torch.Tensor, output_size, out: torch.Tensor)
     _launch_adaptive_avg_pool3d_kernel(x5d, out5d)
 
     return out
+
+
+class _AdaptiveAvgPool3dFunction(torch.autograd.Function):
+    """Autograd wrapper for the plain ``aten::adaptive_avg_pool3d`` overload.
+
+    ATen implements this overload as CompositeImplicitAutograd only, so
+    overriding its CUDA device key without supplying a backward would silently
+    drop gradients. The backward delegates to the vendor
+    ``_adaptive_avg_pool3d_backward`` kernel.
+    """
+
+    @staticmethod
+    def forward(ctx, input, output_size):
+        ctx.input_was_4d = input.dim() == 4
+        ctx.save_for_backward(input)
+        return _adaptive_avg_pool3d(input, output_size)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (input,) = ctx.saved_tensors
+        if ctx.input_was_4d:
+            grad_input = _adaptive_avg_pool3d_backward(
+                grad_output.unsqueeze(0), input.unsqueeze(0)
+            ).squeeze(0)
+        else:
+            grad_input = _adaptive_avg_pool3d_backward(grad_output, input)
+        return grad_input, None
+
+
+def adaptive_avg_pool3d(input: torch.Tensor, output_size):
+    logger.debug("GEMS_KUNLUNXIN ADAPTIVE_AVG_POOL3D")
+    return _AdaptiveAvgPool3dFunction.apply(input, output_size)
+
+
+# Route ``torch.ops.aten.adaptive_avg_pool3d`` on CUDA to the vendor
+# implementation as well: outside a ``use_gems()`` scope the plain overload
+# falls through to the native XPU kernel, which rejects bfloat16
+# (XDNN_UNIMPLEMENTED in adaptive_avg_pool3d.cpp). The Autograd fallthrough
+# keeps the wrapper above in charge of the differentiable path.
+_adaptive_avg_pool3d_aten_lib = torch.library.Library("aten", "IMPL")
+_adaptive_avg_pool3d_aten_lib.impl(
+    "adaptive_avg_pool3d", adaptive_avg_pool3d, "CUDA", allow_override=True
+)
+_adaptive_avg_pool3d_aten_lib.impl(
+    "adaptive_avg_pool3d",
+    torch.library.fallthrough_kernel,
+    "Autograd",
+    allow_override=True,
+)
+
+# Route ``torch.ops.aten.adaptive_avg_pool3d.out`` on CUDA to the vendor
+# implementation.  The FlagGems registration only takes effect inside a
+# ``use_gems()`` scope, so outside one the call fell through to the native XPU
+# kernel, whose bfloat16 output drifts from the CPU/float64 reference; the
+# vendor kernel above is exact for all three float dtypes.  The registration
+# is process-global (the Library handle is kept alive in this module), like
+# the other import-time ATen patches in this backend; ``use_gems()``
+# re-registers the same function for the same key, so there is no conflict.
+_adaptive_avg_pool3d_out_aten_lib = torch.library.Library("aten", "IMPL")
+_adaptive_avg_pool3d_out_aten_lib.impl(
+    "adaptive_avg_pool3d.out", adaptive_avg_pool3d_out, "CUDA", allow_override=True
+)

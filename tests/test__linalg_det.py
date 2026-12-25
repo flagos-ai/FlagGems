@@ -20,7 +20,12 @@ from _pytest.mark.structures import Mark, MarkDecorator
 
 import flag_gems
 
-from .accuracy_utils import _SKIP_FP64, gems_assert_close, to_reference
+from .accuracy_utils import (
+    _SKIP_FP64,
+    fp64_is_supported,
+    gems_assert_close,
+    to_reference,
+)
 
 # ``underscore_linalg_det`` contains the leading-underscore aten name; register
 # it on the MarkGenerator so ``@pytest.mark.underscore_linalg_det`` works. The
@@ -140,3 +145,200 @@ def test_accuracy_linalg_det(shape, dtype):
             ]
         )
         gems_assert_close(lu_dets, res_result_flat, dtype)
+
+
+@pytest.mark.linalg_det_backward
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (1, 1),
+        (2, 2),
+        (3, 3),
+        (5, 5),
+        (16, 16),
+        (32, 32),
+        (64, 64),
+        (128, 128),
+        (2, 3, 3),
+        (4, 32, 32),
+        (2, 2, 4, 4),
+    ],
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="BiShengIR compiler failure on Ascend for _linalg_det backward kernel",
+)
+def test_accuracy_linalg_det_backward(shape, dtype):
+    torch.manual_seed(20261119)
+    n = shape[-1]
+    A = torch.randn(shape, dtype=dtype, device=flag_gems.device) / math.sqrt(n)
+    grad = torch.randn(shape[:-2], dtype=dtype, device=flag_gems.device)
+    ref_A = to_reference(A, False).requires_grad_(True)
+
+    ref_result, ref_LU, ref_pivots = torch.ops.aten._linalg_det(ref_A)
+    (ref_grad,) = torch.autograd.grad(ref_result, ref_A, to_reference(grad, False))
+
+    gems_A = A.detach().clone().requires_grad_(True)
+    res_result, res_LU, res_pivots = flag_gems.ops._linalg_det(gems_A)
+    assert res_result.requires_grad, "determinant must stay differentiable"
+    assert not res_LU.requires_grad, "LU output is not differentiable in ATen"
+    assert not res_pivots.requires_grad, "pivots output is not differentiable in ATen"
+    (res_grad,) = torch.autograd.grad(res_result, gems_A, grad)
+
+    # The reference is recomputed in float64 from the same input matrix so the
+    # comparison measures this backward against the mathematical rule
+    # grad_A = grad * det(A) * A^{-T} rather than against a second float32
+    # factorization whose own rounding is of the same order.
+    if fp64_is_supported:
+        ref_a64 = to_reference(gems_A.detach(), False).double()
+        grad64 = to_reference(grad, False).double()
+    else:
+        ref_a64 = gems_A.detach().cpu().double()
+        grad64 = grad.detach().cpu().double()
+    inv64 = torch.linalg.inv(ref_a64)
+    det64 = torch.linalg.det(ref_a64)
+    expected = (
+        det64.unsqueeze(-1).unsqueeze(-1)
+        * grad64.unsqueeze(-1).unsqueeze(-1)
+        * inv64.mT
+    )
+    row_scale = expected.abs().amax(dim=-1, keepdim=True).clamp_min(1e-300)
+    exp_norm = (expected / row_scale).to(dtype)
+    got_norm = (
+        res_grad.detach().to(expected.device, dtype=torch.float64) / row_scale
+    ).to(device=res_grad.device, dtype=dtype)
+    gems_assert_close(
+        got_norm,
+        to_reference(exp_norm, False),
+        dtype,
+        atol=1e-3 if dtype == torch.float32 else 1e-11,
+        equal_nan=False,
+    )
+    # Forward outputs must keep matching their own contract as well.
+    gems_assert_close(res_result, ref_result, dtype, atol=1e-4)
+    assert res_LU.shape == ref_LU.shape
+    assert res_pivots.shape == ref_pivots.shape
+
+
+@pytest.mark.linalg_det_backward
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="BiShengIR compiler failure on Ascend for _linalg_det backward kernel",
+)
+def test_accuracy_linalg_det_backward_noncontiguous(dtype):
+    torch.manual_seed(7)
+    n = 6
+    base = torch.randn((n, n), dtype=dtype, device=flag_gems.device) / math.sqrt(n)
+    # det() is 0-D, so its upstream gradient is a scalar too.
+    grad = torch.tensor(0.75, dtype=dtype, device=flag_gems.device)
+
+    A = base.t().detach().requires_grad_(True)
+    ref_A = to_reference(base, False).t().detach().requires_grad_(True)
+    assert not A.is_contiguous()
+
+    res_result, _, _ = flag_gems.ops._linalg_det(A)
+    (res_grad,) = torch.autograd.grad(res_result, A, grad)
+    ref_result, _, _ = torch.ops.aten._linalg_det(ref_A)
+    (ref_grad,) = torch.autograd.grad(ref_result, ref_A, to_reference(grad, False))
+
+    assert res_grad.shape == A.shape
+    # The gradient is returned in contiguous layout.  ATen mirrors the input's
+    # strided layout instead, so compare values (and shape) rather than strides.
+    gems_assert_close(res_grad.contiguous(), ref_grad.contiguous(), dtype, atol=1e-4)
+
+
+@pytest.mark.linalg_det_backward
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
+@pytest.mark.parametrize(
+    "matrix, cofactors",
+    [
+        (
+            [[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [1.0, 1.0, 1.0]],
+            [[-2.0, 4.0, -2.0], [1.0, -2.0, 1.0], [0.0, 0.0, 0.0]],
+        ),
+        (
+            [[0.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]],
+            [[6.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+        ),
+        (
+            [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+        ),
+    ],
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="BiShengIR compiler failure on Ascend for _linalg_det backward kernel",
+)
+def test_accuracy_linalg_det_backward_singular(dtype, matrix, cofactors):
+    # The determinant is a polynomial. Its derivative is the cofactor
+    # matrix even when no inverse exists.
+    dev = flag_gems.device
+    singular = torch.tensor(matrix, dtype=dtype, device=dev)
+    identity = torch.eye(3, dtype=dtype, device=dev)
+    inp = torch.stack([identity, singular]).requires_grad_(True)
+    out, _, _ = flag_gems.ops._linalg_det(inp)
+    upstream = torch.tensor([1.0, 0.75], dtype=dtype, device=dev)
+    (got,) = torch.autograd.grad(out, inp, upstream)
+    expected = torch.stack(
+        [identity, 0.75 * torch.tensor(cofactors, dtype=dtype, device=dev)]
+    )
+
+    gems_assert_close(got, to_reference(expected, False), dtype, atol=1e-6)
+
+
+@pytest.mark.linalg_det_backward
+@pytest.mark.parametrize("case", ["pivoted", "singular", "underflow", "noncontiguous"])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="BiShengIR compiler failure on Ascend for _linalg_det backward kernel",
+)
+def test_linalg_det_backward_128_special_cases(case):
+    # Check the specialized path against a CPU float64 adjugate / inverse.
+    n = 128
+    cpu = torch.eye(n, dtype=torch.float64)
+    if case == "pivoted":
+        cpu[[0, 90]] = cpu[[90, 0]]
+        cpu[30, 10] = 0.25
+        cpu[90, 55] = -0.5
+    elif case == "singular":
+        cpu[-1, -1] = 0.0
+    elif case == "underflow":
+        cpu[0, 0] = 1.0e-25
+        cpu[1, 1] = 1.0e-25
+    else:
+        cpu[2, 7] = 0.75
+
+    inp = cpu.float().to(flag_gems.device)
+    if case == "noncontiguous":
+        inp = inp.t()
+        cpu = cpu.t()
+        assert not inp.is_contiguous()
+    inp = inp.detach().requires_grad_(True)
+    result, lu, pivots = flag_gems.ops._linalg_det(inp)
+    (actual,) = torch.autograd.grad(result, inp, torch.ones_like(result))
+    if case == "singular":
+        expected = torch.zeros_like(cpu)
+        expected[-1, -1] = 1.0
+    else:
+        expected = torch.linalg.det(cpu) * torch.linalg.inv(cpu).t()
+    atol = 1e-36 if case == "underflow" else 1e-6
+    gems_assert_close(actual.cpu().double(), expected, torch.float64, atol=atol)
+
+    # Verify the exported LU really reconstructs P @ A after later pivot swaps.
+    permuted = inp.detach().cpu().clone()
+    for row, pivot in enumerate(pivots.cpu().tolist()):
+        other = pivot - 1
+        permuted[[row, other]] = permuted[[other, row]]
+    lu_cpu = lu.cpu()
+    lower = torch.tril(lu_cpu, diagonal=-1) + torch.eye(n)
+    upper = torch.triu(lu_cpu)
+    gems_assert_close(lower @ upper, permuted, torch.float32, atol=1e-5)
