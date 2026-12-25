@@ -225,7 +225,10 @@ from .foreach_addcmul_scalar_ import foreach_addcmul_scalar_
 from .foreach_asin_ import foreach_asin_
 from .foreach_atan_ import foreach_atan_
 from .foreach_ceil import foreach_ceil
-from .foreach_clamp_max_scalar_list_ import foreach_clamp_max_scalar_list_
+from .foreach_clamp_max_scalar_list_ import (
+    _foreach_clamp_max__ScalarList,
+    foreach_clamp_max_scalar_list_,
+)
 from .foreach_copy import foreach_copy
 from .foreach_copy_ import foreach_copy_
 from .foreach_cos_ import foreach_cos_
@@ -639,6 +642,7 @@ __all__ = [
     "_embedding_bag_backward",
     "_embedding_bag_forward_only",
     "_flash_attention_forward",
+    "_foreach_clamp_max__ScalarList",
     "_foreach_round",
     "_foreach_round_",
     "_foreach_sub__List",
