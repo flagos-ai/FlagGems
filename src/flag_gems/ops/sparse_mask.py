@@ -37,12 +37,17 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
+
 logger = logging.getLogger(__name__)
 
 __all__ = ["sparse_mask"]
 
-_BLOCK_I = 128
-_BLOCK_D = 128
+# The gather/scatter kernels materialize (BLOCK_I, BLOCK_D) index tiles; the
+# 128x128 tile exceeds MetaX C550's 4 KB/thread private-memory cap, so MetaX
+# uses a 64x64 tile.
+_BLOCK_I = 64 if runtime.device.vendor_name == "metax" else 128
+_BLOCK_D = 64 if runtime.device.vendor_name == "metax" else 128
 _NUM_WARPS = 4
 
 _MAX_DIM = 8

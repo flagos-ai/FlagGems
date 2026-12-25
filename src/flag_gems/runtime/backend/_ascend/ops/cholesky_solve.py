@@ -530,7 +530,7 @@ _ENABLE_AUTO_BIND_SUB_BLOCK = _auto_bind_sub_block_supported()
 # ---------------------------------------------------------------------------
 
 
-def cholesky_solve(B, L, upper=False):
+def cholesky_solve_forward(B, L, upper=False):
     """Solves a system of linear equations with a symmetric positive-definite
     matrix using the Cholesky factorization on Ascend NPU.
 
@@ -720,3 +720,57 @@ def cholesky_solve_out(B, L, upper=False, *, out):
     check_cholesky_solve_out(B, out)
     result = cholesky_solve(B, L, upper=upper)
     return copy_cholesky_solve_out(result, out)
+
+
+class CholeskySolveFunction(torch.autograd.Function):
+    """Autograd for this backend's forward kernel.
+
+    Named to match the generic node (the tests assert the ``grad_fn`` name), and
+    it only swaps in the Ascend forward.  Without a Function the dispatcher
+    keeps ATen's ``CholeskySolveBackward0``, whose internal matmul rejects more
+    than 6 dimensions on the NPU ("The self tensor cannot be larger than 6
+    dimensions"), so a rank-7 batch could not be differentiated at all.
+    """
+
+    @staticmethod
+    def forward(ctx, B, L, upper):
+        ctx.upper = upper
+        out = cholesky_solve_forward(B, L, upper)
+        if ctx.needs_input_grad[1]:
+            ctx.save_for_backward(L, out)
+        else:
+            ctx.save_for_backward(L)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from flag_gems.ops.cholesky_solve_backward import (
+            cholesky_solve_backward,
+            cholesky_solve_backward_factor,
+        )
+
+        if ctx.needs_input_grad[1]:
+            L, out = ctx.saved_tensors
+        else:
+            (L,) = ctx.saved_tensors
+            out = None
+        grad_B = cholesky_solve_backward(grad_output, L, ctx.upper)
+        grad_L = None
+        if ctx.needs_input_grad[1]:
+            grad_L = cholesky_solve_backward_factor(grad_B, L, out, ctx.upper)
+        return (grad_B if ctx.needs_input_grad[0] else None), grad_L, None
+
+
+def cholesky_solve(B, L, upper=False):
+    logger.debug("GEMS_ASCEND CHOLESKY_SOLVE")
+    if torch.is_grad_enabled() and (
+        (isinstance(B, torch.Tensor) and B.requires_grad)
+        or (isinstance(L, torch.Tensor) and L.requires_grad)
+    ):
+        return CholeskySolveFunction.apply(B, L, upper)
+    return cholesky_solve_forward(B, L, upper)
+
+
+# The dispatcher only routes to this wrapper's autograd node when it declares
+# one; the generic module sets the same flag.
+cholesky_solve.attaches_autograd = True

@@ -28,6 +28,15 @@ def scaled_add_words(
 
 
 @triton.jit
+def mul_words(a0, a1, b0, b1):
+    a0, a1 = a0.to(tl.uint32), a1.to(tl.uint32)
+    b0, b1 = b0.to(tl.uint32), b1.to(tl.uint32)
+    low = a0 * b0
+    high = tl.umulhi(a0, b0) + a1 * b0 + a0 * b1
+    return low, high
+
+
+@triton.jit
 def compare_words(a0, a1, b0, b1, operation: tl.constexpr):
     a0, a1 = a0.to(tl.uint32), a1.to(tl.uint32)
     b0, b1 = b0.to(tl.uint32), b1.to(tl.uint32)
