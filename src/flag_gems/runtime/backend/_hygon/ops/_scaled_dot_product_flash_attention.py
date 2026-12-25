@@ -15,7 +15,10 @@
 # Hygon-specific version that uses the optimized hygon flash_attention_forward
 import logging
 
-from flag_gems.runtime.backend._hygon.ops.attention import flash_attention_forward
+import torch
+
+from ._dense_attention import dense_forward, supports_dense
+from .attention import flash_attention_forward
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +37,13 @@ def _scaled_dot_product_flash_attention(
     logger.debug("GEMS_HYGON _SCALED_DOT_PRODUCT_FLASH_ATTENTION")
     max_q = query.shape[2]
     max_k = key.shape[2]
+    if dropout_p == 0 and not return_debug_mask and supports_dense(query, key, value):
+        out, lse = dense_forward(query, key, value, is_causal, scale, natural=True)
+        rng = torch.empty(2, dtype=torch.int64, device=query.device)
+        unused = torch.empty((), dtype=torch.int64, device=query.device)
+        debug = torch.empty((), device=query.device)
+        return out, lse, None, None, max_q, max_k, rng, unused, debug
+
     output, logsumexp, rng_state, unused, debug_mask = flash_attention_forward(
         query.transpose(1, 2),
         key.transpose(1, 2),
