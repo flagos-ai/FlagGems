@@ -209,6 +209,7 @@ from ._neg_view_copy import _neg_view_copy, _neg_view_copy_out
 from ._nested_tensor_from_mask_left_aligned import (  # noqa: F401
     _nested_tensor_from_mask_left_aligned,
 )
+from ._nested_tensor_from_tensor_list import _nested_tensor_from_tensor_list
 from ._nested_view_from_buffer_backward import _nested_view_from_buffer_backward
 from ._nested_view_from_buffer_copy import _nested_view_from_buffer_copy
 from ._nested_view_from_jagged_copy import _nested_view_from_jagged_copy
@@ -233,6 +234,7 @@ from ._scaled_dot_product_fused_attention_overrideable import (
 from ._slow_conv2d_forward import _slow_conv2d_forward  # noqa: F401
 from ._sobol_engine_ff_ import _sobol_engine_ff_  # noqa: F401
 from ._sparse_mm_reduce_impl import _sparse_mm_reduce_impl  # noqa: F401
+from ._sparse_semi_structured_apply import _sparse_semi_structured_apply  # noqa: F401
 from ._sparse_semi_structured_apply_dense import (  # noqa: F401
     _sparse_semi_structured_apply_dense,
 )
@@ -1517,6 +1519,7 @@ __all__ = [
     "_neg_view_copy_out",
     "_nested_tensor_from_mask",
     "_nested_tensor_from_mask_left_aligned",
+    "_nested_tensor_from_tensor_list",
     "_nested_view_from_buffer_backward",
     "_nested_view_from_buffer_copy",
     "_nested_view_from_jagged_copy",
@@ -1537,6 +1540,7 @@ __all__ = [
     "_segment_reduce_backward_out",
     "_slow_conv2d_forward",
     "_sparse_mm_reduce_impl",
+    "_sparse_semi_structured_apply",
     "_sparse_semi_structured_apply_dense",
     "_sparse_semi_structured_linear",
     "_sparse_softmax",

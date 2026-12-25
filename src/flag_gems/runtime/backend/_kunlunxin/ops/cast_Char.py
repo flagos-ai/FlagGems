@@ -84,14 +84,28 @@ def _cast_char_value(x):
 
 @libentry()
 @triton.jit
-def _cast_char_kernel(X, Y, N, MULT: tl.constexpr, BLOCK: tl.constexpr):
+def _cast_char_kernel(
+    X, Y, N, MULT: tl.constexpr, BLOCK: tl.constexpr, EVEN: tl.constexpr
+):
     # MULT == 1 is the non-overlapping-and-dense case (output keeps the input
     # strides); a uniform subsample uses MULT == c and stays a single affine
     # pass with no per-lane index arithmetic.
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    mask = offsets < N
-    x = tl.load(X + offsets * MULT, mask, other=0)
-    tl.store(Y + offsets, _cast_char_value(x), mask)
+    if EVEN:
+        # No predicate: the tile is entirely inside the tensor, so both the
+        # load and the int8 store stay affine and XPU vectorizes them. The
+        # masked form degrades to per-byte stores and was 10-20x slower at
+        # 16.7M elements (0.05x of native with a 2048 tile + mask, 0.88x with
+        # a 16384 predicate-free tile).
+        x = tl.load(X + offsets * MULT)
+        tl.store(Y + offsets, _cast_char_value(x))
+    else:
+        mask = offsets < N
+        x = tl.load(X + offsets * MULT, mask, other=0)
+        value = _cast_char_value(x)
+        # Recompute instead of reusing `mask`: on XPU a masked store can
+        # clobber the predicate register of the same program.
+        tl.store(Y + offsets, value, offsets < N)
 
 
 @libentry()
@@ -127,6 +141,44 @@ def _cast_char_row_kernel(
     tl.store(Y + dst_base + cols * Y_STRIDES[ROW_DIM], _cast_char_value(x), mask)
 
 
+# Tile caps for the flat affine kernel, chosen on XPU3 with the predicate-free
+# (EVEN) path.  The useful width is bounded by bytes moved per program, not by
+# elements: 32 KB of source per tile for the dense pass (16384 x fp16/bf16,
+# 8192 x fp32) and 16 KB for a uniform subsample (8192 x fp16/bf16, 4096 x
+# fp32).  Measured 16.7M dense: fp16 0.174 / bf16 0.249 / fp32 0.216 ms vs
+# 2.97 / 0.58 / 2.93 ms at the previous 2048 cap; the 1024x512 `x[:, ::2]`
+# subsample drops from 78 us to 19 us once fp32 uses 4096.  Every supported
+# source dtype was re-probed at these widths: all compile and match
+# `aten::_cast_Char` bit-exactly, so the #12678 lowering failure does not
+# reproduce on this toolchain; `_launch_cast_char` keeps a 2048 retry for older
+# XPU lowering.
+_CAST_CHAR_BLOCK = 16384
+_CAST_CHAR_DENSE_BYTES = 32768
+_CAST_CHAR_STRIDED_BYTES = 16384
+_CAST_CHAR_BLOCK_FALLBACK = 2048
+
+
+def _cast_char_block(n, mult, element_size):
+    budget = _CAST_CHAR_DENSE_BYTES if mult == 1 else _CAST_CHAR_STRIDED_BYTES
+    cap = min(_CAST_CHAR_BLOCK, budget // element_size)
+    return min(cap, triton.next_power_of_2(n))
+
+
+def _launch_cast_char(src, out, n, mult):
+    block = _cast_char_block(n, mult, src.element_size())
+    grid = (triton.cdiv(n, block),)
+    try:
+        _cast_char_kernel[grid](src, out, n, mult, BLOCK=block, EVEN=n % block == 0)
+    except Exception:
+        # A wider float -> int8 tile can trip ConvertTritonXPUToLLVM on older
+        # XPU lowering ("triton_xpu.unpack reached lowering without a bufPtr",
+        # #12678); retry once at the smallest tuned tile.
+        block = min(_CAST_CHAR_BLOCK_FALLBACK, block)
+        _cast_char_kernel[(triton.cdiv(n, block),)](
+            src, out, n, mult, BLOCK=block, EVEN=n % block == 0
+        )
+
+
 def cast_Char(self, non_blocking=False):
     logger.debug("GEMS_KUNLUNXIN CAST_CHAR")
     if self.dtype == torch.int8:
@@ -153,14 +205,10 @@ def cast_Char(self, non_blocking=False):
             out = torch.empty_strided(
                 self.size(), self.stride(), dtype=torch.int8, device=self.device
             )
-            # Larger blocks cut the discrete-access overhead that dominates the
-            # flat path on XPU (measured 0.076x -> 0.24x at 16.7M elements);
-            # keep small inputs on a small block to avoid masking waste. Cap at
-            # 2048: a wider tile trips ConvertTritonXPUToLLVM on the float ->
-            # int8 lowering ("triton_xpu.unpack reached lowering without a
-            # bufPtr"), the same cap cast_Byte uses.
-            block = min(2048, triton.next_power_of_2(n))
-            _cast_char_kernel[(triton.cdiv(n, block),)](src, out, n, 1, BLOCK=block)
+            # Larger predicate-free tiles cut the discrete-access overhead that
+            # dominates the flat path on XPU; small inputs keep their own
+            # power-of-two tile so no lane is masked.
+            _launch_cast_char(src, out, n, 1)
         else:
             strides = _infer_dense_strides(tuple(self.size()), self.stride())
             out = torch.empty_strided(
@@ -168,12 +216,7 @@ def cast_Char(self, non_blocking=False):
             )
             mult = _uniform_multiple(tuple(self.size()), self.stride(), strides)
             if mult is not None:
-                # Same 2048 tile cap as the flat path above: wider tiles fail to
-                # lower for floating-point sources on this backend.
-                block = min(2048, triton.next_power_of_2(n))
-                _cast_char_kernel[(triton.cdiv(n, block),)](
-                    src, out, n, mult, BLOCK=block
-                )
+                _launch_cast_char(src, out, n, mult)
             else:
                 row_dim, row_len, rows, block, ncol = _row_partition(
                     tuple(self.size()), strides

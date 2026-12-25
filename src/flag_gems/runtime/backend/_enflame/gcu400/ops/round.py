@@ -70,6 +70,9 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.kernel_utils import PreparedLaunch
+
+from .bernoulli import _bernoulli_zero_kernel, _zero_fill_plan
 
 logger = logging.getLogger(__name__)
 
@@ -302,32 +305,29 @@ def round_func(input, decimals=0):
     return output
 
 
-@triton.jit
-def round_backward_kernel(
-    grad_input,
-    n_elements,
-    BLOCK: tl.constexpr,
-    EVEN: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    num_pids = tl.num_programs(0)
-    offsets = tl.arange(0, BLOCK)
-    num_blocks = (n_elements + BLOCK - 1) // BLOCK
-    for block_id in tl.range(pid, num_blocks, num_pids):
-        off = block_id * BLOCK + offsets
-        if EVEN:
-            tl.store(grad_input + off, 0.0)
-        else:
-            mask = off < n_elements
-            tl.store(grad_input + off, 0.0, mask=mask)
+_ZERO_PLANS = {}
 
 
-def _choose_backward_params(n_elements):
-    if n_elements <= 4096:
-        return 1024, 4
-    if n_elements <= 65536:
-        return 8192, 4
-    return 32768, 2
+def _zero_fill_backward(out, n_elements):
+    device_index = out.device.index or 0
+    key = (device_index, out.dtype, n_elements)
+    fill = _ZERO_PLANS.get(key)
+    if fill is None:
+        block, grid, num_warps = _zero_fill_plan(n_elements)
+        fill = PreparedLaunch(
+            _bernoulli_zero_kernel,
+            grid,
+            (block, n_elements % block == 0),
+            options={"num_warps": num_warps},
+        )
+        if len(_ZERO_PLANS) >= 256:
+            _ZERO_PLANS.clear()
+        _ZERO_PLANS[key] = fill
+    if torch_device_fn.current_device() == device_index:
+        fill(out, n_elements)
+    else:
+        with torch_device_fn.device(out.device):
+            fill(out, n_elements)
 
 
 def round_backward(grad):
@@ -342,16 +342,7 @@ def round_backward(grad):
     if n_elements == 0:
         return grad_input
 
-    block, num_warps = _choose_backward_params(n_elements)
-    grid_size = min(triton.cdiv(n_elements, block), NUM_SIPS)
-    with torch_device_fn.device(grad.device):
-        round_backward_kernel[(grid_size,)](
-            grad_input,
-            n_elements,
-            BLOCK=block,
-            EVEN=n_elements % block == 0,
-            num_warps=num_warps,
-        )
+    _zero_fill_backward(grad_input, n_elements)
     return grad_input
 
 
