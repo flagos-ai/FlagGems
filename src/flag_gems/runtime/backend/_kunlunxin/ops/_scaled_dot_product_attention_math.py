@@ -320,7 +320,7 @@ def _sdpa_weights_kernel(
             p = tl.where(s <= _MASK_BIAS, 0.0, p)
         else:
             # Float masks (including key padding) exclude only -inf.
-            p = tl.where(s == -float("inf"), 0.0, p)
+            p = tl.where(s <= -float("inf"), 0.0, p)
         tl.store(
             w_base + offs_m[:, None] * stride_wm + offs_n[None, :] * stride_wn,
             p.to(Weights.dtype.element_ty),
