@@ -533,6 +533,7 @@ from .select_copy import select_copy
 from .select_scatter import select_scatter
 from .selu_ import selu_
 from .sign_ import sign_
+from .sign_out import sign_out
 from .signbit_out import signbit_out
 from .silu import silu, silu_
 from .silu_backward import silu_backward
@@ -1188,6 +1189,7 @@ __all__ = [
     "select_scatter",
     "selu_",
     "sign_",
+    "sign_out",
     "signbit_out",
     "silu",
     "silu_",
