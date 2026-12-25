@@ -133,10 +133,14 @@ def _tie_share(grad, count, SCALAR: tl.constexpr):
     # ATen rounds each derivative before adding. NaN groups have no
     # matches and are handled separately at writeback.
     share = grad.to(tl.float32) / tl.maximum(count, 1)
-    if grad.dtype == tl.bfloat16 or grad.dtype == tl.float16:
+    if grad.dtype == tl.bfloat16:
         if SCALAR:
-            return _round_scalar(share, grad.dtype)
-        return share.to(grad.dtype, fp_downcast_rounding="rtne").to(tl.float32)
+            return _round_scalar(share, tl.bfloat16)
+        return share.to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
+    if grad.dtype == tl.float16:
+        if SCALAR:
+            return _round_scalar(share, tl.float16)
+        return share.to(tl.float16, fp_downcast_rounding="rtne").to(tl.float32)
     return share
 
 
