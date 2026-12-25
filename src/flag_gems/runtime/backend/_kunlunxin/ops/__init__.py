@@ -804,6 +804,7 @@ from .linalg_solve_triangular import (
     linalg_solve_triangular_out,
 )
 from .linalg_svd import linalg_svd
+from .linalg_svd_backward import _linalg_svd, linalg_svd_backward
 from .linalg_svdvals import linalg_svdvals
 from .linalg_tensorinv import linalg_tensorinv, linalg_tensorinv_out
 from .linalg_vander import linalg_vander
@@ -1527,6 +1528,7 @@ __all__ = [
     "_is_all_true",
     "_is_any_true",
     "_linalg_solve_ex",
+    "_linalg_svd",
     "_logcumsumexp",
     "_logcumsumexp_out",
     "_lu_with_info",
@@ -2082,6 +2084,7 @@ __all__ = [
     "linalg_solve_triangular",
     "linalg_solve_triangular_out",
     "linalg_svd",
+    "linalg_svd_backward",
     "linalg_svdvals",
     "linalg_tensorinv",
     "linalg_tensorinv_out",
