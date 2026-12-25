@@ -15,6 +15,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts, utils
 
 
@@ -84,13 +86,35 @@ def scalar_tensor_input_fn(shape, cur_dtype, device):
     yield scalar, tensor
 
 
+def _substituted_bitwise_or_scalar_tensor(scalar, tensor):
+    """Native baseline for vendors without a ``Scalar_Tensor`` kernel.
+
+    kunlunxin XPU (torch_xmlir) does not implement
+    ``aten::bitwise_or.Scalar_Tensor`` (scalar first): it raises
+    ``Check options.device().type() == XPUDeviceType failed, left operand=cpu``,
+    so the native side of this benchmark would have no device kernel at all.
+    ``aten::bitwise_or.Tensor_Scalar`` (scalar last) is implemented and
+    launches a device kernel computing the same values, because bitwise *or*
+    is commutative; time that instead.
+    """
+    return torch.bitwise_or(tensor, scalar)
+
+
 @pytest.mark.bitwise_or
 @pytest.mark.bitwise_or_scalar_tensor
 def test_bitwise_or_scalar_tensor():
+    if flag_gems.vendor_name == "kunlunxin":
+        torch_op = _substituted_bitwise_or_scalar_tensor
+    else:
+        torch_op = torch.bitwise_or
     bench = base.GenericBenchmark(
         op_name="bitwise_or_scalar_tensor",
-        torch_op=torch.bitwise_or,
+        torch_op=torch_op,
         dtypes=consts.INT_DTYPES + consts.BOOL_DTYPES,
         input_fn=scalar_tensor_input_fn,
     )
+    if flag_gems.vendor_name == "kunlunxin":
+        # Without this the candidate would be the substituted baseline itself
+        # (there is no native op to dispatch to inside ``use_gems``).
+        bench.set_gems(flag_gems.bitwise_or_scalar_tensor)
     bench.run()

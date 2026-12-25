@@ -34,16 +34,19 @@ def less_equal_func(x, y):
     # operands must therefore stay in an integer type, and fp64 must stay in
     # fp64.  Mirrors eq_func in ops/eq.py.
     if x.dtype.is_fp64() or y.dtype.is_fp64():
-        return x.to(tl.float64) <= y.to(tl.float64)
+        result = x.to(tl.float64) <= y.to(tl.float64)
     elif x.dtype.is_floating() or y.dtype.is_floating():
-        return x.to(tl.float32) <= y.to(tl.float32)
+        result = x.to(tl.float32) <= y.to(tl.float32)
     elif x.dtype.is_int_unsigned() or y.dtype.is_int_unsigned():
         # Unsigned values above 2**63 flip sign when reinterpreted as int64,
         # so an int64 compare orders them backwards; uint64 keeps the
         # magnitude intact. Same for every unsigned width.
-        return x.to(tl.uint64) <= y.to(tl.uint64)
+        result = x.to(tl.uint64) <= y.to(tl.uint64)
     else:
-        return x.to(tl.int64) <= y.to(tl.int64)
+        result = x.to(tl.int64) <= y.to(tl.int64)
+    # tl.where keeps the 0/1 result in float32 so a bfloat16 destination does
+    # not fold it into an int1 -> bfloat16 cast (invalid llvm.uitofp on MACA).
+    return tl.where(result, 1.0, 0.0)
 
 
 # Triton's generated store path cannot cast the bool result back to a float8
@@ -68,9 +71,12 @@ def less_equal_func_scalar(x, y):
     # integer semantics so that large integer values stay exact.
     if y.dtype.is_floating() or x.dtype.is_floating():
         if x.dtype.is_fp64() or y.dtype.is_fp64():
-            return x.to(tl.float64) <= y.to(tl.float64)
-        return x.to(tl.float32) <= y.to(tl.float32)
-    return x.to(tl.int64) <= y.to(tl.int64)
+            result = x.to(tl.float64) <= y.to(tl.float64)
+        else:
+            result = x.to(tl.float32) <= y.to(tl.float32)
+    else:
+        result = x.to(tl.int64) <= y.to(tl.int64)
+    return tl.where(result, 1.0, 0.0)
 
 
 def less_equal_scalar_(A, B):
