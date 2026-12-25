@@ -64,6 +64,13 @@ def test_fft_rfft(case):
         ref_inp = inp.cpu().float()
     elif utils.TO_CPU and dtype == torch.float16:
         ref_inp = ref_inp.float()
+    elif flag_gems.vendor_name == "metax":
+        # MACA ATen rejects Half and gives incorrect results for truncated
+        # FP64 transforms. Only the reference runs on the host in these cases.
+        if dtype == torch.float16:
+            ref_inp = inp.cpu().float()
+        elif dtype == torch.float64 and n is not None and n < shape[dim]:
+            ref_inp = inp.cpu()
     if flag_gems.vendor_name == "ascend":
         # Ascend aclnnIsClose does not implement complex64; compute the
         # reference on CPU so the comparison stays on CPU.
