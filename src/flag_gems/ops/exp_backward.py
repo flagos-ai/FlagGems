@@ -37,10 +37,20 @@ import triton
 import triton.language as tl
 import triton.language.extra.libdevice as libdevice
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
+
+# The CANN (Ascend) Triton keeps the generic libdevice ``exp`` symbol but its
+# lowering is absent: tracing returns None and the kernel fails to compile
+# with AttributeError("'NoneType' object has no attribute 'to'") on the first
+# use of the traced value (unit-test job 160038389200, backend-tests /
+# ascend-cann900 / test). The vendor exp path computes with ``tl.exp`` (see
+# ops/exp.py's non-fp64 branch and the _ascend exp_out override), so route
+# Ascend through ``tl.exp`` while NVIDIA keeps the bit-exact ``expf``.
+_IS_ASCEND = tl.constexpr(runtime.device.vendor_name == "ascend")
 
 # The block size is dispatched on the tensor size: launch-bound small tensors
 # win from more CTAs, large streaming tensors from the wider block. Both
@@ -76,7 +86,12 @@ def _exp_backward_kernel(
     # Step 1: y = exp(x). ATen recomputes exp inside the backward graph;
     # libdevice.exp matches its `expf` for every storage dtype (fp16/bf16
     # included -- tl.exp lowers to ex2.approx and is not bit-exact there).
-    y = libdevice.exp(xf)
+    # Ascend has no libdevice.exp lowering; tl.exp is the same primitive the
+    # vendor exp forward uses there.
+    if _IS_ASCEND:
+        y = tl.exp(xf)
+    else:
+        y = libdevice.exp(xf)
     if LOWP == 1:
         y = y.to(tl.float16).to(tl.float32)
     elif LOWP == 2:
