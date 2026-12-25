@@ -320,6 +320,7 @@ def test_addcmul_backward_fast_plan_scalar_type():
 
 
 @pytest.mark.addcmul_backward
+@utils._SKIP_CUDA_PROFILER_ON_NPU
 def test_addcmul_backward_fused_kernel_count():
     """The three addcmul gradients are emitted by one Triton kernel."""
     if flag_gems.vendor_name in ("enflame", "kunlunxin"):

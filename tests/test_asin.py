@@ -377,6 +377,7 @@ def test_asin_backward_matches_aten_rounding(dtype):
 
 
 @pytest.mark.asin_backward
+@utils._SKIP_CUDA_PROFILER_ON_NPU
 def test_asin_backward_single_kernel():
     if flag_gems.vendor_name == "enflame":
         pytest.skip(

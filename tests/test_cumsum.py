@@ -23,6 +23,11 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
+# fmt: off
+from flag_gems.ops.cumsum import cumsum as generic_cumsum  # isort: skip  # noqa: flag_gems_dispatch
+from flag_gems.ops.cumsum import cumsum_out as generic_cumsum_out  # isort: skip  # noqa: flag_gems_dispatch
+# fmt: on
+
 if cfg.QUICK_MODE:
     FLOAT_DTYPES = [torch.float32]
     CUMSUM_SHAPES = [(2, 32)]
@@ -121,3 +126,55 @@ def test_cumsum_out(shape, dtype):
     flag_gems.cumsum_out(inp, dim=dim, out=out)
 
     utils.gems_assert_close(out, ref_out_buf, dtype, reduce_dim=shape[dim])
+
+
+@pytest.mark.cumsum
+@pytest.mark.parametrize("dim", [0, -1])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int32])
+@pytest.mark.skipif(
+    flag_gems.cumsum is not generic_cumsum,
+    reason="Generic-only 0-D fix; vendor cumsum overrides unchanged",
+)
+def test_cumsum_scalar(dim, dtype):
+    # Issue 12248: a 0-D input accepts dim 0/-1 and returns a 0-D result.
+    inp = torch.tensor(2, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch.cumsum(ref_inp, dim=dim)
+
+    res_out = flag_gems.cumsum(inp, dim=dim)
+
+    assert res_out.shape == ref_out.shape
+    assert res_out.dtype == ref_out.dtype
+    utils.gems_assert_close(res_out, ref_out, res_out.dtype)
+
+
+@pytest.mark.cumsum
+@pytest.mark.skipif(
+    flag_gems.cumsum is not generic_cumsum,
+    reason="Generic-only 0-D fix; vendor cumsum overrides unchanged",
+)
+def test_cumsum_scalar_invalid_dim():
+    inp = torch.tensor(2, dtype=torch.float32, device=flag_gems.device)
+    with pytest.raises(IndexError):
+        flag_gems.cumsum(inp, dim=1)
+
+
+@pytest.mark.cumsum_out
+@pytest.mark.parametrize("dim", [0, -1])
+@pytest.mark.skipif(
+    flag_gems.cumsum_out is not generic_cumsum_out,
+    reason="Generic-only 0-D fix; vendor cumsum overrides unchanged",
+)
+def test_cumsum_out_scalar(dim):
+    inp = torch.tensor(2, dtype=torch.int32, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+    out = torch.empty((), dtype=torch.int64, device=flag_gems.device)
+    ref_out_buf = torch.empty((), dtype=torch.int64, device=ref_inp.device)
+
+    torch.cumsum(ref_inp, dim=dim, out=ref_out_buf)
+    ret = flag_gems.cumsum_out(inp, dim=dim, out=out)
+
+    assert ret is out
+    assert out.shape == ref_out_buf.shape == ()
+    assert out.dtype == ref_out_buf.dtype
+    utils.gems_assert_close(out, ref_out_buf, out.dtype)
