@@ -96,6 +96,9 @@ from flag_gems.ops._fake_quantize_learnable_per_channel_affine_backward import (
 from flag_gems.ops._fake_quantize_learnable_per_tensor_affine import (
     _fake_quantize_learnable_per_tensor_affine,
 )
+from flag_gems.ops._fake_quantize_learnable_per_tensor_affine import (
+    _fake_quantize_learnable_per_tensor_affine as fake_quantize_learnable_per_tensor_affine,
+)
 from flag_gems.ops._fake_quantize_learnable_per_tensor_affine_backward import (
     _fake_quantize_learnable_per_tensor_affine_backward,
 )
@@ -2851,6 +2854,7 @@ __all__ = [
     "exponential_",
     "eye",
     "eye_m",
+    "fake_quantize_learnable_per_tensor_affine",
     "fake_quantize_per_channel_affine",
     "fake_quantize_per_channel_affine_cachemask",
     "fake_quantize_per_channel_affine_cachemask_backward",
