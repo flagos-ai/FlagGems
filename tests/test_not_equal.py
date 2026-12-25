@@ -77,6 +77,16 @@ def test_accuracy_not_equal(shape, dtype):
 
 
 @pytest.mark.not_equal_scalar
+def test_not_equal_scalar_noncontiguous():
+    ref = torch.arange(35, dtype=torch.int32).reshape(5, 7).t()
+    inp = ref.to(flag_gems.device)
+
+    res = flag_gems.not_equal(inp, 8)
+
+    utils.gems_assert_equal(res.cpu(), torch.not_equal(ref, 8))
+
+
+@pytest.mark.not_equal_scalar
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize(
     "dtype", utils.FLOAT_DTYPES + utils.BYTE_DTYPES + utils.FP8_DTYPES
@@ -228,6 +238,17 @@ def test_not_equal_spec_broadcast(shape_pair, dtype):
 
 
 @pytest.mark.not_equal
+def test_not_equal_strided_tensor_and_scalar():
+    inp = (
+        torch.tensor([[0, 1, 0], [1, 0, 1]], dtype=torch.int32).to(flag_gems.device).t()
+    )
+    other = torch.zeros((1, inp.shape[1]), dtype=inp.dtype, device=inp.device)
+    expected = inp.cpu() != 0
+    utils.gems_assert_equal(flag_gems.not_equal(inp, other), expected)
+    utils.gems_assert_equal(flag_gems.not_equal(inp, 0), expected)
+
+
+@pytest.mark.not_equal
 @pytest.mark.parametrize("value_range", SPEC_VALUE_RANGES)
 @pytest.mark.parametrize("dtype", SPEC_FLOAT_DTYPES + SPEC_INT_DTYPES)
 def test_not_equal_spec_identical(dtype, value_range):
@@ -257,7 +278,10 @@ def test_not_equal_scalar_spec_float(shape, dtype, param):
     # on both sides, so equal_nan must be set for the nan scalar.
     _, scalar = param
     inp1 = spec_float_input(dtype, shape, -1.0, 1.0)
-    ref_inp1 = utils.to_reference(inp1)
+    # torch-npu aborts comparing FP16 to INT32_MIN at the ATen entry point.
+    ref_inp1 = (
+        inp1.cpu() if flag_gems.vendor_name == "ascend" else utils.to_reference(inp1)
+    )
 
     ref_out = torch.not_equal(ref_inp1, scalar)
     res_out = flag_gems.not_equal_scalar(inp1, scalar)

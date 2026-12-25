@@ -90,7 +90,13 @@ def _ne_strided_kernel(
     x = tl.load(x_ptr + x_off, mask=mask, other=0)
     y = tl.load(y_ptr + y_off, mask=mask, other=0)
     res = x != y
-    tl.store(out_ptr + x_off, res.to(out_ptr.dtype.element_ty), mask=mask)
+    # Route the 0/1 result through float32: a direct int1 -> bfloat16 cast
+    # becomes an invalid llvm.uitofp on MACA.
+    tl.store(
+        out_ptr + x_off,
+        tl.where(res, 1.0, 0.0).to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
 
 
 @triton.jit
@@ -115,7 +121,11 @@ def _ne_scalar_strided_kernel(
         x_off += cur * x_strides[i]
     x = tl.load(x_ptr + x_off, mask=mask, other=0)
     res = x != scalar
-    tl.store(x_ptr + x_off, res.to(x_ptr.dtype.element_ty), mask=mask)
+    tl.store(
+        x_ptr + x_off,
+        tl.where(res, 1.0, 0.0).to(x_ptr.dtype.element_ty),
+        mask=mask,
+    )
 
 
 def _strides_in(shape, strides):

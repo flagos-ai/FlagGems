@@ -141,7 +141,7 @@ def put_stage_widen_kernel(
     value = tl.load(src_ptr + src_offsets, mask=mask, other=0)
     if TO_BOOL:
         value = tl.where(value != 0, 1, 0)
-    tl.store(dst_ptr + offsets, value.to(tl.int32), mask=mask)
+    tl.store(dst_ptr + offsets, value.to(dst_ptr.dtype.element_ty), mask=mask)
 
 
 @libentry()
@@ -231,11 +231,17 @@ def put_stage_narrow_kernel(
         tl.store(dst_ptr + dst_offsets, value, mask=mask)
 
 
-_TRAP_AMDGCN = tl.constexpr(runtime.device.vendor_name == "amd")
-# MUSA's llc cannot allocate the inline-asm output register for the PTX trap
-# and its runtime has no target-side trap for invalid indices -- native MUSA
-# put_ drops them too, so the guard is compile-time absent there.
-_TRAP_PTX = tl.constexpr(runtime.device.vendor_name not in ("amd", "mthreads"))
+# Hygon's DTK compiles the same AMDGCN ISA as AMD, so it needs the GCN form of
+# the trap: the PTX `@p trap` sequence is rejected by its HSACO assembler
+# ("invalid instruction"). Key on the vendor rather than a single name.
+_TRAP_AMDGCN = tl.constexpr(runtime.device.vendor_name in ("amd", "hygon"))
+# MACA's lld rejects the PTX trap inline asm ("invalid instruction") and the
+# native put has no device trap on MetaX; MUSA's llc cannot allocate the
+# inline-asm output register and its runtime has no target-side trap for
+# invalid indices -- native MUSA put drops them too, so the guard is
+# compile-time absent there. Skip the asm on those vendors while keeping the
+# final out-of-range masking.
+_TRAP_PTX = tl.constexpr(runtime.device.vendor_name not in ("amd", "mthreads", "metax"))
 
 
 @triton.jit
@@ -572,15 +578,15 @@ def _stage_layout(src):
     return layout_arg, shape, stride, rank, has_precomputed, dyn_rank
 
 
-def _stage_to_int32(src, bool_normalize=False):
-    """Device-side widen of ``src`` into a contiguous int32 buffer.
+def _stage_to_int32(src, bool_normalize=False, out_dtype=torch.int32):
+    """Device-side widen of ``src`` into a contiguous staging buffer.
 
     The staging buffer holds ``src``'s values in row-major logical order, which
     is the order ``put_`` indexes ``self`` in. ``src`` may be a strided view, so
     the read decodes the flat offset against its real strides -- reading it as
     contiguous storage would pick up the wrong elements.
     """
-    out = torch.empty(src.numel(), dtype=torch.int32, device=src.device)
+    out = torch.empty(src.numel(), dtype=out_dtype, device=src.device)
     N = out.numel()
     if N == 0:
         return out
@@ -688,6 +694,23 @@ def _put_impl(inp, index, source, accumulate=False):
             staged, index_flat, _stage_to_int32(source_flat, bool_normalize=True), True
         )
         _stage_back(inp, staged, to_bool=True)
+        return inp
+
+    if (
+        accumulate
+        and runtime.device.vendor_name == "metax"
+        and dtype in (torch.float16, torch.bfloat16)
+    ):
+        # MACA's LLVM lowering rejects atomic_add on 16-bit floats; stage into
+        # an fp32 buffer, accumulate there, and narrow the result back.
+        staged = _stage_to_int32(inp, out_dtype=torch.float32)
+        _launch(
+            staged,
+            index_flat,
+            _stage_to_int32(source_flat, out_dtype=torch.float32),
+            True,
+        )
+        _stage_back(inp, staged)
         return inp
 
     _launch(inp, index_flat, source_flat, accumulate)

@@ -18,13 +18,11 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from triton.runtime.driver import driver
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils.random_utils import (
-    philox_backend_seed_offset,
-    uint_to_uniform_float,
-)
+from flag_gems.utils.random_utils import philox_backend_seed_offset
 
 logger = logging.getLogger(__name__)
 
@@ -58,10 +56,11 @@ def bernoulli_kernel(
         c0 += i4
         _O = c0 * 0
         r0, r1, r2, r3 = tl.philox(philox_seed, c0, c1, _O, _O)
-        r0 = uint_to_uniform_float(r0)
-        r1 = uint_to_uniform_float(r1)
-        r2 = uint_to_uniform_float(r2)
-        r3 = uint_to_uniform_float(r3)
+        # 2**-32 * (1 - 2**-23) keeps the rounded max uint32 strictly below 1.0.
+        u0 = r0.to(tl.float32) * 2.3283061589829401e-10
+        u1 = r1.to(tl.float32) * 2.3283061589829401e-10
+        u2 = r2.to(tl.float32) * 2.3283061589829401e-10
+        u3 = r3.to(tl.float32) * 2.3283061589829401e-10
 
         off_0 = block_id * BLOCK * UNROLL + tl.arange(0, BLOCK)
         off_1 = off_0 + BLOCK
@@ -73,15 +72,10 @@ def bernoulli_kernel(
         x2 = tl.load(X_ptr + off_2, mask=off_2 < N, other=0.0)
         x3 = tl.load(X_ptr + off_3, mask=off_3 < N, other=0.0)
 
-        y0 = tl.where(r0 < x0, 1.0, 0.0)
-        y1 = tl.where(r1 < x1, 1.0, 0.0)
-        y2 = tl.where(r2 < x2, 1.0, 0.0)
-        y3 = tl.where(r3 < x3, 1.0, 0.0)
-
-        tl.store(out_ptr + off_0, y0, mask=off_0 < N)
-        tl.store(out_ptr + off_1, y1, mask=off_1 < N)
-        tl.store(out_ptr + off_2, y2, mask=off_2 < N)
-        tl.store(out_ptr + off_3, y3, mask=off_3 < N)
+        tl.store(out_ptr + off_0, (u0 < x0).to(x0.dtype), mask=off_0 < N)
+        tl.store(out_ptr + off_1, (u1 < x1).to(x1.dtype), mask=off_1 < N)
+        tl.store(out_ptr + off_2, (u2 < x2).to(x2.dtype), mask=off_2 < N)
+        tl.store(out_ptr + off_3, (u3 < x3).to(x3.dtype), mask=off_3 < N)
 
 
 def _bernoulli_forward(self, *, generator=None):
@@ -95,40 +89,91 @@ def _bernoulli_forward(self, *, generator=None):
     out = torch.empty_like(self)
     N = self.numel()
     UNROLL = 4
-    BLOCK = 1024
-    grid = (min(triton.cdiv(N, BLOCK * UNROLL), 65535),)
+    if N <= 16384:
+        block, grid_cap, num_warps = 1024, 24, 1
+    else:
+        block = 4096 // self.element_size()
+        grid_cap, num_warps = 48, 2
+    grid = (min(triton.cdiv(N, block * UNROLL), grid_cap),)
     increment = triton.cdiv(N, UNROLL)
     philox_seed, philox_offset = philox_backend_seed_offset(
         increment, generator=generator
     )
     with torch_device_fn.device(device):
-        bernoulli_kernel[grid](out, self, N, philox_seed, philox_offset, BLOCK=BLOCK)
+        bernoulli_kernel[grid](
+            out,
+            self,
+            N,
+            philox_seed,
+            philox_offset,
+            BLOCK=block,
+            num_warps=num_warps,
+        )
     return out
 
 
-@triton.jit
-def _bernoulli_zero_kernel(OUT, N, BLOCK: tl.constexpr):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    tl.store(OUT + i, tl.zeros((BLOCK,), OUT.dtype.element_ty), i < N)
+@triton.jit(do_not_specialize=["N"])
+def _bernoulli_zero_kernel(OUT, N, BLOCK: tl.constexpr, EXACT: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pids = tl.num_programs(0)
+    num_blocks = (N + BLOCK - 1) // BLOCK
+    for block_id in tl.range(pid, num_blocks, num_pids):
+        offs = block_id * BLOCK + tl.arange(0, BLOCK)
+        z = tl.zeros((BLOCK,), OUT.dtype.element_ty)
+        if EXACT:
+            tl.store(OUT + offs, z)
+        else:
+            tl.store(OUT + offs, z, mask=offs < N)
+
+
+def _zero_fill_plan(n):
+    # Wide tiles at large stream sizes keep the write stream at the DRAM wall.
+    if n >= 12 * 1024 * 1024:
+        return 32768, min(triton.cdiv(n, 32768), 24), 2
+    return 2048, max(1, min(triton.cdiv(n, 2048), 24)), 1
 
 
 _ZERO_CODE = {}
 
 
 def _fill_bernoulli_gradient(out, n):
-    block = 1024
-    while triton.cdiv(n, block) > 65535:
-        block *= 2
-    key = (out.device, out.dtype, n, out.data_ptr() & 15)
-    launch = _ZERO_CODE.get(key)
-    if launch is None:
-        grid = (triton.cdiv(n, block), 1, 1)
-        compiled = _bernoulli_zero_kernel[grid](out, n, BLOCK=block, num_warps=4)
+    device_index = out.device.index or 0
+    key = (device_index, out.dtype, n)
+    entry = _ZERO_CODE.get(key)
+    if entry is None:
+        block, grid_x, num_warps = _zero_fill_plan(n)
+        exact = n % block == 0
+        compiled = _bernoulli_zero_kernel[(grid_x, 1, 1)](
+            out, n, BLOCK=block, EXACT=exact, num_warps=num_warps
+        )
         if len(_ZERO_CODE) >= 256:
             _ZERO_CODE.clear()
-        _ZERO_CODE[key] = compiled[grid]
-    else:
-        launch(out, n, block)
+        entry = (
+            compiled.run,
+            compiled.function,
+            compiled.packed_metadata,
+            grid_x,
+            block,
+            exact,
+            driver.active.get_current_stream,
+        )
+        _ZERO_CODE[key] = entry
+    run, function, packed_metadata, grid_x, block, exact, get_stream = entry
+    run(
+        grid_x,
+        1,
+        1,
+        get_stream(device_index),
+        function,
+        packed_metadata,
+        None,
+        None,
+        None,
+        out,
+        n,
+        block,
+        exact,
+    )
 
 
 class BernoulliAutograd(torch.autograd.Function):

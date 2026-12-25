@@ -28,15 +28,19 @@ from .clone import _clone_flat_kernel
 from .index_put_impl_backward_ import (
     _LAUNCH_COPY,
     _LAUNCH_NO_OPTS,
-    _LAUNCH_NW2,
+    _LAUNCH_NW1,
     _LAUNCH_NW4,
     _cdiv,
     _copy_zero_kernel,
+    _copy_zero_plan,
     _gather_block_c,
     _gather_block_i,
+    _gather_i32_addr,
     _gather_kernel,
+    _gather_num_warps,
     _launch_cached,
     _next_pow2,
+    _scatter_plan,
     _scatter_rows_kernel,
 )
 
@@ -493,19 +497,18 @@ def _fast_scatter_1d(out, idx, values):
     inner = 1
     for size in out.shape[1:]:
         inner *= size
-    block_c = min(1024, _next_pow2(max(inner, 1)))
+    block_r, block_c = _scatter_plan(M, inner)
     col_blocks = _cdiv(inner, block_c)
     if col_blocks <= 255:
         sub = out.shape[0]
-        k = max(1, min(32, _next_pow2(_cdiv(M, 32))))
         _launch_cached(
             _scatter_rows_kernel,
-            (_cdiv(M, k), col_blocks),
+            (_cdiv(M, block_r), col_blocks),
             (values, out, idx, M, sub, inner),
-            ("BLOCK_C", "K"),
-            (block_c, k),
-            _LAUNCH_NW2,
-            key=(values.dtype, idx.dtype, M, sub, inner, block_c, k),
+            ("BLOCK_C", "BLOCK_R"),
+            (block_c, block_r),
+            _LAUNCH_NW1 if block_c <= 256 else _LAUNCH_NW4,
+            key=(values.dtype, idx.dtype, M, sub, inner, block_c, block_r),
         )
         return
     key = f"inp_rank_{inp_rank}_indices_len_1_index_rank_1"
@@ -631,18 +634,14 @@ def index_put_backward(grad_output, indices, inp_size, accumulate=False):
                 grad_inp = grad_output
             else:
                 grad_inp = torch.empty_like(grad_output)
-                block_q = max(1, min(4096 // block_c, 64))
-                grid_c = (
-                    _cdiv(sub, block_q),
-                    min(_cdiv(inner, block_c), 255),
-                )
+                block_q, block_c, grid_c = _copy_zero_plan(sub, inner)
                 _launch_cached(
                     _copy_zero_kernel,
                     grid_c,
                     (grad_output, grad_inp, grad_inp, sub, inner),
                     ("COPY_ONLY", "BLOCK_Q", "BLOCK_C"),
                     (True, block_q, block_c),
-                    _LAUNCH_NW4,
+                    _LAUNCH_NW1,
                     key=(
                         grad_output.dtype,
                         grad_inp.dtype,
@@ -681,9 +680,22 @@ def index_put_backward(grad_output, indices, inp_size, accumulate=False):
                         1,
                         1,
                     ),
-                    ("N_IDX", "ZERO_SELF", "BLOCK_I", "BLOCK_C"),
-                    (1, zero_self, block_i, block_c),
-                    _LAUNCH_NW4,
+                    ("N_IDX", "ZERO_SELF", "I32_ADDR", "BLOCK_I", "BLOCK_C"),
+                    (
+                        1,
+                        zero_self,
+                        _gather_i32_addr(
+                            (grad_output.shape[0] - 1) * grad_output.stride(0) + inner,
+                            M * inner,
+                        ),
+                        block_i,
+                        block_c,
+                    ),
+                    (
+                        _LAUNCH_NW1
+                        if _gather_num_warps(block_i, block_c) == 1
+                        else _LAUNCH_NW4
+                    ),
                     key=(
                         grad_output.dtype,
                         idx.dtype,
@@ -951,9 +963,25 @@ def _install_torch_index_put_shims() -> None:
         return registrar is not None and op_key in getattr(registrar, "all_keys", ())
 
     def _index_put_shim(input, indices, values, accumulate=False):
-        if not accumulate or not torch.is_tensor(input) or input.device.type != "gcu":
+        if not torch.is_tensor(input) or input.device.type != "gcu":
             return native_put(input, indices, values, accumulate)
         if _flaggems_dispatch_active("index_put"):
+            # Reuse the fused FlagGems backward kernel instead of ATen's four-kernel formula.
+            if torch.is_grad_enabled() and (
+                input.requires_grad
+                or (torch.is_tensor(values) and values.requires_grad)
+            ):
+                from .index_put_impl_backward_ import IndexPutImplBackwardFunction
+
+                idx_list = (
+                    list(indices) if isinstance(indices, (list, tuple)) else [indices]
+                )
+                out = input.clone()
+                return IndexPutImplBackwardFunction.apply(
+                    out, idx_list, values, accumulate
+                )
+            return native_put(input, indices, values, accumulate)
+        if not accumulate:
             return native_put(input, indices, values, accumulate)
         cpu_indices, cpu_values = _cpu_entries(input, indices, values)
         out = native_put(input.cpu(), cpu_indices, cpu_values, accumulate)
