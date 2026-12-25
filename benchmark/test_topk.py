@@ -38,6 +38,8 @@ class TopKBenchmark(base.GenericBenchmark2DOnly):
             ((8, 512, 32), 32),
             ((16, 1024, 256), 256),
         ]
+        if flag_gems.vendor_name == "kunlunxin":
+            self.shapes.extend([(64, 256, 1), (1024, 1024, 1)])
 
 
 class TopKAscendBenchmark(base.GenericBenchmark2DOnly):
@@ -84,15 +86,15 @@ class TopKAscendBenchmark(base.GenericBenchmark2DOnly):
 def _input_fn(shape, dtype, device):
     if len(shape) == 2 and isinstance(shape[0], (tuple, list)):
         x_shape, k = shape
-        x = torch.randn(x_shape, device=device, dtype=dtype)
-        yield {"x": x, "k": k, "dim": -1},
     elif len(shape) == 3:
         m, n, k = shape
-        x = torch.randn((m, n), device=device, dtype=dtype)
-        yield {"x": x, "k": k, "dim": -1},
+        x_shape = (m, n)
     else:
-        x = torch.randn(shape, device=device, dtype=dtype)
-        k = 5 if shape[-1] > 5 else shape[-1]
+        x_shape, k = shape, min(5, shape[-1])
+    x = torch.randn(x_shape, device=device, dtype=dtype)
+    if flag_gems.vendor_name == "kunlunxin":
+        yield x, k, -1
+    else:
         yield {"x": x, "k": k, "dim": -1},
     # TODO:  Currently only support sorted == True and only support topk in last dimension
     # if Config.bench_level == BenchLevel.COMPREHENSIVE:
@@ -134,6 +136,8 @@ def test_topk():
             op_name="topk",
             input_fn=_input_fn,
             torch_op=torch.topk,
+            # Kunlunxin excludes topk from the default use_gems dispatch.
+            gems_op=flag_gems.topk if flag_gems.vendor_name == "kunlunxin" else None,
             dtypes=consts.FLOAT_DTYPES,
         )
 
