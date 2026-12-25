@@ -9,7 +9,9 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 
-logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
+from .copy import copy_
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -106,6 +108,108 @@ def safe_softmax_kernel_inner(
             tl.store(output_ptr + n_offsets, o, mask=mask)
 
 
+# ------------------------  forward: XPU multirow 2D fast path (N <= 4096) --
+#
+# One program per [TILE_M, N] tile (TILE_M rows x N columns, lanes <= 8192).
+# The whole tile is one contiguous region -> block DMA, and packing several
+# rows per program removes the per-row launch overhead of the grid=(M,)
+# fallback. Mirrors the validated softmax forward multirow design from
+# #275 (table identical; on XPU: [1024,256] 0.87ms -> 0.02ms measured there).
+#
+# Correctness guards (XPU backend quirks, see HARNESS_SUMMARY):
+#   * bf16 + non-power-of-2 N fails to lower (ConvertTritonXPUToLLVM) in the
+#     wide-tile store -> bf16 restricted to pow2 N here; other cases fall back
+#     to the per-row kernel.
+#   * masked rows (M % TILE_M != 0) use the old per-row kernel so the
+#     masked-load "other" semantics never appear in the multirow tile.
+#   * TILE_M * N <= 8192 keeps tl.sum inside the XPU exact window (the
+#     16384..32767 band miscompiles without buffer_size_limit).
+#   * Compute always goes through fp32 (matches the per-row kernel and the
+#     reference precision path: half -> fp32 -> target).
+#   * Rows of all -inf must yield 0 (the "safe" part of safe_softmax), which
+#     the per-row kernel implements via `row_all_neg_inf`; the multirow kernel
+#     applies the same per-row where outside any reduction.
+
+_SF_MR_MAX_N = 4096  # largest N handled by the 2D multirow tile
+# tile_m picked so lane budget = TILE_M * N lands on a safe tl.sum window:
+# <= 8192 lanes at all times, or 32768 lanes when launched with
+# buffer_size_limit=2048 (validated: [4096,4096] tm=8 bsl=2048 is 2.1x faster
+# than tm=2 and matches the per-row reference to dtype precision).
+_SF_N_TILE_M = [
+    (16, 64),
+    (64, 32),
+    (256, 16),
+    # N=512: TILE_M=64 -> 32768 lanes, launched with buffer_size_limit=2048
+    # (validated safe window). Measured ~1.8x faster than TILE_M=16 on
+    # [64,512,512] for fp16/fp32/bf16 with identical numerics.
+    (512, 64),
+    (1024, 8),
+    (2048, 4),
+    (4096, 8),
+]
+
+
+@triton.jit
+def safe_softmax_kernel_multirow(
+    output_ptr,
+    input_ptr,
+    M,
+    N: tl.constexpr,
+    TILE_M: tl.constexpr,
+):
+    # Single-pass [TILE_M, N] tile (unmasked: M % TILE_M == 0 checked on host).
+    pid = tl.program_id(0)
+    mo = pid * TILE_M + tl.arange(0, TILE_M)
+    no = tl.arange(0, N)
+    off = mo[:, None] * N + no[None, :]
+    inp = tl.load(input_ptr + off).to(tl.float32)
+    m = tl.max(inp, 1)  # [TILE_M]
+    all_neg_inf = m == float("-inf")
+    e = tl.exp(inp - m[:, None])
+    z = tl.sum(e, 1)  # [TILE_M]
+    out = e / z[:, None]
+    out = tl.where(all_neg_inf[:, None], 0.0, out)
+    tl.store(output_ptr + off, out.to(output_ptr.dtype.element_ty))
+
+
+def _safe_softmax_launch(output, inp, M, N):
+    """Inner launch on a contiguous [M, N] view (reduced dim innermost)."""
+    # The 2D multirow tile uses `tl.arange(0, N)`; on this XPU non-power-of-2
+    # lanes (e.g. N=65/127/129/255/513...) compile but silently miscompute
+    # (same family as the log_softmax non-pow2 lane bug). Restrict the multirow
+    # path to power-of-2 N for all dtypes (bf16 had this guard already); all
+    # other shapes use the per-row kernel whose masked single-tile path is
+    # verified correct for arbitrary N.
+    use_multirow = N <= _SF_MR_MAX_N and ((N & (N - 1)) == 0)
+    tile_m = 4
+    for n_hi, tm in _SF_N_TILE_M:
+        if N <= n_hi:
+            tile_m = tm
+            break
+    if use_multirow and M % tile_m == 0:
+        grid = (M // tile_m,)
+        kw = dict(N=N, TILE_M=tile_m, num_warps=4)
+        # Tiles above the 8192-lane safe window require the explicit
+        # buffer_size_limit (see the table comment above).
+        if tile_m * N > 8192:
+            kw["buffer_size_limit"] = 2048
+        safe_softmax_kernel_multirow[grid](output, inp, M, **kw)
+        return
+    # Fall back to the per-row kernel (grid=(M,), TILE_N heuristic).
+    # NB: do NOT pass `is_use_mask_zero=True` here. This kernel loads the masked
+    # lanes with `other=-inf`, and on the XPU toolchain the mask-zero compile
+    # option crashes the launch ("Exception in kernel execution", err -714) for
+    # the masked per-row path (e.g. N=3). The plain masked load below is correct.
+    grid = (M, 1, 1)
+    safe_softmax_kernel_inner[grid](
+        output,
+        inp,
+        M,
+        N,
+        buffer_size_limit=2048,
+    )
+
+
 def _safe_softmax(x: torch.Tensor, dim: int = -1, dtype: torch.dtype = None):
     logger.debug("GEMS_KUNLUNXIN _SAFE_SOFTMAX")
     assert x.ndim >= 1, "Input tensor must have at least 1 dimension"
@@ -138,44 +242,36 @@ def _safe_softmax(x: torch.Tensor, dim: int = -1, dtype: torch.dtype = None):
 
     with torch_device_fn.device(x.device):
         if K > 1:
-            inp_view = x.view(M, N, K).transpose(1, 2).contiguous()
-            inp_reshaped = inp_view.view(M * K, N)
+            # Rearrange [M, N, K] -> [M, K, N] so the reduced dim N is innermost
+            # (the only fast axis on this XPU).
+            #
+            # NB: the source and destination must have the SAME rank. Copying the
+            # [M, K, N] view into a flattened [M*K, N] buffer made aten try to
+            # `expand([M,K,N], [M*K,N])`, which raises because the target rank is
+            # smaller (e.g. dim=0 -> expand([1,3,2],[3,2])). Keep the 3-D shape
+            # for the copy and only flatten (a free view) for the kernel launch.
+            inp_view = x.view(M, N, K).transpose(1, 2)  # [M, K, N]
+            inp_reshaped = torch.empty((M, K, N), dtype=x.dtype, device=x.device)
+            copy_(inp_reshaped, inp_view)
 
-            origin_dim = out.ndim
-            if out.ndim == 3:
-                m, n, k = out.shape
-            elif out.ndim == 2:
-                m, n = out.shape
+            out_flat = torch.empty((M * K, N), dtype=kern_dtype, device=out.device)
+            _safe_softmax_launch(out_flat, inp_reshaped.view(M * K, N), M * K, N)
 
-            out_view = out.view(M, N, K).transpose(1, 2).contiguous()
-            out_reshaped = out_view.view(M * K, N)
-
-            grid = lambda meta: (M * K, 1, 1)
-            safe_softmax_kernel_inner[grid](
-                out_reshaped,
-                inp_reshaped,
-                M * K,
-                N,
-                buffer_size_limit=2048,
-                is_use_mask_zero=True,
-            )
-
-            if M == 1 and origin_dim == 2:
-                out = out_reshaped.view(K, N).transpose(0, 1)
-            elif M == 1 and origin_dim == 3:
-                out = out_reshaped.transpose(0, 1).view(m, n, k)
-            else:
-                out = out_reshaped.view(m, k, n).transpose(1, 2)
+            # Write the flattened result back into `out` (allocated in the
+            # original [M, N, K] layout) through the matching [M, K, N] view.
+            out_view = out.view(M, N, K).transpose(1, 2)  # [M, K, N]
+            copy_(out_view, out_flat.view(M, K, N))
         else:
-            grid = (M, 1, 1)
-            safe_softmax_kernel_inner[grid](
-                out,
-                x,
-                M,
-                N,
-                buffer_size_limit=2048,
-                is_use_mask_zero=True,
-            )
+            _safe_softmax_launch(out, x, M, N)
+
+    if not out.is_contiguous():
+        # The K>1 rearrangement returns a transposed view; the ATen reference
+        # returns a contiguous tensor, so mirror that layout.
+        # NB: torch.empty_like(out) would preserve the strided layout
+        # (preserve_format), so allocate with an explicit contiguous shape.
+        tmp = torch.empty(out.shape, dtype=out.dtype, device=out.device)
+        copy_(tmp, out)
+        out = tmp
 
     if need_cast:
         out = out.to(out_dtype)

@@ -27,6 +27,25 @@ from flag_gems.utils.limits import get_dtype_max
 logger = logging.getLogger(__name__)
 
 
+# Same reduction scheme as argmax.py in this directory.
+@triton.jit
+def argmin_minimum_nan(a, b):
+    return tl.minimum(a, b, tl.PropagateNan.ALL)
+
+
+@triton.jit
+def argmin_reduce(values, indices):
+    # NaN wins over any number and ties keep the lowest index, matching torch.
+    if values.dtype.is_floating():
+        minimum = tl.reduce(values, 0, argmin_minimum_nan)
+        equal = (values == minimum) | ((values != values) & (minimum != minimum))
+    else:
+        minimum = tl.min(values, 0)
+        equal = values == minimum
+    index = tl.min(tl.where(equal, indices, get_dtype_max(indices.dtype)), 0)
+    return minimum, index
+
+
 @libentry()
 @triton.jit
 def argmin_kernel_1(
@@ -36,24 +55,13 @@ def argmin_kernel_1(
     M,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = ext.program_id(0)
-    offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    inp_ptrs = inp + offset
-    mask = offset < M
-
-    max_value = get_dtype_max(inp.type.element_ty)
-    inp_val = tl.load(inp_ptrs, mask=mask, other=max_value)
-    min_val, min_index = tl.min(
-        inp_val,
-        axis=0,
-        return_indices=True,
-        return_indices_tie_break_left=True,
-    )
-    min_index = min_index + pid * BLOCK_SIZE
-    mid_value_ptr = mid_value + pid
-    min_index_ptr = mid_index + pid
-    tl.store(mid_value_ptr, min_val)
-    tl.store(min_index_ptr, min_index)
+    for pid in range(ext.program_id(0), tl.cdiv(M, BLOCK_SIZE), ext.num_programs(0)):
+        offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        max_value = get_dtype_max(inp.type.element_ty)
+        inp_val = tl.load(inp + offset, mask=offset < M, other=max_value)
+        min_val, min_index = argmin_reduce(inp_val, offset)
+        tl.store(mid_value + pid, min_val)
+        tl.store(mid_index + pid, min_index)
 
 
 @libentry()
@@ -65,15 +73,19 @@ def argmin_kernel_2(
     mid_size,
     BLOCK_MID: tl.constexpr,
 ):
-    offset = tl.arange(0, BLOCK_MID)
-    mid_ptrs = mid_value + offset
-    mask = offset < mid_size
     max_value = get_dtype_max(mid_value.type.element_ty)
-    mid_val = tl.load(mid_ptrs, mask=mask, other=max_value)
-    index_val = tl.argmin(mid_val, axis=0)
-    mid_index_ptrs = mid_index + index_val
-    out_val = tl.load(mid_index_ptrs)
-    tl.store(out, out_val)
+    best_value = tl.full((), max_value, mid_value.dtype.element_ty)
+    best_index = tl.full((), 0, tl.int64)
+    for start in range(0, mid_size, BLOCK_MID):
+        offset = start + tl.arange(0, BLOCK_MID)
+        values = tl.load(mid_value + offset, mask=offset < mid_size, other=max_value)
+        value, index = argmin_reduce(values, offset)
+        update = (value < best_value) | ((value != value) & (best_value == best_value))
+        update = update | (start == 0)
+        original_index = tl.load(mid_index + index)
+        best_value = tl.where(update, value, best_value)
+        best_index = tl.where(update, original_index, best_index)
+    tl.store(out, best_index)
 
 
 @libentry()
@@ -135,15 +147,14 @@ def argmin(inp, dim=None, keepdim=False, *, dtype=None):
             dtype = inp.dtype
         block_size = min(1024, triton.next_power_of_2(math.ceil(math.sqrt(M))))
         mid_size = triton.cdiv(M, block_size)
-        block_mid = triton.next_power_of_2(mid_size)
+        block_mid = min(1024, triton.next_power_of_2(mid_size))
 
         mid_value = torch.empty((mid_size,), dtype=dtype, device=inp.device)
         mid_index = torch.empty((mid_size,), dtype=torch.int64, device=inp.device)
-        out_shape = [1] * inp.dim() if keepdim else []
-        out = torch.empty(out_shape, dtype=torch.int64, device=inp.device)
+        out = torch.empty([], dtype=torch.int64, device=inp.device)
 
         with torch_device_fn.device(inp.device):
-            argmin_kernel_1[(mid_size, 1, 1)](
+            argmin_kernel_1[(min(mid_size, 65535),)](
                 inp,
                 mid_value,
                 mid_index,
@@ -157,6 +168,8 @@ def argmin(inp, dim=None, keepdim=False, *, dtype=None):
                 mid_size,
                 block_mid,
             )
+        if keepdim:
+            out = out.reshape([1] * inp.ndim)
         return out
     else:
         assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"

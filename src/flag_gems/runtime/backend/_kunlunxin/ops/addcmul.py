@@ -38,7 +38,8 @@ config_ = CodeGenConfig(
     prefer_1d_tile=True,
     buffer_size_limit=4096,
     isCloseVectorization=False,
-    unroll_num=8,
+    unroll_num=16,
+    kunlunAutoGrid=True,
 )
 
 
@@ -52,22 +53,71 @@ def addcmul_forward(x, t1, t2, value):
     return x + value * t1 * t2
 
 
-def addcmul(inp, tensor1, tensor2, *, value=1.0, out=None):
-    logger.debug("GEMS_KUNLUNXIN ADDCMUL")
-    if out is None:
-        broadcast_shape = torch.broadcast_shapes(
-            inp.shape, tensor1.shape, tensor2.shape
-        )
-        dtype = torch.promote_types(
-            inp.dtype, torch.promote_types(tensor1.dtype, tensor2.dtype)
-        )
-        out = torch.empty(broadcast_shape, device=inp.device, dtype=dtype)
+def _addcmul_impl(inp, tensor1, tensor2, value=1.0):
+    broadcast_shape = torch.broadcast_shapes(inp.shape, tensor1.shape, tensor2.shape)
+    dtype = torch.promote_types(
+        inp.dtype, torch.promote_types(tensor1.dtype, tensor2.dtype)
+    )
+    out = torch.empty(broadcast_shape, device=inp.device, dtype=dtype)
     addcmul_forward(inp, tensor1, tensor2, value, out0=out)
     return out
 
 
+_BACKWARD_OP = None
+
+
+def _backward_op():
+    """Resolve the fused backward once.
+
+    The import stays out of the module import list: pointwise_dynamic's codegen
+    copies top-level relative imports into generated kernel sources, where they
+    do not resolve.
+    """
+    global _BACKWARD_OP
+    op = _BACKWARD_OP
+    if op is None:
+        from .addcmul_backward import addcmul_backward as op
+
+        _BACKWARD_OP = op
+    return op
+
+
+class AddcmulFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, tensor1, tensor2, value):
+        ctx.save_for_backward(tensor1, tensor2)
+        ctx.value = value
+        return _addcmul_impl(inp, tensor1, tensor2, value=value)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grad_self, grad_tensor1, grad_tensor2 = _backward_op()(
+            grad_output,
+            ctx.saved_tensors[0],
+            ctx.saved_tensors[1],
+            value=ctx.value,
+        )
+        # Backward returns full broadcast-shaped gradients; autograd reduces
+        # each one to its input shape without calling a host-side torch sum.
+        return grad_self, grad_tensor1, grad_tensor2, None
+
+
+def addcmul(inp, tensor1, tensor2, *, value=1.0, out=None):
+    logger.debug("GEMS_KUNLUNXIN ADDCMUL")
+    if out is not None:
+        return addcmul_out(inp, tensor1, tensor2, value=value, out=out)
+    if torch.is_grad_enabled() and (
+        inp.requires_grad or tensor1.requires_grad or tensor2.requires_grad
+    ):
+        return AddcmulFunction.apply(inp, tensor1, tensor2, value)
+    return _addcmul_impl(inp, tensor1, tensor2, value=value)
+
+
 def addcmul_out(inp, tensor1, tensor2, *, value=1.0, out):
     logger.debug("GEMS_KUNLUNXIN ADDCMUL_OUT")
+    if inp.shape == tensor1.shape == tensor2.shape and out.shape == inp.shape:
+        addcmul_forward(inp, tensor1, tensor2, value, out0=out)
+        return out
     broadcast_shape = torch.broadcast_shapes(inp.shape, tensor1.shape, tensor2.shape)
     if list(out.shape) != list(broadcast_shape):
         out.resize_(broadcast_shape)

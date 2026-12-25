@@ -21,8 +21,14 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.utils import libentry
+from flag_gems.utils.device_info import is_amd_radeon
 
 logger = logging.getLogger(__name__)
+
+# Radeon has no fp32 matrix instruction: an "ieee" fp32 dot unrolls into scalar
+# FMAs whose compile time explodes, so use bf16x6 (WMMA, fp32-level accuracy).
+# Everywhere else keep ieee, i.e. the previous allow_tf32=False.
+_DOT_PRECISION = tl.constexpr("bf16x6" if is_amd_radeon() else "ieee")
 
 
 def conv2d_output_size(
@@ -105,6 +111,7 @@ def conv2d_forward_kernel(
     BLOCK_NI_HO_WO: tl.constexpr,
     BLOCK_CI: tl.constexpr,
     BLOCK_CO: tl.constexpr,
+    ACCUM_DTYPE: tl.constexpr,
 ):
     pid_ni_ho_wo = tl.program_id(0)
     pid_co = tl.program_id(1)
@@ -129,15 +136,19 @@ def conv2d_forward_kernel(
         + weight_n_stride * pid_group * out_per_group_c
     )[None, :]
 
-    accum = tl.zeros((BLOCK_NI_HO_WO, BLOCK_CO), dtype=tl.float32)
-    BLOCK_CI_COUNT = (weight_c + BLOCK_CI - 1) // BLOCK_CI
+    accum = tl.zeros((BLOCK_NI_HO_WO, BLOCK_CO), dtype=ACCUM_DTYPE)
+    # tl.dot requires a reduction length >= 16. FlagTree AABS may shrink
+    # BLOCK_CI to the runtime channel count; clamp the tile back up (the host
+    # also zero-pads the channel dimension, so the extra lanes read zeros).
+    BLOCK_CI_PADDED: tl.constexpr = ((BLOCK_CI + 15) // 16) * 16
+    BLOCK_CI_COUNT = (weight_c + BLOCK_CI_PADDED - 1) // BLOCK_CI_PADDED
     for hwc in range(weight_height * weight_width * BLOCK_CI_COUNT):
-        c = (hwc % BLOCK_CI_COUNT) * BLOCK_CI
+        c = (hwc % BLOCK_CI_COUNT) * BLOCK_CI_PADDED
         hw = hwc // BLOCK_CI_COUNT
         h = hw // weight_width
         w = hw % weight_width
 
-        input_c_offset = c + tl.arange(0, BLOCK_CI)
+        input_c_offset = c + tl.arange(0, BLOCK_CI_PADDED)
         input_height_offset = (
             h * dilation_height
             - padding_height
@@ -175,12 +186,12 @@ def conv2d_forward_kernel(
         input_block = tl.load(curr_input_pointer, mask=input_mask)
         weight_block = tl.load(curr_weight_pointer, mask=weight_mask)
 
-        accum += tl.dot(input_block, weight_block, allow_tf32=False)
+        accum += tl.dot(input_block, weight_block, input_precision=_DOT_PRECISION)
     bias_pointer += (pid_group[None] * out_per_group_c)[None, :] + output_c_offset[
         None, :
     ]
     mask_bias = (output_c_offset < out_per_group_c)[None, :]
-    bias = tl.load(bias_pointer, mask_bias).to(tl.float32)
+    bias = tl.load(bias_pointer, mask_bias).to(ACCUM_DTYPE)
     accum += bias
     output_pointer += (
         (output_n_stride * in_n_point_value)[:, None]
@@ -198,9 +209,26 @@ def conv2d_forward_kernel(
     tl.store(output_pointer, accum, mask=output_mask)
 
 
+def _conv2d_backward_weight_configs():
+    """Tuned backward-weight configs that can launch on this backend."""
+    configs = runtime.get_tuned_config("conv2d_backward_weight")
+    if runtime.device.vendor_name == "metax":
+        # MACA caps private memory at 4 KB/thread. The 128x128 and 128x256
+        # (BLOCK_CI_HK_WK x BLOCK_CO) tiles request 7 KB and 13 KB/thread in
+        # this kernel and fail to launch from the autotuner; the 128x64 tile
+        # fits. Keep tiles at or below 128x64.
+        configs = [
+            config
+            for config in configs
+            if config.kwargs.get("BLOCK_CI_HK_WK", 1) * config.kwargs.get("BLOCK_CO", 1)
+            <= 128 * 64
+        ]
+    return configs
+
+
 @libentry()
 @triton.autotune(
-    configs=runtime.get_tuned_config("conv2d_backward_weight"),
+    configs=_conv2d_backward_weight_configs(),
     key=[
         "in_n",
         "input_height",
@@ -252,6 +280,7 @@ def conv2d_backward_kernel_weight(
     BLOCK_NO: tl.constexpr,
     BLOCK_CI_HK_WK: tl.constexpr,
     BLOCK_CO: tl.constexpr,
+    ACCUM_DTYPE: tl.constexpr = tl.float32,
 ):
     # load out_grad n (groups out_c)  ho wo
     # load weight (groups out_c) ci h w
@@ -290,11 +319,14 @@ def conv2d_backward_kernel_weight(
     )[None, :]
 
     # calculate the values of the input based on the width and height of the output by looping
-    accum = tl.zeros((BLOCK_CI_HK_WK, BLOCK_CO), dtype=tl.float32)
+    BLOCK_NO_PADDED: tl.constexpr = ((BLOCK_NO + 15) // 16) * 16
+    accum = tl.zeros((BLOCK_CI_HK_WK, BLOCK_CO), dtype=ACCUM_DTYPE)
     for h in range(0, out_height):
         for w in range(0, out_width):
-            for n in range(0, in_n, BLOCK_NO):
-                output_n_offset = n + tl.arange(0, BLOCK_NO)
+            # tl.dot requires the batch tile (the reduction length) to be at
+            # least 16; AABS can shrink BLOCK_NO below that on small batches.
+            for n in range(0, in_n, BLOCK_NO_PADDED):
+                output_n_offset = n + tl.arange(0, BLOCK_NO_PADDED)
 
                 # caculate input pointer to [cin*kh*kw, *] out_grad pointer to [*, out_c], N*hout*wout as reduce dim
                 curr_out_grad_pointer = (
@@ -339,7 +371,9 @@ def conv2d_backward_kernel_weight(
                 )
 
                 curr_input = tl.load(curr_input_pointer, mask=input_mask)
-                accum += tl.dot(curr_input, curr_out_grad, allow_tf32=False)
+                accum += tl.dot(
+                    curr_input, curr_out_grad, input_precision=_DOT_PRECISION
+                )
 
     weight_mask = (
         (ci_point_value < input_c)[:, None]
@@ -424,6 +458,11 @@ class Conv2d(torch.autograd.Function):
             dtype=output_dtype,
         )
 
+        # tl.dot accumulates in fp32 for fp16/bf16/fp32 inputs but must use fp64
+        # for fp64 inputs, otherwise Triton rejects the loop-carried accum
+        # (issue #2345: "has initial type fp32 but is re-assigned to fp64").
+        accum_dtype = tl.float64 if output_dtype == torch.float64 else tl.float32
+
         # BLOCK_NI_HO_WO along the in_n, out_height, and out_width dimensions,
         # BLOCK_CO along the out_c,
         # one group per cat
@@ -461,6 +500,7 @@ class Conv2d(torch.autograd.Function):
             dilation_height,
             dilation_width,
             groups=groups,
+            ACCUM_DTYPE=accum_dtype,
         )
 
         # Save ORIGINAL (unpadded) tensors for backward
@@ -486,7 +526,7 @@ class Conv2d(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, out_grad):
-        logger.debug("GEMS CONV2D VJP")
+        logger.debug("GEMS CONV2D_VJP")
         weight, input, bias = ctx.saved_tensors
         # (out_c equals origin cout divide groups)
         out_c, weight_c, weight_height, weight_width = ctx.weight_info
@@ -495,6 +535,7 @@ class Conv2d(torch.autograd.Function):
 
         device = ctx.device
         groups = ctx.groups
+        accum_dtype = tl.float64 if out_grad.dtype == torch.float64 else tl.float32
 
         stride_height, stride_width = ctx.stride
         dilation_height, dilation_width = ctx.dilation
@@ -545,7 +586,7 @@ class Conv2d(torch.autograd.Function):
             weight_c * groups,
             input_height,
             input_width,
-            dtype=torch.float32,
+            dtype=out_grad.dtype,
             device=device,
         )
 
@@ -606,6 +647,7 @@ class Conv2d(torch.autograd.Function):
             dilation_height,
             dilation_width,
             groups=groups,
+            ACCUM_DTYPE=accum_dtype,
         )
 
         weight_back = torch.zeros(
@@ -646,6 +688,7 @@ class Conv2d(torch.autograd.Function):
             padding_width,
             dilation_height,
             dilation_width,
+            ACCUM_DTYPE=accum_dtype,
         )
         if bias is not None:
             bias_grad = out_grad.sum(dim=(0, 2, 3))
@@ -664,6 +707,7 @@ class Conv2d(torch.autograd.Function):
 
 # todo test SymInt[2] of stride or padding
 def conv2d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
+    logger.debug("GEMS CONV2D")
     if isinstance(padding, str):
         if padding == "same":
             assert stride == 1, "Doesn't support any stride values other than 1 \

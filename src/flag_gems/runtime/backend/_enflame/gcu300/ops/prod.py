@@ -71,7 +71,7 @@ def prod_kernel_result(mid, out, mid_size, BLOCK_MID: tl.constexpr):
 
 
 def prod(inp, *, dtype=None):
-    logger.debug("GEMS_ENFLAME PROD")
+    logger.debug("GEMS_ENFLAME_GCU300 PROD")
     if dtype is None:
         dtype = inp.dtype
 
@@ -125,7 +125,7 @@ def prod_kernel(
         offset = m_offset[:, None] * N + n_offset[None, :]
 
         # set mask
-        mask = m_offset[:, None] < M and n_offset[None, :] < N
+        mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
         inp_ptrs = inp + offset
         full_val = 1.0
         target_type = tl.float32
@@ -143,7 +143,7 @@ def prod_kernel(
 
 
 def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
-    logger.debug("GEMS_ENFLAME PROD_DIM")
+    logger.debug("GEMS_ENFLAME_GCU300 PROD_DIM")
 
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     shape = list(inp.shape)

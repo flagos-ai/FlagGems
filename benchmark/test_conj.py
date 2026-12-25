@@ -20,10 +20,27 @@ from . import base, consts
 
 @pytest.mark.conj
 def test_conj():
-    # _conj only operates on complex dtypes (FLOAT_DTYPES not applicable)
+    # conj only operates on complex dtypes (FLOAT_DTYPES not applicable)
     bench = base.UnaryPointwiseBenchmark(
         op_name="conj",
+        torch_op=torch.conj,
+        dtypes=consts.COMPLEX_DTYPES,
+    )
+    # torch.conj / torch._conj are zero-copy view ops in eager PyTorch: neither
+    # the native baseline nor the FlagGems zero-copy view override launches a
+    # device kernel, so --kernel-check has nothing to profile.
+    bench.kernel_check_exempt = True
+    bench.run()
+
+
+@pytest.mark.underscore_conj
+def test__conj():
+    # _conj only operates on complex dtypes (FLOAT_DTYPES not applicable)
+    bench = base.UnaryPointwiseBenchmark(
+        op_name="_conj",
         torch_op=torch._conj,
         dtypes=consts.COMPLEX_DTYPES,
     )
+    # Same as conj: torch._conj returns a zero-copy view and launches no kernel.
+    bench.kernel_check_exempt = True
     bench.run()
