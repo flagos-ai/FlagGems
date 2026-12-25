@@ -57,7 +57,11 @@ try:
     #
     # Release builds (no ".dev") are left untouched. This does not change the
     # filename or metadata version, which stay bound to `version` above.
-    if ".dev" in __version__ and _commit_id:
+    #
+    # setuptools-scm dev builds since v9 embed the commit in the local version
+    # segment already (e.g. '5.6.0.dev0+g6d39eecbd'), so only append the commit
+    # id when it is not already present, avoiding a doubled '+g<hash>+g<hash>'.
+    if ".dev" in __version__ and _commit_id and _commit_id not in __version__:
         __version__ = f"{__version__}+{_commit_id}"
 except ImportError:
     try:
@@ -2935,9 +2939,27 @@ _FULL_CONFIG = (
     ("relu6", relu6),
     ("relu6_", relu6_),
     ("relu_", relu_),
-    ("remainder.Scalar", remainder),
+    (
+        "remainder.Scalar",
+        remainder,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if remainder is _ops.remainder
+            else ()
+        ),
+    ),
     ("remainder.Scalar_Tensor", remainder),
-    ("remainder.Tensor", remainder),
+    (
+        "remainder.Tensor",
+        remainder,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if remainder is _ops.remainder
+            else ()
+        ),
+    ),
     ("remainder_.Scalar", remainder_),
     ("remainder_.Tensor", remainder_),
     (
@@ -3120,7 +3142,7 @@ _FULL_CONFIG = (
     ("silu_backward.grad_input", silu_backward_out),
     ("sin", sin, None, (AUTOGRAD_BACKEND_DISPATCH_KEY,) if sin is _ops.sin else ()),
     ("sin_", sin_),
-    ("sinc", sinc),
+    ("sinc", sinc, None, (AUTOGRAD_BACKEND_DISPATCH_KEY,) if sinc is _ops.sinc else ()),
     ("sinc_", sinc_),
     (
         "sinh",

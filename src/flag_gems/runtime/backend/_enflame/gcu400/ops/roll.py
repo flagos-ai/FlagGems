@@ -310,7 +310,7 @@ def _plan_segments(shape, strides, rolled, numel, esz):
         min(len(narrow_d), max(64, narrow_bytes >> 17)),
         1,
     )
-    nprog = min(nprog, _SEG_NPROG_CAP, max(total_items, 1))
+    nprog = min(nprog, 48, _SEG_NPROG_CAP, max(total_items, 1))
 
     index_dtype = torch.int64 if numel > 2**31 else torch.int32
     device = torch.device("gcu")
@@ -397,13 +397,8 @@ def _roll_rows_host(effective, inp_c, out):
     else:
         block = 4096
         tiles = min(row_pow2 // 4096, 8)
-    narrow = max(_next_pow2(max(shift_last, 1)), 2) if rolled_last else 2
     num_warps = 4 if block >= 256 else 1
-    nprog = min(
-        rows,
-        max(64, inp_c.numel() * inp_c.element_size() >> 17),
-        GRID_X_SPLIT,
-    )
+    nprog = min(rows, 48)
     _roll_rows_kernel[(max(nprog, 1),)](
         inp_c,
         out,
@@ -427,7 +422,6 @@ def _roll_rows_host(effective, inp_c, out):
         ROLLED_LAST=rolled_last,
         BLOCK=block,
         TILES=tiles,
-        NARROW=narrow,
         WIDE=inp_c.numel() > 2**31,
         num_warps=num_warps,
     )
@@ -747,19 +741,17 @@ def _roll_rows_kernel(
     ROLLED_LAST: tl.constexpr,
     BLOCK: tl.constexpr,
     TILES: tl.constexpr,
-    NARROW: tl.constexpr,
     WIDE: tl.constexpr,
 ):
     # Row-block kernel: one work item is one output row.  Outer rolled dims
     # resolve through scalar div/mod arithmetic (no per-item memory loads),
-    # and the row copy itself is contiguous in both directions --
-    # ROLLED_LAST rows are two half-row copies (aligned reads, shifted
-    # stores: the cheap DMA direction), unrolled rows are single
-    # full-width masked groups.  Programs stride-loop so the host can trade
-    # CTA count against the per-CTA emission tax.
+    # and the row copy itself is contiguous in both directions.  ROLLED_LAST
+    # rows read the two contiguous halves at their own source offsets and
+    # select per lane, so both loads stay contiguous runs on the DMA path
+    # and the row is written once.  Programs stride-loop so the host can
+    # trade CTA count against the per-CTA emission tax.
     pid = tl.program_id(0)
     lane = tl.arange(0, BLOCK)
-    tiny = tl.arange(0, NARROW)
     for r in tl.range(pid, rows, nprog):
         src_row = r
         if NROLLED >= 1:
@@ -781,17 +773,20 @@ def _roll_rows_kernel(
             dst_row = r * cols_per_row
             src_base = src_row * cols_per_row
         if ROLLED_LAST:
-            # out[r, sh:cpr) = in[src_row, 0:cpr-sh)
-            # out[r, 0:sh)   = in[src_row, cpr-sh:cpr)
             big_len = cols_per_row - shift_last
             for u in tl.static_range(TILES):
                 offs = u * BLOCK + lane
-                mask = offs < big_len
-                values = tl.load(inp_ptr + src_base + offs, mask=mask)
-                tl.store(out_ptr + dst_row + offs + shift_last, values, mask=mask)
-            tiny_mask = tiny < shift_last
-            tiny_values = tl.load(inp_ptr + src_base + big_len + tiny, mask=tiny_mask)
-            tl.store(out_ptr + dst_row + tiny, tiny_values, mask=tiny_mask)
+                in_cols = offs < cols_per_row
+                is_tail = offs < shift_last
+                is_wrap = in_cols & (offs >= shift_last)
+                v_tail = tl.load(
+                    inp_ptr + src_base + offs + big_len, mask=is_tail, other=0
+                )
+                v_wrap = tl.load(
+                    inp_ptr + src_base + offs - shift_last, mask=is_wrap, other=0
+                )
+                values = tl.where(is_tail, v_tail, v_wrap)
+                tl.store(out_ptr + dst_row + offs, values, mask=in_cols)
         else:
             for u in tl.static_range(TILES):
                 offs = u * BLOCK + lane
