@@ -343,9 +343,10 @@ def test_gt_tensor__ascend_large_grid(caplog):
     other = other_cpu.to(flag_gems.device)
     expected = receiver_cpu.gt_(other_cpu)
 
-    with caplog.at_level(logging.DEBUG, logger="flag_gems.ops.gt"):
-        result = flag_gems.gt_tensor_(receiver, other)
+    op = flag_gems.gt_tensor_
+    with caplog.at_level(logging.DEBUG, logger=utils.gems_log_logger(op)):
+        result = op(receiver, other)
 
     assert result is receiver
-    assert "GEMS GT_TENSOR_" in caplog.messages
+    assert f"{utils.gems_log_prefix(op)} GT_TENSOR_" in caplog.messages
     utils.gems_assert_equal(result.cpu(), expected)
