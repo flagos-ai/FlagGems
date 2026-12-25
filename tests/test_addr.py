@@ -240,6 +240,7 @@ def test_addr_backward_empty_dimensions(M, N, dtype):
 
 
 @pytest.mark.addr_backward
+@utils._SKIP_CUDA_PROFILER_ON_NPU
 def test_addr_backward_fused_kernel_count():
     """Input and both vector gradients are emitted by one Triton launch."""
     if flag_gems.vendor_name in ("enflame", "ascend"):
