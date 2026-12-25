@@ -26,6 +26,7 @@ from ._cholesky_solve_helper import _cholesky_solve_helper
 from ._compute_linear_combination import _compute_linear_combination
 from ._compute_linear_combination_out import _compute_linear_combination_out
 from ._conj import _conj  # noqa: F401
+from ._convert_weight_to_int4pack import _convert_weight_to_int4pack  # noqa: F401
 from ._convolution_mode import _convolution_mode  # noqa: F401
 from ._ctc_loss import _ctc_loss, _ctc_loss_out
 from ._ctc_loss_backward import _ctc_loss_backward, _ctc_loss_backward_out
@@ -1448,6 +1449,7 @@ __all__ = [
     "_compute_linear_combination_out",
     "_conj",
     "_conv_depthwise2d",
+    "_convert_weight_to_int4pack",
     "_convolution_double_backward",
     "_convolution_mode",
     "_ctc_loss",
