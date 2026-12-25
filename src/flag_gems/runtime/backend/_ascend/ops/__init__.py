@@ -200,6 +200,7 @@ from .float_power_scalar_tensor_out import float_power_scalar_tensor_out
 from .floor import floor
 from .floor_divide import floor_divide, floor_divide_
 from .floor_out import floor_out
+from .fmod_scalar import fmod_scalar
 from .foreach_abs import foreach_abs
 from .foreach_abs_ import foreach_abs_
 from .foreach_acos_ import foreach_acos_
@@ -811,6 +812,7 @@ __all__ = [
     "floor_divide",
     "floor_divide_",
     "floor_out",
+    "fmod_scalar",
     "foreach_abs",
     "foreach_abs_",
     "foreach_acos_",
