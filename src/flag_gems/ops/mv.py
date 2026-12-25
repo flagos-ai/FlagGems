@@ -242,8 +242,8 @@ _mv_impl = mv
 
 class MvFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, inp, vec, forward_impl):
-        output = forward_impl(inp, vec)
+    def forward(ctx, inp, vec):
+        output = _mv_impl(inp, vec)
         ctx.save_for_backward(inp, vec)
         ctx.set_materialize_grads(False)
         return output
@@ -251,16 +251,13 @@ class MvFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         if grad_output is None:
-            return None, None, None
+            return None, None
         inp, vec = ctx.saved_tensors
-        grad_inp, grad_vec = mv_backward(
-            grad_output, inp, vec, ctx.needs_input_grad[:2]
-        )
-        return grad_inp, grad_vec, None
+        return mv_backward(grad_output, inp, vec, ctx.needs_input_grad)
 
 
 def mv(inp, vec):
     logger.debug("GEMS MV")
     if torch.is_grad_enabled() and (inp.requires_grad or vec.requires_grad):
-        return MvFunction.apply(inp, vec, _mv_impl)
+        return MvFunction.apply(inp, vec)
     return _mv_impl(inp, vec)

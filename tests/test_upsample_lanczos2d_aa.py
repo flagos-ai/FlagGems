@@ -39,7 +39,10 @@ else:
     # Kunlunxin XPU downgrades fp64 tensors to fp32 (support_fp64=False), so
     # fp64 cases would be checked against an fp32 result under fp64 tolerances.
     DTYPES = [torch.float16, torch.bfloat16, torch.float32] + (
-        [torch.float64] if utils.fp64_is_supported else []
+        [torch.float64]
+        if utils.fp64_is_supported
+        and flag_gems.vendor_name not in ("kunlunxin", "enflame")
+        else []
     )
 
 

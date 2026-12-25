@@ -109,12 +109,17 @@ def test_mv_backward_empty_matrix_vector_gradient_is_zero():
 
 
 @pytest.mark.mv_backward
-@pytest.mark.skipif(
-    flag_gems.vendor_name in ("ascend", "enflame"),
-    reason="CUDA device profiling is unavailable on this backend",
-)
 def test_mv_backward_single_kernel():
-    from torch.profiler import ProfilerActivity, profile
+    from torch.profiler import ProfilerActivity, profile, supported_activities
+
+    if flag_gems.vendor_name == "ascend":
+        pytest.skip("CUDA kernel profiling is unavailable on Ascend")
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "torch.profiler does not populate GCU device_time_total on enflame backend"
+        )
+    if ProfilerActivity.CUDA not in supported_activities():
+        pytest.skip("CUDA kernel profiling is unavailable")
 
     matrix = torch.randn(
         (64, 257), dtype=torch.float32, device=flag_gems.device, requires_grad=True

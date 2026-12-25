@@ -48,12 +48,66 @@ def test_amax(shape, dim, keepdim, dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
 
+FORWARD_NAN_CASES = [
+    # Full reduction: small path (amax_kernel_1) and tiled path (> 8192).
+    ((31, 47), None),
+    ((130, 65), None),
+    # 2-D row reduction: masked tail tile and unmasked fast tile.
+    ((31, 47), (1,)),
+    ((32, 64), (1,)),
+]
+
+
+def _nan_input(shape, dtype, negative):
+    inp = torch.randn(shape, dtype=dtype)
+    flat = inp.view(-1)
+    flat[0] = 7.0
+    if flat.numel() > 1:
+        flat[-1] = 9.0
+    if dtype == torch.float16:
+        int_dtype, bits = torch.int16, (0xFE01 if negative else 0x7E01)
+    elif dtype == torch.bfloat16:
+        int_dtype, bits = torch.int16, (0xFFC1 if negative else 0x7FC1)
+    else:
+        assert dtype == torch.float32, dtype
+        int_dtype, bits = torch.int32, (0xFFC00001 if negative else 0x7FC00001)
+    width = 16 if int_dtype == torch.int16 else 32
+    if bits >= 1 << (width - 1):
+        bits -= 1 << width
+    inp.view(int_dtype).view(-1)[1 if flat.numel() > 1 else 0] = bits
+    return inp
+
+
+@pytest.mark.amax
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="NaN-propagating amax is the kunlunxin override behavior; generic "
+    "and other vendor kernels keep their existing NaN semantics",
+)
+@pytest.mark.parametrize("shape, dim", FORWARD_NAN_CASES)
+@pytest.mark.parametrize("negative", [False, True])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_amax_forward_nan(shape, dim, negative, dtype):
+    inp = _nan_input(shape, dtype, negative).to(flag_gems.device)
+    # KLX eager amax ignores NaNs, so the reference must run on CPU.
+    ref_out = torch.amax(inp.cpu(), dim=dim)
+    out = flag_gems.amax(inp, dim=dim)
+    utils.gems_assert_equal(out, ref_out, equal_nan=True)
+
+
 # Compact cases cover scalar, aligned, tail and multi-axis reduction layouts.
 AMAX_BACKWARD_CASES = [
     ((), None, False),
     ((31, 47), (1,), False),
     ((17, 33, 5), (0, 2), False),
     ((8, 9, 10), (1,), True),
+    # Unmasked 2-D fast tile (M and N both divide the block sizes).
+    ((32, 64), (1,), False),
+    # Reduction larger than the fast-path tile limit: generic fallback.
+    ((2, 2048), (1,), False),
+    # Single-element reduction groups use the reduction-free N == 1 path.
+    ((7, 1), (1,), False),
+    ((7, 4, 1), (2,), True),
 ]
 
 
@@ -131,11 +185,17 @@ def test_amax_backward_noncontiguous_and_nan():
     )
     inp[0, 0, 0] = float("nan")
     grad = torch.randn((19, 17), dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp.detach(), False).requires_grad_()
-    expected = torch.autograd.grad(
-        torch.amax(ref_inp, dim=2), ref_inp, utils.to_reference(grad, False)
-    )[0]
+    # KLX eager ignores NaNs during amax. CPU PyTorch propagates them in the
+    # reduction and its gradient; compare the device forward and backward.
+    cpu_ref = flag_gems.vendor_name == "kunlunxin"
+    ref_inp = inp.detach().cpu() if cpu_ref else utils.to_reference(inp.detach())
+    ref_inp.requires_grad_()
+    ref_grad = grad.cpu() if cpu_ref else utils.to_reference(grad)
+    ref_output = torch.amax(ref_inp, dim=2)
+    expected = torch.autograd.grad(ref_output, ref_inp, ref_grad)[0]
     output = flag_gems.amax(inp, dim=(2,))
+    if cpu_ref:
+        utils.gems_assert_close(output, ref_output, dtype, equal_nan=True)
     result = flag_gems.amax_backward(grad, inp, output, dim=(2,))
     utils.gems_assert_close(result, expected, dtype, equal_nan=True)
 
@@ -147,6 +207,12 @@ def test_amax_backward_single_kernel():
         pytest.skip(
             "enflame GCU torch.profiler does not populate device_time_total, "
             "so kernel launch counts cannot be observed on this backend"
+        )
+    if flag_gems.vendor_name == "kunlunxin":
+        pytest.skip(
+            "torch.profiler on kunlunxin emits no XPU device-kernel events "
+            "(0 events for a known Triton launch), so kernel launch counts "
+            "cannot be observed on this backend"
         )
     from torch.profiler import ProfilerActivity, profile
 
@@ -165,3 +231,15 @@ def test_amax_backward_single_kernel():
     backward = [(name, count) for name, count in launches if "amax" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.amax_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin regression")
+def test_amax_backward_contiguous_permutation():
+    x = torch.arange(6.0, device=flag_gems.device).reshape(2, 3).t().requires_grad_()
+    ref = utils.to_reference(x.detach()).requires_grad_()
+    got = flag_gems.amax(x, dim=0)
+    expected = torch.amax(ref, dim=0)
+    dx = torch.autograd.grad(got, x, torch.ones_like(got))[0]
+    dx_ref = torch.autograd.grad(expected, ref, torch.ones_like(expected))[0]
+    utils.gems_assert_equal(dx, dx_ref)
