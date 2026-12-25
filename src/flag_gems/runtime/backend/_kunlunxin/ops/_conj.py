@@ -60,8 +60,13 @@ def _conj_from_storage(input: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def _conj(input: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_KUNLUNXIN _CONJ")
+def _conj_materialize(input: torch.Tensor) -> torch.Tensor:
+    """Physical copy of ``conj(input)`` (contiguous, no conjugate bit).
+
+    Consumers that need the *values* rather than the lazy view (e.g.
+    ``conj_physical``) must call this helper, never :func:`_conj`.
+    """
+    logger.debug("GEMS_KUNLUNXIN _CONJ_MATERIALIZE")
     if not input.is_complex():
         raise RuntimeError("_conj only supports complex tensors")
 
@@ -77,3 +82,25 @@ def _conj(input: torch.Tensor) -> torch.Tensor:
         return out
 
     return _conj_from_storage(input)
+
+
+def _conj(input: torch.Tensor) -> torch.Tensor:
+    """``aten::_conj`` as a zero-copy conjugate-bit view.
+
+    Eager PyTorch keeps ``_conj`` a pure metadata op: it returns an alias of
+    ``input`` sharing the same storage and toggles the lazy conjugate bit, so
+    ``conj(conj(x))`` is ``x`` again and no element is touched. The generic
+    FlagGems implementation materialises the conjugation with a streaming
+    kernel, which can never beat the no-op baseline (measured on this
+    backend: 0.009x for a 4096x4096 complex64 tensor) and also diverges from
+    eager semantics (``is_conj()``, storage alias, involution). Reproduce the
+    view with ``as_strided`` (metadata only) plus ``torch._C._set_conj``,
+    the same approach already used by the MetaX / Hygon backends.
+    """
+    logger.debug("GEMS_KUNLUNXIN _CONJ")
+    if not input.is_complex():
+        raise RuntimeError("_conj only supports complex tensors")
+
+    out = input.as_strided(input.size(), input.stride(), input.storage_offset())
+    torch._C._set_conj(out, not input.is_conj())
+    return out

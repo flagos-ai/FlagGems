@@ -56,11 +56,15 @@ backend already stages through UB and vectorises); ``tle`` stays imported and th
 fallback is limited to those accesses.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton on this stack)
 import triton
 import triton.experimental.tle as tle  # noqa: F401  (TLE dialect / passes)
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # COLS is the number of independent hardware lanes (64 f32 lanes == one 256 B
 # vector op), SUB_N the number of sequential steps per window.
@@ -213,6 +217,7 @@ def _pow2(v):
 
 
 def cumsum_(inp, dim, *, dtype=None):
+    logger.debug("GEMS_ASCEND CUMSUM_")
     if dtype is not None and dtype != inp.dtype:
         raise RuntimeError(
             "Bad in-place call: input tensor dtype and output tensor dtype should match"

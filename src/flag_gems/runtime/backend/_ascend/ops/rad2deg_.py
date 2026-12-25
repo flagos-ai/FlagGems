@@ -40,12 +40,11 @@ import logging
 import triton
 import triton.language as tl
 
+from .. import native_runtime
+
 logger = logging.getLogger(__name__)
 
-try:  # 10x cheaper than the Triton driver wrapper, same value (raw rtStream_t)
-    from torch_npu._C import _npu_getCurrentRawStreamNoWait as _get_stream
-except Exception:  # pragma: no cover
-    _get_stream = None
+_get_stream = native_runtime.get_raw_stream_no_wait()
 
 if _get_stream is None:  # pragma: no cover
 
