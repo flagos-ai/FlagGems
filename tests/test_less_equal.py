@@ -66,13 +66,21 @@ LE_INT_DTYPES = [
     torch.int64,
 ]
 
-_ASCEND_EXTREME_SCALAR_SKIP = pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason=(
-        "Ascend native torch.less_equal aborts when comparing against an "
-        "int32-extreme scalar in device-reference mode"
-    ),
+# Ascend native torch.less_equal aborts in device-reference mode when the
+# scalar is an int32 extreme; those references are evaluated on CPU instead.
+_ASCEND_EXTREME_SCALARS = (
+    torch.iinfo(torch.int32).min,
+    torch.iinfo(torch.int32).max,
 )
+
+
+def _ascend_scalar_reference_cpu(scalar):
+    return (
+        flag_gems.vendor_name == "ascend"
+        and isinstance(scalar, int)
+        and int(scalar) in _ASCEND_EXTREME_SCALARS
+    )
+
 
 LE_SCALAR_PARAMS = [
     ("bool_true", True),
@@ -80,14 +88,8 @@ LE_SCALAR_PARAMS = [
     ("int_pos", 3),
     ("int_neg", -3),
     ("int_zero", 0),
-    pytest.param(
-        ("int32_max", torch.iinfo(torch.int32).max),
-        marks=_ASCEND_EXTREME_SCALAR_SKIP,
-    ),
-    pytest.param(
-        ("int32_min", torch.iinfo(torch.int32).min),
-        marks=_ASCEND_EXTREME_SCALAR_SKIP,
-    ),
+    ("int32_max", torch.iinfo(torch.int32).max),
+    ("int32_min", torch.iinfo(torch.int32).min),
     ("float_pos", 0.5),
     ("float_neg", -0.5),
     ("float_zero", 0.0),
@@ -219,12 +221,11 @@ def test_less_equal_scalar(shape, dtype):
 def test_less_equal_byte(shape, dtype):
     inp1 = torch.randint(1, 8, shape, dtype=dtype, device=flag_gems.device)
     inp2 = torch.randint(1, 8, shape, dtype=dtype, device=flag_gems.device)
+    ref_inp1 = utils.to_reference(inp1)
+    ref_inp2 = utils.to_reference(inp2)
     if IS_KUNLUNXIN:
-        ref_inp1 = utils.to_reference(inp1).cpu()
-        ref_inp2 = utils.to_reference(inp2).cpu()
-    else:
-        ref_inp1 = utils.to_reference(inp1)
-        ref_inp2 = utils.to_reference(inp2)
+        ref_inp1 = ref_inp1.cpu()
+        ref_inp2 = ref_inp2.cpu()
 
     ref_out = torch.less_equal(ref_inp1, ref_inp2)
     res_out = flag_gems.less_equal(inp1, inp2)
@@ -238,10 +239,9 @@ def test_less_equal_byte(shape, dtype):
 def test_less_equal_scalar_byte(shape, dtype):
     inp1 = torch.randint(1, 8, shape, dtype=dtype, device=flag_gems.device)
     inp2 = 4
+    ref_inp1 = utils.to_reference(inp1)
     if IS_KUNLUNXIN:
-        ref_inp1 = utils.to_reference(inp1).cpu()
-    else:
-        ref_inp1 = utils.to_reference(inp1)
+        ref_inp1 = ref_inp1.cpu()
 
     ref_out = torch.less_equal(ref_inp1, inp2)
     res_out = flag_gems.less_equal_scalar(inp1, inp2)
@@ -387,6 +387,8 @@ def test_less_equal_scalar_float_params(shape, dtype, param):
     _, scalar = param
     inp1 = _make_float_input(dtype, shape, -1.0, 1.0)
     ref_inp1 = utils.to_reference(inp1)
+    if _ascend_scalar_reference_cpu(scalar):
+        ref_inp1 = ref_inp1.cpu()
 
     ref_out = torch.less_equal(ref_inp1, scalar)
     res_out = flag_gems.less_equal_scalar(inp1, scalar)
@@ -406,15 +408,10 @@ def test_less_equal_scalar_int_params(shape, dtype, param):
     # Out-of-dtype-window int scalars are intentional here: ATen wraps the
     # scalar into the tensor's dtype before comparing, and the kernel mirrors
     # that (see src/flag_gems/utils/scalar_utils.py).
-    if flag_gems.vendor_name == "ascend" and isinstance(scalar, int):
-        info = torch.iinfo(dtype)
-        if not (info.min <= int(scalar) <= info.max):
-            pytest.skip(
-                "Ascend native reference wraps out-of-window int scalars while "
-                "the Ascend kernel does not"
-            )
     inp1 = _make_int_input(dtype, shape, -1.0, 1.0)
     ref_inp1 = utils.to_reference(inp1)
+    if _ascend_scalar_reference_cpu(scalar):
+        ref_inp1 = ref_inp1.cpu()
 
     ref_out = torch.less_equal(ref_inp1, scalar)
     res_out = flag_gems.less_equal_scalar(inp1, scalar)
