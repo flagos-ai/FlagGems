@@ -232,16 +232,44 @@ def assert_tree(actual, expected, reduce_dim=1):
         torch.testing.assert_close(actual, expected)
 
 
-def reference_inputs(op, case, differentiable):
-    refs = clone_inputs(case, differentiable, reference=True)
+def _cpu_physical_view(x):
+    # Read a contiguous span of the actual represented storage, then rebuild
+    # its view on CPU. Do not invoke another device-side strided copy.
+    if x.numel() == 0:
+        return torch.empty_strided(x.shape, x.stride(), dtype=x.dtype, device="cpu")
+    span = 1 + sum((n - 1) * stride for n, stride in zip(x.shape, x.stride()))
+    backing = torch.as_strided(x.detach(), (span,), (1,), x.storage_offset()).cpu()
+    return backing.as_strided(x.shape, x.stride(), backing.storage_offset())
+
+
+def reference_inputs(op, case, differentiable, inputs):
     if flag_gems.vendor_name == "enflame":
-        # GCU's native backward rejects mixed-precision saved statistics
-        # and can return invalid affine gradients for empty rows. Preserve
-        # the exact saved statistic values and evaluate ATen on CPU.
-        return tuple(
-            x.detach().cpu().double() if isinstance(x, torch.Tensor) else x
-            for x in refs
-        )
+        # The native backward rejects mixed-precision saved statistics and
+        # can return invalid affine gradients for empty rows. Compute the
+        # independent CPU reference using the exact values supplied to Gems.
+        # Keep the device clone test strict: a copy error must fail before
+        # evaluating the backward kernel, not alter the golden input silently.
+        refs = []
+        for index, (original, actual) in enumerate(zip(case.args, inputs)):
+            if isinstance(original, torch.Tensor):
+                assert actual.device == original.device
+                assert actual.dtype == original.dtype
+                assert actual.shape == original.shape
+                assert actual.stride() == original.stride()
+                assert actual.storage_offset() == original.storage_offset()
+                source_cpu = _cpu_physical_view(original)
+                actual_cpu = _cpu_physical_view(actual)
+                try:
+                    utils.gems_assert_equal(actual_cpu, source_cpu, equal_nan=True)
+                except AssertionError as error:
+                    raise AssertionError(
+                        f"layer norm backward input {index} copy differs"
+                    ) from error
+                refs.append(actual_cpu.double())
+            else:
+                refs.append(original)
+        return tuple(refs)
+    refs = clone_inputs(case, differentiable, reference=True)
     if utils.TO_CPU:
         refs = tuple(
             (
@@ -286,7 +314,7 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
     case = make_case(op, dtype, shape, strided, variant)
     differentiable = "direct" != "direct"
     inputs = clone_inputs(case, differentiable)
-    refs = reference_inputs(op, case, differentiable)
+    refs = reference_inputs(op, case, differentiable, inputs)
     expected = reference_output(op, case, refs)
     expected_forward = expected
     if differentiable:
