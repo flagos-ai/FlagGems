@@ -55,6 +55,7 @@ _DENSE_FAST_MIN_NUMEL = 4096
 # One wave of 48 generic tiles: from here on the dense grid-stride body wins on
 # balance alone, so no shape-matched tile is used anymore.
 _DENSE_WAVE_NUMEL = _MAX_GRID_SIZE * _GENERIC_TILE_ELEMS + 1
+_DENSE_BWD_TILE_BYTES = 131072
 
 
 @triton.jit
@@ -762,60 +763,111 @@ def _sub_backward_reduce_kernel(
     SCALE: tl.constexpr,
     GRAD_COMPLEX: tl.constexpr,
     OUT_COMPLEX: tl.constexpr,
+    DENSE: tl.constexpr,
+    EVEN: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_out
-    idx = offs
-    c4 = idx % o4
-    idx = idx // o4
-    c3 = idx % o3
-    idx = idx // o3
-    c2 = idx % o2
-    idx = idx // o2
-    c1 = idx % o1
-    idx = idx // o1
-    c0 = idx
-    r_total = e0 * e1 * e2 * e3 * e4
-    acc_r = tl.zeros((BLOCK,), tl.float32)
-    acc_i = tl.zeros((BLOCK,), tl.float32)
-    for k in range(0, r_total):
-        kk = k
-        r4 = kk % e4
-        kk = kk // e4
-        r3 = kk % e3
-        kk = kk // e3
-        r2 = kk % e2
-        kk = kk // e2
-        r1 = kk % e1
-        kk = kk // e1
-        r0 = kk
-        off = (
-            (c0 * e0 + r0) * s0
-            + (c1 * e1 + r1) * s1
-            + (c2 * e2 + r2) * s2
-            + (c3 * e3 + r3) * s3
-            + (c4 * e4 + r4) * s4
-        )
-        if GRAD_COMPLEX:
-            gr = tl.load(grad_ptr + off * 2, mask=mask, other=0.0)
-            gi = tl.load(grad_ptr + off * 2 + 1, mask=mask, other=0.0)
+    num_progs = tl.num_programs(0)
+    if DENSE:
+        if EVEN:
+            for base in range(pid * BLOCK, n_out, num_progs * BLOCK):
+                offs = base + tl.arange(0, BLOCK)
+                g = tl.load(grad_ptr + offs)
+                if SCALE:
+                    out = (g.to(tl.float32) * mr).to(out_ptr.type.element_ty)
+                else:
+                    out = g.to(out_ptr.type.element_ty)
+                tl.store(out_ptr + offs, out)
         else:
-            gr = tl.load(grad_ptr + off, mask=mask, other=0.0)
-            gi = tl.zeros((BLOCK,), tl.float32)
-        acc_r += gr.to(tl.float32)
-        acc_i += gi.to(tl.float32)
-    if SCALE:
-        out_r = acc_r * mr - acc_i * mi
-        out_i = acc_r * mi + acc_i * mr
+            for base in range(pid * BLOCK, n_out, num_progs * BLOCK):
+                offs = base + tl.arange(0, BLOCK)
+                mask = offs < n_out
+                g = tl.load(grad_ptr + offs, mask=mask, other=0.0)
+                if SCALE:
+                    out = (g.to(tl.float32) * mr).to(out_ptr.type.element_ty)
+                else:
+                    out = g.to(out_ptr.type.element_ty)
+                tl.store(out_ptr + offs, out, mask=mask)
     else:
-        out_r = acc_r
-        out_i = acc_i
-    if OUT_COMPLEX:
-        tl.store(out_ptr + offs * 2, out_r.to(out_ptr.type.element_ty), mask=mask)
-        tl.store(out_ptr + offs * 2 + 1, out_i.to(out_ptr.type.element_ty), mask=mask)
+        for base in range(pid * BLOCK, n_out, num_progs * BLOCK):
+            offs = base + tl.arange(0, BLOCK)
+            mask = offs < n_out
+            idx = offs
+            c4 = idx % o4
+            idx = idx // o4
+            c3 = idx % o3
+            idx = idx // o3
+            c2 = idx % o2
+            idx = idx // o2
+            c1 = idx % o1
+            idx = idx // o1
+            c0 = idx
+            r_total = e0 * e1 * e2 * e3 * e4
+            acc_r = tl.zeros((BLOCK,), tl.float32)
+            acc_i = tl.zeros((BLOCK,), tl.float32)
+            for k in range(0, r_total):
+                kk = k
+                r4 = kk % e4
+                kk = kk // e4
+                r3 = kk % e3
+                kk = kk // e3
+                r2 = kk % e2
+                kk = kk // e2
+                r1 = kk % e1
+                kk = kk // e1
+                r0 = kk
+                off = (
+                    (c0 * e0 + r0) * s0
+                    + (c1 * e1 + r1) * s1
+                    + (c2 * e2 + r2) * s2
+                    + (c3 * e3 + r3) * s3
+                    + (c4 * e4 + r4) * s4
+                )
+                if GRAD_COMPLEX:
+                    gr = tl.load(grad_ptr + off * 2, mask=mask, other=0.0)
+                    gi = tl.load(grad_ptr + off * 2 + 1, mask=mask, other=0.0)
+                else:
+                    gr = tl.load(grad_ptr + off, mask=mask, other=0.0)
+                    gi = tl.zeros((BLOCK,), tl.float32)
+                acc_r += gr.to(tl.float32)
+                acc_i += gi.to(tl.float32)
+            if SCALE:
+                out_r = acc_r * mr - acc_i * mi
+                out_i = acc_r * mi + acc_i * mr
+            else:
+                out_r = acc_r
+                out_i = acc_i
+            if OUT_COMPLEX:
+                tl.store(
+                    out_ptr + offs * 2, out_r.to(out_ptr.type.element_ty), mask=mask
+                )
+                tl.store(
+                    out_ptr + offs * 2 + 1, out_i.to(out_ptr.type.element_ty), mask=mask
+                )
+            else:
+                tl.store(out_ptr + offs, out_r.to(out_ptr.type.element_ty), mask=mask)
+
+
+def _choose_dense_bwd_launch(n_out, itemsize):
+    block = _DENSE_BWD_TILE_BYTES // itemsize
+    if n_out < _DENSE_WAVE_NUMEL:
+        block = max(256, min(block, triton.next_power_of_2(n_out)))
+    if block <= 4096 and n_out < _DENSE_WAVE_NUMEL:
+        num_warps = 2
     else:
-        tl.store(out_ptr + offs, out_r.to(out_ptr.type.element_ty), mask=mask)
+        num_warps = 4
+    return block, num_warps
+
+
+def _is_dense_bwd(grad_output, shape, out_dtype):
+    return (
+        not grad_output.is_complex()
+        and not out_dtype.is_complex
+        and grad_output.dtype == out_dtype
+        and out_dtype in _DENSE_FAST_DTYPES
+        and tuple(grad_output.shape) == tuple(shape)
+        and grad_output.is_contiguous()
+    )
 
 
 def _reduce_sub_grad(grad_output, shape, out_dtype, alpha):
@@ -828,6 +880,15 @@ def _reduce_sub_grad(grad_output, shape, out_dtype, alpha):
         mi = alpha_value.imag
     else:
         mr, mi = 1.0, 0.0
+    if (
+        not scale
+        and not grad_complex
+        and not out_complex
+        and grad_output.dtype == out_dtype
+        and tuple(grad_output.shape) == tuple(shape)
+        and grad_output.is_contiguous()
+    ):
+        return grad_output
     out = torch.empty(shape, dtype=out_dtype, device=grad_output.device)
     n_out = out.numel()
     if n_out == 0:
@@ -836,6 +897,41 @@ def _reduce_sub_grad(grad_output, shape, out_dtype, alpha):
     rank_o = len(shape)
     if rank_g > _MAX_RANK or rank_o > _MAX_RANK:
         raise NotImplementedError("sub backward supports up to rank 5")
+    dense = _is_dense_bwd(grad_output, shape, out_dtype)
+    if dense:
+        block, num_warps = _choose_dense_bwd_launch(n_out, out.element_size())
+        grid = _launch_grid(n_out, block)
+        with torch_device_fn.device(grad_output.device):
+            _sub_backward_reduce_kernel[grid](
+                grad_output,
+                out,
+                n_out,
+                n_out,
+                n_out,
+                n_out,
+                n_out,
+                n_out,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                mr,
+                mi,
+                BLOCK=block,
+                SCALE=scale,
+                GRAD_COMPLEX=False,
+                OUT_COMPLEX=False,
+                DENSE=True,
+                EVEN=(n_out % block) == 0,
+                num_warps=num_warps,
+            )
+        return out
     grad_view = torch.view_as_real(grad_output) if grad_complex else grad_output
     out_view = torch.view_as_real(out) if out_complex else out
     pad_g = _MAX_RANK - rank_g
@@ -860,6 +956,8 @@ def _reduce_sub_grad(grad_output, shape, out_dtype, alpha):
             SCALE=scale,
             GRAD_COMPLEX=grad_complex,
             OUT_COMPLEX=out_complex,
+            DENSE=False,
+            EVEN=False,
             num_warps=4,
         )
     return out
