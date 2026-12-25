@@ -327,6 +327,37 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
         )
     else:
         loaded_widening = False
+    # GCU's direct packed i16/i8-to-i64 extension is not linkable on
+    # GCU300. Materialize a lossless i32 input and let the existing scan
+    # kernels widen i32 to i64 before accumulation. For explicitly narrow
+    # outputs first apply the requested ATen conversion, then widen it.
+    gcu_narrow = device == "gcu" and dtype in (
+        torch.bool,
+        torch.int8,
+        torch.uint8,
+        torch.int16,
+    )
+    if gcu_narrow:
+        # Signed/unsigned integer narrowing is modular. Split i64-to-narrow
+        # through i32 as well, but never do that for a boolean conversion.
+        if inp.dtype == torch.int64 and dtype != torch.bool:
+            inp = contiguous_cast(inp, torch.int32)
+        inp = contiguous_cast(contiguous_cast(inp, dtype), torch.int32)
+        loaded_widening = True
+    elif (
+        device == "gcu"
+        and dtype == torch.int64
+        and inp.dtype
+        in (
+            torch.bool,
+            torch.int8,
+            torch.uint8,
+            torch.int16,
+            torch.int32,
+        )
+    ):
+        inp = contiguous_cast(inp, torch.int32)
+        loaded_widening = True
     if not loaded_widening:
         inp = contiguous_cast(inp, dtype)
     if inp.ndim == 0:
@@ -337,11 +368,17 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
     M = math.prod(inp.shape[:dim])
     N = inp.shape[dim]
     K = math.prod(inp.shape[dim + 1 :])
-    compute_dtype = accumulation_dtype(dtype)
+    compute_dtype = torch.int64 if gcu_narrow else accumulation_dtype(dtype)
     # Column scan materializes block-local prefixes before adding the carry.
     # Keep these prefixes wide until they are final; half intermediates may
     # overflow even when adding the preceding block yields a finite result.
     work_dtype = compute_dtype if K > 1 and N > 4096 else dtype
+    if gcu_narrow:
+        # All signed/unsigned narrow integer sums are modular in their output
+        # dtype. Keeping prefixes at least i32 until the final narrowing
+        # avoids the inverse unsupported packed i64-to-narrow conversion.
+        # (Nonempty non-scalar bool results were rejected above.)
+        work_dtype = torch.int32
     direct = (
         out is not None
         and out.is_contiguous()

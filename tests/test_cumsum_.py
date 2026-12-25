@@ -64,11 +64,22 @@ def test_cumsum_(shape, dtype):
 
 
 @pytest.mark.cumsum_
-@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8, torch.int64, torch.float64])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.int8,
+        torch.uint8,
+        torch.int64,
+        pytest.param(
+            torch.float64,
+            marks=pytest.mark.skipif(
+                not utils.fp64_is_supported, reason="Backend has no FP64"
+            ),
+        ),
+    ],
+)
 @pytest.mark.parametrize("strided", [False, True])
 def test_operator_contract_cumsum_inplace_dtype_and_strided_alias(dtype, strided):
-    if dtype == torch.float64 and flag_gems.vendor_name == "mthreads":
-        pytest.skip("MThreads does not implement FP64 storage arithmetic")
     source = torch.arange(24).to(dtype).reshape(4, 6)
     expected = source.clone()
     expected_view = expected[:, ::2] if strided else expected
@@ -149,3 +160,33 @@ def test_ascend_cumsum_double_registered_variants():
     for result in (actual, out, inp):
         utils.gems_assert_equal(result.cpu(), expected)
     utils.gems_assert_equal(backing[:, ::2].cpu(), torch.zeros_like(src))
+
+
+@pytest.mark.cumsum
+@pytest.mark.cumsum_out
+@pytest.mark.cumsum_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "enflame", reason="GCU integer promotion lowering"
+)
+@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8, torch.int16, torch.int32])
+@pytest.mark.parametrize("strided", [False, True])
+def test_enflame_cumsum_integer_promotion(dtype, strided):
+    limit = torch.iinfo(dtype).max
+    source = ((torch.arange(3 * 17 * 4).reshape(3, 17, 4) % 11) + limit - 10).to(dtype)
+    actual = source.to(flag_gems.device)
+    view = actual[:, :, 1::2] if strided else actual
+    ref = source[:, :, 1::2] if strided else source
+    for dim in (1, -1):
+        expected = ref.cumsum(dim)
+        utils.gems_assert_equal(flag_gems.cumsum(view, dim).cpu(), expected)
+        out = torch.empty_like(expected, device=view.device)
+        assert flag_gems.cumsum_out(view, dim, dtype=torch.int64, out=out) is out
+        utils.gems_assert_equal(out.cpu(), expected)
+        utils.gems_assert_equal(
+            flag_gems.cumsum(view, dim, dtype=dtype).cpu(), ref.cumsum(dim, dtype=dtype)
+        )
+    original = source.clone()
+    ref_view = original[:, :, 1::2] if strided else original
+    ref_view.cumsum_(1)
+    assert flag_gems.cumsum_(view, 1) is view
+    utils.gems_assert_equal(actual.cpu(), original)
