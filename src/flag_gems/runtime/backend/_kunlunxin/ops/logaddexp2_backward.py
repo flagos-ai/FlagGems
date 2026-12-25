@@ -283,23 +283,32 @@ def _lad2_bwd_nd(
 
 @libentry()
 @triton.jit
-def _lad2_sum_dim(inp_ptr, out_ptr, total, inner, M: tl.constexpr, BLOCK: tl.constexpr):
+def _lad2_sum_dim(inp_ptr, out_ptr, total, inner, M, BLOCK: tl.constexpr):
     """out[o, i] = sum_k inp[o, k, i] for contiguous (outer, m, inner) input.
 
-    The reduction extent is a constexpr: a runtime ``scf.for`` here trips
-    TritonXPUUnrollControl on fp16/bf16 (the pass fails with a spurious
-    resource error), while broadcast extents are tiny so unrolling is free.
+    ``M`` is a runtime extent walked by a single ``tl.range`` loop instead of a
+    constexpr ``tl.static_range``: unrolling the reduction extent turns a large
+    broadcast axis (e.g. x of shape ``(1,)`` against ``(1 << 20,)``) into a
+    million-iteration compile-time unroll.  The launch passes
+    ``isCloseUnrollControl=True`` because the XPU unroll-control pass reports a
+    spurious uni_sram OutOfResources on this fp16 runtime loop, and the
+    compensated (Kahan) accumulator keeps a long sequential reduction within
+    the fp32 tolerance of the CPU reference.
     """
     pid = tl.program_id(0).to(tl.int64)
     offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     mask = offs < total
     o = offs // inner
     i = offs - o * inner
-    base = o * (M * inner) + i
     acc = tl.zeros([BLOCK], dtype=tl.float32)
-    for k in tl.static_range(0, M):
-        v = tl.load(inp_ptr + base + k * inner, mask=mask, other=0.0)
-        acc += v.to(tl.float32)
+    comp = tl.zeros([BLOCK], dtype=tl.float32)
+    for k in tl.range(0, M):
+        kk = tl.cast(k, tl.int64)
+        v = tl.load(inp_ptr + (o * M + kk) * inner + i, mask=mask, other=0.0)
+        y = v.to(tl.float32) - comp
+        t = acc + y
+        comp = (t - acc) - y
+        acc = t
     tl.store(out_ptr + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
 
 
@@ -420,9 +429,10 @@ def _unbroadcast(grad, shape):
                     out,
                     total,
                     inner,
-                    M=m,
+                    m,
                     BLOCK=_SUM_BLOCK,
                     num_warps=_BWD_SMALL_WARPS,
+                    isCloseUnrollControl=True,
                 )
         cur = out
         cur_shape = new_shape

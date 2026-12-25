@@ -186,6 +186,27 @@ def test_logaddexp2_backward_broadcast(x_shape, y_shape, dtype):
 
 
 @pytest.mark.logaddexp2_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_logaddexp2_backward_large_broadcast(dtype):
+    # A large broadcast axis must be reduced with a bounded runtime loop; the
+    # Kunlunxin kernel used to unroll the reduction extent at compile time.
+    if flag_gems.vendor_name != "kunlunxin":
+        pytest.skip("Kunlunxin-only regression for the reduction-extent unroll")
+    x_shape, y_shape = (1,), (1 << 20,)
+    x = torch.randn(x_shape, dtype=dtype, device=flag_gems.device)
+    y = torch.randn(y_shape, dtype=dtype, device=flag_gems.device)
+    out_grad = torch.randn(y_shape, dtype=dtype, device=flag_gems.device)
+
+    ref_grad_x, ref_grad_y = _native_grads(x, y, out_grad)
+    res_grad_x, res_grad_y = _gems_grads(x, y, out_grad)
+
+    assert res_grad_x.shape == x_shape
+    assert res_grad_y.shape == y_shape
+    utils.gems_assert_close(res_grad_x, ref_grad_x, dtype)
+    utils.gems_assert_close(res_grad_y, ref_grad_y, dtype)
+
+
+@pytest.mark.logaddexp2_backward
 @pytest.mark.parametrize("needs", [(True, False), (False, True)])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_logaddexp2_backward_single_sided(needs, dtype):
