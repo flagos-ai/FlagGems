@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # This custom op requires musa device capability >= 31.
 # We determine whether to enable this op by distinguish the op registration for different arch.
 
@@ -13,6 +27,7 @@ logger = logging.getLogger(__name__)
 erf = tl_extra_shim.erf
 exp = tl_extra_shim.exp
 pow = tl_extra_shim.pow
+tanh = tl_extra_shim.tanh
 fast_tanh = tl_extra_shim.fast_tanh
 fast_gelu = tl_extra_shim.fast_gelu
 
@@ -26,10 +41,14 @@ def gelu_none(x):
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def gelu_tanh(x):
+    # Compute in fp32 (as the generic gelu does) and with the accurate tanh:
+    # leaving the leading multiplications in bf16 and using the approximate
+    # fast_tanh produced ~3e-4 errors at small values, past the bf16 tolerance.
+    x_fp32 = x.to(tl.float32)
     output = (
         0.5
-        * x
-        * (1 + fast_tanh(x * 0.79788456 * (1 + 0.044715 * pow(x.to(tl.float32), 2))))
+        * x_fp32
+        * (1 + tanh(x_fp32 * 0.79788456 * (1 + 0.044715 * pow(x_fp32, 2.0))))
     )
     return output
 
@@ -87,4 +106,5 @@ class Gelu(torch.autograd.Function):
 
 
 def gelu(A, *, approximate="none"):
+    logger.debug("GEMS_MTHREADS GELU")
     return Gelu.apply(A, approximate)

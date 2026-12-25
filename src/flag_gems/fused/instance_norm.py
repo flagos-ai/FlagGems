@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 import math
 from typing import Optional
@@ -297,8 +311,11 @@ def update_running_stats_kernel(
         rstd = tl.load(rstd_ptr + bid * C + cid[None, :], mask=mask, other=0.0).to(
             tl.float32
         )
+        # rstd = rsqrt(var_biased + eps), so 1 / rstd**2 - eps == var_biased.
+        # Subtract eps (not add) and clamp at 0 so subtractive cancellation on
+        # a near-constant channel can never produce a negative running_var.
         var = (
-            (1 / (rstd * rstd) + eps) * N / (N - 1)
+            tl.maximum(1 / (rstd * rstd) - eps, 0.0) * N / (N - 1)
         )  # NOTE: use unbiased var to update running_var
 
         new_mean += tl.sum(mean, axis=0)
@@ -443,7 +460,7 @@ class InstanceNorm(torch.autograd.Function):
         eps=1e-05,
         cudnn_enable=False,
     ):
-        logger.debug("GEMS INSTANCENORM FORWARD")
+        logger.debug("GEMS INSTANCENORM_FORWARD")
         assert len(x.shape) in [
             3,
             4,
@@ -586,9 +603,9 @@ class InstanceNorm(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, out_grad):
-        logger.debug("GEMS INSTANCENORM BACKWARD")
+        logger.debug("GEMS INSTANCENORM_BACKWARD")
         out_grad = out_grad.contiguous()
-        (x, weight, mean, rstd) = ctx.saved_tensors
+        x, weight, mean, rstd = ctx.saved_tensors
         M = ctx.M
         N = ctx.N
         C = ctx.C

@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import math
 
 import pytest
@@ -38,8 +52,7 @@ def test_pdist_backward(shape, dtype):
     grad_output = torch.ones_like(pdist_out_gems)
 
     ref_out = torch.ops.aten._pdist_backward(ref_grad_output, ref_inp, p, pdist_out)
-    with flag_gems.use_gems():
-        res_out = torch.ops.aten._pdist_backward(grad_output, inp, p, pdist_out_gems)
+    res_out = flag_gems._pdist_backward(grad_output, inp, p, pdist_out_gems)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -64,8 +77,7 @@ def test_pdist_backward_p1(shape, dtype):
     grad_output = torch.ones_like(pdist_out_gems)
 
     ref_out = torch.ops.aten._pdist_backward(ref_grad_output, ref_inp, p, pdist_out)
-    with flag_gems.use_gems():
-        res_out = torch.ops.aten._pdist_backward(grad_output, inp, p, pdist_out_gems)
+    res_out = flag_gems._pdist_backward(grad_output, inp, p, pdist_out_gems)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -88,15 +100,23 @@ def test_pdist_backward_pinf(shape, dtype):
 
     # Compute pdist forward with p=inf
     p = math.inf
-    pdist_out = torch.pdist(ref_inp, p=p)
-    pdist_out_gems = torch.pdist(inp, p=p)
-
-    ref_grad_output = torch.randn_like(pdist_out)
-    grad_output = ref_grad_output.to(flag_gems.device)
-
-    ref_out = torch.ops.aten._pdist_backward(ref_grad_output, ref_inp, p, pdist_out)
-    with flag_gems.use_gems():
-        res_out = torch.ops.aten._pdist_backward(grad_output, inp, p, pdist_out_gems)
+    if flag_gems.vendor_name == "ascend":
+        # Ascend's native torch.pdist(p=inf) returns NaN, so build the
+        # canonical forward/reference on CPU and use the FlagGems pdist kernel
+        # for the candidate forward.
+        ref_cpu = ref_inp.cpu()
+        pdist_out = torch.pdist(ref_cpu, p=p)
+        ref_grad_output = torch.randn_like(pdist_out)
+        grad_output = ref_grad_output.to(flag_gems.device)
+        pdist_out_gems = flag_gems.pdist(inp, p=p)
+        ref_out = torch.ops.aten._pdist_backward(ref_grad_output, ref_cpu, p, pdist_out)
+    else:
+        pdist_out = torch.pdist(ref_inp, p=p)
+        pdist_out_gems = torch.pdist(inp, p=p)
+        ref_grad_output = torch.randn_like(pdist_out)
+        grad_output = ref_grad_output.to(flag_gems.device)
+        ref_out = torch.ops.aten._pdist_backward(ref_grad_output, ref_inp, p, pdist_out)
+    res_out = flag_gems._pdist_backward(grad_output, inp, p, pdist_out_gems)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -125,7 +145,6 @@ def test_pdist_backward_general(shape, dtype, p):
     grad_output = ref_grad_output.to(flag_gems.device)
 
     ref_out = torch.ops.aten._pdist_backward(ref_grad_output, ref_inp, p, pdist_out)
-    with flag_gems.use_gems():
-        res_out = torch.ops.aten._pdist_backward(grad_output, inp, p, pdist_out_gems)
+    res_out = flag_gems._pdist_backward(grad_output, inp, p, pdist_out_gems)
 
     utils.gems_assert_close(res_out, ref_out, dtype)

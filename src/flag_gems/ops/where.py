@@ -1,9 +1,24 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.where_backward import _operand_meta, _where_backward_from_meta
 from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -68,8 +83,48 @@ def where_self_out(condition, self, other, out=None):
     return out
 
 
+class WhereFunction(torch.autograd.Function):
+    """Autograd node for ``torch.where(condition, self, other)``.
+
+    ATen implements this backward as ``WhereBackward0``: both gradients are the
+    upstream gradient masked by the condition and then *reduced* back to each
+    operand's own shape, because all three operands broadcast. There is no
+    ``aten::where_backward`` schema, so the formula lives in
+    ``flag_gems.ops.where_backward`` and runs as Triton kernels. The
+    ``("where.self", ..., Autograd fallthrough)`` entry in ``_FULL_CONFIG`` is
+    what makes ``torch.where`` reach this node instead of ATen's.
+    """
+
+    @staticmethod
+    def forward(ctx, condition, self, other):
+        # Only the mask's values are needed. Data operands may change in-place.
+        ctx.save_for_backward(condition)
+        ctx.self_meta = _operand_meta(self)
+        ctx.other_meta = _operand_meta(other)
+        return where_self_out(condition, self, other)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (condition,) = ctx.saved_tensors
+        grad_self, grad_other = _where_backward_from_meta(
+            grad_output, condition, ctx.self_meta, ctx.other_meta
+        )
+        return None, grad_self, grad_other
+
+
 def where_self(condition, self, other):
     logger.debug("GEMS WHERE_SELF")
+    # Only the tensor-tensor form can carry a gradient; the scalar overloads and
+    # conditions that are not boolean tensors stay on the plain path, which also
+    # keeps this free of ``torch.is_grad_enabled`` overhead in inference.
+    if (
+        torch.is_grad_enabled()
+        and isinstance(self, torch.Tensor)
+        and isinstance(other, torch.Tensor)
+        and isinstance(condition, torch.Tensor)
+        and (self.requires_grad or other.requires_grad)
+    ):
+        return WhereFunction.apply(condition, self, other)
     return where_self_out(condition, self, other)
 
 

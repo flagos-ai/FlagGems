@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 import math
 
@@ -67,7 +81,11 @@ def mm_kernel(
     C,
     M,
     N,
-    K,
+    # K is constexpr: this Triton build miscompiles the masked K-tail when the
+    # loop trip count is a runtime value (non-multiple-of-BLOCK_K K gave wrong
+    # results regardless of BLOCK_K). The autotuner already keys on K, so the
+    # per-K specialization costs no extra kernels.
+    K: tl.constexpr,
     stride_am,
     stride_ak,
     stride_bk,
@@ -160,10 +178,9 @@ def mm_kernel(
             A += BLOCK_K * SPLIT_K * stride_ak
             B += BLOCK_K * SPLIT_K * stride_bk
 
-        _0 = tl.zeros((1, 1), dtype=C.dtype.element_ty)
         k_remaining = K - loop_num * (BLOCK_K * SPLIT_K)
-        a = tl.load(A, mask=rk[None, :] < k_remaining, other=_0)
-        b = tl.load(B, mask=rk[:, None] < k_remaining, other=_0)
+        a = tl.load(A, mask=rk[None, :] < k_remaining, other=0.0)
+        b = tl.load(B, mask=rk[:, None] < k_remaining, other=0.0)
         if fp8_fast_accum:
             acc = tl.dot(
                 a, b, acc, out_dtype=acc_dtype, input_precision=input_precision

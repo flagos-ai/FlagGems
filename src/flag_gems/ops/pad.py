@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import importlib
 import logging
 import os
@@ -461,7 +475,7 @@ _pad_func = PadFunction()
 
 
 def pad(self, pad, mode="constant", value=None):
-    logger.debug("GEMS CONSTANT PAD ND")
+    logger.debug("GEMS PAD")
 
     ndim = self.ndim
 
@@ -491,5 +505,25 @@ def pad(self, pad, mode="constant", value=None):
     return out
 
 
+class _ConstantPadNdFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, self, pad_list, value):
+        ctx.pad_list = list(pad_list)
+        ctx.save_for_backward(self)
+        return pad(self, pad_list, mode="constant", value=value)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        # ``aten::constant_pad_nd`` has no standalone backward operator, so the
+        # gradient runs a Triton kernel from
+        # ``flag_gems.ops.constant_pad_nd_backward``.
+        (self,) = ctx.saved_tensors
+        from flag_gems.ops.constant_pad_nd_backward import constant_pad_nd_backward
+
+        return constant_pad_nd_backward(grad_output, self, ctx.pad_list), None, None
+
+
 def constant_pad_nd(self, pad_list, value=0):
+    if torch.is_grad_enabled() and self.requires_grad:
+        return _ConstantPadNdFunction.apply(self, pad_list, value)
     return pad(self, pad_list, mode="constant", value=value)

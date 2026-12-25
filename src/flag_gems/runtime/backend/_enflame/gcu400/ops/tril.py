@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
@@ -11,15 +25,15 @@ logger = logging.getLogger(__name__)
 _MAX_GRID_YZ = 255
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["diag", "num_n_tiles", "batch", "M", "N"])
 def _tril_tile_kernel(
     in_ptr,
     out_ptr,
-    diag: tl.constexpr,
+    diag,
     num_n_tiles,
     batch,
-    M: tl.constexpr,
-    N: tl.constexpr,
+    M,
+    N,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -54,14 +68,14 @@ def _tril_tile_kernel(
                 tl.store(out_ptr + idxs, x, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["diag", "batch", "M", "N"])
 def _tril_rows_kernel(
     in_ptr,
     out_ptr,
     diag,
     batch,
-    M: tl.constexpr,
-    N: tl.constexpr,
+    M,
+    N,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -95,14 +109,14 @@ def _tril_rows_kernel(
                 tl.store(out_ptr + idxs, x, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["total", "diag", "M", "N"])
 def _tril_flat_kernel(
     in_ptr,
     out_ptr,
     total,
     diag,
-    M: tl.constexpr,
-    N: tl.constexpr,
+    M,
+    N,
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -118,36 +132,39 @@ def _tril_flat_kernel(
     tl.store(out_ptr + offsets, x, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["diag", "batch", "M", "N"])
 def _tril_exact_row_kernel(
     in_ptr,
     out_ptr,
     diag,
     batch,
-    M: tl.constexpr,
-    N: tl.constexpr,
+    M,
+    N,
     BLOCK_N: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
     pid_b_start = tl.program_id(1)
     grid_b = tl.num_programs(1)
 
-    offs_n = tl.arange(0, BLOCK_N)
-    keep = offs_n <= pid_m + diag
     for pid_b in range(pid_b_start, batch, grid_b):
-        idxs = pid_b * (M * N) + pid_m * N + offs_n
-        x = tl.load(in_ptr + idxs, mask=keep, other=0.0)
-        tl.store(out_ptr + idxs, x)
+        row_base = pid_b * (M * N) + pid_m * N
+        for col_start in range(0, N, BLOCK_N):
+            offs_n = col_start + tl.arange(0, BLOCK_N)
+            col_mask = offs_n < N
+            keep = col_mask & (offs_n <= pid_m + diag)
+            idxs = row_base + offs_n
+            x = tl.load(in_ptr + idxs, mask=keep, other=0.0)
+            tl.store(out_ptr + idxs, x, mask=col_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_n_tiles", "batch", "M", "N"])
 def _tril_exact_diag0_tile_kernel(
     in_ptr,
     out_ptr,
     num_n_tiles,
     batch,
-    M: tl.constexpr,
-    N: tl.constexpr,
+    M,
+    N,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -181,14 +198,14 @@ def _tril_exact_diag0_tile_kernel(
                 tl.store(out_ptr + idxs, x)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["diag", "num_n_tiles", "batch", "M", "N"])
 def _tril_inplace_zero_tile_kernel(
     ptr,
-    diag: tl.constexpr,
+    diag,
     num_n_tiles,
     batch,
-    M: tl.constexpr,
-    N: tl.constexpr,
+    M,
+    N,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -221,28 +238,50 @@ def _tril_inplace_zero_tile_kernel(
                     tl.store(ptr + idxs, 0.0, mask=mask & zero)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "diag",
+        "num_n_tiles",
+        "batch",
+        "M",
+        "N",
+        "B0",
+        "B1",
+        "B2",
+        "B3",
+        "B4",
+        "B5",
+        "S0",
+        "S1",
+        "S2",
+        "S3",
+        "S4",
+        "S5",
+        "STRIDE_M",
+        "STRIDE_N",
+    ]
+)
 def _tril_inplace_zero_strided_tile_kernel(
     ptr,
-    diag: tl.constexpr,
+    diag,
     num_n_tiles,
     batch,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    B0: tl.constexpr,
-    B1: tl.constexpr,
-    B2: tl.constexpr,
-    B3: tl.constexpr,
-    B4: tl.constexpr,
-    B5: tl.constexpr,
-    S0: tl.constexpr,
-    S1: tl.constexpr,
-    S2: tl.constexpr,
-    S3: tl.constexpr,
-    S4: tl.constexpr,
-    S5: tl.constexpr,
-    STRIDE_M: tl.constexpr,
-    STRIDE_N: tl.constexpr,
+    M,
+    N,
+    B0,
+    B1,
+    B2,
+    B3,
+    B4,
+    B5,
+    S0,
+    S1,
+    S2,
+    S3,
+    S4,
+    S5,
+    STRIDE_M,
+    STRIDE_N,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -287,29 +326,51 @@ def _tril_inplace_zero_strided_tile_kernel(
                     tl.store(ptr + idxs, 0.0, mask=mask & zero)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "diag",
+        "num_n_tiles",
+        "batch",
+        "M",
+        "N",
+        "B0",
+        "B1",
+        "B2",
+        "B3",
+        "B4",
+        "B5",
+        "S0",
+        "S1",
+        "S2",
+        "S3",
+        "S4",
+        "S5",
+        "STRIDE_M",
+        "STRIDE_N",
+    ]
+)
 def _tril_strided_out_tile_kernel(
     in_ptr,
     out_ptr,
     diag,
     num_n_tiles,
     batch,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    B0: tl.constexpr,
-    B1: tl.constexpr,
-    B2: tl.constexpr,
-    B3: tl.constexpr,
-    B4: tl.constexpr,
-    B5: tl.constexpr,
-    S0: tl.constexpr,
-    S1: tl.constexpr,
-    S2: tl.constexpr,
-    S3: tl.constexpr,
-    S4: tl.constexpr,
-    S5: tl.constexpr,
-    STRIDE_M: tl.constexpr,
-    STRIDE_N: tl.constexpr,
+    M,
+    N,
+    B0,
+    B1,
+    B2,
+    B3,
+    B4,
+    B5,
+    S0,
+    S1,
+    S2,
+    S3,
+    S4,
+    S5,
+    STRIDE_M,
+    STRIDE_N,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -417,7 +478,7 @@ _WIDE_EXACT_ROW_MIN_N = 2048
 _WIDE_EXACT_ROW_MAX_N = 8192
 _WIDE_EXACT_ROW_MIN_ROWS = 256
 _WIDE_EXACT_ROW_ALWAYS_ROW_M = 512
-_TINY_BATCHED_TILE_MIN_BATCH = 128
+_TINY_BATCHED_TILE_MIN_BATCH = 64
 
 
 def _use_wide_exact_row(M: int, N: int, batch: int):
@@ -565,7 +626,7 @@ def _launch_exact_row(
             batch,
             M,
             N,
-            BLOCK_N=N,
+            BLOCK_N=1024,
             num_warps=num_warps,
             num_stages=num_stages,
         )
@@ -611,20 +672,24 @@ def _launch_exact_diag0_tile(
 def _launch_tril_inplace_contiguous(
     input: torch.Tensor,
     diagonal: int,
-    block_m: int = 16,
-    block_n: int = 64,
-    num_warps: int = 4,
+    block_m: int = 32,
+    block_n: int = 256,
+    num_warps: int = 2,
     num_stages: int = 2,
 ):
     M, N = input.shape[-2:]
     if input.numel() == 0:
         return input
 
+    batch = input.numel() // (M * N)
+    if M >= 4096 and M % 64 == 0 and N % 1024 == 0:
+        block_m, block_n, num_warps = 64, 1024, 4
+    elif batch > 1 and M == 512 and N == 512:
+        block_m, block_n, num_warps = 32, 512, 4
+
     active_rows = min(M, max(0, N - 1 - diagonal))
     if active_rows == 0:
         return input
-
-    batch = input.numel() // (M * N)
     num_n_tiles = triton.cdiv(N, block_n)
     grid = (
         triton.cdiv(active_rows, block_m),
@@ -776,6 +841,19 @@ def _launch_tril_strided_out(
     return out
 
 
+def _diag0_tile_config(M: int, N: int, batch: int, elem_size: int):
+    # Exact diag-0 tiling tuned on GCU400 across the QA core shapes:
+    # - huge square matrices prefer one 64x1024 tile per program;
+    # - large batched work amortizes per-program overhead with 64-row tiles for
+    #   2-byte dtypes, while 4-byte dtypes keep 32 rows to stay latency-friendly;
+    # - everything else does best with 32x512 tiles.
+    if M >= 4096 and M % 64 == 0 and N % 1024 == 0:
+        return 64, 1024
+    if batch > 1 and (M // 32) * (N // 512) * min(batch, _MAX_GRID_YZ) >= 4096:
+        return (64 if elem_size <= 2 else 32), 512
+    return 32, 512
+
+
 def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int):
     M, N = input.shape[-2:]
     if input.numel() == 0:
@@ -789,6 +867,19 @@ def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int):
 
     input_to_use = input if input.is_contiguous() else input.contiguous()
     batch = input_to_use.numel() // (M * N)
+
+    if diagonal == 0 and M >= 512 and N >= 512 and M % 32 == 0 and N % 512 == 0:
+        block_m, block_n = _diag0_tile_config(M, N, batch, input_to_use.element_size())
+        programs = (M // block_m) * (N // block_n) * max(1, min(batch, _MAX_GRID_YZ))
+        if programs >= 32:
+            return _launch_exact_diag0_tile(
+                input_to_use,
+                out,
+                block_m=block_m,
+                block_n=block_n,
+                num_warps=4,
+                num_stages=2,
+            )
     if _use_wide_exact_row(M, N, batch):
         return _launch_exact_row(
             input_to_use,
@@ -796,20 +887,12 @@ def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int):
             diagonal,
             num_warps=_wide_exact_row_warps(N),
         )
-    if batch == 1 and M == 1024 and N == 1024 and diagonal == 0:
-        return _launch_exact_diag0_tile(
-            input_to_use,
-            out,
-            block_m=32,
-            block_n=64,
-            num_warps=4,
-        )
-    if batch >= 1 and M == 512 and N == 512 and diagonal == 0:
+    if batch == 1 and M == 512 and N == 512 and diagonal == 0:
         return _launch_exact_diag0_tile(
             input_to_use,
             out,
             block_m=16,
-            block_n=128,
+            block_n=256,
             num_warps=4,
         )
     if _use_tiny_batched_tile(M, N, batch):
@@ -822,6 +905,14 @@ def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int):
             num_warps=2,
         )
     if M <= 64 and N <= 64:
+        if diagonal == 0 and M % 16 == 0 and N % 64 == 0:
+            return _launch_exact_diag0_tile(
+                input_to_use,
+                out,
+                block_m=16,
+                block_n=64,
+                num_warps=2,
+            )
         return _launch_rows(
             input_to_use,
             out,
@@ -844,8 +935,8 @@ def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int):
                 input_to_use,
                 out,
                 diagonal,
-                block_m=16,
-                block_n=64,
+                block_m=32,
+                block_n=512,
                 num_warps=4,
             )
         return _launch_rows(
@@ -885,7 +976,7 @@ def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int):
 
 
 def tril(input: torch.Tensor, diagonal: int = 0):
-    logger.debug("GEMS_ENFLAME TRIL")
+    logger.debug("GEMS_ENFLAME_GCU400 TRIL")
     _check_input(input)
 
     out = _empty_contiguous_like(input)
@@ -893,7 +984,7 @@ def tril(input: torch.Tensor, diagonal: int = 0):
 
 
 def tril_(input: torch.Tensor, diagonal: int = 0):
-    logger.debug("GEMS_ENFLAME TRIL_")
+    logger.debug("GEMS_ENFLAME_GCU400 TRIL_")
     _check_input(input)
 
     diagonal = int(diagonal)
@@ -913,7 +1004,7 @@ def tril_(input: torch.Tensor, diagonal: int = 0):
 
 
 def tril_out(input: torch.Tensor, diagonal: int = 0, *, out: torch.Tensor = None):
-    logger.debug("GEMS_ENFLAME TRIL_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 TRIL_OUT")
 
     if out is None:
         return tril(input, diagonal)
@@ -954,12 +1045,37 @@ def tril_out(input: torch.Tensor, diagonal: int = 0, *, out: torch.Tensor = None
                 num_warps=2,
             )
         if batch > 1 and M >= 256 and N >= 256:
+            if M == 512 and N == 512:
+                return _launch_tril_strided_out(
+                    input,
+                    out,
+                    int(diagonal),
+                    block_m=64,
+                    block_n=256,
+                    num_warps=4,
+                )
+            block_m = 32 if input.element_size() <= 2 else 64
             return _launch_tril_strided_out(
                 input,
                 out,
                 int(diagonal),
-                block_m=16,
-                block_n=64,
+                block_m=block_m,
+                block_n=512,
+                num_warps=4,
+            )
+        if (
+            batch == 1
+            and M >= 4096
+            and M % 64 == 0
+            and N % 1024 == 0
+            and input.element_size() <= 2
+        ):
+            return _launch_tril_strided_out(
+                input,
+                out,
+                int(diagonal),
+                block_m=64,
+                block_n=1024,
                 num_warps=4,
             )
         return _launch_tril_strided_out(
@@ -967,7 +1083,7 @@ def tril_out(input: torch.Tensor, diagonal: int = 0, *, out: torch.Tensor = None
             out,
             int(diagonal),
             block_m=32,
-            block_n=64,
+            block_n=512,
             num_warps=4,
         )
 

@@ -1,4 +1,19 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
+import numbers
 
 import torch
 import triton
@@ -85,7 +100,7 @@ def true_divide(A, B):
 
 
 def true_divide_out(A, B, out):
-    logger.debug("GEMS TRUE_DIVIDE OUT")
+    logger.debug("GEMS TRUE_DIVIDE_OUT")
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         return true_div_func(A, B, out0=out)
     elif isinstance(A, torch.Tensor):
@@ -163,8 +178,32 @@ def trunc_divide(A, B):
     elif isinstance(B, torch.Tensor):
         return trunc_div_func_scalar_tensor(A, B)
     else:
-        # Both scalar
-        return torch.tensor(A / B)
+        return _trunc_divide_scalars(A, B)
+
+
+def _trunc_divide_scalars(A, B):
+    """Both operands are Python/NumPy scalars: mirror aten's wrapped-number
+    semantics for ``div(..., rounding_mode="trunc")``.
+
+    A plain ``A / B`` is wrong twice over: it does not truncate, and it turns
+    int inputs into a float result. aten promotes two int scalars to int64 and
+    truncates toward zero; any float operand promotes to the default float
+    dtype. Bool operands are rejected, and int division by zero raises, as they
+    do in aten.
+    """
+    if isinstance(A, bool) or isinstance(B, bool):
+        raise NotImplementedError("\"div_trunc_cpu\" not implemented for 'Bool'")
+    if isinstance(A, numbers.Integral) and isinstance(B, numbers.Integral):
+        if B == 0:
+            raise RuntimeError("ZeroDivisionError")
+        # int() before abs() so huge NumPy ints cannot overflow the negation
+        quot = abs(int(A)) // abs(int(B))
+        return torch.tensor(-quot if (A < 0) != (B < 0) else quot)
+    # At least one float operand: compute in the default float dtype so inf/nan
+    # and the sign of zero come out exactly as torch produces them.
+    a = torch.tensor(float(A), dtype=torch.get_default_dtype())
+    b = torch.tensor(float(B), dtype=torch.get_default_dtype())
+    return torch.trunc(a / b)
 
 
 def trunc_divide_(A, B):
@@ -196,10 +235,31 @@ def _int_floordiv(x, y):
     # whereas in Pytorch x // 0 returns -1 if x >=0 and -2 if x < 0
     # but this special case is coalesced into the c1 and c2 check so
     # there's extra handling.
-    r = x % y
+    bits: tl.constexpr = x.dtype.primitive_bitwidth
+    if bits == 64:
+        # 64-bit division by zero already matches ATen's CUDA reference on
+        # this hardware; keep the original formula.
+        r = x % y
+        c1 = r != 0
+        c2 = (x < 0) ^ (y < 0)
+        return tl.where(c1 & c2, x // y - 1, x // y)
+    # Guard the divisor before the modulo/division. Dividing by zero is
+    # undefined in Triton and on Iluvatar int16 it produces wrong results
+    # (and poisons the subsequent tl.where), so zero-divisor lanes divide by
+    # 1 and are replaced with Pytorch's result afterwards.
+    is_zero = y == 0
+    y_safe = tl.where(is_zero, 1, y)
+    r = x % y_safe
     c1 = r != 0
-    c2 = (x < 0) ^ (y < 0)
-    return tl.where(c1 & c2, x // y - 1, x // y)
+    c2 = (x < 0) ^ (y_safe < 0)
+    q = tl.where(c1 & c2, x // y_safe - 1, x // y_safe)
+    # Match ATen CUDA floor_divide for a zero divisor. int16/int32 return -1
+    # if x >= 0 else -2; int8/uint8 return 0 when x == 0 and -1 otherwise.
+    if bits == 8:
+        zero_div = tl.where(x == 0, 0, -1)
+    else:
+        zero_div = tl.where(x < 0, -2, -1)
+    return tl.where(is_zero, zero_div.to(q.dtype), q)
 
 
 # TO be consistent with python, numpy and torch, we have to implement it in the

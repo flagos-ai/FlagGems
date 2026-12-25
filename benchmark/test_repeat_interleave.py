@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import pytest
 import torch
 
@@ -34,6 +48,7 @@ def repeat_interleave_self_int_input_fn(shape, dtype, device):
     yield inp, repeats,
 
 
+@pytest.mark.repeat_interleave
 @pytest.mark.repeat_interleave_self_int
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -64,6 +79,7 @@ def repeat_interleave_self_tensor_input_fn(shape, dtype, device):
 
 
 # @pytest.mark.skip(reason="This test case runs out of memory: issue #2674")
+@pytest.mark.repeat_interleave
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
@@ -92,6 +108,7 @@ def repeat_interleave_tensor_input_fn(shape, dtype, device):
 
 
 # @pytest.mark.skip(reason="This test case runs out of memory: issue #2674")
+@pytest.mark.repeat_interleave
 @pytest.mark.repeat_interleave_tensor
 def test_repeat_interleave_tensor():
     bench = RepeatInterleaveBenchmark(
