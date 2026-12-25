@@ -26,8 +26,9 @@ Reference (ATen) semantics: for each (batch, group) pair, mean and variance are
 computed over the group's ``C/group * HxW`` elements, and each element is
 normalized as ``(x - mean) * rstd * weight[c] + bias[c]`` with
 ``rstd = 1 / sqrt(var + eps)``.  CPU and CUDA references both use a
-Welford/biased-variance form; the two-pass sum/sumsq here matches it for the
-core shapes and avoids the per-element Welford update chain.
+Welford/biased-variance form; the centered single-tile reduction and multi-tile
+per-lane Welford + parallel combine here preserve shifted FP32 variance without
+a serial per-element Welford update chain.
 """
 
 import logging
@@ -56,24 +57,43 @@ def _native_group_norm_kernel(
     M,
     HAS_W: tl.constexpr,
     HAS_B: tl.constexpr,
+    SINGLE_TILE: tl.constexpr,
     BLOCK_S: tl.constexpr,
     BLOCK_HW: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     base = pid * M
 
     # ---- pass 1: statistics over the flat contiguous (cpg, HW) group slice ----
-    sum_acc = tl.zeros([BLOCK_S], dtype=tl.float32)
-    sq_acc = tl.zeros([BLOCK_S], dtype=tl.float32)
     s_off = tl.arange(0, BLOCK_S)
-    for off in range(0, M, BLOCK_S):
-        idx = off + s_off
-        mask = idx < M
-        x = tl.load(X + base + idx, mask=mask, other=0.0).to(tl.float32)
-        sum_acc += x
-        sq_acc += x * x
-    mean = tl.sum(sum_acc) / M
-    var = tl.sum(sq_acc) / M - mean * mean
+    if SINGLE_TILE:
+        s_mask = s_off < M
+        x_s = tl.load(X + base + s_off, mask=s_mask, other=0.0).to(tl.float32)
+        mu0 = tl.sum(x_s) / M
+        mean = mu0 + tl.sum(tl.where(s_mask, x_s - mu0, 0.0)) / M
+        diff = tl.where(s_mask, x_s - mean, 0.0)
+        var = tl.sum(diff * diff) / M
+    else:
+        mean_acc = tl.zeros([BLOCK_S], dtype=tl.float32)
+        m2_acc = tl.zeros([BLOCK_S], dtype=tl.float32)
+        cnt_acc = tl.zeros([BLOCK_S], dtype=tl.float32)
+        for s_start in range(0, M, BLOCK_S):
+            s_idx = s_start + s_off
+            s_mask = s_idx < M
+            x_s = tl.load(X + base + s_idx, mask=s_mask, other=0.0).to(tl.float32)
+            cnt_next = cnt_acc + s_mask.to(tl.float32)
+            delta = tl.where(s_mask, x_s - mean_acc, 0.0)
+            mean_acc = tl.where(
+                s_mask, mean_acc + delta / tl.maximum(cnt_next, 1.0), mean_acc
+            )
+            m2_acc += delta * tl.where(s_mask, x_s - mean_acc, 0.0)
+            cnt_acc = cnt_next
+        mu0 = tl.sum(cnt_acc * mean_acc) / M
+        mean = (
+            mu0 + tl.sum(tl.where(cnt_acc > 0.0, cnt_acc * (mean_acc - mu0), 0.0)) / M
+        )
+        diff = tl.where(cnt_acc > 0.0, mean_acc - mean, 0.0)
+        var = (tl.sum(m2_acc) + tl.sum(cnt_acc * diff * diff)) / M
     var = tl.maximum(var, 0.0)
     rstd = 1.0 / tl.sqrt(var + eps)
     tl.store(Mean + pid, mean)
@@ -142,6 +162,7 @@ def native_group_norm(input, weight, bias, N, C, HxW, group, eps=1e-5):
                 M,
                 HAS_W=has_w,
                 HAS_B=has_b,
+                SINGLE_TILE=M <= block_s,
                 BLOCK_S=block_s,
                 BLOCK_HW=block_hw,
                 num_warps=1,
