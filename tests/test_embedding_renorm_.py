@@ -99,3 +99,47 @@ def test_embedding_renorm_kunlunxin_requires_grad():
     (grad_weight,) = torch.autograd.grad(out, weight, grad_output)
     assert grad_weight.shape == weight.shape
     assert torch.isfinite(grad_weight).all()
+
+
+@pytest.mark.embedding_renorm_
+def test_embedding_renorm_kunlunxin_strided_indices():
+    if flag_gems.vendor_name != "kunlunxin":
+        pytest.skip("KLX vendor override index-stride regression test")
+    torch.manual_seed(0)
+    weight = torch.randn(16, 4, dtype=torch.float32, device=flag_gems.device) * 1.5
+    # Logical indices are [0, 2]; storage 99 must not be read by the dense path.
+    indices = torch.tensor([0, 99, 2, 99], dtype=torch.long, device=flag_gems.device)[
+        ::2
+    ]
+    ref_weight = weight.detach().cpu().clone()
+    torch.ops.aten.embedding_renorm_(ref_weight, indices.cpu(), 1.0, 2.0)
+
+    out = flag_gems.embedding_renorm_(weight, indices, 1.0, 2.0)
+    assert out.data_ptr() == weight.data_ptr()
+    utils.gems_assert_close(out, ref_weight, torch.float32)
+    utils.gems_assert_close(weight, ref_weight, torch.float32)
+
+
+@pytest.mark.embedding_renorm_
+def test_embedding_renorm_kunlunxin_index_bounds():
+    if flag_gems.vendor_name != "kunlunxin":
+        pytest.skip("KLX vendor override index-bounds regression test")
+    torch.manual_seed(1)
+    weight = torch.randn(16, 4, dtype=torch.float32, device=flag_gems.device) * 1.5
+    indices = torch.tensor([0, -1, -16, 15], dtype=torch.long, device=flag_gems.device)
+    ref_weight = weight.detach().cpu().clone()
+    torch.ops.aten.embedding_renorm_(ref_weight, indices.cpu(), 1.0, 2.0)
+
+    flag_gems.embedding_renorm_(weight, indices, 1.0, 2.0)
+    utils.gems_assert_close(weight, ref_weight, torch.float32)
+
+    for bad_idx in (16, -17, 99):
+        untouched = weight.detach().clone()
+        with pytest.raises(IndexError):
+            flag_gems.embedding_renorm_(
+                weight,
+                torch.tensor([0, bad_idx], dtype=torch.long, device=flag_gems.device),
+                1.0,
+                2.0,
+            )
+        assert torch.equal(weight, untouched)

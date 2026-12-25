@@ -43,6 +43,30 @@ _DENSE_MIN_COVERAGE = 8
 
 
 @libentry()
+@triton.jit(do_not_specialize=["idx_stride", "num_embeddings"])
+def _embedding_renorm_prepare_indices_kernel(
+    idx_ptr,
+    out_ptr,
+    status_ptr,
+    n,
+    idx_stride,
+    num_embeddings,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    idx = tl.load(idx_ptr + offs.to(tl.int64) * idx_stride, mask=mask, other=0).to(
+        tl.int64
+    )
+    bad = mask & ((idx < -num_embeddings) | (idx >= num_embeddings))
+    if tl.sum(bad.to(tl.int32), axis=0) > 0:
+        tl.store(status_ptr, 1)
+    normalized = tl.where(idx < 0, idx + num_embeddings, idx)
+    tl.store(out_ptr + offs, normalized, mask=mask)
+
+
+@libentry()
 @triton.jit
 def _embedding_renorm_mark_kernel(mask_ptr, idx_ptr, n, BLOCK: tl.constexpr):
     pid = tl.program_id(0).to(tl.int64)
@@ -114,6 +138,36 @@ def embedding_renorm_(weight, indices, max_norm, norm_type):
     logger.debug("GEMS_KUNLUNXIN EMBEDDING_RENORM_")
     assert weight.dim() == 2, "embedding_renorm_ expects a 2D weight matrix"
 
+    num_embeddings, N = weight.shape
+    flat_indices = indices.flatten()
+    num_idx = flat_indices.numel()
+
+    # Materialize a contiguous, normalized copy of the indices before any
+    # device store. flatten() can preserve a non-unit stride (e.g. [::2]),
+    # which the dense mark kernel cannot walk with a unit-stride pointer.
+    # Match ATen: negative entries in [-num_embeddings, 0) wrap, and entries
+    # outside [-num_embeddings, num_embeddings) raise IndexError before the
+    # weight or mask is touched.
+    if num_idx > 0:
+        prepared_indices = torch.empty(
+            num_idx, dtype=torch.int64, device=indices.device
+        )
+        status = torch.zeros(1, dtype=torch.int32, device=indices.device)
+        with torch_device_fn.device(weight.device):
+            _embedding_renorm_prepare_indices_kernel[(triton.cdiv(num_idx, 1024),)](
+                flat_indices,
+                prepared_indices,
+                status,
+                num_idx,
+                flat_indices.stride(0),
+                num_embeddings,
+                BLOCK=1024,
+            )
+        if int(status.item()) != 0:
+            raise IndexError("index out of range in self")
+    else:
+        prepared_indices = flat_indices
+
     # Mirror the generic wrapper's autograd bridge: the dense tiled path and
     # the empty early-return mutate the weight without a grad_fn, so delegate
     # differentiable calls to the generic path (which routes through
@@ -123,11 +177,7 @@ def embedding_renorm_(weight, indices, max_norm, norm_type):
         and weight.requires_grad
         and torch.is_grad_enabled()
     ):
-        return _generic_embedding_renorm_(weight, indices, max_norm, norm_type)
-
-    num_embeddings, N = weight.shape
-    flat_indices = indices.flatten()
-    num_idx = flat_indices.numel()
+        return _generic_embedding_renorm_(weight, prepared_indices, max_norm, norm_type)
 
     if num_idx == 0 or N == 0 or num_embeddings == 0:
         return weight
@@ -143,13 +193,13 @@ def embedding_renorm_(weight, indices, max_norm, norm_type):
         and num_idx * _DENSE_MIN_COVERAGE >= num_embeddings
     )
     if not dense:
-        return _generic_embedding_renorm_(weight, indices, max_norm, norm_type)
+        return _generic_embedding_renorm_(weight, prepared_indices, max_norm, norm_type)
 
     # Cover the table with whole row tiles; a partial tail tile cannot store
     # the last rows without a per-row store mask, which lowers poorly here.
     tiles = _row_tiles(num_embeddings, block)
     if tiles is None:
-        return _generic_embedding_renorm_(weight, indices, max_norm, norm_type)
+        return _generic_embedding_renorm_(weight, prepared_indices, max_norm, norm_type)
 
     mask = torch.zeros(num_embeddings, dtype=torch.uint8, device=weight.device)
     max_norm = float(max_norm)
@@ -157,7 +207,7 @@ def embedding_renorm_(weight, indices, max_norm, norm_type):
 
     with torch_device_fn.device(weight.device):
         _embedding_renorm_mark_kernel[(triton.cdiv(num_idx, 1024),)](
-            mask, flat_indices, num_idx, BLOCK=1024
+            mask, prepared_indices, num_idx, BLOCK=1024
         )
         for row_base, count, rows in tiles:
             _embedding_renorm_rows_kernel[(count,)](
