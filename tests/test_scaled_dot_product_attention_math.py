@@ -127,11 +127,14 @@ def test_scaled_dot_product_attention_math_finite_mask_min(dtype):
     attn_mask[1, :] = -float("inf")  # Fully masked: zero weights and output.
     attn_mask[2, 1:-1] = -float("inf")  # Keep only the first and last real keys.
 
+    # Upcast: with all-ones values the reference's weights-times-values product
+    # accumulates the reduced-precision rounding of every key coherently, which
+    # alone exceeds the float32 tolerance.
     ref_out, ref_weights = sdpa_math(
-        utils.to_reference(q),
-        utils.to_reference(k),
-        utils.to_reference(v),
-        attn_mask=utils.to_reference(attn_mask),
+        utils.to_reference(q, upcast=True),
+        utils.to_reference(k, upcast=True),
+        utils.to_reference(v, upcast=True),
+        attn_mask=utils.to_reference(attn_mask, upcast=True),
     )
     out, weights = flag_gems._scaled_dot_product_attention_math(
         q, k, v, attn_mask=attn_mask
