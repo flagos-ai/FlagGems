@@ -193,11 +193,14 @@ def test_fill_tensor_value_gradient_mixed_dtype(value_device, inplace):
     ref_value = utils.to_reference(value.detach(), False).requires_grad_()
     native_input = ref.clone() if inplace else ref
     gems_input = actual.clone() if inplace else actual
-    native_result = (
-        native_input.fill_(ref_value)
-        if inplace
-        else torch.fill(native_input, ref_value)
-    )
+    if inplace:
+        native_result = native_input.fill_(ref_value)
+    elif value_device == "cpu":
+        # Kunlunxin's out-of-place torch.fill rejects a CPU 0-d value against an
+        # XPU input; clone().fill_() keeps the same device and autograd graph.
+        native_result = native_input.clone().fill_(ref_value)
+    else:
+        native_result = torch.fill(native_input, ref_value)
     gems_result = (
         flag_gems.fill_tensor_(gems_input, value)
         if inplace
@@ -231,9 +234,13 @@ def test_fill_tensor_double_backward(value_device, inplace):
         first = torch.autograd.grad(result, scalar, upstream, create_graph=True)[0]
         return torch.autograd.grad(first, upstream)[0]
 
-    native = lambda inp, scalar: (
-        inp.fill_(scalar) if inplace else torch.fill(inp, scalar)
-    )
+    if inplace or value_device != "cpu":
+        native = lambda inp, scalar: (
+            inp.fill_(scalar) if inplace else torch.fill(inp, scalar)
+        )
+    else:
+        # Kunlunxin's out-of-place torch.fill rejects a CPU 0-d value on XPU.
+        native = lambda inp, scalar: inp.clone().fill_(scalar)
     gems = flag_gems.fill_tensor_ if inplace else flag_gems.fill_tensor
     expected = gradient(
         native,
