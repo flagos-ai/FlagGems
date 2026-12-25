@@ -24,6 +24,7 @@ persistent tuning IDs. The assembly ABI is shared by _build_asm_constraints
 and _asm_gemm. Scales are applied after the K reduction."""
 
 import hashlib
+import json
 import os
 import re
 import sys
@@ -47,7 +48,13 @@ from triton.language.extra.hip import libdevice as hcu_libdevice
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.flagtune import _flagtune_state_key
-from flag_gems.utils.libentry import LibTuner, LibTunerRunMode, libentry
+from flag_gems.utils.libentry import (
+    LibTuner,
+    LibTunerRunMode,
+    _hold_benchmark_value,
+    _TritonOutOfResources,
+    libentry,
+)
 
 from . import _fp8_host
 
@@ -438,18 +445,18 @@ def _stream_kernel(
             acc = tl.dot(b, tl.trans(a), acc)
         base += BK
 
-    if SA_SCALAR:
-        acc = acc * tl.load(SA).to(tl.float32)
-    else:
-        sa = tl.load(SA + om * SA_STRIDE, mask_m, 0.0).to(tl.float32)
-        acc = acc * sa[None, :]
-    if SB_SCALAR:
-        acc = acc * tl.load(SB).to(tl.float32)
-    else:
-        sb = tl.load(SB + on * SB_STRIDE, mask_n, 0.0).to(tl.float32)
-        acc = acc * sb[:, None]
-
     if SK == 1:
+        if SA_SCALAR:
+            acc = acc * tl.load(SA).to(tl.float32)
+        else:
+            sa = tl.load(SA + om * SA_STRIDE, mask_m, 0.0).to(tl.float32)
+            acc = acc * sa[None, :]
+        if SB_SCALAR:
+            acc = acc * tl.load(SB).to(tl.float32)
+        else:
+            sb = tl.load(SB + on * SB_STRIDE, mask_n, 0.0).to(tl.float32)
+            acc = acc * sb[:, None]
+
         # No reduction is needed, so write the result directly and save the
         # second kernel launch entirely.
         tl.store(
@@ -463,16 +470,6 @@ def _stream_kernel(
             acc,
             mask=mask_n[:, None] & mask_m[None, :],
         )
-
-
-@triton.jit
-def _stream_reduce(P, C, MN, SK: tl.constexpr, BLOCK: tl.constexpr):
-    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    mask = idx < MN
-    acc = tl.zeros((BLOCK,), dtype=tl.float32)
-    for s in tl.static_range(SK):
-        acc += tl.load(P + s * MN + idx, mask, 0.0)
-    tl.store(C + idx, acc.to(C.dtype.element_ty), mask)
 
 
 @triton.jit
@@ -3389,10 +3386,6 @@ def _pipeline(
             num_warps=num_warps,
             num_stages=num_stages,
         )
-        if SPLIT_K > 1:
-            _stream_reduce[(triton.cdiv(M * N, 1024),)](
-                partial, C, M * N, SK=SPLIT_K, BLOCK=1024, num_warps=4
-            )
     elif SPLIT_K == 1:
         grid = (tiles,)
         # These are runtime scalar arguments, fixed for the plan's exact
@@ -3406,6 +3399,9 @@ def _pipeline(
         _splitk_kernel[(tiles * SPLIT_K,)](
             A, B, partial, M, N, K, *strides, SPLIT_K=SPLIT_K, **params
         )
+    if SPLIT_K > 1:
+        # Both layouts store unscaled FP32 partials. Scaling them before
+        # cancellation can overflow even when the final dot product is zero.
         _splitk_reduce[(triton.cdiv(M * N, 1024),)](
             partial,
             SA,
@@ -3575,8 +3571,129 @@ def _shortlist(configs, m, n, k, cus):
     ]
 
 
+# Inference consumes a read-only offline profile. No profiler or database
+# lookup is required to resolve a missing shape. Profiles are immutable for
+# the process lifetime; change the file name when deploying a new version.
+@lru_cache(maxsize=4)
+def _offline_profile(path):
+    if not path:
+        return {}, {}, {}
+    profile = json.loads(Path(path).read_text())
+    return profile["exact"], profile["buckets"], profile.get("device_exact", {})
+
+
+def _signature(meta):
+    # Different search spaces pad optional fields with zero.
+    return tuple(sorted((key, value) for key, value in meta.items() if value))
+
+
+def _generic_cost(cfg, m, n, k, cus):
+    bm, bn, bk, group, waves, stages = _geometry(cfg)
+    sk = cfg.kwargs["SPLIT_K"]
+    if _use_stream(m, n, k):
+        bm = 16
+    tiles = triton.cdiv(m, bm) * triton.cdiv(n, bn)
+    depth = triton.cdiv(k, bk * sk) * bk
+    # Score padded work and traffic in byte equivalents, including the
+    # last partially occupied grid wave and FP32 partial writes + reads.
+    programs = triton.cdiv(tiles * sk, cus) * cus
+    score = programs * depth * (bm + bn + bm * bn / 64)
+    if sk > 1:
+        score += 8 * sk * m * n + cus * 16384
+    return score, stages, waves, -group, -bk
+
+
+def _inference_config(legal, m, n, k, compatible, cus, path, device):
+    if compatible:
+        exact, buckets, reference = _offline_profile(path)
+        shape = f"{m},{n},{k}"
+        targets = [("exact", exact.get(shape))]
+        if shape in reference:
+            # Do not silently change accumulation order for a pinned shape.
+            target = reference[shape].get(str(device))
+            if target is None:
+                raise ValueError(f"No FP8 reference for {shape} on {device}")
+            targets.insert(0, ("reference", target))
+        if m > 32:
+            bucket = triton.cdiv(m, 64)
+            targets.append(("bucket", buckets.get(f"{bucket},{n},{k}")))
+        for source, target in targets:
+            if target is None:
+                continue
+            want = _signature(target)
+            for cfg in legal:
+                if _signature(cfg.all_kwargs()) == want:
+                    return cfg, source
+            if source == "reference":
+                raise ValueError(f"Illegal FP8 reference for {shape} on {device}")
+        if m in (1, 2, 4, 8):
+            for cfg in legal:
+                if cfg.kwargs["FAMILY"] in (
+                    _Algorithm.LOCAL_SPLIT_K,
+                    _Algorithm.LOCAL_SPLIT_K_WIDE,
+                ):
+                    return cfg, "local_split"
+    generic = [c for c in legal if c.kwargs["FAMILY"] == _Algorithm.DEFAULT]
+    if not generic:
+        raise RuntimeError("No legal generic FP8 GEMM configuration")
+    return min(generic, key=lambda c: _generic_cost(c, m, n, k, cus)), "generic"
+
+
+def _infer(tuner, args, compatible, path):
+    a, _, _, _, _, m, n, k, *_ = args
+    # Do not retain the input tensors or share selections with ConfigCache.
+    if tuner._inference_space is not tuner.configs:
+        tuner._inference_space = tuner.configs
+        tuner._selections.clear()
+    key = (a.device, m, n, k, compatible, path)
+    entry = tuner._selections.get(key)
+    if entry is None:
+        legal = _prune(tuner.configs, dict(zip(_ARGS, args)))
+        cus = torch.cuda.get_device_properties(a.device).multi_processor_count
+        entry = _inference_config(legal, m, n, k, compatible, cus, path, a.device)
+        tuner._selections[key] = entry
+        if len(tuner._selections) > 512:
+            tuner._selections.popitem(last=False)
+    config, tuner.inference_source = entry
+    tuner.best_config = config
+    tuner.benchmark_success_count = tuner.benchmark_cache_hit_count = 0
+    tuner._last_benchmark_args = _hold_benchmark_value(args)
+    tuner._last_benchmark_meta = {}
+
+    def launch(cfg):
+        meta = cfg.all_kwargs()
+        if cfg.pre_hook is not None:
+            cfg.pre_hook({**dict(zip(_ARGS, args)), **meta})
+        tuner.fn.run(*args, **meta)
+
+    try:
+        launch(config)
+    except _TritonOutOfResources:
+        # Only a launch rejected before submission can be retried.
+        tuner._selections.pop(key, None)
+        if tuner.inference_source == "reference":
+            raise
+        legal = _prune(tuner.configs, dict(zip(_ARGS, args)))
+        for alt in sorted(
+            legal, key=lambda c: c.kwargs["BLOCK_M"] * c.kwargs["BLOCK_N"]
+        ):
+            if alt is config or alt.kwargs["FAMILY"] != _Algorithm.DEFAULT:
+                continue
+            try:
+                launch(alt)
+            except _TritonOutOfResources:
+                continue
+            tuner.best_config = alt
+            tuner.inference_source = "resource_fallback"
+            tuner._selections[key] = alt, tuner.inference_source
+            return
+        raise
+
+
 class _PipelineTuner(LibTuner.get("flagtune")):
     def __init__(self, *args, families=(), buffered=False, **kwargs):
+        self._selections = OrderedDict()
+        self._inference_space = None
         self.buffered = buffered
         self.families = families
         super().__init__(*args, **kwargs)
@@ -3694,6 +3811,8 @@ def _launch_key(a, b, sa, sb, out, m, n, k):
         os.environ.get("FLAGGEMS_HYGON_FP8_WS_WIDE"),
         os.environ.get("FLAGGEMS_HYGON_FP8_K11_LAB"),
         _flagtune_state_key(),
+        os.getenv("FLAGGEMS_HYGON_FP8_DISPATCH"),
+        os.getenv("FLAGGEMS_HYGON_FP8_PROFILE"),
     )
 
 
@@ -3883,9 +4002,29 @@ def _dispatch(a, b, sa, sb, out, m, n, k, eligible, cacheable=True):
         families, buffered = _shape_groups(m, n, k) if eligible else ((), False)
         tuner = _get_tuner(families, buffered)
         tuner.apply_flagtune()
-        tuner.run(
-            a, b, sa, sb, out, m, n, k, sa.numel() == 1, sb.numel() == 1, str(a.device)
+        args = (
+            a,
+            b,
+            sa,
+            sb,
+            out,
+            m,
+            n,
+            k,
+            sa.numel() == 1,
+            sb.numel() == 1,
+            str(a.device),
         )
+        if (
+            os.getenv("FLAGGEMS_HYGON_FP8_DISPATCH") == "heuristic"
+            and tuner._run_mode is LibTunerRunMode.NORMAL
+            and tuner._flagtune_mode is runtime.TuningMode.DEFAULT
+            and not tuner.strict_early_config_prune
+            and getattr(tuner, "shared_config_pre_hook", None) is None
+        ):
+            _infer(tuner, args, eligible, os.getenv("FLAGGEMS_HYGON_FP8_PROFILE"))
+        else:
+            tuner.run(*args)
         if key is not None:
             _remember_launch(key, tuner)
         else:

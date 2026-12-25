@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import importlib
+import json
 
 import pytest
 import torch
@@ -1685,3 +1686,159 @@ def test_mm_w8a8_fp8_hygon_launch_cache(monkeypatch, fallback, family_name, m, n
     assert op._launch_key(*args, m, n, k) not in op._LAUNCHES
     with pytest.raises(ValueError):
         op.mm_w8a8_fp8_out(a, b, sa, sb, out=out.T)
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+@pytest.mark.parametrize("scalar", [False, True])
+def test_mm_w8a8_fp8_hygon_inference_graph(monkeypatch, tmp_path, scalar):
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    monkeypatch.setenv("FLAGGEMS_HYGON_FP8_DISPATCH", "heuristic")
+    monkeypatch.setenv("USE_FLAGTUNE", "0")
+    # This profile entry cannot be launched. Only a registered legal candidate
+    # may be used, and graph capture must not fall through to LibTuner.run.
+    path = tmp_path / "profile.json"
+    path.write_text('{"exact":{"4,1792,5120":{"num_warps":12}},"buckets":{}}')
+    monkeypatch.setenv("FLAGGEMS_HYGON_FP8_PROFILE", str(path))
+    monkeypatch.setattr(op, "_LAUNCHES", type(op._LAUNCHES)())
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Inference entered tuning")
+
+    monkeypatch.setattr(op._PipelineTuner, "run", unexpected)
+    m, n, k = 4, 1792, 5120
+    a = torch.randn((m, k), device=flag_gems.device).mul_(0.1).to(torch.float8_e4m3fn)
+    b = torch.randn((n, k), device=a.device).mul_(0.1).to(a.dtype).T
+    sa = torch.ones(1 if scalar else m, device=a.device)
+    sb = torch.ones(n, device=a.device)
+    out = torch.empty((m, n), device=a.device, dtype=torch.bfloat16)
+    args = (a, b, sa, sb, out)
+    tuner = op._get_tuner(*op._candidate_groups(*args))
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        op.mm_w8a8_fp8_out(a, b, sa, sb, out=out)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            op.mm_w8a8_fp8_out(a, b, sa, sb, out=out)
+        sa.fill_(0.25)
+        graph.replay()
+        expected = (a.float() @ b.float()) * sa[:, None] * sb
+        torch.testing.assert_close(out, expected.bfloat16(), rtol=0.01, atol=0.01)
+        assert tuner.benchmark_success_count == tuner.benchmark_cache_hit_count == 0
+        assert tuner.inference_source == ("generic" if scalar else "local_split")
+    torch.cuda.current_stream().wait_stream(stream)
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_inference_switch(monkeypatch):
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    monkeypatch.setenv("FLAGGEMS_HYGON_FP8_DISPATCH", "heuristic")
+    monkeypatch.delenv("FLAGGEMS_HYGON_FP8_PROFILE", raising=False)
+    monkeypatch.setenv("USE_FLAGTUNE", "0")
+    monkeypatch.setattr(op, "_LAUNCHES", type(op._LAUNCHES)())
+    m, n, k = 8, 32768, 1280
+    a = torch.zeros((m, k), device=flag_gems.device, dtype=torch.float8_e4m3fn)
+    b = torch.zeros((n, k), device=a.device, dtype=a.dtype).T
+    sa = torch.ones(m, device=a.device)
+    sb = torch.ones(n, device=a.device)
+    out = torch.empty((m, n), device=a.device, dtype=torch.bfloat16)
+    tuner = op._get_tuner(*op._candidate_groups(a, b, sa, sb, out))
+    calls = []
+    monkeypatch.setattr(tuner, "run", lambda *args: calls.append(tuner._run_mode))
+
+    def invoke():
+        op.mm_w8a8_fp8_out(a, b, sa, sb, out=out)
+
+    invoke()
+    assert not calls
+    for mode in ("force_policy", "exhaustive_collection"):
+        with tuner.use_run_mode(mode):
+            invoke()
+        assert calls[-1].value == mode
+    monkeypatch.setenv("FLAGGEMS_HYGON_FP8_DISPATCH", "tune")
+    invoke()
+    assert len(calls) == 3
+    monkeypatch.setenv("FLAGGEMS_HYGON_FP8_DISPATCH", "heuristic")
+    monkeypatch.setenv("USE_FLAGTUNE", "1")
+    invoke()
+    assert len(calls) == 4
+    monkeypatch.setenv("USE_FLAGTUNE", "0")
+    tuner.apply_flagtune()
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_stream_cancellation():
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    m, n, k = 1, 128, 4096
+    a = torch.ones((m, k), device=flag_gems.device).to(torch.float8_e4m3fn)
+    w = torch.ones((n, k), device=a.device)
+    w[:, k // 2 :] = -1
+    b = w.to(a.dtype).T
+    sa = torch.full((1,), 1e37, device=a.device)
+    sb = torch.ones(n, device=a.device)
+    out = torch.full((m, n), float("nan"), device=a.device, dtype=torch.bfloat16)
+    # Individual 512 * 1e37 partials overflow, but the unscaled sum is zero.
+    op._pipeline(
+        a,
+        b,
+        sa,
+        sb,
+        out,
+        m,
+        n,
+        k,
+        True,
+        False,
+        str(a.device),
+        BLOCK_M=16,
+        BLOCK_N=32,
+        BLOCK_K=256,
+        GROUP_M=8,
+        SPLIT_K=8,
+        num_warps=4,
+        num_stages=2,
+    )
+    assert torch.equal(out, torch.zeros_like(out))
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_reference_profile(tmp_path):
+    import triton
+
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    configs = [
+        triton.Config(
+            dict(
+                BLOCK_M=128, BLOCK_N=128, BLOCK_K=128, GROUP_M=8, SPLIT_K=sk, FAMILY=0
+            ),
+            num_warps=4,
+            num_stages=1,
+        )
+        for sk in (1, 2)
+    ]
+    path = tmp_path / "pinned.json"
+    one, two = [cfg.all_kwargs() for cfg in configs]
+    key = "256,4608,5120"
+    path.write_text(
+        json.dumps(
+            dict(
+                exact={key: two},
+                buckets={},
+                device_exact={key: {"cuda:0": one, "cuda:1": two}},
+            )
+        )
+    )
+
+    def pick(device, legal=configs):
+        return op._inference_config(legal, 256, 4608, 5120, True, 64, str(path), device)
+
+    for i, cfg in enumerate(configs):
+        assert pick(torch.device("cuda", i)) == (cfg, "reference")
+    with pytest.raises(ValueError, match="No FP8 reference"):
+        pick("cuda:2")
+    with pytest.raises(ValueError, match="Illegal FP8 reference"):
+        pick("cuda:0", [configs[1]])
