@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import pytest
 import torch
 
@@ -5,6 +19,12 @@ import flag_gems
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
+
+_skip_if_no_fp64 = pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin" and not flag_gems.runtime.device.support_fp64,
+    reason="unsupported-dtype guard is unconstructible without fp64",
+)
+
 
 SUPPORTED_CONV_TRANSPOSE2D_CASES = [
     pytest.param(
@@ -195,7 +215,10 @@ ADDITIONAL_CONV_TRANSPOSE2D_CASES = [
 
 
 def _skip_if_unsupported_test_device(dtype):
-    if torch.device(flag_gems.device).type != "cuda":
+    if (
+        flag_gems.vendor_name != "enflame"
+        and torch.device(flag_gems.device).type != "cuda"
+    ):
         pytest.skip("conv_transpose2d Triton kernels require CUDA")
     if dtype is torch.bfloat16 and not torch.cuda.is_bf16_supported():
         pytest.skip("BF16 conv_transpose2d requires CUDA BF16 support")
@@ -263,9 +286,11 @@ def _assert_conv_transpose2d_matches(
 @pytest.mark.parametrize(
     "input_shape, weight_shape, use_bias, stride, padding, output_padding, groups, "
     "dilation, dtype",
-    SUPPORTED_CONV_TRANSPOSE2D_CASES[:2]
-    if cfg.QUICK_MODE
-    else SUPPORTED_CONV_TRANSPOSE2D_CASES,
+    (
+        SUPPORTED_CONV_TRANSPOSE2D_CASES[:2]
+        if cfg.QUICK_MODE
+        else SUPPORTED_CONV_TRANSPOSE2D_CASES
+    ),
 )
 def test_accuracy_conv_transpose2d_supported(
     monkeypatch,
@@ -297,9 +322,11 @@ def test_accuracy_conv_transpose2d_supported(
 @pytest.mark.parametrize(
     "input_shape, weight_shape, use_bias, stride, padding, output_padding, groups, "
     "dilation, dtype",
-    ADDITIONAL_CONV_TRANSPOSE2D_CASES[:2]
-    if cfg.QUICK_MODE
-    else ADDITIONAL_CONV_TRANSPOSE2D_CASES,
+    (
+        ADDITIONAL_CONV_TRANSPOSE2D_CASES[:2]
+        if cfg.QUICK_MODE
+        else ADDITIONAL_CONV_TRANSPOSE2D_CASES
+    ),
 )
 def test_accuracy_conv_transpose2d_extended_parameters(
     monkeypatch,
@@ -407,6 +434,7 @@ def test_conv_transpose2d_rejects_triplet_hyperparameters(argument):
         flag_gems.conv_transpose2d(inp, weight, **kwargs)
 
 
+@_skip_if_no_fp64
 @pytest.mark.conv_transpose2d
 def test_conv_transpose2d_unsupported_dtype_raise():
     _skip_if_unsupported_test_device(torch.float32)

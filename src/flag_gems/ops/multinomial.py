@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
@@ -68,6 +82,11 @@ def multinomial(prob, n_samples, with_replacement=False, *, gen=None):
         #   1. fp16/bf16 overflow when small q values cause prob/q -> inf
         #   2. Multiple inf values making topk return duplicate indices
         prob_f32 = prob.float()
+        if prob_f32 is prob:
+            # Tensor.float() returns the input itself for float32 inputs, so
+            # the in-place clamp below would mutate caller-owned storage.
+            # Clone first to keep multinomial a non-mutating API.
+            prob_f32 = prob_f32.clone()
         prob_f32.clamp_(min=1e-12)  # avoid 0/q=0 ties for zero-prob categories
         q = torch.empty(
             prob.shape, dtype=torch.float32, device=prob.device

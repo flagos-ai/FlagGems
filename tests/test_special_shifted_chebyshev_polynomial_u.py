@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import pytest
 import torch
 
@@ -19,8 +33,7 @@ def test_special_shifted_chebyshev_polynomial_u(shape, dtype):
     ref_n = n.to(ref_x.device).to(ref_x.dtype)
 
     ref_out = torch.special.shifted_chebyshev_polynomial_u(ref_x, ref_n)
-    with flag_gems.use_gems():
-        res_out = torch.special.shifted_chebyshev_polynomial_u(x, n)
+    res_out = flag_gems.special_shifted_chebyshev_polynomial_u(x, n)
 
     # Use larger tolerance for float32 due to trigonometric function precision
     utils.gems_assert_close(res_out, ref_out, dtype, atol=5e-3)
@@ -38,8 +51,7 @@ def test_special_shifted_chebyshev_polynomial_u_scalar_n(shape, dtype):
     ref_x = utils.to_reference(x, True)
 
     ref_out = torch.special.shifted_chebyshev_polynomial_u(ref_x, n)
-    with flag_gems.use_gems():
-        res_out = torch.special.shifted_chebyshev_polynomial_u(x, n)
+    res_out = flag_gems.special_shifted_chebyshev_polynomial_u(x, n)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -58,8 +70,7 @@ def test_special_shifted_chebyshev_polynomial_u_(shape, dtype):
     ref_out = torch.special.shifted_chebyshev_polynomial_u(ref_inp, ref_n)
     ref_inp.copy_(ref_out)
 
-    with flag_gems.use_gems():
-        res_out = torch.special.shifted_chebyshev_polynomial_u(inp, n, out=inp)
+    res_out = flag_gems.special_shifted_chebyshev_polynomial_u_(inp, n)
 
     utils.gems_assert_close(inp, ref_inp, dtype, atol=5e-3)
     utils.gems_assert_close(res_out, ref_inp, dtype, atol=5e-3)

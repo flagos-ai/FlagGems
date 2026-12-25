@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 import math
 
@@ -11,12 +25,7 @@ from flag_gems.utils.codegen_config_utils import CodeGenConfig
 logger = logging.getLogger(__name__)
 
 
-try:
-    import torch_npu  # noqa: F401
-
-    atan2 = tl_extra_shim.atan2
-except ImportError:  # noqa: E722
-    atan2 = tl_extra_shim.atan2
+atan2 = tl_extra_shim.atan2
 
 config_ = CodeGenConfig(
     256,
@@ -51,8 +60,7 @@ def angle_float_and_int(real):
     return result
 
 
-def angle(input_tensor: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ASCEND ANGLE")
+def _angle_impl(input_tensor: torch.Tensor) -> torch.Tensor:
     if input_tensor.dtype == torch.complex32 or input_tensor.dtype == torch.complex64:
         real = input_tensor.real
         imag = input_tensor.imag
@@ -60,3 +68,25 @@ def angle(input_tensor: torch.Tensor) -> torch.Tensor:
     else:
         real = input_tensor
         return angle_float_and_int(real)
+
+
+class AngleFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp):
+        output = _angle_impl(inp)
+        ctx.save_for_backward(inp)
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (inp,) = ctx.saved_tensors
+        from flag_gems.ops.angle import angle_backward
+
+        return angle_backward(grad_output, inp)
+
+
+def angle(input_tensor: torch.Tensor) -> torch.Tensor:
+    logger.debug("GEMS_ASCEND ANGLE")
+    if torch.is_grad_enabled() and input_tensor.requires_grad:
+        return AngleFunction.apply(input_tensor)
+    return _angle_impl(input_tensor)

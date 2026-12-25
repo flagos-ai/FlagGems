@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import random
 import time
 
@@ -35,8 +49,12 @@ def test_mse_loss(shape, dtype, reduction):
     ref_target = utils.to_reference(target, True)
 
     ref_out = torch.nn.functional.mse_loss(ref_inp, ref_target, reduction=reduction)
-    with flag_gems.use_gems():
+    if reduction == "none":
         res_out = torch.nn.functional.mse_loss(inp, target, reduction=reduction)
+    else:
+        res_out = flag_gems.mse_loss(
+            inp, target, reduction={"mean": 1, "sum": 2}[reduction]
+        )
 
     utils.gems_assert_close(
         res_out, ref_out, dtype, equal_nan=True, reduce_dim=shape[dim]

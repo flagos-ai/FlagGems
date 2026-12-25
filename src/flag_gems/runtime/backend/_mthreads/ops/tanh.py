@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # This custom op requires musa device capability >= 31.
 # We determine whether to enable this op by distinguish the op registration for different arch.
 
@@ -48,4 +62,5 @@ class Tanh(torch.autograd.Function):
 
 
 def tanh(A):
+    logger.debug("GEMS_MTHREADS TANH")
     return Tanh.apply(A)

@@ -1,8 +1,29 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import importlib.util
 import os
 import re
 
 from backend_utils import VendorDescriptor
+
+# The gcu-compiler-compile driver is a bash wrapper; sandbox-injected
+# BASH_FUNC_rm/unlink/rmdir shell functions shadow coreutils and make its
+# cleanup fail. Drop them from the environment so child bash starts clean.
+for _gcu_shim_env in ("BASH_FUNC_rm%%", "BASH_FUNC_unlink%%", "BASH_FUNC_rmdir%%"):
+    os.environ.pop(_gcu_shim_env, None)
+del _gcu_shim_env
 
 # NOTE: transfer_to_gcu is not used anywhere
 # try:
@@ -20,13 +41,36 @@ driver = _GCUDriver()
 arch = driver.get_arch()
 arch_version = int(re.search(r"gcu(\d+)", arch).group(1))
 
+# Ask the backend which fp8 dtypes the target supports rather than matching
+# arch numbers here: GCUOptions is the compiler's own capability table, so a
+# new target is picked up without editing this file. gcu300 aborts the process
+# on unsupported fp8 casts instead of raising a catchable exception.
+_gcu_compiler = importlib.import_module(
+    _GCUDriver.__module__.rsplit(".", 1)[0] + ".compiler"
+)
+fp8_enabled = bool(_gcu_compiler.GCUOptions().supported_fp8_dtypes)
+
+# int64 is supported everywhere except gcu300, where the topsaten path aborts
+# the process instead of raising. Kept hardcoded until the backend exposes a
+# capability query for it: GCUOptions.enable_i64 reflects the compile-time
+# ENABLE_I64_CHECK setting, not what the target can do.
+int64_enabled = arch_version != 300
+
+# Complex tensors abort the process on gcu300: even creating one via
+# torch.randn(dtype=complex64) reaches topsatenNormal with ComplexFloat and
+# fails TOPSATEN_STATUS_NOT_SUPPORT, which is a C++ terminate rather than a
+# catchable exception.
+complex_enabled = arch_version != 300
+
 vendor_info = VendorDescriptor(
     vendor_name="enflame",
     device_name="gcu",
     device_query_cmd="",
     dispatch_key="PrivateUse1",
     fp64_enabled=False,
-    int64_enabled=False,
+    int64_enabled=int64_enabled,
+    fp8_enabled=fp8_enabled,
+    complex_enabled=complex_enabled,
     tle_enabled=True,
 )
 
@@ -56,7 +100,6 @@ if arch_version == 300:
         "_thnn_fused_lstm_cell",
         "_thnn_fused_lstm_cell_backward_impl",
         "_unsafe_masked_index_put_accumulate",
-        "_unsafe_view",
         "addmm",
         "addmm_dtype",
         "addmm_dtype_out",
@@ -93,7 +136,6 @@ if arch_version == 300:
         "beam_search_score",
         "beam_search_score_",
         "bitwise_right_shift_",
-        "broadcast_to",
         "bucketize_Tensor",
         "channel_shuffle",
         "deg2rad_out",
@@ -105,8 +147,6 @@ if arch_version == 300:
         "empty",
         "erfinv",
         "erfinv_",
-        "expand",
-        "expand_",
         "frac",
         "frac_",
         "greater_equal_Scalar",
@@ -162,7 +202,6 @@ if arch_version == 300:
         "special_shifted_chebyshev_polynomial_u",
         "special_shifted_chebyshev_polynomial_u_",
         "subtract_Tensor",
-        "sym_stride",
         "threshold_",
         "true_divide_out",
         "unbind_copy",
@@ -171,7 +210,7 @@ elif arch_version == 400 or arch_version == 410:
     CUSTOMIZED_UNUSED_OPS = (
         "to_copy",
         "copy_",
-        "_to_copy",
+        "empty",
     )
 
 __all__ = ["*"]

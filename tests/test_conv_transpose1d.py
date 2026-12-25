@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import pytest
 import torch
 
@@ -27,6 +41,18 @@ else:
     PADDINGS = [0, 1]
 
 
+@pytest.fixture(autouse=True)
+def _full_precision_musa_convolution():
+    if flag_gems.vendor_name == "mthreads":
+        from torch_musa.core import mudnn
+
+        # Compare with the CPU reference at the original FP32 accuracy.
+        with mudnn.flags(allow_tf32=False):
+            yield
+    else:
+        yield
+
+
 @pytest.mark.conv_transpose1d
 @pytest.mark.parametrize("shape, kernel", SHAPE_CONV_TRANSPOSE1D)
 @pytest.mark.parametrize("stride", STRIDES)
@@ -47,6 +73,9 @@ def test_conv_transpose1d(shape, kernel, stride, padding, dtype, monkeypatch):
     in_channels = kernel[0]
     out_channels = kernel[1]
     kernel_width = kernel[2]
+    assert res_out.device == inp.device
+    assert res_out.dtype == dtype
+    assert res_out.shape == ref_out.shape
     gems_assert_close(
         res_out,
         ref_out,
@@ -79,6 +108,9 @@ def test_conv_transpose1d_bias(shape, kernel, stride, padding, dtype, monkeypatc
     )
     in_channels = kernel[0]
     out_channels = kernel[1]
+    assert res_out.device == inp.device
+    assert res_out.dtype == dtype
+    assert res_out.shape == ref_out.shape
     gems_assert_close(
         res_out,
         ref_out,
@@ -127,6 +159,9 @@ def test_conv_transpose1d_groups(
     )
     in_channels_per_group = kernel[0] // groups
     kernel_width = kernel[2]
+    assert res_out.device == inp.device
+    assert res_out.dtype == dtype
+    assert res_out.shape == ref_out.shape
     gems_assert_close(
         res_out, ref_out, dtype, reduce_dim=kernel_width * in_channels_per_group
     )

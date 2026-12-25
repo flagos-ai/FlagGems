@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import numpy as np
 import pytest
 import torch
@@ -54,8 +68,7 @@ def test_resize_output(shape, dtype):
     ref_inp = utils.to_reference(inp)
     ref_device = torch.device("cpu") if utils.TO_CPU else device
     ref_out = _reference_resize_output(ref_inp, target_size, ref_device)
-    with flag_gems.use_gems():
-        res_out = torch.ops.aten._resize_output(inp, target_size, device)
+    res_out = flag_gems._resize_output(inp, target_size, device)
 
     # Check shape matches
     assert (

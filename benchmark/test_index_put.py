@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import numpy as np
 import pytest
 import torch
@@ -139,7 +153,11 @@ class IndexPutAccTrueBenchmark(base.GenericBenchmark):
 
 @pytest.mark.index_put
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+    flag_gems.vendor_name == "tsingmicro" or flag_gems.vendor_name == "enflame",
+    reason=(
+        "Issue #4131: not working (tsingmicro); enflame native aten "
+        "index_put accumulate=True baseline cannot be timed on device"
+    ),
 )
 def test_index_put_acc_true():
     bench = IndexPutAccTrueBenchmark(
@@ -161,5 +179,37 @@ def test_index_put__acc_true():
         torch_op=torch.index_put_,
         input_fn=index_put_input_fn(True),
         dtypes=[torch.float16, torch.float32],
+    )
+    bench.run()
+
+
+INDEX_PUT_BACKWARD_CASES = [((1024, 64), 0), ((2048, 32), 0), ((4096, 64), 0)]
+
+
+class IndexPutBackwardBenchmark(base.Benchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [case[0] for case in INDEX_PUT_BACKWARD_CASES]
+
+    def get_input_iter(self, dtype):
+        for shape, dim in INDEX_PUT_BACKWARD_CASES:
+            inp = torch.randn(shape, dtype=dtype, device=self.device)
+            index_len = shape[dim] // 2
+            index = torch.randperm(index_len, device=self.device)
+            values = torch.randn(
+                (index_len, *shape[dim + 1 :]), dtype=dtype, device=self.device
+            )
+            yield inp, (index,), values
+
+
+@pytest.mark.index_put_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+def test_index_put_backward():
+    bench = IndexPutBackwardBenchmark(
+        op_name="index_put",
+        torch_op=torch.index_put,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
     )
     bench.run()

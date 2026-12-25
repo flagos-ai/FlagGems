@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 import math
 from functools import reduce
@@ -59,10 +73,113 @@ def sum_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr):
     tl.store(out, sum_val)
 
 
+@triton.jit
+def _sum_backward_kernel(
+    grad,
+    out,
+    size,
+    SHAPE: tl.constexpr,
+    STRIDE: tl.constexpr,
+    INNER_SIZE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < size
+    src_offset = tl.full((BLOCK,), 0, tl.int64)
+    for i in tl.static_range(len(SHAPE)):
+        src_offset += ((offsets // INNER_SIZE[i]) % SHAPE[i]) * STRIDE[i]
+    value = tl.load(grad + src_offset, mask=mask, other=0)
+    tl.store(out + offsets, value, mask=mask)
+
+
+def _sum_input_grad(ctx, grad_output):
+    grad = torch.empty(
+        ctx.input_shape, dtype=ctx.input_dtype, device=grad_output.device
+    )
+    expanded = grad_output.reshape(ctx.keep_shape).expand(ctx.input_shape)
+    size = ctx.input_shape.numel()
+    if size:
+        _sum_backward_kernel[(triton.cdiv(size, 256),)](
+            expanded,
+            grad,
+            size,
+            tuple(ctx.input_shape),
+            tuple(expanded.stride()),
+            tuple(
+                math.prod(ctx.input_shape[i + 1 :]) for i in range(len(ctx.input_shape))
+            ),
+            BLOCK=256,
+        )
+    return grad
+
+
+class _Sum(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dtype):
+        ctx.input_shape = inp.shape
+        ctx.input_dtype = inp.dtype
+        ctx.keep_shape = [1] * inp.ndim
+        return _sum_impl(inp, dtype=dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return _sum_input_grad(ctx, grad_output), None
+
+
+def _normalize_sum_dims(inp, dim):
+    if dim is None or (isinstance(dim, (tuple, list)) and len(dim) == 0):
+        return list(range(inp.ndim))
+    dims = [dim] if isinstance(dim, int) else list(dim)
+    if any(not isinstance(d, int) for d in dims):
+        raise TypeError("sum() expects an integer or a list of integers for dim")
+    if inp.ndim == 0:
+        if any(d not in (0, -1) for d in dims):
+            raise IndexError("Dimension out of range for a scalar tensor")
+        return []
+    if len(set(dims)) != len(dims):
+        raise RuntimeError(f"dim {dims[0]} appears multiple times in the list of dims")
+    normalized = []
+    for d in dims:
+        if d < -inp.ndim or d >= inp.ndim:
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of "
+                f"[{-inp.ndim}, {inp.ndim - 1}], but got {d})"
+            )
+        normalized.append(d % inp.ndim)
+    return normalized
+
+
+class _SumDim(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim, dtype):
+        dims = _normalize_sum_dims(inp, dim)
+        ctx.input_shape = inp.shape
+        ctx.input_dtype = inp.dtype
+        ctx.keep_shape = [1 if d in dims else size for d, size in enumerate(inp.shape)]
+        return _sum_dim_impl(inp, dims, keepdim, dtype=dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return _sum_input_grad(ctx, grad_output), None, None, None
+
+
 def sum(inp, *, dtype=None):
     logger.debug("GEMS SUM")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _Sum.apply(inp, dtype)
+    return _sum_impl(inp, dtype=dtype)
+
+
+def _sum_impl(inp, *, dtype=None):
     inp = inp.contiguous()
     M = inp.numel()
+
+    if M == 0:
+        if dtype is None:
+            dtype = inp.dtype
+        out = torch.zeros([], dtype=dtype, device=inp.device)
+        return out
+
     if dtype is None:
         dtype = inp.dtype
         if dtype is torch.bool:
@@ -72,7 +189,10 @@ def sum(inp, *, dtype=None):
     mid_size = triton.cdiv(M, block_size)
     block_mid = triton.next_power_of_2(mid_size)
 
-    mid = torch.empty((mid_size,), dtype=dtype, device=inp.device)
+    # Accumulate low-precision partial sums in float32 so the second stage does
+    # not round every partial to the output dtype before the final reduction.
+    mid_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    mid = torch.empty((mid_size,), dtype=mid_dtype, device=inp.device)
     out = torch.empty([], dtype=dtype, device=inp.device)
 
     with torch_device_fn.device(inp.device):
@@ -245,7 +365,7 @@ def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
             dtype = torch.int64
 
     if dim is None:
-        result = torch.sum(inp, dtype=dtype)
+        result = _sum_impl(inp, dtype=dtype)
         if keepdim:
             result = result.reshape([1] * inp.ndim)
         return result
@@ -258,6 +378,7 @@ def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
             return torch.reshape(sum(inp, dtype=dtype), [1] * dim_num)
 
     shape = list(inp.shape)
+    dim = [dim] if isinstance(dim, int) else dim
     dim = [d % inp.ndim for d in dim]
 
     if len(dim) == 1:
@@ -327,7 +448,14 @@ def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
 
 
 def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _SumDim.apply(inp, dim, keepdim, dtype)
+    return _sum_dim_impl(inp, dim, keepdim, dtype=dtype)
+
+
+def _sum_dim_impl(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS SUM_DIM")
+    dim = _normalize_sum_dims(inp, dim)
     # support dim = 0, which are consistent with PyTorch
     if inp.numel() == 0:
         if dtype is None:

@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 import math
 from typing import Sequence
@@ -6,6 +20,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.prod import prod as generic_prod
+from flag_gems.ops.prod import prod_dim as generic_prod_dim
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -229,6 +245,8 @@ def prod_kernel_dim(
 
 def prod(inp, *, dtype=None):
     logger.debug("GEMS_MTHREADS PROD")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return generic_prod(inp, dtype=dtype)
     if dtype is None:
         dtype = inp.dtype
     if not inp.is_contiguous():
@@ -251,6 +269,8 @@ def prod(inp, *, dtype=None):
 
 def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS_MTHREADS PROD_DIM")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return generic_prod_dim(inp, dim, keepdim, dtype=dtype)
     assert dim is not None, "dim must be specified"
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     dim = dim % inp.ndim

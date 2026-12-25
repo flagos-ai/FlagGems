@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import pytest
 import torch
 
@@ -7,6 +21,7 @@ from . import base, consts, utils
 
 
 # TODO(0x45f): Fix OOM when dtypes includes COMPLEX_DTYPES (Issue #2693).
+@pytest.mark.div
 @pytest.mark.div_tensor
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -20,6 +35,7 @@ def test_div():
     bench.run()
 
 
+@pytest.mark.div_
 @pytest.mark.div_tensor_
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -54,6 +70,7 @@ def _div_mode_dtypes(rounding_mode):
     return [torch.float32] if rounding_mode == "trunc" else consts.FLOAT_DTYPES
 
 
+@pytest.mark.div
 @pytest.mark.div_tensor_mode
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -69,6 +86,7 @@ def test_div_tensor_mode(rounding_mode):
     bench.run()
 
 
+@pytest.mark.div_
 @pytest.mark.div_tensor_mode_
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -85,6 +103,7 @@ def test_div_tensor_mode_inplace(rounding_mode):
     bench.run()
 
 
+@pytest.mark.div
 @pytest.mark.div_scalar_mode
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -100,6 +119,7 @@ def test_div_scalar_mode(rounding_mode):
     bench.run()
 
 
+@pytest.mark.div_
 @pytest.mark.div_scalar_mode_
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -116,6 +136,7 @@ def test_div_scalar_mode_inplace(rounding_mode):
     bench.run()
 
 
+@pytest.mark.div_
 @pytest.mark.div_scalar_
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -135,6 +156,7 @@ def test_div_scalar_inplace():
     bench.run()
 
 
+@pytest.mark.div
 @pytest.mark.div_out
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"

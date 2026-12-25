@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 import math
 
@@ -38,6 +52,11 @@ def ones(size, *, dtype=None, layout=None, device=None, pin_memory=None):
 
     out = torch.empty(size, device=device, dtype=dtype)
     N = volume(size)
+    if N == 0:
+        # Nothing to fill; returning early also avoids BLOCK_SIZE == 0
+        # (next_power_of_2(0) == 0), which makes the tl.arange(0, BLOCK_SIZE)
+        # below un-buildable on the Ascend backend.
+        return out
     BLOCK_SIZE = triton.next_power_of_2(math.ceil(math.sqrt(N)))
     grid = (triton.cdiv(N, BLOCK_SIZE),)
     with torch_device_fn.device(device):
