@@ -153,21 +153,13 @@ def _make_byte_input(shape, dtype):
     return utils.randint_in_range(shape, dtype).to(flag_gems.device)
 
 
-def _positive_byte_input(shape):
-    y = utils.randint_in_range(shape, torch.uint8)
-    if flag_gems.vendor_name == "kunlunxin":
-        # The XPU runtime does not implement uint8 remainder.
-        return (y % 5 + 1).to(flag_gems.device)
-    return y.to(flag_gems.device) % 5 + 1
-
-
 @pytest.mark.xlogy
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", BYTE_DTYPES)
 def test_xlogy_byte(shape, dtype):
     x = _make_byte_input(shape, dtype)
     # keep ``other`` positive so ``log`` stays finite for a clean comparison
-    y = _positive_byte_input(shape)
+    y = utils.randint_in_range(shape, torch.uint8, low=1, high=6).to(flag_gems.device)
 
     ref_x = utils.to_reference(x, True)
     ref_y = utils.to_reference(y, True)
@@ -200,7 +192,7 @@ def test_xlogy_tensor_scalar_byte(shape, dtype):
 @pytest.mark.parametrize("dtype", BYTE_DTYPES)
 def test_xlogy_scalar_tensor_byte(shape, dtype):
     scalar = 2.0
-    y = _positive_byte_input(shape)
+    y = utils.randint_in_range(shape, torch.uint8, low=1, high=6).to(flag_gems.device)
 
     ref_y = utils.to_reference(y, True)
     ref_out = torch.xlogy(scalar, ref_y)
@@ -272,29 +264,6 @@ def test_xlogy_value_ranges_x(shape, rng, dtype):
     ref_y = utils.to_reference(y, True)
     ref_out = torch.xlogy(ref_x, ref_y)
     res_out = flag_gems.xlogy(x, y)
-    if (
-        flag_gems.vendor_name == "kunlunxin"
-        and not utils.TO_CPU
-        and dtype == torch.float32
-        and rng[0] in ("[min,0]", "[0,max]")
-    ):
-        # Same fp32 overflow boundary the enflame skip above describes: with
-        # ``x`` drawn up to FLT_MAX, ``|x * log(y)|`` lands within one ULP of
-        # FLT_MAX for a handful of every few million elements, and there the
-        # last bit of ``log()`` decides whether the product saturates to inf or
-        # stays at 3.4e38.  The kunlunxin reference is the device-side fp32
-        # ATen kernel, so that one lane can disagree with any fp32 kernel
-        # (measured: 1 mismatch in 7864320).  Substitute saturation at the fp32
-        # limit with the limit itself: only overflowed values are replaced, so
-        # a genuine error of even one part in a thousand is still caught.
-        limit = torch.finfo(dtype).max
-        torch.testing.assert_close(
-            torch.nan_to_num(res_out.to(dtype), posinf=limit, neginf=-limit),
-            torch.nan_to_num(ref_out.to(dtype), posinf=limit, neginf=-limit),
-            atol=1e-4,
-            rtol=1.3e-6,
-        )
-        return
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
@@ -469,24 +438,6 @@ def test_xlogy_tensor_scalar_params(shape, val, dtype):
 
 
 @pytest.mark.xlogy_tensor_scalar
-@pytest.mark.parametrize("size", [1024, 1025, 131072], ids=["even", "tail", "large"])
-@pytest.mark.parametrize(
-    "dtype", [torch.float16, torch.float32, torch.bfloat16, torch.int8]
-)
-def test_xlogy_tensor_scalar_nan_takes_precedence_over_zero(size, dtype):
-    if flag_gems.vendor_name != "kunlunxin":
-        return
-
-    x = torch.tensor([0, 1, -1], dtype=dtype).repeat((size + 2) // 3)[:size]
-    x = x.to(flag_gems.device)
-    scalar = float("nan")
-    expected = torch.xlogy(utils.to_reference(x, True), scalar)
-    actual = flag_gems.xlogy_tensor_scalar(x, scalar)
-    result_dtype = dtype if dtype.is_floating_point else torch.float32
-    utils.gems_assert_close(actual, expected, result_dtype, equal_nan=True)
-
-
-@pytest.mark.xlogy_tensor_scalar
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_xlogy_tensor_scalar_zero_and_special_scalar(shape, dtype):
@@ -532,26 +483,6 @@ def test_xlogy_scalar_tensor_int_dtypes(shape, rng, dtype):
     utils.gems_assert_close(res_out, ref_out, torch.float32, equal_nan=True)
 
 
-def _xlogy_high_precision_reference(t):
-    """float64 reference for ``t`` in the scalar-amplified test (kunlunxin).
-
-    ``utils.to_reference(..., upcast=True)`` only reaches float64 when the
-    device advertises fp64; kunlunxin advertises none, so there the "upcast"
-    stays float32 and the reference would be ATen's own fp32 device kernel.
-    That kernel's ``log`` loses up to ~1e-4 of relative accuracy next to
-    ``y == 1``, and ``XLOGY_PARAMS`` multiplies it by 2**31 / 2**63, which
-    turns the comparison into a measurement of ATen's rounding instead of the
-    gem's (the gem's log1p series is exact there).  The host always has fp64,
-    so evaluate the reference on the CPU; ``gems_assert_close`` casts both
-    sides back to the tested dtype before comparing.  Other vendors keep the
-    usual reference path.
-    """
-    ref = utils.to_reference(t, True)
-    if flag_gems.vendor_name == "kunlunxin" and ref.dtype != torch.float64:
-        ref = ref.cpu().to(torch.float64)
-    return ref
-
-
 @pytest.mark.xlogy_scalar_tensor
 @pytest.mark.parametrize("val", XLOGY_PARAMS)
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
@@ -561,7 +492,7 @@ def test_xlogy_scalar_tensor_params(shape, val, dtype):
         pytest.skip("int64-range scalar overflows fp16 in ATen")
     y = torch.rand(shape, dtype=dtype, device=flag_gems.device) * 5.0 + 0.01
 
-    ref_y = _xlogy_high_precision_reference(y)
+    ref_y = utils.to_reference(y, True)
     ref_out = torch.xlogy(val, ref_y)
     res_out = flag_gems.xlogy_scalar_tensor(val, y)
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)

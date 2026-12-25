@@ -245,19 +245,6 @@ def xlogy_tensor_scalar_ptr_kernel_unmasked(
 
 
 @triton.jit
-def _scalar_log(y, PRECISE: tl.constexpr):
-    # XPU log loses relative accuracy near one. On |d| <= 1/16 the
-    # subtraction is exact and the log1p series through d**6 suffices.
-    if PRECISE:
-        d = y - 1.0
-        p = 0.2 - d * (1.0 / 6.0)
-        p = 1.0 / 3.0 + d * (-0.25 + d * p)
-        near = d + d * d * (-0.5 + d * p)
-        return tl.where(tl.abs(d) <= 0.0625, near, tl.log(y))
-    return tl.log(y)
-
-
-@triton.jit
 def xlogy_scalar_tensor_kernel(
     y_ptr,
     out_ptr,
@@ -265,20 +252,20 @@ def xlogy_scalar_tensor_kernel(
     x_val,
     BLOCK_SIZE: tl.constexpr,
     EXACT: tl.constexpr,
-    PRECISE: tl.constexpr,
 ):
     pid = ext.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offset < n_elements
     y = tl.load(y_ptr + offset, mask=mask, other=1).to(tl.float32)
     x = x_val.to(tl.float32)
-    prod = x * _scalar_log(y, PRECISE)
     if EXACT:
+        prod = x * tl.log(y)
         res = tl.where(x == 0.0, 0.0, prod)
         res = tl.where(y != y, prod, res)
+        tl.store(out_ptr + offset, res.to(out_ptr.dtype.element_ty), mask=mask)
     else:
-        res = prod
-    tl.store(out_ptr + offset, res.to(out_ptr.dtype.element_ty), mask=mask)
+        res = x * tl.log(y)
+        tl.store(out_ptr + offset, res.to(out_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit
@@ -288,19 +275,19 @@ def xlogy_scalar_tensor_kernel_unmasked(
     x_val,
     BLOCK_SIZE: tl.constexpr,
     EXACT: tl.constexpr,
-    PRECISE: tl.constexpr,
 ):
     pid = ext.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     y = tl.load(y_ptr + offset).to(tl.float32)
     x = x_val.to(tl.float32)
-    prod = x * _scalar_log(y, PRECISE)
     if EXACT:
+        prod = x * tl.log(y)
         res = tl.where(x == 0.0, 0.0, prod)
         res = tl.where(y != y, prod, res)
+        tl.store(out_ptr + offset, res.to(out_ptr.dtype.element_ty))
     else:
-        res = prod
-    tl.store(out_ptr + offset, res.to(out_ptr.dtype.element_ty))
+        res = x * tl.log(y)
+        tl.store(out_ptr + offset, res.to(out_ptr.dtype.element_ty))
 
 
 @triton.jit
@@ -505,7 +492,6 @@ def _launch_scalar_tensor(y, out, x_val):
     x_val = float(x_val)
     block_size, num_warps, masked = _pick_block(n_elements)
     exact = _exact_scalar_tensor(n_elements, x_val)
-    precise = y.dtype == torch.float32 and abs(x_val) >= 1024.0
     if masked:
         grid = (triton.cdiv(n_elements, block_size),)
         xlogy_scalar_tensor_kernel[grid](
@@ -515,7 +501,6 @@ def _launch_scalar_tensor(y, out, x_val):
             x_val,
             BLOCK_SIZE=block_size,
             EXACT=exact,
-            PRECISE=precise,
             num_warps=num_warps,
             unroll_num=UNROLL_NUM,
             buffer_size_limit=BUFFER_SIZE_LIMIT,
@@ -529,7 +514,6 @@ def _launch_scalar_tensor(y, out, x_val):
             x_val,
             BLOCK_SIZE=block_size,
             EXACT=exact,
-            PRECISE=precise,
             num_warps=num_warps,
             unroll_num=UNROLL_NUM,
             buffer_size_limit=BUFFER_SIZE_LIMIT,
@@ -689,8 +673,7 @@ def xlogy_tensor_scalar(self, other):
     x = self if self.is_contiguous() else self.contiguous()
     if isinstance(other, torch.Tensor):
         other = other.item()
-    _, result_dtype = type_promotion(x, other, type_promotion=_PROMOTION)
-    return _xlogy_ts_run(x, other, result_dtype)
+    return _xlogy_ts_run(x, other)
 
 
 def xlogy_tensor_scalar_out(self, other, out):
@@ -764,9 +747,7 @@ def _xlogy_ts_masked(
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_elements
     x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    prod = x * tl.log(y_val)
-    r = tl.where(x == 0.0, 0.0, prod)
-    r = tl.where(y_val != y_val, prod, r)
+    r = tl.where(x == 0.0, 0.0, x * tl.log(y_val))
     tl.store(o_ptr + offs, r.to(o_ptr.dtype.element_ty), mask=mask)
 
 
@@ -796,10 +777,7 @@ def _xlogy_ts_even(
     else:
         xf = x.to(tl.float32)
         if ZERO_SEL:
-            prod = xf * lb
-            r = tl.where(xf == 0.0, 0.0, prod)
-            r = tl.where(y_val != y_val, prod, r)
-            r = r.to(o_ptr.dtype.element_ty)
+            r = tl.where(xf == 0.0, 0.0, xf * lb).to(o_ptr.dtype.element_ty)
         else:
             r = (xf * lb).to(o_ptr.dtype.element_ty)
     tl.store(o_ptr + offs, r)
@@ -829,8 +807,8 @@ _XLOGY_TS_SMALL_BYTES = 2048
 _XLOGY_TS_INF = float("inf")
 
 
-def _xlogy_ts_run(x, other, result_dtype):
-    out = torch.empty_like(x, dtype=result_dtype)
+def _xlogy_ts_run(x, other):
+    out = torch.empty_like(x)
     n = x.numel()
     if n == 0:
         return out
