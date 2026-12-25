@@ -24,7 +24,7 @@ from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 
 logger = logging.getLogger(__name__)
 
-_ASCEND_MAX_GRID_X = 65535
+_PAD_MAX_GRID_X = 65535
 
 
 # --------------------------- padding wrapper genration -----------------------------------
@@ -173,9 +173,9 @@ def generate_destination_passing_padding_wrapper(
             code.writeline("return out0")
         code.writeline("tiles = triton.cdiv(out0.numel(), BLOCK_SIZE)")
         code.writeline("launch_tiles = tiles")
-        code.writeline("if in0.device.type == 'npu':")
+        code.writeline("if in0.device.type in ('npu', 'gcu'):")
         with code.indent():
-            code.writeline(f"launch_tiles = min(tiles, {_ASCEND_MAX_GRID_X})")
+            code.writeline(f"launch_tiles = min(tiles, {_PAD_MAX_GRID_X})")
         code.writeline("x_shape = in0.shape")
         code.writeline("in_strides0 = in0.stride()")
         code.writeline("out_strides = out0.stride()")
@@ -213,8 +213,8 @@ def generate_destination_passing_padding_wrapper(
         # launch kernel
         code.writeline("with torch_device_fn.device(in0.device):")
         with code.indent():
-            # Keep the tuned tile shape. Large Ascend outputs need more
-            # tiles than a single launch can represent; launch disjoint ranges.
+            # Ascend and GCU have a bounded grid.x. Keep the tuned tile
+            # shape and launch disjoint ranges for larger outputs.
             code.writeline("for tile_start in range(0, tiles, launch_tiles):")
             with code.indent():
                 code.writeline("grid = (min(launch_tiles, tiles - tile_start), 1, 1)")

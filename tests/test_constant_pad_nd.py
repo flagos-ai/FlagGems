@@ -22,6 +22,7 @@ from .accuracy_utils import (
     POINTWISE_SHAPES,
     fp64_is_supported,
     gems_assert_equal,
+    int64_is_supported,
     to_reference,
 )
 
@@ -174,3 +175,58 @@ def test_wide_integer_padding_strided_legal_crop(method, pads):
     actual = getattr(flag_gems, method)(src_dev.T, pads, value=value)
     gems_assert_equal(actual.cpu(), expected)
     gems_assert_equal(src_dev.cpu(), backing)
+
+
+@pytest.mark.constant_pad_nd
+@pytest.mark.pad
+@pytest.mark.parametrize("method", ["constant_pad_nd", "pad"])
+@pytest.mark.parametrize(
+    "shape,pads",
+    [
+        ((2, 3), (1, 2)),
+        ((3, 4), (-1, 2)),
+        ((2, 2, 3, 4), (1, 2, 0, 1, -1, 1, 0, 0)),
+        ((0,), (1, 2)),
+        ((3, 4), (0, 0)),
+    ],
+)
+@pytest.mark.parametrize(
+    "dtype,value",
+    [
+        (torch.int32, 2**24 + 1),
+        (torch.bool, True),
+        pytest.param(
+            torch.int64,
+            2**53 + 1,
+            marks=pytest.mark.skipif(not int64_is_supported, reason="requires INT64"),
+        ),
+        pytest.param(
+            torch.int64,
+            -(2**53 + 1),
+            marks=pytest.mark.skipif(not int64_is_supported, reason="requires INT64"),
+        ),
+        pytest.param(
+            torch.float64,
+            1 + 2**-40,
+            marks=pytest.mark.skipif(not fp64_is_supported, reason="requires FP64"),
+        ),
+        pytest.param(
+            torch.float64,
+            -0.0,
+            marks=pytest.mark.skipif(not fp64_is_supported, reason="requires FP64"),
+        ),
+    ],
+)
+def test_registered_padding_scalar_payload(method, shape, pads, dtype, value):
+    source = torch.arange(torch.Size(shape).numel()).reshape(shape).to(dtype)
+    expected = torch.constant_pad_nd(source, pads, value)
+    x = source.to(flag_gems.device)
+    actual = getattr(flag_gems, method)(x, pads, value=value)
+    assert actual.shape == expected.shape and actual.dtype == dtype
+    if dtype == torch.float64:
+        gems_assert_equal(actual.cpu().view(torch.int64), expected.view(torch.int64))
+    else:
+        gems_assert_equal(actual.cpu(), expected)
+    gems_assert_equal(x.cpu(), source)
+    if x.numel() and actual.numel():
+        assert actual.untyped_storage().data_ptr() != x.untyped_storage().data_ptr()

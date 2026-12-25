@@ -555,7 +555,9 @@ def _constant_pad_int64(self, pad, value):
         if length != self.size(axis):
             self = self.narrow(axis, start, length)
     if not any(positive_pads):
-        return self.clone(memory_format=torch.contiguous_format)
+        from flag_gems import clone
+
+        return clone(self, memory_format=torch.contiguous_format)
 
     # The shared masked-load kernel does not preserve int64 fills on XPU.
     # Keep the Scalar intact across fill_ and copy the cropped interior.
