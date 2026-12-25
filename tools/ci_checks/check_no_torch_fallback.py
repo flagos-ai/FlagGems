@@ -20,8 +20,8 @@ Flags calls to torch compute APIs (torch.<op>, torch.nn.functional.*,
 torch._refs.*, torch.ops.aten.*) under src/flag_gems/{ops,fused,experimental_ops}
 and the vendor ops/fused/fla directories. Memory/creation/metadata and view
 helpers are allowed, as is concatenation as a layout-copy exception. A line may
-opt out with a trailing '# allow-torch-compute' comment, which reviewers should
-question.
+opt out with a trailing '# allow-torch-compute' comment, except for any call
+under torch._refs.
 """
 
 from __future__ import annotations
@@ -169,10 +169,11 @@ ALLOWED_QUALIFIED_TORCH_CALLS = {
     # it does not perform tensor computation.
     "torch.autograd.graph.increment_version",
 }
-FORBIDDEN_TORCH_NAMESPACES = ("torch.nn.functional", "torch._refs")
+TORCH_REFS_NAMESPACE = "torch._refs"
+FORBIDDEN_TORCH_NAMESPACES = ("torch.nn.functional", TORCH_REFS_NAMESPACE)
 PRAGMA = "allow-torch-compute"
-CORE_DIRS = ("ops", "deprecated", "experimental_ops")
-VENDOR_SUBDIRS = ("ops", "deprecated", "fla")
+CORE_DIRS = ("ops", "fused", "deprecated", "experimental_ops")
+VENDOR_SUBDIRS = ("ops", "fused", "deprecated", "fla")
 
 # Per-file exemptions for torch compute calls that dispatch to a vendor-native
 # kernel rather than falling back to CPU/CUDA.  Key: path suffix (posix);
@@ -191,10 +192,13 @@ def dotted(node: ast.AST) -> str | None:
     return None
 
 
+def in_namespace(name: str, namespace: str) -> bool:
+    return name == namespace or name.startswith(f"{namespace}.")
+
+
 def is_forbidden_namespace(name: str) -> bool:
     return any(
-        name == namespace or name.startswith(f"{namespace}.")
-        for namespace in FORBIDDEN_TORCH_NAMESPACES
+        in_namespace(name, namespace) for namespace in FORBIDDEN_TORCH_NAMESPACES
     )
 
 
@@ -215,9 +219,7 @@ def compute_aliases(tree: ast.AST) -> dict[str, str]:
     return aliases
 
 
-def classify(name: str, aliases: dict[str, str]) -> bool:
-    root, separator, suffix = name.partition(".")
-    name = aliases.get(root, root) + separator + suffix
+def classify(name: str) -> bool:
     if is_forbidden_namespace(name):
         return True
     parts = name.split(".")
@@ -271,16 +273,20 @@ def check_file(path: Path, only_lines: set[int] | None = None) -> list[str]:
     )
     found = []
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
+        if not isinstance(node, ast.Call) or (
+            only_lines is not None and node.lineno not in only_lines
+        ):
             continue
         name = dotted(node.func)
-        if not name or not classify(name, aliases):
+        if not name:
             continue
-        if name in file_allowed:
+        root, separator, suffix = name.partition(".")
+        qualified = aliases.get(root, root) + separator + suffix
+        if not classify(qualified):
             continue
-        if PRAGMA in lines[node.lineno - 1]:
-            continue
-        if only_lines is not None and node.lineno not in only_lines:
+        if not in_namespace(qualified, TORCH_REFS_NAMESPACE) and (
+            name in file_allowed or PRAGMA in lines[node.lineno - 1]
+        ):
             continue
         found.append(f"{path}:{node.lineno}: forbidden torch compute call {name}()")
     return found

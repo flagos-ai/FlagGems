@@ -1,6 +1,11 @@
 import pytest
 
-from tools.ci_checks.check_no_torch_fallback import check_file
+from tools.ci_checks.check_no_torch_fallback import (
+    FILE_ALLOWLIST,
+    check_file,
+    default_files,
+    in_scope,
+)
 
 
 @pytest.mark.parametrize(
@@ -40,6 +45,7 @@ def test_allowed_layout_calls(tmp_path, name):
         "torch.add",
         "torch._refs.sin",
         "torch._refs.empty_like",
+        "torch._refs._conversions._to_copy",
         "torch._refs.nn.functional.relu",
         "torch.nn.functional.unfold",
         "torch.ops.aten.view_copy.default",
@@ -82,3 +88,29 @@ def test_unrelated_ref_alias_and_torch_metadata_remain_allowed(tmp_path):
         encoding="utf-8",
     )
     assert check_file(path) == []
+
+
+def test_torch_refs_cannot_be_exempted(tmp_path, monkeypatch):
+    path = tmp_path / "op.py"
+    path.write_text(
+        "from torch._refs import empty_like as allocate\n"
+        "allocate()  # allow-torch-compute\n"
+        "torch._refs.sin()\n"
+        "torch.sin()  # allow-torch-compute\n"
+        "torch.cos()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setitem(FILE_ALLOWLIST, "op.py", {"torch._refs.sin", "torch.cos"})
+    assert check_file(path) == [
+        f"{path}:2: forbidden torch compute call allocate()",
+        f"{path}:3: forbidden torch compute call torch._refs.sin()",
+    ]
+
+
+@pytest.mark.parametrize("operator_dir", ["fused", "runtime/backend/_vendor/fused"])
+def test_fused_operator_files_are_checked(tmp_path, operator_dir):
+    path = tmp_path / "src" / "flag_gems" / operator_dir / "op.py"
+    path.parent.mkdir(parents=True)
+    path.touch()
+    assert in_scope(path)
+    assert default_files(tmp_path) == [path]

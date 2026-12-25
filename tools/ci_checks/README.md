@@ -67,8 +67,10 @@ python tools/ci_checks/check_operators_yaml.py --all
 
 ## Pre-commit Integration
 
-The no-Torch-compute check also rejects `torch._refs` calls in operator code,
-including calls through imports or aliases. The PR check applies to added lines.
+The no-Torch-compute check rejects calls to all `torch._refs` APIs and their
+submodules in operator code, including calls through imports or aliases.
+Neither `# allow-torch-compute` nor per-file exemptions allow these calls.
+The PR check applies to added lines.
 
 Two checks run as local pre-commit hooks:
 
