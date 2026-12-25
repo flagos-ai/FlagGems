@@ -244,13 +244,17 @@ def _pick_tiles(M, N):
         block_m = 1
     power_n = triton.next_power_of_2(N)
     # Keep BLOCK_M * BLOCK_N within the measured 8192-lane budget while
-    # allowing a single row to use a wide tile. Narrow (<32 lane) masked tiles
-    # miscompile the three-counter loop on this XPU, so keep at least 32 lanes.
-    block_n = min(max(power_n, 32), max(_MAX_BLOCK_N, 8192 // block_m), 4096)
+    # allowing a single row to use a wide tile. Narrow masked tiles are
+    # unstable on this XPU: under 32 lanes the three-counter loop miscompiles,
+    # and the [BLOCK_M=8, BLOCK_N=32] masked tile intermittently raises an
+    # unspecified launch failure (error 719). Keeping at least 64 lanes avoids
+    # both; [1, 64], [8, 64] and [32, 64] masked tiles each ran 1000 launches
+    # without a fault.
+    block_n = min(max(power_n, 64), max(_MAX_BLOCK_N, 8192 // block_m), 4096)
     if N % block_n != 0 and block_m > 8:
         # The masked path is fastest at 8 rows on this XPU.
         block_m = 8
-        block_n = min(max(power_n, 32), max(_MAX_BLOCK_N, 8192 // block_m), 4096)
+        block_n = min(max(power_n, 64), max(_MAX_BLOCK_N, 8192 // block_m), 4096)
     need_mask = (M % block_m != 0) or (N % block_n != 0)
     return block_m, block_n, need_mask
 
