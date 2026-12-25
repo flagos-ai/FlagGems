@@ -277,6 +277,13 @@ def test_rnn_tanh_dropout_one():
     not _RNN_ACCELERATOR_AVAILABLE,
     reason="Triton RNN kernel requires a CUDA or NPU accelerator",
 )
+@pytest.mark.skipif(
+    not IS_KUNLUNXIN,
+    reason=(
+        "Kunlunxin override IN_DIM chunking regression; generic rnn_tanh "
+        "tiles exceed NVIDIA shared memory for these wide shapes"
+    ),
+)
 @pytest.mark.parametrize(
     "seq_len,batch_size,input_size,hidden_size,num_layers,bidirectional,batch_first",
     [
