@@ -309,6 +309,13 @@ def std(x, dim=None, *, correction=None, keepdim=False):
     """
     logger.debug("GEMS STD")
     check_variance_dtype(x.dtype, "std")
+    if x.ndim == 0 and dim is not None:
+        # A scalar accepts axes 0 and -1 but has no physical dimension.
+        # Reuse the checked backend std_mean rather than normalizing modulo 0.
+        from flag_gems import std_mean_correction
+
+        return std_mean_correction(x, dim, correction=correction, keepdim=keepdim)[0]
+
     effective_correction = 1.0 if correction is None else float(correction)
     dims = normalize_dims(x, dim)
     shape = [1 if d in dims else size for d, size in enumerate(x.shape)]

@@ -16,30 +16,36 @@
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cann import libdevice
+
+from flag_gems.ops.acosh import AcoshFunction
+from flag_gems.utils import pointwise_dynamic
 
 
 @triton.jit
-def _acosh_kernel(A_ptr, out_ptr, N, BLOCK_SIZE: tl.constexpr):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offs < N
-    x = tl.load(A_ptr + offs, mask=mask).to(tl.float32)
-    # acosh(x) = log(x + sqrt(x-1)*sqrt(x+1)), overflow-safe form
-    res = tl.log(x + tl.sqrt(x - 1.0) * tl.sqrt(x + 1.0))
-    tl.store(out_ptr + offs, res.to(out_ptr.dtype.element_ty), mask=mask)
+def acosh_value(value):
+    value = value.to(tl.float32)
+    distance = value - 1.0
+    radicand = tl.sqrt(distance) * tl.sqrt(value + 1.0)
+    result = libdevice.log1p(distance + radicand)
+    large_result = tl.log(value) + 0.6931471805599453
+    result = tl.where(value > 1.0e19, large_result, result)
+    return tl.where(value >= 1.0, result, float("nan"))
+
+
+_acosh_pointwise = pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])(
+    acosh_value
+)
+
+
+class _AscendAcoshFunction(AcoshFunction):
+    @staticmethod
+    def forward(ctx, inp):
+        ctx.save_for_backward(inp)
+        return _acosh_pointwise(inp)
 
 
 def acosh(A):
-    out = torch.empty_like(A)
-    N = A.numel()
-    if N == 0:
-        return out
-    A_flat = A.reshape(-1)
-    out_flat = out.reshape(-1)
-    if N <= 16384:
-        BLOCK_SIZE = 1024
-    else:
-        BLOCK_SIZE = 8192
-    grid = (triton.cdiv(N, BLOCK_SIZE),)
-    _acosh_kernel[grid](A_flat, out_flat, N, BLOCK_SIZE=BLOCK_SIZE)
-    return out
+    if torch.is_grad_enabled() and A.requires_grad and not A.is_complex():
+        return _AscendAcoshFunction.apply(A)
+    return _acosh_pointwise(A)

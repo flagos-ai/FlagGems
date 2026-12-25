@@ -237,3 +237,23 @@ def test_std_preserves_nonfinite_variance_for_dim_correction(layout):
     ref = torch.std(source, dim=dim, correction=3)
     got = flag_gems.std(source.to(flag_gems.device), dim=dim, correction=3)
     utils.gems_assert_equal(got, ref, equal_nan=True)
+
+
+@pytest.mark.std
+@pytest.mark.parametrize("dim", [0, -1])
+@pytest.mark.parametrize("keepdim", [True, False])
+@pytest.mark.parametrize("correction", [0, None], ids=["biased", "default"])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+def test_std_scalar_explicit_dim(dim, keepdim, correction, dtype):
+    inp = torch.tensor(3.25, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+    kwargs = {} if correction is None else {"correction": correction}
+
+    res_out = flag_gems.std(inp, dim=dim, keepdim=keepdim, **kwargs)
+    ref_out = torch.std(ref_inp, dim=dim, keepdim=keepdim, **kwargs)
+
+    assert res_out.shape == ref_out.shape == torch.Size([])
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)

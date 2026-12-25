@@ -117,7 +117,7 @@ def test_clamp_max_int8_overflow_scalar():
             flag_gems.clamp_max(inp, 200)
         return
     with pytest.raises(RuntimeError):
-        torch.clamp_max(inp, 200)
+        torch.clamp_max(inp.cpu() if flag_gems.vendor_name == "ascend" else inp, 200)
     with pytest.raises(RuntimeError):
         flag_gems.clamp_max(inp, 200)
 
@@ -132,7 +132,7 @@ def test_clamp_max_uint8_overflow_scalar():
             flag_gems.clamp_max(inp, -256)
         return
     with pytest.raises(RuntimeError):
-        torch.clamp_max(inp, -256)
+        torch.clamp_max(inp.cpu() if flag_gems.vendor_name == "ascend" else inp, -256)
     with pytest.raises(RuntimeError):
         flag_gems.clamp_max(inp, -256)
 
