@@ -67,7 +67,9 @@ def hardtanh_kernel_unmasked(
 
 
 def _launch(x, out, min_val, max_val):
-    n = out.numel()
+    # The launch size is the input length; ``out`` is validated/resized to
+    # match ``x`` by the caller before reaching the kernel.
+    n = x.numel()
     if n == 0:
         return
     block, warps, masked = _pick_block(n)
@@ -110,5 +112,27 @@ def hardtanh_out(A, min_val=-1.0, max_val=1.0, *, out=None):
     logger.debug("GEMS_KUNLUNXIN HARDTANH_OUT")
     if out is None:
         return hardtanh(A, min_val, max_val)
-    _launch(A.contiguous(), out, min_val, max_val)
+    if out.device != A.device:
+        raise RuntimeError(
+            f"hardtanh.out: expected out on {A.device}, but got {out.device}"
+        )
+    if out.dtype != A.dtype:
+        raise RuntimeError(
+            f"hardtanh.out: Found dtype {out.dtype} but expected {A.dtype}"
+        )
+    # Match ATen's resize_output contract: a mismatched output (larger,
+    # smaller, differently shaped or empty) is resized to the input shape
+    # before the kernel runs, so reads/writes can never run past either end.
+    if out.shape != A.shape:
+        out.resize_(A.shape)
+    x = A.contiguous()
+    if out.is_contiguous():
+        _launch(x, out, min_val, max_val)
+    else:
+        # The flat kernel writes linearly, so stage non-contiguous outputs in
+        # a contiguous buffer and scatter through copy_, which honours
+        # ``out``'s strides and leaves unrelated storage elements untouched.
+        staged = torch.empty(x.shape, dtype=out.dtype, device=out.device)
+        _launch(x, staged, min_val, max_val)
+        out.copy_(staged)
     return out
