@@ -85,6 +85,18 @@ def arctanh_out(x, out):
     _check_float_dtype(out.dtype)
     if x.shape != out.shape:
         raise RuntimeError("arctanh_out: input and out shapes must match")
+    n = out.numel()
+    if n == 0:
+        return out
     x_contig = x.contiguous()
-    _launch(x_contig, out, out.numel())
+    if out.is_contiguous():
+        _launch(x_contig, out, n)
+    else:
+        # The kernel stores at flat offsets, so a non-contiguous out view
+        # (e.g. buffer[::2]) would write through out.data_ptr() as if it were
+        # dense and corrupt unrelated storage. Compute into a contiguous
+        # temporary and copy it back through the strided view instead.
+        tmp = torch.empty(out.shape, dtype=out.dtype, device=out.device)
+        _launch(x_contig, tmp, n)
+        out.copy_(tmp)
     return out

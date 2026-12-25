@@ -82,6 +82,34 @@ def test_arctanh_out(shape, dtype):
     utils.gems_assert_close(out, ref_out, dtype)
 
 
+@pytest.mark.arctanh_out
+@pytest.mark.parametrize("shape", list(utils.POINTWISE_NONCONTIG_SHAPES) + [(256,)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_arctanh_out_noncontiguous(shape, dtype):
+    # Regression: out= must honour a strided output view such as buffer[::2]
+    # instead of writing it as dense flat storage (which would corrupt the
+    # interleaved elements of the underlying buffer).
+    inp = torch.empty(shape, dtype=dtype, device=flag_gems.device).uniform_(-0.99, 0.99)
+    if IS_KUNLUNXIN:
+        ref_inp = utils.to_reference(inp).cpu()
+    else:
+        ref_inp = utils.to_reference(inp)
+    ref_out = torch.arctanh(ref_inp)
+
+    sentinel = 7.0
+    storage_shape = (2 * shape[0],) + tuple(shape[1:])
+    buffer = torch.full(storage_shape, sentinel, dtype=dtype, device=flag_gems.device)
+    out = buffer[::2]
+    assert not out.is_contiguous()
+
+    res = flag_gems.arctanh_out(inp, out=out)
+
+    assert res is out
+    utils.gems_assert_close(out, ref_out, dtype)
+    expected_gap = torch.full(shape, sentinel, dtype=dtype)
+    utils.gems_assert_equal(buffer[1::2], expected_gap)
+
+
 @pytest.mark.arctanh
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
