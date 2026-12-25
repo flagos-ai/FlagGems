@@ -358,6 +358,111 @@ def derive_operators(changed_files: list[str], all_operators: dict) -> list[str]
     return real_ops
 
 
+def registry_entries(statements: list[ast.stmt], guards: tuple[str, ...] = ()):
+    """Read ATen entries and their guards without importing torch."""
+    for node in statements:
+        if isinstance(node, ast.If):
+            condition = ast.dump(node.test)
+            yield from registry_entries(node.body, (*guards, condition))
+            yield from registry_entries(node.orelse, (*guards, f"not {condition}"))
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AugAssign):
+            targets = [node.target]
+        else:
+            continue
+        if not any(
+            isinstance(target, ast.Name) and target.id == "_FULL_CONFIG"
+            for target in targets
+        ):
+            continue
+        value = node.value.right if isinstance(node.value, ast.BinOp) else node.value
+        if not isinstance(value, (ast.List, ast.Tuple)):
+            continue
+        for entry in value.elts:
+            if not isinstance(entry, (ast.List, ast.Tuple)) or len(entry.elts) < 2:
+                continue
+            schema, implementation = entry.elts[:2]
+            if isinstance(schema, ast.Constant) and isinstance(schema.value, str):
+                name = (
+                    implementation.id
+                    if isinstance(implementation, ast.Name)
+                    else getattr(implementation, "attr", "")
+                )
+                yield schema.value, name, ast.dump(entry), guards
+
+
+def ascend_pr_selection(
+    changed_files: list[str],
+    base: str,
+    operators: dict[str, dict],
+    ascend_labeled: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Select Ascend inputs without forwarding another vendor's implementation."""
+    files = {
+        path
+        for path in changed_files
+        if Path(path).is_file()
+        and (
+            path in (INIT_FILE, "src/flag_gems/runtime/op_registrar.py")
+            or OPS_FILE_RE.fullmatch(path)
+            or (
+                TEST_FILE_RE.fullmatch(path)
+                and not path.startswith("tests/deprecated/")
+                and path != "tests/test_quant.py"
+            )
+        )
+    }
+    if not files:
+        return [], []
+
+    files.update(
+        path
+        for path in changed_files
+        if Path(path).is_file()
+        and (
+            (
+                path.startswith("src/flag_gems/runtime/backend/_ascend/")
+                and BACKEND_OPS_FILE_RE.fullmatch(path)
+            )
+            or (ascend_labeled and path.startswith("benchmark/test"))
+        )
+    )
+    op_ids = set(operators)
+    markers = set()
+    affected_schemas = set()
+    for path in files:
+        match = OPS_FILE_RE.fullmatch(path)
+        if match:
+            for op_id in resolve_impl_operators(match.group(1), path, operators):
+                affected_schemas.update(operators.get(op_id, {}).get("for", []))
+    if INIT_FILE in files:
+        original = subprocess.check_output(
+            ["git", "show", f"{base}:{INIT_FILE}"], text=True
+        )
+        changed = set(registry_entries(ast.parse(original).body)) ^ set(
+            registry_entries(
+                ast.parse(Path(INIT_FILE).read_text(encoding="utf-8")).body
+            )
+        )
+        if changed:
+            declared = declared_markers()
+            for schema, implementation, _, _ in changed:
+                affected_schemas.add(schema)
+                for name in (implementation, schema.split(".", 1)[0]):
+                    marker = expected_marker(name, op_ids)
+                    if marker in declared:
+                        markers.add(marker)
+                        break
+    if affected_schemas:
+        for op_id, metadata in operators.items():
+            if op_id.endswith("_backward") and affected_schemas.intersection(
+                metadata.get("for", [])
+            ):
+                markers.add(expected_marker(op_id, op_ids))
+    return sorted(files), sorted(markers)
+
+
 def set_output(name: str, value: str):
     """Set a GitHub Actions output variable."""
     output_file = os.environ.get("GITHUB_OUTPUT")
@@ -397,6 +502,11 @@ def main():
         "with no diagnostics. Intended for shell consumption. Markers follow "
         "the #6359 convention (e.g. _pad_enum -> pad_enum).",
     )
+    parser.add_argument(
+        "--ascend-pr",
+        action="store_true",
+        help="Emit files and registration markers for targeted Ascend PR tests.",
+    )
     args = parser.parse_args()
 
     if args.changed_files:
@@ -408,6 +518,21 @@ def main():
 
     all_operators = load_operators_yaml()
     all_op_ids = set(all_operators)
+    if args.ascend_pr:
+        if not args.base:
+            parser.error("--ascend-pr requires --base for the registration diff")
+        files, markers = ascend_pr_selection(
+            changed_files,
+            args.base,
+            all_operators,
+            ascend_labeled=os.environ.get("ASCEND_LABELED") == "true",
+        )
+        print(f"Ascend PR files: {' '.join(files)}")
+        print(f"Ascend PR additional markers: {' '.join(markers)}")
+        set_output("files", " ".join(files))
+        set_output("markers", " ".join(markers))
+        return
+
     changed_ops = derive_operators(changed_files, all_operators)
 
     if args.ops_only:

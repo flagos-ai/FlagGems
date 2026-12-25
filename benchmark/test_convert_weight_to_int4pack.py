@@ -24,6 +24,10 @@ CONVERT_WEIGHT_SHAPES = [
 INNER_K_TILES = (2, 4, 8)
 
 
+def _kunlunxin_base(x, inner_k_tiles):
+    return ((x[:, 1::2] << 4) | x[:, 0::2]).to(torch.uint8)
+
+
 def _convert_weight_input_fn(shape, device):
     """Yield paired inputs for native and gems from one int4 weight source.
 
@@ -73,7 +77,9 @@ class ConvertWeightBenchmark(base.Benchmark):
             # Honor the skip_native marker: on vendors whose torch stack has no
             # PrivateUse1 kernel for aten::_convert_weight_to_int4pack the native
             # baseline cannot be timed, so only the gems leg is measured.
-            if "latency_base" in self.to_bench_metrics and not Config.skip_native:
+            if flag_gems.vendor_name == "kunlunxin":
+                metric.latency_base = self.get_latency(_kunlunxin_base, *gems_args)
+            elif "latency_base" in self.to_bench_metrics and not Config.skip_native:
                 metric.latency_base = self.get_latency(self.torch_op, *base_args)
             if "latency" in self.to_bench_metrics:
                 metric.latency = self.get_latency(self.gems_op, *gems_args)
@@ -97,9 +103,11 @@ class ConvertWeightBenchmark(base.Benchmark):
         """
         executed = []
         for shape in self.shapes:
-            for base_input, _gems_input in _convert_weight_input_fn(shape, self.device):
+            for base_input, gems_input in _convert_weight_input_fn(shape, self.device):
                 n, k_half = shape
                 inner_k_tiles = base_input[1]
+                if flag_gems.vendor_name == "kunlunxin":
+                    base_input = gems_input
                 case_id = f"{self.op_name}-kernel-check-{n}x{k_half}x{inner_k_tiles}"
                 record = {
                     "operator": self.op_name,
@@ -110,7 +118,12 @@ class ConvertWeightBenchmark(base.Benchmark):
                 }
                 Config.kernel_check_records.append(record)
                 try:
-                    fn, _ = self._benchmark_callable(self.torch_op, *base_input)
+                    base_fn = (
+                        _kunlunxin_base
+                        if flag_gems.vendor_name == "kunlunxin"
+                        else self.torch_op
+                    )
+                    fn, _ = self._benchmark_callable(base_fn, *base_input)
                     record["invoked_kernel"] = self._profile_invokes_kernel(fn)
                 except Exception as exc:
                     record["error"] = str(exc)
@@ -161,12 +174,13 @@ class ConvertWeightBenchmark(base.Benchmark):
                 metrics.append(metric)
                 gc.collect()
 
-            if flag_gems.vendor_name == "enflame":
+            if flag_gems.vendor_name in ("enflame", "metax"):
                 # On enflame the native leg is skipped by the skip_native
                 # marker, so the record must carry that reason. The framework
                 # helper emits the dict payload and attaches the reason; the
                 # manual payload below leaves it unset and the report parser
-                # then dies on a null speedup.
+                # then dies on a null speedup. MetaX skips its native leg the
+                # same way.
                 self._emit_result(dtype, metrics)
             else:
                 result = BenchmarkResult(
@@ -182,10 +196,12 @@ class ConvertWeightBenchmark(base.Benchmark):
 
 
 @pytest.mark.skip_native(
-    vendors=["enflame"],
+    vendors=["enflame", "metax"],
     reason=(
         "torch_gcu has no PrivateUse1 kernel for aten::_convert_weight_to_int4pack; its CPU fallback "
-        "cannot serve the benchmark, so there is no native baseline"
+        "cannot serve the benchmark, so there is no native baseline. "
+        "The MACA build has no device kernel for aten::_convert_weight_to_int4pack either, so MetaX "
+        "has no native baseline"
     ),
 )
 @pytest.mark.convert_weight_to_int4pack

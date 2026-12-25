@@ -91,6 +91,80 @@ def test_rms_norm(shape, dtype):
     utils.gems_assert_close(res_weight_grad, ref_weight_grad, dtype, reduce_dim=N)
 
 
+@pytest.mark.rms_norm
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("pitch", [512, 576, 640])
+def test_rms_norm_pitched_rows(dtype, pitch):
+    rows, columns, eps = 13, 512, 1e-5
+    source = torch.randn((rows, pitch), dtype=dtype, device=flag_gems.device)
+    x = source[:, :columns].requires_grad_()
+    w = torch.randn(columns, dtype=dtype, device=x.device).requires_grad_()
+    expected_input = x.detach().contiguous().requires_grad_()
+    expected_weight = w.detach().clone().requires_grad_()
+    dy = torch.randn_like(x)
+
+    actual = flag_gems.rms_norm(x, (columns,), w, eps)
+    expected = flag_gems.rms_norm(expected_input, (columns,), expected_weight, eps)
+    fp32 = x.detach().cpu().float()
+    normalized = (fp32 * torch.rsqrt(fp32.square().mean(-1, keepdim=True) + eps)).to(
+        dtype
+    )
+    oracle = normalized * w.detach().cpu()
+    assert actual.is_contiguous()
+    utils.gems_assert_close(actual, oracle, dtype)
+    utils.gems_assert_equal(actual, utils.to_reference(expected))
+
+    actual_grads = torch.autograd.grad(actual, (x, w), dy)
+    expected_grads = torch.autograd.grad(
+        expected, (expected_input, expected_weight), dy
+    )
+    for grad, expected_grad in zip(actual_grads, expected_grads):
+        utils.gems_assert_equal(grad, utils.to_reference(expected_grad))
+
+
+@pytest.mark.rms_norm
+@pytest.mark.parametrize("layout", ["transposed", "batched"])
+def test_rms_norm_compact_fallback(layout):
+    columns, eps = 512, 1e-5
+    if layout == "transposed":
+        x = torch.randn((columns, 13), device=flag_gems.device).t()
+    else:
+        # Two leading dimensions cannot be indexed with a single row pitch.
+        x = torch.randn((3, 13, columns), device=flag_gems.device).transpose(0, 1)
+    assert not x.is_contiguous()
+    w = torch.randn(columns, device=x.device)
+    actual = flag_gems.rms_norm(x, (columns,), w, eps)
+    oracle = torch.nn.functional.rms_norm(x.cpu(), (columns,), w.cpu(), eps)
+    assert actual.is_contiguous()
+    utils.gems_assert_close(actual, oracle, x.dtype)
+
+
+@pytest.mark.rms_norm
+@pytest.mark.skipif(
+    flag_gems.rms_norm.__module__ != "flag_gems.ops.rms_norm",
+    reason="Checks the generic RMSNorm kernel launch guards",
+)
+def test_rms_norm_empty_rows(monkeypatch):
+    class NoLaunch:
+        def __getitem__(self, grid):
+            pytest.fail(f"empty RMSNorm launched grid {grid}")
+
+    for name in (
+        "rms_norm_kernel",
+        "rms_norm_grad_dx_kernel",
+        "rms_norm_grad_dw_kernel",
+    ):
+        monkeypatch.setitem(flag_gems.rms_norm.__globals__, name, NoLaunch())
+
+    x = torch.empty((0, 512), device=flag_gems.device, requires_grad=True)
+    w = torch.ones(512, device=x.device, requires_grad=True)
+    y = flag_gems.rms_norm(x, (512,), w)
+    assert y.shape == x.shape
+    dx, dw = torch.autograd.grad(y, (x, w), torch.empty_like(y))
+    assert dx.shape == x.shape
+    utils.gems_assert_equal(dw, torch.zeros_like(w.cpu()))
+
+
 # Ascend coreDim and large-tensor regressions.
 MAX_CORE_DIM = 65535
 

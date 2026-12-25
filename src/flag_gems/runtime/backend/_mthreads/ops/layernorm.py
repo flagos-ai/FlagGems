@@ -21,19 +21,18 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
-from flag_gems.ops.layernorm import (
-    _launch_layer_norm_backward_resident,
-    _layer_norm_parallel_units,
-)
+from flag_gems.ops.contiguous import contiguous
 from flag_gems.ops.layernorm import layer_norm as _generic_layer_norm
-from flag_gems.ops.layernorm import layer_norm_backward as default_layer_norm_backward
-from flag_gems.ops.layernorm import (
-    layer_norm_backward_kernel,
-    weight_bias_backward_kernel,
-)
+from flag_gems.ops.layernorm import layer_norm_backward as _generic_layer_norm_backward
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.layer_norm_backward import (
+    _launch_layer_norm_backward_resident,
+    _layer_norm_parallel_units,
+    layer_norm_backward_kernel,
+    weight_bias_backward_kernel,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -628,16 +627,16 @@ def layer_norm_backward(
 ):
     logger.debug("GEMS LAYERNORM BACKWARD")
     if input.dtype == torch.float64 or input.numel() == 0:
-        return default_layer_norm_backward(
+        return _generic_layer_norm_backward(
             grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
         )
 
-    grad_out = grad_out.contiguous()
-    input = input.contiguous()
-    mean = mean.contiguous()
-    rstd = rstd.contiguous()
-    weight = None if weight is None else weight.contiguous()
-    bias = None if bias is None else bias.contiguous()
+    grad_out = contiguous(grad_out.resolve_neg())
+    input = contiguous(input.resolve_neg())
+    mean = contiguous(mean.resolve_neg())
+    rstd = contiguous(rstd.resolve_neg())
+    weight = None if weight is None else contiguous(weight.resolve_neg())
+    bias = None if bias is None else contiguous(bias)
 
     # Match LayerNorm semantics when normalized_shape covers only an input suffix.
     N = math.prod(normalized_shape)
