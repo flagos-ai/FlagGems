@@ -100,8 +100,123 @@ def sum_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr):
     tl.store(out, sum_val)
 
 
+@triton.jit
+def _sum_backward_kernel(
+    grad,
+    out,
+    size,
+    SHAPE: tl.constexpr,
+    STRIDE: tl.constexpr,
+    INNER_SIZE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < size
+    src_offset = tl.full((BLOCK,), 0, tl.int64)
+    for i in tl.static_range(len(SHAPE)):
+        src_offset += ((offsets // INNER_SIZE[i]) % SHAPE[i]) * STRIDE[i]
+    value = tl.load(grad + src_offset, mask=mask, other=0)
+    tl.store(out + offsets, value, mask=mask)
+
+
+def _sum_input_grad(ctx, grad_output):
+    grad = torch.empty(
+        ctx.input_shape, dtype=ctx.input_dtype, device=grad_output.device
+    )
+    expanded = grad_output.reshape(ctx.keep_shape).expand(ctx.input_shape)
+    size = ctx.input_shape.numel()
+    if size:
+        _sum_backward_kernel[(triton.cdiv(size, 256),)](
+            expanded,
+            grad,
+            size,
+            tuple(ctx.input_shape),
+            tuple(expanded.stride()),
+            tuple(
+                math.prod(ctx.input_shape[i + 1 :]) for i in range(len(ctx.input_shape))
+            ),
+            BLOCK=256,
+        )
+    return grad
+
+
+class _Sum(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dtype, forward_impl):
+        ctx.input_shape = inp.shape
+        ctx.input_dtype = inp.dtype
+        ctx.keep_shape = [1] * inp.ndim
+        if forward_impl is not None:
+            return forward_impl(inp, dtype=dtype)
+        return _sum_impl(inp, dtype=dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return _sum_input_grad(ctx, grad_output), None, None
+
+
+def _normalize_sum_dims(inp, dim):
+    if dim is None or (isinstance(dim, (tuple, list)) and len(dim) == 0):
+        return list(range(inp.ndim))
+    dims = [dim] if isinstance(dim, int) else list(dim)
+    if any(not isinstance(d, int) for d in dims):
+        raise TypeError("sum() expects an integer or a list of integers for dim")
+    if inp.ndim == 0:
+        if any(d not in (0, -1) for d in dims):
+            raise IndexError("Dimension out of range for a scalar tensor")
+        return []
+    if len(set(dims)) != len(dims):
+        raise RuntimeError(f"dim {dims[0]} appears multiple times in the list of dims")
+    normalized = []
+    for d in dims:
+        if d < -inp.ndim or d >= inp.ndim:
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of "
+                f"[{-inp.ndim}, {inp.ndim - 1}], but got {d})"
+            )
+        normalized.append(d % inp.ndim)
+    return normalized
+
+
+class _SumDim(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim, dtype, forward_impl):
+        dims = _normalize_sum_dims(inp, dim)
+        ctx.input_shape = inp.shape
+        ctx.input_dtype = inp.dtype
+        ctx.keep_shape = [1 if d in dims else size for d, size in enumerate(inp.shape)]
+        if forward_impl is not None:
+            if len(set(dims)) != len(dims):
+                raise RuntimeError(
+                    f"dim {dims[0]} appears multiple times in the list of dims"
+                )
+            # The vendor full-reduction route distinguishes an omitted dimension
+            # from an explicit list, even when both reduce every dimension.
+            return forward_impl(inp, dim if inp.ndim else None, keepdim, dtype=dtype)
+        return _sum_dim_impl(inp, dims, keepdim, dtype=dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return _sum_input_grad(ctx, grad_output), None, None, None, None
+
+
+def _sum_needs_autograd(inp, dtype):
+    return (
+        torch.is_grad_enabled()
+        and inp.requires_grad
+        and not inp.is_complex()
+        and (dtype is None or not dtype.is_complex)
+    )
+
+
 def sum(inp, *, dtype=None):
     logger.debug("GEMS SUM")
+    if _sum_needs_autograd(inp, dtype):
+        return _Sum.apply(inp, dtype, None)
+    return _sum_impl(inp, dtype=dtype)
+
+
+def _sum_impl(inp, *, dtype=None):
     if inp.is_complex() or (dtype is not None and dtype.is_complex):
         return complex_reduction(inp, None, False, dtype=dtype, operation="sum")
     dtype = reduction_dtype(inp, dtype)
@@ -166,12 +281,19 @@ def sum_dim_kernel_non_inner(
     k_offsets = pid_k * TILE_K + tl.arange(0, TILE_K)[None, :]
 
     if ONE_TILE_PER_CTA:
-        n_offsets = tl.arange(0, TILE_N)[:, None]
+        # A singleton column can make the bool layout replicate the entire
+        # reduction across every lane. Express it as a strided vector instead.
+        bool_column: tl.constexpr = TILE_K == 1 and cdtype == tl.int1
+        if bool_column:
+            n_offsets = tl.arange(0, TILE_N)
+            k_offsets = pid_k
+        else:
+            n_offsets = tl.arange(0, TILE_N)[:, None]
         inp_offset = pid_m * N * K + n_offsets * K + k_offsets
         mask = (n_offsets < N) & (k_offsets < K)
         input_ptrs = input_ptr + inp_offset
         inp = tl.load(input_ptrs, mask=mask, other=0).to(cdtype)
-        out = _sum_tile(inp, axis=0, keep_dims=True)
+        out = _sum_tile(inp, axis=0, keep_dims=not bool_column)
         out_offset = pid_m * K + k_offsets
         output_ptrs = output_ptr + out_offset
         tl.store(output_ptrs, out, mask=k_offsets < K)
@@ -291,7 +413,7 @@ def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
         raise RuntimeError("sum out must match the requested dtype and input device")
     dims = normalize_dims(inp, dim)
     if len(dims) == inp.ndim:
-        result = sum(inp, dtype=dtype)
+        result = _sum_impl(inp, dtype=dtype)
         if keepdim:
             result = result.reshape([1] * inp.ndim)
         if out is not None:
@@ -347,7 +469,14 @@ def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
 
 
 def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
+    if _sum_needs_autograd(inp, dtype):
+        return _SumDim.apply(inp, dim, keepdim, dtype, None)
+    return _sum_dim_impl(inp, dim, keepdim, dtype=dtype)
+
+
+def _sum_dim_impl(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS SUM_DIM")
+    dim = _normalize_sum_dims(inp, dim)
     return sum_dim_comm(inp, dim, keepdim, dtype=dtype)
 
 

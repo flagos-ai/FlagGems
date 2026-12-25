@@ -41,6 +41,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
+
 logger = logging.getLogger(__name__)
 
 _NSTEP16 = 4
@@ -288,15 +290,30 @@ def _nstep(n):
     return max(1, (n - 1).bit_length())
 
 
+def _flat_batch_stride(x, n):
+    """Flat matrix stride when batch dims advance uniformly, else None."""
+    if x.dim() == 2 or x.is_contiguous():
+        return n * n
+    strides = x.stride()
+    base = strides[-3]
+    expected = base
+    for d in range(x.dim() - 4, -1, -1):
+        expected *= x.shape[d + 1]
+        if strides[d] != expected:
+            return None
+    return base
+
+
 def _inverse_f32(self, upper):
     n = self.shape[-1]
     B = self.numel() // (n * n)
-    out = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+    sb = _flat_batch_stride(self, n)
+    if sb is None:
+        from flag_gems.utils.kernel_utils import copy_tensor
 
-    if self.is_contiguous() or self.dim() == 2:
+        self = copy_tensor(self)
         sb = n * n
-    else:
-        sb = self.stride(0)
+    out = torch.empty(self.shape, dtype=self.dtype, device=self.device)
 
     rs = self.stride(-2)
     cs = self.stride(-1)
@@ -342,21 +359,7 @@ def _inverse_f32(self, upper):
     return out
 
 
-def cholesky_inverse(L, upper=False):
-    """Compute the inverse of a symmetric positive-definite matrix from its
-    Cholesky decomposition.
-
-    Given the Cholesky factor L (lower) where A = L @ L^T, computes A^{-1}.
-    For upper=True, given U where A = U^T @ U, computes A^{-1}.
-
-    Args:
-        L: Tensor of shape (*, n, n) containing the Cholesky factor.
-        upper: If True, L is upper triangular; otherwise lower triangular.
-
-    Returns:
-        The inverse of the original positive-definite matrix.
-    """
-    logger.debug("GEMS_ENFLAME_GCU400 CHOLESKY_INVERSE")
+def _cholesky_inverse_forward(L, upper=False):
     assert L.dtype in (
         torch.float32,
         torch.float64,
@@ -390,3 +393,121 @@ def cholesky_inverse(L, upper=False):
         out = out.to(torch.float64)
 
     return out
+
+
+class CholeskyInverseFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, L, upper):
+        output = _cholesky_inverse_forward(L, upper)
+        ctx.save_for_backward(L, output)
+        ctx.upper = upper
+        return output
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        from flag_gems.ops.cholesky_inverse import (
+            _small_cholesky_backward,
+            _small_cholesky_backward_rows,
+        )
+        from flag_gems.utils.kernel_utils import copy_tensor
+
+        L, inverse = ctx.saved_tensors
+        if L.numel() == 0:
+            return torch.empty_like(L), None
+        n = L.shape[-1]
+        dtype = L.dtype
+        compute_dtype = torch.float32 if dtype == torch.float64 else dtype
+
+        factor = L.to(compute_dtype) if dtype != compute_dtype else L
+        if not factor.is_contiguous():
+            factor = copy_tensor(factor)
+        factor = factor.view(-1, n, n)
+
+        grad = grad.resolve_neg()
+        g = grad.to(compute_dtype) if dtype != compute_dtype else grad
+        if not g.is_contiguous():
+            g = copy_tensor(g)
+        g = g.view(-1, n, n)
+
+        inv = inverse.to(compute_dtype) if dtype != compute_dtype else inverse
+        if not inv.is_contiguous():
+            inv = copy_tensor(inv)
+        inv = inv.view(-1, n, n)
+
+        if n <= 64:
+            output = torch.empty(L.shape, dtype=compute_dtype, device=L.device)
+            with torch_device_fn.device(L.device):
+                if n == 64 and factor.shape[0] <= 4:
+                    _small_cholesky_backward_rows[
+                        (factor.shape[0], triton.cdiv(n, 16))
+                    ](
+                        factor,
+                        inv,
+                        g,
+                        output,
+                        n,
+                        *factor.stride(),
+                        *g.stride(),
+                        ctx.upper,
+                        64,
+                        16,
+                        num_warps=4,
+                    )
+                else:
+                    _small_cholesky_backward[(factor.shape[0],)](
+                        factor,
+                        inv,
+                        g,
+                        output,
+                        n,
+                        *factor.stride(),
+                        *g.stride(),
+                        ctx.upper,
+                        max(16, triton.next_power_of_2(n)),
+                        num_warps=8 if n > 32 else 4,
+                    )
+            if dtype != compute_dtype:
+                output = output.to(dtype)
+            return output, None
+
+        import flag_gems
+
+        symmetric = flag_gems.add(g, g.transpose(1, 2))
+        common = flag_gems.bmm(inv, flag_gems.bmm(symmetric, inv))
+        if ctx.upper:
+            result = flag_gems.bmm(factor, common)
+        else:
+            result = flag_gems.bmm(common, factor)
+        result = flag_gems.neg(result).view(L.shape)
+        if dtype != compute_dtype:
+            result = result.to(dtype)
+        return result, None
+
+
+def cholesky_inverse(L, upper=False):
+    """Compute the inverse of a symmetric positive-definite matrix from its
+    Cholesky decomposition.
+
+    Given the Cholesky factor L (lower) where A = L @ L^T, computes A^{-1}.
+    For upper=True, given U where A = U^T @ U, computes A^{-1}.
+
+    Args:
+        L: Tensor of shape (*, n, n) containing the Cholesky factor.
+        upper: If True, L is upper triangular; otherwise lower triangular.
+
+    Returns:
+        The inverse of the original positive-definite matrix.
+    """
+    logger.debug("GEMS_ENFLAME_GCU400 CHOLESKY_INVERSE")
+    # ATen redispatches its AutogradCUDA forward below ADInplaceOrView.
+    # The public Gems API supplies its own backward when called directly.
+    if (
+        torch.is_grad_enabled()
+        and L.requires_grad
+        and not torch._C._dispatch_tls_is_dispatch_key_excluded(
+            torch._C.DispatchKey.ADInplaceOrView
+        )
+    ):
+        return CholeskyInverseFunction.apply(L, upper)
+    return _cholesky_inverse_forward(L, upper)

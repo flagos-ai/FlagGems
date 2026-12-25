@@ -391,7 +391,7 @@ def test_operator_contract_logcumsumexp_stable_prefix(values, dim):
         expected,
         expected.dtype,
         equal_nan=True,
-        torch_tolerances=(None, None),
+        atol=1e-5,
     )
 
 
@@ -407,7 +407,8 @@ def test_operator_contract_logcumsumexp_long_strided_out():
         actual.cpu(),
         expected,
         expected.dtype,
-        torch_tolerances=(2e-5, 2e-4),
+        rtol=2e-5,
+        atol=2e-4,
     )
     assert torch.all(backing[:, 0].cpu() == -7)
 
@@ -453,7 +454,7 @@ def test_review_logcumsumexp_public_out_stride():
         result.cpu(),
         expected,
         expected.dtype,
-        torch_tolerances=(None, None),
+        atol=1e-5,
     )
     assert torch.all(backing[:, ::2].cpu() == -17)
 
@@ -473,7 +474,7 @@ def test_review_logcumsumexp_public_out_scalar_empty(shape, dim):
         actual.cpu(),
         expected,
         expected.dtype,
-        torch_tolerances=(None, None),
+        atol=1e-5,
     )
 
 
@@ -488,6 +489,4 @@ def test_logcumsumexp_metax_cross_tile_prefix(shape):
     value = cpu.to(flag_gems.device)
     with _registered_dispatch("logcumsumexp"):
         got = torch.ops.aten.logcumsumexp.default(value, -1)
-    utils.gems_assert_close(
-        got.cpu(), expected, got.dtype, torch_tolerances=(None, None)
-    )
+    utils.gems_assert_close(got.cpu(), expected, got.dtype, atol=1e-5)

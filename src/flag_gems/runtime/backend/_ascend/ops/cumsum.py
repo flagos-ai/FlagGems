@@ -207,8 +207,10 @@ def cumsum(inp, dim=1, *, dtype=None):
         from flag_gems.ops.cumsum import cumsum_wrapper
 
         return cumsum_wrapper(inp, dim, dtype=result_dtype)
-    # Explicit dtype converts the values before scanning. For default integer
-    # promotion, widen on load to avoid a full int64 input copy.
+    # Keep the Ascend pre-conversion for widened integer scans: BiSheng
+    # cannot lower an in-kernel cast to int64 feeding tl.cumsum.
+    if result_dtype == torch.int64:
+        dtype = result_dtype
     inp = contiguous_cast(inp, dtype)
     out = torch.empty_like(inp, dtype=result_dtype)
     if not inp.numel():
@@ -221,6 +223,8 @@ def cumsum(inp, dim=1, *, dtype=None):
     N = inp.shape[dim]
     K = math.prod(inp.shape[dim + 1 :])
     compute_dtype = accumulation_dtype(result_dtype)
+    if result_dtype in (torch.bool, torch.int8, torch.uint8, torch.int16):
+        compute_dtype = torch.int32
 
     if M == 1 and K == 1:
         scan_then_fan_col(inp, out, N, compute_dtype)
