@@ -240,7 +240,7 @@ def test_cat_out_independent_stride_and_cast(input_dtype, out_dtype):
     assert result.untyped_storage().data_ptr() == storage_pointer
     assert result.shape == (4,) and result.stride() == (2,)
     assert result.dtype == out_dtype
-    torch.testing.assert_close(base.cpu(), expected, rtol=0, atol=0)
+    utils.gems_assert_equal(base.cpu(), expected)
 
 
 @pytest.mark.cat_out
@@ -261,7 +261,7 @@ def test_cat_out_overlap_guard_precedes_launch(monkeypatch, partial):
     monkeypatch.setattr(common, "_cat_run_kernel", no_launch)
     with pytest.raises(RuntimeError, match="single memory location"):
         common.cat_out([source], out=out)
-    torch.testing.assert_close(base, before)
+    utils.gems_assert_equal(base, before)
     assert out.shape == (4,)
 
 
@@ -275,7 +275,7 @@ def test_cat_out_empty_cast_checked_before_resize(monkeypatch):
     with pytest.raises(TypeError):
         common.cat_out([source], out=out)
     assert out.shape == (3,)
-    torch.testing.assert_close(out, torch.ones(3, dtype=torch.int64))
+    utils.gems_assert_equal(out, torch.ones(3, dtype=torch.int64))
 
 
 @pytest.mark.cat_out
@@ -293,7 +293,7 @@ def test_cat_out_shared_storage_disjoint_public(strided):
         assert "cat.out" in flag_gems.current_work_registrar.get_all_keys()
         result = torch.ops.aten.cat.out([source], 0, out=out)
     assert result is out
-    torch.testing.assert_close(storage.cpu(), expected)
+    utils.gems_assert_equal(storage.cpu(), expected)
 
 
 @pytest.mark.cat_out
@@ -313,7 +313,7 @@ def test_cat_out_resize_overlap_rejected_before_metadata_change(monkeypatch):
     with pytest.raises(RuntimeError, match="single memory location"):
         common.cat_out(inputs, out=out)
     assert out.shape == (2,)
-    torch.testing.assert_close(storage, before)
+    utils.gems_assert_equal(storage, before)
 
 
 @pytest.mark.cat_out
