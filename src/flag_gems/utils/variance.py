@@ -73,3 +73,17 @@ def variance_mean_from_shift(shift, offset_mean, direct_mean):
     # independently accumulated direct mean is better conditioned.
     use_shift = tl.abs(shifted_mean) * 8.0 >= tl.abs(shift)
     return tl.where(use_shift, shifted_mean, direct_mean)
+
+
+@triton.jit
+def variance_center_coordinates(shift, offset_mean, direct_mean):
+    """Choose coordinates for x - mean without rounding a large common mean.
+
+    If a distant anchor cancels against its offset mean, the direct
+    coordinates are better conditioned. This preserves small deviations in
+    mixed-sign rows as well as close large-offset values.
+    """
+    keep_shift = tl.abs(shift + offset_mean) * 8.0 >= tl.abs(shift)
+    return tl.where(keep_shift, shift, 0.0), tl.where(
+        keep_shift, offset_mean, direct_mean
+    )

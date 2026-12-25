@@ -84,9 +84,14 @@ def test_std(shape, dim, correction, keepdim, dtype):
             # Invalid case: correction=1 requires numel >= 2 for global reduction.
             return
 
-    # For BF16 on Ascend, compare the same actual input against an
-    # independent CPU FP64 reference instead of a second rounded reduction.
-    independent_ref = flag_gems.vendor_name == "ascend" and dtype == torch.bfloat16
+    # BF16 on Ascend needs an independently promoted reference. GCU's
+    # device mismatch formatter uses an unsupported max-with-int64-indices
+    # and can abort before reporting the numerical error. Use the exact
+    # same input values and a CPU FP64 reference on GCU as well, retaining
+    # the original result dtype and tolerance.
+    independent_ref = (
+        flag_gems.vendor_name == "ascend" and dtype == torch.bfloat16
+    ) or flag_gems.vendor_name == "enflame"
     ref_inp = inp.cpu().double() if independent_ref else utils.to_reference(inp)
 
     res_out = flag_gems.std(inp, dim=dim, correction=correction, keepdim=keepdim)

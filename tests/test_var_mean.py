@@ -197,6 +197,42 @@ def test_var_mean_large_partial_precision_and_gradient(
         assert error.max() <= native_error.max() + one_ulp.max()
 
 
+@pytest.mark.var_mean_backward
+@pytest.mark.parametrize("count", [32, 33, 4097])
+@pytest.mark.parametrize("layout", ["contiguous", "transposed"])
+def test_var_mean_backward_centered_partial_coordinates(count, layout):
+    # Real stored FP32 values around a large common offset. Retaining their
+    # centered residual matters after the final output-type rounding, for
+    # both the exact/tail row and general strided paths.
+    rng = torch.Generator().manual_seed(910302)
+    source = 4096.0 + 0.25 * torch.randn((2, count), generator=rng)
+    dim = 1
+    if layout == "transposed":
+        source = source.T
+        dim = 0
+    gold = source.double().requires_grad_()
+    variance, mean = torch.var_mean(gold, dim=dim, correction=0)
+    (expected,) = torch.autograd.grad(
+        (variance, mean), gold, (torch.ones_like(variance), torch.ones_like(mean))
+    )
+    x = source.to(flag_gems.device)
+    upstream = torch.ones((2,), dtype=source.dtype, device=x.device)
+    actual = flag_gems.var_mean_backward(upstream, upstream, x, dim, 0, False)
+    repeat = flag_gems.var_mean_backward(upstream, upstream, x, dim, 0, False)
+    utils.gems_assert_equal(actual.cpu(), repeat.cpu())
+    rounded = expected.float()
+    one_ulp = (
+        (torch.nextafter(rounded, torch.full_like(rounded, float("inf"))) - rounded)
+        .abs()
+        .double()
+    )
+    error = (actual.cpu().double() - expected).abs()
+    assert error.max() <= 2.0 * one_ulp.max()
+    utils.gems_assert_close(
+        actual.cpu(), expected, source.dtype, atol=float(2.0 * one_ulp.max())
+    )
+
+
 @pytest.mark.var_mean
 @pytest.mark.skipif(not utils.fp64_is_supported, reason="Backend has no FP64")
 @pytest.mark.parametrize("dim", [None, 0, 1, [0, 1], []])
