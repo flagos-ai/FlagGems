@@ -40,8 +40,10 @@ def special_modified_bessel_k1_func(x):
 
     x = x.to(tl.float32)
 
-    # Handle x <= 0: return NaN for non-positive values
-    is_non_positive = x <= 0.0
+    # Handle x < 0: return NaN. x == 0 is a pole: ATen returns +inf
+    # (K_1(x) ~ 1/x as x -> 0+), so keep it out of the NaN sentinel.
+    is_negative = x < 0.0
+    is_zero = x == 0.0
     x_safe = tl.where(x <= 0.0, 0.1, x)
 
     # Compute log(x/2) and related terms
@@ -85,10 +87,14 @@ def special_modified_bessel_k1_func(x):
 
     result = series_result * blend + asymp_result * (1.0 - blend)
 
-    # Handle non-positive values: compute fp32 NaN without fp64 constant
-    # to avoid IXRTC ERROR_UNSUPPORTED_CAST
+    # Handle x < 0 (NaN) and x == 0 (+inf): compute both without fp64
+    # constants to avoid IXRTC ERROR_UNSUPPORTED_CAST
     zero = x - x
-    result = tl.where(is_non_positive, zero / zero, result)
+    result = tl.where(is_zero, 1.0 / zero, result)
+    result = tl.where(is_negative, zero / zero, result)
+    # x = +inf underflows to 0 in ATen; without this guard the blend picks
+    # up NaN from the series path. Guard with x == 0 +inf, x == nan -> nan.
+    result = tl.where(x == float("inf"), 0.0, result)
 
     return result.to(x.dtype)
 

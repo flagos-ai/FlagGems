@@ -27,6 +27,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.bmm import _matrix_gradients_kernel
 from flag_gems.utils import libentry, libtuner
 
 logger = logging.getLogger(__name__)
@@ -681,15 +682,9 @@ _ROUTER_GEMM_CONFIGS = [
     triton.Config(
         {"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 128}, num_warps=4, num_stages=2
     ),
-    triton.Config(
-        {"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 128}, num_warps=4, num_stages=2
-    ),
     # num_warps=2 winners (DSM <= 917504B for every entry)
     triton.Config(
         {"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 256}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 256}, num_warps=2, num_stages=2
     ),
     triton.Config(
         {"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 512}, num_warps=2, num_stages=2
@@ -728,127 +723,10 @@ _ROUTER_GEMM_CONFIGS = [
         {"BLOCK_M": 64, "BLOCK_N": 32, "BLOCK_K": 512}, num_warps=2, num_stages=2
     ),
     triton.Config(
-        {"BLOCK_M": 16, "BLOCK_N": 16, "BLOCK_K": 2048}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 32, "BLOCK_N": 32, "BLOCK_K": 2048}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 64, "BLOCK_N": 32, "BLOCK_K": 2048}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 16, "BLOCK_N": 16, "BLOCK_K": 1024}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 1024}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 1024}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 128, "BLOCK_N": 16, "BLOCK_K": 1024}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 256, "BLOCK_N": 16, "BLOCK_K": 1024}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 64, "BLOCK_N": 16, "BLOCK_K": 2048}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 128, "BLOCK_N": 64, "BLOCK_K": 1024}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 1024}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 1024}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 64, "BLOCK_N": 16, "BLOCK_K": 2048}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 32, "BLOCK_N": 16, "BLOCK_K": 2048}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 512}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 128, "BLOCK_N": 64, "BLOCK_K": 512}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 32, "BLOCK_N": 32, "BLOCK_K": 1024}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 16, "BLOCK_N": 32, "BLOCK_K": 1024}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 32, "BLOCK_N": 64, "BLOCK_K": 512}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 1024}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 32, "BLOCK_N": 64, "BLOCK_K": 1024}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 16, "BLOCK_N": 32, "BLOCK_K": 2048}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 512}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 32, "BLOCK_N": 16, "BLOCK_K": 1024}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 64, "BLOCK_N": 16, "BLOCK_K": 1024}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 128, "BLOCK_N": 16, "BLOCK_K": 2048}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 256, "BLOCK_N": 16, "BLOCK_K": 2048}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 16, "BLOCK_N": 16, "BLOCK_K": 2048}, num_warps=2, num_stages=1
-    ),
-    triton.Config(
-        {"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 512}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 256}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 256, "BLOCK_N": 64, "BLOCK_K": 512}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
         {"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 2048}, num_warps=2, num_stages=2
     ),
     triton.Config(
         {"BLOCK_M": 32, "BLOCK_N": 64, "BLOCK_K": 2048}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 16, "BLOCK_N": 32, "BLOCK_K": 2048}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 32, "BLOCK_N": 32, "BLOCK_K": 2048}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 128}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 128}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 256, "BLOCK_N": 64, "BLOCK_K": 1024}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 128, "BLOCK_N": 16, "BLOCK_K": 512}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 256, "BLOCK_N": 16, "BLOCK_K": 1024}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 16, "BLOCK_N": 16, "BLOCK_K": 4096}, num_warps=2, num_stages=2
     ),
     triton.Config(
         {"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 4096}, num_warps=2, num_stages=2
@@ -857,58 +735,7 @@ _ROUTER_GEMM_CONFIGS = [
         {"BLOCK_M": 32, "BLOCK_N": 64, "BLOCK_K": 4096}, num_warps=2, num_stages=2
     ),
     triton.Config(
-        {"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 512}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 128, "BLOCK_N": 64, "BLOCK_K": 1024}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 1024}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 128, "BLOCK_N": 64, "BLOCK_K": 2048}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 256, "BLOCK_N": 64, "BLOCK_K": 1024}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 32, "BLOCK_N": 16, "BLOCK_K": 4096}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 64, "BLOCK_N": 16, "BLOCK_K": 4096}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 2048}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
         {"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 2048}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 512}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 2048}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 32, "BLOCK_N": 128, "BLOCK_K": 2048}, num_warps=4, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 512}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 1024}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 1024}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 512}, num_warps=1, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 128, "BLOCK_N": 64, "BLOCK_K": 512}, num_warps=2, num_stages=2
-    ),
-    triton.Config(
-        {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 1024}, num_warps=2, num_stages=2
     ),
 ]
 
@@ -1104,6 +931,62 @@ def _fused_mm_backward(grad_output, a, b, grad_a, grad_b, need_a, need_b):
     m, k = a.shape
     n = b.shape[1]
     tiles_a, tiles_b = _fused_backward_launch_config(m, n, k, a.dtype, need_a, need_b)
+    if (
+        need_a
+        and need_b
+        and min(m, n, k) > 1
+        and m % 128 == 0
+        and n % 128 == 0
+        and k % 128 == 0
+        and grad_output.stride(1) == 1
+        and a.stride(1) == 1
+        and b.stride(1) == 1
+        and m * n * k < _native_mm_work_threshold(a.dtype)
+        and k < _MM_LONG_K_THRESHOLD
+        and m * k < _INT32_ELEMENT_LIMIT
+        and k * n < _INT32_ELEMENT_LIMIT
+        and m * n < _INT32_ELEMENT_LIMIT
+    ):
+        meta = (
+            1,
+            m,
+            k,
+            n,
+            0,
+            a.stride(0),
+            a.stride(1),
+            0,
+            b.stride(0),
+            b.stride(1),
+            0,
+            grad_output.stride(0),
+            grad_output.stride(1),
+        )
+        block_m, block_n, block_k = 64, 128, 128
+        grid = (
+            triton.cdiv(m, block_m) * triton.cdiv(k, block_n)
+            + triton.cdiv(k, block_m) * triton.cdiv(n, block_n),
+        )
+        _matrix_gradients_kernel[grid](
+            a,
+            b,
+            grad_output,
+            grad_a,
+            grad_b,
+            None,
+            meta,
+            1.0,
+            1.0,
+            True,
+            True,
+            False,
+            block_m,
+            block_n,
+            block_k,
+            num_warps=2,
+            num_stages=2,
+        )
+        return
     if need_a and tiles_a > 0:
         mm_out(grad_output, b.transpose(0, 1), out=grad_a)
     if need_b and tiles_b > 0:
