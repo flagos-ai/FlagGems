@@ -361,20 +361,25 @@ def slow_conv_transpose3d(
     W_out = (W_in - 1) * st[2] - 2 * pa[2] + dl[2] * (kW - 1) + op[2] + 1
 
     shape = (N, C_out, D_out, H_out, W_out)
+    expected = shape[1:] if unbatched else shape
     if out is None:
         out_t = torch.empty(shape, device=x.device, dtype=x.dtype)
     else:
         if not torch.is_tensor(out):
             raise TypeError("slow_conv_transpose3d: out must be a Tensor")
-        if tuple(out.shape) != shape:
+        if tuple(out.shape) != expected:
             raise RuntimeError(
                 "slow_conv_transpose3d: out shape %s does not match expected %s"
-                % (tuple(out.shape), shape)
+                % (tuple(out.shape), expected)
             )
-        out_t = out
+        # The kernel indexes the 5-D view by strides, so an unbatched 4-D out
+        # can be written in place and the caller's object is returned directly.
+        out_t = out.unsqueeze(0) if unbatched else out
 
     S = D_out * H_out * W_out
     if out_t.numel() == 0 or S == 0:
+        if out is not None:
+            return out
         return out_t.squeeze(0) if unbatched else out_t
 
     dtype = x.dtype
@@ -454,4 +459,6 @@ def slow_conv_transpose3d(
         num_warps=num_warps,
     )
 
+    if out is not None:
+        return out
     return out_t.squeeze(0) if unbatched else out_t
