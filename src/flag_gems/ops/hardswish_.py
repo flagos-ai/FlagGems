@@ -45,13 +45,9 @@ def hardswish_kernel_(x_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     tl.store(x_ptr + offsets, y, mask=mask)
 
 
-def hardswish_(*args, **kwargs):
+def hardswish_(self):
     logger.debug("GEMS HARDSWISH_")
-    if len(args) >= 1:
-        x = args[0]
-    else:
-        x = kwargs.get("input", kwargs.get("self", None))
-
+    x = self
     if x is None:
         raise ValueError("hardswish_: expected a Tensor as the first argument")
     if not isinstance(x, torch.Tensor):
