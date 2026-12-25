@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import contextmanager
+
 import pytest
 import torch
 
@@ -28,6 +30,18 @@ needs_generic = pytest.mark.skipif(
 _DTYPES = [torch.float32]
 
 
+@contextmanager
+def _enable_special_log_ndtr():
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=["special_log_ndtr"])
+        yield
+    finally:
+        flag_gems.current_work_registrar = previous_registrar
+        lib._destroy()
+
+
 def _check_backward(x, grad, *, dispatch=False):
     ref = utils.to_reference(x.detach())
     ref.requires_grad_(True)
@@ -35,12 +49,8 @@ def _check_backward(x, grad, *, dispatch=False):
 
     x.requires_grad_(True)
     if dispatch:
-        lib = torch.library.Library("aten", "IMPL")
-        try:
-            flag_gems.only_enable(lib=lib, include=["special_log_ndtr"])
+        with _enable_special_log_ndtr():
             out = torch.special.log_ndtr(x)
-        finally:
-            lib._destroy()
     else:
         out = flag_gems.special_log_ndtr(x)
     assert type(out.grad_fn).__name__ == "_SpecialLogNdtrFunctionBackward"
@@ -116,9 +126,8 @@ def test_special_log_ndtr_backward_negative_views():
     # Both arguments have a negative bit but unchanged underlying storage.
     x = torch.tensor([-1.25, 0.0, 0.2, 2.0], device=flag_gems.device)
     grad = torch.tensor([1.0, 2.0, -3.0, 0.5], device=x.device)
-    # The imaginary part of a conjugate is a lazy negative view.
-    inp = torch.view_as_complex(torch.stack((x, -x), dim=-1)).conj().imag
-    upstream = torch.view_as_complex(torch.stack((x, grad), dim=-1)).conj().imag
+    inp = torch._neg_view(-x)
+    upstream = torch._neg_view(grad)
     assert inp.is_neg() and upstream.is_neg()
     _check_backward(inp, upstream)
 
@@ -164,15 +173,11 @@ def test_special_log_ndtr_forward_only_override(monkeypatch):
     native = torch.special.log_ndtr(ref)
     expected = torch.autograd.grad(native.sum(), ref)[0]
     monkeypatch.setattr(flag_gems, "special_log_ndtr", special_log_ndtr)
-    lib = torch.library.Library("aten", "IMPL")
-    try:
-        flag_gems.only_enable(lib=lib, include=["special_log_ndtr"])
+    with _enable_special_log_ndtr():
         assert "special_log_ndtr" in flag_gems.current_work_registrar.get_all_keys()
         y = torch.special.log_ndtr(x)
         assert type(y.grad_fn) is type(native.grad_fn)
         actual = torch.autograd.grad(y.sum(), x)[0]
         cpu = torch.tensor([0.5], requires_grad=True, device="cpu")
         assert torch.special.log_ndtr(cpu).grad_fn is not None
-    finally:
-        lib._destroy()
     utils.gems_assert_close(actual, expected, x.dtype)
