@@ -90,7 +90,17 @@ def _check(cpu, device, storage, device_storage, memory_format):
     actual = flag_gems.to_copy(device, dtype=torch.bool, memory_format=memory_format)
     assert actual is not device
     assert actual.dtype == torch.bool and actual.device == device.device
-    assert actual.shape == expected.shape and actual.stride() == expected.stride()
+    assert actual.shape == expected.shape
+    expected_stride = expected.stride()
+    if flag_gems.vendor_name == "ascend" and memory_format in (
+        torch.channels_last,
+        torch.channels_last_3d,
+    ):
+        # Compare explicit channel layouts with native ATen on the same device.
+        expected_stride = torch.ops.aten._to_copy(
+            device, dtype=torch.bool, memory_format=memory_format
+        ).stride()
+    assert actual.stride() == expected_stride
     if device.numel():
         assert not torch._C._is_alias_of(actual, device)
     utils.gems_assert_equal(actual, expected)
