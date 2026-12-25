@@ -226,7 +226,6 @@ def _enable_cudnn_ctc_loss():
     return triton.runtime.driver.active.get_current_target().arch == 3
 
 
-
 _FULL_CONFIG = (
     ("__and__.Scalar", and_scalar),
     ("__and__.Tensor", and_tensor),
