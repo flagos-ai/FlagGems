@@ -164,6 +164,13 @@ def _launch_std_flat(x, out, N, correction):
 
 def std(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_KUNLUNXIN STD")
+    if x.ndim == 0 and dim is not None:
+        # A scalar accepts axes 0 and -1 but has no physical dimension.
+        # Reuse the checked backend std_mean rather than normalizing modulo 0.
+        from flag_gems import std_mean_correction
+
+        return std_mean_correction(x, dim, correction=correction, keepdim=keepdim)[0]
+
     effective_correction = 1.0 if correction is None else float(correction)
     original_shape = x.shape
     input_ndim = x.ndim
