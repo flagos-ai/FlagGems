@@ -44,8 +44,10 @@ INVERSE_ITERS = 16
 # The torch philox generator still advances by the same increment; only the
 # in-kernel uniform generation changes (see _fmix32 below).
 PHILOX_STRIDE = 4
-# Shorter tiles limit the number of lanes entering the rare-tail path.
-BLOCK_SIZE = 256
+# BLOCK=512 is the best XPU tile for this kernel: 1024 spills registers once
+# the rare-tail path is present (~1.5x slower) and smaller tiles lose vector
+# throughput (128/256 are slower on every core shape).
+BLOCK_SIZE = 512
 NUM_WARPS = 4
 
 
@@ -109,12 +111,12 @@ def binomial_inverse(count, pe, u, ITERS: tl.constexpr):
 
     Walks the Binomial(count, pe) PMF recurrence
     P(k) = P(k-1) * (count-k+1) / k * pe / (1-pe)
-    and returns k = #{i : CDF_i < u}.  Because CDF is monotonically increasing
-    the count of missed bands is exactly the first k whose CDF reaches u, so the
-    loop needs neither a per-lane `k == i` guard nor a `tl.where` update.  The
-    ratio is built from the unrolled constant 1/(i+1), avoiding a division per
-    iteration.  Above the central range, compare survival probabilities
-    against 1-u instead of adding small masses to a CDF near one.
+    and returns k = #{i : CDF_i < u} plus the next PMF value P(X=ITERS) for
+    the kernel's rare-tail survival correction.  Because CDF is monotonically
+    increasing the count of missed bands is exactly the first k whose CDF
+    reaches u, so the loop needs neither a per-lane `k == i` guard nor a
+    `tl.where` update.  The ratio is built from the unrolled constant
+    1/(i+1), avoiding a division per iteration.
     """
     qe = tl.maximum(1.0 - pe, 1e-10)
     ratio_pq = pe / qe
@@ -128,24 +130,10 @@ def binomial_inverse(count, pe, u, ITERS: tl.constexpr):
         cdf = cdf + pmf
         k = k + (u > cdf).to(tl.int32)
         pmf = pmf * ((count - float(i)) * (1.0 / (i + 1)) * ratio_pq)
-    # At mean <= 5, P(X >= 16) < 0.0001. Include near-boundary
-    # draws even when the forward CDF rounded up. Ignore normal lanes.
-    rare = (u > 0.9999) & (count >= ITERS) & (count * pe <= 5.0)
-    if tl.max(tl.where(rare, u, 0.0)) > 0.0:
-        # pmf now holds P(X=16). Sum from the small end, comparing
-        # P(X>=j) to 1-u. The omitted P(X>=29) is below 2e-12 by
-        # the Chernoff bound, well below the 2**-24 spacing below 1.
-        masses = (pmf,)
-        for j in tl.static_range(ITERS, 28):
-            pmf = pmf * (tl.maximum(count - float(j), 0.0) * (1.0 / (j + 1)) * ratio_pq)
-            masses += (pmf,)
-        survival = tl.zeros_like(count)
-        tail = tl.zeros_like(k)
-        for j in tl.static_range(28, ITERS - 1, -1):
-            survival += masses[j - ITERS]
-            tail += (survival > 1.0 - u).to(tl.int32)
-        k = tl.where(rare, tl.minimum(k, ITERS - 1) + tail, k)
-    return tl.minimum(k.to(tl.float32), count)
+    # Clamp in int32 before widening: on triton-XPU widening k and clamping in
+    # fp32 on the return path doubles kernel latency (~88ms vs ~44ms @4096^2).
+    count_i = tl.minimum(count, 2147483647.0).to(tl.int32)
+    return tl.minimum(k, count_i).to(tl.float32), pmf
 
 
 @triton.jit
@@ -189,7 +177,6 @@ def binomial_kernel(
     flip = prob > 0.5
     pe = tl.where(flip, 1.0 - prob, prob)
     mean = count * pe
-    bmean = tl.max(mean)
 
     # The philox4x32-10 chain dominates the elementwise cost budget while the
     # binomial accuracy contract is statistical (mean/var + exact deterministic
@@ -207,12 +194,48 @@ def binomial_kernel(
     u = uint_to_uniform_float(_fmix32(idx))
     u2f = uint_to_uniform_float(_fmix32(idx ^ 0x9E3779B9))
 
-    inv = binomial_inverse(count, pe, u, ITERS)
-    if bmean <= IMAX:
-        x = inv
+    # One block-level reduction carries both branch predicates to avoid a
+    # second cross-block reduce: +1 for any rare upper-tail lane, +2 for any
+    # mixed-regime lane.  Decode arithmetically (`flags & 1` on a scalar int32
+    # is miscompiled on this backend).
+    rare_cond = (u > 0.9999) & (count >= ITERS) & (mean <= IMAX)
+    flags = tl.max(tl.where(rare_cond, 1.0, 0.0) + tl.where(mean > IMAX, 2.0, 0.0)).to(
+        tl.int32
+    )
+    any_rare = (flags - (flags // 2) * 2) != 0
+    if flags < 2:
+        # Whole block is in the exact regime: one short CDF walk, no Gaussian.
+        x, pmf16 = binomial_inverse(count, pe, u, ITERS)
     else:
+        # Mixed block: keep the exact walk for the small-mean lanes and the
+        # normal approximation for the rest.
+        inv, pmf16 = binomial_inverse(count, pe, u, ITERS)
         nrm = binomial_normal(count, pe, u, u2f)
         x = tl.where(mean <= IMAX, inv, nrm)
+
+    if any_rare:
+        # At mean <= 5, P(X >= 16) < 0.0001. Include near-boundary draws even
+        # when the forward CDF rounded up. Ignore normal lanes.
+        # pmf16 holds P(X=16). Sum from the small end, comparing P(X>=j) to
+        # 1-u. The omitted P(X>=29) is below 2e-12 by the Chernoff bound,
+        # well below the 2**-24 spacing below 1.
+        qe_t = tl.maximum(1.0 - pe, 1e-10)
+        ratio_t = pe / qe_t
+        masses = (pmf16,)
+        pmf_t = pmf16
+        for j in tl.static_range(ITERS, 28):
+            pmf_t = pmf_t * (
+                tl.maximum(count - float(j), 0.0) * (1.0 / (j + 1)) * ratio_t
+            )
+            masses += (pmf_t,)
+        survival = tl.zeros_like(count)
+        tail = tl.zeros_like(count).to(tl.int32)
+        for j in tl.static_range(28, ITERS - 1, -1):
+            survival += masses[j - ITERS]
+            tail += (survival > 1.0 - u).to(tl.int32)
+        x = tl.where(
+            rare_cond, tl.minimum(x, float(ITERS - 1)) + tail.to(tl.float32), x
+        )
 
     result = tl.where(flip, count - x, x)
     tl.store(out_ptr + offs, result, mask=mask)
@@ -223,7 +246,14 @@ def _binomial_launch(count, prob, out, generator=None):
     if n == 0:
         return out
 
-    buf = out if out.is_contiguous() else torch.empty_like(out)
+    # A transposed (non-overlapping, dense) out makes empty_like preserve the
+    # transposed strides; stage through an explicitly contiguous buffer so the
+    # flat kernel offsets are written in logical order before copy-back.
+    buf = (
+        out
+        if out.is_contiguous()
+        else torch.empty_like(out, memory_format=torch.contiguous_format)
+    )
     increment = triton.cdiv(n * PHILOX_STRIDE, 4)
     philox_seed, philox_offset = philox_backend_seed_offset(
         increment, generator=generator
