@@ -4,6 +4,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+from triton.runtime import driver
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._enflame.gcu400.ops.poisson import NUM_SIPS
@@ -18,14 +19,15 @@ __all__ = ["poisson"]
 _CODE = {}
 
 
-_ZERO_BLOCK_SMALL = 256
-_ZERO_BLOCK_LARGE = 8192
+_ZERO_BLOCK_SMALL = 2048
+_ZERO_BLOCK_LARGE = 32768
 _ZERO_SMALL_N = 16384
-_ZERO_NUM_WARPS = 2
+_ZERO_NUM_WARPS_SMALL = 1
+_ZERO_NUM_WARPS_LARGE = 1
 
 
-@triton.jit
-def _zeros_kernel(A, B, N, M: tl.constexpr, BLOCK: tl.constexpr):
+@triton.jit(do_not_specialize=["N", "M"])
+def _zeros_kernel(A, B, N, M, BLOCK: tl.constexpr, EXACT: tl.constexpr):
     pid = tl.program_id(0)
     npid = tl.num_programs(0)
     ar = tl.arange(0, BLOCK)
@@ -33,8 +35,11 @@ def _zeros_kernel(A, B, N, M: tl.constexpr, BLOCK: tl.constexpr):
     nblk = (N + BLOCK - 1) // BLOCK
     for blk in tl.range(pid, nblk, npid):
         off = blk * BLOCK + ar
-        tl.store(A + off, zero_a, off < N)
-    if M:
+        if EXACT:
+            tl.store(A + off, zero_a)
+        else:
+            tl.store(A + off, zero_a, off < N)
+    if M > 0:
         zero_b = tl.full((BLOCK,), 0, B.dtype.element_ty)
         mblk = (M + BLOCK - 1) // BLOCK
         for blk in tl.range(pid, mblk, npid):
@@ -48,27 +53,69 @@ def make_zero_plan(*inputs):
     assert 1 <= len(specs) <= 2
     n, m = sizes[0], sizes[1] if len(sizes) == 2 else 0
     max_elems = max(n, m)
-    block = _ZERO_BLOCK_SMALL if max_elems <= _ZERO_SMALL_N else _ZERO_BLOCK_LARGE
+    if max_elems <= _ZERO_SMALL_N:
+        block = _ZERO_BLOCK_SMALL
+        num_warps = _ZERO_NUM_WARPS_SMALL
+    else:
+        block = _ZERO_BLOCK_LARGE
+        num_warps = _ZERO_NUM_WARPS_LARGE
+    exact = n % block == 0
     grid = min(triton.cdiv(max_elems, block), NUM_SIPS) if max_elems else 0
     key = (specs, n, m)
-    launch = _CODE.get(key)
+    entry = _CODE.get(key)
+    single = len(specs) == 1
+    shape0, dtype0, device0 = specs[0]
+    template0 = inputs[0]
 
     def backward():
-        nonlocal launch
-        outputs = tuple(
-            (torch.empty(spec[0], dtype=spec[1], device=spec[2]) for spec in specs)
-        )
+        nonlocal entry
+        if single:
+            outputs = (
+                torch.empty_like(template0, memory_format=torch.contiguous_format),
+            )
+        else:
+            outputs = tuple(
+                (torch.empty(spec[0], dtype=spec[1], device=spec[2]) for spec in specs)
+            )
         if grid:
-            with torch_device_fn.device(specs[0][2]):
-                b = outputs[1] if m else outputs[0]
-                if launch is None:
+            b = outputs[1] if m else outputs[0]
+            if entry is None:
+                with torch_device_fn.device(device0):
                     compiled = _zeros_kernel[(grid,)](
-                        outputs[0], b, n, m, block, num_warps=_ZERO_NUM_WARPS
+                        outputs[0],
+                        b,
+                        n,
+                        m,
+                        block,
+                        exact,
+                        num_warps=num_warps,
                     )
-                    launch = compiled[(grid, 1, 1)]
-                    _CODE[key] = launch
-                else:
-                    launch(outputs[0], b, n, m, block)
+                entry = (
+                    compiled.run.launch,
+                    compiled.packed_metadata,
+                    compiled.function,
+                    driver.active.get_current_stream,
+                    device0.index or 0,
+                )
+                _CODE[key] = entry
+            launch, packed_metadata, function, get_stream, dev = entry
+            launch(
+                grid,
+                1,
+                1,
+                get_stream(dev),
+                function,
+                packed_metadata,
+                None,
+                None,
+                None,
+                outputs[0],
+                b,
+                n,
+                m,
+                block,
+                exact,
+            )
         return outputs
 
     return backward

@@ -440,6 +440,8 @@ def _eligible_kind(inp, indices, values, accumulate):
         if accumulate or _prod(index_shape) < _FLAT_MIN_M:
             return None, None
         return "flat", index_shape
+    if accumulate:
+        return None, None
     if not inp.is_contiguous():
         return None, None
     if _row_block(_prod(inp.shape[len(indices) :])) == 0:
