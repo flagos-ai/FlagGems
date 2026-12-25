@@ -43,7 +43,7 @@ NATIVE_UNAVAILABLE_REASON = (
     "torch.ops.aten._thnn_fused_lstm_cell_backward_impl is unavailable"
 )
 
-# test_thnn_fused_lstm_cell_backward_impl.py::LSTM_SHAPES -- (batch, hidden)
+# test_thnn_fused_lstm_cell_backward_impl_kunlunxin.py::LSTM_SHAPES -- (batch, hidden)
 _SHAPES = [
     (batch, hidden) for batch in (1, 2, 4, 8, 16) for hidden in (4, 8, 16, 32, 64)
 ]

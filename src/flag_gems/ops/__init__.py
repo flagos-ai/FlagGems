@@ -490,6 +490,9 @@ from flag_gems.ops._thnn_fused_lstm_cell_backward import _thnn_fused_lstm_cell_b
 from flag_gems.ops._thnn_fused_lstm_cell_backward_impl import (
     _thnn_fused_lstm_cell_backward_impl,
 )
+from flag_gems.ops._thnn_fused_lstm_cell_backward_impl import (
+    _thnn_fused_lstm_cell_backward_impl as thnn_fused_lstm_cell_backward_impl,
+)
 from flag_gems.ops._transform_bias_rescale_qkv import _transform_bias_rescale_qkv
 from flag_gems.ops._transformer_encoder_layer_fwd import _transformer_encoder_layer_fwd
 from flag_gems.ops._unpack_dual import _unpack_dual
@@ -3850,6 +3853,7 @@ __all__ = [
     "tensordot",
     "tensordot_out",
     "thnn_conv2d",
+    "thnn_fused_lstm_cell_backward_impl",
     "threshold",
     "threshold_",
     "threshold_backward",

@@ -319,7 +319,7 @@ tests/test_tensordot.py  # test_tensordot_unsupported_dtypes fails on NPU
 tests/test_thnn_fused_gru_cell.py  # test_accuracy_thnn_fused_gru_cell fails on NPU
 tests/test_thnn_fused_gru_cell_backward.py  # test_thnn_fused_gru_cell_backward fails on NPU
 tests/test_thnn_fused_lstm_cell_backward.py  # test_thnn_fused_lstm_cell_backward fails on NPU
-tests/test_thnn_fused_lstm_cell_backward_impl.py  # test_thnn_fused_lstm_cell_backward_impl fails on NPU
+tests/test_thnn_fused_lstm_cell_backward_impl_kunlunxin.py  # test_thnn_fused_lstm_cell_backward_impl fails on NPU
 tests/test_to_copy.py  # test_to_copy_preserve_strides fails on NPU
 tests/test_to_dense_backward.py  # test_to_dense_backward_sparse_uncoalesced fails on NPU
 tests/test_topk_w8a16_fp8.py  # test_topk_fp8_validation fails on NPU
