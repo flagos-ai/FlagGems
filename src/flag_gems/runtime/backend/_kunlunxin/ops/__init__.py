@@ -737,7 +737,7 @@ from .index_reduce_functional import (
 )
 from .index_select import index_select
 from .index_select_backward import index_select_backward
-from .indices_copy import indices_copy_out  # noqa: F401
+from .indices_copy import indices_copy, indices_copy_out  # noqa: F401
 from .int_mm import int_mm, int_mm_out  # noqa: F401
 from .inverse import inverse
 from .ior_scalar import ior_scalar
@@ -1996,6 +1996,7 @@ __all__ = [
     "index_reduce_out",
     "index_select",
     "index_select_backward",
+    "indices_copy",
     "indices_copy_out",
     "inplace_fused_experts",
     "inverse",
