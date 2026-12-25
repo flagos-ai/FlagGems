@@ -257,7 +257,7 @@ def test_asinh_backward_half_rounding_boundary():
         ref = _asinh_numeric_reference(inp.detach().clone()).requires_grad_(True)
     expected = torch.autograd.grad(torch.asinh(ref), ref, grad.to(ref.device))[0]
     actual = torch.autograd.grad(flag_gems.asinh(inp), inp, grad)[0]
-    torch.testing.assert_close(actual.to(expected.device), expected, atol=0, rtol=0)
+    utils.gems_assert_equal(actual.to(expected.device), expected)
 
 
 @pytest.mark.asinh_backward
@@ -476,7 +476,7 @@ def test_backward_real_dispatch(name):
                 return
         actual = torch.autograd.grad(out, inputs, grad)
     for got, want in zip(actual, expected):
-        torch.testing.assert_close(got.to(want.device), want, atol=1e-05, rtol=0.0001)
+        utils.gems_assert_close(got.to(want.device), want, want.dtype, atol=1e-5)
 
 
 class RecordCompute(TorchDispatchMode):
