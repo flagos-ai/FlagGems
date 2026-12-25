@@ -60,7 +60,11 @@ def hardswish_kernel_unmasked(x_ptr, out_ptr, BLOCK_SIZE: tl.constexpr):
 
 
 def _launch(x, out):
-    n = out.numel()
+    n = x.numel()
+    if out.numel() != n:
+        raise ValueError(
+            f"hardswish: out numel ({out.numel()}) must match input numel ({n})"
+        )
     if n == 0:
         return
     block, warps, masked = _pick_block(n)
@@ -97,5 +101,29 @@ def hardswish(x):
 
 def hardswish_out(x, out):
     logger.debug("GEMS_KUNLUNXIN HARDSWISH_OUT")
-    _launch(x.contiguous(), out)
+    if x.device != out.device:
+        raise RuntimeError(
+            f"Expected out tensor to be on device {x.device}, but got {out.device} instead"
+        )
+    if out.dtype != x.dtype:
+        raise RuntimeError(f"Found dtype {out.dtype} but expected {x.dtype}")
+    if torch._C._is_alias_of(x, out) and not (
+        out.data_ptr() == x.data_ptr()
+        and out.stride() == x.stride()
+        and out.shape == x.shape
+    ):
+        raise RuntimeError(
+            "unsupported operation: some elements of the input tensor and the "
+            "written-to tensor refer to a single memory location. "
+            "Please clone() the tensor before performing the operation."
+        )
+    if out.shape != x.shape:
+        out.resize_(x.shape)
+    x_contig = x.contiguous()
+    if out.is_contiguous():
+        _launch(x_contig, out)
+    else:
+        tmp = torch.empty_like(x_contig)
+        _launch(x_contig, tmp)
+        out.copy_(tmp)
     return out
