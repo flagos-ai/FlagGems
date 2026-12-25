@@ -82,6 +82,8 @@ import logging
 import torch
 import triton
 
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
+
 from .eq import (
     _BIG_N,
     _FLOAT_DTYPES,
@@ -183,6 +185,7 @@ def eq_(A, B):
 
 def eq_scalar_(A, B):
     logger.debug("GEMS_ENFLAME_GCU400 EQ_SCALAR_")
+    B = wrap_scalar_to_dtype(B, A.dtype)
     if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
         try:
             y = float(B)

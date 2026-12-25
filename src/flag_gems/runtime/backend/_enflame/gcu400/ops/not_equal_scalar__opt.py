@@ -46,6 +46,7 @@ _OPT_CONFIG = CodeGenConfig(
 )
 
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_INT_DTYPES = (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64)
 _INT32_LIMIT = 0x7FFFFFFF
 _GRID_LIMIT = 65535
 
@@ -57,10 +58,22 @@ _GRID_LIMIT = 65535
 )
 @triton.jit
 def _not_equal_func_scalar(x, y):
-    return x.to(tl.float32) != y.to(tl.float32)
+    if x.dtype == tl.float8e4nv:
+        return x.to(tl.float32) != y.to(tl.float32)
+    elif x.dtype == tl.float8e5:
+        return x.to(tl.float32) != y.to(tl.float32)
+    elif x.dtype.is_floating():
+        # Match ATen TensorIterator promotion: a floating self rounds the scalar
+        # to its own dtype (float16 0.1 -> 0.0999755859375), while an integer self
+        # with a float scalar compares in fp32.
+        return x != y.to(x.dtype)
+    elif y.dtype.is_floating():
+        return x.to(tl.float32) != y.to(tl.float32)
+    else:
+        return x != y.to(x.dtype)
 
 
-@triton.jit(do_not_specialize=["N"])
+@triton.jit(do_not_specialize=["N", "Y"])
 def _not_equal_scalar_flat_kernel(
     X, Out, Y, N, BLOCK: tl.constexpr, EVEN: tl.constexpr
 ):
@@ -79,11 +92,14 @@ def not_equal_scalar(A, B):
     if (
         isinstance(B, (int, float))
         and A.device.type == device
-        and A.dtype in _FLOAT_DTYPES
         and A.is_contiguous()
+        and (
+            A.dtype in _FLOAT_DTYPES
+            or (not isinstance(B, float) and A.dtype in _INT_DTYPES)
+        )
     ):
         try:
-            y = float(B)
+            y = float(B) if A.dtype in _FLOAT_DTYPES else int(B)
         except OverflowError:
             return _not_equal_func_scalar(A, B)
         n = A.numel()

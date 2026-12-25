@@ -205,8 +205,48 @@ def dot_kernel_fp32(
     tl.atomic_add(out_ptr, out)
 
 
+class VdotFunction(torch.autograd.Function):
+    """Autograd node for ``torch.vdot(self, other)``.
+
+    ``vdot`` conjugates its first operand, so its partials are *not* the
+    symmetric pair a plain dot product would give:
+
+        grad_self  = conj(grad_output) * other
+        grad_other = grad_output * self
+
+    These were checked against native Autograd rather than inferred. There is no
+    ``aten::vdot_backward`` schema, so the formula lives in
+    ``flag_gems.ops.vdot_backward`` and runs as Triton kernels. The
+    ``("vdot", ..., Autograd fallthrough)`` entry in ``_FULL_CONFIG`` is what
+    makes ``torch.vdot`` reach this node instead of ATen's.
+    """
+
+    @staticmethod
+    def forward(ctx, self, other):
+        ctx.save_for_backward(self, other)
+        return vdot_impl(self, other)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        self_t, other = ctx.saved_tensors
+        from flag_gems.ops.vdot_backward import vdot_backward
+
+        return vdot_backward(grad_output, self_t, other)
+
+
 def vdot(input: Tensor, other: Tensor):
     logger.debug("GEMS VDOT")
+    if (
+        torch.is_grad_enabled()
+        and isinstance(input, torch.Tensor)
+        and isinstance(other, torch.Tensor)
+        and (input.requires_grad or other.requires_grad)
+    ):
+        return VdotFunction.apply(input, other)
+    return vdot_impl(input, other)
+
+
+def vdot_impl(input: Tensor, other: Tensor):
 
     assert (
         input.dtype == other.dtype

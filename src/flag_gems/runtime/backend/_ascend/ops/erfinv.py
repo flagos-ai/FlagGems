@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.erfinv_ import erfinv_func
+
 logger = logging.getLogger(__name__)
 
 
@@ -63,6 +65,8 @@ def _erfinv_kernel(x_ptr, out_ptr, numel, POLY: tl.constexpr, BLOCK: tl.constexp
 
 def erfinv(x):
     logger.debug("GEMS_ASCEND ERFINV")
+    if not x.is_floating_point() and not x.is_complex():
+        return erfinv_func(x)
     xc = x.contiguous()
     out = torch.empty_like(xc)
     numel = xc.numel()
