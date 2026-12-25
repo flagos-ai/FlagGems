@@ -50,6 +50,9 @@ from flag_gems.ops._batch_norm_with_update import _batch_norm_with_update
 from flag_gems.ops._batch_norm_with_update_functional import (
     _batch_norm_with_update_functional,
 )
+from flag_gems.ops._batch_norm_with_update_functional import (
+    _batch_norm_with_update_functional as batch_norm_with_update_functional,
+)
 from flag_gems.ops._cholesky_solve_helper import _cholesky_solve_helper
 from flag_gems.ops._chunk_cat import chunk_cat as _chunk_cat
 from flag_gems.ops._coalesce import _coalesce, _coalesce_out
@@ -2601,6 +2604,7 @@ __all__ = [
     "batch_norm_no_update_backward",
     "batch_norm_stats",
     "batch_norm_update_stats",
+    "batch_norm_with_update_functional",
     "bernoulli",
     "bernoulli_",
     "bilinear",

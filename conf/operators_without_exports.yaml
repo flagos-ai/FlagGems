@@ -18,7 +18,6 @@
 - baddbmm_backward
 - batch_norm_impl_index_backward
 - batch_norm_with_update
-- batch_norm_with_update_functional
 - bernoulli_backward
 - bernoulli_backward_
 - bernoulli_tensor_backward_
