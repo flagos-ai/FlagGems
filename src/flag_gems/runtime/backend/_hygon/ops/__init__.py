@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from flag_gems.ops.is_same_size import is_same_size
+
 from ._adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
 from ._adaptive_avg_pool3d_backward import _adaptive_avg_pool3d_backward
 from ._addmm_activation import _addmm_activation
@@ -703,6 +705,7 @@ __all__ = [
     "inner",
     "int_mm",
     "int_mm_out",
+    "is_same_size",
     "isin",
     "jagged_to_padded_dense_forward",
     "layer_norm",
