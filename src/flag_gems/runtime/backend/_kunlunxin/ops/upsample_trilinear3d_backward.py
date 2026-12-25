@@ -652,6 +652,23 @@ def _packed_view(t):
     return t.reshape(-1).view(torch.int64)
 
 
+def _packed_viewable(t):
+    """Whether ``t`` can be viewed as packed ``int64`` words.
+
+    ``.contiguous()`` keeps the storage offset of an already-contiguous input,
+    so an odd-offset fp32 slice (e.g. ``torch.ones(65)[1:].view(...)``) cannot
+    be ``view(torch.int64)``-ed.  The packed kernels also load 8-byte words, so
+    require 8-byte alignment of both the storage offset and the base pointer.
+    """
+    return (
+        t.dtype == torch.float32
+        and t.is_contiguous()
+        and t.numel() % 2 == 0
+        and (t.storage_offset() * t.element_size()) % 8 == 0
+        and t.data_ptr() % 8 == 0
+    )
+
+
 def _row_pass(src, align_corners, outer, oax, mid, in_ax, inner2, s, kt, out_words):
     """One non-innermost axis reduction: (outer, in_ax, mid, inner) -> (outer, oax, mid, inner).
 
@@ -843,13 +860,17 @@ def upsample_trilinear3d_backward(
             (N, C, ID, IH, IW), device=grad_output.device, dtype=grad_output.dtype
         )
 
+    # Both packed passes view ``grad_out`` as int64 words; an unaligned
+    # storage offset must stay on the gather path instead.
+    packed_ok = _packed_viewable(grad_out)
+
     sd = _axis_scale(ID, OD, align_corners, scales_d)
     sh = _axis_scale(IH, OH, align_corners, scales_h)
     sw = _axis_scale(IW, OW, align_corners, scales_w)
 
     # Exact 2x fp32 fast path: fixed 4-tap closed-form weights on every axis.
     if (
-        grad_output.dtype == torch.float32
+        packed_ok
         and OD == 2 * ID
         and OH == 2 * IH
         and OW == 2 * IW
@@ -886,14 +907,7 @@ def upsample_trilinear3d_backward(
 
     # The packed separable path needs fp32, an even inner axis (two columns per
     # int64 word) and non-degenerate scale on every axis.
-    if (
-        grad_output.dtype == torch.float32
-        and IW % 2 == 0
-        and OW % 2 == 0
-        and sd > 0.0
-        and sh > 0.0
-        and sw > 0.0
-    ):
+    if packed_ok and IW % 2 == 0 and OW % 2 == 0 and sd > 0.0 and sh > 0.0 and sw > 0.0:
         return _separable(
             grad_out,
             (N, C, ID, IH, IW),
