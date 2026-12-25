@@ -57,12 +57,14 @@ from .amin import amin
 from .amin_ import amin_
 from .aminmax import _aminmax, _aminmax_out, aminmax
 from .angle import angle
-from .any import any, any_dim, any_dims
+from .any import any, any_dim
+from .any_dims import any_dims
 from .arange import arange, arange_start
 from .arccos import arccos
 from .arccos_ import arccos_
 from .arccosh_ import arccosh_
 from .arcsin import arcsin
+from .arcsin_ import arcsin_
 from .arctan import arctan
 from .arctan_ import arctan_
 from .arctanh import arctanh
@@ -135,6 +137,7 @@ from .cosh_ import cosh_
 from .cosh_out import cosh_out
 from .cosine_embedding_loss import cosine_embedding_loss
 from .count_nonzero import count_nonzero
+from .cov import cov
 from .cross import cross
 from .cross_out import cross_out
 from .cudnn_convolution import cudnn_convolution
@@ -147,6 +150,7 @@ from .deg2rad_ import deg2rad_
 from .deg2rad_out import deg2rad_out
 from .diag import diag
 from .diag_embed import diag_embed
+from .diagflat import diagflat
 from .diagonal import diagonal_backward
 from .diagonal_copy import diagonal_copy
 from .diagonal_scatter import diagonal_scatter
@@ -180,6 +184,7 @@ from .fake_quantize_per_tensor_affine_cachemask_out import (
     fake_quantize_per_tensor_affine_cachemask_out,
 )
 from .feature_dropout import feature_dropout
+from .feature_dropout_ import feature_dropout_
 from .fft_ifftshift import fft_ifftshift
 from .fill import fill_scalar, fill_scalar_, fill_tensor, fill_tensor_
 from .fill_diagonal_ import fill_diagonal_
@@ -188,10 +193,12 @@ from .fill_tensor_out import fill_tensor_out
 from .fix import fix
 from .flash_api import mha_fwd, mha_varlan_fwd, mha_varlan_fwd_opt  # noqa: F401
 from .flash_attention_backward import flash_attention_backward
+from .flatten_dense_tensors import flatten_dense_tensors
 from .flip import flip
 from .float_power_ import float_power_tensor_scalar_, float_power_tensor_tensor_
 from .float_power_scalar_tensor_out import float_power_scalar_tensor_out
 from .floor import floor
+from .floor_divide import floor_divide, floor_divide_
 from .floor_out import floor_out
 from .foreach_abs import foreach_abs
 from .foreach_abs_ import foreach_abs_
@@ -391,6 +398,7 @@ from .linspace import linspace
 from .log1p import log1p
 from .log2 import log2
 from .log2_ import log2_
+from .log2_backward import log2_backward
 from .log10_out import log10_out
 from .log_ import log_
 from .log_normal import log_normal
@@ -674,6 +682,7 @@ __all__ = [
     "arccos_",
     "arccosh_",
     "arcsin",
+    "arcsin_",
     "arctan",
     "arctan_",
     "arctanh",
@@ -738,6 +747,7 @@ __all__ = [
     "cosh_out",
     "cosine_embedding_loss",
     "count_nonzero",
+    "cov",
     "cross",
     "cross_out",
     "cudnn_convolution",
@@ -750,6 +760,7 @@ __all__ = [
     "deg2rad_out",
     "diag",
     "diag_embed",
+    "diagflat",
     "diagonal_backward",
     "diagonal_copy",
     "diagonal_scatter",
@@ -777,6 +788,7 @@ __all__ = [
     "fake_quantize_per_tensor_affine_cachemask",
     "fake_quantize_per_tensor_affine_cachemask_out",
     "feature_dropout",
+    "feature_dropout_",
     "fft_ifftshift",
     "fill_diagonal_",
     "fill_scalar",
@@ -790,11 +802,14 @@ __all__ = [
     "flash_attention_forward",
     "flash_attn_varlen_func",
     "flash_attn_varlen_opt_func",
+    "flatten_dense_tensors",
     "flip",
     "float_power_scalar_tensor_out",
     "float_power_tensor_scalar_",
     "float_power_tensor_tensor_",
     "floor",
+    "floor_divide",
+    "floor_divide_",
     "floor_out",
     "foreach_abs",
     "foreach_abs_",
@@ -1001,6 +1016,7 @@ __all__ = [
     "log1p",
     "log2",
     "log2_",
+    "log2_backward",
     "log_",
     "log_normal",
     "log_normal_",
