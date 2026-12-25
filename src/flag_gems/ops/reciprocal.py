@@ -115,10 +115,19 @@ def _reciprocal_impl(A, out=None):
         # as on master. Out of place, the values the view stands for are read.
         A = _without_lazy_bits(A)
     if A.is_complex():
+        if out is None:
+            out = torch.empty_like(A)
+        elif A.is_conj():
+            # In place, the kernel reads and writes the storage under the view,
+            # which is what a conjugate view needs: 1 / conj(z) is conj(1 / z).
+            # ``view_as_real`` refuses the conjugate bit, so the access goes
+            # through the view without it.
+            plain = A.conj()
+            _reciprocal_complex_planes(plain, plain)
+            return A
         # The planes are written element by element, so ``out`` may be ``A`` itself.
-        output = A if out is not None else torch.empty_like(A)
-        _reciprocal_complex_planes(A, output)
-        return output
+        _reciprocal_complex_planes(A, out)
+        return out
     compute, result = promoted_dtypes(A, kind="INT_TO_FLOAT")
     output = pointwise_output((A,), result, out)
     if compute == result == output.dtype == torch.float64 and A.device.type == "npu":

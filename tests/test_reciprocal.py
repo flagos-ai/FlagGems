@@ -286,6 +286,40 @@ def test_reciprocal__complex(shape, dtype):
     utils.gems_assert_close(inp, ref_out, dtype)
 
 
+@pytest.mark.reciprocal_
+@pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
+def test_reciprocal__complex_conjugate_view(dtype):
+    """In place, a conjugate view gets the conjugate of the reciprocal, as for ATen."""
+    inp = _complex_input((37, 5), dtype)
+    ref_inp = utils.to_reference(inp, True)
+
+    res_view, ref_view = inp.conj(), ref_inp.conj()
+    ref_out = ref_view.reciprocal_()
+    res_out = flag_gems.reciprocal_(res_view)
+
+    assert res_out is res_view
+    utils.gems_assert_close(res_view.clone(), ref_out, dtype)
+    utils.gems_assert_close(inp.clone(), ref_inp, dtype)
+
+
+@pytest.mark.reciprocal_
+@pytest.mark.parametrize("dtype", COMPLEX_DTYPES + list(utils.FLOAT_DTYPES))
+def test_reciprocal__negative_view(dtype):
+    """In place, a negative view gets the negative of the reciprocal, as for ATen."""
+    if dtype.is_complex:
+        inp = _complex_input((37, 5), dtype)
+    else:
+        inp = torch.randn((37, 5), dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp, True)
+
+    res_view, ref_view = torch._neg_view(inp), torch._neg_view(ref_inp)
+    ref_out = ref_view.reciprocal_()
+    res_out = flag_gems.reciprocal_(res_view)
+
+    assert res_out is res_view
+    utils.gems_assert_close(res_view.clone(), ref_out, dtype, equal_nan=True)
+
+
 @pytest.mark.reciprocal
 @pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
 def test_reciprocal_complex_registered(dtype, registered_reciprocal):
