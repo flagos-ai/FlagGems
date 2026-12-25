@@ -327,34 +327,73 @@ def _all_scalars_from_record(shape_detail):
     return tuple(sorted(scalars))
 
 
+def _iter_base_input_specs(cfg):
+    """Yield flat tensor/scalar spec dicts from a baseline record's inputs.
+
+    Baseline collectors use two layouts: a name -> {"shape": ...} mapping and
+    {"args": [...], "kwargs": {...}}. Walk both so the signature fallback sees
+    the same tensors as ``record_shapes()``. Raw scalar arguments (for example
+    an ``output_size`` list) are not specs and are ignored here.
+    """
+    if not isinstance(cfg, dict):
+        return
+    inputs = cfg.get("inputs")
+    if not isinstance(inputs, dict):
+        return
+    stack = [inputs]
+    while stack:
+        item = stack.pop(0)
+        if isinstance(item, dict):
+            if "shape" in item or "scalar" in item:
+                yield item
+            else:
+                stack[:0] = list(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack[:0] = list(item)
+
+
 def _base_shapes_from_config(cfg):
     """Collect all tensor shapes from a baseline record's config.inputs.
 
-    Symmetric with _all_tensor_shapes_from_record: the collector writes each
-    input tensor as {"shape": [...]} and each scalar as {"scalar": v}. Returns
-    None when config/inputs is missing, meaning the record cannot be matched by
-    signature and only its raw key can be used.
+    Symmetric with _all_tensor_shapes_from_record: every input tensor is
+    recorded as {"shape": [...]}. Returns None when config/inputs is missing,
+    meaning the record cannot be matched by signature and only its raw key can
+    be used.
     """
-    if not isinstance(cfg, dict):
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("inputs"), dict):
         return None
-    inputs = cfg.get("inputs")
-    if not isinstance(inputs, dict):
-        return None
-    shapes = []
-    for v in inputs.values():
-        if isinstance(v, dict) and isinstance(v.get("shape"), list):
-            shapes.append(tuple(v["shape"]))
+    shapes = [
+        tuple(spec["shape"])
+        for spec in _iter_base_input_specs(cfg)
+        if isinstance(spec.get("shape"), list)
+    ]
     return tuple(sorted(shapes))
 
 
 def _base_scalars_from_config(cfg):
     """Collect scalar values from config.inputs as a sorted tuple, symmetric with the record side."""
     scalars = []
-    inputs = (cfg or {}).get("inputs", {})
-    if isinstance(inputs, dict):
-        for v in inputs.values():
-            if isinstance(v, dict) and "scalar" in v:
-                scalars.append(repr(v["scalar"]))
+    inputs = (cfg or {}).get("inputs")
+    if not isinstance(inputs, dict):
+        return ()
+    stack = [inputs]
+    while stack:
+        item = stack.pop(0)
+        if isinstance(item, dict):
+            if "shape" in item:
+                if "scalar" in item:
+                    scalars.append(repr(item["scalar"]))
+                continue
+            if "scalar" in item:
+                scalars.append(repr(item["scalar"]))
+                continue
+            stack[:0] = list(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack[:0] = list(item)
+        elif isinstance(item, bool):
+            scalars.append(repr(item))
+        elif isinstance(item, (int, float, str)):
+            scalars.append(repr(item))
     return tuple(sorted(scalars))
 
 
@@ -478,6 +517,12 @@ def lookup_base_record_ex(base_data, op_name, dtype, shape_detail, variant=None)
                     None,
                     f"operator '{op_name}' shape key {key!r} has no matching dtype {dtype}",
                 )
+            # A placeholder row (e.g. the collector bound this legacy case to
+            # another dtype) has no latency; report it as unsupported instead
+            # of returning a record without a measurement.
+            reason = _unsupported_baseline_reason(rec)
+            if reason:
+                return None, f"baseline row is marked unsupported: {reason}"
             return rec, None
         first_shape = _first_tensor_shape(shape_detail)
         if first_shape is None:

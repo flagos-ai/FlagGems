@@ -40,6 +40,7 @@ DIAGONAL_COPY_SHAPES = [
 ]
 
 
+@pytest.mark.diagonal
 @pytest.mark.diagonal_copy
 @pytest.mark.parametrize("shape", DIAGONAL_COPY_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -95,22 +96,26 @@ def test_diagonal_copy_int(shape, dtype, offset, dims):
 @pytest.mark.parametrize("offset", [0, 1, -1])
 def test_diagonal_copy_low_precision(shape, dtype, offset):
     if dtype in utils.FP8_DTYPES:
-        # A pure bit copy, so every value must round-trip exactly.
-        inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device).to(dtype)
+        # Generate input bytes on CPU so this storage-copy test does not
+        # require a device kernel that converts float32 to FP8.
+        ref_inp = torch.randn(shape, dtype=torch.float32).to(dtype)
+        inp = ref_inp.to(flag_gems.device)
     else:
         # Stay inside each dtype's range (uint8 rejects negatives).
         lo, hi = torch.iinfo(dtype).min, torch.iinfo(dtype).max
         inp = torch.randint(max(lo, -100), min(hi, 100) + 1, shape, dtype=dtype).to(
             flag_gems.device
         )
+        ref_inp = utils.to_reference(inp)
 
-    ref_inp = utils.to_reference(inp)
     ref_out = torch.diagonal_copy(ref_inp, offset, 0, 1)
     res_out = flag_gems.diagonal_copy(inp, offset, 0, 1)
 
     assert res_out.dtype == ref_out.dtype
     if dtype in utils.FP8_DTYPES:
-        utils.gems_assert_close(res_out, ref_out, dtype)
+        utils.gems_assert_equal(
+            res_out.cpu().view(torch.uint8), ref_out.cpu().view(torch.uint8)
+        )
     else:
         utils.gems_assert_equal(res_out, ref_out)
 
@@ -279,3 +284,93 @@ def test_diagonal_copy_broadcast(shapes, dtype, offset):
     ref_out = torch.diagonal_copy(ref_inp, offset, 0, 1)
     res_out = flag_gems.diagonal_copy(expanded, offset, 0, 1)
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.diagonal_copy
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend dispatch coverage"
+)
+@pytest.mark.parametrize("offset", [-2, 1, 100])
+def test_diagonal_copy_ascend_strided_copy(offset, caplog):
+    host = torch.arange(4 * 6 * 11, dtype=torch.float32).reshape(4, 6, 11)
+    device = host.to(flag_gems.device)
+    ref_input = host[1:, ::2, 1::2].permute(2, 0, 1)
+    inp = device[1:, ::2, 1::2].permute(2, 0, 1)
+    ref = torch.diagonal_copy(ref_input, offset, -3, -1)
+
+    implementation = flag_gems.diagonal_copy
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(implementation)):
+        actual = implementation(inp, offset, -3, -1)
+    assert "GEMS_ASCEND DIAGONAL_COPY" in caplog.text
+    assert actual.shape == ref.shape
+    assert actual.stride() == ref.stride()
+    assert actual.dtype == ref.dtype
+    if actual.numel():
+        assert actual.untyped_storage().data_ptr() != inp.untyped_storage().data_ptr()
+    utils.gems_assert_equal(actual, ref)
+
+
+@pytest.mark.diagonal_copy
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend storage-word copy"
+)
+@pytest.mark.parametrize(
+    "dtype,conjugate",
+    [
+        (torch.float32, False),
+        (torch.float64, False),
+        (torch.complex64, False),
+        (torch.complex64, True),
+        (torch.complex128, False),
+        (torch.complex128, True),
+    ],
+)
+@pytest.mark.parametrize("negative", [False, True])
+def test_diagonal_copy_ascend_storage_word_views(dtype, conjugate, negative):
+    """Copy the exact component bits of a sliced view, including lazy signs."""
+    parts = torch.tensor(
+        [0.0, -0.0, 1.0 + 2**-40, -4.0, float("inf"), -float("inf"), float("nan")],
+        dtype=torch.float64,
+    )
+    real = parts.repeat(2, 9, 2)
+    host = torch.complex(real, real.roll(2, -1)) if dtype.is_complex else real
+    host = host.to(dtype)
+
+    def view(x):
+        x = x[:, 1:, 1::2]
+        if conjugate:
+            x = x.conj()
+        return torch._neg_view(x) if negative else x
+
+    inp = view(host.to(flag_gems.device))
+    assert inp.is_conj() == conjugate and inp.is_neg() == negative
+    ref = torch.diagonal_copy(view(host), -1, -2, -1)
+    actual = flag_gems.diagonal_copy(inp, -1, -2, -1)
+    assert actual.shape == ref.shape and actual.dtype == ref.dtype
+    assert actual.stride() == ref.stride() and actual.is_contiguous()
+    assert not actual.is_conj() and not actual.is_neg()
+    assert actual.untyped_storage().data_ptr() != inp.untyped_storage().data_ptr()
+    utils.gems_assert_equal(actual.cpu().view(torch.uint8), ref.view(torch.uint8))
+
+
+@pytest.mark.diagonal_copy
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend DMA tiling")
+@pytest.mark.parametrize(
+    "shape,args",
+    [
+        ((37, 43, 40), ()),
+        ((641, 653), ()),
+        ((47, 27, 105), (0, 0, 2)),
+        ((8193, 11, 13), (-1, 1, 2)),
+        ((21, 23, 8193), ()),
+    ],
+)
+def test_diagonal_copy_ascend_grid_stride(shape, args):
+    """Exercise default axes, column splitting and non-aligned row tails."""
+    host = torch.arange(torch.Size(shape).numel(), dtype=torch.float32).reshape(shape)
+    inp = host.to(flag_gems.device)
+    ref = torch.diagonal_copy(host, *args)
+    actual = flag_gems.diagonal_copy(inp, *args)
+    assert actual.stride() == ref.stride()
+    assert actual.untyped_storage().data_ptr() != inp.untyped_storage().data_ptr()
+    utils.gems_assert_equal(actual, ref)

@@ -138,6 +138,14 @@ def addr(input, vec1, vec2, *, beta=1, alpha=1):
     if isinstance(alpha, torch.Tensor):
         alpha = alpha.item()
 
+    if torch.is_grad_enabled() and (
+        input.requires_grad or vec1.requires_grad or vec2.requires_grad
+    ):
+        return _AddrFunction.apply(input, vec1, vec2, beta, alpha)
+    return _addr_forward(input, vec1, vec2, beta, alpha)
+
+
+def _addr_forward(input, vec1, vec2, beta, alpha):
     M = vec1.shape[0]
     N = vec2.shape[0]
     output_shape = (M, N)
@@ -204,3 +212,95 @@ def addr(input, vec1, vec2, *, beta=1, alpha=1):
                 exc,
             )
             tile = max(_TILE_RETRY_FLOOR, tile // 2)
+
+
+class _AddrFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input, vec1, vec2, beta, alpha):
+        ctx.save_for_backward(vec1, vec2)
+        ctx.beta = beta
+        ctx.alpha = alpha
+        return _addr_forward(input, vec1, vec2, beta, alpha)
+
+    @staticmethod
+    def backward(ctx, grad):
+        vec1, vec2 = ctx.saved_tensors
+        return (*addr_backward(grad, vec1, vec2, ctx.beta, ctx.alpha), None, None)
+
+
+@triton.jit(do_not_specialize=["alpha", "beta"])
+def _addr_backward_kernel(
+    grad,
+    v1,
+    v2,
+    dx,
+    dv1,
+    dv2,
+    beta,
+    alpha,
+    gm,
+    gn,
+    s1,
+    s2,
+    xm,
+    xn,
+    M,
+    N,
+    BLOCK: tl.constexpr,
+):
+    # One program owns a row or column. Both use a single reduction axis
+    # so that the two contractions can share one launch on XPU.
+    pid = tl.program_id(0)
+    row = pid < M
+    idx = tl.where(row, pid, pid - M)
+    length = tl.where(row, N, M)
+    base = idx.to(tl.int64) * tl.where(row, gm, gn)
+    step = tl.where(row, gn, gm)
+    acc = tl.zeros((BLOCK,), tl.float32)
+    for start in range(0, length, BLOCK):
+        k = start + tl.arange(0, BLOCK)
+        mask = k < length
+        g = tl.load(grad + base + k.to(tl.int64) * step, mask, 0.0).to(tl.float32)
+        if row:
+            v = tl.load(v2 + k.to(tl.int64) * s2, mask, 0.0).to(tl.float32)
+            tl.store(dx + idx.to(tl.int64) * xm + k.to(tl.int64) * xn, g * beta, mask)
+        else:
+            v = tl.load(v1 + k.to(tl.int64) * s1, mask, 0.0).to(tl.float32)
+        acc += g * v
+    total = tl.sum(acc, 0) * alpha
+    if row:
+        tl.store(dv1 + idx, total)
+    else:
+        tl.store(dv2 + idx, total)
+
+
+def addr_backward(grad_output, vec1, vec2, beta=1.0, alpha=1.0):
+    logger.debug("GEMS_KUNLUNXIN ADDR_BACKWARD")
+    m, n = grad_output.shape
+    if vec1.shape != (m,) or vec2.shape != (n,):
+        raise ValueError("grad_output dimensions must match vec1 and vec2 lengths")
+    if not (grad_output.device == vec1.device == vec2.device):
+        raise ValueError("grad_output and vectors must be on the same device")
+    dx = torch.empty_like(grad_output)
+    dv1 = torch.empty_like(vec1, memory_format=torch.contiguous_format)
+    dv2 = torch.empty_like(vec2, memory_format=torch.contiguous_format)
+    if m + n:
+        with torch_device_fn.device(grad_output.device):
+            _addr_backward_kernel[(m + n,)](
+                grad_output,
+                vec1,
+                vec2,
+                dx,
+                dv1,
+                dv2,
+                beta,
+                alpha,
+                *grad_output.stride(),
+                vec1.stride(0),
+                vec2.stride(0),
+                *dx.stride(),
+                m,
+                n,
+                BLOCK=64,
+            )
+    return dx, dv1, dv2
