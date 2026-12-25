@@ -1015,6 +1015,14 @@ from flag_gems.ops.foreach_maximum_backward import (  # noqa: F401
     foreach_maximum_backward,
 )
 from flag_gems.ops.foreach_norm_backward import foreach_norm_backward
+from flag_gems.ops.foreach_pow_backward import (  # noqa: F401
+    ForeachPowFunction,
+    ForeachPowScalarAndTensorFunction,
+    ForeachPowScalarListFunction,
+    foreach_pow_backward,
+    foreach_pow_scalar_and_tensor_backward,
+    foreach_pow_scalar_list_backward,
+)
 from flag_gems.ops.fp8_matmul import fp8_matmul  # noqa: F401
 from flag_gems.ops.frac_ import frac, frac_
 from flag_gems.ops.fractional_max_pool2d import (
@@ -2911,7 +2919,11 @@ __all__ = [
     "fmod_tensor_",
     "foreach_maximum_backward",
     "foreach_norm_backward",
+    "foreach_pow_backward",
+    "foreach_pow_scalar_and_tensor_backward",
+    "foreach_pow_scalar_list_backward",
     "ForeachMaximumFunction",
+    "fp8_matmul",
     "frac",
     "frac_",
     "fractional_max_pool2d",
