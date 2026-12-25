@@ -121,5 +121,7 @@ def gated_adaptive_layer_norm(x, update, gate, shift, scale, eps=1e-6):
                 float(eps),
                 D=d,
                 BLOCK=triton.next_power_of_2(d),
+                # A fused multiply-add would bypass the FP16 rounding of update * gate.
+                enable_fp_fusion=False,
             )
     return residual, norm

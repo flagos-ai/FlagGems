@@ -41,6 +41,21 @@ def test_gated_adaptive_layer_norm(tokens, width):
 
 
 @pytest.mark.gated_adaptive_layer_norm
+@pytest.mark.parametrize("width", [1, 97, 1024])
+def test_gated_adaptive_layer_norm_rounds_product(width):
+    # (65/64)**2 rounds to 33/32 in FP16. A single FMA leaves 1/4096.
+    x = torch.full(
+        (1, 1, width), -33 / 32, device=flag_gems.device, dtype=torch.float16
+    )
+    update = torch.full_like(x, 65 / 64)
+    gate = update[:, 0]
+    zeros = torch.zeros_like(gate)
+    residual, norm = flag_gems.gated_adaptive_layer_norm(x, update, gate, zeros, zeros)
+    torch.testing.assert_close(residual, torch.zeros_like(x), rtol=0, atol=0)
+    torch.testing.assert_close(norm, torch.zeros_like(norm), rtol=0, atol=0)
+
+
+@pytest.mark.gated_adaptive_layer_norm
 def test_gated_adaptive_layer_norm_invalid_inputs():
     x = torch.empty(2, 3, 64, device=flag_gems.device, dtype=torch.float16)
     p = x[:, 0]
