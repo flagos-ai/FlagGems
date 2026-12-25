@@ -6,6 +6,10 @@ import flag_gems
 from . import accuracy_utils as utils
 
 IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+# Backends whose device torch._batch_norm_impl_index disagrees with PyTorch's
+# CPU semantics: Ascend reports the variance in the save_var slot instead of
+# invstd; evaluate the reference on CPU there (as Kunlunxin already does).
+REFERENCE_ON_CPU = flag_gems.vendor_name in ("ascend", "kunlunxin")
 
 
 @pytest.mark.batch_norm_impl_index
@@ -45,7 +49,7 @@ def test__batch_norm_impl_index(shape, dtype, affine):
     ref_running_mean = utils.to_reference(running_mean, True)
     ref_running_var = utils.to_reference(running_var, True)
 
-    if IS_KUNLUNXIN and ref_inp.device.type != "cpu":
+    if REFERENCE_ON_CPU and ref_inp.device.type != "cpu":
         ref_inp = ref_inp.cpu()
         ref_weight = ref_weight.cpu() if ref_weight is not None else None
         ref_bias = ref_bias.cpu() if ref_bias is not None else None
@@ -123,7 +127,7 @@ def test_batch_norm_impl_index_strided_running_stats(shape, dtype):
     ref_running_mean = utils.to_reference(running_mean, True)
     ref_running_var = utils.to_reference(running_var, True)
 
-    if IS_KUNLUNXIN and ref_inp.device.type != "cpu":
+    if REFERENCE_ON_CPU and ref_inp.device.type != "cpu":
         ref_inp = ref_inp.cpu()
         ref_weight = ref_weight.cpu()
         ref_bias = ref_bias.cpu()

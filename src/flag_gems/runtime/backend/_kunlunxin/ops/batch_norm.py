@@ -1197,35 +1197,6 @@ def batch_norm_fused_train_kernel(
         )
 
 
-def _stage_running_stat(stat):
-    """Return a unit-stride tensor holding ``stat``'s values.
-
-    The training and inference kernels index running_mean/running_var with
-    unit-stride pointer arithmetic (``ptr + c``), which is wrong for a strided
-    view such as ``buffer[::2]``: reads would pick the wrong slots and updates
-    would clobber unrelated storage. Only non-contiguous stats pay for a copy.
-    """
-    if stat is None or stat.is_contiguous():
-        return stat
-    return stat.contiguous()
-
-
-def _write_back_running_stats(running_mean, staged_mean, running_var, staged_var):
-    """Copy staged running-stat updates back into the caller's views."""
-    device = None
-    if staged_mean is not running_mean:
-        device = running_mean.device
-    elif staged_var is not running_var:
-        device = running_var.device
-    if device is None:
-        return
-    with torch_device_fn.device(device):
-        if staged_mean is not running_mean:
-            running_mean.copy_(staged_mean)
-        if staged_var is not running_var:
-            running_var.copy_(staged_var)
-
-
 def batch_norm(
     input: Tensor,
     weight=None,
@@ -1240,9 +1211,6 @@ def batch_norm(
 ):
     logger.debug("GEMS_KUNLUNXIN BATCH_NORM")
 
-    running_mean_work = _stage_running_stat(running_mean)
-    running_var_work = _stage_running_stat(running_var)
-
     if not training:
         input_3d = make_3d_for_bn(input)
         if not input_3d.is_contiguous():
@@ -1251,13 +1219,7 @@ def batch_norm(
         n_slices = batch_dim * feat_dim
         if n_slices > 0:
             output, _, _, _ = _batch_norm_no_update(
-                input,
-                weight,
-                bias,
-                running_mean_work,
-                running_var_work,
-                momentum,
-                eps,
+                input, weight, bias, running_mean, running_var, momentum, eps
             )
             mean = torch.empty(feat_dim, device=input.device, dtype=input.dtype)
             inv_std = torch.empty_like(mean)
@@ -1282,10 +1244,10 @@ def batch_norm(
     output = torch.empty_like(input_3d)
     input_flat = input_3d.reshape(-1)
     output_flat = output.reshape(-1)
-    has_rm = running_mean_work is not None and (
+    has_rm = running_mean is not None and (
         update_running_all_dtypes or input.dtype == torch.float32
     )
-    has_rv = running_var_work is not None and (
+    has_rv = running_var is not None and (
         update_running_all_dtypes or input.dtype == torch.float32
     )
     has_weight = weight is not None
@@ -1315,8 +1277,8 @@ def batch_norm(
                 inv_std_d,
                 mean_d,
                 inv_std_d,
-                running_mean_work if has_rm else mean_d,
-                running_var_work if has_rv else inv_std_d,
+                running_mean if has_rm else mean_d,
+                running_var if has_rv else inv_std_d,
                 weight if has_weight else mean_d,
                 bias if has_bias else inv_std_d,
                 count,
@@ -1340,9 +1302,6 @@ def batch_norm(
                 isCloseVectorization=False,
                 buffer_size_limit=8192,
             )
-        _write_back_running_stats(
-            running_mean, running_mean_work, running_var, running_var_work
-        )
         return output.view_as(input), mean_d, inv_std_d
 
     # Fallback: the 3-stage per-slice path (kept from the original vendor
@@ -1361,8 +1320,8 @@ def batch_norm(
                 inv_std_f,
                 mean_d,
                 inv_std_d,
-                running_mean_work if has_rm else mean_f,
-                running_var_work if has_rv else mean_f,
+                running_mean if has_rm else mean_f,
+                running_var if has_rv else mean_f,
                 batch_dim,
                 feat_dim,
                 spatial_dim,
@@ -1395,9 +1354,6 @@ def batch_norm(
                 buffer_size_limit=2048,
                 isCloseVectorization=True,
             )
-        _write_back_running_stats(
-            running_mean, running_mean_work, running_var, running_var_work
-        )
         return output.view_as(input), mean_d, inv_std_d
 
     tile_s, need_mask = _bn_train_tile_s(spatial_dim)
@@ -1464,8 +1420,8 @@ def batch_norm(
             combine_sqsum,
             mean_f,
             inv_std_f,
-            running_mean_work if has_rm else part_sum,
-            running_var_work if has_rv else part_sum,
+            running_mean if has_rm else part_sum,
+            running_var if has_rv else part_sum,
             combine_batch_dim,
             feat_dim,
             count,
@@ -1505,9 +1461,6 @@ def batch_norm(
                 NEED_MASK=need_mask,
             )
 
-    _write_back_running_stats(
-        running_mean, running_mean_work, running_var, running_var_work
-    )
     return output.view_as(input), mean, inv_std
 
 
