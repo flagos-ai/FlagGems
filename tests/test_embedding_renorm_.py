@@ -50,7 +50,7 @@ def test_embedding_renorm_(shape, dtype, norm_type, max_norm):
         0, num_embeddings, (num_indices,), dtype=torch.long, device=flag_gems.device
     )
 
-    ref_inp = utils.to_reference(inp)
+    ref_inp = utils.to_reference(inp.clone(), True)
     ref_indices = utils.to_reference(indices)
 
     ref_out = torch.ops.aten.embedding_renorm_(
@@ -60,5 +60,91 @@ def test_embedding_renorm_(shape, dtype, norm_type, max_norm):
 
     # embedding_renorm_ is in-place: validate both the returned handle and the
     # mutated input tensor against the reference.
+    assert res_out is inp
     utils.gems_assert_close(res_out, ref_out, dtype)
     utils.gems_assert_close(inp, ref_inp, dtype)
+
+
+@pytest.mark.embedding_renorm_
+def test_embedding_renorm_log(caplog):
+    inp = torch.randn(32, 64, dtype=torch.float32, device=flag_gems.device) * 1.5
+    indices = torch.randint(0, 32, (16,), dtype=torch.long, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.clone(), True)
+    ref_indices = utils.to_reference(indices)
+    ref_out = torch.ops.aten.embedding_renorm_(ref_inp, ref_indices, 1.0, 2.0)
+
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.embedding_renorm_)
+    ):
+        res_out = flag_gems.embedding_renorm_(inp, indices, 1.0, 2.0)
+
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.embedding_renorm_)} EMBEDDING_RENORM_"
+        in caplog.text
+    )
+    assert res_out is inp
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.embedding_renorm_
+@pytest.mark.parametrize(
+    "case",
+    [
+        "empty_indices",
+        "heavy_duplicates",
+        "odd_dim",
+        "wide_dim",
+        "sparse_indices",
+        "indices_2d_int32",
+        "special_unindexed",
+    ],
+)
+def test_embedding_renorm_edge_cases(case):
+    dtype = torch.float32
+    if case == "empty_indices":
+        if flag_gems.vendor_name != "ascend":
+            pytest.skip(
+                "ATen CUDA embedding_renorm_ raises invalid argument on empty indices"
+            )
+        inp = torch.randn(32, 64, dtype=dtype, device=flag_gems.device) * 2.0
+        indices = torch.empty((0,), dtype=torch.long, device=flag_gems.device)
+    elif case == "heavy_duplicates":
+        inp = torch.randn(64, 128, dtype=dtype, device=flag_gems.device) * 2.0
+        indices = torch.tensor(
+            [5, 5, 5, 17, 17, 5, 31, 17, 5], dtype=torch.long, device=flag_gems.device
+        )
+    elif case == "odd_dim":
+        inp = torch.randn(128, 193, dtype=dtype, device=flag_gems.device) * 1.5
+        indices = torch.randint(
+            0, 128, (64,), dtype=torch.long, device=flag_gems.device
+        )
+    elif case == "wide_dim":
+        inp = torch.randn(64, 2048, dtype=dtype, device=flag_gems.device) * 1.5
+        indices = torch.randint(0, 64, (32,), dtype=torch.long, device=flag_gems.device)
+    elif case == "sparse_indices":
+        inp = torch.randn(4096, 128, dtype=dtype, device=flag_gems.device) * 1.5
+        indices = torch.tensor(
+            [0, 7, 1023, 4095, 7], dtype=torch.long, device=flag_gems.device
+        )
+    elif case == "indices_2d_int32":
+        inp = torch.randn(128, 64, dtype=dtype, device=flag_gems.device) * 1.5
+        indices = torch.randint(
+            0, 128, (8, 8), dtype=torch.int32, device=flag_gems.device
+        )
+    else:
+        inp = torch.randn(32, 64, dtype=dtype, device=flag_gems.device) * 2.0
+        inp[0, 0] = float("nan")
+        inp[1, 0] = float("inf")
+        inp[2, 0] = -0.0
+        indices = torch.tensor(
+            [5, 10, 5, 15], dtype=torch.long, device=flag_gems.device
+        )
+
+    ref_inp = utils.to_reference(inp.clone(), True)
+    ref_indices = utils.to_reference(indices)
+    ref_out = torch.ops.aten.embedding_renorm_(ref_inp, ref_indices, 1.0, 2.0)
+    res_out = flag_gems.embedding_renorm_(inp, indices, 1.0, 2.0)
+
+    assert res_out is inp
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+    utils.gems_assert_close(inp, ref_inp, dtype, equal_nan=True)
