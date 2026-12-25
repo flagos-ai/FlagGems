@@ -184,7 +184,7 @@ def _vm_bwd_row_kernel(
 # BLOCK_K and EXACT are a single host-derived contract; do not give the
 # backend autotuner a second owner of the tile. Other backends keep their
 # existing num_warps tuning over the same kernel.
-_ROW_FIXED_TILE = runtime.device.vendor_name in ("mthreads", "metax")
+_ROW_FIXED_TILE = runtime.device.vendor_name in ("mthreads", "metax", "kunlunxin")
 if not _ROW_FIXED_TILE:
     _vm_bwd_row_kernel = triton.autotune(configs=_ROW_CONFIGS, key=["N"])(
         _vm_bwd_row_kernel

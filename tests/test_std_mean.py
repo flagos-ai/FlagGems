@@ -171,7 +171,7 @@ def _make_input(shape, dtype, noncontiguous=False):
     return inp
 
 
-def _reference_input(inp):
+def _reference_input(inp, *, correction=None):
     inp = _without_names(inp)
     if flag_gems.vendor_name in ("ascend", "enflame") and inp.is_complex():
         # Ascend's native std_mean rejects complex tensors. Enflame's native
@@ -180,6 +180,14 @@ def _reference_input(inp):
         # the actual represented real/imaginary components, including strided views.
         components = torch.view_as_real(inp).cpu().to(torch.float64).contiguous()
         return torch.view_as_complex(components)
+    if (
+        flag_gems.vendor_name == "ascend"
+        and correction is not None
+        and not float(correction).is_integer()
+    ):
+        # Native Ascend std_mean can truncate fractional correction. Preserve
+        # the actual represented input values and evaluate ATen on CPU FP64.
+        return inp.cpu().to(torch.float64)
     return utils.to_reference(inp, upcast=True)
 
 
@@ -211,6 +219,12 @@ def _assert_std_mean(result, reference, dtype, *, equal_nan=False, atol=1e-4):
             torch.view_as_real(_without_names(result_mean)).cpu().contiguous()
         )
         reference_mean = reference_mean.cpu()
+    elif flag_gems.vendor_name == "ascend" and reference_std.device.type == "cpu":
+        assert result_std.device.type == result_mean.device.type == "npu"
+        result_std, result_mean = (
+            _without_names(result_std).cpu(),
+            _without_names(result_mean).cpu(),
+        )
     elif IS_KUNLUNXIN and dtype.is_complex:
         result_std, reference_std = result_std.cpu(), reference_std.cpu()
         result_mean, reference_mean = result_mean.cpu(), reference_mean.cpu()
@@ -293,7 +307,7 @@ def test_std_mean_dim(shape, dim, unbiased, keepdim, dtype):
 @pytest.mark.parametrize("dtype", STD_MEAN_DTYPES)
 def test_std_mean_correction(shape, dim, correction, keepdim, noncontiguous, dtype):
     inp = _make_input(shape, dtype, noncontiguous)
-    ref_inp = _reference_input(inp)
+    ref_inp = _reference_input(inp, correction=correction)
     if IS_KUNLUNXIN and dtype.is_complex and ref_inp.device.type != "cpu":
         ref_inp = ref_inp.cpu()
 
@@ -303,6 +317,45 @@ def test_std_mean_correction(shape, dim, correction, keepdim, noncontiguous, dty
     )
 
     _assert_std_mean(result, reference, dtype)
+
+    if (
+        flag_gems.vendor_name == "ascend"
+        and not dtype.is_complex
+        and correction is not None
+        and not float(correction).is_integer()
+        and not cfg.TO_CPU
+    ):
+        # Record paired on-device native and Gems errors against the same
+        # independent FP64 gold, using actual represented values. A vendor
+        # reference discrepancy cannot relax the strict Gems check above.
+        native = torch.std_mean(
+            utils.to_reference(inp, upcast=True),
+            dim=dim,
+            correction=correction,
+            keepdim=keepdim,
+        )
+        assert native[0].device == native[1].device == inp.device
+        assert tuple(t.shape for t in native) == tuple(t.shape for t in reference)
+        native_cpu = tuple(t.detach().cpu().to(dtype) for t in native)
+        result_cpu = tuple(t.detach().cpu() for t in result)
+        try:
+            for actual, expected in zip(native_cpu, reference):
+                utils.gems_assert_close(actual, expected, dtype)
+        except AssertionError:
+            native_error = tuple(
+                (actual.double() - expected).abs().max().item()
+                for actual, expected in zip(native_cpu, reference)
+            )
+            gems_error = tuple(
+                (actual.double() - expected).abs().max().item()
+                for actual, expected in zip(result_cpu, reference)
+            )
+            warnings.warn(
+                f"Ascend native std_mean fractional-correction reference "
+                f"disagreement: shape={shape}, dim={dim}, correction={correction}, "
+                f"max_abs(std, mean) native={native_error}, Gems={gems_error}",
+                RuntimeWarning,
+            )
 
 
 @pytest.mark.std_mean_names_dim
@@ -392,7 +445,7 @@ def test_std_mean_correction_names(dtype, named_dim, numeric_dim, correction, ke
     if _ENFLAME_NAMED_API_MISSING:
         # Same degraded mode: the dimension is passed positionally as an int.
         reference = torch.std_mean(
-            _reference_input(inp),
+            _reference_input(inp, correction=correction),
             dim=numeric_dim,
             correction=correction,
             keepdim=keepdim,
@@ -410,7 +463,7 @@ def test_std_mean_correction_names(dtype, named_dim, numeric_dim, correction, ke
         )
         inp = inp.refine_names("batch", "reduce", "feature")
 
-    ref_inp = _reference_input(inp)
+    ref_inp = _reference_input(inp, correction=correction)
     if IS_KUNLUNXIN and dtype.is_complex and ref_inp.device.type != "cpu":
         ref_inp = ref_inp.cpu()
     reference = torch.std_mean(
@@ -440,7 +493,7 @@ def test_std_mean_correction_names(dtype, named_dim, numeric_dim, correction, ke
 @pytest.mark.parametrize("dtype", STD_MEAN_DTYPES)
 def test_std_mean_correction_out(shape, dim, correction, keepdim, noncontiguous, dtype):
     inp = _make_input(shape, dtype, noncontiguous)
-    ref_inp = _reference_input(inp)
+    ref_inp = _reference_input(inp, correction=correction)
     if IS_KUNLUNXIN and dtype.is_complex and ref_inp.device.type != "cpu":
         ref_inp = ref_inp.cpu()
     output_shape = _output_shape(shape, dim, keepdim)
@@ -493,7 +546,7 @@ def test_std_mean_empty_reduction(shape, dim, dtype):
 )
 def test_std_mean_empty_negative_correction_does_not_warn():
     inp = _make_input((2, 0, 3), torch.float32)
-    ref_inp = _reference_input(inp)
+    ref_inp = _reference_input(inp, correction=-0.5)
     reference = torch.std_mean(ref_inp, dim=1, correction=-0.5)
 
     with warnings.catch_warnings(record=True) as caught:
@@ -517,11 +570,15 @@ def test_std_mean_empty_output_warning(dtype, correction):
         warnings.simplefilter("always")
         if IS_KUNLUNXIN and dtype.is_complex:
             reference = torch.std_mean(
-                _reference_input(inp).cpu(), dim=1, correction=correction
+                _reference_input(inp, correction=correction).cpu(),
+                dim=1,
+                correction=correction,
             )
         else:
             reference = torch.std_mean(
-                _reference_input(inp), dim=1, correction=correction
+                _reference_input(inp, correction=correction),
+                dim=1,
+                correction=correction,
             )
     with warnings.catch_warnings(record=True) as gems_warnings:
         warnings.simplefilter("always")
@@ -550,7 +607,7 @@ def test_std_mean_empty_output_warning(dtype, correction):
 )
 def test_std_mean_warns_for_nonpositive_dof(shape, dim, correction, dtype):
     inp = _make_input(shape, dtype)
-    ref_inp = _reference_input(inp)
+    ref_inp = _reference_input(inp, correction=correction)
     if IS_KUNLUNXIN and dtype.is_complex and ref_inp.device.type != "cpu":
         ref_inp = ref_inp.cpu()
 
@@ -622,7 +679,7 @@ def test_std_mean_numerical_stability(dtype):
         inp = torch.complex(real, imag)
     else:
         inp = real
-    ref_inp = _reference_input(inp)
+    ref_inp = _reference_input(inp, correction=0.5)
     if IS_KUNLUNXIN and dtype.is_complex and ref_inp.device.type != "cpu":
         ref_inp = ref_inp.cpu()
 
@@ -647,7 +704,7 @@ def test_std_mean_numerical_stability_with_first_outlier(dtype):
         inp = torch.complex(real, imag)
     else:
         inp = real
-    ref_inp = _reference_input(inp)
+    ref_inp = _reference_input(inp, correction=-0.5)
     if IS_KUNLUNXIN and dtype.is_complex and ref_inp.device.type != "cpu":
         ref_inp = ref_inp.cpu()
 
@@ -666,7 +723,7 @@ def test_std_mean_large_global_reduction():
     size = 512 * 1024 + 1
     index = torch.arange(size, dtype=torch.float32, device=flag_gems.device)
     inp = index.remainder(17).sub(8).add(10000)
-    ref_inp = _reference_input(inp)
+    ref_inp = _reference_input(inp, correction=-0.25)
 
     reference = torch.std_mean(ref_inp, correction=-0.25)
     result = flag_gems.std_mean_correction(inp, correction=-0.25)
@@ -694,7 +751,7 @@ def test_std_mean_large_global_reduction():
 )
 def test_std_mean_low_precision_accumulates_in_float32(dtype):
     inp = _make_input((8192,), dtype).mul_(2).add_(100)
-    ref_inp = _reference_input(inp)
+    ref_inp = _reference_input(inp, correction=-0.25)
 
     reference = torch.std_mean(ref_inp, correction=-0.25)
     result = flag_gems.std_mean_correction(inp, correction=-0.25)
@@ -714,7 +771,9 @@ def test_std_mean_low_precision_accumulates_in_float32(dtype):
 @pytest.mark.parametrize("correction", ROW_CORRECTIONS)
 def test_std_mean_rows_core_and_tail(dtype, shape, correction):
     inp = _make_input(shape, dtype)
-    reference = torch.std_mean(_reference_input(inp), dim=-1, correction=correction)
+    reference = torch.std_mean(
+        _reference_input(inp, correction=correction), dim=-1, correction=correction
+    )
     result = flag_gems.std_mean_correction(inp, [-1], correction=correction)
 
     _assert_std_mean(result, reference, dtype, atol=2e-3)
@@ -729,7 +788,9 @@ def test_std_mean_rows_core_and_tail(dtype, shape, correction):
 @pytest.mark.parametrize("shape", [(64, 64), (37, 129)])
 def test_std_mean_row_dtypes(dtype, shape):
     inp = _make_input(shape, dtype)
-    reference = torch.std_mean(_reference_input(inp), dim=-1, correction=0.5)
+    reference = torch.std_mean(
+        _reference_input(inp, correction=0.5), dim=-1, correction=0.5
+    )
     result = flag_gems.std_mean_correction(inp, [-1], correction=0.5)
 
     _assert_std_mean(result, reference, dtype)
@@ -750,7 +811,9 @@ def test_std_mean_rows_stability(dtype, case):
     else:
         inp = torch.zeros((37, 4096), dtype=dtype, device=flag_gems.device)
         inp[:, 0] = 60000
-    reference = torch.std_mean(_reference_input(inp), dim=-1, correction=0.5)
+    reference = torch.std_mean(
+        _reference_input(inp, correction=0.5), dim=-1, correction=0.5
+    )
     result = flag_gems.std_mean_correction(inp, [-1], correction=0.5)
 
     _assert_std_mean(result, reference, dtype, atol=2e-3)

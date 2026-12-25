@@ -62,17 +62,28 @@ def test_var_mean(shape, dim, correction, keepdim, dtype):
         inp, dims, correction=correction, keepdim=keepdim
     )
 
+    is_enflame = flag_gems.vendor_name == "enflame"
+    if is_enflame:
+        # GCU's native max in the mismatch formatter can abort on Half.
+        # Preserve the actual device, shape and dtype contract and perform
+        # exactly the same comparison on CPU, including failure reporting.
+        assert res_var.device == res_mean.device == inp.device
+        assert res_var.dtype == res_mean.dtype == dtype
+        res_var, res_mean = res_var.cpu(), res_mean.cpu()
+        ref_var, ref_mean = ref_var.cpu(), ref_mean.cpu()
     try:
         utils.gems_assert_close(res_mean, ref_mean, dtype)
         utils.gems_assert_close(res_var, ref_var, dtype)
     except AssertionError:
-        if flag_gems.vendor_name != "kunlunxin" or utils.fp64_is_supported:
+        use_independent_gold = (
+            flag_gems.vendor_name == "kunlunxin" and not utils.fp64_is_supported
+        ) or (is_enflame and ref_inp.device.type != "cpu")
+        if not use_independent_gold:
             raise
-        # The KLX reference otherwise runs in native FP32. Resolve a
-        # disagreement with the same quantized input promoted on CPU; never
-        # accept a failed native comparison unless the independent FP64
-        # result passes both candidate checks and rejects the native result
-        # under exactly the original dtype tolerances.
+        # Resolve a native-device disagreement with the same represented
+        # input promoted on CPU. Never accept a failed native comparison
+        # unless the independent FP64 result passes both candidate checks
+        # and rejects the native result under the original dtype tolerances.
         gold_var, gold_mean = torch.var_mean(
             inp.detach().cpu().double(), dim, correction=correction, keepdim=keepdim
         )
@@ -88,7 +99,7 @@ def test_var_mean(shape, dim, correction, keepdim, dtype):
             (res_var.detach().cpu().double() - gold_var).abs().max().item()
         )
         warnings.warn(
-            f"KLX native FP32 reference disagrees with independent CPU FP64 "
+            f"{flag_gems.vendor_name} native reference disagrees with independent CPU FP64 "
             f"for shape={shape}, dim={dim}; variance max abs errors "
             f"native={native_var_error:.8g}, candidate={candidate_var_error:.8g}",
             RuntimeWarning,
