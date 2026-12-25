@@ -157,6 +157,7 @@ from .arctan2_ import arctan2_
 from .arctan_ import arctan_
 from .arctanh import arctanh
 from .arctanh_out import arctanh_out
+from .argmax import argmax
 from .argmin import argmin
 from .argsort import argsort
 from .atan2 import atan2
@@ -182,7 +183,10 @@ from .conv_transpose1d import (  # noqa: F401
 )
 from .conv_transpose2d import conv_transpose2d
 from .convolution_backward import convolution_backward, convolution_backward_out
-from .convolution_overrideable import convolution_overrideable
+from .convolution_overrideable import (
+    convolution_overrideable,
+    convolution_overrideable_out,
+)
 from .copy import copy_
 from .cudnn_convolution import cudnn_convolution
 from .cummaxmin_backward import cummaxmin_backward
@@ -267,7 +271,7 @@ from .mul import mul, mul_
 from .multiply_ import multiply_
 from .mvlgamma import mvlgamma
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
-from .new_zeros import new_zeros
+from .new_zeros import new_zeros, new_zeros_out
 from .nll_loss2d import nll_loss2d
 from .nonzero_numpy import nonzero_numpy
 from .norm import norm, norm_scalar, norm_scalaropt_dim
@@ -500,6 +504,7 @@ __all__ = [
     "arctan_",
     "arctanh",
     "arctanh_out",
+    "argmax",
     "argmin",
     "argsort",
     "atan2",
@@ -525,6 +530,7 @@ __all__ = [
     "convolution_backward",
     "convolution_backward_out",
     "convolution_overrideable",
+    "convolution_overrideable_out",
     "copy_",
     "cudnn_convolution",
     "cummaxmin_backward",
@@ -630,6 +636,7 @@ __all__ = [
     "nanmedian_out",
     "native_layer_norm",
     "new_zeros",
+    "new_zeros_out",
     "nll_loss2d",
     "nonzero_numpy",
     "norm",
