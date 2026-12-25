@@ -142,13 +142,24 @@ def test_reciprocal_backward_single_kernel():
             "enflame GCU profiler reports no device kernel timings "
             "(device_time_total stays 0), so launch-count assertions are unverifiable"
         )
-    from torch.profiler import ProfilerActivity, profile
+    from torch.profiler import ProfilerActivity, profile, supported_activities
+
+    activities = supported_activities()
+    activity = getattr(ProfilerActivity, flag_gems.device.upper(), None)
+    if activity not in activities:
+        activity = getattr(ProfilerActivity, "PrivateUse1", None)
+    if activity not in activities:
+        pytest.skip(f"Device kernel profiling is unavailable on {flag_gems.device}")
 
     inp = _reciprocal_input((64, 129), torch.float32).requires_grad_()
     grad = torch.randn_like(inp)
     out = flag_gems.reciprocal(inp)
 
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    # Compile the backward before counting launches in the measured call.
+    torch.autograd.grad(out, inp, grad, retain_graph=True)
+    flag_gems.runtime.torch_device_fn.synchronize()
+
+    with profile(activities=[activity]) as prof:
         torch.autograd.grad(out, inp, grad)
         flag_gems.runtime.torch_device_fn.synchronize()
 
@@ -160,3 +171,59 @@ def test_reciprocal_backward_single_kernel():
     backward = [item for item in launches if "reciprocal_backward_kernel" in item[0]]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.floor_divide
+@pytest.mark.reciprocal
+def test_fp64_division_keeps_input_precision():
+    if flag_gems.vendor_name == "mthreads":
+        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    ref = torch.tensor([16777217.0, 16777219.0], dtype=torch.float64)
+    inp = ref.to(flag_gems.device)
+    expected = torch.floor_divide(ref, 1)
+    actual = flag_gems.floor_divide(inp, 1)
+    utils.gems_assert_close(actual, expected, expected.dtype)
+    # The large integral values must retain bits below FP32 resolution.
+    utils.gems_assert_equal(
+        actual.cpu().round().to(torch.int64),
+        expected.round().to(torch.int64),
+    )
+    # Keep the FP64-specific relative tolerance for the small reciprocals.
+    expected = torch.reciprocal(ref)
+    utils.gems_assert_close(
+        flag_gems.reciprocal(inp), expected, expected.dtype, rtol=1e-15, atol=0
+    )
+
+
+@pytest.mark.reciprocal
+@pytest.mark.clamp
+@pytest.mark.clamp_max
+def test_fp64_pointwise_backward_and_strided_upstream_gradient():
+    if flag_gems.vendor_name == "mthreads":
+        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    if flag_gems.vendor_name == "kunlunxin" and not utils.fp64_is_supported:
+        pytest.skip("Kunlunxin does not implement FP64 storage arithmetic")
+    ref = torch.tensor(
+        [[1.0, 1.00000000000005, 1.0000000000002], [2.0, 3.0, 4.0]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    upstream = torch.arange(1.0, 7.0, dtype=torch.float64).reshape(3, 2).t()
+    for native, candidate in [
+        (torch.reciprocal, flag_gems.reciprocal),
+        (
+            lambda t: torch.clamp(t, 1.00000000000001, 1.0000000000001),
+            lambda t: flag_gems.clamp(t, 1.00000000000001, 1.0000000000001),
+        ),
+        (
+            lambda t: torch.clamp_max(t, 1.0000000000001),
+            lambda t: flag_gems.clamp_max(t, 1.0000000000001),
+        ),
+    ]:
+        ref.grad = None
+        x = ref.detach().to(flag_gems.device).requires_grad_()
+        native(ref).backward(upstream)
+        candidate(x).backward(upstream.to(flag_gems.device))
+        # The inputs distinguish scalar bounds separated by less than an
+        # FP32 ULP; generic dtype tolerance would mask that ABI regression.
+        utils.gems_assert_close(x.grad, ref.grad, ref.grad.dtype, rtol=1e-15, atol=0)

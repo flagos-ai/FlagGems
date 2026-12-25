@@ -242,7 +242,11 @@ def test_arctanh_special_values(dtype):
     # platform-defined, so they are not compared. The Ascend override computes
     # 0.5*log((1+x)/(1-x)), which yields +0.0 for x = -0.0 where ATen keeps
     # the sign — skip the signbit check there.
-    if flag_gems.vendor_name != "ascend":
+    # Enflame device-side ATen arctanh also loses the -0.0 sign; the kernel
+    # matches CPU ATen, so compare sign bits only against a CPU reference.
+    if flag_gems.vendor_name != "ascend" and not (
+        flag_gems.vendor_name == "enflame" and not utils.TO_CPU
+    ):
         assert torch.equal(
             torch.signbit(res_out[:2].cpu()), torch.signbit(ref_out[:2].cpu())
         )

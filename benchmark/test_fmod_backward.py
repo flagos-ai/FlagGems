@@ -23,13 +23,20 @@ from . import base, consts
 class FmodBackwardBenchmark(base.Benchmark):
     def __init__(self, scalar):
         self.scalar = scalar
+        op_name = "fmod_backward_scalar" if scalar else "fmod_backward_tensor"
+        if flag_gems.vendor_name == "enflame":
+            # runner indexes benchmark output by operator id, so both variants
+            # report under the requested op name.
+            op_name = "fmod_backward"
         super().__init__(
-            op_name="fmod_backward_scalar" if scalar else "fmod_backward_tensor",
+            op_name=op_name,
             torch_op=torch.fmod,
             gems_op=flag_gems.fmod_scalar if scalar else flag_gems.fmod_tensor,
             dtypes=consts.FLOAT_DTYPES,
             is_backward=True,
         )
+        if flag_gems.vendor_name == "enflame":
+            self.aggregate_results_by_dtype = True
 
     def get_input_iter(self, dtype):
         for shape in self.shapes:

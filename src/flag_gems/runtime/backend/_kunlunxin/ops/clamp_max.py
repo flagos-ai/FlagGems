@@ -1,4 +1,5 @@
 import logging
+import math
 
 import torch
 import triton
@@ -308,6 +309,15 @@ def run(A, max_value):
     return out
 
 
+def _checked_clamp_scalar(max_value, dtype):
+    """Reject finite floating scalars that overflow ``dtype``, like ATen."""
+    if dtype.is_floating_point and isinstance(max_value, (int, float)):
+        value = float(max_value)
+        if math.isfinite(value) and abs(value) > torch.finfo(dtype).max:
+            raise RuntimeError(f"value cannot be converted to {dtype} without overflow")
+    return max_value
+
+
 def clamp_max(A, max_value):
     """Kunlunxin override entry point for ``aten::clamp_max`` (Scalar overload).
 
@@ -321,4 +331,5 @@ def clamp_max(A, max_value):
         raise ValueError("max_value must not be None")
     from flag_gems.ops.clamp_max import _convert_scalar
 
+    max_value = _checked_clamp_scalar(max_value, A.dtype)
     return run(A, _convert_scalar(max_value, A.dtype))

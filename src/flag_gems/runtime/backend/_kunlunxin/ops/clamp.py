@@ -22,6 +22,7 @@ from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from ..utils.clamp_bounds import with_bounds
 from ..utils.pointwise_dynamic import pointwise_dynamic
+from .clamp_max import _checked_clamp_scalar
 from .clamp_max import clamp_max as _clamp_max_forward
 from .clamp_max import fill_nan_ as _fill_nan_
 from .clamp_max_backward import clamp_max_backward
@@ -220,6 +221,7 @@ def clamp_max_(A, max_value):
     logger.debug("GEMS_KUNLUNXIN CLAMP_MAX_")
     if max_value is None:
         raise ValueError("max_value must not be None")
+    max_value = _checked_clamp_scalar(max_value, A.dtype)
     if A.is_floating_point() and isinstance(max_value, float) and math.isnan(max_value):
         return _fill_nan_(A)
     return clamp_max_func(A, max_value, out0=A)

@@ -355,7 +355,16 @@ def l0_norm_kernel_2(
     }
 )
 @triton.jit(do_not_specialize=["ord"])
-def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+def v_norm_kernel(
+    X,
+    Out,
+    M,
+    N,
+    ord,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NEG2: tl.constexpr = False,
+):
     ord = ord.to(tl.float32)
     pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     X = X + pid * N
@@ -369,11 +378,23 @@ def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexp
         mask = row_mask and col_mask
 
         a = tl.load(X + cols, mask, other=0.0).to(tl.float32)
-        # Masked columns load as 0.0; for a negative order pow(0, ord) is +inf
-        # and would poison the row sum, so exclude them explicitly.
-        _sum += tl.where(mask, pow(tl.abs(a), ord), 0.0)
+        if NEG2:
+            # ord == -2: pow(x, -2) collapses large fp32 sums to 0 on this
+            # backend; use the reciprocal-square form and gate the masked tail.
+            # The host sets NEG2 with `ord == -2`, which is also true for
+            # ord == -2.0 (Python numeric equality), so both forms share this
+            # mathematically identical path: (sum x^-2)^(-1/2) == 1/sqrt(sum).
+            _sum += tl.where(mask, 1.0 / (a * a), 0.0)
+        else:
+            # Masked columns load as 0.0; for a negative order pow(0, ord) is
+            # +inf and would poison the row sum, so exclude them explicitly.
+            _sum += tl.where(mask, pow(tl.abs(a), ord), 0.0)
     sum = tl.sum(_sum, axis=1)
-    out = pow(sum, 1 / ord)[:, None]
+    if NEG2:
+        out = 1.0 / tl.sqrt(sum)
+    else:
+        out = pow(sum, 1 / ord)
+    out = out[:, None]
     tl.store(Out, out, row_mask)
 
 
@@ -806,8 +827,8 @@ def _l2_flat(x, out):
 
 # ---------------------------------------------------------------------------
 # Trailing-dim L2 fast path (ord == 2, the reduced dims are the LAST dims of a
-# contiguous input -- the entry `torch.norm(x, 2, dim, keepdim)` /
-# `torch.linalg.vector_norm(x, 2, dim)` reaches, i.e. the official
+# contiguous input -- the entry aten norm with dim / the linalg vector_norm
+# with dim reaches, i.e. the official
 # norm_scalaropt_dim benchmark).
 #
 # The generic partial-dim path below runs l2_norm_kernel with the unbounded
@@ -996,11 +1017,16 @@ _TLE_NORM_DTYPE = {
     torch.float32: tl.float32,
 }
 
-# The single-row `tle.gpu` descriptor copy in `_tle_norm_row_kernel` raises a
-# device kernel exception on this XPU (status 719/299/721, "A kernel exception
-# has occurred") for flat `vector_norm(x, 2)` -- reproduced on (1, 2) fp16,
-# (1024,) and (65536,).  Keep the exact mask-free `_l2_flat` path instead.
-_TLE_FLAT_OK = False
+# Flat `vector_norm(x, 2)` TLE path: re-enabled after #11501/#11769 with the
+# crash fixed at its root (`_tle_norm_row_kernel` no longer prefetches a
+# single-row descriptor copy starting at offset N, the past-the-end copy that
+# faulted on #11501's (1024,) / (65536,) single-row shapes and reproduces here
+# for n=32768/65536/131072 fp32). The 16-byte TMA stride alignment
+# checks for every descriptor remain (an unaligned (1, n) fp16 descriptor such
+# as (1, 2) is the other #11501 repro), n < 64 bails out to the plain chunked
+# kernel, and `_tle_flat_safe` still disables the path for the process if the
+# TLE kernel fails to compile ("make_range is not legalised", #11769).
+_TLE_FLAT_OK = True
 
 # Flat all-dims L2 sizes handled by the single-launch [1, n] TLE path (one
 # program, YBLOCK <= 32768 lanes): below this the whole tensor streams through
@@ -1075,6 +1101,7 @@ if _TLE_GPU_OK:
         NS: tl.constexpr,
         DTYPE: tl.constexpr,
         NEED_PAD: tl.constexpr,
+        TAIL: tl.constexpr = 0,
         SQ_ONLY: tl.constexpr = False,
         SQUARE: tl.constexpr = True,
         C_DTYPE: tl.constexpr = None,
@@ -1090,11 +1117,16 @@ if _TLE_GPU_OK:
         a_lmem = tle.gpu.alloc(
             [XBLOCK, YBLOCK], dtype=DTYPE, layout=None, scope=tle.gpu.lmem
         )
-        c_lmem = tle.gpu.alloc([XBLOCK], dtype=c_dtype, layout=None, scope=tle.gpu.lmem)
+        # Stage the per-row statistics in the cluster-shared SM and copy them
+        # out with one coalesced transfer. The LM strip writeback costs
+        # +10..22us on KL3 (narrow-writeback contention on one GM cache line);
+        # switching to missing scope measured [64,64] f16 14.1 -> 5.5us,
+        # [1024,1024] f16 10.9 -> 7.7us, [4096,4096] f16 32.0 -> 28.9us.
+        c_smem = tle.gpu.alloc([XBLOCK], dtype=c_dtype, layout=None, scope=tle.gpu.smem)
         row_ids = tl.broadcast_to(tl.arange(0, XBLOCK)[:, None], (XBLOCK, YBLOCK))
         col_ids = tl.broadcast_to(tl.arange(0, YBLOCK)[None, :], (XBLOCK, YBLOCK))
         a_ptrs = tle.gpu.local_ptr(a_lmem, (row_ids, col_ids))
-        c_ptrs = tle.gpu.local_ptr(c_lmem, (tl.arange(0, XBLOCK),))
+        c_ptrs = tle.gpu.local_ptr(c_smem, (tl.arange(0, XBLOCK),))
         acc = tl.zeros([XBLOCK], tl.float32)
         if NEED_PAD:
             n_full = (N // YBLOCK) * YBLOCK
@@ -1108,36 +1140,66 @@ if _TLE_GPU_OK:
             # by the clamped copy, so zero the buffer first (stale LM bytes
             # would otherwise be double-counted) and re-accumulate.
             tl.store(a_ptrs, tl.zeros([XBLOCK, YBLOCK], DTYPE))
-            tle.gpu.copy(a_desc, a_lmem, [XBLOCK, YBLOCK], [row_off, n_full])
+            if TAIL > 0:
+                # Never describe a tile wider than what is left of the row: a
+                # build that does not clamp a partial transfer faults the device.
+                tle.gpu.copy(a_desc, a_lmem, [XBLOCK, TAIL], [row_off, n_full])
+            else:
+                tle.gpu.copy(a_desc, a_lmem, [XBLOCK, YBLOCK], [row_off, n_full])
             v = tl.load(a_ptrs).to(tl.float32)
             if SQUARE:
                 v = v * v
             acc += tl.sum(v, 1)
         else:
-            for coff in tl.range(0, N, YBLOCK, num_stages=NS):
-                tle.gpu.copy(a_desc, a_lmem, [XBLOCK, YBLOCK], [row_off, coff])
+            if XBLOCK == 1:
+                # Peel the last full tile out of the pipelined loop for the
+                # single-row calls: with `tl.range(..., num_stages=NS)` over
+                # the full `N` the software pipeline prefetches one tile past
+                # the last iteration, building a descriptor copy that starts at
+                # offset N (exactly the tensor end), which faults on XPU
+                # (e.g. flat n=32768/65536/131072 fp32, #11501). Iterating to
+                # `N - YBLOCK` keeps every prefetch/copy offset < N; the peeled
+                # tile is copied once at the end (no clamping needed). The
+                # multi-row phase-1 tiles keep the plain pipelined loop.
+                n_last = N - YBLOCK
+                for coff in tl.range(0, n_last, YBLOCK, num_stages=NS):
+                    tle.gpu.copy(a_desc, a_lmem, [XBLOCK, YBLOCK], [row_off, coff])
+                    v = tl.load(a_ptrs).to(tl.float32)
+                    if SQUARE:
+                        v = v * v
+                    acc += tl.sum(v, 1)
+                tle.gpu.copy(a_desc, a_lmem, [XBLOCK, YBLOCK], [row_off, n_last])
                 v = tl.load(a_ptrs).to(tl.float32)
                 if SQUARE:
                     v = v * v
                 acc += tl.sum(v, 1)
+            else:
+                for coff in tl.range(0, N, YBLOCK, num_stages=NS):
+                    tle.gpu.copy(a_desc, a_lmem, [XBLOCK, YBLOCK], [row_off, coff])
+                    v = tl.load(a_ptrs).to(tl.float32)
+                    if SQUARE:
+                        v = v * v
+                    acc += tl.sum(v, 1)
         if SQ_ONLY:
             nrm = acc
         else:
             nrm = tl.sqrt(acc)
         tl.store(c_ptrs, nrm.to(c_dtype))
-        tle.gpu.copy(c_lmem, c_desc, [XBLOCK], [row_off])
+        tle.gpu.copy(c_smem, c_desc, [XBLOCK], [row_off])
 
 
 def _tle_norm_plan(m, n, dtype):
     """(XBLOCK, YBLOCK, NS) for the tle.gpu row-reduce, or None when the shape
-    should stay on the tuned l2_dim path.
+    stays on the l2_dim / generic paths.
 
-    One stage buffer is capped at 128 KB (XBLOCK*YBLOCK*esize): that is the
-    measured sweet spot on KL3 and, with NS=2 rotated slots, sits at ~4 KB/core
-    inside the pipeline pass's 8000 B/core LM budget. Measured aspect choices:
-    [256, 256] f16 / [256, 128] f32 for wide-M; for m < 1024, m/8-row blocks
-    keep the 12 clusters busy -- [600, 40999] f32 goes 256 -> 294us, 128 ->
-    137us, 64 -> 92us. YBLOCK is a power of two (the XPU mis-lowering
+    Tuned on KL3 with the SM-staged statistics writeback: the input stage is
+    sized to ~128 KB per stage (so the [XBLOCK, YBLOCK] buffer stays in the LM
+    budget with NS=2), YBLOCK targets ~n//4 clamped to [64, 512] so the row
+    loop pipelines 4+ stages, and XBLOCK follows from the remaining stage
+    budget. Measured (SM stats): [64, 64] f16 (64, 64) 5.5us; [1024, 1024]
+    f16 (128, 256) 7.7us / f32 (128, 256) 8.7us; [4096, 4096] f16 (128, 512)
+    28.9us / f32 (128, 256) 46.2us; [32768, 512] f16 (512, 128) 34.0us /
+    f32 (256, 128) 50.8us. YBLOCK is a power of two (the XPU mis-lowering
     documented above); the column tail is handled by the kernel's zero-fill
     epilogue, so no divisibility is required.
     """
@@ -1145,22 +1207,34 @@ def _tle_norm_plan(m, n, dtype):
         return None
     if dtype not in _TLE_NORM_DTYPE:
         return None
-    if m < 1 or n < 64:
-        return None
-    if m * n < _DIM_MIN_WORK or m * n >= _DIM_MAX_INDEX:
+    if m < 64 or n < 64 or m * n >= _DIM_MAX_INDEX:
         return None
     esz = dtype.itemsize
-    if m >= 1024:
-        xb = 256
+    if m <= 4096:
+        # small / medium M: a 128-row (or m-sized) block keeps >= 8 programs
+        # for the 12 clusters while the YBLOCK follows the stage budget.
+        xb = builtins.min(128, 1 << (m.bit_length() - 1))
+        yb_cap = 256 if n <= 1024 else 512
+        yb = (128 * 1024) // (xb * esz)
+        yb = 1 << (builtins.min(n, yb_cap, yb).bit_length() - 1)
     else:
-        xb = 1 << (int(max(m // 8, 16)).bit_length() - 1)
-    yb = (128 * 1024) // (xb * esz)
-    yb = 1 << (int(builtins.min(n, yb)).bit_length() - 1)
-    if yb > 1024:
-        yb = 1024
-    if yb < 64:
+        # large M: tile the row loop over ~n//4 columns and let XBLOCK grow to
+        # fill the ~128 KB stage (fewer, larger programs beat more small ones).
+        yb = builtins.min(n, 512, builtins.max(64, n // 4))
+        yb = 1 << (yb.bit_length() - 1)
+        xb = 1 << (((128 * 1024) // (yb * esz)).bit_length() - 1)
+        xb = builtins.min(xb, 1024, 1 << (m.bit_length() - 1))
+    if yb < 64 or xb < 1:
+        return None
+    if xb * yb * esz > 256 * 1024:
         return None
     return (xb, yb, 2)
+
+
+def _tle_tail(n, block):
+    """Power-of-two floor of the tile remainder, or 0 when it divides evenly."""
+    r = n % block
+    return 1 << (r.bit_length() - 1) if r else 0
 
 
 def _tle_norm_launch(x, m, n, xb, yb, ns, dtype):
@@ -1178,6 +1252,7 @@ def _tle_norm_launch(x, m, n, xb, yb, ns, dtype):
         ns,
         _TLE_NORM_DTYPE[dtype],
         n % yb != 0,
+        TAIL=_tle_tail(n, yb),
         isCloseCoreTiling=False,
     )
     return out[:m]
@@ -1190,8 +1265,8 @@ def _tle_flat(x, out, dtype):
     Small tensors (n <= _TLE_FLAT_SINGLE_MAX) are one program ([1, n] view,
     XBLOCK=1: square, reduce, sqrt, store) -- a single launch.  Larger tensors
     use the row-reduce then one scalarising pass:
-      n = R * 4096 + r
-    1. (R, 4096) per-row sum of squares  -> f32 sq[R]       (full pipelined tiles)
+      n = R * ncols + r   (ncols = min(4096, max(512, n // 4096 pow2 floor)))
+    1. (R, ncols) per-row sum of squares -> f32 sq[R]       (full pipelined tiles)
     2. (1, r)    sum of squares (r tail) -> f32 sq[R]       (single row, zero-fill)
     3. (1, R(+1)) sum of squares, sqrt   -> out             (XBLOCK=1: the
        accumulation must be exact over EVERY row of phase-1, so the row axis
@@ -1208,6 +1283,10 @@ def _tle_flat(x, out, dtype):
     if dtype != x.dtype:
         return False
     n = x.numel()
+    if n < 64:
+        # Very small flat sizes do not need the descriptor path; the exact
+        # chunked kernel with a >= 64-lane vector handles them.
+        return False
     # A (1, n) TMA descriptor requires the outer stride to be 16-byte aligned.
     elem_bytes = x.element_size()
     if n <= _TLE_FLAT_SINGLE_MAX and (n * elem_bytes) % 16 != 0:
@@ -1224,7 +1303,10 @@ def _tle_flat(x, out, dtype):
         x1 = x if x.dim() == 1 else x.view(-1)
         yb = 1 << (builtins.min(32768, n).bit_length() - 1)
         if yb < 64:
-            yb = 64  # n < 64: the zero-fill epilogue zeroes the OOB lanes
+            # A tile narrower than 64 lanes would have to be wider than the row
+            # itself (block larger than the tensor it describes); the legacy
+            # _l2_flat kernels cover these tiny tensors.
+            return False
         _tle_norm_row_kernel[(1,)](
             TensorDescriptor.from_tensor(x1.view(1, n), block_shape=[1, yb]),
             TensorDescriptor.from_tensor(out.view(-1), block_shape=[1]),
@@ -1234,8 +1316,7 @@ def _tle_flat(x, out, dtype):
             2,
             _TLE_NORM_DTYPE[dtype],
             n % yb != 0,
-            False,
-            True,
+            TAIL=_tle_tail(n, yb),
             C_DTYPE=_TLE_NORM_DTYPE[dtype],
             isCloseCoreTiling=False,
         )
@@ -1246,7 +1327,14 @@ def _tle_flat(x, out, dtype):
     # phase-1 row width: pick so R = n // ncols lands in ~[1024, 8192] rows
     # (measured: R < 1024 falls into the slow narrow-xb regime, and 2-4
     # iterations per tile already saturate the pipelined copy at ncols=512).
-    ncols = min(4096, max(512, 1 << (int(n // 4096).bit_length() - 1)))
+    # At >=4M elements a wider row (8192) keeps xb=256 but halves the program
+    # count to ~8, which measured ~10% faster than ncols=4096 on 16M-element
+    # flat reductions ([4096,4096] / [64,512,512]); smaller tensors keep the
+    # narrower row (with ncols=8192 they would collapse to one program).
+    if n >= 4 * 1024 * 1024 and n % 8192 == 0:
+        ncols = 8192
+    else:
+        ncols = min(4096, max(512, 1 << (int(n // 4096).bit_length() - 1)))
     R = n // ncols
     r = n - R * ncols
     plan = _tle_norm_plan(R, ncols, dtype)
@@ -1259,8 +1347,12 @@ def _tle_flat(x, out, dtype):
     xb, yb, ns = plan
     # Cached f32 scratch (see the cache block comment above); `empty` is NOT
     # usable here -- it is intercepted by the gems empty op and JIT-recompiles
-    # per call on this XPU (~100ms/call class, see layernorm.py).
-    sq = _tle_sq_scratch(m2, x.device)
+    # per call on this XPU (~100ms/call class, see layernorm.py).  The buffer is
+    # padded to a whole number of XBLOCK rows: phase-1's last program writes a
+    # full block, so an exactly-(m2,) allocation would be written past its end
+    # on a build that does not clamp the result copy to the descriptor shape.
+    sq_pad = _tle_sq_scratch(triton.cdiv(m2, xb) * xb, x.device)
+    sq = sq_pad[:m2]
     # Cached descriptors: the phase-1/2 views are byte-identical on every call
     # of a steady-state loop, so don't rebuild them (~3us each, measured).
     x_v = x1[: R * ncols].view(R, ncols)
@@ -1285,7 +1377,8 @@ def _tle_flat(x, out, dtype):
         ns,
         _TLE_NORM_DTYPE[dtype],
         ncols % yb != 0,
-        True,
+        TAIL=_tle_tail(ncols, yb),
+        SQ_ONLY=True,
         isCloseCoreTiling=False,
     )
     if r:
@@ -1309,7 +1402,8 @@ def _tle_flat(x, out, dtype):
             2,
             _TLE_NORM_DTYPE[dtype],
             r % yb_t != 0,
-            True,
+            TAIL=_tle_tail(r, yb_t),
+            SQ_ONLY=True,
             isCloseCoreTiling=False,
         )
     # phase 2: scalarise f32 sq straight into `out` (XBLOCK=1 so no row
@@ -1323,8 +1417,12 @@ def _tle_flat(x, out, dtype):
     yb2 = 1 << (int(yb2).bit_length() - 1)
     if yb2 < 64:
         yb2 = 64
-    if yb2 > 32768:
-        yb2 = 32768
+    if yb2 > 16384:
+        yb2 = 16384
+    # Same descriptor rule on the column axis: a block wider than the (1, m2)
+    # view is not clamped on every XRE build and faults the device.
+    if yb2 > m2:
+        yb2 = 1 << (max(1, m2).bit_length() - 1)
     sq_2 = sq.view(1, m2)
     out_v = out.view(-1)
     _tle_norm_row_kernel[(1,)](
@@ -1342,8 +1440,8 @@ def _tle_flat(x, out, dtype):
         2,
         tl.float32,
         m2 % yb2 != 0,
-        False,
-        False,
+        TAIL=_tle_tail(m2, yb2),
+        SQUARE=False,
         C_DTYPE=_TLE_NORM_DTYPE[dtype],
         isCloseCoreTiling=False,
     )
@@ -1437,6 +1535,162 @@ def _l2_dim_launch(x, m, n, plan, dtype):
     return out
 
 
+# ---------------------------------------------------------------------------
+# Single middle-axis L2 (sum-of-squares fold). A dim that is neither leading
+# nor trailing cannot use the row path: `dim_compress` would permute it to the
+# end and materialise the whole tensor first (a full read + write before the
+# reduce reads anything). This keeps the (B, N, K) view untouched (N = reduced
+# axis, K = the contiguous tail), folds N into NBLOCK planes with an
+# elementwise [NBLOCK, KBLOCK] accumulator, and writes the partials with the
+# reduction index outermost -- (NBLOCK, B * K) -- so the second fold reads
+# contiguous planes instead of a transpose. Same geometry as the sum fold in
+# sum.py, with the square applied on the load.
+
+_TLE_FOLD_TILE = 16384 if os.environ.get("TRITONXPU_TLE_PIPELINE") == "1" else 32768
+
+
+@triton.jit(
+    do_not_specialize=["N", "K", "kblocks"],
+    do_not_specialize_on_alignment=["a_desc", "c_desc"],
+)
+def _l2_mid_fold_kernel(
+    a_desc,
+    c_desc,
+    N,
+    K,
+    kblocks,
+    NBLOCK: tl.constexpr,
+    KBLOCK: tl.constexpr,
+    IN_DTYPE: tl.constexpr,
+    OUT_DTYPE: tl.constexpr,
+    SQRT_OUT: tl.constexpr,
+    SQUARE: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+):
+    """`c[j, b, k] = sum_i f(a[b, i * NBLOCK + j, k])` over a (B, N, K) input,
+    with `f` the square when SQUARE. K's last block is shifted back to end at K
+    (K is contiguous, so an overhang would read the next row); NBLOCK divides N
+    by contract. Both copies clamp to the descriptor extents."""
+    pid = tl.program_id(0)
+    kb = pid % kblocks
+    b = pid // kblocks
+    k_off = tl.minimum(kb * KBLOCK, K - KBLOCK)
+
+    a_lmem = tle.gpu.alloc(
+        [NBLOCK, KBLOCK], dtype=IN_DTYPE, layout=None, scope=tle.gpu.lmem
+    )
+    c_lmem = tle.gpu.alloc(
+        [NBLOCK, KBLOCK], dtype=OUT_DTYPE, layout=None, scope=tle.gpu.lmem
+    )
+    n_ids = tl.broadcast_to(tl.arange(0, NBLOCK)[:, None], (NBLOCK, KBLOCK))
+    k_ids = tl.broadcast_to(tl.arange(0, KBLOCK)[None, :], (NBLOCK, KBLOCK))
+    a_ptrs = tle.gpu.local_ptr(a_lmem, (n_ids, k_ids))
+    c_ptrs = tle.gpu.local_ptr(c_lmem, (n_ids, k_ids))
+
+    acc = tl.zeros([NBLOCK, KBLOCK], tl.float32)
+    for noff in tl.range(0, N, NBLOCK, num_stages=NUM_STAGES):
+        tle.gpu.copy(a_desc, a_lmem, [NBLOCK, KBLOCK], [b * N + noff, k_off])
+        v = tl.load(a_ptrs).to(tl.float32)
+        if SQUARE:
+            v = v * v
+        acc += v
+    if SQRT_OUT:
+        acc = tl.sqrt(acc)
+    tl.store(c_ptrs, acc.to(OUT_DTYPE))
+    tle.gpu.copy(c_lmem, c_desc, [NBLOCK, KBLOCK], [0, b * K + k_off])
+
+
+@functools.lru_cache(maxsize=256)
+def _l2_mid_plan(B, N, K, itemsize):
+    """(kblock, nblock) for the first fold and (kblock2,) for the second, or
+    None when the fold does not apply."""
+    if K < 64 or N < 2 or B < 1:
+        return None
+    kblock = min(triton.next_power_of_2(K), _TLE_FOLD_TILE)
+    while kblock > K:
+        kblock >>= 1
+    nblock = _TLE_FOLD_TILE // kblock
+    while nblock > 1 and (N % nblock or nblock >= N):
+        nblock >>= 1
+    plane = B * K
+    kblock2 = min(triton.next_power_of_2(plane), _TLE_FOLD_TILE)
+    while kblock2 > 1 and (kblock2 > plane or plane // kblock2 < 4):
+        kblock2 >>= 1
+    return (kblock, nblock, kblock2)
+
+
+def _l2_middle_dim(x, dim, keepdim, dtype):
+    """||x||_2 over a single non-trailing dim of a contiguous x, or None."""
+    if not _TLE_GPU_OK or dtype not in _TLE_NORM_DTYPE or dtype != x.dtype:
+        return None
+    if not x.is_contiguous() or len(dim) != 1:
+        return None
+    d = dim[0]
+    if d == 0 or d == x.ndim - 1:
+        return None
+    shape = list(x.shape)
+    B = 1
+    for s in shape[:d]:
+        B *= s
+    N = shape[d]
+    K = 1
+    for s in shape[d + 1 :]:
+        K *= s
+    if B * N * K >= _DIM_MAX_INDEX:
+        return None
+    # Both folds address 2-D descriptors, whose row pitch must be a multiple of
+    # 16 bytes (otherwise the copy faults on a misaligned address).
+    if (K * x.element_size()) % 16 or (B * K * 4) % 16:
+        return None
+    plan = _l2_mid_plan(B, N, K, x.element_size())
+    if plan is None:
+        return None
+    kblock, nblock, kblock2 = plan
+    plane = B * K
+    part = torch.empty_strided(
+        (nblock, plane), (plane, 1), dtype=torch.float32, device=x.device
+    )
+    out = torch.empty_strided((B, K), (K, 1), dtype=dtype, device=x.device)
+    xv = x.view(B * N, K)
+    try:
+        _l2_mid_fold_kernel[(B * triton.cdiv(K, kblock),)](
+            TensorDescriptor.from_tensor(xv, block_shape=[nblock, kblock]),
+            TensorDescriptor.from_tensor(part, block_shape=[nblock, kblock]),
+            N,
+            K,
+            triton.cdiv(K, kblock),
+            nblock,
+            kblock,
+            _TLE_NORM_DTYPE[dtype],
+            tl.float32,
+            False,
+            True,
+            2,
+            isCloseCoreTiling=False,
+        )
+        _l2_mid_fold_kernel[(triton.cdiv(plane, kblock2),)](
+            TensorDescriptor.from_tensor(part, block_shape=[1, kblock2]),
+            TensorDescriptor.from_tensor(out.view(1, plane), block_shape=[1, kblock2]),
+            nblock,
+            plane,
+            triton.cdiv(plane, kblock2),
+            1,
+            kblock2,
+            tl.float32,
+            _TLE_NORM_DTYPE[dtype],
+            True,
+            False,
+            1,
+            isCloseCoreTiling=False,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    kept = [s for k, s in enumerate(shape) if k != d]
+    if keepdim:
+        kept.insert(d, 1)
+    return out.view(kept)
+
+
 def _l2_trailing_dim(x, dim, keepdim, dtype):
     """||x||_2 over a trailing block of dims of a contiguous x, or None when the
     shape/dims/dtype are not eligible for the fast path. `dim` is already
@@ -1453,11 +1707,19 @@ def _l2_trailing_dim(x, dim, keepdim, dtype):
     m = 1
     for d in range(ndim - len(red)):
         m *= x.shape[d]
+    kept = list(x.shape[: ndim - len(red)])
+    # The descriptor copy needs a 16-byte-aligned row pitch; an odd row length
+    # (e.g. n=561) faults on a misaligned address instead of falling back.
+    tle_plan = _tle_norm_plan(m, n, dtype) if (n * x.element_size()) % 16 == 0 else None
+    if tle_plan is not None:
+        out = _tle_norm_launch(x, m, n, *tle_plan, dtype)
+        if keepdim:
+            return out.view(kept + [1] * len(red))
+        return out.view(kept)
     plan = _l2_dim_plan(m, n, x.dtype in (torch.float16, torch.bfloat16))
     if plan is None:
         return None
     out = _l2_dim_launch(x, m, n, plan, dtype)
-    kept = list(x.shape[: ndim - len(red)])
     if keepdim:
         return out.view(kept + [1] * len(red))
     return out.view(kept)
@@ -1491,7 +1753,12 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
     with torch_device_fn.device(x.device):
         if len(dim) == x.ndim:
             shape = [1] * x.ndim
-            x = dim_compress(x, dim)
+            # A full reduction is independent of the dimension order, so a
+            # contiguous input is already in a usable flat order: skip the
+            # permute+contiguous view chain of dim_compress (measured ~3.2us of
+            # pure host overhead on the small flat benchmark shapes).
+            if not x.is_contiguous():
+                x = dim_compress(x, dim)
             M = x.numel()
             # Fast flat L2 (ord == 2, all dims, non-empty): mask-free 2D row
             # reduce + exact tail, avoiding the legacy multi-kernel path below.
@@ -1598,6 +1865,8 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
         else:
             if ord == 2:
                 fast = _l2_trailing_dim(x, dim, keepdim, dtype)
+                if fast is None:
+                    fast = _l2_middle_dim(x, dim, keepdim, dtype)
                 if fast is not None:
                     return fast
             shape = list(x.shape)
@@ -1693,7 +1962,12 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
                         buffer_size_limit=2048,
                     )
             else:
-                v_norm_kernel[grid](x, out, M, N, ord, isCloseUnrollControl=True)
+                # NEG2 is a compile-time flag: `ord == -2` is true for both
+                # the integer -2 and the float -2.0, so both use the exact
+                # reciprocal-square path above.
+                v_norm_kernel[grid](
+                    x, out, M, N, ord, NEG2=(ord == -2), isCloseUnrollControl=True
+                )
     if not keepdim:
         out = out.squeeze(dim=dim)
     return out

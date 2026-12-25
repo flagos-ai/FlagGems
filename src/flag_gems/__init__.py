@@ -33,6 +33,7 @@ from flag_gems.ops._dirichlet_grad import _HAS_MAP_ELEMENTWISE
 from flag_gems.ops._upsample_nearest_exact2d import _upsample_nearest_exact2d_out
 from flag_gems.ops.conv_depthwise3d import conv_depthwise3d as _generic_conv_depthwise3d
 from flag_gems.ops.real import real_conjugate, real_device
+from flag_gems.ops.sgn import _sgn_view_keys
 from flag_gems.ops.sparse_coo_tensor_with_dims_and_tensors import (
     HAS_NATIVE_SPARSE_COO_CONSTRUCTOR as _HAS_NATIVE_SPARSE_COO_CONSTRUCTOR,
 )
@@ -57,7 +58,11 @@ try:
     #
     # Release builds (no ".dev") are left untouched. This does not change the
     # filename or metadata version, which stay bound to `version` above.
-    if ".dev" in __version__ and _commit_id:
+    #
+    # setuptools-scm dev builds since v9 embed the commit in the local version
+    # segment already (e.g. '5.6.0.dev0+g6d39eecbd'), so only append the commit
+    # id when it is not already present, avoiding a doubled '+g<hash>+g<hash>'.
+    if ".dev" in __version__ and _commit_id and _commit_id not in __version__:
         __version__ = f"{__version__}+{_commit_id}"
 except ImportError:
     try:
@@ -105,6 +110,16 @@ if vendor_name in ("ascend", "metax"):
     if vendor_name == "metax" and gt_tensor_ is not _ops.gt_tensor_:
         gt_tensor_ = _with_gt_autograd(gt_tensor_, scalar=False)
 
+# Preserve the shared Scalar contract for a lone NaN while retaining backend
+# overrides for ordinary clamp and the separate Tensor/min/max overloads.
+if clamp is not _ops.clamp or clamp_ is not _ops.clamp_:
+    from flag_gems.ops.clamp import _with_clamp_scalar_nan
+
+    if clamp is not _ops.clamp:
+        clamp = _with_clamp_scalar_nan(clamp, _ops.clamp)
+    if clamp_ is not _ops.clamp_:
+        clamp_ = _with_clamp_scalar_nan(clamp_, _ops.clamp_)
+
 registrar = GeneralOpRegistrar
 current_work_registrar = None
 AUTOGRAD_DISPATCH_KEY = torch._C.DispatchKey.Autograd.name
@@ -128,6 +143,15 @@ QUANTIZED_DISPATCH_KEY = "Quantized" + backend_info.dispatch_key
 QUANTIZED_KEYS = tuple(
     dict.fromkeys((QUANTIZED_DISPATCH_KEY, QUANTIZED_CUDA_DISPATCH_KEY))
 )
+
+
+def _sgn_dispatch(op, fn):
+    if vendor_name != "ascend":
+        return ()
+    extra = ((AUTOGRAD_BACKEND_DISPATCH_KEY, fn),) if op == "sgn_" else ()
+    if hasattr(torch.library, "get_kernel"):
+        extra += _sgn_view_keys(op, fn)
+    return extra
 
 
 def torch_ge(v):
@@ -601,7 +625,12 @@ _FULL_CONFIG = (
     ("_linalg_eigvals", _linalg_eigvals),
     ("_linalg_slogdet", _linalg_slogdet),
     ("_linalg_solve_ex", _linalg_solve_ex),
-    ("_linalg_svd", _linalg_svd),
+    (
+        "_linalg_svd",
+        _linalg_svd,
+        None,
+        ("Autograd" + backend_info.dispatch_key,) if vendor_name == "ascend" else (),
+    ),
     ("_list_to_tensor", _list_to_tensor),
     ("_log_softmax", log_softmax),
     ("_log_softmax.out", log_softmax_out),
@@ -1356,7 +1385,13 @@ _FULL_CONFIG = (
     ("arcsinh_", arcsinh_),
     ("arctan", arctan),
     ("arctan2", arctan2),
-    ("arctan2_", arctan2_),
+    # The Ascend implementation owns the composite alias's autograd node.
+    (
+        "arctan2_",
+        arctan2_,
+        None,
+        (f"Autograd{backend_info.dispatch_key}",) if vendor_name == "ascend" else (),
+    ),
     ("arctan_", arctan_),
     ("arctanh", arctanh),
     ("arctanh.out", arctanh_out),
@@ -1929,17 +1964,56 @@ _FULL_CONFIG = (
     ("fill_.Tensor", fill_tensor_),
     ("fill_diagonal_", fill_diagonal_),
     ("fix", fix),
-    ("fix_", fix_),
+    (
+        "fix_",
+        fix_,
+        None,
+        (
+            # Truncation commutes with negation. Preserve the lazy view
+            # instead of materializing it with Neg, unavailable for NPU FP8.
+            (
+                (torch._C.DispatchKey.Negative.name, torch.library.fallthrough_kernel),
+                (AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),
+            )
+            if vendor_name == "ascend"
+            else ()
+        ),
+    ),
     ("flatten_dense_tensors", flatten_dense_tensors),
     ("flip", flip),
     ("fliplr", fliplr),
     ("flipud", flipud),
-    ("float_power.Scalar", float_power_scalar_tensor),
+    (
+        "float_power.Scalar",
+        float_power_scalar_tensor,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if vendor_name == "ascend" else (),
+    ),
     ("float_power.Scalar_out", float_power_scalar_tensor_out),
-    ("float_power.Tensor_Scalar", float_power_tensor_scalar),
-    ("float_power.Tensor_Scalar_out", float_power_tensor_scalar_out),
-    ("float_power.Tensor_Tensor", float_power_tensor_tensor),
-    ("float_power.Tensor_Tensor_out", float_power_tensor_tensor_out),
+    (
+        "float_power.Tensor_Scalar",
+        float_power_tensor_scalar,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if vendor_name == "ascend" else (),
+    ),
+    (
+        "float_power.Tensor_Scalar_out",
+        float_power_tensor_scalar_out,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if vendor_name == "ascend" else (),
+    ),
+    (
+        "float_power.Tensor_Tensor",
+        float_power_tensor_tensor,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if vendor_name == "ascend" else (),
+    ),
+    (
+        "float_power.Tensor_Tensor_out",
+        float_power_tensor_tensor_out,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if vendor_name == "ascend" else (),
+    ),
     ("float_power_.Scalar", float_power_tensor_scalar_),
     ("float_power_.Tensor", float_power_tensor_tensor_),
     ("floor", floor),
@@ -2396,7 +2470,12 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("linalg_solve_triangular.out", linalg_solve_triangular_out),
-    ("linalg_svd", linalg_svd),
+    (
+        "linalg_svd",
+        linalg_svd,
+        None,
+        ("Autograd" + backend_info.dispatch_key,) if vendor_name == "ascend" else (),
+    ),
     ("linalg_svdvals", linalg_svdvals),
     ("linalg_tensorinv", linalg_tensorinv),
     ("linalg_tensorinv.out", linalg_tensorinv_out),
@@ -2935,9 +3014,27 @@ _FULL_CONFIG = (
     ("relu6", relu6),
     ("relu6_", relu6_),
     ("relu_", relu_),
-    ("remainder.Scalar", remainder),
+    (
+        "remainder.Scalar",
+        remainder,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if remainder is _ops.remainder
+            else ()
+        ),
+    ),
     ("remainder.Scalar_Tensor", remainder),
-    ("remainder.Tensor", remainder),
+    (
+        "remainder.Tensor",
+        remainder,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if remainder is _ops.remainder
+            else ()
+        ),
+    ),
     ("remainder_.Scalar", remainder_),
     ("remainder_.Tensor", remainder_),
     (
@@ -3102,10 +3199,11 @@ _FULL_CONFIG = (
         "sgn",
         sgn,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+        + _sgn_dispatch("sgn", sgn),
     ),
-    ("sgn.out", sgn_out),
-    ("sgn_", sgn_),
+    ("sgn.out", sgn_out, None, _sgn_dispatch("sgn.out", sgn_out)),
+    ("sgn_", sgn_, None, _sgn_dispatch("sgn_", sgn_)),
     ("sigmoid", sigmoid),
     ("sigmoid_", sigmoid_),
     ("sigmoid_backward", sigmoid_backward),
@@ -3120,7 +3218,7 @@ _FULL_CONFIG = (
     ("silu_backward.grad_input", silu_backward_out),
     ("sin", sin, None, (AUTOGRAD_BACKEND_DISPATCH_KEY,) if sin is _ops.sin else ()),
     ("sin_", sin_),
-    ("sinc", sinc),
+    ("sinc", sinc, None, (AUTOGRAD_BACKEND_DISPATCH_KEY,) if sinc is _ops.sinc else ()),
     ("sinc_", sinc_),
     (
         "sinh",
