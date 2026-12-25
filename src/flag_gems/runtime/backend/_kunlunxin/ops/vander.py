@@ -44,8 +44,8 @@ def _vander_flat_kernel(
     # out[row, col] = x[row] ** p, p = col (INCREASING) or N-1-col.
     # Binary exponentiation over the exponent bits keeps the rounding chain
     # logarithmic in p and handles zero / negative bases without a division.
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     mask = offs < total
 
     row = offs // N
@@ -78,8 +78,8 @@ def _vander_flat_dd_kernel(
     # exponentiation in plain float32 accumulates one rounding per step, which
     # is not enough for large exponents; carrying the residual of every product
     # (exact via fma) keeps ~48 bits and stores a correctly rounded float32.
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     mask = offs < total
 
     row = offs // N
@@ -124,8 +124,8 @@ def _vander_flat_int_kernel(
 ):
     # Exact int64 powers including two's-complement wrap-around, matching
     # ATen's int64 cumprod semantics.
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     mask = offs < total
 
     row = offs // N
@@ -160,8 +160,8 @@ def _vander_flat_complex_kernel(
     # Triton has no complex type: carry (re, im) separately and square with
     # (a+bi)^2 = (a^2-b^2, 2ab), avoiding the transcendentals that do not lower
     # on XPU3.
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     mask = offs < total
 
     row = offs // N

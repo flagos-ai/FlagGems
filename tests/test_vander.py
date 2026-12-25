@@ -171,6 +171,32 @@ def test_vander_complex(dtype, increasing):
 
 
 @pytest.mark.vander
+@pytest.mark.skipif(
+    not IS_KUNLUNXIN,
+    reason="kunlunxin flat-1D vander kernels must compute flat offsets in int64",
+)
+@pytest.mark.parametrize("increasing", [False, True])
+def test_vander_large_flat_offset(increasing):
+    # M * N > 2**31 elements: row 32768 starts at flat offset 2**31, which
+    # wraps negative if pid * BLOCK is evaluated in int32 before the mask and
+    # row calculation. fp16 keeps the output buffer at 4.3 GiB, so compare the
+    # rows around the 2**31 boundary against torch.vander instead of
+    # materializing the full reference. A stride-2 input also exercises the
+    # non-contiguous x_stride load path.
+    M, N = 32769, 65536
+    base = torch.randn(2 * M, dtype=torch.float16, device=flag_gems.device)
+    res_inp = base[::2]
+
+    res_out = flag_gems.vander(res_inp, N=N, increasing=increasing)
+    rows = [0, 4097, 32767, 32768]
+    res_rows = res_out[rows].cpu()
+    del res_out
+
+    ref_out = torch.vander(res_inp.cpu()[rows], N=N, increasing=increasing)
+    _assert_close(res_rows, ref_out, torch.float16)
+
+
+@pytest.mark.vander
 def test_vander_zero_n():
     res_inp = torch.randn(5, dtype=torch.float32, device=flag_gems.device)
     res_out = flag_gems.vander(res_inp, N=0)
