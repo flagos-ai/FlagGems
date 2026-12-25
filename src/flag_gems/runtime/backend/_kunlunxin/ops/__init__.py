@@ -1960,6 +1960,7 @@ __all__ = [
     "lgamma_",
     "lift_fresh_copy",
     "linalg_cholesky",
+    "linalg_cholesky_ex",
     "linalg_cross",
     "linalg_cross_out",
     "linalg_det",
