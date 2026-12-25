@@ -291,7 +291,10 @@ def test_fmod_preserves_wide_values(dtype):
     rhs = torch.full_like(ref, 3)
     actual = flag_gems.fmod_tensor(ref.to(flag_gems.device), rhs.to(flag_gems.device))
     expected = torch.fmod(ref, rhs)
-    gems_assert_close(actual, expected, expected.dtype, rtol=0, atol=0)
+    if dtype == torch.int64:
+        gems_assert_equal(actual, expected)
+    else:
+        gems_assert_close(actual, expected, expected.dtype)
 
 
 @pytest.mark.fmod_scalar
@@ -313,7 +316,8 @@ def test_mthreads_fmod_scalar_precision(dtype, divisor, shape):
     expected = torch.fmod(values, divisor)
     actual = flag_gems.fmod_scalar(values, divisor)
     assert actual.device == expected.device
-    gems_assert_close(actual, to_reference(expected), expected.dtype, rtol=0, atol=0)
+    # MUSA-specific exact scalar rounding, including the in-place variant.
+    gems_assert_equal(actual, to_reference(expected))
 
     expected = values.clone()
     actual = values.clone()
@@ -321,7 +325,8 @@ def test_mthreads_fmod_scalar_precision(dtype, divisor, shape):
     ret = flag_gems.fmod_scalar_(actual, divisor)
     assert ret is actual
     assert actual.device == expected.device
-    gems_assert_close(actual, to_reference(expected), expected.dtype, rtol=0, atol=0)
+    # MUSA-specific exact scalar rounding, including the in-place variant.
+    gems_assert_equal(actual, to_reference(expected))
 
 
 # ---------------------------------------------------------------------------

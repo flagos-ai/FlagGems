@@ -260,7 +260,16 @@ def test_clamp_preserves_wide_values(dtype):
         ),
     ]:
         try:
-            utils.gems_assert_close(actual, expected, dtype, rtol=0, atol=0)
+            if dtype == torch.int64:
+                utils.gems_assert_equal(actual, expected)
+            else:
+                utils.gems_assert_close(actual, expected, dtype)
+                # Default FP64 tolerance at this magnitude alone can miss
+                # FP32 rounding of the original integer-valued inputs.
+                utils.gems_assert_equal(
+                    actual.cpu().round().to(torch.int64),
+                    expected.round().to(torch.int64),
+                )
         except AssertionError as exc:
             provider = getattr(flag_gems, name).__module__
             failures.append(

@@ -62,7 +62,7 @@ def test_clamp_tensor(shape, isnone, dtype):
     res_out = flag_gems.clamp_tensor(inp, mini=mini, maxi=maxi)
     try:
         utils.gems_assert_equal(res_out, ref_out)
-    except AssertionError:
+    except AssertionError as exc:
         if (
             flag_gems.vendor_name == "mthreads"
             and not utils.TO_CPU
@@ -74,11 +74,12 @@ def test_clamp_tensor(shape, isnone, dtype):
             # independent CPU oracle only when this tiny synthetic case fails.
             cpu_x, cpu_min, cpu_max = inp.cpu(), mini.cpu(), maxi.cpu()
             cpu_out = torch.clamp(cpu_x, min=cpu_min, max=cpu_max)
-            print(
+            pytest.fail(
                 f"MUSA clamp.Tensor {dtype}: "
                 f"x={cpu_x.item()!r} min={cpu_min.item()!r} max={cpu_max.item()!r} "
                 f"gems={res_out.cpu().item()!r} native={ref_out.cpu().item()!r} "
-                f"cpu={cpu_out.item()!r}"
+                f"cpu={cpu_out.item()!r}\n{exc}",
+                pytrace=False,
             )
         raise
 
@@ -147,15 +148,16 @@ def test_clamp_tensor_(shape, isnone, dtype):
 
     try:
         utils.gems_assert_equal(res_out, ref_out)
-    except AssertionError:
+    except AssertionError as exc:
         if diagnostic_input is not None:
             cpu_x, cpu_min, cpu_max = diagnostic_input.cpu(), mini.cpu(), maxi.cpu()
             cpu_out = torch.clamp(cpu_x, min=cpu_min, max=cpu_max)
-            print(
+            pytest.fail(
                 f"MUSA clamp_.Tensor {dtype}: "
                 f"x={cpu_x.item()!r} min={cpu_min.item()!r} max={cpu_max.item()!r} "
                 f"gems={res_out.cpu().item()!r} native={ref_out.cpu().item()!r} "
-                f"cpu={cpu_out.item()!r}"
+                f"cpu={cpu_out.item()!r}\n{exc}",
+                pytrace=False,
             )
         raise
 

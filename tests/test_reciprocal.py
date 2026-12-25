@@ -181,9 +181,14 @@ def test_fp64_division_keeps_input_precision():
     ref = torch.tensor([16777217.0, 16777219.0], dtype=torch.float64)
     inp = ref.to(flag_gems.device)
     expected = torch.floor_divide(ref, 1)
-    utils.gems_assert_close(
-        flag_gems.floor_divide(inp, 1), expected, expected.dtype, rtol=0, atol=0
+    actual = flag_gems.floor_divide(inp, 1)
+    utils.gems_assert_close(actual, expected, expected.dtype)
+    # The large integral values must retain bits below FP32 resolution.
+    utils.gems_assert_equal(
+        actual.cpu().round().to(torch.int64),
+        expected.round().to(torch.int64),
     )
+    # Keep the FP64-specific relative tolerance for the small reciprocals.
     expected = torch.reciprocal(ref)
     utils.gems_assert_close(
         flag_gems.reciprocal(inp), expected, expected.dtype, rtol=1e-15, atol=0
@@ -217,4 +222,6 @@ def test_fp64_pointwise_backward_and_strided_upstream_gradient():
         x = ref.detach().to(flag_gems.device).requires_grad_()
         native(ref).backward(upstream)
         candidate(x).backward(upstream.to(flag_gems.device))
+        # The inputs distinguish scalar bounds separated by less than an
+        # FP32 ULP; generic dtype tolerance would mask that ABI regression.
         utils.gems_assert_close(x.grad, ref.grad, ref.grad.dtype, rtol=1e-15, atol=0)

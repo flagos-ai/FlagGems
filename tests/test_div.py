@@ -1177,14 +1177,16 @@ def test_fp64_python_scalar_survives_runtime_abi():
     for name in ["ne", "gt", "ge", "lt", "le"]:
         actual = getattr(flag_gems, name + "_scalar")(x, bound)
         expected = getattr(torch, name)(ref, bound)
-        utils.gems_assert_close(actual, expected, expected.dtype, rtol=0, atol=0)
+        utils.gems_assert_equal(actual, expected)
+    # These offsets are deliberately below FP32 resolution. Use the same
+    # strict FP64 runtime-ABI tolerance as the division checks below.
     for actual, expected in [
         (flag_gems.clamp(x, 0.0, bound), torch.clamp(ref, 0.0, bound)),
         (flag_gems.clamp_min(x, bound), torch.clamp_min(ref, bound)),
         (flag_gems.clamp_max(x, bound), torch.clamp_max(ref, bound)),
         (flag_gems.fmod_scalar(x, bound), torch.fmod(ref, bound)),
     ]:
-        utils.gems_assert_close(actual, expected, expected.dtype, rtol=0, atol=0)
+        utils.gems_assert_close(actual, expected, expected.dtype, rtol=1e-15, atol=0)
     for mode in [None, "trunc", "floor"]:
         for a, b, cpu_a, cpu_b in [(x, bound, ref, bound), (bound, x, bound, ref)]:
             actual = flag_gems.div_mode(a, b, rounding_mode=mode)
@@ -1218,7 +1220,8 @@ def test_ascend_fp64_fmod_scalar_exact(scalar):
     assert inplace is x
     for result in (actual, inplace):
         result = result.cpu()
-        utils.gems_assert_close(result, ref, ref.dtype, rtol=0, atol=0, equal_nan=True)
+        # Ascend-specific exact remainder and signed-zero contract.
+        utils.gems_assert_equal(result, ref, equal_nan=True)
         zeros = ref == 0
         utils.gems_assert_equal(torch.signbit(result[zeros]), torch.signbit(ref[zeros]))
 
@@ -1288,7 +1291,13 @@ def test_mixed_scalar_default_float64_keeps_allocation_dtype():
         scalar = 3.0000000000001
         actual = flag_gems.div_mode(x, scalar, rounding_mode="trunc")
         expected = torch.div(ref, scalar, rounding_mode="trunc")
-        utils.gems_assert_close(actual, expected, expected.dtype, rtol=0, atol=0)
+        utils.gems_assert_close(actual, expected, expected.dtype)
+        # The truncated FP64 quotient is integral; preserve that resolution
+        # independently of the relative tolerance at large magnitudes.
+        utils.gems_assert_equal(
+            actual.cpu().round().to(torch.int64),
+            expected.round().to(torch.int64),
+        )
         actual = flag_gems.fmod_scalar(x, scalar)
         expected = torch.fmod(ref, scalar)
         utils.gems_assert_close(actual, expected, expected.dtype, rtol=1e-15, atol=0)

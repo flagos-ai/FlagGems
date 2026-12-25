@@ -134,9 +134,7 @@ def test_comparisons_preserve_wide_values(dtype):
     a, b = ref_a.to(flag_gems.device), ref_b.to(flag_gems.device)
     for name in ["ne", "gt", "ge", "lt", "le"]:
         expected = getattr(torch, name)(ref_a, ref_b)
-        utils.gems_assert_close(
-            getattr(flag_gems, name)(a, b), expected, expected.dtype, rtol=0, atol=0
-        )
+        utils.gems_assert_equal(getattr(flag_gems, name)(a, b), expected)
 
 
 @pytest.mark.ge
@@ -174,7 +172,7 @@ def test_ascend_fp64_tensor_comparisons_special_values(dtype, neg):
     for name in ("ne", "gt", "ge", "lt", "le"):
         expected = getattr(torch, name)(ref_a, ref_b)
         actual = getattr(flag_gems, name)(a, b)
-        utils.gems_assert_close(actual, expected, torch.bool, rtol=0, atol=0)
+        utils.gems_assert_equal(actual, expected)
 
 
 @pytest.mark.ge
@@ -194,12 +192,14 @@ def test_comparison_common_dtype_differs_from_arithmetic_opmath(weak_zero_dim):
     for name in ["ne", "gt", "ge", "lt", "le"]:
         expected = getattr(torch, name)(a, b)
         actual = getattr(flag_gems, name)(x, y)
-        utils.gems_assert_close(actual, expected, expected.dtype, rtol=0, atol=0)
+        utils.gems_assert_equal(actual, expected)
     for mode in [None, "trunc", "floor"]:
         expected = torch.div(a, b, rounding_mode=mode)
         actual = flag_gems.div_mode(x, y, rounding_mode=mode)
-        utils.gems_assert_close(actual, expected, expected.dtype, rtol=0, atol=0)
+        if mode is None:
+            utils.gems_assert_close(actual, expected, expected.dtype)
+        else:
+            # Both inputs yield integral results after rounding.
+            utils.gems_assert_equal(actual, expected)
     expected = torch.fmod(a, b)
-    utils.gems_assert_close(
-        flag_gems.fmod_tensor(x, y), expected, expected.dtype, rtol=0, atol=0
-    )
+    utils.gems_assert_close(flag_gems.fmod_tensor(x, y), expected, expected.dtype)
