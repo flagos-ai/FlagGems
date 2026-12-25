@@ -262,12 +262,7 @@ def _coalesce_scatter(
     bits = (packed & 0xFFFFFFFF).to(tl.int32)
     lmask = (tl.full([BLOCK], 1, tl.int32) << (k & 31).to(tl.int32)) - 1
     if INREG_SB:
-        # Each program re-derives the superblock exclusive offsets in registers;
-        # NB2 is small enough for this size class that no extra launch is needed.
-        sidx = tl.arange(0, NTP)
-        st = tl.load(blk_tot_ptr + sidx, mask=sidx < NB2, other=0)
-        soff = tl.cumsum(st, axis=0) - st
-        blk = tl.gather(soff, w >> SB_LOG, axis=0)
+        blk = 0
     else:
         blk = tl.load(blk_off_ptr + (w >> SB_LOG), mask=m, other=0)
     pos = exc + _popc32(bits & lmask) + blk
@@ -383,8 +378,8 @@ def coalesce(self):
     key_path = K < _U32_MAX
     NW = (K + 31) // 32
     NB2 = (NW + _SCAN_SB - 1) // _SCAN_SB
-    inreg_sb = NB2 <= _SB_INREG_MAX
-    NTP = max(16, triton.next_power_of_2(NB2)) if inreg_sb else 16
+    inreg_sb = NB2 <= 1
+    NTP = 16
     dims = list(shape) + [0] * (5 - len(shape))
     D1, D2, D3, D4 = dims[1], dims[2], dims[3], dims[4]
 
@@ -432,13 +427,20 @@ def coalesce(self):
         bits, table, blk_tot, cnt, NW, BLOCK=_SCAN_BLOCK, num_warps=8
     )
     if not inreg_sb:
-        # NB2 can exceed 1024 here (the single-program 16-lane version read
-        # uninitialized / out-of-bounds offsets).  Scan in two levels instead.
-        _coalesce_blkoff_l1[(nchunks,)](blk_tot, blk_off, chunk_tot, NB2, BLOCK=2048)
-        _coalesce_blkoff_l2[(1,)](
-            chunk_tot, chunk_base, nchunks, BLOCK=triton.next_power_of_2(nchunks)
-        )
-        _coalesce_blkoff_add[(nchunks,)](blk_off, chunk_base, NB2, BLOCK=2048)
+        if NB2 <= 2048:
+            _coalesce_blkoff_l2[(1,)](
+                blk_tot, blk_off, NB2, BLOCK=max(16, triton.next_power_of_2(NB2))
+            )
+        else:
+            # NB2 can exceed 1024 here (the single-program 16-lane version read
+            # uninitialized / out-of-bounds offsets).  Scan in two levels instead.
+            _coalesce_blkoff_l1[(nchunks,)](
+                blk_tot, blk_off, chunk_tot, NB2, BLOCK=2048
+            )
+            _coalesce_blkoff_l2[(1,)](
+                chunk_tot, chunk_base, nchunks, BLOCK=triton.next_power_of_2(nchunks)
+            )
+            _coalesce_blkoff_add[(nchunks,)](blk_off, chunk_base, NB2, BLOCK=2048)
     _coalesce_scatter[grid_n](
         keyin,
         indices,
