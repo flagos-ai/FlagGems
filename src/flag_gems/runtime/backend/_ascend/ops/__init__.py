@@ -304,6 +304,7 @@ from .greater_out import greater_out
 from .greater_scalar import greater_scalar
 from .greater_scalar_out import greater_scalar_out
 from .grid_sampler_2d import grid_sampler_2d
+from .grid_sampler_3d import grid_sampler_3d
 from .grouped_gemm_w8a8 import grouped_gemm_w8a8
 from .grouped_matmul import grouped_matmul
 from .groupnorm import group_norm, group_norm_backward
@@ -910,6 +911,7 @@ __all__ = [
     "greater_scalar",
     "greater_scalar_out",
     "grid_sampler_2d",
+    "grid_sampler_3d",
     "group_norm",
     "group_norm_backward",
     "grouped_gemm_w8a8",
