@@ -34,14 +34,16 @@ def not_equal_func(x, y):
     # 0.0/1.0 round-trip exactly through every destination dtype) to keep the
     # in-place not_equal_ working when the self tensor is a float8 tensor.
     # The comparison itself stays in an exact type per operand class: fp32
-    # rounds integers above 2**24 and truncates fp64.
+    # rounds integers above 2**24 and truncates fp64. tl.where keeps the
+    # result in float32 so a bfloat16 destination does not fold it into an
+    # int1 -> bfloat16 cast (invalid llvm.uitofp on MACA).
     if x.dtype.is_fp64() or y.dtype.is_fp64():
         result = x.to(tl.float64) != y.to(tl.float64)
     elif x.dtype.is_floating() or y.dtype.is_floating():
         result = x.to(tl.float32) != y.to(tl.float32)
     else:
         result = x.to(tl.int64) != y.to(tl.int64)
-    return result.to(tl.float32)
+    return tl.where(result, 1.0, 0.0)
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
@@ -55,7 +57,7 @@ def not_equal_func_scalar(x, y):
         result = x.to(tl.float32) != y.to(tl.float32)
     else:
         result = x.to(tl.int64) != y.to(tl.int64)
-    return result.to(tl.float32)
+    return tl.where(result, 1.0, 0.0)
 
 
 # Code for the comparison dtype used inside the kernels.
