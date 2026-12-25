@@ -1281,6 +1281,8 @@ def test_inplace_pointwise_rejects_floating_result_for_integer_destination():
 def test_mixed_scalar_default_float64_keeps_allocation_dtype():
     if flag_gems.vendor_name == "mthreads":
         pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    if flag_gems.vendor_name == "kunlunxin" and not utils.fp64_is_supported:
+        pytest.skip("Kunlunxin does not implement FP64 storage arithmetic")
     previous = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.float64)
