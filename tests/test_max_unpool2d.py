@@ -397,4 +397,4 @@ def test_max_unpool2d_backward_zero_spatial_output():
     grad = flag_gems.max_unpool2d_backward(grad_output, pooled, indices)
     assert grad.shape == pooled.shape
     assert grad.dtype == pooled.dtype
-    utils.gems_assert_equal(grad, torch.zeros_like(pooled))
+    utils.gems_assert_equal(grad, torch.zeros_like(pooled).cpu())
