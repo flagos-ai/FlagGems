@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 import math
 
@@ -5,7 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ..utils import libentry
+from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +40,10 @@ def logspace_kernel(
     mask = idx < steps
 
     exponent = start + idx * step_size
-    vals = tl.exp2(log2_base * exponent)
+    # `tl.exp2` lowers to an extern `tops_exp2_v2_fp32` call that ld.lld cannot
+    # relocate on this backend, so the kernel failed to link. exp(x * ln 2) is
+    # the same function and lowers to the in-tree exp.
+    vals = tl.exp(log2_base * exponent * 0.6931471805599453)
 
     tl.store(out_ptr + idx * out_stride0, vals, mask=mask)
 
@@ -42,7 +59,7 @@ def logspace(
     device=None,
     pin_memory=None,
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME LOGSPACE")
+    logger.debug("GEMS_ENFLAME_GCU300 LOGSPACE")
     assert steps >= 0, "number of steps must be non-negative"
     out_dtype = dtype if dtype is not None else torch.get_default_dtype()
     out = torch.empty(

@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import pytest
 import torch
 
@@ -25,7 +39,7 @@ else:
 
 @pytest.mark.bitwise_left_shift
 @pytest.mark.parametrize("shapes", BITWISE_SHAPES)
-@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + [torch.uint8])
+@pytest.mark.parametrize("dtype", utils.SMALL_INT_DTYPES + utils.ALL_INT_DTYPES)
 def test_bitwise_left_shift(shapes, dtype):
     shape_a, shape_b = shapes
     res_a = torch.randint(0, 100, shape_a, dtype=dtype, device="cpu").to(
@@ -36,8 +50,7 @@ def test_bitwise_left_shift(shapes, dtype):
     ref_b = utils.to_reference(res_b)
 
     ref_out = torch.bitwise_left_shift(ref_a, ref_b)
-    with flag_gems.use_gems():
-        res_out = torch.bitwise_left_shift(res_a, res_b)
+    res_out = flag_gems.bitwise_left_shift(res_a, res_b)
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 

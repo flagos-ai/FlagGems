@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import pytest
 import torch
 
@@ -19,8 +33,7 @@ def test_special_gammainc(shape, dtype):
     ref_y = utils.to_reference(y, True)
     ref_out = torch.special.gammainc(ref_x, ref_y)
 
-    with flag_gems.use_gems():
-        res_out = torch.special.gammainc(x, y)
+    res_out = flag_gems.special_gammainc(x, y)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -39,8 +52,7 @@ def test_special_gammainc_boundary_x_zero(dtype):
     ref_x = utils.to_reference(x_vals, True)
     ref_out = torch.special.gammainc(ref_a, ref_x)
 
-    with flag_gems.use_gems():
-        res = torch.special.gammainc(a_vals, x_vals)
+    res = flag_gems.special_gammainc(a_vals, x_vals)
 
     utils.gems_assert_close(res, ref_out, dtype)
 
@@ -56,8 +68,7 @@ def test_special_gammainc_boundary_a_one(dtype):
     ref_x = utils.to_reference(x, True)
     ref_out = torch.special.gammainc(ref_a, ref_x)
 
-    with flag_gems.use_gems():
-        res = torch.special.gammainc(a, x)
+    res = flag_gems.special_gammainc(a, x)
 
     utils.gems_assert_close(res, ref_out, dtype, atol=1e-5)
 
@@ -73,7 +84,31 @@ def test_special_gammainc_boundary_large_x(dtype):
     ref_x = utils.to_reference(x, True)
     ref_out = torch.special.gammainc(ref_a, ref_x)
 
-    with flag_gems.use_gems():
-        res = torch.special.gammainc(a, x)
+    res = flag_gems.special_gammainc(a, x)
 
     utils.gems_assert_close(res, ref_out, dtype)
+
+
+@pytest.mark.special_gammainc
+@pytest.mark.parametrize("dtype", [torch.float32])
+@pytest.mark.parametrize(
+    "shape_a, shape_x",
+    [
+        ((4, 1), (1, 8)),
+        ((), (8,)),
+        ((1,), (8,)),
+        ((3, 1, 5), (3, 4, 1)),
+    ],
+)
+def test_special_gammainc_broadcast(shape_a, shape_x, dtype):
+    a = torch.rand(shape_a, dtype=dtype, device=flag_gems.device) * 5 + 0.1
+    x = torch.rand(shape_x, dtype=dtype, device=flag_gems.device) * 10 + 0.1
+
+    ref_a = utils.to_reference(a, True)
+    ref_x = utils.to_reference(x, True)
+    ref_out = torch.special.gammainc(ref_a, ref_x)
+
+    res_out = flag_gems.special_gammainc(a, x)
+
+    assert res_out.shape == ref_out.shape
+    utils.gems_assert_close(res_out, ref_out, dtype)

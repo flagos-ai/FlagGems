@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
@@ -65,6 +79,10 @@ def index_select(inp, dim, index):
     if index.ndim == 0:
         index = index.unsqueeze(0)
     dim = dim % inp.ndim
+    # Both kernels below read the index tensor with flat offsets, so a strided
+    # view (e.g. a sliced index) has to be materialised first; otherwise it
+    # selects the wrong rows instead of following index.stride(0).
+    index = index.contiguous()
     index_len = index.numel()
     inp_shape = list(inp.shape)
     N = inp_shape[dim]

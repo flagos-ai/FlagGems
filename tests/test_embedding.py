@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import random
 import time
 
@@ -31,9 +45,7 @@ def test_embedding(EmbeddingSize, Batch, M, N, padding_idx, scale_grad_by_freq, 
         torch.manual_seed(0)
         torch.cuda.manual_seed_all(0)
 
-    res_indices = torch.randint(
-        0, EmbeddingSize, (Batch, M), device=flag_gems.device, requires_grad=False
-    )
+    res_indices = utils.random_indices(EmbeddingSize, (Batch, M))
     res_embedding = torch.randn(
         (EmbeddingSize, N), device=flag_gems.device, dtype=dtype, requires_grad=True
     )
@@ -43,13 +55,12 @@ def test_embedding(EmbeddingSize, Batch, M, N, padding_idx, scale_grad_by_freq, 
     ref_out = torch.nn.functional.embedding(
         ref_indices, ref_embedding, padding_idx, scale_grad_by_freq=scale_grad_by_freq
     )
-    with flag_gems.use_gems():
-        res_out = torch.nn.functional.embedding(
-            res_indices,
-            res_embedding,
-            padding_idx,
-            scale_grad_by_freq=scale_grad_by_freq,
-        )
+    res_out = flag_gems.embedding(
+        res_embedding,
+        res_indices,
+        padding_idx,
+        scale_grad_by_freq=scale_grad_by_freq,
+    )
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
@@ -73,22 +84,57 @@ def test_embedding_backward(
         torch.cuda.manual_seed_all(0)
 
     res_grad = torch.randn((Batch, M, N), device=flag_gems.device, dtype=dtype)
-    res_indices = torch.randint(0, EmbeddingSize, (Batch, M), device=flag_gems.device)
+    res_indices = utils.random_indices(EmbeddingSize, (Batch, M))
     num_weights = EmbeddingSize
     sparse = False
 
     ref_grad = utils.to_reference(res_grad)
     ref_indices = utils.to_reference(res_indices)
+    if flag_gems.vendor_name == "enflame":
+        # topsaten embedding_backward only accepts int32 indices; the gathered
+        # gradient does not depend on the index dtype.
+        ref_indices = ref_indices.to(torch.int32)
 
     ref_in_grad = torch.ops.aten.embedding_backward(
         ref_grad, ref_indices, num_weights, padding_idx, scale_grad_by_freq, sparse
     )
-    with flag_gems.use_gems():
-        res_in_grad = torch.ops.aten.embedding_backward(
-            res_grad, res_indices, num_weights, padding_idx, scale_grad_by_freq, sparse
-        )
+    res_in_grad = flag_gems.embedding_backward(
+        res_grad, res_indices, num_weights, padding_idx, scale_grad_by_freq, sparse
+    )
 
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+
+
+@pytest.mark.embedding
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+@pytest.mark.parametrize("num_indices", [6, 65537])
+def test_evas_embedding_row_shards(monkeypatch, num_indices):
+    import sys
+
+    if not torch.lpu.is_double_die_enabled():
+        pytest.skip("requires a split embedding table")
+    src = torch.randn(65, 128, dtype=torch.float32)
+    weight = torch.ops.lpu.empty_with_format(
+        src.shape, dtype=src.dtype, device=flag_gems.device, split_dim=0
+    )
+    weight.copy_(src)
+    assert weight.split_dim() == 0
+    rows = torch.tensor([0, 31, 32, 33, 64, 0])
+    idx = rows.repeat((num_indices + 5) // 6)[:num_indices]
+    backend = sys.modules[flag_gems.embedding.__module__]
+    original = backend._try_unzip_row_shards
+    used_fast_path = False
+
+    def track_path(*args, **kwargs):
+        nonlocal used_fast_path
+        result = original(*args, **kwargs)
+        used_fast_path = result is not None
+        return result
+
+    monkeypatch.setattr(backend, "_try_unzip_row_shards", track_path)
+    result = flag_gems.embedding(weight, idx.to(weight.device))
+    utils.gems_assert_close(result, src[idx], src.dtype)
+    assert used_fast_path
 
 
 @pytest.mark.embedding_dense_backward
@@ -113,9 +159,7 @@ def test_embedding_dense_backward(
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
     grad_output = torch.randn((Batch, M, N), device=flag_gems.device, dtype=dtype)
-    indices = torch.randint(
-        0, embeddingsize, (Batch, M), device=flag_gems.device, dtype=torch.long
-    )
+    indices = utils.random_indices(embeddingsize, (Batch, M))
 
     if padding_idx >= 0 and embeddingsize > 0:
         mask = torch.rand((Batch, M), device=flag_gems.device) < 0.25
@@ -123,6 +167,11 @@ def test_embedding_dense_backward(
     num_weights = embeddingsize
     ref_grad_output = utils.to_reference(grad_output)
     ref_indices = utils.to_reference(indices)
+    if flag_gems.vendor_name == "enflame":
+        # torch_gcu routes this op to topsaten, whose kernel contract requires
+        # int32 indices and aborts the process on int64. The result is
+        # index-dtype independent, so only the reference input is downcast.
+        ref_indices = ref_indices.to(torch.int32)
     ref_out = torch.ops.aten.embedding_dense_backward(
         ref_grad_output,
         ref_indices,
@@ -131,10 +180,9 @@ def test_embedding_dense_backward(
         scale_grad_by_freq,
     )
 
-    with flag_gems.use_gems():
-        res_out = torch.ops.aten.embedding_dense_backward(
-            grad_output, indices, num_weights, padding_idx, scale_grad_by_freq
-        )
+    res_out = flag_gems.embedding_dense_backward(
+        grad_output, indices, num_weights, padding_idx, scale_grad_by_freq
+    )
     # res_out = torch.ops.aten.embedding_dense_backward(
     # grad_output, indices, num_weights, padding_idx, scale_grad_by_freq)
 

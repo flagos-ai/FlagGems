@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
@@ -6,8 +20,14 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.utils import libentry
+from flag_gems.utils.device_info import is_amd_radeon
 
 logger = logging.getLogger(__name__)
+
+# Radeon has no fp32 matrix instruction: an "ieee" fp32 dot unrolls into scalar
+# FMAs whose compile time explodes, so use bf16x6 (WMMA, fp32-level accuracy).
+# Everywhere else keep ieee, i.e. the previous allow_tf32=False.
+_DOT_PRECISION = tl.constexpr("bf16x6" if is_amd_radeon() else "ieee")
 
 
 def conv_transpose1d_output_size(
@@ -176,7 +196,9 @@ def conv_transpose1d_forward_kernel(
 
         # Accumulate: input_block is [BLOCK_N_OW, BLOCK_IC], weight_block is [BLOCK_IC, BLOCK_OC]
         accum += tl.dot(
-            input_block.to(tl.float32), weight_block.to(tl.float32), allow_tf32=False
+            input_block.to(tl.float32),
+            weight_block.to(tl.float32),
+            input_precision=_DOT_PRECISION,
         )
 
     # Add bias if present

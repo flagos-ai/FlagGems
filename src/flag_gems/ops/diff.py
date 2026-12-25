@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
@@ -72,6 +86,11 @@ def diff(input, n=1, dim=-1, prepend=None, append=None) -> torch.Tensor:
 
     if n <= 0:
         return input
+
+    # ATen rejects 0-dim input before the dim normalization; without this
+    # guard ``dim % input.ndim`` raises a bare ZeroDivisionError instead.
+    if input.ndim == 0:
+        raise RuntimeError("diff expects input to be at least one-dimensional")
 
     shape = list(input.shape)
     dim = dim % input.ndim

@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
@@ -59,6 +73,11 @@ def mul(A, B):
             Ar = torch.view_as_real(A.resolve_conj())
             if isinstance(B, torch.Tensor):
                 Br = B.unsqueeze(-1)
+                # 0-dim A: a (2,) x (1,) 1-D tile broadcast hits an XPU LLVM
+                # translation bug (unrealized_conversion_cast). Materialize the
+                # scalar side so both operands have the same shape.
+                if A.dim() == 0:
+                    Br = Br.expand(Ar.shape).contiguous()
                 out_real = mul_func(Ar, Br)
             else:
                 out_real = mul_func_scalar(Ar, B)
@@ -67,6 +86,8 @@ def mul(A, B):
             Br = torch.view_as_real(B.resolve_conj())
             if isinstance(A, torch.Tensor):
                 Ar = A.unsqueeze(-1)
+                if B.dim() == 0:
+                    Ar = Ar.expand(Br.shape).contiguous()
                 out_real = mul_func(Ar, Br)
             else:
                 out_real = mul_func_scalar(Br, A)

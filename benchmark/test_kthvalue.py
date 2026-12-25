@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import pytest
 import torch
 
@@ -8,6 +22,8 @@ def kthvalue_input_fn(shape, dtype, device):
     x = torch.randn(shape, device=device, dtype=dtype)
     k = 2 if shape[-1] > 2 else shape[-1]
     yield {"input": x, "k": k, "dim": -1},
+    if shape[-1] >= 65536:
+        yield {"input": x, "k": shape[-1] // 2, "dim": -1},
 
 
 class KthvalueBenchmark(base.GenericBenchmarkExcluse1D):
@@ -19,6 +35,9 @@ class KthvalueBenchmark(base.GenericBenchmarkExcluse1D):
             (16384, 128),
             (512, 512),
             (2048, 512),
+            (8, 65536),
+            (1, 131073),
+            (1, 1000000),
         ]
 
 

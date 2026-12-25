@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
@@ -39,15 +53,24 @@ def index_select_kernel(
 
 
 def index_select(inp, dim, index):
-    logger.debug("GEMS INDEX SELECT")
+    logger.debug("GEMS INDEX_SELECT")
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     assert index.ndim <= 1, "Index should have dimension 1 or 0"
 
     if index.ndim == 0:
         index = index.unsqueeze(0)
     dim = dim % inp.ndim
+    # The kernel reads the index tensor with flat offsets, so a strided view
+    # (e.g. a sliced index) has to be materialised first; otherwise it selects
+    # the wrong rows instead of following index.stride(0).
+    index = index.contiguous()
     inp_shape = list(inp.shape)
     index_len = index.numel()
+
+    if index_len == 0 or (inp.numel() == 0 and inp_shape[dim] > 0):
+        out_shape = list(inp_shape)
+        out_shape[dim] = index_len
+        return torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
 
     # with dim_compress
     inp = dim_compress(inp, dim)

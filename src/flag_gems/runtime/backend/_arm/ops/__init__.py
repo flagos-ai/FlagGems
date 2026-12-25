@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 from .addmm import addmm, addmm_out
 from .all import all
 from .any import any
@@ -76,7 +90,6 @@ __all__ = [
     "sub",
     "topk",
     "where_self_out",
-    "apply_arm_overrides",
 ]
 
 import logging as _logging  # noqa: E402
@@ -144,7 +157,7 @@ def _override_fused_add_rms_norm_with_arm():
 def _override_rope_with_arm():
     # Generic fused/rotary_embedding.py uses @libentry() → DEVICE_COUNT crash on CPU.
     import flag_gems as _fg
-    import flag_gems.fused as _fg_fused
+    import flag_gems.deprecated as _fg_fused
 
     from .rope import arm_apply_rotary_pos_emb as _arm_rope
 
@@ -158,7 +171,7 @@ def _override_rope_with_arm():
 def _override_silu_and_mul_with_arm():
     # Generic fused/silu_and_mul.py uses @pointwise_dynamic → @libentry() → crash.
     import flag_gems as _fg
-    import flag_gems.fused as _fg_fused
+    import flag_gems.deprecated as _fg_fused
 
     from .silu_and_mul import arm_silu_and_mul as _arm_sam
     from .silu_and_mul import arm_silu_and_mul_out as _arm_sam_out

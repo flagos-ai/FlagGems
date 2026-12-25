@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
@@ -45,7 +59,7 @@ def mul_func_scalar(x, y):
 
 
 def mul(A, B):
-    logger.debug("GEMS_ENFLAME MUL")
+    logger.debug("GEMS_ENFLAME_GCU300 MUL")
     if _is_float64_scalar(A, B):
         device = A.device if isinstance(A, torch.Tensor) else B.device
         A_cpu = A.cpu() if isinstance(A, torch.Tensor) else A
@@ -68,7 +82,7 @@ def mul(A, B):
 
 
 def mul_(A, B):
-    logger.debug("GEMS_ENFLAME MUL_")
+    logger.debug("GEMS_ENFLAME_GCU300 MUL_")
     if _is_float64_scalar(A, B):
         A_cpu = A.cpu()
         B_cpu = B.cpu() if isinstance(B, torch.Tensor) else B

@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import pytest
 import torch
 
@@ -38,8 +52,7 @@ def test_split_with_sizes_copy(shape, dtype):
     dim = 0
 
     ref_out = torch.split_with_sizes_copy(ref_inp, split_sizes, dim=dim)
-    with flag_gems.use_gems():
-        res_out = torch.split_with_sizes_copy(inp, split_sizes, dim=dim)
+    res_out = flag_gems.split_with_sizes_copy(inp, split_sizes, dim=dim)
 
     assert len(res_out) == len(ref_out), "Number of splits mismatch"
     for i, (res, ref) in enumerate(zip(res_out, ref_out)):
@@ -59,8 +72,7 @@ def test_split_with_sizes_copy_different_dims(shape, dtype, dim):
     split_sizes = [dim_size // 4, dim_size // 4, dim_size - 2 * (dim_size // 4)]
 
     ref_out = torch.split_with_sizes_copy(ref_inp, split_sizes, dim=dim)
-    with flag_gems.use_gems():
-        res_out = torch.split_with_sizes_copy(inp, split_sizes, dim=dim)
+    res_out = flag_gems.split_with_sizes_copy(inp, split_sizes, dim=dim)
 
     assert len(res_out) == len(ref_out), "Number of splits mismatch"
     for i, (res, ref) in enumerate(zip(res_out, ref_out)):
@@ -79,8 +91,7 @@ def test_split_with_sizes_copy_edge_cases(shape, dtype):
     dim = 0
 
     ref_out = torch.split_with_sizes_copy(ref_inp, split_sizes, dim=dim)
-    with flag_gems.use_gems():
-        res_out = torch.split_with_sizes_copy(inp, split_sizes, dim=dim)
+    res_out = flag_gems.split_with_sizes_copy(inp, split_sizes, dim=dim)
 
     assert len(res_out) == len(ref_out), "Number of splits mismatch"
     for i, (res, ref) in enumerate(zip(res_out, ref_out)):

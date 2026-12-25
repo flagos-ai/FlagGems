@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import numpy as np
 import pytest
 import torch
@@ -34,10 +48,9 @@ def test_jagged_to_padded_dense_forward(batch_size, max_length, dtype):
     )
 
     # GEMS implementation
-    with flag_gems.use_gems():
-        res_out = torch.ops.aten._jagged_to_padded_dense_forward(
-            values, [offsets], [max_length], 0.0
-        )
+    res_out = flag_gems._jagged_to_padded_dense_forward(
+        values, [offsets], [max_length], 0.0
+    )
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -64,9 +77,8 @@ def test_jagged_to_padded_dense_forward_padding(batch_size, max_length, padding_
         ref_values, [ref_offsets], [max_length], padding_value
     )
 
-    with flag_gems.use_gems():
-        res_out = torch.ops.aten._jagged_to_padded_dense_forward(
-            values, [offsets], [max_length], padding_value
-        )
+    res_out = flag_gems._jagged_to_padded_dense_forward(
+        values, [offsets], [max_length], padding_value
+    )
 
     utils.gems_assert_close(res_out, ref_out, torch.float32)

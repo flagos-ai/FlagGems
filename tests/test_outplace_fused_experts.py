@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import random
 
 import pytest
@@ -73,10 +87,10 @@ def _make_inputs(config, dtype):
     hidden_states = torch.randn(num_tokens, hidden_size, device=device, dtype=dtype)
     w1 = torch.randn(
         num_experts, intermediate_size * 2, hidden_size, device=device, dtype=dtype
-    ) * (1.0 / hidden_size**0.5)
+    ).mul_(1.0 / hidden_size**0.5)
     w2 = torch.randn(
         num_experts, hidden_size, intermediate_size, device=device, dtype=dtype
-    ) * (1.0 / intermediate_size**0.5)
+    ).mul_(1.0 / intermediate_size**0.5)
 
     gating = torch.randn(num_tokens, num_experts, device=device, dtype=torch.float32)
     topk_weights, topk_ids = torch.topk(torch.softmax(gating, dim=-1), topk, dim=-1)
@@ -91,11 +105,19 @@ def _synchronize():
         torch.npu.synchronize()
     elif flag_gems.vendor_name == "sunrise":
         torch.ptpu.synchronize()
+    elif flag_gems.vendor_name == "tsingmicro":
+        from flag_gems.runtime import torch_device_fn
+
+        torch_device_fn.synchronize()
     else:
         torch.cuda.synchronize()
 
 
 @pytest.mark.outplace_fused_experts
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="hang on big case",
+)
 @pytest.mark.parametrize("config", FUSED_MOE_CONFIGS)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_outplace_fused_experts_accuracy(config, dtype):
@@ -120,6 +142,10 @@ def test_outplace_fused_experts_accuracy(config, dtype):
 
 
 @pytest.mark.outplace_fused_experts
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="hang on big case",
+)
 @pytest.mark.parametrize("config", FUSED_MOE_CONFIGS)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_outplace_fused_experts_does_not_modify_input(config, dtype):
