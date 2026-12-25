@@ -227,6 +227,15 @@ def _in_layout(tensor, layout):
     return tensor
 
 
+# The vendor clones of Ascend and of Enflame GCU300/GCU400 hand a view with a bit to
+# copy_, as the generic clone does for a strided view. What the copy kernel does
+# itself is the contract of the generic clone.
+_GENERIC_CLONE = flag_gems.clone.__module__ == "flag_gems.ops.clone"
+_KERNEL_ONLY = pytest.mark.skipif(
+    not _GENERIC_CLONE, reason="the clone of this backend uses copy_"
+)
+
+
 @pytest.mark.clone
 @pytest.mark.parametrize("layout", ["contiguous", "transposed", "expanded", "strided"])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -249,15 +258,31 @@ def test_clone_negative_view(dtype, layout):
         assert res_out.stride() == ref_out.stride()
 
 
+_INT_VIEW = {
+    torch.float16: torch.int16,
+    torch.bfloat16: torch.int16,
+    torch.float32: torch.int32,
+    torch.float64: torch.int64,
+}
+
+
+@_KERNEL_ONLY
 @pytest.mark.clone
-def test_clone_negative_view_keeps_the_sign_of_a_zero():
-    # The bit flips the sign of every value, a zero included, as ATen does.
-    base = torch.tensor([0.0, -0.0, float("inf"), -7.0], device=flag_gems.device)
-    res_out = flag_gems.clone(torch._neg_view(base))
+@pytest.mark.parametrize("dtype", utils.ALL_FLOAT_DTYPES)
+def test_clone_negative_view_keeps_the_sign_of_a_zero(dtype):
+    # The bit flips the sign of every value, a zero included, as ATen does. Unary minus
+    # of Triton keeps +0.0 on an A100, so the kernel flips the sign bit itself.
+    base = torch.tensor(
+        [0.0, -0.0, float("inf"), float("-inf"), -7.0],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    res_out = flag_gems.clone(torch._neg_view(base)).cpu()
     ref_out = torch.clone(torch._neg_view(base.cpu()))
 
     assert (
-        res_out.cpu().view(torch.int32).tolist() == ref_out.view(torch.int32).tolist()
+        res_out.view(_INT_VIEW[dtype]).tolist()
+        == ref_out.view(_INT_VIEW[dtype]).tolist()
     )
 
 
@@ -287,6 +312,7 @@ _KERNEL_BIT_DTYPES = (
 )
 
 
+@_KERNEL_ONLY
 @pytest.mark.clone
 @pytest.mark.parametrize("bits", ["negative", "conjugate", "both"])
 @pytest.mark.parametrize("dtype", _KERNEL_BIT_DTYPES)
@@ -308,6 +334,7 @@ def test_clone_view_with_a_bit_takes_the_kernel(dtype, bits):
     torch.testing.assert_close(res_out.cpu(), ref_out)
 
 
+@_KERNEL_ONLY
 @pytest.mark.clone
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_clone_negative_view_dense_takes_the_kernel(dtype):
@@ -380,6 +407,26 @@ def test_clone_negative_view_registered(dtype, caplog, register):
 
 # ATen itself cannot copy a conjugate or negative view of complex32 on the device.
 _CLONE_BIT_DTYPES = [d for d in utils.COMPLEX_DTYPES if d != torch.complex32]
+
+
+@_KERNEL_ONLY
+@pytest.mark.clone
+@pytest.mark.parametrize("bits", ["conjugate", "negative", "both"])
+@pytest.mark.parametrize("dtype", _CLONE_BIT_DTYPES)
+def test_clone_complex_view_with_a_bit_keeps_the_sign_of_a_zero(dtype, bits):
+    # The sign of a zero flips where the bits say so: the conjugate on the imaginary
+    # parts, the negative bit on both, both on the real parts.
+    real = torch.tensor([0.0, -0.0, 1.0, float("inf")], device=flag_gems.device)
+    imag = torch.tensor([0.0, -0.0, -0.0, float("-inf")], device=flag_gems.device)
+    base = torch.complex(real, imag).to(dtype)
+    int_dtype = _INT_VIEW[torch.float32 if dtype == torch.complex64 else torch.float64]
+    res_out = torch.view_as_real(flag_gems.clone(_with_bits(base, bits)).cpu())
+    ref_out = torch.view_as_real(_with_bits(base.cpu(), bits).clone())
+
+    assert (
+        res_out.contiguous().view(int_dtype).tolist()
+        == ref_out.contiguous().view(int_dtype).tolist()
+    )
 
 
 @pytest.mark.clone

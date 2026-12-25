@@ -33,6 +33,7 @@ def _clone_kernel(
     n_elements,
     NEGATE: tl.constexpr,
     CONJUGATE: tl.constexpr,
+    FLOAT: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     WIDE_OFFSETS: tl.constexpr,
 ):
@@ -55,12 +56,33 @@ def _clone_kernel(
         offsets = tile * BLOCK_SIZE + lanes
         mask = offsets < n_elements
         vals = tl.load(src_ptr + offsets, mask=mask)
-        if CONJUGATE:
-            # A complex tensor is copied through its interleaved planes, and the
-            # odd ones are the imaginary parts.
-            vals = tl.where(offsets % 2 == 1, -vals, vals)
-        if NEGATE:
-            vals = -vals
+        if CONJUGATE or NEGATE:
+            if FLOAT:
+                # The sign bit is flipped on the integer bits: a floating negation or
+                # select can turn -0.0 into +0.0 on NVIDIA and Ascend (see
+                # _neg_view_copy and _pow_restore_negative_zero).
+                if vals.dtype == tl.float64:
+                    raw_dtype: tl.constexpr = tl.int64
+                    sign: tl.constexpr = -9223372036854775808
+                elif vals.dtype == tl.float32:
+                    raw_dtype: tl.constexpr = tl.int32
+                    sign: tl.constexpr = -2147483648
+                else:
+                    raw_dtype: tl.constexpr = tl.int16
+                    sign: tl.constexpr = -32768
+                bits = vals.to(raw_dtype, bitcast=True)
+                if CONJUGATE:
+                    # A complex tensor is copied through its interleaved planes. The
+                    # conjugate flips the sign of the odd ones, the imaginary parts;
+                    # with the negative bit as well, only the even ones change.
+                    bits = tl.where(
+                        offsets % 2 == (0 if NEGATE else 1), bits ^ sign, bits
+                    )
+                else:
+                    bits = bits ^ sign
+                vals = bits.to(vals.dtype, bitcast=True)
+            else:
+                vals = -vals
         tl.store(dst_ptr + offsets, vals, mask=mask)
 
 
@@ -119,6 +141,7 @@ def _launch_copy(src: torch.Tensor, dst: torch.Tensor, negate=False, conjugate=F
             n_elements,
             NEGATE=negate,
             CONJUGATE=conjugate,
+            FLOAT=src.is_floating_point(),
             BLOCK_SIZE=block,
             WIDE_OFFSETS=wide_offsets,
         )
