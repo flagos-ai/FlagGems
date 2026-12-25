@@ -676,6 +676,7 @@ from .ger import ger  # noqa: F401
 from .glu import glu, glu_backward
 from .gradient import gradient
 from .greater import greater, greater_out, greater_scalar, greater_scalar_out
+from .greater_ import greater_
 from .grid_sample import grid_sample  # noqa: F401
 from .grid_sampler import grid_sampler
 from .grid_sampler_2d import grid_sampler_2d
@@ -1923,6 +1924,7 @@ __all__ = [
     "glu_backward",
     "gradient",
     "greater",
+    "greater_",
     "greater_equal",
     "greater_equal_",
     "greater_equal_scalar",
