@@ -1424,6 +1424,11 @@ _patch_lu_unpack_ops_module()
 # the function so the vendor override is registered.
 special_scaled_modified_bessel_k0 = _scaled_bessel_k0_fn
 
+# Exact operator-ID aliases for conf/operators.yaml ids that drop the leading
+# underscore from the generic implementation function name.
+validate_sparse_bsr_tensor_args = _validate_sparse_bsr_tensor_args
+validate_sparse_compressed_tensor_args = _validate_sparse_compressed_tensor_args
+
 __all__ = [
     "__iand___scalar",
     "__iand___tensor",
@@ -2634,6 +2639,8 @@ __all__ = [
     "upsample_nearest_exact2d_backward",
     "upsample_trilinear3d",
     "upsample_trilinear3d_backward",
+    "validate_sparse_bsr_tensor_args",
+    "validate_sparse_compressed_tensor_args",
     "value_selecting_reduction_backward",
     "values_copy",
     "values_copy_out",
