@@ -39,7 +39,11 @@ from . import accuracy_utils as utils
 
 
 def _reference_input(tensor, upcast=False):
-    if flag_gems.vendor_name == "mthreads" and tensor is not None:
+    # Ascend's native aclnnConvolutionBackward fails with CANN 161002, so run
+    # the reference on CPU there, matching the mthreads reference path.
+    if flag_gems.vendor_name in ("mthreads", "ascend") and tensor is not None:
+        if upcast and tensor.is_complex():
+            return tensor.to(device="cpu", dtype=torch.complex128)
         return tensor.to(device="cpu", dtype=torch.float64 if upcast else tensor.dtype)
     return utils.to_reference(tensor, upcast)
 
@@ -225,9 +229,9 @@ def test_slow_conv2d_backward_output_mask_combinations(output_mask, dtype):
         (shape[0], weight_shape[0], ho, wo), dtype=dtype, device=flag_gems.device
     )
 
-    ref_grad_output = utils.to_reference(grad_output, True)
-    ref_inp = utils.to_reference(inp, True)
-    ref_weight = utils.to_reference(weight, True)
+    ref_grad_output = _reference_input(grad_output, True)
+    ref_inp = _reference_input(inp, True)
+    ref_weight = _reference_input(weight, True)
 
     res = flag_gems.ops._slow_conv2d_backward(
         grad_output, inp, weight, kernel_size, stride, padding, output_mask
@@ -267,12 +271,12 @@ def test_slow_conv2d_backward_float64_exact():
     res = flag_gems.ops._slow_conv2d_backward(
         grad_output, inp, weight, kernel_size, stride, padding, [True, True, True]
     )
-    # The reference lives where `--ref cpu` puts it, so build it from the
-    # repository's to_reference helper instead of reusing the device tensors.
+    # The reference lives where `--ref cpu` puts it, so build it through
+    # `_reference_input` instead of reusing the device tensors.
     ref = torch.ops.aten._slow_conv2d_backward.output_mask(
-        utils.to_reference(grad_output, True),
-        utils.to_reference(inp, True),
-        utils.to_reference(weight, True),
+        _reference_input(grad_output, True),
+        _reference_input(inp, True),
+        _reference_input(weight, True),
         kernel_size,
         stride,
         padding,
