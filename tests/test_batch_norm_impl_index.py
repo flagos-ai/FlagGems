@@ -37,11 +37,21 @@ def test__batch_norm_impl_index(shape, dtype, affine):
 
     eps = 1e-5
 
-    ref_inp = utils.to_reference(inp, True)
-    ref_weight = utils.to_reference(weight, True)
-    ref_bias = utils.to_reference(bias, True)
-    ref_running_mean = utils.to_reference(running_mean, True)
-    ref_running_var = utils.to_reference(running_var, True)
+    if flag_gems.vendor_name == "ascend" and not utils.TO_CPU:
+        # torch_npu saves the batch variance where ATen saves the inverse
+        # standard deviation, so evaluate the reference on CPU in fp64 on
+        # Ascend, as the --ref cpu lane does.
+        ref_inp = inp.cpu().to(torch.float64)
+        ref_weight = weight.cpu().to(torch.float64) if affine else None
+        ref_bias = bias.cpu().to(torch.float64) if affine else None
+        ref_running_mean = running_mean.cpu().to(torch.float64)
+        ref_running_var = running_var.cpu().to(torch.float64)
+    else:
+        ref_inp = utils.to_reference(inp, True)
+        ref_weight = utils.to_reference(weight, True)
+        ref_bias = utils.to_reference(bias, True)
+        ref_running_mean = utils.to_reference(running_mean, True)
+        ref_running_var = utils.to_reference(running_var, True)
 
     (
         ref_out,
@@ -106,6 +116,14 @@ def test__batch_norm_impl_index_no_running_stats(shape, dtype, affine):
     ref_inp = utils.to_reference(inp, True)
     ref_weight = utils.to_reference(weight, True)
     ref_bias = utils.to_reference(bias, True)
+
+    if flag_gems.vendor_name == "ascend" and not utils.TO_CPU:
+        # torch_npu saves the batch variance where ATen saves the inverse
+        # standard deviation, so evaluate the reference on CPU in fp64 on
+        # Ascend, as the --ref cpu lane does.
+        ref_inp = inp.cpu().to(torch.float64)
+        ref_weight = weight.cpu().to(torch.float64) if affine else None
+        ref_bias = bias.cpu().to(torch.float64) if affine else None
 
     ref_out, ref_save_mean, ref_save_invstd, _, _ = torch._batch_norm_impl_index(
         ref_inp,
