@@ -50,6 +50,12 @@ def ge_func(x, y):
 
 def ge(A, B):
     logger.debug("GEMS_KUNLUNXIN GE")
+    # Same dispatch as the generic ops/ge.py wrapper: `aten::ge.Scalar` also
+    # lands here, and a python number must not be pushed through the
+    # tensor-tensor kernel (`ge_func` declares two tensor args, so
+    # pointwise_dynamic rejects the call in check_tensor_attributes).
+    if not isinstance(B, torch.Tensor):
+        return ge_scalar(A, B)
     os.environ["TRITONXPU_COMPARE_FUSION"] = "1"
     os.environ["TRITONXPU_FP16_FAST"] = "1"
     res = ge_func(A, B)
@@ -109,7 +115,14 @@ def ge_scalar(A, B):
                 return _ge_scalar_native(
                     A, s, numel, masked=(numel % tile != 0), tile=tile
                 )
-    res = ge_func_scalar(A, B)
+    # ATen wrapped-number semantics: the scalar is converted to the tensor's
+    # dtype before the compare, so a fp16 tensor([1.0]) >= 1.0001 is True and
+    # an int8 tensor >= 255 compares against -1. Rounding is done on the host
+    # (not in the kernel) because the XPU bf16 path hands the kernel an fp32
+    # tensor, which defeats an in-kernel `y.to(x.dtype)`.
+    if isinstance(B, float) and A.dtype in (torch.float16, torch.bfloat16):
+        B = torch.tensor(B, dtype=A.dtype).item()
+    res = ge_func_scalar(A, wrap_scalar_to_dtype(B, A.dtype))
     return res
 
 
