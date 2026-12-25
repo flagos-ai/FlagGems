@@ -80,8 +80,8 @@ def quantized_batch_norm_alpha_beta_kernel(
     beta_ptr,
     safe_ptr,
     C,
-    INPUT_SCALE,
-    OUTPUT_SCALE,
+    INPUT_SCALE: tl.float64,
+    OUTPUT_SCALE: tl.float64,
     EPS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -205,7 +205,10 @@ def quantized_batch_norm_kernel(
         mask = offsets < spatial
         x_int = tl.load(in_ptr + in_offsets, mask=mask, other=0).to(tl.float32)
 
-    value = alpha * (x_int - in_zero_point) + beta
+    # Evaluate the affine map with an explicit FMA so the single-rounding
+    # behaviour matches the CPU reference (compiled with float contraction)
+    # regardless of whether the backend's compiler fuses multiply+add.
+    value = tl.fma(alpha, x_int - in_zero_point, beta)
     # Round to nearest, ties to even, without a libdevice call. For |v| < 2**23
     # the classic (v + 1.5*2**23) - 1.5*2**23 twin-add is exactly ``rint`` under
     # the default round-to-nearest-even mode; larger magnitudes are already
@@ -230,12 +233,13 @@ def quantized_batch_norm_kernel(
         # Finite values in [2**31, 2**63) are representable in the reference's
         # ``long`` and clamp to the dtype maximum; finite values in
         # (-2**63, -2**31] clamp to the dtype minimum. Pin both directions to
-        # the largest exactly-representable float32 magnitudes inside int32 so
-        # no value handed to the conversion is out of range -- that keeps the
-        # result independent of how a backend's float->int cast handles
-        # overflow (saturating or wrapping).
-        q_out = tl.where(q_out >= 2147483648.0, 2147483520.0, q_out)
-        q_out = tl.where(q_out <= -2147483649.0, -2147483520.0, q_out)
+        # exactly-representable float32 magnitudes such that adding any in-range
+        # int8/uint8 ``out_zero_point`` (+-2**31 margins, 2147483392 + 255 ==
+        # INT32_MAX) cannot overflow int32. That keeps the result independent of
+        # how a backend's float->int cast handles overflow (saturating or
+        # wrapping).
+        q_out = tl.where(q_out >= 2147483648.0, 2147483392.0, q_out)
+        q_out = tl.where(q_out <= -2147483649.0, -2147483392.0, q_out)
         # The reference works in ``long`` (int64); int32 holds every value that
         # can survive the clamp (the dtype range is 256 wide), so the conversion
         # and the +out_zero_point / clamp arithmetic are done in 32 bits, which
@@ -501,7 +505,7 @@ def quantized_batch_norm(
     output_scale=1.0,
     output_zero_point=0,
 ):
-    logger.debug("GEMS QUANTIZED_BATCH_NORM")
+    logger.debug("GEMS_KUNLUNXIN QUANTIZED_BATCH_NORM")
     return _quantized_batch_norm_impl(
         input, weight, bias, mean, var, eps, output_scale, output_zero_point
     )
@@ -540,7 +544,7 @@ def quantized_batch_norm_out(
     *,
     out=None,
 ):
-    logger.debug("GEMS QUANTIZED_BATCH_NORM_OUT")
+    logger.debug("GEMS_KUNLUNXIN QUANTIZED_BATCH_NORM_OUT")
 
     if out is None:
         raise TypeError(
