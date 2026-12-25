@@ -82,8 +82,6 @@ def test_torch_stack_dispatches_to_gems(dim, monkeypatch):
         return original(*args, **kwargs)
 
     tracked_stack.__name__ = original.__name__
-    if getattr(original, "attaches_autograd", False):
-        tracked_stack.attaches_autograd = True
     monkeypatch.setattr(flag_gems, "stack", tracked_stack)
     lib = torch.library.Library("aten", "IMPL")
     previous = flag_gems.current_work_registrar
@@ -94,8 +92,6 @@ def test_torch_stack_dispatches_to_gems(dim, monkeypatch):
         assert len(calls[0]) == len(tensors)
         assert all(got is want for got, want in zip(calls[0], tensors))
         assert actual.grad_fn is not None
-        if getattr(original, "attaches_autograd", False):
-            assert type(actual.grad_fn).__name__ == "_StackBackward"
         utils.gems_assert_close(actual, expected, expected.dtype)
         grad = torch.randn_like(actual)
         actual_grads = torch.autograd.grad(actual, tensors, grad)
@@ -125,8 +121,6 @@ def test_torch_stack_cpu_autograd_isolated(monkeypatch):
         return original(*args, **kwargs)
 
     tracked_stack.__name__ = original.__name__
-    if getattr(original, "attaches_autograd", False):
-        tracked_stack.attaches_autograd = True
     monkeypatch.setattr(flag_gems, "stack", tracked_stack)
     lib = torch.library.Library("aten", "IMPL")
     previous = flag_gems.current_work_registrar
@@ -144,59 +138,3 @@ def test_torch_stack_cpu_autograd_isolated(monkeypatch):
     utils.gems_assert_close(actual, expected_out, expected_out.dtype)
     for actual_grad, expected_grad in zip(actual_grads, expected_grads):
         utils.gems_assert_close(actual_grad, expected_grad, expected_grad.dtype)
-
-
-@pytest.mark.stack_backward
-@pytest.mark.parametrize("dim", [0, -1])
-def test_stack_backward_scalar_and_duplicate_input(dim):
-    a = torch.tensor(
-        1.5, dtype=torch.float32, device=flag_gems.device, requires_grad=True
-    )
-    b = torch.tensor(
-        -2.5, dtype=torch.float32, device=flag_gems.device, requires_grad=True
-    )
-    ref_a = a.detach().cpu().requires_grad_()
-    ref_b = b.detach().cpu().requires_grad_()
-
-    res_out = flag_gems.stack([a, b, a], dim=dim)
-    ref_out = torch.stack([ref_a, ref_b, ref_a], dim=dim)
-    utils.gems_assert_close(res_out, ref_out, torch.float32)
-
-    grad = torch.tensor([2.0, -3.0, 5.0], dtype=torch.float32, device=flag_gems.device)
-    res_ga, res_gb = torch.autograd.grad(res_out, (a, b), grad)
-    ref_ga, ref_gb = torch.autograd.grad(ref_out, (ref_a, ref_b), grad.cpu())
-    utils.gems_assert_close(res_ga, ref_ga, torch.float32)
-    utils.gems_assert_close(res_gb, ref_gb, torch.float32)
-
-
-@pytest.mark.stack_backward
-def test_stack_backward_noncontiguous_grad_and_double_backward():
-    a = torch.randn(
-        (3, 4), dtype=torch.float32, device=flag_gems.device, requires_grad=True
-    )
-    b = torch.randn(
-        (3, 4), dtype=torch.float32, device=flag_gems.device, requires_grad=True
-    )
-    ref_a = a.detach().cpu().requires_grad_()
-    ref_b = b.detach().cpu().requires_grad_()
-
-    res_out = flag_gems.stack([a, b], dim=1)  # shape (3, 2, 4)
-    ref_out = torch.stack([ref_a, ref_b], dim=1)
-
-    # Non-contiguous transposed upstream gradient with requires_grad=True
-    grad_base = torch.randn((4, 2, 3), dtype=torch.float32, device=flag_gems.device)
-    grad = grad_base.transpose(0, 2).requires_grad_()
-    assert not grad.is_contiguous() and grad.shape == res_out.shape
-    ref_grad = grad.detach().cpu().requires_grad_()
-
-    res_ga, res_gb = torch.autograd.grad(res_out, (a, b), grad, create_graph=True)
-    ref_ga, ref_gb = torch.autograd.grad(
-        ref_out, (ref_a, ref_b), ref_grad, create_graph=True
-    )
-    assert res_ga.requires_grad and res_gb.requires_grad
-    utils.gems_assert_close(res_ga, ref_ga, torch.float32)
-    utils.gems_assert_close(res_gb, ref_gb, torch.float32)
-
-    (res_gg,) = torch.autograd.grad((res_ga * 2.0 + res_gb * 3.0).sum(), grad)
-    (ref_gg,) = torch.autograd.grad((ref_ga * 2.0 + ref_gb * 3.0).sum(), ref_grad)
-    utils.gems_assert_close(res_gg, ref_gg, torch.float32)

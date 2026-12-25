@@ -304,6 +304,3 @@ def stack(
     if torch.is_grad_enabled() and any(t.requires_grad for t in tensors):
         return _Stack.apply(norm_dim, *tensors)
     return _stack_impl(tensors, norm_dim)
-
-
-stack.attaches_autograd = True
