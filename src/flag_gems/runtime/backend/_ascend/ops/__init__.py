@@ -170,6 +170,9 @@ from .dropout_ import dropout_
 from .embedding import embedding
 from .embedding_bag import _embedding_bag, _embedding_bag_forward_only
 from .embedding_bag_backward import _embedding_bag_backward
+from .embedding_bag_per_sample_weights_backward import (
+    _embedding_bag_per_sample_weights_backward,
+)
 from .embedding_spmdm import embedding_spmdm
 from .eq_ import eq_
 from .eq_scalar_ import eq_scalar_
@@ -642,6 +645,7 @@ __all__ = [
     "_embedding_bag",
     "_embedding_bag_backward",
     "_embedding_bag_forward_only",
+    "_embedding_bag_per_sample_weights_backward",
     "_flash_attention_forward",
     "_foreach_clamp_max__ScalarList",
     "_foreach_round",
