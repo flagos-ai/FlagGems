@@ -50,7 +50,7 @@ def test_scalar_repeat_has_fresh_storage():
     out = flag_gems.repeat(x, ())
     assert out.shape == ()
     assert out.data_ptr() != x.data_ptr()
-    torch.testing.assert_close(out.cpu(), torch.tensor(7.0))
+    utils.gems_assert_equal(out.cpu(), torch.tensor(7.0))
 
 
 @pytest.mark.repeat
