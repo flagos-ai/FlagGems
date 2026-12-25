@@ -27,6 +27,7 @@ _KERNEL_LAUNCH_CACHE = {}
 _KERNEL_LAUNCH_CACHE_PID = None
 _LAUNCH_NW4 = {"num_warps": 4}
 _LAUNCH_NW2 = {"num_warps": 2}
+_LAUNCH_NW1 = {"num_warps": 1}
 _LAUNCH_COPY = {"num_warps": 4, "num_stages": 1}
 _LAUNCH_NO_OPTS = {}
 
@@ -143,21 +144,22 @@ def _scatter_rows_kernel(
     sub,
     inner,
     BLOCK_C: tl.constexpr,
-    K: tl.constexpr,
+    BLOCK_R: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
     pid_y = tl.program_id(axis=1)
+    rows = pid * BLOCK_R + tl.arange(0, BLOCK_R)
     cols = pid_y * BLOCK_C + tl.arange(0, BLOCK_C)
+    mr = rows < idx_len
     mc = cols < inner
-    base_row = pid * K
-    for k in tl.static_range(K):
-        row = base_row + k
-        m = row < idx_len
-        idx = tl.load(idx_ptr + row, mask=m, other=0)
-        idx = tl.where(idx < 0, idx + sub, idx)
-        idx = tl.where(idx >= 0, tl.minimum(idx, sub - 1), 0)
-        v = tl.load(values_ptr + row.to(tl.int64) * inner + cols, mask=mc & m)
-        tl.store(out_ptr + idx.to(tl.int64) * inner + cols, v, mask=mc & m)
+    idx = tl.load(idx_ptr + rows, mask=mr, other=0)
+    idx = tl.where(idx < 0, idx + sub, idx)
+    idx = tl.where(idx >= 0, tl.minimum(idx, sub - 1), 0)
+    m2 = mr[:, None] & mc[None, :]
+    v = tl.load(
+        values_ptr + rows[:, None].to(tl.int64) * inner + cols[None, :], mask=m2
+    )
+    tl.store(out_ptr + idx[:, None].to(tl.int64) * inner + cols[None, :], v, mask=m2)
 
 
 @libentry()
@@ -214,6 +216,7 @@ def _gather_kernel(
     d3,
     N_IDX: tl.constexpr,
     ZERO_SELF: tl.constexpr,
+    I32_ADDR: tl.constexpr,
     BLOCK_I: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
@@ -223,21 +226,29 @@ def _gather_kernel(
     g0 = tl.load(idx0 + i, mask=mi, other=0).to(tl.int64)
     g0 = tl.where(g0 < 0, g0 + d0, g0)
     g0 = tl.where(g0 >= 0, tl.minimum(g0, d0 - 1), 0)
+    if I32_ADDR:
+        g0 = g0.to(tl.int32)
     src = g0 * s0
     if N_IDX >= 2:
         g1 = tl.load(idx1 + i, mask=mi, other=0).to(tl.int64)
         g1 = tl.where(g1 < 0, g1 + d1, g1)
         g1 = tl.where(g1 >= 0, tl.minimum(g1, d1 - 1), 0)
+        if I32_ADDR:
+            g1 = g1.to(tl.int32)
         src += g1 * s1
     if N_IDX >= 3:
         g2 = tl.load(idx2 + i, mask=mi, other=0).to(tl.int64)
         g2 = tl.where(g2 < 0, g2 + d2, g2)
         g2 = tl.where(g2 >= 0, tl.minimum(g2, d2 - 1), 0)
+        if I32_ADDR:
+            g2 = g2.to(tl.int32)
         src += g2 * s2
     if N_IDX >= 4:
         g3 = tl.load(idx3 + i, mask=mi, other=0).to(tl.int64)
         g3 = tl.where(g3 < 0, g3 + d3, g3)
         g3 = tl.where(g3 >= 0, tl.minimum(g3, d3 - 1), 0)
+        if I32_ADDR:
+            g3 = g3.to(tl.int32)
         src += g3 * s3
     num_c = (inner + BLOCK_C - 1) // BLOCK_C
     # grid.y is hardware-capped at 255, so sweep column blocks with a strided loop.
@@ -245,7 +256,10 @@ def _gather_kernel(
         c = c_blk * BLOCK_C + tl.arange(0, BLOCK_C)
         m2 = mi[:, None] & (c[None, :] < inner)
         vals = tl.load(src_ptr + src[:, None] + c[None, :], mask=m2)
-        dst_off = i[:, None].to(tl.int64) * inner + c[None, :]
+        if I32_ADDR:
+            dst_off = i[:, None] * inner + c[None, :]
+        else:
+            dst_off = i[:, None].to(tl.int64) * inner + c[None, :]
         tl.store(dst_ptr + dst_off, vals, mask=m2)
         if ZERO_SELF:
             tl.store(zero_ptr + src[:, None] + c[None, :], 0.0, mask=m2)
@@ -259,6 +273,38 @@ def _gather_block_i(idx_len, block_c):
     bi = _next_pow2(_cdiv(idx_len, 32))
     bi = max(16, min(64, bi))
     return max(1, min(bi, 16384 // max(block_c, 1)))
+
+
+def _gather_num_warps(block_i, block_c):
+    # Narrow row tiles are dispatch-bound on gcu400 and run faster with one warp.
+    return 4 if block_c >= 512 else 1
+
+
+def _gather_i32_addr(src_offsets, dst_numel):
+    # The kernel clamps every index into [0, dim-1] before narrowing, so int32
+    # addressing is safe whenever the worst-case source and destination offsets
+    # still fit in the signed 32-bit range.
+    return src_offsets < 2**31 and dst_numel < 2**31
+
+
+def _scatter_plan(idx_len, inner):
+    # 2D scatter tile capped at 4096 lanes for the gcu400 DSM budget.
+    block_c = min(256, _next_pow2(max(inner, 1)))
+    block_r = max(16, min(64, _next_pow2(_cdiv(idx_len, 32))))
+    block_r = max(1, min(block_r, 4096 // max(block_c, 1)))
+    return block_r, block_c
+
+
+def _copy_zero_plan(sub, inner):
+    # Keep each tile within 16384 lanes (DSM budget) and spread ~32 column
+    # programs across grid.x so large row counts do not add launch overhead.
+    block_c = min(_MAX_INNER_BLOCK, _next_pow2(max(inner, 1)))
+    grid_y = min(_cdiv(inner, block_c), _MAX_GRID_Y)
+    lanes = max(1, 16384 // max(block_c, 1))
+    target_x = max(1, 32 // max(grid_y, 1))
+    block_q = _next_pow2(_cdiv(sub, target_x))
+    block_q = max(1, min(block_q, lanes))
+    return block_q, block_c, (_cdiv(sub, block_q), grid_y)
 
 
 def _prod(xs):
@@ -343,19 +389,14 @@ def index_put_impl_backward_(
             else:
                 grad_self = torch.empty_like(grad_output)
                 if M > 0 and inner > 0:
-                    block_c = _gather_block_c(inner)
-                    block_q = max(1, min(4096 // block_c, 64))
-                    grid_c = (
-                        _cdiv(sub, block_q),
-                        min(_cdiv(inner, block_c), _MAX_GRID_Y),
-                    )
+                    block_q, block_c, grid_c = _copy_zero_plan(sub, inner)
                     _launch_cached(
                         _copy_zero_kernel,
                         grid_c,
                         (grad_output, grad_self, grad_self, sub, inner),
                         ("COPY_ONLY", "BLOCK_Q", "BLOCK_C"),
                         (True, block_q, block_c),
-                        _LAUNCH_NW4,
+                        _LAUNCH_NW1,
                         key=(
                             grad_output.dtype,
                             grad_self.dtype,
@@ -376,6 +417,7 @@ def index_put_impl_backward_(
                     min(_cdiv(inner, block_c), _MAX_GRID_Y),
                 )
                 stride0 = grad_output.stride(0)
+                i32_addr = _gather_i32_addr((sub - 1) * stride0 + inner, M * inner)
                 _launch_cached(
                     _gather_kernel,
                     grid_g,
@@ -398,9 +440,13 @@ def index_put_impl_backward_(
                         1,
                         1,
                     ),
-                    ("N_IDX", "ZERO_SELF", "BLOCK_I", "BLOCK_C"),
-                    (1, zero_self, block_i, block_c),
-                    _LAUNCH_NW4,
+                    ("N_IDX", "ZERO_SELF", "I32_ADDR", "BLOCK_I", "BLOCK_C"),
+                    (1, zero_self, i32_addr, block_i, block_c),
+                    (
+                        _LAUNCH_NW1
+                        if _gather_num_warps(block_i, block_c) == 1
+                        else _LAUNCH_NW4
+                    ),
                     key=(
                         grad_output.dtype,
                         idx.dtype,
@@ -410,6 +456,7 @@ def index_put_impl_backward_(
                         sub,
                         block_c,
                         block_i,
+                        i32_addr,
                     ),
                 )
             return grad_self, grad_values
@@ -474,19 +521,14 @@ def index_put_impl_backward_(
     else:
         grad_self = torch.empty_like(grad_output)
         if sub > 0 and inner > 0 and idx_len > 0:
-            block_c = _gather_block_c(inner)
-            block_q = max(1, min(4096 // block_c, 64))
-            grid_c = (
-                _cdiv(sub, block_q),
-                min(_cdiv(inner, block_c), _MAX_GRID_Y),
-            )
+            block_q, block_c, grid_c = _copy_zero_plan(sub, inner)
             _launch_cached(
                 _copy_zero_kernel,
                 grid_c,
                 (grad_output, grad_self, grad_self, sub, inner),
                 ("COPY_ONLY", "BLOCK_Q", "BLOCK_C"),
                 (True, block_q, block_c),
-                _LAUNCH_NW4,
+                _LAUNCH_NW1,
             )
             zero_self = True
         else:
@@ -506,6 +548,8 @@ def index_put_impl_backward_(
             _cdiv(idx_len, block_i),
             min(_cdiv(inner, block_c), _MAX_GRID_Y),
         )
+        src_offsets = sum((dims[d] - 1) * s_args[d] for d in range(n)) + inner
+        i32_addr = _gather_i32_addr(src_offsets, idx_len * inner)
         _launch_cached(
             _gather_kernel,
             grid_g,
@@ -528,9 +572,9 @@ def index_put_impl_backward_(
                 dims[2],
                 dims[3],
             ),
-            ("N_IDX", "ZERO_SELF", "BLOCK_I", "BLOCK_C"),
-            (n, zero_self, block_i, block_c),
-            _LAUNCH_NW4,
+            ("N_IDX", "ZERO_SELF", "I32_ADDR", "BLOCK_I", "BLOCK_C"),
+            (n, zero_self, i32_addr, block_i, block_c),
+            _LAUNCH_NW1 if _gather_num_warps(block_i, block_c) == 1 else _LAUNCH_NW4,
         )
 
     return grad_self, grad_values

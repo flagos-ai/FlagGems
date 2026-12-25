@@ -38,6 +38,12 @@ def _payload(size, nnz, dtype, device, seed=0):
 
 
 class SparseCooTensorWithDimsAndTensorsBenchmark(base.Benchmark):
+    # The constructor only assembles a sparse descriptor over the caller's
+    # buffers; neither the native baseline nor the FlagGems candidate launches
+    # a device kernel for the forward path, so --kernel-check has nothing to
+    # profile there.
+    kernel_check_exempt = True
+
     def set_shapes(self, shape_file_path=None):
         self.shapes = SPARSE_COO_TENSOR_WITH_DIMS_AND_TENSORS_SHAPES
         self.shape_desc = "size, nnz"
@@ -85,6 +91,11 @@ class SparseCooTensorWithDimsAndTensorsBackwardBenchmark(
     FlagGems entry routes differentiable payloads through its autograd wrapper,
     whose backward is the fused Triton gather.
     """
+
+    # The backward path launches real device kernels (ATen's sparse-mask
+    # gather baseline and the fused FlagGems gather), so keep the kernel check
+    # active for this subclass.
+    kernel_check_exempt = False
 
     def _benchmark_callable(self, op, *args, **kwargs):
         # The descriptor is sparse, so ``torch.randn_like`` cannot materialise

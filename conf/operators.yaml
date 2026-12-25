@@ -16798,6 +16798,17 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: native_layer_norm_backward
+  description: Triton backward implementation and autograd contract for layer_norm_backward.
+  for:
+  - native_layer_norm_backward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: native_multi_head_attention
   description: 'Triton kernel implementation of the native multi-head attention forward
     pass, including the fused qkv projection, scaled dot-product attention and output
@@ -18323,6 +18334,17 @@ ops:
   stages:
   - beta: '5.0'
   - stable: '5.3'
+- id: pixel_unshuffle_backward
+  description: Triton backward implementation and autograd contract for pixel_unshuffle.
+  for:
+  - pixel_unshuffle
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: pixel_unshuffle_out
   description: A variant of `pixel_unshuffle` that assigns the output to the `out`
     tensor.
@@ -18469,6 +18491,19 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.4'
+- id: pow_backward
+  description: Triton backward implementation and autograd contract for pow_tensor_tensor.
+  for:
+  - pow.Tensor_Tensor
+  - pow.Tensor_Scalar
+  - pow.Scalar
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: pow_scalar
   description: 'Takes the power of each element in `input` with `exponent` and returns
     a tensor with the result.
@@ -19382,6 +19417,19 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: remainder_backward
+  description: Computes the input gradients of remainder through the autograd
+    of its Tensor and Scalar overloads.
+  for:
+  - remainder.Tensor
+  - remainder.Scalar
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: remainder_scalar
   description: 'Computes Python''s modulus operation entrywise. The result has the
     same sign
@@ -20694,6 +20742,17 @@ ops:
   - Tensor
   stages:
   - stable: '4.2'
+- id: scatter_add_backward
+  description: First-order backward of scatter_add, using saved forward state.
+  for:
+  - scatter_add
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: scatter_backward
   description: First-order backward of scatter, using saved forward state.
   for:
@@ -20742,6 +20801,17 @@ ops:
   - Tensor
   stages:
   - stable: '3.0'
+- id: scatter_reduce_backward
+  description: First-order backward of scatter_reduce, using saved forward state.
+  for:
+  - scatter_reduce.two
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: scatter_reduce_two
   description: 'Applies a reduction to source values scattered at the indices specified
     by `index`.
@@ -21361,6 +21431,17 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: sinc_backward
+  description: Backward of sinc with double backward support.
+  for:
+  - sinc
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: sinh
   description: 'Computes the hyperbolic sine (e^x - e^{-x}) / 2 element-wise.
 
@@ -21391,6 +21472,17 @@ ops:
   stages:
   - beta: '5.0'
   - stable: '5.3'
+- id: sinh_backward
+  description: First-order backward of sinh, using saved forward state.
+  for:
+  - sinh
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: slice_backward
   description: 'An automatic differentiation (autograd) function that computes the
     gradient of a tensor slicing operation
@@ -24091,6 +24183,18 @@ ops:
   - Math
   stages:
   - stable: '4.0'
+- id: sqrt_backward
+  description: Backward of real sqrt using the saved result; grad / (2 * result).
+  for:
+  - sqrt
+  labels:
+  - KernelGen
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: square
   description: Returns a new tensor with the square of the elements of input.
   for:
@@ -25806,6 +25910,17 @@ ops:
   - Tensor
   stages:
   - beta: '5.5'
+- id: unsafe_index_put_backward
+  description: First-order backward of unsafe_index_put, using saved forward state.
+  for:
+  - _unsafe_index_put
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: unsafe_masked_index
   description: Gathers elements from self at given indices where mask is True, filling
     unmasked positions with a scalar value.
@@ -26456,6 +26571,23 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: values_backward
+  description: The backward computation of `values()` on a coalesced sparse COO tensor,
+    exercised through the autograd of the forward operator. ATen has no
+    `values_backward` schema, so this is reached via `_ValuesFunction.backward` in
+    `flag_gems.ops.values_coo` (registered at the Autograd key of `aten::values`)
+    rather than a standalone dispatch entry. The gradient w.r.t. the sparse input
+    reuses its `indices()` and stores a copy of the dense upstream gradient as its
+    `values()`.
+  for:
+  - values
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6.0'
 - id: values_copy
   description: 'Returns a fresh non-aliasing copy of the stored values of a compressed
     sparse tensor (CSR/CSC/BSR/BSC).
@@ -26545,6 +26677,22 @@ ops:
   - LinearAlg
   stages:
   - stable: '2.0'
+- id: var_mean_backward
+  description: |
+    The backward computation of `var_mean()`, combining the variance term `2 * grad_var * (x - mean) / (N - correction)`
+    with the mean term `grad_mean / N`. ATen has no `var_mean_backward` schema, so this is reached through
+    `VarMeanFunction.backward` in `flag_gems.ops.var_mean` rather than a standalone dispatch entry; the Autograd
+    fallthrough registered for `var_mean.correction` lets that wrapper own the differentiable path. fp16/bf16 and
+    fp32 inputs accumulate in fp32, fp64 inputs keep fp64.
+  for:
+  - var_mean.correction
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6.0'
 - id: vdot
   description: Computes the dot product of two 1D vectors along a dimension.
   for:

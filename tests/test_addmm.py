@@ -49,6 +49,7 @@ _ADDMM_LAYOUT_BIAS_VENDORS = (
     "thead",
     "mthreads",
     "metax",
+    "iluvatar",
 )
 _ADDMM_BETA_ZERO_VENDORS = (
     "ascend",
@@ -58,6 +59,7 @@ _ADDMM_BETA_ZERO_VENDORS = (
     "thead",
     "mthreads",
     "metax",
+    "iluvatar",
 )
 
 if IS_KUNLUNXIN:
@@ -898,10 +900,17 @@ def _addmm_backward_reference(tensor):
     return utils.to_reference(tensor, upcast=tensor.dtype == torch.float32)
 
 
+_generic_addmm_backward_only = pytest.mark.skipif(
+    flag_gems.addmm is not flag_gems.ops.addmm,
+    reason="requires the generic addmm implementation",
+)
+
+
 @pytest.mark.addmm_backward
 @pytest.mark.parametrize("M, N, K", ADDMM_BACKWARD_SHAPES)
 @pytest.mark.parametrize("alpha, beta", [(1.0, 1.0), (0.75, -0.5)])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@_generic_addmm_backward_only
 def test_addmm_backward(M, N, K, alpha, beta, dtype):
     bias = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
     mat1 = torch.randn((M, K), dtype=dtype, device=flag_gems.device)
@@ -953,16 +962,15 @@ def test_addmm_backward_registered_dispatch(dtype):
         _addmm_backward_reference(grad),
     )
 
-    lib = torch.library.Library("aten", "IMPL")
-    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    previous_registrar = flag_gems.current_work_registrar
     try:
-        flag_gems.only_enable(lib=lib, include=["addmm"])
-        res_out = torch.addmm(*inputs, alpha=0.75, beta=-0.5)
-        if flag_gems.addmm is flag_gems.ops.addmm:
-            assert "AddmmFunction" in type(res_out.grad_fn).__name__
-        res_grads = torch.autograd.grad(res_out, inputs, grad)
+        with torch.library._scoped_library("aten", "IMPL") as lib:
+            flag_gems.only_enable(lib=lib, include=["addmm"])
+            res_out = torch.addmm(*inputs, alpha=0.75, beta=-0.5)
+            if flag_gems.addmm is flag_gems.ops.addmm:
+                assert "AddmmFunction" in type(res_out.grad_fn).__name__
+            res_grads = torch.autograd.grad(res_out, inputs, grad)
     finally:
-        lib._destroy()
         flag_gems.current_work_registrar = previous_registrar
 
     for result, reference, reduce_dim in zip(res_grads, ref_grads, (1, N, M)):
@@ -974,6 +982,7 @@ def test_addmm_backward_registered_dispatch(dtype):
 @pytest.mark.addmm_backward
 @pytest.mark.parametrize("bias_kind", ["vector", "scalar"])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@_generic_addmm_backward_only
 def test_addmm_backward_broadcast_bias(bias_kind, dtype):
     M, N, K = 17, 29, 31
     bias_shape = (N,) if bias_kind == "vector" else (1, 1)
@@ -1008,6 +1017,7 @@ def test_addmm_backward_broadcast_bias(bias_kind, dtype):
 @pytest.mark.addmm_backward
 @pytest.mark.parametrize("required_input", [0, 1, 2])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@_generic_addmm_backward_only
 def test_addmm_backward_single_input(required_input, dtype):
     M, N, K = 17, 19, 23
     inputs = [
@@ -1037,6 +1047,7 @@ def test_addmm_backward_single_input(required_input, dtype):
 
 @pytest.mark.addmm_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@_generic_addmm_backward_only
 def test_addmm_backward_noncontiguous(dtype):
     M, N, K = 33, 47, 65
     bias = torch.randn((N, M), dtype=dtype, device=flag_gems.device).t()
@@ -1064,12 +1075,12 @@ def test_addmm_backward_noncontiguous(dtype):
 
 
 @pytest.mark.addmm_backward
+@_generic_addmm_backward_only
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia", reason="requires CUDA kernel profiling"
+)
 def test_addmm_backward_fused_kernel_count():
     """Bias and both matrix gradients are emitted by one Triton launch."""
-    if flag_gems.vendor_name == "enflame":
-        pytest.skip(
-            "torch.profiler does not populate GCU device_time_total on enflame backend"
-        )
     from torch.profiler import ProfilerActivity, profile
 
     M = N = K = 64
@@ -1098,6 +1109,7 @@ def test_addmm_backward_fused_kernel_count():
 
 @pytest.mark.addmm_backward
 @pytest.mark.skipif(not utils.fp64_is_supported, reason="FP64 is unavailable")
+@_generic_addmm_backward_only
 def test_addmm_backward_fp64():
     # Rectangular tails exercise both gradient reductions.
     inputs = tuple(
@@ -1110,4 +1122,6 @@ def test_addmm_backward_fp64():
     expected = torch.autograd.grad(torch.addmm(*inputs), inputs, grad)
     actual = torch.autograd.grad(flag_gems.addmm(*inputs), inputs, grad)
     for actual_grad, expected_grad in zip(actual, expected):
-        torch.testing.assert_close(actual_grad, expected_grad, rtol=1e-13, atol=1e-14)
+        utils.gems_assert_close(
+            actual_grad, utils.to_reference(expected_grad), torch.float64, atol=1e-14
+        )

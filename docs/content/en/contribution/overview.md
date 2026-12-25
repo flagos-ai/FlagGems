@@ -23,6 +23,8 @@ weight: 10
 
 In pull requests, contributors should describe what changed and why. Please also provide test cases if applicable. Pull requests require approvals from **one member** before merging. Additionally, they must pass continuous integration checks.
 
+See the [PR Review guide](../code-review/_index.md) for the review checklist and the accuracy and performance evidence expected for operator changes.
+
 ## 1. Dev Container (Recommended) {#dev-container}
 
 If you use VS Code and your code runs inside a container, the recommended way to set up your development environment is through the provided Dev Container configurations. See the dedicated [Dev Container](devcontainer.md) page for setup instructions, including local and SSH remote workflows.
