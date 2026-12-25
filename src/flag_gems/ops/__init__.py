@@ -127,7 +127,6 @@ from flag_gems.ops._foreach_binary import (
     _foreach_addcmul_Tensor,
     _foreach_clamp_max__List,
     _foreach_clamp_max__Scalar,
-    _foreach_clamp_max__ScalarList,
     _foreach_clamp_max_List,
     _foreach_clamp_max_Scalar,
     _foreach_clamp_max_ScalarList,
@@ -1010,6 +1009,7 @@ from flag_gems.ops.fmax import fmax, fmax_out
 from flag_gems.ops.fmin import fmin, fmin_backward, fmin_out
 from flag_gems.ops.fmod import fmod_scalar, fmod_scalar_, fmod_tensor, fmod_tensor_
 from flag_gems.ops.fmod_ import fmod_
+from flag_gems.ops.foreach_clamp_max_scalar_list_ import _foreach_clamp_max__ScalarList
 from flag_gems.ops.foreach_maximum_backward import (  # noqa: F401
     ForeachMaximumFunction,
     foreach_maximum_backward,

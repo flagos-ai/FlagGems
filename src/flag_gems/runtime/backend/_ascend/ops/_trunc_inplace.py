@@ -12,6 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Shared Ascend implementation for in-place truncation toward zero.
+
+``aten::fix_`` and ``aten::trunc_`` are semantic aliases in PyTorch. This
+private helper holds the shared TLE/Triton kernels, dynamic shape/stride
+dispatch, and autograd/view/version handling so ``fix_.py`` (used by this PR)
+and the sibling ``trunc_.py`` backend operator can reuse one implementation
+without duplicating kernel and dispatch code.
+"""
+
 from functools import lru_cache
 
 import torch
