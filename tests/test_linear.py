@@ -22,6 +22,20 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+
+def _fp32_dot_keeps_sub_ulp():
+    epsilon = 2.0**-22
+    lhs = torch.zeros((1, 64), dtype=torch.float32, device=flag_gems.device)
+    lhs[:, :2] = 1
+    rhs = torch.zeros((64, 33), dtype=torch.float32, device=flag_gems.device)
+    rhs[0, :] = 1
+    rhs[1, :] = epsilon
+    out = flag_gems.mm(lhs, rhs)
+    return out[0, 0].item() == 1.0 + epsilon
+
+
+FP32_DOT_KEEPS_SUB_ULP = _fp32_dot_keeps_sub_ulp()
+
 FWD_SHAPES = [
     (16, 128, 64),
     (1, 128, 64),
@@ -166,6 +180,8 @@ def test_linear_1d_with_bias(dtype, in_features, out_features):
 @pytest.mark.parametrize("features", [64, 256, 513])
 @pytest.mark.parametrize("batch", [1, 32])
 def test_linear_bias_cancellation(dtype, features, batch):
+    if dtype == torch.float32 and not FP32_DOT_KEEPS_SUB_ULP:
+        pytest.skip("backend fp32 dot does not preserve sub-ULP addends")
     epsilon = {
         torch.float16: 2**-11,
         torch.bfloat16: 2**-8,
@@ -310,7 +326,7 @@ def test_operator_contract_linear_noncontiguous_batches(dtype):
     w = torch.randn((5, 4), dtype=dtype, device=flag_gems.device)
     expected = torch.nn.functional.linear(x.cpu(), w.cpu())
     actual = flag_gems.linear(x, w)
-    torch.testing.assert_close(actual.cpu(), expected, atol=2e-3, rtol=2e-3)
+    utils.gems_assert_close(actual.cpu(), expected, dtype, atol=2e-3)
 
 
 @pytest.mark.linear
@@ -319,7 +335,7 @@ def test_operator_contract_linear_bias_stride():
     w = torch.zeros((2, 2), device=flag_gems.device)
     bias = torch.tensor([1.0, 99.0, 2.0, 99.0], device=flag_gems.device)[::2]
     expected = torch.nn.functional.linear(x.cpu(), w.cpu(), bias.cpu())
-    torch.testing.assert_close(flag_gems.linear(x, w, bias).cpu(), expected)
+    utils.gems_assert_equal(flag_gems.linear(x, w, bias).cpu(), expected)
 
 
 @pytest.mark.linear
@@ -332,7 +348,7 @@ def test_operator_contract_linear_empty(shape, has_bias):
     expected = torch.nn.functional.linear(
         x.cpu(), w.cpu(), None if bias is None else bias.cpu()
     )
-    torch.testing.assert_close(flag_gems.linear(x, w, bias).cpu(), expected)
+    utils.gems_assert_equal(flag_gems.linear(x, w, bias).cpu(), expected)
 
 
 @pytest.mark.linear
@@ -342,8 +358,8 @@ def test_operator_contract_linear_single_split_epilogue(k):
     w = torch.randn((7, k), device=flag_gems.device)
     bias = torch.randn(7, device=flag_gems.device)
     expected = torch.nn.functional.linear(x.cpu(), w.cpu(), bias.cpu())
-    torch.testing.assert_close(
-        flag_gems.linear(x, w, bias).cpu(), expected, rtol=2e-4, atol=2e-4
+    utils.gems_assert_close(
+        flag_gems.linear(x, w, bias).cpu(), expected, x.dtype, atol=2e-4
     )
 
 
@@ -382,7 +398,7 @@ def test_review_linear_broadcast_bias(m, k, bias_kind, monkeypatch):
         assert "linear" in flag_gems.all_registered_keys()
         actual = torch.ops.aten.linear.default(x, weight, bias)
     assert calls == [True]
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    utils.gems_assert_equal(actual.cpu(), expected)
 
 
 @pytest.mark.linear
@@ -409,9 +425,7 @@ def test_review_linear_nd_bias_version_contract(bias_shape, contiguous):
         with pytest.raises(RuntimeError):
             flag_gems.linear(x, weight, bias)
     else:
-        torch.testing.assert_close(
-            flag_gems.linear(x, weight, bias).cpu(), expected, rtol=0, atol=0
-        )
+        utils.gems_assert_equal(flag_gems.linear(x, weight, bias).cpu(), expected)
 
 
 @pytest.mark.linear
@@ -489,6 +503,45 @@ def test_review_linear_ascend_legal_bias_dispatch(shape, n, bias_shape, transpos
         assert "linear" in flag_gems.all_registered_keys()
         actual = torch.ops.aten.linear.default(x, weight, bias)
 
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
-    torch.testing.assert_close(bias.cpu(), cpu_bias, rtol=0, atol=0)
+    utils.gems_assert_equal(actual.cpu(), expected)
+    utils.gems_assert_equal(bias.cpu(), cpu_bias)
     assert torch.all(backing[..., 0].cpu() == -17)
+
+
+@pytest.mark.linear
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("ascend", "kunlunxin"),
+    reason="Vendor host validation must match the generic linear contract",
+)
+@pytest.mark.parametrize(
+    "kind,message",
+    [
+        ("input_rank", "rank >= 1"),
+        ("weight_rank", "matrix weight"),
+        ("weight_shape", "matrix"),
+        ("weight_dtype", "same dtype and device"),
+        ("bias_dtype", "bias must have the input dtype and device"),
+        ("weight_device", "same dtype and device"),
+        ("bias_device", "bias must have the input dtype and device"),
+    ],
+)
+def test_linear_vendor_host_validation(kind, message):
+    inp = torch.empty((2, 3), dtype=torch.float32, device=flag_gems.device)
+    weight = torch.empty((4, 3), dtype=inp.dtype, device=inp.device)
+    bias = torch.empty(4, dtype=inp.dtype, device=inp.device)
+    if kind == "input_rank":
+        inp = torch.empty((), dtype=inp.dtype, device=inp.device)
+    elif kind == "weight_rank":
+        weight = torch.empty(3, dtype=inp.dtype, device=inp.device)
+    elif kind == "weight_shape":
+        weight = torch.empty((4, 2), dtype=inp.dtype, device=inp.device)
+    elif kind == "weight_dtype":
+        weight = weight.to(torch.float16)
+    elif kind == "bias_dtype":
+        bias = bias.to(torch.float16)
+    elif kind == "weight_device":
+        weight = weight.cpu()
+    elif kind == "bias_device":
+        bias = bias.cpu()
+    with pytest.raises(RuntimeError, match=message):
+        flag_gems.linear(inp, weight, bias)

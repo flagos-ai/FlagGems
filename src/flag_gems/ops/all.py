@@ -107,24 +107,145 @@ def all_kernel_2(mid, out, MID_SIZE, BLOCK_MID: tl.constexpr):
 
 def all(inp):
     logger.debug("GEMS ALL")
-    inp = contiguous_cast(inp)
     n_elements = inp.numel()
     dtype = torch.uint8 if inp.dtype == torch.uint8 else torch.bool
 
     if n_elements == 0:
         return fill_scalar_(torch.empty((), dtype=dtype, device=inp.device), 1)
 
+    inp = contiguous_cast(inp)
+    if runtime.device.vendor_name == "nvidia" and n_elements <= 4096:
+        out = torch.empty(
+            [],
+            dtype=dtype,
+            device=inp.device,
+        )
+        with torch_device_fn.device(inp.device):
+            all_kernel_1[(1,)](
+                inp, out, n_elements, 1, triton.next_power_of_2(n_elements)
+            )
+        return out
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(n_elements)))
+    if runtime.device.vendor_name == "nvidia":
+        block_size = max(2048, min(16384, block_size))
     mid_size = triton.cdiv(n_elements, block_size)
     block_mid = triton.next_power_of_2(mid_size)
 
     mid = torch.empty((mid_size,), dtype=torch.bool, device=inp.device)
-    out = torch.empty([], dtype=dtype, device=inp.device)
+    out = torch.empty(
+        [],
+        dtype=dtype,
+        device=inp.device,
+    )
 
     with torch_device_fn.device(inp.device):
         all_kernel_1[(mid_size, 1)](inp, mid, n_elements, mid_size, block_size)
         all_kernel_2[(1, 1)](mid, out, mid_size, block_mid)
 
+    return out
+
+
+@triton.jit
+def _dense_logic_reduction(
+    X,
+    Out,
+    N: tl.constexpr,
+    INNER: tl.constexpr,
+    BI: tl.constexpr,
+    BR: tl.constexpr,
+    CHUNK: tl.constexpr,
+    WIDE: tl.constexpr,
+):
+    column = tl.program_id(0) * BI + tl.arange(0, BI)
+    outer = tl.program_id(1)
+    if WIDE:
+        outer = outer.to(tl.int64)
+    part = tl.program_id(2)
+    row = tl.arange(0, BR)
+    base = X + outer * N * INNER + column[None, :]
+    result = tl.full((BR, BI), 1, tl.int1)
+    for start in range(part * CHUNK, tl.minimum(N, (part + 1) * CHUNK), BR):
+        r = start + row
+        data = tl.load(
+            base + r[:, None] * INNER,
+            (r[:, None] < N) & (column[None, :] < INNER),
+            1,
+        )
+        result = reduce_all(result, data != 0)
+    reduced = tl.min(result.to(tl.int32), 0)
+    tl.store(
+        Out + (outer * tl.num_programs(2) + part) * INNER + column,
+        reduced,
+        column < INNER,
+    )
+
+
+@triton.jit
+def _dense_logic_rows(
+    X, Out, M, N: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, WIDE: tl.constexpr
+):
+    pid = tl.program_id(0)
+    if WIDE:
+        pid = pid.to(tl.int64)
+    row = pid * BM + tl.arange(0, BM)
+    col = tl.arange(0, BN)
+    values = tl.load(
+        X + row[:, None] * N + col[None, :], (row[:, None] < M) & (col[None, :] < N), 1
+    )
+    reduced = tl.min((values != 0).to(tl.int32), 1)
+    tl.store(Out + row, reduced, row < M)
+
+
+def _all_dense_nvidia_dim(inp, out, dim):
+    shape = list(inp.shape)
+    n = shape[dim]
+    inner = math.prod(shape[dim + 1 :])
+    outer = math.prod(shape[:dim])
+    with torch_device_fn.device(inp.device):
+        if inner == 1 and 0 < n <= 8192:
+            bn = triton.next_power_of_2(n)
+            bm = max(1, min(32, 1024 // bn))
+            _dense_logic_rows[(triton.cdiv(outer, bm),)](
+                inp, out, outer, n, bm, bn, inp.numel() >= 2**31, num_warps=4
+            )
+        else:
+            bi = min(128, triton.next_power_of_2(inner))
+            columns = triton.cdiv(inner, bi)
+            chunk = min(max(n, 1), 8192 if inner == 1 else 128)
+            parts = max(1, triton.cdiv(n, chunk))
+            if parts > 65535:
+                chunk = triton.next_power_of_2(triton.cdiv(n, 65535))
+                parts = triton.cdiv(n, chunk)
+            br = min(triton.next_power_of_2(chunk), max(16, 8192 // bi))
+            if parts > 1:
+                partial = torch.empty(
+                    (outer, parts, inner), dtype=torch.bool, device=inp.device
+                )
+            else:
+                partial = out
+            _dense_logic_reduction[(columns, outer, parts)](
+                inp,
+                partial,
+                n,
+                inner,
+                bi,
+                br,
+                chunk,
+                inp.numel() >= 2**31,
+                num_warps=4,
+            )
+            if parts > 1:
+                _dense_logic_reduction[(columns, outer, 1)](
+                    partial,
+                    out,
+                    parts,
+                    inner,
+                    bi,
+                    min(triton.next_power_of_2(parts), max(16, 2048 // bi)),
+                    parts,
+                    partial.numel() >= 2**31,
+                    num_warps=4,
+                )
     return out
 
 
@@ -153,6 +274,14 @@ def all_dims(inp, dim=None, keepdim=False):
         return out
     if N == 0:
         return fill_scalar_(out, 1)
+    if (
+        len(dims) == 1
+        and runtime.device.vendor_name == "nvidia"
+        and inp.is_contiguous()
+        and not inp.is_complex()
+        and math.prod(inp.shape[: dims[0]]) <= 65535
+    ):
+        return _all_dense_nvidia_dim(inp, out, dims[0])
     inp = compress_dims(inp, dims)
     grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
     with torch_device_fn.device(inp.device):

@@ -516,7 +516,7 @@ def test_operator_contract_all_transposed(dtype, dim):
     expected = torch.all(x.cpu(), dim=dim)
     actual = flag_gems.all_dim(x, dim=dim)
     assert actual.dtype == expected.dtype
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_equal(actual.cpu(), expected)
 
 
 @pytest.mark.all_dims
@@ -527,7 +527,7 @@ def test_operator_contract_all_empty_axes(shape, dim):
     x = torch.ones(shape, dtype=torch.uint8, device=flag_gems.device)
     expected = torch.all(x.cpu(), dim=dim)
     actual = flag_gems.all_dims(x, dim=dim)
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_equal(actual.cpu(), expected)
 
 
 @pytest.mark.all
@@ -537,7 +537,7 @@ def test_operator_contract_all_uint8_global(data):
     actual = flag_gems.all(cpu.to(flag_gems.device))
     expected = torch.all(cpu)
     assert actual.dtype == torch.uint8
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    utils.gems_assert_equal(actual.cpu(), expected)
 
 
 @pytest.mark.all_dims
@@ -548,7 +548,7 @@ def test_operator_contract_all_empty_axes_no_reduce_launch(
 ):
     cpu = torch.empty(shape, dtype=torch.uint8)
     actual = flag_gems.all_dims(cpu.to(flag_gems.device), dim=dim, keepdim=True)
-    torch.testing.assert_close(actual.cpu(), torch.all(cpu, dim=dim, keepdim=True))
+    utils.gems_assert_equal(actual.cpu(), torch.all(cpu, dim=dim, keepdim=True))
     assert not checked_launches
 
 
@@ -578,4 +578,56 @@ def test_all_global_layout_includes_only_logical_values(dtype, layout, has_zero)
         index = (0,) * ref.ndim
         ref[index] = 0
         actual[index] = 0
-    torch.testing.assert_close(flag_gems.all(actual).cpu(), torch.all(ref))
+    utils.gems_assert_equal(flag_gems.all(actual).cpu(), torch.all(ref))
+
+
+@pytest.mark.all_dim
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia", reason="NVIDIA dense all provider"
+)
+@pytest.mark.parametrize(
+    "shape,dim,routes",
+    [
+        ((2, 33), 1, ["row"]),
+        ((2, 8193), 1, ["chunk", "chunk"]),
+        ((2, 257, 3), 1, ["chunk", "chunk"]),
+        ((2, 0, 3), 1, []),
+        ((2, 3, 0), 1, []),
+    ],
+)
+def test_all_dim_keeps_nvidia_dense_provider(shape, dim, routes, monkeypatch):
+    import importlib
+
+    common = importlib.import_module("flag_gems.ops.all")
+    cpu = torch.ones(shape, dtype=torch.uint8)
+    if cpu.numel():
+        cpu.reshape(-1)[-1] = 0
+    inp = cpu.to(flag_gems.device)
+    observed = []
+
+    class LaunchWitness:
+        def __init__(self, original, route):
+            self.original = original
+            self.route = route
+
+        def __getitem__(self, grid):
+            launch = self.original[grid]
+
+            def call(*args, **kwargs):
+                observed.append(self.route)
+                return launch(*args, **kwargs)
+
+            return call
+
+    monkeypatch.setattr(
+        common, "_dense_logic_rows", LaunchWitness(common._dense_logic_rows, "row")
+    )
+    monkeypatch.setattr(
+        common,
+        "_dense_logic_reduction",
+        LaunchWitness(common._dense_logic_reduction, "chunk"),
+    )
+    got = common.all_dim(inp, dim=dim)
+    utils.gems_assert_equal(got.cpu(), torch.all(cpu, dim=dim))
+    assert got.dtype == torch.uint8
+    assert observed == routes
