@@ -26,9 +26,11 @@ from flag_gems.utils.device_info import get_device_capability
 logger = logging.getLogger(__name__)
 
 
-# Native-precision atomics require hardware support (CUDA semantics):
-# fp16 atomic_add needs sm_70+, bf16 atomic_add needs sm_90+.
-_NATIVE_ATOMIC_MIN_CAP = {torch.float16: (7, 0), torch.bfloat16: (9, 0)}
+# Native-precision atomics require hardware and Triton support:
+# fp16 atomic_add needs sm_70+. Triton's tl.atomic_add does not support bf16
+# on all versions (e.g., Triton 3.3 raises ValueError on bf16), so bf16 keeps
+# the fp32 accumulation path.
+_NATIVE_ATOMIC_MIN_CAP = {torch.float16: (7, 0)}
 
 
 BACKWARD_CONFIGS = [
