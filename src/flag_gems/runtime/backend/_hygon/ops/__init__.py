@@ -214,6 +214,7 @@ from .attention import (  # noqa: F401
     scaled_dot_product_attention_forward,
 )
 from .avg_pool1d import avg_pool1d
+from .avg_pool2d import avg_pool2d_backward
 from .avg_pool3d_backward import avg_pool3d_backward
 from .baddbmm import baddbmm, baddbmm_out
 from .baddbmm_ import baddbmm_
@@ -609,6 +610,7 @@ __all__ = [
     "argsort",
     "as_strided_scatter",
     "avg_pool1d",
+    "avg_pool2d_backward",
     "avg_pool3d_backward",
     "baddbmm",
     "baddbmm_",
