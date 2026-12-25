@@ -110,27 +110,67 @@ def _int_repr_words_strided_kernel(
     out_ptr,
     numel,
     byte_off,
-    shape: tl.constexpr,
-    istrides: tl.constexpr,
-    ostrides: tl.constexpr,
+    n0: tl.constexpr,
+    n1: tl.constexpr,
+    n2: tl.constexpr,
+    n3: tl.constexpr,
+    n4: tl.constexpr,
+    ia0: tl.constexpr,
+    ia1: tl.constexpr,
+    ia2: tl.constexpr,
+    ia3: tl.constexpr,
+    ia4: tl.constexpr,
+    ob0: tl.constexpr,
+    ob1: tl.constexpr,
+    ob2: tl.constexpr,
+    ob3: tl.constexpr,
+    ob4: tl.constexpr,
     FULL_WORDS: tl.constexpr,
     TAIL_BYTES: tl.constexpr,
     BYTE_CODES: tl.constexpr,
     FLAT_OUT: tl.constexpr,
+    I64: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Decode logical byte addresses using only in-bounds word loads."""
-    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    """Decode logical byte addresses using only in-bounds word loads.
+
+    The rank is padded to ``_MAX_RANK`` (5) size-1 / stride-0 slots and the
+    index decomposition is unrolled by hand, mirroring the generic strided
+    kernel: a ``shape: tl.constexpr`` tuple walked with ``tl.static_range``
+    loses constexpr chain analysis and costs 4-10x on this compiler.
+    """
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    if I64:
+        offs = offs.to(tl.int64)
     mask = offs < numel
     rem = offs
-    byte = offs.to(tl.int64) * 0 + byte_off
-    oidx = offs.to(tl.int64) * 0
-    for dim in tl.static_range(len(shape) - 1, -1, -1):
-        index = rem % shape[dim]
-        rem = rem // shape[dim]
-        byte += index * istrides[dim]
-        if not FLAT_OUT:
-            oidx += index * ostrides[dim]
+    byte = offs * 0 + byte_off
+    oidx = offs * 0
+
+    j = rem % n4
+    byte += j * ia4
+    oidx += j * ob4
+    rem = rem // n4
+
+    j = rem % n3
+    byte += j * ia3
+    oidx += j * ob3
+    rem = rem // n3
+
+    j = rem % n2
+    byte += j * ia2
+    oidx += j * ob2
+    rem = rem // n2
+
+    j = rem % n1
+    byte += j * ia1
+    oidx += j * ob1
+    rem = rem // n1
+
+    j = rem % n0
+    byte += j * ia0
+    oidx += j * ob0
+
     word_idx = byte // 4
     if FULL_WORDS:
         word = tl.load(w_ptr + word_idx, mask=mask & (word_idx < FULL_WORDS), other=0)
@@ -296,6 +336,15 @@ def int_repr(self, out=None):
         nwords, tail_bytes = divmod(storage.nbytes(), 4)
         w32 = torch.empty(0, dtype=torch.int32, device=self.device)
         w32.set_(storage, 0, (nwords,), (1,))
+        byte_strides = tuple(s * itemsize for s in stride)
+        out_strides = tuple(out.stride())
+        flat_out = out.is_contiguous()
+        max_byte = offset + sum((n - 1) * bs for n, bs in zip(shape, byte_strides))
+        max_out = (
+            numel - 1
+            if flat_out
+            else sum((n - 1) * s for n, s in zip(shape, out_strides))
+        )
         tail_word = w32
         if tail_bytes:
             tail_word = torch.empty((1,), dtype=torch.int32, device=self.device)
@@ -310,13 +359,14 @@ def int_repr(self, out=None):
             out,
             numel,
             offset,
-            tuple(shape),
-            tuple(s * itemsize for s in stride),
-            tuple(out.stride()),
+            *_padded(_MAX_RANK, shape, 1),
+            *_padded(_MAX_RANK, byte_strides, 0),
+            *_padded(_MAX_RANK, out_strides, 0),
             FULL_WORDS=nwords,
             TAIL_BYTES=tail_bytes,
             BYTE_CODES=itemsize == 1,
-            FLAT_OUT=out.is_contiguous(),
+            FLAT_OUT=flat_out,
+            I64=max(max_byte, max_out, numel) >= (1 << 31) - _BLOCK,
             BLOCK=_BLOCK,
         )
         return out
