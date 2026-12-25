@@ -22,6 +22,8 @@ import triton.language as tl
 logger = logging.getLogger(__name__)
 
 _SCALE = math.pi / 180.0
+# IEEE 754 binary64 representation of pi / 180.
+_SCALE_FP64_BITS = tl.constexpr(0x3F91DF46A2529D39)
 
 
 @triton.jit
@@ -31,6 +33,9 @@ def deg2rad_kernel(x_ptr, y_ptr, n_elements, scale, BLOCK_SIZE: tl.constexpr):
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
     x = tl.load(x_ptr + offsets, mask=mask)
+    if x.dtype == tl.float64:
+        # A runtime Python float kernel argument is passed as float32.
+        scale = tl.full((), _SCALE_FP64_BITS, tl.int64).to(tl.float64, bitcast=True)
     y = x * scale
     tl.store(y_ptr + offsets, y, mask=mask)
 
@@ -43,8 +48,12 @@ def _launch(x_contig: torch.Tensor, out_contig: torch.Tensor):
     deg2rad_kernel[grid](x_contig, out_contig, n_elements, _SCALE, BLOCK_SIZE=1024)
 
 
-def deg2rad(x: torch.Tensor):
-    logger.debug("GEMS DEG2RAD")
+def _deg2rad_impl(x: torch.Tensor):
+    """Forward kernel without the autograd bridge.
+
+    ``Deg2RadFunction.forward`` calls this directly so the autograd wrapper does
+    not re-enter itself.
+    """
     if x.is_floating_point():
         result_dtype = x.dtype
     else:
@@ -54,6 +63,24 @@ def deg2rad(x: torch.Tensor):
     out = torch.empty_like(x_contig)
     _launch(x_contig.view(-1), out.view(-1))
     return out.view_as(x)
+
+
+def deg2rad(x: torch.Tensor):
+    logger.debug("GEMS DEG2RAD")
+    # This Torch build has no standalone ``aten::deg2rad_backward`` schema, so a
+    # differentiable input is routed through the FlagGems ``autograd.Function``
+    # bridge to reach the Triton backward kernel. Pure forward calls (and the
+    # in-place / out variants) keep their previous behaviour.
+    if (
+        isinstance(x, torch.Tensor)
+        and x.requires_grad
+        and torch.is_grad_enabled()
+        and not x.is_complex()
+    ):
+        from flag_gems.ops.deg2rad_backward import Deg2RadFunction
+
+        return Deg2RadFunction.apply(x)
+    return _deg2rad_impl(x)
 
 
 def deg2rad_(x: torch.Tensor):

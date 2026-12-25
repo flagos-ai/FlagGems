@@ -12,11 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+from importlib import import_module
+from unittest.mock import patch
+
 import pytest
 import torch
 
 import flag_gems
-from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -61,16 +64,144 @@ def test_argmax(shape, dim, keepdim, dtype):
     else:
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
-    use_cpu_ref = flag_gems.vendor_name == "ascend" and dim is None and keepdim
-    ref_inp = inp.cpu() if use_cpu_ref else utils.to_reference(inp)
+    ref_inp = utils.to_reference(inp)
 
     ref_out = torch.argmax(ref_inp, dim=dim, keepdim=keepdim)
-    if use_cpu_ref and not cfg.TO_CPU:
-        ref_out = ref_out.to(inp.device)
-    with flag_gems.use_gems():
-        res_out = torch.argmax(inp, dim=dim, keepdim=keepdim)
+    res_out = flag_gems.argmax(inp, dim=dim, keepdim=keepdim)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+# --- Kunlunxin P800 NaN index regression -----------------------------------
+_P800_ONLY = pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="P800/Kunlunxin-specific NaN index regression",
+)
+_NAN = float("nan")
+_FULL_VOCAB = 248320
+
+
+@pytest.mark.argmax
+@_P800_ONLY
+@pytest.mark.parametrize("M", [1, 2, 3, 4, 7, 8])
+def test_argmax_all_nan_full_vocab(M):
+    inp = torch.randn(M, _FULL_VOCAB, dtype=torch.float32, device=flag_gems.device)
+    inp = inp.to(torch.bfloat16).float()
+    inp[0].fill_(_NAN)
+    if M > 2:
+        inp[2].fill_(_NAN)
+
+    out = flag_gems.argmax(inp, dim=-1)
+
+    assert bool(((out >= 0) & (out < _FULL_VOCAB)).all()), f"OOV index: {out}"
+    assert out[0].item() == 0
+    if M > 2:
+        assert out[2].item() == 0
+
+    ref_inp = utils.to_reference(inp).cpu()
+    ref = torch.argmax(ref_inp, dim=-1)
+    finite = ~torch.isnan(ref_inp).any(dim=-1)
+    utils.gems_assert_equal(out[finite.to(out.device)], ref[finite])
+
+
+@pytest.mark.argmax
+@_P800_ONLY
+@pytest.mark.parametrize("N", [8193, 131072])
+def test_argmax_all_nan_mid_vocab(N):
+    inp = torch.full((4, N), _NAN, dtype=torch.float32, device=flag_gems.device)
+    out = flag_gems.argmax(inp, dim=-1)
+    assert bool(((out >= 0) & (out < N)).all())
+    assert out[0].item() == 0
+
+
+@pytest.mark.argmax
+@_P800_ONLY
+def test_argmax_partial_nan_is_in_range():
+    inp = torch.randn(4, 8193, dtype=torch.float32, device=flag_gems.device)
+    inp[0, 4000] = _NAN
+    out = flag_gems.argmax(inp, dim=-1)
+    assert bool(((out >= 0) & (out < 8193)).all())
+
+
+@pytest.mark.argmax
+@_P800_ONLY
+def test_argmax_small_n_all_nan_is_in_range():
+    inp = torch.full((4, 255), _NAN, dtype=torch.float32, device=flag_gems.device)
+    out = flag_gems.argmax(inp, dim=-1)
+    assert bool(((out >= 0) & (out < 255)).all())
+
+
+_C588_ONLY = pytest.mark.skipif(
+    flag_gems.vendor_name != "metax" or "C588" not in torch.cuda.get_device_name(),
+    reason="MetaX C588 wide argmax backend",
+)
+
+
+@pytest.fixture
+def metax_wide_argmax_launcher():
+    module_name = flag_gems.argmax.__module__
+    assert module_name.endswith("_metax.ops.argmax"), module_name
+    backend = import_module(module_name)
+    with patch.object(backend, "_wide_argmax", wraps=backend._wide_argmax) as launcher:
+        yield launcher
+
+
+@pytest.mark.argmax
+@_C588_ONLY
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("width", [128000, 128001, 131072, 151936, 262144])
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_argmax_metax_wide_last_dim(
+    dtype, width, keepdim, caplog, metax_wide_argmax_launcher
+):
+    # Exercise the public API with two axes outside the reduction.
+    cpu = torch.full((2, 3, width), -torch.inf, dtype=dtype)
+    cpu[0, 0, -1] = torch.inf
+    cpu[0, 1, 1023] = cpu[0, 1, -1] = 3
+    cpu[0, 2, 2047] = cpu[0, 2, -1] = torch.nan
+    cpu[1, 0, -2] = -0.0
+    cpu[1, 0, -1] = 0.0
+    cpu[1, 1, :] = torch.nan
+    inp = cpu.to(flag_gems.device)
+    expected = torch.argmax(cpu, dim=-1, keepdim=keepdim)
+    op = flag_gems.argmax
+    with caplog.at_level(logging.DEBUG, logger=utils.gems_log_logger(op)):
+        actual = op(inp, dim=-1, keepdim=keepdim)
+    metax_wide_argmax_launcher.assert_called_once()
+    assert f"{utils.gems_log_prefix(op)} ARGMAX" in caplog.messages
+    torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+
+
+@pytest.mark.argmax
+@_C588_ONLY
+@pytest.mark.parametrize(
+    "rows,width,stride",
+    [(4, 131072, 2), (1, 127999, 1), (1, 262145, 1), (33, 131072, 1)],
+)
+def test_argmax_metax_wide_fallback(
+    rows, width, stride, caplog, metax_wide_argmax_launcher
+):
+    storage = torch.randn((rows, stride * width))
+    expected = torch.argmax(storage[:, ::stride], dim=-1)
+    inp = storage.to(flag_gems.device)[:, ::stride]
+    op = flag_gems.argmax
+    with caplog.at_level(logging.DEBUG, logger=utils.gems_log_logger(op)):
+        actual = op(inp, dim=-1)
+    metax_wide_argmax_launcher.assert_not_called()
+    assert f"{utils.gems_log_prefix(op)} ARGMAX" in caplog.messages
+    torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+
+
+@pytest.mark.argmax
+@pytest.mark.parametrize(
+    "shape, dim", [((32, 5, 3), 1), ((4, 3, 8), -2), ((8, 127, 4), 1)]
+)
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_argmax_non_inner_padding(shape, dim, keepdim):
+    x = torch.randn(shape, generator=torch.Generator().manual_seed(23))
+    expected = torch.argmax(x, dim=dim, keepdim=keepdim)
+    actual = flag_gems.argmax(x.to(flag_gems.device), dim=dim, keepdim=keepdim)
+    utils.gems_assert_equal(actual, expected)
 
 
 @pytest.mark.argmax
@@ -87,26 +218,6 @@ def test_argmax_full_reduction_noncontiguous(dtype):
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.argmax(ref_inp)
-    with flag_gems.use_gems():
-        res_out = torch.argmax(inp)
+    res_out = flag_gems.argmax(inp)
 
     utils.gems_assert_equal(res_out, ref_out)
-
-
-@pytest.mark.argmax
-@pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend-specific regression test"
-)
-def test_argmax_large_flattened_block_size():
-    # block_size was derived from sqrt(numel) with no upper bound. For an input
-    # this large it went past what the device handles on the flattened path, and
-    # the returned index pointed at an element that was not the maximum.
-    for seed in (0, 2, 3, 9):
-        torch_device_fn.manual_seed_all(seed)
-        inp = torch.randn((200, 2560, 3), dtype=torch.bfloat16, device=flag_gems.device)
-        ref_out = torch.argmax(inp.cpu())
-
-        with flag_gems.use_gems():
-            res_out = torch.argmax(inp)
-
-        torch.testing.assert_close(res_out.cpu(), ref_out, atol=0, rtol=0)

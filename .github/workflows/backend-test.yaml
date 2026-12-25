@@ -1,86 +1,139 @@
 # Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: Apache-2.0
 
----
 name: Backend Test
 
 on:
   workflow_call:
     inputs:
-      backend:
-        description: 'FlagGems backend label (e.g. nvidia-cuda133, mthreads-musa520, ascend-cann900)'
+      target:
+        description: 'One resolved backend/shard from backend-test-matrix.yaml'
+        type: string
         required: true
+      test_mode:
         type: string
-      runner_label:
-        description: 'GitHub Actions runner label'
-        required: true
-        type: string
-      gpu_check_script:
-        description: 'Path to GPU check script (leave empty to skip)'
-        required: false
-        type: string
-        default: ''
+        default: changed
       changed_files:
-        description: 'List of changed files in a PR'
-        required: false
         type: string
         default: ''
-      pr_id:
-        description: 'ID of the PR'
-        required: false
+      operator_markers:
         type: string
         default: ''
-      test_script:
-        description: "Temporary parameter for alpha-ops test"
-        required: false
+      ops:
         type: string
         default: ''
-    secrets:
-      RUNNER_SSH_KEY:
+      run_tag:
+        type: string
         required: true
+      checkout_ref:
+        type: string
+        default: ''
+      baseline_ref:
+        type: string
+        default: master
+      quick_tests:
+        type: boolean
+        default: false
+      coverage:
+        type: boolean
+        default: false
 
-permissions:
-  contents: read
-
+# Permissions are inherited: ordinary CI is read-only; command.yaml supplies
+# pull-requests: write for its report. No caller is granted additional access.
 jobs:
   test:
-    runs-on: ${{ inputs.runner_label }}
+    runs-on: ${{ fromJSON(inputs.target).runner_label }}
+    # An empty string disables the job container on native runners.
+    container: ${{ fromJSON(inputs.target).container }}
+    timeout-minutes: 1440
     concurrency:
-      group: >-
-        op-test-${{ inputs.backend }}-${{ github.event.pull_request.number || github.ref }}
+      group: backend-test-${{ github.workflow }}-${{ inputs.test_mode }}-${{ fromJSON(inputs.target).backend }}-${{ fromJSON(inputs.target).runner_label }}-${{ inputs.run_tag }}-${{ fromJSON(inputs.target).shard_index }}
       cancel-in-progress: true
+    defaults:
+      run:
+        shell: bash --login -e -o pipefail {0}
+    env:
+      BACKEND: ${{ fromJSON(inputs.target).backend }}
+      COMPILER: ${{ fromJSON(inputs.target).compiler }}
+      TEST_MODE: ${{ inputs.test_mode }}
+      CHANGED_FILES: ${{ inputs.test_mode == 'full' && '__ALL__' || inputs.changed_files }}
+      OPERATOR_MARKERS: ${{ inputs.operator_markers }}
+      TOTAL_SHARDS: ${{ fromJSON(inputs.target).total_shards }}
+      SHARD_INDEX: ${{ fromJSON(inputs.target).shard_index }}
+      QUICK_TESTS: ${{ inputs.quick_tests && '1' || '' }}
+      RUN_TAG: ${{ inputs.run_tag }}${{ fromJSON(inputs.target).shard_index != '' && format('-{0}-shard{1}', fromJSON(inputs.target).backend, fromJSON(inputs.target).shard_index) || '' }}
+      OPS: ${{ inputs.ops }}
+      BASELINE_REF: ${{ inputs.baseline_ref }}
+      CONTAINERIZED: ${{ fromJSON(inputs.target).container != '' && 'true' || 'false' }}
     steps:
+      - name: Reset reused XPU workspace
+        if: fromJSON(inputs.target).backend == 'kunlunxin-xre5371'
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE" 2>/dev/null || true
+          cd "$GITHUB_WORKSPACE" 2>/dev/null || exit 0
+          [ -d .git ] || exit 0
+          git sparse-checkout disable 2>/dev/null || true
+          git ls-files -z | xargs -0 -r git update-index --no-skip-worktree 2>/dev/null || true
+          git reset --hard HEAD 2>/dev/null || true
+          git clean -ffdx 2>/dev/null || true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         continue-on-error: true
-      - uses: ./.github/actions/checkout-retry
-      - uses: ./.github/actions/setup-flaggems
-        with:
-          backend: ${{ inputs.backend }}
-          gpu_check_script: ${{ inputs.gpu_check_script }}
-
-      - name: Test alpha ops
-        if: ${{ inputs.test_script != '' }}
-        env:
-          CHANGED_FILES: ${{ inputs.changed_files }}
-        shell: bash
+      - uses: flagos-ai/FlagOps/actions/checkout-retry@main
+      - name: Preserve CI scripts before checking out another revision
         run: |
-          bash ${{ inputs.test_script }} ${{ inputs.backend }} ${{ inputs.pr_id }}
-      - name: Run backend tests
-        if: ${{ inputs.test_script == '' }}
-        shell: bash
+          scripts_dir=$(mktemp -d "$RUNNER_TEMP/backend-test.XXXXXX")
+          cp .github/scripts/backend-*.sh "$scripts_dir/"
+          echo "BACKEND_TEST_SCRIPTS=$scripts_dir" >> "$GITHUB_ENV"
+      - uses: flagos-ai/FlagOps/actions/checkout-retry@main
+        if: inputs.checkout_ref != ''
+        with:
+          ref: ${{ inputs.checkout_ref }}
+      - uses: flagos-ai/FlagOps/actions/setup-project@main
+        if: fromJSON(inputs.target).container == ''
+        with:
+          backend: ${{ fromJSON(inputs.target).backend }}
+          vllm-version: '0.21.0'
+          gpu-check-script: ${{ fromJSON(inputs.target).gpu_check }}
+      - name: Install FlagGems in vendor runtime image
+        if: fromJSON(inputs.target).container != ''
+        run: bash --login "$BACKEND_TEST_SCRIPTS/backend-setup.sh"
+      - name: Soft-reset XPU
+        if: fromJSON(inputs.target).backend == 'kunlunxin-xre5371'
+        run: xpu-smi -r || echo 'xpu-smi soft reset failed; continuing'
+      - name: Check container GPU availability
+        if: fromJSON(inputs.target).container != '' && fromJSON(inputs.target).gpu_check != ''
         env:
-          CHANGED_FILES: ${{ inputs.changed_files }}
+          GPU_CHECK_SCRIPT: ${{ fromJSON(inputs.target).gpu_check }}
+        run: bash "$GPU_CHECK_SCRIPT"
+      - name: Precompile FlagGems Python bytecode
+        if: fromJSON(inputs.target).container == ''
         run: |
           source .venv/bin/activate
-          tools/test-op.sh ${{ inputs.pr_id }}
+          python3 -m compileall -q src/flag_gems/
+      - name: Run backend tests
+        id: run-tests
+        if: inputs.test_mode != 'ondemand'
+        run: |
+          if [[ "$CONTAINERIZED" == false ]]; then source .venv/bin/activate; fi
+          if [[ "$BACKEND" == kunlunxin-* ]]; then export XPU_EVENT_KL3_ENABLE=1; fi
+          rm -rf coverage
+          if [[ "$TEST_MODE" == experimental ]]; then
+            bash tools/test-op-experimental.sh "$BACKEND" "$RUN_TAG"
+          else
+            bash "$BACKEND_TEST_SCRIPTS/backend-changed-test.sh"
+          fi
+      - name: Run on-demand comparison and publish report
+        if: inputs.test_mode == 'ondemand'
+        uses: flagos-ai/FlagOps/actions/run-ondemand-test@main
+        with:
+          test-command: bash --login "$BACKEND_TEST_SCRIPTS/backend-ondemand-test.sh"
+          artifact-name: ${{ inputs.ops }}-${{ fromJSON(inputs.target).backend }}
+          comment-message-id: ${{ inputs.ops }}-${{ fromJSON(inputs.target).alias }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Upload coverage and summary
+        if: always() && inputs.coverage && inputs.test_mode == 'full' && steps.run-tests.outcome != 'skipped'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: op-ut-coverage-${{ fromJSON(inputs.target).backend }}${{ fromJSON(inputs.target).shard_index != '' && format('-shard{0}', fromJSON(inputs.target).shard_index) || '' }}
+          path: coverage/
+          if-no-files-found: warn

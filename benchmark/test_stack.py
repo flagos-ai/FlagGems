@@ -67,3 +67,73 @@ def test_stack():
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
+
+
+class PrivateStackBenchmark(StackBenchmark):
+    def get_case_iter(self, cur_dtype):
+        dims = (
+            (0, -1)
+            if base.Config.bench_level == consts.BenchLevel.COMPREHENSIVE
+            else (0,)
+        )
+        ordinal = 0
+        for shape in self.shapes:
+            for dim in dims:
+                yield self._case_from_plan(
+                    cur_dtype,
+                    ordinal,
+                    base.BenchmarkCasePlan(
+                        shape={"inputs": [shape, shape, shape]},
+                        params={"dim": dim},
+                        builder_args=(shape, dim),
+                    ),
+                )
+                ordinal += 1
+
+    def build_inputs(self, case):
+        shape, dim = case.builder_args[0].builder_args
+        for inputs in self.input_fn(shape, case.dtype, self.device):
+            if inputs[1]["dim"] == dim:
+                return inputs
+        raise RuntimeError("Private stack case has no matching original input recipe")
+
+
+@pytest.mark.underscore_stack
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+def test__stack():
+    bench = PrivateStackBenchmark(
+        op_name="_stack",
+        input_fn=_input_fn,
+        torch_op=torch._stack,
+        dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()
+
+
+def stack_backward_input_fn(shape, dtype, device):
+    # unpack_to_args_kwargs() only toggles requires_grad on top-level tensor
+    # arguments; tensors nested inside the list stay leaf-less, leaving the
+    # autograd.grad() timing below with an empty inputs list. Yield the three
+    # tensors as flat positional args with requires_grad set here; the ops
+    # below reassemble them.
+    yield (
+        torch.randn(shape, dtype=dtype, device=device).requires_grad_(),
+        torch.randn(shape, dtype=dtype, device=device).requires_grad_(),
+        torch.randn(shape, dtype=dtype, device=device).requires_grad_(),
+        0,
+    )
+
+
+@pytest.mark.stack_backward
+def test_stack_backward():
+    bench = base.GenericBenchmark(
+        input_fn=stack_backward_input_fn,
+        op_name="stack_backward",
+        torch_op=lambda t1, t2, t3, dim: torch.stack((t1, t2, t3), dim),
+        gems_op=lambda t1, t2, t3, dim: flag_gems.stack((t1, t2, t3), dim),
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
+    )
+    bench.run()

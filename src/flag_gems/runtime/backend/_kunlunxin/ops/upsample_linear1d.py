@@ -86,7 +86,7 @@ def upsample_linear1d(
     align_corners: bool,
     scales: float = None,
 ):
-    logger.debug("GEMS_KUNLUNXIN UPSAMPL_LINEAR1D")
+    logger.debug("GEMS_KUNLUNXIN UPSAMPLE_LINEAR1D")
     assert self.ndim == 3, "Input must be [N, C, W]"
 
     N, C, W_in = self.shape
@@ -120,7 +120,7 @@ def upsample_linear1d(
         scale_val = real_scale
         bias_val = 0.5 * real_scale - 0.5
 
-    BLOCK_SIZE = 8192
+    BLOCK_SIZE = 1024
     total = NC * W_out
     grid = (triton.cdiv(total, BLOCK_SIZE),)
 

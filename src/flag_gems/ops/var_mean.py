@@ -136,14 +136,66 @@ def var_mean_kernel_2(
     tl.store(Var, var)
 
 
+class VarMeanFunction(torch.autograd.Function):
+    """Autograd bridge for ``var_mean``.
+
+    ``_FULL_CONFIG`` overrides the device key of ``aten::var_mean.correction``
+    and lets the Autograd key fall through, so without a bridge the
+    differentiable path would be lost entirely. This Function runs the Triton
+    forward and routes the gradient through ``flag_gems.ops.var_mean_backward``.
+
+    ``aten::var_mean`` (``unbiased``) and ``aten::var_mean.dim`` are
+    CompositeImplicitAutograd kernels that decompose into ``var_mean.correction``,
+    so they reach this bridge as well.
+    """
+
+    @staticmethod
+    def forward(ctx, x, dim, correction, keepdim):
+        ctx.dim = dim
+        ctx.correction = correction
+        ctx.keepdim = keepdim
+        ctx.save_for_backward(x)
+        return _var_mean_forward(x, dim, correction=correction, keepdim=keepdim)
+
+    @staticmethod
+    def backward(ctx, grad_var, grad_mean):
+        from flag_gems.ops.var_mean_backward import var_mean_backward
+
+        (x,) = ctx.saved_tensors
+        # Autograd materializes unused gradients with the reduced output shape.
+        return (
+            var_mean_backward(
+                grad_var, grad_mean, x, ctx.dim, ctx.correction, ctx.keepdim
+            ),
+            None,
+            None,
+            None,
+        )
+
+
 def var_mean(x, dim=None, *, correction=None, keepdim=False):
-    logger.debug("GEMS VAR MEAN")
+    logger.debug("GEMS VAR_MEAN")
     if correction is None:
         correction = 1.0
+    if torch.is_grad_enabled() and x.requires_grad:
+        return VarMeanFunction.apply(x, dim, correction, keepdim)
+    return _var_mean_forward(x, dim, correction=correction, keepdim=keepdim)
+
+
+# Let the registrar drop the fallthrough for overrides installed after import.
+var_mean.attaches_autograd = True
+
+
+def _var_mean_forward(x, dim, *, correction, keepdim):
+    # ``dim`` arrives as an int from the ``var_mean.dim`` overload and as a list
+    # from ``var_mean.correction``; normalise so the extent check is uniform.
+    if isinstance(dim, int):
+        dim = [dim]
 
     if dim is None or len(dim) == x.ndim:
         dim = list(range(x.ndim))
         shape = [1] * x.ndim
+        x = x.contiguous()
         N = x.numel()
         var = torch.empty(shape, dtype=x.dtype, device=x.device)
         mean = torch.empty(shape, dtype=x.dtype, device=x.device)

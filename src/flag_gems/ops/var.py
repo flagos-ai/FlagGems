@@ -140,6 +140,7 @@ def var(x, dim=None, *, correction=None, keepdim=False):
     if dim is None or len(dim) == x.ndim:
         dim = list(range(x.ndim))
         shape = [1] * x.ndim
+        x = x.contiguous()
         N = x.numel()
         var = torch.empty(shape, dtype=x.dtype, device=x.device)
         BLOCK_N = 1024

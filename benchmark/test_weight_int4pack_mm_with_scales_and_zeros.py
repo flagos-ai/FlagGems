@@ -1,4 +1,5 @@
 import gc
+from dataclasses import asdict
 
 import pytest
 import torch
@@ -47,6 +48,10 @@ def _naive_dequant_mm(A, mat2, qGroupSize, qScale, qZeros):
 
 def _gems_op(A, mat2, qGroupSize, qScale, qZeros):
     """Call the GEMS registered operator within use_gems context."""
+    if flag_gems.vendor_name == "enflame":
+        return flag_gems._weight_int4pack_mm_with_scales_and_zeros(
+            A, mat2, qGroupSize, qScale, qZeros
+        )
     with flag_gems.use_gems():
         return torch.ops.aten._weight_int4pack_mm_with_scales_and_zeros(
             A, mat2, qGroupSize, qScale, qZeros
@@ -122,7 +127,7 @@ class WeightInt4packMmWithScalesAndZerosBenchmark(base.Benchmark):
                 result=metrics,
             )
             print(result)
-            update_result(self.op_name, result.to_json())
+            update_result(self.op_name, asdict(result))
             emit_record_logger(result.to_json())
 
 

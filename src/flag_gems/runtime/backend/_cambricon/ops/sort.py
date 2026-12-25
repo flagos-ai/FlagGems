@@ -18,9 +18,13 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.sort import index_autograd
 from flag_gems.runtime import torch_device_fn
 
-from ..utils import MAX_GRID_SIZE_X
+# Absolute import so that this file can also be loaded as a standalone module
+# (the C++ operator library compiles these kernels by file path, without the
+# surrounding package context).
+from flag_gems.runtime.backend._cambricon.utils import MAX_GRID_SIZE_X
 
 logger = logging.getLogger(__name__)
 
@@ -433,11 +437,26 @@ def radix_sort(arr, k_bits=8, descending=False):
 def sort(inp, dim=-1, descending=False):
     # We only implement stable radix sort here
     logger.debug("GEMS_CAMBRICON SORT")
-    return sort_stable(inp, stable=False, dim=dim, descending=descending)
+    return index_autograd(
+        "sort", _sort_forward_impl, [inp], {"dim": dim, "descending": descending}
+    )
 
 
 def sort_stable(inp, *, stable, dim=-1, descending=False):
     logger.debug("GEMS_CAMBRICON SORT_STABLE")
+    return index_autograd(
+        "sort",
+        _sort_stable_forward_impl,
+        [inp],
+        {"dim": dim, "descending": descending, "stable": stable},
+    )
+
+
+def _sort_forward_impl(inp, dim=-1, descending=False):
+    return _sort_stable_forward_impl(inp, stable=False, dim=dim, descending=descending)
+
+
+def _sort_stable_forward_impl(inp, *, stable, dim=-1, descending=False):
     # We only implement stable radix sort here
     _ = stable
     sort_elem_cnt = inp.shape[dim]

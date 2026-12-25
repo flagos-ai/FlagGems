@@ -56,3 +56,23 @@ def test_renorm():
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
+
+
+@pytest.mark.renorm_backward
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "torch_gcu aten::renorm backward aborts the process (SIGABRT) on fp16 "
+        "because topsatenSum does not support Half input with Float output, "
+        "so there is no native baseline to time"
+    ),
+)
+def test_renorm_backward():
+    bench = RenormBenchmark(
+        op_name="renorm_backward",
+        torch_op=torch.renorm,
+        gems_op=flag_gems.renorm,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
+    )
+    bench.run()

@@ -14,11 +14,14 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
+from .clamp_max_backward import clamp_max_backward
+from .clamp_min_backward import clamp_min_backward
 
 logger = logging.getLogger(__name__)
 
@@ -40,25 +43,53 @@ clamp_max_config = CodeGenConfig(
     buffer_size_limit=4096,
     isCloseVectorization=False,
     unroll_num=8,
+    kunlunAutoGrid=True,
+)
+
+clamp_tensor_config = CodeGenConfig(
+    512,
+    (65536, 65536, 65536),
+    32,
+    True,
+    prefer_1d_tile=True,
+    buffer_size_limit=4096,
+    isCloseVectorization=False,
+    unroll_num=8,
+    kunlunAutoGrid=True,
 )
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, 2, "DEFAULT")])
+@pointwise_dynamic(promotion_methods=[(0, 1, 2, "DEFAULT")], config=clamp_tensor_config)
 @triton.jit
 def clamp_func_tensor(x, mini, maxi):
     return tl.minimum(maxi, tl.maximum(mini, x))
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")], config=clamp_tensor_config)
 @triton.jit
 def clamp_func_min_tensor(x, mini):
-    return tl.maximum(mini, x)
+    return tl.maximum(mini.to(tl.float32), x.to(tl.float32))
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")], config=clamp_tensor_config)
 @triton.jit
 def clamp_func_max_tensor(x, maxi):
     return tl.minimum(maxi, x)
+
+
+def _clamp_out_alloc_ok(a, *others):
+    """True when the promoted clamp result is provably ``a`` itself in shape and
+    dtype, so ``out0=torch.empty_like(a)`` is a valid pre-allocation.
+
+    Level-③ gate (see clamp_max's out0 comment for levels ①/②): the benchmark
+    passes three same-shape tensors, and for a vector/tensor bound every arg must
+    match a in BOTH shape and dtype -- a shape-only or dtype-only check silently
+    produces wrong values (broadcast or widening) while still "running".
+    """
+    return a.is_floating_point() and all(
+        isinstance(o, torch.Tensor) and o.shape == a.shape and o.dtype == a.dtype
+        for o in others
+    )
 
 
 def clamp_tensor(A, mini=None, maxi=None):
@@ -66,10 +97,16 @@ def clamp_tensor(A, mini=None, maxi=None):
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
     elif mini is None:
+        if _clamp_out_alloc_ok(A, maxi):
+            return clamp_func_max_tensor(A, maxi, out0=torch.empty_like(A))
         return clamp_func_max_tensor(A, maxi)
     elif maxi is None:
+        if _clamp_out_alloc_ok(A, mini):
+            return clamp_func_min_tensor(A, mini, out0=torch.empty_like(A))
         return clamp_func_min_tensor(A, mini)
     else:
+        if _clamp_out_alloc_ok(A, mini, maxi):
+            return clamp_func_tensor(A, mini, maxi, out0=torch.empty_like(A))
         return clamp_func_tensor(A, mini, maxi)
 
 
@@ -115,10 +152,51 @@ def clamp_max_func(x, maxi):
     return tl.minimum(maxi, x)
 
 
+class ClampMaxFunction(torch.autograd.Function):
+    """Autograd wrapper for the Kunlunxin ``clamp_max`` override.
+
+    ``_FULL_CONFIG`` registers ``clamp_max`` with an Autograd-key fallthrough,
+    so this device-key override replaces ATen's own autograd formula. Without
+    a wrapper the forward launches the Triton kernel but builds no graph:
+    ``flag_gems.clamp_max`` / ``torch.clamp_max`` on a differentiable input
+    returns ``requires_grad=False`` and the backward tests fail with
+    "element 0 of tensors does not require grad and does not have a grad_fn".
+    The ``backward`` below runs the XPU-tuned ``clamp_max_backward`` kernel
+    (ATen has no ``aten::clamp_max_backward`` operator to override).
+    """
+
+    @staticmethod
+    def forward(ctx, A, max_value):
+        ctx.save_for_backward(A)
+        ctx.max_value = max_value
+        # Round the bound to the element dtype once here (the forward is not
+        # on the hot backward path) and reuse it in the VJP predicate.
+        ctx.bound = (
+            torch.tensor(max_value, dtype=A.dtype).item()
+            if A.is_floating_point() and type(max_value) in (int, float)
+            else None
+        )
+        if A.is_floating_point() and type(max_value) in (int, float):
+            return clamp_max_func(A, max_value, out0=torch.empty_like(A))
+        return clamp_max_func(A, max_value)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (A,) = ctx.saved_tensors
+        return clamp_max_backward(grad_output, A, ctx.max_value, bound=ctx.bound), None
+
+
 def clamp_max(A, max_value):
     logger.debug("GEMS_KUNLUNXIN CLAMP_MAX")
     if max_value is None:
         raise ValueError("max_value must not be None")
+    # Only a differentiable input with a scalar bound needs the wrapper; the
+    # forward-only path (inference, integer tensors, tensor bounds) keeps the
+    # plain kernel launch and does not pay for autograd bookkeeping.
+    if torch.is_grad_enabled() and A.requires_grad and not torch.is_tensor(max_value):
+        return ClampMaxFunction.apply(A, max_value)
+    if A.is_floating_point() and type(max_value) in (int, float):
+        return clamp_max_func(A, max_value, out0=torch.empty_like(A))
     return clamp_max_func(A, max_value)
 
 
@@ -129,10 +207,49 @@ def clamp_max_(A, max_value):
     return clamp_max_func(A, max_value, out0=A)
 
 
+class ClampMinFunction(torch.autograd.Function):
+    """Autograd wrapper for the Kunlunxin ``clamp_min`` override.
+
+    ``_FULL_CONFIG`` registers ``clamp_min`` with an Autograd-key fallthrough,
+    so this device-key override replaces ATen's own autograd formula. Without
+    a wrapper the forward launches the Triton kernel but builds no graph:
+    ``flag_gems.clamp_min`` / ``torch.clamp_min`` on a differentiable input
+    returns ``requires_grad=False`` and the backward tests fail with
+    "element 0 of tensors does not require grad and does not have a grad_fn".
+    The ``backward`` below runs the XPU-tuned ``clamp_min_backward`` kernel
+    (ATen has no ``aten::clamp_min_backward`` operator to override).
+    """
+
+    @staticmethod
+    def forward(ctx, A, min_value):
+        ctx.save_for_backward(A)
+        ctx.min_value = min_value
+        # Round the bound to the element dtype once here (the forward is not
+        # on the hot backward path) and reuse it in the VJP predicate.
+        ctx.bound = (
+            torch.tensor(min_value, dtype=A.dtype).item()
+            if A.is_floating_point() and type(min_value) in (int, float)
+            else None
+        )
+        if A.is_floating_point() and type(min_value) in (int, float):
+            return clamp_func_min(A, min_value, out0=torch.empty_like(A))
+        return clamp_func_min(A, min_value)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (A,) = ctx.saved_tensors
+        return clamp_min_backward(grad_output, A, ctx.min_value, bound=ctx.bound), None
+
+
 def clamp_min(A, mini):
     logger.debug("GEMS_KUNLUNXIN CLAMP_MIN")
     if mini is None:
         raise ValueError("Mini must not be None")
+    # Only a differentiable input with a scalar bound needs the wrapper; the
+    # forward-only path (inference, integer tensors, tensor bounds) keeps the
+    # plain kernel launch and does not pay for autograd bookkeeping.
+    if torch.is_grad_enabled() and A.requires_grad and not torch.is_tensor(mini):
+        return ClampMinFunction.apply(A, mini)
     return clamp_func_min(A, mini)
 
 
