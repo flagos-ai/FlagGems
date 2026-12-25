@@ -14,9 +14,12 @@
 """GCU400 override for the scatter_reduce backward VJP entry."""
 
 import importlib
+import logging
 
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _generic = importlib.import_module("flag_gems.ops.scatter_reduce")
 
@@ -100,6 +103,7 @@ def _gcu_reduce_small_rows(
 def scatter_reduce_backward(
     grad_output, self, dim, index, src, reduce, include_self, result
 ):
+    logger.debug("GEMS_ENFLAME_GCU400 SCATTER_REDUCE_BACKWARD")
     if _generic.scalar_scatter_layout(grad_output, self, index, src):
         if index.ndim == 0 and src.ndim == 1:
             raise RuntimeError(

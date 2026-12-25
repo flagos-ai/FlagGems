@@ -185,6 +185,7 @@ class SinhFunction(torch.autograd.Function):
 
 
 def sinh(A):
+    logger.debug("GEMS_ENFLAME_GCU400 SINH")
     if torch.is_grad_enabled() and A.requires_grad:
         return SinhFunction.apply(A)
     return _sinh_forward(A)
