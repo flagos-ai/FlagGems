@@ -127,7 +127,6 @@
 - iand_scalar
 - iand_tensor
 - ilshift
-- index_put_impl_
 - int_repr_out
 - irshift
 - is_all_true

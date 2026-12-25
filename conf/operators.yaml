@@ -234,6 +234,17 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: _index_put_impl_
+  description: An internal C++ function that handles the heavy lifting for placing
+    values into a tensor at specific indices.
+  for:
+  - _index_put_impl_
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - beta: '5.3'
 - id: _indices
   description: Returns the coordinate (indices) tensor of a sparse COO tensor as a
     zero-copy alias of the internal indices storage, shaped (sparse_dim, nnz).
@@ -11947,17 +11958,6 @@ ops:
   - Tensor
   stages:
   - alpha: '5.6'
-- id: index_put_impl_
-  description: An internal C++ function that handles the heavy lifting for placing
-    values into a tensor at specific indices.
-  for:
-  - _index_put_impl_
-  labels:
-  - aten
-  kind:
-  - Tensor
-  stages:
-  - beta: '5.3'
 - id: index_put_impl_backward_
   description: |
     Backward pass of the internal `_index_put_impl_` (the implementation op behind

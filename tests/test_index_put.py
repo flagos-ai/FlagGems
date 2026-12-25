@@ -1001,8 +1001,21 @@ def test_index_put_boolean_normalized_once_public(monkeypatch, expanded, prefix_
         return original(*args, **kwargs)
 
     monkeypatch.setattr(common, "normalize_indices", counted)
-    blend_hits = []
-    if flag_gems.vendor_name == "kunlunxin":
+    direct_mask_hits = []
+    if flag_gems.vendor_name == "nvidia":
+        # The accepted CUDA full-mask kernel consumes the mask directly;
+        # follow the public callable rather than assuming coordinate expansion.
+        dispatch = importlib.import_module(flag_gems.index_put.__module__)
+        assert dispatch.index_put is flag_gems.index_put
+        original_full_mask = dispatch._index_put_full_mask
+
+        def counted_full_mask(*args, **kwargs):
+            result = original_full_mask(*args, **kwargs)
+            direct_mask_hits.append(True)
+            return result
+
+        monkeypatch.setattr(dispatch, "_index_put_full_mask", counted_full_mask)
+    elif flag_gems.vendor_name == "kunlunxin":
         # The runtime imports vendor ops through its selected module name
         # (e.g. _kunlunxin.ops), not necessarily the package-qualified alias.
         # Follow the public registered callable to the actual implementation.
@@ -1014,7 +1027,7 @@ def test_index_put_boolean_normalized_once_public(monkeypatch, expanded, prefix_
         def counted_blend(*args, **kwargs):
             result = original_blend(*args, **kwargs)
             if result is not None:
-                blend_hits.append(True)
+                direct_mask_hits.append(True)
             return result
 
         monkeypatch.setattr(vendor, "_bool_blend", counted_blend)
@@ -1028,11 +1041,14 @@ def test_index_put_boolean_normalized_once_public(monkeypatch, expanded, prefix_
         actual = torch.ops.aten.index_put.default(
             inp, [mask.to(flag_gems.device)], values.to(flag_gems.device), False
         )
-    # The vendor full-mask blend consumes the mask without coordinate
-    # normalization; count the actual successful alternative, never both.
-    assert len(calls) + len(blend_hits) == 1
-    if prefix_mask:
-        assert len(calls) == 1 and not blend_hits
+    # Direct full-mask providers do not expand coordinates. Count exactly one
+    # successful route, and require the correct CUDA eligibility for this fixture.
+    assert len(calls) + len(direct_mask_hits) == 1
+    if flag_gems.vendor_name == "nvidia":
+        expected_counts = (1, 0) if expanded or prefix_mask else (0, 1)
+        assert (len(calls), len(direct_mask_hits)) == expected_counts
+    elif prefix_mask:
+        assert len(calls) == 1 and not direct_mask_hits
     utils.gems_assert_close(actual, expected, expected.dtype, atol=1e-5)
     utils.gems_assert_equal(inp, cpu)
 
