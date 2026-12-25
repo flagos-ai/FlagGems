@@ -616,6 +616,7 @@ from .feature_alpha_dropout import feature_alpha_dropout
 from .feature_alpha_dropout_ import feature_alpha_dropout_
 from .feature_dropout import feature_dropout, feature_dropout_
 from .fft_ifftshift import fft_ifftshift
+from .fft_irfftn import fft_irfftn  # noqa: F401
 from .fft_rfft import fft_rfft  # noqa: F401
 from .fill import (
     fill_scalar,
@@ -1942,6 +1943,7 @@ __all__ = [
     "feature_dropout",
     "feature_dropout_",
     "fft_ifftshift",
+    "fft_irfftn",
     "fft_rfft",
     "fill_scalar",
     "fill_scalar_",
