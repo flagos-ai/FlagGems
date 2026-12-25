@@ -456,8 +456,11 @@ def _block_for(dtype, itemsize, operands=2):
     operand_bytes = _compare_bytes(dtype, itemsize)
     budget = _ub_bytes()
     limit = budget if operands == 2 else budget // 2
+    # A run holds two tiles (see _run_shape), so check the doubled block before
+    # accepting it; testing the current block and doubling afterwards returns
+    # the first size that no longer fits.
     block = 1024
-    while block * 2 * (2 * operand_bytes + 1) <= limit:
+    while (block * 2) * 2 * (2 * operand_bytes + 1) <= limit:
         block *= 2
     return block
 

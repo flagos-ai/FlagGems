@@ -18,6 +18,7 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.ops.argmin import argmin as common_argmin  # noqa: flag_gems_dispatch
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -50,7 +51,7 @@ def test_argmin(shape, dim, keepdim, dtype):
 
 
 requires_common_or_mthreads_argmin = pytest.mark.skipif(
-    flag_gems.vendor_name in ("ascend", "enflame", "evas", "kunlunxin", "tsingmicro"),
+    flag_gems.argmin is not common_argmin and flag_gems.vendor_name != "mthreads",
     reason="Regression coverage for the common and MThreads argmin implementations",
 )
 
