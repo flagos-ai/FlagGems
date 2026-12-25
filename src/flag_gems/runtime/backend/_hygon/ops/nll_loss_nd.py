@@ -1114,6 +1114,9 @@ class _HygonNLLLossForwardFunction(torch.autograd.Function):
 
 def nll_loss_forward(self, target, weight=None, reduction=1, ignore_index=-100):
     """Match aten::nll_loss_forward while keeping backend-aware autograd."""
+    logger.debug("GEMS_HYGON NLL_LOSS_FORWARD")
+    if not self.requires_grad and (weight is None or not weight.requires_grad):
+        return nll_loss_nd_forward(self, target, weight, reduction, ignore_index)
     return _HygonNLLLossForwardFunction.apply(
         self, target, weight, reduction, ignore_index
     )
