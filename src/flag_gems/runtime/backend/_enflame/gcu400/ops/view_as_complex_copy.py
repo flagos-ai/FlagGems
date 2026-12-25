@@ -381,7 +381,7 @@ def view_as_complex_copy(self: torch.Tensor) -> torch.Tensor:
 
 def _install_complex_cast_to_shim():
     current = torch.Tensor.to
-    if getattr(current, "_flaggems_gcu_complex_cast_safe", False):
+    if getattr(torch, "_flaggems_gcu_shim_complex_cast_to", False):
         return
 
     def _complex_cast_safe_to(self, *args, **kwargs):
@@ -409,6 +409,7 @@ def _install_complex_cast_to_shim():
 
     _complex_cast_safe_to._flaggems_gcu_complex_cast_safe = True
     torch.Tensor.to = _complex_cast_safe_to
+    torch._flaggems_gcu_shim_complex_cast_to = True
 
 
 _install_complex_cast_to_shim()

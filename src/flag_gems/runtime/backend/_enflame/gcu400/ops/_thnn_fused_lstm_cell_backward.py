@@ -534,12 +534,7 @@ def _thnn_fused_lstm_cell_backward(grad_hy, grad_cy, cx, cy, workspace, has_bias
                     BLOCK_H=block_h,
                     num_warps=num_warps,
                 )
-            # ATen contract: with has_bias=False both bias grads are empty
-            # tensors (not None), because upstream unpacks them as Tensors.
-            empty_bias_grad = torch.empty(
-                0, dtype=workspace.dtype, device=workspace.device
-            )
-            return grad_gates, grad_gates, grad_cx, empty_bias_grad, empty_bias_grad
+            return grad_gates, grad_gates, grad_cx, None, None
         if has_bias:
             grad_bias = torch.empty(
                 (4 * hidden_size,), dtype=workspace.dtype, device=workspace.device
@@ -569,10 +564,7 @@ def _thnn_fused_lstm_cell_backward(grad_hy, grad_cy, cx, cy, workspace, has_bias
                 num_warps=num_warps,
             )
         if not has_bias:
-            empty_bias_grad = torch.empty(
-                0, dtype=workspace.dtype, device=workspace.device
-            )
-            return grad_gates, grad_gates, grad_cx, empty_bias_grad, empty_bias_grad
+            return grad_gates, grad_gates, grad_cx, None, None
         return grad_gates, grad_gates, grad_cx, grad_bias, grad_bias
 
     n_elements = batch_size * hidden_size
@@ -610,10 +602,7 @@ def _thnn_fused_lstm_cell_backward(grad_hy, grad_cy, cx, cy, workspace, has_bias
             )
 
     if not has_bias:
-        # ATen contract: with has_bias=False both bias grads are empty tensors (not
-        # None), because upstream unpacks them as Tensors and None would fail there.
-        empty_bias_grad = torch.empty(0, dtype=workspace.dtype, device=workspace.device)
-        return grad_gates, grad_gates, grad_cx, empty_bias_grad, empty_bias_grad
+        return grad_gates, grad_gates, grad_cx, None, None
 
     bias_batch_size, bias_gate_size = workspace.shape
     grad_bias = torch.empty(

@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+
 import pytest
 import torch
 
@@ -62,6 +64,26 @@ def test_router_gemm_output_dtype(M, N, K, dtype):
 
 @pytest.mark.router_gemm
 @pytest.mark.skipif(
+    flag_gems.vendor_name != "mthreads", reason="MThreads narrow router GEMM dispatch"
+)
+@pytest.mark.parametrize("m", [1, 16, 256])
+@pytest.mark.parametrize("dtype", GEMM_DTYPES)
+def test_router_gemm_mthreads_narrow_nt(monkeypatch, m, dtype):
+    router = importlib.import_module(flag_gems.router_gemm.__module__)
+
+    def reject_fallback(*args, **kwargs):
+        pytest.fail("N=8 with contiguous weights fell back to generic router GEMM")
+
+    monkeypatch.setattr(router, "generic_router_gemm", reject_fallback)
+    x = torch.randn((m, 4096), device=flag_gems.device, dtype=dtype)
+    weight = torch.randn((8, 4096), device=x.device, dtype=dtype)
+    actual = flag_gems.router_gemm(x, weight)
+    reference = x.cpu().double() @ weight.cpu().double().t()
+    torch.testing.assert_close(actual.cpu(), reference.float(), rtol=5e-5, atol=2e-3)
+
+
+@pytest.mark.router_gemm
+@pytest.mark.skipif(
     flag_gems.vendor_name != "mthreads", reason="MThreads descriptor base alignment"
 )
 @pytest.mark.parametrize("unaligned", ("input", "weight"))
@@ -86,7 +108,7 @@ def test_router_gemm_unaligned_base(unaligned, dtype):
     flag_gems.vendor_name != "mthreads", reason="MThreads lazy negative view handling"
 )
 @pytest.mark.parametrize("dtype", GEMM_DTYPES)
-@pytest.mark.parametrize("n", (8, 256), ids=("fallback", "optimized"))
+@pytest.mark.parametrize("n", (8, 256), ids=("n8", "n256"))
 @pytest.mark.parametrize("b_column_major", (False, True), ids=("nn", "nt"))
 @pytest.mark.parametrize(
     "negative_x, negative_weight",

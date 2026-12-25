@@ -144,14 +144,37 @@ def test_convolution_double_backward(
     if not has_bias and has_ggb:
         pytest.skip("ggb requires a forward bias")
 
-    if flag_gems.vendor_name == "enflame" and any(output_padding):
+    if flag_gems.vendor_name == "enflame":
         # The GCU aten backend rejects a transposed convolution with a non-zero
         # output_padding ("output_padding must be zero now" in topsop
         # op_aten_conv_libra_common.h) and aborts the process instead of
         # raising, so the plain forward used here to build the inputs cannot
-        # run.  The operator under test (_convolution_double_backward) is
-        # still covered by the zero-output_padding cases.
-        pytest.skip("conv_transpose with output_padding != 0 unsupported by GCU aten")
+        # run.  The device-side reference derives a non-zero output_padding for
+        # grad_self when stride does not divide the spatial extent and aborts
+        # the same way, while the CPU reference accepts it.  The operator
+        # under test (_convolution_double_backward) is still covered by the
+        # zero-output_padding cases.
+        grad_self_opad = False
+        if has_ggW and not transposed:
+            for axis in range(spatial_ndim):
+                in_size = shape[2 + axis]
+                kernel = weight_shape[2 + axis]
+                out_size = (
+                    in_size + 2 * padding[axis] - dilation[axis] * (kernel - 1) - 1
+                ) // stride[axis] + 1
+                opad = in_size - (
+                    (out_size - 1) * stride[axis]
+                    - 2 * padding[axis]
+                    + dilation[axis] * (kernel - 1)
+                    + 1
+                )
+                if opad:
+                    grad_self_opad = True
+                    break
+        if any(output_padding) or (grad_self_opad and not utils.TO_CPU):
+            pytest.skip(
+                "conv_transpose with output_padding != 0 unsupported by GCU aten"
+            )
 
     torch.manual_seed(42)
     x = torch.randn(shape, dtype=dtype, device=flag_gems.device)

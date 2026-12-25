@@ -50,6 +50,7 @@ def _registered_dispatch(*ops):
         flag_gems.current_work_registrar = previous_registrar
 
 
+@pytest.mark.repeat_interleave
 @pytest.mark.repeat_interleave_self_int
 @pytest.mark.parametrize("shape", REPEAT_INTERLEAVE_SHAPES + [(1,)])
 @pytest.mark.parametrize("dim", REPEAT_INTERLEAVE_DIM)

@@ -37,6 +37,8 @@ def _arctanh_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
 def arctanh(x):
     logger.debug("GEMS_ASCEND ARCTANH")
+    if not x.dtype.is_floating_point:
+        return arctanh(x.to(torch.get_default_dtype()))
     xc = x.contiguous()
     out = torch.empty_like(xc)
     n_elements = xc.numel()
