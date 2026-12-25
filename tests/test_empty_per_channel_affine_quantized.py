@@ -53,8 +53,22 @@ def _ref(size, **kwargs):
     return torch.ops.aten._empty_per_channel_affine_quantized.default(size, **kwargs)
 
 
+# Tests must not call ``flag_gems.use_gems()`` (banned by
+# tools/ci_checks/check_kernelgen_tests.py), so scope the same registrar to a
+# private Library instead.  Registering ``to_copy`` as well lets the native
+# factory's nested ``aten::_to_copy`` on ``scales`` dispatch to FlagGems.
+_GEMS_SCOPE_OPS = ["_empty_per_channel_affine_quantized", "to_copy"]
+
+
 def _gems(size, **kwargs):
-    return flag_gems._empty_per_channel_affine_quantized(size, **kwargs)
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=_GEMS_SCOPE_OPS)
+        return torch._empty_per_channel_affine_quantized(size, **kwargs)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
 
 def _scales(n, device, dtype=torch.float64):
@@ -316,9 +330,9 @@ def test_empty_per_channel_affine_quantized_rejects_string_memory_format():
     scales = torch.ones(shape[1], dtype=torch.float64)
     zero_points = torch.zeros(shape[1], dtype=torch.int64)
 
-    # ``memory_format`` must be a ``torch.memory_format``; the ATen packet
-    # rejects a string during argument casting, and FlagGems reports the same
-    # rejection through redispatch.
+    # ``memory_format`` must be a ``torch.memory_format``.  The ATen packet
+    # rejects a string during argument casting; the Python binding used by
+    # ``_gems`` rejects it one step earlier with TypeError.
     with pytest.raises(RuntimeError):
         _ref(
             list(shape),
@@ -328,7 +342,7 @@ def test_empty_per_channel_affine_quantized_rejects_string_memory_format():
             dtype=torch.quint8,
             memory_format="contiguous_format",
         )
-    with pytest.raises(RuntimeError):
+    with pytest.raises((RuntimeError, TypeError)):
         _gems(
             list(shape),
             scales=scales,
@@ -343,9 +357,10 @@ if IS_KUNLUNXIN:
 
     @pytest.mark.empty_per_channel_affine_quantized
     @pytest.mark.parametrize("n_channels", [64, 128])
-    def test_empty_per_channel_affine_quantized_small_scale(n_channels):
+    @pytest.mark.parametrize("scales_dtype", [torch.float64, torch.float32])
+    def test_empty_per_channel_affine_quantized_small_scale(n_channels, scales_dtype):
         shape = (4, n_channels)
-        scales = _scales(n_channels, flag_gems.device)
+        scales = _scales(n_channels, flag_gems.device, dtype=scales_dtype)
         zero_points = _zero_points(n_channels, flag_gems.device)
 
         ref_out = _ref(
@@ -365,36 +380,13 @@ if IS_KUNLUNXIN:
             device=flag_gems.device,
         )
 
-        assert tuple(res_out.shape) == shape
-        assert res_out.dtype == torch.quint8
-        assert res_out.device == ref_out.device
-        assert res_out.layout == ref_out.layout
-        assert res_out.is_quantized
+        _assert_matches_reference(
+            res_out,
+            ref_out,
+            size=shape,
+            dtype=torch.quint8,
+            axis=1,
+            scales=scales,
+            zero_points=zero_points,
+        )
         assert res_out.qscheme() == torch.per_channel_affine
-        assert res_out.qscheme() == ref_out.qscheme()
-        assert res_out.q_per_channel_axis() == 1
-        assert res_out.q_per_channel_axis() == ref_out.q_per_channel_axis()
-
-        res_scales = (
-            torch.ops.aten.q_per_channel_scales(res_out).to("cpu").to(torch.float64)
-        )
-        res_zps = (
-            torch.ops.aten.q_per_channel_zero_points(res_out)
-            .to("cpu")
-            .to(torch.float64)
-        )
-        ref_scales = (
-            torch.ops.aten.q_per_channel_scales(ref_out).to("cpu").to(torch.float64)
-        )
-        ref_zps = (
-            torch.ops.aten.q_per_channel_zero_points(ref_out)
-            .to("cpu")
-            .to(torch.float64)
-        )
-        scales_cpu = scales.to("cpu").to(torch.float64)
-        zps_cpu = zero_points.to("cpu").to(torch.float64)
-
-        torch.testing.assert_close(res_scales, ref_scales, rtol=0, atol=0)
-        torch.testing.assert_close(res_zps, ref_zps, rtol=0, atol=0)
-        torch.testing.assert_close(res_scales, scales_cpu, rtol=0, atol=0)
-        torch.testing.assert_close(res_zps, zps_cpu, rtol=0, atol=0)

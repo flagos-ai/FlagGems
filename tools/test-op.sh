@@ -97,7 +97,7 @@ NO_KERNEL_CHECK_TESTS=(
   "benchmark/test_rms_norm_w8a16_fp8.py"
   "benchmark/test_clone_backward.py" # Native backward returns the upstream gradient.
   "benchmark/test_pin_memory.py" # Pinning and its copy run on the host.
-  "benchmark/test_empty_per_channel_affine_quantized.py"
+  "benchmark/test_empty_per_channel_affine_quantized.py" # Native allocator redispatch; fp64 scales launch no kernel.
 )
 
 # Extract test cases from CHANGED_FILES
