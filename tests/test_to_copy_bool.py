@@ -97,9 +97,14 @@ def _check(cpu, device, storage, device_storage, memory_format):
         torch.channels_last_3d,
     ):
         # Compare explicit channel layouts with native ATen on the same device.
-        expected_stride = torch.ops.aten._to_copy(
-            device, dtype=torch.bool, memory_format=memory_format
-        ).stride()
+        try:
+            expected_stride = torch.ops.aten._to_copy(
+                device, dtype=torch.bool, memory_format=memory_format
+            ).stride()
+        except RuntimeError as exc:
+            if "Only contiguous_format or preserve_format is supported" not in str(exc):
+                raise
+            pytest.skip("native Ascend _to_copy does not accept this memory format")
     assert actual.stride() == expected_stride
     if device.numel():
         assert not torch._C._is_alias_of(actual, device)
