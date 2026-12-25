@@ -1311,15 +1311,16 @@ def test_hopper_head_mul(hopper_device):
     a = torch.randn(2049, 8, 128, device=d, dtype=torch.float32)
     b = torch.randn(2049, 1, 128, device=d, dtype=torch.float32)
     assert fn(a, b) is not None
-    assert torch.equal(flag_gems.mul(a, b), a * b)
+    expected = utils.to_reference(a) * utils.to_reference(b)
+    utils.gems_assert_equal(flag_gems.mul(a, b), expected)
     assert fn(a[:1], b[:1]) is None
     assert fn(a.requires_grad_(), b) is None
     u = torch.randn((16, 1025, 64), dtype=torch.float32, device=d).transpose(0, 1)
     w = torch.randn((1025, 1, 64), dtype=torch.float32, device=d)
     result = fn(u, w)
     if triton.__version__ == "3.6.0":
-        expected = u * w
-        assert torch.equal(result, expected)
+        expected = utils.to_reference(u) * utils.to_reference(w)
+        utils.gems_assert_equal(result, expected)
         assert result.stride() == expected.stride()
     else:
         assert result is None
@@ -1331,8 +1332,6 @@ def test_train_heads(hopper_device):
     if triton.__version__ != "3.6.0":
         pytest.skip("training specialization requires Triton 3.6")
     from flag_gems.runtime.backend._nvidia.hopper.ops.mul import try_train_head_mul
-
-    from .accuracy_utils import gems_assert_close
 
     for trans in (False, True):
         a = torch.randn(
@@ -1347,11 +1346,14 @@ def test_train_heads(hopper_device):
             a.requires_grad_(left)
             w.requires_grad_(right)
             y = flag_gems.mul(a, w)
-            ref = a * w
+            ref_a, ref_w = utils.to_reference(a), utils.to_reference(w)
+            ref = ref_a * ref_w
             params = [v for v in (a, w) if v.requires_grad]
-            assert torch.equal(y, ref)
+            refs = [v for v in (ref_a, ref_w) if v.requires_grad]
+            utils.gems_assert_equal(y, ref)
             g = torch.randn((1025, 16, 128), device=a.device)[:, :, ::2]
             for v, r in zip(
-                torch.autograd.grad(y, params, g), torch.autograd.grad(ref, params, g)
+                torch.autograd.grad(y, params, g),
+                torch.autograd.grad(ref, refs, utils.to_reference(g)),
             ):
-                gems_assert_close(v, r, torch.float32, reduce_dim=16)
+                utils.gems_assert_close(v, r, torch.float32, reduce_dim=16)
