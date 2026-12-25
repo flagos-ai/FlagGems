@@ -245,6 +245,10 @@ from ._sparse_softmax import (  # noqa: F401
     _sparse_softmax_int,
     _sparse_softmax_out,
 )
+from ._sparse_softmax_backward_data import (  # noqa: F401
+    _sparse_softmax_backward_data,
+    _sparse_softmax_backward_data_out,
+)
 from ._sparse_sparse_matmul import (  # noqa: F401
     _sparse_sparse_matmul,
     _sparse_sparse_matmul_out,
@@ -555,6 +559,7 @@ from .div import (
 )
 from .div_backward import div_backward
 from .dot import dot
+from .dot_backward import dot_backward
 from .dropout import dropout, dropout_backward  # noqa: F401
 from .dropout_ import dropout_  # noqa: F401
 from .dstack import dstack  # noqa: F401
@@ -732,7 +737,7 @@ from .index_reduce_functional import (
 )
 from .index_select import index_select
 from .index_select_backward import index_select_backward
-from .indices_copy import indices_copy_out  # noqa: F401
+from .indices_copy import indices_copy, indices_copy_out  # noqa: F401
 from .int_mm import int_mm, int_mm_out  # noqa: F401
 from .inverse import inverse
 from .ior_scalar import ior_scalar
@@ -799,6 +804,7 @@ from .linalg_solve_triangular import (
     linalg_solve_triangular_out,
 )
 from .linalg_svd import linalg_svd
+from .linalg_svd_backward import _linalg_svd, linalg_svd_backward
 from .linalg_svdvals import linalg_svdvals
 from .linalg_tensorinv import linalg_tensorinv, linalg_tensorinv_out
 from .linalg_vander import linalg_vander
@@ -836,6 +842,7 @@ from .logsumexp import logsumexp
 from .lstm import lstm
 from .lstm_cell import lstm_cell
 from .lt import less_, less_scalar_, lt, lt_, lt_scalar, lt_scalar_
+from .lu_solve import lu_solve, lu_solve_out
 from .lu_unpack import lu_unpack, lu_unpack_out
 from .make_dual_copy import _make_dual_copy_out  # noqa: F401
 from .margin_ranking_loss import margin_ranking_loss
@@ -1521,6 +1528,7 @@ __all__ = [
     "_is_all_true",
     "_is_any_true",
     "_linalg_solve_ex",
+    "_linalg_svd",
     "_logcumsumexp",
     "_logcumsumexp_out",
     "_lu_with_info",
@@ -1559,6 +1567,8 @@ __all__ = [
     "_sparse_semi_structured_apply_dense",
     "_sparse_semi_structured_linear",
     "_sparse_softmax",
+    "_sparse_softmax_backward_data",
+    "_sparse_softmax_backward_data_out",
     "_sparse_softmax_int",
     "_sparse_softmax_out",
     "_sparse_sparse_matmul",
@@ -1823,6 +1833,7 @@ __all__ = [
     "div_mode_",
     "divide",
     "dot",
+    "dot_backward",
     "dropout",
     "dstack",
     "efficient_attention_backward",
@@ -1985,6 +1996,7 @@ __all__ = [
     "index_reduce_out",
     "index_select",
     "index_select_backward",
+    "indices_copy",
     "indices_copy_out",
     "inplace_fused_experts",
     "inverse",
@@ -2073,6 +2085,7 @@ __all__ = [
     "linalg_solve_triangular",
     "linalg_solve_triangular_out",
     "linalg_svd",
+    "linalg_svd_backward",
     "linalg_svdvals",
     "linalg_tensorinv",
     "linalg_tensorinv_out",
@@ -2119,6 +2132,8 @@ __all__ = [
     "lt_",
     "lt_scalar",
     "lt_scalar_",
+    "lu_solve",
+    "lu_solve_out",
     "lu_unpack",
     "lu_unpack_out",
     "margin_ranking_loss",
