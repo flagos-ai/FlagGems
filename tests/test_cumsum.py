@@ -178,3 +178,68 @@ def test_cumsum_out_scalar(dim):
     assert out.shape == ref_out_buf.shape == ()
     assert out.dtype == ref_out_buf.dtype
     utils.gems_assert_close(out, ref_out_buf, out.dtype)
+
+
+# --- Ascend explicit dtype & scalar input regression (Issue #11882) --------
+_ASCEND_ONLY = pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend-specific cumsum dtype/scalar regression (Issue #11882)",
+)
+
+
+@pytest.mark.cumsum
+@_ASCEND_ONLY
+@pytest.mark.parametrize(
+    "inp_dtype, out_dtype",
+    [
+        (torch.int32, torch.int32),
+        (torch.int32, torch.int64),
+        (torch.int32, torch.float32),
+        (torch.int16, torch.int32),
+        (torch.int8, torch.int32),
+        (torch.float32, torch.int32),
+    ],
+)
+@pytest.mark.parametrize("shape, dim", [((3,), 0), ((4, 2050), 1), ((2, 17, 5), 1)])
+def test_cumsum_ascend_explicit_dtype(inp_dtype, out_dtype, shape, dim):
+    inp = torch.randint(-3, 4, shape, device=flag_gems.device).to(inp_dtype)
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.cumsum(ref_inp, dim=dim, dtype=out_dtype)
+    res_out = flag_gems.cumsum(inp, dim=dim, dtype=out_dtype)
+
+    assert res_out.dtype == out_dtype
+    utils.gems_assert_close(res_out, ref_out, out_dtype, reduce_dim=shape[dim])
+
+
+@pytest.mark.cumsum
+@_ASCEND_ONLY
+@pytest.mark.parametrize("dim", [0, -1])
+@pytest.mark.parametrize(
+    "inp_dtype, out_dtype",
+    [
+        (torch.int32, None),
+        (torch.int32, torch.int32),
+        (torch.float32, None),
+        (torch.float32, torch.float32),
+    ],
+)
+def test_cumsum_ascend_scalar(dim, inp_dtype, out_dtype):
+    inp = torch.tensor(2, dtype=inp_dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.cumsum(ref_inp, dim=dim, dtype=out_dtype)
+    res_out = flag_gems.cumsum(inp, dim=dim, dtype=out_dtype)
+
+    assert res_out.shape == ref_out.shape
+    assert res_out.dtype == ref_out.dtype
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.cumsum
+@_ASCEND_ONLY
+@pytest.mark.parametrize("bad_dim", [1, -2])
+def test_cumsum_ascend_scalar_invalid_dim(bad_dim):
+    inp = torch.tensor(2, dtype=torch.int32, device=flag_gems.device)
+    with pytest.raises(IndexError):
+        flag_gems.cumsum(inp, dim=bad_dim)

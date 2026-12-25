@@ -63,9 +63,15 @@ def test_sum_out():
     bench.run()
 
 
+class SumBackwardBenchmark(base.UnaryReductionBenchmark):
+    # The native VJP expands a view without launching a device kernel.
+    # Kernel-check must still verify the materializing FlagGems VJP.
+    cpu_only_baseline = True
+
+
 @pytest.mark.sum_backward
 def test_sum_backward():
-    bench = base.UnaryReductionBenchmark(
+    bench = SumBackwardBenchmark(
         op_name="sum",
         torch_op=lambda inp, dim=None: torch.sum(inp, dim=dim),
         gems_op=lambda inp, dim=None: flag_gems.sum_dim(inp, dim=dim),

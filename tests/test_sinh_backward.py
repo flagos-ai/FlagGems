@@ -428,6 +428,11 @@ def test_mixed_layout_rounding():
 @pytest.mark.sinh
 @pytest.mark.sinh_backward
 def test_registered_sinh_gradient():
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device aten torch.sinh overflows to +/-inf at float32 +/-89, "
+            "while the FlagGems kernel returns the finite CPU aten value"
+        )
     x = torch.randn(3, 2, device=flag_gems.device, requires_grad=True)
     with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=["sinh"])
@@ -436,6 +441,12 @@ def test_registered_sinh_gradient():
     boundary = torch.tensor([-89.0, 89.0], device=x.device)
     actual = flag_gems.ops.sinh(boundary)
     assert torch.isfinite(actual).all()
+    # --ref cpu must move the reference input to CPU too, not only its output.
+    boundary_ref = (
+        utils.to_reference(boundary)
+        if flag_gems.vendor_name == "enflame" and utils.TO_CPU
+        else boundary
+    )
     utils.gems_assert_close(
-        actual, utils.to_reference(torch.sinh(boundary)), boundary.dtype
+        actual, utils.to_reference(torch.sinh(boundary_ref)), boundary.dtype
     )

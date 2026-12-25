@@ -675,17 +675,17 @@ class UnsafeIndexAutograd(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inp, indices):
         ctx.indexed_axes = tuple(index is not None for index in indices)
-        saved = [index for index in indices if index is not None]
-        ctx.save_for_backward(inp, *saved)
+        ctx.input_spec = (tuple(inp.shape), inp.dtype, inp.device)
+        ctx.save_for_backward(*(index for index in indices if index is not None))
         return _unsafe_index_forward_impl(inp, indices)
 
     @staticmethod
     def backward(ctx, grad_output):
-        saved = ctx.saved_tensors
-        inp = saved[0]
-        remaining = iter(saved[1:])
+        shape, dtype, device = ctx.input_spec
+        inp = torch.empty_strided(shape, (0,) * len(shape), dtype=dtype, device=device)
+        saved = iter(ctx.saved_tensors)
         indices = [
-            next(remaining) if is_indexed else None for is_indexed in ctx.indexed_axes
+            next(saved) if indexed_axis else None for indexed_axis in ctx.indexed_axes
         ]
         grad_inp = unsafe_index_backward(grad_output, inp, indices)
         return grad_inp, None

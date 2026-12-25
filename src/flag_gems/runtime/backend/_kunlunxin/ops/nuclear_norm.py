@@ -105,6 +105,22 @@ MIN_K = 4
 MAX_K = 512
 MAX_ROWS = 512
 
+# Newton-Schulz (matmul-only) track: ``sum(svdvals) = trace(sqrt(A^T A))``.
+# Gated above the blocked-sweep window, where it is pure launch overhead; below
+# ``NS_MIN_K`` a full iteration is still ~4 launches of a single 64x64 tile and
+# the blocked sweep's absolute time is already small.
+NS_MIN_K = 128
+NS_MAX_K = 1024
+NS_MAX_ROWS = 65536
+NS_TILE = 64
+NS_BLOCK = 1024
+NS_ITERS = 24
+# Diagonal shift of the iterated matrix, relative to ||G||_F.  It bounds the
+# growth of the (round-off) zero/negative eigenvalue directions, whose exact
+# iterate would grow 1.5x per step; at 1e-7 the induced error in the trace is
+# below the fp32 floor.
+NS_DELTA_REL = 1.0e-7
+
 _ROT = """
     alpha = tl.sum(a_ * a_)
     beta = tl.sum(b_ * b_)
@@ -317,8 +333,198 @@ def _blocked_svals(a, m, n):
     return s
 
 
+@triton.jit
+def _ns_gram(
+    A,
+    G,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    KK: tl.constexpr,
+    TALL: tl.constexpr,
+    TO: tl.constexpr,
+    BLK: tl.constexpr,
+):
+    """Gram matrix ``G = A^T A`` (tall) or ``A A^T`` (wide), zero padded to KK."""
+    b = tl.program_id(2)
+    i = tl.program_id(0) * TO + tl.arange(0, TO)
+    j = tl.program_id(1) * TO + tl.arange(0, TO)
+    acc = tl.zeros((TO, TO), dtype=tl.float32)
+    ab = A + b * M * N
+    if TALL:
+        for r0 in range(0, M, BLK):
+            r = r0 + tl.arange(0, BLK)
+            mr = r < M
+            ai = tl.load(
+                ab + r[:, None] * N + i[None, :],
+                mask=mr[:, None] & (i[None, :] < K),
+                other=0.0,
+            )
+            aj = tl.load(
+                ab + r[:, None] * N + j[None, :],
+                mask=mr[:, None] & (j[None, :] < K),
+                other=0.0,
+            )
+            acc += tl.dot(tl.trans(ai), aj, input_precision="ieee")
+    else:
+        for c0 in range(0, N, BLK):
+            c = c0 + tl.arange(0, BLK)
+            mc = c < N
+            ai = tl.load(
+                ab + i[:, None] * N + c[None, :],
+                mask=(i[:, None] < K) & mc[None, :],
+                other=0.0,
+            )
+            aj = tl.load(
+                ab + j[:, None] * N + c[None, :],
+                mask=(j[:, None] < K) & mc[None, :],
+                other=0.0,
+            )
+            acc += tl.dot(ai, tl.trans(aj), input_precision="ieee")
+    tl.store(
+        G + b * KK * KK + i[:, None] * KK + j[None, :],
+        acc,
+        mask=(i[:, None] < K) & (j[None, :] < K),
+    )
+
+
+@triton.jit
+def _ns_bounds(G, FRO, KK2: tl.constexpr, BLOCK: tl.constexpr):
+    """Frobenius norm^2 of G, an upper bound on its largest eigenvalue."""
+    b = tl.program_id(1)
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    v = tl.load(G + b * KK2 + offs, mask=offs < KK2, other=0.0)
+    tl.atomic_add(FRO + b, tl.sum(v * v))
+
+
+@triton.jit
+def _ns_mm(A, B, C, KK: tl.constexpr, TO: tl.constexpr):
+    b = tl.program_id(2)
+    i = tl.program_id(0) * TO + tl.arange(0, TO)
+    j = tl.program_id(1) * TO + tl.arange(0, TO)
+    acc = tl.zeros((TO, TO), dtype=tl.float32)
+    for k0 in range(0, KK, TO):
+        kk = k0 + tl.arange(0, TO)
+        a = tl.load(A + b * KK * KK + i[:, None] * KK + kk[None, :])
+        bb = tl.load(B + b * KK * KK + kk[:, None] * KK + j[None, :])
+        acc += tl.dot(a, bb, input_precision="ieee")
+    tl.store(C + b * KK * KK + i[:, None] * KK + j[None, :], acc)
+
+
+@triton.jit
+def _ns_init_z(Z, FRO, KK2: tl.constexpr, KK: tl.constexpr, BLOCK: tl.constexpr):
+    """Z0 = I / sqrt(||G||_F); the padded part keeps the same diagonal."""
+    b = tl.program_id(1)
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    i = offs // KK
+    j = offs % KK
+    c = 1.0 / tl.sqrt(tl.load(FRO + b) + 1.0e-30)
+    v = tl.where(i == j, c, 0.0)
+    tl.store(Z + b * KK2 + offs, v, mask=offs < KK2)
+
+
+@triton.jit
+def _ns_update(
+    M,
+    T,
+    FRO,
+    KK2: tl.constexpr,
+    KK: tl.constexpr,
+    BLOCK: tl.constexpr,
+    DELTA_REL: tl.constexpr,
+):
+    """D = 1.5 I - 0.5 (G + delta I) T, i.e. the factor of Z <- Z D.
+
+    The ``delta I`` shift keeps the Newton iteration bounded for the
+    near-zero (and slightly negative by round-off) eigenvalues of the Gram
+    matrix: without it those directions grow by 1.5x per iteration and the
+    iterate overflows.
+    """
+    b = tl.program_id(1)
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    i = offs // KK
+    j = offs % KK
+    delta = DELTA_REL * tl.sqrt(tl.load(FRO + b) + 1.0e-30)
+    m = tl.load(M + b * KK2 + offs, mask=offs < KK2, other=0.0)
+    t = tl.load(T + b * KK2 + offs, mask=offs < KK2, other=0.0)
+    d = (i == j).to(tl.float32) * 1.5 - 0.5 * (m + delta * t)
+    tl.store(M + b * KK2 + offs, d, mask=offs < KK2)
+
+
+@triton.jit
+def _ns_diag_sum(P, OUT, KK: tl.constexpr, BLOCK: tl.constexpr):
+    b = tl.program_id(0)
+    acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    for i0 in range(0, KK, BLOCK):
+        i = i0 + tl.arange(0, BLOCK)
+        v = tl.load(P + b * KK * KK + i * (KK + 1), mask=i < KK, other=0.0)
+        acc += v
+    tl.atomic_add(OUT + b, tl.sum(acc))
+
+
+def _newton_schulz_nuclear(a, m, n):
+    """``sum(svdvals(A))`` = ``trace(sqrt(A^T A))`` for a ``(batch, m, n)`` fp32 stack.
+
+    ``Z -> G^(-1/2)`` by the scaled Newton-Schulz iteration
+    ``Z <- Z (1.5 I - 0.5 G Z^2)``, then ``trace(G Z)``.  Every iteration is a
+    handful of k x k matrix products, so the matrix engine does the work: the
+    whole solve is ~100 launches of 64x64 tiles instead of the ~2000 launches
+    of the one-sided Jacobi sweep, and each launch executes a tile product
+    instead of a column rotation.
+    """
+    batch = a.shape[0]
+    k = min(m, n)
+    tall = m >= n
+    to = NS_TILE
+    # A power-of-two padded order: the element-wise iteration kernels index the
+    # flat buffer as (i, j) = divmod(offs, KK), which is only cheap and exact
+    # for a power-of-two KK (a non-power-of-two KK produced a wrong iterate).
+    kk = max(to, triton.next_power_of_2(k))
+    dev = a.device
+    g = torch.zeros((batch, kk, kk), dtype=torch.float32, device=dev)
+    z = torch.empty((batch, kk, kk), dtype=torch.float32, device=dev)
+    t = torch.empty((batch, kk, kk), dtype=torch.float32, device=dev)
+    u = torch.empty((batch, kk, kk), dtype=torch.float32, device=dev)
+    fro = torch.zeros((batch,), dtype=torch.float32, device=dev)
+    out = torch.zeros((batch,), dtype=torch.float32, device=dev)
+    _ns_gram[(kk // to, kk // to, batch)](
+        a, g, M=m, N=n, K=k, KK=kk, TALL=tall, TO=to, BLK=NS_BLOCK
+    )
+    _ns_bounds[(triton.cdiv(kk * kk, NS_BLOCK), batch)](
+        g, fro, KK2=kk * kk, BLOCK=NS_BLOCK
+    )
+    _ns_init_z[(triton.cdiv(kk * kk, NS_BLOCK), batch)](
+        z, fro, KK2=kk * kk, KK=kk, BLOCK=NS_BLOCK
+    )
+    for _ in range(NS_ITERS):
+        _ns_mm[(kk // to, kk // to, batch)](z, z, t, KK=kk, TO=to)
+        _ns_mm[(kk // to, kk // to, batch)](g, t, u, KK=kk, TO=to)
+        _ns_update[(triton.cdiv(kk * kk, NS_BLOCK), batch)](
+            u, t, fro, KK2=kk * kk, KK=kk, BLOCK=NS_BLOCK, DELTA_REL=NS_DELTA_REL
+        )
+        _ns_mm[(kk // to, kk // to, batch)](z, u, t, KK=kk, TO=to)
+        z, t = t, z
+    _ns_mm[(kk // to, kk // to, batch)](g, z, t, KK=kk, TO=to)
+    _ns_diag_sum[(batch,)](t, out, KK=kk, BLOCK=256)
+    return out
+
+
 def nuclear_norm(A: torch.Tensor, keepdim: bool = False) -> torch.Tensor:
     """Sum of singular values; see the module docstring for the blocked sweep."""
+    logger.debug("GEMS_KUNLUNXIN NUCLEAR_NORM")
+    if (
+        A.dtype is torch.float32
+        and A.dim() >= 2
+        and A.numel() > 0
+        and NS_MIN_K < min(A.shape[-2:]) <= NS_MAX_K
+        and max(A.shape[-2:]) <= NS_MAX_ROWS
+    ):
+        m, n = A.shape[-2:]
+        a = A.contiguous().reshape(-1, m, n)
+        out = _newton_schulz_nuclear(a, m, n).reshape(A.shape[:-2])
+        if keepdim:
+            out = out.unsqueeze(-1).unsqueeze(-1)
+        return out
     if (
         A.dtype is torch.float32
         and A.dim() >= 2
@@ -327,7 +533,6 @@ def nuclear_norm(A: torch.Tensor, keepdim: bool = False) -> torch.Tensor:
         and max(A.shape[-2:]) <= MAX_ROWS
         and min(A.shape[-2:]) % _block_for(max(A.shape[-2:])) == 0
     ):
-        logger.debug("GEMS_KUNLUNXIN NUCLEAR_NORM blocked")
         m, n = A.shape[-2:]
         a = A.contiguous().reshape(-1, m, n)
         s = _blocked_svals(a, m, n)
