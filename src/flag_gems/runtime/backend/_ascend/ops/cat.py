@@ -160,7 +160,9 @@ def cat(
     from flag_gems.ops.cat import _needs_graph_op
     from flag_gems.ops.cat import cat as _generic_cat
 
-    if _needs_graph_op(tuple(A)):
+    if _needs_graph_op(tuple(A)) or (
+        torch.is_grad_enabled() and any(x.requires_grad for x in A)
+    ):
         return _generic_cat(A, dim)
     return _cat_impl(A, dim)
 
