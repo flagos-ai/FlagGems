@@ -9,7 +9,9 @@ bin-release/
 __pycache__/
 .vscode/
 .DS_Store
-.claude/
+.claude/*
+!.claude/skills
+!.claude/skills/**
 
 # Python venv directory
 .venv
@@ -40,3 +42,13 @@ tests/*.json
 
 # Generated benchmark data (lives in gh-pages only)
 docs/benchmark/
+
+# Local outputs from FlagTune
+/flagtune*/
+
+# Packaging build outputs (packaging/{debian,rpm} helpers)
+debian-packages/
+rpm-packages/
+
+# flag_gems test-run artifacts
+log/

@@ -35,6 +35,8 @@ class VendorDescriptor:
     fp64_enabled: bool = True
     bf16_enabled: bool = True
     int64_enabled: bool = True
+    fp8_enabled: bool = True
+    complex_enabled: bool = True
     tle_enabled: bool = False
 
 
@@ -62,10 +64,29 @@ def get_tune_config(vendor_name=None, file_mode="r", file_path=None):
     return config
 
 
+def declared_exports(*modules):
+    """Names a backend package declares as its API through ``__all__``.
+
+    ``__all__ = ["*"]`` declares nothing. ``conf/operators.yaml`` and
+    ``conf/deprecated_operators.yaml`` list the allowed names and CI
+    (tools/ci_checks/check_exported_symbols.py) enforces it.
+    """
+    names = set()
+    for module in modules:
+        for name in getattr(module, "__all__", None) or ():
+            if isinstance(name, str) and name != "*":
+                names.add(name)
+    return names
+
+
 class BackendEventBase:
     def __init__(self): ...
 
     def get_ops(self): ...
+
+    def get_declared_names(self):
+        """Names this event may add to flag_gems that flag_gems does not export."""
+        return set()
 
     def is_available(self): ...
 

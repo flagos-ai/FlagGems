@@ -13,16 +13,31 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.std_mean import _normalize_dims, std_mean_correction
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 
 logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def welford_combine(mean_x, count_x, M_x, mean_y, count_y, M_y):
+    # Numerically stable parallel-Welford (Chan) merge: the M2 update uses the
+    # difference of means, so it does not lose precision when the data mean is
+    # far from zero.
+    count = count_x + count_y
+    _count = tl.maximum(count, 1.0)
+    delta = mean_y - mean_x
+    mean = mean_x + delta * count_y / _count
+    M = M_x + M_y + delta * delta * count_x * count_y / _count
+    return mean, count, M
 
 
 @triton.jit
@@ -127,41 +142,41 @@ def _std_dim_kernel_inner(
     ONE_TILE_PER_CTA: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
+    row = X + pid_m * N
 
-    # Pass 1: compute mean
     if ONE_TILE_PER_CTA:
+        # The whole row fits in one tile: load once, reuse for mean and M2.
         n_offsets = tl.arange(0, TILE_N)
         mask = n_offsets < N
-        x = tl.load(X + pid_m * N + n_offsets, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(row + n_offsets, mask=mask, other=0.0).to(tl.float32)
         mean = tl.sum(x, axis=0) / N
-    else:
-        sum_acc = tl.zeros((TILE_N,), dtype=tl.float32)
-        for start_n in range(0, N, TILE_N):
-            n_offsets = start_n + tl.arange(0, TILE_N)
-            mask = n_offsets < N
-            x = tl.load(X + pid_m * N + n_offsets, mask=mask, other=0.0).to(tl.float32)
-            sum_acc += x
-        mean = tl.sum(sum_acc, axis=0) / N
-
-    # Pass 2: compute sum of squared deviations
-    if ONE_TILE_PER_CTA:
-        n_offsets = tl.arange(0, TILE_N)
-        mask = n_offsets < N
-        x = tl.load(X + pid_m * N + n_offsets, mask=mask, other=0.0).to(tl.float32)
         diff = x - mean
-        sq_sum = tl.sum(tl.where(mask, diff * diff, 0.0), axis=0)
+        m2 = tl.sum(tl.where(mask, diff * diff, 0.0), axis=0)
     else:
-        sq_acc = tl.zeros((TILE_N,), dtype=tl.float32)
+        # Single-read Welford. The old code read the whole row twice (once for
+        # the mean, once for the squared deviations), doubling global-memory
+        # traffic, which dominated the runtime on large rows. Here each lane
+        # streams a running (count, mean, M2) over its own elements with no
+        # cross-lane reduction inside the loop, and the lanes are merged once at
+        # the end with a numerically stable Chan combine.
+        count_acc = tl.zeros((TILE_N,), dtype=tl.float32)
+        mean_acc = tl.zeros((TILE_N,), dtype=tl.float32)
+        m2_acc = tl.zeros((TILE_N,), dtype=tl.float32)
         for start_n in range(0, N, TILE_N):
             n_offsets = start_n + tl.arange(0, TILE_N)
             mask = n_offsets < N
-            x = tl.load(X + pid_m * N + n_offsets, mask=mask, other=0.0).to(tl.float32)
-            diff = x - mean
-            sq_acc += tl.where(mask, diff * diff, 0.0)
-        sq_sum = tl.sum(sq_acc, axis=0)
+            x = tl.load(row + n_offsets, mask=mask, other=0.0).to(tl.float32)
+            new_count = count_acc + mask.to(tl.float32)
+            delta = x - mean_acc
+            mean_acc += tl.where(mask, delta / tl.maximum(new_count, 1.0), 0.0)
+            m2_acc += tl.where(mask, delta * (x - mean_acc), 0.0)
+            count_acc = new_count
+        _mean, _count, m2 = tl.reduce(
+            (mean_acc, count_acc, m2_acc), axis=0, combine_fn=welford_combine
+        )
 
     denom = N - correction
-    var = sq_sum / tl.maximum(denom, 1e-12)
+    var = m2 / tl.maximum(denom, 1e-12)
     std_dev = tl.sqrt(tl.maximum(var, 0.0))
     tl.store(Out + pid_m, std_dev.to(Out.dtype.element_ty), mask=pid_m < M)
 
@@ -184,56 +199,261 @@ def _std_dim_kernel_non_inner(
     pid_k = tl.program_id(1)
     k_offsets = pid_k * TILE_K + tl.arange(0, TILE_K)[None, :]
 
-    # Pass 1: compute mean
     if ONE_TILE_PER_CTA:
+        # The whole reduced dim fits in one tile: load once, reuse for mean/M2.
         n_offsets = tl.arange(0, TILE_N)[:, None]
         mask = (n_offsets < N) & (k_offsets < K)
         offsets = pid_m * N * K + n_offsets * K + k_offsets
         x = tl.load(X + offsets, mask=mask, other=0.0).to(tl.float32)
         mean = tl.sum(x, axis=0, keep_dims=True) / N
-    else:
-        sum_acc = tl.zeros((TILE_N, TILE_K), dtype=tl.float32)
-        for start_n in range(0, N, TILE_N):
-            n_offsets = start_n + tl.arange(0, TILE_N)[:, None]
-            mask = (n_offsets < N) & (k_offsets < K)
-            offsets = pid_m * N * K + n_offsets * K + k_offsets
-            x = tl.load(X + offsets, mask=mask, other=0.0).to(tl.float32)
-            sum_acc += x
-        mean = tl.sum(sum_acc, axis=0, keep_dims=True) / N
-
-    # Pass 2: compute sum of squared deviations
-    if ONE_TILE_PER_CTA:
-        n_offsets = tl.arange(0, TILE_N)[:, None]
-        mask = (n_offsets < N) & (k_offsets < K)
-        offsets = pid_m * N * K + n_offsets * K + k_offsets
-        x = tl.load(X + offsets, mask=mask, other=0.0).to(tl.float32)
         diff = x - mean
-        sq_sum = tl.sum(tl.where(mask, diff * diff, 0.0), axis=0, keep_dims=True)
+        m2 = tl.sum(tl.where(mask, diff * diff, 0.0), axis=0, keep_dims=True)
     else:
-        sq_acc = tl.zeros((TILE_N, TILE_K), dtype=tl.float32)
+        # Single-read Welford (see the inner kernel). Each (n_lane, k) slot
+        # streams a running (count, mean, M2) with no cross-lane reduction in
+        # the loop; the n lanes are merged once at the end with the stable Chan
+        # combine.
+        count_acc = tl.zeros((TILE_N, TILE_K), dtype=tl.float32)
+        mean_acc = tl.zeros((TILE_N, TILE_K), dtype=tl.float32)
+        m2_acc = tl.zeros((TILE_N, TILE_K), dtype=tl.float32)
         for start_n in range(0, N, TILE_N):
             n_offsets = start_n + tl.arange(0, TILE_N)[:, None]
             mask = (n_offsets < N) & (k_offsets < K)
             offsets = pid_m * N * K + n_offsets * K + k_offsets
             x = tl.load(X + offsets, mask=mask, other=0.0).to(tl.float32)
-            diff = x - mean
-            sq_acc += tl.where(mask, diff * diff, 0.0)
-        sq_sum = tl.sum(sq_acc, axis=0, keep_dims=True)
+            new_count = count_acc + mask.to(tl.float32)
+            delta = x - mean_acc
+            mean_acc += tl.where(mask, delta / tl.maximum(new_count, 1.0), 0.0)
+            m2_acc += tl.where(mask, delta * (x - mean_acc), 0.0)
+            count_acc = new_count
+        _mean, _count, m2 = tl.reduce(
+            (mean_acc, count_acc, m2_acc),
+            axis=0,
+            combine_fn=welford_combine,
+            keep_dims=True,
+        )
 
     denom = N - correction
-    var = sq_sum / tl.maximum(denom, 1e-12)
+    var = m2 / tl.maximum(denom, 1e-12)
     std_dev = tl.sqrt(tl.maximum(var, 0.0))
     out_offsets = pid_m * K + k_offsets
     tl.store(Out + out_offsets, std_dev.to(Out.dtype.element_ty), mask=k_offsets < K)
 
 
+@triton.jit
+def _std_backward_kernel(
+    x,
+    mean,
+    std,
+    grad_std,
+    grad_mean,
+    out,
+    denominator,
+    count,
+    SHAPE: tl.constexpr,
+    size,
+    INNER_SIZE: tl.constexpr,
+    X_STRIDE: tl.constexpr,
+    MEAN_STRIDE: tl.constexpr,
+    STD_STRIDE: tl.constexpr,
+    GRAD_STD_STRIDE: tl.constexpr,
+    GRAD_MEAN_STRIDE: tl.constexpr,
+    HAS_GRAD_STD: tl.constexpr,
+    HAS_GRAD_MEAN: tl.constexpr,
+    NATIVE_EMPTY_DIM_CORRECTION_ONE: tl.constexpr,
+    ZERO_STD_GRAD: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < size
+    x_offset = tl.full((BLOCK,), 0, tl.int64)
+    mean_offset = tl.full((BLOCK,), 0, tl.int64)
+    std_offset = tl.full((BLOCK,), 0, tl.int64)
+    grad_std_offset = tl.full((BLOCK,), 0, tl.int64)
+    grad_mean_offset = tl.full((BLOCK,), 0, tl.int64)
+    for i in tl.static_range(len(SHAPE)):
+        coordinate = (offsets // INNER_SIZE[i]) % SHAPE[i]
+        x_offset += coordinate * X_STRIDE[i]
+        mean_offset += coordinate * MEAN_STRIDE[i]
+        std_offset += coordinate * STD_STRIDE[i]
+        grad_std_offset += coordinate * GRAD_STD_STRIDE[i]
+        grad_mean_offset += coordinate * GRAD_MEAN_STRIDE[i]
+    x_value = tl.load(x + x_offset, mask=mask, other=0)
+    compute_dtype = tl.float64 if x.dtype.element_ty == tl.float64 else tl.float32
+    result = tl.full((BLOCK,), 0.0, compute_dtype)
+    if HAS_GRAD_MEAN:
+        grad_mean_value = tl.load(grad_mean + grad_mean_offset, mask=mask, other=0)
+        result += grad_mean_value.to(compute_dtype) / count
+    if HAS_GRAD_STD:
+        mean_value = tl.load(mean + mean_offset, mask=mask, other=0)
+        grad_std_value = tl.load(grad_std + grad_std_offset, mask=mask, other=0)
+        delta = x_value.to(compute_dtype) - mean_value.to(compute_dtype)
+        if NATIVE_EMPTY_DIM_CORRECTION_ONE:
+            std_part = tl.where(
+                delta == 0,
+                float("nan"),
+                tl.where(delta > 0, float("inf"), -float("inf"))
+                * grad_std_value.to(compute_dtype),
+            )
+        else:
+            std_value = tl.load(std + std_offset, mask=mask, other=0)
+            if ZERO_STD_GRAD:
+                std_part = tl.where(
+                    std_value == std_value,
+                    tl.full((BLOCK,), 0.0, compute_dtype),
+                    float("nan"),
+                )
+            else:
+                std_part = (
+                    grad_std_value.to(compute_dtype)
+                    * delta
+                    / (denominator * std_value.to(compute_dtype))
+                )
+                std_part = tl.where(std_value == 0, 0.0, std_part)
+        result += std_part
+    tl.store(out + offsets, result, mask=mask)
+
+
+def _std_backward_impl(
+    x,
+    mean,
+    std,
+    grad_std,
+    grad_mean,
+    keep_shape,
+    denominator,
+    count,
+    native_empty_dim_correction_one=False,
+    zero_std_grad=False,
+):
+    mean = mean.reshape(keep_shape)
+    std = std.reshape(keep_shape)
+    shape = tuple(x.shape)
+    input_shape = shape
+    is_complex = x.is_complex()
+    if is_complex:
+        x = torch.view_as_real(x)
+        mean = torch.view_as_real(mean)
+        std = std.unsqueeze(-1)
+        shape = shape + (2,)
+    expanded_shape = input_shape + ((2,) if is_complex else ())
+    mean = mean.expand(expanded_shape)
+    std = std.expand(expanded_shape)
+    if grad_std is not None:
+        grad_std = grad_std.reshape(keep_shape)
+        if is_complex:
+            grad_std = grad_std.unsqueeze(-1)
+        grad_std = grad_std.expand(expanded_shape)
+    if grad_mean is not None:
+        grad_mean = grad_mean.reshape(keep_shape)
+        if is_complex:
+            grad_mean = torch.view_as_real(grad_mean)
+        grad_mean = grad_mean.expand(expanded_shape)
+    grad = torch.empty(shape, dtype=x.dtype, device=x.device)
+    if grad.numel():
+        inner_size = tuple(math.prod(shape[i + 1 :]) for i in range(len(shape)))
+        _std_backward_kernel[(triton.cdiv(grad.numel(), 256),)](
+            x,
+            mean,
+            std,
+            grad_std,
+            grad_mean,
+            grad,
+            denominator,
+            count,
+            SHAPE=shape,
+            size=grad.numel(),
+            INNER_SIZE=inner_size,
+            X_STRIDE=tuple(x.stride()),
+            MEAN_STRIDE=tuple(mean.stride()),
+            STD_STRIDE=tuple(std.stride()),
+            GRAD_STD_STRIDE=(
+                tuple(grad_std.stride()) if grad_std is not None else (0,) * len(shape)
+            ),
+            GRAD_MEAN_STRIDE=(
+                tuple(grad_mean.stride())
+                if grad_mean is not None
+                else (0,) * len(shape)
+            ),
+            HAS_GRAD_STD=grad_std is not None,
+            HAS_GRAD_MEAN=grad_mean is not None,
+            NATIVE_EMPTY_DIM_CORRECTION_ONE=native_empty_dim_correction_one,
+            ZERO_STD_GRAD=zero_std_grad,
+            BLOCK=256,
+        )
+    if is_complex:
+        grad = torch.view_as_complex(grad)
+    return grad
+
+
+class _Std(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, dim, correction, keepdim):
+        dims = _normalize_dims(dim, x.ndim)
+        n = 1
+        for d in dims:
+            n *= x.shape[d]
+        effective_correction = 1.0 if correction is None else correction
+        ctx.denominator = max(0.0, n - effective_correction)
+        # ATen's empty-dim backward uses 1 - correction as the denominator
+        # (with correction=0 treated as 1), rather than N - correction.
+        if isinstance(dim, (tuple, list)) and len(dim) == 0:
+            ctx.denominator = (
+                1.0 if effective_correction == 0 else 1.0 - effective_correction
+            )
+        ctx.keep_shape = [1 if d in dims else size for d, size in enumerate(x.shape)]
+        ctx.native_empty_dim_correction_one = (
+            isinstance(dim, (tuple, list))
+            and len(dim) == 0
+            and effective_correction == 1.0
+        )
+        ctx.zero_std_grad = (
+            dim is not None
+            and not (isinstance(dim, (tuple, list)) and len(dim) == 0)
+            and dims[-1] == x.ndim - 1
+            and n - effective_correction <= 0
+        )
+        std, mean = std_mean_correction(x, dims, correction=correction, keepdim=keepdim)
+        ctx.save_for_backward(x, mean, std)
+        return std
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        x, mean, std = ctx.saved_tensors
+        grad = _std_backward_impl(
+            x,
+            mean,
+            std,
+            grad_output,
+            None,
+            ctx.keep_shape,
+            ctx.denominator,
+            1,
+            native_empty_dim_correction_one=ctx.native_empty_dim_correction_one,
+            zero_std_grad=ctx.zero_std_grad,
+        )
+        return grad, None, None, None
+
+
 def std(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS STD")
+    if torch.is_grad_enabled() and x.requires_grad:
+        return _Std.apply(x, dim, correction, keepdim)
+    return _std_impl(x, dim=dim, correction=correction, keepdim=keepdim)
+
+
+def _std_impl(x, dim=None, *, correction=None, keepdim=False):
     effective_correction = 1.0 if correction is None else float(correction)
     original_shape = x.shape
     input_ndim = x.ndim
 
-    if dim is None:
+    dims = _normalize_dims(dim, input_ndim)
+    N = 1
+    for d in dims:
+        N *= x.shape[d]
+    if N == 0 or N - effective_correction <= 0:
+        return std_mean_correction(x, dims, correction=correction, keepdim=keepdim)[0]
+    if dim is None or (isinstance(dim, (tuple, list)) and not dim) or input_ndim == 0:
         N = x.numel()
         if N == 0 or N - effective_correction <= 0:
             return torch.full([], float("nan"), device=x.device, dtype=x.dtype)
@@ -263,11 +483,7 @@ def std(x, dim=None, *, correction=None, keepdim=False):
         return out.view([1] * input_ndim) if keepdim else out
 
     else:
-        if isinstance(dim, int):
-            dim_list = [dim]
-        else:
-            dim_list = list(dim)
-        dim_list_normalized = [d % input_ndim for d in dim_list]
+        dim_list_normalized = dims
 
         if len(dim_list_normalized) == 1:
             dim0 = dim_list_normalized[0]

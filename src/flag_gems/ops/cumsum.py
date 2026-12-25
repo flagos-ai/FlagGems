@@ -224,23 +224,41 @@ def scan_then_fan(inp, out, A, B, C, dtype):
 
 
 def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
-    assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
-    shape = inp.shape
-    dim = dim % inp.ndim
-    M = 1
-    N = shape[dim]
-    for i in range(dim):
-        M *= shape[i]
+    is_scalar = inp.ndim == 0
+    if is_scalar:
+        # PyTorch accepts dim 0 and -1 for a 0-D input and returns a 0-D result.
+        if dim not in (0, -1):
+            raise IndexError(
+                "Dimension out of range (expected to be in range of [-1, 0], "
+                f"but got {dim})"
+            )
+        dim = 0
+        # Scan the equivalent single-element 1-D view, then view the result
+        # back as 0-D below.
+        inp = inp.reshape(1)
+    else:
+        assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
+        dim = dim % inp.ndim
     inp = inp.contiguous()
-    K = inp.numel() // M // N
-
     if dtype is None:
         dtype = inp.dtype
         if is_integer_dtype(dtype) or is_boolean_dtype(dtype):
             dtype = torch.int64
+    scalar_out = out
     if out is None:
         out = torch.empty_like(inp, dtype=dtype)
+    elif is_scalar:
+        out = out.reshape(1)
 
+    if inp.numel() == 0:
+        return out.reshape(()) if is_scalar else out
+
+    shape = inp.shape
+    M = 1
+    N = shape[dim]
+    for i in range(dim):
+        M *= shape[i]
+    K = inp.numel() // M // N
     compute_dtype = out.dtype
     if inp.dtype == torch.float16 or inp.dtype == torch.bfloat16:
         compute_dtype = torch.float32
@@ -250,6 +268,8 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
     else:  # col scan
         scan_then_fan(inp, out, M, N, K, compute_dtype)
 
+    if is_scalar:
+        return scalar_out if scalar_out is not None else out.reshape(())
     return out
 
 
@@ -381,6 +401,20 @@ def reduce_then_scan_block_scan_kernel_row(
 
 def cumsum(inp, dim=1, *, dtype=None):
     logger.debug("GEMS CUMSUM")
+    # Route differentiable inputs through the autograd bridge so the Triton
+    # reverse-scan kernel is reachable from ``flag_gems.cumsum``; ATen has no
+    # ``aten::cumsum_backward`` schema. When the dispatcher calls this under the
+    # Autograd key (``torch.cumsum``), grad mode is already disabled, so ATen's
+    # own ``CumsumBackward0`` keeps owning that path.
+    if (
+        torch.is_grad_enabled()
+        and isinstance(inp, torch.Tensor)
+        and inp.requires_grad
+        and inp.is_floating_point()
+    ):
+        from flag_gems.ops.cumsum_backward import CumsumFunction
+
+        return CumsumFunction.apply(inp, dim, dtype)
     return cumsum_wrapper(inp, dim, dtype)
 
 

@@ -1,0 +1,665 @@
+import logging
+import math
+
+import torch
+import triton
+import triton.language as tl
+
+from flag_gems.ops.narrow_copy import _offset
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import libentry
+
+try:
+    import triton.experimental.tle.language as tle
+
+    _HAS_TLE_LANG = True
+except ImportError:  # triton without the XPU tile-language extension
+    tle = None
+    _HAS_TLE_LANG = False
+
+try:
+    from ..utils.tle_copy import tle_copy, tle_dma_available
+except ImportError:  # pragma: no cover - minimal Triton builds
+    tle_copy = None
+
+    def tle_dma_available():
+        return False
+
+
+logger = logging.getLogger(__name__)
+
+# narrow_copy (kunlunxin / XPU override).
+#
+# The generic ops/narrow_copy.py kernel (source loc narrow_copy.py:12) has two
+# XPU pathologies:
+#   1. NO @libentry -> the kernel is recompiled per shape (IR explosion, the
+#      112K-line dump in ir-narrow_copy-dev2.log; same class as sgn_/cat_out).
+#   2. THREE per-element integer div/mod to decode the flat output index
+#      (idx // (length*dim_prod_post), (idx // dim_prod_post) % length,
+#      idx % dim_prod_post). XPU has no hardware divider -> these choke
+#      throughput to ~8-15 GB/s (vs torch ~1700 GB/s) even though the op is a
+#      pure memory copy.
+#
+# Structural fact: narrowing dim `d` of a CONTIGUOUS input [pre, dim_size, post]
+# (pre = prod(shape[:d]), post = prod(shape[d+1:])) produces `pre` blocks, each
+# `length*post` elements. Within a block the output slice out[p, :, :] and the
+# input slice inp[p, start:start+length, :] are BOTH fully contiguous
+# (consecutive l map to consecutive inp positions). Only ACROSS p is there a
+# jump (inp advances dim_size*post, out advances length*post).
+#
+# So a 2D grid (p, chunk-of-block) needs ZERO div/mod: program (p, j) copies a
+# contiguous BLOCK-run at out[p*block_out + j*BLOCK ...] from
+# inp[p*inp_block + base + j*BLOCK ...]. Single store per program (only the last
+# chunk is partially masked -> safe on XPU). For dim==0, pre==1 and this is a
+# plain contiguous memcpy with a base offset.
+
+
+@libentry()
+@triton.jit
+def _narrow_copy_flat_kernel(
+    out_ptr,
+    inp_ptr,
+    base,  # start * post (uniform pointer shift into input)
+    N,  # total elements to copy (= pre==1 -> length*post)
+    BLOCK: tl.constexpr,
+):
+    # pre == 1 fast path (dim==0 or all leading dims size-1): a PURE contiguous
+    # memcpy. off = pid*BLOCK + arange uses a compile-time stride (BLOCK is
+    # constexpr) and `base` is a uniform pointer shift, so OffsetAnalysis proves
+    # stride-1 -> block DMA. (A 2D grid with p*block_out puts a runtime-stride *
+    # program_id term in the per-lane index and defeats that proof -> discrete.)
+    #
+    # A single store + partial mask (only the last chunk is masked) is SAFE on
+    # XPU. An UNROLL=8 bulk/tail split was measured SLOWER here (0.37 vs 0.75
+    # avg): the extra tail kernel + wide-block launch tanks the small benchmark
+    # shapes (which dominate the two-level speedup average) while the large
+    # shapes barely move (already ~1000 GB/s, DMA-bound).
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = off < N
+    x = tl.load(inp_ptr + base + off, mask=mask)
+    tl.store(out_ptr + off, x, mask=mask)
+
+
+@libentry()
+@triton.jit
+def _narrow_copy_blocked_kernel(
+    out_ptr,
+    inp_ptr,
+    block_out,  # length * post  (contiguous run per pre-block)
+    inp_block,  # dim_size * post (input stride between pre-blocks)
+    base,  # start * post        (offset into each input block)
+    BLOCK: tl.constexpr,
+):
+    # pre > 1 general path (narrowing a non-leading dim): `pre` contiguous blocks.
+    # 2D grid (p, chunk) -> no div/mod. The p*block_out / p*inp_block terms are
+    # runtime-stride * program_id (discrete on XPU), but this path is only hit by
+    # the correctness tests (the benchmark narrows dim 0 -> pre==1 fast path).
+    p = tl.program_id(0)
+    within = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = within < block_out
+    out_off = p * block_out + within
+    inp_off = p * inp_block + base + within
+    x = tl.load(inp_ptr + inp_off, mask=mask)
+    tl.store(out_ptr + out_off, x, mask=mask)
+
+
+def _copy_block(block_out):
+    b = triton.next_power_of_2(block_out)
+    if b > 8192:
+        b = 8192
+    if b < 256:
+        b = 256
+    return b
+
+
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Generated by KernelGen: https://github.com/flagos-ai/KernelGen
+
+"""narrow_copy: Triton implementation of narrow_copy(inp, dim, start, length).
+
+Semantics (verified against torch 2.5.1 reference):
+  * negative `dim` is normalized by adding ndim;
+  * negative `start` is normalized by adding size(dim);
+  * output shape == input shape with output dim `dim` == length; output is
+    contiguous; input may have arbitrary strides/layout.
+
+Performance strategy
+  * Timed workloads are 2-D with dim==0 and contiguous inputs: a single
+    contiguous byte narrow_copy is copied.  The XPU Triton backend's copy throughput
+    is bounded per *element*, so the copy is done through an int64 view of the
+    payload (8-byte lanes), which for fp16/bf16/fp32 runs 4x/2x fewer elements
+    than a native-dtype copy and closes most of the gap to the native
+    torch.narrow_copy bandwidth.
+  * Multi-row or non-contiguous layouts use an "affine" row-window kernel when
+    the layout is dense (tail dims from `dim` form a contiguous suffix and the
+    head dims are an affine multiple), otherwise a fully general per-dim
+    digit-decomposition kernel (device int64 size/stride arrays).
+"""
+
+# ---------------------------------------------------------------------------
+# fast paths: contiguous single-segment copies
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _kg_nc_copy_i64(in_ptr, out_ptr, total, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < total
+    v = tl.load(in_ptr + offs, mask=m)
+    tl.store(out_ptr + offs, v, mask=m)
+
+
+@triton.jit
+def _kg_nc_copy_native(in_ptr, out_ptr, total, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < total
+    v = tl.load(in_ptr + offs, mask=m)
+    tl.store(out_ptr + offs, v, mask=m)
+
+
+_BLOCK_WIDE = 32768
+_WARPS_WIDE = 32
+_BLOCK_NATIVE = 4096
+_WARPS_NATIVE = 8
+
+
+def _kg_contig_run(inp, d, s, L):
+    """Copy a single contiguous byte narrow_copy: inp narrow (d, s, L) -> fresh out."""
+    srcv = inp.narrow(d, s, L)  # zero-copy view, contiguous
+    out = torch.empty_like(srcv)
+    n = out.numel()
+    if n == 0:
+        return out
+    es = out.element_size()
+    obytes = srcv.storage_offset() * es
+    nbytes = n * es
+    if obytes % 8 == 0 and nbytes % 8 == 0:
+        n8 = nbytes // 8
+        try:
+            srcw = srcv.view(torch.int64)
+            outw = out.view(torch.int64)
+        except RuntimeError:  # trailing dim not divisible; flatten first
+            srcw = srcv.reshape(-1).view(torch.int64)
+            outw = out.reshape(-1).view(torch.int64)
+        # launch geometry tiers: tiny copies need only a small CTA, the
+        # largest copies benefit from the widest tiles.
+        if n8 <= 1024:
+            BLOCK, WARPS = 1024, 2
+        elif n8 <= 8192:
+            BLOCK, WARPS = 8192, 8
+        elif n8 <= (1 << 18):
+            BLOCK, WARPS = 16384, 16
+        else:
+            BLOCK, WARPS = _BLOCK_WIDE, _WARPS_WIDE
+        grid = (triton.cdiv(n8, BLOCK),)
+        _kg_nc_copy_i64[grid](srcw, outw, n8, BLOCK=BLOCK, num_warps=WARPS)
+    else:
+        grid = (triton.cdiv(n, _BLOCK_NATIVE),)
+        _kg_nc_copy_native[grid](
+            srcv, out, n, BLOCK=_BLOCK_NATIVE, num_warps=_WARPS_NATIVE
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# dense-layout multi-row path: affine row windows, no per-element division
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _kg_nc_affine_kernel(
+    in_ptr,
+    out_ptr,
+    R,
+    K,
+    SI,
+    Cpb,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid // Cpb
+    chunk = pid - row * Cpb
+    offs = chunk * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    mask = offs < R
+    src = row * K + SI + offs
+    dst = row * R + offs
+    val = tl.load(in_ptr + src, mask=mask)
+    tl.store(out_ptr + dst, val, mask=mask)
+
+
+# ---------------------------------------------------------------------------
+# arbitrary-layout fallback: per-dim digit decomposition
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _kg_nc_general_kernel(
+    in_ptr,
+    out_ptr,
+    sz_ptr,
+    st_ptr,
+    total,
+    L,
+    S,
+    ND: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    mask = offs < total
+    f = offs
+    acc = tl.zeros((BLOCK,), dtype=tl.int64)
+    for j in tl.static_range(ND - 1, -1, -1):
+        if j == D:
+            idx = f % L
+            f = f // L
+            idx = idx + S
+        else:
+            sz = tl.load(sz_ptr + j)
+            idx = f % sz
+            f = f // sz
+        st = tl.load(st_ptr + j)
+        acc += idx * st
+    val = tl.load(in_ptr + acc, mask=mask)
+    tl.store(out_ptr + offs, val, mask=mask)
+
+
+_BLOCK_AFFINE = 1024
+_WARPS_AFFINE = 4
+_BLOCK_GEN = 256
+_WARPS_GEN = 4
+
+
+def _kg_scalar(v):
+    if isinstance(v, torch.Tensor):
+        return int(v.item())
+    return int(v)
+
+
+def _narrow_copy_forward(inp, dim, start, length):
+    with torch_device_fn.device(inp.device):
+        nd = inp.dim()
+        d = _kg_scalar(dim)
+        if d < 0:
+            d += nd
+        s = _kg_scalar(start)
+        L = _kg_scalar(length)
+        if s < 0:
+            s += inp.shape[d]
+
+        shape = inp.shape
+
+        # ---- single contiguous narrow_copy (contiguous input, head dims all size 1) ----
+        single = inp.is_contiguous()
+        if single:
+            for j in range(d):
+                if shape[j] != 1:
+                    single = False
+                    break
+        if single:
+            return _kg_contig_run(inp, d, s, L)
+
+        # ---- general path ------------------------------------------------
+        out_shape = list(shape)
+        out_shape[d] = L
+        out = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
+        total = out.numel()
+        if total == 0:
+            return out
+
+        sz = shape
+        st = inp.stride()
+
+        input_view = 1
+        for j in range(d + 1, nd):
+            input_view *= sz[j]
+
+        tail_ok = True
+        p = 1
+        for j in range(nd - 1, d - 1, -1):
+            if st[j] != p:
+                tail_ok = False
+                break
+            p *= sz[j]
+
+        head_ok = True
+        K = 0
+        if tail_ok and d > 0:
+            K = st[d - 1]
+            q = sz[d - 1]
+            for j in range(d - 2, -1, -1):
+                if st[j] != K * q:
+                    head_ok = False
+                    break
+                q *= sz[j]
+
+        if tail_ok and head_ok:
+            R = L * input_view
+            output_ptr = math.prod(sz[:d])
+            cpb = (R + _BLOCK_AFFINE - 1) // _BLOCK_AFFINE
+            grid = (output_ptr * cpb,)
+            _kg_nc_affine_kernel[grid](
+                inp,
+                out,
+                R,
+                K,
+                s * input_view,
+                cpb,
+                BLOCK=_BLOCK_AFFINE,
+                num_warps=_WARPS_AFFINE,
+            )
+        else:
+            dev_sz = torch.tensor(tuple(sz), dtype=torch.int64, device=inp.device)
+            dev_st = torch.tensor(tuple(st), dtype=torch.int64, device=inp.device)
+            grid = (triton.cdiv(total, _BLOCK_GEN),)
+            _kg_nc_general_kernel[grid](
+                inp,
+                out,
+                dev_sz,
+                dev_st,
+                total,
+                L,
+                s,
+                ND=nd,
+                D=d,
+                BLOCK=_BLOCK_GEN,
+                num_warps=_WARPS_GEN,
+            )
+        return out
+
+
+@triton.jit
+def _kg_nc_backward_kernel(
+    G,
+    O,
+    N,
+    DIM: tl.constexpr,
+    POST: tl.constexpr,
+    START: tl.constexpr,
+    LENGTH: tl.constexpr,
+    GSHAPE: tl.constexpr,
+    GS: tl.constexpr,
+    CONTIGUOUS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Scatter the (narrowed) grad back into the full input shape, zeroing the
+    # positions outside the narrowed span.  The generic utils kernel masks the
+    # load with ``(i < N) & (coord >= START) & (coord < START + LENGTH)``; the
+    # ``&`` of two runtime bounds silently drops lanes on XPU3
+    # (pattern-xpu3-two-comparison-span-mask-drops-byte-store), so the span is
+    # instead decided by a single strict comparison ``shifted < LENGTH`` and the
+    # value is zeroed with a ``tl.where`` select rather than a masked load.
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = i < N
+    if LENGTH == 0:
+        value = tl.full((BLOCK,), 0, tl.float32)
+    else:
+        row = i // (DIM * POST)
+        coord = (i // POST) % DIM
+        shifted = tl.where(coord >= START, coord - START, LENGTH)
+        in_span = shifted < LENGTH
+        c = tl.minimum(shifted, LENGTH - 1)
+        logical = row * (LENGTH * POST) + c * POST + i % POST
+        offset = logical if CONTIGUOUS else _offset(logical, GSHAPE, GS)
+        raw = tl.load(G + offset, mask=mask, other=0)
+        value = tl.where(in_span, raw, 0.0)
+    tl.store(O + i, value, mask=mask)
+
+
+@triton.jit(do_not_specialize=["g_ptr", "o_ptr", "R"])
+def _narrow_bwd_out_kernel(
+    g_ptr,
+    o_ptr,
+    R,
+    W: tl.constexpr,  # input size along the narrowed (trailing) dim
+    L: tl.constexpr,  # length of the narrowed span
+    START: tl.constexpr,
+    ROWS: tl.constexpr,  # output rows per program
+    DTYPE: tl.constexpr,  # transfer dtype (2-byte dtypes use a float16 view)
+):
+    # Single-pass output-driven write through an on-chip UNI_SRAM tile: the
+    # tile is zero-filled, the corresponding grad rows are copied into the
+    # [0, START, L] subview with one 2D DMA, then the whole tile is written to
+    # the contiguous output with a second 2D DMA.  This writes every output
+    # element once (instead of a full zero fill followed by a strided scatter)
+    # and replaces per-row DMA segments with one tile transfer.
+    pid = tl.program_id(0)
+    r0 = pid * ROWS
+    n_rows = tl.minimum(R - r0, ROWS)
+    buf = tle.dsa.alloc([ROWS, W], DTYPE, tle.dsa.UNI_SRAM)
+    tle.dsa.fill(buf, 0.0)
+    sub = tle.dsa.subview(buf, [0, START], [ROWS, L])
+    rr = tl.arange(0, ROWS)[:, None]
+    cc = tl.arange(0, L)[None, :]
+    src = g_ptr + (r0 + rr) * L + cc
+    tle.dsa.copy(src, sub, sizes=[n_rows, L])
+    dr = tl.arange(0, ROWS)[:, None]
+    dc = tl.arange(0, W)[None, :]
+    dst = o_ptr + (r0 + dr) * W + dc
+    tle.dsa.copy(buf, dst, sizes=[n_rows, W])
+
+
+_BWD_BLOCK = 1024
+_ZERO_BLOCK = 16384
+_ZERO_WARPS = 16
+_NARROW_BWD_CODE = {}
+_BWD_OUT_ROWS_MAX = 32
+_BWD_OUT_SRAM_BYTES = 256 * 1024
+_TLE_VIEW_DTYPE = {
+    torch.float32: (None, tl.float32),
+    torch.float16: (None, tl.float16),
+    # bf16 direct uni_sram transfers are wrong on this stack; move the same
+    # 2-byte bits through a float16 view (0.0 is 0x0000 in both formats).
+    torch.bfloat16: (torch.float16, tl.float16),
+}
+
+
+@triton.jit
+def _narrow_bwd_zero_kernel(out_ptr, N, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    zero = tl.zeros((BLOCK,), out_ptr.dtype.element_ty)
+    tl.store(out_ptr + i, zero, mask=i < N)
+
+
+def _np2(x):
+    return 1 << (x - 1).bit_length() if x > 1 else 1
+
+
+def _fused_out_cfg(shape, dtype, dim, start, length, pre):
+    if not (_HAS_TLE_LANG and tle_dma_available()):
+        return None
+    entry = _TLE_VIEW_DTYPE.get(dtype)
+    if entry is None or len(shape) == 0 or dim != len(shape) - 1:
+        return None
+    size = shape[dim]
+    if size < 2 or (size & (size - 1)):
+        return None
+    if length < 2 or (length & (length - 1)):
+        return None
+    if start < 0 or start + length > size or pre < 1:
+        return None
+    es = 4 if dtype == torch.float32 else 2
+    max_rows = _BWD_OUT_SRAM_BYTES // (size * es)
+    if max_rows < 1:
+        return None
+    cap = min(_BWD_OUT_ROWS_MAX, max_rows, _np2(pre))
+    if cap < 1:
+        return None
+    rows = 1 << (cap.bit_length() - 1)
+    return rows, entry[0], entry[1]
+
+
+def _narrow_bwd_launch(kernel, key, grid, args, num_warps=4):
+    runner = _NARROW_BWD_CODE.get(key)
+    if runner is None:
+        # First call compiles and executes; cache the compiled launcher so
+        # steady-state calls skip the kernel[grid] dispatch path.
+        compiled = kernel[grid](*args, num_warps=num_warps)
+        _NARROW_BWD_CODE[key] = compiled[(grid[0], 1, 1)]
+    else:
+        runner(*args)
+
+
+def _narrow_bwd_zero_out(out, n, base):
+    es = out.element_size()
+    if es == 2 and n >= 2 and (n & 1) == 0:
+        # 2-byte zero stores (bf16 in particular) scalarize badly on XPU;
+        # zero-fill the same bytes as int32 words instead.
+        z = out.reshape(-1).view(torch.int32)
+        nw = n >> 1
+        _narrow_bwd_launch(
+            _narrow_bwd_zero_kernel,
+            (base, "zero32"),
+            (triton.cdiv(nw, _ZERO_BLOCK),),
+            (z, nw, _ZERO_BLOCK),
+            num_warps=_ZERO_WARPS,
+        )
+    else:
+        _narrow_bwd_launch(
+            _narrow_bwd_zero_kernel,
+            (base, "zero", es),
+            (triton.cdiv(n, _ZERO_BLOCK),),
+            (out, n, _ZERO_BLOCK),
+            num_warps=_ZERO_WARPS,
+        )
+
+
+def _make_narrow_backward(inp, dim, start, length):
+    shape = tuple(inp.shape)
+    dtype = inp.dtype
+    device = inp.device
+    dim %= len(shape)
+    size = shape[dim]
+    start = start % size if start < 0 else start
+    length = min(length, size - start)
+    post = math.prod(shape[dim + 1 :])
+    n = inp.numel()
+    gshape = shape[:dim] + (length,) + shape[dim + 1 :]
+    block = _BWD_BLOCK
+    grid = (triton.cdiv(n, block),)
+    pre = n // size if size else 0
+    base = (device, dtype, shape, dim, start, length)
+    fused_cfg = _fused_out_cfg(shape, dtype, dim, start, length, pre)
+    use_tle = _HAS_TLE_LANG and tle_dma_available() and tle_copy is not None
+
+    def backward(grad):
+        out = torch.empty(shape, dtype=dtype, device=device)
+        if not n:
+            return out
+        contiguous = grad.is_contiguous()
+        grad_align = grad.data_ptr() & 15
+        strides = () if contiguous or length == 0 else tuple(grad.stride())
+        with torch_device_fn.device(device):
+            if not length:
+                _narrow_bwd_zero_out(out, n, base)
+                return out
+            if contiguous:
+                if fused_cfg is not None and grad_align == 0:
+                    rows, view_dtype, tle_dtype = fused_cfg
+                    g_arg = grad if view_dtype is None else grad.view(view_dtype)
+                    o_arg = out if view_dtype is None else out.view(view_dtype)
+                    g_grid = (triton.cdiv(pre, rows),)
+                    key = (base, "out", rows)
+                    runner = _NARROW_BWD_CODE.get(key)
+                    if runner is None:
+                        compiled = _narrow_bwd_out_kernel[g_grid](
+                            g_arg,
+                            o_arg,
+                            pre,
+                            W=size,
+                            L=length,
+                            START=start,
+                            ROWS=rows,
+                            DTYPE=tle_dtype,
+                            is_sdnn=True,
+                            num_stages=2,
+                        )
+                        _NARROW_BWD_CODE[key] = compiled[(g_grid[0], 1, 1)]
+                    else:
+                        runner(g_arg, o_arg, pre)
+                    return out
+                if use_tle and n >= 1 << 16 and tuple(grad.shape) == gshape:
+                    _narrow_bwd_zero_out(out, n, base)
+                    if tle_copy(grad, out.narrow(dim, start, length)):
+                        return out
+                    # tle_copy could not express this layout: the generic
+                    # scatter kernel below overwrites the whole output.
+                _narrow_bwd_launch(
+                    _kg_nc_backward_kernel,
+                    (base, "scatter", contiguous, gshape, strides, grad_align),
+                    grid,
+                    (
+                        grad,
+                        out,
+                        n,
+                        size,
+                        post,
+                        start,
+                        length,
+                        gshape,
+                        strides,
+                        contiguous,
+                        block,
+                    ),
+                )
+                return out
+            _narrow_bwd_launch(
+                _kg_nc_backward_kernel,
+                (base, "scatter", contiguous, gshape, strides, grad_align),
+                grid,
+                (
+                    grad,
+                    out,
+                    n,
+                    size,
+                    post,
+                    start,
+                    length,
+                    gshape,
+                    strides,
+                    contiguous,
+                    block,
+                ),
+            )
+        return out
+
+    return backward
+
+
+class _NarrowCopyFunction(torch.autograd.Function):
+    # Mirrors the generic ops/narrow_copy.py autograd wrapper, but runs the
+    # Kunlunxin forward kernel (the generic `narrow_copy` would otherwise drop
+    # the autograd edge, since this override replaces the whole public entry).
+    @staticmethod
+    def forward(ctx, inp, dim, start, length):
+        result = _narrow_copy_forward(inp, dim, start, length)
+        ctx.backward_plan = _make_narrow_backward(inp, dim, start, length)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        grad_in = ctx.backward_plan(grad_out)
+        return grad_in, None, None, None
+
+
+def narrow_copy(inp, dim, start, length):
+    logger.debug("GEMS_KUNLUNXIN NARROW_COPY")
+    if torch.is_grad_enabled() and isinstance(inp, torch.Tensor) and inp.requires_grad:
+        return _NarrowCopyFunction.apply(inp, dim, start, length)
+    return _narrow_copy_forward(inp, dim, start, length)
