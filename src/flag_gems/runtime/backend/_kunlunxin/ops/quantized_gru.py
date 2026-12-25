@@ -56,6 +56,7 @@
 #     scalar
 # Everything below the kernels is allocation / layout staging / kernel launch.
 
+import logging
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -65,6 +66,8 @@ import triton
 import triton.language as tl
 
 from ._quantized_gru_dot import _proj_dot_kernel, _rec_dot_kernel
+
+logger = logging.getLogger(__name__)
 
 _TILE = 128  # staging tile edge
 _DOT_COLS = 128  # max dot column tile (must divide 3*HP and be a power of two)
@@ -175,6 +178,32 @@ def _pad_vec_kernel(src_ptr, dst_ptr, H, HP: tl.constexpr, BLOCK: tl.constexpr):
     v = tl.load(src_ptr + g * H + tl.minimum(j, H - 1)).to(tl.float32)
     v = tl.where(m, v, 0.0)
     tl.store(dst_ptr + g * HP + j, v, mask=m)
+
+
+@triton.jit
+def _fake_quant_rows_kernel(src_ptr, dst_ptr, COLS: tl.constexpr, BLOCK: tl.constexpr):
+    """Dynamic symmetric per-row qint8 activation quantization.
+
+    A row's activations are quantized to int8 with ``scale = max|x| / 127``
+    and immediately dequantized back to fp32 so the existing fp32 dot kernels
+    consume the same values an int8 projection would.  This preserves the
+    dynamic activation quantization of ``torch.quantized_gru``; feeding raw
+    fp32 activations to dequantized weights is not equivalent when a row has a
+    wide dynamic range.
+    """
+    row = tl.program_id(0)
+    offs = tl.arange(0, BLOCK)
+    m = offs < COLS
+    # clamp the load index: masked loads still form addresses on this backend
+    v = tl.load(src_ptr + row * COLS + tl.minimum(offs, COLS - 1)).to(tl.float32)
+    v = tl.where(m, v, 0.0)
+    amax = tl.max(tl.abs(v), axis=0)
+    scale = tl.where(amax > 0.0, amax / 127.0, 1.0)
+    q = v / scale
+    # round half away from zero, matching the generic row-wise quantizer
+    q = tl.where(q >= 0.0, tl.floor(q + 0.5), tl.ceil(q - 0.5))
+    q = tl.maximum(tl.minimum(q, 127.0), -127.0)
+    tl.store(dst_ptr + row * COLS + offs, q * scale, mask=m)
 
 
 # --------------------------------------------------------------------------- #
@@ -380,13 +409,15 @@ def _gru_gate_packed_kernel(
     """Packed (ragged ``batch_sizes``) path: rows come from a lookup table, so the
     addressing is data dependent - correct first, this path is not benchmarked.
 
-    Inactive (t, b) slots read row 0 and store to the scratch row, so nothing
-    depends on masks being honoured on this backend.
+    Inactive (t, b) slots read row 0 and store to the scratch row.  Every HP
+    lane of the output staging row is written (counting the zero-padded lanes
+    past H): the following layer reads the full HP block, so leaving padding
+    lanes from an empty allocation would let stale NaNs propagate through the
+    zeroed weight padding.
     """
     b = tl.program_id(0)
     c = tl.program_id(1)
     o = c * BLOCK_HC + tl.arange(0, BLOCK_HC)
-    o_mask = o < H
     valid = b < N
     ln = tl.load(len_ptr + b, mask=valid, other=0).to(tl.int32)
     if REVERSE:
@@ -415,7 +446,10 @@ def _gru_gate_packed_kernel(
     h_old = tl.load(h_prev_ptr + b * HP + o)
     h_new = (h_old - new) * update + new
     tl.store(h_out_ptr + b * HP + o, h_new)
-    tl.store(out_ptr + st_row * OUT_STRIDE + DIR_OFF + o, h_new, mask=o_mask)
+    # unmasked over the whole power-of-two hidden tile: pad lanes are exactly
+    # zero (h_old, pre, raw, weights and biases are zero there), and writing
+    # them prevents stale NaNs from surviving in out_p for the next layer
+    tl.store(out_ptr + st_row * OUT_STRIDE + DIR_OFF + o, h_new)
 
 
 # --------------------------------------------------------------------------- #
@@ -648,6 +682,11 @@ def _run_direction(
     npp = _batch_block(N)
     h_a = torch.zeros((npp, HP), dtype=torch.float32, device=dev)
     h_b = torch.zeros((npp, HP), dtype=torch.float32, device=dev)
+    # qint8 dynamic GRU quantizes the recurrent activation on every step; h_q
+    # holds the dequantized copy fed to the matvec while the gate kernel keeps
+    # the unquantized h_a for the residual (1 - z) * n + z * h_old
+    quantized = cell.hh.quantized
+    h_q = torch.zeros((npp, HP), dtype=torch.float32, device=dev) if quantized else None
     raw = torch.empty((npp, 3 * HP), dtype=torch.float32, device=dev)
     dump_row = out_p.shape[0] - 1  # scratch row of the staging buffer
     _stage_hx_kernel[(N,)](
@@ -672,8 +711,19 @@ def _run_direction(
     gate_hc = min(HP, 256)
     gate_grid = (N, HP // gate_hc)
     for t in range(seq_len):
+        if quantized:
+            _fake_quant_rows_kernel[(N,)](
+                h_a,
+                h_q,
+                COLS=HP,
+                BLOCK=HP,
+                num_warps=4,
+            )
+            rec_src = h_q
+        else:
+            rec_src = h_a
         _rec_dot_kernel[((3 * HP) // bhc,)](
-            h_a,
+            rec_src,
             wt,
             raw,
             HP=HP,
@@ -822,6 +872,7 @@ def _run(
             raise ValueError("packed hidden-hidden weight has an invalid shape")
         if len({c.ih.quantized for c in cells}) != 1:
             raise ValueError("all directions in a layer must use the same weight dtype")
+        quantized_act = cells[0].ih.quantized
 
         if staged:
             IP = dirs * HP
@@ -836,7 +887,8 @@ def _run(
             # (the padded tail rows are only read when rows is not a multiple of
             # the row block, and then they are written by an earlier block)
             if (
-                not packed
+                not quantized_act
+                and not packed
                 and real_in == IP
                 and layer_input.is_contiguous()
                 and layer_input.dtype == torch.float32
@@ -845,6 +897,17 @@ def _run(
                 x = layer_input.view(rows, IP)
             else:
                 x = _stage_x(layer_input, rows, real_in, N, IP, packed)
+        if quantized_act:
+            # dynamic input activation quantization for the qint8 path; the
+            # qint8 weights are dequantized, so the activations must be
+            # quantized/dequantized too (padded rows and columns stay zero)
+            _fake_quant_rows_kernel[(rows,)](
+                x,
+                x,
+                COLS=IP,
+                BLOCK=_tile(IP),
+                num_warps=4,
+            )
 
         pre = torch.empty((padded_rows, 3 * HP), dtype=torch.float32, device=device)
         # one extra scratch row absorbs the stores of inactive packed (t, b)
@@ -892,6 +955,7 @@ def quantized_gru_input(
     bidirectional,
     batch_first,
 ):
+    logger.debug("GEMS_KUNLUNXIN QUANTIZED_GRU_INPUT")
     _validate(input, hx, params, has_biases, num_layers, dropout, train, bidirectional)
     if input.ndim != 3:
         raise ValueError("quantized_gru.input expects a 3-D input")
@@ -961,6 +1025,7 @@ def quantized_gru_data(
     train,
     bidirectional,
 ):
+    logger.debug("GEMS_KUNLUNXIN QUANTIZED_GRU_DATA")
     _validate(data, hx, params, has_biases, num_layers, dropout, train, bidirectional)
     if data.ndim != 2 or batch_sizes.ndim != 1:
         raise ValueError("quantized_gru.data expects packed 2-D data and batch_sizes")
