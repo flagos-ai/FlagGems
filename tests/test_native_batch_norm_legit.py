@@ -40,6 +40,12 @@ SHAPES = [
 ]
 
 
+def _expected_stats_dtype(fn, dtype):
+    if fn.__module__.startswith("flag_gems.ops."):
+        return torch.promote_types(dtype, torch.float32)
+    return dtype
+
+
 @pytest.mark.native_batch_norm_legit
 @pytest.mark.parametrize("shape", SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
@@ -103,9 +109,10 @@ def test_native_batch_norm_legit(shape, dtype, affine, training):
     utils.gems_assert_close(res_out, ref_out, dtype)
     utils.gems_assert_close(running_mean, ref_running_mean, dtype)
     utils.gems_assert_close(running_var, ref_running_var, dtype)
+    stats_dtype = _expected_stats_dtype(flag_gems._native_batch_norm_legit, dtype)
     if training:
-        utils.gems_assert_close(res_save_mean, ref_save_mean, dtype)
-        utils.gems_assert_close(res_save_var, ref_save_var, dtype)
+        utils.gems_assert_close(res_save_mean, ref_save_mean, stats_dtype)
+        utils.gems_assert_close(res_save_var, ref_save_var, stats_dtype)
 
 
 @pytest.mark.native_batch_norm_legit_no_stats
@@ -135,8 +142,13 @@ def test_native_batch_norm_legit_no_stats(shape, dtype, affine):
         inp, weight, bias, True, 0.1, 1e-5
     )
 
-    for actual, expected in zip(result, ref):
-        utils.gems_assert_close(actual, expected, dtype)
+    stats_dtype = _expected_stats_dtype(
+        flag_gems._native_batch_norm_legit_no_stats, dtype
+    )
+    for actual, expected, expected_dtype in zip(
+        result, ref, (dtype, stats_dtype, stats_dtype)
+    ):
+        utils.gems_assert_close(actual, expected, expected_dtype)
     utils.gems_assert_equal(inp, original)
 
 
@@ -545,3 +557,73 @@ def test_native_batch_norm_legit_backward_fp64():
     gems_assert_close(res_gx, ref_gx, torch.float64)
     gems_assert_close(res_gw, ref_gw, torch.float64)
     gems_assert_close(res_gb, ref_gb, torch.float64)
+
+
+@pytest.mark.native_batch_norm_legit
+@pytest.mark.native_batch_norm_legit_backward
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16, torch.float16, torch.float32, torch.float64]
+)
+def test_native_batch_norm_legit_saved_stats_and_shifted_backward(dtype):
+    if dtype == torch.float64 and not flag_gems.runtime.device.support_fp64:
+        pytest.skip("FP64 not supported")
+    if not flag_gems._native_batch_norm_legit.__module__.startswith("flag_gems.ops."):
+        pytest.skip("backend uses vendor _native_batch_norm_legit override")
+
+    device = flag_gems.device
+    stats_dtype = torch.promote_types(dtype, torch.float32)
+    rng = torch.Generator(device=device).manual_seed(920102)
+    shape = (4, 16, 32)
+    x0 = (torch.randn(shape, generator=rng, device=device) * 0.25 + 8.0).to(dtype)
+    grad_out = torch.randn(shape, generator=rng, device=device).to(dtype)
+    w0 = torch.linspace(0.75, 1.25, 16, device=device, dtype=dtype)
+    b0 = torch.linspace(-0.1, 0.1, 16, device=device, dtype=dtype)
+    rm0 = torch.zeros(16, device=device, dtype=stats_dtype)
+    rv0 = torch.ones(16, device=device, dtype=stats_dtype)
+
+    # Eval mode must also preserve accumulation dtype on saved-stat outputs.
+    _, eval_mean, eval_invstd = flag_gems._native_batch_norm_legit(
+        x0, w0, b0, rm0.clone(), rv0.clone(), False, 0.1, 1e-5
+    )
+    assert eval_mean.dtype == stats_dtype
+    assert eval_invstd.dtype == stats_dtype
+
+    x = x0.detach().clone().requires_grad_(True)
+    w = w0.detach().clone().requires_grad_(True)
+    b = b0.detach().clone().requires_grad_(True)
+    out, save_mean, save_invstd = flag_gems._native_batch_norm_legit(
+        x, w, b, rm0.clone(), rv0.clone(), True, 0.1, 1e-5
+    )
+    assert save_mean.dtype == stats_dtype
+    assert save_invstd.dtype == stats_dtype
+    dx, dw, db = torch.autograd.grad(out, (x, w, b), grad_out)
+
+    ref_args = [v.to(torch.float64).detach().requires_grad_() for v in (x0, w0, b0)]
+    ref_out = torch.nn.functional.batch_norm(
+        ref_args[0],
+        rm0.clone().to(torch.float64),
+        rv0.clone().to(torch.float64),
+        ref_args[1],
+        ref_args[2],
+        True,
+        0.1,
+        1e-5,
+    )
+    ref_dx, ref_dw, ref_db = torch.autograd.grad(
+        ref_out, ref_args, grad_out.to(torch.float64)
+    )
+    dx_rel = ((dx.double() - ref_dx).norm() / ref_dx.norm()).item()
+    dw_rel = ((dw.double() - ref_dw).norm() / ref_dw.norm()).item()
+    db_rel = ((db.double() - ref_db).norm() / ref_db.norm()).item()
+    if dtype == torch.bfloat16:
+        assert dx_rel < 0.005, f"bf16 legit dx rel L2 too high: {dx_rel:.6f}"
+        assert dw_rel < 0.008, f"bf16 legit dw rel L2 too high: {dw_rel:.6f}"
+        assert db_rel < 0.008, f"bf16 legit db rel L2 too high: {db_rel:.6f}"
+    elif dtype == torch.float16:
+        assert dx_rel < 0.0008, f"fp16 legit dx rel L2 too high: {dx_rel:.6f}"
+        assert dw_rel < 0.0015, f"fp16 legit dw rel L2 too high: {dw_rel:.6f}"
+        assert db_rel < 0.0015, f"fp16 legit db rel L2 too high: {db_rel:.6f}"
+    else:
+        assert dx_rel < 1e-4, f"{dtype} legit dx rel L2 too high: {dx_rel:.6f}"
+        assert dw_rel < 1e-4, f"{dtype} legit dw rel L2 too high: {dw_rel:.6f}"
+        assert db_rel < 1e-4, f"{dtype} legit db rel L2 too high: {db_rel:.6f}"

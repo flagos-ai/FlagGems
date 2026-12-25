@@ -207,8 +207,12 @@ def _native_batch_norm_legit_functional(
     batch_dim, feat_dim, spatial_dim = input_3d.shape
     output = torch.empty_like(input_3d)
 
-    mean = torch.empty(feat_dim, device=input.device, dtype=input.dtype)
-    inv_std = torch.empty(feat_dim, device=input.device, dtype=input.dtype)
+    # ATen keeps saved statistics in the accumulation dtype (float32 for
+    # fp16/bf16 inputs, preserving float64). Storing them in the input dtype
+    # rounds mean/inv_std before backward and degrades gradient accuracy.
+    stats_dtype = torch.promote_types(input.dtype, torch.float32)
+    mean = torch.empty(feat_dim, device=input.device, dtype=stats_dtype)
+    inv_std = torch.empty(feat_dim, device=input.device, dtype=stats_dtype)
 
     running_mean = input if running_mean is None else running_mean
     running_var = input if running_var is None else running_var
