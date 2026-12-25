@@ -11,6 +11,28 @@ if cfg.QUICK_MODE:
 else:
     FLOAT_DTYPES = utils.FLOAT_DTYPES
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
+
+def _reference_tensors(inp, indices):
+    """Reference input and index tensors for one case.
+
+    The native XPU ``aten._unsafe_index`` rejects scalar (0-d) index tensors
+    with ``[INVALID PARAMETER]: error code= 1`` (a shape assert inside the
+    vendor index kernel), so those cases build their reference on the CPU,
+    following the vendor CPU-reference pattern used by the linalg tests.
+    """
+    if IS_KUNLUNXIN and any(index is not None and index.ndim == 0 for index in indices):
+        ref_inp = inp.cpu()
+        ref_indices = [None if index is None else index.cpu() for index in indices]
+    else:
+        ref_inp = utils.to_reference(inp)
+        ref_indices = [
+            None if index is None else utils.to_reference(index) for index in indices
+        ]
+    return ref_inp, ref_indices
+
+
 # Same shape matrix as tests/test_index.py::INDEX_ACC_SHAPE.
 UNSAFE_INDEX_ACC_SHAPE = (
     ((2**28,), ((2**16,),)),
@@ -109,10 +131,17 @@ def test_unsafe_index(input_shape, indices_shape, index_dtype, dtype):
     except Exception:
         return False
 
-    ref_inp = utils.to_reference(inp)
-    ref_indices = [
-        None if index is None else utils.to_reference(index) for index in indices
-    ]
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and any(index is not None and index.ndim == 0 for index in indices)
+    ):
+        pytest.skip(
+            "enflame device aten::_unsafe_index aborts (SIGABRT) on 0-d index "
+            "tensors; the CPU reference passes the same case under --ref cpu"
+        )
+
+    ref_inp, ref_indices = _reference_tensors(inp, indices)
     try:
         ref_out = torch.ops.aten._unsafe_index(ref_inp, ref_indices)
     except (IndexError, RuntimeError):
@@ -172,8 +201,7 @@ def test_unsafe_index_with_none_and_tensor(input_shape, indices_idx, dtype):
                 )
             )
 
-    ref_inp = utils.to_reference(inp)
-    ref_indices = [utils.to_reference(x) for x in indices]
+    ref_inp, ref_indices = _reference_tensors(inp, indices)
     result_ref_ = torch.ops.aten._unsafe_index(ref_inp, ref_indices)
     result_gems_ = flag_gems.unsafe_index(inp, indices)
 
@@ -255,8 +283,7 @@ def test_unsafe_index_non_contiguous_input(dtype):
     idx = torch.randint(0, 64, (8,), device=flag_gems.device)
     indices = [idx]
 
-    ref_inp = utils.to_reference(inp)
-    ref_indices = [utils.to_reference(idx)]
+    ref_inp, ref_indices = _reference_tensors(inp, [idx])
     ref_out = torch.ops.aten._unsafe_index(ref_inp, ref_indices)
     out = flag_gems.unsafe_index(inp, indices)
 
@@ -273,8 +300,7 @@ def test_unsafe_index_non_contiguous_input_with_none(dtype):
     idx = torch.randint(0, 64, (8,), device=flag_gems.device)
     indices = [idx, None]
 
-    ref_inp = utils.to_reference(inp)
-    ref_indices = [utils.to_reference(idx), None]
+    ref_inp, ref_indices = _reference_tensors(inp, [idx, None])
     ref_out = torch.ops.aten._unsafe_index(ref_inp, ref_indices)
     out = flag_gems.unsafe_index(inp, indices)
 
@@ -285,11 +311,15 @@ def test_unsafe_index_non_contiguous_input_with_none(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32])
 def test_unsafe_index_zero_dim_index_negative(dtype):
     """A negative 0-d index wraps like a negative integer index."""
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device aten::_unsafe_index aborts (SIGABRT) on 0-d index "
+            "tensors; the CPU reference passes the same case under --ref cpu"
+        )
     inp = torch.randn((16, 16), dtype=dtype, device=flag_gems.device)
     indices = [torch.tensor(-1, device=flag_gems.device)]
 
-    ref_inp = utils.to_reference(inp)
-    ref_indices = [utils.to_reference(indices[0])]
+    ref_inp, ref_indices = _reference_tensors(inp, indices)
     ref_out = torch.ops.aten._unsafe_index(ref_inp, ref_indices)
     out = flag_gems.unsafe_index(inp, indices)
 

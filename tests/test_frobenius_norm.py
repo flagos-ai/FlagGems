@@ -43,7 +43,7 @@ def test_frobenius_norm(shape, dtype, keepdim, dim):
         pytest.skip("dim out of range for shape")
 
     ref_out = torch.ops.aten.frobenius_norm.dim(ref_inp, dim, keepdim)
-    res_out = torch.ops.aten.frobenius_norm.dim(inp, dim, keepdim)
+    res_out = flag_gems.frobenius_norm(inp, dim, keepdim)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -65,7 +65,7 @@ def test_frobenius_norm_zero_size(shape, dim):
     ref_inp = utils.to_reference(inp, True)
 
     ref_out = torch.ops.aten.frobenius_norm.dim(ref_inp, dim, False)
-    res_out = torch.ops.aten.frobenius_norm.dim(inp, dim, False)
+    res_out = flag_gems.frobenius_norm(inp, dim, False)
 
     assert res_out.shape == ref_out.shape
     utils.gems_assert_close(res_out, ref_out, torch.float32)

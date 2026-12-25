@@ -330,9 +330,19 @@ def test_index_reduce_backward(shape, dim, dtype, index_dtype, reduce, include_s
     source = _make_values(source_shape, dtype).requires_grad_(True)
     index = _make_index(4, shape[dim], index_dtype)
 
-    ref_inp = utils.to_reference(inp, upcast=True)
-    ref_source = utils.to_reference(source, upcast=True)
-    ref_index = utils.to_reference(index).to(torch.int64)
+    if flag_gems.vendor_name == "kunlunxin":
+        # Native XPU backward can hang on some shapes, and an on-device
+        # reference graph would stay linked to the KLX inputs. Use independent
+        # CPU leaves; CPU supports fp64, matching utils.to_reference(upcast=True)
+        # in --ref cpu mode.
+        ref_dtype = torch.float64
+        ref_inp = inp.detach().cpu().to(ref_dtype).requires_grad_(True)
+        ref_source = source.detach().cpu().to(ref_dtype).requires_grad_(True)
+        ref_index = index.detach().cpu().to(torch.int64)
+    else:
+        ref_inp = utils.to_reference(inp, upcast=True)
+        ref_source = utils.to_reference(source, upcast=True)
+        ref_index = utils.to_reference(index).to(torch.int64)
 
     res_out = flag_gems.index_reduce(
         inp, dim, index, source, reduce, include_self=include_self
@@ -342,7 +352,10 @@ def test_index_reduce_backward(shape, dim, dtype, index_dtype, reduce, include_s
     )
 
     out_grad = torch.randn_like(res_out)
-    ref_out_grad = utils.to_reference(out_grad, True)
+    if flag_gems.vendor_name == "kunlunxin":
+        ref_out_grad = out_grad.detach().cpu().to(ref_dtype)
+    else:
+        ref_out_grad = utils.to_reference(out_grad, True)
 
     res_grads = torch.autograd.grad(res_out, (inp, source), out_grad, allow_unused=True)
     ref_grads = torch.autograd.grad(
@@ -356,3 +369,65 @@ def test_index_reduce_backward(shape, dim, dtype, index_dtype, reduce, include_s
     )
     utils.gems_assert_close(res_dinp.to(dtype), ref_grads[0], dtype)
     utils.gems_assert_close(res_dsrc.to(dtype), ref_grads[1], dtype)
+
+
+@pytest.mark.index_reduce
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin validation regression"
+)
+@pytest.mark.parametrize("include_self", [True, False])
+@pytest.mark.parametrize("invalid_index", [-1, 3, 2**32])
+def test_index_reduce_out_of_bounds(invalid_index, include_self):
+    inp = torch.ones((2, 3), device=flag_gems.device)
+    source = torch.ones((2, 1), device=flag_gems.device)
+    index = torch.tensor([invalid_index], dtype=torch.int64, device=flag_gems.device)
+    with pytest.raises(IndexError, match="index out of range"):
+        flag_gems.index_reduce(inp, 1, index, source, "prod", include_self=include_self)
+
+
+@pytest.mark.index_reduce
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin validation regression"
+)
+@pytest.mark.parametrize(
+    "source_shape,index_shape", [((2, 2), (1,)), ((3, 1), (1,)), ((2, 1), (1, 1))]
+)
+def test_index_reduce_invalid_shapes(source_shape, index_shape):
+    inp = torch.ones((2, 3), device=flag_gems.device)
+    source = torch.ones(source_shape, device=flag_gems.device)
+    index = torch.zeros(index_shape, dtype=torch.int64, device=flag_gems.device)
+    with pytest.raises(RuntimeError):
+        flag_gems.index_reduce(inp, 1, index, source, "prod")
+
+
+@pytest.mark.index_reduce_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin out dispatch regression"
+)
+@pytest.mark.parametrize("reduce", REDUCE_MODES)
+def test_index_reduce_out_strided_buffer(reduce):
+    inp = _make_values((4, 6), torch.float32)
+    source = _make_values((4, 3), torch.float32)
+    index = _make_index(3, 6, torch.int64)
+    out = torch.empty((6, 4), device=flag_gems.device).t()
+    strides = out.stride()
+    reference = torch.index_reduce(inp.cpu(), 1, index.cpu(), source.cpu(), reduce)
+    result = flag_gems.index_reduce_out(inp, 1, index, source, reduce, out=out)
+    assert result is out
+    assert result.stride() == strides
+    utils.gems_assert_close(
+        result.cpu(), reference, dtype=torch.float32, reduce_dim=source.size(1)
+    )
+
+
+@pytest.mark.index_reduce_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin out dispatch regression"
+)
+def test_index_reduce_out_rejects_dtype():
+    inp = torch.ones((2, 3), device=flag_gems.device)
+    source = torch.ones((2, 1), device=flag_gems.device)
+    index = torch.zeros((1,), dtype=torch.int64, device=flag_gems.device)
+    out = torch.empty((2, 3), dtype=torch.int32, device=flag_gems.device)
+    with pytest.raises(RuntimeError, match="dtype"):
+        flag_gems.index_reduce_out(inp, 1, index, source, "prod", out=out)
