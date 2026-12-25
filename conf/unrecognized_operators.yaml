@@ -2162,26 +2162,6 @@ ops:
   - Tensor
   stages:
   - alpha: '5.4'
-- id: _fused_rms_norm
-  description: Implementation of aten::_fused_rms_norm, exported as flag_gems._fused_rms_norm.
-  for:
-  - _fused_rms_norm
-  labels:
-  - aten
-  kind:
-  - NeuralNetwork
-  stages:
-  - alpha: '5.4'
-- id: _fused_rms_norm_backward
-  description: Implementation of aten::_fused_rms_norm_backward, exported as flag_gems._fused_rms_norm_backward.
-  for:
-  - _fused_rms_norm_backward
-  labels:
-  - aten
-  kind:
-  - NeuralNetwork
-  stages:
-  - alpha: '5.4'
 - id: _fused_sgd_
   description: Implementation of aten::_fused_sgd_, exported as flag_gems._fused_sgd_.
   for:

@@ -223,6 +223,35 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.5'
+- id: _fused_rms_norm
+  description: Fused RMS normalization returning the normalized output and inverse
+    RMS. Previously registered as fused_rms_norm (alpha 5.4).
+  for:
+  - _fused_rms_norm
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
+- id: _fused_rms_norm_backward
+  description: 'Computes input and weight gradients for fused RMS normalization using
+    the
+
+    saved reciprocal root-mean-square values. Previously registered as
+    fused_rms_norm_backward (alpha 5.4).
+
+    '
+  for:
+  - _fused_rms_norm_backward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: _fw_primal
   description: Returns the forward-AD primal view of the input at the given level.
   for:
@@ -10171,34 +10200,6 @@ ops:
   - KernelGen
   kind:
   - Tensor
-  stages:
-  - alpha: '5.4'
-- id: fused_rms_norm
-  description: Fused RMS normalization returning the normalized output and inverse
-    RMS.
-  for:
-  - _fused_rms_norm
-  labels:
-  - aten
-  - KernelGen
-  kind:
-  - NeuralNetwork
-  stages:
-  - alpha: '5.4'
-- id: fused_rms_norm_backward
-  description: 'Computes input and weight gradients for fused RMS normalization using
-    the
-
-    saved reciprocal root-mean-square values.
-
-    '
-  for:
-  - _fused_rms_norm_backward
-  labels:
-  - aten
-  - KernelGen
-  kind:
-  - NeuralNetwork
   stages:
   - alpha: '5.4'
 - id: fused_sgd_

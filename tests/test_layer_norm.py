@@ -447,12 +447,20 @@ def _test_layer_norm_backward_case(
         1e-5,
     )
 
-    ref_inp = utils.to_reference(res_inp, True)
-    ref_grad = utils.to_reference(res_grad, True)
-    ref_mean = utils.to_reference(res_mean, True)
-    ref_rstd = utils.to_reference(res_rstd, True)
-    ref_weight = utils.to_reference(res_weight, True)
-    ref_bias = utils.to_reference(res_bias, True)
+    # On Enflame the native max used to format a comparison mismatch can
+    # abort. Compute the independent backward reference on CPU from the same
+    # actual (rounded) inputs and saved stats; keep the device op unchanged.
+    independent_ref = flag_gems.vendor_name == "enflame"
+
+    def reference(t):
+        return t.cpu().double() if independent_ref else utils.to_reference(t, True)
+
+    ref_inp = reference(res_inp)
+    ref_grad = reference(res_grad)
+    ref_mean = reference(res_mean)
+    ref_rstd = reference(res_rstd)
+    ref_weight = reference(res_weight)
+    ref_bias = reference(res_bias)
     (
         ref_in_grad,
         ref_weight_grad,
@@ -483,16 +491,24 @@ def _test_layer_norm_backward_case(
     )
 
     M = res_inp.numel() // math.prod(normalized_shape)
+
+    def comparison(t):
+        return t.cpu() if independent_ref else t
+
     if output_mask[0]:
-        utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+        utils.gems_assert_close(comparison(res_in_grad), ref_in_grad, dtype)
     else:
         assert res_in_grad is ref_in_grad is None
     if output_mask[1]:
-        utils.gems_assert_close(res_weight_grad, ref_weight_grad, dtype, reduce_dim=M)
+        utils.gems_assert_close(
+            comparison(res_weight_grad), ref_weight_grad, dtype, reduce_dim=M
+        )
     else:
         assert res_weight_grad is ref_weight_grad is None
     if output_mask[2]:
-        utils.gems_assert_close(res_bias_grad, ref_bias_grad, dtype, reduce_dim=M)
+        utils.gems_assert_close(
+            comparison(res_bias_grad), ref_bias_grad, dtype, reduce_dim=M
+        )
     else:
         assert res_bias_grad is ref_bias_grad is None
 

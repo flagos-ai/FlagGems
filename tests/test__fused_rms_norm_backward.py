@@ -1,0 +1,62 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+import pytest
+import torch
+
+import flag_gems
+
+from . import accuracy_utils as utils
+
+
+@pytest.mark.fused_rms_norm
+@pytest.mark.fused_rms_norm_backward
+@pytest.mark.parametrize("shape", [(2, 4097), (4097, 1), (32, 64)])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_fused_rms_norm_legal_tile_boundary_forward_backward(shape, dtype):
+    """Ragged column widths and singleton tails preserve the fused ABI."""
+    m, n = shape
+    inp_cpu = ((torch.arange(m * n).reshape(shape) % 61 - 30) / 128).to(dtype)
+    weight_cpu = ((torch.arange(n) % 19 + 16) / 32).to(dtype)
+    grad_cpu = ((torch.arange(m * n).reshape(shape) % 7 - 3) / 128).to(dtype)
+    eps = 1e-5
+
+    x = inp_cpu.double()
+    w = weight_cpu.double()
+    grad = grad_cpu.double()
+    rstd = torch.rsqrt(x.square().mean(dim=-1) + eps)
+    normalized = x * rstd[:, None]
+    expected_y = (normalized.to(dtype).double() * w).to(dtype)
+    g = grad * w
+    expected_dx = (
+        (g - normalized * (normalized * g).mean(dim=-1, keepdim=True)) * rstd[:, None]
+    ).to(dtype)
+    expected_dw = (grad * normalized).sum(dim=0).to(dtype)
+
+    inp = inp_cpu.to(flag_gems.device)
+    weight = weight_cpu.to(flag_gems.device)
+    grad_out = grad_cpu.to(flag_gems.device)
+    actual_y, actual_rstd = flag_gems._fused_rms_norm(inp, [n], weight, eps)
+    actual_dx, actual_dw = flag_gems._fused_rms_norm_backward(
+        grad_out, inp, [n], actual_rstd, weight, [True, True]
+    )
+    assert actual_y.shape == inp.shape
+    assert actual_rstd.shape == (m,)
+    assert actual_dx.shape == inp.shape
+    assert actual_dw.shape == weight.shape
+    utils.gems_assert_close(actual_y.cpu(), expected_y, dtype)
+    utils.gems_assert_close(actual_rstd.cpu(), rstd.float(), torch.float32)
+    utils.gems_assert_close(actual_dx.cpu(), expected_dx, dtype)
+    utils.gems_assert_close(actual_dw.cpu(), expected_dw, dtype, reduce_dim=m)

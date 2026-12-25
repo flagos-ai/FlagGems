@@ -110,8 +110,6 @@
 - fused_adam
 - fused_adamw_
 - fused_adamw__tensor_lr
-- fused_rms_norm
-- fused_rms_norm_backward
 - fused_sgd_
 - fw_primal_copy
 - fw_primal_copy_out
