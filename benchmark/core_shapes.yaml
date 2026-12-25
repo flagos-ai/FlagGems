@@ -730,6 +730,18 @@ median_dim_values:
     - [[8, 64, 384, 64], 2, false]
   shape_desc: "input shape or [input shape, dim, keepdim]"
 
+native_layer_norm_backward:
+  shapes:
+  - - 2
+    - 32
+  - - 32
+    - 128
+  - - 256
+    - 1024
+  - - 1024
+    - 4096
+  shape_desc: Frozen backward30 layer_norm input shape
+
 # The unary _foreach_* family is keyed by benchmark class rather than by
 # operator name: the sixty registered operators share one executor and one
 # shape policy, and base.Benchmark.set_shapes already falls back to the class
@@ -1033,6 +1045,26 @@ sparse_sum:
     - [4096, 256]
   shape_desc: "M, N"   # 2-D sparse COO shapes; density is set by the benchmark input fn
 
+pixel_unshuffle_backward:
+  shapes:
+  - - 2
+    - 8
+    - 4
+    - 4
+  - - 4
+    - 32
+    - 16
+    - 16
+  - - 8
+    - 64
+    - 64
+    - 64
+  - - 8
+    - 128
+    - 64
+    - 64
+  shape_desc: Frozen backward30 pixel input shape
+
 sparse_sampled_addmm:
   shapes:
     - [2, 128, 128, 128]
@@ -1290,6 +1322,17 @@ ConcatBenchmark:
     - [512, 2048]
   shape_desc: "((B), M, N) * 3"
 
+pow_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: Frozen backward30 pointwise input shape
+
 TensorRepeatBenchmark:
   shapes:
     - [64, 64]
@@ -1435,6 +1478,14 @@ tril_out_sliced:
     - [512, 32, 32]
   shape_desc: "(B), M, N"
 
+sinc_backward:
+  shapes:
+  - - 257
+  - - 4096
+  - - 1048576
+  - - 16777216
+  shape_desc: Fixed accepted backward input shape
+
 GenericBenchmarkExcluse3D:
   shapes:
     - [1048576] # 1024 * 1024
@@ -1485,6 +1536,14 @@ huber_loss:
     - [3072, 49152]
     - [3072, 65536]
   shape_desc: "M, N"
+
+sinh_backward:
+  shapes:
+  - - 257
+  - - 4096
+  - - 1048576
+  - - 16777216
+  shape_desc: Fixed accepted backward input shape
 
 # frobenius_norm is a reduction op whose kernel tiles (M rows x N cols): tiny
 # reduction widths (N << BLOCK_N) previously fell back to the wide-tile

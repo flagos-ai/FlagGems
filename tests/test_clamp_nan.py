@@ -111,6 +111,8 @@ def _assert_exact(actual, expected):
 @pytest.mark.parametrize("bounds", ["finite", "nan", "infinite"])
 @pytest.mark.parametrize("op", SCALAR_OPS)
 def test_clamp_scalar_nonfinite_contract(dtype, layout, bounds, op):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip("enflame GCU has no native FP64 arithmetic")
     ref, backing, inp, device_backing = _inputs(dtype, layout)
     metadata = (inp.shape, inp.stride(), inp.storage_offset())
     lo, hi = {
@@ -170,6 +172,10 @@ TENSOR_CASES = [
 @pytest.mark.parametrize("case", TENSOR_CASES)
 @pytest.mark.parametrize("mode", ["functional", "inplace", "out"])
 def test_clamp_tensor_bound_nonfinite_contract(dtype, layout, case, mode):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip("enflame GCU has no native FP64 arithmetic")
+    if flag_gems.vendor_name == "enflame" and layout == "transpose" and mode == "out":
+        pytest.skip("enflame GCU miscompiles 2D strided-out pointwise_dynamic kernels")
     form, pattern = case
     ref, backing, inp, device_backing = _inputs(dtype, layout)
     lo_storage = torch.full((1, 514), -0.5, dtype=dtype)

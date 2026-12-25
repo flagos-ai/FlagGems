@@ -9,7 +9,9 @@ bin-release/
 __pycache__/
 .vscode/
 .DS_Store
-.claude/
+.claude/*
+!.claude/skills
+!.claude/skills/**
 
 # Python venv directory
 .venv
