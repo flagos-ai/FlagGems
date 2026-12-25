@@ -30,10 +30,9 @@ logger = logging.getLogger(__name__)
 def welford_func(mean_x, count_x, M_x, mean_y, count_y, M_y):
     count = count_x + count_y
     _count = tl.maximum(count, 1)
-    mc_x = mean_x * count_x
-    mc_y = mean_y * count_y
-    mean = (mc_x + mc_y) / _count
-    M = M_x + mc_x * mean_x + M_y + mc_y * mean_y - count * mean * mean
+    delta = mean_y - mean_x
+    mean = mean_x + delta * count_y / _count
+    M = M_x + M_y + delta * delta * count_x * count_y / _count
     return mean, count, M
 
 
@@ -68,7 +67,7 @@ def var_welford_kernel(
         x = tl.load(X + cols, mask, other=0.0).to(tl.float32)
         diff = tl.where(mask, x - mean, 0.0)
         _acc += diff * diff
-    var = tl.sum(_acc) / (N - correction)
+    var = tl.sum(_acc) / tl.maximum(N - correction, 0.0)
     # Write var
     tl.store(Var, var)
 
@@ -97,7 +96,8 @@ def var_kernel_1(
 
     count = tl.sum(mask.to(tl.float32))
     average = tl.sum(x) / count
-    acc = tl.sum(x * x) - count * average * average
+    diff = tl.where(mask, x - average, 0.0)
+    acc = tl.sum(diff * diff)
 
     tl.store(Average, average)
     tl.store(Acc, acc)
@@ -128,7 +128,7 @@ def var_kernel_2(
 
     mean, _, nvar = tl.reduce((average, count, acc), axis=0, combine_fn=welford_func)
 
-    var = nvar / (N - correction)
+    var = nvar / tl.maximum(N - correction, 0.0)
     tl.store(Var, var)
 
 
@@ -136,6 +136,8 @@ def var(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS VAR")
     if correction is None:
         correction = 1.0
+    else:
+        correction = float(correction)
 
     if dim is None or len(dim) == x.ndim:
         dim = list(range(x.ndim))

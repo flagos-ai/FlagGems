@@ -71,7 +71,7 @@ def _std_reduce_kernel(
     total_sum_sq = tl.sum(total_sum_sq_acc, axis=0)
     mean = total_sum / N
     var = (total_sum_sq / N) - (mean * mean)
-    var = var * N / tl.maximum(N - correction, 1.0)
+    var = var * N / (N - correction)
     safe_var = tl.maximum(var, 0.0)
     std_dev = tl.sqrt(safe_var)
     tl.store(Out, std_dev.to(Out.dtype.element_ty))
