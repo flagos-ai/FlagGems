@@ -50,21 +50,31 @@ def reciprocal_func(x, DTYPE: tl.constexpr):
 @triton.jit
 def reciprocal_complex_func(ar, ai):
     # Smith's method: the ratio of the two components is at most 1, so a component
-    # too large to be squared does not overflow on the way to a tiny result.
+    # too large to be squared does not overflow on the way to a tiny result. The
+    # parts are combined as ATen combines them, which also gives a zero its sign.
     compute: tl.constexpr = tl.float64 if ar.dtype == tl.float64 else tl.float32
     a = ar.to(compute)
     b = ai.to(compute)
     by_real = tl.abs(a) >= tl.abs(b)
     ratio = tl.where(by_real, b / a, a / b)
     denominator = tl.where(by_real, a + b * ratio, b + a * ratio)
-    real = tl.where(by_real, 1.0, ratio) / denominator
-    imag = tl.where(by_real, -ratio, -1.0) / denominator
+    real = tl.where(by_real, 1.0, ratio + 0.0) / denominator
+    imag = tl.where(by_real, 0.0 - ratio, -1.0) / denominator
     # 1 / (0 + 0j) is an infinity with an undefined phase. ATen divides 1 and 0
     # by |a| and |b| there, with |x| taken as ``x < 0 ? -x : x``, so that a
     # negative zero keeps its sign; the formulas above give NaN twice.
     zero = (a == 0.0) & (b == 0.0)
     real = tl.where(zero, 1.0 / tl.where(a < 0, -a, a), real)
     imag = tl.where(zero, 0.0 / tl.where(b < 0, -b, b), imag)
+    # ATen gives the reciprocal (0, 0) of a value with one infinite component. With
+    # a NaN or two infinite components, every part is NaN there, as it is here.
+    infinite = tl.abs(a) == float("inf")
+    other_infinite = tl.abs(b) == float("inf")
+    one_infinite = (
+        (infinite | other_infinite) & ~(infinite & other_infinite) & (a == a) & (b == b)
+    )
+    real = tl.where(one_infinite, 0.0, real)
+    imag = tl.where(one_infinite, 0.0, imag)
     return real, imag
 
 
