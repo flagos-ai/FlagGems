@@ -32,7 +32,7 @@ import triton
 import triton.language as tl
 import triton.language.extra.libdevice as libdevice
 
-from flag_gems.runtime import device, torch_device_fn
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -40,18 +40,10 @@ logger = logging.getLogger(__name__)
 # d/dx erf(x) = 2/sqrt(pi) * exp(-x^2).
 _M_2_SQRTPI = 2.0 / math.sqrt(math.pi)
 
-# One element per lane; this is the tile the fused kernel was tuned with.
+# One element per lane.  Inputs at or below ``_SMALL_INPUT`` elements are
+# launch-latency bound, so they use a smaller block to occupy more SMs.
 _BLOCK_SIZE = 4096
 _NUM_WARPS = 16
-
-# On Kunlunxin XPU ``exp`` is a per-lane extern call and the bf16 RNE chain runs
-# on the integer pipe, so the kernel is work-throughput bound rather than launch
-# bound once the tile is large.  A 4x wider tile measured ~1.6x faster at 2**28
-# elements there; small inputs stay launch bound and keep the narrow tile.
-_IS_KUNLUNXIN = device.vendor_name == "kunlunxin"
-_KUNLUNXIN_BLOCK_SIZE = 16384
-_KUNLUNXIN_SMALL_BLOCK_SIZE = 4096
-_KUNLUNXIN_SMALL_INPUT = 65536
 
 
 @triton.jit
@@ -128,15 +120,7 @@ def erf_backward(grad_output: torch.Tensor, x: torch.Tensor):
     grad_contig = grad_output.contiguous()
     grad_input = torch.empty(grad_contig.shape, dtype=x.dtype, device=x.device)
     n_elements = grad_contig.numel()
-    if _IS_KUNLUNXIN:
-        block = (
-            _KUNLUNXIN_BLOCK_SIZE
-            if n_elements > _KUNLUNXIN_SMALL_INPUT
-            else _KUNLUNXIN_SMALL_BLOCK_SIZE
-        )
-    else:
-        block = _BLOCK_SIZE
-    grid = ((n_elements + block - 1) // block,)
+    grid = ((n_elements + _BLOCK_SIZE - 1) // _BLOCK_SIZE,)
     with torch_device_fn.device(grad_output.device):
         _erf_backward_kernel[grid](
             grad_contig,
@@ -144,7 +128,7 @@ def erf_backward(grad_output: torch.Tensor, x: torch.Tensor):
             grad_input,
             n_elements,
             C=_M_2_SQRTPI,
-            BLOCK=block,
+            BLOCK=_BLOCK_SIZE,
             num_warps=_NUM_WARPS,
         )
     return grad_input
