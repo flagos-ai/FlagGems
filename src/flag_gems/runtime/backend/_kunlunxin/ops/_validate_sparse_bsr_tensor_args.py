@@ -12,20 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Kunlunxin entry point for ``aten::_validate_sparse_bsr_tensor_args``.
-
-The generic BSR implementation shares ``_validate_metadata`` with CSR/CSC/BSC
-and reports invalid stored indices through ``tl.device_assert``.  The Triton XPU
-backend lowers ``tl.device_assert`` to a no-op (see
-``_kunlunxin/ops/assert_async.py``) and also fails to compile that kernel
-(``arith.minsi`` / ``TritonXPUMask`` / ``OutOfResources uni_sram``), so a BSR
-descriptor cannot be validated on this backend through the generic path.
-
-This entry keeps the shared dispatcher/logging contract and delegates to the
-host-readback implementation used by the Kunlunxin compressed-sparse
-validators, which covers the BSR row-major layout (block sizes from
-``values.shape``).
-"""
+"""Kunlunxin entry point for ``aten::_validate_sparse_bsr_tensor_args``."""
 
 import logging
 
@@ -33,13 +20,13 @@ import torch
 
 from ._validate_sparse_compressed_tensor_args import run
 
-logger = logging.getLogger("flag_gems.ops._validate_sparse_bsr_tensor_args")
+logger = logging.getLogger(__name__)
 
 
 def _validate_sparse_bsr_tensor_args(
     crow_indices, col_indices, values, size, check_pinning=None
 ):
-    logger.debug("GEMS _VALIDATE_SPARSE_BSR_TENSOR_ARGS")
+    logger.debug("GEMS_KUNLUNXIN VALIDATE_SPARSE_BSR_TENSOR_ARGS")
     return run(
         crow_indices,
         col_indices,

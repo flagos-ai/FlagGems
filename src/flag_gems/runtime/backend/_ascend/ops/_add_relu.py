@@ -29,10 +29,11 @@ recomputes identical values) and inputs smaller than one tile go to a masked reg
 import logging
 
 import torch
-import torch_npu  # noqa: F401  (must be imported before triton on Ascend)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
@@ -156,7 +157,7 @@ def _vector_cores():
     if _VEC_CORES is None:
         n = None
         try:
-            dev = torch.npu.current_device()
+            dev = torch_device_fn.current_device()
         except Exception:
             dev = None
         if dev is not None:
@@ -168,12 +169,12 @@ def _vector_cores():
                 n = None
             if not n:
                 try:
-                    n = torch_npu.npu.get_device_properties(dev).vector_core_num
+                    n = torch_device_fn.get_device_properties(dev).vector_core_num
                 except Exception:
                     n = None
             if not n:
                 try:
-                    n = torch_npu.npu.npu_config.get_device_limit(dev).get(
+                    n = torch_device_fn.npu_config.get_device_limit(dev).get(
                         "vector_core_num"
                     )
                 except Exception:

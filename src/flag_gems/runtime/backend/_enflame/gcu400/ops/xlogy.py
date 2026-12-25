@@ -36,6 +36,158 @@ NUM_SLOTS = 48
 
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
+
+@triton.jit
+def _xlogy_log_f32(y):
+    # GCU tl.log is too coarse near 1 for the fp32 tolerance; use a mantissa polynomial instead.
+    bits = y.to(tl.int32, bitcast=True)
+    abs_bits = bits & 0x7FFFFFFF
+    is_nan = abs_bits > 0x7F800000
+    neg = (bits < 0) & (abs_bits != 0)
+    is_zero = abs_bits == 0
+    is_pos_inf = abs_bits == 0x7F800000
+    subnormal = (abs_bits > 0) & (abs_bits < 0x00800000)
+    yv = tl.where(subnormal, y * 16777216.0, y)
+    ybits = yv.to(tl.int32, bitcast=True)
+    e = ((ybits >> 23) & 0xFF) - 127
+    e = tl.where(subnormal, e - 24, e)
+    m = ((ybits & 0x007FFFFF) | 0x3F800000).to(tl.float32, bitcast=True)
+    big = m > 1.4142135623730951
+    m = tl.where(big, m * 0.5, m)
+    e = tl.where(big, e + 1, e)
+    t = (m - 1.0) / (m + 1.0)
+    t2 = t * t
+    poly = (
+        2.0
+        * t
+        * (
+            1.0
+            + t2 * (1.0 / 3.0 + t2 * (1.0 / 5.0 + t2 * (1.0 / 7.0 + t2 * (1.0 / 9.0))))
+        )
+    )
+    e_f = e.to(tl.float32)
+    r = e_f * 0.693145751953125 + (poly + e_f * 1.428606765330187e-06)
+    r = tl.where(is_pos_inf, float("inf"), r)
+    r = tl.where(is_zero, float("-inf"), r)
+    return tl.where(neg | is_nan, float("nan"), r)
+
+
+@triton.jit
+def _xlogy_dd_two_sum(a, b):
+    s = a + b
+    bb = s - a
+    e = (a - (s - bb)) + (b - bb)
+    return s, e
+
+
+@triton.jit
+def _xlogy_dd_quick_two_sum(a, b):
+    s = a + b
+    e = b - (s - a)
+    return s, e
+
+
+@triton.jit
+def _xlogy_dd_two_prod(a, b, guard):
+    p0 = a * b
+    e = tl.fma(a, b, -p0)
+    # GCU contracts the product into later subtracts; select keeps p rounded for error-free dd math.
+    p = tl.where(guard, p0, -p0)
+    return p, e
+
+
+@triton.jit
+def _xlogy_dd_add(ah, al, bh, bl):
+    sh, sl = _xlogy_dd_two_sum(ah, bh)
+    sl = sl + (al + bl)
+    return _xlogy_dd_quick_two_sum(sh, sl)
+
+
+@triton.jit
+def _xlogy_dd_mul(ah, al, bh, bl, guard):
+    ph, pl = _xlogy_dd_two_prod(ah, bh, guard)
+    pl = pl + (ah * bl + al * bh)
+    return _xlogy_dd_quick_two_sum(ph, pl)
+
+
+@triton.jit
+def _xlogy_dd_div(ah, al, bh, bl, guard):
+    q1 = ah / bh
+    ph, pl = _xlogy_dd_two_prod(q1, bh, guard)
+    rh, rl = _xlogy_dd_add(ah, al, -ph, -pl)
+    rh = rh + (-q1 * bl)
+    q2 = rh / bh
+    gq1 = tl.where(guard, q1, -q1)
+    gq2 = tl.where(guard, q2, -q2)
+    return _xlogy_dd_quick_two_sum(gq1, gq2)
+
+
+@triton.jit
+def _xlogy_log_dd(y):
+    # Double-float log and multiply so the fp32 result matches the fp64 reference at the FLT_MAX boundary.
+    guard = y >= 0.0
+    bits = y.to(tl.int32, bitcast=True)
+    abs_bits = bits & 0x7FFFFFFF
+    is_nan = abs_bits > 0x7F800000
+    neg = (bits < 0) & (abs_bits != 0)
+    is_zero = abs_bits == 0
+    is_pos_inf = abs_bits == 0x7F800000
+    subnormal = (abs_bits > 0) & (abs_bits < 0x00800000)
+    yv = tl.where(subnormal, y * 16777216.0, y)
+    ybits = yv.to(tl.int32, bitcast=True)
+    e = ((ybits >> 23) & 0xFF) - 127
+    e = tl.where(subnormal, e - 24, e)
+    m = ((ybits & 0x007FFFFF) | 0x3F800000).to(tl.float32, bitcast=True)
+    big = m > 1.4142135623730951
+    m = tl.where(big, m * 0.5, m)
+    e = tl.where(big, e + 1, e)
+    nh = m - 1.0
+    z = m * 0.0
+    dh, dl = _xlogy_dd_two_sum(m, z + 1.0)
+    th, tl_ = _xlogy_dd_div(nh, z, dh, dl, guard)
+    t2h, t2l = _xlogy_dd_mul(th, tl_, th, tl_, guard)
+    ah = z + 0.07692307978868484
+    al = z + (-2.8656079731348427e-09)
+    mh, ml = _xlogy_dd_mul(t2h, t2l, ah, al, guard)
+    ah, al = _xlogy_dd_add(mh, ml, 0.09090909361839294, -2.709302115988521e-09)
+    mh, ml = _xlogy_dd_mul(t2h, t2l, ah, al, guard)
+    ah, al = _xlogy_dd_add(mh, ml, 0.1111111119389534, -8.278422947149977e-10)
+    mh, ml = _xlogy_dd_mul(t2h, t2l, ah, al, guard)
+    ah, al = _xlogy_dd_add(mh, ml, 0.1428571492433548, -6.38621200366174e-09)
+    mh, ml = _xlogy_dd_mul(t2h, t2l, ah, al, guard)
+    ah, al = _xlogy_dd_add(mh, ml, 0.20000000298023224, -2.9802322831784522e-09)
+    mh, ml = _xlogy_dd_mul(t2h, t2l, ah, al, guard)
+    ah, al = _xlogy_dd_add(mh, ml, 0.3333333432674408, -9.934107758624577e-09)
+    ph, pl = _xlogy_dd_mul(t2h, t2l, ah, al, guard)
+    ph, pl = _xlogy_dd_add(ph, pl, z + 1.0, z)
+    th2 = th * 2.0
+    tl2 = tl_ * 2.0
+    poly_h, poly_l = _xlogy_dd_mul(th2, tl2, ph, pl, guard)
+    ef = e.to(tl.float32)
+    eh, el = _xlogy_dd_two_prod(ef, 0.693145751953125, guard)
+    el = tl.fma(ef, 1.428606765330187e-06, el)
+    rh, rl = _xlogy_dd_add(eh, el, poly_h, poly_l)
+    spec_h = tl.where(is_pos_inf, float("inf"), rh)
+    spec_h = tl.where(is_zero, float("-inf"), spec_h)
+    spec_h = tl.where(neg | is_nan, float("nan"), spec_h)
+    spec_l = tl.where(is_pos_inf | is_zero | neg | is_nan, 0.0, rl)
+    return spec_h, spec_l
+
+
+@triton.jit
+def _xlogy_prod_dd(x, y):
+    hi, lo = _xlogy_log_dd(y)
+    guard = y >= 0.0
+    sx = x * 0.5
+    p_hi0 = sx * hi
+    p_lo = tl.fma(sx, hi, -p_hi0)
+    p_lo = tl.fma(sx, lo, p_lo)
+    p_hi = tl.where(guard, p_hi0, -p_hi0)
+    inf_mask = (p_hi == float("inf")) | (p_hi == float("-inf"))
+    half = tl.where(inf_mask, p_hi, p_hi + p_lo)
+    return half * 2.0
+
+
 # ---------------------------------------------------------------------------
 # Flat grid-stride fast path (out-of-place xlogy family, 2026-11-16).
 #
@@ -109,7 +261,8 @@ def xlogy_flat16_kernel(
             mask = off < N_total
             x = tl.load(x_ptr + off, mask=mask)
             y = tl.load(y_ptr + off, mask=mask)
-        prod16 = (x.to(tl.float32) * tl.log(y.to(tl.float32))).to(x.dtype)
+        y_fp32 = y.to(tl.float32)
+        prod16 = (x.to(tl.float32) * tl.log(y_fp32)).to(x.dtype)
         cond = (x == 0.0) & (y == y)
         result = tl.where(cond, 0.0, prod16)
         if EXACT:
@@ -139,6 +292,7 @@ def xlogy_flat32_kernel(
     num_pids = tl.num_programs(0)
     arange = tl.arange(0, BLOCK)
     num_blocks = (N_total + BLOCK - 1) // BLOCK
+    danger = tl.zeros([BLOCK], dtype=tl.int32)
     for block_id in tl.range(pid, num_blocks, num_pids):
         off = block_id * BLOCK + arange
         if EXACT:
@@ -150,12 +304,39 @@ def xlogy_flat32_kernel(
             y = tl.load(y_ptr + off, mask=mask)
         x_fp32 = x.to(tl.float32)
         y_fp32 = y.to(tl.float32)
-        prod = x_fp32 * tl.log(y_fp32)
+        y_abs = (y_fp32.to(tl.int32, bitcast=True)) & 0x7FFFFFFF
+        sub = y_abs < 0x00800000
+        yv = tl.where(sub, y_fp32 * 16777216.0, y_fp32)
+        u = yv - 1.0
+        near = tl.abs(u) <= 0.0625
+        p = 0.2
+        p = -0.25 + u * p
+        p = 1.0 / 3.0 + u * p
+        p = -0.5 + u * p
+        p = 1.0 + u * p
+        log_y = tl.where(near, u * p, tl.log(yv))
+        log_y = log_y - tl.where(sub, 16.635532333438686, 0.0)
+        prod = x_fp32 * log_y
+        danger = danger | (tl.abs(prod) > 3.40282e38).to(tl.int32)
         result = tl.where((x_fp32 == 0.0) & (y_fp32 == y_fp32), 0.0, prod)
         if EXACT:
             tl.store(out_ptr + off, result)
         else:
             tl.store(out_ptr + off, result, mask=mask)
+    if tl.max(danger) > 0:
+        SUB: tl.constexpr = 1024
+        sub_arange = tl.arange(0, SUB)
+        total_subs = (N_total + SUB - 1) // SUB
+        for sub_id in tl.range(pid, total_subs, num_pids):
+            soff = sub_id * SUB + sub_arange
+            smask = soff < N_total
+            sx = tl.load(x_ptr + soff, mask=smask)
+            sy = tl.load(y_ptr + soff, mask=smask)
+            sx_fp32 = sx.to(tl.float32)
+            sy_fp32 = sy.to(tl.float32)
+            sprod = _xlogy_prod_dd(sx_fp32, sy_fp32)
+            sres = tl.where((sx_fp32 == 0.0) & (sy_fp32 == sy_fp32), 0.0, sprod)
+            tl.store(out_ptr + soff, sres, mask=smask)
 
 
 @libentry()
@@ -182,7 +363,7 @@ def xlogy_tensor_scalar_flat_kernel(
     arange = tl.arange(0, BLOCK)
     num_blocks = (N_total + BLOCK - 1) // BLOCK
     scalar_f32 = scalar.to(tl.float32)
-    log_y = tl.log(scalar_f32)
+    log_y = _xlogy_log_f32(scalar_f32)
     y_is_nan = scalar_f32 != scalar_f32
     for block_id in tl.range(pid, num_blocks, num_pids):
         off = block_id * BLOCK + arange
@@ -254,18 +435,18 @@ def xlogy_scalar_tensor_flat32_kernel(
     N_total,
     scalar,
     BLOCK: tl.constexpr,
+    EXACT: tl.constexpr,
+    GUARDED: tl.constexpr,
+    FAST_LOG: tl.constexpr,
 ):
-    """Flat fast path for x a host scalar and y an fp32 tensor (the old body verbatim).
+    """Flat fast path for x a host scalar and y an fp32 tensor.
 
-    A counter-intuitive 2026-11-16 probe result: the "lean" fp32 body (single load stream plus a
-    per-element log, scalar*log(y), zero select) cannot reach the floor under any BLOCK/warps
-    config (B131072/nw8/g24 reads 4525us with a warp-independent serialization symptom;
-    straight-lining, hints and masking were all ruled out), while this body with the full select
-    chain (scalar==0 predicate + y self-comparison + double where) reads 2838-2921us in the same
-    config = copy floor 2786 + 2~5%. The mechanism is a compiler pipelining pathology (see the
-    compiler_issues archive), so the old body is kept per measurement.
-    Semantics match _xlogy_compute corner by corner (for any scalar value):
-    y NaN -> NaN (taking priority over x==0); x==0 -> 0; otherwise x*log(y).
+    FAST_LOG (|scalar| <= 256): tl.log carries ~1e-7 relative error near y=1, which the
+    bounded scalar keeps inside the fp32 tolerance; larger scalars switch to the exact
+    polynomial branch below so the amplified error stays out of rtol=1.3e-6.
+    GUARDED (scalar == 0): every finite y collapses to 0, so only the y-NaN predicate remains.
+    Semantics otherwise match _xlogy_compute: y NaN -> NaN, y<=0 -> NaN, y==0 -> -inf,
+    y==+inf -> +inf, else scalar*log(y).
     """
     pid = tl.program_id(0)
     num_pids = tl.num_programs(0)
@@ -273,20 +454,54 @@ def xlogy_scalar_tensor_flat32_kernel(
     num_blocks = (N_total + BLOCK - 1) // BLOCK
     scalar_f32 = scalar.to(tl.float32)
     for block_id in tl.range(pid, num_blocks, num_pids):
-        offsets = block_id * BLOCK + arange
-        mask = offsets < N_total
-        y = tl.load(y_ptr + offsets, mask=mask, eviction_policy="evict_first")
-        y_f32 = y.to(tl.float32)
-        y_is_nan = y_f32 != y_f32
-        prod = scalar_f32 * tl.log(y_f32)
-        res = tl.where(scalar_f32 == 0.0, 0.0, prod)
-        res = tl.where(y_is_nan, float("nan"), res)
-        tl.store(
-            out_ptr + offsets,
-            res.to(y.dtype),
-            mask=mask,
-            eviction_policy="evict_first",
-        )
+        off = block_id * BLOCK + arange
+        if EXACT:
+            y = tl.load(y_ptr + off)
+        else:
+            mask = off < N_total
+            y = tl.load(y_ptr + off, mask=mask)
+        bits = y.to(tl.int32, bitcast=True)
+        ab = bits & 0x7FFFFFFF
+        if GUARDED:
+            res = tl.where(y == y, 0.0, float("nan"))
+        elif FAST_LOG:
+            res = scalar_f32 * tl.log(y)
+            res = tl.where(y != y, float("nan"), res)
+        else:
+            sub = ab < 0x00800000
+            yv = tl.where(sub, y * 16777216.0, y)
+            yb = yv.to(tl.int32, bitcast=True)
+            e = ((yb >> 23) & 0xFF) - 127
+            e = e - tl.where(sub, 24, 0)
+            m = ((yb & 0x007FFFFF) | 0x3F800000).to(tl.float32, bitcast=True)
+            big = m > 1.4142135623730951
+            m = tl.where(big, m * 0.5, m)
+            e = e + tl.where(big, 1, 0)
+            t = (m - 1.0) / (m + 1.0)
+            t2 = t * t
+            poly = (
+                2.0
+                * t
+                * (
+                    1.0
+                    + t2
+                    * (
+                        1.0 / 3.0
+                        + t2 * (1.0 / 5.0 + t2 * (1.0 / 7.0 + t2 * (1.0 / 9.0)))
+                    )
+                )
+            )
+            ef = e.to(tl.float32)
+            logv = ef * 0.693145751953125 + (poly + ef * 1.428606765330187e-06)
+            res = scalar_f32 * logv
+            res = tl.where(ab == 0, float("-inf") * scalar_f32, res)
+            res = tl.where(ab == 0x7F800000, float("inf") * scalar_f32, res)
+            bad = (ab > 0x7F800000) | ((bits < 0) & (ab != 0))
+            res = tl.where(bad, float("nan"), res)
+        if EXACT:
+            tl.store(out_ptr + off, res.to(y.dtype))
+        else:
+            tl.store(out_ptr + off, res.to(y.dtype), mask=mask)
 
 
 def _xlogy_tt_block_and_warps(N_total, itemsize):
@@ -323,18 +538,37 @@ def _xlogy_ts_block_warps_grid(N_total, itemsize):
     return 131072, 8, NUM_SIPS
 
 
-def _xlogy_st32_block(N_total):
-    """The fp32 leg of st (the old body's original ladder, grid cap 24, nw8).
-
-    1Gi 2838-2921 (copy floor 2786 + 2~5%), 16.7M 52.2-52.4 (official 52.3).
-    """
-    if N_total <= 8192:
-        return max(triton.next_power_of_2(N_total), 256)
+def _xlogy_st16_block_warps_grid(N_total):
+    """The 16-bit leg of st (per-element log, so wider tiles pay off at scale)."""
+    if N_total <= 4096:
+        return max(triton.next_power_of_2(N_total) // 2, 256), 2, NUM_SLOTS
     if N_total <= 65536:
-        return 8192
-    if N_total <= 524288:
-        return 32768
-    return 131072
+        return 2048, 4, NUM_SLOTS
+    if N_total <= (1 << 21):
+        return 8192, 4, NUM_SLOTS
+    return 65536, 4, NUM_SLOTS
+
+
+def _xlogy_st32_block_warps_grid(N_total, fast_log):
+    """The fp32 leg of st: the tl.log fast path wants nw4 and wider tiles; the exact
+    polynomial path pairs best with nw2 (1Gi 9.2ms, 16.7M 155us at B32768/nw2)."""
+    if not fast_log:
+        if N_total <= 4096:
+            return max(triton.next_power_of_2(N_total), 256), 2, NUM_SLOTS
+        if N_total <= 65536:
+            return 2048, 2, NUM_SLOTS
+        if N_total <= (1 << 21):
+            return 4096, 2, NUM_SLOTS
+        return 32768, 2, NUM_SLOTS
+    if N_total <= 4096:
+        return max(triton.next_power_of_2(N_total) // 4, 256), 2, NUM_SLOTS
+    if N_total <= 65536:
+        return 2048, 2, NUM_SLOTS
+    if N_total <= (1 << 21):
+        return 16384, 4, NUM_SLOTS
+    if N_total <= (1 << 25):
+        return 32768, 4, NUM_SLOTS
+    return 65536, 4, NUM_SLOTS
 
 
 def _launch_xlogy_flat(
@@ -432,22 +666,26 @@ def _launch_xlogy_scalar_tensor(scalar_value, y, out):
     if out is None:
         out = torch.empty_like(y)
     n_total = y.numel()
+    guarded = scalar_value == 0.0
     if y.element_size() == 4:
-        # fp32: the old body (full select chain) is the only form that reaches the floor (see the kernel
-        # docstring); it is semantically consistent for any scalar value and needs no GUARDED dispatch.
-        block = _xlogy_st32_block(n_total)
+        # tl.log carries ~1e-7 relative error near y=1 (well inside fp32 tolerance once the
+        # scalar is bounded); large scalars amplify it past rtol=1.3e-6, so they keep the exact poly.
+        fast_log = abs(scalar_value) <= 256.0
+        block, num_warps, grid_cap = _xlogy_st32_block_warps_grid(n_total, fast_log)
         _launch_xlogy_flat(
             xlogy_scalar_tensor_flat32_kernel,
             y,
             block,
-            8,
-            NUM_SIPS,
+            num_warps,
+            grid_cap,
             positional_args=(y, out, n_total, scalar_value),
+            EXACT=(n_total % block == 0),
+            GUARDED=guarded,
+            FAST_LOG=fast_log,
         )
         return out
     # 16-bit: for x != 0 (including NaN), NaN propagates naturally through log/mul, and all vector selects are avoided.
-    guarded = scalar_value == 0.0
-    block, num_warps, grid_cap = _xlogy_ts_block_warps_grid(n_total, 2)
+    block, num_warps, grid_cap = _xlogy_st16_block_warps_grid(n_total)
     _launch_xlogy_flat(
         xlogy_scalar_tensor_flat16_kernel,
         y,
@@ -467,10 +705,12 @@ def _xlogy_compute(x, y):
     #   NaN if y is NaN; 0 if x == 0; otherwise x * log(y)
     x_f32 = x.to(tl.float32)
     y_f32 = y.to(tl.float32)
-    y_is_nan = y_f32 != y_f32
-    prod = x_f32 * tl.log(y_f32)
+    y_bits = y_f32.to(tl.int32, bitcast=True)
+    y_is_nan = (y_bits & 0x7FFFFFFF) > 0x7F800000
+    prod = x_f32 * _xlogy_log_f32(y_f32)
     res = tl.where(x_f32 == 0.0, 0.0, prod)
-    return tl.where(y_is_nan, float("nan"), res)
+    # A scalar NaN literal in tl.where miscompiles for int8/uint8 loads; prod is already NaN here.
+    return tl.where(y_is_nan, prod, res)
 
 
 # The generic flag_gems.ops.xlogy codegen config uses too large a tile on GCU400 (1Gi fp16

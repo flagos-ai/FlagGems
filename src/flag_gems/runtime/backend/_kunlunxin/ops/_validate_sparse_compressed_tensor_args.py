@@ -37,7 +37,11 @@ _BAD_INDEX = (
     "invalid sparse compressed indices: bounds, endpoints, or sorted distinct entries"
 )
 _SEG_BLOCK = 1024
-_ENTRY_BLOCK = 1024
+# XPU's masked reduction lowering over-counts this predicate for tiles wider
+# than 256 lanes. Keep entry tiles at the largest width with exact reduction
+# semantics; segment reductions use a different predicate and remain exact at
+# _SEG_BLOCK.
+_ENTRY_BLOCK = 256
 _PACK = 16777216  # 2**24: a tile can never report more descents than lanes
 
 logger = logging.getLogger("flag_gems.ops._validate_sparse_compressed_tensor_args")
