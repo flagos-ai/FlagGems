@@ -69,7 +69,10 @@ def test_accuracy_reshape_alias_copy(input_shape, size, stride, dtype):
 def test_accuracy_reshape_alias_copy_noncontiguous_input(dtype):
     base = torch.randn(4, 6, dtype=dtype, device=flag_gems.device)
     inp = base.t()
-    ref_inp = utils.to_reference(inp)
+    if flag_gems.vendor_name == "ascend":
+        ref_inp = utils.to_reference(base).to("cpu").t()
+    else:
+        ref_inp = utils.to_reference(inp)
 
     ref_out = torch.ops.aten._reshape_alias_copy(ref_inp, [24], [1])
     res_out = flag_gems._reshape_alias_copy(inp, [24], [1])
@@ -83,7 +86,10 @@ def test_accuracy_reshape_alias_copy_noncontiguous_input(dtype):
 def test_accuracy_reshape_alias_copy_storage_offset(dtype):
     base = torch.randn(4, 6, dtype=dtype, device=flag_gems.device)
     inp = base[2:]
-    ref_inp = utils.to_reference(inp)
+    if flag_gems.vendor_name == "ascend":
+        ref_inp = utils.to_reference(base).to("cpu")[2:]
+    else:
+        ref_inp = utils.to_reference(inp)
 
     ref_out = torch.ops.aten._reshape_alias_copy(ref_inp, [12], [1])
     res_out = flag_gems._reshape_alias_copy(inp, [12], [1])
