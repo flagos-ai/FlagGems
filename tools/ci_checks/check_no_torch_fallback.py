@@ -17,10 +17,11 @@
 """Static check for NO_TORCH_COMPUTE_FALLBACK in production operator code.
 
 Flags calls to torch compute APIs (torch.<op>, torch.nn.functional.*,
-torch.ops.aten.*) under src/flag_gems/{ops,fused,experimental_ops} and the
-vendor ops/fused/fla directories. Memory/creation/metadata and view helpers
-are allowed, as is concatenation as a layout-copy exception. A line may opt
-out with a trailing '# allow-torch-compute' comment, which reviewers should question.
+torch._refs.*, torch.ops.aten.*) under src/flag_gems/{ops,fused,experimental_ops}
+and the vendor ops/fused/fla directories. Memory/creation/metadata and view
+helpers are allowed, as is concatenation as a layout-copy exception. A line may
+opt out with a trailing '# allow-torch-compute' comment, except for any call
+under torch._refs.
 """
 
 from __future__ import annotations
@@ -168,9 +169,11 @@ ALLOWED_QUALIFIED_TORCH_CALLS = {
     # it does not perform tensor computation.
     "torch.autograd.graph.increment_version",
 }
+TORCH_REFS_NAMESPACE = "torch._refs"
+FORBIDDEN_TORCH_NAMESPACES = ("torch.nn.functional", TORCH_REFS_NAMESPACE)
 PRAGMA = "allow-torch-compute"
-CORE_DIRS = ("ops", "deprecated", "experimental_ops")
-VENDOR_SUBDIRS = ("ops", "deprecated", "fla")
+CORE_DIRS = ("ops", "fused", "deprecated", "experimental_ops")
+VENDOR_SUBDIRS = ("ops", "fused", "deprecated", "fla")
 
 # Per-file exemptions for torch compute calls that dispatch to a vendor-native
 # kernel rather than falling back to CPU/CUDA.  Key: path suffix (posix);
@@ -189,29 +192,39 @@ def dotted(node: ast.AST) -> str | None:
     return None
 
 
-def functional_aliases(tree: ast.AST) -> set[str]:
-    aliases: set[str] = set()
+def in_namespace(name: str, namespace: str) -> bool:
+    return name == namespace or name.startswith(f"{namespace}.")
+
+
+def is_forbidden_namespace(name: str) -> bool:
+    return any(
+        in_namespace(name, namespace) for namespace in FORBIDDEN_TORCH_NAMESPACES
+    )
+
+
+def compute_aliases(tree: ast.AST) -> dict[str, str]:
+    aliases: dict[str, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for item in node.names:
-                if item.name == "torch.nn.functional" and item.asname:
-                    aliases.add(item.asname)
-        elif isinstance(node, ast.ImportFrom):
-            if node.module == "torch.nn":
-                for item in node.names:
-                    if item.name == "functional":
-                        aliases.add(item.asname or item.name)
+                if item.asname and (
+                    item.name == "torch" or is_forbidden_namespace(item.name)
+                ):
+                    aliases[item.asname] = item.name
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            for item in node.names:
+                name = f"{node.module}.{item.name}"
+                if item.name != "*" and is_forbidden_namespace(name):
+                    aliases[item.asname or item.name] = name
     return aliases
 
 
-def classify(name: str, aliases: set[str]) -> bool:
-    parts = name.split(".")
-    if parts[0] in aliases:
+def classify(name: str) -> bool:
+    if is_forbidden_namespace(name):
         return True
+    parts = name.split(".")
     if parts[0] != "torch" or len(parts) < 2:
         return False
-    if name.startswith("torch.nn.functional."):
-        return True
     if name.startswith("torch.ops.aten."):
         # torch.ops.aten.<op>[.<overload>]: allowed if <op> is in
         # ALLOWED_TORCH_CALLS or is an explicit ATen-only entry.
@@ -253,23 +266,27 @@ def check_file(path: Path, only_lines: set[int] | None = None) -> list[str]:
     except SyntaxError as exc:
         return [f"{path}:{exc.lineno}: cannot parse ({exc.msg})"]
     lines = source.splitlines()
-    aliases = functional_aliases(tree)
+    aliases = compute_aliases(tree)
     posix = path.as_posix()
     file_allowed = next(
         (v for k, v in FILE_ALLOWLIST.items() if posix.endswith(k)), set()
     )
     found = []
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
+        if not isinstance(node, ast.Call) or (
+            only_lines is not None and node.lineno not in only_lines
+        ):
             continue
         name = dotted(node.func)
-        if not name or not classify(name, aliases):
+        if not name:
             continue
-        if name in file_allowed:
+        root, separator, suffix = name.partition(".")
+        qualified = aliases.get(root, root) + separator + suffix
+        if not classify(qualified):
             continue
-        if PRAGMA in lines[node.lineno - 1]:
-            continue
-        if only_lines is not None and node.lineno not in only_lines:
+        if not in_namespace(qualified, TORCH_REFS_NAMESPACE) and (
+            name in file_allowed or PRAGMA in lines[node.lineno - 1]
+        ):
             continue
         found.append(f"{path}:{node.lineno}: forbidden torch compute call {name}()")
     return found

@@ -9,6 +9,7 @@ from flag_gems.ops.mm import get_higher_dtype, is_syrk_transpose_pair
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libtuner
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.gemm_contract import matrix_contract
 
 from ..utils.double_die import (
     copy_to_die,
@@ -662,6 +663,7 @@ def _alloc_mm_out(shape, dtype, device):
     return torch.empty((M, N), device=device, dtype=dtype)
 
 
+@matrix_contract(2)
 def mm(a, b):
     logger.debug("GEMS_EVAS MM")
     device = a.device
@@ -691,8 +693,16 @@ def mm(a, b):
 
 def mm_out(a, b, *, out):
     logger.debug("GEMS_EVAS MM_OUT")
-    assert a.ndim == 2 and b.ndim == 2, "mm expects 2D tensors"
-    assert a.shape[1] == b.shape[0], "incompatible dimensions"
+    # Keep out= validation and allocation here: they depend on the original
+    # output object, the read-only input registry, and the die layout.
+    if a.ndim != 2 or b.ndim != 2:
+        raise RuntimeError("expected two 2-D tensors")
+    if a.dtype != b.dtype or a.device != b.device:
+        raise RuntimeError("matrix inputs must have the same dtype and device")
+    if a.shape[1] != b.shape[0]:
+        raise RuntimeError("incompatible matrix dimensions")
+    if out is None:
+        raise TypeError("out is required")
     if _aliases_any(b, out) and prepared_die0(b) is not None:
         raise ValueError("Output buffer must not alias a prepared read-only b")
     if _aliases_any(a, out) and prepared_die0(a) is not None:
