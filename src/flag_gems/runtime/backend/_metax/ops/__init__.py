@@ -297,6 +297,7 @@ from .to_copy import to_copy
 from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .triplet_margin_loss import triplet_margin_loss
+from .unfold_backward import unfold_backward
 from .unique import _unique2
 from .unsafe_masked_index_put_accumulate import _unsafe_masked_index_put_accumulate
 from .upsample_linear1d import upsample_linear1d
@@ -617,6 +618,7 @@ __all__ = [
     "triangular_solve",
     "triangular_solve_out",
     "triplet_margin_loss",
+    "unfold_backward",
     "upsample_linear1d",
     "upsample_nearest2d",
     "weight_int8pack_mm",
