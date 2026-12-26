@@ -301,6 +301,10 @@ def test_log_softmax_backward_fp64(dim):
 
 
 @pytest.mark.log_softmax
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend overrides flag_gems.log_softmax with a separate backend kernel",
+)
 @pytest.mark.parametrize(
     "shape, dim, nan_index",
     [
