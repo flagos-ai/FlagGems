@@ -751,6 +751,9 @@ from .index_reduce_functional import (
 from .index_select import index_select
 from .index_select_backward import index_select_backward
 from .indices_copy import indices_copy, indices_copy_out  # noqa: F401
+from .infinitely_differentiable_gelu_backward import (
+    infinitely_differentiable_gelu_backward,
+)
 from .int_mm import int_mm, int_mm_out  # noqa: F401
 from .int_repr import int_repr
 from .inverse import inverse
@@ -2069,6 +2072,7 @@ __all__ = [
     "index_select_backward",
     "indices_copy",
     "indices_copy_out",
+    "infinitely_differentiable_gelu_backward",
     "inplace_fused_experts",
     "int_repr",
     "inverse",
