@@ -58,4 +58,7 @@ def test_clone_backward():
         is_backward=True,
     )
     bench.set_gems(flag_gems.clone)
+    # The profiled backward returns grad_output unchanged on both paths.
+    # Only the forward clone launches a device kernel.
+    bench.kernel_check_exempt = True
     bench.run()

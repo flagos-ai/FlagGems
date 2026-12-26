@@ -78,6 +78,73 @@ def test_clone_preserve_format_layout(dtype, case):
 
 
 @pytest.mark.clone
+@pytest.mark.skipif(
+    flag_gems.clone.__module__ != "flag_gems.ops.clone", reason="Generic clone only"
+)
+@pytest.mark.skipif(not utils.complex_is_supported, reason="Requires complex storage")
+@pytest.mark.parametrize(
+    "view",
+    [
+        pytest.param(lambda z: z.mH, id="adjoint"),
+        pytest.param(lambda z: z.conj().imag[0, 0], id="imag-scalar"),
+        pytest.param(torch._neg_view, id="negative"),
+        pytest.param(lambda z: z[:, 1::2].conj(), id="conj"),
+        pytest.param(lambda z: torch._neg_view(z[:, 1::2].conj()), id="both"),
+    ],
+)
+def test_clone_registered_lazy_views(view, caplog):
+    source = torch.tensor(
+        [[1j, 1 + 2j, 3j, 3 - 1j, -5j], [7j, -2 + 1j, 8j, 1 + 0j, -10j]],
+        dtype=torch.complex64,
+    )
+    base = source.to(flag_gems.device)
+    x = view(base)
+    flags = x.is_conj(), x.is_neg()
+    assert any(flags)
+    # CPU and CUDA can differ on signed zeros in complex negation.
+    expected = torch.clone(x).cpu()
+
+    # Register only clone: even the native resolvers can dispatch back to it.
+    lib = torch.library.Library("aten", "IMPL")
+    previous = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=["clone"])
+        with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.clone)):
+            actual = torch.clone(x)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous
+
+    assert f"{utils.gems_log_prefix(flag_gems.clone)} CLONE" in caplog.messages
+    assert (x.is_conj(), x.is_neg()) == flags
+    assert not actual.is_conj() and not actual.is_neg()
+    assert not torch._C._is_alias_of(actual, x)
+    assert actual.dtype == expected.dtype
+    assert actual.device == x.device
+    assert actual.stride() == expected.stride()
+    actual = actual.cpu()
+    if expected.is_complex():
+        actual = torch.view_as_real(actual)
+        expected = torch.view_as_real(expected)
+    utils.gems_assert_equal(actual.view(torch.int32), expected.view(torch.int32))
+    utils.gems_assert_equal(base.cpu(), source)
+
+
+@pytest.mark.clone
+@pytest.mark.skipif(
+    flag_gems.clone.__module__ != "flag_gems.ops.clone", reason="Generic clone only"
+)
+def test_clone_real_negative_view():
+    base = torch.tensor([[0.0, -0.0, 1.0], [-2.0, 3.0, -4.0]])
+    x = torch._neg_view(base.to(flag_gems.device).t())
+    actual = flag_gems.clone(x)
+    assert not actual.is_neg()
+    assert actual.stride() == x.stride()
+    expected = -base.t()
+    utils.gems_assert_equal(actual.cpu().view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.clone
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_clone_non_contiguous_values(dtype):
     # Cloning a non-contiguous input must produce a tensor equal to the
