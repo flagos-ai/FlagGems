@@ -1,4 +1,5 @@
 import logging
+import sys
 
 import pytest
 import torch
@@ -16,6 +17,16 @@ generic_math = (
     flag_gems._scaled_dot_product_attention_math.__module__
     == "flag_gems.ops._scaled_dot_product_attention_math"
 )
+
+
+def impl_supports(feature):
+    """Whether the implementation behind the op supports an optional feature.
+
+    The capability flags live in the module that implements the op, so a case
+    is only run where the implementation actually supports it.
+    """
+    module = sys.modules.get(flag_gems._scaled_dot_product_attention_math.__module__)
+    return bool(getattr(module, feature, False))
 
 
 @pytest.fixture
@@ -98,6 +109,95 @@ def test_scaled_dot_product_attention_math(
 
     res_out, res_weights = flag_gems._scaled_dot_product_attention_math(
         q, k, v, attn_mask=attn_mask, is_causal=is_causal, scale=scale
+    )
+
+    utils.gems_assert_close(res_out, ref_out, dtype, atol=3e-2)
+    utils.gems_assert_close(res_weights, ref_weights, dtype, atol=3e-2)
+
+
+@pytest.mark.scaled_dot_product_attention_math
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_scaled_dot_product_attention_math_finite_mask_min(dtype):
+    # Equal logits give uniform weights even at the lowest finite bias.
+    # Use a partial last key tile so padding must stay out of the denominator.
+    q = torch.zeros(1, 1, 8, 16, dtype=dtype, device=device)
+    k = torch.zeros(1, 1, 17, 16, dtype=dtype, device=device)
+    v = torch.ones_like(k)
+    attn_mask = torch.full((8, 17), torch.finfo(dtype).min, dtype=dtype, device=device)
+    attn_mask[1, :] = -float("inf")  # Fully masked: zero weights and output.
+    attn_mask[2, 1:-1] = -float("inf")  # Keep only the first and last real keys.
+
+    # Upcast: with all-ones values the reference's weights-times-values product
+    # accumulates the reduced-precision rounding of every key coherently, which
+    # alone exceeds the float32 tolerance.
+    ref_out, ref_weights = sdpa_math(
+        utils.to_reference(q, upcast=True),
+        utils.to_reference(k, upcast=True),
+        utils.to_reference(v, upcast=True),
+        attn_mask=utils.to_reference(attn_mask, upcast=True),
+    )
+    out, weights = flag_gems._scaled_dot_product_attention_math(
+        q, k, v, attn_mask=attn_mask
+    )
+
+    utils.gems_assert_close(out, ref_out, dtype)
+    utils.gems_assert_close(weights, ref_weights, dtype)
+
+
+@pytest.mark.scaled_dot_product_attention_math
+@pytest.mark.skipif(
+    not impl_supports("SUPPORTS_VALUE_DIM"),
+    reason="The implementation behind the op does not support a value head dim "
+    "different from the query head dim",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_scaled_dot_product_attention_math_value_dim(dtype):
+    """V may have its own head dim, in which case the output carries it."""
+    utils.init_seed(1234567890)
+
+    q = torch.randn(2, 4, 16, 32, dtype=dtype, device=device)
+    k = torch.randn(2, 4, 16, 32, dtype=dtype, device=device)
+    v = torch.randn(2, 4, 16, 64, dtype=dtype, device=device)
+
+    ref_out, ref_weights = sdpa_math(
+        utils.to_reference(q), utils.to_reference(k), utils.to_reference(v)
+    )
+
+    res_out, res_weights = flag_gems._scaled_dot_product_attention_math(q, k, v)
+
+    assert res_out.shape == ref_out.shape
+    utils.gems_assert_close(res_out, ref_out, dtype, atol=3e-2)
+    utils.gems_assert_close(res_weights, ref_weights, dtype, atol=3e-2)
+
+
+@pytest.mark.scaled_dot_product_attention_math
+@pytest.mark.skipif(
+    not impl_supports("SUPPORTS_BOOL_ATTN_MASK"),
+    reason="The implementation behind the op does not support a boolean attn_mask",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_scaled_dot_product_attention_math_bool_attn_mask(dtype):
+    """A boolean mask means True attends, False is masked out."""
+    utils.init_seed(1234567890)
+
+    q = torch.randn(2, 4, 16, 32, dtype=dtype, device=device)
+    k = torch.randn(2, 4, 16, 32, dtype=dtype, device=device)
+    v = torch.randn(2, 4, 16, 32, dtype=dtype, device=device)
+    attn_mask = torch.zeros(16, 16, dtype=torch.bool, device=device)
+    attn_mask[:, ::2] = True
+    attn_mask[0, :] = True
+    # The float equivalent of a boolean mask is the additive bias 0 / -inf.
+    ref_mask = torch.where(attn_mask, 0.0, -float("inf")).to(dtype)
+
+    ref_out, ref_weights = sdpa_math(
+        utils.to_reference(q),
+        utils.to_reference(k),
+        utils.to_reference(v),
+        attn_mask=utils.to_reference(ref_mask),
+    )
+
+    res_out, res_weights = flag_gems._scaled_dot_product_attention_math(
+        q, k, v, attn_mask=attn_mask
     )
 
     utils.gems_assert_close(res_out, ref_out, dtype, atol=3e-2)
