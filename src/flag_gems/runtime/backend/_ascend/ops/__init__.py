@@ -160,6 +160,7 @@ from .cumulative_trapezoid import cumulative_trapezoid
 from .deg2rad import deg2rad
 from .deg2rad_ import deg2rad_
 from .deg2rad_out import deg2rad_out
+from .detach_copy import detach_copy
 from .diag import diag
 from .diag_embed import diag_embed
 from .diagflat import diagflat
@@ -806,6 +807,7 @@ __all__ = [
     "deg2rad",
     "deg2rad_",
     "deg2rad_out",
+    "detach_copy",
     "diag",
     "diag_embed",
     "diagflat",
