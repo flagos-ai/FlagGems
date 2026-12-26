@@ -279,7 +279,7 @@ def test_min_backward_nan(shape, dtype):
     if flag_gems.vendor_name == "ascend":
         pytest.skip("Ascend min/min_dim vendor override is forward-only")
     inp = _nan_input(shape, dtype)
-    ref_inp = inp.detach().clone().requires_grad_(True)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_(True)
     res_inp = inp.detach().clone().requires_grad_(True)
     grad = torch.randn((), dtype=dtype, device=flag_gems.device)
 
@@ -288,7 +288,7 @@ def test_min_backward_nan(shape, dtype):
     assert bool(torch.isnan(ref_out))
     assert bool(torch.isnan(res_out))
 
-    (ref_dx,) = torch.autograd.grad(ref_out, ref_inp, grad)
+    (ref_dx,) = torch.autograd.grad(ref_out, ref_inp, utils.to_reference(grad))
     (res_dx,) = torch.autograd.grad(res_out, res_inp, grad)
     utils.gems_assert_close(res_dx, ref_dx, dtype, equal_nan=True)
 
