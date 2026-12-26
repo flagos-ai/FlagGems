@@ -466,6 +466,59 @@ def test_accuracy_foreach_paired_noncontiguous(key):
     "key",
     [
         pytest.param("_foreach_add.List", marks=pytest.mark.foreach_add_list),
+        pytest.param("_foreach_add_.List", marks=pytest.mark.foreach_add_list_),
+        pytest.param(
+            "_foreach_addcmul.Scalar", marks=pytest.mark.foreach_addcmul_scalar
+        ),
+        pytest.param(
+            "_foreach_addcmul_.Scalar", marks=pytest.mark.foreach_addcmul_scalar_
+        ),
+    ],
+)
+def test_foreach_broadcast_zero_dim_operand(key):
+    # Distinct initialized neighbors make an accidental flat load deterministic.
+    backing = torch.tensor([2.0, 3.0, 7.0, 7.0, 7.0], device=flag_gems.device)
+    x = torch.arange(1, 5, device=flag_gems.device, dtype=torch.float32)
+    inputs = [x, x.clone()]
+    args = [[backing[0], backing[1]]]
+    core, _, inplace = _key_parts(key)
+    if core == "addcmul":
+        args.insert(0, [torch.ones_like(t) for t in inputs])
+
+    ref = _to_ref([t.clone() for t in inputs])
+    expected = _aten(key)(ref, *_to_ref(args))
+    actual = BINARY_WRAPPERS[key](inputs, *args)
+    _compare(inputs if inplace else actual, ref if inplace else expected, x.dtype)
+
+
+@pytest.mark.foreach_add
+@pytest.mark.foreach_add_list
+def test_foreach_broadcast_preserves_scalar_promotion():
+    x = torch.ones(4, dtype=torch.float16, device=flag_gems.device)
+    y = torch.arange(4, dtype=torch.float32, device=flag_gems.device)
+    # The two pairs have the same input dtypes, but different output dtypes.
+    lhs, rhs = [x, x], [y[0], y]
+    expected = torch._foreach_add(_to_ref(lhs), _to_ref(rhs))
+    actual = BINARY_WRAPPERS["_foreach_add.List"](lhs, rhs)
+    for got, want in zip(actual, expected):
+        gems_assert_close(got, want, want.dtype)
+
+
+@pytest.mark.foreach_add_
+@pytest.mark.foreach_add_list_
+def test_foreach_broadcast_rejects_expanding_destination():
+    x = torch.ones((), device=flag_gems.device)
+    y = torch.ones(4, device=flag_gems.device)
+    with pytest.raises(RuntimeError, match="broadcast shape"):
+        BINARY_WRAPPERS["_foreach_add_.List"]([x], [y])
+
+
+@pytest.mark.foreach_add
+@pytest.mark.foreach_addcmul
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param("_foreach_add.List", marks=pytest.mark.foreach_add_list),
         pytest.param(
             "_foreach_addcmul.Scalar", marks=pytest.mark.foreach_addcmul_scalar
         ),

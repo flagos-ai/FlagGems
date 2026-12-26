@@ -826,8 +826,8 @@ def foreach_binary_kernel(
     match up the wrong elements, so both sides are staged to dense form by the
     caller before they reach here.
 
-    ``B_SCALAR`` is the ``.Tensor`` broadcast case: the second operand holds a
-    single element, so it is loaded once per program and splatted by the
+    ``B_SCALAR`` handles a shared ``.Tensor`` or a list of scalar tensors.
+    Each scalar is loaded once per program and splatted by the
     element-wise function instead of being materialised into a full-size copy
     on the host.  Reading it here is a uniform device load; reading it back on
     the host with ``.item()`` would synchronise and drain every queued launch.
@@ -2170,6 +2170,17 @@ def _dense(t: torch.Tensor) -> torch.Tensor:
     return t.contiguous()
 
 
+def _broadcast_operands(a, *others, inplace):
+    """Expand a single list entry before staging it for flat indexing."""
+    expanded = torch.broadcast_tensors(a, *others)
+    if inplace and expanded[0].shape != a.shape:
+        raise RuntimeError(
+            f"output with shape {list(a.shape)} doesn't match the broadcast shape "
+            f"{list(expanded[0].shape)}"
+        )
+    return expanded
+
+
 def _check_same_length(a: Sequence[torch.Tensor], b: Sequence[Any], what: str) -> None:
     if len(a) != len(b):
         raise RuntimeError(
@@ -2225,8 +2236,10 @@ def _promote_dtypes(
     if out is None:
         out = torch.result_type(_promotion_probe(a), _promotion_probe(b))
         if c is not None:
+            # Two scalar inputs still form a weak scalar against a tensor.
+            shape = () if a.ndim == b.ndim == 0 else (0,)
             out = torch.result_type(
-                torch.empty(0, dtype=out, device="meta"), _promotion_probe(c)
+                torch.empty(shape, dtype=out, device="meta"), _promotion_probe(c)
             )
         _PROMOTION_CACHE[key] = out
     return out
@@ -2733,7 +2746,11 @@ def foreach_binary_list(
     # dtype) the same rank class -- need no bucketing at all: one launch, one
     # metadata buffer.  This is the optimizer hot path, so it is decided and
     # executed by a helper that never touches the per-tensor bookkeeping below.
-    if not copy_semantics:
+    # Flat indexing requires equal shapes within each pair. The .Tensor
+    # overload has its own uniform scalar load and needs no expansion.
+    if not copy_semantics and (
+        scalar_operand or [t.shape for t in self] == [t.shape for t in other]
+    ):
         homogeneous = _binary_homogeneous(
             self,
             other,
@@ -2751,7 +2768,9 @@ def foreach_binary_list(
             return homogeneous
 
     results: List[torch.Tensor] = []
-    buckets: Dict[Tuple[Any, torch.dtype, torch.dtype], Tuple[List, List, List]] = {}
+    buckets: Dict[
+        Tuple[Any, torch.dtype, torch.dtype, torch.dtype, bool], Tuple[List, List, List]
+    ] = {}
     writebacks: List[Tuple[torch.Tensor, torch.Tensor]] = []
     prev_key = None
     prev_promotion = None
@@ -2785,6 +2804,11 @@ def foreach_binary_list(
                 prev_out_dtype = out_dtype
             else:
                 out_dtype = prev_out_dtype
+        # Resolve promotion on the original ranks: a zero-dimensional
+        # operand can be a weak scalar even when its expanded view is not.
+        load_scalar = scalar_operand or (not copy_semantics and b.ndim == 0)
+        if not load_scalar and not copy_semantics and a.shape != b.shape:
+            a, b = _broadcast_operands(a, b, inplace=inplace)
         contiguous_a = a.is_contiguous()
         src_a = a if contiguous_a else _dense(a)
         src_b = b if b.is_contiguous() else _dense(b)
@@ -2814,7 +2838,7 @@ def foreach_binary_list(
                 else torch.empty_like(src_a, dtype=out_dtype)
             )
             results.append(dst)
-        key = (a.device, src_a.dtype, src_b.dtype)
+        key = (a.device, src_a.dtype, src_b.dtype, out_dtype, load_scalar)
         if key != prev_key:
             bucket = buckets.get(key)
             if bucket is None:
@@ -2824,10 +2848,8 @@ def foreach_binary_list(
         bucket[1].append(src_b)
         bucket[2].append(dst)
 
-    for (device, a_dt, b_dt), (a_list, b_list, d_list) in buckets.items():
-        _launch_binary_group(
-            a_list, b_list, d_list, fn, a_dt, b_dt, device, alpha, scalar_operand
-        )
+    for (device, a_dt, b_dt, _, load_scalar), group in buckets.items():
+        _launch_binary_group(*group, fn, a_dt, b_dt, device, alpha, load_scalar)
 
     _finish_inplace(results, writebacks)
     return results
@@ -3056,15 +3078,11 @@ def _launch_binary_group(
     # concatenation walked every integer a second time and allocated three
     # intermediate lists, which at sixteen positions was measurable here.  An
     # in-place call writes back into its inputs, so the destination run repeats
-    # the pointers read above instead of reading them again.  The broadcast
-    # operand is one repeated single-element tensor, and the kernel only ever
-    # dereferences its first entry, so its run is one read.
+    # the pointers read above instead of reading them again. A .List may
+    # supply a distinct zero-dimensional tensor for each position.
     inplace = d_list is a_list
     values = ptrs_a[:] if inplace else ptrs_a
-    if b_scalar:
-        values.extend([b_list[0].data_ptr()] * nt)
-    else:
-        values.extend(map(_DATA_PTR, b_list))
+    values.extend(map(_DATA_PTR, b_list))
     values.extend(ptrs_a if inplace else map(_DATA_PTR, d_list))
     values.extend(numels)
     meta = _device_meta(values, device)
@@ -3569,6 +3587,7 @@ def foreach_ternary(
     *,
     inplace: bool = False,
     allowed_dtypes: Optional[frozenset] = None,
+    lerp: bool = False,
 ) -> List[torch.Tensor]:
     """``fn(self[i], tensor1[i], tensor2[i], scalar[i])`` for every position.
 
@@ -3656,6 +3675,18 @@ def foreach_ternary(
             prev_out_dtype = out_dtype
         else:
             out_dtype = prev_out_dtype
+        if not same:
+            # lerp accepts a different weight dtype only for a scalar weight.
+            if lerp and (a.dtype != b.dtype or (a.dtype != c.dtype and c.ndim)):
+                raise RuntimeError("lerp expects matching dtypes for tensor operands")
+            # The ternary kernel reads all three pointers with one dtype.
+            # Convert weak scalars before expanding their views.
+            if not inplace:
+                a = a.to(out_dtype)
+            b = b.to(out_dtype)
+            c = c.to(out_dtype)
+        if not (a.shape == b.shape == c.shape):
+            a, b, c = _broadcast_operands(a, b, c, inplace=inplace)
         contiguous_a = a.is_contiguous()
         src_a = a if contiguous_a else _dense(a)
         src_b = b if b.is_contiguous() else _dense(b)
@@ -3838,6 +3869,11 @@ def _ternary_homogeneous(
     hand, so only the first pair is examined.  The concatenation is returned
     so the launcher can read the pointer run off it instead of rebuilding it.
     """
+    shapes = [t.shape for t in a_l]
+    if shapes != [t.shape for t in b_l] or (
+        not same_bc and shapes != [t.shape for t in c_l]
+    ):
+        return None, None
     dtype = a_l[0].dtype
     if not dtype.is_floating_point:
         return None, None
