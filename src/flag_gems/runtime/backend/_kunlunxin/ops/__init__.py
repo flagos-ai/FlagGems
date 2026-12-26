@@ -1231,6 +1231,7 @@ from .to_dense_backward import to_dense_backward  # noqa: F401
 from .topk import topk
 from .trace import trace
 from .trapezoid import trapezoid_x  # noqa: F401
+from .trapz import trapz  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out  # noqa: F401
 from .tril import tril, tril_, tril_out
 from .tril_indices import tril_indices  # noqa: F401
@@ -2602,6 +2603,7 @@ __all__ = [
     "topk",
     "trace",
     "trapezoid_x",
+    "trapz",
     "triangular_solve",
     "triangular_solve_out",
     "tril",
