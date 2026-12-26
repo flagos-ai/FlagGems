@@ -414,3 +414,45 @@ def test_negative_indices_value_gradients(strided):
         actual = torch.autograd.grad(y, (x, values), grad)
         for got, want in zip(actual, expected):
             utils.gems_assert_equal(got, utils.to_reference(want))
+
+
+@pytest.mark.unsafe_masked_index_put_accumulate_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin regression")
+@pytest.mark.unsafe_masked_index_put_accumulate
+def test_two_index_autograd_no_native():
+    dev = flag_gems.device
+    x = torch.zeros((2, 4), device=dev, requires_grad=True)
+    v = torch.ones(3, device=dev, requires_grad=True)
+    indices = [
+        torch.tensor([0, 1, -1], device=dev),
+        torch.tensor([-9, 99, 1], device=dev),
+    ]
+    mask = torch.tensor([True, True, False], device=dev)
+    g = torch.arange(8.0, device=dev).reshape(2, 4)
+    ref = torch.ops.aten._unsafe_masked_index_put_accumulate.default(
+        x, mask, indices, v
+    )
+    expected = torch.autograd.grad(ref, (x, v), g)
+    y = flag_gems._unsafe_masked_index_put_accumulate(x, mask, indices, v)
+    utils.gems_assert_equal(y, utils.to_reference(ref))
+    with NoNativeCompute():
+        got = torch.autograd.grad(y, (x, v), g)
+    for a, b in zip(got, expected):
+        utils.gems_assert_equal(a, utils.to_reference(b))
+
+
+@pytest.mark.unsafe_masked_index_put_accumulate_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin regression")
+@pytest.mark.unsafe_masked_index_put_accumulate
+def test_masked_empty_gradient():
+    dev = flag_gems.device
+    x = torch.empty(0, device=dev, requires_grad=True)
+    v = torch.ones(1, device=dev, requires_grad=True)
+    y = flag_gems._unsafe_masked_index_put_accumulate(
+        x, torch.tensor([False], device=dev), [torch.tensor([0], device=dev)], v
+    )
+    grad = torch.empty_like(y)
+    with NoNativeCompute():
+        dx, dv = torch.autograd.grad(y, (x, v), grad)
+    assert dx.shape == x.shape
+    utils.gems_assert_equal(dv, utils.to_reference(torch.zeros_like(v)))
