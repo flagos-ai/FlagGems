@@ -298,3 +298,17 @@ def test_log_softmax_backward_fp64(dim):
         torch.float64,
         reduce_dim=shape[dim],
     )
+
+
+@pytest.mark.log_softmax
+@pytest.mark.parametrize("shape", [(8, 4096), (3, 40000), (4097, 7)])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_log_softmax_inner_tiles(shape, dtype):
+    # Rows above 32K span several tiles, shorter ones fit in a single tile.
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch._log_softmax(ref_inp, dim=-1, half_to_float=False)
+    res_out = flag_gems.log_softmax(inp, dim=-1)
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
