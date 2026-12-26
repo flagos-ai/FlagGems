@@ -20,7 +20,9 @@ from flag_gems.ops.__rshift__ import __rshift__
 from flag_gems.ops.__xor__ import xor_scalar  # noqa: F401
 from flag_gems.ops.__xor__ import xor, xor_, xor_scalar_, xor_scalar_tensor
 from flag_gems.ops._adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
-from flag_gems.ops._adaptive_avg_pool3d import _adaptive_avg_pool3d
+from flag_gems.ops._adaptive_avg_pool3d import (
+    _adaptive_avg_pool3d,
+)
 from flag_gems.ops._adaptive_avg_pool3d import (
     _adaptive_avg_pool3d_out as adaptive_avg_pool3d_out,
 )
@@ -3650,5 +3652,6 @@ __all__ = [
     "zeros_like",
 ]
 from .flash_attn_varlen import flash_attn_varlen_fun
+
 "flash_mla", "flash_attn_varlen_fun",
 from .flash_api import flash_mla

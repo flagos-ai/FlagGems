@@ -11,16 +11,25 @@ lib.define(
     "bool causal=True) -> Tensor"
 )
 
+
 @impl_abstract("flag_gems::flash_attn_varlen_fun")
-def flash_attn_varlen_fun_abstract(q, k, v, cu_q, cu_k, softmax_scale, num_heads, max_seqlen_q, max_seqlen_k, causal):
+def flash_attn_varlen_fun_abstract(
+    q, k, v, cu_q, cu_k, softmax_scale, num_heads, max_seqlen_q, max_seqlen_k, causal
+):
     return torch.empty_like(q)
 
+
 @impl(lib, "IX")
-def flash_attn_varlen_fun_impl(q, k, v, cu_q, cu_k, softmax_scale, num_heads, max_seqlen_q, max_seqlen_k, causal):
+def flash_attn_varlen_fun_impl(
+    q, k, v, cu_q, cu_k, softmax_scale, num_heads, max_seqlen_q, max_seqlen_k, causal
+):
     out = torch.empty_like(q)
     # TODO: 后续填充FlagTree kernel
     return out
 
+
 @impl(lib, "CPU")
-def flash_attn_varlen_fun_cpu(q, k, v, cu_q, cu_k, softmax_scale, num_heads, max_seqlen_q, max_seqlen_k, causal):
+def flash_attn_varlen_fun_cpu(
+    q, k, v, cu_q, cu_k, softmax_scale, num_heads, max_seqlen_q, max_seqlen_k, causal
+):
     raise NotImplementedError("flash_attn_varlen_fun only support IX backend")
