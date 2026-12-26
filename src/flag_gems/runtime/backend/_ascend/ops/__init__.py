@@ -48,6 +48,7 @@ from .adaptive_max_pool3d import adaptive_max_pool3d
 from .add import add
 from .add_relu_ import add_relu_
 from .addbmm import addbmm
+from .addbmm_backward import addbmm_backward
 from .addcdiv_ import addcdiv_
 from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
 from .addr import addr
@@ -697,6 +698,7 @@ __all__ = [
     "add",
     "add_relu_",
     "addbmm",
+    "addbmm_backward",
     "addcdiv_",
     "addmm",
     "addmm_dtype",
