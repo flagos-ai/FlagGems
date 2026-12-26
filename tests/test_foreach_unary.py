@@ -457,6 +457,121 @@ def test_accuracy_foreach_unary_inplace_writes_through_views(name):
 
 
 @pytest.mark.foreach_unary
+@pytest.mark.foreach_log2_
+@pytest.mark.skipif(
+    not IS_KUNLUNXIN,
+    reason="KLX fused in-place log2: >4-effective-dim non-contiguous view",
+)
+def test_accuracy_foreach_log2_inplace_high_rank_view():
+    """In-place log2 on a view that collapses to five effective strides.
+
+    The KLX fused kernel can flat-address at most four effective dims.  A view
+    with more must be routed through the executor; truncating to the last four
+    drops the outer stride and writes the wrong elements.  This is a regression
+    test for that case, scoped to the backend whose fused path introduced it.
+    """
+    storage = _sample((2, 3, 4, 5, 6), torch.float32, flag_gems.device, "log2")
+    view = storage.permute(0, 2, 4, 1, 3)
+    assert len(view.shape) == 5
+
+    ref_storage = to_reference(storage.clone())
+    ref_view = ref_storage.permute(0, 2, 4, 1, 3)
+
+    torch._foreach_log2_([ref_view])
+    ret = _gems_op("log2", inplace=True)([view])
+
+    del ret
+    gems_assert_close(storage, ref_storage, storage.dtype)
+
+
+@pytest.mark.foreach_unary
+@pytest.mark.foreach_log2_
+@pytest.mark.skipif(
+    not IS_KUNLUNXIN,
+    reason="KLX fused in-place log2: strided and storage-offset views",
+)
+def test_accuracy_foreach_log2_inplace_strided_views(monkeypatch):
+    """Fused KLX path must write transposed, gappy and offset views in place.
+
+    Each view collapses to at most four effective strides, so the call must go
+    through the fused ``_run_one`` dispatcher (two ``_log2_strided`` launches
+    for the non-contiguous views and one ``_log2_flat`` launch for the
+    contiguous storage-offset slice) instead of delegating to the executor.
+    Elements outside the views must stay untouched in the backing storages.
+    """
+    import sys
+
+    transposed = _sample((10, 8), torch.float32, flag_gems.device, "log2")
+    gappy = _sample((6, 16), torch.float32, flag_gems.device, "log2")
+    offset = _sample((40,), torch.float32, flag_gems.device, "log2")
+    storages = [transposed, gappy, offset]
+    originals = [storage.clone() for storage in storages]
+    views = [transposed[:8].t(), gappy[:, ::2], offset[7:31]]
+
+    untouched = []
+    for storage in storages:
+        mask = torch.ones_like(storage, dtype=torch.bool)
+        untouched.append(mask)
+    untouched[0][:8] = False
+    untouched[1][:, ::2] = False
+    untouched[2][7:31] = False
+
+    ref_storages = [to_reference(storage.clone()) for storage in storages]
+    ref_views = [
+        ref_storages[0][:8].t(),
+        ref_storages[1][:, ::2],
+        ref_storages[2][7:31],
+    ]
+    torch._foreach_log2_(ref_views)
+
+    impl = _gems_op("log2", inplace=True)
+    klx_log2 = sys.modules[impl.__module__]
+    executor_calls = []
+    monkeypatch.setattr(
+        klx_log2,
+        "_executor_foreach_log2_",
+        lambda tensors: executor_calls.append(tensors),
+    )
+    run_one_calls = []
+    real_run_one = klx_log2._run_one
+
+    def counting_run_one(tensor):
+        run_one_calls.append(tensor)
+        return real_run_one(tensor)
+
+    monkeypatch.setattr(klx_log2, "_run_one", counting_run_one)
+
+    kernel_calls = []
+
+    class _KernelSpy:
+        def __init__(self, kernel, name):
+            self._kernel = kernel
+            self._name = name
+
+        def __getitem__(self, grid):
+            kernel_calls.append(self._name)
+            return self._kernel[grid]
+
+    for name in ("_log2_strided", "_log2_flat", "_log2_multi"):
+        monkeypatch.setattr(klx_log2, name, _KernelSpy(getattr(klx_log2, name), name))
+
+    ret = _gems_op("log2", inplace=True)(views)
+    del ret
+
+    assert not executor_calls
+    assert len(run_one_calls) == 3
+    assert kernel_calls.count("_log2_strided") == 2
+    assert kernel_calls.count("_log2_flat") == 1
+    assert kernel_calls.count("_log2_multi") == 0
+
+    for storage, original, mask, ref_storage in zip(
+        storages, originals, untouched, ref_storages
+    ):
+        gems_assert_close(storage, ref_storage, storage.dtype)
+        gems_assert_equal(storage[mask], to_reference(original)[mask])
+
+
+@pytest.mark.foreach_unary
 def test_accuracy_foreach_unary_inplace_rejects_overlap():
     """``expand`` aliases one element many times; ATen refuses to write it."""
     src = torch.randn(1, 8, device=flag_gems.device).expand(4, 8)

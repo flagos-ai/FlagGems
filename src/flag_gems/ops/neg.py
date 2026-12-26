@@ -28,6 +28,7 @@ from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 _NVIDIA_NAN_SEMANTICS = tl.constexpr(runtime_device.vendor_name == "nvidia")
 _MTHREADS_BF16_NEG = tl.constexpr(runtime_device.vendor_name == "mthreads")
+_KUNLUNXIN_BF16_NEG = tl.constexpr(runtime_device.vendor_name == "kunlunxin")
 
 
 @triton.jit
@@ -58,6 +59,20 @@ def _flip_sign_bit(x, integer_type: tl.constexpr, width: tl.constexpr):
 
 
 @triton.jit
+def _flip_sign_bit_bf16(x):
+    # Kunlunxin's XPU lowering rejects a 16-bit bitcast of bf16
+    # ("Cannot bitcast data-type of size 32 to data-type of size 16"), which
+    # made every bf16 neg / foreach-neg call fail to compile there.  bf16 is
+    # exactly representable in fp32, so widen, flip the fp32 sign bit and
+    # narrow back.  The NaN lane keeps the original bf16 arithmetic result.
+    xf = x.to(tl.float32)
+    sign = tl.full((), 1, tl.uint32) << 31
+    flipped = (xf.to(tl.uint32, bitcast=True) ^ sign).to(tl.uint32)
+    flipped = flipped.to(tl.float32, bitcast=True)
+    return tl.where(x == x, flipped, (-x).to(tl.float32)).to(tl.bfloat16)
+
+
+@triton.jit
 def _negative_value(x):
     # Arithmetic 0-x may lose the sign of +0. Flip finite/inf sign bits
     # explicitly and preserve the backend's dtype-dependent NaN behavior.
@@ -72,6 +87,8 @@ def _negative_value(x):
         # exactly representable in fp32, so negate there and narrow back;
         # this keeps signed zeros and the native NaN behavior intact.
         return _flip_sign_bit(x.to(tl.float32), tl.uint32, 32).to(tl.bfloat16)
+    elif x.dtype == tl.bfloat16 and _KUNLUNXIN_BF16_NEG:
+        return _flip_sign_bit_bf16(x)
     elif x.dtype == tl.float16 or x.dtype == tl.bfloat16:
         return _flip_sign_bit(x, tl.uint16, 16)
     elif x.dtype == tl.float8e4nv or x.dtype == tl.float8e5:

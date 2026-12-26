@@ -208,7 +208,7 @@ def _try_fast(tensors):
 
 
 def _foreach_floor_(self):
-    logger.debug("GEMS _FOREACH_FLOOR_")
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_FLOOR_")
     tensors = check_tensor_list(self)
     if _try_fast(tensors):
         # In-place schemas return ``()``; returning the list would make the
