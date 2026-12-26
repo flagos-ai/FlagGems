@@ -19,7 +19,7 @@ import triton
 
 from flag_gems.ops.ones import ones_complex_kernel, ones_kernel
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils.shape_utils import real_view
+from flag_gems.utils.complex_views import real_view
 
 logger = logging.getLogger(__name__)
 

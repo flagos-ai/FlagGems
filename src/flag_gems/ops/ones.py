@@ -21,7 +21,8 @@ import triton.language as tl
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
-from flag_gems.utils.shape_utils import real_view, volume
+from flag_gems.utils.complex_views import real_view
+from flag_gems.utils.shape_utils import volume
 
 device_ = device
 logger = logging.getLogger(__name__)
