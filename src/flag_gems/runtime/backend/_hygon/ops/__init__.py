@@ -193,6 +193,7 @@ from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
 from .addmm_ import addmm_
 from .addmv_ import addmv_
 from .addr import addr
+from .amin import amin, amin_, amin_backward
 from .any import any, any_dim, any_dims
 from .arccosh_ import arccosh_
 from .argmax import argmax
@@ -584,6 +585,9 @@ __all__ = [
     "addmm_out",
     "addmv_",
     "addr",
+    "amin",
+    "amin_",
+    "amin_backward",
     "any",
     "any_dim",
     "any_dims",
