@@ -25,7 +25,9 @@ from flag_gems.ops.__xor__ import (  # noqa: F401
     xor_scalar_tensor,
 )
 from flag_gems.ops._adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
-from flag_gems.ops._adaptive_avg_pool3d import _adaptive_avg_pool3d
+from flag_gems.ops._adaptive_avg_pool3d import (
+    _adaptive_avg_pool3d,
+)
 from flag_gems.ops._adaptive_avg_pool3d import (
     _adaptive_avg_pool3d_out as adaptive_avg_pool3d_out,
 )
@@ -331,7 +333,9 @@ from flag_gems.ops._nested_from_padded import (
 from flag_gems.ops._nested_from_padded_and_nested_example import (
     _nested_from_padded_and_nested_example,
 )
-from flag_gems.ops._nested_from_padded_tensor import _nested_from_padded_tensor
+from flag_gems.ops._nested_from_padded_tensor import (
+    _nested_from_padded_tensor,
+)
 from flag_gems.ops._nested_from_padded_tensor import (
     _nested_from_padded_tensor_backward as nested_from_padded_tensor_backward,
 )
@@ -382,6 +386,7 @@ from flag_gems.ops._resize_output import _resize_output
 from flag_gems.ops._resize_output_ import _resize_output_
 from flag_gems.ops._rowwise_prune import _rowwise_prune
 from flag_gems.ops._safe_softmax import _safe_softmax
+from flag_gems.ops._safe_softmax import _safe_softmax as safe_softmax
 from flag_gems.ops._sample_dirichlet import _sample_dirichlet
 from flag_gems.ops._saturate_weight_to_fp16 import _saturate_weight_to_fp16
 from flag_gems.ops._scaled_dot_product_attention_math import (
@@ -3613,6 +3618,7 @@ __all__ = [
     "rsub_backward",
     "rsub_scalar",
     "rsub_tensor",
+    "safe_softmax",
     "scalar_tensor",
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_backward",
