@@ -24,7 +24,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.code_cache import code_cache_dir
@@ -468,6 +468,7 @@ def repeat_backward_kernel(
     REPEATS: tl.constexpr,
     GRAD_STRIDES: tl.constexpr,
     N_REPEATS: tl.constexpr,
+    PREFIX_GROUPS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     input_index = tle.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -478,6 +479,9 @@ def repeat_backward_kernel(
         accumulation_dtype = tl.float32
     parts = tl.zeros([BLOCK_SIZE], accumulation_dtype)
 
+    partials = ()
+    for level in tl.static_range(len(PREFIX_GROUPS.value)):
+        partials += (tl.zeros([BLOCK_SIZE], accumulation_dtype),)
     for replica in range(0, N_REPEATS.value):
         replica_remainder = replica
         input_remainder = input_index
@@ -491,28 +495,74 @@ def repeat_backward_kernel(
                 replica_coordinate * INPUT_SHAPE.value[axis] + input_coordinate
             )
             grad_offset += output_coordinate * GRAD_STRIDES.value[axis]
-        parts += tl.load(grad + grad_offset, mask=input_mask, other=0.0).to(
+        value = tl.load(grad + grad_offset, mask=input_mask, other=0.0).to(
             accumulation_dtype
         )
+        # ATen reduces added leading dimensions individually, storing each
+        # partial in the gradient dtype before the remaining replica sum.
+        pending = ()
+        for level in tl.static_range(len(PREFIX_GROUPS.value)):
+            total = partials[level] + value
+            complete = (replica + 1) % PREFIX_GROUPS.value[level] == 0
+            rounded = total.to(grad.dtype.element_ty).to(accumulation_dtype)
+            value = tl.where(complete, rounded, 0.0)
+            pending += (tl.where(complete, 0.0, total),)
+        partials = pending
+        parts += value
 
     tl.store(grad_input + input_index, parts, mask=input_mask)
 
 
 def repeat_backward(grad, repeats, input_shape):
-    """Sum all repeated copies into the input gradient in one Triton launch."""
+    """Sum all repeated copies, retaining ATen's leading-axis rounding."""
     logger.debug("GEMS REPEAT_BACKWARD")
     repeats = tuple(repeats)
     input_shape = tuple(input_shape)
     assert len(repeats) >= len(input_shape)
+    if (
+        device.vendor_name == "kunlunxin"
+        and grad.dtype == torch.bfloat16
+        and grad.numel()
+    ):
+        # On XPU the BF16 round trip inside the FP32 loop can preserve
+        # the low bits. Materialize only the added axes, in ATen order.
+        extra = len(repeats) - len(input_shape)
+        for size in repeats[:extra]:
+            if size == 1:
+                grad = grad[0]
+            else:
+                src_shape = (1,) + tuple(grad.shape[1:])
+                factors = (size,) + (1,) * (grad.ndim - 1)
+                grad = _reduce_replicas(grad, factors, src_shape)[0]
+        repeats = repeats[extra:]
+    return _reduce_replicas(grad, repeats, input_shape)
+
+
+def _reduce_replicas(grad, repeats, input_shape):
     padded_shape = (1,) * (len(repeats) - len(input_shape)) + input_shape
     grad_input = torch.empty(input_shape, dtype=grad.dtype, device=grad.device)
     n_input = math.prod(input_shape)
     if n_input == 0:
         return grad_input
     n_repeats = math.prod(repeats)
+    grad_strides = tuple(grad.stride())
+    prefix_groups = ()
+    extra = len(repeats) - len(input_shape)
+    if extra and n_repeats and grad.dtype in (torch.float16, torch.bfloat16):
+        # Walk replicas of the outermost dimension first. These dimensions
+        # have input extent one, so reordering does not move the input index.
+        prefix_groups = tuple(math.prod(repeats[:end]) for end in range(1, extra + 1))
+        padded_shape = input_shape + (1,) * extra
+        repeats = repeats[extra:] + repeats[:extra][::-1]
+        grad_strides = grad_strides[extra:] + grad_strides[:extra][::-1]
     # H20 core-shape measurements favor 256 input elements per CTA: it keeps
     # the repeated-index arithmetic amortized without reducing occupancy.
     block = 256
+    options = {}
+    if device.vendor_name == "kunlunxin":
+        # The XPU loop unroller drops the i32-to-i64 extension between the
+        # replica index and the vector of input offsets. Keep the typed loop.
+        options["isCloseUnrollControl"] = True
     with torch_device_fn.device(grad.device):
         repeat_backward_kernel[(triton.cdiv(n_input, block),)](
             grad,
@@ -520,33 +570,44 @@ def repeat_backward(grad, repeats, input_shape):
             n_input,
             INPUT_SHAPE=padded_shape,
             REPEATS=repeats,
-            GRAD_STRIDES=tuple(grad.stride()),
+            GRAD_STRIDES=grad_strides,
+            PREFIX_GROUPS=prefix_groups,
             N_REPEATS=n_repeats,
             BLOCK_SIZE=block,
             num_warps=4,
+            **options,
         )
     return grad_input
 
 
 def _repeat_impl(inp, sizes):
+    sizes = tuple(sizes)
+    if len(sizes) < inp.ndim:
+        raise RuntimeError("repeat dimensions cannot be fewer than input dimensions")
+    if any(s < 0 for s in sizes):
+        raise RuntimeError("repeat dimensions must be non-negative")
+    if inp.ndim == 0 and not sizes:
+        from flag_gems.ops.clone import clone
+
+        return clone(inp)
     return _repeat_func(inp, sizes)
 
 
 class RepeatAutogradFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, inp, sizes):
+    def forward(ctx, inp, sizes, forward_impl):
         ctx.input_shape = tuple(inp.shape)
         ctx.sizes = tuple(sizes)
-        return _repeat_impl(inp, sizes)
+        return forward_impl(inp, ctx.sizes)
 
     @staticmethod
     def backward(ctx, grad_output):
-        return repeat_backward(grad_output, ctx.sizes, ctx.input_shape), None
+        return repeat_backward(grad_output, ctx.sizes, ctx.input_shape), None, None
 
 
 def repeat(inp: torch.Tensor, sizes) -> torch.Tensor:
     logger.debug("GEMS REPEAT")
     if torch.is_grad_enabled() and inp.requires_grad:
-        return RepeatAutogradFunction.apply(inp, sizes)
+        return RepeatAutogradFunction.apply(inp, sizes, _repeat_impl)
 
     return _repeat_impl(inp, sizes)

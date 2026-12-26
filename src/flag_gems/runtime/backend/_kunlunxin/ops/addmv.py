@@ -4,6 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.addmv import addmv_backward as _generic_addmv_backward
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable_to, libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -15,6 +16,7 @@ from .addmm import (
     addmm_kernel,
     addmm_out,
 )
+from .mul import mul
 from .mv import mv
 
 logger = logging.getLogger(__name__)
@@ -320,8 +322,42 @@ def _addmv_impl(self, mat, vec, beta, alpha, out):
     return _addmv_triton(self, mat, vec, beta, alpha, out, N, M)
 
 
+def addmv_backward(grad_output, mat, vec, beta=1.0, alpha=1.0):
+    logger.debug("GEMS_KUNLUNXIN ADDMV_BACKWARD")
+    m, n = mat.shape
+    if grad_output.shape != (m,) or vec.shape != (n,):
+        raise ValueError("addmv_backward expects grad_output and vec to match mat")
+    if not (grad_output.device == mat.device == vec.device):
+        raise ValueError("addmv_backward expects all tensors on the same device")
+    if n == 0 or m == 0:
+        # The column mask must not suppress the bias gradient. Unlike the
+        # forward bias term, both gradients must preserve 0 * Inf and 0 * NaN.
+        db = mul(grad_output, beta) if m else torch.empty_like(grad_output)
+        dv = torch.full_like(vec, 0.0 * alpha)
+        return db, torch.empty_like(mat), dv
+    return _generic_addmv_backward(grad_output, mat, vec, beta=beta, alpha=alpha)
+
+
+class _AddmvFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, bias, mat, vec, beta, alpha):
+        ctx.save_for_backward(mat, vec)
+        ctx.beta = beta
+        ctx.alpha = alpha
+        return _addmv_impl(bias, mat, vec, beta, alpha, None)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        mat, vec = ctx.saved_tensors
+        return (*addmv_backward(grad_output, mat, vec, ctx.beta, ctx.alpha), None, None)
+
+
 def addmv(self, mat, vec, *, beta=1, alpha=1):
     logger.debug("GEMS_KUNLUNXIN ADDMV")
+    if torch.is_grad_enabled() and (
+        self.requires_grad or mat.requires_grad or vec.requires_grad
+    ):
+        return _AddmvFunction.apply(self, mat, vec, beta, alpha)
     return _addmv_impl(self, mat, vec, beta, alpha, None)
 
 

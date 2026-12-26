@@ -37,7 +37,7 @@ DTYPES = [
     pytest.param(
         torch.float64,
         marks=pytest.mark.skipif(
-            flag_gems.vendor_name in ("ascend", "iluvatar", "enflame")
+            flag_gems.vendor_name in ("ascend", "iluvatar", "enflame", "kunlunxin")
             or (
                 flag_gems.vendor_name == "mthreads"
                 and not TO_CPU
@@ -47,6 +47,8 @@ DTYPES = [
                 "FP64 arithmetic is unavailable on Iluvatar; "
                 "native backward rejects FP64 on Ascend/MUSA; "
                 "enflame/GCU does not support FP64; "
+                "Kunlunxin XPU does not support FP64 (float64 tensors are stored "
+                "as float32); "
                 "MUSA CPU-reference validation remains enabled"
             ),
         ),
@@ -570,10 +572,10 @@ def test_upsample_bilinear2d_backward_grad_input_channels_last_cache_reuse(dtype
 @pytest.mark.upsample_bilinear2d_backward
 @pytest.mark.upsample_bilinear2d_backward_grad_input
 @pytest.mark.skipif(
-    flag_gems.vendor_name in ("ascend", "iluvatar", "enflame"),
+    flag_gems.vendor_name in ("ascend", "iluvatar", "enflame", "kunlunxin"),
     reason=(
         "Ascend native rejects DT_DOUBLE; Iluvatar FP64 arithmetic is unavailable; "
-        "enflame/GCU does not support FP64"
+        "enflame/GCU does not support FP64; Kunlunxin XPU does not support FP64"
     ),
 )
 @pytest.mark.parametrize("align_corners", [False, True])
@@ -637,10 +639,10 @@ def test_upsample_bilinear2d_backward_fp64_opmath(
             (128, 132),
             torch.float64,
             marks=pytest.mark.skipif(
-                flag_gems.vendor_name in ("ascend", "iluvatar", "enflame"),
+                flag_gems.vendor_name in ("ascend", "iluvatar", "enflame", "kunlunxin"),
                 reason=(
                     "Ascend native rejects DT_DOUBLE; Iluvatar FP64 arithmetic is unavailable; "
-                    "enflame/GCU does not support FP64"
+                    "enflame/GCU does not support FP64; Kunlunxin XPU does not support FP64"
                 ),
             ),
         ),

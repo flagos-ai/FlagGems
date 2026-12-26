@@ -995,7 +995,7 @@ def _flat_eligible(dst, src):
     )
 
 
-def _launch_group(pairs, block_for_size=None):
+def _launch_group(pairs):
     first_dst, first_src, _ = pairs[0]
     device = first_dst.device
     with torch_device_fn.device(device):
@@ -1004,8 +1004,6 @@ def _launch_group(pairs, block_for_size=None):
             active = len(chunk)
             capacity = 1 << (active - 1).bit_length()
             block = _BLOCK
-            if block_for_size is not None:
-                block = block_for_size(max(n for _, _, n in chunk))
             args = []
             tiles = 0
             for dst, src, n in chunk:
@@ -1029,7 +1027,7 @@ def _storage_id(tensor):
 _get_storage_id = getattr(torch._C, "_storage_id", _storage_id)
 
 
-def _try_dense_copy(dsts, srcs, block_for_size=None):
+def _try_dense_copy(dsts, srcs):
     if not isinstance(dsts, (list, tuple)) or not isinstance(srcs, (list, tuple)):
         return False
     count = len(dsts)
@@ -1086,7 +1084,7 @@ def _try_dense_copy(dsts, srcs, block_for_size=None):
         writes.add(dst_storage)
         pairs.append((dst, src, n))
     if pairs:
-        _launch_group(pairs, block_for_size)
+        _launch_group(pairs)
     if empty:
         increment_version(empty)
     return True

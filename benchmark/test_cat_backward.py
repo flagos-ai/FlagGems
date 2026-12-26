@@ -46,7 +46,7 @@ class BackwardBenchmark(base.Benchmark):
 
         for shape in self.shapes:
             _ = self.forward_name
-            yield (rand(shape), rand((shape[0] + 1, shape[1])))
+            yield (rand(shape), rand((shape[0] + 1, *shape[1:])))
 
 
 @pytest.mark.cat
@@ -57,3 +57,38 @@ def test_cat_backward(monkeypatch):
 
     monkeypatch.setattr(Config, "mode", BenchMode.OPERATOR)
     BackwardBenchmark("cat", "cat_backward").run()
+
+
+class MixedDtypeBackwardBenchmark(BackwardBenchmark):
+    def get_case_iter(self, dtype):
+        if self.shapes:
+            y_dtype = torch.float16 if dtype == torch.float32 else torch.float32
+            x_shape = tuple(self.shapes[0])
+            y_shape = (x_shape[0] + 1, *x_shape[1:])
+            yield self._case_from_plan(
+                dtype,
+                0,
+                consts.BenchmarkCasePlan(
+                    shape={"x": x_shape, "y": y_shape},
+                    params={"x_dtype": str(dtype), "y_dtype": str(y_dtype)},
+                    builder_args=(x_shape, y_shape, y_dtype),
+                ),
+            )
+
+    def build_inputs(self, case):
+        x_shape, y_shape, y_dtype = case.builder_args[0].builder_args
+        return (
+            torch.rand(x_shape, device=flag_gems.device, dtype=case.dtype),
+            torch.rand(y_shape, device=flag_gems.device, dtype=y_dtype),
+        )
+
+
+@pytest.mark.cat
+@pytest.mark.cat_backward
+def test_cat_backward_mixed_dtype(monkeypatch):
+    from .conftest import Config
+    from .consts import BenchMode
+
+    monkeypatch.setattr(Config, "mode", BenchMode.OPERATOR)
+    # Same-dtype backward can be view-only. Also benchmark a real cast backward.
+    MixedDtypeBackwardBenchmark("cat", "cat_backward").run()

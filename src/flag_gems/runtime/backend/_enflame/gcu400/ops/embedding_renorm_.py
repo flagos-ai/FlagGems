@@ -119,7 +119,7 @@ class EmbeddingRenormFunction(torch.autograd.Function):
         weight, indices = ctx.saved_tensors
         if not ctx.needs_input_grad[0]:
             return None, None, None, None
-        from flag_gems.ops.embedding_renorm_backward import embedding_renorm_backward
+        from .embedding_renorm_backward import embedding_renorm_backward
 
         grad = embedding_renorm_backward(
             grad_output, weight, indices, ctx.max_norm, ctx.norm_type

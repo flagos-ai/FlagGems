@@ -23,17 +23,8 @@ from ..utils.pointwise_dynamic import pointwise_dynamic
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(
-    promotion_methods=[
-        (0, "DEFAULT"),
-        # The actual dtype of the second output is determined by the
-        # preallocated int32 output tensor passed through out1.
-        (0, "DEFAULT"),
-    ],
-    num_outputs=2,
-)
 @triton.jit
-def _frexp_kernel(x):
+def _frexp_decompose(x):
     # Decompose every input into (mantissa, exponent) with
     #     x = mantissa * 2 ** exponent,  |mantissa| in [0.5, 1.0)
     # Special values: frexp(+-0/+-inf/nan) == (x, 0).
@@ -98,6 +89,158 @@ def _frexp_kernel(x):
     return mantissa.to(x.dtype), out_e.to(tl.int32)
 
 
+@pointwise_dynamic(
+    promotion_methods=[
+        (0, "DEFAULT"),
+        # The actual dtype of the second output is determined by the
+        # preallocated int32 output tensor passed through out1.
+        (0, "DEFAULT"),
+    ],
+    num_outputs=2,
+)
+@triton.jit
+def _frexp_kernel(x):
+    return _frexp_decompose(x)
+
+
+@triton.jit
+def _pow2_neg(exponent):
+    # 2 ** (-exponent) as float32, built from IEEE-754 bits. The exponent is
+    # integral and within [-148, 128] for every float32-representable input,
+    # so the scale is a power of two, a subnormal power of two, zero or
+    # infinity. tl.exp2 must not be used: this backend lowers it to natural
+    # exp in a loop-free micro-kernel (verified: 2**e instead of 2**-e).
+    k = -exponent
+    normal = ((tl.minimum(tl.maximum(k, -126), 127) + 127) << 23).to(
+        tl.float32, bitcast=True
+    )
+    # Subnormal 2**k == 1 << (k + 149) as a fraction field.
+    sh = tl.minimum(tl.maximum(k + 149, 0), 22)
+    one = sh * 0 + 1
+    subnormal = (one << sh).to(tl.float32, bitcast=True)
+    return tl.where(
+        k < -126,
+        tl.where(k >= -149, subnormal, 0.0),
+        tl.where(k <= 127, normal, float("inf")),
+    )
+
+
+@pointwise_dynamic(
+    promotion_methods=[
+        (0, "DEFAULT"),
+        (0, "DEFAULT"),
+        # The third output is a preallocated float32 scale tensor.
+        (0, "DEFAULT"),
+    ],
+    num_outputs=3,
+)
+@triton.jit
+def _frexp_kernel_scaled(x):
+    # Same decomposition, but also emit the backward multiplier 2**(-exponent)
+    # in the forward pass. Computing it while the exponent is still in
+    # registers (instead of re-deriving it per element in the backward) keeps
+    # the measured backward to a single multiply: the integer bit assembly is
+    # ~2x the cost of the multiply on this backend.
+    mantissa, exponent = _frexp_decompose(x)
+    return mantissa, exponent, _pow2_neg(exponent)
+
+
+@triton.jit
+def _frexp_bwd_mul_flat(g_ptr, s_ptr, o_ptr, N: tl.constexpr, TILE: tl.constexpr):
+    tid = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    mask = tid < N
+    g = tl.load(g_ptr + tid, mask=mask, other=0.0).to(tl.float32)
+    s = tl.load(s_ptr + tid, mask=mask, other=0.0)
+    tl.store(o_ptr + tid, (g * s).to(o_ptr.dtype.element_ty), mask=mask)
+
+
+@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+@triton.jit
+def _frexp_bwd_mul_kernel(grad_output, scale):
+    # Broadcast / non-contiguous fallback (e.g. an expanded upstream grad).
+    return grad_output.to(tl.float32) * scale
+
+
+# Match the pointwise 1D-tile geometry: one CTA for tiny tensors, and exactly
+# (12, 1, 1) for the rest. The XPU backend only enables its interleave pass
+# when the launch grid is exactly (12, 1, 1), and that pass is worth ~2x on
+# this elementwise kernel.
+_NCTAS = 12
+_SMALL_NUMEL = 2048 * 64
+
+
+def _bwd_geometry(n):
+    nctas = 1 if n <= _SMALL_NUMEL else _NCTAS
+    tile = triton.next_power_of_2(triton.cdiv(n, nctas))
+    if tile < 2048:
+        warps = 4
+    elif tile < 4096:
+        warps = 8
+    else:
+        warps = 16
+    return tile, (nctas, 1, 1), warps
+
+
+def _frexp_backward(grad_output, scale):
+    if (
+        grad_output.is_contiguous()
+        and scale.is_contiguous()
+        and grad_output.shape == scale.shape
+    ):
+        out = torch.empty_like(grad_output)
+        n = out.numel()
+        if n == 0:
+            return out
+        tile, grid, warps = _bwd_geometry(n)
+        _frexp_bwd_mul_flat[grid](
+            grad_output,
+            scale,
+            out,
+            N=n,
+            TILE=tile,
+            num_warps=warps,
+            buffer_size_limit=2048,
+        )
+        return out
+    out = torch.empty_like(grad_output)
+    _frexp_bwd_mul_kernel(grad_output, scale, out0=out)
+    return out
+
+
+def _frexp_forward(A):
+    # Preallocate outputs: the mantissa uses the input dtype and the exponent
+    # is always int32.
+    mantissa = torch.empty_like(A)
+    exponent = torch.empty_like(A, dtype=torch.int32)
+    return _frexp_kernel(A, out0=mantissa, out1=exponent)
+
+
+def _frexp_forward_scaled(A):
+    mantissa = torch.empty_like(A)
+    exponent = torch.empty_like(A, dtype=torch.int32)
+    scale = torch.empty(A.shape, dtype=torch.float32, device=A.device)
+    return _frexp_kernel_scaled(A, out0=mantissa, out1=exponent, out2=scale)
+
+
+class FrexpFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A):
+        mantissa, exponent, scale = _frexp_forward_scaled(A)
+        ctx.save_for_backward(scale)
+        ctx.mark_non_differentiable(exponent)
+        return mantissa, exponent
+
+    @staticmethod
+    def backward(ctx, grad_mantissa, grad_exponent):
+        (scale,) = ctx.saved_tensors
+        if grad_mantissa is None:
+            return None
+        # d/dx (mantissa) passes the upstream grad through scaled by
+        # 2 ** (-exponent); the exponent is integer-valued and
+        # nondifferentiable.
+        return _frexp_backward(grad_mantissa, scale)
+
+
 def frexp(A):
     logger.debug("GEMS_KUNLUNXIN FREXP")
 
@@ -111,7 +254,6 @@ def frexp(A):
     if A.dtype == torch.float64:
         raise RuntimeError("FlagGems frexp currently does not support float64")
 
-    mantissa = torch.empty_like(A)
-    exponent = torch.empty_like(A, dtype=torch.int32)
-
-    return _frexp_kernel(A, out0=mantissa, out1=exponent)
+    if torch.is_grad_enabled() and A.requires_grad:
+        return FrexpFunction.apply(A)
+    return _frexp_forward(A)
