@@ -4014,6 +4014,11 @@ def all_registered_keys():
     return current_work_registrar.get_all_keys()
 
 
+# Exact same-named export for the reshape_from_tensor operator inventory ID.
+# Bound after backend registration so it follows the active backend override.
+reshape_from_tensor = _reshape_from_tensor
+
+
 __all__ = [
     "all_registered_keys",
     "all_registered_ops",
@@ -4051,6 +4056,7 @@ __all__ = [
     "nested_tensor_from_mask_backward",
     "only_enable",
     "pdist_backward",
+    "reshape_from_tensor",
     "slow_conv2d_forward_backward",
     "softmax_backward",
     "sparse_addmm_backward",

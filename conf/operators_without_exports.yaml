@@ -226,7 +226,6 @@
 - remainder_scalar_tensor
 - remainder_tensor
 - remainder_tensor_
-- reshape_from_tensor
 - resize_output
 - resize_output_
 - rms_norm_w8a16

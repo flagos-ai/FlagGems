@@ -84,7 +84,31 @@ def test_reshape_from_tensor_lazy_bits(conjugate, negative):
     if negative:
         inp = torch.ops.aten._neg_view.default(inp)
     shape = torch.tensor([2, 12], dtype=torch.int64)
-    ref = torch.ops.aten._reshape_from_tensor.default(utils.to_reference(inp), shape)
+    if flag_gems.vendor_name == "kunlunxin" and (inp.is_conj() or inp.is_neg()):
+        # The KLX copies (device-to-CPU transfer and the native materialising
+        # _reshape_from_tensor copy) drop the lazy negative bit and compact the
+        # strides, so both the transferred operand and the on-device aten
+        # reference can lose the lazy bits.  Rebuild the operand from the raw
+        # CPU storage with its original layout and re-apply the bits on CPU,
+        # where they are honoured, then compute the reference there.  Keep the
+        # reference on the device in device-reference mode.
+        ref_inp = torch.empty(0, dtype=inp.dtype, device="cpu").set_(
+            inp.untyped_storage().cpu(),
+            inp.storage_offset(),
+            inp.shape,
+            inp.stride(),
+        )
+        if inp.is_conj():
+            ref_inp = ref_inp.conj()
+        if inp.is_neg():
+            ref_inp = torch._neg_view(ref_inp)
+        ref = torch.ops.aten._reshape_from_tensor.default(ref_inp, shape)
+        if not utils.TO_CPU:
+            ref = ref.to(flag_gems.device)
+    else:
+        ref = torch.ops.aten._reshape_from_tensor.default(
+            utils.to_reference(inp), shape
+        )
     res = flag_gems._reshape_from_tensor(inp, shape)
     utils.gems_assert_equal(res, ref)
     assert res.is_conj() == ref.is_conj()
@@ -134,6 +158,32 @@ def test_reshape_from_tensor_multi_device(transpose):
     res = flag_gems._reshape_from_tensor(inp, shape)
     assert res.device == ref.device
     utils.gems_assert_equal(res, ref)
+
+
+@pytest.mark.reshape_from_tensor
+@pytest.mark.underscore_reshape_from_tensor
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin SDNN transpose fallback regression",
+)
+def test_reshape_from_tensor_klx_large_fallback():
+    # The negative bit skips the SDNN DMA transpose, and the element count
+    # reaches the large-copy threshold of the 2-D fallback kernel.
+    inp = torch.randn((16384, 16), dtype=torch.float32, device=flag_gems.device).t()
+    inp = torch.ops.aten._neg_view.default(inp)
+    shape = torch.tensor([262144], dtype=torch.int64)
+    ref_inp = torch.empty(0, dtype=inp.dtype, device="cpu").set_(
+        inp.untyped_storage().cpu(),
+        inp.storage_offset(),
+        inp.shape,
+        inp.stride(),
+    )
+    ref = torch.ops.aten._reshape_from_tensor.default(
+        torch.ops.aten._neg_view.default(ref_inp), shape
+    )
+    res = flag_gems._reshape_from_tensor(inp, shape)
+    utils.gems_assert_equal(res, ref)
+    assert not res.is_neg()
 
 
 @pytest.mark.reshape_from_tensor
