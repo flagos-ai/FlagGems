@@ -17,14 +17,14 @@ import logging
 
 import torch
 import triton
-import triton.experimental.tle as tle
 import triton.language as tl
 
 logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Contiguous (fast) path: full tle.dsa GM->UB staging, one tile per program.
+# Contiguous (fast) path: unified masked vector load/store (safe for partial
+# tail tiles and compatible with CANN 9.1.x / 9.2.x BiShengIR bufferization).
 # ---------------------------------------------------------------------------
 @triton.jit
 def _sl1_backward_flat(
@@ -41,22 +41,13 @@ def _sl1_backward_flat(
     UNIT: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    start = pid * BLOCK
-    off = start + tl.arange(0, BLOCK)
-    ext = tl.minimum(n - start, BLOCK)
+    off = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = off < n
     et = i_ptr.dtype.element_ty
 
-    i_buf = tle.dsa.alloc([BLOCK], dtype=et, mem_addr_space=tle.dsa.ascend.UB)
-    t_buf = tle.dsa.alloc([BLOCK], dtype=et, mem_addr_space=tle.dsa.ascend.UB)
-    tle.dsa.copy(i_ptr + off, i_buf, [ext])
-    tle.dsa.copy(t_ptr + off, t_buf, [ext])
-    if not GRAD_SCALAR:
-        g_buf = tle.dsa.alloc([BLOCK], dtype=et, mem_addr_space=tle.dsa.ascend.UB)
-        tle.dsa.copy(g_ptr + off, g_buf, [ext])
-
-    z = tle.dsa.to_tensor(i_buf).to(tl.float32) - tle.dsa.to_tensor(t_buf).to(
-        tl.float32
-    )
+    iv = tl.load(i_ptr + off, mask=mask, other=0.0).to(tl.float32)
+    tv = tl.load(t_ptr + off, mask=mask, other=0.0).to(tl.float32)
+    z = iv - tv
 
     if BETA_ZERO:
         gs = tl.where(z > 0.0, scale, tl.where(z < 0.0, -scale, 0.0))
@@ -70,11 +61,9 @@ def _sl1_backward_flat(
     if GRAD_SCALAR:
         go = tl.load(g_ptr).to(tl.float32)
     else:
-        go = tle.dsa.to_tensor(g_buf).to(tl.float32)
+        go = tl.load(g_ptr + off, mask=mask, other=0.0).to(tl.float32)
 
-    res = gs * go
-    o_buf = tle.dsa.to_buffer(res.to(et), space=tle.dsa.ascend.UB)
-    tle.dsa.copy(o_buf, o_ptr + off, [ext])
+    tl.store(o_ptr + off, (gs * go).to(et), mask=mask)
 
 
 # ---------------------------------------------------------------------------
