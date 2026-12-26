@@ -135,3 +135,38 @@ def test_scaled_softmax_backward(
     utils.gems_assert_close(
         in_grad, in_grad_ref, dtype, equal_nan=True, reduce_dim=s.shape[-1]
     )
+
+
+@pytest.mark.scaled_softmax_forward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_scaled_softmax_forward_left_padded_keys(dtype):
+    """A row whose first key tile is all -inf keeps finite probabilities (#12649)."""
+    s = torch.randn((1, 2, 8, 4096), dtype=dtype, device=flag_gems.device)
+    s[:, :, :, :2048] = float("-inf")
+    scale_factor = 0.1
+
+    p_ref = utils.to_reference(_torch_scaled_softmax_forward(s, scale_factor))
+    p = flag_gems.scaled_softmax_forward(s, scale_factor)
+
+    utils.gems_assert_close(p, p_ref, dtype, equal_nan=True)
+
+
+@pytest.mark.scaled_softmax_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_scaled_softmax_backward_left_padded_keys(dtype):
+    """The gradient of a left-padded row stays finite where the reference is (#12649)."""
+    s = torch.randn((1, 2, 8, 4096), dtype=dtype, device=flag_gems.device)
+    s[:, :, :, :2048] = float("-inf")
+    scale_factor = 0.1
+    out_grad = torch.randn_like(s)
+
+    p_ref = _torch_scaled_softmax_forward(s, scale_factor)
+    p = flag_gems.scaled_softmax_forward(s, scale_factor)
+    in_grad = flag_gems.scaled_softmax_backward(out_grad, p, scale_factor)
+    in_grad_ref = utils.to_reference(
+        _torch_scaled_softmax_backward(out_grad, p_ref, scale_factor)
+    )
+
+    utils.gems_assert_close(
+        in_grad, in_grad_ref, dtype, equal_nan=True, reduce_dim=s.shape[-1]
+    )
