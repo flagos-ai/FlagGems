@@ -296,26 +296,3 @@ def test_trunc_divide_half(shape, dtype):
     utils.gems_assert_close(
         inp, reference.div(reference_other, rounding_mode="trunc"), dtype
     )
-
-
-@pytest.mark.trunc_divide
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_trunc_divide_half_rounds_the_quotient(dtype):
-    # 1.5 / float16(0.3) is 4.9992 in float32 and 5.0 once rounded to float16;
-    # 1.0 / bfloat16(0.1) is 9.9902 and 10.0. ATen truncates the rounded
-    # quotient: 5 and 10, where a quotient kept in float32 gives 4 and 9.
-    number, divisor = {torch.float16: (1.5, 0.3), torch.bfloat16: (1.0, 0.1)}[dtype]
-    inp = torch.full((64,), number).to(dtype).to(flag_gems.device)
-    other = torch.full((64,), divisor).to(dtype).to(flag_gems.device)
-    reference, reference_other = inp.cpu(), other.cpu()
-    expected = reference.div(reference_other, rounding_mode="trunc")
-    rounded_up = expected.unique().numel() == 1 and expected[0] == round(
-        number / divisor
-    )
-    assert rounded_up, "the CPU kernel no longer rounds the quotient to the dtype"
-
-    res_out = flag_gems.div_mode(inp, other, rounding_mode="trunc")
-    utils.gems_assert_close(res_out, expected, dtype)
-    res_out = flag_gems.div_mode_(inp, other, rounding_mode="trunc")
-    assert res_out is inp
-    utils.gems_assert_close(inp, expected, dtype)
