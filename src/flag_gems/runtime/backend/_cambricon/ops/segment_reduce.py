@@ -14,6 +14,7 @@
 
 import logging
 import math
+import weakref
 
 import torch
 import triton
@@ -66,18 +67,25 @@ def _mul_combine(a, b):
 
 def _all_lengths_equal(lengths, value):
     cache_key = (
-        lengths.device.type,
+        lengths.device,
         lengths.data_ptr(),
         tuple(lengths.shape),
+        tuple(lengths.stride()),
+        lengths.dtype,
         getattr(lengths, "_version", None),
         value,
     )
-    is_equal = _UNIFORM_LENGTHS_CACHE.get(cache_key)
+    cached = _UNIFORM_LENGTHS_CACHE.get(cache_key)
+    is_equal = cached[1] if cached is not None and cached[0]() is lengths else None
     if is_equal is None:
         is_equal = torch.all(lengths.detach().cpu() == value).item()
+        try:
+            lengths_ref = weakref.ref(lengths)
+        except TypeError:
+            return is_equal
         if len(_UNIFORM_LENGTHS_CACHE) > 128:
             _UNIFORM_LENGTHS_CACHE.clear()
-        _UNIFORM_LENGTHS_CACHE[cache_key] = is_equal
+        _UNIFORM_LENGTHS_CACHE[cache_key] = (lengths_ref, is_equal)
     return is_equal
 
 
