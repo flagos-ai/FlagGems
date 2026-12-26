@@ -124,7 +124,8 @@ def test_ldexp_real_operands_complex_out(dtype):
     out = torch.empty(17, dtype=dtype, device=inp.device)
     result = flag_gems.ldexp_out(inp, other, out=out)
     assert result is out
-    utils.gems_assert_equal(result, reference)
+    # Ascend's isclose rejects complex64. Check both components exactly.
+    utils.gems_assert_equal(torch.view_as_real(result), torch.view_as_real(reference))
 
 
 @pytest.mark.ldexp
@@ -142,8 +143,13 @@ def test_ldexp_lazy_conjugation(conj_input, conj_other):
         inp = inp.conj()
     if conj_other:
         other = other.conj()
-    reference = torch.ldexp(_to_reference(inp), _to_reference(other))
+    if flag_gems.vendor_name == "ascend":
+        # Keep complex tolerances by comparing on the CPU reference device.
+        reference = torch.ldexp(inp.cpu(), other.cpu())
+    else:
+        reference = torch.ldexp(_to_reference(inp), _to_reference(other))
     result = flag_gems.ldexp(inp, other)
+    assert result.device == inp.device
     utils.gems_assert_close(result, reference, inp.dtype)
 
 
@@ -496,9 +502,11 @@ def test_ldexp_backward_float_exponent(dtype):
 @pytest.mark.parametrize(
     "op_name",
     [
+        pytest.param("igamma", marks=pytest.mark.igamma),
         pytest.param("igammac", marks=pytest.mark.igammac),
         pytest.param("im2col", marks=pytest.mark.im2col),
         pytest.param("index_add", marks=pytest.mark.index_add),
+        pytest.param("kthvalue", marks=pytest.mark.kthvalue),
         pytest.param("ldexp.Tensor", marks=pytest.mark.ldexp),
         pytest.param("lgamma", marks=pytest.mark.lgamma),
         pytest.param("rad2deg", marks=pytest.mark.rad2deg),
