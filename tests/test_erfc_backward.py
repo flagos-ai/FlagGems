@@ -37,6 +37,12 @@ def _erfc_backward_reference(grad_output, x):
     Under ``--ref cpu`` the reference runs on CPU instead, where ``torch.exp``
     is not bit-identical to the CUDA ``expf``; callers use ``gems_assert_close``
     in that mode and the bit-exact ``gems_assert_equal`` on device.
+
+    Bit-exactness further requires the kernel's exp to be the same primitive
+    ATen lowers to.  That holds on NVIDIA (``libdevice.exp`` == ``__nv_expf``);
+    other backends compute exp with their own vector builtin, whose rounding
+    can differ from the aten op by an ULP, so those vendors compare with a
+    tolerance instead of exactly.
     """
     if x.numel() == 0:
         return torch.empty(x.shape, dtype=x.dtype, device=x.device)
@@ -48,9 +54,28 @@ def _erfc_backward_reference(grad_output, x):
 
 
 def _assert_backward(res_grad, ref_grad):
-    """Bit-exact on device; tolerance-based when the reference is on CPU."""
-    if utils.TO_CPU:
-        utils.gems_assert_close(res_grad, ref_grad, res_grad.dtype, atol=1e-4)
+    """Bit-exact on NVIDIA; tolerance-based on CPU references and other vendors.
+
+    Non-NVIDIA vendors compute exp with their own vector builtin, which can
+    round 1-2 ULP away from the reference.  The gradient is
+    ``-2/sqrt(pi) * exp(-x^2) * grad_output`` with ``grad_output ~ randn``, so
+    its magnitude regularly exceeds 2, where two fp16 ULPs are 3.9e-3 absolute
+    (relative ~1.9e-3 -- measured 653/1M elements at 0.0039 abs on Ascend).
+    ``RESOLUTION``'s fp16 ``rtol`` of 1e-3 covers only one ULP, so fp16 on
+    non-NVIDIA vendors gets an explicit ``rtol=4e-3`` (two ULPs plus margin)
+    through ``torch.testing.assert_close`` directly; the 1e-3 ``atol`` still
+    pins the near-zero tail.  bf16's ``RESOLUTION`` rtol of 0.016 already
+    spans several ULPs (kept at ``atol=1e-3``), and fp32 falls back to the
+    ``gems_assert_close`` default (``atol=1e-4``) since one ULP there is
+    negligible.
+    """
+    if utils.TO_CPU or flag_gems.vendor_name != "nvidia":
+        if res_grad.dtype == torch.float16:
+            torch.testing.assert_close(res_grad, ref_grad, atol=1e-3, rtol=4e-3)
+        elif res_grad.dtype == torch.bfloat16:
+            utils.gems_assert_close(res_grad, ref_grad, res_grad.dtype, atol=1e-3)
+        else:
+            utils.gems_assert_close(res_grad, ref_grad, res_grad.dtype)
     else:
         utils.gems_assert_equal(res_grad, ref_grad)
 
@@ -79,6 +104,15 @@ def test_erfc_backward_bit_exact(shape, dtype):
 
 @pytest.mark.erfc_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason=(
+        "The autograd bridge is wired into flag_gems.ops.special_erfc.erfc; on "
+        "backends that install their own forward override (e.g. Ascend) the "
+        "public flag_gems.erfc resolves to that override, which returns a plain "
+        "tensor without an autograd node, so the bridge is unreachable there."
+    ),
+)
 def test_erfc_backward_autograd(dtype):
     # ``aten::erfc`` keeps ATen's own autograd formula node, so the gradient has
     # to be driven through the FlagGems autograd bridge explicitly; otherwise
@@ -115,6 +149,11 @@ def test_erfc_backward_non_contiguous(dtype):
 
 
 @pytest.mark.erfc_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="Dispatching a differentiable forward into the bridge requires the "
+    "special_erfc forward path, which vendor erfc overrides replace.",
+)
 def test_erfc_backward_dispatch():
     """The registered forward and the bridge share one gradient.
 
