@@ -85,7 +85,9 @@ def _maybe_move_to_cpu(res, ref):
     return res, ref
 
 
-def assert_close(res, ref, dtype, equal_nan=False, reduce_dim=1, atol=1e-4):
+def assert_close(
+    res, ref, dtype, equal_nan=False, reduce_dim=1, atol=1e-4, *, rtol=None
+):
     if dtype is None:
         dtype = torch.float32
     assert res.dtype == dtype
@@ -96,7 +98,8 @@ def assert_close(res, ref, dtype, equal_nan=False, reduce_dim=1, atol=1e-4):
         # upcast both sides to fp32 for the comparison.
         res = res.to(torch.float32)
         ref = ref.to(torch.float32)
-    rtol = RESOLUTION[dtype]
+    if rtol is None:
+        rtol = RESOLUTION[dtype]
     if (
         dtype.is_complex
         and runtime.device.vendor_name == "ascend"

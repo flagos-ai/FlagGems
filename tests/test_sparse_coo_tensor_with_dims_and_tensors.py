@@ -111,12 +111,20 @@ def test_sparse_coo_tensor_redispatches_to_payload_device(on_cpu):
     result = flag_gems.sparse_coo_tensor_with_dims_and_tensors(
         2, 0, [4, 4], indices, values, dtype=values.dtype
     )
-    expected = _native(2, 0, [4, 4], indices, values, values.dtype)
     assert result.device == values.device
-    torch.testing.assert_close(
-        _sparse_to_dense_for_check(result),
-        _sparse_to_dense_for_check(expected),
-    )
+    if utils.TO_CPU:
+        # Build an independent CPU reference so gems_assert_close compares two
+        # CPU dense tensors under --ref cpu; device assertion is retained above.
+        ref_indices, ref_values = indices.cpu(), values.cpu()
+        expected = _native(2, 0, [4, 4], ref_indices, ref_values, values.dtype)
+    else:
+        expected = _native(2, 0, [4, 4], indices, values, values.dtype)
+    result_dense = _sparse_to_dense_for_check(result)
+    expected_dense = _sparse_to_dense_for_check(expected)
+    if utils.TO_CPU:
+        result_dense = result_dense.cpu()
+        expected_dense = expected_dense.cpu()
+    utils.gems_assert_close(result_dense, expected_dense, values.dtype)
 
 
 @pytest.mark.sparse_coo_tensor_with_dims_and_tensors

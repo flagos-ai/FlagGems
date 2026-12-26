@@ -78,8 +78,19 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.gt import gt_func, gt_func_scalar
-from flag_gems.utils.comparison import check_comparison_write
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.comparison import check_comparison_write, comparison_backward
+from flag_gems.utils.kernel_utils import PreparedLaunch
 from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
+
+from .poisson__opt import (
+    _ZERO_BLOCK_LARGE,
+    _ZERO_BLOCK_SMALL,
+    _ZERO_NUM_WARPS_LARGE,
+    _ZERO_NUM_WARPS_SMALL,
+    _ZERO_SMALL_N,
+    _zeros_kernel,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -458,6 +469,72 @@ def _gt_write_inplace_scalar(A, B):
     if staging.numel() != 0:
         gt_func_scalar(A, B, out0=staging)
         A.data.copy_(staging)
+
+
+_ZERO_BACKWARD_PLANS = {}
+_ZERO_BACKWARD_MAX_PLANS = 256
+
+
+def _zero_backward_plan(device, a_dtype, b_dtype, n_a, n_b):
+    key = (device, a_dtype, b_dtype, n_a, n_b)
+    plan = _ZERO_BACKWARD_PLANS.get(key)
+    if plan is None:
+        max_elems = max(n_a, n_b)
+        if max_elems <= _ZERO_SMALL_N:
+            block = _ZERO_BLOCK_SMALL
+            num_warps = _ZERO_NUM_WARPS_SMALL
+        else:
+            block = _ZERO_BLOCK_LARGE
+            num_warps = _ZERO_NUM_WARPS_LARGE
+        grid = min(triton.cdiv(max_elems, block), 24)
+        plan = PreparedLaunch(
+            _zeros_kernel,
+            grid,
+            (block, n_a % block == 0),
+            options={"num_warps": num_warps},
+        )
+        if len(_ZERO_BACKWARD_PLANS) >= _ZERO_BACKWARD_MAX_PLANS:
+            _ZERO_BACKWARD_PLANS.clear()
+        _ZERO_BACKWARD_PLANS[key] = plan
+    return plan
+
+
+def gt_backward_(grad_output, other_shape=None, *, other_dtype=None, need_self=True):
+    logger.debug("GEMS_ENFLAME_GCU400 GT_BACKWARD_")
+    device = grad_output.device
+    nx = grad_output.numel() if need_self else 0
+    ny = 0
+    if other_shape is not None:
+        ny = 1
+        for dim in other_shape:
+            ny *= dim
+    if max(nx, ny) > _INT32_SAFE_LIMIT - _ZERO_BLOCK_LARGE:
+        return comparison_backward(
+            grad_output, other_shape, other_dtype=other_dtype, need_self=need_self
+        )
+    dx = (
+        torch.empty_like(grad_output, memory_format=torch.contiguous_format)
+        if need_self
+        else None
+    )
+    dy = None
+    if other_shape is not None:
+        dy = torch.empty(
+            other_shape, device=device, dtype=other_dtype or grad_output.dtype
+        )
+    if nx or ny:
+        if dx is not None:
+            a, n_a = dx, nx
+        else:
+            a, n_a = dy, ny
+        if dy is not None and dx is not None:
+            b, n_b = dy, ny
+        else:
+            b, n_b = a, 0
+        plan = _zero_backward_plan(device, a.dtype, b.dtype, n_a, n_b)
+        with torch_device_fn.device(device):
+            plan(a, b, n_a, n_b)
+    return dx, dy
 
 
 class _GtInplaceTensor(torch.autograd.Function):
