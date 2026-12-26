@@ -582,6 +582,8 @@ def group_norm_kernel(
 
     X_val = tl.load(X_ptr, mask=xy_mask, other=0.0).to(tl.float32)
     mean = tl.sum(X_val) / num_elements
+    # Correct rounding in the mean before computing the variance.
+    mean += tl.sum(tl.where(xy_mask, X_val - mean, 0.0)) / num_elements
     x = tl.where(xy_mask, X_val - mean, 0.0)
 
     var = tl.sum(x * x) / num_elements
@@ -715,7 +717,7 @@ def weight_bias_backward_kernel(
 
 
 def group_norm(input, weight, bias, N, C, HxW, group, eps=1e-05):
-    logger.debug("GEMS GROUPNORM_FORWARD")
+    logger.debug("GEMS GROUP_NORM")
 
     group_size = triton.cdiv(C, group)
     input = input.contiguous()
