@@ -49,6 +49,18 @@ atan_backward:
     - 4096
   shape_desc: backward input shape
 
+erfinv_backward:
+  # Same dedicated entry as the shared benchmark/core_shapes.yaml.  This
+  # platform file replaces the shared one wholesale, so without it the
+  # benchmark falls back to DEFAULT_SHAPES and loses the [1048576] case.
+  shapes:
+    - [1048576] # 1024 * 1024
+    - [64, 64]
+    - [4096, 4096]
+    - [64, 512, 512]
+    - [256, 1024, 1024]
+  shape_desc: "M, N"
+
 fractional_max_pool2d_backward:
   shapes:
     - [4, 3, 224, 224]
