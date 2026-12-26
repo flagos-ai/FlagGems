@@ -127,6 +127,11 @@ def _gems_out_op(q_tensor, out, **kwargs):
 
 
 class QuantizedMaxPool1dBenchmark(base.GenericBenchmark):
+    # PyTorch ships no native QuantizedCUDA kernel for quantized_max_pool1d, so
+    # the baseline is QuantizedCPU by construction; --kernel-check must verify
+    # the FlagGems candidate instead (same as test_quantized_max_pool3d.py).
+    cpu_only_baseline = True
+
     def get_input_iter(self, dtype) -> Generator:
         for shape in QUANT_POOL_SHAPES:
             yield from self.input_fn(shape, dtype, self.device)
