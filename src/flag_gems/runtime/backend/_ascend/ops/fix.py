@@ -376,8 +376,46 @@ def _build(self, out, n):
         entry = _build_loop(self, out, n, dev)
     if entry is None:
         entry = _build_tile(self, out, n, dev)
-    _ENTRIES[(self.dtype, n)] = entry
+    _ENTRIES[(self.dtype, n, dev)] = entry
     return entry
+
+
+def _raw_launch(entry, inp, out):
+    """Launch ``entry``'s compiled kernel on the raw stream with integer pointers.
+
+    Returns True when the fast path ran. On any launcher error it clears the
+    cached launch and returns False so the caller takes the regular kernel
+    launch. The error is not limited to TypeError: a launcher that expects
+    tensor arguments raises ``AttributeError: 'int' object has no attribute
+    'size'`` when handed the integer pointers this path passes, and a metadata
+    mismatch raises RuntimeError.
+    """
+    launch = entry[2]
+    if launch is None:
+        return False
+    xp = inp.data_ptr()
+    yp = out.data_ptr()
+    if (xp | yp) & 15:
+        return False
+    try:
+        launch(
+            entry[0],
+            1,
+            1,
+            _raw_stream(entry[5]),
+            entry[3],
+            entry[4],
+            None,
+            None,
+            None,
+            xp,
+            yp,
+            *entry[10],
+        )
+        return True
+    except Exception:
+        entry[2] = None
+        return False
 
 
 def run(self):
@@ -400,32 +438,12 @@ def run(self):
         )
         return out
     out = _empty_like(self)
-    key = (dtype, n)
+    key = (dtype, n, self.device.index)
     entry = _ENTRIES.get(key)
     if entry is None:
         entry = _build(self, out, n)
-    xp = self.data_ptr()
-    yp = out.data_ptr()
-    launch = entry[2]
-    if launch is not None and not ((xp | yp) & 15):
-        try:
-            launch(
-                entry[0],
-                1,
-                1,
-                _raw_stream(entry[5]),
-                entry[3],
-                entry[4],
-                None,
-                None,
-                None,
-                self,
-                out,
-                *entry[10],
-            )
-            return out
-        except TypeError:
-            entry[2] = None
+    if _raw_launch(entry, self, out):
+        return out
     mode = entry[7]
     if mode == 2 or mode == 3:
         entry[1](self, out, **entry[9])
