@@ -286,18 +286,21 @@ def _strides(sizes):
     return strides[::-1]
 
 
-def _coo_indices(shape, sparse_dim, nnz, group_axis=None):
-    """Unique sorted COO coordinates of shape (sparse_dim, nnz) on the device.
+def _coo_indices(shape, sparse_dim, nnz, group_axis=None, device=None):
+    """Unique sorted COO coordinates of shape (sparse_dim, nnz) on ``device``.
 
-    Coordinates are built in O(nnz) with ``torch.arange`` on the configured
-    device: entries are emitted in groups along ``group_axis`` so the pooled axis
-    always holds ties to normalize, then the row-major rank is sorted, which is
-    exactly the lexicographic order coalescing requires.
+    Coordinates are built in O(nnz) with ``torch.arange`` on the requested
+    device (``flag_gems.device`` by default): entries are emitted in groups
+    along ``group_axis`` so the pooled axis always holds ties to normalize,
+    then the row-major rank is sorted, which is exactly the lexicographic order
+    coalescing requires.
     """
+    if device is None:
+        device = flag_gems.device
     if nnz == 0:
-        return torch.zeros((sparse_dim, 0), dtype=torch.long, device=flag_gems.device)
+        return torch.zeros((sparse_dim, 0), dtype=torch.long, device=device)
     if sparse_dim == 0:
-        return torch.zeros((0, nnz), dtype=torch.long, device=flag_gems.device)
+        return torch.zeros((0, nnz), dtype=torch.long, device=device)
     sizes = [int(size) for size in shape[:sparse_dim]]
     axis = sparse_dim - 1 if group_axis is None else group_axis
     others = [index for index in range(sparse_dim) if index != axis]
@@ -305,7 +308,7 @@ def _coo_indices(shape, sparse_dim, nnz, group_axis=None):
     for index in others:
         other_extent *= sizes[index]
     group = min(sizes[axis], max(2, -(-nnz // other_extent)))
-    order = torch.arange(nnz, device=flag_gems.device, dtype=torch.long)
+    order = torch.arange(nnz, device=device, dtype=torch.long)
     base = order // group
     coords = [None] * sparse_dim
     coords[axis] = order % group
@@ -313,7 +316,7 @@ def _coo_indices(shape, sparse_dim, nnz, group_axis=None):
         coords[index] = base % sizes[index]
         base = base // sizes[index]
     strides = _strides(sizes)
-    rank = torch.zeros(nnz, device=flag_gems.device, dtype=torch.long)
+    rank = torch.zeros(nnz, device=device, dtype=torch.long)
     for index in range(sparse_dim):
         rank = rank + coords[index] * strides[index]
     rank = rank.sort().values
@@ -326,7 +329,49 @@ def _value_shape(shape, sparse_dim, nnz):
     return (nnz,) + tuple(shape[sparse_dim:])
 
 
+# The native sparse COO invariant validator is a CUDA CUB device transform that
+# this backend does not implement; it raises cudaErrorInvalidDeviceFunction for
+# two or more sparse dimensions.  Validate the identical descriptor on the host
+# and move it, so the invariant check still runs and the device tensor carries
+# the same indices, values, dtype, shape and coalesced metadata.
+_CPU_COO_CONSTRUCTION = flag_gems.vendor_name == "kunlunxin"
+
+
+def _fixture_device():
+    """Device for building the COO descriptor and its value block.
+
+    On kunlunxin the host builds the descriptor and the finished tensor is
+    moved to ``flag_gems.device``: the native sparse COO validator fails in
+    CUB, and the device RNG/sort path is avoided as well.  Other vendors keep
+    building directly on the configured device.
+    """
+    return "cpu" if _CPU_COO_CONSTRUCTION else flag_gems.device
+
+
+def _reference_input(inp):
+    """Independent CPU reference operand on kunlunxin, device otherwise.
+
+    The P800 native sparse COO operator fails inside CUB
+    (cudaErrorInvalidDeviceFunction) and the CI backend job runs without
+    ``--ref cpu``, so on kunlunxin the reference graph is a fresh CPU leaf with
+    the same values, dtype, shape and coalesced support (mirroring
+    test_linalg_polar's CPU oracle).  Other vendors keep the shared helper.
+    """
+    if _CPU_COO_CONSTRUCTION:
+        return inp.detach().to("cpu").requires_grad_(inp.requires_grad)
+    return tu.to_reference(inp)
+
+
 def _make_coo(indices, values, shape, dtype, is_coalesced=True):
+    if _CPU_COO_CONSTRUCTION:
+        return torch.sparse_coo_tensor(
+            indices.cpu(),
+            values.cpu(),
+            shape,
+            dtype=dtype,
+            is_coalesced=is_coalesced,
+            check_invariants=True,
+        ).to(flag_gems.device)
     return torch.sparse_coo_tensor(
         indices,
         values,
@@ -347,16 +392,20 @@ def _sparse_input(
     dim=0,
     requires_grad=False,
 ):
-    """Valid COO fixture built on the configured device.
+    """Valid COO fixture moved to the configured device.
 
-    ``tu.make_input`` already returns a tensor on ``flag_gems.device``, so no
-    host roundtrip is involved.
+    On vendors where ``_CPU_COO_CONSTRUCTION`` holds (kunlunxin) the
+    descriptor is built on the host and moved by ``_make_coo``; elsewhere it
+    is built directly on ``flag_gems.device`` with no host roundtrip.
     """
+    device = _fixture_device()
     stored = _nnz(shape, sparse_dim) if nnz is None else nnz
     indices = _coo_indices(
-        shape, sparse_dim, stored, _reduced_axis(shape, sparse_dim, dim)
+        shape, sparse_dim, stored, _reduced_axis(shape, sparse_dim, dim), device=device
     )
-    values = tu.make_input(dtype, _value_shape(shape, sparse_dim, stored), value_range)
+    values = tu.make_input(
+        dtype, _value_shape(shape, sparse_dim, stored), value_range, device=device
+    )
     inp = _make_coo(indices, values, shape, dtype)
     if requires_grad:
         inp.requires_grad_(True)
@@ -375,11 +424,12 @@ def _tile_payload(payload, dtype, shape, sparse_dim, stored):
 
 def _sparse_special_input(shape, sparse_dim, dtype, scenario, nnz=None, dim=0):
     """nan/inf fixture whose payload is tiled over the stored value block."""
+    device = _fixture_device()
     stored = _nnz(shape, sparse_dim) if nnz is None else nnz
     indices = _coo_indices(
-        shape, sparse_dim, stored, _reduced_axis(shape, sparse_dim, dim)
+        shape, sparse_dim, stored, _reduced_axis(shape, sparse_dim, dim), device=device
     )
-    payload = tu.make_special_input(dtype, scenario)
+    payload = tu.make_special_input(dtype, scenario, device=device)
     values = _tile_payload(payload, dtype, shape, sparse_dim, stored)
     return _make_coo(indices, values, shape, dtype)
 
@@ -402,17 +452,10 @@ def _empty_coo_like(inp):
 
 def _scalar_coo(nnz, dtype):
     """Rank-0 sparse COO tensor: sparse_dim 0 with ``nnz`` stored values."""
-    indices = torch.zeros((0, nnz), dtype=torch.long, device=flag_gems.device)
-    values = tu.make_input(dtype, (nnz,), ("-1", "1"))
-    return torch.sparse_coo_tensor(
-        indices,
-        values,
-        (),
-        device=flag_gems.device,
-        dtype=dtype,
-        is_coalesced=True,
-        check_invariants=True,
-    )
+    device = _fixture_device()
+    indices = torch.zeros((0, nnz), dtype=torch.long, device=device)
+    values = tu.make_input(dtype, (nnz,), ("-1", "1"), device=device)
+    return _make_coo(indices, values, (), dtype)
 
 
 def _sparse_max_abs(t):
@@ -425,19 +468,18 @@ def _sparse_max_abs(t):
     return float(t.abs().max()) if t.numel() else 0.0
 
 
-def _sparse_upstream(out):
-    """Nonconstant sparse grad_output on out's own coordinates.
-
-    Constant upstream values cannot reveal a permuted or collapsed gradient, so
-    each stored entry gets its own bounded value. Bounding avoids magnifying
-    forward rounding differences in this end-to-end gradient comparison.
-    """
-    values = torch.arange(
-        1, out.values().numel() + 1, dtype=out.dtype, device=out.device
-    )
-    values = (values / max(out.values().numel(), 1)).reshape(out.values().shape)
+def _gradient_coo(out, indices, values):
+    """Coalesced sparse tensor on out's device from host-built metadata."""
+    if _CPU_COO_CONSTRUCTION:
+        return torch.sparse_coo_tensor(
+            indices.cpu(),
+            values.cpu(),
+            out.shape,
+            dtype=out.dtype,
+            is_coalesced=True,
+        ).to(out.device)
     return torch.sparse_coo_tensor(
-        out._indices(),
+        indices,
         values,
         out.shape,
         device=out.device,
@@ -446,18 +488,37 @@ def _sparse_upstream(out):
     )
 
 
+def _sparse_upstream(out):
+    """Nonconstant sparse grad_output on out's own coordinates.
+
+    Constant upstream values cannot reveal a permuted or collapsed gradient, so
+    each stored entry gets its own bounded value. Bounding avoids magnifying
+    forward rounding differences in this end-to-end gradient comparison.
+    """
+    device = "cpu" if _CPU_COO_CONSTRUCTION else out.device
+    numel = out.values().numel()
+    values = torch.arange(1, numel + 1, dtype=out.dtype, device=device)
+    values = (values / max(numel, 1)).reshape(out.values().shape)
+    return _gradient_coo(out, out._indices(), values)
+
+
 def _uncoalesced_input(shape, sparse_dim, dtype, dim):
     """Explicitly uncoalesced fixture: stored coordinates repeat."""
+    device = _fixture_device()
     unique = _coo_indices(
         shape,
         sparse_dim,
         _nnz(shape, sparse_dim),
         _reduced_axis(shape, sparse_dim, dim),
+        device=device,
     )
     duplicates = unique[:, : min(3, unique.shape[1])]
     indices = torch.cat([unique, duplicates], dim=1)
     values = tu.make_input(
-        dtype, _value_shape(shape, sparse_dim, indices.shape[1]), ("-1", "1")
+        dtype,
+        _value_shape(shape, sparse_dim, indices.shape[1]),
+        ("-1", "1"),
+        device=device,
     )
     return _make_coo(indices, values, shape, dtype, is_coalesced=False)
 
@@ -468,7 +529,7 @@ def _uncoalesced_input(shape, sparse_dim, dtype, dim):
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
 def test__sparse_log_softmax(shape, sparse_dim, dim, value_range, dtype):
     inp = _sparse_input(shape, sparse_dim, dtype, value_range, dim=dim)
-    ref_inp = tu.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten._sparse_log_softmax.default(ref_inp, dim, False)
     res_out = flag_gems._sparse_log_softmax(inp, dim, half_to_float=False)
@@ -480,7 +541,7 @@ def test__sparse_log_softmax(shape, sparse_dim, dim, value_range, dtype):
 @pytest.mark.parametrize("in_dtype,out_dtype", CONVERSION_ROWS)
 def test__sparse_log_softmax_int_conversion(in_dtype, out_dtype):
     inp = _sparse_input(_PARAM_SHAPE, _PARAM_SPARSE_DIM, in_dtype, dim=_PARAM_DIM)
-    ref_inp = tu.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten._sparse_log_softmax.int(ref_inp, _PARAM_DIM, out_dtype)
     res_out = flag_gems._sparse_log_softmax(inp, _PARAM_DIM, dtype=out_dtype)
@@ -492,7 +553,7 @@ def test__sparse_log_softmax_int_conversion(in_dtype, out_dtype):
 @pytest.mark.parametrize("dtype", DEFAULT_DTYPE_DTYPES)
 def test__sparse_log_softmax_int_default_dtype(dtype):
     inp = _sparse_input(_PARAM_SHAPE, _PARAM_SPARSE_DIM, dtype, dim=_PARAM_DIM)
-    ref_inp = tu.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten._sparse_log_softmax.int(ref_inp, _PARAM_DIM)
     res_out = flag_gems._sparse_log_softmax(inp, _PARAM_DIM)
@@ -505,7 +566,7 @@ def test__sparse_log_softmax_int_default_dtype(dtype):
 @pytest.mark.parametrize("dtype,scenario", SPECIAL_CASES)
 def test__sparse_log_softmax_special_values(shape, sparse_dim, dim, dtype, scenario):
     inp = _sparse_special_input(shape, sparse_dim, dtype, scenario, dim=dim)
-    ref_inp = tu.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten._sparse_log_softmax.default(ref_inp, dim, False)
     res_out = flag_gems._sparse_log_softmax(inp, dim, half_to_float=False)
@@ -519,7 +580,7 @@ def test__sparse_log_softmax_int_special_values(in_dtype, out_dtype, scenario):
     inp = _sparse_special_input(
         _PARAM_SHAPE, _PARAM_SPARSE_DIM, in_dtype, scenario, dim=_PARAM_DIM
     )
-    ref_inp = tu.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten._sparse_log_softmax.int(ref_inp, _PARAM_DIM, out_dtype)
     res_out = flag_gems._sparse_log_softmax(inp, _PARAM_DIM, dtype=out_dtype)
@@ -532,7 +593,7 @@ def test__sparse_log_softmax_int_special_values(in_dtype, out_dtype, scenario):
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
 def test__sparse_log_softmax_backward(shape, sparse_dim, dim, dtype):
     inp = _sparse_input(shape, sparse_dim, dtype, dim=dim, requires_grad=True)
-    ref_inp = tu.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten._sparse_log_softmax.default(ref_inp, dim, False)
     res_out = flag_gems._sparse_log_softmax(inp, dim, half_to_float=False)
@@ -566,7 +627,7 @@ def test__sparse_log_softmax_backward(shape, sparse_dim, dim, dtype):
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
 def test__sparse_log_softmax_empty_input(shape, sparse_dim, dim, dtype):
     inp = _sparse_input(shape, sparse_dim, dtype, nnz=0, dim=dim)
-    ref_inp = tu.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten._sparse_log_softmax.default(ref_inp, dim, False)
     res_out = flag_gems._sparse_log_softmax(inp, dim, half_to_float=False)
@@ -579,7 +640,7 @@ def test__sparse_log_softmax_empty_input(shape, sparse_dim, dim, dtype):
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
 def test__sparse_log_softmax_uncoalesced_input(shape, sparse_dim, dim, dtype):
     inp = _uncoalesced_input(shape, sparse_dim, dtype, dim)
-    ref_inp = tu.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten._sparse_log_softmax.default(ref_inp, dim, False)
     res_out = flag_gems._sparse_log_softmax(inp, dim, half_to_float=False)
@@ -594,7 +655,7 @@ def test__sparse_log_softmax_uncoalesced_input(shape, sparse_dim, dim, dtype):
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
 def test__sparse_log_softmax_out(shape, sparse_dim, dim, dtype):
     inp = _sparse_input(shape, sparse_dim, dtype, dim=dim)
-    ref_inp = tu.to_reference(inp)
+    ref_inp = _reference_input(inp)
     ref_out = _empty_coo_like(ref_inp)
     res_out = _empty_coo_like(inp)
 
@@ -664,14 +725,15 @@ def test__sparse_log_softmax_rejects_dense_input():
 
 def test_sparse_log_softmax_dispatch():
     """Smoke-test the dispatcher path (base, .int and .out overloads)."""
-    idx = torch.tensor([[0, 1], [0, 1]], device=flag_gems.device)
-    vals = torch.randn(2, 4, device=flag_gems.device)
+    device = _fixture_device()
+    idx = torch.tensor([[0, 1], [0, 1]], device=device)
+    vals = torch.randn(2, 4, device=device)
     inp = _make_coo(idx, vals, (8, 8, 4), torch.float32)
     res = flag_gems._sparse_log_softmax(inp, 1)
     res_int = flag_gems._sparse_log_softmax_int(inp, 1, torch.float32)
     o = torch.empty_like(inp)
     res_out = flag_gems._sparse_log_softmax_out(inp, 1, False, out=o)
-    ref = torch.ops.aten._sparse_log_softmax(utils.to_reference(inp), 1)
+    ref = torch.ops.aten._sparse_log_softmax(_reference_input(inp), 1)
     assert res.shape == ref.shape
     assert torch.equal(res._indices().cpu(), ref._indices().cpu())
     assert torch.equal(res_int._indices().cpu(), ref._indices().cpu())
@@ -709,53 +771,31 @@ def _grad_for(out, scenario):
     empty    has no stored coordinate at all.
     """
     idx = out._indices()
+    if _CPU_COO_CONSTRUCTION:
+        idx = idx.cpu()
+    work_device = "cpu" if _CPU_COO_CONSTRUCTION else out.device
     nnz = out._nnz()
-    values = torch.arange(
-        1, out.values().numel() + 1, dtype=out.dtype, device=out.device
-    ).reshape(out.values().shape)
-    values = values / max(out.values().numel(), 1)
+    numel = out.values().numel()
+    values = torch.arange(1, numel + 1, dtype=out.dtype, device=work_device).reshape(
+        out.values().shape
+    )
+    values = values / max(numel, 1)
     if scenario == "matched":
-        return torch.sparse_coo_tensor(
-            idx,
-            values,
-            out.shape,
-            device=out.device,
-            dtype=out.dtype,
-            is_coalesced=True,
-        )
+        return _gradient_coo(out, idx, values)
     if scenario == "empty":
         empty_values = values[:0]
-        return torch.sparse_coo_tensor(
-            idx[:, :0],
-            empty_values,
-            out.shape,
-            device=out.device,
-            dtype=out.dtype,
-            is_coalesced=True,
-        )
+        return _gradient_coo(out, idx[:, :0], empty_values)
     if scenario == "subset":
         keep = max(nnz - 1, 0)
-        return torch.sparse_coo_tensor(
-            idx[:, :keep],
-            values[:keep],
-            out.shape,
-            device=out.device,
-            dtype=out.dtype,
-            is_coalesced=True,
-        )
+        return _gradient_coo(out, idx[:, :keep], values[:keep])
     shape = out.shape
     sparse_dim = out.sparse_dim()
     sizes = [int(s) for s in shape[:sparse_dim]]
-    extra = torch.zeros(sparse_dim, 1, dtype=torch.long, device=out.device)
+    extra = torch.zeros(sparse_dim, 1, dtype=torch.long, device=work_device)
     for axis in range(sparse_dim):
         extra[axis, 0] = (int(idx[axis, -1]) + 1) % sizes[axis] if sizes[axis] else 0
-    return torch.sparse_coo_tensor(
-        torch.cat([idx, extra], dim=1),
-        torch.cat([values, values[-1:]]),
-        out.shape,
-        device=out.device,
-        dtype=out.dtype,
-        is_coalesced=True,
+    return _gradient_coo(
+        out, torch.cat([idx, extra], dim=1), torch.cat([values, values[-1:]])
     )
 
 
@@ -768,7 +808,7 @@ def test__sparse_log_softmax_backward_support_diff(
     shape, sparse_dim, dim, scenario, dtype
 ):
     inp = _sparse_input(shape, sparse_dim, dtype, dim=dim, requires_grad=True)
-    ref_inp = tu.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten._sparse_log_softmax.default(ref_inp, dim, False)
     res_out = flag_gems._sparse_log_softmax(inp, dim, half_to_float=False)
@@ -786,3 +826,17 @@ def test__sparse_log_softmax_backward_support_diff(
     # support: this is the contract the fused kernels must not break.
     assert res_grad._nnz() == ref_grad._nnz()
     assert res_grad.is_coalesced() == ref_grad.is_coalesced()
+
+
+@pytest.mark.sparse_log_softmax
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="KLX grouping cache")
+def test_sparse_log_softmax_modified_indices():
+    x = torch.sparse_coo_tensor(
+        torch.tensor([[0, 0], [0, 1]]), torch.ones(2), (2, 2), is_coalesced=True
+    ).to(flag_gems.device)
+    flag_gems._sparse_log_softmax(x, 1, False)
+    x._indices()[0, 1] = 1
+    got = flag_gems._sparse_log_softmax(x, 1, False)
+    utils.gems_assert_equal(
+        got._values(), utils.to_reference(torch.zeros_like(x._values()))
+    )

@@ -134,7 +134,7 @@ def resolve_bound(symbol, dtype):
     return table[symbol]
 
 
-def make_input(dtype, shape, value_range):
+def make_input(dtype, shape, value_range, *, device=None):
     """Build a tensor of ``shape`` / ``dtype`` with values in ``value_range``.
 
     ``value_range`` is a [low_symbol, high_symbol] pair whose symbols resolve
@@ -149,11 +149,13 @@ def make_input(dtype, shape, value_range):
     → a constant zero fill). This keeps the caller from having to special-case
     unsigned dtypes.
     """
+    if device is None:
+        device = flag_gems.device
     low = resolve_bound(value_range[0], dtype)
     high = resolve_bound(value_range[1], dtype)
 
     if dtype == torch.bool:
-        return torch.randint(0, 2, shape, device=flag_gems.device).bool()
+        return torch.randint(0, 2, shape, device=device).bool()
 
     if not (dtype.is_floating_point or dtype.is_complex):
         low, high = int(low), int(high)
@@ -164,10 +166,10 @@ def make_input(dtype, shape, value_range):
         low = min(low, high)
 
     if low == high:
-        return torch.full(shape, low, device=flag_gems.device, dtype=dtype)
+        return torch.full(shape, low, device=device, dtype=dtype)
 
     return torch.testing.make_tensor(
-        shape, dtype=dtype, device=flag_gems.device, low=low, high=high
+        shape, dtype=dtype, device=device, low=low, high=high
     )
 
 
@@ -354,15 +356,17 @@ def special_value_cases(dtypes):
     return cases
 
 
-def make_special_input(dtype, scenario):
+def make_special_input(dtype, scenario, *, device=None):
+    if device is None:
+        device = flag_gems.device
     payloads = {
         "nan": [float("nan"), 0.0, -0.0, 1.0, -1.0],
         "inf": [float("inf"), float("-inf"), 0.0, -0.0, 1.0],
         "mixed": [float("nan"), float("inf"), float("-inf"), 0.0, -0.0],
     }
-    return torch.tensor(
-        payloads[scenario], device=flag_gems.device, dtype=torch.float32
-    ).to(dtype)
+    return torch.tensor(payloads[scenario], device=device, dtype=torch.float32).to(
+        dtype
+    )
 
 
 def is_extreme_range(value_range):
