@@ -86,9 +86,7 @@ def test_all_9_kernels_widen_program_id_before_arithmetic():
     for filename, kernel_names in TARGET_KERNELS.items():
         for kernel_name in kernel_names:
             fn = _get_kernel_ast(filename, kernel_name)
-            program_id_calls = [
-                n for n in ast.walk(fn) if _is_tl_call(n, "program_id")
-            ]
+            program_id_calls = [n for n in ast.walk(fn) if _is_tl_call(n, "program_id")]
             assert program_id_calls, f"No tl.program_id found in {kernel_name}"
 
             parent_map: dict[ast.AST, ast.AST] = {}
@@ -99,9 +97,7 @@ def test_all_9_kernels_widen_program_id_before_arithmetic():
             for call in program_id_calls:
                 attr_parent = parent_map.get(call)
                 cast_call = parent_map.get(attr_parent) if attr_parent else None
-                assert cast_call is not None and _is_cast_to_wide_index(
-                    cast_call
-                ), (
+                assert cast_call is not None and _is_cast_to_wide_index(cast_call), (
                     f"{filename}:{kernel_name} leaves tl.program_id() in int32 "
                     "before arithmetic"
                 )
