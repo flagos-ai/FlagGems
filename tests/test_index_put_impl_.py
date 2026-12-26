@@ -125,7 +125,7 @@ def test__index_put_impl__acc_false(
             values_shape, dtype=dtype, device=flag_gems.device, requires_grad=False
         )
 
-    ref_inp = utils.to_reference(inp)
+    ref_inp = utils.to_reference(inp).clone()
     ref_indices = [utils.to_reference(index) for index in indices]
     ref_values = utils.to_reference(values)
     torch._index_put_impl_(ref_inp, ref_indices, ref_values, accumulate, unsafe=False)
@@ -161,7 +161,7 @@ def test__index_put_impl__acc_true(
             values_shape, dtype=dtype, device=flag_gems.device, requires_grad=False
         )
 
-    ref_inp = utils.to_reference(inp, upcast=True)
+    ref_inp = utils.to_reference(inp, upcast=True).clone()
     ref_indices = [utils.to_reference(index) for index in indices]
     ref_values = utils.to_reference(values, upcast=True)
     torch._index_put_impl_(ref_inp, ref_indices, ref_values, accumulate, unsafe=False)
@@ -174,21 +174,49 @@ def test__index_put_impl__acc_true(
 @pytest.mark.parametrize("dtype", [torch.float32])
 @pytest.mark.parametrize("unsafe", [True, False])
 def test__index_put_impl__unsafe_param(dtype, unsafe):
-    """Test _index_put_impl_ with both unsafe=True and unsafe=False"""
-
+    """Both unsafe values preserve the defined overwrite of distinct rows."""
     inp = torch.randn((32, 64), dtype=dtype, device=flag_gems.device)
-    indices = [torch.randint(0, 32, (8,), device=flag_gems.device)]
-    values = torch.randn((8, 64), dtype=dtype, device=flag_gems.device)
+    # ATen leaves non-accumulating duplicate-index writes undefined. Include
+    # both row zero and the final row, with eight distinct legal coordinates.
+    indices = [
+        torch.tensor([0, 31, 3, 17, 2, 8, 11, 5], device=inp.device, dtype=torch.int64)
+    ]
+    values = torch.randn((8, 64), dtype=dtype, device=inp.device)
 
-    ref_inp = utils.to_reference(inp)
-    ref_indices = [utils.to_reference(index) for index in indices]
-    ref_values = utils.to_reference(values)
+    ref_inp = inp.cpu().clone()
+    ref_indices = [index.cpu() for index in indices]
+    ref_values = values.cpu()
     torch._index_put_impl_(
         ref_inp, ref_indices, ref_values, accumulate=False, unsafe=unsafe
     )
-    flag_gems._index_put_impl_(inp, indices, values, accumulate=False, unsafe=unsafe)
+    result = flag_gems._index_put_impl_(
+        inp, indices, values, accumulate=False, unsafe=unsafe
+    )
+    assert result is inp
+    utils.gems_assert_equal(inp, ref_inp)
 
-    utils.gems_assert_close(inp, ref_inp, dtype)
+
+@pytest.mark.index_put_impl_
+@pytest.mark.parametrize("unsafe", [True, False])
+def test__index_put_impl__unsafe_duplicate_accumulate(unsafe):
+    # Repeated indices are meaningful in accumulate mode. Use dyadic values
+    # so the reference is exact regardless of the permitted summation order.
+    inp = (torch.arange(32 * 64, dtype=torch.float32).reshape(32, 64) % 13) / 8
+    values = ((torch.arange(8 * 64, dtype=torch.float32).reshape(8, 64) % 7) - 3) / 16
+    index = torch.tensor([0, 31, 3, 0, 2, 8, 31, 5], dtype=torch.int64)
+    expected = inp.clone()
+    torch._index_put_impl_(expected, [index], values, accumulate=True, unsafe=unsafe)
+
+    actual = inp.to(flag_gems.device)
+    result = flag_gems._index_put_impl_(
+        actual,
+        [index.to(flag_gems.device)],
+        values.to(flag_gems.device),
+        accumulate=True,
+        unsafe=unsafe,
+    )
+    assert result is actual
+    utils.gems_assert_equal(actual, expected)
 
 
 @pytest.mark.index_put_impl_
@@ -230,7 +258,7 @@ def test__index_put_impl__mixed_none_indices(dtype, accumulate):
         torch.randn((3, 2), dtype=dtype, device=device),
     ):
         inp = torch.full((3, 5), 1.25, dtype=dtype, device=device)
-        ref_inp = utils.to_reference(inp, upcast=accumulate)
+        ref_inp = utils.to_reference(inp, upcast=accumulate).clone()
         ref_ids = utils.to_reference(ids)
         ref_values = utils.to_reference(values, upcast=accumulate)
         torch.ops.aten._index_put_impl_.default(
@@ -243,15 +271,29 @@ def test__index_put_impl__mixed_none_indices(dtype, accumulate):
 
     # 3D interior tensor index: x[:, ids, :] = scalar (Mamba state clearing pattern)
     inp_3d = torch.randn((4, 6, 8), dtype=dtype, device=device)
-    ref_3d = utils.to_reference(inp_3d, upcast=accumulate)
     val_0 = torch.tensor(0.0, dtype=dtype, device=device)
-    torch.ops.aten._index_put_impl_.default(
-        ref_3d,
-        [None, utils.to_reference(ids), None],
-        utils.to_reference(val_0, upcast=accumulate),
-        accumulate,
-        False,
-    )
+    if flag_gems.vendor_name == "ascend":
+        # Native Ascend _index_put_impl_ can interpret the interior index
+        # [None, ids, None] along the trailing axis instead. Use the intended
+        # axis explicitly on an independent CPU copy; ids are unique here.
+        ref_3d = inp_3d.cpu().clone()
+        if accumulate:
+            ref_3d = ref_3d.to(torch.float64)
+        cpu_ids = ids.cpu()
+        cpu_value = val_0.cpu().to(ref_3d.dtype)
+        if accumulate:
+            ref_3d[:, cpu_ids, :] += cpu_value
+        else:
+            ref_3d[:, cpu_ids, :] = cpu_value
+    else:
+        ref_3d = utils.to_reference(inp_3d, upcast=accumulate).clone()
+        torch.ops.aten._index_put_impl_.default(
+            ref_3d,
+            [None, utils.to_reference(ids), None],
+            utils.to_reference(val_0, upcast=accumulate),
+            accumulate,
+            False,
+        )
     flag_gems._index_put_impl_(
         inp_3d, [None, ids, None], val_0, accumulate=accumulate, unsafe=False
     )
@@ -260,7 +302,7 @@ def test__index_put_impl__mixed_none_indices(dtype, accumulate):
     # 3D non-contiguous tensor indices: x[i0, :, i2] = scalar
     i0 = torch.tensor([0, 2], dtype=torch.int64, device=device)
     inp_nc = torch.randn((4, 6, 5), dtype=dtype, device=device)
-    ref_nc = utils.to_reference(inp_nc, upcast=accumulate)
+    ref_nc = utils.to_reference(inp_nc, upcast=accumulate).clone()
     torch.ops.aten._index_put_impl_.default(
         ref_nc,
         [utils.to_reference(i0), None, utils.to_reference(ids)],
@@ -278,7 +320,7 @@ def test__index_put_impl__mixed_none_indices(dtype, accumulate):
         [False, True, False, False, True], dtype=torch.bool, device=device
     )
     inp_m = torch.randn((3, 5), dtype=dtype, device=device)
-    ref_m = utils.to_reference(inp_m, upcast=accumulate)
+    ref_m = utils.to_reference(inp_m, upcast=accumulate).clone()
     torch.ops.aten._index_put_impl_.default(
         ref_m,
         [None, utils.to_reference(mask)],
@@ -356,3 +398,30 @@ def test__index_put_impl__half_accumulate_duplicates(dtype):
 
     flag_gems._index_put_impl_(inp, [index], values, True, unsafe=False)
     utils.gems_assert_close(inp, ref_inp, dtype)
+
+
+@pytest.mark.index_put_impl_
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin ordered strided overwrite"
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_kunlun_nonleading_broadcast_overwrite(dtype):
+    inp = torch.full((3, 5), 1.25, dtype=dtype)
+    index = torch.tensor([1, -1], dtype=torch.int64)
+    values = torch.tensor([2.0, -3.0], dtype=dtype)
+    expected = torch.ops.aten.index_put.default(inp, [None, index], values, False)
+    device = flag_gems.device
+    device_index = [None, index.to(device)]
+    device_values = values.to(device)
+
+    actual = inp.to(device).clone()
+    result = flag_gems.index_put(actual, device_index, device_values, False)
+    utils.gems_assert_equal(result, expected)
+    utils.gems_assert_equal(actual, inp)
+    for op in (flag_gems.index_put_, flag_gems._index_put_impl_):
+        actual = inp.to(device).clone()
+        result = op(actual, device_index, device_values, False)
+        assert result is actual
+        utils.gems_assert_equal(actual, expected)

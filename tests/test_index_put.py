@@ -14,17 +14,24 @@
 
 import ast
 import importlib.util
+import inspect
+import math
 import random
 import time
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.index_put import generate_code
-from flag_gems.utils.code_utils import IndentedBuffer
+from flag_gems.utils.indexing_kernels import (
+    _check_kunlun_indices,
+    _kernel_source,
+    launch_index,
+)
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -95,6 +102,18 @@ def gen_indices_for_index_put(input_shape, indices_shape, accumulate, is_bool):
         indices.append(torch.tensor(index, device=flag_gems.device))
 
     return indices
+
+
+@contextmanager
+def _registered_dispatch(*ops):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=list(ops))
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
 
 @pytest.mark.index_put
@@ -200,7 +219,7 @@ def test_index_put__acc_false(input_shape, indices_shape, values_shape, is_bool,
             values_shape, dtype=dtype, device=flag_gems.device, requires_grad=False
         )
 
-    ref_inp = utils.to_reference(inp)
+    ref_inp = utils.to_reference(inp).clone()
     ref_indices = [utils.to_reference(index) for index in indices]
     ref_values = utils.to_reference(values)
     torch.index_put_(ref_inp, ref_indices, ref_values, accumulate)
@@ -255,7 +274,7 @@ def test_index_put__acc_true(input_shape, indices_shape, values_shape, is_bool, 
             values_shape, dtype=dtype, device=flag_gems.device, requires_grad=False
         )
 
-    ref_inp = utils.to_reference(inp, upcast=True)
+    ref_inp = utils.to_reference(inp, upcast=True).clone()
     ref_indices = [utils.to_reference(index) for index in indices]
     ref_values = utils.to_reference(values, upcast=True)
     torch.index_put_(ref_inp, ref_indices, ref_values, accumulate)
@@ -391,49 +410,52 @@ def test_index_put__large_n_grid(op_name, accumulate):
     assert torch.all(inp == expected).item()
 
 
-def test_index_put__generated_grid_is_capped_and_stride_covers_all_tiles():
-    """Generated launches cap grid.x and walk all tiles."""
-    inp = torch.empty((1,), device=flag_gems.device)
-    index = torch.empty((1,), dtype=torch.int64, device=flag_gems.device)
-    code = generate_code(
-        (inp, [index], inp), "_index_put_wrapper", "_index_put_jit", IndentedBuffer()
-    ).getvalue()
-    module = ast.parse(code)
-    kernel = next(
-        node
-        for node in module.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_index_put_jit"
-    )
-    loop = next(node for node in ast.walk(kernel) if isinstance(node, ast.For))
-    assert isinstance(loop.iter, ast.Call)
-    assert ast.unparse(loop.iter).endswith("ext.num_programs(axis=0))")
-    wrapper = next(
-        node
-        for node in module.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_index_put_wrapper"
-    )
-    launch_grid = next(
+def _assert_index_put_grid(kernel, monkeypatch):
+    step = next(
         node.value
-        for node in ast.walk(wrapper)
+        for node in kernel.body
         if isinstance(node, ast.Assign)
-        and any(
-            isinstance(target, ast.Name) and target.id == "grid"
-            for target in node.targets
-        )
+        and any(isinstance(t, ast.Name) and t.id == "step" for t in node.targets)
     )
-    assert "65535" in ast.unparse(launch_grid)
+    loop = next(node for node in kernel.body if isinstance(node, ast.For))
+    assert "tl.num_programs(0)" in ast.unparse(step)
+    assert ast.unparse(loop.iter) == "range(start, n, step)"
+
+    # Call the real host planner using metadata-only tensors. Capture grid
+    # and block at the kernel ABI instead of matching an inlined expression.
+    module = importlib.import_module("flag_gems.utils.indexing_kernels")
+    calls = []
+
+    class CaptureKernel:
+        def __getitem__(self, grid):
+            def capture(*args, BLOCK):
+                calls.append((grid, args[-1], BLOCK))
+
+            return capture
+
+    monkeypatch.setattr(module, "_index_kernel", lambda *args, **kw: CaptureKernel())
+    monkeypatch.setattr(
+        module, "torch_device_fn", SimpleNamespace(device=lambda _: nullcontext())
+    )
+    monkeypatch.setattr(module, "device", SimpleNamespace(vendor_name="nvidia"))
+    base = torch.empty(1, device="meta")
+    for n in (1, 256, 257, 65535 * 256, 65535 * 256 + 1):
+        other = torch.empty(n, device="meta")
+        index = torch.empty(n, dtype=torch.int64, device="meta")
+        assert launch_index(base, (0,), [index], other, mode="put") is other
+        assert calls[-1] == ((min((n + 255) // 256, 65535),), n, 256)
 
 
-def test_mthreads_index_put__generated_kernel_widens_offsets_and_caps_grid():
-    """The MUSA codegen must carry the int64 widening and the grid cap.
+def test_index_put__logical_grid_is_capped_and_stride_covers_all_tiles(monkeypatch):
+    """The logical-index kernel walks further tiles when its grid is capped."""
+    module = ast.parse(_kernel_source(1, (0,), 1, "put", True))
+    kernel = next(node for node in module.body if isinstance(node, ast.FunctionDef))
+    _assert_index_put_grid(kernel, monkeypatch)
 
-    The mthreads backend overrides `index_put` with its own code generator, so
-    the generic kernel's int64 fix (#6892 / issue #6411) and grid-x fold
-    (#6538) do not reach it automatically. Without both, an int32 index on a
-    tensor whose element range exceeds 2**31 wraps `index * input_stride` into
-    a negative pointer offset, which MUSA reports as an illegal memory access
-    during the eager engine warmup. See Issue #11114.
-    """
+
+@pytest.mark.index_put_
+def test_mthreads_index_put__generated_kernel_widens_offsets_and_caps_grid(monkeypatch):
+    """Check #11114 on the actual MUSA route, now backed by the shared generator."""
     source_path = (
         Path(__file__).resolve().parents[1]
         / "src/flag_gems/runtime/backend/_mthreads/ops/index_put.py"
@@ -444,42 +466,51 @@ def test_mthreads_index_put__generated_kernel_widens_offsets_and_caps_grid():
     backend_module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(backend_module)
 
-    inp = torch.empty((1,), device=flag_gems.device)
-    index = torch.empty((1,), dtype=torch.int64, device=flag_gems.device)
-    code = backend_module.generate_code(
-        (inp, [index], inp), "_index_put_wrapper", "_index_put_jit", IndentedBuffer()
-    ).getvalue()
-    module = ast.parse(code)
-    kernel = next(
-        node
-        for node in module.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_index_put_jit"
-    )
-    kernel_src = ast.unparse(kernel)
-    # The loaded index is widened before it is multiplied by input_stride.
-    assert "tl.load(" in kernel_src
-    assert ".to(tl.int64)" in kernel_src
-    # Negative indices wrap to a real position instead of being dropped.
-    assert "tl.where(" in kernel_src
-    # The kernel strides over the tiles that do not fit the launch grid.
-    loop = next(node for node in ast.walk(kernel) if isinstance(node, ast.For))
-    assert ast.unparse(loop.iter).endswith("ext.num_programs(axis=0))")
+    # Capture the launch metadata on a one-element CPU input; there is no need
+    # to allocate a large tensor or launch a device kernel for this regression.
+    common = importlib.import_module("flag_gems.ops.index_put")
+    assert common.launch_index is launch_index
+    calls = []
+    default_wrap = inspect.signature(launch_index).parameters["negative"].default
 
-    wrapper = next(
-        node
-        for node in module.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_index_put_wrapper"
-    )
-    launch_grid = next(
-        node.value
-        for node in ast.walk(wrapper)
-        if isinstance(node, ast.Assign)
-        and any(
-            isinstance(target, ast.Name) and target.id == "grid"
-            for target in node.targets
-        )
-    )
-    assert "65535" in ast.unparse(launch_grid)
+    def capture(base, axes, indices, other, mode, negative=default_wrap):
+        calls.append((base.ndim, tuple(axes), indices[0].ndim, mode, negative))
+
+    monkeypatch.setattr(common, "launch_index", capture)
+    inp = torch.zeros(1, device="cpu")
+    index = torch.tensor([-1], dtype=torch.int32, device="cpu")
+    assert backend_module.index_put_(inp, [index], torch.ones_like(inp)) is inp
+    assert calls == [(1, (0,), 1, "put", True)]
+
+    module = ast.parse(_kernel_source(*calls[0]))
+    kernel = next(node for node in module.body if isinstance(node, ast.FunctionDef))
+    kernel_src = ast.unparse(kernel)
+    load = kernel_src.index("idx0 = tl.load(")
+    widen = kernel_src.index(".to(tl.int64)", load)
+    wrap = kernel_src.index("idx0 = tl.where(idx0 < 0, idx0 + size0, idx0)")
+    offset = kernel_src.index("base_offset += idx0 * stride0")
+    assert load < widen < wrap < offset
+    _assert_index_put_grid(kernel, monkeypatch)
+
+
+def _read_physical_rows_cpu(storage, guard, rows, stride, width):
+    # Read small contiguous views of the physical backing, independently of
+    # any advanced gather implementation or the operator's logical indexing.
+    result = []
+    for row in rows:
+        offset = guard + row * stride
+        view = storage.narrow(0, offset, width)
+        assert view.storage_offset() == offset
+        assert view.data_ptr() == storage.data_ptr() + offset * storage.element_size()
+        result.append(view.cpu())
+    return torch.stack(result)
+
+
+def _assert_prefix_untouched(storage, guard):
+    # Preserve the entire prefix check with bounded temporary storage.
+    for offset in range(0, guard, 2**24):
+        chunk = storage.narrow(0, offset, min(2**24, guard - offset))
+        assert chunk.eq(17).all().item()
 
 
 @pytest.mark.index_put_
@@ -496,7 +527,7 @@ def test_index_put__large_strided_offset(op_name, index_dtype, accumulate):
     row = (guard + stride - 1) // stride
     size = guard + (row + 1) * stride + 1
     if torch.cuda.mem_get_info()[0] < size * 4 + 2**30:
-        pytest.skip("requires ~9 GiB of free memory including the guard")
+        pytest.skip("requires the full backing allocation plus 1 GiB scratch")
 
     storage = torch.full((size,), 17, dtype=torch.float32, device=flag_gems.device)
     try:
@@ -507,17 +538,24 @@ def test_index_put__large_strided_offset(op_name, index_dtype, accumulate):
         values = torch.tensor([[1], [2], [3]], dtype=inp.dtype, device=inp.device)
         expected = values + 17 if accumulate else values
 
-        # Native ATen is the width/semantics control on the same strided view.
-        getattr(torch.ops.aten, op_name).default(inp, [index], values, accumulate)
-        torch.testing.assert_close(inp[index], expected, rtol=0, atol=0)
-        inp[index] = 17
+        # Kunlun native ATen does not preserve this large strided selection.
+        # Keep the candidate checked on all devices using physical readback
+        # and the independent, analytically known values. Other platforms
+        # also retain the original same-device native control.
+        if flag_gems.vendor_name != "kunlunxin":
+            getattr(torch.ops.aten, op_name).default(inp, [index], values, accumulate)
+            utils.gems_assert_equal(inp[index], utils.to_reference(expected))
+            inp[index] = 17
 
         getattr(flag_gems, op_name)(inp, [index], values, accumulate)
         torch.cuda.synchronize()
 
-        torch.testing.assert_close(inp[index], expected, rtol=0, atol=0)
+        physical = _read_physical_rows_cpu(
+            storage, guard, [row - 1, row, row + 1], stride, 1
+        )
+        utils.gems_assert_equal(physical, expected.cpu())
         # A wrapped int32 offset lands in the prefix guard; it must stay intact.
-        assert storage[:guard].eq(17).all().item()
+        _assert_prefix_untouched(storage, guard)
     finally:
         del storage
 
@@ -550,17 +588,21 @@ def test_index_put__bf16_strided_boundary(op_name, index_dtype):
             (len(rows), 16, 128, 256), dtype=inp.dtype, device=inp.device
         )[..., ::2]
 
-        values.fill_(3)
-        getattr(torch.ops.aten, op_name).default(inp, [index], values, False)
-        torch.testing.assert_close(inp[index], values, rtol=0, atol=0)
-        inp[index] = 17
+        if flag_gems.vendor_name != "kunlunxin":
+            values.fill_(3)
+            getattr(torch.ops.aten, op_name).default(inp, [index], values, False)
+            utils.gems_assert_equal(inp[index], utils.to_reference(values))
+            inp[index] = 17
 
         values.fill_(7)
         getattr(flag_gems, op_name)(inp, [index], values, False)
         torch.cuda.synchronize()
 
-        torch.testing.assert_close(inp[index], values, rtol=0, atol=0)
-        assert storage[:guard].eq(17).all().item()
+        physical = _read_physical_rows_cpu(storage, guard, rows, stride, width).view(
+            values.shape
+        )
+        utils.gems_assert_equal(physical, values.cpu())
+        _assert_prefix_untouched(storage, guard)
     finally:
         del storage
 
@@ -597,11 +639,17 @@ def test_index_put__single_element_index(input_shape, index_dim, dtype):
     indices = [None] * len(input_shape)
     indices[index_dim] = index
     ref_slices = [slice(None)] * len(input_shape)
-    ref_slices[index_dim] = utils.to_reference(index)
-    # clone so the reference stays independent of the tensor under test when
-    # to_reference() returns the input itself (non-CPU reference mode)
-    ref_inp = utils.to_reference(inp).clone()
-    ref_values = utils.to_reference(values)
+    # The independent CPU slice assignment avoids executing the same index
+    # scatter in Ascend's native reference implementation.
+    if flag_gems.vendor_name == "ascend":
+        ref_slices[index_dim] = index.cpu()
+        ref_inp = inp.cpu().clone()
+        ref_values = values.cpu()
+    else:
+        ref_slices[index_dim] = utils.to_reference(index)
+        # Clone when to_reference() returns the original tensor.
+        ref_inp = utils.to_reference(inp).clone()
+        ref_values = utils.to_reference(values)
     # the write SGLang performs, and what `aten::index_put_` receives for it
     ref_inp[tuple(ref_slices)] = ref_values
     flag_gems.index_put_(inp, indices, values, False)
@@ -627,13 +675,24 @@ def test_index_put_backward(shape, dim, accumulate, dtype):
     )
 
     res_out = flag_gems.index_put(inp, (index,), values, accumulate=accumulate)
-    ref_index = utils.to_reference(index, False)
-    ref_inp = utils.to_reference(inp, True)
-    ref_values = utils.to_reference(values, True)
+    # Use an independent CPU reference for Ascend's backward comparison;
+    # avoid relying on NPU-native autograd/repr during numerical validation.
+    if flag_gems.vendor_name == "ascend":
+        ref_index = index.cpu()
+        ref_inp = inp.detach().cpu().double().requires_grad_()
+        ref_values = values.detach().cpu().double().requires_grad_()
+    else:
+        ref_index = utils.to_reference(index, False)
+        ref_inp = utils.to_reference(inp, True)
+        ref_values = utils.to_reference(values, True)
     ref_out = torch.index_put(ref_inp, (ref_index,), ref_values, accumulate=accumulate)
 
     out_grad = torch.randn_like(res_out)
-    ref_out_grad = utils.to_reference(out_grad, True)
+    ref_out_grad = (
+        out_grad.cpu().double()
+        if flag_gems.vendor_name == "ascend"
+        else utils.to_reference(out_grad, True)
+    )
 
     res_dinp, res_dval = torch.autograd.grad(res_out, (inp, values), out_grad)
     ref_dinp, ref_dval = torch.autograd.grad(
@@ -647,6 +706,466 @@ def test_index_put_backward(shape, dim, accumulate, dtype):
     )
     utils.gems_assert_close(res_dinp_direct, ref_dinp, dtype)
     utils.gems_assert_close(res_dval_direct, ref_dval, dtype)
+
+
+@pytest.mark.index_put_backward
+@pytest.mark.parametrize("accumulate", [False, True])
+@pytest.mark.parametrize("requires_grad", [(True, False), (False, True)])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_index_put_backward_single_grad_operand(accumulate, requires_grad, dtype):
+    inp = torch.randn((16, 32), device=flag_gems.device, dtype=dtype).requires_grad_(
+        requires_grad[0]
+    )
+    values = torch.randn((4, 32), device=flag_gems.device, dtype=dtype).requires_grad_(
+        requires_grad[1]
+    )
+    index = torch.tensor([1, 3, 6, 9], device=flag_gems.device)
+    out = flag_gems.index_put(inp, (index,), values, accumulate=accumulate)
+    grad = torch.randn_like(out)
+    ref_inp = inp.detach().cpu().double().requires_grad_(requires_grad[0])
+    ref_val = values.detach().cpu().double().requires_grad_(requires_grad[1])
+    ref = torch.index_put(ref_inp, (index.cpu(),), ref_val, accumulate=accumulate)
+    operand = inp if requires_grad[0] else values
+    ref_operand = ref_inp if requires_grad[0] else ref_val
+    (actual,) = torch.autograd.grad(out, operand, grad)
+    (expected,) = torch.autograd.grad(ref, ref_operand, grad.cpu().double())
+    utils.gems_assert_close(actual, expected, dtype)
+
+
+@pytest.mark.index_put_backward
+@pytest.mark.parametrize("accumulate", [False, True])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "rows, value_shape",
+    [
+        ([1, -1, 1], (3, 4)),
+        ([], (0, 4)),
+        ([1, 4], (1, 4)),
+        ([1, 4], ()),
+        ([[1, 2], [2, 4]], (2, 2, 4)),
+    ],
+)
+def test_index_put_row_backward_contract(rows, value_shape, accumulate, dtype):
+    x_cpu = torch.arange(24, dtype=dtype).reshape(6, 4) / 8
+    # Equal duplicate-row values make the overwrite forward unambiguous;
+    # repeated indices still contribute separately to grad_values.
+    v_cpu = torch.full(value_shape, 0.5, dtype=dtype)
+    index_cpu = torch.tensor(rows, dtype=torch.int64)
+    x = x_cpu.to(flag_gems.device).requires_grad_()
+    v = v_cpu.to(flag_gems.device).requires_grad_()
+    index = index_cpu.to(flag_gems.device)
+    grad_cpu = torch.arange(24, dtype=dtype).reshape(6, 4) / 16
+    grad = grad_cpu.to(flag_gems.device)
+    a = x_cpu.double().requires_grad_()
+    b = v_cpu.double().requires_grad_()
+    ref = torch.index_put(a, (index_cpu,), b, accumulate)
+    expected = torch.autograd.grad(ref, (a, b), grad_cpu.double())
+    out = flag_gems.index_put(x, (index,), v, accumulate=accumulate)
+    actual = torch.autograd.grad(out, (x, v), grad)
+    utils.gems_assert_equal(out, ref.to(dtype))
+    for result, gold in zip(actual, expected):
+        utils.gems_assert_equal(result, gold.to(dtype))
+
+    # The standalone helper returns the unreduced selection gradient.
+    direct_dx, direct_dv = flag_gems.index_put_backward(
+        grad, (index,), x.shape, accumulate
+    )
+    utils.gems_assert_equal(direct_dx, expected[0].to(dtype))
+    utils.gems_assert_equal(direct_dv, grad_cpu[index_cpu])
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.parametrize("width, count", [(3, 0), (3, 1), (3, 3), (4, 4)])
+def test_index_put_boolean_coordinate_views(width, count):
+    from flag_gems.utils.indexing_kernels import normalize_indices
+
+    mask = torch.arange(2 * width).reshape(width, 2).T < count
+    x = torch.zeros((2, width, 4), device=flag_gems.device)
+    _, axes, coords, shape = normalize_indices(x, [mask.to(x.device)])
+    assert axes == (0, 1)
+    assert shape == (count, 4)
+    for coord, ref in zip(coords, mask.nonzero(as_tuple=True)):
+        utils.gems_assert_equal(coord.cpu(), ref)
+        if x.device.type == "npu":
+            assert coord.is_contiguous() and coord.storage_offset() == 0
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.parametrize("accumulate", [False, True])
+@pytest.mark.parametrize("kind", ["none", "mask", "separated"])
+def test_index_put_checked_broadcast(kind, accumulate):
+    inp = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+    indices = {
+        "none": [None, torch.tensor([-1, 0]), None],
+        "mask": [torch.tensor([[True, False, True], [False, True, False]])],
+        "separated": [torch.tensor([0, -1]), None, torch.tensor([1, 3])],
+    }[kind]
+    values = torch.tensor(7.0)
+    expected = torch.ops.aten._index_put_impl_.default(
+        inp.clone(), indices, values, accumulate, False
+    )
+    device_indices = [
+        i.to(flag_gems.device) if i is not None else None for i in indices
+    ]
+    x = inp.to(flag_gems.device)
+    v = values.to(flag_gems.device)
+    result = flag_gems.index_put(x, device_indices, v, accumulate)
+    utils.gems_assert_close(result, expected, expected.dtype, atol=0)
+    utils.gems_assert_equal(x, inp)
+    result = flag_gems._index_put_impl_(x, device_indices, v, accumulate, False)
+    assert result is x
+    utils.gems_assert_close(x, expected, expected.dtype, atol=0)
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.parametrize("shape", [(2, 3, 4), (3, 5, 3), (2, 2, 3, 4)])
+@pytest.mark.parametrize("duplicate", [False, True])
+@pytest.mark.parametrize("scalar", [7.0, -1e20, float("nan"), float("inf"), -0.0])
+def test_index_put_short_joint_scalar_accumulate(shape, duplicate, scalar):
+    # Distinct joint tuples must not form a Cartesian product. Duplicate
+    # tuples add twice, in order, even when multiplication by a count would
+    # give a different rounded value or sign.
+    source = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
+    source[(0,) * len(shape)] = 1e20
+    source.flatten()[-2::2] = -0.0
+    indices = [None] * len(shape)
+    indices[0] = torch.tensor([0, 0 if duplicate else -1])
+    indices[-1] = torch.tensor([0, 0 if duplicate else -1])
+    v_cpu = torch.tensor(scalar, dtype=torch.float32)
+    gold = torch.ops.aten._index_put_impl_.default(
+        source.clone(), indices, v_cpu, True, False
+    )
+    dev = flag_gems.device
+    ix = [i.to(dev) if i is not None else None for i in indices]
+    x = source.to(dev)
+    value = v_cpu.to(dev)
+    actual = flag_gems.index_put(x, ix, value, accumulate=True)
+    utils.gems_assert_equal(actual.cpu(), gold, equal_nan=True)
+    utils.gems_assert_equal(x.cpu(), source, equal_nan=True)
+    assert not torch._C._is_alias_of(actual, x)
+    result = flag_gems._index_put_impl_(x, ix, value, True, False)
+    assert result is x
+    utils.gems_assert_equal(x.cpu(), gold, equal_nan=True)
+    zero = gold == 0
+    utils.gems_assert_equal(torch.signbit(x.cpu()[zero]), torch.signbit(gold[zero]))
+
+
+@pytest.mark.index_put_
+@pytest.mark.index_put
+@pytest.mark.parametrize("accumulate", [False, True])
+@pytest.mark.parametrize(
+    "shape,mask_shape",
+    [((2, 3, 4), (2, 3)), ((4, 3), (4,)), ((2, 0, 4), (2,)), ((3, 4), (3, 4))],
+)
+@pytest.mark.parametrize("pattern", ["empty", "alternating", "full"])
+def test_ascend_scalar_mask_inplace_preserves_storage(
+    accumulate, shape, mask_shape, pattern
+):
+    if flag_gems.vendor_name != "ascend":
+        pytest.skip("Ascend scalar-mask dense select regression")
+    # Build a noncontiguous logical destination by selecting an independent
+    # last axis, and check the adjacent storage slots remain untouched.
+    storage = torch.arange(math.prod(shape) * 2, dtype=torch.float32).reshape(*shape, 2)
+    raw = torch.arange(math.prod(mask_shape)).reshape(mask_shape)
+    mask = (
+        raw < 0
+        if pattern == "empty"
+        else raw >= 0 if pattern == "full" else raw % 2 == 0
+    )
+    scalar = torch.tensor(7.0)
+    reference = storage.clone()
+    reference[..., 1].index_put_((mask,), scalar, accumulate=accumulate)
+    for name in ("index_put_", "_index_put_impl_"):
+        dev_storage = storage.to(flag_gems.device)
+        dev_dst = dev_storage[..., 1]
+        ptr, strides = dev_dst.data_ptr(), dev_dst.stride()
+        if name == "_index_put_impl_":
+            result = flag_gems._index_put_impl_(
+                dev_dst,
+                [mask.to(dev_dst.device)],
+                scalar.to(dev_dst.device),
+                accumulate,
+                False,
+            )
+        else:
+            result = flag_gems.index_put_(
+                dev_dst,
+                [mask.to(dev_dst.device)],
+                scalar.to(dev_dst.device),
+                accumulate,
+            )
+        assert (
+            result is dev_dst
+            and dev_dst.data_ptr() == ptr
+            and dev_dst.stride() == strides
+        )
+        utils.gems_assert_equal(dev_storage, reference)
+
+    # The functional entry must also avoid scatter for a scalar prefix mask.
+    original = storage.to(flag_gems.device)
+    src = original[..., 1]
+    expected = storage[..., 1].index_put((mask,), scalar, accumulate=accumulate)
+    actual = flag_gems.index_put(
+        src, [mask.to(src.device)], scalar.to(src.device), accumulate
+    )
+    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_equal(original, storage)
+    assert actual.stride() == expected.stride()
+
+
+@pytest.mark.index_put_
+def test_index_put_duplicate_accumulate():
+    idx = torch.tensor([1, -3, 3])
+    values = torch.tensor([2.0, 4.0, 8.0])
+    expected = torch.zeros(4).index_put_((idx,), values, accumulate=True)
+    x = torch.zeros(4, device=flag_gems.device)
+    actual = flag_gems.index_put_(
+        x, (idx.to(flag_gems.device),), values.to(flag_gems.device), accumulate=True
+    )
+    assert actual is x
+    utils.gems_assert_close(actual, expected, torch.float32, atol=1e-5)
+
+
+@pytest.mark.index_put_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="XPU ordered slice schedule"
+)
+@pytest.mark.parametrize("op_name", _INDEX_PUT_ENTRIES)
+@pytest.mark.parametrize("separated", [False, True])
+def test_kunlun_index_put_ordered_duplicate_strided_slices(op_name, separated):
+    backing = torch.arange(3 * 1031 * 10, dtype=torch.float32).reshape(3, 1031, 10) / 8
+    base = backing[..., 1::2]
+    dev_backing = backing.to(flag_gems.device)
+    dest = dev_backing[..., 1::2]
+    first = torch.tensor([[0], [0], [-1]])
+    if separated:
+        indices = [first, None, torch.tensor([[1, 1, -1]])]
+        selected_shape = (3, 3, 1031)
+    else:
+        indices = [first, torch.tensor([[1, 1, -1]]), None]
+        selected_shape = (3, 3, 5)
+    values_backing = torch.empty((*selected_shape, 2), dtype=base.dtype)
+    values_backing[..., 1] = (
+        torch.arange(math.prod(selected_shape)).reshape(selected_shape) % 7 - 3
+    ) / 8
+    values = values_backing[..., 1]
+    torch.ops.aten._index_put_impl_.default(base, indices, values, True, False)
+    device_indices = [i.to(dest.device) if i is not None else None for i in indices]
+    device_values = values_backing.to(dest.device)[..., 1]
+    result = getattr(flag_gems, op_name)(dest, device_indices, device_values, True)
+    assert result is dest
+    utils.gems_assert_equal(dev_backing.cpu(), backing)
+
+
+@pytest.mark.index_put_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="XPU last-write fast path"
+)
+def test_kunlun_index_put_empty_slice_no_fast_launch():
+    import importlib
+
+    backend = importlib.import_module(
+        "flag_gems.runtime.backend._kunlunxin.ops.index_put_impl"
+    )
+    inp = torch.empty((3, 0), dtype=torch.float32)
+    indices = [torch.tensor([0, 2])]
+    values = torch.empty((2, 0), dtype=inp.dtype)
+    assert not backend._can_use_last_write_rows(inp, indices, values, False)
+
+
+@pytest.mark.index_put
+def test_index_put_accepts_expanded_input_without_mutation():
+    base = torch.arange(4, dtype=torch.float32).reshape(1, 4)
+    src = base.to(flag_gems.device).expand(3, 4)
+    indices = torch.tensor([1])
+    values = torch.full((1, 4), 7.0)
+    expected = torch.index_put(base.expand(3, 4), [indices], values)
+    actual = flag_gems.index_put(src, [indices.to(src.device)], values.to(src.device))
+    utils.gems_assert_close(actual, expected, expected.dtype, atol=1e-5)
+    utils.gems_assert_equal(src, base.expand(3, 4))
+
+
+@pytest.mark.index_put
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend expanded short-row update"
+)
+@pytest.mark.parametrize(
+    "shape,expand_axis", [((3, 4), 0), ((4, 3, 2), 2), ((5, 7), 1)]
+)
+@pytest.mark.parametrize("rows", [[-1], [0, -1], [0, 0]])
+@pytest.mark.parametrize("accumulate", [False, True])
+def test_index_put_expanded_short_rows(shape, expand_axis, rows, accumulate):
+    if not accumulate and len(set(rows)) != len(rows):
+        # Repeated overwrite is only deterministic for equal payloads.
+        # Use identical values to keep that contract fully defined.
+        equal_values = True
+    else:
+        equal_values = False
+    seed_shape = list(shape)
+    seed_shape[expand_axis] = 1
+    base = torch.arange(math.prod(seed_shape), dtype=torch.float32).reshape(seed_shape)
+    src = base.expand(shape)
+    indices = torch.tensor(rows)
+    values = (
+        torch.arange(len(rows) * math.prod(shape[1:]), dtype=torch.float32).reshape(
+            (len(rows), *shape[1:])
+        )
+        - 3
+    )
+    if equal_values:
+        values = values[:1].expand_as(values)
+    expected = torch.index_put(src, [indices], values, accumulate)
+    device_base = base.to(flag_gems.device)
+    device_src = device_base.expand(shape)
+    actual = flag_gems.index_put(
+        device_src,
+        [indices.to(device_src.device)],
+        values.to(device_src.device),
+        accumulate,
+    )
+    assert actual.shape == expected.shape
+    assert actual.stride() == expected.stride()
+    assert not torch._C._is_alias_of(actual, device_src)
+    utils.gems_assert_equal(actual.cpu(), expected)
+    utils.gems_assert_equal(device_base.cpu(), base)
+
+
+@pytest.mark.index_put
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend expanded short-row update"
+)
+@pytest.mark.parametrize("accumulate", [False, True])
+def test_index_put_expanded_short_row_autograd(accumulate):
+    base = torch.arange(4, dtype=torch.float32).reshape(1, 4)
+    values = torch.tensor([[2.0, -1.0, 5.0, 3.0]], dtype=torch.float32)
+    row = torch.tensor([-1])
+    gold_base = base.double().requires_grad_()
+    gold_values = values.double().requires_grad_()
+    gold = torch.index_put(gold_base.expand(3, 4), [row], gold_values, accumulate)
+    grad_out = torch.arange(12, dtype=torch.float64).reshape_as(gold) / 8
+    ref_grads = torch.autograd.grad(gold, (gold_base, gold_values), grad_out)
+    x = base.to(flag_gems.device).requires_grad_()
+    v = values.to(flag_gems.device).requires_grad_()
+    out = flag_gems.index_put(x.expand(3, 4), [row.to(x.device)], v, accumulate)
+    grads = torch.autograd.grad(out, (x, v), grad_out.float().to(x.device))
+    for got, ref in zip(grads, ref_grads):
+        utils.gems_assert_equal(got.cpu(), ref.float())
+
+
+@pytest.mark.index_put_
+@pytest.mark.parametrize("operand", ["values", "indices"])
+def test_index_put_overlap_guard_precedes_prepare(monkeypatch, operand):
+    import importlib
+
+    common = importlib.import_module("flag_gems.ops.index_put")
+    inp = torch.arange(4, dtype=torch.int64)
+    indices = [inp[:2] if operand == "indices" else torch.tensor([1, 2])]
+    values = inp[:2] if operand == "values" else torch.tensor([7, 8])
+    before = inp.clone()
+    # ATen source requires rejection; the repaired host guard is tested below.
+
+    def no_prepare(*args, **kwargs):
+        pytest.fail("overlap must be rejected before normalization or launch")
+
+    monkeypatch.setattr(common, "_prepare", no_prepare)
+    with pytest.raises(RuntimeError, match="single memory location"):
+        common.index_put_(inp, indices, values)
+    utils.gems_assert_equal(inp, before)
+
+
+@pytest.mark.index_put
+@pytest.mark.parametrize("expanded", [False, True])
+@pytest.mark.parametrize("prefix_mask", [False, True])
+def test_index_put_boolean_normalized_once_public(monkeypatch, expanded, prefix_mask):
+    import importlib
+
+    common = importlib.import_module("flag_gems.ops.index_put")
+    shape = (4, 3) if prefix_mask else (4,)
+    cpu = (
+        torch.tensor(1.0).expand(shape)
+        if expanded
+        else torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
+    )
+    mask = torch.tensor([True, False, True, False])
+    values = (
+        torch.arange(6.0).reshape(2, 3) + 7 if prefix_mask else torch.tensor([7.0, 9.0])
+    )
+    expected = torch.ops.aten.index_put.default(cpu, [mask], values, False)
+    original = common.normalize_indices
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(common, "normalize_indices", counted)
+    direct_mask_hits = []
+    if flag_gems.vendor_name == "nvidia":
+        # The accepted CUDA full-mask kernel consumes the mask directly;
+        # follow the public callable rather than assuming coordinate expansion.
+        dispatch = importlib.import_module(flag_gems.index_put.__module__)
+        assert dispatch.index_put is flag_gems.index_put
+        original_full_mask = dispatch._index_put_full_mask
+
+        def counted_full_mask(*args, **kwargs):
+            result = original_full_mask(*args, **kwargs)
+            direct_mask_hits.append(True)
+            return result
+
+        monkeypatch.setattr(dispatch, "_index_put_full_mask", counted_full_mask)
+    elif flag_gems.vendor_name == "kunlunxin":
+        # The runtime imports vendor ops through its selected module name
+        # (e.g. _kunlunxin.ops), not necessarily the package-qualified alias.
+        # Follow the public registered callable to the actual implementation.
+        dispatch = importlib.import_module(flag_gems.index_put.__module__)
+        vendor = importlib.import_module(dispatch._index_put_impl_.__module__)
+        assert vendor._index_put_impl_ is dispatch._index_put_impl_
+        original_blend = vendor._bool_blend
+
+        def counted_blend(*args, **kwargs):
+            result = original_blend(*args, **kwargs)
+            if result is not None:
+                direct_mask_hits.append(True)
+            return result
+
+        monkeypatch.setattr(vendor, "_bool_blend", counted_blend)
+    inp = (
+        torch.tensor(1.0, device=flag_gems.device).expand(shape)
+        if expanded
+        else cpu.to(flag_gems.device)
+    )
+    with _registered_dispatch("index_put"):
+        assert "index_put" in flag_gems.current_work_registrar.get_all_keys()
+        actual = torch.ops.aten.index_put.default(
+            inp, [mask.to(flag_gems.device)], values.to(flag_gems.device), False
+        )
+    # Direct full-mask providers do not expand coordinates. Count exactly one
+    # successful route, and require the correct CUDA eligibility for this fixture.
+    assert len(calls) + len(direct_mask_hits) == 1
+    if flag_gems.vendor_name == "nvidia":
+        expected_counts = (1, 0) if expanded or prefix_mask else (0, 1)
+        assert (len(calls), len(direct_mask_hits)) == expected_counts
+    elif prefix_mask:
+        assert len(calls) == 1 and not direct_mask_hits
+    utils.gems_assert_close(actual, expected, expected.dtype, atol=1e-5)
+    utils.gems_assert_equal(inp, cpu)
+
+
+@pytest.mark.index_put_
+def test_index_put_disjoint_values_shared_storage_public():
+    expected = torch.arange(8, dtype=torch.float32)
+    expected[:4].index_put_((torch.tensor([0, 2]),), expected[6:])
+    storage = torch.arange(8, dtype=torch.float32, device=flag_gems.device)
+    target = storage[:4]
+    with _registered_dispatch("index_put_"):
+        result = torch.ops.aten.index_put_.default(
+            target, [torch.tensor([0, 2], device=flag_gems.device)], storage[6:], False
+        )
+    assert result is target
+    utils.gems_assert_equal(storage, expected)
 
 
 # #7205: an empty selection used to launch a zero-sized grid, which Ascend
@@ -693,10 +1212,16 @@ def test_index_put__negative_index_wraps(op_name, input_shape):
     index = torch.tensor([-1, -3, 0], dtype=torch.int64, device=device)
     values = torch.ones((3,) + input_shape[1:], dtype=torch.float32, device=device)
 
-    ref_inp = utils.to_reference(inp).clone()
-    torch.index_put_(
-        ref_inp, [utils.to_reference(index)], utils.to_reference(values), False
-    )
+    # Use the independent CPU reference for negative-index normalization on
+    # Ascend; there is no need to run the same negative-index scatter in the
+    # native reference implementation to check these exact expected values.
+    if flag_gems.vendor_name == "ascend":
+        ref_inp = inp.cpu().clone()
+        ref_index, ref_values = index.cpu(), values.cpu()
+    else:
+        ref_inp = utils.to_reference(inp).clone()
+        ref_index, ref_values = utils.to_reference(index), utils.to_reference(values)
+    torch.index_put_(ref_inp, [ref_index], ref_values, False)
 
     out = getattr(flag_gems, op_name)(inp, [index], values, False)
     utils.gems_assert_close(out, ref_inp, torch.float32)
@@ -725,3 +1250,73 @@ def test_index_put__half_accumulate_duplicates(op_name, dtype):
 
     out = getattr(flag_gems, op_name)(inp, [index], values, True)
     utils.gems_assert_close(out, ref_inp, dtype)
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.parametrize("size", [63, 100, 129])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_index_put_mask_overwrite_partial_tile(size, dtype):
+    # Keep both interior and last-vector lanes live with distinct sources.
+    x = torch.arange(size, dtype=dtype)
+    mask = torch.arange(size) % 3 == 1
+    mask[-2:] = True
+    values = -torch.arange(1, int(mask.sum()) + 1, dtype=x.dtype)
+    expected = torch.index_put(x, (mask,), values, False)
+    dst = x.to(flag_gems.device).clone()
+    indices = [mask.to(flag_gems.device)]
+    src = values.to(flag_gems.device)
+    actual = flag_gems.index_put(dst, indices, src, False)
+    utils.gems_assert_equal(actual.cpu(), expected)
+    utils.gems_assert_equal(dst.cpu(), x)
+    result = flag_gems.index_put_(dst, indices, src, False)
+    assert result is dst
+    utils.gems_assert_equal(result.cpu(), expected)
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend row accumulate provider"
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.float16] + ([torch.bfloat16] if utils.bf16_is_supported else [])
+)
+@pytest.mark.parametrize("op_name", ["index_put", "index_put_"])
+@pytest.mark.parametrize("rows", [[0, -1, 0, 2], [0, -1, 1, 2]])
+def test_index_put_half_accumulate_row_broadcast(dtype, op_name, rows):
+    base = torch.full((5, 24), 0.25, dtype=dtype, device="cpu")
+    index = torch.tensor(rows, dtype=torch.int64, device="cpu")
+    values = torch.tensor([128.0, 0.125, -128.0, 0.5], dtype=dtype, device="cpu")[
+        :, None
+    ]
+    # Accumulate in fp32 and cast only after all repeated updates, as in the
+    # public half index_put contract. Dyadic values make ordering irrelevant.
+    expected = torch.index_put(base.float(), (index,), values.float(), True).to(dtype)
+    dst = base.to(flag_gems.device).clone()
+    actual = getattr(flag_gems, op_name)(
+        dst, [index.to(flag_gems.device)], values.to(flag_gems.device), True
+    )
+    utils.gems_assert_equal(actual.cpu(), expected)
+    utils.gems_assert_equal(dst.cpu(), expected if op_name == "index_put_" else base)
+    assert (actual is dst) == (op_name == "index_put_")
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin eager bounds contract"
+)
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("bound", [1 << 24, 1 << 28])
+def test_kunlun_integer_bounds_preserve_legal_edges(dtype, bound):
+    # Only the eight valid indices reside on the device. Shape metadata is
+    # sufficient for the guard; no destination storage or scatter is needed.
+    base = torch.empty((bound,), dtype=torch.uint8, device="meta")
+    index = torch.tensor(
+        [-bound, -bound + 1, -1, 0, 1, bound - 8, bound - 2, bound - 1],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    _check_kunlun_indices(base, (0,), [index], True)
+    _check_kunlun_indices(base, (0,), [index[4:]], False)

@@ -2282,16 +2282,6 @@ ops:
   - Reduction
   stages:
   - alpha: '5.4'
-- id: _index_put_impl_
-  description: Implementation of aten::_index_put_impl_, exported as flag_gems._index_put_impl_.
-  for:
-  - _index_put_impl_
-  labels:
-  - aten
-  kind:
-  - Tensor
-  stages:
-  - beta: '5.3'
 - id: _is_all_true
   description: Implementation of aten::_is_all_true, exported as flag_gems._is_all_true.
   for:
