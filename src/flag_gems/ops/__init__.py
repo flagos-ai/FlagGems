@@ -25,7 +25,9 @@ from flag_gems.ops.__xor__ import (  # noqa: F401
     xor_scalar_tensor,
 )
 from flag_gems.ops._adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
-from flag_gems.ops._adaptive_avg_pool3d import _adaptive_avg_pool3d
+from flag_gems.ops._adaptive_avg_pool3d import (
+    _adaptive_avg_pool3d,
+)
 from flag_gems.ops._adaptive_avg_pool3d import (
     _adaptive_avg_pool3d_out as adaptive_avg_pool3d_out,
 )
@@ -2881,6 +2883,7 @@ __all__ = [
     "fix_",
     "flash_attention_backward",
     "flash_attention_forward",
+    "flash_attn_varlen_fun",
     "flash_attn_varlen_func",
     "flash_attn_varlen_opt_func",
     "flatten_dense_tensors",
@@ -3987,3 +3990,4 @@ __all__ = [
     "zeros",
     "zeros_like",
 ]
+from .flash_attn_varlen import flash_attn_varlen_fun
