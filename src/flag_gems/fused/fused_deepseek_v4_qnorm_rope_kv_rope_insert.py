@@ -94,6 +94,10 @@ def _fused_qkv_kernel(
             q_out_e = x_re * cos - x_ro * sin
             q_out_o = x_re * sin + x_ro * cos
 
+            # Both warps may reload the same Q pairs. Finish all reads before
+            # the owning warp overwrites the tail in place.
+            tl.debug_barrier()
+
             # Store: first 448 dims (normed, no RoPE) + rotated rope dims
             # NOPE_DIM=448 hardcoded
             nope_mask = offs < 448
