@@ -66,6 +66,7 @@ from flag_gems.pt2.rotary_embedding import (
     rotary_embedding_inplace,
     supports_pt2_triton,
 )
+from flag_gems.pt2.topk import ROW_TOPK_GRAD_SPEC, ROW_TOPK_SPEC, compiled_row_topk
 
 __all__ = [
     "ACTIVATION_POINTWISE_FAMILIES",
@@ -80,6 +81,8 @@ __all__ = [
     "MOE_SUM_SPEC",
     "ROTARY_EMBEDDING_INPLACE_SPEC",
     "RMS_NORM_SPEC",
+    "ROW_TOPK_GRAD_SPEC",
+    "ROW_TOPK_SPEC",
     "SILU_AND_MUL_POINTWISE_SPEC",
     "SILU_AND_MUL_WITH_CLAMP_POINTWISE_SPEC",
     "TOPK_SOFTMAX_SPEC",
@@ -87,6 +90,7 @@ __all__ = [
     "TOPK_SOFTPLUS_SQRT_SPEC",
     "PointwiseFamilySpec",
     "PointwisePlan",
+    "compiled_row_topk",
     "gelu_and_mul_pointwise",
     "get_compile_manifest",
     "get_compile_spec",
