@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+
 import pytest
 import torch
 
@@ -111,10 +113,12 @@ def test_fmin_backward_single_input_and_dispatch():
     b = torch.tensor([1.0, float("nan"), 3.0], device=flag_gems.device)
     result = flag_gems.fmin(a, b)
     result.backward(torch.ones_like(result))
-    expected_grad = utils.to_reference(
-        torch.tensor([1.0, 1.0, 0.0], dtype=a.dtype, device=a.device)
-    )
-    utils.gems_assert_close(a.grad, expected_grad, a.dtype)
+    # Two equal values: how their gradient is split changed in torch 2.14.
+    ref_a = utils.to_reference(a.detach()).requires_grad_()
+    ref_b = utils.to_reference(b.detach())
+    expected = torch.fmin(ref_a, ref_b)
+    expected.backward(torch.ones_like(expected))
+    utils.gems_assert_close(a.grad, ref_a.grad, a.dtype)
 
     entries = [entry for entry in flag_gems._FULL_CONFIG if entry[0] == "fmin"]
     assert len(entries) == 1
@@ -135,3 +139,47 @@ def test_fmin_nan_forward(dtype):
     )
     expected = torch.fmin(utils.to_reference(a), utils.to_reference(b))
     utils.gems_assert_close(flag_gems.fmin(a, b), expected, dtype, equal_nan=True)
+
+
+NAN = float("nan")
+# Every pair of {1, 2, NaN}: equal values, a NaN on either side and on both.
+TIE_A = [1, 1, 1, 2, 2, 2, NAN, NAN, NAN]
+TIE_B = [1, 2, NAN, 1, 2, NAN, 1, 2, NAN]
+# (gradient to a, gradient to b) for every pair above, under each rule.
+TIE_RULES = {
+    0: [(1, 0), (1, 0), (1, 0), (0, 1), (1, 0), (1, 0), (0, 1), (0, 1), (1, 0)],
+    1: [(0.5, 0.5), (1, 0), (1, 1), (0, 1), (0.5, 0.5), (1, 1), (1, 1), (1, 1), (1, 1)],
+    2: [(0.5, 0.5), (1, 0), (1, 0), (0, 1), (0.5, 0.5), (1, 0), (0, 1), (0, 1), (1, 0)],
+}
+
+
+# Some backends replace fmin with an implementation of their own.
+_generic_fmin = pytest.mark.skipif(
+    flag_gems.fmin.__module__ != "flag_gems.ops.fmin",
+    reason="this backend replaces fmin with an implementation of its own",
+)
+
+
+@_generic_fmin
+@pytest.mark.fmin_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("rule", sorted(TIE_RULES))
+def test_fmin_backward_tie_rules(monkeypatch, dtype, rule):
+    """The three rules PyTorch used for two equal or two NaN inputs.
+
+    2.14 splits equal values and compares plainly; from 2.15 on it splits
+    equal values and selects again. The installed version picks the rule, so
+    each one is checked against the values ``tools/autograd/derivatives.yaml``
+    of that version gives for a gradient of 1.
+    """
+    a = torch.tensor(TIE_A, dtype=dtype, device=flag_gems.device).requires_grad_()
+    b = torch.tensor(TIE_B, dtype=dtype, device=flag_gems.device).requires_grad_()
+    module = importlib.import_module("flag_gems.ops.fmin")
+    monkeypatch.setattr(module, "TIE_RULE", rule)
+    grad = torch.ones(9, dtype=dtype, device=flag_gems.device)
+
+    flag_gems.fmin(a, b).backward(grad)
+
+    expected = torch.tensor(TIE_RULES[rule], dtype=dtype, device=flag_gems.device)
+    utils.gems_assert_equal(a.grad, expected[:, 0])
+    utils.gems_assert_equal(b.grad, expected[:, 1])
