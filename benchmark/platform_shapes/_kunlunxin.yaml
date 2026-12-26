@@ -721,6 +721,58 @@ moe_load_balance_loss_mask:
     - [32768, 128, 8]
   shape_desc: "T, N_e, K"
 
+# linalg_qr: same core cases as the generic master file (the platform file
+# replaces the whole config, so the entries must be repeated here).
+linalg_qr:
+  shapes:
+    # square: tiny -> large
+    - [8, 8]
+    - [64, 64]
+    - [256, 256]
+    - [512, 512]
+    - [1024, 1024]
+    # tall (m > n): fused, routing-win, TSQR
+    - [128, 32]
+    - [512, 64]
+    - [4096, 4]
+    - [8192, 8]
+    # wide (m < n)
+    - [8, 32]
+    - [16, 64]
+    - [32, 128]
+    - [64, 256]
+    # batched
+    - [64, 8, 8]
+    - [128, 32, 32]
+    - [32, 128, 128]
+    - [4, 1024, 1024]
+  shape_desc: "(*B), M, N"
+
+linalg_qr_out:
+  shapes:
+    # square: tiny -> large
+    - [8, 8]
+    - [64, 64]
+    - [256, 256]
+    - [512, 512]
+    - [1024, 1024]
+    # tall (m > n): fused, routing-win, TSQR
+    - [128, 32]
+    - [512, 64]
+    - [4096, 4]
+    - [8192, 8]
+    # wide (m < n)
+    - [8, 32]
+    - [16, 64]
+    - [32, 128]
+    - [64, 256]
+    # batched
+    - [64, 8, 8]
+    - [128, 32, 32]
+    - [32, 128, 128]
+    - [4, 1024, 1024]
+  shape_desc: "(*B), M, N"
+
 # int_mm consumes 3-element shapes (M, N, K) and neither the generic
 # benchmark/core_shapes.yaml nor this file had an entry, so IntMMBenchmark fell
 # back to consts.DEFAULT_SHAPES and benchmark/test_int_mm.py:33 died with

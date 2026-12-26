@@ -810,6 +810,7 @@ from .linalg_multi_dot import linalg_multi_dot_out
 from .linalg_multi_dot_kernel import linalg_multi_dot
 from .linalg_norm import linalg_norm
 from .linalg_polar import linalg_polar, linalg_polar_out
+from .linalg_qr import linalg_qr, linalg_qr_out
 from .linalg_slogdet import linalg_slogdet
 from .linalg_solve import linalg_solve
 from .linalg_solve_ex import _linalg_solve_ex, linalg_solve_ex  # noqa: F401
@@ -2151,6 +2152,8 @@ __all__ = [
     "linalg_norm",
     "linalg_polar",
     "linalg_polar_out",
+    "linalg_qr",
+    "linalg_qr_out",
     "linalg_slogdet",
     "linalg_solve",
     "linalg_solve_ex",

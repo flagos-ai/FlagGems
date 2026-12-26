@@ -81,13 +81,36 @@ class QRGenericBenchmark(base.GenericBenchmark):
     def set_more_shapes(self):
         return []
 
+    def record_shapes(self, *args, **kwargs):
+        """Expose the collected baseline key (``<shape>_<mode>``) to the lookup.
+
+        On kunlunxin the three QR modes share the same input tensor, so the
+        generic tensor-shape signature cannot tell them apart, and the
+        collected baseline records store the mode under
+        ``config.inputs.kwargs`` (which the signature/scalar fallback does not
+        read).  Supplying the explicit key the collector used makes the
+        --base-data lookup match.  Other backends keep the original
+        ``benchmark.base.Benchmark.record_shapes`` result unchanged.
+        """
+        detail = super().record_shapes(*args, **kwargs)
+        if flag_gems.vendor_name != "kunlunxin":
+            return detail
+        try:
+            shape = tuple(int(d) for d in args[0].shape)
+            mode = kwargs.get("mode", "reduced")
+            key = "x".join(str(d) for d in shape) + "_" + str(mode)
+            return {"baseline_key": key, "tensors": detail}
+        except Exception:
+            return detail
+
 
 @pytest.mark.skip_native(
-    vendors=["enflame"],
+    vendors=["enflame", "kunlunxin"],
     reason=(
-        "torch_gcu has no PrivateUse1 kernel for aten::linalg_qr; the native baseline "
-        "falls through to a CPU fallback / inner Triton kernel that cannot run "
-        "on the device, so there is no native baseline"
+        "no usable native baseline: torch_gcu (enflame) has no PrivateUse1 kernel for "
+        "aten::linalg_qr, and on P800 (kunlunxin) the native linalg_qr is pathologically "
+        "slow (256x256 ~2 ms but 512x512 >180 s and 4096x4 complete >65 s, both killed), "
+        "so the cross-chip H800 baseline is used"
     ),
 )
 @pytest.mark.linalg_qr
@@ -104,11 +127,12 @@ def test_linalg_qr(mode):
 
 
 @pytest.mark.skip_native(
-    vendors=["enflame"],
+    vendors=["enflame", "kunlunxin"],
     reason=(
-        "torch_gcu has no PrivateUse1 kernel for aten::linalg_qr; the native baseline "
-        "falls through to a CPU fallback / inner Triton kernel that cannot run "
-        "on the device, so there is no native baseline"
+        "no usable native baseline: torch_gcu (enflame) has no PrivateUse1 kernel for "
+        "aten::linalg_qr, and on P800 (kunlunxin) the native linalg_qr is pathologically "
+        "slow (256x256 ~2 ms but 512x512 >180 s and 4096x4 complete >65 s, both killed), "
+        "so the cross-chip H800 baseline is used"
     ),
 )
 @pytest.mark.linalg_qr_out
