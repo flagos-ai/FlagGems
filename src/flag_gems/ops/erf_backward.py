@@ -46,6 +46,26 @@ _BLOCK_SIZE = 4096
 _NUM_WARPS = 16
 
 
+@triton.jit
+def _round_to_storage(v, like):
+    """Round an fp32 value to ``like``'s storage dtype, keeping it fp32.
+
+    ATen's chain writes every intermediate back in the storage dtype, so the
+    rounded value must be exactly representable before the next fp32 op.  The
+    Kunlunxin XPU lowering truncates an f32->bf16 register cast instead of
+    rounding to nearest even, so bf16 is rounded explicitly here.  bf16 shares
+    fp32's exponent range, which makes masking the low mantissa bits exact for
+    every magnitude (including the subnormal range); the result is identical to
+    a hardware RNE cast on backends that already round correctly.  fp16 keeps
+    the hardware cast: it rounds to nearest even and handles fp16 subnormals.
+    """
+    if like.dtype == tl.bfloat16:
+        bits = v.to(tl.uint32, bitcast=True)
+        rounded = bits + 0x7FFF + ((bits >> 16) & 1)
+        return (rounded & 0xFFFF0000).to(tl.float32, bitcast=True)
+    return v.to(like.dtype).to(tl.float32)
+
+
 @libentry()
 @triton.jit
 def _erf_backward_kernel(
@@ -63,24 +83,22 @@ def _erf_backward_kernel(
     grad = tl.load(grad_output_ptr + offsets, mask=mask, other=0.0)
     x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
 
-    dt = x.dtype
-
     # Step 1: squared = x.pow(2)  (fp32 math, rounded to storage dtype)
     x32 = x.to(tl.float32)
-    squared = (x32 * x32).to(dt)
+    squared = _round_to_storage(x32 * x32, x)
 
     # Step 2: exponential = exp(-squared)  (fp32 math, rounded to storage dtype)
     # libdevice.exp is bit-exact with ATen's expf; default tl.exp (ex2.approx
     # lowering) differs by 1 ULP on a small fraction of elements.
-    e32 = libdevice.exp(-(squared.to(tl.float32)))
-    exponential = e32.to(dt)
+    e32 = libdevice.exp(-squared)
+    exponential = _round_to_storage(e32, x)
 
     # Step 3: tmp = M_2_SQRTPI * exponential  (fp32 scalar mul, rounded to dtype)
-    tmp32 = C * exponential.to(tl.float32)
-    tmp = tmp32.to(dt)
+    tmp32 = C * exponential
+    tmp = _round_to_storage(tmp32, x)
 
     # Step 4: grad_input = tmp * grad_output  (binary mul, fp32 math, rounded)
-    out = (tmp.to(tl.float32) * grad.to(tl.float32)).to(dt)
+    out = _round_to_storage(tmp * grad.to(tl.float32), x)
 
     tl.store(grad_input_ptr + offsets, out, mask=mask)
 
