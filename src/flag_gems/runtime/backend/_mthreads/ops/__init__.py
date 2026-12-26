@@ -146,6 +146,7 @@ from ._upsample_nearest_exact2d_backward import _upsample_nearest_exact2d_backwa
 from ._weight_norm import _weight_norm
 from .adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
 from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
+from .add import add, add_
 from .addmv_ import addmv_
 from .all import all, all_dim, all_dims
 from .amax import amax
@@ -489,6 +490,8 @@ __all__ = [
     "_upsample_nearest_exact2d_backward",
     "_weight_norm",
     "adaptive_max_pool3d_backward",
+    "add",
+    "add_",
     "addmv_",
     "all",
     "all_dim",
