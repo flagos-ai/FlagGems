@@ -26,16 +26,6 @@ from flag_gems.utils import triton_lang_extension as ext
 logger = logging.getLogger(__name__)
 
 
-@triton.jit
-def welford_func(mean_x, count_x, M_x, mean_y, count_y, M_y):
-    count = count_x + count_y
-    _count = tl.maximum(count, 1)
-    delta = mean_y - mean_x
-    mean = mean_x + delta * count_y / _count
-    M = M_x + M_y + delta * delta * count_x * count_y / _count
-    return mean, count, M
-
-
 @libentry()
 @triton.jit(do_not_specialize=["correction", "M", "N"])
 def var_welford_kernel(
@@ -126,7 +116,15 @@ def var_kernel_2(
     average = tl.load(Average, mask, other=0.0).to(tl.float32)
     count = tl.load(Count, mask, other=0.0).to(tl.float32)
 
-    mean, _, nvar = tl.reduce((average, count, acc), axis=0, combine_fn=welford_func)
+    # Stable Chan merge via single-source tl.sum reductions (multi-source
+    # tl.reduce is unsupported on some backends such as Ascend).
+    total_count = tl.sum(count, axis=0)
+    # Pivot on the first block's mean so equal partial means merge to an exact
+    # zero M2 instead of a rounding-error residue.
+    ref = tl.sum(tl.where(offset == 0, average, 0.0), axis=0)
+    mean = ref + tl.sum((average - ref) * count, axis=0) / tl.maximum(total_count, 1.0)
+    delta = average - mean
+    nvar = tl.sum(acc + count * delta * delta, axis=0)
 
     var = nvar / tl.maximum(N - correction, 0.0)
     tl.store(Var, var)

@@ -28,19 +28,6 @@ logger = logging.getLogger(__name__)
 
 
 @triton.jit
-def welford_combine(mean_x, count_x, M_x, mean_y, count_y, M_y):
-    # Numerically stable parallel-Welford (Chan) merge: the M2 update uses the
-    # difference of means, so it does not lose precision when the data mean is
-    # far from zero.
-    count = count_x + count_y
-    _count = tl.maximum(count, 1.0)
-    delta = mean_y - mean_x
-    mean = mean_x + delta * count_y / _count
-    M = M_x + M_y + delta * delta * count_x * count_y / _count
-    return mean, count, M
-
-
-@triton.jit
 def _std_map_kernel(X, Tmp_sum, Tmp_sum_sq, N, BLOCK_N: tl.constexpr):
     pid = tl.program_id(0)
     offset = pid * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -158,7 +145,9 @@ def _std_dim_kernel_inner(
         # traffic, which dominated the runtime on large rows. Here each lane
         # streams a running (count, mean, M2) over its own elements with no
         # cross-lane reduction inside the loop, and the lanes are merged once at
-        # the end with a numerically stable Chan combine.
+        # the end with a numerically stable Chan combine. The parallel merge is
+        # written with single-source tl.sum reductions instead of a multi-source
+        # tl.reduce, which some backends (e.g. Ascend) do not support.
         count_acc = tl.zeros((TILE_N,), dtype=tl.float32)
         mean_acc = tl.zeros((TILE_N,), dtype=tl.float32)
         m2_acc = tl.zeros((TILE_N,), dtype=tl.float32)
@@ -171,9 +160,14 @@ def _std_dim_kernel_inner(
             mean_acc += tl.where(mask, delta / tl.maximum(new_count, 1.0), 0.0)
             m2_acc += tl.where(mask, delta * (x - mean_acc), 0.0)
             count_acc = new_count
-        _mean, _count, m2 = tl.reduce(
-            (mean_acc, count_acc, m2_acc), axis=0, combine_fn=welford_combine
+        total_count = tl.sum(count_acc, axis=0)
+        lane = tl.arange(0, TILE_N)
+        ref = tl.sum(tl.where(lane == 0, mean_acc, 0.0), axis=0)
+        mean = ref + tl.sum((mean_acc - ref) * count_acc, axis=0) / tl.maximum(
+            total_count, 1.0
         )
+        delta = mean_acc - mean
+        m2 = tl.sum(m2_acc + count_acc * delta * delta, axis=0)
 
     denom = N - correction
     var = m2 / tl.maximum(denom, 1e-12)
@@ -212,7 +206,8 @@ def _std_dim_kernel_non_inner(
         # Single-read Welford (see the inner kernel). Each (n_lane, k) slot
         # streams a running (count, mean, M2) with no cross-lane reduction in
         # the loop; the n lanes are merged once at the end with the stable Chan
-        # combine.
+        # combine expressed via single-source tl.sum reductions (multi-source
+        # tl.reduce is unsupported on some backends such as Ascend).
         count_acc = tl.zeros((TILE_N, TILE_K), dtype=tl.float32)
         mean_acc = tl.zeros((TILE_N, TILE_K), dtype=tl.float32)
         m2_acc = tl.zeros((TILE_N, TILE_K), dtype=tl.float32)
@@ -226,12 +221,14 @@ def _std_dim_kernel_non_inner(
             mean_acc += tl.where(mask, delta / tl.maximum(new_count, 1.0), 0.0)
             m2_acc += tl.where(mask, delta * (x - mean_acc), 0.0)
             count_acc = new_count
-        _mean, _count, m2 = tl.reduce(
-            (mean_acc, count_acc, m2_acc),
-            axis=0,
-            combine_fn=welford_combine,
-            keep_dims=True,
-        )
+        total_count = tl.sum(count_acc, axis=0, keep_dims=True)
+        lane = tl.arange(0, TILE_N)[:, None]
+        ref = tl.sum(tl.where(lane == 0, mean_acc, 0.0), axis=0, keep_dims=True)
+        mean = ref + tl.sum(
+            (mean_acc - ref) * count_acc, axis=0, keep_dims=True
+        ) / tl.maximum(total_count, 1.0)
+        delta = mean_acc - mean
+        m2 = tl.sum(m2_acc + count_acc * delta * delta, axis=0, keep_dims=True)
 
     denom = N - correction
     var = m2 / tl.maximum(denom, 1e-12)
