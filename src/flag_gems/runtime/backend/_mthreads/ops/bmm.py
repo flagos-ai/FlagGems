@@ -1033,18 +1033,13 @@ def bmm_out(a, b, out):
         return out
     if K == 0:
         return _zero_bmm_output(out)
-    fast_out = _try_bmm_fast_path(a, b, out)
-    if fast_out is not None:
-        return fast_out
-    # All three specialized kernels store straight into a row-major buffer of
-    # the operand dtype, so a contiguous `out` can be the destination itself
-    # instead of paying for a temporary result plus a full-tensor copy.
     if out.is_contiguous():
-        with torch_device_fn.device(a.device):
-            if is_bmm_ws_compatible(a, b, M, N, K):
-                return bmm_sqmma_ws(a, b, batch, M, N, K, C=out)
-            if is_sqmma_compatible(a, b, N, K) and M >= 128:
-                return bmm_sqmma(a, b, a.dtype, batch, M, N, K, C=out)
-            return bmm_fma(a, b, C=out)
+        if batch > _SQMMA_MAX_BATCH:
+            with torch_device_fn.device(a.device):
+                return bmm_fma(a, b, C=out)
+
+        from .bmm_out import _dispatch_bmm_out
+
+        return _dispatch_bmm_out(a, b, out, batch, M, N, K)
     out.copy_(_bmm_forward(a, b))
     return out
