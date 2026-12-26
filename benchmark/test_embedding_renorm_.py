@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+
 import pytest
 import torch
 
@@ -32,6 +34,25 @@ class EmbeddingRenormBenchmark(base.Benchmark):
 
     def set_more_shapes(self):
         return None
+
+    def record_shapes(self, *args, **kwargs):
+        # The reference baseline keys this operator by its enumerated case,
+        # not by the first tensor shape: {"case": i, "shape": [dim0, dim1],
+        # "variant": 0}. Forward that semantic key so the external baseline
+        # rows (collected per case) can be matched.
+        weight = args[0]
+        num_embeddings, embedding_dim = weight.shape
+        case = self.shapes.index((num_embeddings, embedding_dim))
+        return {
+            "baseline_key": json.dumps(
+                {
+                    "case": case,
+                    "shape": [num_embeddings, embedding_dim],
+                    "variant": 0,
+                },
+                separators=(",", ":"),
+            )
+        }
 
     def get_input_iter(self, cur_dtype):
         for num_embeddings, embedding_dim in self.shapes:

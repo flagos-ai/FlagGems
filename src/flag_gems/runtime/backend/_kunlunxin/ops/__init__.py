@@ -579,6 +579,7 @@ from .einsum import einsum
 from .elu import elu, elu_, elu_backward
 from .embedding import embedding, embedding_backward, embedding_dense_backward
 from .embedding_bag import _embedding_bag, _embedding_bag_forward_only, embedding_bag
+from .embedding_renorm_ import embedding_renorm_
 from .embedding_spmdm import embedding_spmdm
 from .embedding_spmdm_grad import embedding_spmdm_grad
 from .empty import empty  # noqa: F401
@@ -1915,6 +1916,7 @@ __all__ = [
     "embedding_backward",
     "embedding_bag",
     "embedding_dense_backward",
+    "embedding_renorm_",
     "embedding_spmdm",
     "embedding_spmdm_grad",
     "eq",
