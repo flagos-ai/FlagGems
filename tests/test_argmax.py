@@ -202,3 +202,21 @@ def test_argmax_non_inner_padding(shape, dim, keepdim):
     expected = torch.argmax(x, dim=dim, keepdim=keepdim)
     actual = flag_gems.argmax(x.to(flag_gems.device), dim=dim, keepdim=keepdim)
     utils.gems_assert_equal(actual, expected)
+
+
+@pytest.mark.argmax
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_argmax_non_contiguous_and_nan(dtype):
+    x = torch.tensor([[1.0, 2.0], [3.0, 0.0]], device=flag_gems.device).to(dtype).t()
+    out = flag_gems.argmax(x)
+    assert out.item() == torch.argmax(x.cpu()).item()
+
+    n = torch.tensor([1.0, float("nan"), 4.0], device=flag_gems.device, dtype=dtype)
+    out = flag_gems.argmax(n)
+    assert out.item() == torch.argmax(n.cpu()).item()
+
+    n = torch.tensor(
+        [[4.0, float("nan")], [1.0, 2.0]], device=flag_gems.device, dtype=dtype
+    )
+    out = flag_gems.argmax(n)
+    assert out.item() == torch.argmax(n.cpu()).item()

@@ -44,6 +44,12 @@ def argmax_kernel_1(
     min_value = get_dtype_min(inp.type.element_ty)
     inp_val = tl.load(inp_ptrs, mask=mask, other=min_value)
     max_val, max_index = tl.max(inp_val, axis=0, return_indices=True)
+    if inp_val.dtype.is_floating():
+        nan_mask = (inp_val != inp_val).to(tl.int32)
+        has_nan = tl.max(nan_mask, axis=0) > 0
+        first_nan = tl.argmax(nan_mask, axis=0)
+        max_val = tl.where(has_nan, float("nan"), max_val)
+        max_index = tl.where(has_nan, first_nan, max_index)
     max_index = max_index + pid * BLOCK_SIZE
     mid_value_ptr = mid_value + pid
     max_index_ptr = mid_index + pid
@@ -60,6 +66,11 @@ def argmax_kernel_2(mid_value, mid_index, out, mid_size, BLOCK_MID: tl.constexpr
     min_value = get_dtype_min(mid_value.type.element_ty)
     mid_val = tl.load(mid_ptrs, mask=mask, other=min_value)
     index_val = tl.argmax(mid_val, axis=0)
+    if mid_val.dtype.is_floating():
+        nan_mask = (mid_val != mid_val).to(tl.int32)
+        has_nan = tl.sum(nan_mask) > 0
+        first_nan_block = tl.argmax(nan_mask, axis=0)
+        index_val = tl.where(has_nan, first_nan_block, index_val)
     mid_index_ptrs = mid_index + index_val
     out_val = tl.load(mid_index_ptrs)
     tl.store(out, out_val)
@@ -195,6 +206,7 @@ def argmax_kernel_inner(
 def argmax(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS ARGMAX")
     if dim is None:
+        inp = inp.contiguous()
         M = inp.numel()
         if dtype is None:
             dtype = inp.dtype
