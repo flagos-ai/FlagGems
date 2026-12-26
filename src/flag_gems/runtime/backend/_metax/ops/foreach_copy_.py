@@ -413,10 +413,14 @@ def _is_two_step(dd, sd):
 # ---------------------------------------------------------------------------
 # entry point
 # ---------------------------------------------------------------------------
-def foreach_copy_(self, src, non_blocking=False):
+def _foreach_copy_(self, src, non_blocking=False):
     logger.debug("GEMS_METAX FOREACH_COPY_")
     # Shared checked copy path keeps pointer metadata in kernel arguments,
     # including across graph capture/replay and tensor-list shape changes.
     from flag_gems.ops._foreach_binary import foreach_copy_
 
     return foreach_copy_(self, src, non_blocking=non_blocking)
+
+
+# Keep the existing direct backend import while registering the ATen name.
+foreach_copy_ = _foreach_copy_

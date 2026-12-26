@@ -69,7 +69,7 @@ from .foreach_clamp_min_scalar import foreach_clamp_min_scalar
 from .foreach_clamp_min_scalar_ import foreach_clamp_min_scalar_
 from .foreach_clamp_min_scalar_list import foreach_clamp_min_scalar_list
 from .foreach_clamp_min_scalar_list_ import foreach_clamp_min_scalar_list_
-from .foreach_copy_ import foreach_copy_
+from .foreach_copy_ import _foreach_copy_, foreach_copy_
 from .foreach_cos import foreach_cos
 from .foreach_cos_ import foreach_cos_
 from .foreach_cosh import foreach_cosh
@@ -388,6 +388,7 @@ __all__ = [
     "foreach_clamp_min_scalar_",
     "foreach_clamp_min_scalar_list",
     "foreach_clamp_min_scalar_list_",
+    "_foreach_copy_",
     "foreach_copy_",
     "foreach_cos",
     "foreach_cos_",
