@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import math
 from importlib.metadata import version
 
@@ -336,6 +337,17 @@ class _AttentionBackwardBenchmark(base.GenericBenchmark):
 
 class FlashAttentionBackwardBenchmark(_AttentionBackwardBenchmark):
     aggregate_results_by_dtype = True
+
+    def record_shapes(self, *args, **kwargs):
+        query = args[1]
+        case = [query.size(0), query.size(2), args[8], args[9], query.size(3), args[11]]
+        # MThreads builds BHSD tensors; the other input factories use BSHD.
+        if flag_gems.vendor_name == "mthreads":
+            case[1] = query.size(1)
+        return {
+            "case": case,
+            "baseline_key": json.dumps({"case": case}, sort_keys=True),
+        }
 
     def __init__(self, *args, causal, head_size, **kwargs):
         self.causal = causal
