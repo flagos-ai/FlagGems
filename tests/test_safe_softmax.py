@@ -54,3 +54,22 @@ def test_safe_softmax(shape, in_dtype, dim, dtype_arg_sel):
     expected_dtype = dtype_arg if dtype_arg is not None else in_dtype
 
     utils.gems_assert_close(act_out, ref_out, expected_dtype)
+
+
+@pytest.mark.safe_softmax
+def test_safe_softmax_wide_leading_neginf():
+    """Regression test for wide rows (>4096 cols) whose leading tile is all -inf."""
+    x = torch.full(
+        (4, 32768), float("-inf"), dtype=torch.float32, device=flag_gems.device
+    )
+    x[0, 16384] = 3.0
+    x[0, 16385] = 3.0
+    x[1, 20000] = 5.0
+    x[2, 10] = 2.0
+    # row 3 stays all -inf
+
+    ref_out = torch.ops.aten._safe_softmax(utils.to_reference(x), -1)
+    act_out = flag_gems._safe_softmax(x, -1)
+
+    assert not torch.isnan(act_out).any()
+    utils.gems_assert_close(act_out, ref_out, torch.float32)
