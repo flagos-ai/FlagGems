@@ -451,6 +451,7 @@ from .masked_select import masked_select
 from .matmul_bf16 import matmul_bf16  # noqa: F401
 from .matmul_bias_activation import matmul_bias_activation
 from .matmuladd import matmuladd
+from .matrix_power_out import matrix_power_out
 from .max import max, max_dim
 from .max_pool3d_with_indices_backward import max_pool3d_with_indices_backward
 from .mean import mean, mean_dim
@@ -1104,6 +1105,7 @@ __all__ = [
     "masked_select",
     "matmul_bias_activation",
     "matmuladd",
+    "matrix_power_out",
     "max",
     "max_dim",
     "max_pool3d_with_indices_backward",

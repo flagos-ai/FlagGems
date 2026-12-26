@@ -113,3 +113,57 @@ def test_matrix_power_small_k(dim, n, dtype):
     ref_out = _matrix_power_golden(ref_inp, n)
     res_out = flag_gems.matrix_power(inp, n)
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=dim * max(n, 1))
+
+
+@pytest.mark.matrix_power_out
+@pytest.mark.parametrize("batch_shape, dim", MATRIX_POWER_SHAPES)
+@pytest.mark.parametrize("n", MATRIX_POWER_NEG_EXPONENTS)
+@pytest.mark.parametrize("dtype", [torch.float32])
+def test_matrix_power_out_negative(batch_shape, dim, n, dtype):
+    shape = (*batch_shape, dim, dim)
+    res_inp = _make_input(shape, dim, dtype)
+    ref_inp = utils.to_reference(res_inp)
+
+    ref_out = torch.matrix_power(ref_inp, n)
+    res_out = torch.empty_like(res_inp)
+    out_pointer = res_out.data_ptr()
+    result = flag_gems.matrix_power_out(res_inp, n, out=res_out)
+    assert result is res_out
+    assert result.data_ptr() == out_pointer
+
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=dim * abs(n))
+
+
+@pytest.mark.matrix_power_out
+@pytest.mark.parametrize("n", [0, 1, 2, 5])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_matrix_power_out_alias_and_noncontiguous(n, dtype, caplog):
+    shape = (2, 16, 16)
+    base_inp = _make_input(shape, 16, dtype)
+    ref_inp = utils.to_reference(base_inp)
+    ref_out = _matrix_power_golden(ref_inp, n)
+
+    # Alias: out is input (must not overwrite input prematurely).
+    aliased = base_inp.clone()
+    aliased_ptr = aliased.data_ptr()
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.matrix_power_out)
+    ):
+        res_alias = flag_gems.matrix_power_out(aliased, n, out=aliased)
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.matrix_power_out)} MATRIX_POWER_OUT"
+        in caplog.text
+    )
+    assert res_alias is aliased
+    assert res_alias.data_ptr() == aliased_ptr
+    utils.gems_assert_close(res_alias, ref_out, dtype, reduce_dim=16 * max(n, 1))
+
+    # Non-contiguous transposed input and non-contiguous transposed out.
+    nc_inp = base_inp.transpose(-1, -2)
+    ref_nc = _matrix_power_golden(utils.to_reference(nc_inp), n)
+    nc_out = torch.empty_like(base_inp).transpose(-1, -2)
+    nc_ptr = nc_out.data_ptr()
+    res_nc = flag_gems.matrix_power_out(nc_inp, n, out=nc_out)
+    assert res_nc is nc_out
+    assert res_nc.data_ptr() == nc_ptr
+    utils.gems_assert_close(res_nc, ref_nc, dtype, reduce_dim=16 * max(n, 1))
