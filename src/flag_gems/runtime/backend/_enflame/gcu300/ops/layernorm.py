@@ -431,15 +431,69 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     return y, mean, rstd
 
 
+@libentry()
+@triton.jit
+def _gcu300_dense_operand_kernel(
+    src,
+    dst,
+    n_elements,
+    SHAPE: tl.constexpr,
+    STRIDES: tl.constexpr,
+    NDIM: tl.constexpr,
+    NEGATE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # A tensor pointer already includes storage_offset. Reconstruct physical
+    # coordinates from logical row-major positions, including expanded axes.
+    step = tl.num_programs(0).to(tl.int64) * BLOCK
+    start = tl.program_id(0).to(tl.int64) * BLOCK
+    for base in range(start, n_elements, step):
+        pos = base + tl.arange(0, BLOCK).to(tl.int64)
+        valid = pos < n_elements
+        rem = tl.where(valid, pos, 0)
+        offset = tl.zeros((BLOCK,), dtype=tl.int64)
+        for axis in tl.static_range(NDIM):
+            coord = rem % SHAPE[axis]
+            offset += coord * STRIDES[axis]
+            rem = rem // SHAPE[axis]
+        value = tl.load(src + offset, valid, 0)
+        if NEGATE:
+            value = -value
+        tl.store(dst + pos, value, valid)
+
+
 def _gcu300_dense_backward_operand(tensor):
-    if tensor is None:
-        return None
-    if tensor.is_neg():
-        tensor = tensor.resolve_neg()
-    # Use the GCU300 native layout conversion used by the original provider.
-    # Unlike the shared pointwise converter, it follows the native strided-copy
-    # path on this architecture. Dense tensors stay zero-copy.
-    return tensor.contiguous()
+    if tensor is None or (tensor.is_contiguous() and not tensor.is_neg()):
+        return tensor
+    out = torch.empty(tensor.shape, dtype=tensor.dtype, device=tensor.device)
+    n = tensor.numel()
+    if not n:
+        return out
+    # Coalesce physically adjacent dimensions (and runs of zero strides).
+    # Ordinary stepped slices reduce to a single affine source offset.
+    sizes, strides = [], []
+    for size, stride in zip(reversed(tensor.shape), reversed(tensor.stride())):
+        if size == 1:
+            continue
+        if sizes and stride == sizes[-1] * strides[-1]:
+            sizes[-1] *= size
+        else:
+            sizes.append(size)
+            strides.append(stride)
+    block = 256
+    grid = (min(triton.cdiv(n, block), 65535),)
+    with torch_device_fn.device(tensor.device):
+        _gcu300_dense_operand_kernel[grid](
+            tensor,
+            out,
+            n,
+            SHAPE=tuple(sizes),
+            STRIDES=tuple(strides),
+            NDIM=len(sizes),
+            NEGATE=tensor.is_neg(),
+            BLOCK=block,
+        )
+    return out
 
 
 def layer_norm_backward(

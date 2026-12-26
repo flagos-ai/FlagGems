@@ -674,3 +674,52 @@ def test_strided_layer_norm_gradients(layout):
     expected = torch.ops.aten.native_layer_norm_backward(*args)
     for got, want in zip(flag_gems.layer_norm_backward(*args), expected):
         utils.gems_assert_close(got, utils.to_reference(want), x.dtype, reduce_dim=15)
+
+
+@pytest.mark.native_layer_norm_backward
+@pytest.mark.layer_norm_backward
+@pytest.mark.layernorm
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "enflame"
+    or flag_gems.runtime.backend.get_vendor_module("enflame").arch_version != 300,
+    reason="GCU300 strided layer norm materialization",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "layout",
+    ["stepped", "transpose", "expand", "offset", "negative", "scalar", "empty"],
+)
+def test_gcu300_backward_operand_layout(dtype, layout):
+    module = inspect.getmodule(flag_gems.layer_norm_backward)
+    assert module.__name__.split(".")[-3:] == ["gcu300", "ops", "layernorm"]
+    host = ((torch.arange(2 * 17 * 37 + 4) % 29) - 13).to(dtype) / 8
+    device = host.to(flag_gems.device)
+
+    def view(x):
+        if layout == "scalar":
+            return x[3]._neg_view()
+        if layout == "empty":
+            return x[3:3].view(0, 1).expand(0, 17)
+        if layout == "offset":
+            return x[1:-3].reshape(2, 17, 37)
+        v = x[1:-3:2].reshape(17, 37)
+        if layout == "negative":
+            return v._neg_view()
+        if layout == "expand":
+            return v[:, :1].expand(17, 37)
+        if layout == "transpose":
+            return v.t()
+        return v
+
+    x = view(device)
+    expected = view(host)
+    record = RecordCompute()
+    with record:
+        actual = module._gcu300_dense_backward_operand(x)
+    assert FORBIDDEN.isdisjoint(record.names), record.names
+    assert actual.shape == x.shape and actual.dtype == dtype
+    assert actual.device == x.device and actual.is_contiguous() and not actual.is_neg()
+    if layout == "offset":
+        assert actual is x
+    utils.gems_assert_equal(_cpu_physical_view(actual), expected)
+    utils.gems_assert_equal(device.cpu(), host)
