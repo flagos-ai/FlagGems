@@ -39,6 +39,21 @@ def test_softplus(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
+@pytest.mark.softplus
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_softplus_large_beta_overflow(dtype):
+    x = torch.tensor(
+        [2.0, -2.0, 1.0, 0.0, float("inf"), float("-inf"), float("nan")],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    beta = 2.0e38
+    threshold = 20.0
+    ref_out = torch.nn.functional.softplus(x, beta=beta, threshold=threshold)
+    res_out = flag_gems.softplus(x, beta=beta, threshold=threshold)
+    torch.testing.assert_close(res_out, ref_out, rtol=0, atol=0, equal_nan=True)
+
+
 def _softplus_backward_raw_cpu(value):
     return torch.empty(0, dtype=value.dtype, device="cpu").set_(
         value.untyped_storage().cpu(),
