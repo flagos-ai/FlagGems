@@ -47,6 +47,15 @@ class CudnnBatchNormBenchmark(base.GenericBenchmark):
         self.shapes = list(self.DEFAULT_SHAPES)
         self.shape_desc = "N, C, spatial dimensions"
 
+    def record_shapes(self, *args, **kwargs):
+        details = super().record_shapes(*args, **kwargs)
+        if flag_gems.vendor_name != "kunlunxin" or self.op_name != "cudnn_batch_norm":
+            return details
+        from baseline.cudnn_batch_norm import key_shape
+
+        binding = {"shape": args[0].shape, "training": args[5]}
+        return {"baseline_key": key_shape(binding), "inputs": details}
+
 
 def _inputs(shape, dtype, device, out=False):
     param_dtype = torch.float32 if dtype == torch.float16 else dtype
@@ -78,6 +87,10 @@ def _out_inputs(shape, dtype, device):
 
 
 @pytest.mark.cudnn_batch_norm
+@pytest.mark.skip_native(
+    vendors="kunlunxin",
+    reason="The P800 wheel has no native cuDNN batch norm. The ATen entry is a FlagGems compatibility implementation.",
+)
 def test_cudnn_batch_norm():
     bench = CudnnBatchNormBenchmark(
         input_fn=_inputs,

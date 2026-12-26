@@ -157,6 +157,7 @@ from .arctan2_ import arctan2_
 from .arctan_ import arctan_
 from .arctanh import arctanh
 from .arctanh_out import arctanh_out
+from .argmax import argmax
 from .argmin import argmin
 from .argsort import argsort
 from .atan2 import atan2
@@ -270,7 +271,7 @@ from .mul import mul, mul_
 from .multiply_ import multiply_
 from .mvlgamma import mvlgamma
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
-from .new_zeros import new_zeros
+from .new_zeros import new_zeros, new_zeros_out
 from .nll_loss2d import nll_loss2d
 from .nonzero_numpy import nonzero_numpy
 from .norm import norm, norm_scalar, norm_scalaropt_dim
@@ -332,10 +333,11 @@ from .special_round import special_round
 from .special_round_out import special_round_out
 from .square_ import square_
 from .tile import tile
+from .topk import topk
 from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .true_divide import true_divide
-from .true_divide_ import true_divide_
+from .true_divide_ import true_divide_, true_divide_tensor_
 from .trunc import trunc, trunc_
 from .uniform import uniform
 from .unique import _unique2
@@ -503,6 +505,7 @@ __all__ = [
     "arctan_",
     "arctanh",
     "arctanh_out",
+    "argmax",
     "argmin",
     "argsort",
     "atan2",
@@ -634,6 +637,7 @@ __all__ = [
     "nanmedian_out",
     "native_layer_norm",
     "new_zeros",
+    "new_zeros_out",
     "nll_loss2d",
     "nonzero_numpy",
     "norm",
@@ -699,12 +703,14 @@ __all__ = [
     "special_round_out",
     "square_",
     "tile",
+    "topk",
     "topk_w8a16_fp8",
     "triangular_solve",
     "triangular_solve_out",
     "true_divide",
     "true_divide_",
     "true_divide_out",
+    "true_divide_tensor_",
     "trunc",
     "trunc_",
     "uniform",

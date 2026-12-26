@@ -195,7 +195,13 @@ def _to_reference(tensor):
     tensor = utils.to_reference(tensor)
     # MUSA eager differs for empty products and FP16 reduction rounding.
     # Keep both forward and gradient references on the independent CPU path.
-    return tensor.cpu() if flag_gems.vendor_name == "mthreads" else tensor
+    # Kunlun native product backward rejects empty inputs; keep the candidate
+    # on the device and use ATen CPU only as the reference for this case.
+    if flag_gems.vendor_name == "mthreads" or (
+        flag_gems.vendor_name == "kunlunxin" and tensor.numel() == 0
+    ):
+        return tensor.cpu()
+    return tensor
 
 
 def clone_inputs(case, needs_grad, reference=False):
@@ -249,9 +255,19 @@ def reference_inputs(op, case, differentiable):
 def reference_output(op, case, refs):
     if refs[0].dtype == torch.float16 and (not utils.TO_CPU):
         if refs[0].numel() and bool((refs[0] == 0).any()):
-            return case.call(False, refs[0].to("cpu"), **case.kwargs).to(refs[0].device)
+            cpu_input = refs[0].to("cpu")
+            result = case.call(False, cpu_input, **case.kwargs).to(refs[0].device)
+            # PyTorch's CPU prod multiplies Half partials in Half. Keep its
+            # zero-safe autograd graph, but check the actual forward against
+            # the same independent CPU FP64 product used in CPU-ref mode.
+            forward = (
+                torch.prod(cpu_input.detach().double(), **case.kwargs)
+                .to(refs[0].dtype)
+                .to(refs[0].device)
+            )
+            return result, forward
     result = case.call(False, *refs, **case.kwargs)
-    return result
+    return result, result
 
 
 def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False):
@@ -259,8 +275,7 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
     differentiable = "autograd" != "direct"
     inputs = clone_inputs(case, differentiable)
     refs = reference_inputs(op, case, differentiable)
-    expected = reference_output(op, case, refs)
-    expected_forward = expected
+    expected, expected_forward = reference_output(op, case, refs)
     if differentiable:
         grad = torch.randn(
             (*expected.shape, 2), dtype=expected.dtype, device=flag_gems.device
@@ -274,7 +289,7 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
         expected_grad = torch.autograd.grad(
             expected,
             tuple((refs[i] for i in case.grad_inputs)),
-            _to_reference(grad),
+            _to_reference(grad).to(expected.device),
             allow_unused=True,
         )
     if (
@@ -438,6 +453,44 @@ def test_product_single_zero_against_float64_derivative(value):
     reference = torch.zeros(257, dtype=x.dtype)
     reference[0] = derivative.to(x.dtype) * grad.cpu()
     utils.gems_assert_close(result, utils.to_reference(reference.to(x.device)), x.dtype)
+
+
+@pytest.mark.prod
+@pytest.mark.prod_backward
+@pytest.mark.parametrize("dim", [None, -1])
+@pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.parametrize("shape, zero_idx", [(255, 0), (256, 253), (257, 256)])
+def test_product_single_zero_short_row_positions(dim, strided, shape, zero_idx):
+    # Exact binary16 values with an independently computed exclusive product.
+    # A near-tail nonzero derivative in a single-zero row must be exactly zero.
+    reference_input = torch.full((shape,), 1.0009765625, dtype=torch.float64)
+    reference_input[zero_idx] = 0
+    grad = 0.75
+    reference = torch.zeros_like(reference_input, dtype=torch.float16)
+    reference[zero_idx] = (
+        reference_input[reference_input != 0].prod().to(torch.float16) * grad
+    )
+    host_input = reference_input.to(torch.float16).to(flag_gems.device)
+    if strided:
+        backing = torch.empty(
+            (shape, 2), dtype=host_input.dtype, device=host_input.device
+        )
+        backing[:, 1] = host_input
+        host_input = backing[:, 1]
+    host_input.requires_grad_()
+    output = (
+        flag_gems.prod(host_input)
+        if dim is None
+        else flag_gems.prod_dim(host_input, dim)
+    )
+    (actual,) = torch.autograd.grad(output, host_input, torch.full_like(output, grad))
+    utils.gems_assert_close(
+        actual, utils.to_reference(reference.to(host_input.device)), host_input.dtype
+    )
+    # A tolerance on the complementary rows would hide stray writes.
+    actual_cpu = actual.cpu()
+    mask = torch.arange(shape) != zero_idx
+    utils.gems_assert_equal(actual_cpu[mask], torch.zeros_like(actual_cpu[mask]))
 
 
 @pytest.mark.prod

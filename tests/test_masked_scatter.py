@@ -52,6 +52,20 @@ def test_accuracy_masked_scatter(shape, dtype, threshold):
     utils.gems_assert_equal(res_out, ref_out)
 
 
+@pytest.mark.masked_scatter
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+def test_evas_masked_scatter_capture_bounds(monkeypatch):
+    x = torch.zeros(4, device=flag_gems.device)
+    mask = torch.tensor([True, False, True, False], device=x.device)
+    source = torch.tensor([7.0], device=x.device)
+    with pytest.raises(RuntimeError, match="Number of elements of source"):
+        flag_gems.masked_scatter(x, mask, source)
+    # During capture a host count would synchronize. Excess lanes are masked.
+    monkeypatch.setattr(torch.lpu, "is_current_stream_capturing", lambda: True)
+    actual = flag_gems.masked_scatter(x, mask, source)
+    utils.gems_assert_equal(actual, torch.tensor([7.0, 0.0, 0.0, 0.0]))
+
+
 @pytest.mark.masked_scatter_
 @pytest.mark.parametrize("threshold, shape", THRESHOLD_SHAPE)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
