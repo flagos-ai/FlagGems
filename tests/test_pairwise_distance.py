@@ -1,3 +1,6 @@
+from importlib import import_module
+from unittest.mock import patch
+
 import pytest
 import torch
 
@@ -184,3 +187,65 @@ def test_pairwise_distance_fp64(shape, p):
     res_out = flag_gems.pairwise_distance(x1, x2, p=p, eps=1e-6)
 
     utils.gems_assert_close(res_out, ref_out, torch.float64)
+
+
+@pytest.mark.pairwise_distance
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("p", [1.0, 2.0])
+@pytest.mark.parametrize(
+    "rows, width, reverse",
+    [
+        (2, 128, False),
+        (17, 385, True),
+        (5, 513, False),
+        (129, 768, False),
+        (13, 3584, True),
+        (3, 4096, True),
+    ],
+)
+def test_pairwise_distance_query(rows, width, reverse, p, dtype):
+    x = torch.randn((rows, width), dtype=dtype, device=flag_gems.device)
+    shape = (1, width) if reverse else (width,)
+    query = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    x[0].copy_(query.reshape(-1))
+    a, b = (query, x) if reverse else (x, query)
+    ref = _ref_pairwise_distance(
+        utils.to_reference(a, True),
+        utils.to_reference(b, True),
+        p=p,
+        eps=0.125,
+        keepdim=reverse,
+    )
+    result = flag_gems.pairwise_distance(a, b, p=p, eps=0.125, keepdim=reverse)
+    utils.gems_assert_close(result, ref, dtype)
+
+
+@pytest.mark.pairwise_distance
+@pytest.mark.parametrize("reverse", [False, True])
+def test_pairwise_distance_query_order(reverse):
+    x = torch.ones((5, 769), device=flag_gems.device)
+    q = torch.zeros((769,), device=flag_gems.device)
+    a, b = (q, x) if reverse else (x, q)
+    result = flag_gems.pairwise_distance(a, b, p=1.0, eps=0.5, keepdim=True)
+    expected = torch.full_like(
+        utils.to_reference(x[:, :1], False), (0.5 if reverse else 1.5) * 769
+    )
+    utils.gems_assert_equal(result, expected)
+
+
+@pytest.mark.pairwise_distance
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "metax" or "C588" not in torch.cuda.get_device_name(),
+    reason="MetaX C588 dispatch",
+)
+def test_pairwise_distance_c588_dispatch():
+    backend = import_module(flag_gems.pairwise_distance.__module__)
+    assert backend.__name__.endswith("_metax.ops.pairwise_distance")
+    x = torch.randn((5, 769), device=flag_gems.device)
+    q = torch.randn((769,), device=flag_gems.device)
+    with patch.object(backend, "_compute", wraps=backend._compute) as fast:
+        flag_gems.pairwise_distance(x, q)
+        fast.assert_called_once()
+        fast.reset_mock()
+        flag_gems.pairwise_distance(x, x)
+        fast.assert_not_called()
