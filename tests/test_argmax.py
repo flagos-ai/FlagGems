@@ -65,6 +65,9 @@ def test_argmax(shape, dim, keepdim, dtype):
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
     ref_inp = utils.to_reference(inp)
+    if cfg.TO_CPU and flag_gems.vendor_name == "ascend" and dim is None and keepdim:
+        # torch_npu retains the flattened dimension for a global argmax.
+        ref_inp = ref_inp.flatten()
 
     ref_out = torch.argmax(ref_inp, dim=dim, keepdim=keepdim)
     res_out = flag_gems.argmax(inp, dim=dim, keepdim=keepdim)
@@ -190,6 +193,17 @@ def test_argmax_metax_wide_fallback(
     metax_wide_argmax_launcher.assert_not_called()
     assert f"{utils.gems_log_prefix(op)} ARGMAX" in caplog.messages
     torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+
+
+@pytest.mark.argmax
+@pytest.mark.parametrize("layout", ["transpose", "step"])
+def test_argmax_flat_noncontiguous(layout, caplog):
+    x = torch.tensor([[1.0, 2.0, 100.0], [3.0, 4.0, 5.0]], device=flag_gems.device)
+    view = x.T if layout == "transpose" else x[:, ::2]
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.argmax)):
+        result = flag_gems.argmax(view)
+    assert f"{utils.gems_log_prefix(flag_gems.argmax)} ARGMAX" in caplog.text
+    utils.gems_assert_equal(result, torch.argmax(utils.to_reference(view)))
 
 
 @pytest.mark.argmax
