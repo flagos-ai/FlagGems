@@ -56,11 +56,10 @@ _VCORE_CACHE = {}
 def _lae(a, b, FDT: tl.constexpr):
     """logaddexp with the reference expression, computed in FDT (fp32).
 
-    Mirrors the Gems reference implementation exactly (max-shifted log1p form,
-    no extra guards): the vector pipe is the critical path, so no compare/select
-    NaN-inf guard chain is emitted.  Genuine NaN operands still propagate
-    through the transcendental, and mixed infinities give the correct result;
-    only the equal-infinity case degenerates, exactly as in the reference.
+    Mirrors the Gems reference implementation (max-shifted log1p form):
+    genuine NaN operands propagate through the transcendental, mixed infinities
+    give the correct result, and equal infinities return ``m`` instead of NaN
+    from ``inf - inf``.
 
     * `tl.maximum` lowers to maxnumf = 7 vector instructions on this backend
       (2 vcmp + 2 vnot + vmax + 2 vsel), so the max and the min come from one
@@ -78,7 +77,9 @@ def _lae(a, b, FDT: tl.constexpr):
     nh = tl.where(gt, b, a)
     m = mh.to(FDT)
     n = nh.to(FDT)
-    return m + tl.log(1.0 + tl.exp(n - m))
+    res = m + tl.log(1.0 + tl.exp(n - m))
+    same_inf = (m == n) & (tl.abs(m) == float("inf"))
+    return tl.where(same_inf, m, res)
 
 
 # --------------------------------------------------------------------------- #
