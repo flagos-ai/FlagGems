@@ -1331,3 +1331,9 @@ if native_runtime.get_torch_npu() is not None:
 else:
     for _name in ("rrelu_with_noise", "rrelu_with_noise_"):
         __all__.remove(_name)
+
+# Give the light-weight streaming pointwise kernels a wider tile than the
+# shared Ascend default (512); heavy kernels keep the conservative default.
+from ._wide_pointwise import apply as _apply_wide_pointwise  # noqa: E402
+
+_apply_wide_pointwise()
