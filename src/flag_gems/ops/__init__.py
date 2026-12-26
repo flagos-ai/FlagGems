@@ -1750,6 +1750,7 @@ from flag_gems.ops.sparse_sampled_addmm import (
     sparse_sampled_addmm,
     sparse_sampled_addmm_out,
 )
+from flag_gems.ops.sparse_to_dense import sparse_to_dense
 from flag_gems.ops.spdiags import spdiags
 from flag_gems.ops.special_airy_ai import special_airy_ai, special_airy_ai_out
 from flag_gems.ops.special_bessel_j0 import special_bessel_j0
@@ -3749,6 +3750,7 @@ __all__ = [
     "sparse_sampled_addmm",
     "sparse_sampled_addmm_out",
     "sparse_sparse_matmul_backward",
+    "sparse_to_dense",
     "spdiags",
     "special_airy_ai",
     "special_airy_ai_out",
