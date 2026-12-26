@@ -291,3 +291,155 @@ def test_grouped_topk_sigmoid(renormalize):
     atol, rtol = get_tolerance(dtype, 1, renormalize)
     res_weights = utils.to_reference(res_weights)
     torch.testing.assert_close(res_weights, ref_weights, atol=atol, rtol=rtol)
+
+
+def _run_grouped_topk_fused_config(
+    scores, bias, renormalize=True, routed_scaling_factor=2.0
+):
+    return flag_gems.grouped_topk(
+        scores.clone(),
+        1,
+        1,
+        4,
+        renormalize,
+        routed_scaling_factor,
+        bias.clone(),
+        1,
+    )
+
+
+class _GroupedTopKLaunchSpy:
+    def __init__(self, kernel):
+        self.kernel = kernel
+        self.grids = []
+
+    def __getitem__(self, grid):
+        self.grids.append(grid)
+        return self.kernel[grid]
+
+
+def _assert_grouped_topk_equal(actual, expected):
+    actual_weights, actual_indices = actual
+    expected_weights, expected_indices = expected
+    assert torch.equal(actual_indices.cpu(), expected_indices.cpu())
+    torch.testing.assert_close(
+        actual_weights.cpu(),
+        expected_weights.cpu(),
+        rtol=0,
+        atol=0,
+        equal_nan=True,
+    )
+
+
+@pytest.mark.grouped_topk
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+def test_grouped_topk_fused_dispatch(monkeypatch):
+    """The fused launch is used only for the exact Xing4.0 BF16 config."""
+    import importlib
+
+    grouped_topk_mod = importlib.import_module("flag_gems.deprecated.grouped_topk")
+    spy = _GroupedTopKLaunchSpy(grouped_topk_mod._grouped_topk_fused_kernel)
+    monkeypatch.setattr(grouped_topk_mod, "_grouped_topk_fused_kernel", spy)
+    device = flag_gems.device
+    scores = torch.randn((8, 64), device=device, dtype=torch.bfloat16)
+    bias = torch.randn((64,), device=device, dtype=torch.float32)
+
+    _run_grouped_topk_fused_config(scores, bias)
+    assert spy.grids == [(8,)]
+
+    # Non-matching scoring_func keeps the generic two-kernel path.
+    spy.grids.clear()
+    flag_gems.grouped_topk(scores.clone(), 1, 1, 4, True, 2.0, bias.clone(), 0)
+    assert spy.grids == []
+
+    # The rollback switch restores the generic path.
+    monkeypatch.setattr(grouped_topk_mod, "_GROUPED_TOPK_FUSED", False)
+    _run_grouped_topk_fused_config(scores, bias)
+    assert spy.grids == []
+
+
+@pytest.mark.grouped_topk
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+@pytest.mark.parametrize("num_tokens", [1, 8, 32, 64])
+@pytest.mark.parametrize("renormalize", [True, False])
+@pytest.mark.parametrize("bias_dtype", [torch.float32, torch.bfloat16])
+def test_grouped_topk_fused_matches_generic(num_tokens, renormalize, bias_dtype):
+    """Fused single-kernel path is bitwise identical to the generic path."""
+    import importlib
+
+    grouped_topk_mod = importlib.import_module("flag_gems.deprecated.grouped_topk")
+    device = flag_gems.device
+    torch.manual_seed(20261217)
+    scores = torch.randn((num_tokens, 64), device=device, dtype=torch.bfloat16)
+    bias = torch.randn((64,), device=device, dtype=bias_dtype) * 0.1
+
+    old_flag = grouped_topk_mod._GROUPED_TOPK_FUSED
+    grouped_topk_mod._GROUPED_TOPK_FUSED = False
+    try:
+        expected = _run_grouped_topk_fused_config(scores, bias, renormalize)
+    finally:
+        grouped_topk_mod._GROUPED_TOPK_FUSED = old_flag
+
+    actual = _run_grouped_topk_fused_config(scores, bias, renormalize)
+    _assert_grouped_topk_equal(actual, expected)
+
+
+@pytest.mark.grouped_topk
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+@pytest.mark.parametrize(
+    "pattern", ["all_nan", "partial_nan", "all_neg_inf", "all_zero", "ties", "large"]
+)
+@pytest.mark.parametrize("renormalize", [True, False])
+def test_grouped_topk_fused_edge_cases_match_generic(pattern, renormalize):
+    """NaN/Inf/tie inputs must keep the generic fallback semantics."""
+    import importlib
+
+    grouped_topk_mod = importlib.import_module("flag_gems.deprecated.grouped_topk")
+    device = flag_gems.device
+    torch.manual_seed(7)
+    scores = torch.randn((8, 64), device=device, dtype=torch.bfloat16)
+    if pattern == "all_nan":
+        scores.fill_(float("nan"))
+    elif pattern == "partial_nan":
+        scores[0, :] = float("nan")
+        scores[1, ::8] = float("nan")
+    elif pattern == "all_neg_inf":
+        scores.fill_(float("-inf"))
+    elif pattern == "all_zero":
+        scores.zero_()
+    elif pattern == "ties":
+        scores = torch.zeros_like(scores)
+        scores[:, ::2] = 1.0
+    else:
+        scores = (torch.randn((8, 64), device=device) * 100).to(torch.bfloat16)
+    bias = torch.randn((64,), device=device, dtype=torch.float32) * 0.1
+
+    old_flag = grouped_topk_mod._GROUPED_TOPK_FUSED
+    grouped_topk_mod._GROUPED_TOPK_FUSED = False
+    try:
+        expected = _run_grouped_topk_fused_config(scores, bias, renormalize)
+    finally:
+        grouped_topk_mod._GROUPED_TOPK_FUSED = old_flag
+
+    actual = _run_grouped_topk_fused_config(scores, bias, renormalize)
+    _assert_grouped_topk_equal(actual, expected)
+    assert int(actual[1].min()) >= 0
+    assert int(actual[1].max()) < 64
+
+
+@pytest.mark.grouped_topk
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+def test_grouped_topk_fused_all_nan_fallback_is_in_range():
+    """Regression: all-NaN scores must not emit out-of-range expert ids."""
+    device = flag_gems.device
+    scores = torch.full((8, 64), float("nan"), device=device, dtype=torch.bfloat16)
+    bias = torch.zeros((64,), device=device, dtype=torch.float32)
+    weights, indices = _run_grouped_topk_fused_config(scores, bias)
+    expected_indices = torch.arange(4, device=device, dtype=torch.int32).expand(8, 4)
+    assert torch.equal(indices, expected_indices)
+    torch.testing.assert_close(
+        weights.cpu(),
+        torch.full((8, 4), 0.25, dtype=torch.float32),
+        rtol=0,
+        atol=0,
+    )
