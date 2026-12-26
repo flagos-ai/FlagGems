@@ -260,6 +260,15 @@ def avg_pool3d_backward(
     if divisor_override is not None and divisor_override == 0:
         raise ValueError("divisor_override cannot be zero")
 
+    unbatched = input.ndim == 4
+    if unbatched:
+        if grad_output.ndim != 4:
+            raise ValueError(
+                "avg_pool3d_backward expects a 4D grad_output when the input "
+                f"is unbatched, but got {grad_output.ndim}D"
+            )
+        input = input.unsqueeze(0)
+        grad_output = grad_output.unsqueeze(0)
     grad_output = grad_output.contiguous()
 
     (
@@ -284,7 +293,8 @@ def avg_pool3d_backward(
     grad_input = torch.empty_like(input)
 
     if grad_output.numel() == 0:
-        return grad_input.zero_()
+        grad_input.zero_()
+        return grad_input.squeeze(0) if unbatched else grad_input
 
     # Flattened input-centric grid: one axis over N*C, one over the input volume.
     grid = lambda meta: (
@@ -326,4 +336,4 @@ def avg_pool3d_backward(
         BLOCK_SIZE=256,
     )
 
-    return grad_input
+    return grad_input.squeeze(0) if unbatched else grad_input
