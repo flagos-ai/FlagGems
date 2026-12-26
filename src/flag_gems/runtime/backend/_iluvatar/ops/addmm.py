@@ -49,7 +49,7 @@ def _accumulate_dot(
     prune_configs_by={
         "early_config_prune": early_config_prune,
         "perf_model": estimate_matmul_time,
-        "top_k": 15,
+        "top_k": 64,
     },
     warmup=5,
     rep=10,
