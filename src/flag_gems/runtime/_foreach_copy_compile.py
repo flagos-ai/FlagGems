@@ -70,6 +70,7 @@ def install_foreach_copy_compile_rule():
             return
 
         try:
+            from torch._dynamo import variables as dynamo_variables
             from torch._dynamo.guards import GuardBuilder, install_guard
             from torch._dynamo.variables import BuiltinVariable, ConstantVariable
             from torch._dynamo.variables.torch import TorchInGraphFunctionVariable
@@ -80,6 +81,10 @@ def install_foreach_copy_compile_rule():
             GuardBuilder, "add_python_lambda_leaf_guard_to_root"
         ):
             return
+
+        # Recent Dynamo versions expose a dedicated list constructor and
+        # reject list in BuiltinVariable. Older versions use BuiltinVariable.
+        list_builtin = getattr(dynamo_variables, "ListBuiltinVariable", BuiltinVariable)
 
         targets = (
             torch._foreach_copy_,
@@ -173,7 +178,7 @@ def install_foreach_copy_compile_rule():
                 # The Python binding returns a new list containing the original
                 # destination tensors; the underlying mutable ATen schema
                 # returns None. Keep that distinction after emitting the FX op.
-                return BuiltinVariable(list).call_function(tx, [dsts], {})
+                return list_builtin(list).call_function(tx, [dsts], {})
             return result
 
         for target in targets:
