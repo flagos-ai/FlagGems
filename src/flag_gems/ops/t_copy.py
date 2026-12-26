@@ -67,7 +67,7 @@ def copy_1d_strided_kernel(
     N,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offs < N
     offs64 = offs.to(tl.int64)
