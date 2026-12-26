@@ -276,7 +276,8 @@ from .foreach_minimum_list_ import foreach_minimum_list_
 from .foreach_mul_scalar_list_ import foreach_mul_scalar_list_
 from .foreach_mul_tensor import foreach_mul_tensor
 from .foreach_mul_tensor_ import foreach_mul_tensor_
-from .foreach_neg_ import foreach_neg_
+from .foreach_neg import _foreach_neg, foreach_neg  # noqa: F401
+from .foreach_neg_ import _foreach_neg_, foreach_neg_  # noqa: F401
 from .foreach_pow_list import foreach_pow_list
 from .foreach_pow_list_ import foreach_pow_list_
 from .foreach_pow_scalar import (
