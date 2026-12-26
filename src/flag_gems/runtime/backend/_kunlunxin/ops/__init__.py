@@ -1217,6 +1217,7 @@ from .take_along_dim import take_along_dim_kernel  # noqa: F401
 from .tan import tan, tan_
 from .tanh import tanh, tanh_, tanh_backward
 from .te_rmsnorm import te_rmsnorm_bwd, te_rmsnorm_fwd
+from .thnn_conv2d import thnn_conv2d
 from .thnn_differentiable_lstm_cell_backward import (  # noqa: F401
     _thnn_differentiable_lstm_cell_backward,
 )
@@ -2593,6 +2594,7 @@ __all__ = [
     "tanh_backward",
     "te_rmsnorm_bwd",
     "te_rmsnorm_fwd",
+    "thnn_conv2d",
     "threshold",
     "threshold_",
     "threshold_backward",
