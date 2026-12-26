@@ -16,7 +16,7 @@ import logging
 
 import torch
 
-from flag_gems.ops.row_topk import select
+from flag_gems.ops.topk import _select_rows
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +42,7 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
             and width <= 1000000
             and 0 < x.numel() // width <= 65535
         ):
-            return select(x, k, dim, largest, sorted)
+            return _select_rows(x, k, dim, largest, sorted)
     from flag_gems.ops.topk import topk as portable_topk
 
     return portable_topk(x, k, dim, largest, sorted)

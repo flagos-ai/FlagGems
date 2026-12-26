@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import random
 import time
-from importlib import import_module
 
 import numpy as np
 import pytest
@@ -132,55 +132,50 @@ def test_topk_non_contiguous_input(topk, largest, dtype):
 
 
 @pytest.mark.topk
-def test_topk_radix_tle_config_uses_large_fp32_shape_heuristic():
-    topk_op = import_module("flag_gems.ops.topk")
-
-    assert topk_op._get_topk_radix_tle_config(torch.float32, 32768, 256, 256) == (
-        1024,
-        8,
-        8,
-    )
-    assert topk_op._get_topk_radix_tle_config(torch.float16, 32768, 256, 256) == (
-        512,
-        4,
-        4,
-    )
-    assert topk_op._get_topk_radix_tle_config(torch.float32, 8192, 128, 128) == (
-        512,
-        4,
-        4,
-    )
-    assert topk_op._get_topk_radix_tle_config(torch.float32, 32768, 512, 512) == (
-        512,
-        4,
-        4,
-    )
-    assert topk_op._get_topk_radix_tle_config(torch.float32, 32768, 129, 256) == (
-        512,
-        4,
-        4,
-    )
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="NVIDIA TLE tuning")
+@pytest.mark.parametrize(
+    "dtype,width,k,config",
+    [
+        (torch.float32, 32768, 256, (1024, 8, 8)),
+        (torch.float16, 32768, 256, (512, 4, 4)),
+        (torch.float32, 8192, 128, (512, 4, 4)),
+        (torch.float32, 32768, 512, (512, 4, 4)),
+        (torch.float32, 32768, 129, (512, 4, 4)),
+    ],
+)
+def test_topk_radix_tle_config_uses_large_fp32_shape_heuristic(
+    dtype, width, k, config, caplog
+):
+    # Exercise public TopK on every tuning point, even where the selected
+    # architecture has a different implementation. Verify the launch policy
+    # when the actual public route is the TLE radix implementation.
+    host = torch.arange(width, dtype=torch.float32).repeat(2, 1).to(dtype)
+    x = host.to(flag_gems.device)
+    with caplog.at_level(logging.DEBUG):
+        values, indices = flag_gems.topk(x, k, dim=-1, largest=True, sorted=True)
+    expected = torch.topk(host, k, dim=-1).values
+    ids = indices.cpu()
+    utils.gems_assert_equal(values.cpu(), expected)
+    utils.gems_assert_equal(host.gather(-1, ids), values.cpu())
+    assert ((ids >= 0) & (ids < width)).all()
+    assert (ids.sort(dim=-1).values.diff(dim=-1) != 0).all()
+    launches = [
+        rec.getMessage()
+        for rec in caplog.records
+        if rec.getMessage().startswith("GEMS TOPK TLE_RADIX")
+    ]
+    if launches:
+        assert launches == ["GEMS TOPK TLE_RADIX block=%d bits=%d warps=%d" % config]
 
 
 @pytest.mark.topk
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="NVIDIA TLE tuning")
 def test_topk_radix_tle_large_fp32_k256_correctness():
-    topk_op = import_module("flag_gems.ops.topk")
-    if not topk_op.HAS_TLE:
-        pytest.skip("TLE topk path is unavailable")
-
-    batch_size = 2
-    hiddensize = 32768
-    topk = 256
-    x = torch.arange(hiddensize, dtype=torch.float32, device=flag_gems.device)
-    x = x.repeat(batch_size).reshape(batch_size, hiddensize)
-
+    x = torch.arange(32768, dtype=torch.float32, device=flag_gems.device).repeat(2, 1)
     ref_value, ref_index = torch.topk(
-        utils.to_reference(x), topk, dim=-1, largest=True, sorted=True
+        utils.to_reference(x), 256, dim=-1, largest=True, sorted=True
     )
-
-    res_value, res_index = topk_op.topk(x, topk, dim=-1, largest=True, sorted=True)
-
+    res_value, res_index = flag_gems.topk(x, 256, dim=-1, largest=True, sorted=True)
     utils.gems_assert_close(res_value, ref_value, torch.float32)
     utils.gems_assert_equal(res_index, ref_index)
 
@@ -351,21 +346,68 @@ def test_platform_topk_compiled_graph(dtype):
 
 @pytest.mark.topk
 @_platform_topk_skip
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("width,k", [(4097, 63), (4097, 1025)])
+def test_platform_topk_compiled_strided_graph_and_grad(dtype, width, k):
+    # Physical backing has a nonzero offset and a non-unit last stride; the
+    # TopK axis is first, exercising both packed and dense argsort routes.
+    dev = flag_gems.device
+    api = getattr(torch, dev)
+    graph_type = api.CUDAGraph if dev == "cuda" else api.MUSAGraph
+    sample = _platform_topk_inputs(4, width, dtype, 0)
+    backing = torch.empty((4, width * 2 + 1), dtype=dtype, device=dev)
+    x = backing[:, 1::2].T
+    x.copy_(sample.T)
+
+    def select(t):
+        return flag_gems.topk(t, k, dim=0, largest=True, sorted=True)
+
+    compiled = torch.compile(select, backend="inductor", fullgraph=True)
+    compiled(x)
+    api.synchronize()
+    graph = graph_type()
+    with api.graph(graph):
+        values, ids = compiled(x)
+    for state in (1, 2, 0):
+        host = _platform_topk_inputs(4, width, dtype, state)
+        x.copy_(host.T)
+        values.fill_(71)
+        ids.fill_(-1)
+        graph.replay()
+        api.synchronize()
+        _check_platform_topk((values.T, ids.T), host, k, True, True)
+
+    # VJP of the actual compiled strided selection; grad_out is also strided.
+    x = x.detach().requires_grad_()
+    values, ids = compiled(x)
+    grad_backing = torch.arange(4 * k * 2, dtype=torch.float32, device=dev).reshape(
+        4, k * 2
+    )
+    grad = grad_backing[:, ::2].T.to(dtype)
+    (got,) = torch.autograd.grad(values, x, grad)
+    golden = torch.zeros_like(sample.T)
+    golden.scatter_(0, ids.cpu(), grad.cpu())
+    utils.gems_assert_equal(got.cpu(), golden)
+
+    # Eager higher-order VJP: the gradient of scattering the selected values
+    # is gathering a fresh upstream gradient at exactly those selected IDs.
+    y = x.detach().requires_grad_()
+    values, ids = select(y)
+    weights = grad.detach().requires_grad_()
+    (first,) = torch.autograd.grad(values, y, weights, create_graph=True)
+    upstream = torch.randn_like(y)
+    (second,) = torch.autograd.grad(first, weights, upstream)
+    utils.gems_assert_equal(second.cpu(), upstream.cpu().gather(0, ids.cpu()))
+
+
+@pytest.mark.topk
+@_platform_topk_skip
 @pytest.mark.skipif(
     flag_gems.vendor_name != "mthreads", reason="requires MUSA dispatch"
 )
-def test_mthreads_topk_aten_registration(monkeypatch):
+def test_mthreads_topk_aten_registration(caplog):
     """The public ATen entry must reach the selected MUSA TopK implementation."""
-    vendor = import_module(flag_gems.topk.__module__)
-    assert vendor.__name__.endswith("_mthreads.ops.topk")
-    select = vendor.select
-    hits = []
-
-    def tracked_select(*args, **kwargs):
-        hits.append(True)
-        return select(*args, **kwargs)
-
-    monkeypatch.setattr(vendor, "select", tracked_select)
+    assert flag_gems.topk.__module__.endswith("_mthreads.ops.topk")
     host = torch.arange(32, dtype=torch.float32).reshape(2, 16)
     expected_values, expected_indices = torch.topk(host, 3, dim=-1)
     device_input = host.to(flag_gems.device)
@@ -374,11 +416,16 @@ def test_mthreads_topk_aten_registration(monkeypatch):
     try:
         flag_gems.only_enable(lib=lib, include=["topk"])
         assert "topk" in flag_gems.all_registered_keys()
-        values, indices = torch.ops.aten.topk.default(device_input, 3, -1, True, True)
+        with caplog.at_level(logging.DEBUG):
+            values, indices = torch.ops.aten.topk.default(
+                device_input, 3, -1, True, True
+            )
     finally:
         lib._destroy()
         flag_gems.current_work_registrar = previous_registrar
-    assert hits == [True]
+    messages = [record.getMessage() for record in caplog.records]
+    assert "GEMS_MTHREADS TOPK" in messages
+    assert "GEMS TOPK ROW_SELECTION" in messages
     utils.gems_assert_equal(values, expected_values)
     utils.gems_assert_equal(indices, expected_indices)
 
@@ -386,15 +433,17 @@ def test_mthreads_topk_aten_registration(monkeypatch):
 @pytest.mark.topk
 @pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="requires Hygon")
 @pytest.mark.parametrize("rows,width", [(7, 256), (28, 20480), (56, 2049), (7, 65535)])
-def test_gfx938_bf16_topk_graph(rows, width):
+def test_gfx938_bf16_topk_graph(rows, width, caplog):
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
     if getattr(props, "gcnArchName", "").split(":")[0] != "gfx938":
         pytest.skip("requires gfx938")
-    assert flag_gems.topk.__module__.endswith("_hygon.ops.topk")
+    assert flag_gems.topk.__module__.endswith("gfx938.ops.topk")
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         x = torch.zeros((rows, width), device=flag_gems.device, dtype=torch.bfloat16)
-        flag_gems.topk(x, 32)
+        with caplog.at_level(logging.DEBUG):
+            flag_gems.topk(x, 32)
+        assert "GEMS_HYGON TOPK" in [record.getMessage() for record in caplog.records]
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
             values, ids = flag_gems.topk(x, 32)
@@ -411,10 +460,12 @@ def test_gfx938_bf16_topk_graph(rows, width):
             host[4, -1] = 101
             expected = host.argsort(dim=1, descending=True, stable=True)[:, :32]
             x.copy_(host)
+            values.fill_(71)
+            ids.fill_(-1)
             graph.replay()
-            assert torch.equal(ids.cpu(), expected)
+            utils.gems_assert_equal(ids.cpu(), expected)
             bits = host.view(torch.int16).gather(1, expected)
-            assert torch.equal(values.view(torch.int16).cpu(), bits)
+            utils.gems_assert_equal(values.view(torch.int16).cpu(), bits)
 
 
 @pytest.mark.topk
@@ -426,7 +477,7 @@ def test_gfx938_bf16_topk_graph(rows, width):
     "width,k", [(4097, 1025), (16385, 2048), (65537, 2048), (1_000_000, 2048)]
 )
 @pytest.mark.parametrize("largest", [True, False])
-def test_topk_wide_fp16_row_selection(width, k, largest, monkeypatch):
+def test_topk_wide_fp16_row_selection(width, k, largest, caplog):
     # Ties may select different legal columns. Compare the selected values
     # against CPU FP64 and verify the original half bits at every returned ID.
     gen = torch.Generator().manual_seed(11431)
@@ -438,17 +489,11 @@ def test_topk_wide_fp16_row_selection(width, k, largest, monkeypatch):
     ref = torch.topk(view.double(), k, dim=-1, largest=largest).values
     backing = host.to(flag_gems.device)
     x = backing[:, 1::2]
-    module = import_module("flag_gems.ops.row_topk")
-    original = module.row_topk
-    hits = []
-
-    def observed(*args, **kwargs):
-        hits.append(True)
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(module, "row_topk", observed)
-    values, indices = flag_gems.topk(x, k, dim=-1, largest=largest)
-    assert hits == [True]
+    with caplog.at_level(logging.DEBUG):
+        values, indices = flag_gems.topk(x, k, dim=-1, largest=largest)
+    assert "GEMS TOPK ROW_SELECTION" in [
+        record.getMessage() for record in caplog.records
+    ]
     assert values.dtype == x.dtype and indices.dtype == torch.int64
     assert values.device == indices.device == x.device
     assert values.shape == indices.shape == ref.shape

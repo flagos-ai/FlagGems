@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+from contextlib import nullcontext
 
 import torch
 import triton
@@ -20,6 +21,7 @@ import triton.language as tl
 
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.triton_launch import compile_aware_launch
 
 logger = logging.getLogger(__name__)
 
@@ -478,7 +480,8 @@ def _argsort_merge_buffers(out, rows, n, dtype, passes):
 
 def _argsort_merge_entry(inp, dim=-1, descending=False):
     """Stable indices using bounded tiles and launch-separated merge passes."""
-    logger.debug("GEMS ARGSORT")
+    if not torch.compiler.is_compiling():
+        logger.debug("GEMS ARGSORT")
     rank = inp.ndim
     if dim < -max(rank, 1) or dim >= max(rank, 1):
         raise IndexError("Dimension out of range")
@@ -527,9 +530,13 @@ def _argsort_merge_entry(inp, dim=-1, descending=False):
     if inp.dtype == torch.int64 and device.vendor_name == "nvidia":
         tile_warps = 1
         merge_warps = INT64_MERGE_WARPS
-    with torch_device_fn.device(inp.device):
+    with (
+        nullcontext()
+        if torch.compiler.is_compiling()
+        else torch_device_fn.device(inp.device)
+    ):
         if n <= block:
-            _argsort_tiles[triton.cdiv(rows, row_block),](
+            compile_aware_launch(_argsort_tiles)[triton.cdiv(rows, row_block),](
                 inp,
                 out,
                 out,
@@ -556,7 +563,7 @@ def _argsort_merge_entry(inp, dim=-1, descending=False):
             keys, next_keys = _argsort_merge_buffers(
                 out, rows, n, key_dtype, merge_passes
             )
-            _argsort_tiles[rows * triton.cdiv(n, block),](
+            compile_aware_launch(_argsort_tiles)[rows * triton.cdiv(n, block),](
                 inp,
                 keys,
                 out,
@@ -581,7 +588,9 @@ def _argsort_merge_entry(inp, dim=-1, descending=False):
             run = block
             while run < n:
                 final = run * 2 >= n
-                packed_merge_kernel[rows * triton.cdiv(n, merge_block),](
+                compile_aware_launch(packed_merge_kernel)[
+                    rows * triton.cdiv(n, merge_block),
+                ](
                     keys,
                     next_keys,
                     out,
@@ -606,7 +615,7 @@ def _argsort_merge_entry(inp, dim=-1, descending=False):
             )
             indices = torch.empty((rows, n), dtype=torch.int32, device=inp.device)
             indices_tmp = torch.empty_like(indices)
-            _argsort_tiles[rows * triton.cdiv(n, block),](
+            compile_aware_launch(_argsort_tiles)[rows * triton.cdiv(n, block),](
                 inp,
                 values,
                 indices,
@@ -630,7 +639,9 @@ def _argsort_merge_entry(inp, dim=-1, descending=False):
             run = block
             while run < n:
                 final = run * 2 >= n
-                pair_merge_kernel[rows * triton.cdiv(n, merge_block),](
+                compile_aware_launch(pair_merge_kernel)[
+                    rows * triton.cdiv(n, merge_block),
+                ](
                     values,
                     indices,
                     values_tmp,
@@ -1050,10 +1061,14 @@ def _argsort_radix(inp, dim, descending):
         indices_current = indices_local
     warps = 4
     local_warps = 1 if device.vendor_name == "nvidia" else warps
-    with torch_device_fn.device(inp.device):
+    with (
+        nullcontext()
+        if torch.compiler.is_compiling()
+        else torch_device_fn.device(inp.device)
+    ):
         for pass_index in range(passes):
             last = pass_index + 1 == passes
-            _radix_local_sort[rows * tiles,](
+            compile_aware_launch(_radix_local_sort)[rows * tiles,](
                 inp,
                 keys_current,
                 indices_current,
@@ -1078,14 +1093,14 @@ def _argsort_radix(inp, dim, descending):
                 num_warps=local_warps,
             )
             if split_prefix:
-                _radix_tile_prefix[rows * 256,](
+                compile_aware_launch(_radix_tile_prefix)[rows * 256,](
                     counts, offsets, bucket_totals, tiles, tile_block, num_warps=4
                 )
-                _radix_bucket_prefix[rows, triton.cdiv(tiles, 16)](
-                    counts, offsets, bucket_totals, tiles, 16, num_warps=4
-                )
+                compile_aware_launch(_radix_bucket_prefix)[
+                    rows, triton.cdiv(tiles, 16)
+                ](counts, offsets, bucket_totals, tiles, 16, num_warps=4)
             else:
-                _radix_prefix[rows,](
+                compile_aware_launch(_radix_prefix)[rows,](
                     counts,
                     offsets,
                     tiles,
@@ -1094,7 +1109,7 @@ def _argsort_radix(inp, dim, descending):
                     warps,
                     num_warps=warps,
                 )
-            _radix_scatter[rows * tiles,](
+            compile_aware_launch(_radix_scatter)[rows * tiles,](
                 keys_local,
                 indices_local,
                 digits_local,
@@ -1117,7 +1132,8 @@ def _argsort_radix(inp, dim, descending):
 
 
 def argsort(inp, dim=-1, descending=False):
-    logger.debug("GEMS ARGSORT")
+    if not torch.compiler.is_compiling():
+        logger.debug("GEMS ARGSORT")
     rank = inp.ndim
     if dim < -max(rank, 1) or dim >= max(rank, 1):
         raise IndexError("Dimension out of range")
