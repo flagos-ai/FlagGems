@@ -18,6 +18,7 @@ import torch
 import triton
 from triton import language as tl
 
+from flag_gems.ops.repeat_interleave import materialise_lazy_view
 from flag_gems.utils.pointwise_dynamic import pointwise_dynamic
 from flag_gems.utils.shape_utils import c_contiguous_stride
 from flag_gems.utils.tensor_wrapper import StridedBuffer
@@ -109,6 +110,12 @@ class RepeatInterleaveSelfIntFn(torch.autograd.Function):
 
 
 def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
+    # ``repeat_interleave`` is a fallthrough op at the Negative and Conjugate
+    # dispatch keys of ATen, so a view with such a bit reaches this kernel as
+    # its storage; materialise the values it stands for, unless the forward
+    # answers an empty result without reading them (#12721).
+    if (inp.is_neg() or inp.is_conj()) and repeats != 0:
+        inp = materialise_lazy_view(inp)
     return RepeatInterleaveSelfIntFn.apply(inp, repeats, dim, output_size)
 
 
@@ -159,6 +166,11 @@ def repeat_interleave_tensor(repeats, *, output_size=None):
 
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
     logger.debug("GEMS_CAMBRICON REPEAT_INTERLEAVE_SELF_TENSOR")
+    # ``repeat_interleave`` is a fallthrough op at the Negative and Conjugate
+    # dispatch keys of ATen, so a view with such a bit reaches this kernel as
+    # its storage; materialise the values it stands for (#12721).
+    if inp.is_neg() or inp.is_conj():
+        inp = materialise_lazy_view(inp)
 
     if repeats.numel() == 0:
         return inp.clone()

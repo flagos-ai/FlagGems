@@ -18,6 +18,7 @@ import torch
 import triton
 from triton import language as tl
 
+import flag_gems
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.pointwise_dynamic import pointwise_dynamic
 from flag_gems.utils.shape_utils import c_contiguous_stride
@@ -30,6 +31,53 @@ logger = logging.getLogger(__name__)
 @triton.jit
 def copy_func(x):
     return x
+
+
+class _NegatedAlias(torch.autograd.Function):
+    """``-alias`` by the neg of the backend, with a node of its own: on some backends neg builds none."""
+
+    @staticmethod
+    def forward(alias):
+        return flag_gems.neg(alias)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        pass
+
+    @staticmethod
+    def backward(ctx, grad):
+        # The sign flip of the same kind: neg builds a graph on some backends
+        # only, and this one can be differentiated again.
+        if grad.is_neg():
+            grad = _NegatedAlias.apply(grad._neg_view())
+        return _NegatedAlias.apply(grad)
+
+    @staticmethod
+    def jvp(ctx, grad_input):
+        if grad_input is None:
+            return None
+        if grad_input.is_neg():
+            grad_input = _NegatedAlias.apply(grad_input._neg_view())
+        return _NegatedAlias.apply(grad_input)
+
+
+def materialise_lazy_view(inp):
+    """The values that a view with a lazy negative or conjugate bit stands for, in a tensor of their own.
+
+    ``copy_`` leaves the negative bit out on Ascend and on Kunlunxin, whose copy
+    kernels read the storage as it is. A negative view of floating-point
+    numbers is negated by ``neg`` of the backend instead, as ``resolve_neg`` of
+    ATen does: its kernel reads the storage as it is, and it gets an alias
+    without the bit, which a copy inside it would resolve first.
+    ``_NegatedAlias`` keeps the gradient to the view. The other views are
+    copied: ``neg`` is tested on the floating-point dtypes of 16 bits and more.
+    """
+    if inp.is_neg() and inp.is_floating_point() and torch.finfo(inp.dtype).bits > 8:
+        # The negative view of a negative view is an alias of the storage without the bit.
+        return _NegatedAlias.apply(inp._neg_view())
+    materialised = torch.empty_like(inp)
+    materialised.copy_(inp)
+    return materialised
 
 
 def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
@@ -45,7 +93,6 @@ def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
                 )
             )
     inp_shape = list(inp.shape)
-    inp_stride = list(inp.stride())
     output_shape = list(inp.shape)
 
     if dim < 0:
@@ -64,6 +111,15 @@ def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
 
     if repeats == 0:
         return output
+
+    # ``repeat_interleave`` is a fallthrough op at the Negative and Conjugate
+    # dispatch keys of ATen, so a view with such a bit reaches this kernel as
+    # its storage; materialise the values it stands for only now that the
+    # kernel is certain to read them (#12721).
+    if inp.is_neg() or inp.is_conj():
+        inp = materialise_lazy_view(inp)
+
+    inp_stride = list(inp.stride())
 
     in_view_stride = inp_stride[: dim + 1] + [0] + inp_stride[dim + 1 :]
     out_view_shape = inp_shape[: dim + 1] + [repeats] + inp_shape[dim + 1 :]
@@ -123,6 +179,11 @@ def repeat_interleave_tensor(repeats, *, output_size=None):
 
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
     logger.debug("GEMS REPEAT_INTERLEAVE_SELF_TENSOR")
+    # ``repeat_interleave`` is a fallthrough op at the Negative and Conjugate
+    # dispatch keys of ATen, so a view with such a bit reaches this kernel as
+    # its storage; materialise the values it stands for (#12721).
+    if inp.is_neg() or inp.is_conj():
+        inp = materialise_lazy_view(inp)
 
     if repeats.numel() == 0:
         return inp.clone()
