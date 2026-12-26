@@ -59,3 +59,33 @@ def test_mse_loss(shape, dtype, reduction):
     utils.gems_assert_close(
         res_out, ref_out, dtype, equal_nan=True, reduce_dim=shape[dim]
     )
+
+
+@pytest.mark.mse_loss
+@pytest.mark.parametrize("reduction", [0, 1, 2])
+@pytest.mark.parametrize(
+    "inp_shape,target_shape",
+    [
+        ((64, 64), (1, 64)),
+        ((1, 64), (64, 64)),
+        ((4, 1, 32), (1, 8, 32)),
+        ((0,), (0,)),
+        ((0, 16), (1, 16)),
+        ((1, 16), (0, 16)),
+    ],
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_mse_loss_broadcast_and_empty(inp_shape, target_shape, dtype, reduction):
+    inp = torch.randn(inp_shape, dtype=dtype, device=flag_gems.device)
+    target = torch.randn(target_shape, dtype=dtype, device=flag_gems.device)
+
+    ref_inp = utils.to_reference(inp, True)
+    ref_target = utils.to_reference(target, True)
+
+    ref_out = torch.ops.aten.mse_loss.default(ref_inp, ref_target, reduction)
+    res_out = flag_gems.mse_loss(inp, target, reduction)
+
+    reduce_dim = max(1, ref_inp.numel(), ref_target.numel())
+    utils.gems_assert_close(
+        res_out, ref_out, dtype, equal_nan=True, reduce_dim=reduce_dim
+    )
