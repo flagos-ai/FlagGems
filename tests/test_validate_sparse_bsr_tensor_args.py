@@ -18,6 +18,8 @@ import inspect
 import os
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -241,6 +243,30 @@ def test_validate_sparse_bsr_tensor_args_blocks_and_long_rows(
 
 @pytest.mark.validate_sparse_bsr_tensor_args
 @pytest.mark.underscore_validate_sparse_bsr_tensor_args
+@pytest.mark.parametrize("index_dtype", _INDEX_DTYPES)
+@pytest.mark.parametrize("cdim,per_row", [(64, 257), (256, 129)])
+def test_validate_sparse_bsr_tensor_args_partial_tail(index_dtype, cdim, per_row):
+    # nnz spans at least one full 1024-entry program plus a partial tail. The
+    # host-readback validator used to read past the plain-index buffer in that
+    # tail program and reject these valid descriptors on Kunlunxin.
+    comp = torch.arange(cdim + 1, dtype=index_dtype, device=flag_gems.device) * per_row
+    plain = torch.arange(per_row, dtype=index_dtype, device=flag_gems.device).repeat(
+        cdim
+    )
+    values = torch.zeros((cdim * per_row, 2, 3), device=flag_gems.device)
+    size = (cdim * 2, 512 * 3)
+    assert (
+        torch.ops.aten._validate_sparse_bsr_tensor_args.default(
+            comp, plain, values, size
+        )
+        is None
+    )
+    assert flag_gems._validate_sparse_bsr_tensor_args(comp, plain, values, size) is None
+    flag_gems.runtime.torch_device_fn.synchronize()
+
+
+@pytest.mark.validate_sparse_bsr_tensor_args
+@pytest.mark.underscore_validate_sparse_bsr_tensor_args
 @pytest.mark.parametrize(
     "case",
     [
@@ -296,6 +322,80 @@ def test_validate_sparse_bsr_tensor_args_metadata_parity(case):
 
 @pytest.mark.validate_sparse_bsr_tensor_args
 @pytest.mark.underscore_validate_sparse_bsr_tensor_args
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason=(
+        "per-call scratch buffer isolation is specific to the Kunlunxin "
+        "host-readback validator; the generic path raises via an asynchronous "
+        "device_assert that invalidates the CUDA context and is covered by the "
+        "subprocess invalid-index test"
+    ),
+)
+@pytest.mark.parametrize("index_dtype", _INDEX_DTYPES)
+def test_validate_sparse_bsr_tensor_args_concurrent_valid_invalid(index_dtype):
+    # Both descriptors have the same shape and dtype, so any scratch buffer
+    # shared by device/size between calls would collide. Concurrent valid and
+    # invalid validations must each observe their own verdict.
+    comp = torch.tensor([0, 2, 3], dtype=index_dtype, device=flag_gems.device)
+    valid_plain = torch.tensor([0, 1, 0], dtype=index_dtype, device=flag_gems.device)
+    invalid_plain = torch.tensor([0, 2, 0], dtype=index_dtype, device=flag_gems.device)
+    values = torch.zeros((3, 2, 3), device=flag_gems.device)
+    size = (4, 6)
+
+    def validate_valid():
+        assert (
+            flag_gems._validate_sparse_bsr_tensor_args(
+                comp, valid_plain, values, size, check_pinning=False
+            )
+            is None
+        )
+
+    def validate_invalid():
+        with pytest.raises(RuntimeError):
+            flag_gems._validate_sparse_bsr_tensor_args(
+                comp, invalid_plain, values, size, check_pinning=False
+            )
+
+    # Compile both paths before making competing calls.
+    validate_valid()
+    validate_invalid()
+
+    device = torch.device(flag_gems.device)
+    streams = (
+        [torch.cuda.Stream(device=device) for _ in range(2)]
+        if device.type == "cuda"
+        else [None, None]
+    )
+    barrier = threading.Barrier(2)
+    failures = []
+
+    def run(stream, validate):
+        barrier.wait(timeout=30)
+        try:
+            if stream is None:
+                validate()
+            else:
+                with torch.cuda.stream(stream):
+                    validate()
+        except BaseException as exc:
+            failures.append(exc)
+
+    for _ in range(20):
+        failures.clear()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [
+                pool.submit(run, streams[0], validate_valid),
+                pool.submit(run, streams[1], validate_invalid),
+            ]
+            for future in futures:
+                future.result()
+        assert not failures, failures
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+
+
+@pytest.mark.validate_sparse_bsr_tensor_args
+@pytest.mark.underscore_validate_sparse_bsr_tensor_args
 def test_validate_sparse_bsr_tensor_args_dispatch():
     calls = 0
 
@@ -325,3 +425,20 @@ def test_validate_sparse_bsr_tensor_args_dispatch():
         assert calls == 1
     finally:
         library._destroy()
+
+
+@pytest.mark.validate_sparse_bsr_tensor_args
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin regression")
+@pytest.mark.underscore_validate_sparse_bsr_tensor_args
+def test_validate_bsr_empty_strided_batch():
+    dev = flag_gems.device
+    crow = torch.zeros((2, 2), dtype=torch.int64, device=dev)
+    col = torch.empty((2, 64), dtype=torch.int64, device=dev)[:, :0]
+    values = torch.empty((2, 0, 2, 3), device=dev)
+    assert col.stride(0) == 64
+    assert (
+        flag_gems._validate_sparse_bsr_tensor_args(
+            crow, col, values, (2, 2, 3), check_pinning=False
+        )
+        is None
+    )

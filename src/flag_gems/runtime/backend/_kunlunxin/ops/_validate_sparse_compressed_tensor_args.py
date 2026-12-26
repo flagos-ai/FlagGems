@@ -23,6 +23,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
+
 _CSR = torch.sparse_csr
 _CSC = torch.sparse_csc
 _BSR = torch.sparse_bsr
@@ -63,8 +65,12 @@ def _check_segments_kernel(
     pid = tl.program_id(0)
     flat = pid * BLOCK + tl.arange(0, BLOCK)
     active = flat < nseg
-    batch = flat // cdim
-    row = flat - batch * cdim
+    # Clamp the lanes past the last segment instead of masking the loads (a
+    # masked load is not reliably predicated on this backend); the clamped lane
+    # still addresses a real element and participates only through `active`.
+    lane = tl.minimum(flat, nseg - 1)
+    batch = lane // cdim
+    row = lane - batch * cdim
     cb = tl.full((BLOCK,), 0, tl.int64)
     pb = tl.full((BLOCK,), 0, tl.int64)
     for d in tl.static_range(len(BSHAPE) - 1, -1, -1):
@@ -75,11 +81,9 @@ def _check_segments_kernel(
     nnz64 = tl.full((), 0, tl.int64) + nnz
     # Both index tensors are dense along their last dimension (checked on the
     # host before the launch), so the element step is one slot.
-    lo = tl.load(comp + cb + row, mask=active, other=0).to(tl.int64)
-    hi = tl.load(comp + cb + (row + 1), mask=active, other=0).to(tl.int64)
-    prev_start = tl.load(comp + cb + (row - 1), mask=active & (row > 0), other=0).to(
-        tl.int64
-    )
+    lo = tl.load(comp + cb + row).to(tl.int64)
+    hi = tl.load(comp + cb + (row + 1)).to(tl.int64)
+    prev_start = tl.load(comp + cb + tl.maximum(row - 1, 0)).to(tl.int64)
     valid = (lo >= 0) & (hi >= lo) & (hi <= nnz64) & (hi - lo <= dim)
     valid = valid & ((row != 0) | (lo == 0))
     valid = valid & ((row != cdim - 1) | (hi == nnz64))
@@ -89,8 +93,10 @@ def _check_segments_kernel(
     # counted, and never the start at position 0 or one at/past the stored count.
     counted = active & (row > 0) & (lo > prev_start) & (lo > 0) & (lo < nnz64)
     safe = tl.where(counted, lo, 0)
-    current = tl.load(plain + pb + safe, mask=counted, other=0).to(tl.int64)
-    previous = tl.load(plain + pb + (safe - 1), mask=counted, other=0).to(tl.int64)
+    # Same reasoning as above: always address a real element and let `counted`
+    # decide the contribution instead of relying on load predication.
+    current = tl.load(plain + pb + safe).to(tl.int64)
+    previous = tl.load(plain + pb + tl.maximum(safe - 1, 0)).to(tl.int64)
     descents = tl.sum(tl.where(counted & (previous >= current), 1, 0))
     tl.store(flag + pid, tl.max(bad.to(tl.int32), 0) * 16777216 + descents)
 
@@ -112,17 +118,22 @@ def _check_entries_kernel(
     pid = tl.program_id(0)
     flat = pid * BLOCK + tl.arange(0, BLOCK)
     active = flat < nentry
-    batch = flat // nnz
-    index = flat - batch * nnz
+    # Clamp out-of-range lanes to the last stored entry instead of masking the
+    # loads: this backend may transfer the addressed bytes even for a masked
+    # lane, and in the final, partially-filled program the lanes past the end of
+    # the buffer leaked values from neighbouring memory into the descent count
+    # (e.g. 257 stored entries per row over a 256-row matrix). Every lane now
+    # addresses a real element and `active` alone decides participation.
+    safe = tl.minimum(flat, nentry - 1)
+    batch = safe // nnz
+    index = safe - batch * nnz
     pb = tl.full((BLOCK,), 0, tl.int64)
     for d in tl.static_range(len(BSHAPE) - 1, -1, -1):
         coord = batch % BSHAPE[d]
         batch = batch // BSHAPE[d]
         pb += coord * PSTRIDES[d]
-    value = tl.load(plain + pb + index, mask=active, other=0).to(tl.int64)
-    previous = tl.load(plain + pb + (index - 1), mask=active & (index > 0), other=0).to(
-        tl.int64
-    )
+    value = tl.load(plain + pb + index).to(tl.int64)
+    previous = tl.load(plain + pb + tl.maximum(index - 1, 0)).to(tl.int64)
     bad = active & ((value < 0) | (value >= dim))
     ordered = active & (index > 0) & (cdim != 0)
     descents = tl.sum(tl.where(ordered & (previous >= value), 1, 0))
@@ -190,37 +201,39 @@ def _check_indices(is_crow, compressed_idx, plain_idx, cdim, dim, nnz):
     entry_programs = (nentry + _ENTRY_BLOCK - 1) // _ENTRY_BLOCK if nentry else 0
     flag = _EMPTY(seg_programs + entry_programs, dtype=_I32, device=plain_idx.device)
     if seg_programs:
-        # An empty stored-entry array has no valid base pointer; the segment
-        # program only reaches it through masks that are false in that case, so
-        # the compressed index tensor is used as a harmless stand-in.
-        _check_segments_kernel[(seg_programs,)](
-            compressed_idx,
-            plain_idx if nnz else compressed_idx,
-            flag,
-            cdim,
-            dim,
-            nnz,
-            nseg,
-            BSHAPE=bshape,
-            CSTRIDES=cstrides[:-1],
-            PSTRIDES=pstrides[:-1],
-            BLOCK=_SEG_BLOCK,
-            num_warps=2,
-        )
+        # An empty stored-entry array has no valid base pointer, so the
+        # compressed index tensor is used as a harmless stand-in: the clamped
+        # lanes then address its first element and `counted` is false throughout.
+        with torch_device_fn.device(compressed_idx.device):
+            _check_segments_kernel[(seg_programs,)](
+                compressed_idx,
+                plain_idx if nnz else compressed_idx,
+                flag,
+                cdim,
+                dim,
+                nnz,
+                nseg,
+                BSHAPE=bshape,
+                CSTRIDES=cstrides[:-1],
+                PSTRIDES=pstrides[:-1] if nnz else (0,) * len(bshape),
+                BLOCK=_SEG_BLOCK,
+                num_warps=2,
+            )
     if entry_programs:
-        _check_entries_kernel[(entry_programs,)](
-            plain_idx,
-            flag,
-            seg_programs,
-            cdim,
-            dim,
-            nnz,
-            nentry,
-            BSHAPE=bshape,
-            PSTRIDES=pstrides[:-1],
-            BLOCK=_ENTRY_BLOCK,
-            num_warps=2,
-        )
+        with torch_device_fn.device(compressed_idx.device):
+            _check_entries_kernel[(entry_programs,)](
+                plain_idx,
+                flag,
+                seg_programs,
+                cdim,
+                dim,
+                nnz,
+                nentry,
+                BSHAPE=bshape,
+                PSTRIDES=pstrides[:-1],
+                BLOCK=_ENTRY_BLOCK,
+                num_warps=2,
+            )
     verdict = flag.tolist()
     # Segment programs add their start descents, entry programs subtract all of
     # theirs, and every program adds a 2**24 violation bit that no count can
