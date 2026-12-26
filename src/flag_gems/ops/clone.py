@@ -28,7 +28,14 @@ logger = logging.getLogger(__name__)
 
 @triton.jit
 def _clone_kernel(
-    src_ptr, dst_ptr, n_elements, BLOCK_SIZE: tl.constexpr, WIDE_OFFSETS: tl.constexpr
+    src_ptr,
+    dst_ptr,
+    n_elements,
+    NEGATE: tl.constexpr,
+    CONJUGATE: tl.constexpr,
+    FLOAT: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    WIDE_OFFSETS: tl.constexpr,
 ):
     # grid.x is capped by several backends (65535 on Enflame GCU), so a
     # program walks a contiguous chunk of the tensor instead of one tile.
@@ -49,6 +56,33 @@ def _clone_kernel(
         offsets = tile * BLOCK_SIZE + lanes
         mask = offsets < n_elements
         vals = tl.load(src_ptr + offsets, mask=mask)
+        if CONJUGATE or NEGATE:
+            if FLOAT:
+                # The sign bit is flipped on the integer bits: a floating negation or
+                # select can turn -0.0 into +0.0 on NVIDIA and Ascend (see
+                # _neg_view_copy and _pow_restore_negative_zero).
+                if vals.dtype == tl.float64:
+                    raw_dtype: tl.constexpr = tl.int64
+                    sign: tl.constexpr = -9223372036854775808
+                elif vals.dtype == tl.float32:
+                    raw_dtype: tl.constexpr = tl.int32
+                    sign: tl.constexpr = -2147483648
+                else:
+                    raw_dtype: tl.constexpr = tl.int16
+                    sign: tl.constexpr = -32768
+                bits = vals.to(raw_dtype, bitcast=True)
+                if CONJUGATE:
+                    # A complex tensor is copied through its interleaved planes. The
+                    # conjugate flips the sign of the odd ones, the imaginary parts;
+                    # with the negative bit as well, only the even ones change.
+                    bits = tl.where(
+                        offsets % 2 == (0 if NEGATE else 1), bits ^ sign, bits
+                    )
+                else:
+                    bits = bits ^ sign
+                vals = bits.to(vals.dtype, bitcast=True)
+            else:
+                vals = -vals
         tl.store(dst_ptr + offsets, vals, mask=mask)
 
 
@@ -91,7 +125,7 @@ def _allocate_preserve_format(inp: torch.Tensor) -> torch.Tensor:
 _MAX_GRID_X = 65535
 
 
-def _launch_copy(src: torch.Tensor, dst: torch.Tensor):
+def _launch_copy(src: torch.Tensor, dst: torch.Tensor, negate=False, conjugate=False):
     n_elements = src.numel()
     block = 1024
     n_tiles = triton.cdiv(n_elements, block)
@@ -102,8 +136,40 @@ def _launch_copy(src: torch.Tensor, dst: torch.Tensor):
     wide_offsets = n_elements >= 2**31
     with torch_device_fn.device(src.device):
         _clone_kernel[grid](
-            src, dst, n_elements, BLOCK_SIZE=block, WIDE_OFFSETS=wide_offsets
+            src,
+            dst,
+            n_elements,
+            NEGATE=negate,
+            CONJUGATE=conjugate,
+            FLOAT=src.is_floating_point(),
+            BLOCK_SIZE=block,
+            WIDE_OFFSETS=wide_offsets,
         )
+
+
+def _planes(tensor: torch.Tensor) -> torch.Tensor:
+    """The interleaved real and imaginary parts of a view that carries a lazy bit.
+
+    ``torch.view_as_real`` refuses such a view: its planes are a real tensor set
+    over the storage of the view.
+    """
+    real = torch.empty(0, dtype=tensor.dtype, device=tensor.device).real.dtype
+    return torch.empty(0, dtype=real, device=tensor.device).set_(
+        tensor.untyped_storage(),
+        2 * tensor.storage_offset(),
+        (*tensor.shape, 2),
+        (*tensor.stride(), 1),
+    )
+
+
+def _launch_copy_planes(source: torch.Tensor, out: torch.Tensor):
+    """Copy a complex tensor through its planes; the kernel applies the lazy bits of ``source``."""
+    negate, conjugate = source.is_neg(), source.is_conj()
+    if negate or conjugate:
+        source, out = _planes(source), _planes(out)
+    else:
+        source, out = torch.view_as_real(source), torch.view_as_real(out)
+    _launch_copy(source, out, negate=negate, conjugate=conjugate)
 
 
 def _is_fake_or_meta(inp: torch.Tensor) -> bool:
@@ -169,19 +235,21 @@ def _clone_impl(inp: torch.Tensor, memory_format: torch.memory_format):
     # flat Triton kernel can be used directly; non-contiguous or non-standard
     # memory-format requests fall back to ``Tensor.copy_`` which handles
     # arbitrary strides natively.
-    if inp.is_complex():
-        # Resolve lazy conjugate/negative bits so view_as_real reads the
-        # logical values (same pattern as detach_copy).
-        if inp.is_conj():
-            inp = inp.resolve_conj()
-        is_neg = getattr(inp, "is_neg", None)
-        if is_neg is not None and is_neg():
-            inp = inp.resolve_neg()
+    # The storage of a view that carries a lazy conjugate or negative bit holds the
+    # values without the bit. The copy kernel applies the bit on the way where it reads
+    # the storage in the order of the elements: a negative view that is contiguous or
+    # dense, and a conjugate one that is contiguous, whose odd planes are the imaginary
+    # parts. A boolean has no negation in ATen: such a view takes Tensor.copy_ and is
+    # refused with it.
+    negate, conjugate = inp.is_neg(), inp.is_conj()
+    bits_in_kernel = inp.dtype != torch.bool
 
+    if inp.is_complex():
         if memory_format == torch.preserve_format:
             out = _allocate_preserve_format(inp)
-            if inp.is_contiguous() or torch.ops.aten.is_non_overlapping_and_dense(inp):
-                _launch_copy(torch.view_as_real(inp), torch.view_as_real(out))
+            dense = torch.ops.aten.is_non_overlapping_and_dense(inp)
+            if inp.is_contiguous() or (dense and not conjugate):
+                _launch_copy_planes(inp, out)
             else:
                 out.copy_(inp)
             return out
@@ -189,7 +257,7 @@ def _clone_impl(inp: torch.Tensor, memory_format: torch.memory_format):
         if memory_format == torch.contiguous_format:
             out = torch.empty_like(inp, memory_format=torch.contiguous_format)
             if inp.is_contiguous():
-                _launch_copy(torch.view_as_real(inp), torch.view_as_real(out))
+                _launch_copy_planes(inp, out)
             else:
                 # inp.contiguous() would dispatch through clone and recurse;
                 # Tensor.copy_ handles the strided-to-contiguous copy natively.
@@ -207,8 +275,9 @@ def _clone_impl(inp: torch.Tensor, memory_format: torch.memory_format):
         out = _allocate_preserve_format(inp)
         # Source and destination share the same layout, so element order
         # matches and the flat kernel applies.
-        if inp.is_contiguous() or torch.ops.aten.is_non_overlapping_and_dense(inp):
-            _launch_copy(inp, out)
+        dense = torch.ops.aten.is_non_overlapping_and_dense(inp)
+        if (inp.is_contiguous() or dense) and (bits_in_kernel or not negate):
+            _launch_copy(inp, out, negate=negate)
         else:
             out.copy_(inp)
         return out
@@ -218,8 +287,8 @@ def _clone_impl(inp: torch.Tensor, memory_format: torch.memory_format):
         # flatten() on a contiguous input is a pure view; on a strided input it
         # would dispatch through reshape, whose decomposition calls clone again
         # and recurses.
-        if inp.is_contiguous():
-            _launch_copy(inp, out)
+        if inp.is_contiguous() and (bits_in_kernel or not negate):
+            _launch_copy(inp, out, negate=negate)
         else:
             out.copy_(inp)
         return out
