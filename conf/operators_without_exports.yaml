@@ -235,7 +235,6 @@
 - rshift_scalar_out
 - rshift_tensor
 - rshift_tensor_out
-- safe_softmax
 - sample_dirichlet
 - scaled_dot_product_attention_math
 - scaled_dot_product_attention_math_for_mps
