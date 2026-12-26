@@ -73,6 +73,28 @@ def test_trunc_div(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
+@pytest.mark.skipif(
+    "runtime.backend" in flag_gems.div_mode.__module__,
+    reason="this backend replaces the generic div_mode implementation",
+)
+@pytest.mark.trunc_divide
+@pytest.mark.parametrize(
+    "dtype", [torch.float16] + ([torch.bfloat16] if utils.bf16_is_supported else [])
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_trunc_divide_mixed_tensor_precision(dtype, reverse):
+    # Rounding the quotient early turns 6 / 0.3 into 20. Rounding the
+    # integer operand early turns 4096 / 4097 into 1.
+    integers = torch.tensor([[6], [-6], [4097]], dtype=torch.int32)
+    floats = torch.tensor([0.3, 4096], dtype=dtype)
+    lhs, rhs = (floats, integers) if reverse else (integers, floats)
+    expected = utils.ref_div_rounding(lhs, rhs, "trunc")
+    actual = flag_gems.div_mode(
+        lhs.to(flag_gems.device), rhs.to(flag_gems.device), rounding_mode="trunc"
+    )
+    utils.gems_assert_equal(actual, expected)
+
+
 # Note : tl.math.div_rz only support float32, cast will cause diff
 # with torch, so we only do float32 test for now.
 @pytest.mark.skipif(
