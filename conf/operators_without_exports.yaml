@@ -234,7 +234,6 @@
 - set_
 - set_source_Tensor
 - set_source_Tensor_storage_offset
-- slow_conv2d_backward
 - slow_conv2d_forward
 - sobol_engine_draw
 - sobol_engine_ff_

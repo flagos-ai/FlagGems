@@ -235,6 +235,7 @@ from ._scaled_dot_product_efficient_attention import (
 from ._scaled_dot_product_fused_attention_overrideable import (
     _scaled_dot_product_fused_attention_overrideable,
 )
+from ._slow_conv2d_backward import _slow_conv2d_backward  # noqa: F401
 from ._slow_conv2d_forward import _slow_conv2d_forward  # noqa: F401
 from ._sobol_engine_ff_ import _sobol_engine_ff_  # noqa: F401
 from ._sparse_mm_reduce_impl import _sparse_mm_reduce_impl  # noqa: F401
@@ -1627,6 +1628,7 @@ __all__ = [
     "_scaled_dot_product_fused_attention_overrideable",
     "_segment_reduce_backward",
     "_segment_reduce_backward_out",
+    "_slow_conv2d_backward",
     "_slow_conv2d_forward",
     "_sparse_mm_reduce_impl",
     "_sparse_semi_structured_apply",
@@ -2927,6 +2929,43 @@ def _patch_cumsum_backward_ops_module():
 
 
 _patch_cumsum_backward_ops_module()
+
+
+# --- Route flag_gems.ops._slow_conv2d_backward to the vendor kernel ------------
+# ``SpecOpRegistrar`` swaps the top-level ``flag_gems._slow_conv2d_backward``
+# global, but accuracy/benchmark code calls ``flag_gems.ops._slow_conv2d_backward``
+# directly (and the generic module also re-exports the bare function under that
+# name).  Mirror the vendor implementation on both entry points so direct calls
+# reach it instead of the generic kernel, which does not compile on XPU.  Same
+# process-global, idempotent pattern as ``_patch_lu_unpack_ops_module``.
+_slow_conv2d_backward_ops_patched = False
+
+
+def _patch_slow_conv2d_backward_ops_module():
+    global _slow_conv2d_backward_ops_patched
+    if _slow_conv2d_backward_ops_patched:
+        return
+    _slow_conv2d_backward_ops_patched = True
+
+    import importlib
+
+    try:
+        _generic_slow_conv2d_backward = importlib.import_module(
+            "flag_gems.ops._slow_conv2d_backward"
+        )
+    except ImportError:
+        # ``flag_gems.ops`` is not bound yet when a backend is imported directly
+        # as a package; the SpecOpRegistrar top-level swap still applies.
+        return
+    _generic_slow_conv2d_backward._slow_conv2d_backward = _slow_conv2d_backward
+
+    import flag_gems
+
+    if getattr(flag_gems, "ops", None) is not None:
+        setattr(flag_gems.ops, "_slow_conv2d_backward", _slow_conv2d_backward)
+
+
+_patch_slow_conv2d_backward_ops_module()
 
 
 # --- Route aten::upsample_bilinear2d_backward.grad_input to Gems ----------------
