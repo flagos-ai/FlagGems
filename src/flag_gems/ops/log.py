@@ -45,7 +45,7 @@ _SMALL_INPUT = 8192
 # Resolved once at import time; some backends do not expose a device query.
 
 
-@pointwise_dynamic(promotion_methods=[(0, "COMPLEX_TO_FLOAT")])
+@pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def log_func(x):
     return tl.log(x.to(tl.float32))
