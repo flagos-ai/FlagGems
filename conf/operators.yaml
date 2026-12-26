@@ -2741,6 +2741,20 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.5'
+- id: batch_norm_with_update_backward
+  description: Backward computation of `_batch_norm_with_update`. Computes grad_input,
+    grad_weight and grad_bias from grad_out using the saved batch statistics, matching
+    the gradients the autograd engine derives via `native_batch_norm_backward` with
+    train=True.
+  for:
+  - batch_norm_with_update_backward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: batch_norm_with_update_functional
   description: Functional variant of _batch_norm_with_update that applies training-mode
     Batch Normalization and updates running statistics.

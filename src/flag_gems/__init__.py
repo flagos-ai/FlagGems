@@ -1455,6 +1455,10 @@ _FULL_CONFIG = (
     ("batch_norm_stats", batch_norm_stats),
     ("batch_norm_update_stats", batch_norm_update_stats),
     (
+        "batch_norm_with_update_backward",
+        batch_norm_with_update_backward,
+    ),
+    (
         "bernoulli",
         bernoulli,
         None,
