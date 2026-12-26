@@ -1537,6 +1537,7 @@ __all__ = [
     "_foreach_log2",
     "_foreach_log2_",
     "_foreach_log_",
+    "_foreach_max",
     "_foreach_maximum__List",
     "_foreach_maximum_List",
     "_foreach_mul__List",

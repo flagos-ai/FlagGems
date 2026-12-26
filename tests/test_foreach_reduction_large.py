@@ -17,6 +17,8 @@ import torch
 
 import flag_gems
 
+from . import accuracy_utils as utils
+
 
 @pytest.mark.parametrize(
     "name",
@@ -39,3 +41,41 @@ def test_large_foreach_reduction_on_device(name):
         expected = torch._foreach_norm(reference, 2)
     for got, want in zip(actual, expected):
         torch.testing.assert_close(got.cpu(), want, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.foreach_norm_scalar
+def test_large_foreach_norm_multichunk_on_device():
+    """A tensor large enough to need several reduction chunks per entry.
+
+    The single-chunk size above only exercises a kernel that reduces a whole
+    tensor in one program; four 2**20-element entries also cover the
+    partial-plus-combine path (and, on the Kunlunxin override, its unmasked
+    direct-pointer stage one).
+    """
+    values = [
+        torch.linspace(-2, 2, 1 << 20, dtype=torch.float32, device=flag_gems.device)
+        for _ in range(4)
+    ]
+    # An fp64 CPU reference avoids the ~8e-6 relative accumulation noise of a
+    # CPU-side fp32 norm over 2**20 elements (the fp32 kernel matches fp64 to
+    # ~6e-8 relative), letting the helper's fp32 tolerance check the kernel.
+    reference = [v.cpu().double() for v in values]
+    actual = flag_gems._foreach_norm(values, 2)
+    expected = torch._foreach_norm(reference, 2)
+    for got, want in zip(actual, expected):
+        utils.gems_assert_close(got, want, torch.float32)
+
+
+@pytest.mark.foreach_norm_scalar
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="KLX direct norm tile limit"
+)
+@pytest.mark.parametrize("delta", [-128, 128])
+def test_klx_foreach_norm_final_tile_limit(delta):
+    # Both lengths select the smallest 128-element tile. One more chunk
+    # than 2**20 would make the rounded final reduction exceed Triton's limit.
+    n = (1 << 27) + delta
+    x = torch.ones(n, dtype=torch.float32, device=flag_gems.device)
+    result = flag_gems._foreach_norm([x], 2)[0]
+    expected = torch.tensor(n**0.5, dtype=torch.float32)
+    utils.gems_assert_close(result.cpu(), expected, torch.float32)
