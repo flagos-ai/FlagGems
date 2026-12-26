@@ -46,13 +46,15 @@ def test_addmv_(M, N, scalar, dtype):
 
     alpha = beta = scalar
 
-    ref_out = ref_inp.addmv_(ref_mat, ref_vec, alpha=alpha, beta=beta)
+    # The reference is out of place: to_reference may hand back the input itself,
+    # and an in-place reference would then overwrite the bias of the candidate.
+    ref_out = torch.addmv(ref_inp, ref_mat, ref_vec, alpha=alpha, beta=beta)
 
     inp1 = inp.clone()
     res_out = flag_gems.addmv_(inp1, mat, vec, alpha=alpha, beta=beta)
 
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=N)
-    utils.gems_assert_close(inp1, ref_inp, dtype, reduce_dim=N)
+    utils.gems_assert_close(inp1, ref_out, dtype, reduce_dim=N)
     assert res_out is inp1
 
 
