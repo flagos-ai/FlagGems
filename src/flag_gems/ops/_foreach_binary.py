@@ -768,6 +768,7 @@ def _apply_lerp(self, tensors1, weight, inplace: bool):
             _lerp_tensor_weight_fn,
             inplace=inplace,
             allowed_dtypes=op.allowed,
+            lerp=True,
         )
     else:
         res = foreach_ternary(
@@ -778,6 +779,7 @@ def _apply_lerp(self, tensors1, weight, inplace: bool):
             _lerp_scalar_weight_fn,
             inplace=inplace,
             allowed_dtypes=op.allowed,
+            lerp=True,
         )
     return None if inplace else res
 
