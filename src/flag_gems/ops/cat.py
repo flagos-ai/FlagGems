@@ -128,7 +128,7 @@ def cat_copy_func_kernel_4(
     total_elements_d,
     BLOCK_X: tl.constexpr,
 ):
-    pid_x = tl.program_id(0)
+    pid_x = tl.program_id(0).to(tl.int64)
     pid_y = tl.program_id(1)
 
     if pid_y == 0:
@@ -152,11 +152,13 @@ def cat_copy_func_kernel_4(
         dim_offset = tl.cast(dim_offset_d, tl.int64)
         total_elements = tl.cast(total_elements_d, tl.int64)
 
+    dim_size_out = tl.cast(dim_size_out, tl.int64)
+    dim_prod_post = tl.cast(dim_prod_post, tl.int64)
+
     block_start = pid_x.to(tl.int64) * BLOCK_X
     offsets = tl.arange(0, BLOCK_X).to(tl.int64)
-    mask = block_start + offsets < total_elements
-
     idx = block_start + offsets
+    mask = idx < total_elements
 
     pre_idx = idx // (dim_size_in * dim_prod_post)
     dim_idx = (idx // dim_prod_post) % dim_size_in

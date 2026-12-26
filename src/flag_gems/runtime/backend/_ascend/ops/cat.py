@@ -24,11 +24,11 @@ def _cat_copy_flat_kernel(
     OUTPUT_OFFSET: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    lanes = tl.arange(0, BLOCK_SIZE)
+    lanes = tl.arange(0, BLOCK_SIZE).to(tl.int64)
     for block in range(
         tl.program_id(0), tl.cdiv(n_elements, BLOCK_SIZE), tl.num_programs(0)
     ):
-        offsets = block * BLOCK_SIZE + lanes
+        offsets = tl.cast(block, tl.int64) * BLOCK_SIZE + lanes
         mask = offsets < n_elements
 
         values = tl.load(
@@ -161,7 +161,9 @@ def cat(
     from flag_gems.ops.cat import _needs_graph_op
     from flag_gems.ops.cat import cat as _generic_cat
 
-    if _needs_graph_op(tuple(A)):
+    if _needs_graph_op(tuple(A)) or (
+        torch.is_grad_enabled() and any(x.requires_grad for x in A)
+    ):
         return _generic_cat(A, dim)
     # The raw Triton copy has no autograd history. Reuse the shared CatFunction
     # for gradient-tracked inputs and keep the tuned copy path for inference.
