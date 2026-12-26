@@ -25,16 +25,49 @@ from ..conftest import QUICK_MODE
 
 random.seed(42)
 
-try:
-    from vllm.v1.attention.ops.flashmla import (
-        flash_mla_sparse_fwd as vllm_flash_mla_sparse_fwd,
-    )
 
-    HAS_VLLM_FLASHMLA_SPARSE = True
-except ImportError:
-    HAS_VLLM_FLASHMLA_SPARSE = False
+def _detect_vllm_flashmla_sparse() -> Tuple[bool, Optional[object], str]:
+    """Probe whether vLLM's compiled FlashMLA sparse C extension is usable."""
+    try:
+        from vllm.v1.attention.ops import flashmla as vllm_flashmla
+    except ImportError:
+        return False, None, "vLLM is not installed"
+
+    is_supported = getattr(vllm_flashmla, "is_flashmla_sparse_supported", None)
+    if callable(is_supported):
+        supported, reason = is_supported()
+        if not supported:
+            return (
+                False,
+                None,
+                reason or "vllm._flashmla_C is not available on this device",
+            )
+
+    try:
+        import vllm._flashmla_C  # noqa: F401
+    except ImportError:
+        return False, None, "vllm._flashmla_C is not available"
+
+    fn = getattr(vllm_flashmla, "flash_mla_sparse_fwd", None)
+    if not callable(fn) or getattr(fn, "__name__", "") == "_raise_flashmla_unavailable":
+        return (
+            False,
+            None,
+            "vllm._flashmla_C flash_mla_sparse_fwd entry point is not available",
+        )
+
+    return True, fn, ""
+
+
+(
+    HAS_VLLM_FLASHMLA_SPARSE,
+    vllm_flash_mla_sparse_fwd,
+    VLLM_FLASHMLA_SPARSE_REASON,
+) = _detect_vllm_flashmla_sparse()
+if not HAS_VLLM_FLASHMLA_SPARSE:
     print(
-        "vLLM not installed, the native pytorch implementation of FlashMLA for comparison"
+        f"{VLLM_FLASHMLA_SPARSE_REASON}; using the backend-independent PyTorch "
+        "FlashMLA sparse reference for comparison"
     )
     if flag_gems.vendor_name != "enflame":
         torch.set_float32_matmul_precision("high")
@@ -93,12 +126,21 @@ class FlashmlaSparseTestKit:
         attn_sink: Optional[torch.Tensor],  # [h_q]
         topk_length: Optional[torch.Tensor],  # [s_q]
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """
+        """Backend-independent PyTorch FP32 reference for ``flash_mla_sparse_fwd``.
+
+        Used for accuracy validation whenever ``vllm._flashmla_C`` is unavailable
+        or FlashMLA sparse is unsupported on the active device. Evaluates sparse
+        attention in FP32 on the input tensor device for supported configurations:
+        contiguous ``bfloat16`` ``q`` ``[s_q, h_q, d_qk]`` and ``kv``
+        ``[s_kv, 1, d_qk]``, ``int32`` ``indices`` ``[s_q, 1, topk]`` (invalid
+        entries ``< 0`` or ``>= s_kv`` masked out), ``h_q in {64, 128}``,
+        ``d_qk in {512, 576}``, ``d_v == 512``, ``topk % 128 == 0``, and optional
+        ``float32`` ``attn_sink`` ``[h_q]`` / ``int32`` ``topk_length`` ``[s_q]``.
+
         Returns:
-        - o: [s_q, h_q, dv]
-        - o_fp32: [s_q, h_q, dv]
-        - max_logits: [s_q, h_q]
-        - lse: [s_q, h_q]
+        - o: [s_q, h_q, d_v], bfloat16
+        - max_logits: [s_q, h_q], float32
+        - lse: [s_q, h_q], float32
         """
         # On enflame the native fp32 reference needs the fast (non-ieee) fp32
         # matmul path. Use the fp32_precision/allow_tf32 API family that the
