@@ -189,7 +189,7 @@ def _cdb_conv_out(
                         mask=m_c[:, None] & m_in[None, :],
                         other=0.0,
                     )
-                    acc += tl.dot(w1, x1)
+                    acc += tl.dot(w1, x1, input_precision="ieee")
                 if HAS2:
                     w2 = tl.load(
                         W2
@@ -209,7 +209,7 @@ def _cdb_conv_out(
                         mask=m_c[:, None] & m_in[None, :],
                         other=0.0,
                     )
-                    acc += tl.dot(w2, x2)
+                    acc += tl.dot(w2, x2, input_precision="ieee")
 
     if HAS_BIAS:
         b = tl.load(GGB + o, mask=m_o, other=0.0)
@@ -330,7 +330,7 @@ def _cdb_conv_input(
                     mask=m_o[:, None] & m_in[None, :],
                     other=0.0,
                 )
-                acc += tl.dot(wt, go)
+                acc += tl.dot(wt, go, input_precision="ieee")
 
     tl.store(
         OUT + n * so_n + c[:, None] * so_c + ph_[None, :] * so_h + pw_[None, :] * so_w,
@@ -423,10 +423,7 @@ def _cdb_grad_weight(
                 mask=m_b[None, :] & m_in[:, None],
                 other=0.0,
             )
-            if IEEE:
-                acc += tl.dot(a, b, input_precision="ieee")
-            else:
-                acc += tl.dot(a, b)
+            acc += tl.dot(a, b, input_precision="ieee")
 
     tl.store(
         OUT + ca[:, None] * so_a + b_l[None, :] * so_b + kh * so_h + kw * so_w,

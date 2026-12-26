@@ -188,10 +188,34 @@ def test_convolution_double_backward(
     else:
         bias = None
 
-    y = _forward(
-        x, w, bias, stride, padding, dilation, transposed, output_padding, groups
-    )
-    gO = torch.randn_like(y)
+    # MUSA has no fp64, so to_reference keeps the device reference in fp32 and
+    # MuDNN either runs it in TF32 (inaccurate) or fails the workspace query for
+    # grouped, strided fp32 convs once TF32 is disabled. Compute the forward
+    # (only used for gO's shape) and the aten reference on CPU there, matching
+    # the --ref cpu lane; other backends keep the device reference.
+    ref_on_cpu = flag_gems.vendor_name == "mthreads"
+
+    if ref_on_cpu:
+        x_host, w_host, bias_host = (
+            None if t is None else t.cpu() for t in (x, w, bias)
+        )
+        y = _forward(
+            x_host,
+            w_host,
+            bias_host,
+            stride,
+            padding,
+            dilation,
+            transposed,
+            output_padding,
+            groups,
+        )
+        gO = torch.randn(y.shape, dtype=dtype, device=flag_gems.device)
+    else:
+        y = _forward(
+            x, w, bias, stride, padding, dilation, transposed, output_padding, groups
+        )
+        gO = torch.randn_like(y)
     ggI = torch.randn_like(x) if has_ggI else None
     ggW = torch.randn_like(w) if has_ggW else None
     ggb = torch.randn_like(bias) if (has_bias and has_ggb) else None
@@ -199,12 +223,17 @@ def test_convolution_double_backward(
     # fp64 CPU reference (upcasted), computed through aten. output_mask is
     # ignored by aten for its outputs, so pass all-True.
     output_mask = (True, True, True)
-    ref_x = utils.to_reference(x, True)
-    ref_w = utils.to_reference(w, True)
-    ref_gO = utils.to_reference(gO, True)
-    ref_ggI = utils.to_reference(ggI, True)
-    ref_ggW = utils.to_reference(ggW, True)
-    ref_ggb = utils.to_reference(ggb, True)
+    if ref_on_cpu:
+        ref_x, ref_w, ref_gO, ref_ggI, ref_ggW, ref_ggb = [
+            None if t is None else t.cpu().double() for t in (x, w, gO, ggI, ggW, ggb)
+        ]
+    else:
+        ref_x = utils.to_reference(x, True)
+        ref_w = utils.to_reference(w, True)
+        ref_gO = utils.to_reference(gO, True)
+        ref_ggI = utils.to_reference(ggI, True)
+        ref_ggW = utils.to_reference(ggW, True)
+        ref_ggb = utils.to_reference(ggb, True)
 
     ref = torch.ops.aten._convolution_double_backward(
         ref_ggI,
