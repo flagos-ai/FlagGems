@@ -598,6 +598,9 @@ def sort(inp, dim=-1, descending=False):
     )
 
 
+sort.attaches_autograd = True
+
+
 def sort_stable(inp, *, stable, dim=-1, descending=False):
     return index_autograd(
         "sort",
@@ -605,6 +608,9 @@ def sort_stable(inp, *, stable, dim=-1, descending=False):
         [inp],
         {"dim": dim, "descending": descending, "stable": stable},
     )
+
+
+sort_stable.attaches_autograd = True
 
 
 def _sort_forward_impl(inp, dim=-1, descending=False):

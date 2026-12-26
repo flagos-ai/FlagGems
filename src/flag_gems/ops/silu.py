@@ -323,6 +323,9 @@ def silu(self):
     return _silu_forward_impl(self)
 
 
+silu.attaches_autograd = True
+
+
 def silu_backward(grad_output, self):
     return _silu_pointwise_silu_backward(grad_output, self)
 

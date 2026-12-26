@@ -37,3 +37,6 @@ def sort_stable(inp, *, stable, dim=-1, descending=False):
         if 1 < width <= 1000000 and 0 < inp.numel() // width <= 65535:
             return stable_rows(inp, dim, descending)
     return baseline(inp, stable=stable, dim=dim, descending=descending)
+
+
+sort_stable.attaches_autograd = True

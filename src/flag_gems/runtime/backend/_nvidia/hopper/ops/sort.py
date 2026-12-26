@@ -51,6 +51,9 @@ def sort(inp, dim=-1, descending=False):
     )
 
 
+sort.attaches_autograd = True
+
+
 def sort_stable(inp, *, stable=True, dim=-1, descending=False):
     logger.debug("GEMS_NVIDIA_HOPPER SORT_STABLE")
     if (
@@ -69,3 +72,6 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
         [inp],
         {"stable": stable, "dim": dim, "descending": descending},
     )
+
+
+sort_stable.attaches_autograd = True

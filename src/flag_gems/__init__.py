@@ -86,6 +86,15 @@ _cos_generic = cos
 # registration can replace it with a forward-only kernel.
 _generic_cholesky_solve = cholesky_solve
 
+# Keep the generic autograd-owning implementations before backend
+# registration can replace them with forward-only kernels.
+_generic_neg = neg
+_generic_silu = silu
+_generic_softplus = softplus
+_generic_softshrink = softshrink
+_generic_sort = sort
+_generic_sort_stable = sort_stable
+
 # Register all ops in the current backend with SpecOpRegistrar to support architecture-specialized implementations
 SpecOpRegistrar(registry=globals(), vendor=vendor_name).apply()
 
@@ -2731,7 +2740,7 @@ _FULL_CONFIG = (
             else ()
         ),
     ),
-    ("neg", neg, None, (f"Autograd{backend_info.dispatch_key}",)),
+    ("neg", _generic_neg, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("neg_", neg_),
     ("negative", negative),
     ("negative_", negative_),
@@ -3217,7 +3226,7 @@ _FULL_CONFIG = (
     ("sign_", sign_),
     ("signbit", signbit),
     ("signbit.out", signbit_out),
-    ("silu", silu, None, (f"Autograd{backend_info.dispatch_key}",)),
+    ("silu", _generic_silu, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("silu_", silu_),
     ("silu_backward", silu_backward),
     ("silu_backward.grad_input", silu_backward_out),
@@ -3253,15 +3262,25 @@ _FULL_CONFIG = (
     ("smooth_l1_loss_backward", smooth_l1_loss_backward),
     ("soft_margin_loss", soft_margin_loss),
     ("soft_margin_loss_backward", soft_margin_loss_backward),
-    ("softplus", softplus, None, (f"Autograd{backend_info.dispatch_key}",)),
+    ("softplus", _generic_softplus, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("softplus_backward", softplus_backward),
     ("softplus_backward.grad_input", softplus_backward_out),
-    ("softshrink", softshrink, None, (f"Autograd{backend_info.dispatch_key}",)),
+    (
+        "softshrink",
+        _generic_softshrink,
+        None,
+        (f"Autograd{backend_info.dispatch_key}",),
+    ),
     ("softshrink.out", softshrink_out),
     ("softshrink_backward", softshrink_backward),
     ("softshrink_backward.grad_input", softshrink_backward_out),
-    ("sort", sort, None, (f"Autograd{backend_info.dispatch_key}",)),
-    ("sort.stable", sort_stable, None, (f"Autograd{backend_info.dispatch_key}",)),
+    ("sort", _generic_sort, None, (f"Autograd{backend_info.dispatch_key}",)),
+    (
+        "sort.stable",
+        _generic_sort_stable,
+        None,
+        (f"Autograd{backend_info.dispatch_key}",),
+    ),
     ("sparse_bsc_tensor.ccol_row_value", sparse_bsc_tensor),
     ("sparse_bsc_tensor.ccol_row_value_size", sparse_bsc_tensor),
     ("sparse_bsr_tensor.crow_col_value", sparse_bsr_tensor),

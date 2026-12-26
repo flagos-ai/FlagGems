@@ -237,6 +237,9 @@ def silu(self):
     return out
 
 
+silu.attaches_autograd = True
+
+
 def silu_backward(grad_output, self):
     logger.debug("GEMS_ENFLAME_GCU400 SILU_BACKWARD")
     # The flat kernel assumes equal shape and dtype (no broadcasting or
