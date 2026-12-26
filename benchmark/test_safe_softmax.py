@@ -27,6 +27,8 @@ class SafeSoftmaxBenchmark(base.Benchmark):
         for shape in self.shapes:
             inp = utils.generate_tensor_input(shape, dtype, self.device)
             yield inp, -1, None
+        for shape in ((64, 16, 4096), (64, 128, 512), (64, 513, 33), (64, 1024, 64)):
+            yield utils.generate_tensor_input(shape, dtype, self.device), 1, None
 
 
 @pytest.mark.safe_softmax

@@ -49,6 +49,27 @@ def _safe_softmax_kernel(
     tl.store(output_ptr + row_offset + cols, softmax, mask=mask)
 
 
+@triton.jit
+def _safe_softmax_non_inner_kernel(
+    X, Y, N, K, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr
+):
+    # Each program reduces N rows for a contiguous tile of trailing columns.
+    pid = tl.program_id(0).to(tl.int64)
+    tiles = tl.cdiv(K, BLOCK_K)
+    n = tl.arange(0, BLOCK_N)[:, None]
+    k = (pid % tiles) * BLOCK_K + tl.arange(0, BLOCK_K)[None, :]
+    offsets = (pid // tiles * N + n) * K + k
+    mask = (n < N) & (k < K)
+    x = tl.load(X + offsets, mask=mask, other=-float("inf")).to(tl.float32)
+    maximum = tl.max(x, axis=0)
+    # Only rows consisting entirely of -inf map to zero. Preserve NaNs.
+    masked = tl.max((x != -float("inf")).to(tl.int32), axis=0) == 0
+    exp_x = tl.exp(x - maximum[None, :])
+    denom = tl.sum(exp_x, axis=0)
+    result = tl.where(masked[None, :], 0.0, exp_x / denom[None, :])
+    tl.store(Y + offsets, result, mask=mask)
+
+
 def _safe_softmax(x: torch.Tensor, dim: int = -1, dtype: torch.dtype = None):
     logger.debug("GEMS _SAFE_SOFTMAX")
     assert (
@@ -58,6 +79,19 @@ def _safe_softmax(x: torch.Tensor, dim: int = -1, dtype: torch.dtype = None):
 
     dim = dim if dim >= 0 else x.ndim + dim
     assert 0 <= dim < x.ndim, "Invalid dim for softmax"
+
+    # Avoid transpose copies and full-size fp32 temporaries for [M, N, K].
+    if dim != x.ndim - 1 and x.is_contiguous() and x.numel():
+        n, k = x.size(dim), x.stride(dim)
+        if 1 < n <= 1024 and k >= 32:
+            out = torch.empty_like(x, dtype=dtype or x.dtype)
+            block_n = triton.next_power_of_2(n)
+            block_k = min(128, 4096 // block_n)
+            grid = (x.numel() // (n * k) * triton.cdiv(k, block_k),)
+            _safe_softmax_non_inner_kernel[grid](
+                x, out, n, k, BLOCK_N=block_n, BLOCK_K=block_k
+            )
+            return out
 
     if dim != x.ndim - 1:
         perm = list(range(x.ndim))
