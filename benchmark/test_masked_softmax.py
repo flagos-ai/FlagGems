@@ -37,6 +37,12 @@ class MaskedSoftmaxBenchmark(base.Benchmark):
             mask = torch.randint(0, 2, shape, dtype=torch.bool, device=self.device)
             yield inp, mask, -1, 2
 
+        # Non-last reductions have contiguous columns within each tile.
+        for shape in [(128, 8, 4096), (16, 128, 2048), (32, 63, 1025), (16, 512, 1024)]:
+            inp = utils.generate_tensor_input(shape, cur_dtype, self.device)
+            mask = torch.randint(0, 2, shape, dtype=torch.bool, device=self.device)
+            yield inp, mask, 1, 2
+
     def get_tflops(self, op, *args, **kwargs):
         shape = list(args[0].shape)
         return torch.tensor(shape).prod().item()
