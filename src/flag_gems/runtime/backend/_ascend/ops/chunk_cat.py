@@ -19,6 +19,9 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops._chunk_cat import _chunk_cat_impl as _generic_chunk_cat
+from flag_gems.ops._chunk_cat import _storage_copy_suffices
+
 logger = logging.getLogger(__name__)
 
 
@@ -73,6 +76,17 @@ def chunk_cat(tensors, dim, num_chunks):
         raise RuntimeError("_chunk_cat expects at least one tensor")
     if num_chunks <= 0:
         raise RuntimeError("_chunk_cat expects num_chunks > 0")
+    if any(tensor.numel() == 0 for tensor in tensors):
+        raise RuntimeError("_chunk_cat expects non-empty tensor")
+    # A zero tensor has no storage to read. ATen fills its values in.
+    tensors = [
+        (
+            torch.zeros(tensor.shape, dtype=tensor.dtype, device=tensor.device)
+            if tensor._is_zerotensor()
+            else tensor
+        )
+        for tensor in tensors
+    ]
 
     first = tensors[0]
     ndim = first.dim()
@@ -98,6 +112,12 @@ def chunk_cat(tensors, dim, num_chunks):
     W = C * A
     n = D * A
     T = len(tensors)
+
+    equally_shaped = all(tensor.shape == first.shape for tensor in tensors)
+    if not equally_shaped or not _storage_copy_suffices(tensors, num_chunks):
+        # The kernel copies the storage as it is and gives every tensor the chunk
+        # width of the first one.
+        return _generic_chunk_cat(tensors, dim, num_chunks)
 
     out_shape = shape[:dim] + [K, C * T * A]
     out = torch.empty(out_shape, dtype=first.dtype, device=first.device)
