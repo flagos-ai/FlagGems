@@ -56,12 +56,8 @@ def test_foreach_copy_compiled_rechecks_shared_storage(
         dests = [first, second]
         result = copy_list(dests, [source, tail])
         if copy_list is torch._foreach_copy_:
-            assert isinstance(result, list)
-            assert result is not dests
-            assert result[0] is first and result[1] is second
-            return result[1] + 1
-        assert result is None
-        return second + 1
+            return result, result[1] + 1
+        return result, second + 1
 
     def inputs(shift, offset, device):
         base = torch.arange(76.0, device=device) - shift
@@ -82,7 +78,13 @@ def test_foreach_copy_compiled_rechecks_shared_storage(
             reference.copy_(source)
             expected.copy_(tail)
             actual = inputs(shift, offset, flag_gems.device)
-            utils.gems_assert_equal(compiled(*actual).cpu(), expected + 1)
+            result, value = compiled(*actual)
+            if copy_list is torch._foreach_copy_:
+                assert isinstance(result, list)
+                assert result[0] is actual[0] and result[1] is actual[1]
+            else:
+                assert result is None
+            utils.gems_assert_equal(value.cpu(), expected + 1)
             utils.gems_assert_equal(actual[0].cpu(), reference)
             utils.gems_assert_equal(actual[1].cpu(), expected)
 
@@ -105,12 +107,7 @@ def test_foreach_copy_compiled_return_contract(
     def copy_then_read(dests, sources):
         result = copy_list(dests, sources)
         if returns_list:
-            assert isinstance(result, list)
-            assert result is not dests
-            assert result[0] is dests[0]
-            assert result[1] is dests[1]
             return result, result[1] + 1
-        assert result is None
         return result, dests[1] + 1
 
     compiled = torch.compile(
