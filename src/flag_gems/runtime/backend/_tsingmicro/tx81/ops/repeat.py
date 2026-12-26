@@ -349,6 +349,12 @@ class RepeatAutogradFunction(torch.autograd.Function):
 
 def repeat(inp, sizes):
     logger.debug("GEMS_TSINGMICRO_TX81 REPEAT")
+    if inp.ndim == 0 and len(sizes) == 0:
+        # A scalar repeated zero times in rank-space is a fresh scalar copy.
+        # Reuse the same shared clone as the common forward (identity VJP).
+        from flag_gems.ops.clone import clone
+
+        return clone(inp)
     if torch.is_grad_enabled() and inp.requires_grad:
         return RepeatAutogradFunction.apply(inp, sizes)
     return _repeat_impl(inp, sizes)

@@ -1203,6 +1203,10 @@ class RepeatAutogradFunction(torch.autograd.Function):
 
 def repeat(inp: torch.Tensor, sizes) -> torch.Tensor:
     logger.debug("GEMS_ENFLAME_GCU400 REPEAT")
+    if inp.ndim == 0 and len(sizes) == 0:
+        from flag_gems.ops.repeat import repeat as common_repeat
+
+        return common_repeat(inp, sizes)
 
     if torch.is_grad_enabled() and inp.requires_grad:
         return RepeatAutogradFunction.apply(inp, sizes)

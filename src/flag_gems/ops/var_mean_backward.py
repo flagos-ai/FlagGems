@@ -36,11 +36,19 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
+from flag_gems.ops.prod import linear_offset
+from flag_gems.utils.reduction_helpers import normalize_dims
+from flag_gems.utils.variance import variance_center_coordinates, variance_shift
+
 logger = logging.getLogger(__name__)
 
 # Upper bound on the tile one program keeps in flight. Longer reductions loop
 # over the row instead of materialising the whole thing in registers.
 _MAX_BLOCK = 4096
+# A scalar center pass is bounded to at most 64 loads per logical row on XPU.
+# Wider reductions keep the established vector reduction and its tile size.
+_KUNLUN_SHORT_CENTER_LIMIT = 64
 
 
 def _next_pow2(n):
@@ -71,17 +79,39 @@ _ROW_CONFIGS = [
 
 
 @triton.jit
-def _vm_bwd_coefficients(gv, gm, N, correction: tl.constexpr, ACC64: tl.constexpr):
+def _vm_bwd_coefficients(
+    gv, gm, N, correction: tl.constexpr, ACC64: tl.constexpr, EMPTY_DIMS: tl.constexpr
+):
     # An untyped Python float argument would round correction to fp32 at launch.
     dtype: tl.constexpr = tl.float64 if ACC64 else tl.float32
     gv = gv.to(dtype)
     gm = gm.to(dtype)
     n = tl.full((), N, dtype)
-    dof = n - tl.full((), correction, dtype)
+    extent = tl.full((), 1, dtype) if EMPTY_DIMS else n
+    dof = extent - tl.full((), correction, dtype)
     return gv, (2.0 * gv) / dof, gm / n
 
 
-@triton.autotune(configs=_ROW_CONFIGS, key=["N"])
+@triton.jit
+def _vm_bwd_pair_add(delta_a, value_a, delta_b, value_b):
+    return delta_a + delta_b, value_a + value_b
+
+
+@triton.jit
+def _vm_bwd_center(origin, delta_values, raw_values, N, KUNLUN: tl.constexpr):
+    if KUNLUN:
+        # Reduce both coordinates together, as in the existing XPU
+        # tuple-reduction kernels. Keep a single reduction tree and avoid
+        # separate scalar reduction results sharing the lifetime of scratch.
+        delta_total, raw_total = tl.reduce(
+            (delta_values, raw_values), 0, _vm_bwd_pair_add
+        )
+    else:
+        delta_total = tl.sum(delta_values, 0)
+        raw_total = tl.sum(raw_values, 0)
+    return variance_center_coordinates(origin, delta_total / N, raw_total / N)
+
+
 @triton.jit
 def _vm_bwd_row_kernel(
     x_ptr,
@@ -95,6 +125,8 @@ def _vm_bwd_row_kernel(
     I64: tl.constexpr,
     ACC64: tl.constexpr,
     DEGEN: tl.constexpr,
+    EMPTY_DIMS: tl.constexpr,
+    KUNLUN: tl.constexpr,
 ):
     """One contiguous reduction row per program.
 
@@ -113,39 +145,88 @@ def _vm_bwd_row_kernel(
         base = row * N
 
     gv, a, c0 = _vm_bwd_coefficients(
-        tl.load(gv_ptr + row), tl.load(gm_ptr + row), N, correction, ACC64
+        tl.load(gv_ptr + row), tl.load(gm_ptr + row), N, correction, ACC64, EMPTY_DIMS
     )
 
+    # Keep the mean in coordinates relative to a safe row origin.
+    # Reconstructing the rounded absolute FP32 mean loses the residual
+    # that the variance gradient needs for a large common offset.
+    raw_origin = tl.load(x_ptr + base)
+    origin = raw_origin.to(tl.float64) if ACC64 else raw_origin.to(tl.float32)
+    if DEGEN:
+        # Preserve ATen's existing nonpositive-dof equality convention.
+        origin = tl.full((), 0.0, tl.float64 if ACC64 else tl.float32)
+    else:
+        origin = variance_shift(origin)
     if EXACT:
         cols = tl.arange(0, BLOCK_K)
         raw = tl.load(x_ptr + base + cols)
-        x = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
-        mean = tl.sum(x, 0) / N
+        raw_x = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+        x = raw_x - origin
         if DEGEN:
-            res = gv * tl.where(x == mean, float("nan"), float("inf"))
+            offset_mean = tl.sum(x, 0) / N
         else:
-            res = a * (x - mean) + c0
+            origin, offset_mean = _vm_bwd_center(origin, x, raw_x, N, KUNLUN)
+            x = raw_x - origin
+        if DEGEN:
+            res = gv * tl.where(x == offset_mean, float("nan"), float("inf"))
+        else:
+            res = a * (x - offset_mean) + c0
         tl.store(out_ptr + base + cols, res.to(et))
     else:
         if ACC64:
             acc = tl.zeros([BLOCK_K], dtype=tl.float64)
         else:
             acc = tl.zeros([BLOCK_K], dtype=tl.float32)
+        if not DEGEN:
+            direct_acc = tl.zeros([BLOCK_K], dtype=tl.float64 if ACC64 else tl.float32)
         for k0 in range(0, N, BLOCK_K):
             cols = k0 + tl.arange(0, BLOCK_K)
-            raw = tl.load(x_ptr + base + cols, mask=cols < N, other=0.0)
-            acc = acc + (raw.to(tl.float64) if ACC64 else raw.to(tl.float32))
-        mean = tl.sum(acc, 0) / N
+            if KUNLUN:
+                # XPU masked loads may not honor other=. Keep every lane
+                # in the actual row, then select the reduction identity below.
+                raw = tl.load(x_ptr + base + tl.minimum(cols, N - 1))
+            else:
+                raw = tl.load(x_ptr + base + cols, mask=cols < N, other=0.0)
+            raw_x = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+            acc = acc + tl.where(cols < N, raw_x - origin, 0.0)
+            if not DEGEN:
+                direct_acc = direct_acc + tl.where(cols < N, raw_x, 0.0)
+        if DEGEN:
+            offset_mean = tl.sum(acc, 0) / N
+        else:
+            origin, offset_mean = _vm_bwd_center(origin, acc, direct_acc, N, KUNLUN)
         for k0 in range(0, N, BLOCK_K):
             cols = k0 + tl.arange(0, BLOCK_K)
             mask = cols < N
-            raw = tl.load(x_ptr + base + cols, mask=mask, other=0.0)
-            x = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
-            if DEGEN:
-                res = gv * tl.where(x == mean, float("nan"), float("inf"))
+            if KUNLUN:
+                cols = tl.minimum(cols, N - 1)
+                raw = tl.load(x_ptr + base + cols)
             else:
-                res = a * (x - mean) + c0
+                raw = tl.load(x_ptr + base + cols, mask=mask, other=0.0)
+            x = (raw.to(tl.float64) if ACC64 else raw.to(tl.float32)) - origin
+            if DEGEN:
+                res = gv * tl.where(x == offset_mean, float("nan"), float("inf"))
+            else:
+                res = a * (x - offset_mean) + c0
             tl.store(out_ptr + base + cols, res.to(et), mask=mask)
+
+
+# These FlagTree runtimes may inject BLOCK_K into autotuning configs.
+# BLOCK_K and EXACT are a single host-derived contract; do not give the
+# backend autotuner a second owner of the tile. Other backends keep their
+# existing num_warps tuning over the same kernel.
+_KUNLUN = runtime.device.vendor_name == "kunlunxin"
+_ROW_FIXED_TILE = runtime.device.vendor_name in (
+    "mthreads",
+    "metax",
+    "kunlunxin",
+    "enflame",
+)
+if not _ROW_FIXED_TILE:
+    _vm_bwd_row_kernel = triton.autotune(configs=_ROW_CONFIGS, key=["N"])(
+        _vm_bwd_row_kernel
+    )
 
 
 @triton.jit
@@ -165,13 +246,15 @@ def _vm_bwd_gen_kernel(
     RED_STRIDE: tl.constexpr,
     ACC64: tl.constexpr,
     DEGEN: tl.constexpr,
+    EMPTY_DIMS: tl.constexpr,
+    KUNLUN: tl.constexpr,
 ):
     """One kept-axis group per program, any stride pattern."""
     j = tl.program_id(0)
     et = out_ptr.dtype.element_ty
 
     gv, a, c0 = _vm_bwd_coefficients(
-        tl.load(gv_ptr + j), tl.load(gm_ptr + j), N, correction, ACC64
+        tl.load(gv_ptr + j), tl.load(gm_ptr + j), N, correction, ACC64, EMPTY_DIMS
     )
 
     # Flat offset of this group's first element. KEEP_SHAPE/KEEP_STRIDE are
@@ -185,27 +268,50 @@ def _vm_bwd_gen_kernel(
         base = base + (rem % s).to(tl.int64) * st
         rem = rem // s
 
+    # Keep the mean in coordinates relative to a safe row origin.
+    # Reconstructing the rounded absolute FP32 mean loses the residual
+    # that the variance gradient needs for a large common offset.
+    raw_origin = tl.load(x_ptr + base)
+    origin = raw_origin.to(tl.float64) if ACC64 else raw_origin.to(tl.float32)
+    if DEGEN:
+        # Preserve ATen's existing nonpositive-dof equality convention.
+        origin = tl.full((), 0.0, tl.float64 if ACC64 else tl.float32)
+    else:
+        origin = variance_shift(origin)
     if ACC64:
         acc = tl.zeros([BLOCK_K], dtype=tl.float64)
     else:
         acc = tl.zeros([BLOCK_K], dtype=tl.float32)
+    if not DEGEN:
+        direct_acc = tl.zeros([BLOCK_K], dtype=tl.float64 if ACC64 else tl.float32)
     for k0 in range(0, N, BLOCK_K):
         t = k0 + tl.arange(0, BLOCK_K)
-        rt = t
+        # Keep inactive XPU addresses inside the logical reduction extent.
+        rt = tl.minimum(t, N - 1) if KUNLUN else t
         off = base + tl.zeros([BLOCK_K], dtype=tl.int64)
         for i in tl.static_range(NRED):
             s = RED_SHAPE[i]
             st = RED_STRIDE[i]
             off = off + (rt % s).to(tl.int64) * st
             rt = rt // s
-        raw = tl.load(x_ptr + off, mask=t < N, other=0.0)
-        acc = acc + (raw.to(tl.float64) if ACC64 else raw.to(tl.float32))
+        if KUNLUN:
+            raw = tl.load(x_ptr + off)
+        else:
+            raw = tl.load(x_ptr + off, mask=t < N, other=0.0)
+        raw_x = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+        acc = acc + tl.where(t < N, raw_x - origin, 0.0)
+        if not DEGEN:
+            direct_acc = direct_acc + tl.where(t < N, raw_x, 0.0)
 
-    mean = tl.sum(acc, 0) / N
+    if DEGEN:
+        offset_mean = tl.sum(acc, 0) / N
+    else:
+        origin, offset_mean = _vm_bwd_center(origin, acc, direct_acc, N, KUNLUN)
 
     for k0 in range(0, N, BLOCK_K):
         t = k0 + tl.arange(0, BLOCK_K)
-        rt = t
+        # Keep inactive XPU addresses inside the logical reduction extent.
+        rt = tl.minimum(t, N - 1) if KUNLUN else t
         off = base + tl.zeros([BLOCK_K], dtype=tl.int64)
         for i in tl.static_range(NRED):
             s = RED_SHAPE[i]
@@ -213,13 +319,142 @@ def _vm_bwd_gen_kernel(
             off = off + (rt % s).to(tl.int64) * st
             rt = rt // s
         m = t < N
-        raw = tl.load(x_ptr + off, mask=m, other=0.0)
-        xv = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
-        if DEGEN:
-            res = gv * tl.where(xv == mean, float("nan"), float("inf"))
+        if KUNLUN:
+            raw = tl.load(x_ptr + off)
         else:
-            res = a * (xv - mean) + c0
+            raw = tl.load(x_ptr + off, mask=m, other=0.0)
+        xv = (raw.to(tl.float64) if ACC64 else raw.to(tl.float32)) - origin
+        if DEGEN:
+            res = gv * tl.where(xv == offset_mean, float("nan"), float("inf"))
+        else:
+            res = a * (xv - offset_mean) + c0
         tl.store(out_ptr + off, res.to(et), mask=m)
+
+
+@triton.jit
+def _vm_bwd_kunlun_compensated_add(total, correction, value):
+    adjusted = value - correction
+    updated = total + adjusted
+    # Compensation is valid only for finite arithmetic. Preserve the ordinary
+    # IEEE sum for NaN, infinity and overflow, without a host-side value check.
+    finite = (
+        (tl.abs(total) < float("inf"))
+        & (tl.abs(value) < float("inf"))
+        & (tl.abs(updated) < float("inf"))
+    )
+    correction = tl.where(finite, (updated - total) - adjusted, 0.0)
+    return tl.where(finite, updated, total + value), correction
+
+
+@triton.jit
+def _vm_bwd_kunlun_short_centers(
+    x_ptr,
+    centers,
+    N,
+    CONTIGUOUS: tl.constexpr,
+    KEEP_SHAPE: tl.constexpr,
+    KEEP_STRIDE: tl.constexpr,
+    RED_SHAPE: tl.constexpr,
+    RED_STRIDE: tl.constexpr,
+    ACC64: tl.constexpr,
+):
+    # One program owns one complete short row and stores only two scalars.
+    # Avoid a vector reduction result broadcast back to a vector output on XPU.
+    row = tl.program_id(0).to(tl.int64)
+    base = row * N if CONTIGUOUS else linear_offset(row, KEEP_SHAPE, KEEP_STRIDE)
+    dtype: tl.constexpr = tl.float64 if ACC64 else tl.float32
+    origin = variance_shift(tl.load(x_ptr + base).to(dtype))
+
+    delta_total = tl.full((), 0.0, dtype)
+    direct_total = tl.full((), 0.0, dtype)
+    delta_correction = tl.full((), 0.0, dtype)
+    direct_correction = tl.full((), 0.0, dtype)
+    for col in range(0, N):
+        offset = col if CONTIGUOUS else linear_offset(col, RED_SHAPE, RED_STRIDE)
+        value = tl.load(x_ptr + base + offset).to(dtype)
+        delta_total, delta_correction = _vm_bwd_kunlun_compensated_add(
+            delta_total, delta_correction, value - origin
+        )
+        direct_total, direct_correction = _vm_bwd_kunlun_compensated_add(
+            direct_total, direct_correction, value
+        )
+
+    origin, offset_mean = variance_center_coordinates(
+        origin, delta_total / N, direct_total / N
+    )
+    tl.store(centers + 2 * row, origin)
+    tl.store(centers + 2 * row + 1, offset_mean)
+
+
+@triton.jit
+def _vm_bwd_kunlun_short_apply(
+    x_ptr,
+    out_ptr,
+    gv_ptr,
+    gm_ptr,
+    centers,
+    N,
+    correction: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    CONTIGUOUS: tl.constexpr,
+    KEEP_SHAPE: tl.constexpr,
+    KEEP_STRIDE: tl.constexpr,
+    RED_SHAPE: tl.constexpr,
+    RED_STRIDE: tl.constexpr,
+    ACC64: tl.constexpr,
+    EMPTY_DIMS: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    base = row * N if CONTIGUOUS else linear_offset(row, KEEP_SHAPE, KEEP_STRIDE)
+    cols = tl.arange(0, BLOCK_K)
+    safe_cols = tl.minimum(cols, N - 1)
+    offsets = (
+        safe_cols if CONTIGUOUS else linear_offset(safe_cols, RED_SHAPE, RED_STRIDE)
+    )
+    dtype: tl.constexpr = tl.float64 if ACC64 else tl.float32
+    origin = tl.load(centers + 2 * row)
+    offset_mean = tl.load(centers + 2 * row + 1)
+    _, a, c0 = _vm_bwd_coefficients(
+        tl.load(gv_ptr + row), tl.load(gm_ptr + row), N, correction, ACC64, EMPTY_DIMS
+    )
+    x = tl.load(x_ptr + base + offsets).to(dtype) - origin
+    res = a * (x - offset_mean) + c0
+    tl.store(out_ptr + base + offsets, res.to(out_ptr.dtype.element_ty), cols < N)
+
+
+def _run_kunlun_short_center_backward(
+    x, out, gv, gm, nx, correction, keep, red, empty_dims, acc64
+):
+    rows = out.numel() // nx
+    dtype = torch.float64 if acc64 else torch.float32
+    centers = torch.empty((rows, 2), dtype=dtype, device=x.device)
+    contiguous = x.is_contiguous() and red == list(range(x.ndim - len(red), x.ndim))
+    # The linear_offset helper walks its last axis first; preserve the original
+    # generic VJP reduction order (first reduced axis varies fastest).
+    stride = x.stride()
+    coordinates = {
+        "CONTIGUOUS": contiguous,
+        "KEEP_SHAPE": tuple(x.shape[d] for d in keep),
+        "KEEP_STRIDE": tuple(stride[d] for d in keep),
+        "RED_SHAPE": tuple(x.shape[d] for d in reversed(red)),
+        "RED_STRIDE": tuple(stride[d] for d in reversed(red)),
+        "ACC64": acc64,
+    }
+    with runtime.torch_device_fn.device(x.device):
+        _vm_bwd_kunlun_short_centers[(rows,)](x, centers, nx, **coordinates)
+        _vm_bwd_kunlun_short_apply[(rows,)](
+            x,
+            out,
+            gv,
+            gm,
+            centers,
+            nx,
+            correction,
+            BLOCK_K=_tile(nx),
+            EMPTY_DIMS=empty_dims,
+            **coordinates,
+        )
+    return out
 
 
 def var_mean_backward(
@@ -235,12 +470,8 @@ def var_mean_backward(
     ndim = x.ndim
     shape = list(x.shape)
 
-    if ndim == 0 or dim is None:
-        red = list(range(ndim))
-    elif isinstance(dim, int):
-        red = [dim % ndim]
-    else:
-        red = sorted({int(d) % ndim for d in dim})
+    empty_dims = isinstance(dim, (tuple, list)) and not dim
+    red = sorted(normalize_dims(x, dim))
     red_set = set(red)
     keep = [d for d in range(ndim) if d not in red_set]
 
@@ -269,7 +500,7 @@ def var_mean_backward(
     # ``grad_var * where(x == mean, nan, inf)`` without the mean term. An explicit
     # ``dim`` instead keeps the regular formula with the signed infinities that
     # IEEE division by a non-positive denominator produces.
-    degen = dim is None and (N - corr) <= 0
+    degen = (dim is None or ndim == 0) and (N - corr) <= 0
 
     # The general kernel walks the input *and* writes the output with ``x``'s
     # strides, which is only valid when ``empty_like`` reproduced that exact
@@ -284,10 +515,16 @@ def var_mean_backward(
         x = x.contiguous()
         out = torch.empty_like(x)
 
+    if _KUNLUN and not degen and N <= _KUNLUN_SHORT_CENTER_LIMIT:
+        return _run_kunlun_short_center_backward(
+            x, out, gv, gm, N, corr, keep, red, empty_dims, acc64
+        )
+
     # Trailing contiguous reduction -> single fused row kernel, no copies.
     p = len(red)
     if x.is_contiguous() and red == list(range(ndim - p, ndim)):
         block = _tile(N)
+        launch = {"num_warps": 4} if _ROW_FIXED_TILE else {}
         _vm_bwd_row_kernel[(out.numel() // N,)](
             x,
             out,
@@ -300,6 +537,9 @@ def var_mean_backward(
             I64=bool(out.numel() >= 2**31),
             ACC64=acc64,
             DEGEN=degen,
+            EMPTY_DIMS=empty_dims,
+            KUNLUN=_KUNLUN,
+            **launch,
         )
         return out
 
@@ -326,6 +566,8 @@ def var_mean_backward(
         RED_STRIDE=red_stride,
         ACC64=acc64,
         DEGEN=degen,
+        EMPTY_DIMS=empty_dims,
+        KUNLUN=_KUNLUN,
         num_warps=4,
     )
     return out
