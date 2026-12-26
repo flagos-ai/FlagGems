@@ -830,6 +830,7 @@ class WrapperGenerator:
         if ndim == 0:
             code.writeline("num_warps = 1")
             code.writeline("num_ctas = 1")
+            code.writeline("grid = (num_ctas, 1, 1)")
         else:
             code.writeline("shape = out0.shape")
             code.writeline("num_tasks = out0.numel()")

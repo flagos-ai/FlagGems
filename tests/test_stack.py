@@ -70,6 +70,35 @@ def test_stack(shape, dim, dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
 
+@pytest.mark.stack
+@pytest.mark.parametrize("dim", [0, -1])
+@pytest.mark.parametrize("shape", [(8, 8), (5, 13)])
+def test_stack_bool(shape, dim, caplog):
+    mask = torch.arange(shape[0] * shape[1]).reshape(shape) % 3 == 0
+    inputs = [mask.to(flag_gems.device), (~mask).to(flag_gems.device)]
+    expected = torch.stack([mask, ~mask], dim)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.stack)):
+        result = flag_gems.stack(inputs, dim)
+    assert f"{utils.gems_log_prefix(flag_gems.stack)} STACK" in caplog.text
+    assert result.device == inputs[0].device
+    assert result.dtype == torch.bool
+    assert torch.equal(result.cpu(), expected)
+
+
+@pytest.mark.stack
+@pytest.mark.parametrize("dtype", [torch.bool, torch.int64, torch.float32])
+@pytest.mark.parametrize("dim", [0, -1])
+def test_stack_scalars(dtype, dim, caplog):
+    values = torch.arange(4).to(dtype)
+    inputs = [value.to(flag_gems.device) for value in values]
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.stack)):
+        result = flag_gems.stack(inputs, dim)
+    assert f"{utils.gems_log_prefix(flag_gems.stack)} STACK" in caplog.text
+    assert result.device == inputs[0].device
+    assert result.dtype == dtype
+    assert torch.equal(result.cpu(), values)
+
+
 @pytest.mark.underscore_stack
 @pytest.mark.parametrize("shape", utils.STACK_SHAPES)
 @pytest.mark.parametrize("dim", utils.STACK_DIM_LIST)
