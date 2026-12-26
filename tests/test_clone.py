@@ -418,13 +418,16 @@ _CLONE_BIT_DTYPES = [d for d in utils.COMPLEX_DTYPES if d != torch.complex32]
 @pytest.mark.parametrize("dtype", _CLONE_BIT_DTYPES)
 def test_clone_complex_view_with_a_bit_keeps_the_sign_of_a_zero(dtype, bits):
     # The sign of a zero flips where the bits say so: the conjugate on the imaginary
-    # parts, the negative bit on both, both on the real parts.
+    # parts, the negative bit on both, both on the real parts. The clone of ATen on
+    # the device is the reference: the negation of a complex zero on the CPU keeps
+    # +0.0 on some vector units (AVX512).
     real = torch.tensor([0.0, -0.0, 1.0, float("inf")], device=flag_gems.device)
     imag = torch.tensor([0.0, -0.0, -0.0, float("-inf")], device=flag_gems.device)
     base = torch.complex(real, imag).to(dtype)
     int_dtype = _INT_VIEW[torch.float32 if dtype == torch.complex64 else torch.float64]
-    res_out = torch.view_as_real(flag_gems.clone(_with_bits(base, bits)).cpu())
-    ref_out = torch.view_as_real(_with_bits(base.cpu(), bits).clone())
+    view = _with_bits(base, bits)
+    ref_out = torch.view_as_real(torch.clone(view).cpu())
+    res_out = torch.view_as_real(flag_gems.clone(view).cpu())
 
     assert (
         res_out.contiguous().view(int_dtype).tolist()
