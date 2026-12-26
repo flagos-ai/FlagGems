@@ -19,6 +19,7 @@ import logging
 
 import pytest
 import torch
+from triton.runtime.jit import JITFunction
 
 import flag_gems
 from flag_gems.ops._foreach_unary import UNARY_OPS
@@ -241,6 +242,22 @@ def _assert_lists_close(res, ref, name):
 @pytest.mark.foreach_unary
 def test_operator_markers_are_declared():
     """Placeholder carrying the marker set for static discovery."""
+
+
+@_mark_all_unary
+@pytest.mark.foreach_unary
+def test_scalar_functions_take_one_value():
+    """The executor calls ``fn(x)`` with a value cast to the output dtype.
+
+    A ``pointwise_dynamic`` wrapper, or a scalar function that also takes a
+    dtype, fails only when its operator is first compiled on a device.
+    """
+    for name, op in UNARY_OPS.items():
+        assert isinstance(
+            op.fn, JITFunction
+        ), f"_foreach_{name} does not pass a triton.jit function"
+        required = [p.name for p in op.fn.params[1:] if not p.has_default]
+        assert not required, f"_foreach_{name} needs {required}, which is not passed"
 
 
 @pytest.mark.parametrize("name", _op_params(UNARY_NAMES))
