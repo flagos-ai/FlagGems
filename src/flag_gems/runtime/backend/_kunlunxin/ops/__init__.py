@@ -996,6 +996,7 @@ from .pow import (
 from .prelu import prelu
 from .prod import prod, prod_dim
 from .quantile import quantile
+from .quantized_batch_norm import quantized_batch_norm, quantized_batch_norm_out
 from .quantized_lstm import quantized_lstm
 from .quantized_max_pool3d import quantized_max_pool3d, quantized_max_pool3d_out
 from .rad2deg import rad2deg, rad2deg_
@@ -2358,6 +2359,8 @@ __all__ = [
     "prod",
     "prod_dim",
     "quantile",
+    "quantized_batch_norm",
+    "quantized_batch_norm_out",
     "quantized_lstm",
     "quantized_max_pool3d",
     "quantized_max_pool3d_out",
