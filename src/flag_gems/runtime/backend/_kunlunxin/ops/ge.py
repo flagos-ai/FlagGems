@@ -48,6 +48,10 @@ def ge_func(x, y):
 
 def ge(A, B):
     logger.debug("GEMS_KUNLUNXIN GE")
+    # XPU compare fusion fails to lower the broadcast sampler threshold
+    # to a boolean mask. Use the same pointwise kernel without fusion.
+    if isinstance(B, torch.Tensor) and B.numel() == 1 and A.numel() > 1:
+        return ge_func(A, B)
     os.environ["TRITONXPU_COMPARE_FUSION"] = "1"
     os.environ["TRITONXPU_FP16_FAST"] = "1"
     res = ge_func(A, B)

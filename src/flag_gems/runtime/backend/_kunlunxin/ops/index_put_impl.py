@@ -32,35 +32,54 @@ def _index_put_ordered_rows_kernel(
     row_width: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    column = tl.arange(0, BLOCK)
+    pid = tl.program_id(0)
+    column = pid * BLOCK + tl.arange(0, BLOCK)
     for update in range(n_indices):
         target_row = tl.load(indices + update)
         target_row = tl.where(target_row < 0, target_row + n_rows, target_row)
-        offsets = target_row * row_width + column
-        value_offsets = update * row_width + column
-        value = tl.load(values + value_offsets, mask=column < row_width)
-        tl.store(inp + offsets, value, mask=column < row_width)
+        if (target_row >= 0) & (target_row < n_rows):
+            dst = inp + target_row * row_width
+            src = values + update * row_width
+            if row_width < 64:
+                value = tl.load(src + column, mask=column < row_width)
+                tl.store(dst + column, value, mask=column < row_width)
+            else:
+                tl.store(dst + column, tl.load(src + column))
+            # A partial wide tile can overwrite the next row on P800.
+            # Cover the remainder in the last program with an in-bounds tile.
+            if row_width >= 64 and row_width % BLOCK != 0:
+                if pid == row_width // BLOCK - 1:
+                    tail = row_width - BLOCK + tl.arange(0, BLOCK)
+                    tl.store(dst + tail, tl.load(src + tail))
 
 
 def _can_use_last_write_rows(inp, indices, values, accumulate):
     if accumulate or len(indices) != 1:
         return False
     index = indices[0]
-    if index is None or index.dtype == torch.bool or index.ndim != 1:
+    if (
+        index is None
+        or index.ndim != 1
+        or index.dtype not in (torch.int32, torch.int64)
+    ):
         return False
     if (
-        not inp.is_contiguous()
+        inp.ndim < 2
+        or inp.numel() == 0
+        or not 0 < index.numel() <= 64
+        or not inp.is_contiguous()
         or not index.is_contiguous()
         or not values.is_contiguous()
+        or index.device != inp.device
+        or values.device != inp.device
     ):
         return False
-    if inp.ndim < 2 or values.ndim != inp.ndim:
-        return False
-    if values.shape[0] != index.numel() or tuple(values.shape[1:]) != tuple(
-        inp.shape[1:]
-    ):
-        return False
-    return index.numel() <= 64 and inp.numel() // inp.shape[0] <= 1024
+    target = index.shape + inp.shape[1:]
+    if values.ndim == inp.ndim + 1:
+        # Native P800 replacement consumes the first contiguous slice when
+        # it exactly matches the indexed rows. The kernel reads from offset 0.
+        return values.shape[0] > 0 and values.shape[1:] == target
+    return values.shape == target and inp.numel() // inp.shape[0] <= 1024
 
 
 # ---------------------------------------------------------------------------
@@ -94,13 +113,16 @@ def _mask_blend_kernel(
     base_ptr,
     IS_ACCUMULATE: tl.constexpr,
     SCALAR_VALUES: tl.constexpr,
+    HOST_SCALAR: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
     off = pid * BLOCK + tl.arange(0, BLOCK)
     m = tl.load(mask_ptr + off) != 0
     cur = tl.load(inp_ptr + off)
-    if SCALAR_VALUES:
+    if HOST_SCALAR:
+        v = tl.cast(values_ptr, cur.dtype)
+    elif SCALAR_VALUES:
         v = tl.load(values_ptr)
     else:
         one = tl.where(m, 1, 0)
@@ -131,7 +153,7 @@ def _can_use_bool_blend(inp, indices, values):
     mask = indices[0]
     if mask is None or mask.dtype != torch.bool:
         return False
-    if tuple(mask.shape) != tuple(inp.shape):
+    if mask.shape != inp.shape:
         return False
     if not inp.is_contiguous() or not mask.is_contiguous():
         return False
@@ -143,11 +165,24 @@ def _can_use_bool_blend(inp, indices, values):
 
 
 def _bool_blend(inp, mask, values, accumulate):
+    if mask.device != inp.device:
+        mask = mask.to(inp.device)
     numel = inp.numel()
     block = _bool_blend_block(numel)
     nb = numel // block
     tile = max(64, triton.next_power_of_2(nb + 1))
     scalar_values = values.numel() == 1
+    # Python assignments such as probs[mask] = 0.0 supply a CPU scalar.
+    # Pass it by value so the XPU never dereferences a host pointer.
+    host_scalar = (
+        scalar_values
+        and values.is_cpu
+        and values.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    )
+    if host_scalar:
+        values = values.item()
+    elif values.device != inp.device:
+        values = values.to(inp.device)
 
     with torch_device_fn.device(inp.device):
         if scalar_values:
@@ -167,6 +202,7 @@ def _bool_blend(inp, mask, values, accumulate):
             base,
             IS_ACCUMULATE=bool(accumulate),
             SCALAR_VALUES=scalar_values,
+            HOST_SCALAR=host_scalar,
             BLOCK=block,
         )
     return inp
@@ -475,9 +511,9 @@ def _index_put_impl_(inp, indices, values, accumulate=False, unsafe=False):
     indices = list(indices)
     if _can_use_last_write_rows(inp, indices, values, accumulate):
         row_width = inp.numel() // inp.shape[0]
-        block = min(1024, triton.next_power_of_2(row_width))
+        block = max(64, min(1024, triton.next_power_of_2(row_width + 1) // 2))
         with torch_device_fn.device(inp.device):
-            _index_put_ordered_rows_kernel[(1,)](
+            _index_put_ordered_rows_kernel[(max(1, row_width // block),)](
                 inp,
                 indices[0],
                 values,

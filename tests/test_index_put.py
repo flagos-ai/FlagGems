@@ -649,6 +649,66 @@ def test_index_put_backward(shape, dim, accumulate, dtype):
     utils.gems_assert_close(res_dval_direct, ref_dval, dtype)
 
 
+@pytest.mark.index_put_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin row semantics"
+)
+@pytest.mark.parametrize(
+    "rows, tail", [([0], (10240, 3)), ([3, 1], (10240, 3)), ([2], (1025,))]
+)
+def test_index_put__extra_leading_dimension(rows, tail, caplog):
+    # #8301: native P800 accepts an extra dimension for replacement, unlike CPU.
+    # Keep nonzero sentinels in the unselected rows to detect tail overruns.
+    inp = torch.ones((48, *tail), dtype=torch.bfloat16, device=flag_gems.device)
+    index = torch.tensor(rows, device=inp.device)
+    values = torch.randn((48, len(rows), *tail), dtype=inp.dtype, device=inp.device)
+    ref = inp.clone().index_put_((index,), values)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.index_put_)):
+        out = flag_gems.index_put_(inp, [index], values)
+    assert f"{utils.gems_log_prefix(flag_gems.index_put_)} INDEX_PUT_" in caplog.text
+    assert out is inp
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+
+@pytest.mark.index_put_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin row semantics"
+)
+@pytest.mark.parametrize("count, accumulate", [(2, False), (1, True)])
+def test_index_put__invalid_extra_dimension(count, accumulate, caplog):
+    inp = torch.zeros((4, 128), device=flag_gems.device)
+    index = torch.tensor([2], device=inp.device)
+    values = torch.ones((4, count, 128), device=inp.device)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.index_put_)):
+        with pytest.raises(RuntimeError):
+            flag_gems.index_put_(inp, [index], values, accumulate)
+    assert f"{utils.gems_log_prefix(flag_gems.index_put_)} INDEX_PUT_" in caplog.text
+    assert not inp.cpu().any()
+
+
+@pytest.mark.index_put_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin mask kernel"
+)
+@pytest.mark.parametrize(
+    "value, accumulate, cpu_mask",
+    [(0.0, False, False), (-1.5, False, False), (0.5, True, False), (0.0, False, True)],
+)
+def test_index_put__sampler_cpu_scalar(value, accumulate, cpu_mask, caplog):
+    # #8301: probs[mask] = 0.0 passes a zero-dimensional CPU tensor to index_put_.
+    inp = torch.rand((1, 248320), device=flag_gems.device)
+    mask = torch.arange(inp.numel()).view_as(inp) >= 20
+    scalar = torch.tensor(value, device="cpu")
+    ref = inp.cpu().index_put_((mask,), scalar, accumulate)
+    if not cpu_mask:
+        mask = mask.to(inp.device)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.index_put_)):
+        out = flag_gems.index_put_(inp, [mask], scalar, accumulate)
+    assert f"{utils.gems_log_prefix(flag_gems.index_put_)} INDEX_PUT_" in caplog.text
+    assert out is inp
+    torch.testing.assert_close(out.cpu(), ref, rtol=0, atol=0)
+
+
 # #7205: an empty selection used to launch a zero-sized grid, which Ascend
 # rejects (coreDim must not be 0). Both the bool-mask expansion and an empty
 # integer index reach the same generated kernel.
