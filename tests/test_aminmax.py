@@ -369,7 +369,7 @@ def test_underscore_aminmax_out_rejects_mismatch(bad):
         out1 = torch.empty((), dtype=torch.float32, device=flag_gems.device)
         match = "dtype"
     else:
-        if torch.device(flag_gems.device).type == "cpu":
+        if utils.TO_CPU or torch.device(flag_gems.device).type == "cpu":
             pytest.skip("device mismatch needs a non-CPU device under test")
         out0 = torch.empty((), dtype=torch.float32, device="cpu")
         out1 = torch.empty((), dtype=torch.float32, device="cpu")

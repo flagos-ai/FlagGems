@@ -80,6 +80,14 @@ from .div import (  # noqa: F401
 )
 from .embedding import embedding, embedding_backward, embedding_dense_backward
 from .exponential_ import exponential_
+from .fill import (
+    fill_scalar,
+    fill_scalar_,
+    fill_scalar_out,
+    fill_tensor,
+    fill_tensor_,
+    fill_tensor_out,
+)
 from .fix import fix
 from .flip import flip
 from .full import full
@@ -118,6 +126,7 @@ from .median import median, median_dim, median_dim_values, median_out
 from .min import min, min_dim
 from .mm import mm, mm_out, router_gemm
 from .mode import mode
+from .mul import mul, mul_
 from .multinomial import multinomial
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
 from .nonzero import nonzero, nonzero_numpy
@@ -150,6 +159,7 @@ from .reflection_pad import (
     reflection_pad2d_out,
 )
 from .relu import relu, relu_
+from .remainder import remainder, remainder_
 from .renorm import renorm, renorm_
 from .repeat import repeat
 from .repeat_interleave import repeat_interleave_self_tensor, repeat_interleave_tensor
@@ -158,6 +168,7 @@ from .resolve_neg import resolve_neg
 from .rms_norm import rms_norm, rms_norm_backward, rms_norm_forward  # noqa: F401
 from .roll import roll
 from .rsqrt import rsqrt, rsqrt_
+from .rsub import rsub_scalar, rsub_tensor
 from .scaled_grouped_mm import scaled_grouped_mm
 from .scatter import (
     scatter,
@@ -180,6 +191,7 @@ from .softmax import softmax, softmax_out, special_softmax
 from .sort import sort, sort_stable
 from .split_with_sizes_copy import split_with_sizes_copy
 from .sub import sub, sub_, subtract, subtract_
+from .sum import sum, sum_dim, sum_dim_out, sum_out
 from .svd import svd
 from .t_copy import t_copy, t_copy_out
 from .topk import topk
@@ -322,6 +334,12 @@ __all__ = [
     "eq_scalar",
     "equal",
     "exponential_",
+    "fill_scalar",
+    "fill_scalar_",
+    "fill_scalar_out",
+    "fill_tensor",
+    "fill_tensor_",
+    "fill_tensor_out",
     "fix",
     "flash_attention_forward",
     "flash_attn_varlen_func",
@@ -389,6 +407,8 @@ __all__ = [
     "mm",
     "mm_out",
     "mode",
+    "mul",
+    "mul_",
     "multinomial",
     "nanmedian",
     "nanmedian_dim",
@@ -431,6 +451,8 @@ __all__ = [
     "reflection_pad2d_out",
     "relu",
     "relu_",
+    "remainder",
+    "remainder_",
     "renorm",
     "renorm_",
     "repeat",
@@ -444,6 +466,8 @@ __all__ = [
     "router_gemm",
     "rsqrt",
     "rsqrt_",
+    "rsub_scalar",
+    "rsub_tensor",
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_forward",
     "scaled_grouped_mm",
@@ -476,6 +500,10 @@ __all__ = [
     "sub_",
     "subtract",
     "subtract_",
+    "sum",
+    "sum_dim",
+    "sum_dim_out",
+    "sum_out",
     "svd",
     "t_copy",
     "t_copy_out",

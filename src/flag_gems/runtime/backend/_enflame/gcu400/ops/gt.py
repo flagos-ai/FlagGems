@@ -69,6 +69,7 @@ the rows above were validated on the bool-out profile):
       CHUNK=131072 (interleaved loses 5/5 at 2^26/2^27 there).
 """
 
+import importlib
 import logging
 import time
 
@@ -77,9 +78,23 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.gt import gt_func, gt_func_scalar
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.comparison import check_comparison_write, comparison_backward
+from flag_gems.utils.kernel_utils import PreparedLaunch
 from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
 
+from .poisson__opt import (
+    _ZERO_BLOCK_LARGE,
+    _ZERO_BLOCK_SMALL,
+    _ZERO_NUM_WARPS_LARGE,
+    _ZERO_NUM_WARPS_SMALL,
+    _ZERO_SMALL_N,
+    _zeros_kernel,
+)
+
 logger = logging.getLogger(__name__)
+
+_COMMON_GT = importlib.import_module("flag_gems.ops.gt")
 
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _SMALL_N = 2**16
@@ -427,20 +442,6 @@ def gt_scalar(A, B):
     return out
 
 
-def _gt_check_inplace_leaf(A):
-    if not A.requires_grad:
-        return
-    if A.is_leaf:
-        raise RuntimeError(
-            "a leaf Variable that requires grad is being used in an in-place operation"
-        )
-    base = A._base
-    if base is not None and base.is_leaf and base.requires_grad:
-        raise RuntimeError(
-            "a view of a leaf Variable that requires grad is being used in an in-place operation"
-        )
-
-
 def _gt_write_inplace_tensor(A, B):
     # Strided receivers go through a contiguous staging buffer: the pointwise
     # block-pointer write-back can miscompute lanes of a strided out0. The
@@ -470,16 +471,70 @@ def _gt_write_inplace_scalar(A, B):
         A.data.copy_(staging)
 
 
-_ZERO_GRAD_CACHE = {}
+_ZERO_BACKWARD_PLANS = {}
+_ZERO_BACKWARD_MAX_PLANS = 256
 
 
-def _zero_grad(shape, dtype, device):
-    key = (tuple(shape), dtype, device)
-    zero = _ZERO_GRAD_CACHE.get(key)
-    if zero is None:
-        zero = torch.zeros(shape, dtype=dtype, device=device)
-        _ZERO_GRAD_CACHE[key] = zero
-    return zero
+def _zero_backward_plan(device, a_dtype, b_dtype, n_a, n_b):
+    key = (device, a_dtype, b_dtype, n_a, n_b)
+    plan = _ZERO_BACKWARD_PLANS.get(key)
+    if plan is None:
+        max_elems = max(n_a, n_b)
+        if max_elems <= _ZERO_SMALL_N:
+            block = _ZERO_BLOCK_SMALL
+            num_warps = _ZERO_NUM_WARPS_SMALL
+        else:
+            block = _ZERO_BLOCK_LARGE
+            num_warps = _ZERO_NUM_WARPS_LARGE
+        grid = min(triton.cdiv(max_elems, block), 24)
+        plan = PreparedLaunch(
+            _zeros_kernel,
+            grid,
+            (block, n_a % block == 0),
+            options={"num_warps": num_warps},
+        )
+        if len(_ZERO_BACKWARD_PLANS) >= _ZERO_BACKWARD_MAX_PLANS:
+            _ZERO_BACKWARD_PLANS.clear()
+        _ZERO_BACKWARD_PLANS[key] = plan
+    return plan
+
+
+def gt_backward_(grad_output, other_shape=None, *, other_dtype=None, need_self=True):
+    logger.debug("GEMS_ENFLAME_GCU400 GT_BACKWARD_")
+    device = grad_output.device
+    nx = grad_output.numel() if need_self else 0
+    ny = 0
+    if other_shape is not None:
+        ny = 1
+        for dim in other_shape:
+            ny *= dim
+    if max(nx, ny) > _INT32_SAFE_LIMIT - _ZERO_BLOCK_LARGE:
+        return comparison_backward(
+            grad_output, other_shape, other_dtype=other_dtype, need_self=need_self
+        )
+    dx = (
+        torch.empty_like(grad_output, memory_format=torch.contiguous_format)
+        if need_self
+        else None
+    )
+    dy = None
+    if other_shape is not None:
+        dy = torch.empty(
+            other_shape, device=device, dtype=other_dtype or grad_output.dtype
+        )
+    if nx or ny:
+        if dx is not None:
+            a, n_a = dx, nx
+        else:
+            a, n_a = dy, ny
+        if dy is not None and dx is not None:
+            b, n_b = dy, ny
+        else:
+            b, n_b = a, 0
+        plan = _zero_backward_plan(device, a.dtype, b.dtype, n_a, n_b)
+        with torch_device_fn.device(device):
+            plan(a, b, n_a, n_b)
+    return dx, dy
 
 
 class _GtInplaceTensor(torch.autograd.Function):
@@ -487,18 +542,20 @@ class _GtInplaceTensor(torch.autograd.Function):
     def forward(ctx, A, B):
         ctx.mark_dirty(A)
         _gt_write_inplace_tensor(A, B)
-        ctx.save_for_backward(B)
+        ctx.other_shape = B.shape if ctx.needs_input_grad[1] else None
+        ctx.other_dtype = B.dtype if ctx.needs_input_grad[1] else None
         return A
 
     @staticmethod
     def backward(ctx, grad_out):
-        (B,) = ctx.saved_tensors
-        grad_a = (
-            _zero_grad(grad_out.shape, grad_out.dtype, grad_out.device)
-            if grad_out is not None
-            else None
+        if grad_out is None:
+            return None, None
+        return _COMMON_GT.gt_backward_(
+            grad_out,
+            ctx.other_shape,
+            other_dtype=ctx.other_dtype,
+            need_self=ctx.needs_input_grad[0],
         )
-        return grad_a, _zero_grad(B.shape, B.dtype, B.device)
 
 
 class _GtInplaceScalar(torch.autograd.Function):
@@ -510,10 +567,14 @@ class _GtInplaceScalar(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
-        if grad_out is not None:
-            grad_a = _zero_grad(grad_out.shape, grad_out.dtype, grad_out.device)
-        else:
-            grad_a = None
+        if grad_out is None:
+            return None, None
+        grad_a, _ = _COMMON_GT.gt_backward_(
+            grad_out,
+            None,
+            other_dtype=None,
+            need_self=ctx.needs_input_grad[0],
+        )
         return grad_a, None
 
 
@@ -521,10 +582,8 @@ def gt_tensor_(A, B):
     logger.debug("GEMS_ENFLAME_GCU400 GT_TENSOR_")
     if A.device != B.device:
         B = B.to(A.device)
-    grad_enabled = torch.is_grad_enabled()
-    if grad_enabled:
-        _gt_check_inplace_leaf(A)
-    if grad_enabled and (A.requires_grad or B.requires_grad):
+    check_comparison_write(A, B)
+    if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
         return _GtInplaceTensor.apply(A, B)
     _gt_write_inplace_tensor(A, B)
     torch.autograd.graph.increment_version(A)
@@ -533,11 +592,11 @@ def gt_tensor_(A, B):
 
 def gt_scalar_(A, B):
     logger.debug("GEMS_ENFLAME_GCU400 GT_SCALAR_ ")
+    if isinstance(B, torch.Tensor):
+        B = B.item()
     B = wrap_scalar_to_dtype(B, A.dtype)
-    grad_enabled = torch.is_grad_enabled()
-    if grad_enabled:
-        _gt_check_inplace_leaf(A)
-    if grad_enabled and A.requires_grad:
+    check_comparison_write(A, B)
+    if torch.is_grad_enabled() and A.requires_grad:
         return _GtInplaceScalar.apply(A, B)
     _gt_write_inplace_scalar(A, B)
     torch.autograd.graph.increment_version(A)

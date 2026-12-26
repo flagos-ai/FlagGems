@@ -142,7 +142,7 @@ def select_copy(self: torch.Tensor, dim: int, index: int):
         # when ``dim == 0`` (the remaining strides are ``(..., 1)``); for any
         # other ``dim`` the slice keeps stride != 1, so use the strided gather.
         with torch_device_fn.device(self.device):
-            grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+            grid = (triton.cdiv(n_elements, _BLOCK_SIZE),)
             _select_copy_contig_kernel[grid](
                 self.select(dim, index),
                 out,
@@ -167,7 +167,7 @@ def select_copy(self: torch.Tensor, dim: int, index: int):
     slice_dims = slice_dims + [1] * (_MAX_RANK - len(slice_dims))
 
     with torch_device_fn.device(self.device):
-        grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+        grid = (triton.cdiv(n_elements, _BLOCK_SIZE),)
         _select_copy_strided_kernel[grid](
             self,
             out,
