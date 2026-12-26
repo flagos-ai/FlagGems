@@ -123,7 +123,7 @@ def var_kernel_2(
     # zero M2 instead of a rounding-error residue.
     ref = tl.sum(tl.where(offset == 0, average, 0.0), axis=0)
     mean = ref + tl.sum((average - ref) * count, axis=0) / tl.maximum(total_count, 1.0)
-    delta = average - mean
+    delta = tl.where(count > 0, average - mean, 0.0)
     nvar = tl.sum(acc + count * delta * delta, axis=0)
 
     var = nvar / tl.maximum(N - correction, 0.0)

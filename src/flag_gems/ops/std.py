@@ -39,7 +39,7 @@ def _std_map_kernel(X, Tmp_sum, Tmp_sum_sq, N, BLOCK_N: tl.constexpr):
     tl.store(Tmp_sum_sq + pid, sum_sq_val)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["correction"])
 def _std_reduce_kernel(
     Tmp_sum, Tmp_sum_sq, Out, N, correction, BLOCK_NUM, BLOCK_SIZE: tl.constexpr
 ):
@@ -65,7 +65,7 @@ def _std_reduce_kernel(
 
 
 @triton.autotune(configs=runtime.get_tuned_config("naive_reduction"), key=["M", "N"])
-@triton.jit
+@triton.jit(do_not_specialize=["correction"])
 def _std_fused_dim_kernel(
     X,
     Out,
@@ -166,7 +166,7 @@ def _std_dim_kernel_inner(
         mean = ref + tl.sum((mean_acc - ref) * count_acc, axis=0) / tl.maximum(
             total_count, 1.0
         )
-        delta = mean_acc - mean
+        delta = tl.where(count_acc > 0, mean_acc - mean, 0.0)
         m2 = tl.sum(m2_acc + count_acc * delta * delta, axis=0)
 
     denom = N - correction
@@ -227,7 +227,7 @@ def _std_dim_kernel_non_inner(
         mean = ref + tl.sum(
             (mean_acc - ref) * count_acc, axis=0, keep_dims=True
         ) / tl.maximum(total_count, 1.0)
-        delta = mean_acc - mean
+        delta = tl.where(count_acc > 0, mean_acc - mean, 0.0)
         m2 = tl.sum(m2_acc + count_acc * delta * delta, axis=0, keep_dims=True)
 
     denom = N - correction
