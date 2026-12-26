@@ -1,6 +1,7 @@
 import dataclasses
+import inspect
 import math
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from unittest.mock import patch
 
@@ -310,6 +311,58 @@ def reference_output(op, case, refs):
     return result
 
 
+@contextmanager
+def _check_gcu300_dense_inputs(inputs, strided):
+    # Observe the real provider output, not a separate pre-materialization
+    # fixture. Check after the actual operation so no device readback changes
+    # the order of its materialization and kernel launches.
+    if not strided or flag_gems.vendor_name != "enflame" or not inputs[1].numel():
+        yield False
+        return
+    vendor = flag_gems.runtime.backend.get_vendor_module("enflame")
+    if vendor.arch_version != 300:
+        yield False
+        return
+
+    module = inspect.getmodule(flag_gems.layer_norm_backward)
+    assert module is not None
+    assert module.__name__.split(".")[-3:] == ["gcu300", "ops", "layernorm"]
+    original = module._gcu300_dense_backward_operand
+    seen = []
+
+    def observe(tensor):
+        dense = original(tensor)
+        seen.append((tensor, dense))
+        return dense
+
+    with patch.object(module, "_gcu300_dense_backward_operand", observe):
+        yield True
+    assert len(seen) == 12  # all six operands, for both actual and repeat
+    args = (inputs[0], inputs[1], inputs[3], inputs[4], inputs[5], inputs[6])
+    for index, ((source, dense), expected) in enumerate(zip(seen, args * 2)):
+        if expected is None:
+            assert source is None and dense is None
+            continue
+        assert source is not None and dense is not None
+        # ATen dispatch may rewrap the Tensor, but must keep the supplied view.
+        assert source.device == expected.device and source.dtype == expected.dtype
+        assert source.shape == expected.shape and source.stride() == expected.stride()
+        assert source.storage_offset() == expected.storage_offset()
+        assert source.data_ptr() == expected.data_ptr()
+        assert source.is_neg() == expected.is_neg()
+        assert dense.device == source.device
+        assert dense.dtype == source.dtype
+        assert dense.shape == source.shape and dense.is_contiguous()
+        try:
+            utils.gems_assert_equal(
+                _cpu_physical_view(dense), _cpu_physical_view(source), equal_nan=True
+            )
+        except AssertionError as error:
+            raise AssertionError(
+                f"GCU300 layer norm internal materialization {index % 6} differs"
+            ) from error
+
+
 def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False):
     case = make_case(op, dtype, shape, strided, variant)
     differentiable = "direct" != "direct"
@@ -375,9 +428,25 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
             for a, b in zip(actual_grad, expected_grad):
                 assert_tree(a, b, case.reduction_size)
         else:
-            with recorder if record else torch.no_grad():
-                actual = case.call(not dispatch, *inputs, **case.kwargs)
+            with _check_gcu300_dense_inputs(inputs, strided) as observed:
+                with recorder if record else torch.no_grad():
+                    actual = case.call(not dispatch, *inputs, **case.kwargs)
+                    if observed:
+                        repeat = case.call(not dispatch, *inputs, **case.kwargs)
             assert_tree(actual, expected, case.reduction_size)
+            if observed:
+                assert len(actual) == len(repeat)
+                for got, again in zip(actual, repeat):
+                    if got is None:
+                        assert again is None
+                    else:
+                        assert again.device == got.device
+                        assert again.dtype == got.dtype and again.shape == got.shape
+                        utils.gems_assert_equal(
+                            _cpu_physical_view(got),
+                            _cpu_physical_view(again),
+                            equal_nan=True,
+                        )
         if record:
             assert FORBIDDEN.isdisjoint(recorder.names), recorder.names
 
