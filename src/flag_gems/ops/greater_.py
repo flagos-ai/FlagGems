@@ -504,7 +504,8 @@ def _emit(merged, s_base, o_base, cmp_tl, out_tl):
     uniform = o_lc == 0
 
     if not rows and s_lc == 1 and o_lc <= 1:
-        blk = _FLAT_BLOCK
+        # Native FP64 needs two registers per value. Bound the single-warp tile.
+        blk = 256 if cmp_tl == tl.float64 else _FLAT_BLOCK
         n = cols
         while blk > n:  # launch-bound sizes: exact tiles beat masked ones
             blk //= 2
@@ -633,8 +634,13 @@ def _f32_view(t):
         )
 
 
+def _uses_packed_fp64(t, cmp_dtype):
+    # Only GCU stores a float32 value in each logical float64 slot.
+    return cmp_dtype == torch.float64 and t.device.type == "gcu"
+
+
 def _dtypes(t, cmp_dtype):
-    if cmp_dtype == torch.float64:
+    if _uses_packed_fp64(t, cmp_dtype):
         return tl.float32, tl.float32
     return _cmp_tl_dtype(cmp_dtype), _tl_dtype(t.dtype)
 
@@ -685,6 +691,7 @@ def _run_tensor(t, other):
             raise RuntimeError(
                 "greater_: mixed float64 comparison is not supported by this " "backend"
             )
+    if _uses_packed_fp64(t, cmp_dtype):
         s_ptr = _f32_view(t)
         o_ptr = _f32_view(other)
     else:
@@ -745,7 +752,7 @@ def _run_scalar(t, other):
         return t
     merged = _collapse(t.shape, t.stride(), [0] * rank)
     launch = _emit(merged, s_off, 0, cmp_tl, out_tl)
-    if cmp_dtype == torch.float64:
+    if _uses_packed_fp64(t, cmp_dtype):
         val = torch.tensor(other, dtype=torch.float32, device=t.device)
 
         def call(tt, _launch=launch, _val=val):
