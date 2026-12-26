@@ -653,7 +653,10 @@ def _bn_bwd_contig_kernel(
     pid_b = tl.program_id(2)
 
     mean = tl.load(mean_ptr + chan).to(tl.float32)
-    inv_std = 1.0 / tl.sqrt(tl.load(var_ptr + chan).to(tl.float32) + eps)
+    if SAVED_INV_STD:
+        inv_std = tl.load(var_ptr + chan).to(tl.float32)
+    else:
+        inv_std = 1.0 / tl.sqrt(tl.load(var_ptr + chan).to(tl.float32) + eps)
     if HAS_WEIGHT:
         scale = tl.load(weight_ptr + chan).to(tl.float32) * inv_std
     else:
