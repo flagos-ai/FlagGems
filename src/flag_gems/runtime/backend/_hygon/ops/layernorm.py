@@ -24,7 +24,10 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
-from flag_gems.utils.normalization_helpers import dense_norm_backward_operand
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+)
 from flag_gems.utils.reduction_helpers import contiguous_cast
 
 logger = logging.getLogger(__name__)
@@ -484,9 +487,9 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     N = math.prod(normalized_shape)
     M = input.numel() // N
 
-    input = input.contiguous()
-    weight = None if weight is None else weight.contiguous()
-    bias = None if bias is None else bias.contiguous()
+    input = resolve_norm_operand(input).contiguous()
+    weight = None if weight is None else resolve_norm_operand(weight).contiguous()
+    bias = None if bias is None else resolve_norm_operand(bias).contiguous()
     y = torch.empty_like(input)
 
     # NOTE: when the input is half-precision(either float16 or bfloat16)
@@ -563,12 +566,12 @@ def layer_norm_backward(
 
     if output_mask is None:
         output_mask = (True, weight is not None, bias is not None)
-    grad_out = dense_norm_backward_operand(grad_out)
-    input = dense_norm_backward_operand(input)
-    mean = dense_norm_backward_operand(mean)
-    rstd = dense_norm_backward_operand(rstd)
-    weight = dense_norm_backward_operand(weight)
-    bias = dense_norm_backward_operand(bias)
+    grad_out = dense_norm_operand(grad_out)
+    input = dense_norm_operand(input)
+    mean = dense_norm_operand(mean)
+    rstd = dense_norm_operand(rstd)
+    weight = dense_norm_operand(weight)
+    bias = dense_norm_operand(bias)
 
     N = math.prod(normalized_shape)
     M = input.numel() // N

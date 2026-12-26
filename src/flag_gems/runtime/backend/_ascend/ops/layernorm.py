@@ -30,6 +30,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend.utils import CORE_NUM
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.libentry import LibEntry
+from flag_gems.utils.normalization_helpers import resolve_norm_operand
 from flag_gems.utils.reduction_helpers import fill_scalar_
 
 from .mm import _blockified
@@ -179,9 +180,9 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     if N > 4096 and not is_fixed_stream:
         return common_layer_norm(input, normalized_shape, weight, bias, eps)
 
-    input = input.contiguous()
-    weight = None if weight is None else weight.contiguous()
-    bias = None if bias is None else bias.contiguous()
+    input = resolve_norm_operand(input).contiguous()
+    weight = None if weight is None else resolve_norm_operand(weight).contiguous()
+    bias = None if bias is None else resolve_norm_operand(bias).contiguous()
     y = torch.empty_like(input)
 
     # Statistics saved for backward use the input dtype, matching the common path.

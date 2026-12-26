@@ -26,6 +26,7 @@ from flag_gems.ops.layernorm import (
 )
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.normalization_helpers import resolve_norm_operand
 
 logger = logging.getLogger(__name__)
 PERSISTENT_WIDTH_LIMIT = 16384
@@ -95,9 +96,9 @@ def layer_norm(
     width = math.prod(normalized_shape)
     rows = input.numel() // width
 
-    input = input.contiguous()
-    weight = None if weight is None else weight.contiguous()
-    bias = None if bias is None else bias.contiguous()
+    input = resolve_norm_operand(input).contiguous()
+    weight = None if weight is None else resolve_norm_operand(weight).contiguous()
+    bias = None if bias is None else resolve_norm_operand(bias).contiguous()
     output = torch.empty_like(input)
     # Native LayerNorm exposes FP32 statistics for half-precision inputs.
     mean = torch.empty(rows, dtype=torch.float32, device=input.device)

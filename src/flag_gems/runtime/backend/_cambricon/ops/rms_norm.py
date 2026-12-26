@@ -22,7 +22,11 @@ import triton.language as tl
 from flag_gems.ops.rms_norm import rms_norm as default_rms_norm
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils.normalization_helpers import rms_norm_parameters
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+    rms_norm_parameters,
+)
 
 from ..utils import MAX_GRID_SIZE_X
 
@@ -45,8 +49,8 @@ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
     N = math.prod(normalized_shape)
 
     BLOCK_SIZE = N  # triton.next_power_of_2(N)
-    x = x.contiguous()
-    weight = weight.contiguous()
+    x = resolve_norm_operand(x).contiguous()
+    weight = resolve_norm_operand(weight).contiguous()
     y = torch.empty_like(x)
     inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
     grid = (min(M, MAX_GRID_SIZE_X // 4),)
@@ -70,8 +74,10 @@ def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
 
     # BLOCK_SIZE = triton.next_power_of_2(N)
     BLOCK_SIZE = N
-    x = x.contiguous()
-    weight = weight.contiguous()
+    inv_rms = dense_norm_operand(inv_rms)
+    dy = dense_norm_operand(dy)
+    x = resolve_norm_operand(x).contiguous()
+    weight = resolve_norm_operand(weight).contiguous()
     dx = torch.empty_like(x)
     grid = (min(M, MAX_GRID_SIZE_X // 4),)
     with torch_device_fn.device(x.device):

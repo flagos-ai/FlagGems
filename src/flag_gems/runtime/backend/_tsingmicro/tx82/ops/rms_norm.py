@@ -23,7 +23,11 @@ from flag_gems.ops.rms_norm import rms_norm as default_rms_norm
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as tle
-from flag_gems.utils.normalization_helpers import rms_norm_parameters
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+    rms_norm_parameters,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -359,6 +363,8 @@ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
     N = math.prod(normalized_shape)
 
     # Flatten batch dims → (M, N) so the kernel sees a 2D layout.
+    x = resolve_norm_operand(x)
+    weight = dense_norm_operand(weight)
     x_2d = x.reshape(M, N)
     # Use empty_strided to preserve x's strides in the output tensor.
     # torch.empty_like does NOT preserve strides on all PyTorch versions,
@@ -389,9 +395,10 @@ def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
 
-    x = x.contiguous()
-    dy = dy.contiguous()
-    weight = weight.contiguous()
+    inv_rms = dense_norm_operand(inv_rms)
+    x = resolve_norm_operand(x).contiguous()
+    dy = resolve_norm_operand(dy).contiguous()
+    weight = resolve_norm_operand(weight).contiguous()
     dx = torch.empty_like(x)
 
     # Fused dX+dW: per-row 1D loads with axis=0 reduction.

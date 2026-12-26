@@ -20,6 +20,10 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.contiguous import contiguous as _gems_contiguous
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+)
 
 """Bounded compiled-code cache using public Triton launchers.
 
@@ -302,10 +306,12 @@ def _fused_rms_norm_backward(
     do_dw = bool(output_mask[1]) and has_w
     if not do_dx and (not do_dw):
         return (None, None)
-    x = input
+    rstd = dense_norm_operand(rstd)
+    weight = dense_norm_operand(weight)
+    x = resolve_norm_operand(input)
     if not x.is_contiguous():
         x = _gems_contiguous(x)
-    dy = grad_out
+    dy = resolve_norm_operand(grad_out)
     if not dy.is_contiguous():
         dy = _gems_contiguous(dy)
     ns = tuple((int(v) for v in normalized_shape))

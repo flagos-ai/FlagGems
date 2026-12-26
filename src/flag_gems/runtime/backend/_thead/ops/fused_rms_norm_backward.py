@@ -20,6 +20,11 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+)
+
 logger = logging.getLogger(__name__)
 
 _TILE_MAX = 8192  # max BLOCK_M * BLOCK_N for the single-pass fused kernel
@@ -330,6 +335,10 @@ def _fused_rms_norm_backward(
     if need_dw and weight is None:
         raise RuntimeError("weight gradient requested without a weight tensor")
 
+    input = resolve_norm_operand(input)
+    grad_out = resolve_norm_operand(grad_out)
+    rstd = dense_norm_operand(rstd)
+    weight = dense_norm_operand(weight)
     nshape = [int(s) for s in normalized_shape]
     rank = len(nshape)
     N = 1

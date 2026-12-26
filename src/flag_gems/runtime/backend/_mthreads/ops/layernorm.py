@@ -32,6 +32,7 @@ from flag_gems.ops.layernorm import (
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.normalization_helpers import resolve_norm_operand
 
 logger = logging.getLogger(__name__)
 
@@ -266,11 +267,11 @@ def layer_norm_backward(
             grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
         )
 
-    grad_out = grad_out.contiguous()
-    input = input.contiguous()
-    mean = mean.contiguous()
-    rstd = rstd.contiguous()
-    weight = None if weight is None else weight.contiguous()
+    grad_out = resolve_norm_operand(grad_out).contiguous()
+    input = resolve_norm_operand(input).contiguous()
+    mean = resolve_norm_operand(mean).contiguous()
+    rstd = resolve_norm_operand(rstd).contiguous()
+    weight = None if weight is None else resolve_norm_operand(weight).contiguous()
     bias = None if bias is None else bias.contiguous()
 
     # Match LayerNorm semantics when normalized_shape covers only an input suffix.

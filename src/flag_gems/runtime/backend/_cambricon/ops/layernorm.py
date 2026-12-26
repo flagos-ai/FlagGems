@@ -22,6 +22,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.normalization_helpers import resolve_norm_operand
 from flag_gems.utils.type_utils import get_accumulator_dtype
 
 from ..utils import TOTAL_CORE_NUM
@@ -511,11 +512,11 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
 
     N = math.prod(normalized_shape)
     M = input.numel() // N
-    input = input.contiguous()
+    input = resolve_norm_operand(input).contiguous()
     if weight is not None:
-        weight = weight.contiguous()
+        weight = resolve_norm_operand(weight).contiguous()
     if bias is not None:
-        bias = bias.contiguous()
+        bias = resolve_norm_operand(bias).contiguous()
     y = torch.empty_like(input)
     acc_type = get_accumulator_dtype(input.dtype)
     mean = torch.empty(M, dtype=acc_type, device=input.device)
@@ -554,11 +555,11 @@ def layer_norm_backward(
         )
     if output_mask is None:
         output_mask = (True, weight is not None, bias is not None)
-    grad_out = grad_out.contiguous()
-    input = input.contiguous()
-    mean = mean.contiguous()
-    rstd = rstd.contiguous()
-    weight = None if weight is None else weight.contiguous()
+    grad_out = resolve_norm_operand(grad_out).contiguous()
+    input = resolve_norm_operand(input).contiguous()
+    mean = resolve_norm_operand(mean).contiguous()
+    rstd = resolve_norm_operand(rstd).contiguous()
+    weight = None if weight is None else resolve_norm_operand(weight).contiguous()
     bias = None if bias is None else bias.contiguous()
 
     N = math.prod(normalized_shape)

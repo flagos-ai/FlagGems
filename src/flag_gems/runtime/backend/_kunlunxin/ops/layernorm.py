@@ -8,6 +8,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.normalization_helpers import resolve_norm_operand
 from flag_gems.utils.reduction_helpers import fill_scalar_
 
 logger = logging.getLogger(__name__)
@@ -899,9 +900,9 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     N = math.prod(normalized_shape)
     M = input.numel() // N if N else math.prod(input.shape[: -len(normalized_shape)])
 
-    input = input.contiguous()
-    weight = None if weight is None else weight.contiguous()
-    bias = None if bias is None else bias.contiguous()
+    input = resolve_norm_operand(input).contiguous()
+    weight = None if weight is None else resolve_norm_operand(weight).contiguous()
+    bias = None if bias is None else resolve_norm_operand(bias).contiguous()
     if input.dtype in (torch.float16, torch.bfloat16):
         stats_dtype = input.dtype
     else:
@@ -1174,6 +1175,7 @@ def layer_norm_backward(
     # These tiny shapes are host-bound: every redundant dispatched op on the
     # wrapper is pure overhead. Only call .contiguous() when actually needed.
     def _cont(t):
+        t = resolve_norm_operand(t)
         return t if (t is None or t.is_contiguous()) else t.contiguous()
 
     grad_out = _cont(grad_out)

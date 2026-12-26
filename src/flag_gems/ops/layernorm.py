@@ -24,7 +24,11 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
-from flag_gems.utils.reduction_helpers import contiguous_cast, fill_scalar_
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+)
+from flag_gems.utils.reduction_helpers import fill_scalar_
 
 logger = logging.getLogger(__name__)
 
@@ -678,9 +682,9 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     N = math.prod(normalized_shape)
     M = math.prod(input.shape[: -len(normalized_shape)])
 
-    input = contiguous_cast(input)
-    weight = None if weight is None else contiguous_cast(weight)
-    bias = None if bias is None else contiguous_cast(bias)
+    input = dense_norm_operand(input)
+    weight = dense_norm_operand(weight)
+    bias = dense_norm_operand(bias)
     y = torch.empty_like(input)
 
     # NOTE: ATen keeps these statistics in the accumulation dtype, which is
@@ -757,6 +761,13 @@ def layer_norm_backward(
 ):
     logger.debug("GEMS LAYERNORM_BACKWARD")
 
+    # Resolve the lazy sign before the existing layout conversion. Avoid
+    # routing ordinary pitched rows through a generic pointwise copy.
+    grad_out = resolve_norm_operand(grad_out)
+    input = resolve_norm_operand(input)
+    mean = resolve_norm_operand(mean)
+    rstd = resolve_norm_operand(rstd)
+    weight = resolve_norm_operand(weight)
     grad_out = grad_out if grad_out.is_contiguous() else grad_out.contiguous()
     input = input if input.is_contiguous() else input.contiguous()
     mean = mean if mean.is_contiguous() else mean.contiguous()
