@@ -48,4 +48,8 @@ else
 fi
 BACKEND="$BACKEND" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
   python3 tools/enforce_pinned_compiler.py "$BACKEND"
-if [[ "$vendor" != hygon ]]; then pip install ".[test]"; fi
+case "$vendor" in
+  kunlunxin) pip install ".[test]" filelock ;;
+  hygon) ;;
+  *) pip install ".[test]" ;;
+esac

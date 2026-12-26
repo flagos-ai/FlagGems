@@ -39,13 +39,15 @@ def _native_dense_backward_reference(
 ):
     """Native aten::_embedding_bag_dense_backward oracle.
 
-    On Ascend the native op falls back to the CPU kernel, whose float16 /
-    bfloat16 path accumulates in reduced precision and differs by several
-    low-precision ulps from the CUDA fp32-opmath kernel that FlagGems mirrors.
-    Evaluate the reference on CPU in fp32 opmath and cast the result back to
-    ``dtype``; other backends keep the native device reference.
+    On Ascend (and on Kunlunxin XPU, where the native op also runs the CPU
+    kernel) the float16 / bfloat16 path accumulates in reduced precision and
+    differs by several low-precision ulps from the CUDA fp32-opmath kernel that
+    FlagGems mirrors; the CPU bfloat16 path additionally reorders samples with
+    std::sort, so no fixed-order kernel can match it bit for bit.  Evaluate the
+    reference on CPU in fp32 opmath and cast the result back to ``dtype``;
+    other backends keep the native device reference.
     """
-    if flag_gems.vendor_name == "ascend":
+    if flag_gems.vendor_name in ("ascend", "kunlunxin"):
         ref = torch.ops.aten._embedding_bag_dense_backward(
             grad.cpu().float(),
             indices.cpu(),
