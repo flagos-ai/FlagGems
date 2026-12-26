@@ -15,9 +15,9 @@
 
 ATen has no ``aten::clone_backward`` schema: ``clone`` is a pure copy whose VJP
 is the identity, implemented by the C++ ``CopyBackwards`` node. FlagGems keeps
-the same contract in ``_CloneFunction.backward`` (``flag_gems.ops.clone``), so
-these tests drive the full autograd chain -- forward through ``flag_gems.clone``,
-then ``torch.autograd.grad`` -- instead of calling a standalone backward helper.
+the same contract in ``flag_gems.clone_backward``, which ``_CloneFunction.backward``
+applies, so these tests drive the full autograd chain -- forward through
+``flag_gems.clone``, then ``torch.autograd.grad`` -- rather than the helper alone.
 """
 
 import pytest
@@ -218,3 +218,11 @@ def test_clone_backward_is_an_identity_pass_through():
     assert ref_in_grad.untyped_storage().data_ptr() == (
         out_grad.untyped_storage().data_ptr()
     )
+
+
+@pytest.mark.clone_backward
+def test_clone_backward_export_is_the_identity():
+    """``flag_gems.clone_backward`` hands the upstream gradient back untouched."""
+    grad = torch.randn((4, 8), dtype=torch.float32, device=flag_gems.device)
+
+    assert flag_gems.clone_backward(grad) is grad

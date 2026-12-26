@@ -751,7 +751,7 @@ from flag_gems.ops.clamp_max import clamp_max, clamp_max_  # noqa: F401
 from flag_gems.ops.clamp_max_backward import clamp_max_backward
 from flag_gems.ops.clamp_min_backward import clamp_min_backward
 from flag_gems.ops.clip import clip, clip_
-from flag_gems.ops.clone import clone
+from flag_gems.ops.clone import clone, clone_backward
 from flag_gems.ops.coalesce import coalesce
 from flag_gems.ops.col2im import col2im
 from flag_gems.ops.col2im_backward import col2im_backward
@@ -2690,6 +2690,7 @@ __all__ = [
     "clip",
     "clip_",
     "clone",
+    "clone_backward",
     "coalesce",
     "col2im",
     "col2im_backward",

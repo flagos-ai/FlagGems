@@ -86,6 +86,17 @@ def _clone_kernel(
         tl.store(dst_ptr + offsets, vals, mask=mask)
 
 
+def clone_backward(grad_output: torch.Tensor) -> torch.Tensor:
+    """The gradient of ``clone`` with respect to its input: ``grad_output`` itself.
+
+    ``clone`` is a pure copy, so its VJP is the identity. Like ATen's
+    ``CopyBackwards`` node, this hands the upstream gradient through without
+    a copy or a kernel launch.
+    """
+    logger.debug("GEMS CLONE_BACKWARD")
+    return grad_output
+
+
 class _CloneFunction(torch.autograd.Function):
     """Autograd node for ``clone``.
 
@@ -105,10 +116,11 @@ class _CloneFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
-        # Identity VJP: upstream gradients reuse ``grad_out``'s storage, the
-        # same aliasing ``CopyBackwards`` produces. The autograd engine clones
-        # on accumulation into ``.grad``, so no copy is needed here.
-        return grad_out, None
+        # The identity VJP of ``clone_backward`` lets upstream gradients reuse
+        # ``grad_out``'s storage, the same aliasing ``CopyBackwards`` produces.
+        # The autograd engine clones on accumulation into ``.grad``, so no copy
+        # is needed here.
+        return clone_backward(grad_out), None
 
 
 def _allocate_preserve_format(inp: torch.Tensor) -> torch.Tensor:
