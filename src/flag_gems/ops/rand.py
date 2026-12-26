@@ -30,6 +30,20 @@ logger = logging.getLogger(__name__)
 device_ = device
 
 
+@triton.jit
+def _uint_to_uniform_float_for_dtype(x, dtype: tl.constexpr):
+    # A significand-sized integer grid stays below one after the output cast.
+    # Mask off sign extension before converting the signed value to float.
+    if dtype == tl.float16:
+        bits = (x.to(tl.int32, bitcast=True) >> 21) & 2047
+        return bits.to(tl.float32) * (1.0 / 2048.0)
+    elif dtype == tl.bfloat16:
+        bits = (x.to(tl.int32, bitcast=True) >> 24) & 255
+        return bits.to(tl.float32) * (1.0 / 256.0)
+    else:
+        return uint_to_uniform_float(x)
+
+
 @triton.heuristics(runtime.get_heuristic_config("rand"))
 @triton.jit(do_not_specialize=["philox_seed", "philox_offset"])
 def rand_kernel(
@@ -47,10 +61,10 @@ def rand_kernel(
     c0 += i4
     _O = c0 * 0
     r0, r1, r2, r3 = tl.philox(philox_seed, c0, c1, _O, _O)
-    r0 = uint_to_uniform_float(r0)
-    r1 = uint_to_uniform_float(r1)
-    r2 = uint_to_uniform_float(r2)
-    r3 = uint_to_uniform_float(r3)
+    r0 = _uint_to_uniform_float_for_dtype(r0, out_ptr.dtype.element_ty)
+    r1 = _uint_to_uniform_float_for_dtype(r1, out_ptr.dtype.element_ty)
+    r2 = _uint_to_uniform_float_for_dtype(r2, out_ptr.dtype.element_ty)
+    r3 = _uint_to_uniform_float_for_dtype(r3, out_ptr.dtype.element_ty)
     off_0 = tl.program_id(0) * BLOCK * 4 + tl.arange(0, BLOCK)
     off_1 = off_0 + BLOCK
     off_2 = off_1 + BLOCK
@@ -77,7 +91,8 @@ def rand(size, *, dtype=None, layout=None, device=None, pin_memory=None):
     # (TODO) Using Triton autotuner makes kernel parameters opaque to the caller,
     # hence we cannot obtain the per thread offset as in Pytorch.
     increment = triton.cdiv(N, UNROLL)
-    philox_seed, philox_offset = philox_backend_seed_offset(increment)
-    with torch_device_fn.device(device):
-        rand_kernel[grid_fn](out, N, philox_seed, philox_offset)
+    with torch_device_fn.device(out.device.index):
+        philox_seed, philox_offset = philox_backend_seed_offset(increment)
+        if N:
+            rand_kernel[grid_fn](out, N, philox_seed, philox_offset)
     return out
