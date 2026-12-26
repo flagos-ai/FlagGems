@@ -1718,7 +1718,17 @@ _FULL_CONFIG = (
     ),
     ("conv1d", conv1d),
     ("conv1d.padding", conv1d),
-    ("conv2d", conv2d),
+    (
+        "conv2d",
+        conv2d,
+        lambda: True,
+        (
+            ("PrivateUse1",)
+            if vendor_name == "hygon"
+            and torch._C._get_privateuse1_backend_name() == "flagos"
+            else ()
+        ),
+    ),
     ("conv2d.padding", conv2d),
     ("conv3d", conv3d),
     ("conv3d.padding", conv3d),

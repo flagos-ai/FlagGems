@@ -428,7 +428,24 @@ class Conv2d(torch.autograd.Function):
         # (Auto-Adjusted Block Size) shrinks BLOCK_CI to next_power_of_2(weight_c)
         # which violates the K >= 16 constraint. Pad input/weight channels to 16.
         _MIN_DOT_K = 16
-        if weight_c < _MIN_DOT_K:
+        ordered_patch = (
+            runtime.device.vendor_name == "hygon"
+            and input.dtype == weight.dtype == torch.bfloat16
+            and (bias is None or bias.dtype == torch.bfloat16)
+            and groups == 1
+            and weight_c == 3
+            and (stride_height, stride_width) == (weight_height, weight_width)
+            and padding_height == padding_width == 0
+            and dilation_height == dilation_width == 1
+            and input.is_contiguous()
+            and weight.is_contiguous()
+            and in_n > 0
+            and out_c > 0
+            and 0 < weight_height <= input_height
+            and 0 < weight_width <= input_width
+            and max(input.numel(), weight.numel()) < 2**31
+        )
+        if weight_c < _MIN_DOT_K and not ordered_patch:
             pad_c = _MIN_DOT_K - weight_c
             if groups == 1:
                 # Simple case: pad channel dim at the end
@@ -472,36 +489,43 @@ class Conv2d(torch.autograd.Function):
             groups,
         )
 
-        if bias is None:
-            bias_pointer = torch.zeros(out_c, device=input.device, dtype=output_dtype)
+        if ordered_patch:
+            from flag_gems.runtime.backend._hygon.ops.patch_conv import patch_conv2d
+
+            patch_conv2d(input, weight, bias, output)
         else:
-            bias_pointer = bias
-        conv2d_forward_kernel[grid](
-            input,
-            weight,
-            output,
-            bias_pointer,
-            in_n,
-            input_height,
-            input_width,
-            out_c,
-            out_height,
-            out_width,
-            *input.stride(),
-            *weight.stride(),
-            *output.stride(),
-            weight_c,
-            weight_height,
-            weight_width,
-            stride_height,
-            stride_width,
-            padding_height,
-            padding_width,
-            dilation_height,
-            dilation_width,
-            groups=groups,
-            ACCUM_DTYPE=accum_dtype,
-        )
+            if bias is None:
+                bias_pointer = torch.zeros(
+                    out_c, device=input.device, dtype=output_dtype
+                )
+            else:
+                bias_pointer = bias
+            conv2d_forward_kernel[grid](
+                input,
+                weight,
+                output,
+                bias_pointer,
+                in_n,
+                input_height,
+                input_width,
+                out_c,
+                out_height,
+                out_width,
+                *input.stride(),
+                *weight.stride(),
+                *output.stride(),
+                weight_c,
+                weight_height,
+                weight_width,
+                stride_height,
+                stride_width,
+                padding_height,
+                padding_width,
+                dilation_height,
+                dilation_width,
+                groups=groups,
+                ACCUM_DTYPE=accum_dtype,
+            )
 
         # Save ORIGINAL (unpadded) tensors for backward
         ctx.save_for_backward(orig_weight, orig_input, bias)
