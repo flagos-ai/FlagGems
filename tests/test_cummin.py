@@ -94,3 +94,67 @@ def test_cummin_with_nan(shape, dtype, nan_ratio):
         res_out[0], ref_out.values, dtype, reduce_dim=shape[dim], equal_nan=True
     )
     utils.gems_assert_equal(res_out[1], ref_out.indices)
+
+
+@pytest.mark.cummin
+@pytest.mark.skipif(
+    flag_gems.cummin.__module__ != "flag_gems.ops.cummin",
+    reason="Regression targets the generic cummin wrapper",
+)
+@pytest.mark.parametrize(
+    "shape,dim",
+    [
+        ((0,), 0),
+        ((2, 0), 1),
+        ((2, 0), -1),
+        ((0, 3), 0),
+        ((0, 3), 1),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int32, torch.bool])
+def test_cummin_empty(shape, dim, dtype, caplog):
+    inp = torch.empty(shape, dtype=dtype, device=flag_gems.device)
+    ref_out = torch.cummin(utils.to_reference(inp), dim=dim)
+
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.cummin)):
+        res_values, res_indices = flag_gems.cummin(inp, dim=dim)
+    assert f"{utils.gems_log_prefix(flag_gems.cummin)} CUMMIN" in caplog.text
+
+    assert res_values.shape == ref_out.values.shape
+    assert res_values.dtype == inp.dtype
+    assert res_indices.shape == ref_out.indices.shape
+    assert res_indices.dtype == torch.int64
+    utils.gems_assert_equal(res_values, ref_out.values)
+    utils.gems_assert_equal(res_indices, ref_out.indices)
+
+
+@pytest.mark.cummin
+@pytest.mark.skipif(
+    flag_gems.cummin.__module__ != "flag_gems.ops.cummin",
+    reason="Regression targets the generic cummin wrapper",
+)
+@pytest.mark.parametrize(
+    "shape,dim",
+    [
+        ((8,), 0),
+        ((2048,), 0),
+        ((3, 4), 1),
+        ((3, 4), -1),
+        ((2, 17, 4), 1),
+        ((32, 17, 4), 1),
+    ],
+)
+def test_cummin_bool(shape, dim, caplog):
+    inp = torch.randint(0, 2, shape, device=flag_gems.device).bool()
+    ref_out = torch.cummin(utils.to_reference(inp), dim=dim)
+
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.cummin)):
+        res_values, res_indices = flag_gems.cummin(inp, dim=dim)
+    assert f"{utils.gems_log_prefix(flag_gems.cummin)} CUMMIN" in caplog.text
+
+    assert res_values.dtype == torch.bool
+    assert res_indices.dtype == torch.int64
+    assert res_values.shape == ref_out.values.shape
+    assert res_indices.shape == ref_out.indices.shape
+    utils.gems_assert_equal(res_values, ref_out.values)
+    utils.gems_assert_equal(res_indices, ref_out.indices)
