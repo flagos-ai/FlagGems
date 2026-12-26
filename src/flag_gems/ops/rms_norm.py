@@ -101,7 +101,7 @@ def rms_norm_loop_kernel(
     acc = tl.zeros((TILE_N,), dtype=tl.float32)
     num_steps = tl.cdiv(N, TILE_N)
 
-    for step in range(0, num_steps - 1):
+    for step in range(num_steps - 1):
         start_n = step * TILE_N
         n_offsets = start_n + tl.arange(0, TILE_N)
         x = tl.load(in_ptr + pid * N + n_offsets).to(tl.float32)
@@ -345,6 +345,72 @@ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
     return y, inv_rms
 
 
+@libentry()
+@triton.jit(do_not_specialize=["eps"])
+def rms_norm_grad_fused_persistent_kernel(
+    X,
+    DY,
+    INV_RMS,
+    DX,
+    DW_PARTIAL,
+    W,
+    x_stride_r,
+    dy_stride_r,
+    dx_stride_r,
+    M,
+    N,
+    eps,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Fused persistent RMSNorm backward: computes dx and accumulates partial dw
+    per program in a single pass over X and DY, loading W once into registers."""
+    pid = tl.program_id(0).to(tl.int64)
+    num_progs = tl.num_programs(0).to(tl.int64)
+
+    cols = tl.arange(0, BLOCK_SIZE)
+    mask = cols < N
+
+    w = tl.load(W + cols, mask=mask, other=0.0).to(tl.float32)
+    dw_acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+
+    inv_n = 1.0 / N
+    row = pid
+    while row < M:
+        x = tl.load(X + row * x_stride_r + cols, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(DY + row * dy_stride_r + cols, mask=mask, other=0.0).to(tl.float32)
+        inv_rms = tl.load(INV_RMS + row).to(tl.float32)
+
+        normalized = x * inv_rms
+        dw_acc += normalized * dy
+
+        wdy = dy * w
+        row_sum = tl.sum(normalized * wdy, axis=0)
+        dx = (wdy - (normalized * inv_n) * row_sum) * inv_rms
+        tl.store(DX + row * dx_stride_r + cols, dx, mask=mask)
+
+        row += num_progs
+
+    tl.store(DW_PARTIAL + pid * N + cols, dw_acc, mask=mask)
+
+
+@libentry()
+@triton.jit
+def rms_norm_grad_dw_reduce_kernel(
+    DW_PARTIAL,
+    DW,
+    num_progs,
+    N,
+    BLOCK_N: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    cols = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = cols < N
+    acc = tl.zeros([BLOCK_N], dtype=tl.float32)
+    for row in range(0, num_progs):
+        acc += tl.load(DW_PARTIAL + row * N + cols, mask=mask, other=0.0)
+    tl.store(DW + cols, acc, mask=mask)
+
+
 def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
     logger.debug("GEMS RMS_NORM_BACKWARD")
     dim = x.ndim - len(normalized_shape)
@@ -353,22 +419,68 @@ def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
 
     x = x.contiguous()
     dy = dy.contiguous()
+    inv_rms = inv_rms.contiguous()
     weight = weight.contiguous()
     dx = torch.empty_like(x)
+
     if M == 0:
         return dx, torch.zeros_like(weight)
 
     with torch_device_fn.device(x.device):
-        if N <= 4096:
+        if N <= 8192:
             BLOCK_SIZE = triton.next_power_of_2(N)
-            rms_norm_grad_dx_kernel[M,](
-                x, dy, inv_rms, dx, weight, N, 1, N, 1, N, eps, BLOCK_SIZE
+            # Launch a persistent grid sized to saturate SMs while keeping the
+            # partial dW reduction buffer compact (num_progs x N instead of (M/16) x N).
+            props = torch_device_fn.get_device_properties(x.device)
+            sm_count = getattr(props, "multi_processor_count", 128)
+            if BLOCK_SIZE <= 256:
+                num_warps = 2
+                blocks_per_sm = 2
+            elif BLOCK_SIZE <= 1024:
+                num_warps = 4
+                blocks_per_sm = 2
+            elif BLOCK_SIZE <= 4096:
+                num_warps = 8
+                blocks_per_sm = 2
+            else:
+                num_warps = 16
+                blocks_per_sm = 1
+            num_progs = min(M, max(1, sm_count * blocks_per_sm))
+            partial_dw = torch.empty(
+                (num_progs, N), dtype=torch.float32, device=x.device
             )
-        else:
-            BLOCK_SIZE = 1024
-            rms_norm_grad_dx_loop_kernel[M,](
-                x, dy, inv_rms, dx, weight, N, 1, N, 1, N, eps, BLOCK_SIZE
+            rms_norm_grad_fused_persistent_kernel[num_progs,](
+                x,
+                dy,
+                inv_rms,
+                dx,
+                partial_dw,
+                weight,
+                N,
+                N,
+                N,
+                M,
+                N,
+                eps,
+                BLOCK_SIZE=BLOCK_SIZE,
+                num_warps=num_warps,
             )
+            dw = torch.empty(N, dtype=weight.dtype, device=weight.device)
+            REDUCE_BLOCK_N = min(1024, triton.next_power_of_2(N))
+            rms_norm_grad_dw_reduce_kernel[(triton.cdiv(N, REDUCE_BLOCK_N),)](
+                partial_dw,
+                dw,
+                num_progs,
+                N,
+                BLOCK_N=REDUCE_BLOCK_N,
+            )
+            dw = dw.reshape(weight.shape)
+            return dx, dw
+
+        BLOCK_SIZE = 2048
+        rms_norm_grad_dx_loop_kernel[M,](
+            x, dy, inv_rms, dx, weight, N, 1, N, 1, N, eps, BLOCK_SIZE
+        )
 
     ROW_BLOCK_SIZE = 16
     COL_BLOCK_SIZE = 256
@@ -394,11 +506,16 @@ def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
             ROW_BLOCK_SIZE,
             COL_BLOCK_SIZE,
         )
-        dw = (
-            torch.sum(partial_buffer, dim=0, dtype=torch.float32)
-            .to(x.dtype)
-            .reshape(-1)
+        dw = torch.empty(N, dtype=weight.dtype, device=weight.device)
+        REDUCE_BLOCK_N = min(1024, triton.next_power_of_2(N))
+        rms_norm_grad_dw_reduce_kernel[(triton.cdiv(N, REDUCE_BLOCK_N),)](
+            partial_buffer,
+            dw,
+            row_block_num,
+            N,
+            BLOCK_N=REDUCE_BLOCK_N,
         )
+        dw = dw.reshape(weight.shape)
 
     return dx, dw
 
