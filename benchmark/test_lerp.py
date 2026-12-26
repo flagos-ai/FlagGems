@@ -36,6 +36,7 @@ def lerp_input_fn(shape, dtype, device):
     yield {"input": input, "end": end, "weight": weight},
 
 
+@pytest.mark.lerp
 @pytest.mark.lerp_tensor
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -51,6 +52,7 @@ def test_lerp_tensor():
     bench.run()
 
 
+@pytest.mark.lerp_
 @pytest.mark.lerp_tensor_
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -72,6 +74,7 @@ def lerp_scalar_input_fn(shape, dtype, device):
     yield {"input": input, "end": end, "weight": 0.5},
 
 
+@pytest.mark.lerp
 @pytest.mark.lerp_scalar
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -86,6 +89,7 @@ def test_lerp_scalar():
     bench.run()
 
 
+@pytest.mark.lerp_
 @pytest.mark.lerp_scalar_
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
