@@ -320,7 +320,11 @@ def per_token_group_quant_fp8(
                 num_warps=num_warps,
                 num_stages=1,
             )
-    elif groups_per_program > 1:
+    elif groups_per_program > 1 or runtime.device.vendor_name == "metax":
+        # MACA's scalar full-vector reduction in the 1-D kernel returns the
+        # wrong absmax for BLOCK >= 512 (the subnormal fp32 scale saturates
+        # the output); the 2-D axis-1 reduction stays correct even for
+        # NGROUPS == 1.
         kernel = _per_token_group_quant_fp8_vec
         kernel[grid](
             x,

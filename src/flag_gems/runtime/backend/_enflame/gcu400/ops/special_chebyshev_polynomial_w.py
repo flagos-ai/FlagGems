@@ -81,6 +81,7 @@ def _w_flat_kernel(
     degree,
     N_MODE: tl.constexpr,
     BLOCK: tl.constexpr,
+    CAST_F32: tl.constexpr,
 ):
     pid = tl.program_id(0)
     step = tl.num_programs(0) * BLOCK
@@ -91,7 +92,9 @@ def _w_flat_kernel(
     for c in range(0, nchunk):
         offs = start0 + c * step + rng
         mask = offs < numel
-        x = tl.load(X + offs, mask=mask, other=0.0)
+        x = tl.load(X + offs, mask=mask, other=0)
+        if CAST_F32:
+            x = x.to(tl.float32)
         # 0 and 2 are broadcast as scalar constants, keeping only vector 1 needed by the recurrence initial value.
         zero = 0.0
         one = tl.full((BLOCK,), 1.0, x.dtype)
@@ -171,6 +174,7 @@ def _w_strided_kernel(
     ns7,
     N_MODE: tl.constexpr,
     BLOCK: tl.constexpr,
+    CAST_F32: tl.constexpr,
 ):
     pid = tl.program_id(0)
     step = tl.num_programs(0) * BLOCK
@@ -196,7 +200,9 @@ def _w_strided_kernel(
             xoff += cc * xstr[i]
             noff += cc * nstr[i]
 
-        x = tl.load(X + xoff, mask=mask, other=0.0)
+        x = tl.load(X + xoff, mask=mask, other=0)
+        if CAST_F32:
+            x = x.to(tl.float32)
         # 0 and 2 are broadcast as scalar constants, keeping only vector 1 needed by the recurrence initial value.
         zero = 0.0
         one = tl.full((BLOCK,), 1.0, x.dtype)
@@ -235,7 +241,7 @@ def _w_strided_kernel(
 _DIMS = 8
 
 
-def _strided_launch(x, n, out, numel, degree, n_mode, block, warps):
+def _strided_launch(x, n, out, numel, degree, n_mode, block, warps, cast_f32):
     """General (non-contiguous / broadcasting) fallback."""
     shape = out.shape
     nd = len(shape)
@@ -257,17 +263,21 @@ def _strided_launch(x, n, out, numel, degree, n_mode, block, warps):
         *ns,
         N_MODE=n_mode,
         BLOCK=block,
+        CAST_F32=cast_f32,
         num_warps=warps,
     )
 
 
 def _run(x, n, out=None):
-    dtype = x.dtype
+    in_dtype = x.dtype
+    # ATen promotes int8/uint8 inputs to float32 (wrapped-number semantics).
+    dtype = torch.float32 if in_dtype in (torch.int8, torch.uint8) else in_dtype
     if dtype is not torch.float32 and dtype is not torch.float64:
         raise ValueError(
             "special_chebyshev_polynomial_w only supports float32/float64, "
             f"got {dtype}"
         )
+    cast_f32 = in_dtype is not dtype
 
     if out is not None and not out.is_contiguous():
         # The kernels store with linear offsets; use a contiguous scratch buffer
@@ -303,11 +313,27 @@ def _run(x, n, out=None):
             warps = 4
         if n_mode == 1 and x.is_contiguous():
             _w_flat_kernel[grid](
-                x, n, out, numel, 0, N_MODE=1, BLOCK=block, num_warps=warps
+                x,
+                n,
+                out,
+                numel,
+                0,
+                N_MODE=1,
+                BLOCK=block,
+                CAST_F32=cast_f32,
+                num_warps=warps,
             )
         elif n_mode == 2 and x.is_contiguous() and n.is_contiguous():
             _w_flat_kernel[grid](
-                x, n, out, numel, 0, N_MODE=2, BLOCK=block, num_warps=warps
+                x,
+                n,
+                out,
+                numel,
+                0,
+                N_MODE=2,
+                BLOCK=block,
+                CAST_F32=cast_f32,
+                num_warps=warps,
             )
         else:
             xb = x if x.shape == out.shape else x.expand(out.shape)
@@ -323,15 +349,24 @@ def _run(x, n, out=None):
                 n_mode,
                 _BLOCK if n_mode == 2 else block,
                 4 if n_mode == 2 else warps,
+                cast_f32,
             )
     else:
         degree = int(n)
         if x.is_contiguous():
             _w_flat_kernel[grid](
-                x, x, out, numel, degree, N_MODE=0, BLOCK=block, num_warps=warps
+                x,
+                x,
+                out,
+                numel,
+                degree,
+                N_MODE=0,
+                BLOCK=block,
+                CAST_F32=cast_f32,
+                num_warps=warps,
             )
         else:
-            _strided_launch(x, x, out, numel, degree, 0, block, warps)
+            _strided_launch(x, x, out, numel, degree, 0, block, warps, cast_f32)
 
     return out
 

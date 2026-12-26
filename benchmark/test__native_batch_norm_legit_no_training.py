@@ -103,6 +103,7 @@ class InferBNBackwardBenchmark(NormBenchmark):
         return args, {}
 
 
+@pytest.mark.native_batch_norm_legit_no_training_backward
 def test_native_batch_norm_legit_no_training_backward():
     """Timed ``torch.autograd.grad`` on the default ``NormBenchmark`` shapes.
 
@@ -112,7 +113,7 @@ def test_native_batch_norm_legit_no_training_backward():
     """
     bench = InferBNBackwardBenchmark(
         input_fn=native_batch_norm_legit_no_training_backward_input_fn,
-        op_name="native_batch_norm_legit_no_training",
+        op_name="native_batch_norm_legit_no_training_backward",
         torch_op=_infer_bn_output,
         dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
