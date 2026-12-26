@@ -72,12 +72,13 @@ def _fused_attn_kernel(
 
     m_i = tl.full([BM], -float("inf"), tl.float32)
     l_i = tl.zeros([BM], tl.float32)
-    diag = Sk - Sq
 
     if IS_CAUSAL:
-        hi = pid_m * BM + BM + diag
+        hi = pid_m * BM + BM
         if hi > Sk:
             hi = Sk
+        if hi < 0:
+            hi = 0
     else:
         hi = Sk
 
@@ -96,7 +97,7 @@ def _fused_attn_kernel(
         s = tl.dot(q, tl.trans(k)).to(tl.float32) * scale
         valid = offs_n[None, :] < Sk
         if IS_CAUSAL:
-            valid = valid & (offs_n[None, :] <= offs_m[:, None] + diag)
+            valid = valid & (offs_n[None, :] <= offs_m[:, None])
         s = tl.where(valid, s, -float("inf"))
         m_new = tl.maximum(m_i, tl.max(s, axis=1))
         alpha = tl.exp(m_i - m_new)
@@ -123,7 +124,7 @@ def _fused_attn_kernel(
         s = tl.dot(q, tl.trans(k)).to(tl.float32) * scale
         valid = offs_n[None, :] < Sk
         if IS_CAUSAL:
-            valid = valid & (offs_n[None, :] <= offs_m[:, None] + diag)
+            valid = valid & (offs_n[None, :] <= offs_m[:, None])
         s = tl.where(valid, s, -float("inf"))
         p = tl.exp(s - m_i[:, None]) * inv_l[:, None]
 
