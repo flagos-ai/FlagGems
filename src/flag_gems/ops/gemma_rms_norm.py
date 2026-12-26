@@ -53,11 +53,19 @@ def gemma_rms_norm_kernel(
     x = tl.load(in_ptr + cols * x_stride_c, mask, other=0.0).to(cdtype)
 
     var = tl.sum(x * x, axis=0) / N
-    rrms = 1 / tl.sqrt(var + eps)
+    if var == float("inf"):
+        row_scale = tl.max(tl.abs(x), axis=0)
+        x_scaled = x / row_scale
+        inv_rms_scaled = 1 / tl.sqrt(tl.sum(x_scaled * x_scaled, axis=0) / N)
+        rrms = inv_rms_scaled / row_scale
+        x_normed = x_scaled * inv_rms_scaled
+    else:
+        rrms = 1 / tl.sqrt(var + eps)
+        x_normed = x * rrms
 
     # Gemma RMSNorm: weight carries a +1 unit offset, computed in fp32 to match
     # HF reference `output * (1.0 + self.weight.float())`.
     w = tl.load(w_ptr + tl.arange(0, BLOCK_SIZE), mask=mask, other=0.0).to(tl.float32)
-    y = (x * rrms * (1.0 + w)).to(cdtype)
+    y = (x_normed * (1.0 + w)).to(cdtype)
     tl.store(out_ptr + cols * y_stride_c, y, mask=mask)
     tl.store(INV_RMS + pid, rrms)
