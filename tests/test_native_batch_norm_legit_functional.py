@@ -6,6 +6,12 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+def _expected_stats_dtype(fn, dtype):
+    if fn.__module__.startswith("flag_gems.ops."):
+        return torch.promote_types(dtype, torch.float32)
+    return dtype
+
+
 @pytest.mark.native_batch_norm_legit_functional
 @pytest.mark.parametrize(
     "shape",
@@ -77,8 +83,39 @@ def test_native_batch_norm_legit_functional(shape, dtype, affine):
         eps,
     )
 
+    stats_dtype = _expected_stats_dtype(
+        flag_gems._native_batch_norm_legit_functional, dtype
+    )
     utils.gems_assert_close(res_out, ref_out, dtype)
-    utils.gems_assert_close(res_save_mean, ref_save_mean, dtype)
-    utils.gems_assert_close(res_save_var, ref_save_var, dtype)
+    utils.gems_assert_close(res_save_mean, ref_save_mean, stats_dtype)
+    utils.gems_assert_close(res_save_var, ref_save_var, stats_dtype)
     utils.gems_assert_close(res_running_mean_out, ref_running_mean_out, dtype)
     utils.gems_assert_close(res_running_var_out, ref_running_var_out, dtype)
+
+
+@pytest.mark.native_batch_norm_legit_functional
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+)
+@pytest.mark.parametrize("training", [True, False])
+def test_native_batch_norm_legit_functional_saved_stats_dtype(dtype, training):
+    if dtype == torch.float64 and not flag_gems.runtime.device.support_fp64:
+        pytest.skip("FP64 not supported")
+    if not flag_gems._native_batch_norm_legit_functional.__module__.startswith(
+        "flag_gems.ops."
+    ):
+        pytest.skip("backend uses vendor _native_batch_norm_legit_functional override")
+
+    device = flag_gems.device
+    stats_dtype = torch.promote_types(dtype, torch.float32)
+    x = torch.randn((4, 8, 12), dtype=dtype, device=device)
+    w = torch.ones(8, dtype=dtype, device=device)
+    b = torch.zeros(8, dtype=dtype, device=device)
+    rm = torch.zeros(8, dtype=stats_dtype, device=device)
+    rv = torch.ones(8, dtype=stats_dtype, device=device)
+    out, save_mean, save_invstd, _, _ = flag_gems._native_batch_norm_legit_functional(
+        x, w, b, rm, rv, training, 0.1, 1e-5
+    )
+    assert out.dtype == dtype
+    assert save_mean.dtype == stats_dtype
+    assert save_invstd.dtype == stats_dtype
