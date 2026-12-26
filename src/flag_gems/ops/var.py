@@ -24,6 +24,8 @@ from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
+_MAX_GRID_X = 65535
+
 
 @libentry()
 @triton.jit(do_not_specialize=["correction", "M", "N"])
@@ -35,30 +37,29 @@ def var_welford_kernel(
     correction,
     BLOCK_N: tl.constexpr,
 ):
-    # One row per program to avoid autotune correctness issues on some backends.
-    pid = ext.program_id(0)
-    X = X + pid * N
-    Var = Var + pid
+    # Grid-stride over rows so launch grid.x stays within backend limits (e.g.
+    # Ascend coreDim <= 65535); when M <= _MAX_GRID_X each program handles 1 row.
+    for row in range(ext.program_id(0), M, tl.num_programs(0)):
+        row_x = X + row * N
 
-    # Two-pass approach using tl.sum to avoid tl.reduce correctss issues.
-    _sum = tl.zeros([BLOCK_N], dtype=tl.float32)
-    for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)
-        mask = cols < N
-        x = tl.load(X + cols, mask, other=0.0).to(tl.float32)
-        _sum += x
-    mean = tl.sum(_sum) / N
+        # Two-pass approach using tl.sum to avoid tl.reduce correctness issues.
+        _sum = tl.zeros([BLOCK_N], dtype=tl.float32)
+        for off in range(0, N, BLOCK_N):
+            cols = off + tl.arange(0, BLOCK_N)
+            mask = cols < N
+            x = tl.load(row_x + cols, mask, other=0.0).to(tl.float32)
+            _sum += x
+        mean = tl.sum(_sum) / N
 
-    _acc = tl.zeros([BLOCK_N], dtype=tl.float32)
-    for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)
-        mask = cols < N
-        x = tl.load(X + cols, mask, other=0.0).to(tl.float32)
-        diff = tl.where(mask, x - mean, 0.0)
-        _acc += diff * diff
-    var = tl.sum(_acc) / tl.maximum(N - correction, 0.0)
-    # Write var
-    tl.store(Var, var)
+        _acc = tl.zeros([BLOCK_N], dtype=tl.float32)
+        for off in range(0, N, BLOCK_N):
+            cols = off + tl.arange(0, BLOCK_N)
+            mask = cols < N
+            x = tl.load(row_x + cols, mask, other=0.0).to(tl.float32)
+            diff = tl.where(mask, x - mean, 0.0)
+            _acc += diff * diff
+        var = tl.sum(_acc) / tl.maximum(N - correction, 0.0)
+        tl.store(Var + row, var)
 
 
 @libentry()
@@ -171,7 +172,7 @@ def var(x, dim=None, *, correction=None, keepdim=False):
         var = torch.empty(shape, dtype=x.dtype, device=x.device)
 
         BLOCK_N = 1024
-        grid = (M,)
+        grid = (min(M, _MAX_GRID_X),)
         with torch_device_fn.device(x.device):
             var_welford_kernel[grid](x, var, M, N, correction, BLOCK_N=BLOCK_N)
 
