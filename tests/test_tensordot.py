@@ -285,8 +285,16 @@ def test_tensordot_unsupported_dtypes():
 
     # FP64 should be rejected when the device does not support it
     if not utils.fp64_is_supported:
-        a_f64 = torch.randn(3, 4, device=flag_gems.device, dtype=torch.float64)
-        b_f64 = torch.randn(4, 5, device=flag_gems.device, dtype=torch.float64)
+        if flag_gems.vendor_name == "kunlunxin":
+            # XMLIR silently narrows device float64 tensor requests to
+            # float32 on kunlunxin, so construct the float64 operands on CPU
+            # to preserve their dtype and still exercise the unsupported-dtype
+            # gate (which is checked before any device work).
+            a_f64 = torch.randn(3, 4, device="cpu", dtype=torch.float64)
+            b_f64 = torch.randn(4, 5, device="cpu", dtype=torch.float64)
+        else:
+            a_f64 = torch.randn(3, 4, device=flag_gems.device, dtype=torch.float64)
+            b_f64 = torch.randn(4, 5, device=flag_gems.device, dtype=torch.float64)
 
         with pytest.raises(RuntimeError, match="unsupported dtype"):
             flag_gems.tensordot(a_f64, b_f64, [1], [0])
