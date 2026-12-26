@@ -17,6 +17,7 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems import config
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -434,3 +435,19 @@ def test_nested_from_padded_backward_grad_fn(dtype):
         plain = flag_gems._nested_from_padded(padded, sizes.clone())
     assert plain.grad_fn is None
     assert plain.values().grad_fn is None
+
+
+@pytest.mark.nested_from_padded
+@pytest.mark.skipif(
+    not config.use_c_extension
+    or not hasattr(config.c_operators, "_nested_from_packed"),
+    reason="requires the CUDA packed nested tensor helper",
+)
+def test_nested_from_padded_packed_bounds():
+    values = torch.zeros(5, device=flag_gems.device)
+    sizes = torch.tensor([[2], [3]])
+    strides = torch.ones_like(sizes)
+    offsets = torch.tensor([0, 3])
+    # The second row exceeds the buffer even though the sizes sum to five.
+    with pytest.raises(RuntimeError, match="out of bounds"):
+        config.c_operators._nested_from_packed(values, sizes, strides, offsets)

@@ -18,11 +18,57 @@
 
 #include "flag_gems/operators.h"
 
+#ifdef FLAGGEMS_USE_CUDA
+#include <ATen/native/Resize.h>
+#include <ATen/native/nested/NestedTensorUtils.h>
+
+// Only for freshly packed buffers. A training result needs the autograd
+// view created by aten::_nested_view_from_buffer.
+static at::Tensor nested_from_packed(const at::Tensor& values,
+                                     const at::Tensor& sizes,
+                                     const at::Tensor& strides,
+                                     const at::Tensor& offsets) {
+  TORCH_CHECK(values.is_cuda() && values.dim() == 1 && values.is_contiguous() &&
+                  values.storage_offset() == 0 && !values.requires_grad(),
+              "expected a packed CUDA values buffer without gradients");
+  for (const auto* t : {&sizes, &strides, &offsets}) {
+    TORCH_CHECK(t->device().is_cpu() && t->scalar_type() == at::kLong && t->is_contiguous(),
+                "expected contiguous CPU int64 nested metadata");
+  }
+  TORCH_CHECK(sizes.dim() == 2 && sizes.size(1) > 0 && strides.sizes() == sizes.sizes() &&
+                  offsets.dim() == 1 && offsets.numel() == sizes.size(0),
+              "incompatible nested metadata shapes");
+
+  // Check the same storage bounds without unbinding three tensors per row.
+  const auto rank = static_cast<size_t>(sizes.size(1));
+  const auto* shape = sizes.const_data_ptr<int64_t>();
+  const auto* step = strides.const_data_ptr<int64_t>();
+  const auto* start = offsets.const_data_ptr<int64_t>();
+  for (int64_t i = 0; i < sizes.size(0); ++i) {
+    const at::IntArrayRef row_shape(shape + i * rank, rank);
+    const at::IntArrayRef row_stride(step + i * rank, rank);
+    TORCH_CHECK(start[i] >= 0, "negative nested storage offset");
+    for (size_t j = 0; j < rank; ++j) {
+      TORCH_CHECK(row_shape[j] >= 0 && row_stride[j] >= 0, "negative nested size or stride");
+    }
+    at::native::checkInBoundsForStorage<int64_t>(row_shape,
+                                                 row_stride,
+                                                 start[i],
+                                                 values.dtype(),
+                                                 values.storage());
+  }
+  return at::native::wrap_buffer(values, sizes, strides, offsets);
+}
+#endif
+
 namespace py = pybind11;
 
 // TODO: use pytorch's argparse utilities to generate CPython bindings, since it is more efficient than
 // bindings provided by torch library, since it is in a boxed fashion
 PYBIND11_MODULE(c_operators, m) {
+#ifdef FLAGGEMS_USE_CUDA
+  m.def("_nested_from_packed", &nested_from_packed);
+#endif
 #ifdef FLAGGEMS_POINTWISE_DYNAMIC
   // add
   m.def(
