@@ -50,6 +50,7 @@ from .add_relu_ import add_relu_
 from .addbmm import addbmm
 from .addcdiv_ import addcdiv_
 from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
+from .addmm_ import addmm_
 from .addr import addr
 from .affine_grid_generator import affine_grid_generator
 from .all import all, all_dim, all_dims
@@ -699,6 +700,7 @@ __all__ = [
     "addbmm",
     "addcdiv_",
     "addmm",
+    "addmm_",
     "addmm_dtype",
     "addmm_dtype_out",
     "addmm_out",
