@@ -57,9 +57,10 @@ def _add_relu_ub_kernel(
     ar = tl.arange(0, BLOCK)
     xb = tle.dsa.alloc([BLOCK], dtype=dt, mem_addr_space=tle.dsa.ascend.UB)
     yb = tle.dsa.alloc([BLOCK], dtype=dt, mem_addr_space=tle.dsa.ascend.UB)
-    ab = tle.dsa.alloc([BLOCK], dtype=dt, mem_addr_space=tle.dsa.ascend.UB)
-    rb = tle.dsa.alloc([BLOCK], dtype=dt, mem_addr_space=tle.dsa.ascend.UB)
-    zb = tle.dsa.to_buffer(tl.zeros([BLOCK], dt), space=tle.dsa.ascend.UB)
+    if not MUL:
+        ab = tle.dsa.alloc([BLOCK], dtype=dt, mem_addr_space=tle.dsa.ascend.UB)
+        rb = tle.dsa.alloc([BLOCK], dtype=dt, mem_addr_space=tle.dsa.ascend.UB)
+        zb = tle.dsa.to_buffer(tl.zeros([BLOCK], dt), space=tle.dsa.ascend.UB)
 
     for i in tle.dsa.pipeline(0, cnt, 1, num_stages=2):
         tid = pid + i * nprog
@@ -70,11 +71,13 @@ def _add_relu_ub_kernel(
         tle.dsa.copy(y_ptr + offs, yb, [BLOCK])
 
         if MUL:
-            xf = tle.dsa.to_tensor(xb)
-            yf = tle.dsa.to_tensor(yb)
-            v = xf + yf * alpha.to(dt)
+            xf = tle.dsa.to_tensor(xb).to(tl.float32)
+            yf = tle.dsa.to_tensor(yb).to(tl.float32)
+            v = xf + yf * alpha
             tle.dsa.copy(
-                tle.dsa.to_buffer(tl.where(v > 0, v, 0.0), space=tle.dsa.ascend.UB),
+                tle.dsa.to_buffer(
+                    tl.where(v > 0, v, 0.0).to(dt), space=tle.dsa.ascend.UB
+                ),
                 o_ptr + offs,
                 [BLOCK],
             )
@@ -100,10 +103,11 @@ def _add_relu_small_kernel(
     xf = tl.load(x_ptr + idx, mask=m, other=0.0)
     yf = tl.load(y_ptr + idx, mask=m, other=0.0)
     if MUL:
-        v = xf + yf * alpha.to(dt)
+        v = xf.to(tl.float32) + yf.to(tl.float32) * alpha
+        tl.store(o_ptr + idx, tl.where(v > 0, v, 0.0).to(dt), mask=m)
     else:
         v = xf + yf
-    tl.store(o_ptr + idx, tl.where(v > 0, v, 0.0), mask=m)
+        tl.store(o_ptr + idx, tl.where(v > 0, v, 0.0), mask=m)
 
 
 @triton.jit
@@ -197,10 +201,16 @@ _SUPPORTED_DTYPES = (torch.float16, torch.float32, torch.bfloat16)
 def _add_relu(self, other, *, alpha=1):
     """``_add_relu`` backed by the TLE kernel."""
     logger.debug("GEMS _ADD_RELU")
-    if self.dtype not in _SUPPORTED_DTYPES:
+    if (
+        not isinstance(self, torch.Tensor)
+        or not isinstance(other, torch.Tensor)
+        or self.dtype not in _SUPPORTED_DTYPES
+        or other.dtype != self.dtype
+        or other.device != self.device
+    ):
         from flag_gems.ops._add_relu import _add_relu as _generic
 
-        return _generic(self, other)
+        return _generic(self, other, alpha=alpha)
 
     x = self
     y = other
