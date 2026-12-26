@@ -498,6 +498,33 @@ def _test_layer_norm_backward_case(
 
 
 @pytest.mark.layer_norm_backward
+@pytest.mark.parametrize(
+    "shape,normalized_shape",
+    [
+        pytest.param((200, 36), (36,), id="repro-16384-narrow"),
+        pytest.param((2, 4097), (4097,), id="repro-16384-wide"),
+        pytest.param((1, 4097), (4097,), id="boundary-8192-wide"),
+        pytest.param((63, 127), (127,), id="boundary-8192-masked"),
+        pytest.param((32, 64), (64,), id="boundary-2048-on-limit"),
+        pytest.param((32, 65), (65,), id="boundary-4096-above-limit"),
+        pytest.param((8, 512), (512,), id="dx-512-single-pass"),
+        pytest.param((4, 513), (513,), id="dx-513-streaming"),
+    ],
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_layer_norm_backward_small_tile_boundaries(
+    monkeypatch, shape, normalized_shape, dtype
+):
+    _test_layer_norm_backward_case(
+        monkeypatch,
+        shape,
+        normalized_shape,
+        (True, True, True),
+        dtype,
+    )
+
+
+@pytest.mark.layer_norm_backward
 @pytest.mark.parametrize("shape,normalized_shape", LAYER_NORM_FORWARD_BACKWARD_CASES)
 @pytest.mark.parametrize("wb_none", [False, True])
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)

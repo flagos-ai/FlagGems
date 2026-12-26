@@ -301,6 +301,25 @@ def test_post_layer_norm_residual_backward_large_normalized_shape(monkeypatch, d
 
 
 @pytest.mark.post_layer_norm_residual
+@pytest.mark.parametrize(
+    "shape,normalized_shape",
+    [
+        ((200, 36), (36,)),
+        ((2, 4097), (4097,)),
+        ((1, 4097), (4097,)),
+        ((32, 64), (64,)),
+        ((32, 65), (65,)),
+    ],
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_post_layer_norm_residual_backward_small_tile_boundaries(
+    monkeypatch, shape, normalized_shape, dtype
+):
+    _configure_backward_test_env(monkeypatch)
+    _assert_backward_close(shape, normalized_shape, dtype)
+
+
+@pytest.mark.post_layer_norm_residual
 def test_post_layer_norm_residual_backward_residual_only(monkeypatch):
     _configure_backward_test_env(monkeypatch)
     shape = (16, 64)
