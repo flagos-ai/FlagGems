@@ -121,7 +121,10 @@ def max_pool2d_forward_kernel(
             )
             current_idx = h_in * in_w + w_in
 
-            is_new_max = current_val > max_val_acc
+            # A valid minimum-valued element must replace the initial index -1.
+            is_new_max = (current_val > max_val_acc) | (
+                (max_idx_acc == -1) & in_mask & (current_val == max_val_acc)
+            )
             max_val_acc = tl.where(is_new_max, current_val, max_val_acc)
             max_idx_acc = tl.where(is_new_max & in_mask, current_idx, max_idx_acc)
 
