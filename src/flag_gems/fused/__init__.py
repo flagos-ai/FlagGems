@@ -35,6 +35,7 @@ from flag_gems.fused.reglu import dreglu, reglu
 from flag_gems.fused.reshape_and_cache_flash import reshape_and_cache_flash
 from flag_gems.fused.rwkv_ka_fusion import rwkv_ka_fusion
 from flag_gems.fused.rwkv_mm_sparsity import rwkv_mm_sparsity
+from flag_gems.fused.snake import snake
 from flag_gems.fused.stage_deepseek_v4_mega_moe_inputs import (
     stage_deepseek_v4_mega_moe_inputs,
 )
@@ -67,6 +68,7 @@ __all__ = [
     "reshape_and_cache_flash",
     "rwkv_ka_fusion",
     "rwkv_mm_sparsity",
+    "snake",
     "stage_deepseek_v4_mega_moe_inputs",
     "swiglu",
     "weight_norm",

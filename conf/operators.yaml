@@ -21831,6 +21831,17 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.3'
+- id: snake
+  description: Channel-wise Snake activation for audio synthesis with FP32 modulation.
+  for:
+  - None
+  labels:
+  - fused
+  - Activation
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: sobol_engine_draw
   description: Alias entry named after the aten symbol `_sobol_engine_draw`; generates
     quasi-random Sobol sequence points (same semantics as the `underscore_sobol_engine_draw`
