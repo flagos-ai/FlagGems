@@ -180,6 +180,8 @@ def test_fmin_backward_tie_rules(monkeypatch, dtype, rule):
 
     flag_gems.fmin(a, b).backward(grad)
 
-    expected = torch.tensor(TIE_RULES[rule], dtype=dtype, device=flag_gems.device)
+    expected = utils.to_reference(
+        torch.tensor(TIE_RULES[rule], dtype=dtype, device=flag_gems.device)
+    )
     utils.gems_assert_equal(a.grad, expected[:, 0])
     utils.gems_assert_equal(b.grad, expected[:, 1])
