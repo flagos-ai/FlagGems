@@ -17,6 +17,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
+from flag_gems.utils.memory_overlap import assert_no_overlap
 
 logger = logging.getLogger(__name__)
 
@@ -70,10 +71,10 @@ def _can_use_last_write_rows(inp, indices, values, accumulate):
 
 @libentry()
 @triton.jit
-def _mask_count_kernel(mask_ptr, counts_ptr, BLOCK: tl.constexpr):
+def _mask_count_kernel(mask_ptr, counts_ptr, N, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     off = pid * BLOCK + tl.arange(0, BLOCK)
-    m = tl.load(mask_ptr + off) != 0
+    m = tl.load(mask_ptr + off, off < N, 0) != 0
     tl.store(counts_ptr + pid, tl.sum(tl.where(m, 1, 0)))
 
 
@@ -92,14 +93,16 @@ def _mask_blend_kernel(
     mask_ptr,
     values_ptr,
     base_ptr,
+    N,
     IS_ACCUMULATE: tl.constexpr,
     SCALAR_VALUES: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
     off = pid * BLOCK + tl.arange(0, BLOCK)
-    m = tl.load(mask_ptr + off) != 0
-    cur = tl.load(inp_ptr + off)
+    active = off < N
+    m = tl.load(mask_ptr + off, active, 0) != 0
+    cur = tl.load(inp_ptr + off, active, 0)
     if SCALAR_VALUES:
         v = tl.load(values_ptr)
     else:
@@ -110,12 +113,14 @@ def _mask_blend_kernel(
         out = tl.where(m, cur + v, cur)
     else:
         out = tl.where(m, v, cur)
-    tl.store(inp_ptr + off, out)
+    tl.store(inp_ptr + off, out, active)
 
 
 def _bool_blend_block(numel):
-    """Largest power-of-two block in [64, 8192] that divides numel exactly."""
-    if numel < 64:
+    """A small mask fits in one tile, including a partial final vector."""
+    if 0 < numel <= 4096:
+        return max(64, triton.next_power_of_2(numel))
+    if numel == 0 or numel >= 2**31:
         return 0
     block = 8192
     while block >= 64:
@@ -135,9 +140,11 @@ def _can_use_bool_blend(inp, indices, values):
         return False
     if not inp.is_contiguous() or not mask.is_contiguous():
         return False
-    if not values.is_contiguous():
+    if mask.device != inp.device or values.device != inp.device:
         return False
-    if values.numel() != 1 and values.ndim > 1:
+    if values.dtype != inp.dtype or not values.is_contiguous():
+        return False
+    if values.ndim > 1:
         return False
     return _bool_blend_block(inp.numel()) != 0
 
@@ -145,9 +152,11 @@ def _can_use_bool_blend(inp, indices, values):
 def _bool_blend(inp, mask, values, accumulate):
     numel = inp.numel()
     block = _bool_blend_block(numel)
-    nb = numel // block
+    nb = triton.cdiv(numel, block)
     tile = max(64, triton.next_power_of_2(nb + 1))
     scalar_values = values.numel() == 1
+    assert_no_overlap(inp, mask)
+    assert_no_overlap(inp, values)
 
     with torch_device_fn.device(inp.device):
         if scalar_values:
@@ -155,16 +164,19 @@ def _bool_blend(inp, mask, values, accumulate):
         else:
             counts = torch.zeros((tile,), dtype=torch.int32, device=inp.device)
             base = torch.empty((tile,), dtype=torch.int32, device=inp.device)
-            _mask_count_kernel[(nb,)](mask, counts, BLOCK=block)
+            _mask_count_kernel[(nb,)](mask, counts, numel, BLOCK=block)
             _mask_scan_kernel[(1,)](counts, base, TILE=tile)
             selected = int(base[nb].item())
             if values.numel() != selected:
                 return None
+            if selected == 0:
+                return inp
         _mask_blend_kernel[(nb,)](
             inp,
             mask,
             values.view(-1) if not scalar_values else values,
             base,
+            numel,
             IS_ACCUMULATE=bool(accumulate),
             SCALAR_VALUES=scalar_values,
             BLOCK=block,

@@ -1,0 +1,265 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Logical-coordinate indexing with a bounded, tensor-free structural cache."""
+
+import functools
+import importlib.util
+
+import torch
+import triton
+
+from flag_gems.runtime import device, torch_device_fn
+from flag_gems.utils.code_cache import code_cache_dir
+from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
+
+
+def selection_layout(shape, axes, index_shape):
+    basic = [d for d in range(len(shape)) if d not in axes]
+    adjacent = bool(axes) and axes[-1] - axes[0] + 1 == len(axes)
+    before = axes[0] if adjacent else 0
+    order = basic[:before] + [None] * len(index_shape) + basic[before:]
+    result = tuple(
+        index_shape[d - before] if axis is None else shape[axis]
+        for d, axis in enumerate(order)
+    )
+    return result, order, before
+
+
+def normalize_indices(inp, indices):
+    from flag_gems.ops.nonzero import nonzero
+
+    normalized = []
+    for idx in indices:
+        axis = len(normalized)
+        if idx is None:
+            normalized.append(None)
+            continue
+        if not isinstance(idx, torch.Tensor):
+            raise IndexError("indices must be tensors or None")
+        if idx.dtype not in (torch.int32, torch.int64, torch.uint8, torch.bool):
+            raise IndexError("indices must be int32, int64, byte or bool tensors")
+        if idx.device != inp.device:
+            if idx.device.type != "cpu":
+                raise RuntimeError("indices must be on CPU or the input device")
+            idx = idx.to(device=inp.device)
+        if idx.dtype in (torch.bool, torch.uint8):
+            if idx.ndim == 0:
+                inp = inp.unsqueeze(axis)
+                idx = idx.unsqueeze(0)
+            if tuple(idx.shape) != tuple(inp.shape[axis : axis + idx.ndim]):
+                raise IndexError("boolean mask shape does not match indexed dimensions")
+            if idx.device.type == "npu" or device.vendor_name == "kunlunxin":
+                # Use the backend-specific mask scan. Generic nonzero reads
+                # byte masks directly, which is unreliable on XPU. Materialize
+                # interleaved columns, including offset singletons, on both.
+                from flag_gems import nonzero_numpy
+
+                for coord in nonzero_numpy(idx):
+                    if coord.storage_offset() or not coord.is_contiguous():
+                        coord = coord.clone(memory_format=torch.contiguous_format)
+                    normalized.append(coord)
+            else:
+                nz = nonzero(idx)
+                normalized.extend(nz.select(1, d) for d in range(idx.ndim))
+        else:
+            normalized.append(idx)
+    if len(normalized) > inp.ndim:
+        raise IndexError("too many indices for tensor")
+    normalized.extend([None] * (inp.ndim - len(normalized)))
+    axes = tuple(i for i, idx in enumerate(normalized) if idx is not None)
+    tensors = [normalized[i] for i in axes]
+    try:
+        bshape = tuple(torch.broadcast_shapes(*(t.shape for t in tensors)))
+    except RuntimeError as error:
+        raise IndexError("index tensors could not be broadcast together") from error
+    tensors = [t.expand(bshape) for t in tensors]
+    shape, _, _ = selection_layout(inp.shape, axes, bshape)
+    return inp, axes, tensors, shape
+
+
+def _kernel_source(rank, axes, index_rank, mode, negative, *, kunlun=False):
+    out_rank = rank - len(axes) + index_rank
+    _, order, before = selection_layout([1] * rank, axes, [1] * index_rank)
+    sizes = [f"size{d}" for d in range(rank)]
+    strides = [f"stride{d}" for d in range(rank)]
+    dims = [f"dim{d}" for d in range(out_rank)]
+    other_strides = [f"other_stride{d}" for d in range(out_rank)]
+    index_strides = [f"is{i}_{d}" for i in range(len(axes)) for d in range(index_rank)]
+    runtime_args = sizes + strides + dims + other_strides + index_strides + ["n"]
+    pointers = ["base", "other"] + [f"index{i}" for i in range(len(axes))]
+    code = IndentedBuffer()
+    code.writeline("import triton")
+    code.writeline("import triton.language as tl")
+    if mode not in ("put_scalar", "add_scalar"):
+        # Ascend's scalar scatter needs the Triton binder on both the first
+        # and subsequent launches. JIT caching still reuses compiled code.
+        code.writeline("from flag_gems.utils import libentry")
+        code.writeline("@libentry()")
+    # Checks remain active without TRITON_DEBUG; invalid lanes are also masked.
+    code.writeline(f"@triton.jit(debug=True, do_not_specialize={runtime_args!r})")
+    args = (
+        pointers
+        + [f"{arg}: tl.int64" for arg in runtime_args]
+        + ["BLOCK: tl.constexpr"]
+    )
+    code.writeline(f"def kernel({', '.join(args)}):")
+    with code.indent():
+        code.writeline("start = tl.program_id(0).to(tl.int64) * BLOCK")
+        code.writeline("step = tl.num_programs(0).to(tl.int64) * BLOCK")
+        code.writeline("for block in range(start, n, step):")
+        with code.indent():
+            code.writeline("linear = block + tl.arange(0, BLOCK).to(tl.int64)")
+            code.writeline("active = linear < n")
+            code.writeline("rem = linear")
+            for d in reversed(range(out_rank)):
+                code.writeline(f"coord{d} = rem % dim{d}")
+                code.writeline(f"rem = rem // dim{d}")
+            code.writeline("base_offset = tl.full((BLOCK,), 0, tl.int64)")
+            for d, axis in enumerate(order):
+                if axis is not None:
+                    code.writeline(f"base_offset += coord{d} * stride{axis}")
+            code.writeline("valid = active")
+            for i, axis in enumerate(axes):
+                expr = (
+                    " + ".join(
+                        f"coord{before + d} * is{i}_{d}" for d in range(index_rank)
+                    )
+                    or "linear * 0"
+                )
+                code.writeline(
+                    f"idx{i} = tl.load(index{i} + ({expr}), active, 0).to(tl.int64)"
+                )
+                if negative:
+                    code.writeline(
+                        f"idx{i} = tl.where(idx{i} < 0, idx{i} + size{axis}, idx{i})"
+                    )
+                code.writeline(f"ok{i} = (idx{i} >= 0) & (idx{i} < size{axis})")
+                if not kunlun:
+                    code.writeline(
+                        f"tl.device_assert((~active) | ok{i}, 'index out of bounds')"
+                    )
+                code.writeline(f"valid &= ok{i}")
+                code.writeline(f"base_offset += idx{i} * stride{axis}")
+            expr = (
+                " + ".join(f"coord{d} * other_stride{d}" for d in range(out_rank))
+                or "linear * 0"
+            )
+            code.writeline(f"other_offset = {expr}")
+            if mode in ("gather", "predicate"):
+                code.writeline("value = tl.load(base + base_offset, valid, 0)")
+                if mode == "predicate":
+                    code.writeline("value = value != 0")
+                code.writeline("tl.store(other + other_offset, value, active)")
+            elif mode == "or":
+                code.writeline("value = tl.load(base + base_offset, valid, 0) != 0")
+                code.writeline("previous = tl.load(other + other_offset, active, 0)")
+                code.writeline(
+                    "tl.store(other + other_offset, value | previous, active)"
+                )
+            else:
+                if mode in ("put_scalar", "add_scalar"):
+                    code.writeline("value = tl.load(other)")
+                else:
+                    code.writeline("value = tl.load(other + other_offset, valid, 0)")
+                if mode in ("add", "add_scalar"):
+                    code.writeline(
+                        "tl.atomic_add(base + base_offset, value, valid, sem='relaxed')"
+                    )
+                else:
+                    code.writeline("tl.store(base + base_offset, value, valid)")
+    return code.getvalue()
+
+
+@functools.lru_cache(maxsize=128)
+def _index_kernel(rank, axes, index_rank, mode, negative, *, kunlun=False):
+    code = _kernel_source(rank, axes, index_rank, mode, negative, kunlun=kunlun)
+    key = f"{rank}_{'_'.join(map(str, axes))}_{index_rank}_{mode}_{int(negative)}"
+    if kunlun:
+        key += "_kunlun"
+    path = code_cache_dir() / f"logical_index_v1_{key}.py"
+    write_atomic(path, code)
+    spec = importlib.util.spec_from_file_location(f"logical_index_v1_{key}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.kernel
+
+
+def _check_kunlun_indices(base, axes, indices, negative):
+    # XPU cannot link the Triton device assertion. Check the same bounds
+    # before writing through the backend's existing scalar assertion path.
+    import flag_gems
+
+    for axis, index in zip(axes, indices):
+        size = base.shape[axis]
+        lower = -size if negative else 0
+        if index.dtype == torch.int32 and size > torch.iinfo(torch.int32).max:
+            index = index.to(torch.int64)
+        valid = flag_gems.logical_and(
+            flag_gems.ge_scalar(index, lower), flag_gems.lt_scalar(index, size)
+        )
+        flag_gems._assert_async(flag_gems.all(valid), "index out of bounds")
+
+
+def launch_index(base, axes, indices, other, mode="gather", negative=True):
+    n = other.numel()
+    if n == 0:
+        return other
+    rank = indices[0].ndim if indices else 0
+    kunlun = bool(axes) and device.vendor_name == "kunlunxin"
+    if kunlun:
+        _check_kunlun_indices(base, axes, indices, negative)
+    if base.device.type == "npu" and mode in ("put", "add") and not any(other.stride()):
+        if n <= 256:
+            from flag_gems.runtime.backend._ascend.indexing import (
+                _try_scalar_membership,
+            )
+
+            if _try_scalar_membership(base, axes, indices, other, mode, negative):
+                return other
+            other = other.contiguous()
+        else:
+            # Larger broadcasts stay O(1) in auxiliary storage.
+            mode += "_scalar"
+    kernel = _index_kernel(base.ndim, tuple(axes), rank, mode, negative, kunlun=kunlun)
+    args = [
+        base,
+        other,
+        *indices,
+        *base.shape,
+        *base.stride(),
+        *other.shape,
+        *other.stride(),
+    ]
+    for index in indices:
+        args.extend(index.stride())
+    with torch_device_fn.device(base.device):
+        kernel[(min(triton.cdiv(n, 256), 65535),)](*args, n, BLOCK=256)
+    return other
+
+
+def copy_strided(src, dst):
+    if src.shape != dst.shape:
+        src = src.expand(dst.shape)
+    mode = (
+        "predicate" if dst.dtype == torch.bool and src.dtype != torch.bool else "gather"
+    )
+    return launch_index(src, (), [], dst, mode=mode)
+
+
+def clone_strided(inp, dtype=None):
+    out = torch.empty_like(
+        inp, dtype=dtype or inp.dtype, memory_format=torch.preserve_format
+    )
+    return copy_strided(inp, out)
