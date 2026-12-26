@@ -317,3 +317,180 @@ def test_gcu300_cumsum_int64_strided_output_layouts(shape, layout):
         assert flag_gems.cumsum_out(actual_input, 1, dtype=torch.int64, out=out) is out
         utils.gems_assert_equal(live.cpu(), expected_backing)
         utils.gems_assert_equal(actual_input.cpu(), source)
+
+
+@pytest.mark.cumsum_
+@pytest.mark.cumsum_out
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend scan stores")
+@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8, torch.int32, torch.float32])
+@pytest.mark.parametrize("shape,axis", [((3, 7), 0), ((4, 35), -1), ((2, 8195), -1)])
+def test_ascend_cumsum_strided_output_storage(dtype, shape, axis):
+    data = torch.arange(math.prod(shape)).reshape(shape) % 17
+    if dtype == torch.int32:
+        data += 2**30
+    source = data.to(dtype)
+    expected = source[:, 1::2].cumsum(axis, dtype=dtype)
+    utils.gems_assert_equal(
+        expected, source[:, 1::2].double().cumsum(axis).long().to(dtype)
+    )
+    original = source.to(flag_gems.device)
+    selected = original[:, 1::2]
+    target = torch.full_like(source, 11)
+    storage = target.to(flag_gems.device)
+    out = storage[:, 1::2]
+    assert flag_gems.cumsum_out(selected, axis, dtype=dtype, out=out) is out
+    target[:, 1::2] = expected
+    utils.gems_assert_equal(storage.cpu(), target)
+    utils.gems_assert_equal(original.cpu(), source)
+    assert flag_gems.cumsum_(selected, axis) is selected
+    source[:, 1::2] = expected
+    utils.gems_assert_equal(original.cpu(), source)
+
+
+@pytest.mark.cumsum
+@pytest.mark.cumsum_out
+@pytest.mark.cumsum_
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend scan grid")
+@pytest.mark.parametrize("rows", [65535, 65536])
+@pytest.mark.parametrize("dim", [0, -1])
+def test_ascend_scan_grid_boundary(rows, dim):
+    shape = (3, rows) if dim == 0 else (rows, 3)
+    src = ((torch.arange(math.prod(shape)) % 17) - 8).float().view(shape)
+    expected = src.double().cumsum(dim).float()
+    actual = src.to(flag_gems.device)
+    guard = torch.full((*shape, 2), -127.0)
+    storage = guard.to(flag_gems.device)
+    out = storage[..., 1]
+    assert flag_gems.cumsum_out(actual, dim, out=out) is out
+    guard[..., 1] = expected
+    utils.gems_assert_equal(storage.cpu(), guard)
+    utils.gems_assert_equal(actual.cpu(), src)
+    assert flag_gems.cumsum_(actual, dim) is actual
+    utils.gems_assert_equal(actual.cpu(), expected)
+    utils.gems_assert_equal(
+        flag_gems.cumsum(src.to(flag_gems.device), dim).cpu(), expected
+    )
+
+
+@pytest.mark.cumsum
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend scan carries")
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("shape,dim", [((4097,), 0), ((2, 4097), -1), ((4097, 2), 0)])
+def test_ascend_scan_keeps_local_prefix_wide(shape, dim, dtype):
+    src = torch.zeros(4097, dtype=dtype)
+    if dtype == torch.bfloat16:
+        src[0], src[1024], src[1025] = -256, 256, 1
+    else:
+        src[0] = -32768
+        src[1024:2048] = 64
+    if len(shape) == 2:
+        src = src.repeat(2, 1)
+        if dim == 0:
+            src = src.t().contiguous()
+    assert src.shape == shape
+    expected = src.double().cumsum(dim).to(dtype)
+    assert torch.isfinite(expected).all()
+    utils.gems_assert_equal(src.cumsum(dim), expected)
+    actual = flag_gems.cumsum(src.to(flag_gems.device), dim)
+    assert actual.dtype == dtype and actual.shape == shape
+    utils.gems_assert_equal(actual.cpu(), expected)
+
+
+@pytest.mark.cumsum
+@pytest.mark.cumsum_out
+@pytest.mark.cumsum_
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend scan tile size")
+@pytest.mark.parametrize("width", [1023, 1024, 1025, 4095, 4096])
+@pytest.mark.parametrize("dtype", [torch.int8, torch.int64, torch.float16])
+def test_ascend_scan_column_tile_bounds(width, dtype):
+    raw = (torch.arange(width * 6).reshape(width, 6) % 17 - 8).to(dtype)
+    src = raw[:, 2::3]
+    expected = src.cumsum(0, dtype=dtype)
+    gold = src.double().cumsum(0)
+    if not dtype.is_floating_point:
+        gold = gold.long()
+    utils.gems_assert_equal(expected, gold.to(dtype))
+
+    source = raw.to(flag_gems.device)
+    view = source[:, 2::3]
+    actual = flag_gems.cumsum(view, 0, dtype=dtype)
+    assert actual.dtype == dtype and actual.shape == src.shape
+    utils.gems_assert_equal(actual.cpu(), expected)
+    guard = torch.full_like(raw, 17)
+    target = guard.to(flag_gems.device)
+    out = target[:, 2::3]
+    assert flag_gems.cumsum_out(view, 0, out=out) is out
+    guard[:, 2::3] = expected
+    utils.gems_assert_equal(target.cpu(), guard)
+    utils.gems_assert_equal(source.cpu(), raw)
+    assert flag_gems.cumsum_(view, 0) is view
+    raw[:, 2::3] = expected
+    utils.gems_assert_equal(source.cpu(), raw)
+
+
+@pytest.mark.cumsum
+@pytest.mark.cumsum_
+@pytest.mark.cumsum_out
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend short scans")
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("dim", [0, 1])
+@pytest.mark.parametrize("rows,width", [(1023, 3), (1024, 2), (1025, 8), (1025, 9)])
+def test_ascend_short_scan_strided(rows, width, dim, dtype):
+    shape = (width, rows) if dim == 0 else (rows, width)
+    raw = ((torch.arange(rows * width * 3) % 23) - 11).to(dtype).view(*shape, 3)
+    src = raw[..., 1]
+    expected = src.double().cumsum(dim).to(dtype)
+    utils.gems_assert_equal(src.cumsum(dim), expected)
+
+    storage = raw.to(flag_gems.device)
+    x = storage[..., 1]
+    y = flag_gems.cumsum(x, dim)
+    assert y.dtype == dtype and y.shape == x.shape and y.is_contiguous()
+    utils.gems_assert_equal(y.cpu(), expected)
+    guard = torch.full_like(raw, -37)
+    target = guard.to(x.device)
+    out = target[..., 2]
+    assert flag_gems.cumsum_out(x, dim, out=out) is out
+    guard[..., 2] = expected
+    utils.gems_assert_equal(target.cpu(), guard)
+    utils.gems_assert_equal(storage.cpu(), raw)
+    assert flag_gems.cumsum_(x, dim) is x
+    raw[..., 1] = expected
+    utils.gems_assert_equal(storage.cpu(), raw)
+
+
+@pytest.mark.cumsum
+@pytest.mark.cumsum_
+@pytest.mark.cumsum_out
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend scan view flags")
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.int32]
+)
+@pytest.mark.parametrize("strided", [False, True])
+def test_ascend_scan_negative_storage(dtype, strided):
+    # A contiguous negative view has the same strides as an ordinary tensor.
+    # Check the backing tensors so a pair of missed negations cannot cancel.
+    host = ((torch.arange(1024 * 6) % 19) - 9).to(dtype).view(1024, 6)
+    storage = host.to(flag_gems.device)
+    guard = torch.full_like(host, -37)
+    target = guard.to(flag_gems.device)
+
+    def view(tensor):
+        return tensor[:, 1::2] if strided else tensor
+
+    logical = -view(host)
+    expected = logical.double().cumsum(-1).to(dtype)
+    utils.gems_assert_equal(logical.cumsum(-1, dtype=dtype), expected)
+    x = view(storage)._neg_view()
+    assert x.is_neg() and x.is_contiguous() == (not strided)
+    actual = flag_gems.cumsum(x, -1, dtype=dtype)
+    assert actual.dtype == dtype and actual.device == x.device
+    utils.gems_assert_equal(actual.cpu(), expected)
+    out = view(target)._neg_view()
+    assert flag_gems.cumsum_out(view(storage), -1, out=out) is out
+    view(guard).copy_(expected)
+    utils.gems_assert_equal(target.cpu(), guard)
+    utils.gems_assert_equal(storage.cpu(), host)
+    assert flag_gems.cumsum_(x, -1) is x
+    view(host).copy_(-expected)
+    utils.gems_assert_equal(storage.cpu(), host)

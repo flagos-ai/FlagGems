@@ -408,7 +408,7 @@ def test_cumsum_scalar_invalid_dim():
 @pytest.mark.parametrize("dim", [0, -1])
 @pytest.mark.skipif(
     flag_gems.cumsum_out is not generic_cumsum_out
-    and flag_gems.vendor_name not in ("kunlunxin", "enflame"),
+    and flag_gems.vendor_name not in ("kunlunxin", "enflame", "ascend"),
     reason="Backend does not yet expose the shared 0-D contract",
 )
 def test_cumsum_out_scalar(dim):
