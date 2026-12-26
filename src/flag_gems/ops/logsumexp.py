@@ -83,8 +83,11 @@ def logsumexp_kernel_non_inner(
         input_ptrs = input_ptr + inp_offset
         inp = tl.load(input_ptrs, mask=mask, other=-float("inf")).to(tl.float32)
         m = tl.max(inp, axis=0, keep_dims=True)
-        # Handle case where entire column is -inf
-        safe_m = tl.where(m == float("-inf"), tl.zeros_like(m), m)
+        # Handle cases where the max is not finite: an all -inf column
+        # needs shift 0 so exp() gives 0 (the result is fixed up to -inf
+        # below), and a column containing +inf needs shift 0 so its +inf
+        # entry contributes exp(+inf) instead of NaN from inf - inf.
+        safe_m = tl.where(tl.abs(m) == float("inf"), tl.zeros_like(m), m)
         e = tl.exp(inp - safe_m)
         z = tl.sum(e, axis=0, keep_dims=True)
         out = safe_m + tl.log(z)
@@ -106,11 +109,17 @@ def logsumexp_kernel_non_inner(
             )
             m_new = tl.maximum(m, inp)
             all_neg_inf = m_new == float("-inf")
-            z = tl.where(all_neg_inf, z, z * tl.exp(m - m_new) + tl.exp(inp - m_new))
+            # Once the running max reaches +inf, m - m_new and
+            # inp - m_new would be inf - inf = NaN for the lanes holding
+            # the +inf; those lanes must contribute exp(0) = 1 instead.
+            rescale = tl.where(m == m_new, 0.0, m - m_new)
+            shift = tl.where(inp == m_new, 0.0, inp - m_new)
+            z = tl.where(all_neg_inf, z, z * tl.exp(rescale) + tl.exp(shift))
             m = m_new
 
         m_reduced = tl.max(m, axis=0, keep_dims=True)
-        z = tl.sum(z * tl.exp(m - m_reduced), axis=0, keep_dims=True)
+        rescale = tl.where(m == m_reduced, 0.0, m - m_reduced)
+        z = tl.sum(z * tl.exp(rescale), axis=0, keep_dims=True)
         m = m_reduced
         # Handle case where all inputs were -inf
         out = tl.where(m == float("-inf"), m, m + tl.log(z))
@@ -139,8 +148,11 @@ def logsumexp_kernel_inner(
         mask = n_offsets < N
         inp = tl.load(input_ptrs, mask=mask, other=-float("inf")).to(tl.float32)
         m = tl.max(inp, axis=0)
-        # Handle case where all inputs are -inf
-        safe_m = tl.where(m == float("-inf"), 0.0, m)
+        # Handle cases where the max is not finite: an all -inf row
+        # needs shift 0 so exp() gives 0 (the result is fixed up to -inf
+        # below), and a row containing +inf needs shift 0 so its +inf
+        # entry contributes exp(+inf) instead of NaN from inf - inf.
+        safe_m = tl.where(tl.abs(m) == float("inf"), 0.0, m)
         e = tl.exp(inp - safe_m)
         z = tl.sum(e, axis=0)
         out = safe_m + tl.log(z)
@@ -161,11 +173,17 @@ def logsumexp_kernel_inner(
             )
             m_new = tl.maximum(m, inp)
             all_neg_inf = m_new == float("-inf")
-            z = tl.where(all_neg_inf, z, z * tl.exp(m - m_new) + tl.exp(inp - m_new))
+            # Once the running max reaches +inf, m - m_new and
+            # inp - m_new would be inf - inf = NaN for the lanes holding
+            # the +inf; those lanes must contribute exp(0) = 1 instead.
+            rescale = tl.where(m == m_new, 0.0, m - m_new)
+            shift = tl.where(inp == m_new, 0.0, inp - m_new)
+            z = tl.where(all_neg_inf, z, z * tl.exp(rescale) + tl.exp(shift))
             m = m_new
 
         m_reduced = tl.max(m, axis=0)
-        z = tl.sum(z * tl.exp(m - m_reduced), axis=0)
+        rescale = tl.where(m == m_reduced, 0.0, m - m_reduced)
+        z = tl.sum(z * tl.exp(rescale), axis=0)
         m = m_reduced
         # Handle case where all inputs were -inf
         out = tl.where(m == float("-inf"), m, m + tl.log(z))
