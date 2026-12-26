@@ -124,6 +124,9 @@ class BenchConfig:
         self.current_nodeid = None
         self.available_case_ids = set()
         self.executed_case_ids = set()
+        self.skipped_case_ids = set()
+        # Iterator skips validated against the active test and case selection.
+        self.matched_skipped_case_ids = set()
         self.parallel = 0
         self.mm_layout = None
         self.profile_only = False
@@ -808,6 +811,16 @@ def pytest_runtest_makereport(item, call):
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_logreport(report):
+    skipped_ids = []
+    if report.when == "call":
+        # Validate skips even when JSON recording is disabled.
+        prefix = report.nodeid + "::"
+        selected = getattr(Config, "case_ids", None)
+        skipped_ids = sorted(
+            case_id
+            for case_id in getattr(Config, "skipped_case_ids", ())
+            if case_id.startswith(prefix) and (selected is None or case_id in selected)
+        )
     if Config.reference_only:
         if report.outcome in {"failed", "skipped"}:
             Config.reference_records.append(
@@ -819,7 +832,21 @@ def pytest_runtest_logreport(report):
                     "pytest_phase": report.when,
                 }
             )
+        # Case iterators drop skipped workloads before yielding, so record them
+        # here for the reference report and the --case-id validation.
+        Config.reference_records.extend(
+            {
+                "case_id": case_id,
+                "nodeid": report.nodeid,
+                "operator": report.opid,
+                "status": "SKIP",
+                "reason": "Skipped by benchmark case iterator",
+            }
+            for case_id in skipped_ids
+        )
         return
+    if skipped_ids:
+        Config.matched_skipped_case_ids.update(skipped_ids)
     if not Config.record_json:
         return
 
@@ -829,11 +856,32 @@ def pytest_runtest_logreport(report):
     op = report.opid
     result = TEST_RESULTS.setdefault(op, {})
     reason = None if report.outcome == "passed" else get_reason(report)
+    outcome = report.outcome
+    if report.when == "call":
+        # Case iterators can skip workloads without raising pytest.skip().
+        # IDs include the nodeid; keep skips attached to their owning test.
+        if skipped_ids:
+            result.setdefault("skipped_cases", []).extend(
+                {
+                    "test_case": report.nodeid,
+                    "case_id": case_id,
+                    "phase": report.when,
+                    "reason": "Skipped by benchmark case iterator",
+                }
+                for case_id in skipped_ids
+            )
+            if outcome == "passed" and not any(
+                case_id.startswith(prefix) for case_id in Config.executed_case_ids
+            ):
+                outcome = "skipped"
+                reason = (
+                    "All selected benchmark cases were skipped by the case iterator"
+                )
     if report.outcome == "skipped":
         result.setdefault("skipped_cases", []).append(
             {"test_case": report.nodeid, "phase": report.when, "reason": reason}
         )
-    _record_outcome(op, report.outcome, report.nodeid, reason)
+    _record_outcome(op, outcome, report.nodeid, reason)
 
 
 def pytest_terminal_summary(terminalreporter, exitstatus, config):
@@ -969,6 +1017,9 @@ def pytest_sessionfinish(session, exitstatus):
         if Config.reference_only
         else set()
     )
+    if not Config.reference_only:
+        skipped = requested & Config.matched_skipped_case_ids
+        unknown = sorted(requested - Config.available_case_ids - skipped)
     not_executed = sorted(requested - Config.executed_case_ids - skipped)
     if unknown or not_executed:
         reporter = session.config.pluginmanager.get_plugin("terminalreporter")

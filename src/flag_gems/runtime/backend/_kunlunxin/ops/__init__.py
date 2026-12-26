@@ -784,6 +784,7 @@ from .less_equal_ import less_equal_, less_equal_scalar_
 from .lgamma import lgamma, lgamma_
 from .lift_fresh_copy import lift_fresh_copy
 from .linalg_cholesky import linalg_cholesky
+from .linalg_cholesky_ex import linalg_cholesky_ex  # noqa: F401
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
 from .linalg_eigh import _linalg_eigh, linalg_eigh  # noqa: F401
@@ -2122,6 +2123,7 @@ __all__ = [
     "lgamma_",
     "lift_fresh_copy",
     "linalg_cholesky",
+    "linalg_cholesky_ex",
     "linalg_cross",
     "linalg_cross_out",
     "linalg_det",

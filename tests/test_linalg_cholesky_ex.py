@@ -292,6 +292,11 @@ def test_linalg_cholesky_ex_beyond_max_order():
 
 
 @pytest.mark.linalg_cholesky_ex
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="generic kernel needs 5837312 bits of UB at BLOCK_N=64 while ascend "
+    "provides 1572864 (BiShengHIR ub overflow); generic/ascend limitation",
+)
 def test_linalg_cholesky_ex_max_order_supported():
     """The largest supported order still factorises correctly."""
     inp = _spd(64)

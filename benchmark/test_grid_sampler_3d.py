@@ -18,16 +18,35 @@ class GridSampler3DBenchmark(base.GenericBenchmark):
     def set_shapes(self, shape_file_path=None):
         self.shapes = GRID_SAMPLER_3D_SHAPES
 
-    def build_inputs(self, case):
-        if (
-            flag_gems.vendor_name == "kunlunxin"
-            and case.dtype in (torch.float16, torch.bfloat16)
-            and "latency_base" in self.to_bench_metrics
-            and not base.Config.skip_native
-        ):
-            base.Config.skipped_case_ids.add(case.case_id)
-            pytest.skip("Kunlunxin native grid_sampler_3d supports float32 inputs only")
-        return super().build_inputs(case)
+    def get_case_iter(self, dtype):
+        # Kunlunxin native grid_sampler_3d supports float32 inputs only, so the
+        # fp16/bf16 baseline cannot be measured there; skip those cases (the
+        # float32 cases still run) and record them like the other case-level
+        # native skips (amp_foreach, fake_quantize).
+        #
+        # The largest float32 shape (8, 32, 64, 64, 64) additionally crashes the
+        # native XDNN kernel deterministically (illegal memory access inside
+        # grid_sampler_3d), so no native baseline can be measured for it on
+        # kunlunxin; the gems candidate runs correctly on that shape.  Skip the
+        # case-level native baseline there too, leaving the three smaller shapes
+        # fully benchmarked.  When --skip_native is requested the crash cannot
+        # trigger (no baseline is measured) and the case is kept.
+        for case in super().get_case_iter(dtype):
+            if (
+                flag_gems.vendor_name == "kunlunxin"
+                and (
+                    dtype in (torch.float16, torch.bfloat16)
+                    or (
+                        dtype == torch.float32
+                        and tuple(case.shape["input"]) == (8, 32, 64, 64, 64)
+                    )
+                )
+                and "latency_base" in self.to_bench_metrics
+                and not base.Config.skip_native
+            ):
+                base.Config.skipped_case_ids.add(case.case_id)
+                continue
+            yield case
 
 
 def _case_fn(shape, dtype):
