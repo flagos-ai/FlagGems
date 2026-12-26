@@ -1271,7 +1271,7 @@ _FULL_CONFIG = (
         "add.Tensor",
         add,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("add_.Tensor", add_),
     (
@@ -2626,12 +2626,14 @@ _FULL_CONFIG = (
     ("msort.out", msort_out),
     ("mT", mT),
     ("mul.Scalar", mul),
+    # The Autograd fallthrough sits on the key of this backend alone: on the
+    # generic key it also takes the node of ATen away from CPU tensors.
     (
         "mul.Tensor",
         mul,
         None,
         (
-            ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
             if vendor_name == "nvidia"
             else ()
         ),
