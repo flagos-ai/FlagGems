@@ -571,6 +571,22 @@ def _linalg_solve_ex(A, B, *, left=True, check_errors=False):
         return result, A.clone(), pivots, info
 
     batch = math.prod(batch_shape) if batch_shape else 1
+    if batch == 0:
+        # B's batch is empty, so there is nothing to solve, but LU, pivots and
+        # info still describe A. The factors do not depend on the equation, so
+        # A is factored over its own batch by a left solve with one dummy
+        # column: the kernel cannot be launched over an empty batch, which
+        # devices such as Ascend reject instead of running nothing.
+        _, LU, pivots, info = _linalg_solve_ex(
+            A, torch.zeros(a_batch_shape + (n, 1), dtype=A.dtype, device=A.device)
+        )
+        if check_errors and bool((info != 0).any()):
+            _raise_singular(info)
+        result = torch.empty(batch_shape + (rows, cols), dtype=A.dtype, device=A.device)
+        if vector_rhs:
+            result = result.squeeze(-1)
+        return result, LU, pivots, info
+
     # The factorization only depends on A, but running it over the broadcast
     # batch keeps everything in one kernel launch; the repeated LU/pivots/info
     # rows are then narrowed back to A's own batch shape below.
