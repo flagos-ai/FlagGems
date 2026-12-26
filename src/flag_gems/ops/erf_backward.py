@@ -30,10 +30,9 @@ import math
 import torch
 import triton
 import triton.language as tl
-import triton.language.extra.libdevice as libdevice
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
+from flag_gems.utils import libentry, tl_extra_shim
 
 logger = logging.getLogger(__name__)
 
@@ -70,9 +69,10 @@ def _erf_backward_kernel(
     squared = (x32 * x32).to(dt)
 
     # Step 2: exponential = exp(-squared)  (fp32 math, rounded to storage dtype)
-    # libdevice.exp is bit-exact with ATen's expf; default tl.exp (ex2.approx
-    # lowering) differs by 1 ULP on a small fraction of elements.
-    e32 = libdevice.exp(-(squared.to(tl.float32)))
+    # The libdevice exp is bit-exact with ATen's expf; default tl.exp (ex2.approx
+    # lowering) differs by 1 ULP on a small fraction of elements. The shim is the
+    # libdevice of the backend: the CUDA one does not compile on Ascend.
+    e32 = tl_extra_shim.exp(-(squared.to(tl.float32)))
     exponential = e32.to(dt)
 
     # Step 3: tmp = M_2_SQRTPI * exponential  (fp32 scalar mul, rounded to dtype)

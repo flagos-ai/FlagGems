@@ -41,10 +41,9 @@ import math
 import torch
 import triton
 import triton.language as tl
-import triton.language.extra.libdevice as libdevice
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
+from flag_gems.utils import libentry, tl_extra_shim
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +84,9 @@ def _erfinv_backward_kernel(
 
     # Step 1: y = erfinv(x). ATen recomputes erfinv inside the backward graph;
     # libdevice.erfinv matches its `erfinv_kernel` for fp16/bf16/fp32 inputs.
-    y = libdevice.erfinv(xf)
+    # tl_extra_shim is the libdevice of the backend: the CUDA one does not
+    # compile on Ascend.
+    y = tl_extra_shim.erfinv(xf)
     if LOWP == 1:
         y = y.to(tl.float16).to(tl.float32)
     elif LOWP == 2:
@@ -101,7 +102,7 @@ def _erfinv_backward_kernel(
     # Step 3: exponential = exp(squared).
     if LOWP == 0:
         # libdevice.exp is bit-exact with ATen's expf on fp32.
-        exponential = libdevice.exp(squared)
+        exponential = tl_extra_shim.exp(squared)
     else:
         # ex2.approx.f32 has ~2 ULP of error, which the storage-dtype rounding
         # of this very step absorbs for fp16/bf16 inputs.
