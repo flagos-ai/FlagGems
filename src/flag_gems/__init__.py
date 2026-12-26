@@ -31,7 +31,9 @@ from flag_gems.modules import *  # noqa: F403
 from flag_gems.ops import *  # noqa: F403
 from flag_gems.ops._dirichlet_grad import _HAS_MAP_ELEMENTWISE
 from flag_gems.ops._upsample_nearest_exact2d import _upsample_nearest_exact2d_out
+from flag_gems.ops.conv_depthwise3d import conv_depthwise3d as _generic_conv_depthwise3d
 from flag_gems.ops.real import real_conjugate, real_device
+from flag_gems.ops.sgn import _sgn_view_keys
 from flag_gems.ops.sparse_coo_tensor_with_dims_and_tensors import (
     HAS_NATIVE_SPARSE_COO_CONSTRUCTOR as _HAS_NATIVE_SPARSE_COO_CONSTRUCTOR,
 )
@@ -56,7 +58,11 @@ try:
     #
     # Release builds (no ".dev") are left untouched. This does not change the
     # filename or metadata version, which stay bound to `version` above.
-    if ".dev" in __version__ and _commit_id:
+    #
+    # setuptools-scm dev builds since v9 embed the commit in the local version
+    # segment already (e.g. '5.6.0.dev0+g6d39eecbd'), so only append the commit
+    # id when it is not already present, avoiding a doubled '+g<hash>+g<hash>'.
+    if ".dev" in __version__ and _commit_id and _commit_id not in __version__:
         __version__ = f"{__version__}+{_commit_id}"
 except ImportError:
     try:
@@ -70,12 +76,29 @@ vendor_name = runtime.device.vendor_name
 backend_info = runtime.device
 aten_lib = torch.library.Library("aten", "IMPL")
 
+# The generic ``cos``, captured before ``SpecOpRegistrar`` below replaces the
+# module global with a vendor override. ``_FULL_CONFIG`` needs a stable
+# reference to it: the ``cos`` entry carries an Autograd fallthrough that is
+# only valid for this implementation (see ``_cos_config``).
+_cos_generic = cos
+
 # Keep the implementation that owns CholeskySolveFunction before backend
 # registration can replace it with a forward-only kernel.
 _generic_cholesky_solve = cholesky_solve
 
 # Register all ops in the current backend with SpecOpRegistrar to support architecture-specialized implementations
 SpecOpRegistrar(registry=globals(), vendor=vendor_name).apply()
+
+# Generic and NVIDIA Hopper sqrt already handle autograd. Only wrap the
+# forward-only implementations supplied by other backends.
+if sqrt is not _ops.sqrt and vendor_name != "nvidia":
+    from flag_gems.ops.sqrt import _sqrt as _sqrt_autograd
+
+    _specialized_sqrt = sqrt
+
+    def sqrt(A):
+        return _sqrt_autograd(A, _specialized_sqrt)
+
 
 # Forward-only gt_ overrides still need the generic autograd and version checks.
 # Ascend's tensor overload already delegates to the generic implementation.
@@ -86,6 +109,16 @@ if vendor_name in ("ascend", "metax"):
         gt_scalar_ = _with_gt_autograd(gt_scalar_, scalar=True)
     if vendor_name == "metax" and gt_tensor_ is not _ops.gt_tensor_:
         gt_tensor_ = _with_gt_autograd(gt_tensor_, scalar=False)
+
+# Preserve the shared Scalar contract for a lone NaN while retaining backend
+# overrides for ordinary clamp and the separate Tensor/min/max overloads.
+if clamp is not _ops.clamp or clamp_ is not _ops.clamp_:
+    from flag_gems.ops.clamp import _with_clamp_scalar_nan
+
+    if clamp is not _ops.clamp:
+        clamp = _with_clamp_scalar_nan(clamp, _ops.clamp)
+    if clamp_ is not _ops.clamp_:
+        clamp_ = _with_clamp_scalar_nan(clamp_, _ops.clamp_)
 
 registrar = GeneralOpRegistrar
 current_work_registrar = None
@@ -110,6 +143,15 @@ QUANTIZED_DISPATCH_KEY = "Quantized" + backend_info.dispatch_key
 QUANTIZED_KEYS = tuple(
     dict.fromkeys((QUANTIZED_DISPATCH_KEY, QUANTIZED_CUDA_DISPATCH_KEY))
 )
+
+
+def _sgn_dispatch(op, fn):
+    if vendor_name != "ascend":
+        return ()
+    extra = ((AUTOGRAD_BACKEND_DISPATCH_KEY, fn),) if op == "sgn_" else ()
+    if hasattr(torch.library, "get_kernel"):
+        extra += _sgn_view_keys(op, fn)
+    return extra
 
 
 def torch_ge(v):
@@ -141,6 +183,42 @@ if vendor_name in ("nvidia", "mthreads"):
     )
 else:
     _quantile_config = (("quantile", quantile),)
+
+
+def _can_register_values_coo():
+    # The Autograd key is shared with compressed layouts. Keep native values()
+    # for every layout unless we can delegate those calls to the original kernel.
+    from flag_gems.ops.values_coo import capture_native_values_kernel
+
+    return capture_native_values_kernel(AUTOGRAD_BACKEND_DISPATCH_KEY)
+
+
+# Autograd fallthrough: the CosFunction wrapper owns the differentiable path.
+# Without it the device-key override drops ATen's autograd formula and
+# torch.cos() takes the native backward. Only an implementation that builds
+# that node marks itself ``attaches_autograd``: the generic
+# ``flag_gems.ops.cos`` does, while a backend override that publishes just a
+# forward (``_kunlunxin``, ``_cambricon``, ``_spacemit``, ...) does not. Bind
+# the generic callable here so the entry always declares the marked one; the
+# registrar drops the fallthrough when a backend override (or a later
+# DynamicOpOverride) replaced it with an unmarked forward-only function, which
+# would otherwise leave ``torch.cos`` with no ``grad_fn`` at all.
+_cos_config = (
+    (
+        "cos",
+        _cos_generic,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
+)
+
+
+def _enable_cudnn_ctc_loss():
+    if vendor_name != "kunlunxin":
+        return vendor_name == "nvidia"
+    import triton
+
+    return triton.runtime.driver.active.get_current_target().arch == 3
 
 
 _FULL_CONFIG = (
@@ -268,8 +346,8 @@ _FULL_CONFIG = (
     # gradient and applies the `zero_infinity` mask, which is exactly what the
     # forward already returns. `.out` needs no entry either -- the autogenerated
     # composite calls `.default` and resizes/copies the results itself.
-    ("_cudnn_ctc_loss", cudnn_ctc_loss, lambda: vendor_name == "nvidia"),
-    ("_cudnn_ctc_loss.Tensor", cudnn_ctc_loss, lambda: vendor_name == "nvidia"),
+    ("_cudnn_ctc_loss", cudnn_ctc_loss, _enable_cudnn_ctc_loss),
+    ("_cudnn_ctc_loss.Tensor", cudnn_ctc_loss, _enable_cudnn_ctc_loss),
     ("_cudnn_rnn", cudnn_rnn),
     ("_cudnn_rnn_backward", cudnn_rnn_backward),
     ("_cudnn_rnn_flatten_weight", cudnn_rnn_flatten_weight),
@@ -547,7 +625,12 @@ _FULL_CONFIG = (
     ("_linalg_eigvals", _linalg_eigvals),
     ("_linalg_slogdet", _linalg_slogdet),
     ("_linalg_solve_ex", _linalg_solve_ex),
-    ("_linalg_svd", _linalg_svd),
+    (
+        "_linalg_svd",
+        _linalg_svd,
+        None,
+        ("Autograd" + backend_info.dispatch_key,) if vendor_name == "ascend" else (),
+    ),
     ("_list_to_tensor", _list_to_tensor),
     ("_log_softmax", log_softmax),
     ("_log_softmax.out", log_softmax_out),
@@ -1027,8 +1110,26 @@ _FULL_CONFIG = (
     ("_trilinear.out", _trilinear_out),
     ("_unique2", _unique2),
     ("_unpack_dual", _unpack_dual, None, (AUTOGRAD_DISPATCH_KEY,)),
-    ("_unsafe_index.Tensor", unsafe_index),
-    ("_unsafe_index_put", unsafe_index_put),
+    (
+        "_unsafe_index.Tensor",
+        unsafe_index,
+        None,
+        (
+            (f"Autograd{backend_info.dispatch_key}",)
+            if unsafe_index.__module__ == "flag_gems.ops.unsafe_index"
+            else ()
+        ),
+    ),
+    (
+        "_unsafe_index_put",
+        unsafe_index_put,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if unsafe_index_put is _ops.unsafe_index_put
+            else ()
+        ),
+    ),
     (
         "_unsafe_masked_index",
         _unsafe_masked_index,
@@ -1041,6 +1142,7 @@ _FULL_CONFIG = (
         None,
         (f"Autograd{backend_info.dispatch_key}",),
     ),
+    ("_unsafe_view", unsafe_view, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("_upsample_bicubic2d_aa", _upsample_bicubic2d_aa),
     ("_upsample_bicubic2d_aa_backward", _upsample_bicubic2d_aa_backward),
     ("_upsample_bilinear2d_aa", _upsample_bilinear2d_aa),
@@ -1283,7 +1385,13 @@ _FULL_CONFIG = (
     ("arcsinh_", arcsinh_),
     ("arctan", arctan),
     ("arctan2", arctan2),
-    ("arctan2_", arctan2_),
+    # The Ascend implementation owns the composite alias's autograd node.
+    (
+        "arctan2_",
+        arctan2_,
+        None,
+        (f"Autograd{backend_info.dispatch_key}",) if vendor_name == "ascend" else (),
+    ),
     ("arctan_", arctan_),
     ("arctanh", arctanh),
     ("arctanh.out", arctanh_out),
@@ -1614,7 +1722,18 @@ _FULL_CONFIG = (
     ("conv2d.padding", conv2d),
     ("conv3d", conv3d),
     ("conv3d.padding", conv3d),
-    ("conv_depthwise3d", conv_depthwise3d),
+    # Only the generic implementation installs ConvDepthwise3DFunction.
+    # Forward-only overrides (e.g. GCU400) need ATen's autograd formula.
+    (
+        "conv_depthwise3d",
+        conv_depthwise3d,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if conv_depthwise3d is _generic_conv_depthwise3d
+            else ()
+        ),
+    ),
     ("conv_tbc", conv_tbc),
     ("conv_tbc.out", conv_tbc_out),
     ("conv_tbc_backward", conv_tbc_backward),
@@ -1653,7 +1772,7 @@ _FULL_CONFIG = (
     ),
     ("copysign_.Tensor", copysign_),
     ("corrcoef", corrcoef),
-    ("cos", cos),
+    *_cos_config,
     ("cos_", cos_),
     # Autograd fallthrough: the CoshFunction wrapper owns the differentiable
     # path. Without it the device-key override drops ATen's autograd formula
@@ -1697,7 +1816,17 @@ _FULL_CONFIG = (
     ("cudnn_convolution_backward", cudnn_convolution_backward),
     ("cudnn_convolution_relu", cudnn_convolution_relu),
     ("cudnn_convolution_relu.out", cudnn_convolution_relu_out),
-    ("cudnn_convolution_transpose", cudnn_convolution_transpose),
+    # Autograd fallthrough: CudnnConvolutionTranspose owns the differentiable
+    # path, so ``backward`` runs the Triton input-gradient kernel instead of
+    # ATen's ``CudnnConvolutionTransposeBackward0`` (which routes to cuDNN's
+    # convolution_backward). Without this the kernel is reachable only by a
+    # direct Python call.
+    (
+        "cudnn_convolution_transpose",
+        cudnn_convolution_transpose,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("cudnn_grid_sampler", cudnn_grid_sampler),
     ("cudnn_grid_sampler.out", cudnn_grid_sampler_out),
     ("cudnn_grid_sampler_backward", cudnn_grid_sampler_backward),
@@ -1835,17 +1964,56 @@ _FULL_CONFIG = (
     ("fill_.Tensor", fill_tensor_),
     ("fill_diagonal_", fill_diagonal_),
     ("fix", fix),
-    ("fix_", fix_),
+    (
+        "fix_",
+        fix_,
+        None,
+        (
+            # Truncation commutes with negation. Preserve the lazy view
+            # instead of materializing it with Neg, unavailable for NPU FP8.
+            (
+                (torch._C.DispatchKey.Negative.name, torch.library.fallthrough_kernel),
+                (AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),
+            )
+            if vendor_name == "ascend"
+            else ()
+        ),
+    ),
     ("flatten_dense_tensors", flatten_dense_tensors),
     ("flip", flip),
     ("fliplr", fliplr),
     ("flipud", flipud),
-    ("float_power.Scalar", float_power_scalar_tensor),
+    (
+        "float_power.Scalar",
+        float_power_scalar_tensor,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if vendor_name == "ascend" else (),
+    ),
     ("float_power.Scalar_out", float_power_scalar_tensor_out),
-    ("float_power.Tensor_Scalar", float_power_tensor_scalar),
-    ("float_power.Tensor_Scalar_out", float_power_tensor_scalar_out),
-    ("float_power.Tensor_Tensor", float_power_tensor_tensor),
-    ("float_power.Tensor_Tensor_out", float_power_tensor_tensor_out),
+    (
+        "float_power.Tensor_Scalar",
+        float_power_tensor_scalar,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if vendor_name == "ascend" else (),
+    ),
+    (
+        "float_power.Tensor_Scalar_out",
+        float_power_tensor_scalar_out,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if vendor_name == "ascend" else (),
+    ),
+    (
+        "float_power.Tensor_Tensor",
+        float_power_tensor_tensor,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if vendor_name == "ascend" else (),
+    ),
+    (
+        "float_power.Tensor_Tensor_out",
+        float_power_tensor_tensor_out,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if vendor_name == "ascend" else (),
+    ),
     ("float_power_.Scalar", float_power_tensor_scalar_),
     ("float_power_.Tensor", float_power_tensor_tensor_),
     ("floor", floor),
@@ -2302,7 +2470,12 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("linalg_solve_triangular.out", linalg_solve_triangular_out),
-    ("linalg_svd", linalg_svd),
+    (
+        "linalg_svd",
+        linalg_svd,
+        None,
+        ("Autograd" + backend_info.dispatch_key,) if vendor_name == "ascend" else (),
+    ),
     ("linalg_svdvals", linalg_svdvals),
     ("linalg_tensorinv", linalg_tensorinv),
     ("linalg_tensorinv.out", linalg_tensorinv_out),
@@ -2391,6 +2564,8 @@ _FULL_CONFIG = (
     ("masked_scatter_backward", masked_scatter_backward),
     ("masked_select", masked_select),
     ("masked_select_backward", masked_select_backward),
+    ("matmul", matmul),
+    ("matmul.out", matmul_out),
     ("matmul_backward", matmul_backward),
     ("matrix_exp", matrix_exp),
     ("matrix_exp_backward", matrix_exp_backward),
@@ -2589,9 +2764,36 @@ _FULL_CONFIG = (
         (f"Autograd{backend_info.dispatch_key}",),
     ),
     ("norm_except_dim", norm_except_dim),
-    ("normal.float_Tensor", normal_float_tensor),
-    ("normal.Tensor_float", normal_tensor_float),
-    ("normal.Tensor_Tensor", normal_tensor_tensor),
+    (
+        "normal.float_Tensor",
+        normal_float_tensor,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if normal_float_tensor is _ops.normal_float_tensor
+            else ()
+        ),
+    ),
+    (
+        "normal.Tensor_float",
+        normal_tensor_float,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if normal_tensor_float is _ops.normal_tensor_float
+            else ()
+        ),
+    ),
+    (
+        "normal.Tensor_Tensor",
+        normal_tensor_tensor,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if normal_tensor_tensor is _ops.normal_tensor_tensor
+            else ()
+        ),
+    ),
     ("normal_", normal_, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("normal_functional", normal_functional),
     ("not_equal.Scalar", not_equal_scalar),
@@ -2612,18 +2814,60 @@ _FULL_CONFIG = (
     ("permute_copy", permute_copy),
     ("pin_memory", pin_memory, None, ["CompositeImplicitAutograd"]),
     ("pinverse", pinverse, None, (AUTOGRAD_DISPATCH_KEY,)),
-    ("pixel_shuffle", pixel_shuffle),
-    ("pixel_unshuffle", pixel_unshuffle),
+    (
+        "pixel_shuffle",
+        pixel_shuffle,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if pixel_shuffle is _ops.pixel_shuffle else (),
+    ),
+    (
+        "pixel_unshuffle",
+        pixel_unshuffle,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if pixel_unshuffle is _ops.pixel_unshuffle
+            else ()
+        ),
+    ),
     ("pixel_unshuffle.out", pixel_unshuffle_out),
     ("poisson", poisson, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("poisson_nll_loss", poisson_nll_loss),
     ("polar", polar, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("polygamma", polygamma, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("polygamma.out", polygamma_out),
-    ("polygamma_", polygamma_),
-    ("pow.Scalar", pow_scalar),
-    ("pow.Tensor_Scalar", pow_tensor_scalar),
-    ("pow.Tensor_Tensor", pow_tensor_tensor),
+    (
+        "polygamma_",
+        polygamma_,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if polygamma_ is _ops.polygamma_ else (),
+    ),
+    (
+        "pow.Scalar",
+        pow_scalar,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if pow_scalar is _ops.pow_scalar else (),
+    ),
+    (
+        "pow.Tensor_Scalar",
+        pow_tensor_scalar,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if pow_tensor_scalar is _ops.pow_tensor_scalar
+            else ()
+        ),
+    ),
+    (
+        "pow.Tensor_Tensor",
+        pow_tensor_tensor,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if pow_tensor_tensor is _ops.pow_tensor_tensor
+            else ()
+        ),
+    ),
     ("pow_.Scalar", pow_tensor_scalar_),
     ("pow_.Tensor", pow_tensor_tensor_),
     ("prelu", prelu),
@@ -2710,6 +2954,24 @@ _FULL_CONFIG = (
     ("randint_like", randint_like),
     ("randn", randn),
     ("randn_like", randn_like),
+    (
+        "random_",
+        random_,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
+    (
+        "random_.from",
+        random_from_,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
+    (
+        "random_.to",
+        random_to_,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("randperm", randperm),
     ("range", range),
     ("ravel", ravel),
@@ -2752,9 +3014,27 @@ _FULL_CONFIG = (
     ("relu6", relu6),
     ("relu6_", relu6_),
     ("relu_", relu_),
-    ("remainder.Scalar", remainder),
+    (
+        "remainder.Scalar",
+        remainder,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if remainder is _ops.remainder
+            else ()
+        ),
+    ),
     ("remainder.Scalar_Tensor", remainder),
-    ("remainder.Tensor", remainder),
+    (
+        "remainder.Tensor",
+        remainder,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if remainder is _ops.remainder
+            else ()
+        ),
+    ),
     ("remainder_.Scalar", remainder_),
     ("remainder_.Tensor", remainder_),
     (
@@ -2865,12 +3145,40 @@ _FULL_CONFIG = (
     ),
     ("scalar_tensor", scalar_tensor),
     ("scatter.reduce", scatter),
-    ("scatter.src", scatter),
+    (
+        "scatter.src",
+        scatter,
+        None,
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if scatter is _ops.scatter or vendor_name == "ascend"
+            else ()
+        ),
+    ),
     ("scatter_.reduce", scatter_),
     ("scatter_.src", scatter_),
-    ("scatter_add", scatter_add),
+    (
+        "scatter_add",
+        scatter_add,
+        None,
+        (
+            (f"Autograd{backend_info.dispatch_key}",)
+            if scatter_add.__module__ == "flag_gems.ops.scatter_add"
+            else ()
+        ),
+    ),
     ("scatter_add_", scatter_add_),
-    ("scatter_reduce.two", scatter_reduce),
+    (
+        "scatter_reduce.two",
+        scatter_reduce,
+        None,
+        (
+            (f"Autograd{backend_info.dispatch_key}",)
+            if scatter_reduce.__module__ == "flag_gems.ops.scatter_reduce"
+            or vendor_name == "ascend"
+            else ()
+        ),
+    ),
     ("scatter_reduce.two_out", scatter_reduce_out),
     ("scatter_reduce_.two", scatter_reduce_),
     ("searchsorted.Scalar", searchsorted_scalar),
@@ -2891,10 +3199,11 @@ _FULL_CONFIG = (
         "sgn",
         sgn,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+        + _sgn_dispatch("sgn", sgn),
     ),
-    ("sgn.out", sgn_out),
-    ("sgn_", sgn_),
+    ("sgn.out", sgn_out, None, _sgn_dispatch("sgn.out", sgn_out)),
+    ("sgn_", sgn_, None, _sgn_dispatch("sgn_", sgn_)),
     ("sigmoid", sigmoid),
     ("sigmoid_", sigmoid_),
     ("sigmoid_backward", sigmoid_backward),
@@ -2907,11 +3216,20 @@ _FULL_CONFIG = (
     ("silu_", silu_),
     ("silu_backward", silu_backward),
     ("silu_backward.grad_input", silu_backward_out),
-    ("sin", sin),
+    ("sin", sin, None, (AUTOGRAD_BACKEND_DISPATCH_KEY,) if sin is _ops.sin else ()),
     ("sin_", sin_),
-    ("sinc", sinc),
+    ("sinc", sinc, None, (AUTOGRAD_BACKEND_DISPATCH_KEY,) if sinc is _ops.sinc else ()),
     ("sinc_", sinc_),
-    ("sinh", sinh),
+    (
+        "sinh",
+        sinh,
+        None,
+        (
+            (f"Autograd{backend_info.dispatch_key}",)
+            if sinh.__module__ == "flag_gems.ops.sinh"
+            else ()
+        ),
+    ),
     ("sinh_", sinh_),
     ("slice_backward", slice_backward),
     ("slice_copy.Tensor", slice_copy),
@@ -3102,7 +3420,14 @@ _FULL_CONFIG = (
     ("special_zeta.self_scalar_out", special_zeta_scalar_tensor_out),
     ("split_copy.Tensor", split_copy),
     ("split_with_sizes_copy", split_with_sizes_copy),
-    ("sqrt", sqrt),
+    # Route grad-requiring sqrt calls through the FlagGems wrappers:
+    # ATen's native Autograd kernel would otherwise bypass their custom Function.
+    (
+        "sqrt",
+        sqrt,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("sqrt_", sqrt_),
     ("square", square),
     ("square.out", square_out),
@@ -3277,7 +3602,18 @@ _FULL_CONFIG = (
     ("tril_", tril_),
     ("tril_indices", tril_indices),
     ("triplet_margin_loss", triplet_margin_loss),
-    ("triu", triu),
+    # Only the generic triu uses TriuFunction. Forward-only backend
+    # overrides need ATen's native autograd formula.
+    (
+        "triu",
+        triu,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if triu is _ops.triu
+            else ()
+        ),
+    ),
     ("triu_", triu_),
     ("triu_indices", triu_indices),
     ("true_divide.out", true_divide_out),
@@ -3342,31 +3678,100 @@ _FULL_CONFIG = (
     ("upsample_trilinear3d", upsample_trilinear3d),
     ("upsample_trilinear3d_backward", upsample_trilinear3d_backward),
     ("value_selecting_reduction_backward", value_selecting_reduction_backward),
+    # Autograd-key override: ``aten::values`` on a sparse COO tensor is a
+    # differentiable view whose ATen backward is the C++ ``ValuesBackward0``.
+    # ``values_coo`` replaces it and routes the VJP to
+    # ``flag_gems.values_backward``. The key must be Autograd (not the device
+    # key): ``ADInplaceOrView`` runs first and would reject an output that
+    # already carries autograd metadata. There is deliberately no
+    # "values_backward" entry: ATen has no ``aten::values_backward`` schema, so
+    # the backward kernel is reached only through ``_ValuesFunction.backward``.
+    ("values", values_coo, _can_register_values_coo, (AUTOGRAD_BACKEND_DISPATCH_KEY,)),
     ("values_copy", values_copy, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("values_copy.out", values_copy_out, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("vander", vander),
     ("var", var),
     ("var.correction", var_correction),
     ("var.dim", var_dim),
-    ("var_mean.correction", var_mean),
-    ("vdot", vdot),
+    # Only the generic wrapper builds a VarMeanFunction node. Forward-only
+    # backend overrides need ATen's autograd formula.
+    (
+        "var_mean.correction",
+        var_mean,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if var_mean is _ops.var_mean
+            else ()
+        ),
+    ),
+    # Only the generic vdot builds VdotFunction. Forward-only backend
+    # overrides need ATen's autograd formula.
+    (
+        "vdot",
+        vdot,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if vdot is _ops.vdot
+            else ()
+        ),
+    ),
     ("view_as_complex_copy", view_as_complex_copy),
     ("view_as_real_copy", view_as_real_copy),
     ("view_copy", view_copy),
     ("vstack", vstack),
-    ("where.self", where_self),
+    # Only the generic implementation supplies WhereFunction.backward.
+    # Forward-only backend overrides need ATen's native autograd formula.
+    (
+        "where.self",
+        where_self,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if where_self is _ops.where_self
+            else ()
+        ),
+    ),
     ("where.self_out", where_self_out),
     ("xlogy.OutScalar_Other", xlogy_tensor_scalar_out),
     ("xlogy.OutScalar_Self", xlogy_scalar_tensor_out),
     ("xlogy.OutTensor", xlogy_out),
     ("xlogy.Scalar_Other", xlogy_tensor_scalar),
     ("xlogy.Scalar_Self", xlogy_scalar_tensor),
-    ("xlogy.Tensor", xlogy),
+    # Only the generic forward installs XlogyFunction. Forward-only backend
+    # overrides still need ATen's autograd kernel.
+    (
+        "xlogy.Tensor",
+        xlogy,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if xlogy is _ops.xlogy
+            else ()
+        ),
+    ),
     ("xlogy_.Scalar_Other", xlogy_tensor_scalar_),
     ("xlogy_.Tensor", xlogy_),
     ("zero", zero),
     ("zero.out", zero_out),
-    ("zero_", zero_),
+    # Only the generic zero_ handles leaf checks, versioning and backward.
+    # Forward-only backend overrides need ATen's native autograd wrapper.
+    # The backend-specific Autograd key must hold a real implementation rather
+    # than a fallthrough: with a fallthrough, ``ADInplaceOrView`` runs first and
+    # (a) zeroes the tensor before the leaf guard can reject the call and
+    # (b) bumps the version counter a second time on top of
+    # ``ZeroFunction.mark_dirty``. ``zero_`` performs the guard before writing
+    # and owns the single bump itself. Same wiring as ``gt_``/``ge_``.
+    # There is deliberately no "zero_backward" entry: ATen has no
+    # ``aten::zero_backward`` schema, so the backward kernel is reached only
+    # through ZeroFunction.backward.
+    (
+        "zero_",
+        zero_,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if zero_ is _ops.zero_ else (),
+    ),
     ("zeros", zeros),
     ("zeros_like", zeros_like),
 )
@@ -3614,9 +4019,23 @@ __all__ = [
     "linalg_eigh_backward",
     "linalg_solve_ex_backward",
     "linalg_svd_backward",
+    "log10_backward",
+    "log1p_backward",
+    "log2_backward",
+    "log_softmax_backward",
     "logaddexp2_backward",
     "logaddexp_backward",
+    "logcumsumexp_backward",
+    "logsumexp_backward",
+    "lu_unpack_backward",
+    "max_backward",
+    "max_pool3d_backward",
+    "max_unpool2d_backward",
+    "max_unpool3d_backward",
     "maximum_backward",
+    "mean_backward",
+    "median_backward",
+    "min_backward",
     "minimum_backward",
     "mm_backward",
     "mode_backward",
@@ -3632,6 +4051,7 @@ __all__ = [
     "sparse_addmm_backward",
     "sparse_coo_tensor_with_dims_and_tensors_backward",
     "sparse_log_softmax_backward",
+    "sparse_sparse_matmul_backward",
     "standard_gamma_backward",
     "use_gems",
 ]

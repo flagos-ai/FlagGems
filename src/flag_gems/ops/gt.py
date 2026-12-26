@@ -21,7 +21,16 @@ import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.comparison import check_comparison_write, comparison_backward
-from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
+from flag_gems.utils.scalar_promotion import (
+    cast_operand,
+    comparison_dtype,
+    comparison_payload,
+    kernel_dtype,
+    narrow_ascend_weak_fp64_tensors,
+    pointwise_output,
+    scalar_payload,
+)
+from flag_gems.utils.scalar_utils import comparison_scalar, wrap_scalar_to_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -63,16 +72,51 @@ def gt_func_scalar(x, y):
     return x.to(tl.int64) > y.to(tl.int64)
 
 
+# Keep the two-argument kernels above for backend fallbacks.
+# The generic gt entry points pass the ATen dtype and runtime scalar bits.
+@pointwise_dynamic(
+    is_tensor=[True, True, False],
+    dtypes=[None, None, tl.constexpr],
+    promotion_methods=[(0, 1, "ALWAYS_BOOL")],
+)
+@triton.jit
+def _gt_tensor_typed(x, y, DTYPE: tl.constexpr):
+    return x.to(DTYPE) > y.to(DTYPE)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, False, False, False],
+    dtypes=[None, None, tl.constexpr, tl.constexpr],
+    promotion_methods=[(0, 1, "ALWAYS_BOOL")],
+)
+@triton.jit
+def _gt_scalar_typed(x, y, DTYPE: tl.constexpr, Y_BITS: tl.constexpr):
+    return x.to(DTYPE) > cast_operand(y, DTYPE, Y_BITS)
+
+
 def gt(A, B):
     logger.debug("GEMS GT")
-    if isinstance(B, torch.Tensor):
-        return gt_func(A, B)
-    return gt_scalar(A, B)
+    if not isinstance(B, torch.Tensor):
+        return gt_scalar(A, B)
+    dtype = comparison_dtype(A, B)
+    out = pointwise_output((A, B), torch.bool)
+    if A.device.type == "npu" and dtype == torch.float64:
+        from flag_gems.runtime.backend._ascend.compare_fp64 import compare_tensor
+
+        return compare_tensor(A, B, out, "gt")
+    if A.device.type == "npu" and (
+        A.dtype == torch.float64 or B.dtype == torch.float64
+    ):
+        A, B = narrow_ascend_weak_fp64_tensors(A, B, dtype)
+    return _gt_tensor_typed(A, B, kernel_dtype(dtype), out0=out)
 
 
 def gt_scalar(A, B):
     logger.debug("GEMS GT_SCALAR")
-    return gt_func_scalar(A, wrap_scalar_to_dtype(B, A.dtype))
+    dtype = comparison_dtype(A, B)
+    out = pointwise_output((A,), torch.bool)
+    value, is_bits = scalar_payload(comparison_scalar(B, dtype), dtype)
+    return _gt_scalar_typed(A, value, kernel_dtype(dtype), is_bits, out0=out)
 
 
 def gt_backward_(grad_output, other_shape=None, *, other_dtype=None, need_self=True):
@@ -86,8 +130,15 @@ def gt_backward_(grad_output, other_shape=None, *, other_dtype=None, need_self=T
 
 
 def _write_inplace(receiver, other):
-    kernel = gt_func if isinstance(other, torch.Tensor) else gt_func_scalar
-    kernel(receiver, other, out0=receiver)
+    scalar = not isinstance(other, torch.Tensor)
+    dtype = comparison_dtype(receiver, other)
+    pointwise_output((receiver, other), torch.bool, receiver)
+    if scalar:
+        value, is_bits = comparison_payload(other, dtype)
+        return _gt_scalar_typed(
+            receiver, value, kernel_dtype(dtype), is_bits, out0=receiver
+        )
+    return _gt_tensor_typed(receiver, other, kernel_dtype(dtype), out0=receiver)
 
 
 class _GtInplace(torch.autograd.Function):

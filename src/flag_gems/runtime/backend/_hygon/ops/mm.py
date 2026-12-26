@@ -45,6 +45,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.flagtune import _flagtune_state_key
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.gemm_contract import matrix_contract
 
 from .bmm.gemm import use_tuned_path
 from .gemm_config_profiles import SHARED_HCU_OPTIONS as _SHARED_HCU_OPTIONS
@@ -1031,6 +1032,23 @@ def _load_parts(
     lo, hi = tl.split(full.reshape((BM, 2, BK // 2)).permute((0, 2, 1)))
     return (lo, hi)
 
+@matrix_contract(2)
+def mm(a, b):
+    logger.debug("GEMS_HYGON MM")
+    device = a.device
+    # handle non-contiguous inputs if necessary
+    if a.stride(0) > 1 and a.stride(1) > 1:
+        a = a.contiguous()
+    if b.stride(0) > 1 and b.stride(1) > 1:
+        b = b.contiguous()
+    # checks constraints
+    assert a.shape[1] == b.shape[0], "incompatible dimensions"
+    M, K = a.shape
+    _, N = b.shape
+    # allocates output
+    c_dtype = get_higher_dtype(a.dtype, b.dtype)
+    c = torch.empty((M, N), device=device, dtype=c_dtype)
+    return _launch_mm(a, b, c)
 
 @triton.jit
 def _read_cooperative_b(owner, slot, start: tl.constexpr, half_k: tl.constexpr):

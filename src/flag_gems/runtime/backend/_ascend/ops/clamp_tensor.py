@@ -54,10 +54,11 @@ Program shape
 import logging
 
 import torch
-import torch_npu  # noqa: F401  (must precede triton on this stack)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
@@ -72,13 +73,13 @@ def _vector_cores(dev):
     if n is None:
         n = 0
         try:
-            n = int(torch.npu.get_device_properties(dev).vector_core_num or 0)
+            n = int(torch_device_fn.get_device_properties(dev).vector_core_num or 0)
         except Exception:
             n = 0
         if n <= 0:
             try:
                 n = int(
-                    torch_npu.npu.npu_config.get_device_limit(dev).get(
+                    torch_device_fn.npu_config.get_device_limit(dev).get(
                         "vector_core_num", 0
                     )
                     or 0
@@ -175,6 +176,23 @@ def clamp_tensor(A, mini=None, maxi=None, **kwargs):
     else:
         has_lo, has_hi = True, True
 
+    if A.dtype == torch.float64:
+        from flag_gems.runtime.backend._ascend.clamp_fp64 import supports_tensor_bounds
+
+        if supports_tensor_bounds(A, mini, maxi):
+            from flag_gems.ops.clamp import clamp_tensor as generic_clamp_tensor
+
+            return generic_clamp_tensor(A, mini, maxi)
+
+    # The flat kernel needs shape- and dtype-matched tensor bounds.
+    if any(
+        bound is not None and (bound.shape != A.shape or bound.dtype != A.dtype)
+        for bound in (mini, maxi)
+    ):
+        from flag_gems.ops.clamp import clamp_tensor as generic_clamp_tensor
+
+        return generic_clamp_tensor(A, mini, maxi)
+
     if not A.is_contiguous():
         A = A.contiguous()
     if has_lo and not mini.is_contiguous():
@@ -208,7 +226,7 @@ def clamp_tensor(A, mini=None, maxi=None, **kwargs):
         nb = (n + (block - 1)) // block
         dev = A.device.index
         if dev is None:
-            dev = torch.npu.current_device()
+            dev = torch_device_fn.current_device()
         cores = _vector_cores(dev)
         grid = (nb if nb < cores else cores,)
 
