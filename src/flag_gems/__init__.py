@@ -3109,7 +3109,17 @@ _FULL_CONFIG = (
         None,
         (SPARSE_CSR_DISPATCH_KEY,),
     ),
-    ("row_stack", row_stack),
+    # Autograd fallthrough: the _RowStack wrapper owns the differentiable path.
+    # Without it the Autograd key takes the fallback PyTorch keeps for operators
+    # without an autograd kernel, which warns in the backward pass. It is on the
+    # key of this backend, the only one that has a FlagGems kernel: the generic
+    # Autograd key is hit by the tensors of every backend.
+    (
+        "row_stack",
+        row_stack,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("row_stack.out", row_stack_out),
     ("rrelu", rrelu),
     ("rrelu_with_noise", rrelu_with_noise),
