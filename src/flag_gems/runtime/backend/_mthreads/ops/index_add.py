@@ -1151,7 +1151,7 @@ def _try_run_bf16_index_add_path(inp, dim, index, src, alpha, inplace):
     return None
 
 
-def index_add(inp, dim, index, src, alpha=1):
+def _index_add_impl(inp, dim, index, src, alpha=1):
     """
     Optimized index_add for mthreads backend.
 
@@ -1228,6 +1228,28 @@ def index_add(inp, dim, index, src, alpha=1):
         return out.permute(order).contiguous()
     else:
         return out
+
+
+class _IndexAddOpFunction(torch.autograd.Function):
+    # Mirror the generic flag_gems.ops.index_add autograd wrapper so the
+    # mthreads override stays differentiable (test_index_add_backward, #2964).
+    @staticmethod
+    def forward(ctx, inp, dim, index, src, alpha):
+        ctx.dim = dim
+        ctx.index = index
+        ctx.alpha = alpha
+        return _index_add_impl(inp, dim, index, src, alpha)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from flag_gems.ops.index_add import index_add_backward
+
+        grad_src = index_add_backward(grad_output, ctx.dim, ctx.index, ctx.alpha)
+        return grad_output, None, None, grad_src, None
+
+
+def index_add(inp, dim, index, src, alpha=1):
+    return _IndexAddOpFunction.apply(inp, dim, index, src, alpha)
 
 
 def index_add_(inp, dim, index, src, alpha=1):
