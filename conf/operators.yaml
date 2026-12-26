@@ -26644,6 +26644,22 @@ ops:
   - Tensor
   stages:
   - beta: '5.3'
+- id: var_backward
+  description: The backward computation of `var()`, exercised through the autograd
+    of the forward operator. ATen has no `var_backward` schema, so this is reached
+    via `VarFunction.backward` in `flag_gems.ops.var` rather than a standalone
+    dispatch entry. Broadcasts `2 * (x - mean) / (N - correction)` over the
+    reduced axes; fp64 inputs accumulate in fp64. The general fallback handles
+    up to four kept and four reduced axis groups.
+  for:
+  - var
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6.0'
 - id: var_correction
   description: 'A variant of the `var()` operator, with an optional `correction` for
     specifying

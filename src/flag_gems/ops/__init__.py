@@ -1985,6 +1985,7 @@ from flag_gems.ops.values_coo import values_coo
 from flag_gems.ops.values_copy import values_copy, values_copy_out
 from flag_gems.ops.vander import vander
 from flag_gems.ops.var import var, var_correction, var_dim
+from flag_gems.ops.var_backward import var_backward
 from flag_gems.ops.var_mean import var_mean
 from flag_gems.ops.var_mean_backward import var_mean_backward
 from flag_gems.ops.vdot import vdot
@@ -3945,6 +3946,7 @@ __all__ = [
     "values_copy_out",
     "vander",
     "var",
+    "var_backward",
     "var_correction",
     "var_dim",
     "var_mean",

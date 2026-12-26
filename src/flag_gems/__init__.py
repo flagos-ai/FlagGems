@@ -37,6 +37,7 @@ from flag_gems.ops.sgn import _sgn_view_keys
 from flag_gems.ops.sparse_coo_tensor_with_dims_and_tensors import (
     HAS_NATIVE_SPARSE_COO_CONSTRUCTOR as _HAS_NATIVE_SPARSE_COO_CONSTRUCTOR,
 )
+from flag_gems.ops.var import var_default  # the aten::var impl, not an operator
 from flag_gems.patches import *  # noqa: F403
 from flag_gems.patches import patch_empty_vllm  # noqa: F401
 from flag_gems.runtime import flagtune
@@ -3690,9 +3691,32 @@ _FULL_CONFIG = (
     ("values_copy", values_copy, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("values_copy.out", values_copy_out, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("vander", vander),
-    ("var", var),
-    ("var.correction", var_correction),
-    ("var.dim", var_dim),
+    # Only the generic wrappers attach VarFunction. A backend can replace
+    # either overload independently and rely on ATen for its backward.
+    (
+        "var",
+        var_default,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
+    (
+        "var.correction",
+        var_correction,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if var_correction is _ops.var_correction
+            else ()
+        ),
+    ),
+    # var.dim is CompositeImplicitAutograd. Even a device-only registration
+    # would displace ATen's decomposition into the differentiable var.correction.
+    (
+        "var.dim",
+        var_dim,
+        lambda: var_dim is _ops.var_dim,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     # Only the generic wrapper builds a VarMeanFunction node. Forward-only
     # backend overrides need ATen's autograd formula.
     (
