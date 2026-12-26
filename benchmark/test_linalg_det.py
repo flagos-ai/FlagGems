@@ -8,6 +8,8 @@ from flag_gems import linalg_det, linalg_det_out
 
 from . import base
 
+vendor_name = flag_gems.vendor_name
+
 
 def _small_ops_det(A):
     n = A.shape[-1]
@@ -39,15 +41,10 @@ def _small_ops_det(A):
 
 
 def _torch_det(A):
-    if A.device.type == "npu":
-        return _small_ops_det(A)
     return torch.linalg.det(A)
 
 
 def _torch_det_out(A, *, out):
-    if A.device.type == "npu":
-        out.copy_(_torch_det(A))
-        return out
     return torch.linalg.det(A, out=out)
 
 
@@ -85,9 +82,13 @@ class DetBenchmark(base.Benchmark):
 
 @pytest.mark.linalg_det
 def test_linalg_det():
+    if vendor_name == "ascend":
+        torch_op = None
+    else:
+        torch_op = _torch_det
     bench = DetBenchmark(
         op_name="linalg_det",
-        torch_op=_torch_det,
+        torch_op=torch_op,
         dtypes=DET_DTYPES,
     )
     bench.set_gems(linalg_det)
@@ -107,9 +108,13 @@ class DetOutBenchmark(base.Benchmark):
 
 @pytest.mark.linalg_det_out
 def test_linalg_det_out():
+    if vendor_name == "ascend":
+        torch_op = None
+    else:
+        torch_op = _torch_det_out
     bench = DetOutBenchmark(
         op_name="linalg_det_out",
-        torch_op=_torch_det_out,
+        torch_op=torch_op,
         dtypes=DET_DTYPES,
     )
     bench.set_gems(linalg_det_out)

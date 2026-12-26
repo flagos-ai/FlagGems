@@ -47,13 +47,14 @@ class PairwiseDistanceBenchmark(base.GenericBenchmark2DOnly):
 
 @pytest.mark.pairwise_distance
 def test_pairwise_distance():
-    safe_pairwise_distance = torch.pairwise_distance
     if base.vendor_name == "ascend":
-        safe_pairwise_distance = composed_pairwise_distance
+        torch_op = None
+    else:
+        torch_op = torch.pairwise_distance
     bench = PairwiseDistanceBenchmark(
         op_name="pairwise_distance",
         input_fn=pairwise_distance_input_fn,
-        torch_op=safe_pairwise_distance,
+        torch_op=torch_op,
         gems_op=flag_gems.pairwise_distance,
         dtypes=consts.FLOAT_DTYPES,
     )
