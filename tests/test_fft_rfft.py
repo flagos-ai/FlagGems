@@ -47,6 +47,51 @@ if flag_gems.vendor_name in ("iluvatar", "ascend"):
     # ixFFT (corex) and Ascend's aten::fft_rfft reject Half transforms.
     CASES = [case for case in CASES if case[4] != torch.float16]
 
+_NATIVE_RFFT_DTYPE_SUPPORTED = {}
+
+
+def _native_rfft_supports_dtype(dtype):
+    """Whether the device aten::fft_rfft accepts *dtype* on this build."""
+    if dtype not in _NATIVE_RFFT_DTYPE_SUPPORTED:
+        try:
+            torch.ops.aten.fft_rfft.default(torch.zeros(8, dtype=dtype, device=DEVICE))
+        except RuntimeError as exc:
+            if "CUFFT_NOT_IMPLEMENTED" not in str(exc):
+                raise
+            _NATIVE_RFFT_DTYPE_SUPPORTED[dtype] = False
+        else:
+            _NATIVE_RFFT_DTYPE_SUPPORTED[dtype] = True
+    return _NATIVE_RFFT_DTYPE_SUPPORTED[dtype]
+
+
+_DEVICE_F64_RFFT_RELIABLE = None
+
+
+def _device_f64_rfft_reliable():
+    """Whether the device aten::fft_rfft float64 agrees with the CPU oracle."""
+    global _DEVICE_F64_RFFT_RELIABLE
+    if _DEVICE_F64_RFFT_RELIABLE is None:
+        probe = (
+            torch.arange(2 * 4 * 17, dtype=torch.float64, device=DEVICE).reshape(
+                2, 4, 17
+            )
+            / 17.0
+        )
+        try:
+            dev_ref = torch.ops.aten.fft_rfft.default(
+                probe, n=12, dim=-1, norm="forward"
+            )
+            cpu_ref = torch.ops.aten.fft_rfft.default(
+                probe.cpu(), n=12, dim=-1, norm="forward"
+            )
+        except RuntimeError:
+            _DEVICE_F64_RFFT_RELIABLE = False
+        else:
+            _DEVICE_F64_RFFT_RELIABLE = torch.allclose(
+                dev_ref.cpu(), cpu_ref, rtol=1e-4, atol=1e-4
+            )
+    return _DEVICE_F64_RFFT_RELIABLE
+
 
 @pytest.mark.fft_r2c
 @pytest.mark.fft_rfft
@@ -64,6 +109,22 @@ def test_fft_rfft(case):
         ref_inp = inp.cpu().float()
     elif utils.TO_CPU and dtype == torch.float16:
         ref_inp = ref_inp.float()
+    if ref_inp.device.type != "cpu" and not _native_rfft_supports_dtype(dtype):
+        # cuFFT on this build rejects the dtype (MACA fp16 raises
+        # "cuFFT error: CUFFT_NOT_IMPLEMENTED"); the CPU ATen kernel runs
+        # the same reference.
+        ref_inp = ref_inp.cpu()
+        if dtype == torch.float16:
+            ref_inp = ref_inp.float()
+    if (
+        dtype == torch.float64
+        and ref_inp.device.type != "cpu"
+        and not _device_f64_rfft_reliable()
+    ):
+        # MACA's device fft_rfft float64 disagrees with the CPU ATen kernel on
+        # some transform lengths (measured on the n=12 truncation); compare
+        # against the CPU oracle when the device reference is unreliable.
+        ref_inp = ref_inp.cpu()
     if flag_gems.vendor_name == "ascend":
         # Ascend aclnnIsClose does not implement complex64; compute the
         # reference on CPU so the comparison stays on CPU.
