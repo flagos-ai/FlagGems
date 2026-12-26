@@ -15,11 +15,13 @@
 import functools
 import logging
 import math
+from contextlib import nullcontext
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.nllloss import linear_offset
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import get_device_properties, libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -49,6 +51,10 @@ if (
         getattr(torch._C.DispatchKey, device.dispatch_key)
     )
 
+# GCU300 is the only Enflame target without native INT64 copy support.
+_GCU300 = device.name == "gcu" and not device.support_int64
+_NVIDIA_SCAN = device.vendor_name == "nvidia"
+_DIRECT_SCAN_LAYOUTS = device.name == "musa" or _NVIDIA_SCAN
 device = device.name
 logger = logging.getLogger(__name__)
 _ROW_SCAN_TILE_LIMIT = 16384
@@ -242,44 +248,379 @@ def scan_then_fan(inp, out, A, B, C, dtype):
             add_base_sum_abc_kernel[grid](out, partial_sum, B, C, part_num, BLOCK_SIZE)
 
 
+@triton.jit
+def _gcu_scan_add_words(lo_a, hi_a, lo_b, hi_b):
+    # Exact two's-complement addition modulo 2**64. GCU300 does not
+    # lower vector i64 addition; the unsigned carry stays in 32-bit ALU.
+    lo = (lo_a + lo_b).to(tl.uint32)
+    hi = (hi_a + hi_b + (lo < lo_a).to(tl.uint32)).to(tl.uint32)
+    return lo, hi
+
+
+@triton.jit
+def _gcu_integer_scan_words(inp, out, ROWS, N, K, BLOCK: tl.constexpr):
+    lane = tl.arange(0, BLOCK)
+    pid = tl.program_id(0).to(tl.int64)
+    step = tl.num_programs(0)
+    for row in range(pid, ROWS, step):
+        base = (row // K) * N * K + row % K
+        carry_lo = tl.full((), 0, tl.uint32)
+        carry_hi = tl.full((), 0, tl.uint32)
+        for start in range(0, N, BLOCK):
+            active = start + lane < N
+            # Keep the scalar row/tile base 64-bit. The host bounds the
+            # lane offsets (including word reinterpretation) to int32.
+            safe_lane = tl.minimum(lane, N - 1 - start).to(tl.int32)
+            offset = safe_lane * K.to(tl.int32)
+            tile_base = base + start.to(tl.int64) * K
+            if inp.dtype.element_ty == tl.int64:
+                # The GCU integer storage ABI uses little-endian words.
+                ip = inp.to(tl.pointer_type(tl.uint32)) + 2 * tile_base
+                lo = tl.load(ip + 2 * offset, active, 0)
+                hi = tl.load(ip + 2 * offset + 1, active, 0)
+            else:
+                value = tl.load(inp + tile_base + offset, active, 0)
+                lo = value.to(tl.uint32)
+                hi = tl.where(value < 0, 0xFFFFFFFF, 0).to(tl.uint32)
+            lo = tl.where(active, lo, 0).to(tl.uint32)
+            hi = tl.where(active, hi, 0).to(tl.uint32)
+            lo, hi = tl.associative_scan((lo, hi), 0, _gcu_scan_add_words)
+            lo, hi = _gcu_scan_add_words(carry_lo, carry_hi, lo, hi)
+            if out.dtype.element_ty == tl.int64:
+                # Pack bitwise, not by vector int64 addition. One ordinary
+                # full-width store owns each result, never two halfword writes.
+                packed = lo.to(tl.uint64) | (hi.to(tl.uint64) << 32)
+                tl.store(
+                    out + tile_base + offset,
+                    packed.to(tl.int64, bitcast=True),
+                    active,
+                )
+            else:
+                # A narrower integer result is exactly the low modular word.
+                tl.store(out + tile_base + offset, lo.to(out.dtype.element_ty), active)
+            # Masked tail lanes contribute zero, so the final lane carries
+            # the full tile's prefix. Extract it without a wide integer sum.
+            carry_lo = tl.sum(tl.where(lane == BLOCK - 1, lo, 0), 0).to(tl.uint32)
+            carry_hi = tl.sum(tl.where(lane == BLOCK - 1, hi, 0), 0).to(tl.uint32)
+
+
+@triton.jit
+def _gcu_integer_scan_scalar(inp, out, ROWS, N, K):
+    # Very large strides cannot be represented by a vector i32 lane offset.
+    # GCU scalar i64 arithmetic is supported; retain exact legal addressing.
+    pid = tl.program_id(0).to(tl.int64)
+    step = tl.num_programs(0)
+    for row in range(pid, ROWS, step):
+        base = (row // K) * N * K + row % K
+        total = tl.full((), 0, tl.int64)
+        for i in range(0, N):
+            offset = base + i.to(tl.int64) * K
+            total += tl.load(inp + offset).to(tl.int64)
+            tl.store(out + offset, total)
+
+
+def _gcu_scan_wide_integer(inp, out, M, N, K):
+    # The cap also covers two-word input addresses. Each program owns
+    # complete independent logical scan rows, including cross-tile carry.
+    block = 256
+    rows = M * K
+    grid = (min(rows, 65535),)
+    if K > ((1 << 31) - 1) // (2 * block):
+        _gcu_integer_scan_scalar[grid](inp, out, rows, N, K, num_warps=1)
+    else:
+        _gcu_integer_scan_words[grid](inp, out, rows, N, K, BLOCK=block, num_warps=4)
+
+
+@triton.jit
+def _gcu300_cumsum_copy_int64_out(
+    src, dst, NUMEL, SHAPE: tl.constexpr, STRIDE: tl.constexpr
+):
+    pid = tl.program_id(0).to(tl.int64)
+    step = tl.num_programs(0)
+    # Scalar loads and stores retain the full 64-bit payload and the actual
+    # logical destination address. GCU300's vector strided i64 stores can
+    # instead lower to a dense write, corrupting the backing tensor.
+    for index in range(pid, NUMEL, step):
+        offset = linear_offset(index, SHAPE, STRIDE)
+        value = tl.load(src + index)
+        tl.store(dst + offset, value)
+
+
+def _gcu300_cumsum_can_copy_int64_out(out, work):
+    if (
+        out.dtype != torch.int64
+        or work.dtype != out.dtype
+        or work.device != out.device
+        or work.shape != out.shape
+        or not work.is_contiguous()
+        or work.is_neg()
+        or out.is_neg()
+        or out.is_contiguous()
+        or out.numel() == 0
+    ):
+        return False
+    # Only write a proven non-overlapping strided destination. Size-one
+    # dimensions do not affect the proof. Ambiguous/overlapping views retain
+    # the existing copy policy instead of introducing concurrent writes.
+    span = 1
+    for stride, size in sorted(
+        (stride, size) for size, stride in zip(out.shape, out.stride()) if size > 1
+    ):
+        if stride < span:
+            return False
+        span += (size - 1) * stride
+    return True
+
+
+def _gcu300_cumsum_copy_out(out, work):
+    numel = out.numel()
+    with torch_device_fn.device(out.device):
+        _gcu300_cumsum_copy_int64_out[(min(numel, 65535),)](
+            work, out, numel, tuple(out.shape), out.stride(), num_warps=1
+        )
+    return out
+
+
+@libentry(cache_binding=_NVIDIA_SCAN)
+@triton.jit(
+    do_not_specialize=[
+        "in_axis_stride",
+        "in_outer_stride",
+        "out_axis_stride",
+        "out_outer_stride",
+    ]
+)
+def _scan_strided_2d(
+    inp,
+    out,
+    N: tl.constexpr,
+    in_axis_stride,
+    in_outer_stride,
+    out_axis_stride,
+    out_outer_stride,
+    BLOCK_SIZE: tl.constexpr,
+    WIDE: tl.constexpr = False,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offset = tl.arange(0, BLOCK_SIZE).to(tl.int64)
+    valid = offset < N
+    # Clamp inactive lane addresses even for a view on the final storage row.
+    safe_offset = tl.minimum(offset, N - 1)
+    acc_dtype: tl.constexpr = get_scan_accum_type(inp.dtype.element_ty)
+    values = tl.load(
+        inp + row * in_outer_stride + safe_offset * in_axis_stride,
+        mask=valid,
+        other=0,
+    ).to(acc_dtype)
+    if WIDE:
+        wide_prefix = tl.cumsum(values.to(tl.float64), axis=0)
+        prefix = wide_prefix.to(tl.float32)
+        if inp.dtype.element_ty.is_fp16() or inp.dtype.element_ty.is_bf16():
+            # Round inexact FP64 -> FP32 intermediates to odd so narrowing
+            # to a half cannot split a tie created by double rounding.
+            rounded = prefix.to(tl.float64)
+            bits = prefix.to(tl.uint32, bitcast=True)
+            above = tl.abs(rounded) > tl.abs(wide_prefix)
+            odd = (bits - above.to(tl.uint32)) | 1
+            prefix = tl.where(
+                (rounded < wide_prefix) | (rounded > wide_prefix),
+                odd.to(tl.float32, bitcast=True),
+                prefix,
+            )
+    else:
+        prefix = tl.cumsum(values, axis=0)
+    tl.store(
+        out + row * out_outer_stride + safe_offset * out_axis_stride,
+        prefix,
+        mask=valid,
+    )
+
+
 @libentry()
 @triton.jit
-def _scan_transposed_fp32(
+def _scan_column_major(
     inp, out, N: tl.constexpr, C: tl.constexpr, BLOCK_SIZE: tl.constexpr
 ):
+    # Physically contiguous columns with a row-major result. Keep the original
+    # specialized address contract instead of the general dynamic-stride math.
     column = tl.program_id(0).to(tl.int64)
-    offset = tl.arange(0, BLOCK_SIZE)
-    valid = offset < N
-    values = tl.load(inp + column * N + offset, mask=valid, other=0.0)
+    lane = tl.arange(0, BLOCK_SIZE)
+    valid = lane < N
+    if BLOCK_SIZE != N:
+        lane = tl.minimum(lane, N - 1)
+    acc_dtype: tl.constexpr = get_scan_accum_type(inp.dtype.element_ty)
+    values = tl.load(inp + column * N + lane, mask=valid, other=0.0).to(acc_dtype)
     prefix = tl.cumsum(values, axis=0)
-    tl.store(out + offset * C + column, prefix, mask=valid)
+    tl.store(out + lane * C + column, prefix, mask=valid)
+
+
+# Direct strided stores are useful for small physical transposes. Above the
+# measured 32 MiB footprint and with at least 128 B between adjacent stores,
+# use a contiguous row scan followed by the shared tiled layout conversion.
+_COLUMN_SCATTER_MAX_BYTES = 32 * 1024 * 1024
+_COLUMN_SCATTER_STRIDE_BYTES = 128
 
 
 def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
     if not isinstance(dim, int):
         raise TypeError("scan dim must be an integer")
-    # Contiguous last-axis scans need neither normalization of a dimension
-    # list nor a materialized input. Keep this fast path limited to the exact
-    # FP32 and signed INT32 widening contracts; other dtypes and out/in-place
-    # use the common validator below.
-    if device == "musa" and out is None and inp.ndim and dim in (-1, inp.ndim - 1):
+    # In functional row scans, native input storage is sufficient when the
+    # requested result is unchanged floating point or a signed integer widened
+    # to int64. The row kernels already accumulate half/bfloat16 in FP32 and
+    # signed integers in int64. Do not materialize a wider input first.
+    if _DIRECT_SCAN_LAYOUTS and out is None and inp.ndim and not inp.is_neg():
         in_dtype = inp.dtype
-        if (
-            (in_dtype == torch.float32 and dtype in (None, torch.float32))
-            or (in_dtype == torch.int32 and dtype in (None, torch.int64))
-        ) and inp.is_contiguous():
+        same_float = in_dtype in (torch.float16, torch.bfloat16, torch.float32) and (
+            dtype is None or dtype == in_dtype
+        )
+        int_widen = in_dtype in (torch.int16, torch.int32) and (
+            dtype is None or dtype == torch.int64
+        )
+        if same_float or int_widen:
             shape = inp.shape
             numel = inp.numel()
-            if numel:
+            result_dtype = torch.int64 if int_widen else in_dtype
+            compute_dtype = accumulation_dtype(result_dtype)
+            if numel and dim in (-1, inp.ndim - 1) and inp.is_contiguous():
                 n = shape[-1]
-                result_dtype = torch.int64 if in_dtype == torch.int32 else in_dtype
                 input_device = inp.device
-                result = torch.empty(shape, dtype=result_dtype, device=input_device)
+                if _NVIDIA_SCAN:
+                    result = torch.empty_like(
+                        inp, dtype=result_dtype, memory_format=torch.contiguous_format
+                    )
+                else:
+                    result = torch.empty(shape, dtype=result_dtype, device=input_device)
+                if _NVIDIA_SCAN and numel // n > (1 << 31) - 1:
+                    # Grid x is signed 32-bit. Split only between whole rows.
+                    max_rows = (1 << 31) - 1
+                    with torch_device_fn.device(input_device):
+                        for src_rows, dst_rows in zip(
+                            inp.view(-1, n).split(max_rows),
+                            result.view(-1, n).split(max_rows),
+                        ):
+                            reduce_then_scan_row(
+                                src_rows, dst_rows, src_rows.shape[0], n, compute_dtype
+                            )
+                    return result
                 if torch_device_fn.current_device() == input_device.index:
-                    reduce_then_scan_row(inp, result, numel // n, n, result_dtype)
+                    reduce_then_scan_row(inp, result, numel // n, n, compute_dtype)
                     return result
                 with torch_device_fn.device(input_device):
-                    reduce_then_scan_row(inp, result, numel // n, n, result_dtype)
+                    reduce_then_scan_row(inp, result, numel // n, n, compute_dtype)
+                    return result
+            if numel and inp.ndim == 2 and -2 <= dim < 2:
+                axis = dim % 2
+                n, rows = shape[axis], shape[1 - axis]
+                strides = inp.stride()
+                # Last-axis positive-stride views obey the existing single-row
+                # tile limit. Column-major input uses the existing smaller
+                # transposed scan limit. Each program owns independent
+                # output prefixes and never writes into the input storage.
+                row_view = (
+                    axis == 1
+                    and 0 < strides[0]
+                    and 0 < strides[1]
+                    and n <= (4096 if _NVIDIA_SCAN else _ROW_SCAN_TILE_LIMIT)
+                )
+                column_major = (
+                    axis == 0
+                    and same_float
+                    and strides == (1, shape[0])
+                    and n > 1
+                    and rows > 1
+                )
+                column_view = column_major and n <= 4096
+                wide_scatter = (
+                    column_major
+                    and numel * inp.element_size() > _COLUMN_SCATTER_MAX_BYTES
+                    and rows * inp.element_size() >= _COLUMN_SCATTER_STRIDE_BYTES
+                    # The registered transpose provider is tiled 32x32.
+                    # Bound even padded tile offsets to its int32 ABI.
+                    and numel + 31 * (rows + n) <= (1 << 31) - 1
+                )
+                if (
+                    not _NVIDIA_SCAN
+                    and column_major
+                    and (n > 4096 or wide_scatter)
+                    and rows <= (1 << 31) - 1
+                ):
+                    # A physical column occupies a contiguous row in the
+                    # transposed view, including a nonzero storage offset.
+                    # Reuse the bounded row scan and its wide block carries;
+                    # only the final layout conversion is materialized.
+                    transposed = inp.transpose(0, 1)
+                    transposed_result = torch.empty(
+                        transposed.shape, dtype=result_dtype, device=inp.device
+                    )
+                    with torch_device_fn.device(inp.device):
+                        reduce_then_scan_row(
+                            transposed, transposed_result, rows, n, compute_dtype
+                        )
+                        if wide_scatter:
+                            from flag_gems import transpose_copy
+
+                            return transpose_copy(transposed_result, 0, 1)
+                        result = torch.empty(
+                            shape, dtype=result_dtype, device=inp.device
+                        )
+                        return copy_to(result, transposed_result.transpose(0, 1))
+                if not _NVIDIA_SCAN and column_view and numel <= (1 << 31) - 1:
+                    result = torch.empty(shape, dtype=result_dtype, device=inp.device)
+                    tile = triton.next_power_of_2(n)
+                    with torch_device_fn.device(inp.device):
+                        _scan_column_major[(rows,)](
+                            inp,
+                            result,
+                            n,
+                            rows,
+                            tile,
+                            num_warps=8 if tile > 2048 else 4,
+                        )
+                    return result
+                if rows <= (1 << 31) - 1 and (row_view or column_view):
+                    # A dense column scan can store a contiguous row instead
+                    # of scattering across the full tensor, then transpose once.
+                    if wide_scatter:
+                        result = torch.empty(
+                            (rows, n), dtype=result_dtype, device=inp.device
+                        )
+                    elif _NVIDIA_SCAN:
+                        result = torch.empty_like(
+                            inp,
+                            dtype=result_dtype,
+                            memory_format=torch.contiguous_format,
+                        )
+                    else:
+                        result = torch.empty(
+                            shape, dtype=result_dtype, device=inp.device
+                        )
+                    dst_axis = 1 if wide_scatter else axis
+                    tile = triton.next_power_of_2(n)
+                    guard = (
+                        nullcontext()
+                        if _NVIDIA_SCAN
+                        and torch_device_fn.current_device() == inp.device.index
+                        else torch_device_fn.device(inp.device)
+                    )
+                    with guard:
+                        # Direct loads can change CUDA scan order. Accumulate
+                        # floating inputs in FP64 before rounding the output.
+                        _scan_strided_2d[(rows,)](
+                            inp,
+                            result,
+                            n,
+                            strides[axis],
+                            strides[1 - axis],
+                            result.stride(dst_axis),
+                            result.stride(1 - dst_axis),
+                            tile,
+                            WIDE=_NVIDIA_SCAN and same_float,
+                            num_warps=8 if tile > 2048 else 4,
+                        )
+                        if wide_scatter:
+                            from flag_gems import transpose_copy
+
+                            return transpose_copy(result, 0, 1)
                     return result
     dims = normalize_dims(inp, dim)
     original_shape = inp.shape
@@ -302,24 +643,6 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
             return result
         return copy_to(prepare_out(out, original_shape, dtype, inp.device), result)
     if device == "musa" and out is None:
-        if (
-            dtype == inp.dtype == torch.float32
-            and inp.ndim == 2
-            and dims[0] == 0
-            and 1 < inp.shape[0] <= 4096
-            and inp.shape[1] > 1
-            and inp.stride() == (1, inp.shape[0])
-        ):
-            n, columns = inp.shape
-            result = torch.empty(original_shape, dtype=dtype, device=inp.device)
-            # One tile per physically contiguous column, with a contiguous
-            # logical output. Avoid a separate transpose materialization.
-            tile = triton.next_power_of_2(n)
-            with torch_device_fn.device(inp.device):
-                _scan_transposed_fp32[(columns,)](
-                    inp, result, n, columns, tile, num_warps=8 if tile > 2048 else 4
-                )
-            return result
         # Every existing integer scan widens its loaded values to int64
         # before accumulation, so this conversion is exact without a copy.
         loaded_widening = (
@@ -327,6 +650,37 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
         )
     else:
         loaded_widening = False
+    # GCU's direct packed i16/i8-to-i64 extension is not linkable on
+    # GCU300. Materialize a lossless i32 input and let the existing scan
+    # kernels widen i32 to i64 before accumulation. For explicitly narrow
+    # outputs first apply the requested ATen conversion, then widen it.
+    gcu_narrow = device == "gcu" and dtype in (
+        torch.bool,
+        torch.int8,
+        torch.uint8,
+        torch.int16,
+    )
+    if gcu_narrow:
+        # Signed/unsigned integer narrowing is modular. Split i64-to-narrow
+        # through i32 as well, but never do that for a boolean conversion.
+        if inp.dtype == torch.int64 and dtype != torch.bool:
+            inp = contiguous_cast(inp, torch.int32)
+        inp = contiguous_cast(contiguous_cast(inp, dtype), torch.int32)
+        loaded_widening = True
+    elif (
+        device == "gcu"
+        and dtype == torch.int64
+        and inp.dtype
+        in (
+            torch.bool,
+            torch.int8,
+            torch.uint8,
+            torch.int16,
+            torch.int32,
+        )
+    ):
+        inp = contiguous_cast(inp, torch.int32)
+        loaded_widening = True
     if not loaded_widening:
         inp = contiguous_cast(inp, dtype)
     if inp.ndim == 0:
@@ -337,11 +691,17 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
     M = math.prod(inp.shape[:dim])
     N = inp.shape[dim]
     K = math.prod(inp.shape[dim + 1 :])
-    compute_dtype = accumulation_dtype(dtype)
+    compute_dtype = torch.int64 if gcu_narrow else accumulation_dtype(dtype)
     # Column scan materializes block-local prefixes before adding the carry.
     # Keep these prefixes wide until they are final; half intermediates may
     # overflow even when adding the preceding block yields a finite result.
     work_dtype = compute_dtype if K > 1 and N > 4096 else dtype
+    if gcu_narrow:
+        # All signed/unsigned narrow integer sums are modular in their output
+        # dtype. Keeping prefixes at least i32 until the final narrowing
+        # avoids the inverse unsupported packed i64-to-narrow conversion.
+        # (Nonempty non-scalar bool results were rejected above.)
+        work_dtype = torch.int32
     direct = (
         out is not None
         and out.is_contiguous()
@@ -358,14 +718,24 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
         work = torch.empty(original_shape, dtype=work_dtype, device=inp.device)
     if inp.numel():
         with torch_device_fn.device(inp.device):
-            if K == 1:
+            if (
+                device == "gcu"
+                and dtype
+                in (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64)
+                and (K > 1 or N > _ROW_SCAN_TILE_LIMIT)
+            ):
+                _gcu_scan_wide_integer(inp, work, M, N, K)
+            elif K == 1:
                 reduce_then_scan_row(inp, work, M, N, compute_dtype)
             else:
                 scan_then_fan(inp, work, M, N, K, compute_dtype)
     if out is not None:
         if work is not out:
             prepare_out(out, original_shape, dtype, inp.device)
-            copy_to(out, work)
+            if _GCU300 and _gcu300_cumsum_can_copy_int64_out(out, work):
+                _gcu300_cumsum_copy_out(out, work)
+            else:
+                copy_to(out, work)
         return out
     if work.dtype != dtype:
         return copy_to(

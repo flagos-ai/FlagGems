@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import importlib
+import math
 from contextlib import contextmanager
 
 import pytest
@@ -21,6 +22,21 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
+
+
+def _reference(inp, upcast=True):
+    """``utils.to_reference`` input for the same-interface reference.
+
+    Native Kunlunxin ``logcumsumexp`` mis-indexes negative dims (and overflows
+    for wide ranges), so on that backend the reference is evaluated from a CPU
+    tensor with the same values.  The candidate still runs on device and every
+    assertion is unchanged; other vendors keep the device reference.
+    """
+    ref = utils.to_reference(inp, upcast)
+    if flag_gems.vendor_name == "kunlunxin" and ref.device.type != "cpu":
+        ref = ref.cpu()
+    return ref
+
 
 LOGCUMSUMEXP_SHAPES = (
     [(2, 32)]
@@ -51,7 +67,7 @@ def test_logcumsumexp(shape, dtype):
 
     dim = 1 if shape == utils.REDUCTION_SHAPES[-1] else -1
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp, True)
+    ref_inp = _reference(inp, True)
 
     ref_out = torch.logcumsumexp(ref_inp, dim=dim)
     res_out = flag_gems.logcumsumexp(inp, dim=dim)
@@ -65,7 +81,7 @@ def test_logcumsumexp(shape, dtype):
 def test_logcumsumexp_out(shape, dtype):
     dim = 1 if shape == utils.REDUCTION_SHAPES[-1] else -1
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp, True)
+    ref_inp = _reference(inp, True)
 
     ref_out_buf = torch.empty_like(ref_inp)
     ref_out = torch.ops.aten.logcumsumexp.out(ref_inp, dim, out=ref_out_buf)
@@ -380,6 +396,35 @@ def test_operator_contract_logcumsumexp_stable_prefix(values, dim):
     )
 
 
+@pytest.mark.logcumsumexp
+@pytest.mark.parametrize("dim", [0, 1])
+@pytest.mark.parametrize("count", [33, 4097])
+def test_operator_contract_logcumsumexp_prefix_max_across_tiles(dim, count):
+    # The final giant maximum must not erase the earlier prefix. Test both
+    # the innermost path and independent inner lanes, including a chunk tail.
+    rows = torch.stack(
+        (torch.linspace(-0.25, 0.25, count), torch.full((count,), 1000.0)), dim=0
+    )
+    rows[0, -1] = 1000.0
+    rows[1, 0] = -float("inf")
+    rows[1, -1] = float("inf")
+    source = rows.T.contiguous() if dim == 0 else rows
+    expected = torch.logcumsumexp(source.double(), dim)
+    actual = flag_gems.logcumsumexp(source.to(flag_gems.device), dim)
+    repeat = flag_gems.logcumsumexp(source.to(flag_gems.device), dim)
+    utils.gems_assert_equal(actual.cpu(), repeat.cpu(), equal_nan=True)
+    utils.gems_assert_close(actual.cpu(), expected, source.dtype, equal_nan=True)
+    # The short early finite prefixes must not be hidden by a large
+    # high-offset tail or a reduction-wide relative norm.
+    if dim == 0:
+        first_row = actual.cpu()[:-1, 0]
+        first_gold = expected[:-1, 0]
+    else:
+        first_row = actual.cpu()[0, :-1]
+        first_gold = expected[0, :-1]
+    utils.gems_assert_close(first_row, first_gold, source.dtype, atol=1e-5)
+
+
 @pytest.mark.logcumsumexp_out
 def test_operator_contract_logcumsumexp_long_strided_out():
     x = torch.linspace(-1000, 1000, 17001, device=flag_gems.device)
@@ -444,12 +489,24 @@ def test_review_logcumsumexp_public_out_stride():
 
 
 @pytest.mark.logcumsumexp_out
-@pytest.mark.parametrize("shape,dim", [((), 0), ((0,), 0), ((2, 0, 3), 1)])
+@pytest.mark.parametrize(
+    "shape,dim",
+    [
+        ((), 0),
+        ((0,), 0),
+        ((2, 0, 3), 1),
+        ((), -1),
+        ((0,), -1),
+        ((2, 0, 3), 0),
+        ((2, 0, 3), -1),
+    ],
+)
 def test_review_logcumsumexp_public_out_scalar_empty(shape, dim):
     source = torch.full(shape, 1.25, dtype=torch.float32)
     expected = torch.ops.aten.logcumsumexp.default(source, dim)
     x = source.to(flag_gems.device)
     out = torch.empty(shape, dtype=x.dtype, device=x.device)
+    utils.gems_assert_equal(flag_gems.logcumsumexp(x, dim).cpu(), expected)
     with _registered_dispatch("logcumsumexp_out"):
         assert "logcumsumexp.out" in flag_gems.all_registered_keys()
         actual = torch.ops.aten.logcumsumexp.out(x, dim, out=out)
@@ -476,3 +533,24 @@ def test_logcumsumexp_metax_cross_tile_prefix(shape):
     utils.gems_assert_close(
         got.cpu(), expected, got.dtype, torch_tolerances=(None, None)
     )
+
+
+@pytest.mark.logcumsumexp
+@pytest.mark.logcumsumexp_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="XPU scalar/out layout contract"
+)
+@pytest.mark.parametrize("dim", [0, -1])
+@pytest.mark.parametrize("shape", [(), (4,), (3, 5)])
+def test_kunlun_logcumsumexp_out_alias_and_invalid_dim(shape, dim):
+    source = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
+    expected = torch.logcumsumexp(source, dim)
+    x = source.to(flag_gems.device)
+    assert flag_gems.logcumsumexp_out(x, dim, out=x) is x
+    utils.gems_assert_close(x.cpu(), expected, torch.float32, atol=1e-5)
+    # Validation precedes out resize, including scalar virtual dimensions.
+    out = torch.full((3,), -17.0, dtype=x.dtype, device=x.device)
+    bad = max(1, len(shape))
+    with pytest.raises(IndexError):
+        flag_gems.logcumsumexp_out(x, bad, out=out)
+    utils.gems_assert_equal(out.cpu(), torch.full((3,), -17.0))
