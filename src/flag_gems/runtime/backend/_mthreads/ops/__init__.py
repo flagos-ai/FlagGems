@@ -804,6 +804,7 @@ if get_device_capability(current_device())[0] >= 3:
 
     if _HAS_TENSOR_DESCRIPTOR:
         from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out  # noqa: F401
+        from .addmm_ import addmm_  # noqa: F401
         from .baddbmm import baddbmm, baddbmm_out  # noqa: F401
         from .bmm import bmm, bmm_out  # noqa: F401
         from .group_mm import group_mm  # noqa: F401
@@ -812,6 +813,7 @@ if get_device_capability(current_device())[0] >= 3:
         __all__.extend(
             [
                 "addmm",
+                "addmm_",
                 "addmm_dtype",
                 "addmm_dtype_out",
                 "addmm_out",
