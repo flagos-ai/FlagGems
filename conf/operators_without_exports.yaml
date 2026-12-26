@@ -83,7 +83,6 @@
 - floor_backward
 - floor_divide_scalar
 - floor_divide_scalar_
-- fmax_backward
 - fmod_backward
 - frac_backward
 - functional_sym_constrain_range

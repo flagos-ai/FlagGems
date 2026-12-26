@@ -155,6 +155,39 @@ def _sum_to_shape(grad, shape):
     return grad.reshape(shape)
 
 
+def _fmax_backward(grad_output, x, y):
+    """The gradient at ``x`` and ``y``, broadcast and contiguous, in their shape."""
+    grad = grad_output.contiguous()
+    dx = torch.empty_like(x)
+    dy = torch.empty_like(y)
+    n_elements = x.numel()
+    if n_elements:
+        with torch_device_fn.device(x.device):
+            fmax_backward_kernel[(triton.cdiv(n_elements, 1024),)](
+                x, y, grad, dx, dy, n_elements, BLOCK_SIZE=1024, RULE=TIE_RULE
+            )
+    return dx, dy
+
+
+def fmax_backward(grad_output, a, b):
+    """Return the gradients of ``fmax`` with respect to ``a`` and ``b``.
+
+    ``grad_output`` has the broadcast shape of the two inputs. Like the
+    forward, this takes a number or a list in place of a tensor.
+    """
+    logger.debug("GEMS FMAX_BACKWARD")
+    if isinstance(a, torch.Tensor) or isinstance(b, torch.Tensor):
+        x, y, _, _ = _prepare_inputs(a, b)
+    else:
+        # Neither operand names a device: the gradient does.
+        x, y, _, _ = _prepare_inputs(a, b, out=grad_output)
+    dx, dy = _fmax_backward(grad_output, x, y)
+    return (
+        _sum_to_shape(dx, _to_tensor(a).shape),
+        _sum_to_shape(dy, _to_tensor(b).shape),
+    )
+
+
 class FmaxFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, a, b):
@@ -167,15 +200,7 @@ class FmaxFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         x, y = ctx.saved_tensors
-        grad = grad_output.contiguous()
-        dx = torch.empty_like(x)
-        dy = torch.empty_like(y)
-        n_elements = x.numel()
-        if n_elements:
-            with torch_device_fn.device(x.device):
-                fmax_backward_kernel[(triton.cdiv(n_elements, 1024),)](
-                    x, y, grad, dx, dy, n_elements, BLOCK_SIZE=1024, RULE=TIE_RULE
-                )
+        dx, dy = _fmax_backward(grad_output, x, y)
         return _sum_to_shape(dx, ctx.a_shape), _sum_to_shape(dy, ctx.b_shape)
 
 

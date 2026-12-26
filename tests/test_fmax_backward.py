@@ -159,3 +159,54 @@ def test_fmax_backward_tie_rules(monkeypatch, dtype, rule):
     )
     utils.gems_assert_equal(a.grad, expected[:, 0])
     utils.gems_assert_equal(b.grad, expected[:, 1])
+
+
+@pytest.mark.fmax_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("shapes", [((9,), (9,)), ((1, 9), (2, 1))])
+def test_fmax_backward_call(shapes, dtype):
+    """The exported function returns the gradient of each input."""
+    a_shape, b_shape = shapes
+    a = torch.tensor(TIE_A, dtype=dtype, device=flag_gems.device).reshape(a_shape)
+    b = torch.tensor(TIE_B, dtype=dtype, device=flag_gems.device)
+    b = b[: b_shape[0]].reshape(b_shape)
+    grad = torch.arange(1, 10, dtype=dtype, device=flag_gems.device).reshape(a_shape)
+    out_shape = torch.broadcast_shapes(a_shape, b_shape)
+    grad = grad.expand(out_shape).contiguous()
+    a_ref = utils.to_reference(a.detach()).requires_grad_()
+    b_ref = utils.to_reference(b.detach()).requires_grad_()
+    torch.fmax(a_ref, b_ref).backward(utils.to_reference(grad))
+
+    grad_a, grad_b = flag_gems.fmax_backward(grad, a, b)
+
+    assert grad_a.shape == a_shape and grad_b.shape == b_shape
+    utils.gems_assert_equal(grad_a, a_ref.grad)
+    utils.gems_assert_equal(grad_b, b_ref.grad)
+
+
+@pytest.mark.fmax_backward
+def test_fmax_backward_call_with_a_number():
+    """A number stands for a scalar input, whose gradient sums the broadcast axes."""
+    a = torch.tensor(TIE_A, device=flag_gems.device)
+    grad = torch.arange(1, 10, dtype=a.dtype, device=flag_gems.device)
+
+    grad_a, grad_b = flag_gems.fmax_backward(grad, a, 2)
+
+    a_ref = utils.to_reference(a).requires_grad_()
+    b_ref = utils.to_reference(torch.tensor(2.0)).requires_grad_()
+    torch.fmax(a_ref, b_ref).backward(utils.to_reference(grad))
+    assert grad_a.shape == (9,) and grad_b.shape == ()
+    utils.gems_assert_equal(grad_a, a_ref.grad)
+    utils.gems_assert_equal(grad_b, b_ref.grad)
+
+
+@pytest.mark.fmax_backward
+def test_fmax_backward_call_with_two_numbers():
+    """Two numbers stand for two scalars, on the device of the gradient."""
+    grad = torch.tensor(3.0, device=flag_gems.device)
+
+    grad_a, grad_b = flag_gems.fmax_backward(grad, 1.0, 2.0)
+
+    assert grad_a.shape == () and grad_b.shape == ()
+    utils.gems_assert_equal(grad_a, torch.zeros(()))
+    utils.gems_assert_equal(grad_b, torch.full((), 3.0))
