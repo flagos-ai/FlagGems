@@ -278,7 +278,7 @@ def repeat_kernel_4d(
     key=["num_tasks"],
 )
 @triton.jit
-def repeat_kernel_nd_flat(
+def repeat_kernel_5d(
     inp_ptr,
     out_ptr,
     num_tasks,
@@ -287,7 +287,6 @@ def repeat_kernel_nd_flat(
     inp_shape2,
     inp_shape3,
     inp_shape4,
-    out_shape0,
     out_shape1,
     out_shape2,
     out_shape3,
@@ -297,80 +296,41 @@ def repeat_kernel_nd_flat(
     inp_stride2,
     inp_stride3,
     inp_stride4,
-    out_stride0,
-    out_stride1,
-    out_stride2,
-    out_stride3,
-    out_stride4,
-    rank: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """Generic N-D repeat kernel (up to 5D) using flat indexing with modulo"""
-    pid = ext.program_id(0)
-    num_ctas = ext.num_programs(0)
-
-    for idx in range(pid * BLOCK_SIZE, num_tasks, num_ctas * BLOCK_SIZE):
-        offs = idx + tl.arange(0, BLOCK_SIZE)
+    # Output storage is contiguous. Keep its linear offset and only decode
+    # coordinates for the source; several tiles can belong to the same CTA.
+    pid = ext.program_id(0).to(tl.int64)
+    step = ext.num_programs(0).to(tl.int64) * BLOCK_SIZE
+    for start in range(pid * BLOCK_SIZE, num_tasks, step):
+        offs = start + tl.arange(0, BLOCK_SIZE).to(tl.int64)
         mask = offs < num_tasks
-
         remaining = offs
-
-        # Unroll for up to 5D
-        if rank >= 5:
-            out_idx4 = remaining % out_shape4
-            inp_idx4 = out_idx4 % inp_shape4
-            remaining = remaining // out_shape4
-        else:
-            out_idx4 = tl.zeros_like(offs)
-            inp_idx4 = tl.zeros_like(offs)
-
-        if rank >= 4:
-            out_idx3 = remaining % out_shape3
-            inp_idx3 = out_idx3 % inp_shape3
-            remaining = remaining // out_shape3
-        else:
-            out_idx3 = tl.zeros_like(offs)
-            inp_idx3 = tl.zeros_like(offs)
-
-        if rank >= 3:
-            out_idx2 = remaining % out_shape2
-            inp_idx2 = out_idx2 % inp_shape2
-            remaining = remaining // out_shape2
-        else:
-            out_idx2 = tl.zeros_like(offs)
-            inp_idx2 = tl.zeros_like(offs)
-
-        if rank >= 2:
-            out_idx1 = remaining % out_shape1
-            inp_idx1 = out_idx1 % inp_shape1
-            remaining = remaining // out_shape1
-        else:
-            out_idx1 = tl.zeros_like(offs)
-            inp_idx1 = tl.zeros_like(offs)
-
-        out_idx0 = remaining
-        inp_idx0 = out_idx0 % inp_shape0
-
-        inp_offset = (
-            inp_idx0 * inp_stride0
-            + inp_idx1 * inp_stride1
-            + inp_idx2 * inp_stride2
-            + inp_idx3 * inp_stride3
-            + inp_idx4 * inp_stride4
+        i4 = remaining % out_shape4 % inp_shape4
+        remaining = remaining // out_shape4
+        i3 = remaining % out_shape3 % inp_shape3
+        remaining = remaining // out_shape3
+        i2 = remaining % out_shape2 % inp_shape2
+        remaining = remaining // out_shape2
+        i1 = remaining % out_shape1 % inp_shape1
+        i0 = remaining // out_shape1 % inp_shape0
+        src = (
+            i0 * inp_stride0
+            + i1 * inp_stride1
+            + i2 * inp_stride2
+            + i3 * inp_stride3
+            + i4 * inp_stride4
         )
-        out_offset = (
-            out_idx0 * out_stride0
-            + out_idx1 * out_stride1
-            + out_idx2 * out_stride2
-            + out_idx3 * out_stride3
-            + out_idx4 * out_stride4
-        )
-
-        data = tl.load(inp_ptr + inp_offset, mask=mask)
-        tl.store(out_ptr + out_offset, data, mask=mask)
+        values = tl.load(inp_ptr + src, mask=mask)
+        tl.store(out_ptr + offs, values, mask=mask)
 
 
 def repeat(inp: torch.Tensor, sizes) -> torch.Tensor:
+    # Only ranks 1 through 5 have a specialized kernel in this backend.
+    if (inp.ndim == 0 and len(sizes) == 0) or len(sizes) > 5:
+        from flag_gems.ops.repeat import repeat as common_repeat
+
+        return common_repeat(inp, sizes)
     logger.debug("GEMS_ILUVATAR REPEAT")
 
     in0_rank = inp.dim()
@@ -493,47 +453,16 @@ def repeat(inp: torch.Tensor, sizes) -> torch.Tensor:
                 out_shape[3],
             )
         else:
-            # 5D+ case - use generic kernel with autotune
-            # Pad shapes and strides to 5D
-            in0_shape_padded = list(in0_shape)
-            out_shape_padded = list(out_shape)
-            inp_strides_padded = list(inp_strides)
-            out_strides_padded = list(out_strides)
-
-            while len(in0_shape_padded) < 5:
-                in0_shape_padded = [1] + in0_shape_padded
-                out_shape_padded = [1] + out_shape_padded
-                inp_strides_padded = [0] + inp_strides_padded
-                out_strides_padded = [0] + out_strides_padded
-
             grid = lambda META: (
                 min(65535, triton.cdiv(num_tasks, META["BLOCK_SIZE"])),
             )
-            repeat_kernel_nd_flat[grid](
+            repeat_kernel_5d[grid](
                 inp,
                 out,
                 num_tasks,
-                in0_shape_padded[0],
-                in0_shape_padded[1],
-                in0_shape_padded[2],
-                in0_shape_padded[3],
-                in0_shape_padded[4],
-                out_shape_padded[0],
-                out_shape_padded[1],
-                out_shape_padded[2],
-                out_shape_padded[3],
-                out_shape_padded[4],
-                inp_strides_padded[0],
-                inp_strides_padded[1],
-                inp_strides_padded[2],
-                inp_strides_padded[3],
-                inp_strides_padded[4],
-                out_strides_padded[0],
-                out_strides_padded[1],
-                out_strides_padded[2],
-                out_strides_padded[3],
-                out_strides_padded[4],
-                rank=rank,
+                *in0_shape,
+                *out_shape[1:],
+                *inp_strides,
             )
 
     return out
