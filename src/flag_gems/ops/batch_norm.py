@@ -552,6 +552,12 @@ def batch_norm_forward_kernel(
                 mean = new_mean
                 var = new_var
 
+        # Issue both independent reads before the channel reductions.
+        running_mean_pointer += feat_pid
+        running_var_pointer += feat_pid
+        running_mean = tl.load(running_mean_pointer)
+        running_var = tl.load(running_var_pointer)
+
         final_mean = tl.sum(mean * cnt) / (batch_dim * spatial_dim)
         var = tl.sum(var + cnt * (mean - final_mean) * (mean - final_mean)) / (
             batch_dim * spatial_dim
@@ -562,12 +568,9 @@ def batch_norm_forward_kernel(
         tl.store(feat_pid + mean_pointer, mean)
         tl.store(feat_pid + inv_std_pointer, inv_std)
 
-        running_mean_pointer += feat_pid
-        running_var_pointer += feat_pid
-
-        running_mean = tl.load(running_mean_pointer)
-        running_var = tl.load(running_var_pointer)
-
+        # Other warps may still be reading the old values when the writer
+        # reaches this point. Do not rely on barriers inside the reductions.
+        tl.debug_barrier()
         n = batch_dim * spatial_dim
         tl.store(running_mean_pointer, (1 - momentum) * running_mean + momentum * mean)
         tl.store(
