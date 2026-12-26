@@ -18,7 +18,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -95,7 +94,6 @@ def var_kernel_1(
 
 
 @libentry()
-@triton.heuristics(runtime.get_heuristic_config("var_mean"))
 @triton.jit(do_not_specialize=["correction"])
 def var_kernel_2(
     Acc,
@@ -107,24 +105,32 @@ def var_kernel_2(
     BLOCK_NUM,
     BLOCK_N: tl.constexpr,
 ):
-    offset = tl.arange(0, BLOCK_N)
-    mask = offset < BLOCK_NUM
-    Acc = Acc + offset
-    Average = Average + offset
-    Count = Count + offset
-    acc = tl.load(Acc, mask, other=0.0).to(tl.float32)
-    average = tl.load(Average, mask, other=0.0).to(tl.float32)
-    count = tl.load(Count, mask, other=0.0).to(tl.float32)
-
-    # Stable Chan merge via single-source tl.sum reductions (multi-source
-    # tl.reduce is unsupported on some backends such as Ascend).
-    total_count = tl.sum(count, axis=0)
     # Pivot on the first block's mean so equal partial means merge to an exact
     # zero M2 instead of a rounding-error residue.
-    ref = tl.sum(tl.where(offset == 0, average, 0.0), axis=0)
-    mean = ref + tl.sum((average - ref) * count, axis=0) / tl.maximum(total_count, 1.0)
-    delta = tl.where(count > 0, average - mean, 0.0)
-    nvar = tl.sum(acc + count * delta * delta, axis=0)
+    ref = tl.load(Average, mask=BLOCK_NUM > 0, other=0.0).to(tl.float32)
+
+    # Stream in fixed-size chunks with single-source tl.sum reductions (avoids
+    # multi-source tl.reduce and keeps UB usage bounded on Ascend).
+    total_count = tl.zeros((), dtype=tl.float32)
+    mean_diff = tl.zeros((), dtype=tl.float32)
+    for start in range(0, BLOCK_NUM, BLOCK_N):
+        offset = start + tl.arange(0, BLOCK_N)
+        mask = offset < BLOCK_NUM
+        average = tl.load(Average + offset, mask=mask, other=0.0).to(tl.float32)
+        count = tl.load(Count + offset, mask=mask, other=0.0).to(tl.float32)
+        total_count += tl.sum(count, axis=0)
+        mean_diff += tl.sum((average - ref) * count, axis=0)
+    mean = ref + mean_diff / tl.maximum(total_count, 1.0)
+
+    nvar = tl.zeros((), dtype=tl.float32)
+    for start in range(0, BLOCK_NUM, BLOCK_N):
+        offset = start + tl.arange(0, BLOCK_N)
+        mask = offset < BLOCK_NUM
+        acc = tl.load(Acc + offset, mask=mask, other=0.0).to(tl.float32)
+        average = tl.load(Average + offset, mask=mask, other=0.0).to(tl.float32)
+        count = tl.load(Count + offset, mask=mask, other=0.0).to(tl.float32)
+        delta = tl.where(count > 0, average - mean, 0.0)
+        nvar += tl.sum(acc + count * delta * delta, axis=0)
 
     var = nvar / tl.maximum(N - correction, 0.0)
     tl.store(Var, var)
@@ -150,7 +156,9 @@ def var(x, dim=None, *, correction=None, keepdim=False):
 
         with torch_device_fn.device(x.device):
             var_kernel_1[(BLOCK_NUM,)](x, acc, average, count, N, BLOCK_N=BLOCK_N)
-            var_kernel_2[(1,)](acc, average, count, var, N, correction, BLOCK_NUM)
+            var_kernel_2[(1,)](
+                acc, average, count, var, N, correction, BLOCK_NUM, BLOCK_N=BLOCK_N
+            )
     else:
         shape = list(x.shape)
         dim = [d % x.ndim for d in dim]
