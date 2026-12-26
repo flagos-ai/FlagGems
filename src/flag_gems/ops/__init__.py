@@ -2662,6 +2662,7 @@ __all__ = [
     "fix_",
     "flash_attention_backward",
     "flash_attention_forward",
+    "flash_attn_varlen_fun",
     "flash_attn_varlen_func",
     "flash_attn_varlen_opt_func",
     "flatten_dense_tensors",
@@ -3651,3 +3652,4 @@ __all__ = [
     "zeros",
     "zeros_like",
 ]
+from .flash_attn_varlen import flash_attn_varlen_fun
