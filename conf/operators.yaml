@@ -23441,6 +23441,17 @@ ops:
   stages:
   - beta: '5.0'
   - stable: '5.3'
+- id: special_i1_backward
+  description: First and second derivatives of torch.special.i1 through autograd.
+  for:
+  - special_i1
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: special_i1_out
   description: A variant of `special_i1` that allows the output to be assigned to
     another tensor.
