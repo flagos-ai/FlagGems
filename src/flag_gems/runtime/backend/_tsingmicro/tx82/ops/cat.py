@@ -73,6 +73,17 @@ def cat(
     A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
     logger.debug("GEMS_TSINGMICRO_TX82 CAT")
+    if any(
+        t.ndim == 0
+        or t.numel() == 0
+        or not t.is_contiguous()
+        or t.numel() > 2**31 - 1
+        or t.dtype != A[0].dtype
+        for t in A
+    ):
+        from flag_gems.ops.cat import cat as common_cat
+
+        return common_cat(A, dim)
 
     if len(A) == 0:
         raise RuntimeError("torch.cat(): expected a non-empty list of Tensors")

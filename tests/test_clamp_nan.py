@@ -129,17 +129,33 @@ def test_clamp_scalar_nonfinite_contract(dtype, layout, bounds, op):
         else ("max" if name in ("clamp_max", "clamp_max_only") else None)
     )
     args = (lo,) if only == "min" else ((hi,) if only == "max" else (lo, hi))
-    cpu_name = (
-        "clamp_min" if only == "min" else ("clamp_max" if only == "max" else "clamp")
-    )
-    cpu_fn = getattr(torch, cpu_name + ("_" if inplace else ""))
-    expected = cpu_fn(ref, *args)
+    if name.endswith("_only"):
+        if bounds == "nan":
+            # ATen's scalar comparison keeps the input for a lone NaN,
+            # while CPU SIMD min/max can propagate it on some hosts.
+            expected = ref
+        else:
+            cpu_fn = torch.clamp_ if inplace else torch.clamp
+            expected = cpu_fn(ref, **{only: args[0]})
+    else:
+        cpu_name = (
+            "clamp_min"
+            if only == "min"
+            else ("clamp_max" if only == "max" else "clamp")
+        )
+        cpu_fn = getattr(torch, cpu_name + ("_" if inplace else ""))
+        expected = cpu_fn(ref, *args)
     if out_variant:
         ref_out, out_backing, target, target_backing = _inputs(dtype, layout)
         ref_out.copy_(expected)
         module = importlib.import_module("flag_gems.ops.clamp")
-        fn = getattr(module, "clamp_func" + ("_" + only if only else ""))
-        actual = fn(inp, *args, out0=target)
+        actual = module._clamp_impl(
+            inp,
+            mini=lo if only != "max" else None,
+            maxi=hi if only != "min" else None,
+            out=target,
+            one_bound_op=only is not None,
+        )
         assert actual is target
         _assert_exact(target_backing, out_backing)
     elif name.endswith("_only"):
@@ -200,12 +216,9 @@ def test_clamp_tensor_bound_nonfinite_contract(dtype, layout, case, mode):
         ref_out, out_backing, target, target_backing = _inputs(dtype, layout)
         ref_out.copy_(expected)
         module = importlib.import_module("flag_gems.ops.clamp")
-        if form == "both":
-            actual = module.clamp_func_tensor(inp, device_lo, device_hi, out0=target)
-        elif form == "min":
-            actual = module.clamp_func_min_tensor(inp, device_lo, out0=target)
-        else:
-            actual = module.clamp_func_max_tensor(inp, device_hi, out0=target)
+        actual = module._clamp_impl(
+            inp, device_lo, device_hi, tensor_bounds=True, out=target
+        )
         assert actual is target
         _assert_exact(target_backing, out_backing)
     else:
