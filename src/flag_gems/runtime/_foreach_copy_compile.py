@@ -71,7 +71,7 @@ def install_foreach_copy_compile_rule():
 
         try:
             from torch._dynamo.guards import GuardBuilder, install_guard
-            from torch._dynamo.variables import ConstantVariable
+            from torch._dynamo.variables import BuiltinVariable, ConstantVariable
             from torch._dynamo.variables.torch import TorchInGraphFunctionVariable
         except ImportError:
             return
@@ -166,7 +166,15 @@ def install_foreach_copy_compile_rule():
             call_args = [dsts, srcs, ConstantVariable.create((*groups, *offsets))]
             if non_blocking is not None:
                 call_args.append(non_blocking)
-            return TorchInGraphFunctionVariable(tagged).call_function(tx, call_args, {})
+            result = TorchInGraphFunctionVariable(tagged).call_function(
+                tx, call_args, {}
+            )
+            if variable.value is torch._foreach_copy_:
+                # The Python binding returns a new list containing the original
+                # destination tensors; the underlying mutable ATen schema
+                # returns None. Keep that distinction after emitting the FX op.
+                return BuiltinVariable(list).call_function(tx, [dsts], {})
+            return result
 
         for target in targets:
             handlers[target] = trace_foreach_copy

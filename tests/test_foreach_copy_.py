@@ -53,7 +53,14 @@ def test_foreach_copy_compiled_rechecks_shared_storage(
     copy_list, registered_foreach_copy
 ):
     def copy_then_read(first, second, source, tail):
-        copy_list([first, second], [source, tail])
+        dests = [first, second]
+        result = copy_list(dests, [source, tail])
+        if copy_list is torch._foreach_copy_:
+            assert isinstance(result, list)
+            assert result is not dests
+            assert result[0] is first and result[1] is second
+            return result[1] + 1
+        assert result is None
         return second + 1
 
     def inputs(shift, offset, device):
@@ -78,3 +85,62 @@ def test_foreach_copy_compiled_rechecks_shared_storage(
             utils.gems_assert_equal(compiled(*actual).cpu(), expected + 1)
             utils.gems_assert_equal(actual[0].cpu(), reference)
             utils.gems_assert_equal(actual[1].cpu(), expected)
+
+
+@pytest.mark.foreach_copy_
+@pytest.mark.parametrize(
+    "copy_list",
+    [
+        torch._foreach_copy_,
+        torch.ops.aten._foreach_copy_,
+        torch.ops.aten._foreach_copy_.default,
+    ],
+)
+@pytest.mark.parametrize("container", [list, tuple])
+def test_foreach_copy_compiled_return_contract(
+    copy_list, container, registered_foreach_copy
+):
+    returns_list = copy_list is torch._foreach_copy_
+
+    def copy_then_read(dests, sources):
+        result = copy_list(dests, sources)
+        if returns_list:
+            assert isinstance(result, list)
+            assert result is not dests
+            assert result[0] is dests[0]
+            assert result[1] is dests[1]
+            return result, result[1] + 1
+        assert result is None
+        return result, dests[1] + 1
+
+    compiled = torch.compile(
+        copy_then_read, backend="aot_eager", fullgraph=True, dynamic=True
+    )
+    for offset in (None, 0, 2, None):
+        actual = torch.arange(39.0)
+        source = torch.arange(17.0) + 101
+        first = actual[:17]
+        second = torch.full_like(first, -1)
+        tail = (
+            torch.full_like(first, 7)
+            if offset is None
+            else actual[offset : offset + 17]
+        )
+        expected_base = actual.clone()
+        expected_base[:17].copy_(source)
+        expected = (
+            torch.full_like(first, 7)
+            if offset is None
+            else expected_base[offset : offset + 17]
+        )
+        dests = container((first, second))
+        result, value = compiled(dests, container((source, tail)))
+        if returns_list:
+            assert isinstance(result, list)
+            assert result is not dests
+            assert result[0] is first and result[1] is second
+        else:
+            assert result is None
+        utils.gems_assert_equal(first, source)
+        utils.gems_assert_equal(second, expected)
+        utils.gems_assert_equal(value, expected + 1)
