@@ -257,3 +257,68 @@ def test_batch_norm_with_update_functional_no_running_stats(shape, dtype, affine
     utils.gems_assert_close(res_out, ref_out, dtype)
     utils.gems_assert_close(res_running_mean_out, ref_running_mean_out, dtype)
     utils.gems_assert_close(res_running_var_out, ref_running_var_out, dtype)
+
+
+@pytest.mark.batch_norm_with_update_functional
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (16, 32, 8, 8),  # fused path, EXACT=True (C >= 16)
+        (16, 32, 5, 5),  # fused path, EXACT=False (L % BLOCK != 0)
+        (128, 8, 16, 16),  # split-batch path, EXACT=True (C < 16 and N*L > 16384)
+        (128, 8, 15, 15),  # split-batch path, EXACT=False
+    ],
+)
+def test_batch_norm_with_update_functional_shifted_fp32(shape):
+    torch.manual_seed(930301)
+    C = shape[1]
+    momentum, eps = 0.1, 1e-5
+    inp = (
+        1e4 + 1e-2 * torch.randn(shape, device=flag_gems.device, dtype=torch.float32)
+    ).contiguous()
+    weight = torch.ones((C,), device=flag_gems.device, dtype=torch.float32)
+    bias = torch.zeros((C,), device=flag_gems.device, dtype=torch.float32)
+    rm = torch.zeros((C,), device=flag_gems.device, dtype=torch.float32)
+    rv = torch.ones((C,), device=flag_gems.device, dtype=torch.float32)
+
+    (
+        ref_out,
+        ref_sm,
+        ref_si,
+        _,
+        ref_rm,
+        ref_rv,
+    ) = torch.ops.aten._batch_norm_with_update_functional(
+        utils.to_reference(inp, True),
+        utils.to_reference(weight, True),
+        utils.to_reference(bias, True),
+        utils.to_reference(rm, True),
+        utils.to_reference(rv, True),
+        momentum,
+        eps,
+    )
+    (
+        res_out,
+        res_sm,
+        res_si,
+        _,
+        res_rm,
+        res_rv,
+    ) = flag_gems.ops._batch_norm_with_update_functional(
+        inp, weight, bias, rm.clone(), rv.clone(), momentum, eps
+    )
+
+    si_rel = float(
+        ((res_si.double() - ref_si.double()).abs() / ref_si.double().abs()).max()
+    )
+    rv_rel = float(
+        ((res_rv.double() - ref_rv.double()).abs() / ref_rv.double().abs()).max()
+    )
+    y_rel_l2 = float(
+        (res_out.double() - ref_out.double()).norm() / ref_out.double().norm()
+    )
+    assert si_rel < 2e-2, f"saved invstd max relative error too large: {si_rel}"
+    assert rv_rel < 1e-4, f"running_var max relative error too large: {rv_rel}"
+    assert y_rel_l2 < 5e-2, f"output relative L2 error too large: {y_rel_l2}"
+    utils.gems_assert_close(res_sm, ref_sm, torch.float32)
+    utils.gems_assert_close(res_rm, ref_rm, torch.float32)
