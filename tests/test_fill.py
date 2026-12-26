@@ -245,6 +245,84 @@ def test_fill_tensor_double_backward(value_device, inplace):
     utils.gems_assert_equal(actual, expected)
 
 
+@pytest.mark.fill_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("shape", [(), (1,), (13, 37), (128, 257)])
+@pytest.mark.parametrize("non_contiguous", [False, True])
+def test_fill_backward_shapes_and_layouts(dtype, shape, non_contiguous):
+    inp = torch.randn(shape, device=flag_gems.device, dtype=dtype)
+    grad = torch.randn_like(inp)
+    if non_contiguous and len(shape) >= 2:
+        grad = grad.transpose(0, 1).contiguous().transpose(0, 1)
+    ref_inp = utils.to_reference(inp.detach(), False).requires_grad_()
+    act_inp = inp.detach().requires_grad_()
+    val = torch.tensor(1.5, device=flag_gems.device, dtype=dtype, requires_grad=True)
+    ref_val = utils.to_reference(val.detach(), False).requires_grad_()
+    ref_grad = utils.to_reference(grad, False)
+    grad_snapshot = utils.to_reference(grad.clone(), False)
+
+    expected = torch.autograd.grad(
+        torch.fill(ref_inp, ref_val), (ref_inp, ref_val), ref_grad
+    )
+    actual = torch.autograd.grad(
+        flag_gems.fill_tensor(act_inp, val), (act_inp, val), grad
+    )
+    utils.gems_assert_equal(actual[0], expected[0])
+    utils.gems_assert_close(actual[1], expected[1], dtype)
+    utils.gems_assert_equal(grad, grad_snapshot)
+
+
+@pytest.mark.fill_backward
+@pytest.mark.parametrize("inp_grad,val_grad", [(True, False), (False, True)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_fill_backward_partial_requires_grad(inp_grad, val_grad, dtype):
+    inp = torch.randn((65, 131), device=flag_gems.device, dtype=dtype)
+    grad = torch.randn_like(inp)
+    ref_inp = utils.to_reference(inp.detach(), False).requires_grad_(inp_grad)
+    act_inp = inp.detach().requires_grad_(inp_grad)
+    val = torch.tensor(
+        2.5, device=flag_gems.device, dtype=dtype, requires_grad=val_grad
+    )
+    ref_val = utils.to_reference(val.detach(), False).requires_grad_(val_grad)
+    ref_grad = utils.to_reference(grad, False)
+
+    ref_targets = tuple(
+        t for t, req in ((ref_inp, inp_grad), (ref_val, val_grad)) if req
+    )
+    act_targets = tuple(t for t, req in ((act_inp, inp_grad), (val, val_grad)) if req)
+    expected = torch.autograd.grad(torch.fill(ref_inp, ref_val), ref_targets, ref_grad)
+    actual = torch.autograd.grad(flag_gems.fill_tensor(act_inp, val), act_targets, grad)
+    for res_g, exp_g in zip(actual, expected):
+        if res_g.ndim == 0:
+            utils.gems_assert_close(res_g, exp_g, dtype)
+        else:
+            utils.gems_assert_equal(res_g, exp_g)
+
+
+@pytest.mark.fill_backward
+@pytest.mark.parametrize("special_val", [float("nan"), float("inf"), float("-inf")])
+def test_fill_backward_special_values(special_val):
+    inp = torch.randn((33, 65), device=flag_gems.device, dtype=torch.float32)
+    grad = torch.randn_like(inp)
+    grad[17, 31] = special_val
+    ref_inp = utils.to_reference(inp.detach(), False).requires_grad_()
+    act_inp = inp.detach().requires_grad_()
+    val = torch.tensor(
+        1.0, device=flag_gems.device, dtype=torch.float32, requires_grad=True
+    )
+    ref_val = utils.to_reference(val.detach(), False).requires_grad_()
+    ref_grad = utils.to_reference(grad, False)
+
+    expected = torch.autograd.grad(
+        torch.fill(ref_inp, ref_val), (ref_inp, ref_val), ref_grad
+    )
+    actual = torch.autograd.grad(
+        flag_gems.fill_tensor(act_inp, val), (act_inp, val), grad
+    )
+    utils.gems_assert_equal(actual[0], expected[0])
+    utils.gems_assert_equal(actual[1], expected[1], equal_nan=True)
+
+
 FILL_SLICE_CASES = [
     # (shape, slice)
     ((4, 128), (slice(None), slice(64, None))),
