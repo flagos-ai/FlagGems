@@ -210,7 +210,6 @@ tests/test_ldexp.py  # BiShengHIR rejects the integral scale multiply operand ty
 tests/test_ldexp_.py  # BiShengHIR rejects the integral scale multiply operand types
 tests/test_linalg_eig.py  # Triton compilation fails for the real eig kernel
 tests/test_linalg_eigvals.py  # test__linalg_eigvals fails on NPU
-tests/test_linalg_polar.py  # test_linalg_polar fails on NPU
 tests/test_linalg_svd.py  # native NPU SVD reference raises NotImplementedError
 tests/test_linalg_tensorsolve.py  # test_linalg_tensorsolve fails on NPU
 tests/test_lstm_cell.py  # test_accuracy_lstm_cell_invalid_input fails on NPU

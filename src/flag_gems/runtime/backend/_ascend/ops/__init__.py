@@ -413,6 +413,7 @@ from .linalg_matrix_rank import (
 from .linalg_multi_dot import linalg_multi_dot
 from .linalg_multi_dot_out import linalg_multi_dot_out
 from .linalg_norm import linalg_norm
+from .linalg_polar import linalg_polar, linalg_polar_out
 from .linalg_qr import linalg_qr, linalg_qr_out
 from .linalg_slogdet import linalg_slogdet
 from .linalg_solve_triangular import (
@@ -1062,6 +1063,8 @@ __all__ = [
     "linalg_multi_dot",
     "linalg_multi_dot_out",
     "linalg_norm",
+    "linalg_polar",
+    "linalg_polar_out",
     "linalg_qr",
     "linalg_qr_out",
     "linalg_slogdet",

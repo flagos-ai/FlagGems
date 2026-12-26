@@ -20,7 +20,7 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
-IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+USE_CPU_SVD = flag_gems.vendor_name in ("ascend", "kunlunxin")
 
 if cfg.QUICK_MODE:
     # Square, batched, or rectangular cases exercise the supported matrix layouts.
@@ -51,16 +51,15 @@ def _reference_polar(inp):
 
 
 def _reference_input(inp):
-    # kunlunxin's on-device torch.linalg.svd is unreliable without --ref cpu,
-    # so the reference graph lives on the host there (mirrors the forward
-    # suite's ``_reference_linalg_polar``).
-    if IS_KUNLUNXIN:
+    # Keep the reference graph on CPU where native device SVD is unavailable
+    # or unreliable. The operator and its autograd graph stay on the device.
+    if USE_CPU_SVD:
         return inp.detach().to(device="cpu").clone().requires_grad_(True)
     return utils.to_reference(inp.detach().clone(), False).requires_grad_(True)
 
 
 def _reference_grad(grad):
-    if IS_KUNLUNXIN:
+    if USE_CPU_SVD:
         return grad.detach().to(device="cpu")
     return utils.to_reference(grad.detach(), False)
 
@@ -182,3 +181,43 @@ def test_linalg_polar_backward_loss(shape):
     utils.gems_assert_close(
         res_inp.grad, _reference_grad(ref_inp.grad), torch.float32, atol=ATOL
     )
+
+
+@pytest.mark.linalg_polar_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend Jacobi factors")
+@pytest.mark.parametrize("rows", [1, 7])
+def test_linalg_polar_backward_single_column(rows):
+    # With one column H is the norm and its derivative is the unit vector.
+    x = torch.arange(1, 2 * rows + 1, dtype=torch.float32).reshape(2, rows, 1)
+    x[0].neg_()
+    ref_h = torch.linalg.vector_norm(x.double(), dim=-2, keepdim=True)
+    ref_u = x / ref_h
+    inp = x.to(flag_gems.device).requires_grad_(True)
+    u, h = flag_gems.linalg_polar(inp)
+    (grad,) = torch.autograd.grad(h, inp, torch.ones_like(h))
+    utils.gems_assert_close(h, ref_h, torch.float32)
+    utils.gems_assert_close(u, ref_u, torch.float32)
+    utils.gems_assert_close(grad, ref_u, torch.float32)
+
+
+@pytest.mark.linalg_polar_backward
+def test_linalg_polar_large_batch_grid_boundary():
+    """Batches >65,535 must chunk both forward and backward across the boundary."""
+    n_batch = 65536
+    x = torch.full((n_batch, 1, 1), 2.0, dtype=torch.float32, device=flag_gems.device)
+    x[-2] = -3.0
+    x[-1] = 5.0
+    inp = x.clone().requires_grad_(True)
+
+    u, h = flag_gems.linalg_polar(inp)
+    grad_h = torch.zeros_like(h)
+    grad_h[-2] = 1.5
+    grad_h[-1] = 2.5
+    (grad,) = torch.autograd.grad(h, inp, grad_h)
+
+    expected_u = torch.tensor([[[-1.0]], [[1.0]]], dtype=torch.float32)
+    expected_h = torch.tensor([[[3.0]], [[5.0]]], dtype=torch.float32)
+    expected_grad = torch.tensor([[[-1.5]], [[2.5]]], dtype=torch.float32)
+    utils.gems_assert_close(u[-2:], expected_u, torch.float32)
+    utils.gems_assert_close(h[-2:], expected_h, torch.float32)
+    utils.gems_assert_close(grad[-2:], expected_grad, torch.float32)
