@@ -26,6 +26,9 @@ def _is_sm80_to_sm89():
     with compute capability 8.x. ``major == 8`` is the exact check performed by
     the kernel, so sm_70 / sm_90 / CPU / non-NVIDIA backends all return False.
     """
+    if flag_gems.vendor_name == "kunlunxin":
+        # XPU reports CUDA compatibility but cannot construct packed CUTLASS tensors.
+        return False
     if not torch.cuda.is_available() or flag_gems.device != "cuda":
         return False
     major, _ = torch.cuda.get_device_capability()
@@ -56,6 +59,14 @@ def _pytorch_ref(input_tensor, mat1, meta, mat2, alpha=1.0, beta=1.0):
     scalar accumulation (TF32 never applies), so it must be validated against a
     clean reference rather than a TF32-contaminated one.
     """
+    if flag_gems.vendor_name == "kunlunxin":
+        # Honor --ref cpu before applying the mask and doing the reference GEMM.
+        ref_mat1 = utils.to_reference(mat1, True)
+        ref_mat2 = utils.to_reference(mat2, True)
+        ref_input = utils.to_reference(input_tensor, True)
+        masked = _apply_2_4_mask(ref_mat1, meta.to(ref_mat1.device))
+        return (alpha * (masked @ ref_mat2) + beta * ref_input).to(mat1.dtype)
+
     acc_dtype = torch.float64 if utils.fp64_is_supported else torch.float32
     mat1_sparse = _apply_2_4_mask(mat1, meta)
     out = alpha * (
