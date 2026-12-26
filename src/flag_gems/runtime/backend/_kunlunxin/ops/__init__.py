@@ -865,6 +865,7 @@ from .masked_scatter import masked_scatter, masked_scatter_
 from .masked_scatter_backward import masked_scatter_backward
 from .masked_select import masked_select
 from .masked_select_backward import masked_select_backward
+from .matmul_backward import matmul_backward
 from .matmul_bf16 import matmul_bf16  # noqa: F401
 from .matmul_int8 import matmul_int8  # noqa: F401
 from .matmuladd import matmuladd
@@ -2216,6 +2217,7 @@ __all__ = [
     "masked_scatter_backward",
     "masked_select",
     "masked_select_backward",
+    "matmul_backward",
     "matmuladd",
     "matrix_exp_backward",
     "matrix_power",

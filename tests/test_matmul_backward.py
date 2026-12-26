@@ -104,3 +104,55 @@ def test_matmul_backward_other_only(self_shape, other_shape, dtype):
 
     assert res_gs is None
     utils.gems_assert_close(res_go, ref_go, dtype, reduce_dim=self_t.shape[-1])
+
+
+# Tile-aligned 2-D cases covering the kunlunxin fast path in
+# _kunlunxin.ops.matmul_backward: both GEMMs need extents divisible by the
+# block sizes selected in _block_config (128 or 256).
+KUNLUNXIN_TILE_ALIGNED_SHAPES = [
+    ((256, 256), (256, 256)),
+    ((512, 1024), (1024, 512)),
+    ((256, 512), (512, 512)),
+]
+KUNLUNXIN_FAST_PATH_DTYPES = [torch.float16, torch.float32]
+KUNLUNXIN_OUTPUT_MASKS = [
+    [True, True],
+    [True, False],
+    [False, True],
+]
+
+
+@pytest.mark.matmul_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="kunlunxin tile-aligned fast path",
+)
+@pytest.mark.parametrize("output_mask", KUNLUNXIN_OUTPUT_MASKS)
+@pytest.mark.parametrize("self_shape, other_shape", KUNLUNXIN_TILE_ALIGNED_SHAPES)
+@pytest.mark.parametrize("dtype", KUNLUNXIN_FAST_PATH_DTYPES)
+def test_matmul_backward_kunlunxin_tile_aligned(
+    self_shape, other_shape, dtype, output_mask
+):
+    """Tile-aligned 2-D fp16/fp32 cases exercising the kunlunxin fast path."""
+    self_t = torch.randn(self_shape, dtype=dtype, device=flag_gems.device)
+    other_t = torch.randn(other_shape, dtype=dtype, device=flag_gems.device)
+    out = torch.matmul(self_t, other_t)
+    grad = torch.randn_like(out)
+
+    ref_self = utils.to_reference(self_t, True)
+    ref_other = utils.to_reference(other_t, True)
+    ref_grad = utils.to_reference(grad, True)
+    ref_gs, ref_go = _reference_grads(ref_self, ref_other, ref_grad)
+
+    res_gs, res_go = flag_gems.matmul_backward(grad, self_t, other_t, output_mask)
+
+    if output_mask[0]:
+        assert res_gs is not None
+        utils.gems_assert_close(res_gs, ref_gs, dtype, reduce_dim=self_t.shape[-1])
+    else:
+        assert res_gs is None
+    if output_mask[1]:
+        assert res_go is not None
+        utils.gems_assert_close(res_go, ref_go, dtype, reduce_dim=self_t.shape[-1])
+    else:
+        assert res_go is None
