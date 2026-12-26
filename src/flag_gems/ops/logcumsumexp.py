@@ -56,7 +56,9 @@ def _logaddexp_scan(a, b):
     maximum = tl.maximum(a, b)
     value = maximum + _scan_math.log1p(_scan_exp(-tl.abs(a - b)))
     # Equal infinities would otherwise evaluate inf-inf. NaNs still propagate.
-    same_inf = tl.where(a == b, tl.abs(a) == float("inf"), False)
+    # Conjoin predicates directly; a predicate-valued select would need a
+    # separate vector-bool select lowering on some backends.
+    same_inf = (a == b) & (tl.abs(a) == float("inf"))
     return tl.where(same_inf, a, value)
 
 
