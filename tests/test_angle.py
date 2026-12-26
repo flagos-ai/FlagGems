@@ -80,6 +80,8 @@ ANGLE_BACKWARD_SHAPES = [(), (1,), (37,), (31, 47), (4, 5, 7)]
 @pytest.mark.parametrize("shape", ANGLE_BACKWARD_SHAPES)
 @pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
 def test_angle_backward_complex(shape, dtype):
+    if cfg.TO_CPU and dtype == torch.complex32:
+        pytest.skip("torch.angle backward is not implemented for ComplexHalf on CPU")
     if flag_gems.vendor_name == "enflame" and (
         dtype == torch.complex32 or (not cfg.TO_CPU and dtype == torch.complex64)
     ):
@@ -116,6 +118,8 @@ def test_angle_backward_real(shape, dtype):
 @pytest.mark.angle_backward
 @pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
 def test_angle_backward_zero_and_axes(dtype):
+    if cfg.TO_CPU and dtype == torch.complex32:
+        pytest.skip("torch.angle backward is not implemented for ComplexHalf on CPU")
     if flag_gems.vendor_name == "enflame" and (
         dtype == torch.complex32 or (not cfg.TO_CPU and dtype == torch.complex64)
     ):
