@@ -22,6 +22,7 @@ import triton
 import triton.language as tl
 from packaging.version import Version
 
+from flag_gems.ops.prod import linear_offset
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
@@ -1936,6 +1937,114 @@ def _std_backward_kernel_v2(
     tl.store(out + offsets, result, mask=mask)
 
 
+@triton.jit
+def _std_backward_kunlun_group_tile(
+    x,
+    mean,
+    std,
+    grad_std,
+    grad_mean,
+    out,
+    denominator,
+    count,
+    total_tiles,
+    tiles_per_group,
+    GROUP_SHAPE: tl.constexpr,
+    RED_SHAPE: tl.constexpr,
+    GROUP_X_STRIDE: tl.constexpr,
+    RED_X_STRIDE: tl.constexpr,
+    GROUP_OUT_STRIDE: tl.constexpr,
+    RED_OUT_STRIDE: tl.constexpr,
+    MEAN_STRIDE: tl.constexpr,
+    STD_STRIDE: tl.constexpr,
+    GRAD_STD_STRIDE: tl.constexpr,
+    GRAD_MEAN_STRIDE: tl.constexpr,
+    HAS_GRAD_STD: tl.constexpr,
+    HAS_GRAD_MEAN: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Each program owns one tile of a logical reduction group. Read the
+    # broadcast statistics and upstream gradients as scalars rather than
+    # repeating their addresses across vector lanes on XPU.
+    first = tl.program_id(0).to(tl.int64)
+    step = tl.num_programs(0).to(tl.int64)
+    dtype: tl.constexpr = tl.float64 if x.dtype.element_ty == tl.float64 else tl.float32
+    lanes = tl.arange(0, BLOCK)
+    for tile in range(first, total_tiles, step):
+        group = tile // tiles_per_group
+        columns = (tile % tiles_per_group) * BLOCK + lanes
+        active = columns < count
+        safe_columns = tl.minimum(columns, count - 1)
+        x_base = linear_offset(group, GROUP_SHAPE, GROUP_X_STRIDE)
+        out_base = linear_offset(group, GROUP_SHAPE, GROUP_OUT_STRIDE)
+        x_offset = linear_offset(safe_columns, RED_SHAPE, RED_X_STRIDE)
+        out_offset = linear_offset(safe_columns, RED_SHAPE, RED_OUT_STRIDE)
+        # Pointwise VJP: duplicated inactive loads are legal, and only active
+        # destination lanes are written. There is no masked gather of statistics.
+        result = tl.full((BLOCK,), 0.0, dtype)
+        if HAS_GRAD_MEAN:
+            gm = tl.load(
+                grad_mean + linear_offset(group, GROUP_SHAPE, GRAD_MEAN_STRIDE)
+            )
+            result += gm.to(dtype) / count
+        if HAS_GRAD_STD:
+            x_value = tl.load(x + x_base + x_offset).to(dtype)
+            mean_value = tl.load(mean + linear_offset(group, GROUP_SHAPE, MEAN_STRIDE))
+            std_value = tl.load(std + linear_offset(group, GROUP_SHAPE, STD_STRIDE))
+            gs = tl.load(grad_std + linear_offset(group, GROUP_SHAPE, GRAD_STD_STRIDE))
+            # Same real, non-special formula and operation order as
+            # _std_backward_kernel_v2. The existing exceptional empty-dim and
+            # complex paths retain their original implementation and policy.
+            delta = x_value - mean_value.to(dtype)
+            std_part = gs.to(dtype) * delta / (denominator * std_value.to(dtype))
+            result += tl.where(std_value == 0, 0.0, std_part)
+        tl.store(out + out_base + out_offset, result, mask=active)
+
+
+def _std_backward_kunlun_grouped(
+    x, mean, std, grad_std, grad_mean, grad, keep_shape, denominator, count
+):
+    keep = [i for i, size in enumerate(keep_shape) if size != 1]
+    red = [i for i, size in enumerate(keep_shape) if size == 1]
+
+    def strides(t, dims):
+        return tuple(t.stride(i) for i in dims) if t is not None else (0,) * len(dims)
+
+    block = min(256, max(16, triton.next_power_of_2(count)))
+    tiles_per_group = triton.cdiv(count, block)
+    total_tiles = grad.numel() // count * tiles_per_group
+    # The grid-stride tile loop bounds device grid size without limiting the
+    # logical number of reduction groups.
+    with torch_device_fn.device(x.device):
+        _std_backward_kunlun_group_tile[(min(total_tiles, 65535),)](
+            x,
+            mean,
+            std,
+            grad_std,
+            grad_mean,
+            grad,
+            denominator,
+            count,
+            total_tiles,
+            tiles_per_group,
+            GROUP_SHAPE=tuple(x.shape[i] for i in keep),
+            RED_SHAPE=tuple(x.shape[i] for i in red),
+            GROUP_X_STRIDE=strides(x, keep),
+            RED_X_STRIDE=strides(x, red),
+            GROUP_OUT_STRIDE=strides(grad, keep),
+            RED_OUT_STRIDE=strides(grad, red),
+            MEAN_STRIDE=strides(mean, keep),
+            STD_STRIDE=strides(std, keep),
+            GRAD_STD_STRIDE=strides(grad_std, keep),
+            GRAD_MEAN_STRIDE=strides(grad_mean, keep),
+            HAS_GRAD_STD=grad_std is not None,
+            HAS_GRAD_MEAN=grad_mean is not None,
+            BLOCK=block,
+            num_warps=4,
+        )
+    return grad
+
+
 def _std_backward_impl(
     x,
     mean,
@@ -1972,6 +2081,17 @@ def _std_backward_impl(
             grad_mean = torch.view_as_real(grad_mean)
         grad_mean = grad_mean.expand(expanded_shape)
     grad = torch.empty(shape, dtype=x.dtype, device=x.device)
+    if (
+        runtime_device.vendor_name == "kunlunxin"
+        and not is_complex
+        and count > 1
+        and grad.numel() > count
+        and not native_empty_dim_correction_one
+        and not zero_std_grad
+    ):
+        return _std_backward_kunlun_grouped(
+            x, mean, std, grad_std, grad_mean, grad, keep_shape, denominator, count
+        )
     if grad.numel():
         inner_size = tuple(math.prod(shape[i + 1 :]) for i in range(len(shape)))
         _std_backward_kernel_v2[(triton.cdiv(grad.numel(), 256),)](

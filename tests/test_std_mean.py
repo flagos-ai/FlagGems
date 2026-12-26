@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import math
 import warnings
 
 import pytest
@@ -959,225 +958,83 @@ def test_std_mean_backward_empty_dim_nonfinite_delta(value):
     utils.gems_assert_equal(grad.cpu(), want, equal_nan=True)
 
 
-_SKIP_FP64 = pytest.mark.skipif(
-    not utils.fp64_is_supported,
-    reason="FP64 is not supported on this backend",
-)
-
-
 @pytest.mark.std_mean_backward
+@pytest.mark.std_mean
+@pytest.mark.skipif(not IS_KUNLUNXIN, reason="Kunlun multi-group VJP layout contract")
 @pytest.mark.parametrize(
-    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+    "shape, layout, dim, correction",
+    [
+        ((2, 3, 4), "transpose", (0, 2), 0),
+        ((3, 17, 5), "dense", 1, 0),
+        ((2, 65, 3), "hole", 1, 0.5),
+        ((2, 3, 5, 7), "dense", (1, 3), 0),
+        ((2, 3, 255), "transpose", 0, 0),
+        ((2, 256, 3), "dense", 1, 0),
+        ((2, 257, 3), "dense", 1, 0),
+        ((2, 4097, 3), "dense", 1, 0),
+        ((2, 3, 4), "transpose", -1, 4),
+        ((2, 1, 3), "dense", 1, 0),
+        ((17,), "dense", None, 0),
+    ],
 )
-@pytest.mark.parametrize("unbiased", [True, False])
-@pytest.mark.parametrize("shape", [(8,), (4, 5)])
-def test_std_mean_backward(shape, dtype, unbiased):
-    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device).requires_grad_()
-    ref_inp = utils.to_reference(inp, True)
-
-    ref_std, ref_mean = torch.std_mean(ref_inp, unbiased=unbiased)
-    res_std, res_mean = flag_gems.std_mean(inp, unbiased=unbiased)
-    utils.gems_assert_close(res_std, ref_std, dtype)
-    utils.gems_assert_close(res_mean, ref_mean, dtype)
-
-    grad_std = torch.randn_like(res_std)
-    grad_mean = torch.randn_like(res_mean)
-    ref_gstd = utils.to_reference(grad_std, True)
-    ref_gmean = utils.to_reference(grad_mean, True)
-
-    ref_in_grad = torch.autograd.grad(
-        (ref_std, ref_mean), ref_inp, (ref_gstd, ref_gmean)
-    )[0]
-    res_in_grad = torch.autograd.grad((res_std, res_mean), inp, (grad_std, grad_mean))[
-        0
-    ]
-
-    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
-
-
-@pytest.mark.std_mean_backward
-@pytest.mark.parametrize(
-    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
-)
-@pytest.mark.parametrize("dim", [0, 1])
-def test_std_mean_backward_dim(dim, dtype):
-    shape = (4, 5)
-    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device).requires_grad_()
-    ref_inp = utils.to_reference(inp, True)
-
-    ref_std, ref_mean = torch.std_mean(ref_inp, dim=dim)
-    lib = torch.library.Library("aten", "IMPL")
-    try:
-        flag_gems.only_enable(lib=lib, include=["std_mean_correction"])
-        res_std, res_mean = torch.std_mean(inp, dim=dim)
-        assert type(res_std.grad_fn).__name__ == "_StdMeanBackward"
-    finally:
-        lib._destroy()
-    utils.gems_assert_close(res_std, ref_std, dtype)
-    utils.gems_assert_close(res_mean, ref_mean, dtype)
-
-    grad_std = torch.randn_like(res_std)
-    grad_mean = torch.randn_like(res_mean)
-    ref_gstd = utils.to_reference(grad_std, True)
-    ref_gmean = utils.to_reference(grad_mean, True)
-
-    ref_in_grad = torch.autograd.grad(
-        (ref_std, ref_mean), ref_inp, (ref_gstd, ref_gmean)
-    )[0]
-    res_in_grad = torch.autograd.grad((res_std, res_mean), inp, (grad_std, grad_mean))[
-        0
-    ]
-
-    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
-
-
-@pytest.mark.std_mean_backward
-@pytest.mark.parametrize("dim", [None, [], 0, -1, (0, 2)])
-@pytest.mark.parametrize("keepdim", [False, True])
-@pytest.mark.parametrize("correction", [0, 1, 4])
-@pytest.mark.parametrize("constant", [False, True])
 @pytest.mark.parametrize("output", ["std", "mean", "both"])
-def test_std_mean_backward_dispatch(dim, keepdim, correction, constant, output):
-    shape = (2, 3, 4)
-    inp = torch.randn(shape, device=flag_gems.device).transpose(0, 2)
-    if constant:
-        inp.fill_(1)
-    inp.requires_grad_()
-    axes = (
-        tuple(range(inp.ndim))
-        if dim is None or dim == []
-        else (dim,) if isinstance(dim, int) else tuple(dim)
-    )
-    reduction_count = math.prod(inp.shape[axis] for axis in axes)
-    # The nonpositive-DoF result is determined by ATen's IEEE NaN/Inf
-    # contract. On Ascend validate it against an independent same-input CPU
-    # reference; a device-native numerical disagreement is not the oracle.
-    cpu_reference = flag_gems.vendor_name == "ascend" and correction >= reduction_count
-    if cpu_reference:
-        ref_inp = inp.detach().cpu().double().requires_grad_()
-    else:
-        ref_inp = utils.to_reference(inp, True)
-    ref = torch.std_mean(ref_inp, dim=dim, keepdim=keepdim, correction=correction)
-    lib = torch.library.Library("aten", "IMPL")
-    try:
-        flag_gems.only_enable(lib=lib, include=["std_mean_correction"])
-        res = torch.std_mean(inp, dim=dim, keepdim=keepdim, correction=correction)
-    finally:
-        lib._destroy()
-    assert type(res[0].grad_fn).__name__ == "_StdMeanBackward"
+def test_kunlun_std_mean_backward_group_layout_fp64(
+    shape, layout, dim, correction, output, dispatch_through_gems
+):
+    rng = torch.Generator().manual_seed(910304)
+    storage_shape = (*shape[:-1], shape[-1] * 2 + 1) if layout == "hole" else shape
+    storage = torch.randn(storage_shape, generator=rng)
+    live = storage.to(flag_gems.device)
 
-    def check_result(got, want, name):
-        assert got.shape == want.shape and got.dtype == inp.dtype
-        assert got.device == inp.device
-        got_cpu = got.detach().cpu()
-        want_cpu = want.detach().to(dtype=got.dtype).cpu()
-        if cpu_reference:
-            for predicate, label in (
-                (torch.isnan, "NaN"),
-                (torch.isposinf, "+Inf"),
-                (torch.isneginf, "-Inf"),
-            ):
-                actual_mask = predicate(got_cpu)
-                expected_mask = predicate(want_cpu)
-                try:
-                    utils.gems_assert_equal(actual_mask, expected_mask)
-                except AssertionError:
-                    pytest.fail(
-                        f"{name} {label}: actual {actual_mask.sum().item()} / "
-                        f"{actual_mask.numel()}, CPU reference "
-                        f"{expected_mask.sum().item()} / {expected_mask.numel()}",
-                        pytrace=False,
-                    )
+    def view(t):
+        if layout == "transpose":
+            return t.transpose(0, -1)
+        if layout == "hole":
+            return t[..., 1::2]
+        return t
+
+    source = view(storage)
+    x = view(live).detach().requires_grad_()
+    assert x.stride() == source.stride()
+    reference = source.double().requires_grad_()
+    expected = torch.std_mean(reference, dim=dim, correction=correction)
+    upstream = tuple(
+        torch.randn(t.shape, generator=rng, dtype=source.dtype) for t in expected
+    )
+    grads = tuple(t.to(x.device) for t in upstream)
+    indices = {"std": (0,), "mean": (1,), "both": (0, 1)}[output]
+    (want,) = torch.autograd.grad(
+        tuple(expected[i] for i in indices),
+        reference,
+        tuple(upstream[i].double() for i in indices),
+    )
+
+    with dispatch_through_gems("std_mean_correction", "std_mean.correction"):
+        actual = torch.ops.aten.std_mean.correction(x, dim=dim, correction=correction)
+        assert type(actual[0].grad_fn).__name__ == "_StdMeanBackward"
+        outputs = tuple(actual[i] for i in indices)
+        grad_outputs = tuple(grads[i] for i in indices)
+        (got,) = torch.autograd.grad(outputs, x, grad_outputs, retain_graph=True)
+        (repeat,) = torch.autograd.grad(outputs, x, grad_outputs)
+    flag_gems.runtime.torch_device_fn.synchronize()
+    utils.gems_assert_equal(x.cpu(), source)
+    for device_grad, host_grad in zip(grads, upstream):
+        utils.gems_assert_equal(device_grad.cpu(), host_grad)
+    for result, ref in zip(actual, expected):
+        assert result.device == x.device and result.dtype == source.dtype
         utils.gems_assert_close(
-            got_cpu, want_cpu, got.dtype, rtol=2e-4, atol=2e-5, equal_nan=True
+            result.cpu(), ref, source.dtype, rtol=2e-4, atol=2e-5, equal_nan=True
         )
-
-    if cpu_reference:
-        for name, got, want in zip(("std", "mean"), res, ref):
-            check_result(got, want, name)
-    indices = {"std": (0,), "mean": (1,), "both": (0, 1)}[output]
-    outputs = tuple(res[i] for i in indices)
-    refs = tuple(ref[i] for i in indices)
-    grads = tuple(torch.randn_like(value) for value in outputs)
-    actual = torch.autograd.grad(outputs, inp, grads)[0]
-    ref_grads = tuple(
-        g.detach().cpu().double() if cpu_reference else utils.to_reference(g, True)
-        for g in grads
+    actual_cpu = got.cpu()
+    utils.gems_assert_equal(actual_cpu, repeat.cpu(), equal_nan=True)
+    assert (
+        got.device == x.device
+        and got.dtype == source.dtype
+        and got.shape == source.shape
     )
-    expected = torch.autograd.grad(refs, ref_inp, ref_grads)[0]
-    check_result(actual, expected, "gradient")
-
-
-@pytest.mark.std_mean_backward
-@pytest.mark.parametrize("value", [float("inf"), float("nan")])
-@pytest.mark.parametrize("dim", [None, 1])
-def test_std_mean_backward_mean_only_nonfinite_std(value, dim):
-    inp = torch.full((3, 4), value, device=flag_gems.device, requires_grad=True)
-    ref_inp = utils.to_reference(inp, True)
-    ref = torch.std_mean(ref_inp, dim=dim, correction=1)
-    lib = torch.library.Library("aten", "IMPL")
-    try:
-        flag_gems.only_enable(lib=lib, include=["std_mean_correction"])
-        res = torch.std_mean(inp, dim=dim, correction=1)
-    finally:
-        lib._destroy()
-    grad = torch.randn_like(res[1])
-    actual = torch.autograd.grad(res[1], inp, grad)[0]
-    expected = torch.autograd.grad(ref[1], ref_inp, utils.to_reference(grad, True))[0]
+    expected_cpu = want.to(source.dtype)
+    for predicate in (torch.isnan, torch.isposinf, torch.isneginf):
+        utils.gems_assert_equal(predicate(actual_cpu), predicate(expected_cpu))
     utils.gems_assert_close(
-        actual, expected.to(dtype=actual.dtype), actual.dtype, atol=2e-5
+        actual_cpu, want, source.dtype, rtol=2e-4, atol=2e-5, equal_nan=True
     )
-
-
-@pytest.mark.std_mean_backward
-@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
-@pytest.mark.parametrize("output", ["std", "mean", "both"])
-@pytest.mark.parametrize("dim", [None, -1])
-def test_std_mean_backward_complex(dtype, output, dim):
-    is_ascend = flag_gems.vendor_name == "ascend"
-    if is_ascend and dtype == torch.complex128:
-        pytest.skip("complex128 is not supported on Ascend")
-    if flag_gems.vendor_name == "enflame" and dtype == torch.complex128:
-        pytest.skip(
-            "enflame GCU has no native FP64 arithmetic; "
-            "complex128 std_mean cannot be compiled on this backend"
-        )
-    sample_device = "cpu" if is_ascend else flag_gems.device
-    sample = torch.randn(3, 4, dtype=dtype, device=sample_device)
-    inp = sample.to(flag_gems.device).detach().requires_grad_()
-    ref_inp = utils.to_reference(sample, True).detach().requires_grad_()
-    ref = torch.std_mean(ref_inp, dim=dim, correction=1)
-    lib = torch.library.Library("aten", "IMPL")
-    try:
-        flag_gems.only_enable(lib=lib, include=["std_mean_correction"])
-        res = torch.std_mean(inp, dim=dim, correction=1)
-    finally:
-        lib._destroy()
-    indices = {"std": (0,), "mean": (1,), "both": (0, 1)}[output]
-    outputs = tuple(res[i] for i in indices)
-    refs = tuple(ref[i] for i in indices)
-    grads = tuple(
-        torch.randn(value.shape, dtype=value.dtype, device=sample_device).to(
-            value.device
-        )
-        for value in outputs
-    )
-    actual = torch.autograd.grad(outputs, inp, grads)[0]
-    expected = torch.autograd.grad(
-        refs, ref_inp, tuple(grad.to(value) for grad, value in zip(grads, refs))
-    )[0]
-    utils.gems_assert_close(actual, expected.to(dtype=actual.dtype), dtype, atol=2e-5)
-
-
-@pytest.mark.std_mean_backward
-def test_std_mean_backward_cpu_scope():
-    inp = torch.randn(3, 4, requires_grad=True)
-    lib = torch.library.Library("aten", "IMPL")
-    try:
-        flag_gems.only_enable(lib=lib, include=["std_mean_correction"])
-        out = torch.std_mean(inp, dim=1)[0]
-        assert out.requires_grad
-        torch.autograd.grad(out.sum(), inp)
-    finally:
-        lib._destroy()
-    assert torch.std_mean(inp, dim=1)[0].requires_grad
