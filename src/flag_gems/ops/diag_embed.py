@@ -38,7 +38,7 @@ def diag_embed(x, offset=0, dim1=-2, dim2=-1):
         torch.is_grad_enabled()
         and isinstance(x, torch.Tensor)
         and x.requires_grad
-        and x.is_floating_point()
+        and (x.is_floating_point() or x.is_complex())
     ):
         from flag_gems.ops.diag_embed_backward import DiagEmbedFunction
 
@@ -70,6 +70,23 @@ def diag_embed(x, offset=0, dim1=-2, dim2=-1):
 
     y = torch.zeros(y_shape, dtype=x.dtype, device=x.device)
     y_diagonal_view = torch.diagonal(y, offset, dim1, dim2)
-    copy_func.instantiate(x.ndim)(x, out0=y_diagonal_view)
+    if x.dtype.is_complex:
+        # Triton cannot canonicalize a complex pointer (KeyError: 'complex64'),
+        # so copy the real and imaginary parts through separate real-dtype
+        # launches. ``view_as_real`` views share the storage of ``x`` and the
+        # diagonal view, so the two copies assemble the complex output.
+        # ``resolve_conj`` first: ``view_as_real`` raises on an unresolved
+        # conjugate view (e.g. the result of ``x.conj()`` or ``x.mH``), while
+        # ATen accepts those inputs.
+        x_real = torch.view_as_real(  # allow-torch-compute (storage view)
+            x.resolve_conj()
+        )
+        out_real = torch.view_as_real(  # allow-torch-compute (storage view)
+            y_diagonal_view
+        )
+        copy_func.instantiate(x.ndim)(x_real[..., 0], out0=out_real[..., 0])
+        copy_func.instantiate(x.ndim)(x_real[..., 1], out0=out_real[..., 1])
+    else:
+        copy_func.instantiate(x.ndim)(x, out0=y_diagonal_view)
 
     return y

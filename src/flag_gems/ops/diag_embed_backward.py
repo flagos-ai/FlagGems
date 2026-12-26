@@ -49,6 +49,14 @@ logger = logging.getLogger(__name__)
 # dims. 8 leaves headroom.
 _MAX_VIEW = 8
 
+# Complex dtype -> real component dtype (and the inverse mapping), used to
+# route complex gradients through the real-pointer gather kernel.
+_COMPLEX_REAL = {
+    torch.complex64: torch.float32,
+    torch.complex128: torch.float64,
+}
+_REAL_COMPLEX = {v: k for k, v in _COMPLEX_REAL.items()}
+
 
 @triton.jit
 def _diag_embed_backward_kernel(
@@ -66,9 +74,17 @@ def _diag_embed_backward_kernel(
     n_total,  # prod(view shape) * diag_len
     BLOCK: tl.constexpr,
     MAX_VIEW: tl.constexpr,
+    COMPLEX: tl.constexpr,  # gather a complex gradient through its real view
 ):
     """Gather the (offset, dim1, dim2) diagonal of ``grad_output`` into a
-    contiguous tensor shaped exactly like ATen's ``torch.diagonal`` view."""
+    contiguous tensor shaped exactly like ATen's ``torch.diagonal`` view.
+
+    With ``COMPLEX`` set, ``grad_output`` and ``grad_input`` are the real-dtype
+    reinterpretations of contiguous complex tensors whose last dim is doubled
+    (interleaved re/im lanes); ``diag_len`` counts REAL lanes (2x the complex
+    diagonal length) and ``stride_row`` / ``stride_col`` are the real-view
+    strides of the two diagonal axes.
+    """
     pid = tl.program_id(axis=0)
     idx = pid * BLOCK + tl.arange(0, BLOCK)
     mask = idx < n_total
@@ -76,15 +92,32 @@ def _diag_embed_backward_kernel(
     k = idx % diag_len
     rem = idx // diag_len
 
-    src_offset = (k + row_off).to(tl.int64) * stride_row + (k + col_off).to(
-        tl.int64
-    ) * stride_col
-    for i in range(MAX_VIEW):
-        size_i = tl.load(view_sizes_ptr + i, mask=i < n_view, other=1)
-        vstride_i = tl.load(view_stride_ptr + i, mask=i < n_view, other=1)
-        sstride_i = tl.load(src_stride_ptr + i, mask=i < n_view, other=0)
-        c = (rem // vstride_i) % size_i
-        src_offset += c.to(tl.int64) * sstride_i
+    if COMPLEX:
+        # Lane k of the diagonal covers complex element k // 2, lane k & 1.
+        kc = k // 2
+        lane = k % 2
+        src_offset = (
+            (kc + row_off).to(tl.int64) * stride_row
+            + (kc + col_off).to(tl.int64) * stride_col
+            + lane
+        )
+        for i in range(MAX_VIEW):
+            size_i = tl.load(view_sizes_ptr + i, mask=i < n_view, other=1)
+            vstride_i = tl.load(view_stride_ptr + i, mask=i < n_view, other=1)
+            sstride_i = tl.load(src_stride_ptr + i, mask=i < n_view, other=0)
+            c = (rem // vstride_i) % size_i
+            # The real view doubles every complex dim's stride.
+            src_offset += c.to(tl.int64) * 2 * sstride_i
+    else:
+        src_offset = (k + row_off).to(tl.int64) * stride_row + (k + col_off).to(
+            tl.int64
+        ) * stride_col
+        for i in range(MAX_VIEW):
+            size_i = tl.load(view_sizes_ptr + i, mask=i < n_view, other=1)
+            vstride_i = tl.load(view_stride_ptr + i, mask=i < n_view, other=1)
+            sstride_i = tl.load(src_stride_ptr + i, mask=i < n_view, other=0)
+            c = (rem // vstride_i) % size_i
+            src_offset += c.to(tl.int64) * sstride_i
 
     val = tl.load(grad_output_ptr + src_offset, mask=mask, other=0.0)
     tl.store(grad_input_ptr + idx, val, mask=mask)
@@ -119,17 +152,48 @@ def diag_embed_backward(
     if not grad_output.is_contiguous():
         grad_output = grad_output.contiguous()
 
+    if grad_output.is_complex():
+        # Triton cannot canonicalize a complex pointer (KeyError: 'complex64'),
+        # so gather through the real component dtype: ``Tensor.view(real)``
+        # reinterprets the contiguous complex buffer as interleaved (re, im)
+        # pairs, so gathering 2 * diag_len elements of the last-dim-doubled
+        # view reproduces the complex gradient bit-exactly.
+        real_dtype = _COMPLEX_REAL[grad_output.dtype]
+        return _diag_embed_backward_impl(
+            grad_output.view(real_dtype), x, offset, a, b, real_dtype=real_dtype
+        )
+
     return _diag_embed_backward_impl(grad_output, x, offset, a, b)
 
 
 def _diag_embed_backward_impl(
-    grad_output: torch.Tensor, x: torch.Tensor, offset: int, dim1: int, dim2: int
+    grad_output: torch.Tensor,
+    x: torch.Tensor,
+    offset: int,
+    dim1: int,
+    dim2: int,
+    real_dtype: torch.dtype | None = None,
 ):
-    """Gather the diagonal of ``grad_output`` into a contiguous gradient."""
+    """Gather the diagonal of ``grad_output`` into a contiguous gradient.
+
+    With ``real_dtype`` set, ``grad_output`` is the real-dtype reinterpretation
+    of a contiguous complex gradient whose last dim is doubled; the gathered
+    real result is folded back to the complex dtype with ``Tensor.view``.
+    """
+    complex_fold = real_dtype is not None
+    if complex_fold:
+        # The real view doubles the last dim (interleaved re/im lanes). The
+        # gather still indexes COMPLEX elements (halve the last dim to recover
+        # the complex shape); the kernel copies both lanes of each element and
+        # doubles every complex stride.
+        shape = list(grad_output.shape)
+        shape[-1] //= 2
+        complex_out_dtype = _REAL_COMPLEX[real_dtype]
+    else:
+        shape = list(grad_output.shape)
     row_off = max(-offset, 0)
     col_off = max(offset, 0)
-    rank = grad_output.ndim
-    shape = list(grad_output.shape)
+    rank = grad_output.ndim if not complex_fold else len(shape)
     strides = [1] * rank
     for d in range(rank - 2, -1, -1):
         strides[d] = strides[d + 1] * shape[d + 1]
@@ -138,6 +202,7 @@ def _diag_embed_backward_impl(
     if diag_len <= 0:
         return torch.empty_like(x)
 
+    out_diag_len = diag_len
     view_sizes = [shape[d] for d in range(rank) if d != dim1 and d != dim2]
     # Two stride sets are needed: the CONTIGUOUS strides of the materialised
     # output view (to decompose the flat index) and the grad_output strides of
@@ -152,14 +217,31 @@ def _diag_embed_backward_impl(
         n_total *= s
     n_total *= diag_len
 
+    if complex_fold:
+        # Each complex element is two interleaved real lanes: copy both into a
+        # real view of the output (2 * diag_len wide), then reinterpret the
+        # contiguous buffer back to the complex dtype with ``Tensor.view``.
+        n_total *= 2
+        diag_len *= 2
+        grad_input = torch.empty(
+            view_sizes + [2 * out_diag_len],
+            dtype=real_dtype,
+            device=grad_output.device,
+        )
+        # The gather runs on the real view, so every complex stride doubles.
+        stride_row = 2 * strides[dim1]
+        stride_col = 2 * strides[dim2]
+    else:
+        grad_input = torch.empty(
+            view_sizes + [diag_len], dtype=grad_output.dtype, device=grad_output.device
+        )
+        stride_row = strides[dim1]
+        stride_col = strides[dim2]
+
     dev = grad_output.device
     view_sizes_t = torch.tensor(view_sizes, dtype=torch.int32, device=dev)
     view_strides_t = torch.tensor(view_strides, dtype=torch.int32, device=dev)
     src_strides_t = torch.tensor(src_strides, dtype=torch.int32, device=dev)
-
-    grad_input = torch.empty(
-        view_sizes + [diag_len], dtype=grad_output.dtype, device=grad_output.device
-    )
 
     # 1024 elements per program: this is a pure gather, so each program reads
     # a whole diagonal slice coalesced along the contiguous col stride; 1024
@@ -173,8 +255,8 @@ def _diag_embed_backward_impl(
             diag_len,
             row_off,
             col_off,
-            strides[dim1],
-            strides[dim2],
+            stride_row,
+            stride_col,
             n_view,
             view_sizes_t,
             view_strides_t,
@@ -182,7 +264,10 @@ def _diag_embed_backward_impl(
             n_total,
             BLOCK=BLOCK,
             MAX_VIEW=_MAX_VIEW,
+            COMPLEX=complex_fold,
         )
+    if complex_fold:
+        return grad_input.view(complex_out_dtype)
     return grad_input
 
 
