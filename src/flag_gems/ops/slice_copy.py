@@ -21,6 +21,7 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.utils import libentry
+from flag_gems.utils.kernel_utils import strided_offset
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
 
 logger = logging.getLogger(__name__)
@@ -175,6 +176,32 @@ def slice_copy_kernel_step1(
         tl.store(out_ptr + offsets, val, mask=mask)
 
 
+@libentry()
+@triton.jit
+def slice_copy_strided_kernel(
+    inp,
+    out,
+    nrows,
+    ncols,
+    row_shape,
+    row_strides,
+    col_stride,
+    col_tiles,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    # Flatten the tile grid, not the input: even very wide views fit grid.x.
+    pid = tl.program_id(0)
+    rows = (pid // col_tiles).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = (pid % col_tiles).to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
+    src_rows = strided_offset(rows, row_shape, row_strides)
+    src = src_rows[:, None] + cols[None, :] * col_stride
+    dst = rows[:, None] * ncols + cols[None, :]
+    mask = (rows[:, None] < nrows) & (cols[None, :] < ncols)
+    values = tl.load(inp + src, mask=mask)
+    tl.store(out + dst, values, mask=mask)
+
+
 def _dtype_name(dtype: torch.dtype) -> str:
     return _CPP_DTYPE_NAMES.get(dtype, str(dtype).replace("torch.", ""))
 
@@ -205,7 +232,9 @@ def _slice_view(inp, dim, start, slice_len, step):
     sizes = list(inp.shape)
     sizes[dim] = slice_len
     strides = list(inp.stride())
-    strides[dim] = strides[dim] * step
+    # A singleton never advances; its nominal stride * step can overflow.
+    if slice_len > 1:
+        strides[dim] *= step
     offset = inp.storage_offset() + start * inp.stride(dim)
     return inp.as_strided(sizes, strides, offset)
 
@@ -232,6 +261,35 @@ def _reinterpret_for_triton(inp, out, inner):
     if inp.dtype in _BYTEWISE_DTYPES:
         return inp.view(torch.uint8), out.view(torch.uint8), inner
     return inp, out, inner
+
+
+def _launch_strided_slice_copy(view, out):
+    # Resolve lazy input bits on the selected region, not the full storage.
+    view = view.resolve_conj().resolve_neg()
+    view, out, _ = _reinterpret_for_triton(view, out, 1)
+    ncols = view.size(-1)
+    nrows = view.numel() // ncols
+    # Read across rows as well as columns for transposes. For row-major
+    # views, prefer a wide tile to keep neighboring loads together.
+    block_n = min(triton.next_power_of_2(ncols), _BLOCK_SIZE)
+    if nrows > 1 and view.stride(-2) < view.stride(-1):
+        block_n = min(block_n, 16)
+    block_m = _BLOCK_SIZE // block_n
+    col_tiles = triton.cdiv(ncols, block_n)
+    grid = (triton.cdiv(nrows, block_m) * col_tiles,)
+    with runtime.torch_device_fn.device(view.device):
+        slice_copy_strided_kernel[grid](
+            view,
+            out,
+            nrows,
+            ncols,
+            tuple(view.shape[:-1]),
+            view.stride()[:-1],
+            view.stride(-1),
+            col_tiles,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+        )
 
 
 def _launch_slice_copy(inp, out, dim, start, slice_len, step):
@@ -379,14 +437,20 @@ def _slice_copy_impl(inp, dim, start, end, step, out):
         _native_copy_(out, view)
         return out
 
+    # A raw store would ignore a lazy destination's logical sign/conjugation.
+    is_cuda = inp.device.type == "cuda"
+    needs_staging = needs_staging or (is_cuda and (out.is_conj() or out.is_neg()))
     dst = (
         torch.empty(target_shape, dtype=out.dtype, device=out.device)
         if needs_staging
         else out
     )
-    _launch_slice_copy(inp, dst, dim, start, slice_len, step)
+    if is_cuda and (not inp.is_contiguous() or inp.is_conj() or inp.is_neg()):
+        _launch_strided_slice_copy(_slice_view(inp, dim, start, slice_len, step), dst)
+    else:
+        _launch_slice_copy(inp, dst, dim, start, slice_len, step)
     if needs_staging:
-        if out.device.type == "cuda":
+        if is_cuda:
             _native_copy_(out, dst)
         else:
             # Plain strided copy through the active backend's copy_ kernel.

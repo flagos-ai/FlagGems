@@ -385,6 +385,7 @@ def test_slice_copy_non_contiguous_input(dtype):
             t.transpose(0, 1),
             t.permute(2, 0, 1),
             t[:, ::2, :],
+            t[:1].expand(7, -1, -1),
             t.flip(0),
             t[1:5, 2:7, :],
         ]
@@ -395,6 +396,25 @@ def test_slice_copy_non_contiguous_input(dtype):
             res_out = flag_gems.slice_copy(view, dim, 0, view.size(dim), 2)
             assert res_out.is_contiguous()
             utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.slice_copy
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="CUDA allocator stats")
+def test_slice_copy_small_transposed_slice():
+    inp = torch.randn((1024, 1024), device=flag_gems.device).T
+    args = (0, 3, 19, 2)
+    ref = _aten_slice_copy(utils.to_reference(inp), *args)
+    flag_gems.slice_copy(inp, *args)  # warm up before measuring allocation traffic
+
+    # Cumulative allocated bytes include temporaries freed before the call
+    # returns, without resetting the process-wide peak memory counters.
+    key = "allocated_bytes.all.allocated"
+    before = torch.cuda.memory_stats(inp.device)[key]
+    res = flag_gems.slice_copy(inp, *args)
+    allocated = torch.cuda.memory_stats(inp.device)[key] - before
+    assert allocated < inp.nbytes
+    assert res.is_contiguous()
+    utils.gems_assert_equal(res, ref)
 
 
 @pytest.mark.slice_copy
@@ -690,6 +710,31 @@ def test_slice_copy_out_overlapping(dtype):
             res_t, dim, start, end, step, out=res_t[:, out_lo : out_lo + slice_len]
         )
         assert bool((res_t == ref_t).all()), f"out_lo={out_lo} {start}:{end}:{step}"
+
+
+@pytest.mark.slice_copy_out
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="CUDA strided gather")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+def test_slice_copy_out_lazy_destination(dtype):
+    inp = _make_input((39, 37), dtype).T
+    ref = _aten_slice_copy(utils.to_reference(inp), 0, 1, 35, 2)
+    buf = torch.empty(ref.shape, device=inp.device, dtype=dtype)
+    out = buf.conj() if dtype.is_complex else torch.ops.aten._neg_view(buf)
+    res = flag_gems.slice_copy_out(inp, 0, 1, 35, 2, out=out)
+    assert res is out
+    utils.gems_assert_equal(out, ref)
+
+
+@pytest.mark.slice_copy_out
+def test_slice_copy_out_transposed_input_alias():
+    # A dense out can still overwrite rows that another tile has yet to read.
+    data = torch.randn((97, 97), device=flag_gems.device)
+    expected = utils.to_reference(data).clone()
+    expected[5:38] = _aten_slice_copy(expected.T, 0, 1, 67, 2)
+    out = data[5:38]
+    res = flag_gems.slice_copy_out(data.T, 0, 1, 67, 2, out=out)
+    assert res is out
+    utils.gems_assert_equal(data, expected)
 
 
 @pytest.mark.slice_copy_out
