@@ -281,7 +281,12 @@ def test_bf16_paged_mqa_logits_strided_block_table(H, layout, caplog):
     )
 
     ref_out = _reference_bf16_paged_mqa_logits(
-        q, kv_cache, weights, context_lens, block_table.contiguous(), max_ctx
+        utils.to_reference(q),
+        utils.to_reference(kv_cache),
+        utils.to_reference(weights),
+        utils.to_reference(context_lens),
+        utils.to_reference(block_table.contiguous()),
+        max_ctx,
     )
 
     atol = 1e-4 * HEAD_DIM * math.sqrt(H)
