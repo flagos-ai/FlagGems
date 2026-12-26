@@ -105,6 +105,7 @@ if _HAS_METAX_TLE:
     _TLE_SMEM_A_64, _TLE_SMEM_B_64 = _make_smem_layouts(2, 4)
     _TLE_SMEM_A_128, _TLE_SMEM_B_128 = _make_smem_layouts(1, 8)
     _TLE_MMA_22, _TLE_DOTA_22, _TLE_DOTB_22 = _make_mma_layouts(2, 2)
+    _TLE_MMA_11, _TLE_DOTA_11, _TLE_DOTB_11 = _make_mma_layouts(1, 1)
     _TLE_MMA_12, _TLE_DOTA_12, _TLE_DOTB_12 = _make_mma_layouts(1, 2)
     _TLE_MMA_14, _TLE_DOTA_14, _TLE_DOTB_14 = _make_mma_layouts(1, 4)
     _TLE_MMA_21, _TLE_DOTA_21, _TLE_DOTB_21 = _make_mma_layouts(2, 1)
@@ -113,9 +114,1133 @@ else:
     _TLE_SMEM_A_64 = _TLE_SMEM_B_64 = _TLE_NONE
     _TLE_SMEM_A_128 = _TLE_SMEM_B_128 = _TLE_NONE
     _TLE_MMA_22 = _TLE_DOTA_22 = _TLE_DOTB_22 = _TLE_NONE
+    _TLE_MMA_11 = _TLE_DOTA_11 = _TLE_DOTB_11 = _TLE_NONE
     _TLE_MMA_12 = _TLE_DOTA_12 = _TLE_DOTB_12 = _TLE_NONE
     _TLE_MMA_14 = _TLE_DOTA_14 = _TLE_DOTB_14 = _TLE_NONE
     _TLE_MMA_21 = _TLE_DOTA_21 = _TLE_DOTB_21 = _TLE_NONE
+
+
+@libentry(cache_binding=True)
+@triton.jit
+def _bmm_int8_single_row_kernel(A, B, SA, SB, Out, K: tl.constexpr):
+    # One program per column. The grid and the power-of-two K cover both
+    # dimensions exactly, so the reduction needs no masks or row offsets.
+    col = tl.program_id(0)
+    sa = tl.load(SA)
+    sb = tl.load(SB + col)
+    rk = tl.arange(0, K)
+    b = tl.load(B + col * K + rk)
+    a = tl.load(A + rk)
+    acc = tl.sum(a.to(tl.int32) * b.to(tl.int32), axis=0)
+    tl.store(Out + col, acc.to(tl.float32) * sa * sb)
+
+
+@libentry(cache_binding=True)
+@triton.jit
+def _bmm_int8_single_row_packed_kernel(
+    A,
+    B,
+    SA,
+    SB,
+    Out,
+    K4: tl.constexpr,
+    BK4: tl.constexpr,
+):
+    # One program per output column. Loads 4 signed INT8 elements per 32-bit
+    # word, marks streaming weight loads evict_first so the shared activation
+    # vector stays hot in L1, and unpacks via int8 sign-extension so LLVM emits
+    # bfe_i32 + mad_i24 without register pressure.
+    col = tl.program_id(0)
+    sa = tl.load(SA)
+    sb = tl.load(SB + col)
+    a_ptr = tl.multiple_of(A.to(tl.pointer_type(tl.int32)), 4)
+    b_ptr = tl.multiple_of(B.to(tl.pointer_type(tl.int32)), 4) + col * K4
+    rk = tl.max_contiguous(tl.multiple_of(tl.arange(0, BK4), BK4), BK4)
+    acc = tl.zeros((BK4,), dtype=tl.int32)
+    ITERS: tl.constexpr = K4 // BK4
+    for j in tl.static_range(ITERS):
+        off = j * BK4 + rk
+        bw = tl.load(b_ptr + off, eviction_policy="evict_first")
+        aw = tl.load(a_ptr + off)
+        a0 = aw.to(tl.int8).to(tl.int32)
+        b0 = bw.to(tl.int8).to(tl.int32)
+        a1 = (aw >> 8).to(tl.int8).to(tl.int32)
+        b1 = (bw >> 8).to(tl.int8).to(tl.int32)
+        a2 = (aw >> 16).to(tl.int8).to(tl.int32)
+        b2 = (bw >> 16).to(tl.int8).to(tl.int32)
+        a3 = (aw >> 24).to(tl.int8).to(tl.int32)
+        b3 = (bw >> 24).to(tl.int8).to(tl.int32)
+        acc += a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3
+    total = tl.sum(acc, axis=0)
+    tl.store(Out + col, (total.to(tl.float32) * sa * sb).to(Out.dtype.element_ty))
+
+
+@libentry(cache_binding=True)
+@triton.jit
+def _bmm_int8_tle_des_sk3_kernel(
+    A,
+    B,
+    SA,
+    SB,
+    Out,
+    Partial,
+    Locks,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    WM: tl.constexpr,
+    WN: tl.constexpr,
+    REUSE_AFTER_LOAD: tl.constexpr,
+    BATCHED: tl.constexpr,
+    SCEN_ID: tl.constexpr,
+):
+    # Deadlock-free 3D-grid designated-reducer Split-K=3 CommonIR TLE kernel
+    # for 1-wave aligned tiles (72..102 CTAs on 104-AP C550, e.g. 64x64x256 for
+    # (1,128,1024,4096), 32x64x256 for (1,64,1024,4096), 128x64x128 for
+    # (2,128,1024,4096)). Grid (*, *, 3) guarantees z=0,1 producers dispatch
+    # before z=2 reducers on any AP count >= 1. Producers write only 2 partials
+    # per tile (-33% workspace traffic) and release Locks[pid]; the designated
+    # reducer keeps its own accumulator in registers, hoists scale loads ahead
+    # of atomic_cas(2 -> 0), then reduces and stores directly to Out.
+    MMA_ENC: tl.constexpr = _TLE_MMA_14 if (WM == 1 and WN == 4) else _TLE_MMA_22
+    DOT_A_ENC: tl.constexpr = _TLE_DOTA_14 if (WM == 1 and WN == 4) else _TLE_DOTA_22
+    DOT_B_ENC: tl.constexpr = _TLE_DOTB_14 if (WM == 1 and WN == 4) else _TLE_DOTB_22
+
+    K_ITERS: tl.constexpr = K // BK
+    IT_PROD: tl.constexpr = K_ITERS // 3
+    EXTRA_RED: tl.constexpr = K_ITERS - 3 * IT_PROD
+
+    nm: tl.constexpr = M // BM
+    nn: tl.constexpr = N // BN
+    split = tl.program_id(2)
+    if BATCHED:
+        tile_in_b = tl.program_id(0)
+        b = tl.program_id(1)
+        pm = tile_in_b % nm
+        pn = tile_in_b // nm
+        pid = b * (nm * nn) + tile_in_b
+    else:
+        pm = tl.program_id(0)
+        pn = tl.program_id(1)
+        b = 0
+        pid = pn * nm + pm
+
+    rl = tl.arange(0, BM)
+    cl = tl.arange(0, BN)
+    rk = tl.arange(0, BK)
+    rn = pn * BN + cl
+    k0 = split * (IT_PROD * BK)
+
+    a_base = A + (b * (M * K) + pm * (BM * K) + k0)
+    b_base = B + (b * (N * K) + pn * (BN * K) + k0)
+    pa = a_base + (rl[:, None] * K + rk[None, :])
+    pb = b_base + (cl[None, :] * K + rk[:, None])
+
+    buf_a = tle.gpu.alloc(
+        (2, BM, BK), tl.int8, layout=_TLE_SMEM_A_128, scope=tle.gpu.smem
+    )
+    buf_b = tle.gpu.alloc(
+        (2, BK, BN), tl.int8, layout=_TLE_SMEM_B_128, scope=tle.gpu.smem
+    )
+    acc = tle.gpu.set_layout(tl.zeros((BM, BN), dtype=tl.int32), MMA_ENC)
+
+    if REUSE_AFTER_LOAD:
+        tle.gpu.copy(pa, buf_a.slot(0), (BM, BK), is_async=True)
+        tle.gpu.copy(pb, buf_b.slot(0), (BK, BN), is_async=True)
+        tle.gpu.async_commit_group()
+        tle.gpu.copy(pa + BK, buf_a.slot(1), (BM, BK), is_async=True)
+        tle.gpu.copy(pb + BK, buf_b.slot(1), (BK, BN), is_async=True)
+        tle.gpu.async_commit_group()
+        for i in tl.static_range(IT_PROD - 2):
+            cur = i % 2
+            step_k = (i + 2) * BK
+            tle.gpu.async_wait_group(1)
+            tle.gpu.metax.barrier()
+            a_v = tle.gpu.set_layout(buf_a.slot(cur).load(), DOT_A_ENC)
+            b_v = tle.gpu.set_layout(buf_b.slot(cur).load(), DOT_B_ENC)
+            tle.gpu.metax.barrier_shared()
+            tle.gpu.copy(pa + step_k, buf_a.slot(cur), (BM, BK), is_async=True)
+            tle.gpu.copy(pb + step_k, buf_b.slot(cur), (BK, BN), is_async=True)
+            tle.gpu.async_commit_group()
+            acc = tl.dot(a_v, b_v, acc, out_dtype=tl.int32)
+
+        if EXTRA_RED > 0 and split == 2:
+            for e in tl.static_range(EXTRA_RED):
+                cur = (IT_PROD - 2 + e) % 2
+                step_k = (IT_PROD + e) * BK
+                tle.gpu.async_wait_group(1)
+                tle.gpu.metax.barrier()
+                a_v = tle.gpu.set_layout(buf_a.slot(cur).load(), DOT_A_ENC)
+                b_v = tle.gpu.set_layout(buf_b.slot(cur).load(), DOT_B_ENC)
+                tle.gpu.metax.barrier_shared()
+                tle.gpu.copy(pa + step_k, buf_a.slot(cur), (BM, BK), is_async=True)
+                tle.gpu.copy(pb + step_k, buf_b.slot(cur), (BK, BN), is_async=True)
+                tle.gpu.async_commit_group()
+                acc = tl.dot(a_v, b_v, acc, out_dtype=tl.int32)
+            r0: tl.constexpr = (IT_PROD + EXTRA_RED - 2) % 2
+            r1: tl.constexpr = (IT_PROD + EXTRA_RED - 1) % 2
+            tle.gpu.async_wait_group(1)
+            tle.gpu.metax.barrier()
+            acc = tl.dot(
+                tle.gpu.set_layout(buf_a.slot(r0).load(), DOT_A_ENC),
+                tle.gpu.set_layout(buf_b.slot(r0).load(), DOT_B_ENC),
+                acc,
+                out_dtype=tl.int32,
+            )
+            tle.gpu.async_wait_group(0)
+            tle.gpu.metax.barrier()
+            acc = tl.dot(
+                tle.gpu.set_layout(buf_a.slot(r1).load(), DOT_A_ENC),
+                tle.gpu.set_layout(buf_b.slot(r1).load(), DOT_B_ENC),
+                acc,
+                out_dtype=tl.int32,
+            )
+        else:
+            p0: tl.constexpr = (IT_PROD - 2) % 2
+            p1: tl.constexpr = (IT_PROD - 1) % 2
+            tle.gpu.async_wait_group(1)
+            tle.gpu.metax.barrier()
+            acc = tl.dot(
+                tle.gpu.set_layout(buf_a.slot(p0).load(), DOT_A_ENC),
+                tle.gpu.set_layout(buf_b.slot(p0).load(), DOT_B_ENC),
+                acc,
+                out_dtype=tl.int32,
+            )
+            tle.gpu.async_wait_group(0)
+            tle.gpu.metax.barrier()
+            acc = tl.dot(
+                tle.gpu.set_layout(buf_a.slot(p1).load(), DOT_A_ENC),
+                tle.gpu.set_layout(buf_b.slot(p1).load(), DOT_B_ENC),
+                acc,
+                out_dtype=tl.int32,
+            )
+    else:
+        tle.gpu.copy(pa, buf_a.slot(0), (BM, BK), is_async=True)
+        tle.gpu.copy(pb, buf_b.slot(0), (BK, BN), is_async=True)
+        tle.gpu.async_commit_group()
+        for i in tl.static_range(IT_PROD - 1):
+            cur = i % 2
+            nxt = (i + 1) % 2
+            step_k = (i + 1) * BK
+            tle.gpu.copy(pa + step_k, buf_a.slot(nxt), (BM, BK), is_async=True)
+            tle.gpu.copy(pb + step_k, buf_b.slot(nxt), (BK, BN), is_async=True)
+            tle.gpu.async_commit_group()
+            tle.gpu.async_wait_group(1)
+            tle.gpu.metax.barrier()
+            a_v = tle.gpu.set_layout(buf_a.slot(cur).load(), DOT_A_ENC)
+            b_v = tle.gpu.set_layout(buf_b.slot(cur).load(), DOT_B_ENC)
+            acc = tl.dot(a_v, b_v, acc, out_dtype=tl.int32)
+            tle.gpu.metax.barrier_shared()
+
+        if EXTRA_RED > 0 and split == 2:
+            for e in tl.static_range(EXTRA_RED):
+                cur = (IT_PROD - 1 + e) % 2
+                nxt = (IT_PROD + e) % 2
+                step_k = (IT_PROD + e) * BK
+                tle.gpu.copy(pa + step_k, buf_a.slot(nxt), (BM, BK), is_async=True)
+                tle.gpu.copy(pb + step_k, buf_b.slot(nxt), (BK, BN), is_async=True)
+                tle.gpu.async_commit_group()
+                tle.gpu.async_wait_group(1)
+                tle.gpu.metax.barrier()
+                a_v = tle.gpu.set_layout(buf_a.slot(cur).load(), DOT_A_ENC)
+                b_v = tle.gpu.set_layout(buf_b.slot(cur).load(), DOT_B_ENC)
+                acc = tl.dot(a_v, b_v, acc, out_dtype=tl.int32)
+                tle.gpu.metax.barrier_shared()
+            last_r: tl.constexpr = (IT_PROD + EXTRA_RED - 1) % 2
+            tle.gpu.async_wait_group(0)
+            tle.gpu.metax.barrier()
+            a_v = tle.gpu.set_layout(buf_a.slot(last_r).load(), DOT_A_ENC)
+            b_v = tle.gpu.set_layout(buf_b.slot(last_r).load(), DOT_B_ENC)
+            acc = tl.dot(a_v, b_v, acc, out_dtype=tl.int32)
+        else:
+            last_p: tl.constexpr = (IT_PROD - 1) % 2
+            tle.gpu.async_wait_group(0)
+            tle.gpu.metax.barrier()
+            a_v = tle.gpu.set_layout(buf_a.slot(last_p).load(), DOT_A_ENC)
+            b_v = tle.gpu.set_layout(buf_b.slot(last_p).load(), DOT_B_ENC)
+            acc = tl.dot(a_v, b_v, acc, out_dtype=tl.int32)
+
+    if split < 2:
+        p_tile = Partial + ((pid << 1) | split) * (BM * BN)
+        tl.store(p_tile + (rl[:, None] * BN + cl[None, :]), acc)
+        tl.debug_barrier()
+        tl.atomic_add(Locks + pid, 1, sem="release", scope="gpu")
+    else:
+        out_base = Out + (b * (M * N) + pm * (BM * N) + pn * BN)
+        p_base = Partial + pid * (2 * BM * BN)
+        sb = tl.load(SB + (b * N + rn))
+        if BM == 32:
+            sa = tl.load(SA + (b * M + pm * BM + rl))
+            while tl.atomic_cas(Locks + pid, 2, 0, sem="acq_rel", scope="gpu") != 2:
+                pass
+            off_p = rl[:, None] * BN + cl[None, :]
+            off_o = rl[:, None] * N + cl[None, :]
+            v0 = tl.load(p_base + off_p)
+            v1 = tl.load(p_base + (BM * BN) + off_p)
+            ov = ((acc + (v0 + v1)).to(tl.float32) * sa[:, None] * sb[None, :]).to(
+                Out.dtype.element_ty
+            )
+            tl.store(out_base + off_o, ov)
+        else:
+            HALF_M: tl.constexpr = BM // 2
+            rh = tl.arange(0, HALF_M)
+            sa0 = tl.load(SA + (b * M + pm * BM + rh))
+            sa1 = tl.load(SA + (b * M + pm * BM + HALF_M + rh))
+            a0, a1 = tl.split(tl.permute(tl.reshape(acc, (2, HALF_M, BN)), (1, 2, 0)))
+
+            while tl.atomic_cas(Locks + pid, 2, 0, sem="acq_rel", scope="gpu") != 2:
+                pass
+
+            off_ph = rh[:, None] * BN + cl[None, :]
+            off_oh = rh[:, None] * N + cl[None, :]
+            v00 = tl.load(p_base + off_ph)
+            v01 = tl.load(p_base + (BM * BN) + off_ph)
+            ov0 = ((a0 + (v00 + v01)).to(tl.float32) * sa0[:, None] * sb[None, :]).to(
+                Out.dtype.element_ty
+            )
+            tl.store(out_base + off_oh, ov0)
+
+            v10 = tl.load(p_base + (HALF_M * BN) + off_ph)
+            v11 = tl.load(p_base + (BM * BN + HALF_M * BN) + off_ph)
+            ov1 = ((a1 + (v10 + v11)).to(tl.float32) * sa1[:, None] * sb[None, :]).to(
+                Out.dtype.element_ty
+            )
+            tl.store(out_base + (HALF_M * N) + off_oh, ov1)
+
+
+@libentry(cache_binding=True)
+@triton.jit
+def _bmm_int8_tle_m16_lfw_sk3_kernel(
+    A,
+    B,
+    SA,
+    SB,
+    Out,
+    Partial,
+    Locks,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BK: tl.constexpr,
+    STAGES: tl.constexpr,
+    REUSE_AFTER_LOAD: tl.constexpr,
+):
+    # 1-warp 16x16xBK lock-free balanced Split-K=3 CommonIR TLE kernel
+    # (32 KiB SMEM for 2-stage BK=512 or 24 KiB for 3-stage BK=256 -> 2 CTAs/AP
+    # on C550, 192 CTAs for N=1024). Balanced K split avoids spin-wait and
+    # overlaps async copies with MMA.
+    SK: tl.constexpr = 3
+    K_ITERS: tl.constexpr = K // BK
+    BASE: tl.constexpr = K_ITERS // SK
+    REM: tl.constexpr = K_ITERS % SK
+
+    pid = tl.program_id(0)
+    sp = tl.program_id(1)
+    it0 = sp * BASE + tl.minimum(sp, REM)
+    has_extra = sp < REM
+
+    rm = tl.arange(0, 16)
+    rn = tl.arange(0, 16)
+    rk = tl.max_contiguous(tl.multiple_of(tl.arange(0, BK), BK), BK)
+    pa = A + it0 * BK + (rm[:, None] * K + rk[None, :])
+    pb = B + pid * (16 * K) + it0 * BK + (rn[None, :] * K + rk[:, None])
+
+    ba = tle.gpu.alloc(
+        (STAGES, 16, BK), tl.int8, layout=_TLE_SMEM_A_128, scope=tle.gpu.smem
+    )
+    bb = tle.gpu.alloc(
+        (STAGES, BK, 16), tl.int8, layout=_TLE_SMEM_B_128, scope=tle.gpu.smem
+    )
+    acc = tle.gpu.set_layout(tl.zeros((16, 16), dtype=tl.int32), _TLE_MMA_11)
+
+    if REUSE_AFTER_LOAD:
+        for p in tl.static_range(STAGES):
+            tle.gpu.copy(pa + p * BK, ba.slot(p), (16, BK), is_async=True)
+            tle.gpu.copy(pb + p * BK, bb.slot(p), (BK, 16), is_async=True)
+            tle.gpu.async_commit_group()
+        for i in tl.static_range(BASE - STAGES):
+            cur = i % STAGES
+            step = (i + STAGES) * BK
+            tle.gpu.async_wait_group(STAGES - 1)
+            tle.gpu.metax.barrier()
+            av = tle.gpu.set_layout(ba.slot(cur).load(), _TLE_DOTA_11)
+            bv = tle.gpu.set_layout(bb.slot(cur).load(), _TLE_DOTB_11)
+            tle.gpu.metax.barrier_shared()
+            tle.gpu.copy(pa + step, ba.slot(cur), (16, BK), is_async=True)
+            tle.gpu.copy(pb + step, bb.slot(cur), (BK, 16), is_async=True)
+            tle.gpu.async_commit_group()
+            acc = tl.dot(av, bv, acc, out_dtype=tl.int32)
+        if REM > 0 and has_extra:
+            cur = (BASE - STAGES) % STAGES
+            step = BASE * BK
+            tle.gpu.async_wait_group(STAGES - 1)
+            tle.gpu.metax.barrier()
+            av = tle.gpu.set_layout(ba.slot(cur).load(), _TLE_DOTA_11)
+            bv = tle.gpu.set_layout(bb.slot(cur).load(), _TLE_DOTB_11)
+            tle.gpu.metax.barrier_shared()
+            tle.gpu.copy(pa + step, ba.slot(cur), (16, BK), is_async=True)
+            tle.gpu.copy(pb + step, bb.slot(cur), (BK, 16), is_async=True)
+            tle.gpu.async_commit_group()
+            acc = tl.dot(av, bv, acc, out_dtype=tl.int32)
+            for d in tl.static_range(STAGES):
+                ds = (BASE + 1 - STAGES + d) % STAGES
+                tle.gpu.async_wait_group(STAGES - 1 - d)
+                tle.gpu.metax.barrier()
+                acc = tl.dot(
+                    tle.gpu.set_layout(ba.slot(ds).load(), _TLE_DOTA_11),
+                    tle.gpu.set_layout(bb.slot(ds).load(), _TLE_DOTB_11),
+                    acc,
+                    out_dtype=tl.int32,
+                )
+        else:
+            for d in tl.static_range(STAGES):
+                ds = (BASE - STAGES + d) % STAGES
+                tle.gpu.async_wait_group(STAGES - 1 - d)
+                tle.gpu.metax.barrier()
+                acc = tl.dot(
+                    tle.gpu.set_layout(ba.slot(ds).load(), _TLE_DOTA_11),
+                    tle.gpu.set_layout(bb.slot(ds).load(), _TLE_DOTB_11),
+                    acc,
+                    out_dtype=tl.int32,
+                )
+    else:
+        for p in tl.static_range(STAGES - 1):
+            tle.gpu.copy(pa + p * BK, ba.slot(p), (16, BK), is_async=True)
+            tle.gpu.copy(pb + p * BK, bb.slot(p), (BK, 16), is_async=True)
+            tle.gpu.async_commit_group()
+        for i in tl.static_range(BASE - (STAGES - 1)):
+            cur = i % STAGES
+            nxt = (i + STAGES - 1) % STAGES
+            step = (i + STAGES - 1) * BK
+            tle.gpu.copy(pa + step, ba.slot(nxt), (16, BK), is_async=True)
+            tle.gpu.copy(pb + step, bb.slot(nxt), (BK, 16), is_async=True)
+            tle.gpu.async_commit_group()
+            tle.gpu.async_wait_group(STAGES - 1)
+            tle.gpu.metax.barrier()
+            acc = tl.dot(
+                tle.gpu.set_layout(ba.slot(cur).load(), _TLE_DOTA_11),
+                tle.gpu.set_layout(bb.slot(cur).load(), _TLE_DOTB_11),
+                acc,
+                out_dtype=tl.int32,
+            )
+            tle.gpu.metax.barrier_shared()
+        if REM > 0 and has_extra:
+            cur = (BASE - (STAGES - 1)) % STAGES
+            nxt = BASE % STAGES
+            step = BASE * BK
+            tle.gpu.copy(pa + step, ba.slot(nxt), (16, BK), is_async=True)
+            tle.gpu.copy(pb + step, bb.slot(nxt), (BK, 16), is_async=True)
+            tle.gpu.async_commit_group()
+            tle.gpu.async_wait_group(STAGES - 1)
+            tle.gpu.metax.barrier()
+            acc = tl.dot(
+                tle.gpu.set_layout(ba.slot(cur).load(), _TLE_DOTA_11),
+                tle.gpu.set_layout(bb.slot(cur).load(), _TLE_DOTB_11),
+                acc,
+                out_dtype=tl.int32,
+            )
+            tle.gpu.metax.barrier_shared()
+            for d in tl.static_range(STAGES - 1):
+                ds = (BASE + 1 - (STAGES - 1) + d) % STAGES
+                tle.gpu.async_wait_group(STAGES - 2 - d)
+                tle.gpu.metax.barrier()
+                acc = tl.dot(
+                    tle.gpu.set_layout(ba.slot(ds).load(), _TLE_DOTA_11),
+                    tle.gpu.set_layout(bb.slot(ds).load(), _TLE_DOTB_11),
+                    acc,
+                    out_dtype=tl.int32,
+                )
+        else:
+            for d in tl.static_range(STAGES - 1):
+                ds = (BASE - (STAGES - 1) + d) % STAGES
+                tle.gpu.async_wait_group(STAGES - 2 - d)
+                tle.gpu.metax.barrier()
+                acc = tl.dot(
+                    tle.gpu.set_layout(ba.slot(ds).load(), _TLE_DOTA_11),
+                    tle.gpu.set_layout(bb.slot(ds).load(), _TLE_DOTB_11),
+                    acc,
+                    out_dtype=tl.int32,
+                )
+
+    off = rm[:, None] * 16 + rn[None, :]
+    p_out = Partial + (pid * SK + sp) * 256 + off
+    tl.store(p_out, acc, eviction_policy="evict_first")
+    tl.debug_barrier()
+    done = tl.atomic_add(Locks + pid, 1, sem="acq_rel", scope="gpu")
+    if done == SK - 1:
+        tl.store(Locks + pid, 0)
+        tot = tl.zeros((16, 16), dtype=tl.int32)
+        p_base = Partial + (pid * SK) * 256 + off
+        for s_i in tl.static_range(SK):
+            tot += tl.load(p_base + s_i * 256, eviction_policy="evict_first")
+        sa = tl.load(SA + rm)
+        sb = tl.load(SB + pid * 16 + rn)
+        ob = Out + rm[:, None] * N + (pid * 16 + rn[None, :])
+        tl.store(
+            ob,
+            (tot.to(tl.float32) * sa[:, None] * sb[None, :]).to(Out.dtype.element_ty),
+            eviction_policy="evict_first",
+        )
+
+
+@libentry(cache_binding=True)
+@triton.jit
+def _bmm_int8_tle_des_sk3_s1_64_kernel(
+    A,
+    B,
+    SA,
+    SB,
+    Out,
+    Partial,
+    Locks,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+):
+    # Deadlock-free 1-stage 64x64x256 designated-reducer Split-K=3 CommonIR TLE
+    # kernel (32 KiB SMEM -> 2 CTAs/AP, 192 CTAs for 64 batched 64x64 tiles).
+    # Grid (total_tiles, 3) ensures sp=0,1 producers dispatch before sp=2
+    # reducers on any AP count >= 1; extra remainder K-iters go to sp=2 so
+    # producers complete and release Locks ahead of the reducer.
+    BK: tl.constexpr = 256
+    K_ITERS: tl.constexpr = K // BK
+    IT_PROD: tl.constexpr = K_ITERS // 3
+    EXTRA_RED: tl.constexpr = K_ITERS - 3 * IT_PROD
+    nm: tl.constexpr = M // 64
+    nn: tl.constexpr = N // 64
+    tpb: tl.constexpr = nm * nn
+
+    pid = tl.program_id(0)
+    sp = tl.program_id(1)
+    b = pid // tpb
+    tile_in_b = pid % tpb
+    pm = tile_in_b % nm
+    pn = tile_in_b // nm
+
+    rl = tl.arange(0, 64)
+    cl = tl.arange(0, 64)
+    rk = tl.max_contiguous(tl.multiple_of(tl.arange(0, BK), BK), BK)
+    k0 = sp * (IT_PROD * BK)
+    pa = A + b * (M * K) + pm * (64 * K) + k0 + (rl[:, None] * K + rk[None, :])
+    pb = B + b * (N * K) + pn * (64 * K) + k0 + (cl[None, :] * K + rk[:, None])
+
+    buf_a = tle.gpu.alloc(
+        (1, 64, BK), tl.int8, layout=_TLE_SMEM_A_128, scope=tle.gpu.smem
+    )
+    buf_b = tle.gpu.alloc(
+        (1, BK, 64), tl.int8, layout=_TLE_SMEM_B_128, scope=tle.gpu.smem
+    )
+    sa = buf_a.slot(0)
+    sb = buf_b.slot(0)
+    acc = tle.gpu.set_layout(tl.zeros((64, 64), dtype=tl.int32), _TLE_MMA_22)
+
+    tle.gpu.copy(pa, sa, (64, BK), is_async=True)
+    tle.gpu.copy(pb, sb, (BK, 64), is_async=True)
+    tle.gpu.async_commit_group()
+    for i in tl.static_range(IT_PROD - 1):
+        step = (i + 1) * BK
+        tle.gpu.async_wait_group(0)
+        tle.gpu.metax.barrier()
+        av = tle.gpu.set_layout(sa.load(), _TLE_DOTA_22)
+        bv = tle.gpu.set_layout(sb.load(), _TLE_DOTB_22)
+        tle.gpu.metax.barrier_shared()
+        tle.gpu.copy(pa + step, sa, (64, BK), is_async=True)
+        tle.gpu.copy(pb + step, sb, (BK, 64), is_async=True)
+        tle.gpu.async_commit_group()
+        acc = tl.dot(av, bv, acc, out_dtype=tl.int32)
+    if EXTRA_RED > 0 and sp == 2:
+        for e in tl.static_range(EXTRA_RED):
+            step = (IT_PROD + e) * BK
+            tle.gpu.async_wait_group(0)
+            tle.gpu.metax.barrier()
+            av = tle.gpu.set_layout(sa.load(), _TLE_DOTA_22)
+            bv = tle.gpu.set_layout(sb.load(), _TLE_DOTB_22)
+            tle.gpu.metax.barrier_shared()
+            tle.gpu.copy(pa + step, sa, (64, BK), is_async=True)
+            tle.gpu.copy(pb + step, sb, (BK, 64), is_async=True)
+            tle.gpu.async_commit_group()
+            acc = tl.dot(av, bv, acc, out_dtype=tl.int32)
+    tle.gpu.async_wait_group(0)
+    tle.gpu.metax.barrier()
+    acc = tl.dot(
+        tle.gpu.set_layout(sa.load(), _TLE_DOTA_22),
+        tle.gpu.set_layout(sb.load(), _TLE_DOTB_22),
+        acc,
+        out_dtype=tl.int32,
+    )
+
+    off_p = rl[:, None] * 64 + cl[None, :]
+    if sp < 2:
+        tl.store(
+            Partial + ((pid << 1) | sp) * 4096 + off_p,
+            acc,
+            eviction_policy="evict_first",
+        )
+        tl.debug_barrier()
+        tl.atomic_add(Locks + pid, 1, sem="release", scope="gpu")
+    else:
+        s_a = tl.load(SA + b * M + pm * 64 + rl)
+        s_b = tl.load(SB + b * N + pn * 64 + cl)
+        while tl.atomic_cas(Locks + pid, 2, 0, sem="acq_rel", scope="gpu") != 2:
+            pass
+        pb0 = Partial + (pid * 2) * 4096 + off_p
+        v0 = tl.load(pb0, eviction_policy="evict_first")
+        v1 = tl.load(pb0 + 4096, eviction_policy="evict_first")
+        ob = Out + b * (M * N) + pm * (64 * N) + pn * 64 + rl[:, None] * N + cl[None, :]
+        tl.store(
+            ob,
+            ((acc + v0 + v1).to(tl.float32) * s_a[:, None] * s_b[None, :]).to(
+                Out.dtype.element_ty
+            ),
+            eviction_policy="evict_first",
+        )
+
+
+@libentry(cache_binding=True)
+@triton.jit
+def _bmm_int8_tle_2x2_64x256_q_kernel(
+    A,
+    B,
+    SA,
+    SB,
+    Out,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    SPLIT_FROM: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    UF: tl.constexpr,
+):
+    # 2x2 sub-tile interleaved 64x64x256 CommonIR TLE kernel (32 KiB SMEM ->
+    # 2 CTAs/AP) with zero-Split-K quarter-tile (32x32) spatial tail splitting.
+    # For 104 < T64 <= 130 (e.g. 512x1024 -> 128 tiles), 104 full 64x64 CTAs
+    # pair concurrently with 4*(T64-104) quarter 32x32 CTAs in a single wave
+    # with zero workspace and zero atomics.
+    BK: tl.constexpr = 256
+    nm: tl.constexpr = M // 64
+    nn: tl.constexpr = N // 64
+    pid = tl.program_id(0)
+    is_full = pid < SPLIT_FROM
+    rem_p = pid - SPLIT_FROM
+    tid = pid if is_full else (SPLIT_FROM + (rem_p >> 2))
+    qm = ((rem_p >> 1) & 1) * 32
+    qn = (rem_p & 1) * 32
+
+    if GROUP_M <= 1:
+        pm = tid % nm
+        pn = tid // nm
+    else:
+        g = tid // (GROUP_M * nn)
+        fm = g * GROUP_M
+        sm = tl.minimum(nm - fm, GROUP_M)
+        loc = tid % (GROUP_M * nn)
+        pm = fm + loc % sm
+        pn = loc // sm
+
+    r32 = tl.arange(0, 32)
+    c32 = tl.arange(0, 32)
+    rk = tl.max_contiguous(tl.multiple_of(tl.arange(0, BK), BK), BK)
+    m0 = pm * 64
+    n0 = pn * 64
+
+    ba0 = tle.gpu.alloc(
+        (1, 32, BK), tl.int8, layout=_TLE_SMEM_A_128, scope=tle.gpu.smem
+    )
+    ba1 = tle.gpu.alloc(
+        (1, 32, BK), tl.int8, layout=_TLE_SMEM_A_128, scope=tle.gpu.smem
+    )
+    bb0 = tle.gpu.alloc(
+        (1, BK, 32), tl.int8, layout=_TLE_SMEM_B_128, scope=tle.gpu.smem
+    )
+    bb1 = tle.gpu.alloc(
+        (1, BK, 32), tl.int8, layout=_TLE_SMEM_B_128, scope=tle.gpu.smem
+    )
+    sa0 = ba0.slot(0)
+    sa1 = ba1.slot(0)
+    sb0 = bb0.slot(0)
+    sb1 = bb1.slot(0)
+
+    if is_full:
+        pa0 = A + m0 * K + (r32[:, None] * K + rk[None, :])
+        pa1 = A + (m0 + 32) * K + (r32[:, None] * K + rk[None, :])
+        pb0 = B + n0 * K + (c32[None, :] * K + rk[:, None])
+        pb1 = B + (n0 + 32) * K + (c32[None, :] * K + rk[:, None])
+        acc00 = tle.gpu.set_layout(tl.zeros((32, 32), dtype=tl.int32), _TLE_MMA_22)
+        acc01 = tle.gpu.set_layout(tl.zeros((32, 32), dtype=tl.int32), _TLE_MMA_22)
+        acc10 = tle.gpu.set_layout(tl.zeros((32, 32), dtype=tl.int32), _TLE_MMA_22)
+        acc11 = tle.gpu.set_layout(tl.zeros((32, 32), dtype=tl.int32), _TLE_MMA_22)
+        tle.gpu.copy(pa0, sa0, (32, BK), is_async=True)
+        tle.gpu.copy(pb0, sb0, (BK, 32), is_async=True)
+        tle.gpu.async_commit_group()
+        tle.gpu.copy(pa1, sa1, (32, BK), is_async=True)
+        tle.gpu.copy(pb1, sb1, (BK, 32), is_async=True)
+        tle.gpu.async_commit_group()
+        pa0 += BK
+        pa1 += BK
+        pb0 += BK
+        pb1 += BK
+        for _ in tl.range(K // BK - 1, loop_unroll_factor=UF):
+            tle.gpu.async_wait_group(1)
+            tle.gpu.metax.barrier()
+            a0v = tle.gpu.set_layout(sa0.load(), _TLE_DOTA_22)
+            b0v = tle.gpu.set_layout(sb0.load(), _TLE_DOTB_22)
+            acc00 = tl.dot(a0v, b0v, acc00, out_dtype=tl.int32)
+            tle.gpu.metax.barrier_shared()
+            tle.gpu.copy(pa0, sa0, (32, BK), is_async=True)
+            tle.gpu.copy(pb0, sb0, (BK, 32), is_async=True)
+            tle.gpu.async_commit_group()
+            tle.gpu.async_wait_group(1)
+            tle.gpu.metax.barrier()
+            a1v = tle.gpu.set_layout(sa1.load(), _TLE_DOTA_22)
+            acc10 = tl.dot(a1v, b0v, acc10, out_dtype=tl.int32)
+            b1v = tle.gpu.set_layout(sb1.load(), _TLE_DOTB_22)
+            acc01 = tl.dot(a0v, b1v, acc01, out_dtype=tl.int32)
+            tle.gpu.metax.barrier_shared()
+            tle.gpu.copy(pa1, sa1, (32, BK), is_async=True)
+            tle.gpu.copy(pb1, sb1, (BK, 32), is_async=True)
+            tle.gpu.async_commit_group()
+            acc11 = tl.dot(a1v, b1v, acc11, out_dtype=tl.int32)
+            pa0 += BK
+            pa1 += BK
+            pb0 += BK
+            pb1 += BK
+        tle.gpu.async_wait_group(1)
+        tle.gpu.metax.barrier()
+        a0v = tle.gpu.set_layout(sa0.load(), _TLE_DOTA_22)
+        b0v = tle.gpu.set_layout(sb0.load(), _TLE_DOTB_22)
+        acc00 = tl.dot(a0v, b0v, acc00, out_dtype=tl.int32)
+        tle.gpu.async_wait_group(0)
+        tle.gpu.metax.barrier()
+        a1v = tle.gpu.set_layout(sa1.load(), _TLE_DOTA_22)
+        acc10 = tl.dot(a1v, b0v, acc10, out_dtype=tl.int32)
+        b1v = tle.gpu.set_layout(sb1.load(), _TLE_DOTB_22)
+        acc01 = tl.dot(a0v, b1v, acc01, out_dtype=tl.int32)
+        acc11 = tl.dot(a1v, b1v, acc11, out_dtype=tl.int32)
+        s_a0 = tl.load(SA + m0 + r32)
+        s_a1 = tl.load(SA + m0 + 32 + r32)
+        s_b0 = tl.load(SB + n0 + c32)
+        s_b1 = tl.load(SB + n0 + 32 + c32)
+        ob = Out + m0 * N + n0
+        off = r32[:, None] * N + c32[None, :]
+        tl.store(
+            ob + off,
+            (acc00.to(tl.float32) * s_a0[:, None] * s_b0[None, :]).to(
+                Out.dtype.element_ty
+            ),
+            eviction_policy="evict_first",
+        )
+        tl.store(
+            ob + 32 + off,
+            (acc01.to(tl.float32) * s_a0[:, None] * s_b1[None, :]).to(
+                Out.dtype.element_ty
+            ),
+            eviction_policy="evict_first",
+        )
+        tl.store(
+            ob + 32 * N + off,
+            (acc10.to(tl.float32) * s_a1[:, None] * s_b0[None, :]).to(
+                Out.dtype.element_ty
+            ),
+            eviction_policy="evict_first",
+        )
+        tl.store(
+            ob + 32 * N + 32 + off,
+            (acc11.to(tl.float32) * s_a1[:, None] * s_b1[None, :]).to(
+                Out.dtype.element_ty
+            ),
+            eviction_policy="evict_first",
+        )
+    else:
+        mq = m0 + qm
+        nq = n0 + qn
+        pa = A + mq * K + (r32[:, None] * K + rk[None, :])
+        pb = B + nq * K + (c32[None, :] * K + rk[:, None])
+        acc = tle.gpu.set_layout(tl.zeros((32, 32), dtype=tl.int32), _TLE_MMA_22)
+        tle.gpu.copy(pa, sa0, (32, BK), is_async=True)
+        tle.gpu.copy(pb, sb0, (BK, 32), is_async=True)
+        tle.gpu.async_commit_group()
+        pa += BK
+        pb += BK
+        for _ in tl.range(K // BK - 1, loop_unroll_factor=UF):
+            tle.gpu.async_wait_group(0)
+            tle.gpu.metax.barrier()
+            av = tle.gpu.set_layout(sa0.load(), _TLE_DOTA_22)
+            bv = tle.gpu.set_layout(sb0.load(), _TLE_DOTB_22)
+            tle.gpu.metax.barrier_shared()
+            tle.gpu.copy(pa, sa0, (32, BK), is_async=True)
+            tle.gpu.copy(pb, sb0, (BK, 32), is_async=True)
+            tle.gpu.async_commit_group()
+            acc = tl.dot(av, bv, acc, out_dtype=tl.int32)
+            pa += BK
+            pb += BK
+        tle.gpu.async_wait_group(0)
+        tle.gpu.metax.barrier()
+        acc = tl.dot(
+            tle.gpu.set_layout(sa0.load(), _TLE_DOTA_22),
+            tle.gpu.set_layout(sb0.load(), _TLE_DOTB_22),
+            acc,
+            out_dtype=tl.int32,
+        )
+        sa_v = tl.load(SA + mq + r32)
+        sb_v = tl.load(SB + nq + c32)
+        ob_q = Out + mq * N + nq + r32[:, None] * N + c32[None, :]
+        tl.store(
+            ob_q,
+            (acc.to(tl.float32) * sa_v[:, None] * sb_v[None, :]).to(
+                Out.dtype.element_ty
+            ),
+            eviction_policy="evict_first",
+        )
+
+
+@libentry(cache_binding=True)
+@triton.jit
+def _bmm_int8_tle_2x2_128_kernel(
+    A,
+    B,
+    SA,
+    SB,
+    Out,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    SPLIT_FROM: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    SPLIT_MODE: tl.constexpr,
+    BATCHED: tl.constexpr,
+    TRANSPOSED_OUT: tl.constexpr,
+    UF: tl.constexpr,
+):
+    # 2x2 sub-tile interleaved 128x128x128 CommonIR TLE kernel (32 KiB SMEM ->
+    # 2 CTAs/AP on 104-AP C550, ~348 TOPS steady state). Removing the redundant
+    # barrier_shared() before acc00/acc01 allows mxcc to interleave lds_b128
+    # and mma_16x16x16i8 without stalls.
+    # SPLIT_MODE:
+    #   0 = pure full 128x128 tiles (zero divergence)
+    #   1 = quarter-tile 64x64 tail (104 < T <= 130 -> <= 208 CTAs, 1.0 wave)
+    #   2 = half-M 64x128 tail (e.g. T=448 -> 416 full + 64 half = 480 CTAs)
+    BK: tl.constexpr = 128
+    nm: tl.constexpr = M // 128
+    nn: tl.constexpr = N // 128
+    tpb: tl.constexpr = nm * nn
+    pid = tl.program_id(0)
+
+    if SPLIT_MODE == 0:
+        is_full = True
+        tid = pid
+        qm = 0
+        qn = 0
+    else:
+        is_full = pid < SPLIT_FROM
+        rem_p = pid - SPLIT_FROM
+        if SPLIT_MODE == 1:
+            tid = pid if is_full else (SPLIT_FROM + (rem_p >> 2))
+            qm = ((rem_p >> 1) & 1) * 64
+            qn = (rem_p & 1) * 64
+        else:
+            tid = pid if is_full else (SPLIT_FROM + (rem_p >> 1))
+            qm = (rem_p & 1) * 64
+            qn = 0
+
+    if BATCHED:
+        b = tid // tpb
+        loc_b = tid % tpb
+    else:
+        b = 0
+        loc_b = tid
+    if GROUP_M <= 1:
+        pm = loc_b % nm
+        pn = loc_b // nm
+    else:
+        g = loc_b // (GROUP_M * nn)
+        fm = g * GROUP_M
+        sm = tl.minimum(nm - fm, GROUP_M)
+        loc = loc_b % (GROUP_M * nn)
+        pm = fm + loc % sm
+        pn = loc // sm
+
+    r64 = tl.arange(0, 64)
+    c64 = tl.arange(0, 64)
+    rk = tl.max_contiguous(tl.multiple_of(tl.arange(0, BK), BK), BK)
+    m0 = pm * 128
+    n0 = pn * 128
+    a_b = A + b * (M * K)
+    b_b = B + b * (N * K)
+
+    ba0 = tle.gpu.alloc(
+        (1, 64, BK), tl.int8, layout=_TLE_SMEM_A_128, scope=tle.gpu.smem
+    )
+    ba1 = tle.gpu.alloc(
+        (1, 64, BK), tl.int8, layout=_TLE_SMEM_A_128, scope=tle.gpu.smem
+    )
+    bb0 = tle.gpu.alloc(
+        (1, BK, 64), tl.int8, layout=_TLE_SMEM_B_128, scope=tle.gpu.smem
+    )
+    bb1 = tle.gpu.alloc(
+        (1, BK, 64), tl.int8, layout=_TLE_SMEM_B_128, scope=tle.gpu.smem
+    )
+    sa0 = ba0.slot(0)
+    sa1 = ba1.slot(0)
+    sb0 = bb0.slot(0)
+    sb1 = bb1.slot(0)
+
+    if SPLIT_MODE == 0 or is_full:
+        pa0 = a_b + m0 * K + (r64[:, None] * K + rk[None, :])
+        pa1 = a_b + (m0 + 64) * K + (r64[:, None] * K + rk[None, :])
+        pb0 = b_b + n0 * K + (c64[None, :] * K + rk[:, None])
+        pb1 = b_b + (n0 + 64) * K + (c64[None, :] * K + rk[:, None])
+        acc00 = tle.gpu.set_layout(tl.zeros((64, 64), dtype=tl.int32), _TLE_MMA_22)
+        acc01 = tle.gpu.set_layout(tl.zeros((64, 64), dtype=tl.int32), _TLE_MMA_22)
+        acc10 = tle.gpu.set_layout(tl.zeros((64, 64), dtype=tl.int32), _TLE_MMA_22)
+        acc11 = tle.gpu.set_layout(tl.zeros((64, 64), dtype=tl.int32), _TLE_MMA_22)
+        tle.gpu.copy(pa0, sa0, (64, BK), is_async=True)
+        tle.gpu.copy(pb0, sb0, (BK, 64), is_async=True)
+        tle.gpu.async_commit_group()
+        tle.gpu.copy(pa1, sa1, (64, BK), is_async=True)
+        tle.gpu.copy(pb1, sb1, (BK, 64), is_async=True)
+        tle.gpu.async_commit_group()
+        pa0 += BK
+        pa1 += BK
+        pb0 += BK
+        pb1 += BK
+        for _ in tl.range(K // BK - 1, loop_unroll_factor=UF):
+            tle.gpu.async_wait_group(1)
+            tle.gpu.metax.barrier()
+            a0v = tle.gpu.set_layout(sa0.load(), _TLE_DOTA_22)
+            b0v = tle.gpu.set_layout(sb0.load(), _TLE_DOTB_22)
+            acc00 = tl.dot(a0v, b0v, acc00, out_dtype=tl.int32)
+            tle.gpu.metax.barrier_shared()
+            tle.gpu.copy(pa0, sa0, (64, BK), is_async=True)
+            tle.gpu.copy(pb0, sb0, (BK, 64), is_async=True)
+            tle.gpu.async_commit_group()
+            tle.gpu.async_wait_group(1)
+            tle.gpu.metax.barrier()
+            a1v = tle.gpu.set_layout(sa1.load(), _TLE_DOTA_22)
+            acc10 = tl.dot(a1v, b0v, acc10, out_dtype=tl.int32)
+            b1v = tle.gpu.set_layout(sb1.load(), _TLE_DOTB_22)
+            acc01 = tl.dot(a0v, b1v, acc01, out_dtype=tl.int32)
+            tle.gpu.metax.barrier_shared()
+            tle.gpu.copy(pa1, sa1, (64, BK), is_async=True)
+            tle.gpu.copy(pb1, sb1, (BK, 64), is_async=True)
+            tle.gpu.async_commit_group()
+            acc11 = tl.dot(a1v, b1v, acc11, out_dtype=tl.int32)
+            pa0 += BK
+            pa1 += BK
+            pb0 += BK
+            pb1 += BK
+        tle.gpu.async_wait_group(1)
+        tle.gpu.metax.barrier()
+        a0v = tle.gpu.set_layout(sa0.load(), _TLE_DOTA_22)
+        b0v = tle.gpu.set_layout(sb0.load(), _TLE_DOTB_22)
+        acc00 = tl.dot(a0v, b0v, acc00, out_dtype=tl.int32)
+        tle.gpu.async_wait_group(0)
+        tle.gpu.metax.barrier()
+        a1v = tle.gpu.set_layout(sa1.load(), _TLE_DOTA_22)
+        acc10 = tl.dot(a1v, b0v, acc10, out_dtype=tl.int32)
+        b1v = tle.gpu.set_layout(sb1.load(), _TLE_DOTB_22)
+        acc01 = tl.dot(a0v, b1v, acc01, out_dtype=tl.int32)
+        acc11 = tl.dot(a1v, b1v, acc11, out_dtype=tl.int32)
+        s_a0 = tl.load(SA + b * M + m0 + r64)
+        s_a1 = tl.load(SA + b * M + m0 + 64 + r64)
+        s_b0 = tl.load(SB + b * N + n0 + c64)
+        s_b1 = tl.load(SB + b * N + n0 + 64 + c64)
+        if TRANSPOSED_OUT:
+            ob = Out + b * (M * N) + n0 * M + m0
+            off = r64[:, None] + c64[None, :] * M
+            tl.store(
+                ob + off,
+                (acc00.to(tl.float32) * s_b0[None, :] * s_a0[:, None]).to(
+                    Out.dtype.element_ty
+                ),
+                eviction_policy="evict_first",
+            )
+            tl.store(
+                ob + 64 * M + off,
+                (acc01.to(tl.float32) * s_b1[None, :] * s_a0[:, None]).to(
+                    Out.dtype.element_ty
+                ),
+                eviction_policy="evict_first",
+            )
+            tl.store(
+                ob + 64 + off,
+                (acc10.to(tl.float32) * s_b0[None, :] * s_a1[:, None]).to(
+                    Out.dtype.element_ty
+                ),
+                eviction_policy="evict_first",
+            )
+            tl.store(
+                ob + 64 * M + 64 + off,
+                (acc11.to(tl.float32) * s_b1[None, :] * s_a1[:, None]).to(
+                    Out.dtype.element_ty
+                ),
+                eviction_policy="evict_first",
+            )
+        else:
+            ob = Out + b * (M * N) + m0 * N + n0
+            off = r64[:, None] * N + c64[None, :]
+            tl.store(
+                ob + off,
+                (acc00.to(tl.float32) * s_a0[:, None] * s_b0[None, :]).to(
+                    Out.dtype.element_ty
+                ),
+                eviction_policy="evict_first",
+            )
+            tl.store(
+                ob + 64 + off,
+                (acc01.to(tl.float32) * s_a0[:, None] * s_b1[None, :]).to(
+                    Out.dtype.element_ty
+                ),
+                eviction_policy="evict_first",
+            )
+            tl.store(
+                ob + 64 * N + off,
+                (acc10.to(tl.float32) * s_a1[:, None] * s_b0[None, :]).to(
+                    Out.dtype.element_ty
+                ),
+                eviction_policy="evict_first",
+            )
+            tl.store(
+                ob + 64 * N + 64 + off,
+                (acc11.to(tl.float32) * s_a1[:, None] * s_b1[None, :]).to(
+                    Out.dtype.element_ty
+                ),
+                eviction_policy="evict_first",
+            )
+    elif SPLIT_MODE == 1:
+        mq = m0 + qm
+        nq = n0 + qn
+        pa = a_b + mq * K + (r64[:, None] * K + rk[None, :])
+        pb = b_b + nq * K + (c64[None, :] * K + rk[:, None])
+        acc = tle.gpu.set_layout(tl.zeros((64, 64), dtype=tl.int32), _TLE_MMA_22)
+        tle.gpu.copy(pa, sa0, (64, BK), is_async=True)
+        tle.gpu.copy(pb, sb0, (BK, 64), is_async=True)
+        tle.gpu.async_commit_group()
+        pa += BK
+        pb += BK
+        for _ in tl.range(K // BK - 1, loop_unroll_factor=UF):
+            tle.gpu.async_wait_group(0)
+            tle.gpu.metax.barrier()
+            av = tle.gpu.set_layout(sa0.load(), _TLE_DOTA_22)
+            bv = tle.gpu.set_layout(sb0.load(), _TLE_DOTB_22)
+            tle.gpu.metax.barrier_shared()
+            tle.gpu.copy(pa, sa0, (64, BK), is_async=True)
+            tle.gpu.copy(pb, sb0, (BK, 64), is_async=True)
+            tle.gpu.async_commit_group()
+            acc = tl.dot(av, bv, acc, out_dtype=tl.int32)
+            pa += BK
+            pb += BK
+        tle.gpu.async_wait_group(0)
+        tle.gpu.metax.barrier()
+        acc = tl.dot(
+            tle.gpu.set_layout(sa0.load(), _TLE_DOTA_22),
+            tle.gpu.set_layout(sb0.load(), _TLE_DOTB_22),
+            acc,
+            out_dtype=tl.int32,
+        )
+        sa_v = tl.load(SA + b * M + mq + r64)
+        sb_v = tl.load(SB + b * N + nq + c64)
+        if TRANSPOSED_OUT:
+            ob_q = Out + b * (M * N) + nq * M + mq + r64[:, None] + c64[None, :] * M
+            tl.store(
+                ob_q,
+                (acc.to(tl.float32) * sb_v[None, :] * sa_v[:, None]).to(
+                    Out.dtype.element_ty
+                ),
+                eviction_policy="evict_first",
+            )
+        else:
+            ob_q = Out + b * (M * N) + mq * N + nq + r64[:, None] * N + c64[None, :]
+            tl.store(
+                ob_q,
+                (acc.to(tl.float32) * sa_v[:, None] * sb_v[None, :]).to(
+                    Out.dtype.element_ty
+                ),
+                eviction_policy="evict_first",
+            )
+    else:
+        mh = m0 + qm
+        pa = a_b + mh * K + (r64[:, None] * K + rk[None, :])
+        pb0 = b_b + n0 * K + (c64[None, :] * K + rk[:, None])
+        pb1 = b_b + (n0 + 64) * K + (c64[None, :] * K + rk[:, None])
+        acc0 = tle.gpu.set_layout(tl.zeros((64, 64), dtype=tl.int32), _TLE_MMA_22)
+        acc1 = tle.gpu.set_layout(tl.zeros((64, 64), dtype=tl.int32), _TLE_MMA_22)
+        tle.gpu.copy(pa, sa0, (64, BK), is_async=True)
+        tle.gpu.copy(pb0, sb0, (BK, 64), is_async=True)
+        tle.gpu.async_commit_group()
+        tle.gpu.copy(pb1, sb1, (BK, 64), is_async=True)
+        tle.gpu.async_commit_group()
+        pa += BK
+        pb0 += BK
+        pb1 += BK
+        for _ in tl.range(K // BK - 1, loop_unroll_factor=UF):
+            tle.gpu.async_wait_group(1)
+            tle.gpu.metax.barrier()
+            av = tle.gpu.set_layout(sa0.load(), _TLE_DOTA_22)
+            b0v = tle.gpu.set_layout(sb0.load(), _TLE_DOTB_22)
+            acc0 = tl.dot(av, b0v, acc0, out_dtype=tl.int32)
+            tle.gpu.metax.barrier_shared()
+            tle.gpu.copy(pa, sa0, (64, BK), is_async=True)
+            tle.gpu.copy(pb0, sb0, (BK, 64), is_async=True)
+            tle.gpu.async_commit_group()
+            tle.gpu.async_wait_group(1)
+            tle.gpu.metax.barrier()
+            b1v = tle.gpu.set_layout(sb1.load(), _TLE_DOTB_22)
+            acc1 = tl.dot(av, b1v, acc1, out_dtype=tl.int32)
+            tle.gpu.metax.barrier_shared()
+            tle.gpu.copy(pb1, sb1, (BK, 64), is_async=True)
+            tle.gpu.async_commit_group()
+            pa += BK
+            pb0 += BK
+            pb1 += BK
+        tle.gpu.async_wait_group(1)
+        tle.gpu.metax.barrier()
+        av = tle.gpu.set_layout(sa0.load(), _TLE_DOTA_22)
+        b0v = tle.gpu.set_layout(sb0.load(), _TLE_DOTB_22)
+        acc0 = tl.dot(av, b0v, acc0, out_dtype=tl.int32)
+        tle.gpu.async_wait_group(0)
+        tle.gpu.metax.barrier()
+        acc1 = tl.dot(
+            av, tle.gpu.set_layout(sb1.load(), _TLE_DOTB_22), acc1, out_dtype=tl.int32
+        )
+        sa_v = tl.load(SA + b * M + mh + r64)
+        s_b0 = tl.load(SB + b * N + n0 + c64)
+        s_b1 = tl.load(SB + b * N + n0 + 64 + c64)
+        if TRANSPOSED_OUT:
+            ob_h = Out + b * (M * N) + n0 * M + mh
+            off = r64[:, None] + c64[None, :] * M
+            tl.store(
+                ob_h + off,
+                (acc0.to(tl.float32) * s_b0[None, :] * sa_v[:, None]).to(
+                    Out.dtype.element_ty
+                ),
+                eviction_policy="evict_first",
+            )
+            tl.store(
+                ob_h + 64 * M + off,
+                (acc1.to(tl.float32) * s_b1[None, :] * sa_v[:, None]).to(
+                    Out.dtype.element_ty
+                ),
+                eviction_policy="evict_first",
+            )
+        else:
+            ob_h = Out + b * (M * N) + mh * N + n0
+            off = r64[:, None] * N + c64[None, :]
+            tl.store(
+                ob_h + off,
+                (acc0.to(tl.float32) * sa_v[:, None] * s_b0[None, :]).to(
+                    Out.dtype.element_ty
+                ),
+                eviction_policy="evict_first",
+            )
+            tl.store(
+                ob_h + 64 + off,
+                (acc1.to(tl.float32) * sa_v[:, None] * s_b1[None, :]).to(
+                    Out.dtype.element_ty
+                ),
+                eviction_policy="evict_first",
+            )
 
 
 @libentry(cache_binding=True)
@@ -516,7 +1641,11 @@ def bmm_int8_tle_kernel(
             b_v = tle.gpu.set_layout(s1_b.load(), DOT_B_ENC)
             acc = tl.dot(a_v, b_v, acc, out_dtype=tl.int32)
         else:
-            for i in range(ITERS - PREFETCH):
+            # Unroll short three-stage loops so the compiler can fold the
+            # rotating slot indices and any fully in-bounds K iterations.
+            STEPS: tl.constexpr = ITERS - PREFETCH
+            UNROLL: tl.constexpr = STEPS if STAGES == 3 and UNROLL_STAGES else 1
+            for i in tl.range(STEPS, loop_unroll_factor=UNROLL):
                 cur = i % STAGES
                 nxt = (i + PREFETCH) % STAGES
                 if ALIGNED_K:
@@ -943,7 +2072,9 @@ def _select_tle_config(batch: int, rows: int, cols: int, k: int, low_prec_out: b
         if rows <= 96:
             return (32, 32, 128, 3, 2, True, 2, 2, 1, True, False, False, 2)
         if rows <= 128:
-            return (64, 64, 128, 2, 3, True, 2, 2, 1, True, False, False, 2)
+            # Three split-K partitions give 96 CTAs. Two tiles can be in
+            # flight while the third shared-memory slot feeds the MMA.
+            return (64, 64, 128, 3, 3, True, 2, 2, 1, False, True, False, 2)
         if rows <= 152:
             return (64, 64, 128, 2, 4, False, 2, 2, 1, False, True, False, 0)
         if rows <= 192:
@@ -966,7 +2097,7 @@ def _select_tle_config(batch: int, rows: int, cols: int, k: int, low_prec_out: b
             return None
         if rows < 2560:
             # 128x128x128 1-stage fits 32 KiB SMEM (2 CTAs/SM, 208 CTAs/wave).
-            return (128, 128, 128, 1, 1, False, 2, 2, 8, True, False, False, 2)
+            return (128, 128, 128, 1, 1, False, 2, 2, 4, True, False, False, 2)
         if rows <= 3328:
             return (
                 128,
@@ -985,8 +2116,22 @@ def _select_tle_config(batch: int, rows: int, cols: int, k: int, low_prec_out: b
             )
         if rows <= 4352:
             return None
-        if rows >= 8192 and low_prec_out:
-            return (128, 128, 128, 1, 1, False, 2, 2, 1, True, False, True, 2)
+        if rows >= 8192:
+            return (
+                128,
+                128,
+                128,
+                1,
+                1,
+                False,
+                2,
+                2,
+                1 if low_prec_out else 8,
+                True,
+                False,
+                low_prec_out,
+                2,
+            )
         return None
     if batch == 1 and rows >= 8192 and cols >= 4096 and k == 1024 and low_prec_out:
         # 128x128x128 1-stage SWAP with pipeline=basic default scenario reaches
@@ -1018,6 +2163,34 @@ def _select_tle_config(batch: int, rows: int, cols: int, k: int, low_prec_out: b
                     sk = cand
                     break
         return (bm, bn, bk, 2, sk, sk > 1, 2, 2, 1, False, False, False, 0)
+    if (
+        rows >= 256
+        and cols >= 256
+        and k >= 256
+        and not (
+            batch == 1
+            and rows >= 15360
+            and cols >= 2048
+            and cols % 256 == 64
+            and k >= 4096
+            and low_prec_out
+        )
+    ):
+        tiles_128 = batch * triton.cdiv(rows, 128) * triton.cdiv(cols, 128)
+        if tiles_128 >= 64:
+            # 128x128x128 1-stage TLE fits 32 KiB SMEM (2 CTAs/SM) and outperforms
+            # standard Triton by 18-33% across general LLM prefill and multi-batch
+            # workloads.
+            trans = low_prec_out and (
+                (batch == 1 and rows <= 512 and cols >= 4 * rows)
+                or (batch > 1 and cols > rows)
+            )
+            gm = (
+                1
+                if batch > 1
+                else (8 if (rows >= 2048 and cols >= 2048) or trans else 1)
+            )
+            return (128, 128, 128, 1, 1, False, 2, 2, gm, True, False, trans, 2)
     return None
 
 
@@ -1201,6 +2374,35 @@ def _run_c550_fast(
 
     if M == 1 and N >= 256 and K >= 512:
         pow2_direct = K <= 4096 and (K & (K - 1)) == 0
+        if batch == 1 and pow2_direct and not use_int64:
+            if K >= 1024 and A.data_ptr() % 4 == 0 and B.data_ptr() % 4 == 0:
+                _bmm_int8_single_row_packed_kernel[(N,)](
+                    A,
+                    B,
+                    A_scale,
+                    B_scale,
+                    out,
+                    K // 4,
+                    256,
+                    num_warps=2,
+                    num_stages=1,
+                    pipeline="basic",
+                    enable_fp_fusion=False,
+                )
+                return out
+            _bmm_int8_single_row_kernel[(N,)](
+                A,
+                B,
+                A_scale,
+                B_scale,
+                out,
+                K,
+                num_warps=2,
+                num_stages=1,
+                pipeline="basic",
+                enable_fp_fusion=False,
+            )
+            return out
         bn = 1 if pow2_direct else 2
         bk = K if pow2_direct else min(4096, max(64, triton.next_power_of_2(K)))
         warps = 2 if pow2_direct else 1
@@ -1233,6 +2435,249 @@ def _run_c550_fast(
         and B.data_ptr() % 16 == 0
         and (batch == 1 or ((M * K) % 16 == 0 and (N * K) % 16 == 0))
     )
+    batch_int64 = use_int64 or (
+        batch * max((M + 256) * K, (N + 256) * K, (M + 256) * N) >= 2**31
+    )
+    if _HAS_METAX_TLE and tle_aligned and not batch_int64:
+        if (
+            batch == 1
+            and M == 16
+            and N % 16 == 0
+            and 48 <= N // 16 <= 68
+            and K >= 2304
+            and K % 256 == 0
+        ):
+            ntiles_16 = N // 16
+            partial, locks = _get_splitk_workspace(
+                A.device, ntiles_16 * 3 * 256, ntiles_16
+            )
+            use_bk512 = K >= 3072 and K % 512 == 0
+            _bmm_int8_tle_m16_lfw_sk3_kernel[(ntiles_16, 3)](
+                A,
+                B,
+                A_scale,
+                B_scale,
+                out,
+                partial,
+                locks,
+                N,
+                K,
+                512 if use_bk512 else 256,
+                2 if use_bk512 else 3,
+                use_bk512,
+                num_warps=1,
+                num_stages=1,
+                pipeline="basic",
+                scenario="mla",
+                enable_fp_fusion=False,
+            )
+            return out
+    if _HAS_METAX_TLE and tle_aligned and not batch_int64 and N % 64 == 0:
+        nn_64 = N // 64
+        if batch == 1 and M % 64 == 0 and K >= 1536 and K % 256 == 0:
+            nm_64 = M // 64
+            ntiles_64 = nm_64 * nn_64
+            if 24 <= ntiles_64 <= 34:
+                partial, locks = _get_splitk_workspace(
+                    A.device, ntiles_64 * 2 * 64 * 64, ntiles_64
+                )
+                _bmm_int8_tle_des_sk3_kernel[(nm_64, nn_64, 3)](
+                    A,
+                    B,
+                    A_scale,
+                    B_scale,
+                    out,
+                    partial,
+                    locks,
+                    M,
+                    N,
+                    K,
+                    64,
+                    64,
+                    256,
+                    2,
+                    2,
+                    False,
+                    False,
+                    0,
+                    num_warps=4,
+                    num_stages=1,
+                    pipeline="",
+                    scenario="",
+                    enable_fp_fusion=False,
+                )
+                return out
+        if batch == 1 and M % 32 == 0 and K >= 1536 and K % 256 == 0:
+            nm_32 = M // 32
+            ntiles_32 = nm_32 * nn_64
+            if 24 <= ntiles_32 <= 34:
+                partial, locks = _get_splitk_workspace(
+                    A.device, ntiles_32 * 2 * 32 * 64, ntiles_32
+                )
+                _bmm_int8_tle_des_sk3_kernel[(nm_32, nn_64, 3)](
+                    A,
+                    B,
+                    A_scale,
+                    B_scale,
+                    out,
+                    partial,
+                    locks,
+                    M,
+                    N,
+                    K,
+                    32,
+                    64,
+                    256,
+                    1,
+                    4,
+                    False,
+                    False,
+                    2,
+                    num_warps=4,
+                    num_stages=1,
+                    pipeline="basic",
+                    scenario="mla",
+                    enable_fp_fusion=False,
+                )
+                return out
+        if batch > 1 and M % 64 == 0 and K >= 1536 and K % 256 == 0:
+            ntiles_64_b = batch * (M // 64) * nn_64
+            if 48 <= ntiles_64_b <= 68:
+                partial, locks = _get_splitk_workspace(
+                    A.device, ntiles_64_b * 2 * 64 * 64, ntiles_64_b
+                )
+                _bmm_int8_tle_des_sk3_s1_64_kernel[(ntiles_64_b, 3)](
+                    A,
+                    B,
+                    A_scale,
+                    B_scale,
+                    out,
+                    partial,
+                    locks,
+                    M,
+                    N,
+                    K,
+                    num_warps=4,
+                    num_stages=1,
+                    pipeline="basic",
+                    scenario="mla",
+                    enable_fp_fusion=False,
+                )
+                return out
+        if batch > 1 and M % 128 == 0 and K >= 768 and K % 128 == 0:
+            nm_128 = M // 128
+            tiles_in_b = nm_128 * nn_64
+            ntiles_b = batch * tiles_in_b
+            if 24 <= ntiles_b <= 34:
+                partial, locks = _get_splitk_workspace(
+                    A.device, ntiles_b * 2 * 128 * 64, ntiles_b
+                )
+                _bmm_int8_tle_des_sk3_kernel[(tiles_in_b, batch, 3)](
+                    A,
+                    B,
+                    A_scale,
+                    B_scale,
+                    out,
+                    partial,
+                    locks,
+                    M,
+                    N,
+                    K,
+                    128,
+                    64,
+                    128,
+                    2,
+                    2,
+                    True,
+                    True,
+                    2,
+                    num_warps=4,
+                    num_stages=1,
+                    pipeline="basic",
+                    scenario="mla",
+                    enable_fp_fusion=False,
+                )
+                return out
+        if batch == 1 and M % 64 == 0 and K >= 512 and K % 256 == 0:
+            ntiles_64 = (M // 64) * nn_64
+            if 104 < ntiles_64 <= 130:
+                _bmm_int8_tle_2x2_64x256_q_kernel[(104 + 4 * (ntiles_64 - 104),)](
+                    A,
+                    B,
+                    A_scale,
+                    B_scale,
+                    out,
+                    M,
+                    N,
+                    K,
+                    104,
+                    8,
+                    2 if K >= 1024 else 1,
+                    num_warps=4,
+                    num_stages=1,
+                    pipeline="",
+                    scenario="",
+                    enable_fp_fusion=False,
+                )
+                return out
+        if (
+            M % 128 == 0
+            and N % 128 == 0
+            and K >= 256
+            and K % 128 == 0
+            and not (batch == 1 and N == 1024 and K == 4096 and 3328 < M <= 4352)
+        ):
+            t_128 = batch * (M // 128) * (N // 128)
+            if t_128 >= 64:
+                uf_128 = 2 if K >= 512 else 1
+                if 104 < t_128 <= 130:
+                    split_mode = 1
+                    sf = 104
+                    grid_128 = 104 + 4 * (t_128 - 104)
+                    trans = low_prec_out and (batch > 1 and M == N)
+                    gm = 8 if (batch == 1 and M > N) else (2 if trans else 1)
+                elif t_128 > 208 and 1 <= t_128 % 104 <= 52:
+                    split_mode = 2
+                    sf = (t_128 // 104) * 104
+                    grid_128 = sf + 2 * (t_128 - sf)
+                    trans = low_prec_out and (N > M)
+                    gm = 2 if batch == 1 else 1
+                else:
+                    split_mode = 0
+                    sf = t_128
+                    grid_128 = t_128
+                    trans = low_prec_out and (batch > 1 or M > N)
+                    gm = 4 if batch > 1 else (1 if trans else 8)
+                if trans:
+                    a_in, b_in = B.transpose(1, 2), A.transpose(1, 2)
+                    sa_in, sb_in = B_scale, A_scale
+                    eff_m, eff_n = N, M
+                else:
+                    a_in, b_in = A, B
+                    sa_in, sb_in = A_scale, B_scale
+                    eff_m, eff_n = M, N
+                _bmm_int8_tle_2x2_128_kernel[(grid_128,)](
+                    a_in,
+                    b_in,
+                    sa_in,
+                    sb_in,
+                    out,
+                    eff_m,
+                    eff_n,
+                    K,
+                    sf,
+                    gm,
+                    split_mode,
+                    batch > 1,
+                    trans,
+                    uf_128,
+                    num_warps=4,
+                    num_stages=1,
+                    pipeline="basic",
+                    scenario="mla",
+                    enable_fp_fusion=False,
+                )
+                return out
     tle_cfg = _select_tle_config(batch, M, N, K, low_prec_out) if tle_aligned else None
     if tle_cfg is not None:
         launched = _launch_tle_slice(
@@ -1481,7 +2926,7 @@ def _run_c550_fast(
 
     if N >= 1024 and K >= 1024 and M >= 4096 and low_prec_out:
         bm, bn, bk, warps, iglp = 256, 256, 64, 8, 2
-    elif N >= 1024 and K >= 1024 and M >= 1536:
+    elif N >= 1024 and K >= 1024 and M >= 1536 and low_prec_out:
         bm, bn, bk, warps, iglp = 256, 128, 64, 8, 4
     elif M >= 128 and N >= 128 and K >= 128:
         bm, bn, bk, warps, iglp = 128, 128, 128, 8, 4
