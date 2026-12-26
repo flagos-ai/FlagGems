@@ -34,6 +34,16 @@ cat_backward:
     - [8192, 64]
   shape_desc: backward input shape
 
+aminmax_backward:
+  # Global, tail, square and batched reductions exercise both fused gradients.
+  shapes:
+    - [4096]
+    - [65, 129]
+    - [256, 512]
+    - [1024, 1024]
+    - [64, 512, 64]
+  shape_desc: M, N
+
 # The generic benchmark/core_shapes.yaml has dedicated atan_backward cases.
 # This platform file replaces that file wholesale, so without an explicit
 # entry the benchmark falls back to the generic ``Benchmark`` class shapes and

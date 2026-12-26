@@ -401,7 +401,7 @@ def _shape_stride(t):
     return shp, std
 
 
-def _aminmax(self):
+def _aminmax_into(self, o_min, o_max):
     n = self.numel()
     if n == 0:
         raise RuntimeError(_EMPTY_MSG)
@@ -410,8 +410,6 @@ def _aminmax(self):
     if kind < 0:
         raise NotImplementedError("_aminmax: unsupported dtype %r" % (dt,))
     dev = self.device
-    o_min = torch.empty((), dtype=dt, device=dev)
-    o_max = torch.empty((), dtype=dt, device=dev)
     if self.is_contiguous():
         if n <= _ONESHOT_MAX:
             blk = _oneshot_block(n)
@@ -486,3 +484,37 @@ def _aminmax(self):
             num_warps=4,
         )
     return o_min, o_max
+
+
+def _aminmax(self):
+    dt = self.dtype
+    dev = self.device
+    o_min = torch.empty((), dtype=dt, device=dev)
+    o_max = torch.empty((), dtype=dt, device=dev)
+    return _aminmax_into(self, o_min, o_max)
+
+
+def _aminmax_out(self, *, out0, out1):
+    """``aten::_aminmax.out``.
+
+    The shared whole-tensor kernel pairs a min and a max reduction over the
+    same tile; this XPU miscompiles that form so the max side returns its +inf
+    identity for partial tiles. It reproduces both with masked +-inf fills and
+    with a real-lane neutral value. The reduce-all kernels above are verified
+    on this backend, so the ``.out`` form reduces into the caller's tensors
+    with the same pipeline (keeping the alias contract).
+    """
+    dt = self.dtype
+    dev = self.device
+    for o in (out0, out1):
+        if o.dtype != dt:
+            raise RuntimeError(
+                f"Expected out tensor to have dtype {dt}, but got {o.dtype} instead"
+            )
+        if o.device != dev:
+            raise RuntimeError(
+                f"Expected out tensor to have device {dev}, but got {o.device} instead"
+            )
+        if o.shape != torch.Size([]):
+            o.resize_(())
+    return _aminmax_into(self, out0, out1)

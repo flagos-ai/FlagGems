@@ -161,10 +161,12 @@ def test_accuracy_aminmax_no_dim(shape, dtype):
 # ---------------------------------------------------------------------------
 # aten::_aminmax / aten::_aminmax.out
 #
-# The operator ids stay `_aminmax` / `_aminmax_out`, but pytest refuses to build a
-# marker from an attribute starting with an underscore, so the markers are spelled
-# `underscore_aminmax` / `underscore_aminmax_out`. The earlier approach of
-# registering the names on pytest's private MarkGenerator has been dropped.
+# The operator ids stay `_aminmax` / `_aminmax_out`. Pytest refuses to build a
+# marker from an attribute starting with an underscore: `_aminmax` would strip to
+# `aminmax`, which collides with the separate `aminmax` operator, so its marker is
+# `underscore_aminmax`; `_aminmax_out` strips to the non-colliding `aminmax_out`.
+# The earlier approach of registering names on pytest's private MarkGenerator has
+# been dropped.
 # ---------------------------------------------------------------------------
 
 # Shapes for the whole-tensor _aminmax reduction.
@@ -245,7 +247,7 @@ def test__aminmax_scalar():
     utils.gems_assert_equal(res_max.detach(), ref_max.detach())
 
 
-@pytest.mark.underscore_aminmax_out
+@pytest.mark.aminmax_out
 @pytest.mark.parametrize("shape", UNDERSCORE_AMINMAX_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test__aminmax_out(shape, dtype):
@@ -343,7 +345,7 @@ def test_underscore_aminmax_non_contiguous(view):
     utils.gems_assert_equal(res_max.detach(), ref_max.detach())
 
 
-@pytest.mark.underscore_aminmax_out
+@pytest.mark.aminmax_out
 def test_underscore_aminmax_out_resizes_and_aliases():
     """Mis-shaped outputs are resized to scalars and the caller's objects returned."""
     inp = torch.randn(64, dtype=torch.float32, device=flag_gems.device)
@@ -359,13 +361,18 @@ def test_underscore_aminmax_out_resizes_and_aliases():
     utils.gems_assert_equal(out1, ref_max)
 
 
-@pytest.mark.underscore_aminmax_out
+@pytest.mark.aminmax_out
 @pytest.mark.parametrize("bad", ["dtype", "device"])
 def test_underscore_aminmax_out_rejects_mismatch(bad):
     """A dtype or device mismatch on the outputs raises, as in ATen."""
     inp = torch.randn(32, dtype=torch.float32, device=flag_gems.device)
     if bad == "dtype":
-        out0 = torch.empty((), dtype=torch.float64, device=flag_gems.device)
+        # Kunlunxin's device fp64 factory silently returns float32, so a
+        # float64 out would not actually mismatch there; use fp16 instead.
+        mismatch_dtype = (
+            torch.float16 if flag_gems.vendor_name == "kunlunxin" else torch.float64
+        )
+        out0 = torch.empty((), dtype=mismatch_dtype, device=flag_gems.device)
         out1 = torch.empty((), dtype=torch.float32, device=flag_gems.device)
         match = "dtype"
     else:
@@ -424,7 +431,7 @@ def _aminmax_strided_view(base, view):
         torch.float16,
         torch.bfloat16,
         torch.float32,
-        torch.float64,
+        pytest.param(torch.float64, marks=_SKIP_FP64),
         torch.int32,
         torch.int64,
     ],
@@ -1036,12 +1043,18 @@ def test_aminmax_backward_noncontiguous_and_nan():
     min_output, max_output = flag_gems.aminmax(inp, dim=2)
     grad_min = torch.randn_like(min_output)
     grad_max = torch.randn_like(max_output)
-    ref_inp = utils.to_reference(inp.detach(), False).requires_grad_()
+    # Native KLX reductions drop NaNs; CPU preserves the PyTorch gradient contract.
+    reference_device = (
+        "cpu"
+        if flag_gems.vendor_name == "kunlunxin"
+        else utils.to_reference(inp, False).device
+    )
+    ref_inp = inp.detach().to(reference_device).requires_grad_()
     ref_min, ref_max = _aminmax_reference(ref_inp, dim=2)
     expected = torch.autograd.grad(
         (ref_min, ref_max),
         ref_inp,
-        (utils.to_reference(grad_min, False), utils.to_reference(grad_max, False)),
+        (grad_min.to(reference_device), grad_max.to(reference_device)),
     )[0]
     result = flag_gems.aminmax_backward(
         grad_min, grad_max, inp, min_output, max_output, dim=2
@@ -1094,6 +1107,13 @@ def _ascend_kernel_launches(trace_dir):
 def test_aminmax_backward_single_kernel(tmp_path):
     if flag_gems.vendor_name == "enflame":
         pytest.skip("torch.profiler reports no device_time_total for GCU kernel events")
+    if flag_gems.vendor_name == "kunlunxin":
+        # The XPU torch.profiler integration in this image records no device
+        # events for any kernel (verified with a plain pointwise add and with
+        # the vendor forward, both of which launch real kernels but show
+        # device_time_total == 0). The single-launch contract is exercised by
+        # test_aminmax_backward*; this profiler-based check cannot observe it.
+        pytest.skip("torch.profiler reports no device_time_total for XPU kernel events")
 
     inp = torch.randn((64, 512), dtype=torch.float16, device=flag_gems.device)
     min_output, max_output = flag_gems.aminmax(inp, dim=1)
