@@ -156,3 +156,40 @@ def test_accuracy_var_correction(shape, dim, correction, keepdim, dtype):
     ref_out = torch.var(ref_inp, dim=dim, correction=correction, keepdim=keepdim)
 
     _assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.var_dim
+@pytest.mark.parametrize(
+    "shape, dim",
+    [
+        ((4, 8, 4096), 1),  # non-inner, several K tiles
+        ((4, 4096, 8), 1),  # non-inner, several N tiles
+        ((4096, 4096), 0),  # non-inner, several N and K tiles
+        ((4096, 8), 1),  # inner, one tile per row, many rows
+        ((3, 40000), 1),  # inner, several N tiles
+    ],
+)
+@pytest.mark.parametrize("correction", [0, 1])
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_accuracy_var_dim_multi_tile(shape, dim, correction, keepdim):
+    inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+
+    res_out = flag_gems.var_dim(inp, dim=[dim], correction=correction, keepdim=keepdim)
+    ref_out = torch.var(ref_inp, dim=dim, correction=correction, keepdim=keepdim)
+
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.var
+def test_var_large_magnitude_no_overflow():
+    # The variance fits in float32, but count * count * delta**2 does not.
+    # Alternating signs keep the per-lane means apart until the final merge.
+    dim = 0
+    inp = torch.full((2**20, 2), 1e15, device=flag_gems.device)
+    inp[::2] = -1e15
+    ref = torch.var(inp.double(), dim=[dim]).float()
+
+    res = flag_gems.var(inp, dim=[dim])
+
+    torch.testing.assert_close(res, ref)
