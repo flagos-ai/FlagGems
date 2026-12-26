@@ -421,21 +421,21 @@ def _list_supported(seq):
     return True
 
 
-def _foreach_add_ScalarList(self, scalars, alpha=None):
+def _foreach_add_ScalarList(self, scalars):
     logger.debug("GEMS_MTHREADS _FOREACH_ADD_SCALARLIST")
 
     if not _list_supported(self):
-        return default_foreach_add_ScalarList(self, scalars, alpha)
+        return default_foreach_add_ScalarList(self, scalars)
 
     with torch_device_fn.device(
         self[0].device
         if isinstance(self, (list, tuple)) and self
         else torch.device("musa")
     ):
-        return _launch_foreach_add_ScalarList(self, scalars, alpha)
+        return _launch_foreach_add_ScalarList(self, scalars)
 
 
-def _launch_foreach_add_ScalarList(self, scalars, alpha=None):
+def _launch_foreach_add_ScalarList(self, scalars):
     tensors = self
     n = len(tensors)
     if n == 0:
@@ -456,8 +456,6 @@ def _launch_foreach_add_ScalarList(self, scalars, alpha=None):
             "_foreach_add_: expected the number of scalars to match the "
             "number of tensors"
         )
-    if alpha is not None and alpha != 1:
-        s_list = [v * alpha for v in s_list]
     for i, v in enumerate(s_list):
         if isinstance(v, torch.Tensor):
             s_list[i] = v.item()

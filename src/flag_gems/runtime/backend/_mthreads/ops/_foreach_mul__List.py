@@ -577,7 +577,7 @@ def _foreach_mul__List(self, other):
     logger.debug("GEMS_MTHREADS _FOREACH_MUL__LIST")
     _seq = self if isinstance(self, (list, tuple)) else [self]
     if any(not isinstance(t, torch.Tensor) or t.device.type != "musa" for t in _seq):
-        return default__foreach_mul__List(self)
+        return default__foreach_mul__List(self, other)
     """In-place foreach multiply; mutates every tensor of ``self``."""
     tensors = self if isinstance(self, (list, tuple)) else [self]
     count = len(tensors)
