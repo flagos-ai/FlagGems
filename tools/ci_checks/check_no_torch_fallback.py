@@ -154,11 +154,14 @@ ALLOWED_TORCH_NAMESPACES = {
 }
 # ATen-only metadata queries and view operations (no device compute).
 ALLOWED_ATEN_CALLS = {
+    "torch.ops.aten._conj",
+    "torch.ops.aten._neg_view",
     "torch.ops.aten._reshape_alias",
     "torch.ops.aten.alias",
     "torch.ops.aten.expand",
     "torch.ops.aten.expand_as",
     "torch.ops.aten.is_non_overlapping_and_dense",
+    "torch.ops.aten.slice",
     "torch.ops.aten.unfold",
     "torch.ops.aten.view",
     "torch.ops.aten.view_as",
