@@ -46,6 +46,7 @@ from typing import (
     overload,
 )
 
+import torch
 import triton
 
 try:
@@ -55,7 +56,9 @@ try:
     # pruned instead of crashing the whole tuning run.
     from triton.runtime.errors import OutOfResources as _TritonOutOfResources
 except Exception:  # pragma: no cover - older/newer triton layouts
-    _TritonOutOfResources = ()
+    _TRITON_RESOURCE_ERRORS = ()
+else:
+    _TRITON_RESOURCE_ERRORS = (_TritonOutOfResources,)
 
 try:
     # A backend compiler can reject a config for a reason that is neither
@@ -176,6 +179,7 @@ BENCHMARK_CACHE_SCHEMA_VERSION = 2
 DEFAULT_BENCHMARK_WARMUP_MS = 25
 DEFAULT_BENCHMARK_REP_MS = 100
 DEFAULT_BENCHMARK_RETRIES = 10
+DEFAULT_REPLAY_SCREEN_RETRIES = 3
 
 
 def _infer_tensor_dtypes(values: Iterable[Any]) -> Tuple[Any, ...]:
@@ -382,7 +386,7 @@ class BenchmarkCache(Cache):
         self.key: Final[Tuple[Union[int, float, str], ...]] = key
 
     def __contains__(self, config: triton.Config) -> bool:
-        return self.model.get_benchmark(self.key, config) is not None
+        return self.get(config) is not None
 
     def __getitem__(self, config: triton.Config) -> Tuple[float]:
         ret: Optional[Tuple[float, float, float]] = self.get(config)
@@ -500,6 +504,8 @@ class LibTuner(triton.runtime.Autotuner):
         flagtune_variant=None,
         flagtune_yaml_path=None,
         flagtune_dtype_resolver=None,
+        replay_refinement=None,
+        replay_retries=DEFAULT_REPLAY_SCREEN_RETRIES,
         *,
         flagtune_share_ascend_model: bool = False,
     ):
@@ -524,6 +530,8 @@ class LibTuner(triton.runtime.Autotuner):
                 the proposer when they do not already provide one.
             flagtune_dtype_resolver: Optional trusted Python callable returning
                 tensor dtypes in model identity order. YAML cannot set it.
+            replay_refinement: Optional (warmup_ms, measurement_ms) budget
+                for remeasuring close candidates in the runtime replay policy.
             flagtune_share_ascend_model: Let the 910B4 tuner try a 910C model
                 when its native model is unavailable. Defaults to false.
 
@@ -536,6 +544,28 @@ class LibTuner(triton.runtime.Autotuner):
             unadapted, preserving its Default/Expanded routes.
         """
         benchmark_retries = DEFAULT_BENCHMARK_RETRIES
+        self._replay_screen = self._replay_final = None
+        self._flagtune_provisional_launch = False
+        if replay_refinement is not None:
+            if not use_cuda_graph or do_bench is not None:
+                raise ValueError(
+                    "replay refinement requires the standard replay benchmarker"
+                )
+            benchmark_retries = replay_retries
+            self._replay_screen = resolve_benchmarker(
+                BenchmarkMode.REPLAY,
+                warmup_ms=warmup,
+                measurement_ms=rep,
+                n_retries=replay_retries,
+            )
+            final_warmup, final_rep = replay_refinement
+            self._replay_final = resolve_benchmarker(
+                BenchmarkMode.REPLAY,
+                warmup_ms=final_warmup,
+                measurement_ms=final_rep,
+                n_retries=DEFAULT_BENCHMARK_RETRIES,
+            )
+            do_bench = self._replay_screen.benchmark
         ascend_graph = False
         if do_bench is None and major_version >= 3 and minor_version >= 2:
             if use_cuda_graph:
@@ -620,7 +650,10 @@ class LibTuner(triton.runtime.Autotuner):
                 prune_configs_by=prune_configs_by,
                 do_bench=do_bench,
             )
-        if ascend_graph:
+        if self._replay_screen is not None:
+            self.benchmark_protocol = self._replay_screen.protocol
+            self._benchmark_protocol = self.benchmark_protocol.cache_key()
+        elif ascend_graph:
             self.benchmark_protocol = None
             self._benchmark_protocol = (
                 "ascend_graph",
@@ -687,12 +720,61 @@ class LibTuner(triton.runtime.Autotuner):
             if mode is runtime.TuningMode.COST_MODEL:
                 intent = runtime.resolve_cost_model_intent(supports_cost_model=True)
                 base = f"{base}_{intent.value}_fallback_v2"
-        if self._benchmark_protocol[0] == "triton_do_bench":
+        identity = tuple(self._benchmark_protocol)
+        if LibTuner._uses_replay_refinement(self):
+            identity += (
+                "refine_top4_within_3pct_commit_v2",
+                *self._replay_final.protocol.cache_key(),
+            )
+        elif identity[0] == "triton_do_bench":
             return base
-        protocol_hash = hashlib.sha256(
-            repr(tuple(self._benchmark_protocol)).encode("utf-8")
-        ).hexdigest()[:12]
+        protocol_hash = hashlib.sha256(repr(identity).encode("utf-8")).hexdigest()[:12]
         return f"{base}_benchmark_{protocol_hash}"
+
+    def _uses_replay_refinement(self):
+        screen = getattr(self, "_replay_screen", None)
+        return screen is not None and self.benchmark_protocol is screen.protocol
+
+    def _refine_replay(self, best_config, timings, args, kwargs):
+        best_ms = timings[best_config][0]
+        if not math.isfinite(best_ms):
+            return best_config
+        finalists = sorted(
+            (
+                config
+                for config, samples in timings.items()
+                if samples[0] <= best_ms * 1.03
+            ),
+            key=timings.__getitem__,
+        )[:4]
+        if len(finalists) < 2:
+            return best_config
+
+        original_bench = self.do_bench
+        original_metas = getattr(self, "seen_tuned_metas", None)
+        results = {}
+        try:
+            self.do_bench = self._replay_final.benchmark
+            if original_metas is not None:
+                self.seen_tuned_metas = {}
+            for config in finalists:
+                try:
+                    samples = self._bench(*args, config=config, **kwargs)
+                    if isinstance(samples, (int, float)):
+                        samples = (samples,)
+                    if all(map(math.isfinite, samples)) and samples:
+                        results[config] = samples
+                    else:
+                        self._replay_incomplete = True
+                except (RuntimeError, *_TRITON_RESOURCE_ERRORS):
+                    self._replay_incomplete = True
+                    if getattr(self, "_flagtune_strict_benchmark", False):
+                        raise
+        finally:
+            self.do_bench = original_bench
+            if original_metas is not None:
+                self.seen_tuned_metas = original_metas
+        return min(results, key=results.__getitem__, default=best_config)
 
     def _normalize_strategy(self, strategy):
         if isinstance(strategy, str):
@@ -826,6 +908,9 @@ class LibTuner(triton.runtime.Autotuner):
                 )
             )
         key += tuple(str(dtype) for dtype in _infer_tensor_dtypes(args.values()))
+        if getattr(self, "_replay_screen", None) is not None:
+            target = triton.runtime.driver.active.get_current_target()
+            key += (target.backend, str(target.arch), target.warp_size)
         return key
 
     def get_benchmark_key(self, args):
@@ -839,6 +924,14 @@ class LibTuner(triton.runtime.Autotuner):
         """
         key = tuple(args[k] for k in self.keys if k in args)
         key += tuple(str(dtype) for dtype in _infer_tensor_dtypes(args.values()))
+        if getattr(self, "_replay_screen", None) is not None:
+            target = triton.runtime.driver.active.get_current_target()
+            key += (
+                "finite_replay_v2",
+                target.backend,
+                str(target.arch),
+                target.warp_size,
+            )
         return key + tuple(self._benchmark_protocol)
 
     @abstractmethod
@@ -1199,6 +1292,10 @@ class LibTuner(triton.runtime.Autotuner):
         self.benchmark_success_count = 0
         self.benchmark_cache_hit_count = 0
         strict_prune = getattr(self, "strict_early_config_prune", False)
+        transactional_replay = getattr(self, "_replay_screen", None) is not None
+        self._replay_incomplete = False
+        self._flagtune_provisional_launch = False
+        pending_winner = None
         # Bind this invocation before consulting its model's failure state.
         self.nargs = dict(zip(self.arg_names, args))
         retry_cost_model = False
@@ -1258,13 +1355,24 @@ class LibTuner(triton.runtime.Autotuner):
 
                 def bench(config: triton.Config) -> List[float]:
                     ret = cache.get(config)
+                    if (
+                        transactional_replay
+                        and ret is not None
+                        and not all(map(math.isfinite, ret))
+                    ):
+                        ret = None
                     if ret is None:
                         try:
                             ret = self._bench(*args, config=config, **kwargs)
+                        except torch.OutOfMemoryError:
+                            if getattr(self, "_flagtune_strict_benchmark", False):
+                                raise
+                            self._replay_incomplete = True
+                            ret = (float("inf"),) * 3
                         except (
                             RuntimeError,
-                            _TritonOutOfResources,
                             _TritonError,
+                            *_TRITON_RESOURCE_ERRORS,
                         ) as e:
                             if getattr(self, "_flagtune_strict_benchmark", False):
                                 raise
@@ -1288,9 +1396,13 @@ class LibTuner(triton.runtime.Autotuner):
                         # SQLPersistantModel.put_benchmark and other consumers.
                         if isinstance(ret, (int, float)):
                             ret = (ret, ret, ret)
-                        if ret and all(math.isfinite(float(value)) for value in ret):
+                        finite = bool(ret) and all(
+                            math.isfinite(float(value)) for value in ret
+                        )
+                        if finite:
                             self.benchmark_success_count += 1
-                        cache[config] = tuple(ret)
+                        if finite or not transactional_replay:
+                            cache[config] = tuple(ret)
                     else:
                         self.benchmark_cache_hit_count += 1
                     return list(ret)
@@ -1313,11 +1425,24 @@ class LibTuner(triton.runtime.Autotuner):
                         args,
                         policy_kwargs,
                     )
+                if not bypass_config_cache and self._uses_replay_refinement():
+                    best_config = self._refine_replay(
+                        best_config, timings, args, kwargs
+                    )
                 bench_end = time.time()
                 self.bench_time = bench_end - bench_start
                 config = best_config
                 if not bypass_config_cache:
-                    if self._flagtune_fallback_cache is None:
+                    if transactional_replay:
+                        selected_timing = timings.get(best_config)
+                        if selected_timing and math.isfinite(selected_timing[0]):
+                            pending_winner = self._flagtune_fallback_cache or (
+                                self.cache,
+                                config_key,
+                            )
+                        else:
+                            self._replay_incomplete = True
+                    elif self._flagtune_fallback_cache is None:
                         self.cache[config_key] = best_config
                         if not strict_prune:
                             config = self.cache[config_key]
@@ -1367,8 +1492,13 @@ class LibTuner(triton.runtime.Autotuner):
                 **kwargs,
                 **config.all_kwargs(),
             )
-        except _TritonOutOfResources:
-            if config is default_config:
+        except (torch.OutOfMemoryError, *_TRITON_RESOURCE_ERRORS) as error:
+            if isinstance(error, torch.OutOfMemoryError):
+                if not transactional_replay:
+                    raise
+                self._replay_incomplete = True
+
+            if isinstance(error, _TRITON_RESOURCE_ERRORS) and config is default_config:
                 raise
 
             # The selected config exceeds a hardware limit (e.g. LDS/shared
@@ -1406,10 +1536,11 @@ class LibTuner(triton.runtime.Autotuner):
                             pruned = self.early_config_prune(
                                 self.configs, self.nargs, **kwargs
                             )
-                            if pruned:
+                            if pruned or transactional_replay:
                                 candidate_configs = pruned
                         except Exception:
-                            pass
+                            if transactional_replay:
+                                raise
 
             ret = None
             failed_kwargs = config.all_kwargs()
@@ -1427,12 +1558,23 @@ class LibTuner(triton.runtime.Autotuner):
                     config = alt
                     self.best_config = alt
                     break
-                except _TritonOutOfResources:
+                except _TRITON_RESOURCE_ERRORS:
                     continue
+                except torch.OutOfMemoryError:
+                    if not transactional_replay:
+                        raise
+                    self._replay_incomplete = True
             if ret is None:
                 if strict_prune:
                     raise cost_model.NoLegalConfigError(self.__name__)
                 raise
+            if transactional_replay and has_cached_config:
+                pending_winner = (self.cache, config_key)
+        if transactional_replay:
+            self._flagtune_provisional_launch = self._replay_incomplete
+            if pending_winner is not None and not self._replay_incomplete:
+                winner_cache, winner_key = pending_winner
+                winner_cache[winner_key] = config
         return ret
 
 
@@ -1611,6 +1753,7 @@ def libtuner(
     flagtune_yaml_path=None,
     flagtune_pre_hook=None,
     flagtune_dtype_resolver=None,
+    replay_refinement=None,
     disable_aabs=False,
     *,
     flagtune_share_ascend_model: bool = False,
@@ -1668,6 +1811,16 @@ def libtuner(
 
     def decorator(fn):
         """Construct the selected policy class around a Triton JIT kernel."""
+        replay_options = {}
+        if replay_refinement is not None:
+            replay_options = {
+                "replay_refinement": replay_refinement,
+                "replay_retries": (
+                    DEFAULT_REPLAY_SCREEN_RETRIES
+                    if benchmark_retries is None
+                    else benchmark_retries
+                ),
+            }
         model_sharing = (
             {"flagtune_share_ascend_model": True} if flagtune_share_ascend_model else {}
         )
@@ -1694,6 +1847,7 @@ def libtuner(
             flagtune_op_id=flagtune_op_id,
             flagtune_variant=flagtune_variant,
             flagtune_dtype_resolver=flagtune_dtype_resolver,
+            **replay_options,
             **model_sharing,
         )
         tuner.disable_aabs = disable_aabs
@@ -1703,13 +1857,17 @@ def libtuner(
 
 
 class LibEntry(triton.KernelInterface):
+    _cache_miss_fallback = None
+
     def __init__(
         self,
         fn,
         *,
         cache_binding=False,
+        cache_miss_fallback=None,
     ):
         self.fn = fn
+        self._cache_miss_fallback = cache_miss_fallback
         self.arg_names = fn.arg_names
         self.divisibility = 16
         self.kernel_cache = tuple(dict() for _ in range(DEVICE_COUNT))
@@ -1891,6 +2049,8 @@ class LibEntry(triton.KernelInterface):
                     return "u1"
                 if arg_type is float:
                     return arg_type
+                if isinstance(arg, triton.language.constexpr):
+                    return (arg_type, type(arg.value), arg.value)
                 descriptor_key = _descriptor_cache_key(arg)
                 if descriptor_key is not arg:
                     return type(descriptor_key)
@@ -1940,7 +2100,7 @@ class LibEntry(triton.KernelInterface):
     def _first_run(self, *args, **kwargs):
         try:
             return self._first_run_once(*args, **kwargs)
-        except _TritonOutOfResources:
+        except _TRITON_RESOURCE_ERRORS:
             # A fixed-config kernel has no tuner to fall back on when it exceeds
             # shared memory (e.g. RDNA's 64KB LDS). num_stages only sets the
             # software-pipelining depth, not the result, so retry shallower.
@@ -1950,7 +2110,7 @@ class LibEntry(triton.KernelInterface):
             for s in range(stages - 1, 0, -1):
                 try:
                     return self._first_run_once(*args, **{**kwargs, "num_stages": s})
-                except _TritonOutOfResources:
+                except _TRITON_RESOURCE_ERRORS:
                     continue
             raise
 
@@ -2074,6 +2234,10 @@ class LibEntry(triton.KernelInterface):
             with self.lock:
                 if entry_key in cache:
                     break
+                if self._cache_miss_fallback is not None:
+                    result = self._cache_miss_fallback(self, args, kwargs)
+                    if result is not None:
+                        return result
                 kernel = self._first_run(*args, **kwargs)
                 fn = self.fn
                 # collect constexpr arguments for grid computation
@@ -2081,8 +2245,12 @@ class LibEntry(triton.KernelInterface):
                 tune_constexprs = {}
                 heur_constexprs = {}
                 launch_pre_hooks = []
+                provisional = False
                 while not isinstance(fn, triton.runtime.JITFunction):
                     if isinstance(fn, triton.runtime.Autotuner):
+                        provisional |= getattr(
+                            fn, "_flagtune_provisional_launch", False
+                        )
                         config = fn.best_config
                         constexprs["num_warps"] = config.num_warps
                         constexprs["num_stages"] = config.num_stages
@@ -2113,13 +2281,14 @@ class LibEntry(triton.KernelInterface):
                         and (p.default is not inspect._empty)
                     ):
                         constexprs[p.name] = p.default
-                cache[entry_key] = (
-                    kernel,
-                    constexprs,
-                    tune_constexprs,
-                    heur_constexprs,
-                    tuple(launch_pre_hooks),
-                )
+                if not provisional:
+                    cache[entry_key] = (
+                        kernel,
+                        constexprs,
+                        tune_constexprs,
+                        heur_constexprs,
+                        tuple(launch_pre_hooks),
+                    )
             return kernel, constexprs
 
         (
@@ -2368,14 +2537,17 @@ def clear_libentry_dispatch_cache(entry: "LibEntry") -> None:
         plans.clear()
 
 
-def libentry(*, cache_binding=False):
+def libentry(*, cache_binding=False, cache_miss_fallback=None):
     """Decorate a kernel, optionally caching warm-launch argument binding.
 
     Disabled by default. Cold launches and unsupported arguments use the
-    ordinary LibEntry path. The optimization is independent of the backend.
+    ordinary LibEntry path. A miss callback may handle a launch without
+    populating the cache.
     """
 
     def decorator(fn):
-        return LibEntry(fn, cache_binding=cache_binding)
+        return LibEntry(
+            fn, cache_binding=cache_binding, cache_miss_fallback=cache_miss_fallback
+        )
 
     return decorator
