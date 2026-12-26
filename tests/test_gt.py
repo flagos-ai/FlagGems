@@ -87,13 +87,12 @@ def test_gt_native_nondifferentiability(dtype, shape, strided, operand):
 def test_gt_scalar_rounding_no_grad(dtype):
     x = torch.tensor([1.0], device=flag_gems.device, dtype=dtype, requires_grad=True)
     threshold = 0.9999
-    # Ascend compares the unrounded Python scalar in FP32. Use ATen's
-    # wrapped-number semantics at the input precision for this boundary.
-    ref_x = x.cpu() if flag_gems.vendor_name == "ascend" else utils.to_reference(x)
-    ref = torch.gt(ref_x, threshold)
+    # CPU ATen compares the wrapped scalar after rounding it to x.dtype.
+    ref = torch.gt(x.detach().cpu(), threshold)
     for fn in (flag_gems.gt, flag_gems.gt_scalar):
         out = fn(x, threshold)
-        utils.gems_assert_equal(out, ref)
+        assert out.device == x.device
+        utils.gems_assert_equal(out.cpu(), ref)
         assert out.grad_fn is None and not out.requires_grad
 
 

@@ -115,6 +115,10 @@ def _vector_cores(dev):
 
 def le_scalar(A, B):
     logger.debug("GEMS_ASCEND LE_SCALAR")
+    if A.dtype == torch.float64 and isinstance(B, (bool, int, float)):
+        from flag_gems.runtime.backend._ascend.compare_fp64 import compare_scalar
+
+        return compare_scalar(A, B, "le")
     n = A.numel()
     buf = torch.empty(n, dtype=torch.uint8, device=A.device)
     if n == 0:

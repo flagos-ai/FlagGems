@@ -457,8 +457,8 @@ def softmax_backward_split_reduce_kernel(
     BLOCK: tl.constexpr,
 ):
     """Partial ``sum_n out*grad`` for one contiguous slice of one row."""
-    pid_m = ext.program_id(0)
-    pid_s = ext.program_id(1)
+    pid_m = ext.program_id(1)
+    pid_s = ext.program_id(0)
     cols = pid_s * BLOCK + tl.arange(0, BLOCK)
     base = pid_m.to(tl.int64) * N
     if EVEN:
@@ -489,8 +489,8 @@ def softmax_backward_split_apply_kernel(
     BLOCK: tl.constexpr,
 ):
     """Fold the per-slice partials in one vector load, then apply the gradient."""
-    pid_m = ext.program_id(0)
-    pid_b = ext.program_id(1)
+    pid_m = ext.program_id(1)
+    pid_b = ext.program_id(0)
     splits = tl.arange(0, PADDED_SPLITS)
     partial = tl.load(
         partial_ptr + pid_m * SPLITS + splits, mask=splits < SPLITS, other=0.0
@@ -608,9 +608,11 @@ def softmax_backward_split(out, out_grad, in_grad, M, N, num_sms):
         _SOFTMAX_BACKWARD_SPLIT_BLOCK,
         triton.next_power_of_2(triton.cdiv(N, per_row)),
     )
+    # Bound register pressure and keep large slice counts on grid X.
+    block = min(block, 32768)
     splits = triton.cdiv(N, block)
     partial = torch.empty((M, splits), dtype=torch.float32, device=out.device)
-    softmax_backward_split_reduce_kernel[(M, splits)](
+    softmax_backward_split_reduce_kernel[(splits, M)](
         out,
         out_grad,
         partial,
@@ -621,7 +623,7 @@ def softmax_backward_split(out, out_grad, in_grad, M, N, num_sms):
         num_warps=_softmax_backward_num_warps(block),
     )
     softmax_backward_split_apply_kernel[
-        (M, triton.cdiv(N, _SOFTMAX_BACKWARD_APPLY_BLOCK))
+        (triton.cdiv(N, _SOFTMAX_BACKWARD_APPLY_BLOCK), M)
     ](
         out,
         out_grad,

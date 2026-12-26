@@ -714,20 +714,26 @@ def _fill_config(n_elements):
     return 16384, 4, 48
 
 
-def max_backward(grad_output, self, result, indices, dim):
-    """Gradient of ``torch.max(self, dim, keepdim)`` with respect to ``self``.
+def max_backward(grad_output, self, result, indices=None, dim=None):
+    """Gradient of ``torch.max`` for both the full and the dim overloads.
 
-    ``grad_output`` holds the upstream gradient of the values output (already
-    squeezed when the forward used ``keepdim=True``) and ``indices`` the int64
-    argmax positions saved by the forward pass, so the result is exactly ATen's
-    ``zeros_like(self).scatter_(dim, indices, grad_output)``: ties follow the
-    single index the forward selected and a negative ``dim`` is normalized.
-    ``result`` belongs to the ATen signature but the backward math never needs it.
+    ``dim is None`` routes to :func:`evenly_distribute_backward`, the full
+    reduction formula. Otherwise ``grad_output`` holds the upstream gradient of
+    the values output (already squeezed when the forward used ``keepdim=True``)
+    and ``indices`` the int64 argmax positions saved by the forward pass, so the
+    result is exactly ATen's ``zeros_like(self).scatter_(dim, indices,
+    grad_output)``: ties follow the single index the forward selected and a
+    negative ``dim`` is normalized. ``result`` belongs to the ATen signature but
+    the backward math never needs it.
 
     Inputs above the int32 offset range, and float64 inputs, keep the generic
     implementation; those shapes are beyond what GCU400 runs anyway.
     """
     logger.debug("GEMS_ENFLAME_GCU400 MAX_BACKWARD")
+    if dim is None:
+        return evenly_distribute_backward(grad_output, self, result)
+    if indices is None:
+        raise ValueError("max_backward requires indices when dim is specified")
     outer, reduction, inner = _backward_geometry(self, dim)
     if self.numel() == 0:
         return torch.empty(self.shape, dtype=self.dtype, device=self.device)
