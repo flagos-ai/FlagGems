@@ -72,7 +72,6 @@
 - exponential_backward_
 - fake_quantize_learnable_per_channel_affine
 - fake_quantize_learnable_per_channel_affine_backward
-- fake_quantize_learnable_per_tensor_affine
 - fake_quantize_learnable_per_tensor_affine_backward
 - fake_quantize_per_tensor_affine_cachemask_tensor_qparams
 - fill_backward
