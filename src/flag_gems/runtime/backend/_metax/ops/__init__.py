@@ -1,3 +1,4 @@
+from . import quant_gemm as _quant_gemm  # noqa: F401
 from ._conj import _conj
 from ._nested_view_from_buffer_copy import _nested_view_from_buffer_copy
 from ._thnn_fused_lstm_cell_backward_impl import _thnn_fused_lstm_cell_backward_impl

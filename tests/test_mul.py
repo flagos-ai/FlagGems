@@ -327,6 +327,43 @@ def test_mul_tensor_scalar_inplace_tuning(dtype, scalar, monkeypatch):
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
+@pytest.mark.mul_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("alias", ["inplace", "out_left", "out_right", "separate"])
+def test_mul_broadcast_alias_tuning(dtype, alias, monkeypatch):
+    """Fresh tuning must preserve aliased inputs and apply the multiply once."""
+    libentry = importlib.import_module("flag_gems.utils.libentry")
+    mul_ops = importlib.import_module("flag_gems.ops.mul")
+
+    inp = torch.ones((128, 257), dtype=dtype, device=flag_gems.device)
+    other = torch.full((128, 1), 0.99, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.clone(), True)
+    ref_other = utils.to_reference(other, True)
+    ref_out = ref_inp * ref_other
+
+    # Bypass both in-memory dispatch and persisted timings from earlier tests.
+    libentry.clear_libentry_dispatch_cache(mul_ops.mul_broadcast_2d_kernel)
+    monkeypatch.setattr(libentry.BenchmarkCache, "get", lambda self, config: None)
+    with mul_ops.mul_broadcast_2d_kernel.fn.use_run_mode(
+        libentry.LibTunerRunMode.FORCE_POLICY
+    ):
+        if alias == "inplace":
+            res_out = mul_ops.mul_(inp, other)
+        elif alias == "out_left":
+            res_out = mul_ops.mul(inp, other, out=inp)
+        elif alias == "out_right":
+            res_out = mul_ops.mul(other, inp, out=inp)
+        else:
+            res_out = mul_ops.mul(inp, other)
+
+    if alias != "separate":
+        assert res_out is inp
+    else:
+        utils.gems_assert_close(inp, ref_inp, dtype)
+    utils.gems_assert_close(other, ref_other, dtype)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
 @pytest.mark.mul
 @pytest.mark.mul_
 def test_mul_contiguous_alias_expanded(tmp_path):

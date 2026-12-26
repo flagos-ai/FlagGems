@@ -34,9 +34,9 @@ def eq_func(x, y):
     # fp16/bf16 exactly, but it rounds integers above 2**24 (so distinct ids
     # can compare equal) and truncates fp64 values.  Integer operands must
     # therefore stay in an integer type, and fp64 must stay in fp64.
-    if x.dtype.is_fp64() or y.dtype.is_fp64():
+    if (x.dtype.is_fp64()) | (y.dtype.is_fp64()):
         return x.to(tl.float64) == y.to(tl.float64)
-    elif x.dtype.is_floating() or y.dtype.is_floating():
+    elif (x.dtype.is_floating()) | (y.dtype.is_floating()):
         return x.to(tl.float32) == y.to(tl.float32)
     else:
         return x.to(tl.int64) == y.to(tl.int64)
@@ -64,10 +64,10 @@ def eq_func_scalar(x, y):
     # resolved at runtime and both arms are compiled: cast fp8 inputs to
     # float32 up front, because Triton cannot cast fp8 values to int64 and
     # the integer arm would fail to build for a float8 self tensor.
-    if x.dtype == tl.float8e4nv or x.dtype == tl.float8e5:
+    if (x.dtype == tl.float8e4nv) | (x.dtype == tl.float8e5):
         x = x.to(tl.float32)
-    if y.dtype.is_floating() or x.dtype.is_floating():
-        if x.dtype.is_fp64() or y.dtype.is_fp64():
+    if (y.dtype.is_floating()) | (x.dtype.is_floating()):
+        if (x.dtype.is_fp64()) | (y.dtype.is_fp64()):
             return x.to(tl.float64) == y.to(tl.float64)
         return x.to(tl.float32) == y.to(tl.float32)
     return x.to(tl.int64) == y.to(tl.int64)

@@ -434,7 +434,18 @@ def _cat_forward(
     A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
     logger.debug("GEMS CAT")
-    A = list(A)
+    tensors = tuple(A)
+    # The Autograd device registration also runs during Dynamo/AOT fake
+    # propagation. Trace the primitive reference on fake tensors only; it
+    # preserves graph semantics without reaching a device kernel launcher.
+    from torch._subclasses.fake_tensor import is_fake
+
+    if any(is_fake(tensor) for tensor in tensors):
+        from torch._refs import cat as reference_cat
+
+        with torch._C._AutoDispatchBelowAutograd():
+            return reference_cat(tensors, dim)
+    A = list(tensors)
     if _should_use_uint8_view_path(A):
         mode, payload, original_dtype = _cat_build_working_list_uint8_view(A, dim)
         if mode == "single":
