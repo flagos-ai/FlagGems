@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import collections
+import copy
 import hashlib
 import importlib
 import inspect
@@ -464,6 +466,27 @@ class LibCache(object):
 libcache = LibCache(FLAGGEMS_DB_URL)
 
 
+_MAX_LOWERED_CONFIGS = 256
+
+
+def _config_with_stages(config, num_stages):
+    """A shallow copy of ``config`` whose software pipeline has ``num_stages`` stages.
+
+    Built by copy rather than by calling ``triton.Config`` again, since vendor
+    Triton forks do not agree on its signature.  When a config mirrors the
+    stage count into an explicit ``PIPE_STAGES`` constexpr (for ``tl.range``),
+    update a copied kwargs dict to match.
+    """
+    lowered = copy.copy(config)
+    lowered.num_stages = num_stages
+    if (
+        isinstance(getattr(config, "kwargs", None), dict)
+        and "PIPE_STAGES" in config.kwargs
+    ):
+        lowered.kwargs = {**config.kwargs, "PIPE_STAGES": num_stages}
+    return lowered
+
+
 class LibTuner(triton.runtime.Autotuner):
     """`LibTuner` is the base class for `FlagGems` library autotuner.
 
@@ -664,6 +687,9 @@ class LibTuner(triton.runtime.Autotuner):
         self._flagtune_dtype_resolver = flagtune_dtype_resolver
         self._flagtune_share_ascend_model = flagtune_share_ascend_model
         self._run_mode = LibTunerRunMode.NORMAL
+        # Stage counts lowered to fit a device, by (table, config_key). Bounded
+        # in-process LRU: the persistent cache serves every device.
+        self._lowered_configs = collections.OrderedDict()
         self.config_table_name: str = self._make_config_table_name()
         self.benchmark_table_name: str = (
             f"{self.__name__}_{self.cache_key}_benchmark_v"
@@ -1224,6 +1250,7 @@ class LibTuner(triton.runtime.Autotuner):
         self._last_benchmark_args = _hold_benchmark_value(tuple(args))
         self._last_benchmark_meta = _hold_benchmark_value(dict(kwargs))
         used_cached_result = True
+        config_key = None
         mode = getattr(self, "_flagtune_mode", runtime.TuningMode.DEFAULT)
         cost_model_mode = mode is runtime.TuningMode.COST_MODEL
         has_cached_config = False
@@ -1367,7 +1394,7 @@ class LibTuner(triton.runtime.Autotuner):
                 **kwargs,
                 **config.all_kwargs(),
             )
-        except _TritonOutOfResources:
+        except _TritonOutOfResources as exc:
             if config is default_config:
                 raise
 
@@ -1411,25 +1438,119 @@ class LibTuner(triton.runtime.Autotuner):
                         except Exception:
                             pass
 
-            ret = None
-            failed_kwargs = config.all_kwargs()
-            for alt in sorted(candidate_configs, key=_cfg_size):
-                alt_kwargs = alt.all_kwargs()
-                if alt_kwargs == failed_kwargs:
-                    continue
-                try:
-                    pre_hook = (
-                        getattr(self, "shared_config_pre_hook", None) or alt.pre_hook
-                    )
-                    if pre_hook is not None:
-                        pre_hook({**self.nargs, **kwargs, **alt_kwargs})
-                    ret = self.fn.run(*args, **kwargs, **alt_kwargs)
-                    config = alt
-                    self.best_config = alt
+            def _cfg_non_stage_key(c):
+                return (
+                    tuple(
+                        sorted(
+                            (k, v)
+                            for k, v in c.all_kwargs().items()
+                            if k not in ("num_stages", "PIPE_STAGES")
+                        )
+                    ),
+                    getattr(c, "pre_hook", None),
+                )
+
+            def _launch(candidate):
+                pre_hook = (
+                    getattr(self, "shared_config_pre_hook", None) or candidate.pre_hook
+                )
+                if pre_hook is not None:
+                    pre_hook({**self.nargs, **kwargs, **candidate.all_kwargs()})
+                return self.fn.run(*args, **kwargs, **candidate.all_kwargs())
+
+            def _keep(candidate):
+                nonlocal config
+                config = candidate
+                self.best_config = candidate
+
+            # A forced policy run (offline tuning) launches declared configs
+            # only, so that what ran is one of the configs it measured.
+            may_lower = run_mode is LibTunerRunMode.NORMAL
+            lowered_cache = getattr(self, "_lowered_configs", None)
+            lowered_key = None
+            if may_lower and lowered_cache is not None:
+                eff_key = config_key
+                if eff_key is None and hasattr(self, "get_key"):
+                    all_args = {**self.nargs, **kwargs}
+                    _args = {k: v for k, v in all_args.items() if k in self.arg_names}
+                    eff_key = self.get_key(_args)
+                if eff_key is not None:
+                    lowered_key = (getattr(self, "config_table_name", None), eff_key)
+            # Each candidate on the way there costs a failed launch, so the
+            # config that fit is tried first the next time this key fails on
+            # its selected config.
+            lowered = (
+                lowered_cache.get(lowered_key)
+                if lowered_key is not None and lowered_cache is not None
+                else None
+            )
+            launched = False
+            if lowered is not None:
+                lowered_id = _cfg_non_stage_key(lowered)
+                if any(_cfg_non_stage_key(c) == lowered_id for c in candidate_configs):
+                    try:
+                        ret = _launch(lowered)
+                    except (_TritonOutOfResources, _TritonError):
+                        pass
+                    else:
+                        if hasattr(lowered_cache, "move_to_end"):
+                            lowered_cache.move_to_end(lowered_key)
+                        _keep(lowered)
+                        launched = True
+            if not launched:
+                failed_kwargs = config.all_kwargs()
+                for alt in sorted(candidate_configs, key=_cfg_size):
+                    if alt.all_kwargs() == failed_kwargs:
+                        continue
+                    try:
+                        ret = _launch(alt)
+                    except _TritonOutOfResources:
+                        continue
+                    _keep(alt)
+                    launched = True
                     break
-                except _TritonOutOfResources:
-                    continue
-            if ret is None:
+            if (
+                not launched
+                and may_lower
+                and getattr(exc, "name", None) == "shared memory"
+            ):
+                # Nothing fits as declared (float64 mm on a GPU with 99 KiB of
+                # shared memory per block). Each stage of the software pipeline
+                # holds one more copy of the tiles its loop loads, and the
+                # stage count does not change the result. Try lowering stages
+                # starting from the smallest-product tile, and fall through to
+                # remaining candidates if the smallest still exceeds shared
+                # memory (e.g. a different BLOCK_K*(BLOCK_M+BLOCK_N) trade-off)
+                # or fails to compile at fewer stages.
+                tried_lowered = set()
+                for base_cfg in sorted(
+                    candidate_configs, key=lambda c: (_cfg_size(c)[1], _cfg_size(c)[0])
+                ):
+                    base_id = _cfg_non_stage_key(base_cfg)
+                    for stages in range(_cfg_size(base_cfg)[0] - 1, 0, -1):
+                        if (base_id, stages) in tried_lowered:
+                            continue
+                        tried_lowered.add((base_id, stages))
+                        candidate = _config_with_stages(base_cfg, stages)
+                        try:
+                            ret = _launch(candidate)
+                        # Fewer stages can also be a pipeline the kernel does not
+                        # compile with, as for a kernel with a fixed stage count.
+                        except (_TritonOutOfResources, _TritonError):
+                            continue
+                        _keep(candidate)
+                        lowered = candidate
+                        launched = True
+                        break
+                    if launched:
+                        break
+                if launched and lowered_key is not None and lowered_cache is not None:
+                    lowered_cache[lowered_key] = lowered
+                    if hasattr(lowered_cache, "move_to_end"):
+                        lowered_cache.move_to_end(lowered_key)
+                        while len(lowered_cache) > _MAX_LOWERED_CONFIGS:
+                            lowered_cache.popitem(last=False)
+            if not launched:
                 if strict_prune:
                     raise cost_model.NoLegalConfigError(self.__name__)
                 raise
