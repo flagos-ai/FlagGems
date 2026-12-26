@@ -63,9 +63,9 @@ def test_addmv(M, N, scalar, dtype):
 
 @pytest.mark.addmv
 @utils.beta_zero_only
+@pytest.mark.parametrize("M, N", MN_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-def test_addmv_beta_zero_ignores_bias(dtype):
-    M, N = 17, 19
+def test_addmv_beta_zero_ignores_bias(M, N, dtype):
     mat = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
     vec = torch.randn((N,), dtype=dtype, device=flag_gems.device)
     bias = torch.full((M,), float("nan"), dtype=dtype, device=flag_gems.device)
@@ -106,9 +106,9 @@ def test_addmv_out(M, N, scalar, dtype):
 
 @pytest.mark.addmv_out
 @utils.beta_zero_only
+@pytest.mark.parametrize("M, N", MN_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-def test_addmv_out_beta_zero_ignores_bias(dtype):
-    M, N = 17, 19
+def test_addmv_out_beta_zero_ignores_bias(M, N, dtype):
     mat = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
     vec = torch.randn((N,), dtype=dtype, device=flag_gems.device)
     bias = torch.full((M,), float("nan"), dtype=dtype, device=flag_gems.device)
