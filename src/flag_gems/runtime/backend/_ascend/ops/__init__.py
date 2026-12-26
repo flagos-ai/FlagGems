@@ -454,6 +454,7 @@ from .matmuladd import matmuladd
 from .max import max, max_dim
 from .max_pool3d_with_indices_backward import max_pool3d_with_indices_backward
 from .mean import mean, mean_dim
+from .median_dim import median_dim
 from .min import min, min_dim
 from .mish import mish
 from .mish_ import mish_
@@ -1109,6 +1110,7 @@ __all__ = [
     "max_pool3d_with_indices_backward",
     "mean",
     "mean_dim",
+    "median_dim",
     "min",
     "min_dim",
     "mish",

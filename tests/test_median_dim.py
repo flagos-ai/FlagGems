@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import warnings
 
 import pytest
@@ -48,7 +49,14 @@ def _call_median_dim(inp, dim, keepdim, equal_nan=False, exact_indices=True):
             "enflame: aten::median.dim has no usable GCU kernel; the native "
             "device reference aborts the process (SIGABRT); --ref cpu covers the case"
         )
-    ref_inp = utils.to_reference(inp)
+    # Ascend aclnnMedianDim rejects reduction size 1 for bfloat16 (EZ1001).
+    use_cpu_ref = (
+        flag_gems.vendor_name == "ascend"
+        and inp.dtype == torch.bfloat16
+        and inp.ndim > 0
+        and inp.shape[dim] == 1
+    )
+    ref_inp = inp.cpu() if use_cpu_ref else utils.to_reference(inp)
     ref = torch.median(ref_inp, dim=dim, keepdim=keepdim)
 
     result = flag_gems.median_dim(inp, dim=dim, keepdim=keepdim)
@@ -265,3 +273,47 @@ def test_median_dim_named_dim_preserves_names(keepdim):
     assert result.indices.names == expected_names
     utils.gems_assert_equal(result.values.rename(None), ref.values)
     utils.gems_assert_equal(result.indices.rename(None), ref.indices)
+
+
+@pytest.mark.median_dim
+def test_median_dim_log(caplog):
+    inp = _unique_input((9, 7), 1, torch.float32)
+    with caplog.at_level(
+        logging.DEBUG, logger=utils.gems_log_logger(flag_gems.median_dim)
+    ):
+        _call_median_dim(inp, 1, False)
+    prefix = utils.gems_log_prefix(flag_gems.median_dim)
+    assert (
+        f"{prefix} MEDIAN_DIM" in caplog.text or f"{prefix} MEDIAN.DIM" in caplog.text
+    )
+
+
+@pytest.mark.median_dim
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("dim", [0, -1])
+@pytest.mark.parametrize("keepdim", KEEPDIM)
+def test_median_dim_nan_first_index_and_infinities(dtype, dim, keepdim):
+    inp = torch.tensor(
+        [
+            [1.0, float("nan"), 3.0, float("nan")],
+            [float("-inf"), -0.0, 0.0, float("inf")],
+            [float("inf"), float("inf"), float("inf"), 1.0],
+        ],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    if dim == 0:
+        inp = inp.transpose(0, 1).contiguous()
+    res = _call_median_dim(inp, dim, keepdim, equal_nan=True, exact_indices=False)
+    # Row/col 0: first NaN at index 1; row/col 1: -0.0 at index 1 preserves sign bit.
+    assert res.indices.reshape(-1)[0].item() == 1
+    zero_val = res.values.reshape(-1)[1]
+    assert bool(torch.signbit(zero_val.cpu()).item()) is True
+
+
+@pytest.mark.median_dim
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.int32])
+def test_median_dim_large_width(dtype):
+    torch.manual_seed(0)
+    inp = utils.make_range_input((4, 5000), dtype, (-100, 100))
+    _call_median_dim(inp, -1, False, exact_indices=False)
