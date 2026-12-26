@@ -249,6 +249,7 @@ def test_not_equal_strided_tensor_and_scalar():
 
 
 @pytest.mark.not_equal
+@pytest.mark.not_equal_scalar
 @pytest.mark.parametrize(
     "view",
     ["transpose", "permute", "slice", "expand", "negative_scalar", "bool_transpose"],
@@ -283,6 +284,57 @@ def test_not_equal_scalar_strided_views(view):
     # Call the scalar entry point directly: flag_gems.not_equal is overridden by
     # the Ascend backend, which would hide this kernel behind the vendor copy.
     utils.gems_assert_equal(flag_gems.not_equal_scalar(inp, scalar), expected)
+
+
+@pytest.mark.not_equal
+@pytest.mark.not_equal_scalar
+@pytest.mark.parametrize("contiguous", [True, False])
+def test_not_equal_scalar_rank_above_eight(contiguous):
+    # The strided kernel takes eight dimensions. A contiguous input needs none
+    # of them, and any other is read from a dense buffer.
+    inp = torch.randint(0, 3, (2, 2, 1, 1, 2, 1, 2, 1, 2), device=flag_gems.device)
+    if not contiguous:
+        inp = inp.transpose(0, 1)
+    expected = inp.cpu() != 1
+    utils.gems_assert_equal(flag_gems.not_equal_scalar(inp, 1), expected)
+
+
+@pytest.mark.not_equal
+@pytest.mark.not_equal_scalar
+@pytest.mark.skipif(utils.QUICK_MODE, reason="2 GiB of output")
+def test_not_equal_scalar_strided_beyond_int32():
+    # The strided kernel addresses the input in int32: with more elements than
+    # that, or with offsets from the first element that pass it, the input is
+    # read from a dense buffer. The values alternate between 0 and 7, so a
+    # read from a neighbouring element shows.
+    device_api = flag_gems.runtime.torch_device_fn
+    if not hasattr(device_api, "mem_get_info"):
+        pytest.skip("Large-index test requires a device free-memory query")
+    free, _ = device_api.mem_get_info()
+    # 1 GiB of values, 2 GiB of output and a 2 GiB dense buffer, at the most.
+    if free < 6 * 2**30:
+        pytest.skip("not enough free device memory for the int32-offset cases")
+    scalar = 7
+
+    # A (2, m) view with strides (0, 1) over 1 GiB: 2**31 + 4098 elements. From
+    # (1, m - 4098) on, the flat index passes 2**31.
+    m = 2**30 + 2049
+    base = torch.arange(m, dtype=torch.uint8, device=flag_gems.device)
+    inp = base.bitwise_and_(1).mul_(scalar).expand(2, -1)
+    out = flag_gems.not_equal_scalar(inp, scalar)
+    edge = m - 4098
+    utils.gems_assert_equal(out[1, :4], inp[1, :4].cpu() != scalar)
+    utils.gems_assert_equal(out[1, edge:], inp[1, edge:].cpu() != scalar)
+    del out, inp, base
+
+    # Every other element of a 2 GiB tensor: from element 2**30 on, the offset
+    # from the first element passes 2**31.
+    base = torch.arange(2**31 + 2**20, dtype=torch.uint8, device=flag_gems.device)
+    inp = base.bitwise_and_(1).mul_(scalar)[::2]
+    out = flag_gems.not_equal_scalar(inp, scalar)
+    edge = 2**30
+    utils.gems_assert_equal(out[:4], inp[:4].cpu() != scalar)
+    utils.gems_assert_equal(out[edge:], inp[edge:].cpu() != scalar)
 
 
 @pytest.mark.not_equal
