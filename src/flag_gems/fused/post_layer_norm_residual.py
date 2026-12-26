@@ -57,10 +57,16 @@ def post_layer_norm_residual_one_pass_kernel(
     offsets = row_offsets[:, None] * N + col_offsets
 
     input = tl.load(input_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-    mean = tl.sum(input, axis=1) / N
+    mean = tl.sum(input / N, axis=1)
     centered = tl.where(mask, input - mean[:, None], 0.0)
     variance = tl.sum(centered * centered, axis=1) / N
-    rstd = tl.math.rsqrt(variance + eps)
+    is_inf = variance == float("inf")
+    row_scale = tl.where(is_inf, tl.max(tl.abs(centered), axis=1), 1.0)
+    row_scale_safe = tl.where(row_scale > 0.0, row_scale, 1.0)
+    c_scaled = tl.where(is_inf[:, None], centered / row_scale_safe[:, None], centered)
+    var_eff = tl.where(is_inf, tl.sum(c_scaled * c_scaled, axis=1) / N, variance)
+    rstd_eff = tl.math.rsqrt(var_eff + tl.where(is_inf, 0.0, eps))
+    rstd = tl.where(is_inf, rstd_eff / row_scale_safe, rstd_eff)
 
     if SAVE_STATS:
         stats_offsets = row_offsets[:, None]
@@ -72,7 +78,7 @@ def post_layer_norm_residual_one_pass_kernel(
     bias = tl.load(bias_ptr + col_offsets, mask=col_mask, other=0.0)
     residual = tl.load(residual_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
 
-    output = centered * rstd[:, None] * weight + bias + residual
+    output = c_scaled * rstd_eff[:, None] * weight + bias + residual
     tl.store(output_ptr + offsets, output, mask=mask)
 
 
@@ -127,11 +133,35 @@ def post_layer_norm_residual_loop_kernel(
         partial_mean = new_mean
         count += mask.to(tl.int32)
 
-    mean = tl.sum(partial_mean * count) / N
+    mean = tl.sum(partial_mean * (count / N))
     variance = (
         tl.sum(partial_m2 + count * (partial_mean - mean) * (partial_mean - mean)) / N
     )
-    rstd = tl.math.rsqrt(variance + eps)
+    row_scale = 1.0
+    rstd_eff = 0.0
+    if variance == float("inf"):
+        row_scale = 0.0
+        for step in range(0, num_steps):
+            col_offsets = step * TILE_N + tl.arange(0, TILE_N)
+            mask = col_offsets < N
+            inp = tl.load(input_ptr + pid * N + col_offsets, mask=mask, other=0.0).to(
+                tl.float32
+            )
+            diff = tl.where(mask, tl.abs(inp - mean), 0.0)
+            row_scale = tl.maximum(row_scale, tl.max(diff, axis=0))
+        acc_scaled = tl.zeros((TILE_N,), dtype=tl.float32)
+        for step in range(0, num_steps):
+            col_offsets = step * TILE_N + tl.arange(0, TILE_N)
+            mask = col_offsets < N
+            inp = tl.load(input_ptr + pid * N + col_offsets, mask=mask, other=0.0).to(
+                tl.float32
+            )
+            c = tl.where(mask, (inp - mean) / row_scale, 0.0)
+            acc_scaled += c * c
+        rstd_eff = tl.math.rsqrt(tl.sum(acc_scaled) / N)
+        rstd = rstd_eff / row_scale
+    else:
+        rstd = tl.math.rsqrt(variance + eps)
     if SAVE_STATS:
         tl.store(mean_ptr + pid, mean)
         tl.store(rstd_ptr + pid, rstd)
@@ -154,7 +184,11 @@ def post_layer_norm_residual_loop_kernel(
         ).to(tl.float32)
         weight = tl.load(weight_ptr + col_offsets, mask=mask, other=0.0)
         bias = tl.load(bias_ptr + col_offsets, mask=mask, other=0.0)
-        output = weight * (input - mean) * rstd + bias + residual
+        if variance == float("inf"):
+            normed = ((input - mean) / row_scale) * rstd_eff
+        else:
+            normed = (input - mean) * rstd
+        output = weight * normed + bias + residual
         tl.store(output_ptr + pid * N + col_offsets, output, mask=mask)
 
     for start_n in range(TILE_N, N, TILE_N):
@@ -167,7 +201,11 @@ def post_layer_norm_residual_loop_kernel(
         ).to(tl.float32)
         weight = tl.load(weight_ptr + col_offsets)
         bias = tl.load(bias_ptr + col_offsets)
-        output = weight * (input - mean) * rstd + bias + residual
+        if variance == float("inf"):
+            normed = ((input - mean) / row_scale) * rstd_eff
+        else:
+            normed = (input - mean) * rstd
+        output = weight * normed + bias + residual
         tl.store(output_ptr + pid * N + col_offsets, output)
 
 
