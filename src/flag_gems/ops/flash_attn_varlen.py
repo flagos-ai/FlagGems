@@ -2,6 +2,11 @@ import torch
 import triton
 import triton.language as tl
 
+from .flash_attn_varlen_spec import (
+    _flash_attn_varlen_reference,
+    flash_attn_varlen_fun_impl,
+)
+
 
 @triton.jit
 def flash_attn_varlen_kernel(
@@ -24,45 +29,40 @@ def flash_attn_varlen_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    # ========== 这里替换成你自己的kernel逻辑 ==========
+    # Placeholder for the future native FlagTree Iluvatar kernel.
     pass
 
 
-def flash_attn_varlen(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k):
+def flash_attn_varlen_fun(
+    q,
+    k,
+    v,
+    cu_q,
+    cu_k,
+    softmax_scale,
+    num_heads,
+    max_seqlen_q,
+    max_seqlen_k,
+    causal=True,
+):
+    """Variable-length attention entry point.
+
+    Input layout is q: [total_q, num_heads, head_dim] and
+    k/v: [total_k, num_kv_heads, head_dim]. This functional reference path is
+    used until the native FlagTree kernel is implemented.
     """
-    Varlen FlashAttention for IX backend
-    Args:
-        q: [total_q, head_dim]
-        k: [total_k, head_dim]
-        v: [total_k, head_dim]
-        cu_seqlens_q: int32, [batch+1], 0 ~ total_q
-        cu_seqlens_k: int32, [batch+1], 0 ~ total_k
-        max_seqlen_q: int
-        max_seqlen_k: int
-    Returns:
-        out: [total_q, head_dim]
-    """
-    out = torch.empty_like(q)
-    batch = cu_seqlens_q.shape[0] - 1
-    grid = (batch,)
-    flash_attn_varlen_kernel[grid](
+    return _flash_attn_varlen_reference(
         q,
         k,
         v,
-        out,
-        cu_seqlens_q,
-        cu_seqlens_k,
+        cu_q,
+        cu_k,
+        softmax_scale,
+        num_heads,
         max_seqlen_q,
         max_seqlen_k,
-        q.stride(0),
-        q.stride(1),
-        k.stride(0),
-        k.stride(1),
-        v.stride(0),
-        v.stride(1),
-        out.stride(0),
-        out.stride(1),
-        BLOCK_M=64,
-        BLOCK_N=64,
+        causal,
     )
-    return out
+
+
+__all__ = ["flash_attn_varlen_fun"]
