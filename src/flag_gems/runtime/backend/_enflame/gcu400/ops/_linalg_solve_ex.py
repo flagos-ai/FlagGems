@@ -138,9 +138,10 @@ def _install_complex_matmul_shim():
 
 def _install_complex_triangular_shim():
     # torch_gcu P21 workaround: topsaten tril/triu abort the process for complex
-    # dtypes instead of raising (TOPSOP failure), and complex triangular masks
-    # appear in test input construction.  Only gcu complex calls are computed on
-    # CPU and copied back; every other call shape passes through untouched.
+    # dtypes and for tensors with more than 5 dimensions instead of raising
+    # (TOPSOP failure), and both appear in test input construction.  Only those
+    # gcu calls are computed on CPU and copied back; every other call shape
+    # passes through untouched.
     for name in ("tril", "triu"):
         current = getattr(torch, name)
         if getattr(torch, "_flaggems_gcu_shim_complex_" + name, False):
@@ -150,8 +151,8 @@ def _install_complex_triangular_shim():
             input_tensor = args[0] if args else kwargs.get("input")
             if not (
                 isinstance(input_tensor, torch.Tensor)
-                and input_tensor.is_complex()
                 and input_tensor.device.type == "gcu"
+                and (input_tensor.is_complex() or input_tensor.dim() > 5)
             ):
                 return _current(*args, **kwargs)
             out = kwargs.pop("out", None)

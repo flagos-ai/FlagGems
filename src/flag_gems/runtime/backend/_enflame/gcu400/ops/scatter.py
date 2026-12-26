@@ -21,8 +21,16 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.scatter import (
+    clear,
+    gather,
+    scalar_scatter_layout,
+    scalar_to_vector,
+    vector_to_scalar,
+)
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
+from flag_gems.utils.index_autograd import index_autograd
 from flag_gems.utils.shape_utils import (
     MemOverlap,
     has_internal_overlapping,
@@ -371,9 +379,26 @@ def _reduce_needs_fp32_upcast(dtype, reduce):
     return reduce == "multiply" and dtype == torch.float16
 
 
-def scatter(inp, dim, index, src, reduce=None):
-    logger.debug("GEMS_ENFLAME_GCU400 SCATTER")
+def _scatter_forward_impl(inp, dim, index, src, reduce=None):
+    if not -inp.ndim <= dim < inp.ndim:
+        raise IndexError("scatter dimension out of range")
+    dim %= inp.ndim
+    if index.numel():
+        if dim >= max(1, src.ndim):
+            raise IndexError("scatter dimension out of range for src")
+        if index.ndim != inp.ndim or index.ndim != src.ndim:
+            raise RuntimeError(
+                "scatter expects self, index and src to have the same rank"
+            )
+        for axis, size in enumerate(index.shape):
+            if size > src.size(axis) or (axis != dim and size > inp.size(axis)):
+                raise RuntimeError(
+                    "scatter index exceeds src or non-scatter input dimensions"
+                )
+    return _enflame_scatter_forward(inp, dim, index, src, reduce)
 
+
+def _enflame_scatter_forward(inp, dim, index, src, reduce=None):
     orig_dtype = inp.dtype
     needs_upcast = _reduce_needs_fp32_upcast(orig_dtype, reduce)
     if needs_upcast:
@@ -422,6 +447,54 @@ def scatter(inp, dim, index, src, reduce=None):
     if needs_upcast:
         out = out.to(orig_dtype)
     return out
+
+
+def _enflame_scatter_invoke(inputs, p):
+    inp, src = inputs
+    return _scatter_forward_impl(inp, p["dim"], p["index"], src)
+
+
+def _enflame_scatter_vjp(grad, inputs, p):
+    dim, index = p["dim"], p["index"]
+    dx = clear(grad, dim, index)
+    if not p["need_src"]:
+        return dx, None
+    if not p["matching_shape"]:
+        raise RuntimeError("scatter backward requires src.shape == index.shape")
+    return dx, gather(grad, dim, index)
+
+
+def _no_prepare(inputs, p, slots):
+    return None
+
+
+def _scatter_autograd(inputs, p):
+    x, src = inputs
+    index = p["index"]
+    scalar = scalar_scatter_layout(x, src, index)
+    if scalar:
+        if p["dim"] not in (-1, 0):
+            raise IndexError("dimension out of range for scalar scatter")
+        p["index"] = scalar_to_vector(index)
+        inputs = tuple(scalar_to_vector(t) for t in inputs)
+    p["need_src"] = src.requires_grad
+    p["matching_shape"] = src.shape == index.shape or (scalar and src.ndim == 0)
+    result = index_autograd(
+        inputs,
+        p,
+        _enflame_scatter_invoke,
+        _no_prepare,
+        _enflame_scatter_vjp,
+        save_inputs=False,
+    )
+    return vector_to_scalar(result) if scalar and x.ndim == 0 else result
+
+
+def scatter(inp, dim, index, src, reduce=None):
+    logger.debug("GEMS_ENFLAME_GCU400 SCATTER")
+    if reduce is not None or not isinstance(src, torch.Tensor):
+        return _scatter_forward_impl(inp, dim, index, src, reduce)
+    return _scatter_autograd([inp, src], {"dim": dim, "index": index})
 
 
 def scatter_(inp, dim, index, src, reduce=None):

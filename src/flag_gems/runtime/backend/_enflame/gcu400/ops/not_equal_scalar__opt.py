@@ -58,14 +58,19 @@ _GRID_LIMIT = 65535
 )
 @triton.jit
 def _not_equal_func_scalar(x, y):
-    # Match ATen TensorIterator promotion: a floating self rounds the scalar
-    # to its own dtype (float16 0.1 -> 0.0999755859375), while an integer self
-    # with a float scalar compares in fp32.
-    if x.dtype.is_floating():
-        return x != y.to(x.dtype)
-    if y.dtype.is_floating():
+    if x.dtype == tl.float8e4nv:
         return x.to(tl.float32) != y.to(tl.float32)
-    return x != y.to(x.dtype)
+    elif x.dtype == tl.float8e5:
+        return x.to(tl.float32) != y.to(tl.float32)
+    elif x.dtype.is_floating():
+        # Match ATen TensorIterator promotion: a floating self rounds the scalar
+        # to its own dtype (float16 0.1 -> 0.0999755859375), while an integer self
+        # with a float scalar compares in fp32.
+        return x != y.to(x.dtype)
+    elif y.dtype.is_floating():
+        return x.to(tl.float32) != y.to(tl.float32)
+    else:
+        return x != y.to(x.dtype)
 
 
 @triton.jit(do_not_specialize=["N", "Y"])
