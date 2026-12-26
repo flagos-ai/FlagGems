@@ -102,6 +102,18 @@ INF = float("inf")
 NAN = float("nan")
 
 
+def _ones(shape, dtype, device):
+    """``torch.ones`` that also works for complex input on Kunlunxin.
+
+    P800 rejects complex fill on the device (fill.cpp:67: NOT IMPLEMENTED), so
+    the same values are built on CPU and copied over. dtype/shape/values are
+    unchanged; the operator must reject complex before using them.
+    """
+    if flag_gems.vendor_name == "kunlunxin" and dtype.is_complex:
+        return torch.ones(shape, dtype=dtype, device="cpu").to(device)
+    return torch.ones(shape, dtype=dtype, device=device)
+
+
 def _require_gems_autograd(res_out):
     """Fail on NVIDIA when the FlagGems autograd path is not the one used."""
     grad_fn_name = type(res_out.grad_fn).__name__ if res_out.grad_fn else ""
@@ -163,6 +175,27 @@ def test_logaddexp2_backward_broadcast(x_shape, y_shape, dtype):
     x = torch.randn(x_shape, dtype=dtype, device=flag_gems.device)
     y = torch.randn(y_shape, dtype=dtype, device=flag_gems.device)
     out_grad = torch.randn(out_shape, dtype=dtype, device=flag_gems.device)
+
+    ref_grad_x, ref_grad_y = _native_grads(x, y, out_grad)
+    res_grad_x, res_grad_y = _gems_grads(x, y, out_grad)
+
+    assert res_grad_x.shape == x_shape
+    assert res_grad_y.shape == y_shape
+    utils.gems_assert_close(res_grad_x, ref_grad_x, dtype)
+    utils.gems_assert_close(res_grad_y, ref_grad_y, dtype)
+
+
+@pytest.mark.logaddexp2_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_logaddexp2_backward_large_broadcast(dtype):
+    # A large broadcast axis must be reduced with a bounded runtime loop; the
+    # Kunlunxin kernel used to unroll the reduction extent at compile time.
+    if flag_gems.vendor_name != "kunlunxin":
+        pytest.skip("Kunlunxin-only regression for the reduction-extent unroll")
+    x_shape, y_shape = (1,), (1 << 20,)
+    x = torch.randn(x_shape, dtype=dtype, device=flag_gems.device)
+    y = torch.randn(y_shape, dtype=dtype, device=flag_gems.device)
+    out_grad = torch.randn(y_shape, dtype=dtype, device=flag_gems.device)
 
     ref_grad_x, ref_grad_y = _native_grads(x, y, out_grad)
     res_grad_x, res_grad_y = _gems_grads(x, y, out_grad)
@@ -328,9 +361,20 @@ def test_logaddexp2_backward_accuracy_matches_native(dtype):
 
     ref_x = x.double().requires_grad_(True)
     ref_y = y.double().requires_grad_(True)
-    exact = torch.autograd.grad(
-        torch.logaddexp2(ref_x, ref_y), (ref_x, ref_y), out_grad.double()
-    )
+    if flag_gems.vendor_name == "kunlunxin":
+        # P800 has no fp64: device .double() silently stays fp32, so the
+        # "exact" answer would only be fp32. Build it on CPU in real fp64.
+        ref_x = utils.to_reference(x).detach().clone().double().requires_grad_(True)
+        ref_y = utils.to_reference(y).detach().clone().double().requires_grad_(True)
+        exact = torch.autograd.grad(
+            torch.logaddexp2(ref_x, ref_y),
+            (ref_x, ref_y),
+            utils.to_reference(out_grad).detach().clone().double(),
+        )
+    else:
+        exact = torch.autograd.grad(
+            torch.logaddexp2(ref_x, ref_y), (ref_x, ref_y), out_grad.double()
+        )
 
     native = _native_grads(x, y, out_grad)
     gems = _gems_grads(x, y, out_grad)
@@ -352,12 +396,8 @@ def test_logaddexp2_backward_accuracy_matches_native(dtype):
 @pytest.mark.logaddexp2_backward
 @utils._SKIP_COMPLEX
 def test_logaddexp2_backward_rejects_complex():
-    x = torch.ones(
-        (4,), dtype=torch.complex64, device=flag_gems.device, requires_grad=True
-    )
-    y = torch.ones(
-        (4,), dtype=torch.float32, device=flag_gems.device, requires_grad=True
-    )
+    x = _ones((4,), torch.complex64, flag_gems.device).requires_grad_(True)
+    y = _ones((4,), torch.float32, flag_gems.device).requires_grad_(True)
     with pytest.raises(NotImplementedError, match="complex"):
         flag_gems.logaddexp2(y, x)
     with pytest.raises(NotImplementedError, match="complex"):
