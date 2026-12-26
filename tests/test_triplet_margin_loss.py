@@ -202,3 +202,60 @@ def test_triplet_margin_loss_broadcast_and_promotion():
     assert res_out.dtype == torch.float64
     assert res_out.device == anchor.device
     utils.gems_assert_close(res_out, ref_out, torch.float64, atol=1e-6)
+
+
+@pytest.mark.triplet_margin_loss
+@pytest.mark.parametrize("p", [1.0, 2.0, 3.0, float("inf"), float("-inf")])
+def test_triplet_margin_loss_noncontiguous_and_inner_broadcast(p):
+    dtype = torch.float32
+    a_t = torch.randn((32, 16), dtype=dtype, device=flag_gems.device).t()
+    p_s = torch.randn((16, 64), dtype=dtype, device=flag_gems.device)[:, ::2]
+    n_b = torch.randn((16, 1), dtype=dtype, device=flag_gems.device)
+
+    ref_a = utils.to_reference(a_t, upcast=True)
+    ref_p = utils.to_reference(p_s, upcast=True)
+    ref_n = utils.to_reference(n_b, upcast=True)
+    if flag_gems.vendor_name == "kunlunxin":
+        ref_a = ref_a.cpu().double()
+        ref_p = ref_p.cpu().double()
+        ref_n = ref_n.cpu().double()
+
+    ref_out = torch.ops.aten.triplet_margin_loss(
+        ref_a, ref_p, ref_n, 1.0, p, 1e-6, True, 0
+    )
+    res_out = flag_gems.triplet_margin_loss(a_t, p_s, n_b, 1.0, p, 1e-6, True, 0)
+    utils.gems_assert_close(res_out, ref_out, dtype, atol=1e-4)
+
+
+@pytest.mark.triplet_margin_loss
+@pytest.mark.parametrize("reduction", [0, 1, 2])
+def test_triplet_margin_loss_empty_batch_and_nan(reduction):
+    dtype = torch.float32
+    empty = torch.empty((0, 8), dtype=dtype, device=flag_gems.device)
+    ref_empty = utils.to_reference(empty, upcast=True)
+    ref_out = torch.ops.aten.triplet_margin_loss(
+        ref_empty, ref_empty, ref_empty, 1.0, 2.0, 1e-6, False, reduction
+    )
+    res_out = flag_gems.triplet_margin_loss(
+        empty, empty, empty, 1.0, 2.0, 1e-6, False, reduction
+    )
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+    anchor = torch.tensor([[float("nan"), 1.0], [1.0, 2.0]], device=flag_gems.device)
+    pos = torch.ones_like(anchor)
+    neg = torch.zeros_like(anchor)
+    for p in (1.0, 2.0, float("inf"), float("-inf")):
+        ref_nan = torch.ops.aten.triplet_margin_loss(
+            utils.to_reference(anchor, upcast=True),
+            utils.to_reference(pos, upcast=True),
+            utils.to_reference(neg, upcast=True),
+            1.0,
+            p,
+            1e-6,
+            True,
+            reduction,
+        )
+        res_nan = flag_gems.triplet_margin_loss(
+            anchor, pos, neg, 1.0, p, 1e-6, True, reduction
+        )
+        utils.gems_assert_close(res_nan, ref_nan, dtype, equal_nan=True)

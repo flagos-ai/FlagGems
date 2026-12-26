@@ -47,3 +47,25 @@ def test_unfold_copy(shape, dim, size, step, dtype):
     res_out = flag_gems.unfold_copy(inp, dimension=dim, size=size, step=step)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.unfold_copy
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_unfold_copy_noncontiguous_and_empty(dtype):
+    base_2d = torch.full((16, 16), 999.0, dtype=dtype, device=flag_gems.device)
+    base_2d[:, ::2] = torch.randn((16, 8), dtype=dtype, device=flag_gems.device)
+    base_3d = torch.randn((12, 4, 10), dtype=dtype, device=flag_gems.device)
+
+    cases = [
+        (base_2d[:, ::2], 1, 3, 2),
+        (torch.randn((12, 6), dtype=dtype, device=flag_gems.device).t(), 1, 4, 2),
+        (base_3d.permute(1, 0, 2), 1, 4, 3),
+        (base_3d.permute(1, 2, 0), 2, 5, 2),
+        (torch.empty((0, 8), dtype=dtype, device=flag_gems.device), 1, 3, 1),
+    ]
+    for inp, dim, size, step in cases:
+        ref_out = torch.unfold_copy(
+            utils.to_reference(inp), dimension=dim, size=size, step=step
+        )
+        res_out = flag_gems.unfold_copy(inp, dimension=dim, size=size, step=step)
+        utils.gems_assert_close(res_out, ref_out, dtype)

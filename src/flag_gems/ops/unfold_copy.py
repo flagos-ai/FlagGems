@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 def _unfold_copy_kernel_2d(
     input_ptr,
     output_ptr,
+    stride_0,
+    stride_1,
     B: tl.constexpr,
     D: tl.constexpr,
     L: tl.constexpr,
@@ -38,8 +40,8 @@ def _unfold_copy_kernel_2d(
     Output: (B, L, size)
     output[b, l, k] = input[b, l*step + k]
     """
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     mask = offs < numel_out
 
     # output shape: (B, L, size)
@@ -49,11 +51,9 @@ def _unfold_copy_kernel_2d(
     l_idx = tmp % L
     b_idx = tmp // L
 
-    # Compute input position
+    # Compute input position using runtime strides
     pos = l_idx * step + k
-
-    # Input is 2D with stride (D, 1)
-    input_idx = b_idx * D + pos
+    input_idx = b_idx * stride_0 + pos * stride_1
 
     val = tl.load(input_ptr + input_idx, mask=mask, other=0.0)
     tl.store(output_ptr + offs, val, mask=mask)
@@ -63,6 +63,9 @@ def _unfold_copy_kernel_2d(
 def _unfold_copy_kernel_3d_dim2(
     input_ptr,
     output_ptr,
+    stride_0,
+    stride_1,
+    stride_2,
     B: tl.constexpr,
     D: tl.constexpr,
     C: tl.constexpr,
@@ -77,8 +80,8 @@ def _unfold_copy_kernel_3d_dim2(
     Output: (B, D, L, size)
     output[b, d, l, k] = input[b, d, l*step + k]
     """
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     mask = offs < numel_out
 
     # output shape: (B, D, L, size)
@@ -90,11 +93,9 @@ def _unfold_copy_kernel_3d_dim2(
     d_idx = tmp2 % D
     b_idx = tmp2 // D
 
-    # Compute input position
+    # Compute input position using runtime strides
     pos = l_idx * step + k
-
-    # Input is 3D with stride (D*C, C, 1)
-    input_idx = b_idx * D * C + d_idx * C + pos
+    input_idx = b_idx * stride_0 + d_idx * stride_1 + pos * stride_2
 
     val = tl.load(input_ptr + input_idx, mask=mask, other=0.0)
     tl.store(output_ptr + offs, val, mask=mask)
@@ -104,6 +105,9 @@ def _unfold_copy_kernel_3d_dim2(
 def _unfold_copy_kernel_3d_dim1(
     input_ptr,
     output_ptr,
+    stride_0,
+    stride_1,
+    stride_2,
     B: tl.constexpr,
     D: tl.constexpr,
     C: tl.constexpr,
@@ -118,8 +122,8 @@ def _unfold_copy_kernel_3d_dim1(
     Output: (B, L, C, size)
     output[b, l, c, k] = input[b, l*step + k, c]
     """
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     mask = offs < numel_out
 
     # output shape: (B, L, C, size)
@@ -131,11 +135,9 @@ def _unfold_copy_kernel_3d_dim1(
     l_idx = tmp2 % L
     b_idx = tmp2 // L
 
-    # Compute input position
+    # Compute input position using runtime strides
     pos = l_idx * step + k
-
-    # Input is 3D with stride (D*C, C, 1)
-    input_idx = b_idx * D * C + pos * C + c_idx
+    input_idx = b_idx * stride_0 + pos * stride_1 + c_idx * stride_2
 
     val = tl.load(input_ptr + input_idx, mask=mask, other=0.0)
     tl.store(output_ptr + offs, val, mask=mask)
@@ -171,27 +173,36 @@ def unfold_copy(
 
     # Dispatch to specialized kernels based on input shape and dimension
     if ndim == 2 and d == 1:
+        if numel_out == 0:
+            return output
         # 2D input (B, D), unfold dim=1 -> output (B, L, size)
         B = input.shape[0]
         D = input.shape[1]
+        s0, s1 = input.stride()
         _unfold_copy_kernel_2d[grid](
-            input, output, B, D, L, size, step, numel_out, BLOCK=BLOCK
+            input, output, s0, s1, B, D, L, size, step, numel_out, BLOCK=BLOCK
         )
     elif ndim == 3 and d == 2:
+        if numel_out == 0:
+            return output
         # 3D input (B, D, C), unfold dim=2 -> output (B, D, L, size)
         B = input.shape[0]
         D = input.shape[1]
         C = input.shape[2]
+        s0, s1, s2 = input.stride()
         _unfold_copy_kernel_3d_dim2[grid](
-            input, output, B, D, C, L, size, step, numel_out, BLOCK=BLOCK
+            input, output, s0, s1, s2, B, D, C, L, size, step, numel_out, BLOCK=BLOCK
         )
     elif ndim == 3 and d == 1:
+        if numel_out == 0:
+            return output
         # 3D input (B, D, C), unfold dim=1 -> output (B, L, C, size)
         B = input.shape[0]
         D = input.shape[1]
         C = input.shape[2]
+        s0, s1, s2 = input.stride()
         _unfold_copy_kernel_3d_dim1[grid](
-            input, output, B, D, C, L, size, step, numel_out, BLOCK=BLOCK
+            input, output, s0, s1, s2, B, D, C, L, size, step, numel_out, BLOCK=BLOCK
         )
     else:
         # For unsupported cases, raise an error

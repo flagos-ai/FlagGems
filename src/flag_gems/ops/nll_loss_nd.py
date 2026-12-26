@@ -294,13 +294,13 @@ def nll_loss_nd_backward(
             total_weight=total_weight,
         )
     else:
-        grad_input = torch.zeros_like(input)
+        grad_input = torch.zeros_like(input, memory_format=torch.contiguous_format)
 
         N = input.shape[0]
         C = input.shape[1]
         S = input.numel() // (N * C)
 
-        grad_inp = grad_input.reshape(N, C, S)
+        grad_inp = grad_input.view(N, C, S)
         tgt = target.reshape(N, S)
 
         stride_in_n, stride_in_c, stride_in_s = grad_inp.stride()

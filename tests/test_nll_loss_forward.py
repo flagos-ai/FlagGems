@@ -95,3 +95,31 @@ def test_nll_loss_forward(shape, dtype, ignore_index, reduction, weight):
     )
 
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=shape[dim])
+
+
+@pytest.mark.nll_loss_forward
+@pytest.mark.parametrize("reduction", ["mean", "none", "sum"])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_nll_loss_forward_noncontiguous(dtype, reduction):
+    N, C = 16, 32
+    base_inp = torch.randn((C, N), dtype=dtype, device=flag_gems.device)
+    inp = base_inp.t()
+    base_tgt = torch.randint(0, C, (N * 2,), device=flag_gems.device)
+    base_tgt[2] = -100
+    target = base_tgt[::2]
+    base_w = torch.randn((C * 2,), dtype=dtype, device=flag_gems.device)
+    weight = base_w[::2]
+
+    ref_inp = utils.to_reference(inp, True)
+    ref_target = utils.to_reference(target)
+    ref_weight = utils.to_reference(weight, True)
+
+    ref_out = torch.nn.functional.nll_loss(
+        ref_inp, ref_target, ref_weight, reduction=reduction, ignore_index=-100
+    )
+    red_code = {"none": 0, "mean": 1, "sum": 2}[reduction]
+    res_out, _ = flag_gems.nll_loss_forward(inp, target, weight, red_code, -100)
+    reduce_dim = 1 if reduction == "none" else target.numel()
+    utils.gems_assert_close(
+        res_out, ref_out, dtype, reduce_dim=reduce_dim, equal_nan=True
+    )

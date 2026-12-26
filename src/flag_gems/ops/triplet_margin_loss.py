@@ -22,7 +22,11 @@ import triton.language as tl
 logger = logging.getLogger(__name__)
 
 _MAX_LEAD = 4
-_GROUPS = [f"g{k}{s}" for k in range(_MAX_LEAD) for s in ("s", "a", "p", "n")]
+_GROUPS = [f"g{k}{s}" for k in range(_MAX_LEAD) for s in ("s", "a", "p", "n")] + [
+    "sa_c",
+    "sp_c",
+    "sn_c",
+]
 
 _ROWS_NOS = [
     "R",
@@ -69,6 +73,9 @@ def _stats_sum(
     a_base,
     p_base,
     n_base,
+    sa_c,
+    sp_c,
+    sn_c,
     c_start,
     c_end,
     C,
@@ -82,31 +89,31 @@ def _stats_sum(
     acc_an = _new_acc(BLOCK_C, ACC64, 0)
     acc_pn = _new_acc(BLOCK_C, ACC64, 0)
     dt = acc_ap.dtype
-    cols = tl.arange(0, BLOCK_C)
+    cols = tl.arange(0, BLOCK_C).to(tl.int64)
     for c0 in range(c_start, c_end, BLOCK_C):
         cc = c0 + cols
         m = cc < C
         mm = m.to(dt)
-        av = tl.load(a_base + cc, mask=m, other=0.0).to(dt)
-        pv = tl.load(p_base + cc, mask=m, other=0.0).to(dt)
-        nv = tl.load(n_base + cc, mask=m, other=0.0).to(dt)
-        d_ap = (av - pv + eps) * mm
-        d_an = (av - nv + eps) * mm
-        d_pn = (pv - nv + eps) * mm
+        av = tl.load(a_base + cc * sa_c, mask=m, other=0.0).to(dt)
+        pv = tl.load(p_base + cc * sp_c, mask=m, other=0.0).to(dt)
+        nv = tl.load(n_base + cc * sn_c, mask=m, other=0.0).to(dt)
+        d_ap = tl.where(m, av - pv + eps, 0.0)
+        d_an = tl.where(m, av - nv + eps, 0.0)
+        d_pn = tl.where(m, pv - nv + eps, 0.0)
         acc_ap += tl.where(
             mode == 2,
             d_ap * d_ap,
-            tl.where(mode == 1, tl.abs(d_ap), (d_ap != 0.0).to(dt)),
+            tl.where(mode == 1, tl.abs(d_ap), (d_ap != 0.0).to(dt) * mm),
         )
         acc_an += tl.where(
             mode == 2,
             d_an * d_an,
-            tl.where(mode == 1, tl.abs(d_an), (d_an != 0.0).to(dt)),
+            tl.where(mode == 1, tl.abs(d_an), (d_an != 0.0).to(dt) * mm),
         )
         acc_pn += tl.where(
             mode == 2,
             d_pn * d_pn,
-            tl.where(mode == 1, tl.abs(d_pn), (d_pn != 0.0).to(dt)),
+            tl.where(mode == 1, tl.abs(d_pn), (d_pn != 0.0).to(dt) * mm),
         )
     return acc_ap, acc_an, acc_pn
 
@@ -116,6 +123,9 @@ def _stats_pow(
     a_base,
     p_base,
     n_base,
+    sa_c,
+    sp_c,
+    sn_c,
     c_start,
     c_end,
     C,
@@ -128,13 +138,13 @@ def _stats_pow(
     acc_an = tl.zeros([BLOCK_C], tl.float32)
     acc_pn = tl.zeros([BLOCK_C], tl.float32)
     zero = tl.zeros([BLOCK_C], tl.float32)
-    cols = tl.arange(0, BLOCK_C)
+    cols = tl.arange(0, BLOCK_C).to(tl.int64)
     for c0 in range(c_start, c_end, BLOCK_C):
         cc = c0 + cols
         m = cc < C
-        av = tl.load(a_base + cc, mask=m, other=0.0).to(tl.float32)
-        pv = tl.load(p_base + cc, mask=m, other=0.0).to(tl.float32)
-        nv = tl.load(n_base + cc, mask=m, other=0.0).to(tl.float32)
+        av = tl.load(a_base + cc * sa_c, mask=m, other=0.0).to(tl.float32)
+        pv = tl.load(p_base + cc * sp_c, mask=m, other=0.0).to(tl.float32)
+        nv = tl.load(n_base + cc * sn_c, mask=m, other=0.0).to(tl.float32)
         d_ap = av - pv + eps
         d_an = av - nv + eps
         d_pn = pv - nv + eps
@@ -145,10 +155,41 @@ def _stats_pow(
 
 
 @triton.jit
+def _nan_max(a, b):
+    return tl.where((a != a) | (b != b), float("nan"), tl.maximum(a, b))
+
+
+@triton.jit
+def _nan_min(a, b):
+    return tl.where((a != a) | (b != b), float("nan"), tl.minimum(a, b))
+
+
+@triton.jit
+def _nan_rmax(x):
+    has_nan = tl.sum((x != x).to(tl.int32), 0, keep_dims=True) > 0
+    return tl.where(
+        has_nan, float("nan"), tl.max(tl.where(x == x, x, 0.0), 0, keep_dims=True)
+    )
+
+
+@triton.jit
+def _nan_rmin(x):
+    has_nan = tl.sum((x != x).to(tl.int32), 0, keep_dims=True) > 0
+    return tl.where(
+        has_nan,
+        float("nan"),
+        tl.min(tl.where(x == x, x, float("inf")), 0, keep_dims=True),
+    )
+
+
+@triton.jit
 def _stats_ext(
     a_base,
     p_base,
     n_base,
+    sa_c,
+    sp_c,
+    sn_c,
     c_start,
     c_end,
     C,
@@ -160,24 +201,24 @@ def _stats_ext(
     acc_ap = _new_acc(BLOCK_C, False, MODE)
     acc_an = _new_acc(BLOCK_C, False, MODE)
     acc_pn = _new_acc(BLOCK_C, False, MODE)
-    cols = tl.arange(0, BLOCK_C)
+    cols = tl.arange(0, BLOCK_C).to(tl.int64)
     for c0 in range(c_start, c_end, BLOCK_C):
         cc = c0 + cols
         m = cc < C
-        av = tl.load(a_base + cc, mask=m, other=0.0).to(tl.float32)
-        pv = tl.load(p_base + cc, mask=m, other=0.0).to(tl.float32)
-        nv = tl.load(n_base + cc, mask=m, other=0.0).to(tl.float32)
+        av = tl.load(a_base + cc * sa_c, mask=m, other=0.0).to(tl.float32)
+        pv = tl.load(p_base + cc * sp_c, mask=m, other=0.0).to(tl.float32)
+        nv = tl.load(n_base + cc * sn_c, mask=m, other=0.0).to(tl.float32)
         a_ap = tl.abs(av - pv + eps)
         a_an = tl.abs(av - nv + eps)
         a_pn = tl.abs(pv - nv + eps)
         if MODE == 4:
-            acc_ap = tl.minimum(acc_ap, tl.where(m, a_ap, float("inf")))
-            acc_an = tl.minimum(acc_an, tl.where(m, a_an, float("inf")))
-            acc_pn = tl.minimum(acc_pn, tl.where(m, a_pn, float("inf")))
+            acc_ap = _nan_min(acc_ap, tl.where(m, a_ap, float("inf")))
+            acc_an = _nan_min(acc_an, tl.where(m, a_an, float("inf")))
+            acc_pn = _nan_min(acc_pn, tl.where(m, a_pn, float("inf")))
         else:
-            acc_ap = tl.maximum(acc_ap, a_ap)
-            acc_an = tl.maximum(acc_an, a_an)
-            acc_pn = tl.maximum(acc_pn, a_pn)
+            acc_ap = _nan_max(acc_ap, tl.where(m, a_ap, 0.0))
+            acc_an = _nan_max(acc_an, tl.where(m, a_an, 0.0))
+            acc_pn = _nan_max(acc_pn, tl.where(m, a_pn, 0.0))
     return acc_ap, acc_an, acc_pn
 
 
@@ -186,6 +227,9 @@ def _row_parts(
     a_base,
     p_base,
     n_base,
+    sa_c,
+    sp_c,
+    sn_c,
     c_start,
     c_end,
     C,
@@ -198,33 +242,90 @@ def _row_parts(
     """Per-row chunk partials (sum, or extremum for modes 3/4)."""
     if ACC64:
         acc_ap, acc_an, acc_pn = _stats_sum(
-            a_base, p_base, n_base, c_start, c_end, C, eps, mode, BLOCK_C, ACC64
+            a_base,
+            p_base,
+            n_base,
+            sa_c,
+            sp_c,
+            sn_c,
+            c_start,
+            c_end,
+            C,
+            eps,
+            mode,
+            BLOCK_C,
+            ACC64,
         )
     else:
         if mode == 5:
             acc_ap, acc_an, acc_pn = _stats_pow(
-                a_base, p_base, n_base, c_start, c_end, C, eps, pp, BLOCK_C
+                a_base,
+                p_base,
+                n_base,
+                sa_c,
+                sp_c,
+                sn_c,
+                c_start,
+                c_end,
+                C,
+                eps,
+                pp,
+                BLOCK_C,
             )
         elif mode == 3:
             acc_ap, acc_an, acc_pn = _stats_ext(
-                a_base, p_base, n_base, c_start, c_end, C, eps, 3, BLOCK_C
+                a_base,
+                p_base,
+                n_base,
+                sa_c,
+                sp_c,
+                sn_c,
+                c_start,
+                c_end,
+                C,
+                eps,
+                3,
+                BLOCK_C,
             )
         elif mode == 4:
             acc_ap, acc_an, acc_pn = _stats_ext(
-                a_base, p_base, n_base, c_start, c_end, C, eps, 4, BLOCK_C
+                a_base,
+                p_base,
+                n_base,
+                sa_c,
+                sp_c,
+                sn_c,
+                c_start,
+                c_end,
+                C,
+                eps,
+                4,
+                BLOCK_C,
             )
         else:
             acc_ap, acc_an, acc_pn = _stats_sum(
-                a_base, p_base, n_base, c_start, c_end, C, eps, mode, BLOCK_C, ACC64
+                a_base,
+                p_base,
+                n_base,
+                sa_c,
+                sp_c,
+                sn_c,
+                c_start,
+                c_end,
+                C,
+                eps,
+                mode,
+                BLOCK_C,
+                ACC64,
             )
     if mode == 3:
-        p_ap = tl.max(acc_ap, 0, keep_dims=True)
-        p_an = tl.max(acc_an, 0, keep_dims=True)
-        p_pn = tl.max(acc_pn, 0, keep_dims=True)
+        p_ap = _nan_rmax(acc_ap)
+        p_an = _nan_rmax(acc_an)
+        p_pn = _nan_rmax(acc_pn)
     elif mode == 4:
-        p_ap = tl.min(acc_ap, 0, keep_dims=True)
-        p_an = tl.min(acc_an, 0, keep_dims=True)
-        p_pn = tl.min(acc_pn, 0, keep_dims=True)
+        p_ap = _nan_rmin(acc_ap)
+        p_an = _nan_rmin(acc_an)
+        p_pn = _nan_rmin(acc_pn)
     else:
         p_ap = tl.sum(acc_ap, 0, keep_dims=True)
         p_an = tl.sum(acc_an, 0, keep_dims=True)
@@ -278,6 +379,9 @@ def _tm_rows_kernel(
     g1n,
     g2n,
     g3n,
+    sa_c,
+    sp_c,
+    sn_c,
     WRITE_ROWS: tl.constexpr,
     FINAL: tl.constexpr,
     BLOCK_C: tl.constexpr,
@@ -291,10 +395,10 @@ def _tm_rows_kernel(
     for i in range(0, RPP):
         r = r0 + i
         if r < R:
-            rem = r
-            off_a = 0
-            off_p = 0
-            off_n = 0
+            rem = r.to(tl.int64)
+            off_a = rem * 0
+            off_p = rem * 0
+            off_n = rem * 0
 
             idx = rem % g0s
             rem = rem // g0s
@@ -321,6 +425,9 @@ def _tm_rows_kernel(
                 a_ptr + off_a,
                 p_ptr + off_p,
                 n_ptr + off_n,
+                sa_c,
+                sp_c,
+                sn_c,
                 0,
                 C,
                 C,
@@ -333,8 +440,8 @@ def _tm_rows_kernel(
             d_ap = _finish(p_ap, mode, pp, ACC64)
             d_an = _finish(p_an, mode, pp, ACC64)
             d_pn = _finish(p_pn, mode, pp, ACC64)
-            d_an = tl.where(swap != 0, tl.minimum(d_an, d_pn), d_an)
-            loss = tl.maximum(margin + d_ap - d_an, 0.0)
+            d_an = tl.where(swap != 0, _nan_min(d_an, d_pn), d_an)
+            loss = _nan_max(margin + d_ap - d_an, 0.0)
             lsum += loss
             if WRITE_ROWS:
                 tl.store(o_ptr + r + one, loss.to(dt))
@@ -376,6 +483,9 @@ def _tm_cols_kernel(
     g1n,
     g2n,
     g3n,
+    sa_c,
+    sp_c,
+    sn_c,
     BLOCK_C: tl.constexpr,
     ACC64: tl.constexpr,
 ):
@@ -384,10 +494,10 @@ def _tm_cols_kernel(
     c_start = pid * chunk
     c_end = tl.minimum(c_start + chunk, C)
     for r in range(0, R):
-        rem = r
-        off_a = 0
-        off_p = 0
-        off_n = 0
+        rem = r.to(tl.int64)
+        off_a = rem * 0
+        off_p = rem * 0
+        off_n = rem * 0
 
         idx = rem % g0s
         rem = rem // g0s
@@ -414,6 +524,9 @@ def _tm_cols_kernel(
             a_ptr + off_a,
             p_ptr + off_p,
             n_ptr + off_n,
+            sa_c,
+            sp_c,
+            sn_c,
             c_start,
             c_end,
             C,
@@ -457,13 +570,13 @@ def _tm_combine_kernel(
         an = tl.load(an_ptr + base + kk, mask=mk, other=0.0)
         pn = tl.load(pn_ptr + base + kk, mask=mk, other=0.0)
         if mode == 4:
-            s_ap = tl.min(tl.where(mk, ap, float("inf")), 0, keep_dims=True)
-            s_an = tl.min(tl.where(mk, an, float("inf")), 0, keep_dims=True)
-            s_pn = tl.min(tl.where(mk, pn, float("inf")), 0, keep_dims=True)
+            s_ap = _nan_rmin(tl.where(mk, ap, float("inf")))
+            s_an = _nan_rmin(tl.where(mk, an, float("inf")))
+            s_pn = _nan_rmin(tl.where(mk, pn, float("inf")))
         elif mode == 3:
-            s_ap = tl.max(ap, 0, keep_dims=True)
-            s_an = tl.max(an, 0, keep_dims=True)
-            s_pn = tl.max(pn, 0, keep_dims=True)
+            s_ap = _nan_rmax(tl.where(mk, ap, 0.0))
+            s_an = _nan_rmax(tl.where(mk, an, 0.0))
+            s_pn = _nan_rmax(tl.where(mk, pn, 0.0))
         else:
             s_ap = tl.sum(ap, 0, keep_dims=True)
             s_an = tl.sum(an, 0, keep_dims=True)
@@ -471,8 +584,8 @@ def _tm_combine_kernel(
         d_ap = _finish(s_ap, mode, pp, ACC64)
         d_an = _finish(s_an, mode, pp, ACC64)
         d_pn = _finish(s_pn, mode, pp, ACC64)
-        d_an = tl.where(swap != 0, tl.minimum(d_an, d_pn), d_an)
-        loss = tl.maximum(margin + d_ap - d_an, 0.0)
+        d_an = tl.where(swap != 0, _nan_min(d_an, d_pn), d_an)
+        loss = _nan_max(margin + d_ap - d_an, 0.0)
         lsum += loss
         if WRITE_ROWS:
             tl.store(o_ptr + r + one, loss.to(dt))
@@ -592,22 +705,26 @@ def triplet_margin_loss(
     pval = float(p)
     mode = _mode_of(pval)
     swap_i = 1 if swap else 0
-    scale = (1.0 / R) if red == 1 else 1.0
     if acc64 and mode not in (0, 1, 2):
         raise ValueError("triplet_margin_loss: fp64 only supports p in {0,1,2}")
 
+    def _ret(t):
+        return t.to(res_dtype) if res_dtype != out_dtype else t
+
+    if R <= 0:
+        if red == 0:
+            return _ret(torch.empty(out_shape, dtype=out_dtype, device=dev))
+        if red == 1:
+            return _ret(torch.full((), float("nan"), dtype=out_dtype, device=dev))
+        return _ret(torch.zeros((), dtype=out_dtype, device=dev))
+
+    scale = (1.0 / R) if red == 1 else 1.0
     if red == 0:
         out = torch.empty(out_shape, dtype=out_dtype, device=dev)
         rows = out.reshape(-1)
     else:
         out = torch.empty((), dtype=out_dtype, device=dev)
         rows = None
-
-    def _ret(t):
-        return t.to(res_dtype) if res_dtype != out_dtype else t
-
-    if R <= 0:
-        return _ret(out)
 
     groups = _lead_groups([a, b, c], shape) if ndim >= 1 else []
     if len(groups) > _MAX_LEAD:
@@ -624,6 +741,9 @@ def triplet_margin_loss(
         ga[k] = int(strides[0])
         gp[k] = int(strides[1])
         gn[k] = int(strides[2])
+    sa_c = 0 if ndim == 0 or C <= 1 else int(a.stride(-1))
+    sp_c = 0 if ndim == 0 or C <= 1 else int(b.stride(-1))
+    sn_c = 0 if ndim == 0 or C <= 1 else int(c.stride(-1))
     gargs = [
         gs[0],
         gs[1],
@@ -641,6 +761,9 @@ def triplet_margin_loss(
         gn[1],
         gn[2],
         gn[3],
+        sa_c,
+        sp_c,
+        sn_c,
     ]
 
     block_c = 4096 if C >= 65536 else 1024
