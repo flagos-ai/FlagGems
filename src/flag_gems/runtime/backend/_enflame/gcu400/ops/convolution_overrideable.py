@@ -146,6 +146,11 @@ def _conv2d_forward_kernel(
     SPLIT_N: tl.constexpr,
     PARITY_SPLIT: tl.constexpr,
     EVEN_ROWS: tl.constexpr,
+    BAND: tl.constexpr = False,
+    BAND_N: tl.constexpr = 1,
+    BAND_KROWS: tl.constexpr = 1,
+    MFOLD: tl.constexpr = 1,
+    BAND_NHWC: tl.constexpr = False,
 ):
     out_per_group_c: tl.constexpr = out_c // groups
     out_pg_pad: tl.constexpr = ((out_per_group_c + BLOCK_CO - 1) // BLOCK_CO) * BLOCK_CO
@@ -167,359 +172,588 @@ def _conv2d_forward_kernel(
     EVEN_WO: tl.constexpr = (out_width % BLOCK_WO) == 0
     EVEN_CO: tl.constexpr = (out_per_group_c % BLOCK_CO) == 0
 
-    pid_row = tl.program_id(0)
-    pid_wo = tl.program_id(1)
-    pid_co = tl.program_id(2)
+    if BAND_NHWC:
+        M_TOTAL: tl.constexpr = ROWS * BLOCK_CO
+        N_OUT_B: tl.constexpr = MFOLD * BLOCK_WO
+        K_TOTAL_B: tl.constexpr = BAND_KROWS * BLOCK_CI
+        OH_BLOCKS: tl.constexpr = (out_height + ROWS - 1) // ROWS
+        WO_BLOCKS: tl.constexpr = (out_width + BLOCK_WO - 1) // BLOCK_WO
+        N_BLOCKS: tl.constexpr = (BAND_N + MFOLD - 1) // MFOLD
+        TOTAL_WORK: tl.constexpr = OH_BLOCKS * WO_BLOCKS * N_BLOCKS
+        EVEN_WO_B: tl.constexpr = (out_width % BLOCK_WO) == 0
+        EVEN_N_B: tl.constexpr = (BAND_N % MFOLD) == 0
+        EVEN_R_B: tl.constexpr = (out_height % ROWS) == 0
+        EVEN_C_B: tl.constexpr = (out_per_group_c % BLOCK_CO) == 0
+        # Input is channels-last [N, in_h_pad, in_w_pad, groups*weight_c]; the
+        # per-row contiguous segment spans the channel axis, so each kw shift
+        # stays aligned and the tile loads without the strided NCHW gather.
+        x_w: tl.constexpr = groups * weight_c
+        x_h: tl.constexpr = in_w_pad * x_w
+        x_n: tl.constexpr = in_h_pad * x_h
 
-    wo0 = pid_wo * BLOCK_WO
-    m_off = tl.arange(0, BLOCK_WO)
-    wo_ok = (wo0 + m_off) < out_width
-
-    pid_group = pid_co // CO_BLOCKS_PER_GROUP
-    pid_cob = pid_co % CO_BLOCKS_PER_GROUP
-    co = pid_cob * BLOCK_CO + tl.arange(0, BLOCK_CO)
-    co_ok = co < out_per_group_c
-
-    # Row-block tiling: ROWS consecutive output rows of the same image are folded
-    # into the dot N axis (host guarantees out_height % ROWS == 0), so one tap
-    # issues one wide dot instead of ROWS narrow dots.
-    row_blocks = (out_height + ROWS - 1) // ROWS
-    n = pid_row // row_blocks
-    ho0 = (pid_row - n * row_blocks) * ROWS
-    r_off = tl.arange(0, ROWS)
-    row_ok = (ho0 + r_off) < out_height
-    x_row_stride = input_height_stride * stride_height
-
-    x_base = (
-        input_pointer
-        + input_n_stride * n
-        + input_c_stride * pid_group * weight_c
-        + x_row_stride * ho0
-        + m_stride_sw * wo0
-        - base_shift
-    )
-    w_base = weight_pointer + (weight_t_stride // groups) * pid_group
-
-    CI_COUNT: tl.constexpr = (weight_c + BLOCK_CI - 1) // BLOCK_CI
-    c_vec0 = tl.arange(0, BLOCK_CI)
-    N_OUT: tl.constexpr = ROWS * BLOCK_WO
-    if SPLIT_N == 2:
-        TAPS_S: tl.constexpr = weight_height * weight_width
-        HALF_ROWS: tl.constexpr = ROWS // 2
-        N_HALF: tl.constexpr = HALF_ROWS * BLOCK_WO
-        r_half = tl.arange(0, HALF_ROWS)
-        sp_row_ok_lo = (ho0 + r_half) < out_height
-        sp_row_ok_hi = (ho0 + r_half + HALF_ROWS) < out_height
-        sp_off_r_lo = (x_row_stride * r_half)[None, :, None]
-        sp_off_r_hi = (x_row_stride * (r_half + HALF_ROWS))[None, :, None]
-        sp_off_m = (m_stride_sw * m_off)[None, None, :]
-        sp_off_c0 = (input_c_stride * c_vec0)[:, None, None]
-        sp_w_c0 = c_vec0[None, :]
-        sp_acc_lo = tl.zeros((BLOCK_CO, N_HALF), dtype=tl.float32)
-        sp_acc_hi = tl.zeros((BLOCK_CO, N_HALF), dtype=tl.float32)
-        sp_xv_lo = tl.load((x_base + sp_off_c0) + sp_off_r_lo + sp_off_m)
-        sp_wv = tl.load((w_base + weight_co_stride * co)[:, None] + sp_w_c0)
-        sp_x_cur = tl.reshape(sp_xv_lo, (BLOCK_CI, N_HALF))
-        sp_w_cur = sp_wv
-        for t in tl.static_range(0, TAPS_S - 1):
-            sh = t // weight_width
-            sw = t % weight_width
-            sp_x_hw = (
-                x_base
-                + input_height_stride * (sh * dilation_height)
-                + input_width_stride * (sw * dilation_width)
-            )
-            sp_xv_hi = tl.load((sp_x_hw + sp_off_c0) + sp_off_r_hi + sp_off_m)
-            sp_acc_lo += tl.dot(sp_w_cur, sp_x_cur, allow_tf32=False)
-            tnh = (t + 1) // weight_width
-            tnw = (t + 1) % weight_width
-            sp_x_hw_n = (
-                x_base
-                + input_height_stride * (tnh * dilation_height)
-                + input_width_stride * (tnw * dilation_width)
-            )
-            sp_xv_lo_n = tl.load((sp_x_hw_n + sp_off_c0) + sp_off_r_lo + sp_off_m)
-            sp_wv_n = tl.load(
-                (w_base + weight_t_stride * (t + 1) + weight_co_stride * co)[:, None]
-                + sp_w_c0
-            )
-            sp_acc_hi += tl.dot(
-                sp_w_cur, tl.reshape(sp_xv_hi, (BLOCK_CI, N_HALF)), allow_tf32=False
-            )
-            sp_x_cur = tl.reshape(sp_xv_lo_n, (BLOCK_CI, N_HALF))
-            sp_w_cur = sp_wv_n
-        lh = (TAPS_S - 1) // weight_width
-        lw = (TAPS_S - 1) % weight_width
-        sp_x_hw_l = (
-            x_base
-            + input_height_stride * (lh * dilation_height)
-            + input_width_stride * (lw * dilation_width)
-        )
-        sp_xv_hi_l = tl.load((sp_x_hw_l + sp_off_c0) + sp_off_r_hi + sp_off_m)
-        sp_acc_lo += tl.dot(sp_w_cur, sp_x_cur, allow_tf32=False)
-        sp_acc_hi += tl.dot(
-            sp_w_cur, tl.reshape(sp_xv_hi_l, (BLOCK_CI, N_HALF)), allow_tf32=False
-        )
-        if HAS_BIAS:
-            bias_vec_s = bias_pointer + (pid_group * out_per_group_c) + co
-            bias_s = tl.load(bias_vec_s, mask=co_ok).to(tl.float32)
-            sp_acc_lo = sp_acc_lo + bias_s[:, None]
-            sp_acc_hi = sp_acc_hi + bias_s[:, None]
-        sp_acc3_lo = tl.reshape(sp_acc_lo, (BLOCK_CO, HALF_ROWS, BLOCK_WO))
-        sp_acc3_hi = tl.reshape(sp_acc_hi, (BLOCK_CO, HALF_ROWS, BLOCK_WO))
-        sp_out_base = (
-            output_pointer
-            + output_n_stride * n
-            + output_height_stride * ho0
-            + output_width_stride * wo0
-            + output_c_stride * (pid_group * out_per_group_c)
-        )
-        sp_co_off = sp_out_base + (output_c_stride * co)[:, None, None]
-        sp_out_lo = (
-            sp_co_off
-            + (output_height_stride * r_half)[None, :, None]
-            + (output_width_stride * m_off)[None, None, :]
-        )
-        sp_out_hi = (
-            sp_co_off
-            + (output_height_stride * (r_half + HALF_ROWS))[None, :, None]
-            + (output_width_stride * m_off)[None, None, :]
-        )
-        if EVEN_WO and EVEN_CO:
-            if EVEN_ROWS:
-                tl.store(sp_out_lo, sp_acc3_lo)
-                tl.store(sp_out_hi, sp_acc3_hi)
-            else:
-                tl.store(sp_out_lo, sp_acc3_lo, mask=sp_row_ok_lo[None, :, None])
-                tl.store(sp_out_hi, sp_acc3_hi, mask=sp_row_ok_hi[None, :, None])
-        elif EVEN_WO:
-            if EVEN_ROWS:
-                sp_mco = co_ok[:, None, None]
-                tl.store(sp_out_lo, sp_acc3_lo, mask=sp_mco)
-                tl.store(sp_out_hi, sp_acc3_hi, mask=sp_mco)
-            else:
-                sp_mco = co_ok[:, None, None]
-                tl.store(
-                    sp_out_lo,
-                    sp_acc3_lo,
-                    mask=sp_mco & sp_row_ok_lo[None, :, None],
-                )
-                tl.store(
-                    sp_out_hi,
-                    sp_acc3_hi,
-                    mask=sp_mco & sp_row_ok_hi[None, :, None],
-                )
-        elif EVEN_CO:
-            sp_mwo = wo_ok[None, None, :]
-            if EVEN_ROWS:
-                tl.store(sp_out_lo, sp_acc3_lo, mask=sp_mwo)
-                tl.store(sp_out_hi, sp_acc3_hi, mask=sp_mwo)
-            else:
-                tl.store(
-                    sp_out_lo,
-                    sp_acc3_lo,
-                    mask=sp_mwo & sp_row_ok_lo[None, :, None],
-                )
-                tl.store(
-                    sp_out_hi,
-                    sp_acc3_hi,
-                    mask=sp_mwo & sp_row_ok_hi[None, :, None],
-                )
+        pid_b = tl.program_id(0)
+        gstride_b = tl.num_programs(0)
+        krow_v = tl.arange(0, BAND_KROWS)
+        ci_v = tl.arange(0, BLOCK_CI)
+        nf_v = tl.arange(0, MFOLD)
+        m_v = tl.arange(0, BLOCK_WO)
+        m_idx = tl.arange(0, M_TOTAL)
+        k_idx = tl.arange(0, K_TOTAL_B)
+        rr = m_idx // BLOCK_CO
+        co_m = m_idx % BLOCK_CO
+        co_safe = tl.minimum(co_m, out_per_group_c - 1)
+        nf_j = tl.arange(0, N_OUT_B) // BLOCK_WO
+        wo_j = tl.arange(0, N_OUT_B) % BLOCK_WO
+        if groups == 1:
+            g_b = 0
         else:
-            sp_mboth = co_ok[:, None, None] & wo_ok[None, None, :]
-            if EVEN_ROWS:
-                tl.store(sp_out_lo, sp_acc3_lo, mask=sp_mboth)
-                tl.store(sp_out_hi, sp_acc3_hi, mask=sp_mboth)
+            g_b = tl.program_id(1)
+        nf_o = (nf_v * x_n)[:, None, None, None]
+        wj_o = (m_v * x_w)[None, :, None, None]
+        kr_o = (krow_v * x_h)[None, None, :, None]
+        ci_o = ci_v[None, None, None, :]
+        w_base_off = (g_b * M_TOTAL + m_idx)[:, None] * K_TOTAL_B + k_idx[None, :]
+        w_stride_b = groups * M_TOTAL * K_TOTAL_B
+        if weight_width <= 3:
+            wt0 = tl.load(weight_pointer + w_base_off)
+            if weight_width > 1:
+                wt1 = tl.load(weight_pointer + w_stride_b + w_base_off)
+            if weight_width > 2:
+                wt2 = tl.load(weight_pointer + 2 * w_stride_b + w_base_off)
+
+        for wid in tl.range(pid_b, TOTAL_WORK, gstride_b):
+            ho_b = wid % OH_BLOCKS
+            t_a = wid // OH_BLOCKS
+            wo_b = t_a % WO_BLOCKS
+            nb = t_a // WO_BLOCKS
+            ho_base = ho_b * ROWS
+            wo0 = wo_b * BLOCK_WO
+            n_base = nb * MFOLD
+            x_base = (
+                input_pointer
+                + n_base * x_n
+                + ho_base * x_h
+                + wo0 * x_w
+                + g_b * weight_c
+            )
+            acc_b = tl.zeros((M_TOTAL, N_OUT_B), dtype=tl.float32)
+            for kw in tl.static_range(weight_width):
+                xt = tl.load(
+                    x_base + kw * dilation_width * x_w + nf_o + wj_o + kr_o + ci_o
+                )
+                x2 = tl.reshape(xt, (N_OUT_B, K_TOTAL_B))
+                if weight_width <= 3:
+                    if kw == 0:
+                        wt = wt0
+                    elif kw == 1:
+                        wt = wt1
+                    else:
+                        wt = wt2
+                else:
+                    wt = tl.load(weight_pointer + kw * w_stride_b + w_base_off)
+                acc_b = tl.dot(wt, tl.trans(x2), acc_b, allow_tf32=False)
+            if HAS_BIAS:
+                bv = tl.load(bias_pointer + g_b * out_per_group_c + co_safe).to(
+                    tl.float32
+                )
+                if not EVEN_C_B:
+                    bv = tl.where(co_m < out_per_group_c, bv, 0.0)
+                acc_b = acc_b + bv[:, None]
+            acc_cast = acc_b.to(output_pointer.dtype.element_ty)
+            out_off = (
+                output_c_stride * (g_b * out_per_group_c + co_m)
+                + output_height_stride * (ho_base + rr)
+            )[:, None] + (output_n_stride * (n_base + nf_j) + (wo0 + wo_j))[None, :]
+            oa = output_pointer + out_off
+            if EVEN_WO_B and EVEN_C_B and EVEN_N_B and EVEN_R_B:
+                tl.store(oa, acc_cast)
             else:
-                tl.store(
-                    sp_out_lo,
-                    sp_acc3_lo,
-                    mask=sp_mboth & sp_row_ok_lo[None, :, None],
+                cm = (
+                    (co_m < out_per_group_c)[:, None]
+                    if not EVEN_C_B
+                    else (co_m >= 0)[:, None]
                 )
-                tl.store(
-                    sp_out_hi,
-                    sp_acc3_hi,
-                    mask=sp_mboth & sp_row_ok_hi[None, :, None],
+                if not EVEN_R_B:
+                    cm = cm & ((ho_base + rr) < out_height)[:, None]
+                wm = (
+                    ((wo0 + wo_j) < out_width)[None, :]
+                    if not EVEN_WO_B
+                    else (wo_j >= 0)[None, :]
                 )
+                nm = (
+                    ((n_base + nf_j) < BAND_N)[None, :]
+                    if not EVEN_N_B
+                    else (wo_j >= 0)[None, :]
+                )
+                tl.store(oa, acc_cast, mask=cm & wm & nm)
+    elif BAND:
+        M_TOTAL: tl.constexpr = ROWS * BLOCK_CO
+        N_OUT_B: tl.constexpr = MFOLD * BLOCK_WO
+        K_TOTAL_B: tl.constexpr = BAND_KROWS * BLOCK_CI
+        OH_BLOCKS: tl.constexpr = (out_height + ROWS - 1) // ROWS
+        WO_BLOCKS: tl.constexpr = (out_width + BLOCK_WO - 1) // BLOCK_WO
+        N_BLOCKS: tl.constexpr = (BAND_N + MFOLD - 1) // MFOLD
+        TOTAL_WORK: tl.constexpr = OH_BLOCKS * WO_BLOCKS * N_BLOCKS
+        EVEN_WO_B: tl.constexpr = (out_width % BLOCK_WO) == 0
+        EVEN_N_B: tl.constexpr = (BAND_N % MFOLD) == 0
+        EVEN_R_B: tl.constexpr = (out_height % ROWS) == 0
+        EVEN_C_B: tl.constexpr = (out_per_group_c % BLOCK_CO) == 0
+
+        pid_b = tl.program_id(0)
+        gstride_b = tl.num_programs(0)
+        krow_v = tl.arange(0, BAND_KROWS)
+        ci_v = tl.arange(0, BLOCK_CI)
+        nf_v = tl.arange(0, MFOLD)
+        m_v = tl.arange(0, BLOCK_WO)
+        m_idx = tl.arange(0, M_TOTAL)
+        k_idx = tl.arange(0, K_TOTAL_B)
+        rr = m_idx // BLOCK_CO
+        co_m = m_idx % BLOCK_CO
+        co_safe = tl.minimum(co_m, out_per_group_c - 1)
+        nf_j = tl.arange(0, N_OUT_B) // BLOCK_WO
+        wo_j = tl.arange(0, N_OUT_B) % BLOCK_WO
+        if groups == 1:
+            g_b = 0
+        else:
+            g_b = tl.program_id(1)
+        # x tile [BAND_KROWS, BLOCK_CI, MFOLD, BLOCK_WO] keeps every offset affine
+        row_k = (krow_v * input_height_stride)[:, None, None, None]
+        ci_k = (ci_v * input_c_stride)[None, :, None, None]
+        m_v4 = m_v[None, None, None, :]
+        w_base_off = (g_b * M_TOTAL + m_idx)[:, None] * K_TOTAL_B + k_idx[None, :]
+        w_stride_b = groups * M_TOTAL * K_TOTAL_B
+        if weight_width <= 3:
+            wt0 = tl.load(weight_pointer + w_base_off)
+            if weight_width > 1:
+                wt1 = tl.load(weight_pointer + w_stride_b + w_base_off)
+            if weight_width > 2:
+                wt2 = tl.load(weight_pointer + 2 * w_stride_b + w_base_off)
+
+        for wid in tl.range(pid_b, TOTAL_WORK, gstride_b):
+            ho_b = wid % OH_BLOCKS
+            t_a = wid // OH_BLOCKS
+            wo_b = t_a % WO_BLOCKS
+            nb = t_a // WO_BLOCKS
+            ho_base = ho_b * ROWS
+            wo0 = wo_b * BLOCK_WO
+            n_base = nb * MFOLD
+            x_base = (
+                input_pointer
+                + g_b * weight_c * input_c_stride
+                + ho_base * input_height_stride
+                + wo0
+            )
+            n_off = ((n_base + nf_v) * input_n_stride)[None, None, :, None]
+            acc_b = tl.zeros((M_TOTAL, N_OUT_B), dtype=tl.float32)
+            for kw in tl.static_range(weight_width):
+                xa = x_base + kw * dilation_width + row_k + ci_k + n_off + m_v4
+                xt = tl.load(xa)
+                x2 = tl.reshape(xt, (K_TOTAL_B, N_OUT_B))
+                if weight_width <= 3:
+                    if kw == 0:
+                        wt = wt0
+                    elif kw == 1:
+                        wt = wt1
+                    else:
+                        wt = wt2
+                else:
+                    w_off = ((kw * groups + g_b) * M_TOTAL + m_idx)[
+                        :, None
+                    ] * K_TOTAL_B + k_idx[None, :]
+                    wt = tl.load(weight_pointer + w_off)
+                acc_b = tl.dot(wt, x2, acc_b, allow_tf32=False)
+            if HAS_BIAS:
+                bv = tl.load(bias_pointer + g_b * out_per_group_c + co_safe).to(
+                    tl.float32
+                )
+                if not EVEN_C_B:
+                    bv = tl.where(co_m < out_per_group_c, bv, 0.0)
+                acc_b = acc_b + bv[:, None]
+            acc_cast = acc_b.to(output_pointer.dtype.element_ty)
+            out_off = (
+                output_c_stride * (g_b * out_per_group_c + co_m)
+                + output_height_stride * (ho_base + rr)
+            )[:, None] + (output_n_stride * (n_base + nf_j) + (wo0 + wo_j))[None, :]
+            oa = output_pointer + out_off
+            if EVEN_WO_B and EVEN_C_B and EVEN_N_B and EVEN_R_B:
+                tl.store(oa, acc_cast)
+            else:
+                cm = (
+                    (co_m < out_per_group_c)[:, None]
+                    if not EVEN_C_B
+                    else (co_m >= 0)[:, None]
+                )
+                if not EVEN_R_B:
+                    cm = cm & ((ho_base + rr) < out_height)[:, None]
+                wm = (
+                    ((wo0 + wo_j) < out_width)[None, :]
+                    if not EVEN_WO_B
+                    else (wo_j >= 0)[None, :]
+                )
+                nm = (
+                    ((n_base + nf_j) < BAND_N)[None, :]
+                    if not EVEN_N_B
+                    else (wo_j >= 0)[None, :]
+                )
+                tl.store(oa, acc_cast, mask=cm & wm & nm)
     else:
-        accum = tl.zeros((BLOCK_CO, N_OUT), dtype=tl.float32)
-        if PREFETCH:
-            # Small-tile double buffering: issue the next tap's DMA before this dot.
-            TAPS: tl.constexpr = weight_height * weight_width
-            x_off_r = (x_row_stride * r_off)[None, :, None]
-            x_off_m = (m_stride_sw * m_off)[None, None, :]
-            x_off_c0 = (input_c_stride * c_vec0)[:, None, None]
-            w_off_c0 = c_vec0[None, :]
-            if PARITY_SPLIT:
-                x_base0 = (
+        pid_row = tl.program_id(0)
+        pid_wo = tl.program_id(1)
+        pid_co = tl.program_id(2)
+
+        wo0 = pid_wo * BLOCK_WO
+        m_off = tl.arange(0, BLOCK_WO)
+        wo_ok = (wo0 + m_off) < out_width
+
+        pid_group = pid_co // CO_BLOCKS_PER_GROUP
+        pid_cob = pid_co % CO_BLOCKS_PER_GROUP
+        co = pid_cob * BLOCK_CO + tl.arange(0, BLOCK_CO)
+        co_ok = co < out_per_group_c
+
+        # Row-block tiling: ROWS consecutive output rows of the same image are folded
+        # into the dot N axis (host guarantees out_height % ROWS == 0), so one tap
+        # issues one wide dot instead of ROWS narrow dots.
+        row_blocks = (out_height + ROWS - 1) // ROWS
+        n = pid_row // row_blocks
+        ho0 = (pid_row - n * row_blocks) * ROWS
+        r_off = tl.arange(0, ROWS)
+        row_ok = (ho0 + r_off) < out_height
+        x_row_stride = input_height_stride * stride_height
+
+        x_base = (
+            input_pointer
+            + input_n_stride * n
+            + input_c_stride * pid_group * weight_c
+            + x_row_stride * ho0
+            + m_stride_sw * wo0
+            - base_shift
+        )
+        w_base = weight_pointer + (weight_t_stride // groups) * pid_group
+
+        CI_COUNT: tl.constexpr = (weight_c + BLOCK_CI - 1) // BLOCK_CI
+        c_vec0 = tl.arange(0, BLOCK_CI)
+        N_OUT: tl.constexpr = ROWS * BLOCK_WO
+        if SPLIT_N == 2:
+            TAPS_S: tl.constexpr = weight_height * weight_width
+            HALF_ROWS: tl.constexpr = ROWS // 2
+            N_HALF: tl.constexpr = HALF_ROWS * BLOCK_WO
+            r_half = tl.arange(0, HALF_ROWS)
+            sp_row_ok_lo = (ho0 + r_half) < out_height
+            sp_row_ok_hi = (ho0 + r_half + HALF_ROWS) < out_height
+            sp_off_r_lo = (x_row_stride * r_half)[None, :, None]
+            sp_off_r_hi = (x_row_stride * (r_half + HALF_ROWS))[None, :, None]
+            sp_off_m = (m_stride_sw * m_off)[None, None, :]
+            sp_off_c0 = (input_c_stride * c_vec0)[:, None, None]
+            sp_w_c0 = c_vec0[None, :]
+            sp_acc_lo = tl.zeros((BLOCK_CO, N_HALF), dtype=tl.float32)
+            sp_acc_hi = tl.zeros((BLOCK_CO, N_HALF), dtype=tl.float32)
+            sp_xv_lo = tl.load((x_base + sp_off_c0) + sp_off_r_lo + sp_off_m)
+            sp_wv = tl.load((w_base + weight_co_stride * co)[:, None] + sp_w_c0)
+            sp_x_cur = tl.reshape(sp_xv_lo, (BLOCK_CI, N_HALF))
+            sp_w_cur = sp_wv
+            for t in tl.static_range(0, TAPS_S - 1):
+                sh = t // weight_width
+                sw = t % weight_width
+                sp_x_hw = (
                     x_base
-                    + input_width_stride * (X_SHIFT // 2 - X_SHIFT)
-                    + input_w_width * (X_SHIFT % 2)
+                    + input_height_stride * (sh * dilation_height)
+                    + input_width_stride * (sw * dilation_width)
                 )
-            else:
-                x_base0 = x_base
-            x_p0 = (x_base0 + x_off_c0) + x_off_r + x_off_m
-            if WORD_SPLIT:
-                xw_p0 = tl.load(x_p0)
-                xv_p0 = (
-                    (xw_p0 & 0xFFFF)
-                    .to(tl.int16)
-                    .to(weight_pointer.dtype.element_ty, bitcast=True)
+                sp_xv_hi = tl.load((sp_x_hw + sp_off_c0) + sp_off_r_hi + sp_off_m)
+                sp_acc_lo += tl.dot(sp_w_cur, sp_x_cur, allow_tf32=False)
+                tnh = (t + 1) // weight_width
+                tnw = (t + 1) % weight_width
+                sp_x_hw_n = (
+                    x_base
+                    + input_height_stride * (tnh * dilation_height)
+                    + input_width_stride * (tnw * dilation_width)
                 )
-            else:
-                xv_p0 = tl.load(x_p0)
-            wv_p0 = tl.load((w_base + weight_co_stride * co)[:, None] + w_off_c0)
-            x_cur = tl.reshape(xv_p0, (BLOCK_CI, N_OUT))
-            w_cur = wv_p0
-            for idx in tl.static_range(1, TAPS):
-                h = idx // weight_width
-                w = idx % weight_width
-                if PARITY_SPLIT:
-                    tap_s = w * dilation_width + X_SHIFT
-                    x_hw_n = (
-                        x_base
-                        + input_height_stride * (h * dilation_height)
-                        + input_width_stride * (tap_s // 2 - X_SHIFT)
-                        + input_w_width * (tap_s % 2)
+                sp_xv_lo_n = tl.load((sp_x_hw_n + sp_off_c0) + sp_off_r_lo + sp_off_m)
+                sp_wv_n = tl.load(
+                    (w_base + weight_t_stride * (t + 1) + weight_co_stride * co)[
+                        :, None
+                    ]
+                    + sp_w_c0
+                )
+                sp_acc_hi += tl.dot(
+                    sp_w_cur, tl.reshape(sp_xv_hi, (BLOCK_CI, N_HALF)), allow_tf32=False
+                )
+                sp_x_cur = tl.reshape(sp_xv_lo_n, (BLOCK_CI, N_HALF))
+                sp_w_cur = sp_wv_n
+            lh = (TAPS_S - 1) // weight_width
+            lw = (TAPS_S - 1) % weight_width
+            sp_x_hw_l = (
+                x_base
+                + input_height_stride * (lh * dilation_height)
+                + input_width_stride * (lw * dilation_width)
+            )
+            sp_xv_hi_l = tl.load((sp_x_hw_l + sp_off_c0) + sp_off_r_hi + sp_off_m)
+            sp_acc_lo += tl.dot(sp_w_cur, sp_x_cur, allow_tf32=False)
+            sp_acc_hi += tl.dot(
+                sp_w_cur, tl.reshape(sp_xv_hi_l, (BLOCK_CI, N_HALF)), allow_tf32=False
+            )
+            if HAS_BIAS:
+                bias_vec_s = bias_pointer + (pid_group * out_per_group_c) + co
+                bias_s = tl.load(bias_vec_s, mask=co_ok).to(tl.float32)
+                sp_acc_lo = sp_acc_lo + bias_s[:, None]
+                sp_acc_hi = sp_acc_hi + bias_s[:, None]
+            sp_acc3_lo = tl.reshape(sp_acc_lo, (BLOCK_CO, HALF_ROWS, BLOCK_WO))
+            sp_acc3_hi = tl.reshape(sp_acc_hi, (BLOCK_CO, HALF_ROWS, BLOCK_WO))
+            sp_out_base = (
+                output_pointer
+                + output_n_stride * n
+                + output_height_stride * ho0
+                + output_width_stride * wo0
+                + output_c_stride * (pid_group * out_per_group_c)
+            )
+            sp_co_off = sp_out_base + (output_c_stride * co)[:, None, None]
+            sp_out_lo = (
+                sp_co_off
+                + (output_height_stride * r_half)[None, :, None]
+                + (output_width_stride * m_off)[None, None, :]
+            )
+            sp_out_hi = (
+                sp_co_off
+                + (output_height_stride * (r_half + HALF_ROWS))[None, :, None]
+                + (output_width_stride * m_off)[None, None, :]
+            )
+            if EVEN_WO and EVEN_CO:
+                if EVEN_ROWS:
+                    tl.store(sp_out_lo, sp_acc3_lo)
+                    tl.store(sp_out_hi, sp_acc3_hi)
+                else:
+                    tl.store(sp_out_lo, sp_acc3_lo, mask=sp_row_ok_lo[None, :, None])
+                    tl.store(sp_out_hi, sp_acc3_hi, mask=sp_row_ok_hi[None, :, None])
+            elif EVEN_WO:
+                if EVEN_ROWS:
+                    sp_mco = co_ok[:, None, None]
+                    tl.store(sp_out_lo, sp_acc3_lo, mask=sp_mco)
+                    tl.store(sp_out_hi, sp_acc3_hi, mask=sp_mco)
+                else:
+                    sp_mco = co_ok[:, None, None]
+                    tl.store(
+                        sp_out_lo,
+                        sp_acc3_lo,
+                        mask=sp_mco & sp_row_ok_lo[None, :, None],
                     )
-                elif WORD_SPLIT:
-                    x_hw_n = (
+                    tl.store(
+                        sp_out_hi,
+                        sp_acc3_hi,
+                        mask=sp_mco & sp_row_ok_hi[None, :, None],
+                    )
+            elif EVEN_CO:
+                sp_mwo = wo_ok[None, None, :]
+                if EVEN_ROWS:
+                    tl.store(sp_out_lo, sp_acc3_lo, mask=sp_mwo)
+                    tl.store(sp_out_hi, sp_acc3_hi, mask=sp_mwo)
+                else:
+                    tl.store(
+                        sp_out_lo,
+                        sp_acc3_lo,
+                        mask=sp_mwo & sp_row_ok_lo[None, :, None],
+                    )
+                    tl.store(
+                        sp_out_hi,
+                        sp_acc3_hi,
+                        mask=sp_mwo & sp_row_ok_hi[None, :, None],
+                    )
+            else:
+                sp_mboth = co_ok[:, None, None] & wo_ok[None, None, :]
+                if EVEN_ROWS:
+                    tl.store(sp_out_lo, sp_acc3_lo, mask=sp_mboth)
+                    tl.store(sp_out_hi, sp_acc3_hi, mask=sp_mboth)
+                else:
+                    tl.store(
+                        sp_out_lo,
+                        sp_acc3_lo,
+                        mask=sp_mboth & sp_row_ok_lo[None, :, None],
+                    )
+                    tl.store(
+                        sp_out_hi,
+                        sp_acc3_hi,
+                        mask=sp_mboth & sp_row_ok_hi[None, :, None],
+                    )
+        else:
+            accum = tl.zeros((BLOCK_CO, N_OUT), dtype=tl.float32)
+            if PREFETCH:
+                # Small-tile double buffering: issue the next tap's DMA before this dot.
+                TAPS: tl.constexpr = weight_height * weight_width
+                x_off_r = (x_row_stride * r_off)[None, :, None]
+                x_off_m = (m_stride_sw * m_off)[None, None, :]
+                x_off_c0 = (input_c_stride * c_vec0)[:, None, None]
+                w_off_c0 = c_vec0[None, :]
+                if PARITY_SPLIT:
+                    x_base0 = (
                         x_base
-                        + input_height_stride * (h * dilation_height)
-                        + input_width_stride * ((w * dilation_width) // 2)
+                        + input_width_stride * (X_SHIFT // 2 - X_SHIFT)
+                        + input_w_width * (X_SHIFT % 2)
                     )
                 else:
-                    x_hw_n = (
-                        x_base
-                        + input_height_stride * (h * dilation_height)
-                        + input_width_stride * (w * dilation_width)
-                    )
-                x_pn = (x_hw_n + x_off_c0) + x_off_r + x_off_m
+                    x_base0 = x_base
+                x_p0 = (x_base0 + x_off_c0) + x_off_r + x_off_m
                 if WORD_SPLIT:
-                    xw_pn = tl.load(x_pn)
-                    shift_n = ((w * dilation_width) % 2) * 16
-                    xv_pn = (
-                        ((xw_pn >> shift_n) & 0xFFFF)
+                    xw_p0 = tl.load(x_p0)
+                    xv_p0 = (
+                        (xw_p0 & 0xFFFF)
                         .to(tl.int16)
                         .to(weight_pointer.dtype.element_ty, bitcast=True)
                     )
                 else:
-                    xv_pn = tl.load(x_pn)
-                wv_pn = tl.load(
-                    (w_base + weight_t_stride * idx + weight_co_stride * co)[:, None]
-                    + w_off_c0
-                )
-                accum += tl.dot(w_cur, x_cur, allow_tf32=False)
-                x_cur = tl.reshape(xv_pn, (BLOCK_CI, N_OUT))
-                w_cur = wv_pn
-            accum += tl.dot(w_cur, x_cur, allow_tf32=False)
-        else:
-            for h in tl.static_range(weight_height):
-                for w in tl.static_range(weight_width):
-                    t = h * weight_width + w
+                    xv_p0 = tl.load(x_p0)
+                wv_p0 = tl.load((w_base + weight_co_stride * co)[:, None] + w_off_c0)
+                x_cur = tl.reshape(xv_p0, (BLOCK_CI, N_OUT))
+                w_cur = wv_p0
+                for idx in tl.static_range(1, TAPS):
+                    h = idx // weight_width
+                    w = idx % weight_width
                     if PARITY_SPLIT:
                         tap_s = w * dilation_width + X_SHIFT
-                        x_hw = (
+                        x_hw_n = (
                             x_base
                             + input_height_stride * (h * dilation_height)
                             + input_width_stride * (tap_s // 2 - X_SHIFT)
                             + input_w_width * (tap_s % 2)
                         )
                     elif WORD_SPLIT:
-                        # Stride-2 input is read as int32 word pairs; tap column = wo + tap // 2.
-                        x_hw = (
+                        x_hw_n = (
                             x_base
                             + input_height_stride * (h * dilation_height)
                             + input_width_stride * ((w * dilation_width) // 2)
                         )
                     else:
-                        x_hw = (
+                        x_hw_n = (
                             x_base
                             + input_height_stride * (h * dilation_height)
                             + input_width_stride * (w * dilation_width)
                         )
-                    for cb in tl.static_range(CI_COUNT):
-                        c_vec = cb * BLOCK_CI + c_vec0
-                        w_ptr = (w_base + weight_t_stride * t + weight_co_stride * co)[
-                            :, None
-                        ] + c_vec[None, :]
-                        wv = tl.load(w_ptr)
-                        x_ptr = (
-                            (x_hw + input_c_stride * c_vec)[:, None, None]
-                            + (x_row_stride * r_off)[None, :, None]
-                            + (m_stride_sw * m_off)[None, None, :]
+                    x_pn = (x_hw_n + x_off_c0) + x_off_r + x_off_m
+                    if WORD_SPLIT:
+                        xw_pn = tl.load(x_pn)
+                        shift_n = ((w * dilation_width) % 2) * 16
+                        xv_pn = (
+                            ((xw_pn >> shift_n) & 0xFFFF)
+                            .to(tl.int16)
+                            .to(weight_pointer.dtype.element_ty, bitcast=True)
                         )
-                        # Host padding covers tail lanes, so the unmasked tile load stays in bounds.
-                        if WORD_SPLIT:
-                            xw = tl.load(x_ptr)
-                            shift = ((w * dilation_width) % 2) * 16
-                            xbits = (xw >> shift) & 0xFFFF
-                            xv = xbits.to(tl.int16).to(
-                                weight_pointer.dtype.element_ty, bitcast=True
+                    else:
+                        xv_pn = tl.load(x_pn)
+                    wv_pn = tl.load(
+                        (w_base + weight_t_stride * idx + weight_co_stride * co)[
+                            :, None
+                        ]
+                        + w_off_c0
+                    )
+                    accum += tl.dot(w_cur, x_cur, allow_tf32=False)
+                    x_cur = tl.reshape(xv_pn, (BLOCK_CI, N_OUT))
+                    w_cur = wv_pn
+                accum += tl.dot(w_cur, x_cur, allow_tf32=False)
+            else:
+                for h in tl.static_range(weight_height):
+                    for w in tl.static_range(weight_width):
+                        t = h * weight_width + w
+                        if PARITY_SPLIT:
+                            tap_s = w * dilation_width + X_SHIFT
+                            x_hw = (
+                                x_base
+                                + input_height_stride * (h * dilation_height)
+                                + input_width_stride * (tap_s // 2 - X_SHIFT)
+                                + input_w_width * (tap_s % 2)
+                            )
+                        elif WORD_SPLIT:
+                            # Stride-2 input is read as int32 word pairs; tap column = wo + tap // 2.
+                            x_hw = (
+                                x_base
+                                + input_height_stride * (h * dilation_height)
+                                + input_width_stride * ((w * dilation_width) // 2)
                             )
                         else:
-                            xv = tl.load(x_ptr)
-                        accum += tl.dot(
-                            wv, tl.reshape(xv, (BLOCK_CI, N_OUT)), allow_tf32=False
-                        )
+                            x_hw = (
+                                x_base
+                                + input_height_stride * (h * dilation_height)
+                                + input_width_stride * (w * dilation_width)
+                            )
+                        for cb in tl.static_range(CI_COUNT):
+                            c_vec = cb * BLOCK_CI + c_vec0
+                            w_ptr = (
+                                w_base + weight_t_stride * t + weight_co_stride * co
+                            )[:, None] + c_vec[None, :]
+                            wv = tl.load(w_ptr)
+                            x_ptr = (
+                                (x_hw + input_c_stride * c_vec)[:, None, None]
+                                + (x_row_stride * r_off)[None, :, None]
+                                + (m_stride_sw * m_off)[None, None, :]
+                            )
+                            # Host padding covers tail lanes, so the unmasked tile load stays in bounds.
+                            if WORD_SPLIT:
+                                xw = tl.load(x_ptr)
+                                shift = ((w * dilation_width) % 2) * 16
+                                xbits = (xw >> shift) & 0xFFFF
+                                xv = xbits.to(tl.int16).to(
+                                    weight_pointer.dtype.element_ty, bitcast=True
+                                )
+                            else:
+                                xv = tl.load(x_ptr)
+                            accum += tl.dot(
+                                wv, tl.reshape(xv, (BLOCK_CI, N_OUT)), allow_tf32=False
+                            )
 
-        if HAS_BIAS:
-            bias_vec = bias_pointer + (pid_group * out_per_group_c) + co
-            bias = tl.load(bias_vec, mask=co_ok).to(tl.float32)
-            accum = accum + bias[:, None]
+            if HAS_BIAS:
+                bias_vec = bias_pointer + (pid_group * out_per_group_c) + co
+                bias = tl.load(bias_vec, mask=co_ok).to(tl.float32)
+                accum = accum + bias[:, None]
 
-        acc3 = tl.reshape(accum, (BLOCK_CO, ROWS, BLOCK_WO))
-        out_base = (
-            output_pointer
-            + output_n_stride * n
-            + output_height_stride * ho0
-            + output_width_stride * wo0
-            + output_c_stride * (pid_group * out_per_group_c)
-        )
-        out_ptr = (
-            out_base
-            + (output_c_stride * co)[:, None, None]
-            + (output_height_stride * r_off)[None, :, None]
-            + (output_width_stride * m_off)[None, None, :]
-        )
-        if EVEN_WO and EVEN_CO:
-            if EVEN_ROWS:
-                tl.store(out_ptr, acc3)
+            acc3 = tl.reshape(accum, (BLOCK_CO, ROWS, BLOCK_WO))
+            out_base = (
+                output_pointer
+                + output_n_stride * n
+                + output_height_stride * ho0
+                + output_width_stride * wo0
+                + output_c_stride * (pid_group * out_per_group_c)
+            )
+            out_ptr = (
+                out_base
+                + (output_c_stride * co)[:, None, None]
+                + (output_height_stride * r_off)[None, :, None]
+                + (output_width_stride * m_off)[None, None, :]
+            )
+            if EVEN_WO and EVEN_CO:
+                if EVEN_ROWS:
+                    tl.store(out_ptr, acc3)
+                else:
+                    tl.store(out_ptr, acc3, mask=row_ok[None, :, None])
+            elif EVEN_WO:
+                if EVEN_ROWS:
+                    tl.store(out_ptr, acc3, mask=co_ok[:, None, None])
+                else:
+                    tl.store(
+                        out_ptr,
+                        acc3,
+                        mask=co_ok[:, None, None] & row_ok[None, :, None],
+                    )
+            elif EVEN_CO:
+                if EVEN_ROWS:
+                    tl.store(out_ptr, acc3, mask=wo_ok[None, None, :])
+                else:
+                    tl.store(
+                        out_ptr,
+                        acc3,
+                        mask=wo_ok[None, None, :] & row_ok[None, :, None],
+                    )
             else:
-                tl.store(out_ptr, acc3, mask=row_ok[None, :, None])
-        elif EVEN_WO:
-            if EVEN_ROWS:
-                tl.store(out_ptr, acc3, mask=co_ok[:, None, None])
-            else:
-                tl.store(
-                    out_ptr,
-                    acc3,
-                    mask=co_ok[:, None, None] & row_ok[None, :, None],
-                )
-        elif EVEN_CO:
-            if EVEN_ROWS:
-                tl.store(out_ptr, acc3, mask=wo_ok[None, None, :])
-            else:
-                tl.store(
-                    out_ptr,
-                    acc3,
-                    mask=wo_ok[None, None, :] & row_ok[None, :, None],
-                )
-        else:
-            if EVEN_ROWS:
-                tl.store(
-                    out_ptr,
-                    acc3,
-                    mask=co_ok[:, None, None] & wo_ok[None, None, :],
-                )
-            else:
-                tl.store(
-                    out_ptr,
-                    acc3,
-                    mask=co_ok[:, None, None]
-                    & wo_ok[None, None, :]
-                    & row_ok[None, :, None],
-                )
+                if EVEN_ROWS:
+                    tl.store(
+                        out_ptr,
+                        acc3,
+                        mask=co_ok[:, None, None] & wo_ok[None, None, :],
+                    )
+                else:
+                    tl.store(
+                        out_ptr,
+                        acc3,
+                        mask=co_ok[:, None, None]
+                        & wo_ok[None, None, :]
+                        & row_ok[None, :, None],
+                    )
 
 
 def _pair(value):
@@ -567,34 +801,68 @@ def _weight_repack_kernel(
     BLOCK_CI: tl.constexpr,
     KVOL: tl.constexpr = 1,
     PAIR_LAYOUT: tl.constexpr = False,
+    BAND: tl.constexpr = False,
+    KH: tl.constexpr = 1,
+    BAND_R: tl.constexpr = 1,
+    BAND_KROWS: tl.constexpr = 1,
 ):
     # One program per (tap, group): copy the (out_pg, weight_c) tap slab of the
     # OIHW weight into the per-tap padded slot with a contiguous channel axis,
     # zero filling both the channel and output-row pad lanes.
     pid = tl.program_id(0)
-    g = pid % groups
-    t = pid // groups
-    kh = t // KW
-    kw = t % KW
     co = tl.arange(0, BLOCK_CO)
     ci = tl.arange(0, BLOCK_CI)
-    src = (
-        w_pointer
-        + (g * out_pg + co)[:, None] * w_n_stride
-        + ci[None, :] * w_c_stride
-        + kh * w_h_stride
-        + kw * w_w_stride
-    )
-    val = tl.load(
-        src, mask=(co[:, None] < out_pg) & (ci[None, :] < weight_c), other=0.0
-    )
-    dst = (
-        wr_pointer
-        + (t * groups + g) * (out_pg_pad * CI_PAD)
-        + co[:, None] * CI_PAD
-        + ci[None, :]
-    )
-    tl.store(dst, val, mask=(co[:, None] < out_pg_pad) & (ci[None, :] < CI_PAD))
+    if BAND:
+        M_TOTAL: tl.constexpr = BAND_R * BLOCK_CO
+        K_TOTAL: tl.constexpr = BAND_KROWS * BLOCK_CI
+        r = pid % BAND_R
+        t1 = pid // BAND_R
+        kh = t1 % KH
+        t2 = t1 // KH
+        g = t2 % groups
+        kw = t2 // groups
+        src = (
+            w_pointer
+            + (g * out_pg + co)[:, None] * w_n_stride
+            + ci[None, :] * w_c_stride
+            + kh * w_h_stride
+            + kw * w_w_stride
+        )
+        val = tl.load(
+            src, mask=(co[:, None] < out_pg) & (ci[None, :] < weight_c), other=0.0
+        )
+        dst = (
+            wr_pointer
+            + ((kw * groups + g) * M_TOTAL + (r * BLOCK_CO + co))[:, None] * K_TOTAL
+            + ((r + kh) * BLOCK_CI + ci)[None, :]
+        )
+        tl.store(
+            dst,
+            val,
+            mask=((r + kh) < BAND_KROWS) & (ci[None, :] < BLOCK_CI),
+        )
+    else:
+        g = pid % groups
+        t = pid // groups
+        kh = t // KW
+        kw = t % KW
+        src = (
+            w_pointer
+            + (g * out_pg + co)[:, None] * w_n_stride
+            + ci[None, :] * w_c_stride
+            + kh * w_h_stride
+            + kw * w_w_stride
+        )
+        val = tl.load(
+            src, mask=(co[:, None] < out_pg) & (ci[None, :] < weight_c), other=0.0
+        )
+        dst = (
+            wr_pointer
+            + (t * groups + g) * (out_pg_pad * CI_PAD)
+            + co[:, None] * CI_PAD
+            + ci[None, :]
+        )
+        tl.store(dst, val, mask=(co[:, None] < out_pg_pad) & (ci[None, :] < CI_PAD))
 
 
 _MAX_PAD_BLOCK_W = 8192
@@ -636,6 +904,14 @@ def _pad_window_copy_kernel(
     PARITY: tl.constexpr,
     PAR_BLOCK_R: tl.constexpr,
     C_IN_H: tl.constexpr,
+    BAND: tl.constexpr = False,
+    KH: tl.constexpr = 1,
+    BAND_R: tl.constexpr = 1,
+    BAND_KROWS: tl.constexpr = 1,
+    NHWC_PAD: tl.constexpr = False,
+    NHWC_C: tl.constexpr = 1,
+    NHWC_W_BLOCKS: tl.constexpr = 1,
+    NHWC_C_BLOCKS: tl.constexpr = 1,
 ):
     # Copy the H x W window of BLOCK_P (n, c) planes into the zero-filled
     # padded planes at (pad_top, pad_left).  3D (plane, row, col) tiles keep
@@ -645,7 +921,39 @@ def _pad_window_copy_kernel(
     # Extra programs past copy_programs repack the weight in the same launch.
     pid = tl.program_id(0)
     if pid < copy_programs:
-        if PARITY:
+        if NHWC_PAD:
+            # Fused NCHW -> channels-last transpose-pad: tile [h, w, c]
+            # writes the padded [N, out_h, out_w, C] layout the band GEMM reads.
+            cb = pid % NHWC_C_BLOCKS
+            t_n1 = pid // NHWC_C_BLOCKS
+            wb = t_n1 % NHWC_W_BLOCKS
+            t_n2 = t_n1 // NHWC_W_BLOCKS
+            hb = t_n2 % h_blocks
+            nb = t_n2 // h_blocks
+            c_v = cb * BLOCK_P + tl.arange(0, BLOCK_P)
+            h_v = hb * BLOCK_H + tl.arange(0, BLOCK_H)
+            w_v = wb * BLOCK_W + tl.arange(0, BLOCK_W)
+            src = (
+                src_pointer
+                + (nb * NHWC_C + c_v)[None, None, :] * (in_h * in_w)
+                + h_v[:, None, None] * in_w
+                + w_v[None, :, None]
+            )
+            dst = (
+                dst_pointer
+                + nb * ((in_h + 2 * pad_top + extra_h) * out_w * NHWC_C)
+                + (h_v + pad_top)[:, None, None] * (out_w * NHWC_C)
+                + (col_start + w_v)[None, :, None] * NHWC_C
+                + c_v[None, None, :]
+            )
+            m_n = (
+                (h_v < in_h)[:, None, None]
+                & (w_v < in_w)[None, :, None]
+                & (c_v < NHWC_C)[None, None, :]
+            )
+            v_n = tl.load(src, mask=m_n)
+            tl.store(dst, v_n, mask=m_n)
+        elif PARITY:
             # Even/odd columns land in two contiguous half-width planes so the
             # stride-2 main kernel reads every tap with unit column stride.
             rr = pid * PAR_BLOCK_R + tl.arange(0, PAR_BLOCK_R)
@@ -692,35 +1000,68 @@ def _pad_window_copy_kernel(
             tl.store(dst, v, mask=m)
     else:
         rpid = pid - copy_programs
-        rg = rpid % wr_groups
-        rt = rpid // wr_groups
-        rkh = rt // KW
-        rkw = rt % KW
         rco = tl.arange(0, R_BLOCK_CO)
         rci = tl.arange(0, R_BLOCK_CI)
-        rsrc = (
-            w_pointer
-            + (rg * wr_out_pg + rco)[:, None] * w_n_stride
-            + rci[None, :] * w_c_stride
-            + rkh * w_h_stride
-            + rkw * w_w_stride
-        )
-        rval = tl.load(
-            rsrc,
-            mask=(rco[:, None] < wr_out_pg) & (rci[None, :] < wr_weight_c),
-            other=0.0,
-        )
-        rdst = (
-            wr_pointer
-            + (rt * wr_groups + rg) * (wr_out_pg_pad * CI_PAD)
-            + rco[:, None] * CI_PAD
-            + rci[None, :]
-        )
-        tl.store(
-            rdst,
-            rval,
-            mask=(rco[:, None] < wr_out_pg_pad) & (rci[None, :] < CI_PAD),
-        )
+        if BAND:
+            M_TOTAL: tl.constexpr = BAND_R * R_BLOCK_CO
+            K_TOTAL: tl.constexpr = BAND_KROWS * R_BLOCK_CI
+            br = rpid % BAND_R
+            bt1 = rpid // BAND_R
+            bkh = bt1 % KH
+            bt2 = bt1 // KH
+            rg = bt2 % wr_groups
+            rkw = bt2 // wr_groups
+            rsrc = (
+                w_pointer
+                + (rg * wr_out_pg + rco)[:, None] * w_n_stride
+                + rci[None, :] * w_c_stride
+                + bkh * w_h_stride
+                + rkw * w_w_stride
+            )
+            rval = tl.load(
+                rsrc,
+                mask=(rco[:, None] < wr_out_pg) & (rci[None, :] < wr_weight_c),
+                other=0.0,
+            )
+            rdst = (
+                wr_pointer
+                + ((rkw * wr_groups + rg) * M_TOTAL + (br * R_BLOCK_CO + rco))[:, None]
+                * K_TOTAL
+                + ((br + bkh) * R_BLOCK_CI + rci)[None, :]
+            )
+            tl.store(
+                rdst,
+                rval,
+                mask=((br + bkh) < BAND_KROWS) & (rci[None, :] < R_BLOCK_CI),
+            )
+        else:
+            rg = rpid % wr_groups
+            rt = rpid // wr_groups
+            rkh = rt // KW
+            rkw = rt % KW
+            rsrc = (
+                w_pointer
+                + (rg * wr_out_pg + rco)[:, None] * w_n_stride
+                + rci[None, :] * w_c_stride
+                + rkh * w_h_stride
+                + rkw * w_w_stride
+            )
+            rval = tl.load(
+                rsrc,
+                mask=(rco[:, None] < wr_out_pg) & (rci[None, :] < wr_weight_c),
+                other=0.0,
+            )
+            rdst = (
+                wr_pointer
+                + (rt * wr_groups + rg) * (wr_out_pg_pad * CI_PAD)
+                + rco[:, None] * CI_PAD
+                + rci[None, :]
+            )
+            tl.store(
+                rdst,
+                rval,
+                mask=(rco[:, None] < wr_out_pg_pad) & (rci[None, :] < CI_PAD),
+            )
 
 
 def _launch_weight_repack(repack):
@@ -769,6 +1110,154 @@ def _get_pad_scratch(key, numel, shape, guard, device, dtype):
     return padded
 
 
+def _launch_band_repack(band_repack):
+    (
+        weight,
+        weight_repacked,
+        out_per_group,
+        weight_c,
+        groups,
+        weight_width,
+        band_bco,
+        band_bci,
+        band_r,
+        band_krows,
+        band_kh,
+    ) = band_repack
+    _weight_repack_kernel[(band_r * band_kh * groups * weight_width,)](
+        weight,
+        weight_repacked,
+        out_per_group,
+        out_per_group,
+        weight_c,
+        *weight.stride(),
+        groups,
+        KW=weight_width,
+        CI_PAD=band_bci,
+        BLOCK_CO=band_bco,
+        BLOCK_CI=band_bci,
+        BAND=True,
+        KH=band_kh,
+        BAND_R=band_r,
+        BAND_KROWS=band_krows,
+        num_warps=4,
+        num_stages=2,
+    )
+
+
+_NHWC_PAD_GEOM_CACHE = {}
+
+
+def _select_nhwc_pad_config(in_n, in_c, in_h, in_w, elem_size):
+    key = (in_n, in_c, in_h, in_w, elem_size)
+    geom = _NHWC_PAD_GEOM_CACHE.get(key)
+    if geom is not None:
+        return geom
+    block_w = min(128, max(16, triton.next_power_of_2(in_w)))
+    block_h = 16 if elem_size == 2 else 8
+    if block_h > triton.next_power_of_2(in_h):
+        block_h = triton.next_power_of_2(in_h)
+    block_c = min(64, max(16, triton.next_power_of_2(in_c)))
+    h_blocks = triton.cdiv(in_h, block_h)
+    w_blocks = triton.cdiv(in_w, block_w)
+    c_blocks = triton.cdiv(in_c, block_c)
+    total_tiles = in_n * h_blocks * w_blocks * c_blocks
+    copy_grid = min(48, total_tiles)
+    geom = (block_w, block_h, block_c, w_blocks, c_blocks, total_tiles, copy_grid)
+    if len(_NHWC_PAD_GEOM_CACHE) >= 512:
+        _NHWC_PAD_GEOM_CACHE.clear()
+    _NHWC_PAD_GEOM_CACHE[key] = geom
+    return geom
+
+
+def _pad_spatial_nhwc(input, padding_h, padding_w, w_target, extra_h, band_repack):
+    """Channels-last padded copy [N, out_h, w_target, C] via the fused
+    transpose-pad branch of _pad_window_copy_kernel."""
+    in_n, in_c, in_h, in_w = input.shape
+    out_h = in_h + 2 * padding_h + extra_h
+    (
+        block_w,
+        block_h,
+        block_c,
+        w_blocks,
+        c_blocks,
+        total_tiles,
+        copy_grid,
+    ) = _select_nhwc_pad_config(in_n, in_c, in_h, in_w, input.element_size())
+    padded = _get_pad_scratch(
+        (
+            input.device,
+            input.shape,
+            input.dtype,
+            "nhwc",
+            padding_h,
+            padding_w,
+            w_target,
+            extra_h,
+        ),
+        in_n * out_h * w_target * in_c,
+        (in_n, out_h, w_target, in_c),
+        0,
+        input.device,
+        input.dtype,
+    )
+    (
+        weight,
+        weight_repacked,
+        out_per_group,
+        weight_c,
+        groups,
+        weight_width,
+        band_bco,
+        band_bci,
+        band_r,
+        band_krows,
+        band_kh,
+    ) = band_repack
+    grid = (copy_grid + band_r * band_kh * groups * weight_width,)
+    _pad_window_copy_kernel[grid](
+        input,
+        padded,
+        in_n * in_c,
+        in_h,
+        in_w,
+        w_target,
+        padding_h,
+        padding_w,
+        total_tiles,
+        copy_grid,
+        extra_h,
+        weight,
+        weight_repacked,
+        out_per_group,
+        out_per_group,
+        weight_c,
+        *weight.stride(),
+        groups,
+        KW=weight_width,
+        CI_PAD=band_bci,
+        R_BLOCK_CO=band_bco,
+        R_BLOCK_CI=band_bci,
+        BLOCK_P=block_c,
+        BLOCK_H=block_h,
+        BLOCK_W=block_w,
+        PARITY=False,
+        PAR_BLOCK_R=1,
+        C_IN_H=in_h,
+        BAND=True,
+        KH=band_kh,
+        BAND_R=band_r,
+        BAND_KROWS=band_krows,
+        NHWC_PAD=True,
+        NHWC_C=in_c,
+        NHWC_W_BLOCKS=w_blocks,
+        NHWC_C_BLOCKS=c_blocks,
+        num_warps=1,
+        num_stages=2,
+    )
+    return padded, out_h, w_target, 0
+
+
 def _pad_spatial(
     input,
     padding_h,
@@ -778,6 +1267,9 @@ def _pad_spatial(
     left_pad_removed=False,
     parity_layout=False,
     extra_h=0,
+    pad_only=False,
+    band_repack=None,
+    nhwc=False,
 ):
     """Spatially zero-pad H/W so every conv tap stays in bounds (the kernel
     then needs no width/height masks) and the padded W extent is a multiple
@@ -788,6 +1280,13 @@ def _pad_spatial(
     """
     in_n, in_c, in_h, in_w = input.shape
     elem_size = input.element_size()
+    if nhwc and input.is_contiguous() and band_repack is not None:
+        w_target = ((in_w + 2 * padding_w + 15) // 16) * 16
+        if min_width > w_target:
+            w_target = ((min_width + 15) // 16) * 16
+        return _pad_spatial_nhwc(
+            input, padding_h, padding_w, w_target, extra_h, band_repack
+        )
     geom_key = (
         input.shape,
         elem_size,
@@ -857,16 +1356,20 @@ def _pad_spatial(
         and w_target == in_w
         and not parity_layout
     ):
-        if repack is not None:
+        if repack is not None and not pad_only:
             _launch_weight_repack(repack)
+        if band_repack is not None:
+            _launch_band_repack(band_repack)
         return input, in_h, in_w, 0
     if not input.is_contiguous() or block_w > _MAX_PAD_BLOCK_W:
         pad_w_right = w_target - in_w - padding_w
         padded = constant_pad_nd(
             input, [padding_w, pad_w_right, padding_h, padding_h + extra_h]
         )
-        if repack is not None:
+        if repack is not None and not pad_only:
             _launch_weight_repack(repack)
+        if band_repack is not None:
+            _launch_band_repack(band_repack)
         return padded, out_h, w_target, 0
     if left_pad_removed:
         guard = 16 if padding_w <= 16 else triton.next_power_of_2(padding_w)
@@ -913,21 +1416,59 @@ def _pad_spatial(
         )
         copy_pad_left = padding_w
         x_shift = 0
-    if repack is not None:
-        (
-            weight,
-            weight_repacked,
-            out_per_group,
-            out_pg_pad,
-            weight_c,
-            groups,
-            weight_width,
-            weight_c_padded,
-            r_block_co,
-            r_block_ci,
-            taps,
-        ) = repack
-        grid = (copy_programs + taps * groups,)
+    if repack is not None or pad_only or band_repack is not None:
+        band_kwargs = {}
+        if band_repack is not None:
+            (
+                weight,
+                weight_repacked,
+                out_per_group,
+                weight_c,
+                groups,
+                weight_width,
+                r_block_co,
+                r_block_ci,
+                band_r,
+                band_krows,
+                band_kh,
+            ) = band_repack
+            out_pg_pad = out_per_group
+            weight_c_padded = r_block_ci
+            taps = band_kh * weight_width
+            grid = (copy_programs + band_r * band_kh * groups * weight_width,)
+            band_kwargs = dict(
+                BAND=True,
+                KH=band_kh,
+                BAND_R=band_r,
+                BAND_KROWS=band_krows,
+            )
+        elif repack is not None:
+            (
+                weight,
+                weight_repacked,
+                out_per_group,
+                out_pg_pad,
+                weight_c,
+                groups,
+                weight_width,
+                weight_c_padded,
+                r_block_co,
+                r_block_ci,
+                taps,
+            ) = repack
+            grid = (copy_programs + taps * groups,)
+        else:
+            weight = input
+            weight_repacked = padded
+            out_per_group = 1
+            out_pg_pad = 1
+            weight_c = 1
+            groups = 1
+            weight_width = 1
+            weight_c_padded = 1
+            r_block_co = 16
+            r_block_ci = 16
+            grid = (copy_programs,)
         _pad_window_copy_kernel[grid](
             input,
             padded,
@@ -957,6 +1498,7 @@ def _pad_spatial(
             PARITY=parity_layout,
             PAR_BLOCK_R=par_block_r,
             C_IN_H=in_h,
+            **band_kwargs,
             num_warps=1,
             num_stages=2,
         )
@@ -1060,6 +1602,73 @@ def _get_forward_plan(
     return plan
 
 
+def _select_band_config(
+    in_n,
+    weight_c,
+    out_per_group,
+    out_height,
+    out_width,
+    weight_height,
+    weight_width,
+    stride_hw,
+    dil_hw,
+    groups,
+    elem_size,
+    block_co,
+    block_ci,
+):
+    """Pick a band-GEMM tiling (KH folded into K over R output rows) or None."""
+    if stride_hw != (1, 1) or dil_hw != (1, 1):
+        return None
+    if elem_size not in (2, 4):
+        return None
+    if weight_height > 5 or weight_width > 5:
+        return None
+    if weight_c != block_ci or out_per_group > block_co:
+        return None
+    if out_height % 2 != 0:
+        return None
+    if in_n * out_height * out_width < 16384:
+        return None
+    r = 2 if weight_height <= 3 else 4
+    if out_height % r != 0:
+        return None
+    k_rows = triton.next_power_of_2(r - 1 + weight_height)
+    m_total = r * block_co
+    k_total = k_rows * block_ci
+    if m_total > 128 or k_total > 512:
+        return None
+    bwo = min(128, max(_MIN_DOT_DIM, triton.next_power_of_2(out_width)))
+    n_cap = 128 if (elem_size == 4 or m_total > 64) else 256
+    if elem_size == 4 and m_total > 64:
+        n_cap = 64
+    max_mfold = max(1, n_cap // bwo)
+    if elem_size == 2:
+        max_mfold = min(max_mfold, 2)
+    oh_blocks = out_height // r
+    wo_blocks = (out_width + bwo - 1) // bwo
+    mfold = 1
+    cand = min(in_n, max_mfold)
+    while cand >= 1:
+        if in_n % cand == 0:
+            work = oh_blocks * wo_blocks * (in_n // cand) * groups
+            if work >= 48 or cand == 1:
+                mfold = cand
+                break
+        cand //= 2
+    total_work = oh_blocks * wo_blocks * (in_n // mfold)
+    return (
+        r,
+        k_rows,
+        block_co,
+        block_ci,
+        bwo,
+        mfold,
+        (min(48, total_work), groups),
+        (weight_width, groups, m_total, k_total),
+    )
+
+
 def _conv2d_forward(input, weight, bias, stride, padding, dilation, groups, out=None):
     """2D forward convolution: row-block transposed implicit GEMM over a
     repacked weight (see the module comment above)."""
@@ -1099,6 +1708,128 @@ def _conv2d_forward(input, weight, bias, stride, padding, dilation, groups, out=
         input.is_contiguous(),
     )
     in_n = input.shape[0]
+    band_cfg = None
+    if pad_c == 0 and input.is_contiguous() and weight.is_contiguous():
+        band_cfg = _select_band_config(
+            in_n,
+            weight_c,
+            out_per_group,
+            out_height,
+            out_width,
+            weight_height,
+            weight_width,
+            (stride_height, stride_width),
+            (dilation_height, dilation_width),
+            groups,
+            input.element_size(),
+            block_co,
+            block_ci,
+        )
+    if band_cfg is not None:
+        (
+            band_r,
+            band_krows,
+            band_bco,
+            band_bci,
+            band_bwo,
+            band_mfold,
+            band_grid,
+            band_wshape,
+        ) = band_cfg
+        oh_blocks = out_height // band_r
+        band_extra_h = max(
+            0,
+            (oh_blocks - 1) * band_r
+            + band_krows
+            - (input.shape[2] + 2 * padding_height),
+        )
+        band_wo_blocks = (out_width + band_bwo - 1) // band_bwo
+        band_min_read_w = band_wo_blocks * band_bwo + weight_width - 1
+        band_nhwc = input.element_size() == 2 and groups == 1
+        weight_repacked = torch.zeros(
+            band_wshape, device=input.device, dtype=weight.dtype
+        )
+        band_rp = (
+            weight,
+            weight_repacked,
+            out_per_group,
+            weight_c,
+            groups,
+            weight_width,
+            band_bco,
+            band_bci,
+            band_r,
+            band_krows,
+            weight_height,
+        )
+        band_in, in_h_pad, in_w_pad, _ = _pad_spatial(
+            input,
+            padding_height,
+            padding_width,
+            band_min_read_w,
+            repack=None,
+            left_pad_removed=False,
+            parity_layout=False,
+            extra_h=band_extra_h,
+            pad_only=True,
+            band_repack=band_rp,
+            nhwc=band_nhwc,
+        )
+        output_dtype = band_in.dtype
+        if out is not None and (
+            tuple(out.shape) == (in_n, out_c, out_height, out_width)
+            and out.dtype == output_dtype
+            and out.device == band_in.device
+            and out.is_contiguous()
+        ):
+            output = out
+        else:
+            output = torch.empty(
+                (in_n, out_c, out_height, out_width),
+                device=band_in.device,
+                dtype=output_dtype,
+            )
+        has_bias = bias is not None
+        bias_arg = bias if has_bias else output
+        _conv2d_forward_kernel[band_grid](
+            band_in,
+            weight_repacked,
+            output,
+            bias_arg,
+            out_c,
+            out_height,
+            out_width,
+            in_h_pad,
+            in_w_pad,
+            weight_c,
+            weight_height,
+            weight_width,
+            stride_height,
+            stride_width,
+            dilation_height,
+            dilation_width,
+            groups,
+            ROWS=band_r,
+            BLOCK_WO=band_bwo,
+            BLOCK_CI=band_bci,
+            BLOCK_CO=band_bco,
+            WORD_SPLIT=False,
+            PREFETCH=False,
+            HAS_BIAS=has_bias,
+            CO_BLOCKS_PER_GROUP=1,
+            X_SHIFT=0,
+            SPLIT_N=1,
+            PARITY_SPLIT=False,
+            EVEN_ROWS=True,
+            BAND=not band_nhwc,
+            BAND_NHWC=band_nhwc,
+            BAND_N=in_n,
+            BAND_KROWS=band_krows,
+            MFOLD=band_mfold,
+            num_warps=_CONV_NUM_WARPS,
+            num_stages=1,
+        )
+        return output
     if pad_c:
         input = _pad_input_channels(input, groups, weight_c, pad_c)
     # Repack the weight to (KH*KW, out_c, CI_pad): every per-tap (CO, CI)

@@ -18,7 +18,7 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.argmin import argmin as common_argmin
+from flag_gems.ops.argmin import argmin as common_argmin  # noqa: flag_gems_dispatch
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -42,7 +42,13 @@ def test_argmin(shape, dim, keepdim, dtype):
     else:
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
-    ref_inp = utils.to_reference(inp)
+    # Ascend native argmin flattens the result to a scalar when dim=None,
+    # even with keepdim=True. The reference must retain every reduced axis.
+    ref_inp = (
+        inp.cpu()
+        if flag_gems.vendor_name == "ascend" and dim is None and keepdim
+        else utils.to_reference(inp)
+    )
     ref_out = torch.argmin(ref_inp, dim=dim, keepdim=keepdim)
 
     res_out = flag_gems.argmin(inp, dim=dim, keepdim=keepdim)

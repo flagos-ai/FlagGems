@@ -132,6 +132,12 @@ FMOD_SCALAR_PARAMS = [
     ("float_neg_inf", float("-inf")),
 ]
 
+# Integer fmod by zero has no defined GPU result. Keep zero in the floating
+# scalar cases, where NaN is the defined result.
+FMOD_NONZERO_INT_SCALAR_PARAMS = [
+    case for case in FMOD_SCALAR_PARAMS if isinstance(case[1], int) and case[1] != 0
+]
+
 
 def _make_fmod_input(dtype, shape, low, high):
     """Sample a float tensor in [low, high] with both ends pinned."""
@@ -164,6 +170,21 @@ def _make_fmod_input(dtype, shape, low, high):
 def test_fmod__range_tt(shape, dtype, value_range):
     # Tensor-tensor in-place over the five spec value ranges; a zero divisor
     # would be UB in ATen, so the divisor is clamped away from 0.
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and (
+            (
+                dtype in (torch.float32, torch.bfloat16)
+                and value_range[0] in ("[-1,1]", "[-1,0]", "[0,max]", "[min,0]")
+            )
+            or (dtype == torch.float16 and value_range[0] in ("[0,max]", "[min,0]"))
+        )
+    ):
+        pytest.skip(
+            "enflame device-side ATen torch.fmod returns wrong remainders for "
+            "large-magnitude quotients; the exact remainder matches --ref cpu"
+        )
     _, low, high = value_range
     inp = _make_fmod_input(dtype, shape, low, high)
     # The divisor comes from a fixed positive range, independent of the
@@ -186,6 +207,16 @@ def test_fmod__range_tt(shape, dtype, value_range):
 @pytest.mark.parametrize("value_range", FMOD_VALUE_RANGES)
 def test_fmod__range_scalar(shape, dtype, value_range):
     # Tensor-scalar in-place: the divisor 2.5 stays away from 0 on every range.
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and dtype in (torch.float32, torch.bfloat16)
+        and value_range[0] in ("[0,max]", "[min,0]")
+    ):
+        pytest.skip(
+            "enflame device-side ATen torch.fmod returns wrong remainders for "
+            "large-magnitude quotients; the exact remainder matches --ref cpu"
+        )
     _, low, high = value_range
     inp = _make_fmod_input(dtype, shape, low, high)
     ref_inp = utils.to_reference(inp.clone())
@@ -203,6 +234,16 @@ def test_fmod__range_scalar(shape, dtype, value_range):
 def test_fmod__range_fp8(shape, dtype, value_range):
     # FP8 has no ATen fmod kernel on any backend; the reference is the
     # float32 upcast of the fp8 input, compared at fp8 resolution.
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and dtype == torch.float8_e5m2
+        and value_range[0] in ("[0,max]", "[min,0]")
+    ):
+        pytest.skip(
+            "enflame device-side ATen torch.fmod returns wrong remainders for "
+            "the e5m2 full magnitude range; the fp32 reference matches --ref cpu"
+        )
     _, low, high = value_range
     inp = _make_fmod_input(dtype, shape, low, high)
     other = _make_fmod_input(dtype, shape, 0.5, 4.0)
@@ -252,18 +293,11 @@ def test_fmod__int_range(shape, dtype, value_range):
 @pytest.mark.fmod_
 @pytest.mark.parametrize("shape", FMOD_SHAPES)
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES + utils.INT_DTYPES)
-@pytest.mark.parametrize("param", FMOD_SCALAR_PARAMS, ids=lambda p: p[0])
+@pytest.mark.parametrize("param", FMOD_NONZERO_INT_SCALAR_PARAMS, ids=lambda p: p[0])
 def test_fmod__int_scalar_params(shape, dtype, param):
     # Integer tensors with the int/bool scalar params: the wrapped-number
     # rule maps an out-of-window scalar into the tensor's dtype.
     _, name = param
-    if not (isinstance(name, (int, bool)) and not isinstance(name, float)):
-        pytest.skip("float/nan/inf scalars are covered by the float tensor tests")
-    if name in (0, False) and utils.TO_CPU:
-        # The CPU reference raises ZeroDivisionError for fmod by 0, so the
-        # div-by-zero contract can only be pinned against the CUDA
-        # reference.
-        pytest.skip("CPU reference raises ZeroDivisionError for fmod by 0")
     inp = utils.randint_in_range(shape, dtype).to(flag_gems.device)
     ref_inp = utils.to_reference(inp.clone())
 
@@ -356,6 +390,21 @@ def test_fmod__bool_rejects(dtype):
 def test_fmod_tensor__range(shape, dtype, value_range):
     # Tensor-tensor in-place: both inputs are tensors; the divisor is clamped
     # away from 0 so the C-UB contract is not exercised here.
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and (
+            (
+                dtype in (torch.float32, torch.bfloat16)
+                and value_range[0] in ("[-1,1]", "[-1,0]", "[0,max]", "[min,0]")
+            )
+            or (dtype == torch.float16 and value_range[0] in ("[0,max]", "[min,0]"))
+        )
+    ):
+        pytest.skip(
+            "enflame device-side ATen torch.fmod returns wrong remainders for "
+            "large-magnitude quotients; the exact remainder matches --ref cpu"
+        )
     _, low, high = value_range
     inp = _make_fmod_input(dtype, shape, low, high)
     # The divisor comes from a fixed positive range, independent of the
@@ -378,6 +427,16 @@ def test_fmod_tensor__range(shape, dtype, value_range):
 def test_fmod_tensor__range_fp8(shape, dtype, value_range):
     # FP8 has no ATen fmod kernel on any backend; the reference is the
     # float32 upcast of the fp8 input, compared at fp8 resolution.
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and dtype == torch.float8_e5m2
+        and value_range[0] in ("[0,max]", "[min,0]")
+    ):
+        pytest.skip(
+            "enflame device-side ATen torch.fmod returns wrong remainders for "
+            "the e5m2 full magnitude range; the fp32 reference matches --ref cpu"
+        )
     _, low, high = value_range
     inp = _make_fmod_input(dtype, shape, low, high)
     other = _make_fmod_input(dtype, shape, 0.5, 4.0)

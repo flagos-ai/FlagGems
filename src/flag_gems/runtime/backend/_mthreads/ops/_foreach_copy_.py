@@ -41,11 +41,6 @@ _SUPPORTED_DTYPES = {torch.float16, torch.bfloat16, torch.float32}
 
 _SLOTS = 16
 _BLOCK = 1024
-_BLOCK_WIDE = 2048
-# Above this many elements per tensor the launch is bandwidth bound and the
-# wider tile streams better; below it the call is dispatch bound and the
-# narrower tile keeps more programs in flight.
-_WIDE_NUMEL = 1 << 18
 _NUM_WARPS = 4
 _MAX_RANK = 8
 
@@ -158,10 +153,6 @@ def _strided(
     tl.store(o_ptr + c_off, y, mask=mask)
 
 
-def _config(numel):
-    return _BLOCK_WIDE if numel >= _WIDE_NUMEL else _BLOCK
-
-
 def _squeeze_dims(shape):
     """Logical dims with the size-1 axes dropped, plus the kept axis indices.
 
@@ -248,7 +239,7 @@ def _use_triton_kernel(t):
 
 def _foreach_copy_(self, src, non_blocking=False):
     logger.debug("GEMS_MTHREADS _FOREACH_COPY_")
-    if _try_dense_copy(self, src, block_for_size=_config):
+    if _try_dense_copy(self, src):
         return None
     pairs = _validate_pairs(self, src)
     if _has_inter_pair_alias(pairs) or any(
@@ -285,21 +276,21 @@ def _foreach_copy_(self, src, non_blocking=False):
                 continue
             if not (o.is_contiguous() and out.is_contiguous()):
                 if chunk:
-                    _launch_group(chunk, _config)
+                    _launch_group(chunk)
                     chunk = []
                 _launch_strided(o, out, numel)
                 increment_version(out)
                 continue
             if dtype is not None and (t.dtype, o.dtype) != dtype:
                 if chunk:
-                    _launch_group(chunk, _config)
+                    _launch_group(chunk)
                     chunk = []
             dtype = (t.dtype, o.dtype)
             chunk.append((out, o, numel))
             if len(chunk) == _SLOTS:
-                _launch_group(chunk, _config)
+                _launch_group(chunk)
                 chunk = []
         if chunk:
-            _launch_group(chunk, _config)
+            _launch_group(chunk)
 
     return None

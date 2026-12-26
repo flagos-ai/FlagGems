@@ -28,6 +28,7 @@ from flag_gems.ops.std_mean import (
     _real_dtype,
     _std_mean_global_finish_kernel,
     _std_mean_impl,
+    _StdMean,
     _supported_dtypes,
 )
 from flag_gems.runtime import torch_device_fn
@@ -150,6 +151,17 @@ def _global_std_mean(inp, dims, n, correction, keepdim):
 
 def std_mean_correction(inp, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_KUNLUNXIN STD_MEAN_CORRECTION")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        # Keep the vendor forward selection, with the shared backward bridge.
+        return _StdMean.apply(inp, dim, correction, keepdim, _std_mean_forward)
+    return _std_mean_forward(inp, dim, correction, keepdim)
+
+
+# Keep the explicit Autograd fallthrough when this provider is registered.
+std_mean_correction.attaches_autograd = True
+
+
+def _std_mean_forward(inp, dim, correction, keepdim):
     effective_correction = 1.0 if correction is None else float(correction)
     if _use_global_path(inp, dim, effective_correction):
         dims = _normalize_dims(dim, inp.ndim)

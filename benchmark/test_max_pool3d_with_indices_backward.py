@@ -12,74 +12,69 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Generator
-
 import pytest
 import torch
 
 import flag_gems
 
 from . import base, consts, utils
+from .cases import BenchmarkCasePlan
+
+SHAPES_5D = (
+    (4, 3, 16, 56, 56),  # Input video frame
+    (8, 64, 8, 28, 28),  # Early 3D-ResNet layer
+    (16, 128, 4, 14, 14),  # Mid 3D-ResNet layer
+    (32, 256, 2, 7, 7),  # Late 3D-ResNet layer
+)
 
 
-def max_pool3d_backward_input_fn(shape, dtype, device):
-    """Generate inputs for max_pool3d_with_indices_backward benchmark.
+def max_pool3d_backward_cases(shape, dtype):
+    yield BenchmarkCasePlan(
+        shape={"input": shape},
+        params=dict(kernel_size=3, stride=2, padding=1, dilation=1, ceil_mode=False),
+    )
+    if (
+        base.Config.bench_level == consts.BenchLevel.COMPREHENSIVE
+        and min(shape[-3:]) > 5
+    ):
+        yield BenchmarkCasePlan(
+            shape={"input": shape},
+            params=dict(
+                kernel_size=(2, 3, 3),
+                stride=(1, 2, 2),
+                padding=(0, 1, 1),
+                dilation=1,
+                ceil_mode=False,
+            ),
+        )
 
-    Performs a forward pass to obtain indices, then yields the backward inputs.
-    """
-    inp = utils.generate_tensor_input(shape, dtype, device)
 
-    # Default config: kernel=3, stride=2, padding=1
-    params = {
-        "kernel_size": 3,
-        "stride": 2,
-        "padding": 1,
-        "dilation": 1,
-        "ceil_mode": False,
-    }
+def max_pool3d_backward_inputs(plan, dtype, device):
+    inp = utils.generate_tensor_input(plan.shape["input"], dtype, device)
+    params = plan.params
     output, indices = torch.nn.functional.max_pool3d(inp, return_indices=True, **params)
-    grad_output = torch.randn_like(output)
-    yield grad_output, inp, params["kernel_size"], params["stride"], params[
-        "padding"
-    ], params["dilation"], params["ceil_mode"], indices
-
-    if base.Config.bench_level == consts.BenchLevel.COMPREHENSIVE:
-        # Non-cubic kernel/stride/padding
-        if shape[-3] > 5 and shape[-2] > 5 and shape[-1] > 5:
-            params2 = {
-                "kernel_size": (2, 3, 3),
-                "stride": (1, 2, 2),
-                "padding": (0, 1, 1),
-                "dilation": 1,
-                "ceil_mode": False,
-            }
-            output2, indices2 = torch.nn.functional.max_pool3d(
-                inp, return_indices=True, **params2
-            )
-            grad_output2 = torch.randn_like(output2)
-            yield grad_output2, inp, params2["kernel_size"], params2["stride"], params2[
-                "padding"
-            ], params2["dilation"], params2["ceil_mode"], indices2
+    return (
+        torch.randn_like(output),
+        inp,
+        params["kernel_size"],
+        params["stride"],
+        params["padding"],
+        params["dilation"],
+        params["ceil_mode"],
+        indices,
+    )
 
 
 class MaxPool3dBackwardBenchmark(base.GenericBenchmark):
-    def get_input_iter(self, dtype) -> Generator:
-        # Typical 3D CNN shapes (N, C, D, H, W)
-        shapes_5d = [
-            (4, 3, 16, 56, 56),  # Input video frame
-            (8, 64, 8, 28, 28),  # Early 3D-ResNet layer
-            (16, 128, 4, 14, 14),  # Mid 3D-ResNet layer
-            (32, 256, 2, 7, 7),  # Late 3D-ResNet layer
-        ]
-
-        for shape in shapes_5d:
-            yield from self.input_fn(shape, dtype, self.device)
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = SHAPES_5D
 
 
 @pytest.mark.max_pool3d_with_indices_backward
 def test_max_pool3d_with_indices_backward():
     bench = MaxPool3dBackwardBenchmark(
-        input_fn=max_pool3d_backward_input_fn,
+        case_fn=max_pool3d_backward_cases,
+        build_inputs_fn=max_pool3d_backward_inputs,
         op_name="max_pool3d_with_indices_backward",
         torch_op=torch.ops.aten.max_pool3d_with_indices_backward,
         gems_op=flag_gems.max_pool3d_with_indices_backward,
