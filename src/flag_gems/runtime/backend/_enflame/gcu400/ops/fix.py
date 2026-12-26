@@ -60,8 +60,9 @@ def _fix_trunc_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
         # it is far cheaper than the floor/ceil + select it replaces. Values of
         # magnitude >= 2**23 are integral already and must bypass the cast.
         x_fp32 = x.to(tl.float32)
-        truncated = x_fp32.to(tl.int32).to(x.dtype)
-        res = tl.where(tl.abs(x_fp32) < 8388608.0, truncated, x)
+        truncated = x_fp32.to(tl.int32).to(tl.float32)
+        res_fp32 = tl.where(tl.abs(x_fp32) < 8388608.0, truncated, x_fp32)
+        res = res_fp32.to(x.dtype)
 
         tl.store(out_ptr + offsets, res, mask=mask)
 
@@ -86,21 +87,26 @@ def _launch_fix_kernel(x: torch.Tensor, out: torch.Tensor, block_size: int = Non
         x.numel() == out.numel()
     ), "Input and output must have the same number of elements"
     assert x.device == out.device, "Input and output must be on the same device"
-    assert (
-        x.is_contiguous() and out.is_contiguous()
-    ), "Only contiguous tensors are supported"
 
     n_elements = x.numel()
     if block_size is None:
         block_size = _pick_block_size(n_elements)
     grid = (min(triton.cdiv(n_elements, block_size), MAX_GRID),)
 
+    # The kernels index with a flat offset, so non-contiguous tensors are
+    # materialized into dense copies before the launch.
+    x_contig = x.contiguous()
+    out_contig = out if out.is_contiguous() else out.contiguous()
+
     # For floating point types, perform truncation toward zero.
     # For non-floating types, it's effectively a no-op (copy).
     if x.is_floating_point():
-        _fix_trunc_kernel[grid](x, out, n_elements, BLOCK_SIZE=block_size)
+        _fix_trunc_kernel[grid](x_contig, out_contig, n_elements, BLOCK_SIZE=block_size)
     else:
-        _copy_kernel[grid](x, out, n_elements, BLOCK_SIZE=block_size)
+        _copy_kernel[grid](x_contig, out_contig, n_elements, BLOCK_SIZE=block_size)
+
+    if not out.is_contiguous():
+        out.copy_(out_contig)
 
 
 def fix(self: torch.Tensor):

@@ -15,8 +15,10 @@ if VENDOR == "nvidia":
 else:
     _TEST_DTYPES = [torch.float32]
 
-# pivot=False is only supported on CUDA
-if DEVICE == "cuda":
+# pivot=False is only supported on CUDA.  On kunlunxin the torch build reports
+# device type "cuda", so gate on the vendor as well: the P800 benchmark/out
+# path is pivot-only (the out benchmark does not even forward a pivot kwarg).
+if DEVICE == "cuda" and VENDOR != "kunlunxin":
     _PIVOT_VALUES = [True, False]
 else:
     _PIVOT_VALUES = [True]
@@ -250,7 +252,10 @@ class LinalgLuOutBenchmark(base.Benchmark):
                 # before any case is measured.  Keep the single pivot for
                 # enflame; every other vendor keeps the original skip so its
                 # case list is unchanged.
-                if pivot and VENDOR not in ("ascend", "enflame"):
+                # kunlunxin has no pivot=False path either (its P800 kernels are
+                # pivot-only), so its _PIVOT_VALUES is also [True]; the same
+                # empty-case-list problem applies, so it keeps pivot=True too.
+                if pivot and VENDOR not in ("ascend", "enflame", "kunlunxin"):
                     continue
                 m, n = inp_shape[-2], inp_shape[-1]
                 k = min(m, n)
@@ -263,11 +268,14 @@ class LinalgLuOutBenchmark(base.Benchmark):
 
 
 @pytest.mark.skip_native(
-    vendors=["enflame"],
+    vendors=["enflame", "kunlunxin"],
     reason=(
         "torch_gcu has no PrivateUse1 kernel for aten::linalg_lu; the native baseline "
         "falls through to a CPU fallback / inner Triton kernel that cannot run "
-        "on the device, so there is no native baseline"
+        "on the device, so there is no native baseline.  On kunlunxin P800, "
+        "torch.linalg.lu also executes on the CPU (aten::linalg_lu.out_fallback_cpu), "
+        "so per the batch performance policy the whole operator is compared with "
+        "the H800 baseline instead."
     ),
 )
 @pytest.mark.linalg_lu_out
@@ -281,6 +289,6 @@ def test_linalg_lu_out():
     # otherwise measures torch_op, and this vendor's aten::linalg_lu has no
     # PrivateUse1 kernel, so the measurement would fall back to the CPU instead
     # of the Triton implementation.
-    if VENDOR in ("ascend", "enflame"):
+    if VENDOR in ("ascend", "enflame", "kunlunxin"):
         bench.gems_op = flag_gems.linalg_lu_out
     bench.run()
