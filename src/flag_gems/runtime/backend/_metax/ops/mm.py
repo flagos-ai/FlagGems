@@ -1344,6 +1344,11 @@ def _mm_impl(a, b, *, out):
         if not m or not n or not k:
             out.zero_()
             return out
+        if b_strides[0] == 1:
+            from flag_gems.fused.metax_kcontig_mm import try_metax_kcontig_nt_mm
+
+            if try_metax_kcontig_nt_mm(a, b.t(), out):
+                return out
         if n == 1:
             mv(a, b.squeeze(1), out=out.squeeze(1))
             return out
