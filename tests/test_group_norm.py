@@ -84,6 +84,59 @@ def test_native_group_norm(shape, num_groups, dtype, affine, caplog):
         utils.gems_assert_close(actual, expected, dtype, reduce_dim=reduce_dim)
 
 
+@pytest.mark.native_group_norm
+@pytest.mark.parametrize(
+    "shape, num_groups",
+    [
+        ((4, 32, 16, 16), 8),  # single-tile (M = 1024 <= _MAX_BLOCK)
+        ((2, 8, 64, 64), 2),  # multi-tile exact (M = 16384 > _MAX_BLOCK)
+        ((2, 8, 50, 50), 2),  # multi-tile masked tail (M = 10000 > _MAX_BLOCK)
+    ],
+)
+@pytest.mark.parametrize("affine", [True, False])
+def test_native_group_norm_shifted_fp32(shape, num_groups, affine):
+    torch.manual_seed(930201)
+    N, C = shape[0], shape[1]
+    spatial_size = math.prod(shape[2:])
+    eps = 1e-5
+    inp = (
+        1e4 + 1e-2 * torch.randn(shape, device=flag_gems.device, dtype=torch.float32)
+    ).contiguous()
+    weight = (
+        torch.ones((C,), device=flag_gems.device, dtype=torch.float32)
+        if affine
+        else None
+    )
+    bias = (
+        torch.zeros((C,), device=flag_gems.device, dtype=torch.float32)
+        if affine
+        else None
+    )
+
+    ref_y, ref_mean, ref_rstd = torch.ops.aten.native_group_norm.default(
+        utils.to_reference(inp, True),
+        utils.to_reference(weight, True),
+        utils.to_reference(bias, True),
+        N,
+        C,
+        spatial_size,
+        num_groups,
+        eps,
+    )
+    res_y, res_mean, res_rstd = flag_gems.ops.native_group_norm(
+        inp, weight, bias, N, C, spatial_size, num_groups, eps
+    )
+
+    rstd_rel = float(
+        (res_rstd.double() - ref_rstd.double()).abs().max()
+        / ref_rstd.double().abs().max()
+    )
+    y_rel_l2 = float((res_y.double() - ref_y.double()).norm() / ref_y.double().norm())
+    assert rstd_rel < 2e-2, f"rstd max relative error too large: {rstd_rel}"
+    assert y_rel_l2 < 5e-2, f"output relative L2 error too large: {y_rel_l2}"
+    utils.gems_assert_close(res_mean, ref_mean, torch.float32)
+
+
 @pytest.mark.group_norm
 @pytest.mark.parametrize(
     "N, C, H, W, num_groups",
