@@ -34,6 +34,26 @@ ATEN_REFERENCE_SKIP_REASON = (
     "is CUDA-only, there is no PrivateUse1 kernel to use as reference"
 )
 
+# T-Head's ACDNN rejects the relu/tanh RNN modes and projected LSTM
+# (ACDNN_STATUS_NOT_SUPPORTED: "unsupported rnn mode: 0/1", "No support for
+# RNN ProjSize"). Disable the cuDNN fast path so nn.RNN/LSTM module
+# construction and the FlagGems-only checks keep working (same workaround as
+# tests/test_cudnn_rnn.py); cases whose native
+# aten::_cudnn_rnn_flatten_weight reference the vendor cannot run are skipped
+# per case below.
+if flag_gems.vendor_name == "thead":
+    torch.backends.cudnn.enabled = False
+
+_IS_THEAD = flag_gems.vendor_name == "thead"
+_ACDNN_MODE_SKIP_REASON = (
+    "T-Head ACDNN does not support rnn_relu/rnn_tanh modes: "
+    "ACDNN_STATUS_NOT_SUPPORTED (unsupported rnn mode: 0/1)"
+)
+_ACDNN_PROJECTION_SKIP_REASON = (
+    "T-Head ACDNN does not support LSTM projection (proj_size > 0): "
+    "ACDNN_STATUS_NOT_SUPPORTED (No support for RNN ProjSize)"
+)
+
 
 def _skip_without_aten_reference():
     """Skip cases whose reference is the CUDA-only aten operator."""
@@ -43,6 +63,17 @@ def _skip_without_aten_reference():
         )
     if ATEN_REFERENCE_UNSUPPORTED:
         pytest.skip(ATEN_REFERENCE_SKIP_REASON)
+
+
+def _skip_unsupported_thead_mode(mode_info):
+    """Skip cases whose native aten reference T-Head ACDNN cannot run."""
+    if not _IS_THEAD:
+        return
+    _, mode, proj_size, _ = mode_info
+    if mode in (0, 1):
+        pytest.skip(_ACDNN_MODE_SKIP_REASON)
+    if proj_size > 0:
+        pytest.skip(_ACDNN_PROJECTION_SKIP_REASON)
 
 
 def _skip_device_only_case_in_cpu_mode():
@@ -175,6 +206,7 @@ def _reference(weights, args, dtype):
 @pytest.mark.parametrize("mode_info", RNN_MODES, ids=lambda m: m[0].__name__)
 def test_cudnn_rnn_flatten_weight(dtype, cfg, mode_info):
     _skip_without_aten_reference()
+    _skip_unsupported_thead_mode(mode_info)
     weights, _ = _make_weights(dtype, cfg, mode_info)
     args = _op_args(cfg, mode_info)
 
@@ -237,6 +269,7 @@ def test_cudnn_rnn_flatten_weight_flatten_parameters(dtype, cfg, mode_info):
 @pytest.mark.parametrize("mode_info", RNN_MODES, ids=lambda m: m[0].__name__)
 def test_cudnn_rnn_flatten_weight_out(dtype, cfg, mode_info):
     _skip_device_only_case_in_cpu_mode()
+    _skip_unsupported_thead_mode(mode_info)
     weights, _ = _make_weights(dtype, cfg, mode_info)
     args = _op_args(cfg, mode_info)
 
