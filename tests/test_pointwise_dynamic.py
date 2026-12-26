@@ -39,12 +39,22 @@ else:
 
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
-from .accuracy_utils import _SKIP_COMPLEX, _SKIP_FP64
+from . import accuracy_utils as utils
 
 MAX_GRID_SIZES = (65535, 65535, 65535)
 MAX_GRID_SIZE_X = MAX_GRID_SIZES[0]
 
 USE_BLOCK_POINTER = [True, False]
+USE_BLOCK_POINTER_3D_SCALAR_BROADCAST = [
+    pytest.param(
+        True,
+        marks=pytest.mark.skipif(
+            flag_gems.vendor_name == "ascend",
+            reason="Ascend compiler cannot lower all-zero-stride 3D block pointers",
+        ),
+    ),
+    False,
+]
 triton_version_less_than3 = int(triton.__version__[0]) < 3
 
 if flag_gems.vendor_name == "kunlunxin":
@@ -324,7 +334,7 @@ def test_dynamic_function_with_broadcasting2(use_block_pointer):
     torch.testing.assert_close(out, alpha * x + y)
 
 
-@pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER)
+@pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER_3D_SCALAR_BROADCAST)
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4108: not working"
 )
@@ -360,6 +370,49 @@ def test_dynamic_function_with_predefined_out(use_block_pointer):
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4108: not working"
 )
+def test_dynamic_function_with_predefined_out_rejects_unsafe_cast(
+    use_block_pointer,
+):
+    config = CodeGenConfig(
+        max_tile_size=1024,
+        max_grid_size=MAX_GRID_SIZES,
+        max_num_warps_per_cta=32,
+        prefer_block_pointer=use_block_pointer,
+        prefer_1d_tile=False,
+    )
+
+    @pointwise_dynamic(
+        num_inputs=2,
+        is_tensor=[True, True],
+        promotion_methods=[(0, 1, "DEFAULT")],
+        config=config,
+    )
+    @triton.jit
+    def add_func(x, y):
+        return x + y
+
+    SIZE = 10
+    x = torch.ones([SIZE, SIZE], dtype=torch.int64, device=flag_gems.device)
+    y = torch.ones([SIZE, SIZE], dtype=torch.float32, device=flag_gems.device)
+    out = torch.full([SIZE, SIZE], 7, dtype=torch.int64, device=flag_gems.device)
+    before = out.clone()
+
+    with pytest.raises(RuntimeError, match="can't be cast"):
+        add_func(x, y, out0=out)
+
+    utils.gems_assert_equal(out, utils.to_reference(before))
+
+    # Output buffers are keyword-only; reject extra positional arguments.
+    with pytest.raises(ValueError, match="same length"):
+        add_func(x, y, out)
+
+    utils.gems_assert_equal(out, utils.to_reference(before))
+
+
+@pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER_3D_SCALAR_BROADCAST)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4108: not working"
+)
 def test_dynamic_function_with_some_predefined_out1(use_block_pointer):
     config = CodeGenConfig(
         max_tile_size=1024,
@@ -390,7 +443,7 @@ def test_dynamic_function_with_some_predefined_out1(use_block_pointer):
     torch.testing.assert_close(out1, alpha * x - y)
 
 
-@pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER)
+@pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER_3D_SCALAR_BROADCAST)
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4108: not working"
 )
@@ -483,8 +536,10 @@ def test_dynamic_function_manual_instantiation(use_block_pointer):
 @pytest.mark.parametrize("use_1d_tile", [True, False])
 @pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER)
 def test_dynamic_function_with_nd_buffer(use_1d_tile, use_block_pointer):
+    # Keep the multi-output strided block within Ascend's unified buffer.
+    max_tile_size = 128 if flag_gems.vendor_name == "ascend" else 1024
     config = CodeGenConfig(
-        max_tile_size=1024,
+        max_tile_size=max_tile_size,
         max_grid_size=MAX_GRID_SIZES,
         max_num_warps_per_cta=32,
         prefer_block_pointer=use_block_pointer,
@@ -1004,8 +1059,8 @@ def test_dynamic_function_with_multiprocess(use_block_pointer):
 # Complex number tests
 
 COMPLEX_DTYPES = [
-    pytest.param(torch.complex64, marks=_SKIP_COMPLEX),
-    pytest.param(torch.complex128, marks=[_SKIP_COMPLEX, _SKIP_FP64]),
+    pytest.param(torch.complex64, marks=utils._SKIP_COMPLEX),
+    pytest.param(torch.complex128, marks=[utils._SKIP_COMPLEX, utils._SKIP_FP64]),
 ]
 
 
@@ -1241,7 +1296,7 @@ def test_complex_cross_broadcast(dtype):
 
 
 @pytest.mark.parametrize(
-    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=utils._SKIP_FP64)]
 )
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro",
