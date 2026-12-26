@@ -18,6 +18,7 @@ import logging
 import math
 import os
 import sys
+from contextlib import contextmanager
 from datetime import datetime
 
 import pytest
@@ -150,6 +151,42 @@ def pytest_runtest_makereport(item, call):
     )
 
 
+@pytest.fixture
+def dispatch_through_gems(monkeypatch):
+    """Assert a single call through the requested registered ATen overload."""
+
+    @contextmanager
+    def registered(op_name, overload):
+        original = getattr(flag_gems, op_name)
+        calls = 0
+
+        def observed(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return original(*args, **kwargs)
+
+        observed.__name__ = original.__name__
+        # The registrar consults this precise flag when deciding whether a
+        # provider-owned Autograd key may fall through. Observing a call
+        # must not silently change how the selected operator differentiates.
+        if getattr(original, "attaches_autograd", False):
+            observed.attaches_autograd = True
+        with monkeypatch.context() as patch:
+            patch.setattr(flag_gems, op_name, observed)
+            lib = torch.library.Library("aten", "IMPL")
+            previous_registrar = flag_gems.current_work_registrar
+            try:
+                flag_gems.only_enable(lib=lib, include=[op_name])
+                assert overload in flag_gems.all_registered_keys()
+                yield
+                assert calls == 1
+            finally:
+                lib._destroy()
+                flag_gems.current_work_registrar = previous_registrar
+
+    return registered
+
+
 def pytest_addoption(parser):
     parser.addoption(
         "--repro-dispatch-report",
@@ -246,6 +283,8 @@ def pytest_configure(config):
         except AttributeError:
             pass
 
+    if flag_gems.vendor_name == "kunlunxin":
+        config.pluginmanager.set_blocked("repeat")
     # On MThreads, ATen conv runs with TF32 operands by default
     # (torch.backends.mudnn.allow_tf32 is True), so the device reference
     # carries ~1e-3 error while the kernels under test compute ieee fp32 --
