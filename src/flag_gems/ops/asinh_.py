@@ -53,19 +53,7 @@ def asinh_kernel_(
     tl.store(x_ptr + offsets, y, mask=mask)
 
 
-def _asinh_inplace_forward(*args, **kwargs):
-    x = None
-    if len(args) > 0 and isinstance(args[0], torch.Tensor):
-        x = args[0]
-    else:
-        for key in ("input", "self", "x"):
-            val = kwargs.get(key, None)
-            if isinstance(val, torch.Tensor):
-                x = val
-                break
-    if x is None:
-        raise ValueError("asinh_: expected a Tensor as the first argument")
-
+def _asinh_inplace_forward(x):
     if x.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
         raise RuntimeError(
             "result type Float cannot be cast to the desired output type"
@@ -96,6 +84,8 @@ def _asinh_inplace_forward(*args, **kwargs):
         return x
 
 
-def asinh_(A):
+def asinh_(self):
     logger.debug("GEMS ASINH_")
-    return _asinh_inplace_autograd(A, _asinh_inplace_forward)
+    if not isinstance(self, torch.Tensor):
+        raise ValueError("asinh_: expected a Tensor as the first argument")
+    return _asinh_inplace_autograd(self, _asinh_inplace_forward)
