@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+
 import pytest
 import torch
 
@@ -34,26 +36,6 @@ from . import accuracy_utils as utils
 )
 def test_fmax_backward(shapes, dtype):
     a_shape, b_shape = shapes
-    if (
-        flag_gems.vendor_name == "enflame"
-        and dtype == torch.float32
-        and a_shape != b_shape
-    ):
-        # enflame: the gradient of a broadcast operand has to be reduced over the
-        # broadcast axes. That reduction runs on the device (a tree reduction)
-        # while this CPU reference accumulates the same axes in its own
-        # vectorised order, so the two results differ by 1-2 ulp in float32
-        # (measured: 1.19e-07 on 1 of 3 outputs and 2.38e-07 on 2 of 3 outputs).
-        # No correct float32 implementation can satisfy the bitwise gate of
-        # gems_assert_equal for those cases, so the float32 broadcast cases are
-        # skipped on enflame only. The 16-bit cases stay bit-exact (their
-        # rounding hides the fp32 accumulation order) and still cover the
-        # broadcast, tie and one-sided-NaN semantics, and every other vendor
-        # keeps the full check.
-        pytest.skip(
-            "enflame: broadcast-gradient reduction order differs from the CPU "
-            "reference by 1-2 ulp in float32; the 16-bit cases cover this path"
-        )
     a = torch.randn(a_shape, dtype=dtype, device=flag_gems.device)
     b = torch.randn(b_shape, dtype=dtype, device=flag_gems.device)
     # Include ties and both possible one-sided NaNs.
@@ -73,13 +55,20 @@ def test_fmax_backward(shapes, dtype):
     b_ref = utils.to_reference(b).detach().requires_grad_()
     a = a.detach().requires_grad_()
     b = b.detach().requires_grad_()
-    grad = torch.randn(
-        torch.broadcast_shapes(a_shape, b_shape), dtype=dtype, device=flag_gems.device
-    )
+    out_shape = torch.broadcast_shapes(a_shape, b_shape)
+    grad = torch.randn(out_shape, dtype=dtype, device=flag_gems.device)
     torch.fmax(a_ref, b_ref).backward(utils.to_reference(grad))
     flag_gems.fmax(a, b).backward(grad)
-    utils.gems_assert_equal(a.grad, a_ref.grad)
-    utils.gems_assert_equal(b.grad, b_ref.grad)
+    # The gradient of a broadcast operand is a sum over the broadcast axes,
+    # and torch and the reduction kernel add the terms in different orders.
+    if a_shape == out_shape:
+        utils.gems_assert_equal(a.grad, a_ref.grad)
+    else:
+        utils.gems_assert_close(a.grad, a_ref.grad, dtype)
+    if b_shape == out_shape:
+        utils.gems_assert_equal(b.grad, b_ref.grad)
+    else:
+        utils.gems_assert_close(b.grad, b_ref.grad, dtype)
 
 
 @pytest.mark.fmax_backward
@@ -124,3 +113,47 @@ def test_fmax_backward_grad_fn():
     result.backward(grad)
     utils.gems_assert_equal(a.grad, a_ref.grad)
     utils.gems_assert_equal(b.grad, b_ref.grad)
+
+
+NAN = float("nan")
+# Every pair of {1, 2, NaN}: equal values, a NaN on either side and on both.
+TIE_A = [1, 1, 1, 2, 2, 2, NAN, NAN, NAN]
+TIE_B = [1, 2, NAN, 1, 2, NAN, 1, 2, NAN]
+# (gradient to a, gradient to b) for every pair above, under each rule.
+TIE_RULES = {
+    0: [(1, 0), (0, 1), (1, 0), (1, 0), (1, 0), (1, 0), (0, 1), (0, 1), (1, 0)],
+    1: [(0.5, 0.5), (0, 1), (1, 1), (1, 0), (0.5, 0.5), (1, 1), (1, 1), (1, 1), (1, 1)],
+    2: [(0.5, 0.5), (0, 1), (1, 0), (1, 0), (0.5, 0.5), (1, 0), (0, 1), (0, 1), (1, 0)],
+}
+
+
+# Some backends replace fmax with an implementation of their own.
+_generic_fmax = pytest.mark.skipif(
+    flag_gems.fmax.__module__ != "flag_gems.ops.fmax",
+    reason="this backend replaces fmax with an implementation of its own",
+)
+
+
+@_generic_fmax
+@pytest.mark.fmax_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("rule", sorted(TIE_RULES))
+def test_fmax_backward_tie_rules(monkeypatch, dtype, rule):
+    """The three rules PyTorch used for two equal or two NaN inputs.
+
+    2.14 splits equal values and compares plainly; from 2.15 on it splits
+    equal values and selects again. The installed version picks the rule, so
+    each one is checked against the values ``tools/autograd/derivatives.yaml``
+    of that version gives for a gradient of 1.
+    """
+    a = torch.tensor(TIE_A, dtype=dtype, device=flag_gems.device).requires_grad_()
+    b = torch.tensor(TIE_B, dtype=dtype, device=flag_gems.device).requires_grad_()
+    module = importlib.import_module("flag_gems.ops.fmax")
+    monkeypatch.setattr(module, "TIE_RULE", rule)
+    grad = torch.ones(9, dtype=dtype, device=flag_gems.device)
+
+    flag_gems.fmax(a, b).backward(grad)
+
+    expected = torch.tensor(TIE_RULES[rule], dtype=dtype, device=flag_gems.device)
+    utils.gems_assert_equal(a.grad, expected[:, 0])
+    utils.gems_assert_equal(b.grad, expected[:, 1])
