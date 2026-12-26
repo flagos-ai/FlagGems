@@ -68,6 +68,9 @@ def test_argmax(shape, dim, keepdim, dtype):
 
     ref_out = torch.argmax(ref_inp, dim=dim, keepdim=keepdim)
     res_out = flag_gems.argmax(inp, dim=dim, keepdim=keepdim)
+    if flag_gems.vendor_name == "ascend" and dim is None and keepdim and cfg.TO_CPU:
+        # #8890 aligns Ascend dim=None, keepdim=True shape with torch_npu ([1]).
+        ref_out = ref_out.reshape(1)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -202,3 +205,83 @@ def test_argmax_non_inner_padding(shape, dim, keepdim):
     expected = torch.argmax(x, dim=dim, keepdim=keepdim)
     actual = flag_gems.argmax(x.to(flag_gems.device), dim=dim, keepdim=keepdim)
     utils.gems_assert_equal(actual, expected)
+
+
+# --- Ascend transposed & NaN regression (Issue #11883) ---------------------
+_ASCEND_ONLY = pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend-specific argmax transposed/NaN regression (Issue #11883)",
+)
+
+
+@pytest.mark.argmax
+@_ASCEND_ONLY
+@pytest.mark.parametrize("dim", [None, 0, 1])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_argmax_ascend_transposed(dim, dtype):
+    x = torch.tensor([[1.0, 3.0], [2.0, 0.0]], dtype=dtype, device=flag_gems.device).t()
+    ref_x = utils.to_reference(x)
+    utils.gems_assert_equal(flag_gems.argmax(x, dim=dim), torch.argmax(ref_x, dim=dim))
+
+    big = torch.randn(
+        (37, 19),
+        dtype=dtype,
+        generator=torch.Generator().manual_seed(11883),
+    ).to(flag_gems.device)
+    big_t = big.t()
+    ref_big_t = utils.to_reference(big_t)
+    utils.gems_assert_equal(
+        flag_gems.argmax(big_t, dim=dim), torch.argmax(ref_big_t, dim=dim)
+    )
+
+
+@pytest.mark.argmax
+@_ASCEND_ONLY
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_argmax_ascend_nan_flat(dtype):
+    for vals in ([1.0, _NAN, 4.0], [_NAN, 5.0, _NAN], [1.0, 4.0, _NAN]):
+        x = torch.tensor(vals, dtype=dtype, device=flag_gems.device)
+        ref_x = utils.to_reference(x)
+        utils.gems_assert_equal(flag_gems.argmax(x), torch.argmax(ref_x))
+
+    # Multi-block 1-D tensor with NaNs in multiple chunks: must return leftmost NaN.
+    long_x = torch.zeros(5000, dtype=dtype, device=flag_gems.device)
+    long_x[10] = 100.0
+    long_x[3000] = _NAN
+    long_x[4500] = _NAN
+    ref_long = utils.to_reference(long_x)
+    utils.gems_assert_equal(flag_gems.argmax(long_x), torch.argmax(ref_long))
+
+
+@pytest.mark.argmax
+@_ASCEND_ONLY
+@pytest.mark.parametrize("dim", [0, 1])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_argmax_ascend_nan_dim(dim, dtype):
+    x = torch.zeros((4, 300), dtype=dtype, device=flag_gems.device)
+    x[0, 5] = 10.0
+    x[1, 1] = _NAN
+    x[1, 200] = 99.0
+    x[2, 260] = _NAN
+    x[2, 10] = 50.0
+    x[3, :] = _NAN
+    ref_x = utils.to_reference(x)
+    utils.gems_assert_equal(flag_gems.argmax(x, dim=dim), torch.argmax(ref_x, dim=dim))
+
+
+@pytest.mark.argmax
+@_ASCEND_ONLY
+@pytest.mark.parametrize("N", [2048, 32768])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_argmax_ascend_nan_grouped(N, dtype):
+    x = torch.full((64, N), -1.0, dtype=dtype, device=flag_gems.device)
+    x[0, 5] = _NAN
+    x[0, N - 1] = 99.0
+    x[1, N // 2 + 17] = _NAN
+    x[1, 10] = 50.0
+    x[2, 5] = -0.0
+    x[2, 600] = 0.0
+    x[3, :] = _NAN
+    # torch_npu treats +0.0 as greater than -0.0; compare against CPU reference.
+    ref_x = x.cpu()
+    utils.gems_assert_equal(flag_gems.argmax(x, dim=1), torch.argmax(ref_x, dim=1))
