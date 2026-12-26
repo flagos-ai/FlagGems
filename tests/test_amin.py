@@ -317,3 +317,34 @@ def test_amin_backward_single_kernel():
     backward = [(name, count) for name, count in launches if "amin" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.amin
+@pytest.mark.parametrize(
+    "shape, dim",
+    [
+        ((4, 8, 4096), 1),  # non-inner, several K tiles
+        ((4, 4096, 8), 1),  # non-inner, several N tiles
+        ((4096, 4096), 0),  # non-inner, several N and K tiles
+        ((4096, 8), 1),  # inner, one tile per row, many rows
+        ((3, 40000), 1),  # inner, several N tiles
+    ],
+)
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_amin_dim_multi_tile(shape, dim, keepdim):
+    inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.amin(ref_inp, dim=dim, keepdim=keepdim)
+    res_out = flag_gems.amin(inp, dim=dim, keepdim=keepdim)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.amin
+@pytest.mark.parametrize("dim", [0, -1])
+def test_amin_scalar_dim(dim):
+    inp = torch.tensor(-2.5, device=flag_gems.device)
+    utils.gems_assert_equal(
+        flag_gems.amin(inp, dim=dim), torch.amin(utils.to_reference(inp), dim=dim)
+    )
