@@ -24,6 +24,11 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+)
+from flag_gems.utils.reduction_helpers import fill_scalar_
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +109,41 @@ def _fused_rms_norm_kernel_no_weight(
     tl.store(INV_RMS + pid, rrms)
 
 
+@libentry()
+@triton.jit(do_not_specialize=["eps"])
+def _fused_rms_norm_wide_kernel(
+    Y,
+    INV_RMS,
+    X,
+    W,
+    N,
+    eps,
+    BLOCK: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr,
+):
+    # A complete wide row may not fit into local memory (notably Ascend UB).
+    # Accumulate the row statistics in fixed-size chunks, then normalize each
+    # chunk from the same FP32 statistic. Preserve the fused forward's cast
+    # boundary: weight multiplication is still in FP32.
+    row = tle.program_id(0).to(tl.int64)
+    acc = tl.zeros((BLOCK,), tl.float32)
+    for start in range(0, N, BLOCK):
+        col = start + tl.arange(0, BLOCK)
+        x = tl.load(X + row * N + col, mask=col < N, other=0.0).to(tl.float32)
+        acc += x * x
+    rrms = 1 / tl.sqrt(tl.sum(acc, 0) / N + eps)
+    tl.store(INV_RMS + row, rrms)
+    for start in range(0, N, BLOCK):
+        col = start + tl.arange(0, BLOCK)
+        mask = col < N
+        x = tl.load(X + row * N + col, mask=mask, other=0.0).to(tl.float32)
+        y = x * rrms
+        if HAS_WEIGHT:
+            w = tl.load(W + col, mask=mask, other=0.0)
+            y = y * w
+        tl.store(Y + row * N + col, y, mask=mask)
+
+
 def _fused_rms_norm_forward(x, normalized_shape, weight=None, eps=1e-5):
     """
     Fused RMS normalization forward pass.
@@ -122,13 +162,29 @@ def _fused_rms_norm_forward(x, normalized_shape, weight=None, eps=1e-5):
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
 
-    BLOCK_SIZE = triton.next_power_of_2(N)
-    x = x.contiguous()
+    x = resolve_norm_operand(x).contiguous()
+    weight = resolve_norm_operand(weight)
     y = torch.empty_like(x)
     inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
 
+    if M == 0 or N == 0:
+        if N == 0:
+            fill_scalar_(inv_rms, float("nan"))
+        return y, inv_rms
+    BLOCK_SIZE = triton.next_power_of_2(N)
     with torch_device_fn.device(x.device):
-        if weight is not None:
+        if N > 4096:
+            _fused_rms_norm_wide_kernel[M,](
+                y,
+                inv_rms,
+                x,
+                weight.contiguous() if weight is not None else x,
+                N,
+                eps,
+                1024,
+                weight is not None,
+            )
+        elif weight is not None:
             weight = weight.contiguous()
             _fused_rms_norm_kernel[M,](
                 y, inv_rms, x, weight, N, 1, N, 1, N, eps, BLOCK_SIZE
@@ -215,6 +271,44 @@ def _fused_rms_norm_grad_dx_kernel_no_weight(
     dx = (dy - norm_val * row_sum_stats) * inv_rms
 
     tl.store(DX + cols * dx_stride_c, dx, mask=mask)
+
+
+@libentry()
+@triton.jit
+def _fused_rms_norm_wide_grad_dx_kernel(
+    X,
+    DY,
+    INV_RMS,
+    DX,
+    W,
+    N,
+    BLOCK: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr,
+):
+    row = tle.program_id(0).to(tl.int64)
+    inv_rms = tl.load(INV_RMS + row).to(tl.float32)
+    acc = tl.zeros((BLOCK,), tl.float32)
+    for start in range(0, N, BLOCK):
+        col = start + tl.arange(0, BLOCK)
+        mask = col < N
+        x = tl.load(X + row * N + col, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(DY + row * N + col, mask=mask, other=0.0).to(tl.float32)
+        if HAS_WEIGHT:
+            w = tl.load(W + col, mask=mask, other=0.0)
+            dy = dy * w
+        acc += (x * inv_rms) * dy
+    row_sum = tl.sum(acc, 0)
+    for start in range(0, N, BLOCK):
+        col = start + tl.arange(0, BLOCK)
+        mask = col < N
+        x = tl.load(X + row * N + col, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(DY + row * N + col, mask=mask, other=0.0).to(tl.float32)
+        if HAS_WEIGHT:
+            w = tl.load(W + col, mask=mask, other=0.0)
+            dy = dy * w
+        norm = x * inv_rms
+        dx = (dy - norm / N * row_sum) * inv_rms
+        tl.store(DX + row * N + col, dx, mask=mask)
 
 
 @libentry()
@@ -311,15 +405,42 @@ def _fused_rms_norm_backward(
     M = math.prod(input.shape[:dim])
     N = math.prod(normalized_shape)
 
+    if M == 0 or N == 0:
+        dx = (
+            torch.empty_like(input, memory_format=torch.contiguous_format)
+            if output_mask[0]
+            else None
+        )
+        dw = (
+            fill_scalar_(
+                torch.empty_like(weight, memory_format=torch.contiguous_format), 0
+            )
+            if output_mask[1]
+            else None
+        )
+        return dx, dw
     BLOCK_SIZE = triton.next_power_of_2(N)
-    x = input.contiguous()
-    dy = grad_out.contiguous()
+    x = resolve_norm_operand(input).contiguous()
+    dy = resolve_norm_operand(grad_out).contiguous()
+    weight = resolve_norm_operand(weight)
+    rstd = dense_norm_operand(rstd)
 
     dx = None
     if output_mask[0]:
         dx = torch.empty_like(x)
         with torch_device_fn.device(x.device):
-            if weight is not None:
+            if N > 4096:
+                _fused_rms_norm_wide_grad_dx_kernel[M,](
+                    x,
+                    dy,
+                    rstd,
+                    dx,
+                    weight.contiguous() if weight is not None else x,
+                    N,
+                    1024,
+                    weight is not None,
+                )
+            elif weight is not None:
                 weight = weight.contiguous()
                 _fused_rms_norm_grad_dx_kernel[M,](
                     x, dy, rstd, dx, weight, N, 1, N, 1, N, eps, BLOCK_SIZE
