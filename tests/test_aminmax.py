@@ -421,6 +421,10 @@ def _aminmax_strided_view(base, view):
 @pytest.mark.parametrize(
     "dtype",
     [
+        torch.bool,
+        torch.uint8,
+        torch.int8,
+        torch.int16,
         torch.float16,
         torch.bfloat16,
         torch.float32,
@@ -432,7 +436,10 @@ def _aminmax_strided_view(base, view):
 @pytest.mark.parametrize("keepdim", [False, True])
 @pytest.mark.parametrize("with_out", [False, True])
 def test_aminmax_no_dim_strided(view, dtype, keepdim, with_out):
-    base_cpu = torch.arange(-50, 46, dtype=dtype).reshape(8, 12)
+    values = torch.arange(-50, 46)
+    if dtype == torch.bool:
+        values = values.remainder(3) == 0
+    base_cpu = values.to(dtype).reshape(8, 12)
     base = base_cpu.to(flag_gems.device)
     inp = _aminmax_strided_view(base, view)
     ref_inp = _aminmax_strided_view(base_cpu, view)
@@ -450,10 +457,76 @@ def test_aminmax_no_dim_strided(view, dtype, keepdim, with_out):
     for i, (result, reference) in enumerate(zip(actual, expected)):
         assert result.dtype == dtype
         assert result.device == inp.device
-        torch.testing.assert_close(result.cpu(), reference, rtol=0, atol=0)
+        assert result.shape == reference.shape
+        utils.gems_assert_equal(result, reference)
         if with_out:
             assert result.data_ptr() == out[i].data_ptr()
-    torch.testing.assert_close(base.cpu(), base_cpu, rtol=0, atol=0)
+    utils.gems_assert_equal(base, base_cpu)
+
+
+@pytest.mark.aminmax
+@pytest.mark.parametrize("hole", [-(2**42), 2**42])
+@pytest.mark.parametrize("stride", [1, 2])
+def test_aminmax_global_int64_index_holes(hole, stride):
+    base_cpu = torch.full((3 * stride + 1,), hole, dtype=torch.int64)
+    ref_inp = base_cpu[1 : 1 + 3 * stride : stride]
+    ref_inp.copy_(torch.tensor([2**40 + 3, -(2**40) - 9, 2**40 + 1]))
+    base = base_cpu.to(flag_gems.device)
+    inp = base[1 : 1 + 3 * stride : stride]
+    assert inp.stride() == (stride,) and inp.storage_offset() == 1
+
+    actual = flag_gems.aminmax(inp)
+    expected = torch.aminmax(ref_inp)
+    for result, reference in zip(actual, expected):
+        utils.gems_assert_equal(result, reference)
+    utils.gems_assert_equal(base, base_cpu)
+
+
+@pytest.mark.aminmax
+@pytest.mark.parametrize("n", [1, 31, 32, 33, 1023, 1024, 1025, 65537])
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_aminmax_global_stride_boundaries(n, keepdim):
+    base_cpu = torch.full((2 * n + 3,), 99, dtype=torch.int64)
+    ref_inp = base_cpu[1 : 2 * n + 1 : 2]
+    ref_inp.fill_(1)
+    ref_inp[-1] = -7
+    base = base_cpu.to(flag_gems.device)
+    inp = base[1 : 2 * n + 1 : 2]
+
+    expected = torch.aminmax(ref_inp, keepdim=keepdim)
+    actual = flag_gems.aminmax(inp, keepdim=keepdim)
+    for result, reference in zip(actual, expected):
+        assert result.shape == reference.shape
+        utils.gems_assert_equal(result, reference)
+    utils.gems_assert_equal(base, base_cpu)
+
+
+@pytest.mark.aminmax
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_aminmax_global_nan_holes_out(keepdim):
+    base_cpu = torch.tensor([float("nan"), -3, float("nan"), 5, float("nan"), 1])
+    base = base_cpu.to(flag_gems.device)
+    inp = base[1::2]
+    expected = torch.aminmax(base_cpu[1::2], keepdim=keepdim)
+    out = tuple(torch.empty_like(ref, device=inp.device) for ref in expected)
+
+    actual = flag_gems.aminmax(inp, keepdim=keepdim, out=out)
+    for result, reference, target in zip(actual, expected, out):
+        assert result.shape == target.shape == reference.shape
+        assert result.data_ptr() == target.data_ptr()
+        utils.gems_assert_equal(result, reference)
+    utils.gems_assert_equal(base, base_cpu, equal_nan=True)
+
+
+@pytest.mark.aminmax
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_aminmax_global_scalar(keepdim):
+    inp_cpu = torch.tensor(-7, dtype=torch.int64)
+    actual = flag_gems.aminmax(inp_cpu.to(flag_gems.device), keepdim=keepdim)
+    expected = torch.aminmax(inp_cpu, keepdim=keepdim)
+    for result, reference in zip(actual, expected):
+        assert result.shape == reference.shape
+        utils.gems_assert_equal(result, reference)
 
 
 @pytest.mark.aminmax

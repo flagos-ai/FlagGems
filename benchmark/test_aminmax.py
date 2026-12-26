@@ -59,6 +59,55 @@ def test_aminmax():
     bench.run()
 
 
+class AminmaxGlobalStrideControlBenchmark(base.GenericBenchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(32, 64), (256, 1024)]
+
+
+@pytest.mark.aminmax
+@pytest.mark.parametrize(
+    "layout", ["contiguous", "transpose", "stride2", "offset", "expand"]
+)
+def test_aminmax_global_stride_control(layout):
+    def case_fn(shape, dtype):
+        rows, cols = shape
+        input_shape = {
+            "contiguous": shape,
+            "transpose": (cols, rows),
+            "stride2": (rows, cols // 2),
+            "offset": (rows - 2, cols - 4),
+            "expand": shape,
+        }[layout]
+        yield base.BenchmarkCasePlan(
+            shape={"input": list(input_shape)},
+            params={"layout": layout, "storage_shape": list(shape)},
+            builder_args=(shape,),
+        )
+
+    def build_inputs(plan, dtype, device):
+        shape = plan.builder_args[0]
+        # Uniform initialized storage makes this a layout/copy-cost control.
+        storage = torch.ones(shape, dtype=dtype, device=device)
+        inp = {
+            "contiguous": storage,
+            "transpose": storage.t(),
+            "stride2": storage[:, 1::2],
+            "offset": storage[1:-1, 2:-2],
+            "expand": storage[:1].expand(shape),
+        }[layout]
+        return inp, {"dim": None, "keepdim": False}
+
+    bench = AminmaxGlobalStrideControlBenchmark(
+        case_fn=case_fn,
+        build_inputs_fn=build_inputs,
+        op_name="aminmax",
+        torch_op=torch.aminmax,
+        gems_op=flag_gems.aminmax,
+        dtypes=[torch.float32, torch.int64],
+    )
+    bench.run()
+
+
 # ---------------------------------------------------------------------------
 # aten::_aminmax / aten::_aminmax.out
 #
