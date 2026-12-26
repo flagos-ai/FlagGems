@@ -56,7 +56,7 @@ _ATEN_INT_DTYPE_NAMES = {
 
 def _install_int_randn_guard():
     current = torch.randn
-    if getattr(current, "_flaggems_gcu_int_randn_guard", False):
+    if getattr(torch, "_flaggems_gcu_shim_int_randn_guard", False):
         return
 
     def _int_safe_randn(*args, **kwargs):
@@ -83,6 +83,7 @@ def _install_int_randn_guard():
 
     _int_safe_randn._flaggems_gcu_int_randn_guard = True
     torch.randn = _int_safe_randn
+    torch._flaggems_gcu_shim_int_randn_guard = True
 
 
 _install_int_randn_guard()

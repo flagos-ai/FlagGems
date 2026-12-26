@@ -56,6 +56,9 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.ne_ import make_zero_plan
+from flag_gems.utils.shape_utils import broadcast_shapes
+
 from .ne import ne_func, ne_func_scalar
 
 logger = logging.getLogger(__name__)
@@ -155,8 +158,23 @@ def _ne__cmp_run(A, B):
     return _launch_flat(A, B, n, 8192, 4)
 
 
-def ne_(A, B):
-    logger.debug("GEMS_ENFLAME_GCU400 NE_")
+def _check_inplace(A):
+    if torch.is_grad_enabled() and A.requires_grad:
+        if A.is_leaf:
+            raise RuntimeError(
+                "a leaf Variable that requires grad is being used in an in-place operation."
+            )
+        if A._base is not None and A._base.is_leaf and A._base.requires_grad:
+            raise RuntimeError(
+                "a view of a leaf Variable that requires grad is being used in an in-place operation."
+            )
+    if any(size > 1 and stride == 0 for size, stride in zip(A.shape, A.stride())):
+        raise RuntimeError(
+            "more than one element of the written-to tensor refers to a single memory location"
+        )
+
+
+def _ne__inplace(A, B):
     if (
         A.numel() >= _SMALL_N
         and A.device == B.device
@@ -169,6 +187,33 @@ def ne_(A, B):
         if _ne__cmp_run(A, B):
             return A
     ne_func(A, B, out0=A)
+    return A
+
+
+class _NeInplaceTensor(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A, B):
+        ctx.zero = make_zero_plan(A, B)
+        _ne__inplace(A, B)
+        ctx.mark_dirty(A)
+        return A
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return ctx.zero()
+
+
+def ne_(A, B):
+    logger.debug("GEMS_ENFLAME_GCU400 NE_")
+    _check_inplace(A)
+    if B.shape != A.shape:
+        shape = broadcast_shapes([A.shape, B.shape])
+        if tuple(shape) != tuple(A.shape):
+            raise RuntimeError("output with shape does not match the broadcast shape")
+    if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
+        return _NeInplaceTensor.apply(A, B)
+    _ne__inplace(A, B)
+    torch.autograd.graph.increment_version(A)
     return A
 
 
@@ -189,8 +234,7 @@ def _ne_scalar_tier(dtype, n):
     return (min(16384, max(1024, triton.next_power_of_2(n))), 4)
 
 
-def ne_scalar_(A, B):
-    logger.debug("GEMS_ENFLAME_GCU400 NE__SCALAR")
+def _ne_scalar__inplace(A, B):
     if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
         n = A.numel()
         if n >= _SMALL_N:
@@ -207,4 +251,27 @@ def ne_scalar_(A, B):
                 )
                 return A
     ne_func_scalar(A, B, out0=A)
+    return A
+
+
+class _NeInplaceScalar(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A, B):
+        ctx.zero = make_zero_plan(A)
+        _ne_scalar__inplace(A, B)
+        ctx.mark_dirty(A)
+        return A
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return (ctx.zero()[0], None)
+
+
+def ne_scalar_(A, B):
+    logger.debug("GEMS_ENFLAME_GCU400 NE__SCALAR")
+    _check_inplace(A)
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _NeInplaceScalar.apply(A, B)
+    _ne_scalar__inplace(A, B)
+    torch.autograd.graph.increment_version(A)
     return A

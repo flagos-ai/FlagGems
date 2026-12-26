@@ -48,6 +48,12 @@ def arange_start(
         size = (end - start + step - sgn) // step
     else:
         size = math.ceil((end - start) / step)
+        if dtype is not None and not dtype.is_floating_point:
+            # ATen derives the length from the original double scalars but casts
+            # start/step to the output dtype before producing the values, so a
+            # fractional step truncates to zero instead of rounding each value.
+            start = int(start)
+            step = int(step)
     size = int(size)
 
     BLOCK_SIZE = 128

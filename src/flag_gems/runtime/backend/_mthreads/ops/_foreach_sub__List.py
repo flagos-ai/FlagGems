@@ -447,7 +447,7 @@ def _foreach_sub__List(self, other, alpha=1):
     if not isinstance(self, (list, tuple)) or any(
         not isinstance(t, torch.Tensor) or t.device.type != "musa" for t in self
     ):
-        return default__foreach_sub__List(self, other, alpha)
+        return default__foreach_sub__List(self, other, alpha=alpha)
     """In-place ``self[i] -= alpha * other[i]`` for every entry of ``self``."""
     if isinstance(other, torch.Tensor):
         if other.numel() == 1:
