@@ -100,6 +100,25 @@ def assert_close(
         ref = ref.to(torch.float32)
     if rtol is None:
         rtol = RESOLUTION[dtype]
+    if (
+        dtype.is_complex
+        and runtime.device.vendor_name == "ascend"
+        and isinstance(res, torch.Tensor)
+        and isinstance(ref, torch.Tensor)
+    ):
+        # Ascend's aclnnIsClose rejects complex inputs (error 161002), so
+        # compare the real and imaginary components separately through the
+        # real isclose path. view_as_real is a metadata view, so no compute
+        # kernel is involved and the tensors stay on their device. Other
+        # vendors keep the direct complex comparison.
+        torch.testing.assert_close(
+            torch.view_as_real(res),
+            torch.view_as_real(ref),
+            atol=atol * reduce_dim,
+            rtol=rtol,
+            equal_nan=equal_nan,
+        )
+        return
     torch.testing.assert_close(
         res, ref, atol=atol * reduce_dim, rtol=rtol, equal_nan=equal_nan
     )

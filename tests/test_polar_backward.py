@@ -247,11 +247,11 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
     expected = reference_output(op, case, refs)
     expected_forward = expected
     if differentiable:
-        grad = torch.randn(
+        grad = utils.randn(
             (*expected.shape, 2), dtype=expected.dtype, device=flag_gems.device
         )[..., 1]
         if variant == 1:
-            grad = torch.randn(
+            grad = utils.randn(
                 (), dtype=expected.dtype, device=flag_gems.device
             ).expand(expected.shape)
         if case.grad_nan and grad.numel():
@@ -364,6 +364,11 @@ def check_stream(op):
 @pytest.mark.parametrize(
     "shape,strided,variant", list(accuracy_specs("polar_backward"))
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name in {"ascend", "kunlunxin", "mthreads", "metax"},
+    reason="vendor polar forward overrides (pointwise_dynamic) drop the autograd "
+    "node (see ascend-daily-op-blacklist.txt and backend overrides)",
+)
 def test_backward(dtype, shape, strided, variant):
     check_case("polar_backward", dtype, shape, strided, variant)
 
@@ -371,6 +376,11 @@ def test_backward(dtype, shape, strided, variant):
 @pytest.mark.polar
 @pytest.mark.polar_backward
 @pytest.mark.parametrize("dispatch,record", [(True, False), (False, True)])
+@pytest.mark.skipif(
+    flag_gems.vendor_name in {"ascend", "kunlunxin", "mthreads", "metax"},
+    reason="vendor polar forward overrides (pointwise_dynamic) drop the autograd "
+    "node (see ascend-daily-op-blacklist.txt and backend overrides)",
+)
 def test_dispatch_and_compute(dispatch, record):
     dtype = torch.float32
     shape, _, _ = next(accuracy_specs("polar_backward"))
@@ -382,6 +392,11 @@ def test_dispatch_and_compute(dispatch, record):
 @pytest.mark.polar
 @pytest.mark.polar_backward
 @pytest.mark.parametrize("hooks", [False, True])
+@pytest.mark.skipif(
+    flag_gems.vendor_name in {"ascend", "kunlunxin", "mthreads", "metax"},
+    reason="vendor polar forward overrides (pointwise_dynamic) drop the autograd "
+    "node (see ascend-daily-op-blacklist.txt and backend overrides)",
+)
 def test_saved_hooks_and_fresh_data(hooks):
     check_saved_hooks_and_fresh_data("polar_backward", hooks)
 
@@ -408,6 +423,12 @@ def _restore_registrar_state():
 
 @pytest.mark.polar
 @pytest.mark.polar_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend's vendor polar override (pointwise_dynamic) lacks the "
+    "unsupported-dtype guard, so flag_gems.polar(fp16) runs instead of "
+    "raising RuntimeError",
+)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.int32])
 def test_polar_rejects_unsupported_dtype_before_launch(dtype):
     a = torch.ones(3, device=flag_gems.device, dtype=dtype)

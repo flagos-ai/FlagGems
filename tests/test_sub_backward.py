@@ -155,11 +155,11 @@ def test_sub_backward_complex_tensor_tensor(
             "enflame device aten complex sub backward aborts the process; "
             "run with --ref cpu to exercise the kernel"
         )
-    inp1 = torch.randn(shape_a, dtype=dtype_a, device=flag_gems.device)
+    inp1 = utils.randn(shape_a, dtype=dtype_a, device=flag_gems.device)
     if dtype_b == torch.int64:
         inp2 = torch.randint(-5, 5, shape_b, dtype=dtype_b, device=flag_gems.device)
     else:
-        inp2 = torch.randn(shape_b, dtype=dtype_b, device=flag_gems.device)
+        inp2 = utils.randn(shape_b, dtype=dtype_b, device=flag_gems.device)
     ref1 = utils.to_reference(inp1).requires_grad_(requires_grad[0])
     ref2 = utils.to_reference(inp2).requires_grad_(requires_grad[1])
     res1 = inp1.detach().requires_grad_(requires_grad[0])
@@ -169,7 +169,7 @@ def test_sub_backward_complex_tensor_tensor(
     res_out = flag_gems.sub(res1, res2, alpha=alpha)
     assert res_out.dtype == ref_out.dtype
     utils.gems_assert_close(res_out, ref_out, ref_out.dtype)
-    grad = torch.randn_like(res_out)
+    grad = utils.randn_like(res_out)
     inputs = tuple(t for t in (ref1, ref2) if t.requires_grad)
     ref_grads = torch.autograd.grad(ref_out, inputs, utils.to_reference(grad))
     res_grads = torch.autograd.grad(
@@ -196,7 +196,7 @@ def test_sub_backward_complex_scalar(scalar_first, alpha, dtype):
         pytest.skip("Ascend does not support complex32")
     if flag_gems.vendor_name == "tsingmicro":
         pytest.skip("TX81 does not support complex32")
-    tensor = torch.randn((2, 3), dtype=dtype, device=flag_gems.device)
+    tensor = utils.randn((2, 3), dtype=dtype, device=flag_gems.device)
     ref_tensor = utils.to_reference(tensor).requires_grad_()
     res_tensor = tensor.detach().requires_grad_()
     scalar = 1.25 - 0.75j
@@ -213,7 +213,7 @@ def test_sub_backward_complex_scalar(scalar_first, alpha, dtype):
     )
     assert res_out.dtype == ref_out.dtype
     utils.gems_assert_close(res_out, ref_out, dtype)
-    grad = torch.randn_like(res_out)
+    grad = utils.randn_like(res_out)
     (ref_grad,) = torch.autograd.grad(ref_out, ref_tensor, utils.to_reference(grad))
     (res_grad,) = torch.autograd.grad(res_out, res_tensor, grad)
     utils.gems_assert_close(res_grad, ref_grad, dtype)
@@ -235,8 +235,8 @@ def test_sub_backward_complex_conjugate_semantics(dtype):
             )
     # A non-real alpha makes the conjugate in -grad * conj(alpha) observable.
     # This scalar loss also checks conjugate-bit handling in autograd.
-    inp = torch.randn((2, 3), dtype=dtype, device=flag_gems.device)
-    other = torch.randn((1, 3), dtype=dtype, device=flag_gems.device)
+    inp = utils.randn((2, 3), dtype=dtype, device=flag_gems.device)
+    other = utils.randn((1, 3), dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp).requires_grad_()
     ref_other = utils.to_reference(other).requires_grad_()
     res_inp = inp.detach().requires_grad_()
@@ -266,15 +266,15 @@ def test_sub_backward_registered_dispatch(dtype, scalar_first):
             "enflame device aten complex sub backward aborts the process; "
             "run with --ref cpu to exercise the kernel"
         )
-    tensor = torch.randn((4, 4), dtype=dtype, device=flag_gems.device)
-    other = torch.randn_like(tensor)
+    tensor = utils.randn((4, 4), dtype=dtype, device=flag_gems.device)
+    other = utils.randn_like(tensor)
     ref_tensor = utils.to_reference(tensor).requires_grad_()
     ref_other = utils.to_reference(other).requires_grad_()
     res_tensor = tensor.detach().requires_grad_()
     res_other = other.detach().requires_grad_()
     alpha = 0.5 + 0.25j if dtype.is_complex else 0.5
     ref_out = torch.sub(ref_tensor, ref_other, alpha=alpha)
-    grad = torch.randn_like(tensor)
+    grad = utils.randn_like(tensor)
     ref_grads = torch.autograd.grad(
         ref_out, (ref_tensor, ref_other), utils.to_reference(grad)
     )
