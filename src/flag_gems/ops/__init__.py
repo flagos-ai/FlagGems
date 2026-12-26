@@ -2024,6 +2024,8 @@ from flag_gems.ops.zero_backward import zero_backward
 from flag_gems.ops.zeros import zero_, zeros
 from flag_gems.ops.zeros_like import zeros_like
 
+safe_softmax = _safe_softmax
+
 __all__ = [
     "__iand___scalar",
     "__iand___tensor",
@@ -3570,6 +3572,7 @@ __all__ = [
     "rsub_backward",
     "rsub_scalar",
     "rsub_tensor",
+    "safe_softmax",
     "scalar_tensor",
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_backward",
