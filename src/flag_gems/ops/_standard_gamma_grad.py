@@ -129,7 +129,6 @@ def _standard_gamma_grad_one(alpha, x):
     return result
 
 
-@pointwise_dynamic(is_tensor=[True, True], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def _standard_gamma_grad_func(self_grad, output):
     # Preserve double precision for fp64 inputs; otherwise compute in fp32
@@ -143,8 +142,19 @@ def _standard_gamma_grad_func(self_grad, output):
     return _standard_gamma_grad_one(alpha, x).to(self_grad.dtype)
 
 
-def standard_gamma_grad(self_grad, output):
-    logger.debug("GEMS STANDARD_GAMMA_GRAD")
+def _make_standard_gamma_grad_kernel(config=None):
+    return pointwise_dynamic(
+        _standard_gamma_grad_func,
+        is_tensor=[True, True],
+        promotion_methods=[(0, 1, "DEFAULT")],
+        config=config,
+    )
+
+
+_standard_gamma_grad_kernel = _make_standard_gamma_grad_kernel()
+
+
+def _check_standard_gamma_grad_inputs(self_grad, output):
     # Match the native _standard_gamma_grad dtype contract: both inputs must be
     # floating point and share the same dtype (no promotion of mixed or integer
     # inputs).
@@ -158,4 +168,9 @@ def standard_gamma_grad(self_grad, output):
             "_standard_gamma_grad: expected self_grad and output to have the "
             f"same dtype, got {self_grad.dtype} and {output.dtype}"
         )
-    return _standard_gamma_grad_func(self_grad, output)
+
+
+def standard_gamma_grad(self_grad, output):
+    logger.debug("GEMS STANDARD_GAMMA_GRAD")
+    _check_standard_gamma_grad_inputs(self_grad, output)
+    return _standard_gamma_grad_kernel(self_grad, output)

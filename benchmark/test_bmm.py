@@ -14,6 +14,7 @@
 
 import pytest
 import torch
+import triton
 
 import flag_gems
 from flag_gems import bmm_w8a8_fp8
@@ -294,3 +295,29 @@ def test_bmm_w8a8_fp8():
     bench.baseline_name = baseline_name
     bench.set_gems(_gems_bmm_w8a8_fp8)
     bench.run()
+
+
+@pytest.mark.bmm
+def test_hopper_attention_product(monkeypatch):
+    if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
+        pytest.skip("requires NVIDIA CUDA")
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if (
+        props.major != 9
+        or props.multi_processor_count != 132
+        or triton.__version__ not in ("3.2.0", "3.6.0", "3.7.1")
+    ):
+        pytest.skip("requires validated H100 stack")
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", True)
+
+    class HopperBmm(base.Benchmark):
+        def get_input_iter(self, dtype):
+            yield from _input_fn(8, 1025, 1025, 64, dtype, self.device, True)
+            yield from _input_fn(16, 2049, 64, 2049, dtype, self.device, False)
+            x = torch.randn(8, 128, 1024, device=self.device, dtype=dtype)
+            w = torch.randn(3072, 1024, device=self.device, dtype=dtype)
+            yield x.transpose(0, 1), w.T.expand(128, -1, -1)
+
+    HopperBmm(
+        op_name="bmm", torch_op=torch.bmm, gems_op=flag_gems.bmm, dtypes=[torch.float32]
+    ).run()
