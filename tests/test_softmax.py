@@ -327,15 +327,32 @@ def test_softmax_backward_kernel_attribution(dtype):
         assert result.data_ptr() == launch.call_args.args[2].data_ptr()
         return
 
-    from torch.profiler import ProfilerActivity, profile
+    from torch.profiler import ProfilerActivity, profile, supported_activities
 
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    activity = ProfilerActivity.CUDA
+    if flag_gems.vendor_name == "hygon":
+        activities = supported_activities()
+        activity = getattr(ProfilerActivity, flag_gems.device.upper(), None)
+        if activity not in activities:
+            activity = getattr(ProfilerActivity, "PrivateUse1", None)
+        if activity not in activities:
+            pytest.skip(f"Device kernel profiling is unavailable on {flag_gems.device}")
+
+    flag_gems.softmax_backward(grad, saved_out, 0, dtype)
+    flag_gems.runtime.torch_device_fn.synchronize()
+    with profile(activities=[activity]) as prof:
         flag_gems.softmax_backward(grad, saved_out, 0, dtype)
         flag_gems.runtime.torch_device_fn.synchronize()
 
     launches = {
         event.key for event in prof.key_averages() if event.device_time_total > 0
     }
+    if flag_gems.vendor_name == "hygon" and not saved_out.is_cuda:
+        assert [
+            name for name in launches if "softmax_backward_kernel_inner" in name
+        ], launches
+        return
+
     assert [
         name for name in launches if "softmax_backward_split_reduce" in name
     ], launches
