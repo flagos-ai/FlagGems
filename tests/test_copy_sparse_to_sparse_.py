@@ -140,3 +140,169 @@ def test_copy_sparse_to_sparse_nonempty_grow():
     assert res.shape == ref.shape
     utils.gems_assert_equal(res._indices(), ref._indices())
     utils.gems_assert_equal(res._values(), ref._values())
+
+
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason="sparse layout not supported on this device",
+)
+@pytest.mark.copy_sparse_to_sparse_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("nnz", [0, 1, 7, 137, 1025, 8193])
+@pytest.mark.parametrize("non_blocking", [False, True])
+def test_copy_sparse_to_sparse_dynamic_nnz_and_empty(dtype, nnz, non_blocking):
+    shape = (max(nnz, 1), 3)
+    if nnz == 0:
+        idx = torch.empty((1, 0), dtype=torch.int64, device=flag_gems.device)
+        vals = torch.empty((0, 3), dtype=dtype, device=flag_gems.device)
+    else:
+        idx = torch.arange(nnz, dtype=torch.int64, device=flag_gems.device).unsqueeze(0)
+        vals = torch.randn((nnz, 3), dtype=dtype, device=flag_gems.device)
+    src = torch.sparse_coo_tensor(idx, vals, shape, is_coalesced=True)
+    src_idx_orig = utils.to_reference(src._indices().clone())
+    src_val_orig = utils.to_reference(src._values().clone())
+    dst = torch.sparse_coo_tensor(
+        idx.clone(), torch.zeros_like(vals), shape, is_coalesced=False
+    )
+    ref = torch.ops.aten.copy_sparse_to_sparse_.default(
+        utils.to_reference(dst.clone()), utils.to_reference(src), non_blocking
+    )
+    res = flag_gems.copy_sparse_to_sparse_(dst, src, non_blocking=non_blocking)
+    assert res is dst
+    assert res.is_coalesced() == ref.is_coalesced()
+    utils.gems_assert_equal(res._indices(), ref._indices())
+    utils.gems_assert_equal(res._values(), ref._values())
+    utils.gems_assert_equal(src._indices(), src_idx_orig)
+    utils.gems_assert_equal(src._values(), src_val_orig)
+
+
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason="sparse layout not supported on this device",
+)
+@pytest.mark.copy_sparse_to_sparse_
+@pytest.mark.parametrize(
+    ("src_dtype", "dst_dtype"),
+    [
+        (torch.float32, torch.float16),
+        (torch.float16, torch.float32),
+        (torch.float32, torch.bfloat16),
+        (torch.bfloat16, torch.float32),
+    ],
+)
+@pytest.mark.parametrize("nnz", [5, 1500])
+def test_copy_sparse_to_sparse_cross_dtype_and_special_values(
+    src_dtype, dst_dtype, nnz
+):
+    idx = torch.arange(nnz, dtype=torch.int64, device=flag_gems.device).unsqueeze(0)
+    vals = torch.randn((nnz,), dtype=src_dtype, device=flag_gems.device)
+    vals[0] = float("nan")
+    vals[1] = float("inf")
+    vals[2] = float("-inf")
+    vals[3] = 0.0
+    vals[4] = -0.0
+    src = torch.sparse_coo_tensor(idx, vals, (nnz,), is_coalesced=True)
+    dst = torch.sparse_coo_tensor(
+        idx.clone(),
+        torch.zeros((nnz,), dtype=dst_dtype, device=flag_gems.device),
+        (nnz,),
+        is_coalesced=False,
+    )
+    ref = torch.ops.aten.copy_sparse_to_sparse_.default(
+        utils.to_reference(dst.clone()), utils.to_reference(src)
+    )
+    res = flag_gems.copy_sparse_to_sparse_(dst, src)
+    assert res.dtype == dst_dtype
+    assert res.is_coalesced() == ref.is_coalesced()
+    utils.gems_assert_equal(res._indices(), ref._indices())
+    utils.gems_assert_equal(res._values(), ref._values(), equal_nan=True)
+
+
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason="sparse layout not supported on this device",
+)
+@pytest.mark.copy_sparse_to_sparse_
+def test_copy_sparse_to_sparse_api_log_and_errors(caplog):
+    idx = torch.tensor([[0, 1], [1, 0]], device=flag_gems.device)
+    src = torch.sparse_coo_tensor(
+        idx, torch.tensor([1.0, 2.0], device=flag_gems.device), (2, 2)
+    )
+    dst = torch.sparse_coo_tensor(
+        idx.clone(), torch.zeros(2, device=flag_gems.device), (2, 2)
+    )
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.copy_sparse_to_sparse_)
+    ):
+        flag_gems.copy_sparse_to_sparse_(dst, src)
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.copy_sparse_to_sparse_)} COPY_SPARSE_TO_SPARSE_"
+        in caplog.text
+    )
+
+    dense = torch.zeros((2, 2), device=flag_gems.device)
+    with pytest.raises(RuntimeError, match="sparse COO"):
+        flag_gems.copy_sparse_to_sparse_(dense, src)
+
+    cpu_src = torch.sparse_coo_tensor(
+        torch.tensor([[0], [0]]), torch.tensor([1.0]), (2, 2)
+    )
+    with pytest.raises(RuntimeError, match="same device"):
+        flag_gems.copy_sparse_to_sparse_(dst, cpu_src)
+
+    leaf_dst = torch.sparse_coo_tensor(
+        idx.clone(), torch.zeros(2, device=flag_gems.device), (2, 2), requires_grad=True
+    )
+    with pytest.raises(RuntimeError, match="leaf Variable"):
+        flag_gems.copy_sparse_to_sparse_(leaf_dst, src)
+
+
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason="sparse layout not supported on this device",
+)
+@pytest.mark.copy_sparse_to_sparse_
+def test_copy_sparse_to_sparse_partial_overlap():
+    base = torch.arange(16, dtype=torch.float32, device=flag_gems.device)
+    idx = torch.arange(8, dtype=torch.int64, device=flag_gems.device).unsqueeze(0)
+    src = torch.sparse_coo_tensor(idx, base[:8], (8,), is_coalesced=True)
+    dst = torch.sparse_coo_tensor(idx.clone(), base[4:12], (8,), is_coalesced=False)
+
+    ref_base = utils.to_reference(base.clone())
+    ref_idx = utils.to_reference(idx.clone())
+    ref_src = torch.sparse_coo_tensor(ref_idx, ref_base[:8], (8,), is_coalesced=True)
+    ref_dst = torch.sparse_coo_tensor(
+        ref_idx.clone(), ref_base[4:12], (8,), is_coalesced=False
+    )
+    ref = torch.ops.aten.copy_sparse_to_sparse_.default(ref_dst, ref_src)
+    res = flag_gems.copy_sparse_to_sparse_(dst, src)
+    assert res is dst
+    utils.gems_assert_equal(res._indices(), ref._indices())
+    utils.gems_assert_equal(res._values(), ref._values())
+
+
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason="sparse layout not supported on this device",
+)
+@pytest.mark.copy_sparse_to_sparse_
+@pytest.mark.parametrize("dtype", [torch.int8, torch.int32, torch.int64, torch.bool])
+def test_copy_sparse_to_sparse_int_and_bool_odd(dtype):
+    nnz = 517
+    idx = torch.arange(nnz, dtype=torch.int64, device=flag_gems.device).unsqueeze(0)
+    if dtype == torch.bool:
+        vals = torch.arange(nnz, device=flag_gems.device) % 2 == 0
+    else:
+        vals = torch.randint(-10, 10, (nnz,), dtype=dtype, device=flag_gems.device)
+    src = torch.sparse_coo_tensor(idx, vals, (nnz,), is_coalesced=True)
+    dst = torch.sparse_coo_tensor(
+        idx.clone(), torch.zeros_like(vals), (nnz,), is_coalesced=False
+    )
+    ref = torch.ops.aten.copy_sparse_to_sparse_.default(
+        utils.to_reference(dst.clone()), utils.to_reference(src)
+    )
+    res = flag_gems.copy_sparse_to_sparse_(dst, src)
+    assert res is dst
+    assert res.is_coalesced() == ref.is_coalesced()
+    utils.gems_assert_equal(res._indices(), ref._indices())
+    utils.gems_assert_equal(res._values(), ref._values())
