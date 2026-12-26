@@ -104,6 +104,49 @@ LAYER_NORM_FORWARD_SHAPES = LAYER_NORM_SHAPES + LAYER_NORM_MEDIUM_SHAPES
 LAYER_NORM_BACKWARD_CASES = [(shape, shape[1:]) for shape in LAYER_NORM_SHAPES]
 
 
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX dispatch")
+@pytest.mark.native_layer_norm
+@pytest.mark.parametrize(
+    "shape, dtype, affine, specialized",
+    [
+        ((4, 1280), torch.float16, True, True),
+        ((31, 1280), torch.float16, True, True),
+        ((5, 1500, 1280), torch.float16, True, True),
+        ((13, 768), torch.float16, True, False),
+        ((4, 1280), torch.float32, True, False),
+        ((4, 1280), torch.float16, False, False),
+    ],
+)
+def test_metax_native_layer_norm_dispatch(shape, dtype, affine, specialized, caplog):
+    torch.manual_seed(0)
+    x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    if shape[0] == 31:
+        x = x.T.contiguous().T
+    norm = shape[-1:]
+    weight = torch.randn(norm, dtype=dtype, device=x.device) if affine else None
+    bias = torch.randn_like(weight) if affine else None
+    expected = torch.ops.aten.native_layer_norm.default(
+        utils.to_reference(x, True),
+        norm,
+        utils.to_reference(weight, True),
+        utils.to_reference(bias, True),
+        1e-5,
+    )
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.native_layer_norm)
+    ):
+        result = flag_gems.native_layer_norm(x, norm, weight, bias, 1e-5)
+    used_fixed = "GEMS_METAX NATIVE_LAYER_NORM C550 FP16 1280" in caplog.text
+    on_c550 = "C550" in torch.cuda.get_device_name(x.device)
+    assert used_fixed == (specialized and on_c550)
+    for actual, reference, target_dtype in zip(
+        result, expected, (dtype, torch.float32, torch.float32)
+    ):
+        assert actual.dtype == target_dtype
+        assert actual.shape == reference.shape
+        utils.gems_assert_close(actual, reference, target_dtype)
+
+
 @pytest.mark.native_layer_norm
 # Cover one-, two-, and three-dimensional normalized suffixes of equal size.
 @pytest.mark.parametrize(

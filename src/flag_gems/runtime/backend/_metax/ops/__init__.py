@@ -235,6 +235,7 @@ from .mvlgamma_ import mvlgamma_
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
 from .nanquantile import nanquantile
 from .nansum import nansum, nansum_out
+from .native_layer_norm import native_layer_norm
 from .new_ones import new_ones
 from .nonzero import nonzero
 from .nonzero_numpy import nonzero_numpy
@@ -557,6 +558,7 @@ __all__ = [
     "nanquantile",
     "nansum",
     "nansum_out",
+    "native_layer_norm",
     "new_ones",
     "nonzero",
     "nonzero_numpy",
