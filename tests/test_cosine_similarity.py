@@ -39,13 +39,22 @@ SHAPE_DIM = [
     ((16, 32, 64), -1),
     ((16, 32, 64), 1),
     ((8, 4, 8, 16), 2),
+    # Long rows that exercise the tiled path (d >= 1024): an exact block
+    # multiple, short non-divisible tails, several X tiles with a partial
+    # trailing tile, and non-last reduction dims moved to the last axis.
+    ((4, 1025), 1),  # non-divisible tail
+    ((8, 1024), 1),  # exact multiple, multiple X tiles
+    ((64, 2500), 1),  # non-divisible, multiple X tiles
+    ((33, 4096), 1),  # partial trailing X tile
+    ((8, 1024, 64), 1),  # 3-D reduction dim, divisible
+    ((8, 1025, 32), 1),  # 3-D reduction dim, non-divisible
 ]
 
 
 @pytest.mark.cosine_similarity
 @pytest.mark.parametrize("shape, dim", SHAPE_DIM)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
-def test_cosine_similarity_accuracy(shape, dim, dtype):
+def test_cosine_similarity_accuracy(shape, dim, dtype, caplog):
     torch.manual_seed(0)
     x1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     x2 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
@@ -53,7 +62,14 @@ def test_cosine_similarity_accuracy(shape, dim, dtype):
     ref_x2 = utils.to_reference(x2, True)
 
     ref_out = torch.cosine_similarity(ref_x1, ref_x2, dim=dim, eps=1e-8)
-    res_out = flag_gems.cosine_similarity(x1, x2, dim=dim, eps=1e-8)
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.cosine_similarity)
+    ):
+        res_out = flag_gems.cosine_similarity(x1, x2, dim=dim, eps=1e-8)
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.cosine_similarity)} COSINE_SIMILARITY"
+        in caplog.text
+    )
 
     reduce_dim = shape[dim]
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=reduce_dim)
