@@ -3098,7 +3098,16 @@ _FULL_CONFIG = (
         None,
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
-    ("rot90", rot90),
+    (
+        "rot90",
+        rot90,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if rot90 is _ops.rot90
+            else ()
+        ),
+    ),
     (
         "round",
         round,
