@@ -2060,3 +2060,631 @@ router_gemm_hygon_narrow_matrix:
     BK: 128
   num_warps: 4
   num_stages: 3
+
+
+# FP8 w8a8 GEMM (Hygon BW1101 / gfx938).
+# For generic tiled kernels, GROUP_M controls CTA ordering: it decides how many M-tiles share
+# one N-tile column and therefore the L2 reuse for the GEMM shapes.
+# num_stages=1 entries are intentional -- on gfx938 both operands stage
+# through a 16 KiB LDS region and deeper pipelining only adds LDS traffic.
+# Shared FP8 candidate pool. Default may shortlist generic tiles after legality
+# checks. Expanded benchmarks the entire legal pool.
+# gfx938 candidates for tiled GEMM and the full split-K pipeline.
+mm_w8a8_fp8:
+- gen: true
+  param_map: &fp8_pipeline_params
+    META:
+      BLOCK_M: block_m
+      BLOCK_N: block_n
+      BLOCK_K: block_k
+      GROUP_M: group_m
+      SPLIT_K: split_k
+      FAMILY: family
+    num_warps: warps
+    num_stages: stages
+  family: [DEFAULT]
+  block_m: [16]
+  block_n: [16]
+  block_k: [128]
+  group_m: [8]
+  split_k: [1]
+  warps: [1]
+  stages: [1, 2]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [DEFAULT]
+  block_m: [16]
+  block_n: [32]
+  block_k: [256, 512]
+  group_m: [8]
+  split_k: [1]
+  warps: [1, 2]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [DEFAULT]
+  block_m: [16]
+  block_n: [64]
+  block_k: [64, 256, 512]
+  group_m: [1, 8]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [DEFAULT]
+  block_m: [16, 32]
+  block_n: [256]
+  block_k: [64, 128]
+  group_m: [1]
+  split_k: [1]
+  warps: [4, 8]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [DEFAULT]
+  block_m: [32]
+  block_n: [32]
+  block_k: [256, 512]
+  group_m: [8]
+  split_k: [1]
+  warps: [2, 4]
+  stages: [1, 2]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [DEFAULT]
+  block_m: [32]
+  block_n: [64]
+  block_k: [256, 512]
+  group_m: [1, 8]
+  split_k: [1]
+  warps: [4, 8]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [DEFAULT]
+  block_m: [64]
+  block_n: [64, 128]
+  block_k: [128, 256]
+  group_m: [8]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [DEFAULT]
+  block_m: [64]
+  block_n: [64]
+  block_k: [512]
+  group_m: [8]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [DEFAULT]
+  block_m: [128]
+  block_n: [128]
+  block_k: [128, 256]
+  group_m: [1, 8]
+  split_k: [1]
+  warps: [4, 8]
+  stages: [1, 2]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [DEFAULT]
+  block_m: [256]
+  block_n: [128]
+  block_k: [128]
+  group_m: [8]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [DEFAULT]
+  block_m: [256]
+  block_n: [256]
+  block_k: [64]
+  group_m: [1, 4, 8, 16]
+  split_k: [1]
+  warps: [8]
+  stages: [2]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [DEFAULT]
+  block_m: [16, 32]
+  block_n: [128]
+  block_k: [128]
+  group_m: [8]
+  split_k: [4, 8, 16]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [DEFAULT]
+  block_m: [16, 32, 128]
+  block_n: [64]
+  block_k: [256]
+  group_m: [8]
+  split_k: [4]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [DEFAULT]
+  block_m: [16]
+  block_n: [256]
+  block_k: [128]
+  group_m: [8]
+  split_k: [4, 8, 16]
+  warps: [8]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [DEFAULT]
+  block_m: [128]
+  block_n: [128]
+  block_k: [128]
+  group_m: [8]
+  split_k: [2, 4, 8]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [DEFAULT]
+  block_m: [128]
+  block_n: [128]
+  block_k: [256]
+  group_m: [8]
+  split_k: [4]
+  warps: [8]
+  stages: [1]
+# The small-M swapped stream kernel also supports four waves for this tile.
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [DEFAULT]
+  block_m: [16]
+  block_n: [32]
+  block_k: [256]
+  group_m: [8]
+  split_k: [2, 4, 8]
+  warps: [4]
+  stages: [2]
+
+# Adjacent split count validated for small M / narrow N.
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [DEFAULT]
+  block_m: [16]
+  block_n: [64]
+  block_k: [256]
+  group_m: [8]
+  split_k: [8]
+  warps: [4]
+  stages: [1]
+# Compete with the swapped stream kernel using the complete tiled pipeline.
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [TILED]
+  block_m: [16]
+  block_n: [32]
+  block_k: [256]
+  group_m: [8]
+  split_k: [8]
+  warps: [1]
+  stages: [2]
+
+# Per-launch HCU staging hints. 1 = synchronous, 2 = single slot, 3 = double.
+# Added to both Default and Expanded only on compatible gfx938 compilers.
+mm_w8a8_fp8_buffered:
+- gen: true
+  param_map: &fp8_buffer_params
+    META:
+      BLOCK_M: block_m
+      BLOCK_N: block_n
+      BLOCK_K: block_k
+      GROUP_M: group_m
+      SPLIT_K: split_k
+      FAMILY: family
+      BUFFER_MODE: buffer_mode
+    num_warps: warps
+    num_stages: stages
+  family: [BUFFERED]
+  buffer_mode: [1, 2, 3]
+  block_m: [16]
+  block_n: [32]
+  block_k: [256]
+  group_m: [1]
+  split_k: [1]
+  warps: [1]
+  stages: [2]
+- gen: true
+  param_map: *fp8_buffer_params
+  family: [BUFFERED]
+  buffer_mode: [1, 2, 3]
+  block_m: [16]
+  block_n: [64]
+  block_k: [256]
+  group_m: [1]
+  split_k: [1]
+  warps: [4]
+  stages: [2]
+- gen: true
+  param_map: *fp8_buffer_params
+  family: [BUFFERED]
+  buffer_mode: [1, 2, 3]
+  block_m: [64]
+  block_n: [64]
+  block_k: [128]
+  group_m: [1]
+  split_k: [1]
+  warps: [4]
+  stages: [2]
+- gen: true
+  param_map: *fp8_buffer_params
+  family: [BUFFERED]
+  buffer_mode: [1, 2, 3]
+  block_m: [128]
+  block_n: [128]
+  block_k: [128]
+  group_m: [1]
+  split_k: [1]
+  warps: [8]
+  stages: [2]
+
+mm_w8a8_fp8_ws_panels:
+
+# WS_PANEL, 4 compute waves. BM controls the accumulator count.
+- gen: true
+  param_map: &fp8_asm_params
+    META: {BLOCK_M: block_m, BLOCK_N: block_n, BLOCK_K: block_k, SPLIT_K: split_k, FAMILY: family}
+    num_warps: warps
+    num_stages: stages
+  family: [WS_PANEL]
+  block_m: [64, 128]
+  block_n: [256]
+  block_k: [128]
+  split_k: [1]
+  warps: [8]
+  stages: [1]
+# WS_DEEP, 16 rows per compute wave plus four producers.
+- gen: true
+  param_map: *fp8_asm_params
+  family: [WS_DEEP]
+  block_m: [64]
+  block_n: [128]
+  block_k: [256]
+  split_k: [1]
+  warps: [8]
+  stages: [1]
+- gen: true
+  param_map: *fp8_asm_params
+  family: [WS_DEEP]
+  block_m: [128]
+  block_n: [128]
+  block_k: [256]
+  split_k: [1]
+  warps: [12]
+  stages: [1]
+# WS_RECT
+- gen: true
+  param_map: *fp8_asm_params
+  family: [WS_RECT]
+  block_m: [128]
+  block_n: [192]
+  block_k: [128]
+  split_k: [1]
+  warps: [8]
+  stages: [1]
+- gen: true
+  param_map: *fp8_asm_params
+  family: [WS_RECT]
+  block_m: [256]
+  block_n: [192]
+  block_k: [128]
+  split_k: [1]
+  warps: [12]
+  stages: [1]
+- gen: true
+  param_map: *fp8_asm_params
+  family: [WS_DEEP]
+  block_m: [128]
+  block_n: [96]
+  block_k: [256]
+  split_k: [1]
+  warps: [12]
+  stages: [1]
+# WS_TRANSPOSED swaps the register and LDS operands.
+- gen: true
+  param_map: *fp8_asm_params
+  family: [WS_TRANSPOSED]
+  block_m: [192]
+  block_n: [256]
+  block_k: [128]
+  split_k: [1]
+  warps: [12]
+  stages: [1]
+
+mm_w8a8_fp8_ws_wide:
+# WS_WIDE
+- gen: true
+  param_map: *fp8_asm_params
+  family: [WS_WIDE]
+  block_m: [128]
+  block_n: [256]
+  block_k: [128]
+  split_k: [1]
+  warps: [8]
+  stages: [1]
+- gen: true
+  param_map: *fp8_asm_params
+  family: [WS_WIDE]
+  block_m: [192]
+  block_n: [256]
+  block_k: [128]
+  split_k: [1]
+  warps: [10]
+  stages: [1]
+- gen: true
+  param_map: *fp8_asm_params
+  family: [WS_WIDE]
+  block_m: [256]
+  block_n: [256]
+  block_k: [128]
+  split_k: [1]
+  warps: [12]
+  stages: [1]
+# Cached and standard writeback share geometry.
+- gen: true
+  param_map:
+    META: {BLOCK_M: block_m, BLOCK_N: block_n, BLOCK_K: block_k, SPLIT_K: split_k, FAMILY: family, CACHE_WRITEBACK: cache_writeback, LONG_K: long_k}
+    num_warps: warps
+    num_stages: stages
+  family: [WS_WIDE]
+  long_k: [1]
+  cache_writeback: [0, 1]
+  block_m: [256]
+  block_n: [256]
+  block_k: [128]
+  split_k: [1]
+  warps: [12]
+  stages: [1]
+
+mm_w8a8_fp8_direct:
+- gen: true
+  param_map: *fp8_asm_params
+  family: [DIRECT_LDS]
+  block_m: [64]
+  block_n: [64]
+  block_k: [128]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_asm_params
+  family: [DIRECT_LDS]
+  block_m: [128]
+  block_n: [128]
+  block_k: [64]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_asm_params
+  family: [DIRECT_LDS]
+  block_m: [192]
+  block_n: [128]
+  block_k: [64]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_asm_params
+  family: [DIRECT_LDS_SMALL_M]
+  block_m: [32]
+  block_n: [96]
+  block_k: [128]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+
+mm_w8a8_fp8_local_reduce:
+# Four waves split K across one or two 16-row panels.
+- gen: true
+  param_map: *fp8_asm_params
+  family: [LOCAL_SPLIT_K]
+  block_m: [32, 16]
+  block_n: [32]
+  block_k: [256]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+# LOCAL_SPLIT_WIDE
+- gen: true
+  param_map: *fp8_asm_params
+  family: [LOCAL_SPLIT_K_WIDE]
+  block_m: [16]
+  block_n: [96]
+  block_k: [256]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+# Indexer
+- gen: true
+  param_map: *fp8_asm_params
+  family: [LOCAL_SPLIT_K]
+  block_m: [16]
+  block_n: [64]
+  block_k: [256]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+
+mm_w8a8_fp8_indexer_compact:
+- gen: true
+  param_map: &fp8_index_params
+    META:
+      BLOCK_M: block_m
+      BLOCK_N: block_n
+      BLOCK_K: block_k
+      GROUP_M: group_m
+      SPLIT_K: split_k
+      FAMILY: family
+      LOOP_UNROLL: loop_unroll
+      SCALE_ASM: scale_asm
+      WAVE_PRIORITY: wave_priority
+      FORCE_LAYOUT: force_layout
+      FIXED_INDEXER_NK: fixed_indexer_nk
+      PAD_M_LOAD: pad_m_load
+      SINGLE_M_TILE: single_m_tile
+    num_warps: warps
+    num_stages: stages
+  family: [INDEXER]
+  loop_unroll: [2]
+  scale_asm: [0, 1]
+  wave_priority: [0]
+  force_layout: [0]
+  fixed_indexer_nk: [0]
+  pad_m_load: [0]
+  single_m_tile: [0]
+  block_m: [16]
+  block_n: [16]
+  block_k: [128]
+  group_m: [8]
+  split_k: [1]
+  warps: [1]
+  stages: [2]
+
+mm_w8a8_fp8_indexer_large:
+- gen: true
+  param_map: *fp8_index_params
+  family: [INDEXER]
+  loop_unroll: [0]
+  scale_asm: [0]
+  wave_priority: [0, 1]
+  force_layout: [1]
+  fixed_indexer_nk: [0]
+  pad_m_load: [0]
+  single_m_tile: [0]
+  block_m: [128]
+  block_n: [128]
+  block_k: [128]
+  group_m: [1]
+  split_k: [1]
+  warps: [8]
+  stages: [2]
+
+mm_w8a8_fp8_indexer_unrolled:
+- gen: true
+  param_map: *fp8_index_params
+  family: [INDEXER]
+  loop_unroll: [2]
+  scale_asm: [0]
+  wave_priority: [0]
+  force_layout: [0]
+  fixed_indexer_nk: [1]
+  pad_m_load: [0]
+  single_m_tile: [0]
+  block_m: [16]
+  block_n: [32]
+  block_k: [256]
+  group_m: [8]
+  split_k: [1]
+  warps: [1]
+  stages: [1]
+
+mm_w8a8_fp8_indexer_vector:
+- gen: true
+  param_map: *fp8_index_params
+  family: [INDEXER]
+  loop_unroll: [5]
+  scale_asm: [0]
+  wave_priority: [0]
+  force_layout: [0]
+  fixed_indexer_nk: [1]
+  pad_m_load: [1]
+  single_m_tile: [0]
+  block_m: [16]
+  block_n: [32]
+  block_k: [256]
+  group_m: [8]
+  split_k: [1]
+  warps: [1]
+  stages: [1]
+
+mm_w8a8_fp8_indexer_single_tile:
+- gen: true
+  param_map: *fp8_index_params
+  family: [INDEXER]
+  loop_unroll: [5]
+  scale_asm: [0]
+  wave_priority: [0]
+  force_layout: [0]
+  fixed_indexer_nk: [1]
+  pad_m_load: [1]
+  single_m_tile: [1]
+  block_m: [32]
+  block_n: [64]
+  block_k: [128]
+  group_m: [8]
+  split_k: [1]
+  warps: [4]
+  stages: [2]
+
+mm_w8a8_fp8_indexer_masked:
+- gen: true
+  param_map: *fp8_index_params
+  family: [INDEXER]
+  loop_unroll: [0]
+  scale_asm: [0]
+  wave_priority: [0]
+  force_layout: [0]
+  fixed_indexer_nk: [1]
+  pad_m_load: [1]
+  single_m_tile: [0]
+  block_m: [64]
+  block_n: [64]
+  block_k: [256]
+  group_m: [8]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+
+mm_w8a8_fp8_indexer_priority:
+- gen: true
+  param_map: *fp8_index_params
+  family: [INDEXER]
+  loop_unroll: [0]
+  scale_asm: [0]
+  wave_priority: [1]
+  force_layout: [1]
+  fixed_indexer_nk: [1]
+  pad_m_load: [0]
+  single_m_tile: [0]
+  block_m: [64]
+  block_n: [128]
+  block_k: [256]
+  group_m: [8]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+
+mm_w8a8_fp8_indexer_tail:
+- gen: true
+  param_map: *fp8_index_params
+  family: [INDEXER]
+  loop_unroll: [0]
+  scale_asm: [0]
+  wave_priority: [0]
+  force_layout: [0]
+  fixed_indexer_nk: [1]
+  pad_m_load: [1]
+  single_m_tile: [0]
+  block_m: [128]
+  block_n: [128]
+  block_k: [128]
+  group_m: [8]
+  split_k: [1]
+  warps: [4]
+  stages: [1]

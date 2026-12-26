@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+import json
+
 import pytest
 import torch
 
@@ -689,3 +692,1219 @@ def test_mm_w8a8_fp8_hopper_torch_rowwise(M, N, K):
         torch.linalg.vector_norm(expected.float()).clamp_min(1e-12)
     )
     assert relative_error < 0.005
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+@pytest.mark.parametrize("M,N,K", [(32, 64, 128), (16, 4096, 1280)])
+@pytest.mark.parametrize("scale_layout", ["contiguous", "strided", "broadcast"])
+def test_mm_w8a8_fp8_hygon_scale_stride(M, N, K, scale_layout):
+    torch.manual_seed(42)
+    a = torch.randn((M, K), device=flag_gems.device).to(torch.float8_e4m3fn)
+    b = torch.randn((N, K), device=a.device).to(a.dtype).T
+    sa, sb = _external_scales(a, b, rowwise=True)
+    if scale_layout == "contiguous":
+        sa, sb = sa.contiguous(), sb.contiguous()
+    elif scale_layout == "broadcast":
+        sa, sb = sa[:1].expand(M), sb[:1].expand(N)
+    ref = _scaled_fp8_reference(a, b, sa, sb)
+    for dtype in (torch.bfloat16, torch.float32):
+        out = torch.empty((M, N), device=a.device, dtype=dtype)
+        result = flag_gems.mm_w8a8_fp8_out(a, b, sa, sb, out=out)
+        assert result is out
+        torch.testing.assert_close(result, ref.to(dtype), rtol=0.01, atol=0.01)
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_family_pruning():
+    import triton
+
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    meta = dict(BLOCK_M=16, BLOCK_N=32, BLOCK_K=256, GROUP_M=8, SPLIT_K=8)
+    stream = triton.Config({**meta, "FAMILY": 0}, num_warps=4, num_stages=2)
+    tiled = triton.Config({**meta, "FAMILY": 1}, num_warps=1, num_stages=2)
+    invalid_tiled = triton.Config({**meta, "FAMILY": 1}, num_warps=4, num_stages=2)
+    invalid_family = triton.Config({**meta, "FAMILY": 2}, num_warps=1, num_stages=2)
+    configs = [stream, tiled, invalid_tiled, invalid_family]
+    assert op._prune(configs, dict(M=8, N=512, K=4096)) == [stream, tiled]
+    assert tiled not in op._prune(configs, dict(M=16, N=1792, K=5120))
+    # A short K cannot support eight nonempty partitions.
+    assert not op._prune(configs, dict(M=8, N=512, K=128))
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+@pytest.mark.parametrize("family", [0, 1])
+@pytest.mark.parametrize("split_k", [1, 8])
+@pytest.mark.parametrize("K", [4096, 4128])
+def test_mm_w8a8_fp8_hygon_families_graph(family, split_k, K):
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    M, N = 8, 512
+    torch.manual_seed(42)
+    a = torch.randn((M, K), device=flag_gems.device).to(torch.float8_e4m3fn)
+    b = torch.randn((N, K), device=a.device).to(a.dtype).T
+    sa, sb = _external_scales(a, b, rowwise=True)
+    out = torch.full((M, N), float("nan"), device=a.device, dtype=torch.bfloat16)
+
+    def run():
+        op._pipeline(
+            a,
+            b,
+            sa,
+            sb,
+            out,
+            M,
+            N,
+            K,
+            False,
+            False,
+            str(a.device),
+            BLOCK_M=16,
+            BLOCK_N=32,
+            BLOCK_K=256,
+            GROUP_M=8,
+            SPLIT_K=split_k,
+            num_warps=4 if family == 0 else 1,
+            num_stages=2,
+            FAMILY=family,
+        )
+
+    run()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for scale in (0.75, 1.25):
+        sa.fill_(scale)
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        ref = _scaled_fp8_reference(a, b, sa, sb)
+        torch.testing.assert_close(out, ref.to(out.dtype), rtol=0.01, atol=0.01)
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_frozen_search_space():
+    import hashlib
+    import json
+
+    from flag_gems import runtime
+
+    def normalize(configs):
+        records = [
+            {
+                "META": dict(config.kwargs),
+                "num_warps": config.num_warps,
+                "num_stages": config.num_stages,
+            }
+            for config in configs
+        ]
+        return sorted(records, key=lambda record: json.dumps(record, sort_keys=True))
+
+    def signature(meta, num_warps, num_stages):
+        keys = ("BLOCK_M", "BLOCK_N", "BLOCK_K", "GROUP_M", "SPLIT_K", "FAMILY")
+        return tuple(meta[key] for key in keys) + (num_warps, num_stages)
+
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    default_configs = op._tuned("mm_w8a8_fp8")
+    expanded_configs = op._resolve_configs(runtime.ops_get_configs("mm_w8a8_fp8_hygon"))
+    for config in (*default_configs, *expanded_configs):
+        assert config.num_ctas == 1
+        assert config.maxnreg is None
+    defaults = normalize(default_configs)
+    expanded = normalize(expanded_configs)
+    assert defaults == expanded
+    assert len(defaults) == 83
+    # Pin the previously validated space, rather than silently shrinking it
+    # when Default mode is selected or one YAML is edited independently.
+    digest = hashlib.sha256(
+        json.dumps(defaults, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    assert digest == "b36c2e24eef5f1626af51e304d9ca0947d07fcb0f51a8b18ba10fa4223c21400"
+
+    tuner = importlib.import_module(
+        "flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8"
+    )._get_tuner((), False)
+    for mode in (runtime.TuningMode.DEFAULT, runtime.TuningMode.EXPANDED):
+        configs, _ = tuner._flagtune_configs_for_mode("mm_w8a8_fp8", mode)
+        assert normalize(configs) == defaults
+
+    # These measured winners were absent from the former eight-entry Default.
+    metas = {
+        signature(record["META"], record["num_warps"], record["num_stages"])
+        for record in defaults
+    }
+    assert (16, 32, 512, 8, 1, 0, 1, 1) in metas
+    assert (32, 64, 256, 1, 1, 0, 4, 1) in metas
+    assert (32, 64, 256, 8, 1, 0, 4, 1) in metas
+
+    # The previous winners must remain legal after shape-specific pruning too.
+    raw_configs = op._tuned("mm_w8a8_fp8")
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    for shape, meta in (
+        ((16, 5120, 2304), (16, 32, 512, 8, 1, 0, 1, 1)),
+        ((32, 32768, 1280), (32, 64, 256, 1, 1, 0, 4, 1)),
+        ((32, 25600, 6144), (32, 64, 256, 8, 1, 0, 4, 1)),
+    ):
+        legal = op._prune(raw_configs, dict(zip(("M", "N", "K"), shape)))
+        legal_metas = {
+            signature(config.kwargs, config.num_warps, config.num_stages)
+            for config in legal
+        }
+        assert meta in legal_metas
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_ws_wide_dispatch_contract(monkeypatch):
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    monkeypatch.delenv("FLAGGEMS_HYGON_FP8_WS_WIDE", raising=False)
+    m, n, k = 256, 5120, 2304
+    torch.manual_seed(42)
+    a = torch.randn((m, k), device=flag_gems.device).to(torch.float8_e4m3fn)
+    b = torch.randn((n, k), device=a.device).to(a.dtype).T
+    sa = torch.ones((m,), dtype=torch.float32, device=a.device)
+    sb = torch.ones((n,), dtype=torch.float32, device=a.device)
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+    assert op._asm_plan_eligible(
+        op._Plan(op._Algorithm.WS_WIDE, 128, 256), a, b, sa, sb, out
+    )
+    result = op.mm_w8a8_fp8_out(a, b, sa, sb, out=out)
+    assert result is out
+    assert (
+        len(op._get_tuner((op._Plan(op._Algorithm.WS_WIDE, 128, 256),), False).configs)
+        == 84
+    )
+    assert (
+        op._get_tuner(
+            (op._Plan(op._Algorithm.WS_WIDE, 128, 256),), False
+        ).best_config.kwargs["FAMILY"]
+        == op._Algorithm.WS_WIDE
+    )
+    ref = _scaled_fp8_reference(a, b, sa, sb).to(out.dtype)
+    torch.testing.assert_close(out, ref, rtol=0.01, atol=0.01)
+
+    # The same shape in another physical layout must use a distinct tuner.
+    b_contiguous = b.contiguous()
+    assert not op._asm_plan_eligible(
+        op._Plan(op._Algorithm.WS_WIDE, 128, 256), a, b_contiguous, sa, sb, out
+    )
+    fallback = op.mm_w8a8_fp8(a, b_contiguous, sa, sb)
+    assert len(op._get_tuner((), False).configs) == 83
+    torch.testing.assert_close(fallback, ref, rtol=0.01, atol=0.01)
+
+    offset = torch.empty((m * k + 1,), dtype=a.dtype, device=a.device)[1:]
+    a_unaligned = offset.view(m, k)
+    a_unaligned.copy_(a)
+    assert not op._asm_plan_eligible(
+        op._Plan(op._Algorithm.WS_WIDE, 128, 256), a_unaligned, b, sa, sb, out
+    )
+    op.mm_w8a8_fp8_out(a_unaligned, b, sa, sb, out=out)
+    torch.testing.assert_close(out, ref, rtol=0.01, atol=0.01)
+
+    # Returning to the eligible layout must still use its own cached selection.
+    op.mm_w8a8_fp8_out(a, b, sa, sb, out=out)
+    assert (
+        op._get_tuner(
+            (op._Plan(op._Algorithm.WS_WIDE, 128, 256),), False
+        ).best_config.kwargs["FAMILY"]
+        == op._Algorithm.WS_WIDE
+    )
+    torch.testing.assert_close(out, ref, rtol=0.01, atol=0.01)
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_ws_wide_partial_dispatch_contract():
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    m, n, k = 1024, 4608, 5120
+    torch.manual_seed(42)
+    a = torch.randn((m, k), device=flag_gems.device).to(torch.float8_e4m3fn)
+    b = torch.randn((n, k), device=a.device).to(a.dtype).T
+    sa = torch.ones((m,), dtype=torch.float32, device=a.device)
+    sb = torch.ones((n,), dtype=torch.float32, device=a.device)
+    guard = torch.full(
+        ((m + 192) * n + 512,), -7, dtype=torch.bfloat16, device=a.device
+    )
+    out = guard[256 : 256 + m * n].view(m, n)
+    ref = _scaled_fp8_reference(a, b, sa, sb).to(out.dtype)
+
+    eligible = op._asm_plan_eligible(
+        op._Plan(op._Algorithm.WS_WIDE, 192, 256), a, b, sa, sb, out
+    )
+    assert op.mm_w8a8_fp8_out(a, b, sa, sb, out=out) is out
+    tuner = (
+        op._get_tuner((op._Plan(op._Algorithm.WS_WIDE, 192, 256),), False)
+        if eligible
+        else op._get_tuner((), False)
+    )
+    assert (tuner.best_config.kwargs.get("FAMILY") == op._Algorithm.WS_WIDE) == eligible
+    torch.testing.assert_close(out, ref, rtol=0.01, atol=0.01)
+    assert (guard[:256] == -7).all()
+    assert (guard[256 + m * n :] == -7).all()
+
+    b_n_contiguous = b.contiguous()
+    assert not op._asm_plan_eligible(
+        op._Plan(op._Algorithm.WS_WIDE, 192, 256), a, b_n_contiguous, sa, sb, out
+    )
+    op.mm_w8a8_fp8_out(a, b_n_contiguous, sa, sb, out=out)
+    assert (
+        op._get_tuner((), False).best_config.kwargs.get("FAMILY")
+        != op._Algorithm.WS_WIDE
+    )
+    torch.testing.assert_close(out, ref, rtol=0.01, atol=0.01)
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_ws_square_dispatch_contract():
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    m, n, k = 1024, 4096, 1280
+    torch.manual_seed(42)
+    a = torch.randn((m, k), device=flag_gems.device).to(torch.float8_e4m3fn)
+    b = torch.randn((n, k), device=a.device).to(a.dtype).T
+    sa = torch.ones((m,), dtype=torch.float32, device=a.device)
+    sb = torch.ones((n,), dtype=torch.float32, device=a.device)
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+    eligible = op._asm_plan_eligible(
+        op._Plan(op._Algorithm.WS_WIDE, 256, 256), a, b, sa, sb, out
+    )
+    assert eligible == op._supports_asm_launch(12)
+    assert op.mm_w8a8_fp8_out(a, b, sa, sb, out=out) is out
+    groups, buffered = op._candidate_groups(a, b, sa, sb, out)
+    assert (op._Plan(op._Algorithm.WS_WIDE, 256, 256) in groups) == eligible
+    tuner = op._get_tuner(groups, buffered)
+    assert op._config_plan(tuner.best_config) in (
+        op._Plan(op._Algorithm.DEFAULT),
+        *groups,
+    )
+    ref = _scaled_fp8_reference(a, b, sa, sb).to(out.dtype)
+    torch.testing.assert_close(out, ref, rtol=0.01, atol=0.01)
+
+    b_n_contiguous = b.contiguous()
+    assert not op._asm_plan_eligible(
+        op._Plan(op._Algorithm.WS_WIDE, 256, 256), a, b_n_contiguous, sa, sb, out
+    )
+    assert not op._asm_plan_eligible(
+        op._Plan(op._Algorithm.WS_WIDE, 256, 256), a, b, sa[:1], sb, out
+    )
+    assert not op._asm_plan_eligible(
+        op._Plan(op._Algorithm.WS_WIDE, 256, 256), a, b, sa, sb, out.float()
+    )
+    assert op.mm_w8a8_fp8_out(a, b_n_contiguous, sa, sb, out=out) is out
+    assert (
+        op._get_tuner((), False).best_config.kwargs.get("FAMILY")
+        != op._Algorithm.WS_WIDE
+    )
+    torch.testing.assert_close(out, ref, rtol=0.01, atol=0.01)
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+@pytest.mark.parametrize(
+    "shape,family",
+    [
+        ((512, 5120, 2304), ("WS_TRANSPOSED", 192, 256)),
+        ((512, 4608, 5120), ("WS_RECT", 256, 192)),
+        ((256, 25600, 6144), ("WS_WIDE", 256, 256, True)),
+        ((8, 1792, 5120), ("LOCAL_SPLIT_K", 16, 32)),
+        ((16, 1792, 5120), ("LOCAL_SPLIT_K", 16, 32)),
+        ((24, 1792, 5120), ("LOCAL_SPLIT_K", 32, 32)),
+        ((32, 1792, 5120), ("LOCAL_SPLIT_K", 32, 32)),
+        ((8, 5120, 8192), ("LOCAL_SPLIT_K_WIDE", 16, 96)),
+        ((16, 5120, 8192), ("LOCAL_SPLIT_K_WIDE", 16, 96)),
+        ((256, 5120, 8192), ("WS_RECT", 128, 192)),
+        ((128, 5120, 8192), ("WS_DEEP", 128, 96)),
+        ((32, 5120, 8192), ("DIRECT_LDS_SMALL_M", 32, 96)),
+        ((1024, 1792, 5120), ("WS_PANEL", 128, 256)),
+        ((256, 1792, 5120), ("WS_DEEP", 64, 128)),
+        ((128, 1792, 5120), ("DIRECT_LDS", 64, 64)),
+    ],
+)
+def test_mm_w8a8_fp8_hygon_additional_assembly_dispatch(shape, family):
+    op = importlib.import_module(flag_gems.mm_w8a8_fp8_out.__module__)
+    family = op._Plan(op._Algorithm[family[0]], *family[1:])
+    m, n, k = shape
+    torch.manual_seed(42)
+    a = torch.randn((m, k), device=flag_gems.device).to(torch.float8_e4m3fn)
+    b = torch.randn((n, k), device=a.device).to(a.dtype).T
+    sa = torch.ones((m,), dtype=torch.float32, device=a.device)
+    sb = torch.ones((n,), dtype=torch.float32, device=a.device)
+    guard = torch.full(
+        ((m + 256) * n + 512,), -7, dtype=torch.bfloat16, device=a.device
+    )
+    out = guard[256 : 256 + m * n].view(m, n)
+    assert not op._asm_plan_eligible(family, a, b.contiguous(), sa, sb, out)
+    assert not op._asm_plan_eligible(family, a, b, sa[:1], sb, out)
+    assert not op._asm_plan_eligible(family, a, b, sa, sb, out.float())
+    eligible = op._asm_plan_eligible(family, a, b, sa, sb, out)
+    assert eligible == (
+        family
+        in (
+            op._Plan(op._Algorithm.LOCAL_SPLIT_K, 16, 32),
+            op._Plan(op._Algorithm.LOCAL_SPLIT_K, 32, 32),
+            op._Plan(op._Algorithm.LOCAL_SPLIT_K_WIDE, 16, 96),
+            op._Plan(op._Algorithm.DIRECT_LDS_SMALL_M, 32, 96),
+            op._Plan(op._Algorithm.WS_RECT, 128, 192),
+            op._Plan(op._Algorithm.WS_PANEL, 128, 256),
+            op._Plan(op._Algorithm.WS_DEEP, 64, 128),
+            op._Plan(op._Algorithm.DIRECT_LDS, 64, 64),
+        )
+        or op._supports_asm_launch(12)
+    )
+
+    assert flag_gems.mm_w8a8_fp8_out(a, b, sa, sb, out=out) is out
+    groups, buffered = op._candidate_groups(a, b, sa, sb, out)
+    tuner = op._get_tuner(groups, buffered)
+    if eligible:
+        assert {op._config_plan(c) for c in op._extra_configs((family,))} == {family}
+        assert family in groups
+        assert op._config_plan(tuner.best_config) in groups
+    else:
+        assert tuner.best_config.kwargs["FAMILY"] in (0, 1)
+    ref = _scaled_fp8_reference(a, b, sa, sb).to(out.dtype)
+    torch.testing.assert_close(out, ref, rtol=0.01, atol=0.01)
+    assert (guard[:256] == -7).all()
+    assert (guard[256 + m * n :] == -7).all()
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+@pytest.mark.parametrize(
+    "shape,block_m,family",
+    [
+        *[
+            ((m, n, k), 16, (family, 16, bn))
+            for m in (1, 2, 4)
+            for n, k, family, bn in (
+                (1792, 5120, "LOCAL_SPLIT_K", 32),
+                (4096, 1280, "LOCAL_SPLIT_K", 64),
+                (5120, 8192, "LOCAL_SPLIT_K_WIDE", 96),
+                (4608, 5120, "LOCAL_SPLIT_K_WIDE", 96),
+                (5120, 2304, "LOCAL_SPLIT_K_WIDE", 96),
+            )
+        ],
+        ((512, 1792, 5120), 128, ("DIRECT_LDS", 128, 128)),
+        ((8, 4608, 5120), 16, ("LOCAL_SPLIT_K_WIDE", 16, 96)),
+        ((16, 4608, 5120), 16, ("LOCAL_SPLIT_K_WIDE", 16, 96)),
+        ((24, 4608, 5120), 32, ("DIRECT_LDS_SMALL_M", 32, 96)),
+        ((32, 4608, 5120), 32, ("DIRECT_LDS_SMALL_M", 32, 96)),
+        ((8, 5120, 2304), 16, ("LOCAL_SPLIT_K_WIDE", 16, 96)),
+        ((16, 5120, 2304), 16, ("LOCAL_SPLIT_K_WIDE", 16, 96)),
+        ((24, 5120, 2304), 32, ("DIRECT_LDS_SMALL_M", 32, 96)),
+        ((32, 5120, 2304), 32, ("DIRECT_LDS_SMALL_M", 32, 96)),
+        ((24, 5120, 8192), 32, ("DIRECT_LDS_SMALL_M", 32, 96)),
+        ((120, 5120, 2304), 128, ("WS_DEEP", 128, 96)),
+        ((128, 5120, 2304), 128, ("WS_DEEP", 128, 96)),
+        ((432, 1792, 5120), 128, ("WS_DEEP", 128, 128)),
+        ((120, 4608, 5120), 128, ("WS_DEEP", 128, 96)),
+        ((232, 4608, 5120), 128, ("WS_RECT", 128, 192)),
+        ((432, 4608, 5120), 256, ("WS_RECT", 256, 192)),
+        ((504, 4608, 5120), 256, ("WS_RECT", 256, 192)),
+        ((560, 4608, 5120), 192, ("WS_TRANSPOSED", 192, 256)),
+        ((120, 4608, 5120), 64, ("WS_PANEL", 64, 256)),
+        ((296, 4608, 5120), 128, ("WS_PANEL", 128, 256)),
+        ((120, 5120, 2304), 128, ("WS_WIDE", 128, 256)),
+        ((264, 5120, 2304), 128, ("WS_WIDE", 128, 256)),
+        ((392, 4608, 5120), 256, ("WS_WIDE", 256, 256)),
+        ((760, 5120, 2304), 256, ("WS_WIDE", 256, 256)),
+        ((1016, 4608, 5120), 192, ("WS_TRANSPOSED", 192, 256)),
+        ((776, 5120, 2304), 192, ("WS_TRANSPOSED", 192, 256)),
+        ((1016, 5120, 8192), 192, ("WS_TRANSPOSED", 192, 256)),
+        ((1016, 25600, 6144), 256, ("WS_WIDE", 256, 256, True)),
+        ((1016, 32768, 1280), 256, ("WS_WIDE", 256, 256)),
+    ],
+)
+def test_mm_w8a8_fp8_hygon_extended_assembly_graph(monkeypatch, shape, block_m, family):
+    op = importlib.import_module(flag_gems.mm_w8a8_fp8_out.__module__)
+    family = op._Plan(op._Algorithm[family[0]], *family[1:])
+    m, n, k = shape
+    device = flag_gems.device
+    dtype = torch.float8_e4m3fn
+    padded_m = ((m + block_m - 1) // block_m) * block_m
+    a_storage = torch.full((padded_m, k), float("nan"), device=device).to(dtype)
+    scale_storage = torch.full((padded_m,), float("nan"), device=device)
+    a = a_storage[:m]
+    sa = scale_storage[:m]
+    b = torch.empty((n, k), device=device, dtype=dtype).T
+    sb = torch.empty((n,), device=device)
+    guard = torch.full((padded_m * n + 512,), -7, device=device, dtype=torch.bfloat16)
+    out = guard[256 : 256 + m * n].view(m, n)
+
+    def update_inputs():
+        a.copy_(torch.randn((m, k), device=device).to(dtype))
+        b.T.copy_(torch.randn((n, k), device=device).to(dtype))
+        sa.uniform_(0.5, 1.0)
+        sb.uniform_(0.5, 1.0)
+
+    torch.manual_seed(42)
+    update_inputs()
+    eligible = op._asm_plan_eligible(family, a, b, sa, sb, out)
+    assert eligible == (
+        family
+        in (
+            op._Plan(op._Algorithm.LOCAL_SPLIT_K, 16, 32),
+            op._Plan(op._Algorithm.LOCAL_SPLIT_K, 16, 64),
+            op._Plan(op._Algorithm.LOCAL_SPLIT_K_WIDE, 16, 96),
+            op._Plan(op._Algorithm.DIRECT_LDS_SMALL_M, 32, 96),
+            op._Plan(op._Algorithm.DIRECT_LDS, 128, 128),
+            op._Plan(op._Algorithm.WS_RECT, 128, 192),
+            op._Plan(op._Algorithm.WS_PANEL, 64, 256),
+            op._Plan(op._Algorithm.WS_PANEL, 128, 256),
+            op._Plan(op._Algorithm.WS_WIDE, 128, 256),
+        )
+        or op._supports_asm_launch(12)
+    )
+    force_plan = (
+        m in (1, 2, 4)
+        or family.algorithm == op._Algorithm.WS_DEEP
+        or (m >= 120 and (n, k) in ((4608, 5120), (5120, 2304)))
+    )
+    if eligible:
+        groups, buffered = op._candidate_groups(a, b, sa, sb, out)
+        assert family in groups
+        tuner = op._get_tuner(groups, buffered)
+        if force_plan:
+            # Multiple plans can compete here. Exercise the requested
+            # assembly kernel without writing a forced winner to the shared DB.
+            monkeypatch.setattr(op, "_LAUNCHES", type(op._LAUNCHES)())
+            tuner.apply_flagtune()
+            args = (a, b, sa, sb, out, m, n, k, m == 1, n == 1, str(a.device))
+            key = tuner.get_key(dict(zip(op._ARGS, args)))
+            cfg = op._eligible_variants(family, m, n, k)[0]
+            monkeypatch.setattr(tuner, "cache", {key: cfg})
+    flag_gems.mm_w8a8_fp8_out(a, b, sa, sb, out=out)
+    if eligible:
+        selected = op._config_plan(tuner.best_config)
+        if force_plan:
+            assert selected == family
+        else:
+            assert selected in groups
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        flag_gems.mm_w8a8_fp8_out(a, b, sa, sb, out=out)
+    update_inputs()
+    out.fill_(float("nan"))
+    graph.replay()
+    ref = _scaled_fp8_reference(a, b, sa, sb).to(out.dtype)
+    torch.testing.assert_close(out, ref, rtol=0.01, atol=0.01)
+    assert (guard[:256] == -7).all()
+    assert (guard[256 + m * n :] == -7).all()
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_buffer_candidates(monkeypatch):
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    a = torch.empty((128, 1280), device="cuda", dtype=torch.float8_e4m3fn)
+    b = torch.empty((4096, 1280), device="cuda", dtype=a.dtype).t()
+    sa = torch.ones(128, device="cuda")
+    sb = torch.ones(4096, device="cuda")
+    c = torch.empty((128, 4096), device="cuda", dtype=torch.bfloat16)
+    args = dict(A=a, B=b, SA=sa, SB=sb, C=c, M=128, N=4096, K=1280)
+    tuner = op._get_tuner(buffered=True)
+    monkeypatch.setattr(op, "_supports_buffer_mode", lambda: True)
+    for mode in (op.runtime.TuningMode.DEFAULT, op.runtime.TuningMode.EXPANDED):
+        configs, _ = tuner._flagtune_configs_for_mode("mm_w8a8_fp8", mode)
+        buffered = [
+            x for x in configs if x.kwargs.get("FAMILY") == op._Algorithm.BUFFERED
+        ]
+        assert len(buffered) == 12
+        assert all("BUFFER_MODE" in cfg.kwargs for cfg in configs)
+        assert all(
+            cfg.kwargs["BUFFER_MODE"] == 0
+            for cfg in configs
+            if cfg.kwargs["FAMILY"] != op._Algorithm.BUFFERED
+        )
+        assert not op._prune(buffered, dict(args, B=b.contiguous()))
+        assert not op._prune(buffered, dict(args, SA=sa[:1]))
+        assert not op._prune(buffered, dict(args, C=c.float()))
+        if op._asm_eligible(a, b, sa, sb, c):
+            legal = op._prune(buffered, args)
+            assert len(legal) == 6
+            assert {x.kwargs["BUFFER_MODE"] for x in legal} == {1, 2, 3}
+    monkeypatch.setattr(op, "_supports_buffer_mode", lambda: False)
+    assert not op._prune(buffered, args)
+    monkeypatch.setattr(op.triton.knobs.hcu, "use_async_copy", False)
+    for m in (23, 24, 29, 32, 33):
+        small = dict(args, M=m, A=a[:m], SA=sa[:m], C=c[:m])
+        legal = op._prune(buffered, small)
+        if 24 <= m <= 32 and op._asm_eligible(a[:m], b, sa[:m], sb, c[:m]):
+            (cfg,) = legal
+            assert cfg.num_warps == 1 and cfg.kwargs["BUFFER_MODE"] == 1
+            assert (
+                cfg.kwargs["BLOCK_M"],
+                cfg.kwargs["BLOCK_N"],
+                cfg.kwargs["BLOCK_K"],
+            ) == (16, 32, 256)
+            assert not op._prune(buffered, dict(small, B=b.contiguous()))
+        else:
+            assert not legal
+    monkeypatch.setattr(op.triton.knobs.hcu, "use_async_copy", True)
+    assert not op._indexer_sync_domain(32, 4096, 1280)
+    assert not op._buffer_domain(1024, 4096, 1280)
+    assert not op._buffer_domain(128, 5120, 8192)
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_range_candidates(monkeypatch):
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    monkeypatch.delenv("FLAGGEMS_HYGON_FP8_WS_WIDE", raising=False)
+    monkeypatch.setattr(op, "_supports_asm_launch", lambda waves: True)
+    m, n, k = 631, 4096, 1280
+    a = torch.empty((m, k), device="cuda", dtype=torch.float8_e4m3fn)
+    b = torch.empty((n, k), device="cuda", dtype=a.dtype).T
+    sa, sb = torch.ones(m, device="cuda"), torch.ones(n, device="cuda")
+    c = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    groups, buffered = op._candidate_groups(a, b, sa, sb, c)
+    assert set(groups) == {
+        op._Plan(op._Algorithm.WS_WIDE, 128, 256),
+        op._Plan(op._Algorithm.WS_WIDE, 256, 256),
+        op._Plan(op._Algorithm.WS_TRANSPOSED, 192, 256),
+    }
+    assert not buffered
+    assert op._candidate_groups(a, b.contiguous(), sa, sb, c) == ((), False)
+    assert not op._matches_shape(op._Plan(op._Algorithm.WS_WIDE, 128, 256), m, n - 1, k)
+    assert not op._matches_shape(
+        op._Plan(op._Algorithm.WS_TRANSPOSED, 192, 256), m, n, k - 1
+    )
+    assert op._matches_shape(
+        op._Plan(op._Algorithm.WS_PANEL, 128, 256), 1008, 1792, 5120
+    )
+    assert not op._matches_shape(
+        op._Plan(op._Algorithm.WS_PANEL, 128, 256), 1008, 1792, 5376
+    )
+    monkeypatch.setattr(op, "_supports_asm_launch", lambda waves: False)
+    assert op._candidate_groups(a, b, sa, sb, c) == (
+        (op._Plan(op._Algorithm.WS_WIDE, 128, 256),),
+        False,
+    )
+    monkeypatch.setenv("FLAGGEMS_HYGON_FP8_WS_WIDE", "0")
+    assert op._candidate_groups(a, b, sa, sb, c) == ((), False)
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+@pytest.mark.parametrize(
+    "m,n,k,family",
+    [
+        (488, 1792, 5120, ("WS_DEEP", 128, 128)),
+        (496, 1792, 5120, ("WS_DEEP", 128, 128)),
+        (504, 1792, 5120, ("WS_DEEP", 128, 128)),
+        (520, 1792, 5120, ("WS_PANEL", 64, 256)),
+        (560, 1792, 5120, ("WS_PANEL", 64, 256)),
+        (576, 1792, 5120, ("WS_PANEL", 64, 256)),
+        (119, 4096, 1280, ("WS_DEEP", 64, 128)),
+        (128, 4096, 1280, ("WS_DEEP", 64, 128)),
+        (226, 4096, 1280, ("WS_DEEP", 128, 128)),
+        (255, 4096, 1280, ("WS_DEEP", 128, 128)),
+        (256, 4096, 1280, ("WS_DEEP", 128, 128)),
+        (632, 1792, 5120, ("DIRECT_LDS", 192, 128)),
+        (768, 1792, 5120, ("DIRECT_LDS", 192, 128)),
+        (8, 4096, 1280, ("LOCAL_SPLIT_K", 16, 64)),
+        (11, 4096, 1280, ("LOCAL_SPLIT_K", 16, 64)),
+        (16, 4096, 1280, ("LOCAL_SPLIT_K", 16, 64)),
+        (120, 5120, 2304, ("WS_DEEP", 128, 96)),
+        (128, 5120, 2304, ("WS_DEEP", 128, 96)),
+        (432, 1792, 5120, ("WS_DEEP", 128, 128)),
+        (120, 4608, 5120, ("WS_DEEP", 128, 96)),
+        (128, 4608, 5120, ("WS_DEEP", 128, 96)),
+        (232, 4608, 5120, ("WS_RECT", 128, 192)),
+        (240, 4608, 5120, ("WS_RECT", 128, 192)),
+        (248, 4608, 5120, ("WS_RECT", 128, 192)),
+        (256, 4608, 5120, ("WS_RECT", 128, 192)),
+        (432, 4608, 5120, ("WS_RECT", 256, 192)),
+        (488, 4608, 5120, ("WS_RECT", 256, 192)),
+        (496, 4608, 5120, ("WS_RECT", 256, 192)),
+        (504, 4608, 5120, ("WS_RECT", 256, 192)),
+        (512, 4608, 5120, ("WS_RECT", 256, 192)),
+        (560, 4608, 5120, ("WS_TRANSPOSED", 192, 256)),
+        (1000, 4608, 5120, ("WS_TRANSPOSED", 192, 256)),
+        (1008, 4608, 5120, ("WS_TRANSPOSED", 192, 256)),
+        (1016, 4608, 5120, ("WS_TRANSPOSED", 192, 256)),
+        (232, 5120, 8192, ("WS_RECT", 128, 192)),
+        (248, 5120, 8192, ("WS_RECT", 128, 192)),
+        (296, 5120, 8192, ("WS_PANEL", 128, 256)),
+        (384, 5120, 8192, ("WS_PANEL", 128, 256)),
+        (632, 5120, 8192, ("WS_WIDE", 256, 256)),
+        (768, 5120, 8192, ("WS_WIDE", 256, 256)),
+        (8, 4096, 1280, ("INDEXER",)),
+        (16, 4096, 1280, ("INDEXER",)),
+        (24, 4096, 1280, ("INDEXER",)),
+        (32, 4096, 1280, ("INDEXER",)),
+    ],
+)
+def test_mm_w8a8_fp8_hygon_projection_candidates(m, n, k, family):
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    family = op._Plan(op._Algorithm[family[0]], *family[1:])
+    torch.manual_seed(52)
+    a = torch.randn((m, k), device=flag_gems.device).to(torch.float8_e4m3fn)
+    b = torch.randn((n, k), device=a.device).to(a.dtype).T
+    sa, sb = _external_scales(a, b, rowwise=True)
+    sa, sb = sa.contiguous(), sb.contiguous()
+    guard = torch.full(
+        ((m + 256) * n + 512,), -7, device=a.device, dtype=torch.bfloat16
+    )
+    c = guard[256 : 256 + m * n].view(m, n)
+    c.fill_(float("nan"))
+    if not op._asm_eligible(a, b, sa, sb, c):
+        pytest.skip("requires the gfx938 vector-scale layout")
+    groups, buffered = op._candidate_groups(a, b, sa, sb, c)
+    if family in (
+        op._Plan(op._Algorithm.WS_WIDE, 256, 256),
+        op._Plan(op._Algorithm.WS_DEEP, 128, 128),
+        op._Plan(op._Algorithm.WS_DEEP, 128, 96),
+        op._Plan(op._Algorithm.WS_RECT, 256, 192),
+        op._Plan(op._Algorithm.WS_TRANSPOSED, 192, 256),
+    ) and not op._supports_asm_launch(12):
+        assert family not in groups
+        return
+    assert family in groups
+    if (n, k) == (5120, 8192) and op._supports_asm_launch(12):
+        assert op._Plan(op._Algorithm.WS_TRANSPOSED, 192, 256) in groups
+    args = (a, b, sa, sb, c, m, n, k, False, False, str(a.device))
+    configs = op._prune(op._extra_configs(groups, buffered), dict(zip(op._ARGS, args)))
+    candidates = [z for z in configs if op._config_plan(z) == family]
+    if family == op._Plan(op._Algorithm.INDEXER):
+        candidates = [z for z in candidates if z.kwargs["LOOP_UNROLL"] == 5]
+        assert all(bool(z.kwargs["SINGLE_M_TILE"]) == (m > 16) for z in candidates)
+    (cfg,) = candidates
+    op._pipeline(
+        *args, **cfg.kwargs, num_warps=cfg.num_warps, num_stages=cfg.num_stages
+    )
+    ref = _scaled_fp8_reference(a, b, sa, sb).to(c.dtype)
+    torch.testing.assert_close(c, ref, atol=0.01, rtol=0.01)
+    assert (guard[:256] == -7).all()
+    assert (guard[256 + m * n :] == -7).all()
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_projection_domains():
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    narrow = op._Plan(op._Algorithm.WS_DEEP, 128, 96)
+    packed = op._Plan(op._Algorithm.WS_DEEP, 128, 128)
+    for m in (120, 128):
+        assert op._matches_shape(narrow, m, 5120, 2304)
+    for m in (112, 124, 136):
+        assert not op._matches_shape(narrow, m, 5120, 2304)
+    assert op._matches_shape(packed, 432, 1792, 5120)
+    for m in (424, 440):
+        assert not op._matches_shape(packed, m, 1792, 5120)
+    for n, k in ((4608, 5120), (5120, 2304)):
+        square = op._Plan(op._Algorithm.WS_WIDE, 256, 256)
+        transposed = op._Plan(op._Algorithm.WS_TRANSPOSED, 192, 256)
+        for m in (392, 760, 768):
+            assert op._matches_shape(square, m, n, k)
+        for m in (384, 393, 776):
+            assert not op._matches_shape(square, m, n, k)
+        for m in (776, 888, 1016):
+            assert op._matches_shape(transposed, m, n, k)
+        for m in (768, 777, 1017):
+            assert not op._matches_shape(transposed, m, n, k)
+    assert op._matches_shape(op._Plan(op._Algorithm.WS_RECT, 128, 192), 256, 5120, 8192)
+    for family, lo, hi in (
+        (op._Plan(op._Algorithm.WS_RECT, 128, 192), 232, 256),
+        (op._Plan(op._Algorithm.WS_PANEL, 128, 256), 296, 384),
+        (op._Plan(op._Algorithm.WS_WIDE, 256, 256), 632, 768),
+    ):
+        for m in (lo - 8, lo + 1, hi + 8):
+            assert not op._matches_shape(family, m, 5120, 8192)
+    for family, lo, hi in (
+        (op._Plan(op._Algorithm.WS_DEEP, 64, 128), 119, 128),
+        (op._Plan(op._Algorithm.WS_DEEP, 128, 128), 226, 256),
+    ):
+        assert not op._matches_shape(family, lo - 1, 4096, 1280)
+        assert not op._matches_shape(family, hi + 1, 4096, 1280)
+        assert not op._matches_shape(family, hi, 4096, 1536)
+    for family, lo, hi in (
+        (op._Plan(op._Algorithm.WS_DEEP, 128, 128), 488, 504),
+        (op._Plan(op._Algorithm.WS_PANEL, 64, 256), 520, 576),
+    ):
+        for m in (lo - 8, lo + 1, hi + 8):
+            assert not op._matches_shape(family, m, 1792, 5120)
+        assert not op._matches_shape(family, hi, 1792, 1280)
+    for m in (624, 633, 776):
+        assert not op._matches_shape(
+            op._Plan(op._Algorithm.DIRECT_LDS, 192, 128), m, 1792, 5120
+        )
+    for family, n, k in (
+        (op._Plan(op._Algorithm.LOCAL_SPLIT_K, 16, 32), 1792, 5120),
+        (op._Plan(op._Algorithm.LOCAL_SPLIT_K, 16, 64), 4096, 1280),
+        (op._Plan(op._Algorithm.LOCAL_SPLIT_K_WIDE, 16, 96), 5120, 8192),
+    ):
+        for m in (3, 5, 6, 7, 17):
+            assert not op._matches_shape(family, m, n, k)
+        for m in (1, 2, 4):
+            assert not op._matches_shape(family, m, n + 32, k)
+    assert not op._matches_shape(
+        op._Plan(op._Algorithm.DIRECT_LDS, 192, 128), 768, 1792, 4096
+    )
+    assert not op._matches_shape(
+        op._Plan(op._Algorithm.LOCAL_SPLIT_K, 16, 64), 16, 4096, 1536
+    )
+    assert op._Plan(op._Algorithm.WS_WIDE, 256, 256).descriptor_stride(8192) == 8192
+    assert op._Plan(op._Algorithm.WS_WIDE, 256, 256).descriptor_stride(1280) == 1024
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_yaml_variants(monkeypatch):
+    op = importlib.import_module(flag_gems.mm_w8a8_fp8_out.__module__)
+    monkeypatch.setattr(op, "_supports_asm_launch", lambda waves: True)
+    assert [int(a) for a in op._Algorithm] == list(range(len(op._Algorithm)))
+    groups = (
+        op._Plan(op._Algorithm.WS_PANEL, 128, 256),
+        op._Plan(op._Algorithm.WS_PANEL, 64, 256),
+        op._Plan(op._Algorithm.WS_DEEP, 64, 128),
+        op._Plan(op._Algorithm.WS_DEEP, 128, 128),
+    )
+    configs = op._extra_configs(groups)
+    assert {
+        (
+            cfg.kwargs["FAMILY"],
+            cfg.kwargs["BLOCK_M"],
+            cfg.num_warps,
+            op._config_plan(cfg),
+        )
+        for cfg in configs
+    } == {
+        (op._Algorithm.WS_PANEL, 128, 8, op._Plan(op._Algorithm.WS_PANEL, 128, 256)),
+        (op._Algorithm.WS_PANEL, 64, 8, op._Plan(op._Algorithm.WS_PANEL, 64, 256)),
+        (op._Algorithm.WS_DEEP, 64, 8, op._Plan(op._Algorithm.WS_DEEP, 64, 128)),
+        (op._Algorithm.WS_DEEP, 128, 12, op._Plan(op._Algorithm.WS_DEEP, 128, 128)),
+    }
+    for cfg in configs:
+        s = op._config_plan(cfg)
+        g = op._geometry(cfg)
+        assert op._registered_geometry(s, g)
+        assert not op._asm_geometry_ok(s, g._replace(bm=32))
+        assert not op._registered_geometry(s, g._replace(waves=4))
+    monkeypatch.setattr(op, "_supports_asm_launch", lambda waves: False)
+    assert {op._config_plan(c) for c in op._extra_configs(groups)} == {
+        op._Plan(op._Algorithm.WS_PANEL, 128, 256),
+        op._Plan(op._Algorithm.WS_PANEL, 64, 256),
+        op._Plan(op._Algorithm.WS_DEEP, 64, 128),
+    }
+    assert op._matches_shape(op._Plan(op._Algorithm.WS_WIDE, 192, 256), 992, 4352, 5120)
+    assert not op._matches_shape(
+        op._Plan(op._Algorithm.WS_WIDE, 192, 256), 991, 4352, 5120
+    )
+    assert not op._matches_shape(
+        op._Plan(op._Algorithm.WS_WIDE, 192, 256), 992, 4351, 5120
+    )
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_policy_and_variants(monkeypatch):
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    monkeypatch.setattr(op, "_supports_asm_launch", lambda waves: True)
+    rule = {"m": [8, 32], "m_multiple": 8, "exclude_m": [24], "n": 512}
+    for m in (8, 16, 32):
+        assert op._matches_domain(m, 512, 1280, rule)
+    for m in (7, 9, 24, 40):
+        assert not op._matches_domain(m, 512, 1280, rule)
+    assert not op._matches_domain(16, 513, 1280, rule)
+
+    def options(m, key):
+        return {
+            c.kwargs[key]
+            for c in op._eligible_variants(
+                op._Plan(op._Algorithm.INDEXER), m, 4096, 1280
+            )
+        }
+
+    assert options(16, "LOOP_UNROLL") == {2, 5}
+    assert options(8, "SCALE_ASM") == {0, 1}
+    assert options(512, "WAVE_PRIORITY") == {0, 1}
+    assert not op._eligible_variants(op._Plan(op._Algorithm.INDEXER), 8, 4095, 1280)
+    cfgs = op._eligible_variants(
+        op._Plan(op._Algorithm.WS_WIDE, 256, 256, True), 768, 25600, 6144
+    )
+    assert {c.kwargs["CACHE_WRITEBACK"] for c in cfgs} == {0, 1}
+    assert all(c.kwargs["GROUP_M"] == 1 for c in cfgs)
+    for mode in (op.runtime.TuningMode.DEFAULT, op.runtime.TuningMode.EXPANDED):
+        configs, _ = op._get_tuner(
+            (op._Plan(op._Algorithm.INDEXER),), True
+        )._flagtune_configs_for_mode("mm_w8a8_fp8", mode)
+        assert len({frozenset(c.kwargs) for c in configs}) == 1
+        assert {c.kwargs["LOOP_UNROLL"] for c in configs} == {0, 2, 5}
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_geometry_pruning():
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+
+    def candidate(bn, group):
+        return op.triton.Config(
+            dict(
+                FAMILY=0, BLOCK_M=16, BLOCK_N=bn, BLOCK_K=128, SPLIT_K=1, GROUP_M=group
+            ),
+            num_warps=1,
+            num_stages=1,
+        )
+
+    m, n, k = 8, 16, 1280
+    a = torch.empty((m, k), device=flag_gems.device, dtype=torch.float8_e4m3fn)
+    b = torch.empty((n, k), device=a.device, dtype=a.dtype).T
+    sa, sb = torch.ones(m, device=a.device), torch.ones(n, device=a.device)
+    c = torch.empty((m, n), device=a.device, dtype=torch.bfloat16)
+    args = dict(M=m, N=n, K=k, A=a, B=b, SA=sa, SB=sb, C=c)
+    small, large = candidate(16, 1), candidate(128, 1)
+    if op._asm_eligible(a, b, sa, sb, c):
+        assert op._prune([small, large], args) == [small]
+    # Geometry heuristics never remove the last generic fallback.
+    assert op._prune([large], args) == [large]
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_search_modes(monkeypatch):
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    monkeypatch.setattr(op, "_supports_asm_launch", lambda waves: True)
+    m, n, k = 560, 1792, 5120
+    a = torch.empty((m, k), device="cuda", dtype=torch.float8_e4m3fn)
+    b = torch.empty((n, k), device=a.device, dtype=a.dtype).T
+    sa, sb = torch.ones(m, device=a.device), torch.ones(n, device=a.device)
+    c = torch.empty((m, n), device=a.device, dtype=torch.bfloat16)
+    if not op._asm_eligible(a, b, sa, sb, c):
+        pytest.skip("gfx938 specialization required")
+    groups, buffered = op._candidate_groups(a, b, sa, sb, c)
+    # Use a private instance so changing modes cannot affect other tests.
+    tuner = op._get_tuner.__wrapped__(groups, buffered)
+    tuner.nargs = dict(A=a, B=b, SA=sa, SB=sb, C=c, M=m, N=n, K=k)
+
+    def signatures(configs):
+        return {tuple(sorted(c.all_kwargs().items())) for c in configs}
+
+    monkeypatch.setenv("USE_FLAGTUNE", "0")
+    tuner.apply_flagtune()
+    default_table = tuner.config_table_name
+    benchmark_table = tuner.benchmark_table_name
+    short = tuner.prune_configs({})
+    assert sum(c.kwargs["FAMILY"] == 0 for c in short) == 8
+    with tuner.use_run_mode("exhaustive_collection"):
+        full = tuner.prune_configs({})
+    assert signatures(short) < signatures(full)
+    assert all(c in short for c in full if c.kwargs["FAMILY"])
+    generic = [c for c in full if not c.kwargs["FAMILY"]]
+    assert op._shortlist(generic, m, n, k, 64) == generic
+    assert op._shortlist(full, 16, n, k, 64) == full
+    assert op._shortlist(full, m, n + 256, k, 64) == full
+
+    monkeypatch.setenv("USE_FLAGTUNE", "1")
+    tuner.apply_flagtune()
+    assert tuner.config_table_name != default_table
+    assert tuner.benchmark_table_name == benchmark_table
+    assert signatures(tuner.prune_configs({})) == signatures(full)
+    monkeypatch.setenv("USE_FLAGTUNE", "0")
+    tuner.apply_flagtune()
+    assert tuner.config_table_name == default_table
+    assert signatures(tuner.prune_configs({})) == signatures(short)
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_derived_plans(monkeypatch):
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    monkeypatch.setattr(op, "_supports_asm_launch", lambda waves: True)
+    wide = op._Algorithm.WS_WIDE
+    for bm, waves in ((128, 8), (192, 10), (256, 12)):
+        plan = op._plan(wide, bm, 256)
+        assert (plan.producers, plan.consumers, plan.strips) == (4, waves - 4, 8)
+        assert op._asm_geometry_ok(plan, op._Geometry(bm, 256, 128, 1, waves, 1))
+        assert not op._asm_geometry_ok(
+            plan, op._Geometry(bm, 256, 128, 1, waves + 2, 1)
+        )
+    square = op._plan(wide, 256, 256)
+    grouped = op._plan(wide, 256, 256, 1)
+    assert square != grouped
+    assert square.group_rows(768, 8192) == 0 and grouped.group_rows(768, 6144) == 3
+    assert (
+        square.descriptor_stride(8192) == 8192
+        and grouped.descriptor_stride(6144) == 1024
+    )
+    assert not grouped.compiler_store(768, 25600, 6144, False)
+    assert grouped.compiler_store(768, 25600, 6144, True)
+    with pytest.raises(ValueError):
+        op._plan(wide, 192, 256, 1)
+    with pytest.raises(ValueError):
+        op._plan(op._Algorithm.WS_PANEL, 128, 256, 1)
+    panels = [op._plan(op._Algorithm.WS_PANEL, bm, 256) for bm in (64, 128)]
+    assert all(op._eligible_variants(p, 560, 1792, 5120) for p in panels)
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize(
+    "family_name,m,n,k",
+    [
+        ("DEFAULT", 1000, 4608, 5120),
+        ("WS_PANEL", 1024, 1792, 5120),
+        ("DIRECT_LDS", 504, 1792, 5120),
+    ],
+)
+def test_mm_w8a8_fp8_hygon_launch_cache(monkeypatch, fallback, family_name, m, n, k):
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    if fallback:
+        monkeypatch.setattr(op._fp8_host, "bind", lambda *args: None)
+    monkeypatch.setattr(op, "_LAUNCHES", type(op._LAUNCHES)())
+    monkeypatch.setenv("USE_FLAGTUNE", "0")
+    default_sk1 = family_name == "DEFAULT"
+    a = torch.randn((m, k), device=flag_gems.device).to(torch.float8_e4m3fn)
+    b = torch.randn((n, k), device=a.device).to(a.dtype).T
+    sa = torch.ones((m, 1), device=a.device)
+    sb = torch.ones((n, 1), device=a.device)
+    out = torch.empty((m, n), device=a.device, dtype=torch.bfloat16)
+    args = (a, b, sa.view(-1), sb.view(-1), out)
+    if not op._asm_eligible(*args) or op._launch_key(*args, m, n, k) is None:
+        pytest.skip("Hygon launch cache unavailable")
+    tuner = op._get_tuner(*op._candidate_groups(*args))
+    tuner.apply_flagtune()
+    family = op._Algorithm[family_name]
+    cfg = next(
+        (
+            c
+            for c in tuner.configs
+            if c.kwargs["FAMILY"] == family
+            and c.kwargs["SPLIT_K"] == 1
+            and (
+                not default_sk1
+                or (c.kwargs["BLOCK_M"], c.kwargs["BLOCK_N"], c.kwargs["BLOCK_K"])
+                == (128, 128, 128)
+            )
+        ),
+        None,
+    )
+    if cfg is None:
+        pytest.fail("Missing expected single-launch configuration")
+    key = tuner.get_key(
+        dict(zip(op._ARGS, (*args, m, n, k, False, False, str(a.device))))
+    )
+    monkeypatch.setattr(tuner, "cache", {key: cfg})
+    op.mm_w8a8_fp8_out(a, b, sa, sb, out=out)
+    assert len(op._LAUNCHES) == 1
+    plan = next(iter(op._LAUNCHES.values()))
+    assert plan.valid()
+    assert not any(torch.is_tensor(x) for x in plan.static_args)
+    assert plan.jit is (op._mm_w8a8_fp8_kernel if default_sk1 else op._asm_gemm)
+
+    def unexpected_tuning(*args, **kwargs):
+        pytest.fail("A compatible warm launch re-entered FlagTune")
+
+    with monkeypatch.context() as hot:
+        hot.setattr(tuner, "run", unexpected_tuning)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            updated = torch.randn_like(a.float()).to(a.dtype)
+            result = torch.empty_like(out)
+            for _ in range(3):
+                result.fill_(float("nan"))
+                op.mm_w8a8_fp8_out(updated, b, sa, sb, out=result)
+                torch.testing.assert_close(
+                    result,
+                    _scaled_fp8_reference(updated, b, sa, sb).to(result.dtype),
+                    rtol=0.01,
+                    atol=0.01,
+                )
+                sa.mul_(0.5)
+            assert plan.kernel is not None
+            if fallback or op._fp8_host._extension() is None:
+                assert plan.native is None
+            else:
+                assert plan.native is not None
+                assert op._host_check is not None
+                # A rejected submission must execute through LibEntry once.
+                with monkeypatch.context() as rejected:
+                    rejected.setattr(plan, "native", lambda *args: False)
+                    result.fill_(float("nan"))
+                    op.mm_w8a8_fp8_out(updated, b, sa, sb, out=result)
+                    torch.testing.assert_close(
+                        result,
+                        _scaled_fp8_reference(updated, b, sa, sb).to(result.dtype),
+                        rtol=0.01,
+                        atol=0.01,
+                    )
+            assert not any(torch.is_tensor(x) for x in plan.static_args)
+        torch.cuda.current_stream().wait_stream(stream)
+    with monkeypatch.context() as strict:
+        strict.setattr(tuner, "strict_early_config_prune", True, raising=False)
+        assert not plan.valid()
+    with monkeypatch.context() as hooks:
+        hooks.setattr(plan.jit, "pre_run_hooks", [lambda *_: None])
+        assert not plan.valid()
+    with tuner.use_run_mode("force_policy"):
+        assert not plan.valid()
+    with monkeypatch.context() as changed:
+        changed.setattr(tuner, "cache", object())
+        assert not plan.valid()
+    with monkeypatch.context() as hook:
+        hook.setattr(cfg, "pre_hook", lambda _: None)
+        assert not plan.valid()
+    monkeypatch.setenv("USE_FLAGTUNE", "1")
+    assert op._launch_key(*args, m, n, k) not in op._LAUNCHES
+    with pytest.raises(ValueError):
+        op.mm_w8a8_fp8_out(a, b, sa, sb, out=out.T)
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+@pytest.mark.parametrize("scalar", [False, True])
+def test_mm_w8a8_fp8_hygon_inference_graph(monkeypatch, tmp_path, scalar):
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    monkeypatch.setenv("FLAGGEMS_HYGON_FP8_DISPATCH", "heuristic")
+    monkeypatch.setenv("USE_FLAGTUNE", "0")
+    # This profile entry cannot be launched. Only a registered legal candidate
+    # may be used, and graph capture must not fall through to LibTuner.run.
+    path = tmp_path / "profile.json"
+    path.write_text('{"exact":{"4,1792,5120":{"num_warps":12}},"buckets":{}}')
+    monkeypatch.setenv("FLAGGEMS_HYGON_FP8_PROFILE", str(path))
+    monkeypatch.setattr(op, "_LAUNCHES", type(op._LAUNCHES)())
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Inference entered tuning")
+
+    monkeypatch.setattr(op._PipelineTuner, "run", unexpected)
+    m, n, k = 4, 1792, 5120
+    a = torch.randn((m, k), device=flag_gems.device).mul_(0.1).to(torch.float8_e4m3fn)
+    b = torch.randn((n, k), device=a.device).mul_(0.1).to(a.dtype).T
+    sa = torch.ones(1 if scalar else m, device=a.device)
+    sb = torch.ones(n, device=a.device)
+    out = torch.empty((m, n), device=a.device, dtype=torch.bfloat16)
+    args = (a, b, sa, sb, out)
+    tuner = op._get_tuner(*op._candidate_groups(*args))
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        op.mm_w8a8_fp8_out(a, b, sa, sb, out=out)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            op.mm_w8a8_fp8_out(a, b, sa, sb, out=out)
+        sa.fill_(0.25)
+        graph.replay()
+        expected = (a.float() @ b.float()) * sa[:, None] * sb
+        torch.testing.assert_close(out, expected.bfloat16(), rtol=0.01, atol=0.01)
+        assert tuner.benchmark_success_count == tuner.benchmark_cache_hit_count == 0
+        assert tuner.inference_source == ("generic" if scalar else "local_split")
+    torch.cuda.current_stream().wait_stream(stream)
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_inference_switch(monkeypatch):
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    monkeypatch.setenv("FLAGGEMS_HYGON_FP8_DISPATCH", "heuristic")
+    monkeypatch.delenv("FLAGGEMS_HYGON_FP8_PROFILE", raising=False)
+    monkeypatch.setenv("USE_FLAGTUNE", "0")
+    monkeypatch.setattr(op, "_LAUNCHES", type(op._LAUNCHES)())
+    m, n, k = 8, 32768, 1280
+    a = torch.zeros((m, k), device=flag_gems.device, dtype=torch.float8_e4m3fn)
+    b = torch.zeros((n, k), device=a.device, dtype=a.dtype).T
+    sa = torch.ones(m, device=a.device)
+    sb = torch.ones(n, device=a.device)
+    out = torch.empty((m, n), device=a.device, dtype=torch.bfloat16)
+    tuner = op._get_tuner(*op._candidate_groups(a, b, sa, sb, out))
+    calls = []
+    monkeypatch.setattr(tuner, "run", lambda *args: calls.append(tuner._run_mode))
+
+    def invoke():
+        op.mm_w8a8_fp8_out(a, b, sa, sb, out=out)
+
+    invoke()
+    assert not calls
+    for mode in ("force_policy", "exhaustive_collection"):
+        with tuner.use_run_mode(mode):
+            invoke()
+        assert calls[-1].value == mode
+    monkeypatch.setenv("FLAGGEMS_HYGON_FP8_DISPATCH", "tune")
+    invoke()
+    assert len(calls) == 3
+    monkeypatch.setenv("FLAGGEMS_HYGON_FP8_DISPATCH", "heuristic")
+    monkeypatch.setenv("USE_FLAGTUNE", "1")
+    invoke()
+    assert len(calls) == 4
+    monkeypatch.setenv("USE_FLAGTUNE", "0")
+    tuner.apply_flagtune()
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_stream_cancellation():
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    m, n, k = 1, 128, 4096
+    a = torch.ones((m, k), device=flag_gems.device).to(torch.float8_e4m3fn)
+    w = torch.ones((n, k), device=a.device)
+    w[:, k // 2 :] = -1
+    b = w.to(a.dtype).T
+    sa = torch.full((1,), 1e37, device=a.device)
+    sb = torch.ones(n, device=a.device)
+    out = torch.full((m, n), float("nan"), device=a.device, dtype=torch.bfloat16)
+    # Individual 512 * 1e37 partials overflow, but the unscaled sum is zero.
+    op._pipeline(
+        a,
+        b,
+        sa,
+        sb,
+        out,
+        m,
+        n,
+        k,
+        True,
+        False,
+        str(a.device),
+        BLOCK_M=16,
+        BLOCK_N=32,
+        BLOCK_K=256,
+        GROUP_M=8,
+        SPLIT_K=8,
+        num_warps=4,
+        num_stages=2,
+    )
+    assert torch.equal(out, torch.zeros_like(out))
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_reference_profile(tmp_path):
+    import triton
+
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    configs = [
+        triton.Config(
+            dict(
+                BLOCK_M=128, BLOCK_N=128, BLOCK_K=128, GROUP_M=8, SPLIT_K=sk, FAMILY=0
+            ),
+            num_warps=4,
+            num_stages=1,
+        )
+        for sk in (1, 2)
+    ]
+    path = tmp_path / "pinned.json"
+    one, two = [cfg.all_kwargs() for cfg in configs]
+    key = "256,4608,5120"
+    path.write_text(
+        json.dumps(
+            dict(
+                exact={key: two},
+                buckets={},
+                device_exact={key: {"cuda:0": one, "cuda:1": two}},
+            )
+        )
+    )
+
+    def pick(device, legal=configs):
+        return op._inference_config(legal, 256, 4608, 5120, True, 64, str(path), device)
+
+    for i, cfg in enumerate(configs):
+        assert pick(torch.device("cuda", i)) == (cfg, "reference")
+    with pytest.raises(ValueError, match="No FP8 reference"):
+        pick("cuda:2")
+    with pytest.raises(ValueError, match="Illegal FP8 reference"):
+        pick("cuda:0", [configs[1]])

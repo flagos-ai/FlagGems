@@ -125,6 +125,7 @@ DEFAULT_STRATEGIES = {
         "default",
     ],
     "mm_tma_transposed_direct": ["default", "default", "default", "default"],
+    "mm_w8a8_fp8_hygon": ["default"] * 6,
     "mm_w8a8_fp8_general_tma": [
         "align32",
         "align32",
@@ -534,6 +535,7 @@ OP_KEY_ORDERS = {
     "mm_sqmma": ["M", "N", "K", "dtype"],
     "mm_general_tma": ["M", "N", "K", "stride_am", "stride_bk", "dtype"],
     "mm_tma_transposed_direct": ["M", "N", "K", "stride_bk"],
+    "mm_w8a8_fp8_hygon": ["M", "N", "K", "SA_SCALAR", "SB_SCALAR", "DEVICE"],
     "mm_w8a8_fp8_general_tma": ["M", "N", "K", "stride_am", "stride_bk", "dtype"],
     "mm_warp_specialized_tma": ["M", "N", "K", "stride_bk"],
     "mv": ["M", "N"],

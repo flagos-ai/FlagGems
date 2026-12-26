@@ -1,0 +1,183 @@
+# Inclusive M/N/K intervals. Rules for one schedule are alternatives.
+# An omitted dimension is unrestricted. Hardware safety is checked separately.
+pruning:
+  min_m_tile: 16
+  min_elements_per_lane: 4
+  max_m_tile_factor: 2
+  workspace_mib: 64
+  # Default mode only. Zero disables shortlisting.
+  generic_top_k: 8
+  # Only reject a generic tile if BOTH coverage and useful area are low.
+  min_grid_coverage: 0.25
+  min_tile_efficiency: 0.125
+
+buffer:
+  small_bm: 16
+  # BM, BN, BK, waves, mode
+  sync_fallback: [16, 32, 256, 1, 1]
+
+domains:
+  # Prefill ranges covered by tuning data. Unseen projections, small M
+  # and calls without a legal specialization retain all generic candidates.
+  SHORTLIST:
+    - {m: [120, 1024], n: 1792, k: 5120}
+    - {m: [120, 1024], n: 4096, k: 1280}
+    - {m: [120, 1024], n: 4608, k: 5120}
+    - {m: [120, 1024], n: 5120, k: 2304}
+    - {m: [120, 1024], n: 5120, k: 8192}
+    - {m: [120, 1024], n: 25600, k: 6144}
+    - {m: [120, 1024], n: 32768, k: 1280}
+  SQUARE_VECTOR_STORE:
+    - {k: 1280}
+  STREAM:
+    - {m: [1, 8], n: [1, 1024], k: [4096, null]}
+  BUFFERED:
+    - {m_values: [8, 16, 32], n: 4096, k: 1280}
+    - {m_values: [128, 256, 512], n: 4096, k: 1280}
+    - {m: 128, n: 32768, k: 1280}
+  SYNC_FALLBACK:
+    - {m: [24, 32], n: 4096, k: 1280}
+  SMALL_BUFFER:
+    - {m: [1, 32]}
+  SKIP_SINGLE:
+    - {m: 8}
+  INDEXER:
+    - {n: 4096, k: 1280}
+
+# Performance windows keyed by algorithm and tile. Hardware constraints stay in the emitter.
+tiles:
+  WS_WIDE:
+    - bm: 128
+      bn: 256
+      shapes:
+        - &short_k {m: [193, 1024], n: [2304, 8192], k: [1280, 2048]}
+        - {m: [513, 1024], n: [1024, 2048], k: [4096, 6144]}
+        - {m: [65, 128], n: [8193, 32768], k: [1280, 6144]}
+        - {m: [129, 256], n: [4096, 6144], k: 2304}
+        - {m: [120, 128], m_multiple: 8, n: 5120, k: 2304}
+        - {m: [257, 1016], m_multiple: 8, exclude_m: [512], n: 5120, k: 2304}
+    - bm: 192
+      bn: 256
+      shapes:
+        - {m: [961, 1024], n: [4352, 4864], k: 5120}
+    - bm: 256
+      bn: 256
+      shapes:
+        - *short_k
+        - {m: [632, 768], m_multiple: 8, n: [4096, 6144], k: 8192}
+        - {m: [392, 768], m_multiple: 8, n: 4608, k: 5120}
+        - {m: [392, 768], m_multiple: 8, n: 5120, k: 2304}
+        - {m: [232, 1024], m_multiple: 8, n: [16384, 32768], k: 1280}
+    - bm: 256
+      bn: 256
+      long_k: true
+      shapes:
+        - {m: [120, 1024], m_multiple: 8, exclude_m: [128], n: [16384, 32768], k: 6144}
+  WS_PANEL:
+    - bm: 128
+      bn: 256
+      shapes:
+        - {m: [449, 1024], n: [1024, 2048], k: 5120}
+        - {m: [296, 384], m_multiple: 8, n: [4096, 6144], k: 8192}
+        - {m: [136, 1016], m_multiple: 8, exclude_m: [512], n: 4608, k: 5120}
+    - bm: 64
+      bn: 256
+      shapes:
+        - {m: [520, 576], m_multiple: 8, n: [1024, 2048], k: 5120}
+        - {m: [120, 128], m_multiple: 8, n: 4608, k: 5120}
+  WS_DEEP:
+    - bm: 64
+      bn: 128
+      shapes:
+        - {m: [119, 128], n: [2304, 8192], k: 1280}
+        - {m: [129, 256], n: [1024, 2048], k: 5120}
+    - bm: 128
+      bn: 128
+      shapes:
+        - {m: [226, 256], n: [2304, 8192], k: 1280}
+        - {m: 432, n: 1792, k: 5120}
+        - {m: [488, 504], m_multiple: 8, n: [1024, 2048], k: 5120}
+    - bm: 128
+      bn: 96
+      shapes:
+        - {m_values: [120, 128], n: 4608, k: 5120}
+        - {m_values: [120, 128], n: 5120, k: 2304}
+        - {m: [257, 384], n: [1024, 2048], k: 5120}
+        - {m: [97, 128], n: [4096, 6144], k: 8192}
+  WS_RECT:
+    - bm: 128
+      bn: 192
+      shapes:
+        - {m: [232, 256], m_multiple: 8, n: 4608, k: 5120}
+        - {m: [232, 256], m_multiple: 8, n: [4096, 6144], k: 8192}
+    - bm: 256
+      bn: 192
+      shapes:
+        - {m_values: [256, 512], n: [4224, 4992], k: 5120}
+        - {m_values: [432, 488, 496, 504], n: 4608, k: 5120}
+  WS_TRANSPOSED:
+    - bm: 192
+      bn: 256
+      shapes:
+        - *short_k
+        - {m: [232, 1024], m_multiple: 8, exclude_m: [256], n: [4096, 6144], k: 8192}
+        - {m: [512, 1024], m_multiple: 512, n: [4096, 6144], k: 2304}
+        - {m: 560, n: 4608, k: 5120}
+        - {m: [776, 1016], m_multiple: 8, n: 4608, k: 5120}
+        - {m: [776, 1016], m_multiple: 8, n: 5120, k: 2304}
+  LOCAL_SPLIT_K:
+    - bm: 16
+      bn: 64
+      shapes:
+        - {m_values: [1, 2, 4], n: 4096, k: 1280}
+        - {m: [8, 16], n: 4096, k: 1280}
+    - bm: 16
+      bn: 32
+      shapes:
+        - {m_values: [1, 2, 4], n: 1792, k: 5120}
+        - {m: [8, 16], m_multiple: 8, n: [1024, 2048], k: 5120}
+    - bm: 32
+      bn: 32
+      shapes:
+        - {m: [17, 32], m_multiple: 8, n: [1024, 2048], k: 5120}
+  LOCAL_SPLIT_K_WIDE:
+    - bm: 16
+      bn: 96
+      shapes:
+        - {m_values: [1, 2, 4], n: 5120, k: 8192}
+        - {m: [8, 16], m_multiple: 8, n: [4096, 6144], k: 8192}
+        - {m_values: [1, 2, 4], n: 4608, k: 5120}
+        - {m: [8, 16], m_multiple: 8, n: 4608, k: 5120}
+        - {m_values: [1, 2, 4], n: 5120, k: 2304}
+        - {m: [8, 16], m_multiple: 8, n: 5120, k: 2304}
+  DIRECT_LDS_SMALL_M:
+    - bm: 32
+      bn: 96
+      shapes:
+        - {m: [17, 32], m_multiple: 8, n: [4096, 6144], k: 8192}
+        - {m: [17, 32], m_multiple: 8, n: 4608, k: 5120}
+        - {m: [17, 32], m_multiple: 8, n: 5120, k: 2304}
+  DIRECT_LDS:
+    - bm: 64
+      bn: 64
+      shapes:
+        - {m: [65, 160], n: [1024, 2048], k: 5120}
+    - bm: 128
+      bn: 128
+      shapes:
+        - {m: [257, 512], n: [1024, 2048], k: 5120}
+    - bm: 192
+      bn: 128
+      shapes:
+        - {m: [632, 768], m_multiple: 8, n: [1024, 2048], k: 5120}
+
+# Suffixes of mm_w8a8_fp8_indexer_* in tune_configs.yaml.
+indexer:
+  compact: {m: 8}
+  large: {m: 512}
+  unrolled: {m: [16, 32]}
+  vector: {m: [8, 16]}
+  single_tile: {m: [24, 32]}
+  masked: {m: [119, 128]}
+  priority: {m: [226, 256]}
+  tail: {m: [888, 1023]}

@@ -1,0 +1,12 @@
+# Shapes the streaming gate used to capture; now tuned on the tiled path.
+mm:
+  shapes:
+  - [1, 8, 1792, 5120]
+  - [1, 8, 4608, 5120]
+  - [1, 8, 5120, 8192]
+  - [1, 8, 25600, 6144]
+  - [1, 16, 1792, 5120]
+  - [1, 16, 4608, 5120]
+  - [1, 16, 5120, 8192]
+  - [1, 16, 25600, 6144]
+  shape_desc: "b, M, N, K"

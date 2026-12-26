@@ -445,6 +445,8 @@ def _parallel_device_count():
 
 
 def _parallel_visible_devices_env():
+    if flag_gems.vendor_name == "hygon":
+        return "HIP_VISIBLE_DEVICES"
     if flag_gems.vendor_name == "metax":
         return "MACA_VISIBLE_DEVICES"
     env_name_map = {
@@ -459,6 +461,8 @@ def _parallel_device_ids():
     visible_devices_env = _parallel_visible_devices_env()
     if visible_devices_env:
         configured_devices = os.environ.get(visible_devices_env, "")
+        if flag_gems.vendor_name == "hygon" and not configured_devices:
+            configured_devices = os.environ.get("CUDA_VISIBLE_DEVICES", "")
         if configured_devices:
             return [
                 device.strip()
@@ -842,6 +846,8 @@ class ParallelBenchmarkMixin:
                 f"--parallel is not supported on device type '{flag_gems.device}'."
             )
         env[visible_devices_env] = str(gpu_id)
+        if flag_gems.vendor_name == "hygon":
+            env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
         if flag_gems.vendor_name == "metax":
             # mcPytorch prefers MACA_VISIBLE_DEVICES while vLLM-MetaX and some
             # helper processes use CUDA_VISIBLE_DEVICES. Keep both consistent.
@@ -1394,7 +1400,7 @@ def test_blas_benchmark(op_name, torch_op, input_fn, bench_cls):
 
 @pytest.mark.mm_w8a8
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "nvidia",
+    flag_gems.vendor_name not in ("nvidia", "hygon"),
     reason="The parallel FP8 benchmark requires CUDA Graph; use test_mm_w8a8_fp8.py on other backends",
 )
 def test_mm_w8a8_fp8():
@@ -1420,6 +1426,48 @@ def test_mm_w8a8_fp8():
             if flag_gems.vendor_name == "mthreads"
             else consts.FP8_DTYPES
         ),
+    )
+    bench.set_gems(_mm_w8a8_fp8_out_cached)
+    bench.run()
+
+
+def _hipblaslt_fp8_mm(a, b, scale_a, scale_b):
+    """hipBLASLt reference (``deepgemm::fp8_gemm``) for the second comparison column.
+
+    Kept next to the ``torch._scaled_mm`` reference so one run can show both the
+    framework baseline and the vendor-library baseline for the same shapes.
+    """
+    import deepgemm
+
+    out = torch.empty(
+        (a.shape[0], b.shape[1]), device=a.device, dtype=_mm_w8a8_fp8_output_dtype(a)
+    )
+    # ``b`` arrives column-major as [K, N]; ``.t()`` yields a contiguous [N, K].
+    deepgemm.fp8_gemm((a, scale_a), (b.t(), scale_b), out)
+    return out
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "hygon",
+    reason="The hipBLASLt reference path is wired for the Hygon backend",
+)
+def test_mm_w8a8_fp8_hipblaslt():
+    """Same shapes as test_mm_w8a8_fp8, benchmarked against hipBLASLt."""
+    if not hasattr(flag_gems, "mm_w8a8_fp8_out"):
+        pytest.skip("mm_w8a8_fp8 benchmark requires the Hygon W8A8 backend")
+    try:
+        import deepgemm  # noqa: F401
+    except Exception as exc:
+        pytest.skip(f"hipBLASLt reference unavailable: {exc}")
+
+    from .test_mm_w8a8_fp8 import mm_w8a8_fp8_input_fn as dense_fp8_input_fn
+
+    bench = ParallelMmW8A8Fp8Benchmark(
+        input_fn=dense_fp8_input_fn,
+        op_name="mm_w8a8",
+        torch_op=_hipblaslt_fp8_mm,
+        dtypes=consts.FP8_DTYPES,
     )
     bench.set_gems(_mm_w8a8_fp8_out_cached)
     bench.run()
