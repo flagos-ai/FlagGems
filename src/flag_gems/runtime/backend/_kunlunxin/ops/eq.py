@@ -26,6 +26,7 @@ from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 from flag_gems.ops.eq_ import eq_ as _generic_eq_
 from flag_gems.ops.eq_ import eq_scalar_ as _generic_eq_scalar_
 from flag_gems.runtime import device
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
@@ -330,6 +331,8 @@ def eq_scalar(A, B):
     # (a raw B differs when B is not representable in the tensor dtype).
     if A.dtype in (torch.float16, torch.bfloat16, torch.float32):
         B = _wrap_to_dtype(B, A.dtype)[1]
+    elif not A.dtype.is_floating_point and not A.dtype.is_complex:
+        B = wrap_scalar_to_dtype(B, A.dtype)
     os.environ["TRITONXPU_COMPARE_FUSION"] = "1"
     os.environ["TRITONXPU_FP16_FAST"] = "1"
     res = eq_func_scalar(A, B)
