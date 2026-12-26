@@ -763,6 +763,7 @@ from flag_gems.ops.complex_backward import complex_backward
 from flag_gems.ops.concat import concat
 from flag_gems.ops.concatenate import concatenate
 from flag_gems.ops.conj import conj
+from flag_gems.ops.conj_backward import conj_backward
 from flag_gems.ops.conj_physical import conj_physical
 from flag_gems.ops.conj_physical_ import conj_physical_
 from flag_gems.ops.conj_physical_backward_ import conj_physical_backward_
@@ -2703,6 +2704,7 @@ __all__ = [
     "concat",
     "concatenate",
     "conj",
+    "conj_backward",
     "conj_physical",
     "conj_physical_",
     "conj_physical_backward_",
