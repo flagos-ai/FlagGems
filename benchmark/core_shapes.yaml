@@ -318,6 +318,14 @@ erfinv_backward:
     - [64, 512, 512]
     - [256, 1024, 1024]
 
+exp_backward:
+  shapes:
+    - [1048576] # 1024 * 1024
+    - [64, 64]
+    - [4096, 4096]
+    - [64, 512, 512]
+    - [256, 1024, 1024]
+
 erfc_backward:
   # The default 1 GiB-element case makes the eager `torch.erfc` autograd
   # reference peak at ~32 GiB on fp32 (it materialises pow/neg/exp/mul
