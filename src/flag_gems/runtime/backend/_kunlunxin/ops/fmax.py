@@ -5,7 +5,6 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.contiguous import contiguous
-from flag_gems.ops.sum import sum_dim
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -36,26 +35,34 @@ def fmax_kernel(
     # - if both are NaN, return NaN
     # NaN detection via integer bit pattern (avoids fp16/bf16 unordered
     # setcc which the XPU backend fails to select for large tiles).
-    if x.dtype == tl.float64:
-        x_nan = (x.to(tl.int64, bitcast=True) & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000
-        y_nan = (y.to(tl.int64, bitcast=True) & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000
-        # self wins ties; a lone NaN on the other side also routes to self.
-        choose_self = (x >= y) | y_nan
-        out = tl.where(x_nan, y, tl.where(y_nan, x, tl.where(x >= y, x, y)))
-    else:
-        if x.dtype == tl.float16 or x.dtype == tl.bfloat16:
+    if x.dtype.is_floating():
+        if x.dtype == tl.float64:
+            x_nan = (
+                x.to(tl.int64, bitcast=True) & 0x7FFFFFFFFFFFFFFF
+            ) > 0x7FF0000000000000
+            y_nan = (
+                y.to(tl.int64, bitcast=True) & 0x7FFFFFFFFFFFFFFF
+            ) > 0x7FF0000000000000
+            # self wins ties; a lone NaN on the other side also routes to self.
+            choose_self = (x >= y) | y_nan
+            out = tl.where(x_nan, y, tl.where(y_nan, x, tl.where(x >= y, x, y)))
+        else:
             xf = x.to(tl.float32)
             yf = y.to(tl.float32)
-        else:
-            xf = x
-            yf = y
-        xi = xf.to(tl.int32, bitcast=True)
-        yi = yf.to(tl.int32, bitcast=True)
-        # NaN iff exp all-1 and mantissa non-zero (f16/bf16 upcast to f32)
-        x_nan = ((xi & 0x7F800000) == 0x7F800000) & ((xi & 0x007FFFFF) != 0)
-        y_nan = ((yi & 0x7F800000) == 0x7F800000) & ((yi & 0x007FFFFF) != 0)
-        choose_self = (xf >= yf) | y_nan
-        out = tl.where(x_nan, y, tl.where(y_nan, x, tl.where(xf >= yf, x, y)))
+            xi = xf.to(tl.int32, bitcast=True)
+            yi = yf.to(tl.int32, bitcast=True)
+            # NaN iff exp all-1 and mantissa non-zero (f16/bf16 upcast to f32)
+            x_nan = ((xi & 0x7F800000) == 0x7F800000) & ((xi & 0x007FFFFF) != 0)
+            y_nan = ((yi & 0x7F800000) == 0x7F800000) & ((yi & 0x007FFFFF) != 0)
+            choose_self = (xf >= yf) | y_nan
+            out = tl.where(x_nan, y, tl.where(y_nan, x, tl.where(xf >= yf, x, y)))
+    else:
+        # Integer operands compare in int64 so that values above 2**24 are
+        # never rounded through a float type.
+        xi = x.to(tl.int64)
+        yi = y.to(tl.int64)
+        choose_self = xi >= yi
+        out = tl.where(choose_self, x, y)
     if NEED_MASK:
         tl.store(out_ptr + offsets, out, mask=mask)
     else:
@@ -164,6 +171,313 @@ def _launch_fmax(a_c, b_c, out_c, sel_out=None):
         )
 
 
+@triton.jit
+def _sum_axis_kernel(
+    inp_ptr,
+    out_ptr,
+    N,
+    K,
+    BLOCK_K: tl.constexpr,
+    ACC_FP32: tl.constexpr,
+):
+    """Sum one axis of a contiguous (M, N, K) view (M from program_id(0)).
+
+    Used for scalar/outer reductions (``K > 1`` or a short inner axis). The
+    accumulation order follows ``row_sum`` in ATen's CPU ``SumKernel.cpp``: four
+    interleaved lane accumulators (lane i <- elements i, i+4, ...), the ``N % 4``
+    tail folded into lane 0 in ascending order, then the lanes summed as
+    ``((l0 + l1) + l2) + l3``.
+    """
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    kk = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    kmask = kk < K
+    # Clamped column index: every load stays inside the tensor even for the
+    # padding lanes, so the result never depends on how the backend lowers a
+    # masked load's ``other`` value (an out-of-range tail row leaked garbage
+    # into the accumulator on this backend).
+    kidx = tl.minimum(kk, K - 1)
+    base = pid_m * N * K
+    if ACC_FP32:
+        acc_dtype = tl.float32
+    else:
+        acc_dtype = inp_ptr.dtype.element_ty
+    l0 = tl.zeros([BLOCK_K], dtype=acc_dtype)
+    l1 = tl.zeros([BLOCK_K], dtype=acc_dtype)
+    l2 = tl.zeros([BLOCK_K], dtype=acc_dtype)
+    l3 = tl.zeros([BLOCK_K], dtype=acc_dtype)
+    n_chunks = N // 4
+    for q in tl.range(0, n_chunks):
+        off = base + q * 4 * K + kidx
+        v0 = tl.load(inp_ptr + off).to(acc_dtype)
+        v1 = tl.load(inp_ptr + off + K).to(acc_dtype)
+        v2 = tl.load(inp_ptr + off + 2 * K).to(acc_dtype)
+        v3 = tl.load(inp_ptr + off + 3 * K).to(acc_dtype)
+        l0 += v0
+        l1 += v1
+        l2 += v2
+        l3 += v3
+    tail_start = n_chunks * 4
+    for t in tl.static_range(3):
+        n = tail_start + t
+        v = tl.load(inp_ptr + base + tl.minimum(n, N - 1) * K + kidx).to(acc_dtype)
+        l0 += tl.where(n < N, v, 0.0)
+    out = ((l0 + l1) + l2) + l3
+    tl.store(
+        out_ptr + pid_m * K + kk,
+        out.to(out_ptr.dtype.element_ty),
+        mask=kmask,
+    )
+
+
+@triton.jit
+def _load_sum_vec_lanes(
+    inp_ptr,
+    base,
+    q,
+    lane,
+    VEC_W: tl.constexpr,
+    VACC: tl.constexpr,
+    HALVES: tl.constexpr,
+):
+    """Load vector step ``q`` the way ATen's CPU cast load policies do.
+
+    ``VEC_W`` elements are folded into ``VACC`` float accumulator lanes. For
+    16-bit inputs one vector step covers two float vectors and the second half
+    is added to the first (``first + second`` in ``InnerSumCastLoadPolicy``).
+    """
+    offs = base + q * VEC_W + lane
+    v = tl.load(inp_ptr + offs).to(tl.float32)
+    if HALVES:
+        v = v + tl.load(inp_ptr + offs + VACC).to(tl.float32)
+    return v
+
+
+@triton.jit
+def _sum_inner_vec_kernel(
+    inp_ptr,
+    out_ptr,
+    N,
+    VEC_W: tl.constexpr,
+    VACC: tl.constexpr,
+    HALVES: tl.constexpr,
+    CASCADE: tl.constexpr,
+    LEVEL_STEP: tl.constexpr,
+):
+    """Sum one contiguous row following ATen's CPU vectorized inner reduction.
+
+    For a stride-1 reduction with ``N >= VEC_W`` ATen's ``vectorized_inner_sum``
+    loads ``VEC_W`` elements per step into ``VACC`` float lanes, accumulates the
+    vector steps with four interleaved lanes through ``multi_row_sum`` (which
+    cascades sums across 4 levels once the group count reaches ``LEVEL_STEP``),
+    adds the sub-vector scalar tail, and finally folds the ``VACC`` lanes left
+    to right. Reproducing that order keeps broadcast gradients bit-identical to
+    the CPU reference and avoids a fixed lane layout letting a large element
+    swallow a small one (e.g. ``[1e8, -1e8, 0, 0, 1, 0, 0, 0]`` sums to 1).
+    """
+    pid = tl.program_id(0)
+    base = pid * N
+    lane = tl.arange(0, VACC)
+    vec_size = N // VEC_W
+    n_groups = vec_size // 4
+    zeros = tl.zeros([VACC], dtype=tl.float32)
+    l0 = zeros
+    l1 = zeros
+    l2 = zeros
+    l3 = zeros
+    if CASCADE:
+        # Four cascade levels of four ILP lanes, matching multi_row_sum's
+        # acc[num_levels][nrows] state.
+        a10 = zeros
+        a11 = zeros
+        a12 = zeros
+        a13 = zeros
+        a20 = zeros
+        a21 = zeros
+        a22 = zeros
+        a23 = zeros
+        a30 = zeros
+        a31 = zeros
+        a32 = zeros
+        a33 = zeros
+        n_blocks = n_groups // LEVEL_STEP
+        for b in tl.range(0, n_blocks):
+            for j in tl.range(0, LEVEL_STEP):
+                i = b * LEVEL_STEP + j
+                q = 4 * i
+                l0 = l0 + _load_sum_vec_lanes(
+                    inp_ptr, base, q, lane, VEC_W, VACC, HALVES
+                )
+                l1 = l1 + _load_sum_vec_lanes(
+                    inp_ptr, base, q + 1, lane, VEC_W, VACC, HALVES
+                )
+                l2 = l2 + _load_sum_vec_lanes(
+                    inp_ptr, base, q + 2, lane, VEC_W, VACC, HALVES
+                )
+                l3 = l3 + _load_sum_vec_lanes(
+                    inp_ptr, base, q + 3, lane, VEC_W, VACC, HALVES
+                )
+            i_after = (b + 1) * LEVEL_STEP
+            a10 = a10 + l0
+            a11 = a11 + l1
+            a12 = a12 + l2
+            a13 = a13 + l3
+            l0 = zeros
+            l1 = zeros
+            l2 = zeros
+            l3 = zeros
+            # level_mask << (j * level_power), written with LEVEL_STEP.
+            cond1 = (i_after & ((LEVEL_STEP - 1) * LEVEL_STEP)) == 0
+            cond2 = cond1 & (
+                (i_after & ((LEVEL_STEP - 1) * LEVEL_STEP * LEVEL_STEP)) == 0
+            )
+            n20 = a20 + a10
+            n21 = a21 + a11
+            n22 = a22 + a12
+            n23 = a23 + a13
+            n30 = a30 + n20
+            n31 = a31 + n21
+            n32 = a32 + n22
+            n33 = a33 + n23
+            a10 = tl.where(cond1, zeros, a10)
+            a11 = tl.where(cond1, zeros, a11)
+            a12 = tl.where(cond1, zeros, a12)
+            a13 = tl.where(cond1, zeros, a13)
+            a20 = tl.where(cond1, tl.where(cond2, zeros, n20), a20)
+            a21 = tl.where(cond1, tl.where(cond2, zeros, n21), a21)
+            a22 = tl.where(cond1, tl.where(cond2, zeros, n22), a22)
+            a23 = tl.where(cond1, tl.where(cond2, zeros, n23), a23)
+            a30 = tl.where(cond2, n30, a30)
+            a31 = tl.where(cond2, n31, a31)
+            a32 = tl.where(cond2, n32, a32)
+            a33 = tl.where(cond2, n33, a33)
+        tail_groups = n_blocks * LEVEL_STEP
+        for i in tl.range(tail_groups, n_groups):
+            q = 4 * i
+            l0 = l0 + _load_sum_vec_lanes(inp_ptr, base, q, lane, VEC_W, VACC, HALVES)
+            l1 = l1 + _load_sum_vec_lanes(
+                inp_ptr, base, q + 1, lane, VEC_W, VACC, HALVES
+            )
+            l2 = l2 + _load_sum_vec_lanes(
+                inp_ptr, base, q + 2, lane, VEC_W, VACC, HALVES
+            )
+            l3 = l3 + _load_sum_vec_lanes(
+                inp_ptr, base, q + 3, lane, VEC_W, VACC, HALVES
+            )
+        l0 = l0 + a10
+        l0 = l0 + a20
+        l0 = l0 + a30
+        l1 = l1 + a11
+        l1 = l1 + a21
+        l1 = l1 + a31
+        l2 = l2 + a12
+        l2 = l2 + a22
+        l2 = l2 + a32
+        l3 = l3 + a13
+        l3 = l3 + a23
+        l3 = l3 + a33
+    else:
+        for i in tl.range(0, n_groups):
+            q = 4 * i
+            l0 = l0 + _load_sum_vec_lanes(inp_ptr, base, q, lane, VEC_W, VACC, HALVES)
+            l1 = l1 + _load_sum_vec_lanes(
+                inp_ptr, base, q + 1, lane, VEC_W, VACC, HALVES
+            )
+            l2 = l2 + _load_sum_vec_lanes(
+                inp_ptr, base, q + 2, lane, VEC_W, VACC, HALVES
+            )
+            l3 = l3 + _load_sum_vec_lanes(
+                inp_ptr, base, q + 3, lane, VEC_W, VACC, HALVES
+            )
+    # row_sum tail: vectors that did not fill a group of four fold into lane 0.
+    for q in tl.range(4 * n_groups, vec_size):
+        l0 = l0 + _load_sum_vec_lanes(inp_ptr, base, q, lane, VEC_W, VACC, HALVES)
+    ps = ((l0 + l1) + l2) + l3
+    # vectorized_inner_sum: sub-vector scalar tail first, then the horizontal
+    # fold of the vector lanes left to right.
+    tail_start = vec_size * VEC_W
+    tail_len = N - tail_start
+    acc_tail = tl.zeros([1], dtype=tl.float32)
+    one = tl.arange(0, 1)
+    for t in tl.range(0, tail_len):
+        v = tl.load(inp_ptr + base + tail_start + t + one).to(tl.float32)
+        acc_tail = acc_tail + v
+    for j in tl.static_range(0, VACC):
+        lane_j = tl.sum(tl.where(lane == j, ps, 0.0), axis=0)
+        acc_tail = acc_tail + lane_j
+    # Scalar store: on this backend a one-element tensor pointer store can be
+    # lowered unreliably across programs, while a scalar pointer/value pair is
+    # exact.
+    tl.store(out_ptr + pid, tl.sum(acc_tail, axis=0).to(out_ptr.dtype.element_ty))
+
+
+def _inner_vec_config(dtype):
+    """ATen CPU inner-reduction vector shape (elements per load, float lanes).
+
+    The reference is ATen's CPU ``SumKernel.cpp`` dispatch for this build:
+    float32 vectors hold 8 floats; 16-bit vectors hold 16 elements that are
+    converted into two 8-lane float vectors and added together.
+    """
+    if dtype == torch.float32:
+        return 8, 8
+    if dtype in (torch.float16, torch.bfloat16):
+        return 16, 8
+    return None
+
+
+def _inner_level_step(size_ilp):
+    """``1 << max(4, CeilLog2(size_ilp) // 4)`` from ATen's multi_row_sum."""
+    level_power = 4
+    if size_ilp > 1:
+        level_power = max(4, (size_ilp - 1).bit_length() // 4)
+    return 1 << level_power
+
+
+def _sum_axis(inp, dim, out_dtype=None):
+    """Sum ``inp`` along ``dim`` with keepdim, preserving ATen's CPU add order."""
+    inp = inp.contiguous()
+    if out_dtype is None:
+        out_dtype = inp.dtype
+    shape = list(inp.shape)
+    N = shape[dim]
+    K = 1
+    for size in shape[dim + 1 :]:
+        K *= size
+    out_shape = shape[:dim] + [1] + shape[dim + 1 :]
+    if inp.numel() == 0 or N == 0:
+        return torch.zeros(out_shape, dtype=out_dtype, device=inp.device)
+    M = inp.numel() // (N * K)
+    out = torch.empty(out_shape, dtype=out_dtype, device=inp.device)
+    inner_cfg = _inner_vec_config(inp.dtype) if K == 1 else None
+    if inner_cfg is not None and N >= inner_cfg[0]:
+        vec_w, vacc = inner_cfg
+        vec_size = N // vec_w
+        size_ilp = vec_size // 4
+        cascade = size_ilp >= 16
+        level_step = _inner_level_step(size_ilp)
+        with torch_device_fn.device(inp.device):
+            _sum_inner_vec_kernel[(M,)](
+                inp,
+                out,
+                N,
+                VEC_W=vec_w,
+                VACC=vacc,
+                HALVES=vec_w != vacc,
+                CASCADE=cascade,
+                LEVEL_STEP=level_step,
+            )
+        return out
+    acc_fp32 = inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    # Wider tiles fail XPU compilation (the unroll pass runs out of uni_sram
+    # once the statically unrolled 4-lane tail exceeds 64 columns); splitting
+    # the columns across programs leaves the per-column add order unchanged.
+    block_k = min(triton.next_power_of_2(K), 64)
+    grid = (M, triton.cdiv(K, block_k))
+    with torch_device_fn.device(inp.device):
+        _sum_axis_kernel[grid](inp, out, N, K, BLOCK_K=block_k, ACC_FP32=acc_fp32)
+    return out
+
+
 def _sum_to_shape(grad, shape):
     if grad.shape == shape:
         return grad
@@ -177,23 +491,19 @@ def _sum_to_shape(grad, shape):
         for i, (size, target) in enumerate(zip(grad.shape, padded_shape))
         if target == 1 and size != 1
     )
-    if not dims:
-        return grad.reshape(shape)
-    # Fold the broadcast axes into one contiguous trailing dimension, keeping
-    # the surviving axes in their original order. Reducing a single contiguous
-    # inner axis both avoids the multi-axis reduction path and walks the
-    # elements in the same order as the reference, so fp32 stays bit-exact.
-    keep = tuple(i for i in range(grad.ndim) if i not in dims)
-    reduce_size = 1
-    for d in dims:
-        reduce_size *= grad.shape[d]
-    keep_size = grad.numel() // reduce_size
-    if keep == tuple(range(len(keep))) and dims == tuple(range(len(keep), grad.ndim)):
-        flat = grad.reshape(keep_size, reduce_size)
-    else:
-        flat = grad.permute(keep + dims).reshape(keep_size, reduce_size)
-    reduced = sum_dim(contiguous(flat), dim=(1,), keepdim=False)
-    return reduced.reshape(padded_shape).reshape(shape)
+    orig_dtype = grad.dtype
+    keep_fp32 = orig_dtype in (torch.float16, torch.bfloat16)
+    work = grad
+    # ATen keeps one float accumulator across every reduced axis and only
+    # rounds back to the 16-bit dtype once. Reduce the innermost (contiguous)
+    # axis first; intermediate axes write float32 tensors and only the final
+    # axis rounds to the input dtype, all inside the reduction kernels.
+    ordered_dims = sorted(dims, reverse=True)
+    for idx, d in enumerate(ordered_dims):
+        is_final = idx == len(ordered_dims) - 1
+        target_dtype = orig_dtype if is_final or not keep_fp32 else torch.float32
+        work = _sum_axis(work, d, out_dtype=target_dtype)
+    return work.reshape(shape)
 
 
 def _fmax_forward(a, b, need_sel=False):
