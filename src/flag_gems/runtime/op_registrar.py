@@ -311,6 +311,10 @@ class GeneralOpRegistrar:
 
         for dispatch_key, dispatch_fn in dispatch_impls:
             self.lib.impl(key, dispatch_fn, dispatch_key)
+            if key == "_foreach_copy_" and dispatch_key == "Functionalize":
+                from ._foreach_copy_compile import install_foreach_copy_compile_rule
+
+                install_foreach_copy_compile_rule()
 
         if key == "new_zeros.out":
             from flag_gems.runtime.new_zeros_fake import register_new_zeros_out_fake

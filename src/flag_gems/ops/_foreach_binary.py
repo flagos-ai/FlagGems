@@ -146,6 +146,9 @@ def _apply_pow_special(base, exponent, result):
 
 
 _POW_ZERO_BITS = tl.constexpr(_runtime_device.vendor_name in ("ascend", "nvidia"))
+_MTHREADS_FORWARD_POW_ZERO_BITS = tl.constexpr(
+    _runtime_device.vendor_name == "mthreads"
+)
 
 
 @triton.jit
@@ -200,6 +203,13 @@ def _pow_fn(a, b):
     # path: ATen computes ``bool ** float`` in floating point (``False ** -1``
     # is ``inf``), which the plain power already gives once the operand is
     # promoted.
+    # MUSA forward pow can lose a negative zero even when both input and
+    # output transfers preserve its bits. Reuse the storage-dtype fixup for
+    # supported floating output types; the reverse-pow policy is unchanged.
+    preserve_zero: tl.constexpr = _POW_ZERO_BITS or (
+        _MTHREADS_FORWARD_POW_ZERO_BITS
+        and (a.dtype == tl.float16 or a.dtype == tl.bfloat16 or a.dtype == tl.float32)
+    )
     af = a.to(tl.float32)
     bf = b.to(tl.float32)
     if _FAST_MATH and (a.dtype == tl.float16 or a.dtype == tl.bfloat16):
@@ -259,7 +269,7 @@ def _pow_fn(a, b):
         # ``b == 0`` is pinned to 1 because ``exp2(-inf * 0)`` is NaN while
         # ``pow(0, 0)`` and ``pow(nan, 0)`` are 1.
         r = tl.where(bf == 0.0, 1.0, r)
-        if _POW_ZERO_BITS:
+        if preserve_zero:
             # Reuse the existing parity computation on NVIDIA's fast half
             # path; the magnitude and nonzero sign formula stay unchanged.
             r = _pow_restore_negative_zero(
@@ -282,12 +292,12 @@ def _pow_fn(a, b):
             r = tl.where((af == 1.0) | (bf == 0.0), 1.0, tl.exp2(tl.log2(af) * bf))
             if a.dtype == tl.float64:
                 r = _apply_pow_special(a, b, r)
-            if _POW_ZERO_BITS:
+            if preserve_zero:
                 # Match the slow arm's storage dtype across the dynamic guard.
                 r = r.to(a.dtype)
         else:
             r = _pow_slow(a, b)
-            if _POW_ZERO_BITS:
+            if preserve_zero:
                 r = _pow_preserve_negative_zero(a, b, r)
     else:
         # Keep the existing integral conversion and final truncation;

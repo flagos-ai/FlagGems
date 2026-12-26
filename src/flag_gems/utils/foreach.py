@@ -43,6 +43,7 @@ except ImportError:  # older triton / flagtree builds without knobs
     knobs = None
 
 from flag_gems.runtime import device as _runtime_device
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
@@ -2314,7 +2315,12 @@ def _capture_active() -> bool:
     global _CAPTURE_CHECK
     check = _CAPTURE_CHECK
     if check is None:
-        check = getattr(torch.cuda, "is_current_stream_capturing", None)
+        # The MUSA stream has its own capture state. A CUDA query can
+        # return False (or be unsupported) while MUSA is recording launches.
+        provider = (
+            torch_device_fn if _runtime_device.vendor_name == "mthreads" else torch.cuda
+        )
+        check = getattr(provider, "is_current_stream_capturing", None)
         _CAPTURE_CHECK = check if check is not None else False
         if check is None:
             return False
@@ -2323,6 +2329,10 @@ def _capture_active() -> bool:
     try:
         return check()
     except Exception:
+        if _runtime_device.vendor_name == "mthreads":
+            # A failed MUSA capture-state probe is not evidence that the
+            # stream is outside capture. Do not launch with unretained metadata.
+            raise
         # A build without CUDA graph support: stop asking.
         _CAPTURE_CHECK = False
         return False
@@ -3543,9 +3553,15 @@ def _launch_scalar_group(
         scalar_buf = meta  # unused by the kernel; keeps the pointer slot valid
         scalar_value = common
     else:
-        scalar_buf = torch.tensor([float(v) for v in vals], dtype=s_dtype).to(
-            device, non_blocking=True
-        )
+        scalar_vals = [float(v) for v in vals]
+        if _runtime_device.vendor_name == "mthreads" and _capture_active():
+            # The scalar-list H2D source and device buffer must both survive
+            # replay, just like the existing ternary scalar upload.
+            scalar_buf = _ternary_upload(scalar_vals, s_dtype, device)
+        else:
+            scalar_buf = torch.tensor(scalar_vals, dtype=s_dtype).to(
+                device, non_blocking=True
+            )
         scalar_value = 0.0
     if limit is not None:
         kernel = (
