@@ -1,7 +1,9 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Compile/functionalization regression tests for the public foreach copy."""
+"""Public foreach copy compile, functionalization, and wide-tile regressions."""
+
+import importlib
 
 import pytest
 import torch
@@ -146,3 +148,55 @@ def test_foreach_copy_compiled_return_contract(
         utils.gems_assert_equal(first, source)
         utils.gems_assert_equal(second, expected)
         utils.gems_assert_equal(value, expected + 1)
+
+
+@pytest.mark.foreach_copy_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "mthreads", reason="MUSA wide copy tile policy"
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    "width,expected_block",
+    [((1 << 18) - 1, 1024), (1 << 18, 2048), ((1 << 18) + 1, 2048)],
+)
+def test_foreach_copy_musa_wide_group_contract(
+    dtype, width, expected_block, monkeypatch, registered_foreach_copy
+):
+    module = importlib.import_module("flag_gems.ops._foreach_binary")
+    group_kernel = module._group_kernel
+    launches = []
+
+    class ObserveKernel:
+        def __init__(self, kernel):
+            self.kernel = kernel
+
+        def __getitem__(self, grid):
+            launch = self.kernel[grid]
+
+            def observed_launch(*args, **kwargs):
+                launches.append((grid, kwargs["BLOCK"]))
+                return launch(*args, **kwargs)
+
+            return observed_launch
+
+    monkeypatch.setattr(
+        module, "_group_kernel", lambda capacity: ObserveKernel(group_kernel(capacity))
+    )
+    # The 17th pair starts a new group; it must choose its own tile from its
+    # actual maximum width rather than inherit the preceding group's tile.
+    lengths = [*range(17, 33), width]
+    expected = [
+        (torch.arange(n, dtype=torch.int32) % 19 - 9).to(dtype) for n in lengths
+    ]
+    sources = [value.to(flag_gems.device) for value in expected]
+    targets = [torch.full_like(source, -31) for source in sources]
+    versions = [target._version for target in targets]
+
+    assert torch.ops.aten._foreach_copy_.default(targets, sources) is None
+    assert launches == [
+        ((16, 1, 1), 1024),
+        (((width + expected_block - 1) // expected_block, 1, 1), expected_block),
+    ]
+    for target, reference, version in zip(targets, expected, versions, strict=True):
+        utils.gems_assert_equal(target, reference)
+        assert target._version == version + 1
