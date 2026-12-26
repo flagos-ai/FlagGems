@@ -18,219 +18,76 @@ import torch
 import triton
 import triton.language as tl
 
-import flag_gems
+from flag_gems import runtime
+from flag_gems.ops.clone import _is_fake_or_meta
+from flag_gems.ops.neg import _negative_value
+from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.tensor_wrapper import StridedBuffer
 
 logger = logging.getLogger(__name__)
 
 
 @triton.jit
-def resolve_conj_kernel_1d(
-    x_real_ptr,  # Real part input pointer (float32, separate storage)
-    x_img_ptr,  # Imaginary part input pointer (float32, separate storage)
-    output_ptr,  # Output pointer (maintain original interleaved layout, float32 view)
-    n_elements_total,  # Total number of elements (number of complex pairs)
-    is_conj: tl.constexpr,  # Whether to set conjugate flag
-    BLOCK_SIZE: tl.constexpr,  # Block size
-):
-    # Get PID of current program
-    pid = tl.program_id(axis=0)
-
-    # Create element index range for current block (complex element index, not float32 index)
-    block_start = pid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
-
-    # Create mask to prevent out-of-bounds access
-    mask = offsets < n_elements_total
-
-    # Input: Load real/imaginary parts directly via separate pointers (no need ×2, already separate storage)
-    real = tl.load(x_real_ptr + offsets, mask=mask)
-    imag = tl.load(x_img_ptr + offsets, mask=mask)
-
-    # Output: Maintain original interleaved layout (real part at even indices, imaginary part at odd indices)
-    output_real_offsets = 2 * offsets
-    output_img_offsets = 2 * offsets + 1
-
-    if is_conj:
-        # Conjugate: Real part unchanged, imaginary part negated, stored in original layout
-        tl.store(output_ptr + output_real_offsets, real, mask=mask)
-        tl.store(output_ptr + output_img_offsets, -imag, mask=mask)
-    else:
-        # Direct copy, maintain original layout
-        tl.store(output_ptr + output_real_offsets, real, mask=mask)
-        tl.store(output_ptr + output_img_offsets, imag, mask=mask)
+def _negate_component(x):
+    if x.dtype == tl.float32:
+        # Complex64 copies flip the sign even for NaNs, unlike real CUDA neg.
+        bits = x.to(tl.uint32, bitcast=True) ^ 0x80000000
+        return bits.to(tl.float32, bitcast=True)
+    return _negative_value(x)
 
 
+@pointwise_dynamic(
+    is_tensor=[True, True, False, False],
+    promotion_methods=[(0, "NO_OPMATH"), (1, "NO_OPMATH")],
+)
 @triton.jit
-def resolve_conj_kernel_2d_strided(
-    x_real_ptr,  # Real part input pointer (float32, separate storage)
-    x_img_ptr,  # Imaginary part input pointer (float32, separate storage)
-    output_ptr,  # Output pointer (maintain original interleaved layout, float32 view)
-    n_rows,  # Number of rows
-    n_cols,  # Number of columns
-    stride_row,  # Row stride (in complex elements)
-    stride_col,  # Column stride (in complex elements)
-    is_conj: tl.constexpr,  # Whether to set conjugate flag
-    BLOCK_SIZE: tl.constexpr,  # Block size
-):
-    # Get 2D PID of current program
-    pid_row = tl.program_id(axis=0)
-    pid_col_block = tl.program_id(axis=1)
-
-    # Calculate column index range (complex element index)
-    col_start = pid_col_block * BLOCK_SIZE
-    col_offsets = col_start + tl.arange(0, BLOCK_SIZE)
-
-    # Create column mask
-    col_mask = col_offsets < n_cols
-
-    # Input: Calculate base offset of complex elements (no need ×2, real/imaginary parts separated)
-    base_offset = pid_row * stride_row + col_offsets * stride_col
-
-    # Create full mask
-    mask = col_mask & (pid_row < n_rows)
-
-    # Load separated real and imaginary parts
-    real = tl.load(x_real_ptr + base_offset, mask=mask)
-    imag = tl.load(x_img_ptr + base_offset, mask=mask)
-
-    # Output: Convert to interleaved layout offset (×2, real part first, imaginary part second)
-    output_base_offset = base_offset * 2
-
-    if is_conj:
-        tl.store(output_ptr + output_base_offset, real, mask=mask)
-        tl.store(output_ptr + output_base_offset + 1, -imag, mask=mask)
-    else:
-        tl.store(output_ptr + output_base_offset, real, mask=mask)
-        tl.store(output_ptr + output_base_offset + 1, imag, mask=mask)
+def _resolve_complex_parts(real, imag, negate_real, negate_imag):
+    if negate_real:
+        real = _negate_component(real)
+    if negate_imag:
+        imag = _negate_component(imag)
+    return real, imag
 
 
-@triton.jit
-def resolve_conj_kernel_large_2d(
-    x_real_ptr,  # Real part input pointer (float32, separate storage)
-    x_img_ptr,  # Imaginary part input pointer (float32, separate storage)
-    output_ptr,  # Output pointer (maintain original interleaved layout, float32 view)
-    n_rows,  # Number of rows
-    n_cols,  # Number of columns
-    stride_row,  # Row stride (in complex elements)
-    stride_col,  # Column stride (in complex elements)
-    is_conj: tl.constexpr,  # Whether to set conjugate flag
-    BLOCK_SIZE_ROWS: tl.constexpr,  # Row block size
-    BLOCK_SIZE_COLS: tl.constexpr,  # Column block size
-):
-    # Get 2D PID of current program
-    pid_row = tl.program_id(axis=0)
-    pid_col = tl.program_id(axis=1)
+def _materialize_complex(x):
+    out = torch.empty_like(x, memory_format=torch.preserve_format)
+    if x.numel() == 0 or _is_fake_or_meta(x):
+        return out
 
-    # Calculate row and column index ranges (complex element index)
-    row_offsets = pid_row * BLOCK_SIZE_ROWS + tl.arange(0, BLOCK_SIZE_ROWS)
-    col_offsets = pid_col * BLOCK_SIZE_COLS + tl.arange(0, BLOCK_SIZE_COLS)
-
-    # Create row and column masks
-    row_mask = row_offsets < n_rows
-    col_mask = col_offsets < n_cols
-
-    # Input: Calculate base offset of complex elements (no need ×2, real/imaginary parts separated)
-    base_offsets = row_offsets[:, None] * stride_row + col_offsets[None, :] * stride_col
-
-    # Create full mask
-    mask = row_mask[:, None] & col_mask[None, :]
-
-    # Load separated real and imaginary parts
-    real = tl.load(x_real_ptr + base_offsets, mask=mask)
-    imag = tl.load(x_img_ptr + base_offsets, mask=mask)
-
-    # Output: Convert to interleaved layout offset (×2)
-    output_base_offsets = base_offsets * 2
-
-    if is_conj:
-        tl.store(output_ptr + output_base_offsets, real, mask=mask)
-        tl.store(output_ptr + output_base_offsets + 1, -imag, mask=mask)
-    else:
-        tl.store(output_ptr + output_base_offsets, real, mask=mask)
-        tl.store(output_ptr + output_base_offsets + 1, imag, mask=mask)
+    # Neither x.conj() nor x.clone() is safe here: their registered kernels
+    # can call the resolvers again. Read the physical components directly.
+    parts = torch.view_as_real(out)
+    strides = tuple(2 * s for s in x.stride())
+    real = StridedBuffer(x, strides=strides, dtype=parts.dtype)
+    imag = StridedBuffer(x, strides=strides, dtype=parts.dtype, offset=1)
+    # Both bits negate the imaginary component, so together they cancel.
+    neg = x.is_neg()
+    kernel = _resolve_complex_parts.instantiate(x.ndim)
+    kernel(real, imag, neg, neg != x.is_conj(), out0=parts[..., 0], out1=parts[..., 1])
+    return out
 
 
-def resolve_conj_triton(x: torch.Tensor, is_conj: bool) -> torch.Tensor:
-    """
-    resolve_conj function implemented with Triton, supporting arbitrary shapes
-    Input: Separate real/imaginary parts (avoid x.view()), Output: Maintain original complex tensor structure
+class _ResolveComplex(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        return _materialize_complex(x)
 
-    Args:
-        x: Input tensor
-        is_conj: Whether conjugate flag is set
+    @staticmethod
+    def backward(ctx, grad_output):
+        # Resolving a bit changes storage, not the logical value.
+        return grad_output
 
-    Returns:
-        Resolved tensor (structure consistent with input)
-    """
-    # Ensure tensor is on GPU
-    if x.device.type != flag_gems.device:
-        x = x.to(flag_gems.device)
 
-    # Check if it is complex type
-    is_complex = x.is_complex()
-
-    # If no conjugate needed and is real, return copy directly
-    if not is_conj and not is_complex:
-        return x.clone()
-
-    if not is_complex:
-        return x.clone()
-
-    # Output maintains original structure (unchanged), still complex tensor.
-    # The kernel writes through an interleaved float view, which needs the last
-    # axis stride to be 1, so allocate dense storage even for a strided input.
-    output = torch.empty_like(x, memory_format=torch.contiguous_format)
-
-    if x.dtype in (torch.complex64, torch.complex128):
-        # Access real/imag parts by reinterpreting the underlying storage as
-        # the matching float dtype via view(). The caller passes a tensor whose
-        # lazy conjugate bit is already cleared (A.conj() is a bit toggle on a
-        # view), so .contiguous() here only makes the storage dense -- it does
-        # not need to resolve conjugation.
-        #
-        # The flat kernel indexes x_real/x_img as dense arrays, so slice the
-        # even/odd elements and make each slice contiguous; passing the
-        # stride-2 views directly would make the kernel read the interleaved
-        # lane next to each real value.
-        real_dtype = torch.float32 if x.dtype == torch.complex64 else torch.float64
-        x_contig = x.contiguous()
-        x_float = x_contig.view(real_dtype)  # [..., 2*N] interleaved layout
-        x_real = x_float[..., 0::2].contiguous()  # even indices = real parts
-        x_img = x_float[..., 1::2].contiguous()  # odd indices = imaginary parts
-
-        # Output still uses view() to convert to a float pointer (only for
-        # kernel storage, no change to the output structure).
-        output_view = output.view(real_dtype)
-        n_elements_total = x.numel()
-        BLOCK_SIZE = 1024 if n_elements_total > 1000000 else 256
-        grid = (triton.cdiv(n_elements_total, BLOCK_SIZE),)
-        resolve_conj_kernel_1d[grid](
-            x_real, x_img, output_view, n_elements_total, is_conj, BLOCK_SIZE
-        )
-
-        # Output is still complex tensor, structure unchanged
-        return output
-    else:
-        # Unsupported complex type, fallback to PyTorch implementation
-        if is_conj:
-            return torch.conj(x)
-        else:
-            return x.clone()
+def _resolve_complex(x):
+    if x.device.type != runtime.device.name and not x.is_meta:
+        return x.to(runtime.device.name)
+    if torch.is_grad_enabled() and x.requires_grad:
+        return _ResolveComplex.apply(x)
+    return _materialize_complex(x)
 
 
 def resolve_conj(A: torch.Tensor):
     logger.debug("GEMS RESOLVE_CONJ")
-    if A.is_conj():
-        # Cannot delegate to torch.ops.aten.resolve_conj.default(): FlagGems
-        # registers at the aten dispatch level, so it would recurse.
-        #
-        # A.clone() is not safe either: FlagGems' clone resolves a complex
-        # input's conjugate bit by calling resolve_conj again, which recursed
-        # without bound (measured on the perf lane). Clear the lazy bit first
-        # with A.conj() -- a bit toggle on a view, not a copy -- and let the
-        # Triton kernel materialize the conjugated values into a fresh tensor.
-        if A.dtype in (torch.complex64, torch.complex128):
-            return resolve_conj_triton(A.conj(), True)
-        return A.clone()
-    else:
+    if not A.is_conj():
         return A
+    return _resolve_complex(A)

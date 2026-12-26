@@ -17,10 +17,15 @@ import logging
 import torch
 
 from flag_gems.ops.neg import neg_func
+from flag_gems.ops.resolve_conj import _resolve_complex
 
 logger = logging.getLogger(__name__)
 
 
 def resolve_neg(A: torch.Tensor):
     logger.debug("GEMS RESOLVE_NEG")
-    return neg_func(A) if A.is_neg() else A
+    if not A.is_neg():
+        return A
+    if A.is_complex():
+        return _resolve_complex(A)
+    return neg_func(A)
