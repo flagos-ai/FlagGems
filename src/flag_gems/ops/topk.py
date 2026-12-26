@@ -814,6 +814,22 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
 
     chunk_num = triton.cdiv(topk_elem_cnt, chunk_size)
 
+    # The iterative merge reduces every candidate once per winner. Bound that
+    # work before allocating either staging buffer. The row selector packs
+    # small k, sorts dense selections, and uses radix selection for wide rows.
+    stage2_elem_cnt = chunk_num * k
+    if (
+        (stage2_elem_cnt > 8192 or k > 1024)
+        and runtime_device.vendor_name in ("nvidia", "mthreads")
+        and x.dtype in (torch.float16, torch.float32, torch.bfloat16)
+        and 0 < k <= min(topk_elem_cnt, 4096)
+        and topk_elem_cnt <= 1_000_000
+        and 0 < batch_size <= 65535
+    ):
+        from flag_gems.ops.row_topk import select
+
+        return select(x, k, dim, largest, sorted)
+
     stage1_out = torch.empty(batch_size * chunk_num * k, device=x.device, dtype=x.dtype)
     stage1_out_idx = torch.empty(
         batch_size * chunk_num * k, device=x.device, dtype=torch.int64
@@ -836,7 +852,6 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
             chunk_size,
             descending,
         )
-    stage2_elem_cnt = chunk_num * k
     BLOCK_SIZE = triton.next_power_of_2(stage2_elem_cnt)
 
     with torch_device_fn.device(x.device):

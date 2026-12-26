@@ -381,3 +381,83 @@ def test_mthreads_topk_aten_registration(monkeypatch):
     assert hits == [True]
     utils.gems_assert_equal(values, expected_values)
     utils.gems_assert_equal(indices, expected_indices)
+
+
+@pytest.mark.topk
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="requires Hygon")
+@pytest.mark.parametrize("rows,width", [(7, 256), (28, 20480), (56, 2049), (7, 65535)])
+def test_gfx938_bf16_topk_graph(rows, width):
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if getattr(props, "gcnArchName", "").split(":")[0] != "gfx938":
+        pytest.skip("requires gfx938")
+    assert flag_gems.topk.__module__.endswith("_hygon.ops.topk")
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        x = torch.zeros((rows, width), device=flag_gems.device, dtype=torch.bfloat16)
+        flag_gems.topk(x, 32)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            values, ids = flag_gems.topk(x, 32)
+        for seed in (17, 23):
+            rng = torch.Generator().manual_seed(seed)
+            host = torch.randint(-100, 101, (rows, width), generator=rng).bfloat16()
+            host[0].fill_(-float("inf"))
+            host[1].zero_()
+            host[1, ::2] = -0.0
+            host[2, :3] = torch.tensor([float("inf"), float("nan"), float("nan")])
+            host[3].zero_()
+            host[3, :31] = 9
+            host[3, [31, width // 2, width - 1]] = 3
+            host[4, -1] = 101
+            expected = host.argsort(dim=1, descending=True, stable=True)[:, :32]
+            x.copy_(host)
+            graph.replay()
+            assert torch.equal(ids.cpu(), expected)
+            bits = host.view(torch.int16).gather(1, expected)
+            assert torch.equal(values.view(torch.int16).cpu(), bits)
+
+
+@pytest.mark.topk
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("nvidia", "mthreads"),
+    reason="CUDA and MUSA row selection",
+)
+@pytest.mark.parametrize(
+    "width,k", [(4097, 1025), (16385, 2048), (65537, 2048), (1_000_000, 2048)]
+)
+@pytest.mark.parametrize("largest", [True, False])
+def test_topk_wide_fp16_row_selection(width, k, largest, monkeypatch):
+    # Ties may select different legal columns. Compare the selected values
+    # against CPU FP64 and verify the original half bits at every returned ID.
+    gen = torch.Generator().manual_seed(11431)
+    host = torch.randint(-2048, 2049, (2, width * 2), generator=gen).to(torch.float16)
+    view = host[:, 1::2]
+    view[:, :5] = torch.tensor(
+        [float("inf"), -float("inf"), float("nan"), 0.0, -0.0], dtype=host.dtype
+    )
+    ref = torch.topk(view.double(), k, dim=-1, largest=largest).values
+    backing = host.to(flag_gems.device)
+    x = backing[:, 1::2]
+    module = import_module("flag_gems.ops.row_topk")
+    original = module.row_topk
+    hits = []
+
+    def observed(*args, **kwargs):
+        hits.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(module, "row_topk", observed)
+    values, indices = flag_gems.topk(x, k, dim=-1, largest=largest)
+    assert hits == [True]
+    assert values.dtype == x.dtype and indices.dtype == torch.int64
+    assert values.device == indices.device == x.device
+    assert values.shape == indices.shape == ref.shape
+    ids = indices.cpu()
+    assert ((ids >= 0) & (ids < width)).all()
+    assert (ids.sort(dim=-1).values.diff(dim=-1) != 0).all()
+    actual = values.cpu()
+    utils.gems_assert_equal(actual, ref.to(host.dtype), equal_nan=True)
+    utils.gems_assert_equal(
+        actual.view(torch.int16), view.view(torch.int16).gather(-1, ids)
+    )
+    utils.gems_assert_equal(backing.cpu().view(torch.int16), host.view(torch.int16))
