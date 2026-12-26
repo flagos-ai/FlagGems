@@ -311,7 +311,7 @@ def test_reciprocal_complex_zero_signs(dtype):
     for got, expected in zip(
         (res_out.real, res_out.imag), (ref_out.real, ref_out.imag)
     ):
-        utils.gems_assert_equal(got.cpu().signbit(), expected.signbit())
+        utils.gems_assert_equal(got.cpu().signbit(), expected.cpu().signbit())
 
 
 @pytest.mark.reciprocal_
