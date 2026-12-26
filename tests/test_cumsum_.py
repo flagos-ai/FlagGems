@@ -64,19 +64,31 @@ def test_cumsum_(shape, dtype):
     assert res_out is inp
 
 
+_ALIAS_DTYPES = [
+    torch.int8,
+    torch.uint8,
+    torch.int64,
+    pytest.param(
+        torch.float64,
+        marks=pytest.mark.skipif(
+            not utils.fp64_is_supported
+            and flag_gems.vendor_name in ("kunlunxin", "mthreads"),
+            reason="The backend cannot retain FP64 storage for an in-place scan",
+        ),
+    ),
+    torch.float32,
+]
+
+
 @pytest.mark.cumsum_
-@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8, torch.int64, torch.float64])
+@pytest.mark.parametrize("dtype", _ALIAS_DTYPES)
 def test_operator_contract_cumsum_inplace_dtype_and_strided_alias(dtype):
-    if dtype == torch.float64 and flag_gems.vendor_name == "mthreads":
-        pytest.skip("MThreads does not implement FP64 storage arithmetic")
     _check_cumsum_inplace_alias(dtype, strided=True)
 
 
 @pytest.mark.cumsum_
-@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8, torch.int64, torch.float64])
+@pytest.mark.parametrize("dtype", _ALIAS_DTYPES)
 def test_operator_contract_cumsum_inplace_dense_alias(dtype):
-    if dtype == torch.float64 and flag_gems.vendor_name == "mthreads":
-        pytest.skip("MThreads does not implement FP64 storage arithmetic")
     _check_cumsum_inplace_alias(dtype, strided=False)
 
 
@@ -86,6 +98,7 @@ def _check_cumsum_inplace_alias(dtype, strided):
     expected_view = expected[:, ::2] if strided else expected
     expected_view.cumsum_(0)
     backing = source.to(flag_gems.device)
+    assert backing.dtype == dtype
     view = backing[:, ::2] if strided else backing
     actual = flag_gems.cumsum_(view, 0)
     assert actual is view
