@@ -464,6 +464,40 @@ def cumprod_(inp, dim, *, dtype=None):
 
 
 @triton.jit
+def _cumprod_backward_sum_combine(a, a_error, b, b_error):
+    # TwoSum keeps the low bits lost when adding the leading FP32 values.
+    total = a + b
+    b_rounded = total - a
+    error = (a - (total - b_rounded)) + (b - b_rounded)
+    # Preserve infinite sums when the error expression contains inf - inf.
+    error = tl.where(tl.abs(total) == float("inf"), 0.0, error)
+    return total, (a_error + b_error) + error
+
+
+@triton.jit
+def _cumprod_backward_reverse_cumsum(values):
+    total, error = tl.associative_scan(
+        (values, tl.full(values.shape, 0.0, tl.float32)),
+        axis=0,
+        combine_fn=_cumprod_backward_sum_combine,
+        reverse=True,
+    )
+    return total + error
+
+
+@triton.jit
+def _cumprod_backward_at_zero(g, cumprod_mod, offs, k):
+    # Only the first zero needs this suffix, so reduce once instead of scanning.
+    terms = tl.where(offs >= k, g * cumprod_mod, 0.0)
+    total, error = tl.reduce(
+        (terms, tl.full(terms.shape, 0.0, tl.float32)),
+        axis=0,
+        combine_fn=_cumprod_backward_sum_combine,
+    )
+    return total + error
+
+
+@triton.jit
 def _cumprod_backward_kernel(
     grad_ptr,
     input_ptr,
@@ -493,9 +527,7 @@ def _cumprod_backward_kernel(
     go = g * out
 
     # Reverse cumulative sum: rev_cs[i] = sum_{j=i}^{N-1} go[j]
-    total_go = tl.sum(go, axis=0)
-    inc_cs = tl.cumsum(go, axis=0)
-    rev_cs = total_go - inc_cs + go
+    rev_cs = _cumprod_backward_reverse_cumsum(go)
 
     safe_inp = tl.where(inp == 0.0, 1.0, inp)
     grad_input = tl.where(mask, rev_cs / safe_inp, 0.0)
@@ -515,10 +547,8 @@ def _cumprod_backward_kernel(
         inp_mod = tl.where(mask, inp_mod, 1.0)
         cumprod_mod = tl.cumprod(inp_mod, axis=0)
 
-        gcm = g * cumprod_mod
-        zero_val = tl.sum(tl.where(offs.to(tl.int32) >= k, gcm, 0.0), axis=0)
-
-        grad_input = tl.where(offs.to(tl.int32) == k, zero_val, grad_input)
+        zero_suffix = _cumprod_backward_at_zero(g, cumprod_mod, offs, k)
+        grad_input = tl.where(offs == k, zero_suffix, grad_input)
 
     tl.store(
         grad_input_ptr + base + offs * stride_d,
@@ -559,9 +589,7 @@ def _cumprod_backward_kernel_2d_batch(
 
     go = g * out
 
-    total_go = tl.sum(go, axis=0)
-    inc_cs = tl.cumsum(go, axis=0)
-    rev_cs = total_go - inc_cs + go
+    rev_cs = _cumprod_backward_reverse_cumsum(go)
 
     safe_inp = tl.where(inp == 0.0, 1.0, inp)
     grad_input = tl.where(mask, rev_cs / safe_inp, 0.0)
@@ -581,10 +609,8 @@ def _cumprod_backward_kernel_2d_batch(
         inp_mod = tl.where(mask, inp_mod, 1.0)
         cumprod_mod = tl.cumprod(inp_mod, axis=0)
 
-        gcm = g * cumprod_mod
-        zero_val = tl.sum(tl.where(offs.to(tl.int32) >= k, gcm, 0.0), axis=0)
-
-        grad_input = tl.where(offs.to(tl.int32) == k, zero_val, grad_input)
+        zero_suffix = _cumprod_backward_at_zero(g, cumprod_mod, offs, k)
+        grad_input = tl.where(offs == k, zero_suffix, grad_input)
 
     tl.store(
         grad_input_ptr + base + offs * stride_d,
@@ -627,9 +653,7 @@ def _cumprod_backward_kernel_3d_batch(
 
     go = g * out
 
-    total_go = tl.sum(go, axis=0)
-    inc_cs = tl.cumsum(go, axis=0)
-    rev_cs = total_go - inc_cs + go
+    rev_cs = _cumprod_backward_reverse_cumsum(go)
 
     safe_inp = tl.where(inp == 0.0, 1.0, inp)
     grad_input = tl.where(mask, rev_cs / safe_inp, 0.0)
@@ -649,10 +673,8 @@ def _cumprod_backward_kernel_3d_batch(
         inp_mod = tl.where(mask, inp_mod, 1.0)
         cumprod_mod = tl.cumprod(inp_mod, axis=0)
 
-        gcm = g * cumprod_mod
-        zero_val = tl.sum(tl.where(offs.to(tl.int32) >= k, gcm, 0.0), axis=0)
-
-        grad_input = tl.where(offs.to(tl.int32) == k, zero_val, grad_input)
+        zero_suffix = _cumprod_backward_at_zero(g, cumprod_mod, offs, k)
+        grad_input = tl.where(offs == k, zero_suffix, grad_input)
 
     tl.store(
         grad_input_ptr + base + offs * stride_d,
@@ -707,6 +729,9 @@ def cumprod_backward(grad, input, dim, output):
         num_warps = 2
     elif BLOCK <= 128:
         num_warps = 4
+    elif BLOCK == 256 and grad_stride[dim] == 1:
+        # Limit cross-warp exchanges for the compensated contiguous scan.
+        num_warps = 2
     else:
         num_warps = 8
 
