@@ -1593,7 +1593,7 @@ _FULL_CONFIG = (
         None,
         (f"Autograd{backend_info.dispatch_key}",),
     ),
-    ("cholesky", cholesky),
+    ("cholesky", cholesky, lambda: torch_has_aten_overload("cholesky", "default")),
     (
         "cholesky_inverse",
         cholesky_inverse,
