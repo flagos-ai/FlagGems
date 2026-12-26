@@ -2047,6 +2047,7 @@ foreach_zero_ = _foreach_zero_
 fused_adamw_ = _fused_adamw_
 fused_adamw__tensor_lr = _fused_adamw__tensor_lr
 fused_sgd_ = _fused_sgd_
+trilinear = _trilinear
 
 __all__ = [
     "__iand___scalar",
@@ -3922,6 +3923,7 @@ __all__ = [
     "tril_backward",
     "tril_indices",
     "tril_out",
+    "trilinear",
     "trilinear_backward",
     "triplet_margin_loss",
     "triu",

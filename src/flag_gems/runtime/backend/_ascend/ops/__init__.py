@@ -644,6 +644,10 @@ from .zero import zero, zero_out
 from .zeros import zero_, zeros
 from .zeros_like import zeros_like
 
+# ``flag_gems.ops`` exports ``trilinear`` as an alias bound to the generic
+# kernel; bind this backend's override to the same name.
+trilinear = _trilinear
+
 __all__ = [
     "__ilshift__",
     "_adaptive_avg_pool3d",
@@ -1281,6 +1285,7 @@ __all__ = [
     "transform_bias_rescale_qkv",
     "triangular_solve",
     "triangular_solve_out",
+    "trilinear",
     "triplet_margin_loss",
     "triu",
     "true_divide",

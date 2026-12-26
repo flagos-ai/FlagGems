@@ -220,6 +220,12 @@ def test_trilinear_basic(shape, dtype):
 
 
 @pytest.mark.trilinear
+def test_trilinear_export_follows_the_backend_override():
+    """``flag_gems.trilinear`` names the kernel registered for ``_trilinear``."""
+    assert flag_gems.trilinear is flag_gems._trilinear
+
+
+@pytest.mark.trilinear
 @pytest.mark.parametrize(
     # Limited to float16/float32: bfloat16 shows precision issues in reduction operations
     "dtype",
