@@ -725,3 +725,41 @@ def test_index_put__half_accumulate_duplicates(op_name, dtype):
 
     out = getattr(flag_gems, op_name)(inp, [index], values, True)
     utils.gems_assert_close(out, ref_inp, dtype)
+
+
+@pytest.mark.index_put_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend index_put_ fast path"
+)
+@pytest.mark.parametrize(
+    "shape,ids",
+    [
+        ((17,), -3),
+        ((14, 3), -1),
+        ((17, 3), [4, -1, 0]),
+        ((37, 1, 512), [0, -1, 3, 21, -4]),
+        ((33, 15), [4, -1, 0]),
+    ],
+)
+def test_index_put_ascend_trace_rows(shape, ids):
+    device = flag_gems.device
+    index = torch.tensor(ids, dtype=torch.long, device=device)
+    x = torch.arange(int(np.prod(shape)), device=device).reshape(shape)
+    values = torch.full((*index.shape, *shape[1:]), -123, dtype=x.dtype, device=device)
+    expected = x.clone().index_put_((index,), values)
+    result = flag_gems.index_put_(x, [index], values)
+    assert result is x
+    assert torch.equal(x, expected)
+
+
+@pytest.mark.index_put_
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend row scatter")
+def test_index_put_ascend_trace_bf16_grid_stride():
+    x = torch.zeros((65539, 32), device=flag_gems.device, dtype=torch.bfloat16)
+    ids = torch.arange(x.size(0) - 1, -1, -1, device=x.device)
+    # Negative indices in later iterations must still map to unique rows.
+    ids[1::2] -= x.size(0)
+    values = torch.randn_like(x)
+    expected = x.clone().index_put_((ids,), values)
+    flag_gems.index_put_(x, [ids], values)
+    assert torch.equal(x, expected)

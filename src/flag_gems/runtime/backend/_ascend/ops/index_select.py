@@ -27,6 +27,8 @@ from flag_gems.runtime.backend._ascend.tensorview import (
     tile_fits_ub,
     tile_rows_for_ub,
 )
+from flag_gems.runtime.backend._ascend.utils import CORE_NUM
+from flag_gems.runtime.backend._ascend.utils.launch_cache import launch
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
 
@@ -66,6 +68,76 @@ def index_select_kernel(
         tl.store(out + out_off, selected, mask=out_mask)
 
 
+try:
+    from triton.language.extra.cann import extension as _al
+except ImportError:
+    _al = None
+
+
+@triton.jit
+def _select_rows_kernel(
+    src, idx, dst, count, HEIGHT: tl.constexpr, WIDTH: tl.constexpr, TILE: tl.constexpr
+):
+    # DMA complete rows in batches. Never hand an out-of-range
+    # row to index_select_simd, which does not check its argument.
+    for pid in range(tl.program_id(0), tl.cdiv(count, TILE), tl.num_programs(0)):
+        row = pid * TILE + tl.arange(0, TILE)
+        ix = tl.load(idx + row, row < count, other=0)
+        tl.device_assert((ix >= 0) & (ix < HEIGHT), "index_select index out of bounds")
+        ix = ix.to(tl.int32)
+        ix = tl.where((ix >= 0) & (ix < HEIGHT), ix, 0)
+        data = _al.index_select_simd(
+            src=src,
+            dim=0,
+            index=ix,
+            src_shape=[HEIGHT, WIDTH],
+            src_offset=[-1, 0],
+            read_shape=[-1, WIDTH],
+        )
+        offset = row[:, None] * WIDTH + tl.arange(0, WIDTH)[None, :]
+        tl.store(dst + offset, data, (row < count)[:, None])
+
+
+@triton.jit
+def _select_short_kernel(
+    src, idx, dst, height, WIDTH: tl.constexpr, BLOCK: tl.constexpr
+):
+    # For a short list a single row per program exposes more parallelism
+    # than one index_select_simd batch for the entire output.
+    row = tl.program_id(0)
+    ix = tl.load(idx + row)
+    valid = (ix >= 0) & (ix < height)
+    tl.device_assert(valid, "index_select index out of bounds")
+    col = tl.arange(0, BLOCK)
+    if valid:
+        value = tl.load(src + ix.to(tl.int32) * WIDTH + col, col < WIDTH, other=0)
+        tl.store(dst + row * WIDTH + col, value, col < WIDTH)
+
+
+@triton.jit
+def _select_vector_kernel(
+    src, idx, dst, size, count, BLOCK: tl.constexpr, LOCAL: tl.constexpr
+):
+    for pid in range(tl.program_id(0), tl.cdiv(count, BLOCK), tl.num_programs(0)):
+        pos = pid * BLOCK + tl.arange(0, BLOCK)
+        ix = tl.load(idx + pos, pos < count, other=0)
+        tl.device_assert((ix >= 0) & (ix < size), "index_select index out of bounds")
+        ix = ix.to(tl.int32)
+        valid = (ix >= 0) & (ix < size)
+        if LOCAL:
+            lane = tl.arange(0, LOCAL)
+            data = tl.load(src + lane, lane < size, other=0)
+            # Ascend 3.5 gather accepts float32 but rejects int32. Move the
+            # original bits through the vector instruction without rounding.
+            words = data.to(tl.float32, bitcast=True)
+            value = tl.gather(words, tl.where(valid, ix, 0), axis=0).to(
+                tl.int32, bitcast=True
+            )
+        else:
+            value = tl.load(src + ix, valid, other=0)
+        tl.store(dst + pos, value, pos < count)
+
+
 def _index_select_generic(inp, dim, index):
     logger.debug("GEMS_ASCEND INDEX_SELECT")
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
@@ -90,6 +162,29 @@ def _index_select_generic(inp, dim, index):
         out_shape[dim] = index_len
         return torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
 
+    if (
+        inp.numel() == inp_shape[dim]
+        and inp.is_contiguous()
+        and 0 < inp.numel() < 2**31
+        and 0 < index_len <= 65535 * 16
+        and inp.dtype in (torch.int32, torch.int64)
+        and index.dtype in (torch.int32, torch.int64)
+        and index.device == inp.device
+    ):
+        inp_shape[dim] = index_len
+        out = inp.new_empty(inp_shape)
+        local = 0
+        if inp.numel() <= 2048 and inp.dtype == torch.int32:
+            local = 1 << (inp.numel() - 1).bit_length()
+        block = 256 if local else 16
+        launch(
+            _select_vector_kernel,
+            min(CORE_NUM, (index_len + block - 1) // block),
+            (inp, index, out),
+            (inp.numel(), index_len, block, local),
+        )
+        return out
+
     # `index_select_kernel` tiles the *selected* axis (BLOCK_N spans `index`),
     # so with dim=0 on a wide contiguous tensor -- e.g. the (vocab, hidden)
     # embedding weight that vLLM looks up -- the lanes of a tile read one
@@ -98,6 +193,44 @@ def _index_select_generic(inp, dim, index):
     # against ~0.04 ms for the native row gather and ~0.3 ms for the adjacent
     # index kernel that copies contiguous row tiles (#9127). Delegate to it.
     if dim == 0 and inp.is_contiguous():
+        width = math.prod(inp_shape[1:])
+        if (
+            0 < inp.numel() < 2**31
+            and index_len <= 32
+            and 1 <= width <= 4096
+            and index.dtype in (torch.int32, torch.int64)
+            and index.device == inp.device
+            and inp.dtype
+            in (torch.int32, torch.int64, torch.float16, torch.bfloat16, torch.float32)
+        ):
+            out = inp.new_empty((index_len, *inp_shape[1:]))
+            launch(
+                _select_short_kernel,
+                index_len,
+                (inp, index, out),
+                (inp_shape[0], width, 1 << (width - 1).bit_length()),
+            )
+            return out
+        tile = max(1, min(128, 16384 >> (width - 1).bit_length()))
+        if (
+            0 < inp.numel()
+            and index_len <= 65535 * tile
+            and hasattr(_al, "index_select_simd")
+            and 32 <= width <= 8192
+            and width % 32 == 0
+            and max(inp.numel(), index_len * width) < 2**31
+            and index.dtype in (torch.int32, torch.int64)
+            and index.device == inp.device
+            and inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        ):
+            out = inp.new_empty((index_len, *inp_shape[1:]))
+            launch(
+                _select_rows_kernel,
+                min(CORE_NUM, (index_len + tile - 1) // tile),
+                (inp, index, out),
+                (index_len, inp_shape[0], width, tile),
+            )
+            return out
         from .index import index as adjacent_index
 
         return adjacent_index(inp, [index])

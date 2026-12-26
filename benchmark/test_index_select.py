@@ -71,3 +71,22 @@ def test_index_select():
         get_gbps=_get_gbps,
     )
     bench.run()
+
+
+class AscendIndexSelectBenchmark(base.Benchmark):
+    def get_input_iter(self, dtype):
+        x = torch.randn((1048576, 64), dtype=dtype, device=self.device)
+        ids = torch.randint(0, x.size(0), (32768,), device=self.device)
+        yield x, 0, ids
+
+
+@pytest.mark.index_select
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend index_select workload"
+)
+def test_index_select_ascend_tiles():
+    bench = AscendIndexSelectBenchmark(
+        op_name="index_select", torch_op=torch.index_select, dtypes=[torch.bfloat16]
+    )
+    bench.set_gems(flag_gems.index_select)
+    bench.run()

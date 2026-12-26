@@ -39,6 +39,8 @@ from flag_gems.runtime.backend._ascend.tensorview import (
     tile_fits_ub,
     tile_rows_for_ub,
 )
+from flag_gems.runtime.backend._ascend.utils import CORE_NUM
+from flag_gems.runtime.backend._ascend.utils.launch_cache import launch
 
 logger = logging.getLogger(__name__)
 
@@ -275,7 +277,7 @@ if HAS_TENSORVIEW:
             accumulate,
         )
 
-    def index_put_(inp, indices, values, accumulate=False):
+    def _index_put_fallback(inp, indices, values, accumulate=False):
         if not _tv_eligible(inp, indices, values, accumulate):
             return _index_put__generic(inp, indices, values, accumulate)
         return tensorview_call(
@@ -290,4 +292,57 @@ if HAS_TENSORVIEW:
 
 else:
     index_put = _index_put_generic
-    index_put_ = _index_put__generic
+    _index_put_fallback = _index_put__generic
+
+
+@triton.jit
+def _put_rows_kernel(
+    dst, idx, src, size, count, WIDTH: tl.constexpr, BLOCK: tl.constexpr
+):
+    # Each iteration writes one contiguous row. A vector of unrelated destination
+    # addresses would turn a single row DMA into element-wise stores.
+    for row in range(tl.program_id(0), count, tl.num_programs(0)):
+        target = tl.load(idx + row)
+        target = tl.where(target < 0, target + size, target)
+        valid = (target >= 0) & (target < size)
+        tl.device_assert(valid, "index_put_ index out of bounds")
+        if valid:
+            col = tl.arange(0, BLOCK)
+            data = tl.load(src + row * WIDTH + col, col < WIDTH, other=0)
+            tl.store(dst + target.to(tl.int32) * WIDTH + col, data, col < WIDTH)
+
+
+def index_put_(inp, indices, values, accumulate=False):
+    # Preserve generic broadcasting, masks, multi-index and reduction semantics.
+    if not HAS_TENSORVIEW and not accumulate and len(indices) == 1:
+        idx = indices[0]
+        if (
+            isinstance(idx, torch.Tensor)
+            and idx.ndim <= 1
+            and idx.dtype in (torch.int32, torch.int64)
+            and isinstance(values, torch.Tensor)
+            and inp.ndim > 0
+            and 0 < inp.numel() < 2**31
+            and 0 < values.numel() < 2**31
+            and values.shape == idx.shape + inp.shape[1:]
+            and inp.dtype == values.dtype
+            and inp.device == idx.device == values.device
+            and inp.is_contiguous()
+            and values.is_contiguous()
+            and idx.is_contiguous()
+            and inp.dtype
+            in (torch.float32, torch.float16, torch.bfloat16, torch.int32, torch.int64)
+        ):
+            width = inp.numel() // inp.size(0)
+            if width <= 4096:
+                count = idx.numel()
+                # Bound the physical grid even when the compiler does not
+                # automatically map multiple logical rows to each core.
+                launch(
+                    _put_rows_kernel,
+                    min(count, CORE_NUM),
+                    (inp, idx, values),
+                    (inp.size(0), count, width, 1 << (width - 1).bit_length()),
+                )
+                return inp
+    return _index_put_fallback(inp, indices, values, accumulate)

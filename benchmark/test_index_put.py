@@ -213,3 +213,23 @@ def test_index_put_backward():
         is_backward=True,
     )
     bench.run()
+
+
+class AscendIndexPutBenchmark(base.Benchmark):
+    def get_input_iter(self, dtype):
+        x = torch.zeros((97920, 1, 512), dtype=dtype, device=self.device)
+        index = torch.randperm(x.size(0), device=self.device)[:32768]
+        values = torch.randn((index.numel(), 1, 512), dtype=dtype, device=self.device)
+        yield x, (index,), values
+
+
+@pytest.mark.index_put_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend index_put_ workload"
+)
+def test_index_put_ascend_tiles():
+    bench = AscendIndexPutBenchmark(
+        op_name="index_put_", torch_op=torch.index_put_, dtypes=[torch.bfloat16]
+    )
+    bench.set_gems(flag_gems.index_put_)
+    bench.run()
