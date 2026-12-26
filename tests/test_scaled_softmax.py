@@ -85,6 +85,39 @@ def test_scaled_softmax_forward(
     utils.gems_assert_close(p, p_ref, dtype, equal_nan=True)
 
 
+@pytest.mark.scaled_softmax_forward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("shape", [(1, 1, 2, 4096), (1, 2, 35, 4096)])
+@pytest.mark.parametrize("scale_factor", [1.0, 0.125])
+def test_scaled_softmax_forward_leading_neg_inf_tile(
+    shape, scale_factor, dtype, caplog
+):
+    # key_seq_len=4096 with the first 2048 keys set to -inf guarantees that the
+    # first K tile is entirely -inf even under the largest BLOCK_K (2048).
+    s = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    s[:, :, 0, :] = 0.0
+    s[..., :2048] = -float("inf")
+
+    s_ref = utils.to_reference(s, upcast=True)
+    p_ref = torch.softmax(s_ref * scale_factor, dim=-1)
+
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.scaled_softmax_forward)
+    ):
+        p = flag_gems.scaled_softmax_forward(s, scale_factor)
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.scaled_softmax_forward)} SCALED_SOFTMAX_FORWARD"
+        in caplog.text
+    )
+
+    assert torch.isfinite(p).all()
+    row_sums = p.float().sum(dim=-1)
+    torch.testing.assert_close(
+        row_sums, torch.ones_like(row_sums), atol=1e-2, rtol=1e-2
+    )
+    utils.gems_assert_close(p, p_ref, dtype)
+
+
 @pytest.mark.scaled_softmax_backward
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("batch_size", [1])
