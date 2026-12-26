@@ -19,7 +19,9 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.kernel_utils import strided_offset
 
 logger = logging.getLogger(__name__)
 
@@ -75,10 +77,112 @@ def special_log_ndtr_func(x):
     return tl.where(pos, pos_val, neg_val).to(x.dtype)
 
 
+@triton.jit
+def _special_log_ndtr_derivative(grad, x, result):
+    # phi(x) / Phi(x), using the saved log CDF as in ATen.
+    return (grad / 2.5066282746310002) * tl.exp(-(result + 0.5 * x * x))
+
+
+@triton.jit
+def _special_log_ndtr_backward_kernel(
+    grad_ptr,
+    x_ptr,
+    result_ptr,
+    out_ptr,
+    n,
+    shape: tl.constexpr,
+    grad_stride: tl.constexpr,
+    x_stride: tl.constexpr,
+    result_stride: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    start = tl.program_id(0).to(tl.int64) * BLOCK
+    for base in range(start, n, tl.num_programs(0) * BLOCK):
+        idx = base + tl.arange(0, BLOCK)
+        mask = idx < n
+        grad_offset = (
+            idx if grad_stride is None else strided_offset(idx, shape, grad_stride)
+        )
+        grad = tl.load(grad_ptr + grad_offset, mask, other=0.0)
+        x_offset = idx if x_stride is None else strided_offset(idx, shape, x_stride)
+        x = tl.load(x_ptr + x_offset, mask, other=0.0)
+        result_offset = (
+            idx if result_stride is None else strided_offset(idx, shape, result_stride)
+        )
+        result = tl.load(result_ptr + result_offset, mask, other=0.0)
+        tl.store(out_ptr + idx, _special_log_ndtr_derivative(grad, x, result), mask)
+
+
+def _special_log_ndtr_backward(grad, x, result):
+    out = torch.empty(grad.shape, device=grad.device, dtype=grad.dtype)
+    n = grad.numel()
+    if n:
+        with torch_device_fn.device(grad.device):
+            # Grid-stride over 1K tiles to respect the 65535-program limit.
+            _special_log_ndtr_backward_kernel[(min(triton.cdiv(n, 1024), 65535),)](
+                grad,
+                x,
+                result,
+                out,
+                n,
+                tuple(grad.shape),
+                None if grad.is_contiguous() else grad.stride(),
+                None if x.is_contiguous() else x.stride(),
+                None if result.is_contiguous() else result.stride(),
+                1024,
+            )
+    return out
+
+
+@pointwise_dynamic(num_outputs=2, promotion_methods=[(0, "DEFAULT"), (0, "DEFAULT")])
+@triton.jit
+def _special_log_ndtr_double_backward(gg, grad, x, result):
+    scale = -gg * _special_log_ndtr_derivative(grad, x, result)
+    return scale * x, scale
+
+
+class _SpecialLogNdtrBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, grad, x, result):
+        ctx.save_for_backward(grad, x, result)
+        return _special_log_ndtr_backward(grad, x, result)
+
+    @staticmethod
+    def backward(ctx, gg):
+        grad, x, result = ctx.saved_tensors
+        gg = gg.resolve_neg()
+        dg = (
+            _special_log_ndtr_backward(gg, x, result)
+            if ctx.needs_input_grad[0]
+            else None
+        )
+        dx, dy = _special_log_ndtr_double_backward(gg, grad, x, result)
+        return dg, dx, dy
+
+
+class _SpecialLogNdtrFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        result = special_log_ndtr_func(x)
+        ctx.save_for_backward(x, result)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, result = ctx.saved_tensors
+        grad = grad.resolve_neg()
+        if torch.is_grad_enabled():
+            return _SpecialLogNdtrBackward.apply(grad, x, result)
+        return _special_log_ndtr_backward(grad, x, result)
+
+
 def special_log_ndtr(A):
     logger.debug("GEMS SPECIAL_LOG_NDTR")
+    A = A.resolve_neg()
     if A.dtype not in (torch.float32,):
         raise ValueError("special_log_ndtr only supports float32")
+    if A.requires_grad and torch.is_grad_enabled():
+        return _SpecialLogNdtrFunction.apply(A)
     return special_log_ndtr_func(A)
 
 
@@ -86,3 +190,6 @@ def special_log_ndtr_(A):
     logger.debug("GEMS SPECIAL_LOG_NDTR_")
     special_log_ndtr_func(A, out0=A)
     return A
+
+
+special_log_ndtr.attaches_autograd = True

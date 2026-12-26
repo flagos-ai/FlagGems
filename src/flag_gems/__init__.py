@@ -3370,7 +3370,12 @@ _FULL_CONFIG = (
     ("special_legendre_polynomial_p", special_legendre_polynomial_p),
     ("special_log1p", special_log1p),
     ("special_log1p.out", special_log1p_out),
-    ("special_log_ndtr", special_log_ndtr),
+    (
+        "special_log_ndtr",
+        _ops.special_log_ndtr,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_log_softmax", special_log_softmax),
     ("special_logit", special_logit),
     ("special_logit.out", special_logit_out),
