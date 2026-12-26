@@ -74,6 +74,7 @@ from .float_power_tensor_tensor import (
 )
 from .fractional_max_pool2d_backward import fractional_max_pool2d_backward
 from .gcd_ import gcd_
+from .glu import glu
 from .greater_ import greater_
 from .grid_sampler_3d import grid_sampler_3d
 from .gru import gru, gru_data
@@ -249,6 +250,7 @@ __all__ = [
     "float_power_tensor_tensor_out",
     "fractional_max_pool2d_backward",
     "gcd_",
+    "glu",
     "greater_",
     "grid_sampler_3d",
     "gru",
