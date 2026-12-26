@@ -54,3 +54,20 @@ def test_safe_softmax(shape, in_dtype, dim, dtype_arg_sel):
     expected_dtype = dtype_arg if dtype_arg is not None else in_dtype
 
     utils.gems_assert_close(act_out, ref_out, expected_dtype)
+
+
+@pytest.mark.safe_softmax
+@pytest.mark.parametrize(
+    "shape,dim", [((17, 65), 0), ((3, 129, 7, 11), -3), ((2, 1024, 33), 1)]
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_safe_softmax_non_inner_tiles(shape, dim, dtype):
+    x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    rows = x.view(-1, x.size(dim), x.stride(dim))
+    rows[:, :, :2] = -torch.inf
+    rows[:, 0, 1] = torch.nan
+    rows[:, -1, 2] = torch.inf
+    for out_dtype in (dtype, torch.float32):
+        expected = torch.ops.aten._safe_softmax(x.float(), dim).to(out_dtype)
+        actual = flag_gems._safe_softmax(x, dim, dtype=out_dtype)
+        torch.testing.assert_close(actual, expected, equal_nan=True)
