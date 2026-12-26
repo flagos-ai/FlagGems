@@ -338,3 +338,65 @@ def test_min_backward_grid_stride_and_large_grid_limit(monkeypatch):
     (grad,) = torch.autograd.grad(flag_gems.min(inp), inp)
     (ref_grad,) = torch.autograd.grad(torch.min(ref_inp), ref_inp)
     torch.testing.assert_close(grad, ref_grad, rtol=0, atol=0)
+
+
+@pytest.mark.min_dim
+@pytest.mark.parametrize(
+    "shape, dim",
+    [
+        ((4, 8, 4096), 1),  # non-inner, several K tiles
+        ((4, 4096, 8), 1),  # non-inner, several N tiles
+        ((4096, 4096), 0),  # non-inner, several N and K tiles
+        ((4096, 8), 1),  # inner, one tile per row, many rows
+        ((3, 40000), 1),  # inner, several N tiles
+    ],
+)
+@pytest.mark.parametrize("keepdim", [True, False])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_min_dim_multi_tile(shape, dim, keepdim, dtype):
+    # Larger shapes that exercise the multi-tile reduction loops in the inner
+    # and non-inner kernels, which the small default shapes do not reach.
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+
+    ref_out_value, ref_out_index = torch.min(ref_inp, dim=dim, keepdim=keepdim)
+    res_out_value, res_out_index = flag_gems.min_dim(inp, dim=dim, keepdim=keepdim)
+
+    utils.gems_assert_equal(res_out_value, ref_out_value)
+    utils.gems_assert_equal(res_out_index, ref_out_index)
+
+
+@pytest.mark.min_dim
+@pytest.mark.parametrize("shape, dim", [((3, 40000), 1), ((40000, 3), 0)])
+def test_min_dim_multi_tile_float64(shape, dim):
+    inp = torch.randn(shape, dtype=torch.float64, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+
+    ref_out_value, ref_out_index = torch.min(ref_inp, dim=dim)
+    res_out_value, res_out_index = flag_gems.min_dim(inp, dim=dim)
+
+    utils.gems_assert_equal(res_out_value, ref_out_value)
+    utils.gems_assert_equal(res_out_index, ref_out_index)
+
+
+@pytest.mark.min_dim
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia", reason="single-dim kernels are NVIDIA only"
+)
+@pytest.mark.parametrize("shape, dim", [((3, 2000), 1), ((2000, 3), 0)])
+@pytest.mark.parametrize("size", [2000, 40000])
+def test_min_dim_nan(shape, dim, size):
+    # torch returns NaN and the index of the first NaN.
+    shape = tuple(size if s == 2000 else s for s in shape)
+    inp = torch.randn(shape, device=flag_gems.device)
+    rows = inp.movedim(dim, 1)
+    rows[0, 700] = float("nan")
+    rows[0, size - 5] = float("nan")
+    rows[1] = float("nan")
+    ref_inp = utils.to_reference(inp)
+
+    ref_out_value, ref_out_index = torch.min(ref_inp, dim=dim)
+    res_out_value, res_out_index = flag_gems.min_dim(inp, dim=dim)
+
+    utils.gems_assert_equal(res_out_value, ref_out_value, equal_nan=True)
+    utils.gems_assert_equal(res_out_index, ref_out_index)
