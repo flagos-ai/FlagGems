@@ -1985,6 +1985,309 @@ def test_bench_treats_backend_compile_error_as_non_candidate(monkeypatch):
     assert kernel.nargs is None
 
 
+def _shared_memory_tuner(
+    monkeypatch,
+    limit,
+    resource="shared memory",
+    configs=None,
+    returns=True,
+    broken_stages=(),
+):
+    """A tuner whose launches need BLOCK * (num_stages - 1) units of a resource.
+
+    The device has ``limit`` units, as a GPU with a small shared memory per
+    block has for a float64 matmul (issue #10653). A launch with a stage count
+    in ``broken_stages`` fails to compile instead.
+    """
+    if configs is None:
+        configs = [
+            triton.Config({"BLOCK": 64}, num_stages=4),
+            triton.Config({"BLOCK": 16}, num_stages=5),
+        ]
+    kernel = _single_run_tuner(monkeypatch, configs)
+    launches = []
+
+    def measure(*args, config, **kwargs):
+        return [float(-config.kwargs["BLOCK"])] * 3
+
+    def launch(M, **kwargs):
+        need = kwargs["BLOCK"] * (kwargs["num_stages"] - 1)
+        launches.append((kwargs["BLOCK"], kwargs["num_stages"]))
+        if need > limit:
+            raise libentry_mod._TritonOutOfResources(need, limit, resource)
+        if kwargs["num_stages"] in broken_stages:
+            raise libentry_mod._TritonError("the kernel does not compile this way")
+        return kwargs["BLOCK"] if returns else None
+
+    monkeypatch.setattr(kernel, "_bench", measure)
+    monkeypatch.setattr(kernel.fn, "run", launch)
+    return kernel, launches
+
+
+def test_retries_with_fewer_stages_when_no_config_fits_shared_memory(monkeypatch):
+    """Every declared config fails; the small tile fits from four stages down."""
+    kernel, launches = _shared_memory_tuner(monkeypatch, limit=60)
+    assert kernel.run(8) == 16
+    assert launches == [(64, 4), (16, 5), (16, 4)]
+    assert kernel.best_config.kwargs["BLOCK"] == 16
+    assert kernel.best_config.num_stages == 4
+    assert kernel.nargs is None
+
+    # The next call tries the config that launched right after the selected
+    # one fails, instead of every candidate again.
+    assert kernel.run(8) == 16
+    assert launches[3:] == [(64, 4), (16, 4)]
+
+
+@pytest.mark.parametrize(
+    "limit, expected",
+    [
+        (64, [(64, 4), (16, 5)]),
+        (60, [(64, 4), (16, 5), (16, 4)]),
+    ],
+)
+def test_retried_launches_keep_a_kernel_without_return_value(
+    monkeypatch, limit, expected
+):
+    """A kernel that only stores returns None, which is not a failed launch."""
+    kernel, launches = _shared_memory_tuner(monkeypatch, limit=limit, returns=False)
+    assert kernel.run(8) is None
+    assert launches == expected
+    assert kernel.nargs is None
+
+
+def test_lowered_config_is_not_reused_when_its_tile_stopped_being_a_candidate(
+    monkeypatch,
+):
+    """Strict pruning can drop the tile of a remembered config for a shape."""
+    kernel, launches = _shared_memory_tuner(monkeypatch, limit=60)
+    assert kernel.run(8) == 16
+    kernel._set_configs_and_strategy(
+        [
+            triton.Config({"BLOCK": 64}, num_stages=4),
+            triton.Config({"BLOCK": 32}, num_stages=3),
+        ],
+        kernel.strategy,
+    )
+
+    assert kernel.run(8) == 32
+    assert launches[3:] == [(64, 4), (32, 3), (32, 2)]
+
+
+def test_a_single_config_is_retried_with_fewer_stages(monkeypatch):
+    kernel, launches = _shared_memory_tuner(
+        monkeypatch, limit=0, configs=[triton.Config({"BLOCK": 64}, num_stages=4)]
+    )
+    assert kernel.run(8) == 64
+    assert launches == [(64, 4), (64, 3), (64, 2), (64, 1)]
+    assert kernel.best_config.num_stages == 1
+    # The next call reuses the remembered lowered stage count immediately.
+    assert kernel.run(8) == 64
+    assert launches[4:] == [(64, 4), (64, 1)]
+
+
+def test_stages_go_down_one_at_a_time(monkeypatch):
+    kernel, launches = _shared_memory_tuner(monkeypatch, limit=0)
+    assert kernel.run(8) == 16
+    assert launches == [
+        (64, 4),
+        (16, 5),
+        (16, 4),
+        (16, 3),
+        (16, 2),
+        (16, 1),
+    ]
+
+
+def test_shared_memory_retry_still_raises_when_no_stage_count_fits(monkeypatch):
+    """Every candidate's lowered stages are exhausted before the error stands."""
+    kernel, launches = _shared_memory_tuner(monkeypatch, limit=-1)
+    with pytest.raises(libentry_mod._TritonOutOfResources):
+        kernel.run(8)
+    assert launches == [
+        (64, 4),
+        (16, 5),
+        (16, 4),
+        (16, 3),
+        (16, 2),
+        (16, 1),
+        (64, 3),
+        (64, 2),
+        (64, 1),
+    ]
+    assert kernel.nargs is None
+
+
+def test_stages_are_not_lowered_for_another_resource(monkeypatch):
+    kernel, launches = _shared_memory_tuner(monkeypatch, limit=0, resource="registers")
+    with pytest.raises(libentry_mod._TritonOutOfResources):
+        kernel.run(8)
+    assert launches == [(64, 4), (16, 5)]
+
+
+def test_a_lowered_stage_count_the_kernel_does_not_compile_with_is_skipped(
+    monkeypatch,
+):
+    """A kernel can need a fixed number of stages, as a Hopper TLE pipeline does."""
+    kernel, launches = _shared_memory_tuner(monkeypatch, limit=60, broken_stages={4, 3})
+    assert kernel.run(8) == 16
+    assert launches == [(64, 4), (16, 5), (16, 4), (16, 3), (16, 2)]
+    assert kernel.best_config.num_stages == 2
+
+
+def test_a_remembered_config_that_stops_launching_does_not_stop_the_retry(
+    monkeypatch,
+):
+    """The config remembered from an earlier call is tried first, not only."""
+    broken = set()
+    kernel, launches = _shared_memory_tuner(monkeypatch, limit=60, broken_stages=broken)
+    assert kernel.run(8) == 16
+    assert launches == [(64, 4), (16, 5), (16, 4)]
+
+    broken.add(4)
+    assert kernel.run(8) == 16
+    assert launches[3:] == [(64, 4), (16, 4), (16, 5), (16, 4), (16, 3)]
+    assert kernel.best_config.num_stages == 3
+
+
+def test_the_shared_memory_error_stands_when_no_lowered_stage_count_compiles(
+    monkeypatch,
+):
+    kernel, launches = _shared_memory_tuner(
+        monkeypatch, limit=60, broken_stages={1, 2, 3, 4}
+    )
+    with pytest.raises(libentry_mod._TritonOutOfResources):
+        kernel.run(8)
+    assert launches == [
+        (64, 4),
+        (16, 5),
+        (16, 4),
+        (16, 3),
+        (16, 2),
+        (16, 1),
+        (64, 3),
+        (64, 2),
+        (64, 1),
+    ]
+    assert kernel.nargs is None
+
+
+def test_lowered_retry_falls_through_to_other_candidates_when_smallest_product_fails(
+    monkeypatch,
+):
+    """A larger BLOCK_M*BLOCK_N*BLOCK_K can still use less SMEM via BLOCK_K*(BLOCK_M+BLOCK_N)."""
+    configs = [
+        triton.Config({"BLOCK_M": 32, "BLOCK_N": 32, "BLOCK_K": 128}, num_stages=2),
+        triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 32}, num_stages=2),
+    ]
+    kernel = _single_run_tuner(monkeypatch, configs)
+    launches = []
+
+    def measure(*args, config, **kwargs):
+        return [float(-config.kwargs["BLOCK_K"])] * 3
+
+    def launch(M, **kwargs):
+        smem = (
+            kwargs["BLOCK_K"]
+            * (kwargs["BLOCK_M"] + kwargs["BLOCK_N"])
+            * kwargs["num_stages"]
+        )
+        launches.append((kwargs["BLOCK_M"], kwargs["BLOCK_K"], kwargs["num_stages"]))
+        if smem > 7000:
+            raise libentry_mod._TritonOutOfResources(smem, 7000, "shared memory")
+        return (kwargs["BLOCK_M"], kwargs["BLOCK_K"], kwargs["num_stages"])
+
+    monkeypatch.setattr(kernel, "_bench", measure)
+    monkeypatch.setattr(kernel.fn, "run", launch)
+    assert kernel.run(8) == (64, 32, 1)
+    assert launches == [(32, 128, 2), (64, 32, 2), (32, 128, 1), (64, 32, 1)]
+
+
+def test_lowered_config_checks_non_stage_launch_metadata(monkeypatch):
+    """A remembered lowered config is not reused when launch metadata changed in the candidate space."""
+    kernel, launches = _shared_memory_tuner(
+        monkeypatch,
+        limit=60,
+        configs=[
+            triton.Config({"BLOCK": 64}, num_stages=4, num_warps=4),
+            triton.Config({"BLOCK": 16}, num_stages=5, num_warps=4),
+        ],
+    )
+    assert kernel.run(8) == 16
+    assert kernel.best_config.num_warps == 4
+    assert kernel.best_config.num_stages == 4
+    assert len(kernel._lowered_configs) == 1
+
+    # Swap active candidates in-place without clearing _lowered_configs: same
+    # tile kwargs, different num_warps. The stale cached entry must be rejected.
+    kernel.configs = [
+        triton.Config({"BLOCK": 64}, num_stages=4, num_warps=8),
+        triton.Config({"BLOCK": 16}, num_stages=5, num_warps=8),
+    ]
+    assert kernel.run(8) == 16
+    assert kernel.best_config.num_warps == 8
+    assert kernel.best_config.num_stages == 4
+
+
+def test_lowered_config_syncs_explicit_pipe_stages(monkeypatch):
+    """Lowering num_stages also lowers an explicit PIPE_STAGES kwargs entry."""
+    configs = [
+        triton.Config({"BLOCK": 16, "PIPE_STAGES": 5}, num_stages=5),
+    ]
+    kernel = _single_run_tuner(monkeypatch, configs)
+    seen = []
+
+    def launch(M, **kwargs):
+        seen.append((kwargs["num_stages"], kwargs["PIPE_STAGES"]))
+        if kwargs["PIPE_STAGES"] > 3:
+            raise libentry_mod._TritonOutOfResources(5, 3, "shared memory")
+        return kwargs["PIPE_STAGES"]
+
+    monkeypatch.setattr(kernel.fn, "run", launch)
+    assert kernel.run(8) == 3
+    assert seen == [(5, 5), (4, 4), (3, 3)]
+    assert configs[0].kwargs["PIPE_STAGES"] == 5
+
+
+def test_lowered_config_cache_survives_temporary_config_switch_and_is_bounded(
+    monkeypatch,
+):
+    """Temporary config-space swaps keep other tables' entries, and the LRU stays bounded."""
+    kernel, launches = _shared_memory_tuner(monkeypatch, limit=60)
+    assert kernel.run(8) == 16
+    saved_configs = kernel.configs
+    # Simulate a temporary fallback table switch and return.
+    kernel._set_configs_and_strategy(
+        [triton.Config({"BLOCK": 32}, num_stages=3)],
+        kernel.strategy,
+        mode=flagtune_runtime_mod.TuningMode.EXPANDED,
+    )
+    kernel._set_configs_and_strategy(
+        saved_configs,
+        kernel.strategy,
+        mode=flagtune_runtime_mod.TuningMode.DEFAULT,
+    )
+    assert kernel.run(8) == 16
+    assert launches[3:] == [(64, 4), (16, 4)]
+
+    monkeypatch.setattr(libentry_mod, "_MAX_LOWERED_CONFIGS", 2)
+    for size in (8, 16, 32):
+        assert kernel.run(size) == 16
+    assert len(kernel._lowered_configs) <= 2
+
+
+def test_a_forced_policy_run_launches_declared_configs_only(monkeypatch):
+    """Offline tuning records the configs it measured, so a forced run keeps to them."""
+    kernel, launches = _shared_memory_tuner(monkeypatch, limit=60)
+    assert kernel.run(8) == 16
+    with libentry_mod.LibTuner.use_run_mode(
+        kernel, libentry_mod.LibTunerRunMode.FORCE_POLICY
+    ):
+        with pytest.raises(libentry_mod._TritonOutOfResources):
+            kernel.run(8)
+    assert launches == [(64, 4), (16, 5), (16, 4), (64, 4), (16, 5)]
+
+
 def test_bench_still_raises_backend_compile_error_when_strict(monkeypatch):
     """Strict benchmarking reports the compile failure instead of hiding it.
 
