@@ -20,9 +20,15 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.rms_norm import rms_norm as default_rms_norm
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+    rms_norm_parameters,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +60,7 @@ def rms_norm_kernel(
     else:
         cdtype = in_ptr.dtype.element_ty
 
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     out_ptr += pid * y_stride_r
     in_ptr += pid * x_stride_r
 
@@ -164,7 +170,7 @@ def rms_norm_2d_kernel(
     else:
         cdtype = in_ptr.dtype.element_ty
 
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     m_offsets = pid * TILE_M + tl.arange(0, TILE_M)
     m_mask = m_offsets < M
     cols = tl.arange(0, BLOCK_N)
@@ -204,7 +210,7 @@ def rms_norm_c_split_kernel(
     else:
         cdtype = in_ptr.dtype.element_ty
 
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     out_ptr += pid * y_stride_r
     in_ptr += pid * x_stride_r
 
@@ -292,8 +298,8 @@ def rms_norm_grad_dw_kernel(
     ROW_BLOCK_SIZE: tl.constexpr,
     COL_BLOCK_SIZE: tl.constexpr,
 ):
-    row_pid = tl.program_id(0)
-    col_pid = tl.program_id(1)
+    row_pid = tl.program_id(0).to(tl.int64)
+    col_pid = tl.program_id(1).to(tl.int64)
 
     row_start = row_pid * ROW_BLOCK_SIZE
     col_start = col_pid * COL_BLOCK_SIZE
@@ -346,8 +352,8 @@ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
     N = math.prod(normalized_shape)
 
     BLOCK_SIZE = triton.next_power_of_2(N)
-    x = x.contiguous()
-    weight = weight.contiguous()
+    x = resolve_norm_operand(x).contiguous()
+    weight = resolve_norm_operand(weight).contiguous()
     y = torch.empty_like(x)
     inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
 
@@ -375,9 +381,10 @@ def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
     N = math.prod(normalized_shape)
 
     BLOCK_SIZE = min(triton.next_power_of_2(N), 1024)
-    x = x.contiguous()
-    dy = dy.contiguous()
-    weight = weight.contiguous()
+    inv_rms = dense_norm_operand(inv_rms)
+    x = resolve_norm_operand(x).contiguous()
+    dy = resolve_norm_operand(dy).contiguous()
+    weight = resolve_norm_operand(weight).contiguous()
     dx = torch.empty_like(x)
 
     with torch_device_fn.device(x.device):
@@ -437,5 +444,10 @@ class RmsNorm(torch.autograd.Function):
         return dx, None, dw, None
 
 
-def rms_norm(x, normalized_shape, weight, eps=1e-5):
+def rms_norm(x, normalized_shape, weight=None, eps=None):
+    if x.numel() == 0:
+        return default_rms_norm(x, normalized_shape, weight, eps)
+    normalized_shape, weight, eps = rms_norm_parameters(
+        x, normalized_shape, weight, eps
+    )
     return RmsNorm.apply(x, normalized_shape, weight, eps)
