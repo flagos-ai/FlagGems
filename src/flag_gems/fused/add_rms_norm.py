@@ -57,7 +57,7 @@ def add_rms_norm_kernel(
     else:
         cdtype = in_ptr1.dtype.element_ty
 
-    pid = tl.program_id(0)
+    pid = tle.program_id(0)
     out_ptr += pid * y_stride_r
     in_ptr1 += pid * x1_stride_r
     in_ptr2 += pid * x2_stride_r
