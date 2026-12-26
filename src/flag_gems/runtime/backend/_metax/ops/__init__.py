@@ -244,6 +244,7 @@ from .ones import ones
 from .ones_like import ones_like
 from .ormqr import ormqr
 from .outer import outer
+from .pad_sequence import pad_sequence
 from .polar import polar
 from .prod import prod, prod_dim
 from .renorm import renorm, renorm_
@@ -567,6 +568,7 @@ __all__ = [
     "ones_like",
     "ormqr",
     "outer",
+    "pad_sequence",
     "polar",
     "prod",
     "prod_dim",
