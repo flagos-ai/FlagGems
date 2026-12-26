@@ -243,7 +243,7 @@ from .foreach_clamp_max_scalar_list_ import (
     foreach_clamp_max_scalar_list_,
 )
 from .foreach_copy import foreach_copy
-from .foreach_copy_ import foreach_copy_
+from .foreach_copy_ import _foreach_copy_, foreach_copy_
 from .foreach_cos_ import foreach_cos_
 from .foreach_cosh import foreach_cosh
 from .foreach_cosh_ import foreach_cosh_
@@ -661,6 +661,7 @@ __all__ = [
     "_embedding_bag_per_sample_weights_backward",
     "_flash_attention_forward",
     "_foreach_clamp_max__ScalarList",
+    "_foreach_copy_",
     "_foreach_round",
     "_foreach_round_",
     "_foreach_sub__List",
