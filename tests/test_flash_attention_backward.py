@@ -744,6 +744,10 @@ def _probe(case, forward_family=None):
             else:
                 state, why_f = None, "native saved LSE disagrees with the probe mask"
     forward = state is not None
+    # KLX native backward cannot compute bias gradients and its FP16 dV
+    # can disagree with the FP64 oracle. Retain the validated forward state.
+    if vendor == "kunlunxin" and case.op == _SDP_EFFICIENT and not case.dropout:
+        return _Route(forward, False, "KLX FP64 backward reference", lse_to_ln)
     if not forward and case.dropout:
         return _Route(False, False, why_f, lse_to_ln)
     if not forward and vendor == "iluvatar" and case.op == _SDP_EFFICIENT:
@@ -1515,6 +1519,9 @@ def test_scaled_dot_product_cudnn_attention_backward_dense_empty_cumseq(dtype):
         )
 
     for got, ref in zip(backward(cum_q, cum_k), backward(None, None)):
+        if flag_gems.vendor_name == "kunlunxin" and utils.TO_CPU:
+            # Both calls run on device. gems_assert_close moves only got to CPU.
+            ref = ref.cpu()
         utils.gems_assert_close(got, ref, dtype, equal_nan=True)
 
 
@@ -1770,3 +1777,52 @@ def test_scaled_dot_product_flash_attention_backward(
     utils.gems_assert_close(res_dQ, ref_dQ, dtype, equal_nan=True, atol=3e-2)
     utils.gems_assert_close(res_dK, ref_dK, dtype, equal_nan=True, atol=3e-2)
     utils.gems_assert_close(res_dV, ref_dV, dtype, equal_nan=True, atol=3e-2)
+
+
+@pytest.mark.flash_attention_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="KLX BF16 exponent range"
+)
+def test_flash_backward_large_finite_bf16():
+    q = torch.full(
+        (1, 128, 1, 64), 65536.0, device=flag_gems.device, dtype=torch.bfloat16
+    )
+    k = torch.zeros_like(q)
+    v = torch.ones_like(q)
+    lse = torch.full((1, 1, 128), math.log(128), device=q.device, dtype=torch.float32)
+    rng = torch.empty(0, device=q.device, dtype=torch.uint8)
+    dq, dk, dv = flag_gems.flash_attention_backward(
+        v, q, k, v, v, lse, None, None, 128, 128, 0.0, False, rng, rng
+    )
+    # Uniform attention and constant V give zero score gradients.
+    for got, expected in ((dq, k), (dk, k), (dv, v)):
+        utils.gems_assert_close(got, utils.to_reference(expected), q.dtype)
+
+
+@pytest.mark.flash_attention_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="KLX FP32 attention products"
+)
+def test_flash_backward_fp16_large_finite_scores():
+    q = torch.full((1, 128, 1, 64), 32.0, device=flag_gems.device, dtype=torch.float16)
+    k = q.clone()
+    v = torch.ones_like(q)
+    do = torch.ones_like(q)
+    # D=64, Q=K=32: unscaled QK^T is 65536 (overflowing FP16) and the logits
+    # after the default 1/8 scale are uniform at 8192.
+    lse = torch.full(
+        (1, 1, 128),
+        65536.0 / 8.0 + math.log(128.0),
+        device=q.device,
+        dtype=torch.float32,
+    )
+    rng = torch.empty(0, device=q.device, dtype=torch.uint8)
+    dq, dk, dv = flag_gems.flash_attention_backward(
+        do, q, k, v, v, lse, None, None, 128, 128, 0.0, False, rng, rng
+    )
+    for got, expected in (
+        (dq, torch.zeros_like(q)),
+        (dk, torch.zeros_like(k)),
+        (dv, v),
+    ):
+        utils.gems_assert_close(got, utils.to_reference(expected), q.dtype)
