@@ -99,7 +99,6 @@
 - grouped_mm
 - has_compatible_shallow_copy_type
 - histogram
-- histogramdd_from_bin_cts
 - histogramdd_from_bin_cts_out
 - histogramdd_from_bin_tensors
 - histogramdd_from_bin_tensors_out
