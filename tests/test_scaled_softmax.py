@@ -135,3 +135,22 @@ def test_scaled_softmax_backward(
     utils.gems_assert_close(
         in_grad, in_grad_ref, dtype, equal_nan=True, reduce_dim=s.shape[-1]
     )
+
+
+@pytest.mark.scaled_softmax_forward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("layout", ["col_strided", "transposed"])
+def test_scaled_softmax_forward_strided(dtype, layout):
+    torch.manual_seed(0)
+    if layout == "col_strided":
+        base = torch.randn(2, 4, 65, 128, dtype=dtype, device=flag_gems.device)
+        s = base[..., ::2]
+    else:
+        base = torch.randn(2, 4, 64, 64, dtype=dtype, device=flag_gems.device)
+        s = base.transpose(-2, -1)
+
+    assert not s.is_contiguous()
+    p_ref = utils.to_reference(torch.softmax(s.float() * 0.5, dim=-1).to(dtype))
+    p = flag_gems.scaled_softmax_forward(s, 0.5)
+    assert p.is_contiguous()
+    utils.gems_assert_close(p, p_ref, dtype, equal_nan=True)

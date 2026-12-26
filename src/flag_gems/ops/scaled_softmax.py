@@ -56,34 +56,38 @@ def scaled_softmax_forward_kernel(
     scale_factor,
     query_seq_len,
     key_seq_len,
-    stride_b,
-    stride_h,
-    stride_q,
+    in_stride_b,
+    in_stride_h,
+    in_stride_q,
+    in_stride_k,
+    out_stride_b,
+    out_stride_h,
+    out_stride_q,
     BLOCK_Q: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    query_seq_tile_idx = tl.program_id(0)
-    attn_head_idx = tl.program_id(1)
-    batch_idx = tl.program_id(2)
+    query_seq_tile_idx = tl.program_id(0).to(tl.int64)
+    attn_head_idx = tl.program_id(1).to(tl.int64)
+    batch_idx = tl.program_id(2).to(tl.int64)
 
     start_query_idx = query_seq_tile_idx * BLOCK_Q
-    query_offsets = start_query_idx + tl.arange(0, BLOCK_Q)
+    query_offsets = start_query_idx + tl.arange(0, BLOCK_Q).to(tl.int64)
 
     query_mask = query_offsets < query_seq_len
 
     row_start_ptr = (
         input_ptr
-        + batch_idx * stride_b
-        + attn_head_idx * stride_h
-        + query_offsets * stride_q
+        + batch_idx * in_stride_b
+        + attn_head_idx * in_stride_h
+        + query_offsets * in_stride_q
     )
 
     m = tl.full([BLOCK_Q], -float("inf"), dtype=tl.float32)
     exp_sum = tl.zeros([BLOCK_Q], dtype=tl.float32)
 
     for k_block_idx in range(0, tl.cdiv(key_seq_len, BLOCK_K)):
-        k_offsets = k_block_idx * BLOCK_K + tl.arange(0, BLOCK_K)
-        block_ptr = row_start_ptr[:, None] + k_offsets[None, :]
+        k_offsets = k_block_idx * BLOCK_K + tl.arange(0, BLOCK_K).to(tl.int64)
+        block_ptr = row_start_ptr[:, None] + k_offsets[None, :] * in_stride_k
 
         row_mask = query_mask[:, None]
         col_mask = k_offsets[None, :] < key_seq_len
@@ -109,15 +113,15 @@ def scaled_softmax_forward_kernel(
 
     out_row_start_ptr = (
         output_ptr
-        + batch_idx * stride_b
-        + attn_head_idx * stride_h
-        + query_offsets * stride_q
+        + batch_idx * out_stride_b
+        + attn_head_idx * out_stride_h
+        + query_offsets * out_stride_q
     )
 
     for k_block_idx in range(0, tl.cdiv(key_seq_len, BLOCK_K)):
-        k_offsets = k_block_idx * BLOCK_K + tl.arange(0, BLOCK_K)
+        k_offsets = k_block_idx * BLOCK_K + tl.arange(0, BLOCK_K).to(tl.int64)
 
-        block_ptr_in = row_start_ptr[:, None] + k_offsets[None, :]
+        block_ptr_in = row_start_ptr[:, None] + k_offsets[None, :] * in_stride_k
         block_ptr_out = out_row_start_ptr[:, None] + k_offsets[None, :]
 
         row_mask = query_mask[:, None]
@@ -148,16 +152,17 @@ def scaled_softmax_forward(input_t: torch.Tensor, scale_factor: float):
     assert key_seq_len % 8 == 0, "Key sequence length must be divisible by 8"
     assert query_seq_len > 1, "Query sequence length must be greater than 1"
 
+    output_t = torch.empty(input_t.shape, dtype=input_t.dtype, device=input_t.device)
+    if output_t.numel() == 0:
+        return output_t
+
     def grid(meta):
         BLOCK_Q = meta["BLOCK_Q"]
         query_seq_tile_len = triton.cdiv(query_seq_len, BLOCK_Q)
         return (query_seq_tile_len, attn_heads, batch_size)
 
-    output_t = torch.empty_like(input_t)
-
-    stride_b = input_t.stride(0)
-    stride_h = input_t.stride(1)
-    stride_q = input_t.stride(2)
+    in_stride_b, in_stride_h, in_stride_q, in_stride_k = input_t.stride()
+    out_stride_b, out_stride_h, out_stride_q, _ = output_t.stride()
 
     scaled_softmax_forward_kernel[grid](
         output_t,
@@ -165,9 +170,13 @@ def scaled_softmax_forward(input_t: torch.Tensor, scale_factor: float):
         scale_factor,
         query_seq_len,
         key_seq_len,
-        stride_b,
-        stride_h,
-        stride_q,
+        in_stride_b,
+        in_stride_h,
+        in_stride_q,
+        in_stride_k,
+        out_stride_b,
+        out_stride_h,
+        out_stride_q,
     )
     return output_t
 

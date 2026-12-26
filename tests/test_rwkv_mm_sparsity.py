@@ -54,3 +54,41 @@ def test_rwkv_mmsparsity(dtype):
         utils.gems_assert_close(res, ref_res, dtype, equal_nan=True, reduce_dim=n)
     else:
         utils.gems_assert_close(res, ref_res, dtype, equal_nan=True)
+
+
+@pytest.mark.rwkv_mm_sparsity
+@pytest.mark.parametrize("k_len", [33, 64, 513])
+def test_rwkv_mm_sparsity_strided_and_non_pow2_k(k_len):
+    torch.manual_seed(0)
+    n_cols = 32
+    dtype = torch.float32
+
+    k_buf = torch.full((k_len * 2 + 17,), 555.0, dtype=dtype, device=flag_gems.device)
+    k_vals = torch.randn(k_len, dtype=dtype, device=flag_gems.device)
+    k_buf[: k_len * 2 : 2] = k_vals
+    k_strided = k_buf[: k_len * 2 : 2]
+
+    v_buf = torch.full(
+        (k_len * 2 + 17, n_cols * 2), 999.0, dtype=dtype, device=flag_gems.device
+    )
+    v_vals = torch.randn(k_len, n_cols, dtype=dtype, device=flag_gems.device)
+    v_buf[: k_len * 2 : 2, ::2] = v_vals
+    v_strided = v_buf[: k_len * 2 : 2, ::2]
+
+    res = flag_gems.rwkv_mm_sparsity(k_strided, v_strided)
+    ref = utils.to_reference(k_strided, True) @ utils.to_reference(v_strided, True)
+    utils.gems_assert_close(res, ref, dtype, equal_nan=True)
+
+    # Also test contiguous prefix slice with poison tail beyond k_len.
+    k_pad = torch.full((1024,), 100.0, dtype=dtype, device=flag_gems.device)
+    k_pad[:k_len] = k_vals
+    v_pad = torch.full((1024, n_cols), 10.0, dtype=dtype, device=flag_gems.device)
+    v_pad[:k_len] = v_vals
+    res_pad = flag_gems.rwkv_mm_sparsity(k_pad[:k_len], v_pad[:k_len])
+    utils.gems_assert_close(res_pad, ref, dtype, equal_nan=True)
+
+    # Transposed v view.
+    v_t = torch.randn(n_cols, k_len, dtype=dtype, device=flag_gems.device).t()
+    res_t = flag_gems.rwkv_mm_sparsity(k_strided, v_t)
+    ref_t = utils.to_reference(k_strided, True) @ utils.to_reference(v_t, True)
+    utils.gems_assert_close(res_t, ref_t, dtype, equal_nan=True)
