@@ -118,6 +118,8 @@ def test_index_select_empty_index_and_empty_input(
 
     if "index_select_kernel" in mod_globals:
         monkeypatch.setitem(mod_globals, "index_select_kernel", _NoLaunch())
+    if "index_select_2d_opt_kernel" in mod_globals:
+        monkeypatch.setitem(mod_globals, "index_select_2d_opt_kernel", _NoLaunch())
     if "index_select_tv_kernel" in mod_globals:
         monkeypatch.setitem(mod_globals, "index_select_tv_kernel", _NoLaunch())
 
@@ -135,3 +137,50 @@ def test_index_select_empty_index_and_empty_input(
     assert res_out.stride() == ref_out.stride()
     assert res_out.dtype == ref_out.dtype
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.index_select
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX dispatch")
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.int32, torch.int64]
+)
+@pytest.mark.parametrize(
+    "shape,dim,n", [((16, 32), 0, 17), ((4, 19), -1, 5), ((3, 4, 7), 1, 9)]
+)
+def test_index_select_does_not_iterate_indices(monkeypatch, dtype, shape, dim, n):
+    x = torch.arange(math.prod(shape), device=flag_gems.device).reshape(shape).to(dtype)
+    idx = torch.arange(n, device=flag_gems.device, dtype=torch.int64) % shape[dim]
+    expected = torch.index_select(utils.to_reference(x), dim, utils.to_reference(idx))
+    old_iter = torch.Tensor.__iter__
+
+    def checked_iter(self):
+        if self is idx:
+            raise AssertionError("index_select must not unbind device indices on host")
+        return old_iter(self)
+
+    monkeypatch.setattr(torch.Tensor, "__iter__", checked_iter)
+    actual = flag_gems.index_select(x, dim, idx)
+    utils.gems_assert_equal(actual, expected)
+
+
+@pytest.mark.index_select
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX graph regression")
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_scalar_index_and_dynamic_graph(index_dtype):
+    x = torch.arange(128, device=flag_gems.device, dtype=torch.float32).reshape(16, 8)
+    scalar = torch.tensor(7, device=flag_gems.device, dtype=index_dtype)
+    utils.gems_assert_equal(
+        flag_gems.index_select(x, 0, scalar), utils.to_reference(x)[7:8]
+    )
+    idx = torch.tensor([2, 7, 12], device=flag_gems.device, dtype=index_dtype)
+    for _ in range(3):
+        flag_gems.index_select(x, 0, idx)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = flag_gems.index_select(x, 0, idx)
+    idx.copy_(torch.tensor([1, 6, 15], device=flag_gems.device, dtype=index_dtype))
+    x.add_(3)
+    graph.replay()
+    utils.gems_assert_equal(
+        out, torch.index_select(utils.to_reference(x), 0, utils.to_reference(idx))
+    )
