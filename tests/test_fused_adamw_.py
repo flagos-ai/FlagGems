@@ -216,6 +216,29 @@ def test_fused_adamw_mixed_state(tensor_lr, amsgrad, step, beta1, beta2):
 
 
 @pytest.mark.fused_adamw_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin fast-math AdamW denominator regression",
+)
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_fused_adamw_small_gradients(dtype):
+    # Zeroed moments keep the second-moment variance near eps^2 so any
+    # approximation to 1 / (sqrt(variance / bc2) + eps) is exposed.
+    inputs = _inputs(dtype, True)
+    for group in inputs[2:5]:
+        for tensor in group:
+            tensor.zero_()
+    scale = torch.tensor(
+        6e-8 if dtype == torch.float16 else 1e-8,
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    for index, grad in enumerate(inputs[1]):
+        inputs[1][index] = torch.where(grad >= 0, scale, -scale)
+    _check(flag_gems._fused_adamw_, inputs, _kwargs(lr=0.1, amsgrad=True))
+
+
+@pytest.mark.fused_adamw_
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_fused_adamw_channels_last(dtype):
     _check(

@@ -190,6 +190,7 @@ from ._functional_sym_constrain_range_for_size import (
 )
 from ._fused_adagrad_ import _fused_adagrad_  # noqa: F401
 from ._fused_adam import _fused_adam, _fused_adam_
+from ._fused_adamw_ import _fused_adamw_, _fused_adamw__tensor_lr
 from ._fused_rms_norm import _fused_rms_norm, _fused_rms_norm_backward  # noqa: F401
 from ._fused_sgd_ import _fused_sgd_, _fused_sgd__tensor_lr  # noqa: F401
 from ._is_all_true import _is_all_true
@@ -1584,6 +1585,8 @@ __all__ = [
     "_fused_adagrad_",
     "_fused_adam",
     "_fused_adam_",
+    "_fused_adamw_",
+    "_fused_adamw__tensor_lr",
     "_fused_sgd_",
     "_fused_sgd__tensor_lr",
     "_histogramdd_from_bin_cts",

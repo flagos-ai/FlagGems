@@ -109,6 +109,9 @@ def _adamw_update(
     HAS_GRAD_SCALE: tl.constexpr,
     HAS_FOUND_INF: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    NO_OTHER: tl.constexpr = False,
+    FAST_MATH: tl.constexpr = False,
+    HOST_BC: tl.constexpr = False,
     HCU_HALF_UPDATE: tl.constexpr = False,
 ):
     # Entry kernels check found_inf before entering this shared update body.
@@ -125,28 +128,42 @@ def _adamw_update(
     log_b2 = _adamw_scalar(log_beta2, DOUBLE)
     decay = _adamw_scalar(weight_decay, DOUBLE)
     epsilon = _adamw_scalar(eps, DOUBLE)
-    step = tl.load(Step).to(ACC)
-    if HCU_HALF_UPDATE:
-        # The first optimizer step has exact bias corrections 1 - beta.
-        # Keep a device branch so later steps retain the general formula.
-        if step == 1.0:
-            bc1 = c1
-            bc2 = c2
+    if HOST_BC:
+        # Host-computed bias corrections arrive through the otherwise unused
+        # log slots, avoiding a device-side step load and exp sequence.
+        bc1 = _adamw_scalar(log_beta1, DOUBLE)
+        bc2 = _adamw_scalar(log_beta2, DOUBLE)
+    else:
+        step = tl.load(Step).to(ACC)
+        if HCU_HALF_UPDATE:
+            # The first optimizer step has exact bias corrections 1 - beta.
+            # Keep a device branch so later steps retain the general formula.
+            if step == 1.0:
+                bc1 = c1
+                bc2 = c2
+            else:
+                bc1 = _adamw_correction(b1, log_b1, step, DOUBLE)
+                bc2 = _adamw_correction(b2, log_b2, step, DOUBLE)
         else:
             bc1 = _adamw_correction(b1, log_b1, step, DOUBLE)
             bc2 = _adamw_correction(b2, log_b2, step, DOUBLE)
-    else:
-        bc1 = _adamw_correction(b1, log_b1, step, DOUBLE)
-        bc2 = _adamw_correction(b2, log_b2, step, DOUBLE)
     if HCU_HALF_UPDATE:
         inv_sqrt_bc2 = 1.0 / tl.sqrt(bc2)
 
     offsets = block_id.to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n
-    p = tl.load(Param + offsets, mask, other=0).to(ACC)
-    g = tl.load(Grad + offsets, mask, other=0).to(ACC)
-    m = tl.load(ExpAvg + offsets, mask, other=0).to(ACC)
-    v = tl.load(ExpAvgSq + offsets, mask, other=0).to(ACC)
+    if NO_OTHER:
+        # Backends that scalarize the masked `other=` fill can skip it: masked
+        # lanes are never stored, so their values are irrelevant.
+        p = tl.load(Param + offsets, mask).to(ACC)
+        g = tl.load(Grad + offsets, mask).to(ACC)
+        m = tl.load(ExpAvg + offsets, mask).to(ACC)
+        v = tl.load(ExpAvgSq + offsets, mask).to(ACC)
+    else:
+        p = tl.load(Param + offsets, mask, other=0).to(ACC)
+        g = tl.load(Grad + offsets, mask, other=0).to(ACC)
+        m = tl.load(ExpAvg + offsets, mask, other=0).to(ACC)
+        v = tl.load(ExpAvgSq + offsets, mask, other=0).to(ACC)
     if HAS_GRAD_SCALE:
         g = g / tl.load(GradScale).to(ACC)
         tl.store(Grad + offsets, g, mask)
@@ -162,17 +179,28 @@ def _adamw_update(
         v = b2 * v + c2 * g * g
     variance = v
     if AMSGRAD:
-        maximum = tl.load(MaxExpAvgSq + offsets, mask, other=0).to(ACC)
+        if NO_OTHER:
+            maximum = tl.load(MaxExpAvgSq + offsets, mask).to(ACC)
+        else:
+            maximum = tl.load(MaxExpAvgSq + offsets, mask, other=0).to(ACC)
         # std::max keeps its first operand if either comparison is unordered.
         variance = tl.where(maximum < v, v, maximum)
         tl.store(MaxExpAvgSq + offsets, variance, mask)
-    if DOUBLE:
-        denom = tl_extra_shim.sqrt(variance) / tl_extra_shim.sqrt(bc2) + epsilon
-    elif HCU_HALF_UPDATE:
-        denom = tl.sqrt(variance) * inv_sqrt_bc2 + epsilon
+    if FAST_MATH:
+        # 1 / (sqrt(variance / bc2) + eps), keeping eps outside the square
+        # root so the denominator matches the reference formula at every
+        # variance. A fast reciprocal replaces the per-element divide.
+        denom = tl.sqrt(variance * (1.0 / bc2)) + epsilon
+        inv_denom = tl_extra_shim.fast_dividef(1.0, denom)
+        p = p - (lr_value * (1.0 / bc1)) * m * inv_denom
     else:
-        denom = tl.sqrt(variance) / tl.sqrt(bc2) + epsilon
-    p = p - (lr_value / bc1) * m / denom
+        if DOUBLE:
+            denom = tl_extra_shim.sqrt(variance) / tl_extra_shim.sqrt(bc2) + epsilon
+        elif HCU_HALF_UPDATE:
+            denom = tl.sqrt(variance) * inv_sqrt_bc2 + epsilon
+        else:
+            denom = tl.sqrt(variance) / tl.sqrt(bc2) + epsilon
+        p = p - (lr_value / bc1) * m / denom
     tl.store(Param + offsets, p, mask)
     tl.store(ExpAvg + offsets, m, mask)
     tl.store(ExpAvgSq + offsets, v, mask)
@@ -220,6 +248,9 @@ def _fused_adamw_kernel(
     HAS_GRAD_SCALE: tl.constexpr,
     HAS_FOUND_INF: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    NO_OTHER: tl.constexpr = False,
+    FAST_MATH: tl.constexpr = False,
+    HOST_BC: tl.constexpr = False,
 ):
     if HAS_FOUND_INF:
         if tl.load(FoundInf) == 1.0:
@@ -252,6 +283,9 @@ def _fused_adamw_kernel(
         HAS_GRAD_SCALE,
         HAS_FOUND_INF,
         BLOCK_SIZE,
+        NO_OTHER,
+        FAST_MATH,
+        HOST_BC,
     )
 
 
@@ -540,7 +574,7 @@ class _AdamwHcuLauncher:
 
 
 @functools.lru_cache(maxsize=256)
-def _adamw_flat_kernel(count, branching, double=None, wide=False):
+def _adamw_flat_kernel(count, branching, double=None, wide=False, extended=False):
     """Cache kernels by arity and control flow, never by tensors or addresses."""
     integer_addresses = runtime.device.vendor_name == "hygon"
     if integer_addresses and double is None:
@@ -559,7 +593,7 @@ def _adamw_flat_kernel(count, branching, double=None, wide=False):
         "weight_decay",
         "eps",
     )
-    flags = (
+    flags = [
         "DOUBLE",
         "TENSOR_LR",
         "AMSGRAD",
@@ -567,7 +601,12 @@ def _adamw_flat_kernel(count, branching, double=None, wide=False):
         "HAS_GRAD_SCALE",
         "HAS_FOUND_INF",
         "BLOCK_SIZE",
-    )
+    ]
+    if extended:
+        # Optional constexprs requested by a backend policy; other vendors keep
+        # the original launch ABI.
+        flags += ["NO_OTHER", "FAST_MATH", "HOST_BC"]
+    flags = tuple(flags)
     pointers = [f"{group}{i}" for group in pointer_groups for i in range(count)]
     sizes = [f"N{i}" for i in range(count)]
     starts = [f"Start{i}" for i in range(count)]
@@ -731,7 +770,18 @@ def _fused_adamw_run(
     maximize,
     grad_scale,
     found_inf,
+    policy=None,
 ):
+    """Run fused AdamW; an optional backend policy may select launch options.
+
+    The policy, when supplied by a vendor override, provides:
+      * ``batch_size``: maximum tensors per flat launch,
+      * ``block_cap(double)``: maximum tile width,
+      * ``prepare_scalars(state_steps, active, numels, scalars, beta1, beta2,
+        dtype, double)`` -> ``(launch_flags, launch_scalars)``,
+      * ``adjust_block_size(block_size, sizes)`` -> tile width,
+      * ``launch_table(...)`` -> True when the batch was launched.
+    """
     groups = (
         ("params", params),
         ("grads", grads),
@@ -1001,6 +1051,22 @@ def _fused_adamw_run(
         if vendor == "ascend"
         else 512 if vendor == "nvidia" and not double else 1024
     )
+    launch_flags = {}
+    launch_scalars = scalars
+    if policy is not None:
+        batch_size = policy.batch_size
+        block_cap = policy.block_cap(double)
+        launch_flags, launch_scalars = policy.prepare_scalars(
+            state_steps,
+            active,
+            numels,
+            scalars,
+            beta1,
+            beta2,
+            dtype,
+            double,
+        )
+    extended_flags = bool(launch_flags)
     integer_addresses = vendor == "hygon"
     if integer_addresses:
         tl_dtypes = {
@@ -1036,10 +1102,33 @@ def _fused_adamw_run(
                 for addresses in address_groups
             )
     with runtime.torch_device_fn.device(device):
+        if policy is not None and policy.launch_table(
+            params,
+            grads,
+            exp_avgs,
+            exp_avg_sqs,
+            max_exp_avg_sqs,
+            state_steps,
+            active,
+            numels,
+            amsgrad,
+            maximize,
+            grad_scale,
+            found_inf,
+            lr if tensor_lr else None,
+            scalars,
+            dtype,
+            state_dtype,
+            tensor_lr,
+            device,
+        ):
+            return None
         for first in range(0, len(active), batch_size):
             indices = active[first : first + batch_size]
             sizes = tuple(numels[first : first + batch_size])
             block_size = min(block_cap, max(128, 1 << (max(sizes) - 1).bit_length()))
+            if policy is not None:
+                block_size = policy.adjust_block_size(block_size, sizes)
             starts = []
             blocks = 0
             for n in sizes:
@@ -1058,7 +1147,9 @@ def _fused_adamw_run(
                 tensors = tuple(group[indices[0]] for group in operands)
                 metadata = (sizes[0],)
             else:
-                kernel = _adamw_flat_kernel(len(indices), vendor == "ascend")
+                kernel = _adamw_flat_kernel(
+                    len(indices), vendor == "ascend", extended=extended_flags
+                )
                 if contiguous_metadata:
                     tensors = tuple(
                         itertools.chain.from_iterable(
@@ -1117,7 +1208,7 @@ def _fused_adamw_run(
                     grad_scale,
                     found_inf,
                     *metadata,
-                    *scalars,
+                    *launch_scalars,
                     DOUBLE=double,
                     TENSOR_LR=tensor_lr,
                     AMSGRAD=amsgrad,
@@ -1126,6 +1217,7 @@ def _fused_adamw_run(
                     HAS_FOUND_INF=found_inf is not None,
                     BLOCK_SIZE=block_size,
                     enable_fp_fusion=False,
+                    **launch_flags,
                 )
     return None
 
