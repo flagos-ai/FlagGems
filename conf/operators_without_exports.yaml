@@ -5,8 +5,6 @@
 - add_relu
 - addmm_activation
 - addmm_activation_out
-- addmm_out_vector_bias
-- addmm_vector_bias
 - amp_foreach_non_finite_check_and_unscale_
 - amp_update_scale_
 - arange_start_step
@@ -15,7 +13,6 @@
 - assert_async
 - atanh_backward
 - atanh_backward_
-- baddbmm_backward
 - batch_norm_impl_index_backward
 - batch_norm_with_update
 - batch_norm_with_update_functional
@@ -181,7 +178,6 @@
 - norm_backward
 - normal_backward
 - normal_backward_
-- normal_float_float_
 - ormqr_backward
 - pack_padded_sequence
 - pad_circular
@@ -284,7 +280,6 @@
 - trilinear_out
 - underscore_linalg_det
 - underscore_sobol_engine_scramble_
-- unique2
 - unsafe_masked_index_put_accumulate
 - upsample_bicubic2d_aa
 - upsample_bicubic2d_aa_backward

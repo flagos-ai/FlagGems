@@ -86,6 +86,45 @@ def test_baddbmm_backward(dtype, shape, strided, scalars):
     )
 
 
+@pytest.mark.baddbmm_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("shape", [(2, 17, 31, 23), (3, 64, 64, 32)])
+@pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.parametrize("scalars", [(0.25, 0.5), (1.0, 0.0)])
+@pytest.mark.parametrize("bias_shape", ["column", "scalar"])
+def test_baddbmm_backward_call(dtype, shape, strided, scalars, bias_shape):
+    """The exported function returns the three gradients of the autograd path."""
+    batch, m, k, n = shape
+
+    def tensor(shape):
+        x = (
+            torch.randn((*shape, 2), device=flag_gems.device, dtype=dtype)[..., 1]
+            if strided
+            else torch.randn(shape, device=flag_gems.device, dtype=dtype)
+        )
+        return x.detach().requires_grad_()
+
+    bias = tensor((n,) if bias_shape == "column" else ())
+    inputs = [bias, tensor((batch, m, k)), tensor((batch, k, n))]
+    kwargs = {"alpha": scalars[0], "beta": scalars[1]}
+    output = flag_gems.baddbmm(*inputs, **kwargs)
+    grad = torch.randn((*output.shape, 2), device=flag_gems.device, dtype=dtype)[..., 1]
+
+    expected = torch.autograd.grad(output, inputs, grad)
+    actual = flag_gems.baddbmm_backward(grad, *inputs, **kwargs)
+
+    for got, want, source in zip(actual, expected, inputs):
+        assert got.shape == source.shape
+        assert got.dtype == source.dtype
+        utils.gems_assert_close(
+            got,
+            utils.to_reference(want),
+            dtype,
+            reduce_dim=max(1, batch * m, m, n, k),
+            equal_nan=True,
+        )
+
+
 @pytest.fixture(autouse=True)
 def _ieee_matmul_reference():
     previous = torch.backends.cuda.matmul.allow_tf32

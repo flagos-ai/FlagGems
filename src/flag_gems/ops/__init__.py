@@ -652,7 +652,7 @@ from flag_gems.ops.attention import (  # noqa: F401
 from flag_gems.ops.avg_pool1d import avg_pool1d
 from flag_gems.ops.avg_pool2d import avg_pool2d, avg_pool2d_backward
 from flag_gems.ops.avg_pool3d import avg_pool3d, avg_pool3d_backward
-from flag_gems.ops.baddbmm import baddbmm, baddbmm_out
+from flag_gems.ops.baddbmm import baddbmm, baddbmm_backward, baddbmm_out
 from flag_gems.ops.baddbmm_ import baddbmm_
 from flag_gems.ops.bartlett_window import bartlett_window
 from flag_gems.ops.batch_norm import batch_norm, batch_norm_backward
@@ -2028,6 +2028,8 @@ from flag_gems.ops.zeros import zero_, zeros
 from flag_gems.ops.zeros_like import zeros_like
 
 # Keep the operator IDs and the ATen overload names bound to the same kernels.
+addmm_out_vector_bias = addmm_out
+addmm_vector_bias = addmm
 foreach_acos = _foreach_acos
 foreach_add_tensor = _foreach_add_Tensor
 foreach_add_tensor_ = _foreach_add__Tensor
@@ -2047,6 +2049,8 @@ foreach_zero_ = _foreach_zero_
 fused_adamw_ = _fused_adamw_
 fused_adamw__tensor_lr = _fused_adamw__tensor_lr
 fused_sgd_ = _fused_sgd_
+normal_float_float_ = normal_
+unique2 = _unique2
 
 __all__ = [
     "__iand___scalar",
@@ -2503,6 +2507,8 @@ __all__ = [
     "addmm_dtype",
     "addmm_dtype_out",
     "addmm_out",
+    "addmm_out_vector_bias",
+    "addmm_vector_bias",
     "addmv",
     "addmv_",
     "addmv_backward",
@@ -2588,6 +2594,7 @@ __all__ = [
     "avg_pool3d_backward",
     "baddbmm",
     "baddbmm_",
+    "baddbmm_backward",
     "baddbmm_out",
     "bartlett_window",
     "batch_norm",
@@ -3456,6 +3463,7 @@ __all__ = [
     "norm_scalar",
     "norm_scalaropt_dim",
     "normal_",
+    "normal_float_float_",
     "normal_float_tensor",
     "normal_functional",
     "normal_tensor_float",
@@ -3944,6 +3952,7 @@ __all__ = [
     "uniform",
     "uniform_",
     "uniform_backward",
+    "unique2",
     "unique_consecutive",
     "unique_dim",
     "unique_dim_consecutive",
