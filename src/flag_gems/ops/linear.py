@@ -297,6 +297,23 @@ def _transpose_weight(weight):
     return out
 
 
+def _validate_linear_inputs(input, weight, bias):
+    """Check the shared linear host contract before shape arithmetic or launch."""
+    if input.ndim < 1 or weight.ndim != 2:
+        raise RuntimeError("linear expects an input of rank >= 1 and a matrix weight")
+    if input.dtype != weight.dtype or input.device != weight.device:
+        raise RuntimeError(
+            "linear input and weight must have the same dtype and device"
+        )
+    if bias is not None and (bias.dtype != input.dtype or bias.device != input.device):
+        raise RuntimeError("linear bias must have the input dtype and device")
+    K = input.shape[-1]
+    if weight.shape[1] != K:
+        raise RuntimeError(f"weight {tuple(weight.shape)} is not an (N, {K}) matrix")
+    N = weight.shape[0]
+    return K, N
+
+
 def _linear_bias_shape(bias, input, N):
     """Broadcast target selected by native linear for this input and bias."""
     if bias.ndim <= 1:
@@ -452,18 +469,7 @@ def linear(input, weight, bias=None):
     """
     logger.debug("GEMS LINEAR")
 
-    if input.ndim < 1 or weight.ndim != 2:
-        raise RuntimeError("linear expects an input of rank >= 1 and a matrix weight")
-    if input.dtype != weight.dtype or input.device != weight.device:
-        raise RuntimeError(
-            "linear input and weight must have the same dtype and device"
-        )
-    if bias is not None and (bias.dtype != input.dtype or bias.device != input.device):
-        raise RuntimeError("linear bias must have the input dtype and device")
-    K = input.shape[-1]
-    if weight.shape[1] != K:
-        raise RuntimeError(f"weight {tuple(weight.shape)} is not an (N, {K}) matrix")
-    N = weight.shape[0]
+    K, N = _validate_linear_inputs(input, weight, bias)
     bias = _prepare_linear_bias(bias, input, N)
     if input.dim() == 1:
         input = input.unsqueeze(0)

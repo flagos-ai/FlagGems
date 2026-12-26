@@ -87,6 +87,10 @@ def repeat(inp, sizes):
     once and writes it to 2 or 3 staggered output offsets.  Complex
     repeat patterns fall back to the generic code-generated kernel.
     """
+    if inp.ndim == 0 and len(sizes) == 0:
+        from flag_gems.ops.repeat import repeat as common_repeat
+
+        return common_repeat(inp, sizes)
     from flag_gems.ops.repeat import _repeat_func
 
     logger.debug("GEMS_METAX REPEAT")
