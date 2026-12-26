@@ -21,6 +21,10 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+# PR CI selects ops/to.py by its stem; per-op runs use the individual
+# to_copy and to_copy_backward markers below.
+pytestmark = pytest.mark.to
+
 _NVIDIA_ONLY = pytest.mark.skipif(
     (flag_gems.vendor_name != "nvidia" or flag_gems.device != "cuda")
     and flag_gems.vendor_name != "enflame",
@@ -189,21 +193,19 @@ def test_to_copy_dtype_cast(shape, target_dtype):
     "memory_format",
     [torch.preserve_format, torch.contiguous_format],
 )
-def test_to_copy_preserve_strides(memory_format):
+@pytest.mark.parametrize("step", [1, 2])
+def test_to_copy_preserve_strides(memory_format, step):
     base = torch.randn((8, 16), dtype=torch.float32, device=flag_gems.device)
-    x = base.transpose(0, 1)[::2]
-    ref_x = utils.to_reference(x)
-    ref_out = torch.ops.aten._to_copy(
-        ref_x,
-        dtype=ref_x.dtype,
-        memory_format=memory_format,
-    )
-    res_out = flag_gems.to_copy(
-        x,
-        dtype=x.dtype,
-        memory_format=memory_format,
-    )
-    utils.gems_assert_equal(res_out, ref_out)
+    x = base.transpose(0, 1)[::step]
+    # torch-npu 2.10 can return x for a same-dtype call without a device.
+    # Compare fresh allocations on the same backend before any CPU transfer.
+    kwargs = dict(dtype=x.dtype, device=x.device, memory_format=memory_format)
+    ref_out = torch.ops.aten._to_copy(x, **kwargs)
+    res_out = flag_gems.to_copy(x, **kwargs)
+    assert not torch._C._is_alias_of(ref_out, x)
+    assert not torch._C._is_alias_of(res_out, x)
+    assert res_out.device == x.device
+    utils.gems_assert_equal(res_out, utils.to_reference(ref_out))
     if memory_format is torch.preserve_format:
         assert res_out.stride() == ref_out.stride()
     else:
@@ -309,6 +311,26 @@ def test_to_copy_float_to_uint8(shape, src_dtype):
     ref_out = torch.ops.aten._to_copy(ref_x, dtype=torch.uint8)
     res_out = flag_gems.to_copy(x, dtype=torch.uint8)
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.to_copy
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia", reason="Out-of-range casts are backend-dependent"
+)
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.int8, torch.int16])
+@pytest.mark.parametrize("negative", [False, True])
+def test_to_copy_float_to_narrow_int(dtype, negative):
+    x = torch.tensor(
+        [[-32769.5, -129.25, -1.5, 0.75], [128.75, 256.5, 32768.0, 2**31 + 17.5]],
+        dtype=torch.float64,
+        device=flag_gems.device,
+    ).T
+    if negative:
+        x = torch._neg_view(x)
+    ref = torch.ops.aten._to_copy(x, dtype=dtype)
+    out = flag_gems.to_copy(x, dtype=dtype)
+    assert out.stride() == ref.stride()
+    utils.gems_assert_equal(out, utils.to_reference(ref))
 
 
 @pytest.mark.to_copy

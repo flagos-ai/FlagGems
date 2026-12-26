@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.copy import _NARROW_INT_DTYPES, _copy_to_narrow_int_kernel
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic
 
@@ -139,6 +140,10 @@ def _to_copy_same_device(x, target_dtype, target_device, target_memory_format):
     else:
         out = torch.empty_like(x, memory_format=target_memory_format, **empty_kwargs)
 
+    if x.dtype.is_floating_point and target_dtype in _NARROW_INT_DTYPES:
+        return _copy_to_narrow_int_kernel(
+            x, target_dtype == torch.uint8, x.is_neg(), out0=out
+        )
     return _to_copy_func(x, out0=out)
 
 

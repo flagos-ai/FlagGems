@@ -388,6 +388,20 @@ def test_copy_inplace_mixed_dtype_triton(src_dtype, dst_dtype):
     utils.gems_assert_equal(res_dst, ref_dst)
 
 
+@pytest.mark.copy_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia", reason="Out-of-range casts are backend-dependent"
+)
+def test_copy_inplace_float_to_uint8_beyond_int32():
+    src = torch.tensor(
+        [2**31 + 17.5, -(2**31) - 3.5], dtype=torch.float64, device=flag_gems.device
+    )
+    dst = torch.empty((2, 3), dtype=torch.uint8, device=src.device).T
+    ref = torch.empty_like(dst).copy_(src)
+    assert flag_gems.copy_(dst, src) is dst
+    utils.gems_assert_equal(dst, utils.to_reference(ref))
+
+
 @pytest.mark.copy
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize(

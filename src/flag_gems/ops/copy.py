@@ -56,12 +56,20 @@ def _copy_to_bool_kernel(src):
     return src != 0
 
 
-@pointwise_dynamic(is_tensor=[True], promotion_methods=[(0, "DEFAULT")])
+@pointwise_dynamic(
+    is_tensor=[True, False, False],
+    dtypes=[None, tl.constexpr, tl.constexpr],
+    promotion_methods=[(0, "DEFAULT")],
+)
 @triton.jit
-def _copy_to_narrow_int_kernel(src):
-    # PyTorch narrows from int32 (32768 -> int16 is -32768, -1.0 -> uint8 is
-    # 255); a direct float store saturates at the narrow width instead.
-    return src.to(tl.int32)
+def _copy_to_narrow_int_kernel(src, TO_UINT8: tl.constexpr, NEGATE: tl.constexpr):
+    if src.dtype.primitive_bitwidth < 32:
+        src = src.to(tl.float32)
+    if NEGATE:
+        src = -src
+    # Direct float stores saturate. ATen narrows via int32 for signed types
+    # but via int64 for uint8 (c10/util/TypeCast.h).
+    return src.to(tl.int64 if TO_UINT8 else tl.int32)
 
 
 @triton.jit
@@ -329,7 +337,9 @@ def copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
     if dst.dtype == torch.bool and src.dtype != torch.bool:
         kernel = _copy_to_bool_kernel
     elif src.dtype.is_floating_point and dst.dtype in _NARROW_INT_DTYPES:
-        kernel = _copy_to_narrow_int_kernel
+        overload = _copy_to_narrow_int_kernel.instantiate(expanded_src.ndim)
+        overload(expanded_src, dst.dtype == torch.uint8, False, out0=dst)
+        return dst
     else:
         kernel = _copy_kernel
     overload = kernel.instantiate(expanded_src.ndim)
