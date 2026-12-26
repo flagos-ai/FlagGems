@@ -358,8 +358,8 @@ def layer_norm(
         if isinstance(normalized_shape, int)
         else tuple(normalized_shape)
     )
-    if not normalized_shape or any(size <= 0 for size in normalized_shape):
-        raise ValueError("normalized_shape must contain positive dimensions")
+    if not normalized_shape or any(size < 0 for size in normalized_shape):
+        raise ValueError("normalized_shape must contain nonnegative dimensions")
     if tuple(input.shape[-len(normalized_shape) :]) != normalized_shape:
         raise ValueError("normalized_shape must match the trailing input dimensions")
     if input.device.type != "cuda":
@@ -379,6 +379,11 @@ def layer_norm(
         ):
             raise ValueError("affine dtype must match input or be FP32 for half input")
     width = math.prod(normalized_shape)
+    if width == 0:
+        from flag_gems.ops.layernorm import layer_norm as generic_forward
+
+        return generic_forward(input, normalized_shape, weight, bias, eps)
+
     rows = input.numel() // width
     output = torch.empty(input.shape, dtype=input.dtype, device=input.device)
     # ATen keeps mean/rstd in the accumulation dtype (float32 for fp16/bfloat16),

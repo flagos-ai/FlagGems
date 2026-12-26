@@ -504,8 +504,11 @@ def layer_norm_backward_kernel_middle_n(
 
 def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     logger.debug("GEMS_CAMBRICON LAYER_NORM")
-    # dim = x.ndim - len(normalized_shape)
-    # M = math.prod(x.shape[:dim])
+    if input.numel() == 0:
+        from flag_gems.ops.layernorm import layer_norm as generic_forward
+
+        return generic_forward(input, normalized_shape, weight, bias, eps)
+
     N = math.prod(normalized_shape)
     M = input.numel() // N
     input = input.contiguous()

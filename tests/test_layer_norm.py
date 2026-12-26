@@ -1003,6 +1003,38 @@ def test_operator_contract_layer_norm_fp64(width):
         )
 
 
+@pytest.mark.layer_norm
+@pytest.mark.parametrize(
+    "shape,norm",
+    [((2, 0), (0,)), ((0, 5), (5,)), ((2, 0, 3), (0, 3)), ((0, 0), (0,))],
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_layer_norm_direct_empty_statistics(shape, norm, dtype):
+    x = torch.empty(shape, dtype=dtype)
+    weight = torch.ones(norm, dtype=dtype)
+    y, mean, rstd = torch.ops.aten.native_layer_norm(x, norm, weight, None, 1e-5)
+    # Direct vendor overrides can differ from the registered native wrapper.
+    stats_dtype = (
+        dtype
+        if flag_gems.vendor_name in ("ascend", "enflame", "kunlunxin", "sunrise")
+        else torch.float32
+    )
+    if flag_gems.vendor_name != "evas":
+        mean, rstd = mean.flatten(), rstd.flatten()
+    expected = y, mean.to(stats_dtype), rstd.to(stats_dtype)
+    device_x = x.to(flag_gems.device)
+    device_weight = weight.to(flag_gems.device)
+    specs = [norm]
+    if flag_gems.vendor_name == "metax" and len(norm) == 1:
+        specs.append(norm[0])
+    for spec in specs:
+        actual = flag_gems.layer_norm(device_x, spec, device_weight, None, 1e-5)
+        assert len(actual) == 3
+        for got, ref in zip(actual, expected):
+            assert got.device == device_x.device and got.dtype == ref.dtype
+            utils.gems_assert_equal(got.cpu(), ref, equal_nan=True)
+
+
 @pytest.mark.native_layer_norm
 @pytest.mark.parametrize(
     "shape,norm", [((2, 0), (0,)), ((0, 3), (3,)), ((2, 0, 3), (0, 3))]
