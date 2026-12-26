@@ -1025,12 +1025,36 @@ def op_marker(op):
     return stripped
 
 
+def _target_files(file_map, marker, rel_dir):
+    """Return pytest file args for ``marker`` relative to the run cwd.
+
+    ``file_map`` maps marker -> absolute-ish paths (relative to the repo root,
+    e.g. ``tests/test_add.py``). ``rel_dir`` is the directory pytest is invoked
+    from (``tests`` or ``benchmark``). Returns an empty list when the marker has
+    no recorded file, so callers fall back to a full-suite ``-m`` selection.
+    """
+    files = file_map.get(marker) if file_map else None
+    if not files:
+        return []
+    out = set()
+    for f in files:
+        try:
+            out.add(os.path.relpath(f, rel_dir))
+        except ValueError:
+            out.add(f)
+    return sorted(out)
+
+
 def run_accuracy_q(gpu_id, op):
     """Run accuracy test for one op. Returns result dict."""
     env = get_env(str(gpu_id))
 
     marker = op_marker(op)
-    base = f'pytest -m "{marker}" --record json --output accuracy_{op}.json'
+    # Restrict collection to just the files that declare this marker. Otherwise
+    # every op re-collects the whole suite (~200k items, ~60s per subprocess).
+    targets = _target_files(getattr(CFG, "accuracy_files", {}), marker, "tests")
+    files_arg = (" " + " ".join(shlex.quote(t) for t in targets)) if targets else ""
+    base = f'pytest{files_arg} -m "{marker}" --record json --output accuracy_{op}.json'
     if op not in CFG.skip_cpu_tests:
         base += " --ref cpu"
     if CFG.quick:
@@ -1099,8 +1123,12 @@ def run_benchmark_q(gpu_id, op):
 
     dur = time.time()
     marker = op_marker(op)
+    # Restrict collection to just the files that declare this marker (see
+    # run_accuracy_q). Falls back to full-suite selection when unknown.
+    targets = _target_files(getattr(CFG, "benchmark_files", {}), marker, "benchmark")
+    files_arg = (" " + " ".join(shlex.quote(t) for t in targets)) if targets else ""
     cmd = (
-        f'pytest -m "{marker}" --level core --record json '
+        f"pytest{files_arg} -m \"{marker}\" --level core --record json "
         f"--output benchmark_{op}.json --continue-on-collection-errors"
     )
     if getattr(CFG, "base_data", None):
@@ -1469,26 +1497,41 @@ def get_ops_to_test():
 
 
 def _parse_marks_file(marks_file):
+    """Parse a --collect-marks YAML report.
+
+    Returns ``(marks, mark_to_files)`` where ``marks`` is the set of all
+    operator markers and ``mark_to_files`` maps each marker to the set of test
+    files (paths relative to the repo root) that declare it. The file mapping
+    lets each operator run be restricted to just the files that contain its
+    marker, instead of re-collecting the entire test suite (~200k items, ~60s)
+    for every single operator.
+    """
     marks = set()
+    mark_to_files = {}
     try:
         with open(marks_file, "r") as f:
             data = yaml.safe_load(f)
         if data:
             for item in data:
+                fpath = item.get("file")
                 for mark in item.get("marks", []):
                     marks.add(mark)
+                    if fpath:
+                        mark_to_files.setdefault(mark, set()).add(fpath)
     except Exception as e:
         pwarn(f"Failed to read or parse marks file {marks_file}: {e}")
-    return marks
+    return marks, mark_to_files
 
 
 def collect_marks(ops):
     if len(ops) <= 10:
         pinfo(f"Only {len(ops)} operators requested, skipping mark collection")
-        return set(ops), set(ops)
+        return set(ops), set(ops), {}, {}
 
     accuracy_marks = set()
     benchmark_marks = set()
+    accuracy_files = {}
+    benchmark_files = {}
 
     with tempfile.TemporaryDirectory() as tmpdir:
         acc_file = os.path.join(tmpdir, "accuracy_marks.yaml")
@@ -1507,7 +1550,7 @@ def collect_marks(ops):
             stderr=subprocess.DEVNULL,
         )
         if os.path.exists(acc_file):
-            accuracy_marks = _parse_marks_file(acc_file)
+            accuracy_marks, accuracy_files = _parse_marks_file(acc_file)
             if accuracy_marks:
                 pinfo(f"Found accuracy tests for {len(accuracy_marks)} operators")
             else:
@@ -1532,7 +1575,7 @@ def collect_marks(ops):
             stderr=subprocess.DEVNULL,
         )
         if os.path.exists(bench_file):
-            benchmark_marks = _parse_marks_file(bench_file)
+            benchmark_marks, benchmark_files = _parse_marks_file(bench_file)
             if benchmark_marks:
                 pinfo(f"Found benchmark tests for {len(benchmark_marks)} operators")
             else:
@@ -1545,7 +1588,7 @@ def collect_marks(ops):
     # Ensure all requested ops are included even if mark collection missed them
     accuracy_marks.update(ops)
     benchmark_marks.update(ops)
-    return accuracy_marks, benchmark_marks
+    return accuracy_marks, benchmark_marks, accuracy_files, benchmark_files
 
 
 def main():
@@ -1708,7 +1751,12 @@ def main():
         sys.exit(1)
     pinfo(f"Testing {op_count} operators ...")
 
-    CFG.accuracy_marks, CFG.benchmark_marks = collect_marks(ops)
+    (
+        CFG.accuracy_marks,
+        CFG.benchmark_marks,
+        CFG.accuracy_files,
+        CFG.benchmark_files,
+    ) = collect_marks(ops)
 
     CFG.ops = ops
 
