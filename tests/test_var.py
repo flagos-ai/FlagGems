@@ -208,7 +208,10 @@ def _make_correction_input(shape, values, dtype):
 def test_var_correction_ge_n_full(shape, values, keepdim, dtype, caplog):
     numel = math.prod(shape)
     inp = _make_correction_input(shape, values, dtype)
-    ref_inp = utils.to_reference(inp)
+    # torch_npu's torch.var returns inf instead of nan for constant inputs at
+    # non-positive DoF (0/0); use CPU as the independent reference on Ascend.
+    use_cpu_ref = flag_gems.vendor_name == "ascend"
+    ref_inp = inp.cpu() if use_cpu_ref else utils.to_reference(inp)
 
     for correction in (-1.0, numel, numel + 0.5, numel + 1):
         ref_out = torch.var(ref_inp, correction=correction, keepdim=keepdim)
@@ -219,7 +222,12 @@ def test_var_correction_ge_n_full(shape, values, keepdim, dtype, caplog):
         assert f"{utils.gems_log_prefix(flag_gems.var)} VAR" in caplog.text
         assert res_out.shape == ref_out.shape
         assert res_out.dtype == ref_out.dtype
-        utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+        utils.gems_assert_close(
+            res_out.cpu() if use_cpu_ref else res_out,
+            ref_out,
+            dtype,
+            equal_nan=True,
+        )
 
 
 @pytest.mark.var
@@ -253,7 +261,8 @@ def test_var_correction_ge_n_full(shape, values, keepdim, dtype, caplog):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_var_correction_ge_n_dim(shape, dim, values, keepdim, dtype, caplog):
     inp = _make_correction_input(shape, values, dtype)
-    ref_inp = utils.to_reference(inp)
+    use_cpu_ref = flag_gems.vendor_name == "ascend"
+    ref_inp = inp.cpu() if use_cpu_ref else utils.to_reference(inp)
     reduction_size = math.prod(shape[d] for d in dim)
 
     for correction in (-1.0, reduction_size, reduction_size + 0.5, reduction_size + 1):
@@ -267,7 +276,12 @@ def test_var_correction_ge_n_dim(shape, dim, values, keepdim, dtype, caplog):
         assert f"{utils.gems_log_prefix(flag_gems.var)} VAR" in caplog.text
         assert res_out.shape == ref_out.shape
         assert res_out.dtype == ref_out.dtype
-        utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+        utils.gems_assert_close(
+            res_out.cpu() if use_cpu_ref else res_out,
+            ref_out,
+            dtype,
+            equal_nan=True,
+        )
 
 
 @pytest.mark.var
@@ -285,7 +299,8 @@ def test_var_correction_ge_n_noncontiguous(dim, keepdim, dtype, caplog):
     )
     inp = base.t()
     assert not inp.is_contiguous()
-    ref_inp = utils.to_reference(inp)
+    use_cpu_ref = flag_gems.vendor_name == "ascend"
+    ref_inp = inp.cpu() if use_cpu_ref else utils.to_reference(inp)
     reduction_size = inp.shape[dim[0]]
 
     for correction in (-1.0, reduction_size, reduction_size + 0.5, reduction_size + 1):
@@ -299,7 +314,12 @@ def test_var_correction_ge_n_noncontiguous(dim, keepdim, dtype, caplog):
         assert f"{utils.gems_log_prefix(flag_gems.var)} VAR" in caplog.text
         assert res_out.shape == ref_out.shape
         assert res_out.dtype == ref_out.dtype
-        utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+        utils.gems_assert_close(
+            res_out.cpu() if use_cpu_ref else res_out,
+            ref_out,
+            dtype,
+            equal_nan=True,
+        )
 
 
 @pytest.mark.var
@@ -309,7 +329,8 @@ def test_var_correction_ge_n_noncontiguous(dim, keepdim, dtype, caplog):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_var_correction_ge_n_0d(dtype, caplog):
     inp = torch.tensor(3.0, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp)
+    use_cpu_ref = flag_gems.vendor_name == "ascend"
+    ref_inp = inp.cpu() if use_cpu_ref else utils.to_reference(inp)
 
     for correction in (-1.0, 1, 1.5, 2):
         ref_out = torch.var(ref_inp, correction=correction)
@@ -320,4 +341,9 @@ def test_var_correction_ge_n_0d(dtype, caplog):
         assert f"{utils.gems_log_prefix(flag_gems.var)} VAR" in caplog.text
         assert res_out.shape == ref_out.shape
         assert res_out.dtype == ref_out.dtype
-        utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+        utils.gems_assert_close(
+            res_out.cpu() if use_cpu_ref else res_out,
+            ref_out,
+            dtype,
+            equal_nan=True,
+        )
