@@ -66,6 +66,22 @@ _SPARSE_MASK_VALUE_RANGE_CASES = [
 ]
 
 
+def _ref(inp):
+    """Reference operand for this file.
+
+    Kunlunxin eager has no kernel for several native sparse cases (sparse-COO
+    ``self``, multi-dimensional int16, and the sparse-view autograd engine), so
+    the native device reference cannot execute them.  There, use the same CPU
+    same-interface reference that master's ``--ref cpu`` switch supplies; the
+    candidate still executes on ``flag_gems.device`` and every assertion is
+    kept.  Other backends keep the original reference path.
+    """
+    ref = tu.to_reference(inp)
+    if flag_gems.vendor_name == "kunlunxin":
+        ref = ref.cpu()
+    return ref
+
+
 def _make_mask(shape, density=0.5):
     # Keep values above the threshold, then convert the bool mask to coalesced COO.
     return (torch.rand(shape, device=flag_gems.device) > density).to_sparse()
@@ -87,9 +103,9 @@ def test_sparse_mask_value_ranges(shape, value_range, dtype):
     numel = math.prod(shape)
     keep_threshold = 0.5 if numel <= 4096 else 0.9
     inp = tu.make_input(dtype, shape, value_range)
-    ref_inp = tu.to_reference(inp)
+    ref_inp = _ref(inp)
     mask = _make_mask(shape, density=keep_threshold)
-    ref_mask = tu.to_reference(mask)
+    ref_mask = _ref(mask)
 
     ref_out = torch.ops.aten.sparse_mask(ref_inp, ref_mask)
     res_out = flag_gems.sparse_mask(inp, mask)
@@ -109,8 +125,8 @@ def test_sparse_mask_sparse_self(shape, dtype):
     dense = tu.make_input(dtype, shape, ["-1", "1"])
     inp = dense.to_sparse()
     mask = _make_mask(shape)
-    ref_inp = tu.to_reference(inp)
-    ref_mask = tu.to_reference(mask)
+    ref_inp = _ref(inp)
+    ref_mask = _ref(mask)
 
     ref_out = torch.ops.aten.sparse_mask(ref_inp, ref_mask)
     res_out = flag_gems.sparse_mask(inp, mask)
@@ -123,12 +139,12 @@ def test_sparse_mask_sparse_self(shape, dtype):
 @pytest.mark.parametrize("dtype", _SPARSE_MASK_DTYPES)
 def test_sparse_mask_non_contiguous(base_shape, shape, dtype):
     base = tu.make_input(dtype, base_shape, ["-1", "1"])
-    ref_base = tu.to_reference(base)
+    ref_base = _ref(base)
     inp = base[..., ::2]
     ref_inp = ref_base[..., ::2]
     assert not inp.is_contiguous()
     mask = _make_mask(shape)
-    ref_mask = tu.to_reference(mask)
+    ref_mask = _ref(mask)
 
     ref_out = torch.ops.aten.sparse_mask(ref_inp, ref_mask)
     res_out = flag_gems.sparse_mask(inp, mask)
@@ -142,8 +158,8 @@ def test_sparse_mask_non_contiguous(base_shape, shape, dtype):
 def test_sparse_mask_out(shape, dtype):
     inp = tu.make_input(dtype, shape, ["-1", "1"])
     mask = _make_mask(shape)
-    ref_inp = tu.to_reference(inp)
-    ref_mask = tu.to_reference(mask)
+    ref_inp = _ref(inp)
+    ref_mask = _ref(mask)
 
     out = torch.empty_like(mask, dtype=dtype)
     ref_out = torch.empty_like(ref_mask, dtype=dtype)
@@ -172,8 +188,8 @@ def test_sparse_mask_nan_inf(shape, dtype, scenario):
     mask_dense.flatten()[:n] = True
     mask = mask_dense.to_sparse()
 
-    ref_inp = tu.to_reference(inp)
-    ref_mask = tu.to_reference(mask)
+    ref_inp = _ref(inp)
+    ref_mask = _ref(mask)
 
     ref_out = torch.ops.aten.sparse_mask(ref_inp, ref_mask)
     res_out = flag_gems.sparse_mask(inp, mask)
@@ -190,11 +206,18 @@ def test_sparse_mask_backward(shape, dtype):
     dense_grad = tu.make_input(dtype, shape, ["-1", "1"])
     # grad_output for the sparse result: sparse COO with the mask's indices and
     # values zero outside the mask.
-    grad_out = (dense_grad * mask.to_dense()).to_sparse()
+    if flag_gems.vendor_name == "kunlunxin":
+        # Kunlunxin eager has no kernel for sparse COO -> dense.  Build the
+        # equivalent dense mask on CPU and move it back; the candidate and its
+        # gradient still execute on the device and every assertion is kept.
+        mask_dense = mask.cpu().to_dense().to(flag_gems.device)
+    else:
+        mask_dense = mask.to_dense()
+    grad_out = (dense_grad * mask_dense).to_sparse()
 
-    ref_inp = tu.to_reference(inp)
-    ref_mask = tu.to_reference(mask)
-    ref_grad_out = tu.to_reference(grad_out)
+    ref_inp = _ref(inp)
+    ref_mask = _ref(mask)
+    ref_grad_out = _ref(grad_out)
 
     ref_out = torch.ops.aten.sparse_mask(ref_inp, ref_mask)
     ref_in_grad = torch.autograd.grad(ref_out, ref_inp, grad_outputs=ref_grad_out)[0]
@@ -209,13 +232,95 @@ def test_sparse_mask_backward(shape, dtype):
 
 
 @pytest.mark.sparse_mask
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin sparse_mask backward aligns COO gradients by coordinate",
+)
+def test_sparse_mask_backward_subset_grad():
+    shape = (8,)
+    dtype = torch.float32
+    mask = torch.sparse_coo_tensor(
+        torch.tensor([[0, 2, 5]], dtype=torch.int64, device=flag_gems.device),
+        torch.ones(3, dtype=torch.bool, device=flag_gems.device),
+        shape,
+        is_coalesced=True,
+    )
+    # Upstream gradient stores only a strict subset of the mask coordinates.
+    grad_out = torch.sparse_coo_tensor(
+        torch.tensor([[2]], dtype=torch.int64, device=flag_gems.device),
+        torch.tensor([7.0], dtype=dtype, device=flag_gems.device),
+        shape,
+        is_coalesced=True,
+    )
+    inp = tu.make_input(dtype, shape, ["-1", "1"]).requires_grad_()
+
+    ref_inp = _ref(inp)
+    ref_mask = _ref(mask)
+    ref_grad_out = _ref(grad_out)
+    ref_out = torch.ops.aten.sparse_mask(ref_inp, ref_mask)
+    ref_in_grad = torch.autograd.grad(ref_out, ref_inp, grad_outputs=ref_grad_out)[0]
+
+    res_out = flag_gems.sparse_mask(inp, mask)
+    _assert_masked(res_out, ref_out)
+    assert res_out.requires_grad
+    res_in_grad = torch.autograd.grad(res_out, inp, grad_outputs=grad_out)[0]
+    tu.assert_result_close(res_in_grad, ref_in_grad)
+
+
+@pytest.mark.sparse_mask
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin override implements sparse-COO self autograd",
+)
+def test_sparse_mask_backward_subset_grad_sparse_self():
+    shape = (8,)
+    dtype = torch.float32
+    mask = torch.sparse_coo_tensor(
+        torch.tensor([[0, 2, 5]], dtype=torch.int64, device=flag_gems.device),
+        torch.ones(3, dtype=torch.bool, device=flag_gems.device),
+        shape,
+        is_coalesced=True,
+    )
+    # Upstream gradient stores only a strict subset of the mask coordinates.
+    grad_out = torch.sparse_coo_tensor(
+        torch.tensor([[2]], dtype=torch.int64, device=flag_gems.device),
+        torch.tensor([7.0], dtype=dtype, device=flag_gems.device),
+        shape,
+        is_coalesced=True,
+    )
+    inp = torch.sparse_coo_tensor(
+        torch.tensor([[0, 1, 2, 5]], dtype=torch.int64, device=flag_gems.device),
+        torch.tensor([10.0, 20.0, 30.0, 50.0], dtype=dtype, device=flag_gems.device),
+        shape,
+        is_coalesced=True,
+    ).requires_grad_(True)
+
+    ref_inp = _ref(inp)
+    ref_mask = _ref(mask)
+    ref_grad_out = _ref(grad_out)
+    ref_out = torch.ops.aten.sparse_mask(ref_inp, ref_mask)
+    ref_in_grad = torch.autograd.grad(ref_out, ref_inp, grad_outputs=ref_grad_out)[0]
+
+    res_out = flag_gems.sparse_mask(inp, mask)
+    _assert_masked(res_out, ref_out)
+    assert res_out.requires_grad
+    res_in_grad = torch.autograd.grad(res_out, inp, grad_outputs=grad_out)[0]
+    assert res_in_grad.layout == torch.sparse_coo
+    assert res_in_grad.shape == ref_in_grad.shape
+    assert res_in_grad.device.type == torch.device(flag_gems.device).type
+    res_dense = res_in_grad.cpu().coalesce().to_dense()
+    ref_dense = ref_in_grad.cpu().coalesce().to_dense()
+    tu.assert_result_close(res_dense, ref_dense)
+
+
+@pytest.mark.sparse_mask
 def test_sparse_mask_shape_mismatch():
     self_t = tu.make_input(torch.float32, (4, 5), ["-1", "1"])
     mask = _make_mask((4, 6))
     with pytest.raises(RuntimeError):
         torch.ops.aten.sparse_mask(
-            tu.to_reference(self_t),
-            tu.to_reference(mask),
+            _ref(self_t),
+            _ref(mask),
         )
     with pytest.raises((TypeError, ValueError, RuntimeError)):
         flag_gems.sparse_mask(self_t, mask)
@@ -227,8 +332,8 @@ def test_sparse_mask_rejects_dense_mask():
     dense_mask = torch.rand(4, 5, device=flag_gems.device) > 0.5
     with pytest.raises(RuntimeError):
         torch.ops.aten.sparse_mask(
-            tu.to_reference(self_t),
-            tu.to_reference(dense_mask),
+            _ref(self_t),
+            _ref(dense_mask),
         )
     with pytest.raises((TypeError, ValueError, RuntimeError)):
         flag_gems.sparse_mask(self_t, dense_mask)

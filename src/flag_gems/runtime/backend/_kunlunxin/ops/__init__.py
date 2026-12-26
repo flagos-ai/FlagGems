@@ -1109,6 +1109,7 @@ from .sparse_coo_tensor_with_dims_and_tensors import (  # noqa: F401
     sparse_coo_tensor_with_dims_and_tensors_out,
 )
 from .sparse_csr_prod import sparse_csr_prod, sparse_csr_prod_out  # noqa: F401
+from .sparse_mask import sparse_mask, sparse_mask_out  # noqa: F401
 from .sparse_sampled_addmm import (  # noqa: F401
     sparse_sampled_addmm,
     sparse_sampled_addmm_out,
