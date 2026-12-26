@@ -28,8 +28,8 @@ from flag_gems.utils.layer_norm_backward import (
     legacy_layer_norm_backward,
     prev_multiple_of,
 )
-from flag_gems.utils.normalization_helpers import dense_norm_backward_operand
-from flag_gems.utils.reduction_helpers import contiguous_cast, fill_scalar_
+from flag_gems.utils.normalization_helpers import dense_norm_operand
+from flag_gems.utils.reduction_helpers import fill_scalar_
 
 
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
@@ -719,9 +719,9 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     N = math.prod(normalized_shape)
     M = math.prod(input.shape[: -len(normalized_shape)])
 
-    input = contiguous_cast(input)
-    weight = None if weight is None else contiguous_cast(weight)
-    bias = None if bias is None else contiguous_cast(bias)
+    input = dense_norm_operand(input)
+    weight = dense_norm_operand(weight)
+    bias = dense_norm_operand(bias)
     y = torch.empty_like(input)
 
     # NOTE: ATen keeps these statistics in the accumulation dtype, which is
@@ -811,12 +811,12 @@ def layer_norm_backward(
                 # This backend already uses the dense legacy kernel. Pack its
                 # strided operands with the shared copy provider before the
                 # legacy entry, rather than dispatching native clone.
-                grad_out = dense_norm_backward_operand(grad_out)
-                input = dense_norm_backward_operand(input)
-                mean = dense_norm_backward_operand(mean)
-                rstd = dense_norm_backward_operand(rstd)
-                weight = dense_norm_backward_operand(weight)
-                bias = dense_norm_backward_operand(bias)
+                grad_out = dense_norm_operand(grad_out)
+                input = dense_norm_operand(input)
+                mean = dense_norm_operand(mean)
+                rstd = dense_norm_operand(rstd)
+                weight = dense_norm_operand(weight)
+                bias = dense_norm_operand(bias)
             return legacy_layer_norm_backward(
                 grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
             )

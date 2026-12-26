@@ -91,6 +91,8 @@ def _fused_rms_norm(x, normalized_shape, weight=None, eps=1e-5):
         or weight.shape != x.shape[-1:]
         or weight.dtype != x.dtype
         or weight.device != x.device
+        or x.is_neg()
+        or weight.is_neg()
         or not weight.is_contiguous()
         or (torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad))
     ):

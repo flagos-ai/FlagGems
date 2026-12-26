@@ -1181,3 +1181,57 @@ def test_layer_norm_backward_empty_affine_contract(shape, normalized, dtype, aff
             else:
                 assert got.is_contiguous()
                 utils.gems_assert_equal(got.cpu(), ref)
+
+
+@pytest.mark.layer_norm
+@pytest.mark.native_layer_norm
+@pytest.mark.native_layer_norm_backward
+@pytest.mark.parametrize("operand", ["input", "weight", "bias", "grad", "stats"])
+def test_layer_norm_negative_view(operand):
+    """A contiguous view can retain its lazy sign when passed directly."""
+    rows, width = 3, 17
+    shape = (width,)
+    x = (torch.arange(rows * width).reshape(rows, width) % 19 - 7).float() / 8
+    w = (torch.arange(width).float() + 1) / 16
+    b = (torch.arange(width).float() - 3) / 32
+    dy = (torch.arange(x.numel()).reshape_as(x) % 7 - 2).float() / 16
+
+    def device_value(t, name):
+        if name == operand:
+            result = (-t).to(flag_gems.device)._neg_view()
+            assert result.is_neg() and result.is_contiguous()
+            return result
+        return t.to(flag_gems.device)
+
+    ref_x, ref_w, ref_b = x.double(), w.double(), b.double()
+    ref = torch.ops.aten.native_layer_norm(ref_x, shape, ref_w, ref_b, 1e-5)
+    mask = (True, True, True)
+    grads = torch.ops.aten.native_layer_norm_backward(
+        dy.double(), ref_x, shape, ref[1], ref[2], ref_w, ref_b, mask
+    )
+    inp = device_value(x, "input")
+    weight = device_value(w, "weight")
+    bias = device_value(b, "bias")
+    grad = device_value(dy, "grad")
+    mean = device_value(ref[1].float(), "stats")
+    rstd = device_value(ref[2].float(), "stats")
+    for native, fn in (
+        (False, flag_gems.layer_norm),
+        (True, flag_gems.native_layer_norm),
+    ):
+        actual = fn(inp, shape, weight, bias, 1e-5)
+        assert len(actual) == len(ref)
+        for i, (got, expected) in enumerate(zip(actual, ref)):
+            if i and not native and flag_gems.vendor_name != "evas":
+                expected = expected.flatten()
+            assert got.device == inp.device and got.dtype == x.dtype
+            assert got.shape == expected.shape
+            utils.gems_assert_close(got.cpu(), expected, x.dtype)
+    result = flag_gems.layer_norm_backward(
+        grad, inp, shape, mean, rstd, weight, bias, mask
+    )
+    assert len(result) == len(grads)
+    for got, expected in zip(result, grads):
+        assert got.device == inp.device and got.dtype == x.dtype
+        assert got.shape == expected.shape
+        utils.gems_assert_close(got.cpu(), expected, x.dtype)

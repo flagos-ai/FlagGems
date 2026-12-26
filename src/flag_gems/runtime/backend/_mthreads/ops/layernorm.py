@@ -33,6 +33,7 @@ from flag_gems.utils.layer_norm_backward import (
     layer_norm_backward_kernel,
     weight_bias_backward_kernel,
 )
+from flag_gems.utils.normalization_helpers import resolve_norm_operand
 
 logger = logging.getLogger(__name__)
 
@@ -312,9 +313,9 @@ def _layer_norm_impl(input, normalized_shape, weight, bias, eps, keepdim):
             )
             return result[0], result[1].view(stats_shape), result[2].view(stats_shape)
         return result
-    x = input.contiguous()
-    w = None if weight is None else weight.contiguous()
-    b = None if bias is None else bias.contiguous()
+    x = resolve_norm_operand(input).contiguous()
+    w = None if weight is None else resolve_norm_operand(weight).contiguous()
+    b = None if bias is None else resolve_norm_operand(bias).contiguous()
     m = input.numel() // n
     y = torch.empty_like(x)
     # ATen MUSA exports FP32 statistics for half / BF16 as well as FP32 input.

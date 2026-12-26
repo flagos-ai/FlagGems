@@ -46,12 +46,16 @@ def rms_norm_parameters(x, normalized_shape, weight, eps):
     return normalized_shape, weight, eps
 
 
-def dense_norm_backward_operand(tensor):
-    """Provide the real logical values to a dense, raw-pointer norm kernel."""
+def resolve_norm_operand(tensor):
+    """Raw pointers do not encode a lazy sign, even on a contiguous view."""
+    if tensor is not None and tensor.is_neg():
+        from flag_gems.ops.resolve_neg import resolve_neg
+
+        return resolve_neg(tensor)
+    return tensor
+
+
+def dense_norm_operand(tensor):
     if tensor is None:
         return None
-    if tensor.is_neg():
-        # A contiguous lazy negative view still has the original storage.
-        # Resolve only this semantic view; ordinary dense data is zero-copy.
-        tensor = tensor.resolve_neg()
-    return contiguous_cast(tensor)
+    return contiguous_cast(resolve_norm_operand(tensor))

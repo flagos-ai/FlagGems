@@ -22,7 +22,11 @@ import triton.language as tl
 from flag_gems.ops.rms_norm import rms_norm as default_rms_norm
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils.normalization_helpers import rms_norm_parameters
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+    rms_norm_parameters,
+)
 
 from ..utils.config_utils import MAX_GRID_DIM
 
@@ -516,8 +520,8 @@ class RmsNorm(torch.autograd.Function):
         single_block = triton.next_power_of_2(N) <= MAX_BLOCK_SIZE
         # Row-batch 2-D tile fast path: amortizes the per-row fixed cost of the per-row kernel.
         save_inv_rms = x.requires_grad or weight.requires_grad
-        x = x.contiguous()
-        weight = weight.contiguous()
+        x = resolve_norm_operand(x).contiguous()
+        weight = resolve_norm_operand(weight).contiguous()
         y = torch.empty_like(x)
         inv_rms = (
             torch.empty((M,), device=x.device, dtype=torch.float32)
@@ -624,6 +628,7 @@ class RmsNorm(torch.autograd.Function):
         N = math.prod(normalized_shape)
 
         BLOCK_SIZE = min(triton.next_power_of_2(N), MAX_BLOCK_SIZE)
+        dy = dense_norm_operand(dy)
         x = x.contiguous()
         weight = weight.contiguous()
         dx = torch.empty_like(x)

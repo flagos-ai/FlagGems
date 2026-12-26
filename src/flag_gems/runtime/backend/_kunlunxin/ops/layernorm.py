@@ -8,7 +8,11 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
-from flag_gems.utils.reduction_helpers import contiguous_cast, fill_scalar_
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+)
+from flag_gems.utils.reduction_helpers import fill_scalar_
 
 logger = logging.getLogger(__name__)
 
@@ -899,9 +903,9 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     N = math.prod(normalized_shape)
     M = input.numel() // N if N else math.prod(input.shape[: -len(normalized_shape)])
 
-    input = input.contiguous()
-    weight = None if weight is None else weight.contiguous()
-    bias = None if bias is None else bias.contiguous()
+    input = resolve_norm_operand(input).contiguous()
+    weight = None if weight is None else resolve_norm_operand(weight).contiguous()
+    bias = None if bias is None else resolve_norm_operand(bias).contiguous()
     if input.dtype in (torch.float16, torch.bfloat16):
         stats_dtype = input.dtype
     else:
@@ -1173,17 +1177,12 @@ def layer_norm_backward(
     if output_mask is None:
         output_mask = (True, weight is not None, bias is not None)
 
-    # These tiny shapes are host-bound: every redundant dispatched op on the
-    # wrapper is pure overhead. Only call .contiguous() when actually needed.
-    def _cont(t):
-        return t if t is None else contiguous_cast(t)
-
-    grad_out = _cont(grad_out)
-    input = _cont(input)
-    mean = _cont(mean)
-    rstd = _cont(rstd)
-    weight = _cont(weight)
-    bias = _cont(bias)
+    grad_out = dense_norm_operand(grad_out)
+    input = dense_norm_operand(input)
+    mean = dense_norm_operand(mean)
+    rstd = dense_norm_operand(rstd)
+    weight = dense_norm_operand(weight)
+    bias = dense_norm_operand(bias)
 
     # N is the product of normalized_shape (the reduced feature dims); M is
     # everything else. Using input.shape[0] is only correct when there is exactly

@@ -482,3 +482,34 @@ def test_review_rms_norm_empty_public_default(shape, with_weight):
     with _registered_dispatch("rms_norm"):
         actual = torch.ops.aten.rms_norm.default(x, [width], weight, None)
     utils.gems_assert_close(actual.cpu(), expected, expected.dtype, atol=1e-5)
+
+
+@pytest.mark.rms_norm
+@pytest.mark.parametrize("operand", ["input", "weight", "grad"])
+def test_rms_norm_negative_view(operand):
+    rows, width = 3, 17
+    x = (torch.arange(rows * width).reshape(rows, width) % 19 - 7).float() / 8
+    w = (torch.arange(width).float() + 1) / 16
+    dy = (torch.arange(x.numel()).reshape_as(x) % 7 - 2).float() / 16
+
+    def device_value(t, name):
+        if name == operand:
+            result = (-t).to(flag_gems.device)._neg_view()
+            assert result.is_neg() and result.is_contiguous()
+            return result
+        return t.to(flag_gems.device)
+
+    inp = device_value(x, "input").requires_grad_()
+    weight = device_value(w, "weight").requires_grad_()
+    grad = device_value(dy, "grad")
+    y = flag_gems.rms_norm(inp, (width,), weight, 1e-5)
+    dx, dw = torch.autograd.grad(y, (inp, weight), grad)
+
+    ref_x = x.double().requires_grad_()
+    ref_w = w.double().requires_grad_()
+    ref_y = ref_x * (ref_x.square().mean(-1, keepdim=True) + 1e-5).rsqrt() * ref_w
+    ref_dx, ref_dw = torch.autograd.grad(ref_y, (ref_x, ref_w), dy.double())
+    for got, ref in ((y, ref_y), (dx, ref_dx), (dw, ref_dw)):
+        assert got.device == inp.device and got.dtype == x.dtype
+        assert got.shape == ref.shape
+        utils.gems_assert_close(got.detach().cpu(), ref.detach(), x.dtype)

@@ -23,6 +23,10 @@ from flag_gems import runtime  # noqa: F401
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -202,7 +206,8 @@ def _fused_rms_norm_forward(x, normalized_shape, weight=None, eps=1e-5):
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
 
-    x = x.contiguous()
+    x = resolve_norm_operand(x).contiguous()
+    weight = resolve_norm_operand(weight)
     y = torch.empty_like(x)
     inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
 
@@ -595,9 +600,10 @@ def _fused_rms_norm_backward(
     want_dw = bool(output_mask[1]) and weight is not None
     has_w = weight is not None
 
-    x = input.contiguous()
-    dy = grad_out.contiguous()
-    rstd = rstd.contiguous()
+    x = resolve_norm_operand(input).contiguous()
+    dy = resolve_norm_operand(grad_out).contiguous()
+    weight = resolve_norm_operand(weight)
+    rstd = dense_norm_operand(rstd)
     if has_w:
         weight = weight.contiguous()
 

@@ -24,7 +24,11 @@ from flag_gems.ops.rms_norm import rms_norm as default_rms_norm
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
-from flag_gems.utils.normalization_helpers import rms_norm_parameters
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+    rms_norm_parameters,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -532,8 +536,8 @@ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
     # _row_block_size.
     BLOCK_SIZE = _row_block_size(N)
 
-    x = x.contiguous()
-    weight = weight.contiguous()
+    x = resolve_norm_operand(x).contiguous()
+    weight = resolve_norm_operand(weight).contiguous()
     # NOTE (kunlunxin/XPU): allocate via native empty_strided instead of
     # torch.empty_like/empty. `empty` is intercepted by the gems empty op and,
     # on this XPU, the XPU triton JIT bakes the launch grid into the compile
@@ -590,9 +594,10 @@ def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
     N = math.prod(normalized_shape)
 
     BLOCK_SIZE = triton.next_power_of_2(N)
-    x = x.contiguous()
-    dy = dy.contiguous()
-    weight = weight.contiguous()
+    inv_rms = dense_norm_operand(inv_rms)
+    x = resolve_norm_operand(x).contiguous()
+    dy = resolve_norm_operand(dy).contiguous()
+    weight = resolve_norm_operand(weight).contiguous()
     dx = torch.empty_like(x)
 
     with torch_device_fn.device(x.device):
@@ -677,9 +682,10 @@ def rms_norm_backward_fusion(dy, x, inv_rms, normalized_shape, weight, eps=1e-5)
     M = math.prod(x.shape[:dim])  # Batch dimension
     N = math.prod(normalized_shape)  # Feature dimension
 
-    x = x.contiguous()
-    dy = dy.contiguous()
-    weight = weight.contiguous()
+    inv_rms = dense_norm_operand(inv_rms)
+    x = resolve_norm_operand(x).contiguous()
+    dy = resolve_norm_operand(dy).contiguous()
+    weight = resolve_norm_operand(weight).contiguous()
 
     dx = torch.empty_like(x)
     dw = torch.empty_like(weight)

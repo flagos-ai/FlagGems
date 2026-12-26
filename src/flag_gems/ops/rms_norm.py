@@ -23,7 +23,11 @@ from flag_gems import runtime
 from flag_gems.ops.sum import sum_dim
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils.normalization_helpers import rms_norm_parameters
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+    rms_norm_parameters,
+)
 from flag_gems.utils.reduction_helpers import (
     accumulation_dtype,
     contiguous_cast,
@@ -339,6 +343,7 @@ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
 
+    x = resolve_norm_operand(x)
     # The single-row kernel can read a pitched 2-D input directly.
     if (
         dim == 1
@@ -353,7 +358,7 @@ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
     else:
         x = contiguous_cast(x)
         input_row_stride = N
-    weight = contiguous_cast(weight)
+    weight = dense_norm_operand(weight)
     y = torch.empty_like(x, memory_format=torch.contiguous_format)
     inv_rms = torch.empty((M,), device=x.device, dtype=accumulation_dtype(x.dtype))
     if M == 0 or N == 0:
@@ -379,9 +384,10 @@ def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
 
-    x = contiguous_cast(x)
-    dy = contiguous_cast(dy)
-    weight = contiguous_cast(weight)
+    x = dense_norm_operand(x)
+    dy = dense_norm_operand(dy)
+    weight = dense_norm_operand(weight)
+    inv_rms = dense_norm_operand(inv_rms)
     dx = torch.empty_like(x)
     if M == 0 or N == 0:
         return dx, fill_scalar_(torch.empty_like(weight), 0)

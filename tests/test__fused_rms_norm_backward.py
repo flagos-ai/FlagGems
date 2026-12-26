@@ -149,3 +149,45 @@ def test_ascend_fused_rms_norm_wide_bounded(shape, dtype, has_weight):
             utils.gems_assert_close(dw.cpu(), expected_dw, dtype, reduce_dim=m)
         else:
             assert dw is None
+
+
+@pytest.mark.fused_rms_norm
+@pytest.mark.fused_rms_norm_backward
+@pytest.mark.parametrize(
+    "operand", ["input", "weight", "grad", "stats", "strided_stats"]
+)
+def test_fused_rms_norm_negative_view(operand):
+    rows, width = 3, 17
+    x = (torch.arange(rows * width).reshape(rows, width) % 19 - 7).float() / 8
+    w = (torch.arange(width).float() + 1) / 16
+    dy = (torch.arange(x.numel()).reshape_as(x) % 7 - 2).float() / 16
+
+    def device_value(t, name):
+        if name == operand:
+            result = (-t).to(flag_gems.device)._neg_view()
+            assert result.is_neg() and result.is_contiguous()
+            return result
+        return t.to(flag_gems.device)
+
+    inp = device_value(x, "input")
+    weight = device_value(w, "weight")
+    grad = device_value(dy, "grad")
+    ref_x = x.double().requires_grad_()
+    ref_w = w.double().requires_grad_()
+    ref_inv = (ref_x.square().mean(-1) + 1e-5).rsqrt()
+    ref_y = ref_x * ref_inv[:, None] * ref_w
+    ref_dx, ref_dw = torch.autograd.grad(ref_y, (ref_x, ref_w), dy.double())
+    y, inv = flag_gems._fused_rms_norm(inp, (width,), weight, 1e-5)
+    saved = ref_inv.detach().float()
+    if operand == "strided_stats":
+        saved = torch.stack((saved, torch.zeros_like(saved)), 1).to(inp.device)[:, 0]
+        assert not saved.is_contiguous()
+    else:
+        saved = device_value(saved, "stats")
+    dx, dw = flag_gems._fused_rms_norm_backward(
+        grad, inp, (width,), saved, weight, (True, True)
+    )
+    for got, ref in ((y, ref_y), (inv, ref_inv), (dx, ref_dx), (dw, ref_dw)):
+        assert got.device == inp.device and got.dtype == x.dtype
+        assert got.shape == ref.shape
+        utils.gems_assert_close(got.cpu(), ref.detach(), x.dtype)

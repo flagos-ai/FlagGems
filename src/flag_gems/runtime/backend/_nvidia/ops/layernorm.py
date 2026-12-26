@@ -62,7 +62,8 @@ from flag_gems.ops.layernorm import (
 )
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils.reduction_helpers import contiguous_cast, fill_scalar_
+from flag_gems.utils.normalization_helpers import dense_norm_operand
+from flag_gems.utils.reduction_helpers import fill_scalar_
 
 logger = logging.getLogger(__name__)
 
@@ -153,9 +154,9 @@ def layer_norm(
 
     width = math.prod(normalized_shape)
     rows = math.prod(input.shape[: -len(normalized_shape)])
-    input = contiguous_cast(input)
-    weight = None if weight is None else contiguous_cast(weight)
-    bias = None if bias is None else contiguous_cast(bias)
+    input = dense_norm_operand(input)
+    weight = dense_norm_operand(weight)
+    bias = dense_norm_operand(bias)
     output = torch.empty_like(input)
     stats_dtype = torch.promote_types(input.dtype, torch.float32)
     mean = torch.empty(rows, dtype=stats_dtype, device=input.device)

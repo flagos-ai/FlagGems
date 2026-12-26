@@ -23,6 +23,10 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+)
 
 from .rms_norm import (
     _exact_tile_width,
@@ -92,7 +96,8 @@ def _fused_rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
 
     BLOCK_SIZE = _row_block_size(N)
 
-    x = x.contiguous()
+    x = resolve_norm_operand(x).contiguous()
+    weight = resolve_norm_operand(weight)
     weight = weight.contiguous()
     # Native empty_strided: gems `empty` is intercepted and JIT-recompiles per
     # call on this XPU (~95-100ms/call, see rms_norm fix); empty_strided is not.
@@ -344,8 +349,10 @@ def _fused_rms_norm_backward(
     M = math.prod(input.shape[:dim])
     N = math.prod(normalized_shape)
 
-    x = input.contiguous()
-    dy = grad_out.contiguous()
+    x = resolve_norm_operand(input).contiguous()
+    dy = resolve_norm_operand(grad_out).contiguous()
+    weight = resolve_norm_operand(weight)
+    rstd = dense_norm_operand(rstd)
     weight = weight.contiguous()
     need_dx, need_dw = bool(output_mask[0]), bool(output_mask[1])
 

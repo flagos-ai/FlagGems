@@ -27,6 +27,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.layer_norm_backward import _launch_fused_layer_norm_backward
+from flag_gems.utils.normalization_helpers import resolve_norm_operand
 
 logger = logging.getLogger(__name__)
 
@@ -394,6 +395,9 @@ def layer_norm(
     rstd = torch.empty_like(mean)
     if rows == 0:
         return output, mean, rstd
+    input = resolve_norm_operand(input)
+    weight = resolve_norm_operand(weight)
+    bias = resolve_norm_operand(bias)
     if width > 65536:
         # The existing streaming kernel covers normalized widths beyond one tile.
         input = input.contiguous()
