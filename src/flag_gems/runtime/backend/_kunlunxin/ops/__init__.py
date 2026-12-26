@@ -413,6 +413,7 @@ from .bernoulli_ import bernoulli_
 from .binary_cross_entropy import binary_cross_entropy, binary_cross_entropy_out
 from .binary_cross_entropy_backward import binary_cross_entropy_backward
 from .binary_cross_entropy_with_logits import binary_cross_entropy_with_logits
+from .binomial import binomial, binomial_out
 from .bitwise_and import (
     bitwise_and_scalar,
     bitwise_and_scalar_,
@@ -1777,6 +1778,8 @@ __all__ = [
     "binary_cross_entropy_backward",
     "binary_cross_entropy_out",
     "binary_cross_entropy_with_logits",
+    "binomial",
+    "binomial_out",
     "bitwise_and_scalar",
     "bitwise_and_scalar_",
     "bitwise_and_scalar_tensor",
