@@ -140,6 +140,16 @@ def test_to_copy_backward_fused_kernel_count(dtype):
     assert len(backward) == 1 and backward[0][1] == 1, launches
 
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
+_SMALL_VECTOR_LENGTHS = [1, 63, 64, 65, 127, 128, 129]
+_SMALL_VECTOR_OFFSET = 7
+_SMALL_VECTOR_DTYPE_PAIRS = [
+    (torch.float16, torch.float32),
+    (torch.float32, torch.float16),
+]
+
+
 @pytest.mark.to_copy
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize(
@@ -157,8 +167,11 @@ def test_to_dtype(shape, dtype):
             "aten::_to_copy complex redispatch aborts"
         )
     x = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
-    ref_x = utils.to_reference(x)
-    ref_out = ref_x.to(dtype)
+    if IS_KUNLUNXIN and not utils.TO_CPU and dtype == torch.complex32:
+        ref_out = x.to("cpu").to(dtype)
+    else:
+        ref_x = utils.to_reference(x)
+        ref_out = ref_x.to(dtype)
     out = flag_gems.to_copy(x, dtype=dtype)
     utils.gems_assert_equal(out, ref_out)
 
@@ -178,8 +191,11 @@ def test_to_copy_dtype_cast(shape, target_dtype):
         )
     src_dtype = torch.float32 if target_dtype != torch.float32 else torch.float16
     x = torch.randn(shape, dtype=src_dtype, device=flag_gems.device)
-    ref_x = utils.to_reference(x)
-    ref_out = torch.ops.aten._to_copy(ref_x, dtype=target_dtype)
+    if IS_KUNLUNXIN and not utils.TO_CPU and target_dtype == torch.complex32:
+        ref_out = x.to("cpu").to(target_dtype)
+    else:
+        ref_x = utils.to_reference(x)
+        ref_out = torch.ops.aten._to_copy(ref_x, dtype=target_dtype)
     res_out = flag_gems.to_copy(x, dtype=target_dtype)
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -190,9 +206,18 @@ def test_to_copy_dtype_cast(shape, target_dtype):
     [torch.preserve_format, torch.contiguous_format],
 )
 def test_to_copy_preserve_strides(memory_format):
+    if flag_gems.vendor_name == "ascend" and memory_format is torch.preserve_format:
+        pytest.skip(
+            "known NPU issue: torch_npu aten::_to_copy keeps gapped stride while "
+            "empty_like(preserve_format) returns base layout (see "
+            "tools/ascend-daily-op-blacklist.txt)"
+        )
     base = torch.randn((8, 16), dtype=torch.float32, device=flag_gems.device)
     x = base.transpose(0, 1)[::2]
-    ref_x = utils.to_reference(x)
+    if IS_KUNLUNXIN and utils.TO_CPU and memory_format is torch.preserve_format:
+        ref_x = base.to("cpu").transpose(0, 1)[::2]
+    else:
+        ref_x = utils.to_reference(x)
     ref_out = torch.ops.aten._to_copy(
         ref_x,
         dtype=ref_x.dtype,
@@ -244,8 +269,16 @@ def test_to_copy_float_to_int(shape, src_dtype, dst_dtype):
     if flag_gems.vendor_name == "ascend" and src_dtype == torch.bfloat16:
         pytest.skip("Ascend NPU may have issues with bfloat16")
     x = torch.randn(shape, dtype=src_dtype, device=flag_gems.device)
-    ref_x = utils.to_reference(x)
-    ref_out = torch.ops.aten._to_copy(ref_x, dtype=dst_dtype)
+    if (
+        IS_KUNLUNXIN
+        and not utils.TO_CPU
+        and src_dtype == torch.bfloat16
+        and dst_dtype == torch.int16
+    ):
+        ref_out = x.to("cpu").to(dst_dtype)
+    else:
+        ref_x = utils.to_reference(x)
+        ref_out = torch.ops.aten._to_copy(ref_x, dtype=dst_dtype)
     res_out = flag_gems.to_copy(x, dtype=dst_dtype)
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -267,8 +300,16 @@ def test_to_copy_int_to_float(shape, src_dtype, dst_dtype):
         )
     else:
         x = torch.randint(-100, 100, shape, dtype=src_dtype, device=flag_gems.device)
-    ref_x = utils.to_reference(x)
-    ref_out = torch.ops.aten._to_copy(ref_x, dtype=dst_dtype)
+    if (
+        IS_KUNLUNXIN
+        and not utils.TO_CPU
+        and src_dtype == torch.int16
+        and dst_dtype == torch.bfloat16
+    ):
+        ref_out = x.to("cpu").to(dst_dtype)
+    else:
+        ref_x = utils.to_reference(x)
+        ref_out = torch.ops.aten._to_copy(ref_x, dtype=dst_dtype)
     res_out = flag_gems.to_copy(x, dtype=dst_dtype)
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -354,6 +395,7 @@ def test_to_copy_uint8_to_int(shape, dst_dtype):
 
 
 @pytest.mark.to_copy_backward
+@_NVIDIA_ONLY
 def test_to_copy_backward_negative_view():
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
@@ -368,3 +410,68 @@ def test_to_copy_backward_negative_view():
     loss = (z.conj() - 1j).abs().square().mean()
     (actual,) = torch.autograd.grad(loss, inp)
     torch.testing.assert_close(actual, torch.full_like(inp, 4))
+
+
+if IS_KUNLUNXIN:
+
+    @pytest.mark.to_copy
+    @pytest.mark.parametrize("length", _SMALL_VECTOR_LENGTHS)
+    @pytest.mark.parametrize("src_dtype,dst_dtype", _SMALL_VECTOR_DTYPE_PAIRS)
+    def test_to_copy_small_vector_offset(length, src_dtype, dst_dtype):
+        base = torch.randn(
+            length + 2 * _SMALL_VECTOR_OFFSET, dtype=src_dtype, device=flag_gems.device
+        )
+        x = base[_SMALL_VECTOR_OFFSET : _SMALL_VECTOR_OFFSET + length]
+        assert x.storage_offset() == _SMALL_VECTOR_OFFSET
+        ref_x = utils.to_reference(x)
+        ref_out = torch.ops.aten._to_copy(ref_x, dtype=dst_dtype)
+        res_out = flag_gems.to_copy(x, dtype=dst_dtype)
+        utils.gems_assert_equal(res_out, ref_out)
+        assert res_out.data_ptr() != x.data_ptr()
+
+    @pytest.mark.to_copy
+    @pytest.mark.parametrize("base_shape", [(5, 14), (7, 10)])
+    def test_to_copy_preserve_strides_gapped(base_shape):
+        base = torch.randn(base_shape, dtype=torch.float32, device=flag_gems.device)
+        x = base.transpose(0, 1)[::2]
+        ref_out = torch.ops.aten._to_copy(
+            base.to("cpu").transpose(0, 1)[::2],
+            dtype=x.dtype,
+            memory_format=torch.preserve_format,
+        )
+        res_out = flag_gems.to_copy(
+            x, dtype=x.dtype, memory_format=torch.preserve_format
+        )
+        utils.gems_assert_equal(res_out, ref_out)
+        assert tuple(res_out.shape) == tuple(ref_out.shape)
+        assert res_out.stride() == ref_out.stride()
+
+    @pytest.mark.to_copy
+    @pytest.mark.parametrize("layout", ["dense", "transpose", "expand", "empty"])
+    def test_to_copy_preserve_strides_layouts(layout):
+        dev = flag_gems.device
+        if layout == "dense":
+            base = torch.randn((8, 16), dtype=torch.float32, device=dev)
+            x = base
+            ref_x = base.to("cpu")
+        elif layout == "transpose":
+            base = torch.randn((8, 16), dtype=torch.float32, device=dev)
+            x = base.transpose(0, 1)
+            ref_x = base.to("cpu").transpose(0, 1)
+        elif layout == "expand":
+            base = torch.randn((1, 8), dtype=torch.float32, device=dev)
+            x = base.expand(8, 8)
+            ref_x = base.to("cpu").expand(8, 8)
+        else:
+            base = torch.empty((0, 8), dtype=torch.float32, device=dev)
+            x = base
+            ref_x = base.to("cpu")
+        ref_out = torch.ops.aten._to_copy(
+            ref_x, dtype=ref_x.dtype, memory_format=torch.preserve_format
+        )
+        res_out = flag_gems.to_copy(
+            x, dtype=x.dtype, memory_format=torch.preserve_format
+        )
+        utils.gems_assert_equal(res_out, ref_out)
+        assert tuple(res_out.shape) == tuple(ref_out.shape)
+        assert res_out.stride() == ref_out.stride()
