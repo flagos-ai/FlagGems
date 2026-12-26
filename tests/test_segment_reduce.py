@@ -275,3 +275,40 @@ def test_segment_reduce_indices_unsupported():
     indices = torch.tensor([0, 0, 1, 1], dtype=torch.int64, device=flag_gems.device)
     with pytest.raises(RuntimeError, match="indices based reduction is not supported"):
         flag_gems.segment_reduce(data, "sum", indices=indices)
+
+
+@pytest.mark.segment_reduce
+@pytest.mark.segment_reduce_backward
+@pytest.mark.parametrize("reduce", ("max", "min"))
+def test_segment_reduce_backward_large_grid(reduce):
+    # 65,540 output elements (> 65,535 grid dim limit on Ascend NPU) with tied
+    # extrema to exercise both persistent grid-stride scheduling and tie-splitting.
+    data = _make_data((4, 65540), torch.float32)
+    data[1] = data[0]
+    kwargs = _make_offsets_kwargs(0, [0, 4])
+    ref_data = utils.to_reference(data)
+    ref_kwargs = _to_reference_kwargs(kwargs)
+
+    ref_output = torch.segment_reduce(ref_data, reduce, **ref_kwargs)
+    output = ref_output.to(data.device)
+    grad = _make_data(tuple(output.shape), torch.float32)
+    ref_grad = utils.to_reference(grad)
+
+    ref_grad_input = torch.ops.aten._segment_reduce_backward(
+        ref_grad,
+        ref_output,
+        ref_data,
+        reduce,
+        **ref_kwargs,
+    )
+    res_grad_input = flag_gems._segment_reduce_backward(
+        grad,
+        output,
+        data,
+        reduce,
+        **kwargs,
+    )
+
+    utils.gems_assert_close(
+        res_grad_input, ref_grad_input, torch.float32, equal_nan=True
+    )
