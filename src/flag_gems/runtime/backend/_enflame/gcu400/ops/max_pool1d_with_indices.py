@@ -19,7 +19,7 @@
 # grid.x = 65536 and dies on the 65535 hardware limit. It also launches one
 # tiny CTA per row chunk, which streams at ~30-250 GB/s on GCU400 (probe
 # 2026-11-17: 0.12x-0.55x vs the native op). This rewrite keeps the exact
-# generic semantics (strict-greater max, first-occurrence indices, int64
+# generic semantics (first equal maximum, last NaN, int64
 # indices, dtype-min for fully-masked windows) but tiles (ROWS, BLOCK_L)
 # output blocks per program on a flat 1D grid capped at 65535 with a
 # grid-stride tail loop. i32 addressing is guarded by the host on numel
@@ -139,13 +139,13 @@ def max_pool1d_forward_kernel(
         # fits i32 there) and widen only on the store: i64 lanes double the
         # register traffic for every tap of the max/where chain. The WIDE arm
         # keeps i64 because its offsets may exceed 2**31.
-        if WIDE:
-            max_idx_acc = tl.full((ROWS, BLOCK_L), -1, dtype=tl.int64)
-        else:
-            max_idx_acc = tl.full((ROWS, BLOCK_L), -1, dtype=tl.int32)
+        # The first nonnegative tap inherits the index width from l_out.
+        start = l_out * stride_l - padding_l
+        first = start + tl.cdiv(tl.maximum(-start, 0), dilation_l) * dilation_l
+        max_idx_acc = tl.broadcast_to(first[None, :], (ROWS, BLOCK_L))
 
         for kl in tl.static_range(0, kernel_l):
-            l_in = l_out * stride_l - padding_l + kl * dilation_l
+            l_in = start + kl * dilation_l
             tap_ptr = in_row_base[:, None] + l_in[None, :]
             if NEED_IN_MASK:
                 lane_ok = (l_in >= 0) & (l_in < in_l)
@@ -154,12 +154,12 @@ def max_pool1d_forward_kernel(
                 else:
                     load_mask = lane_ok[None, :] & (row_ids[:, None] < nc_total)
                 current_val = tl.load(tap_ptr, mask=load_mask, other=min_val)
-                take = (current_val > max_val_acc) & load_mask
+                take = load_mask & (
+                    (current_val > max_val_acc) | (current_val != current_val)
+                )
             else:
                 current_val = tl.load(tap_ptr)
-                take = current_val > max_val_acc
-            # Strict-greater keeps the first-occurrence index, matching
-            # the generic kernel and the PyTorch CPU reference.
+                take = (current_val > max_val_acc) | (current_val != current_val)
             max_val_acc = tl.where(take, current_val, max_val_acc)
             if WIDE:
                 max_idx_acc = tl.where(take, l_in[None, :], max_idx_acc)

@@ -148,16 +148,23 @@ def max_pool3d_forward_kernel(
         max_val_acc = tl.full((BLOCK,), min_val, dtype=dtype)
         # The flat spatial index always fits in int32 for a poolable volume, and
         # int32 keeps the 27 compare/select updates off the slow 64-bit path.
-        max_idx_acc = tl.full((BLOCK,), -1, dtype=tl.int32)
+        # ATen starts at the first nonnegative tap in each spatial dimension.
+        d_start = od * stride_d - padding_d
+        h_start = oh * stride_h - padding_h
+        w_start = ow * stride_w - padding_w
+        first_d = d_start + tl.cdiv(tl.maximum(-d_start, 0), dilation_d) * dilation_d
+        first_h = h_start + tl.cdiv(tl.maximum(-h_start, 0), dilation_h) * dilation_h
+        first_w = w_start + tl.cdiv(tl.maximum(-w_start, 0), dilation_w) * dilation_w
+        max_idx_acc = (first_d * in_h + first_h) * in_w + first_w
 
         for kd in tl.static_range(0, kernel_d):
-            d_in = od * stride_d - padding_d + kd * dilation_d
+            d_in = d_start + kd * dilation_d
             d_valid = (d_in >= 0) & (d_in < in_d)
             for kh in tl.static_range(0, kernel_h):
-                h_in = oh * stride_h - padding_h + kh * dilation_h
+                h_in = h_start + kh * dilation_h
                 dh_valid = d_valid & (h_in >= 0) & (h_in < in_h)
                 for kw in tl.static_range(0, kernel_w):
-                    w_in = ow * stride_w - padding_w + kw * dilation_w
+                    w_in = w_start + kw * dilation_w
                     in_mask = tile_mask & dh_valid & (w_in >= 0) & (w_in < in_w)
                     input_offset = (
                         d_in * in_stride_d + h_in * in_stride_h + w_in * in_stride_w
@@ -166,9 +173,10 @@ def max_pool3d_forward_kernel(
                         plane_ptr + input_offset, mask=in_mask, other=min_val
                     )
                     current_idx = d_in * in_h * in_w + h_in * in_w + w_in
-                    # A masked lane loads `min_val`, so a strict `>` can never
-                    # select it and the index update needs no extra mask term.
-                    is_new_max = current_val > max_val_acc
+                    # A masked lane loads min_val, which is neither larger nor NaN.
+                    is_new_max = (current_val > max_val_acc) | (
+                        current_val != current_val
+                    )
                     max_val_acc = tl.where(is_new_max, current_val, max_val_acc)
                     max_idx_acc = tl.where(is_new_max, current_idx, max_idx_acc)
 
