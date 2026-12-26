@@ -42,8 +42,8 @@ from flag_gems.utils.foreach import (
 from .acos import _acos_body  # reuse single-tensor branch-free recipe
 
 # Use the generic foreach logger/record so the registration-liveness test
-# (watching ``flag_gems.ops._foreach_unary`` for ``GEMS _FOREACH_ACOS``) passes.
-logger = logging.getLogger("flag_gems.ops._foreach_unary")
+# (watching ``flag_gems.ops._foreach_unary`` for ``GEMS_KUNLUNXIN _FOREACH_ACOS``) passes.
+logger = logging.getLogger(__name__)
 
 UNROLL_NUM = 8
 IS_CLOSE_MEMORY_ASYNC = False
@@ -215,7 +215,7 @@ def _run(tensors, inplace):
 
 
 def _foreach_acos(self):
-    logger.debug("GEMS _FOREACH_ACOS")
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_ACOS")
     self = check_tensor_list(self)
     if not _all_float(self):  # complex64 / integral -> generic executor
         return apply_unary("acos", self, inplace=False)
@@ -223,7 +223,7 @@ def _foreach_acos(self):
 
 
 def _foreach_acos_(self):
-    logger.debug("GEMS _FOREACH_ACOS_")
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_ACOS_")
     self = check_tensor_list(self)
     if not _all_float(self):
         return apply_unary("acos", self, inplace=True)

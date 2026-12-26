@@ -27,7 +27,9 @@ from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 _NVIDIA_NAN_SEMANTICS = tl.constexpr(runtime_device.vendor_name == "nvidia")
-_MTHREADS_BF16_NEG = tl.constexpr(runtime_device.vendor_name == "mthreads")
+_BF16_NEG_IN_FP32 = tl.constexpr(
+    runtime_device.vendor_name in ("mthreads", "kunlunxin")
+)
 
 
 @triton.jit
@@ -66,11 +68,13 @@ def _negative_value(x):
         return _flip_sign_bit(x, tl.uint64, 64)
     elif x.dtype == tl.float32:
         return _flip_sign_bit(x, tl.uint32, 32)
-    elif x.dtype == tl.bfloat16 and _MTHREADS_BF16_NEG:
+    elif x.dtype == tl.bfloat16 and _BF16_NEG_IN_FP32:
         # MUSA LLVM on mp_31 cannot select scalar bf16 fneg, and it folds the
-        # sign-bit XOR into fneg even on the non-NaN path (#11955). bf16 is
-        # exactly representable in fp32, so negate there and narrow back;
-        # this keeps signed zeros and the native NaN behavior intact.
+        # sign-bit XOR into fneg even on the non-NaN path (#11955). Kunlunxin's
+        # XPU lowering rejects a 16-bit bitcast of bf16 ("Cannot bitcast
+        # data-type of size 32 to data-type of size 16"). bf16 is exactly
+        # representable in fp32, so negate there and narrow back; this keeps
+        # signed zeros and the native NaN behavior intact.
         return _flip_sign_bit(x.to(tl.float32), tl.uint32, 32).to(tl.bfloat16)
     elif x.dtype == tl.float16 or x.dtype == tl.bfloat16:
         return _flip_sign_bit(x, tl.uint16, 16)

@@ -368,6 +368,9 @@ test = [
     "pandas==2.3.3",
     "pytest==9.0.3",
     "pytest-md-report==0.8.0",
+    # torch.library.opcheck imports torch._inductor -> torch.utils._filelock,
+    # which imports the external filelock package at runtime.
+    "filelock>=3.18.0",
     # Cap scipy below 1.18.0: scipy>=1.18.0 requires numpy>=2.0.0, which forces
     # numpy to upgrade to 2.x. On Iluvatar the container's pre-installed torch
     # is compiled against numpy 1.x, so a 2.x numpy breaks the torch<->numpy

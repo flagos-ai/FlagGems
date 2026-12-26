@@ -405,8 +405,8 @@ def _cosh_out_fast_path(tensors) -> bool:
 
 
 def _foreach_cosh(self):
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_COSH")
     if _cosh_out_fast_path(self):
-        logger.debug("GEMS_KUNLUNXIN _FOREACH_COSH")
         return _foreach_cosh_out_fast_run(self)
     return _generic_foreach_cosh(self)
 
@@ -438,8 +438,8 @@ def _cosh_inplace_fast_path(tensors) -> bool:
 
 
 def _foreach_cosh_(self):
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_COSH_")
     if _cosh_inplace_fast_path(self):
-        logger.debug("GEMS_KUNLUNXIN _FOREACH_COSH_")
         return _foreach_cosh_fast_run(self)
     return apply_unary("cosh", self, inplace=True)
 
@@ -866,12 +866,12 @@ def _foreach_rsqrt_impl(tensors, inplace):
 
 
 def _foreach_rsqrt(self):
-    logger.debug("GEMS _FOREACH_RSQRT")
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_RSQRT")
     return _foreach_rsqrt_impl(self, inplace=False)
 
 
 def _foreach_rsqrt_(self):
-    logger.debug("GEMS _FOREACH_RSQRT_")
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_RSQRT_")
     _foreach_rsqrt_impl(self, inplace=True)
     # In-place schema returns ``()``; returning the list makes the dispatcher
     # reject the kernel.
