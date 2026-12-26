@@ -475,3 +475,47 @@ def test_var_mean_backward_keeps_cpu_autograd():
             (cpu_var, cpu_mean), cpu_x, (torch.ones(4), torch.ones(4))
         )
     assert cpu_grad.shape == cpu_x.shape
+
+
+@pytest.mark.var_mean_backward
+@pytest.mark.var_mean
+@pytest.mark.parametrize(
+    "shape,dim",
+    [
+        ((), None),
+        ((), []),
+        ((), 0),
+        ((), -1),
+        ((2, 3), None),
+        ((2, 3), []),
+        ((2, 3), ()),
+        ((2, 3), [0, 1]),
+    ],
+)
+@pytest.mark.parametrize("correction", [0, 1, 2, 6, 7])
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_var_mean_backward_scalar_and_empty_dim_contract(
+    shape, dim, correction, keepdim
+):
+    source = (
+        torch.tensor([1.0, 2.0, 4.0, 7.0, 11.0, 13.0]).reshape(2, 3)
+        if shape
+        else torch.tensor(3.25)
+    )
+    ref_x = source.double().requires_grad_()
+    expected = torch.var_mean(ref_x, dim=dim, correction=correction, keepdim=keepdim)
+    gv, gm = (torch.ones_like(t) for t in expected)
+    (ref_grad,) = torch.autograd.grad(expected, ref_x, (gv, gm))
+    x = source.to(flag_gems.device)
+    actual = flag_gems.var_mean_backward(
+        gv.to(x), gm.to(x), x, dim, correction, keepdim
+    )
+    assert actual.shape == x.shape
+    _assert_same_inf_nan(actual.cpu(), ref_grad.float(), x.dtype)
+    x = x.detach().requires_grad_()
+    with _enable_var_mean():
+        result = torch.var_mean(x, dim=dim, correction=correction, keepdim=keepdim)
+    for got, ref in zip(result, expected):
+        utils.gems_assert_close(got.cpu(), ref.float(), x.dtype, equal_nan=True)
+    (grad,) = torch.autograd.grad(result, x, (gv.to(x), gm.to(x)))
+    _assert_same_inf_nan(grad.cpu(), ref_grad.float(), x.dtype)
