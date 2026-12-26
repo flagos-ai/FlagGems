@@ -1732,7 +1732,7 @@ def _launch_larft(V, tau, Tout, m, kk, ib, B, num_warps=None, rm=None):
         sTm,
         sTn,
         RM=_PANEL_RM if rm is None else rm,
-        IBN=max(16, triton.next_power_of_2(ib)),
+        IBN=max(32, triton.next_power_of_2(ib)),
         INVERT=_LARFT_INVERT_ON_GCU400 and V.element_size() == 4,
         num_warps=_LARFT_WARPS if num_warps is None else num_warps,
     )

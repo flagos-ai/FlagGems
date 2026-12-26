@@ -5,10 +5,11 @@ from . import base, consts
 
 
 @pytest.mark.skip_native(
-    vendors=["enflame"],
+    vendors=["ascend", "enflame"],
     reason=(
-        "torch_gcu has no PrivateUse1 kernel for aten::chalf; its CPU fallback "
-        "aborts the process, so there is no native baseline"
+        "CANN aclnnInplaceCopy rejects DT_COMPLEX32 (161002) with no CPU "
+        "fallback on Ascend, and torch_gcu has no PrivateUse1 kernel for "
+        "aten::chalf on Enflame, so there is no native device baseline"
     ),
 )
 @pytest.mark.chalf

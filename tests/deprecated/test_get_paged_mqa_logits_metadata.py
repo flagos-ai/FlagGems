@@ -32,42 +32,71 @@ try:
 except Exception:
     DEEPGEMM_AVAILABLE = False
 
+# DeepGEMM's SM90 schedule always splits KV into 256-token chunks and its
+# metadata entry point only accepts ``block_kv == 64`` (the paged-cache page
+# size).  Keep the native comparison to that one case; every other block size
+# is checked against the CPU mirror below.
+DEEPGEMM_REFERENCE = bool(
+    DEEPGEMM_AVAILABLE
+    and torch.cuda.is_available()
+    and torch.cuda.get_device_capability()[0] == 9
+)
 
-def _cpu_reference(context_lens_2d, block_kv, num_sms):
-    """CPU mirror of DeepGEMM's paged-MQA schedule.
+SPLIT_KV = 256
 
-    Each sequence is cut into ``ceil(ctx_len / block_kv)`` consecutive KV
-    blocks and the block ranges are handed to the SMs in order, so row ``i``
-    holds (q index, block index inside that sequence).  The extra row
-    ``num_sms`` is the end sentinel.
+
+def _cpu_reference(context_lens_2d, num_sms):
+    """CPU mirror of DeepGEMM's SM90 paged-MQA schedule.
+
+    A sequence of ``ctx`` tokens is cut into ``ceil(ctx / 256)`` KV splits, and
+    a 2D input is scheduled in groups of two decode slots (``num_next_n_atoms``
+    groups of ``next_n_atom`` tokens).  The remainder is handed to the last SMs
+    (``pivot`` allocation), and row ``num_sms`` is the end sentinel.
     """
+    next_n = context_lens_2d.shape[1]
+    next_n_atom = 1 if next_n == 1 else 2
+    num_next_n_atoms = (next_n + next_n_atom - 1) // next_n_atom
+
     lens = context_lens_2d[:, -1].to(torch.int64)
-    num_blocks = torch.div(lens + block_kv - 1, block_kv, rounding_mode="floor")
-    prefix = torch.cumsum(num_blocks, dim=0)
-    total = int(prefix[-1]) if prefix.numel() else 0
+    batch_size = int(lens.numel())
+    num_segs = torch.div(lens + SPLIT_KV - 1, SPLIT_KV, rounding_mode="floor")
+    raw_prefix = torch.cumsum(num_segs, dim=0)
+    scaled_prefix = raw_prefix * num_next_n_atoms
+    total = int(scaled_prefix[-1]) if batch_size else 0
+
+    q, r = divmod(total, num_sms)
+    pivot = num_sms - r
     out = torch.zeros((num_sms + 1, 2), dtype=torch.int32)
-    for sm in range(num_sms + 1):
-        start = sm * (total // num_sms) + min(sm, total % num_sms)
-        q_idx = int((prefix <= start).sum())
-        previous = int(prefix[q_idx - 1]) if q_idx > 0 else 0
-        out[sm, 0] = q_idx
-        out[sm, 1] = start - previous
+    for sm in range(num_sms):
+        start = sm * q + (sm - pivot if sm > pivot else 0)
+        q_idx = int((scaled_prefix <= start).sum())
+        previous = int(raw_prefix[q_idx - 1]) if q_idx > 0 else 0
+        if q_idx < batch_size:
+            num_segs_q = int(raw_prefix[q_idx]) - previous
+        else:
+            num_segs_q = 0
+        offset = start - previous * num_next_n_atoms
+        atom_idx = offset // num_segs_q if num_segs_q > 0 else 0
+        kv_split_idx = offset % num_segs_q if num_segs_q > 0 else 0
+        out[sm, 0] = q_idx * num_next_n_atoms + atom_idx
+        out[sm, 1] = kv_split_idx
+    out[num_sms, 0] = batch_size * num_next_n_atoms
+    out[num_sms, 1] = 0
     return out
 
 
 def _reference(context_lens_2d, block_kv, num_sms):
-    if DEEPGEMM_AVAILABLE:
+    if DEEPGEMM_REFERENCE and block_kv == 64:
         return get_paged_mqa_logits_metadata(context_lens_2d, block_kv, num_sms)
-    # vLLM's DeepGEMM plugin is not available on this host; the schedule is
-    # still fully specified, so compare against the CPU mirror on the same
-    # block size the caller asked for.
-    return _cpu_reference(context_lens_2d.cpu(), block_kv, num_sms)
+    # vLLM's DeepGEMM plugin does not accept this block size (or is not
+    # installed); the schedule is fully specified, so use the CPU mirror.
+    return _cpu_reference(context_lens_2d.cpu(), num_sms)
 
 
 # Without DeepGEMM the reference runs on CPU, which this kernel test reaches
 # through CUDA tensors; devices other than CUDA keep skipping as before.
 pytestmark = pytest.mark.skipif(
-    not DEEPGEMM_AVAILABLE and not torch.cuda.is_available(),
+    not DEEPGEMM_REFERENCE and not torch.cuda.is_available(),
     reason="vllm with deep_gemm (or a CUDA device) is required.",
 )
 
@@ -91,7 +120,7 @@ def test_get_paged_mqa_logits_metadata(batch_size, next_n, avg_ctx_len, block_kv
         .to(torch.int32)
     )
 
-    if DEEPGEMM_AVAILABLE:
+    if DEEPGEMM_REFERENCE:
         num_sms = get_num_sms()
     else:
         num_sms = torch.cuda.get_device_properties(
