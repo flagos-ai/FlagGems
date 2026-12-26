@@ -26,6 +26,14 @@ else:
     FLOAT_DTYPES = utils.FLOAT_DTYPES
 
 
+def _torch_fused_add_rms_norm(x, residual, normalized_shape, weight, eps):
+    x = x + residual
+    dims = tuple(range(x.ndim - len(normalized_shape), x.ndim))
+    variance = x.pow(2).mean(dims, keepdim=True)
+    hidden_states = x * torch.rsqrt(variance + eps)
+    return weight * hidden_states, x
+
+
 @pytest.mark.fused_add_rms_norm
 @pytest.mark.parametrize("shape", utils.REDUCTION_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
@@ -43,15 +51,10 @@ def test_fused_add_rms_norm(shape, dtype):
     ref_residual = utils.to_reference(residual, True)
     ref_weight = utils.to_reference(weight, True)
 
-    def _torch_fused_add_rms_norm(x, residual, weight, eps):
-        x = x + residual
-        variance = x.pow(2).mean(-1, keepdim=True)
-        hidden_states = x * torch.rsqrt(variance + eps)
-        return weight * hidden_states, x
-
     ref_out, ref_new_residual = _torch_fused_add_rms_norm(
         ref_inp,
         ref_residual,
+        layer_shape,
         weight=ref_weight,
         eps=eps,
     )
@@ -62,3 +65,218 @@ def test_fused_add_rms_norm(shape, dtype):
 
     utils.gems_assert_close(res_out, ref_out, dtype)
     utils.gems_assert_close(res_new_residual, ref_new_residual, dtype)
+
+
+@pytest.mark.fused_add_rms_norm
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("hidden_size", [8, 5120])
+def test_fused_add_rms_norm_inplace_stepped_views(dtype, hidden_size):
+    rows = 4
+    x_base = torch.full(
+        (rows, hidden_size * 2), -9.0, dtype=dtype, device=flag_gems.device
+    )
+    r_base = torch.full(
+        (rows, hidden_size * 2), -7.0, dtype=dtype, device=flag_gems.device
+    )
+    x_base[:, ::2] = torch.randn(
+        (rows, hidden_size), dtype=dtype, device=flag_gems.device
+    )
+    r_base[:, ::2] = torch.randn(
+        (rows, hidden_size), dtype=dtype, device=flag_gems.device
+    )
+    x = x_base[:, ::2]
+    residual = r_base[:, ::2]
+    weight = torch.randn((hidden_size,), dtype=dtype, device=flag_gems.device)
+    eps = 1e-5
+
+    ref_out, ref_new_residual = _torch_fused_add_rms_norm(
+        utils.to_reference(x, True),
+        utils.to_reference(residual, True),
+        [hidden_size],
+        weight=utils.to_reference(weight, True),
+        eps=eps,
+    )
+
+    res_out, res_new_residual = flag_gems.fused_add_rms_norm(
+        x, residual, [hidden_size], weight=weight, eps=eps
+    )
+
+    assert res_out is x
+    assert res_new_residual is residual
+    assert res_out.data_ptr() == x_base.data_ptr()
+    assert res_new_residual.data_ptr() == r_base.data_ptr()
+    utils.gems_assert_close(x, ref_out, dtype)
+    utils.gems_assert_close(residual, ref_new_residual, dtype)
+    assert torch.equal(
+        x_base[:, 1::2],
+        torch.full((rows, hidden_size), -9.0, dtype=dtype, device=flag_gems.device),
+    )
+    assert torch.equal(
+        r_base[:, 1::2],
+        torch.full((rows, hidden_size), -7.0, dtype=dtype, device=flag_gems.device),
+    )
+
+
+@pytest.mark.fused_add_rms_norm
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "transposed_2d",
+        "mixed_x_contig",
+        "mixed_r_contig",
+        "stepped_1d",
+        "stepped_3d",
+        "permuted_3d",
+        "multidim_norm_stepped",
+    ],
+)
+def test_fused_add_rms_norm_inplace_noncontiguous_layouts(dtype, layout):
+    eps = 1e-5
+    if layout == "transposed_2d":
+        x = torch.randn((8, 4), dtype=dtype, device=flag_gems.device).t()
+        residual = torch.randn((8, 4), dtype=dtype, device=flag_gems.device).t()
+        norm_shape = [8]
+    elif layout == "mixed_x_contig":
+        x = torch.randn((4, 8), dtype=dtype, device=flag_gems.device)
+        residual = torch.randn((4, 16), dtype=dtype, device=flag_gems.device)[:, ::2]
+        norm_shape = [8]
+    elif layout == "mixed_r_contig":
+        x = torch.randn((4, 16), dtype=dtype, device=flag_gems.device)[:, ::2]
+        residual = torch.randn((4, 8), dtype=dtype, device=flag_gems.device)
+        norm_shape = [8]
+    elif layout == "stepped_1d":
+        x = torch.randn((16,), dtype=dtype, device=flag_gems.device)[::2]
+        residual = torch.randn((16,), dtype=dtype, device=flag_gems.device)[::2]
+        norm_shape = [8]
+    elif layout == "stepped_3d":
+        x = torch.randn((2, 3, 16), dtype=dtype, device=flag_gems.device)[:, :, ::2]
+        residual = torch.randn((2, 3, 16), dtype=dtype, device=flag_gems.device)[
+            :, :, ::2
+        ]
+        norm_shape = [8]
+    elif layout == "permuted_3d":
+        x = torch.randn((3, 2, 8), dtype=dtype, device=flag_gems.device).transpose(0, 1)
+        residual = torch.randn(
+            (3, 2, 8), dtype=dtype, device=flag_gems.device
+        ).transpose(0, 1)
+        norm_shape = [8]
+    elif layout == "multidim_norm_stepped":
+        x = torch.randn((3, 2, 8), dtype=dtype, device=flag_gems.device)[:, :, ::2]
+        residual = torch.randn((3, 2, 8), dtype=dtype, device=flag_gems.device)[
+            :, :, ::2
+        ]
+        norm_shape = [2, 4]
+
+    weight = torch.randn(norm_shape, dtype=dtype, device=flag_gems.device)
+    ref_out, ref_new_residual = _torch_fused_add_rms_norm(
+        utils.to_reference(x, True),
+        utils.to_reference(residual, True),
+        norm_shape,
+        weight=utils.to_reference(weight, True),
+        eps=eps,
+    )
+
+    res_out, res_new_residual = flag_gems.fused_add_rms_norm(
+        x, residual, norm_shape, weight=weight, eps=eps
+    )
+
+    assert res_out is x
+    assert res_new_residual is residual
+    utils.gems_assert_close(x, ref_out, dtype)
+    utils.gems_assert_close(residual, ref_new_residual, dtype)
+
+
+@pytest.mark.fused_add_rms_norm
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_fused_add_rms_norm_same_storage_views(dtype):
+    eps = 1e-5
+    weight = torch.randn((8,), dtype=dtype, device=flag_gems.device)
+    ref_weight = utils.to_reference(weight, True)
+
+    # Disjoint chunks sharing one storage
+    buf = torch.randn((2, 4, 8), dtype=dtype, device=flag_gems.device)
+    x = buf[0]
+    residual = buf[1]
+    ref_out, ref_res = _torch_fused_add_rms_norm(
+        utils.to_reference(x, True),
+        utils.to_reference(residual, True),
+        [8],
+        weight=ref_weight,
+        eps=eps,
+    )
+    out, new_res = flag_gems.fused_add_rms_norm(
+        x, residual, [8], weight=weight, eps=eps
+    )
+    assert out is x and new_res is residual
+    utils.gems_assert_close(x, ref_out, dtype)
+    utils.gems_assert_close(residual, ref_res, dtype)
+
+    # Interleaved non-contiguous views sharing one storage
+    interleaved = torch.randn((4, 16), dtype=dtype, device=flag_gems.device)
+    x = interleaved[:, ::2]
+    residual = interleaved[:, 1::2]
+    ref_out, ref_res = _torch_fused_add_rms_norm(
+        utils.to_reference(x, True),
+        utils.to_reference(residual, True),
+        [8],
+        weight=ref_weight,
+        eps=eps,
+    )
+    out, new_res = flag_gems.fused_add_rms_norm(
+        x, residual, [8], weight=weight, eps=eps
+    )
+    assert out is x and new_res is residual
+    utils.gems_assert_close(x, ref_out, dtype)
+    utils.gems_assert_close(residual, ref_res, dtype)
+
+    # Overlapping views sharing one storage: residual written then x written
+    overlap = torch.randn((4, 12), dtype=dtype, device=flag_gems.device)
+    x = overlap[:, :8]
+    residual = overlap[:, 4:12]
+    ref_out, ref_res = _torch_fused_add_rms_norm(
+        utils.to_reference(x, True),
+        utils.to_reference(residual, True),
+        [8],
+        weight=ref_weight,
+        eps=eps,
+    )
+    expected_overlap = overlap.clone()
+    expected_overlap[:, 4:12] = ref_res.to(dtype=dtype, device=flag_gems.device)
+    expected_overlap[:, :8] = ref_out.to(dtype=dtype, device=flag_gems.device)
+    out, new_res = flag_gems.fused_add_rms_norm(
+        x, residual, [8], weight=weight, eps=eps
+    )
+    assert out is x and new_res is residual
+    utils.gems_assert_close(overlap, utils.to_reference(expected_overlap, True), dtype)
+
+    # Identical tensor passed as both x and residual
+    same = torch.randn((4, 8), dtype=dtype, device=flag_gems.device)
+    ref_out, _ = _torch_fused_add_rms_norm(
+        utils.to_reference(same, True),
+        utils.to_reference(same, True),
+        [8],
+        weight=ref_weight,
+        eps=eps,
+    )
+    out, new_res = flag_gems.fused_add_rms_norm(same, same, [8], weight=weight, eps=eps)
+    assert out is same and new_res is same
+    utils.gems_assert_close(same, ref_out, dtype)
+
+
+@pytest.mark.fused_add_rms_norm
+def test_fused_add_rms_norm_empty_and_zero_stride():
+    empty_x = torch.empty((0, 8), dtype=torch.float32, device=flag_gems.device)
+    empty_r = torch.empty((0, 8), dtype=torch.float32, device=flag_gems.device)
+    weight = torch.randn((8,), dtype=torch.float32, device=flag_gems.device)
+    out, res = flag_gems.fused_add_rms_norm(empty_x, empty_r, [8], weight=weight)
+    assert out is empty_x and res is empty_r
+
+    x_expanded = torch.randn(
+        (1, 8), dtype=torch.float32, device=flag_gems.device
+    ).expand(4, 8)
+    residual = torch.randn((4, 8), dtype=torch.float32, device=flag_gems.device)
+    residual_orig = residual.clone()
+    with pytest.raises(RuntimeError):
+        flag_gems.fused_add_rms_norm(x_expanded, residual, [8], weight=weight)
+    assert torch.equal(residual, residual_orig)
