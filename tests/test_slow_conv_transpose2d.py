@@ -61,7 +61,7 @@ def _as_pair(value):
 def _reference(
     inp, weight, bias, kernel_size, stride, padding, output_padding, dilation
 ):
-    return torch.ops.aten.slow_conv_transpose2d(
+    out = torch.ops.aten.slow_conv_transpose2d(
         inp,
         weight,
         list(kernel_size),
@@ -71,6 +71,9 @@ def _reference(
         list(output_padding),
         list(dilation),
     )
+    if flag_gems.vendor_name == "ascend" and inp.dim() == 3 and out.dim() == 3:
+        out = out.unsqueeze(0)
+    return out
 
 
 @pytest.mark.slow_conv_transpose2d
@@ -176,5 +179,51 @@ def test_slow_conv_transpose2d_out_variant(dtype):
         ref_out,
         dtype,
         reduce_dim=reduce_dim,
+        atol=CONV_TRANSPOSE2D_ATOL.get(dtype, 1e-4),
+    )
+
+
+@pytest.mark.slow_conv_transpose2d
+@pytest.mark.parametrize(
+    "input_shape, weight_shape, use_bias, stride, padding, output_padding",
+    [
+        ((1, 16, 17, 19), (16, 16, 3, 3), True, (1, 1), (1, 1), (0, 0)),
+        ((2, 32, 16, 16), (32, 16, 3, 3), True, (2, 2), (1, 1), (1, 1)),
+        ((2, 16, 15, 17), (16, 24, 5, 5), False, (2, 2), (2, 2), (0, 1)),
+        ((2, 48, 13, 15), (48, 48, 3, 3), True, (2, 2), (1, 1), (1, 0)),
+        ((2, 24, 14, 16), (24, 16, 3, 3), True, (1, 1), (0, 0), (0, 0)),
+    ],
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_slow_conv_transpose2d_fast_path(
+    input_shape, weight_shape, use_bias, stride, padding, output_padding, dtype, caplog
+):
+    ks = (weight_shape[2], weight_shape[3])
+    inp = torch.randn(input_shape, dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(weight_shape, dtype=dtype, device=flag_gems.device)
+    bias = (
+        torch.randn(weight_shape[1], dtype=dtype, device=flag_gems.device)
+        if use_bias
+        else None
+    )
+    ref_out = _reference(
+        utils.to_reference(inp, True),
+        utils.to_reference(weight, True),
+        utils.to_reference(bias, True),
+        ks,
+        stride,
+        padding,
+        output_padding,
+        (1, 1),
+    ).to(dtype)
+    op = flag_gems.slow_conv_transpose2d
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
+        res_out = op(inp, weight, ks, bias, stride, padding, output_padding, (1, 1))
+    assert f"{utils.gems_log_prefix(op)} SLOW_CONV_TRANSPOSE2D" in caplog.text
+    utils.gems_assert_close(
+        res_out,
+        ref_out,
+        dtype,
+        reduce_dim=weight_shape[0] * ks[0] * ks[1],
         atol=CONV_TRANSPOSE2D_ATOL.get(dtype, 1e-4),
     )

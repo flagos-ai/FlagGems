@@ -65,7 +65,7 @@ def test_slow_conv_transpose2d(dtype):
     bench = SlowConvTranspose2dBenchmark(
         op_name="slow_conv_transpose2d",
         torch_op=torch.ops.aten.slow_conv_transpose2d,
-        gems_op=flag_gems.ops.slow_conv_transpose2d,
+        gems_op=flag_gems.slow_conv_transpose2d,
         dtypes=[dtype],
     )
     bench.run()
