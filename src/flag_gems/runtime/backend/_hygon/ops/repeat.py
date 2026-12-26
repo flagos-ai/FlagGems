@@ -176,6 +176,16 @@ def repeat_backward(grad, repeats, input_shape):
         n * r for n, r in zip(shape, repeats)
     ):
         raise RuntimeError("repeat_backward received incompatible shapes")
+    if len(repeats) > len(input_shape) and grad.dtype in (
+        torch.float16,
+        torch.bfloat16,
+    ):
+        # The direct Hygon provider must retain the same leading-axis
+        # rounding as the common autograd bridge. The native flat sum remains
+        # appropriate when no intermediate reduced-dtype partial is required.
+        from flag_gems.ops.repeat import repeat_backward as common_repeat_backward
+
+        return common_repeat_backward(grad, repeats, input_shape)
     out = torch.empty(input_shape, dtype=grad.dtype, device=grad.device)
     if out.numel():
         with torch_device_fn.device(grad.device):
@@ -192,22 +202,18 @@ def repeat_backward(grad, repeats, input_shape):
     return out
 
 
-class RepeatAutogradFunction(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, inp, sizes):
-        ctx.input_shape = tuple(inp.shape)
-        ctx.sizes = tuple(sizes)
-        return _repeat_impl(inp, ctx.sizes)
-
-    @staticmethod
-    def backward(ctx, grad):
-        return repeat_backward(grad, ctx.sizes, ctx.input_shape), None
-
-
 def repeat(inp: torch.Tensor, sizes) -> torch.Tensor:
-    logger.debug("GEMS_HYGON REPEAT")
+    if inp.ndim == 0 and len(sizes) == 0:
+        from flag_gems.ops.repeat import repeat as common_repeat
+
+        return common_repeat(inp, sizes)
     if torch.is_grad_enabled() and inp.requires_grad:
-        return RepeatAutogradFunction.apply(inp, sizes)
+        from flag_gems.ops.repeat import RepeatAutogradFunction
+
+        # autograd.Function.forward runs with gradient recording disabled,
+        # so the same entry can keep its vendor-specific forward kernel.
+        return RepeatAutogradFunction.apply(inp, sizes, repeat)
+    logger.debug("GEMS_HYGON REPEAT")
     return _repeat_impl(inp, sizes)
 
 
