@@ -20,8 +20,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.log_sigmoid import _log1p_exp_neg_abs
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import tl_extra_shim
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +42,7 @@ def log_sigmoid_forward_kernel(
     # log1p preserves the positive tail when 1 + exp(-x) rounds to 1.
     x_f32 = x.to(tl.float32)
     buffer_val = tl.exp(-tl.abs(x_f32))
-    log_sigmoid_val = tl.minimum(x_f32, 0.0) - tl_extra_shim.log1p(buffer_val)
+    log_sigmoid_val = tl.minimum(x_f32, 0.0) - _log1p_exp_neg_abs(buffer_val)
 
     tl.store(output_ptr + offsets, log_sigmoid_val.to(x.dtype), mask=mask)
     tl.store(buffer_ptr + offsets, buffer_val.to(x.dtype), mask=mask)
