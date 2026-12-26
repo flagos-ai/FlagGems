@@ -243,7 +243,7 @@ from .foreach_clamp_max_scalar_list_ import (
     foreach_clamp_max_scalar_list_,
 )
 from .foreach_copy import foreach_copy
-from .foreach_copy_ import foreach_copy_
+from .foreach_copy_ import _foreach_copy_, foreach_copy_
 from .foreach_cos_ import foreach_cos_
 from .foreach_cosh import foreach_cosh
 from .foreach_cosh_ import foreach_cosh_
@@ -882,6 +882,7 @@ __all__ = [
     "foreach_ceil",
     "foreach_clamp_max_scalar_list_",
     "foreach_copy",
+    "_foreach_copy_",
     "foreach_copy_",
     "foreach_cos_",
     "foreach_cosh",
