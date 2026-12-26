@@ -159,13 +159,18 @@ def test_topk_radix_tle_config_uses_large_fp32_shape_heuristic(
     utils.gems_assert_equal(host.gather(-1, ids), values.cpu())
     assert ((ids >= 0) & (ids < width)).all()
     assert (ids.sort(dim=-1).values.diff(dim=-1) != 0).all()
-    launches = [
-        rec.getMessage()
-        for rec in caplog.records
-        if rec.getMessage().startswith("GEMS TOPK TLE_RADIX")
-    ]
-    if launches:
+    messages = [rec.getMessage() for rec in caplog.records]
+    launches = [msg for msg in messages if msg.startswith("GEMS TOPK TLE_RADIX")]
+    hopper_rows = dtype == torch.float32 and torch.cuda.get_device_capability(
+        x.device
+    ) == (9, 0)
+    if hopper_rows:
+        assert "GEMS TOPK ROW_SELECTION" in messages
+        assert not launches
+    elif flag_gems.utils.HAS_TLE:
         assert launches == ["GEMS TOPK TLE_RADIX block=%d bits=%d warps=%d" % config]
+    else:
+        assert not launches
 
 
 @pytest.mark.topk
