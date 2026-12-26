@@ -266,6 +266,51 @@ def test_softmax_backward_consumes_forward_output(dtype):
 
 @pytest.mark.softmax_backward
 @pytest.mark.softmax_backward_data
+@pytest.mark.skipif(not utils.bf16_is_supported, reason="requires BF16")
+def test_softmax_backward_bf16_from_logits(record_property):
+    """Include the rounding of the saved probabilities in the gradient error."""
+    dtype = torch.bfloat16
+    generator = torch.Generator(device=flag_gems.device).manual_seed(520701)
+
+    def draw():
+        x = torch.randn(
+            (1025, 64),
+            dtype=torch.float32,
+            device=flag_gems.device,
+            generator=generator,
+        )
+        x[:, ::31] *= 4
+        return x.to(dtype)
+
+    logits, grad = draw(), draw()
+    saved = flag_gems.softmax(logits, -1)
+    actual = flag_gems.softmax_backward(grad, saved, -1, dtype)
+
+    # Recompute from the original inputs. Upcasting saved would preserve its
+    # rounding error. CPU also provides FP64 on devices without double support.
+    ref_logits, ref_grad = utils.to_reference(logits), utils.to_reference(grad)
+    x = ref_logits.cpu().double().requires_grad_()
+    expected = torch.autograd.grad(torch.softmax(x, -1), x, ref_grad.cpu().double())[0]
+    native = torch.ops.aten._softmax_backward_data(
+        ref_grad, torch.softmax(ref_logits, -1), -1, dtype
+    )
+    actual_fp64 = actual.cpu().double()
+    record_property("max_abs_error_fp64", (actual_fp64 - expected).abs().max().item())
+    record_property(
+        "torch_bf16_max_abs_error_fp64",
+        (native.cpu().double() - expected).abs().max().item(),
+    )
+
+    utils.gems_assert_close(actual, native, dtype, reduce_dim=logits.size(-1))
+    # Allow two BF16 rounding steps (probabilities and gradient) on this
+    # fixed fixture. Compare against the unrounded reference even near zero.
+    torch.testing.assert_close(
+        actual_fp64, expected, atol=2 * torch.finfo(dtype).eps, rtol=0
+    )
+
+
+@pytest.mark.softmax_backward
+@pytest.mark.softmax_backward_data
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_softmax_backward_half_to_float(dtype):
     """A ``half_to_float`` forward keeps the input dtype for the gradient."""
