@@ -29,6 +29,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.ops.bmm import _matrix_gradients_kernel
 from flag_gems.utils import libentry, libtuner
+from flag_gems.utils.gemm_contract import matrix_contract
 
 logger = logging.getLogger(__name__)
 
@@ -482,6 +483,7 @@ def _launch_legacy_mm(a, b, c, M, K, N):
     )
 
 
+@matrix_contract(2)
 def mm(a, b):
     logger.debug("GEMS_ENFLAME_GCU400 MM")
     if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
@@ -548,6 +550,7 @@ def _mm_forward(a, b):
     return c
 
 
+@matrix_contract(2, out=True, contiguous_out=True)
 def mm_out(a, b, *, out):
     logger.debug("GEMS_ENFLAME_GCU400 MM_OUT")
     assert a.shape[1] == b.shape[0], "incompatible dimensions"
