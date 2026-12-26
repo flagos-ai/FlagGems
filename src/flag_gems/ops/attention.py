@@ -436,6 +436,7 @@ def _attn_bwd_dkdv(
     num_steps,  #
     MASK: tl.constexpr,
     BLOCK_DMODEL_ACTUAL: tl.constexpr,
+    CAUSAL_DELTA: tl.constexpr,
 ):
     # BLOCK_M1: 32
     # BLOCK_N1: 128
@@ -479,7 +480,7 @@ def _attn_bwd_dkdv(
         ]  # (BLOCK_N1, BLOCK_M1)
         # Autoregressive masking.
         if MASK:
-            mask &= offs_m[None, :] >= offs_n[:, None]
+            mask &= offs_m[None, :] + CAUSAL_DELTA >= offs_n[:, None]
         pT = tl.where(mask, pT, 0.0)  # (BLOCK_N1, BLOCK_M1)
 
         do = tl.load(
@@ -534,6 +535,7 @@ def _attn_bwd_dq(
     num_steps,  #
     MASK: tl.constexpr,
     BLOCK_DMODEL_ACTUAL: tl.constexpr,
+    CAUSAL_DELTA: tl.constexpr,
 ):
     offs_m = start_m + tl.arange(0, BLOCK_M2)
     offs_m_mask = offs_m < Q_CTX
@@ -560,9 +562,7 @@ def _attn_bwd_dq(
         mask = (offs_m < Q_CTX)[:, None] & (offs_n < KV_CTX)[None, :]
         # Autoregressive masking.
         if MASK:
-            # mask = (offs_m[:, None] >= offs_n[None, :])
-            # mask = (offs_m[:, None] >= offs_n[None, :]) & (offs_m < N_CTX)[:, None] & (offs_n < N_CTX)[None, :]
-            mask &= offs_m[:, None] >= offs_n[None, :]
+            mask &= offs_m[:, None] + CAUSAL_DELTA >= offs_n[None, :]
         p = tl.where(mask, p, 0.0)
         # Compute dP and dS.
         dp = tl.dot(do, vT).to(tl.float32)
@@ -655,6 +655,7 @@ def _attn_bwd(
     BLOCK_DMODEL: tl.constexpr,
     BLOCK_DMODEL_ACTUAL: tl.constexpr,
     IS_CAUSAL: tl.constexpr = True,
+    CAUSAL_DELTA: tl.constexpr = 0,
 ):
     LN2: tl.constexpr = 0.6931471824645996  # = ln(2)
 
@@ -709,12 +710,16 @@ def _attn_bwd(
         # Causal: masked diagonal phase, then unmasked above-diagonal phase.
         # Non-causal: skip masked phase, single unmasked pass over all Q rows.
         if IS_CAUSAL:
-            # The causal mask is q_idx >= kv_idx, so for KV block starting at
-            # start_n, the first Q row that can attend is start_n itself.
-            start_m = start_n
-            # Clamp to valid Q range
-            if start_m < Q_CTX:
-                end_m = min(start_m + BLOCK_N1, Q_CTX)
+            # The causal mask is q_idx + CAUSAL_DELTA >= kv_idx.  With
+            # CAUSAL_DELTA == 0 this is the upper-left triangle (q_idx >=
+            # kv_idx); lower-right aligned masking (kv_len - q_len) sets
+            # CAUSAL_DELTA accordingly.  For this KV block the diagonal band
+            # spans Q rows [start_n - CAUSAL_DELTA, start_n - CAUSAL_DELTA +
+            # BLOCK_N1), intersected with the valid Q rows.
+            band_start = start_n - CAUSAL_DELTA
+            start_m = max(band_start, 0)
+            end_m = min(band_start + BLOCK_N1, Q_CTX)
+            if end_m > start_m:
                 num_steps = (end_m - start_m + MASK_BLOCK_M1 - 1) // MASK_BLOCK_M1
                 dk, dv = _attn_bwd_dkdv(
                     dk,
@@ -739,9 +744,11 @@ def _attn_bwd(
                     num_steps,  #
                     MASK=True,  #
                     BLOCK_DMODEL_ACTUAL=BLOCK_DMODEL_ACTUAL,
+                    CAUSAL_DELTA=CAUSAL_DELTA,
                 )
                 start_m += num_steps * MASK_BLOCK_M1
-            # else: start_n >= Q_CTX, no Q rows can attend to this KV block
+            # else: no Q row attends to this KV block (start_m >= Q_CTX) or the
+            # whole block is visible to every Q row (end_m <= start_m == 0)
         else:
             start_m = 0
 
@@ -772,6 +779,7 @@ def _attn_bwd(
                 num_steps,  #
                 MASK=False,  #
                 BLOCK_DMODEL_ACTUAL=BLOCK_DMODEL_ACTUAL,
+                CAUSAL_DELTA=CAUSAL_DELTA,
             )
 
         dv_ptrs = DV + offs_n[:, None] * dk_stride_tok + offs_k[None, :] * stride_d
@@ -810,12 +818,24 @@ def _attn_bwd(
         )
 
         if IS_CAUSAL:
-            # Masked diagonal phase: KV columns [diag_n, end_n)
-            # diag_n is the KV position where the causal boundary starts for
-            # this Q block. Only needed when diag_n < KV_CTX.
-            diag_n = min(start_m, KV_CTX)
-            end_n = min(start_m + BLOCK_M2, KV_CTX)
-            num_steps = (end_n - diag_n + MASK_BLOCK_N2 - 1) // MASK_BLOCK_N2
+            # Masked diagonal phase: KV columns [masked_start, end_n)
+            band_start = start_m + CAUSAL_DELTA
+            diag_n = min(max(band_start, 0), KV_CTX)
+            end_n = min(max(band_start + BLOCK_M2, 0), KV_CTX)
+            # The unmasked phase walks columns from 0 in stage2_block_n tiles,
+            # so the masked phase must start on that tile boundary.  Otherwise
+            # a non-multiple diag_n (CAUSAL_DELTA != 0) would make the last
+            # unmasked tile overshoot into masked columns.  CAUSAL_DELTA == 0
+            # keeps the original upper-left boundaries untouched.
+            if CAUSAL_DELTA == 0:
+                masked_start = diag_n
+            else:
+                masked_start = diag_n - (diag_n % stage2_block_n)
+            num_steps = (
+                (end_n - masked_start + MASK_BLOCK_N2 - 1) // MASK_BLOCK_N2
+                if end_n > masked_start
+                else 0
+            )
 
             if num_steps > 0:
                 dq = _attn_bwd_dq(
@@ -835,14 +855,15 @@ def _attn_bwd(
                     MASK_BLOCK_N2,
                     BLOCK_DMODEL,  #
                     start_m,
-                    diag_n,
+                    masked_start,
                     num_steps,  #
                     MASK=True,  #
                     BLOCK_DMODEL_ACTUAL=BLOCK_DMODEL_ACTUAL,
+                    CAUSAL_DELTA=CAUSAL_DELTA,
                 )
 
-            # Unmasked phase: KV columns [0, diag_n), all fully visible.
-            stage2_num_steps = (diag_n + stage2_block_n - 1) // stage2_block_n
+            # Unmasked phase: KV columns [0, masked_start), all fully visible.
+            stage2_num_steps = masked_start // stage2_block_n
         else:
             # Non-causal: single unmasked pass over all KV columns.
             stage2_num_steps = (KV_CTX + stage2_block_n - 1) // stage2_block_n
@@ -869,6 +890,7 @@ def _attn_bwd(
                 stage2_num_steps,  #
                 MASK=False,  #
                 BLOCK_DMODEL_ACTUAL=BLOCK_DMODEL_ACTUAL,
+                CAUSAL_DELTA=CAUSAL_DELTA,
             )
 
         # Write back dQ.
@@ -1008,6 +1030,7 @@ def scaled_dot_product_attention_backward(
     is_causal=False,
     scale=None,
     enable_gqa=False,
+    causal_delta=0,
 ):
     logger.debug("GEMS SCALED_DOT_PRODUCT_ATTENTION_BACKWARD")
     # shape constraints
@@ -1022,6 +1045,11 @@ def scaled_dot_product_attention_backward(
         sm_scale = 1.0 / (HEAD_DIM_K**0.5)
     else:
         sm_scale = scale
+
+    # causal_delta shifts the causal mask: key j is visible to query i iff
+    # j <= i + causal_delta.  0 selects the usual upper-left triangle; the
+    # lower-right alignment (e.g. MetaX native SDPA) uses KV_CTX - Q_CTX.
+    causal_delta = int(causal_delta) if is_causal else 0
 
     assert do.is_contiguous()
     assert (
@@ -1135,6 +1163,7 @@ def scaled_dot_product_attention_backward(
         BLOCK_DMODEL=BLOCK_DMODEL,  #
         BLOCK_DMODEL_ACTUAL=BLOCK_DMODEL_ACTUAL,  #
         IS_CAUSAL=is_causal,  #
+        CAUSAL_DELTA=causal_delta,  #
     )
 
     if group_head > 1:
