@@ -40,10 +40,9 @@ def _select_copy_contig_kernel(
     for a contiguous input with ``dim == 0`` is itself a contiguous tensor
     carrying the correct data pointer (its storage offset is folded in).
     """
-    pid = tl.program_id(axis=0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    pid = tl.program_id(axis=0).to(tl.int64)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     mask = offsets < n_elements
-    offsets = offsets.to(tl.int64)
     values = tl.load(src_ptr + offsets, mask=mask)
     tl.store(dst_ptr + offsets, values, mask=mask)
 
@@ -82,10 +81,9 @@ def _select_copy_strided_kernel(
     precomputed ``src_offset`` (the selected position along ``dim`` and the
     input's storage offset are folded into it).
     """
-    pid = tl.program_id(axis=0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    pid = tl.program_id(axis=0).to(tl.int64)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     mask = offsets < n_elements
-    offsets = offsets.to(tl.int64)
 
     src_strides = [s0, s1, s2, s3, s4, s5, s6, s7]
     slice_dims = [d0, d1, d2, d3, d4, d5, d6, d7]
