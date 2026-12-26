@@ -163,6 +163,217 @@ def nll_loss_nd_backward_kernel(
     )
 
 
+@libentry()
+@triton.jit(do_not_specialize=["ignore_index"])
+def _nll_matrix_forward(
+    INPUT,
+    TARGET,
+    WEIGHT,
+    OUT,
+    TOTAL_WEIGHT,
+    PARTIAL,
+    N: tl.constexpr,
+    C,
+    ROW_STRIDE,
+    CLASS_STRIDE,
+    TARGET_STRIDE,
+    WEIGHT_STRIDE,
+    ignore_index,
+    HAS_WEIGHT: tl.constexpr,
+    REDUCTION: tl.constexpr,
+    VECTOR: tl.constexpr,
+    ACC: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    row = pid * BLOCK + tl.arange(0, BLOCK)
+    label = tl.load(TARGET + row * TARGET_STRIDE, row < N, other=ignore_index)
+    valid = (row < N) & (label != ignore_index) & (label >= 0) & (label < C)
+    value = tl.load(
+        INPUT + row.to(tl.int64) * ROW_STRIDE + label * CLASS_STRIDE,
+        valid,
+        other=0,
+    ).to(ACC)
+    if HAS_WEIGHT:
+        weight = tl.load(WEIGHT + label * WEIGHT_STRIDE, valid, other=0).to(ACC)
+    else:
+        weight = valid.to(ACC)
+    loss = -value * weight
+    if REDUCTION == 0:
+        tl.store(OUT + row, loss, row < N)
+        if VECTOR:
+            tl.store(TOTAL_WEIGHT, tl.sum(weight, 0))
+        elif pid == 0:
+            tl.store(TOTAL_WEIGHT, 0)
+    else:
+        loss_sum = tl.sum(loss, 0)
+        weight_sum = tl.sum(weight, 0)
+        if tl.num_programs(0) == 1:
+            tl.store(OUT, loss_sum / weight_sum if REDUCTION == 1 else loss_sum)
+            tl.store(TOTAL_WEIGHT, weight_sum)
+        else:
+            tl.store(PARTIAL + 2 * pid, loss_sum)
+            tl.store(PARTIAL + 2 * pid + 1, weight_sum)
+
+
+@libentry()
+@triton.jit
+def _nll_matrix_finish(
+    PARTIAL,
+    OUT,
+    TOTAL_WEIGHT,
+    TILES: tl.constexpr,
+    REDUCTION: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    tile = tl.arange(0, BLOCK)
+    loss = tl.sum(tl.load(PARTIAL + 2 * tile, tile < TILES, other=0), 0)
+    weight = tl.sum(tl.load(PARTIAL + 2 * tile + 1, tile < TILES, other=0), 0)
+    tl.store(TOTAL_WEIGHT, weight)
+    tl.store(OUT, loss / weight if REDUCTION == 1 else loss)
+
+
+def _nll_matrix_forward_impl(inp, target, weight, reduction, ignore_index):
+    vector = inp.ndim == 1
+    rows = target.numel()
+    out = torch.empty(
+        target.shape if reduction == 0 else (), device=inp.device, dtype=inp.dtype
+    )
+    total = torch.empty((), device=inp.device, dtype=inp.dtype)
+    # Keep moderate reductions in one workgroup. For larger inputs split
+    # the gather across workgroups so memory latency can overlap on the DCU.
+    cap = 4096 if reduction != 0 and rows <= 4096 else 256
+    block = max(64, min(cap, triton.next_power_of_2(rows)))
+    tiles = triton.cdiv(rows, block)
+    accum_dtype = torch.float64 if inp.dtype == torch.float64 else torch.float32
+    partial = (
+        torch.empty((tiles, 2), device=inp.device, dtype=accum_dtype)
+        if tiles > 1 and reduction != 0
+        else out
+    )
+    with torch_device_fn.device(inp.device):
+        _nll_matrix_forward[(tiles,)](
+            inp,
+            target,
+            inp if weight is None else weight,
+            out,
+            total,
+            partial,
+            rows,
+            inp.shape[-1],
+            0 if vector else inp.stride(0),
+            inp.stride(-1),
+            0 if target.ndim == 0 else target.stride(0),
+            0 if weight is None else weight.stride(0),
+            ignore_index,
+            HAS_WEIGHT=weight is not None,
+            REDUCTION=reduction,
+            VECTOR=vector,
+            ACC=tl.float64 if accum_dtype == torch.float64 else tl.float32,
+            BLOCK=block,
+            num_warps=1 if block <= 128 else (4 if block <= 1024 else 8),
+        )
+        if tiles > 1 and reduction != 0:
+            _nll_matrix_finish[(1,)](
+                partial,
+                out,
+                total,
+                tiles,
+                REDUCTION=reduction,
+                BLOCK=triton.next_power_of_2(tiles),
+                num_warps=4,
+            )
+    return out, total
+
+
+@libentry()
+@triton.jit(do_not_specialize=["ignore_index"])
+def _spatial_nll_reduce(
+    X,
+    TARGET,
+    WEIGHT,
+    OUT,
+    TOTAL,
+    PARTIAL,
+    COUNT,
+    C,
+    SPATIAL: tl.constexpr,
+    ignore_index,
+    REDUCTION: tl.constexpr,
+    SINGLE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    i = pid * BLOCK + tl.arange(0, BLOCK)
+    label = tl.load(TARGET + i, i < COUNT, other=ignore_index)
+    valid = (i < COUNT) & (label != ignore_index) & (label >= 0) & (label < C)
+    row = i // SPATIAL
+    off = (row.to(tl.int64) * C + label) * SPATIAL + i % SPATIAL
+    x = tl.load(X + off, valid, other=0).to(tl.float32)
+    if WEIGHT is None:
+        w = valid.to(tl.float32)
+    else:
+        w = tl.load(WEIGHT + label, valid, other=0).to(tl.float32)
+    value = -x * w
+    if REDUCTION == 0:
+        tl.store(OUT + i, value, i < COUNT)
+        if pid == 0:
+            tl.store(TOTAL, 0.0)
+    else:
+        loss = tl.sum(value, axis=0)
+        denom = tl.sum(w, axis=0)
+        if SINGLE:
+            tl.store(OUT, loss / denom if REDUCTION == 1 else loss)
+            tl.store(TOTAL, denom)
+        else:
+            tl.store(PARTIAL + 2 * pid, loss)
+            tl.store(PARTIAL + 2 * pid + 1, denom)
+
+
+def _spatial_nll(input, target, weight, reduction, ignore_index):
+    count = target.numel()
+    block = max(64, triton.next_power_of_2(count)) if count <= 4096 else 256
+    tiles = triton.cdiv(count, block)
+    output = input.new_empty(target.shape if reduction == 0 else ())
+    total = torch.empty(
+        (), device=input.device, dtype=torch.float32 if reduction == 1 else input.dtype
+    )
+    split = tiles > 1 and reduction != 0
+    partial = (
+        torch.empty((tiles, 2), device=input.device, dtype=torch.float32)
+        if split
+        else output
+    )
+    with torch_device_fn.device(input.device):
+        _spatial_nll_reduce[(tiles,)](
+            input,
+            target,
+            weight,
+            output,
+            total,
+            partial,
+            count,
+            input.shape[1],
+            math.prod(input.shape[2:]),
+            ignore_index,
+            reduction,
+            tiles == 1,
+            block,
+            num_warps=4 if block <= 1024 else 8,
+        )
+        if split:
+            _nll_matrix_finish[(1,)](
+                partial,
+                output,
+                total,
+                tiles,
+                reduction,
+                triton.next_power_of_2(tiles),
+                num_warps=4,
+            )
+    return output, total
+
+
 def nll_loss_nd_forward(
     input: torch.Tensor,
     target: torch.Tensor,
@@ -170,7 +381,27 @@ def nll_loss_nd_forward(
     reduction: int = 1,
     ignore_index: int = -100,
 ):
-    logger.debug("GEMS_HYGON NLL_LOSS_ND_FWD")
+    logger.debug("GEMS_HYGON NLL_LOSS_ND_FORWARD")
+    if (
+        input.ndim >= 3
+        and input.is_contiguous()
+        and target.is_contiguous()
+        and input.dtype in (torch.float32, torch.float16, torch.bfloat16)
+        and target.dtype in (torch.int64, torch.int32)
+        and target.shape == input.shape[:1] + input.shape[2:]
+        and 0 < target.numel() <= 2**20
+        and reduction in (0, 1, 2)
+        and input.device == target.device
+        and (
+            weight is None
+            or (
+                weight.shape == input.shape[1:2]
+                and weight.is_contiguous()
+                and weight.device == input.device
+            )
+        )
+    ):
+        return _spatial_nll(input, target, weight, reduction, ignore_index)
     if target.numel() == 0:
         shape = target.shape if reduction == 0 else ()
         out = torch.empty(shape, device=input.device, dtype=input.dtype)
@@ -182,6 +413,18 @@ def nll_loss_nd_forward(
             )
         return out, total_weight
     if input.dim() < 3:
+        if (
+            (
+                (input.ndim == 1 and target.numel() == 1 and target.ndim <= 1)
+                or (input.ndim == 2 and target.shape == input.shape[:1])
+            )
+            and (weight is None or weight.shape == input.shape[-1:])
+            and reduction in (0, 1, 2)
+            and target.numel() <= 2**20
+        ):
+            return _nll_matrix_forward_impl(
+                input, target, weight, reduction, ignore_index
+            )
         out, total_weight = nll_loss_2d(
             input, target, weight=weight, reduction=reduction, ignore_index=ignore_index
         )
@@ -871,6 +1114,9 @@ class _HygonNLLLossForwardFunction(torch.autograd.Function):
 
 def nll_loss_forward(self, target, weight=None, reduction=1, ignore_index=-100):
     """Match aten::nll_loss_forward while keeping backend-aware autograd."""
+    logger.debug("GEMS_HYGON NLL_LOSS_FORWARD")
+    if not self.requires_grad and (weight is None or not weight.requires_grad):
+        return nll_loss_nd_forward(self, target, weight, reduction, ignore_index)
     return _HygonNLLLossForwardFunction.apply(
         self, target, weight, reduction, ignore_index
     )

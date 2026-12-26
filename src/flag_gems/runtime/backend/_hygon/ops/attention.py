@@ -26,6 +26,7 @@ from flag_gems.config import use_c_extension
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 
+from ._dense_attention import dense_forward, supports_dense
 from .flash_api import mha_fwd, mha_varlan_fwd
 from .flash_kernel import keep
 
@@ -842,6 +843,9 @@ def scaled_dot_product_attention_forward(
     enable_gqa=False,
 ):
     logger.debug("GEMS_HYGON SCALED_DOT_PRODUCT_ATTENTION_FORWARD")
+    if attn_mask is None and dropout_p == 0.0 and supports_dense(query, key, value):
+        return dense_forward(query, key, value, is_causal, scale, natural=False)
+
     # shape constraints
     HEAD_DIM_Q, HEAD_DIM_K = query.shape[-1], key.shape[-1]
     # when v is in float8_e5m2 it is transposed.

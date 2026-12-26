@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from flag_gems.ops.is_same_size import is_same_size
+
 from ._adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
 from ._adaptive_avg_pool3d_backward import _adaptive_avg_pool3d_backward
+from ._addmm_activation import _addmm_activation
 from ._amp_foreach_non_finite_check_and_unscale_ import (
     _amp_foreach_non_finite_check_and_unscale_,
 )
@@ -181,14 +184,21 @@ from ._fused_rms_norm_backward import (
 # Hygon internal implementation for attention
 from ._masked_scale import _masked_scale
 from ._native_batch_norm_legit_no_training import _native_batch_norm_legit_no_training
+from ._native_multi_head_attention import _native_multi_head_attention
+from ._sample_dirichlet import _sample_dirichlet
 from ._scaled_dot_product_attention_math_for_mps import (
     _scaled_dot_product_attention_math_for_mps,
 )
 from ._scaled_dot_product_flash_attention import _scaled_dot_product_flash_attention
+from ._sparse_softmax_backward_data import _sparse_softmax_backward_data
 from ._thnn_fused_lstm_cell import _thnn_fused_lstm_cell
+from ._weight_int4pack_mm_with_scales_and_zeros import (
+    _weight_int4pack_mm_with_scales_and_zeros,
+)
 from .adaptive_avg_pool2d_backward import adaptive_avg_pool2d_backward
 from .adaptive_max_pool2d_backward import adaptive_max_pool2d_backward
 from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
+from .addbmm import addbmm
 from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
 from .addmm_ import addmm_
 from .addmv_ import addmv_
@@ -207,10 +217,12 @@ from .attention import (  # noqa: F401
     scaled_dot_product_attention_forward,
 )
 from .avg_pool1d import avg_pool1d
+from .avg_pool2d import avg_pool2d_backward
 from .avg_pool3d_backward import avg_pool3d_backward
 from .baddbmm import baddbmm, baddbmm_out
 from .baddbmm_ import baddbmm_
 from .beam_search_score import beam_search_score
+from .binary_cross_entropy import binary_cross_entropy
 from .binary_cross_entropy_backward import binary_cross_entropy_backward
 from .block_diag import block_diag
 from .bmm import bmm, bmm_out
@@ -224,8 +236,10 @@ from .conv2d import conv2d
 from .conv_depthwise2d import conv_depthwise2d
 from .conv_tbc import conv_tbc
 from .conv_tbc_backward import conv_tbc_backward
+from .conv_transpose2d import conv_transpose2d
 from .convolution_overrideable import convolution_overrideable
 from .convolution_overrideable_out import convolution_overrideable_out
+from .cudnn_batch_norm_backward import cudnn_batch_norm_backward
 from .cudnn_convolution import cudnn_convolution
 from .dequantize import dequantize
 from .diagonal_scatter import diagonal_scatter
@@ -245,10 +259,12 @@ from .divide import divide
 from .embedding_bag import _embedding_bag, _embedding_bag_forward_only
 from .embedding_bag_backward import _embedding_bag_backward
 from .embedding_bag_dense_backward import embedding_bag_dense_backward
+from .embedding_renorm_ import embedding_renorm_
 from .expand_copy import expand_copy
 from .exponential import exponential
 from .exponential_ import exponential_
 from .feature_dropout import feature_dropout as feature_dropout
+from .fft_irfftn import fft_irfftn
 from .fill import (
     fill_scalar,
     fill_scalar_,
@@ -274,6 +290,7 @@ from .gcd_ import gcd_
 from .gelu import gelu, gelu_, gelu_backward
 from .greater_ import greater_
 from .grid_sampler_3d import grid_sampler_3d
+from .group_gemm import group_mm
 from .grouped_gemm_w8a8 import grouped_gemm_w8a8
 from .hadamard_transform import hadamard_transform  # noqa: F401
 from .hardsigmoid_backward import hardsigmoid_backward
@@ -304,6 +321,7 @@ from .linalg_solve_triangular import (
     linalg_solve_triangular_out,
 )
 from .linear import linear
+from .linear_backward import linear_backward
 from .log_normal_ import log_normal_
 from .lstm import lstm
 from .masked_scale import masked_scale
@@ -331,7 +349,7 @@ from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian
 from .nansum import nansum, nansum_out
 from .nll_loss2d import nll_loss2d
 from .nll_loss_backward import heur_block_n, nll_loss_backward  # noqa: F401
-from .nll_loss_nd import nll_loss_forward, nll_loss_nd_backward
+from .nll_loss_nd import nll_loss_forward, nll_loss_nd_backward, nll_loss_nd_forward
 from .nonzero_numpy import nonzero_numpy
 from .norm_scalaropt_dim import norm_scalaropt_dim
 from .nuclear_norm import nuclear_norm
@@ -345,6 +363,8 @@ from .pow import (
     pow_tensor_tensor,
     pow_tensor_tensor_,
 )
+from .quantize_per_channel import quantize_per_channel
+from .quantize_per_tensor import quantize_per_tensor
 from .randperm import randperm
 from .reflection_pad1d_backward import reflection_pad1d_backward
 from .reflection_pad3d_backward import reflection_pad3d_backward
@@ -363,6 +383,7 @@ from .replication_pad2d_backward import (
 )
 from .replication_pad3d_backward import replication_pad3d_backward
 from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8  # noqa: F401
+from .rnn_tanh import rnn_tanh_data
 from .router_gemm import router_gemm
 from .rrelu_with_noise import rrelu_with_noise, rrelu_with_noise_
 from .scalar_tensor import scalar_tensor
@@ -379,6 +400,7 @@ from .silu import silu, silu_, silu_backward
 from .softplus_backward import softplus_backward as softplus_backward
 from .softshrink_backward import softshrink_backward
 from .sort import sort, sort_stable
+from .spdiags import spdiags
 from .special_bessel_j0 import special_bessel_j0
 from .special_chebyshev_polynomial_t import special_chebyshev_polynomial_t
 from .special_chebyshev_polynomial_t_out import special_chebyshev_polynomial_t_out
@@ -440,6 +462,7 @@ from .weight_norm import (  # noqa: F401
 __all__ = [
     "_adaptive_avg_pool2d_backward",
     "_adaptive_avg_pool3d_backward",
+    "_addmm_activation",
     "_amp_foreach_non_finite_check_and_unscale_",
     "_conj",
     "_conv_depthwise2d",
@@ -568,15 +591,20 @@ __all__ = [
     "_fused_rms_norm_backward",
     "_masked_scale",
     "_native_batch_norm_legit_no_training",
+    "_native_multi_head_attention",
+    "_sample_dirichlet",
     "_scaled_dot_product_attention_math_for_mps",
     "_scaled_dot_product_flash_attention",
+    "_sparse_softmax_backward_data",
     "_thnn_fused_gru_cell_backward",
     "_thnn_fused_gru_cell_backward_out",
     "_thnn_fused_lstm_cell",
     "_unique2",
+    "_weight_int4pack_mm_with_scales_and_zeros",
     "adaptive_avg_pool2d_backward",
     "adaptive_max_pool2d_backward",
     "adaptive_max_pool3d_backward",
+    "addbmm",
     "addmm",
     "addmm_",
     "addmm_dtype",
@@ -592,11 +620,13 @@ __all__ = [
     "argsort",
     "as_strided_scatter",
     "avg_pool1d",
+    "avg_pool2d_backward",
     "avg_pool3d_backward",
     "baddbmm",
     "baddbmm_",
     "baddbmm_out",
     "beam_search_score",
+    "binary_cross_entropy",
     "binary_cross_entropy_backward",
     "block_diag",
     "bmm",
@@ -617,8 +647,10 @@ __all__ = [
     "conv_depthwise2d",
     "conv_tbc",
     "conv_tbc_backward",
+    "conv_transpose2d",
     "convolution_overrideable",
     "convolution_overrideable_out",
+    "cudnn_batch_norm_backward",
     "cudnn_convolution",
     "dequantize",
     "diagonal_scatter",
@@ -627,10 +659,12 @@ __all__ = [
     "div_mode_",
     "divide",
     "embedding_bag_dense_backward",
+    "embedding_renorm_",
     "expand_copy",
     "exponential",
     "exponential_",
     "feature_dropout",
+    "fft_irfftn",
     "fill_scalar",
     "fill_scalar_",
     "fill_scalar_out",
@@ -658,6 +692,7 @@ __all__ = [
     "gelu_backward",
     "greater_",
     "grid_sampler_3d",
+    "group_mm",
     "grouped_gemm_w8a8",
     "hadamard_transform",
     "hardsigmoid_backward",
@@ -673,6 +708,7 @@ __all__ = [
     "inner",
     "int_mm",
     "int_mm_out",
+    "is_same_size",
     "isin",
     "jagged_to_padded_dense_forward",
     "layer_norm",
@@ -697,6 +733,7 @@ __all__ = [
     "linalg_solve_triangular",
     "linalg_solve_triangular_out",
     "linear",
+    "linear_backward",
     "log_normal_",
     "lstm",
     "masked_scale",
@@ -728,6 +765,7 @@ __all__ = [
     "nll_loss_backward",
     "nll_loss_forward",
     "nll_loss_nd_backward",
+    "nll_loss_nd_forward",
     "nonzero_numpy",
     "norm_scalaropt_dim",
     "nuclear_norm",
@@ -739,6 +777,8 @@ __all__ = [
     "pow_tensor_scalar_",
     "pow_tensor_tensor",
     "pow_tensor_tensor_",
+    "quantize_per_channel",
+    "quantize_per_tensor",
     "randperm",
     "reflection_pad1d_backward",
     "reflection_pad3d_backward",
@@ -756,6 +796,7 @@ __all__ = [
     "replication_pad2d_backward_grad_input",
     "replication_pad3d_backward",
     "rms_norm_w8a16_fp8",
+    "rnn_tanh_data",
     "router_gemm",
     "rrelu_with_noise",
     "rrelu_with_noise_",
@@ -780,6 +821,7 @@ __all__ = [
     "softshrink_backward",
     "sort",
     "sort_stable",
+    "spdiags",
     "special_bessel_j0",
     "special_chebyshev_polynomial_t",
     "special_chebyshev_polynomial_t_out",
