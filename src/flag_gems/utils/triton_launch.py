@@ -16,11 +16,12 @@ import torch
 
 
 def compile_aware_launch(entry):
-    """Trace a fixed-config LibEntry's JIT through PT2 without self-registering.
+    """Use Dynamo's direct Triton JIT launch without self-registering.
 
-    The existing LibEntry remains the eager launcher. Callers of this helper
+    The existing LibEntry remains the eager launcher. The compiler traces
+    the raw JIT's usual kernel[grid] syntax. Callers of this helper
     must pass an untuned, fixed-config entry (no autotuner or heuristic wrapper).
     """
     if torch.compiler.is_compiling():
-        return torch.library.wrap_triton(entry.jit_function)
+        return entry.jit_function
     return entry
