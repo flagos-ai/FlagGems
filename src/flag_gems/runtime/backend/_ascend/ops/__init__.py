@@ -379,6 +379,7 @@ from .l1_loss import l1_loss
 from .layernorm import layer_norm, native_layer_norm
 from .le_ import le_
 from .le_scalar import le_scalar
+from .le_scalar_ import le_scalar_
 from .leaky_relu import leaky_relu
 from .leaky_relu_out import leaky_relu_out
 from .lerp_tensor import lerp_tensor
@@ -1022,6 +1023,7 @@ __all__ = [
     "layer_norm",
     "le_",
     "le_scalar",
+    "le_scalar_",
     "leaky_relu",
     "leaky_relu_out",
     "lerp_tensor",
