@@ -48,6 +48,9 @@ if _HAS_TRITON_OP:
         n_tokens = query.shape[0]
         head_dim = query.shape[-1]
         padded_head_dim = max(triton.next_power_of_2(head_dim), 16)
+        max_block_heads = min(8, max(1, 1024 // padded_head_dim))
+        block_q_heads = min(triton.next_power_of_2(query.shape[-2]), max_block_heads)
+        block_k_heads = min(triton.next_power_of_2(key.shape[-2]), max_block_heads)
 
         torch.library.wrap_triton(_RAW_INPLACE_KERNEL)[(n_tokens,)](
             query,
@@ -71,6 +74,8 @@ if _HAS_TRITON_OP:
             padded_head_dim,
             rotary_interleaved,
             MAX_POSITION_EMBEDDINGS=cos.shape[0],
+            BLOCK_Q_HEADS=block_q_heads,
+            BLOCK_K_HEADS=block_k_heads,
         )
 
 else:
