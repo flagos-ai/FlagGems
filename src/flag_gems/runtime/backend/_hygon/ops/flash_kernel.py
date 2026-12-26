@@ -195,6 +195,141 @@ def apply_mask(
 
 
 @triton.jit
+def _aligned_qk_pairs(
+    q_ptr,
+    k_ptr,
+    rows,
+    cols,
+    valid,
+    q_stride,
+    k_stride,
+    D: tl.constexpr,
+    BM: tl.constexpr,
+):
+    # Match the BF16 matrix product's 16-term groups with two guard bits
+    # during significand alignment and truncation at the end of each group.
+    acc = tl.full((BM,), 0, tl.float32)
+    for start in tl.static_range(0, D, 16):
+        dims = start + tl.arange(0, 16)
+        q = tl.load(
+            q_ptr + rows[:, None] * q_stride + dims[None, :], valid[:, None], 0
+        ).to(tl.float32)
+        k = tl.load(
+            k_ptr + cols[:, None] * k_stride + dims[None, :], valid[:, None], 0
+        ).to(tl.float32)
+        products = q * k
+        peak = tl.maximum(tl.max(tl.abs(products), 1), tl.abs(acc))
+        exponent = peak.to(tl.int32, bitcast=True) >> 23
+        unit = ((tl.maximum(exponent, 26) - 25) << 23).to(tl.float32, bitcast=True)
+        inv = 1.0 / unit
+        total = tl.sum((products * inv[:, None]).to(tl.int32), 1) + (acc * inv).to(
+            tl.int32
+        )
+        rounded = total.to(tl.float32)
+        bits = rounded.to(tl.int32, bitcast=True)
+        overshoot = tl.abs(rounded.to(tl.int32)) > tl.abs(total)
+        value = (bits - overshoot.to(tl.int32)).to(tl.float32, bitcast=True) * unit
+        acc = tl.where(exponent < 255, value, acc + tl.sum(products, 1))
+    return acc
+
+
+@triton.jit
+def _refine_qk_scores(
+    q_ptr,
+    k_ptr,
+    rows,
+    key_start,
+    scores,
+    pending,
+    q_stride,
+    k_stride,
+    D: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+):
+    keys = tl.arange(0, BN)
+    choice = tl.max(tl.where(pending, keys[None, :] + 1, 0), 1)
+    while tl.max(choice, 0) > 0:
+        valid = choice > 0
+        col = tl.maximum(choice - 1, 0)
+        exact = _aligned_qk_pairs(
+            q_ptr,
+            k_ptr,
+            rows,
+            key_start + col,
+            valid,
+            q_stride,
+            k_stride,
+            D,
+            BM,
+        )
+        selected = valid[:, None] & (keys[None, :] == col[:, None])
+        scores = tl.where(selected, exact[:, None], scores)
+        pending = pending & ~selected
+        choice = tl.max(tl.where(pending, keys[None, :] + 1, 0), 1)
+    return scores
+
+
+@triton.jit
+def _refine_bf16_softmax_scores(
+    Q,
+    K,
+    q_ptr,
+    k_ptr,
+    rows,
+    key_start,
+    prev_max,
+    q_stride,
+    k_stride,
+    D: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    LOG2_SCALE: tl.constexpr,
+):
+    scores = tl.dot(Q, K)
+    # Bound the combined FP32 dot and aligned dot rounding for D <= 96
+    # using the sum of absolute products of the BF16 operands.
+    uncertainty = tl.dot(tl.abs(Q), tl.abs(K)) * 1.52587890625e-5
+    upper = scores + uncertainty
+    max_lower = tl.maximum(prev_max, tl.max(scores - uncertainty, 1))
+    max_candidates = upper >= max_lower[:, None]
+    refined = _refine_qk_scores(
+        q_ptr,
+        k_ptr,
+        rows,
+        key_start,
+        scores,
+        max_candidates,
+        q_stride,
+        k_stride,
+        D,
+        BM,
+        BN,
+    )
+    row_max = tl.maximum(
+        prev_max, tl.max(tl.where(max_candidates, refined, -float("inf")), 1)
+    )
+    center = tl.fma(scores, LOG2_SCALE, -row_max[:, None] * LOG2_SCALE)
+    # Account for FP32 rounding in the exponent and its conversion to BF16.
+    radius = uncertainty * LOG2_SCALE + (tl.abs(center) + 1) * 4.76837158203125e-7
+    low = tl.exp2(center - radius).to(tl.bfloat16)
+    high = tl.exp2(center + radius).to(tl.bfloat16)
+    return _refine_qk_scores(
+        q_ptr,
+        k_ptr,
+        rows,
+        key_start,
+        refined,
+        (low != high) & ~max_candidates,
+        q_stride,
+        k_stride,
+        D,
+        BM,
+        BN,
+    )
+
+
+@triton.jit
 def softmax_rescale(
     O_acc,
     S,
@@ -202,7 +337,7 @@ def softmax_rescale(
     row_sum,
     softmax_scale_log2e: tl.constexpr,
     is_border: tl.constexpr,
-    # is_init: tl.constexpr
+    fused_exponent: tl.constexpr = False,
 ):
     prev_max = row_max
     row_max = tl.maximum(row_max, tl.max(S, 1))
@@ -217,7 +352,10 @@ def softmax_rescale(
     O_acc *= p_scale[:, None]
 
     max_scaled = tl.where(row_max == float("-inf"), 0, row_max * softmax_scale_log2e)
-    P = tl.math.exp2(S * softmax_scale_log2e - max_scaled[:, None])
+    if fused_exponent:
+        P = tl.math.exp2(tl.fma(S, softmax_scale_log2e, -max_scaled[:, None]))
+    else:
+        P = tl.math.exp2(S * softmax_scale_log2e - max_scaled[:, None])
     row_sum = row_sum + tl.sum(P, 1)
     return O_acc, P, row_max, row_sum
 
@@ -299,12 +437,6 @@ def flash_fwd_kernel_heur_block_k(args):
     return triton.next_power_of_2(args["d"])
 
 
-@libentry()
-@triton.autotune(
-    configs=list(filter(keep, runtime.get_tuned_config("attention"))),
-    prune_configs_by={"early_config_prune": prune_fwd_configs},
-    key=["d", "is_dropout"],
-)
 @triton.heuristics(
     values={
         "BLOCK_K": flash_fwd_kernel_heur_block_k,
@@ -394,6 +526,7 @@ def flash_fwd_kernel(
     BLOCK_K: tl.constexpr,
     num_warps: tl.constexpr,
     num_stages: tl.constexpr,
+    MATCH_BF16_ROUNDING: tl.constexpr = False,
 ):
     m_block = tl.program_id(0)
     bh = tl.program_id(1)
@@ -632,9 +765,26 @@ def flash_fwd_kernel(
             if PRE_LOAD_V:
                 V = tl.load(p_bv0 + off, mask=dmask[None, :], cache_modifier=".cg")
 
-        S = tl.dot(Q, K)
-        S = apply_softcap(S, softcap, is_softcap)
         col_idx = col_start + tl.arange(0, BLOCK_N)
+        if MATCH_BF16_ROUNDING:
+            S = _refine_bf16_softmax_scores(
+                Q,
+                K,
+                q_ptr,
+                k_ptr,
+                row_idx,
+                col_start,
+                rowmax_,
+                q_row_stride,
+                k_row_stride,
+                d,
+                BLOCK_M,
+                BLOCK_N,
+                scale_softmax_log2,
+            )
+        else:
+            S = tl.dot(Q, K)
+        S = apply_softcap(S, softcap, is_softcap)
         row_idx = row_start + tl.arange(0, BLOCK_M)
         S = apply_alibi(
             S,
@@ -666,6 +816,7 @@ def flash_fwd_kernel(
             rowsum_,
             softmax_scale_log2e=scale_softmax_log2,
             is_border=is_local,
+            fused_exponent=MATCH_BF16_ROUNDING,
         )
         P = P.to(v_ptr.type.element_ty)
 
@@ -755,6 +906,16 @@ def flash_fwd_kernel(
         tl.store(p_lse + row_idx, lse)
     else:
         tl.store(p_lse + row_idx, lse, mask=row_idx < seqlen_q)
+
+
+flash_fwd_kernel_wide_k = libentry()(flash_fwd_kernel)
+flash_fwd_kernel = libentry()(
+    triton.autotune(
+        configs=list(filter(keep, runtime.get_tuned_config("attention"))),
+        prune_configs_by={"early_config_prune": prune_fwd_configs},
+        key=["d", "is_dropout"],
+    )(flash_fwd_kernel)
+)
 
 
 @triton.jit(do_not_specialize=["seqlen_q", "seqlen_k"])
