@@ -17,7 +17,9 @@ Two properties this file tests that a naive parameterization would miss:
   are what would catch that.
 """
 
+import importlib
 import logging
+import os
 
 import pytest
 import torch
@@ -27,6 +29,7 @@ from flag_gems.ops._foreach_binary import BINARY_OPS, registered_wrappers
 from flag_gems.ops._foreach_reduction import registered_wrappers as reduction_wrappers
 from flag_gems.runtime.backend import SpecOpRegistrar
 
+from . import accuracy_utils as utils
 from .accuracy_utils import fp64_is_supported, gems_assert_close, to_reference
 
 BINARY_WRAPPERS = registered_wrappers()
@@ -111,13 +114,28 @@ def _build_args(core, overload, shapes, dtype, device):
     }[overload]
 
 
-def _to_ref(value):
-    """``to_reference`` applied through lists and tensors, leaving numbers alone."""
+def _to_ref(value, *, cpu=False):
+    """Place references together, leaving scalar values and dtypes unchanged."""
     if isinstance(value, torch.Tensor):
-        return to_reference(value)
+        return value.cpu() if cpu else to_reference(value)
     if isinstance(value, (list, tuple)):
-        return [_to_ref(v) for v in value]
+        return [_to_ref(v, cpu=cpu) for v in value]
     return value
+
+
+def _ternary_cpu_reference(core, overload, dtype, args):
+    # Ascend's native foreach ternary Tensor path lowers CPU scalar tensors to
+    # a scalar-list operator requiring matching input/scalar dtype (aclnn
+    # ForeachAddcdivScalarList). ATen permits an FP32 CPU scalar tensor with
+    # low-precision input lists, so use the independent CPU reference for this
+    # mixed-dtype contract without casting the tested inputs.
+    return (
+        flag_gems.vendor_name == "ascend"
+        and core in TERNARY
+        and overload == "Tensor"
+        and dtype in (torch.float16, torch.bfloat16)
+        and args[-1].dtype != dtype
+    )
 
 
 def _compare(res, ref, dtype):
@@ -318,8 +336,9 @@ def test_accuracy_foreach_ops(key, dtype):
     # ``to_reference`` may hand back the same object, so in-place references are
     # built from clones: otherwise both calls mutate the same storage and the
     # operator effectively runs twice.
-    ref_inp = [to_reference(t.clone()) for t in inp]
-    ref_args = _to_ref(args)
+    cpu_ref = _ternary_cpu_reference(core, overload, dtype, args)
+    ref_inp = _to_ref([t.clone() for t in inp], cpu=cpu_ref)
+    ref_args = _to_ref(args, cpu=cpu_ref)
 
     ref_out = _aten(key)(ref_inp, *ref_args)
     res_out = ALL_WRAPPERS[key](inp, *args)
@@ -619,7 +638,7 @@ def _assert_foreach_close(res, ref, dtype):
         pytest.param([False, False, True], id="ff_t"),
     ],
 )
-def test_accuracy_foreach_bool(core, left):
+def test_accuracy_foreach_bool(core, left, record_property):
     """bool arithmetic matches ATen per operator, including its refusals.
 
     ATen defines bool ``add`` as logical or and bool ``mul`` as logical and, but
@@ -634,15 +653,81 @@ def test_accuracy_foreach_bool(core, left):
     if core == "sub":
         with pytest.raises(RuntimeError):
             _gems("_foreach_sub.List")(inp, [torch.tensor(other, device=device)])
+        if flag_gems.vendor_name == "ascend":
+            # Native Ascend accepts bool subtraction, while ATen rejects it.
+            ref_inp = [torch.tensor(left, dtype=torch.bool, device="cpu")]
         with pytest.raises(RuntimeError):
             torch._foreach_sub(ref_inp, [torch.tensor(other, device=ref_inp[0].device)])
         return
 
     # ``add``/``mul`` accept bool here; ``sub`` is the only refusal in this set.
     res = _gems(f"_foreach_{core}.List")(inp, [torch.tensor(other, device=device)])
-    ref_operand = torch.tensor(other, device=ref_inp[0].device)
-    ref = getattr(torch, f"_foreach_{core}")(ref_inp, [ref_operand])
+    if flag_gems.vendor_name == "ascend":
+        # Ascend's native bool add can report a noncanonical numeric result
+        # for True + True. Keep its storage as a diagnostic. Native bool
+        # foreach mul is unsupported, so do not invoke that device reference.
+        if core == "add":
+            ref_operand = torch.tensor(other, device=ref_inp[0].device)
+            native_ref = torch._foreach_add(ref_inp, [ref_operand])
+            native_bytes = native_ref[0].view(torch.uint8).cpu().tolist()
+            record_property("native_bool_reference_storage", native_bytes)
+        # Independent ATen CPU truth table for both supported FlagGems ops.
+        ref = getattr(torch, f"_foreach_{core}")(
+            [torch.tensor(left, dtype=torch.bool, device="cpu")],
+            [torch.tensor(other, dtype=torch.bool, device="cpu")],
+        )
+        # Bool equality alone can hide noncanonical nonzero bytes. Check the
+        # actual result's storage before any bool-to-CPU conversion as well.
+        assert res[0].dtype is torch.bool
+        utils.gems_assert_equal(res[0].view(torch.uint8), ref[0].view(torch.uint8))
+    else:
+        ref_operand = torch.tensor(other, device=ref_inp[0].device)
+        ref = getattr(torch, f"_foreach_{core}")(ref_inp, [ref_operand])
     gems_assert_close(res[0], ref[0], torch.bool)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        case
+        for case in PARAMS
+        if _key_parts(case.values[0])[0] in ("add", "mul")
+        and _key_parts(case.values[0])[1] in ("List", "Scalar", "ScalarList")
+    ],
+)
+def test_accuracy_foreach_bool_storage(key):
+    """Boolean payloads retain logical arithmetic at odd offsets and tails."""
+    _, overload, inplace = _key_parts(key)
+    device = flag_gems.device
+    bases = [torch.arange(n + 1) % 3 != 0 for n in (3, 1031)]
+    # Keep the sliced offset in device storage rather than transferring an
+    # already sliced CPU tensor, which could allocate a fresh aligned buffer.
+    device_bases = [base.to(device) for base in bases]
+    inp = [base[1:] for base in device_bases]
+    host = [base[1:] for base in bases]
+    if overload == "List":
+        ref_other = [torch.arange(t.numel()) % 2 == 0 for t in host]
+        other = [t.to(device) for t in ref_other]
+    elif overload == "Scalar":
+        other = ref_other = True
+    else:
+        other = ref_other = [True, False]
+
+    expected = _aten(key)(host, ref_other)
+    actual = _gems(key)(inp, other)
+    if inplace:
+        assert actual is None
+        expected, actual = host, inp
+    for out, ref in zip(actual, expected):
+        assert out.dtype is torch.bool
+        utils.gems_assert_equal(out, ref)
+        if flag_gems.vendor_name == "ascend":
+            utils.gems_assert_equal(out.view(torch.uint8), ref.view(torch.uint8))
+    for device_base, host_base in zip(device_bases, bases):
+        utils.gems_assert_equal(device_base[:1], host_base[:1])
+    if not inplace:
+        for src, ref in zip(inp, host):
+            utils.gems_assert_equal(src, ref)
 
 
 @pytest.mark.parametrize("alpha", [1, 2, 2.5, -1.0])
@@ -700,8 +785,11 @@ def test_accuracy_foreach_copy_mixed_dtype(inplace, src_dtype):
     if inplace:
         inp = [torch.ones((16,), dtype=torch.float16, device=device)]
         src = [_make_source(src_dtype)]
-        ref_dst = [to_reference(t) for t in inp]
+        ref_dst = [to_reference(t).clone() for t in inp]
         ref_src = [to_reference(t) for t in src]
+        if flag_gems.vendor_name == "ascend" and src_dtype == torch.bool:
+            ref_dst = [t.cpu() for t in ref_dst]
+            ref_src = [t.cpu() for t in ref_src]
         torch._foreach_copy_(ref_dst, ref_src)
         assert _gems("_foreach_copy_")(inp, src) is None
         assert inp[0].dtype == ref_dst[0].dtype
@@ -709,9 +797,12 @@ def test_accuracy_foreach_copy_mixed_dtype(inplace, src_dtype):
     else:
         inp = [torch.ones((16,), dtype=torch.float16, device=device)]
         src = [_make_source(src_dtype)]
-        ref = torch.ops.aten._foreach_copy(
-            [to_reference(t) for t in inp], [to_reference(t) for t in src]
-        )
+        ref_dst = [to_reference(t) for t in inp]
+        ref_src = [to_reference(t) for t in src]
+        if flag_gems.vendor_name == "ascend" and src_dtype == torch.bool:
+            ref_dst = [t.cpu() for t in ref_dst]
+            ref_src = [t.cpu() for t in ref_src]
+        ref = torch.ops.aten._foreach_copy(ref_dst, ref_src)
         res = _gems("_foreach_copy")(inp, src)
         assert res[0].dtype == ref[0].dtype == torch.float16
         assert torch.equal(res[0].cpu(), ref[0].cpu())
@@ -800,12 +891,354 @@ def test_accuracy_foreach_pow_bool_base(exponent):
     device = flag_gems.device
     inp = [torch.tensor([True, True, False], dtype=torch.bool, device=device)]
     ref_inp = [to_reference(t) for t in inp]
+    if flag_gems.vendor_name == "ascend":
+        # The bool overloads require ATen's exact value and dtype contract.
+        ref_inp = [torch.tensor([True, True, False], dtype=torch.bool, device="cpu")]
 
     res = _gems("_foreach_pow.Scalar")(inp, exponent)
     ref = _foreach_ref(torch._foreach_pow, ref_inp, exponent)
 
     assert res[0].dtype == ref[0].dtype, f"{res[0].dtype} != {ref[0].dtype}"
     assert res[0].cpu().tolist() == ref[0].cpu().tolist()
+    if flag_gems.vendor_name == "ascend" and ref[0].dtype == torch.bool:
+        utils.gems_assert_equal(res[0].view(torch.uint8), ref[0].view(torch.uint8))
+
+
+_POW_SPECIAL_DTYPES = tuple(
+    dict.fromkeys(
+        [*utils.PRIMARY_FLOAT_DTYPES, *utils.FLOAT_DTYPES]
+        + ([torch.float64] if fp64_is_supported else [])
+    )
+)
+
+
+def _pow_storage_dtype(dtype):
+    return {
+        torch.float16: torch.int16,
+        torch.bfloat16: torch.int16,
+        torch.float32: torch.int32,
+        torch.float64: torch.int64,
+    }[dtype]
+
+
+def _pow_raw_bits(tensor):
+    # Reinterpret on the original device, before moving the integer bits.
+    # A floating device-to-host copy must not determine the sign verdict.
+    return tensor.view(_pow_storage_dtype(tensor.dtype)).cpu()
+
+
+def _assert_pow_special_values(actual, expected):
+    assert actual.dtype == expected.dtype
+    utils.gems_assert_equal(actual, expected, equal_nan=True)
+    zeros = expected == 0
+    utils.gems_assert_equal(
+        _pow_raw_bits(actual)[zeros], _pow_raw_bits(expected)[zeros]
+    )
+
+
+@pytest.mark.foreach_pow
+@pytest.mark.foreach_pow_scalar
+@pytest.mark.foreach_pow_list
+@pytest.mark.foreach_pow_scalar_and_tensor
+def test_foreach_pow_signed_zero_raw_witness():
+    # Separate input transfer, the real foreach kernel and output transfer.
+    # Collect all small legal cases before asserting, so the first failure
+    # does not hide the raw evidence from another dtype or packed layout.
+    observations = []
+    errors = []
+
+    def compare(actual, expected, label, stage, equal_nan=False):
+        try:
+            utils.gems_assert_equal(actual, expected, equal_nan=equal_nan)
+        except AssertionError:
+            errors.append((label, stage))
+
+    def check(actual, expected, *, label):
+        zeros = expected == 0
+        raw = _pow_raw_bits(actual)[zeros]
+        expected_raw = _pow_raw_bits(expected)[zeros]
+        float_roundtrip = _pow_raw_bits(actual.cpu())[zeros]
+        observations.append(
+            (
+                label,
+                "expected zero bits",
+                expected_raw.tolist(),
+                "device zero bits",
+                raw.tolist(),
+                "float roundtrip",
+                float_roundtrip.tolist(),
+            )
+        )
+        compare(raw, expected_raw, label, "device raw zero bits")
+        compare(float_roundtrip, raw, label, "floating output transfer")
+        compare(actual, expected, label, "ordinary values", equal_nan=True)
+
+    for dtype in _POW_SPECIAL_DTYPES:
+        storage_dtype = _pow_storage_dtype(dtype)
+        for size in (7, 8):
+            bases = torch.tensor(
+                [-float("inf"), -1.0, -0.0, 0.0, 1.0, float("inf"), float("nan"), -0.0][
+                    :size
+                ],
+                dtype=dtype,
+                device="cpu",
+            )
+            expected_input = bases.view(storage_dtype)
+            native = bases.to(flag_gems.device)
+            native_bits = _pow_raw_bits(native)
+            raw_input = expected_input.to(flag_gems.device).view(dtype)
+            raw_input_bits = _pow_raw_bits(raw_input)
+            zeros = bases == 0
+            label = (str(dtype), size)
+            observations.append(
+                (
+                    label,
+                    "expected input zero bits",
+                    expected_input[zeros].tolist(),
+                    "native transfer zero bits",
+                    native_bits[zeros].tolist(),
+                    "integer transfer zero bits",
+                    raw_input_bits[zeros].tolist(),
+                )
+            )
+            compare(
+                native_bits[zeros],
+                expected_input[zeros],
+                label,
+                "floating input transfer",
+            )
+            compare(raw_input_bits, expected_input, label, "integer input transfer")
+            for exponent in (3.0, -3.0):
+                raw_gold = torch._foreach_pow([bases], exponent)[0]
+                # The native-input arm has a separate gold based on the
+                # actual input bytes, even if its floating transfer changed.
+                native_gold = torch._foreach_pow([native_bits.view(dtype)], exponent)[0]
+                check(
+                    _gems("_foreach_pow.Scalar")([native], exponent)[0],
+                    native_gold,
+                    label=(label, exponent, "Scalar/native input"),
+                )
+                check(
+                    _gems("_foreach_pow.Scalar")([raw_input], exponent)[0],
+                    raw_gold,
+                    label=(label, exponent, "Scalar/raw input"),
+                )
+            exponents = torch.full_like(bases, 3.0)
+            check(
+                _gems("_foreach_pow.List")(
+                    [raw_input], [exponents.to(flag_gems.device)]
+                )[0],
+                torch._foreach_pow([bases], [exponents])[0],
+                label=(label, "List/raw input"),
+            )
+            reverse_exponent = torch.tensor(
+                [3.0, -3.0, 2.0, -2.0, float("inf"), -float("inf"), 0.0, 1.0][:size],
+                dtype=dtype,
+            )
+            for scalar_base in (-0.0, -float("inf")):
+                check(
+                    _gems("_foreach_pow.ScalarAndTensor")(
+                        scalar_base, [reverse_exponent.to(flag_gems.device)]
+                    )[0],
+                    torch._foreach_pow(scalar_base, [reverse_exponent])[0],
+                    label=(label, scalar_base, "ScalarAndTensor"),
+                )
+    assert (
+        not errors
+    ), f"Signed-zero stage(s): {errors!r}\nRaw witnesses: {observations!r}"
+
+
+@pytest.mark.foreach_pow
+@pytest.mark.foreach_pow_scalar
+@pytest.mark.parametrize("dtype", _POW_SPECIAL_DTYPES)
+def test_foreach_pow_underflow_signed_zero(dtype):
+    # Finite negative bases also produce -0 after the *storage* cast for odd
+    # powers. A repair limited to input -0 or infinite bases would miss these.
+    if dtype == torch.float64:
+        # Isolate the storage-sign contract from the existing FP32 opmath
+        # conversion: these finite bases are exactly representable in FP32,
+        # while their fifteenth powers underflow even in FP64.
+        tiny, huge, odd = 2.0**-100, 2.0**100, 15.0
+    else:
+        tiny, huge, odd = torch.finfo(dtype).tiny, torch.finfo(dtype).max, 3.0
+    for magnitude, exponent in ((tiny, odd), (huge, -odd)):
+        cpu = torch.tensor([-magnitude, magnitude] * 4, dtype=dtype)
+        actual = _gems("_foreach_pow.Scalar")([cpu.to(flag_gems.device)], exponent)[0]
+        expected = torch._foreach_pow([cpu], exponent)[0]
+        assert torch.all(expected == 0)
+        utils.gems_assert_equal(actual, expected)
+        utils.gems_assert_equal(_pow_raw_bits(actual), _pow_raw_bits(expected))
+    exponents = torch.tensor([odd, odd + 1, odd + 2, odd + 3] * 2, dtype=dtype)
+    expected = torch._foreach_pow(-tiny, [exponents])[0]
+    actual = _gems("_foreach_pow.ScalarAndTensor")(
+        -tiny, [exponents.to(flag_gems.device)]
+    )[0]
+    assert torch.all(expected == 0)
+    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_equal(_pow_raw_bits(actual), _pow_raw_bits(expected))
+
+
+@pytest.mark.foreach_pow
+def test_foreach_pow_bounded_launch_contract():
+    # Host-side metadata only: no huge device allocations or fault replay.
+    module = importlib.import_module("flag_gems.ops._foreach_binary")
+    executor = importlib.import_module("flag_gems.utils.foreach")
+    expected = 256 if flag_gems.vendor_name == "ascend" else None
+    limits = executor._BINARY_BLOCK_LIMITS
+    assert limits.get(module._pow_fn) == expected
+    assert limits.get(module._rpow_fn) == expected
+    assert module._add_fn not in limits
+    assert executor._bounded_binary_grid(3, 128, 256) == (3, 1)
+    for nt, n in ((3, 1 << 24), (65537, 4097), (128, 1 << 24)):
+        gx, gy = executor._bounded_binary_grid(nt, n, 256)
+        assert 0 < gx <= nt and 0 < gy <= (n + 255) // 256
+        assert gx * gy <= 65535
+
+
+@pytest.mark.foreach_add
+@pytest.mark.foreach_add_scalar
+@pytest.mark.foreach_add_scalar_list
+@pytest.mark.parametrize(
+    "dtype", [d for d in _POW_SPECIAL_DTYPES if d in (torch.float16, torch.bfloat16)]
+)
+@pytest.mark.parametrize("size, offset", [(7, 0), (8, 0), (8, 1)])
+def test_foreach_binary_packed_signed_lanes(dtype, size, offset):
+    # A negative 16-bit lane must not overwrite the higher bits of the next
+    # lane when widened to an int64 word. Compare the independent CPU values
+    # and exact storage for narrow, packed, and unaligned view inputs.
+    host = torch.tensor([-8.0, -1.0, 2.0, 3.0, 4.0, -5.0, 6.0, -7.0, 8.0], dtype=dtype)
+    bases = [host.to(flag_gems.device)[offset : offset + size]]
+    reference = [host[offset : offset + size]]
+    zeros = [torch.zeros_like(bases[0])]
+    for overload, other, cpu_other in (
+        ("List", zeros, [torch.zeros_like(reference[0])]),
+        ("Scalar", 0.0, 0.0),
+        ("ScalarList", [0.0], [0.0]),
+    ):
+        actual = _gems(f"_foreach_add.{overload}")(bases, other)[0]
+        expected = torch._foreach_add(reference, cpu_other)[0]
+        utils.gems_assert_equal(actual, expected)
+        utils.gems_assert_equal(_pow_raw_bits(actual), _pow_raw_bits(expected))
+
+
+@pytest.mark.foreach_pow
+@pytest.mark.foreach_pow_scalar
+@pytest.mark.parametrize("dtype", _POW_SPECIAL_DTYPES)
+@pytest.mark.parametrize(
+    "exponent",
+    [0.0, float("inf"), -float("inf"), float("nan"), 2.0, -2.0, 3.0, -3.0],
+)
+def test_foreach_pow_slow_special_values(dtype, exponent):
+    bases = torch.tensor(
+        [-float("inf"), -1.0, -0.0, 0.0, 1.0, float("inf"), float("nan")],
+        dtype=dtype,
+        device="cpu",
+    )
+    expected = torch._foreach_pow([bases], exponent)[0]
+    actual = _gems("_foreach_pow.Scalar")([bases.to(flag_gems.device)], exponent)[0]
+    _assert_pow_special_values(actual, expected)
+
+
+@pytest.mark.foreach_pow
+@pytest.mark.foreach_pow_list
+@pytest.mark.parametrize("dtype", _POW_SPECIAL_DTYPES)
+@pytest.mark.parametrize("exponent", [0.5, -0.5])
+def test_foreach_pow_tensor_fractional_special_values(dtype, exponent):
+    # Tensor-exponent pow has the C99 contract for negative infinity and
+    # signed zero. CPU scalar pow may instead lower +/-0.5 to sqrt/rsqrt
+    # (except fp16), so compare the real List overload to its own gold.
+    bases = torch.tensor(
+        [-float("inf"), -2.0, -1.0, -0.0, 0.0, 1.0, float("inf"), float("nan")],
+        dtype=dtype,
+        device="cpu",
+    )
+    exponents = torch.full_like(bases, exponent)
+    expected = torch._foreach_pow([bases], [exponents])[0]
+    actual = _gems("_foreach_pow.List")(
+        [bases.to(flag_gems.device)], [exponents.to(flag_gems.device)]
+    )[0]
+    _assert_pow_special_values(actual, expected)
+
+
+@pytest.mark.foreach_pow
+@pytest.mark.foreach_pow_scalar_and_tensor
+@pytest.mark.parametrize("dtype", _POW_SPECIAL_DTYPES)
+@pytest.mark.parametrize(
+    "base", [-float("inf"), -1.0, -0.0, 0.0, 1.0, float("inf"), float("nan")]
+)
+def test_foreach_reverse_pow_slow_special_values(dtype, base):
+    exponents = torch.tensor(
+        [
+            0.0,
+            float("inf"),
+            -float("inf"),
+            float("nan"),
+            2.0,
+            -2.0,
+            3.0,
+            -3.0,
+            0.5,
+            -0.5,
+        ],
+        dtype=dtype,
+        device="cpu",
+    )
+    expected = torch._foreach_pow(base, [exponents])[0]
+    actual = _gems("_foreach_pow.ScalarAndTensor")(
+        base, [exponents.to(flag_gems.device)]
+    )[0]
+    _assert_pow_special_values(actual, expected)
+
+
+@pytest.mark.foreach_pow
+@pytest.mark.foreach_pow_scalar
+@pytest.mark.parametrize("dtype", _POW_SPECIAL_DTYPES)
+@pytest.mark.parametrize("exponent", [float("inf"), -float("inf"), 0.5, -0.5])
+def test_foreach_pow_negative_magnitude_special(dtype, exponent):
+    # For a finite negative base an infinite power is determined by the
+    # magnitude, while a finite noninteger power is outside the real domain.
+    bases = torch.tensor([-2.0, -1.0, -0.5], dtype=dtype, device="cpu")
+    expected = torch._foreach_pow([bases], exponent)[0]
+    actual = _gems("_foreach_pow.Scalar")([bases.to(flag_gems.device)], exponent)[0]
+    _assert_pow_special_values(actual, expected)
+
+
+@pytest.mark.foreach_pow
+@pytest.mark.foreach_pow_scalar
+@pytest.mark.foreach_pow_scalar_and_tensor
+@pytest.mark.skipif(
+    not fp64_is_supported, reason="FP64 is not supported on this backend"
+)
+def test_foreach_pow_fp64_special_uses_unrounded_operands():
+    one = torch.tensor(1.0, dtype=torch.float64)
+    lo = torch.nextafter(one, torch.tensor(0.0, dtype=one.dtype))
+    hi = torch.nextafter(one, torch.tensor(2.0, dtype=one.dtype))
+    tiny = torch.nextafter(torch.zeros_like(one), one)
+    bases = torch.stack([lo, one, hi, torch.tensor(float("inf"), dtype=one.dtype)])
+    for exponent in (float("inf"), -float("inf"), float("nan"), tiny.item()):
+        expected = torch._foreach_pow([bases], exponent)[0]
+        actual = _gems("_foreach_pow.Scalar")([bases.to(flag_gems.device)], exponent)[0]
+        _assert_pow_special_values(actual, expected)
+    for base in (lo.item(), hi.item(), float("inf")):
+        exponents = torch.tensor(
+            [float("inf"), -float("inf"), float("nan"), tiny.item()], dtype=one.dtype
+        )
+        expected = torch._foreach_pow(base, [exponents])[0]
+        actual = _gems("_foreach_pow.ScalarAndTensor")(
+            base, [exponents.to(flag_gems.device)]
+        )[0]
+        _assert_pow_special_values(actual, expected)
+    # The fp32 conversion cannot distinguish these neighboring large integer
+    # exponents, but signed-zero/infinity and negative unit results can.
+    exponents = torch.tensor(
+        [2**24, 2**24 + 1, -(2**24), -(2**24 + 1)], dtype=one.dtype
+    )
+    for base in (-0.0, -1.0, -float("inf")):
+        expected = torch._foreach_pow(base, [exponents])[0]
+        actual = _gems("_foreach_pow.ScalarAndTensor")(
+            base, [exponents.to(flag_gems.device)]
+        )[0]
+        _assert_pow_special_values(actual, expected)
 
 
 @pytest.mark.foreach_pow
@@ -835,3 +1268,268 @@ def test_foreach_clamp_scalar_rejects_bool(core):
     inp = [torch.tensor([True, False], dtype=torch.bool, device=device)]
     with pytest.raises(RuntimeError):
         _gems(f"_foreach_{core}.Scalar")(inp, True)
+
+
+@pytest.mark.foreach_add
+@pytest.mark.foreach_add_scalar
+@pytest.mark.foreach_add_scalar_list
+@pytest.mark.parametrize("scalar", [-0.125, 0.5, 3.0])
+def test_foreach_add_fp16_common_scalar_matches_scalar_list(scalar):
+    # Use exactly representable scalar values. On Ascend the common scalar
+    # must take the typed array ABI, just like a non-uniform scalar list.
+    inp_cpu = [torch.arange(n, dtype=torch.float16) / 32 for n in (17, 65)]
+    inp = [t.to(flag_gems.device) for t in inp_cpu]
+    values = [scalar] * len(inp)
+    expected = torch._foreach_add(inp_cpu, scalar)
+    common = _gems("_foreach_add.Scalar")(inp, scalar)
+    listed = _gems("_foreach_add.ScalarList")(inp, values)
+    for out, ref, list_out in zip(common, expected, listed):
+        utils.gems_assert_equal(out, ref)
+        utils.gems_assert_equal(list_out, ref)
+
+
+@pytest.mark.foreach_copy_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend single-copy provider contract"
+)
+def test_ascend_foreach_copy_uses_registered_provider(monkeypatch):
+    module = importlib.import_module("flag_gems.ops._foreach_binary")
+    provider = flag_gems.copy_
+    calls = []
+
+    def counted(dst, src, non_blocking=False):
+        calls.append((dst.shape, non_blocking))
+        return provider(dst, src, non_blocking=non_blocking)
+
+    def unsupported_group(*args, **kwargs):
+        pytest.fail("Ascend selected the unsupported grouped copy compiler path")
+
+    monkeypatch.setattr(flag_gems, "copy_", counted)
+    monkeypatch.setattr(module, "_group_kernel", unsupported_group)
+    sources = [torch.arange(n, dtype=torch.float16) for n in (128, 7, 24)]
+    srcs = [source.to(flag_gems.device) for source in sources]
+    dsts = [torch.empty_like(source) for source in srcs]
+    before = [dst._version for dst in dsts]
+    assert module.foreach_copy_(dsts, srcs) is None
+    assert calls == [(source.shape, False) for source in sources]
+    assert [dst._version - version for dst, version in zip(dsts, before)] == [1] * 3
+    for dst, source in zip(dsts, sources):
+        utils.gems_assert_equal(dst, source)
+
+
+@pytest.mark.foreach_copy_
+@pytest.mark.parametrize("count", [1, 16, 17, 35])
+@pytest.mark.parametrize(
+    "dtype",
+    list(
+        dict.fromkeys(
+            [
+                *utils.FLOAT_DTYPES,
+                *utils.INT_DTYPES,
+                torch.float16,
+                torch.int64,
+                torch.bool,
+            ]
+        )
+    ),
+)
+def test_foreach_copy_typed_groups(count, dtype):
+    source = [
+        (torch.arange(17 + (i * 193) % 2049) % 11).to(dtype) for i in range(count)
+    ]
+    expected = [torch.empty_like(s) for s in source]
+    assert torch.ops.aten._foreach_copy_.default(expected, source) is None
+    dsts = [torch.empty_like(s, device=flag_gems.device) for s in source]
+    srcs = [s.to(flag_gems.device) for s in source]
+    assert flag_gems._foreach_copy_(dsts, srcs) is None
+    for actual, want in zip(dsts, expected):
+        utils.gems_assert_equal(actual, want)
+        if flag_gems.vendor_name == "ascend" and dtype == torch.bool:
+            utils.gems_assert_equal(actual.view(torch.uint8), want.view(torch.uint8))
+
+
+@pytest.mark.foreach_copy_
+@pytest.mark.parametrize(
+    "dst_dtype", [torch.bool, torch.int8, torch.int16, torch.float16]
+)
+def test_foreach_copy_conversion(dst_dtype):
+    source = torch.tensor([-129.0, -1.0, 0.0, 127.0, 128.0, 32768.0])
+    if dst_dtype == torch.bool:
+        source[-1] = float("nan")
+    expected = torch.empty(source.shape, dtype=dst_dtype)
+    torch.ops.aten._foreach_copy_.default([expected], [source])
+    actual = torch.empty(source.shape, dtype=dst_dtype, device=flag_gems.device)
+    assert flag_gems._foreach_copy_([actual], [source.to(flag_gems.device)]) is None
+    utils.gems_assert_equal(actual, utils.to_reference(expected))
+    if flag_gems.vendor_name == "ascend" and dst_dtype == torch.bool:
+        utils.gems_assert_equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.foreach_copy_
+def test_foreach_copy_broadcast_and_independent_strides():
+    source = torch.arange(4.0).reshape(1, 4)
+    expected = torch.full((4, 8), -17.0)
+    torch.ops.aten._foreach_copy_.default([expected[:, ::2]], [source])
+    actual = torch.full((4, 8), -17.0, device=flag_gems.device)
+    view = actual[:, ::2]
+    assert flag_gems._foreach_copy_([view], [source.to(flag_gems.device)]) is None
+    utils.gems_assert_equal(actual, utils.to_reference(expected))
+
+
+@pytest.mark.foreach_copy_
+def test_foreach_copy_prevalidates_late_shape_error():
+    a = torch.full((2, 3), 41.0, device=flag_gems.device)
+    b = torch.empty((2, 0), device=flag_gems.device)
+    sources = [torch.zeros_like(a), torch.empty((3, 0), device=flag_gems.device)]
+    with pytest.raises(RuntimeError):
+        flag_gems._foreach_copy_([a, b], sources)
+    utils.gems_assert_equal(a, torch.full((2, 3), 41.0))
+    with pytest.raises(RuntimeError):
+        flag_gems._foreach_copy_([], [])
+
+
+@pytest.mark.foreach_copy_
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="CUDA transfer API")
+@pytest.mark.parametrize("non_blocking", [False, True])
+def test_foreach_copy_forwards_non_blocking_transfer(non_blocking):
+    source = torch.arange(1025.0, pin_memory=True)
+    dst = torch.empty(source.shape, device=flag_gems.device)
+    assert flag_gems._foreach_copy_([dst], [source], non_blocking=non_blocking) is None
+    torch.cuda.synchronize()
+    utils.gems_assert_equal(dst, utils.to_reference(source))
+
+
+@pytest.mark.foreach_copy_
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="CUDA graph API")
+def test_foreach_copy_graph_replay_keeps_no_temporary_metadata():
+    srcs = [torch.arange(257 + i * 3.0, device=flag_gems.device) for i in range(17)]
+    dsts = [torch.empty_like(s) for s in srcs]
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            flag_gems._foreach_copy_(dsts, srcs)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        flag_gems._foreach_copy_(dsts, srcs)
+    for i, (dst, src) in enumerate(zip(dsts, srcs)):
+        src.add_(i + 11)
+        dst.fill_(-100)
+    # Reuse allocator space that an ephemeral metadata upload could have held.
+    scratch = [
+        torch.full((64,), 937, device=flag_gems.device, dtype=torch.int64)
+        for _ in range(64)
+    ]
+    graph.replay()
+    for dst, src in zip(dsts, srcs):
+        utils.gems_assert_equal(dst, utils.to_reference(src))
+    del scratch
+
+
+@pytest.mark.foreach_copy_
+@pytest.mark.skipif(
+    os.environ.get("FLAGGEMS_AUDIT_LARGE") != "1",
+    reason="opt-in 128 MiB grid-boundary regression",
+)
+def test_foreach_copy_grid_y_boundary():
+    source = torch.ones((1 << 26) + 1, dtype=torch.bool, device=flag_gems.device)
+    dst = torch.zeros_like(source)
+    assert flag_gems._foreach_copy_([dst], [source]) is None
+    utils.gems_assert_equal(dst, utils.to_reference(source))
+
+
+@pytest.mark.foreach_copy_
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="generic dispatch log")
+def test_foreach_copy_public_entry_log(caplog):
+    dst = torch.empty((257,), device=flag_gems.device)
+    src = torch.arange(257.0, device=flag_gems.device)
+    with caplog.at_level(logging.DEBUG):
+        assert flag_gems._foreach_copy_([dst], [src]) is None
+    assert any(
+        "GEMS _FOREACH_COPY_" in record.getMessage() for record in caplog.records
+    )
+    utils.gems_assert_equal(dst, utils.to_reference(src))
+
+
+@pytest.mark.foreach_copy_
+@pytest.mark.parametrize("read_after_write", [False, True])
+def test_foreach_copy_alias_order(read_after_write):
+    def tensors(device):
+        return [torch.full((17,), value, device=device) for value in (1.0, 2.0, 3.0)]
+
+    def pairs(buffers):
+        a, b, c = buffers
+        if read_after_write:
+            return ([a, b], [c, a])
+        return ([a, b], [b, c])
+
+    reference = tensors("cpu")
+    ref_dest, ref_src = pairs(reference)
+    for dst, src in zip(ref_dest, ref_src, strict=True):
+        dst.copy_(src)
+
+    actual = tensors(flag_gems.device)
+    dest, src = pairs(actual)
+    assert flag_gems._foreach_copy_(dest, src) is None
+    for result, expected in zip(actual, reference, strict=True):
+        utils.gems_assert_equal(result, expected)
+
+
+@pytest.mark.foreach_copy_
+def test_foreach_copy_partial_alias_rejected_before_writes():
+    first = torch.full((5,), 11, device=flag_gems.device)
+    source = torch.ones_like(first)
+    shared = torch.arange(9, device=flag_gems.device)
+    expected = shared.clone()
+    with pytest.raises(RuntimeError, match="source and destination overlap"):
+        flag_gems._foreach_copy_([first, shared[1:]], [source, shared[:-1]])
+    utils.gems_assert_equal(first, utils.to_reference(torch.full_like(first, 11)))
+    utils.gems_assert_equal(shared, utils.to_reference(expected))
+
+
+@pytest.mark.foreach_copy_
+@pytest.mark.parametrize("count", (2, 5))
+@pytest.mark.parametrize("strided", (False, True))
+def test_foreach_copy_updates_version_once(count, strided):
+    dsts = [torch.zeros((5, 26), device=flag_gems.device) for _ in range(count)]
+    if strided:
+        dsts = [t[:, ::2] for t in dsts]
+    srcs = [torch.ones_like(dst) for dst in dsts]
+    before = [dst._version for dst in dsts]
+    assert flag_gems._foreach_copy_(dsts, srcs) is None
+    assert [dst._version - v for dst, v in zip(dsts, before)] == [1] * count
+    for dst, src in zip(dsts, srcs):
+        utils.gems_assert_equal(dst, utils.to_reference(src))
+
+
+@pytest.mark.foreach_copy_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia", reason="generic CUDA grid executor"
+)
+def test_foreach_copy_capped_grid_covers_multiple_tiles(monkeypatch):
+    module = importlib.import_module("flag_gems.ops._foreach_binary")
+    group_kernel = module._group_kernel
+    grids = []
+
+    class ObserveKernel:
+        def __init__(self, kernel):
+            self.kernel = kernel
+
+        def __getitem__(self, grid):
+            grids.append(grid)
+            return self.kernel[grid]
+
+    monkeypatch.setattr(module, "_MAX_BLOCKS", 4)
+    monkeypatch.setattr(
+        module, "_group_kernel", lambda capacity: ObserveKernel(group_kernel(capacity))
+    )
+    sources = [
+        torch.arange(n, dtype=torch.float32, device=flag_gems.device)
+        for n in (2049, 4097, 1025)
+    ]
+    targets = [torch.full_like(source, -1) for source in sources]
+    assert module.foreach_copy_(targets, sources) is None
+    assert grids == [(4, 1, 1)]
+    for actual, expected in zip(targets, sources):
+        utils.gems_assert_equal(actual, utils.to_reference(expected))
