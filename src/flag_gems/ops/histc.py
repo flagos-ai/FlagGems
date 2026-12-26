@@ -151,19 +151,27 @@ def _histc_impl(inp, bins=100, min=0, max=0):
     min_val = float(min)
     max_val = float(max)
 
-    if min_val == 0 and max_val == 0:
+    # ATen: min == max (including a shared nonzero value) selects auto-range,
+    # i.e. min/max come from the data itself. An empty tensor skips the data
+    # reduction (ATen returns an all-zero histogram there).
+    if min_val == max_val and inp.numel() > 0:
         # Use actual min/max of the data
         min_val = float(inp.min().item())
         max_val = float(inp.max().item())
 
-    # Handle edge case where min == max
+    if min_val > max_val:
+        raise RuntimeError("histc: max must be larger than min")
+
+    # Handle degenerate range (auto-range collapsed to a single value): ATen
+    # bins a constant data set into the middle bin (floor(bins/2)), not bin 0.
+    # The scratch count is fp32 and cast to the input dtype at the end, so
+    # byte-dtype counts beyond 255 wrap exactly like the kernel path (and like
+    # ATen's byte accumulator).
     if min_val == max_val:
-        # All elements go to the first bin if they equal min_val
-        out = torch.zeros(bins, dtype=inp.dtype, device=inp.device)
-        # Count how many elements equal min_val (excluding NaN)
-        count = ((inp == min_val) & ~torch.isnan(inp)).sum().item()
-        out[0] = count
-        return out
+        count = (inp == min_val).sum().to(torch.float32)
+        out = torch.zeros(bins, dtype=torch.float32, device=inp.device)
+        out[bins // 2] = count
+        return out.to(inp.dtype)
     # Create output histogram tensor. The kernel accumulates in float32
     # (tl.atomic_add does not support int8/uint8), so the histogram scratch is
     # always fp32 and is cast to the input dtype afterwards — the same output
@@ -173,7 +181,9 @@ def _histc_impl(inp, bins=100, min=0, max=0):
     n_elements = inp.numel()
 
     if n_elements == 0:
-        return out
+        # ATen returns the histogram in the input dtype for byte inputs even
+        # when the tensor is empty, so cast the all-zero scratch back too.
+        return out.to(inp.dtype)
 
     # Choose block size
     BLOCK_SIZE = 1024

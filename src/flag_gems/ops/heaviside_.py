@@ -54,12 +54,12 @@ def _heaviside_inplace_kernel(x_ptr, v_ptr, n_elements, BLOCK_SIZE: tl.constexpr
     v = tl.load(v_ptr + offsets, mask=mask)
 
     is_zero = x == 0
-    is_neg = x < 0
     is_pos = x > 0
 
     # heaviside(x, v) = 0 if x < 0, 1 if x > 0, v if x == 0.
-    # For NaN inputs none of the comparisons hold; x + x propagates NaN.
-    res = tl.where(is_zero, v, tl.where(is_neg, 0, tl.where(is_pos, 1, x + x)))
+    # ATen's else branch is a literal zero, so a NaN self (no comparison
+    # holds) must fall through to 0 like -inf does — not propagate NaN.
+    res = tl.where(is_zero, v, tl.where(is_pos, 1, 0))
     tl.store(x_ptr + offsets, res, mask=mask)
 
 
