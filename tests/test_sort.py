@@ -27,6 +27,11 @@ _shared_sort_only = pytest.mark.skipif(
     not _HAS_SHARED_SORT,
     reason="edge-case coverage requires the shared sort implementation",
 )
+_HAS_EXTENDED_SORT = _HAS_SHARED_SORT or flag_gems.vendor_name == "kunlunxin"
+_extended_sort_only = pytest.mark.skipif(
+    not _HAS_EXTENDED_SORT,
+    reason="edge-case coverage requires the shared or Kunlunxin sort implementation",
+)
 
 
 def _sort_stable(inp, dim=-1, descending=False):
@@ -66,7 +71,7 @@ def test_sort(batch_size, hiddensize, descending, dtype, dim):
     utils.gems_assert_equal(res_index, ref_index)
 
 
-@_shared_sort_only
+@_extended_sort_only
 @pytest.mark.sort
 @pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 def test_sort_scalar(op):
@@ -79,7 +84,7 @@ def test_sort_scalar(op):
     assert torch.equal(res_index, ref_index)
 
 
-@_shared_sort_only
+@_extended_sort_only
 @pytest.mark.sort
 @pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 @pytest.mark.parametrize("shape,dim", [((4, 0), -1), ((4, 0), 0), ((0, 4), 0)])
@@ -93,7 +98,25 @@ def test_sort_empty(op, shape, dim):
     assert torch.equal(res_index, ref_index)
 
 
-@_shared_sort_only
+@pytest.mark.sort
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin early-return path"
+)
+@pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
+@pytest.mark.parametrize("shape,dim", [((4, 0), -1), ((4, 0), 0), ((0, 4), 0)])
+def test_kunlunxin_empty_sort_returns_fresh_contiguous_outputs(op, shape, dim):
+    inp = torch.empty(shape, device=flag_gems.device)
+
+    res_value, res_index = op(inp, dim=dim)
+
+    assert res_value is not inp
+    assert res_value.shape == inp.shape
+    assert res_index.shape == inp.shape
+    assert res_index.dtype == torch.int64
+    assert res_index.is_contiguous()
+
+
+@_extended_sort_only
 @pytest.mark.sort
 @pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 @pytest.mark.parametrize("dim", [2, -3])
@@ -104,7 +127,7 @@ def test_sort_invalid_dim(op, dim):
         op(inp, dim=dim)
 
 
-@_shared_sort_only
+@_extended_sort_only
 @pytest.mark.sort_stable
 @pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 @pytest.mark.parametrize("shape,dim", [((), -1), ((1,), 0), ((4, 1), -1), ((1, 4), 0)])
@@ -120,7 +143,7 @@ def test_sort_singleton_does_not_alias_input(op, shape, dim):
     assert torch.equal(inp, original)
 
 
-@_shared_sort_only
+@_extended_sort_only
 @pytest.mark.sort_stable
 @pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 def test_sort_singleton_noncontiguous_input(op):
@@ -160,7 +183,7 @@ def test_packed_merge_reuses_int64_index_buffer():
     assert (keys is indices) != (next_keys is indices)
 
 
-@_shared_sort_only
+@_extended_sort_only
 @pytest.mark.sort
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 @pytest.mark.parametrize("descending", [False, True])
@@ -175,9 +198,11 @@ def test_sort_preserves_signed_zero_bits(dtype, descending):
     res_value, res_index = flag_gems.sort(inp, descending=descending)
 
     assert torch.equal(res_index, ref_index)
+    res_value_cpu = res_value.cpu()
+    ref_value_cpu = ref_value.cpu()
     assert torch.equal(
-        res_value.view(bit_dtype)[res_value == 0],
-        ref_value.view(bit_dtype)[ref_value == 0],
+        res_value_cpu.view(bit_dtype)[res_value_cpu == 0],
+        ref_value_cpu.view(bit_dtype)[ref_value_cpu == 0],
     )
 
 
@@ -227,7 +252,7 @@ def _make_nan_payload_input(n, dtype):
     return torch.cat([finite.to(dtype), nans])
 
 
-@_shared_sort_only
+@_extended_sort_only
 @pytest.mark.sort
 @pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
 @pytest.mark.parametrize(
@@ -252,6 +277,76 @@ def test_sort_nan_ordering_is_path_independent(op, dtype, n, descending):
     res_value, res_index = op(inp, descending=descending)
 
     bit_dtype = torch.int32 if dtype == torch.float32 else torch.int16
+    assert torch.equal(res_value.cpu().view(bit_dtype), ref_value.view(bit_dtype))
+    assert torch.equal(res_index.cpu(), ref_index)
+
+
+@pytest.mark.sort
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin packed radix path"
+)
+@pytest.mark.parametrize("op", [flag_gems.sort, _sort_stable])
+@pytest.mark.parametrize(
+    "dtype,bit_dtype,special_bits",
+    [
+        (
+            torch.float16,
+            torch.int16,
+            [0, -32768, 0x7E01, -510, 0x7E03, -508, 0x7C01, -1023],
+        ),
+        (
+            torch.bfloat16,
+            torch.int16,
+            [0, -32768, 0x7FC1, -63, 0x7FC3, -61, 0x7F81, -127],
+        ),
+        (
+            torch.float32,
+            torch.int32,
+            [
+                0,
+                -(2**31),
+                0x7FC00001,
+                -4194302,
+                0x7FC00003,
+                -4194300,
+                0x7F800005,
+                -8388603,
+            ],
+        ),
+    ],
+)
+@pytest.mark.parametrize("n", [64, 4097])
+@pytest.mark.parametrize("descending", [False, True])
+def test_kunlunxin_packed_sort_preserves_signed_zero_and_nan_bits(
+    op, dtype, bit_dtype, special_bits, n, descending
+):
+    """Packed radix keys collapse ±0 and all NaNs; unpack must restore exact bits."""
+    rows = 2
+    finite = torch.linspace(-100.0, 100.0, n, dtype=torch.float32).to(dtype)
+    base_bits = finite.view(bit_dtype).clone()
+    specials = torch.tensor(special_bits, dtype=bit_dtype)
+    positions = (
+        [0, 1, 63, 2048, 4093, 4094, 4095, 4096]
+        if n > 64
+        else [0, 1, 16, 31, 32, 60, 62, 63]
+    )
+    row_bits = []
+    for row in range(rows):
+        bits = base_bits.clone()
+        for pos, value in zip(positions, torch.roll(specials, row * 3)):
+            bits[pos] = value
+        row_bits.append(bits)
+    inp = torch.stack(row_bits).view(dtype).to(flag_gems.device)
+
+    input_bits = inp.cpu().view(bit_dtype)
+    sign_bit = -(2 ** (input_bits.element_size() * 8 - 1))
+    assert torch.isnan(inp.cpu()).any()
+    assert (input_bits == 0).any()
+    assert (input_bits == sign_bit).any()
+
+    ref_value, ref_index = torch.sort(inp.cpu(), stable=True, descending=descending)
+    res_value, res_index = op(inp, descending=descending)
+
     assert torch.equal(res_value.cpu().view(bit_dtype), ref_value.view(bit_dtype))
     assert torch.equal(res_index.cpu(), ref_index)
 
