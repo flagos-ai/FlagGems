@@ -14,7 +14,6 @@
 
 import logging
 import math
-from contextlib import nullcontext
 
 import torch
 import triton
@@ -35,7 +34,6 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.limits import get_dtype_max, get_dtype_min
-from flag_gems.utils.triton_launch import compile_aware_launch
 from flag_gems.utils.triton_version_utils import HAS_TLE
 
 if HAS_TLE:
@@ -951,11 +949,11 @@ def _radix_row_topk(x, k, largest=True, gs=64, b=512, only=False):
     shape = (*x.shape[:-1], 1 if only else k)
     v = torch.empty(shape, device=x.device, dtype=x.dtype)
     ids = torch.empty(shape, device=x.device, dtype=torch.int64)
-    with _row_device_context(x.device):
+    with torch_device_fn.device(x.device):
         shifts = (8, 0) if x.dtype == torch.bfloat16 else (24, 16, 8, 0)
         for shift in shifts:
             first = shift == shifts[0]
-            compile_aware_launch(_hist)[(g, rows)](
+            _hist[(g, rows)](
                 x,
                 m,
                 h,
@@ -968,14 +966,10 @@ def _radix_row_topk(x, k, largest=True, gs=64, b=512, only=False):
                 4 if use_tle else 0,
                 num_warps=4,
             )
-            compile_aware_launch(_reduce)[(rows,)](
-                h, m, k, g, cap, shift, first, nvidia_layout, num_warps=8
-            )
-        compile_aware_launch(_collect)[(triton.cdiv(n, b), rows)](
-            x, m, s, n, k, cap, b, largest, num_warps=4
-        )
+            _reduce[(rows,)](h, m, k, g, cap, shift, first, nvidia_layout, num_warps=8)
+        _collect[(triton.cdiv(n, b), rows)](x, m, s, n, k, cap, b, largest, num_warps=4)
         if use_tle:
-            compile_aware_launch(_emit_compact_bf16)[(rows,)](
+            _emit_compact_bf16[(rows,)](
                 x,
                 m,
                 s,
@@ -989,9 +983,7 @@ def _radix_row_topk(x, k, largest=True, gs=64, b=512, only=False):
                 num_warps=16 if large_emit else 8,
             )
         else:
-            compile_aware_launch(_emit)[(rows,)](
-                x, m, s, v, ids, n, k, cap, kp, only, num_warps=8
-            )
+            _emit[(rows,)](x, m, s, v, ids, n, k, cap, kp, only, num_warps=8)
     return v, ids
 
 
@@ -1015,10 +1007,8 @@ def _select_from_order(x, order, start, count):
     values = torch.empty(shape, dtype=x.dtype, device=x.device)
     indices = torch.empty(shape, dtype=torch.int64, device=x.device)
     if values.numel():
-        with _row_device_context(x.device):
-            compile_aware_launch(_select_from_order_kernel)[
-                (triton.cdiv(values.numel(), 1024),)
-            ](
+        with torch_device_fn.device(x.device):
+            _select_from_order_kernel[(triton.cdiv(values.numel(), 1024),)](
                 x,
                 order,
                 values,
@@ -1129,7 +1119,7 @@ def _packed_topk(x, k, largest):
     width = n
     previous = ids
     merging = False
-    with _row_device_context(x.device):
+    with torch_device_fn.device(x.device):
         while True:
             size = min(block, triton.next_power_of_2(width))
             tiles = triton.cdiv(width, size)
@@ -1141,7 +1131,7 @@ def _packed_topk(x, k, largest):
                     (rows, tiles * keep), device=x.device, dtype=torch.int64
                 )
             )
-            compile_aware_launch(_packed_topk_tile)[(tiles, rows)](
+            _packed_topk_tile[(tiles, rows)](
                 x,
                 previous,
                 dest,
@@ -1166,8 +1156,7 @@ def _packed_topk(x, k, largest):
 
 
 def _row_topk(x, k, dim, largest):
-    moved = x.movedim(dim, -1)
-    rows = _row_topk_contiguous(moved)
+    rows = contiguous(x.movedim(dim, -1))
     width = rows.shape[-1]
     if width >= 32768 and 128 <= k <= width // 8:
         values, indices = _radix_row_topk(
@@ -1181,14 +1170,6 @@ def _row_topk(x, k, dim, largest):
     return values.movedim(-1, dim), indices.movedim(-1, dim)
 
 
-def _row_device_context(device):
-    return (
-        nullcontext()
-        if torch.compiler.is_compiling()
-        else torch_device_fn.device(device)
-    )
-
-
 @triton.jit
 def _row_topk_offset(row, SHAPE: tl.constexpr, STRIDES: tl.constexpr):
     off = tl.full(row.shape, 0, tl.int64)
@@ -1197,32 +1178,6 @@ def _row_topk_offset(row, SHAPE: tl.constexpr, STRIDES: tl.constexpr):
         off += coord.to(tl.int64) * STRIDES[axis]
         row = row // SHAPE[axis]
     return off
-
-
-@libentry()
-@triton.jit(do_not_specialize=["NUMEL"])
-def _row_topk_materialize(
-    In, Out, NUMEL, SHAPE: tl.constexpr, STRIDES: tl.constexpr, BLOCK: tl.constexpr
-):
-    p = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    valid = p < NUMEL
-    n: tl.constexpr = SHAPE[-1]
-    off = _row_topk_offset(p // n, SHAPE, STRIDES) + (p % n) * STRIDES[-1]
-    value = tl.load(In + off, valid, other=0)
-    tl.store(Out + p, value, valid)
-
-
-def _row_topk_contiguous(x):
-    if not torch.compiler.is_compiling():
-        return contiguous(x)
-    if x.is_contiguous():
-        return x
-    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
-    if out.numel():
-        compile_aware_launch(_row_topk_materialize)[(triton.cdiv(out.numel(), 1024),)](
-            x, out, out.numel(), tuple(x.shape), x.stride(), 1024
-        )
-    return out
 
 
 @libentry()
@@ -1270,15 +1225,13 @@ def _row_topk_grad(values, indices, dim, input_shape, gather):
     n = input_shape[dim]
     shape = ids.shape if gather else (*ids.shape[:-1], n)
     out = torch.empty(shape, dtype=values.dtype, device=values.device)
-    with _row_device_context(values.device):
+    with torch_device_fn.device(values.device):
         if not gather and out.numel():
-            compile_aware_launch(_row_topk_grad_zero)[
-                (triton.cdiv(out.numel(), 1024),)
-            ](out, out.numel(), 1024)
+            _row_topk_grad_zero[(triton.cdiv(out.numel(), 1024),)](
+                out, out.numel(), 1024
+            )
         if ids.numel():
-            compile_aware_launch(_row_topk_grad_index)[
-                (triton.cdiv(ids.numel(), 1024),)
-            ](
+            _row_topk_grad_index[(triton.cdiv(ids.numel(), 1024),)](
                 vals,
                 ids,
                 out,
@@ -1367,13 +1320,19 @@ class _RowTopK(torch.autograd.Function):
 
 def _select_rows(x, k, dim, largest, sorted):
     # A sorted result is also valid for the unordered TopK contract.
-    if not torch.compiler.is_compiling():
-        logger.debug("GEMS TOPK ROW_SELECTION")
-    return _RowTopK.apply(x, k, dim, largest)
+    if torch.compiler.is_compiling():
+        from flag_gems.pt2.topk import compiled_row_topk
+
+        return compiled_row_topk(x, k, dim, largest, sorted)
+    logger.debug("GEMS TOPK ROW_SELECTION")
+    if torch.is_grad_enabled() and x.requires_grad:
+        return _RowTopK.apply(x, k, dim, largest)
+    return _row_topk(x, k, dim, largest)
 
 
 def topk(x, k, dim=-1, largest=True, sorted=True):
-    logger.debug("GEMS TOPK")
+    if not torch.compiler.is_compiling():
+        logger.debug("GEMS TOPK")
     # If dim equals to last dim, we set it to -1.
     if dim < 0:
         dim = dim + x.ndim
