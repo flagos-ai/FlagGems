@@ -285,8 +285,16 @@ def test_tensordot_unsupported_dtypes():
 
     # FP64 should be rejected when the device does not support it
     if not utils.fp64_is_supported:
-        a_f64 = torch.randn(3, 4, device=flag_gems.device, dtype=torch.float64)
-        b_f64 = torch.randn(4, 5, device=flag_gems.device, dtype=torch.float64)
+        if flag_gems.vendor_name == "kunlunxin":
+            # XMLIR silently narrows device float64 tensor requests to
+            # float32 on kunlunxin, so construct the float64 operands on CPU
+            # to preserve their dtype and still exercise the unsupported-dtype
+            # gate (which is checked before any device work).
+            a_f64 = torch.randn(3, 4, device="cpu", dtype=torch.float64)
+            b_f64 = torch.randn(4, 5, device="cpu", dtype=torch.float64)
+        else:
+            a_f64 = torch.randn(3, 4, device=flag_gems.device, dtype=torch.float64)
+            b_f64 = torch.randn(4, 5, device=flag_gems.device, dtype=torch.float64)
 
         with pytest.raises(RuntimeError, match="unsupported dtype"):
             flag_gems.tensordot(a_f64, b_f64, [1], [0])
@@ -340,3 +348,17 @@ def test_tensordot_backward(shape_a, shape_b, dims_a, dims_b, dtype):
         reduce_dim=_grad_reduce_dim(shape_b, dims_b, shape_a, dims_a),
         atol=1e-2,
     )
+
+
+@pytest.mark.tensordot_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="KLX partial output tile"
+)
+def test_tensordot_out_partial_strided_tile():
+    a = torch.randn(3, 7, device=flag_gems.device)
+    b = torch.randn(7, 5, device=flag_gems.device)
+    out = torch.empty(5, 3, device=flag_gems.device).t()
+    result = flag_gems.tensordot_out(a, b, [1], [0], out=out)
+    assert result is out
+    ref = torch.mm(utils.to_reference(a), utils.to_reference(b))
+    utils.gems_assert_close(out, ref, a.dtype, reduce_dim=7)
