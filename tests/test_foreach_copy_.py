@@ -13,6 +13,10 @@ from . import accuracy_utils as utils
 
 @pytest.fixture
 def registered_foreach_copy():
+    # Parametrized tests create independent compiled callables from the same
+    # Python code object. Do not let unrelated parameters share Dynamo's
+    # recompile budget; each test still reuses its callable across alias changes.
+    torch._dynamo.reset()
     library = torch.library.Library("aten", "IMPL")
     previous = flag_gems.current_work_registrar
     try:
@@ -21,6 +25,7 @@ def registered_foreach_copy():
     finally:
         library._destroy()
         flag_gems.current_work_registrar = previous
+        torch._dynamo.reset()
 
 
 @pytest.mark.foreach_copy_
