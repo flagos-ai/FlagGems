@@ -19,6 +19,11 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend compiler cannot lower sparse_broadcast_to on this test path",
+)
+
 
 def _make_sparse_coo(shape, dtype, density=0.3):
     """Build a coalesced sparse COO tensor on the device."""
@@ -36,6 +41,16 @@ def _assert_sparse_close(res_out, ref_out, dtype):
     assert res_out.shape == ref_out.shape
     assert res_out.layout == torch.sparse_coo
     assert ref_out.layout == torch.sparse_coo
+
+    if flag_gems.vendor_name == "kunlunxin":
+        # ``to_dense`` raises "invalid device function" on kunlunxin for sparse
+        # COO tensors, unrelated to the kernel under test, so compare the parts
+        # the operator is defined by (same as test_sparse_broadcast_to_copy).
+        assert res_out._nnz() == ref_out._nnz()
+        utils.gems_assert_equal(res_out._indices(), ref_out._indices())
+        utils.gems_assert_close(res_out._values(), ref_out._values(), dtype)
+        assert res_out.is_coalesced() == ref_out.is_coalesced()
+        return
 
     res_dense = res_out.to_dense()
     ref_dense = ref_out.to_dense()
@@ -82,5 +97,42 @@ def test_sparse_broadcast_to_expand_sparse_dim(src_shape, target_shape, dtype):
 
     ref_out = _sparse_broadcast_to_ref(inp, target_shape)
     res_out = flag_gems.sparse_broadcast_to(inp, target_shape)
+
+    _assert_sparse_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.sparse_broadcast_to
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_sparse_broadcast_to_generic_fallback(dtype):
+    """Nine sparse dims exceed the scalar-argument rank limit, so the call
+    falls back to the generic implementation; an unchanged target shape needs
+    no replication, so only the metadata is rebuilt."""
+    shape = (2, 1, 2, 1, 2, 1, 2, 1, 2)
+    inp = _make_sparse_coo(shape, dtype)
+
+    ref_out = _sparse_broadcast_to_ref(inp, shape)
+    res_out = flag_gems.sparse_broadcast_to(inp, shape)
+
+    _assert_sparse_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.sparse_broadcast_to
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_sparse_broadcast_to_generic_fallback_replication(dtype):
+    """Nine sparse dims that also need the entries replicated: the generic
+    fallback cannot reproduce the indices on kunlunxin, so the call is refused
+    instead of returning a wrong result; other backends run the generic
+    implementation itself."""
+    shape = (2, 1, 2, 1, 2, 1, 2, 1, 2)
+    inp = _make_sparse_coo(shape, dtype)
+    target = (4,) + shape
+
+    if flag_gems.vendor_name == "kunlunxin":
+        with pytest.raises(NotImplementedError):
+            flag_gems.sparse_broadcast_to(inp, target)
+        return
+
+    ref_out = _sparse_broadcast_to_ref(inp, target)
+    res_out = flag_gems.sparse_broadcast_to(inp, target)
 
     _assert_sparse_close(res_out, ref_out, dtype)
