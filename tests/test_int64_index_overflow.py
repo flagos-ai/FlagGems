@@ -14,7 +14,6 @@
 
 import pytest
 import torch
-import torch.nn.functional as F
 
 import flag_gems
 
@@ -32,22 +31,23 @@ def test_nll_loss_int64_index_overflow():
     _require_gpu_memory_gib(10.0)
     C = 130064
     N = 16600  # N * C = 2,159,062,400 > 2**31 - 1
-    with flag_gems.use_gems():
-        x = torch.zeros((N, C), device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        target = torch.zeros((N,), device="cuda", dtype=torch.long)
-        target[-1] = C - 1
-        with torch.no_grad():
-            x[-1, -1] = -3.5
+    x = torch.zeros((N, C), device="cuda", dtype=torch.bfloat16)
+    target = torch.zeros((N,), device="cuda", dtype=torch.long)
+    target[-1] = C - 1
+    x[-1, -1] = -3.5
 
-        out = F.nll_loss(x, target, reduction="none")
-        torch.cuda.synchronize()
-        assert out[-1].item() == 3.5
+    out, _ = flag_gems.nll_loss_forward(x, target, None, 0, -100)
+    torch.cuda.synchronize()
+    assert out[-1].item() == 3.5
 
-        loss = F.nll_loss(x, target, reduction="sum")
-        loss.backward()
-        torch.cuda.synchronize()
-        assert x.grad[-1, -1].item() == -1.0
-    del x, target, out, loss
+    loss_sum, total_weight = flag_gems.nll_loss_forward(x, target, None, 2, -100)
+    grad_out = torch.ones_like(loss_sum)
+    grad_x = flag_gems.nll_loss_backward(
+        grad_out, x, target, None, 2, -100, total_weight
+    )
+    torch.cuda.synchronize()
+    assert grad_x[-1, -1].item() == -1.0
+    del x, target, out, loss_sum, total_weight, grad_out, grad_x
     torch.cuda.empty_cache()
 
 
@@ -56,12 +56,11 @@ def test_mean_dim0_int64_index_overflow():
     _require_gpu_memory_gib(6.0)
     rows = 2048
     cols = (2**31 // rows) + 1024  # rows * cols > 2**31 - 1
-    with flag_gems.use_gems():
-        x = torch.zeros((rows, cols), device="cuda", dtype=torch.bfloat16)
-        x[-1, -1] = float(rows)
-        out = x.mean(dim=0)
-        torch.cuda.synchronize()
-        assert abs(out[-1].item() - 1.0) < 1e-2
+    x = torch.zeros((rows, cols), device="cuda", dtype=torch.bfloat16)
+    x[-1, -1] = float(rows)
+    out = flag_gems.mean_dim(x, 0)
+    torch.cuda.synchronize()
+    assert abs(out[-1].item() - 1.0) < 1e-2
     del x, out
     torch.cuda.empty_cache()
 
@@ -70,11 +69,10 @@ def test_mean_dim0_int64_index_overflow():
 def test_mul_scalar_int64_index_overflow():
     _require_gpu_memory_gib(6.0)
     numel = 2**31 + 4096
-    with flag_gems.use_gems():
-        x = torch.ones((numel,), device="cuda", dtype=torch.int8)
-        y = x * 2
-        torch.cuda.synchronize()
-        assert y[-1].item() == 2
+    x = torch.ones((numel,), device="cuda", dtype=torch.int8)
+    y = flag_gems.mul(x, 2)
+    torch.cuda.synchronize()
+    assert y[-1].item() == 2
     del x, y
     torch.cuda.empty_cache()
 
@@ -83,13 +81,12 @@ def test_mul_scalar_int64_index_overflow():
 def test_huber_loss_int64_index_overflow():
     _require_gpu_memory_gib(10.0)
     numel = 2**31 + 4096
-    with flag_gems.use_gems():
-        x = torch.zeros((numel,), device="cuda", dtype=torch.bfloat16)
-        y = torch.zeros((numel,), device="cuda", dtype=torch.bfloat16)
-        x[-1] = 2.0
-        out = F.huber_loss(x, y, reduction="sum")
-        torch.cuda.synchronize()
-        assert abs(out.item() - 1.5) < 1e-2
+    x = torch.zeros((numel,), device="cuda", dtype=torch.bfloat16)
+    y = torch.zeros((numel,), device="cuda", dtype=torch.bfloat16)
+    x[-1] = 2.0
+    out = flag_gems.huber_loss(x, y, reduction=2)
+    torch.cuda.synchronize()
+    assert abs(out.item() - 1.5) < 1e-2
     del x, y, out
     torch.cuda.empty_cache()
 
