@@ -33,10 +33,11 @@ _ATEN_CPU_CONVERT = getattr(torch.ops.aten, "_convert_weight_to_int4pack_for_cpu
 
 # aten::_convert_weight_to_int4pack has no PrivateUse1 kernel on the enflame
 # backend and its CPU fallback is empty, so the on-device packing step of the
-# bf16 golden cannot run there. The CPU overload of the same ATen operator is
-# used in that case, which keeps the golden a genuine ATen int4 kernel while
+# bf16 golden cannot run there. MUSA's on-device `_weight_int4pack_mm` overload
+# also returns wrong values. The CPU overload of the same ATen operator is used
+# in both cases, which keeps the golden a genuine ATen int4 kernel while
 # keeping bf16 coverage instead of skipping the dtype.
-_ON_DEVICE_PACK_UNSUPPORTED = flag_gems.vendor_name == "enflame"
+_ON_DEVICE_PACK_UNSUPPORTED = flag_gems.vendor_name in ("enflame", "mthreads")
 
 
 def _aten_inner_k_tiles(K):
