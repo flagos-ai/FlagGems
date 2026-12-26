@@ -156,8 +156,10 @@ def test_chunk_cat_non_contiguous(dim, num_chunks, dtype):
 def test_chunk_cat_rejects_empty_tensor():
     inp = torch.empty((0, 3), device=flag_gems.device)
 
+    # torch_npu accepts an empty tensor: the CPU implementation of ATen holds
+    # the contract.
     with pytest.raises(Exception, match="non-empty"):
-        torch.ops.aten._chunk_cat([utils.to_reference(inp)], dim=0, num_chunks=2)
+        torch.ops.aten._chunk_cat([utils.to_reference(inp).cpu()], dim=0, num_chunks=2)
     with pytest.raises(Exception, match="non-empty"):
         flag_gems._chunk_cat([inp], dim=0, num_chunks=2)
 
@@ -190,6 +192,12 @@ COMPLEX_DTYPES = (
 )
 
 
+def _cpu_reference(inp):
+    """The reference of the complex dtypes runs on the CPU: torch_xmlir of Kunlunxin
+    answers ``aten::_chunk_cat`` of a complex tensor with NOT IMPLEMENTED."""
+    return utils.to_reference(inp).cpu()
+
+
 @pytest.mark.chunk_cat
 @pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
 @pytest.mark.parametrize("conjugated", [False, True])
@@ -203,7 +211,7 @@ def test_chunk_cat_complex(dtype, conjugated, count):
         inputs = [inp.conj() for inp in inputs]
 
     ref_out = torch.ops.aten._chunk_cat(
-        [utils.to_reference(inp) for inp in inputs], dim=1, num_chunks=3
+        [_cpu_reference(inp) for inp in inputs], dim=1, num_chunks=3
     )
     res_out = flag_gems._chunk_cat(inputs, dim=1, num_chunks=3)
 
@@ -220,7 +228,7 @@ def test_chunk_cat_negative_view(dtype, count):
     inputs = [inp] * count
 
     ref_out = torch.ops.aten._chunk_cat(
-        [utils.to_reference(inp) for inp in inputs], dim=1, num_chunks=2
+        [_cpu_reference(inp) for inp in inputs], dim=1, num_chunks=2
     )
     res_out = flag_gems._chunk_cat(inputs, dim=1, num_chunks=2)
 
