@@ -20,9 +20,15 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.rms_norm import rms_norm as default_rms_norm
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+    rms_norm_parameters,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -191,12 +197,21 @@ def rms_norm_flat_kernel(
 ):
     pid = ext.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
-    x = tl.load(X + offs).to(tl.float32)
+    if xnumel % BLOCK:
+        mask = offs < xnumel
+        safe_offs = tl.minimum(offs, xnumel - 1)
+        x = tl.load(X + safe_offs).to(tl.float32)
+    else:
+        x = tl.load(X + offs).to(tl.float32)
     rrms = 1.0 / tl.sqrt(x * x + eps)
     w = tl.load(W)
     y = (x * rrms).to(Y.dtype.element_ty) * w
-    tl.store(Y + offs, y)
-    tl.store(INV_RMS + offs, rrms)
+    if xnumel % BLOCK:
+        tl.store(Y + offs, y, mask=mask)
+        tl.store(INV_RMS + offs, rrms, mask=mask)
+    else:
+        tl.store(Y + offs, y)
+        tl.store(INV_RMS + offs, rrms)
 
 
 @libentry()
@@ -216,7 +231,7 @@ def rms_norm_kerne_tile(
     BLOCK_SIZE: tl.constexpr,
     NEED_MASK: tl.constexpr,  # whether N is not a multiple of BLOCK_SIZE
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     Y += pid * y_stride_r
     X += pid * x_stride_r
 
@@ -380,8 +395,8 @@ def rms_norm_grad_dw_kernel(
     ROW_BLOCK_SIZE: tl.constexpr,
     COL_BLOCK_SIZE: tl.constexpr,
 ):
-    row_pid = tl.program_id(0)
-    col_pid = tl.program_id(1)
+    row_pid = tl.program_id(0).to(tl.int64)
+    col_pid = tl.program_id(1).to(tl.int64)
 
     row_start = row_pid * ROW_BLOCK_SIZE
     col_start = col_pid * COL_BLOCK_SIZE
@@ -433,7 +448,7 @@ def rms_norm_grad_kernel(
     eps: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    row_idx = tl.program_id(0)
+    row_idx = tl.program_id(0).to(tl.int64)
 
     cols = tl.arange(0, BLOCK_SIZE)
     mask = cols < N
@@ -458,6 +473,10 @@ def rms_norm_grad_kernel(
     tl.store(dw_ptr, dw_partial, mask=mask)
 
 
+def _exact_tile_width(N):
+    return N > 0 and (N & (N - 1)) == 0
+
+
 def _rms_norm_tile_m(N, M):
     """TILE_M for the unmasked 2D tile kernel, or None if not applicable.
 
@@ -468,6 +487,9 @@ def _rms_norm_tile_m(N, M):
       (1024,1024) tm=32 63-73us    | (4096,4096) tm=16 557-728us
       (10000,256) tm=16 292-318us  (tm=32 does not divide 10000)
     """
+    # tl.arange(0, N) in the 2D kernels must have power-of-two width.
+    if not _exact_tile_width(N):
+        return None
     if N <= 256:
         for cand in (32, 16):
             if M % cand == 0:
@@ -501,6 +523,10 @@ def _row_block_size(N):
 
 
 def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
+    if x.numel() == 0:
+        from flag_gems.ops.rms_norm import rms_norm_forward as generic_forward
+
+        return generic_forward(x, normalized_shape, weight, eps)
     logger.debug("GEMS_KUNLUNXIN RMS_NORM")
     dim = x.ndim - len(normalized_shape)
     M = math.prod(x.shape[:dim])
@@ -510,8 +536,8 @@ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
     # _row_block_size.
     BLOCK_SIZE = _row_block_size(N)
 
-    x = x.contiguous()
-    weight = weight.contiguous()
+    x = resolve_norm_operand(x).contiguous()
+    weight = resolve_norm_operand(weight).contiguous()
     # NOTE (kunlunxin/XPU): allocate via native empty_strided instead of
     # torch.empty_like/empty. `empty` is intercepted by the gems empty op and,
     # on this XPU, the XPU triton JIT bakes the launch grid into the compile
@@ -540,7 +566,7 @@ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
                 # _rms_norm_tile_m docstring for the measured table).
                 grid = (M // TILE_M,)
                 rms_norm_tile2d_kernel[grid](y, inv_rms, x, weight, eps, TILE_M, N)
-            elif N <= MULTIROW_N and M >= MULTIROW_M:
+            elif _exact_tile_width(N) and N <= MULTIROW_N and M >= MULTIROW_M:
                 # Small N + many rows, M not divisible by any TILE_M candidate:
                 # batched masked multi-row fallback (correct, slower than the
                 # unmasked tile above, still better than per-row launches).
@@ -557,6 +583,10 @@ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
 
 
 def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
+    if x.numel() == 0:
+        from flag_gems.ops.rms_norm import rms_norm_backward as generic_backward
+
+        return generic_backward(dy, x, inv_rms, normalized_shape, weight, eps)
     logger.debug("GEMS_KUNLUNXIN RMS_NORM_BACKWARD")
 
     dim = x.ndim - len(normalized_shape)
@@ -564,9 +594,10 @@ def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
     N = math.prod(normalized_shape)
 
     BLOCK_SIZE = triton.next_power_of_2(N)
-    x = x.contiguous()
-    dy = dy.contiguous()
-    weight = weight.contiguous()
+    inv_rms = dense_norm_operand(inv_rms)
+    x = resolve_norm_operand(x).contiguous()
+    dy = resolve_norm_operand(dy).contiguous()
+    weight = resolve_norm_operand(weight).contiguous()
     dx = torch.empty_like(x)
 
     with torch_device_fn.device(x.device):
@@ -651,9 +682,10 @@ def rms_norm_backward_fusion(dy, x, inv_rms, normalized_shape, weight, eps=1e-5)
     M = math.prod(x.shape[:dim])  # Batch dimension
     N = math.prod(normalized_shape)  # Feature dimension
 
-    x = x.contiguous()
-    dy = dy.contiguous()
-    weight = weight.contiguous()
+    inv_rms = dense_norm_operand(inv_rms)
+    x = resolve_norm_operand(x).contiguous()
+    dy = resolve_norm_operand(dy).contiguous()
+    weight = resolve_norm_operand(weight).contiguous()
 
     dx = torch.empty_like(x)
     dw = torch.empty_like(weight)
@@ -695,6 +727,11 @@ class RmsNorm(torch.autograd.Function):
         return dx, None, dw, None
 
 
-def rms_norm(x, normalized_shape, weight, eps=1e-5):
+def rms_norm(x, normalized_shape, weight=None, eps=None):
     logger.debug("GEMS_KUNLUNXIN RMS_NORM")
+    if x.numel() == 0:
+        return default_rms_norm(x, normalized_shape, weight, eps)
+    normalized_shape, weight, eps = rms_norm_parameters(
+        x, normalized_shape, weight, eps
+    )
     return RmsNorm.apply(x, normalized_shape, weight, eps)

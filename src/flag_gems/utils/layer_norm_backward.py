@@ -138,6 +138,9 @@ def layer_norm_backward_kernel(
     BLOCK_ROW_SIZE: tl.constexpr,
     BLOCK_COL_SIZE: tl.constexpr,
 ):
+    cdtype: tl.constexpr = (
+        tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    )
     pid = ext.program_id(0) * BLOCK_ROW_SIZE + tl.arange(0, BLOCK_ROW_SIZE)[:, None]
     row_mask = pid < M
     dY += pid * N
@@ -146,24 +149,24 @@ def layer_norm_backward_kernel(
     Mean += pid
     Rstd += pid
 
-    mean = tl.load(Mean, mask=row_mask).to(tl.float32)
-    rstd = tl.load(Rstd, mask=row_mask).to(tl.float32)
+    mean = tl.load(Mean, mask=row_mask, other=0.0).to(cdtype)
+    rstd = tl.load(Rstd, mask=row_mask, other=0.0).to(cdtype)
 
-    dx_part2 = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
-    dx_part3 = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
+    dx_part2 = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=cdtype)
+    dx_part3 = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=cdtype)
 
     for off in range(0, N, BLOCK_COL_SIZE):
         cols = off + tl.arange(0, BLOCK_COL_SIZE)
         col_mask = cols[None, :] < N
         mask = row_mask & col_mask
-        dy = tl.load(dY + cols[None, :], mask).to(tl.float32)
-        x = tl.load(X + cols[None, :], mask).to(tl.float32)
+        dy = tl.load(dY + cols[None, :], mask, other=0.0).to(cdtype)
+        x = tl.load(X + cols[None, :], mask, other=0.0).to(cdtype)
         x = tl.where(mask, x - mean, 0.0)
         x_hat = x * rstd
         if W is None:
             w = 1
         else:
-            w = tl.load(W + cols, mask=cols < N).to(tl.float32)
+            w = tl.load(W + cols, mask=cols < N, other=0.0).to(cdtype)
         dx_hat = dy * w
         dx_part2 += dx_hat
         dx_part3 += dx_hat * x_hat
@@ -175,12 +178,12 @@ def layer_norm_backward_kernel(
         cols = off + tl.arange(0, BLOCK_COL_SIZE)
         col_mask = cols[None, :] < N
         mask = row_mask & col_mask
-        dy = tl.load(dY + cols[None, :], mask).to(tl.float32)
-        x = tl.load(X + cols[None, :], mask).to(tl.float32)
+        dy = tl.load(dY + cols[None, :], mask, other=0.0).to(cdtype)
+        x = tl.load(X + cols[None, :], mask, other=0.0).to(cdtype)
         if W is None:
             w = 1
         else:
-            w = tl.load(W + cols, mask=cols < N).to(tl.float32)
+            w = tl.load(W + cols, mask=cols < N, other=0.0).to(cdtype)
         x = tl.where(mask, x - mean, 0.0)
         x_hat = x * rstd
         dx_hat = dy * w
@@ -410,20 +413,23 @@ def weight_bias_backward_kernel(
     BLOCK_ROW_SIZE: tl.constexpr,
     BLOCK_COL_SIZE: tl.constexpr,
 ):
+    cdtype: tl.constexpr = (
+        tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    )
     pid = ext.program_id(0) * BLOCK_COL_SIZE + tl.arange(0, BLOCK_COL_SIZE)
     col_mask = pid < N
     dY += pid[None, :]
     X += pid[None, :]
-    accW = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
-    accB = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
+    accW = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=cdtype)
+    accB = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=cdtype)
     for off in range(0, M, BLOCK_ROW_SIZE):
         rows = off + tl.arange(0, BLOCK_ROW_SIZE)[:, None]
         row_mask = rows < M
         mask = row_mask & col_mask[None, :]
-        dy = tl.load(dY + rows * N, mask).to(tl.float32)
-        x = tl.load(X + rows * N, mask).to(tl.float32)
-        mean = tl.load(Mean + rows, mask=rows < M).to(tl.float32)
-        rstd = tl.load(Rstd + rows, mask=rows < M).to(tl.float32)
+        dy = tl.load(dY + rows * N, mask, other=0.0).to(cdtype)
+        x = tl.load(X + rows * N, mask, other=0.0).to(cdtype)
+        mean = tl.load(Mean + rows, mask=rows < M, other=0.0).to(cdtype)
+        rstd = tl.load(Rstd + rows, mask=rows < M, other=0.0).to(cdtype)
         x = tl.where(mask, x - mean, 0.0)
         accW += dy * x * rstd
         accB += dy

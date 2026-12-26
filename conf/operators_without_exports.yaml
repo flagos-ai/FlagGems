@@ -90,8 +90,6 @@
 - functional_sym_constrain_range_for_size
 - fused_adagrad_
 - fused_adam
-- fused_rms_norm
-- fused_rms_norm_backward
 - fw_primal_copy
 - fw_primal_copy_out
 - gather_sparse_backward

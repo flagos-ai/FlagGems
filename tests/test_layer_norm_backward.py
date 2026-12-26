@@ -1,6 +1,7 @@
 import dataclasses
+import inspect
 import math
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from unittest.mock import patch
 
@@ -232,7 +233,43 @@ def assert_tree(actual, expected, reduce_dim=1):
         torch.testing.assert_close(actual, expected)
 
 
-def reference_inputs(op, case, differentiable):
+def _cpu_physical_view(x):
+    # Read a contiguous span of the actual represented storage, then rebuild
+    # its view on CPU. Do not invoke another device-side strided copy.
+    if x.numel() == 0:
+        return torch.empty_strided(x.shape, x.stride(), dtype=x.dtype, device="cpu")
+    span = 1 + sum((n - 1) * stride for n, stride in zip(x.shape, x.stride()))
+    backing = torch.as_strided(x.detach(), (span,), (1,), x.storage_offset()).cpu()
+    return backing.as_strided(x.shape, x.stride(), backing.storage_offset())
+
+
+def reference_inputs(op, case, differentiable, inputs):
+    if flag_gems.vendor_name == "enflame":
+        # The native backward rejects mixed-precision saved statistics and
+        # can return invalid affine gradients for empty rows. Compute the
+        # independent CPU reference using the exact values supplied to Gems.
+        # Keep the device clone test strict: a copy error must fail before
+        # evaluating the backward kernel, not alter the golden input silently.
+        refs = []
+        for index, (original, actual) in enumerate(zip(case.args, inputs)):
+            if isinstance(original, torch.Tensor):
+                assert actual.device == original.device
+                assert actual.dtype == original.dtype
+                assert actual.shape == original.shape
+                assert actual.stride() == original.stride()
+                assert actual.storage_offset() == original.storage_offset()
+                source_cpu = _cpu_physical_view(original)
+                actual_cpu = _cpu_physical_view(actual)
+                try:
+                    utils.gems_assert_equal(actual_cpu, source_cpu, equal_nan=True)
+                except AssertionError as error:
+                    raise AssertionError(
+                        f"layer norm backward input {index} copy differs"
+                    ) from error
+                refs.append(actual_cpu.double())
+            else:
+                refs.append(original)
+        return tuple(refs)
     refs = clone_inputs(case, differentiable, reference=True)
     if utils.TO_CPU:
         refs = tuple(
@@ -267,18 +304,70 @@ def reference_output(op, case, refs):
     )
     # Ascend returns FP32 parameter gradients. As in test_layer_norm_backward,
     # check the generic kernel against the reference in the input dtype.
-    if utils.TO_CPU or flag_gems.vendor_name == "ascend":
+    if utils.TO_CPU or flag_gems.vendor_name in ("ascend", "enflame"):
         return tuple(
             (x.to(case.args[0].dtype) if x is not None else None for x in result)
         )
     return result
 
 
+@contextmanager
+def _check_gcu300_dense_inputs(inputs, strided):
+    # Observe the real provider output, not a separate pre-materialization
+    # fixture. Check after the actual operation so no device readback changes
+    # the order of its materialization and kernel launches.
+    if not strided or flag_gems.vendor_name != "enflame" or not inputs[1].numel():
+        yield False
+        return
+    vendor = flag_gems.runtime.backend.get_vendor_module("enflame")
+    if vendor.arch_version != 300:
+        yield False
+        return
+
+    module = inspect.getmodule(flag_gems.layer_norm_backward)
+    assert module is not None
+    assert module.__name__.split(".")[-3:] == ["gcu300", "ops", "layernorm"]
+    original = module._gcu300_dense_backward_operand
+    seen = []
+
+    def observe(tensor):
+        dense = original(tensor)
+        seen.append((tensor, dense))
+        return dense
+
+    with patch.object(module, "_gcu300_dense_backward_operand", observe):
+        yield True
+    assert len(seen) == 12  # all six operands, for both actual and repeat
+    args = (inputs[0], inputs[1], inputs[3], inputs[4], inputs[5], inputs[6])
+    for index, ((source, dense), expected) in enumerate(zip(seen, args * 2)):
+        if expected is None:
+            assert source is None and dense is None
+            continue
+        assert source is not None and dense is not None
+        # ATen dispatch may rewrap the Tensor, but must keep the supplied view.
+        assert source.device == expected.device and source.dtype == expected.dtype
+        assert source.shape == expected.shape and source.stride() == expected.stride()
+        assert source.storage_offset() == expected.storage_offset()
+        assert source.data_ptr() == expected.data_ptr()
+        assert source.is_neg() == expected.is_neg()
+        assert dense.device == source.device
+        assert dense.dtype == source.dtype
+        assert dense.shape == source.shape and dense.is_contiguous()
+        try:
+            utils.gems_assert_equal(
+                _cpu_physical_view(dense), _cpu_physical_view(source), equal_nan=True
+            )
+        except AssertionError as error:
+            raise AssertionError(
+                f"GCU300 layer norm internal materialization {index % 6} differs"
+            ) from error
+
+
 def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False):
     case = make_case(op, dtype, shape, strided, variant)
     differentiable = "direct" != "direct"
     inputs = clone_inputs(case, differentiable)
-    refs = reference_inputs(op, case, differentiable)
+    refs = reference_inputs(op, case, differentiable, inputs)
     expected = reference_output(op, case, refs)
     expected_forward = expected
     if differentiable:
@@ -339,9 +428,25 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
             for a, b in zip(actual_grad, expected_grad):
                 assert_tree(a, b, case.reduction_size)
         else:
-            with recorder if record else torch.no_grad():
-                actual = case.call(not dispatch, *inputs, **case.kwargs)
+            with _check_gcu300_dense_inputs(inputs, strided) as observed:
+                with recorder if record else torch.no_grad():
+                    actual = case.call(not dispatch, *inputs, **case.kwargs)
+                    if observed:
+                        repeat = case.call(not dispatch, *inputs, **case.kwargs)
             assert_tree(actual, expected, case.reduction_size)
+            if observed:
+                assert len(actual) == len(repeat)
+                for got, again in zip(actual, repeat):
+                    if got is None:
+                        assert again is None
+                    else:
+                        assert again.device == got.device
+                        assert again.dtype == got.dtype and again.shape == got.shape
+                        utils.gems_assert_equal(
+                            _cpu_physical_view(got),
+                            _cpu_physical_view(again),
+                            equal_nan=True,
+                        )
         if record:
             assert FORBIDDEN.isdisjoint(recorder.names), recorder.names
 
@@ -404,17 +509,6 @@ def check_stream(op):
     "shape,strided,variant", list(accuracy_specs("native_layer_norm_backward"))
 )
 def test_backward(dtype, shape, strided, variant):
-    if (
-        flag_gems.vendor_name == "enflame"
-        and not utils.TO_CPU
-        and shape == (0, 5)
-        and variant != 1
-    ):
-        pytest.skip(
-            "enflame device aten native_layer_norm_backward returns garbage "
-            "grad_weight/grad_bias for empty input with affine tensors; "
-            "CPU reference matches the kernel"
-        )
     check_case("native_layer_norm_backward", dtype, shape, strided, variant)
 
 
@@ -465,6 +559,7 @@ def _restore_registrar_state():
         flag_gems.current_work_registrar = previous
 
 
+@pytest.mark.layer_norm_backward
 @pytest.mark.native_layer_norm_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize(
@@ -487,7 +582,13 @@ def test_empty_normalized_dimension(dtype, shape, normalized, affine, mask):
     b = torch.empty_like(w) if affine else None
     # Vendor libraries differ on empty dimensions and missing affine tensors.
     # Keep the full case matrix and compare against native CPU semantics there.
-    reference_x = x.cpu() if flag_gems.vendor_name in ("mthreads", "ascend") else x
+    use_cpu_reference = flag_gems.vendor_name in (
+        "mthreads",
+        "ascend",
+        "kunlunxin",
+        "enflame",
+    )
+    reference_x = x.cpu() if use_cpu_reference else x
     reference_w = w.to(reference_x.device) if w is not None else None
     reference_b = b.to(reference_x.device) if b is not None else None
     grad, mean, rstd = torch.ops.aten.native_layer_norm(
@@ -520,17 +621,100 @@ def test_empty_normalized_dimension(dtype, shape, normalized, affine, mask):
             flag_gems.layer_norm_backward(*args)
     else:
         expected = torch.ops.aten.native_layer_norm_backward(*reference_args)
-        expected = tuple(t.to(x.device) if t is not None else None for t in expected)
         actual = flag_gems.layer_norm_backward(*args)
         for got, ref in zip(actual, expected):
             if ref is None:
                 assert got is None
             else:
                 assert got.shape == ref.shape and got.dtype == ref.dtype
-                assert got.device == ref.device and got.is_contiguous()
-                torch.testing.assert_close(got, ref, atol=0, rtol=0)
+                assert got.device == x.device and got.is_contiguous()
+                # Check the real output device above, independently of the
+                # reference policy. --ref=cpu moves the result to CPU but
+                # never moves an already-device reference automatically.
+                utils.gems_assert_equal(got.cpu(), ref.cpu())
 
 
+def _klx_negative_stats_diagnostic(args, actual):
+    """Separate a lazy operand from the saved statistics in a failed check."""
+    from flag_gems.runtime import torch_device_fn
+    from flag_gems.utils.normalization_helpers import dense_norm_operand
+
+    grad, x, shape, mean, rstd, weight, bias, mask = args
+
+    def logical_cpu(t):
+        # Read physical storage with the lazy sign cleared and apply the sign
+        # on CPU. The vendor's materialization is not our reference.
+        return (-t._neg_view().cpu() if t.is_neg() else t.cpu()).double()
+
+    def error(got, expected):
+        return (
+            (got.cpu().double() - expected.double().reshape(got.shape))
+            .abs()
+            .max()
+            .item()
+        )
+
+    def comparison(got, ref):
+        try:
+            utils.gems_assert_close(got.cpu(), ref, x.dtype, reduce_dim=15)
+            return True
+        except AssertionError:
+            return False
+
+    hg, hx, hw, hb = map(logical_cpu, (grad, x, weight, bias))
+    ref = torch.ops.aten.native_layer_norm(hx, shape, hw, hb, 1e-5)
+    correct_mean = ref[1].reshape(mean.shape).to(mean.device, mean.dtype)
+    correct_rstd = ref[2].reshape(rstd.shape).to(rstd.device, rstd.dtype)
+    correct_ref = torch.ops.aten.native_layer_norm_backward(
+        hg, hx, shape, ref[1], ref[2], hw, hb, mask
+    )
+    supplied_ref = torch.ops.aten.native_layer_norm_backward(
+        hg,
+        hx,
+        shape,
+        mean.cpu().double().reshape(ref[1].shape),
+        rstd.cpu().double().reshape(ref[2].shape),
+        hw,
+        hb,
+        mask,
+    )
+    materialized = {}
+    for name, value, expected in zip(
+        ("grad", "input", "weight", "bias"),
+        (grad, x, weight, bias),
+        (hg, hx, hw, hb),
+    ):
+        result = dense_norm_operand(value)
+        torch_device_fn.synchronize()
+        materialized[name] = {
+            "max_abs": error(result, expected),
+            "is_neg": result.is_neg(),
+            "contiguous": result.is_contiguous(),
+        }
+    corrected = flag_gems.layer_norm_backward(
+        grad, x, shape, correct_mean, correct_rstd, weight, bias, mask
+    )
+    torch_device_fn.synchronize()
+    return {
+        "native_mean": mean.cpu().flatten().tolist(),
+        "logical_mean": ref[1].flatten().tolist(),
+        "native_rstd": rstd.cpu().flatten().tolist(),
+        "logical_rstd": ref[2].flatten().tolist(),
+        "mean_max_abs": error(mean, ref[1]),
+        "rstd_max_abs": error(rstd, ref[2]),
+        "materialized_logical_operands": materialized,
+        "original_actual_vs_supplied_stats_gold": [
+            (comparison(got, expected), error(got, expected))
+            for got, expected in zip(actual, supplied_ref)
+        ],
+        "correct_stats_actual_vs_gold": [
+            (comparison(got, expected), error(got, expected))
+            for got, expected in zip(corrected, correct_ref)
+        ],
+    }
+
+
+@pytest.mark.layer_norm_backward
 @pytest.mark.native_layer_norm_backward
 @pytest.mark.parametrize(
     "layout",
@@ -568,5 +752,65 @@ def test_strided_layer_norm_gradients(layout):
     _, mean, rstd = torch.native_layer_norm(x, shape, w, b, 1e-5)
     args = (g, x, shape, mean, rstd, w, b, (True, True, True))
     expected = torch.ops.aten.native_layer_norm_backward(*args)
-    for got, want in zip(flag_gems.layer_norm_backward(*args), expected):
-        utils.gems_assert_close(got, utils.to_reference(want), x.dtype, reduce_dim=15)
+    actual = flag_gems.layer_norm_backward(*args)
+    try:
+        for got, want in zip(actual, expected):
+            utils.gems_assert_close(
+                got, utils.to_reference(want), x.dtype, reduce_dim=15
+            )
+    except AssertionError as err:
+        if flag_gems.vendor_name != "kunlunxin" or not layout.startswith("negative"):
+            raise
+        # Keep the original comparison as the failure gate. The extra
+        # independent calculations only describe which boundary is wrong.
+        details = _klx_negative_stats_diagnostic(args, actual)
+        pytest.fail(f"{err}\nKLX lazy-sign diagnostic: {details}", pytrace=False)
+
+
+@pytest.mark.native_layer_norm_backward
+@pytest.mark.layer_norm_backward
+@pytest.mark.layernorm
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "enflame"
+    or flag_gems.runtime.backend.get_vendor_module("enflame").arch_version != 300,
+    reason="GCU300 strided layer norm materialization",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "layout",
+    ["stepped", "transpose", "expand", "offset", "negative", "scalar", "empty"],
+)
+def test_gcu300_backward_operand_layout(dtype, layout):
+    module = inspect.getmodule(flag_gems.layer_norm_backward)
+    assert module.__name__.split(".")[-3:] == ["gcu300", "ops", "layernorm"]
+    host = ((torch.arange(2 * 17 * 37 + 4) % 29) - 13).to(dtype) / 8
+    device = host.to(flag_gems.device)
+
+    def view(x):
+        if layout == "scalar":
+            return x[3]._neg_view()
+        if layout == "empty":
+            return x[3:3].view(0, 1).expand(0, 17)
+        if layout == "offset":
+            return x[1:-3].reshape(2, 17, 37)
+        v = x[1:-3:2].reshape(17, 37)
+        if layout == "negative":
+            return v._neg_view()
+        if layout == "expand":
+            return v[:, :1].expand(17, 37)
+        if layout == "transpose":
+            return v.t()
+        return v
+
+    x = view(device)
+    expected = view(host)
+    record = RecordCompute()
+    with record:
+        actual = module._gcu300_dense_backward_operand(x)
+    assert FORBIDDEN.isdisjoint(record.names), record.names
+    assert actual.shape == x.shape and actual.dtype == dtype
+    assert actual.device == x.device and actual.is_contiguous() and not actual.is_neg()
+    if layout == "offset":
+        assert actual is x
+    utils.gems_assert_equal(_cpu_physical_view(actual), expected)
+    utils.gems_assert_equal(device.cpu(), host)

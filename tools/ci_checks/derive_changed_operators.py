@@ -244,6 +244,13 @@ def resolve_multi_op_impl(filepath: str, all_operators: dict) -> list[str]:
         if not name:
             continue
         op_id = rev.get(name)
+        if (
+            op_id is None
+            and filepath == f"{OPS_DIR}/layernorm.py"
+            and name in all_operators
+        ):
+            # This shared module re-exports the CI ids, not their ATen aliases.
+            op_id = name
         if op_id is None:
             candidates = base.get(name, [])
             op_id = candidates[0] if len(candidates) == 1 else None

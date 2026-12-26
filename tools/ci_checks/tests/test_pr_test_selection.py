@@ -112,6 +112,24 @@ def test_required_markers_fail_individually(
         assert "zero selected accuracy tests" in result.stderr
 
 
+def test_shared_layernorm_module_selects_registered_operator_ids():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "tools/ci_checks/derive_changed_operators.py",
+            "--ops-only",
+            "--require-generic-tests",
+            "--changed-files",
+            "src/flag_gems/ops/layernorm.py",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert set(result.stdout.split()) == {"layer_norm", "layer_norm_backward"}
+
+
 def test_unknown_generic_operator_is_not_dropped():
     result = subprocess.run(
         [

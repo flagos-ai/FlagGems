@@ -23,8 +23,13 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+)
 
 from .rms_norm import (
+    _exact_tile_width,
     _row_block_size,
     rms_norm_backward,
     rms_norm_flat_kernel,
@@ -55,6 +60,8 @@ SMALL_SHAPE_LIMIT = 16384
 
 def _fused_tile_m(N, M):
     """TILE_M for the unmasked 2D tile kernel, or None if not applicable."""
+    if not _exact_tile_width(N):
+        return None
     if N <= 256:
         for cand in (32, 16):
             if M % cand == 0:
@@ -77,13 +84,20 @@ def _fused_rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
     (TILE_M=32 preference) without touching the shared rms_norm.py kernels.
     """
     logger.debug("GEMS_KUNLUNXIN _FUSED_RMS_NORM_FORWARD")
+    if x.numel() == 0:
+        from flag_gems.ops._fused_rms_norm import (
+            _fused_rms_norm_forward as generic_forward,
+        )
+
+        return generic_forward(x, normalized_shape, weight, eps)
     dim = x.ndim - len(normalized_shape)
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
 
     BLOCK_SIZE = _row_block_size(N)
 
-    x = x.contiguous()
+    x = resolve_norm_operand(x).contiguous()
+    weight = resolve_norm_operand(weight)
     weight = weight.contiguous()
     # Native empty_strided: gems `empty` is intercepted and JIT-recompiles per
     # call on this XPU (~95-100ms/call, see rms_norm fix); empty_strided is not.
@@ -119,7 +133,7 @@ def _fused_rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
                 rms_norm_tile2d_kernel[(M // TILE_M,)](
                     y, inv_rms, x, weight, eps, TILE_M, N
                 )
-            elif N <= MULTIROW_N and M >= MULTIROW_M:
+            elif _exact_tile_width(N) and N <= MULTIROW_N and M >= MULTIROW_M:
                 TILE_M = builtins.max(1, TILE_BUDGET // N)
                 rms_norm_multirow_kernel[(triton.cdiv(M, TILE_M),)](
                     y, inv_rms, x, weight, M, eps, TILE_M, N
@@ -310,6 +324,14 @@ def _fused_rms_norm_backward(
     weight gradient is discarded.
     """
     logger.debug("GEMS_KUNLUNXIN _FUSED_RMS_NORM_BACKWARD")
+    if input.numel() == 0:
+        from flag_gems.ops._fused_rms_norm import (
+            _fused_rms_norm_backward as generic_backward,
+        )
+
+        return generic_backward(
+            grad_out, input, normalized_shape, rstd, weight, output_mask
+        )
     if len(output_mask) != 2:
         raise ValueError("output_mask must contain two booleans")
     if output_mask[1] and weight is None:
@@ -327,8 +349,10 @@ def _fused_rms_norm_backward(
     M = math.prod(input.shape[:dim])
     N = math.prod(normalized_shape)
 
-    x = input.contiguous()
-    dy = grad_out.contiguous()
+    x = resolve_norm_operand(input).contiguous()
+    dy = resolve_norm_operand(grad_out).contiguous()
+    weight = resolve_norm_operand(weight)
+    rstd = dense_norm_operand(rstd)
     weight = weight.contiguous()
     need_dx, need_dw = bool(output_mask[0]), bool(output_mask[1])
 
