@@ -20,6 +20,10 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
+from flag_gems.ops.arange import (  # isort: skip  # noqa: flag_gems_dispatch
+    arange_start as generic_arange_start,
+)
+
 if cfg.QUICK_MODE:
     ARANGE_ENDS = [100]
     ARANGE_DTYPES = [torch.float32]
@@ -94,5 +98,24 @@ def test_arange_scalar_conversion_and_length(start, end, step, dtype):
     expected = torch.arange(start, end, step, dtype=dtype)
     actual = flag_gems.arange_start(
         start, end, step, dtype=dtype, device=flag_gems.device
+    )
+    utils.gems_assert_equal(actual, expected)
+
+
+@pytest.mark.arange
+@pytest.mark.skipif(
+    flag_gems.arange_start is not generic_arange_start,
+    reason="checks the generic arange",
+)
+@pytest.mark.parametrize(
+    "start,end,step",
+    [(0, 3, 0.5), (0.1, 5.9, 1.0), (-2.5, 2.5, 1.0), (0.0, 1e19, 1e18)],
+)
+def test_arange_int64_with_fractional_bounds(start, end, step):
+    # ATen takes the length from the fractional bounds and cuts start and step
+    # off only to form the values.
+    expected = torch.arange(start, end, step, dtype=torch.int64)
+    actual = flag_gems.arange_start(
+        start, end, step, dtype=torch.int64, device=flag_gems.device
     )
     utils.gems_assert_equal(actual, expected)
