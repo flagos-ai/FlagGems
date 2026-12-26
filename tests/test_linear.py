@@ -519,3 +519,42 @@ def test_review_linear_ascend_legal_bias_dispatch(shape, n, bias_shape, transpos
     utils.gems_assert_equal(bias.cpu(), cpu_bias)
     sentinel = backing[..., 0].cpu()
     utils.gems_assert_equal(sentinel, torch.full_like(sentinel, -17))
+
+
+@pytest.mark.linear
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("ascend", "kunlunxin"),
+    reason="Vendor host validation must match the generic linear contract",
+)
+@pytest.mark.parametrize(
+    "kind,message",
+    [
+        ("input_rank", "rank >= 1"),
+        ("weight_rank", "matrix weight"),
+        ("weight_shape", "matrix"),
+        ("weight_dtype", "same dtype and device"),
+        ("bias_dtype", "bias must have the input dtype and device"),
+        ("weight_device", "same dtype and device"),
+        ("bias_device", "bias must have the input dtype and device"),
+    ],
+)
+def test_linear_vendor_host_validation(kind, message):
+    inp = torch.empty((2, 3), dtype=torch.float32, device=flag_gems.device)
+    weight = torch.empty((4, 3), dtype=inp.dtype, device=inp.device)
+    bias = torch.empty(4, dtype=inp.dtype, device=inp.device)
+    if kind == "input_rank":
+        inp = torch.empty((), dtype=inp.dtype, device=inp.device)
+    elif kind == "weight_rank":
+        weight = torch.empty(3, dtype=inp.dtype, device=inp.device)
+    elif kind == "weight_shape":
+        weight = torch.empty((4, 2), dtype=inp.dtype, device=inp.device)
+    elif kind == "weight_dtype":
+        weight = weight.to(torch.float16)
+    elif kind == "bias_dtype":
+        bias = bias.to(torch.float16)
+    elif kind == "weight_device":
+        weight = weight.cpu()
+    elif kind == "bias_device":
+        bias = bias.cpu()
+    with pytest.raises(RuntimeError, match=message):
+        flag_gems.linear(inp, weight, bias)
