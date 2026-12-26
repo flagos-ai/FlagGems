@@ -18,18 +18,43 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 import flag_gems
+from flag_gems.runtime import device as runtime_device
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.kernel_utils import strided_offset
 
 logger = logging.getLogger(__name__)
+_NVIDIA = tl.constexpr(runtime_device.vendor_name == "nvidia")
 
 # One tile per program with a conventional pointwise launch shape. A larger
 # tile with few warps leaves every lane holding many elements at once, which
 # spills registers and collapses memory throughput; the grid is simply capped
 # and the kernel walks the remainder with a grid-stride loop.
 _MAX_GRID = 65535
+# Limit per-lane register pressure to 16 elements with four warps.
 _BLOCK = 2048
 _NUM_WARPS = 4
+
+
+@triton.jit
+def _scaled_bessel64(a, order: tl.constexpr):
+    # Unscaled I_n overflows in the far tail. There use the expansion
+    # in 1/a for exp(-a) I_n(a), with mu = 4 n**2.
+    z = tl.minimum(a, 64.0)
+    if order == 0:
+        value = libdevice.cyl_bessel_i0(z)
+    else:
+        value = libdevice.cyl_bessel_i1(z)
+    inv = 0.125 / tl.maximum(a, 64.0)
+    p = 1.0
+    for i in tl.static_range(10, 0, -1):
+        coeff = ((2 * i - 1) ** 2 - 4 * order * order) / i
+        p = 1.0 + coeff * inv * p
+    tail = p / tl.sqrt(a) / 2.5066282746310002
+    return tl.where(a > 64.0, tail, value * tl.exp(-a))
 
 
 @triton.jit
@@ -44,6 +69,9 @@ def _i1e_math(x, FP64: tl.constexpr):
     Worst-case fp32 deviation from the float64 reference is ~2e-6, far inside
     the 1e-4 absolute tolerance of the Gems suite.
     """
+    if FP64 and _NVIDIA:
+        value = _scaled_bessel64(tl.abs(x), 1)
+        return tl.where(x < 0, -value, value)
     if FP64:
         xf = x.to(tl.float64)
     else:
@@ -190,6 +218,11 @@ def _grid_for(n, block):
 
 
 def _run_special_i1e_kernel(x: torch.Tensor, out: torch.Tensor):
+    with torch_device_fn.device(x.device):
+        return _run_special_i1e_kernel_impl(x, out)
+
+
+def _run_special_i1e_kernel_impl(x: torch.Tensor, out: torch.Tensor):
     if x.device.type != flag_gems.device or out.device.type != flag_gems.device:
         raise ValueError(f"Tensors must be {flag_gems.device} tensors")
     assert x.dtype in (
@@ -259,13 +292,190 @@ def _run_special_i1e_kernel(x: torch.Tensor, out: torch.Tensor):
     return out
 
 
+@triton.jit
+def _i0e_math(ax):
+    # Scaled I0, using the same two polynomials as special_i0e.
+    t_small = ax / 3.75
+    t2 = t_small * t_small
+    # Polynomial approximation for I0 in small region (Numerical Recipes)
+    p = 1.0 + t2 * (
+        3.5156229
+        + t2
+        * (
+            3.0899424
+            + t2 * (1.2067492 + t2 * (0.2659732 + t2 * (0.0360768 + t2 * 0.0045813)))
+        )
+    )
+    small = p * tl.exp(-ax)
+
+    # Large region: x > 3.75, use asymptotic expansion to avoid exp overflow
+    # i0e(x) = I0(x)*exp(-|x|) ≈ (1/sqrt(|x|)) * poly(3.75/|x|)
+    t = 3.75 / ax
+    q = 0.39894228 + t * (
+        0.01328592
+        + t
+        * (
+            0.00225319
+            + t
+            * (
+                -0.00157565
+                + t
+                * (
+                    0.00916281
+                    + t
+                    * (
+                        -0.02057706
+                        + t * (0.02635537 + t * (-0.01647633 + t * 0.00392377))
+                    )
+                )
+            )
+        )
+    )
+    large = q / tl.sqrt(ax)
+
+    return tl.where(ax > 3.75, large, small)
+
+
+@triton.jit
+def _special_i1e_derivative(grad, x):
+    # I1e is odd, so the derivative is even. Promote half inputs to fp32.
+    ax = tl.abs(x) if x.dtype == tl.float64 else tl.abs(x.to(tl.float32))
+    eps: tl.constexpr = (
+        2.220446049250313e-16 if x.dtype == tl.float64 else 1.1920928955078125e-7
+    )
+    if x.dtype == tl.float64 and _NVIDIA:
+        regular = ax > eps
+        inv = 1.0 / tl.where(regular, ax, 1.0)
+        d = _scaled_bessel64(ax, 0) - _scaled_bessel64(ax, 1) * (1.0 + inv)
+        return grad * tl.where(regular, d, 0.5)
+
+    y = ax * ax
+    # Differentiate exp(-a) * sum c_k a**(2k+1) directly for a <= 0.5.
+    # Dividing the approximate forward result by a loses accuracy near zero.
+    t = (7.0 - ax) / 18432.0
+    t = (5.0 - ax) / 384.0 + y * t
+    t = (3.0 - ax) / 16.0 + y * t
+    small = tl.exp(-ax) * ((1.0 - ax) * 0.5 + y * t)
+
+    a = tl.where(ax > 0.5, ax, 1.0)
+    general = _i0e_math(a) - _i1e_math(a, x.dtype == tl.float64) * (1.0 + 1.0 / a)
+    derivative = tl.where(ax <= 0.5, small, general)
+    # ATen uses the limiting value for tiny or unordered arguments.
+    return grad * tl.where(ax > eps, derivative, 0.5)
+
+
+@triton.jit
+def _special_i1e_backward_kernel(
+    grad_ptr,
+    x_ptr,
+    out_ptr,
+    n,
+    shape: tl.constexpr,
+    grad_stride: tl.constexpr,
+    x_stride: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    start = tl.program_id(0).to(tl.int64) * BLOCK
+    for base in range(start, n, tl.num_programs(0) * BLOCK):
+        idx = base + tl.arange(0, BLOCK)
+        mask = idx < n
+        grad_offset = (
+            idx if grad_stride is None else strided_offset(idx, shape, grad_stride)
+        )
+        grad = tl.load(grad_ptr + grad_offset, mask, other=0.0)
+        x_offset = idx if x_stride is None else strided_offset(idx, shape, x_stride)
+        x = tl.load(x_ptr + x_offset, mask, other=0.0)
+        tl.store(out_ptr + idx, _special_i1e_derivative(grad, x), mask)
+
+
+def _special_i1e_backward(grad, x):
+    out = torch.empty(grad.shape, device=grad.device, dtype=grad.dtype)
+    n = grad.numel()
+    if n:
+        with torch_device_fn.device(grad.device):
+            # Grid-stride over 1K tiles to respect the 65535-program limit.
+            _special_i1e_backward_kernel[(min(triton.cdiv(n, 1024), 65535),)](
+                grad,
+                x,
+                out,
+                n,
+                tuple(grad.shape),
+                None if grad.is_contiguous() else grad.stride(),
+                None if x.is_contiguous() else x.stride(),
+                1024,
+            )
+    return out
+
+
+@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+@triton.jit
+def _special_i1e_double_backward(gg, grad, x):
+    a = tl.abs(x) if x.dtype == tl.float64 else tl.abs(x.to(tl.float32))
+    # Differentiate exp(-a) I1(a) twice via its series near zero.
+    z = a * a
+    t = (42.0 - 14.0 * a + z) / 18432.0
+    t = (20.0 - 10.0 * a + z) / 384.0 + z * t
+    t = (6.0 - 6.0 * a + z) / 16.0 + z * t
+    small = tl.exp(-a) * ((a - 2.0) * 0.5 + a * t)
+    b = tl.where(a > 0.5, a, 1.0)
+    if x.dtype == tl.float64 and _NVIDIA:
+        v = _scaled_bessel64(b, 0)
+        u = _scaled_bessel64(b, 1)
+    else:
+        v = _i0e_math(b)
+        u = _i1e_math(b, x.dtype == tl.float64)
+    factor = 1.0 + 1.0 / b
+    regular = u - v - factor * (v - factor * u) + u / (b * b)
+    dd = tl.where(a > 0.5, regular, small)
+    eps: tl.constexpr = (
+        2.220446049250313e-16 if x.dtype == tl.float64 else 1.1920928955078125e-7
+    )
+    return gg * grad * tl.where(a > eps, tl.where(x < 0, -dd, dd), 0.0)
+
+
+class _SpecialI1EBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, grad, x):
+        ctx.save_for_backward(grad, x)
+        return _special_i1e_backward(grad, x)
+
+    @staticmethod
+    def backward(ctx, gg):
+        grad, x = ctx.saved_tensors
+        gg = gg.resolve_neg()
+        dg = _special_i1e_backward(gg, x) if ctx.needs_input_grad[0] else None
+        dx = _special_i1e_double_backward(gg, grad, x)
+        return dg, dx
+
+
+class _SpecialI1EFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return _special_i1e_forward(x)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (x,) = ctx.saved_tensors
+        grad = grad.resolve_neg()
+        if torch.is_grad_enabled():
+            return _SpecialI1EBackward.apply(grad, x)
+        return _special_i1e_backward(grad, x)
+
+
+def _special_i1e_forward(x):
+    return _run_special_i1e_kernel(x, torch.empty_like(x))
+
+
 def special_i1e(x: torch.Tensor):
     """
     ATen wrapper: special_i1e(Tensor self) -> Tensor
     """
     logger.debug("GEMS SPECIAL_I1E")
-    out = torch.empty_like(x)
-    return _run_special_i1e_kernel(x, out)
+    x = x.resolve_neg()
+    if x.requires_grad and torch.is_grad_enabled():
+        return _SpecialI1EFunction.apply(x)
+    return _special_i1e_forward(x)
 
 
 def special_i1e_out(self: torch.Tensor, out: torch.Tensor):
@@ -275,3 +485,6 @@ def special_i1e_out(self: torch.Tensor, out: torch.Tensor):
     logger.debug("GEMS SPECIAL_I1E_OUT")
     x = self
     return _run_special_i1e_kernel(x, out)
+
+
+special_i1e.attaches_autograd = True
