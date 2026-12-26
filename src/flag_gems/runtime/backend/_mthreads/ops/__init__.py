@@ -268,6 +268,12 @@ from .mish_ import mish_
 from .mode import mode
 from .msort_out import msort_out
 from .mul import mul, mul_
+from .multi_margin_loss import (
+    multi_margin_loss,
+    multi_margin_loss_backward,
+    multi_margin_loss_backward_out,
+    multi_margin_loss_out,
+)
 from .multiply_ import multiply_
 from .mvlgamma import mvlgamma
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
@@ -629,6 +635,10 @@ __all__ = [
     "msort_out",
     "mul",
     "mul_",
+    "multi_margin_loss",
+    "multi_margin_loss_backward",
+    "multi_margin_loss_backward_out",
+    "multi_margin_loss_out",
     "multiply_",
     "mvlgamma",
     "nanmedian",
