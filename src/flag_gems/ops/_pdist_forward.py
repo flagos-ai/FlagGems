@@ -201,23 +201,40 @@ def _pdist_forward_general_kernel(
     i_offset = row_i * stride_x
     j_offset = row_j * stride_x
 
-    sum_pow = 0.0
-    for m in range(0, M, BLOCK_M):
-        m_offsets = m + tl.arange(0, BLOCK_M)
-        m_mask = m_offsets < M
+    if p_val == 0.0:
+        dist = tl.full([], 0.0, dtype=tl.float32)
+        for m in range(0, M, BLOCK_M):
+            m_offsets = m + tl.arange(0, BLOCK_M)
+            m_mask = m_offsets < M
 
-        xi = tl.load(x_ptr + i_offset + m_offsets, mask=m_mask, other=0.0).to(
-            tl.float32
-        )
-        xj = tl.load(x_ptr + j_offset + m_offsets, mask=m_mask, other=0.0).to(
-            tl.float32
-        )
+            xi = tl.load(x_ptr + i_offset + m_offsets, mask=m_mask, other=0.0).to(
+                tl.float32
+            )
+            xj = tl.load(x_ptr + j_offset + m_offsets, mask=m_mask, other=0.0).to(
+                tl.float32
+            )
 
-        diff = tl.abs(xi - xj)
-        powered = tl.where(diff > 0.0, tl.exp(p_val * tl.log(diff)), 0.0)
-        sum_pow += tl.sum(powered)
+            diff = tl.abs(xi - xj)
+            nonzero = tl.where(diff != diff, diff, tl.where(diff != 0.0, 1.0, 0.0))
+            dist += tl.sum(nonzero)
+    else:
+        sum_pow = tl.full([], 0.0, dtype=tl.float32)
+        for m in range(0, M, BLOCK_M):
+            m_offsets = m + tl.arange(0, BLOCK_M)
+            m_mask = m_offsets < M
 
-    dist = tl.where(sum_pow > 0.0, tl.exp(tl.log(sum_pow) / p_val), 0.0)
+            xi = tl.load(x_ptr + i_offset + m_offsets, mask=m_mask, other=0.0).to(
+                tl.float32
+            )
+            xj = tl.load(x_ptr + j_offset + m_offsets, mask=m_mask, other=0.0).to(
+                tl.float32
+            )
+
+            diff = tl.abs(xi - xj)
+            powered = tl.where(diff > 0.0, tl.exp(p_val * tl.log(diff)), 0.0)
+            sum_pow += tl.sum(powered)
+
+        dist = tl.where(sum_pow > 0.0, tl.exp(tl.log(sum_pow) / p_val), 0.0)
 
     tl.store(out_ptr + pid, dist)
 
