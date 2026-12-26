@@ -10,7 +10,7 @@ from . import accuracy_utils as utils
 # Reference is torch.fft.irfftn computed on device (utils.to_reference not
 # applicable since FFT comparison is GPU-native).
 
-# fft_irfftn is not supported on the metax backend.
+# MetaX covers 16-point complex64 frames separately below.
 # complex32 (half-precision complex) FFT is a CUDA/cuFFT-only feature; other
 # backends (CPU MKL, metax maca, etc.) do not support torch.fft on complex32.
 
@@ -150,3 +150,25 @@ def test_fft_irfftn_default_s(shape):
     res_out = flag_gems.fft_irfftn(inp_complex)
 
     utils.gems_assert_close(res_out, ref_out, torch.float32, atol=1e-3)
+
+
+@pytest.mark.fft_irfftn
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX short audio frames")
+@pytest.mark.parametrize("frames", [1, 17, 27841])
+@pytest.mark.parametrize("layout", ["dense", "sliced", "expanded"])
+@pytest.mark.parametrize("norm", ["backward", "forward", "ortho"])
+def test_metax_frames16(frames, layout, norm):
+    device = flag_gems.device
+    dtype = torch.complex64
+    if layout == "expanded":
+        x = torch.randn(1, 1, 9, device=device, dtype=dtype).expand(2, frames, 9)
+    elif layout == "sliced":
+        x = torch.randn(2, 9, frames + 1, device=device, dtype=dtype)[
+            :, :, 1:
+        ].transpose(1, 2)
+    else:
+        x = torch.randn(2, frames, 9, device=device, dtype=dtype)
+    ref = torch.fft.irfftn(x.cpu().contiguous(), (16,), (-1,), norm)
+    out = flag_gems.fft_irfftn(x, (16,), (-1,), norm)
+    assert out.is_contiguous() and out.dtype == ref.dtype
+    torch.testing.assert_close(out.cpu(), ref, atol=2e-5, rtol=1e-5)

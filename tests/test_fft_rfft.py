@@ -64,6 +64,13 @@ def test_fft_rfft(case):
         ref_inp = inp.cpu().float()
     elif utils.TO_CPU and dtype == torch.float16:
         ref_inp = ref_inp.float()
+    elif flag_gems.vendor_name == "metax":
+        # MACA ATen rejects Half and gives incorrect results for truncated
+        # FP64 transforms. Only the reference runs on the host in these cases.
+        if dtype == torch.float16:
+            ref_inp = inp.cpu().float()
+        elif dtype == torch.float64 and n is not None and n < shape[dim]:
+            ref_inp = inp.cpu()
     if flag_gems.vendor_name == "ascend":
         # Ascend aclnnIsClose does not implement complex64; compute the
         # reference on CPU so the comparison stays on CPU.
@@ -304,3 +311,27 @@ def test_fft_rfft_autograd_input_is_detached():
     """A grad-requiring input is accepted; the forward kernel builds no graph."""
     inp = _real((2, 16)).requires_grad_(True)
     assert not flag_gems.fft_rfft(inp).requires_grad
+
+
+@pytest.mark.fft_rfft
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX short audio frames")
+@pytest.mark.parametrize("frames", [1, 17, 8191, 8192, 27841])
+@pytest.mark.parametrize("layout", ["dense", "sliced", "expanded"])
+@pytest.mark.parametrize("norm", ["backward", "forward", "ortho"])
+def test_metax_frames16(frames, layout, norm, caplog):
+    device = flag_gems.device
+    dtype = torch.float32
+    if layout == "expanded":
+        x = torch.randn(1, 1, 16, device=device, dtype=dtype).expand(2, frames, 16)
+    elif layout == "sliced":
+        x = torch.randn(2, 16, frames + 1, device=device, dtype=dtype)[
+            :, :, 1:
+        ].transpose(1, 2)
+    else:
+        x = torch.randn(2, frames, 16, device=device, dtype=dtype)
+    ref = torch.fft.rfft(x.cpu().contiguous(), 16, -1, norm)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.fft_rfft)):
+        out = flag_gems.fft_rfft(x, 16, -1, norm)
+    assert ("GEMS_METAX FFT_RFFT 16-point batch" in caplog.messages) == (frames >= 8192)
+    assert out.is_contiguous() and out.dtype == ref.dtype
+    torch.testing.assert_close(out.cpu(), ref, atol=2e-5, rtol=1e-5)

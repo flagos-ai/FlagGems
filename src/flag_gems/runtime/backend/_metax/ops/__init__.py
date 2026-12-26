@@ -12,6 +12,7 @@ from .arange import arange, arange_start
 from .arccosh_ import arccosh_
 from .argmax import argmax
 from .as_strided_scatter import as_strided_scatter
+from .audio_fft import fft_irfftn, fft_rfft
 from .avg_pool3d import avg_pool3d_backward
 from .baddbmm import baddbmm, baddbmm_out
 from .bmm import bmm, bmm_out
@@ -356,6 +357,8 @@ __all__ = [
     "exponential_",
     "fake_quantize_per_tensor_affine",
     "fake_quantize_per_tensor_affine_cachemask_backward",
+    "fft_irfftn",
+    "fft_rfft",
     "flash_attention_backward",
     "float_power_tensor_scalar_",
     "float_power_tensor_tensor_",

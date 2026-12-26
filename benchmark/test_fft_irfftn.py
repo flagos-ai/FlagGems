@@ -81,3 +81,28 @@ def test_fft_irfftn():
         dtypes=COMPLEX_DTYPES,
     )
     bench.run()
+
+
+class MetaXIrfftn16Benchmark(base.Benchmark):
+    DEFAULT_SHAPE_DESC = "batch, frames, width"
+
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(1, n, 9) for n in (17, 8192, 22864, 27841, 97681)]
+
+    def get_input_iter(self, dtype):
+        for batch, frames, width in self.shapes:
+            x = torch.randn(
+                batch, width, frames, device=self.device, dtype=dtype
+            ).transpose(1, 2)
+            yield x, (16,), (-1,), "backward"
+
+
+@pytest.mark.fft_irfftn
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX short audio frames")
+def test_metax_frames16():
+    MetaXIrfftn16Benchmark(
+        op_name="fft_irfftn",
+        torch_op=torch.fft.irfftn,
+        gems_op=flag_gems.fft_irfftn,
+        dtypes=[torch.complex64],
+    ).run()
