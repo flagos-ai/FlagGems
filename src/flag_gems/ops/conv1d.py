@@ -32,9 +32,13 @@ def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     else:
         dilation_width = dilation
 
+    unbatched = input.ndim == 2
+    if unbatched:
+        input = input.unsqueeze(0)
+    trim_left = 0
     if isinstance(padding, str):
         if padding == "same":
-            assert stride == 1, "Doesn't support any stride values other than 1 \
+            assert stride_width == 1, "Doesn't support any stride values other than 1 \
                 in padding = 'same' mode, received stride value {stride}"
             il = input.shape[-1]
             kernel_size = weight.shape[-1]
@@ -47,15 +51,7 @@ def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
                 / stride_width
                 + 1
             )
-            return conv2d(
-                input.unsqueeze(-1),
-                weight.unsqueeze(-1),
-                bias,
-                (stride_width, 1),
-                (padding_width, 0),
-                (dilation_width, 1),
-                groups,
-            ).squeeze(-1)[..., (ol - il) :]
+            trim_left = ol - il
         elif padding == "valid":
             padding_width = 0
         else:
@@ -66,7 +62,7 @@ def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         padding_width = padding[0]
     else:
         padding_width = padding
-    return conv2d(
+    output = conv2d(
         input.unsqueeze(-1),
         weight.unsqueeze(-1),
         bias,
@@ -75,3 +71,6 @@ def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         (dilation_width, 1),
         groups,
     ).squeeze(-1)
+    if trim_left:
+        output = output[..., trim_left:]
+    return output.squeeze(0) if unbatched else output
