@@ -260,11 +260,19 @@ def _jacobi_eigh_global_cs_kernel(
     swap = p > q
     p2 = tl.where(swap, q, p)
     q2 = tl.where(swap, p, q)
+    # Odd orders add a dummy index equal to N, which the round-robin pairs with
+    # a real index.  Clamp the address so the dummy pair stays in bounds, then
+    # select neutral values in registers.
+    p_w = tl.where(p2 < N, p2, 0)
+    q_w = tl.where(q2 < N, q2, 0)
 
     w_base = WORK + batch * N * N
-    diag_p = tl.load(w_base + p2 * N + p2)
-    diag_q = tl.load(w_base + q2 * N + q2)
-    off = tl.load(w_base + p2 * N + q2)
+    diag_p_raw = tl.load(w_base + p_w * N + p_w)
+    diag_q_raw = tl.load(w_base + q_w * N + q_w)
+    off_raw = tl.load(w_base + p_w * N + q_w)
+    diag_p = tl.where(valid, diag_p_raw, 1.0)
+    diag_q = tl.where(valid, diag_q_raw, 1.0)
+    off = tl.where(valid, off_raw, 0.0)
     abs_off = tl.abs(off)
     eps = 1.0e-20
     threshold = 1.0e-7 * tl.sqrt(tl.abs(diag_p * diag_q) + eps)

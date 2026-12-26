@@ -197,6 +197,7 @@ from ._is_any_true import _is_any_true
 from ._jagged_to_padded_dense_forward import (  # noqa: F401
     _jagged_to_padded_dense_forward,
 )
+from ._linalg_eigh import _linalg_eigh
 from ._logcumsumexp import _logcumsumexp, _logcumsumexp_out  # noqa: F401
 from ._lu_with_info import _lu_with_info
 from ._masked_scale import _masked_scale  # noqa: F401
@@ -786,7 +787,7 @@ from .lift_fresh_copy import lift_fresh_copy
 from .linalg_cholesky import linalg_cholesky
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
-from .linalg_eigh import _linalg_eigh, linalg_eigh  # noqa: F401
+from .linalg_eigh import linalg_eigh, linalg_eigh_backward
 from .linalg_householder_product import linalg_householder_product
 from .linalg_inv import linalg_inv
 from .linalg_inv_ex import linalg_inv_ex
@@ -1591,6 +1592,7 @@ __all__ = [
     "_index_put_impl_",
     "_is_all_true",
     "_is_any_true",
+    "_linalg_eigh",
     "_linalg_solve_ex",
     "_linalg_svd",
     "_logcumsumexp",
@@ -2126,6 +2128,8 @@ __all__ = [
     "linalg_cross_out",
     "linalg_det",
     "linalg_det_out",
+    "linalg_eigh",
+    "linalg_eigh_backward",
     "linalg_householder_product",
     "linalg_inv",
     "linalg_inv_ex",
