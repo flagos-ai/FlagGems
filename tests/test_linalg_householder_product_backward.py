@@ -71,11 +71,20 @@ def _householder_pair(shape, dtype, seed=20261208):
     return h.to(dtype), tau.to(dtype)
 
 
+def _reference_input(tensor):
+    # GCU native backward can give incorrect batched gradients, and its max
+    # reduction aborts when assert_close tries to report a mismatch. Keep
+    # the FlagGems computation on GCU and compare against CPU ATen in fp64.
+    if flag_gems.vendor_name == "enflame":
+        return tensor.detach().cpu().double()
+    return utils.to_reference(tensor.detach(), True)
+
+
 def _reference_grads(h, tau, grad):
     """Native autograd on the reference device, evaluated in high precision."""
-    ref_h = utils.to_reference(h.detach(), True).requires_grad_(True)
-    ref_tau = utils.to_reference(tau.detach(), True).requires_grad_(True)
-    ref_grad = utils.to_reference(grad.detach(), True)
+    ref_h = _reference_input(h).requires_grad_(True)
+    ref_tau = _reference_input(tau).requires_grad_(True)
+    ref_grad = _reference_input(grad)
     ref_q = torch.linalg.householder_product(ref_h, ref_tau)
     return torch.autograd.grad(ref_q, (ref_h, ref_tau), ref_grad)
 
@@ -116,11 +125,6 @@ def test_linalg_householder_product_backward(shape, dtype):
 @pytest.mark.parametrize("shape", HOUSEHOLDER_BWD_BATCH_SHAPES)
 @pytest.mark.parametrize("dtype", HOUSEHOLDER_BWD_FLOAT_DTYPES)
 def test_linalg_householder_product_backward_batched(shape, dtype):
-    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
-        pytest.skip(
-            "enflame device-side aten batched linalg.householder_product backward "
-            "returns a wrong tau gradient; the FlagGems kernel matches CPU aten"
-        )
     h, tau = _householder_pair(shape, dtype)
     grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
@@ -139,11 +143,6 @@ def test_linalg_householder_product_backward_batched(shape, dtype):
 @pytest.mark.parametrize("dtype", HOUSEHOLDER_BWD_FLOAT_DTYPES)
 def test_linalg_householder_product_backward_partial_grads(shape, dtype):
     """Only one of the two differentiable inputs asks for a gradient."""
-    if flag_gems.vendor_name == "enflame" and len(shape) > 2 and not utils.TO_CPU:
-        pytest.skip(
-            "enflame device-side aten batched linalg.householder_product backward "
-            "returns a wrong tau gradient; the FlagGems kernel matches CPU aten"
-        )
     h, tau = _householder_pair(shape, dtype)
     grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
@@ -162,7 +161,9 @@ def test_linalg_householder_product_backward_partial_grads(shape, dtype):
 
 
 @pytest.mark.linalg_householder_product_backward
-@pytest.mark.parametrize("m, n, k", [(8, 6, 4), (10, 8, 5), (16, 12, 7), (32, 24, 11)])
+@pytest.mark.parametrize(
+    "m, n, k", [(8, 6, 4), (10, 8, 5), (16, 12, 7), (32, 24, 11), (48, 35, 13)]
+)
 @pytest.mark.parametrize("dtype", HOUSEHOLDER_BWD_FLOAT_DTYPES)
 def test_linalg_householder_product_backward_fewer_reflectors(m, n, k, dtype):
     """``k < n``: the trailing columns are identity columns of the forward."""
@@ -241,4 +242,34 @@ def test_linalg_householder_product_backward_empty():
     )
     utils.gems_assert_close(
         res_tau, utils.to_reference(torch.empty_like(res_tau)), torch.float32
+    )
+
+
+@pytest.mark.linalg_householder_product_backward
+def test_linalg_householder_product_backward_triangle():
+    # Three coordinate reflections. For r > j, dL/dh[r,j] is
+    # -2 * (grad[r,j] - grad[j,r]) in the square part and -2 * grad[r,j]
+    # in the last row. The upper triangle of h must be ignored.
+    h = torch.tensor(
+        [[1.0, 2.0, 3.0], [0.0, 4.0, 5.0], [0.0, 0.0, 6.0], [0.0, 0.0, 0.0]],
+        dtype=torch.float32,
+        device=flag_gems.device,
+        requires_grad=True,
+    )
+    tau = torch.full((3,), 2.0, dtype=h.dtype, device=h.device, requires_grad=True)
+    grad = torch.arange(12, dtype=h.dtype, device=h.device).reshape(4, 3)
+    q = flag_gems.linalg_householder_product(h, tau)
+    dh, dtau = torch.autograd.grad(q, (h, tau), grad)
+
+    expected = torch.tensor(
+        [[0.0, 0.0, 0.0], [-4.0, 0.0, 0.0], [-8.0, -4.0, 0.0], [-18.0, -20.0, -22.0]],
+        dtype=h.dtype,
+        device="cpu",
+    )
+    torch.testing.assert_close(dh.cpu(), expected, atol=0, rtol=0)
+    torch.testing.assert_close(
+        dtau.cpu(),
+        torch.tensor([0.0, -4.0, -8.0], dtype=h.dtype, device="cpu"),
+        atol=0,
+        rtol=0,
     )

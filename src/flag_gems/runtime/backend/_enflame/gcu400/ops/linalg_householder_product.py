@@ -14,7 +14,7 @@
 #
 """linalg_householder_product - single-pass reflector sweep in Triton.
 
-Q = H(0) H(1) ... H(k-1) E, where E is the m-by-k identity embedding and
+Q = H(0) H(1) ... H(k-1) E, where E is the m-by-n identity embedding and
 H(i) = I - tau[i] * v[i] v[i]^T.  One program owns (batch element, block of
 BLOCK_N output columns); the tile stays in registers for the whole descending
 reflector sweep, so each output element is written to global memory exactly
@@ -26,6 +26,8 @@ import logging
 import torch
 import triton
 import triton.language as tl
+
+import flag_gems
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +66,7 @@ def _householder_product_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    """Q = H(0) H(1) ... H(k-1) E, E = m-by-k identity embedding.
+    """Q = H(0) H(1) ... H(k-1) E, E = m-by-n identity embedding.
 
     One program owns (batch element, block of BLOCK_N output columns).  The
     tile lives in registers for the whole descending reflector sweep, so every
@@ -125,10 +127,17 @@ def run(A, tau):
     n = A.shape[-1]
     k = tau.shape[-1]
 
-    out32 = torch.empty(A.shape, dtype=torch.float32, device=A.device)
-    if A.numel() == 0 or n == 0 or m == 0 or k == 0:
-        return out32 if A.dtype == torch.float32 else out32.to(A.dtype)
+    if A.numel() == 0:
+        return torch.empty(A.shape, dtype=A.dtype, device=A.device)
+    if k == 0:
+        # The empty product leaves the first n columns of the identity.
+        identity = flag_gems.eye_m(m, n, dtype=torch.float32, device=A.device)
+        identity = _cast_back(identity, A)
+        if A.dim() == 2:
+            return identity
+        return identity.expand(A.shape).clone()
 
+    out32 = torch.empty(A.shape, dtype=torch.float32, device=A.device)
     # GCU kernels have no 64-bit data-type support; the fp64 contract is served
     # by fp32 arithmetic (tolerance is atol=1e-4) with fp64 storage.
     A_w = A if A.dtype == torch.float32 else A.float()
@@ -205,6 +214,14 @@ def run(A, tau):
 
 
 @triton.jit
+def _below_diagonal(rows, col):
+    # The direct rows > program_id comparison produced an upper-triangular
+    # gradient on Enflame S60. Use the positive part of the signed distance
+    # for both the reflector and its gradient.
+    return tl.maximum(rows - col, 0) != 0
+
+
+@triton.jit
 def _load_reflector(a_base, rows, row_mask, idx, a_row_stride, a_col_stride):
     """Column ``idx`` of the geqrf output as an implicit Householder vector.
 
@@ -216,7 +233,7 @@ def _load_reflector(a_base, rows, row_mask, idx, a_row_stride, a_col_stride):
         mask=row_mask,
         other=0.0,
     ).to(tl.float32)
-    return tl.where(rows > idx, col, tl.where(rows == idx, 1.0, 0.0))
+    return tl.where(_below_diagonal(rows, idx), col, tl.where(rows == idx, 1.0, 0.0))
 
 
 @triton.jit
@@ -367,7 +384,8 @@ def _householder_product_backward_kernel(
     )
     # Only the strictly-lower part of column j is an input of the forward; the
     # diagonal is the implicit unit entry and the entries above it are unused.
-    tl.store(grad_A_ptrs, grad_v, mask=row_mask & (rows > j))
+    grad_col = tl.where(_below_diagonal(rows, j), grad_v, 0.0)
+    tl.store(grad_A_ptrs, grad_col, mask=row_mask)
     tl.store(
         grad_tau_ptr + pid_b * grad_tau_batch_stride + j * grad_tau_elem_stride,
         grad_t,
