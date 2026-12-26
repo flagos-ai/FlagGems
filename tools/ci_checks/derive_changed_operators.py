@@ -53,7 +53,6 @@ BACKEND_OPS_FILE_RE = re.compile(
     r"^src/flag_gems/runtime/backend/_[^/]+/(?:[^/]+/)*ops/(.+)\.py$"
 )
 TEST_FILE_RE = re.compile(r"^tests/test_(.+)\.py$")
-
 # Shared utility modules (e.g. src/flag_gems/utils/foreach.py). They have no
 # operator id of their own; they are attributed to the ops modules that import
 # them.
