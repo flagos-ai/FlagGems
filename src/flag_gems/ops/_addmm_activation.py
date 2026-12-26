@@ -25,7 +25,6 @@ from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.device_info import get_max_shared_memory
 
 tanh = tl_extra_shim.tanh
-pow = tl_extra_shim.pow
 
 logger = logging.getLogger(__name__)
 
@@ -165,7 +164,11 @@ def addmm_activation_kernel(
     i_ptrs = i_ptr + stride_im * offs_cm[:, None] + stride_in * offs_cn[None, :]
     bias = tl.load(i_ptrs, mask=c_mask, other=0.0)
 
-    accumulator = accumulator * alpha + bias * beta
+    # PyTorch ignores bias, including NaN and Inf values, when beta is zero.
+    if beta == 0:
+        accumulator = accumulator * alpha
+    else:
+        accumulator = accumulator * alpha + bias * beta
 
     if USE_GELU:
         # GELU with tanh approximation (matches aten::_addmm_activation use_gelu=True)
@@ -176,10 +179,13 @@ def addmm_activation_kernel(
             acc_gelu = accumulator
         else:
             acc_gelu = accumulator.to(tl.float32)
+        # The square is a product, not pow: the libdevice pow of Ascend has no
+        # entry for a float32 base with an int32 exponent and fails to compile,
+        # and a float exponent costs the generic pow of Radeon.
         accumulator = (
             0.5
             * acc_gelu
-            * (1 + tanh(acc_gelu * 0.79788456 * (1 + 0.044715 * pow(acc_gelu, 2))))
+            * (1 + tanh(acc_gelu * 0.79788456 * (1 + 0.044715 * (acc_gelu * acc_gelu))))
         )
     else:
         # ReLU (default activation)

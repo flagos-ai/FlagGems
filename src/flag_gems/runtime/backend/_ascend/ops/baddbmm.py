@@ -253,7 +253,11 @@ def baddbmm_kernel(
                 bias + offs_m[:, None] * bias_M_stride + offs_n[None, :] * bias_N_stride
             )
             bi = tl.load(bias_ptrs, mask=mask_c)
-        out = accumulator * alpha + bi * beta
+        # PyTorch ignores bias, including NaN and Inf values, when beta is zero.
+        if beta == 0:
+            out = accumulator * alpha
+        else:
+            out = accumulator * alpha + bi * beta
         o = out.to(bi.dtype)
         tl.store(o_ptrs, o, mask=mask_c)
 

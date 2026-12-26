@@ -109,7 +109,11 @@ def _addbmm_kernel(
     bias_tile = tl.load(bias_ptrs, mask=out_mask, other=0.0)
 
     # Compute output: beta * bias + alpha * acc
-    out = acc * alpha + bias_tile * beta
+    # PyTorch ignores bias, including NaN and Inf values, when beta is zero.
+    if beta == 0:
+        out = acc * alpha
+    else:
+        out = acc * alpha + bias_tile * beta
 
     # Store output
     out_ptrs = out_ptr + offs_m[:, None] * stride_out_m + offs_n[None, :] * stride_out_n

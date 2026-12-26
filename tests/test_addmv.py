@@ -61,6 +61,27 @@ def test_addmv(M, N, scalar, dtype):
     utils.gems_assert_close(res_out2, ref_out2, dtype, reduce_dim=N)
 
 
+@pytest.mark.addmv
+@utils.beta_zero_only
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_addmv_beta_zero_ignores_bias(dtype):
+    M, N = 17, 19
+    mat = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
+    vec = torch.randn((N,), dtype=dtype, device=flag_gems.device)
+    bias = torch.full((M,), float("nan"), dtype=dtype, device=flag_gems.device)
+
+    ref_out = torch.addmv(
+        utils.to_reference(bias, True),
+        utils.to_reference(mat, True),
+        utils.to_reference(vec, True),
+        beta=0,
+    )
+    result = flag_gems.addmv(bias, mat, vec, beta=0)
+
+    assert torch.isfinite(result).all()
+    utils.gems_assert_close(result, ref_out, dtype, reduce_dim=N)
+
+
 @pytest.mark.addmv_out
 @pytest.mark.parametrize("M, N", MN_SHAPES)
 @pytest.mark.parametrize("scalar", utils.SCALARS)
@@ -80,6 +101,28 @@ def test_addmv_out(M, N, scalar, dtype):
     torch.addmv(ref_bias, ref_mat, ref_vec, alpha=alpha, beta=beta, out=ref_out)
     flag_gems.addmv_out(bias, mat, vec, alpha=alpha, beta=beta, out=out)
 
+    utils.gems_assert_close(out, ref_out, dtype, reduce_dim=N)
+
+
+@pytest.mark.addmv_out
+@utils.beta_zero_only
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_addmv_out_beta_zero_ignores_bias(dtype):
+    M, N = 17, 19
+    mat = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
+    vec = torch.randn((N,), dtype=dtype, device=flag_gems.device)
+    bias = torch.full((M,), float("nan"), dtype=dtype, device=flag_gems.device)
+    out = torch.empty((M,), dtype=dtype, device=flag_gems.device)
+
+    ref_out = torch.addmv(
+        utils.to_reference(bias, True),
+        utils.to_reference(mat, True),
+        utils.to_reference(vec, True),
+        beta=0,
+    )
+    flag_gems.addmv_out(bias, mat, vec, beta=0, out=out)
+
+    assert torch.isfinite(out).all()
     utils.gems_assert_close(out, ref_out, dtype, reduce_dim=N)
 
 
