@@ -3,8 +3,6 @@
 - _adaptive_avg_pool3d_out
 - adaptive_avg_pool3d_backward
 - add_relu
-- addmm_activation
-- addmm_activation_out
 - addmm_out_vector_bias
 - addmm_vector_bias
 - amp_foreach_non_finite_check_and_unscale_

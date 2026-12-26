@@ -85,6 +85,13 @@ def test_addmm_activation_beta_zero_ignores_bias(dtype, use_gelu):
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=K)
 
 
+@pytest.mark.addmm_activation
+def test_addmm_activation_exports_follow_the_backend_override():
+    """The exported ids name the kernels registered for the ATen overload."""
+    assert flag_gems.addmm_activation is flag_gems._addmm_activation
+    assert flag_gems.addmm_activation_out is flag_gems._addmm_activation_out
+
+
 @pytest.mark.addmm_activation_out
 @pytest.mark.parametrize("M, N, K", MNK_SHAPES)
 @pytest.mark.parametrize("scalar", utils.SCALARS)

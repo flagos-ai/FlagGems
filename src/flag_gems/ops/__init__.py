@@ -2028,6 +2028,8 @@ from flag_gems.ops.zeros import zero_, zeros
 from flag_gems.ops.zeros_like import zeros_like
 
 # Keep the operator IDs and the ATen overload names bound to the same kernels.
+addmm_activation = _addmm_activation
+addmm_activation_out = _addmm_activation_out
 foreach_acos = _foreach_acos
 foreach_add_tensor = _foreach_add_Tensor
 foreach_add_tensor_ = _foreach_add__Tensor
@@ -2500,6 +2502,8 @@ __all__ = [
     "addcmul_out",
     "addmm",
     "addmm_",
+    "addmm_activation",
+    "addmm_activation_out",
     "addmm_dtype",
     "addmm_dtype_out",
     "addmm_out",

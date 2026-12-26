@@ -2279,6 +2279,8 @@ __all__ = [
     "addcmul_out",
     "addmm",
     "addmm_",
+    "addmm_activation",
+    "addmm_activation_out",
     "addmm_dtype",
     "addmm_dtype_out",
     "addmm_out",
@@ -4052,3 +4054,8 @@ _flag_gems_vb_module = importlib.import_module("flag_gems.ops.values_backward")
 
 _flag_gems_vb_module.values_backward = values_backward
 del _flag_gems_vb_module
+
+# ``flag_gems.ops`` exports these as aliases bound to the generic kernels;
+# bind this backend's overrides to the same names.
+addmm_activation = _addmm_activation
+addmm_activation_out = _addmm_activation_out
