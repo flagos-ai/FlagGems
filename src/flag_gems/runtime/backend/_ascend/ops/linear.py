@@ -23,7 +23,7 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.ops.add import add_
-from flag_gems.ops.linear import _linear_bias_shape
+from flag_gems.ops.linear import _linear_bias_shape, _validate_linear_inputs
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 
@@ -311,13 +311,10 @@ def linear(input, weight, bias=None):
     """
     logger.debug("GEMS_ASCEND LINEAR")
 
+    K, N = _validate_linear_inputs(input, weight, bias)
     batch_dims = input.shape[:-1]
     M = math.prod(batch_dims)
-    K = input.shape[-1]
-    N = weight.shape[0]
     output_shape = (*batch_dims, N)
-
-    assert weight.dim() == 2 and weight.shape[1] == K, "incompatible dimensions"
 
     if bias is not None:
         # Validate broadcasting before the empty shortcut, copies or a launch.

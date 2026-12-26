@@ -18,12 +18,17 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.linear import _bias_row_stride, _prepare_linear_bias
+from flag_gems.ops.linear import (
+    _bias_row_stride,
+    _prepare_linear_bias,
+    _validate_linear_inputs,
+)
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.reduction_helpers import contiguous_cast, copy_to, fill_scalar_
 
+from .add import add_
 from .addmm import addmm
 from .mm import mm
-from .zeros import zeros
 
 logger = logging.getLogger(__name__)
 
@@ -453,18 +458,7 @@ def linear(input, weight, bias=None):
     """
     logger.debug("GEMS_KUNLUNXIN LINEAR")
 
-    if input.ndim < 1 or weight.ndim != 2:
-        raise RuntimeError("linear expects an input of rank >= 1 and a matrix weight")
-    if input.dtype != weight.dtype or input.device != weight.device:
-        raise RuntimeError(
-            "linear input and weight must have the same dtype and device"
-        )
-    if bias is not None and (bias.dtype != input.dtype or bias.device != input.device):
-        raise RuntimeError("linear bias must have the input dtype and device")
-    K = input.shape[-1]
-    if weight.shape[1] != K:
-        raise RuntimeError(f"weight {tuple(weight.shape)} is not an (N, {K}) matrix")
-    N = weight.shape[0]
+    K, N = _validate_linear_inputs(input, weight, bias)
     bias = _prepare_linear_bias(bias, input, N)
 
     single_1d = input.ndim == 1
@@ -480,12 +474,13 @@ def linear(input, weight, bias=None):
         output = torch.empty((*batch_dims, N), device=input.device, dtype=input.dtype)
         return output.squeeze(0) if single_1d else output
     if K == 0:
+        output = torch.empty((*batch_dims, N), device=input.device, dtype=input.dtype)
         if bias is None:
-            output = zeros((*batch_dims, N), device=input.device, dtype=input.dtype)
+            fill_scalar_(output, 0)
         else:
-            # A zero-inner-dimension matmul contributes exactly zero. Copy the
-            # broadcast bias into independent result storage.
-            output = bias.expand(M, N).clone().reshape(*batch_dims, N)
+            # Preserve independent result storage and use the shared device copy
+            # for broadcast/strided bias, including expanded zero-stride views.
+            copy_to(output.view(M, N), bias.expand(M, N))
         return output.squeeze(0) if single_1d else output
 
     input_flat = input.reshape(M, K)
@@ -494,14 +489,14 @@ def linear(input, weight, bias=None):
         # Retain the tuned fused kernel's unit-stride vector contract. Scalars,
         # singleton and strided vectors are normalized outside that kernel.
         bias = bias[0] if bias.ndim == 2 else bias
-        bias = bias.contiguous()
+        bias = contiguous_cast(bias)
 
     if _use_fp32_direct(input_flat, weight, None if row_bias else bias):
         # Keep the measured vector reduction; for a row-dependent FP32 bias
         # the separate add uses the same FP32 accumulator/output precision.
         output = _linear_fp32_direct(input_flat, weight, None if row_bias else bias)
         if row_bias:
-            output.add_(bias)
+            add_(output, bias)
     elif row_bias:
         # The existing vendor addmm supports row-dependent broadcast input and
         # accumulates bias before casting the result. No new fused ABI needed.
@@ -523,7 +518,7 @@ def linear(input, weight, bias=None):
         # numbers (0.98/1.57 vs 0.83/1.04) since mm needs no aligned copy.
         output = mm(input_flat, weight.t())
         if bias is not None:
-            output.add_(bias)
+            add_(output, bias)
 
     output = output.view(*batch_dims, N)
 

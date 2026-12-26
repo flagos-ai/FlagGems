@@ -718,7 +718,7 @@ def all(inp):
     )
     source = contiguous_cast(inp, torch.float32 if widen else inp.dtype)
     result = _global_all(source)
-    return result.to(dtype) if dtype == torch.uint8 else result
+    return contiguous_cast(result, dtype) if dtype == torch.uint8 else result
 
 
 def _per_row_all(inp, M, N, out_shape):
@@ -826,4 +826,4 @@ def all_dims(inp, dim=None, keepdim=False):
     ):
         source = contiguous_cast(source, torch.float32)
     out = _per_row_all(source, M, N, shape)
-    return out.to(dtype) if dtype == torch.uint8 else out
+    return contiguous_cast(out, dtype) if dtype == torch.uint8 else out
