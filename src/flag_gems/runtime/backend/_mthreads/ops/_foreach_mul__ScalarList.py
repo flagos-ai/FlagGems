@@ -499,7 +499,7 @@ def _foreach_mul__ScalarList(self, scalars):
     logger.debug("GEMS_MTHREADS _FOREACH_MUL__SCALARLIST")
     _seq = self if isinstance(self, (list, tuple)) else [self]
     if any(not isinstance(t, torch.Tensor) or t.device.type != "musa" for t in _seq):
-        return default__foreach_mul__ScalarList(self)
+        return default__foreach_mul__ScalarList(self, scalars)
     tensors = self
     if isinstance(tensors, torch.Tensor):
         tensors = [tensors]
