@@ -203,15 +203,23 @@ SPECIAL_ROW = Row(
 )
 
 
-pytestmark = pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason="Ascend Triton compiler does not support tl.sort on int64 in _sparse_softmax_backward_data",
-)
+pytestmark = [
+    pytest.mark.skipif(
+        flag_gems.vendor_name == "ascend",
+        reason="Ascend Triton compiler does not support tl.sort on int64 in _sparse_softmax_backward_data",
+    ),
+    pytest.mark.skipif(
+        flag_gems.vendor_name == "enflame",
+        reason="torch_gcu does not implement aten::_sparse_coo_tensor_with_dims_and_tensors for Sparsegcu",
+    ),
+]
 
 
 def _sparse_ref(t):
     r = utils.to_reference(t)
-    return r.cpu() if flag_gems.vendor_name == "ascend" else r
+    if flag_gems.vendor_name in ("ascend", "kunlunxin"):
+        return r.cpu()
+    return r
 
 
 @pytest.mark.sparse_softmax_backward_data
@@ -286,13 +294,13 @@ def test__sparse_softmax_backward_data_out(shape, dtype):
     # directly on both sides. The reference buffer follows the configured
     # reference device; the two buffers own their storage.
     res_buffer = _zeroed_buffer(grad)
-    ref_buffer = utils.to_reference(_zeroed_buffer(grad))
+    ref_buffer = _sparse_ref(_zeroed_buffer(grad))
 
     ref = torch.ops.aten._sparse_softmax_backward_data.out(
-        utils.to_reference(grad),
-        utils.to_reference(output),
+        _sparse_ref(grad),
+        _sparse_ref(output),
         -1,
-        utils.to_reference(self_tensor),
+        _sparse_ref(self_tensor),
         out=ref_buffer,
     )
     res = flag_gems._sparse_softmax_backward_data(
@@ -425,15 +433,37 @@ def test_sparse_softmax_backward_data_dispatch():
     idx = torch.tensor([[0, 1], [0, 1]], device=flag_gems.device)
     vals = torch.randn(2, 4, device=flag_gems.device)
     inp = torch.sparse_coo_tensor(idx, vals, (8, 8, 4), device=flag_gems.device)
-    out = torch.ops.aten._sparse_softmax(inp, 1)
-    grad = torch.sparse_coo_tensor(
-        idx,
-        torch.randn(2, 4, device=flag_gems.device),
-        (8, 8, 4),
-        device=flag_gems.device,
-    )
-    ref = torch.ops.aten._sparse_softmax_backward_data(grad, out, 1, inp)
-    o = torch.empty_like(ref)
+    if flag_gems.vendor_name == "kunlunxin":
+        # Device-native sparse softmax is unavailable on this backend; run the
+        # reference on CPU with the same stored values.
+        ref_idx = idx.cpu()
+        ref_inp = torch.sparse_coo_tensor(ref_idx, vals.cpu(), (8, 8, 4))
+        ref_out = torch.ops.aten._sparse_softmax(ref_inp, 1)
+        out = torch.sparse_coo_tensor(
+            idx,
+            ref_out._values().to(flag_gems.device),
+            (8, 8, 4),
+            device=flag_gems.device,
+        )
+        grad_vals = torch.randn(2, 4, device=flag_gems.device)
+        grad = torch.sparse_coo_tensor(
+            idx, grad_vals, (8, 8, 4), device=flag_gems.device
+        )
+        ref_grad = torch.sparse_coo_tensor(ref_idx, grad_vals.cpu(), (8, 8, 4))
+        ref = torch.ops.aten._sparse_softmax_backward_data(
+            ref_grad, ref_out, 1, ref_inp
+        )
+        o = _zeroed_buffer(grad)
+    else:
+        out = torch.ops.aten._sparse_softmax(inp, 1)
+        grad = torch.sparse_coo_tensor(
+            idx,
+            torch.randn(2, 4, device=flag_gems.device),
+            (8, 8, 4),
+            device=flag_gems.device,
+        )
+        ref = torch.ops.aten._sparse_softmax_backward_data(grad, out, 1, inp)
+        o = torch.empty_like(ref)
     res = flag_gems._sparse_softmax_backward_data(grad, out, 1, inp)
     res_out = flag_gems._sparse_softmax_backward_data_out(grad, out, 1, inp, out=o)
     assert res.shape == ref.shape
@@ -587,11 +617,12 @@ def test_sparse_softmax_backward_parallel_paths(dtype, shape, sparse_dim, dim, n
 
     grad = make_sparse()
     out = make_sparse()
+    placeholder = torch.empty(1, dtype=dtype, device=device)
     ref = torch.ops.aten._sparse_softmax_backward_data(
-        grad, out, dim, torch.empty(1, dtype=dtype, device=device)
+        _sparse_ref(grad), _sparse_ref(out), dim, _sparse_ref(placeholder)
     ).coalesce()
     res = flag_gems._sparse_softmax_backward_data(
-        grad, out, dim, torch.empty(1, dtype=dtype, device=device)
+        grad, out, dim, placeholder
     ).coalesce()
     utils.gems_assert_equal(res.indices(), utils.to_reference(ref.indices()))
     utils.gems_assert_close(res.values(), utils.to_reference(ref.values()), dtype)
@@ -617,7 +648,7 @@ def test_sparse_softmax_backward_small_duplicate_and_mismatched_support(dtype, d
     grad = torch.sparse_coo_tensor(grad_indices, grad_values, (256, 256), device=device)
     placeholder = torch.empty(1, dtype=dtype, device=device)
     ref = torch.ops.aten._sparse_softmax_backward_data(
-        grad, out, dim, placeholder
+        _sparse_ref(grad), _sparse_ref(out), dim, _sparse_ref(placeholder)
     ).coalesce()
     res = flag_gems._sparse_softmax_backward_data(
         grad, out, dim, placeholder
@@ -629,6 +660,12 @@ def test_sparse_softmax_backward_small_duplicate_and_mismatched_support(dtype, d
 @pytest.mark.sparse_softmax_backward_data
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
 @pytest.mark.parametrize("nnz", [1, 2, 3, 7, 16, 31, 32])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin",
+    reason="Tests generic Triton implementation internals, which do not compile "
+    "on Kunlunxin (TritonXPUUnrollControl uni_sram); the Kunlunxin override is "
+    "covered by the reference-based tests",
+)
 def test_sparse_softmax_backward_small_coalesce_boundaries(dtype, nnz):
     """Validate compact COO construction across the small-path block sizes."""
     device = flag_gems.device
@@ -637,6 +674,10 @@ def test_sparse_softmax_backward_small_coalesce_boundaries(dtype, nnz):
     values = (torch.arange(nnz, dtype=dtype, device=device) % 8) / 8
     src = torch.sparse_coo_tensor(indices, values, (256, 256), device=device)
     impl = importlib.import_module("flag_gems.ops._sparse_softmax_backward_data")
+    if flag_gems.vendor_name == "enflame":
+        impl = importlib.import_module(
+            "flag_gems.runtime.backend._enflame.gcu400.ops._sparse_softmax_backward_data"
+        )
     result_i, result_v, result_n = impl._ssbd_coalesce(src)
     ref = src.coalesce()
     assert result_n == ref._nnz()
@@ -664,7 +705,7 @@ def test_sparse_softmax_backward_gradient_support_larger_than_output(dtype, dim)
     )
     placeholder = torch.empty(1, dtype=dtype, device=device)
     ref = torch.ops.aten._sparse_softmax_backward_data(
-        grad, output, dim, placeholder
+        _sparse_ref(grad), _sparse_ref(output), dim, _sparse_ref(placeholder)
     ).coalesce()
     res = flag_gems._sparse_softmax_backward_data(
         grad, output, dim, placeholder
@@ -676,6 +717,12 @@ def test_sparse_softmax_backward_gradient_support_larger_than_output(dtype, dim)
 @pytest.mark.sparse_softmax_backward_data
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
 @pytest.mark.parametrize("nnz", [33, 127, 1000])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin",
+    reason="Tests generic Triton implementation internals, which do not compile "
+    "on Kunlunxin (TritonXPUUnrollControl uni_sram); the Kunlunxin override is "
+    "covered by the reference-based tests",
+)
 def test_sparse_softmax_backward_sparse_domain_duplicate_coalesce(dtype, nnz):
     """Only the first input occurrence writes each distinct output coordinate."""
     device = flag_gems.device
@@ -714,7 +761,7 @@ def test_sparse_softmax_backward_dense_tail_tiled(dtype, width):
     )
     placeholder = torch.empty(1, dtype=dtype, device=device)
     ref = torch.ops.aten._sparse_softmax_backward_data(
-        grad, output, 1, placeholder
+        _sparse_ref(grad), _sparse_ref(output), 1, _sparse_ref(placeholder)
     ).coalesce()
     res = flag_gems._sparse_softmax_backward_data(
         grad, output, 1, placeholder
@@ -725,6 +772,12 @@ def test_sparse_softmax_backward_dense_tail_tiled(dtype, width):
 
 @pytest.mark.sparse_softmax_backward_data
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.bool])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin",
+    reason="Tests generic Triton implementation internals, which do not compile "
+    "on Kunlunxin (TritonXPUUnrollControl uni_sram); the Kunlunxin override is "
+    "covered by the reference-based tests",
+)
 def test_sparse_softmax_backward_coalesce_fallback_dtypes(dtype):
     """Non-FP32/FP64 payloads retain the generic coalescing path."""
     device = flag_gems.device
@@ -757,10 +810,27 @@ def test_sparse_softmax_backward_uncoalesced_strided_values():
     )
     placeholder = torch.empty(1, dtype=torch.float32, device=device)
     ref = torch.ops.aten._sparse_softmax_backward_data(
-        grad, out, -1, placeholder
+        _sparse_ref(grad), _sparse_ref(out), -1, _sparse_ref(placeholder)
     ).coalesce()
     res = flag_gems._sparse_softmax_backward_data(grad, out, -1, placeholder).coalesce()
     utils.gems_assert_equal(res.indices(), utils.to_reference(ref.indices()))
     utils.gems_assert_close(
         res.values(), utils.to_reference(ref.values()), torch.float32
     )
+
+
+@pytest.mark.sparse_softmax_backward_data
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="KLX strided COO values"
+)
+def test_matching_indices_strided_values():
+    device = flag_gems.device
+    idx = torch.tensor([[0, 0], [0, 1]], device=device)
+    values = torch.tensor([1.0, 99.0, 3.0, 99.0], device=device)[::2]
+    grad = torch.sparse_coo_tensor(idx, values, (1, 2), is_coalesced=True)
+    out = torch.sparse_coo_tensor(
+        idx, torch.tensor([0.25, 0.75], device=device), (1, 2), is_coalesced=True
+    )
+    res = flag_gems._sparse_softmax_backward_data(grad, out, 1, out)
+    expected = torch.tensor([-0.375, 0.375], device=device)
+    utils.gems_assert_equal(res._values(), utils.to_reference(expected))

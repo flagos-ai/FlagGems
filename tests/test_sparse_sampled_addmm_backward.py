@@ -57,6 +57,11 @@ _GRAD_ATOL = 5e-3
 )
 @pytest.mark.parametrize("beta, alpha", [(1.0, 1.0), (1.5, 2.0), (0.0, 1.0)])
 def test_sparse_sampled_addmm_backward(beta, alpha, dtype):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame GCU SparseCsr has no aten::sparse_sampled_addmm kernel "
+            "for the device reference"
+        )
     size = (4, 4)
     s = _make_csr(size, dtype, flag_gems.device, True)
     mat1 = torch.randn(size, dtype=dtype, device=flag_gems.device).requires_grad_()
@@ -135,13 +140,22 @@ def test_sparse_sampled_addmm_backward_needs_input_grad(dtype=torch.float32):
 
     res_out = flag_gems.sparse_sampled_addmm(s, mat1, mat2)
     out_grad = torch.randn_like(res_out.to_dense())
-    (res_g1,) = torch.autograd.grad(res_out.to_dense(), mat1, out_grad)
+    if flag_gems.vendor_name == "enflame":
+        # GCU has no SparseCsr kernel for aten::_to_sparse.sparse_dim (to_dense backward).
+        (res_g1,) = torch.autograd.grad(res_out, mat1, out_grad)
+    else:
+        (res_g1,) = torch.autograd.grad(res_out.to_dense(), mat1, out_grad)
     assert res_g1 is not None
 
 
 @pytest.mark.sparse_sampled_addmm_backward
 @pytest.mark.parametrize("batched", [False, True])
 def test_sparse_sampled_addmm_backward_batched_csr_non_contiguous(batched):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame GCU SparseCsr clone and aten::sparse_sampled_addmm are "
+            "unavailable for the device reference"
+        )
     device = flag_gems.device
     batch_shape = (2,) if batched else ()
     rows, cols, inner = 3, 4, 5
@@ -219,6 +233,11 @@ def test_sparse_sampled_addmm_backward_batched_csr_non_contiguous(batched):
 @pytest.mark.parametrize("sparse_grad", [False, True])
 @pytest.mark.parametrize("beta,alpha", [(1.5, -2.0), (0.0, 1.0), (1.0, 0.0)])
 def test_sampled_addmm_structural_mask_dispatch(monkeypatch, sparse_grad, beta, alpha):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame GCU SparseCsr clone and aten::sparse_sampled_addmm are "
+            "unavailable for the device reference"
+        )
     import importlib
 
     module = importlib.import_module("flag_gems.ops.sparse_sampled_addmm")

@@ -304,7 +304,14 @@ def test_mul_tensor_scalar_inplace_tuning(dtype, scalar, monkeypatch):
     benchmark pass and check the in-place result stays exact.
     """
     libentry = importlib.import_module("flag_gems.utils.libentry")
-    mul_ops = importlib.import_module(flag_gems.mul.__module__)
+    # EVAS handles wide integers locally and delegates floating-point mul_
+    # to the common implementation. Force tuning on the kernel it launches.
+    module = (
+        "flag_gems.ops.mul"
+        if flag_gems.vendor_name == "evas"
+        else flag_gems.mul.__module__
+    )
+    mul_ops = importlib.import_module(module)
 
     inp = torch.randn((128, 257), dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp.clone(), True)
@@ -1006,6 +1013,15 @@ _MUL_BACKWARD_UNSUPPORTED = pytest.mark.skipif(
 )
 
 
+@pytest.mark.mul
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+def test_evas_mul_wide_integer():
+    x = torch.tensor([-(2**42) + 3, -1, 0, 2**37 + 5])
+    y = torch.tensor([7, -5, 3, -9])
+    actual = flag_gems.mul(x.to(flag_gems.device), y.to(flag_gems.device))
+    utils.gems_assert_equal(actual, torch.mul(x, y))
+
+
 def _run_mul_backward_case(input, other):
     res_input = input.detach().requires_grad_()
     res_other = other.detach().requires_grad_()
@@ -1271,3 +1287,73 @@ def test_mul_wide_nd_stride_after_narrow_layout():
         x[1].fill_(7)
         actual = flag_gems.mul(x, weights)
         utils.gems_assert_equal(actual, expected)
+
+
+@pytest.fixture
+def hopper_device():
+    if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
+        pytest.skip("requires NVIDIA CUDA")
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if (
+        props.major != 9
+        or props.multi_processor_count != 132
+        or triton.__version__ not in ("3.2.0", "3.6.0", "3.7.1")
+    ):
+        pytest.skip("requires validated H100 stack")
+    return flag_gems.device
+
+
+@pytest.mark.mul
+def test_hopper_head_mul(hopper_device):
+    from flag_gems.runtime.backend._nvidia.hopper.ops.mul import try_head_mul as fn
+
+    d = hopper_device
+    a = torch.randn(2049, 8, 128, device=d, dtype=torch.float32)
+    b = torch.randn(2049, 1, 128, device=d, dtype=torch.float32)
+    assert fn(a, b) is not None
+    expected = utils.to_reference(a) * utils.to_reference(b)
+    utils.gems_assert_equal(flag_gems.mul(a, b), expected)
+    assert fn(a[:1], b[:1]) is None
+    assert fn(a.requires_grad_(), b) is None
+    u = torch.randn((16, 1025, 64), dtype=torch.float32, device=d).transpose(0, 1)
+    w = torch.randn((1025, 1, 64), dtype=torch.float32, device=d)
+    result = fn(u, w)
+    if triton.__version__ == "3.6.0":
+        expected = utils.to_reference(u) * utils.to_reference(w)
+        utils.gems_assert_equal(result, expected)
+        assert result.stride() == expected.stride()
+    else:
+        assert result is None
+    assert fn(u[:, :, ::2], w[:, :, ::2]) is None
+
+
+@pytest.mark.mul
+def test_train_heads(hopper_device):
+    if triton.__version__ != "3.6.0":
+        pytest.skip("training specialization requires Triton 3.6")
+    from flag_gems.runtime.backend._nvidia.hopper.ops.mul import try_train_head_mul
+
+    for trans in (False, True):
+        a = torch.randn(
+            (16, 1025, 64) if trans else (1025, 16, 64), device=hopper_device
+        )
+        if trans:
+            a = a.transpose(0, 1)
+        w = torch.randn((1025, 1, 64), device=a.device)
+        w = torch.nn.Parameter(w)
+        assert try_train_head_mul(a[:1023], w[:1023]) is None
+        for left, right in [(True, True), (False, True), (True, False)]:
+            a.requires_grad_(left)
+            w.requires_grad_(right)
+            y = flag_gems.mul(a, w)
+            ref_a, ref_w = utils.to_reference(a), utils.to_reference(w)
+            ref = ref_a * ref_w
+            params = [v for v in (a, w) if v.requires_grad]
+            refs = [v for v in (ref_a, ref_w) if v.requires_grad]
+            utils.gems_assert_equal(y, ref)
+            g = torch.randn((1025, 16, 128), device=a.device)[:, :, ::2]
+            for v, r in zip(
+                torch.autograd.grad(y, params, g),
+                torch.autograd.grad(ref, refs, utils.to_reference(g)),
+            ):
+                utils.gems_assert_close(v, r, torch.float32, reduce_dim=16)

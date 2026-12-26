@@ -1338,6 +1338,10 @@ class LibTuner(triton.runtime.Autotuner):
                         # Use the original config which has the pre_hook
                         config = original_config
                         break
+                else:
+                    # Serialized configs omit Python hooks. A model or dynamic
+                    # default may select a tile outside the declared defaults.
+                    config.pre_hook = self._flagtune_pre_hook
         else:
             configs = self.prune_configs(kwargs) if strict_prune else self.configs
             config = configs[0]

@@ -18,7 +18,11 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.linalg_solve_triangular import _linalg_solve_triangular_grad_a
+from flag_gems.ops.linalg_solve_triangular import (
+    _grad_a_kernel,
+    _grad_b_inverse_kernel,
+    _triangular_identity_kernel,
+)
 from flag_gems.utils import libentry
 from flag_gems.utils.triton_version_utils import HAS_TLE as _HAS_TLE_UPSTREAM
 
@@ -1157,6 +1161,89 @@ def _linalg_solve_triangular_impl(
     return X
 
 
+def _linalg_solve_triangular_grad_a(grad_B, solution, A, upper, left, unitriangular):
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_SOLVE_TRIANGULAR_GRAD_A")
+    n = A.shape[-1]
+    batch = A.numel() // (n * n) if n else 0
+
+    if left:
+        p = grad_B.shape[-1]
+        a_operand = grad_B.contiguous().reshape(batch, n, p)
+        b_operand = solution.contiguous().reshape(batch, n, p)
+        a_stride_i, a_stride_p = p, 1
+        b_stride_p, b_stride_j = 1, p
+    else:
+        p = grad_B.shape[-2]
+        a_operand = solution.contiguous().reshape(batch, p, n)
+        b_operand = grad_B.contiguous().reshape(batch, p, n)
+        a_stride_i, a_stride_p = 1, n
+        b_stride_p, b_stride_j = n, 1
+
+    grad_A = torch.empty_like(A, memory_format=torch.contiguous_format)
+    if p == 0:
+        return torch.zeros_like(A)
+    if batch == 0 or n == 0:
+        return grad_A
+
+    out = grad_A.reshape(batch, n, n)
+    if n <= 32:
+        block_n, block_p, num_warps = 32, 64, 1
+    elif n <= 64:
+        block_n, block_p, num_warps = 64, 128, 1
+    elif n <= 256:
+        block_n, block_p, num_warps = 64, 256, 1
+    else:
+        block_n, block_p, num_warps = 128, 256, 4
+    grid = (batch, triton.cdiv(n, block_n), triton.cdiv(n, block_n))
+    _grad_a_kernel[grid](
+        a_operand,
+        b_operand,
+        out,
+        n,
+        p,
+        a_stride_i,
+        a_stride_p,
+        b_stride_p,
+        b_stride_j,
+        n * p,
+        n * n,
+        BLOCK_N=block_n,
+        BLOCK_P=block_p,
+        IS_FP64=A.dtype == torch.float64,
+        UPPER=upper,
+        UNIT=unitriangular,
+        num_warps=num_warps,
+    )
+    return grad_A
+
+
+def _grad_b_from_inverse(inverse, grad_output, left):
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_SOLVE_TRIANGULAR_GRAD_B_INVERSE")
+    n = inverse.shape[-1]
+    batch = inverse.numel() // (n * n)
+    p = grad_output.shape[-1] if left else grad_output.shape[-2]
+    grad = grad_output.contiguous()
+    out = torch.empty_like(grad)
+    if out.numel():
+        rows, cols = (n, p) if left else (p, n)
+        block = 64
+        while triton.cdiv(rows, block) > 255 or triton.cdiv(cols, block) > 255:
+            block *= 2
+        _grad_b_inverse_kernel[
+            (batch, triton.cdiv(rows, block), triton.cdiv(cols, block))
+        ](
+            inverse,
+            grad,
+            out,
+            n,
+            p,
+            left,
+            grad.dtype == torch.float64,
+            block,
+        )
+    return out
+
+
 def linalg_solve_triangular_backward(
     grad_output,
     A,
@@ -1166,18 +1253,22 @@ def linalg_solve_triangular_backward(
     left=True,
     unitriangular=False,
     needs_input_grad=(True, True),
+    _inverse=None,
 ):
     logger.debug("GEMS_ENFLAME_GCU400 LINALG_SOLVE_TRIANGULAR_BACKWARD")
     need_A, need_B = needs_input_grad
     if grad_output is None or not (need_A or need_B):
         return None, None
-    grad_B = _linalg_solve_triangular_impl(
-        A.mT,
-        grad_output.contiguous(),
-        upper=not upper,
-        left=left,
-        unitriangular=unitriangular,
-    )
+    if _inverse is not None and _inverse.numel():
+        grad_B = _grad_b_from_inverse(_inverse, grad_output, left)
+    else:
+        grad_B = _linalg_solve_triangular_impl(
+            A.mT,
+            grad_output.contiguous(),
+            upper=not upper,
+            left=left,
+            unitriangular=unitriangular,
+        )
     grad_A = None
     if need_A:
         grad_A = _linalg_solve_triangular_grad_a(
@@ -1192,7 +1283,23 @@ class LinalgSolveTriangularFunction(torch.autograd.Function):
         solution = _linalg_solve_triangular_impl(
             A, B, upper=upper, left=left, unitriangular=unitriangular
         )
-        ctx.save_for_backward(A, solution)
+        n = A.shape[-1]
+        inverse = torch.empty(0, dtype=A.dtype, device=A.device)
+        if A.numel() and n <= 512:
+            identity = torch.empty_like(A, memory_format=torch.contiguous_format)
+            batch = A.numel() // (n * n)
+            block = 256
+            while triton.cdiv(n * n, block) > 255:
+                block *= 2
+            _triangular_identity_kernel[(batch, triton.cdiv(n * n, block))](
+                identity,
+                n,
+                block,
+            )
+            inverse = _linalg_solve_triangular_impl(
+                A, identity, upper=upper, unitriangular=unitriangular
+            ).contiguous()
+        ctx.save_for_backward(A, solution, inverse)
         ctx.upper = upper
         ctx.left = left
         ctx.unitriangular = unitriangular
@@ -1200,7 +1307,7 @@ class LinalgSolveTriangularFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        A, solution = ctx.saved_tensors
+        A, solution, inverse = ctx.saved_tensors
         grad_A, grad_B = linalg_solve_triangular_backward(
             grad_output,
             A,
@@ -1209,6 +1316,7 @@ class LinalgSolveTriangularFunction(torch.autograd.Function):
             left=ctx.left,
             unitriangular=ctx.unitriangular,
             needs_input_grad=ctx.needs_input_grad[:2],
+            _inverse=inverse,
         )
         return grad_A, grad_B, None, None, None
 

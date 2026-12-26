@@ -185,6 +185,11 @@ def test_bernoulli_backward__leaf_error_preserves_input():
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("p_requires_grad", [False, True])
 def test_bernoulli_backward_tensor_probability(dtype, p_requires_grad):
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU aten::bernoulli_.Tensor lacks broadcast probability support; "
+            "the native reference aborts"
+        )
     leaf = torch.rand((3, 17), dtype=dtype, device=flag_gems.device, requires_grad=True)
     prob = torch.rand(
         (17,), dtype=dtype, device=flag_gems.device, requires_grad=p_requires_grad
@@ -300,6 +305,16 @@ def test_zero_backward_cached_launch_uses_forward_stream(name, dtype, monkeypatc
 @pytest.mark.parametrize("probability_shape", ["scalar", "full"])
 @pytest.mark.parametrize("needs", [(True, False), (False, True), (True, True)])
 def test_bernoulli_tensor_backward_(dtype, shape, probability_shape, needs):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and probability_shape == "scalar"
+        and shape != ()
+        and math.prod(shape) > 0
+    ):
+        pytest.skip(
+            "enflame GCU aten::bernoulli_.Tensor lacks broadcast probability support; "
+            "the native reference aborts"
+        )
     x = torch.rand(shape, device=flag_gems.device, dtype=dtype, requires_grad=needs[0])
     p = torch.rand(
         () if probability_shape == "scalar" else shape,
