@@ -1592,7 +1592,7 @@ class PointwiseDynamicFunction:
         classification = self._classify_complex_inputs(operands)
 
         if strategy.mode == ComplexMode.CROSS and classification == "all_complex":
-            return self._call_complex_cross(operands, result_dtype)
+            return self._call_complex_cross(operands, result_dtype, kwargs)
         elif classification in ("all_complex", "mixed"):
             return self._call_complex_elementwise(
                 operands, others, result_dtype, kwargs
@@ -1613,10 +1613,17 @@ class PointwiseDynamicFunction:
         real_tensors = {i: t.to(common_dtype) for i, t in real_tensors.items()}
 
         new_args = self._merge_args(real_tensors, others)
+        out = kwargs.get("out0")
+        if out is not None:
+            # The out tensor is complex as the operands are: the real kernel writes into the view of its real pairs.
+            self._call_real_impl(
+                *new_args, **{**kwargs, "out0": torch.view_as_real(out)}
+            )
+            return out
         out_real = self._call_real_impl(*new_args, **kwargs)
         return torch.view_as_complex(out_real.contiguous()).to(result_dtype)
 
-    def _call_complex_cross(self, operands, result_dtype):
+    def _call_complex_cross(self, operands, result_dtype, kwargs=None):
         """Cross-term: split ar/ai/br/bi -> call cross_kernel -> stack -> view_as_complex."""
         sorted_keys = sorted(operands.keys())
         A, B = operands[sorted_keys[0]], operands[sorted_keys[1]]
@@ -1628,6 +1635,15 @@ class PointwiseDynamicFunction:
         common_dtype = torch.promote_types(ar.dtype, br.dtype)
         ar, ai = ar.to(common_dtype), ai.to(common_dtype)
         br, bi = br.to(common_dtype), bi.to(common_dtype)
+
+        out = (kwargs or {}).get("out0")
+        if out is not None:
+            # The out tensor is complex as the operands are: the two parts go into the view of its real pairs.
+            out = torch.view_as_real(out)
+            self.complex_strategy.cross_kernel(
+                ar, ai, br, bi, out0=out[..., 0], out1=out[..., 1]
+            )
+            return kwargs["out0"]
 
         real, imag = self.complex_strategy.cross_kernel(ar, ai, br, bi)
 
