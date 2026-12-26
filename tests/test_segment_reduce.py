@@ -286,9 +286,9 @@ def test_segment_reduce_unit_lengths_storage_reuse():
     ).untyped_storage()
 
     # Deterministic storage/version collision: cached True -> new non-unit tensor.
-    lengths_unit = torch.empty(
-        0, dtype=torch.int64, device=flag_gems.device
-    ).set_(storage)
+    lengths_unit = torch.empty(0, dtype=torch.int64, device=flag_gems.device).set_(
+        storage
+    )
     lengths_unit.fill_(1)
     cached_ptr = lengths_unit.data_ptr()
     cached_version = lengths_unit._version
@@ -299,9 +299,9 @@ def test_segment_reduce_unit_lengths_storage_reuse():
     utils.gems_assert_close(out_unit, ref_unit, torch.float32, equal_nan=True)
     del out_unit, lengths_unit
 
-    lengths_non_unit = torch.empty(
-        0, dtype=torch.int64, device=flag_gems.device
-    ).set_(storage)
+    lengths_non_unit = torch.empty(0, dtype=torch.int64, device=flag_gems.device).set_(
+        storage
+    )
     lengths_non_unit.copy_(
         torch.tensor(
             [2, 2, 1, 1, 1, 1, 0, 0], dtype=torch.int64, device=flag_gems.device
@@ -325,9 +325,9 @@ def test_segment_reduce_unit_lengths_storage_reuse():
     del out_non_unit, out_mutated, lengths_non_unit
 
     # Deterministic collision in the opposite direction: cached False -> unit tensor.
-    lengths_false = torch.empty(
-        0, dtype=torch.int64, device=flag_gems.device
-    ).set_(storage)
+    lengths_false = torch.empty(0, dtype=torch.int64, device=flag_gems.device).set_(
+        storage
+    )
     lengths_false.copy_(
         torch.tensor(
             [2, 2, 1, 1, 1, 1, 0, 0], dtype=torch.int64, device=flag_gems.device
@@ -357,16 +357,16 @@ def test_segment_reduce_unit_lengths_storage_reuse():
 
 @pytest.mark.segment_reduce
 def test_segment_reduce_uniform_lengths_storage_reuse():
-    large_data = _make_data((256, 4096), torch.float32)
+    large_data = _make_data((4096, 256), torch.float32)
     ref_large = utils.to_reference(large_data.clone())
     storage = torch.empty(
-        (128,), dtype=torch.int64, device=flag_gems.device
+        (64,), dtype=torch.int64, device=flag_gems.device
     ).untyped_storage()
 
-    lengths_uniform = torch.empty(
-        0, dtype=torch.int64, device=flag_gems.device
-    ).set_(storage)
-    lengths_uniform.fill_(2)
+    lengths_uniform = torch.empty(0, dtype=torch.int64, device=flag_gems.device).set_(
+        storage
+    )
+    lengths_uniform.fill_(64)
     cached_ptr = lengths_uniform.data_ptr()
     cached_version = lengths_uniform._version
     out_uniform = flag_gems.segment_reduce(large_data, "sum", lengths=lengths_uniform)
@@ -376,11 +376,11 @@ def test_segment_reduce_uniform_lengths_storage_reuse():
     utils.gems_assert_close(out_uniform, ref_uniform, torch.float32, equal_nan=True)
     del out_uniform, lengths_uniform
 
-    lengths_mixed = torch.empty(
-        0, dtype=torch.int64, device=flag_gems.device
-    ).set_(storage)
+    lengths_mixed = torch.empty(0, dtype=torch.int64, device=flag_gems.device).set_(
+        storage
+    )
     lengths_mixed.copy_(
-        torch.tensor([1, 3] + [2] * 126, dtype=torch.int64, device=flag_gems.device)
+        torch.tensor([32, 96] + [64] * 62, dtype=torch.int64, device=flag_gems.device)
     )
     assert lengths_mixed.data_ptr() == cached_ptr
     assert lengths_mixed._version == cached_version
@@ -394,27 +394,27 @@ def test_segment_reduce_uniform_lengths_storage_reuse():
 @pytest.mark.segment_reduce_backward
 def test_segment_reduce_backward_uniform_lengths_storage_reuse():
     with torch.no_grad():
-        data = _make_data((256, 4096), torch.float32)
+        data = _make_data((4096, 256), torch.float32)
         ref_data = utils.to_reference(data.clone())
         storage = torch.empty(
-            (128,), dtype=torch.int64, device=flag_gems.device
+            (64,), dtype=torch.int64, device=flag_gems.device
         ).untyped_storage()
 
         lengths_uniform = torch.empty(
             0, dtype=torch.int64, device=flag_gems.device
         ).set_(storage)
-        lengths_uniform.fill_(2)
+        lengths_uniform.fill_(64)
         cached_ptr = lengths_uniform.data_ptr()
         cached_version = lengths_uniform._version
         out_uniform = flag_gems.segment_reduce(data, "sum", lengths=lengths_uniform)
         del out_uniform, lengths_uniform
 
-        lengths_mixed = torch.empty(
-            0, dtype=torch.int64, device=flag_gems.device
-        ).set_(storage)
+        lengths_mixed = torch.empty(0, dtype=torch.int64, device=flag_gems.device).set_(
+            storage
+        )
         lengths_mixed.copy_(
             torch.tensor(
-                [1, 3] + [2] * 126, dtype=torch.int64, device=flag_gems.device
+                [32, 96] + [64] * 62, dtype=torch.int64, device=flag_gems.device
             )
         )
         assert lengths_mixed.data_ptr() == cached_ptr
@@ -424,9 +424,9 @@ def test_segment_reduce_backward_uniform_lengths_storage_reuse():
         ref_out = torch.segment_reduce(ref_data, "sum", lengths=ref_lengths_mixed)
         fwd_out = ref_out.to(device=flag_gems.device, dtype=torch.float32)
         grad = (
-            torch.arange(1, 129, dtype=torch.float32, device=flag_gems.device)
+            torch.arange(1, 65, dtype=torch.float32, device=flag_gems.device)
             .unsqueeze(1)
-            .expand(128, 4096)
+            .expand(64, 256)
             .contiguous()
         )
         ref_grad = utils.to_reference(grad.clone())
