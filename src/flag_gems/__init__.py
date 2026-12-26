@@ -3349,7 +3349,12 @@ _FULL_CONFIG = (
     ("special_hermite_polynomial_he", special_hermite_polynomial_he),
     ("special_i0", special_i0),
     ("special_i0.out", special_i0_out),
-    ("special_i0e", special_i0e),
+    (
+        "special_i0e",
+        _ops.special_i0e,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_i0e.out", special_i0e_out),
     ("special_i1", special_i1),
     ("special_i1.out", special_i1_out),
