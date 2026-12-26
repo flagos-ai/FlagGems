@@ -1810,6 +1810,27 @@ def _assert_backward_close(res_grad, ref_grad, dtype, *, equal_nan=False):
 
 
 @pytest.mark.median_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin median autograd empty-input regression",
+)
+def test_median_backward_empty_no_dim():
+    inp, ref_inp = _backward_input((0,), torch.float32)
+    out_grad = torch.randn((), dtype=torch.float32, device=flag_gems.device)
+    ref_out_grad = utils.to_reference(out_grad.clone(), True)
+
+    res_out = gems_median(inp)
+    ref_out = torch.median(ref_inp)
+    assert torch.isnan(res_out).item()
+    assert torch.isnan(ref_out).item()
+
+    (res_in_grad,) = torch.autograd.grad(res_out, (inp,), out_grad)
+    (ref_in_grad,) = torch.autograd.grad(ref_out, (ref_inp,), ref_out_grad)
+
+    _assert_backward_close(res_in_grad, ref_in_grad, torch.float32)
+
+
+@pytest.mark.median_backward
 @pytest.mark.parametrize("shape", BACKWARD_NO_DIM_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_median_backward_no_dim(shape, dtype):
