@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+
 import pytest
 import torch
 
@@ -170,3 +172,38 @@ def test_repeat_interleave_self_tensor_negative_view(shape, dim, dtype):
     res_out = flag_gems.repeat_interleave_self_tensor(view, repeats, dim)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.repeat_interleave_self_int
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issues #3861: some ops hang in op tests",
+)
+def test_negative_view_materialisation_keeps_the_gradient():
+    """A negative view of a tensor that needs a gradient reaches that tensor with the sign flipped."""
+    module = importlib.import_module("flag_gems.ops.repeat_interleave")
+    base = torch.randn((4, 6), device=flag_gems.device, requires_grad=True)
+    given = torch.randn((4, 6), device=flag_gems.device, requires_grad=True)
+
+    materialised = module.materialise_lazy_view(torch._neg_view(base))
+    (grad,) = torch.autograd.grad(materialised, base, given, create_graph=True)
+
+    utils.gems_assert_equal(materialised.detach(), -base.detach())
+    utils.gems_assert_equal(grad, -given)
+
+    # The gradient is a sign flip of the upstream gradient, so it can be differentiated again.
+    (of_given,) = torch.autograd.grad(grad, given, torch.ones_like(grad))
+    utils.gems_assert_equal(of_given, -torch.ones_like(grad))
+
+    # The upstream gradient can be a negative view too.
+    (grad,) = torch.autograd.grad(materialised, base, torch._neg_view(given))
+    utils.gems_assert_equal(grad, given)
+
+    # Forward-mode AD propagates tangents through the negated alias too.
+    tangent = torch.randn((4, 6), device=flag_gems.device)
+    with torch.autograd.forward_ad.dual_level():
+        dual = torch.autograd.forward_ad.make_dual(base.detach(), tangent)
+        out_dual = module.materialise_lazy_view(torch._neg_view(dual))
+        primal, out_tangent = torch.autograd.forward_ad.unpack_dual(out_dual)
+    utils.gems_assert_equal(primal, -base.detach())
+    utils.gems_assert_equal(out_tangent, -tangent)

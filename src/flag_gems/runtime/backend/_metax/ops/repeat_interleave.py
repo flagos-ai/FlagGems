@@ -18,6 +18,7 @@ import torch
 import triton
 from triton import language as tl
 
+from flag_gems.ops.repeat_interleave import materialise_lazy_view
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.pointwise_dynamic import pointwise_dynamic
 from flag_gems.utils.shape_utils import c_contiguous_stride
@@ -69,9 +70,7 @@ def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
     # its storage; materialise the values it stands for only now that the
     # kernel is certain to read them (#12721).
     if inp.is_neg() or inp.is_conj():
-        materialised = torch.empty_like(inp)
-        materialised.copy_(inp)
-        inp = materialised
+        inp = materialise_lazy_view(inp)
 
     inp_stride = list(inp.stride())
 
@@ -186,9 +185,7 @@ def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
     # dispatch keys of ATen, so a view with such a bit reaches this kernel as
     # its storage; materialise the values it stands for (#12721).
     if inp.is_neg() or inp.is_conj():
-        materialised = torch.empty_like(inp)
-        materialised.copy_(inp)
-        inp = materialised
+        inp = materialise_lazy_view(inp)
 
     if dim is None:
         inp = inp.flatten()
