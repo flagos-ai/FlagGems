@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from importlib import import_module
+from unittest.mock import patch
+
 import pytest
 import torch
 
@@ -123,3 +126,62 @@ def test_cosine_similarity_fp64(shape, dim):
     res_out = flag_gems.cosine_similarity(x1, x2, dim=dim, eps=1e-8)
 
     utils.gems_assert_close(res_out, ref_out, torch.float64, reduce_dim=shape[dim])
+
+
+@pytest.mark.cosine_similarity
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "rows, width, reverse, dim",
+    [
+        (2, 128, False, 1),
+        (17, 385, True, -1),
+        (5, 513, False, 1),
+        (13, 3584, True, -1),
+        (255, 768, False, -1),
+        (127, 1536, True, 1),
+        (9, 4096, False, 1),
+        (8192, 128, True, -1),
+    ],
+)
+def test_cosine_similarity_query(rows, width, reverse, dim, dtype):
+    x = torch.randn((rows, width), dtype=dtype, device=flag_gems.device)
+    x[0].zero_()
+    shape = (1, width) if reverse else (width,)
+    query = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    a, b = (query, x) if reverse else (x, query)
+    ref = torch.cosine_similarity(
+        utils.to_reference(a, True), utils.to_reference(b, True), dim=dim, eps=1e-5
+    )
+    result = flag_gems.cosine_similarity(a, b, dim=dim, eps=1e-5)
+    utils.gems_assert_close(result, ref, dtype, reduce_dim=width)
+
+
+@pytest.mark.cosine_similarity
+@pytest.mark.parametrize("scale", [0.0, 1e-7, 0.5])
+def test_cosine_similarity_small_query(scale):
+    x = torch.randn((5, 769), device=flag_gems.device, dtype=torch.float32)
+    query = torch.full((769,), scale, device=flag_gems.device)
+    x[0].zero_()
+    ref = torch.cosine_similarity(
+        utils.to_reference(x, True), utils.to_reference(query, True), dim=1, eps=1e-4
+    )
+    result = flag_gems.cosine_similarity(x, query, eps=1e-4)
+    utils.gems_assert_close(result, ref, torch.float32, reduce_dim=769)
+
+
+@pytest.mark.cosine_similarity
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "metax" or "C588" not in torch.cuda.get_device_name(),
+    reason="MetaX C588 dispatch",
+)
+def test_cosine_similarity_c588_dispatch():
+    backend = import_module(flag_gems.cosine_similarity.__module__)
+    assert backend.__name__.endswith("_metax.ops.cosine_similarity")
+    x = torch.randn((5, 769), device=flag_gems.device)
+    q = torch.randn((769,), device=flag_gems.device)
+    with patch.object(backend, "_compute", wraps=backend._compute) as fast:
+        flag_gems.cosine_similarity(x, q)
+        fast.assert_called_once()
+        fast.reset_mock()
+        flag_gems.cosine_similarity(x, x)
+        fast.assert_not_called()
