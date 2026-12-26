@@ -24,15 +24,18 @@ from . import accuracy_utils as utils
 SLOGDET_SHAPES = [(2, 3, 3), (4, 4), (8, 8), (16, 16), (32, 32), (64, 64)]
 
 # Only collect the dtypes the current device can actually run: complex128 needs
-# both complex and fp64 support.
+# both complex and fp64 support. Ascend slogdet implements fp64 and complex via
+# double-float / interleaved Triton-TLE kernels, so all four dtypes are tested.
+_ASCEND_FULL = flag_gems.vendor_name == "ascend"
+
 REAL_DTYPES = [torch.float32]
-if utils.fp64_is_supported:
+if utils.fp64_is_supported or _ASCEND_FULL:
     REAL_DTYPES.append(torch.float64)
 
 COMPLEX_DTYPES = []
-if utils.complex_is_supported:
+if utils.complex_is_supported or _ASCEND_FULL:
     COMPLEX_DTYPES.append(torch.complex64)
-    if utils.fp64_is_supported:
+    if utils.fp64_is_supported or _ASCEND_FULL:
         COMPLEX_DTYPES.append(torch.complex128)
 
 
@@ -69,9 +72,11 @@ def _reference_slogdet(inp):
     return torch.linalg.slogdet(inp)
 
 
-def _skip_eye_input(dtype):
-    if flag_gems.vendor_name == "ascend" and dtype == torch.float64:
-        pytest.skip("Ascend torch.eye input construction does not support FP64")
+def _eye(n, dtype, device):
+    """Build an identity matrix, falling back to CPU for Ascend FP64/complex."""
+    if flag_gems.vendor_name == "ascend" and dtype != torch.float32:
+        return torch.eye(n, dtype=dtype, device="cpu").to(device)
+    return torch.eye(n, dtype=dtype, device=device)
 
 
 def _tols(dtype, n):
@@ -108,11 +113,7 @@ def test_slogdet(shape, dtype):
 @pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
 def test_slogdet_complex(shape, dtype):
     """Complex input: sign is a unit-modulus complex number, logabsdet is real."""
-    if flag_gems.vendor_name == "ascend":
-        pytest.skip(
-            "Ascend torch.randn input construction does not support complex dtypes"
-        )
-    A = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    A = utils.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_A = utils.to_reference(A)
 
     ref = _reference_slogdet(ref_A)
@@ -165,9 +166,8 @@ def test_slogdet_near_singular_scaled(dtype):
 @pytest.mark.parametrize("scale", [1e-3, 1e-2, 1e2, 1e3])
 def test_slogdet_scaled_identity(dtype, scale):
     """Uniformly scaled matrices stay accurate away from unit magnitude."""
-    _skip_eye_input(dtype)
     n = 4
-    A = torch.eye(n, dtype=dtype, device=flag_gems.device) * scale
+    A = _eye(n, dtype, flag_gems.device) * scale
     ref = _reference_slogdet(utils.to_reference(A))
     res_sign, res_logabsdet = flag_gems.slogdet(A)
 
@@ -360,7 +360,7 @@ def test_slogdet_nan_inf(dtype):
 
 @pytest.mark.slogdet
 @pytest.mark.skipif(
-    not utils.fp64_is_supported,
+    not (utils.fp64_is_supported or _ASCEND_FULL),
     reason="tiled-path parity is checked at fp64 precision",
 )
 @pytest.mark.parametrize("n", [65, 128, 257])
@@ -370,13 +370,12 @@ def test_slogdet_large(n):
     Rounding both dimensions up to a power of two would make n=1025 build a
     2048x2048 block and exceed Triton's maximum tensor size.
     """
-    _skip_eye_input(torch.float64)
     dtype = torch.float64
     torch.manual_seed(0)
     # A diagonally dominant matrix keeps the LU well conditioned so the
     # comparison tests the tiling rather than float noise.
-    A = torch.randn(n, n, dtype=dtype, device=flag_gems.device) + n * torch.eye(
-        n, dtype=dtype, device=flag_gems.device
+    A = torch.randn(n, n, dtype=dtype, device=flag_gems.device) + n * _eye(
+        n, dtype, flag_gems.device
     )
     ref = _reference_slogdet(utils.to_reference(A))
     res_sign, res_logabsdet = flag_gems.slogdet(A)
@@ -389,17 +388,16 @@ def test_slogdet_large(n):
 
 @pytest.mark.slogdet
 @pytest.mark.skipif(
-    not utils.fp64_is_supported,
+    not (utils.fp64_is_supported or _ASCEND_FULL),
     reason="tiled-path parity is checked at fp64 precision",
 )
 def test_slogdet_large_1025():
     """The exact size called out in review: 1025x1025."""
-    _skip_eye_input(torch.float64)
     n = 1025
     dtype = torch.float64
     torch.manual_seed(0)
-    A = torch.randn(n, n, dtype=dtype, device=flag_gems.device) + n * torch.eye(
-        n, dtype=dtype, device=flag_gems.device
+    A = torch.randn(n, n, dtype=dtype, device=flag_gems.device) + n * _eye(
+        n, dtype, flag_gems.device
     )
     ref = _reference_slogdet(utils.to_reference(A))
     res_sign, res_logabsdet = flag_gems.slogdet(A)
@@ -424,6 +422,8 @@ def test_slogdet_invalid_inputs():
     with pytest.raises(RuntimeError, match="Low precision"):
         flag_gems.slogdet(torch.randn(3, 3, dtype=torch.bfloat16, device=dev))
     with pytest.raises(RuntimeError, match="floating point or complex"):
+        flag_gems.slogdet(torch.ones(3, 3, dtype=torch.int16, device=dev))
+    with pytest.raises(RuntimeError, match="floating point or complex"):
         flag_gems.slogdet(torch.ones(3, 3, dtype=torch.int32, device=dev))
 
 
@@ -431,11 +431,10 @@ def test_slogdet_invalid_inputs():
 @pytest.mark.parametrize("dtype", REAL_DTYPES)
 def test_slogdet_backward(dtype):
     """d logabsdet / dA == inv(A)^T, matching ATen."""
-    _skip_eye_input(dtype)
     n = 5
     torch.manual_seed(0)
-    A = torch.randn(n, n, dtype=dtype, device=flag_gems.device) + n * torch.eye(
-        n, dtype=dtype, device=flag_gems.device
+    A = torch.randn(n, n, dtype=dtype, device=flag_gems.device) + n * _eye(
+        n, dtype, flag_gems.device
     )
 
     use_cpu_oracle = flag_gems.vendor_name == "iluvatar" and dtype == torch.float64
@@ -470,11 +469,10 @@ def test_slogdet_backward(dtype):
 @pytest.mark.parametrize("dtype", REAL_DTYPES)
 def test_slogdet_batched_backward(dtype):
     """Batched backward parity."""
-    _skip_eye_input(dtype)
     n = 4
     torch.manual_seed(0)
-    A = torch.randn(3, n, n, dtype=dtype, device=flag_gems.device) + n * torch.eye(
-        n, dtype=dtype, device=flag_gems.device
+    A = torch.randn(3, n, n, dtype=dtype, device=flag_gems.device) + n * _eye(
+        n, dtype, flag_gems.device
     )
 
     use_cpu_oracle = flag_gems.vendor_name == "iluvatar" and dtype == torch.float64
@@ -509,9 +507,26 @@ def test_slogdet_batched_backward(dtype):
 @pytest.mark.parametrize("dtype", REAL_DTYPES)
 def test_slogdet_identity(dtype):
     """The identity has sign 1 and logabsdet 0."""
-    _skip_eye_input(dtype)
     for n in (1, 3, 8, 65):
-        A = torch.eye(n, dtype=dtype, device=flag_gems.device)
+        A = _eye(n, dtype, flag_gems.device)
         res_sign, res_logabsdet = flag_gems.slogdet(A)
         assert res_sign.item() == pytest.approx(1.0)
         assert res_logabsdet.item() == pytest.approx(0.0, abs=1e-6)
+
+
+@pytest.mark.slogdet
+def test_slogdet_api_log(caplog):
+    """Verify debug API log emitted by the active slogdet implementation."""
+    A = torch.randn(4, 4, dtype=torch.float32, device=flag_gems.device)
+    ref = _reference_slogdet(utils.to_reference(A))
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.slogdet)):
+        res_sign, res_logabsdet = flag_gems.slogdet(A)
+    assert f"{utils.gems_log_prefix(flag_gems.slogdet)} SLOGDET" in caplog.text
+    torch.testing.assert_close(
+        res_sign.cpu(), ref.sign.cpu().to(res_sign.dtype), **_tols(torch.float32, 4)
+    )
+    torch.testing.assert_close(
+        res_logabsdet.cpu(),
+        ref.logabsdet.cpu().to(res_logabsdet.dtype),
+        **_tols(torch.float32, 4),
+    )
