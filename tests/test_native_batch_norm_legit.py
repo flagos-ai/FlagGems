@@ -545,3 +545,23 @@ def test_native_batch_norm_legit_backward_fp64():
     gems_assert_close(res_gx, ref_gx, torch.float64)
     gems_assert_close(res_gw, ref_gw, torch.float64)
     gems_assert_close(res_gb, ref_gb, torch.float64)
+
+
+@pytest.mark.native_batch_norm_legit
+@pytest.mark.native_batch_norm_legit_no_stats
+@pytest.mark.native_batch_norm_legit_no_stats_out
+@pytest.mark.native_batch_norm_legit_out
+def test_native_batch_norm_legit_exports_follow_the_backend_override():
+    """The exported ids name the kernels registered for the ATen overloads."""
+    assert flag_gems.native_batch_norm_legit is flag_gems._native_batch_norm_legit
+    assert (
+        flag_gems.native_batch_norm_legit_no_stats
+        is flag_gems._native_batch_norm_legit_no_stats
+    )
+    assert (
+        flag_gems.native_batch_norm_legit_no_stats_out
+        is flag_gems._native_batch_norm_legit_no_stats_out
+    )
+    assert (
+        flag_gems.native_batch_norm_legit_out is flag_gems._native_batch_norm_legit_out
+    )

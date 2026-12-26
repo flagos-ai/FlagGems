@@ -1427,6 +1427,13 @@ _patch_lu_unpack_ops_module()
 # the function so the vendor override is registered.
 special_scaled_modified_bessel_k0 = _scaled_bessel_k0_fn
 
+# ``flag_gems.ops`` exports these as aliases bound to the generic kernels;
+# bind this backend's overrides to the same names.
+native_batch_norm_legit = _native_batch_norm_legit
+native_batch_norm_legit_no_stats = _native_batch_norm_legit_no_stats
+native_batch_norm_legit_no_stats_out = _native_batch_norm_legit_no_stats_out
+native_batch_norm_legit_out = _native_batch_norm_legit_out
+
 __all__ = [
     "__iand___scalar",
     "__iand___tensor",
@@ -2286,8 +2293,12 @@ __all__ = [
     "nansum_out",
     "narrow_copy",
     "native_batch_norm",
+    "native_batch_norm_legit",
     "native_batch_norm_legit_functional",
+    "native_batch_norm_legit_no_stats",
+    "native_batch_norm_legit_no_stats_out",
     "native_batch_norm_legit_no_training",
+    "native_batch_norm_legit_out",
     "native_channel_shuffle",
     "native_dropout_backward",
     "native_group_norm",

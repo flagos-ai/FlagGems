@@ -2047,6 +2047,10 @@ foreach_zero_ = _foreach_zero_
 fused_adamw_ = _fused_adamw_
 fused_adamw__tensor_lr = _fused_adamw__tensor_lr
 fused_sgd_ = _fused_sgd_
+native_batch_norm_legit = _native_batch_norm_legit
+native_batch_norm_legit_no_stats = _native_batch_norm_legit_no_stats
+native_batch_norm_legit_no_stats_out = _native_batch_norm_legit_no_stats_out
+native_batch_norm_legit_out = _native_batch_norm_legit_out
 
 __all__ = [
     "__iand___scalar",
@@ -3412,8 +3416,12 @@ __all__ = [
     "nansum_out",
     "narrow_copy",
     "native_batch_norm",
+    "native_batch_norm_legit",
     "native_batch_norm_legit_backward",
+    "native_batch_norm_legit_no_stats",
+    "native_batch_norm_legit_no_stats_out",
     "native_batch_norm_legit_no_training_backward",
+    "native_batch_norm_legit_out",
     "native_channel_shuffle",
     "native_dropout_backward",
     "native_group_norm",
