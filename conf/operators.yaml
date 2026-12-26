@@ -3880,8 +3880,14 @@ ops:
   stages:
   - alpha: '5.4'
 - id: choose_qparams_optimized
-  description: Searches candidate quantization ranges for the input prefix and returns
-    the selected upper and lower bounds.
+  description: 'Chooses optimized quantization parameters (scale and zero-point) for
+    a tensor
+
+    by searching candidate value ranges and selecting the pair that minimizes the
+
+    quantization error.
+
+    '
   for:
   - choose_qparams_optimized
   labels:
@@ -7482,6 +7488,16 @@ ops:
   - Math
   stages:
   - alpha: '5.6'
+- id: fft_fft
+  description: Computes the one-dimensional discrete Fourier transform.
+  for:
+  - fft_fft
+  labels:
+  - aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: fft_ifftshift
   description: Shifts the zero-frequency component to the beginning of the tensor,
     the inverse of torch.fft.fftshift().
@@ -7494,6 +7510,16 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: fft_irfft
+  description: Computes the one-dimensional inverse real Fourier transform.
+  for:
+  - fft_irfft
+  labels:
+  - aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: fft_irfftn
   description: Computes the N-dimensional inverse of torch.fft.rfftn.
   for:

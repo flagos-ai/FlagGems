@@ -3785,6 +3785,10 @@ _FULL_CONFIG = (
 # zero-fills. Registering it is only needed on AMD, where the uninitialized
 # path made test_empty flaky; gate it to the AMD backend so other vendors do
 # not pay an extra zero-fill kernel on every torch.empty under use_gems.
+# The single-axis FFT kernels are validated for Hygon DCUs.
+if vendor_name == "hygon":
+    _FULL_CONFIG = _FULL_CONFIG + (("fft_fft", fft_fft), ("fft_irfft", fft_irfft))
+
 if vendor_name == "amd":
     _FULL_CONFIG = _FULL_CONFIG + (("empty.memory_format", empty),)
 
