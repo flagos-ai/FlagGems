@@ -86,7 +86,9 @@ def _logit_impl(input: torch.Tensor, eps=None, out: torch.Tensor = None):
 
         if need_copy_back:
             work_dtype = out.dtype if out_supported else torch.float32
-            work_out = torch.empty_like(out, dtype=work_dtype)
+            work_out = torch.empty_like(
+                out, dtype=work_dtype, memory_format=torch.contiguous_format
+            )
         else:
             work_out = out
 
@@ -113,10 +115,14 @@ def _logit_impl(input: torch.Tensor, eps=None, out: torch.Tensor = None):
     desired_dtype = input.dtype
     desired_supported = _to_triton_dtype(desired_dtype) is not None
     if desired_supported:
-        result = torch.empty_like(input, dtype=desired_dtype)
+        result = torch.empty_like(
+            input, dtype=desired_dtype, memory_format=torch.contiguous_format
+        )
         work_out = result
     else:
-        work_out = torch.empty_like(input, dtype=torch.float32)
+        work_out = torch.empty_like(
+            input, dtype=torch.float32, memory_format=torch.contiguous_format
+        )
 
     n_elements = in_kernel.numel()
     BLOCK_SIZE = 1024
