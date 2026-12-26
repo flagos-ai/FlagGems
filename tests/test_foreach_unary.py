@@ -101,7 +101,7 @@ IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 _KUNLUNXIN_UNSUPPORTED = {
     torch.float16: {"log2", "lgamma"},
     torch.float32: {"lgamma", "sigmoid"},
-    torch.bfloat16: {"cosh", "log10", "sinh", "log2", "lgamma", "sigmoid"},
+    torch.bfloat16: {"cosh", "log10", "log2", "lgamma", "sigmoid"},
     torch.int16: {"ceil", "floor", "lgamma", "log10", "round", "sign"},
     torch.int32: {"ceil", "floor", "lgamma", "log10", "round", "sign"},
     torch.int64: {"ceil", "floor", "lgamma", "log10"},
@@ -531,11 +531,11 @@ def test_foreach_unary_registration_is_live(name, inplace, caplog):
     wants = (want,)
     logger_name = gems_log_logger(_gems_op(name, inplace))
     if IS_KUNLUNXIN:
-        wants = (
-            want,
-            f"{gems_log_prefix(_gems_op(name, inplace))}"
-            f" _FOREACH_{name.upper()}{'_' if inplace else ''}",
-        )
+        # Kunlunxin overrides log either the vendor prefix or the generic
+        # "GEMS" prefix and may use a different logger, so accept both and
+        # capture every logger.
+        generic = f"GEMS _FOREACH_{name.upper()}{'_' if inplace else ''}"
+        wants = (want,) if want == generic else (want, generic)
         logger_name = None
 
     with caplog.at_level(logging.DEBUG, logger=logger_name):
