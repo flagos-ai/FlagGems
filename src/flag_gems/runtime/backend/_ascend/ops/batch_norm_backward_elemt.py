@@ -23,6 +23,9 @@ Reference expression (FlagGems reference kernel / aten on this device):
     xmu                  = input - mean
     out = w_invstd * (grad_out - (sum_dy + xmu * invstd_sq_sum_dy_xmu) * inv_count)
 
+count: SyncBatchNorm saves one count per rank; the kernels read a single total,
+summed on the device by batch_norm_count_total.
+
 Layout: logical view (N, C, S) with S = prod(shape[2:]).  Every workload is
 channel-first contiguous, so the (n, c) rows are uniform contiguous runs of S
 elements (row base = row * S).
@@ -49,6 +52,8 @@ import triton
 import triton.experimental.tle as tle
 import triton.language as tl
 
+from flag_gems.utils.batch_norm_count import batch_norm_count_total
+
 logger = logging.getLogger(__name__)
 
 
@@ -68,7 +73,6 @@ def _bn_be_row(
     T,
     BLOCK: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
-    CNT_PER_CH: tl.constexpr,
 ):
     pid = tl.program_id(0)
     npg = tl.num_programs(0)
@@ -107,10 +111,7 @@ def _bn_be_row(
             w_invstd = w * iv
         else:
             w_invstd = iv
-        if CNT_PER_CH:
-            cf = tl.load(cnt_ptr + c).to(tl.float32)
-        else:
-            cf = tl.load(cnt_ptr).to(tl.float32)
+        cf = tl.load(cnt_ptr).to(tl.float32)
 
         inv_count = 1.0 / cf
         # Contract the per-element chain to an affine form in (grad_out, input):
@@ -166,7 +167,6 @@ def _bn_be_generic(
     oss,
     BLOCK: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
-    CNT_PER_CH: tl.constexpr,
 ):
     pid = tl.program_id(0)
     npg = tl.num_programs(0)
@@ -194,10 +194,7 @@ def _bn_be_generic(
             w_invstd = w * iv
         else:
             w_invstd = iv
-        if CNT_PER_CH:
-            cf = tl.load(cnt_ptr + cidx).to(tl.float32)
-        else:
-            cf = tl.load(cnt_ptr).to(tl.float32)
+        cf = tl.load(cnt_ptr).to(tl.float32)
 
         inv_count = 1.0 / cf
         ivsq_sdx = (iv * iv) * sdx
@@ -259,6 +256,7 @@ def batch_norm_backward_elemt(
 
     if not torch.is_tensor(count):
         count = torch.tensor(count, dtype=torch.int32, device=x.device)
+    count = batch_norm_count_total(count)
 
     nd = x.dim()
     if nd == 1:
@@ -275,8 +273,6 @@ def batch_norm_backward_elemt(
     else:
         has_weight = True
         w = weight
-
-    cnt_per_ch = 1 if (count.numel() == C and C > 1) else 0
 
     out = torch.empty_like(x)
 
@@ -324,7 +320,6 @@ def batch_norm_backward_elemt(
             T,
             BLOCK=block,
             HAS_WEIGHT=has_weight,
-            CNT_PER_CH=cnt_per_ch,
         )
         return out
 
@@ -352,6 +347,5 @@ def batch_norm_backward_elemt(
         ostride[nd - 1],
         BLOCK=_BLOCK_MAX,
         HAS_WEIGHT=has_weight,
-        CNT_PER_CH=cnt_per_ch,
     )
     return out

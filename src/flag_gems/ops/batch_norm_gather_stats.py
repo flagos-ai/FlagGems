@@ -40,6 +40,7 @@ def batch_norm_gather_stats_kernel(
     C: tl.constexpr,
     momentum,
     eps,
+    count,
     has_running_mean: tl.constexpr,
     BLOCK_SEGMENTS: tl.constexpr,
 ):
@@ -58,8 +59,10 @@ def batch_norm_gather_stats_kernel(
         tl.float32
     )
 
-    # Compute per-segment variance: var_i = 1/(invstd_i^2) - eps
-    var_vals = 1.0 / (invstd_vals * invstd_vals) - eps
+    # Compute per-segment variance: var_i = 1/(invstd_i^2) - eps.
+    # BLOCK_SEGMENTS is a power of two, so the lanes past num_segments are padded
+    # and must not contribute.
+    var_vals = tl.where(mask, 1.0 / (invstd_vals * invstd_vals) - eps, 0.0)
 
     # Global mean = mean of per-segment means
     inv_num_segments = 1.0 / num_segments
@@ -69,7 +72,7 @@ def batch_norm_gather_stats_kernel(
     # global_var = mean(var_i) + mean((mean_i - global_mean)^2)
     mean_var = tl.sum(var_vals, axis=0) * inv_num_segments
     diff = mean_vals - global_mean
-    mean_sq_diff = tl.sum(diff * diff, axis=0) * inv_num_segments
+    mean_sq_diff = tl.sum(tl.where(mask, diff * diff, 0.0), axis=0) * inv_num_segments
     global_var = mean_var + mean_sq_diff
 
     # Global invstd
@@ -86,7 +89,10 @@ def batch_norm_gather_stats_kernel(
         tl.store(running_mean_ptr + c, new_rm)
 
         old_rv = tl.load(running_var_ptr + c).to(tl.float32)
-        new_rv = (1.0 - momentum) * old_rv + momentum * global_var
+        # invstd keeps the population variance; the running variance is unbiased.
+        # The product is widened to float32: 64 ranks of 2 ** 25 samples do not fit in int32.
+        n = count * 1.0 * num_segments
+        new_rv = (1.0 - momentum) * old_rv + momentum * global_var * n / (n - 1)
         tl.store(running_var_ptr + c, new_rv)
 
 
@@ -132,6 +138,7 @@ def batch_norm_gather_stats(
             C=C,
             momentum=momentum,
             eps=eps,
+            count=count,
             has_running_mean=has_running_mean,
             BLOCK_SEGMENTS=BLOCK_SEGMENTS,
         )

@@ -116,3 +116,60 @@ def test_batch_norm_gather_stats_with_counts(shape, dtype, num_segments):
     for ref_val, res_val in zip(ref_out, res_out):
         # Output is always float32 regardless of input dtype
         utils.gems_assert_close(res_val, ref_val, torch.float32)
+
+
+def _running_stats(mean, invstd, counts, running_mean, running_var, eps):
+    """What ATen stores: the running variance is unbiased, invstd is not."""
+    combined_mean, combined_invstd = _combined_stats_with_counts(
+        mean, invstd, counts, eps
+    )
+    var = 1.0 / (combined_invstd * combined_invstd) - eps
+    total = counts.sum()
+    return (
+        0.9 * running_mean + 0.1 * combined_mean,
+        0.9 * running_var + 0.1 * var * total / (total - 1),
+    )
+
+
+@pytest.mark.batch_norm_gather_stats_with_counts
+# The segment dimension is padded to a power of two inside the kernel.
+@pytest.mark.parametrize("num_segments", [1, 2, 3, 5])
+def test_batch_norm_gather_stats_with_counts_running_stats(num_segments):
+    C = 3
+    input_t = torch.randn((16, C, 32), dtype=torch.float32, device=flag_gems.device)
+    mean = torch.randn(num_segments, C, dtype=torch.float32, device=flag_gems.device)
+    invstd = (
+        torch.rand(num_segments, C, dtype=torch.float32, device=flag_gems.device) + 0.1
+    )
+    running_mean = torch.randn(C, dtype=torch.float32, device=flag_gems.device)
+    running_var = torch.rand(C, dtype=torch.float32, device=flag_gems.device) + 0.1
+    # Ranks of different sizes, as after all_gather of the per-rank counts.
+    counts = (
+        torch.arange(1, num_segments + 1, dtype=torch.float32, device=flag_gems.device)
+        * 100
+    )
+    # The call below updates the running statistics in place.
+    ref_mean, ref_invstd, ref_counts = (
+        t.cpu().double() for t in (mean, invstd, counts)
+    )
+    ref_running_mean, ref_running_var = (
+        t.cpu().double() for t in (running_mean, running_var)
+    )
+    ref_out = _combined_stats_with_counts(ref_mean, ref_invstd, ref_counts, 1e-5)
+    ref_running_mean, ref_running_var = _running_stats(
+        ref_mean,
+        ref_invstd,
+        ref_counts,
+        ref_running_mean,
+        ref_running_var,
+        1e-5,
+    )
+
+    res_out = flag_gems.batch_norm_gather_stats_with_counts(
+        input_t, mean, invstd, running_mean, running_var, 0.1, 1e-5, counts
+    )
+
+    for ref_val, res_val in zip(ref_out, res_out):
+        utils.gems_assert_close(res_val, ref_val, torch.float32)
+    utils.gems_assert_close(running_mean, ref_running_mean, torch.float32)
+    utils.gems_assert_close(running_var, ref_running_var, torch.float32)

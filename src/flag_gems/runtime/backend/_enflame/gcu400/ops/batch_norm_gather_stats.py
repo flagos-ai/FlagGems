@@ -41,6 +41,7 @@ def batch_norm_gather_stats_kernel(
     C: tl.constexpr,
     momentum,
     eps,
+    count,
     has_running_mean: tl.constexpr,
     BLOCK_SEGMENTS: tl.constexpr,
 ):
@@ -91,7 +92,10 @@ def batch_norm_gather_stats_kernel(
         tl.store(running_mean_ptr + c, new_rm)
 
         old_rv = tl.load(running_var_ptr + c).to(tl.float32)
-        new_rv = (1.0 - momentum) * old_rv + momentum * global_var
+        # invstd keeps the population variance; the running variance is unbiased.
+        # The product is widened to float32: 64 ranks of 2 ** 25 samples do not fit in int32.
+        n = count * 1.0 * num_segments
+        new_rv = (1.0 - momentum) * old_rv + momentum * global_var * n / (n - 1)
         tl.store(running_var_ptr + c, new_rv)
 
 
@@ -108,6 +112,7 @@ def batch_norm_gather_stats_tiled_kernel(
     C: tl.constexpr,
     momentum,
     eps,
+    count,
     has_running_mean: tl.constexpr,
     BLOCK_SEGMENTS: tl.constexpr,
     BLOCK_C: tl.constexpr,
@@ -152,7 +157,10 @@ def batch_norm_gather_stats_tiled_kernel(
         tl.store(running_mean_ptr + c_off, new_rm, mask=c_mask)
 
         old_rv = tl.load(running_var_ptr + c_off, mask=c_mask, other=0.0).to(tl.float32)
-        new_rv = (1.0 - momentum) * old_rv + momentum * global_var
+        # invstd keeps the population variance; the running variance is unbiased.
+        # The product is widened to float32: 64 ranks of 2 ** 25 samples do not fit in int32.
+        n = count * 1.0 * num_segments
+        new_rv = (1.0 - momentum) * old_rv + momentum * global_var * n / (n - 1)
         tl.store(running_var_ptr + c_off, new_rv, mask=c_mask)
 
 
@@ -201,6 +209,7 @@ def batch_norm_gather_stats(
                 C=C,
                 momentum=momentum,
                 eps=eps,
+                count=count,
                 has_running_mean=has_running_mean,
                 BLOCK_SEGMENTS=BLOCK_SEGMENTS,
                 num_warps=1,
@@ -220,6 +229,7 @@ def batch_norm_gather_stats(
                 C=C,
                 momentum=momentum,
                 eps=eps,
+                count=count,
                 has_running_mean=has_running_mean,
                 BLOCK_SEGMENTS=BLOCK_SEGMENTS,
                 BLOCK_C=BLOCK_C,

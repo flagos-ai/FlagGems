@@ -23,6 +23,7 @@ from torch import Tensor
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
+from flag_gems.utils.batch_norm_count import batch_norm_count_total
 
 logger = logging.getLogger(__name__)
 
@@ -255,7 +256,7 @@ def batch_norm_backward_elemt(
         weight: Weight per channel (C,) or None
         sum_dy: Sum of grad_out per channel (C,)
         sum_dy_xmu: Sum of grad_out * (input - mean) per channel (C,)
-        count: Number of elements per channel (scalar tensor)
+        count: Number of elements per rank behind sum_dy and sum_dy_xmu
 
     Returns:
         grad_input: Gradient w.r.t. input (N, C, *)
@@ -291,6 +292,9 @@ def batch_norm_backward_elemt(
 
     # Allocate output
     grad_input = torch.empty_like(input)
+
+    # The kernels read one count; SyncBatchNorm passes one per rank.
+    count = batch_norm_count_total(count)
 
     with torch_device_fn.device(input.device):
         if spatial_size >= _LARGE_SPATIAL:
