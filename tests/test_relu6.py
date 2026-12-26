@@ -19,6 +19,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 
 @pytest.mark.relu6
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
@@ -31,3 +33,50 @@ def test_relu6(shape, dtype):
     res_out = flag_gems.relu6(res_inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.relu6_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_relu6_inplace_non_contiguous(dtype):
+    if not IS_KUNLUNXIN:
+        pytest.skip("kunlunxin-only non-contiguous relu6_ regression")
+    base = torch.tensor(
+        [-5.0, 10.0, 2.0, -3.0, 9.0, 4.0, 7.0, -1.0, 0.0, 8.0, 1.0, 5.0],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    ref_base = utils.to_reference(base.clone(), True)
+    ref_out = torch.ops.aten.relu6_(ref_base[::2])
+
+    res_view = base[::2]
+    res_out = flag_gems.relu6_(res_view)
+
+    assert res_out is res_view
+    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_close(base, ref_base, dtype)
+
+
+@pytest.mark.relu6
+@pytest.mark.relu6_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_relu6_nan_propagation(dtype):
+    values = [-2.0, 0.0, 2.0, 6.0, 7.0, float("inf"), float("-inf"), float("nan")]
+    inp = torch.tensor(values, dtype=dtype, device=flag_gems.device)
+    if IS_KUNLUNXIN:
+        ref_inp = utils.to_reference(inp.cpu(), True)
+    else:
+        ref_inp = utils.to_reference(inp, True)
+    ref_out = torch.nn.functional.relu6(ref_inp)
+
+    if IS_KUNLUNXIN:
+        res_out = flag_gems.relu6(inp)
+        utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+        assert torch.isnan(res_out.cpu()[-1]).item()
+
+        inp_inplace = inp.clone()
+        res_inplace = flag_gems.relu6_(inp_inplace)
+        assert res_inplace is inp_inplace
+        utils.gems_assert_close(res_inplace, ref_out, dtype, equal_nan=True)
+        assert torch.isnan(res_inplace.cpu()[-1]).item()
+    else:
+        pytest.skip("NaN propagation is only verified by the kunlunxin override")
