@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
+from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 
@@ -19,20 +20,25 @@ from .mm_w8a8_fp8 import _HAS_WS, _launch_prepared, mm_w8a8_fp8_out
 logger = logging.getLogger(__name__)
 
 
-def _has_validated_tme_compiler(*, ws=False):
-    # These builds passed repeated Graph replay with the runtime K-partition
-    # loop below. Unknown builds use masked loads until independently validated.
+def _has_validated_compiler(*, ws=False, small_grid=False, mp31=False):
+    # Restrict each fast path to builds tested with changing-input graph replay.
+    # Older builds retain their existing descriptor and warp-specialized paths.
+    packed = ("0.7.1.dev20261222", "0.7.1.dev20261224")
+    if small_grid:
+        packed += ("0.7.1.dev20261221",)
     pins = {
-        "flagtree": "0.7.0+mthreads3.6",
-        "flagtree-mthreads-musa5.3.0": "0.7.1.dev20261207",
+        "flagtree": ("0.7.0+mthreads3.6",),
+        "flagtree-mthreads-musa5.3.0": (
+            packed if small_grid or mp31 else ("0.7.1.dev20261207",)
+        ),
     }
-    for name, wanted in pins.items():
-        if ws and name == "flagtree":
+    for name, versions in pins.items():
+        if (ws or small_grid or mp31) and name == "flagtree":
             continue
         try:
             dist = distribution(name)
             if (
-                dist.version == wanted
+                dist.version in versions
                 and triton.__version__ == "3.6.0"
                 and Path(dist.locate_file("triton/__init__.py")).resolve()
                 == Path(triton.__file__).resolve()
@@ -43,11 +49,15 @@ def _has_validated_tme_compiler(*, ws=False):
     return False
 
 
-_VALIDATED_TME_COMPILER = _has_validated_tme_compiler()
-_HAS_CHANNEL_WS = _HAS_WS and _has_validated_tme_compiler(ws=True)
+_VALIDATED_TME_COMPILER = _has_validated_compiler()
+_SMALL_GRID_TME = _has_validated_compiler(small_grid=True)
+_MP31_FAST_PATHS = _has_validated_compiler(mp31=True)
+_HAS_CHANNEL_WS = _HAS_WS and _has_validated_compiler(ws=True)
+
+if _HAS_CHANNEL_WS or _MP31_FAST_PATHS:
+    import triton.experimental.tle.language as tle
 
 if _HAS_CHANNEL_WS:
-    import triton.experimental.tle.language as tle
 
     @triton.jit
     def _index(
@@ -259,6 +269,269 @@ def _channel_bmm_kernel(
     tl.store(ptr, acc, (rm[:, None] < M) & (rn[None, :] < N))
 
 
+@lru_cache(maxsize=32)
+def _is_mp31(device):
+    # The key is the tensor's concrete device, never the current device.
+    return torch.musa.get_device_capability(device) == (3, 1)
+
+
+@libentry()
+@triton.jit
+def _packed_channel_kernel(
+    A,
+    B,
+    SA,
+    SB,
+    C,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    SA_ROW: tl.constexpr,
+    SB_COL: tl.constexpr,
+):
+    # The MUSA descriptor launcher expands every argument on every call.
+    # For a single packed batch the only variable strides belong to the scales.
+    pid = tl.program_id(0)
+    grid_m = tl.cdiv(M, 32)
+    pm, pn = pid % grid_m, pid // grid_m
+    rm = pm * 32 + tl.arange(0, 32)
+    rn = pn * 64 + tl.arange(0, 64)
+    acc = tl.zeros((32, 64), dtype=tl.float32)
+    blocks = tl.cdiv(K, 256)
+    start = tl.program_id(1) * blocks
+    for block in tl.range(start, tl.minimum(start + blocks, blocks)):
+        a = tl.load_tensor_descriptor(A, [pm * 32, block * 256])
+        bt = tl.load_tensor_descriptor(B, [pn * 64, block * 256])
+        acc = tl.dot(a, tl.trans(bt), acc)
+    sa = tl.load(SA + rm * SA_ROW, rm < M, 0.0)
+    sb = tl.load(SB + rn * SB_COL, rn < N, 0.0)
+    acc = acc * sa[:, None] * sb[None, :]
+    ptr = C + rm[:, None] * N + rn[None, :]
+    tl.store(ptr, acc, (rm[:, None] < M) & (rn[None, :] < N))
+
+
+if _MP31_FAST_PATHS:
+
+    @libentry()
+    @triton.jit
+    def _panel_gemv_kernel(A, B, SA, SB, C):
+        # Each physical K row is a 16 x 256 view. One CTA loads a
+        # single activation and four weight rows without repacking.
+        PANELS: tl.constexpr = 16
+        WIDTH: tl.constexpr = 256
+        ROWS: tl.constexpr = 4 * PANELS
+        first = tl.program_id(0) * 4
+        b = tle.gpu.alloc(
+            (1, ROWS, WIDTH), B.dtype, scope=tle.gpu.smem, nv_mma_shared_layout=True
+        )
+        a = tle.gpu.alloc(
+            (1, PANELS, WIDTH), A.dtype, scope=tle.gpu.smem, nv_mma_shared_layout=True
+        )
+        rb = tle.gpu.alloc_barriers(
+            1, arrive_count=1, init=tle.gpu.PENDING, expect_bytes=ROWS * WIDTH
+        )
+        ra = tle.gpu.alloc_barriers(
+            1, arrive_count=1, init=tle.gpu.PENDING, expect_bytes=PANELS * WIDTH
+        )
+        # A weight tile is consumed once in this CTA. Hint reuse across
+        # decoding steps only in the outer cache. Both copies run every call.
+        policy: tl.constexpr = tle.gpu.mthreads.TMECachePolicy(
+            inner="none", outer="persist"
+        )
+        tle.gpu.copy(
+            B,
+            b.slot(0),
+            (ROWS, WIDTH),
+            (first * PANELS, 0),
+            barrier=rb[0],
+            cache_policy=policy,
+        )
+        tle.gpu.copy(A, a.slot(0), (PANELS, WIDTH), (0, 0), barrier=ra[0])
+        cols = first + tl.arange(0, 4)
+        scale = tl.load(SA)
+        scales = tl.load(SB + cols)
+        tle.gpu.barrier_wait(rb[0], phaseIdx=0)
+        tle.gpu.barrier_wait(ra[0], phaseIdx=0)
+        acc = tle.gpu.wgmma(
+            b.slot(0), a.slot(0), tl.zeros((ROWS, PANELS), tl.float32), trans_b=True
+        )
+        acc = tle.gpu.wgmma_wait(0, acc)
+        # Only matching K panels contribute. A single flat gather picks
+        # diagonals from four 16 x 16 products before the FP32 reduction.
+        row = tl.arange(0, ROWS)
+        diag = tl.gather(
+            tl.reshape(acc, (ROWS * PANELS,)), row * PANELS + row % PANELS, axis=0
+        )
+        terms = tl.reshape(diag, (4, PANELS))
+        dots = tl.sum(terms, axis=1)
+
+        # A zero panel can hide terms lost inside SQMMA even when the
+        # final dot is nonzero. Widen the cancellation test for sparse,
+        # small or high-magnitude panels. These cutoffs are empirical.
+        mag = tl.abs(terms)
+        mass = tl.sum(mag, axis=1)
+        risk = (mass >= 512.0) | (mass < 96.0) | (tl.min(mag, axis=1) == 0.0)
+        threshold = tl.where(risk, mass / 128.0 + 4.0, mass / 1048576.0)
+        # NaN dots fail this comparison and propagate to the output.
+        recompute = tl.abs(dots) <= threshold
+        lane = tl.arange(0, 4)
+        pending = tl.sum(tl.where(recompute, 1 << lane, 0), 0)
+        # All warps revisit the same exceptional column in shared memory.
+        # E4M3 products are multiples of 2**-18. The scaled 4096-term
+        # sum of finite products fits in 48 magnitude bits.
+        while pending != 0:
+            col = tl.max(tl.where((pending & (1 << lane)) != 0, lane, 0), 0)
+            exact = tl.zeros((2048,), tl.int64)
+            for half in tl.static_range(2):
+                k = tl.arange(0, 2048) + half * 2048
+                x = tl.load(tle.gpu.local_ptr(a.slot(0), (k // WIDTH, k % WIDTH)))
+                y = tl.load(
+                    tle.gpu.local_ptr(b.slot(0), (col * PANELS + k // WIDTH, k % WIDTH))
+                )
+                prod = x.to(tl.float16).to(tl.float32) * y.to(tl.float16).to(tl.float32)
+                exact += (prod * 262144.0).to(tl.int64)
+            fixed = tl.sum(exact, axis=0).to(tl.float32) * (1.0 / 262144.0)
+            dots = tl.where(lane == col, fixed, dots)
+            pending = pending ^ (1 << col)
+        tl.store(C + cols, dots * scale * scales)
+
+
+@lru_cache(maxsize=128)
+def _panel_map(device, address, rows, tile):
+    # TME takes an immutable map by value. The key describes the live input
+    # address and full layout on this device, without retaining any tensor.
+    # E4M3 uses the unsigned byte format (1), one byte per element, zero fill.
+    encode = triton.runtime.driver.active.utils.fill_tme_descriptor
+    desc = encode(address, [rows, 256], [tile, 256], 1, 1, 0)
+    return desc, rows, 256, 256, 1
+
+
+_PANEL_LAUNCHES = {}
+
+
+def _can_launch_panel(launcher):
+    # Only use the expanded ABI of the two validated MP31 builds. Keep
+    # Triton's wrapper for debugging, scratch storage and other signatures.
+    return (
+        getattr(launcher, "global_scratch_size", None) == 0
+        and not getattr(launcher, "_debug_enabled", True)
+        and getattr(launcher, "_signature_types", None)
+        == [
+            "tensordesc<fp8e4nv[16, 256]>",
+            "tensordesc<fp8e4nv[64, 256]>",
+            "*fp32",
+            "*fp32",
+            "*bf16",
+        ]
+        and getattr(launcher, "_tensordesc_meta", None)
+        == [
+            {"block_size": [16, 256], "elem_bits": 8},
+            {"block_size": [64, 256], "elem_bits": 8},
+        ]
+        and callable(getattr(launcher, "launch", None))
+        and callable(
+            getattr(triton.runtime.driver.active.utils, "fill_tme_descriptor", None)
+        )
+    )
+
+
+def _launch_panel(a, b, sa, sb, out, n):
+    kernel = _panel_gemv_kernel
+    device = a.device
+    grid = n // 4
+    key = (device, n, sa.data_ptr() % 16, sb.data_ptr() % 16, out.data_ptr() % 16)
+    if not kernel.kernel_cache[device.index]:
+        _PANEL_LAUNCHES.clear()
+    compiled = _PANEL_LAUNCHES.get(key)
+    if compiled is not None:
+        rt = triton.knobs.runtime
+        # Let the normal launch build metadata for tracing/profiling hooks.
+        hooks = (rt.launch_enter_hook, rt.launch_exit_hook)
+        if all(h is None or getattr(h, "calls", None) == [] for h in hooks):
+            stream = triton.runtime.driver.active.get_current_stream(device.index)
+            aa = _panel_map(device, a.data_ptr(), 16, 16)
+            bb = _panel_map(device, b.data_ptr(), n * 16, 64)
+            compiled.run.launch(
+                grid,
+                1,
+                1,
+                stream,
+                compiled.function,
+                compiled.packed_metadata,
+                None,
+                None,
+                None,
+                *aa,
+                *bb,
+                sa,
+                sb,
+                out,
+            )
+            return
+
+    aa = TensorDescriptor(a, [16, 256], [256, 1], [16, 256])
+    bb = TensorDescriptor(b, [n * 16, 256], [256, 1], [64, 256])
+    compiled, _ = kernel[(grid,)](
+        aa, bb, sa, sb, out, num_warps=4, num_stages=1, llc_options="-mtgpu-opt-level=1"
+    )
+    if _can_launch_panel(compiled.run):
+        if len(_PANEL_LAUNCHES) >= 128:
+            _PANEL_LAUNCHES.clear()
+        _PANEL_LAUNCHES[key] = compiled
+
+
+@libentry()
+@triton.jit
+def _row_channel_gemv_kernel(A, B, SA, SB, C, N: tl.constexpr):
+    # Row-major B cannot use the packed panel loads. Keep coalesced
+    # column loads and accumulate E4M3 products on their exact lattice.
+    cols = tl.program_id(0) * 8 + tl.arange(0, 8)
+    rk = tl.arange(0, 256)
+    total = tl.zeros((256, 8), tl.int64)
+    invalid = tl.full((256, 8), False, tl.int1)
+    for i in range(16):
+        k = i * 256 + rk
+        x = tl.load(A + k).to(tl.float16).to(tl.float32)
+        y = tl.load(B + k[:, None] * N + cols[None, :], cols[None, :] < N, 0.0)
+        prod = x[:, None] * y.to(tl.float16).to(tl.float32)
+        invalid = invalid | (prod != prod)
+        total += (tl.where(prod == prod, prod, 0.0) * 262144.0).to(tl.int64)
+    value = tl.sum(total, 0).to(tl.float32) * (1.0 / 262144.0)
+    value = tl.where(tl.max(invalid.to(tl.int32), 0) != 0, float("nan"), value)
+    scale = tl.load(SB + cols, cols < N, 0.0)
+    tl.store(C + cols, value * tl.load(SA) * scale, cols < N)
+
+
+@libentry()
+@triton.jit
+def _channel_gemv_kernel(
+    A,
+    B,
+    SA,
+    SB,
+    C,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    tl.static_assert(N % BLOCK_N == 0 and K % BLOCK_K == 0)
+    cols = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    rk = tl.arange(0, BLOCK_K)
+    acc = tl.zeros((BLOCK_N, BLOCK_K), tl.float32)
+    for i in tl.static_range(0, K // BLOCK_K):
+        k = i * BLOCK_K + rk
+        x = tl.load(A + k)
+        y = tl.load(B + cols[:, None] * K + k[None, :])
+        # Broadcast before widening for vectorized conversion on MUSA.
+        # All E4M3 values fit FP16. Multiply and accumulate in FP32.
+        acc += x[None, :].to(tl.float16).to(tl.float32) * y.to(tl.float16).to(
+            tl.float32
+        )
+    value = tl.sum(acc, axis=1)
+    tl.store(C + cols, value * tl.load(SA) * tl.load(SB + cols))
+
+
 def _requires_wide_offsets(*tensors):
     return any(
         sum((size - 1) * stride for size, stride in zip(t.shape, t.stride())) >= 2**31
@@ -313,10 +586,17 @@ def _launch_channel_bmm(a, b, sa, sb, out):
         bn = 128 if n >= 128 else 64
         bk, stages = 128, (2 if k >= 256 else 1)
         warps = 4
+    small_grid = (
+        batch == 1
+        and 96 < m <= 128
+        and 512 <= n <= 1024
+        and 2048 <= k <= 4096
+        and out.dtype == torch.bfloat16
+    )
     # Limit TME to validated packed inputs. Padded pitches and strided outputs
     # retain a native masked FP8 dot with their explicit tensor strides.
     descriptor = (
-        _VALIDATED_TME_COMPILER
+        (_VALIDATED_TME_COMPILER or (small_grid and _SMALL_GRID_TME))
         and a.dtype == torch.float8_e4m3fn
         and batch * m < 2**31
         and batch * n < 2**31
@@ -366,14 +646,7 @@ def _launch_channel_bmm(a, b, sa, sb, out):
         )
         return out
     # Double the CTA count and overlap the long K loop on small, packed grids.
-    small_grid = (
-        descriptor
-        and batch == 1
-        and 96 < m <= 128
-        and 512 <= n <= 1024
-        and 2048 <= k <= 4096
-        and out.dtype == torch.bfloat16
-    )
+    small_grid = descriptor and small_grid
     if small_grid:
         bm, stages = 32, 4
     # Split small channel matrices across more CTAs and consume K in one
@@ -404,7 +677,31 @@ def _launch_channel_bmm(a, b, sa, sb, out):
         wide_offsets = last_scale >= 2**31
     else:
         wide_offsets = _requires_wide_offsets(a, b, sa, sb, out)
+    # MP31 issues each uniform descriptor load from one warp. This path
+    # only handles a single contiguous output whose offsets fit in int32.
+    # Retain the original scheduler on narrower, underfilled grids.
+    single_batch = (
+        small_grid
+        and n >= 768
+        and _MP31_FAST_PATHS
+        and not wide_offsets
+        and _is_mp31(a.device)
+    )
     grid = (triton.cdiv(m, bm) * triton.cdiv(n, bn), 1, batch)
+    if single_batch:
+        _launch_prepared(
+            _packed_channel_kernel,
+            grid,
+            (aa, bb, sa, sb, out, m, n, k, sa.stride(1), sb.stride(2)),
+            dict(
+                num_warps=warps,
+                num_stages=stages,
+                enable_backend_opt=True,
+                tme_issue_warp=True,
+            ),
+            tensors=5,
+        )
+        return out
     args = (
         aa,
         bb,
@@ -475,6 +772,50 @@ def bmm_w8a8_fp8(
             raise ValueError("Channel scales must be FP32 tensors on the input device")
     if out.dtype != out_dtype:
         raise ValueError("out_dtype must match out.dtype")
+    # The single-row kernels handle packed NT and contiguous K x N weights.
+    if (
+        _MP31_FAST_PATHS
+        and batch == rows == 1
+        and reduction == 4096
+        and 768 <= columns <= 1536
+        and columns % 4 == 0
+        and A.dtype == B.dtype == torch.float8_e4m3fn
+        and out_dtype == torch.bfloat16
+        and A.is_contiguous()
+        and (
+            B.stride() == (columns * reduction, 1, reduction)
+            or (B.is_contiguous() and _is_mp31(A.device))
+        )
+        and B_scale.stride(2) == 1
+        and out.is_contiguous()
+        and A.data_ptr() % 16 == B.data_ptr() % 16 == 0
+    ):
+        with torch_device_fn.device(A.device):
+            if B.is_contiguous():
+                _launch_prepared(
+                    _row_channel_gemv_kernel,
+                    (triton.cdiv(columns, 8),),
+                    (A, B, A_scale, B_scale, out, columns),
+                    dict(
+                        num_warps=8,
+                        num_stages=1,
+                        llc_options="-mtgpu-opt-level=1",
+                        enable_fp8_burst2=True,
+                    ),
+                    tensors=5,
+                )
+                return out
+            if _is_mp31(A.device):
+                _launch_panel(A, B, A_scale, B_scale, out, columns)
+                return out
+            _launch_prepared(
+                _channel_gemv_kernel,
+                (columns // 4,),
+                (A, B, A_scale, B_scale, out, columns, reduction, 4, 1024),
+                dict(num_warps=8, num_stages=1),
+                tensors=5,
+            )
+        return out
     if _supports_channel_kernel(A, B, A_scale, B_scale, out):
         # BMM owns its dispatch and batching; standalone MM retains its policy.
         with torch_device_fn.device(A.device):

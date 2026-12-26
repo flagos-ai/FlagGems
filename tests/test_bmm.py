@@ -269,6 +269,54 @@ def test_bmm_w8a8_fp8(batch, M, N, K, channel_wise, use_out, column_major):
 
 
 @pytest.mark.bmm_w8a8_fp8
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA FP8 panel GEMV")
+@pytest.mark.parametrize("column_major", [True, False])
+def test_bmm_w8a8_fp8_channel_panel_cancellation(column_major):
+    backend = inspect.getmodule(flag_gems.bmm_w8a8_fp8)
+    if not getattr(
+        backend, "_MP31_FAST_PATHS", False
+    ) or torch.musa.get_device_capability(flag_gems.device) != (3, 1):
+        pytest.skip("Requires the MP31 panel kernel")
+
+    # The first panel loses two small products when the large terms cancel.
+    # The second panel keeps the final dot nonzero, masking that cancellation.
+    n, k = 772, 4096
+    a = torch.zeros((2, 1, k))
+    b = torch.zeros((2, n, k))
+    a[:, :, :4] = torch.tensor([448.0, 0.0625, 448.0, 0.0625])
+    b[:, :, :4] = torch.tensor([448.0, 0.0625, -448.0, 0.0625])
+    a[0, 0, 256] = 0.25
+    b[0, :, 256] = 0.25
+    b[:, 1::4, 256] = 0
+    # Larger opposing panels also leave a nonzero residual. In the second
+    # pair of inputs this gives (1/128 + 2.03125 - 2) * 4 = 0.15625.
+    a[1, 0, 256] = 1.25
+    a[1, 0, 512] = 1
+    b[1, 0::4, 256] = 1.625
+    b[1, 0::4, 512] = -2
+    a[1, 0, 768] = a[1, 0, 1024] = 1
+    b[1, 1::4, 768] = 128
+    b[1, 1::4, 1024] = -128
+    b[:, 2::4] = 0
+    b[:, 3::4, 0] = float("nan")
+    a = a.to(torch.float8_e4m3fn).to(flag_gems.device)
+    b = b.to(torch.float8_e4m3fn).to(flag_gems.device).transpose(1, 2)
+    if not column_major:
+        b = b.contiguous()
+    sa = torch.full((1, 1, 1), 2.0, device=a.device)
+    sb = torch.full((1, 1, n), 2.0, device=a.device)
+
+    # Change each input address separately without changing shape or layout.
+    for i, j in ((0, 0), (0, 1), (1, 1), (0, 0)):
+        x, w = a[i : i + 1], b[j : j + 1]
+        actual = flag_gems.bmm_w8a8_fp8(x, w, sa, sb, block_size=(1, 1, k))
+        expected = (torch.bmm(x.cpu().double(), w.cpu().double()) * 4).bfloat16()
+        torch.testing.assert_close(
+            actual.cpu(), expected, rtol=0, atol=0, equal_nan=True
+        )
+
+
+@pytest.mark.bmm_w8a8_fp8
 @pytest.mark.skipif(
     flag_gems.vendor_name != "mthreads",
     reason="MUSA channel-wise FP8 Graph regression",
@@ -282,6 +330,10 @@ def test_bmm_w8a8_fp8(batch, M, N, K, channel_wise, use_out, column_major):
         (1, 8, 1024, 4096),
         (1, 16, 1024, 4096),
         (3, 64, 1024, 4096),
+        (1, 1, 768, 4096),
+        (1, 1, 1024, 4096),
+        (1, 1, 1536, 4096),
+        (1, 1, 1792, 4096),
         (1, 128, 1024, 4096),
         (1, 200, 1024, 4096),
         (1, 64, 1024, 8192),
