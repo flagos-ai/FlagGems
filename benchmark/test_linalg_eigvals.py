@@ -19,6 +19,45 @@ import flag_gems
 
 from . import base
 
+_NATIVE_EIGVALS_AVAILABLE = None
+
+
+def _native_eigvals_available():
+    """Whether the installed ATen ships a device eigvals kernel.
+
+    The FlagGems eigvals entries delegate to the native kernel; some builds
+    register the dispatcher entry without a MAGMA/cuSOLVER implementation
+    (MACA raises "requires compiling PyTorch with MAGMA"). Probe the call
+    once so such a build skips the benchmark, while a host that can run it
+    keeps the full coverage.
+    """
+    global _NATIVE_EIGVALS_AVAILABLE
+    if _NATIVE_EIGVALS_AVAILABLE is None:
+        try:
+            torch.ops.aten._linalg_eigvals.default(
+                torch.zeros((3, 3), device=flag_gems.device)
+            )
+        except (RuntimeError, NotImplementedError) as exc:
+            _NATIVE_EIGVALS_AVAILABLE = not any(
+                marker in str(exc)
+                for marker in (
+                    "requires compiling PyTorch with MAGMA",
+                    "requires compiling PyTorch with cuSOLVER",
+                )
+            )
+        else:
+            _NATIVE_EIGVALS_AVAILABLE = True
+    return _NATIVE_EIGVALS_AVAILABLE
+
+
+@pytest.fixture(autouse=True)
+def _require_native_eigvals():
+    if not _native_eigvals_available():
+        pytest.skip(
+            "aten::_linalg_eigvals has no native MAGMA/cuSOLVER kernel on this "
+            "build; there is no baseline or candidate eigvals kernel"
+        )
+
 
 class LinalgEigvalsBenchmark(base.Benchmark):
     def set_shapes(self, shape_file_path=None):

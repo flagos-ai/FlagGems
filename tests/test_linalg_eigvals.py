@@ -20,6 +20,46 @@ import flag_gems
 from . import accuracy_utils as utils
 from .accuracy_utils import _SKIP_FP64
 
+_NATIVE_EIGVALS_AVAILABLE = None
+
+
+def _native_eigvals_available():
+    """Whether the installed ATen ships a device eigvals kernel.
+
+    The FlagGems eigvals entries delegate to the native kernel; some builds
+    register the dispatcher entry without a MAGMA/cuSOLVER implementation
+    (MACA raises "requires compiling PyTorch with MAGMA"). Probe the call
+    once so such a build skips the module, while a host that can run it keeps
+    the full coverage.
+    """
+    global _NATIVE_EIGVALS_AVAILABLE
+    if _NATIVE_EIGVALS_AVAILABLE is None:
+        try:
+            torch.ops.aten._linalg_eigvals.default(
+                torch.zeros((3, 3), device=flag_gems.device)
+            )
+        except (RuntimeError, NotImplementedError) as exc:
+            _NATIVE_EIGVALS_AVAILABLE = not any(
+                marker in str(exc)
+                for marker in (
+                    "requires compiling PyTorch with MAGMA",
+                    "requires compiling PyTorch with cuSOLVER",
+                )
+            )
+        else:
+            _NATIVE_EIGVALS_AVAILABLE = True
+    return _NATIVE_EIGVALS_AVAILABLE
+
+
+@pytest.fixture(autouse=True)
+def _require_native_eigvals():
+    if not _native_eigvals_available():
+        pytest.skip(
+            "aten::_linalg_eigvals has no native MAGMA/cuSOLVER kernel on this "
+            "build; the FlagGems eigvals entries delegate to it"
+        )
+
+
 # Eigenvalue decomposition needs a square matrix. The native CUDA kernel
 # accepts float32/complex64/complex128 (float64 upcasts to complex128).
 EIGVALS_SHAPES = [(2, 2), (3, 3), (5, 5), (10, 10), (20, 20)]
