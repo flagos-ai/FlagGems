@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.contiguous import contiguous
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -148,6 +149,8 @@ def _pad_circular(x: torch.Tensor, pad):
     in_shape = list(x.shape)
     out_shape = list(in_shape)
     pad_left = [0] * ndim
+    crop = [slice(None)] * ndim
+    cropped = False
     for i in range(npad):
         d = ndim - 1 - i
         pl = int(pad[2 * i])
@@ -158,11 +161,20 @@ def _pad_circular(x: torch.Tensor, pad):
                 "negative padding removed the whole dimension "
                 f"{d}: input {in_shape[d]} pad ({pl}, {pr})"
             )
-        # circular padding wraps at most once; guard the invariant the kernel relies on
-        if pl > in_shape[d] or pr > in_shape[d]:
+        # A negative side crops the input first, as ATen does; the wrap then runs
+        # inside the kept interval, of which the positive sides must not ask more
+        # than one turn.
+        kept = in_shape[d] + min(pl, 0) + min(pr, 0)
+        if max(pl, 0) > kept or max(pr, 0) > kept:
             raise ValueError("Padding value causes wrapping around more than once.")
+        if kept != in_shape[d]:
+            crop[d] = slice(max(-pl, 0), max(-pl, 0) + kept)
+            in_shape[d] = kept
+            cropped = True
         out_shape[d] = new_size
-        pad_left[d] = pl
+        pad_left[d] = max(pl, 0)
+    if cropped:
+        x = contiguous(x[tuple(crop)])
 
     out = torch.empty(out_shape, dtype=x.dtype, device=x.device)
     total = 1

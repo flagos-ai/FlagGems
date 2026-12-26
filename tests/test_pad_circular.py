@@ -30,13 +30,25 @@ SHAPE_PAD_CASES = [
     ((8, 64, 20), [5, 5]),
     # negative pad (crop) on last dim
     ((1, 10), [-2, -3]),
+    # A negative side crops first and the wrap runs inside the kept interval.
+    ((1, 5), [-1, 2]),
+    ((1, 5), [2, -1]),
+    ((1, 5), [3, -2]),
+    ((1, 5), [4, -1]),
+    ((2, 3, 8), [-3, 4]),
     # 2D pad (last two dims)
     ((2, 3, 8, 8), [1, 1, 1, 1]),
     ((4, 16, 32), [4, 4, 2, 2]),
     ((8, 6, 20), [5, 5, 3, 3]),
+    ((1, 1, 5, 6), [-1, 2, 0, 3]),
     # 3D pad (last three dims)
     ((2, 4, 4, 4), [1, 1, 1, 1, 1, 1]),
     ((2, 3, 5, 6, 7), [2, 2, 1, 1, 3, 3]),
+    ((2, 4, 5, 6, 7), [-1, 1, 2, -1, -2, 2]),
+    # Only the last dimension is cropped: the rows of the cropped view are gapped.
+    ((8, 4096), [-16, 64]),
+    ((2, 3, 4, 50), [-7, 7, 0, 0]),
+    ((2, 3, 4, 50), [-7, 7, 0, 0, 0, 0]),
 ]
 
 
@@ -53,3 +65,17 @@ def test_pad_circular(shape, pad, dtype):
     res_out = flag_gems._pad_circular(inp, pad)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.pad_circular
+@pytest.mark.underscore_pad_circular
+@pytest.mark.parametrize(
+    "shape, pad",
+    # The pad is longer than the interval left after cropping.
+    [((1, 5), [5, -1]), ((1, 5), [-1, 5]), ((1, 1, 5, 6), [0, 0, -2, 4])],
+)
+def test_pad_circular_wrap_more_than_once(shape, pad):
+    inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+
+    with pytest.raises(ValueError, match="wrapping around more than once"):
+        flag_gems._pad_circular(inp, pad)
