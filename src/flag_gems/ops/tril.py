@@ -846,6 +846,10 @@ def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int):
             block_n=128,
             num_warps=4,
         )
+    # Pack several small matrices per program instead of masking most of
+    # a 16x64 tile for every matrix. Keep flat offsets within int32.
+    if M <= 8 and N <= 8 and batch >= 1024 and input_to_use.numel() < 2**31:
+        return _launch_flat(input_to_use, out, diagonal, block_size=512)
     if _use_tiny_batched_tile(M, N, batch):
         return _launch_tile(
             input_to_use,
