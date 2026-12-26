@@ -1086,6 +1086,7 @@ from .sin import sin, sin_
 from .sinc import sinc, sinc_, special_sinc
 from .sinh import sinh, sinh_  # noqa: F401
 from .slice_backward import slice_backward
+from .slice_copy import slice_copy, slice_copy_out  # noqa: F401
 from .slice_scatter import slice_scatter
 from .slow_conv_dilated2d import (  # noqa: F401
     slow_conv_dilated2d,
@@ -2467,6 +2468,8 @@ __all__ = [
     "sinc",
     "sinc_",
     "slice_backward",
+    "slice_copy",
+    "slice_copy_out",
     "slice_scatter",
     "slow_conv_dilated3d",
     "slow_conv_dilated3d_out",
