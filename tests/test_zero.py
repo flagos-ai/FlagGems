@@ -181,6 +181,31 @@ def test_zero_complex(shape, dtype):
 
 
 @pytest.mark.zero_
+@pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
+@pytest.mark.parametrize("view", ["cols", "step", "column", "conjugate"])
+def test_zero__complex_strided_view(dtype, view):
+    # A strided view takes the fill kernel, which has no complex dtype: the two
+    # real parts of the storage are filled through the strides.
+    act = torch.full((4, 8), 2 + 3j, dtype=dtype, device=flag_gems.device)
+    ref = utils.to_reference(act.clone())
+
+    if view == "cols":
+        act_view, ref_view = act[:, 3:], ref[:, 3:]
+    elif view == "step":
+        act_view, ref_view = act[:, ::2], ref[:, ::2]
+    elif view == "column":
+        act_view, ref_view = act[:, 5], ref[:, 5]
+    else:
+        act_view, ref_view = act.conj()[::2], ref.conj()[::2]
+    assert not act_view.is_contiguous()
+
+    ref_view.zero_()
+    flag_gems.zero_(act_view)
+
+    utils.gems_assert_equal(act, ref)
+
+
+@pytest.mark.zero_
 @utils._SKIP_COMPLEX
 @pytest.mark.parametrize("kind", ["singleton", "conj"])
 def test_zero__complex_dense_layouts(kind):

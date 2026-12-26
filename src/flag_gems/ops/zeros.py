@@ -146,7 +146,13 @@ def _zero_impl(x: torch.Tensor) -> torch.Tensor:
         # `zero_`.  At module scope this makes `import flag_gems` fail.
         from flag_gems.ops.fill import _fill_scalar_
 
-        _fill_scalar_(x, 0)
+        if x.dtype.is_complex:
+            # The fill kernel has no complex dtype. Each real part is a strided
+            # view of the same storage and writes where the complex element lies.
+            for part in (x.real, x.imag):
+                _fill_scalar_(part, 0)
+        else:
+            _fill_scalar_(x, 0)
         return x
     N = x.numel()
     if N == 0:
