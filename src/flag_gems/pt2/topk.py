@@ -27,7 +27,6 @@ import torch
 from flag_gems.ops.topk import _row_topk, _row_topk_grad
 from flag_gems.pt2.manifest import CompileKind, CompileOpSpec, register_compile_spec
 
-
 if hasattr(torch.library, "custom_op"):
 
     @torch.library.custom_op("flag_gems_pt2::topk_rows", mutates_args=())
