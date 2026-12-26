@@ -241,6 +241,9 @@ def test_ascend_fp64_tensor_clamp(which, inplace):
 def test_clamp_preserves_wide_values(dtype):
     if dtype == torch.float64 and flag_gems.vendor_name == "mthreads":
         pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    if dtype == torch.float64 and flag_gems.vendor_name == "kunlunxin":
+        if not utils.fp64_is_supported:
+            pytest.skip("Kunlunxin does not implement FP64 storage arithmetic")
     ref = torch.tensor([16777217, 16777219], dtype=dtype)
     inp = ref.to(flag_gems.device)
     low, high = 0, 2**30

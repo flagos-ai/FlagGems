@@ -31,7 +31,15 @@ pytestmark = [
     pytest.mark.clamp_tensor,
     pytest.mark.clamp_tensor_,
 ]
-DTYPES = utils.FLOAT_DTYPES + [torch.float64]
+DTYPES = utils.FLOAT_DTYPES + [
+    pytest.param(
+        torch.float64,
+        marks=pytest.mark.skipif(
+            flag_gems.vendor_name == "kunlunxin" and not utils.fp64_is_supported,
+            reason="KLX converts float64 input storage to float32",
+        ),
+    )
+]
 LAYOUTS = ["contiguous", "transpose", "offset_stride"]
 SCALAR_OPS = [
     "clamp",

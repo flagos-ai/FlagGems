@@ -109,9 +109,11 @@ def test_clamp_max_int8_overflow_scalar():
     # Values outside the dtype range are rejected before dispatch, matching
     # native "value cannot be converted to type int8_t without overflow".
     inp = torch.tensor([1, 2, 3], dtype=torch.int8, device=flag_gems.device)
-    if flag_gems.vendor_name == "enflame":
-        # torch_gcu's native clamp_max does not validate an integral scalar;
-        # only the FlagGems entry point raises the ATen error here.
+    if flag_gems.vendor_name in ("enflame", "kunlunxin"):
+        # torch_gcu / torch-xpu native clamp_max does not validate an integral
+        # scalar; only the FlagGems entry point raises the ATen error here.
+        # (Reproduced on P800 outside FlagGems dispatch: the native call
+        # returns instead of raising, so only the Gems contract is asserted.)
         with pytest.raises(RuntimeError):
             flag_gems.clamp_max(inp, 200)
         return
@@ -128,7 +130,7 @@ def test_clamp_max_int8_overflow_scalar():
 def test_clamp_max_uint8_overflow_scalar():
     # Negative scalars outside [-255, 255] are rejected for uint8 as well.
     inp = torch.tensor([1, 2, 3], dtype=torch.uint8, device=flag_gems.device)
-    if flag_gems.vendor_name == "enflame":
+    if flag_gems.vendor_name in ("enflame", "kunlunxin"):
         # Same native validation gap as the int8 case above.
         with pytest.raises(RuntimeError):
             flag_gems.clamp_max(inp, -256)
@@ -223,6 +225,16 @@ def test_clamp_max__value_ranges(shape, rng, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
+# torch_xpu's native scalar clamp_max / clamp_max_ returns the input unchanged
+# when the bound is NaN, while ATen CPU and torch_xpu's tensor overload
+# propagate NaN.  Compare the Gems scalar path against an independent CPU ATen
+# reference for KLX NaN scalar bounds.
+def _klx_nan_scalar_reference(ref_inp, max):
+    if flag_gems.vendor_name == "kunlunxin" and isinstance(max, float) and max != max:
+        return ref_inp.cpu()
+    return ref_inp
+
+
 # Scalar params sweep: bool, int boundaries, float boundaries incl. inf/nan.
 # The nan scalar is included now that the kernel propagates NaN like ATen
 # (propagate_nan=ALL); previously it was dropped because tl.minimum returned
@@ -262,7 +274,7 @@ def test_clamp_max_params(shape, max, dtype):
         if not -(2**15) <= max <= 2**15 - 1:
             pytest.skip("int64-range scalar overflows fp16 in ATen")
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _klx_nan_scalar_reference(utils.to_reference(inp), max)
 
     ref_out = torch.clamp_max(ref_inp, max)
     res_out = flag_gems.clamp_max(inp, max)
@@ -278,7 +290,7 @@ def test_clamp_max__params(shape, max, dtype):
         if not -(2**15) <= max <= 2**15 - 1:
             pytest.skip("int64-range scalar overflows fp16 in ATen")
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp.clone())
+    ref_inp = _klx_nan_scalar_reference(utils.to_reference(inp.clone()), max)
 
     ref_out = ref_inp.clamp_max_(max)
     res_out = flag_gems.clamp_max_(inp, max)
@@ -295,6 +307,72 @@ CLAMP_BROADCAST_CASES = [
     ((16, 128, 64, 60), (1, 1, 64, 60)),
     ((16, 128, 64, 60), (16, 1, 1, 1)),
 ]
+
+
+@pytest.mark.clamp_max
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin clamp_func_max_tensor NaN regression",
+)
+@pytest.mark.parametrize("other_shape", [(), (8,)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_clamp_max_tensor_nan_bound(other_shape, dtype):
+    inp = torch.randn((4, 8), dtype=dtype, device=flag_gems.device)
+    other = torch.full(other_shape, float("nan"), dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+    ref_other = utils.to_reference(other)
+    ref_out = torch.clamp_max(ref_inp, ref_other)
+    res_out = flag_gems.clamp_tensor(inp, mini=None, maxi=other)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+    ref_inplace = utils.to_reference(inp.clone())
+    ref_out_inplace = ref_inplace.clamp_max_(ref_other)
+    res_out_inplace = flag_gems.clamp_tensor_(inp.clone(), mini=None, maxi=other)
+    utils.gems_assert_close(res_out_inplace, ref_out_inplace, dtype, equal_nan=True)
+
+
+@pytest.mark.clamp_max
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin clamp_func_max_tensor NaN regression",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_clamp_max_tensor_nan_input(dtype):
+    inp = torch.randn((4, 8), dtype=dtype, device=flag_gems.device)
+    inp[0, 0] = float("nan")
+    other = torch.full((8,), 0.5, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+    ref_other = utils.to_reference(other)
+    ref_out = torch.clamp_max(ref_inp, ref_other)
+    res_out = flag_gems.clamp_tensor(inp, mini=None, maxi=other)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+    ref_inplace = utils.to_reference(inp.clone())
+    ref_out_inplace = ref_inplace.clamp_max_(ref_other)
+    res_out_inplace = flag_gems.clamp_tensor_(inp.clone(), mini=None, maxi=other)
+    utils.gems_assert_close(res_out_inplace, ref_out_inplace, dtype, equal_nan=True)
+
+
+@pytest.mark.clamp_max
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin clamp_func_max_tensor integral exactness regression",
+)
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_clamp_max_tensor_integral_exact(dtype):
+    inp = torch.tensor(
+        [16777217, -16777217, 0, 5], dtype=dtype, device=flag_gems.device
+    )
+    other = torch.tensor(
+        [16777220, -16777220, 1, 5], dtype=dtype, device=flag_gems.device
+    )
+    ref_inp = utils.to_reference(inp)
+    ref_other = utils.to_reference(other)
+    ref_out = torch.clamp_max(ref_inp, ref_other)
+    res_out = flag_gems.clamp_tensor(inp, mini=None, maxi=other)
+    utils.gems_assert_equal(res_out, ref_out)
+    ref_inplace = utils.to_reference(inp.clone())
+    ref_out_inplace = ref_inplace.clamp_max_(ref_other)
+    res_out_inplace = flag_gems.clamp_tensor_(inp.clone(), mini=None, maxi=other)
+    utils.gems_assert_equal(res_out_inplace, ref_out_inplace)
 
 
 @pytest.mark.clamp_max

@@ -21,6 +21,7 @@ from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from flag_gems.ops.div import _trunc_divide_scalars as trunc_div_scalars
 from flag_gems.utils import tl_extra_shim
+from flag_gems.utils.scalar_promotion import validate_inplace_cast
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
@@ -523,6 +524,8 @@ def true_divide_out(A, B, out):
 
 def true_divide_(A, B):
     logger.debug("GEMS_KUNLUNXIN TRUE_DIVIDE_")
+    if not A.dtype.is_floating_point and not A.dtype.is_complex:
+        validate_inplace_cast(A, B, kind="INT_TO_FLOAT")
     if A.is_complex():
         return _complex_true_divide(A, B, out=A)
     if isinstance(B, torch.Tensor):
@@ -626,7 +629,7 @@ def _half_floor_div(x, y):
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")], config=config_)
 @triton.jit
 def trunc_div_func(x, y):
-    return _trunc_q(div_rn(x, y))
+    return _trunc_q(div_rn(x.to(tl.float32), y.to(tl.float32)))
 
 
 @pointwise_dynamic(
@@ -669,10 +672,14 @@ def trunc_divide(A, B):
     # Integer types: use dedicated int kernels (Triton // is C-style truncation)
     if isinstance(A, torch.Tensor) and not A.is_floating_point():
         if isinstance(B, torch.Tensor):
-            return trunc_div_int_func(A, B)
+            if not B.is_floating_point():
+                return trunc_div_int_func(A, B)
+            return trunc_div_func(A, B)
         else:
             return trunc_div_int_func_tensor_scalar(A, B)
     if isinstance(B, torch.Tensor) and not B.is_floating_point():
+        if isinstance(A, torch.Tensor):
+            return trunc_div_func(A, B)
         return trunc_div_int_func_scalar_tensor(A, B)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         return trunc_div_func(A, B)
@@ -686,6 +693,8 @@ def trunc_divide(A, B):
 
 def trunc_divide_(A, B):
     logger.debug("GEMS_KUNLUNXIN TRUNC_DIVIDE_")
+    if not A.dtype.is_floating_point and not A.dtype.is_complex:
+        validate_inplace_cast(A, B, kind="DEFAULT")
     # Integer types: use dedicated int kernels (Triton // is C-style truncation)
     if not A.is_floating_point():
         if isinstance(B, torch.Tensor):
@@ -791,6 +800,8 @@ def floor_divide(A, B):
 
 def floor_divide_(A, B):
     logger.debug("GEMS_KUNLUNXIN FLOOR_DIVIDE_")
+    if not A.dtype.is_floating_point and not A.dtype.is_complex:
+        validate_inplace_cast(A, B, kind="DEFAULT")
     if isinstance(B, torch.Tensor):
         return floor_div_func_corrected(A, B, out0=A)
     else:

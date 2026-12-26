@@ -119,11 +119,16 @@ def test_clamp_max_backward_bound_rounds_to_dtype(dtype, max_value):
 def test_clamp_max_backward_empty(dtype):
     """A zero-element input returns an empty gradient instead of launching."""
     inp = torch.empty((0,), dtype=dtype, device=flag_gems.device).requires_grad_()
-    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    ref_inp = utils.to_reference(inp.detach())
     grad = torch.empty_like(inp)
+    ref_grad = utils.to_reference(grad)
+    if flag_gems.vendor_name == "kunlunxin":
+        # Native XPU clamp rejects empty tensors; keep the empty-gradient
+        # assertion using the same ATen operation on CPU as the reference.
+        ref_inp = ref_inp.cpu()
+        ref_grad = ref_grad.cpu()
+    ref_inp.requires_grad_()
 
     (dx,) = torch.autograd.grad(flag_gems.clamp_max(inp, 0.5), inp, grad)
-    (ref_dx,) = torch.autograd.grad(
-        torch.clamp_max(ref_inp, 0.5), ref_inp, utils.to_reference(grad)
-    )
+    (ref_dx,) = torch.autograd.grad(torch.clamp_max(ref_inp, 0.5), ref_inp, ref_grad)
     utils.gems_assert_close(dx, ref_dx, dtype)

@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.scalar_promotion import (
     FP8_STORAGE_DTYPES,
@@ -262,3 +263,19 @@ def clamp(A, mini=None, maxi=None):
 def clamp_(A, mini=None, maxi=None):
     logger.debug("GEMS CLAMP_")
     return _clamp_impl(A, mini, maxi, out=A)
+
+
+if runtime.device.vendor_name == "kunlunxin":
+    from _kunlunxin.utils.clamp_bounds import with_bounds_functions
+
+    (
+        clamp_func_tensor,
+        clamp_bound_tensor,
+        clamp_func,
+        clamp_bound_scalar,
+    ) = with_bounds_functions(
+        clamp_func_tensor,
+        clamp_bound_tensor,
+        clamp_func,
+        clamp_bound_scalar,
+    )

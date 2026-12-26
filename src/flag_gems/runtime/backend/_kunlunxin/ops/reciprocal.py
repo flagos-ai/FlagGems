@@ -14,6 +14,7 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
@@ -40,11 +41,35 @@ def reciprocal_func(x):
     return 1.0 / x.to(tl.float32)
 
 
+class ReciprocalFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A):
+        result = reciprocal_func(A)
+        ctx.save_for_backward(result)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if not ctx.needs_input_grad[0]:
+            return None
+        (result,) = ctx.saved_tensors
+        from flag_gems.ops.reciprocal import reciprocal_backward
+
+        return reciprocal_backward(grad_output, result)
+
+
 def reciprocal(A):
-    logger.debug("GEMS_KUNLUNXIN RECIPROCAL")
+    logger.debug("GEMS_KUNLUNXIN RECIPROCAL | GEMS RECIPROCAL")
+    if (
+        isinstance(A, torch.Tensor)
+        and A.requires_grad
+        and torch.is_grad_enabled()
+        and not A.is_complex()
+    ):
+        return ReciprocalFunction.apply(A)
     return reciprocal_func(A)
 
 
 def reciprocal_(A):
-    logger.debug("GEMS_KUNLUNXIN RECIPROCAL_")
+    logger.debug("GEMS_KUNLUNXIN RECIPROCAL_ | GEMS RECIPROCAL_")
     return reciprocal_func(A, out0=A)

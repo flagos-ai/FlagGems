@@ -142,6 +142,11 @@ def test_reciprocal_backward_single_kernel():
             "enflame GCU profiler reports no device kernel timings "
             "(device_time_total stays 0), so launch-count assertions are unverifiable"
         )
+    if flag_gems.vendor_name == "kunlunxin":
+        pytest.skip(
+            "Kunlunxin XPU profiler reports no device kernel timings "
+            "(device_time_total stays 0), so launch-count assertions are unverifiable"
+        )
     from torch.profiler import ProfilerActivity, profile, supported_activities
 
     activities = supported_activities()
@@ -178,6 +183,8 @@ def test_reciprocal_backward_single_kernel():
 def test_fp64_division_keeps_input_precision():
     if flag_gems.vendor_name == "mthreads":
         pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    if flag_gems.vendor_name == "kunlunxin" and not utils.fp64_is_supported:
+        pytest.skip("Kunlunxin does not implement FP64 storage arithmetic")
     ref = torch.tensor([16777217.0, 16777219.0], dtype=torch.float64)
     inp = ref.to(flag_gems.device)
     expected = torch.floor_divide(ref, 1)
@@ -201,6 +208,8 @@ def test_fp64_division_keeps_input_precision():
 def test_fp64_pointwise_backward_and_strided_upstream_gradient():
     if flag_gems.vendor_name == "mthreads":
         pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    if flag_gems.vendor_name == "kunlunxin" and not utils.fp64_is_supported:
+        pytest.skip("Kunlunxin does not implement FP64 storage arithmetic")
     ref = torch.tensor(
         [[1.0, 1.00000000000005, 1.0000000000002], [2.0, 3.0, 4.0]],
         dtype=torch.float64,
