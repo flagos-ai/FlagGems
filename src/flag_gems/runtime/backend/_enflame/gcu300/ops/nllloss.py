@@ -43,8 +43,9 @@ def nll_loss_forward_kernel(
     mask_n = offsets_n < N
 
     tgt = tl.load(tgt_ptr + offsets_n, mask=mask_n, other=0)
-    assert (tgt >= 0) & (tgt < C), "Invalid target value"
-    ignore_mask = (not (tgt == ignore_index)) & mask_n
+    in_range = (tgt >= 0) & (tgt < C)
+    tl.device_assert(in_range | (tgt == ignore_index), "Invalid target value")
+    ignore_mask = (tgt != ignore_index) & mask_n & in_range
 
     if wgt_ptr is None:
         wgt_tgt = ignore_mask.to(tl.float32)
@@ -58,22 +59,9 @@ def nll_loss_forward_kernel(
     # none
     if reduction == 0:
         tl.store(out_ptr + offsets_n, out, mask=mask_n)
-    # mean
-    elif reduction == 1:
-        total_out = tl.sum(out)
-        total_wgt = tl.sum(wgt_tgt)
-        tl.atomic_add(out_ptr, total_out, sem="relaxed")  # output
-        tl.atomic_add(out_ptr + 1, total_wgt, sem="relaxed")  # weight
-        tl.atomic_add(out_ptr + 2, 1, sem="release")  # counter
-        counter = tl.load(out_ptr + 2)
-        if counter == tl.num_programs(0):
-            total_out = tl.load(out_ptr)
-            total_wgt = tl.load(out_ptr + 1)
-            tl.store(out_ptr + 3, total_out / total_wgt)
-    # sum
     else:
-        total_out = tl.sum(out)
-        tl.atomic_add(out_ptr, total_out, sem="relaxed")
+        tl.store(out_ptr + pid_n, tl.sum(out))
+        tl.store(out_ptr + tl.num_programs(0) + pid_n, tl.sum(wgt_tgt))
 
 
 @libentry()
@@ -141,8 +129,9 @@ def nll_loss2d_forward_kernel(
 
     tgt_ptrs = tgt_ptr + offset_n * D + offset_d
     tgt = tl.load(tgt_ptrs, mask=mask_block, other=0)
-    assert (tgt >= 0) & (tgt < C), "Invalid target value"
-    ignore_mask = (not (tgt == ignore_index)) & mask_block
+    in_range = (tgt >= 0) & (tgt < C)
+    tl.device_assert(in_range | (tgt == ignore_index), "Invalid target value")
+    ignore_mask = (tgt != ignore_index) & mask_block & in_range
 
     if wgt_ptr is None:
         wgt_tgt = ignore_mask.to(tl.float32)
@@ -157,22 +146,9 @@ def nll_loss2d_forward_kernel(
     if reduction == 0:
         out_ptrs = out_ptr + offset_n * D + offset_d
         tl.store(out_ptrs, out, mask=mask_block)
-    # mean
-    elif reduction == 1:
-        total_out = tl.sum(out)
-        total_wgt = tl.sum(wgt_tgt)
-        tl.atomic_add(out_ptr, total_out, sem="relaxed")  # output
-        tl.atomic_add(out_ptr + 1, total_wgt, sem="relaxed")  # weight
-        tl.atomic_add(out_ptr + 2, 1, sem="release")  # counter
-        counter = tl.load(out_ptr + 2)
-        if counter == tl.num_programs(0):
-            total_out = tl.load(out_ptr)
-            total_wgt = tl.load(out_ptr + 1)
-            tl.store(out_ptr + 3, total_out / total_wgt)
-    # sum
     else:
-        total_out = tl.sum(out)
-        tl.atomic_add(out_ptr, total_out, sem="relaxed")
+        tl.store(out_ptr + pid_nd, tl.sum(out))
+        tl.store(out_ptr + tl.num_programs(0) + pid_nd, tl.sum(wgt_tgt))
 
 
 @libentry()
@@ -221,6 +197,59 @@ def nll_loss2d_backward_kernel(
     tl.store(inp_grad_ptrs, inp_grad, mask=mask_block)
 
 
+@libentry()
+@triton.jit
+def _nll_finalize_kernel(
+    partials,
+    output,
+    total_weight,
+    num_blocks,
+    reduction: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # The second launch sees all block sums and has a single writer.
+    lanes = tl.arange(0, BLOCK)
+    loss = tl.zeros((BLOCK,), dtype=tl.float32)
+    weight = tl.zeros((BLOCK,), dtype=tl.float32)
+    for start in range(0, num_blocks, BLOCK):
+        idx = start + lanes
+        mask = idx < num_blocks
+        loss += tl.load(partials + idx, mask=mask, other=0.0)
+        weight += tl.load(partials + num_blocks + idx, mask=mask, other=0.0)
+    loss_sum = tl.sum(loss, axis=0)
+    weight_sum = tl.sum(weight, axis=0)
+    if reduction == 1:
+        loss_sum = loss_sum / weight_sum
+    tl.store(output, loss_sum)
+    tl.store(total_weight, weight_sum)
+
+
+def _forward(self, target, weight, reduction, ignore_index, n, c, spatial=None):
+    block = 128
+    num_blocks = triton.cdiv(target.numel(), block)
+    shape = target.shape if reduction == 0 else ()
+    output = torch.empty(shape, dtype=self.dtype, device=self.device)
+    total_weight = torch.empty((), dtype=self.dtype, device=self.device)
+    buf = output
+    if reduction != 0:
+        buf = torch.empty((2, num_blocks), dtype=torch.float32, device=self.device)
+
+    with torch_device_fn.device(self.device):
+        if num_blocks:
+            args = (self, target, weight, buf, ignore_index, n, c)
+            if spatial is None:
+                nll_loss_forward_kernel[(num_blocks,)](*args, reduction, block)
+            else:
+                nll_loss2d_forward_kernel[(num_blocks,)](
+                    *args, spatial, reduction, block
+                )
+        if reduction != 0:
+            _nll_finalize_kernel[(1,)](
+                buf, output, total_weight, num_blocks, reduction, BLOCK=256
+            )
+    return output, total_weight
+
+
 # Negative Log Likelihood Loss (NLLLoss)
 #
 # This loss function is used for training classification problems with C classes.
@@ -259,7 +288,6 @@ def nll_loss_forward(self, target, weight=None, reduction=1, ignore_index=-100):
     assert self.ndim <= 2, "Invalid input ndim"
     if target.dtype == torch.int64:
         target = target.to(torch.int32)
-    shape = list(target.shape)
     N = 1 if self.ndim == 1 else self.shape[0]
     C = self.shape[-1]
     assert target.numel() == N, "Invalid target size"
@@ -268,46 +296,7 @@ def nll_loss_forward(self, target, weight=None, reduction=1, ignore_index=-100):
     target = target.contiguous()
     weight = None if weight is None else weight.contiguous()
 
-    # redution: 0-None, 1-mean, 2-sum
-    if reduction == 0:
-        out = torch.empty(shape, dtype=self.dtype, device=self.device)
-    elif reduction == 1:
-        out = torch.zeros(
-            [
-                4,
-            ],
-            dtype=torch.float32,
-            device=self.device,
-        )
-    else:
-        out = torch.zeros([], dtype=torch.float32, device=self.device)
-
-    grid = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]),)
-    with torch_device_fn.device(self.device):
-        nll_loss_forward_kernel[grid](
-            self,
-            target,
-            weight,
-            out,
-            ignore_index,
-            N,
-            C,
-            reduction,
-        )
-
-    # redution: 0-None, 1-mean, 2-sum
-    if reduction == 0:
-        output = out
-        total_weight = torch.empty([], dtype=self.dtype, device=self.device)
-    elif reduction == 1:
-        out = out.to(self.dtype)
-        output = out[3]
-        total_weight = out[1]
-    else:
-        output = out.to(self.dtype)
-        total_weight = torch.empty([], dtype=self.dtype, device=self.device)
-
-    return output, total_weight
+    return _forward(self, target, weight, reduction, ignore_index, N, C)
 
 
 def nll_loss_backward(
@@ -365,38 +354,7 @@ def nll_loss2d_forward(self, target, weight=None, reduction=1, ignore_index=-100
     target = target.contiguous()
     weight = None if weight is None else weight.contiguous()
 
-    if reduction == 0:
-        out = torch.empty(shape, dtype=self.dtype, device=self.device)
-    elif reduction == 1:
-        out = torch.zeros(
-            [
-                4,
-            ],
-            dtype=torch.float32,
-            device=self.device,
-        )
-    else:
-        out = torch.zeros([], dtype=torch.float32, device=self.device)
-
-    grid = lambda meta: (triton.cdiv(N * D, meta["BLOCK_ND"]),)
-    with torch_device_fn.device(self.device):
-        nll_loss2d_forward_kernel[grid](
-            self, target, weight, out, ignore_index, N, C, D, reduction
-        )
-
-    # redution: 0-None, 1-mean, 2-sum
-    if reduction == 0:
-        output = out
-        total_weight = torch.empty([], dtype=self.dtype, device=self.device)
-    elif reduction == 1:
-        out = out.to(self.dtype)
-        output = out[3]
-        total_weight = out[1]
-    else:
-        output = out.to(self.dtype)
-        total_weight = torch.empty([], dtype=self.dtype, device=self.device)
-
-    return output, total_weight
+    return _forward(self, target, weight, reduction, ignore_index, N, C, D)
 
 
 def nll_loss2d_backward(
