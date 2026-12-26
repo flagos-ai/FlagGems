@@ -256,14 +256,15 @@ def layer_norm_backward_kernel(
 ):
     pid = tl.program_id(0) * BLOCK_ROW_SIZE + tl.arange(0, BLOCK_ROW_SIZE)[:, None]
     row_mask = pid < M
-    dY += pid * N
-    X += pid * N
-    dX += pid * N
-    Mean += pid
-    Rstd += pid
+    safe_rows = tl.minimum(pid, M - 1)
+    dY += safe_rows * N
+    X += safe_rows * N
+    dX += safe_rows * N
+    Mean += safe_rows
+    Rstd += safe_rows
 
-    mean = tl.load(Mean, mask=row_mask).to(tl.float32)
-    rstd = tl.load(Rstd, mask=row_mask).to(tl.float32)
+    mean = tl.load(Mean, mask=row_mask, other=0.0).to(tl.float32)
+    rstd = tl.load(Rstd, mask=row_mask, other=0.0).to(tl.float32)
 
     dx_part2 = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
     dx_part3 = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
@@ -272,17 +273,19 @@ def layer_norm_backward_kernel(
         cols = off + tl.arange(0, BLOCK_COL_SIZE)
         col_mask = cols[None, :] < N
         mask = row_mask & col_mask
-        dy = tl.load(dY + cols[None, :], mask).to(tl.float32)
-        x = tl.load(X + cols[None, :], mask).to(tl.float32)
+        # Padding must neither read outside the row nor contribute to a sum.
+        safe_cols = tl.minimum(cols, N - 1)
+        dy = tl.load(dY + safe_cols[None, :], mask, other=0.0).to(tl.float32)
+        x = tl.load(X + safe_cols[None, :], mask, other=0.0).to(tl.float32)
         x = tl.where(mask, x - mean, 0.0)
         x_hat = x * rstd
         if W is None:
             w = 1
         else:
-            w = tl.load(W + cols, mask=cols < N).to(tl.float32)
-        dx_hat = dy * w
+            w = tl.load(W + safe_cols, mask=cols < N, other=0.0).to(tl.float32)
+        dx_hat = tl.where(mask, dy * w, 0.0)
         dx_part2 += dx_hat
-        dx_part3 += dx_hat * x_hat
+        dx_part3 += tl.where(mask, dx_hat * x_hat, 0.0)
 
     dx_2 = tl.sum(dx_part2, axis=1)[:, None]
     dx_3 = tl.sum(dx_part3, axis=1)[:, None]
@@ -291,17 +294,19 @@ def layer_norm_backward_kernel(
         cols = off + tl.arange(0, BLOCK_COL_SIZE)
         col_mask = cols[None, :] < N
         mask = row_mask & col_mask
-        dy = tl.load(dY + cols[None, :], mask).to(tl.float32)
-        x = tl.load(X + cols[None, :], mask).to(tl.float32)
+        # Padding must neither read outside the row nor contribute to a sum.
+        safe_cols = tl.minimum(cols, N - 1)
+        dy = tl.load(dY + safe_cols[None, :], mask, other=0.0).to(tl.float32)
+        x = tl.load(X + safe_cols[None, :], mask, other=0.0).to(tl.float32)
         if W is None:
             w = 1
         else:
-            w = tl.load(W + cols, mask=cols < N).to(tl.float32)
+            w = tl.load(W + safe_cols, mask=cols < N, other=0.0).to(tl.float32)
         x = tl.where(mask, x - mean, 0.0)
         x_hat = x * rstd
         dx_hat = dy * w
         dx = rstd * (dx_hat - (dx_2 + x_hat * dx_3) / N)
-        tl.store(dX + cols, dx, mask=mask)
+        tl.store(dX + safe_cols, dx, mask=mask)
 
 
 @libentry()
@@ -326,31 +331,39 @@ def weight_bias_backward_kernel(
     # which inserts illegal arith.extsi on GCU300.
     pid = tl.program_id(0).to(tl.int32) * BLOCK_COL_SIZE + tl.arange(0, BLOCK_COL_SIZE)
     col_mask = pid < N
-    dY += pid[None, :]
-    X += pid[None, :]
+    safe_cols = tl.minimum(pid, N - 1)
+    dY += safe_cols[None, :]
+    X += safe_cols[None, :]
     accW = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
     accB = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
     for off in range(0, M, BLOCK_ROW_SIZE):
         rows = off + tl.arange(0, BLOCK_ROW_SIZE)[:, None]
         row_mask = rows < M
         mask = row_mask & col_mask[None, :]
-        dy = tl.load(dY + rows * N, mask).to(tl.float32)
-        x = tl.load(X + rows * N, mask).to(tl.float32)
-        mean = tl.load(Mean + rows, mask=rows < M).to(tl.float32)
-        rstd = tl.load(Rstd + rows, mask=rows < M).to(tl.float32)
+        safe_rows = tl.minimum(rows, M - 1)
+        dy = tl.load(dY + safe_rows * N, mask, other=0.0).to(tl.float32)
+        x = tl.load(X + safe_rows * N, mask, other=0.0).to(tl.float32)
+        mean = tl.load(Mean + safe_rows, mask=row_mask, other=0.0).to(tl.float32)
+        rstd = tl.load(Rstd + safe_rows, mask=row_mask, other=0.0).to(tl.float32)
         x = tl.where(mask, x - mean, 0.0)
-        accW += dy * x * rstd
-        accB += dy
+        accW += tl.where(mask, dy * x * rstd, 0.0)
+        accB += tl.where(mask, dy, 0.0)
     if dW:
         dw = tl.sum(accW, axis=0)
-        tl.store(dW + pid, dw, mask=col_mask)
+        tl.store(dW + safe_cols, dw, mask=col_mask)
     if dB:
         db = tl.sum(accB, axis=0)
-        tl.store(dB + pid, db, mask=col_mask)
+        tl.store(dB + safe_cols, db, mask=col_mask)
 
 
 def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     logger.debug("GEMS_ENFLAME LAYER_NORM")
+    if input.numel() == 0:
+        from flag_gems.ops.layernorm import layer_norm as generic_forward
+        from flag_gems.utils.reduction_helpers import contiguous_cast
+
+        y, mean, rstd = generic_forward(input, normalized_shape, weight, bias, eps)
+        return y, contiguous_cast(mean, input.dtype), contiguous_cast(rstd, input.dtype)
 
     MAX_GRID_X = 65535
 
@@ -418,6 +431,71 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     return y, mean, rstd
 
 
+@libentry()
+@triton.jit
+def _gcu300_dense_operand_kernel(
+    src,
+    dst,
+    n_elements,
+    SHAPE: tl.constexpr,
+    STRIDES: tl.constexpr,
+    NDIM: tl.constexpr,
+    NEGATE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # A tensor pointer already includes storage_offset. Reconstruct physical
+    # coordinates from logical row-major positions, including expanded axes.
+    step = tl.num_programs(0).to(tl.int64) * BLOCK
+    start = tl.program_id(0).to(tl.int64) * BLOCK
+    for base in range(start, n_elements, step):
+        pos = base + tl.arange(0, BLOCK).to(tl.int64)
+        valid = pos < n_elements
+        rem = tl.where(valid, pos, 0)
+        offset = tl.zeros((BLOCK,), dtype=tl.int64)
+        for axis in tl.static_range(NDIM):
+            coord = rem % SHAPE[axis]
+            offset += coord * STRIDES[axis]
+            rem = rem // SHAPE[axis]
+        value = tl.load(src + offset, valid, 0)
+        if NEGATE:
+            value = -value
+        tl.store(dst + pos, value, valid)
+
+
+def _gcu300_dense_backward_operand(tensor):
+    if tensor is None or (tensor.is_contiguous() and not tensor.is_neg()):
+        return tensor
+    out = torch.empty(tensor.shape, dtype=tensor.dtype, device=tensor.device)
+    n = tensor.numel()
+    if not n:
+        return out
+    # Coalesce physically adjacent dimensions (and runs of zero strides).
+    # Ordinary stepped slices reduce to a single affine source offset.
+    sizes, strides = [], []
+    for size, stride in zip(reversed(tensor.shape), reversed(tensor.stride())):
+        if size == 1:
+            continue
+        if sizes and stride == sizes[-1] * strides[-1]:
+            sizes[-1] *= size
+        else:
+            sizes.append(size)
+            strides.append(stride)
+    block = 256
+    grid = (min(triton.cdiv(n, block), 65535),)
+    with torch_device_fn.device(tensor.device):
+        _gcu300_dense_operand_kernel[grid](
+            tensor,
+            out,
+            n,
+            SHAPE=tuple(sizes),
+            STRIDES=tuple(strides),
+            NDIM=len(sizes),
+            NEGATE=tensor.is_neg(),
+            BLOCK=block,
+        )
+    return out
+
+
 def layer_norm_backward(
     grad_out,
     input,
@@ -429,16 +507,24 @@ def layer_norm_backward(
     output_mask=None,
 ):
     logger.debug("GEMS_ENFLAME LAYER_NORM_BACKWARD")
+    if input.numel() == 0:
+        from flag_gems.ops.layernorm import layer_norm_backward as generic_backward
 
-    grad_out = grad_out.contiguous()
-    input = input.contiguous()
-    mean = mean.contiguous()
-    rstd = rstd.contiguous()
-    weight = None if weight is None else weight.contiguous()
-    bias = None if bias is None else bias.contiguous()
+        return generic_backward(
+            grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
+        )
+    if output_mask is None:
+        output_mask = (True, weight is not None, bias is not None)
 
-    M = input.shape[0]
-    N = input.numel() // M
+    grad_out = _gcu300_dense_backward_operand(grad_out)
+    input = _gcu300_dense_backward_operand(input)
+    mean = _gcu300_dense_backward_operand(mean)
+    rstd = _gcu300_dense_backward_operand(rstd)
+    weight = _gcu300_dense_backward_operand(weight)
+    bias = _gcu300_dense_backward_operand(bias)
+
+    N = math.prod(normalized_shape)
+    M = input.numel() // N
 
     if output_mask[0]:
         in_grad = torch.empty_like(input)

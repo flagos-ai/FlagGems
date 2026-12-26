@@ -772,6 +772,8 @@ def layer_norm_backward(
     if output_mask is None:
         output_mask = (True, weight is not None, bias is not None)
     if M == 0 or N == 0:
+        if (output_mask[1] and weight is None) or (output_mask[2] and bias is None):
+            raise RuntimeError("tensor does not have a device")
         dx = torch.empty_like(input) if output_mask[0] else None
         dw = fill_scalar_(torch.empty_like(weight), 0) if output_mask[1] else None
         db = fill_scalar_(torch.empty_like(bias), 0) if output_mask[2] else None

@@ -289,6 +289,14 @@ def _fused_rms_norm_backward(
     grad_out, input, normalized_shape, rstd, weight=None, output_mask=(True, True)
 ):
     logger.debug("GEMS_HYGON _FUSED_RMS_NORM_BACKWARD")
+    if input.numel() == 0:
+        from flag_gems.ops._fused_rms_norm import (
+            _fused_rms_norm_backward as generic_backward,
+        )
+
+        return generic_backward(
+            grad_out, input, normalized_shape, rstd, weight, output_mask
+        )
     do_dx = bool(output_mask[0])
     has_w = weight is not None
     do_dw = bool(output_mask[1]) and has_w

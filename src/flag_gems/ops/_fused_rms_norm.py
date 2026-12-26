@@ -24,6 +24,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.reduction_helpers import fill_scalar_
 
 logger = logging.getLogger(__name__)
 
@@ -157,11 +158,15 @@ def _fused_rms_norm_forward(x, normalized_shape, weight=None, eps=1e-5):
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
 
-    BLOCK_SIZE = triton.next_power_of_2(N)
     x = x.contiguous()
     y = torch.empty_like(x)
     inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
 
+    if M == 0 or N == 0:
+        if N == 0:
+            fill_scalar_(inv_rms, float("nan"))
+        return y, inv_rms
+    BLOCK_SIZE = triton.next_power_of_2(N)
     with torch_device_fn.device(x.device):
         if N > 4096:
             _fused_rms_norm_wide_kernel[M,](
@@ -395,6 +400,20 @@ def _fused_rms_norm_backward(
     M = math.prod(input.shape[:dim])
     N = math.prod(normalized_shape)
 
+    if M == 0 or N == 0:
+        dx = (
+            torch.empty_like(input, memory_format=torch.contiguous_format)
+            if output_mask[0]
+            else None
+        )
+        dw = (
+            fill_scalar_(
+                torch.empty_like(weight, memory_format=torch.contiguous_format), 0
+            )
+            if output_mask[1]
+            else None
+        )
+        return dx, dw
     BLOCK_SIZE = triton.next_power_of_2(N)
     x = input.contiguous()
     dy = grad_out.contiguous()

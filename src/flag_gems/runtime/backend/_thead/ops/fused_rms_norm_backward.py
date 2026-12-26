@@ -314,6 +314,14 @@ def _fused_rms_norm_backward(
     grad_out, input, normalized_shape, rstd, weight=None, output_mask=(True, True)
 ):
     logger.debug("GEMS_THEAD FUSED_RMS_NORM_BACKWARD")
+    if input.numel() == 0:
+        from flag_gems.ops._fused_rms_norm import (
+            _fused_rms_norm_backward as generic_backward,
+        )
+
+        return generic_backward(
+            grad_out, input, normalized_shape, rstd, weight, output_mask
+        )
 
     if len(output_mask) != 2:
         raise ValueError("output_mask must contain two booleans")

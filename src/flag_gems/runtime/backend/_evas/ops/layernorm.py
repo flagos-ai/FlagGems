@@ -446,6 +446,14 @@ def layer_norm_backward(
     output_mask=None,
 ):
     logger.debug("GEMS_EVAS LAYER_NORM_BACKWARD")
+    if input.numel() == 0:
+        from flag_gems.ops.layernorm import layer_norm_backward as generic_backward
+
+        return generic_backward(
+            grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
+        )
+    if output_mask is None:
+        output_mask = (True, weight is not None, bias is not None)
 
     grad_out = grad_out.contiguous()
     input = input.contiguous()
@@ -455,12 +463,6 @@ def layer_norm_backward(
     bias = None if bias is None else bias.contiguous()
 
     N, M, _ = _layer_norm_geometry(input, normalized_shape)
-    if M == 0 or N == 0:
-        return (
-            torch.empty_like(input) if output_mask[0] else None,
-            torch.zeros_like(weight) if output_mask[1] else None,
-            torch.zeros_like(bias) if output_mask[2] else None,
-        )
 
     if output_mask[0]:
         in_grad = torch.empty_like(input)

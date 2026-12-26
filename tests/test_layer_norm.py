@@ -1060,3 +1060,286 @@ def test_operator_contract_layer_norm_narrow_fp32_rows(width, affine):
     if affine:
         reconstructed = reconstructed * w + b
     utils.gems_assert_close(observed[0], reconstructed, torch.float32)
+
+
+@pytest.mark.layer_norm_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "shape,norm,layout,mask",
+    [
+        ((2, 3, 17), (17,), "step", (True, True, True)),
+        ((3, 5, 4, 3), (4, 3), "transpose", (True, False, True)),
+        ((2, 3, 257), (257,), "expand", (True, True, False)),
+        ((2, 3, 7, 5), (7, 5), "step", (False, True, True)),
+    ],
+)
+def test_layer_norm_backward_strided_saved_inputs(shape, norm, layout, mask, dtype):
+    # Transfer the backing, then construct the physical views on each side.
+    # CPU ATen receives the same saved statistics as the device kernel.
+    generator = torch.Generator().manual_seed(11442)
+    inputs = []
+
+    def operand(size):
+        count = math.prod(size)
+        raw = (
+            torch.randint(-16, 17, (2 * count + 4,), generator=generator).to(dtype) / 8
+        )
+        device = raw.to(flag_gems.device)
+        assert device.dtype == dtype
+        inputs.append((device, raw.clone()))
+
+        def view(tensor):
+            if layout == "expand":
+                return tensor[1 : 1 + size[-1]].expand(size)
+            if layout == "transpose" and len(size) >= 2:
+                transposed = (*size[:-2], size[-1], size[-2])
+                return tensor[1 : 1 + count].view(transposed).transpose(-1, -2)
+            return tensor[1 : 1 + 2 * count : 2].view(size)
+
+        return view(device), view(raw).double()
+
+    (x, ref_x), (dy, ref_dy) = operand(shape), operand(shape)
+    (w, ref_w), (b, ref_b) = operand(norm), operand(norm)
+    _, mean, rstd = torch.native_layer_norm(ref_x, norm, ref_w, ref_b, 1e-5)
+    stats_dtype = (
+        torch.float32
+        if flag_gems.vendor_name in ("hygon", "metax", "mthreads", "nvidia", "thead")
+        else dtype
+    )
+    mean, rstd = mean.to(stats_dtype), rstd.to(stats_dtype)
+    expected = torch.ops.aten.native_layer_norm_backward(
+        ref_dy, ref_x, norm, mean.double(), rstd.double(), ref_w, ref_b, mask
+    )
+    actual = flag_gems.layer_norm_backward(
+        dy, x, norm, mean.to(x.device), rstd.to(x.device), w, b, mask
+    )
+    assert len(actual) == len(expected) == 3
+    rows = math.prod(shape[: -len(norm)])
+    for i, (got, ref) in enumerate(zip(actual, expected)):
+        if not mask[i]:
+            assert got is ref is None
+            continue
+        assert got.device == x.device and got.shape == ref.shape
+        utils.gems_assert_close(got, ref, dtype, reduce_dim=rows if i else 1)
+    for device, raw in inputs:
+        utils.gems_assert_close(device.cpu(), raw, dtype, torch_tolerances=(0, 0))
+
+
+@pytest.mark.layer_norm_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "enflame"
+    or flag_gems.runtime.backend.get_vendor_module("enflame").arch_version != 300,
+    reason="GCU300 physical stride materialization",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "layout",
+    ["stepped", "transpose", "expand", "offset", "negative", "scalar", "empty"],
+)
+def test_gcu300_layer_norm_operand_layout(dtype, layout):
+    import inspect
+
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class ObserveCopy(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            assert func._schema.name not in {
+                "aten::clone",
+                "aten::copy_",
+                "aten::_to_copy",
+                "aten::neg",
+            }
+            return func(*args, **(kwargs or {}))
+
+    module = inspect.getmodule(flag_gems.layer_norm_backward)
+    assert module.__name__.split(".")[-3:] == ["gcu300", "ops", "layernorm"]
+    host = ((torch.arange(2 * 17 * 37 + 4) % 29) - 13).to(dtype) / 8
+    device = host.to(flag_gems.device)
+
+    def view(x):
+        if layout == "scalar":
+            return x[3]._neg_view()
+        if layout == "empty":
+            return x[3:3].view(0, 1).expand(0, 17)
+        if layout == "offset":
+            return x[1:-3].reshape(2, 17, 37)
+        v = x[1:-3:2].reshape(17, 37)
+        if layout == "negative":
+            return v._neg_view()
+        if layout == "expand":
+            return v[:, :1].expand(17, 37)
+        if layout == "transpose":
+            return v.t()
+        return v
+
+    original = host.clone()
+    x = view(device)
+    with ObserveCopy():
+        actual = module._gcu300_dense_backward_operand(x)
+    assert actual.shape == x.shape and actual.dtype == dtype
+    assert actual.device == x.device and actual.is_contiguous() and not actual.is_neg()
+    if layout == "offset":
+        assert actual is x
+    utils.gems_assert_close(
+        actual.cpu(), view(original), dtype, torch_tolerances=(0, 0)
+    )
+    utils.gems_assert_close(device.cpu(), original, dtype, torch_tolerances=(0, 0))
+
+
+@pytest.mark.layer_norm_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "shape,normalized",
+    [((2, 0), (0,)), ((2, 0, 3), (0, 3)), ((0, 0), (0,)), ((0, 5), (5,))],
+)
+@pytest.mark.parametrize("affine", [False, True])
+@pytest.mark.parametrize(
+    "mask",
+    [
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+        (True, True, True),
+    ],
+)
+def test_empty_normalized_dimension(dtype, shape, normalized, affine, mask):
+    x = torch.empty(shape, dtype=dtype, device=flag_gems.device)
+    w = torch.empty(normalized, dtype=dtype, device=x.device) if affine else None
+    b = torch.empty_like(w) if affine else None
+    # Vendor libraries differ on empty dimensions and missing affine tensors.
+    # Keep the full case matrix and compare against native CPU semantics there.
+    use_cpu_reference = flag_gems.vendor_name in (
+        "mthreads",
+        "ascend",
+        "kunlunxin",
+        "enflame",
+    )
+    reference_x = x.cpu() if use_cpu_reference else x
+    reference_w = w.to(reference_x.device) if w is not None else None
+    reference_b = b.to(reference_x.device) if b is not None else None
+    grad, mean, rstd = torch.ops.aten.native_layer_norm(
+        reference_x, normalized, reference_w, reference_b, 1e-5
+    )
+    reference_args = (
+        grad,
+        reference_x,
+        normalized,
+        mean,
+        rstd,
+        reference_w,
+        reference_b,
+        mask,
+    )
+    args = (
+        grad.to(x.device),
+        x,
+        normalized,
+        mean.to(x.device),
+        rstd.to(x.device),
+        w,
+        b,
+        mask,
+    )
+    if not affine and (mask[1] or mask[2]):
+        with pytest.raises(RuntimeError):
+            torch.ops.aten.native_layer_norm_backward(*reference_args)
+        with pytest.raises(RuntimeError):
+            flag_gems.layer_norm_backward(*args)
+    else:
+        expected = torch.ops.aten.native_layer_norm_backward(*reference_args)
+        actual = flag_gems.layer_norm_backward(*args)
+        for got, ref in zip(actual, expected):
+            if ref is None:
+                assert got is None
+            else:
+                assert got.shape == ref.shape and got.dtype == ref.dtype
+                assert got.device == x.device and got.is_contiguous()
+                # Check the real output device above, independently of the
+                # reference policy. --ref=cpu moves the result to CPU but
+                # never moves an already-device reference automatically.
+                utils.gems_assert_equal(got.cpu(), ref.cpu())
+
+
+@pytest.mark.layer_norm
+@pytest.mark.parametrize(
+    "shape,norm",
+    [((2, 0), (0,)), ((0, 5), (5,)), ((2, 0, 3), (0, 3)), ((0, 0), (0,))],
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_layer_norm_direct_empty_statistics(shape, norm, dtype):
+    x = torch.empty(shape, dtype=dtype)
+    weight = torch.ones(norm, dtype=dtype)
+    y, mean, rstd = torch.ops.aten.native_layer_norm(x, norm, weight, None, 1e-5)
+    # Direct vendor overrides can differ from the registered native wrapper.
+    stats_dtype = (
+        dtype
+        if flag_gems.vendor_name in ("ascend", "enflame", "kunlunxin", "sunrise")
+        else torch.float32
+    )
+    if flag_gems.vendor_name != "evas":
+        mean, rstd = mean.flatten(), rstd.flatten()
+    expected = y, mean.to(stats_dtype), rstd.to(stats_dtype)
+    device_x = x.to(flag_gems.device)
+    device_weight = weight.to(flag_gems.device)
+    specs = [norm]
+    if flag_gems.vendor_name == "metax" and len(norm) == 1:
+        specs.append(norm[0])
+    for spec in specs:
+        actual = flag_gems.layer_norm(device_x, spec, device_weight, None, 1e-5)
+        assert len(actual) == 3
+        for got, ref in zip(actual, expected):
+            assert got.device == device_x.device and got.dtype == ref.dtype
+            utils.gems_assert_equal(got.cpu(), ref, equal_nan=True)
+
+
+@pytest.mark.layer_norm_backward
+@pytest.mark.parametrize(
+    "shape,normalized",
+    [((0, 5), (5,)), ((2, 0), (0,)), ((2, 0, 3), (0, 3)), ((0, 0), (0,))],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("affine", ["none", "weight", "bias", "both"])
+def test_layer_norm_backward_empty_affine_contract(shape, normalized, dtype, affine):
+    # Independent CPU ATen reference: native Enflame is known to return
+    # uninitialized affine gradients for a zero-row input, so the existing
+    # native-device-reference skip must not omit the actual device test.
+    source = torch.empty(shape, dtype=dtype)
+    weight = (
+        torch.ones(normalized, dtype=dtype) if affine in ("weight", "both") else None
+    )
+    bias = torch.ones(normalized, dtype=dtype) if affine in ("bias", "both") else None
+    y, mean, rstd = torch.ops.aten.native_layer_norm(
+        source, normalized, weight, bias, 1e-5
+    )
+    dev = flag_gems.device
+    actual_args = (
+        y.to(dev),
+        source.to(dev),
+        normalized,
+        mean.to(dev),
+        rstd.to(dev),
+        None if weight is None else weight.to(dev),
+        None if bias is None else bias.to(dev),
+    )
+    ref_args = (y, source, normalized, mean, rstd, weight, bias)
+    for mask in (
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+        (True, True, True),
+    ):
+        if (mask[1] and weight is None) or (mask[2] and bias is None):
+            with pytest.raises(RuntimeError):
+                torch.ops.aten.native_layer_norm_backward(*ref_args, mask)
+            with pytest.raises(RuntimeError):
+                flag_gems.layer_norm_backward(*actual_args, mask)
+            continue
+        expected = torch.ops.aten.native_layer_norm_backward(*ref_args, mask)
+        actual = flag_gems.layer_norm_backward(*actual_args, mask)
+        for got, ref in zip(actual, expected):
+            if ref is None:
+                assert got is None
+            else:
+                assert got.is_contiguous()
+                utils.gems_assert_equal(got.cpu(), ref)

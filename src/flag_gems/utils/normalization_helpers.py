@@ -12,11 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Public RMS norm argument normalization shared by vendor entry points."""
+"""Normalization argument/materialization helpers shared by vendor entry points."""
 
 import torch
 
-from flag_gems.utils.reduction_helpers import accumulation_dtype, fill_scalar_
+from flag_gems.utils.reduction_helpers import (
+    accumulation_dtype,
+    contiguous_cast,
+    fill_scalar_,
+)
 
 
 def rms_norm_parameters(x, normalized_shape, weight, eps):
@@ -40,3 +44,14 @@ def rms_norm_parameters(x, normalized_shape, weight, eps):
         weight = torch.empty(normalized_shape, dtype=x.dtype, device=x.device)
         fill_scalar_(weight, 1.0)
     return normalized_shape, weight, eps
+
+
+def dense_norm_backward_operand(tensor):
+    """Provide the real logical values to a dense, raw-pointer norm kernel."""
+    if tensor is None:
+        return None
+    if tensor.is_neg():
+        # A contiguous lazy negative view still has the original storage.
+        # Resolve only this semantic view; ordinary dense data is zero-copy.
+        tensor = tensor.resolve_neg()
+    return contiguous_cast(tensor)
