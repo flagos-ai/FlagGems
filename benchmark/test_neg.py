@@ -15,6 +15,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts
 
 
@@ -22,6 +24,27 @@ from . import base, consts
 def test_neg():
     bench = base.UnaryPointwiseBenchmark(
         op_name="neg", torch_op=torch.neg, dtypes=consts.FLOAT_DTYPES
+    )
+    bench.run()
+
+
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "Neither aten::neg nor aten::allclose is implemented for complex64 on "
+        "this device, both abort the process, so there is no native baseline"
+    ),
+)
+@pytest.mark.neg
+@pytest.mark.skipif(
+    not flag_gems.runtime.device.support_complex,
+    reason="Complex tensors are not supported on this backend",
+)
+def test_neg_complex():
+    bench = base.UnaryPointwiseBenchmark(
+        op_name="neg_complex",
+        torch_op=torch.neg,
+        dtypes=consts.COMPLEX_DTYPES,
     )
     bench.run()
 

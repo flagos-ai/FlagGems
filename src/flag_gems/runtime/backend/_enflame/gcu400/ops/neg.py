@@ -292,6 +292,12 @@ def _needs_graph_op(inp):
 
 
 def neg(A):
+    if A.is_complex():
+        # The kernel is written for real values: a complex tensor takes the shared
+        # implementation, which negates the tensor of its two components.
+        from flag_gems.ops.neg import neg as shared
+
+        return shared(A)
     if _needs_graph_op(A):
         return torch.ops.flag_gems._neg_graph_v1.default(A)
     logger.debug("GEMS_ENFLAME_GCU400 NEG")
@@ -301,6 +307,12 @@ def neg(A):
 
 
 def neg_(A):
+    if A.is_complex():
+        # The kernel is written for real values: a complex tensor takes the shared
+        # implementation, which negates the tensor of its two components.
+        from flag_gems.ops.neg import neg_ as shared
+
+        return shared(A)
     if _needs_graph_op(A):
         return torch.ops.flag_gems._neg_inplace_graph_v1.default(A)
     logger.debug("GEMS_ENFLAME_GCU400 NEG_")

@@ -29,6 +29,12 @@ def neg_func(x):
 
 
 def neg(A):
+    if A.is_complex():
+        # The kernel is written for real values: a complex tensor takes the shared
+        # implementation, which negates the tensor of its two components.
+        from flag_gems.ops.neg import neg as shared
+
+        return shared(A)
     logger.debug("GEMS_ENFLAME_GCU300 NEG")
     return_dtype = A.dtype
     if A.dtype == torch.int64:
@@ -37,6 +43,12 @@ def neg(A):
 
 
 def neg_(A):
+    if A.is_complex():
+        # The kernel is written for real values: a complex tensor takes the shared
+        # implementation, which negates the tensor of its two components.
+        from flag_gems.ops.neg import neg_ as shared
+
+        return shared(A)
     logger.debug("GEMS_ENFLAME_GCU300 NEG_")
     return_dtype = A.dtype
     if A.dtype == torch.int64:
