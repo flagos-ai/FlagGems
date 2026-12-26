@@ -133,7 +133,16 @@ def reglu(input_tensor: torch.Tensor, quantizer: Optional[Any] = None) -> torch.
         return torch.empty(
             output_shape, device=input_tensor.device, dtype=input_tensor.dtype
         )
-    input_2d = input_tensor.contiguous().view(M, last_dim)
+    # Projection slices can have padded rows with a dense last dimension.
+    # Keep their row stride when the kernel's 32-bit offsets can address them.
+    if (
+        input_tensor.ndim == 2
+        and input_tensor.stride(1) == 1
+        and (M - 1) * input_tensor.stride(0) + last_dim <= 2**31
+    ):
+        input_2d = input_tensor
+    else:
+        input_2d = input_tensor.contiguous().view(M, last_dim)
     output_2d = torch.empty(
         (M, N_OUT), device=input_tensor.device, dtype=input_tensor.dtype
     )
