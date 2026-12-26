@@ -325,6 +325,11 @@ def test_put_backward_single_kernel():
         pytest.skip(
             "torch.profiler does not populate GCU device_time_total on enflame backend"
         )
+    if flag_gems.vendor_name == "kunlunxin":
+        pytest.skip(
+            "Kunlunxin torch.profiler reports no XPU kernel events / "
+            "device_time_total, so launch counts cannot be observed"
+        )
 
     inp = torch.randn((64, 64), device=flag_gems.device, requires_grad=True)
     index = torch.randperm(inp.numel(), device=flag_gems.device)[:32]
@@ -347,7 +352,15 @@ def test_put_backward_single_kernel():
 
 @pytest.mark.put
 @pytest.mark.parametrize(
-    "dtype", [torch.float32, torch.int32, torch.int8, torch.uint8, torch.bool]
+    "dtype",
+    [
+        torch.float32,
+        torch.int32,
+        torch.int64,
+        torch.int8,
+        torch.uint8,
+        torch.bool,
+    ],
 )
 def test_put_accumulate_duplicates(dtype):
     # Every slot is written many times over: a plain store would silently keep one
@@ -369,6 +382,35 @@ def test_put_accumulate_duplicates(dtype):
     res_out = flag_gems.put(inp, index, source, accumulate=True)
 
     assert_put_close(res_out, ref_out, dtype, accumulate=True)
+
+    if dtype == torch.int64:
+        # The Kunlunxin duplicate path reduces int64 segments through
+        # `_sum_int64`: 64 contributions stay in the single-tile segment kernel,
+        # 65 take the chunked loop kernel. Include values above 2**32 and
+        # negative values so the 16-bit field split and sign reconstruction are
+        # both exercised.
+        values = [
+            (1 << 33) + 3,
+            -((1 << 32) + 5),
+            (1 << 40) + 7,
+            -(1 << 35) - 11,
+        ]
+        for count in (64, 65):
+            inp = gen_input((3,), dtype, flag_gems.device)
+            index = torch.zeros(count, dtype=torch.int64, device=flag_gems.device)
+            source = torch.tensor(
+                [values[i % len(values)] for i in range(count)],
+                dtype=dtype,
+                device=flag_gems.device,
+            )
+            ref_out = torch.put(
+                utils.to_reference(inp),
+                utils.to_reference(index),
+                utils.to_reference(source),
+                accumulate=True,
+            )
+            res_out = flag_gems.put(inp, index, source, accumulate=True)
+            utils.gems_assert_equal(res_out, ref_out)
 
 
 @pytest.mark.put
@@ -438,6 +480,15 @@ def test_put_index_out_of_range(numel, bad_offset, negative, accumulate):
     if flag_gems.vendor_name in {"mthreads", "metax", "iluvatar"}:
         pytest.skip("native put has no target-device trap for invalid indices")
     bad = -numel - 1 - bad_offset if negative else numel + bad_offset
+    if flag_gems.vendor_name == "kunlunxin":
+        # Native KLX raises IndexError on the call itself, before synchronize().
+        inp = torch.randn(numel, dtype=torch.float32, device=flag_gems.device)
+        index = torch.tensor([0, bad], dtype=torch.int64, device=inp.device)
+        source = torch.randn(2, dtype=inp.dtype, device=inp.device)
+        for op in (torch.put, flag_gems.put):
+            with pytest.raises(IndexError, match="out of range"):
+                op(inp, index, source, accumulate=accumulate)
+        return
     code = textwrap.dedent(f"""
         import torch
         import flag_gems
@@ -482,8 +533,9 @@ def test_put_index_out_of_range(numel, bad_offset, negative, accumulate):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_put_non_contiguous(shape, dtype):
     # A transposed (non-contiguous) tensor exercises the multi-dim offset path.
-    inp = gen_input(shape, dtype, flag_gems.device).transpose(0, 1)
-    ref_inp = utils.to_reference(inp)
+    base = gen_input(shape, dtype, flag_gems.device)
+    inp = base.transpose(0, 1)
+    ref_inp = utils.to_reference(base).transpose(0, 1)
 
     index, source = gen_index_and_source(inp, dtype, flag_gems.device, accumulate=False)
     ref_index = utils.to_reference(index)
@@ -510,8 +562,9 @@ def test_put_non_contiguous_high_rank(shape, perm, accumulate):
     # `put` places no limit on rank, so a permuted 6-D or 7-D `self` must work
     # rather than trip a rank assertion.
     dtype = torch.float32
-    inp = gen_input(shape, dtype, flag_gems.device).permute(perm)
-    ref_inp = utils.to_reference(inp)
+    base = gen_input(shape, dtype, flag_gems.device)
+    inp = base.permute(perm)
+    ref_inp = utils.to_reference(base).permute(perm)
 
     index, source = gen_index_and_source(inp, dtype, flag_gems.device, accumulate)
     ref_index = utils.to_reference(index)
@@ -639,7 +692,13 @@ def test_put_does_not_mutate_self(dtype, accumulate):
         snapshot = inp.clone()
         index, source = gen_index_and_source(inp, dtype, flag_gems.device, accumulate)
         flag_gems.put(inp, index, source, accumulate=accumulate)
-        assert torch.equal(inp, snapshot)
+        if flag_gems.vendor_name == "kunlunxin" and inp.is_complex():
+            # Native KLX equal supports the real and imaginary components.
+            utils.gems_assert_equal(
+                torch.view_as_real(inp).cpu(), torch.view_as_real(snapshot).cpu()
+            )
+        else:
+            utils.gems_assert_equal(inp, utils.to_reference(snapshot))
 
 
 @pytest.mark.put
@@ -839,8 +898,23 @@ def test_put_complex32_rejected():
     # Compare against the native call on the same device so the message and the
     # exception type are checked against the CUDA kernel, not the CPU fallback.
     with pytest.raises(NotImplementedError) as ref_err:
-        torch.put(inp.clone(), index, source)
+        torch.put(inp, index, source)
     with pytest.raises(NotImplementedError) as res_err:
         flag_gems.put(inp, index, source)
 
     assert str(ref_err.value) == str(res_err.value)
+
+
+@pytest.mark.put_out
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin regression")
+def test_put_out_empty_input_preserves_buffer():
+    dev = flag_gems.device
+    inp = torch.empty(0, device=dev)
+    index = torch.tensor([0], device=dev, dtype=torch.int64)
+    source = torch.ones(1, device=dev)
+    out = torch.full((2, 3), 99.0, device=dev)
+    before = utils.to_reference(out.clone())
+    with pytest.raises(IndexError):
+        flag_gems.put_out(inp, index, source, False, out=out)
+    assert out.shape == before.shape
+    utils.gems_assert_equal(out, before)
