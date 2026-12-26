@@ -216,3 +216,64 @@ def test_max_pool2d_with_indices_backward(
     )
 
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+
+
+@pytest.mark.max_pool2d_with_indices
+@pytest.mark.parametrize(
+    "values",
+    [
+        [float("-inf"), float("-inf"), float("-inf"), float("-inf")],
+        [float("nan"), 1.0, 2.0, 3.0],
+        [1.0, float("nan"), 2.0, 3.0],
+        [float("nan"), 1.0, float("nan"), 3.0],
+        [float("nan"), float("nan"), float("nan"), float("nan")],
+        [2.0, 2.0, 1.0, 2.0],
+    ],
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_max_pool2d_min_val_and_nan_indices(values, dtype):
+    inp = torch.tensor(values, dtype=dtype, device=flag_gems.device).view(1, 1, 2, 2)
+    ref_inp = utils.to_reference(inp, upcast=False)
+
+    ref_out, ref_indices = torch.ops.aten.max_pool2d_with_indices(
+        ref_inp, [2, 2], [2, 2], [0, 0], [1, 1], False
+    )
+    res_out, res_indices = flag_gems.max_pool2d_with_indices(
+        inp, [2, 2], [2, 2], [0, 0], [1, 1], False
+    )
+
+    utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
+    utils.gems_assert_equal(res_indices, ref_indices)
+
+    grad_out = torch.ones_like(res_out)
+    ref_grad = torch.ops.aten.max_pool2d_with_indices_backward(
+        utils.to_reference(grad_out, upcast=False),
+        ref_inp,
+        [2, 2],
+        [2, 2],
+        [0, 0],
+        [1, 1],
+        False,
+        ref_indices,
+    )
+    res_grad = flag_gems.max_pool2d_with_indices_backward(
+        grad_out, inp, [2, 2], [2, 2], [0, 0], [1, 1], False, res_indices
+    )
+    utils.gems_assert_equal(res_grad, ref_grad)
+
+
+@pytest.mark.max_pool2d_with_indices
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_max_pool2d_padded_all_neg_inf(dtype):
+    inp = torch.full((1, 1, 1, 1), float("-inf"), dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp, upcast=False)
+
+    ref_out, ref_indices = torch.ops.aten.max_pool2d_with_indices(
+        ref_inp, [3, 3], [1, 1], [1, 1], [1, 1], False
+    )
+    res_out, res_indices = flag_gems.max_pool2d_with_indices(
+        inp, [3, 3], [1, 1], [1, 1], [1, 1], False
+    )
+
+    utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
+    utils.gems_assert_equal(res_indices, ref_indices)

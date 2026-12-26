@@ -121,9 +121,14 @@ def max_pool2d_forward_kernel(
             )
             current_idx = h_in * in_w + w_in
 
-            is_new_max = current_val > max_val_acc
+            # ATen keeps the first equal maximum (including min_val) and the last NaN.
+            is_new_max = (
+                (current_val > max_val_acc)
+                | (current_val != current_val)
+                | (max_idx_acc < 0)
+            ) & in_mask
             max_val_acc = tl.where(is_new_max, current_val, max_val_acc)
-            max_idx_acc = tl.where(is_new_max & in_mask, current_idx, max_idx_acc)
+            max_idx_acc = tl.where(is_new_max, current_idx, max_idx_acc)
 
     out_base_ptr = output_ptr + pid_nc * out_h * out_w
     indices_base_ptr = indices_ptr + pid_nc * out_h * out_w
