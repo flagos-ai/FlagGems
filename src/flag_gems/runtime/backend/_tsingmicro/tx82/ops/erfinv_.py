@@ -31,7 +31,12 @@ _ERFINV = tl_extra_shim.erfinv
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def erfinv_func(x):
-    return _ERFINV(x.to(tl.float32))
+    # A float64 input keeps its width: the erfinv of the shim has a float64
+    # path on the stacks that take the dtype, and truncating to float32 both
+    # loses precision over the whole domain and reads inputs next to +-1 as
+    # exactly +-1, answering +-Inf for finite values (#12666).
+    compute: tl.constexpr = tl.float64 if x.dtype == tl.float64 else tl.float32
+    return _ERFINV(x.to(compute))
 
 
 def erfinv(x):
