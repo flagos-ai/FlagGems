@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.constexpr_utils import PLAIN_TUPLE_CONSTEXPR
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
 logger = logging.getLogger(__name__)
@@ -49,8 +50,10 @@ def _complex_copy_kernel(
     source = tl.full((BLOCK_SIZE,), 0, tl.int64)
     # Older vendor compilers require explicit access to the constexpr payload.
     for dim in tl.static_range(len(SHAPE) - 1, -1, -1):
-        source += (index % SHAPE.value[dim]) * STRIDES.value[dim]
-        index //= SHAPE.value[dim]
+        source += (
+            index % (SHAPE[dim] if PLAIN_TUPLE_CONSTEXPR else SHAPE.value[dim])
+        ) * (STRIDES[dim] if PLAIN_TUPLE_CONSTEXPR else STRIDES.value[dim])
+        index //= SHAPE[dim] if PLAIN_TUPLE_CONSTEXPR else SHAPE.value[dim]
     values = tl.load(input + source * WORDS + word, offsets < n_words, other=0)
     # The last word of each IEEE component contains its sign bit.
     flip = ((word == WORDS // 2 - 1) & NEG) | ((word == WORDS - 1) & (NEG != CONJ))
@@ -83,18 +86,30 @@ def _complex_transpose_tiled_kernel(
     input_base = tl.full((), 0, tl.int64)
     output_base = tl.full((), 0, tl.int64)
     for dim in tl.static_range(len(OTHER_SHAPE) - 1, -1, -1):
-        coord = batch % OTHER_SHAPE.value[dim]
-        batch //= OTHER_SHAPE.value[dim]
-        input_base += coord * OTHER_INPUT_STRIDES.value[dim]
-        output_base += coord * OTHER_OUTPUT_STRIDES.value[dim]
+        coord = batch % (
+            OTHER_SHAPE[dim] if PLAIN_TUPLE_CONSTEXPR else OTHER_SHAPE.value[dim]
+        )
+        batch //= OTHER_SHAPE[dim] if PLAIN_TUPLE_CONSTEXPR else OTHER_SHAPE.value[dim]
+        input_base += coord * (
+            OTHER_INPUT_STRIDES[dim]
+            if PLAIN_TUPLE_CONSTEXPR
+            else OTHER_INPUT_STRIDES.value[dim]
+        )
+        output_base += coord * (
+            OTHER_OUTPUT_STRIDES[dim]
+            if PLAIN_TUPLE_CONSTEXPR
+            else OTHER_OUTPUT_STRIDES.value[dim]
+        )
     m = tile // tiles_n * BLOCK + tl.arange(0, BLOCK)
     n_words = tl.arange(0, BLOCK * WORDS)
     n = tile % tiles_n * BLOCK + n_words // WORDS
     word = n_words % WORDS
     source = (
         input_base
-        + m[:, None] * INPUT_STRIDES.value[0]
-        + n[None, :] * INPUT_STRIDES.value[1]
+        + m[:, None]
+        * (INPUT_STRIDES[0] if PLAIN_TUPLE_CONSTEXPR else INPUT_STRIDES.value[0])
+        + n[None, :]
+        * (INPUT_STRIDES[1] if PLAIN_TUPLE_CONSTEXPR else INPUT_STRIDES.value[1])
     )
     values = tl.load(
         input + source * WORDS + word[None, :],
@@ -105,8 +120,10 @@ def _complex_transpose_tiled_kernel(
     values ^= tl.where(flip[None, :], SIGN_MASK, 0).to(values.dtype)
     target = (
         output_base
-        + n[:, None] * OUTPUT_STRIDES.value[0]
-        + m[None, :] * OUTPUT_STRIDES.value[1]
+        + n[:, None]
+        * (OUTPUT_STRIDES[0] if PLAIN_TUPLE_CONSTEXPR else OUTPUT_STRIDES.value[0])
+        + m[None, :]
+        * (OUTPUT_STRIDES[1] if PLAIN_TUPLE_CONSTEXPR else OUTPUT_STRIDES.value[1])
     )
     tl.store(
         out + target * WORDS + word[:, None],

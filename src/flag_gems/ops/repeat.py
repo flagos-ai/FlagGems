@@ -29,6 +29,7 @@ from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
+from flag_gems.utils.constexpr_utils import PLAIN_TUPLE_CONSTEXPR
 
 logger = logging.getLogger(__name__)
 
@@ -480,30 +481,52 @@ def repeat_backward_kernel(
     parts = tl.zeros([BLOCK_SIZE], accumulation_dtype)
 
     partials = ()
-    for level in tl.static_range(len(PREFIX_GROUPS.value)):
+    for level in tl.static_range(len(PREFIX_GROUPS)):
         partials += (tl.zeros([BLOCK_SIZE], accumulation_dtype),)
     for replica in range(0, N_REPEATS.value):
         replica_remainder = replica
         input_remainder = input_index
         grad_offset = tl.zeros([BLOCK_SIZE], tl.int64)
-        for axis in tl.static_range(len(INPUT_SHAPE.value) - 1, -1, -1):
-            input_coordinate = input_remainder % INPUT_SHAPE.value[axis]
-            input_remainder //= INPUT_SHAPE.value[axis]
-            replica_coordinate = replica_remainder % REPEATS.value[axis]
-            replica_remainder //= REPEATS.value[axis]
-            output_coordinate = (
-                replica_coordinate * INPUT_SHAPE.value[axis] + input_coordinate
+        for axis in tl.static_range(len(INPUT_SHAPE) - 1, -1, -1):
+            input_coordinate = input_remainder % (
+                INPUT_SHAPE[axis] if PLAIN_TUPLE_CONSTEXPR else INPUT_SHAPE.value[axis]
             )
-            grad_offset += output_coordinate * GRAD_STRIDES.value[axis]
+            input_remainder //= (
+                INPUT_SHAPE[axis] if PLAIN_TUPLE_CONSTEXPR else INPUT_SHAPE.value[axis]
+            )
+            replica_coordinate = replica_remainder % (
+                REPEATS[axis] if PLAIN_TUPLE_CONSTEXPR else REPEATS.value[axis]
+            )
+            replica_remainder //= (
+                REPEATS[axis] if PLAIN_TUPLE_CONSTEXPR else REPEATS.value[axis]
+            )
+            output_coordinate = (
+                replica_coordinate
+                * (
+                    INPUT_SHAPE[axis]
+                    if PLAIN_TUPLE_CONSTEXPR
+                    else INPUT_SHAPE.value[axis]
+                )
+                + input_coordinate
+            )
+            grad_offset += output_coordinate * (
+                GRAD_STRIDES[axis]
+                if PLAIN_TUPLE_CONSTEXPR
+                else GRAD_STRIDES.value[axis]
+            )
         value = tl.load(grad + grad_offset, mask=input_mask, other=0.0).to(
             accumulation_dtype
         )
         # ATen reduces added leading dimensions individually, storing each
         # partial in the gradient dtype before the remaining replica sum.
         pending = ()
-        for level in tl.static_range(len(PREFIX_GROUPS.value)):
+        for level in tl.static_range(len(PREFIX_GROUPS)):
             total = partials[level] + value
-            complete = (replica + 1) % PREFIX_GROUPS.value[level] == 0
+            complete = (replica + 1) % (
+                PREFIX_GROUPS[level]
+                if PLAIN_TUPLE_CONSTEXPR
+                else PREFIX_GROUPS.value[level]
+            ) == 0
             rounded = total.to(grad.dtype.element_ty).to(accumulation_dtype)
             value = tl.where(complete, rounded, 0.0)
             pending += (tl.where(complete, 0.0, total),)

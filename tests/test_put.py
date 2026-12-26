@@ -467,11 +467,12 @@ def test_put_index_out_of_range(numel, bad_offset, negative, accumulate):
         "an out-of-range index was silently accepted; "
         f"stdout={proc.stdout!r} stderr={proc.stderr[-300:]!r}"
     )
-    # CUDA reports a device-side assert/trap; ROCm surfaces the s_trap as an
-    # HSA hardware exception.
+    # CUDA reports a device-side assert/trap, as `unspecified launch failure`
+    # on CUDA 13; ROCm surfaces the s_trap as an HSA hardware exception.
     assert (
         "device-side assert" in proc.stderr
         or "trap" in proc.stderr.lower()
+        or "unspecified launch failure" in proc.stderr
         or "HSA_STATUS_ERROR_EXCEPTION" in proc.stderr
         or "sip assert" in proc.stderr.lower()
     ), ("expected a device-side failure, got: " + proc.stderr[-300:])

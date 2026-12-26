@@ -21,6 +21,7 @@ import triton.language as tl
 
 import flag_gems
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.constexpr_utils import PLAIN_TUPLE_CONSTEXPR
 from flag_gems.utils.random_utils import uint_to_uniform_float
 
 logger = logging.getLogger(__name__)
@@ -288,10 +289,18 @@ def _fused_dropout_kernel_ascend_32(
         x_index = tl.full((BLOCK * 4,), 0, tl.int64)
         y_index = tl.full((BLOCK * 4,), 0, tl.int64)
         for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
-            coordinate = remaining % SHAPE.value[axis]
-            remaining = remaining // SHAPE.value[axis]
-            x_index += coordinate * X_STRIDES.value[axis]
-            y_index += coordinate * Y_STRIDES.value[axis]
+            coordinate = remaining % (
+                SHAPE[axis] if PLAIN_TUPLE_CONSTEXPR else SHAPE.value[axis]
+            )
+            remaining = remaining // (
+                SHAPE[axis] if PLAIN_TUPLE_CONSTEXPR else SHAPE.value[axis]
+            )
+            x_index += coordinate * (
+                X_STRIDES[axis] if PLAIN_TUPLE_CONSTEXPR else X_STRIDES.value[axis]
+            )
+            y_index += coordinate * (
+                Y_STRIDES[axis] if PLAIN_TUPLE_CONSTEXPR else Y_STRIDES.value[axis]
+            )
     compute_type: tl.constexpr = (
         tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
     )
