@@ -19,6 +19,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 # The byte_promote test builds its input with on-device ``inp % 3``, which
 # lowers to aclnnRemainderTensorScalar — unsupported for int8/uint8 on Ascend
 # (AclNN_Parameter_Error 161002) — and later cases hit further CANN gaps.
@@ -35,7 +37,10 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_arctanh(shape, dtype):
     inp = torch.empty(shape, dtype=dtype, device=flag_gems.device).uniform_(-0.99, 0.99)
-    ref_inp = utils.to_reference(inp)
+    if IS_KUNLUNXIN:
+        ref_inp = utils.to_reference(inp).cpu()
+    else:
+        ref_inp = utils.to_reference(inp)
 
     ref_out = torch.arctanh(ref_inp)
     res_out = flag_gems.arctanh(inp)
@@ -48,7 +53,10 @@ def test_arctanh(shape, dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_arctanh_(shape, dtype):
     inp = torch.rand(shape, dtype=dtype, device=flag_gems.device) * 1.8 - 0.9
-    ref_inp = utils.to_reference(inp.clone())
+    if IS_KUNLUNXIN:
+        ref_inp = utils.to_reference(inp.clone()).cpu()
+    else:
+        ref_inp = utils.to_reference(inp.clone())
 
     ref_out = ref_inp.arctanh_()
     res_out = flag_gems.arctanh_(inp)
@@ -62,13 +70,46 @@ def test_arctanh_(shape, dtype):
 def test_arctanh_out(shape, dtype):
     inp = torch.empty(shape, dtype=dtype, device=flag_gems.device).uniform_(-0.99, 0.99)
     out = torch.empty_like(inp)
-    ref_inp = utils.to_reference(inp)
+    if IS_KUNLUNXIN:
+        ref_inp = utils.to_reference(inp).cpu()
+    else:
+        ref_inp = utils.to_reference(inp)
     ref_out = torch.empty_like(ref_inp)
 
     torch.arctanh(ref_inp, out=ref_out)
     flag_gems.arctanh_out(inp, out=out)
 
     utils.gems_assert_close(out, ref_out, dtype)
+
+
+@pytest.mark.arctanh_out
+@pytest.mark.parametrize("shape", list(utils.POINTWISE_NONCONTIG_SHAPES) + [(256,)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_arctanh_out_noncontiguous(shape, dtype):
+    if not IS_KUNLUNXIN:
+        pytest.skip("kunlunxin-only non-contiguous arctanh_out regression")
+    # Regression: out= must honour a strided output view such as buffer[::2]
+    # instead of writing it as dense flat storage (which would corrupt the
+    # interleaved elements of the underlying buffer).
+    inp = torch.empty(shape, dtype=dtype, device=flag_gems.device).uniform_(-0.99, 0.99)
+    if IS_KUNLUNXIN:
+        ref_inp = utils.to_reference(inp).cpu()
+    else:
+        ref_inp = utils.to_reference(inp)
+    ref_out = torch.arctanh(ref_inp)
+
+    sentinel = 7.0
+    storage_shape = (2 * shape[0],) + tuple(shape[1:])
+    buffer = torch.full(storage_shape, sentinel, dtype=dtype, device=flag_gems.device)
+    out = buffer[::2]
+    assert not out.is_contiguous()
+
+    res = flag_gems.arctanh_out(inp, out=out)
+
+    assert res is out
+    utils.gems_assert_close(out, ref_out, dtype)
+    expected_gap = torch.full(shape, sentinel, dtype=dtype)
+    utils.gems_assert_equal(buffer[1::2], expected_gap)
 
 
 @pytest.mark.arctanh
@@ -79,16 +120,19 @@ def test_arctanh_byte_promote(shape, dtype):
     # is [-1, 1], so byte values are mapped into {-1, 0, 1} — a plain scale-then-
     # cast collapses to all zeros, and the |x| -> 1 boundary is what ATen's
     # promotion must get right (arctanh(±1) = ±inf).
-    inp = utils.randint_in_range(shape, dtype).to(flag_gems.device)
+    # Build the {-1, 0, 1} window on the host: int8/uint8 remainder is
+    # unsupported by the device xdnn wrapper on Kunlunxin (and by the Ascend
+    # aclnn path noted above).
+    inp = utils.randint_in_range(shape, dtype)
     inp = torch.where(
         inp % 3 == 0,
-        torch.zeros((), dtype=dtype, device=flag_gems.device),
+        torch.zeros((), dtype=dtype),
         torch.where(
             inp % 3 == 1,
-            torch.ones((), dtype=dtype, device=flag_gems.device),
-            torch.full((), -1, dtype=dtype, device=flag_gems.device),
+            torch.ones((), dtype=dtype),
+            torch.full((), -1, dtype=dtype),
         ),
-    )
+    ).to(flag_gems.device)
     ref_inp = utils.to_reference(inp, True)
 
     ref_out = torch.arctanh(ref_inp)
@@ -232,7 +276,12 @@ def test_arctanh_special_values(dtype):
         dtype=dtype,
         device=flag_gems.device,
     )
-    ref_values = utils.to_reference(values, True)
+    if IS_KUNLUNXIN:
+        # Native XPU ATen arctanh loses the sign of -0.0, so build the
+        # reference on CPU to check against ATen's CPU semantics.
+        ref_values = utils.to_reference(values.cpu(), True)
+    else:
+        ref_values = utils.to_reference(values, True)
 
     ref_out = torch.arctanh(ref_values)
     res_out = flag_gems.arctanh(values)
