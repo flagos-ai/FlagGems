@@ -184,10 +184,54 @@ def _negate_into(source, out):
     return neg_func(source, out0=out)
 
 
+def _physical_view(tensor):
+    """``tensor`` free of its lazy bits, and the bits it carried.
+
+    ``conj``, ``resolve_conj`` and ``resolve_neg`` are registered operators: called
+    here they would run FlagGems again. The storage is reached through a new view
+    that carries no bit instead.
+    """
+    conjugate, negative = tensor.is_conj(), tensor.is_neg()
+    if conjugate or negative:
+        tensor = tensor.as_strided(
+            tensor.shape, tensor.stride(), tensor.storage_offset()
+        )
+        torch._C._set_conj(tensor, False)
+        torch._C._set_neg(tensor, False)
+    return tensor, conjugate, negative
+
+
 def _neg_impl(inp):
-    if inp.is_complex():
-        return _negate_into(inp, torch.empty_like(inp))
-    return neg_func(inp)
+    """``-inp`` in a tensor of its own."""
+    if not inp.is_complex():
+        return neg_func(inp)
+    # A view with a lazy bit stands for its storage conjugated and negated, and
+    # ``view_as_real`` refuses the conjugate bit: the storage is read through a
+    # bit-free view. Each plane of the result is the stored plane, with its sign
+    # flipped once more by the negation and once by each bit that applies to it.
+    physical, conjugate, negative = _physical_view(inp)
+    if not conjugate and not negative:
+        return _negate_into(physical, torch.empty_like(inp))
+    planes = torch.view_as_real(physical)
+    out = torch.empty_like(inp)
+    out_planes = torch.view_as_real(out)
+    for plane, negate in ((0, not negative), (1, negative == conjugate)):
+        if negate:
+            neg_func(planes[..., plane], out0=out_planes[..., plane])
+        else:
+            out_planes[..., plane].copy_(planes[..., plane])
+    return out
+
+
+def _negate_in_place(inp):
+    """Negate ``inp`` in place and return it.
+
+    Negation commutes with conjugation and with negation itself, so the storage
+    behind a view with a lazy bit is negated and the view keeps its bit.
+    """
+    physical, _, _ = _physical_view(inp)
+    _negate_into(physical, physical)
+    return inp
 
 
 try:
@@ -225,7 +269,7 @@ _neg_graph.register_autograd(_neg_graph_backward)
 
 
 def _neg_inplace_graph_impl(inp):
-    return _negate_into(inp, inp)
+    return _negate_in_place(inp)
 
 
 def _neg_inplace_graph_fake(inp):
@@ -293,7 +337,7 @@ def neg_(A):
     if _needs_graph_op(A):
         return torch.ops.flag_gems._neg_inplace_graph_v1.default(A)
     logger.debug("GEMS NEG_")
-    return _negate_into(A, A)
+    return _negate_in_place(A)
 
 
 class NegInplaceFunction(torch.autograd.Function):
