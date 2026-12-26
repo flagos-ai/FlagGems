@@ -84,8 +84,13 @@ def miopen_batch_norm(
     mean = torch.empty(feat_dim, device=input.device, dtype=input.dtype)
     inv_std = torch.empty(feat_dim, device=input.device, dtype=input.dtype)
 
-    running_mean = input if running_mean is None else running_mean
-    running_var = input if running_var is None else running_var
+    if (running_mean is None) != (running_var is None):
+        raise ValueError(
+            "running_mean and running_var must either both be None or neither be None"
+        )
+    if running_mean is None:
+        running_mean = torch.zeros(feat_dim, dtype=input.dtype, device=input.device)
+        running_var = torch.ones(feat_dim, dtype=input.dtype, device=input.device)
 
     # exponential_average_factor is used as momentum
     # In batch_norm: new = (1 - momentum) * old + momentum * new
