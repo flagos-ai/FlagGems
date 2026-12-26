@@ -171,7 +171,6 @@
 - nested_tensor_strides
 - nested_view_from_buffer
 - nested_view_from_buffer_backward
-- nested_view_from_buffer_copy
 - nested_view_from_jagged
 - new_zeros_with_same_feature_meta
 - nll_loss2d_forward_backward
