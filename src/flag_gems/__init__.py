@@ -3693,15 +3693,15 @@ _FULL_CONFIG = (
     ("var", var),
     ("var.correction", var_correction),
     ("var.dim", var_dim),
-    # Only the generic wrapper builds a VarMeanFunction node. Forward-only
-    # backend overrides need ATen's autograd formula.
+    # Providers that attach VarMeanFunction own the precision-preserving
+    # backward. Forward-only overrides retain ATen's autograd formula.
     (
         "var_mean.correction",
         var_mean,
         None,
         (
             ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
-            if var_mean is _ops.var_mean
+            if getattr(var_mean, "attaches_autograd", False)
             else ()
         ),
     ),
