@@ -70,6 +70,40 @@ def _atol(dtype):
     return 2e-2 if dtype in (torch.float16, torch.bfloat16) else 1e-4
 
 
+def _make_out(shape, layout, dtype, fill=-7.0):
+    """Allocate an ``out`` buffer with the requested storage layout.
+
+    ``transposed`` keeps the last stride at one while making the other strides
+    non-contiguous (direct GEMM store); ``strided_last`` gives the last dim a
+    stride of two, which forces the scatter path.
+    """
+    if layout == "contiguous":
+        return torch.full(shape, fill, dtype=dtype, device=flag_gems.device)
+    if len(shape) == 5:
+        n, c, d, h, w = shape
+        if layout == "transposed":
+            base = torch.full(
+                (n, c, h, d, w), fill, dtype=dtype, device=flag_gems.device
+            )
+            return base.transpose(2, 3)
+        if layout == "strided_last":
+            base = torch.full(
+                (n, c, d, h, 2 * w), fill, dtype=dtype, device=flag_gems.device
+            )
+            return base[..., ::2]
+    else:
+        c, d, h, w = shape
+        if layout == "transposed":
+            base = torch.full((c, h, d, w), fill, dtype=dtype, device=flag_gems.device)
+            return base.transpose(1, 2)
+        if layout == "strided_last":
+            base = torch.full(
+                (c, d, h, 2 * w), fill, dtype=dtype, device=flag_gems.device
+            )
+            return base[..., ::2]
+    raise ValueError(f"unknown layout {layout}")
+
+
 @pytest.mark.slow_conv_transpose3d
 @pytest.mark.parametrize("shape, weight_shape", SHAPES_AND_WEIGHTS)
 @pytest.mark.parametrize("stride, padding", STRIDE_PADDING)
@@ -216,3 +250,220 @@ def test_slow_conv_transpose3d_scalar_stride(dtype):
     )
     assert res_out.device == inp.device
     utils.gems_assert_close(res_out, ref_out, dtype, atol=_atol(dtype))
+
+
+@pytest.mark.slow_conv_transpose3d
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_slow_conv_transpose3d_unbatched(dtype):
+    """A 4-D input is one unbatched volume and returns a 4-D output."""
+    shape = (3, 5, 6, 7)
+    weight_shape = (3, 4, 2, 2, 2)
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(weight_shape, dtype=dtype, device=flag_gems.device)
+    bias = torch.randn(weight_shape[1], dtype=dtype, device=flag_gems.device)
+    ref_inp = _reference_input(inp, True)
+    ref_weight = _reference_input(weight, True)
+    ref_bias = _reference_input(bias, True)
+
+    kernel_size = list(weight_shape[2:])
+    stride = [2, 1, 1]
+    padding = [1, 0, 2]
+
+    ref_out = torch.ops.aten.slow_conv_transpose3d(
+        ref_inp,
+        ref_weight,
+        kernel_size,
+        ref_bias,
+        stride,
+        padding,
+        [0, 0, 0],
+        [1, 1, 1],
+    )
+    res_out = flag_gems.slow_conv_transpose3d(
+        inp, weight, kernel_size, bias, stride, padding, [0, 0, 0], [1, 1, 1]
+    )
+    assert res_out.device == inp.device
+    assert res_out.dim() == 4
+    assert res_out.shape == ref_out.shape
+    utils.gems_assert_close(res_out, ref_out, dtype, atol=_atol(dtype))
+
+
+@pytest.mark.slow_conv_transpose3d
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("layout", ["contiguous", "transposed", "strided_last"])
+def test_slow_conv_transpose3d_out(layout, dtype):
+    """``out=`` writes into the supplied buffer for contiguous and strided layouts."""
+    shape = (2, 3, 4, 5, 6)
+    weight_shape = (3, 4, 2, 2, 2)
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(weight_shape, dtype=dtype, device=flag_gems.device)
+    bias = torch.randn(weight_shape[1], dtype=dtype, device=flag_gems.device)
+    ref_inp = _reference_input(inp, True)
+    ref_weight = _reference_input(weight, True)
+    ref_bias = _reference_input(bias, True)
+
+    kernel_size = list(weight_shape[2:])
+    stride = [2, 1, 2]
+    padding = [1, 0, 1]
+
+    ref_out = torch.ops.aten.slow_conv_transpose3d(
+        ref_inp,
+        ref_weight,
+        kernel_size,
+        ref_bias,
+        stride,
+        padding,
+        [0, 0, 0],
+        [1, 1, 1],
+    )
+    out = _make_out(tuple(ref_out.shape), layout, dtype)
+    assert out.is_contiguous() == (layout == "contiguous")
+    res_out = flag_gems.slow_conv_transpose3d(
+        inp,
+        weight,
+        kernel_size,
+        bias,
+        stride,
+        padding,
+        [0, 0, 0],
+        [1, 1, 1],
+        out=out,
+    )
+    assert res_out is out
+    assert res_out.data_ptr() == out.data_ptr()
+    utils.gems_assert_close(out, ref_out, dtype, atol=_atol(dtype))
+
+
+@pytest.mark.slow_conv_transpose3d
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("layout", ["contiguous", "transposed", "strided_last"])
+def test_slow_conv_transpose3d_unbatched_out(layout, dtype):
+    """A 4-D input accepts and writes a 4-D ``out`` buffer."""
+    shape = (3, 5, 6, 7)
+    weight_shape = (3, 4, 2, 2, 2)
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(weight_shape, dtype=dtype, device=flag_gems.device)
+    bias = torch.randn(weight_shape[1], dtype=dtype, device=flag_gems.device)
+    ref_inp = _reference_input(inp, True)
+    ref_weight = _reference_input(weight, True)
+    ref_bias = _reference_input(bias, True)
+
+    kernel_size = list(weight_shape[2:])
+    stride = [2, 1, 1]
+    padding = [1, 0, 2]
+
+    ref_out = torch.ops.aten.slow_conv_transpose3d(
+        ref_inp,
+        ref_weight,
+        kernel_size,
+        ref_bias,
+        stride,
+        padding,
+        [0, 0, 0],
+        [1, 1, 1],
+    )
+    out = _make_out(tuple(ref_out.shape), layout, dtype)
+    res_out = flag_gems.slow_conv_transpose3d(
+        inp,
+        weight,
+        kernel_size,
+        bias,
+        stride,
+        padding,
+        [0, 0, 0],
+        [1, 1, 1],
+        out=out,
+    )
+    assert res_out is out
+    assert out.dim() == 4
+    utils.gems_assert_close(out, ref_out, dtype, atol=_atol(dtype))
+
+
+@pytest.mark.slow_conv_transpose3d
+@pytest.mark.parametrize("bias_on", [False, True])
+def test_slow_conv_transpose3d_zero_in_channels(bias_on):
+    """Empty contraction (``C_in == 0``) returns the bias (or zero) fill."""
+    dtype = torch.float32
+    inp = torch.empty((1, 0, 3, 4, 4), dtype=dtype, device=flag_gems.device)
+    weight = torch.empty((0, 3, 2, 2, 2), dtype=dtype, device=flag_gems.device)
+    bias = torch.randn(3, dtype=dtype, device=flag_gems.device) if bias_on else None
+
+    res_out = flag_gems.slow_conv_transpose3d(
+        inp, weight, [2, 2, 2], bias, [1, 1, 1], [0, 0, 0], [0, 0, 0], [1, 1, 1]
+    )
+
+    assert res_out.shape == (1, 3, 4, 5, 5)
+    expected = (
+        bias.reshape(1, 3, 1, 1, 1).expand_as(res_out)
+        if bias_on
+        else torch.zeros_like(res_out)
+    )
+    assert torch.equal(res_out, expected)
+
+
+@pytest.mark.slow_conv_transpose3d
+@pytest.mark.parametrize("bias_on", [False, True])
+def test_slow_conv_transpose3d_zero_in_channels_out(bias_on):
+    """The empty-contraction fill honours a non-contiguous ``out`` layout."""
+    dtype = torch.float32
+    inp = torch.empty((1, 0, 3, 4, 4), dtype=dtype, device=flag_gems.device)
+    weight = torch.empty((0, 3, 2, 2, 2), dtype=dtype, device=flag_gems.device)
+    bias = torch.randn(3, dtype=dtype, device=flag_gems.device) if bias_on else None
+
+    out = _make_out((1, 3, 4, 5, 5), "strided_last", dtype)
+    res_out = flag_gems.slow_conv_transpose3d(
+        inp,
+        weight,
+        [2, 2, 2],
+        bias,
+        [1, 1, 1],
+        [0, 0, 0],
+        [0, 0, 0],
+        [1, 1, 1],
+        out=out,
+    )
+
+    assert res_out is out
+    expected = (
+        bias.reshape(1, 3, 1, 1, 1).expand_as(out) if bias_on else torch.zeros_like(out)
+    )
+    assert torch.equal(out, expected)
+
+
+@pytest.mark.slow_conv_transpose3d
+@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize("bias_on", [False, True])
+def test_slow_conv_transpose3d_empty_spatial(axis, bias_on):
+    """An empty spatial extent made non-empty by padding returns the fill."""
+    dtype = torch.float32
+    shape = [1, 2, 3, 3, 3]
+    shape[2 + axis] = 0
+    shape = tuple(shape)
+    weight_shape = (2, 3, 3, 2, 2)
+    inp = torch.empty(shape, dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(weight_shape, dtype=dtype, device=flag_gems.device)
+    bias = (
+        torch.randn(weight_shape[1], dtype=dtype, device=flag_gems.device)
+        if bias_on
+        else None
+    )
+
+    res_out = flag_gems.slow_conv_transpose3d(
+        inp, weight, [3, 2, 2], bias, [1, 1, 1], [0, 0, 0], [0, 0, 0], [1, 1, 1]
+    )
+
+    # D_out = (D_in - 1) + (kD - 1) + 1 = D_in + kD - 1, likewise for H / W.
+    expected_shape = (
+        1,
+        3,
+        (0 if axis == 0 else 3) + 3 - 1,
+        (0 if axis == 1 else 3) + 2 - 1,
+        (0 if axis == 2 else 3) + 2 - 1,
+    )
+    assert res_out.shape == expected_shape
+    expected = (
+        bias.reshape(1, 3, 1, 1, 1).expand_as(res_out)
+        if bias_on
+        else torch.zeros_like(res_out)
+    )
+    assert torch.equal(res_out, expected)

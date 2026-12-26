@@ -235,6 +235,76 @@ def _sct3d_fwd_kernel(
     tl.store(ooff, acc.to(o_ptr.dtype.element_ty), mask=com[:, None] & spm[None, :])
 
 
+@triton.jit
+def _sct3d_fill_kernel(
+    o_ptr,
+    b_ptr,
+    TOTAL,
+    C_out,
+    oC,
+    oD,
+    oH,
+    oW,
+    oN,
+    D_out,
+    H_out,
+    W_out,
+    bC,
+    HAS_BIAS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    ok = off < TOTAL
+    ow = off % W_out
+    t = off // W_out
+    oh = t % H_out
+    t = t // H_out
+    od = t % D_out
+    t = t // D_out
+    co = t % C_out
+    n = t // C_out
+    if HAS_BIAS:
+        v = tl.load(b_ptr + co * bC, mask=ok, other=0.0)
+    else:
+        v = tl.zeros((BLOCK,), dtype=o_ptr.dtype.element_ty)
+    dst = n * oN + co * oC + od * oD + oh * oH + ow * oW
+    tl.store(o_ptr + dst, v.to(o_ptr.dtype.element_ty), mask=ok)
+
+
+def _fill_empty_contraction(out, bias):
+    """Fill ``out`` with ``bias`` (or zero) for an empty contraction.
+
+    When the input has no elements (``x.numel() == 0``) or no input channels
+    (``C_in == 0``), the transposed convolution reduces to broadcasting the bias
+    over the output, but the output can still be non-empty because of padding.
+    Launching the gather kernel with such an input would dereference an empty
+    base pointer, so fill the output with a pure elementwise kernel instead.
+    """
+    total = out.numel()
+    if total == 0:
+        return
+    _, c_out, d_out, h_out, w_out = out.shape
+    BLOCK = 256
+    grid = (_cdiv(total, BLOCK),)
+    _sct3d_fill_kernel[grid](
+        out,
+        bias if bias is not None else out,
+        total,
+        c_out,
+        out.stride(1),
+        out.stride(2),
+        out.stride(3),
+        out.stride(4),
+        out.stride(0),
+        d_out,
+        h_out,
+        w_out,
+        bias.stride(0) if bias is not None else 0,
+        HAS_BIAS=bias is not None,
+        BLOCK=BLOCK,
+    )
+
+
 def _pow2_leq(value, lo, hi):
     """Largest power of two in [lo, hi] that does not exceed value (or lo)."""
     p = lo
@@ -361,20 +431,30 @@ def slow_conv_transpose3d(
     W_out = (W_in - 1) * st[2] - 2 * pa[2] + dl[2] * (kW - 1) + op[2] + 1
 
     shape = (N, C_out, D_out, H_out, W_out)
+    expected = shape[1:] if unbatched else shape
     if out is None:
         out_t = torch.empty(shape, device=x.device, dtype=x.dtype)
     else:
         if not torch.is_tensor(out):
             raise TypeError("slow_conv_transpose3d: out must be a Tensor")
-        if tuple(out.shape) != shape:
+        if tuple(out.shape) != expected:
             raise RuntimeError(
                 "slow_conv_transpose3d: out shape %s does not match expected %s"
-                % (tuple(out.shape), shape)
+                % (tuple(out.shape), expected)
             )
-        out_t = out
+        # The kernel indexes the 5-D view by strides, so an unbatched 4-D out
+        # can be written in place and the caller's object is returned directly.
+        out_t = out.unsqueeze(0) if unbatched else out
 
     S = D_out * H_out * W_out
     if out_t.numel() == 0 or S == 0:
+        if out is not None:
+            return out
+        return out_t.squeeze(0) if unbatched else out_t
+    if C_in == 0 or x.numel() == 0:
+        _fill_empty_contraction(out_t, bias)
+        if out is not None:
+            return out
         return out_t.squeeze(0) if unbatched else out_t
 
     dtype = x.dtype
@@ -454,4 +534,6 @@ def slow_conv_transpose3d(
         num_warps=num_warps,
     )
 
+    if out is not None:
+        return out
     return out_t.squeeze(0) if unbatched else out_t

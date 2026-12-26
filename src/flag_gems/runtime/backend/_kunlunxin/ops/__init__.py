@@ -1092,6 +1092,7 @@ from .slow_conv_dilated2d import (  # noqa: F401
     slow_conv_dilated2d_out,
 )
 from .slow_conv_dilated3d import slow_conv_dilated3d, slow_conv_dilated3d_out
+from .slow_conv_transpose3d import slow_conv_transpose3d  # noqa: F401
 from .smooth_l1_loss import smooth_l1_loss, smooth_l1_loss_backward, smooth_l1_loss_out
 from .soft_margin_loss import soft_margin_loss, soft_margin_loss_out  # noqa: F401
 from .soft_margin_loss_backward import soft_margin_loss_backward
@@ -1422,6 +1423,38 @@ def _patch_lu_unpack_ops_module():
 
 
 _patch_lu_unpack_ops_module()
+
+_slow_conv_transpose3d_ops_patched = False
+
+
+def _patch_slow_conv_transpose3d_ops_module():
+    """Route ``flag_gems.ops.slow_conv_transpose3d`` to the vendor kernel.
+
+    ``SpecOpRegistrar`` only swaps the top-level ``flag_gems.<name>``, but
+    ``benchmark/test_slow_conv_transpose3d.py`` passes
+    ``flag_gems.ops.slow_conv_transpose3d`` directly as ``gems_op``.  Same
+    process-global, idempotent pattern as ``_patch_lu_unpack_ops_module``.
+    """
+    global _slow_conv_transpose3d_ops_patched
+    if _slow_conv_transpose3d_ops_patched:
+        return
+    _slow_conv_transpose3d_ops_patched = True
+
+    import importlib
+
+    try:
+        _generic_module = importlib.import_module("flag_gems.ops.slow_conv_transpose3d")
+    except ImportError:
+        return
+    _generic_module.slow_conv_transpose3d = slow_conv_transpose3d
+
+    import flag_gems
+
+    if getattr(flag_gems, "ops", None) is not None:
+        setattr(flag_gems.ops, "slow_conv_transpose3d", slow_conv_transpose3d)
+
+
+_patch_slow_conv_transpose3d_ops_module()
 
 # Importing from the submodule above rebinds this name to the module; rebind
 # the function so the vendor override is registered.
@@ -2470,6 +2503,7 @@ __all__ = [
     "slice_scatter",
     "slow_conv_dilated3d",
     "slow_conv_dilated3d_out",
+    "slow_conv_transpose3d",
     "smooth_l1_loss",
     "smooth_l1_loss_backward",
     "smooth_l1_loss_out",
