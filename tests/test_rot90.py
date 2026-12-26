@@ -95,6 +95,15 @@ def _rot90_input(shape, dtype):
 @pytest.mark.parametrize("dtype", ROT90_SPEC_DTYPES)
 @pytest.mark.parametrize("shape", ROT90_SPEC_SHAPES)
 def test_rot90_spec_grid(shape, dtype, k):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and dtype == torch.int64
+        and k % 4 != 0
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "enflame device-side aten::rot90 aborts on int64 input when k % 4 != 0"
+        )
     inp = _rot90_input(shape, dtype)
     ref_inp = utils.to_reference(inp)
 
