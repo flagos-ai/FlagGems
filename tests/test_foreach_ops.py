@@ -944,8 +944,10 @@ def test_accuracy_foreach_pow_bool_base(exponent):
     device = flag_gems.device
     inp = [torch.tensor([True, True, False], dtype=torch.bool, device=device)]
     ref_inp = [to_reference(t) for t in inp]
-    if flag_gems.vendor_name == "ascend":
-        # The bool overloads require ATen's exact value and dtype contract.
+    if flag_gems.vendor_name in ("ascend", "mthreads"):
+        # Native MUSA MUDNN PowScalar rejects a bool base, although ATen
+        # defines this overload. Compare the actual device result with an
+        # independent CPU ATen reference, as on Ascend.
         ref_inp = [torch.tensor([True, True, False], dtype=torch.bool, device="cpu")]
 
     res = _gems("_foreach_pow.Scalar")(inp, exponent)
