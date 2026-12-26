@@ -32,6 +32,7 @@ from flag_gems.ops import *  # noqa: F403
 from flag_gems.ops._dirichlet_grad import _HAS_MAP_ELEMENTWISE
 from flag_gems.ops._upsample_nearest_exact2d import _upsample_nearest_exact2d_out
 from flag_gems.ops.conv_depthwise3d import conv_depthwise3d as _generic_conv_depthwise3d
+from flag_gems.ops.expand_backward import ExpandFunction as _expand_function
 from flag_gems.ops.real import real_conjugate, real_device
 from flag_gems.ops.sgn import _sgn_view_keys
 from flag_gems.ops.sparse_coo_tensor_with_dims_and_tensors import (
@@ -183,6 +184,20 @@ if vendor_name in ("nvidia", "mthreads"):
     )
 else:
     _quantile_config = (("quantile", quantile),)
+
+
+# Autograd bridge for ``expand``: keeps the FlagGems zero-copy forward on the
+# device key and routes the differentiable path through ExpandFunction, whose
+# backward runs the Triton sum-over-expanded-axes kernel.
+
+
+def _expand_autograd(inp, size):
+    if isinstance(inp, torch.Tensor) and inp.requires_grad and torch.is_grad_enabled():
+        return _expand_function.apply(inp, size)
+    return expand(inp, size)
+
+
+_expand_dispatch = ((AUTOGRAD_BACKEND_DISPATCH_KEY, _expand_autograd),)
 
 
 def _can_register_values_coo():
@@ -1911,6 +1926,7 @@ _FULL_CONFIG = (
     ("exp2", exp2),
     ("exp2_", exp2_),
     ("exp_", exp_),
+    ("expand", expand, None, _expand_dispatch),
     ("expand_copy", expand_copy),
     ("expm1", expm1),
     ("expm1.out", expm1_out),

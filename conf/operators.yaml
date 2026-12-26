@@ -7104,6 +7104,44 @@ ops:
   - Math
   stages:
   - stable: '4.1'
+- id: expand
+  description: Returns a new view of the input tensor with singleton dimensions
+    expanded to a larger size via a zero-copy as_strided view.
+  for:
+  - expand
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
+- id: expand_
+  description: In-place variant of `expand` -- expands the tensor in place when
+    the size change is compatible with the existing strides.
+  for:
+  - expand_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
+- id: expand_backward
+  description: |
+    Computes the gradient of `expand()` with respect to `input` by summing
+    `grad_output` over every broadcast dimension back to the input shape
+    (`grad_output.sum_to_size(input.shape)`).
+  for:
+    - expand_backward
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - Math
+  stages:
+    - alpha: '5.6'
 - id: expand_copy
   description: Returns a copy of the input tensor expanded by broadcasting singleton
     dimensions.
