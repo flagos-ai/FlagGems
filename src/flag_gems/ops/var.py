@@ -132,12 +132,23 @@ def var_kernel_2(
     tl.store(Var, var)
 
 
+def _correction_from_unbiased(unbiased):
+    return 1 if unbiased else 0
+
+
 def var(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS VAR")
+    # aten::var(Tensor self, bool unbiased=True) is registered to this function
+    # and the dispatcher passes ``unbiased`` positionally, in the ``dim`` slot.
+    if isinstance(dim, bool):
+        if correction is None:
+            correction = _correction_from_unbiased(dim)
+        dim = None
     if correction is None:
         correction = 1.0
 
-    if dim is None or len(dim) == x.ndim:
+    # An empty dim list means "reduce over every dimension", as in ATen.
+    if dim is None or len(dim) == 0 or len(dim) == x.ndim:
         dim = list(range(x.ndim))
         shape = [1] * x.ndim
         N = x.numel()
@@ -172,8 +183,12 @@ def var(x, dim=None, *, correction=None, keepdim=False):
     return var
 
 
-def var_dim(x, dim=None, *, correction=None, keepdim=False):
+def var_dim(x, dim=None, unbiased=True, keepdim=False, *, correction=None):
+    # Matches aten::var.dim(Tensor self, int[1]? dim, bool unbiased=True,
+    # bool keepdim=False): the dispatcher passes unbiased/keepdim positionally.
     logger.debug("GEMS VAR_DIM")
+    if correction is None:
+        correction = _correction_from_unbiased(unbiased)
     return var(x, dim=dim, correction=correction, keepdim=keepdim)
 
 
