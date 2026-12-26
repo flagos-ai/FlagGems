@@ -204,9 +204,27 @@ def test_std_mean_backward_complex(dtype, output, dim):
             "enflame GCU has no native FP64 arithmetic; "
             "complex128 std_mean cannot be compiled on this backend"
         )
-    sample_device = "cpu" if is_ascend else flag_gems.device
+    if (
+        flag_gems.vendor_name == "kunlunxin"
+        and not utils.fp64_is_supported
+        and dtype == torch.complex128
+    ):
+        pytest.skip("Kunlun narrows complex128 to complex64 on creation and transfer")
+
+    # GCU's normal sampler rejects complex outputs. Copy the real and
+    # imaginary components without asking the backend to cast complex data.
+    is_gcu = flag_gems.vendor_name == "enflame"
+    sample_device = "cpu" if is_ascend or is_gcu else flag_gems.device
+
+    def transfer(tensor, device):
+        if is_gcu and tensor.is_complex():
+            parts = torch.view_as_real(tensor.detach()).to(device).contiguous()
+            return torch.view_as_complex(parts)
+        return tensor.to(device)
+
     sample = torch.randn(3, 4, dtype=dtype, device=sample_device)
-    inp = sample.to(flag_gems.device).detach().requires_grad_()
+    inp = transfer(sample, flag_gems.device).detach().requires_grad_()
+    assert sample.dtype == inp.dtype == dtype
     # The native Kunlun complex VJP calls an unsupported mean kernel.
     # Promote the represented components on CPU, outside the tested dispatch.
     parts = torch.view_as_real(inp.detach())
@@ -222,22 +240,29 @@ def test_std_mean_backward_complex(dtype, output, dim):
     assert res[0].device == res[1].device == inp.device
     assert res[0].dtype == parts.dtype and res[1].dtype == dtype
     for result, reference in zip(res, ref):
-        utils.gems_assert_close(result, reference, result.dtype, atol=2e-5)
+        utils.gems_assert_close(
+            transfer(result, "cpu"), reference, result.dtype, atol=2e-5
+        )
     indices = {"std": (0,), "mean": (1,), "both": (0, 1)}[output]
     outputs = tuple(res[i] for i in indices)
     refs = tuple(ref[i] for i in indices)
     grads = tuple(
-        torch.randn(value.shape, dtype=value.dtype, device=sample_device).to(
-            value.device
+        transfer(
+            torch.randn(value.shape, dtype=value.dtype, device=sample_device),
+            value.device,
         )
         for value in outputs
     )
     actual = torch.autograd.grad(outputs, inp, grads)[0]
     expected = torch.autograd.grad(
-        refs, ref_inp, tuple(grad.cpu().to(value) for grad, value in zip(grads, refs))
+        refs,
+        ref_inp,
+        tuple(transfer(grad, "cpu").to(value) for grad, value in zip(grads, refs)),
     )[0]
     assert actual.device == inp.device and actual.dtype == dtype
-    utils.gems_assert_close(actual, expected.to(dtype=actual.dtype), dtype, atol=2e-5)
+    utils.gems_assert_close(
+        transfer(actual, "cpu"), expected.to(dtype=actual.dtype), dtype, atol=2e-5
+    )
 
 
 @pytest.mark.std_mean_backward
