@@ -393,6 +393,24 @@ def rms_norm_grad_fused_persistent_kernel(
     tl.store(DW_PARTIAL + pid * N + cols, dw_acc, mask=mask)
 
 
+@libentry()
+@triton.jit
+def rms_norm_grad_dw_reduce_kernel(
+    DW_PARTIAL,
+    DW,
+    num_progs,
+    N,
+    BLOCK_N: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    cols = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = cols < N
+    acc = tl.zeros([BLOCK_N], dtype=tl.float32)
+    for row in range(0, num_progs):
+        acc += tl.load(DW_PARTIAL + row * N + cols, mask=mask, other=0.0)
+    tl.store(DW + cols, acc, mask=mask)
+
+
 def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
     logger.debug("GEMS RMS_NORM_BACKWARD")
     dim = x.ndim - len(normalized_shape)
@@ -447,11 +465,16 @@ def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
                 BLOCK_SIZE=BLOCK_SIZE,
                 num_warps=num_warps,
             )
-            dw = (
-                torch.sum(partial_dw, dim=0, dtype=torch.float32)
-                .to(weight.dtype)
-                .reshape(weight.shape)
+            dw = torch.empty(N, dtype=weight.dtype, device=weight.device)
+            REDUCE_BLOCK_N = min(1024, triton.next_power_of_2(N))
+            rms_norm_grad_dw_reduce_kernel[(triton.cdiv(N, REDUCE_BLOCK_N),)](
+                partial_dw,
+                dw,
+                num_progs,
+                N,
+                BLOCK_N=REDUCE_BLOCK_N,
             )
+            dw = dw.reshape(weight.shape)
             return dx, dw
 
         BLOCK_SIZE = 2048
@@ -483,11 +506,16 @@ def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
             ROW_BLOCK_SIZE,
             COL_BLOCK_SIZE,
         )
-        dw = (
-            torch.sum(partial_buffer, dim=0, dtype=torch.float32)
-            .to(x.dtype)
-            .reshape(-1)
+        dw = torch.empty(N, dtype=weight.dtype, device=weight.device)
+        REDUCE_BLOCK_N = min(1024, triton.next_power_of_2(N))
+        rms_norm_grad_dw_reduce_kernel[(triton.cdiv(N, REDUCE_BLOCK_N),)](
+            partial_buffer,
+            dw,
+            row_block_num,
+            N,
+            BLOCK_N=REDUCE_BLOCK_N,
         )
+        dw = dw.reshape(weight.shape)
 
     return dx, dw
 

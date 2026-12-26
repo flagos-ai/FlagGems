@@ -390,10 +390,11 @@ def test_rms_norm_fused_backward(shape, dtype):
     w = torch.randn((N,), dtype=dtype, device=flag_gems.device)
     dy = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
-    x_ref = x.detach().clone().to(torch.float32).requires_grad_(True)
-    w_ref = w.detach().clone().to(torch.float32).requires_grad_(True)
+    x_ref = utils.to_reference(x, True).detach().requires_grad_(True)
+    w_ref = utils.to_reference(w, True).detach().requires_grad_(True)
+    dy_ref = utils.to_reference(dy, True)
     y_ref = x_ref * torch.rsqrt(x_ref.pow(2).mean(-1, keepdim=True) + 1e-5) * w_ref
-    y_ref.backward(dy.to(torch.float32))
+    y_ref.backward(dy_ref)
 
     x_gem = x.detach().clone().requires_grad_(True)
     w_gem = w.detach().clone().requires_grad_(True)
