@@ -185,3 +185,71 @@ def test_pow_scalar(scalar, shape, dtype):
     res_out = flag_gems.pow_scalar(inp1, inp2)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+def _pow_entry_points():
+    # The ARM backend overrides pow with its own entry points (including a
+    # numpy fast path for small tensors); test those where they are active.
+    if flag_gems.vendor_name == "arm":
+        from flag_gems.runtime.backend._arm import ops as arm_ops
+
+        return arm_ops
+    return flag_gems
+
+
+@pytest.mark.pow_tensor_scalar
+@pytest.mark.parametrize(
+    "dtype, scalar",
+    [
+        (torch.bfloat16, 2),
+        (torch.bfloat16, 3.0),
+        (torch.bfloat16, 0.5),
+        (torch.float16, 2.5),
+        (torch.float32, 2.0),
+        (torch.int64, 2.0),
+        (torch.int64, 0.5),
+        (torch.int64, 2),
+    ],
+)
+def test_pow_tensor_scalar_small_tensor_dtype(dtype, scalar):
+    # Small tensors take the ARM numpy fast path; the result dtype and values
+    # must still follow torch's type promotion (numpy has no bfloat16 and
+    # promotes integer inputs differently).
+    shape = (4, 6)
+    if dtype.is_floating_point:
+        inp = torch.rand(shape, dtype=dtype, device=flag_gems.device) + 0.5
+    else:
+        inp = torch.randint(1, 5, shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.pow(ref_inp, scalar)
+    res_out = _pow_entry_points().pow_tensor_scalar(inp, scalar)
+
+    assert res_out.dtype == ref_out.dtype
+    if ref_out.dtype.is_floating_point:
+        utils.gems_assert_close(res_out, ref_out, ref_out.dtype, equal_nan=True)
+    else:
+        utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.pow_tensor_tensor
+@pytest.mark.parametrize(
+    "dtype, exp_dtype, exp_shape",
+    [
+        (torch.bfloat16, torch.bfloat16, (4, 6)),
+        (torch.float32, torch.float64, ()),
+        (torch.float16, torch.float32, ()),
+    ],
+)
+def test_pow_tensor_tensor_small_tensor_dtype(dtype, exp_dtype, exp_shape):
+    shape = (4, 6)
+    inp = torch.rand(shape, dtype=dtype, device=flag_gems.device) + 0.5
+    exponent = torch.rand(exp_shape, dtype=exp_dtype, device=flag_gems.device) + 0.5
+    ref_inp = utils.to_reference(inp)
+    ref_exp = utils.to_reference(exponent)
+
+    ref_out = torch.pow(ref_inp, ref_exp)
+    res_out = _pow_entry_points().pow_tensor_tensor(inp, exponent)
+
+    assert res_out.dtype == ref_out.dtype
+    utils.gems_assert_close(res_out, ref_out, ref_out.dtype, equal_nan=True)
