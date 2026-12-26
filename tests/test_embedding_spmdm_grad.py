@@ -105,21 +105,22 @@ def _reference_grad_table(grad_output, indices, weights, num_embeddings):
 
 
 def _reference_grad_weights(grad_output, table, indices):
-    batch_size, bag_size = indices.shape
+    num_embeddings = table.shape[0]
     flat_indices = indices.reshape(-1).to(torch.int64)
     expanded_grad = (
         grad_output[:, None, :]
-        .expand(batch_size, bag_size, grad_output.shape[1])
+        .expand(indices.shape[0], indices.shape[1], grad_output.shape[1])
         .reshape(-1, grad_output.shape[1])
     )
-    selected_table = torch.index_select(table, 0, flat_indices)
+    valid = (flat_indices >= 0) & (flat_indices < num_embeddings)
+    clamped_indices = flat_indices.clamp(0, num_embeddings - 1)
+    selected_table = torch.index_select(table, 0, clamped_indices)
     # Compute in float32 for the same reason as above.
-    return (
-        (selected_table.to(torch.float32) * expanded_grad.to(torch.float32))
-        .sum(dim=1)
-        .to(grad_output.dtype)
-        .reshape_as(indices)
-    )
+    grad_weights = (
+        selected_table.to(torch.float32) * expanded_grad.to(torch.float32)
+    ).sum(dim=1)
+    grad_weights = torch.where(valid, grad_weights, torch.zeros_like(grad_weights))
+    return grad_weights.to(grad_output.dtype).reshape_as(indices)
 
 
 def _reference_grad(grad_output, table, indices, weights):
@@ -143,13 +144,7 @@ def _assert_close(actual, expected, dtype, reduce_dim):
     utils.gems_assert_close(actual, expected, dtype, atol=atol, reduce_dim=reduce_dim)
 
 
-@pytest.mark.embedding_spmdm_grad
-@pytest.mark.parametrize("weighted", (False, True))
-@pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("shape", SHAPES)
-def test_embedding_spmdm_grad_matches_reference(shape, dtype, weighted):
-    table, indices, weights = _make_inputs(shape, dtype, weighted)
-    grad_output = torch.randn(shape[2], shape[1], dtype=dtype, device=flag_gems.device)
+def _assert_matches(shape, dtype, table, indices, weights, grad_output):
     actual_table, actual_weights = flag_gems.embedding_spmdm_grad(
         grad_output, table, indices, weights
     )
@@ -158,8 +153,7 @@ def test_embedding_spmdm_grad_matches_reference(shape, dtype, weighted):
     )
     assert actual_table.shape == table.shape
     assert actual_table.dtype == dtype
-    # ``grad_table`` is computed by atomic-add accumulation across the
-    # bag, so widen tolerance proportionally to the bag size.
+    # Widen the table-gradient tolerance proportionally to the bag size.
     _assert_close(actual_table, expected_table, dtype, reduce_dim=shape[3])
     if weights is None:
         assert actual_weights is None
@@ -168,6 +162,90 @@ def test_embedding_spmdm_grad_matches_reference(shape, dtype, weighted):
         assert actual_weights.dtype == dtype
         # ``grad_weights`` is a dot product along the embedding dim.
         _assert_close(actual_weights, expected_weights, dtype, reduce_dim=shape[1])
+
+
+def _run_case(shape, dtype, weighted, make_indices=None):
+    table, indices, weights = _make_inputs(shape, dtype, weighted)
+    if make_indices is not None:
+        make_indices(indices)
+    grad_output = torch.randn(shape[2], shape[1], dtype=dtype, device=flag_gems.device)
+    _assert_matches(shape, dtype, table, indices, weights, grad_output)
+
+
+@pytest.mark.embedding_spmdm_grad
+@pytest.mark.parametrize("weighted", (False, True))
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("shape", SHAPES)
+def test_embedding_spmdm_grad_matches_reference(shape, dtype, weighted):
+    _run_case(shape, dtype, weighted)
+
+
+@pytest.mark.embedding_spmdm_grad
+@pytest.mark.parametrize("weighted", (False, True))
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize(
+    "shape",
+    (
+        (17, 24, 3, 65),
+        (17, 24, 3, 96),
+        (17, 24, 3, 100),
+    ),
+)
+def test_embedding_spmdm_grad_long_bags(shape, dtype, weighted):
+    # bag_size > 64 takes the long-bag (NQ > 1) coefficient path.
+    _run_case(shape, dtype, weighted)
+
+
+@pytest.mark.embedding_spmdm_grad
+@pytest.mark.parametrize("weighted", (False, True))
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_embedding_spmdm_grad_invalid_indices(dtype, weighted):
+    shape = (17, 24, 3, 9)
+
+    def make_indices(indices):
+        indices[0, 0] = -1
+        indices[0, 1] = shape[0]
+        indices[1, :] = -1
+        indices[-1, -1] = -3
+
+    _run_case(shape, dtype, weighted, make_indices=make_indices)
+
+
+@pytest.mark.embedding_spmdm_grad
+@pytest.mark.parametrize("weighted", (False, True))
+@pytest.mark.parametrize(
+    "dtype,shape",
+    (
+        (torch.bfloat16, (17, 24, 3, 300)),
+        (torch.float16, (7, 16, 2, 2100)),
+    ),
+)
+def test_embedding_spmdm_grad_fp32_coefficients(dtype, shape, weighted):
+    # Exercises the use_fp32_c thresholds (bf16: S > 255, fp16: S > 2047).
+    _run_case(shape, dtype, weighted)
+
+
+@pytest.mark.embedding_spmdm_grad
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_embedding_spmdm_grad_direct_table_operand(dtype):
+    # V, D, and B are exact multiples of the host-padded GEMM tiles, so the
+    # weight-gradient GEMM consumes the contiguous embedding table directly.
+    shape = (512, 128, 128, 64)
+    _run_case(shape, dtype, True)
+
+
+@pytest.mark.embedding_spmdm_grad
+def test_embedding_spmdm_grad_column_major_grad_output():
+    shape = (512, 128, 128, 64)
+    dtype = torch.float16
+    table, indices, weights = _make_inputs(shape, dtype, True)
+    # Column-major grad_output: its transpose (the (D, B) GEMM operand) is
+    # row-major and can be consumed directly by mm_kernel_aligned.
+    grad_output = torch.randn(
+        shape[1], shape[2], dtype=dtype, device=flag_gems.device
+    ).t()
+    assert not grad_output.is_contiguous()
+    _assert_matches(shape, dtype, table, indices, weights, grad_output)
 
 
 @pytest.mark.embedding_spmdm_grad

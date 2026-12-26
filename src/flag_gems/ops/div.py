@@ -14,16 +14,30 @@
 
 import logging
 import numbers
+from dataclasses import replace
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 from flag_gems.utils.pointwise_dynamic import ComplexMode
+from flag_gems.utils.scalar_promotion import (
+    FP8_STORAGE_DTYPES,
+    cast_operand,
+    kernel_dtype,
+    narrow_ascend_weak_fp64_tensors,
+    pointwise_output,
+    promoted_dtypes,
+    scalar_payload,
+)
 from flag_gems.utils.triton_lang_extension import div_rn, fmod, trunc
 
 logger = logging.getLogger(__name__)
+
+_NVIDIA_TRUE_DIV_RN = tl.constexpr(runtime_device.vendor_name == "nvidia")
 
 
 @pointwise_dynamic(
@@ -86,101 +100,6 @@ true_div_func_scalar_tensor.register_complex(
 )
 
 
-def true_divide(A, B):
-    logger.debug("GEMS TRUE_DIVIDE")
-    if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
-        return true_div_func(A, B)
-    elif isinstance(A, torch.Tensor):
-        return true_div_func_tensor_scalar(A, B)
-    elif isinstance(B, torch.Tensor):
-        return true_div_func_scalar_tensor(A, B)
-    else:
-        # Both scalar
-        return torch.tensor(A / B)
-
-
-def true_divide_out(A, B, out):
-    logger.debug("GEMS TRUE_DIVIDE_OUT")
-    if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
-        return true_div_func(A, B, out0=out)
-    elif isinstance(A, torch.Tensor):
-        return true_div_func_tensor_scalar(A, B, out0=out)
-    elif isinstance(B, torch.Tensor):
-        return true_div_func_scalar_tensor(A, B, out0=out)
-    else:
-        # Both scalar
-        return torch.tensor(A / B) if out is None else out.fill_(A / B)
-
-
-def true_divide_(A, B):
-    logger.debug("GEMS TRUE_DIVIDE_")
-    if isinstance(B, torch.Tensor):
-        return true_div_func(A, B, out0=A)
-    else:
-        return true_div_func_tensor_scalar(A, B, out0=A)
-
-
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def trunc_div_func(x, y):
-    # Use IEEE 754 RNE division (div_rn) then trunc, matching PyTorch's
-    # trunc_divide semantics.  div_rz (RTZ) and Triton's default f32 `/`
-    # (fdiv.approx) both give wrong results when the exact quotient falls
-    # just below an integer boundary.
-    return trunc(div_rn(x, y))
-
-
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def trunc_div_func_tensor_scalar(x, y):
-    return trunc(div_rn(x, tl.cast(y, x.dtype)))
-
-
-@pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def trunc_div_func_scalar_tensor(x, y):
-    return trunc(div_rn(tl.cast(x, y.dtype), y))
-
-
-# Integer truncation division: Triton's // on integers is C-style (truncates toward zero)
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def trunc_div_int_func(x, y):
-    return x // y
-
-
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def trunc_div_int_func_tensor_scalar(x, y):
-    return x // y
-
-
-@pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def trunc_div_int_func_scalar_tensor(x, y):
-    return x // y
-
-
-def trunc_divide(A, B):
-    logger.debug("GEMS TRUNC_DIVIDE")
-    # Integer types: use dedicated int kernels (Triton // is C-style truncation)
-    if isinstance(A, torch.Tensor) and not A.is_floating_point():
-        if isinstance(B, torch.Tensor):
-            return trunc_div_int_func(A, B)
-        else:
-            return trunc_div_int_func_tensor_scalar(A, B)
-    if isinstance(B, torch.Tensor) and not B.is_floating_point():
-        return trunc_div_int_func_scalar_tensor(A, B)
-    if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
-        return trunc_div_func(A, B)
-    elif isinstance(A, torch.Tensor):
-        return trunc_div_func_tensor_scalar(A, B)
-    elif isinstance(B, torch.Tensor):
-        return trunc_div_func_scalar_tensor(A, B)
-    else:
-        return _trunc_divide_scalars(A, B)
-
-
 def _trunc_divide_scalars(A, B):
     """Both operands are Python/NumPy scalars: mirror aten's wrapped-number
     semantics for ``div(..., rounding_mode="trunc")``.
@@ -204,20 +123,6 @@ def _trunc_divide_scalars(A, B):
     a = torch.tensor(float(A), dtype=torch.get_default_dtype())
     b = torch.tensor(float(B), dtype=torch.get_default_dtype())
     return torch.trunc(a / b)
-
-
-def trunc_divide_(A, B):
-    logger.debug("GEMS TRUNC_DIVIDE_")
-    # Integer types: use dedicated int kernels (Triton // is C-style truncation)
-    if not A.is_floating_point():
-        if isinstance(B, torch.Tensor):
-            return trunc_div_int_func(A, B, out0=A)
-        else:
-            return trunc_div_int_func_tensor_scalar(A, B, out0=A)
-    if isinstance(B, torch.Tensor):
-        return trunc_div_func(A, B, out0=A)
-    else:
-        return trunc_div_func_tensor_scalar(A, B, out0=A)
 
 
 @triton.jit
@@ -262,20 +167,65 @@ def _int_floordiv(x, y):
     return tl.where(is_zero, zero_div.to(q.dtype), q)
 
 
-# TO be consistent with python, numpy and torch, we have to implement it in the
-# following way.
-# CPython
-# https://github.com/python/cpython/blob/ace008c531dd685a30c1dd68f9b5ba35f20171cf/Objects/floatobject.c#L636
-# numpy
-# https://github.com/numpy/numpy/blob/a4ad142aa1282a77bbb05acd706cb57c9cc29846/numpy/_core/src/npymath/npy_math_internal.h.src#L532
-# torch
-# https://github.com/pytorch/pytorch/blob/d6d9183456cd07ca0b361a194b98c2fb196e7c36/c10/util/generic_math.h#L23
+@triton.jit
+def _ascend_floor_divide_f16_value(x, y):
+    a = x.to(tl.float32)
+    b = y.to(tl.float32)
+    sign = (a.to(tl.int32, bitcast=True) ^ b.to(tl.int32, bitcast=True)) & (-2147483648)
+    negative = sign != 0
+    signed_zero = sign.to(tl.float32, bitcast=True)
+
+    ax = tl.abs(a)
+    ay = tl.abs(b)
+    div = div_rn(ax, ay)
+    # Larger quotients already round to infinity in the FP16 output.
+    q = tl.floor(tl.where(div < 65536.0, div, 0.0))
+    # Split the integral quotient so both products fit exactly in FP32.
+    # Do not rely on FMA fusion in the Ascend vector lowering.
+    hi = tl.floor(q * (1.0 / 256.0)) * 256.0
+    lo = q - hi
+    residual = (ax - hi * ay) - lo * ay
+    too_high = residual < 0.0
+    too_low = residual >= ay
+    residual = tl.where(
+        too_high, residual + ay, tl.where(too_low, residual - ay, residual)
+    )
+    q = q + too_low.to(tl.float32) - too_high.to(tl.float32)
+    result = tl.where(negative, -(q + (residual != 0).to(tl.float32)), q)
+    inf = float("inf")
+    result = tl.where(div >= 65536.0, tl.where(negative, -inf, inf), result)
+    result = tl.where(result == 0.0, signed_zero, result)
+    result = tl.where(
+        ay == inf, tl.where(negative & (ax != 0.0), -1.0, signed_zero), result
+    )
+    result = tl.where((a != a) | (b != b) | (ax == inf), float("nan"), result)
+    return tl.where(ay == 0.0, tl.where(negative, -div, div), result)
+
+
+# This residual-based kernel needs smaller tiles than the default Ascend
+# pointwise kernel to fit the unified buffer, including with single buffering.
+@pointwise_dynamic(
+    promotion_methods=[(0, 1, "DEFAULT")],
+    config=(
+        replace(get_codegen_config(), max_tile_size=128)
+        if runtime_device.vendor_name == "ascend"
+        else None
+    ),
+)
+@triton.jit
+def _ascend_floor_divide_f16_tensors(x, y):
+    return _ascend_floor_divide_f16_value(x, y)
+
+
 @triton.jit
 def _float_floordiv(x, y):
-    # Cast to float32 for fmod/div_rn which only support fp32/fp64 on CUDA
+    # Use opmath for low precision and retain FP64 throughout fmod/div_rn.
     orig_dtype = x.dtype
-    x_fp32 = x.to(tl.float32)
-    y_fp32 = y.to(tl.float32)
+    compute_dtype: tl.constexpr = (
+        tl.float64 if x.dtype.is_fp64() or y.dtype.is_fp64() else tl.float32
+    )
+    x_fp32 = x.to(compute_dtype)
+    y_fp32 = y.to(compute_dtype)
 
     # NOTE: fmod's sign is the same as the dividend
     remainder = fmod(x_fp32, y_fp32)
@@ -299,52 +249,228 @@ def _float_floordiv(x, y):
     return out.to(orig_dtype)
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
-def floor_div_func(x, y):
-    if x.type.scalar.is_int() & y.type.scalar.is_int():
-        return _int_floordiv(x, y)
+def real_divide_value(
+    x,
+    y,
+    DTYPE: tl.constexpr,
+    X_BITS: tl.constexpr,
+    Y_BITS: tl.constexpr,
+    MODE: tl.constexpr,
+):
+    # Cast original operands directly to opmath: casting via the result dtype
+    # would round e.g. fp16(65504) / int64(65505) to one before truncation.
+    x = cast_operand(x, DTYPE, X_BITS)
+    y = cast_operand(y, DTYPE, Y_BITS)
+    if MODE == 0:
+        # On NVIDIA the libdevice wrapper can flush subnormals to zero.
+        # Triton's FP32 intrinsic preserves both subnormals and RN rounding.
+        if _NVIDIA_TRUE_DIV_RN and DTYPE == tl.float32:
+            return tl.math.div_rn(x, y)
+        return div_rn(x, y)
+    elif MODE == 1:
+        if DTYPE.is_int():
+            return x // y
+        else:
+            return trunc(div_rn(x, y))
     else:
-        return _float_floordiv(x, y)
+        if DTYPE.is_int():
+            return _int_floordiv(x, y)
+        else:
+            return _float_floordiv(x, y)
 
 
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
+@pointwise_dynamic(
+    is_tensor=[True, True, False, False, False, False],
+    dtypes=[None, None, tl.constexpr, tl.constexpr, tl.constexpr, tl.constexpr],
+    promotion_methods=[(0, 1, "DEFAULT")],
+)
 @triton.jit
-def floor_div_func_tensor_scalar(x, y):
-    if x.type.scalar.is_int() & y.type.scalar.is_int():
-        return _int_floordiv(x, y)
-    else:
-        return _float_floordiv(x, y)
+def real_div_tensor(
+    x,
+    y,
+    DTYPE: tl.constexpr,
+    X_BITS: tl.constexpr,
+    Y_BITS: tl.constexpr,
+    MODE: tl.constexpr,
+):
+    return real_divide_value(x, y, DTYPE, X_BITS, Y_BITS, MODE)
 
 
-@pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "DEFAULT")])
+@pointwise_dynamic(
+    is_tensor=[True, False, False, False, False, False],
+    dtypes=[None, None, tl.constexpr, tl.constexpr, tl.constexpr, tl.constexpr],
+    promotion_methods=[(0, 1, "DEFAULT")],
+)
 @triton.jit
-def floor_div_func_scalar_tensor(x, y):
-    if x.type.scalar.is_int() & y.type.scalar.is_int():
-        return _int_floordiv(x, y)
+def real_div_tensor_scalar(
+    x,
+    y,
+    DTYPE: tl.constexpr,
+    X_BITS: tl.constexpr,
+    Y_BITS: tl.constexpr,
+    MODE: tl.constexpr,
+):
+    return real_divide_value(x, y, DTYPE, X_BITS, Y_BITS, MODE)
+
+
+@pointwise_dynamic(
+    is_tensor=[False, True, False, False, False, False],
+    dtypes=[None, None, tl.constexpr, tl.constexpr, tl.constexpr, tl.constexpr],
+    promotion_methods=[(0, 1, "DEFAULT")],
+)
+@triton.jit
+def real_div_scalar_tensor(
+    x,
+    y,
+    DTYPE: tl.constexpr,
+    X_BITS: tl.constexpr,
+    Y_BITS: tl.constexpr,
+    MODE: tl.constexpr,
+):
+    return real_divide_value(x, y, DTYPE, X_BITS, Y_BITS, MODE)
+
+
+def _real_divide(A, B, mode, out=None, *, resize=False):
+    compute, result = promoted_dtypes(
+        A,
+        B,
+        kind="INT_TO_FLOAT" if mode == 0 else "DEFAULT",
+        allow_fp8_storage=mode == 0,
+    )
+    # The low-precision true-divide API returns FP32 for FP8 inputs.
+    # An explicit output, including div_, still controls the storage dtype.
+    if result in FP8_STORAGE_DTYPES:
+        compute = result = torch.float32
+    if result == torch.bool:
+        raise NotImplementedError("rounded division is not implemented for Bool")
+    output = pointwise_output((A, B), result, out, resize=resize)
+    if (
+        runtime_device.vendor_name == "ascend"
+        and compute == result == output.dtype == torch.float64
+    ):
+        tensor, scalar = (A, B) if isinstance(A, torch.Tensor) else (B, A)
+        if (
+            isinstance(tensor, torch.Tensor)
+            and tensor.device.type == "npu"
+            and isinstance(scalar, numbers.Real)
+        ):
+            from flag_gems.runtime.backend._ascend.div_fp64 import scalar_divide
+            from flag_gems.runtime.backend._ascend.fmod_fp64 import (
+                SIGNED_FP64_SOURCE_DTYPES,
+            )
+
+            if (
+                tensor.dtype == torch.float64
+                or tensor.dtype in SIGNED_FP64_SOURCE_DTYPES
+            ):
+                return scalar_divide(
+                    tensor,
+                    scalar,
+                    output,
+                    mode,
+                    reverse=not isinstance(A, torch.Tensor),
+                )
+    if runtime_device.vendor_name == "ascend" and compute == torch.float32:
+        A, B = narrow_ascend_weak_fp64_tensors(A, B, compute)
+    # Ascend cannot lower libdevice fmod for this FP16 floor-division path.
+    if (
+        runtime_device.vendor_name == "ascend"
+        and mode == 2
+        and output.dtype == torch.float16
+        and isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and A.dtype == B.dtype == torch.float16
+    ):
+        return _ascend_floor_divide_f16_tensors(A, B, out0=output)
+    if (
+        runtime_device.vendor_name == "ascend"
+        and mode == 2
+        and compute == torch.float32
+        and result == output.dtype == torch.float16
+        and isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and A.dtype != torch.float64
+        and B.dtype != torch.float64
+    ):
+        # The specialized FP16/FP16 path assumes FP16 mantissas. Keep the
+        # mixed inputs in opmath without invoking Ascend libdevice fmod.
+        from flag_gems.runtime.backend._ascend.fmod_fp32 import floor_divide_f32_tensors
+
+        return floor_divide_f32_tensors(A, B, out0=output)
+    x, x_bits = scalar_payload(A, compute)
+    y, y_bits = scalar_payload(B, compute)
+    if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
+        func = real_div_tensor
+    elif isinstance(A, torch.Tensor):
+        func = real_div_tensor_scalar
     else:
-        return _float_floordiv(x, y)
+        func = real_div_scalar_tensor
+    return func(x, y, kernel_dtype(compute), x_bits, y_bits, mode, out0=output)
+
+
+def _has_complex(A, B):
+    return any(
+        x.is_complex() if isinstance(x, torch.Tensor) else isinstance(x, complex)
+        for x in (A, B)
+    )
+
+
+def _complex_divide(A, B, out=None):
+    if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
+        return true_div_func(A, B, out0=out)
+    if isinstance(A, torch.Tensor):
+        return true_div_func_tensor_scalar(A, B, out0=out)
+    return true_div_func_scalar_tensor(A, B, out0=out)
+
+
+def true_divide(A, B):
+    logger.debug("GEMS TRUE_DIVIDE")
+    if not isinstance(A, torch.Tensor) and not isinstance(B, torch.Tensor):
+        return torch.tensor(A / B)
+    if _has_complex(A, B):
+        return _complex_divide(A, B)
+    return _real_divide(A, B, 0)
+
+
+def true_divide_out(A, B, out):
+    logger.debug("GEMS TRUE_DIVIDE_OUT")
+    if not isinstance(A, torch.Tensor) and not isinstance(B, torch.Tensor):
+        return torch.tensor(A / B) if out is None else out.fill_(A / B)
+    if _has_complex(A, B):
+        return _complex_divide(A, B, out)
+    return _real_divide(A, B, 0, out, resize=True)
+
+
+def true_divide_(A, B):
+    logger.debug("GEMS TRUE_DIVIDE_")
+    if _has_complex(A, B):
+        return _complex_divide(A, B, A)
+    return _real_divide(A, B, 0, A)
+
+
+def trunc_divide(A, B):
+    logger.debug("GEMS TRUNC_DIVIDE")
+    if not isinstance(A, torch.Tensor) and not isinstance(B, torch.Tensor):
+        return _trunc_divide_scalars(A, B)
+    return _real_divide(A, B, 1)
+
+
+def trunc_divide_(A, B):
+    logger.debug("GEMS TRUNC_DIVIDE_")
+    return _real_divide(A, B, 1, A)
 
 
 def floor_divide(A, B):
     logger.debug("GEMS FLOOR_DIVIDE")
-    if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
-        return floor_div_func(A, B)
-    elif isinstance(A, torch.Tensor):
-        return floor_div_func_tensor_scalar(A, B)
-    elif isinstance(B, torch.Tensor):
-        return floor_div_func_scalar_tensor(A, B)
-    else:
-        # Both scalar
+    if not isinstance(A, torch.Tensor) and not isinstance(B, torch.Tensor):
         return torch.tensor(A // B)
+    return _real_divide(A, B, 2)
 
 
 def floor_divide_(A, B):
     logger.debug("GEMS FLOOR_DIVIDE_")
-    if isinstance(B, torch.Tensor):
-        return floor_div_func(A, B, out0=A)
-    else:
-        return floor_div_func_tensor_scalar(A, B, out0=A)
+    return _real_divide(A, B, 2, A)
 
 
 def div_mode(A, B, rounding_mode=None):

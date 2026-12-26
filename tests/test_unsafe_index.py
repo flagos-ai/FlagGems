@@ -131,6 +131,16 @@ def test_unsafe_index(input_shape, indices_shape, index_dtype, dtype):
     except Exception:
         return False
 
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and any(index is not None and index.ndim == 0 for index in indices)
+    ):
+        pytest.skip(
+            "enflame device aten::_unsafe_index aborts (SIGABRT) on 0-d index "
+            "tensors; the CPU reference passes the same case under --ref cpu"
+        )
+
     ref_inp, ref_indices = _reference_tensors(inp, indices)
     try:
         ref_out = torch.ops.aten._unsafe_index(ref_inp, ref_indices)
@@ -301,6 +311,11 @@ def test_unsafe_index_non_contiguous_input_with_none(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32])
 def test_unsafe_index_zero_dim_index_negative(dtype):
     """A negative 0-d index wraps like a negative integer index."""
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device aten::_unsafe_index aborts (SIGABRT) on 0-d index "
+            "tensors; the CPU reference passes the same case under --ref cpu"
+        )
     inp = torch.randn((16, 16), dtype=dtype, device=flag_gems.device)
     indices = [torch.tensor(-1, device=flag_gems.device)]
 

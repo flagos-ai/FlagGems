@@ -17,6 +17,7 @@ import pytest
 from . import base, consts
 
 
+@pytest.mark.ior
 @pytest.mark.ior_tensor
 def test_ior_tensor_inplace():
     bench = base.BinaryPointwiseBenchmark(
