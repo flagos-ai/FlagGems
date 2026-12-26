@@ -197,9 +197,16 @@ def amin_kernel_1(
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     inp_ptrs = inp + offset
     mask = offset < M
-    max_value = get_dtype_max(inp.type.element_ty)
+    dtype = inp.type.element_ty
+    max_value = get_dtype_max(dtype)
     inp_val = tl.load(inp_ptrs, mask=mask, other=max_value)
     amin_val = tl.min(inp_val)
+    if dtype.is_floating():
+        val_f = inp_val.to(tl.float32) if dtype.primitive_bitwidth < 16 else inp_val
+        has_nan = tl.sum((val_f != val_f).to(tl.int32)) > 0
+        nan_dtype = tl.float64 if dtype is tl.float64 else tl.float32
+        nan_val = tl.full([], value=float("nan"), dtype=nan_dtype).to(dtype)
+        amin_val = tl.where(has_nan, nan_val, amin_val)
     mid_ptr = mid + pid
     tl.store(mid_ptr, amin_val)
 
@@ -210,9 +217,16 @@ def amin_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr):
     offset = tl.arange(0, BLOCK_MID)
     mid_ptrs = mid + offset
     mask = offset < mid_size
-    max_value = get_dtype_max(mid.type.element_ty)
+    dtype = mid.type.element_ty
+    max_value = get_dtype_max(dtype)
     mid_val = tl.load(mid_ptrs, mask=mask, other=max_value)
     amin_val = tl.min(mid_val)
+    if dtype.is_floating():
+        val_f = mid_val.to(tl.float32) if dtype.primitive_bitwidth < 16 else mid_val
+        has_nan = tl.sum((val_f != val_f).to(tl.int32)) > 0
+        nan_dtype = tl.float64 if dtype is tl.float64 else tl.float32
+        nan_val = tl.full([], value=float("nan"), dtype=nan_dtype).to(dtype)
+        amin_val = tl.where(has_nan, nan_val, amin_val)
     tl.store(out, amin_val)
 
 
@@ -242,14 +256,20 @@ def amin_kernel(
 
     acc_type = tl.float32 if dtype is tl.bfloat16 else dtype
     _all = tl.full([BLOCK_M, BLOCK_N], value=max_value, dtype=acc_type)
+    has_nan = tl.zeros([BLOCK_M], dtype=tl.int32)
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         col_mask = cols < N
-        mask = row_mask and col_mask
+        mask = row_mask & col_mask
         a = tl.load(inp + cols, mask, other=max_value)
+        if dtype.is_floating():
+            has_nan += tl.sum((a != a).to(tl.int32), axis=1)
         _all = tl.minimum(_all, a)
-    all = tl.min(_all, axis=1)[:, None]
-    tl.store(out, all, row_mask)
+    all = tl.min(_all, axis=1)
+    if dtype.is_floating():
+        nan_val = tl.full([BLOCK_M], value=float("nan"), dtype=acc_type)
+        all = tl.where(has_nan > 0, nan_val, all)
+    tl.store(out, all[:, None], row_mask)
 
 
 def _amin_impl(inp, dim=None, keepdim=False):

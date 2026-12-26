@@ -43,9 +43,16 @@ def min_kernel_1(
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     inp_ptrs = inp + offset
     mask = offset < M
-    max_value = get_dtype_max(inp.type.element_ty)
+    dtype = inp.type.element_ty
+    max_value = get_dtype_max(dtype)
     inp_val = tl.load(inp_ptrs, mask=mask, other=max_value)
     min_val = tl.min(inp_val)
+    if dtype.is_floating():
+        val_f = inp_val.to(tl.float32) if dtype.primitive_bitwidth < 16 else inp_val
+        has_nan = tl.sum((val_f != val_f).to(tl.int32)) > 0
+        nan_dtype = tl.float64 if dtype is tl.float64 else tl.float32
+        nan_val = tl.full([], value=float("nan"), dtype=nan_dtype).to(dtype)
+        min_val = tl.where(has_nan, nan_val, min_val)
     mid_ptr = mid + pid
     tl.store(mid_ptr, min_val)
 
@@ -56,9 +63,16 @@ def min_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr):
     offset = tl.arange(0, BLOCK_MID)
     mid_ptrs = mid + offset
     mask = offset < mid_size
-    max_value = get_dtype_max(mid.type.element_ty)
+    dtype = mid.type.element_ty
+    max_value = get_dtype_max(dtype)
     mid_val = tl.load(mid_ptrs, mask=mask, other=max_value)
     min_val = tl.min(mid_val)
+    if dtype.is_floating():
+        val_f = mid_val.to(tl.float32) if dtype.primitive_bitwidth < 16 else mid_val
+        has_nan = tl.sum((val_f != val_f).to(tl.int32)) > 0
+        nan_dtype = tl.float64 if dtype is tl.float64 else tl.float32
+        nan_val = tl.full([], value=float("nan"), dtype=nan_dtype).to(dtype)
+        min_val = tl.where(has_nan, nan_val, min_val)
     tl.store(out, min_val)
 
 
@@ -91,10 +105,12 @@ def min_kernel(
     max_value = get_dtype_max(dtype)
     min_values = tl.full([BLOCK_M], dtype=acc_type, value=max_value)
     argmin_values = tl.full([BLOCK_M], dtype=tl.int64, value=0)
+    n_limit = tl.zeros([BLOCK_M], dtype=tl.int64) + N
+    nan_idx = n_limit
     for start_n in range(0, N, BLOCK_N):
         n_offset = start_n + tl.arange(0, BLOCK_N)
         offset = m_offset[:, None] * N + n_offset[None, :]
-        mask = m_offset[:, None] < M and n_offset[None, :] < N
+        mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
         inp_ptrs = inp + offset
         inp_vals = tl.load(inp_ptrs, mask=mask, other=max_value)
         local_min, local_argmin = tl.min(inp_vals, 1, return_indices=True)
@@ -103,6 +119,19 @@ def min_kernel(
         update = local_min < min_values
         min_values = tl.where(update, local_min, min_values)
         argmin_values = tl.where(update, start_n + local_argmin, argmin_values)
+        if dtype.is_floating():
+            is_nan = inp_vals != inp_vals
+            tile_nan_idx = tl.min(
+                tl.where(is_nan, n_offset[None, :].to(tl.int64), n_limit[:, None]),
+                axis=1,
+            )
+            nan_idx = tl.minimum(nan_idx, tile_nan_idx)
+
+    if dtype.is_floating():
+        has_nan = nan_idx < N
+        nan_val = tl.full([BLOCK_M], dtype=acc_type, value=float("nan"))
+        min_values = tl.where(has_nan, nan_val, min_values)
+        argmin_values = tl.where(has_nan, nan_idx, argmin_values)
 
     offset_index = m_offset
     out_value_ptrs = out_value + offset_index
