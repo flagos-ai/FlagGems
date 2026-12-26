@@ -308,3 +308,89 @@ def test_native_batch_norm_mismatched_running_stats(missing):
             0.1,
             1e-5,
         )
+
+
+@pytest.mark.native_batch_norm
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="NVIDIA PTX check")
+def test_batch_norm_forward_training_running_stats_barrier():
+    import re
+
+    import triton
+
+    from flag_gems.ops.batch_norm import batch_norm_forward_kernel
+
+    x = torch.randn((16, 32, 16), dtype=torch.float32, device=flag_gems.device)
+    out = torch.empty_like(x)
+    weight = torch.ones(32, dtype=torch.float32, device=flag_gems.device)
+    bias = torch.zeros(32, dtype=torch.float32, device=flag_gems.device)
+    running_mean = torch.zeros(32, dtype=torch.float32, device=flag_gems.device)
+    running_var = torch.ones(32, dtype=torch.float32, device=flag_gems.device)
+    save_mean = torch.empty(32, dtype=torch.float32, device=flag_gems.device)
+    save_invstd = torch.empty(32, dtype=torch.float32, device=flag_gems.device)
+
+    fn = batch_norm_forward_kernel
+    while not isinstance(fn, triton.runtime.JITFunction):
+        fn = fn.fn
+    compiled = fn.warmup(
+        x,
+        weight,
+        bias,
+        out,
+        save_mean,
+        save_invstd,
+        running_mean,
+        running_var,
+        16,
+        16,
+        x.stride(0),
+        x.stride(1),
+        x.stride(2),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        0.1,
+        1e-5,
+        is_train=True,
+        BLOCK_M=16,
+        BLOCK_N=16,
+        num_warps=4,
+        grid=(32,),
+    )
+    ptx_lines = compiled.asm["ptx"].splitlines()
+    ld_re = re.compile(r"ld\.global\.b32\s+\{[^}]+\},\s*\[\s*(%rd\d+)\s*\+\s*0\s*\]")
+    st_re = re.compile(r"st\.global\.b32\s+\[\s*(%rd\d+)\s*\+\s*0\s*\]")
+
+    loaded_at = {}
+    barrier_indices = []
+    matched_pairs = 0
+    for idx, line in enumerate(ptx_lines):
+        if "bar.sync" in line:
+            barrier_indices.append(idx)
+        elif m := ld_re.search(line):
+            loaded_at[m.group(1)] = idx
+        elif m := st_re.search(line):
+            reg = m.group(1)
+            if reg in loaded_at:
+                load_idx = loaded_at[reg]
+                matched_pairs += 1
+                assert any(
+                    load_idx < b_idx < idx for b_idx in barrier_indices
+                ), f"Missing bar.sync between scalar load ({load_idx}) and store ({idx}) on {reg}"
+
+    assert (
+        matched_pairs >= 2
+    ), f"Expected running_mean/running_var load-store pairs in PTX, found {matched_pairs}"
+
+    ref_rm = running_mean.clone()
+    ref_rv = running_var.clone()
+    ref_out, ref_sm, ref_si = torch.ops.aten.native_batch_norm(
+        x, weight, bias, ref_rm, ref_rv, True, 0.1, 1e-5
+    )
+    res_out, res_sm, res_si = flag_gems.native_batch_norm(
+        x, weight, bias, running_mean, running_var, True, 0.1, 1e-5
+    )
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+    utils.gems_assert_close(res_sm, ref_sm, torch.float32)
+    utils.gems_assert_close(res_si, ref_si, torch.float32)
+    utils.gems_assert_close(running_mean, ref_rm, torch.float32)
+    utils.gems_assert_close(running_var, ref_rv, torch.float32)
