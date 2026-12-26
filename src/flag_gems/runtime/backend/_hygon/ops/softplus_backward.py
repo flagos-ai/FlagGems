@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import tl_extra_shim
 
 """Bounded compiled-code cache using public Triton launchers.
@@ -80,6 +81,12 @@ def _block_for(itemsize):
 
 
 @triton.jit
+def _decode_double(bits):
+    # Triton infers i32 for small Python ints, including the bits of +0.0.
+    return tl.cast(tl.cast(bits, tl.int64), tl.float64, bitcast=True)
+
+
+@triton.jit
 def _softplus_bwd_contig(
     g_ptr,
     x_ptr,
@@ -104,8 +111,8 @@ def _softplus_bwd_contig(
     if F64:
         gv = g.to(tl.float64)
         xv = x.to(tl.float64)
-        b = tl.cast(beta_bits, tl.float64, bitcast=True)
-        th = tl.cast(thresh_bits, tl.float64, bitcast=True)
+        b = _decode_double(beta_bits)
+        th = _decode_double(thresh_bits)
     else:
         gv = g.to(tl.float32)
         xv = x.to(tl.float32)
@@ -210,8 +217,8 @@ def _softplus_bwd_strided(
     if F64:
         gv = g.to(tl.float64)
         xv = x.to(tl.float64)
-        b = tl.cast(beta_bits, tl.float64, bitcast=True)
-        th = tl.cast(thresh_bits, tl.float64, bitcast=True)
+        b = _decode_double(beta_bits)
+        th = _decode_double(thresh_bits)
     else:
         gv = g.to(tl.float32)
         xv = x.to(tl.float32)
@@ -245,8 +252,8 @@ def _softplus_fwd_contig(
     x = tl.load(x_ptr + offs, mask=mask, other=0.0)
     if F64:
         xv = x.to(tl.float64)
-        b = tl.cast(beta_bits, tl.float64, bitcast=True)
-        th = tl.cast(thresh_bits, tl.float64, bitcast=True)
+        b = _decode_double(beta_bits)
+        th = _decode_double(thresh_bits)
     else:
         xv = x.to(tl.float32)
         b = beta
@@ -438,6 +445,12 @@ def softplus_backward(grad_output, self=None, beta=1.0, threshold=20.0):
         beta = float(beta)
     if type(threshold) is not float:
         threshold = float(threshold)
-    if self is None:
-        return _SoftplusFunction.apply(grad_output, beta, threshold)
-    return _backward(grad_output, self, beta, threshold)
+    if self is not None:
+        if grad_output.device != self.device:
+            raise RuntimeError("gradient and input must be on the same device")
+        if not torch.promote_types(grad_output.dtype, self.dtype).is_floating_point:
+            raise RuntimeError("softplus_backward requires a floating result dtype")
+    with torch_device_fn.device(grad_output.device):
+        if self is None:
+            return _SoftplusFunction.apply(grad_output, beta, threshold)
+        return _backward(grad_output, self, beta, threshold)
