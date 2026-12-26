@@ -34,7 +34,21 @@ def _unique_input(shape, dim, dtype):
 def _selected_along_dim(inp, dim, indices, keepdim):
     """Elements that ``indices`` actually points at."""
     idx = indices if keepdim else indices.unsqueeze(dim)
-    picked = torch.gather(inp.cpu(), dim, idx.cpu())
+    if flag_gems.vendor_name == "kunlunxin" and inp.dtype in (
+        torch.int16,
+        torch.uint8,
+    ):
+        # KLX int16/uint8 gather is unavailable; this is only a post-candidate
+        # selected-value observation on CPU, after checking original metadata.
+        assert indices.device == inp.device
+        assert indices.dtype == torch.int64
+        host_inp, host_idx = inp.detach().cpu(), idx.detach().cpu()
+        assert host_inp.dtype == inp.dtype and host_inp.shape == inp.shape
+        assert host_idx.dtype == idx.dtype and host_idx.shape == idx.shape
+        picked = torch.gather(host_inp, dim, host_idx)
+        assert picked.dtype == inp.dtype and picked.shape == idx.shape
+    else:
+        picked = torch.gather(inp.cpu(), dim, idx.cpu())
     return picked if keepdim else picked.squeeze(dim)
 
 
@@ -220,3 +234,146 @@ def test_median_dim_values_out_rejects_bad_index_dtype():
 
     with pytest.raises(RuntimeError):
         flag_gems.median_dim_values(inp, dim=1, values=values, indices=indices)
+
+
+@pytest.mark.median_dim_values
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin validation regression"
+)
+@pytest.mark.parametrize("dim", [-4, 3])
+def test_median_dim_values_invalid_dim(dim):
+    inp = torch.empty((2, 3, 4), device=flag_gems.device)
+    values = torch.empty((2, 3), device=flag_gems.device)
+    indices = torch.empty((2, 3), dtype=torch.int64, device=flag_gems.device)
+    with pytest.raises(IndexError):
+        flag_gems.median_dim_values(inp, dim, values=values, indices=indices)
+
+
+@pytest.mark.median_dim_values
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin 64-bit regression"
+)
+@pytest.mark.parametrize("dim", [0, 1])
+def test_median_dim_values_strided_int64(dim):
+    data = [
+        [2**40, -(2**40), 3],
+        [2**40 + 1, -(2**40) - 1, 2],
+        [2**40 + 2, -(2**40) - 2, 1],
+    ]
+    reference = torch.tensor(data, dtype=torch.int64).t()
+    inp = torch.tensor(data, dtype=torch.int64, device=flag_gems.device).t()
+    expected = torch.median(reference, dim=dim)
+    shape = tuple(expected.values.shape)
+    values = torch.empty(shape, dtype=torch.int64, device=flag_gems.device)
+    indices = torch.empty(shape, dtype=torch.int64, device=flag_gems.device)
+    result = flag_gems.median_dim_values(inp, dim, values=values, indices=indices)
+    utils.gems_assert_equal(result.values, expected.values)
+    utils.gems_assert_equal(result.indices, expected.indices)
+
+
+@pytest.mark.median_dim_values
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin FP64 capability"
+)
+def test_median_dim_values_rejects_float64_before_launch():
+    # This runtime narrows device FP64 allocations to FP32. A CPU tensor keeps
+    # the requested dtype and verifies rejection before any device/kernel use.
+    inp = torch.tensor([1.0, 2.0], dtype=torch.float64, device="cpu")
+    with pytest.raises(NotImplementedError, match="float64 is not supported"):
+        flag_gems.median_dim_values(inp)
+
+
+@pytest.mark.median_dim_values
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin wrapper regression"
+)
+def test_median_dim_values_default_dim():
+    inp = _unique_input((3, 5), 0, torch.float32)
+    expected = torch.median(inp.cpu(), dim=0)
+    values = torch.empty((5,), device=flag_gems.device)
+    indices = torch.empty((5,), dtype=torch.int64, device=flag_gems.device)
+    result = flag_gems.median_dim_values(inp, values=values, indices=indices)
+    utils.gems_assert_equal(result.values, expected.values)
+    utils.gems_assert_equal(result.indices, expected.indices)
+
+
+@pytest.mark.median_dim_values
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin output-stride regression"
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int64])
+def test_median_dim_values_strided_output(dtype):
+    inp = _unique_input((3, 5, 7), 1, dtype)
+    expected = torch.median(inp.cpu(), dim=1)
+    values = torch.empty((7, 3), dtype=dtype, device=flag_gems.device).t()
+    indices = torch.empty((7, 3), dtype=torch.int64, device=flag_gems.device).t()
+    strides = (values.stride(), indices.stride())
+    result = flag_gems.median_dim_values(inp, 1, values=values, indices=indices)
+    assert result.values is values and result.indices is indices
+    assert (values.stride(), indices.stride()) == strides
+    utils.gems_assert_equal(values, expected.values)
+    utils.gems_assert_equal(indices, expected.indices)
+
+
+@pytest.mark.median_dim_values
+@pytest.mark.parametrize("keepdim", KEEPDIM)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("reduction_size", [64, 100], ids=["pow2-64", "padded-100"])
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
+def test_median_dim_values_nan_first_index(layout, reduction_size, dtype, keepdim):
+    """NaN inputs propagate NaN and report the first NaN index.
+
+    ``reduction_size=64`` exercises the exact-power-of-two block path in the
+    kernels, while ``100`` exercises the padded path.  ``strided`` uses a
+    transposed input so the non-contiguous kernel is covered too.
+    """
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "aten::median.dim_values has no usable GCU kernel; the device-side "
+            "native reference aborts the process (SIGABRT)"
+        )
+    rows = 5
+    base = torch.arange(
+        rows * reduction_size, device=flag_gems.device, dtype=torch.int64
+    )
+    if layout == "contiguous":
+        inp = base.reshape(rows, reduction_size).to(dtype)
+    else:
+        inp = base.reshape(reduction_size, rows).to(dtype).t()
+        assert not inp.is_contiguous()
+    inp[0, 0] = float("nan")
+    inp[0, min(5, reduction_size - 1)] = float("nan")
+    inp[1, reduction_size // 2] = float("nan")
+    inp[2, reduction_size - 1] = float("nan")
+    inp[3, :] = float("nan")
+    inp[4, min(3, reduction_size - 1)] = float("nan")
+    inp[4, reduction_size - 1] = float("nan")
+    expected_shape = (rows, 1) if keepdim else (rows,)
+    expected_indices = torch.tensor(
+        [0, reduction_size // 2, reduction_size - 1, 0, min(3, reduction_size - 1)],
+        dtype=torch.int64,
+    ).reshape(expected_shape)
+    values = torch.empty(expected_shape, dtype=dtype, device=flag_gems.device)
+    indices = torch.empty(expected_shape, dtype=torch.int64, device=flag_gems.device)
+    result = flag_gems.median_dim_values(
+        inp, dim=1, keepdim=keepdim, values=values, indices=indices
+    )
+    assert result.values is values and result.indices is indices
+    assert result.values.device == inp.device and result.values.dtype == inp.dtype
+    assert result.indices.device == inp.device and result.indices.dtype == torch.int64
+    assert result.values.shape == expected_shape
+    assert result.indices.shape == expected_shape
+    assert torch.all(torch.isnan(result.values.cpu())).item()
+    utils.gems_assert_equal(result.indices, expected_indices)
+
+
+@pytest.mark.median_dim_values
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin wrapper limits"
+)
+def test_median_dim_values_large_reduction_and_unknown_name():
+    inp = torch.empty((4097,), device=flag_gems.device)
+    with pytest.raises(NotImplementedError, match="limit 4096"):
+        flag_gems.median_dim_values(inp)
+    with pytest.raises(RuntimeError, match="Name 'missing' not found"):
+        flag_gems.median_dim_values(inp, "missing")

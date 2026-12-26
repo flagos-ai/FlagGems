@@ -580,6 +580,21 @@ nanmedian_dim_values:
     - [16, 131072]
   shape_desc: "M, N"
 
+# The platform file replaces, rather than extends, the generic
+# benchmark/core_shapes.yaml.  Without this entry the median_dim_values core
+# benchmark falls back to consts.DEFAULT_SHAPES; keep the same shapes/order as
+# the generic master entry.
+median_dim_values:
+  shapes:
+    - [1536, 640]
+    - [144, 8192]
+    - [768, 1536]
+    - [32, 384, 128]
+    - [[32, 384, 128], 1, false]
+    - [[640, 1536], 0, false]
+    - [[8, 64, 384, 64], 2, false]
+  shape_desc: "input shape or [input shape, dim, keepdim]"
+
 # Copied verbatim from benchmark/core_shapes.yaml: the KLX platform file
 # replaces the whole configuration, so a missing op entry would fall back to
 # the generic Benchmark class shapes instead of the master backward shapes.
