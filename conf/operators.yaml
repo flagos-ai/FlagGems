@@ -10248,6 +10248,16 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: gated_adaptive_layer_norm
+  description: Fuse an FP16 gated residual with FP32 non-affine layer normalization and per-batch modulation.
+  for:
+  - None
+  labels:
+  - fused
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: gather
   description: Gathers values along an axis specified by `dim`.
   for:

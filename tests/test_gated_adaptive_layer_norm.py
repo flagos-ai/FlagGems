@@ -1,0 +1,67 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import pytest
+import torch
+
+import flag_gems
+
+
+@pytest.mark.gated_adaptive_layer_norm
+@pytest.mark.parametrize(
+    "tokens,width", [(0, 128), (1, 1), (7, 97), (17, 1024), (614, 1024), (2, 4096)]
+)
+def test_gated_adaptive_layer_norm(tokens, width):
+    x = torch.randn(2, tokens, width, dtype=torch.float16)
+    update = torch.randn_like(x)
+    packed = torch.randn(2, 6 * width, dtype=torch.float16)
+    gate, shift, scale = packed.chunk(6, dim=-1)[2:5]
+    expected = x + update * gate[:, None]
+    normalized = torch.nn.functional.layer_norm(expected.float(), (width,), eps=1e-6)
+    reference = normalized * (1 + scale[:, None]) + shift[:, None]
+    weights = packed.to(flag_gems.device)
+    gpu_args = weights.chunk(6, dim=-1)[2:5]
+    residual, norm = flag_gems.gated_adaptive_layer_norm(
+        x.to(flag_gems.device), update.to(flag_gems.device), *gpu_args
+    )
+    torch.testing.assert_close(residual.cpu(), expected, atol=0, rtol=0)
+    torch.testing.assert_close(norm.cpu(), reference, atol=2e-5, rtol=2e-5)
+    assert torch.equal(weights.cpu(), packed)
+
+
+@pytest.mark.gated_adaptive_layer_norm
+@pytest.mark.parametrize("width", [1, 97, 1024])
+def test_gated_adaptive_layer_norm_rounds_product(width):
+    # (65/64)**2 rounds to 33/32 in FP16. A single FMA leaves 1/4096.
+    x = torch.full(
+        (1, 1, width), -33 / 32, device=flag_gems.device, dtype=torch.float16
+    )
+    update = torch.full_like(x, 65 / 64)
+    gate = update[:, 0]
+    zeros = torch.zeros_like(gate)
+    residual, norm = flag_gems.gated_adaptive_layer_norm(x, update, gate, zeros, zeros)
+    torch.testing.assert_close(residual, torch.zeros_like(x), rtol=0, atol=0)
+    torch.testing.assert_close(norm, torch.zeros_like(norm), rtol=0, atol=0)
+
+
+@pytest.mark.gated_adaptive_layer_norm
+def test_gated_adaptive_layer_norm_invalid_inputs():
+    x = torch.empty(2, 3, 64, device=flag_gems.device, dtype=torch.float16)
+    p = x[:, 0]
+    with pytest.raises(ValueError):
+        flag_gems.gated_adaptive_layer_norm(x, x, p, p, p[:1])
+    with pytest.raises(ValueError):
+        flag_gems.gated_adaptive_layer_norm(x, x, p, p, p, eps=-1)
+    with pytest.raises(ValueError):
+        flag_gems.gated_adaptive_layer_norm(x, x, p.float(), p, p)
