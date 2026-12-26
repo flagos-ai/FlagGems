@@ -293,6 +293,49 @@ def test_mthreads_functional_row_scan_dtype_and_strided_view(
 
 
 @pytest.mark.cumsum
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="CUDA view scan order")
+@pytest.mark.parametrize("width", [3, 4095, 4096])
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_cumsum_view_rounding(width, transpose, dtype, caplog):
+    # Around 2 the half-ULP is eps. The last addend moves the exact
+    # prefix just off a midpoint, but still rounds to the midpoint in FP32.
+    eps = torch.finfo(dtype).eps
+    delta = 2.0**-24
+    step = 1 if transpose else 2
+    storage = torch.full((4 * width * step + 1,), 7, dtype=dtype)
+    host = storage[1:].view(4, width * step)[:, ::step]
+    host.zero_()
+    host[:, :3] = torch.tensor(
+        [
+            [2, eps, delta],
+            [2, 3 * eps, -delta],
+            [-2, -eps, -delta],
+            [-2, -3 * eps, delta],
+        ],
+        dtype=dtype,
+    )
+    # Midpoint ties round to even. Both perturbed prefixes round to
+    # the intervening representable value, including for negative rows.
+    expected = torch.full_like(host, 2 + 2 * eps)
+    expected[:, 0] = 2
+    expected[::2, 1] = 2
+    expected[1::2, 1] = 2 + 4 * eps
+    expected[2:] *= -1
+    backing = storage.to(flag_gems.device)
+    view = backing[1:].view(4, width * step)[:, ::step]
+    if transpose:
+        view = view.T
+        expected = expected.T
+    with _registered_cumsum(caplog, expected_calls=1):
+        result = torch.ops.aten.cumsum.default(view, 0 if transpose else -1)
+    assert result.device == view.device and result.dtype == dtype
+    assert result.is_contiguous() and result.shape == view.shape
+    utils.gems_assert_equal(result.cpu(), expected)
+    utils.gems_assert_equal(backing.cpu(), storage)
+
+
+@pytest.mark.cumsum
 @pytest.mark.parametrize("dim", [0, -1])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int32])
 @pytest.mark.skipif(
