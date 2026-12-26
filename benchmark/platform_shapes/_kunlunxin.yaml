@@ -23,6 +23,15 @@ ceil_backward:
     - [4096, 4096]
   shape_desc: backward input shape
 
+alias_backward:
+  shapes:
+    - [4096]
+    - [1048576]  # 1024 * 1024
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+  shape_desc: "N"
+
 # This platform file replaces the generic benchmark/core_shapes.yaml entirely,
 # so the master cat_backward entry must be mirrored here. The benchmark builds
 # the second input as (shape[0] + 1, shape[1]); keep the 2-D master shapes.

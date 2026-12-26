@@ -348,6 +348,7 @@ from .addr import addr, addr_backward
 from .addr_ import addr_
 from .affine_grid_generator import affine_grid_generator  # noqa: F401
 from .affine_grid_generator_backward import affine_grid_generator_backward  # noqa: F401
+from .alias import alias, alias_backward
 from .alias_copy import alias_copy, alias_copy_out
 from .all import all, all_dim, all_dims
 from .alpha_dropout import alpha_dropout  # noqa: F401
@@ -1713,6 +1714,8 @@ __all__ = [
     "addr_",
     "addr_backward",
     "affine_grid_generator_backward",
+    "alias",
+    "alias_backward",
     "alias_copy",
     "alias_copy_out",
     "all",

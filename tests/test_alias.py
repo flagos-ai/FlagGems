@@ -32,6 +32,57 @@ def test_alias_backward(shape, dtype):
 
 
 @pytest.mark.alias_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="the TLE tile copy path is a kunlunxin implementation detail",
+)
+@pytest.mark.parametrize(
+    ("numel", "expected_kernel"),
+    [(2**20, "tile"), (2**20 + 1, "flat")],
+    ids=["tle_tile", "flat_fallback"],
+)
+def test_alias_backward_kunlunxin_large_dispatch(numel, expected_kernel, monkeypatch):
+    import sys
+
+    assert "_kunlunxin.ops.alias" in flag_gems.alias_backward.__module__
+    klx_alias = sys.modules[flag_gems.alias_backward.__module__]
+    if not klx_alias._HAS_TLE or not klx_alias.tle_dma_available():
+        pytest.skip("TLE tile copy path is not available on this build")
+
+    grad = torch.randn((numel,), dtype=torch.float32, device=flag_gems.device)
+    assert grad.is_contiguous()
+    assert grad.data_ptr() % 16 == 0
+
+    launches = []
+
+    class _Spy:
+        def __init__(self, name, kernel):
+            self.name = name
+            self.kernel = kernel
+
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append(self.name)
+                return self.kernel[grid](*args, **kwargs)
+
+            return launch
+
+    tile_kernel = klx_alias.alias_backward_kernel
+    flat_kernel = klx_alias.alias_backward_flat_kernel
+    monkeypatch.setattr(klx_alias, "alias_backward_kernel", _Spy("tile", tile_kernel))
+    monkeypatch.setattr(
+        klx_alias, "alias_backward_flat_kernel", _Spy("flat", flat_kernel)
+    )
+
+    result = flag_gems.alias_backward(grad)
+
+    assert launches == [expected_kernel], launches
+    utils.gems_assert_equal(result, utils.to_reference(grad, False))
+    assert result.data_ptr() != grad.data_ptr()
+    assert result.untyped_storage().data_ptr() != grad.untyped_storage().data_ptr()
+
+
+@pytest.mark.alias_backward
 @pytest.mark.parametrize("layout", ["transpose", "sliced"])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_alias_backward_noncontiguous(layout, dtype):
@@ -92,10 +143,12 @@ def test_alias_backward_preserves_forward_view_semantics():
 @pytest.mark.alias_backward
 @utils._SKIP_CUDA_PROFILER_ON_NPU
 def test_alias_backward_single_kernel():
-    if flag_gems.vendor_name == "enflame":
+    if flag_gems.vendor_name in ("enflame", "kunlunxin"):
         pytest.skip(
-            "torch.profiler reports device_time_total=0 for every GCU event, "
-            "so the kernel launch count is not observable on this backend"
+            "torch.profiler reports device_time_total=0 for every device event "
+            f"on {flag_gems.vendor_name}, so the kernel launch count is not "
+            "observable on this backend (ProfilerActivity.CUDA records no "
+            "device events; ProfilerActivity.XPU is unavailable on kunlunxin)"
         )
     from torch.profiler import ProfilerActivity, profile
 
@@ -320,3 +373,14 @@ def test_alias_view_non_contiguous():
     assert res.data_ptr() == inp.data_ptr()
     assert res.stride() == inp.stride()
     utils.gems_assert_equal(res, inp.cpu())
+
+
+@pytest.mark.alias_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin regression")
+@pytest.mark.parametrize("n", [4096, 1048576])
+def test_alias_backward_negative_view(n):
+    x = torch.ones(n, device=flag_gems.device)
+    g = torch._neg_view(x)
+    out = flag_gems.alias_backward(g)
+    assert out.data_ptr() != g.data_ptr()
+    utils.gems_assert_equal(out, utils.to_reference(torch.full_like(x, -1.0)))
