@@ -204,99 +204,99 @@ mm:
   - 2
 linear:
 - META:
-    BLOCK_M: 256
-    BLOCK_N: 256
-    BLOCK_K: 64
+    BLOCK_SIZE_M: 256
+    BLOCK_SIZE_N: 256
+    BLOCK_SIZE_K: 64
   num_stages: 2
   num_warps: 16
 - META:
-    BLOCK_M: 256
-    BLOCK_N: 128
-    BLOCK_K: 64
+    BLOCK_SIZE_M: 256
+    BLOCK_SIZE_N: 128
+    BLOCK_SIZE_K: 64
   num_stages: 2
   num_warps: 16
 - META:
-    BLOCK_M: 128
-    BLOCK_N: 256
-    BLOCK_K: 64
+    BLOCK_SIZE_M: 128
+    BLOCK_SIZE_N: 256
+    BLOCK_SIZE_K: 64
   num_stages: 2
   num_warps: 16
 - META:
-    BLOCK_M: 256
-    BLOCK_N: 256
-    BLOCK_K: 32
+    BLOCK_SIZE_M: 256
+    BLOCK_SIZE_N: 256
+    BLOCK_SIZE_K: 32
   num_stages: 2
   num_warps: 16
 - META:
-    BLOCK_M: 128
-    BLOCK_N: 128
-    BLOCK_K: 64
+    BLOCK_SIZE_M: 128
+    BLOCK_SIZE_N: 128
+    BLOCK_SIZE_K: 64
   num_stages: 2
   num_warps: 8
 - META:
-    BLOCK_M: 128
-    BLOCK_N: 128
-    BLOCK_K: 32
+    BLOCK_SIZE_M: 128
+    BLOCK_SIZE_N: 128
+    BLOCK_SIZE_K: 32
   num_stages: 2
   num_warps: 8
 - META:
-    BLOCK_M: 128
-    BLOCK_N: 64
-    BLOCK_K: 32
+    BLOCK_SIZE_M: 128
+    BLOCK_SIZE_N: 64
+    BLOCK_SIZE_K: 32
   num_stages: 2
   num_warps: 8
 - META:
-    BLOCK_M: 64
-    BLOCK_N: 128
-    BLOCK_K: 32
+    BLOCK_SIZE_M: 64
+    BLOCK_SIZE_N: 128
+    BLOCK_SIZE_K: 32
   num_stages: 2
   num_warps: 8
 - META:
-    BLOCK_M: 64
-    BLOCK_N: 64
-    BLOCK_K: 32
+    BLOCK_SIZE_M: 64
+    BLOCK_SIZE_N: 64
+    BLOCK_SIZE_K: 32
   num_stages: 2
   num_warps: 8
 - META:
-    BLOCK_M: 64
-    BLOCK_N: 64
-    BLOCK_K: 64
+    BLOCK_SIZE_M: 64
+    BLOCK_SIZE_N: 64
+    BLOCK_SIZE_K: 64
   num_stages: 1
   num_warps: 8
 - META:
-    BLOCK_M: 32
-    BLOCK_N: 64
-    BLOCK_K: 32
+    BLOCK_SIZE_M: 32
+    BLOCK_SIZE_N: 64
+    BLOCK_SIZE_K: 32
   num_stages: 1
   num_warps: 8
 - META:
-    BLOCK_M: 64
-    BLOCK_N: 32
-    BLOCK_K: 32
+    BLOCK_SIZE_M: 64
+    BLOCK_SIZE_N: 32
+    BLOCK_SIZE_K: 32
   num_stages: 1
   num_warps: 8
 - META:
-    BLOCK_M: 32
-    BLOCK_N: 32
-    BLOCK_K: 32
+    BLOCK_SIZE_M: 32
+    BLOCK_SIZE_N: 32
+    BLOCK_SIZE_K: 32
   num_stages: 1
   num_warps: 8
 - META:
-    BLOCK_M: 256
-    BLOCK_N: 64
-    BLOCK_K: 32
+    BLOCK_SIZE_M: 256
+    BLOCK_SIZE_N: 64
+    BLOCK_SIZE_K: 32
   num_stages: 2
   num_warps: 16
 - META:
-    BLOCK_M: 64
-    BLOCK_N: 256
-    BLOCK_K: 32
+    BLOCK_SIZE_M: 64
+    BLOCK_SIZE_N: 256
+    BLOCK_SIZE_K: 32
   num_stages: 2
   num_warps: 8
 - META:
-    BLOCK_M: 128
-    BLOCK_N: 256
-    BLOCK_K: 128
+    BLOCK_SIZE_M: 128
+    BLOCK_SIZE_N: 256
+    BLOCK_SIZE_K: 128
   num_stages: 2
   num_warps: 16
 softmax_non_inner:
