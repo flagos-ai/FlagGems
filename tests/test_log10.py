@@ -117,6 +117,13 @@ def test_log10_int_promotes_to_float(dtype):
     utils.gems_assert_close(res_out, ref_out, torch.float32)
 
 
+def _log10_backward_reference(inp, upcast=False):
+    # The NPU ATen FP16 backward can differ from the CPU reference by two ULPs.
+    if flag_gems.vendor_name == "ascend" and inp.dtype == torch.float16:
+        return inp.cpu()
+    return utils.to_reference(inp, upcast=upcast)
+
+
 @pytest.mark.log10_backward
 @pytest.mark.parametrize("shape", [(), (0,), (257,), (19, 37)])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -125,13 +132,15 @@ def test_log10_backward(shape, dtype):
     if x.ndim == 2:
         x = x.t()
     x.requires_grad_()
-    ref_x = utils.to_reference(x.detach(), True).requires_grad_()
+    ref_x = _log10_backward_reference(x.detach(), upcast=True).requires_grad_()
     grad = torch.randn_like(x, memory_format=torch.contiguous_format)
 
     out = flag_gems.log10(x)
     ref_out = torch.log10(ref_x)
     (dx,) = torch.autograd.grad(out, x, grad)
-    (ref_dx,) = torch.autograd.grad(ref_out, ref_x, utils.to_reference(grad, True))
+    (ref_dx,) = torch.autograd.grad(
+        ref_out, ref_x, _log10_backward_reference(grad, upcast=True)
+    )
 
     utils.gems_assert_close(out, ref_out, dtype)
     utils.gems_assert_close(dx, ref_dx, dtype)
@@ -142,11 +151,13 @@ def test_log10_backward(shape, dtype):
 def test_log10_backward_expanded_grad(dtype):
     x = torch.rand((7, 13), dtype=dtype, device=flag_gems.device) + 0.5
     x.requires_grad_()
-    ref_x = utils.to_reference(x.detach()).requires_grad_()
+    ref_x = _log10_backward_reference(x.detach()).requires_grad_()
     grad = torch.randn((7, 1), dtype=dtype, device=x.device).expand_as(x)
 
     (dx,) = torch.autograd.grad(flag_gems.log10(x), x, grad)
-    (ref_dx,) = torch.autograd.grad(torch.log10(ref_x), ref_x, utils.to_reference(grad))
+    (ref_dx,) = torch.autograd.grad(
+        torch.log10(ref_x), ref_x, _log10_backward_reference(grad)
+    )
     utils.gems_assert_close(dx, ref_dx, dtype)
 
 
@@ -167,8 +178,25 @@ def test_log10_backward_special_values(dtype):
         device=flag_gems.device,
         requires_grad=True,
     )
-    ref_x = utils.to_reference(x.detach()).requires_grad_()
+    ref_x = _log10_backward_reference(x.detach()).requires_grad_()
     grad = torch.ones_like(x)
     (dx,) = torch.autograd.grad(flag_gems.log10(x), x, grad)
-    (ref_dx,) = torch.autograd.grad(torch.log10(ref_x), ref_x, utils.to_reference(grad))
+    (ref_dx,) = torch.autograd.grad(
+        torch.log10(ref_x), ref_x, _log10_backward_reference(grad)
+    )
     utils.gems_assert_close(dx, ref_dx, dtype, equal_nan=True)
+
+
+@pytest.mark.log10_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend specialization")
+def test_log10_backward_ascend_fp16_rounding():
+    ref_x = torch.full((257,), 0.52099609375, dtype=torch.float16, requires_grad=True)
+    ref_grad = torch.full_like(ref_x, -0.759765625)
+    x = ref_x.detach().to(flag_gems.device).requires_grad_()
+
+    (expected,) = torch.autograd.grad(torch.log10(ref_x), ref_x, ref_grad)
+    (actual,) = torch.autograd.grad(
+        flag_gems.log10_backward(x), x, ref_grad.to(flag_gems.device)
+    )
+
+    utils.gems_assert_equal(actual, expected)
