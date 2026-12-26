@@ -207,7 +207,11 @@ def test_std_mean_backward_complex(dtype, output, dim):
     sample_device = "cpu" if is_ascend else flag_gems.device
     sample = torch.randn(3, 4, dtype=dtype, device=sample_device)
     inp = sample.to(flag_gems.device).detach().requires_grad_()
-    ref_inp = utils.to_reference(sample, True).detach().requires_grad_()
+    # The native Kunlun complex VJP calls an unsupported mean kernel.
+    # Promote the represented components on CPU, outside the tested dispatch.
+    parts = torch.view_as_real(inp.detach())
+    reference_parts = parts.cpu().to(torch.float64).contiguous()
+    ref_inp = torch.view_as_complex(reference_parts).requires_grad_()
     ref = torch.std_mean(ref_inp, dim=dim, correction=1)
     lib = torch.library.Library("aten", "IMPL")
     try:
@@ -215,6 +219,10 @@ def test_std_mean_backward_complex(dtype, output, dim):
         res = torch.std_mean(inp, dim=dim, correction=1)
     finally:
         lib._destroy()
+    assert res[0].device == res[1].device == inp.device
+    assert res[0].dtype == parts.dtype and res[1].dtype == dtype
+    for result, reference in zip(res, ref):
+        utils.gems_assert_close(result, reference, result.dtype, atol=2e-5)
     indices = {"std": (0,), "mean": (1,), "both": (0, 1)}[output]
     outputs = tuple(res[i] for i in indices)
     refs = tuple(ref[i] for i in indices)
@@ -226,8 +234,9 @@ def test_std_mean_backward_complex(dtype, output, dim):
     )
     actual = torch.autograd.grad(outputs, inp, grads)[0]
     expected = torch.autograd.grad(
-        refs, ref_inp, tuple(grad.to(value) for grad, value in zip(grads, refs))
+        refs, ref_inp, tuple(grad.cpu().to(value) for grad, value in zip(grads, refs))
     )[0]
+    assert actual.device == inp.device and actual.dtype == dtype
     utils.gems_assert_close(actual, expected.to(dtype=actual.dtype), dtype, atol=2e-5)
 
 
