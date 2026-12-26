@@ -28,6 +28,7 @@ from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 _NVIDIA_NAN_SEMANTICS = tl.constexpr(runtime_device.vendor_name == "nvidia")
 _MTHREADS_BF16_NEG = tl.constexpr(runtime_device.vendor_name == "mthreads")
+_HYGON_NAN_SEMANTICS = tl.constexpr(runtime_device.vendor_name == "hygon")
 
 
 @triton.jit
@@ -54,6 +55,18 @@ def _flip_sign_bit(x, integer_type: tl.constexpr, width: tl.constexpr):
         result = tl.where(x == x, bits ^ sign, nan_bits).to(integer_type)
         return result.to(x.dtype, bitcast=True)
     flipped = (bits ^ sign).to(integer_type).to(x.dtype, bitcast=True)
+    if _HYGON_NAN_SEMANTICS and width == 32:
+        # Arithmetic negation can quiet signaling NaNs on Hygon. Match FP32
+        # bitwise negation, including the sign and payload of every NaN.
+        return flipped
+    if _HYGON_NAN_SEMANTICS and x.dtype == tl.bfloat16:
+        # Native Hygon BF16 negation canonicalizes NaNs to 0x7FC0. The
+        # Triton arithmetic path can instead produce 0x7FFF. Select the
+        # native bit pattern directly and flip the sign of all other values.
+        is_nan = (bits & 0x7FFF) > 0x7F80
+        nan_bits = tl.full((), 0x7FC0, integer_type)
+        result = tl.where(is_nan, nan_bits, bits ^ sign).to(integer_type)
+        return result.to(x.dtype, bitcast=True)
     return tl.where(x == x, flipped, -x)
 
 

@@ -83,3 +83,72 @@ def test_neg_bf16_preserves_signed_zero():
     res_out = flag_gems.neg(inp)
 
     assert torch.equal(res_out.cpu().view(torch.int16), ref_out.cpu().view(torch.int16))
+
+
+def _hygon_fp32_neg_input(layout):
+    words = torch.tensor(
+        [
+            0x00000000,
+            0x80000000,
+            0x00000001,
+            0x80000001,
+            0x007FFFFF,
+            0x807FFFFF,
+            0x7F800000,
+            0xFF800000,
+            0x7FC00001,
+            0xFFC12345,
+            0x7F800001,
+            0xFF812345,
+        ],
+        dtype=torch.int64,
+    ).to(torch.int32)
+    if layout == "offset":
+        storage = torch.full((26,), 0x42C60000, dtype=torch.int32)
+        storage[1:25:2] = words
+        shape, stride, offset = (3, 4), (8, 2), 1
+    else:
+        storage = words
+        shape, stride, offset = {
+            "contiguous": ((3, 4), (4, 1), 0),
+            "transpose": ((4, 3), (1, 4), 0),
+            "expand": ((2, 3, 4), (0, 4, 1), 0),
+        }[layout]
+    return storage, shape, stride, offset
+
+
+@pytest.mark.neg
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP32 bit semantics")
+@pytest.mark.parametrize("layout", ["contiguous", "transpose", "offset", "expand"])
+def test_neg_hygon_fp32_bits(layout):
+    storage, shape, stride, offset = _hygon_fp32_neg_input(layout)
+    device_storage = storage.to(flag_gems.device)
+    inp = device_storage.view(torch.float32).as_strided(shape, stride, offset)
+    ref_inp = storage.view(torch.float32).as_strided(shape, stride, offset)
+    expected = torch.neg(ref_inp)
+
+    result = flag_gems.neg(inp)
+    utils.gems_assert_equal(result.cpu().view(torch.int32), expected.view(torch.int32))
+    assert result.shape == inp.shape
+    assert result.stride() == expected.stride()
+    assert result.dtype == inp.dtype and result.device == inp.device
+    assert result.untyped_storage()._cdata != inp.untyped_storage()._cdata
+    utils.gems_assert_equal(device_storage, storage)
+
+
+@pytest.mark.neg_
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP32 bit semantics")
+@pytest.mark.parametrize("layout", ["contiguous", "transpose", "offset"])
+def test_neg__hygon_fp32_bits(layout):
+    storage, shape, stride, offset = _hygon_fp32_neg_input(layout)
+    device_storage = storage.to(flag_gems.device)
+    inp = device_storage.view(torch.float32).as_strided(shape, stride, offset)
+    expected_storage = storage.clone()
+    expected = expected_storage.view(torch.float32).as_strided(shape, stride, offset)
+    torch.neg_(expected)
+
+    ptr = inp.data_ptr()
+    result = flag_gems.neg_(inp)
+    assert result.data_ptr() == ptr
+    assert result.stride() == stride and result.storage_offset() == offset
+    utils.gems_assert_equal(device_storage, expected_storage)
