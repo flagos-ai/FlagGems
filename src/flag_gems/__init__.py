@@ -110,6 +110,16 @@ if vendor_name in ("ascend", "metax"):
     if vendor_name == "metax" and gt_tensor_ is not _ops.gt_tensor_:
         gt_tensor_ = _with_gt_autograd(gt_tensor_, scalar=False)
 
+# Preserve the shared Scalar contract for a lone NaN while retaining backend
+# overrides for ordinary clamp and the separate Tensor/min/max overloads.
+if clamp is not _ops.clamp or clamp_ is not _ops.clamp_:
+    from flag_gems.ops.clamp import _with_clamp_scalar_nan
+
+    if clamp is not _ops.clamp:
+        clamp = _with_clamp_scalar_nan(clamp, _ops.clamp)
+    if clamp_ is not _ops.clamp_:
+        clamp_ = _with_clamp_scalar_nan(clamp_, _ops.clamp_)
+
 registrar = GeneralOpRegistrar
 current_work_registrar = None
 AUTOGRAD_DISPATCH_KEY = torch._C.DispatchKey.Autograd.name
@@ -2517,7 +2527,12 @@ _FULL_CONFIG = (
     ("logaddexp.out", logaddexp_out),
     ("logaddexp2", logaddexp2),
     ("logaddexp2.out", logaddexp2_out),
-    ("logcumsumexp", logcumsumexp),
+    (
+        "logcumsumexp",
+        logcumsumexp,
+        None,
+        ("AutogradCUDA",) if vendor_name == "metax" else (),
+    ),
     ("logcumsumexp.out", logcumsumexp_out),
     ("logdet", logdet),
     ("logical_and", logical_and),
@@ -3683,15 +3698,15 @@ _FULL_CONFIG = (
     ("var", var),
     ("var.correction", var_correction),
     ("var.dim", var_dim),
-    # Only the generic wrapper builds a VarMeanFunction node. Forward-only
-    # backend overrides need ATen's autograd formula.
+    # Providers that attach VarMeanFunction own the precision-preserving
+    # backward. Forward-only overrides retain ATen's autograd formula.
     (
         "var_mean.correction",
         var_mean,
         None,
         (
             ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
-            if var_mean is _ops.var_mean
+            if getattr(var_mean, "attaches_autograd", False)
             else ()
         ),
     ),

@@ -25,6 +25,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend import heuristics_config_utils as _hcu
 from flag_gems.utils import libentry, libtuner
+from flag_gems.utils.gemm_contract import matrix_contract
 from flag_gems.utils.libentry import LibTuner
 
 from .bmm import (
@@ -1406,6 +1407,7 @@ def _select_mm_route(a, b):
     return "ascend_gemm"
 
 
+@matrix_contract(2)
 def mm(a, b):
     logger.debug("GEMS_ASCEND MM")
     device = a.device
@@ -1519,6 +1521,7 @@ def mm(a, b):
     )
 
 
+@matrix_contract(2, out=True, contiguous_out=True)
 def mm_out(a, b, *, out):
     logger.debug("GEMS_ASCEND MM_OUT")
     assert a.ndim == b.ndim == 2 and a.shape[1] == b.shape[0], "incompatible dimensions"

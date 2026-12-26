@@ -490,6 +490,9 @@ from flag_gems.ops._thnn_fused_lstm_cell_backward import _thnn_fused_lstm_cell_b
 from flag_gems.ops._thnn_fused_lstm_cell_backward_impl import (
     _thnn_fused_lstm_cell_backward_impl,
 )
+from flag_gems.ops._thnn_fused_lstm_cell_backward_impl import (
+    _thnn_fused_lstm_cell_backward_impl as thnn_fused_lstm_cell_backward_impl,
+)
 from flag_gems.ops._transform_bias_rescale_qkv import _transform_bias_rescale_qkv
 from flag_gems.ops._transformer_encoder_layer_fwd import _transformer_encoder_layer_fwd
 from flag_gems.ops._unpack_dual import _unpack_dual
@@ -887,13 +890,12 @@ from flag_gems.ops.dim import dim
 from flag_gems.ops.dim_arange import _dim_arange as dim_arange
 from flag_gems.ops.dimV import _dimV as dimV
 from flag_gems.ops.dist import dist
-from flag_gems.ops.div import (
-    div_mode,
-    div_mode_,
-    floor_divide,
-    floor_divide_,
-    true_divide_out,
-)
+from flag_gems.ops.div import div_mode, div_mode_
+from flag_gems.ops.div import floor_divide
+from flag_gems.ops.div import floor_divide as floor_divide_tensor
+from flag_gems.ops.div import floor_divide_
+from flag_gems.ops.div import floor_divide_ as floor_divide_tensor_
+from flag_gems.ops.div import true_divide_out
 from flag_gems.ops.div_backward import DivFunction  # noqa: F401
 from flag_gems.ops.div_backward import div_backward
 from flag_gems.ops.divide import divide
@@ -2025,6 +2027,27 @@ from flag_gems.ops.zero_backward import zero_backward
 from flag_gems.ops.zeros import zero_, zeros
 from flag_gems.ops.zeros_like import zeros_like
 
+# Keep the operator IDs and the ATen overload names bound to the same kernels.
+foreach_acos = _foreach_acos
+foreach_add_tensor = _foreach_add_Tensor
+foreach_add_tensor_ = _foreach_add__Tensor
+foreach_addcdiv_tensor = _foreach_addcdiv_Tensor
+foreach_addcmul_tensor = _foreach_addcmul_Tensor
+foreach_addcmul_tensor_ = _foreach_addcmul__Tensor
+foreach_asin = _foreach_asin
+foreach_ceil_ = _foreach_ceil_
+foreach_erfc = _foreach_erfc
+foreach_erfc_ = _foreach_erfc_
+foreach_lgamma = _foreach_lgamma
+foreach_lgamma_ = _foreach_lgamma_
+foreach_log_ = _foreach_log_
+foreach_sign = _foreach_sign
+foreach_zero = _foreach_zero
+foreach_zero_ = _foreach_zero_
+fused_adamw_ = _fused_adamw_
+fused_adamw__tensor_lr = _fused_adamw__tensor_lr
+fused_sgd_ = _fused_sgd_
+
 __all__ = [
     "__iand___scalar",
     "__iand___tensor",
@@ -2897,6 +2920,8 @@ __all__ = [
     "floor_",
     "floor_divide",
     "floor_divide_",
+    "floor_divide_tensor",
+    "floor_divide_tensor_",
     "floor_out",
     "fmax",
     "fmax_out",
@@ -2908,8 +2933,24 @@ __all__ = [
     "fmod_scalar_",
     "fmod_tensor",
     "fmod_tensor_",
+    "foreach_acos",
+    "foreach_add_tensor",
+    "foreach_add_tensor_",
+    "foreach_addcdiv_tensor",
+    "foreach_addcmul_tensor",
+    "foreach_addcmul_tensor_",
+    "foreach_asin",
+    "foreach_ceil_",
+    "foreach_erfc",
+    "foreach_erfc_",
+    "foreach_lgamma",
+    "foreach_lgamma_",
+    "foreach_log_",
     "foreach_maximum_backward",
     "foreach_norm_backward",
+    "foreach_sign",
+    "foreach_zero",
+    "foreach_zero_",
     "ForeachMaximumFunction",
     "frac",
     "frac_",
@@ -2921,8 +2962,11 @@ __all__ = [
     "frobenius_norm",
     "full",
     "full_like",
+    "fused_adamw_",
+    "fused_adamw__tensor_lr",
     "fused_dropout_backward",
     "fused_moving_avg_obs_fake_quant",
+    "fused_sgd_",
     "FusedDropoutFunction",
     "gather",
     "gather_backward",
@@ -3850,6 +3894,7 @@ __all__ = [
     "tensordot",
     "tensordot_out",
     "thnn_conv2d",
+    "thnn_fused_lstm_cell_backward_impl",
     "threshold",
     "threshold_",
     "threshold_backward",
