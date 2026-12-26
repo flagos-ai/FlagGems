@@ -139,6 +139,26 @@ def test_min_dim(shape, dim, keepdim, dtype):
     utils.gems_assert_equal(res_out_value, ref_out_value)
 
 
+@pytest.mark.min_dim
+@pytest.mark.parametrize(
+    "shape,dim,keepdim",
+    [((7, 5, 3), 0, False), ((7, 5, 3), 1, True)],
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_min_dim_padded_all_nan(shape, dim, keepdim, dtype):
+    if flag_gems.vendor_name != "kunlunxin":
+        pytest.skip("kunlunxin padded min_dim all-NaN argmin regression")
+    inp = torch.full(shape, float("nan"), dtype=dtype, device=flag_gems.device)
+    ref_inp = inp.detach().cpu()
+
+    ref_value, ref_index = torch.min(ref_inp, dim=dim, keepdim=keepdim)
+    res_value, res_index = flag_gems.min_dim(inp, dim=dim, keepdim=keepdim)
+
+    assert bool(torch.isnan(res_value.detach().cpu()).all())
+    assert bool(torch.isnan(ref_value).all())
+    utils.gems_assert_equal(res_index, ref_index)
+
+
 # ---------------------------------------------------------------------------
 # Backward
 #
@@ -178,6 +198,13 @@ def _tie_input(shape, dtype, levels=4):
 
 
 def _nan_input(shape, dtype, stride=7):
+    if flag_gems.vendor_name == "kunlunxin":
+        # Build the NaN pattern on the host and copy it over: the device
+        # strided scalar fill is avoided while preserving shape, dtype,
+        # values and contiguous layout.
+        inp = torch.randn(shape, dtype=dtype, device="cpu")
+        inp.reshape(-1)[::stride] = float("nan")
+        return inp.to(flag_gems.device)
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     flat = inp.reshape(-1)
     flat[::stride] = float("nan")
@@ -266,7 +293,13 @@ def test_min_backward_nan_forward_gap(shape, dtype):
     # `grad_output`.  ATen's own NaN rule (NaN wins, split between the NaN
     # entries) differs from the result produced by this forward kernel.
     inp = _nan_input(shape, dtype)
-    assert bool(torch.isnan(torch.min(inp)))
+    # The kunlunxin native min drops NaN exactly like the candidate kernel, on
+    # both the device-reference and --ref=cpu runs, so the premise check
+    # ("torch.min keeps the NaN, the FlagGems forward does not") has to read
+    # the CPU reference on kunlunxin.
+    inp_cpu = inp.detach().cpu() if flag_gems.vendor_name == "kunlunxin" else None
+    premise_inp = inp_cpu if inp_cpu is not None else inp
+    assert bool(torch.isnan(torch.min(premise_inp)))
 
     res_inp = inp.detach().clone().requires_grad_(True)
     grad = torch.randn((), dtype=dtype, device=flag_gems.device)
@@ -276,13 +309,50 @@ def test_min_backward_nan_forward_gap(shape, dtype):
     ), "forward NaN handling changed; update this test"
 
     (res_dx,) = torch.autograd.grad(res_out, res_inp, grad)
-    tie_count = int((inp == res_out).sum())
+    # Match against the same host snapshot on kunlunxin so the validation
+    # itself does not depend on device NaN equality semantics.
+    if inp_cpu is not None:
+        tie_count = int((inp_cpu == res_out.detach().cpu()).sum())
+    else:
+        tie_count = int((inp == res_out).sum())
     assert tie_count >= 1
     assert int(torch.count_nonzero(res_dx)) == tie_count
     torch.testing.assert_close(
         res_dx.sum().cpu(),
         grad.cpu(),
         atol=1e-4 * tie_count,
+        rtol=flag_gems.testing.RESOLUTION[dtype],
+    )
+
+
+@pytest.mark.min_backward
+@pytest.mark.parametrize("shape", [(2,), (2, 32)])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_min_backward_all_nan(shape, dtype):
+    if flag_gems.vendor_name != "kunlunxin":
+        pytest.skip("kunlunxin all-NaN min forward/backward regression")
+    inp = torch.full(shape, float("nan"), dtype=dtype, device=flag_gems.device)
+    inp_cpu = inp.detach().cpu()
+
+    res_inp = inp.detach().clone().requires_grad_(True)
+    res_out = flag_gems.min(res_inp)
+    # An all-NaN slice has no non-NaN minimum; match torch.min's NaN result and
+    # let the adjoint split the upstream gradient evenly across the NaN entries.
+    assert bool(torch.isnan(res_out.detach().cpu()))
+    grad = torch.ones((), dtype=dtype, device=flag_gems.device)
+    (res_dx,) = torch.autograd.grad(res_out, res_inp, grad)
+
+    ref_inp = inp_cpu.clone().requires_grad_(True)
+    ref_out = torch.min(ref_inp)
+    (ref_dx,) = torch.autograd.grad(ref_out, ref_inp, torch.ones_like(ref_out))
+    assert bool(torch.isnan(ref_out))
+    utils.gems_assert_close(res_dx, ref_dx, dtype)
+    assert int(torch.count_nonzero(res_dx.detach().cpu())) == inp.numel()
+    expected = torch.full(shape, 1.0 / inp.numel())
+    torch.testing.assert_close(
+        res_dx.detach().cpu().float(),
+        expected,
+        atol=1e-4,
         rtol=flag_gems.testing.RESOLUTION[dtype],
     )
 

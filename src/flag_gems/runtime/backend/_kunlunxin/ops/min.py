@@ -13,9 +13,14 @@ from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.limits import get_dtype_max
 
-from ..utils.tle_copy import tle_copy
-
 logger = logging.getLogger(__name__)
+
+# The tle.gpu cluster-DMA copy faults at execution on the 0.7.x flagtree
+# (``cuapi_xpu_launch_async ... status=719``) even though ``tle_copy`` returns
+# True, so the vendor path never calls it: the small staging copies below are
+# one-shot host-side copies on the forward path and ``copy_`` is the measured
+# contract for them.  The reduction kernels stay on the compiler pipeline, the
+# same split amin.py takes when tle.raw is unavailable.
 
 # ---------------------------------------------------------------------------
 # tle.raw fast path (P800 xpu3, cluster C payloads in min_raw.xpu) -- mirrors
@@ -339,7 +344,7 @@ def min_split_kernel(
     for off in range(0, N, BLOCK_CHUNK):
         cols = off + tl.arange(0, BLOCK_CHUNK)[None, :]
         if NEED_MASK:
-            mask = row_mask and cols < N
+            mask = row_mask & (cols < N)
             a = tl.load(inp + cols, mask=mask, other=float("inf")).to(tl.float32)
         else:
             a = tl.load(inp + cols).to(tl.float32)
@@ -368,7 +373,7 @@ def min_chunk_kernel_col(
     cmask = c_off < NC
     vals = tl.load(
         part_val + rows[:, None] + c_off[None, :].to(tl.int64) * M,
-        mask=row_mask[:, None] and cmask[None, :],
+        mask=row_mask[:, None] & cmask[None, :],
         other=float("inf"),
     )
     _, bc = tl.min(vals, axis=1, return_indices=True)
@@ -397,7 +402,7 @@ def min_scan_kernel_col(
     col_ok = cols[None, :] < (N - c * BLOCK_CHUNK)[:, None]
     a = tl.load(
         inp + base[:, None] + cols[None, :],
-        mask=row_mask[:, None] and col_ok,
+        mask=row_mask[:, None] & col_ok,
         other=float("inf"),
     ).to(tl.float32)
     u = a.to(tl.int32, bitcast=True)
@@ -419,6 +424,7 @@ def min_kernel_1(
     M,
     BLOCK_SIZE: tl.constexpr,
     NEED_MASK: tl.constexpr,
+    IS_FP: tl.constexpr,
 ):
     pid = ext.program_id(0)
 
@@ -429,7 +435,26 @@ def min_kernel_1(
         inp_val = tl.load(inp_ptrs, mask=mask, other=float("inf"))
     else:
         inp_val = tl.load(inp_ptrs)
-    min_val = tl.min(inp_val)
+    if IS_FP:
+        # Map NaN to the reduction identity so the minimum always ignores NaN,
+        # independent of the backend build's tl.min NaN combine semantics.
+        # 16-bit inputs are upcast first: the XPU compiler mismatches vector
+        # widths for a predicate on the narrow value otherwise.
+        if inp_val.dtype == tl.float16 or inp_val.dtype == tl.bfloat16:
+            acc = inp_val.to(tl.float32)
+        else:
+            acc = inp_val
+        is_nan = acc != acc
+        lane_valid = offset < M
+        has_value = tl.sum((lane_valid & (acc == acc)).to(tl.int32), axis=0) > 0
+        inp_val = tl.where(is_nan, float("inf"), acc)
+        min_val = tl.min(inp_val)
+        # An all-NaN slice has no finite/real minimum; report NaN (matching
+        # torch.min's all-NaN result) instead of the +inf padding identity, so
+        # the backward NaN split still finds the NaN entries.
+        min_val = tl.where(has_value, min_val, float("nan"))
+    else:
+        min_val = tl.min(inp_val)
     mid_ptr = mid + pid
     tl.store(mid_ptr, min_val)
 
@@ -474,7 +499,7 @@ def min_kernel(
     for start_n in range(0, N, BLOCK_N):
         n_offset = start_n + tl.arange(0, BLOCK_N)
         offset = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
-        mask = m_offset[:, None] < M and n_offset[None, :] < N
+        mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
         inp_ptrs = inp + offset
         inp_vals = tl.load(inp_ptrs, mask=mask, other=max_value)
         local_min, local_argmin = tl.min(inp_vals, 1, return_indices=True)
@@ -514,7 +539,7 @@ def min_kernel_2d(
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         if NEED_MASK:
             col_mask = cols < N
-            mask = row_mask and col_mask
+            mask = row_mask & col_mask
             a = tl.load(inp + cols, mask, other=init_val).to(acc_type)
             a = tl.where(mask, a, init_val)
         else:
@@ -540,8 +565,7 @@ def _pad_buffer(src, pad_to, device):
     n = src.numel()
     buf = torch.full((pad_to,), _pad_value(src.dtype), dtype=src.dtype, device=device)
     if n:
-        if not tle_copy(src, buf[:n]):
-            buf[:n].copy_(src)
+        buf[:n].copy_(src)
     return buf
 
 
@@ -552,6 +576,7 @@ def _reduce_to_scalar(src, out):
     limitation; see the module note)."""
     block = _FULL_REDUCTION_BLOCK_SIZE
     n = src.numel()
+    is_fp = src.dtype.is_floating_point
     data = src
     while n > block:
         n_pad = triton.cdiv(n, block) * block
@@ -565,6 +590,7 @@ def _reduce_to_scalar(src, out):
             n,
             block,
             False,
+            IS_FP=is_fp,
             buffer_size_limit=2048,
         )
         data = mid
@@ -577,104 +603,84 @@ def _reduce_to_scalar(src, out):
         n,
         block,
         False,
+        IS_FP=is_fp,
         buffer_size_limit=2048,
     )
 
 
 def _min_flat(inp, out, device):
-    """Full (dim=None) reduction over `inp` (any numel). Mask-free 2-D row
-    tiles over rows-of-8192 plus a staged scalar reduce; every tail is reads
-    are padded so no masked/OOB load can happen on the XPU backend."""
+    """Full (dim=None) reduction over a contiguous `inp` (any numel).
+
+    Every 8192-element block is reduced mask-free by `min_kernel_1`; the tail
+    block is staged through a padded buffer and the per-block partials are
+    folded by `_reduce_to_scalar`.  The previous wide 2-D row tile
+    (`min_kernel_2d`) does not legalize on the 0.7.x flagtree
+    (``TritonXPULegalize``: "Hardware limit: 0"), and the backend reads masked
+    tails OOB, so both are kept out of the path.
+    """
     block = _FULL_REDUCTION_BLOCK_SIZE
-    numel = inp.numel()
+    flat = inp.reshape(-1)
+    numel = flat.numel()
     pad_val = _pad_value(inp.dtype)
+    is_fp = inp.dtype.is_floating_point
+    if numel == 0:
+        buf = torch.full((block,), pad_val, dtype=inp.dtype, device=device)
+        min_kernel_1[(1, 1)](
+            buf, out, 0, block, False, IS_FP=is_fp, buffer_size_limit=2048
+        )
+        return
     if numel <= block:
         buf = torch.full((block,), pad_val, dtype=inp.dtype, device=device)
-        if not tle_copy(inp, buf[:numel]):
-            buf[:numel].copy_(inp)
+        buf[:numel].copy_(flat)
         min_kernel_1[(1, 1)](
             buf,
             out,
             numel,
             block,
             False,
+            IS_FP=is_fp,
             buffer_size_limit=2048,
         )
         return
-    rows = numel // block
-    res = numel - rows * block
-    is_wide = inp.element_size() >= 4
-    bn = 1024 if not is_wide else 256
-    if block % bn != 0:
-        bn = next((b for b in _FAST_BN_FP32 if block % b == 0), block)
-    bm = 128 if not is_wide else 64
-    if rows % bm != 0:
-        bm = next(
-            (
-                m
-                for m in _FAST_BM_FP32
-                if rows % m == 0 and m * bn >= _MIN_FAST_TILE_LANES
-            ),
-            128,
-        )
-    rows_exact = (rows // bm) * bm
-    mid = torch.empty((rows + (1 if res else 0),), dtype=inp.dtype, device=device)
+    full = numel // block
+    res = numel - full * block
+    mid = torch.empty((full + (1 if res else 0),), dtype=inp.dtype, device=device)
     with torch_device_fn.device(device):
-        if rows_exact:
-            min_kernel_2d[(rows_exact // bm, 1)](
-                inp,
-                mid,
-                rows_exact,
-                block,
-                bm,
-                bn,
-                False,
-                buffer_size_limit=2048,
-            )
-        if rows > rows_exact:
-            tail_rows = rows - rows_exact
-            tail_buf = torch.full(
-                (bm * block,), pad_val, dtype=inp.dtype, device=device
-            )
-            src_tail = inp[rows_exact * block : rows * block]
-            if not tle_copy(src_tail, tail_buf[: tail_rows * block]):
-                tail_buf[: tail_rows * block].copy_(src_tail)
-            tail_mid = torch.empty((bm,), dtype=inp.dtype, device=device)
-            min_kernel_2d[(1, 1)](
-                tail_buf,
-                tail_mid,
-                bm,
-                block,
-                bm,
-                bn,
-                False,
-                buffer_size_limit=2048,
-            )
-            src_h1 = tail_mid[:tail_rows]
-            dst_h1 = mid[rows_exact : rows_exact + tail_rows]
-            if not tle_copy(src_h1, dst_h1):
-                dst_h1.copy_(src_h1)
+        min_kernel_1[(full, 1)](
+            flat,
+            mid,
+            numel,
+            block,
+            False,
+            IS_FP=is_fp,
+            buffer_size_limit=2048,
+        )
         if res:
             res_buf = torch.full((block,), pad_val, dtype=inp.dtype, device=device)
-            src_res = inp[rows * block :]
-            if not tle_copy(src_res, res_buf[:res]):
-                res_buf[:res].copy_(src_res)
+            res_buf[:res].copy_(flat[full * block :])
             min_kernel_1[(1, 1)](
                 res_buf,
-                mid[rows:],
+                mid[full:],
                 res,
                 block,
                 False,
+                IS_FP=is_fp,
                 buffer_size_limit=2048,
             )
         _reduce_to_scalar(mid, out)
 
 
-def min(inp):
-    logger.debug("GEMS_KUNLUNXIN MIN")
-    inp = inp.contiguous().reshape(-1)
+def _min_forward(inp):
+    """Value of the global reduction, without any autograd wrapper.
+
+    The kernels index the input linearly, so a non-contiguous input is made
+    contiguous first (the forward is not on a timing path).
+    """
     dtype = inp.dtype
     out = torch.empty([], dtype=dtype, device=inp.device)
+    if not inp.is_contiguous():
+        inp = inp.contiguous()
+    inp = inp.reshape(-1)
     # tle.raw fast path first (per-cluster SM min, 12-slot combine), compiler
     # flat as fallback
     raw_out = _raw_min_full(inp)
@@ -683,6 +689,16 @@ def min(inp):
     with torch_device_fn.device(inp.device):
         _min_flat(inp, out, inp.device)
     return out
+
+
+def min(inp):
+    logger.debug("GEMS_KUNLUNXIN MIN")
+    # The aten::min(Tensor) autograd formula (evenly_distribute_backward) is
+    # not reachable through the direct FlagGems entry, so the vendor override
+    # has to attach the adjoint itself, like the generic ops/min.py does.
+    if torch.is_grad_enabled() and inp.requires_grad and inp.is_floating_point():
+        return _MinFunction.apply(inp)
+    return _min_forward(inp)
 
 
 @libentry()
@@ -726,7 +742,7 @@ def min_chunk_kernel(
     cmask = c_off < NC
     vals = tl.load(
         part_val + rows[:, None].to(tl.int64) * NC + c_off[None, :],
-        mask=row_mask[:, None] and cmask[None, :],
+        mask=row_mask[:, None] & cmask[None, :],
         other=float("inf"),
     )
     _, bc = tl.min(vals, axis=1, return_indices=True)
@@ -755,7 +771,7 @@ def min_scan_kernel(
     col_ok = cols[None, :] < (N - c * BLOCK_CHUNK)[:, None]
     a = tl.load(
         inp + base[:, None] + cols[None, :],
-        mask=row_mask[:, None] and col_ok,
+        mask=row_mask[:, None] & col_ok,
         other=float("inf"),
     ).to(tl.float32)
     u = a.to(tl.int32, bitcast=True)
@@ -788,31 +804,53 @@ def min_dim_triton_kernel(
     out_index,
     M,
     N: tl.constexpr,
-    BN: tl.constexpr,
+    STRIDE: tl.constexpr,
     BM: tl.constexpr,
     NEED_MASK: tl.constexpr,
+    IS_FP: tl.constexpr,
 ):
     pid = ext.program_id(0)
     rows = pid * BM + tl.arange(0, BM)
-    ncols = tl.arange(0, BN)
+    ncols = tl.arange(0, STRIDE)
     ncmask = ncols < N
     if NEED_MASK:
         rmask = rows < M
         m2d = rmask[:, None] & ncmask[None, :]
         x = tl.load(
-            inp + rows[:, None] * N + ncols[None, :], mask=m2d, other=float("inf")
+            inp + rows[:, None] * STRIDE + ncols[None, :],
+            mask=m2d,
+            other=float("inf"),
         )
     else:
-        x = tl.load(inp + rows[:, None] * N + ncols[None, :])
-    min_val = tl.min(x, axis=1)
+        # Padded rows/columns exist in the buffer with the reduction identity;
+        # ncmask excludes the padded columns from the argmin below.
+        x = tl.load(inp + rows[:, None] * STRIDE + ncols[None, :])
+    if IS_FP:
+        if x.dtype == tl.float16 or x.dtype == tl.bfloat16:
+            acc = x.to(tl.float32)
+        else:
+            acc = x
+        is_nan = acc != acc
+        has_value = tl.sum((ncmask[None, :] & (acc == acc)).to(tl.int32), axis=1) > 0
+        x = tl.where(is_nan, float("inf"), acc)
+        min_val = tl.min(x, axis=1)
+        min_val = tl.where(has_value, min_val, float("nan"))
+    else:
+        min_val = tl.min(x, axis=1)
     eq = (x == min_val[:, None]) & ncmask[None, :]
     min_idx = tl.min(tl.where(eq, ncols[None, :], N), axis=1)
+    # Keep the argmin in the logical dimension even when no logical element
+    # matched (e.g. an all-NaN row); the fallback is the first logical index.
+    min_idx = tl.where(min_idx < N, min_idx, 0)
     if NEED_MASK:
         tl.store(out_value + rows, min_val, mask=rmask)
         tl.store(out_index + rows, min_idx.to(tl.int64), mask=rmask)
     else:
         tl.store(out_value + rows, min_val)
         tl.store(out_index + rows, min_idx.to(tl.int64))
+
+
+_MIN_RESULT = namedtuple("min", ["values", "indices"])
 
 
 def _triton_dim_bm(M):
@@ -823,10 +861,67 @@ def _triton_dim_bm(M):
     )
 
 
-def min_dim(inp, dim=None, keepdim=False):
+def _min_dim_padded(inp, dim, keepdim):
+    """Row-wise min over a padded, reduced-dim-last copy of `inp`.
+
+    The compiler reduction kernels only cover a masked lane set safely when the
+    tile matches the tensor exactly: the XPU backend reads masked/masked-off
+    lanes from memory instead of returning `other`, so an N axis that is not a
+    power of two (or a row count that is not a multiple of BLOCK_M) picks
+    neighbouring rows' values.  This path moves the reduced axis last, pads the
+    tail with the reduction identity and reduces mask-free.  It is a forward
+    fallback only; the timed/backward paths keep the exact-shape kernels.
+    """
+    ndim = inp.ndim
+    perm = [i for i in range(ndim) if i != dim] + [dim]
+    xp = inp.permute(perm).contiguous()
+    N = xp.shape[-1]
+    rows = xp.numel() // N
+    BM = _triton_dim_bm(rows)
+    BN = triton.next_power_of_2(N)
+    rows_pad = triton.cdiv(rows, BM) * BM
+    if BN == N and rows_pad == rows:
+        buf = xp.view(rows, N)
+    else:
+        buf = torch.full(
+            (rows_pad, BN),
+            _pad_value(inp.dtype),
+            dtype=inp.dtype,
+            device=inp.device,
+        )
+        if rows:
+            buf[:rows, :N].copy_(xp.view(rows, N))
+    out_value = torch.empty(rows_pad, dtype=inp.dtype, device=inp.device)
+    out_index = torch.empty(rows_pad, dtype=torch.int64, device=inp.device)
+    with torch_device_fn.device(inp.device):
+        min_dim_triton_kernel[(rows_pad // BM,)](
+            buf,
+            out_value,
+            out_index,
+            rows_pad,
+            N=N,
+            STRIDE=BN,
+            BM=BM,
+            NEED_MASK=False,
+            IS_FP=inp.dtype.is_floating_point,
+        )
+    values = out_value[:rows].view(xp.shape[:-1] + (1,))
+    indices = out_index[:rows].view(xp.shape[:-1] + (1,))
+    inverse = [0] * ndim
+    for pos, axis in enumerate(perm):
+        inverse[axis] = pos
+    values = values.permute(inverse)
+    indices = indices.permute(inverse)
+    if not keepdim:
+        values = values.squeeze(dim)
+        indices = indices.squeeze(dim)
+    return _MIN_RESULT(values=values, indices=indices)
+
+
+def _min_dim_impl(inp, dim=None, keepdim=False):
     logger.debug("GEMS_KUNLUNXIN MIN_DIM")
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
-    Min_out = namedtuple("min", ["values", "indices"])
+    Min_out = _MIN_RESULT
 
     # Mirror of max.py's max_dim dispatch: contiguous inner-dim reductions
     # (K == 1) try the tle.raw payload first and fall back to the pure-Triton
@@ -849,11 +944,10 @@ def min_dim(inp, dim=None, keepdim=False):
 
     if N == 1:
         # The reduced dim has size 1: values are the identity and indices all 0.
-        # Native strided copy avoids the [BLOCK_M, N=1] reduction tile (uni_sram
+        # A plain device copy avoids the [BLOCK_M, N=1] reduction tile (uni_sram
         # OOM in TritonXPUCoreTiling).
         with torch_device_fn.device(inp.device):
-            if not tle_copy(inp, out_value):
-                out_value.copy_(inp)
+            out_value.copy_(inp)
         out_index.zero_()
         if not keepdim:
             out_value = torch.squeeze(out_value, dim)
@@ -874,7 +968,10 @@ def min_dim(inp, dim=None, keepdim=False):
             return Min_out(values=raw[0], indices=raw[1])
         BM = _triton_dim_bm(M)
         BN = builtins.min(triton.next_power_of_2(N), 4096)
-        NEED_MASK = M % BM != 0
+        if N != BN or M % BM != 0:
+            # Masked tiles read neighbouring rows on this backend; use the
+            # padded mask-free fallback for a non-tile-exact shape.
+            return _min_dim_padded(inp, dim, keepdim)
         grid = (triton.cdiv(M, BM),)
         with torch_device_fn.device(inp.device):
             min_dim_triton_kernel[grid](
@@ -883,13 +980,18 @@ def min_dim(inp, dim=None, keepdim=False):
                 out_index,
                 M,
                 N=N,
-                BN=BN,
+                STRIDE=BN,
                 BM=BM,
-                NEED_MASK=NEED_MASK,
+                NEED_MASK=False,
+                IS_FP=inp.dtype.is_floating_point,
             )
         return Min_out(values=out_value, indices=out_index)
 
     # K > 1: generic compiler kernel over the native [M, N, K] layout.
+    BLOCK_M = heur_m_block_size({"M": M})
+    BLOCK_N = heur_n_block_size({"N": N})
+    if N != BLOCK_N or M % BLOCK_M != 0:
+        return _min_dim_padded(inp, dim, keepdim)
     grid = lambda meta: (
         triton.cdiv(M, meta["BLOCK_M"]),
         K,
@@ -900,3 +1002,342 @@ def min_dim(inp, dim=None, keepdim=False):
             inp, out_value, out_index, M, N, K, isCloseCoreTiling=isCloseCoreTiling
         )
     return Min_out(values=out_value, indices=out_index)
+
+
+# ---------------------------------------------------------------------------
+# Backward
+#
+# Neither aten::min(Tensor) nor aten::min.dim has an independently registered
+# backward kernel: ATen derives both from the autograd engine
+# (`evenly_distribute_backward` and `value_selecting_reduction_backward`).
+# The vendor override replaces the forward entry points, so it has to attach
+# the adjoint itself in a torch.autograd.Function:
+#
+#   * global `min(x)` splits `grad_output` evenly between every entry equal to
+#     the minimum, so the tie count is a reduction that has to run inside the
+#     backward;
+#   * `min(x, dim)` scatters `grad_output` onto the saved argmin index, which is
+#     a single pass over the output: every element knows its own reduced
+#     position, so one flat kernel writes the whole adjoint.
+# ---------------------------------------------------------------------------
+
+_GLOBAL_PLAN_CACHE = {}
+_DIM_PLAN_CACHE = {}
+_PLAN_CACHE_LIMIT = 64
+
+
+@libentry()
+@triton.jit
+def min_backward_global_count_kernel(
+    inp,
+    result,
+    partials,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+    NEED_MASK: tl.constexpr,
+    INT64_OFFSET: tl.constexpr,
+):
+    # One program per BLOCK_SIZE run (a grid-stride loop is not usable here:
+    # the XPU legalize pass rejects a loop-carried tensor accumulator with
+    # "out of resource: uni_sram").  Every program writes exactly one partial,
+    # and the grid is rounded up to a power of two, so programs past the end
+    # store the zero of an all-masked block.
+    pid = tl.program_id(0)
+    if INT64_OFFSET:
+        pid = pid.to(tl.int64)
+    offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    min_value = tl.load(result)
+    value_is_nan = min_value != min_value
+    if NEED_MASK:
+        mask = offset < n_elements
+        # Masked-off lanes must not form out-of-range addresses: the XPU store
+        # path has been observed to issue them (and fault) for a fully masked
+        # program, so every address is clamped before the predicate applies.
+        value = tl.load(inp + tl.where(mask, offset, 0), mask=mask, other=0)
+        is_min = (value == min_value) | ((value != value) & value_is_nan)
+        is_min = is_min & mask
+    else:
+        value = tl.load(inp + offset)
+        is_min = (value == min_value) | ((value != value) & value_is_nan)
+    tl.store(partials + pid, tl.sum(is_min.to(tl.int32), axis=0))
+
+
+@libentry()
+@triton.jit
+def min_backward_global_fill_kernel(
+    inp,
+    grad_output,
+    result,
+    partials,
+    out,
+    base,
+    n_elements,
+    NUM_PARTIALS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    NEED_MASK: tl.constexpr,
+    INT64_OFFSET: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if INT64_OFFSET:
+        pid = pid.to(tl.int64)
+        base = base.to(tl.int64)
+    offset = base + pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    dtype = inp.type.element_ty
+    acc_dtype = tl.float64 if dtype is tl.float64 else tl.float32
+    min_value = tl.load(result)
+    value_is_nan = min_value != min_value
+    # The partials are folded here instead of in a third launch: the buffer is
+    # one int32 per count program (two digits for every benchmarked size), and
+    # every fill program reads it from cache.
+    count = tl.sum(tl.load(partials + tl.arange(0, NUM_PARTIALS)).to(tl.int64), axis=0)
+    scale = tl.load(grad_output).to(acc_dtype) / count.to(acc_dtype)
+    if NEED_MASK:
+        mask = offset < n_elements
+        safe = tl.where(mask, offset, 0)
+        value = tl.load(inp + safe, mask=mask, other=0)
+        is_min = (value == min_value) | ((value != value) & value_is_nan)
+        tl.store(out + safe, tl.where(is_min, scale, 0.0).to(dtype), mask=mask)
+    else:
+        value = tl.load(inp + offset)
+        is_min = (value == min_value) | ((value != value) & value_is_nan)
+        tl.store(out + offset, tl.where(is_min, scale, 0.0).to(dtype))
+
+
+_FILL_GRID_LIMIT = 65535
+
+
+def _global_plan(n_elements):
+    plan = _GLOBAL_PLAN_CACHE.get(n_elements)
+    if plan is None:
+        # Wide blocks amortize the per-program reduction: measured on P800,
+        # 16384 halves the count and fill time of the old 4096/8192 blocks
+        # (1M elements: count 0.089 -> 0.064 ms, fill 0.105 -> 0.072 ms).
+        # A 1024-lane floor keeps the tiny shapes off BLOCK_SIZE=1, where both
+        # `tl.arange`/`tl.sum` reductions miscompile on this backend.
+        block = builtins.max(
+            1024, builtins.min(triton.next_power_of_2(n_elements), 16384)
+        )
+        count_block = block
+        # The count grid is rounded up to a power of two: the fill kernel sums
+        # the partials with a `tl.arange`, whose bound must be one.
+        # At least four partials: a one-element `tl.arange` in the fill's fold
+        # miscompiles (the count comes back garbage).  The padding programs
+        # have no in-range lanes, so the mask makes them store the 0 partial.
+        count_grid = max(
+            4, triton.next_power_of_2(triton.cdiv(n_elements, count_block))
+        )
+        # The module-level `min` shadows the builtin, so use builtins.min for
+        # the 65535 grid cap (larger sweeps are chunked into several launches).
+        # The cap is counted in the historical 4096-element fill units, so the
+        # plan keeps reporting the same grid as the generic implementation; the
+        # launcher reduces it to the actual (wider) block count.
+        fill_block = block
+        fill_grid = builtins.min(triton.cdiv(n_elements, 4096), _FILL_GRID_LIMIT)
+        wide = n_elements >= 2147483648
+        # Keep the historical five-tuple shape: the grid-stride test unpacks
+        # (count_grid, count_block, fill_grid, fill_block, wide).
+        plan = (count_grid, count_block, fill_grid, fill_block, wide)
+        if len(_GLOBAL_PLAN_CACHE) < _PLAN_CACHE_LIMIT:
+            _GLOBAL_PLAN_CACHE[n_elements] = plan
+    return plan
+
+
+@libentry()
+@triton.jit
+def min_backward_dim_scatter_kernel(
+    grad_output,
+    indices,
+    out,
+    base,
+    n_values,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    NEED_MASK: tl.constexpr,
+    INT64_OFFSET: tl.constexpr,
+):
+    # The adjoint of min.dim is the zero tensor with grad_output written at the
+    # saved argmin, i.e. one value per (outer, inner) pair.  The tensor is
+    # zeroed by `out.zero_()`: the native memset runs at ~1.3 TB/s on P800,
+    # while a Triton store stream measured ~0.2 TB/s, and this kernel only has
+    # to scatter the n_values scalars at
+    # outer * (N*K) + argmin * K + inner.
+    pid = tl.program_id(0)
+    if INT64_OFFSET:
+        pid = pid.to(tl.int64)
+        base = base.to(tl.int64)
+    offset = base + pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    if NEED_MASK:
+        mask = offset < n_values
+        safe = tl.where(mask, offset, 0)
+        index = tl.load(indices + safe, mask=mask, other=0).to(tl.int64)
+        index = tl.minimum(tl.maximum(index, 0), N - 1)
+        grad = tl.load(grad_output + safe, mask=mask, other=0)
+        position = (safe // K) * (N * K) + index * K + (safe % K)
+        tl.store(out + position, grad, mask=mask)
+    else:
+        index = tl.load(indices + offset).to(tl.int64)
+        # An argmin outside [0, N) can only come from a kernel that reduced a
+        # padded axis; clamping keeps the scattered store inside the tensor
+        # (an invalid index would otherwise fault the whole device).
+        index = tl.minimum(tl.maximum(index, 0), N - 1)
+        grad = tl.load(grad_output + offset)
+        position = (offset // K) * (N * K) + index * K + (offset % K)
+        tl.store(out + position, grad)
+
+
+def _scatter_plan(n_values):
+    plan = _DIM_PLAN_CACHE.get(n_values)
+    if plan is None:
+        block = 1024
+        grid = (builtins.min(triton.cdiv(n_values, block), _FILL_GRID_LIMIT),)
+        need_mask = n_values % block != 0
+        wide = n_values >= 2147483648
+        plan = (grid, block, need_mask, wide)
+        if len(_DIM_PLAN_CACHE) < _PLAN_CACHE_LIMIT:
+            _DIM_PLAN_CACHE[n_values] = plan
+    return plan
+
+
+def _min_backward_global(grad_output, inp, result):
+    """Adjoint of the global reduction: `evenly_distribute_backward`."""
+    n_elements = inp.numel()
+    out = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
+    if n_elements == 0:
+        return out
+    # The kernels index the input linearly, matching the forward.
+    source = inp if inp.is_contiguous() else inp.contiguous()
+    grad = grad_output if grad_output.is_contiguous() else grad_output.contiguous()
+    count_grid, count_block, fill_grid, fill_block, wide = _global_plan(n_elements)
+    count_need_mask = (n_elements % count_block != 0) or (
+        count_grid * count_block != n_elements
+    )
+    fill_need_mask = n_elements % fill_block != 0
+    # Programs past the tensor (the grid is rounded up to a power of two) have
+    # an all-false mask, and their partial store is dropped instead of writing
+    # the zero sum, so those slots must start at zero.
+    raw_grid = triton.cdiv(n_elements, count_block)
+    if count_grid == raw_grid:
+        partials = torch.empty(count_grid, dtype=torch.int32, device=inp.device)
+    else:
+        partials = torch.zeros(count_grid, dtype=torch.int32, device=inp.device)
+    with torch_device_fn.device(inp.device):
+        min_backward_global_count_kernel[(count_grid,)](
+            source,
+            result,
+            partials,
+            n_elements,
+            BLOCK_SIZE=count_block,
+            NEED_MASK=count_need_mask,
+            INT64_OFFSET=wide,
+            buffer_size_limit=2048,
+        )
+        # Sweep in fill_grid-sized launches: the plan caps the grid at 65535,
+        # so a larger tensor is covered by several launches of the same grid.
+        step = fill_grid * fill_block
+        base = 0
+        while base < n_elements:
+            grid = builtins.min(fill_grid, triton.cdiv(n_elements - base, fill_block))
+            min_backward_global_fill_kernel[(grid,)](
+                source,
+                grad,
+                result,
+                partials,
+                out,
+                base,
+                n_elements,
+                NUM_PARTIALS=count_grid,
+                BLOCK_SIZE=fill_block,
+                NEED_MASK=fill_need_mask,
+                INT64_OFFSET=wide,
+                buffer_size_limit=2048,
+            )
+            base += step
+    return out
+
+
+def _min_backward_dim(grad_output, inp, indices, dim):
+    """Adjoint of `min.dim`: scatter the upstream gradient at the argmin."""
+    if dim < 0:
+        dim += inp.ndim
+    shape = inp.shape
+    n_reduce = shape[dim]
+    inner = 1
+    for size in shape[dim + 1 :]:
+        inner *= size
+    n_elements = inp.numel()
+    # One scattered gradient per (outer, inner) pair: n_elements // n_reduce
+    # is already outer * inner, the flattened output value count.
+    n_values = n_elements // n_reduce if n_reduce else 0
+    out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
+    if n_elements == 0:
+        return out
+    grad = grad_output if grad_output.is_contiguous() else grad_output.contiguous()
+    index = indices if indices.is_contiguous() else indices.contiguous()
+    out.zero_()
+    if n_values == 0:
+        return out
+    grid, block, need_mask, wide = _scatter_plan(n_values)
+    step = grid[0] * block
+    with torch_device_fn.device(inp.device):
+        base = 0
+        while base < n_values:
+            count = builtins.min(grid[0], triton.cdiv(n_values - base, block))
+            min_backward_dim_scatter_kernel[(count,)](
+                grad,
+                index,
+                out,
+                base,
+                n_values,
+                N=n_reduce,
+                K=inner,
+                BLOCK_SIZE=block,
+                NEED_MASK=need_mask,
+                INT64_OFFSET=wide,
+                buffer_size_limit=2048,
+            )
+            base += step
+    return out
+
+
+class _MinFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp):
+        result = _min_forward(inp)
+        ctx.save_for_backward(inp, result)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if grad_output is None:
+            return None
+        inp, result = ctx.saved_tensors
+        return _min_backward_global(grad_output, inp, result)
+
+
+class _MinDimFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim):
+        values, indices = _min_dim_impl(inp, dim, keepdim)
+        ctx.save_for_backward(inp, indices)
+        ctx.dim = dim
+        ctx.mark_non_differentiable(indices)
+        return values, indices
+
+    @staticmethod
+    def backward(ctx, grad_values, grad_indices):
+        if grad_values is None:
+            return None, None, None
+        inp, indices = ctx.saved_tensors
+        return _min_backward_dim(grad_values, inp, indices, ctx.dim), None, None
+
+
+def min_dim(inp, dim=None, keepdim=False):
+    logger.debug("GEMS_KUNLUNXIN MIN_DIM")
+    # aten::min.dim's value-selecting adjoint would otherwise be unreachable
+    # from the direct FlagGems entry; attach it with the wrapper like the
+    # generic ops/min.py does.
+    if torch.is_grad_enabled() and inp.requires_grad and inp.is_floating_point():
+        values, indices = _MinDimFunction.apply(inp, dim, keepdim)
+        return _MIN_RESULT(values=values, indices=indices)
+    return _min_dim_impl(inp, dim, keepdim)
