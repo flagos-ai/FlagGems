@@ -167,46 +167,49 @@ def apply_rotary_pos_emb_inplace_kernel(
     # note: set TRITON_DEBUG=1 to enable this check
     tl.device_assert(pos_id < MAX_POSITION_EMBEDDINGS, "position id out of bound")
 
-    ordered_block = tl.arange(0, PADDED_HEAD_DIM)
-    dim_mask = ordered_block < HEAD_DIM
+    # Each lane owns both elements of a rotary pair. One coordinate per lane
+    # would make lane i read the value that lane i + HEAD_DIM/2 writes: those
+    # live in different warps, and nothing orders their stores against the
+    # partner loads (see FlagGems #5142 / #9343), so an already-rotated value
+    # could be read and rotated again. Owning the whole pair keeps both loads
+    # and both stores in one thread, which needs no barrier.
+    pair = tl.arange(0, PADDED_HEAD_DIM // 2)
+    pair_mask = pair < HEAD_DIM // 2
+    cos = tl.load(cos_ptr + pair, mask=pair_mask, other=0.0).to(tl.float32)
+    sin = tl.load(sin_ptr + pair, mask=pair_mask, other=0.0).to(tl.float32)
     if ROTARY_INTERLEAVED:
-        odd_mask = ordered_block % 2 == 0
-        rotated_block = tl.where(odd_mask, ordered_block + 1, ordered_block - 1)
-        sin_cos_block = ordered_block // 2
-        cos = tl.load(cos_ptr + sin_cos_block, mask=dim_mask, other=0.0).to(tl.float32)
-        sin = tl.load(sin_ptr + sin_cos_block, mask=dim_mask, other=0.0).to(tl.float32)
-        sin = tl.where(odd_mask, -sin, sin)
+        even_dim = 2 * pair
+        odd_dim = even_dim + 1
     else:
-        rotated_block = (ordered_block + HEAD_DIM // 2) % HEAD_DIM
-        sin_cos_block = ordered_block % (HEAD_DIM // 2)
-        cos = tl.load(cos_ptr + sin_cos_block, mask=dim_mask, other=0.0).to(tl.float32)
-        sin = tl.load(sin_ptr + sin_cos_block, mask=dim_mask, other=0.0).to(tl.float32)
-        sin = tl.where(rotated_block < HEAD_DIM // 2, sin, -sin)
+        even_dim = pair
+        odd_dim = pair + HEAD_DIM // 2
 
     cos = cos[None, :]
     sin = sin[None, :]
 
-    # ---- Q: one [PADDED_Q_HEADS, PADDED_HEAD_DIM] tile (in place) ----
+    # ---- Q: one [PADDED_Q_HEADS, PADDED_HEAD_DIM // 2] tile (in place) ----
     q_h = tl.arange(0, PADDED_Q_HEADS)
-    q_mask = (q_h < NUM_Q_HEADS)[:, None] & dim_mask[None, :]
-    q_ordered = q_h[:, None] * q_stride_h + ordered_block[None, :] * q_stride_d
-    q_rotated = q_h[:, None] * q_stride_h + rotated_block[None, :] * q_stride_d
+    q_mask = (q_h < NUM_Q_HEADS)[:, None] & pair_mask[None, :]
     q_base = q_ptr + s_id * q_stride_s
-    q = tl.load(q_base + q_ordered, mask=q_mask, other=0.0)
-    rotated_q = tl.load(q_base + q_rotated, mask=q_mask, other=0.0)
-    yq = q * cos + rotated_q * sin
-    tl.store(q_base + q_ordered, yq, mask=q_mask)  # In-place update
+    q_row = q_h[:, None] * q_stride_h
+    q_first = q_base + q_row + even_dim[None, :] * q_stride_d
+    q_second = q_base + q_row + odd_dim[None, :] * q_stride_d
+    q0 = tl.load(q_first, mask=q_mask, other=0.0)
+    q1 = tl.load(q_second, mask=q_mask, other=0.0)
+    tl.store(q_first, q0 * cos - q1 * sin, mask=q_mask)  # In-place update
+    tl.store(q_second, q1 * cos + q0 * sin, mask=q_mask)  # In-place update
 
-    # ---- K: one [PADDED_K_HEADS, PADDED_HEAD_DIM] tile (in place) ----
+    # ---- K: one [PADDED_K_HEADS, PADDED_HEAD_DIM // 2] tile (in place) ----
     k_h = tl.arange(0, PADDED_K_HEADS)
-    k_mask = (k_h < NUM_K_HEADS)[:, None] & dim_mask[None, :]
-    k_ordered = k_h[:, None] * k_stride_h + ordered_block[None, :] * k_stride_d
-    k_rotated = k_h[:, None] * k_stride_h + rotated_block[None, :] * k_stride_d
+    k_mask = (k_h < NUM_K_HEADS)[:, None] & pair_mask[None, :]
     k_base = k_ptr + s_id * k_stride_s
-    k = tl.load(k_base + k_ordered, mask=k_mask, other=0.0)
-    rotated_k = tl.load(k_base + k_rotated, mask=k_mask, other=0.0)
-    yk = k * cos + rotated_k * sin
-    tl.store(k_base + k_ordered, yk, mask=k_mask)  # In-place update
+    k_row = k_h[:, None] * k_stride_h
+    k_first = k_base + k_row + even_dim[None, :] * k_stride_d
+    k_second = k_base + k_row + odd_dim[None, :] * k_stride_d
+    k0 = tl.load(k_first, mask=k_mask, other=0.0)
+    k1 = tl.load(k_second, mask=k_mask, other=0.0)
+    tl.store(k_first, k0 * cos - k1 * sin, mask=k_mask)  # In-place update
+    tl.store(k_second, k1 * cos + k0 * sin, mask=k_mask)  # In-place update
 
 
 # --------------------------------------------------------------------------
