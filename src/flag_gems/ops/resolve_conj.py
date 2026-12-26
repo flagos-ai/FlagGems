@@ -222,15 +222,12 @@ def resolve_conj(A: torch.Tensor):
     logger.debug("GEMS RESOLVE_CONJ")
     if A.is_conj():
         # Cannot delegate to torch.ops.aten.resolve_conj.default(): FlagGems
-        # registers at the aten dispatch level, so it would recurse.
-        #
-        # A.clone() is not safe either: FlagGems' clone resolves a complex
-        # input's conjugate bit by calling resolve_conj again, which recursed
-        # without bound (measured on the perf lane). Clear the lazy bit first
-        # with A.conj() -- a bit toggle on a view, not a copy -- and let the
-        # Triton kernel materialize the conjugated values into a fresh tensor.
-        if A.dtype in (torch.complex64, torch.complex128):
-            return resolve_conj_triton(A.conj(), True)
-        return A.clone()
-    else:
-        return A
+        # registers at the aten dispatch level, so it would recurse. A.conj()
+        # recursed the same way through the registered conj and _conj, and
+        # A.clone() through the registered clone of a complex input. Materialise
+        # the values the view stands for with Tensor.copy_, which applies the
+        # bit and is a fallthrough at the Conjugate dispatch key of ATen.
+        materialised = torch.empty_like(A, memory_format=torch.contiguous_format)
+        materialised.copy_(A)
+        return materialised
+    return A
