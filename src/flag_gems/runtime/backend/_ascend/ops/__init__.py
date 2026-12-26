@@ -116,7 +116,7 @@ from .cross_out import cross_out
 from .cudnn_convolution import cudnn_convolution
 from .cummax import cummax
 from .cummin import cummin
-from .cumsum import cumsum, normed_cumsum
+from .cumsum import cumsum, cumsum_, cumsum_out, normed_cumsum
 from .cumulative_trapezoid import cumulative_trapezoid
 from .deg2rad import deg2rad
 from .deg2rad_ import deg2rad_
@@ -609,6 +609,8 @@ __all__ = [
     "cummax",
     "cummin",
     "cumsum",
+    "cumsum_",
+    "cumsum_out",
     "cumulative_trapezoid",
     "deg2rad",
     "deg2rad_",

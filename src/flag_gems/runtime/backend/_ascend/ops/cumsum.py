@@ -23,6 +23,16 @@ import triton.runtime.driver as driver
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import (
+    accumulation_dtype,
+    contiguous_cast,
+    copy_to,
+    normalize_dims,
+    prepare_out,
+    reduction_dtype,
+)
+
+from .copy import _copy_lazy
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +43,12 @@ def get_npu_properties():
 
 
 device = device.name
+
+# CANN caps the product of the grid dimensions, not just grid.z.
+_MAX_SCAN_PROGRAMS = 65535
+# A 4096-lane strided scan can exceed the 192 KiB unified buffer on 910C.
+# Use the same upper bound for local prefixes, partial sums and carry updates.
+_SCAN_TILE = 1024
 
 
 @libentry()
@@ -50,16 +66,8 @@ def scan_part_sum_kernel(
     mask = offset < n_elements
 
     inp_ptrs = inp + offset
-    inp_vals = tl.load(inp_ptrs, mask=mask)
-    if (
-        tl.constexpr(inp_vals.dtype.is_int64())
-        or tl.constexpr(inp_vals.dtype.is_uint64())
-    ) or tl.constexpr(inp_vals.dtype.is_fp64()):
-        inp_vals = inp_vals
-    elif tl.constexpr(inp_vals.dtype.is_int()):
-        inp_vals = inp_vals.to(tl.int32)
-    else:
-        inp_vals = inp_vals.to(tl.float32)
+    # Widen before the scan and block sum, not just when storing the prefix.
+    inp_vals = tl.load(inp_ptrs, mask=mask, other=0).to(partial_sum.dtype.element_ty)
     result = tl.cumsum(inp_vals, axis=0)
 
     part_sum_via_sum = tl.sum(inp_vals)
@@ -96,7 +104,7 @@ def add_base_sum_kernel(
 
 
 @libentry()
-@triton.jit(do_not_specialize=["part_num"])
+@triton.jit(do_not_specialize=["part_num", "jobs"])
 def scan_part_sum_abc_kernel(
     inp,
     out,
@@ -104,83 +112,59 @@ def scan_part_sum_abc_kernel(
     B,
     C,
     part_num,
+    jobs,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid_a = ext.program_id(0)
-    pid_b = ext.program_id(1)
-    pid_c = ext.program_id(2)
-
-    a_idx = pid_a
-    b_idx = pid_b * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    c_idx = pid_c
-
-    offset = a_idx * B * C + b_idx * C + c_idx
-    base_part_offset = a_idx * part_num * C + c_idx
-    part_offset = base_part_offset + pid_b * C
-
-    mask = b_idx < B
-    inp_ptrs = inp + offset
-    inp_vals = tl.load(inp_ptrs, mask=mask)
-    if (
-        tl.constexpr(inp_vals.dtype.is_int64())
-        or tl.constexpr(inp_vals.dtype.is_uint64())
-    ) or tl.constexpr(inp_vals.dtype.is_fp64()):
-        inp_vals = inp_vals
-    elif tl.constexpr(inp_vals.dtype.is_int()):
-        inp_vals = inp_vals.to(tl.int32)
-    else:
-        inp_vals = inp_vals.to(tl.float32)
-    result = tl.cumsum(inp_vals, axis=0)
-
-    part_sum_via_sum = tl.sum(inp_vals)
-
-    out_ptrs = out + offset
-    tl.store(out_ptrs, result, mask=mask)
-
-    partial_sum_ptrs = partial_sum + part_offset
-    tl.store(partial_sum_ptrs, part_sum_via_sum)
+    start = ext.program_id(0).to(tl.int64)
+    step = ext.num_programs(0).to(tl.int64)
+    # Flattening (row, chunk, column) also gives the partial-sum offset.
+    for job in range(start, jobs, step):
+        row_chunk = job // C
+        row = row_chunk // part_num
+        chunk = row_chunk % part_num
+        col = job % C
+        b = chunk * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        offset = (row * B + b) * C + col
+        mask = b < B
+        values = tl.load(inp + offset, mask=mask, other=0).to(
+            partial_sum.dtype.element_ty
+        )
+        tl.store(out + offset, tl.cumsum(values, axis=0), mask=mask)
+        tl.store(partial_sum + job, tl.sum(values))
 
 
 @libentry()
-@triton.jit(do_not_specialize=["part_num"])
+@triton.jit(do_not_specialize=["part_num", "jobs"])
 def add_base_sum_abc_kernel(
     out,
     partial_sum,
     B,
     C,
     part_num,
+    jobs,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid_a = ext.program_id(0)
-    pid_b = ext.program_id(1)
-    pid_c = ext.program_id(2)
-
-    a_idx = pid_a
-    b_idx = pid_b * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    c_idx = pid_c
-
-    base_offset = a_idx * B * C + c_idx
-    offset = base_offset + b_idx * C
-    base_part_offset = a_idx * part_num * C + c_idx
-    last_part_offset = base_part_offset + (pid_b - 1) * C
-
-    mask = b_idx < B
-    out_ptrs = out + offset
-    out_vals = tl.load(out_ptrs, mask=mask)
-
-    if pid_b > 0:
-        partial_sum_ptrs = partial_sum + last_part_offset
-        last_part_sum_via_sum = tl.load(partial_sum_ptrs)
-
-        final_vals = out_vals + last_part_sum_via_sum
-        tl.store(out_ptrs, final_vals.to(out_vals.dtype), mask=mask)
+    start = ext.program_id(0).to(tl.int64)
+    step = ext.num_programs(0).to(tl.int64)
+    for job in range(start, jobs, step):
+        row_chunk = job // C
+        chunk = row_chunk % part_num
+        if chunk > 0:
+            row = row_chunk // part_num
+            col = job % C
+            b = chunk * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            offset = (row * B + b) * C + col
+            mask = b < B
+            values = tl.load(out + offset, mask=mask, other=0)
+            carry = tl.load(partial_sum + job - C)
+            tl.store(out + offset, (values + carry).to(values.dtype), mask=mask)
 
 
 def scan_then_fan_col(inp, out, n_ele, dtype):
-    BLOCK_SIZE = 1024
-    if n_ele <= 1024 * 4:
-        BLOCK_SIZE = triton.next_power_of_2(n_ele)
+    BLOCK_SIZE = min(_SCAN_TILE, triton.next_power_of_2(n_ele))
     part_num = math.ceil(n_ele / BLOCK_SIZE)
+    if part_num > _MAX_SCAN_PROGRAMS:
+        return scan_then_fan(inp, out, 1, n_ele, 1, dtype)
     partial_sum = torch.empty(part_num, dtype=dtype, device=inp.device)
 
     grid = (part_num,)
@@ -194,58 +178,160 @@ def scan_then_fan_col(inp, out, n_ele, dtype):
 
 
 def scan_then_fan(inp, out, A, B, C, dtype):
-    BLOCK_SIZE = 1024
-    if B <= 1024 * 4:
-        BLOCK_SIZE = triton.next_power_of_2(B)
+    BLOCK_SIZE = min(_SCAN_TILE, triton.next_power_of_2(B))
     part_num = math.ceil(B / BLOCK_SIZE)
     partial_sum = torch.empty(A, part_num, C, dtype=dtype, device=inp.device)
 
-    grid = (A, part_num, C)
+    jobs = A * part_num * C
+    grid = (min(jobs, _MAX_SCAN_PROGRAMS),)
     with torch_device_fn.device(inp.device):
         scan_part_sum_abc_kernel[grid](
-            inp, out, partial_sum, B, C, part_num, BLOCK_SIZE
+            inp, out, partial_sum, B, C, part_num, jobs, BLOCK_SIZE
         )
 
     if part_num >= 2:
         scan_then_fan(partial_sum, partial_sum, A, part_num, C, dtype)
         with torch_device_fn.device(inp.device):
-            add_base_sum_abc_kernel[grid](out, partial_sum, B, C, part_num, BLOCK_SIZE)
+            add_base_sum_abc_kernel[grid](
+                out, partial_sum, B, C, part_num, jobs, BLOCK_SIZE
+            )
+
+
+@libentry()
+@triton.jit(do_not_specialize=["rows"])
+def _scan_short_rows_kernel(
+    inp,
+    out,
+    rows,
+    in_row_stride,
+    in_col_stride,
+    out_row_stride,
+    out_col_stride,
+    WIDTH: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+):
+    # Adjacent lanes own independent scans. Read the original strides and
+    # keep each running total in FP32 until the destination store.
+    start = ext.program_id(0).to(tl.int64) * BLOCK_ROWS
+    step = ext.num_programs(0).to(tl.int64) * BLOCK_ROWS
+    for base in range(start, rows, step):
+        row = base + tl.arange(0, BLOCK_ROWS)
+        live = row < rows
+        total = tl.full((BLOCK_ROWS,), 0.0, tl.float32)
+        for col in tl.static_range(0, WIDTH):
+            index = tl.full((), col, tl.int64)
+            offsets = row * in_row_stride + index * in_col_stride
+            value = tl.load(inp + offsets, mask=live, other=0.0)
+            total += value.to(tl.float32)
+            target = row * out_row_stride + index * out_col_stride
+            tl.store(out + target, total, mask=live)
+
+
+def cumsum_out(inp, dim=1, *, dtype=None, out):
+    logger.debug("GEMS_ASCEND CUMSUM_OUT")
+    dtype = out.dtype if dtype is None else dtype
+    if out.dtype != dtype or out.device != inp.device:
+        raise RuntimeError("cumsum out must match the requested dtype and input device")
+    # Use the same bounded scan for all three entry points. Finish reading
+    # the source before writing an aliased or strided destination.
+    result = cumsum(inp, dim, dtype=dtype)
+    prepare_out(out, result.shape, dtype, inp.device)
+    if (
+        not out.numel()
+        or dtype == torch.float64
+        or (out.is_contiguous() and not out.is_neg())
+    ):
+        return copy_to(out, result)
+    return _copy_lazy(out, result)
+
+
+def _dense_scan_input(inp):
+    # Materialize by logical coordinates. On Ascend, the pointwise copy can
+    # silently select adjacent lanes or write zeros for a strided scan view.
+    # A dense negative view still points at the unnegated storage.
+    if (
+        not inp.numel()
+        or inp.dtype == torch.float64
+        or (inp.is_contiguous() and not inp.is_neg())
+    ):
+        return inp
+    dense = torch.empty(inp.shape, device=inp.device, dtype=inp.dtype)
+    return _copy_lazy(dense, inp)
+
+
+def cumsum_(inp, dim, *, dtype=None):
+    logger.debug("GEMS_ASCEND CUMSUM_")
+    if dtype is not None and dtype != inp.dtype:
+        raise RuntimeError(
+            "Bad in-place call: input tensor dtype and output tensor dtype should match"
+        )
+    return cumsum_out(inp, dim, dtype=inp.dtype, out=inp)
 
 
 def cumsum(inp, dim=1, *, dtype=None):
     logger.debug("GEMS_ASCEND CUMSUM")
-    assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
-    shape = inp.shape
-    dim = dim % inp.ndim
-    M = 1
-    N = shape[dim]
-    for i in range(dim):
-        M *= shape[i]
-    inp = inp.contiguous()
+    if not isinstance(dim, int):
+        raise TypeError("scan dim must be an integer")
+    dims = normalize_dims(inp, dim)
+    result_dtype = reduction_dtype(inp, dtype)
+    if result_dtype == torch.bool and inp.ndim and inp.numel():
+        raise RuntimeError("cumsum is not implemented for nonempty bool outputs")
+    if result_dtype == torch.float64:
+        from flag_gems.ops.cumsum import cumsum_wrapper
 
-    if dtype is None:
-        dtype = inp.dtype
-        if dtype is torch.bool:
-            dtype = torch.int64
-    if inp.dtype in (torch.int8, torch.int16, torch.int32, torch.uint8):
-        dtype = torch.int64
-    out = torch.empty_like(inp, dtype=dtype)
+        return cumsum_wrapper(inp, dim, dtype=result_dtype)
+    if (
+        inp.ndim == 2
+        and result_dtype == inp.dtype
+        and result_dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and not inp.is_neg()
+    ):
+        axis = dims[0]
+        width = inp.shape[axis]
+        rows = inp.shape[1 - axis]
+        if 0 < width <= 8 and rows >= 1024:
+            out = torch.empty(inp.shape, dtype=result_dtype, device=inp.device)
+            block_rows = 256
+            grid = (min(triton.cdiv(rows, block_rows), _MAX_SCAN_PROGRAMS),)
+            with torch_device_fn.device(inp.device):
+                _scan_short_rows_kernel[grid](
+                    inp,
+                    out,
+                    rows,
+                    inp.stride(1 - axis),
+                    inp.stride(axis),
+                    out.stride(1 - axis),
+                    out.stride(axis),
+                    width,
+                    block_rows,
+                )
+            return out
+    # Keep the Ascend pre-conversion for widened integer scans: BiSheng
+    # cannot lower an in-kernel cast to int64 feeding tl.cumsum.
+    if result_dtype == torch.int64:
+        dtype = result_dtype
+    inp = contiguous_cast(_dense_scan_input(inp), dtype)
+    if not inp.numel() or not dims:
+        return copy_to(torch.empty_like(inp, dtype=result_dtype), inp)
 
-    # Empty tensor: return early to avoid the zero-size division below
-    # (issue #4602), matching torch.cumsum semantics.
-    if inp.numel() == 0:
-        return out
+    dim = dims[0]
+    M = math.prod(inp.shape[:dim])
+    N = inp.shape[dim]
+    K = math.prod(inp.shape[dim + 1 :])
+    compute_dtype = accumulation_dtype(result_dtype)
+    if result_dtype in (torch.bool, torch.int8, torch.uint8, torch.int16):
+        compute_dtype = torch.int32
 
-    K = inp.numel() // M // N
-
-    compute_dtype = out.dtype
-    if inp.dtype == torch.float16 or inp.dtype == torch.bfloat16:
-        compute_dtype = torch.float32
-
+    # A block-local scan may overflow or round away a low bit even when
+    # the carry makes the final prefix exactly representable.
+    wide = N > _SCAN_TILE and result_dtype in (torch.float16, torch.bfloat16)
+    out = torch.empty_like(inp, dtype=compute_dtype if wide else result_dtype)
     if M == 1 and K == 1:
         scan_then_fan_col(inp, out, N, compute_dtype)
     else:
         scan_then_fan(inp, out, M, N, K, compute_dtype)
+    if wide:
+        return copy_to(torch.empty_like(inp, dtype=result_dtype), out)
     return out
 
 
