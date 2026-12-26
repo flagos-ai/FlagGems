@@ -86,6 +86,22 @@ def test_cummax_with_nan(shape, dtype, nan_ratio):
     utils.gems_assert_equal(res_indices, ref_out.indices)
 
 
+@pytest.mark.cummax
+@pytest.mark.parametrize("shape", [(4097,), (2, 4097)])
+def test_cummax_multiblock_nan(shape, caplog):
+    inp = torch.zeros(shape, device=flag_gems.device, dtype=torch.float32)
+    # First NaN after a finite block, then a newer NaN after another boundary.
+    inp[..., 1100] = float("nan")
+    inp[..., 2500] = float("nan")
+    ref = torch.cummax(utils.to_reference(inp), dim=-1)
+
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.cummax)):
+        values, indices = flag_gems.cummax(inp, dim=-1)
+    assert f"{utils.gems_log_prefix(flag_gems.cummax)} CUMMAX" in caplog.text
+    utils.gems_assert_equal(values, ref.values, equal_nan=True)
+    utils.gems_assert_equal(indices, ref.indices)
+
+
 @pytest.mark.cummaxmin_backward
 @pytest.mark.skipif(
     utils.SkipVersion("triton", "<3.0"),
