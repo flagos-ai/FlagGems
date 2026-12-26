@@ -69,7 +69,8 @@ def sqrt_flat_kernel(
             f = tl.where(x * x == x, 1.0, tl.rsqrt(x))
             out = x * f
         else:
-            out = tl.sqrt(x)
+            # GCU tl.sqrt flushes the sign of -0.0; select keeps IEEE signed zero.
+            out = tl.where(x == 0.0, x, tl.sqrt(x))
         tl.store(out_ptr + off, out, mask=mask)
 
 

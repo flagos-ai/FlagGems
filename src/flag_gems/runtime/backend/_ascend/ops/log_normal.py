@@ -4,6 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.log_normal import log_normal_backward_
 from flag_gems.ops.randn import pair_uniform_to_normal_fast
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend import heuristics_config_utils as _hcu
@@ -107,13 +108,39 @@ def log_normal_kernel(
         tl.store(out_ptr + off_3, y3, mask=off_3 < N, eviction_policy="evict_first")
 
 
-def log_normal(x, mean=1.0, std=2.0, *, generator=None):
-    logger.debug("GEMS_ASCEND LOG_NORMAL")
+class _LogNormalFunction(torch.autograd.Function):
+    """Autograd bridge for ``log_normal`` on this backend.
+
+    ``log_normal`` samples from the generator and only reads ``self`` for its
+    shape, dtype and device, so the input gradient is zero (ATen's
+    ``LogNormalBackward0`` returns ``zeros_like(self)``).  The forward here is
+    this backend's sampler; the backward reuses the shared zero-fill kernel.
+    """
+
+    @staticmethod
+    def forward(ctx, x, mean, std, generator):
+        ctx.save_for_backward(x)
+        return _log_normal_forward(x, mean, std, generator)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None
+        return log_normal_backward_(grad_output), None, None, None
+
+
+def _log_normal_forward(x, mean=1.0, std=2.0, generator=None):
     dtype = x.dtype
     device = x.device
     assert dtype in (torch.float16, torch.bfloat16, torch.float32)
     UNROLL = 4
     N = x.numel()
+    if N == 0:
+        # A zero-sized launch grid is rejected by the Ascend driver and leaves
+        # the stream in an error state, so every later kernel in the process
+        # fails.  The freshly allocated empty tensor is already the result, and
+        # native log_normal does not advance the generator for an empty input.
+        return torch.empty(x.shape, dtype=dtype, device=device)
 
     def grid_fn(meta):
         grid = triton.cdiv(N, meta["BLOCK"] * UNROLL)
@@ -167,3 +194,10 @@ def _fast_launch(res, N, mean, std, philox_seed, philox_offset, UNROLL):
         _compiled_cache.pop(key, None)
         return False
     return True
+
+
+def log_normal(x, mean=1.0, std=2.0, *, generator=None):
+    logger.debug("GEMS_ASCEND LOG_NORMAL")
+    if torch.is_grad_enabled() and x.requires_grad:
+        return _LogNormalFunction.apply(x, mean, std, generator)
+    return _log_normal_forward(x, mean, std, generator)

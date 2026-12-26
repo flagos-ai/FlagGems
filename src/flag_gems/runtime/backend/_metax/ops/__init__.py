@@ -1,3 +1,4 @@
+from ._conj import _conj
 from ._nested_view_from_buffer_copy import _nested_view_from_buffer_copy
 from ._thnn_fused_lstm_cell_backward_impl import _thnn_fused_lstm_cell_backward_impl
 from .adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
@@ -68,7 +69,7 @@ from .foreach_clamp_min_scalar import foreach_clamp_min_scalar
 from .foreach_clamp_min_scalar_ import foreach_clamp_min_scalar_
 from .foreach_clamp_min_scalar_list import foreach_clamp_min_scalar_list
 from .foreach_clamp_min_scalar_list_ import foreach_clamp_min_scalar_list_
-from .foreach_copy_ import foreach_copy_
+from .foreach_copy_ import _foreach_copy_, foreach_copy_
 from .foreach_cos import foreach_cos
 from .foreach_cos_ import foreach_cos_
 from .foreach_cosh import foreach_cosh
@@ -238,6 +239,7 @@ from .new_ones import new_ones
 from .nonzero import nonzero
 from .nonzero_numpy import nonzero_numpy
 from .nuclear_norm import nuclear_norm
+from .one_hot import one_hot
 from .ones import ones
 from .ones_like import ones_like
 from .ormqr import ormqr
@@ -264,6 +266,7 @@ from .scaled_dot_product_attention_math_for_mps import (
 from .segment_reduce import segment_reduce, segment_reduce_out
 from .sigmoid import sigmoid
 from .silu import silu
+from .sort import sort, sort_stable
 from .special_bessel_j0 import special_bessel_j0, special_bessel_j0_out  # noqa: F401
 from .special_bessel_y0 import special_bessel_y0
 from .special_chebyshev_polynomial_t import special_chebyshev_polynomial_t
@@ -307,10 +310,12 @@ from .zeros_like import zeros_like
 
 __all__ = [
     "_adaptive_avg_pool2d_backward",
+    "_conj",
     "_conv_depthwise2d",
     "_convolution_double_backward",
     "_embedding_bag",
     "_embedding_bag_forward_only",
+    "_foreach_copy_",
     "_nested_view_from_buffer_copy",
     "_scaled_dot_product_attention_math_for_mps",
     "_thnn_fused_lstm_cell_backward_impl",
@@ -557,6 +562,7 @@ __all__ = [
     "nonzero",
     "nonzero_numpy",
     "nuclear_norm",
+    "one_hot",
     "ones",
     "ones_like",
     "ormqr",
@@ -582,6 +588,8 @@ __all__ = [
     "segment_reduce_out",
     "sigmoid",
     "silu",
+    "sort",
+    "sort_stable",
     "special_bessel_j0",
     "special_bessel_y0",
     "special_chebyshev_polynomial_t",
