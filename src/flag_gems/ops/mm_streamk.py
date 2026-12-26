@@ -154,7 +154,7 @@ def mac_loop(
     if start_iter % iters_per_tile != 0:
         P_ptr = P + pid * BLOCK_M * BLOCK_N + (rm1[:, None] * BLOCK_N + rn1[None, :])
         tl.store(P_ptr, acc, cache_modifier=".cg")
-        # tl.debug_barrier()
+        tl.debug_barrier()
         tl.atomic_xchg(locks + pid, 1)
     else:  # the first part of certain grids. shoud read datas and merge datas
         next_pid = pid + 1
@@ -267,6 +267,7 @@ def first_wave(
             mask = (rm < M)[:, None] & (rn < N)[None, :]
             tl.store(C_ptr, acc, mask=mask)
             if iter_offset_in_tile != 0:  # only if tile has been partially processed
+                tl.debug_barrier()
                 tl.atomic_xchg(locks + tile_id, 1)
         else:
             while tl.atomic_cas(locks + tile_id, 1, 1) != 1:
@@ -371,7 +372,7 @@ def first_wave_fp32_partials(
                 P + pid * BLOCK_M * BLOCK_N + (rm1[:, None] * BLOCK_N + rn1[None, :])
             )
             tl.store(P_ptr, acc, cache_modifier=".cg")
-            # tl.debug_barrier()
+            tl.debug_barrier()
             tl.atomic_xchg(locks + pid, 1)
         else:  # the first part of certain grids. shoud read datas and merge datas
             next_pid = pid + 1
