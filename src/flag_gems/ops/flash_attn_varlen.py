@@ -2,10 +2,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .flash_attn_varlen_spec import (
-    _flash_attn_varlen_reference,
-    flash_attn_varlen_fun_impl,
-)
+from . import flash_attn_varlen_spec
 
 
 @triton.jit
@@ -44,14 +41,13 @@ def flash_attn_varlen_fun(
     max_seqlen_q,
     max_seqlen_k,
     causal=True,
-):
+) -> torch.Tensor:
     """Variable-length attention entry point.
 
-    Input layout is q: [total_q, num_heads, head_dim] and
-    k/v: [total_k, num_kv_heads, head_dim]. This functional reference path is
-    used until the native FlagTree kernel is implemented.
+    q: [total_q, num_heads, head_dim]; k/v: [total_k, num_kv_heads, head_dim].
+    This reference path is used until the native FlagTree kernel is available.
     """
-    return _flash_attn_varlen_reference(
+    return flash_attn_varlen_spec.flash_attn_varlen_fun_cpu(
         q,
         k,
         v,
