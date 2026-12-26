@@ -363,6 +363,15 @@ def check_stream(op):
     "shape,strided,variant", list(accuracy_specs("nll_loss_forward_backward"))
 )
 def test_backward(dtype, shape, strided, variant):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and (variant == 2 or shape[0] == 0)
+    ):
+        pytest.skip(
+            "enflame device-side aten::nll_loss_forward/backward aborts on "
+            "all-ignored targets with reduction=sum and rejects zero-length inputs"
+        )
     check_case("nll_loss_forward_backward", dtype, shape, strided, variant)
 
 

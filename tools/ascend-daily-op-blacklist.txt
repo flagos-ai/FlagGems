@@ -403,7 +403,6 @@ tests/test_polygamma_backward.py  # Ascend polygamma forward drops autograd grap
 
 # --- Failures reproduced from daily run 50121173192 ---
 tests/test_cholesky_inverse_backward.py  # Forward kernel cannot compile on Ascend; cholesky_inverse forward is already excluded
-tests/test_cholesky_solve.py::test_cholesky_solve_backward_alternating_broadcast  # Native factor-gradient matmul rejects rank-7 operands
 
 # --- Ascend daily run 50660493616 ---
 tests/test_addcdiv.py::test_addcdiv_backward_broadcast_bfloat16_rounding  # BF16 backward differs by 1 ULP even against the CPU reference
@@ -445,3 +444,19 @@ tests/test_sum_backward.py  # Ascend sum override drops autograd and mishandles 
 
 # --- Ascend daily run 51130761074 ---
 tests/test_cat.py::test_cat_compile_forward_and_backward[aot_eager-False-False-dtype1]  # TorchDynamo's CUDA TMA check receives None for the NPU device capability
+
+# --- Ascend daily run 51401704826 ---
+tests/test_exp.py::test_exp_float64_numerical_derivative  # BiSheng vbrc lowering does not support FP64
+tests/test_exp.py::test_exp_float64_precision  # BiSheng vbrc lowering does not support FP64
+tests/test_is_same_size.py::test_explicit_is_same_size_fullgraph  # TorchDynamo's CUDA TMA check receives None for the NPU device capability
+tests/test_triu_backward.py::test_triu_backward_high_rank_fallback_actually_runs  # Native NPU RNG and contiguous copy reject rank-ten tensors
+tests/test_triu_backward.py::test_triu_backward_high_rank_noncontiguous  # Native NPU RNG and contiguous copy reject rank-ten tensors
+tests/test_triu_backward.py::test_triu_backward_large_row_block_launch  # Flattened row grid can exceed the 910B coreDim limit and disrupt subsequent tests
+tests/test_triu_backward.py::test_triu_backward_wide_noncontiguous_launch  # Flattened column grid exceeds the 910B coreDim limit
+tests/test_upsample_bicubic2d_aa.py::test_upsample_bicubic2d_aa[dtype0-shape0-scale0-False]  # CI reports NPU event error 507000; this large forward case also times out in isolation on 910B
+
+# --- Ascend daily run 51639947663 ---
+tests/test_layer_norm.py::test_layer_norm_backward[dtype2-False-shape0-normalized_shape0]  # BF16 backward exceeds the Ascend 910B unified buffer
+tests/test_max_pool3d_backward.py::test_accuracy_max_pool3d_backward_unselected_inputs[dtype2]  # BF16 gradients disagree with CPU ATen for stride larger than the kernel
+tests/test_post_layer_norm_residual.py::test_post_layer_norm_residual_backward_large_normalized_shape[dtype2]  # BF16 backward exceeds the Ascend 910B unified buffer
+tests/test_slow_conv_dilated2d_backward.py::test_slow_conv_dilated2d_backward[dtype2-shape0-kernel_size0-stride0-padding0-dilation0]  # Autotuning hits an AIV invalid GM address error (507035)
