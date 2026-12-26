@@ -2209,7 +2209,7 @@ _FULL_CONFIG = (
         "index_backward",
         index_backward,
         None,
-        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     (
         "index_copy",
