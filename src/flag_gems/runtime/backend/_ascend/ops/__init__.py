@@ -320,6 +320,7 @@ from .full import full
 from .full_like import full_like
 from .fused_adam_ import fused_adam_
 from .gather import gather, gather_backward
+from .gcd_out import gcd_out
 from .ge_scalar import ge_scalar
 from .gelu import gelu, gelu_, gelu_backward
 from .geometric import geometric, geometric_
@@ -953,6 +954,7 @@ __all__ = [
     "fused_adam_",
     "gather",
     "gather_backward",
+    "gcd_out",
     "ge_scalar",
     "gelu",
     "gelu_",
