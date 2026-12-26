@@ -1908,7 +1908,16 @@ _FULL_CONFIG = (
     ("erfinv_", erfinv_),
     ("exp", exp),
     ("exp.out", exp_out),
-    ("exp2", exp2),
+    # Autograd fallthrough: the Exp2Function wrapper owns the differentiable
+    # path. Without it the device-key override drops ATen's autograd formula
+    # and torch.exp2() takes the native backward instead of the fused Triton
+    # kernel in ops/exp2_backward.py.
+    (
+        "exp2",
+        exp2,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("exp2_", exp2_),
     ("exp_", exp_),
     ("expand_copy", expand_copy),
