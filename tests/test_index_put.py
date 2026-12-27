@@ -2005,7 +2005,8 @@ def test_index_put_mixed_index_gradients(accumulate, separated):
 @pytest.mark.index_put_
 @pytest.mark.index_put_impl_
 @pytest.mark.parametrize("negative_target", [True, False])
-def test_index_put_negative_view(negative_target):
+@pytest.mark.parametrize("op_name", ["index_put", "index_put_", "_index_put_impl_"])
+def test_index_put_negative_view(negative_target, op_name):
     # Set the negative bit on one operand at a time. Applying it to both
     # could hide a raw-pointer copy that missed both sign changes.
     source = torch.arange(1.0, 7.0).reshape(3, 2)
@@ -2016,21 +2017,28 @@ def test_index_put_negative_view(negative_target):
         [index],
         values if negative_target else -values,
     )
-    for op in (flag_gems.index_put, flag_gems.index_put_, flag_gems._index_put_impl_):
-        storage = source.to(flag_gems.device).clone()
-        x = torch._neg_view(storage) if negative_target else storage
-        v = values.to(x.device)
-        if not negative_target:
-            v = torch._neg_view(v)
-        result = op(x, [index.to(x.device)], v)
+    storage = source.to(flag_gems.device).clone()
+    x = torch._neg_view(storage) if negative_target else storage
+    v = values.to(x.device)
+    if not negative_target:
+        v = torch._neg_view(v)
+    result = getattr(flag_gems, op_name)(x, [index.to(x.device)], v)
+    if op_name == "index_put":
+        assert not torch._C._is_alias_of(result, x)
         utils.gems_assert_equal(result.cpu(), expected)
-        if op is flag_gems.index_put:
-            assert not torch._C._is_alias_of(result, x)
-            utils.gems_assert_equal(storage.cpu(), source)
-        else:
-            assert result is x
-            physical = -expected if negative_target else expected
-            utils.gems_assert_equal(storage.cpu(), physical)
+        utils.gems_assert_equal(storage.cpu(), source)
+    else:
+        # Some backends copy the physical bytes of a lazy negative view to
+        # CPU. Verify the view metadata and read through the underlying storage.
+        assert result is x
+        assert result.is_neg() == negative_target
+        assert torch._C._is_alias_of(result, storage)
+        assert result.shape == storage.shape and result.stride() == storage.stride()
+        assert result.storage_offset() == storage.storage_offset()
+        physical = storage.cpu()
+        utils.gems_assert_equal(physical, -expected if negative_target else expected)
+        logical = -torch._neg_view(result).cpu() if result.is_neg() else result.cpu()
+        utils.gems_assert_equal(logical, expected)
 
 
 @pytest.mark.index_put
