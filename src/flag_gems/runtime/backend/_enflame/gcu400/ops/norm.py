@@ -24,6 +24,7 @@ from flag_gems.ops.norm import linear_offset, reduction_plan
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import tl_extra_shim
 
+from .vector_norm import linalg_vector_norm_backward as _linalg_vector_norm_backward
 from .vector_norm import vector_norm as _vector_norm
 
 logger = logging.getLogger(__name__)
@@ -195,6 +196,20 @@ class _NormFunction(torch.autograd.Function):
         x, y = ctx.saved_tensors
         if ctx.p == 0:
             return (None, None, None, None)
+        if ctx.p == 2:
+            return (
+                _linalg_vector_norm_backward(
+                    grad_out,
+                    x,
+                    y,
+                    ord=2,
+                    dim=ctx.dim,
+                    keepdim=ctx.keepdim,
+                ),
+                None,
+                None,
+                None,
+            )
         return (
             _reduction_gradient(x, grad_out, y, ctx.dim, ctx.keepdim, p=float(ctx.p)),
             None,

@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as tle
@@ -26,14 +27,25 @@ from flag_gems.utils import triton_lang_extension as tle
 logger = logging.getLogger(__name__)
 
 
-# Simple fixed configs for sparse semi-structured mm
-SPARSE_MM_CONFIGS = [
-    triton.Config(
-        {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 32},
-        num_stages=3,
-        num_warps=4,
-    ),
-]
+# Simple fixed configs for sparse semi-structured mm. The kernel materializes
+# (BM, BK, BN) intermediates per K block; the 32x32x32 tile exceeds MetaX
+# C550's 4 KB/thread private-memory cap, so MetaX uses a 16x16x16 tile.
+if runtime.device.vendor_name == "metax":
+    SPARSE_MM_CONFIGS = [
+        triton.Config(
+            {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 16, "BLOCK_SIZE_K": 16},
+            num_stages=1,
+            num_warps=4,
+        ),
+    ]
+else:
+    SPARSE_MM_CONFIGS = [
+        triton.Config(
+            {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 32},
+            num_stages=3,
+            num_warps=4,
+        ),
+    ]
 
 
 @libentry()

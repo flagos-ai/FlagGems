@@ -116,7 +116,8 @@ def _matrix_gradients_kernel(
     task = tl.program_id(0)
     if task < NUM_A:
         if NEED_A and M > 0 and (K > 0):
-            batch = task // PER_A
+            # The dense gradient can exceed 2**31 elements even for a stride-zero input.
+            batch = (task // PER_A).to(tl.int64)
             tile = task % PER_A
             pm, pn = (tile // tl.cdiv(K, TN), tile % tl.cdiv(K, TN))
             _gradient_product(
@@ -141,7 +142,7 @@ def _matrix_gradients_kernel(
     elif task < NUM_A + NUM_B:
         if NEED_B and K > 0 and (N > 0):
             local = task - NUM_A
-            batch = local // PER_B
+            batch = (local // PER_B).to(tl.int64)
             tile = local % PER_B
             pm, pn = (tile // tl.cdiv(N, TN), tile % tl.cdiv(N, TN))
             _gradient_product(
