@@ -19,12 +19,21 @@ Kept in their own module on purpose: ``pointwise_dynamic`` copies every
 from a generated module.
 """
 
+from dataclasses import replace
+
 import triton
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.codegen_config_utils import get_codegen_config
+
+# The ND-tile codegen materialises per-axis offset/mask tensors for every
+# operand.  At the shared 512-element Ascend tile the narrow integer (and
+# bool) strided gather kernels overflow the 192 KiB unified buffer, so keep
+# half that tile here.
+_CONFIG = replace(get_codegen_config(), max_tile_size=256)
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")], config=_CONFIG)
 @triton.jit
 def _mul_broadcast_nd_func(a, b):
     return a * b
@@ -33,6 +42,7 @@ def _mul_broadcast_nd_func(a, b):
 @pointwise_dynamic(
     is_tensor=[True, True],
     promotion_methods=[(0, 1, "ALWAYS_BOOL")],
+    config=_CONFIG,
 )
 @triton.jit
 def _mul_broadcast_nd_bool(a, b):

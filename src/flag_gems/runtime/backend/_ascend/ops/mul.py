@@ -21,6 +21,7 @@ from pathlib import Path
 import torch
 import triton
 import triton.language as tl
+from triton.compiler import errors as compiler_errors
 
 from flag_gems import runtime
 from flag_gems.runtime import device as runtime_device
@@ -36,6 +37,15 @@ _MUL_EXPAND_PATH = str(
     Path(__file__).resolve().parent.parent / "mul_ascend_expand.yaml"
 )
 _MUL_MAX_GRID = 65535
+_TRITON_COMPILE_ERRORS = tuple(
+    err
+    for err in (
+        getattr(compiler_errors, "TritonError", None),
+        getattr(compiler_errors, "CompilationError", None),
+        getattr(compiler_errors, "MLIRCompilationError", None),
+    )
+    if isinstance(err, type)
+) or (RuntimeError,)
 
 # Dtypes the pointwise_dynamic mul kernel cannot express: fp8 has no register
 # arithmetic in Triton, and complex goes through its own path.
@@ -1178,7 +1188,12 @@ def _launch_generic(a_t, b_t, output, out_shape, a_stride, b_stride, out_stride,
             return _launch_generic_via_pointwise(
                 a_t, b_t, output, out_shape, a_stride, b_stride, out_stride, dtype
             )
-        except (RuntimeError, TypeError, ValueError):
+        except (
+            RuntimeError,
+            TypeError,
+            ValueError,
+            *_TRITON_COMPILE_ERRORS,
+        ):
             pass
     shape = out_shape or (1,)
     ndim = len(shape)
