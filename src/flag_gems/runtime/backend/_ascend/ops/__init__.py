@@ -52,6 +52,7 @@ from .addcdiv_ import addcdiv_
 from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
 from .addr import addr
 from .affine_grid_generator import affine_grid_generator
+from .alias_copy_out import alias_copy_out
 from .all import all, all_dim, all_dims
 from .alpha_dropout import alpha_dropout
 from .alpha_dropout_ import alpha_dropout_
@@ -704,6 +705,7 @@ __all__ = [
     "addmm_out",
     "addr",
     "affine_grid_generator",
+    "alias_copy_out",
     "all",
     "all_dim",
     "all_dims",
