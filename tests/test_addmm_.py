@@ -170,6 +170,48 @@ def test_addmm__alias_and_non_contiguous(dtype):
     assert res_out_v is s_view
     utils.gems_assert_close(res_out_v, ref_out_v, dtype, reduce_dim=20)
 
+    # Column-major mat1 exercises the A_COL_MAJOR pointer and transpose path.
+    col_self = torch.randn((16, 24), dtype=dtype, device=flag_gems.device)
+    col_mat1 = torch.randn((32, 16), dtype=dtype, device=flag_gems.device).t()
+    col_mat2 = torch.randn((24, 32), dtype=dtype, device=flag_gems.device)
+    ref_col = utils.to_reference(col_self, True).addmm_(
+        utils.to_reference(col_mat1, True), utils.to_reference(col_mat2, True)
+    )
+    res_col = flag_gems.addmm_(col_self, col_mat1, col_mat2)
+    assert res_col is col_self
+    utils.gems_assert_close(res_col, ref_col, dtype, reduce_dim=24)
+
+    # An even-shaped row-unit view with padded rows exercises the TLE bias
+    # block pointer when stride(0) is greater than N.
+    padded_base = torch.randn((32, 64), dtype=dtype, device=flag_gems.device)
+    padded_self = padded_base[::2, :]
+    padded_m1 = torch.randn((16, 24), dtype=dtype, device=flag_gems.device)
+    padded_m2 = torch.randn((24, 64), dtype=dtype, device=flag_gems.device)
+    ref_padded = utils.to_reference(padded_self, True).addmm_(
+        utils.to_reference(padded_m1, True), utils.to_reference(padded_m2, True)
+    )
+    res_padded = flag_gems.addmm_(padded_self, padded_m1, padded_m2)
+    assert res_padded is padded_self
+    utils.gems_assert_close(res_padded, ref_padded, dtype, reduce_dim=24)
+
+    # beta=0 with a transposed self must use an uninitialized contiguous target
+    # and scatter it back without reading the original strided values.
+    trans_base = torch.randn((24, 16), dtype=dtype, device=flag_gems.device)
+    trans_self = trans_base.t()
+    trans_m1 = torch.randn((16, 24), dtype=dtype, device=flag_gems.device)
+    trans_m2 = torch.randn((24, 24), dtype=dtype, device=flag_gems.device)
+    ref_trans = utils.to_reference(trans_self, True).addmm_(
+        utils.to_reference(trans_m1, True),
+        utils.to_reference(trans_m2, True),
+        beta=0.0,
+        alpha=1.25,
+    )
+    res_trans = flag_gems.addmm_(
+        trans_self, trans_m1, trans_m2, beta=0.0, alpha=1.25
+    )
+    assert res_trans is trans_self
+    utils.gems_assert_close(res_trans, ref_trans, dtype, reduce_dim=24)
+
 
 @pytest.mark.addmm_
 def test_addmm__log(caplog):
