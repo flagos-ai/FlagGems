@@ -81,7 +81,7 @@ def _last_update_kernel(
 def mixed_overwrite(inp, indices, values, *, inplace=False):
     from flag_gems import add, copy_, mul, where_self
 
-    from .index_put import _check_index_put_bounds
+    from .index_put import _check_index_put_bounds, _select_source
 
     _, axes, tensors, prepared = _prepare(inp, indices, values)
     basic = tuple(axis for axis in range(inp.ndim) if axis not in axes)
@@ -116,7 +116,8 @@ def mixed_overwrite(inp, indices, values, *, inplace=False):
     selected = torch.empty((rows, payload.size(1)), dtype=inp.dtype, device=inp.device)
     launch_index(payload, (0,), [sources], selected, mode="gather", negative=False)
     original = inp.permute(order).reshape(rows, -1)
-    result = where_self(touched[:, None], selected, original)
+    # Permuting even a dense input can leave a transposed source here.
+    result = where_self(touched[:, None], selected, _select_source(original))
     inverse = tuple(order.index(axis) for axis in range(inp.ndim))
     result = result.view(tuple(inp.size(axis) for axis in order)).permute(inverse)
     if inplace:
