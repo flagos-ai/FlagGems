@@ -53,6 +53,8 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cann import extension as _al
+
 from flag_gems.ops.scatter import _validate_scatter
 from flag_gems.ops.scatter_add import _scatter_autograd
 from flag_gems.utils.memory_overlap import assert_no_overlap
@@ -62,7 +64,6 @@ from flag_gems.utils.shape_utils import (
     can_use_int32_index,
     has_internal_overlapping,
 )
-from triton.language.extra.cann import extension as _al
 
 _MAXR = 8
 _MAX_GRID_X = 65535  # device grid-dimension limit (Ascend coreDim <= 65535)
@@ -670,8 +671,10 @@ def _prefer_nd_owner(inp, dim, index):
     # The generic low-precision path widens the entire destination and copies
     # it twice. Use an affine owner only within the existing owner tile
     # budget and when the chunk work is bounded by those two full-tensor
-    # passes. Wider or expensive reductions keep the existing generic path.
-    if inp.dtype not in (torch.float16, torch.bfloat16) or dim == inp.ndim - 1:
+    # passes. The established dense 2D last-axis fast path is selected
+    # before this guard in _run; all other axes use the same cost criterion.
+    # Wider or expensive reductions keep the existing generic path.
+    if inp.dtype not in (torch.float16, torch.bfloat16):
         return False
     width = inp.shape[dim]
     span = index.shape[dim]

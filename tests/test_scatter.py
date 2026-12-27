@@ -17,9 +17,10 @@ import random
 import time
 from contextlib import contextmanager
 
-import flag_gems
 import pytest
 import torch
+
+import flag_gems
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -45,12 +46,25 @@ def _scatter_reference(tensor, upcast=False):
 
 
 def _scatter_add_references(inp, dim, index, src, *, inplace=False):
-    # The non-last-axis Ascend path is checked against the same input values
-    # on CPU, independently of the device's native scatter-add launch.
+    # Check the ND low-precision path against the same input values on CPU.
+    # Preserve the existing native reference for dense 2D last-axis tests.
+    dense_2d_last = (
+        inp.ndim == index.ndim == src.ndim == 2
+        and dim % 2 == 1
+        and inp.is_contiguous()
+        and index.is_contiguous()
+        and index.shape[0] == inp.shape[0]
+        and src.stride(1) == 1
+        and src.shape[0] >= index.shape[0]
+        and src.shape[1] >= index.shape[1]
+    )
     if (
         flag_gems.vendor_name == "ascend"
         and inp.ndim
-        and dim % inp.ndim != inp.ndim - 1
+        and (
+            dim % inp.ndim != inp.ndim - 1
+            or (inp.dtype in (torch.float16, torch.bfloat16) and not dense_2d_last)
+        )
     ):
         ref_inp = inp.cpu().double()
         ref_index = index.cpu()
@@ -406,6 +420,11 @@ def test_scatter_add_updates_original_nonlast_dimension(dtype, strided):
         ((2, 65, 4, 3), (2, 63, 2, 2), 1),
         ((3, 5, 129, 2), (2, 4, 131, 1), 2),
         ((9, 3), (11, 2), 0),
+        ((19,), (33,), 0),
+        ((3, 7), (2, 9), 1),
+        ((3, 5, 7), (2, 3, 9), 2),
+        ((2, 3, 4, 17), (1, 2, 3, 19), 3),
+        ((2, 2, 2, 2, 2, 2, 2, 17), (1, 2, 1, 2, 1, 2, 1, 19), 7),
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
@@ -467,19 +486,21 @@ def test_scatter_add_nd_owner_layout(shape, index_shape, dim, dtype, strided):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("positive_zero", [False, True])
 @pytest.mark.parametrize("inplace", [False, True])
-def test_scatter_add_nd_owner_zero_sign(dtype, positive_zero, inplace):
-    # All contributions to the first destination row are -0 unless a +0 is
-    # present. Include a second chunk and unindexed columns/rows.
-    host = torch.full((5, 3), -0.0, dtype=dtype)
-    idx = torch.zeros((33, 2), dtype=torch.long)
+@pytest.mark.parametrize("dim", [0, 1])
+def test_scatter_add_nd_owner_zero_sign(dtype, positive_zero, inplace, dim):
+    # All contributions to the first destination are -0 unless a +0 is
+    # present. Include a second chunk and unindexed columns/rows. For the
+    # last-axis case, partial rows select the uniform ND path.
+    host = torch.full((5, 3) if dim == 0 else (3, 5), -0.0, dtype=dtype)
+    idx = torch.zeros((33, 2) if dim == 0 else (2, 33), dtype=torch.long)
     val = torch.full(idx.shape, -0.0, dtype=dtype)
     if positive_zero:
-        val[-1, 0] = 0.0
-    gold = torch.scatter_add(host.double(), 0, idx, val.double()).to(dtype)
+        val[(-1, 0) if dim == 0 else (0, -1)] = 0.0
+    gold = torch.scatter_add(host.double(), dim, idx, val.double()).to(dtype)
     device = flag_gems.device
     inp = host.to(device, copy=True)
     operation = flag_gems.scatter_add_ if inplace else flag_gems.scatter_add
-    got = operation(inp, 0, idx.to(device), val.to(device))
+    got = operation(inp, dim, idx.to(device), val.to(device))
     assert got.dtype == dtype and got.device == inp.device
     assert (got is inp) == inplace
     got_cpu = got.cpu()
