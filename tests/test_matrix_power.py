@@ -135,6 +135,14 @@ def test_matrix_power_out_negative(batch_shape, dim, n, dtype):
 
 
 @pytest.mark.matrix_power_out
+def test_matrix_power_out_negative_singular_raises():
+    inp = torch.zeros((2, 2), dtype=torch.float32, device=flag_gems.device)
+    out = torch.empty_like(inp)
+    with pytest.raises(RuntimeError, match="diagonal element is zero"):
+        flag_gems.matrix_power_out(inp, -1, out=out)
+
+
+@pytest.mark.matrix_power_out
 @pytest.mark.parametrize("n", [0, 1, 2, 5])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_matrix_power_out_alias_and_noncontiguous(n, dtype, caplog):

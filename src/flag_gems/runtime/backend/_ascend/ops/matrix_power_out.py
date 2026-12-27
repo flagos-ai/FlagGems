@@ -592,6 +592,12 @@ def _invert_batched(a3: torch.Tensor, num_aiv: int) -> torch.Tensor:
     """Invert contiguous 3-D float32 square tensor (B, M, M) on NPU."""
     B, M, _ = a3.shape
     lu_res = _ascend_lu_factor_ex(a3)
+    info = lu_res.info
+    if info.numel() > 0 and int(info.max().item()) != 0:
+        raise RuntimeError(
+            "linalg.inv: The diagonal element is zero, the inversion could not "
+            "be completed because the input matrix is singular."
+        )
     lu = lu_res.LU.contiguous()
     pivots = lu_res.pivots.contiguous()
     inv = torch.empty((B, M, M), dtype=a3.dtype, device=a3.device)
@@ -620,7 +626,6 @@ def _matrix_power_positive(
     n: int,
     dest3: torch.Tensor,
     num_aic: int,
-    dest_aliases_a: bool,
 ):
     """Compute a3 ** n (n >= 2) into contiguous dest3 with minimal workspace."""
     if n == 2:
@@ -639,7 +644,7 @@ def _matrix_power_positive(
         _launch_bmm(tmp, tmp, dest3, num_aic)
         return
 
-    if n == 5 and not dest_aliases_a:
+    if n == 5:
         # Reuse dest3 as ping-pong slot: 1 workspace allocation, 0 trailing copy.
         tmp = torch.empty_like(a3)
         _launch_bmm(a3, a3, dest3, num_aic)
@@ -682,8 +687,7 @@ def _matrix_power_positive(
     # whenever dest3 does not alias a3 and final_slot is not read after being
     # overwritten (always true for the last op's dst).
     slot_map = {-1: a3}
-    if not dest_aliases_a:
-        slot_map[final_slot] = dest3
+    slot_map[final_slot] = dest3
     for lhs, rhs, dst_s in ops:
         if dst_s not in slot_map:
             slot_map[dst_s] = torch.empty_like(a3)
@@ -799,10 +803,10 @@ def matrix_power_out(A: torch.Tensor, n: int, *, out: torch.Tensor) -> torch.Ten
 
         if direct_out:
             dest3 = out.reshape(B, M, M)
-            _matrix_power_positive(a3, n, dest3, num_aic, dest_aliases_a=False)
+            _matrix_power_positive(a3, n, dest3, num_aic)
         else:
             dest3 = torch.empty((B, M, M), dtype=A.dtype, device=A.device)
-            _matrix_power_positive(a3, n, dest3, num_aic, dest_aliases_a=False)
+            _matrix_power_positive(a3, n, dest3, num_aic)
             out.copy_(dest3.reshape(A.shape))
 
     return out
