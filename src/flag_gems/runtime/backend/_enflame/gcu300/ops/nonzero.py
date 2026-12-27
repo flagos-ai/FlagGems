@@ -17,12 +17,13 @@ import logging
 import torch
 import triton
 import triton.language as tl
-
 from flag_gems.ops.copy import _copy_to_bool_kernel
 from flag_gems.ops.logical_or import logical_or_func
-from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.indexing_kernels import launch_index
 from flag_gems.utils.reduction_helpers import contiguous_cast
+
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +77,16 @@ def nonzero(inp, *, as_tuple=False):
             inp = inp._neg_view()
         if inp.is_complex():
             parts = torch.view_as_real(inp.conj() if inp.is_conj() else inp)
-            logical_or_func(parts.select(-1, 0), parts.select(-1, 1), out0=selected)
+            real, imag = parts.unbind(-1)
+            if inp.is_contiguous():
+                logical_or_func(real, imag, out0=selected)
+            else:
+                # GCU300 block-pointer transpose lowering rejects the
+                # interleaved real/imaginary views of a strided complex tensor.
+                # Reuse the shared logical-coordinate predicate and OR writes;
+                # both use flat strided loads and a single contiguous mask.
+                launch_index(real, (), [], selected, mode="predicate")
+                launch_index(imag, (), [], selected, mode="or")
         else:
             _copy_to_bool_kernel(inp, out0=selected)
         selected = selected.view(-1)

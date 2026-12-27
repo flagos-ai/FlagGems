@@ -173,3 +173,53 @@ def test_nonzero_matrix_all_and_one_missing(shape):
         for axis, expected in zip(axes, ref.unbind(1)):
             assert axis.is_contiguous() and axis.dtype == torch.int64
             utils.gems_assert_equal(axis.cpu(), expected)
+
+
+@pytest.mark.nonzero
+@pytest.mark.nonzero_numpy
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "enflame" or utils.int64_is_supported,
+    reason="GCU300 complex strided predicate contract",
+)
+@pytest.mark.parametrize("layout", ["transpose", "strided", "offset", "expanded"])
+@pytest.mark.parametrize("negative", [False, True])
+def test_nonzero_complex_strided_predicate(layout, negative):
+    # Construct the actual view on-device; sign and conjugate metadata do not
+    # affect membership, even for non-finite components and fractional values.
+    host = torch.tensor(
+        [
+            [0j, complex(-0.0, 0.0), 0.125j, 0j],
+            [0.25 + 0j, complex(float("nan"), 0.0), 0j, 0.25j],
+            [complex(0.0, float("inf")), 0j, -0.5 + 0j, 0j],
+        ],
+        dtype=torch.complex64,
+    )
+
+    def transform(x):
+        if layout == "transpose":
+            return x.T
+        if layout == "strided":
+            return x[:, ::2]
+        if layout == "offset":
+            return x[1:, 1:]
+        return x[:1].expand(5, -1)
+
+    storage = host.to(flag_gems.device)
+    before = torch.view_as_real(storage).cpu().view(torch.int32)
+    inp = transform(storage).conj()
+    if negative:
+        inp = inp._neg_view()
+    assert inp.is_conj() and inp.is_neg() == negative
+    assert not inp.is_contiguous()
+    gold = torch.nonzero(transform(host))
+    out = flag_gems.nonzero(inp)
+    assert out.device == inp.device and out.stride() == gold.stride()
+    assert out.untyped_storage().nbytes() == gold.numel() * gold.element_size()
+    utils.gems_assert_equal(out.cpu(), gold)
+    for axes in (flag_gems.nonzero(inp, as_tuple=True), flag_gems.nonzero_numpy(inp)):
+        assert len(axes) == gold.shape[1]
+        for axis, ref in zip(axes, gold.unbind(1)):
+            assert axis.device == inp.device and axis.dtype == torch.int64
+            utils.gems_assert_equal(axis.cpu(), ref)
+    utils.gems_assert_equal(torch.view_as_real(storage).cpu().view(torch.int32), before)
+    assert inp.is_conj() and inp.is_neg() == negative
