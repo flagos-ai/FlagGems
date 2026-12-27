@@ -98,5 +98,5 @@ def test_cosine_embedding_loss_large_row_offset(reduction):
     target = torch.ones((n_rows,), dtype=torch.bfloat16, device=flag_gems.device)
     res_out = flag_gems.cosine_embedding_loss(x, x, target, 0.0, reduction)
     torch.cuda.synchronize()
-    expected = torch.zeros_like(res_out)
+    expected = torch.zeros_like(utils.to_reference(res_out))
     utils.gems_assert_close(res_out, expected, torch.bfloat16)
