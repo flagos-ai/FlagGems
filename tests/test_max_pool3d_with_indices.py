@@ -225,3 +225,22 @@ def test_max_pool3d_with_indices_ascend_edge_contracts(dtype):
     res_od, res_id = flag_gems.max_pool3d_with_indices(inp_dil, 2, 1, 1, 2, False)
     utils.gems_assert_close(res_od, ref_od, dtype)
     utils.gems_assert_equal(res_id.to(torch.int64), ref_id.to(torch.int64))
+
+
+@pytest.mark.max_pool3d_with_indices
+@pytest.mark.parametrize(
+    "shape, kernel_size, stride",
+    [((1, 1, 2, 8, 2200), 2, 2), ((1, 1, 2, 4, 1500), 2, 2)],
+)
+def test_max_pool3d_with_indices_large_axis_branches(shape, kernel_size, stride):
+    """Exercise inner-slice and fp32 intermediate-index branches."""
+    inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.cpu() if flag_gems.vendor_name == "ascend" else inp)
+    ref_out, ref_indices = torch.ops.aten.max_pool3d_with_indices(
+        ref_inp, kernel_size, stride, 0, 1, False
+    )
+    result, indices = flag_gems.max_pool3d_with_indices(
+        inp, kernel_size, stride, 0, 1, False
+    )
+    utils.gems_assert_close(result, ref_out, torch.float32)
+    assert torch.equal(indices.to(torch.int64).cpu(), ref_indices.to(torch.int64).cpu())
