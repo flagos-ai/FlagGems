@@ -79,6 +79,102 @@ def mixed_pair_overwrite_eligible(inp, indices, values, accumulate):
     return True
 
 
+def nonleading_slice_overwrite_eligible(inp, indices, values, accumulate):
+    """Accept one small full-slice selection on a nonleading dimension."""
+    if (
+        accumulate
+        or inp.ndim != 4
+        or not inp.is_contiguous()
+        or inp.numel() == 0
+        # The official Ascend CI only exposed a legal FP32 slice case. Keep
+        # unrelated low-precision and multidimensional scatter contracts intact.
+        or inp.dtype != torch.float32
+        or inp.is_neg()
+        or len(indices) != inp.ndim
+        or not isinstance(values, torch.Tensor)
+        or values.ndim == 0
+        or values.device != inp.device
+        or values.dtype != inp.dtype
+        or values.is_neg()
+    ):
+        return False
+    indexed = [(axis, index) for axis, index in enumerate(indices) if index is not None]
+    if len(indexed) != 1:
+        return False
+    axis, index = indexed[0]
+    if (
+        not 0 < axis < inp.ndim
+        or not isinstance(index, torch.Tensor)
+        or index.device != inp.device
+        or index.dtype not in (torch.int32, torch.int64)
+        or index.ndim != 1
+        or index.numel() <= 1
+        or index.numel() > 128
+        or index.is_neg()
+    ):
+        return False
+    count = index.numel()
+    shape = (*inp.shape[:axis], count, *inp.shape[axis + 1 :])
+    try:
+        torch.broadcast_shapes(values.shape, shape)
+    except RuntimeError:
+        return False
+    if count * inp.numel() > _MAX_LOGICAL_VISITS:
+        return False
+    if inp.device.type == "npu":
+        with torch_device_fn.device(inp.device):
+            if torch_device_fn.is_current_stream_capturing():
+                return False
+    return True
+
+
+def nonleading_slice_overwrite(inp, indices, values, *, inplace=False):
+    """Apply whole logical slices in index order, without indirect stores."""
+    from flag_gems.ops.index_put import _normalized_rows, _prepare
+
+    from .index_add import _assert_index_in_bounds
+
+    if inplace:
+        from .index_put import _check_index_put_write_operands
+
+        _check_index_put_write_operands(inp, indices, values)
+    logger.debug("GEMS_ASCEND INDEX_PUT_MIXED_NONLEADING_SLICE")
+    _, axes, tensors, prepared = _prepare(inp, indices, values)
+    assert len(axes) == 1 and 0 < axes[0] < inp.ndim
+    axis = axes[0]
+    expected_shape = tuple(inp.size(i) for i in axes)
+    assert expected_shape == (inp.size(axis),)
+    # _prepare places the advanced index at `axis` when it is the sole index
+    # tensor; prefix and suffix remain in their physical order.
+    assert tuple(prepared.shape) == (
+        *inp.shape[:axis],
+        tensors[0].numel(),
+        *inp.shape[axis + 1 :],
+    )
+    if torch.is_grad_enabled() and (inp.requires_grad or values.requires_grad):
+        raise RuntimeError("nonleading slice overwrite requires the autograd provider")
+    rows = _normalized_rows(inp, tensors[0], axis=axis)
+    _assert_index_in_bounds(rows, inp.size(axis))
+    from flag_gems import arange, copy_, eq, where_self
+
+    positions = arange(inp.size(axis), dtype=torch.int64, device=inp.device)
+    shape = [1] * inp.ndim
+    shape[axis] = -1
+    positions = positions.reshape(shape)
+    result = inp
+    for offset, row in enumerate(rows):
+        # A single one-dimensional index names one real axis. The prepared
+        # payload has prefix/index/suffix layout; no transposition is needed.
+        condition = eq(positions, rows[offset]).expand(inp.shape).contiguous()
+        # Keep the indexed axis explicit. Removing it would make a rank-4
+        # select broadcast a rank-3 payload along the wrong (trailing) axes.
+        prepared_slice = prepared[(slice(None),) * axis + (offset,)].unsqueeze(axis)
+        result = where_self(condition, prepared_slice, result)
+    if inplace:
+        return copy_(inp, result)
+    return result
+
+
 def mixed_pair_overwrite(inp, indices, values, *, accumulate=False, inplace=False):
     logger.debug("GEMS_ASCEND INDEX_PUT_MIXED_PAIR")
     from flag_gems.ops.index_put import _normalized_rows, _prepare

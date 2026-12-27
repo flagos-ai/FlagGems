@@ -1643,6 +1643,99 @@ def test_ascend_index_put_mask_accumulate_vjp(scalar):
 @pytest.mark.index_put_
 @pytest.mark.index_put_impl_
 @pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend nonleading-slice overwrite"
+)
+@pytest.mark.parametrize("dtype", [torch.float32])
+@pytest.mark.parametrize("index_kind", ["int32", "int64"])
+def test_ascend_index_put_mixed_nonleading_slice(dtype, index_kind, monkeypatch):
+    provider = importlib.import_module(flag_gems.index_put.__module__)
+    mixed = provider._nonleading_slice_overwrite
+    calls = []
+
+    def observe(*args, **kwargs):
+        out = mixed(*args, **kwargs)
+        calls.append(kwargs.get("inplace", False))
+        return out
+
+    monkeypatch.setattr(provider, "_nonleading_slice_overwrite", observe)
+    generic = importlib.import_module("flag_gems.ops.index_put")
+    original_launch = generic.launch_index
+
+    def no_indirect_store(base, axes, tensors, other, mode="gather", negative=True):
+        if mode in ("put", "put_scalar", "add", "add_scalar"):
+            raise AssertionError(
+                f"nonleading slice must not use {mode} indirect stores"
+            )
+        return original_launch(base, axes, tensors, other, mode=mode, negative=negative)
+
+    monkeypatch.setattr(generic, "launch_index", no_indirect_store)
+    source = torch.arange(8**4).reshape(8, 8, 8, 8).double() / 80
+    rows = [0, 7, -2, 3, 1, -1]  # Includes a repeated positive/negative alias.
+    index = torch.tensor(rows, dtype=getattr(torch, index_kind))
+    values = torch.arange(6 * 8**3).reshape(8, 8, 6, 8).double() / 80
+    expected = source.clone()
+    expected[:, :, index, :] = values
+    device_indices = (None, None, index.to(flag_gems.device), None)
+    device_values = values.to(dtype).to(flag_gems.device)
+    for name in ("index_put", "index_put_", "_index_put_impl_"):
+        buf = torch.full((source.numel() + 2,), 23, dtype=torch.float64)
+        buf[1:-1].copy_(source.flatten())
+        storage = buf.to(dtype).to(flag_gems.device)
+        dst = storage[1:-1].view(source.shape)
+        result = getattr(flag_gems, name)(dst, device_indices, device_values, False)
+        utils.gems_assert_close(result.cpu(), expected.to(dtype), dtype)
+        utils.gems_assert_close(
+            dst.cpu(),
+            expected.to(dtype) if name != "index_put" else source.to(dtype),
+            dtype,
+        )
+        assert (result is dst) == (name != "index_put")
+        if name != "index_put":
+            buf[1:-1].copy_(expected.flatten())
+        utils.gems_assert_close(storage.cpu(), buf.to(dtype), dtype)
+    assert calls == [False, True, True]
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend nonleading-slice overwrite VJP"
+)
+def test_ascend_index_put_mixed_nonleading_slice_vjp(monkeypatch):
+    provider = importlib.import_module(flag_gems.index_put.__module__)
+    mixed = provider._nonleading_slice_overwrite
+    calls = []
+
+    def observe(*args, **kwargs):
+        out = mixed(*args, **kwargs)
+        calls.append(kwargs.get("inplace", False))
+        return out
+
+    monkeypatch.setattr(provider, "_nonleading_slice_overwrite", observe)
+    source = torch.arange(8**4).reshape(8, 8, 8, 8).float() / 80
+    index = torch.tensor([0, 7, -2])
+    values = torch.arange(8 * 8 * 1 * 8).reshape(8, 8, 1, 8).float()
+    values = values.expand(8, 8, 3, 8) / 80
+    source_ref = source.detach().requires_grad_()
+    values_ref = values.detach().requires_grad_()
+    expected = source_ref.clone()
+    expected[:, :, index, :] = values_ref
+    weight = (torch.arange(source.numel()).reshape(source.shape) % 7 - 3).float() / 4
+    gradients = torch.autograd.grad(expected, (source_ref, values_ref), weight)
+    x = source.to(flag_gems.device).requires_grad_()
+    v = values.to(x.device).requires_grad_()
+    result = flag_gems.index_put(x, (None, None, index.to(x.device), None), v, False)
+    actual = torch.autograd.grad(result, (x, v), weight.to(x.device))
+    for got, want in zip(actual, gradients):
+        utils.gems_assert_equal(got.cpu(), want)
+    # Forward plus the backward's zero-values call for grad_input.
+    assert calls == [False, False]
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.index_put_impl_
+@pytest.mark.skipif(
     flag_gems.vendor_name != "ascend", reason="Ascend paired-coordinate overwrite"
 )
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)

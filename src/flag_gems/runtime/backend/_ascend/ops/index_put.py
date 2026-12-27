@@ -1075,7 +1075,21 @@ def _mixed_pair_overwrite(inp, indices, values, *, inplace=False):
     return mixed_pair_overwrite(inp, indices, values, inplace=inplace)
 
 
+def _nonleading_slice_overwrite_eligible(inp, indices, values, accumulate):
+    from .index_put_mixed import nonleading_slice_overwrite_eligible
+
+    return nonleading_slice_overwrite_eligible(inp, indices, values, accumulate)
+
+
+def _nonleading_slice_overwrite(inp, indices, values, *, inplace=False):
+    from .index_put_mixed import nonleading_slice_overwrite
+
+    return nonleading_slice_overwrite(inp, indices, values, inplace=inplace)
+
+
 def _index_put_grad_forward(inp, indices, values, accumulate):
+    if _nonleading_slice_overwrite_eligible(inp, indices, values, accumulate):
+        return _nonleading_slice_overwrite(inp, indices, values)
     if _mixed_pair_overwrite_eligible(inp, indices, values, accumulate):
         return _mixed_pair_overwrite(inp, indices, values)
     if _full_mask_accumulate_eligible(inp, indices, values, accumulate):
@@ -1115,6 +1129,8 @@ def index_put(inp, indices, values, accumulate=False):
         return VendorIndexPutImplBackwardFunction.apply(
             inp, indices, values, accumulate, _index_put_grad_forward
         )
+    if _nonleading_slice_overwrite_eligible(inp, indices, values, accumulate):
+        return _nonleading_slice_overwrite(inp, indices, values)
     if _mixed_pair_overwrite_eligible(inp, indices, values, accumulate):
         return _mixed_pair_overwrite(inp, indices, values)
     if _full_mask_accumulate_eligible(inp, indices, values, accumulate):
@@ -1145,6 +1161,8 @@ def index_put_(inp, indices, values, accumulate=False):
     indices = list(indices)
     if _expanded_input(inp):
         raise RuntimeError("index_put destination has internal overlap")
+    if _nonleading_slice_overwrite_eligible(inp, indices, values, accumulate):
+        return _nonleading_slice_overwrite(inp, indices, values, inplace=True)
     if _mixed_pair_overwrite_eligible(inp, indices, values, accumulate):
         return _mixed_pair_overwrite(inp, indices, values, inplace=True)
     if _full_mask_accumulate_eligible(inp, indices, values, accumulate):
