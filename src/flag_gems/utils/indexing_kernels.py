@@ -148,7 +148,9 @@ def _emit_kunlun_ordered_add(code, order, before, axes, index_rank, negative, sc
         )
 
 
-def _kernel_source(rank, axes, index_rank, mode, negative, *, kunlun=False):
+def _kernel_source(
+    rank, axes, index_rank, mode, negative, *, kunlun=False, ascend=False
+):
     out_rank = rank - len(axes) + index_rank
     _, order, before = selection_layout([1] * rank, axes, [1] * index_rank)
     sizes = [f"size{d}" for d in range(rank)]
@@ -191,7 +193,12 @@ def _kernel_source(rank, axes, index_rank, mode, negative, *, kunlun=False):
         with code.indent():
             code.writeline("linear = block + tl.arange(0, BLOCK).to(tl.int64)")
             code.writeline("active = linear < n")
-            code.writeline("rem = linear")
+            # Ascend may form scalar base addresses even for masked lanes.
+            # Keep padded coordinates on an actual logical element before
+            # any index or data address is calculated.
+            code.writeline(
+                "rem = tl.where(active, linear, 0)" if ascend else "rem = linear"
+            )
             for d in reversed(range(out_rank)):
                 code.writeline(f"coord{d} = rem % dim{d}")
                 code.writeline(f"rem = rem // dim{d}")
@@ -220,12 +227,19 @@ def _kernel_source(rank, axes, index_rank, mode, negative, *, kunlun=False):
                         f"tl.device_assert((~active) | ok{i}, 'index out of bounds')"
                     )
                 code.writeline(f"valid &= ok{i}")
+                if ascend:
+                    # Preserve the checked bounds assertion and mask, but
+                    # never construct an invalid indirect scalar address.
+                    code.writeline(f"idx{i} = tl.where(active & ok{i}, idx{i}, 0)")
                 code.writeline(f"base_offset += idx{i} * stride{axis}")
             expr = (
                 " + ".join(f"coord{d} * other_stride{d}" for d in range(out_rank))
                 or "linear * 0"
             )
             code.writeline(f"other_offset = {expr}")
+            if ascend:
+                code.writeline("base_offset = tl.where(valid, base_offset, 0)")
+                code.writeline("other_offset = tl.where(active, other_offset, 0)")
             if mode in ("gather", "predicate"):
                 code.writeline("value = tl.load(base + base_offset, valid, 0)")
                 if mode == "predicate":
@@ -253,11 +267,18 @@ def _kernel_source(rank, axes, index_rank, mode, negative, *, kunlun=False):
 
 
 @functools.lru_cache(maxsize=128)
-def _index_kernel(rank, axes, index_rank, mode, negative, *, kunlun=False):
-    code = _kernel_source(rank, axes, index_rank, mode, negative, kunlun=kunlun)
+def _index_kernel(
+    rank, axes, index_rank, mode, negative, *, kunlun=False, ascend=False
+):
+    code = _kernel_source(
+        rank, axes, index_rank, mode, negative, kunlun=kunlun, ascend=ascend
+    )
     key = f"{rank}_{'_'.join(map(str, axes))}_{index_rank}_{mode}_{int(negative)}"
     if kunlun:
         key += "_kunlun"
+    if ascend:
+        # Do not reuse cached unsanitized device code.
+        key += "_ascend_safe"
     path = code_cache_dir() / f"logical_index_v2_{key}.py"
     write_atomic(path, code)
     spec = importlib.util.spec_from_file_location(f"logical_index_v2_{key}", path)
@@ -298,7 +319,15 @@ def launch_index(base, axes, indices, other, mode="gather", negative=True):
     if base.device.type == "npu" and mode in ("put", "add") and not any(other.stride()):
         # Read a broadcast scalar once instead of issuing a zero-stride gather.
         mode += "_scalar"
-    kernel = _index_kernel(base.ndim, tuple(axes), rank, mode, negative, kunlun=kunlun)
+    kernel = _index_kernel(
+        base.ndim,
+        tuple(axes),
+        rank,
+        mode,
+        negative,
+        kunlun=kunlun,
+        ascend=base.device.type == "npu",
+    )
     args = [
         base,
         other,

@@ -60,6 +60,40 @@ TV_BLOCK_T = 32
 # the neighbouring row, which shares the granule below this size.
 _SCATTER_GRANULE_BYTES = 32
 
+
+def _tensorview_complete_tiles(width, element_size, count, accumulate):
+    # PartitionView's payload has only `count` logical rows. Do not stage a
+    # padded last tile, or pad columns into the destination row. The existing
+    # bounded contiguous row and logical-coordinate providers cover tails.
+    if width <= 0 or width != next_pow2(width) or count <= 0:
+        return False
+    row_bytes = width * element_size
+    live_tiles = 2 if accumulate else 1
+    if not tile_fits_ub(row_bytes, live_tiles):
+        return False
+    block_t = tile_rows_for_ub(row_bytes, live_tiles, TV_BLOCK_T)
+    return count % block_t == 0
+
+
+def _aligned_row_update(inp, indices, values, accumulate):
+    # Whole contiguous rows whose boundaries coincide with the backend write
+    # granule can use the existing ordinary Triton row-copy kernel for ragged
+    # TensorView tiles. Values are normalized and broadcast by _prepare.
+    return (
+        (not accumulate or inp.dtype == torch.float32)
+        and inp.ndim >= 2
+        and inp.numel() > 0
+        and inp.is_contiguous()
+        and inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and _integer_row_index(indices)
+        and indices[0].ndim == 1
+        and isinstance(values, torch.Tensor)
+        and values.dtype == inp.dtype
+        and inp.storage_offset() * inp.element_size() % _SCATTER_GRANULE_BYTES == 0
+        and math.prod(inp.shape[1:]) * inp.element_size() % _SCATTER_GRANULE_BYTES == 0
+    )
+
+
 if HAS_TENSORVIEW:
 
     @triton.jit
@@ -233,9 +267,8 @@ if HAS_TENSORVIEW:
             return False
         # A wide collapsed row overflows UB, which is a compile error. Same
         # row_bytes and live_tiles the launch uses.
-        if not tile_fits_ub(
-            next_pow2(math.prod(row_shape)) * inp.element_size(),
-            2 if accumulate else 1,
+        if not _tensorview_complete_tiles(
+            math.prod(row_shape), inp.element_size(), index.numel(), accumulate
         ):
             return False
         if accumulate:
@@ -346,6 +379,8 @@ def _fp32_row_accumulate_eligible(inp, indices, values, accumulate):
 
 
 def _index_put_row_fallback(inp, indices, values, accumulate):
+    if _aligned_row_update(inp, indices, values, accumulate):
+        return _row_index_put_forward(inp, indices, values, accumulate)
     if _fp32_row_accumulate_eligible(inp, indices, values, accumulate):
         return _row_index_put_forward(
             inp, indices, values, accumulate, fp32_accumulate=True
@@ -354,11 +389,268 @@ def _index_put_row_fallback(inp, indices, values, accumulate):
 
 
 def _index_put_row_fallback_(inp, indices, values, accumulate=False):
+    if _aligned_row_update(inp, indices, values, accumulate):
+        return _row_index_put_forward(inp, indices, values, accumulate, inplace=True)
     if _fp32_row_accumulate_eligible(inp, indices, values, accumulate):
         return _row_index_put_forward(
             inp, indices, values, accumulate, inplace=True, fp32_accumulate=True
         )
     return _index_put__generic(inp, indices, values, accumulate)
+
+
+# A full boolean mask visits each destination at most once. One tile can
+# compute the packed source ranks in logical order and write contiguous
+# results without indirect destination addresses or atomic updates.
+@triton.jit
+def _full_mask_accumulate_kernel(
+    X,
+    Mask,
+    Values,
+    Out,
+    Count,
+    N,
+    K,
+    SCALAR: tl.constexpr,
+    EMPTY: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pos = tl.arange(0, BLOCK)
+    valid = pos < N
+    take = tl.load(Mask + pos, valid, 0).to(tl.int1)
+    x = tl.load(X + pos, valid, 0)
+    if not SCALAR:
+        flags = take.to(tl.int32)
+        tl.store(Count, tl.sum(flags, 0))
+    if EMPTY:
+        result = x
+    else:
+        if SCALAR:
+            v = tl.load(Values)
+        else:
+            rank = tl.cumsum(flags, 0) - 1
+            # Always read a real element, including for leading false bits,
+            # padding and mismatched lengths. Check length before publishing.
+            safe = tl.where(take & (rank >= 0) & (rank < K), rank, 0)
+            v = tl.load(Values + safe)
+        added = x.to(tl.float32) + v.to(tl.float32)
+        result = tl.where(take, added, x.to(tl.float32))
+    tl.store(Out + pos, result, valid)
+
+
+def _full_mask_accumulate_eligible(inp, indices, values, accumulate):
+    if (
+        not accumulate
+        or len(indices) != 1
+        or not isinstance(indices[0], torch.Tensor)
+        or indices[0].dtype != torch.bool
+        or indices[0].shape != inp.shape
+        or indices[0].device != inp.device
+        or not indices[0].is_contiguous()
+        or inp.ndim == 0
+        or not 0 < inp.numel() <= 4096
+        or not inp.is_contiguous()
+        or inp.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or not isinstance(values, torch.Tensor)
+        or values.device != inp.device
+        or values.dtype != inp.dtype
+        or values.ndim > 1
+        or not values.is_contiguous()
+        or inp.is_neg()
+        or values.is_neg()
+    ):
+        return False
+    if inp.device.type == "npu":
+        with torch_device_fn.device(inp.device):
+            if torch_device_fn.is_current_stream_capturing():
+                return False
+    return True
+
+
+def _full_mask_accumulate(inp, indices, values, *, inplace=False):
+    if inplace:
+        _check_index_put_write_operands(inp, indices, values)
+    n, k = inp.numel(), values.numel()
+    out = torch.empty_like(inp)
+    with torch_device_fn.device(inp.device):
+        count = (
+            None if k == 1 else torch.empty((), device=inp.device, dtype=torch.int32)
+        )
+        _full_mask_accumulate_kernel[(1,)](
+            inp,
+            indices[0],
+            values if k else inp,
+            out,
+            count,
+            n,
+            k,
+            SCALAR=k == 1,
+            EMPTY=k == 0,
+            BLOCK=triton.next_power_of_2(n),
+        )
+        # A vector must match mask cardinality exactly. As with nonzero, the
+        # eager shape check needs one scalar readback. Never mutate the input
+        # until it succeeds. A broadcast scalar has no cardinality constraint.
+        if count is not None and count.item() != k:
+            raise RuntimeError(
+                "shape mismatch: value tensor does not match the number of selected elements"
+            )
+    if inplace:
+        from flag_gems import copy_
+
+        return copy_(inp, out)
+    return out
+
+
+# A sub-granule scalar read/modify/write can share a storage granule with
+# another update. A bounded dense composition of existing typed pointwise
+# operations avoids the masked atomic path for repeated logical rows.
+_OWNER_ROW_BLOCK = 128
+
+
+def _narrow_row_accumulate_eligible(inp, indices, values, accumulate):
+    from .index_add import _SUFFIX_BLOCK_BYTES
+
+    if (
+        not accumulate
+        or inp.ndim < 1
+        or inp.numel() == 0
+        or inp.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or not _integer_row_index(indices)
+        or not isinstance(values, torch.Tensor)
+        or values.dtype != inp.dtype
+        or inp.is_neg()
+        or values.is_neg()
+    ):
+        return False
+    width = math.prod(inp.shape[1:])
+    element_size = inp.element_size()
+    count = indices[0].numel()
+    numel = inp.numel()
+    if not count or not 0 < width * element_size < _SCATTER_GRANULE_BYTES:
+        return False
+    # Bound the existing typed pointwise chain: at most one FP32 add, one
+    # dense select, and one small row predicate per logical update. Total
+    # logical bytes below include three tensor moves per add/select and
+    # low-precision ingress/egress. Allow at most four scalar RMW granule
+    # volumes (a cost cap, not a claim of latency parity), and a single
+    # existing row-tile's worth of serial update steps.
+    if count > TV_BLOCK_T:
+        return False
+    dense_bytes = count * (25 * numel + 2 * inp.size(0) + 8)
+    dense_bytes += 2 * numel * (element_size + 4)
+    scatter_bytes = 2 * count * width * _SCATTER_GRANULE_BYTES
+    lane_visits = count * triton.cdiv(numel, _OWNER_ROW_BLOCK) * _OWNER_ROW_BLOCK
+    if dense_bytes > 4 * scatter_bytes or 4 * lane_visits > _SUFFIX_BLOCK_BYTES:
+        return False
+    if inp.device.type == "npu":
+        with torch_device_fn.device(inp.device):
+            # This composition performs the established eager bounds check.
+            # Keep the original captured provider for changing-idx replay.
+            if torch_device_fn.is_current_stream_capturing():
+                return False
+    return True
+
+
+def _point_accumulate_eligible(inp, indices, values, accumulate):
+    # Fully indexed points have no contiguous suffix for the row writer.
+    # Bound both the serial update count and the dense working set.
+    if (
+        not accumulate
+        or inp.ndim < 2
+        or len(indices) != inp.ndim
+        or not inp.is_contiguous()
+        or not 0 < inp.numel() <= 4096
+        or inp.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or not isinstance(values, torch.Tensor)
+        or values.dtype != inp.dtype
+        or inp.is_neg()
+        or values.is_neg()
+        or any(
+            not isinstance(i, torch.Tensor) or i.dtype not in (torch.int32, torch.int64)
+            for i in indices
+        )
+    ):
+        return False
+    try:
+        count = math.prod(torch.broadcast_shapes(*(i.shape for i in indices)))
+    except RuntimeError:
+        return False
+    if not 0 < count <= TV_BLOCK_T:
+        return False
+    if inp.device.type == "npu":
+        with torch_device_fn.device(inp.device):
+            if torch_device_fn.is_current_stream_capturing():
+                return False
+    return True
+
+
+def _point_accumulate(inp, indices, values, *, inplace=False):
+    from flag_gems import add, copy_, mul
+
+    from .index_add import _assert_index_in_bounds
+
+    if inplace:
+        _check_index_put_write_operands(inp, indices, values)
+    _, axes, tensors, prepared = _prepare(inp, indices, values)
+    assert axes == tuple(range(inp.ndim))
+    # Validate each axis before linearization. Otherwise out-of-range
+    # coordinates could alias legal points in a neighboring row.
+    offsets = None
+    for axis, index in enumerate(tensors):
+        row = _normalized_rows(inp, index, axis=axis)
+        size = inp.size(axis)
+        _assert_index_in_bounds(row, size)
+        offsets = row if offsets is None else add(mul(offsets, size), row)
+    result = _ordered_row_add(inp.view(-1), offsets, prepared.reshape(-1).float())
+    result = result.view(inp.shape)
+    return copy_(inp, result) if inplace else result
+
+
+def _ordered_row_add(inp, rows, prepared):
+    from flag_gems import add, arange, eq, logical_or, where_self
+
+    positions = arange(inp.size(0), dtype=torch.int64, device=inp.device)
+    positions = positions.reshape((-1, *((1,) * (inp.ndim - 1))))
+    result = inp.float()
+    touched = None
+    # Each ordinary typed select owns its entire fresh dense output; there
+    # is no indirect destination access or custom scalar/atomic kernel.
+    # Each repeated update is added in logical order in FP32.
+    for i in range(rows.numel()):
+        row_mask = eq(positions, rows[i])
+        mask = row_mask.expand(inp.shape).contiguous()
+        result = where_self(mask, add(result, prepared[i]), result)
+        if inp.dtype != torch.float32:
+            touched = row_mask if touched is None else logical_or(touched, row_mask)
+    if inp.dtype != torch.float32:
+        # Cast once after all accumulated updates, and use the original
+        # storage values for untouched elements (including signed zero).
+        mask = touched.expand(inp.shape).contiguous()
+        result = where_self(mask, result.to(inp.dtype), inp)
+    return result
+
+
+def _narrow_row_accumulate(inp, indices, values, *, inplace=False):
+    from flag_gems import copy_
+
+    from .index_add import _assert_index_in_bounds
+
+    if inplace:
+        _check_index_put_write_operands(inp, indices, values)
+    _, axes, tensors, prepared = _prepare(inp, indices, values)
+    assert axes == (0,)
+    rows = _normalized_rows(inp, tensors[0])
+    _assert_index_in_bounds(rows, inp.size(0))
+    prepared = prepared.reshape((rows.numel(), *inp.shape[1:])).float()
+    result = _ordered_row_add(inp, rows, prepared)
+    if inplace:
+        return copy_(inp, result)
+    if result.stride() == inp.stride():
+        return result
+    out = torch.empty_like(inp, memory_format=torch.preserve_format)
+    if out.stride() == result.stride():
+        return result
+    return copy_(out, result)
 
 
 def _narrow_row_overwrite(inp, indices, values, accumulate):
@@ -402,19 +694,42 @@ def _expanded_short_row_update_eligible(inp, indices, values):
         or inp.ndim < 1
         or inp.numel() == 0
         or not _expanded_input(inp)
-        or not _integer_row_index(indices)
+        or len(indices) != 1
+        or not isinstance(indices[0], torch.Tensor)
         or indices[0].ndim != 1
-        or not 1 <= indices[0].numel() <= 2
         or not isinstance(values, torch.Tensor)
         or values.dtype != inp.dtype
     ):
         return False
     width = math.prod(inp.shape[1:])
-    count = indices[0].numel()
+    index = indices[0]
+    if _integer_row_index(indices):
+        count_bound = index.numel()
+        if not 1 <= count_bound <= 2:
+            return False
+    elif (
+        index.dtype == torch.bool
+        and index.numel() == inp.size(0)
+        and values.ndim != 0  # scalar masks already have a dense select path
+    ):
+        # A leading 1D boolean mask also denotes rows. Its length is the
+        # safe cardinality bound, independent of the values' broadcast
+        # layout. _prepare still validates and produces the actual indices.
+        count_bound = index.numel()
+    else:
+        return False
     if not 0 < width * inp.element_size() < _SCATTER_GRANULE_BYTES:
         return False
-    dense_bytes = inp.numel() * (inp.element_size() + 1) + count * inp.shape[0]
-    if dense_bytes > count * width * _SCATTER_GRANULE_BYTES:
+    dense_bytes = inp.numel() * (inp.element_size() + 1) + count_bound * inp.shape[0]
+    if count_bound > 2:
+        # The cardinality of a mask with broadcast values is not available
+        # from its shape. Bound its entire possible dense-select loop by
+        # the cost of the granule-sized scatter writes, rather than assuming
+        # the number of selected rows from a singleton value dimension.
+        dense_bytes = count_bound * (
+            inp.numel() * (inp.element_size() + 1) + inp.shape[0]
+        )
+    if count_bound and dense_bytes > count_bound * width * _SCATTER_GRANULE_BYTES:
         return False
     if inp.device.type == "npu":
         with torch_device_fn.device(inp.device):
@@ -430,8 +745,18 @@ def _expanded_short_row_update(inp, indices, values, accumulate):
 
     _, axes, tensors, prepared = _prepare(inp, indices, values)
     assert axes == (0,)
-    rows = _normalized_rows(inp, tensors[0])
+    if indices[0].dtype == torch.bool:
+        # normalize_indices has already produced one ordered nonnegative
+        # coordinate per selected row. Retain that exact single normalization.
+        rows = tensors[0].contiguous()
+    else:
+        rows = _normalized_rows(inp, tensors[0])
     _assert_index_in_bounds(rows, inp.size(0))
+    if rows.numel() == 0:
+        # Functional index_put must return independent dense storage even
+        # when a legal leading mask selects no rows.
+        condition = torch.zeros(inp.shape, dtype=torch.bool, device=inp.device)
+        return where_self(condition, inp, inp)
     positions = arange(inp.size(0), dtype=torch.int64, device=inp.device)
     positions = positions.reshape((-1, *((1,) * (inp.ndim - 1))))
     result = inp
@@ -516,7 +841,7 @@ def _short_scalar_add_axis(inp, indices, values, accumulate):
 
 
 def _dense_scalar_axes(inp, indices, values, accumulate):
-    # A dense-enough scalar multi-axis selection can use joint logical
+    # A dense-enough scalar slice selection can use joint logical
     # predicates instead of indirect sub-granule stores. The short FP32
     # accumulate route evaluates at most two ordered adds, matching the
     # existing short single-axis index_add contract.
@@ -532,8 +857,8 @@ def _dense_scalar_axes(inp, indices, values, accumulate):
         return None
     indexed = [(axis, index) for axis, index in enumerate(indices) if index is not None]
     if (
-        len(indexed) < 2
-        or indexed[-1][0] != inp.ndim - 1
+        not indexed
+        or (len(indexed) > 1 and indexed[-1][0] != inp.ndim - 1)
         or any(
             not isinstance(index, torch.Tensor)
             or index.dtype not in (torch.int32, torch.int64)
@@ -541,6 +866,13 @@ def _dense_scalar_axes(inp, indices, values, accumulate):
         )
     ):
         return None
+    if len(indexed) == 1:
+        # Keep the established leading-row and ordered-add routes. A scalar
+        # overwrite of a nonleading axis can select whole slices in place of
+        # a scalar load followed by per-element indirect destination stores.
+        axis, index = indexed[0]
+        if accumulate or axis == 0 or index.ndim != 1:
+            return None
     try:
         index_shape = torch.broadcast_shapes(*(index.shape for _, index in indexed))
     except RuntimeError:
@@ -641,8 +973,16 @@ def _row_index_put_forward(
     inp, indices, values, accumulate, *, inplace=False, fp32_accumulate=False
 ):
     from .index_add import _assert_index_in_bounds, index_add, index_add_
-    from .index_copy_ import index_copy, index_copy_
+    from .index_copy_ import (
+        _index_copy__generic,
+        _index_copy_generic,
+        index_copy,
+        index_copy_,
+    )
 
+    direct_copy = not accumulate and _aligned_row_update(
+        inp, indices, values, accumulate
+    )
     # Reuse the existing index-put metadata and broadcast contract, then the
     # established backend row copy/add operations.
     if inplace:
@@ -670,16 +1010,84 @@ def _row_index_put_forward(
     # The index-copy device path masks invalid positions. Preserve eager
     # index-put validation by reusing the backend bounds check before writing.
     _assert_index_in_bounds(rows, inp.size(0))
+    if direct_copy:
+        # Public index_copy may independently choose the same padded
+        # GatherScatterView. Call its established ordinary row provider.
+        return (_index_copy__generic if inplace else _index_copy_generic)(
+            inp, 0, rows, values
+        )
+    if _tensorview_complete_tiles(
+        math.prod(inp.shape[1:]), inp.element_size(), rows.numel(), False
+    ):
+        return (index_copy_ if inplace else index_copy)(inp, 0, rows, values)
+    return _row_copy_without_padded_tile(inp, rows, values, inplace)
+
+
+def _row_copy_without_padded_tile(inp, rows, values, inplace):
+    from .index_copy_ import index_copy_, index_copy_ascend_row_kernel
+
+    # A sub-granule or unaligned row cannot be written by several neighboring
+    # programs concurrently. Use the existing row-loop kernel with a single
+    # owner for a ragged suffix; retain any prefix of complete TensorView
+    # tiles. The ordinary row kernel masks every column and row index.
+    out = inp if inplace else inp.clone()
+    work = out if out.is_contiguous() else out.contiguous()
+    width = math.prod(work.shape[1:])
+    count = rows.numel()
+    prefix = 0
+    if width == next_pow2(width) and tile_fits_ub(width * work.element_size(), 1):
+        block_t = tile_rows_for_ub(width * work.element_size(), 1, TV_BLOCK_T)
+        prefix = count // block_t * block_t
+    if prefix:
+        index_copy_(work, 0, rows[:prefix], values[:prefix])
+    if prefix < count:
+        tail_rows = rows[prefix:].contiguous()
+        tail_values = values[prefix:].contiguous()
+        with torch_device_fn.device(work.device):
+            index_copy_ascend_row_kernel[(1, 1)](
+                work,
+                tail_values,
+                tail_rows,
+                work.size(0),
+                count - prefix,
+                width,
+                count - prefix,
+                BLOCK_SIZE=256,
+            )
+    if work is not out:
+        from flag_gems import copy_
+
+        copy_(out, work)
+    return out
+
+
+def _mixed_pair_overwrite_eligible(inp, indices, values, accumulate):
+    from .index_put_mixed import mixed_pair_overwrite_eligible
+
+    return mixed_pair_overwrite_eligible(inp, indices, values, accumulate)
+
+
+def _mixed_pair_overwrite(inp, indices, values, *, inplace=False):
+    from .index_put_mixed import mixed_pair_overwrite
+
     if inplace:
-        return index_copy_(inp, 0, rows, values)
-    return index_copy(inp, 0, rows, values)
+        _check_index_put_write_operands(inp, indices, values)
+    return mixed_pair_overwrite(inp, indices, values, inplace=inplace)
 
 
 def _index_put_grad_forward(inp, indices, values, accumulate):
+    if _mixed_pair_overwrite_eligible(inp, indices, values, accumulate):
+        return _mixed_pair_overwrite(inp, indices, values)
+    if _full_mask_accumulate_eligible(inp, indices, values, accumulate):
+        return _full_mask_accumulate(inp, indices, values)
+    if _point_accumulate_eligible(inp, indices, values, accumulate):
+        return _point_accumulate(inp, indices, values)
+    if _narrow_row_accumulate_eligible(inp, indices, values, accumulate):
+        return _narrow_row_accumulate(inp, indices, values)
     if _expanded_short_row_update_eligible(inp, indices, values):
         return _expanded_short_row_update(inp, indices, values, accumulate)
-    axes = _dense_scalar_axes(inp, indices, values, accumulate) if accumulate else None
-    if axes is not None:
+    axes = _dense_scalar_axes(inp, indices, values, accumulate)
+    if axes is not None and (accumulate or len(axes) == 1):
         return _dense_scalar_axes_update(
             inp, indices, values, axes, accumulate=accumulate
         )
@@ -707,6 +1115,14 @@ def index_put(inp, indices, values, accumulate=False):
         return VendorIndexPutImplBackwardFunction.apply(
             inp, indices, values, accumulate, _index_put_grad_forward
         )
+    if _mixed_pair_overwrite_eligible(inp, indices, values, accumulate):
+        return _mixed_pair_overwrite(inp, indices, values)
+    if _full_mask_accumulate_eligible(inp, indices, values, accumulate):
+        return _full_mask_accumulate(inp, indices, values)
+    if _point_accumulate_eligible(inp, indices, values, accumulate):
+        return _point_accumulate(inp, indices, values)
+    if _narrow_row_accumulate_eligible(inp, indices, values, accumulate):
+        return _narrow_row_accumulate(inp, indices, values)
     if _expanded_short_row_update_eligible(inp, indices, values):
         return _expanded_short_row_update(inp, indices, values, accumulate)
     axes = _dense_scalar_axes(inp, indices, values, accumulate)
@@ -729,6 +1145,14 @@ def index_put_(inp, indices, values, accumulate=False):
     indices = list(indices)
     if _expanded_input(inp):
         raise RuntimeError("index_put destination has internal overlap")
+    if _mixed_pair_overwrite_eligible(inp, indices, values, accumulate):
+        return _mixed_pair_overwrite(inp, indices, values, inplace=True)
+    if _full_mask_accumulate_eligible(inp, indices, values, accumulate):
+        return _full_mask_accumulate(inp, indices, values, inplace=True)
+    if _point_accumulate_eligible(inp, indices, values, accumulate):
+        return _point_accumulate(inp, indices, values, inplace=True)
+    if _narrow_row_accumulate_eligible(inp, indices, values, accumulate):
+        return _narrow_row_accumulate(inp, indices, values, inplace=True)
     axes = _dense_scalar_axes(inp, indices, values, accumulate)
     if axes is not None:
         return _dense_scalar_axes_update(
