@@ -154,6 +154,10 @@ from .conv_tbc import conv_tbc, conv_tbc_out
 from .conv_transpose3d import conv_transpose3d
 from .convolution import convolution
 from .convolution_backward import convolution_backward, convolution_backward_out
+from .convolution_backward_overrideable import (
+    convolution_backward_overrideable,
+    convolution_backward_overrideable_out,
+)
 from .convolution_overrideable import (
     convolution_overrideable,
     convolution_overrideable_out,
@@ -856,6 +860,8 @@ __all__ = [
     "convolution",
     "convolution_backward",
     "convolution_backward_out",
+    "convolution_backward_overrideable",
+    "convolution_backward_overrideable_out",
     "convolution_overrideable",
     "convolution_overrideable_out",
     "copy",
