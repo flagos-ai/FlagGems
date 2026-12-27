@@ -529,6 +529,20 @@ def _amin_strided_config(inp, J, K):
     return block_j, block_k, even_k, even_j, num_jt
 
 
+def _amin_backward_strided_config(inp, J, K):
+    # Backward tie-count keeps only a [BLOCK_J] int32 accumulator, so a wider
+    # BLOCK_K tile fits in DSM and halves the loop trip count.
+    esize = inp.element_size()
+    block_j = min(triton.next_power_of_2(J), 512)
+    block_k = 128
+    while block_k > 8 and block_k * block_j * esize * 2 > 2 * AMIN_DSM_BUDGET:
+        block_k //= 2
+    even_k = K % block_k == 0
+    even_j = J % block_j == 0
+    num_jt = triton.cdiv(J, block_j)
+    return block_j, block_k, even_k, even_j, num_jt
+
+
 def _amin_strided_launch(inp, out, I, K, J):  # noqa: E741
     # Grid-stride launch: at most AMIN_STRIDED_GRID programs, each walking
     # whole (i, j-tile) slabs.  Measured (1024,1024,512) bf16: 566us with
@@ -666,6 +680,8 @@ AMIN_BACKWARD_FULL_GRID = 48
 # (long rows would need an oversized tile and fall back to the loop kernel).
 AMIN_BWD_ONEPASS_BYTES = 64 * 1024
 AMIN_BWD_ONEPASS_MAX_N = 8192
+AMIN_BWD_ROWS_GRID = 48
+AMIN_BWD_STRIDED_GRID = 48
 
 
 @libentry()
@@ -765,8 +781,7 @@ def amin_backward_row1_kernel(
         valid = count > 0
         scaled = grad / tl.where(valid, count, 1).to(tl.float32)
         scaled = tl.where(valid, scaled, float("nan"))
-        res = tl.where(hit, scaled[:, None], 0.0)
-        res = tl.where(valid[:, None], res, float("nan"))
+        res = hit.to(tl.float32) * scaled[:, None]
         if EVEN_M and EVEN_N:
             tl.store(grad_input + rows[:, None] * N + cols[None, :], res)
         else:
@@ -800,9 +815,9 @@ def amin_backward_strided_kernel(
         col_mask = cols < J
         out_off = pi * J + cols
         minimum = tl.load(output + out_off, mask=col_mask, other=0.0)
-        grad = tl.load(grad_output + out_off, mask=col_mask, other=0.0).to(tl.float32)
+        grad = tl.load(grad_output + out_off, mask=col_mask, other=0.0)
         base = pi * (K * J)
-        count_acc = tl.zeros([BLOCK_K, BLOCK_J], dtype=tl.int32)
+        count = tl.zeros([BLOCK_J], dtype=tl.int32)
         for off in range(0, K, BLOCK_K):
             rows = off + tl.arange(0, BLOCK_K)
             ptrs = inp + base + rows[:, None] * J + cols[None, :]
@@ -813,24 +828,22 @@ def amin_backward_strided_kernel(
                 mask = (rows < K)[:, None] & col_mask[None, :]
                 value = tl.load(ptrs, mask=mask, other=0.0)
                 hit = (value == minimum[None, :]) & mask
-            count_acc += hit.to(tl.int32)
-        count = tl.sum(count_acc, axis=0)
+            count += tl.sum(hit.to(tl.int32), axis=0)
         valid = count > 0
-        scaled = grad / tl.where(valid, count, 1).to(tl.float32)
-        scaled = tl.where(valid, scaled, float("nan"))
+        scaled = grad.to(tl.float32) / tl.where(valid, count, 1).to(tl.float32)
+        scaled = tl.where(valid, scaled, float("nan")).to(grad.dtype)
         for off in range(0, K, BLOCK_K):
             rows = off + tl.arange(0, BLOCK_K)
             ptrs = inp + base + rows[:, None] * J + cols[None, :]
             if EVEN_K and EVEN_J:
                 value = tl.load(ptrs)
-                res = tl.where(value == minimum[None, :], scaled[None, :], 0.0)
-                res = tl.where(valid[None, :], res, float("nan"))
+                # NaN scaled propagates through hit*scaled for an empty count column.
+                res = (value == minimum[None, :]).to(grad.dtype) * scaled[None, :]
                 tl.store(grad_input + base + rows[:, None] * J + cols[None, :], res)
             else:
                 mask = (rows < K)[:, None] & col_mask[None, :]
                 value = tl.load(ptrs, mask=mask, other=0.0)
-                res = tl.where(value == minimum[None, :], scaled[None, :], 0.0)
-                res = tl.where(valid[None, :], res, float("nan"))
+                res = (value == minimum[None, :]).to(grad.dtype) * scaled[None, :]
                 tl.store(
                     grad_input + base + rows[:, None] * J + cols[None, :],
                     res,
@@ -935,7 +948,7 @@ def _amin_backward_layout(inp, dim):
 
 def _amin_backward_full(grad_output, inp, output):
     N = inp.numel()
-    block = max(1024, 32768 // inp.element_size())
+    block = 4096
     grid = min(AMIN_BACKWARD_FULL_GRID, max(1, triton.cdiv(N, block)))
     block_g = triton.next_power_of_2(grid)
     count_part = torch.empty((grid,), dtype=torch.int32, device=inp.device)
@@ -982,6 +995,8 @@ def _amin_backward_rows_onepass_config(inp, M, N):
     esize = inp.element_size()
     block_n = triton.next_power_of_2(N)
     max_bm = max(1, AMIN_BWD_ONEPASS_BYTES // (block_n * esize))
+    if esize == 4:
+        max_bm = min(max_bm * 2, 8)
     block_m = min(triton.next_power_of_2(M), max_bm, 16)
     while triton.cdiv(M, block_m) < 24 and block_m > 1:
         block_m //= 2
@@ -992,7 +1007,7 @@ def _amin_backward_rows(grad_output, inp, output, M, N):
     grad_input = torch.empty_like(inp)
     if N <= AMIN_BWD_ONEPASS_MAX_N:
         block_m, block_n, even_m, even_n = _amin_backward_rows_onepass_config(inp, M, N)
-        grid = (min(triton.cdiv(M, block_m), 65535),)
+        grid = (min(triton.cdiv(M, block_m), AMIN_BWD_ROWS_GRID),)
         # num_warps=4 with BLOCK_M=4 raises a KMD Sip exception on gcu400.
         num_warps = 2 if block_m == 4 else 4
         with torch_device_fn.device(inp.device):
@@ -1011,7 +1026,7 @@ def _amin_backward_rows(grad_output, inp, output, M, N):
             )
         return grad_input
     block_m, block_n, even_m, even_n, num_warps = _amin_backward_rows_config(inp, M, N)
-    grid = (min(triton.cdiv(M, block_m), 65535),)
+    grid = (min(triton.cdiv(M, block_m), AMIN_BWD_ROWS_GRID),)
     with torch_device_fn.device(inp.device):
         amin_backward_row_kernel[grid](
             grad_output,
@@ -1030,9 +1045,10 @@ def _amin_backward_rows(grad_output, inp, output, M, N):
 
 
 def _amin_backward_strided(grad_output, inp, output, I, K, J):  # noqa: E741
-    block_j, block_k, even_k, even_j, num_jt = _amin_strided_config(inp, J, K)
+    block_j, block_k, even_k, even_j, num_jt = _amin_backward_strided_config(inp, J, K)
     total = I * num_jt
-    grid = (min(total, AMIN_STRIDED_GRID),)
+    grid = (min(total, AMIN_BWD_STRIDED_GRID),)
+    num_warps = 4 if inp.element_size() == 4 else 2
     grad_input = torch.empty_like(inp)
     with torch_device_fn.device(inp.device):
         amin_backward_strided_kernel[grid](
@@ -1048,7 +1064,7 @@ def _amin_backward_strided(grad_output, inp, output, I, K, J):  # noqa: E741
             BLOCK_J=block_j,
             EVEN_K=even_k,
             EVEN_J=even_j,
-            num_warps=2,
+            num_warps=num_warps,
         )
     return grad_input
 

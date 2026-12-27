@@ -27,6 +27,7 @@ from .linalg_lu_factor import _check_linalg_lu_factor, _linalg_lu_factor
 from .lu_unpack import lu_unpack
 
 logger = logging.getLogger(__name__)
+LinalgLUResult = namedtuple("LinalgLUResult", ["P", "L", "U"])
 
 # torch.linalg.lu returns torch.return_types.linalg_lu, whose fields are
 # addressable as .P / .L / .U; the tests and callers rely on that interface.
