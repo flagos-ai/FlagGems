@@ -168,6 +168,7 @@ from .diagonal_copy import diagonal_copy
 from .diagonal_scatter import diagonal_scatter
 from .diff import diff
 from .dist import dist
+from .div_backward import div_backward
 from .divide import divide
 from .dot import dot
 from .dropout_ import dropout_
@@ -814,6 +815,7 @@ __all__ = [
     "diagonal_scatter",
     "diff",
     "dist",
+    "div_backward",
     "divide",
     "dot",
     "dropout_",
