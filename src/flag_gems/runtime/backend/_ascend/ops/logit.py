@@ -22,6 +22,27 @@ import triton.language as tl
 logger = logging.getLogger(__name__)
 
 
+try:
+    from triton.runtime import driver as _triton_driver
+except Exception:
+    _triton_driver = None
+
+
+def num_vectorcore():
+    if _triton_driver is None:
+        return 20
+    try:
+        props = _triton_driver.active.utils.get_device_properties(
+            torch.npu.current_device()
+        )
+        for k in ("num_vectorcore", "num_vector_core"):
+            if k in props:
+                return int(props[k])
+    except Exception:
+        pass
+    return 20
+
+
 @triton.jit
 def _logit_ascend_kernel(
     x_ptr,
@@ -64,8 +85,6 @@ def _check_input(input, eps):
 
 
 def _launch(x, out, eps):
-    from ._fast_pointwise import num_vectorcore
-
     x_contig = x.contiguous()
     n = x_contig.numel()
     if n == 0:
