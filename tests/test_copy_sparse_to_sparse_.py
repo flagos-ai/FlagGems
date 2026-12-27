@@ -306,3 +306,26 @@ def test_copy_sparse_to_sparse_int_and_bool_odd(dtype):
     assert res.is_coalesced() == ref.is_coalesced()
     utils.gems_assert_equal(res._indices(), ref._indices())
     utils.gems_assert_equal(res._values(), ref._values())
+
+
+@pytest.mark.copy_sparse_to_sparse_
+def test_copy_sparse_to_sparse_nonempty_dimensionality_mismatch_unchanged():
+    dst = torch.sparse_coo_tensor(
+        torch.tensor([[0], [0]], device=flag_gems.device),
+        torch.tensor([1.0], device=flag_gems.device),
+        (2, 2),
+    )
+    src = torch.sparse_coo_tensor(
+        torch.tensor([[0]], device=flag_gems.device),
+        torch.tensor([9.0], device=flag_gems.device),
+        (2,),
+    )
+    old_shape = tuple(dst.shape)
+    old_idx = dst._indices().clone()
+    old_val = dst._values().clone()
+    with pytest.raises(RuntimeError, match="sparse and dense dimensions"):
+        flag_gems.copy_sparse_to_sparse_(dst, src)
+    assert tuple(dst.shape) == old_shape
+    assert dst._nnz() == 1
+    assert torch.equal(dst._indices(), old_idx)
+    assert torch.equal(dst._values(), old_val)
