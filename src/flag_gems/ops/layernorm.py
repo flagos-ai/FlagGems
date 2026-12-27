@@ -369,10 +369,11 @@ def _native_layer_norm_native_layer_norm_layer_norm_backward(
         _zero_affine_grads(grads[1], grads[2], N)
         return grads
     M = input.numel() // N
-    # The fused backward keeps several FP32 intermediates for the entire tile.
-    # Bound its live elements on Ascend 910B; larger tiles use the existing
-    # row/affine reductions which stream bounded subsets of the input.
-    small_tile_limit = 4096 if runtime.device.vendor_name == "ascend" else 16384
+    is_ascend = runtime.device.vendor_name == "ascend"
+    # The fused backward keeps ~6 FP32 2-D tiles plus 1-D mean/rstd/weight live
+    # in UB; cap Ascend to 2048 elements so larger tiles use the streaming
+    # row/affine reductions well within Ascend 910B's 192 KiB UB.
+    small_tile_limit = 2048 if is_ascend else 16384
     if (
         M > 0
         and triton.next_power_of_2(M) * triton.next_power_of_2(N) <= small_tile_limit
@@ -407,6 +408,12 @@ def _native_layer_norm_native_layer_norm_layer_norm_backward(
     if output_mask[0]:
         in_grad = torch.empty_like(input, memory_format=torch.contiguous_format)
         if M > 0:
+            # Cap single-pass width on Ascend so wide rows (e.g. N=4097) stream
+            # in 256-column chunks within the 192 KiB unified buffer.
+            max_dx_col = 512 if is_ascend else 8192
+            dx_tile_elements = 2048 if is_ascend else 4096
+            dx_block_col = triton.next_power_of_2(N) if N <= max_dx_col else 256
+            dx_block_row = min(4, max(1, dx_tile_elements // dx_block_col))
             grid = lambda meta: (triton.cdiv(M, meta["BLOCK_ROW_SIZE"]), 1, 1)
             _layer_norm_backward_dx_kernel[grid](
                 grad_out,
@@ -425,14 +432,8 @@ def _native_layer_norm_native_layer_norm_layer_norm_backward(
                 stride_mean,
                 stride_rstd,
                 # Keep each tile bounded while processing several short rows.
-                BLOCK_ROW_SIZE=min(
-                    4, max(1, 4096 // (triton.next_power_of_2(N) if N <= 8192 else 256))
-                ),
-                BLOCK_COL_SIZE=(
-                    min(triton.next_power_of_2(N), 4096)
-                    if N <= 8192 and runtime.device.vendor_name == "ascend"
-                    else (triton.next_power_of_2(N) if N <= 8192 else 256)
-                ),
+                BLOCK_ROW_SIZE=dx_block_row,
+                BLOCK_COL_SIZE=dx_block_col,
                 HAS_WEIGHT=weight is not None,
             )
     if not output_mask[1] and (not output_mask[2]):
@@ -470,7 +471,7 @@ def _native_layer_norm_native_layer_norm_layer_norm_backward(
                 stride_mean,
                 stride_rstd,
                 # The 32x32 reduction exceeds the Ascend 910B unified buffer.
-                BLOCK_ROW_SIZE=8 if runtime.device.vendor_name == "ascend" else 32,
+                BLOCK_ROW_SIZE=8 if is_ascend else 32,
                 BLOCK_COL_SIZE=32,
                 HAS_DW=weight_grad is not None,
                 HAS_DB=bias_grad is not None,
