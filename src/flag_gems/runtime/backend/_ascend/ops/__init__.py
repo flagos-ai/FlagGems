@@ -483,6 +483,7 @@ from .negative_ import negative_
 from .nested_view_from_jagged_copy import nested_view_from_jagged_copy
 from .new_full import new_full
 from .new_ones import new_ones
+from .new_zeros import new_zeros
 from .nll_loss2d import nll_loss2d
 from .nonzero import nonzero
 from .nonzero_numpy import nonzero_numpy
@@ -1145,6 +1146,7 @@ __all__ = [
     "nested_view_from_jagged_copy",
     "new_full",
     "new_ones",
+    "new_zeros",
     "nll_loss2d",
     "nonzero",
     "nonzero_numpy",
