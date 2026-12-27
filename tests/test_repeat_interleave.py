@@ -188,3 +188,194 @@ def test_repeat_interleave_zero_counts_public(counts):
             inp.to(flag_gems.device), repeats.to(flag_gems.device), 0, output_size=total
         )
     utils.gems_assert_equal(actual.cpu(), expected)
+
+
+@pytest.mark.repeat_interleave
+@pytest.mark.parametrize("dim", [0, -1])
+@pytest.mark.parametrize("kind", ["int", "scalar", "vector"])
+@pytest.mark.parametrize("output_size", [None, 2])
+def test_repeat_interleave_scalar_explicit_dim(dim, kind, output_size, monkeypatch):
+    import importlib
+
+    common = importlib.import_module("flag_gems.ops.repeat_interleave")
+    inp = torch.tensor(7.0)
+    counts = {"int": 2, "scalar": torch.tensor(2), "vector": torch.tensor([2])}[kind]
+    with pytest.raises(IndexError):
+        torch.repeat_interleave(inp, counts, dim, output_size=output_size)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail(
+            "scalar dimension must be checked before building a prefix or launching"
+        )
+
+    monkeypatch.setattr(common, "_prefix", unexpected)
+    monkeypatch.setattr(common, "_launch", unexpected)
+    operator = (
+        common.repeat_interleave_self_int
+        if kind == "int"
+        else common.repeat_interleave_self_tensor
+    )
+    with pytest.raises(IndexError):
+        operator(inp, counts, dim, output_size=output_size)
+
+
+@pytest.mark.repeat_interleave
+@pytest.mark.parametrize("kind", ["int", "scalar", "vector"])
+@pytest.mark.parametrize("count", [0, 2])
+def test_repeat_interleave_scalar_flatten(kind, count):
+    data = torch.tensor([-5.0, 7.0])
+    inp = data.to(flag_gems.device)[1]
+    counts = {
+        "int": count,
+        "scalar": torch.tensor(count),
+        "vector": torch.tensor([count]),
+    }[kind]
+    expected = torch.repeat_interleave(data[1], counts, output_size=count)
+    if kind == "int":
+        actual = flag_gems.repeat_interleave_self_int(inp, count, output_size=count)
+    else:
+        actual = flag_gems.repeat_interleave_self_tensor(
+            inp, counts.to(inp.device), output_size=count
+        )
+    utils.gems_assert_equal(actual.cpu(), expected)
+    utils.gems_assert_equal(inp.cpu(), data[1])
+
+
+@pytest.mark.repeat_interleave_self_int
+@pytest.mark.repeat_interleave_self_tensor
+@pytest.mark.parametrize("dim", [None, 0, -1])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_repeat_interleave_negative_view(dim, transpose):
+    data = torch.arange(1, 14, dtype=torch.float32)
+    storage = data.to(flag_gems.device)
+    src = storage[1:].reshape(3, 4)
+    host = data[1:].reshape(3, 4)
+    if transpose:
+        src, host = src.T, host.T
+    x = torch._neg_view(src)
+    assert x.is_neg()
+    size = host.numel() if dim is None else host.shape[dim]
+    counts = torch.arange(size, dtype=torch.int64) % 3 + 1
+    total = int(counts.sum())
+    expected = torch.repeat_interleave(-host, counts, dim, output_size=total)
+    actual = flag_gems.repeat_interleave_self_tensor(
+        x, counts.to(x.device), dim, output_size=total
+    )
+    utils.gems_assert_equal(actual.cpu(), expected)
+    uniform = flag_gems.repeat_interleave_self_int(x, 2, dim)
+    utils.gems_assert_equal(uniform.cpu(), torch.repeat_interleave(-host, 2, dim))
+    assert x.is_neg()
+    utils.gems_assert_equal(storage.cpu(), data)
+
+
+@pytest.mark.repeat_interleave
+def test_repeat_interleave_host_size_checks(monkeypatch):
+    import importlib
+
+    common = importlib.import_module("flag_gems.ops.repeat_interleave")
+    x = torch.empty(2, 3, dtype=torch.float64)
+    counts = torch.ones(2, dtype=torch.int64)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid size must be rejected before any device work")
+
+    monkeypatch.setattr(common, "_prefix", unexpected)
+    monkeypatch.setattr(common, "_launch", unexpected)
+    for factor in (-1, 2**62, 2**61, 2**58):
+        with pytest.raises(RuntimeError, match="non-negative|overflow"):
+            common.repeat_interleave_self_int(x, factor, 0)
+    with pytest.raises(RuntimeError, match="dimension overflow"):
+        common.repeat_interleave_self_int(x[:, :0], 2**62, 0)
+    with pytest.raises(RuntimeError, match="storage size overflow"):
+        common.repeat_interleave_self_tensor(x, counts, 0, output_size=2**59)
+    with pytest.raises(RuntimeError, match="storage size overflow"):
+        common.repeat_interleave_tensor(counts, output_size=2**60)
+
+
+@pytest.mark.repeat_interleave
+@pytest.mark.repeat_interleave_self_tensor
+@pytest.mark.repeat_interleave_tensor
+@pytest.mark.parametrize("length", [255, 256, 257])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_repeat_interleave_strided_negative_counts(length, dtype):
+    counts = torch.arange(length, dtype=dtype) % 4
+    total = int(counts.sum())
+    backing = torch.stack((counts, -counts), dim=1).to(flag_gems.device)
+    repeats = backing[:, 1]._neg_view()
+    assert repeats.is_neg() and not repeats.is_contiguous()
+    host = torch.arange(2 * length, dtype=torch.float32).view(length, 2).T
+    inp = host.to(flag_gems.device)
+    for output_size in (None, total):
+        idx = flag_gems.repeat_interleave_tensor(repeats, output_size=output_size)
+        expected = torch.repeat_interleave(counts, output_size=output_size)
+        assert idx.dtype == expected.dtype and idx.device == repeats.device
+        utils.gems_assert_equal(idx.cpu(), expected)
+        result = flag_gems.repeat_interleave_self_tensor(
+            inp, repeats, -1, output_size=output_size
+        )
+        gold = torch.repeat_interleave(host, counts, -1, output_size=output_size)
+        assert result.dtype == inp.dtype and result.device == inp.device
+        utils.gems_assert_equal(result.cpu(), gold)
+    assert repeats.is_neg()
+    utils.gems_assert_equal(backing.cpu(), torch.stack((counts, -counts), dim=1))
+
+
+@pytest.mark.repeat_interleave_tensor
+@pytest.mark.repeat_interleave_self_tensor
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_repeat_interleave_multi_tile_counts(dtype):
+    # A correct total can conceal an incorrect carry on the first tile.
+    counts = ((torch.arange(51201) * 13 + 19) % 30).to(dtype)
+    expected = torch.repeat_interleave(counts)
+    device_counts = counts.to(flag_gems.device)
+    indices = flag_gems.repeat_interleave_tensor(device_counts)
+    utils.gems_assert_equal(indices.cpu(), expected)
+    data = torch.arange(counts.numel(), dtype=torch.float32)
+    out = flag_gems.repeat_interleave_self_tensor(
+        data.to(flag_gems.device), device_counts, 0, output_size=expected.numel()
+    )
+    utils.gems_assert_equal(out.cpu(), torch.repeat_interleave(data, counts))
+
+
+@pytest.mark.repeat_interleave_tensor
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("n", [1, 17, 255, 256, 257])
+def test_repeat_interleave_short_spans(n, dtype):
+    for total in (0, n * 32 - 1, n * 32, n * 32 + 1):
+        # A single long run spanning the allocation threshold, surrounded
+        # by zeros. The input has a nonzero storage offset and stride two.
+        counts = torch.zeros((n, 2), dtype=dtype)
+        counts[n // 2, 1] = total
+        device_counts = counts.to(flag_gems.device)[:, 1]
+        actual = flag_gems.repeat_interleave_tensor(device_counts)
+        expected = torch.repeat_interleave(counts[:, 1])
+        assert actual.is_contiguous() and actual.storage_offset() == 0
+        assert actual.dtype == dtype and actual.device == device_counts.device
+        assert actual.shape == expected.shape
+        utils.gems_assert_equal(actual.cpu(), expected)
+        utils.gems_assert_equal(device_counts.cpu(), counts[:, 1])
+
+
+@pytest.mark.repeat_interleave_self_tensor
+@pytest.mark.parametrize("n", [1, 16, 31, 32, 33])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_repeat_interleave_wide_slices(n, dtype):
+    # Repeated inclusive totals, offset counts and a masked final channel tile.
+    counts = torch.zeros((n, 2), dtype=dtype)
+    counts[::3, 1] = 2
+    counts[-1, 1] = 3
+    device_counts = counts.to(flag_gems.device)[:, 1]
+    for width, offset in ((256, 0), (1025, 0), (2048, 1)):
+        storage = torch.arange(n * width + offset, dtype=torch.int32)
+        data = storage[offset:].view(n, width)
+        expected = torch.repeat_interleave(data, counts[:, 1], 0)
+        inp = storage.to(flag_gems.device)[offset:].view(n, width)
+        assert inp.storage_offset() == offset
+        for size in (None, expected.shape[0]):
+            result = flag_gems.repeat_interleave_self_tensor(
+                inp, device_counts, 0, output_size=size
+            )
+            assert result.dtype == data.dtype and result.device == inp.device
+            assert result.shape == expected.shape and result.is_contiguous()
+            utils.gems_assert_equal(result.cpu(), expected)
+            utils.gems_assert_equal(device_counts.cpu(), counts[:, 1])

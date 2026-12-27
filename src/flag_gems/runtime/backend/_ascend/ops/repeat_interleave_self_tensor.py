@@ -235,6 +235,14 @@ def _rep_gather_kernel(
 
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
     logger.debug("GEMS_ASCEND REPEAT_INTERLEAVE_SELF_TENSOR")
+    from flag_gems.ops.repeat_interleave import _check_output
+
+    if output_size is not None:
+        _check_output(inp, dim, output_size)
+    if inp.is_neg():
+        inp = inp.resolve_neg()
+    if torch.is_tensor(repeats) and repeats.is_neg():
+        repeats = repeats.resolve_neg()
     ndim = inp.dim()
     if dim is None:
         src = inp.view(-1) if inp.is_contiguous() else inp.reshape(-1)
@@ -309,6 +317,7 @@ def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
     if output_size is not None:
         MS = int(output_size)
 
+    _check_output(inp, dim, MS)
     out_shape = list(shape)
     out_shape[d] = MS
     out = torch.empty(out_shape, dtype=inp.dtype, device=dev)

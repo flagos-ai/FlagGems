@@ -33,6 +33,7 @@ from flag_gems.ops.mm import mm_out as _generic_mm_out
 from flag_gems.ops.mv import mv as _generic_mv
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
+from flag_gems.utils.gemm_contract import matrix_contract
 
 from .gemm_utils import (
     _AIU_LOAD_B,
@@ -2816,6 +2817,7 @@ def _dispatch_ppu_mm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor):
     return _dispatch_ppu_gemm(a, b, out)
 
 
+@matrix_contract(2)
 def mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     logger.debug("GEMS_THEAD MM")
     if not (
@@ -2829,6 +2831,7 @@ def mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return _generic_mm(a, b)
 
 
+@matrix_contract(2, out=True, contiguous_out=True)
 def mm_out(a: torch.Tensor, b: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
     logger.debug("GEMS_THEAD MM_OUT")
     if _output_overlaps_inputs(out, a, b) and _can_use_ppu_mm(a, b, out):

@@ -107,6 +107,9 @@ def _repeat_interleave_self_int_impl(inp, repeats, dim=None, *, output_size=None
 
 
 def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
+    from flag_gems.ops.repeat_interleave import _uniform_input
+
+    inp, repeats = _uniform_input(inp, repeats, dim)
     logger.debug("GEMS_TSINGMICRO REPEAT_INTERLEAVE_SELF_INT")
     out_numel = _compute_output_numel(inp.shape, repeats, dim)
     precision_token = set_precision_mode("1") if out_numel > 2**24 else None

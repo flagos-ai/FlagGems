@@ -141,6 +141,9 @@ def repeat_interleave_fanout_kernel(
 
 
 def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
+    from flag_gems.ops.repeat_interleave import _uniform_input
+
+    inp, repeats = _uniform_input(inp, repeats, dim)
     logger.debug("GEMS_ENFLAME_GCU400 REPEAT_INTERLEAVE_SELF_INT")
     if dim is None:
         inp = inp.contiguous().flatten()
