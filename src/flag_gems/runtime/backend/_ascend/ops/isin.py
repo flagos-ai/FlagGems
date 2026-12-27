@@ -282,6 +282,29 @@ def isin_by_search(
     return out.view_as(in0)
 
 
+def _isin_scalar_comparison(scalar, tensor, invert, scalar_is_first):
+    """Scalar-vs-tensor isin without sorting the tensor.
+
+    ``isin_by_search`` sorts the whole ``in1`` tensor, which dominates runtime
+    for scalar queries (tens of ms for a 512K tensor vs 0.1 ms for the native
+    op).  A scalar membership query is one elementwise compare plus a
+    reduction, so reuse the pointwise ``eq``/``ne`` kernels and gems
+    ``any``/``all``.  ``isin(scalar, tensor)`` returns a 0-dim bool, while
+    ``isin(tensor, scalar)`` returns a tensor of the input's shape.
+    """
+    from flag_gems.ops.all import all as gems_all
+    from flag_gems.ops.any import any as gems_any
+    from flag_gems.ops.eq import eq as gems_eq
+    from flag_gems.ops.ne import ne as gems_ne
+
+    scalar_tensor = torch.tensor(scalar, device=tensor.device)
+    compared = (gems_ne if invert else gems_eq)(tensor, scalar_tensor)
+    if not scalar_is_first:
+        return compared
+    reduced = (gems_all if invert else gems_any)(compared)
+    return reduced.reshape(())
+
+
 def isin(
     in0,
     in1,
@@ -290,14 +313,24 @@ def isin(
     invert: bool = False,
 ) -> torch.Tensor:
     logger.debug("GEMS_ASCEND ISIN")
+    scalar_side = None
     if not torch.is_tensor(in0):
         assert torch.is_tensor(in1)
+        scalar_side = ("in0", in0, in1)
         in0 = torch.tensor(in0, device=in1.device)
     elif not torch.is_tensor(in1):
         assert torch.is_tensor(in0)
+        scalar_side = ("in1", in1, in0)
         in1 = torch.tensor(in1, device=in0.device)
     if in0.numel() == 0 or in1.numel() == 0:
         return torch.zeros_like(in0, dtype=torch.bool)
+    if (
+        scalar_side is not None
+        and max(in0.numel(), in1.numel()) > 12288
+        and max(in0.numel(), in1.numel()) <= 100000000
+    ):
+        side, scalar, tensor = scalar_side
+        return _isin_scalar_comparison(scalar, tensor, invert, side == "in0")
     elif in0.numel() <= 12288 and in1.numel() <= 12288:
         return isin_by_comparation(in0, in1, invert)
     elif in0.numel() > 100000000 or in1.numel() > 100000000:
