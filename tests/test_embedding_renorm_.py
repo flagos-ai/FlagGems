@@ -148,3 +148,28 @@ def test_embedding_renorm_edge_cases(case):
     assert res_out is inp
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
     utils.gems_assert_close(inp, ref_inp, dtype, equal_nan=True)
+
+
+@pytest.mark.embedding_renorm_
+def test_embedding_renorm_negative_indices_and_rejects_out_of_range():
+    inp = torch.arange(8, dtype=torch.float32, device=flag_gems.device).reshape(2, 4) + 1
+    indices = torch.tensor([-1, 0], dtype=torch.long, device=flag_gems.device)
+    ref = utils.to_reference(inp.clone(), True)
+    torch.ops.aten.embedding_renorm_(ref, utils.to_reference(indices), 1.0, 2.0)
+    result = flag_gems.embedding_renorm_(inp, indices, 1.0, 2.0)
+    utils.gems_assert_close(result, ref, torch.float32)
+
+    bad = torch.tensor([2], dtype=torch.long, device=flag_gems.device)
+    with pytest.raises((IndexError, RuntimeError), match="out of range"):
+        flag_gems.embedding_renorm_(inp, bad, 1.0, 2.0)
+
+
+@pytest.mark.embedding_renorm_
+def test_embedding_renorm_backward_autograd_bridge_threshold():
+    base = torch.randn((4, 8), dtype=torch.float32, device=flag_gems.device)
+    weight = (base * 1.5).requires_grad_()
+    indices = torch.tensor([0, 1, 3], dtype=torch.long, device=flag_gems.device)
+    out = flag_gems.embedding_renorm_(weight, indices, 1.0, 2.0)
+    assert "EmbeddingRenormFunction" in type(out.grad_fn).__name__
+    out.sum().backward()
+    assert weight.grad is not None

@@ -523,7 +523,7 @@ def _renorm_general_tle_kernel(
                                     )
 
 
-def embedding_renorm_(weight, indices, max_norm, norm_type):
+def _embedding_renorm_impl(weight, indices, max_norm, norm_type):
     """In-place renormalization of indexed rows of a 2D embedding weight matrix."""
     logger.debug("GEMS_ASCEND EMBEDDING_RENORM_")
     assert weight.dim() == 2, "embedding_renorm_ expects a 2D weight matrix"
@@ -534,6 +534,16 @@ def embedding_renorm_(weight, indices, max_norm, norm_type):
 
     if num_idx == 0 or num_embeddings == 0 or N == 0:
         return weight
+
+    # Match ATen indexing semantics before deduplication.  Negative indices
+    # wrap from the end, while values outside [-num_embeddings, num_embeddings)
+    # raise instead of being silently dropped by the marker kernel.
+    invalid = (flat_indices < -num_embeddings) | (flat_indices >= num_embeddings)
+    if bool(torch.any(invalid).item()):
+        raise IndexError("embedding_renorm_ index is out of range")
+    flat_indices = torch.where(
+        flat_indices < 0, flat_indices + num_embeddings, flat_indices
+    )
 
     max_norm_f = float(max_norm)
     norm_type_f = float(norm_type)
@@ -599,3 +609,34 @@ def embedding_renorm_(weight, indices, max_norm, norm_type):
             )
 
     return weight
+
+
+class _AscendEmbeddingRenormFunction(torch.autograd.Function):
+    """Preserve the differentiable bridge for in-place renormalization."""
+
+    @staticmethod
+    def forward(ctx, weight, indices, max_norm, norm_type):
+        # The backward VJP needs pre-mutation values.
+        ctx.save_for_backward(weight.clone(), indices)
+        ctx.max_norm = max_norm
+        ctx.norm_type = norm_type
+        return _embedding_renorm_impl(weight, indices, max_norm, norm_type)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None
+        from flag_gems.ops.embedding_renorm_backward import embedding_renorm_backward
+
+        weight, indices = ctx.saved_tensors
+        grad = embedding_renorm_backward(
+            grad_output, weight, indices, ctx.max_norm, ctx.norm_type
+        )
+        return grad, None, None, None
+
+
+def embedding_renorm_(weight, indices, max_norm, norm_type):
+    logger.debug("GEMS_ASCEND EMBEDDING_RENORM_")
+    if weight.requires_grad and torch.is_grad_enabled():
+        return _AscendEmbeddingRenormFunction.apply(weight, indices, max_norm, norm_type)
+    return _embedding_renorm_impl(weight, indices, max_norm, norm_type)
