@@ -45,8 +45,11 @@ def nonzero_kernel(
         offset = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offset < n_elements
         selected = tl.load(inp + offset, mask=mask, other=0) != 0
-        prefix = tl.load(prefix_sum + offset, mask=mask, other=0)
-        row = tl.maximum(prefix - 1, 0)
+        # The inclusive prefix is positive on every selected lane. Fill
+        # inactive lanes before subtracting so every row is in bounds and
+        # GCU300 pointer analysis never needs a vector maxsi.
+        prefix = tl.load(prefix_sum + offset, mask=selected, other=1)
+        row = prefix - 1
         idx_flat = offset
         for dim in range(ndim - 1, -1, -1):
             dim_size = tl.load(shape + dim)

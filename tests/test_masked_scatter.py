@@ -371,3 +371,27 @@ def test_masked_scatter_preserves_cpu_negative_dispatch():
         assert view.is_neg()
         utils.gems_assert_equal(base, -expected)
         utils.gems_assert_equal(torch.signbit(base), torch.signbit(-expected))
+
+
+@pytest.mark.masked_scatter
+@pytest.mark.masked_scatter_
+@pytest.mark.parametrize(
+    "left, right", [(False, False), (False, True), (True, False), (True, True)]
+)
+def test_masked_scatter_exact_source_pair(left, right):
+    # Cover every leading prefix, including a genuinely empty source.
+    data = torch.tensor([[-0.0, 2.0]], dtype=torch.float16)
+    mask = torch.tensor([[left, right]], dtype=torch.bool)
+    source = torch.arange(1, 1 + int(left) + int(right), dtype=data.dtype)
+    expected = torch.masked_scatter(data, mask, source)
+    inp = data.to(flag_gems.device, copy=True)
+    select = mask.to(flag_gems.device)
+    values = source.to(flag_gems.device)
+
+    out = flag_gems.masked_scatter(inp, select, values)
+    utils.gems_assert_equal(out.cpu(), expected)
+    utils.gems_assert_equal(inp.cpu(), data)
+    assert flag_gems.masked_scatter_(inp, select, values) is inp
+    utils.gems_assert_equal(inp.cpu(), expected)
+    for actual in (out, inp):
+        utils.gems_assert_equal(torch.signbit(actual.cpu()), torch.signbit(expected))

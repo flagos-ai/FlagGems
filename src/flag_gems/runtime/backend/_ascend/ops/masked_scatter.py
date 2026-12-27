@@ -41,7 +41,10 @@ def masked_scatter_single_pass_kernel(
     src_indices = tl.cumsum(mask_ints, axis=0) - 1
 
     active = block_mask & mask_val
-    src_val = tl.load(src_ptr + src_indices, mask=active)
+    # A leading false lane has prefix zero. Address a real element even
+    # on lanes that do not write. Empty sources never reach this kernel.
+    safe_idx = tl.where(active, src_indices, 0)
+    src_val = tl.load(src_ptr + safe_idx)
     tl.store(inp_ptr + offsets, src_val, mask=active)
 
 
@@ -86,7 +89,8 @@ def masked_scatter_kernel(
 
         advance += tl.sum(select_ints, axis=0)
 
-        src_val = tl.load(src_ptr + global_src_idx, mask=select_mask)
+        safe_idx = tl.where(select_mask, global_src_idx, 0)
+        src_val = tl.load(src_ptr + safe_idx)
         tl.store(inp_ptr + offset, src_val, mask=select_mask)
 
         offset += BLOCK_SIZE
@@ -99,7 +103,8 @@ def masked_scatter_kernel(
     global_src_idx = advance + block_cumsum
 
     active = block_mask & select_mask
-    src_val = tl.load(src_ptr + global_src_idx, mask=active)
+    safe_idx = tl.where(active, global_src_idx, 0)
+    src_val = tl.load(src_ptr + safe_idx)
     tl.store(inp_ptr + offset, src_val, mask=active)
 
 
@@ -139,7 +144,8 @@ def masked_scatter_strided_single_pass_kernel(
     src_indices = tl.cumsum(mask_ints, axis=0) - 1
 
     active = block_mask & mask_val
-    src_val = tl.load(src_ptr + src_indices, mask=active)
+    safe_idx = tl.where(active, src_indices, 0)
+    src_val = tl.load(src_ptr + safe_idx)
     dst_offsets = _linear_to_strided_offset(offsets, shape_ptr, stride_ptr, NDIM)
     tl.store(inp_ptr + dst_offsets, src_val, mask=active)
 
@@ -177,7 +183,8 @@ def masked_scatter_strided_kernel(
 
         advance += tl.sum(select_ints, axis=0)
 
-        src_val = tl.load(src_ptr + global_src_idx, mask=select_mask)
+        safe_idx = tl.where(select_mask, global_src_idx, 0)
+        src_val = tl.load(src_ptr + safe_idx)
         dst_offsets = _linear_to_strided_offset(offset, shape_ptr, stride_ptr, NDIM)
         tl.store(inp_ptr + dst_offsets, src_val, mask=select_mask)
 
@@ -191,7 +198,8 @@ def masked_scatter_strided_kernel(
     global_src_idx = advance + block_cumsum
 
     active = block_mask & select_mask
-    src_val = tl.load(src_ptr + global_src_idx, mask=active)
+    safe_idx = tl.where(active, global_src_idx, 0)
+    src_val = tl.load(src_ptr + safe_idx)
     dst_offsets = _linear_to_strided_offset(offset, shape_ptr, stride_ptr, NDIM)
     tl.store(inp_ptr + dst_offsets, src_val, mask=active)
 
@@ -274,42 +282,57 @@ def masked_scatter_impl(inp, mask, source, N, strided=False):
 
 def masked_scatter(inp, mask, source):
     logger.debug("GEMS_ASCEND MASKED_SCATTER")
+    from flag_gems.ops.masked_scatter import _validate
     from flag_gems.ops.masked_scatter import masked_scatter as common_scatter
+    from flag_gems.ops.resolve_neg import resolve_neg
 
-    return common_scatter(inp, mask, source)
+    shape = _validate(inp, mask, source)
+    with torch_device_fn.device(inp.device):
+        # The native Ascend scan reads block counts on the host and uses
+        # int32 linear offsets. Keep the device scan for graphs and wide inputs.
+        expanded = inp.expand(shape)
+        if expanded.numel() >= 2**31 or torch_device_fn.is_current_stream_capturing():
+            return common_scatter(inp, mask, source)
+        out = resolve_neg(expanded).clone(memory_format=torch.contiguous_format)
+        if not out.numel():
+            return out
+        return masked_scatter_impl(
+            out,
+            mask.expand(shape).contiguous(),
+            resolve_neg(source).contiguous(),
+            out.numel(),
+        )
 
 
 def masked_scatter_(inp, mask, source):
     logger.debug("GEMS_ASCEND MASKED_SCATTER_")
     from flag_gems.ops.masked_scatter import _validate
     from flag_gems.ops.masked_scatter import masked_scatter_ as common_scatter
-
-    # The raw strided kernel cannot see lazy signs on the destination or
-    # on a source that remains a view after contiguous().
-    if inp.is_contiguous() or inp.numel() >= 2**31 or inp.is_neg() or source.is_neg():
-        return common_scatter(inp, mask, source)
+    from flag_gems.ops.resolve_neg import resolve_neg
 
     shape = _validate(inp, mask, source)
-    if shape != tuple(inp.shape):
+    if shape != inp.shape:
         raise RuntimeError("masked_scatter_ cannot expand its destination")
-    if torch._debug_has_internal_overlap(inp) == 1:
-        raise RuntimeError("masked_scatter_ destination has internal overlap")
     if not inp.numel():
         return inp
+    if not inp.is_contiguous() and torch._debug_has_internal_overlap(inp) == 1:
+        raise RuntimeError("masked_scatter_ destination has internal overlap")
 
-    # The strided Ascend path reads block counts on the host. Captures and
-    # aliased inputs need the common path's device scan and staged write.
     with torch_device_fn.device(inp.device):
-        if (
-            torch_device_fn.is_current_stream_capturing()
-            or torch._C._is_alias_of(inp, source)
-            or torch._C._is_alias_of(inp, mask)
-        ):
+        if inp.numel() >= 2**31 or torch_device_fn.is_current_stream_capturing():
             return common_scatter(inp, mask, source)
-        return masked_scatter_impl(
-            inp,
-            mask.expand(shape).contiguous(),
-            source.contiguous(),
-            inp.numel(),
-            strided=True,
+        dst = inp
+        if inp.is_neg():
+            dst = torch._neg_view(inp)
+            source = torch._neg_view(source)
+        mask = mask.expand(shape).contiguous()
+        source = resolve_neg(source).contiguous()
+        # Snapshot aliased reads before updating any destination element.
+        if torch._C._is_alias_of(dst, source):
+            source = source.clone()
+        if torch._C._is_alias_of(dst, mask):
+            mask = mask.clone()
+        masked_scatter_impl(
+            dst, mask, source, dst.numel(), strided=not dst.is_contiguous()
         )
+    return inp
