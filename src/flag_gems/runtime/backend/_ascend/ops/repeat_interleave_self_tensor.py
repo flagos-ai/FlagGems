@@ -56,6 +56,8 @@ import triton
 import triton.experimental.tle as tle
 import triton.language as tl
 
+from flag_gems.ops.repeat_interleave import materialise_lazy_view
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------- helpers
@@ -235,6 +237,12 @@ def _rep_gather_kernel(
 
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
     logger.debug("GEMS_ASCEND REPEAT_INTERLEAVE_SELF_TENSOR")
+    # ``repeat_interleave`` is a fallthrough op at the Negative and Conjugate
+    # dispatch keys of ATen, so a view with such a bit reaches these kernels as
+    # its storage; materialise the values it stands for (#12721).
+    if inp.is_neg() or inp.is_conj():
+        inp = materialise_lazy_view(inp)
+
     ndim = inp.dim()
     if dim is None:
         src = inp.view(-1) if inp.is_contiguous() else inp.reshape(-1)
