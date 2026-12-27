@@ -43,8 +43,9 @@ reference rounds once on store; a per-add low-precision fold doesn't match):
   into the output for fp32) -- the only path where the destination side cannot
   be owned.
 
-Everything else falls through to a strided N-d kernel that handles any ``dim``,
-non-contiguous inputs and rank > 2.
+A bounded non-last-axis, low-precision case uses the same destination-owned
+reduction with affine row strides. The generic strided N-d kernel handles all
+other axes, widths and layouts.
 """
 
 import logging
@@ -52,8 +53,6 @@ import logging
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cann import extension as _al
-
 from flag_gems.ops.scatter import _validate_scatter
 from flag_gems.ops.scatter_add import _scatter_autograd
 from flag_gems.utils.memory_overlap import assert_no_overlap
@@ -63,6 +62,7 @@ from flag_gems.utils.shape_utils import (
     can_use_int32_index,
     has_internal_overlapping,
 )
+from triton.language.extra.cann import extension as _al
 
 _MAXR = 8
 _MAX_GRID_X = 65535  # device grid-dimension limit (Ascend coreDim <= 65535)
@@ -415,6 +415,125 @@ def _scatter_add_nd_kernel(
         tl.atomic_add(out_ptr + dest, val, mask=active, sem="relaxed")
 
 
+@triton.jit(
+    debug=True,
+    do_not_specialize=[
+        "rows",
+        "out_cols",
+        "src_cols",
+        "col_blocks",
+        "odim",
+        "idim",
+        "sdim",
+    ]
+    + _D_ARGS
+    + _SS_ARGS
+    + _IS_ARGS
+    + _OS_ARGS,
+)
+def _scatter_add_nd_owner_kernel(
+    src_ptr,
+    index_ptr,
+    out_ptr,
+    rows,
+    out_cols,
+    src_cols,
+    col_blocks,
+    odim,
+    idim,
+    sdim,
+    d0,
+    d1,
+    d2,
+    d3,
+    d4,
+    d5,
+    d6,
+    d7,
+    ss0,
+    ss1,
+    ss2,
+    ss3,
+    ss4,
+    ss5,
+    ss6,
+    ss7,
+    is0,
+    is1,
+    is2,
+    is3,
+    is4,
+    is5,
+    is6,
+    is7,
+    os0,
+    os1,
+    os2,
+    os3,
+    os4,
+    os5,
+    os6,
+    os7,
+    BLOCK: tl.constexpr,
+    CHUNK: tl.constexpr,
+):
+    # The shape/stride tuples describe only non-scatter axes. The remaining
+    # destination column is affine, so each output has one owner even when
+    # many source indices repeat. A masked lane never forms an invalid address.
+    dims = (d0, d1, d2, d3, d4, d5, d6, d7)
+    ss = (ss0, ss1, ss2, ss3, ss4, ss5, ss6, ss7)
+    ins = (is0, is1, is2, is3, is4, is5, is6, is7)
+    outs = (os0, os1, os2, os3, os4, os5, os6, os7)
+    pid = tl.program_id(0)
+    step = tl.num_programs(0)
+    for tile in range(pid, rows * col_blocks, step):
+        row = (tile // col_blocks).to(tl.int64)
+        col_block = tile % col_blocks
+        src_base = tl.full((), 0, tl.int64)
+        idx_base = tl.full((), 0, tl.int64)
+        out_base = tl.full((), 0, tl.int64)
+        for axis in tl.static_range(7, -1, -1):
+            coord = row % dims[axis]
+            row = row // dims[axis]
+            src_base += coord * ss[axis]
+            idx_base += coord * ins[axis]
+            out_base += coord * outs[axis]
+        dst = col_block * BLOCK + tl.arange(0, BLOCK)
+        dmask = dst < out_cols
+        safe_dst = tl.minimum(dst, out_cols - 1)
+        acc = tl.zeros([BLOCK], dtype=tl.float32)
+        # A single reduction tracks untouched columns and the all-negative-zero
+        # case. The latter must keep the original zero sign after adding only -0.
+        update_kind = tl.zeros([BLOCK], dtype=tl.int32)
+        for start in range(0, src_cols, CHUNK):
+            col = start + tl.arange(0, CHUNK)
+            smask = col < src_cols
+            safe_col = tl.minimum(col, src_cols - 1)
+            idx = tl.load(index_ptr + idx_base + safe_col * idim, smask, other=-1).to(
+                tl.int64
+            )
+            value = tl.load(src_ptr + src_base + safe_col * sdim, smask, other=0).to(
+                tl.float32
+            )
+            valid = (idx >= 0) & (idx < out_cols)
+            # Use the same conditional scalar assertion contract as the
+            # Ascend advanced-index bounds check. Valid chunks never enter
+            # the assertion path, and invalid indices still cannot write.
+            if tl.sum((smask & ~valid).to(tl.int32), axis=0) != 0:
+                tl.device_assert(False, "scatter index out of bounds")
+            idx = tl.where(smask & valid, idx, -1).to(tl.int32)
+            matched = idx[:, None] == dst[None, :]
+            acc += tl.sum(tl.where(matched, value[:, None], 0.0), axis=0)
+            neg_zero = value.to(tl.int32, bitcast=True) == -2147483648
+            kind = tl.where(matched, tl.where(neg_zero[:, None], 1, 2), 0)
+            update_kind = tl.maximum(update_kind, tl.max(kind, axis=0))
+        addr = out_ptr + out_base + safe_dst * odim
+        active = dmask & (update_kind != 0)
+        base = tl.load(addr, mask=active, other=0).to(tl.float32)
+        result = tl.where(update_kind == 1, base, base + acc)
+        tl.store(addr, result.to(out_ptr.dtype.element_ty), mask=active)
+
+
 # --------------------------------------------------------------------------- #
 # host side
 # --------------------------------------------------------------------------- #
@@ -547,6 +666,58 @@ def _run_lastdim(inp, index, src, out):
     return out
 
 
+def _prefer_nd_owner(inp, dim, index):
+    # The generic low-precision path widens the entire destination and copies
+    # it twice. Use an affine owner only within the existing owner tile
+    # budget and when the chunk work is bounded by those two full-tensor
+    # passes. Wider or expensive reductions keep the existing generic path.
+    if inp.dtype not in (torch.float16, torch.bfloat16) or dim == inp.ndim - 1:
+        return False
+    width = inp.shape[dim]
+    span = index.shape[dim]
+    if not 0 < width <= _DENSE_MAX_COLS or not 0 < span <= _DENSE_MAX_SRC:
+        return False
+    rows = index.numel() // span
+    chunks = triton.cdiv(span, _DENSE_CHUNK)
+    return rows * width * chunks <= 2 * inp.numel()
+
+
+def _run_nd_owner(inp, dim, index, src, out):
+    # Preserve all output rows outside index's non-scatter extents.
+    _copy(inp, out)
+    axes = [d for d in range(inp.ndim) if d != dim]
+    pad = [1] * (_MAXR - len(axes))
+    zeros = [0] * len(pad)
+    dims = pad + [index.shape[d] for d in axes]
+    ss = zeros + [src.stride(d) for d in axes]
+    ins = zeros + [index.stride(d) for d in axes]
+    outs = zeros + [out.stride(d) for d in axes]
+    width, span = out.shape[dim], index.shape[dim]
+    rows = index.numel() // span
+    block = min(128, max(32, triton.next_power_of_2(width)))
+    col_blocks = triton.cdiv(width, block)
+    grid = (min(rows * col_blocks, _MAX_GRID_X),)
+    _scatter_add_nd_owner_kernel[grid](
+        src,
+        index,
+        out,
+        rows,
+        width,
+        span,
+        col_blocks,
+        out.stride(dim),
+        index.stride(dim),
+        src.stride(dim),
+        *dims,
+        *ss,
+        *ins,
+        *outs,
+        BLOCK=block,
+        CHUNK=_DENSE_CHUNK,
+    )
+    return out
+
+
 def _run_generic(inp, dim, index, src, out):
     n = index.numel()
     dtype = inp.dtype
@@ -626,6 +797,8 @@ def _run(inp, dim, index, src, out):
         return out
     if _is_lastdim_fastpath(inp, d, index, src):
         return _run_lastdim(inp, index, src, out)
+    if _prefer_nd_owner(inp, d, index):
+        return _run_nd_owner(inp, d, index, src, out)
     return _run_generic(inp, d, index, src, out)
 
 

@@ -12,14 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import random
 import time
 from contextlib import contextmanager
 
+import flag_gems
 import pytest
 import torch
-
-import flag_gems
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -42,6 +42,26 @@ def _scatter_reference(tensor, upcast=False):
     if flag_gems.vendor_name == "enflame" and not utils.int64_is_supported:
         return tensor.cpu().double() if upcast else tensor.cpu()
     return utils.to_reference(tensor, upcast=upcast)
+
+
+def _scatter_add_references(inp, dim, index, src, *, inplace=False):
+    # The non-last-axis Ascend path is checked against the same input values
+    # on CPU, independently of the device's native scatter-add launch.
+    if (
+        flag_gems.vendor_name == "ascend"
+        and inp.ndim
+        and dim % inp.ndim != inp.ndim - 1
+    ):
+        ref_inp = inp.cpu().double()
+        ref_index = index.cpu()
+        ref_src = src.cpu().double()
+    else:
+        ref_inp = _scatter_reference(inp, upcast=True)
+        ref_index = _scatter_reference(index)
+        ref_src = _scatter_reference(src, upcast=True)
+    if inplace:
+        ref_inp = ref_inp.clone()
+    return ref_inp, ref_index, ref_src
 
 
 @contextmanager
@@ -124,9 +144,9 @@ def test_scatter_add_(src_shape, inp_shape, dim, dtype):
                 ii[dim] = slice(0, index.size(dim) + 1)
                 index[tuple(ii)] = torch.randperm(size_dim)[0:index_size_dim]
 
-    ref_inp = _scatter_reference(inp, upcast=True)
-    ref_index = _scatter_reference(index)
-    ref_src = _scatter_reference(src, upcast=True)
+    ref_inp, ref_index, ref_src = _scatter_add_references(
+        inp, dim, index, src, inplace=True
+    )
     ref_out = ref_inp.scatter_add_(dim, ref_index, ref_src)
     res_out = flag_gems.scatter_add_(inp, dim, index, src)
 
@@ -194,9 +214,9 @@ def test_scatter_add_2d_noncontiguous(layout, dim, dtype):
     else:
         raise AssertionError(layout)
 
-    ref_inp = _scatter_reference(inp, upcast=True).clone()
-    ref_index = _scatter_reference(index)
-    ref_src = _scatter_reference(src, upcast=True)
+    ref_inp, ref_index, ref_src = _scatter_add_references(
+        inp, dim, index, src, inplace=True
+    )
     ref_out = ref_inp.scatter_add_(dim, ref_index, ref_src)
     data_ptr = inp.data_ptr()
     stride = inp.stride()
@@ -242,9 +262,7 @@ def test_scatter_add(src_shape, inp_shape, dim, dtype):
                 ii[dim] = slice(0, index.size(dim) + 1)
                 index[tuple(ii)] = torch.randperm(size_dim)[0:index_size_dim]
 
-    ref_inp = _scatter_reference(inp, upcast=True)
-    ref_index = _scatter_reference(index)
-    ref_src = _scatter_reference(src, upcast=True)
+    ref_inp, ref_index, ref_src = _scatter_add_references(inp, dim, index, src)
     ref_out = torch.scatter_add(ref_inp, dim, ref_index, ref_src)
     res_out = flag_gems.scatter_add(inp, dim, index, src)
 
@@ -282,9 +300,7 @@ def test_scatter_add_2d(inp_shape, dim, dtype):
             ii[dim] = slice(0, index.size(dim) + 1)
             index[tuple(ii)] = torch.randperm(size_dim)[0:index_size_dim]
 
-    ref_inp = _scatter_reference(inp, upcast=True)
-    ref_index = _scatter_reference(index)
-    ref_src = _scatter_reference(src, upcast=True)
+    ref_inp, ref_index, ref_src = _scatter_add_references(inp, dim, index, src)
     ref_out = torch.scatter_add(ref_inp, dim, ref_index, ref_src)
     res_out = flag_gems.scatter_add(inp, dim, index, src)
 
@@ -378,6 +394,97 @@ def test_scatter_add_updates_original_nonlast_dimension(dtype, strided):
     )
     assert result is view
     utils.gems_assert_equal(base.cpu(), expected)
+
+
+@pytest.mark.scatter_add
+@pytest.mark.scatter_add_
+@pytest.mark.parametrize(
+    "shape,index_shape,dim",
+    [
+        ((7, 5, 3), (9, 3, 2), 0),
+        ((3, 33, 5), (2, 35, 3), 1),
+        ((2, 65, 4, 3), (2, 63, 2, 2), 1),
+        ((3, 5, 129, 2), (2, 4, 131, 1), 2),
+        ((9, 3), (11, 2), 0),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("strided", [False, True])
+def test_scatter_add_nd_owner_layout(shape, index_shape, dim, dtype, strided):
+    # Keep separate, exact dyadic values and valid repeated indices even
+    # with source/index smaller than the destination on non-scatter axes.
+    host = ((torch.arange(math.prod(shape)) % 17 - 8) / 8).reshape(shape).to(dtype)
+    # The final column is never indexed. Merely adding zero to it can alter
+    # the signed-zero bit, so preserve it without arithmetic.
+    host.select(dim, shape[dim] - 1).fill_(-0.0)
+    source_shape = tuple(n + 1 for n in index_shape)
+    source = (
+        ((torch.arange(math.prod(source_shape)) % 13 - 6) / 16)
+        .reshape(source_shape)
+        .to(dtype)
+    )
+    indices = (
+        torch.arange(math.prod(index_shape), dtype=torch.int64)
+        % max(1, shape[dim] // 2)
+    ).reshape(index_shape)
+    gold = torch.scatter_add(host.double(), dim, indices, source.double()).to(dtype)
+
+    def transfer(x):
+        if not strided:
+            return x.to(flag_gems.device, copy=True), None
+        host_backing = torch.full((*x.shape, 2), 7, dtype=x.dtype)
+        host_backing[..., 1].copy_(x)
+        backing = host_backing.to(flag_gems.device, copy=True)
+        return backing[..., 1], backing
+
+    inp, backing = transfer(host)
+    idx, _ = transfer(indices)
+    src, _ = transfer(source)
+    out = flag_gems.scatter_add(inp, dim, idx, src)
+    assert out.device == inp.device and out.dtype == dtype
+    assert out.data_ptr() != inp.data_ptr()
+    utils.gems_assert_equal(out.cpu(), gold)
+    utils.gems_assert_equal(inp.cpu(), host)
+    ptr, stride = inp.data_ptr(), inp.stride()
+    got = flag_gems.scatter_add_(inp, dim, idx, src)
+    assert got is inp and got.data_ptr() == ptr and got.stride() == stride
+    utils.gems_assert_equal(got.cpu(), gold)
+    utils.gems_assert_equal(torch.signbit(got.cpu()), torch.signbit(gold))
+    utils.gems_assert_equal(torch.signbit(out.cpu()), torch.signbit(gold))
+    utils.gems_assert_equal(idx.cpu(), indices)
+    utils.gems_assert_equal(src.cpu(), source)
+    if backing is not None:
+        utils.gems_assert_equal(
+            backing[..., 0].cpu(), torch.full(shape, 7, dtype=dtype)
+        )
+
+
+@pytest.mark.scatter_add
+@pytest.mark.scatter_add_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend destination-owner reduction"
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("positive_zero", [False, True])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_scatter_add_nd_owner_zero_sign(dtype, positive_zero, inplace):
+    # All contributions to the first destination row are -0 unless a +0 is
+    # present. Include a second chunk and unindexed columns/rows.
+    host = torch.full((5, 3), -0.0, dtype=dtype)
+    idx = torch.zeros((33, 2), dtype=torch.long)
+    val = torch.full(idx.shape, -0.0, dtype=dtype)
+    if positive_zero:
+        val[-1, 0] = 0.0
+    gold = torch.scatter_add(host.double(), 0, idx, val.double()).to(dtype)
+    device = flag_gems.device
+    inp = host.to(device, copy=True)
+    operation = flag_gems.scatter_add_ if inplace else flag_gems.scatter_add
+    got = operation(inp, 0, idx.to(device), val.to(device))
+    assert got.dtype == dtype and got.device == inp.device
+    assert (got is inp) == inplace
+    got_cpu = got.cpu()
+    utils.gems_assert_equal(got_cpu, gold)
+    utils.gems_assert_equal(torch.signbit(got_cpu), torch.signbit(gold))
 
 
 @pytest.mark.scatter
