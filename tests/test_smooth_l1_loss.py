@@ -169,6 +169,19 @@ def test_smooth_l1_loss_broadcast(dtype, reduction):
 
 
 @pytest.mark.smooth_l1_loss
+@pytest.mark.parametrize("reduction", [0, 1, 2])
+def test_smooth_l1_loss_scalar_promotion_result_dtype(reduction):
+    inp = torch.tensor([-1.0, 0.5, 2.0], dtype=torch.float16, device=flag_gems.device)
+    target = torch.tensor(0.25, dtype=torch.float32, device=flag_gems.device)
+    ref_out = torch.ops.aten.smooth_l1_loss(
+        utils.to_reference(inp), utils.to_reference(target), reduction, 1.0
+    )
+    result = flag_gems.smooth_l1_loss(inp, target, reduction, 1.0)
+    assert result.dtype == ref_out.dtype == torch.float16
+    utils.gems_assert_close(result, ref_out, torch.float16, equal_nan=True, atol=2e-2)
+
+
+@pytest.mark.smooth_l1_loss
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"

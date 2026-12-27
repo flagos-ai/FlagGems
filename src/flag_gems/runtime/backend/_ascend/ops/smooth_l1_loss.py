@@ -722,9 +722,10 @@ def _run_smooth_l1_loss(input, target, reduction, beta, out=None):
     out_shape = (
         in_shape if in_shape == tg_shape else torch.broadcast_shapes(in_shape, tg_shape)
     )
-    out_dtype = (
-        out.dtype if out is not None else torch.promote_types(input.dtype, target.dtype)
-    )
+    # result_type preserves ATen's wrapped-number/scalar promotion.  A 0-D
+    # FP32 target with an FP16 vector therefore keeps the FP16 result dtype,
+    # while promote_types would incorrectly allocate FP32.
+    out_dtype = out.dtype if out is not None else torch.result_type(input, target)
 
     n_elements = 1
     for s in out_shape:
