@@ -57,15 +57,30 @@ def generate_scatter_kernel(
 
     code.writeline("def heur_block(args):")
     with code.indent():
-        # TODO: tune the block size
+        # Overwrite has no atomic ordering constraint for unique destinations.
+        # For work within one legacy vector block, reuse the GCU300 indirect
+        # scatter-add tile instead of executing eight mostly empty blocks.
+        code.writeline(
+            'if not args["IS_ADD"] and not args["IS_MUL"] and args["N"] <= 16384:'
+        )
+        with code.indent():
+            code.writeline("return 128")
         code.writeline("return 16384")
     code.newline()
     code.newline()
 
     code.writeline("def loop_count(args):")
     with code.indent():
-        # TODO: tune the loop Count
-        code.writeline("return 8")
+        # Preserve the existing reduction launch order and large-work policy.
+        # For overwrite, unroll only the number of actually needed blocks.
+        code.writeline('if args["IS_ADD"] or args["IS_MUL"]:')
+        with code.indent():
+            code.writeline("return 8")
+        code.writeline("block = heur_block(args)")
+        code.writeline("if block == 128:")
+        with code.indent():
+            code.writeline("return 1")
+        code.writeline('return max(1, min(8, triton.cdiv(args["N"], block)))')
     code.newline()
     code.newline()
 
