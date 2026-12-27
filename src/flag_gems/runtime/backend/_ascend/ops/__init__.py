@@ -540,6 +540,7 @@ from .router_gemm import router_gemm
 from .row_indices_copy import row_indices_copy
 from .row_indices_copy_out import row_indices_copy_out
 from .rrelu import rrelu
+from .rrelu_with_noise_backward import rrelu_with_noise_backward
 from .rsub_scalar import rsub_scalar
 from .rsub_tensor import rsub_tensor
 from .scatter import scatter, scatter_
@@ -1208,6 +1209,7 @@ __all__ = [
     "rrelu",
     "rrelu_with_noise",
     "rrelu_with_noise_",
+    "rrelu_with_noise_backward",
     "rsub_scalar",
     "rsub_tensor",
     "scaled_dot_product_attention",
