@@ -473,31 +473,69 @@ def check_saved_hooks_and_fresh_data(op, hooks):
             check_case(op, dtype, shape, True, 0)
 
 
+@contextmanager
+def _observe_flat_launches(driver, record):
+    # FlagTree can replay a cached XPU kernel directly through its C entry,
+    # bypassing launcher_cls.__call__. Observe the stream passed to that entry.
+    cache = getattr(driver, "flat_launchers", None)
+    if cache is None:
+        yield
+        return
+
+    acquire = cache.acquire
+
+    def observed_acquire(*args, **kwargs):
+        launch, stream = acquire(*args, **kwargs)
+        if launch is None:
+            return launch, stream
+
+        def replay(actual, *operands):
+            record(actual)
+            return launch(actual, *operands)
+
+        return replay, stream
+
+    with patch.object(cache, "acquire", observed_acquire):
+        yield
+
+
 def check_stream(op):
     shape, _, _ = next(accuracy_specs(op))
-    launcher = triton.runtime.driver.active.launcher_cls
+    driver = triton.runtime.driver.active
+    launcher = driver.launcher_cls
     original = launcher.__call__
     launches = []
+    kunlun = flag_gems.vendor_name == "kunlunxin"
+
+    def record(actual):
+        expected = driver.get_current_stream(torch_device_fn.current_device())
+        launches.append((int(actual), expected))
 
     def observed(self, *args, **kwargs):
-        launches.append(
-            (
-                int(args[3]),
-                triton.runtime.driver.active.get_current_stream(
-                    torch_device_fn.current_device()
-                ),
-            )
-        )
+        record(args[3])
         return original(self, *args, **kwargs)
 
-    with patch.object(launcher, "__call__", observed):
+    flat = _observe_flat_launches(driver, record) if kunlun else nullcontext()
+    with patch.object(launcher, "__call__", observed), flat:
         check_case(op, torch.float32, shape, False, 0)
+        parent = torch_device_fn.current_stream()
         stream = torch_device_fn.Stream()
-        stream.wait_stream(torch_device_fn.current_stream())
+        if kunlun:
+            # Bound the work to this test on XPU. A queued event wait can
+            # otherwise outlive the stream and surface at the next host copy.
+            parent.synchronize()
+            assert stream != parent
+        else:
+            stream.wait_stream(parent)
         launches.clear()
         with torch_device_fn.stream(stream):
             check_case(op, torch.float32, shape, False, 0)
-        torch_device_fn.current_stream().wait_stream(stream)
+            if kunlun:
+                stream.synchronize()
+                assert launches
+                assert all(actual == stream.cuda_stream for actual, _ in launches)
+        if not kunlun:
+            parent.wait_stream(stream)
         assert all((actual == expected for (actual, expected) in launches)), launches
 
 
