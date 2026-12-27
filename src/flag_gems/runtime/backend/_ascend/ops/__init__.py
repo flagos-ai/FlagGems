@@ -154,6 +154,7 @@ from .cross import cross
 from .cross_out import cross_out
 from .cudnn_convolution import cudnn_convolution
 from .cummax import cummax
+from .cummaxmin_backward import cummaxmin_backward
 from .cummin import cummin
 from .cumsum import cumsum, normed_cumsum
 from .cumulative_trapezoid import cumulative_trapezoid
@@ -800,6 +801,7 @@ __all__ = [
     "cross_out",
     "cudnn_convolution",
     "cummax",
+    "cummaxmin_backward",
     "cummin",
     "cumsum",
     "cumulative_trapezoid",
