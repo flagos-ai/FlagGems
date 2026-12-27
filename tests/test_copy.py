@@ -1273,3 +1273,52 @@ def test_copy_ascend_review_component_capped_offsets(copy_ops, wide):
     expected = torch.full((2 * n,), 7, dtype=src.dtype)
     expected[::2] = -src_cpu
     torch.testing.assert_close(base.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.copy_
+def test_copy_rejects_expanded_destination():
+    backing = torch.full((1,), -19, dtype=torch.int32, device=flag_gems.device)
+    dst = backing.expand(8)
+    src = torch.arange(8, dtype=torch.int32, device=flag_gems.device)
+    with pytest.raises(RuntimeError, match="single memory location"):
+        flag_gems.copy_(dst, src)
+    utils.gems_assert_equal(backing, torch.full((1,), -19, dtype=backing.dtype))
+
+
+@pytest.mark.copy_
+def test_copy_capped_grid_unaligned_tail(monkeypatch):
+    copy_ops = importlib.import_module("flag_gems.ops.copy")
+    monkeypatch.setattr(copy_ops, "_MAX_GRID_X", 3)
+    source = torch.arange(5 * 4096 + 7, dtype=torch.int32, device="cpu")
+    inp = source.to(flag_gems.device)
+    out = torch.empty_like(inp)
+    assert copy_ops.copy_(out, inp) is out
+    utils.gems_assert_equal(out, source)
+
+
+@pytest.mark.copy_
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="T-Head 2D copy path")
+@pytest.mark.parametrize(
+    "rows,width,src_pad,dst_pad,offset",
+    [(15, 512, 16, 32, 0), (67, 511, 25, 53, 0), (23, 513, 3, 5, 1)],
+)
+def test_thead_copy_runtime_row_strides(rows, width, src_pad, dst_pad, offset):
+    src_storage = torch.full(
+        (rows, offset + width + src_pad),
+        2,
+        device=flag_gems.device,
+        dtype=torch.bfloat16,
+    )
+    dst_storage = torch.full(
+        (rows, offset + width + dst_pad),
+        7,
+        device=src_storage.device,
+        dtype=src_storage.dtype,
+    )
+    src = src_storage[:, offset : offset + width]
+    dst = dst_storage[:, offset : offset + width]
+    expected = utils.to_reference(dst_storage).clone()
+    expected[:, offset : offset + width].copy_(utils.to_reference(src))
+
+    assert flag_gems.copy_(dst, src) is dst
+    utils.gems_assert_equal(dst_storage, expected)

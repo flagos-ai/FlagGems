@@ -193,7 +193,11 @@ def test_random_matches_reference_moments(dtype):
     res = _sample(SAMPLE_SIZE, dtype, low, high)
     # The native Ascend float overload has different sampling semantics.
     ref_device = (
-        "cpu" if utils.TO_CPU or flag_gems.vendor_name == "ascend" else res.device
+        "cpu"
+        if utils.TO_CPU
+        or flag_gems.vendor_name == "ascend"
+        or flag_gems.vendor_name == "enflame"
+        else res.device
     )
     ref = torch.empty_like(res, device=ref_device).random_(low, high)
 
@@ -216,6 +220,17 @@ def test_random_float_endpoints_are_rounded(dtype):
     ATen moves ``to`` down to the nearest value the dtype represents exactly,
     so a sample never rounds up onto the exclusive upper bound.
     """
+    if (
+        flag_gems.vendor_name == "enflame"
+        and dtype == torch.float32
+        and not utils.TO_CPU
+        and not utils.fp64_is_supported
+    ):
+        pytest.skip(
+            "enflame has no fp64 so to_reference(upcast=True) stays float32 "
+            "and cannot represent the 2**24 + 1 endpoint boundary; "
+            "passes under --ref cpu"
+        )
     digits = _DIGITS[dtype]
     high = 2**digits + 1
     x = _sample(1 << 16, dtype, 0, high)

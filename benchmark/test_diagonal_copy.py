@@ -56,6 +56,7 @@ class DiagonalCopyBenchmark(base.Benchmark):
             yield x, 0, 1, 2
 
 
+@pytest.mark.diagonal
 @pytest.mark.diagonal_copy
 def test_diagonal_copy():
     bench = DiagonalCopyBenchmark(

@@ -180,13 +180,24 @@ gh workflow run review-stats.yaml \
   -f report_date_start=01/09/2026 -f report_date_end=30/09/2026
 ```
 
+## `pr-patrol.yaml` — PR triage and inactivity lifecycle
+
+`pr-patrol.yaml` runs daily at **20:13 Beijing time / 12:13 UTC** and supports
+manual runs. It classifies PRs, approves waiting CI runs, updates the dashboard,
+and manages the inactivity lifecycle. Review-ready or merge-ready PRs become
+`status/stale` after 60 days without human activity, while six actionable
+problem categories receive a reminder when first encountered and become
+`status/stale` after 30 inactive days. Stale PRs are closed after 30 further
+inactive days following the stale warning. See [PR patrol](pr-patrol.md) for
+categories, reset rules, and dry runs.
+
 ## Comment-triggered PR commands
 
-`command.yaml` (`/test <operator>:<runner>`) and `fix-sort.yaml` (`/fix-sort`)
-are started by commenting on a pull request rather than by `workflow_dispatch`
-or a schedule, so they are documented in
-[Pull request checks](pull-request.md) together with the checks
-they complement.
+- `command.yaml` (`/test <operator>:<runner>`) and `fix-sort.yaml` (`/fix-sort`)
+  are started by commenting on a pull request rather than by
+  `workflow_dispatch` or a schedule, so they are documented in
+  [Pull request checks](pull-request.md) together with the checks they
+  complement.
 
 ## Feishu and monitoring integrations
 
