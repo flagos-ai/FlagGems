@@ -38,18 +38,27 @@ random.seed(time.time() // 100)
 @pytest.mark.parametrize("shape", NONZERO_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES + utils.INT_DTYPES + [torch.bool])
 def test_nonzero(shape, dtype):
+    cpu_reference = flag_gems.vendor_name == "enflame" and not utils.int64_is_supported
     if dtype == torch.bool:
         inp = torch.randint(0, 2, shape, dtype=torch.int, device=flag_gems.device).to(
             dtype
         )
     elif dtype in utils.INT_DTYPES:
-        inp = torch.randint(-3, 3, shape, device=flag_gems.device).to(dtype)
+        if cpu_reference:
+            # GCU300 cannot cast a default Long randint to Short on device.
+            # Generate the same integer distribution in the tested dtype.
+            inp = torch.randint(-3, 3, shape, dtype=dtype, device="cpu").to(
+                flag_gems.device
+            )
+            assert inp.dtype == dtype
+            assert inp.device.type == torch.device(flag_gems.device).type
+        else:
+            inp = torch.randint(-3, 3, shape, device=flag_gems.device).to(dtype)
     else:
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
     # GCU300 native int64 Eq does not support the strided coordinates.
     # Compare the same input with CPU ATen, without changing the tested call.
-    cpu_reference = flag_gems.vendor_name == "enflame" and not utils.int64_is_supported
     ref_inp = inp.cpu() if cpu_reference else utils.to_reference(inp, False)
     ref_out = torch.nonzero(ref_inp)
 

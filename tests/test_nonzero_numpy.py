@@ -35,17 +35,26 @@ NONZERO_SHAPES = REDUCTION_SHAPES
 @pytest.mark.parametrize("shape", NONZERO_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES + INT_DTYPES + BOOL_TYPES)
 def test_nonzero_numpy(shape, dtype):
+    cpu_reference = flag_gems.vendor_name == "enflame" and not int64_is_supported
     if dtype == torch.bool:
         inp = torch.randint(0, 2, shape, dtype=torch.int, device=flag_gems.device).to(
             dtype
         )
     elif dtype in INT_DTYPES:
-        inp = torch.randint(-3, 3, shape, device=flag_gems.device).to(dtype)
+        if cpu_reference:
+            # GCU300 cannot cast a default Long randint to Short on device.
+            # Generate the same integer distribution in the tested dtype.
+            inp = torch.randint(-3, 3, shape, dtype=dtype, device="cpu").to(
+                flag_gems.device
+            )
+            assert inp.dtype == dtype
+            assert inp.device.type == torch.device(flag_gems.device).type
+        else:
+            inp = torch.randint(-3, 3, shape, device=flag_gems.device).to(dtype)
     else:
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     # The device operation still returns its original int64 coordinate axes.
     # GCU300 lacks native int64 Eq; the reference is exact CPU ATen.
-    cpu_reference = flag_gems.vendor_name == "enflame" and not int64_is_supported
     ref_inp = inp.cpu() if cpu_reference else to_reference(inp, False)
 
     ref_out = torch.ops.aten.nonzero_numpy(ref_inp)
