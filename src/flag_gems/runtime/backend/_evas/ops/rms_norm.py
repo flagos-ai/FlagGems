@@ -7,6 +7,10 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+)
 
 from ..utils.entry import libentry
 from ..utils.readonly_data import prepare_shared_readonly, preserve_readonly_contiguous
@@ -375,7 +379,8 @@ def rms_norm_forward(x, normalized_shape, weight=None, eps=1e-5):
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
 
-    x = x.contiguous()
+    x = resolve_norm_operand(x).contiguous()
+    weight = resolve_norm_operand(weight)
     y = torch.empty_like(x)
     inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
     if M == 0 or N == 0:
@@ -402,9 +407,10 @@ def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight=None, eps=1e-5):
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
 
-    x = x.contiguous()
-    dy = dy.contiguous()
-    weight = weight.contiguous() if weight is not None else None
+    inv_rms = dense_norm_operand(inv_rms)
+    x = resolve_norm_operand(x).contiguous()
+    dy = resolve_norm_operand(dy).contiguous()
+    weight = resolve_norm_operand(weight).contiguous() if weight is not None else None
     dx = torch.empty_like(x)
     if M == 0 or N == 0:
         dw = torch.zeros_like(weight) if weight is not None else None
