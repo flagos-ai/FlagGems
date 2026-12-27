@@ -21,6 +21,7 @@ import triton.language as tl
 
 from flag_gems.ops.all import reduce_all
 from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime.backend._ascend.utils import CORE_NUM
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.libentry import libentry
 
@@ -139,7 +140,7 @@ def isin_by_comparation(
         BLOCK_M, BLOCK_N, num_warps = launch_arg(4, 256, N, 8)
     else:
         BLOCK_M, BLOCK_N, num_warps = launch_arg(4, 128, N, 4)
-    ctas_num = min(65536, triton.cdiv(M, BLOCK_M))
+    ctas_num = min(CORE_NUM, triton.cdiv(M, BLOCK_M))
     tiles_per_cta = triton.cdiv(M, BLOCK_M * ctas_num)
     grid = (ctas_num,)
     out = torch.empty_like(in0_ravel, dtype=torch.bool)
@@ -178,18 +179,20 @@ def isin_by_search_impl(
     # load in0_ravel
     in0_ravel = tl.load(in0_ravel_ptr + i0, mask=mask)
 
-    # binary search: lower_bound
+    # Branchless lower_bound: update one of the two bounds on every step and
+    # guard the out-of-range midpoint.  (A per-lane while_mask around tl.where
+    # miscompiles on Ascend with Triton 3.5 and drops most matches.)
     out = tl.zeros_like(r).to(tl.int1)
     start = tl.zeros_like(r)
     end = start + N
-    while_mask = start < end
     for i in range(log_n):
-        mid = tl.where(while_mask, start + (end - start) // 2, 0)
-        mid_val = tl.load(in1_sorted_ptr + mid, mask=while_mask)
-        out = tl.where(while_mask, out or (mid_val == in0_ravel), out)  # found
-        start = tl.where(while_mask and (mid_val < in0_ravel), mid + 1, start)
-        end = tl.where(while_mask and (mid_val > in0_ravel), mid, end)
-        while_mask = start < end
+        mid = (start + end) >> 1
+        valid = mid < N
+        mid_val = tl.load(in1_sorted_ptr + mid, mask=valid, other=0)
+        out = out | (valid & (mid_val == in0_ravel))
+        less = valid & (mid_val < in0_ravel)
+        start = tl.where(less, mid + 1, start)
+        end = tl.where(valid & (mid_val >= in0_ravel), mid, end)
 
     # store out
     tl.store(out_ptr + i0, not out if invert else out, mask=mask)
@@ -260,7 +263,7 @@ def isin_by_search(
     else:
         _, BLOCK_M, num_warps = launch_arg(None, 2048, M, 16)
     log_n = int(math.log2(N)) + 1
-    ctas_num = min(65536, triton.cdiv(M, BLOCK_M))
+    ctas_num = min(CORE_NUM, triton.cdiv(M, BLOCK_M))
     tiles_per_cta = triton.cdiv(M, BLOCK_M * ctas_num)
     grid = (ctas_num,)
     out = torch.empty_like(in0_ravel, dtype=torch.bool)
@@ -341,7 +344,7 @@ def isin(
         N = in1_sorted.numel()
         BLOCK_M = 512
         log_n = int(math.log2(N)) + 1
-        ctas_num = min(65536, triton.cdiv(M, BLOCK_M))
+        ctas_num = min(CORE_NUM, triton.cdiv(M, BLOCK_M))
         tiles_per_cta = triton.cdiv(M, BLOCK_M * ctas_num)
         grid = (ctas_num,)
         out = torch.empty_like(in0_ravel, dtype=torch.bool)

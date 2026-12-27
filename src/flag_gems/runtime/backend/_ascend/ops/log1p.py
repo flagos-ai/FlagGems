@@ -27,9 +27,10 @@ from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 logger = logging.getLogger(__name__)
 
-# The shared Ascend default tile (512) leaves this streaming kernel underfed;
-# 4096 matches ATen's throughput and stays inside the 192 KiB UB.
-_CONFIG = replace(get_codegen_config(), max_tile_size=4096)
+# The shared Ascend default tile (512) leaves this streaming kernel underfed.
+# 4096 fits contiguous tensors but overflows the 192 KiB UB for non-contiguous
+# rank > 1 views (the ND-tile offsets need 256 KiB), so keep 2048.
+_CONFIG = replace(get_codegen_config(), max_tile_size=2048)
 
 
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")], config=_CONFIG)
