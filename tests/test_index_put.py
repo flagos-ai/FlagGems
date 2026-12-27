@@ -2169,10 +2169,24 @@ def test_ascend_index_put_row_grid_limit():
     # A full TensorView tile can still overflow the worker count.
     assert not provider._tensorview_complete_tiles(8, 4, 2**21, False)
     index = torch.empty(3, dtype=torch.int64, device="meta")
-    for dtype, width in [(torch.float16, 32769), (torch.float32, 262152)]:
-        # Both grid dimensions fit, but their product is 2 * 32769.
-        inp = torch.empty((3, width), dtype=dtype, device="meta")
-        assert not provider._row_accumulate_eligible(inp, [index], inp)
+    # The v5.5 index_add row provider uses a 512-element column block,
+    # unlike master's newer width-dividing tile. Three source rows give
+    # one row block plus the final group, so both grid dimensions fit
+    # individually at the first rejected product (2 * 32768).
+    max_width = 512 * (65535 // 2)
+    for dtype, original_width, step in [
+        (torch.float16, 32769, 1),
+        (torch.float32, 262152, 8),
+    ]:
+        # The float32 increment preserves the 32-byte row alignment.
+        for width, expected in (
+            (original_width, True),
+            (max_width, True),
+            (max_width + step, False),
+            (512 * 65535 + step, False),
+        ):
+            inp = torch.empty((3, width), dtype=dtype, device="meta")
+            assert provider._row_accumulate_eligible(inp, [index], inp) == expected
 
 
 @pytest.mark.index_put
