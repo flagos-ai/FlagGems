@@ -440,7 +440,7 @@ def l1_norm_kernel_2(
         total = tl.sum(mid * tl_extra_shim.pow(scl / top, ord.to(acc_dtype)))
         out = top * tl_extra_shim.pow(total, 1.0 / ord.to(acc_dtype))
     else:
-        out = tl_extra_shim.pow(tl.sum(mid), (1 / ord).to(acc_dtype))
+        out = tl_extra_shim.pow(tl.sum(mid), 1.0 / ord.to(acc_dtype))
     tl.store(Out, out)
 
 
