@@ -31,9 +31,7 @@ logger = logging.getLogger(__name__)
 _CONFIG = replace(get_codegen_config(), max_tile_size=4096)
 
 
-@pointwise_dynamic(
-    is_tensor=[True], promotion_methods=[(0, "DEFAULT")], config=_CONFIG
-)
+@pointwise_dynamic(is_tensor=[True], promotion_methods=[(0, "DEFAULT")], config=_CONFIG)
 @triton.jit
 def copy_func(x):
     return x
