@@ -322,3 +322,31 @@ def test_fused_rms_norm_backward_no_weight(shape, dtype):
     assert res_dx.dtype == dtype
     assert res_dx.shape == inp.shape
     utils.gems_assert_close(res_dx, ref_dx, dtype)
+
+
+@pytest.mark.fused_rms_norm
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("eps", [0.5, 1e-5])
+def test_fused_rms_norm_large_finite(weighted, eps):
+    device = flag_gems.device
+    x = torch.randn(5, 257, device=device, dtype=torch.float32).clamp_(-2, 2)
+    x[0] *= 1e20
+    x[1] *= 1e38
+    x[2].zero_()
+    x[3, 0] = torch.inf
+    x[4, 0] = torch.nan
+    weight = torch.linspace(0.5, 1.5, 257, device=device) if weighted else None
+
+    z = x.cpu().double()
+    ref_inv = torch.rsqrt(z.square().mean(-1) + eps)
+    ref = z * ref_inv[:, None]
+    if weight is not None:
+        ref *= weight.cpu().double()
+
+    out, inv = flag_gems._fused_rms_norm(x, (257,), weight, eps)
+    torch.testing.assert_close(
+        out.cpu().double(), ref, rtol=2e-6, atol=2e-6, equal_nan=True
+    )
+    torch.testing.assert_close(
+        inv.cpu().double(), ref_inv, rtol=2e-6, atol=0, equal_nan=True
+    )
