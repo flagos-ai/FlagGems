@@ -100,6 +100,13 @@ def gen_optional_indices(input_shape, indices_shape, accumulate):
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
 def test_index(input_shape, indices_shape, dtype):
+    if flag_gems.vendor_name == "enflame" and not cfg.TO_CPU:
+        tensor_shapes = [s for s in indices_shape if s is not None]
+        if len(tensor_shapes) > 1 and len(set(tensor_shapes)) > 1:
+            pytest.skip(
+                "enflame device-side aten::index (topsatenIndex) aborts on "
+                "broadcast multi-index shapes; --ref cpu passes"
+            )
     inp = torch.randn(
         input_shape, dtype=dtype, device=flag_gems.device, requires_grad=False
     )

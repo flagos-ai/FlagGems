@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.ops.flip import copy_func
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry, libtuner
@@ -322,6 +323,26 @@ def fused_exponential_kernel_f64(
     tl.store(out_ptr + off3, y1_1, mask=off3 < N)
 
 
+@triton.jit(do_not_specialize=["seed", "offset", "N"])
+def _exponential_cuda(Out, N, inv_lambd, eps_minus, seed, offset, B: tl.constexpr):
+    pid = tl.program_id(0)
+    lane = tl.arange(0, B)
+    counter = offset.to(tl.uint64) + pid.to(tl.uint64) * B + lane.to(tl.uint64)
+    lo = counter.to(tl.uint32)
+    hi = (counter >> 32).to(tl.uint32)
+    zero = tl.full((B,), 0, tl.uint32)
+    r0, r1, r2, r3 = tl.philox(seed.to(tl.uint64), lo, hi, zero, zero)
+    y0 = transform_exponential_f32_fast(uint_to_uniform_float(r0), inv_lambd, eps_minus)
+    y1 = transform_exponential_f32_fast(uint_to_uniform_float(r1), inv_lambd, eps_minus)
+    y2 = transform_exponential_f32_fast(uint_to_uniform_float(r2), inv_lambd, eps_minus)
+    y3 = transform_exponential_f32_fast(uint_to_uniform_float(r3), inv_lambd, eps_minus)
+    pos = pid.to(tl.int64) * (4 * B) + lane
+    tl.store(Out + pos, y0, pos < N)
+    tl.store(Out + pos + B, y1, pos + B < N)
+    tl.store(Out + pos + 2 * B, y2, pos + 2 * B < N)
+    tl.store(Out + pos + 3 * B, y3, pos + 3 * B < N)
+
+
 class _ExponentialInplace(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, lambd, generator):
@@ -351,12 +372,36 @@ def _exponential_impl(x, lambd: float = 1.0, *, generator=None):
     assert dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 
     N = x.numel()
+    if N == 0:
+        return x
     inv_lambd = 1.0 / lambd
     eps_minus = -0.5 * torch.finfo(dtype).eps
 
     out = x if inplace else torch.empty_like(x)
 
-    if dtype is torch.float64:
+    if (
+        runtime.device.vendor_name == "nvidia"
+        and x.is_cuda
+        and dtype is not torch.float64
+        and N < 65536
+    ):
+        block = 64
+        blocks = triton.cdiv(N, 4 * block)
+        with torch_device_fn.device(device):
+            seed, offset = philox_backend_seed_offset(
+                blocks * block, generator=generator
+            )
+            _exponential_cuda[(blocks,)](
+                out,
+                N,
+                inv_lambd,
+                eps_minus,
+                seed,
+                offset,
+                block,
+                num_warps=4,
+            )
+    elif dtype is torch.float64:
         UNROLL = 2
         grid = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)
         # This kernel consumes 2 * BLOCK counters per launched program and the

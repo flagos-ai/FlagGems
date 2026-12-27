@@ -46,12 +46,13 @@ refer to the latest PR commit.
 | `status/needs-rebase` | GitHub reports merge conflicts. |
 | `status/needs-cla` | A `license/cla` check is present and has not passed. |
 | `status/changes-requested` | Review feedback still awaits an author response or update. |
-| `status/ci-failed` | An applicable check failed, timed out, was cancelled, or requires action. |
-| `status/ready-to-merge` | The PR is mergeable and clean, `rule-check-required` passed, required reviews are approved, and no review threads remain unresolved. |
+| `status/ci-failed` | An applicable check concluded `FAILURE` — a genuine test or build failure. |
+| `status/ci-infra` | **An applicable check failed from an infrastructure problem (`CANCELLED`, `STARTUP_FAILURE`), or the author reported a CI infrastructure fault by commenting `@github-actions ci-infra`; routed to the CI maintainers.** |
+| **`status/ready-to-merge`** | **The PR is mergeable and clean, `rule-check-required` passed, required reviews are approved, and no review threads remain unresolved.** |
 | `status/first-time-contributor` | A first-time author has no substantive CI results or no `rule-check-required` result. |
 | `status/no-ci-results` | There are no substantive CI checks; CLA, triage, and collect checks alone do not qualify. |
-| `status/needs-rereview` | Required CI and description checks passed; prior review feedback was answered, resolved, or followed by an author commit, or a human review already exists. |
-| `status/needs-review` | Required CI and description checks passed; no prior human review is recorded. |
+| **`status/needs-rereview`** | **Required CI and description checks passed; prior review feedback was answered, resolved, or followed by an author commit, or a human review already exists.** |
+| **`status/needs-review`** | **Required CI and description checks passed; no prior human review is recorded.** |
 | `status/needs-info` | Required PR description sections are missing or the required check has not passed. |
 | `status/stale` | Inactivity lifecycle warning is active; see the 60-day / 30-day rules below. |
 
@@ -66,6 +67,18 @@ rules):
   PRs regardless of vendor labels. Other Enflame checks still count.
 - **`unittest-required`**: completely excluded from CI classification, including
   substantive-check counting.
+
+CI failures are split into two kinds: checks that concluded `FAILURE` (genuine test
+or build breakage) keep `status/ci-failed`, while failure sets consisting only of
+infrastructure conclusions (cancellation, startup failure) classify automatically
+as `status/ci-infra`. When an author believes a
+failure is caused by CI itself rather than their change, they can comment
+`@github-actions ci-infra` on the PR: patrol then sets the `status/ci-infra` label
+and assigns the CI maintainers (currently @103yiran) as assignee and requested
+reviewers. The label stays in place while CI keeps failing; once a new commit
+restores CI, ordinary classification resumes. Rows for statuses that need
+repository-side handling (review, re-review, merge, CI-infra triage) are **bold**
+in the table above.
 
 Description validation respects the PR template rollout date: PRs created
 before the template took effect are exempt from its required sections.
@@ -107,7 +120,7 @@ Each scan first computes the PR's ordinary status, then applies this lifecycle:
 | Starting category | Reminder and stale transition | Automatic closure |
 |---|---|---|
 | `status/needs-review`, `status/needs-rereview`, `status/ready-to-merge` | After at least 60 days without human activity: mark `status/stale` and post a stale warning. | After 30 more days without human activity following the stale warning. |
-| `status/draft`, `status/needs-cla`, `status/needs-rebase`, `status/changes-requested`, `status/ci-failed`, `status/needs-info` | Post an action reminder when first encountered. After 30 days without human activity: mark `status/stale` and post a stale warning. | After 30 more days without human activity following the stale warning. |
+| `status/draft`, `status/needs-cla`, `status/needs-rebase`, `status/changes-requested`, `status/ci-failed`, `status/ci-infra`, `status/needs-info` | Post an action reminder when first encountered. After 30 days without human activity: mark `status/stale` and post a stale warning. For `status/ci-infra` the reminder mentions the CI maintainers. | After 30 more days without human activity following the stale warning. |
 | `status/first-time-contributor`, `status/no-ci-results` | Not automatically aged or closed by this lifecycle; investigate CI execution instead. | None. |
 
 Lifecycle behavior and safeguards:
