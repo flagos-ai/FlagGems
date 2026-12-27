@@ -173,7 +173,7 @@ def test_addmm__alias_and_non_contiguous(dtype):
     # Column-major mat1 exercises the A_COL_MAJOR pointer and transpose path.
     col_self = torch.randn((16, 24), dtype=dtype, device=flag_gems.device)
     col_mat1 = torch.randn((32, 16), dtype=dtype, device=flag_gems.device).t()
-    col_mat2 = torch.randn((24, 32), dtype=dtype, device=flag_gems.device)
+    col_mat2 = torch.randn((32, 24), dtype=dtype, device=flag_gems.device)
     ref_col = utils.to_reference(col_self, True).addmm_(
         utils.to_reference(col_mat1, True), utils.to_reference(col_mat2, True)
     )
