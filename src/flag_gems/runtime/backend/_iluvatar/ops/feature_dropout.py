@@ -74,11 +74,15 @@ def feature_dropout_kernel(
     BLOCK: tl.constexpr,
     EXACT: tl.constexpr,
     MODE: tl.constexpr,
+    I64: tl.constexpr,
 ):
     # One BLOCK-wide tile per program; BLOCK and num_warps are sized on the host
     # (see _launch_shape) so each lane owns only a few elements and the grid
     # covers the whole tensor, keeping many warps resident per CU.
-    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    if I64:
+        off = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    else:
+        off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     if MODE == 0:
         if ROW_SHIFT == 0:
             idx = off
@@ -86,7 +90,11 @@ def feature_dropout_kernel(
             idx = off >> ROW_SHIFT
         else:
             idx = off // SPATIAL
-        h = (idx.to(tl.uint32) ^ seed.to(tl.uint32)) * 0x21F0AAAD
+        if I64:
+            idx_u32 = (idx ^ (idx >> 32)).to(tl.uint32)
+        else:
+            idx_u32 = idx.to(tl.uint32)
+        h = (idx_u32 ^ seed.to(tl.uint32)) * 0x21F0AAAD
         h = h ^ (h >> 16)
         h = h * 0x735A2D97
         keep = (h >> 8).to(tl.int32) >= thr
@@ -187,6 +195,7 @@ def _launch_dropout(x, out, p_val, train_val):
     # whole tensor is covered by many resident warps per CU.
     block, num_warps = _launch_shape(numel, x.element_size())
     grid = (triton.cdiv(numel, block),)
+    i64 = grid[0] * block >= 2**31
     feature_dropout_kernel[grid](
         x,
         out,
@@ -199,6 +208,7 @@ def _launch_dropout(x, out, p_val, train_val):
         BLOCK=block,
         EXACT=(numel % block == 0),
         MODE=mode,
+        I64=i64,
         num_warps=num_warps,
     )
 
