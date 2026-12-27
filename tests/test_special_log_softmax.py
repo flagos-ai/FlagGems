@@ -93,7 +93,7 @@ def test_special_log_softmax_empty_scalar_and_dtype():
     for shape, dim in (((0, 5), 0), ((0, 5), 1), ((5, 0), 1)):
         x = torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
         res_out = flag_gems.special_log_softmax(x, dim=dim)
-        ref_out = torch.special.log_softmax(x, dim=dim)
+        ref_out = torch.special.log_softmax(utils.to_reference(x), dim=dim)
         assert res_out.shape == ref_out.shape
         assert res_out.dtype == ref_out.dtype
 
@@ -101,12 +101,14 @@ def test_special_log_softmax_empty_scalar_and_dtype():
     for dim in (0, -1):
         s = torch.tensor(3.5, dtype=torch.float32, device=flag_gems.device)
         res_out = flag_gems.special_log_softmax(s, dim=dim)
-        ref_out = torch.special.log_softmax(s, dim=dim)
+        ref_out = torch.special.log_softmax(utils.to_reference(s), dim=dim)
         utils.gems_assert_close(res_out, ref_out, torch.float32)
 
     # Explicit dtype override on non-inner dim
     x = torch.randn(5, 7, dtype=torch.float16, device=flag_gems.device)
-    ref_out = torch.special.log_softmax(x, dim=0, dtype=torch.float32)
+    ref_out = torch.special.log_softmax(
+        utils.to_reference(x), dim=0, dtype=torch.float32
+    )
     res_out = flag_gems.special_log_softmax(x, dim=0, dtype=torch.float32)
     assert res_out.dtype == torch.float32
     utils.gems_assert_close(res_out, ref_out, torch.float32)
