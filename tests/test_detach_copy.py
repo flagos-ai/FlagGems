@@ -262,7 +262,9 @@ def test_accuracy_detach_copy_float64_neg_view():
     """Exercise the int64 sign-bit path used for float64 lazy neg views."""
     if flag_gems.vendor_name == "enflame":
         pytest.skip("float64 is unavailable on this device")
-    inp = torch._neg_view(torch.randn(257, dtype=torch.float64, device=flag_gems.device))
+    inp = torch._neg_view(
+        torch.randn(257, dtype=torch.float64, device=flag_gems.device)
+    )
     assert inp.is_neg()
     ref_out = torch.ops.aten.detach_copy(utils.to_reference(inp))
     res_out = flag_gems.detach_copy(inp)
