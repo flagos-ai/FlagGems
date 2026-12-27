@@ -21,11 +21,6 @@ import triton.language as tl
 
 logger = logging.getLogger(__name__)
 
-try:
-    import torch_npu  # noqa: F401
-except Exception:
-    torch_npu = None
-
 
 @triton.jit
 def _le_contig_kernel(A_ptr, B_ptr, N, BLOCK: tl.constexpr):

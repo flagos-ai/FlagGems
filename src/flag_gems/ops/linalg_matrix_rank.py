@@ -146,7 +146,9 @@ def _mr_current_stream_handle(device):
         return None
 
 
-def _mr_graph_cached(key, device, make_workspace, copy_in, run, copy_out):
+def _mr_graph_cached(
+    key, device, make_workspace, copy_in, run, copy_out, side_stream_warmup=True
+):
     # key: hashable per-(path, shape, dtype, device) tuple; the current
     # stream is appended here (a capture is only valid on its own stream).
     # make_workspace() allocates the persistent buffers, copy_in(ws) stages
@@ -154,6 +156,9 @@ def _mr_graph_cached(key, device, make_workspace, copy_in, run, copy_out):
     # publishes the result.
     # Graph capture is only a performance optimization. Any capture failure
     # falls back to direct launches, and FLAGGEMS_MR_NO_GRAPH=1 disables it.
+    # side_stream_warmup=False skips the extra side-stream warmup: some
+    # runtimes stall in the cross-stream wait before capture; the first real
+    # run above already compiled every kernel and produced the result.
     if device.type != "cuda" or os.environ.get("FLAGGEMS_MR_NO_GRAPH") == "1":
         ws = make_workspace()
         copy_in(ws)
@@ -179,11 +184,12 @@ def _mr_graph_cached(key, device, make_workspace, copy_in, run, copy_out):
         copy_in(ws)
         run(ws)
         try:
-            stream = torch.cuda.Stream(device)
-            stream.wait_stream(torch.cuda.current_stream(device))
-            with torch.cuda.stream(stream):
-                run(ws)  # warmup on a side stream
-            torch.cuda.current_stream(device).wait_stream(stream)
+            if side_stream_warmup:
+                stream = torch.cuda.Stream(device)
+                stream.wait_stream(torch.cuda.current_stream(device))
+                with torch.cuda.stream(stream):
+                    run(ws)  # warmup on a side stream
+                torch.cuda.current_stream(device).wait_stream(stream)
             torch.cuda.synchronize(device)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
@@ -988,9 +994,15 @@ def _matrix_rank_sturm32_tridiag_bracket_kernel(
     kidx = tl.arange(0, BLOCK)
     base = batch * K
     kmask = kidx < K
-    d = tl.load(D + base + kidx, mask=kmask, other=0.0)
-    ee = tl.load(E + base + kidx, mask=kidx < K - 1, other=0.0)
-    ee_prev = tl.load(E + base + kidx - 1, mask=(kidx >= 1) & kmask, other=0.0)
+    kc = tl.minimum(tl.cast(kidx, tl.int32), tl.cast(K - 1, tl.int32))
+    ec_idx = tl.minimum(tl.cast(kidx, tl.int32), tl.cast(K - 2, tl.int32))
+    ep_idx = tl.minimum(
+        tl.maximum(tl.cast(kidx, tl.int32) - 1, 0),
+        tl.cast(K - 2, tl.int32),
+    )
+    d = tl.where(kmask, tl.load(D + base + kc), 0.0)
+    ee = tl.where(kidx < K - 1, tl.load(E + base + ec_idx), 0.0)
+    ee_prev = tl.where((kidx >= 1) & kmask, tl.load(E + base + ep_idx), 0.0)
     gershgorin = tl.abs(d) + tl.abs(ee) + tl.abs(ee_prev)
     hi = tl.max(gershgorin, axis=0)
     dmax = tl.max(tl.abs(d), axis=0)
@@ -1102,9 +1114,15 @@ def _matrix_rank_bidiag32_to_tridiag_kernel(D, E, DD, EE, K, BLOCK: tl.constexpr
     kidx = tl.arange(0, BLOCK)
     base = batch * K
     kmask = kidx < K
-    d = tl.load(D + base + kidx, mask=kmask, other=0.0)
-    e_cur = tl.load(E + base + kidx, mask=kidx < K - 1, other=0.0)
-    e_prev = tl.load(E + base + kidx - 1, mask=(kidx >= 1) & kmask, other=0.0)
+    kc = tl.minimum(tl.cast(kidx, tl.int32), tl.cast(K - 1, tl.int32))
+    ec_idx = tl.minimum(tl.cast(kidx, tl.int32), tl.cast(K - 2, tl.int32))
+    ep_idx = tl.minimum(
+        tl.maximum(tl.cast(kidx, tl.int32) - 1, 0),
+        tl.cast(K - 2, tl.int32),
+    )
+    d = tl.where(kmask, tl.load(D + base + kc), 0.0)
+    e_cur = tl.where(kidx < K - 1, tl.load(E + base + ec_idx), 0.0)
+    e_prev = tl.where((kidx >= 1) & kmask, tl.load(E + base + ep_idx), 0.0)
     tl.store(DD + base + kidx, d * d + e_prev * e_prev, mask=kmask)
     tl.store(EE + base + kidx, d * e_cur, mask=kmask)
 
@@ -1131,9 +1149,15 @@ def _matrix_rank_sturm32_bidiag_bracket_kernel(
     kidx = tl.arange(0, BLOCK)
     base = batch * K
     kmask = kidx < K
-    dd = tl.load(D + base + kidx, mask=kmask, other=0.0)
-    ee = tl.load(E + base + kidx, mask=kidx < K - 1, other=0.0)
-    ee_prev = tl.load(E + base + kidx - 1, mask=(kidx >= 1) & kmask, other=0.0)
+    kc = tl.minimum(tl.cast(kidx, tl.int32), tl.cast(K - 1, tl.int32))
+    ec_idx = tl.minimum(tl.cast(kidx, tl.int32), tl.cast(K - 2, tl.int32))
+    ep_idx = tl.minimum(
+        tl.maximum(tl.cast(kidx, tl.int32) - 1, 0),
+        tl.cast(K - 2, tl.int32),
+    )
+    dd = tl.where(kmask, tl.load(D + base + kc), 0.0)
+    ee = tl.where(kidx < K - 1, tl.load(E + base + ec_idx), 0.0)
+    ee_prev = tl.where((kidx >= 1) & kmask, tl.load(E + base + ep_idx), 0.0)
     gershgorin = tl.abs(dd) + tl.abs(ee) + tl.abs(ee_prev)
     hi = tl.max(gershgorin, axis=0)
     dmax = tl.max(dd, axis=0)
@@ -1371,14 +1395,23 @@ def _matrix_rank_herm_tridiag_pad_init_kernel(A, W, SCALE, K, RS, WPITCH):
     wbase = W + b * WPITCH
     s = tl.load(SCALE + b)
     for rb in tl.range(0, (K + 63) // 64):
-        lr = rb * 64 + tl.arange(0, 64)
-        cc = c0 + lc
-        mask = (lr < K)[:, None] & (cc < K)[None, :]
+        # Keep every use of the row/col offsets in the expanded 2-D form:
+        # this XPU toolchain miscompiles compares expanded after the fact and
+        # gives a 1-D value used both directly and expanded conflicting
+        # layouts.  Its conjoined masked loads/stores also drop their
+        # predicates, so clamp the indices into bounds, load without a mask,
+        # and zero the padding lanes with tl.where.
+        lr2 = (rb * 64 + tl.arange(0, 64))[:, None]
+        cc2 = (c0 + lc)[None, :]
+        valid = (lr2 < K) & (cc2 < K)
+        lrc = tl.where(lr2 < K, lr2, K - 1)
+        ccc = tl.where(cc2 < K, cc2, K - 1)
         # Lower triangle only: read A[max(r,c), min(r,c)].
-        src_r = tl.maximum(lr[:, None], cc[None, :])
-        src_c = tl.minimum(lr[:, None], cc[None, :])
-        at = tl.load(a_base + src_r * K + src_c, mask=mask, other=0.0)
-        tl.store(wbase + lr[:, None] * RS + cc[None, :], at / s, mask=mask)
+        src_r = tl.maximum(lrc, ccc)
+        src_c = tl.minimum(lrc, ccc)
+        at = tl.load(a_base + (src_r * K + src_c))
+        at = tl.where(valid, at / s, 0.0)
+        tl.store(wbase + (lr2 * RS + cc2), at)
 
 
 @libentry()
@@ -1413,6 +1446,9 @@ def _matrix_rank_herm_tridiag_step_kernel(
     alpha = tl.where(x0 >= 0.0, -sigma, sigma)
     vnorm2 = 2.0 * sigma * (sigma + tl.abs(x0))
     tau = tl.where(vnorm2 > 0.0, 2.0 / vnorm2, 0.0)
+    # The loop stores the provisional reflector across all warps; without a
+    # barrier the scalar pivot overwrite below races with them.
+    tl.debug_barrier()
     tl.store(V + pid * RS + (J + 1), x0 - alpha)
     tl.store(D + pid * K + J, dj)
     tl.store(E + pid * K + J, alpha)
@@ -1424,7 +1460,22 @@ def _matrix_rank_herm_tridiag_step_kernel(
 
 @libentry()
 @triton.jit
-def _matrix_rank_herm_tridiag_mat_kernel(W, V, ACC, CSCA, J, RS, WPITCH, APITCH, NRT):
+def _matrix_rank_herm_tridiag_mat_kernel(
+    W,
+    V,
+    ACC,
+    PART,
+    CSCA,
+    J,
+    RS,
+    WPITCH,
+    APITCH,
+    PPITCH,
+    NRT,
+    SPLIT_CSCA: tl.constexpr,
+    SPLIT_ACC: tl.constexpr,
+    SINGLE_TILE: tl.constexpr,
+):
     # omega = W_trailing @ v (symmetric matvec), multi-program over
     # (col tile, row strip) with atomic accumulation.  NRT counts the
     # K-trimmed trailing tiles (cdiv(K-1-J, 64)): with c0/r0 = J+1+tile*64
@@ -1441,12 +1492,71 @@ def _matrix_rank_herm_tridiag_mat_kernel(W, V, ACC, CSCA, J, RS, WPITCH, APITCH,
     lc = tl.arange(0, 64)
     lr = tl.arange(0, 64)
     wbase = W + pid * WPITCH
-    tile = tl.load(wbase + (c0 + lc)[:, None] * RS + (r0 + lr)[None, :])
-    vc = tl.load(V + pid * RS + c0 + lc)
-    part = tl.sum(tl.trans(tile) * vc[None, :], axis=1)
-    tl.atomic_add(ACC + pid * APITCH + r0 + lr, part)
-    vp = tl.load(V + pid * RS + r0 + lr)
-    tl.atomic_add(CSCA + pid, tl.sum(part * vp, axis=0))
+    # Load the tile already transposed (index order swapped) instead of
+    # tl.trans: some XPU toolchains leave tt.trans layout inference
+    # unimplemented.
+    off = (c0 + lc)[None, :] * RS + (r0 + lr)[:, None]
+    tile = tl.load(wbase + off)
+    vc = tl.load(V + pid * RS + (c0 + lc)[None, :])
+    part = tl.sum(tile * vc, axis=1)
+    if SINGLE_TILE:
+        # One program per matrix, so a direct store replaces the atomic.
+        tl.store(ACC + pid * APITCH + r0 + lr, part)
+    elif SPLIT_ACC:
+        # Some backends' float tl.atomic_add silently loses/duplicates
+        # updates, so the multi-tile matvec writes per-program partials and
+        # a separate launch reduces them (_matrix_rank_herm_tridiag_mat_reduce).
+        tl.store(PART + pid * PPITCH + flat * 64 + lr, part)
+    else:
+        tl.atomic_add(ACC + pid * APITCH + r0 + lr, part)
+    if not SPLIT_CSCA:
+        # On some backends a 1-D reduction after this kernel's 2-D
+        # reduction makes core tiling abort, so there the v^T omega partial
+        # runs in its own launch (_matrix_rank_herm_tridiag_csca_kernel).
+        vp = tl.load(V + pid * RS + r0 + lr)
+        csca_part = tl.sum(part * vp, axis=0)
+        if SINGLE_TILE:
+            tl.store(CSCA + pid, csca_part)
+        else:
+            tl.atomic_add(CSCA + pid, csca_part)
+
+
+@libentry()
+@triton.jit
+def _matrix_rank_herm_tridiag_mat_reduce_kernel(PART, ACC, J, APITCH, PPITCH, NRT):
+    # Sum the per-(col tile, row strip) partials of the symmetric matvec
+    # over column tiles for each row strip.
+    pid = tl.program_id(0)
+    rt = tl.program_id(1)
+    lr = tl.arange(0, 64)
+    r0 = J + 1 + rt * 64
+    acc = tl.zeros((64,), dtype=PART.dtype.element_ty)
+    for ct in tl.range(0, NRT):
+        acc += tl.load(PART + pid * PPITCH + (ct * NRT + rt) * 64 + lr)
+    tl.store(ACC + pid * APITCH + r0 + lr, acc)
+
+
+@libentry()
+@triton.jit
+def _matrix_rank_herm_tridiag_csca_kernel(
+    ACC, V, CSCA, J, K, APITCH, RS, BLOCK: tl.constexpr
+):
+    # v^T omega for the completed matvec step J, from the fully accumulated
+    # ACC/V vectors in one program per matrix.  A separate launch because an
+    # in-kernel 1-D reduction after the matvec's 2-D tile reduction makes
+    # some XPU toolchains abort core tiling; the launch boundary also means
+    # no program reads a partially accumulated ACC.
+    pid = tl.program_id(0)
+    r = tl.arange(0, BLOCK)
+    mask = (r > J) & (r < K)
+    # XPU drops the predicates of a conjoined masked load; clamp the index
+    # (always in bounds: K <= RS and K < APITCH) and zero the tail with
+    # tl.where instead.
+    rc = tl.minimum(tl.cast(r, tl.int32), tl.cast(K - 1, tl.int32))
+    acc = tl.load(ACC + pid * APITCH + rc)
+    v = tl.load(V + pid * RS + rc)
+    prod = tl.where(mask, acc * v, 0.0)
+    tl.store(CSCA + pid, tl.sum(prod, axis=0))
 
 
 _HERM_TRIDIAG_BLOCKED_MIN_K = 768
@@ -1802,21 +1912,35 @@ def _matrix_rank_herm_tridiag_apply_kernel(
     # overflows fp32 (2e40 > 3.4e38) even though the final coefficient is
     # O(1).  The regrouped form never squares tau.
     coef = 0.5 * tau * (tau * cs)
-    om_r = tl.load(ACC + pid * APITCH + r0 + lr)
-    v_r = tl.load(V + pid * RS + r0 + lr)
-    om_c = tl.load(ACC + pid * APITCH + c0 + lc)
-    v_c = tl.load(V + pid * RS + c0 + lc)
+    # Keep every vector operand in its final 2-D orientation (rows = c, cols
+    # = r): some XPU toolchains mis-lay-out a 1-D value that is both used
+    # directly and later expanded with expand_dims.
+    c_off = (c0 + lc)[:, None]
+    r_off = (r0 + lr)[None, :]
+    om_r = tl.load(ACC + pid * APITCH + r_off)
+    v_r = tl.load(V + pid * RS + r_off)
+    om_c = tl.load(ACC + pid * APITCH + c_off)
+    v_c = tl.load(V + pid * RS + c_off)
     w_r = tau * om_r - coef * v_r
     w_c = tau * om_c - coef * v_c
-    ptrs = wbase + (c0 + lc)[:, None] * RS + (r0 + lr)[None, :]
+    ptrs = wbase + (c_off * RS + r_off)
     tile = tl.load(ptrs)
-    tile = tile - tl.reshape(v_c, (64, 1)) * tl.reshape(w_r, (1, 64))
-    tile = tile - tl.reshape(w_c, (64, 1)) * tl.reshape(v_r, (1, 64))
+    # Broadcast via expand_dims instead of tl.reshape: some XPU toolchains
+    # leave tt.reshape layout inference unimplemented.
+    tile = tile - v_c * w_r
+    tile = tile - w_c * v_r
     tl.store(ptrs, tile)
 
 
 def _herm_tridiag_workspace(
-    device, batch_count, k, work_dtype, atol_tensor, rtol_tensor, blocked
+    device,
+    batch_count,
+    k,
+    work_dtype,
+    atol_tensor,
+    rtol_tensor,
+    blocked,
+    split_acc=False,
 ):
     # All buffers the barrier-free tridiagonalization touches, allocated up
     # front so the launch sequence is a pure function of the workspace and
@@ -1825,6 +1949,11 @@ def _herm_tridiag_workspace(
     # fp64 and k < _HERM_TRIDIAG_BLOCKED_MIN_K never take it.
     kp = triton.cdiv(k, 64) * 64 + 64
     rs = kp  # hermitian input is square: rows == k
+    # Partial buffer for the non-atomic symmetric matvec reduction when a
+    # backend opts into it (split_acc).  Worst case nrt <= kp // 64 - 1
+    # tiles per side.  Only the unblocked path consumes it.
+    nrt_max = kp // 64
+    mpitch = nrt_max * nrt_max * 64
     nb_p = _HERM_TRIDIAG_PANEL
     slot = (3 + 2 * nb_p) * _HERM_TRIDIAG_SCRATCH_LINE
     ws = {
@@ -1833,6 +1962,7 @@ def _herm_tridiag_workspace(
         "rs": rs,
         "wpitch": kp * rs,
         "apitch": kp + 64,
+        "mpitch": mpitch,
         "pvp": kp * nb_p,
         "spitch": 2 * slot,
         "nb_p": nb_p,
@@ -1873,6 +2003,11 @@ def _herm_tridiag_workspace(
         "offdiag": torch.empty((batch_count, k), dtype=work_dtype, device=device),
         "taul": torch.empty((batch_count, k), dtype=work_dtype, device=device),
         "acc": torch.zeros((batch_count, kp + 64), dtype=work_dtype, device=device),
+        "mat_part": (
+            torch.empty((batch_count, mpitch), dtype=work_dtype, device=device)
+            if split_acc and not blocked
+            else None
+        ),
         "csca": torch.zeros((batch_count,), dtype=work_dtype, device=device),
         "e2_hi": torch.empty((batch_count, k), dtype=torch.float32, device=device),
         "e2_lo": torch.empty((batch_count, k), dtype=torch.float32, device=device),
@@ -1894,7 +2029,7 @@ def _herm_tridiag_workspace(
     return ws
 
 
-def _herm_tridiag_run(ws, k, batch_count, ds32):
+def _herm_tridiag_run(ws, k, batch_count, ds32, split_csca=False, split_acc=False):
     # The launch sequence of the barrier-free one-sided Householder
     # tridiagonalization: three kernels per column (reflector step /
     # symmetric matvec / rank-2 apply) plus the Sturm tail.  Kernel launch
@@ -1907,6 +2042,8 @@ def _herm_tridiag_run(ws, k, batch_count, ds32):
     w_buf, v_buf = ws["w_buf"], ws["v_buf"]
     diag, offdiag, taul = ws["diag"], ws["offdiag"], ws["taul"]
     acc, csca = ws["acc"], ws["csca"]
+    mpitch = ws["mpitch"]
+    mat_part = ws["mat_part"] if split_acc else acc
     _matrix_rank_scale_tol_kernel[(batch_count,)](
         ws["atol"], ws["scale"], ws["atol_s"], num_warps=1
     )
@@ -1938,19 +2075,48 @@ def _herm_tridiag_run(ws, k, batch_count, ds32):
         )
         if j + 1 < k:
             nrt = triton.cdiv(k - 1 - j, 64)
+            single_tile = (nrt * nrt) == 1
             _matrix_rank_herm_tridiag_mat_kernel[(batch_count, nrt * nrt)](
                 w_buf,
                 v_buf,
                 acc,
+                mat_part,
                 csca,
                 j,
                 rs,
                 wpitch,
                 apitch,
+                mpitch,
                 nrt,
+                SPLIT_CSCA=split_csca,
+                SPLIT_ACC=split_acc,
+                SINGLE_TILE=single_tile,
                 num_warps=4,
                 num_stages=1,
             )
+            if split_acc and not single_tile:
+                _matrix_rank_herm_tridiag_mat_reduce_kernel[(batch_count, nrt)](
+                    mat_part,
+                    acc,
+                    j,
+                    apitch,
+                    mpitch,
+                    nrt,
+                    num_warps=4,
+                    num_stages=1,
+                )
+            if split_csca:
+                _matrix_rank_herm_tridiag_csca_kernel[(batch_count,)](
+                    acc,
+                    v_buf,
+                    csca,
+                    j,
+                    k,
+                    apitch,
+                    rs,
+                    BLOCK=triton.next_power_of_2(k),
+                    num_warps=1,
+                )
             _matrix_rank_herm_tridiag_apply_kernel[(batch_count, nrt * nrt)](
                 w_buf,
                 v_buf,
@@ -2142,7 +2308,15 @@ def _herm_tridiag_sturm_tail(ws, k, batch_count, ds32):
 
 
 def _launch_herm_tridiag_rank(
-    matrix, atol_tensor, rtol_tensor, scale, out, k, batch_count, input
+    matrix,
+    atol_tensor,
+    rtol_tensor,
+    scale,
+    out,
+    k,
+    batch_count,
+    input,
+    options,
 ):
     # Non-iterative hermitian path: symmetrize into a PADDED work matrix,
     # tridiagonalize with per-column barrier-free Householder steps, then
@@ -2163,12 +2337,20 @@ def _launch_herm_tridiag_rank(
     # size).  The blocked path additionally requires passing a one-time
     # known-answer self-test on this backend (see _blocked_tridiag_ok):
     # a backend miscompile anywhere in the panel pipeline produces
-    # silently wrong ranks, not errors.
+    # silently wrong ranks, not errors.  Backends whose toolchain cannot
+    # compile or reliably run the blocked pipeline disable it through
+    # their launch options.
     blocked = (
         k >= _HERM_TRIDIAG_BLOCKED_MIN_K
         and work_dtype == torch.float32
+        and not options.disable_blocked_tridiag
         and _blocked_tridiag_ok(device)
     )
+    # Backends can split v^T omega into its own launch and replace the
+    # float-atomic matvec accumulation with per-program partials plus a
+    # reduction launch; otherwise the in-kernel atomics stay.
+    split_csca = options.split_csca
+    split_acc = options.split_acc
 
     def copy_in(ws):
         ws["staging"].copy_(matrix)
@@ -2185,18 +2367,36 @@ def _launch_herm_tridiag_rank(
         # switched off (e.g. by tests monkeypatching support_fp64).
         # blocked is in the key for the same reason (probe monkeypatching
         # in tests; in production the verdict is fixed per device).
-        ("herm_tridiag", k, batch_count, work_dtype, ds32, blocked, device.index),
+        (
+            "herm_tridiag",
+            k,
+            batch_count,
+            work_dtype,
+            ds32,
+            blocked,
+            split_csca,
+            split_acc,
+            device.index,
+        ),
         device,
         lambda: _herm_tridiag_workspace(
-            device, batch_count, k, work_dtype, atol_tensor, rtol_tensor, blocked
+            device,
+            batch_count,
+            k,
+            work_dtype,
+            atol_tensor,
+            rtol_tensor,
+            blocked,
+            split_acc,
         ),
         copy_in,
         lambda ws: (
             _herm_tridiag_blocked_run(ws, k, batch_count, ds32)
             if blocked
-            else _herm_tridiag_run(ws, k, batch_count, ds32)
+            else _herm_tridiag_run(ws, k, batch_count, ds32, split_csca, split_acc)
         ),
         copy_out,
+        side_stream_warmup=options.graph_side_stream_warmup,
     )
 
 
@@ -2220,14 +2420,20 @@ def _matrix_rank_bidiag_bf_init_kernel(
     wbase = W + b * WPITCH
     s = tl.load(SCALE + b)
     for rb in tl.range(0, (RS - 64) // 64):
-        rr = rb * 64 + tl.arange(0, 64)
-        cc = c0 + lc
-        mask = (rr < ROWS)[:, None] & (cc < K)[None, :]
+        # Expanded 2-D offsets only (see the hermitian pad-init kernel);
+        # conjoined masked loads/stores drop their predicates on this XPU
+        # toolchain, so clamp, load unmasked, and zero with tl.where.
+        rr2 = (rb * 64 + tl.arange(0, 64))[:, None]
+        cc2 = (c0 + lc)[None, :]
+        valid = (rr2 < ROWS) & (cc2 < K)
+        rrc = tl.where(rr2 < ROWS, rr2, ROWS - 1)
+        ccc = tl.where(cc2 < K, cc2, K - 1)
         if TALL:
-            at = tl.load(a_base + rr[:, None] * N + cc[None, :], mask=mask, other=0.0)
+            at = tl.load(a_base + (rrc * N + ccc))
         else:
-            at = tl.load(a_base + cc[None, :] * N + rr[:, None], mask=mask, other=0.0)
-        tl.store(wbase + cc[None, :] * RS + rr[:, None], at / s, mask=mask)
+            at = tl.load(a_base + (ccc * N + rrc))
+        at = tl.where(valid, at / s, 0.0)
+        tl.store(wbase + (cc2 * RS + rr2), at)
 
 
 @libentry()
@@ -2256,6 +2462,9 @@ def _matrix_rank_bidiag_lstep_kernel(W, V, D, TAU, ACC, J, K, RS, WPITCH, APITCH
     alpha = tl.where(x0 >= 0.0, -sigma, sigma)
     vnorm2 = 2.0 * sigma * (sigma + tl.abs(x0))
     tau = tl.where(vnorm2 > 0.0, 2.0 / vnorm2, 0.0)
+    # The loop stores the provisional reflector across all warps; without a
+    # barrier the scalar pivot overwrite below races with them.
+    tl.debug_barrier()
     tl.store(V + pid * RS + J, x0 - alpha)
     tl.store(D + pid * K + J, alpha)
     tl.store(TAU + pid * K + J, tau)
@@ -2265,7 +2474,21 @@ def _matrix_rank_bidiag_lstep_kernel(W, V, D, TAU, ACC, J, K, RS, WPITCH, APITCH
 
 @libentry()
 @triton.jit
-def _matrix_rank_bidiag_lmat_kernel(W, V, ACC, J, RS, WPITCH, APITCH, NRC, RB0):
+def _matrix_rank_bidiag_lmat_kernel(
+    W,
+    V,
+    ACC,
+    PART,
+    J,
+    RS,
+    WPITCH,
+    APITCH,
+    PPITCH,
+    NRC,
+    RB0,
+    SPLIT_ACC: tl.constexpr,
+    SINGLE_TILE: tl.constexpr,
+):
     # Left matvec omega[c] = sum_r W[c, r] * v[r] over trailing columns
     # c > J, multi-program over (col tile, row strip) with atomic
     # accumulation.  Row tiles below RB0 = J // 64 are skipped: v is zero
@@ -2282,7 +2505,30 @@ def _matrix_rank_bidiag_lmat_kernel(W, V, ACC, J, RS, WPITCH, APITCH, NRC, RB0):
     tile = tl.load(wbase + (c0 + lc)[:, None] * RS + (r0 + lr)[None, :])
     v2p = tl.load(V + pid * RS + r0 + lr)
     part = tl.sum(tile * v2p[None, :], axis=1)
-    tl.atomic_add(ACC + pid * APITCH + c0 + lc, part)
+    if SINGLE_TILE:
+        tl.store(ACC + pid * APITCH + c0 + lc, part)
+    elif SPLIT_ACC:
+        # Some backends' float tl.atomic_add silently loses/duplicates
+        # updates, so the multi-tile matvec writes per-program partials and
+        # a separate launch reduces them (_matrix_rank_bidiag_lmat_reduce).
+        tl.store(PART + pid * PPITCH + flat * 64 + lc, part)
+    else:
+        tl.atomic_add(ACC + pid * APITCH + c0 + lc, part)
+
+
+@libentry()
+@triton.jit
+def _matrix_rank_bidiag_lmat_reduce_kernel(PART, ACC, J, APITCH, PPITCH, NRC):
+    # Sum the per-(col tile, row strip) partials of the left matvec over
+    # the row strips for each column tile.
+    pid = tl.program_id(0)
+    ct = tl.program_id(1)
+    lc = tl.arange(0, 64)
+    c0 = J + 1 + ct * 64
+    acc = tl.zeros((64,), dtype=PART.dtype.element_ty)
+    for rc in tl.range(0, NRC):
+        acc += tl.load(PART + pid * PPITCH + (ct * NRC + rc) * 64 + lc)
+    tl.store(ACC + pid * APITCH + c0 + lc, acc)
 
 
 @libentry()
@@ -2306,13 +2552,15 @@ def _matrix_rank_bidiag_lapply_kernel(
     w = tl.load(ACC + pid * APITCH + c0 + lc) * tau
     v2p = tl.load(V + pid * RS + r0 + lr)
     tile = tl.load(wbase + (c0 + lc)[:, None] * RS + (r0 + lr)[None, :])
-    tile = tile - tl.reshape(w, (64, 1)) * tl.reshape(v2p, (1, 64))
+    tile = tile - w[:, None] * v2p[None, :]
     tl.store(wbase + (c0 + lc)[:, None] * RS + (r0 + lr)[None, :], tile)
 
 
 @libentry()
 @triton.jit
-def _matrix_rank_bidiag_rstep_kernel(W, U, E, TAU, ACC, J, K, RS, WPITCH, APITCH):
+def _matrix_rank_bidiag_rstep_kernel(
+    W, U, E, TAU, ACC, J, K, RS, WPITCH, UPITCH, APITCH
+):
     # Right reflector step J: row J on columns > J defines the reflector;
     # E[J] = +/-sigma.  Columns <= J contribute nothing (u has support on
     # c > J), so the pass starts at the (J+1)'s tile.
@@ -2324,16 +2572,30 @@ def _matrix_rank_bidiag_rstep_kernel(W, U, E, TAU, ACC, J, K, RS, WPITCH, APITCH
     x0 = tl.zeros((), dtype=dtype)
     for cb in tl.range((J + 1) // 64, (K + 63) // 64):
         c0 = cb * 64
-        ch = tl.load(wbase + (c0 + lc) * RS + J, mask=(c0 + lc) < K, other=0.0)
-        ch = ch * ((c0 + lc) > J).to(dtype)
-        tl.store(U + pid * K + c0 + lc, ch, mask=(c0 + lc) < K)
+        c = c0 + lc
+        # A masked load inside this loop returns non-zero data for the
+        # masked-out lanes on XPU (they would pollute ssq), so clamp the
+        # column index and zero the padding with tl.where instead.
+        c_int = tl.cast(c, tl.int32)
+        K_i = tl.cast(K, tl.int32)
+        cc = tl.where(c_int < K_i, c_int, K_i - 1)
+        ch = tl.load(wbase + cc * RS + J)
+        ch = tl.where(c_int < K_i, ch, 0.0)
+        ch = ch * (c_int > tl.cast(J, tl.int32)).to(dtype)
+        # A masked store inside this loop also corrupts the reduction on XPU;
+        # U is padded to UPITCH so the unmasked store stays in bounds (the
+        # padding lanes are zeroed by the tl.where above).
+        tl.store(U + pid * UPITCH + c, ch)
         ssq += tl.sum(ch * ch, axis=0)
-        x0 += tl.sum(ch * ((c0 + lc > J) & (c0 + lc < J + 2)).to(dtype), axis=0)
+        x0 += tl.sum(ch * ((c > J) & (c < J + 2)).to(dtype), axis=0)
     sigma = tl.sqrt(ssq)
     alpha = tl.where(x0 >= 0.0, -sigma, sigma)
     vnorm2 = 2.0 * sigma * (sigma + tl.abs(x0))
     tau = tl.where(vnorm2 > 0.0, 2.0 / vnorm2, 0.0)
-    tl.store(U + pid * K + (J + 1), x0 - alpha)
+    # The loop stores the provisional reflector across all warps; without a
+    # barrier the scalar pivot overwrite below races with them.
+    tl.debug_barrier()
+    tl.store(U + pid * UPITCH + (J + 1), x0 - alpha)
     tl.store(E + pid * K + J, alpha)
     tl.store(TAU + pid * K + J, tau)
     for cb in tl.range(0, APITCH // 64):
@@ -2342,7 +2604,23 @@ def _matrix_rank_bidiag_rstep_kernel(W, U, E, TAU, ACC, J, K, RS, WPITCH, APITCH
 
 @libentry()
 @triton.jit
-def _matrix_rank_bidiag_rmat_kernel(W, U, ACC, J, K, RS, WPITCH, APITCH, NCC, CC0):
+def _matrix_rank_bidiag_rmat_kernel(
+    W,
+    U,
+    ACC,
+    PART,
+    J,
+    K,
+    RS,
+    WPITCH,
+    UPITCH,
+    APITCH,
+    PPITCH,
+    NCC,
+    CC0,
+    SPLIT_ACC: tl.constexpr,
+    SINGLE_TILE: tl.constexpr,
+):
     # Right matvec omega[r] = sum_c W[c, r] * u[c] over trailing rows
     # r > J, multi-program over (row tile, col strip) with atomic
     # accumulation.  Column tiles below CC0 = (J+1) // 64 are skipped: u
@@ -2360,19 +2638,45 @@ def _matrix_rank_bidiag_rmat_kernel(W, U, ACC, J, K, RS, WPITCH, APITCH, NCC, CC
     c0 = (CC0 + cc) * 64
     wbase = W + pid * WPITCH
     rmask = (r0 + lr) < RS
-    tile = tl.load(
-        wbase + (c0 + lc)[:, None] * RS + (r0 + lr)[None, :],
-        mask=rmask[None, :],
-        other=0.0,
-    )
-    up = tl.load(U + pid * K + c0 + lc, mask=(c0 + lc) < K, other=0.0)
-    part = tl.sum(tl.trans(tile) * up[None, :], axis=1)
-    tl.atomic_add(ACC + pid * APITCH + r0 + lr, part)
+    # Transposed index order (see the hermitian matvec kernel): avoids
+    # tl.trans, which this XPU toolchain cannot infer a layout for, while
+    # reading exactly the same block.  A 2-D mask of shape (64, 1) is
+    # miscompiled on XPU, so clamp the straddling rows onto the last W
+    # column, which stays zero (it is padding beyond the row pitch).
+    r_clamped = tl.where(r0 + lr < RS, r0 + lr, RS - 1)
+    off = (c0 + lc)[None, :] * RS + r_clamped[:, None]
+    tile = tl.load(wbase + off)
+    up = tl.load(U + pid * UPITCH + c0 + lc)
+    part = tl.sum(tile * up[None, :], axis=1)
+    if SINGLE_TILE:
+        tl.store(ACC + pid * APITCH + r0 + lr, part, mask=rmask)
+    elif SPLIT_ACC:
+        tl.store(PART + pid * PPITCH + flat * 64 + lr, part)
+    else:
+        tl.atomic_add(ACC + pid * APITCH + r0 + lr, part)
 
 
 @libentry()
 @triton.jit
-def _matrix_rank_bidiag_rapply_kernel(W, U, TAU, ACC, J, K, RS, WPITCH, APITCH, NTR):
+def _matrix_rank_bidiag_rmat_reduce_kernel(PART, ACC, J, RS, APITCH, PPITCH, NCC):
+    # Sum the per-(row tile, col strip) partials of the right matvec over
+    # the column strips for each row tile.
+    pid = tl.program_id(0)
+    rt = tl.program_id(1)
+    lr = tl.arange(0, 64)
+    r0 = J + 1 + rt * 64
+    acc = tl.zeros((64,), dtype=PART.dtype.element_ty)
+    for cc in tl.range(0, NCC):
+        acc += tl.load(PART + pid * PPITCH + (rt * NCC + cc) * 64 + lr)
+    rmask = (r0 + lr) < RS
+    tl.store(ACC + pid * APITCH + r0 + lr, acc, mask=rmask)
+
+
+@libentry()
+@triton.jit
+def _matrix_rank_bidiag_rapply_kernel(
+    W, U, TAU, ACC, J, K, RS, WPITCH, UPITCH, APITCH, NTR
+):
     # Right trailing rank-1 update W[c, r] -= u[c] * (tau * omega[r]),
     # one program per (col tile, row strip).  Same RS-straddle mask as
     # the right matvec.
@@ -2386,24 +2690,32 @@ def _matrix_rank_bidiag_rapply_kernel(W, U, TAU, ACC, J, K, RS, WPITCH, APITCH, 
     lr = tl.arange(0, 64)
     wbase = W + pid * WPITCH
     tau = tl.load(TAU + pid * K + J)
-    rmask = (r0 + lr) < RS
-    wu = tl.load(ACC + pid * APITCH + r0 + lr, mask=rmask, other=0.0) * tau
-    up = tl.load(U + pid * K + c0 + lc, mask=(c0 + lc) < K, other=0.0)
-    tile = tl.load(
-        wbase + (c0 + lc)[:, None] * RS + (r0 + lr)[None, :],
-        mask=rmask[None, :],
-        other=0.0,
-    )
-    tile = tile - tl.reshape(up, (64, 1)) * tl.reshape(wu, (1, 64))
-    tl.store(
-        wbase + (c0 + lc)[:, None] * RS + (r0 + lr)[None, :],
-        tile,
-        mask=rmask[None, :],
-    )
+    # Rows past the row pitch are clamped onto the zero padding row/column
+    # (UACC[RS-1] is zeroed by the step and never written with a non-zero
+    # value; W[:, RS-1] is padding): avoids the 2-D masked load/store and the
+    # (1, 64) mask shape, both miscompiled on XPU.  The invalid lanes update
+    # zeros with a zero weight and store zero back onto the padding slot.
+    r_clamped = tl.where(r0 + lr < RS, r0 + lr, RS - 1)
+    wu = tl.load(ACC + pid * APITCH + r_clamped) * tau
+    up = tl.load(U + pid * UPITCH + c0 + lc)
+    ptrs = wbase + (c0 + lc)[:, None] * RS + r_clamped[None, :]
+    tile = tl.load(ptrs)
+    tile = tile - up[:, None] * wu[None, :]
+    tl.store(ptrs, tile)
 
 
 def _bidiag_workspace(
-    device, batch_count, m, n, k, rows, work_dtype, atol_tensor, rtol_tensor, ds32
+    device,
+    batch_count,
+    m,
+    n,
+    k,
+    rows,
+    work_dtype,
+    atol_tensor,
+    rtol_tensor,
+    ds32,
+    split_acc=False,
 ):
     # All buffers the barrier-free bidiagonalization touches, allocated up
     # front so the launch sequence is a pure function of the workspace and
@@ -2411,6 +2723,12 @@ def _bidiag_workspace(
     kp = triton.cdiv(k, 64) * 64 + 64  # one slack tile: tile accesses are
     rs = triton.cdiv(rows, 64) * 64 + 64  # mostly unmasked and must not
     # run off the allocation
+    # Partial buffer for the non-atomic matvec reduction when a backend opts
+    # into it (split_acc).  The right matvec grid has up to
+    # (nrc_full + 1) * ncc_full programs, the left one fewer.
+    nrc_full = (rs - 64) // 64
+    ncc_full = (kp - 64) // 64
+    ppitch = (nrc_full + 1) * ncc_full * 64
     ws = {
         "device_index": device.index,
         "kp": kp,
@@ -2421,7 +2739,11 @@ def _bidiag_workspace(
         # time, so one row per batch suffices for each (the step kernels
         # zero the prefix explicitly when storing the reflector).
         "v_buf": torch.zeros((batch_count, rs), dtype=work_dtype, device=device),
-        "u_buf": torch.zeros((batch_count, k), dtype=work_dtype, device=device),
+        # Padded to kp so the right-step reflector row can be stored unmasked
+        # (masked loads/stores inside the step loop miscompile on XPU); the
+        # padding is zero-initialized and never written with non-zero data.
+        "upitch": kp,
+        "u_buf": torch.zeros((batch_count, kp), dtype=work_dtype, device=device),
         "diag": torch.empty((batch_count, k), dtype=work_dtype, device=device),
         "offdiag": torch.empty((batch_count, k), dtype=work_dtype, device=device),
         "taul": torch.empty((batch_count, k), dtype=work_dtype, device=device),
@@ -2431,6 +2753,12 @@ def _bidiag_workspace(
         # updated, never read).
         "acc": torch.zeros((batch_count, kp + 64), dtype=work_dtype, device=device),
         "uacc": torch.zeros((batch_count, rs + 64), dtype=work_dtype, device=device),
+        "mat_part": (
+            torch.empty((batch_count, ppitch), dtype=work_dtype, device=device)
+            if split_acc
+            else None
+        ),
+        "ppitch": ppitch,
         "staging": torch.empty((batch_count, m, n), dtype=work_dtype, device=device),
         "atol": torch.empty((batch_count,), dtype=atol_tensor.dtype, device=device),
         "rtol": torch.empty((batch_count,), dtype=rtol_tensor.dtype, device=device),
@@ -2470,7 +2798,7 @@ def _bidiag_workspace(
     return ws
 
 
-def _bidiag_run(ws, m, n, k, rows, batch_count, ds32):
+def _bidiag_run(ws, m, n, k, rows, batch_count, ds32, split_acc=False):
     # The launch sequence of the barrier-free Golub-Kahan
     # bidiagonalization: six kernels per column (left reflector / matvec /
     # apply, then right reflector / matvec / apply) plus the Sturm tail.
@@ -2480,10 +2808,13 @@ def _bidiag_run(ws, m, n, k, rows, batch_count, ds32):
     # graph-captured.
     kp, rs = ws["kp"], ws["rs"]
     wpitch = ws["wpitch"]
+    upitch = ws["upitch"]
     w_buf, v_buf, u_buf = ws["w_buf"], ws["v_buf"], ws["u_buf"]
     diag, offdiag = ws["diag"], ws["offdiag"]
     taul, taur = ws["taul"], ws["taur"]
     acc, uacc = ws["acc"], ws["uacc"]
+    ppitch = ws["ppitch"]
+    mat_part = ws["mat_part"] if split_acc else acc
     _matrix_rank_scale_tol_kernel[(batch_count,)](
         ws["atol"], ws["scale"], ws["atol_s"], num_warps=1
     )
@@ -2525,19 +2856,35 @@ def _bidiag_run(ws, m, n, k, rows, batch_count, ds32):
             num_stages=1,
         )
         if ntl > 0:
+            single_l = (ntl * nrct) == 1
             _matrix_rank_bidiag_lmat_kernel[(batch_count, ntl * nrct)](
                 w_buf,
                 v_buf,
                 acc,
+                mat_part,
                 j,
                 rs,
                 wpitch,
                 kp,
+                ppitch,
                 nrct,
                 rb0,
+                SPLIT_ACC=split_acc,
+                SINGLE_TILE=single_l,
                 num_warps=4,
                 num_stages=1,
             )
+            if split_acc and not single_l:
+                _matrix_rank_bidiag_lmat_reduce_kernel[(batch_count, ntl)](
+                    mat_part,
+                    acc,
+                    j,
+                    kp,
+                    ppitch,
+                    nrct,
+                    num_warps=4,
+                    num_stages=1,
+                )
             _matrix_rank_bidiag_lapply_kernel[(batch_count, ntl * nrct)](
                 w_buf,
                 v_buf,
@@ -2567,24 +2914,43 @@ def _bidiag_run(ws, m, n, k, rows, batch_count, ds32):
                 k,
                 rs,
                 wpitch,
+                upitch,
                 rs,
                 num_warps=4,
                 num_stages=1,
             )
+            single_r = (ntr * ncct) == 1
             _matrix_rank_bidiag_rmat_kernel[(batch_count, ntr * ncct)](
                 w_buf,
                 u_buf,
                 uacc,
+                mat_part,
                 j,
                 k,
                 rs,
                 wpitch,
+                upitch,
                 rs,
+                ppitch,
                 ncct,
                 cc0,
+                SPLIT_ACC=split_acc,
+                SINGLE_TILE=single_r,
                 num_warps=4,
                 num_stages=1,
             )
+            if split_acc and not single_r:
+                _matrix_rank_bidiag_rmat_reduce_kernel[(batch_count, ntr)](
+                    mat_part,
+                    uacc,
+                    j,
+                    rs,
+                    rs,
+                    ppitch,
+                    ncct,
+                    num_warps=4,
+                    num_stages=1,
+                )
             _matrix_rank_bidiag_rapply_kernel[(batch_count, ntl * ntr)](
                 w_buf,
                 u_buf,
@@ -2594,6 +2960,7 @@ def _bidiag_run(ws, m, n, k, rows, batch_count, ds32):
                 k,
                 rs,
                 wpitch,
+                upitch,
                 rs,
                 ntr,
                 num_warps=4,
@@ -2661,7 +3028,18 @@ def _bidiag_run(ws, m, n, k, rows, batch_count, ds32):
 
 
 def _launch_bidiag_rank(
-    matrix, atol_tensor, rtol_tensor, scale, out, m, n, k, rows, batch_count, input
+    matrix,
+    atol_tensor,
+    rtol_tensor,
+    scale,
+    out,
+    m,
+    n,
+    k,
+    rows,
+    batch_count,
+    input,
+    options,
 ):
     # Non-hermitian path past the fused-Jacobi size limits: copy into a
     # PADDED tall work matrix, reduce to bidiagonal form with per-column
@@ -2674,6 +3052,7 @@ def _launch_bidiag_rank(
     # Devices without native FP64 take the pure-FP32 double-single Sturm
     # tail; float64 input never reaches here on them (entry fail-fast).
     ds32 = work_dtype == torch.float32 and not _native_fp64_supported()
+    split_acc = options.split_acc
 
     def copy_in(ws):
         ws["staging"].copy_(matrix)
@@ -2686,7 +3065,7 @@ def _launch_bidiag_rank(
 
     _mr_graph_cached(
         # ds32 is part of the key, same reason as the herm path above.
-        ("bidiag", m, n, batch_count, work_dtype, ds32, device.index),
+        ("bidiag", m, n, batch_count, work_dtype, ds32, split_acc, device.index),
         device,
         lambda: _bidiag_workspace(
             device,
@@ -2699,11 +3078,84 @@ def _launch_bidiag_rank(
             atol_tensor,
             rtol_tensor,
             ds32,
+            split_acc,
         ),
         copy_in,
-        lambda ws: _bidiag_run(ws, m, n, k, rows, batch_count, ds32),
+        lambda ws: _bidiag_run(ws, m, n, k, rows, batch_count, ds32, split_acc),
         copy_out,
+        side_stream_warmup=options.graph_side_stream_warmup,
     )
+
+
+def _launch_rank2_default(
+    *,
+    batch_count,
+    matrix,
+    atol_ptr,
+    rtol_ptr,
+    scale,
+    out,
+    atol_s,
+    rtol_s,
+    m,
+    n,
+    rows,
+    block_r,
+    hermitian,
+    scalar_tol,
+    relative_epsilon,
+    absolute_epsilon,
+    num_warps,
+):
+    _matrix_rank_rank2_kernel[(batch_count,)](
+        matrix,
+        atol_ptr,
+        rtol_ptr,
+        scale,
+        out,
+        atol_s,
+        rtol_s,
+        M=m,
+        N=n,
+        ROWS=rows,
+        TALL=m >= n,
+        HERMITIAN=hermitian,
+        BLOCK_R=block_r,
+        REL_EPS=relative_epsilon,
+        ABS_EPS=absolute_epsilon,
+        SCALAR_TOL=scalar_tol,
+        num_warps=num_warps,
+    )
+
+
+class _MatrixRankLaunchOptions:
+    """Kernel-path configuration supplied by backend overrides.
+
+    The defaults reproduce the generic GPU dispatch unchanged.  Backends
+    whose toolchain has different compiler/runtime constraints pass an
+    instance from their ``ops/linalg_matrix_rank.py`` override instead of
+    this module branching on the vendor.
+    """
+
+    def __init__(
+        self,
+        *,
+        disable_blocked_tridiag=False,
+        split_csca=False,
+        split_acc=False,
+        force_decompositions=False,
+        graph_side_stream_warmup=True,
+        rank2_launcher=None,
+    ):
+        self.disable_blocked_tridiag = disable_blocked_tridiag
+        self.split_csca = split_csca
+        self.split_acc = split_acc
+        self.force_decompositions = force_decompositions
+        self.graph_side_stream_warmup = graph_side_stream_warmup
+        self.rank2_launcher = rank2_launcher or _launch_rank2_default
+
+
+_DEFAULT_LAUNCH_OPTIONS = _MatrixRankLaunchOptions()
 
 
 def _launch_matrix_rank(
@@ -2711,9 +3163,12 @@ def _launch_matrix_rank(
     atol,
     rtol,
     hermitian,
+    options=None,
 ):
     # atol/rtol are tolerance descriptors: Python floats on the scalar fast
     # path, device tensors (batch shape) otherwise.
+    if options is None:
+        options = _DEFAULT_LAUNCH_OPTIONS
     output_shape = input.shape[:-2]
     m, n = input.shape[-2:]
     k = min(m, n)
@@ -2729,17 +3184,28 @@ def _launch_matrix_rank(
     # tridiagonalization threshold to 32, non-hermitian falls to
     # bidiagonalization.
     avoid_fused_k32 = not native_fp64 and not is_fp64 and k == 32
-    herm_tridiag = hermitian and k >= (
+    # Some backends opt out of the fused-Jacobi kernel entirely (their
+    # toolchain cannot lower its mixed 2-D/1-D reductions); the per-column
+    # decompositions use uniform reductions there, so route every size to
+    # them (correctness first; the decomposition has higher launch overhead
+    # for tiny matrices).
+    avoid_fused = avoid_fused_k32 or (not native_fp64 and options.force_decompositions)
+    herm_min_k = (
         _HERM_TRIDIAG_MIN_K_FP64
         if is_fp64
         else (_HERM_TRIDIAG_MIN_K_FP32 if native_fp64 else 32)
     )
+    if avoid_fused:
+        # k == 1 / k == 2 are handled by their dedicated kernels above this
+        # branch; every larger hermitian order goes to tridiagonalization.
+        herm_min_k = 3
+    herm_tridiag = hermitian and k >= herm_min_k
     # Single-program fused Jacobi eligibility (no grid synchronization by
     # construction).  Everything beyond this goes to the barrier-free
     # decompositions (hermitian tridiagonalization / bidiagonalization),
     # whose per-column kernels synchronize at launch boundaries.
     fused_eligible = (
-        not avoid_fused_k32
+        not avoid_fused
         and rows <= _FUSED_JACOBI_MAX_ROWS
         and (
             (
@@ -2848,28 +3314,36 @@ def _launch_matrix_rank(
                 num_warps=num_warps,
             )
         elif k == 2:
-            _matrix_rank_rank2_kernel[(batch_count,)](
-                matrix,
-                atol_ptr,
-                rtol_ptr,
-                scale,
-                out,
-                atol_s,
-                rtol_s,
-                M=m,
-                N=n,
-                ROWS=rows,
-                TALL=m >= n,
-                HERMITIAN=hermitian,
-                BLOCK_R=block_r,
-                REL_EPS=relative_epsilon,
-                ABS_EPS=absolute_epsilon,
-                SCALAR_TOL=scalar_tol,
+            options.rank2_launcher(
+                batch_count=batch_count,
+                matrix=matrix,
+                atol_ptr=atol_ptr,
+                rtol_ptr=rtol_ptr,
+                scale=scale,
+                out=out,
+                atol_s=atol_s,
+                rtol_s=rtol_s,
+                m=m,
+                n=n,
+                rows=rows,
+                block_r=block_r,
+                hermitian=hermitian,
+                scalar_tol=scalar_tol,
+                relative_epsilon=relative_epsilon,
+                absolute_epsilon=absolute_epsilon,
                 num_warps=num_warps,
             )
         elif herm_tridiag:
             _launch_herm_tridiag_rank(
-                matrix, atol_tensor, rtol_tensor, scale, out, k, batch_count, input
+                matrix,
+                atol_tensor,
+                rtol_tensor,
+                scale,
+                out,
+                k,
+                batch_count,
+                input,
+                options,
             )
         elif use_bidiag:
             _launch_bidiag_rank(
@@ -2884,6 +3358,7 @@ def _launch_matrix_rank(
                 rows,
                 batch_count,
                 input,
+                options,
             )
         else:
             # fused_eligible: small hermitian matrices and small non-hermitian
@@ -2971,11 +3446,10 @@ def _correct_negative_tolerance_rank(input, result, atol, rtol, hermitian):
     return torch.where(nonzero, k, result)
 
 
-def linalg_matrix_rank(input, *, atol=None, rtol=None, hermitian=False):
-    """Computes numerical matrix rank using shape-specialized Triton kernels."""
-    logger.debug("GEMS LINALG_MATRIX_RANK")
+def _linalg_matrix_rank_impl(
+    input, *, atol=None, rtol=None, hermitian=False, options=None
+):
     _check_input(input, hermitian)
-
     output_shape = input.shape[:-2]
     # Validate tolerances BEFORE the empty-input return: native torch runs
     # its same-device / non-complex tolerance checks first, so an empty
@@ -2988,12 +3462,19 @@ def linalg_matrix_rank(input, *, atol=None, rtol=None, hermitian=False):
         atol_val,
         rtol_val,
         hermitian,
+        options,
     )
     if _needs_negative_tolerance_fixup(atol, rtol):
         result = _correct_negative_tolerance_rank(
             input, result, atol_val, rtol_val, hermitian
         )
     return result
+
+
+def linalg_matrix_rank(input, *, atol=None, rtol=None, hermitian=False):
+    """Computes numerical matrix rank using shape-specialized Triton kernels."""
+    logger.debug("GEMS LINALG_MATRIX_RANK")
+    return _linalg_matrix_rank_impl(input, atol=atol, rtol=rtol, hermitian=hermitian)
 
 
 def linalg_matrix_rank_tol(input, tol, hermitian=False):

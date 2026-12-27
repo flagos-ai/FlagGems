@@ -115,6 +115,19 @@ def cudnn_convolution_backward_torch_op(
 
 
 class CudnnConvolutionBackwardBenchmark(base.GenericBenchmarkExcluse1D):
+    def record_shapes(
+        self, grad, inp, weight, padding, stride, dilation, groups, *flags
+    ):
+        case = (
+            tuple(inp.shape),
+            tuple(weight.shape),
+            tuple(stride),
+            tuple(padding),
+            tuple(dilation),
+            groups,
+        )
+        return {"baseline_key": str(case), "case": case}
+
     def set_shapes(self, shape_file_path=None):
         self.shapes = CUDNN_CONV_BACKWARD_CASES
         self.shape_desc = (
