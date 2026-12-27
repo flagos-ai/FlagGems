@@ -96,8 +96,14 @@ def _fill_forward_tle_kernel(
     lanes = tl.arange(0, BLOCK)
 
     if HAS_TENSOR:
-        v = tl.load(value_ptr).to(elem_ty)
-        tile = tl.zeros([BLOCK], dtype=elem_ty) + v
+        if IS_BOOL:
+            # ATen uses nonzero truthiness for bool fills, including
+            # fractional floating-point scalar tensors.
+            v = (tl.load(value_ptr) != 0).to(tl.int8)
+            tile = (tl.zeros([BLOCK], dtype=tl.int8) + v).to(elem_ty)
+        else:
+            v = tl.load(value_ptr).to(elem_ty)
+            tile = tl.zeros([BLOCK], dtype=elem_ty) + v
     elif IS_BOOL:
         v = (val_i != 0).to(tl.int8)
         tile = (tl.zeros([BLOCK], dtype=tl.int8) + v).to(elem_ty)
@@ -198,6 +204,13 @@ def _launch_fill_contiguous(out, value):
     n = out.numel()
     if n == 0:
         return out
+    if out.dtype == torch.bool:
+        # FlagTree 0.7 cannot lower a TLE buffer copy directly to tt.ptr<i1>.
+        # Use an 8-bit view for the byte-exact bool storage while preserving
+        # ATen's nonzero truthiness for tensor and scalar values.
+        if isinstance(value, torch.Tensor):
+            value = bool(value.item())
+        return _launch_fill_contiguous(out.view(torch.uint8), int(bool(value)))
     if out.dtype == torch.float64:
         # BiShengHIR on 910B4 lacks native fp64 vector add; fill bit-exact via int64 view.
         if isinstance(value, torch.Tensor):
@@ -215,6 +228,11 @@ def _launch_fill_contiguous(out, value):
     if isinstance(value, torch.Tensor):
         if value.device != out.device:
             value = value.item()
+        elif value.dtype == torch.float64 and out.dtype != torch.float64:
+            # Ascend 910B4 cannot lower device-side f64 -> lower precision
+            # conversion in this kernel.  Materialize the scalar on host and
+            # let the typed scalar path perform the conversion.
+            value = value.item()
         else:
             has_tensor = True
             value_ptr = value
@@ -225,6 +243,11 @@ def _launch_fill_contiguous(out, value):
             val_i = 1 if value else 0
         else:
             val_i = int(value)
+            info = torch.iinfo(out.dtype)
+            if val_i < info.min or val_i > info.max:
+                raise RuntimeError(
+                    f"value cannot be converted to {out.dtype} without overflow"
+                )
 
     block = _forward_block(out.element_size(), n)
     num_full = n // block

@@ -468,3 +468,18 @@ def test_fill_tensor_strided_view(shape, slc, dtype):
     flag_gems.fill_tensor_(x_view, value_tensor)
 
     utils.gems_assert_equal(x, ref_x)
+
+
+@pytest.mark.fill_tensor
+def test_fill_bool_tensor_value_uses_nonzero_truthiness():
+    out = torch.empty((17,), dtype=torch.bool, device=flag_gems.device)
+    value = torch.tensor(0.5, dtype=torch.float32, device=flag_gems.device)
+    out = flag_gems.fill_tensor(out, value)
+    assert bool(out.all().item())
+
+
+@pytest.mark.fill_scalar
+def test_fill_integer_scalar_overflow_raises():
+    out = torch.empty((4,), dtype=torch.int8, device=flag_gems.device)
+    with pytest.raises((RuntimeError, OverflowError)):
+        flag_gems.fill_scalar(out, 128)
