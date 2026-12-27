@@ -225,13 +225,12 @@ def test_clone_ascend_large_shapes(shape, dtype):
     "memory_format", [torch.preserve_format, torch.contiguous_format]
 )
 def test_clone_float8_e8m0fnu(transposed, memory_format):
-    raw = torch.arange(16, device=flag_gems.device, dtype=torch.uint8).reshape(4, 4)
+    raw = torch.arange(16, dtype=torch.uint8).to(flag_gems.device).reshape(4, 4)
     if transposed:
         raw = raw.t()
     x = raw.view(torch.float8_e8m0fnu)
 
-    with flag_gems.use_gems(include=["clone"]):
-        y = x.clone(memory_format=memory_format)
+    y = flag_gems.clone(x, memory_format=memory_format)
 
     assert y.dtype == torch.float8_e8m0fnu
     assert y.shape == x.shape
