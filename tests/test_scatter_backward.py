@@ -54,10 +54,21 @@ def make_case(
     return (inputs, params)
 
 
+# GCU300 TOPSOP aborts on the suite's int64 indices. Keep the reference
+# differentiable through the copies without changing the registered call.
+_CPU_SCATTER_REF = flag_gems.vendor_name == "enflame" and not utils.int64_is_supported
+
+
+def _reference(x, dim, index, src):
+    if _CPU_SCATTER_REF:
+        return torch.scatter(x.cpu(), dim, index.cpu(), src.cpu()).to(x.device)
+    return torch.scatter(x, dim, index, src)
+
+
 def forward(inputs, p):
     x = inputs[0]
     _ = p["op"]
-    return torch.scatter(x, p["dim"], p["index"], inputs[1])
+    return _reference(x, p["dim"], p["index"], inputs[1])
 
 
 def candidate(g, inputs, p, result):
@@ -162,7 +173,7 @@ def test_registered_forward_backward(op):
     expected = forward(refs, p)
 
     def invoke():
-        return forward(xs, p)
+        return torch.scatter(xs[0], p["dim"], p["index"], xs[1])
 
     grad = torch.randn_like(expected)
     want = torch.autograd.grad(expected, refs, grad)
@@ -405,7 +416,7 @@ def test_scalar_scatter_native_unsupported_gradient_shape(
         src = torch.tensor([2.0], device=x.device, dtype=dtype, requires_grad=src_grad)
         index = torch.tensor(0, device=x.device)
         extra = {}
-        if module is torch and x.device.type in ("musa", "npu"):
+        if module is torch and (x.device.type in ("musa", "npu") or _CPU_SCATTER_REF):
             # CPU supports the mixed-rank forward required to check the VJP.
             x = x.detach().cpu().requires_grad_()
             src = src.detach().cpu().requires_grad_(src_grad)
@@ -439,7 +450,7 @@ def test_scalar_scatter_invalid_dim(op, dim):
         flag_gems.scatter(x, dim, index, src, **extra)
     if x.device.type != "npu":
         with pytest.raises(IndexError):
-            torch.scatter(x, dim, index, src, **extra)
+            _reference(x, dim, index, src)
     else:
         with pytest.raises((IndexError, RuntimeError), match="dim|Dim|aclnnScatter"):
             torch.scatter(x, dim, index, src, **extra)
@@ -477,7 +488,7 @@ def test_scatter_repeated_destinations_vjp(k):
     rx = utils.to_reference(x.detach().clone()).requires_grad_(True)
     rs = utils.to_reference(src.detach().clone()).requires_grad_(True)
     y = flag_gems.ops.scatter(x, 1, idx, src)
-    ref = torch.scatter(rx, 1, utils.to_reference(idx), rs)
+    ref = _reference(rx, 1, utils.to_reference(idx), rs)
     g = torch.randn_like(x)
     actual = torch.autograd.grad(y, (x, src), g)
     expected = torch.autograd.grad(ref, (rx, rs), utils.to_reference(g))
@@ -505,7 +516,7 @@ def test_transposed_scatter_layout():
     x = torch.randn(3, 4, device=flag_gems.device).t().requires_grad_()
     index = torch.zeros((4, 1), device=x.device, dtype=torch.long)
     src = torch.ones((4, 1), device=x.device)
-    expected = torch.scatter(x, 1, index, src)
+    expected = _reference(x, 1, index, src)
     actual = flag_gems.ops.scatter(x, 1, index, src)
     assert actual.stride() == expected.stride()
     utils.gems_assert_equal(actual, utils.to_reference(expected))
@@ -517,7 +528,7 @@ def test_frozen_larger_source():
     src = torch.randn_like(x)
     index = torch.tensor([[0], [2]], device=x.device)
     y = flag_gems.ops.scatter(x, 1, index, src)
-    ref = torch.scatter(x, 1, index, src)
+    ref = _reference(x, 1, index, src)
     grad = torch.randn_like(x)
     utils.gems_assert_equal(
         torch.autograd.grad(y, x, grad)[0],
@@ -537,6 +548,6 @@ def test_invalid_scatter_shape(shape):
     ]
     src = torch.randn(shape, device=x.device)
     error = IndexError if len(shape) == 1 else RuntimeError
-    for fn in (torch.scatter, flag_gems.scatter):
+    for fn in (_reference, flag_gems.scatter):
         with pytest.raises(error):
             fn(x, 1, index, src)

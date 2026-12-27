@@ -76,13 +76,18 @@ def gather_kernel(
     # A scalar update can only address element zero. Avoid generating a
     # vector gather with a constant address, unsupported by CANN lowering.
     if N == 1 and SIZE == 1 and len(SHAPE) == 1:
+        valid = tl.load(I) == 0
         if CLEAR:
-            tl.store(O, 0)
+            tl.store(O, 0, valid)
         else:
-            tl.store(O, tl.load(G))
+            tl.store(O, tl.where(valid, tl.load(G), 0))
         return
     i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
     live = i < N
+    if SIZE == 0:
+        if not CLEAR:
+            tl.store(O + i, 0, live)
+        return
     coords = ()
     rem = i
     for d in tl.static_range(len(SHAPE) - 1, -1, -1):
@@ -90,6 +95,9 @@ def gather_kernel(
         rem = rem // SHAPE[d]
     index = tl.load(I + offset(i, SHAPE, IS), live, other=0).to(tl.int64)
     valid = live & (index >= 0) & (index < SIZE)
+    # Keep invalid lanes on a real element even on backends that do not
+    # reliably fill a masked indirect load with the requested other value.
+    index = tl.where(valid, index, 0)
     address = tl.full((B,), 0, tl.int64)
     for d in tl.static_range(len(SHAPE)):
         c = index if d == DIM else coords[d]
@@ -97,11 +105,12 @@ def gather_kernel(
             address += c * XS[d]
         else:
             address += c * GS[d]
+    address = tl.where(valid, address, 0)
     if CLEAR:
         tl.store(O + address, 0, valid)
     else:
-        value = tl.load(G + address, valid, other=0)
-        tl.store(O + i, value, live)
+        value = tl.load(G + address)
+        tl.store(O + i, tl.where(valid, value, 0), live)
 
 
 def gather(grad, dim, index):
@@ -134,9 +143,7 @@ def clear(grad, dim, index):
             if device.vendor_name == "kunlunxin":
                 # A partial masked indirect store can also clear the last
                 # indexed column in row zero. Use exactly the live lanes.
-                _check_kunlun_scatter_bounds(index, out.size(dim))
-                _kunlun_set(None, index, out, dim)
-                return out
+                return _kunlun_autograd_set(None, index, out, dim)
             gather_kernel[triton.cdiv(index.numel(), 256),](
                 grad,
                 index,
@@ -176,12 +183,14 @@ def scatter_set_kernel(
         coords = (rem % SHAPE[d],) + coords
         rem = rem // SHAPE[d]
     index = tl.load(I + offset(i, SHAPE, IS), live, other=0).to(tl.int64)
+    valid = live & (index >= 0) & (index < SIZE)
+    index = tl.where(valid, index, 0)
     target = tl.full((B,), 0, tl.int64)
     for d in tl.static_range(len(SHAPE)):
         c = (0 if SIZE == 1 else index) if d == DIM else coords[d]
         target += c * XS[d]
     value = tl.load(S + offset(i, SHAPE, SS), live, other=0)
-    tl.store(O + target, value, live & (index >= 0) & (index < SIZE))
+    tl.store(O + tl.where(valid, target, 0), value, valid)
 
 
 def scatter_forward(self, dim, index, src):
@@ -206,7 +215,7 @@ def scatter_forward(self, dim, index, src):
     if index.numel():
         with torch_device_fn.device(self.device):
             if device.vendor_name == "kunlunxin":
-                return _scatter_launch(self, dim, index, src, None, out)
+                return _kunlun_autograd_set(src, index, out, dim)
             scatter_set_kernel[triton.cdiv(index.numel(), 256),](
                 src,
                 index,
@@ -389,6 +398,7 @@ def _kunlun_set_block(
     DIM: tl.constexpr,
     SIZE: tl.constexpr,
     BLOCK: tl.constexpr,
+    FILTER: tl.constexpr,
 ):
     i = start + tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     src_offset = tl.full((BLOCK,), 0, tl.int64)
@@ -402,6 +412,10 @@ def _kunlun_set_block(
         if axis != DIM:
             dst_offset += loc * OS[axis]
     col = tl.load(index + idx_offset).to(tl.int64)
+    if FILTER:
+        tl.static_assert(BLOCK == 1)
+        if tl.sum(((col < 0) | (col >= SIZE)).to(tl.int32), 0) != 0:
+            return
     # Keep even a rejected index within the physical allocation while
     # the preceding device-side bounds check propagates its error.
     col = tl.maximum(0, tl.minimum(col, SIZE - 1))
@@ -412,7 +426,17 @@ def _kunlun_set_block(
         tl.store(out + dst_offset + col * OS[DIM], value)
 
 
-def _kunlun_set(src, index, out, dim):
+def _kunlun_autograd_set(src, index, out, dim):
+    # The existing differentiable overwrite and its VJP both ignore
+    # invalid columns. Keep the normal checked, unmasked tiles for legal
+    # inputs. Only a mixed validity result needs predicated scalar stores.
+    if out.size(dim):
+        ok = _kunlun_scatter_status(index, out.size(dim))
+        _kunlun_set(src, index, out, dim, filter_invalid=not ok.item())
+    return out
+
+
+def _kunlun_set(src, index, out, dim, filter_invalid=False):
     # A partial indirect store on XPU can also write the last value into
     # the first row. Use the bounds-check tile size for full blocks and
     # split just the remainder into exact powers of two. No masked stores.
@@ -421,8 +445,8 @@ def _kunlun_set(src, index, out, dim):
     left = index.numel()
     start = 0
     while left:
-        block = min(256, 1 << (left.bit_length() - 1))
-        grid = left // block
+        block = 1 if filter_invalid else min(256, 1 << (left.bit_length() - 1))
+        grid = min(left // block, 65535)
         _kunlun_set_block[(grid,)](
             src,
             index,
@@ -435,6 +459,7 @@ def _kunlun_set(src, index, out, dim):
             dim,
             out.size(dim),
             block,
+            filter_invalid,
         )
         start += grid * block
         left -= grid * block
@@ -552,11 +577,9 @@ def _kunlun_all_tiles(status, result, count, BLOCK: tl.constexpr):
     tl.store(result, tl.min(value, axis=0))
 
 
-def _check_kunlun_scatter_bounds(index, size):
+def _kunlun_scatter_status(index, size):
     # XPU cannot rely on device assertions. Compare indices as integers
     # (the vendor scalar comparisons round to fp32) before any scatter writes.
-    import flag_gems
-
     n = index.numel()
     grid = min(triton.cdiv(n, 256), 4096)
     status = torch.empty((grid,), dtype=torch.int32, device=index.device)
@@ -567,6 +590,13 @@ def _check_kunlun_scatter_bounds(index, size):
     if grid > 1:
         result = torch.empty((), dtype=torch.int32, device=index.device)
         _kunlun_all_tiles[(1,)](status, result, grid, triton.next_power_of_2(grid))
+    return result
+
+
+def _check_kunlun_scatter_bounds(index, size):
+    import flag_gems
+
+    result = _kunlun_scatter_status(index, size)
     flag_gems._assert_async(result, "scatter index out of bounds")
 
 
@@ -900,6 +930,8 @@ _scatter_func = ScatterFunction()
 def _can_use_dense_scatter(inp, index, src):
     # The vendor fast paths address dense storage directly. Contiguity alone
     # does not imply that a storage read has the tensor's logical sign.
+    if inp.ndim != index.ndim or inp.ndim != src.ndim:
+        return False
     return index.numel() > 0 and all(
         t.ndim > 0 and t.numel() < 2**31 and t.is_contiguous() and not t.is_neg()
         for t in (inp, index, src)

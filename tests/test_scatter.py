@@ -36,6 +36,14 @@ else:
 random.seed(time.time() // 100)
 
 
+def _scatter_reference(tensor, upcast=False):
+    # GCU300 TOPSOP aborts on int64 scatter indices. Move only the
+    # reference operands to CPU, keeping the index and candidate unchanged.
+    if flag_gems.vendor_name == "enflame" and not utils.int64_is_supported:
+        return tensor.cpu().double() if upcast else tensor.cpu()
+    return utils.to_reference(tensor, upcast=upcast)
+
+
 @contextmanager
 def _registered_dispatch(*ops):
     lib = torch.library.Library("aten", "IMPL")
@@ -77,9 +85,9 @@ def test_scatter_src(src_shape, inp_shape, dim, dtype):
                 ii[dim] = slice(0, index.size(dim) + 1)
                 index[tuple(ii)] = torch.randperm(size_dim)[0:index_size_dim]
 
-    ref_inp = utils.to_reference(inp)
-    ref_index = utils.to_reference(index)
-    ref_src = utils.to_reference(src)
+    ref_inp = _scatter_reference(inp)
+    ref_index = _scatter_reference(index)
+    ref_src = _scatter_reference(src)
     ref_out = torch.scatter(ref_inp, dim, ref_index, ref_src)
     res_out = flag_gems.scatter(inp, dim, index, src)
 
@@ -116,9 +124,9 @@ def test_scatter_add_(src_shape, inp_shape, dim, dtype):
                 ii[dim] = slice(0, index.size(dim) + 1)
                 index[tuple(ii)] = torch.randperm(size_dim)[0:index_size_dim]
 
-    ref_inp = utils.to_reference(inp, upcast=True)
-    ref_index = utils.to_reference(index)
-    ref_src = utils.to_reference(src, upcast=True)
+    ref_inp = _scatter_reference(inp, upcast=True)
+    ref_index = _scatter_reference(index)
+    ref_src = _scatter_reference(src, upcast=True)
     ref_out = ref_inp.scatter_add_(dim, ref_index, ref_src)
     res_out = flag_gems.scatter_add_(inp, dim, index, src)
 
@@ -186,9 +194,9 @@ def test_scatter_add_2d_noncontiguous(layout, dim, dtype):
     else:
         raise AssertionError(layout)
 
-    ref_inp = utils.to_reference(inp, upcast=True).clone()
-    ref_index = utils.to_reference(index)
-    ref_src = utils.to_reference(src, upcast=True)
+    ref_inp = _scatter_reference(inp, upcast=True).clone()
+    ref_index = _scatter_reference(index)
+    ref_src = _scatter_reference(src, upcast=True)
     ref_out = ref_inp.scatter_add_(dim, ref_index, ref_src)
     data_ptr = inp.data_ptr()
     stride = inp.stride()
@@ -234,9 +242,9 @@ def test_scatter_add(src_shape, inp_shape, dim, dtype):
                 ii[dim] = slice(0, index.size(dim) + 1)
                 index[tuple(ii)] = torch.randperm(size_dim)[0:index_size_dim]
 
-    ref_inp = utils.to_reference(inp, upcast=True)
-    ref_index = utils.to_reference(index)
-    ref_src = utils.to_reference(src, upcast=True)
+    ref_inp = _scatter_reference(inp, upcast=True)
+    ref_index = _scatter_reference(index)
+    ref_src = _scatter_reference(src, upcast=True)
     ref_out = torch.scatter_add(ref_inp, dim, ref_index, ref_src)
     res_out = flag_gems.scatter_add(inp, dim, index, src)
 
@@ -274,9 +282,9 @@ def test_scatter_add_2d(inp_shape, dim, dtype):
             ii[dim] = slice(0, index.size(dim) + 1)
             index[tuple(ii)] = torch.randperm(size_dim)[0:index_size_dim]
 
-    ref_inp = utils.to_reference(inp, upcast=True)
-    ref_index = utils.to_reference(index)
-    ref_src = utils.to_reference(src, upcast=True)
+    ref_inp = _scatter_reference(inp, upcast=True)
+    ref_index = _scatter_reference(index)
+    ref_src = _scatter_reference(src, upcast=True)
     ref_out = torch.scatter_add(ref_inp, dim, ref_index, ref_src)
     res_out = flag_gems.scatter_add(inp, dim, index, src)
 
@@ -312,9 +320,9 @@ def test_scatter_src_(src_shape, inp_shape, dim, dtype):
                 ii[dim] = slice(0, index.size(dim) + 1)
                 index[tuple(ii)] = torch.randperm(size_dim)[0:index_size_dim]
 
-    ref_inp = utils.to_reference(inp)
-    ref_index = utils.to_reference(index)
-    ref_src = utils.to_reference(src)
+    ref_inp = _scatter_reference(inp)
+    ref_index = _scatter_reference(index)
+    ref_src = _scatter_reference(src)
     ref_out = ref_inp.clone().scatter_(dim, ref_index, ref_src)
     res_out = flag_gems.scatter_(inp.clone(), dim, index, src)
 

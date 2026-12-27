@@ -54,8 +54,14 @@ import triton
 import triton.language as tl
 from triton.language.extra.cann import extension as _al
 
-from flag_gems.ops.scatter import _can_use_dense_scatter
+from flag_gems.ops.scatter import _validate_scatter
 from flag_gems.ops.scatter_add import _scatter_autograd
+from flag_gems.utils.memory_overlap import assert_no_overlap
+from flag_gems.utils.shape_utils import (
+    MemOverlap,
+    can_use_int32_index,
+    has_internal_overlapping,
+)
 
 _MAXR = 8
 _COPY_BLOCK = 8192
@@ -85,7 +91,7 @@ def _copy_kernel(src_ptr, dst_ptr, n, BLOCK: tl.constexpr):
     for blk in range(pid, tl.cdiv(n, BLOCK), step):
         off = blk * BLOCK + tl.arange(0, BLOCK)
         mask = off < n
-        tl.store(dst_ptr + off, tl.load(src_ptr + off, mask=mask), mask=mask)
+        tl.store(dst_ptr + off, tl.load(src_ptr + off, mask=mask, other=0), mask=mask)
 
 
 @triton.jit(do_not_specialize=["n"] + _D_ARGS + _SS_ARGS)
@@ -142,7 +148,9 @@ def _copy_nd_kernel(
         cur = cur // d1
         md = cur % d0
         src_off += md * ss0
-        tl.store(dst_ptr + off, tl.load(src_ptr + src_off, mask=mask), mask=mask)
+        tl.store(
+            dst_ptr + off, tl.load(src_ptr + src_off, mask=mask, other=0), mask=mask
+        )
 
 
 def _copy(src, dst):
@@ -387,13 +395,17 @@ def _scatter_add_atomic_kernel(
 # --------------------------------------------------------------------------- #
 # generic N-d kernel (any dim / strides; int64 addressing)
 # --------------------------------------------------------------------------- #
-@triton.jit(do_not_specialize=["n", "odim"] + _D_ARGS + _SS_ARGS + _IS_ARGS + _OS_ARGS)
+@triton.jit(
+    debug=True,
+    do_not_specialize=["n", "odim", "size"] + _D_ARGS + _SS_ARGS + _IS_ARGS + _OS_ARGS,
+)
 def _scatter_add_nd_kernel(
     src_ptr,
     index_ptr,
     out_ptr,
     n,
     odim,
+    size,
     d0,
     d1,
     d2,
@@ -495,8 +507,11 @@ def _scatter_add_nd_kernel(
         val = tl.load(src_ptr + src_off, mask=mask, other=0).to(
             out_ptr.dtype.element_ty
         )
-        out_off += idx * odim
-        tl.atomic_add(out_ptr + out_off, val, mask=mask, sem="relaxed")
+        valid = (idx >= 0) & (idx < size)
+        tl.device_assert((~mask) | valid, "scatter index out of bounds")
+        active = mask & valid
+        dest = tl.where(active, out_off + idx * odim, 0)
+        tl.atomic_add(out_ptr + dest, val, mask=active, sem="relaxed")
 
 
 # --------------------------------------------------------------------------- #
@@ -663,6 +678,7 @@ def _run_generic(inp, dim, index, src, out):
         buf,
         n,
         odim,
+        inp.shape[dim],
         idx_shape[0],
         idx_shape[1],
         idx_shape[2],
@@ -718,8 +734,28 @@ def _invoke_scatter_add(inputs, params):
     return _run(inp, params["dim"], params["index"], src, out)
 
 
+def _can_use_ascend_add(inp, dim, index, src):
+    # The Ascend ND kernel handles all axes and reads each operand using
+    # its own strides. It computes coordinates in int32 before widening.
+    if (
+        inp.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or not 0 < inp.ndim <= _MAXR
+        or index.ndim != inp.ndim
+        or src.ndim != inp.ndim
+        or index.numel() == 0
+    ):
+        return False
+    for tensor in (inp, index, src):
+        if tensor.is_neg() or tensor.numel() > _INT32_MAX:
+            return False
+        if not tensor.is_contiguous() and not can_use_int32_index(tensor):
+            return False
+    _validate_scatter(inp, dim, index, src, "add")
+    return True
+
+
 def scatter_add(inp, dim, index, src):
-    if not _can_use_dense_scatter(inp, index, src) or dim % inp.ndim != inp.ndim - 1:
+    if not _can_use_ascend_add(inp, dim, index, src):
         from flag_gems.ops.scatter_add import scatter_add as common_scatter
 
         return common_scatter(inp, dim, index, src)
@@ -730,11 +766,15 @@ def scatter_add(inp, dim, index, src):
 
 
 def scatter_add_(x, dim, index, src):
-    if not _can_use_dense_scatter(x, index, src) or dim % x.ndim != x.ndim - 1:
+    if not _can_use_ascend_add(x, dim, index, src):
         from flag_gems.ops.scatter_add import scatter_add_ as common_scatter
 
         return common_scatter(x, dim, index, src)
     logger.debug("GEMS_ASCEND SCATTER_ADD_")
+    if has_internal_overlapping(x) == MemOverlap.Yes:
+        raise RuntimeError("scatter destination has internal overlap")
+    assert_no_overlap(x, index)
+    assert_no_overlap(x, src)
     if x.is_contiguous():
         return _run(x, dim, index, src, x)
     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)

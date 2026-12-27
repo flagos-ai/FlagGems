@@ -17,14 +17,12 @@ import logging
 
 import torch
 import triton
-import triton.language as tl
 
-from flag_gems.ops.scatter import _scatter_value, scatter, scatter_
+from flag_gems.ops.scatter import _scatter_value, gather_kernel, scatter, scatter_
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.index_autograd import index_autograd
 from flag_gems.utils.indexing import contiguous_strides
 from flag_gems.utils.kernel_utils import PreparedLaunch as Launch
-from flag_gems.utils.kernel_utils import strided_offset as offset
 
 
 def scalar_to_vector(tensor):
@@ -42,52 +40,6 @@ def scalar_scatter_layout(*tensors):
 
 def restore_scalar_layout(tensor, reference):
     return vector_to_scalar(tensor) if reference.ndim == 0 else tensor
-
-
-@triton.jit
-def gather_kernel(
-    G,
-    I,
-    O,
-    N: tl.constexpr,
-    SHAPE: tl.constexpr,
-    IS: tl.constexpr,
-    GS: tl.constexpr,
-    XS: tl.constexpr,
-    DIM: tl.constexpr,
-    SIZE: tl.constexpr,
-    CLEAR: tl.constexpr,
-    B: tl.constexpr,
-):
-    # A scalar update can only address element zero. Avoid generating a
-    # vector gather with a constant address, unsupported by CANN lowering.
-    if N == 1 and SIZE == 1 and len(SHAPE) == 1:
-        if CLEAR:
-            tl.store(O, 0)
-        else:
-            tl.store(O, tl.load(G))
-        return
-    i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
-    live = i < N
-    coords = ()
-    rem = i
-    for d in tl.static_range(len(SHAPE) - 1, -1, -1):
-        coords = (rem % SHAPE[d],) + coords
-        rem = rem // SHAPE[d]
-    index = tl.load(I + offset(i, SHAPE, IS), live, other=0).to(tl.int64)
-    valid = live & (index >= 0) & (index < SIZE)
-    address = tl.full((B,), 0, tl.int64)
-    for d in tl.static_range(len(SHAPE)):
-        c = index if d == DIM else coords[d]
-        if CLEAR:
-            address += c * XS[d]
-        else:
-            address += c * GS[d]
-    if CLEAR:
-        tl.store(O + address, 0, valid)
-    else:
-        value = tl.load(G + address, valid, other=0)
-        tl.store(O + i, value, live)
 
 
 def gather(grad, dim, index):

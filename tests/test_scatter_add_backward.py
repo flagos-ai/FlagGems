@@ -54,10 +54,21 @@ def make_case(
     return (inputs, params)
 
 
+# GCU300 TOPSOP aborts on the suite's int64 indices. Keep the reference
+# differentiable through the copies without changing the registered call.
+_CPU_SCATTER_REF = flag_gems.vendor_name == "enflame" and not utils.int64_is_supported
+
+
+def _reference(x, dim, index, src):
+    if _CPU_SCATTER_REF:
+        return torch.scatter_add(x.cpu(), dim, index.cpu(), src.cpu()).to(x.device)
+    return torch.scatter_add(x, dim, index, src)
+
+
 def forward(inputs, p):
     x = inputs[0]
     _ = p["op"]
-    return torch.scatter_add(x, p["dim"], p["index"], inputs[1])
+    return _reference(x, p["dim"], p["index"], inputs[1])
 
 
 def candidate(g, inputs, p, result):
@@ -179,13 +190,18 @@ def test_registered_forward_backward(op):
     inputs, p = make_case("scatter_add", torch.float32)
     xs = [x.detach().requires_grad_() for x in inputs]
     refs = [x.detach().requires_grad_() for x in inputs]
-    expected = forward(refs, p)
+    # Keep the native grad_fn for the existing type check.
+    if _CPU_SCATTER_REF:
+        expected = forward([t.cpu() for t in refs], to_cpu(p))
+    else:
+        expected = forward(refs, p)
 
     def invoke():
-        return forward(xs, p)
+        return torch.scatter_add(xs[0], p["dim"], p["index"], xs[1])
 
     grad = torch.randn_like(expected)
     want = torch.autograd.grad(expected, refs, grad)
+    grad = grad.to(xs[0].device)
     included = "scatter_add"
     with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=[included])
@@ -367,7 +383,7 @@ def test_scatter_add_saves_index_only(dtype):
     src = torch.randn(4, 8, device=x.device, dtype=dtype, requires_grad=True)
     index = torch.randint(0, 16, src.shape, device=x.device)
     refs = [x.detach().requires_grad_(), src.detach().requires_grad_()]
-    expected = torch.scatter_add(refs[0], 1, index, refs[1])
+    expected = _reference(refs[0], 1, index, refs[1])
     saved = []
 
     def pack(tensor):
@@ -513,7 +529,7 @@ def test_scalar_scatter_native_unsupported_gradient_shape(
         src = torch.tensor([2.0], device=x.device, dtype=dtype, requires_grad=src_grad)
         index = torch.tensor(0, device=x.device)
         extra = {}
-        if module is torch and x.device.type in ("musa", "npu"):
+        if module is torch and (x.device.type in ("musa", "npu") or _CPU_SCATTER_REF):
             # CPU supports this mixed-rank forward and rejects the invalid
             # source gradient in backward, which is the contract under test.
             x = x.detach().cpu().requires_grad_()
@@ -555,7 +571,7 @@ def test_scalar_scatter_invalid_dim(op, dim):
             torch.scatter_add(x.cpu(), dim, index.cpu(), src.cpu())
     else:
         with pytest.raises(IndexError):
-            torch.scatter_add(x, dim, index, src)
+            _reference(x, dim, index, src)
     with pytest.raises(IndexError):
         flag_gems.scatter_add(x, dim, index, src)
 
@@ -586,6 +602,11 @@ def _restore_registrar_state():
 @pytest.mark.scatter_add_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_prepared_plan_rechecks_index_stride(dtype):
+    def expected(grad, index):
+        if _CPU_SCATTER_REF:
+            return torch.gather(grad.cpu(), 1, index.cpu())
+        return utils.to_reference(torch.gather(grad, 1, index))
+
     import importlib
 
     module = importlib.import_module("flag_gems.ops.scatter_add")
@@ -596,10 +617,10 @@ def test_prepared_plan_rechecks_index_stride(dtype):
     plan = module.prepare_index((x, src), params, {id(index): 0})
     grad = torch.randn_like(x)
     first = plan([index], grad)
-    utils.gems_assert_equal(first[1], utils.to_reference(torch.gather(grad, 1, index)))
+    utils.gems_assert_equal(first[1], expected(grad, index))
     index.transpose_(0, 1)
     second = plan([index], grad)
-    utils.gems_assert_equal(second[1], utils.to_reference(torch.gather(grad, 1, index)))
+    utils.gems_assert_equal(second[1], expected(grad, index))
 
 
 @pytest.mark.scatter_add_backward
@@ -608,7 +629,7 @@ def test_frozen_larger_source():
     src = torch.randn_like(x)
     index = torch.tensor([[0], [2]], device=x.device)
     y = flag_gems.ops.scatter_add(x, 1, index, src)
-    ref = torch.scatter_add(x, 1, index, src)
+    ref = _reference(x, 1, index, src)
     grad = torch.randn_like(x)
     utils.gems_assert_equal(
         torch.autograd.grad(y, x, grad)[0],
@@ -632,7 +653,7 @@ def test_registered_scatter_add_gradient():
     src = torch.randn_like(x, requires_grad=True)
     index = torch.tensor([[0, 1], [0, 2], [1, 2]], device=x.device)
     grad = torch.arange(1, 7, device=x.device, dtype=x.dtype).reshape_as(x)
-    expected = torch.autograd.grad(torch.scatter_add(x, 0, index, src), (x, src), grad)
+    expected = torch.autograd.grad(_reference(x, 0, index, src), (x, src), grad)
     with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=["scatter_add"])
         actual = torch.autograd.grad(
