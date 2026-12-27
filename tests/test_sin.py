@@ -131,7 +131,10 @@ def test_sin_torch_compile_training(sin_registration, backend, dtype):
         utils.gems_assert_close(actual, expected, dtype)
         expected_grad = torch.autograd.grad(expected, ref, _reference_gradient(grad))
         actual_grad = torch.autograd.grad(actual, x, grad)
-        utils.gems_assert_close(actual_grad[0], expected_grad[0], dtype)
+        # cos(x), its product, 3 * grad and the sum are each rounded to the dtype,
+        # and the sum can be as small as grad: six roundings of a 16-bit gradient.
+        rtol = 3 * torch.finfo(dtype).eps if dtype != torch.float32 else None
+        utils.gems_assert_close(actual_grad[0], expected_grad[0], dtype, rtol=rtol)
     finally:
         torch._dynamo.reset()
 
