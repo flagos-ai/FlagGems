@@ -117,12 +117,24 @@ def test_repeat_interleave_tensor(shape, dtype):
 def test_repeat_interleave_self_tensor(shape, dim, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     repeats = torch.randint(0, 30, (shape[dim],), device=flag_gems.device)
-    ref_inp = utils.to_reference(inp)
-    ref_repeats = utils.to_reference(repeats)
+    # GCU300's native repeat-interleave reference calls an unsupported Long
+    # comparison. Keep the original device inputs and tested operator, and
+    # compute the same-input reference independently with CPU ATen.
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.int64_is_supported
+        and repeats.dtype == torch.int64
+    ):
+        ref_inp, ref_repeats = inp.cpu(), repeats.cpu()
+    else:
+        ref_inp = utils.to_reference(inp)
+        ref_repeats = utils.to_reference(repeats)
 
     ref_out = torch.repeat_interleave(ref_inp, ref_repeats, dim)
     res_out = flag_gems.repeat_interleave_self_tensor(inp, repeats, dim)
 
+    assert res_out.device == inp.device and res_out.dtype == inp.dtype
+    assert res_out.shape == ref_out.shape and res_out.stride() == ref_out.stride()
     utils.gems_assert_equal(res_out, ref_out)
 
 
