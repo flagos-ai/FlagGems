@@ -293,8 +293,16 @@ def _check_training(actual, args, refs, grad):
         # carries one rounding of the tensor dtype per summed element.
         summed = actual.numel() // arg.numel()
         reduce_dim = summed if actual.dtype in (torch.float16, torch.bfloat16) else 1
+        # ATen and these kernels round each factor of the derivative to the tensor
+        # dtype, the log of the base included on the NPU. 1e-3 is below three
+        # float16 roundings; 2e-3 covers four.
+        rtol = (
+            2 * torch.finfo(torch.float16).eps
+            if actual.dtype == torch.float16
+            else None
+        )
         utils.gems_assert_close(
-            got, want, actual.dtype, equal_nan=True, reduce_dim=reduce_dim
+            got, want, actual.dtype, equal_nan=True, reduce_dim=reduce_dim, rtol=rtol
         )
 
 
