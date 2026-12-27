@@ -34,9 +34,13 @@ correctly:
   the one loop whose 2-D ``H``/``Q`` tile is carried and it compiles
   correctly; the QR iteration and the eigenvector sweeps keep the matrix in
   global memory and carry only scalars.
-* the Francis QR step and the back-substitution sweep are statically unrolled
-  over ``BLOCK`` with scalar masks, so no loop-carried tensor state is
-  involved and every ``_elem`` lookup is a scalar load from global memory.
+* the Francis QR step keeps the matrix in global memory and applies each
+  Householder reflector with 1-D column/row vectors, one chase step at a
+  time; only scalars and 1-D vectors are carried across the QR loops, so no
+  2-D register tile, 2-D mask or statically unrolled 2-D body is involved
+  (CANN 9.1.1's plan-memory pass aborts on the stride-aligned 2-D buffers it
+  produced).  The back-substitution sweep is statically unrolled over
+  ``BLOCK``.
 * the Householder reflectors produced by the QR kernel are stored and applied
   to ``Q`` afterwards by a 1-D row kernel (a 2-D ``Q`` tile updated from a
   loaded tile applied the reflectors on the transposed side in this backend).
@@ -64,12 +68,6 @@ _MAX_N = 16
 
 
 @triton.jit
-def _elem(M, rr, cc, i, j):
-    # scalar M[i, j] extracted from a register tile via a masked reduction
-    return tl.sum(((rr == i) & (cc == j)).to(tl.float32) * M)
-
-
-@triton.jit
 def _house_apply(H, Q, v):
     # H <- (I - 2 v v^T) H (I - 2 v v^T);  Q <- Q (I - 2 v v^T)
     w = tl.sum(v[:, None] * H, axis=0)
@@ -82,14 +80,23 @@ def _house_apply(H, Q, v):
 
 
 @triton.jit
-def _house_apply_h(H, v):
-    # H <- (I - 2 v v^T) H (I - 2 v v^T); the Schur vectors are accumulated
-    # afterwards from the stored reflectors.
-    w = tl.sum(v[:, None] * H, axis=0)
-    H = H - 2.0 * v[:, None] * w[None, :]
-    u = tl.sum(H * v[None, :], axis=1)
-    H = H - 2.0 * u[:, None] * v[None, :]
-    return H
+def _house_apply_t(T, base, v, N, idx):
+    # T <- (I - 2 v v^T) T (I - 2 v v^T) on the N x N matrix in global memory,
+    # one column then one row at a time with 1-D vectors.
+    j = 0
+    while j < N:
+        col = tl.load(T + base + idx * N + j, mask=idx < N, other=0.0)
+        w = tl.sum(v * col)
+        col = col - 2.0 * w * v
+        tl.store(T + base + idx * N + j, col, mask=idx < N)
+        j += 1
+    i = 0
+    while i < N:
+        row = tl.load(T + base + i * N + idx, mask=idx < N, other=0.0)
+        u = tl.sum(row * v)
+        row = row - 2.0 * u * v
+        tl.store(T + base + i * N + idx, row, mask=idx < N)
+        i += 1
 
 
 @triton.jit
@@ -131,105 +138,101 @@ def _hess_kernel(A, HOUT, QOUT, N, BLOCK: tl.constexpr):
 
 # ---------------------------------------------------------------------------
 # 2. Francis double-shift QR to real Schur form T (reflectors saved to VREF).
-#    Statically unrolled: one outer while loop, no nested loops or branches
-#    carrying tensors.
+#    The matrix stays in global memory (HOUT) and is updated with 1-D
+#    column/row vectors; every loop carries only scalars and 1-D vectors.
 # ---------------------------------------------------------------------------
 @triton.jit
 def _qr_kernel(HIN, HOUT, VREF, CNT, N, MAXIT, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     base = pid * N * N
     idx = tl.arange(0, BLOCK)
-    rr = idx[:, None]
-    cc = idx[None, :]
-    in_mask = (rr < N) & (cc < N)
-    H = tl.load(HIN + base + rr * N + cc, mask=in_mask, other=0.0).to(tl.float32)
+    r = 0
+    while r < N:
+        row = tl.load(HIN + base + r * N + idx, mask=idx < N, other=0.0)
+        tl.store(HOUT + base + r * N + idx, row, mask=idx < N)
+        r += 1
     p = N
     it = 0
     cnt = 0
     while (p > 2) and (it < MAXIT):
         it += 1
         # deflate tiny subdiagonals in the active block [0, p)
-        for i in tl.static_range(1, BLOCK):
-            sub = _elem(H, rr, cc, i, i - 1)
-            dp = _elem(H, rr, cc, i - 1, i - 1)
-            dc = _elem(H, rr, cc, i, i)
-            small = (i < p) & (tl.abs(sub) <= _EPS * (tl.abs(dp) + tl.abs(dc) + _TINY))
-            m = ((rr == i) & (cc == i - 1)) & small
-            H = H * (1.0 - m.to(tl.float32))
+        i = 1
+        while i < p:
+            sub = tl.load(HOUT + base + i * N + i - 1)
+            dp = tl.load(HOUT + base + (i - 1) * N + i - 1)
+            dc = tl.load(HOUT + base + i * N + i)
+            small = tl.abs(sub) <= _EPS * (tl.abs(dp) + tl.abs(dc) + _TINY)
+            tl.store(HOUT + base + i * N + i - 1, tl.where(small, 0.0, sub))
+            i += 1
 
         # l = start of the trailing unreduced block ending at p-1
         ll = p - 1
         running = True
-        for step in tl.static_range(1, BLOCK):
+        step = 1
+        while step < p:
             li_scan = p - step
-            valid = (li_scan >= 1) & (li_scan < p) & running
-            nz = tl.abs(_elem(H, rr, cc, li_scan, li_scan - 1)) > 0.0
-            ll = tl.where(valid & nz, li_scan - 1, ll)
-            running = running & valid & nz
+            nz = tl.abs(tl.load(HOUT + base + li_scan * N + li_scan - 1)) > 0.0
+            ll = tl.where(running & nz, li_scan - 1, ll)
+            running = running & nz
+            step += 1
 
         is_deflate = ll >= p - 2
         m = p - 1
-        hmm = _elem(H, rr, cc, m, m)
-        hm1m1 = _elem(H, rr, cc, m - 1, m - 1)
-        hm1m = _elem(H, rr, cc, m - 1, m)
-        hmm1 = _elem(H, rr, cc, m, m - 1)
-        s = hm1m1 + hmm
-        t = hm1m1 * hmm - hm1m * hmm1
-        hll = _elem(H, rr, cc, ll, ll)
-        hll1 = _elem(H, rr, cc, ll, ll + 1)
-        hl1l = _elem(H, rr, cc, ll + 1, ll)
-        hl1l1 = _elem(H, rr, cc, ll + 1, ll + 1)
-        hl2l1 = _elem(H, rr, cc, ll + 2, ll + 1)
-        x = hll * hll + hll1 * hl1l - s * hll + t
-        y = hl1l * (hll + hl1l1 - s)
-        z = hl1l * hl2l1
+        if ~is_deflate:
+            hmm = tl.load(HOUT + base + m * N + m)
+            hm1m1 = tl.load(HOUT + base + (m - 1) * N + m - 1)
+            hm1m = tl.load(HOUT + base + (m - 1) * N + m)
+            hmm1 = tl.load(HOUT + base + m * N + m - 1)
+            s = hm1m1 + hmm
+            t = hm1m1 * hmm - hm1m * hmm1
+            hll = tl.load(HOUT + base + ll * N + ll)
+            hll1 = tl.load(HOUT + base + ll * N + ll + 1)
+            hl1l = tl.load(HOUT + base + (ll + 1) * N + ll)
+            hl1l1 = tl.load(HOUT + base + (ll + 1) * N + ll + 1)
+            hl2l1 = tl.load(HOUT + base + (ll + 2) * N + ll + 1)
+            x = hll * hll + hll1 * hl1l - s * hll + t
+            y = hl1l * (hll + hl1l1 - s)
+            z = hl1l * hl2l1
 
-        # bulge chase (unrolled over BLOCK - 1 steps, masked when deflating)
-        for step in tl.static_range(0, BLOCK - 1):
-            kk = ll + step
-            active = (~is_deflate) & (kk < m - 1)
-            xv = (
-                (idx == kk).to(tl.float32) * x
-                + (idx == kk + 1).to(tl.float32) * y
-                + (idx == kk + 2).to(tl.float32) * z
-            )
-            nrm = tl.sqrt(tl.sum(xv * xv))
-            xp = tl.sum((idx == kk).to(tl.float32) * xv)
+            # bulge chase, one dynamic step at a time
+            kk = ll
+            while kk < m - 1:
+                xv = (
+                    (idx == kk).to(tl.float32) * x
+                    + (idx == kk + 1).to(tl.float32) * y
+                    + (idx == kk + 2).to(tl.float32) * z
+                )
+                nrm = tl.sqrt(tl.sum(xv * xv))
+                xp = tl.sum((idx == kk).to(tl.float32) * xv)
+                alpha = -tl.where(xp >= 0.0, 1.0, -1.0) * nrm
+                v = xv - (idx == kk).to(tl.float32) * alpha
+                vn = tl.sqrt(tl.sum(v * v))
+                v = tl.where(nrm > _TINY, v / tl.where(vn > _TINY, vn, 1.0), 0.0)
+                tl.store(VREF + (pid * MAXIT * BLOCK + cnt) * BLOCK + idx, v)
+                cnt += 1
+                _house_apply_t(HOUT, base, v, N, idx)
+                x = tl.load(HOUT + base + (kk + 1) * N + kk)
+                y = tl.load(HOUT + base + (kk + 2) * N + kk)
+                z = tl.where(
+                    kk + 3 <= m,
+                    tl.load(HOUT + base + tl.minimum(kk + 3, N - 1) * N + kk),
+                    0.0,
+                )
+                kk += 1
+
+            # trailing 2x2 Givens on (x, y)
+            xy = (idx == m - 1).to(tl.float32) * x + (idx == m).to(tl.float32) * y
+            nrm = tl.sqrt(tl.sum(xy * xy))
+            xp = tl.sum((idx == m - 1).to(tl.float32) * xy)
             alpha = -tl.where(xp >= 0.0, 1.0, -1.0) * nrm
-            v = xv - (idx == kk).to(tl.float32) * alpha
+            v = xy - (idx == m - 1).to(tl.float32) * alpha
             vn = tl.sqrt(tl.sum(v * v))
             v = tl.where(nrm > _TINY, v / tl.where(vn > _TINY, vn, 1.0), 0.0)
-            v = v * active.to(tl.float32)
-            tl.store(
-                VREF + (pid * MAXIT * BLOCK + cnt) * BLOCK + idx,
-                v,
-                mask=active & (idx < BLOCK),
-            )
-            cnt = tl.where(active, cnt + 1, cnt)
-            H = _house_apply_h(H, v)
-            x = tl.where(active, _elem(H, rr, cc, kk + 1, kk), x)
-            y = tl.where(active, _elem(H, rr, cc, kk + 2, kk), y)
-            z = tl.where(active & (kk + 3 <= m), _elem(H, rr, cc, kk + 3, kk), 0.0)
-
-        # trailing 2x2 Givens on (x, y)
-        xy = (idx == m - 1).to(tl.float32) * x + (idx == m).to(tl.float32) * y
-        nrm = tl.sqrt(tl.sum(xy * xy))
-        xp = tl.sum((idx == m - 1).to(tl.float32) * xy)
-        alpha = -tl.where(xp >= 0.0, 1.0, -1.0) * nrm
-        v = xy - (idx == m - 1).to(tl.float32) * alpha
-        vn = tl.sqrt(tl.sum(v * v))
-        v = tl.where(nrm > _TINY, v / tl.where(vn > _TINY, vn, 1.0), 0.0)
-        gact = ~is_deflate
-        v = v * gact.to(tl.float32)
-        tl.store(
-            VREF + (pid * MAXIT * BLOCK + cnt) * BLOCK + idx,
-            v,
-            mask=gact & (idx < BLOCK),
-        )
-        cnt = tl.where(gact, cnt + 1, cnt)
-        H = _house_apply_h(H, v)
+            tl.store(VREF + (pid * MAXIT * BLOCK + cnt) * BLOCK + idx, v)
+            cnt += 1
+            _house_apply_t(HOUT, base, v, N, idx)
         p = tl.where(is_deflate, ll, p)
-    tl.store(HOUT + base + rr * N + cc, H, mask=in_mask)
     tl.store(CNT + pid, cnt)
 
 
