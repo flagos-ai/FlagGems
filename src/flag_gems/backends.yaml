@@ -202,6 +202,18 @@ backends:
       - tops-extension==3.6.20260529+torch.2.11.0
       - topstx==1.10.6
 
+  evas-epoch100:
+    python: "3.10"
+    flagtree: flagtree==0.7.0+evas3.6
+    env:
+      FLAGTREE_BACKEND: evas
+      GEMS_VENDOR: evas
+      GLIBC_TUNABLES: glibc.rtld.optional_static_tls=262144
+    deps:
+      - numpy==1.26.4
+      - torch==2.11.0+cpu
+      - torch_lpu==2.11.0+tag.cxx11.abi
+
   hygon-dtk2604:
     python: "3.10"
     triton: triton==3.5.1+das.opt1.dtk2604.torch290

@@ -30,12 +30,13 @@ launcher directly (no Tensor argument marshalling).  Inputs whose pointer is not
 any binding failure keep the ordinary Triton entry.
 """
 
-import torch
-import torch_npu
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import tl_extra_shim
+
+from .. import native_runtime
 
 _BLOCK_MAX = 32768
 _BLOCK_MIN = 1024
@@ -180,10 +181,10 @@ def _resolve_stream(device):
     getter = _STREAM.get(device)
     if getter is not None:
         return getter
-    raw = getattr(torch_npu._C, "_npu_getCurrentRawStreamNoWait", None)
+    raw = native_runtime.get_raw_stream_no_wait()
     if raw is not None:
         try:
-            want = int(torch.npu.current_stream().npu_stream)
+            want = int(torch_device_fn.current_stream().npu_stream)
             try:
                 if int(raw(device)) == want:
                     getter = lambda: raw(device)
@@ -206,7 +207,7 @@ def _core_grid(device):
     if grid is None:
         grid = _CORE_GRID
         try:
-            props = torch.npu.get_device_properties(device)
+            props = torch_device_fn.get_device_properties(device)
             grid = int(getattr(props, "vector_core_num", _CORE_GRID)) or _CORE_GRID
         except Exception:
             pass

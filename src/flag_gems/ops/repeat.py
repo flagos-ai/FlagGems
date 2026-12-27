@@ -453,5 +453,14 @@ _repeat_func = RepeatFunction()
 def repeat(inp: torch.Tensor, sizes) -> torch.Tensor:
     logger.debug("GEMS REPEAT")
 
+    sizes = tuple(sizes)
+    if len(sizes) < inp.ndim:
+        raise RuntimeError("repeat dimensions cannot be fewer than input dimensions")
+    if any(s < 0 for s in sizes):
+        raise RuntimeError("repeat dimensions must be non-negative")
+    if inp.ndim == 0 and not sizes:
+        from flag_gems.ops.clone import clone
+
+        return clone(inp)
     out = _repeat_func(inp, sizes)
     return out

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 import random
 
 import numpy as np
@@ -303,7 +304,7 @@ def test_mm_ascend_large_shape_entrypoints(use_out):
 )
 @pytest.mark.parametrize("use_out", [False, True])
 def test_mm_ascend_review_empty(monkeypatch, M, N, K, use_out):
-    ops = flag_gems.mm.__globals__
+    ops = inspect.unwrap(flag_gems.mm).__globals__
 
     class NoLaunch:
         def __getitem__(self, grid):
@@ -358,7 +359,7 @@ def test_mm_ascend_review_out_resize(layout):
     ],
 )
 def test_mm_ascend_review_capped_routes(monkeypatch, M, N, K, dtype, kernel_name):
-    ops = flag_gems.mm.__globals__
+    ops = inspect.unwrap(flag_gems.mm).__globals__
     monkeypatch.setitem(ops, "_MAX_CORE_DIM", 2)
     kernel = ops[kernel_name]
     grids = []
@@ -400,7 +401,7 @@ def test_mm_ascend_review_narrow_real_core_dim():
 @pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend mm")
 @pytest.mark.parametrize("N", [768, 769])
 def test_mm_ascend_review_panel_loops(monkeypatch, N):
-    ops = flag_gems.mm.__globals__
+    ops = inspect.unwrap(flag_gems.mm).__globals__
     M, K = 145, 256
     a = torch.randn((M, K), dtype=torch.bfloat16, device=flag_gems.device)
     b = torch.randn((K, N), dtype=a.dtype, device=a.device)
@@ -417,7 +418,7 @@ def test_mm_ascend_review_panel_loops(monkeypatch, N):
 @pytest.mark.mm
 @pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend mm")
 def test_mm_ascend_review_broadcast_materialize(monkeypatch):
-    ops = flag_gems.mm.__globals__
+    ops = inspect.unwrap(flag_gems.mm).__globals__
     monkeypatch.setitem(ops, "_MAX_CORE_DIM", 2)
     x = torch.arange(129, dtype=torch.float32).to(torch.bfloat16).to(flag_gems.device)
     x = x.expand(73, 129)
@@ -442,7 +443,7 @@ def test_mm_ascend_review_broadcast_materialize(monkeypatch):
 def test_mm_ascend_review_specialized_launch_cap(monkeypatch, M, N, K):
     from contextlib import nullcontext
 
-    ops = flag_gems.mm.__globals__
+    ops = inspect.unwrap(flag_gems.mm).__globals__
     grids = []
 
     class Capture:
@@ -509,7 +510,7 @@ def test_mm_dense_nt_out(m, n, k, dtype):
 @pytest.mark.mm_out
 @pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend dense NT paths")
 def test_mm_ascend_nt_over_launch_cap(monkeypatch):
-    ops = flag_gems.mm.__globals__
+    ops = inspect.unwrap(flag_gems.mm).__globals__
     monkeypatch.setitem(ops, "_MAX_CORE_DIM", 2)
 
     class NoNTLaunch:
@@ -526,3 +527,267 @@ def test_mm_ascend_nt_over_launch_cap(monkeypatch):
     assert flag_gems.mm_out(a, b, out=out) is out
     for result in (flag_gems.mm(a, b), out):
         utils.gems_assert_close(result, ref, dtype, reduce_dim=k, atol=_mm_atol_base())
+
+
+# Retain the original FP32 coverage even in quick mode.
+_MM_CONTRACT_DTYPES = (
+    *GEMM_DTYPES,
+    *(dtype for dtype in utils.PRIMARY_FLOAT_DTYPES if dtype not in GEMM_DTYPES),
+)
+
+
+@pytest.mark.mm
+@pytest.mark.parametrize("dtype", _MM_CONTRACT_DTYPES)
+def test_mm_empty_inner_dimension(dtype):
+    a = torch.empty((3, 0), dtype=dtype, device=flag_gems.device)
+    b = torch.empty((0, 5), dtype=dtype, device=a.device)
+    expected = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    utils.gems_assert_equal(flag_gems.mm(a, b), expected.to(dtype))
+
+
+@pytest.mark.mm_out
+@pytest.mark.parametrize("dtype", _MM_CONTRACT_DTYPES)
+def test_mm_out_empty_inner_dimension(dtype):
+    a = torch.empty((3, 0), dtype=dtype, device=flag_gems.device)
+    b = torch.empty((0, 5), dtype=dtype, device=a.device)
+    expected = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    out = torch.full((15,), 7, dtype=dtype, device=a.device)
+    assert flag_gems.mm_out(a, b, out=out) is out
+    assert out.shape == (3, 5)
+    utils.gems_assert_equal(out, expected.to(dtype))
+
+
+@pytest.mark.mm_out
+@pytest.mark.parametrize("dtype", _MM_CONTRACT_DTYPES)
+@pytest.mark.parametrize("layout", ["resize", "strided", "alias", "alias_resize"])
+def test_mm_out_preserves_selected_storage(dtype, layout):
+    values = torch.arange(9, dtype=dtype, device="cpu").to(flag_gems.device)
+    a = values.reshape(3, 3) / 8
+    b = a.t() + 1
+    if layout == "alias_resize":
+        b = b[:, :2].contiguous()
+    expected = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    if layout == "resize":
+        out = torch.empty(0, dtype=dtype, device=a.device)
+    elif layout in ("alias", "alias_resize"):
+        out = a
+    else:
+        backing = torch.full((3, 7), 123, dtype=dtype, device=a.device)
+        untouched = utils.to_reference(backing[:, ::2]).clone()
+        out = backing[:, 1::2]
+        strides = out.stride()
+    assert flag_gems.mm_out(a, b, out=out) is out
+    assert out.shape == expected.shape
+    # The operands are dyadic: check the rounded result exactly, including FP32.
+    utils.gems_assert_equal(out, expected.to(dtype))
+    if layout == "strided":
+        assert out.stride() == strides
+        utils.gems_assert_equal(backing[:, ::2], untouched)
+
+
+@pytest.mark.mm_out
+@pytest.mark.parametrize("dtype", _MM_CONTRACT_DTYPES)
+def test_mm_out_empty_expanded_view(dtype):
+    a = torch.empty((0, 3), dtype=dtype, device=flag_gems.device)
+    b = torch.empty((3, 4), dtype=dtype, device=a.device)
+    out = torch.empty((0, 1), dtype=dtype, device=a.device).expand(0, 4)
+    expected = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    assert flag_gems.mm_out(a, b, out=out) is out
+    utils.gems_assert_equal(out, expected.to(dtype))
+
+
+@pytest.mark.mm_out
+@pytest.mark.parametrize("dtype", _MM_CONTRACT_DTYPES)
+def test_mm_out_rejects_incompatible_dtype(dtype):
+    a = torch.ones((2, 2), dtype=dtype, device=flag_gems.device)
+    other = next(t for t in utils.PRIMARY_FLOAT_DTYPES if t != dtype)
+    out = torch.full((2, 2), 9, dtype=other, device=a.device)
+    expected = utils.to_reference(out).clone()
+    with pytest.raises(RuntimeError, match="dtype"):
+        flag_gems.mm_out(a, a, out=out)
+    utils.gems_assert_equal(out, expected)
+
+
+@pytest.mark.mm_out
+@pytest.mark.parametrize("invalid", ["device", "overlap"])
+def test_mm_out_rejects_invalid_metadata_before_write(invalid):
+    # Metadata only: the device guard must reject meta-to-host output before
+    # resizing, and the overlap guard must reject a broadcast destination.
+    dtype = utils.PRIMARY_FLOAT_DTYPES[0]
+    if invalid == "device":
+        a = torch.empty((2, 2), dtype=dtype, device="meta")
+        out = torch.full((4,), 9, dtype=dtype)
+    else:
+        a = torch.ones((2, 2), dtype=dtype)
+        out = torch.full((1, 2), 9, dtype=dtype).expand(2, 2)
+    expected = utils.to_reference(out).clone()
+    error = invalid
+    if invalid == "overlap" and flag_gems.vendor_name == "evas":
+        error = "overlap|single memory location"
+    with pytest.raises(RuntimeError, match=error):
+        flag_gems.mm_out(a, a, out=out)
+    utils.gems_assert_equal(out, expected)
+
+
+@pytest.mark.mm
+@pytest.mark.parametrize("dtype", _MM_CONTRACT_DTYPES)
+def test_mm_preserves_keyword_arguments(dtype):
+    a = torch.arange(6, dtype=dtype, device="cpu").to(flag_gems.device).reshape(2, 3)
+    b = torch.arange(3, dtype=dtype, device="cpu").to(a.device).reshape(3, 1)
+    expected = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    operands = tuple(inspect.signature(flag_gems.mm).parameters)[:2]
+    actual = flag_gems.mm(**dict(zip(operands, (a, b))))
+    utils.gems_assert_equal(actual, expected.to(dtype))
+
+
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+@pytest.mark.parametrize(
+    "fp8",
+    [
+        pytest.param(False, marks=pytest.mark.mm),
+        pytest.param(
+            True,
+            marks=[
+                pytest.mark.per_token_group_quant_fp8,
+                pytest.mark.w8a8_block_fp8_matmul,
+            ],
+        ),
+    ],
+)
+def test_evas_small_batch_mm_graph_replay(fp8):
+    if not hasattr(torch.lpu, "LPUGraph") or not torch.lpu.is_double_die_enabled():
+        pytest.skip("requires dual-die LPUGraph capture")
+    if fp8 and not hasattr(torch, "float8_e4m3fn"):
+        pytest.skip("requires float8_e4m3fn")
+
+    # A single M tile exercises the capture-specific placement of row shards.
+    device = flag_gems.device
+    x = torch.ops.lpu.empty_with_format(
+        (8, 512), dtype=torch.bfloat16, device=device, split_dim=0
+    )
+    first = torch.randn(x.shape, dtype=x.dtype)
+    second = torch.randn(x.shape, dtype=x.dtype)
+    weight = torch.randn(512, 512, dtype=torch.bfloat16)
+    if fp8:
+        weight = weight.to(torch.float8_e4m3fn)
+        scales = torch.ones(4, 4, device=device, dtype=torch.float32)
+    ref_input = second.float()
+    if fp8:
+        groups = ref_input.reshape(8, 4, 128)
+        scale = groups.abs().amax(dim=-1, keepdim=True).clamp_min(1e-10) * (
+            1.0 / torch.finfo(weight.dtype).max
+        )
+        quantized = (groups / scale).to(weight.dtype)
+        ref_input = (quantized.float() * scale).reshape_as(second)
+    reference = torch.mm(ref_input, weight.float().t()).to(x.dtype)
+    weight = weight.to(device)
+
+    def run():
+        if not fp8:
+            return flag_gems.mm(x, weight.t())
+        q, qs = flag_gems.per_token_group_quant_fp8(x, 128, dtype=weight.dtype)
+        assert q.split_dim() == (-1 if torch.lpu.is_current_stream_capturing() else 0)
+        return flag_gems.w8a8_block_fp8_matmul(
+            q, weight, qs, scales, [128, 128], output_dtype=x.dtype
+        )
+
+    x.copy_(second)
+    expected = run().cpu()
+    x.copy_(first)
+    torch.lpu.synchronize()
+    graph = torch.lpu.LPUGraph()
+    with torch.lpu.graph(graph):
+        actual = run()
+    x.copy_(second)
+    graph.replay()
+    torch.lpu.synchronize()
+    assert actual.split_dim() == 0
+    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_close(actual, reference, x.dtype, reduce_dim=x.shape[1])
+
+
+@pytest.mark.mm_out
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_evas_mm_out_shape_dtype_noncontig_overlap_and_alias(dtype):
+    device = flag_gems.device
+    torch.manual_seed(31)
+    a_cpu = torch.randn(4, 6, dtype=dtype)
+    b_cpu = torch.randn(6, 5, dtype=dtype)
+    ref = torch.mm(a_cpu.float(), b_cpu.float()).to(dtype)
+    rtol, atol = (2e-2, 2e-2) if dtype == torch.bfloat16 else (1e-4, 1e-4)
+
+    a = a_cpu.to(device)
+    b = b_cpu.to(device)
+
+    # Empty out.
+    out_empty = torch.empty(0, dtype=dtype, device=device)
+    assert flag_gems.mm_out(a, b, out=out_empty) is out_empty
+    assert out_empty.shape == (4, 5)
+    torch.testing.assert_close(out_empty.cpu(), ref, rtol=rtol, atol=atol)
+
+    # Wrong-shaped (including broadcastable) out.
+    for bad_shape in ((2, 2), (1, 5), (4, 1), (2, 4, 5)):
+        out_wrong = torch.full(bad_shape, -3.0, dtype=dtype, device=device)
+        assert flag_gems.mm_out(a, b, out=out_wrong) is out_wrong
+        assert out_wrong.shape == (4, 5)
+        torch.testing.assert_close(out_wrong.cpu(), ref, rtol=rtol, atol=atol)
+
+    # Non-contiguous transposed out and strided slice out.
+    out_t = torch.empty((5, 4), dtype=dtype, device=device).t()
+    assert flag_gems.mm_out(a, b, out=out_t) is out_t
+    assert out_t.stride() == (1, 4)
+    torch.testing.assert_close(out_t.cpu(), ref, rtol=rtol, atol=atol)
+
+    canvas = torch.full((8, 10), -9.0, dtype=dtype, device=device)
+    out_slice = canvas[::2, ::2]
+    assert flag_gems.mm_out(a, b, out=out_slice) is out_slice
+    assert out_slice.stride() == (20, 2)
+    torch.testing.assert_close(out_slice.cpu(), ref, rtol=rtol, atol=atol)
+    assert torch.equal(canvas[1::2].cpu(), torch.full((4, 10), -9.0, dtype=dtype))
+
+    # Wrong dtype and wrong device fail without resizing out.
+    wrong_dtype = torch.float32 if dtype == torch.bfloat16 else torch.bfloat16
+    out_bad_dtype = torch.empty((2, 2), dtype=wrong_dtype, device=device)
+    with pytest.raises(RuntimeError):
+        flag_gems.mm_out(a, b, out=out_bad_dtype)
+    assert out_bad_dtype.shape == (2, 2)
+
+    out_cpu = torch.empty((2, 2), dtype=dtype)
+    with pytest.raises(RuntimeError):
+        flag_gems.mm_out(a, b, out=out_cpu)
+    assert out_cpu.shape == (2, 2)
+
+    # 0-stride expanded out rejected when shape matches.
+    out_overlap = torch.zeros((1, 5), dtype=dtype, device=device).expand(4, 5)
+    with pytest.raises(RuntimeError, match="single memory location"):
+        flag_gems.mm_out(a, b, out=out_overlap)
+
+    # Aliased out=a (resizing), out=b (resizing), and square out=a (same-shape).
+    a_alias = a.clone()
+    assert flag_gems.mm_out(a_alias, b, out=a_alias) is a_alias
+    assert a_alias.shape == (4, 5)
+    torch.testing.assert_close(a_alias.cpu(), ref, rtol=rtol, atol=atol)
+
+    b_alias = b.clone()
+    assert flag_gems.mm_out(a, b_alias, out=b_alias) is b_alias
+    assert b_alias.shape == (4, 5)
+    torch.testing.assert_close(b_alias.cpu(), ref, rtol=rtol, atol=atol)
+
+    sq_cpu = torch.randn(4, 4, dtype=dtype)
+    sq_ref = torch.mm(sq_cpu.float(), sq_cpu.float()).to(dtype)
+    sq = sq_cpu.to(device)
+    assert flag_gems.mm_out(sq, sq, out=sq) is sq
+    torch.testing.assert_close(sq.cpu(), sq_ref, rtol=rtol, atol=atol)
+
+    # Zero-dimension edge cases (K == 0 zeros output, M == 0 resizes empty).
+    out_k0 = torch.full((4, 5), 7.0, dtype=dtype, device=device)
+    a_k0 = torch.empty((4, 0), dtype=dtype, device=device)
+    b_k0 = torch.empty((0, 5), dtype=dtype, device=device)
+    assert flag_gems.mm_out(a_k0, b_k0, out=out_k0) is out_k0
+    assert torch.equal(out_k0.cpu(), torch.zeros((4, 5), dtype=dtype))
+
+    out_m0 = torch.empty((2, 2), dtype=dtype, device=device)
+    a_m0 = torch.empty((0, 6), dtype=dtype, device=device)
+    assert flag_gems.mm_out(a_m0, b, out=out_m0) is out_m0
+    assert out_m0.shape == (0, 5)

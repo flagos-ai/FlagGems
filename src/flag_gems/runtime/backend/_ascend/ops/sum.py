@@ -125,6 +125,11 @@ def _cast_accum_dtype(inp, dtype):
 
 def sum(inp, *, dtype=None):
     logger.debug("GEMS_ASCEND SUM")
+    # A bool result needs per-element truth conversion and OR between tiles.
+    if dtype == torch.bool:
+        from flag_gems.ops.sum import sum as bool_sum
+
+        return bool_sum(inp, dtype=dtype)
     dtype = _sum_dtype(inp, dtype)
     out = torch.empty([], dtype=dtype, device=inp.device)
     return sum_out(inp, dtype=dtype, out=out)
@@ -132,6 +137,10 @@ def sum(inp, *, dtype=None):
 
 def sum_out(inp, *, dtype=None, out):
     logger.debug("GEMS_ASCEND SUM_OUT")
+    if dtype == torch.bool or (dtype is None and out.dtype == torch.bool):
+        from flag_gems.ops.sum import sum_out as bool_sum_out
+
+        return bool_sum_out(inp, dtype=dtype, out=out)
     dtype = _sum_dtype(inp, dtype, out)
     inp = _cast_accum_dtype(inp, dtype)
     inp = inp.contiguous()
@@ -382,9 +391,21 @@ def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
 
 def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS_ASCEND SUM_DIM")
+    if dtype == torch.bool:
+        from flag_gems.ops.sum import sum_dim as bool_sum_dim
+
+        return bool_sum_dim(inp, dim, keepdim, dtype=dtype)
     return sum_dim_comm(inp, dim, keepdim, dtype=dtype)
 
 
 def sum_dim_out(inp, dim=None, keepdim=False, *, dtype=None, out):
     logger.debug("GEMS_ASCEND SUM_DIM_OUT")
+    if dtype == torch.bool or (dtype is None and out.dtype == torch.bool):
+        from flag_gems.ops.sum import sum_dim_out as bool_sum_dim_out
+
+        return bool_sum_dim_out(inp, dim, keepdim, dtype=dtype, out=out)
+    if not out.is_contiguous():
+        from flag_gems.ops.sum import sum_dim_out as strided_sum_dim_out
+
+        return strided_sum_dim_out(inp, dim, keepdim, dtype=dtype, out=out)
     return sum_dim_comm(inp, dim, keepdim, dtype=dtype, out=out)

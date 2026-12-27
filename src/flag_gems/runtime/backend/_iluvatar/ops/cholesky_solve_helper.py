@@ -1014,6 +1014,3 @@ def _install_fp64_mm_compat():
     torch.linalg.cholesky = _wrap_linalg_cholesky
     torch.cholesky = _wrap_cholesky
     torch._kg_fp64_mm_installed = True
-
-
-_install_fp64_mm_compat()
