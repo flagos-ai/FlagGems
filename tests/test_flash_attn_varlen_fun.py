@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from flag_gems.ops.flash_attn_varlen import flash_attn_varlen_fun
+import flag_gems
 
 
 def _manual_reference(q, k, v, cu_q, cu_k, scale, causal):
@@ -49,7 +49,7 @@ def test_flash_attn_varlen_fun_cpu_reference(dtype, causal):
     atol = 1e-2 if dtype == torch.bfloat16 else 1e-5
     rtol = atol
 
-    actual = flash_attn_varlen_fun(q, k, v, cu_q, cu_k, scale, 4, 3, 4, causal)
+    actual = flag_gems.flash_attn_varlen_fun(q, k, v, cu_q, cu_k, scale, 4, 3, 4, causal)
     assert actual.shape == q.shape
     assert actual.dtype == q.dtype
     torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
@@ -68,4 +68,4 @@ def test_flash_attn_varlen_fun_rejects_bad_offsets():
     cu_ok = torch.tensor([0, 2], dtype=torch.int32)
     cu_bad = torch.tensor([0, 1], dtype=torch.int32)
     with pytest.raises(ValueError, match="must start at 0 and end at 2"):
-        flash_attn_varlen_fun(q, k, v, cu_ok, cu_bad, 4**-0.5, 2, 2, 2, True)
+        flag_gems.flash_attn_varlen_fun(q, k, v, cu_ok, cu_bad, 4**-0.5, 2, 2, 2, True)
