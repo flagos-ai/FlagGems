@@ -506,6 +506,42 @@ def test_accuracy_adaptive_max_pool3d_global_extremes(shape, target_idx, dtype):
     assert torch.equal(res_val_only.cpu(), ref_out.cpu())
 
 
+@pytest.mark.adaptive_max_pool3d
+@pytest.mark.parametrize("shape", [(1, 3, 1, 4, 8), (1, 3, 2, 32, 32)])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_accuracy_adaptive_max_pool3d_global_nan(shape, dtype):
+    """Regression for #13144: a NaN in a slice of a global (1,1,1) pool has to come out as
+    NaN, with and without indices, whichever tile it lies in."""
+    n, c, d, h, w = shape
+    spatial = d * h * w
+    flat = torch.randn((n * c, spatial), dtype=dtype, device=flag_gems.device)
+    # Slice 0: two NaN. Slice 1: a NaN and, in the last tile, a value above every other.
+    flat[0, 3] = float("nan")
+    flat[0, spatial - 5] = float("nan")
+    flat[1, 2] = float("nan")
+    flat[1, spatial - 5] = 10.0
+    inp = flat.view(shape)
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out, _ = torch.nn.functional.adaptive_max_pool3d(
+        ref_inp, (1, 1, 1), return_indices=True
+    )
+    res_out, res_idx = flag_gems.adaptive_max_pool3d(
+        inp, (1, 1, 1), return_indices=True
+    )
+    res_val_only = flag_gems.adaptive_max_pool3d(inp, (1, 1, 1), return_indices=False)
+
+    ref_nan = torch.isnan(ref_out).flatten().cpu()
+    assert ref_nan.tolist() == [True, True, False]
+    assert torch.equal(torch.isnan(res_out).cpu().flatten(), ref_nan)
+    assert torch.equal(torch.isnan(res_val_only).cpu().flatten(), ref_nan)
+    assert torch.equal(res_out[0, 2].cpu(), ref_out[0, 2].cpu())
+    assert torch.equal(res_val_only[0, 2].cpu(), ref_out[0, 2].cpu())
+    # The index of a slice that holds a NaN has to point at one of its NaN.
+    picked = flat.gather(1, res_idx.view(n * c, 1)).flatten()
+    assert torch.equal(torch.isnan(picked).cpu(), ref_nan)
+
+
 # The lowest finite value is an ordinary input on every kernel the global pool and the
 # decomposed paths use.  The shapes come from ALL_CONFIGS, so they add no compilation.
 LOWEST_VALUE_CONFIGS = [
