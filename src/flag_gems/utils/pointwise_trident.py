@@ -211,19 +211,6 @@ def canonicalize_from_raw_metadata(
     )
 
 
-def guard_triton_int_spec(val: Any) -> None:
-    """Expose Triton's ``== 1`` and ``% 16 == 0`` integer specialization to Dynamo.
-
-    Ensures Trident's outer guard dispatcher matches Triton's compiled kernel
-    specialization predicates, preventing ``GuardMatch`` failures when runtime
-    shapes/strides alternate between divisible-by-16 and non-divisible values.
-    """
-    if val == 1:
-        pass
-    elif val % 16 == 0:
-        pass
-
-
 def emit_trident_imports(
     code: IndentedBuffer, *, need_nd_helpers: bool = False
 ) -> None:
@@ -239,7 +226,6 @@ def emit_trident_imports(
             "from flag_gems.utils.shape_utils import heuristics_for_tile_size\n"
             "from flag_gems.utils.pointwise_trident import (\n"
             "    canonicalize_from_raw_metadata,\n"
-            "    guard_triton_int_spec,\n"
             "    is_non_overlapping_symint,\n"
             ")\n"
         )
@@ -365,19 +351,11 @@ def build_contiguous_1d_wrapper(
 
         code.writemultiline(
             f"num_tasks = {t_names[0]}.numel()\n"
-            "if num_tasks % 16 == 0:\n"
-            "    pass\n"
             f"tile_size = {tile_size}\n"
             "num_tiles = triton.cdiv(num_tasks, tile_size)\n"
             "num_warps = heuristics_for_num_warps(tile_size)"
         )
         emit_grid_partition(code, mode=mode, max_grid0=max_grid0)
-        code.writemultiline(
-            "if tiles_per_cta == 1:\n"
-            "    pass\n"
-            "elif tiles_per_cta % 16 == 0:\n"
-            "    pass"
-        )
 
         ones = comma_sep(
             ("1, 0" if config.prefer_block_pointer else "1")
@@ -583,8 +561,6 @@ def build_nd_trident_wrapper(
                 with code.indent():
                     for j in range(r):
                         code.writeline(f"s{j} = c_shape[{j}]")
-                        code.writeline(f"guard_triton_int_spec(s{j})")
-                    code.writeline("guard_triton_int_spec(num_tasks)")
 
                     if prefer_1d:
                         code.writemultiline(
@@ -610,7 +586,6 @@ def build_nd_trident_wrapper(
                         mode=mode,
                         max_grid0=max_grid0,
                     )
-                    code.writeline("guard_triton_int_spec(tiles_per_cta)")
                     code.writeline("num_warps = heuristics_for_num_warps(tile_size)")
 
                     shape_args = comma_sep(f"s{j}" for j in range(r))
@@ -647,10 +622,6 @@ def build_nd_trident_wrapper(
                             emit_kernel_launch(code, "_k_rank_1_c1d", launch_c1d, None)
                         code.writeline("else:")
                         with code.indent():
-                            for t in range(n_tensors_total):
-                                code.writeline(
-                                    f"guard_triton_int_spec(c_strides[{t}][0])"
-                                )
                             st_args = comma_sep(
                                 f"c_strides[{t}][0]" for t in range(n_tensors_total)
                             )
@@ -663,13 +634,11 @@ def build_nd_trident_wrapper(
                             ]
                             emit_kernel_launch(code, "_k_rank_1", launch_r1, None)
                     else:
-                        stride_exprs: List[str] = []
-                        for t in range(n_tensors_total):
-                            for j in range(r):
-                                code.writeline(
-                                    f"guard_triton_int_spec(c_strides[{t}][{j}])"
-                                )
-                                stride_exprs.append(f"c_strides[{t}][{j}]")
+                        stride_exprs: List[str] = [
+                            f"c_strides[{t}][{j}]"
+                            for t in range(n_tensors_total)
+                            for j in range(r)
+                        ]
                         launch_r = [
                             f"{comma_sep(in_names + out_names)},",
                             f"{comma_sep(stride_exprs)},",
@@ -851,7 +820,6 @@ class TridentPointwiseBackend:
                 type(t0) is torch.Tensor
                 and t0.is_contiguous()
                 and t0.device.type not in ("cpu", "meta")
-                and (t0.data_ptr() & 15) == 0
                 and not t0.is_complex()
                 and not t0.is_neg()
                 and not t0.is_conj()
@@ -870,7 +838,6 @@ class TridentPointwiseBackend:
                                 or not ti.is_contiguous()
                                 or ti.shape != t0_shape
                                 or ti.device != t0_dev
-                                or (ti.data_ptr() & 15) != 0
                                 or ti.is_complex()
                                 or ti.is_neg()
                                 or ti.is_conj()
@@ -925,7 +892,6 @@ class TridentPointwiseBackend:
                                     and out0.is_contiguous()
                                     and out0.shape == t0.shape
                                     and out0.device == t0.device
-                                    and (out0.data_ptr() & 15) == 0
                                     and not out0.is_complex()
                                     and not out0.is_neg()
                                     and not out0.is_conj()
@@ -983,14 +949,11 @@ class TridentPointwiseBackend:
             if (
                 type(ti) is not torch.Tensor
                 or ti.device != dev0
-                or (ti.data_ptr() & 15) != 0
                 or ti.is_complex()
                 or ti.is_neg()
                 or ti.is_conj()
             ):
-                return self._fallback(
-                    "unsupported_or_unaligned_input_tensor", args, kwargs
-                )
+                return self._fallback("unsupported_input_tensor", args, kwargs)
             if ti.ndim > max_nd:
                 max_nd = ti.ndim
 
@@ -1049,7 +1012,6 @@ class TridentPointwiseBackend:
                 type(ok_t) is not torch.Tensor
                 or ok_t.device != dev0
                 or ok_t.shape != expected_shape
-                or (ok_t.data_ptr() & 15) != 0
                 or ok_t.is_complex()
                 or ok_t.is_neg()
                 or ok_t.is_conj()
