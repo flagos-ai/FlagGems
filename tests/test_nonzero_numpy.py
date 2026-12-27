@@ -24,6 +24,7 @@ from .accuracy_utils import (
     INT_DTYPES,
     REDUCTION_SHAPES,
     gems_assert_equal,
+    int64_is_supported,
     to_reference,
 )
 
@@ -42,13 +43,19 @@ def test_nonzero_numpy(shape, dtype):
         inp = torch.randint(-3, 3, shape, device=flag_gems.device).to(dtype)
     else:
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = to_reference(inp, False)
+    # The device operation still returns its original int64 coordinate axes.
+    # GCU300 lacks native int64 Eq; the reference is exact CPU ATen.
+    cpu_reference = flag_gems.vendor_name == "enflame" and not int64_is_supported
+    ref_inp = inp.cpu() if cpu_reference else to_reference(inp, False)
 
     ref_out = torch.ops.aten.nonzero_numpy(ref_inp)
     res_out = flag_gems.nonzero_numpy(inp)
 
     assert len(res_out) == len(ref_out), "Number of output tensors should match"
     for res_t, ref_t in zip(res_out, ref_out):
+        if cpu_reference:
+            assert res_t.device == inp.device and res_t.dtype == torch.int64
+            assert res_t.shape == ref_t.shape and res_t.stride() == ref_t.stride()
         gems_assert_equal(res_t, ref_t)
 
 
@@ -63,7 +70,10 @@ def test_nonzero_numpy_low_precision(shape, dtype):
         inp = torch.randint(0, 3, shape, dtype=dtype, device=flag_gems.device)
     else:
         inp = torch.randint(-3, 3, shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = to_reference(inp, False)
+    # The device operation still returns its original int64 coordinate axes.
+    # GCU300 lacks native int64 Eq; the reference is exact CPU ATen.
+    cpu_reference = flag_gems.vendor_name == "enflame" and not int64_is_supported
+    ref_inp = inp.cpu() if cpu_reference else to_reference(inp, False)
     # Kunlunxin native nonzero_numpy has no int8 kernel. Keep the real
     # device input and compare every axis with same-dtype CPU ATen.
     if flag_gems.vendor_name == "kunlunxin" and dtype == torch.int8:
@@ -74,4 +84,7 @@ def test_nonzero_numpy_low_precision(shape, dtype):
 
     assert len(res_out) == len(ref_out), "Number of output tensors should match"
     for res_t, ref_t in zip(res_out, ref_out):
+        if cpu_reference:
+            assert res_t.device == inp.device and res_t.dtype == torch.int64
+            assert res_t.shape == ref_t.shape and res_t.stride() == ref_t.stride()
         gems_assert_equal(res_t, ref_t)

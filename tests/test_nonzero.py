@@ -47,10 +47,16 @@ def test_nonzero(shape, dtype):
     else:
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
-    ref_inp = utils.to_reference(inp, False)
+    # GCU300 native int64 Eq does not support the strided coordinates.
+    # Compare the same input with CPU ATen, without changing the tested call.
+    cpu_reference = flag_gems.vendor_name == "enflame" and not utils.int64_is_supported
+    ref_inp = inp.cpu() if cpu_reference else utils.to_reference(inp, False)
     ref_out = torch.nonzero(ref_inp)
 
     res_out = flag_gems.nonzero(inp)
+    if cpu_reference:
+        assert res_out.device == inp.device and res_out.dtype == torch.int64
+        assert res_out.shape == ref_out.shape and res_out.stride() == ref_out.stride()
 
     utils.gems_assert_equal(res_out, ref_out)
 
