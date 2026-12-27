@@ -556,22 +556,15 @@ def _point_accumulate(inp, indices, values, *, inplace=False):
     return copy_(inp, result) if inplace else result
 
 
-def _select_source(inp):
-    # Ascend pointwise loads can misread strided sub-word operands. Use the
-    # same gather as Ascend copy_ before selecting untouched elements.
-    if inp.element_size() >= 4 or inp.is_contiguous():
-        return inp
-    from flag_gems import copy_
-
-    return copy_(torch.empty_like(inp, memory_format=torch.contiguous_format), inp)
-
-
 def _ordered_row_add(inp, rows, prepared):
     from flag_gems import add, arange, eq, logical_or, where_self
 
     positions = arange(inp.size(0), dtype=torch.int64, device=inp.device)
     positions = positions.reshape((-1, *((1,) * (inp.ndim - 1))))
-    inp = _select_source(inp)
+    # A strided false operand can lose untouched rows in Ascend where.
+    # float() alone leaves FP32 views strided. Use the same dense source
+    # for the first update and for restoring untouched low-precision data.
+    inp = inp.contiguous()
     result = inp.float()
     touched = None
     # Each ordinary typed select owns its entire fresh dense output; there
