@@ -135,6 +135,7 @@ from .column_stack_out import column_stack_out
 from .concat import concat
 from .concatenate import concatenate
 from .conv2d import conv2d
+from .conv_depthwise3d import conv_depthwise3d
 from .conv_tbc import conv_tbc, conv_tbc_out
 from .conv_transpose3d import conv_transpose3d
 from .convolution import convolution
@@ -780,6 +781,7 @@ __all__ = [
     "concat",
     "concatenate",
     "conv2d",
+    "conv_depthwise3d",
     "conv_tbc",
     "conv_tbc_out",
     "conv_transpose3d",
