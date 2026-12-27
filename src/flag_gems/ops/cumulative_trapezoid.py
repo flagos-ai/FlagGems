@@ -293,6 +293,10 @@ def cumulative_trapezoid(y, *, dx=1, dim=-1):
     # the fp32 tolerance (max err 6.4e-4 vs 2.1e-4 for 1024 against float64),
     # so fp32 keeps 1024.
     block_cap = _BLOCK_CAP if y.element_size() <= 2 else _BLOCK_CAP_FP32
+    if runtime.device.vendor_name == "metax":
+        # The 4096-element block with one warp exceeds the 4 KB/thread
+        # private-memory cap on MetaX C550; 1024 stays inside it.
+        block_cap = _BLOCK_CAP_FP32
     _row_scan[(p,)](
         y,
         out,

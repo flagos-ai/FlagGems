@@ -19,6 +19,18 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime  # noqa: F401
+from flag_gems.ops.mean import (
+    _MEAN_BWD_I64_LIMIT,
+    _mean_backward_bcast_kernel,
+    _mean_backward_dim_kernel,
+    _mean_backward_fill_kernel,
+    _mean_backward_row_kernel,
+    _mean_bwd_contiguous_run,
+    _mean_bwd_flat_block,
+    _mean_bwd_pow2,
+    _mean_bwd_prod,
+    _normalize_mean_dims,
+)
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 
@@ -98,6 +110,12 @@ def _mean_dtype(inp, dtype):
 
 def mean(inp, *, dtype=None):
     logger.debug("GEMS_ENFLAME_GCU400 MEAN")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        if inp.is_complex() or (dtype is not None and dtype.is_complex):
+            raise NotImplementedError(
+                "FlagGems mean backward does not support complex tensors"
+            )
+        return _MeanFunction.apply(inp, dtype)
     if not inp.is_contiguous():
         inp = inp.contiguous()
     M = inp.numel()
@@ -435,6 +453,12 @@ def _empty_mean_dim_output(x, dim, keepdim, dtype):
 
 def mean_dim(x, dim, keepdim=False, *, dtype=None):
     logger.debug("GEMS_ENFLAME_GCU400 MEAN_DIM")
+    if torch.is_grad_enabled() and x.requires_grad:
+        if x.is_complex() or (dtype is not None and dtype.is_complex):
+            raise NotImplementedError(
+                "FlagGems mean backward does not support complex tensors"
+            )
+        return _MeanDimFunction.apply(x, dim, keepdim, dtype)
     if not x.is_contiguous():
         x = x.contiguous()
     dtype = _mean_dtype(x, dtype)
@@ -513,6 +537,141 @@ def mean_dim(x, dim, keepdim=False, *, dtype=None):
             if not keepdim:
                 out = out.squeeze(dim)
             return out
+
+
+# The Triton launcher caps grid.y and grid.z at 255 on GCU400; the shared dim-kernel plan allows 65535.
+_GCU_MAX_GRID_YZ = 255
+_MEAN_BWD_GCU_PLANS = {}
+
+
+def _mean_bwd_plan_gcu(shape, grad_numel, dim):
+    shape = tuple(shape)
+    ndim = len(shape)
+    numel = _mean_bwd_prod(shape)
+    dims = _normalize_mean_dims(dim, ndim)
+    n_reduced = _mean_bwd_prod([shape[d] for d in dims])
+    inv_n = 1.0 / n_reduced
+    i64 = numel >= _MEAN_BWD_I64_LIMIT
+
+    if len(dims) == ndim and grad_numel == 1:
+        block = _mean_bwd_flat_block(numel)
+        return (
+            _mean_backward_fill_kernel,
+            (triton.cdiv(numel, block),),
+            (inv_n, numel, block, numel % block == 0, i64),
+            8,
+        )
+
+    run = _mean_bwd_contiguous_run(dims) if dims else None
+    if run is not None:
+        rows = _mean_bwd_prod(shape[: run[0]])
+        inner = _mean_bwd_prod(shape[run[1] :])
+        if inner == 1:
+            block = _mean_bwd_flat_block(numel)
+            return (
+                _mean_backward_row_kernel,
+                (triton.cdiv(numel, block),),
+                (inv_n, numel, n_reduced, block, numel % block == 0, i64),
+                8,
+            )
+        block_k = min(4096, _mean_bwd_pow2(inner))
+        tile_rows = min(max(1, 8192 // block_k), _mean_bwd_pow2(n_reduced))
+        grid_z = triton.cdiv(inner, block_k)
+        if rows <= _GCU_MAX_GRID_YZ and grid_z <= _GCU_MAX_GRID_YZ:
+            return (
+                _mean_backward_dim_kernel,
+                (triton.cdiv(n_reduced, tile_rows), rows, grid_z),
+                (
+                    inv_n,
+                    n_reduced,
+                    inner,
+                    tile_rows,
+                    block_k,
+                    block_k == inner,
+                    n_reduced % tile_rows == 0,
+                    i64,
+                ),
+                8 if tile_rows * block_k >= 4096 else 4,
+            )
+
+    src_stride = [0] * ndim
+    acc = 1
+    for d in range(ndim - 1, -1, -1):
+        if d not in dims:
+            src_stride[d] = acc
+            acc *= shape[d]
+    block = _mean_bwd_flat_block(numel)
+    return (
+        _mean_backward_bcast_kernel,
+        (triton.cdiv(numel, block),),
+        (inv_n, numel, shape, tuple(src_stride), block, numel % block == 0, i64),
+        8,
+    )
+
+
+def _mean_backward(grad_output, input_shape, input_dtype, dim):
+    grad = grad_output
+    if not grad.is_contiguous():
+        grad = grad.contiguous()
+    grad_input = torch.empty(input_shape, dtype=input_dtype, device=grad.device)
+    numel = _mean_bwd_prod(tuple(input_shape))
+    if numel == 0:
+        return grad_input
+    key = (tuple(input_shape), input_dtype, grad.shape, grad.dtype, tuple(dim))
+    plan = _MEAN_BWD_GCU_PLANS.get(key)
+    if plan is None:
+        plan = _mean_bwd_plan_gcu(input_shape, grad.numel(), dim)
+        _MEAN_BWD_GCU_PLANS[key] = plan
+    kernel, grid, args, num_warps = plan
+    with torch_device_fn.device(grad_input.device):
+        kernel[grid](grad_input, grad, *args, num_warps=num_warps)
+    return grad_input
+
+
+class _MeanFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dtype):
+        ctx.input_shape = tuple(inp.shape)
+        ctx.input_dtype = inp.dtype
+        with torch.no_grad():
+            return mean(inp, dtype=dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if not ctx.needs_input_grad[0]:
+            return None, None
+        dims = list(range(len(ctx.input_shape)))
+        grad_input = _mean_backward(grad_output, ctx.input_shape, ctx.input_dtype, dims)
+        return grad_input, None
+
+
+class _MeanDimFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim, dtype):
+        ctx.input_shape = tuple(inp.shape)
+        ctx.input_dtype = inp.dtype
+        ctx.dims = _normalize_mean_dims(dim, inp.ndim)
+        with torch.no_grad():
+            return mean_dim(inp, dim, keepdim, dtype=dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None
+        grad_input = _mean_backward(
+            grad_output, ctx.input_shape, ctx.input_dtype, ctx.dims
+        )
+        return grad_input, None, None, None
+
+
+def mean_backward(grad_output, input_shape, input_dtype, dim=None):
+    if grad_output.is_complex() or (input_dtype is not None and input_dtype.is_complex):
+        raise NotImplementedError(
+            "FlagGems mean backward does not support complex tensors"
+        )
+    input_shape = tuple(input_shape)
+    dims = _normalize_mean_dims(dim, len(input_shape))
+    return _mean_backward(grad_output, input_shape, input_dtype, dims)
 
 
 # Shared registration state is attached to torch: this file is loaded once each under ``gcu400.ops.mean``,

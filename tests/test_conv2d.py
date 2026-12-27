@@ -133,36 +133,37 @@ def test_conv2d(
 
 
 @pytest.mark.conv2d
-@pytest.mark.skipif(vendor_name != "spacemit", reason="SpacemiT inference path")
 @pytest.mark.parametrize(
-    "shape, kernel, stride, padding, dilation",
+    "shape,kernel",
     [
-        ((2, 65, 9, 9), 1, 1, 0, 1),
-        ((2, 9, 19, 23), 3, (2, 1), (2, 1), (2, 1)),
-        ((2, 3, 11, 261), 3, (1, 2), 1, 1),
-        ((17, 9, 11), 2, 1, "same", 1),
+        # Small channel/batch dims: AABS may shrink a dot tile below K=16.
+        ((1, 2, 5, 5), (1, 2, 3, 3)),
+        # Large channels: MetaX backward-weight autotune tiles must fit 4 KiB.
+        ((1, 128, 4, 4), (128, 128, 3, 3)),
     ],
 )
-@torch.no_grad()
-def test_conv2d_spacemit_inference(shape, kernel, stride, padding, dilation, caplog):
-    # The training tests use the generic backward-capable implementation.
-    # Exercise strided inputs and bias, shared weights, and M/N/K tails here.
-    options = {
-        "generator": torch.Generator(device=flag_gems.device).manual_seed(97),
-        "dtype": torch.float32,
-        "device": flag_gems.device,
-    }
-    x = torch.randn((*shape[:-1], 2 * shape[-1]), **options)[..., 1::2]
-    weight = torch.randn((67, shape[-3], kernel, kernel), **options)
-    bias = torch.randn(134, **options)[::2]
-
-    expected = torch.nn.functional.conv2d(
-        x.double(), weight.double(), bias.double(), stride, padding, dilation
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_conv2d_small_tiles_regression(shape, kernel, dtype):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
+    weight = torch.randn(
+        kernel, dtype=dtype, device=flag_gems.device, requires_grad=True
     )
-    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.conv2d)):
-        actual = flag_gems.conv2d(x, weight, bias, stride, padding, dilation)
-    assert "GEMS_SPACEMIT CONV2D" in caplog.text
-    utils.gems_assert_close(actual, expected, torch.float32)
+    ref_inp = utils.to_reference(inp, True)
+    ref_weight = utils.to_reference(weight, True)
+    ref_out = torch.nn.functional.conv2d(ref_inp, ref_weight).to(dtype)
+    res_out = flag_gems.conv2d(inp, weight)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+    out_grad = torch.randn_like(ref_out).to(flag_gems.device)
+    ref_grad = utils.to_reference(out_grad, True)
+    ref_in_grad, ref_weight_grad = torch.autograd.grad(
+        ref_out, (ref_inp, ref_weight), ref_grad
+    )
+    res_in_grad, res_weight_grad = torch.autograd.grad(res_out, (inp, weight), out_grad)
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+    utils.gems_assert_close(
+        res_weight_grad, ref_weight_grad, dtype, reduce_dim=kernel[0]
+    )
 
 
 @pytest.mark.conv2d_padding

@@ -278,7 +278,7 @@ def test_tril_backward_grid_decomposition(M, N, BLOCK_M, BLOCK_N, B):
         assert key not in seen, f"block {key} visited twice"
         seen.add(key)
     assert len(seen) == total
-    # The x-axis alone must hold the whole grid.
+    # These logical tile IDs also fit the uncapped CUDA x-axis.
     assert total < 2**31
 
 
@@ -295,3 +295,19 @@ def test_tril_backward_large_batch_launch(shape):
     ref_grad = utils.to_reference(grad)
     res_grad = flag_gems.tril_backward(grad, None, 0)
     utils.gems_assert_close(res_grad, torch.tril(ref_grad, 0), torch.float32)
+
+
+@pytest.mark.tril_backward
+@pytest.mark.parametrize("shape", [(129, 129), (3, 4, 33, 131)])
+def test_tril_backward_capped_grid(monkeypatch, shape):
+    """Force several grid strides and a partial final wave on CUDA too."""
+    module = sys.modules["flag_gems.ops.tril_backward"]
+    monkeypatch.setattr(module, "_GRID_LIMIT", 5)
+    grad = torch.randn(shape, device=flag_gems.device).transpose(0, 1)
+    expected = torch.tril(utils.to_reference(grad), -1)
+    kernel = module._tril_backward_kernel
+    with patch.object(kernel, "run", wraps=kernel.run) as launch:
+        actual = module.tril_backward(grad, None, -1)
+    grid = launch.call_args.kwargs["grid"]
+    assert grid({"BLOCK_M": 32, "BLOCK_N": 32}) == (5,)
+    utils.gems_assert_equal(actual, expected)
