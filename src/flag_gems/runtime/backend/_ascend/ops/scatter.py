@@ -23,7 +23,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cann import extension as _al
 
-from flag_gems.ops.scatter import LEGACY_REDUCTIONS
+from flag_gems.ops.scatter import LEGACY_REDUCTIONS, _can_use_dense_scatter
+from flag_gems.ops.scatter import scatter as _generic_scatter
 from flag_gems.utils import libentry
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
@@ -716,15 +717,26 @@ _SCATTER_REDUCE_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.bo
 
 
 def scatter(inp, dim, index, src, reduce=None):
-    if (
-        index.numel() == 0
-        or not all(t.is_contiguous() for t in (inp, index, src))
-        or inp.numel() >= 2**31
-    ):
+    if not _can_use_dense_scatter(inp, index, src):
         from flag_gems.ops.scatter import scatter as common_scatter
 
         return common_scatter(inp, dim, index, src, reduce)
     logger.debug("GEMS_ASCEND SCATTER")
+    if (
+        reduce is None
+        and torch.is_grad_enabled()
+        and (inp.requires_grad or src.requires_grad)
+    ):
+        return _generic_scatter(inp, dim, index, src)
+    # Normalize only scalar layouts. The existing kernels expect a real axis.
+    if min(inp.ndim, index.ndim, src.ndim) == 0 and all(
+        t.ndim <= 1 and t.numel() == 1 for t in (inp, index, src)
+    ):
+        if dim not in (-1, 0):
+            raise IndexError("dimension out of range for scalar scatter")
+        return scatter(
+            inp.reshape(1), dim, index.reshape(1), src.reshape(1), reduce=reduce
+        ).reshape(inp.shape)
     if reduce in LEGACY_REDUCTIONS and inp.dtype in _SCATTER_REDUCE_DTYPES:
         return _scatter_reduce_with_segments(
             inp, dim, index, src, LEGACY_REDUCTIONS[reduce], include_self=True
@@ -745,11 +757,7 @@ def scatter(inp, dim, index, src, reduce=None):
 
 
 def scatter_(inp, dim, index, src, reduce=None):
-    if (
-        index.numel() == 0
-        or not all(t.is_contiguous() for t in (inp, index, src))
-        or inp.numel() >= 2**31
-    ):
+    if not _can_use_dense_scatter(inp, index, src):
         from flag_gems.ops.scatter import scatter_ as common_scatter
 
         return common_scatter(inp, dim, index, src, reduce)

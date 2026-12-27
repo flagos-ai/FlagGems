@@ -217,7 +217,11 @@ def logical_not_i64_word_inplace_kernel(x_ptr, N_total, BLOCK: tl.constexpr):
 @pointwise_dynamic(promotion_methods=[(0, "ALWAYS_BOOL")])
 @triton.jit
 def logical_not_func(x):
-    return not x.to(tl.int1)
+    if x.dtype.is_fp8():
+        # i1 -> fp8 casts fail to link on GCU (ICALL to tops_cvt_vbool); tl.where keeps the result in fp32.
+        return tl.where(x.to(tl.float32) == 0.0, 1.0, 0.0)
+    else:
+        return x.to(tl.int1) == 0
 
 
 def _choose_block(n_total, itemsize, packed=False):

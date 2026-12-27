@@ -143,7 +143,15 @@ def max_pool3d_with_indices_backward(
 
     _parse_pool3d_params(kernel_size, stride, padding, dilation)
 
-    in_n, in_c, in_d, in_h, in_w = self.shape
+    unbatched = self.ndim == 4
+    if unbatched:
+        self_5d = self.unsqueeze(0)
+        grad_output = grad_output.unsqueeze(0)
+        indices = indices.unsqueeze(0)
+    else:
+        self_5d = self
+
+    in_n, in_c, in_d, in_h, in_w = self_5d.shape
     out_d, out_h, out_w = (
         grad_output.shape[2],
         grad_output.shape[3],
@@ -151,11 +159,12 @@ def max_pool3d_with_indices_backward(
     )
 
     grad_input = torch.zeros_like(
-        self, dtype=torch.float32, memory_format=torch.contiguous_format
+        self_5d, dtype=torch.float32, memory_format=torch.contiguous_format
     )
 
     if grad_input.numel() == 0:
-        return grad_input.to(out_dtype)
+        res = grad_input.to(out_dtype)
+        return res.squeeze(0) if unbatched else res
 
     out_numel_per_nc = out_d * out_h * out_w
     in_numel_per_nc = in_d * in_h * in_w
@@ -179,4 +188,5 @@ def max_pool3d_with_indices_backward(
         in_numel_per_nc,
     )
 
-    return grad_input.to(out_dtype)
+    res = grad_input.to(out_dtype)
+    return res.squeeze(0) if unbatched else res

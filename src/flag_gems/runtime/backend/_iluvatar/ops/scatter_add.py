@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.scatter import _can_use_dense_scatter
+
 logger = logging.getLogger(__name__)
 
 
@@ -49,12 +51,7 @@ def scatter_add_kernel_1(
 
 def scatter_add_(x, dim, index, src):
     logger.debug("GEMS_ILUVATAR SCATTER_ADD_")
-    if (
-        index.numel() == 0
-        or not all(t.is_contiguous() for t in (x, index, src))
-        or x.numel() >= 2**31
-        or dim % max(x.ndim, 1) != x.ndim - 1
-    ):
+    if not _can_use_dense_scatter(x, index, src) or dim % x.ndim != x.ndim - 1:
         from flag_gems.ops.scatter_add import scatter_add_ as common_scatter
 
         return common_scatter(x, dim, index, src)

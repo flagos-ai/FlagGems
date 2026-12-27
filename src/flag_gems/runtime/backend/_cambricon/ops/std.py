@@ -7,6 +7,8 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
+from flag_gems.utils.reduction_helpers import normalize_dims
+from flag_gems.utils.variance import check_variance_dtype
 
 from ..utils import TOTAL_CORE_NUM
 
@@ -215,11 +217,17 @@ def _std_dim_kernel_non_inner(
 
 def std(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_CAMBRICON STD")
+    check_variance_dtype(x.dtype, "std")
+    if x.ndim == 0 and dim is not None:
+        # Scalars have no physical axis; the shared path validates 0/-1.
+        from flag_gems import std_mean_correction
+
+        return std_mean_correction(x, dim, correction=correction, keepdim=keepdim)[0]
     effective_correction = 1.0 if correction is None else float(correction)
     original_shape = x.shape
     input_ndim = x.ndim
 
-    if dim is None:
+    if dim is None or dim == [] or dim == ():
         N = x.numel()
         if N == 0 or N - effective_correction <= 0:
             return torch.full([], float("nan"), device=x.device, dtype=x.dtype)
@@ -249,11 +257,7 @@ def std(x, dim=None, *, correction=None, keepdim=False):
         return out.view([1] * input_ndim) if keepdim else out
 
     else:
-        if isinstance(dim, int):
-            dim_list = [dim]
-        else:
-            dim_list = list(dim)
-        dim_list_normalized = [d % input_ndim for d in dim_list]
+        dim_list_normalized = normalize_dims(x, dim)
 
         if len(dim_list_normalized) == 1:
             dim0 = dim_list_normalized[0]

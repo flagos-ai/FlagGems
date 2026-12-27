@@ -54,6 +54,9 @@ import triton
 import triton.language as tl
 from triton.language.extra.cann import extension as _al
 
+from flag_gems.ops.scatter import _can_use_dense_scatter
+from flag_gems.ops.scatter_add import _scatter_autograd
+
 _MAXR = 8
 _COPY_BLOCK = 8192
 _MAX_GRID_X = 65535  # device grid-dimension limit (Ascend coreDim <= 65535)
@@ -709,28 +712,25 @@ def _run(inp, dim, index, src, out):
     return _run_generic(inp, d, index, src, out)
 
 
+def _invoke_scatter_add(inputs, params):
+    inp, src = inputs
+    out = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
+    return _run(inp, params["dim"], params["index"], src, out)
+
+
 def scatter_add(inp, dim, index, src):
-    if (
-        index.numel() == 0
-        or not all(t.is_contiguous() for t in (inp, index, src))
-        or inp.numel() >= 2**31
-        or dim % max(inp.ndim, 1) != inp.ndim - 1
-    ):
+    if not _can_use_dense_scatter(inp, index, src) or dim % inp.ndim != inp.ndim - 1:
         from flag_gems.ops.scatter_add import scatter_add as common_scatter
 
         return common_scatter(inp, dim, index, src)
     logger.debug("GEMS_ASCEND SCATTER_ADD")
-    out = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
-    return _run(inp, dim, index, src, out)
+    return _scatter_autograd(
+        [inp, src], {"dim": dim, "index": index}, invoke=_invoke_scatter_add
+    )
 
 
 def scatter_add_(x, dim, index, src):
-    if (
-        index.numel() == 0
-        or not all(t.is_contiguous() for t in (x, index, src))
-        or x.numel() >= 2**31
-        or dim % max(x.ndim, 1) != x.ndim - 1
-    ):
+    if not _can_use_dense_scatter(x, index, src) or dim % x.ndim != x.ndim - 1:
         from flag_gems.ops.scatter_add import scatter_add_ as common_scatter
 
         return common_scatter(x, dim, index, src)

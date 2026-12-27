@@ -82,157 +82,126 @@ def _gram_matrix_kernel(
 @triton.jit
 def _cond_fused_kernel(
     A_ptr,
-    G_ptr,
     out_ptr,
+    scr_ptr,
     M,
+    N,
     stride_ab,
-    stride_am,
-    stride_an,
-    stride_gb,
-    stride_gn1,
-    stride_gn2,
+    stride_ctr,
+    stride_idx,
     stride_ob,
-    GN: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    MAX_ITER: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    CUTS: tl.constexpr,
+    ROUNDS: tl.constexpr,
     p_mode: tl.constexpr,
+    EXACT: tl.constexpr,
+    FUSE_STURM: tl.constexpr,
 ):
-    """Fused gram + Jacobi + cond for small matrices (GN <= 32).
+    """Fused Gram + Householder tridiagonalization for one matrix.
 
-    Single kernel launch for the whole p in (None, 2, -2) path: builds the
-    gram tile in registers with outer products, runs the early-exit Jacobi on
-    the column-major G buffer, then reduces the diagonal to the condition
-    number.
-
-    G is padded to BLOCK_N x BLOCK_N (power of two). No masked memory ops:
-    loads use clamped indices and the padding lanes are zeroed with
-    register-level where, so the padded rows/columns stay exactly zero and
-    every rotation only touches valid indices (p, q < GN).
-
-    Rotation schedule (round-robin / circle method): pairs are visited in
-    WAVES waves of HP disjoint pairs (p, q) each, so the loads of one pair
-    never alias the in-flight mirror stores of the previous pair. Measured on
-    gcu400: the per-rotation store->load chain is the dominant cost and
-    disjoint-pair ordering removes the shared-column stalls of the classic
-    (0,1),(0,2),... cyclic order. Both orders visit every pair once per
-    sweep, so convergence behaviour (sweep counts verified against a numpy
-    mirror simulation) is unchanged.
-
-    Rotation threshold: relative to the pivot scale
-    (1e-15 + 1e-7 * sqrt(|app * aqq|)) instead of the absolute 1e-15. The
-    skipped rotations each perturb an eigenvalue by less than the fp32 gram
-    rounding already present, and the last sweep typically contains only such
-    negligible rotations, so the early-exit arrives one sweep sooner
-    (~10-20% fewer rotations, outputs verified bit-identical on the smoke
-    matrix set including identity / zero / duplicated-column inputs).
+    Builds G = X^T X in registers with tl.dot, then reduces G to symmetric
+    tridiagonal form with a register-tile Householder loop. Row extraction
+    uses the cheaper axis-0 reduction on the symmetric tile. The resulting
+    diagonal and subdiagonal are parked in global scratch for the Sturm
+    bisection kernel.
     """
-    batch_id = tl.program_id(0)
-    A_batch = A_ptr + batch_id * stride_ab
-    G_batch = G_ptr + batch_id * stride_gb
-
-    r_idx = tl.arange(0, BLOCK_N)
-    r_load = tl.minimum(r_idx, GN - 1)
-
-    # ---- gram phase: G = X^T X, one [BLOCK_N, BLOCK_N] register tile
-    acc = tl.zeros((BLOCK_N, BLOCK_N), dtype=tl.float32)
-    for k in range(M):
-        a_i = tl.load(A_batch + k * stride_am + r_load * stride_an)
-        a_i = tl.where(r_idx < GN, a_i, 0.0)
-        acc += a_i[:, None] * a_i[None, :]
-    offs = r_idx[:, None] * stride_gn1 + r_idx[None, :] * stride_gn2
-    tl.store(G_batch + offs, acc)
-
-    # ---- Jacobi phase: round-robin pair schedule
-    # Even GN: MODN = GN - 1 waves, HP = GN/2 pairs each; the fixed column
-    #   GN-1 pairs with wave w, the others pair (w+k, w-k) mod (GN-1).
-    # Odd  GN: MODN = GN waves, HP = (GN-1)/2 pairs (w+k, w-k) mod GN,
-    #   column w sits out each wave.
-    EVEN: tl.constexpr = GN % 2 == 0
-    MODN: tl.constexpr = GN - (1 - GN % 2)
-    WAVES: tl.constexpr = MODN
-    HP: tl.constexpr = (GN - 1) // 2 + (1 - GN % 2)
-
-    finished = 0
-    for sweep in range(MAX_ITER):
-        if finished == 0:
-            rotated = 0
-            for w in range(WAVES):
-                for kk in range(HP):
-                    if EVEN:
-                        if kk == 0:
-                            p = MODN
-                            q = w
-                        else:
-                            p = (w + kk) % MODN
-                            b = w - kk
-                            q = b + MODN * (b < 0)
-                    else:
-                        p = (w + kk + 1) % MODN
-                        b = w - kk - 1
-                        q = b + MODN * (b < 0)
-                    app = tl.load(G_batch + p * stride_gn2 + p * stride_gn1)
-                    aqq = tl.load(G_batch + q * stride_gn2 + q * stride_gn1)
-                    apq = tl.load(G_batch + p * stride_gn2 + q * stride_gn1)
-
-                    abs_apq = tl.abs(apq)
-                    do_rot = abs_apq > 1e-15 + 1e-7 * tl.sqrt(tl.abs(app * aqq))
-                    col_p = tl.load(G_batch + p * stride_gn2 + r_idx * stride_gn1)
-                    col_q = tl.load(G_batch + q * stride_gn2 + r_idx * stride_gn1)
-                    if do_rot:
-                        tau = (aqq - app) / (2.0 * apq)
-                        t = tl.where(
-                            tau >= 0.0,
-                            1.0 / (tau + tl.sqrt(1.0 + tau * tau)),
-                            -1.0 / (-tau + tl.sqrt(1.0 + tau * tau)),
-                        )
-                        c = 1.0 / tl.sqrt(1.0 + t * t)
-                        s = t * c
-
-                        new_app = c * c * app - 2.0 * s * c * apq + s * s * aqq
-                        new_aqq = s * s * app + 2.0 * s * c * apq + c * c * aqq
-
-                        new_p = c * col_p - s * col_q
-                        new_q = s * col_p + c * col_q
-                        new_p = tl.where(
-                            r_idx == p, new_app, tl.where(r_idx == q, 0.0, new_p)
-                        )
-                        new_q = tl.where(
-                            r_idx == q, new_aqq, tl.where(r_idx == p, 0.0, new_q)
-                        )
-                        tl.store(
-                            G_batch + p * stride_gn2 + r_idx * stride_gn1,
-                            new_p,
-                        )
-                        tl.store(
-                            G_batch + q * stride_gn2 + r_idx * stride_gn1,
-                            new_q,
-                        )
-                        tl.store(
-                            G_batch + r_idx * stride_gn2 + p * stride_gn1,
-                            new_p,
-                        )
-                        tl.store(
-                            G_batch + r_idx * stride_gn2 + q * stride_gn1,
-                            new_q,
-                        )
-                    rotated += do_rot.to(tl.int32)
-            if rotated == 0:
-                finished = 1
-
-    # ---- cond phase from the diagonal of the padded column-major G buffer
-    diag = tl.load(G_batch + r_idx * stride_gn2 + r_idx * stride_gn1)
-    eig = tl.maximum(diag, 0.0)
-    sigma = tl.sqrt(eig)
-    sigma_max = tl.max(sigma, axis=0)
-    # Padding must not become the minimum; +inf lets a genuine zero singular
-    # value survive so p=2 yields +inf and p=-2 yields 0.
-    sigma_masked = tl.where(r_idx < GN, sigma, float("inf"))
-    sigma_min = tl.min(sigma_masked, axis=0)
-    if p_mode == 0:
-        cond = sigma_max / sigma_min
+    pid = tl.program_id(0)
+    ri = tl.arange(0, BLOCK_N)
+    ci = tl.arange(0, BLOCK_N)
+    kj = tl.arange(0, BLOCK_K)
+    A_b = A_ptr + pid * stride_ab
+    if EXACT:
+        A_tile = tl.load(A_b + kj[:, None] * stride_ctr + ri[None, :] * stride_idx).to(
+            tl.float32
+        )
+        A_tile_t = tl.load(
+            A_b + kj[None, :] * stride_ctr + ri[:, None] * stride_idx
+        ).to(tl.float32)
     else:
-        cond = sigma_min / sigma_max
-    tl.store(out_ptr + batch_id * stride_ob, cond)
+        n_ld = tl.minimum(ri, N - 1)
+        k_ld = tl.minimum(kj, M - 1)
+        valid_at = (ri[:, None] < N) & (kj[None, :] < M)
+        valid_a = (kj[:, None] < M) & (ri[None, :] < N)
+        A_tile = tl.load(A_b + k_ld[:, None] * stride_ctr + n_ld[None, :] * stride_idx)
+        A_tile = tl.where(valid_a, A_tile, 0.0).to(tl.float32)
+        A_tile_t = tl.load(
+            A_b + k_ld[None, :] * stride_ctr + n_ld[:, None] * stride_idx
+        )
+        A_tile_t = tl.where(valid_at, A_tile_t, 0.0).to(tl.float32)
+    G = tl.dot(A_tile_t, A_tile)
+
+    for k in tl.range(0, N - 2, loop_unroll_factor=4):
+        mk = (ri == k).to(tl.float32)
+        col = tl.sum(G * mk[:, None], axis=0)
+        if EXACT:
+            col = tl.where(ci > k, col, 0.0)
+        else:
+            col = tl.where((ci > k) & (ci < N), col, 0.0)
+        x0 = tl.sum(tl.where(ci == k + 1, col, 0.0), axis=0)
+        x2 = tl.sum(col * col, axis=0)
+        xnorm = tl.sqrt(x2)
+        alpha = tl.where(x0 >= 0.0, -xnorm, xnorm)
+        v = tl.where(ci == k + 1, x0 - alpha, col)
+        v2 = tl.sum(v * v, axis=0)
+        v2s = tl.where(v2 > 0.0, v2, 1.0)
+        beta = tl.where(v2 > 0.0, 2.0 / v2s, 0.0)
+        w = tl.sum(G * v[:, None], axis=0)
+        gamma = tl.sum(v * w, axis=0)
+        u = w - (0.5 * beta * gamma) * v
+        G = G - beta * (v[:, None] * u[None, :] + u[:, None] * v[None, :])
+
+    diag = tl.sum(tl.where(ri[:, None] == ci[None, :], G, 0.0), axis=1)
+    sub = tl.sum(tl.where(ri[:, None] == ci[None, :] + 1, G, 0.0), axis=1)
+    d_base = scr_ptr + pid * 2 * BLOCK_N
+    e_base = d_base + BLOCK_N
+    tl.store(d_base + ri, diag)
+    tl.store(e_base + ri, sub)
+    if FUSE_STURM:
+        tl.debug_barrier()
+        if EXACT:
+            d_ld = tl.load(d_base + ri)
+            e_ld = tl.load(e_base + ri)
+        else:
+            r_ld = tl.minimum(ri, N - 1)
+            d_ld = tl.where(ri < N, tl.load(d_base + r_ld), 0.0)
+            e_ld = tl.where(ri < N, tl.load(e_base + r_ld), 0.0)
+        hi_raw = tl.max(tl.abs(d_ld), axis=0) + 2.0 * tl.max(tl.abs(e_ld), axis=0)
+        hi0 = tl.where(hi_raw > 0.0, hi_raw * 1.0001 + 1e-20, 1.0)
+        lo_m = 0.0
+        hi_m = hi0
+        lo_s = 0.0
+        hi_s = hi0
+        lanes = tl.arange(0, 2 * CUTS)
+        is_min = lanes >= CUTS
+        loc = tl.where(is_min, lanes - CUTS, lanes)
+        frac = (loc.to(tl.float32) + 1.0) / (CUTS + 1.0)
+        for r in range(ROUNDS):
+            x = tl.where(
+                is_min, lo_s + (hi_s - lo_s) * frac, lo_m + (hi_m - lo_m) * frac
+            )
+            q = tl.load(d_base) - x
+            cnt = (q < 0.0).to(tl.int32)
+            for i in range(1, N):
+                di = tl.load(d_base + i)
+                ei = tl.load(e_base + i)
+                q = tl.where(q == 0.0, 1e-30, q)
+                q = di - x - (ei * ei) / q
+                cnt += (q < 0.0).to(tl.int32)
+            lo_m = tl.max(tl.where((~is_min) & (cnt < N), x, lo_m), axis=0)
+            hi_m = tl.min(tl.where((~is_min) & (cnt >= N), x, hi_m), axis=0)
+            lo_s = tl.max(tl.where(is_min & (cnt == 0), x, lo_s), axis=0)
+            hi_s = tl.min(tl.where(is_min & (cnt > 0), x, hi_s), axis=0)
+        lmax = 0.5 * (lo_m + hi_m)
+        lmin = 0.5 * (lo_s + hi_s)
+        smax = tl.sqrt(tl.maximum(lmax, 0.0))
+        smin = tl.sqrt(tl.maximum(lmin, 0.0))
+        if p_mode == 0:
+            cond = smax / smin
+        else:
+            cond = smin / smax
+        cond = tl.where(hi_raw > 0.0, cond, float("nan"))
+        tl.store(out_ptr + pid * stride_ob, cond)
 
 
 @triton.jit
@@ -352,48 +321,89 @@ def _jacobi_eigenvalues_kernel(
 
 @triton.jit
 def _cond_from_eigvals_kernel(
-    eigvals_ptr,
+    data_ptr,
     out_ptr,
-    stride_eb,
-    stride_en,
+    stride_db,
     stride_ob,
-    N: tl.constexpr,
+    N,
     BLOCK_N: tl.constexpr,
     p_mode: tl.constexpr,
+    MODE: tl.constexpr,
+    CUTS: tl.constexpr,
+    ROUNDS: tl.constexpr,
+    EXACT: tl.constexpr,
 ):
-    """Compute condition number from eigenvalues of A^T A.
-    p_mode: 0 = p=None/2 (max/min), 1 = p=-2 (min/max), 2 = p='nuc'
+    """Compute cond from eigenvalues (MODE 0) or Sturm bisection (MODE 1).
+
+    MODE 1 reads the diagonal at data[batch, 0:N] and the subdiagonal at
+    data[batch, BLOCK_N:BLOCK_N+N] (stride_db is the batch stride) and
+    locates the extreme eigenvalues by multisection on the Sturm count of
+    the symmetric tridiagonal matrix.
     """
-    batch_id = tl.program_id(0)
-    E_batch = eigvals_ptr + batch_id * stride_eb
-
-    r_idx = tl.arange(0, BLOCK_N)
-    # Clamped unmasked load + register-level where (masked memory ops
-    # miscompile on this backend).
-    r_load = tl.minimum(r_idx, N - 1)
-    eig = tl.load(E_batch + r_load * stride_en)
-    eig = tl.where(r_idx < N, eig, 0.0)
-    # eigenvalues of A^T A should be non-negative
-    eig = tl.maximum(eig, 0.0)
-    sigma = tl.sqrt(eig)
-    sigma_max = tl.max(sigma, axis=0)
-    # Padding must not become the minimum; +inf preserves IEEE semantics for
-    # singular matrices (p=2 -> inf, zero matrix -> NaN).
-    sigma_masked = tl.where(r_idx < N, sigma, float("inf"))
-    sigma_min = tl.min(sigma_masked, axis=0)
-    sigma_sum = tl.sum(tl.where(r_idx < N, sigma, 0.0), axis=0)
-
-    if p_mode == 0:
-        # p=None or p=2: max(sigma) / min(sigma)
-        cond = sigma_max / sigma_min
-    elif p_mode == 1:
-        # p=-2: min(sigma) / max(sigma)
-        cond = sigma_min / sigma_max
+    pid = tl.program_id(0)
+    ri = tl.arange(0, BLOCK_N)
+    r_ld = tl.minimum(ri, N - 1)
+    d_base = data_ptr + pid * stride_db
+    if MODE == 0:
+        eig = tl.load(d_base + r_ld)
+        eig = tl.where(ri < N, eig, 0.0)
+        eig = tl.maximum(eig, 0.0)
+        sigma = tl.sqrt(eig)
+        sigma_max = tl.max(sigma, axis=0)
+        sigma_masked = tl.where(ri < N, sigma, float("inf"))
+        sigma_min = tl.min(sigma_masked, axis=0)
+        sigma_sum = tl.sum(tl.where(ri < N, sigma, 0.0), axis=0)
+        if p_mode == 0:
+            cond = sigma_max / sigma_min
+        elif p_mode == 1:
+            cond = sigma_min / sigma_max
+        else:
+            cond = sigma_sum
+        tl.store(out_ptr + pid * stride_ob, cond)
     else:
-        # p='nuc': needs inv singular values too, handled differently
-        cond = sigma_sum
-
-    tl.store(out_ptr + batch_id * stride_ob, cond)
+        e_base = d_base + BLOCK_N
+        if EXACT:
+            e_ld = tl.load(e_base + ri)
+            d_ld = tl.load(d_base + ri)
+        else:
+            e_ld = tl.where(ri < N, tl.load(e_base + r_ld), 0.0)
+            d_ld = tl.where(ri < N, tl.load(d_base + r_ld), 0.0)
+        hi_raw = tl.max(tl.abs(d_ld), axis=0) + 2.0 * tl.max(tl.abs(e_ld), axis=0)
+        hi0 = tl.where(hi_raw > 0.0, hi_raw * 1.0001 + 1e-20, 1.0)
+        lo_m = 0.0
+        hi_m = hi0
+        lo_s = 0.0
+        hi_s = hi0
+        lanes = tl.arange(0, 2 * CUTS)
+        is_min = lanes >= CUTS
+        loc = tl.where(is_min, lanes - CUTS, lanes)
+        frac = (loc.to(tl.float32) + 1.0) / (CUTS + 1.0)
+        for r in range(ROUNDS):
+            x = tl.where(
+                is_min, lo_s + (hi_s - lo_s) * frac, lo_m + (hi_m - lo_m) * frac
+            )
+            q = tl.load(d_base) - x
+            cnt = (q < 0.0).to(tl.int32)
+            for i in range(1, N):
+                di = tl.load(d_base + i)
+                ei = tl.load(e_base + i)
+                q = tl.where(q == 0.0, 1e-30, q)
+                q = di - x - (ei * ei) / q
+                cnt += (q < 0.0).to(tl.int32)
+            lo_m = tl.max(tl.where((~is_min) & (cnt < N), x, lo_m), axis=0)
+            hi_m = tl.min(tl.where((~is_min) & (cnt >= N), x, hi_m), axis=0)
+            lo_s = tl.max(tl.where(is_min & (cnt == 0), x, lo_s), axis=0)
+            hi_s = tl.min(tl.where(is_min & (cnt > 0), x, hi_s), axis=0)
+        lmax = 0.5 * (lo_m + hi_m)
+        lmin = 0.5 * (lo_s + hi_s)
+        smax = tl.sqrt(tl.maximum(lmax, 0.0))
+        smin = tl.sqrt(tl.maximum(lmin, 0.0))
+        if p_mode == 0:
+            cond = smax / smin
+        else:
+            cond = smin / smax
+        cond = tl.where(hi_raw > 0.0, cond, float("nan"))
+        tl.store(out_ptr + pid * stride_ob, cond)
 
 
 @triton.jit
@@ -695,32 +705,68 @@ def _compute_svd_cond(A, batch_size, m, n, p_mode):
 
     BLOCK_N_J = max(2, triton.next_power_of_2(gram_n))
 
-    if gram_n <= 4:
-        # Tiny matrices: the single fused launch beats the three-kernel
-        # gram->eigvalsh->cond pipeline, whose launch overhead dominates here.
-        Gt = torch.empty(
-            batch_size, BLOCK_N_J, BLOCK_N_J, dtype=torch.float32, device=device
-        )
-        G_col = Gt.transpose(1, 2)
+    if gram_n <= 128 and ctr <= 128:
         out = torch.empty(batch_size, dtype=torch.float32, device=device)
-        _cond_fused_kernel[(batch_size,)](
-            A_flat,
-            G_col,
-            out,
-            ctr,
-            stride_ab,
-            stride_ctr,
-            stride_idx,
-            G_col.stride(0),
-            G_col.stride(1),
-            G_col.stride(2),
-            out.stride(0),
-            GN=gram_n,
-            BLOCK_N=BLOCK_N_J,
-            MAX_ITER=max(100, gram_n * 15),
-            p_mode=p_mode,
-            num_warps=1,
+        scr = torch.empty(
+            batch_size * 2 * BLOCK_N_J, dtype=torch.float32, device=device
         )
+        blk_k = max(2, triton.next_power_of_2(ctr))
+        exact = gram_n == BLOCK_N_J and ctr == blk_k
+        rounds = 6 if BLOCK_N_J >= 128 else 5
+        if BLOCK_N_J <= 8:
+            _cond_fused_kernel[(batch_size,)](
+                A_flat,
+                out,
+                scr,
+                ctr,
+                gram_n,
+                stride_ab,
+                stride_ctr,
+                stride_idx,
+                out.stride(0),
+                BLOCK_N=BLOCK_N_J,
+                BLOCK_K=blk_k,
+                CUTS=64,
+                ROUNDS=rounds,
+                p_mode=p_mode,
+                EXACT=exact,
+                FUSE_STURM=True,
+                num_warps=1,
+            )
+        else:
+            _cond_fused_kernel[(batch_size,)](
+                A_flat,
+                out,
+                scr,
+                ctr,
+                gram_n,
+                stride_ab,
+                stride_ctr,
+                stride_idx,
+                out.stride(0),
+                BLOCK_N=BLOCK_N_J,
+                BLOCK_K=blk_k,
+                CUTS=64,
+                ROUNDS=rounds,
+                p_mode=p_mode,
+                EXACT=exact,
+                FUSE_STURM=False,
+                num_warps=4 if BLOCK_N_J >= 128 else 1,
+            )
+            _cond_from_eigvals_kernel[(batch_size,)](
+                scr,
+                out,
+                2 * BLOCK_N_J,
+                out.stride(0),
+                gram_n,
+                BLOCK_N=BLOCK_N_J,
+                p_mode=p_mode,
+                MODE=1,
+                CUTS=64,
+                ROUNDS=rounds,
+                EXACT=exact,
+                num_warps=1,
+            )
         return out
 
     BLOCK_N_G = min(64, BLOCK_N_J)
@@ -799,11 +845,14 @@ def _compute_svd_cond(A, batch_size, m, n, p_mode):
         eigvals,
         out,
         eigvals.stride(0),
-        eigvals.stride(1),
         out.stride(0),
-        N=gram_n,
+        gram_n,
         BLOCK_N=BLOCK_N_J,
         p_mode=p_mode,
+        MODE=0,
+        CUTS=64,
+        ROUNDS=5,
+        EXACT=False,
     )
     return out
 
@@ -1037,5 +1086,5 @@ def linalg_cond(A, p=None):
 
 def linalg_cond_p_str(A, p: str):
     """Dispatch wrapper for aten::linalg_cond.p_str (string p values like 'fro', 'nuc')."""
-    logger.debug("GEMS_ENFLAME LINALG_COND_P_STR")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_COND_P_STR")
     return linalg_cond(A, p)

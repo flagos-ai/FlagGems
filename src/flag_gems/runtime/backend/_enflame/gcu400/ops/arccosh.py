@@ -88,6 +88,9 @@ def arccosh_kernel(
         y = tl.log(
             x + tl.minimum(q, 3.4028234663852886e38) * tl.rsqrt(tl.maximum(q, 1e-30))
         )
+        # x*x overflows fp32 above 1e19, and x<1 cancels to finite/-inf, so branch explicitly.
+        y = tl.where(x > 1.0e19, tl.log(x) + 0.6931471805599453, y)
+        y = tl.where(x >= 1.0, y, float("nan"))
         if EVEN:
             tl.store(out_ptr + off, y)
         else:
