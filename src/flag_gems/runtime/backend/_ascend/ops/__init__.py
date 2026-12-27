@@ -346,6 +346,7 @@ from .hamming_window import (
 )
 from .hardshrink import hardshrink
 from .hardshrink_out import hardshrink_out
+from .hardsigmoid import hardsigmoid
 from .hardsigmoid_backward import hardsigmoid_backward
 from .hardswish import hardswish
 from .hardswish_out import hardswish_out
@@ -982,6 +983,7 @@ __all__ = [
     "hamming_window_periodic_alpha_beta",
     "hardshrink",
     "hardshrink_out",
+    "hardsigmoid",
     "hardsigmoid_backward",
     "hardswish",
     "hardswish_out",
