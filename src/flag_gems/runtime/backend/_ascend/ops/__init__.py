@@ -243,7 +243,7 @@ from .foreach_clamp_max_scalar_list_ import (
     foreach_clamp_max_scalar_list_,
 )
 from .foreach_copy import foreach_copy
-from .foreach_copy_ import foreach_copy_
+from .foreach_copy_ import _foreach_copy_, foreach_copy_
 from .foreach_cos_ import foreach_cos_
 from .foreach_cosh import foreach_cosh
 from .foreach_cosh_ import foreach_cosh_
@@ -337,7 +337,6 @@ from .groupnorm import group_norm, group_norm_backward
 from .gru import gru, gru_data
 from .gt_scalar import gt_scalar
 from .gt_scalar_ import gt_scalar_
-from .gt_tensor_ import gt_tensor_
 from .hadamard_transform import hadamard_transform  # noqa: F401
 from .hamming_window import (
     hamming_window,
@@ -663,6 +662,7 @@ __all__ = [
     "_embedding_bag_per_sample_weights_backward",
     "_flash_attention_forward",
     "_foreach_clamp_max__ScalarList",
+    "_foreach_copy_",
     "_foreach_round",
     "_foreach_round_",
     "_foreach_sub__List",
@@ -976,7 +976,6 @@ __all__ = [
     "gru_data",
     "gt_scalar",
     "gt_scalar_",
-    "gt_tensor_",
     "hadamard_transform",
     "hamming_window",
     "hamming_window_periodic",
