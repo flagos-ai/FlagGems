@@ -375,6 +375,7 @@ from .isneginf_out import isneginf_out
 from .isposinf import isposinf
 from .isreal import isreal
 from .kl_div import kl_div
+from .kthvalue import kthvalue
 from .l1_loss import l1_loss
 from .layernorm import layer_norm, native_layer_norm
 from .le_ import le_
@@ -1018,6 +1019,7 @@ __all__ = [
     "isposinf",
     "isreal",
     "kl_div",
+    "kthvalue",
     "l1_loss",
     "layer_norm",
     "le_",
