@@ -20,7 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.div import true_divide as _div_true_divide
-from flag_gems.utils.float64_scalar import double_from_bits, kernel_numbers
+from flag_gems.utils.float64_scalar import HAS_FP64, double_from_bits, kernel_numbers
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +70,9 @@ def _div_flat_kernel(
 
     # The smaller types are divided in float32, as ATen does; float64 keeps its digits.
     compute: tl.constexpr = (
-        tl.float64 if out_ptr.dtype.element_ty == tl.float64 else tl.float32
+        tl.float64
+        if HAS_FP64 and out_ptr.dtype.element_ty == tl.float64
+        else tl.float32
     )
 
     for start in range(base, n, step):
@@ -141,7 +143,9 @@ def _div_general_kernel(
     step = tl.num_programs(0).to(tl.int64) * BLOCK
 
     compute: tl.constexpr = (
-        tl.float64 if out_ptr.dtype.element_ty == tl.float64 else tl.float32
+        tl.float64
+        if HAS_FP64 and out_ptr.dtype.element_ty == tl.float64
+        else tl.float32
     )
 
     for start in range(base, n, step):

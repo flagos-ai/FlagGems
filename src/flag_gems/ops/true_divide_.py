@@ -21,7 +21,7 @@ import triton.language as tl
 
 from flag_gems.ops.div import true_divide_ as _div_true_divide_
 from flag_gems.runtime import device, torch_device_fn
-from flag_gems.utils.float64_scalar import double_from_bits, kernel_numbers
+from flag_gems.utils.float64_scalar import HAS_FP64, double_from_bits, kernel_numbers
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +46,7 @@ def _true_div_flat(x_ptr, y_ptr, n, BLOCK: tl.constexpr, EVEN: tl.constexpr):
     step = tl.num_programs(0) * BLOCK
     base = pid * BLOCK
     compute: tl.constexpr = (
-        tl.float64 if x_ptr.dtype.element_ty == tl.float64 else tl.float32
+        tl.float64 if HAS_FP64 and x_ptr.dtype.element_ty == tl.float64 else tl.float32
     )
     if EVEN:
         for start in range(base, n, step):
@@ -71,7 +71,7 @@ def _true_div_scalar(x_ptr, val, n, BLOCK: tl.constexpr, EVEN: tl.constexpr):
     step = tl.num_programs(0) * BLOCK
     base = pid * BLOCK
     compute: tl.constexpr = (
-        tl.float64 if x_ptr.dtype.element_ty == tl.float64 else tl.float32
+        tl.float64 if HAS_FP64 and x_ptr.dtype.element_ty == tl.float64 else tl.float32
     )
     if compute == tl.float64:
         val = double_from_bits(val)
@@ -93,7 +93,7 @@ def _true_div_scalar(x_ptr, val, n, BLOCK: tl.constexpr, EVEN: tl.constexpr):
 @triton.jit(do_not_specialize=["n"])
 def _true_div_stensor(x_ptr, y_ptr, n, BLOCK: tl.constexpr, EVEN: tl.constexpr):
     compute: tl.constexpr = (
-        tl.float64 if x_ptr.dtype.element_ty == tl.float64 else tl.float32
+        tl.float64 if HAS_FP64 and x_ptr.dtype.element_ty == tl.float64 else tl.float32
     )
     val = tl.load(y_ptr).to(compute)
     pid = tl.program_id(0)
@@ -149,7 +149,7 @@ def _true_div_generic(
     step = tl.num_programs(0) * BLOCK
     base = pid * BLOCK
     compute: tl.constexpr = (
-        tl.float64 if x_ptr.dtype.element_ty == tl.float64 else tl.float32
+        tl.float64 if HAS_FP64 and x_ptr.dtype.element_ty == tl.float64 else tl.float32
     )
     for start in range(base, n, step):
         offs = start + tl.arange(0, BLOCK)
