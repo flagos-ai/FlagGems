@@ -48,6 +48,18 @@ def test_im2col(shape, dtype, kernel_size, dilation, padding, stride):
 
 
 @pytest.mark.im2col
+@pytest.mark.skipif(not utils.bf16_is_supported, reason="BF16 is unavailable")
+def test_im2col_channels_last_bf16_repeated_shape():
+    attrs = ((3, 3), (1, 1), (1, 1), (1, 1))
+    # Autotuning can populate the first output even if the cached launch misses tiles.
+    for _ in range(2):
+        x = torch.randn((2, 17, 31, 9), dtype=torch.bfloat16, device=flag_gems.device)
+        x = x.permute(0, 3, 1, 2)
+        expected = torch.ops.aten.im2col(utils.to_reference(x), *attrs)
+        utils.gems_assert_equal(flag_gems.im2col(x, *attrs), expected)
+
+
+@pytest.mark.im2col
 @pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend dynamic im2col")
 @pytest.mark.parametrize(
     "shape, layout, kernel, dilation, padding, stride",
