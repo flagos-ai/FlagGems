@@ -48,6 +48,26 @@ def _validate_repeats(repeats, prefix, count, total, BLOCK: tl.constexpr):
 
 
 @libentry(cache_binding=True)
+@triton.jit(debug=True, do_not_specialize=["count", "total"])
+def _validate_repeats_gcu300(repeats, prefix, count, total):
+    # GCU300 cannot allocate the registers for the fused vector i64 scan
+    # and three vector assertions. Use its existing exact wide scan and
+    # this scalar owner for every logical prefix, including a sign wrap
+    # that would not be observable in the final total alone.
+    first = tl.program_id(0).to(tl.int64)
+    step = tl.num_programs(0).to(tl.int64)
+    for i in range(first, count, step):
+        value = tl.load(repeats + i)
+        end = tl.load(prefix + i)
+        tl.device_assert(value >= 0, "repeats must be non-negative")
+        tl.device_assert(end >= 0, "repeat_interleave prefix overflow")
+        if i == count - 1:
+            tl.device_assert(
+                end == total, "repeat_interleave output_size does not match repeats"
+            )
+
+
+@libentry(cache_binding=True)
 @triton.jit(debug=True, do_not_specialize=["count", "stride", "total"])
 def _short_prefix_kernel(repeats, prefix, count, stride, total, BLOCK: tl.constexpr):
     # One complete scan. Inactive suffix values cannot change any live prefix.
@@ -337,7 +357,8 @@ def _prefix(repeats, output_size):
 
     repeats = _checked_counts(repeats, output_size)
     kunlun = device.vendor_name == "kunlunxin"
-    if not kunlun and 0 < repeats.numel() <= 256:
+    gcu300 = device.name == "gcu" and not device.support_int64
+    if not (kunlun or gcu300) and 0 < repeats.numel() <= 256:
         prefix = torch.empty(repeats.numel(), device=repeats.device, dtype=torch.int64)
         total = -1 if output_size is None else output_size
         with torch_device_fn.device(repeats.device):
@@ -382,9 +403,14 @@ def _prefix(repeats, output_size):
     if total < 0:
         raise RuntimeError("repeat_interleave output_size must be non-negative")
     with torch_device_fn.device(repeats.device):
-        _validate_repeats[(triton.cdiv(dense.numel(), 256),)](
-            dense, prefix, dense.numel(), total, BLOCK=256
-        )
+        if gcu300:
+            _validate_repeats_gcu300[(min(dense.numel(), 65535),)](
+                dense, prefix, dense.numel(), total, num_warps=1
+            )
+        else:
+            _validate_repeats[(triton.cdiv(dense.numel(), 256),)](
+                dense, prefix, dense.numel(), total, BLOCK=256
+            )
     return prefix, total
 
 
