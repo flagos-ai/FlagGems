@@ -1141,6 +1141,12 @@ def scatter_(inp, dim, index, src, reduce=None):
             # Accumulate in the logical sign and restore the physical sign
             # only on the final write to the original destination storage.
             if index.numel():
+                if inp.dtype in (torch.float16, torch.bfloat16, torch.float32):
+                    from flag_gems.runtime.backend._enflame.gcu300.ops.scatter_add import (
+                        _scatter_add_negative_destination,
+                    )
+
+                    return _scatter_add_negative_destination(inp, dim, index, src)
                 result = scatter(inp, dim, index, src, reduce)
                 copy_to(inp._neg_view(), _scatter_value(result._neg_view()))
             return inp

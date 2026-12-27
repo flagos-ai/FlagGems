@@ -14,9 +14,12 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.prod import linear_offset
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -195,6 +198,94 @@ def _scatter_add_no_atomic(src, index, out, dim):
         block,
         num_warps=1,
     )
+
+
+@triton.jit(debug=False, do_not_specialize=["n"])
+def _scatter_add_signed_copy(
+    src,
+    dst,
+    n,
+    SHAPE: tl.constexpr,
+    SS: tl.constexpr,
+    DS: tl.constexpr,
+    NEGATE: tl.constexpr,
+):
+    # Preserve the scalar address of each logical element, including odd
+    # narrow-type offsets. Load/store the exact storage-width integer payload
+    # separately from the arithmetic cast; sign inversion is a bit operation
+    # in the destination dtype, including signed zero.
+    pid = tl.program_id(0).to(tl.int64)
+    step = tl.num_programs(0).to(tl.int64)
+    for i in range(pid, n, step):
+        linear = tl.full((), 0, tl.int64) + i
+        src_offset = linear_offset(linear, SHAPE, SS)
+        dst_offset = linear_offset(linear, SHAPE, DS)
+        if src.dtype.element_ty == tl.float32:
+            src_bits = tl.load(src.to(tl.pointer_type(tl.uint32)) + src_offset)
+        else:
+            src_bits = tl.load(src.to(tl.pointer_type(tl.uint16)) + src_offset)
+        if src.dtype.element_ty == tl.bfloat16:
+            # BF16 is exactly the upper half of an FP32 payload, including
+            # subnormals. Widen without a floating conversion.
+            value = (src_bits.to(tl.uint32) << 16).to(tl.float32, bitcast=True)
+        else:
+            value = src_bits.to(src.dtype.element_ty, bitcast=True)
+        if dst.dtype.element_ty == tl.float32:
+            bits = value.to(tl.float32).to(tl.uint32, bitcast=True)
+            if NEGATE:
+                bits = bits ^ tl.full((), 0x80000000, tl.uint32)
+            tl.store(dst.to(tl.pointer_type(tl.uint32)) + dst_offset, bits)
+        else:
+            if dst.dtype.element_ty == tl.bfloat16:
+                # Round the FP32 result to nearest, ties to even, before
+                # reversing its sign. Keep NaNs as NaNs even if their
+                # payload is entirely below the retained bits.
+                wide = value.to(tl.float32).to(tl.uint32, bitcast=True)
+                upper = wide >> 16
+                lower = wide & 0xFFFF
+                increment = (lower > 0x8000) | ((lower == 0x8000) & ((upper & 1) != 0))
+                rounded = upper + increment.to(tl.uint32)
+                nan = (wide & 0x7FFFFFFF) > 0x7F800000
+                bits = tl.where(nan, upper | 0x40, rounded).to(tl.uint16)
+            else:
+                bits = value.to(tl.float16).to(tl.uint16, bitcast=True)
+            if NEGATE:
+                bits = (bits.to(tl.uint32) ^ 0x8000).to(tl.uint16)
+            tl.store(dst.to(tl.pointer_type(tl.uint16)) + dst_offset, bits)
+
+
+def _signed_copy(dst, src, negate):
+    n = dst.numel()
+    if not n:
+        return
+    shape = tuple(dst.shape)
+    # A scalar owner is also safe for the unusual layout whose disjoint
+    # logical coordinates cannot be established by the stride-span proof.
+    grid = min(n, 65535) if _disjoint_slices(shape, dst.stride()) else 1
+    _scatter_add_signed_copy[(grid,)](
+        src, dst, n, shape, src.stride(), dst.stride(), negate, num_warps=1
+    )
+
+
+def _scatter_add_negative_destination(inp, dim, index, src):
+    from flag_gems.ops.scatter import _scatter_launch
+
+    # The shared floating workspace uses FP32 for half/bfloat16 and also
+    # for FP32 itself. Keep it logical until the single physical writeback.
+    # Scalar typed copies avoid chaining generic pointwise casts, lazy-neg
+    # materializations and another strided copy on this GCU300-only path.
+    with torch_device_fn.device(inp.device):
+        work = torch.empty(inp.shape, dtype=torch.float32, device=inp.device)
+        _signed_copy(work, inp._neg_view(), True)
+        if src.dtype == torch.float32 and not src.is_neg():
+            values = src
+        else:
+            values = torch.empty(src.shape, dtype=torch.float32, device=src.device)
+            negative = src.is_neg()
+            _signed_copy(values, src._neg_view() if negative else src, negative)
+        _scatter_launch(work, dim, index, values, "add", work)
+        _signed_copy(inp._neg_view(), work, True)
+    return inp
 
 
 def scatter_add(inp, dim, index, src):

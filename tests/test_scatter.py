@@ -697,7 +697,22 @@ def test_scatter_gcu300_negative_destination_zero_sign(dtype, legacy_reduce, emp
     op = flag_gems.scatter_ if legacy_reduce else flag_gems.scatter_add_
     kwargs = {"reduce": "add"} if legacy_reduce else {}
     stride, ptr = inp.stride(), inp.data_ptr()
-    out = op(inp, 1, ids.to(inp.device), vals.to(inp.device), **kwargs)
+    device_ids = ids.to(inp.device)
+    device_vals = vals.to(inp.device)
+    # Separate transfer from the operation: a moved NaN or signed zero in
+    # either the physical input backing or the source is already an error.
+    initial = backing.cpu()
+    actual_vals = device_vals.cpu()
+    utils.gems_assert_equal(initial, host, equal_nan=True)
+    utils.gems_assert_equal(actual_vals, vals, equal_nan=True)
+    utils.gems_assert_equal(device_ids.cpu(), ids)
+    utils.gems_assert_equal(
+        torch.signbit(initial[host == 0]), torch.signbit(host[host == 0])
+    )
+    utils.gems_assert_equal(
+        torch.signbit(actual_vals[vals == 0]), torch.signbit(vals[vals == 0])
+    )
+    out = op(inp, 1, device_ids, device_vals, **kwargs)
     assert out is inp and inp.is_neg() and inp.stride() == stride
     assert inp.data_ptr() == ptr and out.dtype == dtype and out.device == inp.device
     physical = backing.cpu()
@@ -710,6 +725,110 @@ def test_scatter_gcu300_negative_destination_zero_sign(dtype, legacy_reduce, emp
     utils.gems_assert_equal(
         torch.signbit(physical[expected == 0]), torch.signbit(expected[expected == 0])
     )
+
+
+@pytest.mark.scatter_add_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "enflame" or utils.int64_is_supported,
+    reason="GCU300 signed destination materialization",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("dim", [0, 1])
+@pytest.mark.parametrize("negative_source", [False, True])
+def test_scatter_gcu300_negative_destination_strided_source(
+    dtype, dim, negative_source
+):
+    # Odd source length, independent strided backing allocations, repeated
+    # destinations and non-finite values. Keep the source's logical sign
+    # independent of the always-negative destination view.
+    x = torch.tensor(
+        [[0.5, -0.0, 1.0, float("inf"), -float("inf")], [-0.0, 1.5, 2.0, 0.0, 3.0]],
+        dtype=dtype,
+    )
+    source = torch.tensor(
+        [
+            [-0.5, -0.0, float("nan"), -float("inf"), 1, -1, 2],
+            [-0.0, 0.0, 1, -1, float("inf"), 0, 2],
+        ],
+        dtype=dtype,
+    )
+    index = torch.tensor([[0, 1, 2, 3, 4, 2, 0], [0, 0, 1, 1, 2, 3, 4]])
+    if dim == 0:
+        x, source, index = x.T, source.T, index.T
+    gold = torch.scatter_add(x.double(), dim, index, source.double()).to(dtype)
+
+    def transfer(data, negative):
+        physical = torch.full((*data.shape, 2), 9, dtype=dtype)
+        physical[..., 1].copy_(-data if negative else data)
+        backing = physical.to(flag_gems.device, copy=True)
+        view = backing[..., 1]
+        return physical, backing, view._neg_view() if negative else view
+
+    host, backing, inp = transfer(x, True)
+    source_host, source_backing, src = transfer(source, negative_source)
+    index = index.to(inp.device)
+    stride, ptr = inp.stride(), inp.data_ptr()
+    out = flag_gems.scatter_add_(inp, dim, index, src)
+    assert out is inp and inp.is_neg() and inp.stride() == stride
+    assert out.data_ptr() == ptr and out.dtype == dtype and out.device == inp.device
+    expected = host.clone()
+    expected[..., 1].copy_(-gold)
+    actual = backing.cpu()
+    utils.gems_assert_equal(actual, expected, equal_nan=True)
+    utils.gems_assert_equal(
+        torch.signbit(actual[expected == 0]), torch.signbit(expected[expected == 0])
+    )
+    logical = -actual[..., 1]
+    utils.gems_assert_equal(logical, gold, equal_nan=True)
+    utils.gems_assert_equal(
+        torch.signbit(logical[gold == 0]), torch.signbit(gold[gold == 0])
+    )
+    utils.gems_assert_equal(source_backing.cpu(), source_host, equal_nan=True)
+
+
+@pytest.mark.scatter_add_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "enflame" or utils.int64_is_supported,
+    reason="GCU300 signed BF16 destination writeback",
+)
+def test_scatter_gcu300_negative_destination_bf16_rounds_to_nearest_even():
+    dtype = torch.bfloat16
+    max_value = torch.finfo(dtype).max
+    x = torch.tensor(
+        [1, 1 + 2**-7, -1, -1 - 2**-7, 1, -1, 0.0, -0.0, max_value, -max_value],
+        dtype=dtype,
+    )
+    values = torch.tensor(
+        [
+            2**-8,
+            2**-8,
+            -(2**-8),
+            -(2**-8),
+            3 * 2**-9,
+            -3 * 2**-9,
+            2**-133,
+            -0.0,
+            2**119,
+            -(2**119),
+        ],
+        dtype=dtype,
+    )
+    index = torch.arange(x.numel())
+    gold = torch.scatter_add(x.double(), 0, index, values.double()).to(dtype)
+    host = torch.full((x.numel(), 2), 9, dtype=dtype)
+    host[:, 1].copy_(-x)
+    expected = host.clone()
+    expected[:, 1].copy_(-gold)
+    backing = host.to(flag_gems.device, copy=True)
+    inp = backing[:, 1]._neg_view()
+    src = values.to(inp.device)
+    ids = index.to(inp.device)
+    assert flag_gems.scatter_add_(inp, 0, ids, src) is inp
+    assert inp.is_neg() and inp.stride() == (2,)
+    actual = backing.cpu()
+    # Raw CPU bit patterns independently check ties, subnormals, overflows,
+    # signed zeros and untouched physical storage without native GCU casts.
+    utils.gems_assert_equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
 @pytest.mark.scatter
