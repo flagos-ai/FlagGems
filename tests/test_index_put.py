@@ -1649,7 +1649,7 @@ def test_ascend_index_put_mask_accumulate_vjp(scalar):
 @pytest.mark.parametrize("index_kind", ["int32", "int64"])
 def test_ascend_index_put_mixed_nonleading_slice(dtype, index_kind, monkeypatch):
     provider = importlib.import_module(flag_gems.index_put.__module__)
-    mixed = provider._nonleading_slice_overwrite
+    mixed = provider._mixed_overwrite
     calls = []
 
     def observe(*args, **kwargs):
@@ -1657,7 +1657,7 @@ def test_ascend_index_put_mixed_nonleading_slice(dtype, index_kind, monkeypatch)
         calls.append(kwargs.get("inplace", False))
         return out
 
-    monkeypatch.setattr(provider, "_nonleading_slice_overwrite", observe)
+    monkeypatch.setattr(provider, "_mixed_overwrite", observe)
     generic = importlib.import_module("flag_gems.ops.index_put")
     original_launch = generic.launch_index
 
@@ -1674,7 +1674,8 @@ def test_ascend_index_put_mixed_nonleading_slice(dtype, index_kind, monkeypatch)
     index = torch.tensor(rows, dtype=getattr(torch, index_kind))
     values = torch.arange(6 * 8**3).reshape(8, 8, 6, 8).double() / 80
     expected = source.clone()
-    expected[:, :, index, :] = values
+    for pos, row in enumerate(rows):
+        expected[:, :, row, :] = values[:, :, pos, :]
     device_indices = (None, None, index.to(flag_gems.device), None)
     device_values = values.to(dtype).to(flag_gems.device)
     for name in ("index_put", "index_put_", "_index_put_impl_"):
@@ -1703,7 +1704,7 @@ def test_ascend_index_put_mixed_nonleading_slice(dtype, index_kind, monkeypatch)
 )
 def test_ascend_index_put_mixed_nonleading_slice_vjp(monkeypatch):
     provider = importlib.import_module(flag_gems.index_put.__module__)
-    mixed = provider._nonleading_slice_overwrite
+    mixed = provider._mixed_overwrite
     calls = []
 
     def observe(*args, **kwargs):
@@ -1711,7 +1712,7 @@ def test_ascend_index_put_mixed_nonleading_slice_vjp(monkeypatch):
         calls.append(kwargs.get("inplace", False))
         return out
 
-    monkeypatch.setattr(provider, "_nonleading_slice_overwrite", observe)
+    monkeypatch.setattr(provider, "_mixed_overwrite", observe)
     source = torch.arange(8**4).reshape(8, 8, 8, 8).float() / 80
     index = torch.tensor([0, 7, -2])
     values = torch.arange(8 * 8 * 1 * 8).reshape(8, 8, 1, 8).float()
@@ -1744,6 +1745,8 @@ def test_ascend_index_put_mixed_nonleading_slice_vjp(monkeypatch):
     [
         # Last-write ordering, including a negative/positive alias.
         ((4, 5, 17), [0, -1, 2, 3, -2, 1, -1], [4, 3, 2, 1, 0, -1, 3], (17,), False),
+        # Distinct payloads for the same coordinate across a signed alias.
+        ((4, 5, 7), [0, 3, 2, -1], [4, 3, 2, 3], (4, 7), False),
         # Original issue shape: the last pair aliases indices 1 and 2.
         (
             (32, 32, 32),
@@ -1767,14 +1770,14 @@ def test_ascend_index_put_paired_overwrite(
     shape, row_values, col_values, value_shape, scalar, dtype, monkeypatch
 ):
     provider = importlib.import_module(flag_gems.index_put.__module__)
-    mixed = provider._mixed_pair_overwrite
+    mixed = provider._mixed_overwrite
     calls = []
 
     def observe(*args, **kwargs):
         calls.append(kwargs.get("inplace", False))
         return mixed(*args, **kwargs)
 
-    monkeypatch.setattr(provider, "_mixed_pair_overwrite", observe)
+    monkeypatch.setattr(provider, "_mixed_overwrite", observe)
     source = ((torch.arange(math.prod(shape)).reshape(shape) % 19) - 9).to(dtype) / 8
     rows = torch.tensor(row_values, dtype=torch.int64)
     cols = torch.tensor(col_values, dtype=torch.int32)
@@ -1785,7 +1788,10 @@ def test_ascend_index_put_paired_overwrite(
         values = values[:1].view(())
     else:
         values = values[: math.prod(value_shape)].view(value_shape)
-    expected = torch.index_put(source, (rows, cols), values, False)
+    expected = source.clone()
+    expanded = values.expand(len(row_values), shape[-1])
+    for pos, (row, col) in enumerate(zip(row_values, col_values)):
+        expected[row, col] = expanded[pos]
     device_indices = (rows.to(flag_gems.device), cols.to(flag_gems.device), None)
     device_values = values.to(flag_gems.device)
     for name in ("index_put", "index_put_", "_index_put_impl_"):
@@ -1803,6 +1809,42 @@ def test_ascend_index_put_paired_overwrite(
             buf[1:-1].copy_(expected.flatten())
         utils.gems_assert_equal(storage.cpu(), buf)
     assert calls == [False, True, True]
+
+
+@pytest.mark.index_put
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend mixed-axis overwrite"
+)
+@pytest.mark.parametrize("axes", [(0, 1), (0, 2), (1, 2)])
+@pytest.mark.parametrize("count", [7, 127, 128, 129])
+def test_ascend_index_put_shared_coordinates(axes, count, monkeypatch):
+    provider = importlib.import_module(flag_gems.index_put.__module__)
+    mixed = provider._mixed_overwrite
+    calls = []
+
+    def observe(*args, **kwargs):
+        calls.append(True)
+        return mixed(*args, **kwargs)
+
+    monkeypatch.setattr(provider, "_mixed_overwrite", observe)
+    source = torch.arange(7 * 9 * 11).reshape(7, 9, 11).to(torch.bfloat16)
+    # Both axes use the same strided index tensor. Varying values distinguish
+    # the last occurrence even across multiple reduction tiles.
+    index = torch.arange(2 * count)[1::2] % 7
+    device_index = torch.arange(2 * count).remainder(7).to(flag_gems.device)[1::2]
+    indices = [device_index if d in axes else None for d in range(source.ndim)]
+    basic = next(d for d in range(source.ndim) if d not in axes)
+    updates = -torch.arange(1, count + 1, dtype=source.dtype)
+    values = updates.view(1, count) if basic == 0 else updates.view(count, 1)
+    expected = source.clone()
+    for row, value in zip(index.tolist(), updates):
+        key = tuple(row if d in axes else slice(None) for d in range(source.ndim))
+        expected[key] = value
+    actual = flag_gems.index_put(
+        source.to(flag_gems.device), indices, values.to(flag_gems.device)
+    )
+    utils.gems_assert_equal(actual.cpu(), expected)
+    assert calls == [True]
 
 
 @pytest.mark.index_put
@@ -1919,3 +1961,223 @@ def test_ascend_index_put_point_accumulate_vjp(scalar):
     utils.gems_assert_equal(result.cpu(), expected.float())
     utils.gems_assert_equal(dx.cpu(), w.float())
     utils.gems_assert_equal(dv.cpu(), w[a, b].sum_to_size(values.shape).float())
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_backward
+@pytest.mark.parametrize("accumulate", [False, True])
+@pytest.mark.parametrize("separated", [False, True])
+def test_index_put_mixed_index_gradients(accumulate, separated):
+    # Negative columns must wrap against the last dimension. Separated
+    # indices also broadcast across both axes.
+    if separated:
+        shape = (3, 4, 5)
+        indices = [torch.tensor([[0], [-1]]), None, torch.tensor([[1, -1]])]
+        values = torch.tensor([[[2.0], [-3.0]]])
+    else:
+        shape = (3, 5)
+        indices = [None, torch.tensor([1, -1])]
+        values = torch.arange(6.0).reshape(3, 2)
+    source = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
+    grad = source.flip(-1) + 1
+    ref_x = source.double().requires_grad_()
+    ref_v = values.double().requires_grad_()
+    gold = torch.ops.aten.index_put.default(ref_x, indices, ref_v, accumulate)
+    expected = torch.autograd.grad(gold, (ref_x, ref_v), grad.double())
+
+    x = source.to(flag_gems.device).requires_grad_()
+    v = values.to(x.device).requires_grad_()
+    ids = [i.to(x.device) if i is not None else None for i in indices]
+    out = flag_gems.index_put(x, ids, v, accumulate)
+    actual = torch.autograd.grad(out, (x, v), grad.to(x.device))
+    utils.gems_assert_equal(out.cpu(), gold.float())
+    for got, ref in zip(actual, expected):
+        utils.gems_assert_equal(got.cpu(), ref.float())
+
+    # The standalone API has no values shape, so it returns each selected
+    # gradient before reducing the broadcast dimensions.
+    dx, dv = flag_gems.index_put_backward(grad.to(x.device), ids, shape, accumulate)
+    utils.gems_assert_equal(dx.cpu(), expected[0].float())
+    utils.gems_assert_equal(dv.cpu(), torch.ops.aten.index.Tensor(grad, indices))
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.index_put_impl_
+@pytest.mark.parametrize("negative_target", [True, False])
+def test_index_put_negative_view(negative_target):
+    # Set the negative bit on one operand at a time. Applying it to both
+    # could hide a raw-pointer copy that missed both sign changes.
+    source = torch.arange(1.0, 7.0).reshape(3, 2)
+    values = torch.tensor([[20.0, 30.0]])
+    index = torch.tensor([1])
+    expected = torch.index_put(
+        -source if negative_target else source,
+        [index],
+        values if negative_target else -values,
+    )
+    for op in (flag_gems.index_put, flag_gems.index_put_, flag_gems._index_put_impl_):
+        storage = source.to(flag_gems.device).clone()
+        x = torch._neg_view(storage) if negative_target else storage
+        v = values.to(x.device)
+        if not negative_target:
+            v = torch._neg_view(v)
+        result = op(x, [index.to(x.device)], v)
+        utils.gems_assert_equal(result.cpu(), expected)
+        if op is flag_gems.index_put:
+            assert not torch._C._is_alias_of(result, x)
+            utils.gems_assert_equal(storage.cpu(), source)
+        else:
+            assert result is x
+            physical = -expected if negative_target else expected
+            utils.gems_assert_equal(storage.cpu(), physical)
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.index_put_impl_
+@pytest.mark.parametrize("dtype", [torch.bool, torch.uint8])
+def test_index_put_zero_extent_prefix_mask(dtype):
+    x = torch.empty((2, 0, 3), device=flag_gems.device)
+    mask = torch.empty((2, 0), dtype=dtype, device=x.device)
+    v = torch.empty((0, 3), device=x.device)
+    for op in (flag_gems.index_put, flag_gems.index_put_, flag_gems._index_put_impl_):
+        out = op(x, [mask], v)
+        assert out.shape == x.shape and out.stride() == x.stride()
+        assert (out is x) == (op is not flag_gems.index_put)
+        with pytest.raises(RuntimeError):
+            op(x, [mask], torch.empty((2, 3), device=x.device))
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.index_put_impl_
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_index_put_two_row_updates_preserve_precision_and_layout(dtype):
+    # Two narrow-precision stores lose the original 0.25. The correct
+    # updated row is 32.25, exactly representable even in bfloat16.
+    source = torch.full((5, 16), 0.25, dtype=dtype)
+    index = torch.tensor([0, 0])
+    values = torch.tensor([[4096.0], [-4064.0]], dtype=dtype)
+    ops = (flag_gems.index_put, flag_gems.index_put_, flag_gems._index_put_impl_)
+    for inp in (source, source.t().contiguous().t()):
+        expected = torch.index_put(inp.float(), [index], values.float(), True).to(dtype)
+        for op in ops:
+            x = inp.to(flag_gems.device).clone()
+            result = op(x, [index.to(x.device)], values.to(x.device), True)
+            assert result.stride() == expected.stride()
+            assert (result is x) == (op is not flag_gems.index_put)
+            utils.gems_assert_equal(result.cpu(), expected)
+
+
+@pytest.mark.index_put_
+@pytest.mark.index_put_impl_
+def test_index_put_scalar_mask_overlap(monkeypatch):
+    source = torch.tensor([True, False, True, False])
+    value = torch.tensor(False, device="cpu")
+    expected = source.clone()
+    expected[:-1].masked_fill_(expected[:-1], False)
+    for op in (flag_gems.index_put_, flag_gems._index_put_impl_):
+        storage = source.to(flag_gems.device).clone()
+        x = storage[:-1]
+        with pytest.raises(RuntimeError, match="single memory location"):
+            op(x, [storage[1:]], value)
+        utils.gems_assert_equal(storage.cpu(), source)
+        result = op(x, [x], value)
+        assert result is x
+        utils.gems_assert_equal(storage.cpu(), expected)
+
+    # Observe the registered provider, so a native ATen call cannot satisfy
+    # the same numerical assertion without executing FlagGems.
+    provider = importlib.import_module(flag_gems._index_put_impl_.__module__)
+    messages = []
+    monkeypatch.setattr(
+        provider.logger, "debug", lambda msg, *a, **kw: messages.append(msg)
+    )
+    x = source.to(flag_gems.device).clone()
+    with _registered_dispatch("_index_put_impl_"):
+        result = torch.ops.aten._index_put_impl_.default(x, [x], value, False, False)
+    assert result is x
+    assert any("_INDEX_PUT_IMPL_" in message for message in messages)
+    utils.gems_assert_equal(result.cpu(), expected)
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_backward
+@pytest.mark.parametrize("dtype", [torch.bool, torch.uint8])
+def test_index_put_nonleading_mask_gradient(dtype):
+    source = torch.zeros(3, 5, device=flag_gems.device, requires_grad=True)
+    mask = torch.tensor([1, 0, 1, 0, 0], device=source.device, dtype=dtype)
+    value = torch.tensor(2.0, device=source.device, requires_grad=True)
+    grad = torch.arange(1.0, 16.0).reshape(3, 5)
+    out = flag_gems.index_put(source, [None, mask], value)
+    dx, dv = torch.autograd.grad(out, (source, value), grad.to(source.device))
+    expected = grad.clone()
+    expected[:, [0, 2]] = 0
+    utils.gems_assert_equal(dx.cpu(), expected)
+    utils.gems_assert_equal(dv.cpu(), torch.tensor(42.0))
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_
+def test_index_put_broadcast_accumulation_workspace(monkeypatch):
+    # Exercise the real planner without allocating a multi-GiB broadcast.
+    common = importlib.import_module("flag_gems.ops.index_put")
+    source = torch.empty((8, 4096), device="meta", dtype=torch.float16)
+    index = torch.empty(2**18, device="meta", dtype=torch.int64)
+    scalar = torch.empty((), device="meta", dtype=source.dtype)
+    calls = []
+
+    def observe(base, axes, tensors, other, mode="gather", negative=True):
+        if mode == "add":
+            calls.append((base.dtype, other.dtype, other.shape, other.stride()))
+        return other
+
+    monkeypatch.setattr(common, "launch_index", observe)
+    monkeypatch.setattr(
+        importlib.import_module(launch_index.__module__), "launch_index", observe
+    )
+    flag_gems.index_put_(source, [index], scalar, True)
+    assert calls == [(torch.float32, torch.float16, (2**18, 4096), (0, 0))]
+
+
+@pytest.mark.index_put
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend flattened grid limit"
+)
+def test_ascend_index_put_row_grid_limit():
+    provider = importlib.import_module(flag_gems.index_put.__module__)
+    # A full TensorView tile can still overflow the worker count.
+    assert not provider._tensorview_complete_tiles(8, 4, 2**21, False)
+    index = torch.empty(3, dtype=torch.int64, device="meta")
+    for dtype, width in [(torch.float16, 32769), (torch.float32, 262152)]:
+        # Both grid dimensions fit, but their product is 2 * 32769.
+        inp = torch.empty((3, width), dtype=dtype, device="meta")
+        assert not provider._row_accumulate_eligible(inp, [index], inp)
+
+
+@pytest.mark.index_put
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend repeated indexed reads"
+)
+def test_ascend_index_put_repeated_mixed_updates():
+    # A single launch did not expose the vector assertion failure. Keep the
+    # same process and vary both coordinate aliasing and the selection size.
+    source = torch.zeros((32, 32, 32), dtype=torch.bfloat16)
+    x = source.to(flag_gems.device)
+    pool = torch.arange(32)
+    for axes in ((1, 2), (0, 2), (0, 1)):
+        for count in range(3, pool.numel() + 1):
+            index = pool[:count]
+            key = tuple(index if d in axes else slice(None) for d in range(3))
+            expected = source.clone()
+            values = torch.arange(count * 32).to(source.dtype)
+            values = values.reshape(source[key].shape)
+            expected[key] = values
+            ids = [None] * source.ndim
+            ids[axes[0]] = index.to(x.device)
+            v = values.to(x.device)
+            for column in (ids[axes[0]], ids[axes[0]].clone()):
+                ids[axes[1]] = column
+                actual = flag_gems.index_put(x, ids, v)
+                utils.gems_assert_equal(actual.cpu(), expected)

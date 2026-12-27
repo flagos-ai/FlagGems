@@ -11,8 +11,10 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.index_put import _index_put_impl_ as _generic_index_put_impl
 from flag_gems.ops.index_put import (
+    _check_index_put_write_operands,
+    _index_put_common_forward,
+    _index_put_inplace_checked,
     _index_put_prepared,
     _prepare,
     broadcast_indices,
@@ -23,7 +25,6 @@ from flag_gems.utils import libentry
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 from flag_gems.utils.indexing_kernels import _check_kunlun_indices
-from flag_gems.utils.memory_overlap import assert_no_overlap
 
 logger = logging.getLogger(__name__)
 
@@ -121,14 +122,7 @@ def _ordered_nonleading_axis(inp, indices, values, accumulate):
 def _ordered_nonleading_rows(inp, indices, values, axis):
     from flag_gems import copy_
 
-    # Validate the original operands before creating independent staging
-    # storage; the row writer also checks the bounds on the normalized index.
-    assert_no_overlap(inp, values)
-    for index in indices:
-        if index is not None:
-            assert_no_overlap(inp, index)
-    if torch._debug_has_internal_overlap(inp) == 1:
-        raise RuntimeError("index_put destination has internal overlap")
+    # The entry checked the original operands before creating staging storage.
     _, axes, tensors, prepared = _prepare(inp, indices, values)
     assert axes == (axis,)
     rows = [tensors[0].contiguous()]
@@ -238,7 +232,7 @@ def _can_use_bool_blend(inp, indices, values, accumulate):
         return False
     if values.dtype != inp.dtype or not values.is_contiguous():
         return False
-    if values.numel() != 1 and values.ndim > 1:
+    if values.ndim > 1:
         return False
     # Only extend the overwrite path for small floating-point partial masks.
     if inp.numel() % 64 and (
@@ -257,8 +251,6 @@ def _bool_blend(inp, mask, values, accumulate):
     partial = numel % block != 0
     tile = max(64, triton.next_power_of_2(nb + 1))
     scalar_values = values.numel() == 1
-    assert_no_overlap(inp, mask)
-    assert_no_overlap(inp, values)
 
     with torch_device_fn.device(inp.device):
         if scalar_values:
@@ -511,8 +503,12 @@ def _eligible_kind(inp, indices, values, accumulate):
             return None, None
     if values.device != inp.device or values.dtype != inp.dtype:
         return None, None
-    index_shape = tuple(get_max_rank_shape(list(indices)))
-    if _prod(index_shape) == 0:
+    try:
+        index_shape = tuple(get_max_rank_shape(indices))
+    except RuntimeError:
+        # Preserve the common path's IndexError for non-broadcastable indices.
+        return None, None
+    if not index_shape or _prod(index_shape) == 0:
         return None, None
     if len(indices) == inp.ndim:
         # Discrete unmasked `tl.atomic_add` is unreliable on this backend (probe:
@@ -586,17 +582,8 @@ def _try_row(inp, tensor_indices, values, accumulate, index_shape):
     return inp
 
 
-def _check_fast_write_operands(inp, indices, values):
-    assert_no_overlap(inp, values)
-    for index in indices:
-        assert_no_overlap(inp, index)
-    if torch._debug_has_internal_overlap(inp) == 1:
-        raise RuntimeError("index_put destination has internal overlap")
-    _check_kunlun_indices(inp, tuple(range(len(indices))), indices, True)
-
-
 def _ordered_row_put(inp, indices, values):
-    _check_fast_write_operands(inp, indices, values)
+    _check_kunlun_indices(inp, (0,), indices, True)
     row_width = inp.numel() // inp.shape[0]
     block = min(1024, triton.next_power_of_2(row_width))
     with torch_device_fn.device(inp.device):
@@ -630,11 +617,40 @@ def _can_use_prefix_mask_rows(inp, indices, values, accumulate):
 
 def _index_put_impl_(inp, indices, values, accumulate=False, unsafe=False):
     logger.debug("GEMS_KUNLUNXIN _INDEX_PUT_IMPL_")
-
     indices = list(indices)
+    _check_index_put_write_operands(inp, indices, values, accumulate)
+    # As in the common implementation, unsafe does not disable bounds checks.
+    return _index_put_vendor_forward(inp, indices, values, accumulate, inplace=True)
+
+
+def _index_put_vendor_forward(inp, indices, values, accumulate, *, inplace=False):
+    common = _index_put_inplace_checked if inplace else _index_put_common_forward
+    # The raw XPU kernels do not implement lazy sign bits. Their generated
+    # index offsets also assume a nonempty list of index dimensions.
+    if (
+        not isinstance(values, torch.Tensor)
+        or inp.is_neg()
+        or values.is_neg()
+        or values.device != inp.device
+        or values.dtype != inp.dtype
+        or any(
+            index is not None
+            and (
+                not isinstance(index, torch.Tensor) or index.ndim == 0 or index.is_neg()
+            )
+            for index in indices
+        )
+    ):
+        return common(inp, indices, values, accumulate)
     axis = _ordered_nonleading_axis(inp, indices, values, accumulate)
     if axis is not None:
-        return _ordered_nonleading_rows(inp, indices, values, axis)
+        return _ordered_nonleading_rows(
+            inp if inplace else inp.clone(), indices, values, axis
+        )
+    if not indices or any(index is None for index in indices):
+        return common(inp, indices, values, accumulate)
+    if not inplace:
+        inp = inp.clone()
     if _can_use_last_write_rows(inp, indices, values, accumulate):
         return _ordered_row_put(inp, indices, values)
 
@@ -647,11 +663,7 @@ def _index_put_impl_(inp, indices, values, accumulate=False, unsafe=False):
         # A one-dimensional prefix mask selects whole rows. Normalize exactly
         # once, then let the established ordered-row writer handle narrow
         # selections instead of the flattened indirect scatter.
-        assert_no_overlap(inp, values)
-        assert_no_overlap(inp, indices[0])
-        if torch._debug_has_internal_overlap(inp) == 1:
-            raise RuntimeError("index_put destination has internal overlap")
-        view, axes, tensors, prepared = _prepare(inp, indices, values)
+        view, axes, tensors, prepared = _prepare(inp, indices, values, accumulate)
         rows = [tensors[0].contiguous()]
         if _can_use_last_write_rows(inp, rows, prepared, accumulate):
             return _ordered_row_put(inp, rows, prepared)
@@ -661,7 +673,7 @@ def _index_put_impl_(inp, indices, values, accumulate=False, unsafe=False):
 
     kind, index_shape = _eligible_kind(inp, indices, values, accumulate)
     if kind is not None:
-        _check_fast_write_operands(inp, indices, values)
+        _check_kunlun_indices(inp, tuple(range(len(indices))), indices, True)
         norm = list(indices)
         broadcast_indices(norm, list(index_shape))
         target_shape = list(index_shape) + list(inp.shape[len(norm) :])
@@ -672,4 +684,4 @@ def _index_put_impl_(inp, indices, values, accumulate=False, unsafe=False):
             return _try_flat(inp, norm, val, index_shape)
         return _try_row(inp, norm, val, accumulate, index_shape)
 
-    return _generic_index_put_impl(inp, indices, values, accumulate, unsafe)
+    return _index_put_inplace_checked(inp, indices, values, accumulate)

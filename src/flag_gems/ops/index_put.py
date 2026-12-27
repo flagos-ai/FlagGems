@@ -20,10 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
-from flag_gems.ops.cat import cat
 from flag_gems.ops.cumsum import cumsum
-from flag_gems.ops.index_fill import index_fill
-from flag_gems.ops.index_select import index_select
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.indexing_kernels import (
     clone_strided,
@@ -47,24 +44,68 @@ def broadcast_indices(indices, target_shape):
             indices[i] = tensor.expand(target_shape)
 
 
-def _validate_index_put_values(inp, values):
+def _is_cpu_scalar_mask_fill(inp, indices, values, accumulate):
+    if accumulate or values.device.type != "cpu" or values.numel() != 1:
+        return False
+    masks = [index for index in indices if index is not None]
+    masked = (
+        len(masks) == 1
+        and isinstance(masks[0], torch.Tensor)
+        and masks[0].device == inp.device
+    )
+    if masked and masks[0].dtype == torch.uint8:
+        raise RuntimeError("masked_fill_ only supports boolean masks")
+    return masked and masks[0].dtype == torch.bool
+
+
+def _validate_index_put_values(inp, values, indices=(), accumulate=False):
     if not isinstance(values, torch.Tensor):
         raise TypeError("values must be a tensor")
-    if values.dtype != inp.dtype:
+    if _is_cpu_scalar_mask_fill(inp, indices, values, accumulate):
+        # ATen masked_fill uses checked scalar conversion. Casting the tensor
+        # directly would silently wrap out-of-range integers. Only read CPU data.
+        values = values.reshape(())
+        if values.dtype != inp.dtype:
+            scalar = values.item()
+            if (
+                inp.dtype in (torch.float16, torch.bfloat16)
+                and math.isfinite(scalar.real)
+                and abs(scalar.real) > torch.finfo(inp.dtype).max
+            ):
+                raise RuntimeError(
+                    f"value cannot be converted to {inp.dtype} without overflow"
+                )
+            values = torch.full((), scalar, dtype=inp.dtype, device="cpu")
+    elif values.dtype != inp.dtype:
         raise RuntimeError("source and destination dtypes must match")
     if values.device != inp.device:
-        if values.device.type != "cpu" or values.numel() != 1:
+        if values.device.type != "cpu" or values.ndim != 0:
             raise RuntimeError("values must be on the input device")
         values = values.to(device=inp.device)
     return values
 
 
-def _prepare(inp, indices, values):
-    values = _validate_index_put_values(inp, values)
-    view, axes, tensors, shape = normalize_indices(inp, list(indices))
+def _canonicalize_mask_slices(inp, indices, values, accumulate):
+    # The masked_fill shortcut counts only slices before the mask. A trailing
+    # None does not consume another axis after a multidimensional mask.
+    if (
+        1 < len(indices) <= inp.ndim
+        and indices[-1] is None
+        and isinstance(values, torch.Tensor)
+        and _is_cpu_scalar_mask_fill(inp, indices, values, accumulate)
+    ):
+        axis = next(i for i, index in enumerate(indices) if index is not None)
+        return indices[: axis + 1]
+    return indices
+
+
+def _prepare(inp, indices, values, accumulate=False):
+    indices = _canonicalize_mask_slices(inp, indices, values, accumulate)
+    values = _validate_index_put_values(inp, values, indices, accumulate)
+    view, axes, tensors, shape = normalize_indices(inp, indices)
     if not axes:
         raise ValueError("At least one non-None index tensor is required")
-    # Scalar values remain zero-stride views; never materialize them with item().
+    # Broadcast values remain zero-stride views, including during accumulation.
     values = values.expand(shape)
     return view, axes, tensors, values
 
@@ -83,16 +124,9 @@ def _index_put_needs_autograd(inp, values):
 def index_put(inp, indices, values, accumulate=False):
     logger.debug("GEMS INDEX_PUT")
     if _index_put_needs_autograd(inp, values):
-        indices = list(indices)
-        if _integer_row_index(indices):
-            return VendorIndexPutImplBackwardFunction.apply(
-                inp, indices, values, accumulate, _index_put_common_forward
-            )
-        # Preserve the existing general Triton backward dispatch.
-        from flag_gems.ops.index_put_impl_backward_ import IndexPutImplBackwardFunction
-
-        out = inp.clone()
-        return IndexPutImplBackwardFunction.apply(out, indices, values, accumulate)
+        return VendorIndexPutImplBackwardFunction.apply(
+            inp, list(indices), values, accumulate, _index_put_common_forward
+        )
     if runtime.device.vendor_name == "nvidia":
         indices = list(indices)
         cuda = _index_put_cuda_forward(inp, indices, values, accumulate)
@@ -359,7 +393,7 @@ def _index_put_common_forward(inp, indices, values, accumulate):
         masked = _scalar_mask_index_put(inp, indices, values, accumulate, inplace=False)
         if masked is not None:
             return masked
-    view, axes, tensors, values = _prepare(inp, indices, values)
+    view, axes, tensors, values = _prepare(inp, indices, values, accumulate)
     out = clone_strided(inp)
     # normalize_indices only adds singleton axes for scalar boolean indices.
     # Recreate that view on the cloned destination, whose strides may differ
@@ -384,6 +418,8 @@ def _normalized_rows(inp, index, axis=0):
     index = index.to(device=inp.device, dtype=torch.int64).reshape(-1)
     if index.numel() == 0:
         return index.contiguous()
+    if index.is_neg():
+        index = clone_strided(index)
     return where_self(index < 0, index + inp.size(axis), index).contiguous()
 
 
@@ -408,6 +444,41 @@ def _row_index_put_backward(grad, index, accumulate, need_input=True, need_value
     return grad_inp, grad_values
 
 
+def _index_put_backward(
+    grad, indices, accumulate, need_input=True, need_values=True, forward_impl=None
+):
+    if _integer_row_index(indices) and not grad.is_neg():
+        return _row_index_put_backward(
+            grad, indices[0], accumulate, need_input, need_values
+        )
+
+    # None slots are basic slices. Adjacent advanced axes keep their position,
+    # whereas separated axes move the broadcast dimensions to the front.
+    grad_inp = grad if need_input and accumulate else None
+    grad_values = None
+    if not need_values and (accumulate or not need_input):
+        return grad_inp, grad_values
+    view, axes, tensors, shape = normalize_indices(grad, indices)
+    if not axes:
+        raise ValueError("At least one non-None index tensor is required")
+    if need_values:
+        grad_values = torch.empty(shape, device=grad.device, dtype=grad.dtype)
+        launch_index(view, axes, tensors, grad_values, mode="gather")
+    if need_input and not accumulate:
+        zeros = torch.zeros((), device=grad.device, dtype=grad.dtype).expand(shape)
+        if forward_impl is None and grad.device.type == "npu":
+            # Explicit backward callers must also avoid indirect slice writes.
+            from flag_gems import index_put as forward_impl
+
+        if forward_impl is None or forward_impl is _index_put_common_forward:
+            grad_inp = clone_strided(grad)
+            target = grad_inp.view(view.shape) if view.ndim != grad.ndim else grad_inp
+            launch_index(target, axes, tensors, zeros, mode="put")
+        else:
+            grad_inp = forward_impl(grad, indices, zeros, False)
+    return grad_inp, grad_values
+
+
 class VendorIndexPutImplBackwardFunction(torch.autograd.Function):
     """Preserve an existing backend forward and implement its actual VJP.
 
@@ -418,6 +489,7 @@ class VendorIndexPutImplBackwardFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, inp, indices, values, accumulate, forward_impl):
+        indices = _canonicalize_mask_slices(inp, indices, values, accumulate)
         result = forward_impl(inp, indices, values, accumulate)
         ctx.index_slots = tuple(index is not None for index in indices)
         ctx.save_for_backward(*(i for i in indices if i is not None))
@@ -433,29 +505,14 @@ class VendorIndexPutImplBackwardFunction(torch.autograd.Function):
         saved = iter(ctx.saved_tensors)
         indices = [next(saved) if slot else None for slot in ctx.index_slots]
         need_input, need_values = ctx.needs_input_grad[0], ctx.needs_input_grad[2]
-        if _integer_row_index(indices):
-            grad_inp, grad_values = _row_index_put_backward(
-                grad_output, indices[0], ctx.accumulate, need_input, need_values
-            )
-        else:
-            # The general ATen formula preserves None slots, mask indices and
-            # broadcast index placement. Reuse the real backend gather/put.
-            from flag_gems import index as device_index
-
-            grad_inp = grad_values = None
-            selected = None
-            if need_values or (need_input and not ctx.accumulate):
-                selected = device_index(grad_output, indices)
-            if need_input:
-                grad_inp = (
-                    grad_output
-                    if ctx.accumulate
-                    else ctx.forward_impl(
-                        grad_output, indices, torch.zeros_like(selected), False
-                    )
-                )
-            if need_values:
-                grad_values = selected
+        grad_inp, grad_values = _index_put_backward(
+            grad_output,
+            indices,
+            ctx.accumulate,
+            need_input,
+            need_values,
+            ctx.forward_impl,
+        )
         if need_values:
             grad_values = grad_values.sum_to_size(ctx.values_shape).to(
                 device=ctx.values_device, dtype=ctx.values_dtype
@@ -471,16 +528,7 @@ def index_put_backward(grad_output, indices, inp_size, accumulate=False):
     accumulation the ``inp`` gradient zeroes the assigned positions first.
     """
     logger.debug("GEMS INDEX_PUT_BACKWARD")
-    indices = list(indices)
-    if _integer_row_index(indices):
-        return _row_index_put_backward(grad_output, indices[0], accumulate)
-    joined = cat(indices, dim=0)
-    if accumulate:
-        grad_inp = grad_output
-    else:
-        grad_inp = index_fill(grad_output, 0, joined, 0)
-    grad_values = index_select(grad_output, 0, joined)
-    return grad_inp, grad_values
+    return _index_put_backward(grad_output, list(indices), accumulate)
 
 
 def _scalar_mask_index_put(inp, indices, values, accumulate, *, inplace):
@@ -495,9 +543,11 @@ def _scalar_mask_index_put(inp, indices, values, accumulate, *, inplace):
         or indices[0].ndim == 0
         or not isinstance(values, torch.Tensor)
         or values.ndim != 0
+        or inp.is_neg()
+        or values.is_neg()
     ):
         return None
-    values = _validate_index_put_values(inp, values)
+    values = _validate_index_put_values(inp, values, indices, accumulate)
     mask = indices[0]
     if mask.device != inp.device:
         if mask.device.type != "cpu":
@@ -534,35 +584,45 @@ def _scalar_mask_index_put(inp, indices, values, accumulate, *, inplace):
     return copy_(out, result)
 
 
+def _check_index_put_write_operands(inp, indices, values, accumulate=False):
+    """Check original operands before any backend normalizes or copies them."""
+    if not isinstance(values, torch.Tensor):
+        raise TypeError("values must be a tensor")
+    scalar_mask_fill = _is_cpu_scalar_mask_fill(inp, indices, values, accumulate)
+    if not scalar_mask_fill:
+        assert_no_overlap(inp, values)
+    for index in indices:
+        if not isinstance(index, torch.Tensor):
+            continue
+        # masked_fill permits the destination itself as its mask. A shifted
+        # view can only partially overlap the destination and is still illegal.
+        if (
+            scalar_mask_fill
+            and index.dtype == inp.dtype
+            and index.shape == inp.shape
+            and index.stride() == inp.stride()
+            and index.storage_offset() == inp.storage_offset()
+        ):
+            continue
+        assert_no_overlap(inp, index)
+    if torch._debug_has_internal_overlap(inp) == 1:
+        raise RuntimeError("index_put destination has internal overlap")
+
+
 def index_put_(inp, indices, values, accumulate=False):
     logger.debug("GEMS INDEX_PUT_")
     indices = list(indices)
-    if not isinstance(values, torch.Tensor):
-        raise TypeError("values must be a tensor")
-    # ATen permits a CPU scalar + a single boolean mask to take masked_fill.
-    # Normalization snapshots that mask before our write kernel as well.
-    masks = [index for index in indices if index is not None]
-    scalar_mask_fill = (
-        not accumulate
-        and values.device.type == "cpu"
-        and values.numel() == 1
-        and len(masks) == 1
-        and isinstance(masks[0], torch.Tensor)
-        and masks[0].dtype in (torch.bool, torch.uint8)
-        and masks[0].device == inp.device
-    )
-    if not scalar_mask_fill:
-        assert_no_overlap(inp, values)
-        for index in indices:
-            if isinstance(index, torch.Tensor):
-                assert_no_overlap(inp, index)
-    if torch._debug_has_internal_overlap(inp) == 1:
-        raise RuntimeError("index_put destination has internal overlap")
+    _check_index_put_write_operands(inp, indices, values, accumulate)
+    return _index_put_inplace_checked(inp, indices, values, accumulate)
+
+
+def _index_put_inplace_checked(inp, indices, values, accumulate):
+    """Shared in-place implementation after checking the original operands."""
     if inp.device.type == "npu":
         masked = _scalar_mask_index_put(inp, indices, values, accumulate, inplace=True)
         if masked is not None:
             return masked
-    view, axes, tensors, values = _prepare(inp, indices, values)
+    view, axes, tensors, values = _prepare(inp, indices, values, accumulate)
     return _index_put_prepared(inp, view, axes, tensors, values, accumulate)
 
 
@@ -579,8 +639,8 @@ def _index_put_prepared(inp, view, axes, tensors, values, accumulate):
         workspace_dtype = torch.int32
     if workspace_dtype is not None:
         work = clone_strided(view, dtype=workspace_dtype)
-        vals = clone_strided(values, dtype=workspace_dtype)
-        launch_index(work, axes, tensors, vals, mode="add")
+        # Widen after loading to avoid allocating the full broadcast selection.
+        launch_index(work, axes, tensors, values, mode="add")
         copy_strided(work, view)
     else:
         launch_index(view, axes, tensors, values, mode="add" if accumulate else "put")

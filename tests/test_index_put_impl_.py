@@ -425,3 +425,86 @@ def test_kunlun_nonleading_broadcast_overwrite(dtype):
         result = op(actual, device_index, device_values, False)
         assert result is actual
         utils.gems_assert_equal(actual, expected)
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.index_put_impl_
+def test_index_put_cpu_scalar_mask_cast():
+    mask = torch.tensor([True, False, True])
+    source = torch.zeros(3, 2)
+    value = torch.tensor(2, dtype=torch.int64, device="cpu")
+    expected = torch.index_put(source, [mask], value)
+    ids = [mask.to(flag_gems.device)]
+    for op in (flag_gems.index_put, flag_gems.index_put_, flag_gems._index_put_impl_):
+        x = source.to(flag_gems.device).clone()
+        result = op(x, ids, value, False)
+        utils.gems_assert_equal(result.cpu(), expected)
+        full_mask = ids[0][:, None].expand_as(x).contiguous()
+        updated = op(torch.zeros_like(x), [full_mask, None], value.view(1))
+        utils.gems_assert_equal(updated.cpu(), expected)
+        before = x.cpu().clone()
+        with pytest.raises(RuntimeError):
+            op(x, ids, value, True)
+        with pytest.raises(RuntimeError, match="boolean masks"):
+            op(x, [ids[0].byte()], value.float(), False)
+        if x.device.type != "cpu":
+            with pytest.raises(RuntimeError):
+                op(x, [torch.tensor([0], device=x.device)], value.float().view(1))
+        utils.gems_assert_equal(x.cpu(), before)
+        small = torch.zeros_like(x, dtype=torch.int8)
+        with pytest.raises(RuntimeError):
+            op(small, ids, torch.tensor(260, device="cpu"), False)
+        utils.gems_assert_equal(small.cpu(), torch.zeros_like(source, dtype=torch.int8))
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.index_put_impl_
+def test_index_put_scalar_integer_row():
+    source = torch.zeros(3, 64)
+    index = torch.tensor(-1)
+    values = torch.arange(64.0)
+    expected = torch.index_put(source, [index], values)
+    for op in (flag_gems.index_put, flag_gems.index_put_, flag_gems._index_put_impl_):
+        x = source.to(flag_gems.device).clone()
+        result = op(x, [index.to(x.device)], values.to(x.device))
+        assert (result is x) == (op is not flag_gems.index_put)
+        utils.gems_assert_equal(result.cpu(), expected)
+
+
+@pytest.mark.index_put_
+@pytest.mark.index_put_impl_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend complete-tile validation"
+)
+@pytest.mark.parametrize(
+    "case", ["alias", "expanded", "shape", "wide", "negative", "point"]
+)
+def test_ascend_index_put_invalid_update_preserves_destination(case):
+    # A full tile must not bypass validation. In particular, narrowing the
+    # index to int32 before checking it would turn 2**32 + 1 into row 1.
+    source = torch.arange(64 * 16, dtype=torch.float32).reshape(64, 16)
+    if case == "point":
+        source = torch.zeros(3, 2)
+    for op in (flag_gems.index_put_, flag_gems._index_put_impl_):
+        storage = source.to(flag_gems.device).clone()
+        x = storage[:1].expand_as(storage) if case == "expanded" else storage
+        rows = torch.arange(32).flip(0)
+        indices = [rows]
+        values = torch.ones(32, 16, device=x.device)
+        error = RuntimeError
+        if case == "alias":
+            values = x[:32]
+        elif case == "shape":
+            values = values.view(2, 16, 16)
+        elif case == "point":
+            indices = [torch.tensor([0]), torch.tensor([2])]
+            values = torch.tensor([13.0], device=x.device)
+            error = IndexError
+        elif case in ("wide", "negative"):
+            rows[-1] = 2**32 + 1 if case == "wide" else -65
+            error = IndexError
+        with pytest.raises(error):
+            op(x, [i.to(x.device) for i in indices], values, case == "point")
+        utils.gems_assert_equal(storage.cpu(), source)

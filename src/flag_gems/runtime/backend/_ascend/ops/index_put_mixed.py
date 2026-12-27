@@ -12,114 +12,46 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Small ordered paired-coordinate updates using existing dense selects.
+"""Ordered overwrite of logical slices with one writer per destination."""
 
-Two dimensions are combined into one logical predicate per pair. The updates
-retain logical pair order and do not form a Cartesian product of two axes.
-There is intentionally no new indirect destination-store Triton kernel.
-"""
-
-import logging
+import math
 
 import torch
+import triton
+import triton.language as tl
 
+from flag_gems.ops.index_put import _normalized_rows, _prepare
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils.indexing_kernels import clone_strided
+from flag_gems.utils.indexing_kernels import launch_index, selection_layout
 
-logger = logging.getLogger(__name__)
-
-_MAX_PAIRS = 128
+# Bound both comparison work and the temporary payloads. Large sparse writes
+# stay on the strided path and never expand their entire destination plane.
 _MAX_LOGICAL_VISITS = 4 * (1 << 20)
 
 
-def mixed_pair_overwrite_eligible(inp, indices, values, accumulate):
-    """Metadata-only gate; it deliberately does not read device index values."""
+def mixed_overwrite_eligible(inp, indices, accumulate):
     if (
         accumulate
-        or inp.ndim != 3
-        or not inp.is_contiguous()
-        or inp.numel() == 0
+        or not 0 < inp.numel() <= _MAX_LOGICAL_VISITS
         or inp.dtype not in (torch.float16, torch.bfloat16, torch.float32)
-        or inp.is_neg()
-        or len(indices) < 2
-        or any(not isinstance(index, torch.Tensor) for index in indices[:2])
-        or any(index is not None for index in indices[2:])
+        or len(indices) > inp.ndim
     ):
         return False
+    axes = tuple(i for i, index in enumerate(indices) if index is not None)
+    if not axes or axes == (0,) or len(axes) == inp.ndim:
+        return False
+    tensors = [indices[axis] for axis in axes]
     if any(
-        index.device != inp.device
-        or index.dtype not in (torch.int32, torch.int64)
-        or index.ndim != 1
-        or index.is_neg()
-        for index in indices[:2]
+        not isinstance(t, torch.Tensor) or t.dtype not in (torch.int32, torch.int64)
+        for t in tensors
     ):
         return False
     try:
-        shape = torch.broadcast_shapes(indices[0].shape, indices[1].shape)
-        count = shape[0]
-        target_shape = (count, inp.size(2))
-        torch.broadcast_shapes(values.shape, target_shape)
-    except (RuntimeError, IndexError):
-        return False
-    if (
-        not 0 < count <= _MAX_PAIRS
-        or count * inp.numel() > _MAX_LOGICAL_VISITS
-        or (isinstance(values, torch.Tensor) and values.numel() == 0)
-    ):
-        return False
-    if isinstance(values, torch.Tensor) and (
-        values.device != inp.device or values.dtype != inp.dtype or values.is_neg()
-    ):
-        return False
-    if inp.device.type == "npu":
-        with torch_device_fn.device(inp.device):
-            # Both indices must be synchronously checked before any write.
-            if torch_device_fn.is_current_stream_capturing():
-                return False
-    return True
-
-
-def nonleading_slice_overwrite_eligible(inp, indices, values, accumulate):
-    """Accept one small full-slice selection on a nonleading dimension."""
-    if (
-        accumulate
-        or inp.ndim != 4
-        or not inp.is_contiguous()
-        or inp.numel() == 0
-        # The official Ascend CI only exposed a legal FP32 slice case. Keep
-        # unrelated low-precision and multidimensional scatter contracts intact.
-        or inp.dtype != torch.float32
-        or inp.is_neg()
-        or len(indices) != inp.ndim
-        or not isinstance(values, torch.Tensor)
-        or values.ndim == 0
-        or values.device != inp.device
-        or values.dtype != inp.dtype
-        or values.is_neg()
-    ):
-        return False
-    indexed = [(axis, index) for axis, index in enumerate(indices) if index is not None]
-    if len(indexed) != 1:
-        return False
-    axis, index = indexed[0]
-    if (
-        not 0 < axis < inp.ndim
-        or not isinstance(index, torch.Tensor)
-        or index.device != inp.device
-        or index.dtype not in (torch.int32, torch.int64)
-        or index.ndim != 1
-        or index.numel() <= 1
-        or index.numel() > 128
-        or index.is_neg()
-    ):
-        return False
-    count = index.numel()
-    shape = (*inp.shape[:axis], count, *inp.shape[axis + 1 :])
-    try:
-        torch.broadcast_shapes(values.shape, shape)
+        count = math.prod(torch.broadcast_shapes(*(t.shape for t in tensors)))
     except RuntimeError:
-        return False
-    if count * inp.numel() > _MAX_LOGICAL_VISITS:
+        return False  # The common normalizer reports the indexing error.
+    rows = math.prod(inp.size(axis) for axis in axes)
+    if count == 0 or count * max(rows, inp.numel() // rows) > _MAX_LOGICAL_VISITS:
         return False
     if inp.device.type == "npu":
         with torch_device_fn.device(inp.device):
@@ -128,93 +60,68 @@ def nonleading_slice_overwrite_eligible(inp, indices, values, accumulate):
     return True
 
 
-def nonleading_slice_overwrite(inp, indices, values, *, inplace=False):
-    """Apply whole logical slices in index order, without indirect stores."""
-    from flag_gems.ops.index_put import _normalized_rows, _prepare
-
-    from .index_add import _assert_index_in_bounds
-
-    if inplace:
-        from .index_put import _check_index_put_write_operands
-
-        _check_index_put_write_operands(inp, indices, values)
-    logger.debug("GEMS_ASCEND INDEX_PUT_MIXED_NONLEADING_SLICE")
-    _, axes, tensors, prepared = _prepare(inp, indices, values)
-    assert len(axes) == 1 and 0 < axes[0] < inp.ndim
-    axis = axes[0]
-    expected_shape = tuple(inp.size(i) for i in axes)
-    assert expected_shape == (inp.size(axis),)
-    # _prepare places the advanced index at `axis` when it is the sole index
-    # tensor; prefix and suffix remain in their physical order.
-    assert tuple(prepared.shape) == (
-        *inp.shape[:axis],
-        tensors[0].numel(),
-        *inp.shape[axis + 1 :],
-    )
-    if torch.is_grad_enabled() and (inp.requires_grad or values.requires_grad):
-        raise RuntimeError("nonleading slice overwrite requires the autograd provider")
-    rows = _normalized_rows(inp, tensors[0], axis=axis)
-    _assert_index_in_bounds(rows, inp.size(axis))
-    from flag_gems import arange, copy_, eq, where_self
-
-    positions = arange(inp.size(axis), dtype=torch.int64, device=inp.device)
-    shape = [1] * inp.ndim
-    shape[axis] = -1
-    positions = positions.reshape(shape)
-    result = inp
-    for offset, row in enumerate(rows):
-        # A single one-dimensional index names one real axis. The prepared
-        # payload has prefix/index/suffix layout; no transposition is needed.
-        condition = eq(positions, rows[offset]).expand(inp.shape).contiguous()
-        # Keep the indexed axis explicit. Removing it would make a rank-4
-        # select broadcast a rank-3 payload along the wrong (trailing) axes.
-        prepared_slice = prepared[(slice(None),) * axis + (offset,)].unsqueeze(axis)
-        result = where_self(condition, prepared_slice, result)
-    if inplace:
-        return copy_(inp, result)
-    return result
+@triton.jit
+def _last_update_kernel(
+    offsets, sources, touched, rows, count, BLOCK_R: tl.constexpr, BLOCK_K: tl.constexpr
+):
+    # Only the indexed dimensions participate in matching. No [rows, count]
+    # buffer and no indirect destination stores, even for duplicate tuples.
+    for block in range(tl.program_id(0), tl.cdiv(rows, BLOCK_R), tl.num_programs(0)):
+        row = block * BLOCK_R + tl.arange(0, BLOCK_R)
+        last = tl.full((BLOCK_R,), -1, tl.int32)
+        for start in range(0, count, BLOCK_K):
+            pos = start + tl.arange(0, BLOCK_K)
+            dst = tl.load(offsets + pos, pos < count, -1)
+            hit = row[:, None] == dst[None, :]
+            last = tl.maximum(last, tl.max(tl.where(hit, pos[None, :], -1), 1))
+        tl.store(sources + row, tl.maximum(last, 0), row < rows)
+        tl.store(touched + row, last >= 0, row < rows)
 
 
-def mixed_pair_overwrite(inp, indices, values, *, accumulate=False, inplace=False):
-    logger.debug("GEMS_ASCEND INDEX_PUT_MIXED_PAIR")
-    from flag_gems.ops.index_put import _normalized_rows, _prepare
+def mixed_overwrite(inp, indices, values, *, inplace=False):
+    from flag_gems import add, copy_, mul, where_self
 
-    from .index_add import _assert_index_in_bounds
+    from .index_put import _check_index_put_bounds
 
     _, axes, tensors, prepared = _prepare(inp, indices, values)
-    assert not accumulate
-    if torch.is_grad_enabled() and (inp.requires_grad or values.requires_grad):
-        raise RuntimeError("paired overwrite requires the autograd provider")
-    assert axes == (0, 1) and len(tensors) == 2
-    assert prepared.ndim == 2 and prepared.device == inp.device
-    count = tensors[0].shape[0]
-    if count == 0:
-        return inp if inplace else clone_strided(inp)
-    rows = _normalized_rows(inp, tensors[0], axis=0)
-    cols = _normalized_rows(inp, tensors[1], axis=1)
-    # Both axes are checked before any output allocation or mutation.
-    _assert_index_in_bounds(rows, inp.size(0))
-    _assert_index_in_bounds(cols, inp.size(1))
-    from flag_gems import arange, copy_, eq, logical_and, where_self
+    basic = tuple(axis for axis in range(inp.ndim) if axis not in axes)
+    order = axes + basic
+    rows = math.prod(inp.size(axis) for axis in axes)
+    count = tensors[0].numel()
 
-    positions = arange(inp.size(0), dtype=torch.int64, device=inp.device)
-    positions = positions.reshape((-1, 1, 1))
-    col_positions = arange(inp.size(1), dtype=torch.int64, device=inp.device)
-    col_positions = col_positions.reshape((1, -1, 1))
-    # Broadcast rows and cols here have already been logically expanded by
-    # _prepare. This conjunction preserves every exact (row, col) pair.
-    selected_rows = rows.reshape((-1, 1, 1, 1))
-    selected_cols = cols.reshape((-1, 1, 1, 1))
-    predicate = logical_and(
-        eq(positions, selected_rows), eq(col_positions, selected_cols)
-    )
-    result = inp
-    for pair in range(predicate.shape[0]):
-        condition = predicate[pair].expand(inp.shape).contiguous()
-        result = where_self(condition, prepared[pair], result)
+    # Validate each component before flattening. An out-of-range column must
+    # never carry into a valid row. The work bound then guarantees int32 keys.
+    offsets = None
+    for axis, index in zip(axes, tensors):
+        size = inp.size(axis)
+        coord = _normalized_rows(inp, index, axis)
+        _check_index_put_bounds(coord, size)
+        coord = coord.to(torch.int32)
+        offsets = coord if offsets is None else add(mul(offsets, size), coord)
+
+    sources = torch.empty(rows, dtype=torch.int64, device=inp.device)
+    touched = torch.empty(rows, dtype=torch.bool, device=inp.device)
+    with torch_device_fn.device(inp.device):
+        block_r = 32
+        grid = (min(triton.cdiv(rows, block_r), 1024),)
+        _last_update_kernel[grid](offsets, sources, touched, rows, count, block_r, 64)
+
+    # Put the broadcast index block first, preserving the relative order of
+    # every basic dimension for adjacent and separated advanced axes alike.
+    index_shape = tensors[0].shape
+    _, _, before = selection_layout(inp.shape, axes, index_shape)
+    advanced = tuple(range(before, before + len(index_shape)))
+    payload = prepared.movedim(advanced, tuple(range(len(index_shape))))
+    payload = payload.reshape(count, -1)
+    selected = torch.empty((rows, payload.size(1)), dtype=inp.dtype, device=inp.device)
+    launch_index(payload, (0,), [sources], selected, mode="gather", negative=False)
+    original = inp.permute(order).reshape(rows, -1)
+    result = where_self(touched[:, None], selected, original)
+    inverse = tuple(order.index(axis) for axis in range(inp.ndim))
+    result = result.view(tuple(inp.size(axis) for axis in order)).permute(inverse)
     if inplace:
         return copy_(inp, result)
     if result.stride() == inp.stride():
         return result
-    out = clone_strided(inp)
+    out = torch.empty_like(inp, memory_format=torch.preserve_format)
     return copy_(out, result)
