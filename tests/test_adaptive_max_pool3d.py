@@ -469,3 +469,86 @@ def test_accuracy_adaptive_max_pool3d_all_zero(shape, output_size, desc, dtype):
     spatial_total = shape[2] * shape[3] * shape[4]
     assert (res_indices >= 0).all(), f"Negative indices in {desc}"
     assert (res_indices < spatial_total).all(), f"Out-of-range indices in {desc}"
+
+
+@pytest.mark.adaptive_max_pool3d
+@pytest.mark.parametrize(
+    "shape, target_idx",
+    [
+        ((1, 2, 1, 4, 8), 17),
+        ((1, 2, 2, 32, 32), 1041),
+    ],
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_accuracy_adaptive_max_pool3d_global_extremes(shape, target_idx, dtype):
+    """Regression for #13144: global (1,1,1) pool must preserve -FLT_MAX argmax
+    and return -inf for all-(-inf) slices instead of a finite sentinel."""
+    n, c, d, h, w = shape
+    spatial = d * h * w
+    fmin = torch.finfo(dtype).min
+    flat = torch.full(
+        (n * c, spatial), float("-inf"), dtype=dtype, device=flag_gems.device
+    )
+    flat[0, target_idx] = fmin
+    inp = flat.view(shape)
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out, ref_idx = torch.nn.functional.adaptive_max_pool3d(
+        ref_inp, (1, 1, 1), return_indices=True
+    )
+    res_out, res_idx = flag_gems.adaptive_max_pool3d(
+        inp, (1, 1, 1), return_indices=True
+    )
+    assert torch.equal(res_out.cpu(), ref_out.cpu())
+    assert torch.equal(res_idx.cpu(), ref_idx.cpu())
+
+    res_val_only = flag_gems.adaptive_max_pool3d(inp, (1, 1, 1), return_indices=False)
+    assert torch.equal(res_val_only.cpu(), ref_out.cpu())
+
+
+# The lowest finite value is an ordinary input on every kernel the global pool and the
+# decomposed paths use.  The shapes come from ALL_CONFIGS, so they add no compilation.
+LOWEST_VALUE_CONFIGS = [
+    ((2, 512, 1, 7, 7), (1, 1, 1)),
+    ((1, 4, 8, 24, 32), (1, 1, 1)),
+    ((1, 256, 1, 64, 64), (1, 1, 1)),
+    ((1, 2, 4, 4, 4), (2, 2, 2)),
+    ((1, 3, 5, 13, 17), (2, 5, 7)),
+    ((1, 4, 32, 8, 8), (1, 4, 4)),
+    ((1, 4, 37, 16, 16), (2, 8, 8)),
+    ((2, 8, 17, 24, 24), (3, 12, 12)),
+]
+
+
+@pytest.mark.adaptive_max_pool3d
+@pytest.mark.parametrize("shape, output_size", LOWEST_VALUE_CONFIGS)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_accuracy_adaptive_max_pool3d_lowest_values(shape, output_size, dtype):
+    """Regression for #13144: a window of -inf pools to -inf on every kernel, with and
+    without indices, and the lowest finite value wins over -inf wherever it sits.  The
+    global pool has one window per output, so there the index is exact as well."""
+    lowest = torch.finfo(dtype).min
+    cases = [
+        torch.full(shape, float("-inf"), dtype=dtype, device=flag_gems.device),
+        torch.full(shape, lowest, dtype=dtype, device=flag_gems.device),
+    ]
+    spikes = cases[0].clone()
+    flat = spikes.view(-1)
+    flat[torch.arange(0, flat.numel(), 97, device=flat.device)] = lowest
+    cases.append(spikes)
+    for inp in cases:
+        ref_inp = utils.to_reference(inp, True)
+        ref_out, ref_idx = torch.nn.functional.adaptive_max_pool3d(
+            ref_inp, output_size, return_indices=True
+        )
+        res_out, res_idx = flag_gems.adaptive_max_pool3d(
+            inp, output_size, return_indices=True
+        )
+        res_val_only = flag_gems.adaptive_max_pool3d(
+            inp, output_size, return_indices=False
+        )
+
+        assert torch.equal(res_out.cpu(), ref_out.cpu())
+        assert torch.equal(res_val_only.cpu(), ref_out.cpu())
+        if output_size == (1, 1, 1):
+            assert torch.equal(res_idx.cpu(), ref_idx.cpu())

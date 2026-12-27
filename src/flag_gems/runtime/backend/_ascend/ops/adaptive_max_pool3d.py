@@ -11,11 +11,16 @@ logger = logging.getLogger(__name__)
 
 @triton.jit
 def _min_value(dtype):
-    """Finite sentinel below every value of ``dtype`` -- a fork of
-    ``flag_gems.utils.limits.get_dtype_min``, whose float64 ``inf`` raises on Ascend."""
+    """Least value of ``dtype``, the identity of every max scan in this file -- a fork of
+    ``flag_gems.utils.limits.get_dtype_min``, whose float64 ``inf`` raises on Ascend.
+    float64 keeps a finite fp32 sentinel; the other float types take ``-inf``, because
+    that sentinel is a representable fp32 value and hid a maximum equal to it."""
     dtype_ = dtype.value
     if dtype_.is_floating():
-        value: tl.constexpr = -3.4028234663852886e38
+        if dtype_.is_fp64():
+            value: tl.constexpr = -3.4028234663852886e38
+            return value
+        value: tl.constexpr = float("-inf")
         return value
     if dtype_.is_int_signed():
         width: tl.constexpr = dtype_.int_bitwidth
