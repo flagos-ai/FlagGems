@@ -20,6 +20,11 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.cudnn_batch_norm import (
+    _BN_SCALE,
+    _BN_UNSCALE,
+    _bn_merge_moments,
+    _bn_partial_moments,
+    _bn_running_var,
     _cudnn_batch_norm_impl,
     _cudnn_batch_norm_out_impl,
 )
@@ -30,6 +35,30 @@ from flag_gems.utils import libentry
 from .cudnn_batch_norm_backward import cudnn_batch_norm_backward
 
 logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _bn_scaled_moments(
+    X, c, anchor, M: tl.constexpr, C: tl.constexpr, S: tl.constexpr, B: tl.constexpr
+):
+    # Recompute a channel only when its unscaled moments overflowed.
+    scaled_anchor = anchor * _BN_SCALE
+    lane = tl.arange(0, B)
+    sums = tl.zeros((B,), tl.float32)
+    for block in range(tl.cdiv(M, B)):
+        r = block * B + lane
+        offsets = r // S * C * S + c * S + r % S
+        x = tl.load(X + offsets, r < M, 0).to(tl.float32)
+        sums += tl.where(r < M, x * _BN_SCALE - scaled_anchor, 0)
+    shift = tl.sum(sums, 0) / M
+    squares = tl.zeros((B,), tl.float32)
+    for block in range(tl.cdiv(M, B)):
+        r = block * B + lane
+        offsets = r // S * C * S + c * S + r % S
+        x = tl.load(X + offsets, r < M, 0).to(tl.float32)
+        delta = tl.where(r < M, (x * _BN_SCALE - scaled_anchor) - shift, 0)
+        squares += delta * delta
+    return shift, tl.sum(squares, 0) / M
 
 
 @libentry()
@@ -69,22 +98,34 @@ def _train_fused(
         delta = tl.where(r < M, (x - anchor) - shift, 0)
         squares += delta * delta
     var = tl.sum(squares, 0) / M
-    inv = tl.rsqrt(var + EPS)
-    mean = anchor + shift
+    scale = 1.0
+    if tl.constexpr(X.dtype.element_ty == tl.float32):
+        if not (var < float("inf")):
+            scaled_shift, scaled_var = _bn_scaled_moments(X, c, anchor, M, C, S, B)
+            if scaled_var < float("inf"):
+                shift, var, scale = scaled_shift, scaled_var, _BN_SCALE
+    inv = tl.rsqrt(var + (EPS * scale) * scale)
+    mean = (anchor * scale + shift) * tl.where(scale == 1.0, 1.0, _BN_UNSCALE)
     tl.store(Mean + c, mean)
-    tl.store(Inv + c, inv)
+    tl.store(Inv + c, inv * scale)
     if UPDATE:
         old_mean = tl.load(RM + c)
         old_var = tl.load(RV + c)
         tl.store(RM + c, (1 - FACTOR) * old_mean + FACTOR * mean)
-        tl.store(RV + c, (1 - FACTOR) * old_var + FACTOR * var * M / (M - 1))
+        tl.store(
+            RV + c, (1 - FACTOR) * old_var + _bn_running_var(var, scale, M, FACTOR)
+        )
     weight = tl.load(W + c)
     bias = tl.load(Bias + c)
     for block in range(tl.cdiv(M, B)):
         r = block * B + lane
         offsets = r // S * C * S + c * S + r % S
         x = tl.load(X + offsets, r < M, 0).to(tl.float32)
-        tl.store(Y + offsets, ((x - anchor) - shift) * inv * weight + bias, r < M)
+        tl.store(
+            Y + offsets,
+            ((x * scale - anchor * scale) - shift) * inv * weight + bias,
+            r < M,
+        )
 
 
 # Direct JIT dispatch avoids host gaps between these two short NVIDIA launches.
@@ -105,12 +146,14 @@ def _train_partial(
     anchor = tl.load(X + c * S).to(tl.float32)
     anchor = tl.where(tl.abs(anchor) < float("inf"), anchor, 0)
     x = tl.load(X + r // S * C * S + c * S + r % S, r < M, 0).to(tl.float32)
-    x = tl.where(r < M, x - anchor, 0)
     count = tl.minimum(B, M - p * B)
-    mean = tl.sum(x, 0) / count
-    delta = tl.where(r < M, x - mean, 0)
-    tl.store(Partial + c * P * 2 + p, mean)
-    tl.store(Partial + c * P * 2 + P + p, tl.sum(delta * delta, 0))
+    rescale: tl.constexpr = X.dtype.element_ty == tl.float32
+    mean, m2, scaled = _bn_partial_moments(x, anchor, r < M, count, rescale)
+    stride: tl.constexpr = 3 * P if rescale else 2 * P
+    tl.store(Partial + c * stride + p, mean)
+    tl.store(Partial + c * stride + P + p, m2)
+    if rescale:
+        tl.store(Partial + c * stride + 2 * P + p, scaled)
 
 
 @triton.jit
@@ -138,29 +181,33 @@ def _train_finish(
     c = tl.program_id(0)
     block = tl.program_id(1)
     p = tl.arange(0, PB)
-    means = tl.load(Partial + c * P * 2 + p, p < P, 0)
-    m2 = tl.load(Partial + c * P * 2 + P + p, p < P, 0)
+    rescale: tl.constexpr = X.dtype.element_ty == tl.float32
+    stride: tl.constexpr = 3 * P if rescale else 2 * P
+    means = tl.load(Partial + c * stride + p, p < P, 0)
+    m2 = tl.load(Partial + c * stride + P + p, p < P, 0)
+    flags = tl.load(Partial + c * stride + 2 * P + p, p < P, 0) if rescale else 0
     # The final tile may be partial, so merge with its actual sample count.
     counts = tl.where(p < P, tl.minimum(STAT_B, M - p * STAT_B), 0)
-    shift = tl.sum(means * counts, 0) / M
-    diff = means - shift
-    var = tl.sum(tl.where(p < P, m2 + counts * diff * diff, 0), 0) / M
-    inv = tl.rsqrt(var + EPS)
+    shift, var, scale = _bn_merge_moments(means, m2, counts, p < P, flags, M, rescale)
+    inv = tl.rsqrt(var + (EPS * scale) * scale)
     anchor = tl.load(X + c * S).to(tl.float32)
     anchor = tl.where(tl.abs(anchor) < float("inf"), anchor, 0)
     if block == 0:
-        mean = anchor + shift
+        mean = (anchor * scale + shift) * tl.where(scale == 1.0, 1.0, _BN_UNSCALE)
         tl.store(Mean + c, mean)
-        tl.store(Inv + c, inv)
+        tl.store(Inv + c, inv * scale)
         if UPDATE:
             tl.store(RM + c, (1 - FACTOR) * tl.load(RM + c) + FACTOR * mean)
             tl.store(
-                RV + c, (1 - FACTOR) * tl.load(RV + c) + FACTOR * var * M / (M - 1)
+                RV + c,
+                (1 - FACTOR) * tl.load(RV + c) + _bn_running_var(var, scale, M, FACTOR),
             )
     r = block * B + tl.arange(0, B)
     offsets = r // S * C * S + c * S + r % S
     x = tl.load(X + offsets, r < M, 0).to(tl.float32)
-    y = ((x - anchor) - shift) * inv * tl.load(W + c) + tl.load(Bias + c)
+    y = ((x * scale - anchor * scale) - shift) * inv * tl.load(W + c) + tl.load(
+        Bias + c
+    )
     tl.store(Y + offsets, y, r < M)
 
 
@@ -211,7 +258,9 @@ def _forward(
                 block = 2048
                 parts = triton.cdiv(m, block)
                 partial = torch.empty(
-                    (c, 2, parts), dtype=torch.float32, device=input.device
+                    (c, 3 if input.dtype == torch.float32 else 2, parts),
+                    dtype=torch.float32,
+                    device=input.device,
                 )
                 _train_partial[(c, parts)](input, partial, m, c, s, parts, block)
                 _train_finish[(c, parts)](
