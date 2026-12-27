@@ -257,6 +257,20 @@ def test_accuracy_detach_copy_neg_view(make_inp):
     assert res_out.is_contiguous() == ref_out.is_contiguous()
 
 
+@pytest.mark.detach_copy
+def test_accuracy_detach_copy_float64_neg_view():
+    """Exercise the int64 sign-bit path used for float64 lazy neg views."""
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip("float64 is unavailable on this device")
+    inp = torch._neg_view(torch.randn(257, dtype=torch.float64, device=flag_gems.device))
+    assert inp.is_neg()
+    ref_out = torch.ops.aten.detach_copy(utils.to_reference(inp))
+    res_out = flag_gems.detach_copy(inp)
+    utils.gems_assert_equal(res_out, ref_out)
+    assert res_out.dtype == torch.float64
+    assert not res_out.is_neg()
+
+
 if _HAS_COMPLEX:
 
     @pytest.mark.detach_copy
@@ -285,6 +299,27 @@ if _HAS_COMPLEX:
         else:
             assert torch.allclose(res_out, (-inp).conj())
         assert res_out.data_ptr() != inp.data_ptr()
+        assert not res_out.is_neg() and not res_out.is_conj()
+
+
+if _HAS_COMPLEX:
+
+    @pytest.mark.detach_copy
+    @pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+    @pytest.mark.parametrize("lazy", ["conj", "neg"])
+    def test_accuracy_detach_copy_mixed_lazy_complex(dtype, lazy):
+        """Cover conj-only and neg-only lazy complex metadata combinations."""
+        if flag_gems.vendor_name == "enflame" and dtype == torch.complex128:
+            pytest.skip("complex128 requires an fp64 datapath on this device")
+        base = torch.randn(7, 11, dtype=dtype, device=flag_gems.device)
+        inp = base.conj() if lazy == "conj" else torch._neg_view(base)
+        assert inp.is_conj() == (lazy == "conj")
+        assert inp.is_neg() == (lazy == "neg")
+        ref_out = torch.ops.aten.detach_copy(utils.to_reference(inp))
+        res_out = flag_gems.detach_copy(inp)
+        utils.gems_assert_equal(res_out, ref_out)
+        expected = base.conj() if lazy == "conj" else base.neg()
+        assert torch.allclose(res_out, expected)
         assert not res_out.is_neg() and not res_out.is_conj()
 
 
