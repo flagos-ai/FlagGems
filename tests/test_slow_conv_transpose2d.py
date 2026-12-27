@@ -226,3 +226,16 @@ def test_slow_conv_transpose2d_fast_path(
         reduce_dim=weight_shape[0] * ks[0] * ks[1],
         atol=CONV_TRANSPOSE2D_ATOL.get(dtype, 1e-4),
     )
+
+
+@pytest.mark.slow_conv_transpose2d
+def test_slow_conv_transpose2d_stack4_invalid_tap_does_not_propagate_nan():
+    x = torch.ones((1, 16, 16, 16), dtype=torch.float32, device=flag_gems.device)
+    x[0, 0, 0, 0] = float("nan")
+    weight = torch.ones((16, 16, 1, 1), dtype=torch.float32, device=flag_gems.device)
+    out = flag_gems.slow_conv_transpose2d(
+        x, weight, (1, 1), stride=(2, 2), padding=(0, 0),
+        output_padding=(1, 1), bias=None
+    )
+    assert torch.isfinite(out[0, 0, 0, 1]).item()
+    assert out[0, 0, 0, 1].item() == 0.0

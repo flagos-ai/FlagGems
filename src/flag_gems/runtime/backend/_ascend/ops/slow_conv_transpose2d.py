@@ -44,7 +44,7 @@ _PACK_DNS = (
     "N Cin Hin Win Cout KH KW PC PO PO_EFF START WP SP t_groups num_th num_tw pack_w"
 ).split()
 _CUBE_DNS = (
-    "total_tiles PC PO_EFF SP Q ORIGIN WP num_th num_tw tiles_m tiles_n"
+    "total_tiles PC PO_EFF SP Q ORIGIN INPUT_START HIN WIN WP num_th num_tw tiles_m tiles_n"
 ).split()
 _STORE_DNS = (
     "N Cout Hout Wout ph pw bs a0 a1 a2 a3 a4 a5 a6 a7 a8 "
@@ -237,6 +237,9 @@ def _cube_nhwc_to_nchw_kernel(
     SP,
     Q,
     ORIGIN,
+    INPUT_START,
+    HIN,
+    WIN,
     WP,
     num_th,
     num_tw,
@@ -263,7 +266,18 @@ def _cube_nhwc_to_nchw_kernel(
 
         x_img = px_ptr + (image * SP + ORIGIN) * PC
         a0 = tl.load(pw_ptr + oc[:, None] * PC + k_offs[None, :])
-        b0 = tl.load(x_img + pos[:, None] * PC + k_offs[None, :])
+        # Stack4 computes a padded phase grid.  Keep out-of-input taps out of
+        # the dot product instead of loading the clamped/negative address,
+        # which could propagate NaN from an unrelated input element.
+        input_rel0 = pos[:, None] + ORIGIN - INPUT_START
+        input_h0 = input_rel0 // WP
+        input_w0 = input_rel0 - input_h0 * WP
+        valid0 = (input_rel0 >= 0) & (input_h0 < HIN) & (input_w0 < WIN)
+        b0 = tl.load(
+            x_img + pos[:, None] * PC + k_offs[None, :],
+            mask=valid0,
+            other=0.0,
+        )
         acc = tl.dot(a0, tl.trans(b0), allow_tf32=False)
 
         for step in range(1, total_steps):
@@ -271,7 +285,16 @@ def _cube_nhwc_to_nchw_kernel(
             shift = (tap_idx // num_tw) * WP + (tap_idx % num_tw)
             ic = (step % k_blocks) * BK + k_offs
             a = tl.load(pw_ptr + (tap_idx * PO_EFF + oc[:, None]) * PC + ic[None, :])
-            b = tl.load(x_img + (pos[:, None] - shift) * PC + ic[None, :])
+            rel = pos[:, None] - shift
+            input_rel = rel + ORIGIN - INPUT_START
+            input_h = input_rel // WP
+            input_w = input_rel - input_h * WP
+            valid = (input_rel >= 0) & (input_h < HIN) & (input_w < WIN)
+            b = tl.load(
+                x_img + rel * PC + ic[None, :],
+                mask=valid,
+                other=0.0,
+            )
             acc = tl.dot(a, tl.trans(b), acc=acc, allow_tf32=False)
 
         tl.store(
@@ -627,6 +650,15 @@ def _forward(x, weight, bias, out, st, pd, dl):
 
     store_cfg = None
     if use_fast:
+        # The packed Stack4 schedule assumes every output phase has a valid
+        # input tap.  Output-padding creates phases with no contribution, so
+        # route those shapes through the masked path to preserve zero/NaN
+        # semantics.
+        base_hout = (hin - 1) * sh - 2 * ph + kh
+        base_wout = (win - 1) * sw - 2 * pw + kw
+        has_output_padding = hout > base_hout or wout > base_wout
+        if has_output_padding:
+            return _run_direct_fma(x, weight, bias, out, st, pd, dl, aliased)
         stack4 = sh == 2 and sw == 2
         qh_min, qh_max = ph // sh, (hout - 1 + ph) // sh
         qw_min, qw_max = pw // sw, (wout - 1 + pw) // sw
@@ -754,6 +786,9 @@ def _forward(x, weight, bias, out, st, pd, dl):
             sp,
             q_stride,
             origin,
+            start,
+            hin,
+            win,
             wp,
             num_th,
             num_tw,
