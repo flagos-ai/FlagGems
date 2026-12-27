@@ -88,7 +88,6 @@ COMPLEX_DTYPES = [
     pytest.param(torch.complex64, marks=utils._SKIP_COMPLEX),
     pytest.param(torch.complex128, marks=[utils._SKIP_COMPLEX, utils._SKIP_FP64]),
 ]
-_PLANE_DTYPE = {torch.complex64: torch.float32, torch.complex128: torch.float64}
 # A complex view can carry a lazy conjugate bit, a lazy negative bit or both.
 LAZY_BITS = ["conj", "neg", "conj_neg"]
 # The negative of Ascend, Cambricon, Enflame GCU400, Evas and Kunlunxin is a vendor
@@ -156,19 +155,22 @@ def test_negative_complex_transposed(dtype):
 @_GENERIC_ONLY
 @pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
 def test_negative_complex_keeps_the_sign_of_a_zero(dtype):
-    # Both parts are negated each, a zero with its sign.
+    # Both parts are negated each, a zero with its sign: the sign bit of each part is
+    # flipped. That is the result of ATen on the device; on the CPU its vectorized part
+    # computes 0 - x and gives +0.0 for a zero of either sign.
     real = torch.tensor([0.0, -0.0, 1.0, -1.0, 0.0, 2.0])
     imag = torch.tensor([0.0, -0.0, 0.0, 0.0, -3.0, -0.0])
-    reference = torch.complex(real, imag).to(dtype)
-    inp = reference.to(flag_gems.device)
+    inp = torch.complex(real, imag).to(dtype).to(flag_gems.device)
 
-    ref_out = torch.view_as_real(torch.negative(reference))
     res_out = torch.view_as_real(
         get_candidate("negative", reference=torch.negative)(inp).cpu()
     )
 
-    plane = _PLANE_DTYPE[dtype]
-    assert torch.equal(res_out.view(plane), ref_out.view(plane))
+    bits = torch.int32 if dtype == torch.complex64 else torch.int64
+    sign_bit = -(2 ** (bits.itemsize * 8 - 1))
+    assert torch.equal(
+        res_out.view(bits), torch.view_as_real(inp.cpu()).view(bits) ^ sign_bit
+    )
 
 
 @pytest.mark.negative
