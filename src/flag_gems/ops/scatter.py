@@ -1003,6 +1003,14 @@ def _scatter_launch(inp, dim, index, src, reduce, out):
             t.unsqueeze(0) if t.ndim == 0 else t for t in (inp, out, index, src)
         )
     src_strided = src.as_strided(index.shape, src.stride())
+    if reduce == "add" and device.name == "gcu" and not device.support_int64:
+        from flag_gems.runtime.backend._enflame.gcu300.ops.scatter_add import (
+            _scatter_add_no_atomic,
+        )
+
+        with torch_device_fn.device(out.device):
+            _scatter_add_no_atomic(src_strided, index, out, dim)
+        return result
     # The cloned destination can have different strides from the original view.
     out_restrided = restride_dim(out, dim, index.shape)
     with torch_device_fn.device(out.device):
@@ -1062,13 +1070,23 @@ def scatter(inp, dim, index, src, reduce=None):
     ):
         return _scatter_autograd([inp, src], {"dim": dim, "index": index})
     inp, src = _scatter_value(inp), _scatter_value(src)
-    if reduce is not None and inp.dtype in (
-        torch.float16,
-        torch.bfloat16,
-        torch.bool,
-        torch.uint8,
-        torch.int8,
-        torch.int16,
+    if (
+        reduce is not None
+        and inp.dtype
+        in (
+            torch.float16,
+            torch.bfloat16,
+            torch.bool,
+            torch.uint8,
+            torch.int8,
+            torch.int16,
+        )
+        and not (
+            reduce == "add"
+            and inp.dtype == torch.bool
+            and device.name == "gcu"
+            and not device.support_int64
+        )
     ):
         return _scatter_reduce_workspace(inp, dim, index, src, reduce, False)
     out = _scatter_clone(inp)
@@ -1083,19 +1101,43 @@ def scatter_(inp, dim, index, src, reduce=None):
     assert_no_overlap(inp, index)
     assert_no_overlap(inp, src)
     if inp.is_neg():
+        if (
+            reduce == "add"
+            and inp.dtype.is_floating_point
+            and device.name == "gcu"
+            and not device.support_int64
+        ):
+            # Exact cancellation gives +0 in logical arithmetic. Inverting
+            # physical additions would instead expose -0 through this view.
+            # Accumulate in the logical sign and restore the physical sign
+            # only on the final write to the original destination storage.
+            if index.numel():
+                result = scatter(inp, dim, index, src, reduce)
+                copy_to(inp._neg_view(), _scatter_value(result._neg_view()))
+            return inp
         # Write through the original storage. Addition and replacement invert
         # the source sign, while multiplication keeps the same multiplier.
         values = src if reduce == "multiply" else src._neg_view()
         scatter_(inp._neg_view(), dim, index, values, reduce)
         return inp
     src = _scatter_value(src)
-    if reduce is not None and inp.dtype in (
-        torch.float16,
-        torch.bfloat16,
-        torch.bool,
-        torch.uint8,
-        torch.int8,
-        torch.int16,
+    if (
+        reduce is not None
+        and inp.dtype
+        in (
+            torch.float16,
+            torch.bfloat16,
+            torch.bool,
+            torch.uint8,
+            torch.int8,
+            torch.int16,
+        )
+        and not (
+            reduce == "add"
+            and inp.dtype == torch.bool
+            and device.name == "gcu"
+            and not device.support_int64
+        )
     ):
         return _scatter_reduce_workspace(inp, dim, index, src, reduce, True)
     return _scatter_launch(inp, dim, index, src, reduce, inp)

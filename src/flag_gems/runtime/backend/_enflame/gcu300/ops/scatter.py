@@ -377,7 +377,7 @@ _scatter_func = ScatterFunction()
 
 
 def scatter(inp, dim, index, src, reduce=None):
-    if not _can_use_dense_scatter(inp, index, src):
+    if reduce == "add" or not _can_use_dense_scatter(inp, index, src):
         from flag_gems.ops.scatter import scatter as common_scatter
 
         return common_scatter(inp, dim, index, src, reduce)
@@ -416,7 +416,7 @@ def scatter(inp, dim, index, src, reduce=None):
 
 
 def scatter_(inp, dim, index, src, reduce=None):
-    if not _can_use_dense_scatter(inp, index, src):
+    if reduce == "add" or not _can_use_dense_scatter(inp, index, src):
         from flag_gems.ops.scatter import scatter_ as common_scatter
 
         return common_scatter(inp, dim, index, src, reduce)

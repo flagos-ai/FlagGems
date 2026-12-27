@@ -510,6 +510,115 @@ def test_scatter_add_nd_owner_zero_sign(dtype, positive_zero, inplace, dim):
 
 @pytest.mark.scatter
 @pytest.mark.scatter_
+@pytest.mark.scatter_add
+@pytest.mark.scatter_add_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "enflame" or utils.int64_is_supported,
+    reason="GCU300 does not support global atomic additions",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("transposed", [False, True])
+@pytest.mark.parametrize("legacy_reduce", [False, True])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_scatter_gcu300_add_slice_owners(dtype, transposed, legacy_reduce, inplace):
+    # Enough independent rows to exercise vector owners and a partial final
+    # tile. Use repeated destinations, a sliced backing tensor and a
+    # broadcast index. Transposition selects the same contract along dim 0.
+    rows, width = 259, 11
+    host = torch.full((rows, 2 * width + 1), 6, dtype=dtype)
+    host[:, 1::2] = -0.0
+    ids = torch.tensor([1, 1, 0, 10, 1, 7, 10, 10, 7], dtype=torch.int64)
+    vals = (torch.arange(rows * ids.numel()).reshape(rows, -1) % 7 - 3).to(dtype)
+    vals /= 8
+    index = ids.expand(rows, -1)
+    x = host[:, 1::2]
+    dim = 0 if transposed else 1
+    if transposed:
+        x, index, vals = x.T, index.T, vals.T
+    gold = torch.scatter_add(x.double(), dim, index, vals.double()).to(dtype)
+    expected_backing = host.clone()
+    dest = expected_backing[:, 1::2]
+    if transposed:
+        dest = dest.T
+    dest.copy_(gold)
+
+    name = "scatter" if legacy_reduce else "scatter_add"
+    if inplace:
+        name += "_"
+    op = getattr(flag_gems, name)
+    kwargs = {"reduce": "add"} if legacy_reduce else {}
+
+    # Independent fresh storage for each execution; neither repeated use
+    # nor a prior in-place write may change the next reference input.
+    for _ in range(2):
+        backing = host.to(flag_gems.device, copy=True)
+        inp = backing[:, 1::2]
+        idx = ids.to(inp.device).expand(rows, -1)
+        if transposed:
+            inp, idx = inp.T, idx.T
+        src = vals.to(inp.device)
+        stride, ptr = inp.stride(), inp.data_ptr()
+        out = op(inp, dim, idx, src, **kwargs)
+        assert out.dtype == inp.dtype and out.device == inp.device
+        assert (out is inp) == inplace
+        out_cpu = out.cpu()
+        utils.gems_assert_equal(out_cpu, gold)
+        utils.gems_assert_equal(torch.signbit(out_cpu), torch.signbit(gold))
+        utils.gems_assert_equal(idx.cpu(), index)
+        utils.gems_assert_equal(src.cpu(), vals)
+        if inplace:
+            assert out.data_ptr() == ptr and out.stride() == stride
+            utils.gems_assert_equal(backing.cpu(), expected_backing)
+        else:
+            assert out.untyped_storage().data_ptr() != inp.untyped_storage().data_ptr()
+            utils.gems_assert_equal(backing.cpu(), host)
+
+
+@pytest.mark.scatter_
+@pytest.mark.scatter_add_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "enflame" or utils.int64_is_supported,
+    reason="GCU300 logical destination-owner reduction",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("legacy_reduce", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+def test_scatter_gcu300_negative_destination_zero_sign(dtype, legacy_reduce, empty):
+    # Inverting the physical arithmetic before exposing the logical view
+    # changes the sign of exact cancellation. Check both logical and physical
+    # zero signs, NaN/Inf propagation, and backing tensor holes.
+    x = torch.tensor([[0.5, -0.0, 1.0, float("inf"), -float("inf"), 3]], dtype=dtype)
+    vals = torch.tensor([[-0.5, -0.0, float("nan"), -float("inf"), 1]], dtype=dtype)
+    ids = torch.tensor([[0, 1, 2, 3, 4]], dtype=torch.long)
+    if empty:
+        vals, ids = vals[:, :0], ids[:, :0]
+    gold = torch.scatter_add(x.double(), 1, ids, vals.double()).to(dtype)
+    host = torch.full((1, x.numel() * 2 + 1), 9, dtype=dtype)
+    host[:, 1::2] = -x
+    expected = host.clone()
+    expected[:, 1::2] = -gold
+    backing = host.to(flag_gems.device, copy=True)
+    inp = backing[:, 1::2]._neg_view()
+    op = flag_gems.scatter_ if legacy_reduce else flag_gems.scatter_add_
+    kwargs = {"reduce": "add"} if legacy_reduce else {}
+    stride, ptr = inp.stride(), inp.data_ptr()
+    out = op(inp, 1, ids.to(inp.device), vals.to(inp.device), **kwargs)
+    assert out is inp and inp.is_neg() and inp.stride() == stride
+    assert inp.data_ptr() == ptr and out.dtype == dtype and out.device == inp.device
+    physical = backing.cpu()
+    logical = -physical[:, 1::2]
+    utils.gems_assert_equal(logical, gold, equal_nan=True)
+    utils.gems_assert_equal(physical, expected, equal_nan=True)
+    utils.gems_assert_equal(
+        torch.signbit(logical[gold == 0]), torch.signbit(gold[gold == 0])
+    )
+    utils.gems_assert_equal(
+        torch.signbit(physical[expected == 0]), torch.signbit(expected[expected == 0])
+    )
+
+
+@pytest.mark.scatter
+@pytest.mark.scatter_
 @pytest.mark.parametrize("inplace", [False, True])
 def test_scatter_reduce_add_fp16_rounds_once(inplace):
     dtype = torch.float16
