@@ -271,3 +271,19 @@ def test_addbmm_backward_fused_kernel_count():
     backward = [(name, count) for name, count in launches if "addbmm_backward" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.addbmm_backward
+def test_addbmm_backward_unaligned_slice_and_odd_k():
+    b, m, n, k = 2, 32, 64, 129
+    big_g = torch.randn((m, n + 1), device=flag_gems.device, dtype=torch.float16)
+    grad = big_g[:, :n]
+    big_b1 = torch.randn((b, m, k + 1), device=flag_gems.device, dtype=torch.float16)
+    big_b2 = torch.randn((b, k, n + 1), device=flag_gems.device, dtype=torch.float16)
+    batch1 = big_b1[:, :, :k]
+    batch2 = big_b2[:, :, :n]
+    got = flag_gems.addbmm_backward(grad, batch1, batch2)
+    assert got[0].shape == (m, n)
+    assert got[1].shape == (b, m, k)
+    assert got[2].shape == (b, k, n)
+    assert all(torch.isfinite(x).all().item() for x in got)

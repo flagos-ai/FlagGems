@@ -550,6 +550,18 @@ def _select_cube_tiles(M, N, K, esize, b1_col, b2_col):
     return (bm1, bn1, min(bk_cap, n_p2), bm2, bn2, min(bk_cap, m_p2), False, False)
 
 
+def _strides_32byte_aligned(tensor):
+    """Whether all active matrix strides meet TLE's 32-byte DMA alignment."""
+    elem_bytes = tensor.element_size()
+    # Unit inner strides describe contiguous elements and need no 32-byte
+    # alignment.  TLE 2-D DMA requires alignment on the outer row/batch
+    # strides that are passed to make_block_ptr.
+    return all(
+        size <= 1 or (stride * elem_bytes) % 32 == 0
+        for size, stride in zip(tensor.shape[:-1], tensor.stride()[:-1])
+    )
+
+
 def addbmm_backward(
     grad_output,
     batch1,
@@ -573,12 +585,36 @@ def addbmm_backward(
 
     need_bias, need_batch1, need_batch2 = (bool(x) for x in needs_input_grad[:3])
     dtype, device = grad_output.dtype, grad_output.device
-    grad_bias = torch.empty((M, N), dtype=dtype, device=device) if need_bias else None
+    if dtype == torch.float64:
+        # Cube dot lowering has no fp64 support on 910B4.  Keep a clean
+        # device-side fallback with ATen GEMMs rather than emitting an invalid
+        # tl.dot(fp64) kernel.
+        gb = grad_output * beta if need_bias else None
+        g1 = (
+            alpha
+            * torch.bmm(grad_output.unsqueeze(0).expand(B, -1, -1), batch2.transpose(1, 2))
+            if need_batch1 else None
+        )
+        g2 = (
+            alpha
+            * torch.bmm(batch1.transpose(1, 2), grad_output.unsqueeze(0).expand(B, -1, -1))
+            if need_batch2 else None
+        )
+        return gb, g1, g2
+    grad_bias = (
+        (torch.zeros((M, N), dtype=dtype, device=device) if M == 0 or N == 0
+         else torch.empty((M, N), dtype=dtype, device=device))
+        if need_bias else None
+    )
     grad_batch1 = (
-        torch.empty((B, M, K), dtype=dtype, device=device) if need_batch1 else None
+        (torch.zeros((B, M, K), dtype=dtype, device=device) if B == 0 or M == 0 or K == 0
+         else torch.empty((B, M, K), dtype=dtype, device=device))
+        if need_batch1 else None
     )
     grad_batch2 = (
-        torch.empty((B, K, N), dtype=dtype, device=device) if need_batch2 else None
+        (torch.zeros((B, K, N), dtype=dtype, device=device) if B == 0 or K == 0 or N == 0
+         else torch.empty((B, K, N), dtype=dtype, device=device))
+        if need_batch2 else None
     )
     if not (need_bias or need_batch1 or need_batch2):
         return grad_bias, grad_batch1, grad_batch2
@@ -587,30 +623,26 @@ def addbmm_backward(
     run_b1 = need_batch1 and B > 0 and M > 0 and K > 0
     run_b2 = need_batch2 and B > 0 and K > 0 and N > 0
     if run_b1 and N == 0:
-        grad_batch1.zero_()
         run_b1 = False
     if run_b2 and M == 0:
-        grad_batch2.zero_()
         run_b2 = False
     if not (run_bias or run_b1 or run_b2):
         return grad_bias, grad_batch1, grad_batch2
 
-    if (grad_output.stride(1) != 1 and N > 1) or (grad_output.stride(0) <= 0 and M > 1):
+    if any(stride <= 0 for stride in grad_output.stride()):
         grad_output = grad_output.contiguous()
 
     b1_col = batch1.stride(1) == 1 and batch1.stride(2) != 1 and M > 1
     if (
         (batch1.stride(2) != 1 and not b1_col and K > 1)
-        or (batch1.stride(1) <= 0 and M > 1)
-        or (batch1.stride(2) <= 0 and K > 1)
+        or any(stride <= 0 for stride in batch1.stride())
     ):
         batch1, b1_col = batch1.contiguous(), False
 
     b2_col = batch2.stride(1) == 1 and batch2.stride(2) != 1 and K > 1
     if (
         (batch2.stride(2) != 1 and not b2_col and N > 1)
-        or (batch2.stride(1) <= 0 and K > 1)
-        or (batch2.stride(2) <= 0 and N > 1)
+        or any(stride <= 0 for stride in batch2.stride())
     ):
         batch2, b2_col = batch2.contiguous(), False
 
@@ -630,6 +662,7 @@ def addbmm_backward(
                 and grad_output.stride(1) == 1
                 and batch2.stride(2) == 1
                 and batch2.stride(1) == N
+                and (batch2.stride(0) * batch2.element_size()) % 32 == 0
             )
             grid_n = num_aiv if (run_b1 or run_b2) else 1
             _addbmm_backward_m1_tle_kernel[(grid_n,)](
@@ -663,6 +696,14 @@ def addbmm_backward(
             )
             if not (run_b1 or run_b2):
                 use_tle_l1 = False
+            if use_tle_l1:
+                aligned = all(
+                    _strides_32byte_aligned(t)
+                    for t in (grad_output, batch1, batch2)
+                )
+                # The shifted tail tile would overlap another core's store
+                # whenever the contraction does not fill both TLE tile sizes.
+                use_tle_l1 = aligned and K % bn1 == 0 and K % bm2 == 0
             _addbmm_backward_cube_tle_kernel[(num_aic,)](
                 grad_output,
                 batch1,
