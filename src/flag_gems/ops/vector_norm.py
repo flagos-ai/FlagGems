@@ -28,6 +28,34 @@ from flag_gems.utils import triton_lang_extension as ext
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
+def _small_sum(dtype):
+    """Times the element count, the least sum of powers whose terms all stayed normal."""
+    if dtype == tl.float64:
+        return 2.0041683600089726e-292
+    else:
+        return 1.9721522630524794e-31
+
+
+@triton.jit
+def _pow2_atleast(x):
+    """Least power of two that is not below ``x``, capped at the largest finite one."""
+    if x.dtype == tl.float64:
+        bits = x.to(tl.int64, bitcast=True)
+        exp = bits >> 52
+        k = exp - 1023 + ((bits & 0xFFFFFFFFFFFFF) != 0).to(tl.int64)
+        k = tl.where(exp == 0, -1022, k)
+        k = tl.minimum(k, 1023)
+        return ((k + 1023) << 52).to(tl.float64, bitcast=True)
+    else:
+        bits = x.to(tl.int32, bitcast=True)
+        exp = bits >> 23
+        k = exp - 127 + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+        k = tl.where(exp == 0, -126, k)
+        k = tl.minimum(k, 127)
+        return ((k + 127) << 23).to(tl.float32, bitcast=True)
+
+
 @libentry()
 @triton.autotune(configs=runtime.get_tuned_config("vector_norm"), key=["M", "N"])
 @triton.jit
@@ -284,13 +312,22 @@ def l0_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
 @libentry()
 @triton.autotune(configs=runtime.get_tuned_config("vector_norm"), key=["M", "N"])
 @triton.jit(do_not_specialize=["ord"])
-def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+def v_norm_kernel(
+    X,
+    Out,
+    M,
+    N,
+    ord,
+    SCALED: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
     pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    inp_dtype = X.type.element_ty
     X = X + pid * N
     Out = Out + pid
     row_mask = pid < M
 
-    inp_dtype = X.type.element_ty
     if inp_dtype == tl.float64:
         acc_dtype = tl.float64
     else:
@@ -299,28 +336,63 @@ def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexp
     _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=acc_dtype)
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
-        col_mask = cols < N
-        mask = row_mask & col_mask
+        mask = row_mask & (cols < N)
 
         a = tl.load(X + cols, mask, other=0.0).to(acc_dtype)
         # Masked lanes load as 0.0; for negative orders tl_extra_shim.pow(0, ord) is +inf
         # and would corrupt the reduction (issue #4600), so exclude them.
         _sum += tl.where(mask, tl_extra_shim.pow(tl.abs(a), ord_f), 0.0)
     sum = tl.sum(_sum, axis=1)
-    out = tl_extra_shim.pow(sum, (1 / ord).to(acc_dtype))[:, None]
-    tl.store(Out, out, row_mask)
+    out = tl_extra_shim.pow(sum, 1.0 / ord_f)
+    if SCALED:
+        # |x|^ord leaves the normal range long before the norm does (issue #13047). Only the
+        # rows whose sum of powers is too small or not finite are summed a second time, with
+        # the powers taken of |x| / s for a power of two s not below the largest |x| seen so
+        # far (an exact scaling); the running sum follows s.
+        limit = (tl.zeros([BLOCK_M], dtype=acc_dtype) + N) * _small_sum(acc_dtype)
+        bad = (sum < limit) | (sum >= float("inf")) | (sum != sum)
+        if tl.sum((bad & tl.reshape(row_mask, [BLOCK_M])).to(tl.int32)) > 0:
+            max = tl.zeros([BLOCK_M], dtype=acc_dtype)
+            scale = _pow2_atleast(max)
+            scaled = tl.zeros([BLOCK_M], dtype=acc_dtype)
+            for off in range(0, N, BLOCK_N):
+                cols = off + tl.arange(0, BLOCK_N)[None, :]
+                mask = row_mask & (cols < N)
+
+                a = tl.abs(tl.load(X + cols, mask, other=0.0).to(acc_dtype))
+                max = tl.maximum(max, tl.max(a, axis=1))
+                new_scale = _pow2_atleast(max)
+                # Nothing to scale in an empty row; an infinite one keeps its powers unscaled.
+                r = 1.0 / tl.where((max > 0) & (max < float("inf")), new_scale, 1.0)
+                term = tl_extra_shim.pow(a * r[:, None], ord_f)
+                scaled = scaled * tl_extra_shim.pow(scale * r, ord_f) + tl.sum(
+                    term, axis=1
+                )
+                scale = new_scale
+            rescaled = scale * tl_extra_shim.pow(scaled, 1.0 / ord_f)
+            out = tl.where(bad, rescaled, out)
+    tl.store(Out, out[:, None], row_mask)
 
 
 @libentry()
 @triton.jit(do_not_specialize=["ord"])
-def l1_norm_kernel_1(X, Mid, ord, M, BLOCK_SIZE: tl.constexpr):
+def l1_norm_kernel_1(
+    X,
+    Mid,
+    Scl,
+    ord,
+    M,
+    MID_SIZE,
+    BLOCK_SIZE: tl.constexpr,
+    SCALED: tl.constexpr,
+):
     pid = ext.program_id(0).to(tl.int64)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    inp_dtype = X.type.element_ty
     X = X + offset
     Mid = Mid + pid
     mask = offset < M
 
-    inp_dtype = X.type.element_ty
     if inp_dtype == tl.float64:
         acc_dtype = tl.float64
     else:
@@ -329,22 +401,46 @@ def l1_norm_kernel_1(X, Mid, ord, M, BLOCK_SIZE: tl.constexpr):
     # Masked lanes load as 0.0; for negative orders tl_extra_shim.pow(0, ord) is +inf
     # and would corrupt the reduction (issue #4600), so exclude them.
     mid = tl.sum(tl.where(mask, tl_extra_shim.pow(tl.abs(x), ord.to(acc_dtype)), 0.0))
+    if SCALED:
+        # A partial sum too small to keep its terms normal, too large for the partial sums to
+        # add up, or not finite, is taken again on a power-of-two scale; the scale it was
+        # taken with is stored behind the partial sums, in the same buffer.
+        scale = mid * 0.0 + 1.0
+        if (
+            (mid < BLOCK_SIZE * _small_sum(acc_dtype))
+            | (mid * MID_SIZE >= float("inf"))
+            | (mid != mid)
+        ):
+            max = tl.max(tl.abs(x))
+            scale = _pow2_atleast(max)
+            r = 1.0 / tl.where((max > 0) & (max < float("inf")), scale, 1.0)
+            mid = tl.sum(tl_extra_shim.pow(tl.abs(x) * r, ord.to(acc_dtype)))
+        tl.store(Scl + MID_SIZE + pid, scale)
     tl.store(Mid, mid)
 
 
 @libentry()
 @triton.jit(do_not_specialize=["ord"])
-def l1_norm_kernel_2(Mid, Out, ord, MID_SIZE, BLOCK_MID: tl.constexpr):
+def l1_norm_kernel_2(
+    Mid, Scl, Out, ord, MID_SIZE, BLOCK_MID: tl.constexpr, SCALED: tl.constexpr
+):
     offset = tl.arange(0, BLOCK_MID)
+    inp_dtype = Mid.type.element_ty
     Mid = Mid + offset
     mask = offset < MID_SIZE
-    inp_dtype = Mid.type.element_ty
     if inp_dtype == tl.float64:
         acc_dtype = tl.float64
     else:
         acc_dtype = tl.float32
     mid = tl.load(Mid, mask=mask, other=0.0).to(acc_dtype)
-    out = tl_extra_shim.pow(tl.sum(mid), (1 / ord).to(acc_dtype))
+    if SCALED:
+        scl = tl.load(Scl + MID_SIZE + offset, mask=mask, other=0.0)
+        top = tl.max(scl)
+        # The partial sums meet on the largest scale, each as a ratio of powers of two.
+        total = tl.sum(mid * tl_extra_shim.pow(scl / top, ord.to(acc_dtype)))
+        out = top * tl_extra_shim.pow(total, 1.0 / ord.to(acc_dtype))
+    else:
+        out = tl_extra_shim.pow(tl.sum(mid), (1 / ord).to(acc_dtype))
     tl.store(Out, out)
 
 
@@ -366,6 +462,7 @@ def _vnorm_backward_elementwise_kernel(
     N,
     ord,
     ORD_KIND: tl.constexpr,
+    POS_EXPO: tl.constexpr,
     FULL: tl.constexpr,
     LARGE: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -412,12 +509,17 @@ def _vnorm_backward_elementwise_kernel(
         zero = tl.zeros([BLOCK], dtype=acc_dtype)
         expo = zero + (ord - 1.0)
         y_tile = zero + y
-        value = (
-            g
-            * _vnorm_sign(x)
-            * tl_extra_shim.pow(tl.abs(x), expo)
-            * tl_extra_shim.pow(y_tile, zero + (1.0 - ord))
-        )
+        if POS_EXPO:
+            # (|x| / y)^(ord-1) lies in [0, 1]; |x|^(ord-1) * y^(1-ord) becomes inf * 0 (issue #13047).
+            ratio = tl.abs(x) / y_tile
+            value = g * _vnorm_sign(x) * tl_extra_shim.pow(ratio, expo)
+        else:
+            value = (
+                g
+                * _vnorm_sign(x)
+                * tl_extra_shim.pow(tl.abs(x), expo)
+                * tl_extra_shim.pow(y_tile, zero + (1.0 - ord))
+            )
         dx = tl.where(x == 0, 0.0, value)
 
     tl.store(DX + idx, dx.to(inp_dtype), mask=mask)
@@ -563,7 +665,13 @@ def _vector_norm_impl(x, ord, dim, keepdim, dtype):
             # Partial sums are kept in the accumulation dtype: storing them in
             # a half output dtype overflows for negative orders (e.g. |x|^-2).
             acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
-            mid = torch.empty([MID_SIZE], dtype=acc_dtype, device=x.device)
+            # An order that rescales keeps the scale of every partial sum behind the sums.
+            scaled = 0 < ord < float("inf") and ord != 2
+            mid = torch.empty(
+                [MID_SIZE * 2 if scaled else MID_SIZE],
+                dtype=acc_dtype,
+                device=x.device,
+            )
             out = torch.empty(shape, dtype=dtype, device=x.device)
             if ord == 2:
                 l2_norm_kernel_1[(MID_SIZE,)](x, mid, M, BLOCK_SIZE)
@@ -578,8 +686,10 @@ def _vector_norm_impl(x, ord, dim, keepdim, dtype):
                 l0_norm_kernel_1[(MID_SIZE,)](x, mid, M, BLOCK_SIZE)
                 l0_norm_kernel_2[(1,)](mid, out, MID_SIZE, BLOCK_MID)
             else:
-                l1_norm_kernel_1[(MID_SIZE,)](x, mid, ord, M, BLOCK_SIZE)
-                l1_norm_kernel_2[(1,)](mid, out, ord, MID_SIZE, BLOCK_MID)
+                l1_norm_kernel_1[(MID_SIZE,)](
+                    x, mid, mid, ord, M, MID_SIZE, BLOCK_SIZE, scaled
+                )
+                l1_norm_kernel_2[(1,)](mid, mid, out, ord, MID_SIZE, BLOCK_MID, scaled)
         else:
             shape = list(x.shape)
             x, order = _compress_with_order(x, dim)
@@ -600,7 +710,7 @@ def _vector_norm_impl(x, ord, dim, keepdim, dtype):
             elif ord == 0:
                 l0_norm_kernel[grid](x, out, M, N)
             else:
-                v_norm_kernel[grid](x, out, M, N, ord)
+                v_norm_kernel[grid](x, out, M, N, ord, SCALED=ord > 0)
     norm = out
     if not keepdim:
         out = out.squeeze(dim=dim)
@@ -646,6 +756,7 @@ def _launch_vector_norm_backward(grad_output, x, norm, ord, N, rows, inv_order):
                 N,
                 float(ord),
                 ORD_KIND=kind,
+                POS_EXPO=ord > 1,
                 FULL=rows == 1,
                 LARGE=total > 2147483647,
                 BLOCK=block,

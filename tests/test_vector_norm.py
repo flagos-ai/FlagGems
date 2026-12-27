@@ -176,3 +176,98 @@ def test_accuracy_vectornorm_negative2(shape, dim, ord, keepdim, dtype):
     _assert_vectornorm_close(
         res_out, ref_out, inp, dtype, _get_reduce_dim(shape, dim), atol=1e-4
     )
+
+
+# |x|^ord leaves the accumulator range long before the norm does (issue #13047): with
+# ord 20 the forward overflowed for an input of 100 and the gradient was NaN.
+_LARGE_ORD_FORWARD_CASES = [
+    ((8, 256), [1], 20.0, 100.0, False),
+    ((8, 256), None, 20.0, 100.0, False),
+    ((8, 256), [1], 20.0, 1e-3, False),
+    ((8, 256), None, 20.0, 1e-3, False),
+    ((8, 256), [1], 3.0, 1e-20, False),
+    # Every partial sum of the whole-tensor reduction is finite; only their total is not.
+    ((4096,), None, 20.0, 64.0, False),
+    ((32, 256), [1], 20.0, 1.0, True),
+    ((2, 8192), [1], 20.0, 1e-10, True),
+    ((2, 8192), None, 20.0, 1e-10, True),
+]
+
+
+def _ramped_input(shape, scale, dtype):
+    """Random values whose magnitude grows by eight decades along the last axis."""
+    inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    ramp = torch.linspace(0.0, 8.0, shape[-1], device=flag_gems.device)
+    return (inp * scale * torch.pow(10.0, ramp)).to(dtype)
+
+
+@pytest.mark.vector_norm
+@pytest.mark.linalg_vector_norm
+@pytest.mark.parametrize("shape,dim,ord,value,ramped", _LARGE_ORD_FORWARD_CASES)
+@pytest.mark.parametrize("dtype", utils.ALL_FLOAT_DTYPES)
+def test_accuracy_vectornorm_large_ord(shape, dim, ord, value, ramped, dtype):
+    if dtype == torch.float16 and (ramped or value == 1e-20):
+        pytest.skip("outside the float16 range")
+    if ramped:
+        inp = _ramped_input(shape, value, dtype)
+    else:
+        inp = torch.full(shape, value, dtype=dtype, device=flag_gems.device)
+    # The reference is taken on the CPU in float64, which survives every case here.
+    ref_inp = inp.cpu().to(torch.float64)
+    ref_out = torch.linalg.vector_norm(ref_inp, ord, dim, True)
+    res_out = flag_gems.vector_norm(inp, ord, dim, True)
+    assert torch.isfinite(res_out).all()
+    utils.gems_assert_close(
+        res_out, ref_out, dtype, reduce_dim=_get_reduce_dim(shape, dim), atol=0
+    )
+
+
+@pytest.mark.vector_norm
+@pytest.mark.linalg_vector_norm
+@pytest.mark.parametrize("value", [128.0, 300.0])
+@pytest.mark.parametrize("dtype", utils.ALL_FLOAT_DTYPES)
+def test_accuracy_vectornorm_large_ord_single_entry(value, dtype):
+    inp = torch.tensor([[value, 0.0]], dtype=dtype, device=flag_gems.device)
+    inp.requires_grad_(True)
+    grad = torch.ones((1, 1), dtype=dtype, device=flag_gems.device)
+    res_out = flag_gems.vector_norm(inp, 20.0, [1], True)
+    res_grad = torch.autograd.grad(res_out, inp, grad)[0]
+    assert torch.isfinite(res_grad).all()
+    utils.gems_assert_close(res_grad, torch.tensor([[1.0, 0.0]]), dtype, reduce_dim=1)
+
+
+@pytest.mark.vector_norm
+@pytest.mark.linalg_vector_norm
+@pytest.mark.parametrize(
+    "ord,scale", [(3.0, 1e20), (3.0, 1e-20), (20.0, 1e4), (20.0, 1e-10)]
+)
+@pytest.mark.parametrize("dim", [1, None])
+def test_accuracy_vectornorm_large_ord_grad(ord, scale, dim):
+    inp = _ramped_input((32, 256), scale, torch.float32)
+    dims = [dim] if dim == 1 else None
+    grad = torch.randn((32,) if dim == 1 else (), device=flag_gems.device)
+    ref_inp = inp.cpu().to(torch.float64).requires_grad_(True)
+    ref_out = torch.linalg.vector_norm(ref_inp, ord, dims)
+    ref_grad = torch.autograd.grad(ref_out, ref_inp, grad.cpu().to(torch.float64))[0]
+    inp.requires_grad_(True)
+    res_out = flag_gems.vector_norm(inp, ord, dims)
+    res_grad = torch.autograd.grad(res_out, inp, grad)[0]
+    assert torch.isfinite(res_out).all()
+    assert torch.isfinite(res_grad).all()
+    utils.gems_assert_close(res_out, ref_out, torch.float32, reduce_dim=1, atol=0)
+    # The gradient of the entries far below the maximum is below the float32 range.
+    utils.gems_assert_close(
+        res_grad, ref_grad, torch.float32, reduce_dim=1, atol=1e-6, rtol=1e-5
+    )
+
+
+@pytest.mark.vector_norm
+@pytest.mark.linalg_vector_norm
+@pytest.mark.parametrize("shape", [(1, 1), (1000, 1)])
+def test_accuracy_vectornorm_tiny_order(shape):
+    # An order below the float32 range reaches the kernels as 0.0 and pow(0.0, 0.0) is 1, so
+    # the padded lanes of a one-element row must stay out of the sum.
+    inp = torch.ones(shape, device=flag_gems.device)
+    ref_out = torch.linalg.vector_norm(inp.cpu().to(torch.float64), 1e-50, [-1])
+    res_out = flag_gems.vector_norm(inp, 1e-50, [-1])
+    utils.gems_assert_close(res_out, ref_out, torch.float32, reduce_dim=1)
