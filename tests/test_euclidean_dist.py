@@ -55,3 +55,36 @@ def test_euclidean_dist(shape, dtype):
     res_out = flag_gems._euclidean_dist(inp1, inp2)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.euclidean_dist
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend override coverage"
+)
+@pytest.mark.parametrize(
+    "scale",
+    [
+        pytest.param(20.0, id="sum-overflows"),
+        pytest.param(100.0, id="squares-overflow"),
+    ],
+)
+@pytest.mark.parametrize("d", [256, 1024, 2048])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_euclidean_dist_ascend_far_apart(dtype, d, scale):
+    # |x1 - x2| has a standard deviation of 1.41 * scale. At 20 an fp16 square
+    # stays below 65504 but the sum of 256 of them does not; at 100 about 7
+    # percent of the squares leave the fp16 range as well. The three widths
+    # cover a small tile, the widest tile of the one-tile kernel and the chunked
+    # kernel. The Ascend backend exports its kernel under the op id.
+    n1, n2 = 16, 32
+    inp1 = torch.randn(n1, d, device=flag_gems.device).mul_(scale).to(dtype)
+    inp2 = torch.randn(n2, d, device=flag_gems.device).mul_(scale).to(dtype)
+    # ATen computes the reference in fp32 from the same values.
+    ref_out = torch._euclidean_dist(
+        utils.to_reference(inp1).float(), utils.to_reference(inp2).float()
+    ).to(dtype)
+
+    res_out = flag_gems.euclidean_dist(inp1, inp2)
+
+    assert torch.isfinite(res_out).all()
+    utils.gems_assert_close(res_out, ref_out, dtype)
