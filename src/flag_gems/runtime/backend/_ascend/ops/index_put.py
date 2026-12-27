@@ -20,14 +20,6 @@ import math
 import torch
 import triton
 import triton.language as tl
-from flag_gems.runtime.backend._ascend.tensorview import (
-    HAS_TENSORVIEW,
-    has_no_duplicates,
-    tensorview_available,
-    tensorview_call,
-    tile_fits_ub,
-    tile_rows_for_ub,
-)
 
 from flag_gems.ops.index_put import (
     VendorIndexPutImplBackwardFunction,
@@ -41,6 +33,14 @@ from flag_gems.ops.index_put import (
     _prepare,
 )
 from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime.backend._ascend.tensorview import (
+    HAS_TENSORVIEW,
+    has_no_duplicates,
+    tensorview_available,
+    tensorview_call,
+    tile_fits_ub,
+    tile_rows_for_ub,
+)
 
 from .index_put_mixed import mixed_overwrite as _mixed_overwrite
 from .index_put_mixed import mixed_overwrite_eligible
@@ -332,7 +332,7 @@ def _row_accumulate_eligible(inp, indices, values):
             return False
         _, blocks, per_program = config
         return triton.cdiv(blocks, per_program) + 1 <= _MAX_GRID
-    config = _contiguous_suffix_block_config(count, width, 4)
+    config = _contiguous_suffix_block_config(count, width)
     if config is None:
         return False
     _, block_n, blocks, per_program = config
@@ -464,11 +464,11 @@ def _full_mask_accumulate(inp, indices, values, *, inplace=False):
 # another update. A bounded dense composition of existing typed pointwise
 # operations avoids the masked atomic path for repeated logical rows.
 _OWNER_ROW_BLOCK = 128
+# The release row provider uses 16 x 512 FP32 lanes, or 32 KiB.
+_OWNER_WORK_BYTES = 32 * 1024
 
 
 def _narrow_row_accumulate_eligible(inp, indices, values, accumulate):
-    from .index_add import _SUFFIX_BLOCK_BYTES
-
     if (
         not accumulate
         or inp.ndim < 1
@@ -499,7 +499,7 @@ def _narrow_row_accumulate_eligible(inp, indices, values, accumulate):
     dense_bytes += 2 * numel * (element_size + 4)
     scatter_bytes = 2 * count * width * _SCATTER_GRANULE_BYTES
     lane_visits = count * triton.cdiv(numel, _OWNER_ROW_BLOCK) * _OWNER_ROW_BLOCK
-    if dense_bytes > 4 * scatter_bytes or 4 * lane_visits > _SUFFIX_BLOCK_BYTES:
+    if dense_bytes > 4 * scatter_bytes or 4 * lane_visits > _OWNER_WORK_BYTES:
         return False
     if inp.device.type == "npu":
         with torch_device_fn.device(inp.device):

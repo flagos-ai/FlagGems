@@ -17,6 +17,8 @@ import logging
 import torch
 import triton
 import triton.language as tl
+
+from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend.tensorview import (
     HAS_TENSORVIEW,
     has_no_duplicates,
@@ -24,8 +26,6 @@ from flag_gems.runtime.backend._ascend.tensorview import (
     tile_fits_ub,
     tile_rows_for_ub,
 )
-
-from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as tle
 
