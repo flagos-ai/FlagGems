@@ -22,6 +22,7 @@ from ._add_relu import _add_relu
 from ._conj_copy import _conj_copy, _conj_copy_out
 from ._convolution_double_backward import _convolution_double_backward
 from ._cummin_helper import _cummin_helper
+from ._cummin_helper import _cummin_helper as cummin_helper
 from ._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
 from ._functional_sym_constrain_range import _functional_sym_constrain_range
 from ._functional_sym_constrain_range_for_size import (
@@ -803,6 +804,7 @@ __all__ = [
     "cudnn_convolution",
     "cummax",
     "cummin",
+    "cummin_helper",
     "cumsum",
     "cumulative_trapezoid",
     "deg2rad",
