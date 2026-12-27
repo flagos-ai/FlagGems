@@ -24,6 +24,27 @@ from flag_gems.runtime import torch_device_fn
 logger = logging.getLogger(__name__)
 
 
+try:
+    from triton.runtime import driver as _triton_driver
+except Exception:
+    _triton_driver = None
+
+
+def num_vectorcore():
+    if _triton_driver is None:
+        return 20
+    try:
+        props = _triton_driver.active.utils.get_device_properties(
+            torch.npu.current_device()
+        )
+        for k in ("num_vectorcore", "num_vector_core"):
+            if k in props:
+                return int(props[k])
+    except Exception:
+        pass
+    return 20
+
+
 @triton.jit
 def _sgn_ascend_kernel(x_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
@@ -254,8 +275,6 @@ _FAST_DTYPES = (
 def _launch_sgn(x_contig, out_contig, n):
     if n == 0:
         return out_contig
-    from ._fast_pointwise import num_vectorcore
-
     elem_size = x_contig.element_size()
     if elem_size >= 8:
         max_block = 2048
