@@ -21,12 +21,24 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.scatter_add import _scatter_autograd
 from flag_gems.utils import dim_compress
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer
 from flag_gems.utils.shape_utils import restride_dim
 
+from .scatter import is_last_dim_flat, scatter_last_dim
+
 logger = logging.getLogger(__name__)
+
+# Budget for the one-hot comparison-reduction kernel for last-dim scatter_add: out[m,c] = inp[m,c] +
+# sum_j src[m,j] * (index[m,j] == c). Comparison reduction measures ~570G MAC/s, far above
+# the 0.45G/s atomic wall; the cost per update is proportional to the out row width N, so enable it only when both N and
+# the total
+# MAC count are bounded ((512,512) measured: one-hot 474us vs atomic 1248us vs
+# native 778us; beyond N>=2048 the per-update cost overtakes the atomic path).
+_SCATTER_ADD_ONEHOT_MACS = 1 << 28
+_SCATTER_ADD_ONEHOT_MAX_N = 1024
 
 
 @triton.jit
@@ -41,17 +53,20 @@ def scatter_add_kernel_1(
     LOOP: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    block_start = pid * BLOCK_SIZE * LOOP
+    num_progs = tl.num_programs(0)
     arange = tl.arange(0, BLOCK_SIZE)
-    offsets = block_start + arange
-    mask = offsets < n_elements
-    for loop_iter in tl.static_range(LOOP):
-        src_index_offsets = block_start + arange
-        src_tensor = tl.load(src_ptr + src_index_offsets, mask=mask, other=0)
-        index_tensor = tl.load(index_ptr + src_index_offsets, mask=mask, other=0)
-        out_offsets = src_index_offsets // index_dim_n * inp_dim_n + index_tensor
-        tl.atomic_add(out_ptr + out_offsets, src_tensor, mask=mask, sem="relaxed")
-        block_start += BLOCK_SIZE
+    for block_base in range(
+        pid * BLOCK_SIZE * LOOP, n_elements, num_progs * BLOCK_SIZE * LOOP
+    ):
+        block_start = block_base
+        for loop_iter in tl.static_range(LOOP):
+            src_index_offsets = block_start + arange
+            mask = src_index_offsets < n_elements
+            src_tensor = tl.load(src_ptr + src_index_offsets, mask=mask, other=0)
+            index_tensor = tl.load(index_ptr + src_index_offsets, mask=mask, other=0)
+            out_offsets = src_index_offsets // index_dim_n * inp_dim_n + index_tensor
+            tl.atomic_add(out_ptr + out_offsets, src_tensor, mask=mask, sem="relaxed")
+            block_start += BLOCK_SIZE
 
 
 def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
@@ -302,8 +317,38 @@ class ScatterFunction:
 _scatter_func = ScatterFunction()
 
 
+@triton.jit(do_not_specialize=["idx_ncols", "src_stride0", "out_ncols"])
+def scatter_add_2d_kernel(
+    src_ptr,
+    index_ptr,
+    out_ptr,
+    idx_ncols,
+    src_stride0,
+    out_ncols,
+    DIM: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Direct 2-D grid: program_id(1) is the row, program_id(0) covers column blocks.
+
+    Removes the generic path's int64 flat offset and runtime div/mod; the in-row offsets of
+    index/src/out are all linear expressions, and only the scattered out column comes from index.
+    """
+    row = tl.program_id(1)
+    col_offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = col_offsets < idx_ncols
+    index_value = tl.load(
+        index_ptr + row * idx_ncols + col_offsets, mask=mask, other=0
+    ).to(tl.int32)
+    src_value = tl.load(src_ptr + row * src_stride0 + col_offsets, mask=mask, other=0)
+    if DIM == 0:
+        out_offsets = index_value * out_ncols + col_offsets
+    else:
+        out_offsets = row * out_ncols + index_value
+    tl.atomic_add(out_ptr + out_offsets, src_value, mask=mask, sem="relaxed")
+
+
 def scatter_add_0(inp, dim, index, src):
-    logger.debug("GEMS_ENFLAME SCATTER_ADD_0")
+    logger.debug("GEMS_ENFLAME_GCU400 SCATTER_ADD_0")
     dtype_convert = False
     if inp.dtype == torch.float16 or inp.dtype == torch.bfloat16:
         out = inp.to(torch.float32)
@@ -312,9 +357,48 @@ def scatter_add_0(inp, dim, index, src):
         out = inp
 
     src_strided = src.as_strided(index.shape, src.stride())
-    inp_restrided = restride_dim(inp, dim, index.shape)
-    dim_size = inp.size(dim)
-    dim_stride = inp.stride(dim)
+
+    # 2D fast path: when index and out have the same number of rows and the last dim is contiguous, address directly
+    # with a 2D grid.
+    # The generic path uses a flat offset with runtime integer div/mod via row=offset//ncols / col=offset%ncols,
+    # and the offset is int64; on GCU both add substantial time on top of the atomic accumulation.
+    # grid.y hard limit is 255 on GCU400; keep the one-row-per-program fast path within it
+    if (
+        out.ndim == 2
+        and index.ndim == 2
+        and index.shape[0] == out.shape[0]
+        and index.shape[0] <= 255
+        and triton.cdiv(index.shape[1], 256) <= 65535
+        and index.is_contiguous()
+        and out.is_contiguous()
+        and src_strided.stride(1) == 1
+    ):
+        n_rows, idx_ncols = index.shape
+        out_ncols = out.shape[1]
+        grid = lambda meta: (
+            triton.cdiv(idx_ncols, meta["BLOCK"]),
+            n_rows,
+        )
+        scatter_add_2d_kernel[grid](
+            src_strided,
+            index,
+            out,
+            idx_ncols,
+            src_strided.stride(0),
+            out_ncols,
+            DIM=dim % 2,
+            BLOCK=256,
+        )
+        if dtype_convert:
+            return inp.copy_(out.to(src.dtype))
+        return out
+
+    # fp16/bf16 goes through `out = inp.to(torch.float32)`, materializing a tensor whose layout may differ
+    # (slices with storage holes degrade to contiguous), so the kernel's addressing strides
+    # must come from the `out` actually being written, otherwise atomic accumulation lands at the wrong offset.
+    inp_restrided = restride_dim(out, dim, index.shape)
+    dim_size = out.size(dim)
+    dim_stride = out.stride(dim)
     N = index.numel()
 
     _scatter_func(
@@ -340,8 +424,139 @@ def clip_tensor_to_shape(b, a):
     return clipped_b
 
 
+@triton.jit(
+    do_not_specialize=[
+        "rows",
+        "width",
+        "out_width",
+        "idx_row_stride",
+        "src_row_stride",
+        "inp_row_stride",
+        "out_row_stride",
+    ]
+)
+def scatter_add_onehot_kernel(
+    src_ptr,
+    index_ptr,
+    inp_ptr,
+    out_ptr,
+    rows,
+    width,
+    out_width,
+    idx_row_stride,
+    src_row_stride,
+    inp_row_stride,
+    out_row_stride,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_J: tl.constexpr,
+    HAS_BASE: tl.constexpr,
+):
+    """one-hot compare-reduce for trailing-dim scatter_add (no atomics).
+
+    Each row belongs entirely to one program (the leading dim chain is homogeneous, see
+    out[m, c] = inp[m, c] + sum_j src[m, j] * (index[m, j] == c).
+    is_last_dim_flat), accumulating in fp32 and rounding once, no worse in accuracy than native
+    per-element atomic accumulation. When inp and out share the layout this is an in-place
+    update; when out is freshly allocated one kernel does clone+scatter (no separate clone).
+    """
+    pid = tl.program_id(0)
+    num_cta = tl.num_programs(0)
+    for row_block in range(pid, tl.cdiv(rows, BLOCK_M), num_cta):
+        m0 = row_block * BLOCK_M
+        for mi in tl.static_range(BLOCK_M):
+            m = m0 + mi
+            if m < rows:
+                for n0 in range(0, out_width, BLOCK_N):
+                    cols = n0 + tl.arange(0, BLOCK_N)
+                    nmask = cols < out_width
+                    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+                    for j0 in range(0, width, BLOCK_J):
+                        jidx = j0 + tl.arange(0, BLOCK_J)
+                        jmask = jidx < width
+                        idx = tl.load(
+                            index_ptr + m * idx_row_stride + jidx,
+                            mask=jmask,
+                            other=-1,
+                        ).to(tl.int32)
+                        s = tl.load(
+                            src_ptr + m * src_row_stride + jidx,
+                            mask=jmask,
+                            other=0.0,
+                        ).to(tl.float32)
+                        match = idx[None, :] == cols[:, None]
+                        acc += tl.sum(tl.where(match, s[None, :], 0.0), axis=1)
+                    if HAS_BASE:
+                        res = (
+                            tl.load(
+                                inp_ptr + m * inp_row_stride + cols,
+                                mask=nmask,
+                                other=0.0,
+                            ).to(tl.float32)
+                            + acc
+                        )
+                    else:
+                        res = acc
+                    tl.store(
+                        out_ptr + m * out_row_stride + cols,
+                        res.to(out_ptr.dtype.element_ty),
+                        mask=nmask,
+                    )
+
+
+def scatter_add_onehot(
+    inp,
+    index,
+    src,
+    out,
+    block_m=None,
+    block_n=None,
+    block_j=None,
+    num_warps=None,
+    has_base=True,
+    grid_cap=4096,
+):
+    """Host-side dispatch for the one-hot path. The trailing-dim rows of inp/out must satisfy is_last_dim_flat."""
+    rank = index.dim()
+    width = index.shape[-1]
+    rows = index.numel() // width
+    out_width = inp.shape[-1]
+    # 2026-11-16 GCU400 parameter sweep: bm2/nw2 for rows<=128, bm1/nw1 for larger;
+    # bn pinned to 64 (relaxed to 128 for small shapes), bj pinned to min(np2(width), 512).
+    if block_m is None:
+        block_m = 2 if rows <= 128 else 1
+    if block_n is None:
+        block_n = min(triton.next_power_of_2(out_width), 128 if rows <= 128 else 64)
+    if block_j is None:
+        block_j = min(triton.next_power_of_2(width), 512)
+    block_n = max(2, min(block_n, 65536 // block_j))
+    block_j = max(2, block_j)
+    if num_warps is None:
+        num_warps = 2 if rows <= 64 else 1
+    grid = (min((rows + block_m - 1) // block_m, grid_cap),)
+    scatter_add_onehot_kernel[grid](
+        src,
+        index,
+        inp,
+        out,
+        rows,
+        width,
+        out_width,
+        index.stride(rank - 2),
+        src.stride(rank - 2),
+        inp.stride(rank - 2),
+        out.stride(rank - 2),
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_J=block_j,
+        HAS_BASE=has_base,
+        num_warps=num_warps,
+    )
+    return out
+
+
 def scatter_add_1(x, dim, index, src):
-    logger.debug("GEMS_ENFLAME SCATTER_ADD_1")
+    logger.debug("GEMS_ENFLAME_GCU400 SCATTER_ADD_1")
     index_dim_n = index.size(dim)
     inp_dim_n = x.size(dim)
     origin = x
@@ -353,7 +568,9 @@ def scatter_add_1(x, dim, index, src):
         index = dim_compress(index, dim)
 
     all_elem = max(x.numel(), index.numel())
-    grid = lambda meta: (triton.cdiv(all_elem, meta["BLOCK_SIZE"] * meta["LOOP"]),)
+    grid = lambda meta: (
+        min(triton.cdiv(all_elem, meta["BLOCK_SIZE"] * meta["LOOP"]), 65535),
+    )
 
     dtype_convert = False
     if x.dtype == torch.float16 or x.dtype == torch.bfloat16:
@@ -368,12 +585,18 @@ def scatter_add_1(x, dim, index, src):
         order.insert(dim, x.ndim - 1)
         if dtype_convert:
             return origin.copy_(x.to(src.dtype).permute(order))
-        return x.permute(order)
+        origin.copy_(x.permute(order))
+        return origin
     else:
-        return x.to(src.dtype)
+        # The last-dim branch must also write back origin: after dtype conversion x is a new tensor,
+        # returning it directly breaks the in-place contract (generic version uses the same origin.copy_)
+        if dtype_convert:
+            return origin.copy_(x.to(src.dtype))
+        return x
 
 
 def scatter_add_(x, dim, index, src):
+    logger.debug("GEMS_ENFLAME_GCU400 SCATTER_ADD_")
     assert x.dim() == index.dim() and x.dim() == src.dim(), "Invalid dim"
     dim = dim % x.ndim
     assert dim >= 0 and dim < x.dim(), "Invalid dim"
@@ -388,6 +611,24 @@ def scatter_add_(x, dim, index, src):
             if index.size(dim) >= x.size(dim):
                 equal_count += 1
 
+    src_view = src.as_strided(index.shape, src.stride())
+    if is_last_dim_flat(x, dim, index, src_view):
+        width = index.shape[-1]
+        rows = index.numel() // width
+        out_width = x.shape[-1]
+        # one-hot comparison reduction: better than the atomic wall and the native pipeline for small row widths + small
+        # MAC budgets
+        if (
+            out_width <= _SCATTER_ADD_ONEHOT_MAX_N
+            and rows * out_width * width <= _SCATTER_ADD_ONEHOT_MACS
+        ):
+            scatter_add_onehot(x, index, src_view, x)
+            return x
+        # Accumulate directly in the original dtype: an FP32 intermediate adds three extra full passes of traffic while
+        # the atomic count is unchanged
+        scatter_last_dim(x, dim, index, src_view, True)
+        return x
+
     if equal_count == x.dim() and index.shape == src.shape and dim == x.ndim - 1:
         return scatter_add_1(x, dim, index, src)
     if (index.shape == src.shape and index.shape == x.shape and dim != x.ndim - 1) or (
@@ -398,3 +639,38 @@ def scatter_add_(x, dim, index, src):
         return scatter_add_1(x, dim, index, src)
     else:
         return scatter_add_0(x, dim, index, src)
+
+
+def _scatter_add_forward(inp, dim, index, src):
+    src_view = src.as_strided(index.shape, src.stride())
+    if is_last_dim_flat(inp, dim, index, src_view):
+        width = index.shape[-1]
+        rows = index.numel() // width
+        out_width = inp.shape[-1]
+        if (
+            out_width <= _SCATTER_ADD_ONEHOT_MAX_N
+            and rows * out_width * width <= _SCATTER_ADD_ONEHOT_MACS
+        ):
+            # Do clone+scatter in a single kernel: each out position is written exactly once, with no atomics
+            out = torch.empty_like(inp)
+            scatter_add_onehot(inp, index, src_view, out)
+            return out
+
+    out = inp.clone()
+    scatter_add_(out, dim, index, src)
+    return out
+
+
+def _scatter_add_invoke(inputs, p):
+    inp, src = inputs
+    return _scatter_add_forward(inp, p["dim"], p["index"], src)
+
+
+def scatter_add(inp, dim, index, src):
+    """Non-in-place scatter_add: prefer the single-kernel one-hot write, else clone and go in place."""
+    logger.debug("GEMS_ENFLAME_GCU400 SCATTER_ADD")
+    return _scatter_autograd(
+        [inp, src],
+        {"dim": dim, "index": index},
+        invoke=_scatter_add_invoke,
+    )

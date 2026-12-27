@@ -57,7 +57,7 @@ import triton
 import triton.language as tl
 from triton.runtime import driver
 
-logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
+logger = logging.getLogger(__name__)
 
 try:
     # `.language` carries both surfaces: `tle.gpu` for the cluster/LM path and
@@ -65,7 +65,20 @@ try:
     import triton.experimental.tle.language as tle
     from triton.tools.tensor_descriptor import TensorDescriptor
 
-    _HAS_TLE = True
+    # Importing `.language` succeeds even on triton builds that expose only a
+    # subset of the tile-language surface: a submodule can be present yet still
+    # be missing the specific symbols a kernel body uses (submodules/attrs
+    # resolve lazily). The copy kernels reference the symbols probed below; if
+    # any is absent, Triton would not fail until it walks the kernel body for its
+    # cache key at warmup -- e.g. `AttributeError: module '...tle.language.dsa'
+    # has no attribute 'UNI_SRAM'`. Probe them up front so tle_copy() returns
+    # False and the caller keeps its aten fallback instead of raising.
+    _HAS_TLE = (
+        hasattr(tle, "gpu")
+        and hasattr(tle, "dsa")
+        and all(hasattr(tle.gpu, a) for a in ("alloc", "lmem", "copy"))
+        and all(hasattr(tle.dsa, a) for a in ("UNI_SRAM", "alloc", "copy", "to_tensor"))
+    )
 except ImportError:  # triton without the XPU tile-language extension
     _HAS_TLE = False
 
@@ -546,8 +559,19 @@ def tle_copy(src: torch.Tensor, dst: torch.Tensor) -> bool:
         if src_v.data_ptr() % 16 != 0 or dst_v.data_ptr() % 16 != 0:
             return False
         block = LM_BYTES_PER_CORE // src_v.element_size() * CORE_NUM
-        _tile_launch(src_v, dst_v, numel, src_v.dtype, block)
-        return True
+        # _tle_tile_copy_kernel faults (-714) on partial tail blocks where
+        # numel % block != 0 on Kunlunxin XPU; launch the tile path only for
+        # full blocks and let any remaining tail fall through to the DSA row
+        # copy path (which clamps extents explicitly via `sizes`).
+        full = (numel // block) * block
+        if full:
+            _tile_launch(
+                src_v.view(-1)[:full], dst_v.view(-1)[:full], full, src_v.dtype, block
+            )
+        if full == numel:
+            return True
+        src_v = src_v.view(-1)[full:]
+        dst_v = dst_v.view(-1)[full:]
 
     if convert:
         src_ty = _DSA_BUF_DTYPE.get(src_v.dtype)

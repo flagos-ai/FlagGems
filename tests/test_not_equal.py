@@ -18,34 +18,290 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
+from ._op_spec_utils import (
+    SPEC_BROADCAST_SHAPE_PAIRS,
+    SPEC_SCALAR_PARAMS,
+    SPEC_SHAPES,
+    SPEC_VALUE_RANGES,
+    spec_float_input,
+    spec_int_input,
+)
+
+# Spec-grid dtype sweeps. The not_equal kernel compares per operand class
+# (_DTYPE_CODE): int64/int32 in their own dtype, fp16/bf16/fp32 in fp32,
+# fp8 upcast to fp32 — all matching ATen promotion.
+SPEC_FLOAT_DTYPES = [torch.float16, torch.bfloat16, torch.float32]
+SPEC_INT_DTYPES = [torch.int8, torch.uint8, torch.int32, torch.int64]
+SPEC_BROADCAST_DTYPES = [
+    torch.bfloat16,
+    torch.float16,
+    torch.int32,
+    torch.int64,
+    torch.int8,
+    torch.uint8,
+]
+
+
+def _make_input(shape, dtype):
+    if dtype in utils.BYTE_DTYPES + utils.FP8_DTYPES:
+        return torch.randint(0, 10, shape, dtype=torch.int32, device="cpu").to(
+            dtype=dtype, device=flag_gems.device
+        )
+    return torch.randint(0, 10, shape, dtype=dtype, device=flag_gems.device)
 
 
 @pytest.mark.not_equal
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "dtype", utils.FLOAT_DTYPES + utils.BYTE_DTYPES + utils.FP8_DTYPES
+)
 def test_accuracy_not_equal(shape, dtype):
-    inp1 = torch.randint(0, 10, shape, dtype=dtype, device=flag_gems.device)
-    inp2 = torch.randint(0, 10, shape, dtype=dtype, device=flag_gems.device)
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and dtype in utils.FP8_DTYPES
+    ):
+        pytest.skip(
+            "enflame device ATen ne has no fp8 kernel (TOPSATEN_STATUS_NOT_SUPPORT); "
+            "--ref cpu covers the fp8 reference"
+        )
+    inp1 = _make_input(shape, dtype)
+    inp2 = _make_input(shape, dtype)
     ref_inp1 = utils.to_reference(inp1)
     ref_inp2 = utils.to_reference(inp2)
 
     ref_out = torch.not_equal(ref_inp1, ref_inp2)
-    with flag_gems.use_gems():
-        res_out = torch.not_equal(inp1, inp2)
+    res_out = flag_gems.not_equal(inp1, inp2)
 
     utils.gems_assert_equal(res_out, ref_out)
 
 
 @pytest.mark.not_equal_scalar
+def test_not_equal_scalar_noncontiguous():
+    ref = torch.arange(35, dtype=torch.int32).reshape(5, 7).t()
+    inp = ref.to(flag_gems.device)
+
+    res = flag_gems.not_equal(inp, 8)
+
+    utils.gems_assert_equal(res.cpu(), torch.not_equal(ref, 8))
+
+
+@pytest.mark.not_equal_scalar
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "dtype", utils.FLOAT_DTYPES + utils.BYTE_DTYPES + utils.FP8_DTYPES
+)
 def test_accuracy_not_equal_scalar(shape, dtype):
-    inp1 = torch.randint(0, 10, shape, dtype=dtype, device=flag_gems.device)
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and dtype in utils.FP8_DTYPES
+    ):
+        pytest.skip(
+            "enflame device ATen ne has no fp8 kernel (TOPSATEN_STATUS_NOT_SUPPORT); "
+            "--ref cpu covers the fp8 reference"
+        )
+    inp1 = _make_input(shape, dtype)
     inp2 = 0
     ref_inp1 = utils.to_reference(inp1)
 
     ref_out = torch.not_equal(ref_inp1, inp2)
-    with flag_gems.use_gems():
-        res_out = torch.not_equal(inp1, inp2)
+    res_out = flag_gems.not_equal_scalar(inp1, inp2)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+# ---------------------------------------------------------------------------
+# Spec-grid expansion: five value ranges x 0-5 dim shapes x dtype sweeps,
+# broadcast pairs, bool inputs, and scalar params (spec types 1-5).
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.not_equal
+@pytest.mark.parametrize("value_range", SPEC_VALUE_RANGES)
+@pytest.mark.parametrize("dtype", SPEC_FLOAT_DTYPES)
+@pytest.mark.parametrize("shape", SPEC_SHAPES)
+def test_not_equal_spec_float(shape, dtype, value_range):
+    _, low, high = value_range
+    inp1 = spec_float_input(dtype, shape, low, high)
+    inp2 = spec_float_input(dtype, shape, low, high)
+    ref_inp1 = utils.to_reference(inp1)
+    ref_inp2 = utils.to_reference(inp2)
+
+    ref_out = torch.not_equal(ref_inp1, ref_inp2)
+    res_out = flag_gems.not_equal(inp1, inp2)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.not_equal
+@pytest.mark.parametrize("value_range", SPEC_VALUE_RANGES)
+@pytest.mark.parametrize("dtype", SPEC_INT_DTYPES)
+@pytest.mark.parametrize("shape", SPEC_SHAPES)
+def test_not_equal_spec_int(shape, dtype, value_range):
+    # Integer compares run in the operand's own dtype (int64/int32 kernels),
+    # so the full representable window including dtype extremes is exact.
+    _, low, high = value_range
+    inp1 = spec_int_input(dtype, shape, low, high)
+    inp2 = spec_int_input(dtype, shape, low, high)
+    ref_inp1 = utils.to_reference(inp1)
+    ref_inp2 = utils.to_reference(inp2)
+
+    ref_out = torch.not_equal(ref_inp1, ref_inp2)
+    res_out = flag_gems.not_equal(inp1, inp2)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.not_equal
+@pytest.mark.parametrize("value_range", SPEC_VALUE_RANGES)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+@pytest.mark.parametrize("shape", SPEC_SHAPES)
+def test_not_equal_spec_fp8(shape, dtype, value_range):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device ATen ne has no fp8 kernel (TOPSATEN_STATUS_NOT_SUPPORT); "
+            "--ref cpu covers the fp8 reference"
+        )
+    # fp8 operands compare through an fp32 upcast inside the kernel, so the
+    # equal/unequal decision matches ATen's fp8 comparison exactly.
+    _, low, high = value_range
+    inp1 = spec_float_input(dtype, shape, low, high)
+    inp2 = spec_float_input(dtype, shape, low, high)
+    ref_inp1 = utils.to_reference(inp1)
+    ref_inp2 = utils.to_reference(inp2)
+
+    ref_out = torch.not_equal(ref_inp1, ref_inp2)
+    res_out = flag_gems.not_equal(inp1, inp2)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.not_equal
+@pytest.mark.parametrize("pair", [(True, False), (True, True), (False, False)])
+@pytest.mark.parametrize("shape", SPEC_SHAPES)
+def test_not_equal_spec_bool(shape, pair):
+    # bool operands compare in their own dtype through promote_types(bool, bool).
+    val1, val2 = pair
+    inp1 = torch.full(shape, val1, dtype=torch.bool, device="cpu").to(flag_gems.device)
+    inp2 = torch.full(shape, val2, dtype=torch.bool, device="cpu").to(flag_gems.device)
+    ref_inp1 = utils.to_reference(inp1)
+    ref_inp2 = utils.to_reference(inp2)
+
+    ref_out = torch.not_equal(ref_inp1, ref_inp2)
+    res_out = flag_gems.not_equal(inp1, inp2)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.not_equal
+@pytest.mark.parametrize("dtype", SPEC_BROADCAST_DTYPES)
+@pytest.mark.parametrize("shape_pair", SPEC_BROADCAST_SHAPE_PAIRS)
+def test_not_equal_spec_broadcast(shape_pair, dtype):
+    # Spec type-4 broadcast: the right operand expands against the left; the
+    # result is a bool tensor of the broadcasted shape.
+    shape_a, shape_b = shape_pair
+    if dtype is torch.uint8:
+        inp1 = torch.randint(0, 100, shape_a, dtype=torch.int32, device="cpu").to(
+            dtype=dtype, device=flag_gems.device
+        )
+        inp2 = torch.randint(0, 100, shape_b, dtype=torch.int32, device="cpu").to(
+            dtype=dtype, device=flag_gems.device
+        )
+    elif dtype is torch.int8:
+        inp1 = torch.randint(-50, 50, shape_a, dtype=torch.int32, device="cpu").to(
+            dtype=dtype, device=flag_gems.device
+        )
+        inp2 = torch.randint(-50, 50, shape_b, dtype=torch.int32, device="cpu").to(
+            dtype=dtype, device=flag_gems.device
+        )
+    elif dtype in (torch.int32, torch.int64):
+        inp1 = torch.randint(-1000, 1000, shape_a, dtype=dtype, device="cpu").to(
+            flag_gems.device
+        )
+        inp2 = torch.randint(-1000, 1000, shape_b, dtype=dtype, device="cpu").to(
+            flag_gems.device
+        )
+    else:
+        inp1 = torch.randn(shape_a, dtype=dtype, device=flag_gems.device)
+        inp2 = torch.randn(shape_b, dtype=dtype, device=flag_gems.device)
+
+    ref_inp1 = utils.to_reference(inp1)
+    ref_inp2 = utils.to_reference(inp2)
+
+    ref_out = torch.not_equal(ref_inp1, ref_inp2)
+    res_out = flag_gems.not_equal(inp1, inp2)
+
+    assert res_out.dtype == ref_out.dtype
+    assert res_out.shape == ref_out.shape
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.not_equal
+def test_not_equal_strided_tensor_and_scalar():
+    inp = (
+        torch.tensor([[0, 1, 0], [1, 0, 1]], dtype=torch.int32).to(flag_gems.device).t()
+    )
+    other = torch.zeros((1, inp.shape[1]), dtype=inp.dtype, device=inp.device)
+    expected = inp.cpu() != 0
+    utils.gems_assert_equal(flag_gems.not_equal(inp, other), expected)
+    utils.gems_assert_equal(flag_gems.not_equal(inp, 0), expected)
+
+
+@pytest.mark.not_equal
+@pytest.mark.parametrize("value_range", SPEC_VALUE_RANGES)
+@pytest.mark.parametrize("dtype", SPEC_FLOAT_DTYPES + SPEC_INT_DTYPES)
+def test_not_equal_spec_identical(dtype, value_range):
+    # Both sides identical: != must be all-False for every element, pinning
+    # the equality boundary with the range's extreme values present.
+    _, low, high = value_range
+    if dtype.is_floating_point:
+        inp1 = spec_float_input(dtype, (256,), low, high)
+    else:
+        inp1 = spec_int_input(dtype, (256,), low, high)
+    inp2 = inp1.clone()
+    ref_inp1 = utils.to_reference(inp1)
+    ref_inp2 = utils.to_reference(inp2)
+
+    ref_out = torch.not_equal(ref_inp1, ref_inp2)
+    res_out = flag_gems.not_equal(inp1, inp2)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.not_equal_scalar
+@pytest.mark.parametrize("param", SPEC_SCALAR_PARAMS, ids=lambda p: p[0])
+@pytest.mark.parametrize("dtype", SPEC_FLOAT_DTYPES)
+@pytest.mark.parametrize("shape", SPEC_SHAPES)
+def test_not_equal_scalar_spec_float(shape, dtype, param):
+    # Spec type-5 params through the scalar entry point: nan != nan is True
+    # on both sides, so equal_nan must be set for the nan scalar.
+    _, scalar = param
+    inp1 = spec_float_input(dtype, shape, -1.0, 1.0)
+    # torch-npu aborts comparing FP16 to INT32_MIN at the ATen entry point.
+    ref_inp1 = (
+        inp1.cpu() if flag_gems.vendor_name == "ascend" else utils.to_reference(inp1)
+    )
+
+    ref_out = torch.not_equal(ref_inp1, scalar)
+    res_out = flag_gems.not_equal_scalar(inp1, scalar)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.not_equal_scalar
+@pytest.mark.parametrize("param", SPEC_SCALAR_PARAMS, ids=lambda p: p[0])
+@pytest.mark.parametrize("dtype", SPEC_INT_DTYPES)
+@pytest.mark.parametrize("shape", SPEC_SHAPES)
+def test_not_equal_scalar_spec_int(shape, dtype, param):
+    # Integer tensors with float scalars (nan/inf) promote to float in ATen,
+    # so every element is not-equal; int/bool scalars compare in the tensor
+    # dtype's window. The kernel handles both through the fp32 cast.
+    _, scalar = param
+    inp1 = spec_int_input(dtype, shape, -128, 128)
+    ref_inp1 = utils.to_reference(inp1)
+
+    ref_out = torch.not_equal(ref_inp1, scalar)
+    res_out = flag_gems.not_equal_scalar(inp1, scalar)
 
     utils.gems_assert_equal(res_out, ref_out)

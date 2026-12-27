@@ -28,10 +28,19 @@ logger = logging.getLogger(__name__)
 _CHUNK = 64
 
 
+def _metax_prune_configs(configs, named_args, **kwargs):
+    """Keep the 64-element tile on MetaX (larger blocks spill past 4 KB/thread)."""
+    if runtime.device.vendor_name != "metax":
+        return configs
+    kept = [c for c in configs if c.kwargs.get("BLOCK_SIZE", 0) <= 64]
+    return kept or configs[:1]
+
+
 @libentry()
 @triton.autotune(
     configs=runtime.get_tuned_config("rnn_relu"),
     key=["seq_len", "input_size", "hidden_size"],
+    prune_configs_by={"early_config_prune": _metax_prune_configs},
 )
 @triton.jit
 def rnn_relu_forward_kernel(
@@ -238,7 +247,7 @@ def rnn_relu_kernel_forward(
     batch_first,
 ):
     """Launch the Triton RNN ReLU kernel after validating config."""
-    logger.debug("GEMS RNN_RELU FORWARD KERNEL LAUNCH")
+    logger.debug("GEMS RNN_RELU_FORWARD_KERNEL_LAUNCH")
 
     if num_layers > 1 or bidirectional:
         raise NotImplementedError(
@@ -334,7 +343,7 @@ class RnnReluFunction(torch.autograd.Function):
         bidirectional,
         batch_first,
     ):
-        logger.debug("GEMS RNN_RELU FUNCTION FORWARD")
+        logger.debug("GEMS RNN_RELU_FUNCTION_FORWARD")
 
         if num_layers > 1 or bidirectional or (dropout > 0 and train):
             raise NotImplementedError(
@@ -362,7 +371,7 @@ class RnnReluFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output, grad_hidden):
-        logger.debug("GEMS RNN_RELU FUNCTION BACKWARD")
+        logger.debug("GEMS RNN_RELU_FUNCTION_BACKWARD")
 
         input, hx = ctx.saved_tensors
         params = ctx.params

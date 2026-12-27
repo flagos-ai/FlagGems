@@ -20,6 +20,17 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
+# FlagGems' native SVD only implements float32 CUDA matrices
+# (src/flag_gems/ops/svd.py gates on input.is_cuda); every call on Ascend
+# raises NotImplementedError.
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason=(
+        "FlagGems native SVD is not implemented for Ascend "
+        "(src/flag_gems/ops/svd.py only supports CUDA matrices)"
+    ),
+)
+
 if cfg.QUICK_MODE:
     SVD_RANK2_BOUNDARY_SHAPES = [(1025, 2)]
     SVD_COMPLEX64_SHAPES = [(3, 3)]
@@ -28,6 +39,44 @@ else:
     SVD_RANK2_BOUNDARY_SHAPES = [(1025, 2), (2, 1025)]
     SVD_COMPLEX64_SHAPES = [(3, 3), (2, 3, 3)]
     SVD_SOME_FALSE_SHAPES = [(3, 5), (5, 3), (4, 4)]
+
+
+@pytest.fixture(autouse=True)
+def _fp32_matmul_ieee():
+    # The reconstruction and orthonormality checks run torch matmuls on the
+    # device and the reconstruction is compared at atol=2e-3. On runners where
+    # cuBLAS TF32 is enabled globally (e.g. TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1)
+    # those matmuls carry ~1e-3 absolute error on a ~N(0,1) input, so a random
+    # draw crosses the tolerance (issue #10017: 1/128 elements, 2.09e-3 > 2e-3)
+    # while the SVD itself reconstructs at ~1e-6. Pin both precision APIs to
+    # ieee for the module and restore afterwards; mirrors
+    # tests/test_chain_matmul.py.
+    saved_precision = None
+    try:
+        saved_precision = torch.backends.cuda.matmul.fp32_precision
+    except (AttributeError, RuntimeError):
+        pass
+    saved_tf32 = None
+    try:
+        saved_tf32 = torch.backends.cuda.matmul.allow_tf32
+    except RuntimeError:
+        pass
+    try:
+        torch.backends.cuda.matmul.fp32_precision = "ieee"
+    except AttributeError:
+        pass
+    torch.backends.cuda.matmul.allow_tf32 = False
+    yield
+    if saved_precision is not None:
+        try:
+            torch.backends.cuda.matmul.fp32_precision = saved_precision
+        except RuntimeError:
+            pass
+    if saved_tf32 is not None:
+        try:
+            torch.backends.cuda.matmul.allow_tf32 = saved_tf32
+        except RuntimeError:
+            pass
 
 
 def _make_spectrum_input(shape, singular_values, seed=0):
@@ -49,7 +98,11 @@ def _make_spectrum_input(shape, singular_values, seed=0):
     return left @ sigma @ right.mH
 
 
-def _make_input(shape, dtype):
+def _make_input(shape, dtype, seed=0):
+    # Deterministic draws: a CI failure must be replayable from its test id
+    # alone, which an unseeded RNG does not allow (issue #10017). Mirrors the
+    # _make_spectrum_input(seed=...) convention above.
+    torch.manual_seed(seed)
     if dtype.is_complex:
         real = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
         imag = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
@@ -57,7 +110,24 @@ def _make_input(shape, dtype):
     return torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
 
+def _svd_reference_input(inp, dtype=None):
+    if flag_gems.vendor_name == "thead":
+        ref = inp.cpu()
+        return ref if dtype is None else ref.to(dtype)
+    return utils.to_reference(inp if dtype is None else inp.to(dtype), False)
+
+
+def _candidate_svd(inp, **kwargs):
+    result = flag_gems.svd(inp, **kwargs)
+    for output in result:
+        assert output.device == inp.device
+    return result
+
+
 def _reconstruct(u, s, v):
+    if flag_gems.vendor_name == "thead" and u.is_complex():
+        # PPU does not implement complex GEMM.
+        u, s, v = u.cpu(), s.cpu(), v.cpu()
     k = s.shape[-1]
     return u[..., :, :k] @ torch.diag_embed(s).to(u.dtype) @ v[..., :, :k].mH
 
@@ -76,6 +146,8 @@ def _assert_finite(*actuals):
 
 
 def _assert_orthonormal(actual, atol=2e-2):
+    if flag_gems.vendor_name == "thead" and actual.is_complex():
+        actual = actual.cpu()
     if actual.numel() == 0:
         return
     k = actual.shape[-1]
@@ -89,11 +161,10 @@ def _assert_orthonormal(actual, atol=2e-2):
 @pytest.mark.parametrize("shape", utils.SVD_FAST_SHAPES)
 def test_accuracy_svd_fast_float32(shape):
     inp = _make_input(shape, torch.float32)
-    ref_inp = utils.to_reference(inp, False)
+    ref_inp = _svd_reference_input(inp)
     ref_u, ref_s, ref_v = torch.svd(ref_inp, some=True, compute_uv=True)
 
-    with flag_gems.use_gems(include=["svd"]):
-        res_u, res_s, res_v = torch.svd(inp, some=True, compute_uv=True)
+    res_u, res_s, res_v = _candidate_svd(inp, some=True, compute_uv=True)
 
     _assert_same_shape(res_u, ref_u)
     _assert_same_shape(res_s, ref_s)
@@ -109,11 +180,10 @@ def test_accuracy_svd_fast_float32(shape):
 @pytest.mark.parametrize("shape", utils.SVD_RANK1_SHAPES)
 def test_accuracy_svd_rank1_float32(shape):
     inp = _make_input(shape, torch.float32)
-    ref_inp = utils.to_reference(inp, False)
+    ref_inp = _svd_reference_input(inp)
     ref_u, ref_s, ref_v = torch.svd(ref_inp, some=True, compute_uv=True)
 
-    with flag_gems.use_gems(include=["svd"]):
-        res_u, res_s, res_v = torch.svd(inp, some=True, compute_uv=True)
+    res_u, res_s, res_v = _candidate_svd(inp, some=True, compute_uv=True)
 
     _assert_same_shape(res_u, ref_u)
     _assert_same_shape(res_s, ref_s)
@@ -128,8 +198,7 @@ def test_accuracy_svd_rank1_float32(shape):
 def test_accuracy_svd_rank1_zero_basis(shape):
     inp = torch.zeros(shape, dtype=torch.float32, device=flag_gems.device)
 
-    with flag_gems.use_gems(include=["svd"]):
-        res_u, res_s, res_v = torch.svd(inp, some=True, compute_uv=True)
+    res_u, res_s, res_v = _candidate_svd(inp, some=True, compute_uv=True)
 
     expected_s = utils.to_reference(torch.zeros_like(res_s), False)
     utils.gems_assert_equal(res_s, expected_s)
@@ -149,11 +218,10 @@ def test_accuracy_svd_gram_ill_conditioned_orthonormal(shape):
     k = min(shape[-2:])
     singular_values = torch.logspace(0, -5, steps=k).tolist()
     inp = _make_spectrum_input(shape, singular_values, seed=7)
-    ref_inp = utils.to_reference(inp, False)
+    ref_inp = _svd_reference_input(inp)
     ref_u, ref_s, ref_v = torch.svd(ref_inp, some=True, compute_uv=True)
 
-    with flag_gems.use_gems(include=["svd"]):
-        res_u, res_s, res_v = torch.svd(inp, some=True, compute_uv=True)
+    res_u, res_s, res_v = _candidate_svd(inp, some=True, compute_uv=True)
 
     _assert_same_shape(res_u, ref_u)
     _assert_same_shape(res_s, ref_s)
@@ -172,11 +240,10 @@ def test_accuracy_svd_gram_zero_and_repeated_singular_values(case):
         inp = torch.zeros((17, 17), dtype=torch.float32, device=flag_gems.device)
     else:
         inp = _make_spectrum_input((17, 17), [4, 4, 2, 2, *([1] * 13)], seed=11)
-    ref_inp = utils.to_reference(inp, False)
+    ref_inp = _svd_reference_input(inp)
     ref_u, ref_s, ref_v = torch.svd(ref_inp, some=True, compute_uv=True)
 
-    with flag_gems.use_gems(include=["svd"]):
-        res_u, res_s, res_v = torch.svd(inp, some=True, compute_uv=True)
+    res_u, res_s, res_v = _candidate_svd(inp, some=True, compute_uv=True)
 
     _assert_same_shape(res_u, ref_u)
     _assert_same_shape(res_s, ref_s)
@@ -211,11 +278,10 @@ def test_accuracy_svd_tiny_rank_degenerate_inputs(case):
             ],
             dim=-2,
         )
-    ref_inp = utils.to_reference(inp, False)
+    ref_inp = _svd_reference_input(inp)
     ref_u, ref_s, ref_v = torch.svd(ref_inp, some=True, compute_uv=True)
 
-    with flag_gems.use_gems(include=["svd"]):
-        res_u, res_s, res_v = torch.svd(inp, some=True, compute_uv=True)
+    res_u, res_s, res_v = _candidate_svd(inp, some=True, compute_uv=True)
 
     _assert_finite(res_u, res_s, res_v)
     _assert_same_shape(res_u, ref_u)
@@ -245,11 +311,10 @@ def test_accuracy_svd_rank2_boundary_degenerate_inputs(shape, case):
             inp[0, :] = vec
             inp[1, :] = 0.0 if case == "rankdef" else small * 1.0e-4
 
-    ref_inp = utils.to_reference(inp, False)
+    ref_inp = _svd_reference_input(inp)
     ref_u, ref_s, ref_v = torch.svd(ref_inp, some=True, compute_uv=True)
 
-    with flag_gems.use_gems(include=["svd"]):
-        res_u, res_s, res_v = torch.svd(inp, some=True, compute_uv=True)
+    res_u, res_s, res_v = _candidate_svd(inp, some=True, compute_uv=True)
 
     _assert_finite(res_u, res_s, res_v)
     _assert_same_shape(res_u, ref_u)
@@ -267,11 +332,10 @@ def test_accuracy_svd_rank2_boundary_degenerate_inputs(shape, case):
 @pytest.mark.parametrize("some", [True, False])
 def test_accuracy_svd_fallback_modes(shape, some):
     inp = _make_input(shape, torch.float32)
-    ref_inp = utils.to_reference(inp, False)
+    ref_inp = _svd_reference_input(inp)
     ref_u, ref_s, ref_v = torch.svd(ref_inp, some=some, compute_uv=False)
 
-    with flag_gems.use_gems(include=["svd"]):
-        res_u, res_s, res_v = torch.svd(inp, some=some, compute_uv=False)
+    res_u, res_s, res_v = _candidate_svd(inp, some=some, compute_uv=False)
 
     _assert_same_shape(res_u, ref_u)
     _assert_same_shape(res_s, ref_s)
@@ -293,10 +357,9 @@ def test_accuracy_svd_non_contiguous_empty_and_complex():
     ]
 
     for inp in inputs:
-        ref_inp = utils.to_reference(inp, False)
+        ref_inp = _svd_reference_input(inp)
         ref_u, ref_s, ref_v = torch.svd(ref_inp)
-        with flag_gems.use_gems(include=["svd"]):
-            res_u, res_s, res_v = torch.svd(inp)
+        res_u, res_s, res_v = _candidate_svd(inp)
 
         _assert_same_shape(res_u, ref_u)
         _assert_same_shape(res_s, ref_s)
@@ -312,11 +375,10 @@ def test_accuracy_svd_non_contiguous_empty_and_complex():
 @pytest.mark.parametrize("shape", SVD_COMPLEX64_SHAPES)
 def test_accuracy_svd_complex64_reconstruction(shape):
     inp = _make_input(shape, torch.complex64)
-    ref_inp = utils.to_reference(inp, False)
+    ref_inp = _svd_reference_input(inp)
     ref_u, ref_s, ref_v = torch.svd(ref_inp, some=True, compute_uv=True)
 
-    with flag_gems.use_gems(include=["svd"]):
-        res_u, res_s, res_v = torch.svd(inp, some=True, compute_uv=True)
+    res_u, res_s, res_v = _candidate_svd(inp, some=True, compute_uv=True)
 
     _assert_same_shape(res_u, ref_u)
     _assert_same_shape(res_s, ref_s)
@@ -333,11 +395,10 @@ def test_accuracy_svd_low_precision_float32_route(dtype):
         pytest.skip("bfloat16 is not supported on this device")
 
     inp = _make_input((5, 3), dtype)
-    ref_inp = utils.to_reference(inp.to(torch.float32), False)
+    ref_inp = _svd_reference_input(inp, dtype=torch.float32)
     ref_u, ref_s, ref_v = torch.svd(ref_inp, some=True, compute_uv=True)
 
-    with flag_gems.use_gems(include=["svd"]):
-        res_u, res_s, res_v = torch.svd(inp, some=True, compute_uv=True)
+    res_u, res_s, res_v = _candidate_svd(inp, some=True, compute_uv=True)
 
     _assert_same_shape(res_u, ref_u)
     _assert_same_shape(res_s, ref_s)
@@ -358,11 +419,10 @@ def test_accuracy_svd_low_precision_float32_route(dtype):
 @pytest.mark.parametrize("shape", SVD_SOME_FALSE_SHAPES)
 def test_accuracy_svd_some_false_reconstruction(shape):
     inp = _make_input(shape, torch.float32)
-    ref_inp = utils.to_reference(inp, False)
+    ref_inp = _svd_reference_input(inp)
     ref_u, ref_s, ref_v = torch.svd(ref_inp, some=False, compute_uv=True)
 
-    with flag_gems.use_gems(include=["svd"]):
-        res_u, res_s, res_v = torch.svd(inp, some=False, compute_uv=True)
+    res_u, res_s, res_v = _candidate_svd(inp, some=False, compute_uv=True)
 
     _assert_same_shape(res_u, ref_u)
     _assert_same_shape(res_s, ref_s)

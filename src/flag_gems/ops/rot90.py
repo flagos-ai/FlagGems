@@ -60,60 +60,67 @@ def rot90_kernel_2d(
     m_minus_1 = M - 1
     n_minus_1 = N - 1
 
+    # Product of the dims after the rotation plane [D2 * D3 * ...] (1 for 2D input)
+    trailing = n_elements // (M * N)
+
     if k_norm == 0:
         # Identity case - output same shape as input [M, N, ...]
         stride_0 = n_elements // M
         out_dim0 = offsets // stride_0
         remainder = offsets % stride_0
-        out_dim1 = remainder % N
+        out_dim1 = remainder // trailing
+        trailing_offset = remainder % trailing
 
         in_dim0 = out_dim0
         in_dim1 = out_dim1
 
         stride_0_in = n_elements // M
-        in_offset = in_dim0 * stride_0_in + in_dim1 * (stride_0_in // N)
+        in_offset = in_dim0 * stride_0_in + in_dim1 * trailing + trailing_offset
 
     elif k_norm == 1:
         # 90° clockwise - output shape [N, M, ...]
         stride_0 = n_elements // N
         out_dim0 = offsets // stride_0
         remainder = offsets % stride_0
-        out_dim1 = remainder % M
+        out_dim1 = remainder // trailing
+        trailing_offset = remainder % trailing
 
         # out[i,j] = in[j, N-1-i] where i=out_dim0, j=out_dim1
         in_dim0 = out_dim1
         in_dim1 = n_minus_1 - out_dim0
 
         stride_0_in = n_elements // M
-        in_offset = in_dim0 * stride_0_in + in_dim1 * (stride_0_in // N)
+        in_offset = in_dim0 * stride_0_in + in_dim1 * trailing + trailing_offset
 
     elif k_norm == 2:
         # 180° - output same shape as input [M, N, ...]
         stride_0 = n_elements // M
         out_dim0 = offsets // stride_0
         remainder = offsets % stride_0
-        out_dim1 = remainder % N
+        out_dim1 = remainder // trailing
+        trailing_offset = remainder % trailing
 
         # out[i,j] = in[M-1-i, N-1-j]
         in_dim0 = m_minus_1 - out_dim0
         in_dim1 = n_minus_1 - out_dim1
 
         stride_0_in = n_elements // M
-        in_offset = in_dim0 * stride_0_in + in_dim1 * (stride_0_in // N)
+        in_offset = in_dim0 * stride_0_in + in_dim1 * trailing + trailing_offset
 
     else:  # k_norm == 3
         # 270° clockwise - output shape [N, M, ...]
         stride_0 = n_elements // N
         out_dim0 = offsets // stride_0
         remainder = offsets % stride_0
-        out_dim1 = remainder % M
+        out_dim1 = remainder // trailing
+        trailing_offset = remainder % trailing
 
         # out[i,j] = in[M-1-j, i]
         in_dim0 = m_minus_1 - out_dim1
         in_dim1 = out_dim0
 
         stride_0_in = n_elements // M
-        in_offset = in_dim0 * stride_0_in + in_dim1 * (stride_0_in // N)
+        in_offset = in_dim0 * stride_0_in + in_dim1 * trailing + trailing_offset
 
     x = tl.load(in_ptr + in_offset, mask=mask)
     tl.store(out_ptr + offsets, x, mask=mask)
@@ -160,6 +167,12 @@ def rot90(input, k=1, dims=[0, 1]):
         x = x.contiguous()
 
     dim0, dim1 = dims[0], dims[1]
+    # ATen accepts negative plane indices; the permute/inverse-permute bookkeeping
+    # below indexes lists directly, so normalize to non-negative first.
+    if dim0 < 0:
+        dim0 += x.ndim
+    if dim1 < 0:
+        dim1 += x.ndim
     M = x.shape[dim0]
     N = x.shape[dim1]
 
@@ -202,8 +215,18 @@ def rot90(input, k=1, dims=[0, 1]):
 
         # Transpose, rotate 2D plane, transpose back
         x_transposed = x.permute(perm)
-        out_transposed = torch.empty(out_shape, device=x.device, dtype=x.dtype)
-        rot90_2d(x_transposed, k, [0, 1], out_transposed)
+        # The rotate-on-[0,1] kernel works in permuted space, where the swap
+        # of the plane dims (k=1/3) lands on the first two axes. The scratch
+        # buffer must mirror that swapped shape, otherwise the reverse permute
+        # below reads a mismatched layout.
+        transposed_shape = [x.shape[d] for d in perm]
+        if k_norm == 1 or k_norm == 3:
+            transposed_shape[0], transposed_shape[1] = (
+                transposed_shape[1],
+                transposed_shape[0],
+            )
+        out_transposed = torch.empty(transposed_shape, device=x.device, dtype=x.dtype)
+        rot90_2d(x_transposed.contiguous(), k, [0, 1], out_transposed)
         out.copy_(out_transposed.permute(inverse_perm))
 
     return out

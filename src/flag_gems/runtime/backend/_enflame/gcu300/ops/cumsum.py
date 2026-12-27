@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.cumsum import cumsum_wrapper as generic_cumsum_wrapper
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import get_device_properties, libentry, libtuner
 
@@ -424,6 +425,34 @@ def scan_then_fan(inp, out, A, B, C, dtype):
 
 
 def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
+    # Preserve the native tuned floating scan only for its original metadata
+    # contract. Integer promotion, scalar axes, explicit conversion, resized or
+    # overlapping outputs use the shared validated scan and output contract.
+    if (
+        not inp.is_floating_point()
+        or not inp.ndim
+        or not isinstance(dim, int)
+        or not -inp.ndim <= dim < inp.ndim
+        or (dtype is not None and dtype != inp.dtype)
+        or (
+            out is not None
+            and (
+                out.dtype != inp.dtype
+                or out.device != inp.device
+                or out.shape != inp.shape
+                or (out is not inp and torch._C._is_alias_of(inp, out))
+            )
+        )
+    ):
+        return generic_cumsum_wrapper(inp, dim, dtype, out)
+    # The native high/low/mid kernels expect dense input and output, and
+    # the native singleton shortcut returns its input rather than out.
+    if (
+        inp.shape[dim] == 1
+        or not inp.is_contiguous()
+        or (out is not None and (not out.is_contiguous() or out is inp))
+    ):
+        return generic_cumsum_wrapper(inp, dim, dtype, out)
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     if inp.dtype == torch.bool:
         inp = inp.to(torch.int32)
@@ -433,6 +462,12 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
         inp = inp.to(torch.int32)
     if dtype == torch.int64:
         dtype = torch.int32
+    # Empty tensor: return early to avoid zero-size divisions in the
+    # dim paths below (issue #4602), matching torch.cumsum semantics.
+    if inp.numel() == 0:
+        if out is None:
+            out = torch.empty_like(inp, dtype=dtype)
+        return out
     # print("cumsum_wrapper dim:", dim)
     shape = inp.shape
     dim = dim % inp.ndim
@@ -498,12 +533,12 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
 
 
 def cumsum(inp, dim=1, *, dtype=None):
-    logger.debug("GEMS_ENFLAME CUMSUM")
+    logger.debug("GEMS_ENFLAME_GCU300 CUMSUM")
     return cumsum_wrapper(inp, dim, dtype)
 
 
 def cumsum_out(inp, dim=1, *, dtype=None, out):
-    logger.debug("GEMS_ENFLAME CUMSUM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU300 CUMSUM_OUT")
     return cumsum_wrapper(inp, dim, dtype, out)
 
 
@@ -658,7 +693,7 @@ GRID_Y_LIMIT = 255
 
 
 def normed_cumsum(inp, dim=-1):
-    logger.debug("GEMS_ENFLAME NORMED_CUMSUM")
+    logger.debug("GEMS_ENFLAME_GCU300 NORMED_CUMSUM")
     assert inp.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
     dim = dim % inp.ndim
     N = inp.numel()
