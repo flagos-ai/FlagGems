@@ -9,8 +9,9 @@ fp16/bf16 use fp32 math (opmath) and are rounded once on store.
 The operator is pure streaming (2 loads + 1 store per element, no reuse). Profiling
 showed the kernel already sustains ~588-601 GB/s at ~97% occupancy with the global
 LSU at 98%, i.e. it sits on the DRAM roofline, so the remaining lever is host
-dispatch cost: the launch geometry is a fixed byte-size-based choice and the grid
-is a precomputed tuple, with no per-call autotune key construction.
+dispatch cost: the launch geometry is a full-occupancy 16-warp / 4 B-per-lane
+choice and the grid is a precomputed tuple, with no per-call autotune key
+construction.
 """
 
 import logging
@@ -43,11 +44,22 @@ _CDT = {
     torch.float64: tl.float64,
 }
 
-# Byte-size threshold between the narrow and wide launch geometry, from measured
-# rounds: a ~32 MB output stream favours the narrower tile, larger streams the
-# wider one.
-_WIDE_NBYTES = 33554432
 _INT32_MAX = 2147483647
+
+# Launch geometry for a memory-bound elementwise stream on MR-V100: a full
+# 16-warp CTA (one warp per NR) issuing the narrowest 4 B/lane access, with the
+# tile halved down only when the stream is too small to fill one CTA.
+_WARP = 64
+_FLAT_WARPS = 16
+_LANE_BYTES = 4
+
+
+def _launch_shape(n, elem_size):
+    elems = max(1, _LANE_BYTES // elem_size)
+    warps = _FLAT_WARPS
+    while warps > 1 and _WARP * warps * elems > n:
+        warps //= 2
+    return _WARP * warps * elems, warps
 
 
 @triton.jit
@@ -205,12 +217,7 @@ def hardsigmoid_backward(grad_output, self):
         return out
 
     if a.is_contiguous() and x.is_contiguous():
-        if n * _ESZ[odt] > _WIDE_NBYTES:
-            block = 2048
-            warps = 8
-        else:
-            block = 1024
-            warps = 4
+        block, warps = _launch_shape(n, _ESZ[odt])
         _hsb_flat[((n + block - 1) // block,)](
             a,
             x,
@@ -230,10 +237,10 @@ def hardsigmoid_backward(grad_output, self):
                 % (r, _MAX_RANK)
             )
         pad = _MAX_RANK - r
-        gst = [0] * pad + list(a.stride())
-        xst = [0] * pad + list(x.stride())
-        dim = [1] * pad + list(shape)
-        block = 1024
+        gst = list(a.stride()) + [0] * pad
+        xst = list(x.stride()) + [0] * pad
+        dim = list(shape) + [1] * pad
+        block, warps = _launch_shape(n, _ESZ[odt])
         _hsb_strided[((n + block - 1) // block,)](
             a,
             x,
@@ -267,6 +274,6 @@ def hardsigmoid_backward(grad_output, self):
             _TL_DTYPE[odt],
             r,
             BLOCK=block,
-            num_warps=4,
+            num_warps=warps,
         )
     return out
