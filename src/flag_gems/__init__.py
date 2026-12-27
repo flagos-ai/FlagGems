@@ -98,6 +98,7 @@ def torch_has_aten_overload(operator, overload):
 
 if vendor_name in ("nvidia", "mthreads"):
     from flag_gems.ops.quantile_pt2 import quantile_autograd as _quantile_autograd
+    from flag_gems.pt2 import topk as _topk_pt2  # noqa: F401
 
     _quantile_dispatch = ((f"Autograd{backend_info.dispatch_key}", _quantile_autograd),)
     _quantile_config = (
