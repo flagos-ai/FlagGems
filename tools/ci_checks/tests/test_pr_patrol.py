@@ -795,7 +795,6 @@ def test_unrelated_or_started_runs_are_never_approved(patrol, monkeypatch, chang
     [
         {"state": "closed"},
         {"draft": True},
-        {"author_association": "CONTRIBUTOR"},
         {"head": {"sha": "new", "repo": {"full_name": "contributor/fork"}}},
         {"head": {"sha": "abc", "repo": None}},
     ],
@@ -824,9 +823,20 @@ def test_action_required_after_jobs_ran_is_not_initial_approval(patrol, monkeypa
     assert request.call_count == 2
 
 
-@pytest.mark.parametrize("association", ["MEMBER", "CONTRIBUTOR", "NONE"])
-def test_no_ci_results_does_not_enable_auto_approval(patrol, monkeypatch, association):
-    request = Mock()
+@pytest.mark.parametrize(
+    "association", ["MEMBER", "CONTRIBUTOR", "NONE", "FIRST_TIME_CONTRIBUTOR"]
+)
+def test_pending_approval_does_not_depend_on_author_association(
+    patrol, monkeypatch, association
+):
+    request = Mock(
+        side_effect=[
+            {"workflow_runs": [waiting_run()]},
+            {"total_count": 0},
+            current_pr(author_association=association),
+            {},
+        ]
+    )
     monkeypatch.setattr(patrol, "github_request", request)
     assert (
         patrol.approve_pending_ci(
@@ -835,6 +845,18 @@ def test_no_ci_results_does_not_enable_auto_approval(patrol, monkeypatch, associ
             {**approval_pr(), "authorAssociation": association},
             "token",
             False,
+        )
+        == 1
+    )
+    assert request.call_args.args[0] == "POST"
+
+
+def test_draft_skips_approval_lookup(patrol, monkeypatch):
+    request = Mock()
+    monkeypatch.setattr(patrol, "github_request", request)
+    assert (
+        patrol.approve_pending_ci(
+            "owner", "repo", {**approval_pr(), "isDraft": True}, "token", False
         )
         == 0
     )
@@ -912,7 +934,7 @@ def test_run_query_paginates_and_keeps_filters(patrol, monkeypatch):
     assert request.call_args_list[1].args[1].endswith("page=2")
 
 
-def test_main_auto_approval_is_limited_to_first_time_category(
+def test_main_auto_approval_is_independent_of_status_category(
     patrol, monkeypatch, capsys
 ):
     prs = [{"number": 1}, {"number": 2}]
@@ -944,8 +966,10 @@ def test_main_auto_approval_is_limited_to_first_time_category(
     approve = Mock(return_value=2)
     monkeypatch.setattr(patrol, "approve_pending_ci", approve)
     assert patrol.main() == 0
-    approve.assert_called_once_with("owner", "repo", prs[0], "token", True)
-    assert "CI runs approved (planned): 2" in capsys.readouterr().out
+    assert approve.call_args_list == [
+        (("owner", "repo", pr, "token", True),) for pr in prs
+    ]
+    assert "CI runs approved (planned): 4" in capsys.readouterr().out
 
 
 def test_workflow_enables_first_time_approval_and_action_permission():
@@ -1166,46 +1190,47 @@ def test_activity_history_fully_paginates_even_after_finding_human(patrol, monke
     ]
 
 
-def test_activity_label_updates_preserve_primary_status_and_other_labels(
+def test_stale_replaces_other_status_and_migrates_old_activity_label(
     patrol, monkeypatch
 ):
     pr = {
         "number": 12,
         "labels": {
-            "nodes": [{"name": "status/needs-rebase"}, {"name": "backend/ascend"}]
+            "nodes": [
+                {"name": "status/needs-rebase"},
+                {"name": "activity/stale"},
+                {"name": "vendor/Ascend"},
+            ]
         },
     }
     request = Mock(return_value={})
     monkeypatch.setattr(patrol, "github_request", request)
-    assert patrol.sync_pr_labels(
-        "owner",
-        "repo",
-        pr,
-        "activity/stale",
-        "token",
-        False,
-        set(patrol.ACTIVITY_LABELS),
-    )
-    request.assert_called_once_with(
-        "POST",
-        "https://api.github.com/repos/owner/repo/issues/12/labels",
-        "token",
-        {"labels": ["activity/stale"]},
-    )
-    request.reset_mock()
-    pr["labels"]["nodes"].append({"name": "activity/stale"})
-    assert patrol.sync_pr_labels(
-        "owner", "repo", pr, None, "token", False, set(patrol.ACTIVITY_LABELS)
-    )
-    request.assert_called_once_with(
-        "DELETE",
-        "https://api.github.com/repos/owner/repo/issues/12/labels/activity%2Fstale",
-        "token",
-    )
+    assert patrol.sync_pr_labels("owner", "repo", pr, "status/stale", "token", False)
+    assert request.call_args_list[0].args[3] == {"labels": ["status/stale"]}
+    removed = {
+        c.args[1].rsplit("/", 1)[-1]
+        for c in request.call_args_list
+        if c.args[0] == "DELETE"
+    }
+    assert removed == {"status%2Fneeds-rebase", "activity%2Fstale"}
 
 
-def test_main_counts_stale_independently_of_draft_and_conflicts(
-    patrol, monkeypatch, capsys
+@pytest.mark.parametrize(
+    "first_label,stale_count",
+    [
+        ("status/draft", 0),
+        ("status/ci-failed", 0),
+        ("status/changes-requested", 0),
+        ("status/needs-info", 0),
+        ("status/needs-cla", 0),
+        ("status/no-ci-results", 0),
+        ("status/needs-review", 1),
+        ("status/needs-rereview", 1),
+        ("status/ready-to-merge", 1),
+    ],
+)
+def test_main_stale_only_after_lifecycle_decision(
+    patrol, monkeypatch, capsys, first_label, stale_count
 ):
     from datetime import datetime, timedelta, timezone
 
@@ -1224,9 +1249,9 @@ def test_main_counts_stale_independently_of_draft_and_conflicts(
         "fetch_last_human_activity",
         Mock(
             side_effect=[
-                now - timedelta(days=91),
-                now - timedelta(days=90),
-                now - timedelta(days=89),
+                now - timedelta(days=61),
+                now - timedelta(days=60),
+                now - timedelta(days=59),
             ]
         ),
     )
@@ -1235,28 +1260,44 @@ def test_main_counts_stale_independently_of_draft_and_conflicts(
         "classify_pr",
         Mock(
             side_effect=[
-                ("status/draft", "draft", []),
+                (first_label, "first", []),
                 ("status/needs-rebase", "conflict", []),
                 ("status/needs-review", "review", []),
             ]
         ),
+    )
+    monkeypatch.setattr(
+        patrol,
+        "apply_inactivity_lifecycle",
+        Mock(
+            side_effect=[
+                ("status/stale" if stale_count else first_label, "first", False),
+                ("status/needs-rebase", "conflict", False),
+                ("status/needs-review", "review", False),
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        "sys.argv", ["pr_patrol", "--repo", "owner/repo", "--dry-run", "--inactivity"]
     )
     sync = Mock(return_value=False)
     monkeypatch.setattr(patrol, "sync_pr_labels", sync)
     summary = Mock()
     monkeypatch.setattr(patrol, "write_step_summary", summary)
     assert patrol.main() == 0
-    activity_calls = [c for c in sync.call_args_list if len(c.args) == 7]
-    assert [c.args[3] for c in activity_calls] == [
-        "activity/stale",
-        "activity/stale",
-        None,
+    assert [c.args[3] for c in sync.call_args_list] == [
+        "status/stale" if stale_count else first_label,
+        "status/needs-rebase",
+        "status/needs-review",
     ]
     assert (
-        "**No human activity for at least 90 days**: **2**" in summary.call_args.args[0]
+        "**Stale PRs awaiting activity**: "
+        f"**{stale_count}**" in summary.call_args.args[0]
     )
-    assert "status/stale" not in summary.call_args.args[0]
-    assert "url/1" in summary.call_args.args[0] and "url/2" in summary.call_args.args[0]
+    assert f"| `status/stale` | {stale_count} |" in summary.call_args.args[0]
+    assert "| `status/needs-rebase` | 1 |" in summary.call_args.args[0]
+    assert ("url/1" in summary.call_args.args[0]) == bool(stale_count)
+    assert "url/2" not in summary.call_args.args[0]
 
 
 @pytest.mark.parametrize(
@@ -1282,3 +1323,549 @@ def test_manual_metadata_actions_count_but_bot_actions_do_not(patrol, kind):
         patrol.last_human_activity(pr, [human, bot]).isoformat()
         == "2026-02-01T00:00:00+00:00"
     )
+
+
+@pytest.mark.parametrize("ascend", [True, False])
+@pytest.mark.parametrize("kind", ["CheckRun", "StatusContext"])
+def test_ascend_failure_depends_on_vendor_label(patrol, ascend, kind):
+    name = "backend-tests / ascend-cann900 / test"
+    check = {
+        "__typename": kind,
+        "name": name,
+        "context": name,
+        "status": "COMPLETED",
+        "conclusion": "FAILURE",
+        "state": "FAILURE",
+    }
+    pr = classification_pr(
+        [check], labels={"nodes": [{"name": "vendor/Ascend"}] if ascend else []}
+    )
+    state, _, failures = patrol.summarize_checks(pr)
+    assert state == ("failed" if ascend else "ok")
+    assert bool(failures) is ascend
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "rule-check-required",
+        "backend-tests / metax / test",
+        "backend-tests / ascend-cann900 / setup",
+        "backend-tests / ascend-cann900 / test-extra",
+    ],
+)
+def test_ascend_exception_never_hides_other_checks(patrol, name):
+    pr = classification_pr(
+        [
+            {
+                "__typename": "CheckRun",
+                "name": name,
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+            }
+        ]
+    )
+    assert patrol.summarize_checks(pr)[0] == "failed"
+
+
+def test_ignored_ascend_failure_allows_review_but_preserves_other_failures(patrol):
+    from datetime import datetime, timezone
+
+    checks = [
+        {
+            "__typename": "CheckRun",
+            "name": "rule-check-required",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+        },
+        {
+            "__typename": "CheckRun",
+            "name": "backend-tests / ascend-cann900 / test",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+        },
+    ]
+    pr = classification_pr(checks, createdAt="2026-01-01T00:00:00Z")
+    assert (
+        patrol.classify_pr(pr, datetime.now(timezone.utc))[0] == "status/needs-review"
+    )
+    checks.append(
+        {
+            "__typename": "CheckRun",
+            "name": "other-tests",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+        }
+    )
+    assert (
+        patrol.classify_pr(classification_pr(checks), datetime.now(timezone.utc))[0]
+        == "status/ci-failed"
+    )
+
+
+@pytest.mark.parametrize("labels", [[], [{"name": "vendor/Enflame"}]])
+@pytest.mark.parametrize(
+    "kind,result",
+    [
+        ("CheckRun", result)
+        for result in ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED")
+    ]
+    + [("StatusContext", result) for result in ("FAILURE", "ERROR")],
+)
+def test_enflame_failure_is_ignored_regardless_of_label(patrol, labels, kind, result):
+    check = {
+        "__typename": kind,
+        "name": "backend-tests / enflame-tops1929 / test",
+        "context": "backend-tests / enflame-tops1929 / test",
+        "status": "COMPLETED",
+        "conclusion": result,
+        "state": result,
+    }
+    pr = classification_pr([check], labels={"nodes": labels})
+    assert patrol.summarize_checks(pr) == ("ok", "MISSING", [])
+    other = {**check, "name": "other-test", "context": "other-test"}
+    pr = classification_pr([check, other], labels={"nodes": labels})
+    assert patrol.summarize_checks(pr)[2] == [f"other-test ({result})"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "backend-tests / enflame-tops1929 / setup",
+        "backend-tests / enflame-tops1929 / test-extra",
+        "backend-tests / enflame-tops1930 / test",
+    ],
+)
+def test_enflame_failure_exception_matches_exact_name(patrol, name):
+    check = {"__typename": "CheckRun", "name": name, "conclusion": "FAILURE"}
+    assert patrol.summarize_checks(classification_pr([check]))[0] == "failed"
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("initial", "status/needs-review"),
+        ("commented", "status/needs-rereview"),
+        ("unanswered", "status/changes-requested"),
+        ("replied", "status/needs-rereview"),
+        ("resolved", "status/needs-rereview"),
+        ("updated", "status/needs-rereview"),
+        ("reviewer-followup", "status/changes-requested"),
+        ("bot-reply", "status/changes-requested"),
+        ("partial-reply", "status/changes-requested"),
+        ("truncated", "status/changes-requested"),
+        ("formal-request", "status/changes-requested"),
+        ("formal-replied", "status/needs-rereview"),
+        ("formal-resolved", "status/needs-rereview"),
+        ("formal-updated", "status/needs-rereview"),
+    ],
+)
+def test_review_followup_classification(patrol, case, expected):
+    from datetime import datetime, timezone
+
+    def comment(login, day, kind="User"):
+        return {
+            "author": {"login": login, "__typename": kind},
+            "createdAt": f"2026-12-{day:02}T00:00:00Z",
+        }
+
+    pr = classification_pr(
+        [
+            {
+                "__typename": "CheckRun",
+                "name": "rule-check-required",
+                "conclusion": "SUCCESS",
+            }
+        ],
+        createdAt="2026-01-01T00:00:00Z",
+        author={"login": "author"},
+    )
+    review = {
+        "state": "COMMENTED",
+        "submittedAt": "2026-12-01T00:00:00Z",
+        "author": {"login": "reviewer", "__typename": "User"},
+    }
+    thread = {"isResolved": False, "comments": {"nodes": [comment("reviewer", 1)]}}
+    if case != "initial":
+        pr["latestReviews"] = {"nodes": [review]}
+    if case not in ("initial", "commented", "formal-request", "formal-updated"):
+        pr["reviewThreads"] = {"nodes": [thread]}
+    if case in ("replied", "reviewer-followup", "partial-reply", "formal-replied"):
+        thread["comments"]["nodes"].append(comment("author", 2))
+    if case == "reviewer-followup":
+        thread["comments"]["nodes"].append(comment("reviewer", 3))
+    if case == "bot-reply":
+        thread["comments"]["nodes"].append(comment("author", 2, "Bot"))
+    if case in ("resolved", "formal-resolved"):
+        thread["isResolved"] = True
+    if case in ("updated", "formal-updated"):
+        pr["commits"]["nodes"][0]["commit"].update(
+            {
+                "committedDate": "2026-12-02T00:00:00Z",
+                "author": {"user": {"login": "author"}},
+            }
+        )
+    if case == "partial-reply":
+        pr["reviewThreads"]["nodes"].append(
+            {"isResolved": False, "comments": {"nodes": [comment("reviewer", 1)]}}
+        )
+    if case == "truncated":
+        pr["reviewThreads"]["pageInfo"] = {"hasNextPage": True}
+        thread["comments"]["nodes"].append(comment("author", 2))
+    if case.startswith("formal-"):
+        pr["reviewDecision"] = "CHANGES_REQUESTED"
+        review["state"] = "CHANGES_REQUESTED"
+    assert patrol.classify_pr(pr, datetime.now(timezone.utc))[0] == expected
+    if expected == "status/needs-rereview":
+        pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"][
+            "nodes"
+        ].append({"__typename": "CheckRun", "name": "other", "conclusion": "FAILURE"})
+        assert (
+            patrol.classify_pr(pr, datetime.now(timezone.utc))[0] == "status/ci-failed"
+        )
+
+
+def test_stale_and_rereview_are_visible_in_dashboard_table(patrol):
+    from collections import Counter
+
+    summary = patrol.build_summary_markdown(
+        "owner/repo",
+        3,
+        0,
+        Counter({"status/needs-rereview": 2, "status/stale": 1}),
+        [],
+        "now",
+    )
+    assert "| `status/needs-rereview` | 2 |" in summary
+    assert "| `status/stale` | 1 |" in summary
+    assert "Stale PRs are excluded from every other status category" in summary
+
+
+@pytest.mark.parametrize(
+    "kind,result",
+    [
+        ("CheckRun", "FAILURE"),
+        ("CheckRun", "ACTION_REQUIRED"),
+        ("StatusContext", "ERROR"),
+    ],
+)
+def test_unittest_required_is_fully_ignored(patrol, kind, result):
+    check = {
+        "__typename": kind,
+        "name": "unittest-required",
+        "context": "unittest-required",
+        "conclusion": result,
+        "state": result,
+    }
+    assert patrol.summarize_checks(classification_pr([check])) == (
+        "none",
+        "MISSING",
+        [],
+    )
+    other = {**check, "name": "other", "context": "other"}
+    assert patrol.summarize_checks(classification_pr([check, other]))[2] == [
+        f"other ({result})"
+    ]
+
+
+@pytest.mark.parametrize("conclusion", ["CANCELLED", "STARTUP_FAILURE"])
+def test_ci_infra_conclusions_are_classified_for_maintainer_triage(patrol, conclusion):
+    from datetime import datetime, timezone
+
+    check = {
+        "__typename": "CheckRun",
+        "name": "backend-tests / nvidia / test",
+        "status": "COMPLETED",
+        "conclusion": conclusion,
+    }
+    pr = classification_pr([check])
+    label, _, failures = patrol.classify_pr(pr, datetime.now(timezone.utc))
+    assert label == "status/ci-infra"
+    assert failures == [f"backend-tests / nvidia / test ({conclusion})"]
+    assert patrol.summarize_checks(pr) == ("failed", "MISSING", failures)
+
+
+@pytest.mark.parametrize("conclusion", ["TIMED_OUT", "ACTION_REQUIRED"])
+def test_timeout_and_approval_are_not_ci_infra(patrol, conclusion):
+    from datetime import datetime, timezone
+
+    check = {
+        "__typename": "CheckRun",
+        "name": "backend-tests / nvidia / test",
+        "status": "COMPLETED",
+        "conclusion": conclusion,
+    }
+    label, _, failures = patrol.classify_pr(
+        classification_pr([check]), datetime.now(timezone.utc)
+    )
+    assert label == "status/ci-failed"
+    assert failures == [f"backend-tests / nvidia / test ({conclusion})"]
+
+
+def test_only_pr_author_can_request_ci_infra(patrol):
+    comments = [
+        {"user": {"login": "reviewer"}, "body": "@github-actions ci-infra"},
+        {"user": {"login": "author"}, "body": "unrelated"},
+    ]
+    assert not patrol.author_requested_ci_infra(comments, "author")
+    comments.append(
+        {"user": {"login": "author"}, "body": "@GitHub-Actions   CI-INFRA please"}
+    )
+    assert patrol.author_requested_ci_infra(comments, "author")
+
+
+def lifecycle_comment(
+    patrol,
+    activity,
+    started,
+    stage="stale",
+    label="status/needs-info",
+    login="github-actions[bot]",
+):
+    import json
+
+    return {
+        "user": {"login": login},
+        "created_at": started.isoformat(),
+        "body": patrol.LIFECYCLE_MARKER
+        + json.dumps({"activity": activity.isoformat(), "label": label, "stage": stage})
+        + " -->",
+    }
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "status/draft",
+        "status/needs-cla",
+        "status/needs-rebase",
+        "status/changes-requested",
+        "status/ci-failed",
+        "status/needs-info",
+        "status/needs-review",
+        "status/needs-rereview",
+        "status/ready-to-merge",
+        "status/no-ci-results",
+        "status/first-time-contributor",
+    ],
+)
+@pytest.mark.parametrize("days", [59, 60, 200])
+def test_lifecycle_first_notice_never_closes_old_prs(patrol, monkeypatch, label, days):
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    activity = now - timedelta(days=days)
+    monkeypatch.setattr(patrol, "api_pages", Mock(return_value=iter([])))
+    request = Mock()
+    monkeypatch.setattr(patrol, "github_request", request)
+    result, _, closed = patrol.apply_inactivity_lifecycle(
+        "o", "r", {"number": 1}, label, "reason", activity, now, "token", False
+    )
+    assert not closed
+    assert result == (
+        "status/stale" if label in patrol.REVIEW_STATUSES and days >= 60 else label
+    )
+    expected_notice = (
+        label in patrol.PROBLEM_STATUSES
+        or label in patrol.REVIEW_STATUSES
+        and days >= 60
+    )
+    assert request.call_count == int(expected_notice)
+    if expected_notice:
+        assert request.call_args.args[0] == "POST"
+
+
+@pytest.mark.parametrize("days,stale", [(29, False), (30, True), (90, True)])
+@pytest.mark.parametrize(
+    "label", ["status/draft", "status/needs-info", "status/ci-failed"]
+)
+def test_problem_notice_transitions_only_after_30_days(
+    patrol, monkeypatch, days, stale, label
+):
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    started = now - timedelta(days=days)
+    activity = started - timedelta(days=1)
+    notice = lifecycle_comment(patrol, activity, started, "reminder", label)
+    monkeypatch.setattr(patrol, "api_pages", Mock(return_value=iter([notice])))
+    request = Mock()
+    monkeypatch.setattr(patrol, "github_request", request)
+    result, _, closed = patrol.apply_inactivity_lifecycle(
+        "o", "r", {"number": 1}, label, "reason", activity, now, "token", False
+    )
+    assert not closed
+    assert result == ("status/stale" if stale else label)
+    assert request.call_count == int(stale)
+
+
+@pytest.mark.parametrize("change", ["none", "human", "head", "closed"])
+@pytest.mark.parametrize("days", [29, 30])
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_stale_closure_rechecks_activity_and_head(
+    patrol, monkeypatch, change, days, dry_run
+):
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    started = now - timedelta(days=days)
+    activity = started - timedelta(days=60)
+    notice = lifecycle_comment(patrol, activity, started)
+    monkeypatch.setattr(patrol, "api_pages", Mock(return_value=iter([notice])))
+    fresh = {
+        "state": "CLOSED" if change == "closed" else "OPEN",
+        "headRefOid": "new" if change == "head" else "sha",
+    }
+    query = Mock(return_value={"repository": {"pullRequest": fresh}})
+    monkeypatch.setattr(patrol, "graphql_query", query)
+    monkeypatch.setattr(
+        patrol,
+        "fetch_last_human_activity",
+        Mock(return_value=now if change == "human" else activity),
+    )
+    request = Mock()
+    monkeypatch.setattr(patrol, "github_request", request)
+    _, _, closed = patrol.apply_inactivity_lifecycle(
+        "o",
+        "r",
+        {"number": 1, "headRefOid": "sha"},
+        "status/needs-info",
+        "r",
+        activity,
+        now,
+        "t",
+        dry_run,
+    )
+    should_close = days == 30 and change == "none" and not dry_run
+    assert closed == should_close
+    assert request.call_count == int(should_close)
+    if should_close:
+        assert request.call_args.args == (
+            "PATCH",
+            "https://api.github.com/repos/o/r/pulls/1",
+            "t",
+            {"state": "closed"},
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid", ["human-author", "old-activity", "malformed", "changed-category"]
+)
+def test_invalid_or_outdated_reminders_restart_clock(patrol, monkeypatch, invalid):
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    activity = now - timedelta(days=90)
+    notice = lifecycle_comment(patrol, activity, now - timedelta(days=40), "reminder")
+    if invalid == "human-author":
+        notice["user"]["login"] = "contributor"
+    elif invalid == "old-activity":
+        activity += timedelta(days=80)
+    elif invalid == "changed-category":
+        notice = lifecycle_comment(
+            patrol, activity, now - timedelta(days=40), "reminder", "status/draft"
+        )
+    else:
+        notice["body"] = patrol.LIFECYCLE_MARKER + "invalid -->"
+    monkeypatch.setattr(patrol, "api_pages", Mock(return_value=iter([notice])))
+    request = Mock()
+    monkeypatch.setattr(patrol, "github_request", request)
+    result, _, closed = patrol.apply_inactivity_lifecycle(
+        "o", "r", {"number": 1}, "status/needs-info", "r", activity, now, "t", False
+    )
+    assert result == "status/needs-info" and not closed
+    assert request.call_args.args[0] == "POST"
+
+
+def test_recent_human_activity_cancels_stale_warning(patrol, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    activity = now - timedelta(days=1)
+    notice = lifecycle_comment(
+        patrol, activity - timedelta(days=90), now - timedelta(days=40)
+    )
+    monkeypatch.setattr(patrol, "api_pages", Mock(return_value=iter([notice])))
+    request = Mock()
+    monkeypatch.setattr(patrol, "github_request", request)
+    result = patrol.apply_inactivity_lifecycle(
+        "o", "r", {"number": 1}, "status/needs-review", "r", activity, now, "t", False
+    )
+    assert result == ("status/needs-review", "r", False)
+    request.assert_not_called()
+
+
+def test_complete_comment_connection_avoids_extra_rest_calls(patrol, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    activity = now - timedelta(days=90)
+    notice = lifecycle_comment(patrol, activity, now - timedelta(days=10))
+    pr = {
+        "number": 1,
+        "comments": {
+            "pageInfo": {"hasPreviousPage": False},
+            "nodes": [
+                {
+                    "body": notice["body"],
+                    "createdAt": notice["created_at"],
+                    "author": {"login": "github-actions"},
+                }
+            ],
+        },
+    }
+    pages = Mock()
+    monkeypatch.setattr(patrol, "api_pages", pages)
+    request = Mock()
+    monkeypatch.setattr(patrol, "github_request", request)
+    result = patrol.apply_inactivity_lifecycle(
+        "o", "r", pr, "status/needs-info", "r", activity, now, "t", False
+    )
+    assert result[0] == "status/stale" and not result[2]
+    pages.assert_not_called()
+    request.assert_not_called()
+
+
+def test_main_excludes_closed_prs_from_dashboard_and_skips_other_writes(
+    patrol, monkeypatch
+):
+    from datetime import datetime, timezone
+
+    monkeypatch.setenv("GITHUB_TOKEN", "token")
+    monkeypatch.setattr(
+        "sys.argv",
+        ["patrol", "--repo", "o/r", "--inactivity", "--comment", "--approve-ci"],
+    )
+    monkeypatch.setattr(patrol, "ensure_labels", Mock())
+    monkeypatch.setattr(patrol, "fetch_open_prs", Mock(return_value=[{"number": 1}]))
+    monkeypatch.setattr(
+        patrol,
+        "fetch_last_human_activity",
+        Mock(return_value=datetime.now(timezone.utc)),
+    )
+    monkeypatch.setattr(
+        patrol, "classify_pr", Mock(return_value=("status/needs-review", "r", []))
+    )
+    monkeypatch.setattr(
+        patrol,
+        "apply_inactivity_lifecycle",
+        Mock(return_value=("status/stale", "closed", True)),
+    )
+    writes = [Mock() for _ in range(3)]
+    for name, mock in zip(
+        ("sync_pr_labels", "upsert_status_comment", "approve_pending_ci"), writes
+    ):
+        monkeypatch.setattr(patrol, name, mock)
+    summary = Mock()
+    monkeypatch.setattr(patrol, "write_step_summary", summary)
+    monkeypatch.setattr(patrol, "send_feishu_summary", Mock())
+    assert patrol.main() == 0
+    assert "**Total open PRs**: **0**" in summary.call_args.args[0]
+    for mock in writes:
+        mock.assert_not_called()
+
+
+def test_workflow_enables_inactivity_with_dry_run_support():
+    workflow = (ROOT / ".github/workflows/pr-patrol.yaml").read_text()
+    assert "--inactivity" in workflow
+    assert "--dry-run" in workflow
