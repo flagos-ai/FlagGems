@@ -24,6 +24,7 @@ import triton.language as tl
 from flag_gems.ops.index_put import (
     VendorIndexPutImplBackwardFunction,
     _check_index_put_write_operands,
+    _finish_index_put,
     _index_put_common_forward,
     _index_put_inplace_checked,
     _index_put_needs_autograd,
@@ -585,22 +586,13 @@ def _ordered_row_add(inp, rows, prepared):
 
 
 def _narrow_row_accumulate(inp, indices, values, *, inplace=False):
-    from flag_gems import copy_
-
     _, axes, tensors, prepared = _prepare(inp, indices, values, accumulate=True)
     assert axes == (0,)
     rows = _normalized_rows(inp, tensors[0])
     _check_index_put_bounds(rows, inp.size(0))
     prepared = prepared.reshape((rows.numel(), *inp.shape[1:])).float()
     result = _ordered_row_add(inp, rows, prepared)
-    if inplace:
-        return copy_(inp, result)
-    if result.stride() == inp.stride():
-        return result
-    out = torch.empty_like(inp, memory_format=torch.preserve_format)
-    if out.stride() == result.stride():
-        return result
-    return copy_(out, result)
+    return _finish_index_put(inp, result, inplace=inplace)
 
 
 def _narrow_row_overwrite(inp, indices, values, accumulate):
@@ -840,7 +832,7 @@ def _dense_scalar_axes(inp, indices, values, accumulate):
 def _dense_scalar_axes_update(
     inp, indices, values, axes, *, accumulate=False, inplace=False
 ):
-    from flag_gems import add, any_dim, arange, copy_, eq, logical_and, where_self
+    from flag_gems import add, any_dim, arange, eq, logical_and, where_self
 
     _, normalized_axes, tensors, prepared = _prepare(inp, indices, values, accumulate)
     assert normalized_axes == axes
@@ -876,12 +868,7 @@ def _dense_scalar_axes_update(
     else:
         condition = any_dim(predicate, dim=0).expand(inp.shape).contiguous()
         result = where_self(condition, scalar, inp)
-    if inplace:
-        return copy_(inp, result)
-    if result.stride() == inp.stride():
-        return result
-    out = torch.empty_like(inp, memory_format=torch.preserve_format)
-    return copy_(out, result)
+    return _finish_index_put(inp, result, inplace=inplace)
 
 
 def _axis_index_put(inp, indices, values, axis, *, accumulate=False, inplace=False):

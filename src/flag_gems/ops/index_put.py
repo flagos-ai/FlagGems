@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.clone import _allocate_preserve_format
 from flag_gems.ops.cumsum import cumsum
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.indexing_kernels import (
@@ -394,7 +395,9 @@ def _index_put_common_forward(inp, indices, values, accumulate):
         if masked is not None:
             return masked
     view, axes, tensors, values = _prepare(inp, indices, values, accumulate)
-    out = clone_strided(inp)
+    # ATen clones with Preserve before the write. In particular, a dense
+    # transpose needs its exact strides even if empty_like would pack it.
+    out = copy_strided(inp, _allocate_preserve_format(inp))
     # normalize_indices only adds singleton axes for scalar boolean indices.
     # Recreate that view on the cloned destination, whose strides may differ
     # from an expanded source. The normalized indices/values are reused.
@@ -566,7 +569,7 @@ def _scalar_mask_index_put(inp, indices, values, accumulate, *, inplace):
             )
         )
 
-    from flag_gems import add, copy_, where_self
+    from flag_gems import add, where_self
 
     # Materialize the mask in logical order to avoid zero-stride/narrow
     # predicate loads in the vendor pointwise path. The scalar stays on chip.
@@ -575,12 +578,20 @@ def _scalar_mask_index_put(inp, indices, values, accumulate, *, inplace):
     data = inp.contiguous()
     update = add(data, values) if accumulate else values
     result = where_self(condition, update, data)
+    return _finish_index_put(inp, result, inplace=inplace)
+
+
+def _finish_index_put(inp, result, *, inplace):
+    """Return a freshly computed result with the same layout as a clone."""
+    from flag_gems import copy_
+
     if inplace:
         return copy_(inp, result)
     if result.stride() == inp.stride():
         return result
-    # Match the ordinary out-of-place clone's preserve_format contract.
-    out = torch.empty_like(inp, memory_format=torch.preserve_format)
+    out = _allocate_preserve_format(inp)
+    if out.stride() == result.stride():
+        return result
     return copy_(out, result)
 
 

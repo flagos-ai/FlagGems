@@ -20,7 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.index_put import _normalized_rows, _prepare
+from flag_gems.ops.index_put import _finish_index_put, _normalized_rows, _prepare
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.indexing_kernels import launch_index, selection_layout
 
@@ -79,7 +79,7 @@ def _last_update_kernel(
 
 
 def mixed_overwrite(inp, indices, values, *, inplace=False):
-    from flag_gems import add, copy_, mul, where_self
+    from flag_gems import add, mul, where_self
 
     from .index_put import _check_index_put_bounds
 
@@ -120,9 +120,4 @@ def mixed_overwrite(inp, indices, values, *, inplace=False):
     result = where_self(touched[:, None], selected, original)
     inverse = tuple(order.index(axis) for axis in range(inp.ndim))
     result = result.view(tuple(inp.size(axis) for axis in order)).permute(inverse)
-    if inplace:
-        return copy_(inp, result)
-    if result.stride() == inp.stride():
-        return result
-    out = torch.empty_like(inp, memory_format=torch.preserve_format)
-    return copy_(out, result)
+    return _finish_index_put(inp, result, inplace=inplace)

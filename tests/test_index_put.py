@@ -2061,21 +2061,38 @@ def test_index_put_zero_extent_prefix_mask(dtype):
 @pytest.mark.index_put_
 @pytest.mark.index_put_impl_
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
-def test_index_put_two_row_updates_preserve_precision_and_layout(dtype):
+@pytest.mark.parametrize("transposed", [False, True])
+@pytest.mark.parametrize("op_name", ["index_put", "index_put_", "_index_put_impl_"])
+def test_index_put_two_row_updates_preserve_precision_and_layout(
+    dtype, transposed, op_name
+):
     # Two narrow-precision stores lose the original 0.25. The correct
     # updated row is 32.25, exactly representable even in bfloat16.
-    source = torch.full((5, 16), 0.25, dtype=dtype)
+    source = torch.arange(80).reshape(5, 16).to(dtype) / 8
+    source[0].fill_(0.25)
     index = torch.tensor([0, 0])
     values = torch.tensor([[4096.0], [-4064.0]], dtype=dtype)
-    ops = (flag_gems.index_put, flag_gems.index_put_, flag_gems._index_put_impl_)
-    for inp in (source, source.t().contiguous().t()):
-        expected = torch.index_put(inp.float(), [index], values.float(), True).to(dtype)
-        for op in ops:
-            x = inp.to(flag_gems.device).clone()
-            result = op(x, [index.to(x.device)], values.to(x.device), True)
-            assert result.stride() == expected.stride()
-            assert (result is x) == (op is not flag_gems.index_put)
-            utils.gems_assert_equal(result.cpu(), expected)
+    # Transfer a contiguous base. A transfer or clone after the transpose
+    # can materialize a contiguous tensor before index_put even sees it.
+    base = source.t().contiguous() if transposed else source
+    device_base = base.to(flag_gems.device, copy=True)
+    x = device_base.t() if transposed else device_base
+    ref = base.t() if transposed else base
+    stride, ptr = x.stride(), x.data_ptr()
+    assert stride == ref.stride()
+    expected = torch.index_put(ref.float(), [index], values.float(), True).to(dtype)
+
+    result = getattr(flag_gems, op_name)(
+        x, [index.to(x.device)], values.to(x.device), True
+    )
+    if op_name == "index_put":
+        assert not torch._C._is_alias_of(result, x)
+        assert result.stride() == expected.stride()
+        utils.gems_assert_equal(x.cpu(), ref)
+    else:
+        assert result is x
+        assert result.data_ptr() == ptr and result.stride() == stride
+    utils.gems_assert_equal(result.cpu(), expected)
 
 
 @pytest.mark.index_put_
