@@ -27,6 +27,7 @@ from flag_gems.utils.reduction_helpers import contiguous_cast, copy_to
 logger = logging.getLogger(__name__)
 _HOST_SOURCE_CHECK = device.vendor_name == "kunlunxin"
 _NVIDIA = device.vendor_name == "nvidia"
+_MUSA = device.vendor_name == "mthreads"
 
 
 @libentry(cache_binding=_NVIDIA)
@@ -205,6 +206,111 @@ def _masked_scatter_dense(inp, out, mask, source):
     return out
 
 
+@libentry()
+@triton.jit(debug=False, do_not_specialize=["n", "source_n"])
+def _musa_masked_scatter_small_eager(
+    inp,
+    out,
+    mask,
+    source,
+    count_out,
+    n,
+    source_n,
+    BLOCK: tl.constexpr,
+    CHECK_SOURCE: tl.constexpr,
+    DENSE_OUTPUT: tl.constexpr,
+):
+    i = tl.arange(0, BLOCK).to(tl.int64)
+    active = i < n
+    selected = active & (tl.load(mask + i, active, 0) != 0)
+    counts = tl.cumsum(selected.to(tl.int32), 0)
+    enough = True
+    if CHECK_SOURCE:
+        total = tl.sum(selected.to(tl.int32), 0)
+        enough = total <= source_n
+        tl.store(count_out, total)
+    source_index = counts.to(tl.int64) - 1
+    write = selected & enough & (source_index >= 0) & (source_index < source_n)
+    # Every legal selected lane has an in-range source coordinate. On an
+    # insufficient source there are no writes, even to a functional result.
+    value = tl.load(source + tl.where(write, source_index, 0), write, 0)
+    if DENSE_OUTPUT:
+        unchanged = tl.load(inp + i, active & enough & ~write, 0)
+        tl.store(out + i, tl.where(write, value, unchanged), active & enough)
+    else:
+        tl.store(out + i, value, write)
+
+
+def _musa_masked_scatter_eager_allowed():
+    # The scalar host check synchronizes this eager call, so it is forbidden
+    # during graph capture. If capture state is unavailable keep the existing
+    # checked device path rather than assuming eager execution.
+    is_capturing = getattr(torch_device_fn, "is_current_stream_capturing", None)
+    return is_capturing is not None and is_capturing() is False
+
+
+def _musa_masked_scatter_eager(inp, out, mask, source, dense_output):
+    n, source_n = out.numel(), source.numel()
+    check = source_n < n
+    if n <= 4096:
+        block = triton.next_power_of_2(n)
+        count = torch.empty((), dtype=torch.int32, device=out.device) if check else mask
+        num_warps = 16 if block >= 4096 else (8 if block >= 2048 else 4)
+        _musa_masked_scatter_small_eager[(1,)](
+            inp,
+            out,
+            mask,
+            source,
+            count,
+            n,
+            source_n,
+            BLOCK=block,
+            CHECK_SOURCE=check,
+            DENSE_OUTPUT=dense_output,
+            num_warps=num_warps,
+        )
+        if check and count.item() > source_n:
+            raise RuntimeError("masked_scatter source has too few elements")
+        return out
+
+    block = 512 if dense_output else 1024
+    tiles = triton.cdiv(n, block)
+    count_dtype = torch.int32 if n < 2**31 else torch.int64
+    counts = torch.empty(tiles, dtype=count_dtype, device=out.device)
+    _masked_scatter_tile_counts[(tiles,)](mask, counts, n, BLOCK=block)
+    prefix = _tile_prefix(counts)
+    if check and prefix[-1].item() > source_n:
+        raise RuntimeError("masked_scatter source has too few elements")
+    # For a small source the complete prefix has already been checked. For
+    # a full-capacity source, the count is bounded by n for all masks.
+    if dense_output:
+        _masked_scatter_dense_out[(tiles,)](
+            inp,
+            out,
+            mask,
+            source,
+            prefix,
+            n,
+            source_n,
+            BLOCK=block,
+            HAS_PREFIX=True,
+        )
+    else:
+        _masked_scatter[(tiles,)](
+            out,
+            mask,
+            source,
+            prefix,
+            n,
+            source_n,
+            tiles,
+            BLOCK=block,
+            CHECK_SOURCE=False,
+            debug=False,
+        )
+    return out
+
+
 def _validate(inp, mask, source):
     if mask.dtype != torch.bool:
         raise RuntimeError("masked_scatter mask must have bool dtype")
@@ -239,6 +345,13 @@ def _run(out, mask, source):
         else torch_device_fn.device(target)
     )
     with guard:
+        if (
+            _MUSA
+            and not torch._C._is_alias_of(out, mask)
+            and not torch._C._is_alias_of(out, source)
+            and _musa_masked_scatter_eager_allowed()
+        ):
+            return _musa_masked_scatter_eager(out, out, mask, source, False)
         if n <= 4096:
             _small_masked_scatter[(1,)](
                 out, mask, source, n, source.numel(), BLOCK=triton.next_power_of_2(n)
@@ -283,9 +396,13 @@ def masked_scatter(inp, mask, source):
         and inp.is_contiguous()
         and mask.is_contiguous()
         and source.is_contiguous()
-        and source.numel() >= out.numel()
     ):
-        return _masked_scatter_dense(inp, out, mask, source)
+        if source.numel() >= out.numel():
+            return _masked_scatter_dense(inp, out, mask, source)
+        if _MUSA:
+            with torch_device_fn.device(out.device):
+                if _musa_masked_scatter_eager_allowed():
+                    return _musa_masked_scatter_eager(inp, out, mask, source, True)
     copy_to(out, inp.expand(shape))
     return _run(out, mask, source)
 
