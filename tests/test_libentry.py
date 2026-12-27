@@ -818,6 +818,139 @@ def test_kernel_arg_apply_default():
         _ = softmax_inner_kernel_arg_apply_default(x, dim=2)
 
 
+@libentry()
+@triton.jit
+def _increment_rounding_kernel(
+    x_ptr, out_ptr, n, compute_dtype: tl.constexpr, BLOCK: tl.constexpr
+):
+    pid = tl.program_id(0)
+    offsets = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < n
+    value = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(compute_dtype)
+    tl.store(out_ptr + offsets, (value + 1) - value, mask=mask)
+
+
+@libentry()
+@triton.jit
+def _zero_fill_kernel(out_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offsets = pid * BLOCK + tl.arange(0, BLOCK)
+    tl.store(out_ptr + offsets, 0.0, mask=offsets < n)
+
+
+def _increment_rounding_factory():
+    kernel = libentry()(_increment_rounding_kernel.jit_function)
+
+    def increment_rounding(x, compute_dtype=tl.float32):
+        out = torch.empty_like(x)
+        n = x.numel()
+        kernel[(triton.cdiv(n, 256),)](
+            x, out, n, compute_dtype=compute_dtype, BLOCK=256
+        )
+        return out
+
+    return kernel, increment_rounding
+
+
+def _zero_fill_empty_like(x):
+    out = torch.empty_like(x)
+    n = x.numel()
+    _zero_fill_kernel[(triton.cdiv(n, 256),)](out, n, BLOCK=256)
+    return out
+
+
+requires_torch_compile = pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="torch.compile is exercised with Inductor on NVIDIA",
+)
+
+
+@requires_torch_compile
+@pytest.mark.parametrize("cache", ["cold", "warm"])
+@pytest.mark.parametrize("compute_dtype", [tl.float32, tl.float64])
+def test_libentry_triton_dtype_constexpr_under_torch_compile(cache, compute_dtype):
+    # The Triton dtype keyword lands in the entry key, which Dynamo guards once it traces run.
+    kernel, increment_rounding = _increment_rounding_factory()
+    x = torch.linspace(0.0, 1.0, 1000, device=flag_gems.device)
+    if cache == "warm":
+        increment_rounding(x, compute_dtype)
+
+    out = torch.compile(increment_rounding)(x, compute_dtype)
+
+    torch.testing.assert_close(
+        out, increment_rounding(x, compute_dtype), rtol=0, atol=0
+    )
+    # float64 keeps x + 1 exact and float32 rounds it, so each dtype shows its own kernel.
+    other_dtype = tl.float64 if compute_dtype == tl.float32 else tl.float32
+    assert bool((out == 1).all()) == (compute_dtype == tl.float64)
+    out_other = increment_rounding(x, other_dtype)
+    assert bool((out_other == 1).all()) == (other_dtype == tl.float64)
+    entries = list(kernel.kernel_cache[torch_device_fn.current_device()].values())
+    assert len(entries) == 2
+    assert all(entry[0] is not None for entry in entries)
+    assert entries[0][0] is not entries[1][0]
+
+
+@requires_torch_compile
+@pytest.mark.parametrize("shape", [(4, 16), (16, 4), (0, 3)])
+def test_libentry_launch_writes_output_allocated_under_torch_compile(shape):
+    # Inductor allocates the output; a launch dropped from the graph leaves it uninitialized.
+    x = (
+        torch.full((4, 16), 7.0, device=flag_gems.device).t()
+        if shape == (16, 4)
+        else torch.empty(shape, device=flag_gems.device)
+    )
+    expected = torch.zeros(shape, dtype=torch.float32)
+    compiled = torch.compile(_zero_fill_empty_like)
+    for _ in range(3):
+        # Hand the allocator a dirty block of the output's size first.
+        scratch = torch.full((max(x.numel(), 1),), 7.0, device=flag_gems.device)
+        del scratch
+
+        out = compiled(x)
+
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+        del out
+
+
+def _caller_without_triton_name(kernel):
+    # torch.compile evaluates the guards of a frame in the globals of that frame. This module
+    # binds ``triton``, which hides a guard that names a Triton dtype, so the caller is built in
+    # a namespace without the name.
+    namespace = {
+        "torch": torch,
+        "kernel": kernel,
+        "grid": lambda n: (triton.cdiv(n, 256),),
+    }
+    exec(
+        "def increment_rounding(x, compute_dtype):\n"
+        "    out = torch.empty_like(x)\n"
+        "    kernel[grid(x.numel())](x, out, x.numel(), compute_dtype=compute_dtype, BLOCK=256)\n"
+        "    return out\n",
+        namespace,
+    )
+    assert "triton" not in namespace
+    return namespace["increment_rounding"]
+
+
+@requires_torch_compile
+@pytest.mark.parametrize("cache", ["cold", "warm"])
+def test_libentry_launch_from_caller_without_triton_name_under_torch_compile(cache):
+    # The guard of the issue names a Triton dtype of the entry key where ``triton`` is unbound.
+    kernel, increment_rounding = _increment_rounding_factory()
+    caller = _caller_without_triton_name(kernel)
+    x = torch.linspace(0.0, 1.0, 1000, device=flag_gems.device)
+    if cache == "warm":
+        increment_rounding(x, tl.float32)
+
+    out = torch.compile(caller)(x, tl.float32)
+
+    torch.testing.assert_close(out, increment_rounding(x, tl.float32), rtol=0, atol=0)
+    entries = list(kernel.kernel_cache[torch_device_fn.current_device()].values())
+    assert len(entries) == 1
+    assert entries[0][0] is not None
+
+
 class TaskThread(threading.Thread):
     def __init__(self, func, args):
         threading.Thread.__init__(self)
@@ -1037,6 +1170,19 @@ def test_libentry_key_orders_specialization_then_dns_then_constexpr():
         "const",
         3,
     )
+
+
+def test_libentry_key_names_triton_dtype_constexprs():
+    """A Triton dtype is keyed by its name, which a torch.compile guard can resolve."""
+    entry = SimpleNamespace(divisibility=16)
+
+    def key(constexpr):
+        return libentry_mod.LibEntry.key(entry, (), (), (256, constexpr))
+
+    assert key(tl.float32) == (256, ("tl.dtype", "fp32"))
+    assert key(tl.float32) == key(tl.float32)
+    assert key(tl.float32) != key(tl.float64)
+    assert key("fp32") != key(tl.float32)
 
 
 def test_libentry_key_buckets_integers_by_triton_width():
