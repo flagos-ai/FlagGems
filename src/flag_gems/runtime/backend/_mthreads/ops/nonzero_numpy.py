@@ -191,7 +191,7 @@ def _nonzero_single(inp, n_elements, ndim, shape):
     return [out[d, :nnz] for d in range(ndim)]
 
 
-def _nonzero_two_pass(inp, n_elements, ndim, shape):
+def _nonzero_compact(inp, n_elements, ndim, shape):
     flat = inp.contiguous().view(n_elements)
     block = TWO_PASS_BLOCK
     grid = triton.cdiv(n_elements, block)
@@ -205,9 +205,13 @@ def _nonzero_two_pass(inp, n_elements, ndim, shape):
         )
     offsets = block_counts.cumsum(axis=0)
     nnz = int(offsets[grid - 1].item())
+    # Both public APIs need column-major coordinates. Allocate exactly the
+    # counted shape, including the ATen empty-result stride.
+    out = torch.empty_strided(
+        (nnz, ndim), (1, nnz), dtype=torch.int64, device=inp.device
+    )
     if nnz == 0:
-        return [inp.new_empty(0, dtype=torch.int64) for _ in range(ndim)]
-    out = torch.empty(ndim, nnz, dtype=torch.int64, device=inp.device)
+        return out
     with torch_device_fn.device(inp.device):
         nonzero_fill_kernel[(grid,)](
             flat,
@@ -224,7 +228,11 @@ def _nonzero_two_pass(inp, n_elements, ndim, shape):
             BLOCK_SIZE=block,
             num_warps=8,
         )
-    return [out[d] for d in range(ndim)]
+    return out
+
+
+def _nonzero_two_pass(inp, n_elements, ndim, shape):
+    return list(_nonzero_compact(inp, n_elements, ndim, shape).unbind(1))
 
 
 def _use_triton_kernel(inp) -> bool:

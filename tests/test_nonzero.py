@@ -223,3 +223,33 @@ def test_nonzero_complex_strided_predicate(layout, negative):
             utils.gems_assert_equal(axis.cpu(), ref)
     utils.gems_assert_equal(torch.view_as_real(storage).cpu().view(torch.int32), before)
     assert inp.is_conj() and inp.is_neg() == negative
+
+
+@pytest.mark.nonzero
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA compact provider")
+@pytest.mark.parametrize("shape", [(17,), (2, 2049), (3, 5, 19), (2, 3, 7, 11)])
+@pytest.mark.parametrize("kind", ["empty_selection", "mixed", "dense"])
+def test_nonzero_musa_compact_provider(shape, kind):
+    n = math.prod(shape)
+    cpu = torch.arange(n + 1, dtype=torch.float32)[1:].reshape(shape)
+    if kind == "empty_selection":
+        cpu.zero_()
+    elif kind == "mixed":
+        cpu[(cpu % 5) == 0] = 0
+    backing = torch.empty(n + 1, dtype=cpu.dtype, device=flag_gems.device)
+    inp = backing[1:].view(shape)
+    inp.copy_(cpu.to(inp.device))
+    assert inp.is_contiguous() and inp.storage_offset() == 1
+    for x in (inp, inp._neg_view()):
+        expected = torch.nonzero(cpu)
+        result = flag_gems.nonzero(x)
+        assert result.device == inp.device and result.dtype == torch.int64
+        assert result.shape == expected.shape and result.stride() == expected.stride()
+        assert (
+            result.untyped_storage().nbytes() == result.numel() * result.element_size()
+        )
+        utils.gems_assert_equal(result.cpu(), expected)
+        axes = flag_gems.nonzero(x, as_tuple=True)
+        for axis, ref in zip(axes, expected.unbind(1)):
+            assert axis.stride() == (1,)
+            utils.gems_assert_equal(axis.cpu(), ref)

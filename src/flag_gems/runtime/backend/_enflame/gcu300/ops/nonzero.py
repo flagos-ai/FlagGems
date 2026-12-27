@@ -17,13 +17,13 @@ import logging
 import torch
 import triton
 import triton.language as tl
+
 from flag_gems.ops.copy import _copy_to_bool_kernel
 from flag_gems.ops.logical_or import logical_or_func
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.indexing_kernels import launch_index
 from flag_gems.utils.reduction_helpers import contiguous_cast
-
-from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
