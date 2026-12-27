@@ -400,10 +400,18 @@ def _kunlun_set_block(
     BLOCK: tl.constexpr,
     FILTER: tl.constexpr,
 ):
-    i = start + tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    src_offset = tl.full((BLOCK,), 0, tl.int64)
-    idx_offset = tl.full((BLOCK,), 0, tl.int64)
-    dst_offset = tl.full((BLOCK,), 0, tl.int64)
+    i = start + tl.program_id(0).to(tl.int64) * BLOCK
+    if FILTER:
+        # A single live scalar needs no vector reduction to decide validity.
+        # Keep rejected columns out of the source load and destination store.
+        tl.static_assert(BLOCK == 1)
+        OFFSET_SHAPE: tl.constexpr = ()
+    else:
+        i += tl.arange(0, BLOCK)
+        OFFSET_SHAPE: tl.constexpr = (BLOCK,)
+    src_offset = tl.full(OFFSET_SHAPE, 0, tl.int64)
+    idx_offset = tl.full(OFFSET_SHAPE, 0, tl.int64)
+    dst_offset = tl.full(OFFSET_SHAPE, 0, tl.int64)
     for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
         loc = i % SHAPE[axis]
         i = i // SHAPE[axis]
@@ -412,18 +420,18 @@ def _kunlun_set_block(
         if axis != DIM:
             dst_offset += loc * OS[axis]
     col = tl.load(index + idx_offset).to(tl.int64)
+    valid = True
     if FILTER:
-        tl.static_assert(BLOCK == 1)
-        if tl.sum(((col < 0) | (col >= SIZE)).to(tl.int32), 0) != 0:
-            return
-    # Keep even a rejected index within the physical allocation while
-    # the preceding device-side bounds check propagates its error.
-    col = tl.maximum(0, tl.minimum(col, SIZE - 1))
-    if src is None:
-        tl.store(out + dst_offset + col * OS[DIM], 0)
-    else:
-        value = tl.load(src + src_offset)
-        tl.store(out + dst_offset + col * OS[DIM], value)
+        valid = (col >= 0) & (col < SIZE)
+    if valid:
+        # Keep the address within the allocation after the preceding
+        # device-side bounds check; the checked full tile is unchanged.
+        col = tl.maximum(0, tl.minimum(col, SIZE - 1))
+        if src is None:
+            tl.store(out + dst_offset + col * OS[DIM], 0)
+        else:
+            value = tl.load(src + src_offset)
+            tl.store(out + dst_offset + col * OS[DIM], value)
 
 
 def _kunlun_autograd_set(src, index, out, dim):

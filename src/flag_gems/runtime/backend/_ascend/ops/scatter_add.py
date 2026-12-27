@@ -57,6 +57,7 @@ from triton.language.extra.cann import extension as _al
 from flag_gems.ops.scatter import _validate_scatter
 from flag_gems.ops.scatter_add import _scatter_autograd
 from flag_gems.utils.memory_overlap import assert_no_overlap
+from flag_gems.utils.reduction_helpers import copy_to
 from flag_gems.utils.shape_utils import (
     MemOverlap,
     can_use_int32_index,
@@ -64,7 +65,6 @@ from flag_gems.utils.shape_utils import (
 )
 
 _MAXR = 8
-_COPY_BLOCK = 8192
 _MAX_GRID_X = 65535  # device grid-dimension limit (Ascend coreDim <= 65535)
 _DENSE_MAX_COLS = 1024  # destination-owned path upper bound
 _DENSE_MAX_SRC = 4096  # ... and its source-width bound
@@ -84,108 +84,9 @@ logger = logging.getLogger(__name__)
 # --------------------------------------------------------------------------- #
 # copy helpers
 # --------------------------------------------------------------------------- #
-@triton.jit(do_not_specialize=["n"])
-def _copy_kernel(src_ptr, dst_ptr, n, BLOCK: tl.constexpr):
-    pid = tl.program_id(0)
-    step = tl.num_programs(0)
-    for blk in range(pid, tl.cdiv(n, BLOCK), step):
-        off = blk * BLOCK + tl.arange(0, BLOCK)
-        mask = off < n
-        tl.store(dst_ptr + off, tl.load(src_ptr + off, mask=mask, other=0), mask=mask)
-
-
-@triton.jit(do_not_specialize=["n"] + _D_ARGS + _SS_ARGS)
-def _copy_nd_kernel(
-    src_ptr,
-    dst_ptr,
-    n,
-    d0,
-    d1,
-    d2,
-    d3,
-    d4,
-    d5,
-    d6,
-    d7,
-    ss0,
-    ss1,
-    ss2,
-    ss3,
-    ss4,
-    ss5,
-    ss6,
-    ss7,
-    BLOCK: tl.constexpr,
-):
-    """Contiguous ``dst`` copy of an arbitrarily strided ``src``."""
-    pid = tl.program_id(0)
-    step = tl.num_programs(0)
-    for blk in range(pid, tl.cdiv(n, BLOCK), step):
-        off = blk * BLOCK + tl.arange(0, BLOCK)
-        mask = off < n
-        cur = off
-        src_off = tl.zeros([BLOCK], dtype=tl.int64)
-        md = cur % d7
-        src_off += md * ss7
-        cur = cur // d7
-        md = cur % d6
-        src_off += md * ss6
-        cur = cur // d6
-        md = cur % d5
-        src_off += md * ss5
-        cur = cur // d5
-        md = cur % d4
-        src_off += md * ss4
-        cur = cur // d4
-        md = cur % d3
-        src_off += md * ss3
-        cur = cur // d3
-        md = cur % d2
-        src_off += md * ss2
-        cur = cur // d2
-        md = cur % d1
-        src_off += md * ss1
-        cur = cur // d1
-        md = cur % d0
-        src_off += md * ss0
-        tl.store(
-            dst_ptr + off, tl.load(src_ptr + src_off, mask=mask, other=0), mask=mask
-        )
-
-
 def _copy(src, dst):
-    n = dst.numel()
-    if n == 0 or src.data_ptr() == dst.data_ptr():
-        return
-    if src.is_contiguous() and n <= _INT32_MAX:
-        grid = (min(triton.cdiv(n, _COPY_BLOCK), _MAX_GRID_X),)
-        _copy_kernel[grid](src, dst, n, BLOCK=_COPY_BLOCK)
-        return
-    shape = [1] * (_MAXR - src.dim()) + list(src.shape)
-    strides = [0] * (_MAXR - src.dim()) + list(src.stride())
-    grid = (min(triton.cdiv(n, 512), _MAX_GRID_X),)
-    _copy_nd_kernel[grid](
-        src,
-        dst,
-        n,
-        shape[0],
-        shape[1],
-        shape[2],
-        shape[3],
-        shape[4],
-        shape[5],
-        shape[6],
-        shape[7],
-        strides[0],
-        strides[1],
-        strides[2],
-        strides[3],
-        strides[4],
-        strides[5],
-        strides[6],
-        strides[7],
-        BLOCK=512,
-    )
+    if src.data_ptr() != dst.data_ptr():
+        copy_to(dst, src)
 
 
 # --------------------------------------------------------------------------- #
