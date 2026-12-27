@@ -206,9 +206,7 @@ def test_addmm__alias_and_non_contiguous(dtype):
         beta=0.0,
         alpha=1.25,
     )
-    res_trans = flag_gems.addmm_(
-        trans_self, trans_m1, trans_m2, beta=0.0, alpha=1.25
-    )
+    res_trans = flag_gems.addmm_(trans_self, trans_m1, trans_m2, beta=0.0, alpha=1.25)
     assert res_trans is trans_self
     utils.gems_assert_close(res_trans, ref_trans, dtype, reduce_dim=24)
 
