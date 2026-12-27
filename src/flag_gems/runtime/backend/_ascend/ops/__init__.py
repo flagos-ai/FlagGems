@@ -348,6 +348,7 @@ from .hardshrink import hardshrink
 from .hardshrink_out import hardshrink_out
 from .hardsigmoid_backward import hardsigmoid_backward
 from .hardswish import hardswish
+from .hardswish_ import hardswish_
 from .hardswish_out import hardswish_out
 from .hardtanh_backward import hardtanh_backward
 from .hinge_embedding_loss import hinge_embedding_loss
@@ -984,6 +985,7 @@ __all__ = [
     "hardshrink_out",
     "hardsigmoid_backward",
     "hardswish",
+    "hardswish_",
     "hardswish_out",
     "hardtanh_backward",
     "hinge_embedding_loss",
