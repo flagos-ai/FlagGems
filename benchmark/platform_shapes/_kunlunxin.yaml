@@ -870,3 +870,24 @@ sparse_broadcast_to_copy:
     - [[20, 320, 15], [4, 20, 320, 15]]
     - [[1024, 1024], [4, 1024, 1024]]
   shape_desc: "source_shape, target_shape"
+
+# softplus_backward / softplus_backward_out are elementwise (grad, saved) -> grad_input
+# kernels; the entries below mirror the element counts of the generic
+# benchmark/core_shapes.yaml entries (257 / 4096 / 1048576 / 16777216) expressed
+# as 4-D shapes so the platform file does not fall back to consts.DEFAULT_SHAPES
+# (which contains 1-G element cases).
+softplus_backward:
+  shapes:
+    - [1, 1, 1, 257]
+    - [1, 4, 32, 32]
+    - [16, 16, 64, 64]
+    - [32, 64, 64, 128]
+  shape_desc: "N, C, H, W (backward input shape)"
+
+softplus_backward_out:
+  shapes:
+    - [1, 1, 1, 257]
+    - [1, 4, 32, 32]
+    - [16, 16, 64, 64]
+    - [32, 64, 64, 128]
+  shape_desc: "N, C, H, W (backward input shape)"
