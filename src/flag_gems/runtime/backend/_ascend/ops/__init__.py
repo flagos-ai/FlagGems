@@ -564,6 +564,7 @@ from .softmax import softmax, softmax_backward, softmax_backward_out, softmax_ou
 from .softmax_backward_data import softmax_backward_data
 from .softplus_backward import softplus_backward
 from .softshrink_backward import softshrink_backward
+from .softshrink_out import softshrink_out
 from .sort import sort, sort_stable
 from .sparse_addmm_backward import _sparse_addmm, sparse_addmm_backward
 from .sparse_sampled_addmm import sparse_sampled_addmm, sparse_sampled_addmm_out
@@ -1242,6 +1243,7 @@ __all__ = [
     "softmax_out",
     "softplus_backward",
     "softshrink_backward",
+    "softshrink_out",
     "sort",
     "sort_stable",
     "sparse_addmm_backward",
