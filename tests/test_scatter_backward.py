@@ -341,9 +341,10 @@ def test_scalar_scatter_vjp(op, dtype, dim, registered, ranks, pair):
         p = dict(
             op="scatter", dim=dim, index=index, reduce=reduction, include_self=include
         )
-        if x.device.type == "npu" and len(set(ranks)) > 1:
-            # ACL requires equal ranks. Keep the original shapes for both
-            # FlagGems and the independent CPU reference below.
+        if x.device.type in ("musa", "npu") and len(set(ranks)) > 1:
+            # The native ACL and muDNN calls require equal ranks. Only
+            # normalize the device oracle. Keep the original shapes for
+            # FlagGems and the independent CPU forward and VJP below.
             expected = forward(
                 [ref.reshape(1) for ref in refs], dict(p, index=index.reshape(1))
             ).reshape(x.shape)
@@ -404,7 +405,7 @@ def test_scalar_scatter_native_unsupported_gradient_shape(
         src = torch.tensor([2.0], device=x.device, dtype=dtype, requires_grad=src_grad)
         index = torch.tensor(0, device=x.device)
         extra = {}
-        if module is torch and x.device.type == "npu":
+        if module is torch and x.device.type in ("musa", "npu"):
             # CPU supports the mixed-rank forward required to check the VJP.
             x = x.detach().cpu().requires_grad_()
             src = src.detach().cpu().requires_grad_(src_grad)
