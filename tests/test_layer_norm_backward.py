@@ -634,84 +634,10 @@ def test_empty_normalized_dimension(dtype, shape, normalized, affine, mask):
                 utils.gems_assert_equal(got.cpu(), ref.cpu())
 
 
-def _klx_negative_stats_diagnostic(args, actual):
-    """Separate a lazy operand from the saved statistics in a failed check."""
-    from flag_gems.runtime import torch_device_fn
-    from flag_gems.utils.normalization_helpers import dense_norm_operand
-
-    grad, x, shape, mean, rstd, weight, bias, mask = args
-
-    def logical_cpu(t):
-        # Read physical storage with the lazy sign cleared and apply the sign
-        # on CPU. The vendor's materialization is not our reference.
-        return (-t._neg_view().cpu() if t.is_neg() else t.cpu()).double()
-
-    def error(got, expected):
-        return (
-            (got.cpu().double() - expected.double().reshape(got.shape))
-            .abs()
-            .max()
-            .item()
-        )
-
-    def comparison(got, ref):
-        try:
-            utils.gems_assert_close(got.cpu(), ref, x.dtype, reduce_dim=15)
-            return True
-        except AssertionError:
-            return False
-
-    hg, hx, hw, hb = map(logical_cpu, (grad, x, weight, bias))
-    ref = torch.ops.aten.native_layer_norm(hx, shape, hw, hb, 1e-5)
-    correct_mean = ref[1].reshape(mean.shape).to(mean.device, mean.dtype)
-    correct_rstd = ref[2].reshape(rstd.shape).to(rstd.device, rstd.dtype)
-    correct_ref = torch.ops.aten.native_layer_norm_backward(
-        hg, hx, shape, ref[1], ref[2], hw, hb, mask
-    )
-    supplied_ref = torch.ops.aten.native_layer_norm_backward(
-        hg,
-        hx,
-        shape,
-        mean.cpu().double().reshape(ref[1].shape),
-        rstd.cpu().double().reshape(ref[2].shape),
-        hw,
-        hb,
-        mask,
-    )
-    materialized = {}
-    for name, value, expected in zip(
-        ("grad", "input", "weight", "bias"),
-        (grad, x, weight, bias),
-        (hg, hx, hw, hb),
-    ):
-        result = dense_norm_operand(value)
-        torch_device_fn.synchronize()
-        materialized[name] = {
-            "max_abs": error(result, expected),
-            "is_neg": result.is_neg(),
-            "contiguous": result.is_contiguous(),
-        }
-    corrected = flag_gems.layer_norm_backward(
-        grad, x, shape, correct_mean, correct_rstd, weight, bias, mask
-    )
-    torch_device_fn.synchronize()
-    return {
-        "native_mean": mean.cpu().flatten().tolist(),
-        "logical_mean": ref[1].flatten().tolist(),
-        "native_rstd": rstd.cpu().flatten().tolist(),
-        "logical_rstd": ref[2].flatten().tolist(),
-        "mean_max_abs": error(mean, ref[1]),
-        "rstd_max_abs": error(rstd, ref[2]),
-        "materialized_logical_operands": materialized,
-        "original_actual_vs_supplied_stats_gold": [
-            (comparison(got, expected), error(got, expected))
-            for got, expected in zip(actual, supplied_ref)
-        ],
-        "correct_stats_actual_vs_gold": [
-            (comparison(got, expected), error(got, expected))
-            for got, expected in zip(corrected, correct_ref)
-        ],
-    }
+def _logical_cpu(tensor):
+    # Transfer the physical values first. Kunlun native layer norm can ignore
+    # the lazy negative bit on its inputs, gradients and affine weights.
+    return -tensor._neg_view().cpu() if tensor.is_neg() else tensor.cpu()
 
 
 @pytest.mark.layer_norm_backward
@@ -749,22 +675,37 @@ def test_strided_layer_norm_gradients(layout):
     if layout in ("negative", "negative_weight"):
         w = w._neg_view()
     b = torch.zeros_like(w)
-    _, mean, rstd = torch.native_layer_norm(x, shape, w, b, 1e-5)
-    args = (g, x, shape, mean, rstd, w, b, (True, True, True))
-    expected = torch.ops.aten.native_layer_norm_backward(*args)
-    actual = flag_gems.layer_norm_backward(*args)
-    try:
-        for got, want in zip(actual, expected):
-            utils.gems_assert_close(
-                got, utils.to_reference(want), x.dtype, reduce_dim=15
-            )
-    except AssertionError as err:
-        if flag_gems.vendor_name != "kunlunxin" or not layout.startswith("negative"):
-            raise
-        # Keep the original comparison as the failure gate. The extra
-        # independent calculations only describe which boundary is wrong.
-        details = _klx_negative_stats_diagnostic(args, actual)
-        pytest.fail(f"{err}\nKLX lazy-sign diagnostic: {details}", pytrace=False)
+    mask = (True, True, True)
+    klx_negative = flag_gems.vendor_name == "kunlunxin" and layout.startswith(
+        "negative"
+    )
+    if klx_negative:
+        # Keep the native device reference at the original precision, using
+        # explicit logical values. Only the reference operands are materialized.
+        host = tuple(map(_logical_cpu, (g, x, w, b)))
+        rg, rx, rw, rb = (t.to(x.device) for t in host)
+    else:
+        rg, rx, rw, rb = g, x, w, b
+    _, mean, rstd = torch.native_layer_norm(rx, shape, rw, rb, 1e-5)
+    expected = torch.ops.aten.native_layer_norm_backward(
+        rg, rx, shape, mean, rstd, rw, rb, mask
+    )
+    actual = flag_gems.layer_norm_backward(g, x, shape, mean, rstd, w, b, mask)
+    for got, want in zip(actual, expected):
+        assert got.shape == want.shape and got.dtype == want.dtype
+        assert got.device == x.device
+        utils.gems_assert_close(got, utils.to_reference(want), x.dtype, reduce_dim=15)
+
+    if klx_negative:
+        # Recompute the statistics independently so the two backward paths
+        # cannot agree simply because they were given the same wrong mean.
+        hg, hx, hw, hb = (t.double() for t in host)
+        _, hm, hr = torch.native_layer_norm(hx, shape, hw, hb, 1e-5)
+        gold = torch.ops.aten.native_layer_norm_backward(
+            hg, hx, shape, hm, hr, hw, hb, mask
+        )
+        for got, want in zip((mean, rstd, *actual), (hm, hr, *gold)):
+            utils.gems_assert_close(got.cpu(), want, x.dtype, reduce_dim=15)
 
 
 @pytest.mark.native_layer_norm_backward
