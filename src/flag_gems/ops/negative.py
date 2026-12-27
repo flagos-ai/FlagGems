@@ -20,6 +20,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.neg import _copy_func, _neg_forward, _physical_view, neg_func
+
 logger = logging.getLogger(__name__)
 
 
@@ -56,8 +58,34 @@ def _launch_negative(x: torch.Tensor, out: torch.Tensor):
     return out
 
 
+def _negative_complex(x):
+    """``-x`` of a complex tensor, of a view with a lazy bit included.
+
+    Triton has no complex type: the tensor is negated through its interleaved real and
+    imaginary parts. Each part of the result is the stored part, negated once by each
+    bit that applies to it and once by the negation.
+    """
+    physical, conjugate, negative = _physical_view(x)
+    out = torch.empty_like(physical)
+    planes = torch.view_as_real(physical)
+    out_planes = torch.view_as_real(out)
+    if not conjugate and not negative:
+        neg_func(planes, out0=out_planes)
+        return out
+    for plane, negate in ((0, not negative), (1, negative == conjugate)):
+        kernel = neg_func if negate else _copy_func
+        kernel(planes[..., plane], out0=out_planes[..., plane])
+    return out
+
+
 def negative(x: torch.Tensor):
     logger.debug("GEMS NEGATIVE")
+    if x.is_complex():
+        return _negative_complex(x)
+    if x.is_neg():
+        # A view with a lazy negative bit stands for its storage negated: negating
+        # it again gives the stored values.
+        return _neg_forward(x)
     out = torch.empty_like(x.contiguous())
     _launch_negative(x.contiguous(), out)
     return out
