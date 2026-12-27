@@ -836,7 +836,12 @@ def median_dim(inp, dim=0, keepdim=False):
         max_lastdim_n = 2048 if dtype == torch.int32 else _SORT_MAX_LASTDIM_N
 
         if use_hw_sort and inner == 1 and reduction_size <= max_lastdim_n:
-            values, indices = _run_lastdim_sort(work, output_shape)
+            # A trailing unit dimension still leaves the reduction axis away
+            # from the physical last dimension.  Flatten outer/reduction so
+            # the last-dimension kernels see the true reduction width.
+            values, indices = _run_lastdim_sort(
+                work.reshape(outer, reduction_size), output_shape
+            )
         elif use_hw_sort and inner > 1 and reduction_size <= _SORT_MAX_STRIDED_N:
             block_n = max(32, triton.next_power_of_2(reduction_size))
             is_int32 = dtype == torch.int32
@@ -863,7 +868,9 @@ def median_dim(inp, dim=0, keepdim=False):
         elif use_hw_sort and reduction_size <= max_lastdim_n:
             values, indices = _run_movedim(work, dim, keepdim, _run_lastdim_sort)
         elif inner == 1:
-            values, indices = _run_stream_select(work, output_shape)
+            values, indices = _run_stream_select(
+                work.reshape(outer, reduction_size), output_shape
+            )
         else:
             values, indices = _run_movedim(work, dim, keepdim, _run_stream_select)
 
