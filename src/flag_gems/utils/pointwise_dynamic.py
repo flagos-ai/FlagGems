@@ -14,7 +14,7 @@
 
 import importlib
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
 from typing import Any, Callable, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -23,6 +23,7 @@ import triton
 from triton import language as tl
 from triton.runtime.jit import JITFunction
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
@@ -91,6 +92,25 @@ def _balanced_grid_partition(num_tiles: int, max_grid_size: int) -> Tuple[int, i
 def _broadcast_vec(i, ndim):
     axes = [":" if j == i else "None" for j in range(ndim)]
     return f"[{_cs(axes)}]"
+
+
+def _effective_prefer_1d_tile(config: CodeGenConfig, ndim: int) -> bool:
+    """Whether the given rank should use the 1d-tile codegen.
+
+    On Ascend the 1d-tile kernel reconstructs the multi-index from the flat
+    thread id with per-element integer division/modulo against runtime shape
+    dims.  When the task space is multi-dimensional *and* any operand is
+    broadcast or strided (stride != 1), the Ascend compiler lowers those
+    divisions into a scalar loop per element, making the kernel ~100x slower
+    than the equivalent ND-tile kernel (e.g. a 4D broadcast add takes 29ms vs
+    0.3ms).  Keep the 1d-tile path for rank-1 (where no division is needed)
+    and otherwise fall back to the ND-tile codegen for rank > 1 on Ascend.
+    """
+    if not config.prefer_1d_tile:
+        return False
+    if ndim <= 1:
+        return True
+    return runtime_device.vendor_name != "ascend"
 
 
 def _tensor_inputs_all_complex(schema: "FunctionSchema") -> bool:
@@ -1264,7 +1284,8 @@ class ModuleGenerator:
 
     def codegen(self, code: IndentedBuffer):
         code = self.generate_imports(code)
-        if self.config.prefer_1d_tile:
+        ndim = self.kernel_gen.ndim
+        if _effective_prefer_1d_tile(self.config, ndim):
             code = self.wrapper_gen.codegen_1d_tile(code)
             code = self.kernel_gen.codegen_1d_tile(code)
         else:
@@ -1807,10 +1828,11 @@ class PointwiseDynamicFunction:
         kernel_name = f"{scalar_fn_name}_kernel_rank_{ndim}"
         wrapper_name = f"{scalar_fn_name}_wrapper_rank_{ndim}"
 
+        use_1d_tile = _effective_prefer_1d_tile(self.config, ndim)
         file_name = (
             f"pointwise_dynamic_{self._scalar_fn_cache_key}_{kernel_name}_"
-            f"{'1d_tile_' if self.config.prefer_1d_tile else ''}"
-            f"{'bptr' if (not self.config.prefer_1d_tile and self.config.prefer_block_pointer) else ''}"
+            f"{'1d_tile_' if use_1d_tile else ''}"
+            f"{'bptr' if (not use_1d_tile and self.config.prefer_block_pointer) else ''}"
             f"_t{self.config.max_tile_size}"
             f"{'_balanced' if self.config.balance_grid else ''}"
             ".py"
@@ -1832,13 +1854,18 @@ class PointwiseDynamicFunction:
         # Use helper to compute names (single source of truth)
         kernel_name, wrapper_name, file_path = self._compute_kernel_names(ndim)
 
+        use_1d_tile = _effective_prefer_1d_tile(self.config, ndim)
         module_gen = ModuleGenerator(
             self.fx,
             self._scalar_fn,
             ndim,
             kernel_name,
             wrapper_name,
-            self.config,
+            (
+                self.config
+                if use_1d_tile == self.config.prefer_1d_tile
+                else replace(self.config, prefer_1d_tile=use_1d_tile)
+            ),
         )
         module_gen.codegen(code)
 
@@ -1915,7 +1942,7 @@ class PointwiseDynamicFunction:
             max_grid_size=tuple(self.config.max_grid_size),
             max_num_warps_per_cta=self.config.max_num_warps_per_cta,
             prefer_block_pointer=self.config.prefer_block_pointer,
-            prefer_1d_tile=self.config.prefer_1d_tile,
+            prefer_1d_tile=use_1d_tile,
         )
 
         return overload
