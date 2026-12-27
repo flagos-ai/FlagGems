@@ -24,6 +24,7 @@ persistent tuning IDs. The assembly ABI is shared by _build_asm_constraints
 and _asm_gemm. Scales are applied after the K reduction."""
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -2044,7 +2045,7 @@ def _direct_indexed_emit_run(line):
 # ---- Assembly program and register ABI ----
 
 
-_PLAN_LIMIT = 64
+_TEMPLATE_LIMIT = 64
 
 
 def _asm_program(m, n, k, plan, writeback_flags=False):
@@ -2065,7 +2066,7 @@ def _asm_program(m, n, k, plan, writeback_flags=False):
     )
 
 
-@lru_cache(maxsize=_PLAN_LIMIT)
+@lru_cache(maxsize=_TEMPLATE_LIMIT)
 def _asm_template(static_m, n, k, plan, writeback_flags, compiler_store, tail):
     a, bm, bn, _ = plan
     if a == _Algorithm.LOCAL_SPLIT_K and bn == 64:
@@ -3248,7 +3249,7 @@ def _asm_launch(a, b, sa, sb, c, plan, writeback_flags, record=None):
     )
     kernel = _asm_gemm[grid](a, b, sa, sb, c, *args, **kwargs)
     if record is not None:
-        record.launch = (_asm_gemm, grid, args, kwargs)
+        record.launch = (_asm_gemm, grid, args, kwargs, kernel)
     return kernel
 
 
@@ -3429,9 +3430,9 @@ def _pipeline(
         # dimensions and layout. Never capture tensors or workspace.
         scalars = (M, N, K, *strides, *C.stride())
         options = {**params, **scales, **kernel_options}
-        _mm_w8a8_fp8_kernel[grid](A, B, SA, SB, C, *scalars, **options)
+        kernel = _mm_w8a8_fp8_kernel[grid](A, B, SA, SB, C, *scalars, **options)
         if _record is not None and FAMILY == _Algorithm.DEFAULT:
-            _record.launch = (_mm_w8a8_fp8_kernel, grid, scalars, options)
+            _record.launch = (_mm_w8a8_fp8_kernel, grid, scalars, options, kernel)
     else:
         _splitk_kernel[(tiles * SPLIT_K,)](
             A, B, partial, M, N, K, *strides, SPLIT_K=SPLIT_K, **params
@@ -3813,8 +3814,18 @@ def _get_tuner(families=(), buffered=False):
 # FlagTune owns selection, pruning, retries and persistence. Only replay exact
 # single-kernel recipes. A pipeline may otherwise allocate a split-K workspace
 # or launch a separate reduction and cannot itself be wrapped by LibEntry.
+# Exact plans are cheap and share binaries. Keep a working set of 16 row
+# counts across seven projections without evicting the recurring tail tiles.
+_PLAN_LIMIT = 128
 _LAUNCHES = OrderedDict()
 _host_check = None
+
+
+def _wide_enabled():
+    value = os.environ.get("FLAGGEMS_HYGON_FP8_WS_WIDE")
+    if value is None:
+        value = os.environ.get("FLAGGEMS_HYGON_FP8_K11_LAB", "1")
+    return value == "1"
 
 
 def _launch_key(a, b, sa, sb, out, m, n, k):
@@ -3835,7 +3846,13 @@ def _launch_key(a, b, sa, sb, out, m, n, k):
     # Use JIT binding for nonstandard extensions. HCU specializes on the
     # size of the underlying allocation, not just the visible tensor shape.
     if knobs.hcu.use_buffer_ops:
-        sizes = tuple(x.untyped_storage().nbytes() < 2**31 for x in (a, b, out, sa, sb))
+        sizes = (
+            a.untyped_storage().nbytes() < 2**31,
+            b.untyped_storage().nbytes() < 2**31,
+            out.untyped_storage().nbytes() < 2**31,
+            sa.untyped_storage().nbytes() < 2**31,
+            sb.untyped_storage().nbytes() < 2**31,
+        )
     else:
         sizes = ()
     return (
@@ -3849,11 +3866,10 @@ def _launch_key(a, b, sa, sb, out, m, n, k):
         (out.stride(), sa.stride(0), sb.stride(0)) if m == 1 or n == 1 else (),
         _asm_gemm,
         _mm_w8a8_fp8_kernel,
-        os.environ.get("FLAGGEMS_HYGON_FP8_WS_WIDE"),
-        os.environ.get("FLAGGEMS_HYGON_FP8_K11_LAB"),
+        _wide_enabled(),
         _flagtune_state_key(),
-        os.getenv("FLAGGEMS_HYGON_FP8_DISPATCH"),
-        os.getenv("FLAGGEMS_HYGON_FP8_PROFILE"),
+        os.environ.get("FLAGGEMS_HYGON_FP8_DISPATCH"),
+        os.environ.get("FLAGGEMS_HYGON_FP8_PROFILE"),
     )
 
 
@@ -3867,6 +3883,7 @@ class _LaunchPlan:
     grid: tuple
     static_args: tuple
     options: dict
+    device_name: str
     entry: object = None
     kernel: object = None
     native: object = None
@@ -3903,7 +3920,7 @@ class _LaunchPlan:
             k,
             m == 1,
             n == 1,
-            str(a.device),
+            self.device_name,
         )
         t._last_benchmark_meta = {}
         # Only a pre-submit rejection may fall through to LibEntry.
@@ -3916,47 +3933,52 @@ class _LaunchPlan:
         self._bind_and_submit((a, b, sa, sb, out))
 
     def _bind_and_submit(self, tensors):
-        # Bind only the selected leaf, outside tuning. LibEntry.run launches
-        # exactly once and returns the compiled kernel and constexpr defaults.
         if self.entry is None:
             self.entry = libentry(cache_binding=True)(self.jit)
-        kernel, defaults = self.entry.run(
+        kernel, _ = self.entry.run(
             *tensors, *self.static_args, grid=self.grid, warmup=False, **self.options
         )
-        if self.kernel is not None or kernel is None:
+        if self.kernel is None:
+            self.bind(kernel, tensors[0].device.index)
+
+    def bind(self, kernel, device):
+        # The JIT already launched this kernel. Only bind for future calls.
+        # A temporary launch hook must not permanently disable the adapter.
+        if kernel is None or _fp8_host.hooks_active():
             return
-        # Keep the module alive for the lifetime of its HIP function pointer.
         self.kernel = kernel
         if getattr(kernel.metadata, "tle_node_buffer_bindings", ""):
             return
-        # An exact plan fixes all arguments except the five live pointers.
-        # Retain LibEntry for any ABI that cannot be bound this way.
-        remaining = self.jit.params[len(tensors) + len(self.static_args) :]
+        remaining = self.jit.params[5 + len(self.static_args) :]
         if not all(
-            p.is_constexpr and (p.name in self.options or p.name in defaults)
+            p.is_constexpr
+            and (p.name in self.options or p.default is not inspect.Parameter.empty)
             for p in remaining
         ):
             return
         grid = (self.grid + (1, 1))[:3]
         scalars = self.static_args[:1] if self.jit is _asm_gemm else self.static_args
-        bound = _fp8_host.bind(kernel, grid, tensors[0].device.index, scalars)
+        bound = _fp8_host.bind(kernel, grid, device, scalars)
         if bound is not None:
             global _host_check
             self.native, _host_check = bound
 
 
-def _remember_launch(key, tuner):
+def _remember_launch(key, tuner, device):
     recorded = tuner.fn.launch
     tuner.fn.launch = None
     config = tuner.best_config
-    if recorded is None:
+    if recorded is None or config.kwargs.get("SPLIT_K") != 1:
         return
-    jit, grid, static_args, opts = recorded
+    jit, grid, static_args, opts, kernel = recorded
     family = config.kwargs.get("FAMILY", _Algorithm.DEFAULT)
     if jit is _mm_w8a8_fp8_kernel:
-        if family != _Algorithm.DEFAULT or config.kwargs["SPLIT_K"] != 1:
+        if family != _Algorithm.DEFAULT:
             return
     elif jit is not _asm_gemm or family not in (
+        # Local reductions complete within a CTA and use the same one-kernel ABI.
+        _Algorithm.LOCAL_SPLIT_K,
+        _Algorithm.LOCAL_SPLIT_K_WIDE,
         _Algorithm.DIRECT_LDS,
         _Algorithm.WS_PANEL,
         _Algorithm.WS_DEEP,
@@ -3966,9 +3988,18 @@ def _remember_launch(key, tuner):
     ):
         return
     plan = _LaunchPlan(
-        tuner, tuner.cache, tuner.configs, config, jit, grid, static_args, opts
+        tuner,
+        tuner.cache,
+        tuner.configs,
+        config,
+        jit,
+        grid,
+        static_args,
+        opts,
+        str(device),
     )
     if plan.valid():
+        plan.bind(kernel, device.index)
         _LAUNCHES[key] = plan
         if len(_LAUNCHES) > _PLAN_LIMIT:
             _LAUNCHES.popitem(last=False)
@@ -3987,15 +4018,7 @@ def _shape_groups(m, n, k):
         f
         for f in _specializations()
         if _eligible_variants(f, m, n, k)
-        and (
-            f.algorithm != _Algorithm.WS_WIDE
-            or f.bm != 128
-            or os.getenv(
-                "FLAGGEMS_HYGON_FP8_WS_WIDE",
-                os.getenv("FLAGGEMS_HYGON_FP8_K11_LAB", "1"),
-            )
-            == "1"
-        )
+        and (f.algorithm != _Algorithm.WS_WIDE or f.bm != 128 or _wide_enabled())
     ]
 
     return tuple(groups), _indexer_sync_domain(m, n, k) or (
@@ -4062,7 +4085,7 @@ def _dispatch(a, b, sa, sb, out, m, n, k, eligible, cacheable=True):
         else:
             tuner.run(*args)
         if key is not None:
-            _remember_launch(key, tuner)
+            _remember_launch(key, tuner, a.device)
         else:
             tuner.fn.launch = None
     return out
@@ -4100,7 +4123,8 @@ def mm_w8a8_fp8_out(a, b, scale_a, scale_b, *, out):
         and scale_a.is_contiguous()
         and scale_b.is_contiguous()
     ):
-        sa, sb = scale_a.view(-1), scale_b.view(-1)
+        sa = scale_a if scale_a.ndim == 1 else scale_a.view(-1)
+        sb = scale_b if scale_b.ndim == 1 else scale_b.view(-1)
         if _host_check is None:
             eligible = _asm_eligible(a, b, sa, sb, out)
         else:

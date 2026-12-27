@@ -1863,6 +1863,107 @@ def test_mm_w8a8_fp8_hygon_launch_cache(monkeypatch, fallback, family_name, m, n
 
 @pytest.mark.mm_w8a8
 @pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+@pytest.mark.parametrize(
+    "family,m,n,k,split_k",
+    [
+        ("LOCAL_SPLIT_K", 16, 1792, 5120, 1),
+        ("LOCAL_SPLIT_K", 16, 4096, 1280, 1),
+        ("LOCAL_SPLIT_K_WIDE", 16, 5120, 2304, 1),
+        ("LOCAL_SPLIT_K", 1, 1792, 5120, 1),
+        ("LOCAL_SPLIT_K_WIDE", 4, 4608, 5120, 1),
+        ("DEFAULT", 617, 1792, 5120, 4),
+    ],
+)
+def test_mm_w8a8_fp8_hygon_split_k_launch_cache(
+    monkeypatch, tmp_path, family, m, n, k, split_k
+):
+    from flag_gems.utils.libentry import LibEntry
+
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    monkeypatch.setenv("FLAGGEMS_HYGON_FP8_DISPATCH", "heuristic")
+    monkeypatch.setenv("USE_FLAGTUNE", "0")
+    monkeypatch.setattr(op, "_LAUNCHES", type(op._LAUNCHES)())
+    path = tmp_path / "profile.json"
+    monkeypatch.setenv("FLAGGEMS_HYGON_FP8_PROFILE", str(path))
+    a = torch.randn((m, k), device=flag_gems.device).to(torch.float8_e4m3fn)
+    b = torch.randn((n, k), device=a.device).to(a.dtype).T
+    sa = torch.ones(m, device=a.device)
+    sb = torch.rand(n, device=a.device)
+    guard = torch.full((m + 16, n), -7, device=a.device, dtype=torch.bfloat16)
+    out = guard[:m]
+    args = (a, b, sa, sb, out)
+    if not op._asm_eligible(*args) or op._launch_key(*args, m, n, k) is None:
+        pytest.skip("Hygon launch cache unavailable")
+    tuner = op._get_tuner(*op._candidate_groups(*args))
+    tuner.apply_flagtune()
+    cfg = next(
+        c
+        for c in tuner.configs
+        if c.kwargs["FAMILY"] == op._Algorithm[family]
+        and c.kwargs["SPLIT_K"] == split_k
+    )
+    exact = {f"{m},{n},{k}": cfg.all_kwargs()}
+    path.write_text(json.dumps(dict(exact=exact, buckets={})))
+
+    def run():
+        sa.mul_(0.5)
+        out.fill_(float("nan"))
+        op.mm_w8a8_fp8_out(a, b, sa, sb, out=out)
+        ref = _scaled_fp8_reference(a, b, sa, sb).to(out.dtype)
+        torch.testing.assert_close(out, ref, rtol=0.01, atol=0.01)
+        assert (guard[m:] == -7).all()
+
+    run()
+    assert tuner.inference_source == "exact"
+    if split_k > 1:
+        # A partial workspace and separate reduction cannot be replayed as one launch.
+        run()
+        assert not op._LAUNCHES
+        return
+
+    (plan,) = op._LAUNCHES.values()
+    assert plan.jit is op._asm_gemm and plan.static_args[0] == m
+
+    calls = []
+    entry_run = LibEntry.run
+
+    def record_entry(self, *args, **kwargs):
+        if self is plan.entry:
+            calls.append("entry")
+        return entry_run(self, *args, **kwargs)
+
+    monkeypatch.setattr(LibEntry, "run", record_entry)
+    if op._fp8_host._extension() is not None:
+        native = plan.native
+        assert native is not None
+
+        def submit(*args):
+            accepted = native(*args)
+            calls.append(accepted)
+            return accepted
+
+        monkeypatch.setattr(plan, "native", submit)
+        run()
+        assert calls == [True]
+        calls.clear()
+        monkeypatch.setattr(plan, "native", lambda *args: False)
+    run()
+    assert calls == ["entry"]
+
+    if op._fp8_host._extension() is not None and m == 1:
+        # A temporary profiler on first dispatch must not poison the plan.
+        op._LAUNCHES.clear()
+        with monkeypatch.context() as tracing:
+            tracing.setattr(op._fp8_host, "hooks_active", lambda: True)
+            run()
+            (plan,) = op._LAUNCHES.values()
+            assert plan.native is None
+        run()
+        assert plan.native is not None
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
 @pytest.mark.parametrize("scalar", [False, True])
 def test_mm_w8a8_fp8_hygon_inference_graph(monkeypatch, tmp_path, scalar):
     op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
