@@ -114,6 +114,7 @@ from .bitwise_xor import (
 from .bitwise_xor_tensor_ import bitwise_xor_tensor_
 from .block_diag import block_diag
 from .bmm import bmm
+from .bmm_out import bmm_out
 from .bmm_w8a8_int8 import bmm_w8a8_int8  # noqa: F401
 from .bmm_w8a8_int8 import bmm_w8a8_int8 as bmm_w8a8
 from .bucketize import bucketize
@@ -759,6 +760,7 @@ __all__ = [
     "bitwise_xor_tensor_",
     "block_diag",
     "bmm",
+    "bmm_out",
     "bmm_w8a8",
     "bucketize",
     "cat",
