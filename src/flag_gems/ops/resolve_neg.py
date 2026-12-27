@@ -27,9 +27,13 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(is_tensor=[True], promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def _negate_small_integer(x):
-    # Negating uint8 or a signed minimum can overflow at the input width.
-    # ATen wraps on narrowing. Do the subtraction in a type that fits first.
-    return (-x.to(tl.int64)).to(x.dtype)
+    # INT_MIN is its own modular negative. Keep it out of the subtraction
+    # even in debug mode. Narrower inputs only need a 32-bit intermediate.
+    if x.dtype == tl.int32:
+        minimum = x == -2147483648
+        safe = tl.where(minimum, 0, x)
+        return tl.where(minimum, x, -safe)
+    return (-x.to(tl.int32)).to(x.dtype)
 
 
 def resolve_neg(A: torch.Tensor):
