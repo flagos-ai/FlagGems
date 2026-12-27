@@ -84,8 +84,7 @@ def bernoulli_kernel(
         tl.store(out_ptr + off_3, y3, mask=off_3 < N)
 
 
-def bernoulli(self, *, generator=None):
-    logger.debug("GEMS_ENFLAME_GCU400 BERNOULLI")
+def _bernoulli_forward(self, *, generator=None):
     assert self.dtype in (
         torch.float16,
         torch.bfloat16,
@@ -105,3 +104,53 @@ def bernoulli(self, *, generator=None):
     with torch_device_fn.device(device):
         bernoulli_kernel[grid](out, self, N, philox_seed, philox_offset, BLOCK=BLOCK)
     return out
+
+
+@triton.jit
+def _bernoulli_zero_kernel(OUT, N, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tl.store(OUT + i, tl.zeros((BLOCK,), OUT.dtype.element_ty), i < N)
+
+
+_ZERO_CODE = {}
+
+
+def _fill_bernoulli_gradient(out, n):
+    block = 1024
+    while triton.cdiv(n, block) > 65535:
+        block *= 2
+    key = (out.device, out.dtype, n, out.data_ptr() & 15)
+    launch = _ZERO_CODE.get(key)
+    if launch is None:
+        grid = (triton.cdiv(n, block), 1, 1)
+        compiled = _bernoulli_zero_kernel[grid](out, n, BLOCK=block, num_warps=4)
+        if len(_ZERO_CODE) >= 256:
+            _ZERO_CODE.clear()
+        _ZERO_CODE[key] = compiled[grid]
+    else:
+        launch(out, n, block)
+
+
+class BernoulliAutograd(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, generator):
+        return _bernoulli_forward(x, generator=generator)
+
+    @staticmethod
+    def backward(ctx, grad):
+        out = torch.empty_like(grad)
+        n = grad.numel()
+        if n:
+            if torch_device_fn.current_device() == grad.device.index:
+                _fill_bernoulli_gradient(out, n)
+            else:
+                with torch_device_fn.device(grad.device):
+                    _fill_bernoulli_gradient(out, n)
+        return out, None
+
+
+def bernoulli(self, *, generator=None):
+    logger.debug("GEMS_ENFLAME_GCU400 BERNOULLI")
+    if torch.is_grad_enabled() and self.requires_grad:
+        return BernoulliAutograd.apply(self, generator)
+    return _bernoulli_forward(self, generator=generator)

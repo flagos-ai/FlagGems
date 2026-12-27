@@ -42,6 +42,11 @@ def test_negative_(shape, dtype):
 def test_negative__low_precision(shape, dtype):
     # uint8 negation wraps around modulo 256 (two's complement), matching
     # the native uint8 semantics.
+    if flag_gems.vendor_name == "enflame" and dtype == torch.uint8 and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side aten negative_ aborts (SIGABRT) on uint8; "
+            "the reference succeeds under --ref cpu"
+        )
     if dtype == torch.uint8:
         inp = torch.randint(0, 200, shape, dtype=dtype, device=flag_gems.device)
     else:

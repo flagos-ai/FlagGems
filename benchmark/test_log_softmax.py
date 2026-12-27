@@ -115,10 +115,21 @@ def _backward_out_build_inputs(plan, dtype, device):
 )
 def test_log_softmax_backward_data_out():
     bench = base.GenericBenchmark2DOnly(
-        op_name="log_softmax_backward_out",
+        op_name=(
+            "log_softmax_backward_data_out"
+            if flag_gems.vendor_name == "enflame"
+            else "log_softmax_backward_out"
+        ),
         case_fn=_backward_out_case_fn,
         build_inputs_fn=_backward_out_build_inputs,
         torch_op=torch._log_softmax_backward_data,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
+
+
+if flag_gems.vendor_name == "enflame":
+    # run_tests.py selects by op-id marker and keys results by op_name.
+    test_log_softmax_backward_data_out.pytestmark.insert(
+        0, pytest.mark.log_softmax_backward_data_out.mark
+    )

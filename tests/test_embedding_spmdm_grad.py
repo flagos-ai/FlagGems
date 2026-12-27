@@ -88,9 +88,16 @@ def _reference_grad_table(grad_output, indices, weights, num_embeddings):
     # the GPU path for the comparison to be meaningful.
     sample_grad_fp32 = sample_grad.reshape(-1, embedding_dim)
     flat_indices = indices.reshape(-1).to(torch.int64)
+    # enflame GCU aten embedding_dense_backward only accepts int32 indices;
+    # int64 indices abort the process. Index values are below num_embeddings.
+    reference_indices = (
+        flat_indices.to(torch.int32)
+        if flag_gems.vendor_name == "enflame"
+        else flat_indices
+    )
     return torch.ops.aten.embedding_dense_backward(
         sample_grad_fp32,
-        flat_indices,
+        reference_indices,
         num_embeddings,
         -1,
         False,

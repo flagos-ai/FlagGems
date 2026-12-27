@@ -276,8 +276,10 @@ if HAS_TLE_RAW:
                 tl.store(tle.gpu.local_ptr(buf, (offs,)), k)
                 tl.store(tle.gpu.local_ptr(buf, (2 * BLOCK_N + offs,)), iv)
             # The region runs NDIGIT passes and, by SRC_IS_B, always leaves the
-            # sorted lanes in v_a/i_a. All four windows are declared as outputs,
-            # which keeps its effects on them visible to the compiler.
+            # sorted lanes in v_a/i_a. A deferred raw region has conservative
+            # Read/Write effects, which keeps its effects on the windows visible
+            # to the compiler; scalar pointers cannot be tle_raw outputs, so
+            # output_indices is empty.
             tle_raw.call(
                 _edsl_argsort_mradix_l1,
                 [
@@ -293,7 +295,7 @@ if HAS_TLE_RAW:
                     # it is handed 0 and the Struct side stores them below.
                     N if IDX_IN_REGION else 0,
                 ],
-                output_indices=[0, 1, 2, 3],
+                output_indices=[],
             )
             # Writeback (Struct): the sorted positions are the only output.
             #   - the region already emitted them for a narrow-key row set
@@ -385,7 +387,7 @@ if HAS_TLE_RAW:
                     NDIGIT,
                     0,
                 ],
-                output_indices=[0, 1, 2, 3],
+                output_indices=[],
             )
             tl.debug_barrier()
             p1 = tl.load(tle.gpu.local_ptr(buf, (2 * BLOCK_N + offs,)))
@@ -413,7 +415,7 @@ if HAS_TLE_RAW:
                     NDIGIT,
                     0,
                 ],
-                output_indices=[0, 1, 2, 3],
+                output_indices=[],
             )
             tl.debug_barrier()
 

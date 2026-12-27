@@ -36,7 +36,7 @@ def _scalar_input_fn(shape, dtype, device):
 def test_rsub_tensor():
     bench = base.GenericBenchmark(
         input_fn=_tensor_input_fn,
-        op_name="rsub_tensor",
+        op_name="rsub" if flag_gems.vendor_name == "enflame" else "rsub_tensor",
         torch_op=torch.rsub,
         dtypes=consts.FLOAT_DTYPES,
     )
@@ -48,7 +48,7 @@ def test_rsub_tensor():
 def test_rsub_scalar():
     bench = base.GenericBenchmark(
         input_fn=_scalar_input_fn,
-        op_name="rsub_scalar",
+        op_name="rsub" if flag_gems.vendor_name == "enflame" else "rsub_scalar",
         torch_op=torch.rsub,
         dtypes=consts.FLOAT_DTYPES,
     )
@@ -66,3 +66,9 @@ def test_rsub_backward():
         is_backward=True,
     )
     bench.run()
+
+
+if flag_gems.vendor_name == "enflame":
+    # run_tests.py selects by op-id marker and keys results by op_name.
+    test_rsub_tensor.pytestmark.insert(0, pytest.mark.rsub.mark)
+    test_rsub_scalar.pytestmark.insert(0, pytest.mark.rsub.mark)

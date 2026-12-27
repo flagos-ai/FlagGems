@@ -15,6 +15,7 @@
 import fcntl
 import json
 import logging
+import math
 import os
 import sys
 from datetime import datetime
@@ -55,6 +56,31 @@ device = flag_gems.device
 
 TIMESTAMP = datetime.now().strftime("%Y%m%d_%H%M%S")
 REPORT_FILE = "accuracy_result.json"
+
+
+def _json_safe(value):
+    """Spell non-finite floats as strings for the accuracy report JSON.
+
+    Test parameters such as ``float("inf")`` are recorded verbatim; the report
+    consumer rejects non-finite JSON floats. Sanitize a copy at the report
+    writer instead of patching the process-wide ``json`` module, which would
+    also corrupt Triton's autotune disk cache (it serializes failed-config
+    timings as ``inf`` and needs to read them back as floats).
+    """
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "nan"
+        if value == math.inf:
+            return "inf"
+        if value == -math.inf:
+            return "-inf"
+        return value
+    if isinstance(value, dict):
+        return {_json_safe(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
 
 # Some CPU reference implementations need PyTorch built with LAPACK/BLAS; a
 # backend image whose CPU torch lacks them fails those references with a
@@ -308,7 +334,14 @@ def pytest_sessionfinish(session, exitstatus):
             },
         }
         with open(report_path, "w") as report:
-            json.dump(existing, report, indent=2, sort_keys=True, default=str)
+            json.dump(
+                _json_safe(existing),
+                report,
+                indent=2,
+                sort_keys=True,
+                default=str,
+                allow_nan=False,
+            )
     if RECORD_LOG:
         logging.info(json.dumps(RUNTEST_INFO, indent=2))
 
@@ -355,7 +388,10 @@ def pytest_runtest_protocol(item, nextitem):
     param_values = {}
     request = item._request
     if hasattr(request, "node") and hasattr(request.node, "callspec"):
-        param_values = request.node.callspec.params
+        # Sanitize at ingestion rather than only when the report is dumped, so
+        # every consumer of TEST_RESULTS sees JSON-safe values. Test parameters
+        # may legitimately be inf/nan (e.g. triplet_margin_loss p=+-inf).
+        param_values = _json_safe(request.node.callspec.params)
 
     TEST_RESULTS[item.nodeid]["params"] = param_values
     # get all mark
@@ -407,7 +443,7 @@ def pytest_terminal_summary(terminalreporter):
             data = existing_data
         json_file.seek(0)
         json_file.truncate()
-        json.dump(data, json_file, indent=2, default=str)
+        json.dump(_json_safe(data), json_file, indent=2, default=str, allow_nan=False)
         json_file.flush()
         os.fsync(json_file.fileno())
 

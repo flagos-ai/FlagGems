@@ -65,7 +65,7 @@ _FP8_COMPARE_DTYPES = tuple(
 
 def _install_complex_randn_shim():
     current = torch.randn
-    if getattr(current, "_flaggems_gcu_complex_safe", False):
+    if getattr(torch, "_flaggems_gcu_shim_complex_randn", False):
         return
 
     def _complex_safe_randn(*args, **kwargs):
@@ -94,6 +94,7 @@ def _install_complex_randn_shim():
 
     _complex_safe_randn._flaggems_gcu_complex_safe = True
     torch.randn = _complex_safe_randn
+    torch._flaggems_gcu_shim_complex_randn = True
 
 
 def _install_complex_isclose_shim():

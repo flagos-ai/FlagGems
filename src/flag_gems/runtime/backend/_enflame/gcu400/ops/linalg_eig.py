@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import logging
 
 import torch
@@ -323,6 +324,8 @@ def _eig_kernel(A, LR, LI, VR, VI, N, MAXIT, BLOCK: tl.constexpr):
 
 def linalg_eig(A):
     logger.debug("GEMS_ENFLAME_GCU400 LINALG_EIG")
+    if torch.is_grad_enabled() and A.requires_grad and A.is_floating_point():
+        return _EigBackward.apply(A)
     if _NATIVE_EIG is not None:
         return _NATIVE_EIG.call_boxed(_DEVICE_KEYSET, A)
 
@@ -361,3 +364,42 @@ def linalg_eig(A):
     eigvals = torch.complex(lr, li).reshape(*batch_shape, n)
     eigvecs = torch.complex(vr, vi).reshape(*batch_shape, n, n)
     return eigvals, eigvecs
+
+
+class _EigBackward(torch.autograd.Function):
+    """Autograd entry that gives ``linalg_eig`` its first-order gradient.
+
+    ``forward`` is this backend's registered forward itself; re-entering
+    ``linalg_eig`` from here is safe because ``autograd.Function.forward`` runs
+    with grad mode disabled, so the guard in ``linalg_eig`` falls through to the
+    forward kernels.
+    """
+
+    @staticmethod
+    def forward(ctx, A):
+        eigenvalues, eigenvectors = linalg_eig(A)
+        ctx.save_for_backward(eigenvalues, eigenvectors)
+        # Eigenvalue-only losses leave grad_v undefined; the backward kernel has
+        # a cheaper HAS_GV=False path instead of a materialized zero matrix.
+        ctx.set_materialize_grads(False)
+        return eigenvalues, eigenvectors
+
+    @staticmethod
+    def backward(ctx, grad_w, grad_v):
+        w, v = ctx.saved_tensors
+        if grad_v is not None and grad_v.numel() == 0:
+            grad_v = None
+        if grad_w is None and grad_v is None:
+            return None
+        return linalg_eig_backward(grad_w, grad_v, w, v)
+
+
+def linalg_eig_backward(grad_w, grad_v, w, v):
+    """First-order matrix gradient from eigenvalues, eigenvectors and their grads."""
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_EIG_BACKWARD")
+    if not (w.is_complex() and v.is_complex()):
+        raise NotImplementedError("linalg_eig_backward requires complex eigenvalues")
+    if grad_w is None and grad_v is None:
+        return None
+    eig_ops = importlib.import_module("flag_gems.ops.linalg_eig")
+    return eig_ops._eig_backward_launch(grad_w, grad_v, w.contiguous(), v.contiguous())

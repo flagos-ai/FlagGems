@@ -41,10 +41,6 @@ def _input_fn(shape, dtype, device):
         },
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
 @pytest.mark.kaiser_window
 def test_kaiser_window():
     bench = base.GenericBenchmark(
@@ -53,13 +49,22 @@ def test_kaiser_window():
         torch_op=torch.kaiser_window,
         dtypes=consts.FLOAT_DTYPES,
     )
+    if flag_gems.vendor_name == "enflame":
+        from .conftest import Config
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(Config, "skip_native", True)
+            patch.setattr(
+                Config,
+                "native_baseline_skip_reason",
+                "torch_gcu has no aten::kaiser_window kernel; the native "
+                "baseline raises 'DispatchStub: missing kernel for gcu'",
+            )
+            bench.run()
+        return
     bench.run()
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
 @pytest.mark.kaiser_window_beta
 def test_kaiser_window_beta():
     bench = base.GenericBenchmark(
@@ -68,4 +73,52 @@ def test_kaiser_window_beta():
         torch_op=torch.kaiser_window,
         dtypes=consts.FLOAT_DTYPES,
     )
+    if flag_gems.vendor_name == "enflame":
+        from .conftest import Config
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(Config, "skip_native", True)
+            patch.setattr(
+                Config,
+                "native_baseline_skip_reason",
+                "torch_gcu has no aten::kaiser_window kernel; the native "
+                "baseline raises 'DispatchStub: missing kernel for gcu'",
+            )
+            bench.run()
+        return
     bench.run()
+
+
+# Only the enflame backend registers the kaiser_window_periodic op id, so this
+# case is collected for enflame only; other vendors keep the two cases above.
+if flag_gems.vendor_name == "enflame":
+
+    def _periodic_input_fn(shape, dtype, device):
+        yield {
+            "window_length": math.prod(shape),
+            "periodic": True,
+            "beta": 12.0,
+            "dtype": dtype,
+            "device": device,
+        },
+
+    def test_kaiser_window_periodic():
+        bench = base.GenericBenchmark(
+            op_name="kaiser_window_periodic",
+            input_fn=_periodic_input_fn,
+            torch_op=torch.kaiser_window,
+            dtypes=consts.FLOAT_DTYPES,
+        )
+        from .conftest import Config
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(Config, "skip_native", True)
+            patch.setattr(
+                Config,
+                "native_baseline_skip_reason",
+                "torch_gcu has no aten::kaiser_window kernel; the native "
+                "baseline raises 'DispatchStub: missing kernel for gcu'",
+            )
+            bench.run()
+
+    test_kaiser_window_periodic.pytestmark = pytest.mark.kaiser_window_periodic

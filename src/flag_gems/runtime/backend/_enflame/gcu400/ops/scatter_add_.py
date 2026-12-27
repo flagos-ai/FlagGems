@@ -536,6 +536,7 @@ def scatter_add_onehot(
     block_j=None,
     num_warps=None,
     has_base=True,
+    grid_cap=4096,
 ):
     """Host-side dispatch for the one-hot path. The trailing-dim rows of inp/out must satisfy is_last_dim_flat."""
     rank = index.dim()
@@ -550,11 +551,11 @@ def scatter_add_onehot(
         block_n = min(triton.next_power_of_2(out_width), 128 if rows <= 128 else 64)
     if block_j is None:
         block_j = min(triton.next_power_of_2(width), 512)
-    block_n = max(2, min(block_n, 32768 // block_j))
+    block_n = max(2, min(block_n, 65536 // block_j))
     block_j = max(2, block_j)
     if num_warps is None:
         num_warps = 2 if rows <= 64 else 1
-    grid = (min(triton.cdiv(rows, block_m), 4096),)
+    grid = (min((rows + block_m - 1) // block_m, grid_cap),)
     scatter_add_onehot_kernel[grid](
         src,
         index,
