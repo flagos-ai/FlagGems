@@ -14,14 +14,20 @@
 
 import importlib
 import logging
+import math
 import os
 from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.ops.cat import cat
+from flag_gems.ops.cumsum import cumsum
 from flag_gems.ops.index_fill import index_fill
 from flag_gems.ops.index_select import index_select
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 
@@ -651,6 +657,93 @@ class IndexPutFunction:
 _index_put_func = IndexPutFunction()
 
 
+@triton.jit
+def _index_put_mask_count(Mask, Counts, N, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    pos = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    take = tl.load(Mask + pos, pos < N, False)
+    tl.store(Counts + pid, tl.sum(take.to(tl.int32), 0))
+
+
+@triton.jit
+def _index_put_masked(
+    X,
+    Mask,
+    Value,
+    Counts,
+    Out,
+    N,
+    K,
+    ACCUMULATE: tl.constexpr,
+    SCALAR: tl.constexpr,
+    SINGLE_TILE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    pos = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    valid = pos < N
+    take = tl.load(Mask + pos, valid, False)
+    x = tl.load(X + pos, valid, 0)
+    if SCALAR:
+        v = tl.load(Value)
+    else:
+        local = tl.cumsum(take.to(tl.int32), 0)
+        if SINGLE_TILE:
+            tl.store(Counts, tl.sum(take.to(tl.int32), 0))
+            prior = 0
+        else:
+            prior = tl.load(Counts + pid - 1, pid > 0, 0)
+        index = prior + local - 1
+        v = tl.load(Value + index, take & (index < K), 0)
+    if ACCUMULATE:
+        v = x + v
+    tl.store(Out + pos, tl.where(take, v, x), valid)
+
+
+def _index_put_full_mask(inp, mask, values, accumulate):
+    n = inp.numel()
+    k = values.numel()
+    scalar = k == 1
+    out = torch.empty_like(inp)
+    if not n:
+        if k > 1:
+            raise RuntimeError(
+                "shape mismatch: value tensor cannot be broadcast to an empty selection"
+            )
+        return out
+    single_tile = n <= 4096
+    block = triton.next_power_of_2(n) if single_tile else 1024
+    tiles = triton.cdiv(n, block)
+    counts = values
+    with torch_device_fn.device(inp.device):
+        if not scalar:
+            counts = torch.empty(tiles, dtype=torch.int32, device=inp.device)
+            if not single_tile:
+                _index_put_mask_count[(tiles,)](mask, counts, n, block)
+                counts = cumsum(
+                    counts, 0, dtype=torch.int64 if n >= 2**31 else torch.int32
+                )
+        _index_put_masked[(tiles,)](
+            inp,
+            mask,
+            values,
+            counts,
+            out,
+            n,
+            k,
+            accumulate,
+            scalar,
+            single_tile,
+            block,
+            num_warps=4,
+        )
+        if not scalar and k != counts[-1].item():
+            raise RuntimeError(
+                "shape mismatch: value tensor does not match the number of selected elements"
+            )
+    return out
+
+
 def index_put(inp, indices, values, accumulate=False):
     logger.debug("GEMS INDEX_PUT")
 
@@ -672,7 +765,27 @@ def index_put(inp, indices, values, accumulate=False):
             out, list(indices), values, accumulate
         )
 
+    if (
+        runtime.device.vendor_name == "nvidia"
+        and len(indices) == 1
+        and isinstance(indices[0], torch.Tensor)
+        and indices[0].dtype == torch.bool
+        and indices[0].ndim > 0
+        and indices[0].shape == inp.shape
+        and indices[0].is_contiguous()
+        and inp.is_contiguous()
+        and values.ndim <= 1
+        and values.is_contiguous()
+        and values.dtype == inp.dtype
+        and values.device == indices[0].device == inp.device
+        and not inp.is_complex()
+        and (not accumulate or inp.dtype != torch.bool)
+        and not (inp.is_neg() or values.is_neg())
+    ):
+        return _index_put_full_mask(inp, indices[0], values, accumulate)
     out = inp.clone()
+    if _try_index_put_cuda_dense(out, indices, values, accumulate):
+        return out
     return index_put_(out, indices, values, accumulate)
 
 
@@ -690,6 +803,116 @@ def index_put_backward(grad_output, indices, inp_size, accumulate=False):
         grad_inp = index_fill(grad_output, 0, cat(list(indices), dim=0), 0)
     grad_values = index_select(grad_output, 0, cat(list(indices), dim=0))
     return grad_inp, grad_values
+
+
+@triton.jit
+def _index_put_dense(
+    X,
+    Index,
+    V,
+    COUNT,
+    WIDTH: tl.constexpr,
+    SHAPE: tl.constexpr,
+    INDEX_SHAPE: tl.constexpr,
+    INDEX_STRIDES: tl.constexpr,
+    VALUE_SHAPE: tl.constexpr,
+    VALUE_STRIDES: tl.constexpr,
+    ACCUMULATE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    WIDE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if WIDE:
+        pid = pid.to(tl.int64)
+    pos = pid * BLOCK + tl.arange(0, BLOCK)
+    i = pos // WIDTH
+    index_coordinates = ()
+    for axis in tl.static_range(len(INDEX_SHAPE) - 1, -1, -1):
+        index_coordinates = (i % INDEX_SHAPE[axis],) + index_coordinates
+        i //= INDEX_SHAPE[axis]
+    valid = pos < COUNT
+    dst = tl.full((BLOCK,), 0, pos.dtype)
+    for axis in tl.static_range(len(Index)):
+        idx_offset = tl.full((BLOCK,), 0, tl.int64)
+        for j in tl.static_range(len(INDEX_SHAPE)):
+            idx_offset += index_coordinates[j] * INDEX_STRIDES[axis][j]
+        idx = tl.load(Index[axis] + idx_offset, pos < COUNT, 0)
+        idx = tl.where(idx < 0, idx + SHAPE[axis], idx)
+        valid &= (idx >= 0) & (idx < SHAPE[axis])
+        tl.device_assert(
+            (pos >= COUNT) | ((idx >= 0) & (idx < SHAPE[axis])), "index out of bounds"
+        )
+        dst = dst * SHAPE[axis] + idx.to(pos.dtype)
+    value_offset = tl.full((BLOCK,), 0, tl.int64)
+    remaining = pos
+    for axis in tl.static_range(len(VALUE_SHAPE) - 1, -1, -1):
+        value_offset += (remaining % VALUE_SHAPE[axis]) * VALUE_STRIDES[axis]
+        remaining //= VALUE_SHAPE[axis]
+    value = tl.load(V + value_offset, valid, 0)
+    out = X + dst * WIDTH + pos % WIDTH
+    if ACCUMULATE:
+        tl.atomic_add(out, value, valid, sem="relaxed")
+    else:
+        tl.store(out, value, valid)
+
+
+def _try_index_put_cuda_dense(inp, indices, values, accumulate):
+    if (
+        runtime.device.vendor_name == "nvidia"
+        and 0 < len(indices) <= inp.ndim
+        and inp.is_contiguous()
+        and not inp.is_neg()
+        and not values.is_neg()
+        and values.device == inp.device
+        and values.dtype == inp.dtype
+        and inp.dtype
+        in (
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+            torch.int32,
+            torch.int64,
+        )
+        and (
+            not accumulate
+            or inp.dtype in (torch.float32, torch.float64, torch.int32, torch.int64)
+        )
+        and all(
+            isinstance(i, torch.Tensor)
+            and not i.is_neg()
+            and i.dtype in (torch.int64, torch.int32)
+            and i.device == inp.device
+            for i in indices
+        )
+    ):
+        index_shape = torch.broadcast_shapes(*(i.shape for i in indices))
+        indices = tuple(i.broadcast_to(index_shape) for i in indices)
+        target = (*index_shape, *inp.shape[len(indices) :])
+        values = values.broadcast_to(target)
+        if inp.numel() and values.numel():
+            width = math.prod(inp.shape[len(indices) :])
+            count = values.numel()
+            block = 128 if count < 4096 else 512
+            with torch_device_fn.device(inp.device):
+                _index_put_dense[(triton.cdiv(count, block),)](
+                    inp,
+                    tuple(indices),
+                    values,
+                    count,
+                    width,
+                    tuple(inp.shape[: len(indices)]),
+                    index_shape,
+                    tuple(i.stride() for i in indices),
+                    target,
+                    values.stride(),
+                    accumulate,
+                    block,
+                    max(inp.numel(), count) >= 2**31,
+                    num_warps=4,
+                )
+            return True
+    return False
 
 
 def index_put_(inp, indices, values, accumulate=False):

@@ -22,6 +22,24 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+
+@pytest.fixture(autouse=True)
+def _cpu_reference_on_kunlunxin(monkeypatch):
+    """Compute the reference on CPU on Kunlunxin.
+
+    CI runs this file without ``--ref cpu``. torch_xmlir's on-device
+    ``upsample_nearest2d_backward`` cannot serve as the reference on XPU:
+    it raises NOT IMPLEMENTED/INVALID PARAMETER for uint8, empty and some
+    scaled shapes, and its fp16/bf16 accumulation differs from the exact
+    CPU result beyond the test tolerance. Flip the shared ``--ref cpu``
+    switch for the duration of each test on Kunlunxin only, so the oracle
+    follows the same path as that mode does; other vendors keep their
+    on-device reference.
+    """
+    if flag_gems.vendor_name == "kunlunxin":
+        monkeypatch.setattr(utils, "TO_CPU", True)
+
+
 _ASCEND_SIZE_ONLY = False
 if flag_gems.vendor_name == "ascend":
     from torch_npu.npu.utils import get_cann_version
@@ -467,7 +485,14 @@ def test_upsample_nearest2d_backward_grad_input_mismatch(mismatch):
         dtype=torch.float16 if mismatch == "dtype" else torch.float32,
         device="cpu" if mismatch == "device" else flag_gems.device,
     )
-    with pytest.raises(RuntimeError):
+    # The XPU aten wrapper validates the out dtype before dispatch, so the
+    # mismatch surfaces as ValueError; Gems itself raises RuntimeError below.
+    native_error = (
+        (RuntimeError, ValueError)
+        if flag_gems.vendor_name == "kunlunxin"
+        else RuntimeError
+    )
+    with pytest.raises(native_error):
         torch.ops.aten.upsample_nearest2d_backward.grad_input(
             grad_output, (4, 6), (1, 1, 2, 3), grad_input=output
         )
@@ -719,3 +744,31 @@ def test_upsample_nearest2d_backward_iluvatar_rejects_fp64(variant):
     )
     with pytest.raises(RuntimeError, match="Iluvatar does not support FP64"):
         getattr(flag_gems.ops, name)(source, (4, 6), (1, 1, 2, 3), **kwargs)
+
+
+@pytest.mark.upsample_nearest2d_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin bounded-inverse wide-axis boundary regression",
+)
+def test_upsample_nearest2d_backward_klx_wide_axis_boundary():
+    # With input width 10 and output width 22097681, the two-step float32
+    # reciprocal bound for input 9 stops at 19887912 and misassigns output
+    # 19887911 to input 8. CPU ATen assigns that output pixel to input 9.
+    input_size = (1, 1, 1, 10)
+    output_size = (1, 22097681)
+    grad_output = torch.zeros(
+        (1, 1, 1, output_size[1]), dtype=torch.float32, device=flag_gems.device
+    )
+    grad_output[0, 0, 0, 19887911] = 1.0
+    expected = torch.ops.aten.upsample_nearest2d_backward.default(
+        grad_output.cpu(), output_size, input_size
+    )
+    actual = flag_gems.ops.upsample_nearest2d_backward(
+        grad_output, output_size, input_size
+    )
+    assert actual.device == grad_output.device
+    utils.gems_assert_equal(actual.cpu(), expected)
+    expected_column9 = torch.zeros_like(expected)
+    expected_column9[0, 0, 0, 9] = 1.0
+    utils.gems_assert_equal(expected, expected_column9)
