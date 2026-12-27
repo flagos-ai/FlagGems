@@ -594,6 +594,7 @@ from .topk import topk
 from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .transform_bias_rescale_qkv import transform_bias_rescale_qkv
 from .trapezoid_x import trapezoid_x
+from .trapezoid_x import trapezoid_x as trapezoid
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .trilinear import _trilinear, _trilinear_out
 from .triplet_margin_loss import triplet_margin_loss
@@ -1280,6 +1281,7 @@ __all__ = [
     "topk",
     "topk_w8a16_fp8",
     "transform_bias_rescale_qkv",
+    "trapezoid",
     "trapezoid_x",
     "triangular_solve",
     "triangular_solve_out",
