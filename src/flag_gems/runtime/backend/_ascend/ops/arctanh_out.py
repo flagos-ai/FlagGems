@@ -34,6 +34,13 @@ def _arctanh_kernel(x_ptr, out_ptr, numel, BLOCK: tl.constexpr):
 
 def arctanh_out(x, out):
     logger.debug("GEMS_ASCEND ARCTANH_OUT")
+    if not x.dtype.is_floating_point:
+        if not out.dtype.is_floating_point:
+            raise RuntimeError(
+                "result type Float can't be cast to the desired output type "
+                f"{out.dtype}"
+            )
+        return arctanh_out(x.to(out.dtype), out)
     x_c = x.contiguous()
     numel = x_c.numel()
     out_flat = out.view(-1)

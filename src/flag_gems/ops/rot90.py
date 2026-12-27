@@ -167,6 +167,12 @@ def rot90(input, k=1, dims=[0, 1]):
         x = x.contiguous()
 
     dim0, dim1 = dims[0], dims[1]
+    # ATen accepts negative plane indices; the permute/inverse-permute bookkeeping
+    # below indexes lists directly, so normalize to non-negative first.
+    if dim0 < 0:
+        dim0 += x.ndim
+    if dim1 < 0:
+        dim1 += x.ndim
     M = x.shape[dim0]
     N = x.shape[dim1]
 
@@ -209,8 +215,18 @@ def rot90(input, k=1, dims=[0, 1]):
 
         # Transpose, rotate 2D plane, transpose back
         x_transposed = x.permute(perm)
-        out_transposed = torch.empty(out_shape, device=x.device, dtype=x.dtype)
-        rot90_2d(x_transposed, k, [0, 1], out_transposed)
+        # The rotate-on-[0,1] kernel works in permuted space, where the swap
+        # of the plane dims (k=1/3) lands on the first two axes. The scratch
+        # buffer must mirror that swapped shape, otherwise the reverse permute
+        # below reads a mismatched layout.
+        transposed_shape = [x.shape[d] for d in perm]
+        if k_norm == 1 or k_norm == 3:
+            transposed_shape[0], transposed_shape[1] = (
+                transposed_shape[1],
+                transposed_shape[0],
+            )
+        out_transposed = torch.empty(transposed_shape, device=x.device, dtype=x.dtype)
+        rot90_2d(x_transposed.contiguous(), k, [0, 1], out_transposed)
         out.copy_(out_transposed.permute(inverse_perm))
 
     return out

@@ -79,10 +79,14 @@ def unbind_copy(input, dim=0):
     logger.debug("GEMS_ASCEND UNBIND_COPY")
     nd = input.dim()
     d = dim + nd if dim < 0 else dim
+    if not 0 <= d < nd:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-nd}, {nd - 1}], but got {dim})"
+        )
 
     D = int(input.shape[d])
     if D == 0:
-        return tuple()
+        return []
 
     lead = list(input.shape[:d])
     trail = list(input.shape[d + 1 :])
@@ -96,23 +100,25 @@ def unbind_copy(input, dim=0):
         inner *= int(s)
 
     out_buf = torch.empty((D, outer, inner), dtype=input.dtype, device=input.device)
-    outs = tuple(out_buf[i].view(slice_shape) for i in range(D))
+    outs = [out_buf[i].view(slice_shape) for i in range(D)]
 
     numel = D * outer * inner
     if numel == 0:
         return outs
 
-    BLOCK = 8192
-    grid = (triton.cdiv(numel, BLOCK),)
     outer_inner = outer * inner
 
     if input.is_contiguous():
+        BLOCK = 8192
+        grid = (triton.cdiv(numel, BLOCK),)
         if d == 0:
             # identity flat copy: output linear == input linear
             _copy_kernel[grid](input, out_buf, numel, BLOCK)
         else:
             _remap_kernel[grid](input, out_buf, numel, D, inner, outer_inner, BLOCK)
     else:
+        BLOCK = 2048
+        grid = (triton.cdiv(numel, BLOCK),)
         strides = input.stride()
         rem_shapes = lead + trail
         rem_strides = list(strides[:d]) + list(strides[d + 1 :])

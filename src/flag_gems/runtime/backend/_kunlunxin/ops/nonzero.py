@@ -208,9 +208,32 @@ def _nz_plan(n_elements):
     return tile, k, grid, chunk
 
 
+@triton.jit
+def _nz_is_nonzero(value, IS_FLOAT: tl.constexpr):
+    """Nonzero test matching torch's ``value != 0``.
+
+    The XPU float compare treats ``-0.0`` as non-zero (measured: ``w != 0``
+    returns True for ``-0.0`` bit patterns), so floating inputs test the
+    magnitude bits after widening to fp32 instead.
+    """
+    if IS_FLOAT:
+        bits = value.to(tl.float32).to(tl.int32, bitcast=True)
+        # The mask leaves a non-negative int32; `> 0` avoids the XPU
+        # `== 0`/`!= 0` fold that turns back into a float compare on bf16.
+        return (bits & 2147483647) > 0
+    return value != 0
+
+
 @libentry()
 @triton.jit
-def _nz_count_kernel(inp, partial, n_elements, TILE: tl.constexpr, K: tl.constexpr):
+def _nz_count_kernel(
+    inp,
+    partial,
+    n_elements,
+    TILE: tl.constexpr,
+    K: tl.constexpr,
+    IS_FLOAT: tl.constexpr,
+):
     pid = ext.program_id(0)
     base = pid * (TILE * K)
     acc = tl.zeros([TILE], dtype=tl.int32)
@@ -224,7 +247,7 @@ def _nz_count_kernel(inp, partial, n_elements, TILE: tl.constexpr, K: tl.constex
         # lanes instead, which keeps all accesses in bounds and exact.
         w = tl.load(inp + tl.minimum(cols, n_elements - 1))
         w = tl.where(m, w, 0)
-        acc += (w != 0).to(tl.int32)
+        acc += _nz_is_nonzero(w, IS_FLOAT).to(tl.int32)
     tl.store(partial + pid, tl.sum(acc, axis=0))
 
 
@@ -241,7 +264,14 @@ def _nz_scan_kernel(partial, prefix, total, nblk: tl.constexpr, PBLOCK: tl.const
 @libentry()
 @triton.jit
 def _nz_write_kernel(
-    inp, prefix, ws, n_elements, size, TILE: tl.constexpr, K: tl.constexpr
+    inp,
+    prefix,
+    ws,
+    n_elements,
+    size,
+    TILE: tl.constexpr,
+    K: tl.constexpr,
+    IS_FLOAT: tl.constexpr,
 ):
     """Compact the flat linear indices of the non-zero lanes into ``ws``.
 
@@ -257,7 +287,7 @@ def _nz_write_kernel(
         cols = base + k * TILE + tl.arange(0, TILE)
         m = cols < n_elements
         w = tl.load(inp + cols, mask=m, other=0)
-        nz = (w != 0) & m
+        nz = _nz_is_nonzero(w, IS_FLOAT) & m
         loc = tl.cumsum(nz.to(tl.int32), axis=0) - 1
         rank = p + run + loc
         dest = tl.where(nz, rank, size + (cols - base)).to(tl.int64)
@@ -392,7 +422,14 @@ def _count_plan(inp, n_elements):
     total = torch.empty((), dtype=torch.int64, device=inp.device)
     pblock = triton.next_power_of_2(grid)
     with torch_device_fn.device(inp.device):
-        _nz_count_kernel[(grid,)](src, partial, n_elements, TILE=tile, K=k)
+        _nz_count_kernel[(grid,)](
+            src,
+            partial,
+            n_elements,
+            TILE=tile,
+            K=k,
+            IS_FLOAT=src.dtype.is_floating_point,
+        )
         _nz_scan_kernel[(1,)](partial, prefix, total, nblk=grid, PBLOCK=pblock)
     return int(total.item()), (tile, k, grid, chunk, prefix)
 
@@ -735,7 +772,14 @@ def _sparse_result(inp, inp_ndim, n_elements, num_nonzeros, as_tuple=False, plan
     dgrid = (triton.cdiv(num_nonzeros, block),)
     with torch_device_fn.device(inp.device):
         _nz_write_kernel[(grid,)](
-            src, prefix, ws, n_elements, num_nonzeros, TILE=tile, K=k
+            src,
+            prefix,
+            ws,
+            n_elements,
+            num_nonzeros,
+            TILE=tile,
+            K=k,
+            IS_FLOAT=src.dtype.is_floating_point,
         )
         for d in range(inp_ndim):
             _nz_delin_dim_kernel[dgrid](
