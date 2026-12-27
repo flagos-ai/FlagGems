@@ -118,6 +118,19 @@ def test_kthvalue_invalid_dim(shape, dim):
 
 
 @pytest.mark.kthvalue
+def test_kthvalue_large_row_count():
+    # One row past Ascend's coreDim limit. Alternate the selected index so
+    # reusing the first row for the final partial launch is observable.
+    rows = 65536
+    inp = torch.arange(3 * rows, dtype=torch.float32).reshape(3, rows)
+    inp[0, 1::2] += 3 * rows
+    expected, expected_idx = torch.kthvalue(inp, 2, dim=0)
+    values, indices = flag_gems.kthvalue(inp.to(flag_gems.device), 2, dim=0)
+    utils.gems_assert_equal(values.cpu(), expected)
+    utils.gems_assert_equal(indices.cpu(), expected_idx)
+
+
+@pytest.mark.kthvalue
 def test_kthvalue_empty_tensor():
     inp = torch.randn(3, 0, dtype=torch.float32, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
