@@ -305,6 +305,7 @@ from flag_gems.ops._lu_with_info import _lu_with_info
 from flag_gems.ops._make_dual import _make_dual
 from flag_gems.ops._masked_scale import _masked_scale
 from flag_gems.ops._masked_softmax import _masked_softmax
+from flag_gems.ops._masked_softmax import _masked_softmax as masked_softmax
 from flag_gems.ops._masked_softmax_backward import _masked_softmax_backward
 from flag_gems.ops._native_batch_norm_legit import (
     _bn_legit_bwd_run as native_batch_norm_legit_backward,
@@ -3317,6 +3318,7 @@ __all__ = [
     "masked_scatter_backward",
     "masked_select",
     "masked_select_backward",
+    "masked_softmax",
     "matmul",
     "matmul_backward",
     "matmul_out",

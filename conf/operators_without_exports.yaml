@@ -137,7 +137,6 @@
 - margin_ranking_loss_backward
 - masked_fill_scalar
 - masked_fill_scalar_
-- masked_softmax
 - masked_softmax_backward
 - mm_self_transpose
 - mm_w8a8

@@ -218,6 +218,11 @@ def _masked_softmax(self, mask, dim=None, mask_type=None):
         )
         mask_contig = mask.reshape(new_shape).broadcast_to(self.shape).contiguous()
 
+    # On Ascend, a strided 2048-element block can exceed the 910B UB.
+    # Let softmax tile long reductions instead of materializing a full block.
+    if self.device.type == "npu" and inner > 1 and BLOCK_K > 1024:
+        return torch.softmax(self.masked_fill(mask_contig, float("-inf")), dim=dim)
+
     if inner >= 16 and 1 < K <= 1024 and M >= 1024:
         block_inner = min(128, max(16, 4096 // BLOCK_K), triton.next_power_of_2(inner))
         grid = (outer * triton.cdiv(inner, block_inner),)
