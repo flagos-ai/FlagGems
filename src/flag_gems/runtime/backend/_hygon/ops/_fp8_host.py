@@ -41,7 +41,7 @@ def hooks_active():
 
 
 def _scalar_args(src, scalars):
-    # Caller passes None for assembly. DEFAULT has nine shape/stride values
+    # Static assembly passes None. DEFAULT has nine shape/stride values
     # fixed by the exact plan, but Triton may specialize some out of the ABI.
     types = {
         "A": "*fp8e4nv",
@@ -56,6 +56,20 @@ def _scalar_args(src, scalars):
     sig = list(src.signature.items())
     if sig[:5] != [(name, types[name]) for name in names]:
         return None
+    if scalars is not None and len(scalars) == 1:
+        # Dynamic assembly uses DEFAULT's pointer order. The binary may be
+        # shared across M, but each exact launch plan binds its own row count.
+        m = scalars[0]
+        if (
+            sig[5:7] != [("M", "i32"), ("ASM", "constexpr")]
+            or any(ty != "constexpr" for _, ty in sig[7:])
+            or src.attrs.get((5,))
+            or (5,) in src.constants
+            or type(m) is not int
+            or not 0 < m < 2**31
+        ):
+            return None
+        return [m]
     fields = (
         ()
         if scalars is None

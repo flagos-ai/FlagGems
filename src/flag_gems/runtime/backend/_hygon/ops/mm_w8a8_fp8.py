@@ -2047,32 +2047,46 @@ def _direct_indexed_emit_run(line):
 _PLAN_LIMIT = 64
 
 
-@lru_cache(maxsize=_PLAN_LIMIT)
 def _asm_program(m, n, k, plan, writeback_flags=False):
     """Build the program and its register constraints from the same tile plan."""
-    a, bm, bn, _ = plan
     if not _shape_supported(plan, m, n, k):
         raise ValueError("Unsupported FP8 assembly tile or tail")
+    # Only small-M schedules and global SA bounds in the narrow/rectangular
+    # epilogues still encode the exact row count in their assembly text.
+    static = plan.small_m or plan.narrow_deep or plan.algorithm == _Algorithm.WS_RECT
+    return _asm_template(
+        m if static else None,
+        n,
+        k,
+        plan,
+        writeback_flags,
+        plan.compiler_store(m, n, k, writeback_flags),
+        bool(m % plan.bm),
+    )
+
+
+@lru_cache(maxsize=_PLAN_LIMIT)
+def _asm_template(static_m, n, k, plan, writeback_flags, compiler_store, tail):
+    a, bm, bn, _ = plan
     if a == _Algorithm.LOCAL_SPLIT_K and bn == 64:
-        return _local_split_index_program(m, plan)
-    compiler_store = plan.compiler_store(m, n, k, writeback_flags)
+        return _local_split_index_program(static_m, plan)
     schedule = _select_schedule(k, plan)
-    code = _scalar_initialization(m, n, k, plan, compiler_store)
-    bounded = m % bm and (
+    code = _scalar_initialization(static_m, n, k, plan, compiler_store)
+    bounded = tail and (
         plan.short_outputs
         or a == _Algorithm.WS_PANEL
         or plan.narrow_deep
         or (a == _Algorithm.WS_RECT and bm == 128)
     )
-    if bounded or (a == _Algorithm.WS_RECT and bm == 256 and m % bm):
+    if bounded or (a == _Algorithm.WS_RECT and bm == 256 and tail):
         code.append("s_mov_b32 s47, s14")
-    _expand_mainloop(code, schedule, plan, n, m)
+    _expand_mainloop(code, schedule, plan, n, static_m, tail)
     if bounded:
         code.append(f"s_mul_i32 s18, s47, {2*n}")
     if a == _Algorithm.WS_TRANSPOSED:
         code.append(_ws_transposed_epilogue())
     elif a == _Algorithm.WS_RECT and bm == 256:
-        code.append(_ws_rect_large_epilogue(m, n))
+        code.append(_ws_rect_large_epilogue(static_m, n))
     elif a == _Algorithm.WS_WIDE:
         cached = (bm == 256 and not plan.long_k) or writeback_flags
         code.append(_asm_epilogue(bm, cached, compiler_store))
@@ -2124,10 +2138,6 @@ def _scalar_initialization(m, n, k, plan, compiler_store):
         constants = {5: k // 128, 7: 128, 11: 0x20000, 15: 0x20000, 50: 128}
         if not compiler_store:
             constants[46] = n
-        if not compiler_store or plan.bm == 192:
-            constants[47] = m
-    elif a == _Algorithm.WS_TRANSPOSED:
-        constants = {47: m}
     elif a == _Algorithm.DIRECT_LDS_SMALL_M:
         constants = {26: m * k, 46: n}
     elif plan.small_m:
@@ -2135,7 +2145,7 @@ def _scalar_initialization(m, n, k, plan, compiler_store):
     return [f"s_mov_b32 s{r}, 0x{v:x}" for r, v in constants.items()]
 
 
-def _expand_mainloop(code, schedule, plan, n, m):
+def _expand_mainloop(code, schedule, plan, n, static_m, tail):
     a, block_m, block_n, _ = plan
     scale_base = 96 if plan.packed_deep else 92
     for line in _expand_asm_schedule(schedule, plan):
@@ -2149,7 +2159,7 @@ def _expand_mainloop(code, schedule, plan, n, m):
                         f"s_mov_b64 s[{desc}:{desc+1}], s[{ptr}:{ptr+1}]",
                         (
                             "s_lshl_b32 s14, s47, 2"
-                            if desc == 12 and m % block_m
+                            if desc == 12 and tail
                             else f"s_mov_b32 s{desc+2}, {width*4}"
                         ),
                     )
@@ -2175,7 +2185,7 @@ def _expand_mainloop(code, schedule, plan, n, m):
                     n,
                     block_n,
                     ws_deep_narrow=line == "@write_deep",
-                    tail_m=m if m % block_m else 0,
+                    tail_m=static_m if tail else 0,
                 )
             )
         elif a == _Algorithm.LOCAL_SPLIT_K:
@@ -2186,7 +2196,7 @@ def _expand_mainloop(code, schedule, plan, n, m):
 
 
 def _build_asm_constraints(code, plan, compiler_store):
-    """Tie the 15 scalar inputs to SGPR outputs, then append the per-lane ABI."""
+    """Tie the scalar inputs to SGPR outputs, then append the per-lane ABI."""
     a, block_m, block_n, _ = plan
     large_rect = a == _Algorithm.WS_RECT and block_m == 256
     direct = a == _Algorithm.DIRECT_LDS
@@ -2208,6 +2218,12 @@ def _build_asm_constraints(code, plan, compiler_store):
         vgpr_count = 241 if plan.narrow_deep else 256
     descriptors = (10, 14, 8, 9, 12, 13) if ws or direct else (30, 31, 32, 33, 34, 35)
     fixed = [0, 2, 3, 28, 29, *descriptors, *scale_regs]
+    # The wide and transposed epilogues bound global scales/stores by M.
+    # Other schedules can use s47 for the tile-local rows left instead.
+    if a == _Algorithm.WS_TRANSPOSED or (
+        a == _Algorithm.WS_WIDE and (not compiler_store or block_m == 192)
+    ):
+        fixed.append(47)
     # Scalar operands 0..14 carry the fixed ABI, then each schedule
     # exports its live VGPRs and optional output descriptor.
     offset_regs = scales = ()
@@ -2481,7 +2497,7 @@ def _store_ws_transposed(
     values,
     byte_offset,
     scales,
-    WS_TRANSPOSED_M: tl.constexpr,
+    num_rows,
     WS_TRANSPOSED_N: tl.constexpr,
     c,
 ):
@@ -2501,7 +2517,7 @@ def _store_ws_transposed(
                     offset,
                     c.to(tl.uint32),
                     (c >> 32).to(tl.uint32),
-                    WS_TRANSPOSED_M * WS_TRANSPOSED_N * 2,
+                    num_rows * WS_TRANSPOSED_N * 2,
                     0x20000,
                 ),
                 dtype=tl.uint32,
@@ -2569,13 +2585,13 @@ def _descriptor_limits(
     cols_left,
     TILE_K: tl.constexpr,
     DESC_STRIDE: tl.constexpr,
-    WS_TRANSPOSED_M: tl.constexpr,
+    TRANSPOSED: tl.constexpr,
     PANEL_N: tl.constexpr,
     WS_PANEL_N: tl.constexpr,
     SHORTS: tl.constexpr,
 ):
     # Indexed descriptors count rows. Byte limits include the 16-byte base bias.
-    if WS_TRANSPOSED_M:
+    if TRANSPOSED:
         b_limit = cols_left
         a_limit = rows_left * TILE_K + 16
     elif PANEL_N or WS_PANEL_N or SHORTS:
@@ -2589,13 +2605,14 @@ def _descriptor_limits(
     return b_limit, a_limit
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def _asm_gemm(
     A,
     B,
-    C,
     SA,
     SB,
+    C,
+    M,
     ASM: tl.constexpr,
     CON: tl.constexpr,
     FIXED: tl.constexpr,
@@ -2612,10 +2629,9 @@ def _asm_gemm(
     PANEL_BN: tl.constexpr = 0,
     SHORT_N: tl.constexpr = 0,
     WS_PANEL_N: tl.constexpr = 0,
-    WS_TRANSPOSED_M: tl.constexpr = 0,
+    TRANSPOSED: tl.constexpr = False,
     WS_TRANSPOSED_N: tl.constexpr = 0,
     WIDE_N: tl.constexpr = 0,
-    OUTPUT_M: tl.constexpr = 0,
     OUTPUT_N: tl.constexpr = 0,
     TILE_K: tl.constexpr = 0,
     TILE_M: tl.constexpr = 256,
@@ -2652,14 +2668,14 @@ def _asm_gemm(
     # WS_TRANSPOSED indexes B by row and A by byte. Other pipelines index A
     # by descriptor stride and B by byte, with a 16-byte base adjustment.
     if WS8 or PHYSICAL or SHORTS:
-        rows_left = OUTPUT_M - pid_m * TILE_M
+        rows_left = M - pid_m * TILE_M
         cols_left = OUTPUT_N - pid_n * TILE_N
         b_limit, a_limit = _descriptor_limits(
             rows_left,
             cols_left,
             TILE_K,
             DESC_STRIDE,
-            WS_TRANSPOSED_M,
+            TRANSPOSED,
             PANEL_N,
             WS_PANEL_N,
             SHORTS,
@@ -2688,6 +2704,8 @@ def _asm_gemm(
         sa.to(tl.uint32),
         (sa >> 32).to(tl.uint32),
     ]
+    if FIXED == 16:
+        operands += [M.to(tl.uint32)]
     if WS8 or PHYSICAL:
         if PHYSICAL:
             index = hcu_libdevice.thread_idx(0)
@@ -2728,9 +2746,9 @@ def _asm_gemm(
             for j in tl.static_range(5):
                 operands += [scale_args[j].to(tl.uint32)]
         # Producer wave packets contain 4 KiB each. WS_TRANSPOSED exchanges A and B.
-        strips: tl.constexpr = 6 if WS_TRANSPOSED_M or PANEL_N else 8
+        strips: tl.constexpr = 6 if TRANSPOSED or PANEL_N else 8
         deep: tl.constexpr = SHORTS == 32 or PANEL_BN == 96
-        wide: tl.constexpr = not WS_TRANSPOSED_M and TILE_N == 256
+        wide: tl.constexpr = not TRANSPOSED and TILE_N == 256
         width: tl.constexpr = 16 if deep else 8
         wave_id = index // 64
         if wide:
@@ -2761,11 +2779,11 @@ def _asm_gemm(
         if not (WS_PANEL_N or SHORTS == 32):
             # WS_TRANSPOSED maps waves along N. Panel stores already include the M base.
             local_row = lane // 16 + (
-                0 if WS_TRANSPOSED_M else wave_id * (16 if deep else 32)
+                0 if TRANSPOSED else wave_id * (16 if deep else 32)
             )
             row = pid_m * TILE_M + local_row
             col = pid_n * TILE_N + (lane % 16) * (8 if wide else 1)
-            if WS_TRANSPOSED_M:
+            if TRANSPOSED:
                 col += wave_id * 32
             store_row = local_row if PANEL_N else row
             offsets = (4 * col, 4 * row, 2 * (store_row * OUTPUT_N + col))
@@ -2939,10 +2957,8 @@ def _asm_gemm(
         _store_packed(values, byte_offset, descriptor, SHORTS, SHORT_N)
     elif WS_PANEL_N:
         _store_ws_panel(values, byte_offset, descriptor, WS_PANEL_N, TILE_M)
-    elif WS_TRANSPOSED_M:
-        _store_ws_transposed(
-            values, byte_offset, scales, WS_TRANSPOSED_M, WS_TRANSPOSED_N, c
-        )
+    elif TRANSPOSED:
+        _store_ws_transposed(values, byte_offset, scales, M, WS_TRANSPOSED_N, c)
     elif WIDE_N:
         _store_wide(values, byte_offset, scales, WIDE_N, c)
     elif SMALL_M_BLOCK_N == 64:
@@ -3205,17 +3221,16 @@ def _asm_launch(a, b, sa, sb, c, plan, writeback_flags, record=None):
     short_outputs = plan.short_outputs
     options = {"enable_scalar_asm_workgroup": True} if num_warps in (10, 12) else {}
     grid = (triton.cdiv(n, block_n), triton.cdiv(m, block_m), 1)
-    constants = (asm, con, *abi)
+    args = (m, asm, con, *abi)
     kwargs = dict(
         PANEL_N=n if plan.panel_output else 0,
         PANEL_BN=block_n if plan.panel_output else 0,
         SHORT_N=n if short_outputs else 0,
         SHORTS=short_outputs,
         WS_PANEL_N=(n if algorithm == _Algorithm.WS_PANEL else 0),
-        WS_TRANSPOSED_M=m if algorithm == _Algorithm.WS_TRANSPOSED else 0,
+        TRANSPOSED=algorithm == _Algorithm.WS_TRANSPOSED,
         WS_TRANSPOSED_N=n if algorithm == _Algorithm.WS_TRANSPOSED else 0,
         WIDE_N=n if wide else 0,
-        OUTPUT_M=m,
         OUTPUT_N=n,
         TILE_K=k,
         TILE_N=block_n,
@@ -3231,9 +3246,9 @@ def _asm_launch(a, b, sa, sb, c, plan, writeback_flags, record=None):
         num_stages=1,
         **options,
     )
-    kernel = _asm_gemm[grid](a, b, c, sa, sb, *constants, **kwargs)
+    kernel = _asm_gemm[grid](a, b, sa, sb, c, *args, **kwargs)
     if record is not None:
-        record.launch = (_asm_gemm, grid, constants, kwargs)
+        record.launch = (_asm_gemm, grid, args, kwargs)
     return kernel
 
 
@@ -3898,12 +3913,7 @@ class _LaunchPlan:
             and self.native(a, b, out, sa, sb)
         ):
             return
-        tensors = (
-            (a, b, sa, sb, out)
-            if self.jit is _mm_w8a8_fp8_kernel
-            else (a, b, out, sa, sb)
-        )
-        self._bind_and_submit(tensors)
+        self._bind_and_submit((a, b, sa, sb, out))
 
     def _bind_and_submit(self, tensors):
         # Bind only the selected leaf, outside tuning. LibEntry.run launches
@@ -3928,7 +3938,7 @@ class _LaunchPlan:
         ):
             return
         grid = (self.grid + (1, 1))[:3]
-        scalars = self.static_args if self.jit is _mm_w8a8_fp8_kernel else None
+        scalars = self.static_args[:1] if self.jit is _asm_gemm else self.static_args
         bound = _fp8_host.bind(kernel, grid, tensors[0].device.index, scalars)
         if bound is not None:
             global _host_check

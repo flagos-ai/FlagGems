@@ -14,6 +14,7 @@
 
 import importlib
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -854,6 +855,94 @@ def test_mm_w8a8_fp8_hygon_frozen_search_space():
             for config in legal
         }
         assert meta in legal_metas
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_dynamic_m_program():
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    wide = op._Plan(op._Algorithm.WS_WIDE, 128, 256)
+    partial = op._Plan(op._Algorithm.WS_WIDE, 192, 256)
+    transposed = op._Plan(op._Algorithm.WS_TRANSPOSED, 192, 256)
+    for plan, n, k, first, second in (
+        (wide, 5120, 2304, 240, 241),
+        (partial, 4608, 5120, 992, 1024),
+        (transposed, 5120, 8192, 617, 619),
+    ):
+        assert all(op._matches_shape(plan, m, n, k) for m in (first, second))
+        program = op._asm_program(first, n, k, plan)
+        assert program == op._asm_program(second, n, k, plan)
+        asm, constraints, abi = program
+        # The sixteenth SGPR must be a tied input, never a clobber.
+        operands = constraints.split(",")
+        assert abi[0] == 16 and operands[15] == "={s47}"
+        assert operands[sum(abi[:-1]) + 15] == "15"
+        assert "~{s47}" not in operands and "s_mov_b32 s47," not in asm
+
+    # Full tiles can use unbounded stores. Keep these distinct from tails.
+    for plan, n, k, full in (
+        (wide, 5120, 2304, 256),
+        (op._Plan(op._Algorithm.DIRECT_LDS, 128, 128), 1792, 5120, 512),
+    ):
+        aligned = op._asm_program(full, n, k, plan)
+        tail = op._asm_program(full - 16, n, k, plan)
+        assert aligned[2][0] == 15 and aligned != tail
+        assert tail == op._asm_program(full - 15, n, k, plan)
+    for plan, m in ((wide, 0), (partial, 991), (wide, 1025)):
+        with pytest.raises(ValueError):
+            op._asm_program(m, 4608, 5120, plan)
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_dynamic_m_abi():
+    host = importlib.import_module("flag_gems.runtime.backend._hygon.ops._fp8_host")
+    signature = dict(
+        A="*fp8e4nv",
+        B="*fp8e4nv",
+        SA="*fp32",
+        SB="*fp32",
+        C="*bf16",
+        M="i32",
+        ASM="constexpr",
+    )
+    src = SimpleNamespace(signature=signature, constants={}, attrs={})
+    assert host._scalar_args(src, (241,)) == [241]
+    for args in ((), (0,), (-1,), (True,), (2**31,), (241, 5120)):
+        assert host._scalar_args(src, args) is None
+    for extra in (dict(M="i64"), dict(M="constexpr"), dict(K="i32")):
+        src.signature = {**signature, **extra}
+        assert host._scalar_args(src, (241,)) is None
+    src.signature = signature
+    src.attrs = {(5,): [("tt.divisibility", 16)]}
+    assert host._scalar_args(src, (241,)) is None
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_dynamic_m_kernel():
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    plan = op._Plan(op._Algorithm.WS_WIDE, 128, 256)
+    n, k = 5120, 2304
+    a = torch.randn((256, k), device=flag_gems.device).to(torch.float8_e4m3fn)
+    b = torch.randn((n, k), device=a.device).to(a.dtype).T
+    sa = torch.rand(256, device=a.device)
+    sb = torch.rand(n, device=a.device)
+    storage = torch.empty((256, n), dtype=torch.bfloat16, device=a.device)
+    hashes = set()
+    for m in (240, 241):
+        args = (a[:m], b, sa[:m], sb, storage[:m])
+        if not op._is_gfx938(a.device):
+            pytest.skip("WS_WIDE requires gfx938")
+        assert op._asm_plan_eligible(plan, *args)
+        storage.fill_(-7)
+        kernel = op._asm_launch(*args, plan, False)
+        hashes.add(kernel.hash)
+        assert op._fp8_host._scalar_args(kernel.src, (m,)) == [m]
+        ref = _scaled_fp8_reference(*args[:4]).to(storage.dtype)
+        torch.testing.assert_close(args[-1], ref, rtol=0.01, atol=0.01)
+        assert (storage[m:] == -7).all()
+    assert len(hashes) == 1
 
 
 @pytest.mark.mm_w8a8
