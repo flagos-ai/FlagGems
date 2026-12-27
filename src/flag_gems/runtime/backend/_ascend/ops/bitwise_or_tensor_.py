@@ -28,11 +28,15 @@ single mask-free TLE vec-explicit tile kernel:
     identical value because a | b is idempotent, so the overlap is race-free.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton on this backend)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_GRID = 65535  # driver coreDim ceiling for a flattened 1-D grid
 _MAX_TILE_BYTES = 32768  # per live UB tile -> 3 live tiles ~= 96 KB of ~192 KB
@@ -201,6 +205,7 @@ def _launch_tile(a, b, n):
 
 def bitwise_or_tensor_(A, B):
     """In-place bitwise OR: A |= B (broadcasting), returns A."""
+    logger.debug("GEMS_ASCEND BITWISE_OR_TENSOR_")
     n = A.numel()
     if n == 0:
         return A

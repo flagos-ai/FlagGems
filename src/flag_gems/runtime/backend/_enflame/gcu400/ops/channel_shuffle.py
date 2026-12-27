@@ -46,27 +46,63 @@ def channel_shuffle_kernel(
     CONTIGUOUS: tl.constexpr,
     BLOCK: tl.constexpr,
     GRID: tl.constexpr,
+    ROWS: tl.constexpr,
 ):
     # Flat (N, C, S) view: the permutation moves whole S-wide rows, so the
     # contiguous path copies each row as one DMA transfer instead of a
     # per-element strided gather; only the scalar row index is permuted.
     if CONTIGUOUS:
         tiles: tl.constexpr = (S + BLOCK - 1) // BLOCK
-        total = (N // S) * tiles
+        total = (N // S // ROWS) * tiles
         pid = tl.program_id(0)
-        for t in tl.range(pid, total, GRID):
-            row = t // tiles
-            tile = t % tiles
-            c = row % C
-            src_c = (c % GROUPS) * (C // GROUPS) + c // GROUPS
-            s = tile * BLOCK + tl.arange(0, BLOCK)
-            src = X + (row - c + src_c) * S + s
-            dst = O + row * S + s
-            if S % BLOCK == 0:
-                tl.store(dst, tl.load(src))
-            else:
-                mask = s < S
-                tl.store(dst, tl.load(src, mask, other=0), mask)
+        if ROWS == 4:
+            # Issue four row loads before the stores to expose DMA overlap.
+            for t in tl.range(pid, total, GRID):
+                rg = t // tiles
+                tile = t % tiles
+                s = tile * BLOCK + tl.arange(0, BLOCK)
+                base = rg * 4
+                c0 = base % C
+                c1 = c0 + 1
+                c2 = c0 + 2
+                c3 = c0 + 3
+                r0 = base - c0 + (c0 % GROUPS) * (C // GROUPS) + c0 // GROUPS
+                r1 = base + 1 - c1 + (c1 % GROUPS) * (C // GROUPS) + c1 // GROUPS
+                r2 = base + 2 - c2 + (c2 % GROUPS) * (C // GROUPS) + c2 // GROUPS
+                r3 = base + 3 - c3 + (c3 % GROUPS) * (C // GROUPS) + c3 // GROUPS
+                if S % BLOCK == 0:
+                    a0 = tl.load(X + r0 * S + s)
+                    a1 = tl.load(X + r1 * S + s)
+                    a2 = tl.load(X + r2 * S + s)
+                    a3 = tl.load(X + r3 * S + s)
+                    tl.store(O + base * S + s, a0)
+                    tl.store(O + (base + 1) * S + s, a1)
+                    tl.store(O + (base + 2) * S + s, a2)
+                    tl.store(O + (base + 3) * S + s, a3)
+                else:
+                    mask = s < S
+                    a0 = tl.load(X + r0 * S + s, mask, other=0)
+                    a1 = tl.load(X + r1 * S + s, mask, other=0)
+                    a2 = tl.load(X + r2 * S + s, mask, other=0)
+                    a3 = tl.load(X + r3 * S + s, mask, other=0)
+                    tl.store(O + base * S + s, a0, mask)
+                    tl.store(O + (base + 1) * S + s, a1, mask)
+                    tl.store(O + (base + 2) * S + s, a2, mask)
+                    tl.store(O + (base + 3) * S + s, a3, mask)
+        else:
+            for t in tl.range(pid, total, GRID):
+                row = t // tiles
+                tile = t % tiles
+                c = row % C
+                src_c = (c % GROUPS) * (C // GROUPS) + c // GROUPS
+                s = tile * BLOCK + tl.arange(0, BLOCK)
+                src = X + (row - c + src_c) * S + s
+                dst = O + row * S + s
+                if S % BLOCK == 0:
+                    tl.store(dst, tl.load(src))
+                else:
+                    mask = s < S
+                    tl.store(dst, tl.load(src, mask, other=0), mask)
     else:
         # Non-contiguous gradients are gathered through their own strides.
         i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -103,7 +139,10 @@ def _channel_shuffle_permute(x, groups):
                 block = _shuffle_block(spatial, x.element_size())
                 tiles = (spatial + block - 1) // block
                 rows = x.numel() // spatial
-                channel_shuffle_kernel[(min(_SHUFFLE_GRID, rows * tiles),)](
+                channels = x.shape[1]
+                row_group = 4 if channels % 4 == 0 and rows % 4 == 0 else 1
+                work = (rows // row_group) * tiles
+                channel_shuffle_kernel[(min(_SHUFFLE_GRID, work),)](
                     x,
                     out,
                     x.numel(),
@@ -115,6 +154,7 @@ def _channel_shuffle_permute(x, groups):
                     True,
                     block,
                     _SHUFFLE_GRID,
+                    row_group,
                 )
             else:
                 channel_shuffle_kernel[(triton.cdiv(x.numel(), 512),)](
@@ -129,6 +169,7 @@ def _channel_shuffle_permute(x, groups):
                     False,
                     512,
                     _SHUFFLE_GRID,
+                    1,
                 )
     return out
 
@@ -149,7 +190,7 @@ class ChannelShuffleFunction(torch.autograd.Function):
 
 
 def channel_shuffle(input: torch.Tensor, groups: int) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME CHANNEL_SHUFFLE")
+    logger.debug("GEMS_ENFLAME_GCU400 CHANNEL_SHUFFLE")
     if torch.is_grad_enabled() and input.requires_grad:
         return ChannelShuffleFunction.apply(input, groups)
     return _channel_shuffle_permute(input, groups)

@@ -49,7 +49,7 @@ logger = logging.getLogger(__name__)
 
 
 def normal_functional(self, mean=0.0, std=1.0, *, generator=None):
-    logger.debug("GEMS_ENFLAME NORMAL_FUNCTIONAL")
+    logger.debug("GEMS_ENFLAME_GCU400 NORMAL_FUNCTIONAL")
     shape = self.shape
     device = self.device
 

@@ -609,7 +609,7 @@ def renorm_backward_kernel(
 
 def renorm_backward(grad, self, p, dim, maxnorm):
     """Compute the renorm gradient with one fused Triton kernel launch."""
-    logger.debug("GEMS_ENFLAME RENORM_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 RENORM_BACKWARD")
     if dim < 0:
         dim += self.ndim
     grad_input = torch.empty(self.shape, dtype=self.dtype, device=self.device)
@@ -657,7 +657,7 @@ class RenormFunction(torch.autograd.Function):
 
 
 def renorm(input, p, dim, maxnorm):
-    logger.debug("GEMS_ENFLAME RENORM")
+    logger.debug("GEMS_ENFLAME_GCU400 RENORM")
     if torch.is_grad_enabled() and input.requires_grad:
         return RenormFunction.apply(input, p, dim, maxnorm)
     return _renorm_impl(input, p, dim, maxnorm)
@@ -682,6 +682,7 @@ def _renorm_impl(input, p, dim, maxnorm):
 
 
 def renorm_(input, p, dim, maxnorm):
+    logger.debug("GEMS_ENFLAME_GCU400 RENORM_")
     d = _renorm_dim(input, dim)
     p_mode, pf, inv_p = _renorm_prepare(p)
     maxn = float(maxnorm)

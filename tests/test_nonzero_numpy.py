@@ -19,6 +19,7 @@ import flag_gems
 
 from .accuracy_utils import (
     BOOL_TYPES,
+    BYTE_DTYPES,
     FLOAT_DTYPES,
     INT_DTYPES,
     REDUCTION_SHAPES,
@@ -41,6 +42,27 @@ def test_nonzero_numpy(shape, dtype):
         inp = torch.randint(-3, 3, shape, device=flag_gems.device).to(dtype)
     else:
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = to_reference(inp, False)
+
+    ref_out = torch.ops.aten.nonzero_numpy(ref_inp)
+    res_out = flag_gems.nonzero_numpy(inp)
+
+    assert len(res_out) == len(ref_out), "Number of output tensors should match"
+    for res_t, ref_t in zip(res_out, ref_out):
+        gems_assert_equal(res_t, ref_t)
+
+
+@pytest.mark.nonzero_numpy
+@pytest.mark.parametrize("shape", NONZERO_SHAPES)
+@pytest.mark.parametrize("dtype", BYTE_DTYPES)
+def test_nonzero_numpy_low_precision(shape, dtype):
+    # Native nonzero_numpy is implemented for int8/uint8; fp8 is not (the
+    # native kernel raises "nonzero_cuda not implemented"), so fp8 is not
+    # covered here.
+    if dtype == torch.uint8:
+        inp = torch.randint(0, 3, shape, dtype=dtype, device=flag_gems.device)
+    else:
+        inp = torch.randint(-3, 3, shape, dtype=dtype, device=flag_gems.device)
     ref_inp = to_reference(inp, False)
 
     ref_out = torch.ops.aten.nonzero_numpy(ref_inp)

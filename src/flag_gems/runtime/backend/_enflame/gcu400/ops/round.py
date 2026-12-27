@@ -70,6 +70,9 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.kernel_utils import PreparedLaunch
+
+from .bernoulli import _bernoulli_zero_kernel, _zero_fill_plan
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +105,7 @@ def round_kernel(
     IS_FP32: tl.constexpr,
     IS_FP16: tl.constexpr,
     IS_BF16: tl.constexpr,
+    IS_FP8: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -124,6 +128,8 @@ def round_kernel(
                 out = tl.cast(
                     round_half_to_even_impl(tl.cast(x, tl.float32)), tl.bfloat16
                 )
+            elif IS_FP8:
+                out = round_half_to_even_impl(tl.cast(x, tl.float32))
         else:
             scale = 10.0**decimals
             if IS_FP32:
@@ -138,6 +144,9 @@ def round_kernel(
                 out = tl.cast(
                     round_half_to_even_impl(x_fp32 * scale) / scale, tl.bfloat16
                 )
+            elif IS_FP8:
+                x_fp32 = tl.cast(x, tl.float32)
+                out = round_half_to_even_impl(x_fp32 * scale) / scale
             else:
                 out = x
 
@@ -197,6 +206,7 @@ def _launch_round(input, output, decimals):
     IS_FP32 = dtype == torch.float32
     IS_FP16 = dtype == torch.float16
     IS_BF16 = dtype == torch.bfloat16
+    IS_FP8 = dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
     BLOCK = 1024 if N_total < 65536 else 4096
     grid_size = min((N_total + BLOCK - 1) // BLOCK, NUM_SIPS * 2)
 
@@ -209,6 +219,7 @@ def _launch_round(input, output, decimals):
             IS_FP32=IS_FP32,
             IS_FP16=IS_FP16,
             IS_BF16=IS_BF16,
+            IS_FP8=IS_FP8,
             BLOCK=BLOCK,
             num_warps=4,
         )
@@ -294,16 +305,34 @@ def round_func(input, decimals=0):
     return output
 
 
-@triton.jit
-def round_backward_kernel(grad_input, n_elements, BLOCK_SIZE: tl.constexpr):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-    tl.store(grad_input + offsets, 0.0, mask=mask)
+_ZERO_PLANS = {}
+
+
+def _zero_fill_backward(out, n_elements):
+    device_index = out.device.index or 0
+    key = (device_index, out.dtype, n_elements)
+    fill = _ZERO_PLANS.get(key)
+    if fill is None:
+        block, grid, num_warps = _zero_fill_plan(n_elements)
+        fill = PreparedLaunch(
+            _bernoulli_zero_kernel,
+            grid,
+            (block, n_elements % block == 0),
+            options={"num_warps": num_warps},
+        )
+        if len(_ZERO_PLANS) >= 256:
+            _ZERO_PLANS.clear()
+        _ZERO_PLANS[key] = fill
+    if torch_device_fn.current_device() == device_index:
+        fill(out, n_elements)
+    else:
+        with torch_device_fn.device(out.device):
+            fill(out, n_elements)
 
 
 def round_backward(grad):
     """Return the zero derivative of round with one Triton launch."""
-    logger.debug("GEMS_ENFLAME ROUND_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ROUND_BACKWARD")
     grad_input = torch.empty(
         grad.shape,
         dtype=grad.dtype,
@@ -313,13 +342,7 @@ def round_backward(grad):
     if n_elements == 0:
         return grad_input
 
-    block_size = 1024
-    with torch_device_fn.device(grad.device):
-        round_backward_kernel[(triton.cdiv(n_elements, block_size),)](
-            grad_input,
-            n_elements,
-            BLOCK_SIZE=block_size,
-        )
+    _zero_fill_backward(grad_input, n_elements)
     return grad_input
 
 
@@ -334,14 +357,14 @@ class RoundAutogradFunction(torch.autograd.Function):
 
 
 def round(input, decimals=0):
-    logger.debug("GEMS_ENFLAME ROUND")
+    logger.debug("GEMS_ENFLAME_GCU400 ROUND")
     if torch.is_grad_enabled() and input.requires_grad:
         return RoundAutogradFunction.apply(input, decimals)
     return round_func(input, decimals=decimals)
 
 
 def round_out(input, *, decimals=0, out=None):
-    logger.debug("GEMS_ENFLAME ROUND_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ROUND_OUT")
     if out is None:
         return round_func(input, decimals=decimals)
     if not isinstance(input, torch.Tensor):
@@ -363,7 +386,7 @@ def round_out(input, *, decimals=0, out=None):
 
 
 def round_(input, *, decimals=0):
-    logger.debug("GEMS_ENFLAME ROUND_")
+    logger.debug("GEMS_ENFLAME_GCU400 ROUND_")
     if not isinstance(input, torch.Tensor):
         raise TypeError("round expects a torch.Tensor.")
     if input.is_complex():

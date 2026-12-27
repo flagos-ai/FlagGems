@@ -338,6 +338,7 @@ def compute_B_grad(A, d_output, alpha):
 
 
 def baddbmm(bias, A, B, beta=1.0, alpha=1.0):
+    logger.debug("GEMS_KUNLUNXIN BADDBMM")
     return BaddbmmFunction.apply(bias, A.contiguous(), B.contiguous(), beta, alpha)
 
 

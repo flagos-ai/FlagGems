@@ -156,7 +156,7 @@ def test_mH_0d_warns_and_conjugates():
         res_real.untyped_storage().data_ptr() == inp_real.untyped_storage().data_ptr()
     )
 
-    inp_cplx = torch.randn((), dtype=torch.complex64, device=flag_gems.device)
+    inp_cplx = utils.randn((), dtype=torch.complex64, device=flag_gems.device)
     res_cplx = flag_gems.ops.mH(inp_cplx)
     assert res_cplx.is_conj()
     assert (

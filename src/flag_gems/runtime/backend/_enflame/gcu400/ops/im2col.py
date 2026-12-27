@@ -51,7 +51,44 @@ def _compute_output_dims(H, W, kH, kW, dH, dW, pH, pW, sH, sW):
     configs=runtime.get_tuned_config("im2col"),
     key=["rows_total", "L"],
 )
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "N",
+        "C",
+        "H",
+        "W",
+        "kH",
+        "kW",
+        "dH",
+        "dW",
+        "pH",
+        "pW",
+        "sH",
+        "sW",
+        "outH",
+        "outW",
+        "rows_total",
+        "L",
+    ],
+    do_not_specialize_on_alignment=[
+        "N",
+        "C",
+        "H",
+        "W",
+        "kH",
+        "kW",
+        "dH",
+        "dW",
+        "pH",
+        "pW",
+        "sH",
+        "sW",
+        "outH",
+        "outW",
+        "rows_total",
+        "L",
+    ],
+)
 def im2col_kernel(
     x_ptr,  # *Pointer* to input tensor [N, C, H, W]
     out_ptr,  # *Pointer* to output tensor [N, C*kH*kW, outH*outW]
@@ -74,16 +111,16 @@ def im2col_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    pid0 = tl.program_id(0)
-    pid1 = tl.program_id(1)
+    pid_col = tl.program_id(0)
+    pid_row = tl.program_id(1)
 
     # Tile decomposition must use the autotuned BLOCK_M, not a host-fixed value.
     num_row_tiles = tl.cdiv(rows_total, BLOCK_M)
-    n = pid0 // num_row_tiles
-    row_tile = pid0 % num_row_tiles
+    n = pid_row // num_row_tiles
+    row_tile = pid_row % num_row_tiles
 
     row_offsets = row_tile * BLOCK_M + tl.arange(0, BLOCK_M)
-    col_offsets = pid1 * BLOCK_N + tl.arange(0, BLOCK_N)
+    col_offsets = pid_col * BLOCK_N + tl.arange(0, BLOCK_N)
 
     mask_rows = row_offsets < rows_total
     mask_cols = col_offsets < L
@@ -149,9 +186,10 @@ def _launch_im2col_kernel(x, out, kH, kW, dH, dW, pH, pW, sH, sW):
     if rows_total == 0 or L == 0 or N == 0:
         return  # Nothing to do
 
+    # Column tiles go on grid.x because grid.y is capped at 255 on this backend.
     grid = lambda meta: (  # noqa: E731
-        N * triton.cdiv(rows_total, meta["BLOCK_M"]),
         triton.cdiv(L, meta["BLOCK_N"]),
+        N * triton.cdiv(rows_total, meta["BLOCK_M"]),
     )
 
     im2col_kernel[grid](
@@ -184,7 +222,7 @@ def im2col_backward(
     ``im2col`` (unfold) is linear in the input, so its adjoint is ``col2im``
     (fold) with the same kernel/dilation/padding/stride parameters.
     """
-    logger.debug("GEMS_ENFLAME IM2COL_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 IM2COL_BACKWARD")
     kH, kW = _parse_2tuple(kernel_size, "kernel_size")
     dH, dW = _parse_2tuple(dilation, "dilation")
     pH, pW = _parse_2tuple(padding, "padding")
@@ -242,7 +280,7 @@ class Im2colFunction(torch.autograd.Function):
 
 
 def im2col(input, kernel_size, dilation=1, padding=0, stride=1):
-    logger.debug("GEMS_ENFLAME IM2COL")
+    logger.debug("GEMS_ENFLAME_GCU400 IM2COL")
     return Im2colFunction.apply(input, kernel_size, dilation, padding, stride)
 
 

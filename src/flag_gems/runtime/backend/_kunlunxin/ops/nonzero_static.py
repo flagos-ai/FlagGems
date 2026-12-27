@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import operator
 
 import torch
@@ -21,6 +22,8 @@ import triton.language as tl
 from flag_gems.ops.nonzero_static import nonzero_static as _nonzero_static
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+
+logger = logging.getLogger(__name__)
 
 # NOTE (2026-09-05, nonzero_static structural rewrite)
 # ---------------------------------------------------------
@@ -373,6 +376,7 @@ def _finish_ndim(workspace, total, input, size, ndim, out, fill_value, shape):
 
 
 def nonzero_static(input: torch.Tensor, *, size: int, fill_value: int = -1):
+    logger.debug("GEMS_KUNLUNXIN NONZERO_STATIC")
     size = _check_int_arg(size, "size")
     fill_value = _check_int_arg(fill_value, "fill_value")
     if size < 0:

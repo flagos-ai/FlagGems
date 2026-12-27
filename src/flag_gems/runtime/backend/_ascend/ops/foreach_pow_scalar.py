@@ -707,6 +707,7 @@ def foreach_pow_scalar(self, exponent):
     are produced with the copy op / an all-true initialiser while the remaining
     entries go through the fused executor.
     """
+    logger.debug("GEMS_ASCEND FOREACH_POW_SCALAR")
     ts = _check_tensor_list(self, "self")
     if isinstance(exponent, bool) and any(t.dtype is torch.bool for t in ts):
         outs = [None] * len(ts)

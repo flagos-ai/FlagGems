@@ -88,7 +88,7 @@ class MaximumFunction(torch.autograd.Function):
 
 
 def maximum(X, Y):
-    logger.debug("GEMS_ENFLAME MAXIMUM")
+    logger.debug("GEMS_ENFLAME_GCU400 MAXIMUM")
     if X.device != Y.device:
         # ATen treats a 0-d CPU operand as a wrapped scalar (result dtype from
         # the device operand) and rejects a non-scalar CPU operand.  The

@@ -43,7 +43,7 @@ def clip_func_max(x, maxi):
 
 
 def clip(A, mini=None, maxi=None):
-    logger.debug("GEMS_TSINGMICRO CLIP")
+    logger.debug("GEMS_TSINGMICRO_TX81 CLIP")
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
     elif mini is None:
@@ -55,7 +55,7 @@ def clip(A, mini=None, maxi=None):
 
 
 def clip_(A, mini=None, maxi=None):
-    logger.debug("GEMS_TSINGMICRO CLIP_")
+    logger.debug("GEMS_TSINGMICRO_TX81 CLIP_")
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
     elif mini is None:

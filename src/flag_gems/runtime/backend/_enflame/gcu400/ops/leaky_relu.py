@@ -177,7 +177,7 @@ def _over_int32_domain(n_elements):
 
 
 def leaky_relu(A, negative_slope=0.01):
-    logger.debug("GEMS_ENFLAME LEAKY_RELU")
+    logger.debug("GEMS_ENFLAME_GCU400 LEAKY_RELU")
     n = A.numel()
     if _over_int32_domain(n):
         from flag_gems.ops.leaky_relu import leaky_relu as _public
@@ -191,7 +191,7 @@ def leaky_relu(A, negative_slope=0.01):
 
 
 def leaky_relu_(A, negative_slope=0.01):
-    logger.debug("GEMS_ENFLAME LEAKY_RELU_")
+    logger.debug("GEMS_ENFLAME_GCU400 LEAKY_RELU_")
     n = A.numel()
     if _over_int32_domain(n):
         from flag_gems.ops.leaky_relu import leaky_relu_ as _public
@@ -209,7 +209,7 @@ def leaky_relu_(A, negative_slope=0.01):
 
 
 def leaky_relu_out(A, negative_slope=0.01, *, out=None):
-    logger.debug("GEMS_ENFLAME LEAKY_RELU_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LEAKY_RELU_OUT")
     n = A.numel()
     if out is None:
         return leaky_relu(A, negative_slope)

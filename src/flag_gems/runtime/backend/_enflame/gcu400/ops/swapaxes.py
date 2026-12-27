@@ -28,9 +28,14 @@ functional form is used instead of the ``Tensor.transpose`` method because the
 instance-method attribute lookup is measurably slower on this runtime.
 """
 
+import logging
+
 import torch
+
+logger = logging.getLogger(__name__)
 
 
 def swapaxes(self: torch.Tensor, axis0: int, axis1: int) -> torch.Tensor:
     """Return a view of ``self`` with ``axis0`` and ``axis1`` exchanged."""
+    logger.debug("GEMS_ENFLAME_GCU400 SWAPAXES")
     return torch.transpose(self, axis0, axis1)

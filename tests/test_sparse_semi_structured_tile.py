@@ -261,8 +261,14 @@ def test_sparse_semi_structured_tile(shape, dtype, algorithm):
     #    the aten kernel writing past the defined tile grid (the rows are
     #    padded with -inf, the tail is not part of the compressed
     #    representation), so only the defined width is compared there.
-    utils.gems_assert_equal(packed, a_packed)
-    defined_w = rows_r // 2
+    if flag_gems.vendor_name == "mthreads" and dtype == torch.bfloat16:
+        # MUSA's native bf16 kernel emits garbage in padded rows instead of
+        # the -inf fill, so compare only the defined real rows/columns.
+        utils.gems_assert_equal(packed[:rows], a_packed[:rows])
+        defined_w = rows // 2
+    else:
+        utils.gems_assert_equal(packed, a_packed)
+        defined_w = rows_r // 2
     utils.gems_assert_equal(packed_t[:, :defined_w], a_packed_t[:, :defined_w])
 
     # 3. threads_masks (deterministic per-thread selection bitmask)

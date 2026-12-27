@@ -46,9 +46,13 @@ Launch strategy
   bit-identical to ATen's round-to-nearest conversion.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # dtype plumbing
@@ -475,6 +479,7 @@ def _one(t, dev, stream):
 
 
 def foreach_reciprocal_(self):
+    logger.debug("GEMS_METAX FOREACH_RECIPROCAL_")
     if not isinstance(self, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")
     if type(self) is not list:

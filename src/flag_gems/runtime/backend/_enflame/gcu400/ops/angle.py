@@ -189,7 +189,7 @@ def _angle_backward_kernel(
 
 def angle_backward(grad_output, inp):
     """Compute the angle adjoint in one Triton kernel."""
-    logger.debug("GEMS_ENFLAME ANGLE_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ANGLE_BACKWARD")
     is_complex = inp.dtype in (torch.complex32, torch.complex64)
     grad_input = torch.empty_like(inp)
     if is_complex:
@@ -240,7 +240,7 @@ class AngleFunction(torch.autograd.Function):
 
 
 def angle(input_tensor: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME ANGLE")
+    logger.debug("GEMS_ENFLAME_GCU400 ANGLE")
     if torch.is_grad_enabled() and input_tensor.requires_grad:
         return AngleFunction.apply(input_tensor)
     return _angle_impl(input_tensor)

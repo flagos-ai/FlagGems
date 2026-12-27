@@ -274,7 +274,7 @@ def _router_kernel(
 
 
 def router_gemm(input, weight):
-    logger.debug("GEMS METAX ROUTER GEMM")
+    logger.debug("GEMS_METAX ROUTER_GEMM ROUTER GEMM")
     m, k = input.shape
     n = weight.shape[0]
     sxm, sxk = input.stride()

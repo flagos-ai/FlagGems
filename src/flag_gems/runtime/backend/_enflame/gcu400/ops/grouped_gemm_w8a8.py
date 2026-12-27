@@ -166,7 +166,7 @@ def grouped_gemm_w8a8(
     Rows of ``A``/``C`` are contiguous expert groups in ascending expert order;
     ``m_rows`` holds the nonnegative group lengths.
     """
-    logger.debug("GEMS_ENFLAME GROUPED_GEMM_W8A8")
+    logger.debug("GEMS_ENFLAME_GCU400 GROUPED_GEMM_W8A8")
     if A.ndim != 2 or B.ndim != 3:
         raise ValueError("A must be [M,K] and B must be [E,N,K]")
     M, K = A.shape

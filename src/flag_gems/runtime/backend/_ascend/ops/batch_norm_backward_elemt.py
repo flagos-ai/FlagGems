@@ -42,11 +42,14 @@ do not lower on this build (they become memref<?xf16> and fail
 TritonToLinalgIncubated), hence static shapes only.
 """
 
+import logging
+
 import torch
-import torch_npu  # noqa: F401  (must be imported before triton in this environment)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -250,6 +253,7 @@ def _pick_block(S):
 def batch_norm_backward_elemt(
     grad_out, input, mean, invstd, weight, sum_dy, sum_dy_xmu, count
 ):
+    logger.debug("GEMS_ASCEND BATCH_NORM_BACKWARD_ELEMT")
     x = input
     g = grad_out
 
