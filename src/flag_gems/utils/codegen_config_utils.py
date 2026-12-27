@@ -79,6 +79,10 @@ def mthreads_heuristics_for_num_warps(tile_size):
         return 4
 
 
+def evas_heuristics_for_num_warps(tile_size):
+    return 1
+
+
 @dataclass
 class CodeGenConfig:
     max_tile_size: int
@@ -192,6 +196,13 @@ CODEGEN_COFIGS = {
         True,
         prefer_1d_tile=True,
     ),
+    vendors.EVAS: CodeGenConfig(
+        8192,
+        (65536, 65536, 65536),
+        1,
+        False,
+        prefer_1d_tile=True,
+    ),
 }
 
 HEURISTICS_CONFIG = {
@@ -203,6 +214,7 @@ HEURISTICS_CONFIG = {
     vendors.SUNRISE: sunrise_heuristics_for_num_warps,
     vendors.ENFLAME: enflame_heuristics_for_num_warps,
     vendors.MTHREADS: mthreads_heuristics_for_num_warps,
+    vendors.EVAS: evas_heuristics_for_num_warps,
 }
 
 

@@ -159,3 +159,35 @@ def test_embedding_dense_backward(
     # grad_output, indices, num_weights, padding_idx, scale_grad_by_freq)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.embedding
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+@pytest.mark.parametrize("num_indices", [6, 65537])
+def test_evas_embedding_row_shards(monkeypatch, num_indices):
+    import sys
+
+    if not torch.lpu.is_double_die_enabled():
+        pytest.skip("requires a split embedding table")
+    src = torch.randn(65, 128, dtype=torch.float32)
+    weight = torch.ops.lpu.empty_with_format(
+        src.shape, dtype=src.dtype, device=flag_gems.device, split_dim=0
+    )
+    weight.copy_(src)
+    assert weight.split_dim() == 0
+    rows = torch.tensor([0, 31, 32, 33, 64, 0])
+    idx = rows.repeat((num_indices + 5) // 6)[:num_indices]
+    backend = sys.modules[flag_gems.embedding.__module__]
+    original = backend._try_unzip_row_shards
+    used_fast_path = False
+
+    def track_path(*args, **kwargs):
+        nonlocal used_fast_path
+        result = original(*args, **kwargs)
+        used_fast_path = result is not None
+        return result
+
+    monkeypatch.setattr(backend, "_try_unzip_row_shards", track_path)
+    result = flag_gems.embedding(weight, idx.to(weight.device))
+    utils.gems_assert_close(result, src[idx], src.dtype)
+    assert used_fast_path

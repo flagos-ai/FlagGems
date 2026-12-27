@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.scatter import _can_use_dense_scatter
+
 logger = logging.getLogger(__name__)
 
 
@@ -48,12 +50,7 @@ def scatter_add_kernel_1(
 
 
 def scatter_add_(x, dim, index, src):
-    if (
-        index.numel() == 0
-        or not all(t.is_contiguous() for t in (x, index, src))
-        or x.numel() >= 2**31
-        or dim % max(x.ndim, 1) != x.ndim - 1
-    ):
+    if not _can_use_dense_scatter(x, index, src) or dim % x.ndim != x.ndim - 1:
         from flag_gems.ops.scatter_add import scatter_add_ as common_scatter
 
         return common_scatter(x, dim, index, src)
@@ -84,34 +81,18 @@ def scatter_add_0_impl(inp, dim, index, src):
 
 
 def scatter_add_1_impl(x, dim, index, src):
-    from flag_gems.utils import dim_compress
+    from flag_gems.utils.reduction_helpers import contiguous_cast, copy_to
 
-    index_dim_n = index.size(dim)
-    inp_dim_n = x.size(dim)
-    origin = x
-    if dim != x.ndim - 1:
-        x = dim_compress(x, dim)
-    if dim != x.ndim - 1:
-        src = dim_compress(src, dim)
-    if dim != x.ndim - 1:
-        index = dim_compress(index, dim)
+    # The caller selects this kernel only for a dense last axis with matching
+    # outer extents. Each index contributes one update, even for repeated rows.
+    n = index.numel()
+    work = x
+    if x.dtype in (torch.float16, torch.bfloat16):
+        work = contiguous_cast(x, torch.float32)
 
-    all_elem = max(x.numel(), index.numel())
-    grid = lambda meta: (triton.cdiv(all_elem, meta["BLOCK_SIZE"] * meta["LOOP"]),)
-
-    dtype_convert = False
-    if x.dtype == torch.float16 or x.dtype == torch.bfloat16:
-        dtype_convert = True
-        x = x.to(torch.float32)
-
-    scatter_add_kernel_1[grid](
-        index_dim_n, inp_dim_n, x, index, src, all_elem, BLOCK_SIZE=256, LOOP=1
+    scatter_add_kernel_1[(triton.cdiv(n, 256),)](
+        index.size(dim), x.size(dim), work, index, src, n, BLOCK_SIZE=256, LOOP=1
     )
-    if dim != x.ndim - 1:
-        order = [i for i in range(x.ndim - 1)]
-        order.insert(dim, x.ndim - 1)
-        if dtype_convert:
-            return origin.copy_(x.to(src.dtype).permute(order))
-        return x.permute(order)
-    else:
-        return x.to(src.dtype)
+    if work is not x:
+        copy_to(x, work)
+    return x

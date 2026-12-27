@@ -29,15 +29,21 @@ logger = logging.getLogger(__name__)
 # matrix orders beyond the Triton kernel's supported range never re-enters
 # FlagGems -- a plain ``torch.cholesky`` call here would recurse into this very
 # function. Guarded for older PyTorch versions without ``torch.library.get_kernel``.
-_CAN_CAPTURE_NATIVE_KERNEL = hasattr(torch.library, "get_kernel")
+_CAN_CAPTURE_NATIVE_KERNEL = False
 
-if _CAN_CAPTURE_NATIVE_KERNEL:
-    _NATIVE_CHOLESKY = torch.library.get_kernel(
-        torch.ops.aten.cholesky.default, runtime.device.dispatch_key
-    )
-    _DEVICE_KEYSET = torch._C.DispatchKeySet(
-        getattr(torch._C.DispatchKey, runtime.device.dispatch_key)
-    )
+if hasattr(torch.library, "get_kernel"):
+    try:
+        _NATIVE_CHOLESKY = torch.library.get_kernel(
+            torch.ops.aten.cholesky.default, runtime.device.dispatch_key
+        )
+        _DEVICE_KEYSET = torch._C.DispatchKeySet(
+            getattr(torch._C.DispatchKey, runtime.device.dispatch_key)
+        )
+        _CAN_CAPTURE_NATIVE_KERNEL = True
+    except (AttributeError, RuntimeError) as e:
+        # Some PyTorch builds do not expose ``aten::cholesky``; importing
+        # flag_gems must not fail because of that.
+        logger.debug("Cannot capture native aten::cholesky kernel: %s", e)
 
 
 @triton.jit

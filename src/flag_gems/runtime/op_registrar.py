@@ -268,6 +268,153 @@ class GeneralOpRegistrar:
         for dispatch_key, dispatch_fn in dispatch_impls:
             self.lib.impl(key, dispatch_fn, dispatch_key)
 
+        if self.device.vendor == common.vendors.KUNLUNXIN and key in (
+            "scatter.src",
+            "scatter.reduce",
+            "scatter_.src",
+            "scatter_.reduce",
+            "scatter_add",
+            "scatter_add_",
+        ):
+            self._register_kunlun_scatter_views(key, dispatch_impls)
+
+        if (
+            key in self._COMPLEX_REDUCTIONS
+            and self.device.vendor == common.vendors.KUNLUNXIN
+        ):
+            self._register_kunlun_reduction_views(key)
+
+    _COMPLEX_REDUCTIONS = {
+        "sum",
+        "sum.dim_IntList",
+        "sum.out",
+        "sum.IntList_out",
+        "mean",
+        "mean.dim",
+        "prod",
+        "prod.dim_int",
+    }
+
+    def _register_kunlun_reduction_views(self, key):
+        import torch
+
+        get_kernel = getattr(torch.library, "get_kernel", None)
+        if get_kernel is None:
+            warnings.warn(
+                "KunlunXin complex view routing requires torch.library.get_kernel; "
+                "using the native math-bit fallback."
+            )
+            return
+
+        name, _, overload = key.partition(".")
+        op = getattr(getattr(torch.ops.aten, name), overload or "default")
+        device = self.device.name
+        negative = torch._C.DispatchKey.Negative
+        conjugate = torch._C.DispatchKey.Conjugate
+
+        def handler(native):
+            def dispatch(keys, inp, *args, **kwargs):
+                # Math-bit registrations are global, including other devices
+                # and real reductions. Keep their original boxed paths.
+                out = kwargs.get("out")
+                dtype = kwargs.get("dtype")
+                if (
+                    inp.device.type == device
+                    and inp.layout == torch.strided
+                    and (
+                        out is None
+                        or (out.device == inp.device and out.layout == torch.strided)
+                    )
+                    and (
+                        inp.is_complex()
+                        or (out is not None and out.is_complex())
+                        or (dtype is not None and dtype.is_complex)
+                    )
+                ):
+                    # complex_reduction consumes lazy input/output flags itself.
+                    # The native fallbacks can first clone/copy the view.
+                    return op.redispatch(
+                        keys.remove(negative).remove(conjugate), inp, *args, **kwargs
+                    )
+                return native.call_boxed(keys, inp, *args, **kwargs)
+
+            return dispatch
+
+        # Capture both original handlers before installing either override.
+        # Own the overrides in the same Library as the device entry.
+        bits = ("Negative", "Conjugate")
+        native_handlers = [(bit, get_kernel(op, bit)) for bit in bits]
+        for bit, native in native_handlers:
+            self.lib.impl(key, handler(native), bit, with_keyset=True)
+
+    def _register_kunlun_scatter_views(self, key, dispatch_impls):
+        import torch
+
+        get_kernel = getattr(torch.library, "get_kernel", None)
+        if get_kernel is None:
+            warnings.warn(
+                "KunlunXin scatter view routing requires torch.library.get_kernel; "
+                "using native Negative dispatch."
+            )
+            return
+        name, _, overload = key.partition(".")
+        op = getattr(getattr(torch.ops.aten, name), overload or "default")
+        native = get_kernel(op, "Negative")
+        negative = torch._C.DispatchKey.Negative
+        device = self.device.name
+
+        def dispatch(keys, inp, dim, index, src, **kwargs):
+            # XPU's native Negative fallback can strip the sign while copying
+            # storage. The scatter kernels already consume the logical values.
+            # Negative is global, so keep native dispatch for all other inputs.
+            if (
+                inp.device.type == device
+                and index.device == src.device == inp.device
+                and inp.layout == index.layout == src.layout == torch.strided
+                and not inp.is_complex()
+                and not src.is_complex()
+            ):
+                return op.redispatch(
+                    keys.remove(negative), inp, dim, index, src, **kwargs
+                )
+            return native.call_boxed(keys, inp, dim, index, src, **kwargs)
+
+        self.lib.impl(key, dispatch, "Negative", with_keyset=True)
+
+        if key not in ("scatter.src", "scatter_add"):
+            return
+        grad_key = f"Autograd{self.reg_key}"
+        if any(k == grad_key for k, _ in dispatch_impls):
+            return
+        autograd = get_kernel(op, grad_key)
+
+        class LogicalGradient(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, grad):
+                from flag_gems.ops.resolve_neg import resolve_neg
+
+                return resolve_neg(grad)
+
+            @staticmethod
+            def backward(ctx, grad):
+                # Materializing the logical values is an identity on gradients.
+                return grad
+
+        def materialize(grad):
+            if grad.is_neg() and not grad.is_complex():
+                return LogicalGradient.apply(grad)
+
+        def with_grad(keys, inp, dim, index, src):
+            # Native scatter backward passes the incoming gradient to gather
+            # and scatter.value. XPU drops its negative bit in those calls.
+            # Keep both the native graph and the selected forward kernel.
+            out = autograd.call_boxed(keys, inp, dim, index, src)
+            if out.requires_grad and not out.is_complex():
+                out.register_hook(materialize)
+            return out
+
+        self.lib.impl(key, with_grad, grad_key, with_keyset=True)
+
     def for_each(self):
         for key, func, extra_dispatch_keys in self.config:
             try:

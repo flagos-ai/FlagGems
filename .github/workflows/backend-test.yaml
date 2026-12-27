@@ -221,7 +221,7 @@ jobs:
           # managed by `compiler` and must remain intact for later CI steps.
           BACKEND="${{ inputs.backend }}" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
             python3 tools/enforce_pinned_compiler.py "${{ inputs.backend }}"
-          pip install .[test]
+          pip install ".[test]" filelock
       - name: Soft-reset XPU (prevent NOC errors)
         shell: bash --login -e -o pipefail {0}
         run: |

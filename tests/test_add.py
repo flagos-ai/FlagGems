@@ -42,6 +42,25 @@ def test_add(shape, alpha, dtype, caplog):
 
 
 @pytest.mark.add
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_add_alpha_one(shape, dtype, caplog):
+    # utils.SCALARS never contains 1.0, so without this case CI never
+    # executes the alpha == 1 fast paths (e.g. the Ascend handwritten add).
+    inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp2 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp1 = utils.to_reference(inp1, True)
+    ref_inp2 = utils.to_reference(inp2, True)
+
+    ref_out = torch.add(ref_inp1, ref_inp2, alpha=1)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.add)):
+        res_out = flag_gems.add(inp1, inp2, alpha=1)
+
+    assert f"{utils.gems_log_prefix(flag_gems.add)} ADD" in caplog.text
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.add
 @pytest.mark.skipif(
     flag_gems.vendor_name == "ascend",
     reason="Issues #3267: Ascend NPU does not support complex32 dtype",
@@ -208,6 +227,31 @@ def test_add_backward(shape, alpha, dtype):
     assert direct_grads[0].data_ptr() == grad.data_ptr()
     utils.gems_assert_close(direct_grads[0], ref_grads[0], dtype)
     utils.gems_assert_close(direct_grads[1], ref_grads[1], dtype)
+
+
+@pytest.mark.add_backward
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_add_alpha_one_backward(shape, dtype):
+    # alpha == 1 with requires_grad: inference-only fast paths (e.g. the
+    # Ascend handwritten add) must decline and route through the generic
+    # AddFunction so gradients still flow.
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    other = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    grad = torch.randn_like(inp)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    ref_other = utils.to_reference(other.detach()).requires_grad_()
+    ref_grad_output = utils.to_reference(grad)
+    res_inp = inp.detach().requires_grad_()
+    res_other = other.detach().requires_grad_()
+
+    ref_out = torch.add(ref_inp, ref_other, alpha=1)
+    res_out = flag_gems.add(res_inp, res_other, alpha=1)
+    ref_grads = torch.autograd.grad(ref_out, (ref_inp, ref_other), ref_grad_output)
+    res_grads = torch.autograd.grad(res_out, (res_inp, res_other), grad)
+
+    utils.gems_assert_close(res_grads[0], ref_grads[0], dtype)
+    utils.gems_assert_close(res_grads[1], ref_grads[1], dtype)
 
 
 @pytest.mark.add_backward

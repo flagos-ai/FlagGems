@@ -22,6 +22,7 @@ import triton
 import triton.language as tl
 
 import flag_gems
+from flag_gems.ops.scatter import _can_use_dense_scatter
 from flag_gems.utils import dim_compress, libentry, restride_dim
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer
@@ -495,12 +496,7 @@ def scatter_add_1(x, dim, index, src):
 
 
 def scatter_add_(x, dim, index, src):
-    if (
-        index.numel() == 0
-        or not all(t.is_contiguous() for t in (x, index, src))
-        or x.numel() >= 2**31
-        or dim % max(x.ndim, 1) != x.ndim - 1
-    ):
+    if not _can_use_dense_scatter(x, index, src) or dim % x.ndim != x.ndim - 1:
         from flag_gems.ops.scatter_add import scatter_add_ as common_scatter
 
         return common_scatter(x, dim, index, src)
@@ -534,12 +530,7 @@ def scatter_add_(x, dim, index, src):
 
 
 def scatter_add(inp, dim, index, src):
-    if (
-        index.numel() == 0
-        or not all(t.is_contiguous() for t in (inp, index, src))
-        or inp.numel() >= 2**31
-        or dim % max(inp.ndim, 1) != inp.ndim - 1
-    ):
+    if not _can_use_dense_scatter(inp, index, src) or dim % inp.ndim != inp.ndim - 1:
         from flag_gems.ops.scatter_add import scatter_add as common_scatter
 
         return common_scatter(inp, dim, index, src)

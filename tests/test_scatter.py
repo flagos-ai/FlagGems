@@ -185,7 +185,7 @@ def test_scatter_add_2d_noncontiguous(layout, dim, dtype):
     else:
         raise AssertionError(layout)
 
-    ref_inp = utils.to_reference(inp, upcast=True)
+    ref_inp = utils.to_reference(inp, upcast=True).clone()
     ref_index = utils.to_reference(index)
     ref_src = utils.to_reference(src, upcast=True)
     ref_out = ref_inp.scatter_add_(dim, ref_index, ref_src)
@@ -320,6 +320,25 @@ def test_scatter_src_(src_shape, inp_shape, dim, dtype):
 
 
 @pytest.mark.scatter
+@pytest.mark.parametrize("inplace", [False, True])
+def test_scatter_strided_source_last_index(inplace):
+    # The strided source routes Kunlunxin through the shared generator.
+    # The final legal index lands in a partial tile.
+    cpu = torch.arange(257 * 2, dtype=torch.float32).reshape(257, 2)
+    source = cpu.to(flag_gems.device)[:, 1:]
+    assert not source.is_contiguous()
+    index = torch.full((257, 1), 3, dtype=torch.int64, device=flag_gems.device)
+    dest = torch.zeros((257, 4), dtype=torch.float32, device=flag_gems.device)
+    expected = torch.zeros((257, 4), dtype=torch.float32)
+    expected[:, 3] = cpu[:, 1]
+    op = flag_gems.scatter_ if inplace else flag_gems.scatter
+    actual = op(dest, -1, index, source)
+    utils.gems_assert_equal(actual.cpu(), expected)
+    if inplace:
+        utils.gems_assert_equal(dest.cpu(), expected)
+
+
+@pytest.mark.scatter
 def test_scatter_cloned_stride_is_independent():
     cpu = torch.arange(8, dtype=torch.float32)
     index, source = torch.tensor([3]), torch.tensor([99.0])
@@ -349,6 +368,42 @@ def test_scatter_add_updates_original_nonlast_dimension(dtype, strided):
     )
     assert result is view
     utils.gems_assert_equal(base.cpu(), expected)
+
+
+@pytest.mark.scatter
+@pytest.mark.scatter_
+@pytest.mark.parametrize("inplace", [False, True])
+def test_scatter_reduce_add_fp16_rounds_once(inplace):
+    dtype = torch.float16
+    base_cpu = torch.tensor([[1, 9, -2, 9], [0.5, 9, -1, 9]], dtype=dtype)
+    index = torch.tensor([[0, 0, 0], [1, 1, 1]], dtype=torch.int64)
+    src = torch.tensor([[2**-11] * 3, [-(2**-11)] * 3], dtype=dtype)
+    op_name = "scatter_" if inplace else "scatter"
+    op = getattr(torch.ops.aten, op_name).reduce
+
+    ref_backing = base_cpu.clone()
+    reference = op(ref_backing[:, ::2], 1, index, src, reduce="add")
+    # Dyadic terms give an exact wide sum before the single cast back to FP16.
+    gold = torch.scatter_add(base_cpu[:, ::2].double(), 1, index, src.double()).to(
+        dtype
+    )
+
+    backing = base_cpu.to(flag_gems.device, copy=True)
+    inp = backing[:, ::2]
+    stride = inp.stride()
+    index_device = index.to(inp.device)
+    src_device = src.to(inp.device)
+    with _registered_dispatch(op_name):
+        assert f"{op_name}.reduce" in flag_gems.all_registered_keys()
+        actual = op(inp, 1, index_device, src_device, reduce="add")
+
+    utils.gems_assert_close(actual.cpu(), reference, dtype)
+    utils.gems_assert_close(actual.cpu(), gold, dtype)
+    if inplace:
+        assert actual is inp and inp.stride() == stride
+        utils.gems_assert_equal(backing[:, 1::2].cpu(), base_cpu[:, 1::2])
+    else:
+        utils.gems_assert_equal(backing.cpu(), base_cpu)
 
 
 @pytest.mark.scatter_
@@ -406,22 +461,41 @@ def test_scatter_overlap_guard_precedes_launch(monkeypatch, operand):
 
 
 @pytest.mark.scatter
-def test_scatter_nonempty_int32_still_rejected_before_launch(monkeypatch):
+@pytest.mark.parametrize("dtype", [torch.int16, torch.int32, torch.float32])
+@pytest.mark.parametrize("add", [False, True])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_scatter_nonempty_index_dtype(dtype, add, inplace, monkeypatch):
     import importlib
 
     common = importlib.import_module("flag_gems.ops.scatter")
     inp, index, source = (
-        torch.ones(3),
-        torch.tensor([0], dtype=torch.int32),
-        torch.ones(1),
+        torch.tensor([1.0, 2.0, 3.0]),
+        torch.tensor([2, 0], dtype=dtype),
+        torch.tensor([7.0, 9.0]),
     )
+    operator = common.scatter_ if inplace else common.scatter
+    reduce = "add" if add else None
+    try:
+        expected = (torch.scatter_add if add else torch.scatter)(inp, 0, index, source)
+    except RuntimeError as error:
+        assert "dtype" in str(error) or "index" in str(error)
 
-    def no_clone(*args, **kwargs):
-        pytest.fail("nonempty int32 index must be rejected before any work")
+        def unexpected(*args, **kwargs):
+            pytest.fail("invalid nonempty index must be rejected before any work")
 
-    monkeypatch.setattr(common, "clone_strided", no_clone)
-    with pytest.raises(RuntimeError, match="int64"):
-        common.scatter(inp, 0, index, source)
+        monkeypatch.setattr(common, "_scatter_clone", unexpected)
+        monkeypatch.setattr(common, "_scatter_launch", unexpected)
+        before = inp.clone()
+        with pytest.raises(RuntimeError, match="int64"):
+            operator(inp, 0, index, source, reduce)
+        utils.gems_assert_equal(inp, before)
+    else:
+        assert dtype == torch.int32
+        x = inp.to(flag_gems.device)
+        result = operator(x, 0, index.to(x.device), source.to(x.device), reduce)
+        assert (result is x) == inplace
+        utils.gems_assert_equal(result.cpu(), expected)
+        utils.gems_assert_equal(x.cpu(), expected if inplace else inp)
 
 
 @pytest.mark.scatter
@@ -443,3 +517,250 @@ def test_scatter_mixed_scalar_layouts(ranks, dim):
     assert inp.item() == 4.0
     assert common.scatter_(inp, dim, index, src) is inp
     utils.gems_assert_equal(inp.cpu(), expected)
+
+
+def _scatter_logical_cpu(value):
+    # XPU can copy physical bytes and drop the lazy negative flag.
+    if flag_gems.vendor_name == "kunlunxin" and value.is_neg():
+        return -value._neg_view().cpu()
+    return value.cpu()
+
+
+@pytest.mark.scatter
+@pytest.mark.scatter_add
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize(
+    "neg_input,neg_src", [(True, False), (False, True), (True, True)]
+)
+@pytest.mark.parametrize("add", [False, True])
+def test_scatter_lazy_negative(dtype, neg_input, neg_src, add):
+    x = torch.arange(1, 9, dtype=dtype, device=flag_gems.device).reshape(2, 4)
+    src = torch.tensor([[0.25, 0.5], [0.75, 1.0]], dtype=dtype, device=x.device)
+    index = torch.tensor([[1, 2], [2, 1]], device=x.device)
+    inp = x._neg_view() if neg_input else x
+    src = src._neg_view() if neg_src else src
+    original = _scatter_logical_cpu(inp).clone()
+    expected = original.double()
+    for r, columns in enumerate(((1, 2), (2, 1))):
+        for c, column in enumerate(columns):
+            value = (2 * r + c + 1) * (-0.25 if neg_src else 0.25)
+            expected[r, column] = (expected[r, column] if add else 0) + value
+
+    if add:
+        result = flag_gems.scatter_add(inp, 1, index, src)
+    else:
+        result = flag_gems.scatter(inp, 1, index, src)
+    utils.gems_assert_equal(_scatter_logical_cpu(result), expected.to(dtype))
+    utils.gems_assert_equal(_scatter_logical_cpu(inp), original)
+
+    if add:
+        result = flag_gems.scatter_add_(inp, 1, index, src)
+    else:
+        result = flag_gems.scatter_(inp, 1, index, src)
+    assert result is inp and result.is_neg() == neg_input
+    utils.gems_assert_equal(_scatter_logical_cpu(result), expected.to(dtype))
+    utils.gems_assert_equal(x.cpu(), (-expected if neg_input else expected).to(dtype))
+
+
+@pytest.mark.scatter
+@pytest.mark.scatter_add
+@pytest.mark.parametrize("operand", ["input", "source", "index", "all"])
+@pytest.mark.parametrize("add", [False, True])
+def test_scatter_integer_negative_view(operand, add):
+    # Use ordinary CPU tensors as the oracle, independent of device copy
+    # semantics for lazy views. Logical indices are always in [0, 4).
+    x = torch.tensor([[3, -7, 11, 5], [9, 2, -1, 8]], dtype=torch.int32)
+    src = torch.tensor([[4, 5], [-2, 6]], dtype=x.dtype)
+    idx = torch.tensor([[1, 3], [2, 0]], dtype=torch.int64)
+
+    def operand_view(values, name):
+        if operand in (name, "all"):
+            view = (-values).to(flag_gems.device)._neg_view()
+            assert view.is_neg() and view.is_contiguous()
+            return view
+        return values.to(flag_gems.device, copy=True)
+
+    inp = operand_view(x, "input")
+    index = operand_view(idx, "index")
+    values = operand_view(src, "source")
+    physical = inp._neg_view() if inp.is_neg() else inp
+    expected = (torch.scatter_add if add else torch.scatter)(x, 1, idx, src)
+    if add:
+        out = flag_gems.scatter_add(inp, 1, index, values)
+    else:
+        out = flag_gems.scatter(inp, 1, index, values)
+    assert out.dtype == x.dtype and out.device == inp.device
+    utils.gems_assert_equal(out.cpu(), expected)
+    utils.gems_assert_equal(physical.cpu(), -x if inp.is_neg() else x)
+
+    if add:
+        result = flag_gems.scatter_add_(inp, 1, index, values)
+    else:
+        result = flag_gems.scatter_(inp, 1, index, values)
+    assert result is inp and result.is_neg() == (operand in ("input", "all"))
+    utils.gems_assert_equal(physical.cpu(), -expected if inp.is_neg() else expected)
+    for actual, original in ((index, idx), (values, src)):
+        if actual.is_neg():
+            utils.gems_assert_equal(actual._neg_view().cpu(), -original)
+        else:
+            utils.gems_assert_equal(actual.cpu(), original)
+
+
+@pytest.mark.scatter_add_
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_scatter_add_dense_last_axis_updates_original(dtype):
+    # All indices are valid and unique within each row. A widened workspace
+    # must be copied back even when no dimension permutation is required.
+    host = torch.arange(256, dtype=dtype).reshape(4, 2, 32)
+    index = torch.arange(31, -1, -1, dtype=torch.int64).expand_as(host).contiguous()
+    source = host / 4
+    expected = torch.scatter_add(host.double(), -1, index, source.double()).to(dtype)
+    inp = host.to(flag_gems.device, copy=True)
+    alias = inp.view(-1)
+    result = flag_gems.scatter_add_(
+        inp, -1, index.to(inp.device), source.to(inp.device)
+    )
+    assert result is inp
+    utils.gems_assert_equal(inp.cpu(), expected)
+    utils.gems_assert_equal(alias.cpu(), expected.reshape(-1))
+
+
+@pytest.mark.scatter
+@pytest.mark.scatter_
+@pytest.mark.parametrize("width, count", [(31, 7), (33, 17), (129, 65)])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_scatter_offset_tail(width, count, dtype, inplace):
+    def view(t):
+        storage = torch.zeros((*t.shape, 2), dtype=t.dtype)
+        storage[..., 1] = t
+        device = storage.to(flag_gems.device, copy=True)
+        return device, device[..., 1]
+
+    base = ((torch.arange(3 * width) * 3 + 3) % 23 - 11).reshape(3, width)
+    data = ((torch.arange(3 * count) * 5 + 3) % 23 - 11).reshape(3, count)
+    base, data = (base.double() / 8).to(dtype), (data.double() / 8).to(dtype)
+    columns = torch.arange(width - 1, width - count - 1, -1).expand(3, -1)
+    gold = base.double()
+    gold[:, width - count :] = data.double().flip(1)
+    backing, x = view(base)
+    _, src = view(data)
+    _, index = view(columns)
+    op = flag_gems.scatter_ if inplace else flag_gems.scatter
+    result = op(x, -1, index, src)
+    assert result.dtype == dtype and result.device == x.device
+    assert (result is x) == inplace
+    utils.gems_assert_equal(result.cpu(), gold.to(dtype))
+    utils.gems_assert_equal(x.cpu(), gold.to(dtype) if inplace else base)
+    utils.gems_assert_equal(backing[..., 0].cpu(), torch.zeros_like(base))
+    utils.gems_assert_equal(index.cpu(), columns)
+    utils.gems_assert_equal(src.cpu(), data)
+
+
+@pytest.mark.scatter_add
+@pytest.mark.scatter_add_
+@pytest.mark.parametrize("rows, width, count", [(1, 33, 33), (3, 7, 1), (2, 1, 1)])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_scatter_add_unit_extents(rows, width, count, dtype):
+    base = (torch.arange(rows * width).reshape(rows, width) % 13).to(dtype)
+    data = ((torch.arange(rows * count).reshape(rows, count) % 17 - 8) / 8).to(dtype)
+    index = (width - 1 - torch.arange(count)).expand(rows, count).contiguous()
+    expected = torch.scatter_add(base.double(), 1, index, data.double()).to(dtype)
+    inp = base.to(flag_gems.device, copy=True)
+    idx = index.to(inp.device)
+    src = data.to(inp.device)
+    result = flag_gems.scatter_add(inp, 1, idx, src)
+    utils.gems_assert_equal(result.cpu(), expected)
+    utils.gems_assert_equal(inp.cpu(), base)
+    assert flag_gems.scatter_add_(inp, 1, idx, src) is inp
+    utils.gems_assert_equal(inp.cpu(), expected)
+    utils.gems_assert_equal(src.cpu(), data)
+    utils.gems_assert_equal(idx.cpu(), index)
+
+
+@pytest.mark.scatter_add_
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("rows,cols", [(64, 24), (198, 216)])
+def test_scatter_add_repeated_rows(rows, cols, dtype):
+    index = (torch.arange(rows) % 7).view(rows, 1).expand(rows, cols)
+    # Include storage holes, and make the result independent of device
+    # reference dispatch or aliasing when the reference dtype is unchanged.
+    data = torch.zeros((9, cols * 2), dtype=dtype)
+    source = torch.ones((rows, cols), dtype=dtype)
+    gold = data.double()
+    gold[:, ::2].scatter_add_(0, index, source.double())
+    actual = data.to(flag_gems.device)
+    view = actual[:, ::2]
+    result = flag_gems.scatter_add_(
+        view, 0, index.to(flag_gems.device), source.to(flag_gems.device)
+    )
+    assert result is view
+    utils.gems_assert_equal(actual.cpu(), gold.to(dtype))
+
+
+@pytest.mark.scatter
+@pytest.mark.scatter_add
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("kind", ["src", "reduce", "add"])
+@pytest.mark.parametrize("neg_x,neg_src", [(True, False), (False, True), (True, True)])
+def test_scatter_registered_logical_sign(kind, inplace, neg_x, neg_src):
+    x = torch.arange(1, 13, dtype=torch.float32).reshape(3, 4) / 8
+    values = torch.arange(13, 19, dtype=torch.float32).reshape(3, 2) / 16
+    ids = torch.tensor([[0, 3], [1, 2], [2, 1]], dtype=torch.int64)
+    expected = x.double()
+    for row, cols in enumerate(ids.tolist()):
+        for pos, col in enumerate(cols):
+            if kind == "src":
+                expected[row, col] = values[row, pos]
+            else:
+                expected[row, col] += values[row, pos]
+    expected = expected.float()
+    name = ("scatter_add" if kind == "add" else "scatter") + ("_" if inplace else "")
+    fn = getattr(getattr(torch.ops.aten, name), "default" if kind == "add" else kind)
+    options = {"reduce": "add"} if kind == "reduce" else {}
+
+    for device in (flag_gems.device, "cpu"):
+        data = (-x if neg_x else x).to(device, copy=True)
+        source = (-values if neg_src else values).to(device, copy=True)
+        inp = data._neg_view() if neg_x else data
+        src = source._neg_view() if neg_src else source
+        index = ids.to(device)
+        with _registered_dispatch(name):
+            result = fn(inp, 1, index, src, **options)
+        assert (result is inp) == inplace
+        assert inp.is_neg() == neg_x
+        utils.gems_assert_equal(_scatter_logical_cpu(result), expected)
+        utils.gems_assert_equal(_scatter_logical_cpu(inp), expected if inplace else x)
+        utils.gems_assert_equal(_scatter_logical_cpu(src), values)
+
+
+@pytest.mark.scatter
+@pytest.mark.scatter_add
+@pytest.mark.parametrize("add", [False, True])
+@pytest.mark.parametrize("lazy", [False, True])
+def test_scatter_registered_gradient_sign(add, lazy):
+    index = torch.tensor([[1, 3], [2, 0], [0, 3]], dtype=torch.int64)
+    inp = torch.arange(1, 13, dtype=torch.float32).view(3, 4) / 16
+    src = torch.arange(13, 19, dtype=torch.float32).view(3, 2) / 16
+    grad = torch.arange(21, 33, dtype=torch.float32).view(3, 4) / 8
+    fn = torch.scatter_add if add else torch.scatter
+    ref_inp = inp.double().requires_grad_()
+    ref_src = src.double().requires_grad_()
+    ref = fn(ref_inp, 1, index, ref_src)
+    ref_dx, ref_ds = torch.autograd.grad(ref, (ref_inp, ref_src), grad.double())
+
+    x = inp.to(flag_gems.device).requires_grad_()
+    values = src.to(flag_gems.device).requires_grad_()
+    idx = index.to(flag_gems.device)
+    backing = torch.stack([torch.zeros_like(grad), -grad if lazy else grad], dim=-1)
+    upstream = backing.to(flag_gems.device)[..., 1]
+    if lazy:
+        upstream = upstream._neg_view()
+    with _registered_dispatch("scatter_add" if add else "scatter"):
+        y = fn(x, 1, idx, values)
+        dx, ds = torch.autograd.grad(y, (x, values), upstream)
+    for value, expected in ((y, ref), (dx, ref_dx), (ds, ref_ds)):
+        assert value.device == x.device and value.dtype == x.dtype
+        utils.gems_assert_equal(_scatter_logical_cpu(value), expected.float())
+    assert upstream.is_neg() == lazy
+    utils.gems_assert_equal(_scatter_logical_cpu(upstream), grad)

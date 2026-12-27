@@ -36,7 +36,6 @@ before; the small-shape branch is untouched.
 import logging
 
 import torch
-import torch_npu  # noqa: F401  (must be imported before triton on this target)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl

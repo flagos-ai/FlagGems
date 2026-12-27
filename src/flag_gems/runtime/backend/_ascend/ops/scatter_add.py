@@ -54,6 +54,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cann import extension as _al
 
+from flag_gems.ops.scatter import _can_use_dense_scatter
+
 _MAXR = 8
 _COPY_BLOCK = 8192
 _MAX_GRID_X = 65535  # device grid-dimension limit (Ascend coreDim <= 65535)
@@ -710,12 +712,7 @@ def _run(inp, dim, index, src, out):
 
 
 def scatter_add(inp, dim, index, src):
-    if (
-        index.numel() == 0
-        or not all(t.is_contiguous() for t in (inp, index, src))
-        or inp.numel() >= 2**31
-        or dim % max(inp.ndim, 1) != inp.ndim - 1
-    ):
+    if not _can_use_dense_scatter(inp, index, src) or dim % inp.ndim != inp.ndim - 1:
         from flag_gems.ops.scatter_add import scatter_add as common_scatter
 
         return common_scatter(inp, dim, index, src)
@@ -725,12 +722,7 @@ def scatter_add(inp, dim, index, src):
 
 
 def scatter_add_(x, dim, index, src):
-    if (
-        index.numel() == 0
-        or not all(t.is_contiguous() for t in (x, index, src))
-        or x.numel() >= 2**31
-        or dim % max(x.ndim, 1) != x.ndim - 1
-    ):
+    if not _can_use_dense_scatter(x, index, src) or dim % x.ndim != x.ndim - 1:
         from flag_gems.ops.scatter_add import scatter_add_ as common_scatter
 
         return common_scatter(x, dim, index, src)

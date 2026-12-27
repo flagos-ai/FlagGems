@@ -13,6 +13,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import get_device_properties, libentry, libtuner
+from flag_gems.utils.gemm_contract import matrix_contract
 
 from .mv import mv
 
@@ -1319,6 +1320,17 @@ def _launch_mm_gemm(a, b, out, tuned, split_k):
 
 
 def mm(a, b, *, out=None):
+    if out is not None:
+        return mm_out(a, b, out=out)
+    return _mm_new(a, b)
+
+
+@matrix_contract(2)
+def _mm_new(a, b):
+    return _mm_impl(a, b, out=None)
+
+
+def _mm_impl(a, b, *, out):
     logger.debug("GEMS METAX MM")
     assert a.shape[1] == b.shape[0], "incompatible dimensions"
     m, k = a.shape
@@ -1381,6 +1393,7 @@ def mm(a, b, *, out=None):
     return out
 
 
+@matrix_contract(2, out=True, contiguous_out=True)
 def mm_out(a, b, *, out):
     # Registration filters use the function name, so keep a distinct out entry.
-    return mm(a, b, out=out)
+    return _mm_impl(a, b, out=out)
