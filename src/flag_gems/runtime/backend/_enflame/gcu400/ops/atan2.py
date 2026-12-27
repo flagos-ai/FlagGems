@@ -286,7 +286,7 @@ def _choose_block_bwd(N, itemsize):
 
 
 def atan2_backward(x, y, grad, need_x=True, need_y=True):
-    logger.debug("GEMS_ENFLAME ATAN2_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ATAN2_BACKWARD")
     if not grad.numel():
         return (
             unary_backward(x, x, "zero") if need_x else None,
@@ -367,7 +367,7 @@ def atan2(input, other):
 
 
 def atan2_out(input, other, out):
-    logger.debug("GEMS_ENFLAME ATAN2_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ATAN2_OUT")
     # ATen rejects an integer or bool out buffer (the float result cannot be
     # cast into it); mirror that instead of silently truncating.
     if not out.dtype.is_floating_point:

@@ -151,7 +151,7 @@ def _launch_copy(src, dst):
 
 
 def _functional_sym_constrain_range(*args, **kwargs):
-    logger.debug("GEMS_ENFLAME FUNCTIONAL_SYM_CONSTRAIN_RANGE")
+    logger.debug("GEMS_ENFLAME_GCU400 FUNCTIONAL_SYM_CONSTRAIN_RANGE")
     # Get the dep_token tensor to determine output device and properties
     tensor_arg = None
     for a in args:

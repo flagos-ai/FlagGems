@@ -631,12 +631,12 @@ def sort_stable(inp, *, stable, dim=-1, descending=False):
 
 def _sort_forward_impl(inp, dim=-1, descending=False):
     # We only implement stable radix sort here
-    logger.debug("GEMS_ENFLAME SORT")
+    logger.debug("GEMS_ENFLAME_GCU400 SORT")
     return _sort_stable_forward_impl(inp, stable=False, dim=dim, descending=descending)
 
 
 def _sort_stable_forward_impl(inp, *, stable, dim=-1, descending=False):
-    logger.debug("GEMS_ENFLAME SORT_STABLE")
+    logger.debug("GEMS_ENFLAME_GCU400 SORT_STABLE")
     # We only implement stable radix sort here
     _ = stable
     sort_elem_cnt = inp.shape[dim]
@@ -657,8 +657,7 @@ def _sort_stable_forward_impl(inp, *, stable, dim=-1, descending=False):
     # produces the torch.sort(stable=True) reference order. Shapes/dtypes
     # outside its VDMEM envelope fall through to the generic radix below.
     if _sort_mradix.sort_mradix_supported(inp):
-        out, out_index32 = _sort_mradix.sort_mradix(inp, inp.shape, descending)
-        out_index = out_index32.to(torch.int64)
+        out, out_index = _sort_mradix.sort_mradix(inp, inp.shape, descending)
     else:
         # The per-pass cost of radix scales with num_bins (per-bin compare + cumsum)
         # and the total work scales with 2**k * num_bits/k, while the pass count

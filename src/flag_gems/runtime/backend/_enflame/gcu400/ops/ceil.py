@@ -58,6 +58,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from torch._subclasses.fake_tensor import is_fake
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -180,6 +181,10 @@ def _flat_path_ok(t):
     )
 
 
+def _metadata_only(tensor):
+    return tensor.is_meta or is_fake(tensor)
+
+
 class CeilFunction(torch.autograd.Function):
     """Autograd wrapper for ceil (its backward is all zeros).
 
@@ -210,6 +215,10 @@ class CeilFunction(torch.autograd.Function):
 
 def ceil(A):
     logger.debug("GEMS_ENFLAME_GCU400 CEIL")
+    if _metadata_only(A):
+        from flag_gems.ops.ceil import ceil as _public_ceil
+
+        return _public_ceil(A)
     if torch.is_grad_enabled() and A.requires_grad:
         return CeilFunction.apply(A)
     if not _flat_path_ok(A):
@@ -227,6 +236,11 @@ def ceil_(A):
         raise TypeError("ceil_ expects a torch.Tensor.")
     if A.is_complex():
         raise TypeError("ceil_ is not supported for complex tensors.")
+
+    if _metadata_only(A):
+        from flag_gems.ops.ceil import ceil_ as _public_ceil_
+
+        return _public_ceil_(A)
 
     if A.dtype not in _FLAT_DTYPES:
         # ceil is the identity on integral/bool tensors; fp64 is
@@ -248,9 +262,13 @@ def ceil_(A):
 
 
 def ceil_out(A, *, out=None):
-    logger.debug("GEMS_ENFLAME CEIL_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 CEIL_OUT")
     if out is None:
         return ceil(A)
+    if _metadata_only(A) or _metadata_only(out):
+        from flag_gems.ops.ceil import ceil_out as _public_ceil_out
+
+        return _public_ceil_out(A, out=out)
     if (
         not _flat_path_ok(A)
         or not out.is_contiguous()

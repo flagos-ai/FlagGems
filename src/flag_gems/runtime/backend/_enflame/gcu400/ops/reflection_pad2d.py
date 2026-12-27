@@ -513,5 +513,5 @@ def reflection_pad2d(input: torch.Tensor, padding):
 
 
 def reflection_pad2d_out(input: torch.Tensor, padding, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME REFLECTION_PAD2D_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 REFLECTION_PAD2D_OUT")
     return launch_reflection_pad2d(input, padding, out=out)

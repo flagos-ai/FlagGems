@@ -48,6 +48,7 @@ accumulate rounding of fp16/bf16 is part of the contract and covered by the
 test tolerances).
 """
 
+import importlib
 import logging
 
 import torch
@@ -254,6 +255,14 @@ def _sspm_emit(
 def _sparse_sparse_matmul(self, other):
     logger.debug("GEMS_ENFLAME_SPARSE_SPARSE_MATMUL")
 
+    if torch.is_grad_enabled() and (
+        (self.requires_grad and self.is_sparse)
+        or (other.requires_grad and other.is_sparse)
+    ):
+        # Only attach the custom node when a gradient is actually requested:
+        # the eager path below stays allocation-identical for inference.
+        return _SparseSparseMatmulFunction.apply(self, other)
+
     if not self.is_sparse or not other.is_sparse:
         raise RuntimeError(
             "_sparse_sparse_matmul: expected sparse tensors for both operands"
@@ -290,16 +299,17 @@ def _sparse_sparse_matmul(self, other):
     nnzA = a._nnz()
     nnzB = b._nnz()
 
-    # ``a`` / ``b`` are coalesced above, so their index and value tensors are
-    # already contiguous — no extra copies on the hot path (review P1-2).
-    a_idx = a._indices()
-    b_idx = b._indices()
+    # ``a`` / ``b`` are coalesced above, but a coalesced COO may still store
+    # strided index/value buffers (e.g. a column slice); the kernels read
+    # linear offsets, so the buffers are normalised to contiguous.
+    a_idx = a._indices().contiguous()
+    b_idx = b._indices().contiguous()
     arow = a_idx[0]
     acol = a_idx[1]
-    aval = a._values()
+    aval = a._values().contiguous()
     brow = b_idx[0]
     bcol = b_idx[1]
-    bval = b._values()
+    bval = b._values().contiguous()
 
     MN = M * N
     acc_dtype = torch.float64 if dt == torch.float64 else torch.float32
@@ -385,3 +395,76 @@ def _sparse_sparse_matmul_out(self, other, *, out):
             f"got {tuple(out.shape)}"
         )
     return out.copy_(result)
+
+
+# ---------------------------------------------------------------------------
+# Backward: ``aten::_sparse_sparse_matmul`` autograd
+# ---------------------------------------------------------------------------
+# ATen derives each gradient as one SpGEMM against the transposed operand,
+# projected onto the saved operand's stored support by ``sparse_mask_like_grad``
+# (``_sparse_mask_projection`` when ``x._nnz() >= gx._nnz()``, else
+# ``gx.sparse_mask(x)``); the two branches produce different stored supports.
+
+
+def _mask_like_grad(x, gx):
+    """Mirror ATen ``sparse_mask_like_grad(x, gx, accumulate_matches=False)``."""
+    from ._sparse_mask_projection import _sparse_mask_projection
+    from .sparse_mask import sparse_mask
+
+    if x.is_coalesced() and gx.is_coalesced():
+        if x._nnz() >= gx._nnz():
+            return _sparse_mask_projection(gx, x, False)
+        if (
+            x.device.type in ("cuda", "gcu")
+            and x.sparse_dim() == 2
+            and x.dense_dim() == 0
+        ):
+            return _common_sspm._mask_coalesced_fast(x, gx)
+        return sparse_mask(gx, x)
+    if x.is_coalesced():
+        return sparse_mask(gx, x)
+    if gx.is_coalesced():
+        return _sparse_mask_projection(gx, x, False)
+    if x._nnz() >= gx._nnz():
+        return _sparse_mask_projection(gx.coalesce(), x, False)
+    return sparse_mask(gx, x.coalesce())
+
+
+class _SparseSparseMatmulFunction(torch.autograd.Function):
+    """First-order autograd entry for ``_sparse_sparse_matmul``."""
+
+    @staticmethod
+    def forward(ctx, self, other):
+        ctx.save_for_backward(self, other)
+        return _sparse_sparse_matmul(self, other)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        self, other = ctx.saved_tensors
+        return sparse_sparse_matmul_backward(
+            grad_output, self, other, ctx.needs_input_grad
+        )
+
+
+def sparse_sparse_matmul_backward(
+    grad_output, self, other, needs_input_grad=(True, True)
+):
+    """Return first-order sparse gradients on the two input supports."""
+    needs_self, needs_other = needs_input_grad
+    grad_self = grad_other = None
+    if needs_self:
+        grad_self = _mask_like_grad(self, _sparse_sparse_matmul(grad_output, other.t()))
+    if needs_other:
+        grad_other = _mask_like_grad(
+            other, _sparse_sparse_matmul(self.t(), grad_output)
+        )
+    return grad_self, grad_other
+
+
+# Accuracy tests import the generic module path to exercise the mask helper
+# directly, so publish the backend implementation there (same pattern as
+# erf_backward.py).
+_common_sspm = importlib.import_module("flag_gems.ops._sparse_sparse_matmul")
+_common_sspm._mask_like_grad = _mask_like_grad
+_common_sspm.sparse_sparse_matmul_backward = sparse_sparse_matmul_backward
+_common_sspm._SparseSparseMatmulFunction = _SparseSparseMatmulFunction

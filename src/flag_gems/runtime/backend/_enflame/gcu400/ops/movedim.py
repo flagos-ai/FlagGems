@@ -114,7 +114,7 @@ def movedim(self: torch.Tensor, source, destination) -> torch.Tensor:
     storage with the input. It is implemented as a zero-copy view via
     :func:`torch.as_strided`, matching the semantics of ``aten::movedim.int``
     / ``aten::movedim.intlist`` (``Tensor(a) -> Tensor(a)``).
-    logger.debug("GEMS_ENFLAME MOVEDIM")
+    logger.debug("GEMS_ENFLAME_GCU400 MOVEDIM")
 
     GCU hot path: ``movedim`` never launches a kernel, so the operator cost
     is pure host time. The two dominant call patterns -- plain-int operands

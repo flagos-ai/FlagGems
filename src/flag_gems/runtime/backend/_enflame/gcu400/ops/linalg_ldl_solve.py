@@ -56,10 +56,9 @@ def _row_at(w, index):
     # illegal, so use a one-hot weighted reduction (tl.gather semantics).
     row_indices = tl.arange(0, w.shape[0])
     row = tl.sum(tl.where(row_indices[:, None] == index, w, 0.0), 0)
-    # The 128-wide all-warp reduction scratch needs a fence before the next
-    # reduction reuses it; narrower tiles reduce warp-locally and skip it.
-    if w.shape[0] >= 128:
-        tl.debug_barrier()
+    # The cross-warp reduction scratch must be fenced before the next reduction
+    # reuses it; without this, back-to-back tile reductions race on GCU400.
+    tl.debug_barrier()
     return row
 
 

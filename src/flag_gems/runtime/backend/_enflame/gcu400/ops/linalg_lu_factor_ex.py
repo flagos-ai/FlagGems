@@ -13,19 +13,35 @@
 # limitations under the License.
 
 import logging
+import math
 from collections import namedtuple
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.linalg_lu_factor_ex import (
+    _lu_factor_ex_assemble_tall_kernel,
+    _lu_factor_ex_assemble_wide_kernel,
+    _lu_factor_ex_combine_kernel,
+    _lu_factor_ex_permute_kernel,
+    _lu_factor_ex_unpack_kernel,
+)
+
+# The GCU400 blocked solve_triangular kernel loses accuracy on the ill-conditioned
+# triangular systems this backward generates, so use the generic exact implementation.
+from flag_gems.ops.linalg_solve_triangular import linalg_solve_triangular
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+
+from .bmm import bmm
 
 # GCU400 sibling implementation: the blocked/tall-panel fallback below reuses
 # its grid-capped kernels and physical-swap panel cascade.
 from .linalg_lu_factor import linalg_lu_factor as gcu400_lu_factor
 from .linalg_lu_factor import linalg_lu_factor_out as gcu400_lu_factor_out
+from .tril import tril
+from .triu import triu
 
 logger = logging.getLogger(__name__)
 
@@ -690,6 +706,770 @@ def _linalg_lu_factor_ex_impl(input, *, pivot=True, LU=None, pivots=None, info=N
         return LinalgLUFactorExResult(lu, pivots, _info)
 
 
+_LU_BWD_BLOCK = 32
+
+# Single-launch backward for matrices up to 128x128: Gram products, blocked
+# Neumann triangular solves and pivot permutation stay in registers.
+_LU_BWD_FUSED_MAX = 128
+_LU_BWD_SOLVE_BLOCK = 16
+_LU_BWD_SOLVE_LOG_BLOCK = 4
+
+
+@triton.jit
+def _bwd_right_solve(
+    X,
+    T,
+    inv_d,
+    BK: tl.constexpr,
+    LOG_B: tl.constexpr,
+    LOG_NB: tl.constexpr,
+):
+    rr = tl.arange(0, BK)
+    r = rr[:, None]
+    c = rr[None, :]
+    same_blk = (r // 16) == (c // 16)
+    off_blk = (r // 16) > (c // 16)
+    m_blk = T * tl.where(same_blk & (r > c), 1.0, 0.0) * inv_d[None, :]
+    ident = tl.where(r == c, 1.0, 0.0)
+    s = ident - m_blk
+    p = m_blk
+    if LOG_B > 1:
+        for lvl in tl.static_range(1, LOG_B):
+            p = tl.dot(p, p, allow_tf32=False)
+            s = s + tl.dot(s, p, allow_tf32=False)
+    td_inv = inv_d[:, None] * s
+    x = tl.dot(X, td_inv, allow_tf32=False)
+    if LOG_NB > 0:
+        to = T * tl.where(off_blk, 1.0, 0.0)
+        n = tl.dot(to, td_inv, allow_tf32=False)
+        x = x - tl.dot(x, n, allow_tf32=False)
+        pn = n
+        if LOG_NB > 1:
+            for lvl in tl.static_range(1, LOG_NB):
+                pn = tl.dot(pn, pn, allow_tf32=False)
+                x = x + tl.dot(x, pn, allow_tf32=False)
+    return x
+
+
+@triton.jit
+def _bwd_left_solve(
+    X,
+    T,
+    BK: tl.constexpr,
+    LOG_B: tl.constexpr,
+    LOG_NB: tl.constexpr,
+):
+    rr = tl.arange(0, BK)
+    r = rr[:, None]
+    c = rr[None, :]
+    same_blk = (r // 16) == (c // 16)
+    off_blk = (r // 16) < (c // 16)
+    m_blk = T * tl.where(same_blk & (r < c), 1.0, 0.0)
+    ident = tl.where(r == c, 1.0, 0.0)
+    s = ident - m_blk
+    p = m_blk
+    if LOG_B > 1:
+        for lvl in tl.static_range(1, LOG_B):
+            p = tl.dot(p, p, allow_tf32=False)
+            s = s + tl.dot(s, p, allow_tf32=False)
+    w = tl.dot(s, X, allow_tf32=False)
+    if LOG_NB > 0:
+        to = T * tl.where(off_blk, 1.0, 0.0)
+        n = tl.dot(s, to, allow_tf32=False)
+        w = w - tl.dot(n, w, allow_tf32=False)
+        pn = n
+        if LOG_NB > 1:
+            for lvl in tl.static_range(1, LOG_NB):
+                pn = tl.dot(pn, pn, allow_tf32=False)
+                w = w + tl.dot(pn, w, allow_tf32=False)
+    return w
+
+
+@libentry()
+@triton.jit
+def _lu_factor_ex_bwd_fused_kernel(
+    LU,
+    GRAD,
+    PIVOTS,
+    OUT,
+    M,
+    N,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    LOG_B: tl.constexpr,
+    LOG_NB: tl.constexpr,
+    TAIL: tl.constexpr,
+    MODE: tl.constexpr,
+    PIVOT: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    base = pid * M * N
+
+    if MODE == 0:
+        rr = tl.arange(0, BK)
+        r = rr[:, None]
+        c = rr[None, :]
+        valid = (r < M) & (c < N)
+        g = tl.load(GRAD + base + r * N + c, mask=valid, other=0.0)
+        ident = tl.where((r == c) & (r < K), 1.0, 0.0)
+        strict_lo = tl.where(r > c, 1.0, 0.0)
+        lraw = tl.load(LU + base + r * N + c, mask=(r > c) & valid, other=0.0)
+        lt = tl.trans(lraw) + ident
+        uraw = tl.load(LU + base + r * N + c, mask=(r <= c) & valid, other=0.0)
+        ut = tl.trans(uraw)
+        prod_l = tl.dot(lt, g, allow_tf32=False)
+        prod_u = tl.dot(g, ut, allow_tf32=False)
+        work = prod_u + (prod_l - prod_u) * strict_lo
+        dvals = tl.load(LU + base + rr * (N + 1), mask=rr < K, other=1.0)
+        safe_d = tl.where(dvals != 0.0, dvals, 1.0)
+        inv_d = tl.where(dvals != 0.0, 1.0 / safe_d, 0.0)
+        x = _bwd_right_solve(work, ut, inv_d, BK, LOG_B, LOG_NB)
+        z = _bwd_left_solve(x, lt, BK, LOG_B, LOG_NB)
+        if PIVOT:
+            # Reverse value-swap composition gives the inverse permutation for row-scatter stores.
+            inv = rr
+            for i in tl.static_range(K):
+                ii = K - 1 - i
+                p = tl.load(PIVOTS + pid * K + ii).to(tl.int32) - 1
+                inv = tl.where(inv == ii, p, tl.where(inv == p, ii, inv))
+            row_dst = inv
+        else:
+            row_dst = rr
+        tl.store(OUT + base + row_dst[:, None] * N + c, z, mask=valid)
+
+    if MODE == 1:
+        rr = tl.arange(0, BK)
+        r = rr[:, None]
+        c = rr[None, :]
+        ident = tl.where((r == c) & (r < K), 1.0, 0.0)
+        strict_lo = tl.where(r > c, 1.0, 0.0)
+        lraw = tl.load(
+            LU + base + r * N + c, mask=(r > c) & (r < K) & (c < K), other=0.0
+        )
+        lt = tl.trans(lraw) + ident
+        uraw = tl.load(
+            LU + base + r * N + c, mask=(r <= c) & (r < K) & (c < K), other=0.0
+        )
+        ut = tl.trans(uraw)
+        g_sq = tl.load(GRAD + base + r * N + c, mask=(r < M) & (c < K), other=0.0)
+        prod_l = tl.dot(lt, g_sq, allow_tf32=False)
+        rc = tl.arange(0, BN)
+        rn = rr[:, None]
+        cn = rc[None, :]
+        g_all = tl.load(GRAD + base + rn * N + cn, mask=(rn < M) & (cn < N), other=0.0)
+        u_all = tl.load(
+            LU + base + rn * N + cn,
+            mask=(rn < K) & (cn < N) & (rn <= cn),
+            other=0.0,
+        )
+        g_triu = g_all * tl.where(rn <= cn, 1.0, 0.0)
+        prod_u = tl.dot(g_triu, tl.trans(u_all), allow_tf32=False)
+        work = (prod_l - prod_u) * strict_lo
+        dvals = tl.load(LU + base + rr * (N + 1), mask=rr < K, other=1.0)
+        safe_d = tl.where(dvals != 0.0, dvals, 1.0)
+        inv_d = tl.where(dvals != 0.0, 1.0 / safe_d, 0.0)
+        x = _bwd_right_solve(work, ut, inv_d, BK, LOG_B, LOG_NB)
+        g_left = tl.load(
+            GRAD + base + r * N + c, mask=(r < M) & (c < BK) & (c < N), other=0.0
+        )
+        col_left = tl.where(c < K, 1.0, 0.0)
+        upper_left = tl.where((r <= c) & (c < K), 1.0, 0.0)
+        rhs_left = g_left + col_left * (x - g_left + g_left * upper_left)
+        z_left = _bwd_left_solve(rhs_left, lt, BK, LOG_B, LOG_NB)
+        if PIVOT:
+            inv = rr
+            for i in tl.static_range(K):
+                ii = K - 1 - i
+                p = tl.load(PIVOTS + pid * K + ii).to(tl.int32) - 1
+                inv = tl.where(inv == ii, p, tl.where(inv == p, ii, inv))
+            row_dst = inv
+        else:
+            row_dst = rr
+        tl.store(
+            OUT + base + row_dst[:, None] * N + c,
+            z_left,
+            mask=(r < M) & (c < BK) & (c < N),
+        )
+        if TAIL > 0:
+            rt = tl.arange(0, TAIL)
+            r_t = rr[:, None]
+            c_t = rt[None, :]
+            g_tail = tl.load(
+                GRAD + base + r_t * N + (BK + c_t),
+                mask=(r_t < M) & (BK + c_t < N),
+                other=0.0,
+            )
+            z_tail = _bwd_left_solve(g_tail, lt, BK, LOG_B, LOG_NB)
+            tl.store(
+                OUT + base + row_dst[:, None] * N + (BK + c_t),
+                z_tail,
+                mask=(r_t < M) & (BK + c_t < N),
+            )
+
+    if MODE == 2:
+        rr = tl.arange(0, BK)
+        r = rr[:, None]
+        c = rr[None, :]
+        ident = tl.where((r == c) & (r < K), 1.0, 0.0)
+        strict_lo = tl.where(r > c, 1.0, 0.0)
+        upper_incl = tl.where(r <= c, 1.0, 0.0)
+        lraw = tl.load(
+            LU + base + r * N + c, mask=(r > c) & (r < K) & (c < K), other=0.0
+        )
+        lt = tl.trans(lraw) + ident
+        uraw = tl.load(
+            LU + base + r * N + c, mask=(r <= c) & (r < K) & (c < K), other=0.0
+        )
+        ut = tl.trans(uraw)
+        g_sq = tl.load(GRAD + base + r * N + c, mask=(r < K) & (c < K), other=0.0)
+        prod_u = tl.dot(g_sq, ut, allow_tf32=False)
+        rm = tl.arange(0, BM)
+        rt2 = rm[:, None]
+        ck = rr[None, :]
+        lraw2 = tl.load(
+            LU + base + rt2 * N + ck,
+            mask=(rt2 > ck) & (rt2 < M) & (ck < K),
+            other=0.0,
+        )
+        ident2 = tl.where((rr[:, None] == rm[None, :]) & (rr[:, None] < K), 1.0, 0.0)
+        a2 = tl.trans(lraw2) + ident2
+        g_tril = tl.load(
+            GRAD + base + rt2 * N + ck,
+            mask=(rt2 < M) & (ck < K) & (rt2 > ck),
+            other=0.0,
+        )
+        prod_l = tl.dot(a2, g_tril, allow_tf32=False)
+        work = (prod_u - prod_l) * upper_incl
+        dvals = tl.load(LU + base + rr * (N + 1), mask=rr < K, other=1.0)
+        safe_d = tl.where(dvals != 0.0, dvals, 1.0)
+        inv_d = tl.where(dvals != 0.0, 1.0 / safe_d, 0.0)
+        x = _bwd_left_solve(work, lt, BK, LOG_B, LOG_NB)
+        g_top = tl.load(GRAD + base + r * N + c, mask=(r < M) & (c < K), other=0.0)
+        row_top = tl.where(r < K, 1.0, 0.0)
+        rhs_top = g_top + row_top * (x - g_top + g_top * strict_lo)
+        z_top = _bwd_right_solve(rhs_top, ut, inv_d, BK, LOG_B, LOG_NB)
+        if PIVOT:
+            inv = rr
+            if TAIL > 0:
+                rt = tl.arange(0, TAIL)
+                rows_t = BK + rt
+                inv_t = rows_t
+                for i in tl.static_range(K):
+                    ii = K - 1 - i
+                    p = tl.load(PIVOTS + pid * K + ii).to(tl.int32) - 1
+                    inv = tl.where(inv == ii, p, tl.where(inv == p, ii, inv))
+                    inv_t = tl.where(inv_t == ii, p, tl.where(inv_t == p, ii, inv_t))
+            else:
+                for i in tl.static_range(K):
+                    ii = K - 1 - i
+                    p = tl.load(PIVOTS + pid * K + ii).to(tl.int32) - 1
+                    inv = tl.where(inv == ii, p, tl.where(inv == p, ii, inv))
+        else:
+            inv = rr
+            if TAIL > 0:
+                rt = tl.arange(0, TAIL)
+                rows_t = BK + rt
+                inv_t = rows_t
+        tl.store(
+            OUT + base + inv[:, None] * N + c,
+            z_top,
+            mask=(r < M) & (c < K),
+        )
+        if TAIL > 0:
+            g_tail = tl.load(
+                GRAD + base + rows_t[:, None] * N + rr[None, :],
+                mask=(rows_t[:, None] < M) & (rr[None, :] < K),
+                other=0.0,
+            )
+            z_tail = _bwd_right_solve(g_tail, ut, inv_d, BK, LOG_B, LOG_NB)
+            tl.store(
+                OUT + base + inv_t[:, None] * N + rr[None, :],
+                z_tail,
+                mask=(rows_t[:, None] < M) & (rr[None, :] < K),
+            )
+
+    if MODE == 3:
+        ra = tl.arange(0, 64)
+        r = ra[:, None]
+        c = ra[None, :]
+        strict_lo = tl.where(r > c, 1.0, 0.0)
+        upper_incl = tl.where(r <= c, 1.0, 0.0)
+        lu11 = tl.load(LU + base + r * N + c, mask=(r < M) & (c < M), other=0.0)
+        lu21 = tl.load(
+            LU + base + (64 + r) * N + c,
+            mask=(64 + r < M) & (c < M),
+            other=0.0,
+        )
+        lu12 = tl.load(
+            LU + base + r * N + (64 + c),
+            mask=(r < M) & (64 + c < M),
+            other=0.0,
+        )
+        lu22 = tl.load(
+            LU + base + (64 + r) * N + (64 + c),
+            mask=(64 + r < M) & (64 + c < M),
+            other=0.0,
+        )
+        g11 = tl.load(GRAD + base + r * N + c, mask=(r < M) & (c < M), other=0.0)
+        g21 = tl.load(
+            GRAD + base + (64 + r) * N + c,
+            mask=(64 + r < M) & (c < M),
+            other=0.0,
+        )
+        g12 = tl.load(
+            GRAD + base + r * N + (64 + c),
+            mask=(r < M) & (64 + c < M),
+            other=0.0,
+        )
+        g22 = tl.load(
+            GRAD + base + (64 + r) * N + (64 + c),
+            mask=(64 + r < M) & (64 + c < M),
+            other=0.0,
+        )
+        id11 = tl.where((r == c) & (r < M), 1.0, 0.0)
+        id22 = tl.where((r == c) & (64 + r < M), 1.0, 0.0)
+        l11 = lu11 * strict_lo + id11
+        l22 = lu22 * strict_lo + id22
+        l21 = lu21
+        u11 = lu11 * upper_incl
+        u22 = lu22 * upper_incl
+        u12 = lu12
+        l11h = tl.trans(l11)
+        l21h = tl.trans(l21)
+        l22h = tl.trans(l22)
+        u11h = tl.trans(u11)
+        u12h = tl.trans(u12)
+        u22h = tl.trans(u22)
+        w11 = (
+            tl.dot(l11h, g11, allow_tf32=False) + tl.dot(l21h, g21, allow_tf32=False)
+        ) * strict_lo + (
+            tl.dot(g11, u11h, allow_tf32=False) + tl.dot(g12, u12h, allow_tf32=False)
+        ) * upper_incl
+        w12 = tl.dot(g12, u22h, allow_tf32=False)
+        w21 = tl.dot(l22h, g21, allow_tf32=False)
+        w22 = (
+            tl.dot(l22h, g22, allow_tf32=False) * strict_lo
+            + tl.dot(g22, u22h, allow_tf32=False) * upper_incl
+        )
+        d11 = tl.load(LU + base + ra * (N + 1), mask=ra < K, other=1.0)
+        d22 = tl.load(LU + base + (64 + ra) * (N + 1), mask=64 + ra < K, other=1.0)
+        safe11 = tl.where(d11 != 0.0, d11, 1.0)
+        safe22 = tl.where(d22 != 0.0, d22, 1.0)
+        inv11 = tl.where(d11 != 0.0, 1.0 / safe11, 0.0)
+        inv22 = tl.where(d22 != 0.0, 1.0 / safe22, 0.0)
+        xr_top = _bwd_right_solve(w12, u22h, inv22, 64, 4, 2)
+        xl_top = _bwd_right_solve(
+            w11 - tl.dot(xr_top, u12h, allow_tf32=False), u11h, inv11, 64, 4, 2
+        )
+        xr_bot = _bwd_right_solve(w22, u22h, inv22, 64, 4, 2)
+        xl_bot = _bwd_right_solve(
+            w21 - tl.dot(xr_bot, u12h, allow_tf32=False), u11h, inv11, 64, 4, 2
+        )
+        z_bot_l = _bwd_left_solve(xl_bot, l22h, 64, 4, 2)
+        z_top_l = _bwd_left_solve(
+            xl_top - tl.dot(l21h, z_bot_l, allow_tf32=False), l11h, 64, 4, 2
+        )
+        z_bot_r = _bwd_left_solve(xr_bot, l22h, 64, 4, 2)
+        z_top_r = _bwd_left_solve(
+            xr_top - tl.dot(l21h, z_bot_r, allow_tf32=False), l11h, 64, 4, 2
+        )
+        if PIVOT:
+            inv_top = ra
+            inv_bot = 64 + ra
+            for i in tl.static_range(K):
+                ii = K - 1 - i
+                p = tl.load(PIVOTS + pid * K + ii).to(tl.int32) - 1
+                inv_top = tl.where(
+                    inv_top == ii, p, tl.where(inv_top == p, ii, inv_top)
+                )
+                inv_bot = tl.where(
+                    inv_bot == ii, p, tl.where(inv_bot == p, ii, inv_bot)
+                )
+        else:
+            inv_top = ra
+            inv_bot = 64 + ra
+        tl.store(
+            OUT + base + inv_top[:, None] * N + c,
+            z_top_l,
+            mask=(r < M) & (c < M),
+        )
+        tl.store(
+            OUT + base + inv_top[:, None] * N + (64 + c),
+            z_top_r,
+            mask=(r < M) & (64 + c < M),
+        )
+        tl.store(
+            OUT + base + inv_bot[:, None] * N + c,
+            z_bot_l,
+            mask=(64 + r < M) & (c < M),
+        )
+        tl.store(
+            OUT + base + inv_bot[:, None] * N + (64 + c),
+            z_bot_r,
+            mask=(64 + r < M) & (64 + c < M),
+        )
+
+
+def _lu_factor_ex_bwd_fused(grad, LU, pivots, pivot, batch_shape, m, n, batch):
+    k = min(m, n)
+    if m == n:
+        if m <= 64:
+            mode = 0
+            bk = max(triton.next_power_of_2(m), 16)
+        else:
+            mode = 3
+            bk = 64
+        bm = bk
+        bn = bk
+        tail = 0
+    elif m < n:
+        mode = 1
+        bk = max(triton.next_power_of_2(k), 16)
+        bm = bk
+        bn = max(triton.next_power_of_2(n), 16)
+        tail = max(triton.next_power_of_2(n - bk), 16) if n > bk else 0
+    else:
+        mode = 2
+        bk = max(triton.next_power_of_2(k), 16)
+        bm = max(triton.next_power_of_2(m), 16)
+        bn = bk
+        tail = max(triton.next_power_of_2(m - bk), 16) if m > bk else 0
+    log_nb = (bk // _LU_BWD_SOLVE_BLOCK).bit_length() - 1
+    out = torch.empty_like(LU)
+    lu_flat = LU.reshape(batch, m, n)
+    grad_flat = grad.reshape(batch, m, n)
+    out_flat = out.reshape(batch, m, n)
+    piv_flat = pivots.reshape(batch, k)
+    with torch_device_fn.device(LU.device):
+        _lu_factor_ex_bwd_fused_kernel[(batch,)](
+            lu_flat,
+            grad_flat,
+            piv_flat,
+            out_flat,
+            m,
+            n,
+            k,
+            BM=bm,
+            BN=bn,
+            BK=bk,
+            LOG_B=_LU_BWD_SOLVE_LOG_BLOCK,
+            LOG_NB=log_nb,
+            TAIL=tail,
+            MODE=mode,
+            PIVOT=pivot,
+            num_warps=1,
+        )
+    return out
+
+
+def _lu_factor_ex_batched_matmul(a, b):
+    """Batched ``a @ b`` through the FlagGems Triton bmm kernel.
+
+    ``bmm`` takes a single batch axis, so the leading dimensions are flattened
+    and the result is reshaped back.
+    """
+    *batch_shape, m, k = a.shape
+    n = b.shape[-1]
+    a_flat = a.reshape(-1, m, k).contiguous()
+    b_flat = b.reshape(-1, k, n).contiguous()
+    out = bmm(a_flat, b_flat)
+    return out.reshape(*batch_shape, m, n)
+
+
+def _lu_factor_ex_combine(a, b, mode):
+    """Apply a triangular combination mask to a pair of K x K products."""
+    *batch_shape, k, k2 = a.shape
+    batch = a.numel() // (k * k2)
+    a_flat = a.reshape(batch, k, k2).contiguous()
+    b_flat = b.reshape(batch, k, k2).contiguous()
+    out = torch.empty((batch, k, k2), dtype=a.dtype, device=a.device)
+    with torch_device_fn.device(a.device):
+        _lu_factor_ex_combine_kernel[
+            (
+                batch,
+                triton.cdiv(k, _LU_BWD_BLOCK),
+                triton.cdiv(k2, _LU_BWD_BLOCK),
+            )
+        ](
+            a_flat,
+            b_flat,
+            out,
+            k,
+            a_flat.stride(0),
+            a_flat.stride(1),
+            a_flat.stride(2),
+            b_flat.stride(0),
+            b_flat.stride(1),
+            b_flat.stride(2),
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            MODE=mode,
+            BLOCK_M=_LU_BWD_BLOCK,
+            BLOCK_N=_LU_BWD_BLOCK,
+            num_warps=4,
+        )
+    return out.reshape(*batch_shape, k, k2)
+
+
+def _lu_factor_ex_permute(X, pivots, batch, m, n):
+    """Return ``P @ X`` for the saved pivot sequence."""
+    k = pivots.shape[-1]
+    pivots_flat = pivots.reshape(batch, k).contiguous()
+    x_flat = X.reshape(batch, m, n)
+    out = torch.empty((batch, m, n), dtype=X.dtype, device=X.device)
+    with torch_device_fn.device(X.device):
+        _lu_factor_ex_permute_kernel[
+            (
+                batch,
+                triton.cdiv(m, _LU_BWD_BLOCK),
+                triton.cdiv(n, _LU_BWD_BLOCK),
+            )
+        ](
+            x_flat,
+            pivots_flat,
+            out,
+            m,
+            n,
+            k,
+            x_flat.stride(0),
+            x_flat.stride(1),
+            x_flat.stride(2),
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            BLOCK_M=_LU_BWD_BLOCK,
+            BLOCK_N=_LU_BWD_BLOCK,
+            num_warps=4,
+        )
+    return out
+
+
+def linalg_lu_factor_ex_backward(grad, LU, pivots, *, pivot=True):
+    """First-order gradient of compact LU factorization w.r.t. ``A``.
+
+    Mirrors ``FunctionsManual::lu_factor_ex_backward``:
+    unpack ``(P, L, U)`` from ``(LU, pivots)``, split the incoming gradient
+    into ``L_grad = grad[..., :, :k]`` and ``U_grad = grad[..., :k, :]``, then
+    evaluate the square / wide / tall branch of ``linalg_lu_backward``.  All
+    matrix products and triangular solves are FlagGems Triton kernels.
+    """
+    if grad is None:
+        return None
+
+    *shape_batch, shape_m, shape_n = LU.shape
+    batch_total = math.prod(shape_batch)
+    if (
+        min(shape_m, shape_n) >= 1
+        and max(shape_m, shape_n) <= _LU_BWD_FUSED_MAX
+        and LU.dtype == torch.float32
+        and grad.dtype == torch.float32
+        and LU.is_contiguous()
+        and grad.is_contiguous()
+        and pivots is not None
+        and pivots.dtype == torch.int32
+        and pivots.is_contiguous()
+        and batch_total <= 65535
+    ):
+        return _lu_factor_ex_bwd_fused(
+            grad, LU, pivots, pivot, shape_batch, shape_m, shape_n, batch_total
+        )
+
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_LU_FACTOR_EX_BACKWARD")
+    LU = LU.contiguous()
+    grad = grad.contiguous()
+    *batch_shape, m, n = LU.shape
+    k = min(m, n)
+    batch = math.prod(batch_shape)
+    device = LU.device
+    dtype = LU.dtype
+
+    # Explicit L (m, k) and U (k, n) factors.
+    L = torch.empty((batch, m, k), dtype=dtype, device=device)
+    U = torch.empty((batch, k, n), dtype=dtype, device=device)
+    lu_flat = LU.reshape(batch, m, n)
+    with torch_device_fn.device(device):
+        _lu_factor_ex_unpack_kernel[
+            (
+                batch,
+                triton.cdiv(max(m, k), _LU_BWD_BLOCK),
+                triton.cdiv(max(n, k), _LU_BWD_BLOCK),
+            )
+        ](
+            lu_flat,
+            L,
+            U,
+            m,
+            n,
+            k,
+            lu_flat.stride(0),
+            lu_flat.stride(1),
+            lu_flat.stride(2),
+            L.stride(0),
+            L.stride(1),
+            L.stride(2),
+            U.stride(0),
+            U.stride(1),
+            U.stride(2),
+            BLOCK_M=_LU_BWD_BLOCK,
+            BLOCK_N=_LU_BWD_BLOCK,
+            num_warps=4,
+        )
+
+    L = L.reshape(*batch_shape, m, k)
+    U = U.reshape(*batch_shape, k, n)
+    Lh = L.mT.contiguous()  # (..., k, m)
+    Uh = U.mT.contiguous()  # (..., n, k)
+
+    L_grad = grad[..., :, :k]
+    U_grad = grad[..., :k, :]
+
+    if m == n:
+        # A_grad = P L^{-H} [tril(L^H L_grad, -1) + triu(U_grad U^H)] U^{-H}
+        L_grad = L_grad.contiguous()
+        U_grad = U_grad.contiguous()
+        prod_l = _lu_factor_ex_batched_matmul(Lh, L_grad)
+        prod_u = _lu_factor_ex_batched_matmul(U_grad, Uh)
+        a_grad = _lu_factor_ex_combine(prod_l, prod_u, 0)
+        a_grad = linalg_solve_triangular(Uh, a_grad, upper=False, left=False)
+        a_grad = linalg_solve_triangular(
+            Lh, a_grad, upper=True, left=True, unitriangular=True
+        )
+    elif m < n:
+        # Wide case: A1 = L^{-H} [U1_grad + (L^H L_grad o 1_L - U_grad U^H o
+        # 1_U) U1^{-H}], A2 = L^{-H} U2_grad.
+        U1 = U[..., :, :k]
+        L_grad = L_grad.contiguous()
+        prod_l = _lu_factor_ex_batched_matmul(Lh, L_grad)
+        prod_u = _lu_factor_ex_batched_matmul(triu(U_grad), Uh)
+        a_grad = linalg_solve_triangular(
+            U1.mT.contiguous(),
+            _lu_factor_ex_combine(prod_l, prod_u, 1),
+            upper=False,
+            left=False,
+        )
+        assembled = torch.empty((batch, m, n), dtype=dtype, device=device)
+        grad_flat = grad.reshape(batch, m, n)
+        a_flat = a_grad.reshape(batch, m, k)
+        with torch_device_fn.device(device):
+            _lu_factor_ex_assemble_wide_kernel[
+                (
+                    batch,
+                    triton.cdiv(m, _LU_BWD_BLOCK),
+                    triton.cdiv(n, _LU_BWD_BLOCK),
+                )
+            ](
+                a_flat,
+                grad_flat,
+                assembled,
+                m,
+                n,
+                k,
+                a_flat.stride(0),
+                a_flat.stride(1),
+                a_flat.stride(2),
+                grad_flat.stride(0),
+                grad_flat.stride(1),
+                grad_flat.stride(2),
+                assembled.stride(0),
+                assembled.stride(1),
+                assembled.stride(2),
+                BLOCK_M=_LU_BWD_BLOCK,
+                BLOCK_N=_LU_BWD_BLOCK,
+                num_warps=4,
+            )
+        a_grad = linalg_solve_triangular(
+            Lh,
+            assembled.reshape(*batch_shape, m, n),
+            upper=True,
+            left=True,
+            unitriangular=True,
+        )
+    else:
+        # Tall case: A1 = L1^{-1} (U_grad U^H o 1_U - L^H L_grad o 1_L),
+        # A2 = L2_grad U^{-H}.
+        L1 = L[..., :k, :]
+        prod_u = _lu_factor_ex_batched_matmul(U_grad, Uh)
+        prod_l = _lu_factor_ex_batched_matmul(Lh, tril(L_grad, -1))
+        a_grad = linalg_solve_triangular(
+            L1.mT.contiguous(),
+            _lu_factor_ex_combine(prod_u, prod_l, 2),
+            upper=True,
+            left=True,
+            unitriangular=True,
+        )
+        assembled = torch.empty((batch, m, n), dtype=dtype, device=device)
+        grad_flat = grad.reshape(batch, m, n)
+        a_flat = a_grad.reshape(batch, k, k)
+        with torch_device_fn.device(device):
+            _lu_factor_ex_assemble_tall_kernel[
+                (
+                    batch,
+                    triton.cdiv(m, _LU_BWD_BLOCK),
+                    triton.cdiv(n, _LU_BWD_BLOCK),
+                )
+            ](
+                a_flat,
+                grad_flat,
+                assembled,
+                m,
+                n,
+                k,
+                a_flat.stride(0),
+                a_flat.stride(1),
+                a_flat.stride(2),
+                grad_flat.stride(0),
+                grad_flat.stride(1),
+                grad_flat.stride(2),
+                assembled.stride(0),
+                assembled.stride(1),
+                assembled.stride(2),
+                BLOCK_M=_LU_BWD_BLOCK,
+                BLOCK_N=_LU_BWD_BLOCK,
+                num_warps=4,
+            )
+        a_grad = linalg_solve_triangular(
+            Uh,
+            assembled.reshape(*batch_shape, m, n),
+            upper=False,
+            left=False,
+        )
+
+    if pivot:
+        a_grad = _lu_factor_ex_permute(a_grad, pivots, batch, m, n)
+    else:
+        a_grad = a_grad.contiguous()
+    return a_grad.reshape(*batch_shape, m, n)
+
+
+class _LinalgLUFactorExBackward(torch.autograd.Function):
+    """Autograd entry for ``aten::linalg_lu_factor_ex``.
+
+    ``aten::linalg_lu_factor_ex`` has no registered backward ATen schema;
+    native PyTorch differentiates it with the engine-generated
+    ``LinalgLuFactorExBackward0`` node.  The forward keeps the existing Triton
+    factorization and the gradient w.r.t. ``A`` is produced by
+    ``linalg_lu_factor_ex_backward``.
+    """
+
+    @staticmethod
+    def forward(ctx, input, pivot):
+        # Autograd runs forward with grad mode disabled, so re-entering the
+        # implementation here cannot recurse into ``apply``.
+        lu, pivots, info = _linalg_lu_factor_ex_impl(input, pivot=pivot)
+        ctx.save_for_backward(lu, pivots)
+        ctx.pivot = pivot
+        ctx.mark_non_differentiable(pivots, info)
+        return lu, pivots, info
+
+    @staticmethod
+    def backward(ctx, grad_lu, grad_pivots, grad_info):
+        lu, pivots = ctx.saved_tensors
+        return linalg_lu_factor_ex_backward(grad_lu, lu, pivots, pivot=ctx.pivot), None
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -720,7 +1500,11 @@ def linalg_lu_factor_ex(input, *, pivot=True, check_errors=False):
     logger.debug("GEMS_ENFLAME_GCU400 LINALG_LU_FACTOR_EX")
     _check_linalg_lu_factor_ex_args(pivot, check_errors)
 
-    res = _linalg_lu_factor_ex_impl(input, pivot=pivot)
+    if torch.is_grad_enabled() and input.requires_grad:
+        lu, pivots, info = _LinalgLUFactorExBackward.apply(input, pivot)
+        res = LinalgLUFactorExResult(lu, pivots, info)
+    else:
+        res = _linalg_lu_factor_ex_impl(input, pivot=pivot)
 
     if check_errors:
         _check_lu_factor_errors(res.info)
@@ -758,7 +1542,7 @@ def linalg_lu_factor_ex_out(
     info=None,
     out=None,
 ):
-    logger.debug("GEMS_ENFLAME LINALG_LU_FACTOR_EX.OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_LU_FACTOR_EX.OUT")
     _check_linalg_lu_factor_ex_args(pivot, check_errors)
     lu_out, pivots_out, info_out = _resolve_linalg_lu_factor_ex_out_args(
         LU, pivots, info, out

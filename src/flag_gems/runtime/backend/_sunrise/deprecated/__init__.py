@@ -13,12 +13,15 @@
 # limitations under the License.
 
 from .bincount import bincount
-from .DSA.sparse_mla import triton_sparse_mla_fwd_interface
+from .DSA.sparse_mla import triton_sparse_mla_fwd_interface  # noqa: F401
 from .flash_mla import flash_mla
 from .fused_add_rms_norm import fused_add_rms_norm
 from .fused_moe import fused_experts_impl, inplace_fused_experts, outplace_fused_experts
 from .fused_recurrent import fused_recurrent_gated_delta_rule_fwd
-from .hc_head_fused_kernel import hc_head_fused_kernel, hc_head_fused_kernel_ref
+from .hc_head_fused_kernel import (  # noqa: F401
+    hc_head_fused_kernel,
+    hc_head_fused_kernel_ref,
+)
 from .reshape_and_cache_flash import reshape_and_cache_flash
 from .skip_layernorm import skip_layer_norm
 from .sparse_attention import sparse_attn_triton
@@ -31,7 +34,6 @@ __all__ = [
     "fused_experts_impl",
     "fused_recurrent_gated_delta_rule_fwd",
     "hc_head_fused_kernel",
-    "hc_head_fused_kernel_ref",
     "inplace_fused_experts",
     "outplace_fused_experts",
     "inplace_fused_experts",

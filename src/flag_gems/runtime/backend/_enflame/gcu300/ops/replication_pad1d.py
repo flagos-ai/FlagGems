@@ -162,7 +162,7 @@ def replication_pad1d(input: torch.Tensor, padding):
 
 
 def replication_pad1d_out(input: torch.Tensor, padding, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME REPLICATION_PAD1D_OUT")
+    logger.debug("GEMS_ENFLAME_GCU300 REPLICATION_PAD1D_OUT")
     if isinstance(padding, torch.Tensor):
         padding = tuple(padding.tolist())
     left, right = int(padding[0]), int(padding[1])

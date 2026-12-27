@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 
 
 def _coalesced_(self: torch.Tensor, coalesced: bool) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME _COALESCED_")
+    logger.debug("GEMS_ENFLAME_GCU400 _COALESCED_")
     if self.layout != _SPARSE_COO_LAYOUT:
         raise RuntimeError(_ERROR_MESSAGE)
     _NATIVE_REDISPATCH(_SPARSE_CPU_KEYSET, self, coalesced)

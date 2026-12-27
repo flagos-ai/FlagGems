@@ -493,7 +493,7 @@ def mkldnn_reorder_conv2d_weight_out(
     out,
 ):
     """``aten::mkldnn_reorder_conv2d_weight.out``: fill the caller's mkldnn buffer."""
-    logger.debug("GEMS_ENFLAME MKLDNN_REORDER_CONV2D_WEIGHT_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 MKLDNN_REORDER_CONV2D_WEIGHT_OUT")
     return mkldnn_reorder_conv2d_weight(
         self, padding, stride, dilation, groups, input_size, out=out
     )

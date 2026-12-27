@@ -107,7 +107,7 @@ def indices(self: torch.Tensor) -> torch.Tensor:
     rejects uncoalesced tensors with ``Cannot get indices on an uncoalesced
     tensor, please call .coalesce() first``), and batched/hybrid COO layouts
     report the same ``(sparse_dim, nnz)`` shape the native reader does.
-    logger.debug("GEMS_ENFLAME INDICES")
+    logger.debug("GEMS_ENFLAME_GCU400 INDICES")
 
     Enflame (gcu400) fast path: the COO container materializes on CPU with
     the coordinate buffer reachable only through a dispatcher round trip

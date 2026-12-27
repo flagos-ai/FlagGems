@@ -463,11 +463,12 @@ def _get_blocked_block_rhs(nrhs):
     return 16
 
 
-# XPU cannot lower ``tt.gather`` at all (constant indices included), so the
-# gather/blocked kernels above do not exist on that backend. The alternative
+# XPU and MetaX cannot lower ``tt.gather`` at all (constant indices included;
+# MetaX reports ``custom op 'maca.shfl.sync' is unknown``), so the
+# gather/blocked kernels above do not exist on those backends. The alternative
 # below keeps the whole column in registers and extracts each serial step's
 # scalar with a one-hot weighted reduction instead of a gather.
-_XPU_SERIAL = runtime.device.vendor_name == "kunlunxin"
+_XPU_SERIAL = runtime.device.vendor_name in ("kunlunxin", "metax")
 
 
 @libentry()

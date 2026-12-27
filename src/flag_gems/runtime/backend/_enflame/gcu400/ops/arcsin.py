@@ -241,5 +241,5 @@ def arcsin_(x):
 
 
 def arcsin_out(x, *, out=None):
-    logger.debug("GEMS_ENFLAME ARCSIN_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCSIN_OUT")
     return arcsin(x, out=out)

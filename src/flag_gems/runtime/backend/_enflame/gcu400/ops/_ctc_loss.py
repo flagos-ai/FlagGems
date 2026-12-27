@@ -279,7 +279,7 @@ def _ctc_loss_impl(
     Returns:
         Tuple of (neg_log_likelihood, log_alpha)
     """
-    logger.debug("GEMS_ENFLAME _CTC_LOSS")
+    logger.debug("GEMS_ENFLAME_GCU400 _CTC_LOSS")
 
     setup = _prepare(log_probs, targets, input_lengths, target_lengths, blank)
     batch_size = setup.batch_size
@@ -388,7 +388,7 @@ def _ctc_loss_out(
     out1: Optional[torch.Tensor] = None,
 ):
     """Out variant of _ctc_loss."""
-    logger.debug("GEMS_ENFLAME _CTC_LOSS_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 _CTC_LOSS_OUT")
 
     neg_log_likelihood, log_alpha = _ctc_loss_impl(
         log_probs,

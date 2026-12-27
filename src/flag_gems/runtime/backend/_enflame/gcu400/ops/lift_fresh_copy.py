@@ -139,7 +139,7 @@ def lift_fresh_copy(*args, **kwargs):
 
 
 def lift_fresh_copy_out(x: torch.Tensor, out: torch.Tensor = None):
-    logger.debug("GEMS_ENFLAME LIFT_FRESH_COPY_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LIFT_FRESH_COPY_OUT")
     if x is None or not isinstance(x, torch.Tensor):
         raise ValueError("lift_fresh_copy_out expects 'x' to be a Tensor")
     if x.device.type != flag_gems.device:

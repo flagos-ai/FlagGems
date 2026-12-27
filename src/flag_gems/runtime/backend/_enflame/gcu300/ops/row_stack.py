@@ -188,7 +188,7 @@ def row_stack(tensors: list):
 
 
 def row_stack_out(tensors: list, *, out):
-    logger.debug("GEMS_ENFLAME ROW_STACK_OUT")
+    logger.debug("GEMS_ENFLAME_GCU300 ROW_STACK_OUT")
 
     tensors, memory_format, dtype, row_width, output_shape = _prepare(tensors)
     _check_out(out, output_shape, dtype, memory_format, tensors)

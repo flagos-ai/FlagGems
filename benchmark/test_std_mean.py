@@ -30,7 +30,7 @@ from flag_gems import (
     std_mean_names_dim,
 )
 
-from . import base
+from . import base, consts
 
 pytestmark = pytest.mark.skipif(
     flag_gems.vendor_name == "ascend"
@@ -371,3 +371,21 @@ def test_std_mean_correction_names(dtype):
 @pytest.mark.parametrize("dtype", STD_MEAN_DTYPES["std_mean_correction_out"])
 def test_std_mean_correction_out(dtype):
     StdMeanBenchmark("std_mean_correction_out", dtype).run()
+
+
+@pytest.mark.std_mean_backward
+def test_std_mean_backward():
+    # The harness times a single-output autograd call, so time the std output's
+    # backward (the mean backward shares the same chain).
+    # UnaryReductionBenchmark passes (inp, dim) for multi-dim shapes, so the
+    # callables must accept the dim argument.
+    bench = base.UnaryReductionBenchmark(
+        op_name="std_mean",
+        torch_op=lambda inp, dim=None: torch.std_mean(inp, dim=dim, keepdim=False)[0],
+        gems_op=lambda inp, dim=None: flag_gems.std_mean_correction(
+            inp, dim=dim, keepdim=False
+        )[0],
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
+    )
+    bench.run()

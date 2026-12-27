@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.take import _Take
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -86,13 +87,19 @@ def take(input, index):
     logger.debug("GEMS_ENFLAME_GCU400 TAKE")
     if input.device != index.device:
         raise RuntimeError("input and index must be on the same device")
+    if torch.is_grad_enabled() and input.requires_grad:
+        return _Take.apply(input, index, _take_impl)
+    return _take_impl(input, index)
+
+
+def _take_impl(input, index):
     out_flat = torch.empty(index.numel(), device=input.device, dtype=input.dtype)
     _launch_take(input, index, out_flat)
     return out_flat.view(index.shape)
 
 
 def take_out(input, index, *, out):
-    logger.debug("GEMS_ENFLAME TAKE_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 TAKE_OUT")
     if not (input.device == index.device == out.device):
         raise RuntimeError("input, index and out must be on the same device")
     if out.dtype != input.dtype:

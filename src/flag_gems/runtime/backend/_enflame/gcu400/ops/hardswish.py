@@ -186,7 +186,7 @@ def hardswish(x: torch.Tensor):
 
 
 def hardswish_out(x: torch.Tensor, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME HARDSWISH_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 HARDSWISH_OUT")
     if not isinstance(x, torch.Tensor) or not isinstance(out, torch.Tensor):
         raise TypeError("hardswish_out(): expected Tensors")
     assert x.numel() == out.numel()

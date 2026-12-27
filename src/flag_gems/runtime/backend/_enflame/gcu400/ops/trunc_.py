@@ -221,8 +221,22 @@ def _flat_ok(A):
     )
 
 
-def trunc(A):
-    logger.debug("GEMS_ENFLAME TRUNC")
+class _TruncFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        return _trunc_forward(x)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from .trunc_backward import trunc_backward
+
+        return trunc_backward(grad_output)
+
+
+def _trunc_forward(A):
+    if any(s == 0 for s in A.stride()):
+        # stride-0 broadcast views abort the strided pointwise path on GCU400
+        A = A.contiguous()
     n = A.numel()
     if _flat_ok(A):
         out = torch.empty_like(A)
@@ -243,6 +257,13 @@ def trunc(A):
         except Exception as exc:  # pragma: no cover - exotic view failures
             logger.warning("trunc int fast path failed, falling back: %s", exc)
     return trunc_func(A)
+
+
+def trunc(A):
+    logger.debug("GEMS_ENFLAME_GCU400 TRUNC")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _TruncFunction.apply(A)
+    return _trunc_forward(A)
 
 
 def trunc_(A):

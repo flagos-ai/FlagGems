@@ -361,7 +361,7 @@ def _aminmax(inp):
 
 
 def _aminmax_out(inp, *, out0, out1):
-    logger.debug("GEMS_ENFLAME _AMINMAX_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 _AMINMAX_OUT")
     if inp.dtype == torch.float64:
         min_out, max_out = _aminmax(inp)
         out0.resize_(())

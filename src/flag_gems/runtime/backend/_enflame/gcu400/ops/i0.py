@@ -135,7 +135,7 @@ def i0(x: torch.Tensor):
 
 
 def i0_out(x: torch.Tensor, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME I0_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 I0_OUT")
     if x.device.type != flag_gems.device or out.device.type != flag_gems.device:
         raise ValueError(
             f"i0_out: input and output tensors must be on {flag_gems.device} device"

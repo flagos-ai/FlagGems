@@ -474,7 +474,7 @@ def take_along_dim(input, indices, dim=None):
 
 
 def take_along_dim_out(input, indices, dim=None, *, out):
-    logger.debug("GEMS_ENFLAME TAKE_ALONG_DIM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 TAKE_ALONG_DIM_OUT")
     if not (input.device == indices.device == out.device):
         raise RuntimeError("input, indices and out must be on the same device")
     if out.dtype != input.dtype:

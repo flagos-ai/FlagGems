@@ -393,7 +393,7 @@ def ccol_indices_copy_out(self: torch.Tensor, *, out: torch.Tensor) -> torch.Ten
     staging buffer, matching the native behaviour of writing element-wise
     through the out strides.
     """
-    logger.debug("GEMS_ENFLAME CCOL_INDICES_COPY_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 CCOL_INDICES_COPY_OUT")
     src = _select_src(self)
     if out.dtype != src.dtype:
         raise RuntimeError(

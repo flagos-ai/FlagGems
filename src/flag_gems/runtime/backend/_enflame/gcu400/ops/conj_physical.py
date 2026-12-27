@@ -242,7 +242,7 @@ def conj_physical_backward_(
     physical conjugation of the incoming gradient (an expanded or transposed
     gradient is materialized by ``_conj_physical_impl``).
     """
-    logger.debug("GEMS_ENFLAME CONJ_PHYSICAL_BACKWARD_")
+    logger.debug("GEMS_ENFLAME_GCU400 CONJ_PHYSICAL_BACKWARD_")
     if not grad_output.is_complex():
         # Real dtypes are unchanged; copy rather than alias the incoming grad.
         out = torch.empty_like(grad_output, memory_format=torch.contiguous_format)

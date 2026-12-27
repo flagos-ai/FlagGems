@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.cumsum import cumsum_wrapper as generic_cumsum_wrapper
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import get_device_properties, libentry
 
@@ -483,6 +484,26 @@ def scan_then_fan(inp, out, A, B, C, dtype):
 
 
 def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
+    # Preserve the native tuned floating scan only for its original metadata
+    # contract. Integer promotion, scalar axes, explicit conversion, resized or
+    # overlapping outputs use the shared validated scan and output contract.
+    if (
+        not inp.is_floating_point()
+        or not inp.ndim
+        or not isinstance(dim, int)
+        or not -inp.ndim <= dim < inp.ndim
+        or (dtype is not None and dtype != inp.dtype)
+        or (
+            out is not None
+            and (
+                out.dtype != inp.dtype
+                or out.device != inp.device
+                or out.shape != inp.shape
+                or (out is not inp and torch._C._is_alias_of(inp, out))
+            )
+        )
+    ):
+        return generic_cumsum_wrapper(inp, dim, dtype, out)
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
 
     dim = dim % inp.ndim
@@ -528,6 +549,11 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
         out.copy_(scratch)
         return out
 
+    # The native scan_then_fan uses C as grid.z, whose actual limit is 255.
+    # The shared flattened-grid scan preserves wider column layouts.
+    if K > 255:
+        return generic_cumsum_wrapper(inp, dim, dtype, out)
+
     compute_dtype = out.dtype
     if inp.dtype == torch.float16 or inp.dtype == torch.bfloat16:
         compute_dtype = torch.float32
@@ -553,7 +579,7 @@ def cumsum(inp, dim=1, *, dtype=None):
 
 
 def cumsum_out(inp, dim=1, *, dtype=None, out):
-    logger.debug("GEMS_ENFLAME CUMSUM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 CUMSUM_OUT")
     return cumsum_wrapper(inp, dim, dtype, out)
 
 
@@ -751,7 +777,7 @@ GRID_X_LIMIT = 65535
 
 
 def normed_cumsum(inp, dim=-1):
-    logger.debug("GEMS_ENFLAME NORMED_CUMSUM")
+    logger.debug("GEMS_ENFLAME_GCU400 NORMED_CUMSUM")
     assert inp.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
     dim = dim % inp.ndim
     N = inp.numel()

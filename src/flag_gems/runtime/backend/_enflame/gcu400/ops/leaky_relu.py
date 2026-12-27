@@ -209,7 +209,7 @@ def leaky_relu_(A, negative_slope=0.01):
 
 
 def leaky_relu_out(A, negative_slope=0.01, *, out=None):
-    logger.debug("GEMS_ENFLAME LEAKY_RELU_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LEAKY_RELU_OUT")
     n = A.numel()
     if out is None:
         return leaky_relu(A, negative_slope)

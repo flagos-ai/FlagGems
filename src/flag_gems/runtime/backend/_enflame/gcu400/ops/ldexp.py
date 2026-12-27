@@ -511,7 +511,7 @@ def ldexp_backward(grad_output, self, other):
     scale tensor and host multiply). Integer exponents are not differentiable
     and return ``None``; complex ``self`` only supports the ``self`` gradient.
     """
-    logger.debug("GEMS_ENFLAME LDEXP_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 LDEXP_BACKWARD")
     grad_self = _ldexp_impl(grad_output, other)
     if other.is_floating_point() and not self.is_complex():
         grad_other = _ldexp_bwd_exponent_func(grad_self, self)
@@ -539,7 +539,7 @@ def ldexp(self, other):
 
 
 def ldexp_out(self, other, *, out):
-    logger.debug("GEMS_ENFLAME LDEXP_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LDEXP_OUT")
     return _ldexp_impl(self, other, out)
 
 

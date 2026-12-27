@@ -50,7 +50,7 @@ def sigmoid(self):
 
 
 def sigmoid_backward(grad_output, output):
-    logger.debug("GEMS_ENFLAME SIGMOID_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU300 SIGMOID_BACKWARD")
     grad_input = sigmoid_backward_kernel(grad_output, output)
     return grad_input
 

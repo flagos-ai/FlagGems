@@ -113,7 +113,7 @@ def floor(A):
 
 
 def floor_out(A, *, out=None):
-    logger.debug("GEMS_ENFLAME FLOOR_OUT")
+    logger.debug("GEMS_ENFLAME_GCU300 FLOOR_OUT")
     if out is None:
         return floor(A)
     if (

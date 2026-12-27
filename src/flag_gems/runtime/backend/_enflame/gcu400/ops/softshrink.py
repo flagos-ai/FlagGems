@@ -161,7 +161,7 @@ def _launch_softshrink_kernel(x: torch.Tensor, out: torch.Tensor, lambd: float):
 
 
 def _softshrink_forward_impl(input: torch.Tensor, lambd: float = 0.5):
-    logger.debug("GEMS_ENFLAME SOFTSHRINK")
+    logger.debug("GEMS_ENFLAME_GCU400 SOFTSHRINK")
     _check_supported_dtype(input)
     x = input.contiguous()
     out = torch.empty_like(x)
@@ -175,7 +175,7 @@ def softshrink(input: torch.Tensor, lambd: float = 0.5):
 
 
 def softshrink_out(input: torch.Tensor, lambd: float = 0.5, out: torch.Tensor = None):
-    logger.debug("GEMS_ENFLAME SOFTSHRINK_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SOFTSHRINK_OUT")
     if out is None:
         raise ValueError("Argument 'out' must be provided for softshrink_out.")
     if input.shape != out.shape:

@@ -606,7 +606,7 @@ def t_copy_out(
     out: torch.Tensor,
     memory_format: torch.memory_format | None = None,
 ):
-    logger.debug("GEMS_ENFLAME T_COPY_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 T_COPY_OUT")
     _launch_t_copy_kernel(input, out)
     return out
 

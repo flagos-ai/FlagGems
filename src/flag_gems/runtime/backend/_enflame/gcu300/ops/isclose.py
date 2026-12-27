@@ -102,5 +102,5 @@ def allclose(
     atol=1e-08,
     equal_nan: bool = False,
 ) -> bool:
-    logger.debug("GEMS_ENFLAME ALLCLOSE")
+    logger.debug("GEMS_ENFLAME_GCU300 ALLCLOSE")
     return all(isclose(A, B, rtol, atol, equal_nan)).item()

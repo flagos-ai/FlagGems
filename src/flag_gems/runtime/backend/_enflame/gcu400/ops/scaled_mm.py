@@ -230,7 +230,7 @@ def scaled_mm_out(
     *,
     out,
 ):
-    logger.debug("GEMS_ENFLAME SCALED_MM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SCALED_MM_OUT")
     return _scaled_mm_impl(
         self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, out
     )

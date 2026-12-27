@@ -200,7 +200,7 @@ def _indices_copy(self: torch.Tensor) -> torch.Tensor:
 
 def _indices_copy_out(self: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
     """``aten::_indices_copy.out``: write the index buffer into the caller-provided ``out``."""
-    logger.debug("GEMS_ENFLAME _INDICES_COPY_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 _INDICES_COPY_OUT")
     if not isinstance(self, torch.Tensor) or self.layout != torch.sparse_coo:
         raise NotImplementedError(
             "_indices_copy only supports sparse coordinate (coo) tensors, "

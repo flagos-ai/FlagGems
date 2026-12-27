@@ -396,7 +396,7 @@ def binary_cross_entropy_out(
     reduction: str = "mean",
     out: torch.Tensor = None,
 ):
-    logger.debug("GEMS_ENFLAME BINARY_CROSS_ENTROPY_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 BINARY_CROSS_ENTROPY_OUT")
     input, target = _check_tensors(input, target)
     red = _normalize_reduction(reduction)
     n_elements = input.numel()
