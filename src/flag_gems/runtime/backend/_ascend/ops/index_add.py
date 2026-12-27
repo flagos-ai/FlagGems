@@ -635,5 +635,27 @@ def _index_add__generic(inp, dim, index, src, alpha=1):
 # first of those, the retuned one runs at 35.1 us against the 36.8 us of the
 # better TensorView form, which is the other reason not to add one.
 # ---------------------------------------------------------------------------
-index_add = _index_add_generic
+class IndexAddOpFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, index, src, alpha):
+        ctx.dim = dim
+        ctx.index = index
+        ctx.alpha = alpha
+        return _index_add_generic(inp, dim, index, src, alpha)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from flag_gems.ops.index_add import index_add_backward
+
+        grad_src = index_add_backward(grad_output, ctx.dim, ctx.index, ctx.alpha)
+        return grad_output, None, None, grad_src, None
+
+
+def index_add(inp, dim, index, src, alpha=1):
+    logger.debug("GEMS_ASCEND INDEX_ADD")
+    if torch.is_grad_enabled() and (inp.requires_grad or src.requires_grad):
+        return IndexAddOpFunction.apply(inp, dim, index, src, alpha)
+    return _index_add_generic(inp, dim, index, src, alpha)
+
+
 index_add_ = _index_add__generic

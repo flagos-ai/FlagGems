@@ -458,7 +458,9 @@ def sweep(
         # ex_cumsum_bins (m, n_passes, r)
         ex_cumsum_bins = tl.load(
             excumsum_bins_ptr + pid_m * (n_passes * r) + pass_id * r + bin_index
-        )  # scalar
+        ).to(
+            tl.uint32
+        )  # scalar; stored as int32, all values are >= 0
         pos = ex_cumsum_bins + ex_cumsum_in_bin  # (TILE_N, )
 
         # scatter
@@ -502,7 +504,10 @@ def radix_sort(arr, k_bits=8, descending=False):
             descending,
         )
         ex_cumsum_bins = torch.cumsum(global_hist, -1) - global_hist
-        ex_cumsum_bins = ex_cumsum_bins.to(torch.uint32)
+        # Keep the exclusive prefix sums in int32: every value is a bin count
+        # bounded by n (< 2**30). Some backends (e.g. MetaX) do not implement
+        # copy_ for UInt32, so the cast to uint32 happens inside the kernel.
+        ex_cumsum_bins = ex_cumsum_bins.to(torch.int32)
 
         # sort
         arr_in = torch.clone(arr)

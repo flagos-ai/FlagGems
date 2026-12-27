@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import gc
+import importlib.util
 import json
 import os
 import statistics
+import threading
 from pathlib import Path
 
 import pytest
@@ -89,12 +91,118 @@ def channel_int8_bmm(
     return flag_gems.bmm_w8a8(activation, weight, activation_scale, weight_scale)
 
 
-def is_hopper_channel_fp8_bmm() -> bool:
+def uses_channel_fp8_bmm() -> bool:
+    if "bmm_w8a8" not in vars(flag_gems):
+        return False
+    module = flag_gems.bmm_w8a8.__module__
+    if flag_gems.vendor_name == "mthreads":
+        return module.endswith("_mthreads.ops.bmm_w8a8")
+    return flag_gems.vendor_name == "nvidia" and module.endswith("hopper.ops.bmm_w8a8")
+
+
+def uses_hygon_native_int8() -> bool:
     return (
-        flag_gems.vendor_name == "nvidia"
-        and "bmm_w8a8" in vars(flag_gems)
-        and flag_gems.bmm_w8a8.__module__.endswith("hopper.ops.bmm_w8a8")
+        flag_gems.vendor_name == "hygon"
+        and importlib.util.find_spec("lightop") is not None
     )
+
+
+def native_hygon_int8_bmm(
+    activation: torch.Tensor,
+    weight: torch.Tensor,
+    activation_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    baseline_activation: torch.Tensor,
+    baseline_weight: torch.Tensor,
+) -> torch.Tensor:
+    import lightop
+
+    batch, rows = activation.shape[:2]
+    sa3 = activation_scale.unsqueeze(-1)
+    sb3 = weight_scale.unsqueeze(-1)
+    if rows > 16:
+        ok, first = lightop.gemmopt.gemm_w8a8_smooth(
+            activation[0], weight[0], sa3[0], sb3[0], None, torch.bfloat16
+        )
+        if ok:
+            if batch == 1:
+                return first.unsqueeze(0)
+            parts = [first]
+            all_ok = True
+            for index in range(1, batch):
+                part_ok, part = lightop.gemmopt.gemm_w8a8_smooth(
+                    activation[index],
+                    weight[index],
+                    sa3[index],
+                    sb3[index],
+                    None,
+                    torch.bfloat16,
+                )
+                if not part_ok:
+                    all_ok = False
+                    break
+                parts.append(part)
+            if all_ok:
+                return torch.stack(parts)
+    return lightop.gemmopt.fused_bmm(
+        activation,
+        weight.transpose(1, 2),
+        sa3,
+        sb3,
+        dtype=torch.bfloat16,
+        transpose_bm=True,
+        transpose_bm_in=True,
+    )
+
+
+class _MetaxNativeState(threading.local):
+    def __init__(self):
+        self.operators = {}
+
+
+_metax_native_state = _MetaxNativeState()
+
+
+def uses_metax_native_int8() -> bool:
+    return (
+        flag_gems.vendor_name == "metax"
+        and importlib.util.find_spec("mctlassEx") is not None
+    )
+
+
+def _get_metax_scaled_gemm():
+    device = torch.cuda.current_device()
+    if device not in _metax_native_state.operators:
+        from mctlassEx import ScaledGEMM
+
+        _metax_native_state.operators[device] = ScaledGEMM()
+    return _metax_native_state.operators[device]
+
+
+def native_metax_int8_bmm(
+    activation: torch.Tensor,
+    weight: torch.Tensor,
+    activation_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    baseline_activation: torch.Tensor,
+    baseline_weight: torch.Tensor,
+) -> torch.Tensor:
+    batch, rows, reduction = activation.shape
+    columns = weight.shape[2]
+    out = torch.empty(
+        (batch, rows, columns), device=activation.device, dtype=torch.bfloat16
+    )
+    operator = _get_metax_scaled_gemm()
+    operator(
+        [rows, columns, reduction],
+        activation,
+        weight,
+        out,
+        activation_scale.view(batch, rows, 1),
+        weight_scale.view(batch, 1, columns),
+        None,
+    )
+    return out
 
 
 def native_fp8_bmm(
@@ -130,14 +238,21 @@ class ChannelInt8BmmBenchmark(ParallelBenchmarkMixin, base.Benchmark):
     DEFAULT_SHAPE_FILES = str(Path(__file__).with_name("core_shapes.yaml"))
 
     def get_input_iter(self, dtype):
+        is_vendor_native_int8 = self.torch_op in (
+            native_hygon_int8_bmm,
+            native_metax_int8_bmm,
+        )
         for shape in self.shapes:
             # cuBLASLt torch._scaled_mm requires N and K to be multiples of 16.
             if dtype.is_floating_point and (shape[2] % 16 != 0 or shape[3] % 16 != 0):
                 continue
+            # Hygon lightop and MetaX mctlassEx.ScaledGEMM require N % 16 == 0 and K % 32 == 0.
+            if is_vendor_native_int8 and (shape[2] % 16 != 0 or shape[3] % 32 != 0):
+                continue
             activation, weight, activation_scale, weight_scale = (
                 make_channel_int8_bmm_inputs(shape, self.device, dtype)
             )
-            if dtype.is_floating_point:
+            if dtype.is_floating_point or is_vendor_native_int8:
                 yield activation, weight, activation_scale, weight_scale, None, None
                 continue
             # Both timed APIs receive prepared inputs; conversion stays outside timing.
@@ -161,28 +276,36 @@ class ChannelInt8BmmBenchmark(ParallelBenchmarkMixin, base.Benchmark):
         return False
 
 
+def select_bmm_w8a8_baselines() -> list[str]:
+    if uses_channel_fp8_bmm():
+        return ["native_fp8"]
+    if uses_hygon_native_int8():
+        return ["native_hygon_int8"]
+    if uses_metax_native_int8():
+        return ["native_metax_int8"]
+    if "bmm_w8a8_int8" in vars(flag_gems):
+        return ["bf16", "native_int8"]
+    return ["bf16"]
+
+
 @pytest.mark.bmm_w8a8
-@pytest.mark.parametrize(
-    "baseline",
-    (
-        ["native_fp8"]
-        if is_hopper_channel_fp8_bmm()
-        else (
-            ["bf16", "native_int8"] if "bmm_w8a8_int8" in vars(flag_gems) else ["bf16"]
-        )
-    ),
-)
+@pytest.mark.parametrize("baseline", select_bmm_w8a8_baselines())
 @pytest.mark.skipif(
     "bmm_w8a8" not in vars(flag_gems),
     reason="backend does not export channel-wise W8A8 BMM",
 )
 def test_perf_bmm_w8a8(baseline):
     is_fp8 = baseline == "native_fp8"
-    torch_op = (
-        native_fp8_bmm
-        if is_fp8
-        else (native_int8_bmm if baseline == "native_int8" else bf16_bmm)
-    )
+    if is_fp8:
+        torch_op = native_fp8_bmm
+    elif baseline == "native_hygon_int8":
+        torch_op = native_hygon_int8_bmm
+    elif baseline == "native_metax_int8":
+        torch_op = native_metax_int8_bmm
+    elif baseline == "native_int8":
+        torch_op = native_int8_bmm
+    else:
+        torch_op = bf16_bmm
     bench = ChannelInt8BmmBenchmark(
         op_name="bmm_w8a8",
         torch_op=torch_op,
