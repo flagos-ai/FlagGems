@@ -440,6 +440,7 @@ from .logaddexp_out import logaddexp_out
 from .logdet import logdet
 from .logical_not import logical_not, logical_not_
 from .logical_xor_ import logical_xor_
+from .logit import logit
 from .logit_ import logit_
 from .lt_ import lt_
 from .lt_scalar import lt_scalar
@@ -1092,6 +1093,7 @@ __all__ = [
     "logical_not",
     "logical_not_",
     "logical_xor_",
+    "logit",
     "logit_",
     "lt_",
     "lt_scalar",
