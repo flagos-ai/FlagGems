@@ -33,6 +33,15 @@ After the process exits, export its timings and set these inference variables:
     export FLAGGEMS_HYGON_FP8_DISPATCH=heuristic
     export USE_FLAGTUNE=0
 
+To keep an existing profile's winners and append measured single-kernel
+fallbacks, use the two profile arguments instead of timing inputs. The
+included gfx938 WS_PANEL fallback covers M=577..640, N=1792, K=5120 when
+the primary is unavailable. Point FLAGGEMS_HYGON_FP8_PROFILE at the new file.
+
+    python tools/hygon_fp8_export.py --base-profile /tmp/fp8.json \\
+        --add-bucket-fallbacks tools/hygon_fp8_gfx938_fallbacks.json \\
+        --out /tmp/fp8-prefill.json
+
 Without a profile, heuristic dispatch uses only legal shape-based fallbacks.
 The default dispatch retains online tuning. Restart with a new file name after
 updating the profile. Rebuild it after changing the backend or search space.
@@ -124,6 +133,10 @@ def valid(m, n, k, sa, sb, device, cfg):
         return False
     if sa != (m == 1) or sb != 0 or not isinstance(device, str) or not device:
         return False
+    return valid_config(cfg)
+
+
+def valid_config(cfg):
     if not isinstance(cfg, dict) or not REQUIRED <= cfg.keys() <= (
         REQUIRED | DEFAULTS.keys()
     ):
@@ -217,6 +230,40 @@ def build(sources):
     return {"exact": exact, "buckets": buckets}
 
 
+def append_fallbacks(profile, additions):
+    """Append to existing buckets in priority order without changing any winners."""
+    if not isinstance(profile, dict) or not all(
+        isinstance(profile.get(k), dict) for k in ("exact", "buckets")
+    ):
+        raise ValueError("expected a profile with exact and buckets mappings")
+    if not isinstance(additions, dict) or not additions:
+        raise ValueError("expected a non-empty mapping of fallback candidates")
+    fallbacks = dict(profile.get("bucket_fallbacks", {}))
+    for bucket, configs in additions.items():
+        if bucket not in profile["buckets"]:
+            raise ValueError(f"missing primary for bucket {bucket}")
+        index, n, k = map(int, bucket.split(","))
+        if (
+            index < 1
+            or (n, k) not in PROJECTIONS
+            or not isinstance(configs, list)
+            or not configs
+        ):
+            raise ValueError(f"expected fallback candidates for bucket {bucket}")
+        existing = list(fallbacks.get(bucket, []))
+        seen = [{**DEFAULTS, **cfg} for cfg in [profile["buckets"][bucket], *existing]]
+        for cfg in configs:
+            if not valid_config(cfg) or cfg["SPLIT_K"] != 1:
+                raise ValueError(f"invalid single-kernel fallback for bucket {bucket}")
+            candidate = {**DEFAULTS, **cfg}
+            if candidate not in seen:
+                existing.append(candidate)
+                seen.append(candidate)
+        if existing:
+            fallbacks[bucket] = existing
+    return {**profile, "bucket_fallbacks": fallbacks}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -238,10 +285,26 @@ def main():
         type=Path,
         help="Pin per-device winners from a reference ConfigCache database",
     )
+    parser.add_argument("--base-profile", type=Path, help="Existing inference profile")
+    parser.add_argument(
+        "--add-bucket-fallbacks",
+        type=Path,
+        help="JSON mapping bucket keys to ordered single-kernel candidates",
+    )
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     inputs = [p.resolve() for p in args.db + args.jsonl]
-    if (not inputs and not args.replay_db) or len(set(inputs)) != len(inputs):
+    if args.base_profile or args.add_bucket_fallbacks:
+        if (
+            not (args.base_profile and args.add_bucket_fallbacks)
+            or inputs
+            or args.replay_db
+        ):
+            parser.error(
+                "use --base-profile and --add-bucket-fallbacks together without timing inputs"
+            )
+        inputs = [args.base_profile.resolve(), args.add_bucket_fallbacks.resolve()]
+    elif (not inputs and not args.replay_db) or len(set(inputs)) != len(inputs):
         parser.error("provide unique timing inputs or a --replay-db")
     if args.replay_db:
         inputs.append(args.replay_db.resolve())
@@ -249,11 +312,19 @@ def main():
         args.out.exists() and any(args.out.samefile(p) for p in inputs)
     ):
         parser.error("output must be separate from the inputs")
-    policy = build([from_db(p) for p in args.db] + [from_jsonl(p) for p in args.jsonl])
-    if args.replay_db:
-        policy["device_exact"] = reference_configs(args.replay_db)
-    elif not policy["exact"]:
-        parser.error("no usable FP8 samples with shared candidates")
+    if args.base_profile:
+        policy = append_fallbacks(
+            json.loads(args.base_profile.read_text(encoding="utf-8")),
+            json.loads(args.add_bucket_fallbacks.read_text(encoding="utf-8")),
+        )
+    else:
+        policy = build(
+            [from_db(p) for p in args.db] + [from_jsonl(p) for p in args.jsonl]
+        )
+        if args.replay_db:
+            policy["device_exact"] = reference_configs(args.replay_db)
+        elif not policy["exact"]:
+            parser.error("no usable FP8 samples with shared candidates")
     args.out.write_text(
         json.dumps(policy, sort_keys=True, indent=2) + "\n", encoding="utf-8"
     )

@@ -2156,3 +2156,67 @@ def test_mm_w8a8_fp8_hygon_bucket_topk(tmp_path):
     assert pick("none", [a]) == (a, "generic")
     profile["exact"]["617,4608,5120"] = one
     assert pick("exact", configs) == (a, "exact")
+
+
+@pytest.mark.mm_w8a8
+def test_mm_w8a8_fp8_hygon_export_fallbacks(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+
+    from tools import hygon_fp8_export as export
+
+    base = tmp_path / "base.json"
+    out = tmp_path / "updated.json"
+    patch = Path(export.__file__).with_name("hygon_fp8_gfx938_fallbacks.json")
+    additions = json.loads(patch.read_text())
+    key = "10,1792,5120"
+    (panel,) = additions[key]
+    assert (panel["FAMILY"], panel["SPLIT_K"]) == (8, 1)
+    primary = dict(
+        BLOCK_M=192,
+        BLOCK_N=128,
+        BLOCK_K=64,
+        GROUP_M=1,
+        FAMILY=4,
+        SPLIT_K=1,
+        num_warps=4,
+        num_stages=1,
+    )
+    shape = "632,1792,5120"
+    other = "9,1792,5120"
+    profile = dict(
+        exact={shape: primary},
+        device_exact={shape: {"cuda:0": primary}},
+        buckets={key: primary, other: panel},
+    )
+    base.write_text(json.dumps(profile))
+    argv = [
+        export.__file__,
+        "--base-profile",
+        str(base),
+        "--add-bucket-fallbacks",
+        str(patch),
+        "--out",
+        str(out),
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    export.main()
+    merged = json.loads(out.read_text())
+    expected = {**export.DEFAULTS, **panel}
+    assert merged == {**profile, "bucket_fallbacks": {key: [expected]}}
+    assert json.loads(base.read_text()) == profile
+    assert export.append_fallbacks(merged, additions) == merged
+    older = dict(primary, FAMILY=0, SPLIT_K=2)
+    existing = dict(profile, bucket_fallbacks={key: [older]})
+    assert export.append_fallbacks(existing, additions)["bucket_fallbacks"][key] == [
+        older,
+        expected,
+    ]
+    with pytest.raises(ValueError, match="missing primary"):
+        export.append_fallbacks(profile, {"11,1792,5120": [panel]})
+    with pytest.raises(ValueError, match="single-kernel"):
+        export.append_fallbacks(profile, {key: [older]})
+    argv[-1] = str(base)
+    with pytest.raises(SystemExit):
+        export.main()
+    assert json.loads(base.read_text()) == profile
