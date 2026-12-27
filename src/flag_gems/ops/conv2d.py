@@ -61,8 +61,15 @@ def _prune_narrow_conv2d_configs(configs, named_args, **kwargs):
     # Forward (also used for dInput) takes total output channels, whereas
     # dWeight already receives the channel count per group.
     args = {**named_args, **kwargs}
-    if args["out_c"] // args.get("groups", 1) > 32:
-        return configs
+    channels = args["out_c"] // args.get("groups", 1)
+    if channels > 32:
+        # dWeight has a 128x256 tile with only four warps. For <=128
+        # channels a narrower tile already covers the group in one block.
+        if "weight_c" in args or channels > 128:
+            return configs
+        max_cols = triton.next_power_of_2(channels)
+        return [cfg for cfg in configs if cfg.kwargs["BLOCK_CO"] <= max_cols]
+
     if "weight_c" in args:
         rows = args["in_n"] * args["out_height"] * args["out_width"]
         row_block = "BLOCK_NI_HO_WO"
@@ -256,6 +263,7 @@ def _conv2d_backward_weight_configs():
 @libentry()
 @triton.autotune(
     configs=_conv2d_backward_weight_configs(),
+    prune_configs_by={"early_config_prune": _prune_narrow_conv2d_configs},
     key=[
         "in_n",
         "input_height",
