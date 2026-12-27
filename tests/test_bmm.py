@@ -268,8 +268,8 @@ def test_bmm_w8a8_fp8(batch, M, N, K, channel_wise, use_out, column_major):
 
 @pytest.mark.bmm_w8a8_fp8
 @pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA FP8 panel GEMV")
-@pytest.mark.parametrize("column_major", [True, False])
-def test_bmm_w8a8_fp8_channel_panel_cancellation(column_major):
+@pytest.mark.parametrize("column_major, n", [(True, 772), (False, 772), (True, 4096)])
+def test_bmm_w8a8_fp8_channel_panel_cancellation(column_major, n):
     backend = inspect.getmodule(flag_gems.bmm_w8a8_fp8)
     if not getattr(
         backend, "_MP31_FAST_PATHS", False
@@ -278,7 +278,7 @@ def test_bmm_w8a8_fp8_channel_panel_cancellation(column_major):
 
     # The first panel loses two small products when the large terms cancel.
     # The second panel keeps the final dot nonzero, masking that cancellation.
-    n, k = 772, 4096
+    k = 4096
     a = torch.zeros((2, 1, k))
     b = torch.zeros((2, n, k))
     a[:, :, :4] = torch.tensor([448.0, 0.0625, 448.0, 0.0625])
@@ -332,7 +332,12 @@ def test_bmm_w8a8_fp8_channel_panel_cancellation(column_major):
         (1, 1, 1024, 4096),
         (1, 1, 1536, 4096),
         (1, 1, 1792, 4096),
+        (1, 1, 4096, 4096),
         (1, 128, 1024, 4096),
+        (2, 128, 1024, 4096),
+        (1, 512, 1024, 2048),
+        (4, 512, 1024, 2048),
+        (8, 512, 512, 1024),
         (1, 200, 1024, 4096),
         (1, 64, 1024, 8192),
         (1, 384, 1024, 4096),

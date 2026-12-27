@@ -397,19 +397,19 @@ if _MP31_FAST_PATHS:
 
 
 @lru_cache(maxsize=128)
-def _panel_map(device, address, rows, tile):
+def _packed_map(device, address, rows, k, tile, bk):
     # TME takes an immutable map by value. The key describes the live input
     # address and full layout on this device, without retaining any tensor.
     # E4M3 uses the unsigned byte format (1), one byte per element, zero fill.
     encode = triton.runtime.driver.active.utils.fill_tme_descriptor
-    desc = encode(address, [rows, 256], [tile, 256], 1, 1, 0)
-    return desc, rows, 256, 256, 1
+    desc = encode(address, [rows, k], [tile, bk], 1, 1, 0)
+    return desc, rows, k, k, 1
 
 
-_PANEL_LAUNCHES = {}
+_PACKED_LAUNCHES = {}
 
 
-def _can_launch_panel(launcher):
+def _can_launch_packed(launcher, bm, bn, bk, nconstants):
     # Only use the expanded ABI of the two validated MP31 builds. Keep
     # Triton's wrapper for debugging, scratch storage and other signatures.
     return (
@@ -417,16 +417,17 @@ def _can_launch_panel(launcher):
         and not getattr(launcher, "_debug_enabled", True)
         and getattr(launcher, "_signature_types", None)
         == [
-            "tensordesc<fp8e4nv[16, 256]>",
-            "tensordesc<fp8e4nv[64, 256]>",
+            f"tensordesc<fp8e4nv[{bm}, {bk}]>",
+            f"tensordesc<fp8e4nv[{bn}, {bk}]>",
             "*fp32",
             "*fp32",
             "*bf16",
         ]
+        + ["constexpr"] * nconstants
         and getattr(launcher, "_tensordesc_meta", None)
         == [
-            {"block_size": [16, 256], "elem_bits": 8},
-            {"block_size": [64, 256], "elem_bits": 8},
+            {"block_size": [bm, bk], "elem_bits": 8},
+            {"block_size": [bn, bk], "elem_bits": 8},
         ]
         and callable(getattr(launcher, "launch", None))
         and callable(
@@ -435,26 +436,38 @@ def _can_launch_panel(launcher):
     )
 
 
-def _launch_panel(a, b, sa, sb, out, n):
-    kernel = _panel_gemv_kernel
+def _launch_packed(kernel, grid, a, b, sa, sb, out, layout, tiles, constants, options):
+    # All callers use aligned packed E4M3 operands and a BF16 output. The
+    # launch depends on the flattened layout and scale/output alignment,
+    # while each by-value map below is keyed on the live input address.
     device = a.device
-    grid = n // 4
-    key = (device, n, sa.data_ptr() % 16, sb.data_ptr() % 16, out.data_ptr() % 16)
+    rows, cols, k = layout
+    bm, bn, bk = tiles
+    key = (
+        kernel,
+        device,
+        grid,
+        layout,
+        tiles,
+        constants,
+        tuple(options.items()),
+        sa.data_ptr() % 16,
+        sb.data_ptr() % 16,
+        out.data_ptr() % 16,
+    )
     if not kernel.kernel_cache[device.index]:
-        _PANEL_LAUNCHES.clear()
-    compiled = _PANEL_LAUNCHES.get(key)
+        _PACKED_LAUNCHES.clear()
+    compiled = _PACKED_LAUNCHES.get(key)
     if compiled is not None:
         rt = triton.knobs.runtime
         # Let the normal launch build metadata for tracing/profiling hooks.
         hooks = (rt.launch_enter_hook, rt.launch_exit_hook)
         if all(h is None or getattr(h, "calls", None) == [] for h in hooks):
             stream = triton.runtime.driver.active.get_current_stream(device.index)
-            aa = _panel_map(device, a.data_ptr(), 16, 16)
-            bb = _panel_map(device, b.data_ptr(), n * 16, 64)
+            aa = _packed_map(device, a.data_ptr(), rows, k, bm, bk)
+            bb = _packed_map(device, b.data_ptr(), cols, k, bn, bk)
             compiled.run.launch(
-                grid,
-                1,
-                1,
+                *grid,
                 stream,
                 compiled.function,
                 compiled.packed_metadata,
@@ -466,18 +479,17 @@ def _launch_panel(a, b, sa, sb, out, n):
                 sa,
                 sb,
                 out,
+                *constants,
             )
             return
 
-    aa = TensorDescriptor(a, [16, 256], [256, 1], [16, 256])
-    bb = TensorDescriptor(b, [n * 16, 256], [256, 1], [64, 256])
-    compiled, _ = kernel[(grid,)](
-        aa, bb, sa, sb, out, num_warps=4, num_stages=1, llc_options="-mtgpu-opt-level=1"
-    )
-    if _can_launch_panel(compiled.run):
-        if len(_PANEL_LAUNCHES) >= 128:
-            _PANEL_LAUNCHES.clear()
-        _PANEL_LAUNCHES[key] = compiled
+    aa = TensorDescriptor(a, [rows, k], [k, 1], [bm, bk])
+    bb = TensorDescriptor(b, [cols, k], [k, 1], [bn, bk])
+    compiled, _ = kernel[grid](aa, bb, sa, sb, out, *constants, **options)
+    if _can_launch_packed(compiled.run, bm, bn, bk, len(constants)):
+        if len(_PACKED_LAUNCHES) >= 128:
+            _PACKED_LAUNCHES.clear()
+        _PACKED_LAUNCHES[key] = compiled
 
 
 @libentry()
@@ -593,10 +605,25 @@ def _launch_channel_bmm(a, b, sa, sb, out):
         and 2048 <= k <= 4096
         and out.dtype == torch.bfloat16
     )
+    # Fully tiled MP31 batches can share one pair of descriptors. A tile
+    # never crosses the batch boundary in the flattened M or N dimension.
+    tiled = (
+        _MP31_FAST_PATHS
+        and not small_grid
+        and out.dtype == torch.bfloat16
+        and batch <= 8
+        and 16 <= m <= 8192
+        and m % (16 if m < 128 else 128) == 0
+        and 512 <= n <= 8192
+        and n % 128 == 0
+        and 1024 <= k <= 4096
+        and k % 256 == 0
+        and _is_mp31(a.device)
+    )
     # Limit TME to validated packed inputs. Padded pitches and strided outputs
     # retain a native masked FP8 dot with their explicit tensor strides.
     descriptor = (
-        (_VALIDATED_TME_COMPILER or (small_grid and _SMALL_GRID_TME))
+        (_VALIDATED_TME_COMPILER or (small_grid and _SMALL_GRID_TME) or tiled)
         and a.dtype == torch.float8_e4m3fn
         and batch * m < 2**31
         and batch * n < 2**31
@@ -647,8 +674,20 @@ def _launch_channel_bmm(a, b, sa, sb, out):
         return out
     # Double the CTA count and overlap the long K loop on small, packed grids.
     small_grid = descriptor and small_grid
+    tiled = descriptor and tiled
     if small_grid:
         bm, stages = 32, 4
+    elif tiled:
+        # Keep enough independent CTAs on narrow grids. Once the grid
+        # fills the device, wider tiles reuse both operands across warps.
+        if m < 128:
+            bm, bn, bk, stages, warps = 16, 64, 256, 4, 4
+        elif m == 128:
+            bm, bn, bk, stages, warps = 64, 64, 128, 4, 4
+        elif m % 256 == n % 256 == 0 and batch * (m // 256) * (n // 256) >= 32:
+            bm, bn, bk, stages, warps = 256, 256, 128, 3, 16
+        else:
+            bm, bn, bk, stages, warps = 128, 128, 256, 3, 8
     # Split small channel matrices across more CTAs and consume K in one
     # tile. Restrict the larger K tile to packed, validated descriptors.
     elif (
@@ -665,11 +704,6 @@ def _launch_channel_bmm(a, b, sa, sb, out):
         # for dtypes/layouts whose descriptor path is deliberately disabled.
         bm, bn, bk = min(bm, 64), min(bn, 128), min(bk, 256)
         stages, warps = min(stages, 2), 4
-    if descriptor:
-        aa = TensorDescriptor(a, [batch * m, k], [k, 1], [bm, bk])
-        bb = TensorDescriptor(b, [batch * n, k], [k, 1], [bn, bk])
-    else:
-        aa, bb = a, b
     # The small grid bounds all packed matrix offsets. Scale views can still
     # have arbitrary strides, even when there is only one batch.
     if small_grid:
@@ -688,26 +722,10 @@ def _launch_channel_bmm(a, b, sa, sb, out):
         and _is_mp31(a.device)
     )
     grid = (triton.cdiv(m, bm) * triton.cdiv(n, bn), 1, batch)
-    if single_batch:
-        _launch_prepared(
-            _packed_channel_kernel,
-            grid,
-            (aa, bb, sa, sb, out, m, n, k, sa.stride(1), sb.stride(2)),
-            dict(
-                num_warps=warps,
-                num_stages=stages,
-                enable_backend_opt=True,
-                tme_issue_warp=True,
-            ),
-            tensors=5,
-        )
-        return out
-    args = (
-        aa,
-        bb,
-        sa,
-        sb,
-        out,
+    options = {"num_warps": warps, "num_stages": stages}
+    if descriptor:
+        options["enable_backend_opt"] = True
+    constants = (
         m,
         n,
         k,
@@ -724,9 +742,30 @@ def _launch_channel_bmm(a, b, sa, sb, out):
         descriptor,
         wide_offsets,
     )
-    options = {"num_warps": warps, "num_stages": stages}
+    if single_batch or tiled:
+        options["tme_issue_warp"] = True
+        kernel = _channel_bmm_kernel
+        if single_batch:
+            kernel = _packed_channel_kernel
+            constants = (m, n, k, sa.stride(1), sb.stride(2))
+        _launch_packed(
+            kernel,
+            grid,
+            a,
+            b,
+            sa,
+            sb,
+            out,
+            (batch * m, batch * n, k),
+            (bm, bn, bk),
+            constants,
+            options,
+        )
+        return out
     if descriptor:
-        options["enable_backend_opt"] = True
+        a = TensorDescriptor(a, [batch * m, k], [k, 1], [bm, bk])
+        b = TensorDescriptor(b, [batch * n, k], [k, 1], [bn, bk])
+    args = (a, b, sa, sb, out, *constants)
     if small_grid:
         _launch_prepared(_channel_bmm_kernel, grid, args, options, tensors=5)
     else:
@@ -777,14 +816,17 @@ def bmm_w8a8_fp8(
         _MP31_FAST_PATHS
         and batch == rows == 1
         and reduction == 4096
-        and 768 <= columns <= 1536
+        and 768 <= columns <= 4096
         and columns % 4 == 0
         and A.dtype == B.dtype == torch.float8_e4m3fn
         and out_dtype == torch.bfloat16
         and A.is_contiguous()
         and (
-            B.stride() == (columns * reduction, 1, reduction)
-            or (B.is_contiguous() and _is_mp31(A.device))
+            (
+                B.stride() == (columns * reduction, 1, reduction)
+                and (columns <= 1536 or _is_mp31(A.device))
+            )
+            or (columns <= 1536 and B.is_contiguous() and _is_mp31(A.device))
         )
         and B_scale.stride(2) == 1
         and out.is_contiguous()
@@ -806,7 +848,19 @@ def bmm_w8a8_fp8(
                 )
                 return out
             if _is_mp31(A.device):
-                _launch_panel(A, B, A_scale, B_scale, out, columns)
+                _launch_packed(
+                    _panel_gemv_kernel,
+                    (columns // 4, 1, 1),
+                    A,
+                    B,
+                    A_scale,
+                    B_scale,
+                    out,
+                    (16, columns * 16, 256),
+                    (16, 64, 256),
+                    (),
+                    dict(num_warps=4, num_stages=1, llc_options="-mtgpu-opt-level=1"),
+                )
                 return out
             _launch_prepared(
                 _channel_gemv_kernel,
