@@ -41,6 +41,7 @@ from flag_gems.patches import *  # noqa: F403
 from flag_gems.patches import patch_empty_vllm  # noqa: F401
 from flag_gems.runtime import flagtune
 from flag_gems.runtime.backend import SpecOpRegistrar
+from flag_gems.runtime.functionalization import foreach_copy_functionalize
 from flag_gems.runtime.is_same_size_compile import _scope_is_same_size_rule
 from flag_gems.runtime.op_registrar import GeneralOpRegistrar
 
@@ -461,7 +462,12 @@ _FULL_CONFIG = (
     ("_foreach_clamp_min_.Scalar", _foreach_clamp_min__Scalar),
     ("_foreach_clamp_min_.ScalarList", _foreach_clamp_min__ScalarList),
     ("_foreach_copy", _foreach_copy),
-    ("_foreach_copy_", _foreach_copy_),
+    (
+        "_foreach_copy_",
+        _foreach_copy_,
+        None,
+        [("Functionalize", foreach_copy_functionalize)],
+    ),
     ("_foreach_cos", _foreach_cos),
     ("_foreach_cos_", _foreach_cos_),
     ("_foreach_cosh", _foreach_cosh),
