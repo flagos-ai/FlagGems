@@ -82,6 +82,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
@@ -107,7 +108,9 @@ def less_equal_func(x, y):
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def less_equal_func_scalar(x, y):
-    return x.to(tl.float32) <= y
+    if y.dtype.is_floating() or x.dtype.is_floating():
+        return x.to(tl.float32) <= y.to(tl.float32)
+    return x.to(tl.int64) <= y.to(tl.int64)
 
 
 @triton.jit
@@ -222,6 +225,7 @@ def _le_cmp_run(A, B, out):
 
 def less_equal(A, B):
     # Constant logging is disabled (equivalent rewrite in fix4)
+    logger.debug("GEMS_ENFLAME_GCU400 LESS_EQUAL")
     if (
         isinstance(B, torch.Tensor)
         and A.device == B.device
@@ -238,7 +242,8 @@ def less_equal(A, B):
 
 
 def less_equal_scalar(A, B):
-    logger.debug("GEMS_ENFLAME LESS_EQUAL_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 LESS_EQUAL_SCALAR")
+    B = wrap_scalar_to_dtype(B, A.dtype)
     if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
         n = A.numel()
         if n > 0:

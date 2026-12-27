@@ -13,8 +13,13 @@
 # limitations under the License.
 # TX81 mode: use the native torch implementation.
 
+import logging
+
 import torch
+
+logger = logging.getLogger(__name__)
 
 
 def mode(inp, dim=-1, keepdim=False):
+    logger.debug("GEMS_TSINGMICRO_TX81 MODE")
     return torch.mode(inp, dim=dim, keepdim=keepdim)  # allow-torch-compute

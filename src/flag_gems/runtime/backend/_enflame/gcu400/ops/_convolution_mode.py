@@ -14,6 +14,7 @@
 
 import logging
 
+from ._convolution_mode_conv2d import conv2d_forward_opt
 from .constant_pad_nd import constant_pad_nd
 from .conv1d__opt import conv1d
 from .conv2d__opt import conv2d
@@ -43,6 +44,33 @@ def _same_padding(input, weight, dilation):
     return constant_pad_nd(input, pad)
 
 
+_ROW_BLOCK_MAX_MACS = 8_000_000_000
+
+
+def _conv2d_dispatch(input, weight, bias, stride, padding, dilation, groups):
+    needs_grad = input.requires_grad or weight.requires_grad
+    if bias is not None and bias.requires_grad:
+        needs_grad = True
+    if not needs_grad:
+        dilated = any(d != 1 for d in dilation)
+        macs = (
+            input.shape[0]
+            * input.shape[2]
+            * input.shape[3]
+            * weight.shape[0]
+            * weight.shape[1]
+            * weight.shape[2]
+            * weight.shape[3]
+        )
+        if dilated or macs < _ROW_BLOCK_MAX_MACS:
+            out = conv2d_forward_opt(
+                input, weight, bias, stride, padding, dilation, groups
+            )
+            if out is not None:
+                return out
+    return conv2d(input, weight, bias, stride, padding, dilation, groups)
+
+
 def _convolution_mode(input, weight, bias, stride, padding, dilation, groups):
     """Computes a convolution using a string padding mode.
 
@@ -59,7 +87,7 @@ def _convolution_mode(input, weight, bias, stride, padding, dilation, groups):
     padding is applied with the FlagGems :func:`constant_pad_nd` op and the
     kernel then runs with zero padding.
     """
-    logger.debug("GEMS_ENFLAME _CONVOLUTION_MODE")
+    logger.debug("GEMS_ENFLAME_GCU400 _CONVOLUTION_MODE")
     if padding == "same":
         if any(s != 1 for s in stride):
             raise ValueError("padding='same' is not supported for strided convolutions")
@@ -84,7 +112,9 @@ def _convolution_mode(input, weight, bias, stride, padding, dilation, groups):
             if spatial_ndim == 1:
                 return conv1d(input, weight, bias, stride, sym, dilation, groups)
             elif spatial_ndim == 2:
-                return conv2d(input, weight, bias, stride, sym, dilation, groups)
+                return _conv2d_dispatch(
+                    input, weight, bias, stride, sym, dilation, groups
+                )
             elif spatial_ndim == 3:
                 return conv3d(input, weight, bias, stride, sym, dilation, groups)
         input = _same_padding(input, weight, dilation)
@@ -92,14 +122,14 @@ def _convolution_mode(input, weight, bias, stride, padding, dilation, groups):
         if spatial_ndim == 1:
             return conv1d(input, weight, bias, stride, 0, dilation, groups)
         elif spatial_ndim == 2:
-            return conv2d(input, weight, bias, stride, 0, dilation, groups)
+            return _conv2d_dispatch(input, weight, bias, stride, 0, dilation, groups)
         elif spatial_ndim == 3:
             return conv3d(input, weight, bias, stride, 0, dilation, groups)
     else:  # valid
         if spatial_ndim == 1:
             return conv1d(input, weight, bias, stride, "valid", dilation, groups)
         elif spatial_ndim == 2:
-            return conv2d(input, weight, bias, stride, "valid", dilation, groups)
+            return _conv2d_dispatch(input, weight, bias, stride, 0, dilation, groups)
         elif spatial_ndim == 3:
             return conv3d(input, weight, bias, stride, "valid", dilation, groups)
 

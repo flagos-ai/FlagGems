@@ -358,7 +358,7 @@ def _maximum_with_cpu_scalar(scalar, tensor):
 
 
 def maximum(X, Y):
-    logger.debug("GEMS KUNLUNXIN MAXIMUM")
+    logger.debug("GEMS_KUNLUNXIN MAXIMUM")
     if X.device == Y.device:
         _check_backend(X)
         # The backward kernels are only defined for floating-point operands of

@@ -27,11 +27,15 @@ static tile extent expressed through ``tl.arange``, and the ragged boundary tile
 goes through a small clamped masked block instead.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must precede triton import in this env)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # Grid cap: the Ascend coreDim ceiling is 65535 blocks per launch, so larger
 # element counts are covered by an in-kernel stride over ``tl.num_programs(0)``.
@@ -94,6 +98,7 @@ def _bitwise_or_scalar_kernel(
 
 
 def bitwise_or_scalar(A, B):
+    logger.debug("GEMS_ASCEND BITWISE_OR_SCALAR")
     out = torch.empty(A.shape, dtype=A.dtype, device=A.device)
     a = A
     o = out

@@ -19,6 +19,8 @@ on:
       - .github/workflows/unittest.yaml
       - .github/workflows/triage.yaml
       - .github/workflows/triage-wait-check.yaml
+      - .github/labeler.yml
+      - .github/scripts/compute_labels.cjs
       - .github/tests/triage-wait.test.cjs
 permissions:
   contents: read

@@ -66,12 +66,15 @@ def cast_Char(self, non_blocking=False):
     logger.debug("GEMS CAST_CHAR")
     if self.dtype == torch.int8:
         return self
+    if self.is_neg():
+        # Resolve the negative bit before dispatching: the composite _to_copy
+        # fallback drops it on some backends (MUSA).
+        self = self.resolve_neg()
     if (
         self.device.type == "cpu"
         or self.layout != torch.strided
         or self.is_complex()
         or self.is_quantized
-        or self.is_neg()
         or self.dtype
         not in (
             torch.bool,

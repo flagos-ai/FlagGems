@@ -127,7 +127,6 @@ class BackwardBenchmark(base.Benchmark):
         return (args, kwargs)
 
 
-@pytest.mark.polygamma
 @pytest.mark.polygamma_backward
 def test_backward():
     BackwardBenchmark("polygamma_backward").run()

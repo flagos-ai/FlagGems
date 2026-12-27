@@ -197,7 +197,14 @@ def _assert_train_sampling(result, noise, original, dtype):
     drawn = noise[sampled]
 
     assert torch.all(drawn >= lower)
-    assert torch.all(drawn <= upper)
+    if flag_gems.vendor_name == "mthreads":
+        # MUSA promotes a bf16 tensor compared with a Python float to fp32,
+        # which rejects a slope that rounds up to the nearest bf16 at `upper`
+        # (CPU's bf16 compare accepts it); compare in the tensor dtype here.
+        upper_bound = torch.tensor(upper, dtype=dtype, device=noise.device)
+        assert torch.all(drawn <= upper_bound)
+    else:
+        assert torch.all(drawn <= upper)
     # ~2000 draws must cover the interval rather than a sub-range of it: their
     # extreme values sit close to the bounds and their mean close to the middle.
     assert drawn.min() <= lower + span * 1e-2

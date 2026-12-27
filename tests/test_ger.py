@@ -334,6 +334,17 @@ def test_ger_backward(shape_pair, dtype):
     res_out = flag_gems.ger(inp, vec2)
     _assert_close(res_out.detach(), ref_out.detach())
 
+    # aten::ger complex64 backward aborts (SIGABRT) on the GCU device reference.
+    if (
+        flag_gems.vendor_name == "enflame"
+        and dtype.is_complex
+        and ref_inp.device.type != "cpu"
+    ):
+        pytest.skip(
+            "aten::ger complex64 backward on GCU aborts with SIGABRT; "
+            "the device-side reference is not executable"
+        )
+
     ref_dself, ref_dvec2 = torch.autograd.grad(
         ref_out, (ref_inp, ref_vec2), grad_outputs=ref_upstream
     )

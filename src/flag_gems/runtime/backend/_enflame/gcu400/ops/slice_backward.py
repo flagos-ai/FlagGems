@@ -116,7 +116,7 @@ def slice_backward(
     end,
     step,
 ):
-    logger.debug("GEMS_ENFLAME SLICE_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SLICE_BACKWARD")
     grad_input = torch.zeros(
         input_sizes,
         device=grad_output.device,

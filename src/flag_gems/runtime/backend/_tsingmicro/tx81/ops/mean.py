@@ -93,7 +93,7 @@ def _mean_dtype(inp, dtype):
 
 
 def mean(inp, *, dtype=None):
-    logger.debug("GEMS_TSINGMICRO MEAN")
+    logger.debug("GEMS_TSINGMICRO_TX81 MEAN")
     M = inp.numel()
     dtype = _mean_dtype(inp, dtype)
 

@@ -34,11 +34,15 @@ The UB -> GM ``tle.dsa.copy`` direction does not lower on this CANN/TLE build
 triton.language store; the GM -> UB staging stays TLE.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton on this stack)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # Tile length in elements: 8 KB per staged tile at 16-bit, 16 KB at fp32, which
 # gives MTE2/MTE3 long bursts while the three staged buffers plus the fp32
@@ -157,6 +161,7 @@ def _addcdiv_kernel(
 
 
 def addcdiv_(inp, tensor1, tensor2, value=1.0):
+    logger.debug("GEMS_ASCEND ADDCDIV_")
     n = inp.numel()
     if n == 0:
         return inp

@@ -42,11 +42,15 @@ ascend toolchain produced uninitialised elements intermittently for the kernel
 shape that allocates a single bound buffer.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton in this runtime)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # kernel
@@ -94,6 +98,30 @@ def _clamp_tile_kernel(
     # though the operands were bf16/fp16.  Casting back is exact: the selected
     # element is always one of the original operands.
     tl.store(A + offsets, x.to(dtype))
+
+
+@triton.jit
+def _clamp_small_kernel(
+    A,
+    LO,
+    HI,
+    n,
+    BLOCK: tl.constexpr,
+    HAS_LO: tl.constexpr,
+    HAS_HI: tl.constexpr,
+):
+    """Masked fallback for tiny inputs, where TLE dsa.copy tiles of < 2 fail."""
+    offs = tl.arange(0, BLOCK)
+    mask = offs < n
+    dtype = A.dtype.element_ty
+    x = tl.load(A + offs, mask=mask)
+    if HAS_LO:
+        lo = tl.load(LO + offs, mask=mask)
+        x = tl.where(x < lo, lo, x)
+    if HAS_HI:
+        hi = tl.load(HI + offs, mask=mask)
+        x = tl.where(x > hi, hi, x)
+    tl.store(A + offs, x.to(dtype), mask=mask)
 
 
 # ---------------------------------------------------------------------------
@@ -147,8 +175,24 @@ def _pick_block(n, itemsize):
     return block if block >= 1 else 1
 
 
+def _has_disjoint_layout(A):
+    if A.is_contiguous():
+        return True
+    # A sorted stride must clear the full address span of faster axes.
+    # This proves uniqueness for gapped views without accepting unknown overlap.
+    span = 1
+    for stride, size in sorted(
+        (stride, size) for size, stride in zip(A.shape, A.stride()) if size > 1
+    ):
+        if stride < span:
+            return False
+        span += (size - 1) * stride
+    return True
+
+
 def clamp_tensor_(A, mini=None, maxi=None, **kwargs):
     # tolerate torch's own keyword names (min= / max=) as well as mini= / maxi=
+    logger.debug("GEMS_ASCEND CLAMP_TENSOR_")
     if mini is None and "min" in kwargs:
         mini = kwargs.pop("min")
     if maxi is None and "max" in kwargs:
@@ -156,11 +200,66 @@ def clamp_tensor_(A, mini=None, maxi=None, **kwargs):
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
 
+    bounds = tuple(b for b in (mini, maxi) if b is not None)
+    if (
+        A.dtype
+        in (
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+            torch.int8,
+            torch.uint8,
+        )
+        and all(isinstance(b, torch.Tensor) and b.dtype == A.dtype for b in bounds)
+        and any(b.shape != A.shape for b in bounds)
+    ):
+        # The flat TLE launch only accepts same-index bounds. Use the
+        # existing FlagGems strided kernel for non-expanding broadcast.
+        if any(b.device != A.device for b in bounds):
+            raise RuntimeError("clamp_tensor_: bounds must be on the input device")
+        if torch.broadcast_shapes(A.shape, *(b.shape for b in bounds)) != A.shape:
+            raise RuntimeError("clamp_tensor_: broadcasting must not expand the input")
+        if not A.numel():
+            return A
+        if not _has_disjoint_layout(A) or any(torch._C._overlaps(A, b) for b in bounds):
+            raise RuntimeError(
+                "clamp_tensor_: broadcast requires non-overlapping tensors"
+            )
+        from flag_gems.ops.clamp import clamp_tensor_ as generic_clamp_tensor_
+
+        return generic_clamp_tensor_(A, mini, maxi)
+
     n = A.numel()
     has_lo = mini is not None
     has_hi = maxi is not None
     lo = _flat_bound(_as_tensor(mini, A), A) if has_lo else A
     hi = _flat_bound(_as_tensor(maxi, A), A) if has_hi else A
+
+    # Preserve the existing in-place bound validation above. Only take the
+    # strided FP64 route for the full-shape Tensor arguments accepted here.
+    if A.dtype == torch.float64:
+        from flag_gems.runtime.backend._ascend.clamp_fp64 import supports_tensor_bounds
+
+        if supports_tensor_bounds(A, mini, maxi) and lo.shape == hi.shape == A.shape:
+            from flag_gems.ops.clamp import clamp_tensor_ as generic_clamp_tensor_
+
+            return generic_clamp_tensor_(A, mini, maxi)
+
+    if n < 1024:
+        # TLE dsa.copy cannot lower tiny (especially 1-element) tiles.
+        block = max(2, triton.next_power_of_2(n))
+        grid = (min((n + block - 1) // block, 65535),)
+        _clamp_small_kernel[grid](
+            A,
+            lo,
+            hi,
+            n,
+            BLOCK=block,
+            HAS_LO=has_lo,
+            HAS_HI=has_hi,
+        )
+        return A
 
     block = _pick_block(n, A.element_size())
     grid = (n + block - 1) // block
