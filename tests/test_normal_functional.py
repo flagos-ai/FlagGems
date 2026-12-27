@@ -109,3 +109,16 @@ def test_normal_functional_generator_determinism():
     gen.manual_seed(2026)
     out2 = flag_gems.normal_functional(inp, mean=1.0, std=2.0, generator=gen)
     utils.gems_assert_equal(utils.to_reference(out1), utils.to_reference(out2))
+
+
+@pytest.mark.normal_functional
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("shape", [(1024, 1024), (1031, 1021)])
+def test_normal_functional_persistent_distribution(dtype, shape):
+    """Large and prime-sized fills exercise persistent/tail paths."""
+    inp = torch.empty(shape, dtype=dtype, device=flag_gems.device)
+    result = flag_gems.normal_functional(inp, mean=3.0, std=10.0)
+    samples = utils.to_reference(result).to(torch.float32).reshape(-1)
+    q = torch.quantile(samples, torch.tensor([0.01, 0.5, 0.99], device=samples.device))
+    expected = torch.tensor([-20.26, 3.0, 26.26], device=samples.device)
+    utils.gems_assert_close(q, expected, torch.float32, atol=0.6, rtol=0.0)

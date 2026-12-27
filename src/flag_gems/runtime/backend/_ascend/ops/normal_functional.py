@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 _U64_MASK = (1 << 64) - 1
 _FP16_SAFE_LIMIT = 32768.0
 _FP16_MIN_STD = 1e-3
+_STREAM_OFFSET_STEP = 12  # Reserve one Philox counter block per functional call.
 
 
 @triton.jit
@@ -47,13 +48,14 @@ def _bm_pair_fp32(s0, s1, scale, mean):
     inv_u = 4.656611762854368e-10
     eps_u = 5.960464477539063e-08
     inv_t = 4.656612873077393e-10
-    u0 = tl.abs(s0.to(tl.float32)) * inv_u + eps_u
+    # Mask before conversion so INT32_MIN cannot overflow signed abs.
+    u0 = (s0 & 0x7FFFFFFF).to(tl.float32) * inv_u + eps_u
     r = tl.sqrt(scale * tl.log(u0))
     r = (r.to(tl.int32, bitcast=True) | (s0 & -2147483648)).to(tl.float32, bitcast=True)
     t = s1.to(tl.float32) * inv_t
     t2 = t * t
-    cos_t = (0.2526300 * t2 - 1.2331911) * t2 + 0.9999598
-    sin_t = t * ((0.0794342 * t2 - 0.6458895) * t2 + 1.5707463)
+    cos_t = ((-0.02086348 * t2 + 0.2526300) * t2 - 1.2331911) * t2 + 0.9999598
+    sin_t = t * (((-0.0051663 * t2 + 0.0794342) * t2 - 0.6458895) * t2 + 1.5707463)
     return r * cos_t + mean, r * sin_t + mean
 
 
@@ -71,9 +73,11 @@ def _bm_pair_fp16(s0, s1, std_h, mean_h):
     c_c2 = tl.full((), 0.2526, tl.float16)
     c_c1 = tl.full((), -1.2332, tl.float16)
     c_c0 = tl.full((), 0.99996, tl.float16)
+    c_c3 = tl.full((), -0.02086, tl.float16)
     c_s2 = tl.full((), 0.07943, tl.float16)
     c_s1 = tl.full((), -0.6459, tl.float16)
     c_s0 = tl.full((), 1.5707, tl.float16)
+    c_s3 = tl.full((), -0.005165, tl.float16)
     sign_mask = tl.full((), -32768, tl.int16)
 
     u0 = tl.abs(s0.to(tl.float16) * inv_u) + eps_u
@@ -81,8 +85,8 @@ def _bm_pair_fp16(s0, s1, std_h, mean_h):
     r = (r.to(tl.int16, bitcast=True) | (s0 & sign_mask)).to(tl.float16, bitcast=True)
     t = s1.to(tl.float16) * inv_t
     t2 = t * t
-    cos_t = (c_c2 * t2 + c_c1) * t2 + c_c0
-    sin_t = t * ((c_s2 * t2 + c_s1) * t2 + c_s0)
+    cos_t = ((c_c3 * t2 + c_c2) * t2 + c_c1) * t2 + c_c0
+    sin_t = t * ((c_s3 * t2 + c_s2) * t2 + c_s1) * t2 + t * c_s0
     return r * cos_t + mean_h, r * sin_t + mean_h
 
 
@@ -270,7 +274,10 @@ def normal_functional(self, mean=0.0, std=1.0, *, generator=None):
     n = volume(shape)
 
     with torch_device_fn.device(device):
-        seed, offset = philox_backend_seed_offset(12, generator=generator)
+        # This path uses a deterministic stream key rather than use_fast_rng.
+        seed, offset = philox_backend_seed_offset(
+            _STREAM_OFFSET_STEP, generator=generator
+        )
         if n == 0:
             return out
 
