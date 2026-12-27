@@ -662,6 +662,7 @@ def generate_scatter_kernel(
     src_stride_vars = ",".join(f"'src_stride_{i}'" for i in range(rank))
     shape_vars = ",".join(f"'shape_{i}'" for i in range(rank))
     kunlun = device.vendor_name == "kunlunxin"
+    ascend = device.vendor_name == "ascend"
     code.writeline(
         f"@triton.jit(debug={not kunlun}, do_not_specialize=['N','stride_dim','inp_size_dim',"
         f"{inp_stride_vars},{index_stride_vars},{src_stride_vars},{shape_vars}])"
@@ -711,7 +712,12 @@ def generate_scatter_kernel(
         code.writeline("for loop_iter in tl.static_range(LOOP):")
         with code.indent():
             code.writeline("mask = offsets < N")
-            code.writeline("cur_idx = offsets")
+            if ascend:
+                # Match the Ascend scatter_add fallback: no inactive lane may
+                # contribute an address to the masked access lowering.
+                code.writeline("cur_idx = tl.where(mask, offsets, 0)")
+            else:
+                code.writeline("cur_idx = offsets")
             code.writeline("if INT32_OFFSET:")
             with code.indent():
                 code.writeline("inp_offsets = tl.zeros((BLOCK, ), dtype=tl.int32)")
@@ -745,21 +751,36 @@ def generate_scatter_kernel(
             )
             code.writeline("if INT32_OFFSET:")
             with code.indent():
-                code.writeline("cur_index = cur_index.to(tl.int32)")
+                if not ascend:
+                    code.writeline("cur_index = cur_index.to(tl.int32)")
                 code.writeline("stride_dim = stride_dim.to(tl.int32)")
 
             code.writeline("cur_index = cur_index.to(tl.int64)")
             code.writeline("stride_dim = stride_dim.to(tl.int64)")
-            if not kunlun:
+            if ascend:
+                # The Ascend add provider uses a scalar conditional assertion
+                # rather than lowering a vector predicate into a device assert.
+                code.writeline("valid = (cur_index >= 0) & (cur_index < inp_size_dim)")
+                code.writeline("if tl.sum((mask & ~valid).to(tl.int32), axis=0) != 0:")
+                with code.indent():
+                    code.writeline(
+                        "tl.device_assert(False, 'scatter index out of bounds')"
+                    )
+                code.writeline("mask = mask & valid")
+                code.writeline("cur_index = tl.where(mask, cur_index, 0)")
+            else:
+                if not kunlun:
+                    code.writeline(
+                        "tl.device_assert((~mask) | ((cur_index >= 0) & (cur_index < inp_size_dim)), "
+                        "'scatter index out of bounds')"
+                    )
                 code.writeline(
-                    "tl.device_assert((~mask) | ((cur_index >= 0) & (cur_index < inp_size_dim)), "
-                    "'scatter index out of bounds')"
+                    "mask = mask & (cur_index >= 0) & (cur_index < inp_size_dim)"
                 )
-            code.writeline(
-                "mask = mask & (cur_index >= 0) & (cur_index < inp_size_dim)"
-            )
             code.writeline("dim_offsets = cur_index * stride_dim")
             code.writeline("inp_offsets += dim_offsets")
+            if ascend:
+                code.writeline("inp_offsets = tl.where(mask, inp_offsets, 0)")
             code.newline()
             code.writeline("if IS_ADD: ")
             with code.indent():
@@ -910,12 +931,20 @@ class ScatterFunction:
             file_name = f"scatter_rank_{key}.py"
             if device.vendor_name == "kunlunxin":
                 file_name = f"scatter_checked_kunlun_rank_{key}.py"
+            elif device.vendor_name == "ascend":
+                # The vendor scatter generator already owns scatter_rank_*.
+                # Version the checked shared fallback's source independently.
+                file_name = f"scatter_checked_ascend_v1_rank_{key}.py"
             file_path = code_cache_dir() / file_name
             write_atomic(file_path, code.getvalue())
 
             # load
             spec = importlib.util.spec_from_file_location(
-                f"_gen_module_rank_{key}",
+                (
+                    file_path.stem
+                    if device.vendor_name == "ascend"
+                    else f"_gen_module_rank_{key}"
+                ),
                 file_path,
             )
 
