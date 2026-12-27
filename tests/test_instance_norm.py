@@ -217,3 +217,26 @@ def test_instance_norm_running_var_non_negative(shape):
         eps=1e-5,
     )
     assert bool(torch.all(running_var >= 0)), "running_var must stay non-negative"
+
+
+@pytest.mark.instance_norm
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+@pytest.mark.parametrize("n", [64, 257, 4097])
+def test_instance_norm_large_finite(n):
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn((2, 3, n), generator=generator)
+    x[0, :2] *= 1e20
+    x[0, 2] *= 1e18
+    x[1, 0] = torch.where(x[1, 0] > 0, 3e38, -3e38)
+    x = x.to(device)
+
+    # Use double precision on the CPU so the reference can square every input.
+    ref = x.cpu().double()
+    centered = ref - ref.mean(dim=-1, keepdim=True)
+    ref = centered * torch.rsqrt(centered.square().mean(dim=-1, keepdim=True) + 1e-5)
+
+    out = flag_gems.instance_norm(x)
+
+    torch.testing.assert_close(out.cpu(), ref.float(), rtol=1e-5, atol=1e-6)

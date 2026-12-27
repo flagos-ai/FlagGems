@@ -28,11 +28,40 @@ from flag_gems.utils.type_utils import get_accumulator_dtype
 logger = logging.getLogger(__name__)
 Tensor = torch.Tensor
 
+# Leave room for the sum of squared deviations of even the largest FP32 inputs.
+_OVERFLOW_SCALE = tl.constexpr(2.0**-96)
+
 
 @triton.jit
 def prev_multiple_of(a, b):
     # the largest x<a that x%b ==0
     return tl.cdiv(a, b) * b - b
+
+
+@triton.jit
+def _normalize_instance(x, mask, N, eps, axis: tl.constexpr):
+    mean = tl.sum(x, axis) / N
+    centered = x - tl.expand_dims(mean, axis)
+    var = tl.sum(tl.where(mask, centered * centered, 0.0), axis) / N
+    overflow = ~(var + eps < float("inf"))
+    if axis == 0:
+        any_overflow = overflow
+    else:
+        any_overflow = tl.sum(overflow.to(tl.int32), 0) != 0
+
+    scale = tl.full(mean.shape, 1.0, tl.float32)
+    eps = tl.full(mean.shape, eps, tl.float32)
+    if any_overflow:
+        # Keep the original calculation for other rows in a multiline tile.
+        scale = tl.where(overflow, _OVERFLOW_SCALE, 1.0)
+        x = x * tl.expand_dims(scale, axis)
+        mean = tl.sum(x, axis) / N
+        centered = x - tl.expand_dims(mean, axis)
+        var = tl.sum(tl.where(mask, centered * centered, 0.0), axis) / N
+        eps = (eps * scale) * scale
+
+    rstd = tl.math.rsqrt(var + eps)
+    return centered * tl.expand_dims(rstd, axis), mean / scale, rstd * scale
 
 
 @libentry()
@@ -65,12 +94,7 @@ def instance_norm_persistent_kernel(
     mask = n_offsets < N
 
     x = tl.load(in_ptr + pid * N + n_offsets, mask, other=0.0).to(tl.float32)
-    m = tl.sum(x) / N
-    d = x - m  # deviation
-    s = tl.where(mask, d * d, 0)
-    sum_square = tl.sum(s)  # sum of square of deviation
-    var = sum_square / N
-    rstd = tl.math.rsqrt(var + eps)
+    out, m, rstd = _normalize_instance(x, mask, N, eps, 0)
 
     tl.store(out_mean_ptr + pid, m)
     tl.store(out_rstd_ptr + pid, rstd)
@@ -78,9 +102,7 @@ def instance_norm_persistent_kernel(
     if HAS_WEIGHT_BIAS:
         w = tl.load(weight_ptr + c_offsets, mask=m_mask)
         b = tl.load(bias_ptr + c_offsets, mask=m_mask)
-        out = (x - m) * rstd * w + b
-    else:
-        out = (x - m) * rstd
+        out = out * w + b
 
     tl.store(out_ptr + pid * N + n_offsets, out, mask=mask)
 
@@ -119,12 +141,7 @@ def instance_norm_persistent_kernel_multiline(
     x = tl.load(in_ptr + m_offsets[:, None] * N + n_offsets, mask, other=0.0).to(
         tl.float32
     )
-    m = tl.sum(x, axis=1) / N
-    d = x - m[:, None]  # deviation
-    s = tl.where(mask, d * d, 0)
-    sum_square = tl.sum(s, axis=1)  # sum of square of deviation
-    var = sum_square / N
-    rstd = tl.math.rsqrt(var + eps)
+    out, m, rstd = _normalize_instance(x, mask, N, eps, 1)
 
     tl.store(out_mean_ptr + m_offsets, m, mask=m_mask)
     tl.store(out_rstd_ptr + m_offsets, rstd, mask=m_mask)
@@ -132,11 +149,47 @@ def instance_norm_persistent_kernel_multiline(
     if HAS_WEIGHT_BIAS:
         w = tl.load(weight_ptr + c_offsets, mask=m_mask)
         b = tl.load(bias_ptr + c_offsets, mask=m_mask)
-        out = (x - m[:, None]) * rstd[:, None] * w[:, None] + b[:, None]
-    else:
-        out = (x - m[:, None]) * rstd[:, None]
+        out = out * w[:, None] + b[:, None]
 
     tl.store(out_ptr + m_offsets[:, None] * N + n_offsets, out, mask=mask)
+
+
+@triton.jit
+def _instance_norm_loop_stats(in_ptr, N, TILE_N: tl.constexpr, SCALED: tl.constexpr):
+    # Compute mean
+    m = tl.zeros((TILE_N,), dtype=tl.float32)  # mean
+    s = tl.zeros((TILE_N,), dtype=tl.float32)  # sum((x - m)^2)
+    cnt = tl.zeros((TILE_N,), dtype=tl.int32)
+    num_steps = tl.cdiv(N, TILE_N)
+    for step in range(0, num_steps - 1, 1):
+        start_n = step * TILE_N
+        n_offsets = start_n + tl.arange(0, TILE_N)
+        x = tl.load(in_ptr + n_offsets).to(tl.float32)
+        if SCALED:
+            x = x * _OVERFLOW_SCALE
+        new_m = m + (x - m) / (step + 1)
+        new_s = s + (x - new_m) * (x - m)
+        cnt += 1
+        m = new_m
+        s = new_s
+
+    # the last step
+    for step in range(num_steps - 1, num_steps, 1):
+        start_n = step * TILE_N
+        n_offsets = start_n + tl.arange(0, TILE_N)
+        mask = n_offsets < N
+        x = tl.load(in_ptr + n_offsets, mask=mask).to(tl.float32)
+        if SCALED:
+            x = x * _OVERFLOW_SCALE
+        new_m = tl.where(mask, m + (x - m) / (step + 1), m)
+        new_s = tl.where(mask, s + (x - new_m) * (x - m), s)
+        cnt += mask.to(tl.int32)
+        m = new_m
+        s = new_s
+
+    final_m = tl.sum(m * cnt) / N
+    var = tl.sum(s + cnt * (m - final_m) * (m - final_m)) / N
+    return final_m, var
 
 
 @libentry()
@@ -164,40 +217,15 @@ def instance_norm_loop_kernel(
     m_mask = pid < M
     c_offsets = pid % C
 
-    # Compute mean
-    m = tl.zeros((TILE_N,), dtype=tl.float32)  # mean
-    s = tl.zeros((TILE_N,), dtype=tl.float32)  # sum((x - m)^2)
-    cnt = tl.zeros((TILE_N,), dtype=tl.int32)
-    num_steps = tl.cdiv(N, TILE_N)
-    for step in range(0, num_steps - 1, 1):
-        start_n = step * TILE_N
-        n_offsets = start_n + tl.arange(0, TILE_N)
-        x = tl.load(in_ptr + pid * N + n_offsets).to(tl.float32)
-        new_m = m + (x - m) / (step + 1)
-        new_s = s + (x - new_m) * (x - m)
-        cnt += 1
-        m = new_m
-        s = new_s
-
-    # the last step
-    for step in range(num_steps - 1, num_steps, 1):
-        start_n = step * TILE_N
-        n_offsets = start_n + tl.arange(0, TILE_N)
-        mask = n_offsets < N
-        x = tl.load(in_ptr + pid * N + n_offsets, mask=mask).to(tl.float32)
-        new_m = tl.where(mask, m + (x - m) / (step + 1), m)
-        new_s = tl.where(mask, s + (x - new_m) * (x - m), s)
-        cnt += mask.to(tl.int32)
-        m = new_m
-        s = new_s
-
-    final_m = tl.sum(m * cnt) / N
-    var = tl.sum(s + cnt * (m - final_m) * (m - final_m)) / N
+    m, var = _instance_norm_loop_stats(in_ptr + pid * N, N, TILE_N, False)
+    scale = 1.0
+    if not (var + eps < float("inf")):
+        m, var = _instance_norm_loop_stats(in_ptr + pid * N, N, TILE_N, True)
+        scale = _OVERFLOW_SCALE
+        eps = (eps * scale) * scale
     rstd = tl.math.rsqrt(var + eps)
-    m = final_m
-    # Write mean / rstd
-    tl.store(out_mean_ptr + pid, m)
-    tl.store(out_rstd_ptr + pid, rstd)
+    tl.store(out_mean_ptr + pid, m / scale)
+    tl.store(out_rstd_ptr + pid, rstd * scale)
 
     if HAS_WEIGHT_BIAS:
         w = tl.load(weight_ptr + c_offsets, mask=m_mask)
@@ -219,7 +247,7 @@ def instance_norm_loop_kernel(
             other=0.0,
             eviction_policy="evict_first",
         ).to(tl.float32)
-        out = w * (x - m) * rstd + b
+        out = w * (x * scale - m) * rstd + b
         tl.store(out_ptr + pid * N + n_offsets, out, mask=mask)
 
     for start_n in range(TILE_N, N, TILE_N):
@@ -227,7 +255,7 @@ def instance_norm_loop_kernel(
         x = tl.load(in_ptr + pid * N + n_offsets, eviction_policy="evict_first").to(
             tl.float32
         )
-        out = w * (x - m) * rstd + b
+        out = w * (x * scale - m) * rstd + b
         tl.store(out_ptr + pid * N + n_offsets, out)
 
 
