@@ -52,13 +52,42 @@ def _normalize_instance(x, mask, N, eps, axis: tl.constexpr):
     scale = tl.full(mean.shape, 1.0, tl.float32)
     eps = tl.full(mean.shape, eps, tl.float32)
     if any_overflow:
+        row_min = tl.min(tl.where(mask, x, float("inf")), axis)
+        is_finite_ref = tl.abs(row_min) < float("inf")
+        is_const = (
+            overflow
+            & is_finite_ref
+            & (
+                tl.sum(
+                    tl.where(
+                        mask,
+                        (x != tl.expand_dims(row_min, axis)).to(tl.int32),
+                        0,
+                    ),
+                    axis,
+                )
+                == 0
+            )
+        )
+        need_scale = overflow & ~is_const
         # Keep the original calculation for other rows in a multiline tile.
-        scale = tl.where(overflow, _OVERFLOW_SCALE, 1.0)
-        x = x * tl.expand_dims(scale, axis)
-        mean = tl.sum(x, axis) / N
-        centered = x - tl.expand_dims(mean, axis)
-        var = tl.sum(tl.where(mask, centered * centered, 0.0), axis) / N
-        eps = (eps * scale) * scale
+        row_scale = tl.where(need_scale, _OVERFLOW_SCALE, 1.0)
+        ref_scaled = tl.where(need_scale & is_finite_ref, row_min * row_scale, 0.0)
+        shifted = x * tl.expand_dims(row_scale, axis) - tl.expand_dims(ref_scaled, axis)
+        shifted_mean = tl.sum(tl.where(mask, shifted, 0.0), axis) / N
+        fb_centered = shifted - tl.expand_dims(shifted_mean, axis)
+        fb_var = tl.sum(tl.where(mask, fb_centered * fb_centered, 0.0), axis) / N
+        fb_mean = ref_scaled + shifted_mean
+
+        scale = row_scale
+        mean = tl.where(is_const, row_min, tl.where(need_scale, fb_mean, mean))
+        centered = tl.where(
+            tl.expand_dims(is_const, axis),
+            0.0,
+            tl.where(tl.expand_dims(need_scale, axis), fb_centered, centered),
+        )
+        var = tl.where(is_const, 0.0, tl.where(need_scale, fb_var, var))
+        eps = tl.where(need_scale, (eps * row_scale) * row_scale, eps)
 
     rstd = tl.math.rsqrt(var + eps)
     return centered * tl.expand_dims(rstd, axis), mean / scale, rstd * scale
@@ -155,18 +184,28 @@ def instance_norm_persistent_kernel_multiline(
 
 
 @triton.jit
-def _instance_norm_loop_stats(in_ptr, N, TILE_N: tl.constexpr, SCALED: tl.constexpr):
+def _instance_norm_loop_stats(
+    in_ptr,
+    N,
+    TILE_N: tl.constexpr,
+    SCALED: tl.constexpr,
+    ref_raw=0.0,
+    ref_scaled=0.0,
+):
     # Compute mean
     m = tl.zeros((TILE_N,), dtype=tl.float32)  # mean
     s = tl.zeros((TILE_N,), dtype=tl.float32)  # sum((x - m)^2)
     cnt = tl.zeros((TILE_N,), dtype=tl.int32)
+    if SCALED:
+        diff = tl.zeros((TILE_N,), dtype=tl.int32)
     num_steps = tl.cdiv(N, TILE_N)
     for step in range(0, num_steps - 1, 1):
         start_n = step * TILE_N
         n_offsets = start_n + tl.arange(0, TILE_N)
         x = tl.load(in_ptr + n_offsets).to(tl.float32)
         if SCALED:
-            x = x * _OVERFLOW_SCALE
+            diff = diff | (x != ref_raw).to(tl.int32)
+            x = x * _OVERFLOW_SCALE - ref_scaled
         new_m = m + (x - m) / (step + 1)
         new_s = s + (x - new_m) * (x - m)
         cnt += 1
@@ -180,7 +219,8 @@ def _instance_norm_loop_stats(in_ptr, N, TILE_N: tl.constexpr, SCALED: tl.conste
         mask = n_offsets < N
         x = tl.load(in_ptr + n_offsets, mask=mask).to(tl.float32)
         if SCALED:
-            x = x * _OVERFLOW_SCALE
+            diff = diff | tl.where(mask, (x != ref_raw).to(tl.int32), 0)
+            x = x * _OVERFLOW_SCALE - ref_scaled
         new_m = tl.where(mask, m + (x - m) / (step + 1), m)
         new_s = tl.where(mask, s + (x - new_m) * (x - m), s)
         cnt += mask.to(tl.int32)
@@ -189,7 +229,9 @@ def _instance_norm_loop_stats(in_ptr, N, TILE_N: tl.constexpr, SCALED: tl.conste
 
     final_m = tl.sum(m * cnt) / N
     var = tl.sum(s + cnt * (m - final_m) * (m - final_m)) / N
-    return final_m, var
+    if SCALED:
+        return final_m, var, tl.sum(diff) == 0
+    return final_m, var, False
 
 
 @libentry()
@@ -217,14 +259,25 @@ def instance_norm_loop_kernel(
     m_mask = pid < M
     c_offsets = pid % C
 
-    m, var = _instance_norm_loop_stats(in_ptr + pid * N, N, TILE_N, False)
-    scale = 1.0
+    m, var, _ = _instance_norm_loop_stats(in_ptr + pid * N, N, TILE_N, False)
+    scale = tl.full((), 1.0, tl.float32)
+    ref = tl.full((), 0.0, tl.float32)
+    eps = tl.full((), eps, tl.float32)
     if not (var + eps < float("inf")):
-        m, var = _instance_norm_loop_stats(in_ptr + pid * N, N, TILE_N, True)
-        scale = _OVERFLOW_SCALE
-        eps = (eps * scale) * scale
+        x0 = tl.load(in_ptr + pid * N).to(tl.float32)
+        is_finite_ref = tl.abs(x0) < float("inf")
+        ref_scaled = tl.where(is_finite_ref, x0 * _OVERFLOW_SCALE, 0.0)
+        fb_m, fb_var, all_equal = _instance_norm_loop_stats(
+            in_ptr + pid * N, N, TILE_N, True, x0, ref_scaled
+        )
+        is_const = is_finite_ref & all_equal
+        scale = tl.where(is_const, 1.0, _OVERFLOW_SCALE)
+        ref = tl.where(is_const, x0, ref_scaled)
+        m = tl.where(is_const, 0.0, fb_m)
+        var = tl.where(is_const, 0.0, fb_var)
+        eps = tl.where(is_const, eps, (eps * scale) * scale)
     rstd = tl.math.rsqrt(var + eps)
-    tl.store(out_mean_ptr + pid, m / scale)
+    tl.store(out_mean_ptr + pid, (ref + m) / scale)
     tl.store(out_rstd_ptr + pid, rstd * scale)
 
     if HAS_WEIGHT_BIAS:
@@ -247,7 +300,7 @@ def instance_norm_loop_kernel(
             other=0.0,
             eviction_policy="evict_first",
         ).to(tl.float32)
-        out = w * (x * scale - m) * rstd + b
+        out = w * ((x * scale - ref) - m) * rstd + b
         tl.store(out_ptr + pid * N + n_offsets, out, mask=mask)
 
     for start_n in range(TILE_N, N, TILE_N):
@@ -255,7 +308,7 @@ def instance_norm_loop_kernel(
         x = tl.load(in_ptr + pid * N + n_offsets, eviction_policy="evict_first").to(
             tl.float32
         )
-        out = w * (x * scale - m) * rstd + b
+        out = w * ((x * scale - ref) - m) * rstd + b
         tl.store(out_ptr + pid * N + n_offsets, out)
 
 
