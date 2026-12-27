@@ -284,7 +284,9 @@ def masked_scatter_(inp, mask, source):
     from flag_gems.ops.masked_scatter import _validate
     from flag_gems.ops.masked_scatter import masked_scatter_ as common_scatter
 
-    if inp.is_contiguous() or inp.numel() >= 2**31:
+    # The raw strided kernel cannot see lazy signs on the destination or
+    # on a source that remains a view after contiguous().
+    if inp.is_contiguous() or inp.numel() >= 2**31 or inp.is_neg() or source.is_neg():
         return common_scatter(inp, mask, source)
 
     shape = _validate(inp, mask, source)

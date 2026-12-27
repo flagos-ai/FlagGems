@@ -72,11 +72,13 @@ def test_nonzero_exact_storage_and_tuple_axes(kind):
     actual = flag_gems.nonzero(inp)
     utils.gems_assert_equal(actual, torch.nonzero(cpu))
     assert actual.untyped_storage().nbytes() == actual.numel() * actual.element_size()
+    assert actual.stride() == (1, actual.shape[0])
     values = flag_gems.nonzero(inp, as_tuple=True)
     expected = torch.nonzero(cpu, as_tuple=True)
     assert len(values) == len(expected)
     for value, coord in zip(values, expected):
         utils.gems_assert_equal(value, coord)
+        assert value.stride() == (1,)
 
 
 @pytest.mark.nonzero
@@ -87,3 +89,72 @@ def test_nonzero_uses_aten_output_strides(shape):
     actual = flag_gems.nonzero(x.to(flag_gems.device))
     assert actual.stride() == expected.stride()
     utils.gems_assert_equal(actual, expected)
+
+
+@pytest.mark.nonzero
+@pytest.mark.parametrize("n", [1, 511, 512, 513, 1025, 2047, 2048, 2049, 4097])
+@pytest.mark.parametrize("step", [1, 3])
+def test_nonzero_dynamic_tile_boundaries(n, step):
+    # Keep the allocation offset nonzero, including for contiguous views.
+    data = torch.arange(2 * n + 1, dtype=torch.int32) % step
+    x = data[1:].view(2, n)
+    inp = data.to(flag_gems.device)[1:].view(2, n)
+    expected = torch.nonzero(x)
+    actual = flag_gems.nonzero(inp)
+    utils.gems_assert_equal(actual, expected)
+    assert actual.stride() == (1, expected.shape[0])
+    assert (
+        actual.untyped_storage().nbytes() == expected.numel() * expected.element_size()
+    )
+    axes = flag_gems.nonzero_numpy(inp)
+    assert len(axes) == 2
+    for axis, ref in zip(axes, expected.unbind(1)):
+        utils.gems_assert_equal(axis, ref)
+
+
+@pytest.mark.nonzero
+@pytest.mark.parametrize("negative", [False, True])
+def test_nonzero_conjugate_view(negative):
+    # The sign and conjugate bits do not affect membership. Build actual
+    # views on the device so a host transfer cannot materialize the flags.
+    host = torch.tensor(
+        [[0j, 0.25j, 0j], [0.125 + 0j, 0j, complex(float("nan"), 0)]],
+        dtype=torch.complex64,
+    )
+    inp = host.to(flag_gems.device).T.conj()
+    if negative:
+        inp = inp._neg_view()
+    assert inp.is_conj() and inp.is_neg() == negative
+    for as_tuple in (False, True):
+        actual = flag_gems.nonzero(inp, as_tuple=as_tuple)
+        expected = torch.nonzero(host.T, as_tuple=as_tuple)
+        if as_tuple:
+            assert len(actual) == len(expected)
+            for axis, ref in zip(actual, expected):
+                utils.gems_assert_equal(axis.cpu(), ref)
+        else:
+            assert actual.stride() == expected.stride()
+            utils.gems_assert_equal(actual.cpu(), expected)
+    assert inp.is_conj() and inp.is_neg() == negative
+
+
+@pytest.mark.nonzero
+@pytest.mark.nonzero_numpy
+@pytest.mark.parametrize("shape", [(513, 1024), (69, 8192), (351, 1536)])
+def test_nonzero_matrix_all_and_one_missing(shape):
+    rows, width = shape
+    data = torch.ones(rows, width, dtype=torch.int32)
+    for missing in (False, True):
+        if missing:
+            data[rows // 2, -1] = 0
+        ref = torch.nonzero(data)
+        inp = data.to(flag_gems.device)
+        result = flag_gems.nonzero(inp)
+        axes = flag_gems.nonzero_numpy(inp)
+        assert result.shape == ref.shape and result.stride() == ref.stride()
+        assert result.untyped_storage().nbytes() == ref.numel() * ref.element_size()
+        utils.gems_assert_equal(result.cpu(), ref)
+        assert len(axes) == 2
+        for axis, expected in zip(axes, ref.unbind(1)):
+            assert axis.is_contiguous() and axis.dtype == torch.int64
+            utils.gems_assert_equal(axis.cpu(), expected)

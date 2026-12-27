@@ -333,10 +333,15 @@ class Benchmark:
         # forward.  Keep at least the shapes that fit within the limit.
         if self.is_backward and self.MAX_BACKWARD_ELEMENTS is not None:
             filtered = [
-                s for s in self.shapes if math.prod(s) <= self.MAX_BACKWARD_ELEMENTS
+                s
+                for s in self.shapes
+                if self.shape_numel(s) <= self.MAX_BACKWARD_ELEMENTS
             ]
             if filtered:
                 self.shapes = filtered
+
+    def shape_numel(self, shape):
+        return math.prod(shape)
 
     def set_more_shapes(self) -> Optional[list[list[Any] | tuple[Any]]]:
         """Base method (optional to override in subclasses).
@@ -372,12 +377,12 @@ class Benchmark:
         if vendor_name == "kunlunxin":
             Config.shape_file = os.path.join(
                 os.path.dirname(__file__),
-                "../src/flag_gems/runtime/backend/_kunlunxin/core_shapes.yaml",
+                "platform_shapes/_kunlunxin.yaml",
             )  # Speed Up Benchmark Test, Big Shape Will Cause Timeout
         elif vendor_name == "enflame":
             Config.shape_file = os.path.join(
                 os.path.dirname(__file__),
-                "../src/flag_gems/runtime/backend/_enflame/core_shapes.yaml",
+                "platform_shapes/_enflame.yaml",
             )
         self.set_shapes(Config.shape_file)
 
@@ -984,7 +989,14 @@ class Benchmark:
                 record["error"] = str(exc)
                 raise
             finally:
-                del args, kwargs
+                # ``fn`` closes over the input tensors; release it before the
+                # next case is built so large shapes do not accumulate memory.
+                try:
+                    del fn, args, kwargs
+                except NameError:
+                    pass
+                if hasattr(torch_device_fn, "empty_cache"):
+                    torch_device_fn.empty_cache()
             record["status"] = "passed"
             Config.executed_case_ids.add(case.case_id)
             executed.append(case.case_id)
@@ -1026,9 +1038,11 @@ class Benchmark:
             finally:
                 # release references to potentially large tensors
                 try:
-                    del args, kwargs
+                    del fn, args, kwargs, input_iter, input_data
                 except NameError:
                     pass
+                if hasattr(torch_device_fn, "empty_cache"):
+                    torch_device_fn.empty_cache()
             record["status"] = "passed"
             Config.available_case_ids.add(case_id)
             Config.executed_case_ids.add(case_id)

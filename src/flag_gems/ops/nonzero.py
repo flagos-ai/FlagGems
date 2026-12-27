@@ -19,10 +19,11 @@ import logging
 import torch
 import triton
 
+from flag_gems.ops.copy import _copy_to_bool_kernel
+from flag_gems.ops.logical_or import logical_or_func
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
-from flag_gems.utils.indexing_kernels import copy_strided, launch_index
 
 logger = logging.getLogger(__name__)
 
@@ -81,12 +82,15 @@ def nonzero(inp, *, as_tuple=False):
         )
     else:
         predicate = torch.empty(inp.shape, dtype=torch.bool, device=inp.device)
+        # Negation and conjugation cannot change the zero predicate. Clear
+        # the metadata before viewing complex storage as real/imaginary pairs.
+        if inp.is_neg():
+            inp = inp._neg_view()
         if inp.is_complex():
-            parts = torch.view_as_real(inp)
-            copy_strided(parts.select(-1, 0), predicate)
-            launch_index(parts.select(-1, 1), (), [], predicate, mode="or")
+            parts = torch.view_as_real(inp.conj() if inp.is_conj() else inp)
+            logical_or_func(parts.select(-1, 0), parts.select(-1, 1), out0=predicate)
         else:
-            copy_strided(inp, predicate)
+            _copy_to_bool_kernel(inp, out0=predicate)
         predicate = predicate.view(-1)
         prefix = cumsum(predicate, dim=0, dtype=torch.int64)
         # This is the dynamic-output API. Exact allocation avoids retaining an

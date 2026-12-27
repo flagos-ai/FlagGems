@@ -64,6 +64,10 @@ def test_nonzero_numpy_low_precision(shape, dtype):
     else:
         inp = torch.randint(-3, 3, shape, dtype=dtype, device=flag_gems.device)
     ref_inp = to_reference(inp, False)
+    # Kunlunxin native nonzero_numpy has no int8 kernel. Keep the real
+    # device input and compare every axis with same-dtype CPU ATen.
+    if flag_gems.vendor_name == "kunlunxin" and dtype == torch.int8:
+        ref_inp = inp.cpu()
 
     ref_out = torch.ops.aten.nonzero_numpy(ref_inp)
     res_out = flag_gems.nonzero_numpy(inp)
