@@ -1385,6 +1385,25 @@ def test_mm_w8a8_fp8_hygon_projection_candidates(m, n, k, family):
 @pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
 def test_mm_w8a8_fp8_hygon_projection_domains():
     op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    wide = op._Plan(op._Algorithm.WS_WIDE, 256, 256)
+    for plan, n, k in (
+        (op._Plan(op._Algorithm.WS_PANEL, 128, 256), 4608, 5120),
+        (wide, 4608, 5120),
+        (op._Plan(op._Algorithm.WS_WIDE, 128, 256), 5120, 2304),
+        (wide, 5120, 2304),
+        (op._Plan(op._Algorithm.WS_TRANSPOSED, 192, 256), 5120, 8192),
+        (wide, 5120, 8192),
+        (op._Plan(op._Algorithm.WS_WIDE, 256, 256, long_k=True), 25600, 6144),
+        (wide, 32768, 1280),
+    ):
+        for m in range(577, 641):
+            assert op._matches_shape(plan, m, n, k)
+        for m in (575, 641):
+            assert not op._matches_shape(plan, m, n, k)
+        assert not op._matches_shape(plan, 617, n + 256, k)
+    for m in (576, 647, 776):
+        assert not op._matches_shape(wide, m, 5120, 8192)
+    assert op._matches_shape(wide, 648, 5120, 8192)
     narrow = op._Plan(op._Algorithm.WS_DEEP, 128, 96)
     packed = op._Plan(op._Algorithm.WS_DEEP, 128, 128)
     for m in (120, 128):
@@ -1409,7 +1428,6 @@ def test_mm_w8a8_fp8_hygon_projection_domains():
     for family, lo, hi in (
         (op._Plan(op._Algorithm.WS_RECT, 128, 192), 232, 256),
         (op._Plan(op._Algorithm.WS_PANEL, 128, 256), 296, 384),
-        (op._Plan(op._Algorithm.WS_WIDE, 256, 256), 632, 768),
     ):
         for m in (lo - 8, lo + 1, hi + 8):
             assert not op._matches_shape(family, m, 5120, 8192)
@@ -1908,3 +1926,43 @@ def test_mm_w8a8_fp8_hygon_reference_profile(tmp_path):
         pick("cuda:2")
     with pytest.raises(ValueError, match="Illegal FP8 reference"):
         pick("cuda:0", [configs[1]])
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_bucket_topk(tmp_path):
+    import triton
+
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    configs = [
+        triton.Config(
+            dict(
+                BLOCK_M=128, BLOCK_N=128, BLOCK_K=128, GROUP_M=8, SPLIT_K=sk, FAMILY=0
+            ),
+            num_warps=4,
+            num_stages=1,
+        )
+        for sk in (1, 2, 4)
+    ]
+    a, b, c = configs
+    one, two, four = [cfg.all_kwargs() for cfg in configs]
+    key = "10,4608,5120"
+    profile = dict(exact={}, buckets={key: four})
+
+    def pick(name, legal, compatible=True):
+        path = tmp_path / name
+        path.write_text(json.dumps(profile))
+        return op._inference_config(
+            legal, 617, 4608, 5120, compatible, 64, str(path), "cuda:0"
+        )
+
+    assert pick("legacy", configs) == (c, "bucket")
+    profile["bucket_fallbacks"] = {key: [two, one]}
+    assert pick("primary", configs) == (c, "bucket")
+    assert pick("second", [a, b]) == (b, "bucket_fallback")
+    assert pick("third", [a]) == (a, "bucket_fallback")
+    assert pick("incompatible", [a, b], False)[1] == "generic"
+    profile["bucket_fallbacks"][key] = [two]
+    assert pick("none", [a]) == (a, "generic")
+    profile["exact"]["617,4608,5120"] = one
+    assert pick("exact", configs) == (a, "exact")

@@ -3601,7 +3601,10 @@ def _offline_profile(path):
     if not path:
         return {}, {}, {}
     profile = json.loads(Path(path).read_text())
-    return profile["exact"], profile["buckets"], profile.get("device_exact", {})
+    buckets = {key: [cfg] for key, cfg in profile["buckets"].items()}
+    for key, configs in profile.get("bucket_fallbacks", {}).items():
+        buckets.setdefault(key, []).extend(configs)
+    return profile["exact"], buckets, profile.get("device_exact", {})
 
 
 def _signature(meta):
@@ -3638,7 +3641,8 @@ def _inference_config(legal, m, n, k, compatible, cus, path, device):
             targets.insert(0, ("reference", target))
         if m > 32:
             bucket = triton.cdiv(m, 64)
-            targets.append(("bucket", buckets.get(f"{bucket},{n},{k}")))
+            for rank, cfg in enumerate(buckets.get(f"{bucket},{n},{k}", ())):
+                targets.append(("bucket" if rank == 0 else "bucket_fallback", cfg))
         for source, target in targets:
             if target is None:
                 continue
