@@ -29,6 +29,7 @@ from ._functional_sym_constrain_range_for_size import (
 from ._nested_sum_backward import _nested_sum_backward
 from ._pad_enum import _pad_enum
 from ._prelu_kernel import _prelu_kernel
+from ._prelu_kernel_backward import _prelu_kernel_backward
 from ._safe_softmax import _safe_softmax
 from ._scaled_dot_product_flash_attention import _scaled_dot_product_flash_attention
 from ._transform_bias_rescale_qkv import _transform_bias_rescale_qkv
@@ -672,6 +673,7 @@ __all__ = [
     "_nested_sum_backward",
     "_pad_enum",
     "_prelu_kernel",
+    "_prelu_kernel_backward",
     "_safe_softmax",
     "_scaled_dot_product_flash_attention",
     "_segment_reduce_backward",
