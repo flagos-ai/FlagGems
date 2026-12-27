@@ -42,6 +42,14 @@ the primary is unavailable. Point FLAGGEMS_HYGON_FP8_PROFILE at the new file.
         --add-bucket-fallbacks tools/hygon_fp8_gfx938_fallbacks.json \\
         --out /tmp/fp8-prefill.json
 
+For M=961..1024 a legal generic primary can hide the measured assembly
+candidate. Promote the latter only in the supplied buckets, keeping the
+old primary as a fallback. Exact and device-specific choices still win.
+
+    python tools/hygon_fp8_export.py --base-profile /tmp/fp8-prefill.json \\
+        --add-bucket-fallbacks tools/hygon_fp8_gfx938_961_1024.json \\
+        --prefer-over-generic --out /tmp/fp8-large-prefill.json
+
 Without a profile, heuristic dispatch uses only legal shape-based fallbacks.
 The default dispatch retains online tuning. Restart with a new file name after
 updating the profile. Rebuild it after changing the backend or search space.
@@ -230,14 +238,15 @@ def build(sources):
     return {"exact": exact, "buckets": buckets}
 
 
-def append_fallbacks(profile, additions):
-    """Append to existing buckets in priority order without changing any winners."""
+def append_fallbacks(profile, additions, *, prefer_over_generic=False):
+    """Append candidates, optionally promoting the first over a generic primary."""
     if not isinstance(profile, dict) or not all(
         isinstance(profile.get(k), dict) for k in ("exact", "buckets")
     ):
         raise ValueError("expected a profile with exact and buckets mappings")
     if not isinstance(additions, dict) or not additions:
         raise ValueError("expected a non-empty mapping of fallback candidates")
+    buckets = dict(profile["buckets"])
     fallbacks = dict(profile.get("bucket_fallbacks", {}))
     for bucket, configs in additions.items():
         if bucket not in profile["buckets"]:
@@ -251,7 +260,8 @@ def append_fallbacks(profile, additions):
         ):
             raise ValueError(f"expected fallback candidates for bucket {bucket}")
         existing = list(fallbacks.get(bucket, []))
-        seen = [{**DEFAULTS, **cfg} for cfg in [profile["buckets"][bucket], *existing]]
+        primary = buckets[bucket]
+        seen = [{**DEFAULTS, **cfg} for cfg in [primary, *existing]]
         for cfg in configs:
             if not valid_config(cfg) or cfg["SPLIT_K"] != 1:
                 raise ValueError(f"invalid single-kernel fallback for bucket {bucket}")
@@ -259,9 +269,19 @@ def append_fallbacks(profile, additions):
             if candidate not in seen:
                 existing.append(candidate)
                 seen.append(candidate)
+        if (
+            prefer_over_generic
+            and not primary.get("FAMILY", 0)
+            and configs[0].get("FAMILY")
+        ):
+            preferred = {**DEFAULTS, **configs[0]}
+            buckets[bucket] = preferred
+            existing = [primary] + [
+                cfg for cfg in existing if {**DEFAULTS, **cfg} != preferred
+            ]
         if existing:
             fallbacks[bucket] = existing
-    return {**profile, "bucket_fallbacks": fallbacks}
+    return {**profile, "buckets": buckets, "bucket_fallbacks": fallbacks}
 
 
 def main():
@@ -291,10 +311,15 @@ def main():
         type=Path,
         help="JSON mapping bucket keys to ordered single-kernel candidates",
     )
+    parser.add_argument(
+        "--prefer-over-generic",
+        action="store_true",
+        help="Prefer the first supplied specialization over a FAMILY=0 bucket primary",
+    )
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     inputs = [p.resolve() for p in args.db + args.jsonl]
-    if args.base_profile or args.add_bucket_fallbacks:
+    if args.base_profile or args.add_bucket_fallbacks or args.prefer_over_generic:
         if (
             not (args.base_profile and args.add_bucket_fallbacks)
             or inputs
@@ -316,6 +341,7 @@ def main():
         policy = append_fallbacks(
             json.loads(args.base_profile.read_text(encoding="utf-8")),
             json.loads(args.add_bucket_fallbacks.read_text(encoding="utf-8")),
+            prefer_over_generic=args.prefer_over_generic,
         )
     else:
         policy = build(

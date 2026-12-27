@@ -1199,6 +1199,11 @@ def test_mm_w8a8_fp8_hygon_additional_assembly_dispatch(shape, family):
         ((264, 5120, 2304), 128, ("WS_WIDE", 128, 256)),
         ((392, 4608, 5120), 256, ("WS_WIDE", 256, 256)),
         ((760, 5120, 2304), 256, ("WS_WIDE", 256, 256)),
+        ((961, 4608, 5120), 192, ("WS_TRANSPOSED", 192, 256)),
+        ((994, 5120, 2304), 192, ("WS_TRANSPOSED", 192, 256)),
+        ((1001, 5120, 8192), 192, ("WS_TRANSPOSED", 192, 256)),
+        ((1023, 25600, 6144), 256, ("WS_WIDE", 256, 256, True)),
+        ((1001, 32768, 1280), 256, ("WS_WIDE", 256, 256)),
         ((1016, 4608, 5120), 192, ("WS_TRANSPOSED", 192, 256)),
         ((776, 5120, 2304), 192, ("WS_TRANSPOSED", 192, 256)),
         ((1016, 5120, 8192), 192, ("WS_TRANSPOSED", 192, 256)),
@@ -1248,6 +1253,7 @@ def test_mm_w8a8_fp8_hygon_extended_assembly_graph(monkeypatch, shape, block_m, 
     )
     force_plan = (
         m in (1, 2, 4)
+        or 961 <= m <= 1024
         or family.algorithm == op._Algorithm.WS_DEEP
         or (m >= 120 and (n, k) in ((4608, 5120), (5120, 2304)))
     )
@@ -1490,6 +1496,19 @@ def test_mm_w8a8_fp8_hygon_projection_domains():
         for m in (575, 641):
             assert not op._matches_shape(plan, m, n, k)
         assert not op._matches_shape(plan, 617, n + 256, k)
+    transposed = op._Plan(op._Algorithm.WS_TRANSPOSED, 192, 256)
+    for plan, n, k, last in (
+        (transposed, 4608, 5120, 1023),
+        (transposed, 5120, 2304, 1024),
+        (transposed, 5120, 8192, 1024),
+        (op._Plan(op._Algorithm.WS_WIDE, 256, 256, long_k=True), 25600, 6144, 1024),
+        (wide, 32768, 1280, 1024),
+    ):
+        for m in range(961, last + 1):
+            assert op._matches_shape(plan, m, n, k)
+        for m in (959, last + 1):
+            assert not op._matches_shape(plan, m, n, k)
+        assert not op._matches_shape(plan, 994, n + 256, k)
     for m in (576, 647, 776):
         assert not op._matches_shape(wide, m, 5120, 8192)
     assert op._matches_shape(wide, 648, 5120, 8192)
@@ -1504,14 +1523,13 @@ def test_mm_w8a8_fp8_hygon_projection_domains():
         assert not op._matches_shape(packed, m, 1792, 5120)
     for n, k in ((4608, 5120), (5120, 2304)):
         square = op._Plan(op._Algorithm.WS_WIDE, 256, 256)
-        transposed = op._Plan(op._Algorithm.WS_TRANSPOSED, 192, 256)
         for m in (392, 760, 768):
             assert op._matches_shape(square, m, n, k)
         for m in (384, 393, 776):
             assert not op._matches_shape(square, m, n, k)
         for m in (776, 888, 1016):
             assert op._matches_shape(transposed, m, n, k)
-        for m in (768, 777, 1017):
+        for m in (768, 777, 959):
             assert not op._matches_shape(transposed, m, n, k)
     assert op._matches_shape(op._Plan(op._Algorithm.WS_RECT, 128, 192), 256, 5120, 8192)
     for family, lo, hi in (
@@ -2220,3 +2238,63 @@ def test_mm_w8a8_fp8_hygon_export_fallbacks(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         export.main()
     assert json.loads(base.read_text()) == profile
+
+
+@pytest.mark.mm_w8a8
+def test_mm_w8a8_fp8_hygon_export_prefer_over_generic(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+
+    from tools import hygon_fp8_export as export
+
+    patch = Path(export.__file__).with_name("hygon_fp8_gfx938_961_1024.json")
+    additions = json.loads(patch.read_text())
+    key = "16,4608,5120"
+    (choice,) = additions[key]
+    assert (choice["FAMILY"], choice["BLOCK_M"], choice["BLOCK_N"]) == (12, 192, 256)
+    generic = dict(choice, FAMILY=0, BLOCK_M=128, BLOCK_N=128, num_warps=4)
+    older = dict(generic, SPLIT_K=2)
+    shape = "1024,4608,5120"
+    other = "15,4608,5120"
+    profile = dict(
+        exact={shape: generic},
+        device_exact={shape: {"cuda:0": generic}},
+        buckets={key: generic, other: generic},
+        bucket_fallbacks={key: [older, choice]},
+    )
+    assert export.append_fallbacks(profile, additions) == profile
+    base = tmp_path / "base.json"
+    out = tmp_path / "out.json"
+    base.write_text(json.dumps(profile))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            export.__file__,
+            "--base-profile",
+            str(base),
+            "--add-bucket-fallbacks",
+            str(patch),
+            "--prefer-over-generic",
+            "--out",
+            str(out),
+        ],
+    )
+    export.main()
+    merged = json.loads(out.read_text())
+    assert merged == dict(
+        profile,
+        buckets={key: {**export.DEFAULTS, **choice}, other: generic},
+        bucket_fallbacks={key: [generic, older]},
+    )
+    assert json.loads(base.read_text()) == profile
+    assert (
+        export.append_fallbacks(merged, additions, prefer_over_generic=True) == merged
+    )
+    specialized = dict(merged, buckets={key: dict(choice, FAMILY=10)})
+    assert (
+        export.append_fallbacks(specialized, additions, prefer_over_generic=True)[
+            "buckets"
+        ]
+        == specialized["buckets"]
+    )

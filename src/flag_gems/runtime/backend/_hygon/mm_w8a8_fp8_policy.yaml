@@ -45,7 +45,7 @@ domains:
     - {n: 4096, k: 1280}
 
 # Performance windows keyed by algorithm and tile. Hardware constraints stay in the emitter.
-# The 577-640 prefill windows also cover partial M tiles with bounded stores.
+# The 577-640 and 961-1024 prefill windows cover partial M tiles with bounded stores.
 tiles:
   WS_WIDE:
     - bm: 128
@@ -74,12 +74,14 @@ tiles:
         - {m: [577, 640], n: 5120, k: 2304}
         - {m: [232, 1024], m_multiple: 8, n: [16384, 32768], k: 1280}
         - {m: [577, 640], n: 32768, k: 1280}
+        - {m: [961, 1024], n: 32768, k: 1280}
     - bm: 256
       bn: 256
       long_k: true
       shapes:
         - {m: [120, 1024], m_multiple: 8, exclude_m: [128], n: [16384, 32768], k: 6144}
         - {m: [577, 640], n: 25600, k: 6144}
+        - {m: [961, 1024], n: 25600, k: 6144}
   WS_PANEL:
     - bm: 128
       bn: 256
@@ -134,6 +136,10 @@ tiles:
         - {m: 560, n: 4608, k: 5120}
         - {m: [776, 1016], m_multiple: 8, n: 4608, k: 5120}
         - {m: [776, 1016], m_multiple: 8, n: 5120, k: 2304}
+        # Keep the existing WS_WIDE partial-tile path at (1024, 4608, 5120).
+        - {m: [961, 1023], n: 4608, k: 5120}
+        - {m: [961, 1024], n: 5120, k: 2304}
+        - {m: [961, 1024], n: 5120, k: 8192}
   LOCAL_SPLIT_K:
     - bm: 16
       bn: 64
