@@ -20,7 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.neg import _copy_func, _neg_forward, _physical_view, neg_func
+from flag_gems.ops.neg import _copy_func, _neg_impl, _physical_view, neg_func
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +85,7 @@ def negative(x: torch.Tensor):
     if x.is_neg():
         # A view with a lazy negative bit stands for its storage negated: negating
         # it again gives the stored values.
-        return _neg_forward(x)
+        return _neg_impl(x)
     out = torch.empty_like(x.contiguous())
     _launch_negative(x.contiguous(), out)
     return out

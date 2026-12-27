@@ -199,8 +199,8 @@ def _physical_view(tensor):
     return tensor, conjugate, negative
 
 
-def _neg_forward(A):
-    """``-A`` in a tensor of its own, for an eager tensor.
+def _neg_impl(A):
+    """``-A`` in a tensor of its own, for a real tensor.
 
     A view with a lazy negative bit stands for its storage negated: negating it
     again gives the stored values. The kernel reads the storage, so it copies them
@@ -230,7 +230,7 @@ def _needs_graph_op(inp):
 @torch.library.custom_op("flag_gems::_neg_graph_v1", mutates_args=())
 def _neg_graph(inp: torch.Tensor) -> torch.Tensor:
     # Opaque to tracing: only real tensors reach the original Triton wrapper.
-    return _neg_forward(inp)
+    return _neg_impl(inp)
 
 
 @_neg_graph.register_fake
@@ -308,7 +308,7 @@ def neg(A):
     logger.debug("GEMS NEG")
     if torch.is_grad_enabled() and A.requires_grad:
         return NegFunction.apply(A)
-    return _neg_forward(A)
+    return _neg_impl(A)
 
 
 def neg_(A):
@@ -340,7 +340,7 @@ class NegFunction(torch.autograd.Function):
             ctx.backward_plan = None
             return _neg_graph(A)
         ctx.backward_plan = _make_negative_backward(A)
-        return _neg_forward(A)
+        return _neg_impl(A)
 
     @staticmethod
     def backward(ctx, grad_output):
