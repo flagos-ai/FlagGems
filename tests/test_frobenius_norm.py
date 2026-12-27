@@ -49,6 +49,24 @@ def test_frobenius_norm(shape, dtype, keepdim, dim):
 
 
 @pytest.mark.frobenius_norm
+@pytest.mark.parametrize("width", [256, 2051])
+def test_frobenius_norm_large_finite_fp32(width):
+    from flag_gems.ops.frobenius_norm import frobenius_norm
+
+    inp = torch.randn((32, width), dtype=torch.float32, device=flag_gems.device)
+    inp[2:] *= 1e20
+    inp[0].zero_()
+    # Cover both large elements and a sum that overflows despite finite squares.
+    inp[2].fill_(2e18)
+
+    ref_out = torch.linalg.vector_norm(inp.cpu().double(), dim=-1).float()
+    res_out = frobenius_norm(inp, dim=(-1,))
+
+    assert res_out.isfinite().all()
+    torch.testing.assert_close(res_out.cpu(), ref_out, rtol=1e-6, atol=0)
+
+
+@pytest.mark.frobenius_norm
 @pytest.mark.parametrize(
     "shape, dim",
     [
