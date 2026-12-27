@@ -526,25 +526,50 @@ def test_scatter_add_nd_owner_layout(shape, index_shape, dim, dtype, strided):
         backing = host_backing.to(flag_gems.device, copy=True)
         return backing[..., 1], backing
 
+    def readback(x, backing=None):
+        # GCU300 native strided copy can raise its internal rank above eight.
+        # Read the same contiguous backing storage as a flat device view,
+        # then reconstruct the original logical strided view on CPU.
+        if (
+            flag_gems.vendor_name == "enflame"
+            and not utils.int64_is_supported
+            and backing is not None
+            and backing.ndim > 8
+        ):
+            assert backing.is_contiguous()
+            assert (
+                backing.untyped_storage().data_ptr() == x.untyped_storage().data_ptr()
+            )
+            return (
+                backing.view(-1)
+                .cpu()
+                .as_strided(
+                    x.shape, x.stride(), x.storage_offset() - backing.storage_offset()
+                )
+            )
+        return x.cpu()
+
     inp, backing = transfer(host)
-    idx, _ = transfer(indices)
-    src, _ = transfer(source)
+    idx, idx_backing = transfer(indices)
+    src, src_backing = transfer(source)
     out = flag_gems.scatter_add(inp, dim, idx, src)
     assert out.device == inp.device and out.dtype == dtype
     assert out.data_ptr() != inp.data_ptr()
-    utils.gems_assert_equal(out.cpu(), gold)
-    utils.gems_assert_equal(inp.cpu(), host)
+    out_cpu = readback(out)
+    utils.gems_assert_equal(out_cpu, gold)
+    utils.gems_assert_equal(readback(inp, backing), host)
     ptr, stride = inp.data_ptr(), inp.stride()
     got = flag_gems.scatter_add_(inp, dim, idx, src)
     assert got is inp and got.data_ptr() == ptr and got.stride() == stride
-    utils.gems_assert_equal(got.cpu(), gold)
-    utils.gems_assert_equal(torch.signbit(got.cpu()), torch.signbit(gold))
-    utils.gems_assert_equal(torch.signbit(out.cpu()), torch.signbit(gold))
-    utils.gems_assert_equal(idx.cpu(), indices)
-    utils.gems_assert_equal(src.cpu(), source)
+    got_cpu = readback(got, backing)
+    utils.gems_assert_equal(got_cpu, gold)
+    utils.gems_assert_equal(torch.signbit(got_cpu), torch.signbit(gold))
+    utils.gems_assert_equal(torch.signbit(out_cpu), torch.signbit(gold))
+    utils.gems_assert_equal(readback(idx, idx_backing), indices)
+    utils.gems_assert_equal(readback(src, src_backing), source)
     if backing is not None:
         utils.gems_assert_equal(
-            backing[..., 0].cpu(), torch.full(shape, 7, dtype=dtype)
+            readback(backing[..., 0], backing), torch.full(shape, 7, dtype=dtype)
         )
 
 
