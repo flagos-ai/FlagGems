@@ -261,14 +261,19 @@ def _prepare_scalar(A, B):
         B = B.item()
     dtype = A.dtype
     if dtype == torch.bool:
-        if isinstance(B, bool):
-            thresh = 1 if B else 0
-        elif isinstance(B, int):
-            thresh = -1 if B < 0 else (0 if B == 0 else 1)
-        else:
+        # ATen promotes a bool tensor with a scalar to the scalar's category.
+        # Keep the byte representation unsigned so non-canonical True bytes
+        # (for example 0xff from a uint8 view) still compare as True.
+        try:
             bf = float(B)
-            thresh = -1 if (math.isnan(bf) or bf < 0.0) else (0 if bf < 1.0 else 1)
-        return A.view(torch.int8), thresh, _CMP_I32
+        except OverflowError:
+            bf = float("inf") if B > 0 else float("-inf")
+        if not math.isnan(bf):
+            if bf > _FP32_MAX:
+                bf = float("inf")
+            elif bf < -_FP32_MAX:
+                bf = float("-inf")
+        return A.view(torch.uint8), bf, _CMP_F32
 
     if dtype == torch.float64:
         try:
