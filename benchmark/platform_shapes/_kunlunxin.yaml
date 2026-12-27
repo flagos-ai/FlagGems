@@ -848,3 +848,46 @@ norm_scalaropt_dim:
     - [4096, 4096]
     - [64, 512, 512]
   shape_desc: "input shape"
+
+# nested_tensor_from_tensor_list benchmark shapes: each case is a list of
+# component shapes (all share the trailing dimension), matching
+# benchmark/test_nested_tensor_from_tensor_list.py set_shapes.
+nested_tensor_from_tensor_list:
+  shapes:
+    - [[2048, 4096], [2048, 4096], [2048, 4096]]
+    - [[64, 512, 512], [32, 512, 512], [96, 512, 512]]
+    - [[1024, 1024], [2048, 1024], [512, 1024], [1536, 1024]]
+  shape_desc: "list of component shapes"
+
+# sparse_broadcast_to_copy is a sparse COO operator whose descriptors are
+# (source shape, target shape) pairs; the entries below mirror
+# benchmark/test_sparse_broadcast_to_copy.py SPARSE_BROADCAST_TO_COPY_SHAPES
+# (which overrides set_shapes itself, so this entry only documents the matrix
+# and keeps the platform file from falling back to the 2-D defaults).
+sparse_broadcast_to_copy:
+  shapes:
+    - [[256], [4, 256]]
+    - [[20, 320, 15], [4, 20, 320, 15]]
+    - [[1024, 1024], [4, 1024, 1024]]
+  shape_desc: "source_shape, target_shape"
+
+# softplus_backward / softplus_backward_out are elementwise (grad, saved) -> grad_input
+# kernels; the entries below mirror the element counts of the generic
+# benchmark/core_shapes.yaml entries (257 / 4096 / 1048576 / 16777216) expressed
+# as 4-D shapes so the platform file does not fall back to consts.DEFAULT_SHAPES
+# (which contains 1-G element cases).
+softplus_backward:
+  shapes:
+    - [1, 1, 1, 257]
+    - [1, 4, 32, 32]
+    - [16, 16, 64, 64]
+    - [32, 64, 64, 128]
+  shape_desc: "N, C, H, W (backward input shape)"
+
+softplus_backward_out:
+  shapes:
+    - [1, 1, 1, 257]
+    - [1, 4, 32, 32]
+    - [16, 16, 64, 64]
+    - [32, 64, 64, 128]
+  shape_desc: "N, C, H, W (backward input shape)"

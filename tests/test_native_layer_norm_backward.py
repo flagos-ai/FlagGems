@@ -404,6 +404,17 @@ def check_stream(op):
     "shape,strided,variant", list(accuracy_specs("native_layer_norm_backward"))
 )
 def test_backward(dtype, shape, strided, variant):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and shape == (0, 5)
+        and variant != 1
+    ):
+        pytest.skip(
+            "enflame device aten native_layer_norm_backward returns garbage "
+            "grad_weight/grad_bias for empty input with affine tensors; "
+            "CPU reference matches the kernel"
+        )
     check_case("native_layer_norm_backward", dtype, shape, strided, variant)
 
 
