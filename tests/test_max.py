@@ -145,6 +145,15 @@ def test_max_uncontiguous(shape, dtype):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES + utils.ALL_INT_DTYPES)
 def test_max_dim(shape, dim, keepdim, dtype):
     _skip_if_device_ref_int(dtype)
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not cfg.TO_CPU
+        and dtype in (torch.float16, torch.bfloat16)
+    ):
+        pytest.skip(
+            "enflame GCU: topsaten max.dim has no int64-index path for "
+            f"{dtype}; the device reference aborts the process"
+        )
     if dtype in FLOAT_DTYPES:
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     else:
@@ -169,6 +178,15 @@ def test_max_dim(shape, dim, keepdim, dtype):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES + utils.ALL_INT_DTYPES)
 def test_max_dim_big_shape(shape, dim, keepdim, dtype):
     _skip_if_device_ref_int(dtype)
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not cfg.TO_CPU
+        and dtype in (torch.float16, torch.bfloat16)
+    ):
+        pytest.skip(
+            "enflame GCU: topsaten max.dim has no int64-index path for "
+            f"{dtype}; the device reference aborts the process"
+        )
     if dtype in FLOAT_DTYPES:
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     else:
@@ -384,6 +402,10 @@ def test_max_backward_full_reduction_nan(dtype):
 
 @pytest.mark.max_backward
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend max/max_dim vendor override is forward-only",
+)
 def test_max_backward_autograd_dispatch(dtype):
     """The FlagGems autograd entries must run the FlagGems Triton backward.
 
