@@ -30,7 +30,10 @@ atan2 = tl_extra_shim.atan2
 
 # The real-input path is a pure streaming select, so the tile size is the only
 # lever that matters: it decides how many elements one CTA moves per loop
-# iteration.
+# iteration. 8192 overflows the 192 KiB unified buffer once automatic
+# multi-buffering kicks in on the grid-stride loop (int64 needs ~224 KiB at
+# that tile); 4096 matches the wide pointwise tile and stays inside UB for
+# every dtype the kernel accepts.
 #
 # `prefer_1d_tile` is deliberately off. The 1D-tile wrapper walks the flattened
 # index once per dimension in a sequential loop, which is fine for a rank-1
@@ -39,7 +42,7 @@ atan2 = tl_extra_shim.atan2
 # vs 0.9ms on 64x512x512). The ND-tile wrapper resolves the block offset from
 # the tile index instead, and stays flat across ranks.
 real_config = CodeGenConfig(
-    8192,
+    4096,
     (CORE_NUM, 1, 1),
     32,
     False,
@@ -53,12 +56,11 @@ real_config = CodeGenConfig(
 # the input, measured at 1.37ms against 0.80ms for this single-pass kernel on
 # 4096x4096 complex64.
 #
-# BLOCK is picked per size because the two extremes disagree: 2048 wins on
-# tensors that fit in a single launch wave (64x64: 5.9us vs 8.9us), while 4096
-# wins once the grid loops (4096x4096: 0.80ms vs 1.01ms). 8192 overflows the
-# unified buffer for both.
-COMPLEX_SMALL_BLOCK = 2048
-COMPLEX_LARGE_BLOCK = 4096
+# The atan2 libdevice expansion is large: 2048 still trips the CANN
+# unified-buffer check on the grid-stride loop, so the complex path caps at
+# 1024.
+COMPLEX_SMALL_BLOCK = 1024
+COMPLEX_LARGE_BLOCK = 1024
 COMPLEX_LARGE_THRESHOLD = 1 << 20
 
 
