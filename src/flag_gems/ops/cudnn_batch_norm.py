@@ -80,7 +80,8 @@ def _bn_merge_moments(
 
 @triton.jit
 def _bn_running_var(var, scale, M: tl.constexpr, FACTOR: tl.constexpr):
-    update = FACTOR * (M / (M - 1)) if M > 1 else float("nan")
+    # Keep the coefficient constexpr so it is materialized in var's dtype.
+    update: tl.constexpr = FACTOR * (M / (M - 1)) if M > 1 else float("nan")
     if scale != 1.0:
         # Apply momentum before restoring the range of the original variance.
         return ((update * _BN_UNSCALE) * var) * _BN_UNSCALE
