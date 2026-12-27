@@ -23,6 +23,9 @@ from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
+# This exact power of two leaves room for the squared sum of any FP32 row.
+_OVERFLOW_SCALE = tl.constexpr(2.0**-96)
+
 
 @libentry()
 @triton.jit(do_not_specialize=["eps"])
@@ -59,6 +62,10 @@ def fused_add_rms_norm_kernel(
     tl.store(residual_ptr + cols * r_stride_c, x, mask=mask)
 
     var = tl.sum(x * x / N, axis=0)
+    if tl.constexpr(cdtype == tl.float32) and var == float("inf"):
+        x = x * _OVERFLOW_SCALE
+        var = tl.sum(x * x, axis=0) / N
+        eps = (eps * _OVERFLOW_SCALE) * _OVERFLOW_SCALE
     rrms = 1 / tl.sqrt(var + eps)
 
     w = tl.load(w_ptr + tl.arange(0, BLOCK_SIZE), mask=mask, other=0.0)
@@ -103,6 +110,18 @@ def fused_add_rms_norm_loop_kernel(
         var_acc += x * x
 
     var = tl.sum(var_acc) / N
+    scale = 1.0
+    if tl.constexpr(cdtype == tl.float32) and var == float("inf"):
+        scale = _OVERFLOW_SCALE
+        scaled_acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+        for step in range(num_steps):
+            offsets = step * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offsets < N
+            x = tl.load(residual_ptr + row_start + offsets, mask, other=0.0).to(cdtype)
+            x = x * scale
+            scaled_acc += x * x
+        var = tl.sum(scaled_acc) / N
+        eps = (eps * scale) * scale
     rrms = 1 / tl.sqrt(var + eps)
 
     # Pass 2: normalize and write back to input
@@ -113,7 +132,7 @@ def fused_add_rms_norm_loop_kernel(
         # Re-read from residual (which now has x+r)
         x = tl.load(residual_ptr + row_start + cols, mask=mask, other=0.0).to(cdtype)
         w = tl.load(w_ptr + cols, mask=mask, other=0.0)
-        y = (x * rrms * w).to(cdtype)
+        y = ((x * scale) * rrms * w).to(cdtype)
         tl.store(input_ptr + row_start + cols, y, mask=mask)
 
 
