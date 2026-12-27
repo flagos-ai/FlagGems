@@ -72,7 +72,7 @@ def test_fused_add_rms_norm(shape, dtype):
     _check_fused_add_rms_norm(shape, dtype)
 
 
-# A row of fewer than 128 columns does not fill a block of four warps.
+# A row of fewer than 128 columns does not fill a block of four warps of 32 threads.
 SHORT_ROW_SHAPES = [(4096, 16), (4096, 32), (4096, 33), (4096, 64), (4096, 128)]
 
 
@@ -105,11 +105,14 @@ def _loads_stores_and_barriers(ptx):
 
 @pytest.mark.fused_add_rms_norm
 @pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="CUDA PTX")
-@pytest.mark.parametrize("width", [33, 64, 128])
+@pytest.mark.parametrize("width", [16, 33, 64])
 def test_fused_add_rms_norm_short_row_residual_access(width):
     """A block with more threads than columns holds the row in several copies, and every
     copy stores the residual. No copy may store before all copies have read it, so a block
     barrier has to stand between the loads of the row and the first store.
+
+    Only widths below 128 are checked: a row of 128 columns fills the four warps, and a
+    kernel that does not synchronize there is right as well.
     """
     module = sys.modules[flag_gems.fused_add_rms_norm.__module__]
     inp = torch.zeros((4, width), dtype=torch.float32, device=flag_gems.device)
