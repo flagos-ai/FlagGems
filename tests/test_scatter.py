@@ -483,7 +483,7 @@ def test_scatter_add_nd_owner_layout(shape, index_shape, dim, dtype, strided):
 @pytest.mark.skipif(
     flag_gems.vendor_name != "ascend", reason="Ascend destination-owner reduction"
 )
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("positive_zero", [False, True])
 @pytest.mark.parametrize("inplace", [False, True])
 @pytest.mark.parametrize("dim", [0, 1])

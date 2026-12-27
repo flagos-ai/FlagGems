@@ -43,8 +43,8 @@ reference rounds once on store; a per-add low-precision fold doesn't match):
   into the output for fp32) -- the only path where the destination side cannot
   be owned.
 
-A bounded non-last-axis, low-precision case uses the same destination-owned
-reduction with affine row strides. The generic strided N-d kernel handles all
+A bounded non-last-axis case uses the same destination-owned reduction with
+affine row strides and FP32 accumulation. The generic strided N-d kernel handles all
 other axes, widths and layouts.
 """
 
@@ -353,7 +353,7 @@ def _scatter_add_nd_kernel(
     for blk in range(pid, tl.cdiv(n, BLOCK), step):
         off = blk * BLOCK + tl.arange(0, BLOCK)
         mask = off < n
-        cur = off
+        cur = tl.where(mask, off, 0)
         src_off = tl.zeros([BLOCK], dtype=tl.int64)
         idx_off = tl.zeros([BLOCK], dtype=tl.int64)
         out_off = tl.zeros([BLOCK], dtype=tl.int64)
@@ -410,8 +410,10 @@ def _scatter_add_nd_kernel(
             out_ptr.dtype.element_ty
         )
         valid = (idx >= 0) & (idx < size)
-        tl.device_assert((~mask) | valid, "scatter index out of bounds")
+        if tl.sum((mask & ~valid).to(tl.int32), axis=0) != 0:
+            tl.device_assert(False, "scatter index out of bounds")
         active = mask & valid
+        idx = tl.where(active, idx, 0)
         dest = tl.where(active, out_off + idx * odim, 0)
         tl.atomic_add(out_ptr + dest, val, mask=active, sem="relaxed")
 
@@ -668,13 +670,12 @@ def _run_lastdim(inp, index, src, out):
 
 
 def _prefer_nd_owner(inp, dim, index):
-    # The generic low-precision path widens the entire destination and copies
-    # it twice. Use an affine owner only within the existing owner tile
-    # budget and when the chunk work is bounded by those two full-tensor
-    # passes. The established dense 2D last-axis fast path is selected
-    # before this guard in _run; all other axes use the same cost criterion.
-    # Wider or expensive reductions keep the existing generic path.
-    if inp.dtype not in (torch.float16, torch.bfloat16):
+    # A single affine destination owner avoids conflicting atomic updates.
+    # Restrict it to the existing owner tile budget and bound chunk work by
+    # two full-tensor passes. The established dense 2D last-axis fast path
+    # is selected before this guard in _run; all other axes use the same
+    # cost criterion. Wider or expensive reductions keep the generic path.
+    if inp.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         return False
     width = inp.shape[dim]
     span = index.shape[dim]
