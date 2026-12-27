@@ -140,7 +140,8 @@ def test_gcd_out_special_empty_and_views(dtype, caplog):
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.gcd_out)):
         res = flag_gems.gcd_out(inp1, inp2, out=out)
     assert res is out
-    assert f"{utils.gems_log_prefix(flag_gems.gcd_out)} GCD_OUT" in caplog.text
+    if flag_gems.vendor_name == "ascend":
+        assert f"{utils.gems_log_prefix(flag_gems.gcd_out)} GCD_OUT" in caplog.text
     utils.gems_assert_equal(out, ref_out)
 
     # Empty tensor
@@ -169,6 +170,27 @@ def test_gcd_out_special_empty_and_views(dtype, caplog):
     alias_a = inp1.clone()
     flag_gems.gcd_out(alias_a, inp2, out=alias_a)
     utils.gems_assert_equal(alias_a, ref_out)
+
+
+@pytest.mark.gcd_out
+@pytest.mark.parametrize("dtype", [torch.int16, torch.int32, torch.int64])
+def test_gcd_out_multidim_scalar_broadcast_and_shape_alias(dtype):
+    info = torch.iinfo(dtype)
+    lhs = torch.tensor([[info.min, 12, -18], [27, 0, -36]], dtype=dtype, device=flag_gems.device)
+    rhs = torch.tensor(info.min, dtype=dtype, device=flag_gems.device)
+    out = torch.empty((2, 3), dtype=dtype, device=flag_gems.device)
+    ref_lhs, ref_rhs = _to_gcd_reference(lhs), _to_gcd_reference(rhs)
+    ref_out = torch.empty((2, 3), dtype=dtype, device=ref_lhs.device)
+    torch.gcd(ref_lhs, ref_rhs, out=ref_out)
+    flag_gems.gcd_out(lhs, rhs, out=out)
+    utils.gems_assert_equal(out, ref_out)
+
+    # Shape-changing alias must inspect the intact input before resize_.
+    alias = torch.tensor([[6, 10, 15]], dtype=dtype, device=flag_gems.device)
+    other = torch.tensor([[9, 25, 21], [12, 35, 28]], dtype=dtype, device=flag_gems.device)
+    ref_alias = torch.gcd(_to_gcd_reference(alias), _to_gcd_reference(other))
+    flag_gems.gcd_out(alias, other, out=alias)
+    utils.gems_assert_equal(alias, ref_alias)
 
 
 @pytest.mark.gcd

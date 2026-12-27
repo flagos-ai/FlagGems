@@ -720,6 +720,10 @@ def _launch_strided(a, b, out, promoted_dtype, num_cores):
             and cso[-1] == so[k] * sizes[k]
         ):
             cs[-1] *= sizes[k]
+            # The coalesced dimension now uses the innermost stride.  Keeping
+            # the outer stride here makes a broadcasted scalar against a
+            # contiguous tensor index past the end of the allocation.
+            csa[-1], csb[-1], cso[-1] = sa[k], sb[k], so[k]
         else:
             cs.append(sizes[k])
             csa.append(sa[k])
@@ -809,6 +813,10 @@ def _launch_strided(a, b, out, promoted_dtype, num_cores):
 
 def gcd_out(self, other, *, out=None):
     logger.debug("GEMS_ASCEND GCD_OUT")
+    if self.device != other.device:
+        raise RuntimeError("gcd_out expects self and other on the same device")
+    if out is not None and out.device != self.device:
+        raise RuntimeError("gcd_out expects out on the same device as self")
     if self.dtype not in _INT_DTYPES or other.dtype not in _INT_DTYPES:
         raise RuntimeError(
             f"gcd only supports integer dtypes, got {self.dtype} and {other.dtype}"
@@ -817,6 +825,8 @@ def gcd_out(self, other, *, out=None):
     out_shape = torch.broadcast_shapes(self.shape, other.shape)
     promoted_dtype = torch.promote_types(self.dtype, other.dtype)
 
+    resize_out = False
+    alias_before_resize = False
     if out is None:
         out = torch.empty(out_shape, dtype=promoted_dtype, device=self.device)
     else:
@@ -826,15 +836,28 @@ def gcd_out(self, other, *, out=None):
             raise RuntimeError(
                 f"result type {promoted_dtype} can't be cast to the desired output type {out.dtype}"
             )
-        if out.shape != out_shape:
-            out.resize_(out_shape)
+        resize_out = tuple(out.shape) != tuple(out_shape)
+        if resize_out:
+            # Check storage aliasing while input metadata is still intact.
+            alias_before_resize = _same_storage_unsafe_overlap(
+                out, self, promoted_dtype in (torch.int32, torch.int64)
+            ) or _same_storage_unsafe_overlap(
+                out, other, promoted_dtype in (torch.int32, torch.int64)
+            )
+
+    if resize_out and not alias_before_resize:
+        out.resize_(out_shape)
+        resize_out = False
 
     if out.numel() == 0:
+        if resize_out:
+            out.resize_(out_shape)
         return out
 
     is_wide = promoted_dtype in (torch.int32, torch.int64)
     need_tmp = (
-        _same_storage_unsafe_overlap(out, self, is_wide)
+        alias_before_resize
+        or _same_storage_unsafe_overlap(out, self, is_wide)
         or _same_storage_unsafe_overlap(out, other, is_wide)
         or _out_has_internal_overlap(out)
         or (is_wide and not out.is_contiguous())
@@ -842,6 +865,11 @@ def gcd_out(self, other, *, out=None):
     target = (
         torch.empty(out_shape, dtype=out.dtype, device=out.device) if need_tmp else out
     )
+
+    # A shape-changing alias must be computed before resize_ mutates the
+    # input's shape/strides.  Use a separate target and resize only afterwards.
+    if resize_out and alias_before_resize:
+        target = torch.empty(out_shape, dtype=out.dtype, device=out.device)
 
     num_cores = _get_num_vector_cores(target.device)
     can_flat = (
@@ -859,6 +887,8 @@ def gcd_out(self, other, *, out=None):
     else:
         _launch_strided(self, other, target, promoted_dtype, num_cores)
 
-    if need_tmp:
+    if resize_out:
+        out.resize_(out_shape)
+    if need_tmp or resize_out:
         out.copy_(target)
     return out
