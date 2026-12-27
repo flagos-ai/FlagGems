@@ -49,7 +49,7 @@ def _select_backward_kernel(
 
 
 def select_backward(grad, input_sizes, dim, index, out=None):
-    logger.debug("GEMS_HYGON SELECT_BACKWARD")
+    logger.debug("GEMS_HYGON_GFX936 SELECT_BACKWARD")
     sizes = tuple(input_sizes)
     dim = int(dim)
     index = int(index)

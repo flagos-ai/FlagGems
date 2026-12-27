@@ -146,7 +146,7 @@ def _deg2rad_forward(x: torch.Tensor):
 
 
 def deg2rad(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME DEG2RAD")
+    logger.debug("GEMS_ENFLAME_GCU400 DEG2RAD")
     if not _flat_path_ok(x):
         from flag_gems.ops.deg2rad import deg2rad as _public
 
@@ -161,7 +161,7 @@ def deg2rad(x: torch.Tensor):
 
 
 def deg2rad_(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME DEG2RAD_")
+    logger.debug("GEMS_ENFLAME_GCU400 DEG2RAD_")
     if not _flat_path_ok(x):
         from flag_gems.ops.deg2rad import deg2rad_ as _public
 
@@ -171,7 +171,7 @@ def deg2rad_(x: torch.Tensor):
 
 
 def deg2rad_out(x: torch.Tensor, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME DEG2RAD_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 DEG2RAD_OUT")
     if not (
         _flat_path_ok(x)
         and out.is_contiguous()

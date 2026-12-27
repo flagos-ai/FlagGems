@@ -38,7 +38,7 @@ import torch
 logger = logging.getLogger(__name__)
 
 # ATen scalar type name, used in dtype error messages.
-_DEBUG_TAG = "GEMS _NESTED_COMPUTE_CONTIGUOUS_STRIDES_OFFSETS"
+_DEBUG_TAG = "GEMS_ENFLAME_GCU400 NESTED_COMPUTE_CONTIGUOUS_STRIDES_OFFSETS"
 
 # Use the scalar loop when the number of elements does not exceed this threshold (the measured crossover point with the
 # numpy path, see

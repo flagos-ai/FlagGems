@@ -23,6 +23,8 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import device
+from flag_gems.utils import libentry, libtuner
+from flag_gems.utils.cann_version import get_cann_version
 
 try:
     from triton.knobs import autotuning as _autotuning_knobs
@@ -34,8 +36,6 @@ logger = logging.getLogger(__name__)
 
 _COMPENSATED_DV_PRECISION = "split"
 if device.vendor_name == "ascend":
-    from torch_npu.npu.utils import get_cann_version
-
     # CANN 9.1.1 miscompiles the FP32 dV dot. Keep IEEE accumulation on
     # toolchains where it works, particularly for causal attention.
     _COMPENSATED_DV_PRECISION = (
@@ -104,7 +104,10 @@ _DQ_CONFIGS = [
 ]
 
 _DKV_CONFIGS = [
-    triton.Config({"BLOCK_M": 32, "BLOCK_N": 64}, num_warps=4, num_stages=2),
+    # No BLOCK_M=32 candidate here: BLOCK_M=32, BLOCK_N=64 (num_warps=4,
+    # num_stages=2) produced wrong dK/dV on H20/Hopper (sparse per-token
+    # errors for fp16/bf16 at 1024-2048 sequences), while every other config
+    # in this list matched the reference exactly.
     triton.Config({"BLOCK_M": 64, "BLOCK_N": 32}, num_warps=4, num_stages=2),
     triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=4, num_stages=2),
     triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=8, num_stages=2),
@@ -130,7 +133,8 @@ def _prune_dense_dq_configs(configs, named_args, **kwargs):
     return [cfg for cfg in configs if cfg != _SINGLE_STAGE_DENSE_CONFIG]
 
 
-@triton.autotune(
+@libentry()
+@libtuner(
     configs=[*_DQ_CONFIGS, _SINGLE_STAGE_DENSE_CONFIG],
     prune_configs_by={"early_config_prune": _prune_dense_dq_configs},
     # HAS_BIAS/DO_BIAS_GRAD must be part of the key: they change the kernel's
@@ -356,7 +360,8 @@ def _prune_dense_dkv_configs(configs, named_args, **kwargs):
     return [cfg for cfg in configs if cfg != _SINGLE_STAGE_DENSE_CONFIG or split_dv]
 
 
-@triton.autotune(
+@libentry()
+@libtuner(
     configs=[*_DKV_CONFIGS, _SINGLE_STAGE_DENSE_CONFIG],
     prune_configs_by={"early_config_prune": _prune_dense_dkv_configs},
     # HAS_BIAS must be part of the key: it changes the kernel's shared-memory
@@ -601,7 +606,8 @@ def _flash_attn_bwd_dkv(
     )
 
 
-@triton.autotune(
+@libentry()
+@libtuner(
     configs=_DQ_CONFIGS,
     # HAS_BIAS/DO_BIAS_GRAD must be part of the key: they change the kernel's
     # shared-memory footprint, and a config tuned without an attention bias
@@ -814,7 +820,8 @@ def _flash_attn_bwd_varlen_dq_fused(
     )
 
 
-@triton.autotune(
+@libentry()
+@libtuner(
     configs=_DKV_CONFIGS,
     # HAS_BIAS must be part of the key: it changes the kernel's shared-memory
     # footprint, and a config tuned without an attention bias can exceed the
@@ -1086,6 +1093,21 @@ def _get_bias_strides_varlen(bias):
     return bias.stride(0), bias.stride(1), bias.stride(2)
 
 
+def _is_varlen(cu_seq_q, cu_seq_k):
+    """Whether cumulative sequence arrays describe a packed (varlen) batch.
+
+    Dense callers encode "no cumulative sequence array" either as ``None`` or,
+    like the cuDNN SDPA forward, as an empty placeholder tensor. Treat both as
+    dense so a dense backward never takes the packed THD path.
+    """
+    return (
+        cu_seq_q is not None
+        and cu_seq_k is not None
+        and cu_seq_q.numel() > 0
+        and cu_seq_k.numel() > 0
+    )
+
+
 def flash_attn_backward(
     dOut,
     Q,
@@ -1112,7 +1134,7 @@ def flash_attn_backward(
     if is_dropout and dropout_p > 0.0 and rng_state is None:
         raise ValueError("开启 dropout 时，必须传入 rng_state")
 
-    is_varlen = (cu_seq_q is not None) and (cu_seq_k is not None)
+    is_varlen = _is_varlen(cu_seq_q, cu_seq_k)
 
     if is_varlen:
         Total_Q, H_q, Head_Dim = Q.shape
@@ -2083,7 +2105,9 @@ def _aten_flash_backward(
         if (max_q == 0 and total_q) or (max_k == 0 and key.shape[0]):
             raise ValueError("nonempty packed inputs need nonzero maximum lengths")
     else:
-        if cum_seq_q is not None or cum_seq_k is not None:
+        if (cum_seq_q is not None and cum_seq_q.numel() > 0) or (
+            cum_seq_k is not None and cum_seq_k.numel() > 0
+        ):
             raise ValueError(
                 "dense tensors require undefined cumulative sequence arrays"
             )
@@ -2106,9 +2130,10 @@ def _aten_flash_backward(
     scale_log2 = None
     lse_scale = math.log2(math.e)
     if device.vendor_name == "iluvatar":
-        # CoreX 4.4's head-dimension kernels save either -ln or -log2 LSE.
-        # This mapping is validated for every multiple of 8 through D=256.
-        lse_scale = -math.log2(math.e) if dim in (32, 96, 160, 192, 256) else -1.0
+        # CoreX saves LSE as -log2(sum(exp(scores))) for every head dim
+        # (measured on BI-V150 across D=8..256, including the former
+        # D=32/96/160/192/256 special cases).
+        lse_scale = -1.0
     launch_options = {"FULL_PRECISION": True} if _full_precision else {}
     cuda_flash_arithmetic = device.vendor_name in ("nvidia", "thead")
     if cuda_flash_arithmetic or device.vendor_name == "iluvatar":
@@ -2390,7 +2415,7 @@ def scaled_dot_product_flash_attention_backward(
     logger.debug("GEMS SCALED_DOT_PRODUCT_FLASH_ATTENTION_BACKWARD")
     is_dropout = dropout_p > 0.0
     rng_tuple = _parse_philox(philox_seed, philox_offset) if is_dropout else None
-    use_varlen = (cum_seq_q is not None) and (cum_seq_k is not None)
+    use_varlen = _is_varlen(cum_seq_q, cum_seq_k)
     # The opaque ATen entry and the flash backward kernels share the
     # (B, S, H, D) layout; tensors pass straight through. The log-sum-exp
     # arrives from the ATen forward in (B, H, S) already, so no transpose is
@@ -2461,7 +2486,9 @@ def scaled_dot_product_cudnn_attention_backward(
 
     is_dropout = dropout_p > 0.0
     rng_tuple = _parse_philox(philox_seed, philox_offset) if is_dropout else None
-    use_varlen = (cum_seq_q is not None) and (cum_seq_k is not None)
+    # The GEMS cuDNN forward returns empty cum_seq placeholders for dense
+    # inputs, so an emptiness check is required to keep this on the dense path.
+    use_varlen = _is_varlen(cum_seq_q, cum_seq_k)
 
     dQ_bshd, dK_bshd, dV_bshd, dBias = flash_attn_backward(
         grad_out_bshd,
@@ -2531,7 +2558,7 @@ def efficient_attention_backward(
 
     is_dropout = dropout_p > 0.0
     rng_tuple = _parse_philox(philox_seed, philox_offset) if is_dropout else None
-    use_varlen = (cu_seqlens_q is not None) and (cu_seqlens_k is not None)
+    use_varlen = _is_varlen(cu_seqlens_q, cu_seqlens_k)
     return flash_attn_backward(
         grad_out_,
         query,

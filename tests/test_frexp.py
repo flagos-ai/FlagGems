@@ -113,6 +113,11 @@ def test_frexp_backward_dispatch_registration():
 
 @pytest.mark.frexp_backward
 def test_frexp_backward_float64_unsupported():
+    if not utils.fp64_is_supported:
+        # The device has no float64 datapath and silently downcasts the
+        # tensor to float32, so the float64 input contract this case checks
+        # cannot be constructed. Other backends keep the original case.
+        pytest.skip("backend cannot represent float64 on the device")
     x = torch.ones(4, dtype=torch.float64, device=flag_gems.device, requires_grad=True)
     with pytest.raises(RuntimeError, match="does not support float64"):
         flag_gems.frexp(x)

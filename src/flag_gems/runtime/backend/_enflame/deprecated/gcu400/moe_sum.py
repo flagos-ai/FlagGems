@@ -435,5 +435,5 @@ def moe_sum(
     input: torch.Tensor,
     output: torch.Tensor,
 ):
-    logger.debug("GEMS_ENFLAME GCU400 MOE_SUM")
+    logger.debug("GEMS_ENFLAME_GCU400 GCU400 MOE_SUM")
     _launch(input, output)

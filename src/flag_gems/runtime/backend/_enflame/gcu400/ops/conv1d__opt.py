@@ -590,7 +590,7 @@ class Conv1d(torch.autograd.Function):
     def forward(
         ctx, input, weight, bias, stride_width, padding_width, dilation_width, groups
     ):
-        logger.debug("GEMS_ENFLAME CONV1D")
+        logger.debug("GEMS_ENFLAME_GCU400 CONV1D")
         output = None
         if _fast_path_eligible(input, weight, bias, groups):
             output = _launch_conv1d_implicit_gemm(
@@ -674,7 +674,7 @@ def _fast_path_eligible(input, weight, bias, groups):
 
 
 def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
-    logger.debug("GEMS_ENFLAME CONV1D")
+    logger.debug("GEMS_ENFLAME_GCU400 CONV1D")
     if isinstance(stride, (list, tuple)):
         stride_width = stride[0]
     else:

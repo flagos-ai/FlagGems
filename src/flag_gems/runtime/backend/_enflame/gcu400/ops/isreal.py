@@ -221,7 +221,7 @@ def _isreal_complex(input):
 
 
 def isreal(input: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME ISREAL")
+    logger.debug("GEMS_ENFLAME_GCU400 ISREAL")
     if isinstance(input, torch.Tensor) and input.device.type == "gcu":
         if input.dtype in _COMPLEX_DTYPES:
             return _isreal_complex(input)

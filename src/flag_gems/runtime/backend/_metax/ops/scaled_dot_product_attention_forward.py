@@ -436,7 +436,7 @@ def scaled_dot_product_attention_forward(
     # Host plumbing mirrors the generic forward; it differs only in launching
     # the MetaX-configured _attn_fwd above. Keep it in sync with the generic
     # flag_gems/ops/attention.py:scaled_dot_product_attention_forward.
-    logger.debug("METAX SCALED_DOT_PRODUCT_ATTENTION_FORWARD")
+    logger.debug("GEMS_METAX SCALED_DOT_PRODUCT_ATTENTION_FORWARD")
     # shape constraints
     HEAD_DIM_Q, HEAD_DIM_K = query.shape[-1], key.shape[-1]
     # when v is in float8_e5m2 it is transposed.

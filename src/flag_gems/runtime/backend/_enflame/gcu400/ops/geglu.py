@@ -150,7 +150,7 @@ def _launch(kernel, args, rows, half, num_col_blocks, num_rows, block, device):
 
 
 def geglu(input_tensor: torch.Tensor, quantizer: Optional[Any] = None) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME GEGLU")
+    logger.debug("GEMS_ENFLAME_GCU400 GEGLU")
     shape = input_tensor.shape
     half = shape[-1] // 2
     if half == 0:
@@ -191,7 +191,7 @@ def dgeglu(
     input_tensor: torch.Tensor,
     quantizer: Optional[Any] = None,
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME DGEGLU")
+    logger.debug("GEMS_ENFLAME_GCU400 DGEGLU")
     shape = input_tensor.shape
     half = shape[-1] // 2
     if half == 0:

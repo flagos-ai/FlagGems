@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import os
 import re
 import sys
@@ -32,6 +33,8 @@ from triton.compiler import errors as compiler_errors
 
 from flag_gems.ops.conv2d import conv2d as _generic_conv2d
 from flag_gems.runtime import torch_device_fn
+
+logger = logging.getLogger(__name__)
 
 try:
     import triton.experimental.tle as tle
@@ -2196,6 +2199,7 @@ def _prepare_conv2d(
 
 
 def conv2d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
+    logger.debug("GEMS_ASCEND CONV2D")
     plan = _prepare_conv2d(input, weight, bias, stride, padding, dilation, groups)
     if plan is None:
         return _generic_conv2d(input, weight, bias, stride, padding, dilation, groups)
