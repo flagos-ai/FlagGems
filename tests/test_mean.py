@@ -118,7 +118,7 @@ def test_mean_spacemit(start, stop, step, caplog):
 @pytest.mark.mean_dim
 @pytest.mark.skipif(
     flag_gems.vendor_name not in ("ascend", "spacemit"),
-    reason="Ascend and SpacemiT support dim=None",
+    reason="Exercises the Ascend and SpacemiT mean_dim implementations",
 )
 @pytest.mark.parametrize("dim", [None, [], ()])
 @pytest.mark.parametrize("keepdim", [False, True])
@@ -520,8 +520,8 @@ def test_mean_backward_public_rejects_complex(grad_dtype, input_dtype):
 
 @pytest.mark.mean_dim
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend",
-    reason="Exercises the Ascend-specific mean_dim implementation",
+    flag_gems.vendor_name not in ("ascend", "spacemit"),
+    reason="Exercises the Ascend and SpacemiT mean_dim implementations",
 )
 @pytest.mark.parametrize("keepdim", [False, True])
 def test_mean_dim_none_keepdim(keepdim):
