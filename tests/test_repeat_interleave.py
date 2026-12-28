@@ -50,6 +50,7 @@ def _registered_dispatch(*ops):
         flag_gems.current_work_registrar = previous_registrar
 
 
+@pytest.mark.repeat_interleave
 @pytest.mark.repeat_interleave_self_int
 @pytest.mark.parametrize("shape", REPEAT_INTERLEAVE_SHAPES + [(1,)])
 @pytest.mark.parametrize("dim", REPEAT_INTERLEAVE_DIM)
@@ -446,7 +447,7 @@ def test_repeat_interleave_empty_backward(n):
 
 @pytest.mark.repeat_interleave_self_tensor
 @pytest.mark.parametrize("width", [4, 128])
-@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend checked prefix")
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend TLE metadata")
 def test_repeat_interleave_ascend_checked_counts(width):
     x = torch.arange(2 * width, dtype=torch.float32).reshape(2, width)
     inp = x.to(flag_gems.device)
@@ -455,8 +456,8 @@ def test_repeat_interleave_ascend_checked_counts(width):
         ([1, 1], 1, "output_size"),
         ([1, -1], 0, "non-negative"),
         ([2], 3, "output_size"),
-        ([2**32, 1], 1, "output_size"),
-        ([2**31 - 1, 1], 2, "output_size"),
+        ([2**32, 1], 1, "overflow"),
+        ([2**31 - 1, 1], 2, "overflow"),
     ]:
         rep = torch.tensor(counts, dtype=torch.int64, device=inp.device)
         with pytest.raises(RuntimeError, match=message):
@@ -470,9 +471,7 @@ def test_repeat_interleave_ascend_checked_counts(width):
 
 
 @pytest.mark.repeat_interleave_self_tensor
-@pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend complete row expansion"
-)
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend TLE gather tile")
 def test_repeat_interleave_ascend_full_slab():
     host = torch.arange(64 * 32, dtype=torch.float32).view(64, 32)
     counts = (torch.arange(64) * 17 + 11) % 31

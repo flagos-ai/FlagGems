@@ -319,31 +319,21 @@ def _check_output(inp, dim, total):
         raise RuntimeError("repeat_interleave output storage size overflow")
 
 
-def _resolve_repeat_neg(inp):
-    if not inp.is_neg():
-        return inp
-    if device.name == "npu" and not inp.is_contiguous() and not inp.is_complex():
-        # Materialize the physical values in logical order before negation.
-        # Older Ascend stacks can flatten a transposed neg view in storage order.
-        inp = contiguous_cast(inp._neg_view())._neg_view()
-    return resolve_neg(inp)
-
-
 def _uniform_input(inp, repeats, dim):
     repeats = operator.index(repeats)
     if repeats < 0:
         raise RuntimeError("repeats must be non-negative")
     extent = inp.numel() if dim is None else inp.shape[dim]
     _check_output(inp, dim, extent * repeats)
-    return _resolve_repeat_neg(inp), repeats
+    return resolve_neg(inp) if inp.is_neg() else inp, repeats
 
 
 def _input_dim(inp, dim, *, preserve_views=False):
     if inp.ndim == 0 and dim is not None:
         raise IndexError("repeat_interleave dimension out of range for a scalar")
     # Triton reads physical storage, including when a lazy negative view is dense.
-    if not preserve_views:
-        inp = _resolve_repeat_neg(inp)
+    if not preserve_views and inp.is_neg():
+        inp = resolve_neg(inp)
     if dim is None:
         if preserve_views:
             # Defer flattening until the gather has unpacked logical lanes.
@@ -365,68 +355,17 @@ def _checked_counts(repeats, output_size):
     return resolve_neg(repeats) if repeats.is_neg() else repeats
 
 
-@libentry(cache_binding=True)
-@triton.jit(do_not_specialize=["count"])
-def _ascend_prefix_status(repeats, prefix, meta, count, BLOCK: tl.constexpr):
-    # One status word per grid owner, plus the exact final total. A checked
-    # host readback precedes allocation/row writes on this release provider.
-    pid = tl.program_id(0).to(tl.int64)
-    step = tl.num_programs(0).to(tl.int64)
-    lane = tl.arange(0, BLOCK).to(tl.int64)
-    bad_count = tl.full((BLOCK,), 0, tl.int32)
-    bad_prefix = tl.full((BLOCK,), 0, tl.int32)
-    for start in range(pid * BLOCK, count, step * BLOCK):
-        linear = start + lane
-        active = linear < count
-        offset = tl.where(active, linear, 0)
-        value = tl.load(repeats + offset, active, other=0)
-        end = tl.load(prefix + offset, active, other=0)
-        bad_count = tl.maximum(bad_count, (active & (value < 0)).to(tl.int32))
-        bad_prefix = tl.maximum(bad_prefix, (active & (end < 0)).to(tl.int32))
-    status = tl.max(bad_count, axis=0) + 2 * tl.max(bad_prefix, axis=0)
-    tl.store(meta + pid, status.to(tl.int64))
-    if pid == 0:
-        total = tl.load(prefix + count - 1)
-        tl.store(meta + step, total)
-
-
-def _ascend_checked_prefix(repeats, output_size):
-    from flag_gems.ops.cumsum import cumsum
-
-    # v5.5 has the generic copy/gather provider, not the master-only TLE
-    # self-tensor provider with packed int32 metadata. Retain wide prefixes
-    # and the same checked-before-copy contract without device assertions.
-    if repeats.numel() == 0:
-        if output_size not in (None, 0):
-            raise RuntimeError("repeat_interleave output_size does not match repeats")
-        return repeats, 0
-    dense = contiguous_cast(repeats, dtype=torch.int64)
-    prefix = cumsum(dense, dim=0, dtype=torch.int64)
-    block = 256
-    grid = min(triton.cdiv(dense.numel(), block), 256)
-    meta = torch.empty(grid + 1, dtype=torch.int64, device=repeats.device)
-    with torch_device_fn.device(repeats.device):
-        _ascend_prefix_status[(grid,)](dense, prefix, meta, dense.numel(), BLOCK=block)
-    values = meta.cpu().tolist()
-    if any(status & 1 for status in values[:-1]):
-        raise RuntimeError("repeats must be non-negative")
-    if any(status & 2 for status in values[:-1]):
-        raise RuntimeError("repeat_interleave prefix overflow")
-    total = values[-1]
-    if output_size is not None and total != output_size:
-        raise RuntimeError("repeat_interleave output_size does not match repeats")
-    return prefix, total
-
-
 def _prefix(repeats, output_size):
     from flag_gems.ops.cumsum import cumsum
 
     repeats = _checked_counts(repeats, output_size)
-    if device.name == "npu":
-        return _ascend_checked_prefix(repeats, output_size)
     kunlun = device.vendor_name == "kunlunxin"
     gcu300 = device.name == "gcu" and not device.support_int64
     if not (kunlun or gcu300) and 0 < repeats.numel() <= 256:
+        # The Ascend short scan cannot lower a fused int32 load, cast
+        # and int64 cumsum. Materialize the same wide terms before launch.
+        if device.name == "npu" and repeats.dtype == torch.int32:
+            repeats = contiguous_cast(repeats, dtype=torch.int64)
         prefix = torch.empty(repeats.numel(), device=repeats.device, dtype=torch.int64)
         total = -1 if output_size is None else output_size
         with torch_device_fn.device(repeats.device):
@@ -651,27 +590,11 @@ def _needs_gather(inp):
 
 def _gather_values(inp):
     if not inp.is_complex():
-        return _resolve_repeat_neg(inp)
-    import flag_gems
-
-    if device.name == "npu":
-        # Rebind the physical storage without dispatching conj/neg on a
-        # strided complex view. Offsets and strides here are in complex units.
-        raw = torch.empty(0, dtype=inp.dtype, device=inp.device)
-        raw.set_(inp.untyped_storage(), inp.storage_offset(), inp.shape, inp.stride())
-        lanes = contiguous_cast(torch.view_as_real(raw))
-        if not (inp.is_neg() or inp.is_conj()):
-            return lanes
-        real = contiguous_cast(lanes.select(-1, 0))
-        imag = contiguous_cast(lanes.select(-1, 1))
-        if inp.is_neg():
-            real = resolve_neg(real._neg_view())
-        if inp.is_neg() != inp.is_conj():
-            imag = resolve_neg(imag._neg_view())
-        return flag_gems.stack((real, imag), dim=-1)
-
+        return resolve_neg(inp) if inp.is_neg() else inp
     if not (inp.is_conj() or inp.is_neg()):
         return torch.view_as_real(inp)
+
+    import flag_gems
 
     # The imaginary component follows the real one in interleaved storage.
     # Its sign also includes conjugation. Avoid inp.imag redispatching to
@@ -761,9 +684,7 @@ def _repeat_gather(inp, repeats, dim, output_size, prefix_fn=None, indices_fn=No
 
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
     logger.debug("GEMS REPEAT_INTERLEAVE_SELF_TENSOR")
-    # On Ascend, separate the prefix search from the indirect input load.
-    # BiSheng can abort when both are fused in the generic copy kernel.
-    if device.name == "npu" or _needs_gather(inp):
+    if _needs_gather(inp):
         return _repeat_gather(inp, repeats, dim, output_size)
     if (
         output_size is None
