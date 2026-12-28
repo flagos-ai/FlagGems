@@ -3167,7 +3167,9 @@ _FULL_CONFIG = (
         None,
         (
             (AUTOGRAD_BACKEND_DISPATCH_KEY,)
-            if scatter is _ops.scatter or vendor_name == "ascend"
+            if scatter is _ops.scatter
+            or vendor_name == "ascend"
+            or scatter.__module__.endswith("gcu300.ops.scatter")
             else ()
         ),
     ),
@@ -3180,6 +3182,7 @@ _FULL_CONFIG = (
         (
             (f"Autograd{backend_info.dispatch_key}",)
             if scatter_add.__module__ == "flag_gems.ops.scatter_add"
+            or scatter_add.__module__.endswith("gcu300.ops.scatter_add")
             else ()
         ),
     ),
