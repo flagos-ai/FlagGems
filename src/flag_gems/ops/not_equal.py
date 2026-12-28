@@ -19,7 +19,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.contiguous import contiguous
 from flag_gems.runtime import device as _runtime_device
 from flag_gems.utils import pointwise_dynamic
 
@@ -221,61 +220,20 @@ def _ne_scalar_kernel(
     o_ptr,
     other,
     n,
-    sx0,
-    sx1,
-    sx2,
-    sx3,
-    sx4,
-    sx5,
-    sx6,
-    sx7,
-    s0,
-    s1,
-    s2,
-    s3,
-    s4,
-    s5,
-    s6,
-    s7,
     BLOCK: tl.constexpr,
     CAST: tl.constexpr,
     USE_I64: tl.constexpr,
-    CONTIG: tl.constexpr,
 ):
     pid = tl.program_id(0)
     ncta = tl.num_programs(0)
     if USE_I64:
-        # Two separate loops: the loop bounds must keep one type per variable,
-        # the Ascend backend fails to compile a branch that reassigns them.
         lim = n.to(tl.int64)
         step = ncta.to(tl.int64) * BLOCK
         start0 = pid.to(tl.int64) * BLOCK
         for start in tl.range(start0, lim, step):
             offs = start + tl.arange(0, BLOCK)
             mask = offs < lim
-            if CONTIG:
-                xo = offs
-            else:
-                xo = _ne_scalar_off(
-                    offs,
-                    sx0,
-                    sx1,
-                    sx2,
-                    sx3,
-                    sx4,
-                    sx5,
-                    sx6,
-                    sx7,
-                    s0,
-                    s1,
-                    s2,
-                    s3,
-                    s4,
-                    s5,
-                    s6,
-                    s7,
-                )
-            x = tl.load(x_ptr + xo, mask=mask, other=0.0)
+            x = tl.load(x_ptr + offs, mask=mask, other=0.0)
             tl.store(o_ptr + offs, _ne_cmp(x, other, CAST), mask=mask)
     else:
         lim = n
@@ -284,64 +242,8 @@ def _ne_scalar_kernel(
         for start in tl.range(start0, lim, step):
             offs = start + tl.arange(0, BLOCK)
             mask = offs < lim
-            if CONTIG:
-                xo = offs
-            else:
-                xo = _ne_scalar_off(
-                    offs,
-                    sx0,
-                    sx1,
-                    sx2,
-                    sx3,
-                    sx4,
-                    sx5,
-                    sx6,
-                    sx7,
-                    s0,
-                    s1,
-                    s2,
-                    s3,
-                    s4,
-                    s5,
-                    s6,
-                    s7,
-                )
-            x = tl.load(x_ptr + xo, mask=mask, other=0.0)
+            x = tl.load(x_ptr + offs, mask=mask, other=0.0)
             tl.store(o_ptr + offs, _ne_cmp(x, other, CAST), mask=mask)
-
-
-@triton.jit
-def _ne_scalar_off(
-    offs, sx0, sx1, sx2, sx3, sx4, sx5, sx6, sx7, s0, s1, s2, s3, s4, s5, s6, s7
-):
-    # Decompose the flat row-major output offset into per-dim indices against
-    # the input strides, from the last dim first. The indices keep the type of
-    # ``offs``, int32 below 2**31 elements.
-    idx = offs
-    i7 = idx % s7
-    idx = idx // s7
-    ox = i7 * sx7
-    i6 = idx % s6
-    idx = idx // s6
-    ox += i6 * sx6
-    i5 = idx % s5
-    idx = idx // s5
-    ox += i5 * sx5
-    i4 = idx % s4
-    idx = idx // s4
-    ox += i4 * sx4
-    i3 = idx % s3
-    idx = idx // s3
-    ox += i3 * sx3
-    i2 = idx % s2
-    idx = idx // s2
-    ox += i2 * sx2
-    i1 = idx % s1
-    idx = idx // s1
-    ox += i1 * sx1
-    i0 = idx % s0
-    ox += i0 * sx0
-    return ox
 
 
 @triton.jit(do_not_specialize=["n"])
@@ -430,6 +332,70 @@ def _ne_strided_kernel(
         tl.store(o_ptr + offs, _ne_cmp(a, b, CAST), mask=mask)
 
 
+@triton.jit(do_not_specialize=["n", "other"])
+def _ne_strided_scalar_kernel(
+    x_ptr,
+    o_ptr,
+    other,
+    n,
+    sx0,
+    sx1,
+    sx2,
+    sx3,
+    sx4,
+    sx5,
+    sx6,
+    sx7,
+    s0,
+    s1,
+    s2,
+    s3,
+    s4,
+    s5,
+    s6,
+    s7,
+    BLOCK: tl.constexpr,
+    CAST: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    ncta = tl.num_programs(0)
+    step = ncta * BLOCK
+    start0 = pid * BLOCK
+    for start in tl.range(start0, n, step):
+        offs = start + tl.arange(0, BLOCK)
+        mask = offs < n
+        idx = offs
+        ox = tl.zeros((BLOCK,), dtype=tl.int32)
+
+        # Decompose from the LAST dim first, matching _ne_strided_kernel.
+        i7 = idx % s7
+        idx = idx // s7
+        ox += i7 * sx7
+        i6 = idx % s6
+        idx = idx // s6
+        ox += i6 * sx6
+        i5 = idx % s5
+        idx = idx // s5
+        ox += i5 * sx5
+        i4 = idx % s4
+        idx = idx // s4
+        ox += i4 * sx4
+        i3 = idx % s3
+        idx = idx // s3
+        ox += i3 * sx3
+        i2 = idx % s2
+        idx = idx // s2
+        ox += i2 * sx2
+        i1 = idx % s1
+        idx = idx // s1
+        ox += i1 * sx1
+        i0 = idx % s0
+        ox += i0 * sx0
+
+        x = tl.load(x_ptr + ox, mask=mask, other=0.0)
+        tl.store(o_ptr + offs, _ne_cmp(x, other, CAST), mask=mask)
+
+
 def _block_for(n):
     if n <= 4096:
         return 256
@@ -440,31 +406,6 @@ def _block_for(n):
 
 def _grid(n, block):
     return (min(triton.cdiv(n, block), _MAX_GRID),)
-
-
-def _without_leading_ones(t):
-    """Shape and strides of ``t`` without its leading dimensions of size 1."""
-    shape, strides = list(t.shape), list(t.stride())
-    while len(shape) > _MAX_RANK and shape[0] == 1:
-        shape.pop(0)
-        strides.pop(0)
-    return shape, strides
-
-
-def _strided_reach(t):
-    """Whether the strided kernel can address ``t``.
-
-    The kernel takes eight dimensions and accumulates in int32: the element
-    count, and the largest offset from the first element that the remaining
-    strides produce, must both stay below 2**31.
-    """
-    shape, strides = _without_leading_ones(t)
-    return (
-        len(shape) <= _MAX_RANK
-        and t.numel() <= _INT32_MAX
-        and sum((size - 1) * stride for size, stride in zip(shape, strides))
-        <= _INT32_MAX
-    )
 
 
 def _broadcast_strides(t, out_shape):
@@ -481,20 +422,19 @@ def _broadcast_strides(t, out_shape):
 
 
 def _run_scalar(t, s):
-    # The kernel reads a strided input through its strides. MetaX mcPyTorch
-    # host-to-device copies of 4-D tensors land in NHWC strides (non-contiguous);
-    # there the input keeps reaching the kernel as a dense buffer.
     if not t.is_contiguous():
-        if _runtime_device.vendor_name == "metax":
-            t = t.contiguous()
-        elif not _strided_reach(t):
-            # The strided kernel takes eight dimensions and addresses the input
-            # in int32: beyond that it is read from a dense buffer.
-            t = contiguous(t)
+        # MetaX mcPyTorch host-to-device copies of 4-D tensors land in NHWC
+        # strides (non-contiguous); the flat scalar kernel needs a dense buffer.
+        t = t.contiguous()
     n = t.numel()
     out = torch.empty(t.shape, dtype=torch.bool, device=t.device)
     if n == 0:
         return out
+    # The flat kernel reads storage offsets 0..n-1. A non-contiguous tensor's
+    # logical layout differs from its storage order, so materialise a
+    # C-contiguous copy first. The output keeps the original shape.
+    if not t.is_contiguous():
+        t = t.contiguous()
     if isinstance(s, bool):
         s = int(s)
     if isinstance(s, float):
@@ -509,28 +449,43 @@ def _run_scalar(t, s):
             cast = _DTYPE_CODE.get(t.dtype, 3)
         arg = int(s)
     block = _block_for(n)
-    contig = t.is_contiguous()
-    if contig:
-        sx = [0] * _MAX_RANK
-        shp = [1] * _MAX_RANK
-    else:
-        shape, strides = _without_leading_ones(t)
-        pad = _MAX_RANK - len(shape)
-        sx = [0] * pad + strides
-        shp = [1] * pad + shape
-    _ne_scalar_kernel[_grid(n, block)](
+    if t.is_contiguous():
+        _ne_scalar_kernel[_grid(n, block)](
+            t,
+            out,
+            arg,
+            n,
+            BLOCK=block,
+            CAST=cast,
+            USE_I64=n > _INT32_MAX,
+            num_warps=_num_warps_for(block),
+        )
+        return out
+    # A strided scalar operand must honour the input strides; the flat scalar
+    # kernel assumes contiguous storage and would read the wrong elements.
+    shape = list(t.shape)
+    strides = list(t.stride())
+    while len(shape) > _MAX_RANK and shape[0] == 1:
+        shape.pop(0)
+        strides.pop(0)
+    if len(shape) > _MAX_RANK:
+        raise NotImplementedError("not_equal: rank above 8 is not supported")
+    pad = _MAX_RANK - len(shape)
+    sa = [0] * pad + strides
+    shp = [1] * pad + shape
+    _ne_strided_scalar_kernel[_grid(n, block)](
         t,
         out,
         arg,
         n,
-        sx[0],
-        sx[1],
-        sx[2],
-        sx[3],
-        sx[4],
-        sx[5],
-        sx[6],
-        sx[7],
+        sa[0],
+        sa[1],
+        sa[2],
+        sa[3],
+        sa[4],
+        sa[5],
+        sa[6],
+        sa[7],
         shp[0],
         shp[1],
         shp[2],
@@ -541,8 +496,6 @@ def _run_scalar(t, s):
         shp[7],
         BLOCK=block,
         CAST=cast,
-        USE_I64=n > _INT32_MAX,
-        CONTIG=contig,
         num_warps=_num_warps_for(block),
     )
     return out
