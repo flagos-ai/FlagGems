@@ -30,6 +30,7 @@ OP_SPEC = {
     "dtypes": ["float16", "float32", "bfloat16"],
 }
 
+
 @dataclass
 class Case:
     args: tuple
