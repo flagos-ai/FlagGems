@@ -303,3 +303,13 @@ def test_linalg_eigvalsh_out_rejects_mismatched_dtype():
     out = torch.empty(4, dtype=torch.int32, device=DEVICE)
     with pytest.raises(RuntimeError, match="Expected out tensor to have dtype"):
         flag_gems.ops.linalg_eigvalsh_out(inp, out=out)
+
+
+@pytest.mark.linalg_eigvalsh
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="KLX Jacobi rotation")
+@pytest.mark.parametrize("scale", [1e-13, 8e18])
+def test_klx_eigvalsh_rotation_scale(scale):
+    matrix = torch.tensor([[0.0, scale], [scale, 0.0]], dtype=torch.float32)
+    actual = flag_gems.linalg_eigvalsh(matrix.to(DEVICE))
+    expected = torch.tensor([-scale, scale], dtype=matrix.dtype)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=2e-5, atol=0.0)

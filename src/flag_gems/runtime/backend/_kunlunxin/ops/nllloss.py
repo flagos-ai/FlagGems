@@ -1,4 +1,6 @@
 import logging
+import weakref
+from collections import OrderedDict
 
 import torch
 import triton
@@ -6,11 +8,140 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.kernel_utils import copy_tensor as _copy_tensor_elements
+from flag_gems.utils.kernel_utils import strided_offset as _strided_offset
 
 from .sum import sum as xpu_sum
-from .zero import zero_
 
 logger = logging.getLogger(__name__)
+
+
+def _nll_contiguous(x, shape=None):
+    """Return a contiguous copy of ``x`` without aten::clone/contiguous."""
+    if x is None:
+        return None
+    if shape is not None:
+        shape = tuple(shape)
+        if tuple(x.shape) == shape:
+            return x if x.is_contiguous() else _copy_tensor_elements(x)
+        if x.is_contiguous():
+            return x.view(shape)
+        return _copy_tensor_elements(x, shape=shape)
+    return x if x.is_contiguous() else _copy_tensor_elements(x)
+
+
+@triton.jit(do_not_specialize=["ignore_index"])
+def _nll2d_target_bounds_kernel(
+    tgt_ptr,
+    flags_ptr,
+    numel,
+    C,
+    ignore_index,
+    shape: tl.constexpr,
+    strides: tl.constexpr,
+    contiguous: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < numel
+    if contiguous:
+        tgt = tl.load(tgt_ptr + offs, mask=mask, other=0).to(tl.int64)
+    else:
+        tgt = tl.load(
+            tgt_ptr + _strided_offset(offs, shape, strides), mask=mask, other=0
+        ).to(tl.int64)
+    bad = mask & (tgt != ignore_index) & ((tgt < 0) | (tgt >= C))
+    tl.store(flags_ptr + pid, tl.sum(bad.to(tl.int32), 0))
+
+
+@triton.jit
+def _nll2d_target_bounds_reduce_kernel(
+    flags_ptr, valid_ptr, nprog, BLOCK: tl.constexpr
+):
+    lane = tl.arange(0, BLOCK)
+    total = tl.zeros([], dtype=tl.int32)
+    for start in range(0, nprog, BLOCK):
+        idx = start + lane
+        total += tl.sum(
+            tl.load(flags_ptr + idx, mask=idx < nprog, other=0).to(tl.int32), 0
+        )
+    tl.store(valid_ptr, (total == 0).to(tl.int32))
+
+
+_VALIDATED_TARGETS = OrderedDict()
+_VALIDATED_TARGETS_MAX = 8
+
+
+def _target_validation_key(target, C, ignore_index):
+    """Cache key for a passing bounds check, or ``None`` if uncacheable.
+
+    Reading the check result back with ``.item()`` synchronises the device
+    (measured 50-150us on this backend), which dominates this operator's
+    latency.  The bounds check depends only on the target contents plus ``C``
+    and ``ignore_index``, so a passing result is remembered while the same
+    tensor object is alive and its version counter is unchanged.  In-place
+    updates bump the version counter and views share it; inference tensors do
+    not track a version counter and are re-checked on every call.
+    """
+    try:
+        version = target._version
+    except Exception:
+        return None
+    return (
+        id(target),
+        version,
+        C,
+        ignore_index,
+        target.dtype,
+        tuple(target.shape),
+        tuple(target.stride()),
+        target.data_ptr(),
+        target.device,
+    )
+
+
+def _validate_nll2d_targets(inp, target, weight, ignore_index):
+    if target.dtype not in (torch.int64, torch.uint8):
+        raise RuntimeError("nll_loss2d expects an int64 or uint8 target")
+    if inp.device != target.device or (
+        weight is not None and weight.device != inp.device
+    ):
+        raise RuntimeError("input, target and weight must be on the same device")
+    count = target.numel()
+    if not count:
+        return
+    C = inp.shape[1]
+    key = _target_validation_key(target, C, ignore_index)
+    if key is not None:
+        entry = _VALIDATED_TARGETS.get(key)
+        if entry is not None and entry() is target:
+            _VALIDATED_TARGETS.move_to_end(key)
+            return
+    block = 1024
+    nprog = triton.cdiv(count, block)
+    flags = torch.empty((nprog,), dtype=torch.int32, device=target.device)
+    valid = torch.empty((), dtype=torch.int32, device=target.device)
+    with torch_device_fn.device(target.device):
+        _nll2d_target_bounds_kernel[(nprog,)](
+            target,
+            flags,
+            count,
+            C,
+            ignore_index,
+            tuple(target.shape),
+            tuple(target.stride()),
+            target.is_contiguous(),
+            block,
+        )
+        _nll2d_target_bounds_reduce_kernel[(1,)](flags, valid, nprog, 256)
+    if not valid.item():
+        raise IndexError("Target is out of bounds")
+    if key is not None:
+        _VALIDATED_TARGETS[key] = weakref.ref(target)
+        _VALIDATED_TARGETS.move_to_end(key)
+        while len(_VALIDATED_TARGETS) > _VALIDATED_TARGETS_MAX:
+            _VALIDATED_TARGETS.popitem(last=False)
 
 
 @libentry()
@@ -34,8 +165,7 @@ def nll_loss_forward_kernel(
     mask_n = offsets_n < N
 
     tgt = tl.load(tgt_ptr + offsets_n, mask=mask_n, other=0)
-    assert (tgt == ignore_index) or (tgt >= 0 and tgt < C), "Invalid target value"
-    ignore_mask = not (tgt == ignore_index) and mask_n
+    ignore_mask = (tgt != ignore_index) & mask_n
 
     if wgt_ptr is None:
         wgt_tgt = tl.where(ignore_mask, 1.0, 0.0)
@@ -257,8 +387,7 @@ def nll_loss2d_forward_kernel(
 
     tgt_ptrs = tgt_ptr + offset_n * D + offset_d
     tgt = tl.load(tgt_ptrs, mask=mask_block, other=0)
-    assert (tgt == ignore_index) or (tgt >= 0 and tgt < C), "Invalid target value"
-    ignore_mask = not (tgt == ignore_index) and mask_block
+    ignore_mask = (tgt != ignore_index) & mask_block
 
     if wgt_ptr is None:
         wgt_tgt = ignore_mask.to(tl.float32)
@@ -303,7 +432,6 @@ def nll_loss2d_forward_tiled_kernel(
     flat = rows * D + cols
 
     tgt = tl.load(tgt_ptr + flat)
-    assert (tgt == ignore_index) or (tgt >= 0 and tgt < C), "Invalid target value"
     ignore_mask = tgt != ignore_index
 
     if wgt_ptr is None:
@@ -370,7 +498,6 @@ def nll_loss2d_forward_flat_kernel(
     offset_nd = pid_nd * BLOCK_ND + tl.arange(0, BLOCK_ND)
 
     tgt = tl.load(tgt_ptr + offset_nd)
-    assert (tgt == ignore_index) or (tgt >= 0 and tgt < C), "Invalid target value"
     ignore_mask = tgt != ignore_index
 
     if wgt_ptr is None:
@@ -400,6 +527,82 @@ def _nll2d_flat_block(M):
         if block <= cap and M % block == 0:
             return block
     return None
+
+
+_NLL2D_WGT_REP_CAP = 32
+_NLL2D_WGT_REP_BUDGET = 262144
+_WEIGHT_REP_CACHE = OrderedDict()
+_WEIGHT_REP_CACHE_MAX = 4
+
+
+def _nll2d_weight_rep_factor(C):
+    """Number of weight copies used to fan out the weight gather.
+
+    A discrete gather whose lanes hit the same address serialises on this
+    backend (~4.5 ns per repeated lane), which made the weighted path up to
+    ~16x slower than the unweighted one when the target table is small.  Each
+    lane reads copy ``offset % REP`` of the weight vector instead, so lanes
+    with the same target still touch distinct addresses.  ``REP`` is a power
+    of two so the modulo stays a mask, and the replicated table is capped at
+    ~1 MiB (fp32).
+    """
+    rep = min(_NLL2D_WGT_REP_BUDGET // max(int(C), 1), _NLL2D_WGT_REP_CAP)
+    if rep < 2:
+        return 1
+    return 1 << (rep.bit_length() - 1)
+
+
+@libentry()
+@triton.jit
+def _nll2d_wgt_replicate_kernel(wgt_ptr, out_ptr, C, BLOCK: tl.constexpr):
+    pid_c = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    off = pid_c * BLOCK + tl.arange(0, BLOCK)
+    mask = off < C
+    v = tl.load(wgt_ptr + off, mask=mask)
+    tl.store(out_ptr + pid_k * C + off, v, mask=mask)
+
+
+def _nll2d_replicated_weight(weight, rep):
+    """Tile ``weight`` ``rep`` times, memoised for an unchanged weight tensor.
+
+    Replicating the table costs one small device copy, so the result is kept
+    while the same tensor object is alive and its version counter is
+    unchanged (same contract as the target-validation cache: in-place updates
+    bump the counter and views share it; inference tensors are rebuilt).
+    """
+    C = weight.numel()
+    key = None
+    try:
+        key = (
+            id(weight),
+            weight._version,
+            rep,
+            weight.dtype,
+            weight.device,
+            weight.data_ptr(),
+        )
+    except Exception:
+        key = None
+    if key is not None:
+        entry = _WEIGHT_REP_CACHE.get(key)
+        if entry is not None:
+            if entry[0]() is weight:
+                _WEIGHT_REP_CACHE.move_to_end(key)
+                return entry[1]
+            del _WEIGHT_REP_CACHE[key]
+    table = torch.empty((rep * C,), dtype=weight.dtype, device=weight.device)
+    block = 1024
+    with torch_device_fn.device(weight.device):
+        _nll2d_wgt_replicate_kernel[(triton.cdiv(C, block), rep)](
+            weight, table, C, block
+        )
+    if key is not None:
+        _WEIGHT_REP_CACHE[key] = (weakref.ref(weight), table)
+        _WEIGHT_REP_CACHE.move_to_end(key)
+        while len(_WEIGHT_REP_CACHE) > _WEIGHT_REP_CACHE_MAX:
+            _WEIGHT_REP_CACHE.popitem(last=False)
+    return table
 
 
 def _nll2d_block_d(D):
@@ -470,7 +673,7 @@ def nll_loss2d_backward_kernel(
 
     tgt_ptrs = tgt_ptr + offset_n * D + offset_d
     tgt = tl.load(tgt_ptrs, mask=mask_block, other=0)
-    ignore_mask = not (tgt == ignore_index) and mask_block
+    ignore_mask = (tgt != ignore_index) & mask_block
 
     if wgt_ptr is None:
         wgt_tgt = ignore_mask.to(tl.float32)
@@ -661,18 +864,24 @@ def _nll2d_fwd_plain_flat_kernel(
     reduction: tl.constexpr,
     D: tl.constexpr,
     BLOCK_ND: tl.constexpr,
+    REP: tl.constexpr = 1,
 ):
     pid_nd = tl.program_id(0)
     offset_nd = pid_nd * BLOCK_ND + tl.arange(0, BLOCK_ND)
 
     tgt = tl.load(tgt_ptr + offset_nd)
-    assert (tgt == ignore_index) or (tgt >= 0 and tgt < C), "Invalid target value"
     ignore_mask = tgt != ignore_index
 
     if wgt_ptr is None:
         wgt_tgt = tl.where(ignore_mask, 1.0, 0.0)
     else:
+        if REP > 1:
+            # Spread lanes across `REP` copies of the small weight vector: a
+            # gather whose lanes share one address serialises per lane on this
+            # backend, and the copies keep the addresses distinct.
+            wgt_ptr = wgt_ptr + (offset_nd % REP) * C
         wgt_tgt = tl.load(wgt_ptr + tgt, mask=ignore_mask, other=0).to(tl.float32)
+        wgt_tgt = tl.where(ignore_mask, wgt_tgt, 0.0)
 
     offset_d = offset_nd % D
     offset_n = offset_nd // D
@@ -921,6 +1130,7 @@ def nll_loss_backward(
 def _nll_loss2d_forward_raw(self, target, weight=None, reduction=1, ignore_index=-100):
     logger.debug("GEMS_KUNLUNXIN NLL_LOSS2D_FWD")
     assert self.ndim >= 3, "Invalid input ndim"
+    _validate_nll2d_targets(self, target, weight, ignore_index)
 
     if self.numel() == 0:
         if reduction == 0:
@@ -937,9 +1147,9 @@ def _nll_loss2d_forward_raw(self, target, weight=None, reduction=1, ignore_index
     assert target.numel() == N * D, "Invalid target size"
 
     target_orig_shape = target.shape
-    self_flat = self.reshape(N, C, D).contiguous()
-    target_flat = target.reshape(N, D).contiguous()
-    weight = None if weight is None else weight.contiguous()
+    self_flat = _nll_contiguous(self, shape=(N, C, D))
+    target_flat = _nll_contiguous(target, shape=(N, D))
+    weight = _nll_contiguous(weight)
 
     out = torch.empty((N, D), dtype=self.dtype, device=self.device)
     exact = _nll2d_exact_tiles(N * D) if reduction != 0 else None
@@ -951,10 +1161,16 @@ def _nll_loss2d_forward_raw(self, target, weight=None, reduction=1, ignore_index
     flat_block = _nll2d_flat_block(N * D)
     with torch_device_fn.device(self.device):
         if flat_block is not None:
+            wgt_rep = 1
+            wgt_table = weight
+            if weight is not None:
+                wgt_rep = _nll2d_weight_rep_factor(C)
+                if wgt_rep > 1:
+                    wgt_table = _nll2d_replicated_weight(weight, wgt_rep)
             _nll2d_fwd_plain_flat_kernel[((N * D) // flat_block, 1, 1)](
                 self_flat,
                 target_flat,
-                weight,
+                wgt_table,
                 out,
                 ignore_weight_tgt,
                 ignore_index,
@@ -963,6 +1179,7 @@ def _nll_loss2d_forward_raw(self, target, weight=None, reduction=1, ignore_index
                 D,
                 flat_block,
                 is_use_mask_zero=True,
+                REP=wgt_rep,
             )
         elif block_d is None:
             grid = lambda meta: (triton.cdiv(N * D, meta["BLOCK_ND"]),)
@@ -1046,28 +1263,16 @@ def _nll_loss2d_forward_raw(self, target, weight=None, reduction=1, ignore_index
             else None
         )
         total_out = xpu_sum(out, dtype=acc_dtype)
-        if weight is None and not (0 <= ignore_index < C):
-            exact_count = float(N * D)
-            output = (total_out / exact_count).to(self.dtype)
-            count_value = (
-                exact_count
-                if exact_count <= torch.finfo(self.dtype).max
-                else float("inf")
+        total_weight_acc = xpu_sum(ignore_weight_tgt, dtype=acc_dtype)
+        output = torch.empty([], dtype=self.dtype, device=self.device)
+        total_weight = torch.empty([], dtype=self.dtype, device=self.device)
+        with torch_device_fn.device(self.device):
+            nll_loss_scalar_mean_kernel[(1, 1, 1)](
+                total_out,
+                total_weight_acc,
+                output,
+                total_weight,
             )
-            total_weight = torch.full(
-                [], count_value, dtype=self.dtype, device=self.device
-            )
-        else:
-            total_weight_acc = xpu_sum(ignore_weight_tgt, dtype=acc_dtype)
-            output = torch.empty([], dtype=self.dtype, device=self.device)
-            total_weight = torch.empty([], dtype=self.dtype, device=self.device)
-            with torch_device_fn.device(self.device):
-                nll_loss_scalar_mean_kernel[(1, 1, 1)](
-                    total_out,
-                    total_weight_acc,
-                    output,
-                    total_weight,
-                )
     else:
         total_out = xpu_sum(out)
         output = total_out.to(self.dtype)
@@ -1084,20 +1289,23 @@ class _NllLoss2dForwardFunction(torch.autograd.Function):
         output, total_weight = _nll_loss2d_forward_raw(
             inp, target, weight, reduction, ignore_index
         )
-        ctx.save_for_backward(inp, target, total_weight)
-        ctx.weight = weight
+        ctx.mark_non_differentiable(total_weight)
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(inp, target, total_weight, weight)
         ctx.reduction = reduction
         ctx.ignore_index = ignore_index
         return output, total_weight
 
     @staticmethod
     def backward(ctx, grad_output, grad_total_weight):
-        inp, target, total_weight = ctx.saved_tensors
+        if grad_output is None:
+            return (None,) * 5
+        inp, target, total_weight, weight = ctx.saved_tensors
         grad_input = nll_loss2d_backward(
             grad_output,
             inp,
             target,
-            weight=ctx.weight,
+            weight=weight,
             reduction=ctx.reduction,
             ignore_index=ctx.ignore_index,
             total_weight=total_weight,
@@ -1107,8 +1315,6 @@ class _NllLoss2dForwardFunction(torch.autograd.Function):
 
 def nll_loss2d_forward(self, target, weight=None, reduction=1, ignore_index=-100):
     logger.debug("GEMS_KUNLUNXIN NLL_LOSS2D_FWD")
-    if self.numel() == 0:
-        return _nll_loss2d_forward_raw(self, target, weight, reduction, ignore_index)
     return _NllLoss2dForwardFunction.apply(
         self, target, weight, reduction, ignore_index
     )
@@ -1125,16 +1331,23 @@ def nll_loss2d_backward(
 ):
     logger.debug("GEMS_KUNLUNXIN NLL_LOSS2D_BWD")
     if self.numel() == 0:
-        return torch.empty_like(self)
+        return torch.empty(self.shape, dtype=self.dtype, device=self.device)
     N, C = self.shape[0], self.shape[1]
     D = self.numel() // (N * C)
 
-    grad_output = grad_output.contiguous()
-    target_flat = target.reshape(N, D).contiguous()
-    weight = None if weight is None else weight.contiguous()
+    grad_output = _nll_contiguous(grad_output, shape=(N, D) if reduction == 0 else None)
+    target_flat = _nll_contiguous(target, shape=(N, D))
+    weight = _nll_contiguous(weight)
 
-    grad_input = torch.empty_like(self).contiguous()
-    zero_(grad_input)
+    grad_input = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+    n_elems = grad_input.numel()
+    fill_block = (
+        _NLL_BWD_FILL_BLOCK if n_elems > _NLL_BWD_FILL_BLOCK else _NLL_BWD_FILL_SMALL
+    )
+    with torch_device_fn.device(self.device):
+        nll_loss_zero_kernel[(triton.cdiv(n_elems, fill_block),)](
+            grad_input, n_elems, fill_block
+        )
 
     flat_block = _nll2d_bwd_flat_block(N * D)
     with torch_device_fn.device(self.device):
@@ -1143,7 +1356,7 @@ def nll_loss2d_backward(
                 grad_output,
                 target_flat,
                 weight,
-                grad_input.reshape(N, C, D),
+                grad_input,
                 ignore_index,
                 total_weight,
                 C,
@@ -1157,7 +1370,7 @@ def nll_loss2d_backward(
                 grad_output,
                 target_flat,
                 weight,
-                grad_input.reshape(N, C, D),
+                grad_input,
                 ignore_index,
                 total_weight,
                 N,

@@ -84,9 +84,11 @@ _SUPPORTS_FP8 = tu.fp8_is_supported()
 # resolves the range symbols against the dtype it is handed, so a ("min", "0") range is
 # the fp8 interval (float8_e4m3fn: -448..0) and no fp32 extrema are reinterpreted after
 # the fact. fp8 keeps every dtype and every required range here.
-_FP8_DTYPES = []
-if _SUPPORTS_FP8:
-    _FP8_DTYPES = [torch.float8_e4m3fn, torch.float8_e5m2]
+_FP8_DTYPES = [
+    dtype
+    for dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+    if tu.fp8_dtype_is_supported(dtype)
+]
 
 # Differentiability, probed on this backend: this operator registers no derivative.
 # out.requires_grad follows grad.requires_grad, but
@@ -927,3 +929,8 @@ def test_sparse_sum_backward_dispatch():
     assert res_out is o
     assert torch.equal(res._indices().cpu(), ref._indices().cpu())
     assert torch.equal(res_out._values().cpu(), ref._values().cpu())
+
+
+if flag_gems.vendor_name == "enflame":
+    # tools/run_tests.py resolves the leading-underscore operator id to this marker name.
+    pytestmark = [pytest.mark.underscore_sparse_sum_backward]

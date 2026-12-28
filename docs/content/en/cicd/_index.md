@@ -31,6 +31,7 @@ what runs on a schedule, and what runs on release.
 - [Scheduled and on-demand testing](scheduled.md) — daily full-suite tests,
   coverage reporting, multi-vendor QA acceptance testing, and the manually
   dispatched tools (`random-test.yaml`, `probe-node.yaml`, `review-stats.yaml`)
+- [PR patrol](pr-patrol.md) — daily PR classification, CI approval, and the triage dashboard
 - [Release and sync](release-sync.md) — building/publishing wheels and
   distribution package verification, publishing the docs site, and mirroring
   the repository to other remotes

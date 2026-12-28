@@ -157,6 +157,7 @@ from .arctan2_ import arctan2_
 from .arctan_ import arctan_
 from .arctanh import arctanh
 from .arctanh_out import arctanh_out
+from .argmax import argmax
 from .argmin import argmin
 from .argsort import argsort
 from .atan2 import atan2
@@ -182,7 +183,10 @@ from .conv_transpose1d import (  # noqa: F401
 )
 from .conv_transpose2d import conv_transpose2d
 from .convolution_backward import convolution_backward, convolution_backward_out
-from .convolution_overrideable import convolution_overrideable
+from .convolution_overrideable import (
+    convolution_overrideable,
+    convolution_overrideable_out,
+)
 from .copy import copy_
 from .cudnn_convolution import cudnn_convolution
 from .cummaxmin_backward import cummaxmin_backward
@@ -212,7 +216,9 @@ from .geometric import geometric, geometric_
 from .greater_ import greater_
 from .grid_sampler_3d import grid_sampler_3d
 from .grid_sampler_3d_backward import grid_sampler_3d_backward
+from .hardsigmoid_backward import hardsigmoid_backward
 from .hardtanh_backward import hardtanh_backward
+from .hash_tensor import hash_tensor
 from .histc import histc
 from .hspmm import hspmm
 from .igamma import igamma
@@ -239,6 +245,7 @@ from .linalg_inv_ex import linalg_inv_ex
 from .linalg_ldl_factor_ex import ldl_factor_ex
 from .linalg_ldl_solve import linalg_ldl_solve
 from .linalg_multi_dot import linalg_multi_dot
+from .linalg_multi_dot_out import linalg_multi_dot_out
 from .linalg_tensorinv import linalg_tensorinv
 from .log import log
 from .log2_ import log2_
@@ -252,6 +259,7 @@ from .log_softmax import (
 )
 from .logdet import logdet
 from .lstm import lstm
+from .masked_scatter import masked_scatter, masked_scatter_
 from .max import max, max_dim
 from .max_pool2d_with_indices_backward import max_pool2d_with_indices_backward
 from .median import median, median_dim, median_dim_values, median_out
@@ -259,18 +267,21 @@ from .min import min, min_dim
 from .mish import mish
 from .mish_ import mish_
 from .mode import mode
+from .msort_out import msort_out
 from .mul import mul, mul_
 from .multiply_ import multiply_
 from .mvlgamma import mvlgamma
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
-from .new_zeros import new_zeros
+from .new_zeros import new_zeros, new_zeros_out
 from .nll_loss2d import nll_loss2d
+from .nonzero import nonzero
 from .nonzero_numpy import nonzero_numpy
 from .norm import norm, norm_scalar, norm_scalaropt_dim
 from .normal import normal_
 from .one_hot import one_hot
 from .ones import ones
 from .ones_like import ones_like
+from .orgqr import orgqr
 from .ormqr import ormqr
 from .pad import constant_pad_nd, pad
 from .permute_copy import permute_copy
@@ -314,6 +325,7 @@ from .special_chebyshev_polynomial_w import special_chebyshev_polynomial_w
 from .special_erfcx import special_erfcx
 from .special_gammainc import special_gammainc
 from .special_hermite_polynomial_h import special_hermite_polynomial_h
+from .special_i1e_out import special_i1e_out
 from .special_legendre_polynomial_p import special_legendre_polynomial_p
 from .special_modified_bessel_k0 import special_modified_bessel_k0
 from .special_modified_bessel_k0_out import special_modified_bessel_k0_out
@@ -323,10 +335,11 @@ from .special_round import special_round
 from .special_round_out import special_round_out
 from .square_ import square_
 from .tile import tile
+from .topk import topk
 from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .true_divide import true_divide
-from .true_divide_ import true_divide_
+from .true_divide_ import true_divide_, true_divide_tensor_
 from .trunc import trunc, trunc_
 from .uniform import uniform
 from .unique import _unique2
@@ -339,6 +352,7 @@ from .upsample_nearest3d_backward_grad_input import (
 from .upsample_trilinear3d_backward import upsample_trilinear3d_backward
 from .vander import vander
 from .var import var, var_correction, var_dim
+from .view_as_real_copy import view_as_real_copy
 from .weight_int8pack_mm import weight_int8pack_mm
 from .weight_norm_interface_backward import weight_norm_interface_backward
 from .zeros import zero_, zeros
@@ -493,6 +507,7 @@ __all__ = [
     "arctan_",
     "arctanh",
     "arctanh_out",
+    "argmax",
     "argmin",
     "argsort",
     "atan2",
@@ -518,6 +533,7 @@ __all__ = [
     "convolution_backward",
     "convolution_backward_out",
     "convolution_overrideable",
+    "convolution_overrideable_out",
     "copy_",
     "cudnn_convolution",
     "cummaxmin_backward",
@@ -551,7 +567,9 @@ __all__ = [
     "greater_",
     "grid_sampler_3d",
     "grid_sampler_3d_backward",
+    "hardsigmoid_backward",
     "hardtanh_backward",
+    "hash_tensor",
     "histc",
     "hspmm",
     "igamma",
@@ -584,6 +602,7 @@ __all__ = [
     "linalg_inv_ex",
     "linalg_ldl_solve",
     "linalg_multi_dot",
+    "linalg_multi_dot_out",
     "linalg_tensorinv",
     "log",
     "log10",
@@ -597,6 +616,8 @@ __all__ = [
     "log_softmax_out",
     "logdet",
     "lstm",
+    "masked_scatter",
+    "masked_scatter_",
     "max",
     "max_dim",
     "max_pool2d_with_indices_backward",
@@ -609,6 +630,7 @@ __all__ = [
     "mish",
     "mish_",
     "mode",
+    "msort_out",
     "mul",
     "mul_",
     "multiply_",
@@ -619,7 +641,9 @@ __all__ = [
     "nanmedian_out",
     "native_layer_norm",
     "new_zeros",
+    "new_zeros_out",
     "nll_loss2d",
+    "nonzero",
     "nonzero_numpy",
     "norm",
     "norm_scalar",
@@ -628,6 +652,7 @@ __all__ = [
     "one_hot",
     "ones",
     "ones_like",
+    "orgqr",
     "ormqr",
     "pad",
     "permute_copy",
@@ -673,6 +698,7 @@ __all__ = [
     "special_erfcx",
     "special_gammainc",
     "special_hermite_polynomial_h",
+    "special_i1e_out",
     "special_legendre_polynomial_p",
     "special_modified_bessel_k0",
     "special_modified_bessel_k0_out",
@@ -682,12 +708,14 @@ __all__ = [
     "special_round_out",
     "square_",
     "tile",
+    "topk",
     "topk_w8a16_fp8",
     "triangular_solve",
     "triangular_solve_out",
     "true_divide",
     "true_divide_",
     "true_divide_out",
+    "true_divide_tensor_",
     "trunc",
     "trunc_",
     "uniform",
@@ -700,6 +728,7 @@ __all__ = [
     "var",
     "var_correction",
     "var_dim",
+    "view_as_real_copy",
     "weight_int8pack_mm",
     "weight_norm_interface_backward",
     "zero_",
@@ -802,10 +831,15 @@ if get_device_capability(current_device())[0] >= 3:
         )
 
 if _HAS_TENSOR_DESCRIPTOR and get_device_capability(current_device()) >= (3, 1):
+    from .bmm_w8a8 import bmm_w8a8  # noqa: F401
     from .bmm_w8a8_fp8 import bmm_w8a8_fp8  # noqa: F401
-    from .mm_w8a8_fp8 import mm_w8a8_fp8, mm_w8a8_fp8_out  # noqa: F401
+    from .mm_w8a8_fp8 import _HAS_WS, mm_w8a8_fp8, mm_w8a8_fp8_out  # noqa: F401
 
-    __all__.extend(["bmm_w8a8_fp8", "mm_w8a8_fp8", "mm_w8a8_fp8_out"])
+    __all__.extend(["bmm_w8a8", "bmm_w8a8_fp8", "mm_w8a8_fp8", "mm_w8a8_fp8_out"])
+    if _HAS_WS:
+        from .grouped_gemm_w8a8_fp8 import grouped_gemm_w8a8_fp8  # noqa: F401
+
+        __all__.append("grouped_gemm_w8a8_fp8")
 
 
 if _HAS_TENSOR_DESCRIPTOR:

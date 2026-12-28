@@ -102,23 +102,30 @@ def _generate_source(n):
                     (f"app{pre}", f"a{p}_{p}"),
                     (f"aqq{pre}", f"a{q}_{q}"),
                     (f"apq{pre}", f"a{p}_{q}"),
-                    (f"d1{pre}", f"aqq{pre} - app{pre}"),
+                    # Normalize only the rotation. Matrix updates retain the original scale.
+                    (
+                        f"scale{pre}",
+                        f"tl.maximum(tl.abs(apq{pre}), tl.maximum(tl.abs(app{pre}), tl.abs(aqq{pre})))",
+                    ),
+                    (f"safe{pre}", f"tl.where(scale{pre} > 0.0, scale{pre}, 1.0)"),
+                    (f"off{pre}", f"apq{pre} / safe{pre}"),
+                    (f"d1{pre}", f"aqq{pre} / safe{pre} - app{pre} / safe{pre}"),
                     (
                         f"rr{pre}",
-                        f"tl.sqrt(d1{pre} * d1{pre} + 4.0 * apq{pre} * apq{pre})",
+                        f"tl.sqrt(d1{pre} * d1{pre} + 4.0 * off{pre} * off{pre})",
                     ),
                     (f"qv{pre}", f"tl.abs(d1{pre}) + rr{pre}"),
                     (f"den{pre}", f"2.0 * rr{pre} * qv{pre}"),
                     (
                         f"act{pre}",
-                        f"(tl.abs(apq{pre}) > 1e-12) & (den{pre} > 1e-30)",
+                        f"(tl.abs(off{pre}) > 1e-12) & (den{pre} > 1e-30)",
                     ),
                     (f"iw{pre}", f"tl.rsqrt(tl.where(act{pre}, den{pre}, 1.0))"),
                     (f"c{pre}", f"tl.where(act{pre}, qv{pre} * iw{pre}, 1.0)"),
                     (
                         f"s{pre}",
                         f"tl.where(act{pre}, tl.where(d1{pre} >= 0.0, "
-                        f"2.0 * apq{pre} * iw{pre}, -2.0 * apq{pre} * iw{pre}), 0.0)",
+                        f"2.0 * off{pre} * iw{pre}, -2.0 * off{pre} * iw{pre}), 0.0)",
                     ),
                     (f"c2{pre}", f"c{pre} * c{pre}"),
                     (f"s2{pre}", f"s{pre} * s{pre}"),

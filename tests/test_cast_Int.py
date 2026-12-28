@@ -38,7 +38,7 @@ TARGET = torch.int32
 
 def make_input(shape, dtype):
     if dtype.is_floating_point:
-        return torch.randn(shape, device=flag_gems.device, dtype=dtype)
+        return utils.randn(shape, device=flag_gems.device, dtype=dtype)
     return torch.randint(-512, 512, shape, device=flag_gems.device).to(dtype)
 
 
@@ -97,7 +97,7 @@ def test_cast_Int_dense_extra(dtype, layout):
             "(torch_gcu to(int32)/copy_ Check failed); native reference is "
             "unavailable, so --ref cpu cannot avoid it"
         )
-    x = torch.randn((3, 4, 5), device=flag_gems.device, dtype=dtype)
+    x = utils.randn((3, 4, 5), device=flag_gems.device, dtype=dtype)
     if layout == "transpose":
         x = x.transpose(0, 2)
     elif layout == "slice":
