@@ -118,6 +118,7 @@ class MoeAlignBlockSizeFastPathBenchmark(base.GenericBenchmark):
         return []
 
 
+@pytest.mark.moe_align_block_size
 @pytest.mark.moe_align_block_size_triton
 @pytest.mark.skipif(not HAS_VLLM, reason="vllm not installed")
 @pytest.mark.skipif(
@@ -139,6 +140,7 @@ def test_moe_align_block_size_triton():
     bench.run()
 
 
+@pytest.mark.moe_align_block_size
 @pytest.mark.moe_align_block_size_triton
 def test_moe_align_block_size_fast_paths():
     bench = MoeAlignBlockSizeFastPathBenchmark(

@@ -33,6 +33,14 @@ class SlowConvTranspose3DBackwardBenchmark(base.GenericBenchmark):
 
 
 @pytest.mark.slow_conv_transpose3d_backward
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "enflame topsaten has no transposed conv backward kernel "
+        "(TOPSATEN_STATUS_NOT_SUPPORT); the native autograd baseline "
+        "aborts (SIGABRT) and cannot be timed"
+    ),
+)
 def test_slow_conv_transpose3d_backward():
     bench = SlowConvTranspose3DBackwardBenchmark(
         op_name="slow_conv_transpose3d_backward",

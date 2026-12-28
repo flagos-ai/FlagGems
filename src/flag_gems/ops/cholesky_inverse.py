@@ -100,10 +100,12 @@ def _fused_kernel(
     for i in tl.static_range(K):
         for j in tl.static_range(K):
             acc = tl.zeros((16, 16), dtype=dt)
-            for k in tl.static_range(max(i, j), K):
-                acc = acc + tl.dot(
-                    tl.trans(X[i * K + k]), X[j * K + k], input_precision="ieee"
-                )
+            # Ascend lowers max(i, j) to a tensor, not a static range bound.
+            for k in tl.static_range(K):
+                if k >= i and k >= j:
+                    acc = acc + tl.dot(
+                        tl.trans(X[i * K + k]), X[j * K + k], input_precision="ieee"
+                    )
             rows = i * 16 + r
             cols = j * 16 + r
             tl.store(
