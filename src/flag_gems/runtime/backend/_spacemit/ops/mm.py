@@ -24,6 +24,7 @@ from triton.language.extra.smt_rvisa import index, mem
 
 from flag_gems import runtime
 from flag_gems.utils import libentry, libtuner
+from flag_gems.utils.gemm_contract import matrix_contract
 
 from ..utils.config_pre_hook import prepare_tuned_configs
 
@@ -709,6 +710,7 @@ def _materialize_mm_inputs(a, b):
     return a, b
 
 
+@matrix_contract(2)
 def mm(a, b):
     logger.debug("GEMS_SPACEMIT MM")
     M, K, N = _check_mm_inputs(a, b)
@@ -755,6 +757,7 @@ def mm(a, b):
     raise RuntimeError("SpacemiT mm shape exceeds the supported grid")
 
 
+@matrix_contract(2, out=True, contiguous_out=True)
 def mm_out(a, b, *, out):
     logger.debug("GEMS_SPACEMIT MM_OUT")
     M, K, N = _check_mm_inputs(a, b)

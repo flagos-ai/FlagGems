@@ -404,3 +404,343 @@ def test_metax_silu_large_noncontiguous_uses_generic_fallback(monkeypatch):
     assert not inp.is_contiguous()
     assert inp.numel() == 1 << 24
     assert routes == ["generic"]
+
+
+_MISSING_REGISTRAR = object()
+
+GENERIC_SILU = pytest.mark.skipif(
+    flag_gems.silu is not flag_gems.ops.silu,
+    reason="requires the generic silu implementation",
+)
+
+INDUCTOR_BACKEND = pytest.param(
+    "inductor",
+    marks=pytest.mark.skipif(
+        flag_gems.vendor_name != "nvidia",
+        reason="Inductor integration regression is tested on NVIDIA",
+    ),
+)
+
+
+@pytest.fixture
+def silu_registration(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensor
+
+    def forbid_pointer(self):
+        raise AssertionError("silu tracing must not access FakeTensor.data_ptr()")
+
+    monkeypatch.setattr(FakeTensor, "data_ptr", forbid_pointer)
+    previous = getattr(flag_gems, "current_work_registrar", _MISSING_REGISTRAR)
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["silu"])
+        yield
+    finally:
+        lib._destroy()
+        if previous is _MISSING_REGISTRAR:
+            if hasattr(flag_gems, "current_work_registrar"):
+                delattr(flag_gems, "current_work_registrar")
+        else:
+            flag_gems.current_work_registrar = previous
+
+
+def _forbid_silu_launch(monkeypatch):
+    module = importlib.import_module("flag_gems.ops.silu")
+
+    def forbid_launch(*args, **kwargs):
+        raise AssertionError("abstract silu must not launch device code")
+
+    monkeypatch.setattr(module, "silu_forward", forbid_launch)
+    monkeypatch.setattr(module, "_silu_pointwise_silu_backward", forbid_launch)
+
+
+@pytest.mark.silu
+@pytest.mark.silu_backward
+@GENERIC_SILU
+@pytest.mark.parametrize("shape", [(), (0,), (3, 5)])
+@pytest.mark.parametrize("mode", ["grad", "grad_requires_grad", "no_grad", "inference"])
+def test_silu_fake_tensor_dispatch(silu_registration, monkeypatch, shape, mode, caplog):
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode, is_fake
+
+    _forbid_silu_launch(monkeypatch)
+    requires_grad = mode == "grad_requires_grad"
+    if mode == "no_grad":
+        grad_ctx = torch.no_grad()
+    elif mode == "inference":
+        grad_ctx = torch.inference_mode()
+    else:
+        grad_ctx = torch.enable_grad()
+    with FakeTensorMode() as fake_mode:
+        x = fake_mode.from_tensor(
+            torch.empty(shape, device=flag_gems.device, requires_grad=requires_grad)
+        )
+        with (
+            grad_ctx,
+            caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.silu)),
+        ):
+            out = torch.nn.functional.silu(x)
+            if requires_grad:
+                (grad,) = torch.autograd.grad(out, x, torch.ones_like(out))
+            if mode == "inference":
+                # inference_mode bypasses the Autograd key, so also exercise
+                # the direct wrapper that owns the tracing guard.
+                direct_out = flag_gems.silu(x)
+    assert isinstance(out, FakeTensor)
+    assert is_fake(out)
+    assert out.shape == x.shape
+    assert out.stride() == x.stride()
+    assert out.dtype == x.dtype
+    assert out.device == x.device
+    if requires_grad:
+        assert is_fake(grad)
+        assert grad.shape == x.shape
+        assert grad.dtype == x.dtype
+        assert grad.device == x.device
+    if mode == "inference":
+        assert isinstance(direct_out, FakeTensor)
+        assert direct_out.shape == x.shape
+        assert direct_out.dtype == x.dtype
+    assert f"{utils.gems_log_prefix(flag_gems.silu)} SILU" in caplog.text
+
+
+@pytest.mark.silu
+@GENERIC_SILU
+def test_silu_fake_dynamic_shape(silu_registration, monkeypatch, caplog):
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+
+    _forbid_silu_launch(monkeypatch)
+    with FakeTensorMode():
+        x = torch.empty((4, 8), device=flag_gems.device)
+        torch._dynamo.mark_dynamic(x, 0)
+        with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.silu)):
+            out = torch.nn.functional.silu(x)
+    assert isinstance(out, FakeTensor)
+    assert out.shape == x.shape
+    assert out.dtype == x.dtype
+    assert out.device == x.device
+    assert f"{utils.gems_log_prefix(flag_gems.silu)} SILU" in caplog.text
+
+
+@pytest.mark.silu
+@GENERIC_SILU
+def test_silu_functional_fake_tensor(silu_registration, monkeypatch, caplog):
+    from torch._subclasses.fake_tensor import FakeTensorMode, is_fake
+    from torch._subclasses.functional_tensor import (
+        FunctionalTensor,
+        FunctionalTensorMode,
+    )
+
+    _forbid_silu_launch(monkeypatch)
+    with FakeTensorMode(), FunctionalTensorMode():
+        x = torch.empty((4, 8), device=flag_gems.device)
+        assert isinstance(x, FunctionalTensor)
+        with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.silu)):
+            out = torch.nn.functional.silu(x)
+    assert is_fake(out)
+    assert out.shape == x.shape
+    assert out.dtype == x.dtype
+    assert out.device == x.device
+    assert f"{utils.gems_log_prefix(flag_gems.silu)} SILU" in caplog.text
+
+
+@pytest.mark.silu
+@GENERIC_SILU
+@pytest.mark.parametrize("shape", [(), (0,), (3, 5)])
+def test_silu_meta_tensor(silu_registration, shape, caplog):
+    x = torch.empty(shape, device="meta")
+    aten_out = torch.nn.functional.silu(x)
+    assert aten_out.is_meta
+    assert aten_out.shape == x.shape
+    assert aten_out.dtype == x.dtype
+    assert aten_out.device == x.device
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.silu)):
+        direct_out = flag_gems.silu(x)
+    assert direct_out.is_meta
+    assert direct_out.shape == x.shape
+    assert direct_out.dtype == x.dtype
+    assert direct_out.device == x.device
+    assert f"{utils.gems_log_prefix(flag_gems.silu)} SILU" in caplog.text
+
+
+def _track_silu_triton(monkeypatch):
+    module = importlib.import_module("flag_gems.ops.silu")
+    calls = {"forward": 0, "backward": 0}
+    orig_forward = module.silu_forward
+    orig_backward = module._silu_pointwise_silu_backward
+
+    def tracked_forward(*args, **kwargs):
+        calls["forward"] += 1
+        return orig_forward(*args, **kwargs)
+
+    def tracked_backward(*args, **kwargs):
+        calls["backward"] += 1
+        return orig_backward(*args, **kwargs)
+
+    monkeypatch.setattr(module, "silu_forward", tracked_forward)
+    monkeypatch.setattr(module, "_silu_pointwise_silu_backward", tracked_backward)
+    return calls
+
+
+@pytest.mark.silu
+@pytest.mark.silu_backward
+@GENERIC_SILU
+@pytest.mark.parametrize("backend", ["eager", "aot_eager", INDUCTOR_BACKEND])
+@pytest.mark.parametrize("requires_grad", [False, True])
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_silu_under_torch_compile(
+    silu_registration, monkeypatch, backend, requires_grad, dynamic, caplog
+):
+    calls = _track_silu_triton(monkeypatch)
+    inp = torch.randn(
+        (4, 8),
+        device=flag_gems.device,
+        dtype=torch.float32,
+        requires_grad=requires_grad,
+    )
+    ref_inp = inp.detach().cpu().requires_grad_(requires_grad)
+    ref_out = torch.nn.functional.silu(ref_inp) * 2.0
+
+    def fn(x):
+        return torch.nn.functional.silu(x) * 2.0
+
+    torch._dynamo.reset()
+    try:
+        compiled = torch.compile(fn, backend=backend, dynamic=dynamic, fullgraph=True)
+        with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.silu)):
+            out = compiled(inp)
+            utils.gems_assert_close(out, ref_out, inp.dtype)
+            if requires_grad:
+                (ref_grad,) = torch.autograd.grad(
+                    ref_out, ref_inp, torch.ones_like(ref_out)
+                )
+                (grad,) = torch.autograd.grad(out, inp, torch.ones_like(out))
+                utils.gems_assert_close(grad, ref_grad, inp.dtype)
+    finally:
+        torch._dynamo.reset()
+    assert calls["forward"] > 0
+    if requires_grad:
+        assert calls["backward"] > 0
+    assert f"{utils.gems_log_prefix(flag_gems.silu)} SILU" in caplog.text
+
+
+@pytest.mark.silu
+@GENERIC_SILU
+@pytest.mark.parametrize("backend", ["eager", INDUCTOR_BACKEND])
+@pytest.mark.parametrize("mode", ["no_grad", "inference"])
+def test_silu_under_torch_compile_no_grad_modes(
+    silu_registration, monkeypatch, backend, mode, caplog
+):
+    calls = _track_silu_triton(monkeypatch)
+    inp = torch.randn((4, 8), device=flag_gems.device, dtype=torch.float32)
+    ref_out = torch.nn.functional.silu(inp.detach().cpu())
+
+    def fn(x):
+        return torch.nn.functional.silu(x)
+
+    grad_ctx = torch.no_grad() if mode == "no_grad" else torch.inference_mode()
+    torch._dynamo.reset()
+    try:
+        with grad_ctx:
+            compiled = torch.compile(fn, backend=backend, dynamic=True, fullgraph=True)
+            with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.silu)):
+                out = compiled(inp)
+            utils.gems_assert_close(out, ref_out, inp.dtype)
+    finally:
+        torch._dynamo.reset()
+    assert calls["forward"] > 0
+    assert f"{utils.gems_log_prefix(flag_gems.silu)} SILU" in caplog.text
+
+
+@pytest.mark.silu
+@pytest.mark.silu_backward
+@GENERIC_SILU
+@pytest.mark.parametrize("mode", ["grad", "grad_requires_grad", "no_grad", "inference"])
+def test_silu_fake_tensor_noncontiguous(silu_registration, monkeypatch, mode, caplog):
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode, is_fake
+
+    _forbid_silu_launch(monkeypatch)
+    requires_grad = mode == "grad_requires_grad"
+    if mode == "no_grad":
+        grad_ctx = torch.no_grad()
+    elif mode == "inference":
+        grad_ctx = torch.inference_mode()
+    else:
+        grad_ctx = torch.enable_grad()
+    with FakeTensorMode():
+        x = torch.empty(
+            (5, 3), device=flag_gems.device, requires_grad=requires_grad
+        ).t()
+        assert not x.is_contiguous()
+        with (
+            grad_ctx,
+            caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.silu)),
+        ):
+            out = torch.nn.functional.silu(x)
+            if requires_grad:
+                grad_output = torch.ones(
+                    out.shape, device=flag_gems.device, dtype=out.dtype
+                )
+                (grad,) = torch.autograd.grad(out, x, grad_output)
+            if mode == "inference":
+                # inference_mode bypasses the Autograd key, so also exercise
+                # the direct wrapper that owns the tracing guard.
+                direct_out = flag_gems.silu(x)
+    assert isinstance(out, FakeTensor)
+    assert is_fake(out)
+    assert out.shape == x.shape
+    assert out.stride() == x.stride()
+    assert out.dtype == x.dtype
+    assert out.device == x.device
+    if requires_grad:
+        assert is_fake(grad)
+        assert grad.shape == x.shape
+        assert grad.dtype == x.dtype
+        assert grad.device == x.device
+        assert grad.stride() == grad_output.stride()
+    if mode == "inference":
+        assert isinstance(direct_out, FakeTensor)
+        assert direct_out.stride() == x.stride()
+    assert f"{utils.gems_log_prefix(flag_gems.silu)} SILU" in caplog.text
+
+
+@pytest.mark.silu
+@pytest.mark.silu_backward
+@GENERIC_SILU
+@pytest.mark.parametrize("backend", ["eager", "aot_eager", INDUCTOR_BACKEND])
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_silu_under_torch_compile_noncontiguous(
+    silu_registration, monkeypatch, backend, dynamic, caplog
+):
+    calls = _track_silu_triton(monkeypatch)
+    inp = torch.randn(
+        (8, 4),
+        device=flag_gems.device,
+        dtype=torch.float32,
+        requires_grad=True,
+    ).t()
+    assert not inp.is_contiguous()
+    ref_inp = inp.detach().cpu().requires_grad_(True)
+    ref_out = torch.nn.functional.silu(ref_inp) * 2.0
+
+    def fn(x):
+        return torch.nn.functional.silu(x) * 2.0
+
+    torch._dynamo.reset()
+    try:
+        compiled = torch.compile(fn, backend=backend, dynamic=dynamic, fullgraph=True)
+        with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.silu)):
+            out = compiled(inp)
+            utils.gems_assert_close(out, ref_out, inp.dtype)
+            (ref_grad,) = torch.autograd.grad(
+                ref_out, ref_inp, torch.ones_like(ref_out)
+            )
+            grad_output = torch.ones(
+                out.shape, device=flag_gems.device, dtype=inp.dtype
+            )
+            (grad,) = torch.autograd.grad(out, inp, grad_output)
+            utils.gems_assert_close(grad, ref_grad, inp.dtype)
+    finally:
+        torch._dynamo.reset()
+    assert calls["forward"] > 0
+    assert calls["backward"] > 0
+    assert f"{utils.gems_log_prefix(flag_gems.silu)} SILU" in caplog.text

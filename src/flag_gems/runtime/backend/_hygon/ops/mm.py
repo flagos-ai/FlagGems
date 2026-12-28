@@ -22,6 +22,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.gemm_contract import matrix_contract
 
 from .bmm.gemm import use_tuned_path
 
@@ -212,6 +213,7 @@ def get_higher_dtype(a, b):
             return a
 
 
+@matrix_contract(2)
 def mm(a, b):
     logger.debug("GEMS_HYGON MM")
     device = a.device
