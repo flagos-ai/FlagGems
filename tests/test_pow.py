@@ -237,7 +237,9 @@ def test_pow_tensor_scalar_small_tensor_dtype(dtype, scalar):
     "dtype, exp_dtype, exp_shape",
     [
         (torch.bfloat16, torch.bfloat16, (4, 6)),
-        (torch.float32, torch.float64, ()),
+        # A float64 exponent needs FP64 support on the device (e.g. Ascend
+        # cannot compile the float64 -> float32 truncation).
+        pytest.param(torch.float32, torch.float64, (), marks=utils._SKIP_FP64),
         (torch.float16, torch.float32, ()),
     ],
 )
