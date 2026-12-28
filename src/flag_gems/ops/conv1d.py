@@ -34,6 +34,19 @@ def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
 
     unbatched = input.ndim == 2
     if unbatched:
+        # Conv2d reads the physical storage and assumes a unit-stride bias.
+        # Negating the underlying view through FlagGems preserves autograd.
+        if input.is_neg() or weight.is_neg() or (bias is not None and bias.is_neg()):
+            from flag_gems.ops.neg import neg
+
+            if input.is_neg():
+                input = neg(input._neg_view())
+            if weight.is_neg():
+                weight = neg(weight._neg_view())
+            if bias is not None and bias.is_neg():
+                bias = neg(bias._neg_view())
+        if bias is not None:
+            bias = bias.contiguous()
         input = input.unsqueeze(0)
     trim_left = 0
     if isinstance(padding, str):

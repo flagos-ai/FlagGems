@@ -165,3 +165,26 @@ def test_conv1d_unbatched(
     result = flag_gems.conv1d(x, weight, bias, **params)
     assert result.shape == ref.shape
     utils.gems_assert_close(result, ref, x.dtype)
+
+
+@pytest.mark.conv1d
+@pytest.mark.skipif(flag_gems.vendor_name == "tsingmicro", reason="Issue #4131")
+@pytest.mark.parametrize("operand", ["input", "weight", "bias", "strided_bias"])
+def test_conv1d_unbatched_neg_view_or_strided_bias(operand):
+    # Use 16 input channels to avoid a padding copy in the Conv2d implementation.
+    x = torch.randn(16, 31, dtype=torch.float16)
+    weight = torch.randn(16, 16, 3, dtype=torch.float16) / 8
+    bias = torch.linspace(-1, 1, 16, dtype=torch.float16)
+    ref = torch.nn.functional.conv1d(x.float(), weight.float(), bias.float(), padding=1)
+    args = {
+        name: t.to(flag_gems.device)
+        for name, t in (("input", x), ("weight", weight), ("bias", bias))
+    }
+    if operand == "strided_bias":
+        args["bias"] = torch.stack((bias, -bias), 1).to(flag_gems.device)[:, 0]
+        assert args["bias"].stride() == (2,)
+    else:
+        args[operand] = (-args[operand])._neg_view()
+        assert args[operand].is_neg()
+    result = flag_gems.conv1d(**args, padding=1)
+    utils.gems_assert_close(result.cpu(), ref, x.dtype)
