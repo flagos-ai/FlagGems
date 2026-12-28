@@ -377,12 +377,12 @@ class Benchmark:
         if vendor_name == "kunlunxin":
             Config.shape_file = os.path.join(
                 os.path.dirname(__file__),
-                "../src/flag_gems/runtime/backend/_kunlunxin/core_shapes.yaml",
+                "platform_shapes/_kunlunxin.yaml",
             )  # Speed Up Benchmark Test, Big Shape Will Cause Timeout
         elif vendor_name == "enflame":
             Config.shape_file = os.path.join(
                 os.path.dirname(__file__),
-                "../src/flag_gems/runtime/backend/_enflame/core_shapes.yaml",
+                "platform_shapes/_enflame.yaml",
             )
         self.set_shapes(Config.shape_file)
 
