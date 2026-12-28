@@ -270,12 +270,15 @@ def test_bmm_w8a8_fp8(batch, M, N, K, channel_wise, use_out, column_major):
 
 @pytest.mark.bmm_w8a8_fp8
 @pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA FP8 panel GEMV")
-@pytest.mark.parametrize("column_major, n", [(True, 772), (False, 772), (True, 4096)])
+@pytest.mark.parametrize(
+    "column_major, n", [(True, 772), (False, 772), (True, 773), (True, 4096)]
+)
 def test_bmm_w8a8_fp8_channel_panel_cancellation(column_major, n):
     backend = inspect.getmodule(flag_gems.bmm_w8a8_fp8)
-    if not getattr(
-        backend, "_MP31_FAST_PATHS", False
-    ) or torch.musa.get_device_capability(flag_gems.device) != (3, 1):
+    backend_vars = vars(backend) if backend is not None else {}
+    if not (
+        backend_vars.get("_HAS_WS", False) and backend_vars.get("_ALLOW_TME", False)
+    ) or torch.musa.get_device_capability(flag_gems.device) < (3, 1):
         pytest.skip("Requires the MP31 panel kernel")
 
     # The first panel loses two small products when the large terms cancel.
@@ -313,6 +316,49 @@ def test_bmm_w8a8_fp8_channel_panel_cancellation(column_major, n):
         expected = (torch.bmm(x.cpu().double(), w.cpu().double()) * 4).bfloat16()
         torch.testing.assert_close(
             actual.cpu(), expected, rtol=0, atol=0, equal_nan=True
+        )
+
+
+@pytest.mark.bmm_w8a8_fp8
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "mthreads",
+    reason="MUSA channel-wise FP8 batch isolation and general GEMV",
+)
+@pytest.mark.parametrize(
+    "batch, m, n, k, column_major",
+    [
+        (3, 73, 137, 256, True),
+        (3, 136, 1024, 512, True),
+        (3, 1, 773, 4096, True),
+        (3, 1, 773, 2048, True),
+        (3, 1, 773, 2048, False),
+    ],
+)
+def test_bmm_w8a8_fp8_channel_batch_nan_isolation(batch, m, n, k, column_major):
+    torch.manual_seed(7)
+    a = torch.randn((batch, m, k), device=flag_gems.device).to(FP8_DTYPE)
+    b = (
+        torch.randn((batch, n, k), device=flag_gems.device)
+        .to(FP8_DTYPE)
+        .transpose(1, 2)
+    )
+    if not column_major:
+        b = b.contiguous()
+    # Inject NaNs into the middle batch; adjacent batches must stay finite and exact.
+    a[1].fill_(float("nan"))
+    b[1].fill_(float("nan"))
+    sa = torch.rand((batch, m, 1), device=a.device)
+    sb = torch.rand((batch, 1, n), device=a.device)
+    actual = flag_gems.bmm_w8a8_fp8(a, b, sa, sb, block_size=(1, 1, k))
+    for idx in (0, 2):
+        assert not torch.isnan(actual[idx]).any()
+        expected = (
+            torch.bmm(a[idx : idx + 1].cpu().float(), b[idx : idx + 1].cpu().float())
+            * sa[idx : idx + 1].cpu()
+            * sb[idx : idx + 1].cpu()
+        ).to(torch.bfloat16)
+        utils.gems_assert_close(
+            actual[idx : idx + 1].cpu(), expected, torch.bfloat16, reduce_dim=k
         )
 
 
@@ -508,7 +554,7 @@ def test_bmm_w8a8_fp8_dispatch_graph(
         "flag_gems.runtime.backend._mthreads.ops.bmm_w8a8_fp8"
     )
     if portable:
-        monkeypatch.setattr(module, "_VALIDATED_TME_COMPILER", False)
+        monkeypatch.setattr(module, "_ALLOW_TME", False)
     torch.manual_seed(31)
     a = torch.randn((2, m, k), device=flag_gems.device).to(input_dtype)
     b = torch.randn((2, n, k), device=a.device).to(input_dtype).transpose(1, 2)
