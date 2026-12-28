@@ -21,8 +21,14 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import dim_compress, libentry, libtuner
+from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import (
+    compress_dims,
+    contiguous_cast,
+    fill_scalar_,
+    normalize_dims,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -102,19 +108,16 @@ def all_kernel_2(mid, out, MID_SIZE, BLOCK_MID: tl.constexpr):
 def all(inp):
     logger.debug("GEMS ALL")
     n_elements = inp.numel()
+    dtype = torch.uint8 if inp.dtype == torch.uint8 else torch.bool
 
     if n_elements == 0:
-        return torch.tensor(
-            True,
-            dtype=torch.uint8 if inp.dtype == torch.uint8 else torch.bool,
-            device=inp.device,
-        )
+        return fill_scalar_(torch.empty((), dtype=dtype, device=inp.device), 1)
 
-    inp = inp.contiguous()
+    inp = contiguous_cast(inp)
     if runtime.device.vendor_name == "nvidia" and n_elements <= 4096:
         out = torch.empty(
             [],
-            dtype=torch.uint8 if inp.dtype == torch.uint8 else torch.bool,
+            dtype=dtype,
             device=inp.device,
         )
         with torch_device_fn.device(inp.device):
@@ -131,7 +134,7 @@ def all(inp):
     mid = torch.empty((mid_size,), dtype=torch.bool, device=inp.device)
     out = torch.empty(
         [],
-        dtype=torch.uint8 if inp.dtype == torch.uint8 else torch.bool,
+        dtype=dtype,
         device=inp.device,
     )
 
@@ -193,131 +196,94 @@ def _dense_logic_rows(
     tl.store(Out + row, reduced, row < M)
 
 
-def all_dim(inp, dim=None, keepdim=False):
-    logger.debug("GEMS ALL_DIM")
+def _all_dense_nvidia_dim(inp, out, dim):
     shape = list(inp.shape)
-    if dim is None:
-        out = all(inp)
-        if keepdim:
-            out = torch.reshape(out, [1] * inp.ndim)
-    else:
-        assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
-        dim = dim % inp.ndim
-        if (
-            runtime.device.vendor_name == "nvidia"
-            and inp.is_contiguous()
-            and not inp.is_complex()
-            and math.prod(shape[:dim]) <= 65535
-        ):
-            n = shape[dim]
-            inner = math.prod(shape[dim + 1 :])
-            outer = math.prod(shape[:dim])
-            shape[dim] = 1
-            out = torch.empty(
-                shape,
-                dtype=torch.uint8 if inp.dtype == torch.uint8 else torch.bool,
-                device=inp.device,
+    n = shape[dim]
+    inner = math.prod(shape[dim + 1 :])
+    outer = math.prod(shape[:dim])
+    with torch_device_fn.device(inp.device):
+        if inner == 1 and 0 < n <= 8192:
+            bn = triton.next_power_of_2(n)
+            bm = max(1, min(32, 1024 // bn))
+            _dense_logic_rows[(triton.cdiv(outer, bm),)](
+                inp, out, outer, n, bm, bn, inp.numel() >= 2**31, num_warps=4
             )
-            if out.numel():
-                with torch_device_fn.device(inp.device):
-                    if inner == 1 and 0 < n <= 8192:
-                        bn = triton.next_power_of_2(n)
-                        bm = max(1, min(32, 1024 // bn))
-                        _dense_logic_rows[(triton.cdiv(outer, bm),)](
-                            inp,
-                            out,
-                            outer,
-                            n,
-                            bm,
-                            bn,
-                            inp.numel() >= 2**31,
-                            num_warps=4,
-                        )
-                    else:
-                        bi = min(128, triton.next_power_of_2(inner))
-                        columns = triton.cdiv(inner, bi)
-                        chunk = min(max(n, 1), 8192 if inner == 1 else 128)
-                        parts = max(1, triton.cdiv(n, chunk))
-                        if parts > 65535:
-                            chunk = triton.next_power_of_2(triton.cdiv(n, 65535))
-                            parts = triton.cdiv(n, chunk)
-                        br = min(triton.next_power_of_2(chunk), max(16, 8192 // bi))
-                        if parts > 1:
-                            partial = torch.empty(
-                                (outer, parts, inner),
-                                dtype=torch.bool,
-                                device=inp.device,
-                            )
-                        else:
-                            partial = out
-                        _dense_logic_reduction[(columns, outer, parts)](
-                            inp,
-                            partial,
-                            n,
-                            inner,
-                            bi,
-                            br,
-                            chunk,
-                            inp.numel() >= 2**31,
-                            num_warps=4,
-                        )
-                        if parts > 1:
-                            _dense_logic_reduction[(columns, outer, 1)](
-                                partial,
-                                out,
-                                parts,
-                                inner,
-                                bi,
-                                min(triton.next_power_of_2(parts), max(16, 2048 // bi)),
-                                parts,
-                                partial.numel() >= 2**31,
-                                num_warps=4,
-                            )
-            return out if keepdim else out.squeeze(dim)
-        inp = dim_compress(inp, dim)
-        N = shape[dim]
-        shape[dim] = 1
-        M = inp.numel() // N
-
-        # Cast to bool to avoid float16/bfloat16 comparison issues in kernel
-        if inp.dtype != torch.bool:
-            inp = inp.bool()
-
-        out = torch.empty(shape, dtype=torch.bool, device=inp.device)
-
-        grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
-        with torch_device_fn.device(inp.device):
-            all_kernel_dim[grid](inp, out, M, N)
-        if not keepdim:
-            out = out.squeeze(dim=dim)
+        else:
+            bi = min(128, triton.next_power_of_2(inner))
+            columns = triton.cdiv(inner, bi)
+            chunk = min(max(n, 1), 8192 if inner == 1 else 128)
+            parts = max(1, triton.cdiv(n, chunk))
+            if parts > 65535:
+                chunk = triton.next_power_of_2(triton.cdiv(n, 65535))
+                parts = triton.cdiv(n, chunk)
+            br = min(triton.next_power_of_2(chunk), max(16, 8192 // bi))
+            if parts > 1:
+                partial = torch.empty(
+                    (outer, parts, inner), dtype=torch.bool, device=inp.device
+                )
+            else:
+                partial = out
+            _dense_logic_reduction[(columns, outer, parts)](
+                inp,
+                partial,
+                n,
+                inner,
+                bi,
+                br,
+                chunk,
+                inp.numel() >= 2**31,
+                num_warps=4,
+            )
+            if parts > 1:
+                _dense_logic_reduction[(columns, outer, 1)](
+                    partial,
+                    out,
+                    parts,
+                    inner,
+                    bi,
+                    min(triton.next_power_of_2(parts), max(16, 2048 // bi)),
+                    parts,
+                    partial.numel() >= 2**31,
+                    num_warps=4,
+                )
     return out
+
+
+def all_dim(inp, dim=None, keepdim=False):
+    return all_dims(inp, dim=dim, keepdim=keepdim)
 
 
 def all_dims(inp, dim=None, keepdim=False):
     logger.debug("GEMS ALL_DIMS")
-
-    if dim is None or isinstance(dim, int):
-        return all_dim(inp, dim=dim, keepdim=keepdim)
-    assert ((i >= -inp.ndim and i < inp.ndim) for i in dim), "Invalid dim"
-
-    shape = list(inp.shape)
-    dim = [d % inp.ndim for d in dim]
-    inp = dim_compress(inp, dim)
-    N = 1
-    for i in dim:
-        N *= shape[i]
-        shape[i] = 1
-    M = inp.numel() // N
-
-    # Cast to bool to avoid float16/bfloat16 comparison issues in kernel
-    if inp.dtype != torch.bool:
-        inp = inp.bool()
-
-    out = torch.empty(shape, dtype=torch.bool, device=inp.device)
-
+    if dim is None:
+        result = all(inp)
+        return result.reshape([1] * inp.ndim) if keepdim else result
+    # Unlike sum/mean, all(dim=[]) applies the truth test elementwise.
+    dims = [] if dim == [] or dim == () else normalize_dims(inp, dim)
+    if inp.ndim == 0:
+        return all(inp)
+    shape = [1 if d in dims else size for d, size in enumerate(inp.shape)]
+    final_shape = (
+        shape if keepdim else [s for d, s in enumerate(shape) if d not in dims]
+    )
+    dtype = torch.uint8 if inp.dtype == torch.uint8 else torch.bool
+    out = torch.empty(final_shape, dtype=dtype, device=inp.device)
+    N = math.prod(inp.shape[d] for d in dims)
+    M = out.numel()
+    if M == 0:
+        return out
+    if N == 0:
+        return fill_scalar_(out, 1)
+    if (
+        len(dims) == 1
+        and runtime.device.vendor_name == "nvidia"
+        and inp.is_contiguous()
+        and not inp.is_complex()
+        and math.prod(inp.shape[: dims[0]]) <= 65535
+    ):
+        return _all_dense_nvidia_dim(inp, out, dims[0])
+    inp = compress_dims(inp, dims)
     grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
     with torch_device_fn.device(inp.device):
         all_kernel_dim[grid](inp, out, M, N)
-    if not keepdim:
-        out = out.squeeze(dim=dim)
     return out
