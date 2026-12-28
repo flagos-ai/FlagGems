@@ -652,10 +652,28 @@ def _needs_gather(inp):
 def _gather_values(inp):
     if not inp.is_complex():
         return _resolve_repeat_neg(inp)
+    import flag_gems
+
+    if device.name == "npu":
+        # Read physical lanes before applying the two independent signs.
+        # On older NPU stacks .real can return a copy without the imaginary
+        # storage, so reconstructing imag from its storage offset is unsafe.
+        raw = inp.conj() if inp.is_conj() else inp
+        if raw.is_neg():
+            raw = raw._neg_view()
+        lanes = contiguous_cast(torch.view_as_real(raw))
+        if not (inp.is_neg() or inp.is_conj()):
+            return lanes
+        real = contiguous_cast(lanes.select(-1, 0))
+        imag = contiguous_cast(lanes.select(-1, 1))
+        if inp.is_neg():
+            real = resolve_neg(real._neg_view())
+        if inp.is_neg() != inp.is_conj():
+            imag = resolve_neg(imag._neg_view())
+        return flag_gems.stack((real, imag), dim=-1)
+
     if not (inp.is_conj() or inp.is_neg()):
         return torch.view_as_real(inp)
-
-    import flag_gems
 
     # The imaginary component follows the real one in interleaved storage.
     # Its sign also includes conjugation. Avoid inp.imag redispatching to
