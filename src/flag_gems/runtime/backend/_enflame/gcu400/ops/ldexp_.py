@@ -343,7 +343,7 @@ def _is_exact_alias(left, right):
 
 
 def ldexp_(self, other):
-    logger.debug("GEMS_ENFLAME LDEXP_")
+    logger.debug("GEMS_ENFLAME_GCU400 LDEXP_")
     if has_internal_overlapping(self) == MemOverlap.Yes:
         raise RuntimeError(
             "unsupported operation: more than one element of the written-to tensor "

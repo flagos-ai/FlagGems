@@ -135,67 +135,6 @@ def _gelu_backward_kernel(
             tl.store(Out + off, dydx * dy, mask=mask)
 
 
-@libentry()
-@triton.jit(do_not_specialize=["N"])
-def _gelu_backward_kernel_h(
-    DY,
-    X,
-    Out,
-    N,
-    APPROX: tl.constexpr,
-    LOWPOLY: tl.constexpr,
-    EVEN: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    """Half-block staged gelu_backward (fp32 large tier only).
-
-    Each outer BLOCK tile is processed internally as two static half-width stages: under fp32
-    each stage gets a 128KB DMA descriptor (stable granularity) and the in-flight footprint
-    halves (393KB -> below the full-tile simultaneous in-flight size); 256M elements measured
-    1486 vs 1733us tiled B32768 (-14.3%). The math body is identical to _gelu_backward_kernel;
-    EVEN is judged on the outer BLOCK only, with per-half masking when it does not divide.
-    Do not use it for 16-bit (measured 28-70% worse).
-    """
-    inv_sqrt_2pi: tl.constexpr = 0.3989422804014327
-    pid = tl.program_id(0)
-    num_pids = tl.num_programs(0)
-    num_blocks = (N + BLOCK - 1) // BLOCK
-    HALF: tl.constexpr = BLOCK // 2
-    for block_id in tl.range(pid, num_blocks, num_pids):
-        base = block_id * BLOCK
-        for h in tl.static_range(2):
-            off = base + h * HALF + tl.arange(0, HALF)
-            if EVEN:
-                dy = tl.load(DY + off).to(tl.float32)
-                x = tl.load(X + off).to(tl.float32)
-            else:
-                mask = off < N
-                dy = tl.load(DY + off, mask=mask, other=0.0).to(tl.float32)
-                x = tl.load(X + off, mask=mask, other=0.0).to(tl.float32)
-            if APPROX == 0:
-                # Same 4th-order Phi logistic form as the tiled version
-                t = x * x
-                t2 = t * t
-                if LOWPOLY:
-                    p = 1.59469875 + t * (0.0742564352 - 7.38255533e-4 * t)
-                else:
-                    q = (-2.512334e-4 - 6.08916e-5 * t) + t2 * 2.2226e-6
-                    p = (1.5956548825 + 0.0729405472 * t) + t2 * q
-                dydx = tl.fdiv(1.0, 1.0 + tl.exp(-(x * p))) + x * (
-                    inv_sqrt_2pi * tl.exp(-0.5 * t)
-                )
-            else:
-                u = (0.7978845608028654 + 0.035677408136300125 * x * x) * x
-                s = tl.fdiv(1.0, 1.0 + tl.exp(-2.0 * u))
-                dydx = s + 2.0 * x * s * (1.0 - s) * (
-                    0.7978845608028654 + 0.1070322243 * x * x
-                )
-            if EVEN:
-                tl.store(Out + off, dydx * dy)
-            else:
-                tl.store(Out + off, dydx * dy, mask=mask)
-
-
 def _pick_tile(N):
     """Picks (tile width, CTA count) from the element count.
 
@@ -213,67 +152,47 @@ def _pick_tile(N):
     return block, min(_GRID_SIZE, triton.cdiv(N, block))
 
 
-# gelu_backward-specific tiers (measured 2026-11-18, using the official bench kernel convention w1000/r100,
-# rechecked with a bench-style tensor layout):
-# The 2R1W sweet spot differs from the forward 1R1W one; backward has its own tiers, do not mix with _pick_tile.
-_BWD_TINY_2B = 4096
-_BWD_MID1 = 1048576
-_BWD_MID2 = 16777216
-_BWD_STAGED = 16777216  # Starting point of the fp32 half-block staging
-_BWD_STAGED_BLOCK = 65536
+# 2R1W backward tiers differ from the 1R1W forward tiers; kept separate from _pick_tile.
+_BWD_TINY = 1024
+_BWD_SMALL = 131072
+_BWD_MID = 1048576
+_BWD_WIDE_EVEN = 16384
+_BWD_BIG_EVEN = 32768
+_BWD_BIG = 16777216
 
 
 def _pick_tile_bwd(N, two_byte):
-    """backward-specific (kernel, tile width, CTA count, num_warps) tiers.
+    """backward-specific (tile width, CTA count, num_warps) tiers for the flat 1D kernel.
 
-    GCU400 probes (official bench shapes plus a bench-style tensor layout re-check):
-    - 2-byte tiny (<=4096): B512/nw1 over many CTAs sits on the launch floor (fp16 (64,64)
-      3.40 vs 4.11us for a single CTA).
-    - 2-byte (4096, 32K]: keep an exact np2 tile in a single CTA (same as forward).
-    - 2-byte (32K, 1M]: B8192/nw2/g48 (1M: 10.6 vs 12.4us).
-    - 2-byte (1M, 16M]: B16384/nw2 (2^21..2^24: 16.2/24.5/40.3/71.6us, best at every tier).
-    - 2-byte >16M: B32768/nw2 (256M: 976.5us; B65536 is 17% worse; the half-block staged
-      S8@131072 is also 28% worse -- with a heavy double-exp math chain neither helps).
-    - fp32 (32K, 16M): B8192/nw4 (2^16..2^23: 4.9/7.7/10.0/15.4/23.2/37.7/66.3us
-      all tiers best; a 64KB-granularity tile keeps only 96KB in flight, far from the DSM line).
-    - fp32 >=16M: the half-block staged kernel (outer 65536, two inner 32768 stages, 128KB
-      descriptors): 16M 122.2 vs 125.7, 256M 1486 vs 1733us (-14.3%). Note that fp32 tiled
-      B16384 (64KB descriptor) has an address-layout-sensitive defect: bench layout 142/2109us vs
-      a clean layout 107.6/1550us, so do not use it; tiled B32768 is stable (126/1734) but loses to staging.
-    One call returns kernel/num_warps directly: the bench kernel-mode timing closure includes the
-    full Python wrapper, and a two-level conditional chain under heavy load punches through the
-    do_bench 256MB cache-clear (~128us) shadow window (tiny tier +0.7us), so tiers converge in one frame.
+    Tiles wider than 4096 are only used when N is a multiple of the tile: masked wide
+    loads/stores on this backend lower to a much slower path.
     """
     if two_byte:
-        if N <= _BWD_TINY_2B:
-            return _gelu_backward_kernel, 512, triton.cdiv(N, 512), 1
-        if N <= _SMALL_N:
-            return _gelu_backward_kernel, max(64, triton.next_power_of_2(N)), 1, 4
-        if N <= _BWD_MID1:
-            return _gelu_backward_kernel, 8192, min(_GRID_SIZE, triton.cdiv(N, 8192)), 2
-        if N <= _BWD_MID2:
-            return (
-                _gelu_backward_kernel,
-                16384,
-                min(_GRID_SIZE, triton.cdiv(N, 16384)),
-                2,
-            )
-        return (
-            _gelu_backward_kernel,
-            _TILE_BIG,
-            min(_GRID_SIZE, triton.cdiv(N, _TILE_BIG)),
-            2,
-        )
-    if N <= _SMALL_N:
-        return _gelu_backward_kernel, max(64, triton.next_power_of_2(N)), 1, 4
-    if N < _BWD_STAGED:
-        return _gelu_backward_kernel, 8192, min(_GRID_SIZE, triton.cdiv(N, 8192)), 4
-    return (
-        _gelu_backward_kernel_h,
-        _BWD_STAGED_BLOCK,
-        min(_GRID_SIZE, triton.cdiv(N, _BWD_STAGED_BLOCK)),
-        4,
-    )
+        if N <= _BWD_TINY:
+            block, nw = max(64, triton.next_power_of_2(N)), 1
+        elif N <= 2048:
+            block, nw = 1024, 2
+        elif N <= 8192:
+            block, nw = 512, 1
+        elif N <= _BWD_SMALL:
+            block, nw = 2048, 4
+        elif N <= _BWD_MID:
+            block, nw = 4096, 4
+        elif N > _BWD_BIG and N % _BWD_BIG_EVEN == 0:
+            block, nw = _BWD_BIG_EVEN, 2
+        elif N % _BWD_WIDE_EVEN == 0:
+            block, nw = _BWD_WIDE_EVEN, 2
+        else:
+            block, nw = 4096, 4
+    elif N <= _BWD_TINY:
+        block, nw = max(64, triton.next_power_of_2(N)), 1
+    elif N <= 2048:
+        block, nw = 1024, 2
+    elif N <= _BWD_SMALL:
+        block, nw = 2048, 2
+    else:
+        block, nw = 4096, 4
+    return block, min(_GRID_SIZE, triton.cdiv(N, block)), nw
 
 
 def _approx_code(approximate):
@@ -311,14 +230,14 @@ def _launch_forward(inp, out, approximate):
 
 
 def gelu(self, *, approximate="none"):
-    logger.debug("GEMS_ENFLAME GELU")
+    logger.debug("GEMS_ENFLAME_GCU400 GELU")
     inp = self if self.is_contiguous() else self.contiguous()
     out = torch.empty_like(inp)
     return _launch_forward(inp, out, approximate)
 
 
 def gelu_(A, *, approximate="none"):
-    logger.debug("GEMS_ENFLAME GELU_")
+    logger.debug("GEMS_ENFLAME_GCU400 GELU_")
     if not A.is_contiguous():
         A.copy_(gelu(A, approximate=approximate))
         return A
@@ -326,19 +245,17 @@ def gelu_(A, *, approximate="none"):
 
 
 def gelu_backward(grad_output, self, *, approximate="none"):
-    logger.debug("GEMS_ENFLAME GELU_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 GELU_BACKWARD")
     dy = grad_output if grad_output.is_contiguous() else grad_output.contiguous()
     inp = self if self.is_contiguous() else self.contiguous()
     out = torch.empty_like(dy)
     N = dy.numel()
     if N == 0:
         return out
-    # 2R1W backward-specific tiers (see _pick_tile_bwd, a single call returns kernel + hyperparameters):
-    # The 2-byte tiny tier with nw1 and more CTAs hits the launch floor; other 2-byte large tiers use nw2, and fp32
-    # always uses nw4.
-    kernel, block, grid_size, num_warps = _pick_tile_bwd(N, dy.element_size() <= 2)
+    # 2R1W backward-specific tiers (see _pick_tile_bwd, a single call returns tile + hyperparameters):
+    block, grid_size, num_warps = _pick_tile_bwd(N, dy.element_size() <= 2)
     with torch_device_fn.device(dy.device):
-        kernel[(grid_size,)](
+        _gelu_backward_kernel[(grid_size,)](
             dy,
             inp,
             out,

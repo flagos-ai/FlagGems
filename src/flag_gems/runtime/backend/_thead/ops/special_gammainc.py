@@ -245,8 +245,11 @@ def special_gammainc(a: torch.Tensor, x: torch.Tensor, *, out: torch.Tensor = No
     # when the caller omits it (torch.special.gammainc never passes out=), which
     # crashed _launch_gammainc on ``out.device``. Allocate here when needed so
     # the kernel always receives a real output tensor.
+    # gammainc broadcasts its two inputs; materialise the broadcast shape here
+    # so the kernel sees three equal-length contiguous buffers.
+    a_b, x_b = torch.broadcast_tensors(a, x)  # allow-torch-compute: view only
     if out is None:
-        out = torch.empty_like(a)
+        out = torch.empty_like(a_b)
 
-    _launch_gammainc(out, a, x)
+    _launch_gammainc(out, a_b, x_b)
     return out

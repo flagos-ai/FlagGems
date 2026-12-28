@@ -160,7 +160,7 @@ def _tile_shape(num_rows, row_length, grid_dim):
 def scaled_softmax_backward(
     grad_output: torch.Tensor, softmax_results: torch.Tensor, scale_factor: float
 ):
-    logger.debug("GEMS_ENFLAME SCALED_SOFTMAX_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SCALED_SOFTMAX_BACKWARD")
     assert grad_output.dim() == 4, "expected 4D tensor"
     assert softmax_results.dim() == 4, "expected 4D tensor"
     assert grad_output.dtype in [

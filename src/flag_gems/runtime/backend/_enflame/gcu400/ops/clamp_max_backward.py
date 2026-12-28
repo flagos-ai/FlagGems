@@ -64,7 +64,7 @@ def clamp_max_backward(grad_output, self, max_value):
 
     Returns ``grad_output`` where ``self <= max_value`` and zero elsewhere.
     """
-    logger.debug("GEMS_ENFLAME CLAMP_MAX_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 CLAMP_MAX_BACKWARD")
     # Both inputs are read as a flat contiguous run; an expanded or permuted
     # upstream gradient (the common case for broadcast backward) would
     # otherwise be indexed linearly and silently produce wrong values.

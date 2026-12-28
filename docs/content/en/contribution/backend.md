@@ -27,6 +27,8 @@ weight: 40
 The `flag_gems` accelerated operators library from the *FlagGems* project can be used on multiple backends.
 If you are a chip vendor and wish to contribute backend-specific optimizations for your hardware,
 you can use this documentation to integrate the optimizations into *FlagGems*.
+For operator optimization and reuse within an existing backend, see
+[Backend specialization and code reuse](backend-specialization.md).
 
 ## 2. Create a backend directory
 
@@ -213,8 +215,8 @@ following the pattern of existing entries such as `hygon-dtk2604`.
 
 An entry can also hold only container configuration. For example, `nvidia-a100` has
 `"enabled": false` and no `label`, so it is never a `backend-tests` target. The shared
-`python-op-test.yaml` workflow reads its `container` block (`runs_on_default`, `image`,
-`options`) to run the `python-op` job.
+`triton-test.yaml` workflow reads its `container` block (`runs_on_default`, `image`,
+`options`) to run the `triton-test` job.
 
 ### 4.6 `.github/labeler.yml` — PR label rule
 

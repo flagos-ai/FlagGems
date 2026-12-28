@@ -26,6 +26,7 @@ weight: 40
 *FlagGems* 项目所提供的 `flag_gems` 加速算子库支持多种不同的硬件后端。
 如果您是芯片厂商，希望为自己的硬件贡献特定后端的优化实现，
 可以参考本文档将优化集成到 *FlagGems* 中。
+已有后端的算子优化与复用要求，请参阅[后端特化与代码复用](backend-specialization.md)。
 
 ## 2. 创建后端目录
 
@@ -205,12 +206,19 @@ evas-epoch100 = [
 
 在 CI 中尚无可用的硬件 runner 时，将 `"enabled"` 设为 `false`；
 runner 就绪后改为 `true`。对于容器化 runner，参照现有条目（如 `hygon-dtk2604`）
-添加 `"container"` 块。
+设置 `"containerized": true` 并添加 `"container"` 块。
+
+`daily.yaml`、`unittest.yaml` 和 `command.yaml` 统一通过
+`backend-test-matrix.yaml` 解析该配置，再由 `backend-test.yaml` 执行单个后端测试。
+命令别名默认使用 `runner_label`；需要选择其他实际 runner 时，添加
+`"command_runners": {"别名": "runner标签"}`。新增容器厂商还需在
+`.github/scripts/backend-setup.sh` 中补充依赖安装分支，详见
+[共享后端测试](../cicd/backend-testing.md)。
 
 条目也可以只保存容器配置。例如 `nvidia-a100` 设置了 `"enabled": false` 且没有
-`label`，因此不会成为 `backend-tests` 的测试目标。共享的 `python-op-test.yaml`
+`label`，因此不会成为 `backend-tests` 的测试目标。共享的 `triton-test.yaml`
 工作流会读取它的 `container` 块（`runs_on_default`、`image`、`options`）来运行
-`python-op` 作业。
+`triton-test` 作业。
 
 ### 4.6 `.github/labeler.yml` — PR 标签规则
 

@@ -22,7 +22,12 @@ from . import accuracy_utils as utils
 
 def _reference(grad_output, indices, values, accumulate):
     """ATen formula of the ``_index_put_impl_`` backward (derivatives.yaml)."""
-    if utils.TO_CPU:
+    use_cpu = utils.TO_CPU or (
+        flag_gems.vendor_name == "ascend"
+        and not accumulate
+        and any(index is None for index in indices)
+    )
+    if use_cpu:
         grad_output = grad_output.cpu()
         indices = [i.cpu() if i is not None else None for i in indices]
         values = values.cpu()
@@ -32,13 +37,8 @@ def _reference(grad_output, indices, values, accumulate):
         grad_self = torch.ops.aten.index_put(
             grad_output, indices, torch.zeros_like(values), False
         )
-    # at::index ignores ``None`` slots (they only align dims); Python advanced
-    # indexing would turn them into newaxis, so strip them here.
-    tensor_indices = [i for i in indices if i is not None]
-    grad_values = (
-        grad_output[tensor_indices]
-        if len(tensor_indices) > 1
-        else grad_output[tensor_indices[0]]
+    grad_values = torch.ops.aten.index.Tensor(grad_output, indices).sum_to_size(
+        values.shape
     )
     return grad_self, grad_values
 
@@ -228,4 +228,23 @@ def test_index_put_impl_backward_no_index_identity():
         grad_output, None, [], values, False
     )
     assert torch.equal(grad_self, grad_output)
-    assert grad_values.numel() == 1
+    utils.gems_assert_equal(grad_values.cpu(), torch.zeros_like(values, device="cpu"))
+
+
+@pytest.mark.index_put_impl_backward_
+@pytest.mark.parametrize("accumulate", [False, True])
+def test_index_put_impl_backward_separated_axes(accumulate):
+    grad = torch.arange(60, dtype=torch.float32).reshape(3, 4, 5).transpose(0, 1)
+    indices = [torch.tensor([[0], [-1]]), None, torch.tensor([0, 2, -1])]
+    values = torch.zeros(1, 3, 1)
+    expected = _reference(grad, indices, values, accumulate)
+    device = flag_gems.device
+    actual = flag_gems.index_put_impl_backward_(
+        grad.to(device),
+        None,
+        [i.to(device) if i is not None else None for i in indices],
+        values.to(device),
+        accumulate,
+    )
+    for got, want in zip(actual, expected):
+        utils.gems_assert_equal(got.cpu(), want)

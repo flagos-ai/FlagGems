@@ -33,5 +33,5 @@ def logaddexp_func(x, y):
 
 
 def logaddexp(self, other):
-    logger.debug("GEMS_ENFLAME LOGADDEXP")
+    logger.debug("GEMS_ENFLAME_GCU300 LOGADDEXP")
     return logaddexp_func(self, other)

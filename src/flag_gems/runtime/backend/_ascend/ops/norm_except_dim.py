@@ -32,10 +32,13 @@ All arithmetic (|x|^pow, the sum, the root) is fp32; one rounding to the
 input dtype on store.
 """
 
+import logging
+
 import torch
-import torch_npu  # noqa: F401  import order is load-bearing in this environment
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -212,6 +215,7 @@ def _pick_bd(D, BK, esize):
 
 
 def norm_except_dim(v, pow=2, dim=0):
+    logger.debug("GEMS_ASCEND NORM_EXCEPT_DIM")
     ndim = v.dim()
     if not v.is_contiguous():
         v = v.contiguous()
