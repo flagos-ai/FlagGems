@@ -39,6 +39,8 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.shape_utils import broadcast_shapes
+from flag_gems.utils.type_utils import ELEMENTWISE_TYPE_PROMOTION_KIND, type_promotion
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
@@ -79,18 +81,27 @@ def _narrowed_i32_alias(t):
 @libentry()
 @triton.jit(do_not_specialize=["N"])
 def _lshift_flat_kernel(A, B, Out, N, BLOCK_SIZE: tl.constexpr, EVEN_N: tl.constexpr):
+    # ATen defines a count >= the element bit width as "shift every bit out",
+    # i.e. exactly 0. The backend instead masks the count to the element width
+    # (count 8 on int8 behaves like count 0), so out-of-range counts need an
+    # explicit select; in-range counts keep the plain shift.
+    bits: tl.constexpr = A.dtype.element_ty.primitive_bitwidth
     num_programs = tl.num_programs(0)
     for block in tl.range(tl.program_id(0), tl.cdiv(N, BLOCK_SIZE), num_programs):
         offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         if EVEN_N:
             a = tl.load(A + offsets)
             b = tl.load(B + offsets)
-            tl.store(Out + offsets, a << b)
+            bi = b.to(tl.int32)
+            shifted = tl.where((bi >= 0) & (bi < bits), a << b, tl.zeros_like(a))
+            tl.store(Out + offsets, shifted)
         else:
             mask = offsets < N
             a = tl.load(A + offsets, mask=mask, other=0)
             b = tl.load(B + offsets, mask=mask, other=0)
-            tl.store(Out + offsets, a << b, mask=mask)
+            bi = b.to(tl.int32)
+            shifted = tl.where((bi >= 0) & (bi < bits), a << b, tl.zeros_like(a))
+            tl.store(Out + offsets, shifted, mask=mask)
 
 
 @libentry()
@@ -110,11 +121,13 @@ def _lshift_i64_flat_kernel(
             a_lo = tl.load(A + o32)
             a_hi = tl.load(A + o32 + 1)
             b_lo = tl.load(B + o32)
+            b_hi = tl.load(B + o32 + 1)
         else:
             m32 = o32 < 2 * N
             a_lo = tl.load(A + o32, mask=m32, other=0)
             a_hi = tl.load(A + o32 + 1, mask=m32, other=0)
             b_lo = tl.load(B + o32, mask=m32, other=0)
+            b_hi = tl.load(B + o32 + 1, mask=m32, other=0)
         k = b_lo & 63
         kk = k & 31
         small = k < 32
@@ -123,6 +136,11 @@ def _lshift_i64_flat_kernel(
         carry = tl.where(kk == 0, 0, carry_u.to(tl.int32, bitcast=True))
         r_lo = tl.where(small, a_lo << kk, 0)
         r_hi = tl.where(small, (a_hi << kk) | carry, a_lo << kk)
+        # Same ATen saturation as the plain kernel: counts outside [0, 64)
+        # clear the whole 64-bit value.
+        in_range = (b_hi == 0) & (b_lo >= 0) & (b_lo < 64)
+        r_lo = tl.where(in_range, r_lo, tl.zeros_like(r_lo))
+        r_hi = tl.where(in_range, r_hi, tl.zeros_like(r_hi))
         if EVEN_N:
             tl.store(Out + o32, r_lo)
             tl.store(Out + o32 + 1, r_hi)
@@ -135,13 +153,17 @@ def _lshift_i64_flat_kernel(
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def bitwise_left_shift_func(x, y):
-    return x << y
+    # Counts >= the element width must zero the value (ATen semantics); the
+    # backend would otherwise mask the count and return x unchanged.
+    bits: tl.constexpr = x.dtype.primitive_bitwidth
+    return tl.where((y >= 0) & (y < bits), x << y, tl.zeros_like(x))
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def bitwise_left_shift_func_scalar(x, y):
-    return x << y
+    bits: tl.constexpr = x.dtype.primitive_bitwidth
+    return tl.where((y >= 0) & (y < bits), x << y, tl.zeros_like(x))
 
 
 def _lshift_use_flat(A, B):
@@ -204,12 +226,12 @@ def _lshift_flat_launch(A, B, out):
 
 
 def bitwise_left_shift(A, B):
-    logger.debug("GEMS_ENFLAME BITWISE_LEFT_SHIFT")
+    logger.debug("GEMS_ENFLAME_GCU400 BITWISE_LEFT_SHIFT")
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         if A.dtype == torch.int64 and B.dtype == torch.int64 and _int64_narrowed(A):
             a32 = _narrowed_i32_alias(A)
             b32 = _narrowed_i32_alias(B)
-            out = torch.empty_like(A)
+            out = torch.empty_like(A, memory_format=torch.contiguous_format)
             out32 = _narrowed_i32_alias(out)
             if _lshift_use_flat(a32, b32):
                 _lshift_flat_launch(a32, b32, out32)
@@ -218,29 +240,84 @@ def bitwise_left_shift(A, B):
             return out
         if _lshift_use_flat(A, B):
             return _lshift_flat_launch(A, B, torch.empty_like(A))
-        return bitwise_left_shift_func(A, B)
+        out_shape = broadcast_shapes((A.shape, B.shape))
+        _, out_dtype = type_promotion(
+            A, B, type_promotion=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+        )
+        out = torch.empty(out_shape, dtype=out_dtype, device=A.device)
+        bitwise_left_shift_func(A, B, out0=out)
+        return out
     elif isinstance(A, torch.Tensor):
         if A.dtype == torch.int64 and _int64_narrowed(A):
-            out = torch.empty_like(A)
+            out = torch.empty_like(A, memory_format=torch.contiguous_format)
             bitwise_left_shift_func_scalar(
                 _narrowed_i32_alias(A), B, out0=_narrowed_i32_alias(out)
             )
             return out
-        return bitwise_left_shift_func_scalar(A, B)
+        _, out_dtype = type_promotion(
+            A, B, type_promotion=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+        )
+        out = torch.empty(A.shape, dtype=out_dtype, device=A.device)
+        bitwise_left_shift_func_scalar(A, B, out0=out)
+        return out
     elif isinstance(B, torch.Tensor):
         if B.dtype == torch.int64 and _int64_narrowed(B):
-            out = torch.empty_like(B)
+            out = torch.empty_like(B, memory_format=torch.contiguous_format)
             bitwise_left_shift_func_scalar(
                 _narrowed_i32_alias(B), A, out0=_narrowed_i32_alias(out)
             )
             return out
-        return bitwise_left_shift_func_scalar(B, A)
+        _, out_dtype = type_promotion(
+            B, A, type_promotion=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+        )
+        out = torch.empty(B.shape, dtype=out_dtype, device=B.device)
+        bitwise_left_shift_func_scalar(B, A, out0=out)
+        return out
     else:
         return torch.tensor(A * B)
 
 
+def bitwise_left_shift_out(A, B, out):
+    """``lshift`` with a preallocated ``out`` (aten ``__lshift__.*_out``).
+
+    The out variant must not allocate, so every branch below writes into the
+    caller's tensor through the same kernels used by the allocating path: the
+    1D flat kernel when the fast-path preconditions hold (same shape/dtype,
+    contiguous, int dtypes) and the codegen pointwise kernels otherwise.  The
+    int64 narrowing workaround (P17) is repeated here because ``out`` shares
+    the receiver's physical layout.
+    """
+    logger.debug("GEMS_ENFLAME_GCU400 BITWISE_LEFT_SHIFT_OUT")
+    if isinstance(B, torch.Tensor):
+        if A.dtype == torch.int64 and B.dtype == torch.int64 and _int64_narrowed(A):
+            a32 = _narrowed_i32_alias(A)
+            b32 = _narrowed_i32_alias(B)
+            out32 = _narrowed_i32_alias(out)
+            if _lshift_use_flat(a32, b32):
+                _lshift_flat_launch(a32, b32, out32)
+            else:
+                bitwise_left_shift_func(a32, b32, out0=out32)
+            return out
+        if (
+            _lshift_use_flat(A, B)
+            and out.dtype == A.dtype
+            and out.shape == A.shape
+            and out.is_contiguous()
+        ):
+            return _lshift_flat_launch(A, B, out)
+        bitwise_left_shift_func(A, B, out0=out)
+        return out
+
+    if A.dtype == torch.int64 and _int64_narrowed(A):
+        a32 = _narrowed_i32_alias(A)
+        bitwise_left_shift_func_scalar(a32, B, out0=_narrowed_i32_alias(out))
+        return out
+    bitwise_left_shift_func_scalar(A, B, out0=out)
+    return out
+
+
 def bitwise_left_shift_(A, B):
-    logger.debug("GEMS_ENFLAME BITWISE_LEFT_SHIFT_")
+    logger.debug("GEMS_ENFLAME_GCU400 BITWISE_LEFT_SHIFT_")
     if isinstance(B, torch.Tensor):
         if A.dtype == torch.int64 and B.dtype == torch.int64 and _int64_narrowed(A):
             a32 = _narrowed_i32_alias(A)

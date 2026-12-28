@@ -105,7 +105,7 @@ def mse_loss_backward(grad_output, self, target, reduction=1):
     where factor = 1 for reduction=none/sum, N for reduction=mean
     (reduction: 0 = none, 1 = mean, 2 = sum)
     """
-    logger.debug("GEMS_ENFLAME MSE_LOSS_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 MSE_LOSS_BACKWARD")
 
     if self.numel() == 0:
         return torch.empty_like(self)

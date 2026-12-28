@@ -51,9 +51,6 @@ except Exception as vllm_import_error:
 
 # FlagGems wrapper under test
 from flag_gems.deprecated.fused_marlin_moe import QUANT_TYPE_UINT8B128
-from flag_gems.deprecated.fused_marlin_moe import (
-    fused_marlin_moe as gems_fused_marlin_moe,
-)
 
 from .. import base
 
@@ -238,7 +235,7 @@ def _gems_call_int8(
     topk_ids,
 ):
     """FlagGems' Triton wna16 fused_marlin_moe W8A16."""
-    return gems_fused_marlin_moe(
+    return flag_gems.fused_marlin_moe(
         hidden_states=hidden_states,
         w1=w1_q_wna16,
         w2=w2_q_wna16,

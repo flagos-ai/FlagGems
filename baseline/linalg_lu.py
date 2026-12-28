@@ -12,123 +12,81 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""NV baseline for ``linalg_lu``.
+"""NVIDIA baseline for linalg_lu (torch native).
 
-Native: ``torch._C._linalg.linalg_lu``
-
-Grid: 12 collection point(s) over 2 dtype(s), taken from the shapes and inputs
-this operator's benchmark uses (input shape, pivot).
+Self-contained module; depends only on torch. ``native()`` returns
+``torch.linalg.lu``; the manual pivot/unpack ``ops_lu`` composition that the
+benchmark substitutes on Ascend (no native kernel) is not needed here, since
+baselines are collected on NVIDIA. ``LinalgLuBenchmark`` overrides
+``set_shapes``, so ``core_shapes.yaml`` is not consulted: the 13 ``LU_SHAPES``
+entries are each run with ``pivot`` both ``True`` and ``False`` (26 cases; the
+``pivot=False`` path is CUDA-only). Dtypes (``_TEST_DTYPES``: fp32 and fp64 on
+NVIDIA) and the plain ``torch.randn`` input construction are copied from
+``benchmark/test_linalg_lu.py``. For an ``(*batch, m, n)`` input the result is
+``(P, L, U)`` with shapes ``(*batch, m, m)``, ``(*batch, m, k)`` and
+``(*batch, k, n)``, where ``k = min(m, n)``.
 """
 
-import _common
 import torch
 
 OP_NAME = "linalg_lu"
 DTYPES = [torch.float32, torch.float64]
 IS_INPLACE = False
-ATEN_NAME = "linalg_lu"
 
-NATIVE_UNAVAILABLE_REASON = None
 
-# One entry per collection point: the arguments of a single benchmark case.
-# "T" is a tensor of the case dtype, "T:<dtype>" one pinned to another dtype,
-# and "T!<kind>" one whose values are constrained (see _common.make_tensor).
-# Taken from this operator's own FlagGems benchmark, so a collected record
-# matches the case `--base-data` compares it against.
-GRID = [
-    {
-        "args": [["T", [16, 16]]],
-        "kwargs": {"pivot": True},
-        "key": [16, 16],
-    },
-    {
-        "args": [["T", [32, 32]]],
-        "kwargs": {"pivot": True},
-        "key": [32, 32],
-    },
-    {
-        "args": [["T", [64, 64]]],
-        "kwargs": {"pivot": True},
-        "key": [64, 64],
-    },
-    {
-        "args": [["T", [128, 128]]],
-        "kwargs": {"pivot": True},
-        "key": [128, 128],
-    },
-    {
-        "args": [["T", [256, 256]]],
-        "kwargs": {"pivot": True},
-        "key": [256, 256],
-    },
-    {
-        "args": [["T", [1024, 512]]],
-        "kwargs": {"pivot": True},
-        "key": [1024, 512],
-    },
-    {
-        "args": [["T", [32, 16]]],
-        "kwargs": {"pivot": True},
-        "key": [32, 16],
-    },
-    {
-        "args": [["T", [16, 32]]],
-        "kwargs": {"pivot": True},
-        "key": [16, 32],
-    },
-    {
-        "args": [["T", [128, 64]]],
-        "kwargs": {"pivot": True},
-        "key": [128, 64],
-    },
-    {
-        "args": [["T", [64, 128]]],
-        "kwargs": {"pivot": True},
-        "key": [64, 128],
-    },
-    {
-        "args": [["T", [4, 32, 32]]],
-        "kwargs": {"pivot": True},
-        "key": [4, 32, 32],
-    },
-    {
-        "args": [["T", [128, 16, 16]]],
-        "kwargs": {"pivot": True},
-        "key": [128, 16, 16],
-    },
+# benchmark/test_linalg_lu.py::LU_SHAPES
+_CASES = [
+    (16, 16),
+    (32, 32),
+    (64, 64),
+    (128, 128),
+    (256, 256),
+    (1024, 512),
+    (32, 16),
+    (16, 32),
+    (128, 64),
+    (64, 128),
+    (4, 32, 32),
+    (128, 16, 16),
+    (1024, 512, 512),
 ]
 
 
 def native():
-    """Resolve the NV native callable, or None when this build lacks it.
-
-    The benchmark times ``torch._C._linalg.linalg_lu``, whose signature differs from the raw ATen
-    overload (it wraps extra flags or a packed return). The grid holds that
-    call's arguments, so the baseline has to time the same entry point.
-    """
-    global NATIVE_UNAVAILABLE_REASON
-    op, reason = _common.resolve_path("torch._C._linalg.linalg_lu")
-    NATIVE_UNAVAILABLE_REASON = reason
-    return op
+    return torch.ops.aten.linalg_lu
 
 
 def grid():
-    return list(GRID)
+    return [
+        {"shape": case, "pivot": pivot} for case in _CASES for pivot in (True, False)
+    ]
 
 
 def build_inputs(binding, dtype, device):
-    args = tuple(_common.build_value(v, dtype, device) for v in binding["args"])
-    kwargs = {
-        key: _common.build_value(value, dtype, device)
-        for key, value in binding["kwargs"].items()
-    }
-    return args, kwargs
+    x = torch.randn(binding["shape"], dtype=dtype, device=device)
+    return (x,), {"pivot": binding["pivot"]}
 
 
 def key_shape(binding):
-    return binding["key"]
+    shape = "x".join(str(dim) for dim in binding["shape"])
+    return f"{shape}_pivot{binding['pivot']}"
 
 
 def config(binding, dtype):
-    args, kwargs = build_inputs(binding, dtype, "meta")
-    return _common.config_from_call(args, kwargs)
+    # LU returns (P, L, U) for an (*batch, m, n) input: P is (*batch, m, m),
+    # L is (*batch, m, k), U is (*batch, k, n), with k = min(m, n).
+    shape = list(binding["shape"])
+    m, n = shape[-2], shape[-1]
+    k = min(m, n)
+    batch = shape[:-2]
+    return {
+        "inputs": {
+            "x": {"shape": shape, "dtype": str(dtype)},
+        },
+        "outputs": {
+            "P": {"shape": batch + [m, m], "dtype": str(dtype)},
+            "L": {"shape": batch + [m, k], "dtype": str(dtype)},
+            "U": {"shape": batch + [k, n], "dtype": str(dtype)},
+        },
+        "dims": {"pivot": binding["pivot"]},
+    }

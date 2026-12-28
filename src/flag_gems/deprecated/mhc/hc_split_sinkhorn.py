@@ -405,13 +405,8 @@ def hc_split_sinkhorn(
                 num_stages=1,
             )
     else:
-        return mhc_split_sinkhorn_torch_ref(
-            mixes,
-            hc_scale,
-            hc_base,
-            hc_mult=hc_mult,
-            sinkhorn_iters=sinkhorn_iters,
-            eps=eps,
+        raise NotImplementedError(
+            "hc_split_sinkhorn requires a cuda device, eps == 1e-6 and hc_mult >= 1"
         )
 
     return (
@@ -419,33 +414,3 @@ def hc_split_sinkhorn(
         post.view(*outer_shape, hc_mult),
         comb.view(*outer_shape, hc_mult, hc_mult),
     )
-
-
-def mhc_split_sinkhorn_torch_ref(
-    mixes: torch.Tensor,
-    hc_scale: torch.Tensor,
-    hc_base: torch.Tensor,
-    hc_mult: int = 4,
-    sinkhorn_iters: int = 20,
-    eps: float = 1e-6,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    outer_shape = mixes.shape[:-1]
-    mix_hc = (2 + hc_mult) * hc_mult
-    assert mixes.shape[-1] == mix_hc
-
-    pre = torch.sigmoid(mixes[..., :hc_mult] * hc_scale[0] + hc_base[:hc_mult]) + eps
-    post = 2 * torch.sigmoid(
-        mixes[..., hc_mult : 2 * hc_mult] * hc_scale[1] + hc_base[hc_mult : 2 * hc_mult]
-    )
-    comb = mixes[..., 2 * hc_mult :].view(*outer_shape, hc_mult, hc_mult) * hc_scale[
-        2
-    ] + hc_base[2 * hc_mult :].view(hc_mult, hc_mult)
-
-    row_max = comb.max(dim=-1, keepdim=True).values
-    comb = (comb - row_max).exp()
-    comb = comb / comb.sum(dim=-1, keepdim=True) + eps
-    comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
-    for _ in range(sinkhorn_iters - 1):
-        comb = comb / (comb.sum(dim=-1, keepdim=True) + eps)
-        comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
-    return pre, post, comb

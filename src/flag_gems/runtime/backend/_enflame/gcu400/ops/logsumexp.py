@@ -26,8 +26,25 @@ from flag_gems.utils import triton_lang_extension as ext
 logger = logging.getLogger(__name__)
 
 
+def _non_inner_num_warps(args):
+    """Warps for the non-inner kernel, tuned per k-tile width.
+
+    The shared ``softmax_non_inner`` config always asks for four warps, but a
+    ``TILE_K`` of four combined with four or more warps aborts the worker on this
+    backend (``syncWorkerFunction`` raises a Sip error) whatever ``TILE_N`` and the
+    row count are, so that tile keeps two warps. Wider k tiles run fine with four,
+    and they are the ones that need them.
+    """
+    return 2 if args["TILE_K"] == 4 else 4
+
+
+# Same tiling as the shared config: only the warp count is decided here.
+_NON_INNER_HEURISTICS = dict(runtime.get_heuristic_config("softmax_non_inner"))
+_NON_INNER_HEURISTICS["num_warps"] = _non_inner_num_warps
+
+
 @libentry()
-@triton.heuristics(runtime.get_heuristic_config("softmax_non_inner"))
+@triton.heuristics(_NON_INNER_HEURISTICS)
 @triton.jit
 def logsumexp_kernel_non_inner(
     output_ptr,
@@ -246,7 +263,7 @@ def logsumexp_kernel_inner_rowloop(
 
 
 def logsumexp(inp, dim, keepdim=False):
-    logger.debug("GEMS_ENFLAME LOGSUMEXP")
+    logger.debug("GEMS_ENFLAME_GCU400 LOGSUMEXP")
 
     dims = tuple(dim) if isinstance(dim, (list, tuple)) else (dim,)
     normalized = []
@@ -362,13 +379,23 @@ def logsumexp(inp, dim, keepdim=False):
 # Backward tile budget: elements (fp32 operands) a single program owns in the inner path. The
 # adjoint is elementwise work over ``grad_out``/``out`` broadcast along the reduced axis, so the
 # budget only trades the per-program epilogue against the program count.
-BACKWARD_TILE_ELEMENTS = 16384
-NUM_WARPS_BACKWARD = 4
+BACKWARD_TILE_ELEMENTS = 65536
+NUM_WARPS_BACKWARD = 2
 BACKWARD_MIN_ROWS = 4
 BACKWARD_MAX_ROWS = 64
+BACKWARD_GRID = 48
 # Flat single-axis path: lanes per program (byte budget / operand size).
 BACKWARD_LANE_BYTES = 4096
 BACKWARD_MAX_BLOCK = 4096
+# Non-inner single-axis path: tile budget in fp32 operand elements (16-bit and 32-bit
+# operands have different sweet spots) and the fixed grid size that fills every GCU400
+# SIP without scheduling overhead.
+BACKWARD_AXIS_TILE_ELEMENTS_16 = 65536
+BACKWARD_AXIS_TILE_ELEMENTS_32 = 32768
+BACKWARD_AXIS_MAX_BLOCK_K = 2048
+BACKWARD_AXIS_MAX_ROWS = 256
+BACKWARD_AXIS_GRID = 48
+NUM_WARPS_BACKWARD_AXIS = 2
 # --- TUNING PARAMS END ---
 
 # ``out``/``grad_out`` metadata for the multi-axis adjoint, keyed by (shape, reduced axes). Both
@@ -394,22 +421,30 @@ def _logsumexp_backward_inner_kernel(
     ``out`` (keepdim) and ``grad_out`` are scalars per row, so one tile covers ``ROWS`` rows and
     the broadcast is implicit - the tile needs no index arithmetic at all.
     """
-    pid_r = tl.program_id(0)
-    pid_c = tl.program_id(1)
-    rows = pid_r * ROWS + tl.arange(0, ROWS)
-    cols = pid_c * BLOCK_N + tl.arange(0, BLOCK_N)
-    row_mask = rows < M
-    mask = row_mask[:, None] & (cols < N)[None, :]
-    grad_out = tl.load(grad_out_ptr + rows, mask=row_mask, other=0.0)
-    out = tl.load(out_ptr + rows, mask=row_mask, other=0.0)
-    offset = rows[:, None] * N + cols[None, :]
-    inp = tl.load(input_ptr + offset, mask=mask, other=0.0)
-    # Same rounding as ATen's composite expression: subtract and multiply in the operand dtype,
-    # exponentiate in fp32.
-    grad_in = grad_out[:, None] * tl.exp((inp - out[:, None]).to(tl.float32)).to(
-        grad_out.dtype
-    )
-    tl.store(grad_in_ptr + offset, grad_in, mask=mask)
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    n_row_tiles = (M + ROWS - 1) // ROWS
+    n_col_tiles = (N + BLOCK_N - 1) // BLOCK_N
+    total_tiles = n_row_tiles * n_col_tiles
+    cols_base = tl.arange(0, BLOCK_N)
+    rows_base = tl.arange(0, ROWS)
+    for tile in range(pid, total_tiles, num_progs):
+        row_tile = tile // n_col_tiles
+        col_tile = tile - row_tile * n_col_tiles
+        rows = row_tile * ROWS + rows_base
+        cols = col_tile * BLOCK_N + cols_base
+        row_mask = rows < M
+        mask = row_mask[:, None] & (cols < N)[None, :]
+        grad_out = tl.load(grad_out_ptr + rows, mask=row_mask, other=0.0)
+        out = tl.load(out_ptr + rows, mask=row_mask, other=0.0)
+        offset = rows[:, None] * N + cols[None, :]
+        inp = tl.load(input_ptr + offset, mask=mask, other=0.0)
+        # Same rounding as ATen's composite expression: subtract and multiply in the operand dtype,
+        # exponentiate in fp32.
+        grad_in = grad_out[:, None] * tl.exp((inp - out[:, None]).to(tl.float32)).to(
+            grad_out.dtype
+        )
+        tl.store(grad_in_ptr + offset, grad_in, mask=mask)
 
 
 @triton.jit
@@ -418,25 +453,44 @@ def _logsumexp_backward_axis_kernel(
     input_ptr,
     out_ptr,
     grad_in_ptr,
-    N_ELEMENTS,
-    NK: tl.constexpr,
-    K: tl.constexpr,
-    BLOCK: tl.constexpr,
+    M,
+    N,
+    K,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
 ):
-    """Adjoint of a single non-innermost reduction, one flat block per program.
+    """Adjoint of a single non-innermost reduction, tiled over (reduction, inner).
 
-    The keepdim source of element ``(m, n, k)`` is ``(m, k)``: with ``N*K`` and ``K`` as
-    compile-time constants both divisions fold into multiply-shift sequences.
+    The keepdim source of ``(m, n, k)`` is ``(m, k)``, so a tile broadcasts one
+    contiguous ``[BLOCK_K]`` row of ``grad_out``/``out`` across ``BLOCK_N``
+    reduction steps instead of re-loading it per element.
     """
     pid = tl.program_id(0)
-    index = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = index < N_ELEMENTS
-    source = (index // NK) * K + index % K
-    grad_out = tl.load(grad_out_ptr + source, mask=mask, other=0.0)
-    out = tl.load(out_ptr + source, mask=mask, other=0.0)
-    inp = tl.load(input_ptr + index, mask=mask, other=0.0)
-    grad_in = grad_out * tl.exp((inp - out).to(tl.float32)).to(grad_out.dtype)
-    tl.store(grad_in_ptr + index, grad_in, mask=mask)
+    num_progs = tl.num_programs(0)
+    n_tiles_n = (N + BLOCK_N - 1) // BLOCK_N
+    n_tiles_k = (K + BLOCK_K - 1) // BLOCK_K
+    tiles_per_m = n_tiles_n * n_tiles_k
+    total_tiles = M * tiles_per_m
+    cols = tl.arange(0, BLOCK_K)
+    rows = tl.arange(0, BLOCK_N)
+    for tile in range(pid, total_tiles, num_progs):
+        m = tile // tiles_per_m
+        rem = tile - m * tiles_per_m
+        n_tile = rem // n_tiles_k
+        k_tile = rem - n_tile * n_tiles_k
+        n_coords = n_tile * BLOCK_N + rows
+        k_coords = k_tile * BLOCK_K + cols
+        out_mask = k_coords < K
+        mask = (n_coords[:, None] < N) & out_mask[None, :]
+        source = m * K + k_coords
+        grad_out = tl.load(grad_out_ptr + source, mask=out_mask, other=0.0)
+        out = tl.load(out_ptr + source, mask=out_mask, other=0.0)
+        offset = (m * N + n_coords[:, None]) * K + k_coords[None, :]
+        inp = tl.load(input_ptr + offset, mask=mask, other=0.0)
+        grad_in = grad_out[None, :] * tl.exp((inp - out[None, :]).to(tl.float32)).to(
+            grad_out.dtype
+        )
+        tl.store(grad_in_ptr + offset, grad_in, mask=mask)
 
 
 @triton.jit
@@ -497,10 +551,21 @@ def _backward_inner(grad_out, inp, out, dim):
     grad_in = torch.empty_like(inp)
     if n_rows == 0 or n_reduce == 0:
         return grad_in
-    block_n = min(2048, triton.next_power_of_2(n_reduce))
+    block_n = min(4096, triton.next_power_of_2(n_reduce))
     rows = max(BACKWARD_MIN_ROWS, BACKWARD_TILE_ELEMENTS // block_n)
     rows = min(rows, BACKWARD_MAX_ROWS, triton.next_power_of_2(max(n_rows, 1)))
-    grid = (triton.cdiv(n_rows, rows), triton.cdiv(n_reduce, block_n))
+    n_col_tiles = triton.cdiv(n_reduce, block_n)
+    # Shrink the row tile to fill the fixed grid when the shape has too few tiles;
+    # only while the row count stays >= BACKWARD_MIN_ROWS.
+    if triton.cdiv(n_rows, rows) * n_col_tiles < BACKWARD_GRID:
+        target_row_tiles = triton.cdiv(BACKWARD_GRID, n_col_tiles)
+        rows = max(
+            BACKWARD_MIN_ROWS,
+            triton.next_power_of_2(triton.cdiv(n_rows, target_row_tiles)),
+        )
+        rows = min(rows, triton.next_power_of_2(max(n_rows, 1)))
+    n_tiles = triton.cdiv(n_rows, rows) * n_col_tiles
+    grid = (min(BACKWARD_GRID, n_tiles),)
     with torch_device_fn.device(inp.device):
         _logsumexp_backward_inner_kernel[grid](
             grad_out,
@@ -520,6 +585,9 @@ def _backward_inner(grad_out, inp, out, dim):
 def _backward_axis(grad_out, inp, out, dim):
     """Adjoint when a single non-innermost axis is reduced (``K > 1``)."""
     n_reduce = inp.shape[dim]
+    n_outer = 1
+    for size in inp.shape[:dim]:
+        n_outer *= size
     inner = 1
     for size in inp.shape[dim + 1 :]:
         inner *= size
@@ -527,18 +595,28 @@ def _backward_axis(grad_out, inp, out, dim):
     grad_in = torch.empty_like(inp)
     if n_elements == 0:
         return grad_in
-    block = _backward_lane_block(inp.element_size())
+    block_k = min(BACKWARD_AXIS_MAX_BLOCK_K, triton.next_power_of_2(max(inner, 1)))
+    tile_elements = (
+        BACKWARD_AXIS_TILE_ELEMENTS_32
+        if inp.element_size() >= 4
+        else BACKWARD_AXIS_TILE_ELEMENTS_16
+    )
+    rows = max(1, tile_elements // block_k)
+    rows = min(rows, BACKWARD_AXIS_MAX_ROWS, triton.next_power_of_2(max(n_reduce, 1)))
+    n_tiles = n_outer * triton.cdiv(n_reduce, rows) * triton.cdiv(inner, block_k)
+    grid = (min(BACKWARD_AXIS_GRID, n_tiles),)
     with torch_device_fn.device(inp.device):
-        _logsumexp_backward_axis_kernel[(triton.cdiv(n_elements, block),)](
+        _logsumexp_backward_axis_kernel[grid](
             grad_out,
             inp,
             out,
             grad_in,
-            n_elements,
-            NK=n_reduce * inner,
-            K=inner,
-            BLOCK=block,
-            num_warps=NUM_WARPS_BACKWARD,
+            n_outer,
+            n_reduce,
+            inner,
+            BLOCK_N=rows,
+            BLOCK_K=block_k,
+            num_warps=NUM_WARPS_BACKWARD_AXIS,
             num_stages=1,
         )
     return grad_in

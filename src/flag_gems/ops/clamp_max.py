@@ -16,50 +16,57 @@
 import logging
 
 import torch
-import triton
-import triton.language as tl
 
-from flag_gems.utils import pointwise_dynamic
+from flag_gems.ops.clamp import _ascend_fp64_clamp_grad, _clamp_impl, _is_ascend_fp64
+from flag_gems.utils.type_utils import convert_scalar_to_dtype
 
 logger = logging.getLogger(__name__)
 
-
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def clamp_max_func(x, maxi):
-    return tl.minimum(maxi, x.to(tl.float32))
+# The Ascend backend imports this compatibility name.
+_convert_scalar = convert_scalar_to_dtype
 
 
-def _convert_scalar(max_value, dtype):
-    # torch converts an integral scalar to the tensor's dtype before the op:
-    # values outside the dtype's range raise "value cannot be converted ...
-    # without overflow"; unsigned dtypes wrap negatives modulo 2**bits.
-    # Floating-point scalars are unaffected (they promote the result instead).
-    if not isinstance(max_value, int) or torch.is_tensor(max_value):
-        return max_value
-    if dtype.is_floating_point or dtype == torch.bool:
-        return max_value
-    info = torch.iinfo(dtype)
-    if dtype == torch.uint8:
-        # torch accepts unsigned scalars in [-255, 255] (mod 256), and rejects
-        # values outside that range including 0's ambiguous multiples.
-        if max_value < -255 or max_value > 255:
-            raise RuntimeError(
-                f"value cannot be converted to type {dtype} without overflow"
-            )
-        return max_value % 256
-    if max_value < info.min or max_value > info.max:
-        raise RuntimeError(
-            f"value cannot be converted to type {dtype} without overflow"
-        )
-    return max_value
+class ClampMaxFunction(torch.autograd.Function):
+    """Autograd wrapper for ``clamp_max``.
+
+    ``_FULL_CONFIG`` registers ``clamp_max`` with an Autograd-key fallthrough,
+    which drops ATen's own autograd formula, while the device key points at
+    this module's ``clamp_max`` -- a plain Python function that launches the
+    Triton forward but builds no graph. Without an autograd.Function here,
+    ``torch.clamp_max(...)`` under ``use_gems()`` returns a tensor with
+    ``requires_grad=False``. Wrapping the forward puts it back on a
+    differentiable path, and the ``backward`` below runs
+    ``flag_gems.ops.clamp_max_backward``.
+    """
+
+    @staticmethod
+    def forward(ctx, A, max_value):
+        ctx.save_for_backward(A)
+        ctx.max_value = max_value
+        return _clamp_impl(A, maxi=max_value, one_bound_op=True)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        # ``aten::clamp_max`` has no standalone backward operator, so the
+        # gradient runs a Triton kernel from
+        # ``flag_gems.ops.clamp_max_backward``.
+        (A,) = ctx.saved_tensors
+        if _is_ascend_fp64(A) and grad_output.dtype == torch.float64:
+            return _ascend_fp64_clamp_grad(grad_output, A, None, ctx.max_value), None
+        from flag_gems.ops.clamp_max_backward import clamp_max_backward
+
+        return clamp_max_backward(grad_output, A, ctx.max_value), None
 
 
 def clamp_max(A, max_value):
     logger.debug("GEMS CLAMP_MAX")
-    return clamp_max_func(A, _convert_scalar(max_value, A.dtype))
+    # Only differentiable inputs need the wrapper; a forward-only call keeps
+    # the plain kernel path so inference does not pay for autograd bookkeeping.
+    if torch.is_grad_enabled() and A.requires_grad:
+        return ClampMaxFunction.apply(A, max_value)
+    return _clamp_impl(A, maxi=max_value, one_bound_op=True)
 
 
 def clamp_max_(A, max_value):
     logger.debug("GEMS CLAMP_MAX_")
-    return clamp_max_func(A, _convert_scalar(max_value, A.dtype), out0=A)
+    return _clamp_impl(A, maxi=max_value, out=A, one_bound_op=True)

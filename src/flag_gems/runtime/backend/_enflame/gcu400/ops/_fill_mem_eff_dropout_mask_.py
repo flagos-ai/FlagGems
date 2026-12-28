@@ -86,7 +86,7 @@ def _fill_mem_eff_dropout_mask_kernel(
 
 
 def _fill_mem_eff_dropout_mask_(self, dropout_p, seed, offset):
-    logger.debug("GEMS_ENFLAME FILL_MEM_EFF_DROPOUT_MASK")
+    logger.debug("GEMS_ENFLAME_GCU400 FILL_MEM_EFF_DROPOUT_MASK")
     assert self.is_contiguous(), "self must be contiguous"
     assert self.dim() == 4, "_fill_mem_eff_dropout_mask_ expects a 4D tensor"
     assert self.dtype == torch.float32, "self must be a float32 tensor"

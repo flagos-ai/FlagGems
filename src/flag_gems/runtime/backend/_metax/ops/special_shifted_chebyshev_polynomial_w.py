@@ -133,7 +133,7 @@ def special_shifted_chebyshev_polynomial_w(x: torch.Tensor, n: torch.Tensor):
     Returns:
         Tensor with the computed polynomial values
     """
-    logger.debug("METAX GEMS SPECIAL_SHIFTED_CHEBYSHEV_POLYNOMIAL_W")
+    logger.debug("GEMS_METAX SPECIAL_SHIFTED_CHEBYSHEV_POLYNOMIAL_W")
     if torch.any(n > 20):
         raise ValueError(
             "n must be <= 20, got values up to {}. "
