@@ -19,7 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import broadcastable, libentry
+from flag_gems.utils import libentry
 from flag_gems.utils.shape_utils import bracket_next_power_of_2
 
 logger = logging.getLogger(__name__)
@@ -41,7 +41,10 @@ def masked_scatter_single_pass_kernel(
     src_indices = tl.cumsum(mask_ints, axis=0) - 1
 
     active = block_mask & mask_val
-    src_val = tl.load(src_ptr + src_indices, mask=active)
+    # A leading false lane has prefix zero. Address a real element even
+    # on lanes that do not write. Empty sources never reach this kernel.
+    safe_idx = tl.where(active, src_indices, 0)
+    src_val = tl.load(src_ptr + safe_idx)
     tl.store(inp_ptr + offsets, src_val, mask=active)
 
 
@@ -86,7 +89,8 @@ def masked_scatter_kernel(
 
         advance += tl.sum(select_ints, axis=0)
 
-        src_val = tl.load(src_ptr + global_src_idx, mask=select_mask)
+        safe_idx = tl.where(select_mask, global_src_idx, 0)
+        src_val = tl.load(src_ptr + safe_idx)
         tl.store(inp_ptr + offset, src_val, mask=select_mask)
 
         offset += BLOCK_SIZE
@@ -99,7 +103,8 @@ def masked_scatter_kernel(
     global_src_idx = advance + block_cumsum
 
     active = block_mask & select_mask
-    src_val = tl.load(src_ptr + global_src_idx, mask=active)
+    safe_idx = tl.where(active, global_src_idx, 0)
+    src_val = tl.load(src_ptr + safe_idx)
     tl.store(inp_ptr + offset, src_val, mask=active)
 
 
@@ -139,7 +144,8 @@ def masked_scatter_strided_single_pass_kernel(
     src_indices = tl.cumsum(mask_ints, axis=0) - 1
 
     active = block_mask & mask_val
-    src_val = tl.load(src_ptr + src_indices, mask=active)
+    safe_idx = tl.where(active, src_indices, 0)
+    src_val = tl.load(src_ptr + safe_idx)
     dst_offsets = _linear_to_strided_offset(offsets, shape_ptr, stride_ptr, NDIM)
     tl.store(inp_ptr + dst_offsets, src_val, mask=active)
 
@@ -177,7 +183,8 @@ def masked_scatter_strided_kernel(
 
         advance += tl.sum(select_ints, axis=0)
 
-        src_val = tl.load(src_ptr + global_src_idx, mask=select_mask)
+        safe_idx = tl.where(select_mask, global_src_idx, 0)
+        src_val = tl.load(src_ptr + safe_idx)
         dst_offsets = _linear_to_strided_offset(offset, shape_ptr, stride_ptr, NDIM)
         tl.store(inp_ptr + dst_offsets, src_val, mask=select_mask)
 
@@ -191,13 +198,16 @@ def masked_scatter_strided_kernel(
     global_src_idx = advance + block_cumsum
 
     active = block_mask & select_mask
-    src_val = tl.load(src_ptr + global_src_idx, mask=active)
+    safe_idx = tl.where(active, global_src_idx, 0)
+    src_val = tl.load(src_ptr + safe_idx)
     dst_offsets = _linear_to_strided_offset(offset, shape_ptr, stride_ptr, NDIM)
     tl.store(inp_ptr + dst_offsets, src_val, mask=active)
 
 
 def masked_scatter_impl(inp, mask, source, N, strided=False):
     true_count = mask.sum().item()
+    if true_count > source.numel():
+        raise RuntimeError("masked_scatter source has too few elements")
     if true_count == 0:
         return inp
 
@@ -272,41 +282,57 @@ def masked_scatter_impl(inp, mask, source, N, strided=False):
 
 def masked_scatter(inp, mask, source):
     logger.debug("GEMS_ASCEND MASKED_SCATTER")
+    from flag_gems.ops.masked_scatter import _validate
+    from flag_gems.ops.masked_scatter import masked_scatter as common_scatter
+    from flag_gems.ops.resolve_neg import resolve_neg
 
-    assert broadcastable(
-        inp.shape, mask.shape
-    ), "The shapes of the `mask` and the `input` tensor must be broadcastable"
-
-    _, mask = torch.broadcast_tensors(inp, mask)
-
-    out = inp.clone()
-    if not out.is_contiguous():
-        out = out.contiguous()
-    if not mask.is_contiguous():
-        mask = mask.contiguous()
-    if not source.is_contiguous():
-        source = source.contiguous()
-
-    N = out.numel()
-
-    masked_scatter_impl(out, mask, source, N)
-
-    return out
+    shape = _validate(inp, mask, source)
+    with torch_device_fn.device(inp.device):
+        # The native Ascend scan reads block counts on the host and uses
+        # int32 linear offsets. Keep the device scan for graphs and wide inputs.
+        expanded = inp.expand(shape)
+        if expanded.numel() >= 2**31 or torch_device_fn.is_current_stream_capturing():
+            return common_scatter(inp, mask, source)
+        out = resolve_neg(expanded).clone(memory_format=torch.contiguous_format)
+        if not out.numel():
+            return out
+        return masked_scatter_impl(
+            out,
+            mask.expand(shape).contiguous(),
+            resolve_neg(source).contiguous(),
+            out.numel(),
+        )
 
 
 def masked_scatter_(inp, mask, source):
     logger.debug("GEMS_ASCEND MASKED_SCATTER_")
+    from flag_gems.ops.masked_scatter import _validate
+    from flag_gems.ops.masked_scatter import masked_scatter_ as common_scatter
+    from flag_gems.ops.resolve_neg import resolve_neg
 
-    assert broadcastable(inp.shape, mask.shape)
-    _, mask = torch.broadcast_tensors(inp, mask)
-
-    mask = mask if mask.is_contiguous() else mask.contiguous()
-    source = source if source.is_contiguous() else source.contiguous()
-
-    N = inp.numel()
-    if N == 0:
+    shape = _validate(inp, mask, source)
+    if shape != inp.shape:
+        raise RuntimeError("masked_scatter_ cannot expand its destination")
+    if not inp.numel():
         return inp
+    if not inp.is_contiguous() and torch._debug_has_internal_overlap(inp) == 1:
+        raise RuntimeError("masked_scatter_ destination has internal overlap")
 
-    masked_scatter_impl(inp, mask, source, N, strided=not inp.is_contiguous())
-
+    with torch_device_fn.device(inp.device):
+        if inp.numel() >= 2**31 or torch_device_fn.is_current_stream_capturing():
+            return common_scatter(inp, mask, source)
+        dst = inp
+        if inp.is_neg():
+            dst = torch._neg_view(inp)
+            source = torch._neg_view(source)
+        mask = mask.expand(shape).contiguous()
+        source = resolve_neg(source).contiguous()
+        # Snapshot aliased reads before updating any destination element.
+        if torch._C._is_alias_of(dst, source):
+            source = source.clone()
+        if torch._C._is_alias_of(dst, mask):
+            mask = mask.clone()
+        masked_scatter_impl(
+            dst, mask, source, dst.numel(), strided=not dst.is_contiguous()
+        )
     return inp

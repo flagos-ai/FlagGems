@@ -20,6 +20,16 @@ import torch
 import flag_gems
 
 from . import base, consts
+from .conftest import Config
+
+# Native aten convolution_backward rejects grouped conv3d (groups > 1) on
+# enflame with TOPSATEN_STATUS_NOT_SUPPORT, so the multi-channel baseline
+# cannot be timed there; the single-channel baseline stays measured.
+_ENFLAME_GROUPED_CONV3D_BASELINE_SKIP_REASON = (
+    "enflame: native aten convolution_backward does not support grouped conv3d "
+    "(groups > 1) and aborts with TOPSATEN_STATUS_NOT_SUPPORT, so the native "
+    "baseline cannot be timed"
+)
 
 # (input shape, weight shape, stride, padding, dilation). The weight is
 # (C, 1, kD, kH, kW); C == 1 is the only shape for which ATen's own
@@ -126,8 +136,24 @@ class ConvDepthwise3DBackwardBenchmark(base.GenericBenchmark):
         self.shapes = CONV_DEPTHWISE3D_BACKWARD_CASES
         self.shape_desc = "(input shape, weight shape, stride, padding, dilation)"
 
+    def build_inputs(self, case):
+        inputs = super().build_inputs(case)
+        if flag_gems.vendor_name == "enflame":
+            # Depthwise weights are (C, 1, kD, kH, kW), so the group count is
+            # the input channel count, not weight.shape[1].
+            grouped = inputs[1].shape[1] > 1
+            Config.skip_native = grouped
+            Config.native_baseline_skip_reason = (
+                _ENFLAME_GROUPED_CONV3D_BASELINE_SKIP_REASON if grouped else None
+            )
+        return inputs
+
 
 @pytest.mark.conv_depthwise3d_backward
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=_ENFLAME_GROUPED_CONV3D_BASELINE_SKIP_REASON,
+)
 def test_conv_depthwise3d_backward():
     bench = ConvDepthwise3DBackwardBenchmark(
         case_fn=conv_depthwise3d_backward_case_fn,

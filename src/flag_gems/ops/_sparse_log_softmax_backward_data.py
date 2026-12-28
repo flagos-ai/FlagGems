@@ -50,6 +50,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.ops._sparse_log_softmax import triton_coalesce
 
 logger = logging.getLogger(__name__)
@@ -319,8 +320,11 @@ def _dense_kernel(
 # Host wrapper
 # ---------------------------------------------------------------------------
 
-_BLOCK_N = 128
-_BLOCK_C = 1024
+# The reduce/write kernels materialize (BLOCK_N, BLOCK_C) value tiles; the
+# 128x1024 tile exceeds MetaX C550's 4 KB/thread private-memory cap, so MetaX
+# uses a 32x64 tile.
+_BLOCK_N = 32 if runtime.device.vendor_name == "metax" else 128
+_BLOCK_C = 64 if runtime.device.vendor_name == "metax" else 1024
 _BLOCK_R = 64
 
 

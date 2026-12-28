@@ -37,17 +37,45 @@ def _input_fn(shape, dtype, device):
     yield inp, {"sorted": True, "return_inverse": True, "return_counts": False},
 
 
+if flag_gems.vendor_name == "enflame":
+
+    def _enflame_benchmark_op_name():
+        import sys
+
+        argv = sys.argv[1:]
+        for idx, arg in enumerate(argv):
+            if arg == "-m" and idx + 1 < len(argv):
+                expr = argv[idx + 1]
+                break
+            if arg.startswith("-m") and len(arg) > 2:
+                expr = arg[2:]
+                break
+        else:
+            return "unique"
+        return "unique2" if "unique2" in expr else "unique"
+
+
 @pytest.mark.unique
 @pytest.mark.unique2
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
 def test_unique2():
+    if flag_gems.vendor_name == "enflame":
+        op_name = _enflame_benchmark_op_name()
+    else:
+        op_name = "unique2"
     bench = UniqueBenchmark(
         input_fn=_input_fn,
-        op_name="unique2",
+        op_name=op_name,
         torch_op=torch.unique,
         dtypes=consts.INT_DTYPES,
     )
 
     bench.run()
+
+
+if flag_gems.vendor_name == "enflame":
+    # tools/run_tests.py selects benchmarks by the operator-id marker.
+    _enflame_op = _enflame_benchmark_op_name()
+    test_unique2.pytestmark.sort(key=lambda mark: mark.name != _enflame_op)

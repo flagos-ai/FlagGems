@@ -207,15 +207,18 @@ def quantized_max_pool1d_forward_kernel(
 
     # Neutral element for max: the minimum of the underlying integer dtype, so
     # that padding never wins against a real value.
-    max_acc = tl.full((BLOCK_L,), neutral, dtype=in_ptr.type.element_ty)
+    neutral_vec = tl.full((BLOCK_L,), neutral, dtype=in_ptr.type.element_ty)
+    max_acc = neutral_vec
 
     in_base = n_idx * in_stride_n + c_idx * in_stride_c
     for k in tl.static_range(0, kernel_size):
         l_in = l_out_offsets * stride - padding + k * dilation
         in_mask = (l_in >= 0) & (l_in < in_l) & out_mask
-        current = tl.load(
-            in_ptr + in_base + l_in * in_stride_l, mask=in_mask, other=neutral
-        )
+        # A masked load with mixed in/out-of-range lanes returns garbage on
+        # XPU; clamp the address and select the neutral element instead.
+        safe_l = tl.where(in_mask, l_in, 0)
+        current = tl.load(in_ptr + in_base + safe_l * in_stride_l)
+        current = tl.where(in_mask, current, neutral_vec)
         max_acc = tl.maximum(max_acc, current)
 
     out_base = n_idx * out_stride_n + c_idx * out_stride_c
