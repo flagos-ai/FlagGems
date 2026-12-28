@@ -67,7 +67,6 @@ from flag_gems.ops.log1p import log1p_func
 from flag_gems.ops.log2 import log2_func
 from flag_gems.ops.log10 import log10_func
 from flag_gems.ops.neg import neg_func
-from flag_gems.ops.reciprocal import reciprocal_func
 from flag_gems.ops.sigmoid import sigmoid_forward
 from flag_gems.ops.sin import sin_func
 from flag_gems.ops.sinh import sinh_kernel
@@ -430,6 +429,19 @@ def _abs_func(x):
 
 
 @triton.jit
+def _reciprocal_func(x):
+    # ``ops.reciprocal.reciprocal_func`` now takes the compute dtype as an
+    # explicit constexpr so the single-tensor wrapper can pick fp32 opmath for
+    # the half types.  The foreach executor hands this body a value already
+    # cast to the output dtype and calls it with one argument, so spell the
+    # same compute-dtype policy here (fp64 stays fp64, everything else runs in
+    # fp32 and is narrowed on store by the executor).
+    if x.dtype == tl.float64:
+        return 1.0 / x
+    return 1.0 / x.to(tl.float32)
+
+
+@triton.jit
 def _abs_complex_func(re, im):
     # Modulus of a complex value.  The executor passes the real and imaginary
     # components separately because Triton has no complex dtype.
@@ -663,7 +675,7 @@ UNARY_OPS: Dict[str, UnaryOp] = {
         UnaryOp("neg", _scalar_fn(neg_func), same_dtype, NO_BOOL, c_neg),
         UnaryOp(
             "reciprocal",
-            _scalar_fn(reciprocal_func),
+            _reciprocal_func,
             int_to_float,
             NO_COMPLEX32,
             c_reciprocal,

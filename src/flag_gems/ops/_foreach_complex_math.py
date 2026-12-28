@@ -22,14 +22,20 @@ from flag_gems.utils import tl_extra_shim
 _sinh = tl_extra_shim.sinh
 _cosh = tl_extra_shim.cosh
 _atan2 = tl_extra_shim.atan2
-_hypot = tl_extra_shim.hypot
 
 
 @triton.jit
 def _hypot_fn(re, im):
-    # The libdevice formulation keeps the intermediate in range, so a large
-    # finite component does not overflow when squared.
-    return _hypot(re, im)
+    # Scale by the larger component before squaring so a large finite
+    # component cannot overflow to inf (some backends lower libdevice's
+    # ``hypot`` to the naive ``sqrt(re**2 + im**2)``, which does).
+    a = tl.abs(re)
+    b = tl.abs(im)
+    big = tl.maximum(a, b)
+    small = tl.minimum(a, b)
+    r = tl.where(big == 0.0, 0.0, small / big)
+    # ``inf / inf`` in ``r`` is NaN; hypot(inf, inf) is inf.
+    return tl.where(big == float("inf"), big, big * tl.sqrt(1.0 + r * r))
 
 
 @triton.jit

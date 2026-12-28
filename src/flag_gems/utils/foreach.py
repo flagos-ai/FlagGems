@@ -465,31 +465,46 @@ def foreach_unary_kernel(
 
     idx = offset + tl.arange(0, BLOCK)
     if (in_v & 15) == 0 and (out_v & 15) == 0:
-        in_ptr = tl.multiple_of(in_v.to(tl.pointer_type(IN_DT)), 16)
-        out_ptr = tl.multiple_of(out_v.to(tl.pointer_type(OUT_DT)), 16)
+        in_ptr = tl.multiple_of(_unary_storage_pointer(in_v, IN_DT), 16)
+        out_ptr = tl.multiple_of(_unary_storage_pointer(out_v, OUT_DT), 16)
         if offset + BLOCK <= n_elements:
             x = tl.load(in_ptr + idx)
-            tl.store(out_ptr + idx, fn(x.to(OUT_DT)).to(OUT_DT))
+            if _ASCEND_BOOL_BYTE_STORAGE and IN_DT == tl.int1:
+                x = x.to(tl.int1)
+            y = fn(x.to(OUT_DT)).to(OUT_DT)
+            if _ASCEND_BOOL_BYTE_STORAGE and OUT_DT == tl.int1:
+                y = y.to(tl.uint8)
+            tl.store(out_ptr + idx, y)
         else:
             # Last chunk of a tensor: keep the masked path.  Programs past a
             # shorter tensor's count land here too and touch nothing.
             mask = idx < n_elements
             x = tl.load(in_ptr + idx, mask=mask, other=0)
-            tl.store(out_ptr + idx, fn(x.to(OUT_DT)).to(OUT_DT), mask=mask)
+            if _ASCEND_BOOL_BYTE_STORAGE and IN_DT == tl.int1:
+                x = x.to(tl.int1)
+            y = fn(x.to(OUT_DT)).to(OUT_DT)
+            if _ASCEND_BOOL_BYTE_STORAGE and OUT_DT == tl.int1:
+                y = y.to(tl.uint8)
+            tl.store(out_ptr + idx, y, mask=mask)
     else:
         # Sliced or otherwise unaligned tensor: no vector access is available,
         # so run exactly the loop this kernel has always run.
-        in_ptr = in_v.to(tl.pointer_type(IN_DT))
-        out_ptr = out_v.to(tl.pointer_type(OUT_DT))
+        in_ptr = _unary_storage_pointer(in_v, IN_DT)
+        out_ptr = _unary_storage_pointer(out_v, OUT_DT)
         mask = idx < n_elements
         x = tl.load(in_ptr + idx, mask=mask, other=0)
+        if _ASCEND_BOOL_BYTE_STORAGE and IN_DT == tl.int1:
+            x = x.to(tl.int1)
         # The value is promoted to the output dtype *before* the math runs,
         # which is what ``pointwise_dynamic`` does for its scalar functions.
         # Those functions commonly end in ``.to(x.dtype)``, so handing them an
         # unpromoted integer would truncate the result: ``log1p`` on int64
         # measured 0.693 of error until the promotion was moved ahead of the
         # call.
-        tl.store(out_ptr + idx, fn(x.to(OUT_DT)).to(OUT_DT), mask=mask)
+        y = fn(x.to(OUT_DT)).to(OUT_DT)
+        if _ASCEND_BOOL_BYTE_STORAGE and OUT_DT == tl.int1:
+            y = y.to(tl.uint8)
+        tl.store(out_ptr + idx, y, mask=mask)
 
 
 @triton.jit
@@ -686,6 +701,16 @@ _ASCEND_BOOL_BYTE_STORAGE = tl.constexpr(_runtime_device.vendor_name == "ascend"
 
 @triton.jit
 def _binary_storage_pointer(raw, DT: tl.constexpr):
+    if _ASCEND_BOOL_BYTE_STORAGE and DT == tl.int1:
+        return raw.to(tl.pointer_type(tl.uint8))
+    else:
+        return raw.to(tl.pointer_type(DT))
+
+
+@triton.jit
+def _unary_storage_pointer(raw, DT: tl.constexpr):
+    # Same bool-byte escape as ``_binary_storage_pointer``: a ``ptr<i1>``
+    # produced by ``int_to_ptr`` crashes Ascend's TritonToLinalg pass.
     if _ASCEND_BOOL_BYTE_STORAGE and DT == tl.int1:
         return raw.to(tl.pointer_type(tl.uint8))
     else:

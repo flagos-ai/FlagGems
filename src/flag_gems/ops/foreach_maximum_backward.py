@@ -72,7 +72,11 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils.foreach import check_tensor_list, tl_dtype
+from flag_gems.utils.foreach import (
+    _scalar_by_value_supported,
+    check_tensor_list,
+    tl_dtype,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -209,8 +213,11 @@ def _launch_group(indices, self_list, grad_list, scalars, device, dtype):
     # ``.Scalar`` broadcasts one value to every position: when the scalars are
     # all equal there is nothing for an array to index and the value travels
     # as a kernel argument; a real per-tensor list takes the device buffer.
+    # Some backends cannot lower the fp64-by-value to narrow-dtype cast
+    # (Ascend links ``__truncdfhf2``/``__truncdfsf2`` from libdevice), so the
+    # shared predicate keeps those dtypes on the device-array route.
     common = scalars[0] if len(set(scalars)) == 1 else None
-    by_value = common is not None
+    by_value = common is not None and _scalar_by_value_supported(dtype)
     if by_value:
         scalar_buf = meta  # unused by the kernel; keeps the pointer slot valid
         scalar_value = float(common)

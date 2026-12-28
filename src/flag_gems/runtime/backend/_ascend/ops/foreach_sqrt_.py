@@ -359,8 +359,10 @@ def _warm(jit_fn, cache, key, values, grid):
     if _triton_driver is None or getattr(jit_fn, "pre_run_hooks", None):
         return None
     try:
-        kern = jit_fn.foreach_sqrt_(*values, grid=grid, warmup=True)
-        entry = (kern, kern.foreach_sqrt_, kern.function, kern.packed_metadata)
+        kern = jit_fn.warmup(*values, grid=grid)
+        if hasattr(kern, "result"):
+            kern = kern.result()
+        entry = (kern, kern.run, kern.function, kern.packed_metadata)
     except Exception:
         return None
     cache[key] = entry
@@ -374,8 +376,8 @@ def _fast_launch(entry, grid, values, dev):
     size = len(grid)
     grid_1 = grid[1] if size > 1 else 1
     grid_2 = grid[2] if size > 2 else 1
-    metadata = kern.launch_metadata(grid, stream, *values)
     if _triton_knobs is None:
+        metadata = kern.launch_metadata(grid, stream, *values)
         launcher(
             grid_0,
             grid_1,
@@ -390,6 +392,9 @@ def _fast_launch(entry, grid, values, dev):
         )
     else:
         runtime = _triton_knobs.runtime
+        metadata = kern.launch_metadata(
+            grid, stream, *values
+        ) if (runtime.launch_enter_hook or runtime.launch_exit_hook) else None
         launcher(
             grid_0,
             grid_1,
