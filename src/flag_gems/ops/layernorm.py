@@ -28,6 +28,8 @@ from flag_gems.utils.layer_norm_backward import (
     legacy_layer_norm_backward,
     prev_multiple_of,
 )
+from flag_gems.utils.normalization_helpers import dense_norm_operand
+from flag_gems.utils.reduction_helpers import fill_scalar_
 
 
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
@@ -342,12 +344,12 @@ def _native_layer_norm_native_layer_norm_layer_norm_backward(
     if output_mask is None:
         output_mask = (True, weight is not None, bias is not None)
     N = math.prod(normalized_shape)
-    if N == 0:
-        # All requested tensors are empty: no reduction or GPU launch is needed.
-        # Native still requires the corresponding affine tensor when requested.
+    if input.numel() == 0:
+        # Native requires the requested affine operands even when there are no
+        # rows. If N > 0, each requested affine gradient is a vector of zeros.
         if (output_mask[1] and weight is None) or (output_mask[2] and bias is None):
             raise RuntimeError("tensor does not have a device")
-        return (
+        grads = (
             (
                 torch.empty_like(input, memory_format=torch.contiguous_format)
                 if output_mask[0]
@@ -364,10 +366,16 @@ def _native_layer_norm_native_layer_norm_layer_norm_backward(
                 else None
             ),
         )
+        _zero_affine_grads(grads[1], grads[2], N)
+        return grads
     M = input.numel() // N
+    # The fused backward keeps several FP32 intermediates for the entire tile.
+    # Bound its live elements on Ascend 910B; larger tiles use the existing
+    # row/affine reductions which stream bounded subsets of the input.
+    small_tile_limit = 4096 if runtime.device.vendor_name == "ascend" else 16384
     if (
         M > 0
-        and triton.next_power_of_2(M) * triton.next_power_of_2(N) <= 16384
+        and triton.next_power_of_2(M) * triton.next_power_of_2(N) <= small_tile_limit
         and all(
             (
                 tensor is None or tensor.is_contiguous()
@@ -491,18 +499,21 @@ def layer_norm_persistent_kernel(
 ):
     # using 1d tile makes code clean
     # Map the program id to the row of X and Y it should compute.
+    cdtype: tl.constexpr = (
+        tl.float64 if in_ptr.dtype.element_ty == tl.float64 else tl.float32
+    )
     pid = ext.program_id(0)
 
     n_offsets = tl.arange(0, TILE_N)
     mask = n_offsets < N
 
-    x = tl.load(in_ptr + pid * N + n_offsets, mask, other=0.0).to(tl.float32)
+    x = tl.load(in_ptr + pid * N + n_offsets, mask, other=0.0).to(cdtype)
     m = tl.sum(x) / N
     d = x - m  # deviation
     s = tl.where(mask, d * d, 0)
     sum_square = tl.sum(s)  # sum of square of deviation
     var = sum_square / N
-    rstd = tl.math.rsqrt(var + eps)
+    rstd = 1.0 / tl.sqrt(var + eps)
 
     tl.store(out_mean_ptr + pid, m)
     tl.store(out_rstd_ptr + pid, rstd)
@@ -540,6 +551,9 @@ def layer_norm_persistent_kernel_multiline(
     TILE_N: tl.constexpr,
 ):
     # Map the program id to the row of X and Y it should compute.
+    cdtype: tl.constexpr = (
+        tl.float64 if in_ptr.dtype.element_ty == tl.float64 else tl.float32
+    )
     pid = ext.program_id(0)
     m_offsets = pid * TILE_M + tl.arange(0, TILE_M)
     m_mask = m_offsets < M
@@ -548,15 +562,13 @@ def layer_norm_persistent_kernel_multiline(
     n_mask = n_offsets < N
     mask = m_mask[:, None] & n_mask
 
-    x = tl.load(in_ptr + m_offsets[:, None] * N + n_offsets, mask, other=0.0).to(
-        tl.float32
-    )
+    x = tl.load(in_ptr + m_offsets[:, None] * N + n_offsets, mask, other=0.0).to(cdtype)
     m = tl.sum(x, axis=1) / N
     d = x - m[:, None]  # deviation
     s = tl.where(mask, d * d, 0)
     sum_square = tl.sum(s, axis=1)  # sum of square of deviation
     var = sum_square / N
-    rstd = tl.math.rsqrt(var + eps)
+    rstd = 1.0 / tl.sqrt(var + eps)
 
     tl.store(out_mean_ptr + m_offsets, m, mask=m_mask)
     tl.store(out_rstd_ptr + m_offsets, rstd, mask=m_mask)
@@ -593,17 +605,20 @@ def layer_norm_loop_kernel(
     TILE_N: tl.constexpr,
 ):
     # Map the program id to the row of X and Y it should compute.
+    cdtype: tl.constexpr = (
+        tl.float64 if in_ptr.dtype.element_ty == tl.float64 else tl.float32
+    )
     pid = ext.program_id(0)
 
     # Compute mean
-    m = tl.zeros((TILE_N,), dtype=tl.float32)  # mean
-    s = tl.zeros((TILE_N,), dtype=tl.float32)  # sum((x - m)^2)
+    m = tl.zeros((TILE_N,), dtype=cdtype)  # mean
+    s = tl.zeros((TILE_N,), dtype=cdtype)  # sum((x - m)^2)
     cnt = tl.zeros((TILE_N,), dtype=tl.int32)
     num_steps = tl.cdiv(N, TILE_N)
     for step in range(0, num_steps - 1, 1):
         start_n = step * TILE_N
         n_offsets = start_n + tl.arange(0, TILE_N)
-        x = tl.load(in_ptr + pid * N + n_offsets).to(tl.float32)
+        x = tl.load(in_ptr + pid * N + n_offsets).to(cdtype)
         new_m = m + (x - m) / (step + 1)
         new_s = s + (x - new_m) * (x - m)
         cnt += 1
@@ -615,7 +630,7 @@ def layer_norm_loop_kernel(
         start_n = step * TILE_N
         n_offsets = start_n + tl.arange(0, TILE_N)
         mask = n_offsets < N
-        x = tl.load(in_ptr + pid * N + n_offsets, mask=mask).to(tl.float32)
+        x = tl.load(in_ptr + pid * N + n_offsets, mask=mask, other=0.0).to(cdtype)
         new_m = tl.where(mask, m + (x - m) / (step + 1), m)
         new_s = tl.where(mask, s + (x - new_m) * (x - m), s)
         cnt += mask.to(tl.int32)
@@ -624,7 +639,7 @@ def layer_norm_loop_kernel(
 
     final_m = tl.sum(m * cnt) / N
     var = tl.sum(s + cnt * (m - final_m) * (m - final_m)) / N
-    rstd = tl.math.rsqrt(var + eps)
+    rstd = 1.0 / tl.sqrt(var + eps)
     m = final_m
     # Write mean / rstd
     tl.store(out_mean_ptr + pid, m)
@@ -642,7 +657,7 @@ def layer_norm_loop_kernel(
             mask=mask,
             other=0.0,
             eviction_policy="evict_first",
-        ).to(tl.float32)
+        ).to(cdtype)
         if weight_ptr is None:
             w = 1
         else:
@@ -657,7 +672,7 @@ def layer_norm_loop_kernel(
     for start_n in range(TILE_N, N, TILE_N):
         n_offsets = (prev_multiple - start_n) + tl.arange(0, TILE_N)
         x = tl.load(in_ptr + pid * N + n_offsets, eviction_policy="evict_first").to(
-            tl.float32
+            cdtype
         )
         if weight_ptr is None:
             w = 1
@@ -674,12 +689,39 @@ def layer_norm_loop_kernel(
 def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     logger.debug("GEMS LAYERNORM_FORWARD")
 
+    normalized_shape = tuple(normalized_shape)
+    if (
+        not normalized_shape
+        or tuple(input.shape[-len(normalized_shape) :]) != normalized_shape
+    ):
+        raise RuntimeError(
+            "normalized_shape must match a nonempty suffix of input.shape"
+        )
+    if not input.dtype.is_floating_point:
+        raise RuntimeError("layer_norm requires a floating point input")
+    for parameter in (weight, bias):
+        if parameter is not None and (
+            tuple(parameter.shape) != normalized_shape
+            or parameter.device != input.device
+        ):
+            raise RuntimeError(
+                "layer_norm affine parameters must match normalized_shape and device"
+            )
+    for parameter in (weight, bias):
+        if parameter is not None and parameter.dtype != input.dtype:
+            if (
+                input.dtype not in (torch.float16, torch.bfloat16)
+                or parameter.dtype != torch.float32
+            ):
+                raise RuntimeError(
+                    "layer_norm affine dtype must match the input or its accumulation dtype"
+                )
     N = math.prod(normalized_shape)
-    M = input.numel() // N
+    M = math.prod(input.shape[: -len(normalized_shape)])
 
-    input = input.contiguous()
-    weight = None if weight is None else weight.contiguous()
-    bias = None if bias is None else bias.contiguous()
+    input = dense_norm_operand(input)
+    weight = dense_norm_operand(weight)
+    bias = dense_norm_operand(bias)
     y = torch.empty_like(input)
 
     # NOTE: ATen keeps these statistics in the accumulation dtype, which is
@@ -689,6 +731,11 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     stats_dtype = torch.promote_types(input.dtype, torch.float32)
     mean = torch.empty(M, dtype=stats_dtype, device=input.device)
     rstd = torch.empty(M, dtype=stats_dtype, device=input.device)
+    if M == 0 or N == 0:
+        if N == 0:
+            fill_scalar_(mean, 0)
+            fill_scalar_(rstd, float("nan"))
+        return y, mean, rstd
 
     with torch_device_fn.device(input.device):
         if N <= 128:
@@ -756,7 +803,20 @@ def layer_norm_backward(
         rstd = rstd.resolve_neg()
         if weight is not None:
             weight = weight.resolve_neg()
-        if runtime.device.vendor_name == "thead" and input.numel():
+        # The strided kernels accumulate in FP32. Use the shared kernels for FP64.
+        if input.numel() and (
+            input.dtype == torch.float64 or runtime.device.vendor_name == "thead"
+        ):
+            if runtime.device.vendor_name == "thead":
+                # This backend already uses the dense legacy kernel. Pack its
+                # strided operands with the shared copy provider before the
+                # legacy entry, rather than dispatching native clone.
+                grad_out = dense_norm_operand(grad_out)
+                input = dense_norm_operand(input)
+                mean = dense_norm_operand(mean)
+                rstd = dense_norm_operand(rstd)
+                weight = dense_norm_operand(weight)
+                bias = dense_norm_operand(bias)
             return legacy_layer_norm_backward(
                 grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
             )
