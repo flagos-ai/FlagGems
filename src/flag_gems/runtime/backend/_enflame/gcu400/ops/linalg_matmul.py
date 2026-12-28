@@ -138,6 +138,7 @@ def _launch_bmm_tile(a, b, out, block_m, block_n, block_k, num_warps, num_stages
     N = b.shape[2]
     total_tiles = batch * triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
     grid = (min(total_tiles, 24 if ws else 48),)
+    b_trans = b.stride(1) == 1 and b.stride(2) != 1
     bmm_kernel[grid](
         a,
         b,
@@ -148,13 +149,13 @@ def _launch_bmm_tile(a, b, out, block_m, block_n, block_k, num_warps, num_stages
         K,
         a.stride(0),
         a.stride(1),
-        a.stride(2),
         b.stride(0),
         b.stride(1),
         b.stride(2),
         out.stride(0),
         out.stride(1),
         out.stride(2),
+        B_TRANS=b_trans,
         dot_out_dtype=tl.float32,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
