@@ -192,11 +192,9 @@ def test_log10_backward_special_values(dtype):
 def test_log10_backward_ascend_fp16_rounding():
     ref_x = torch.full((257,), 0.52099609375, dtype=torch.float16, requires_grad=True)
     ref_grad = torch.full_like(ref_x, -0.759765625)
-    x = ref_x.detach().to(flag_gems.device).requires_grad_()
+    x = ref_x.detach().to(flag_gems.device)
 
     (expected,) = torch.autograd.grad(torch.log10(ref_x), ref_x, ref_grad)
-    (actual,) = torch.autograd.grad(
-        flag_gems.log10_backward(x), x, ref_grad.to(flag_gems.device)
-    )
+    actual = flag_gems.log10_backward(ref_grad.to(flag_gems.device), x)
 
     utils.gems_assert_equal(actual, expected)

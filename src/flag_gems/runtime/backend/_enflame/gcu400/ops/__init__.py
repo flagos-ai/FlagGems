@@ -785,7 +785,6 @@ from ._foreach_binary import (
     _foreach_clamp_min__Scalar,
     _foreach_clamp_min__ScalarList,
     _foreach_copy,
-    _foreach_copy_,
     _foreach_div_List,
     _foreach_div_Scalar,
     _foreach_div_ScalarList,
@@ -813,6 +812,7 @@ from ._foreach_binary import (
     _foreach_sub_List,
     _foreach_sub__List,
 )
+from .foreach_copy_ import _foreach_copy_
 from ._foreach_reduction import _foreach_max, _foreach_norm
 from ._foreach_unary import (
     _foreach_abs,

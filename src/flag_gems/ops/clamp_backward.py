@@ -30,6 +30,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.scalar_promotion import cast_operand, kernel_dtype, scalar_payload
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,9 @@ def _clamp_backward_kernel(
     min_value,
     max_value,
     bucket,
+    DTYPE: tl.constexpr,
+    MIN_BITS: tl.constexpr,
+    MAX_BITS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
@@ -56,7 +60,9 @@ def _clamp_backward_kernel(
     # element equal to min or max still receives grad_output. A NaN input fails
     # both comparisons and therefore gets zero, matching aten. When min > max the
     # clamp is saturated everywhere and the gradient is zero.
-    out = tl.where((x >= min_value) & (x <= max_value), g, 0.0)
+    low = cast_operand(min_value, DTYPE, MIN_BITS)
+    high = cast_operand(max_value, DTYPE, MAX_BITS)
+    out = tl.where((x >= low) & (x <= high), g, 0.0)
     tl.store(out_ptr + offs, out, mask=mask)
 
 
@@ -112,8 +118,22 @@ def clamp_backward(grad_output, self, min_value=None, max_value=None):
     # conversion as float ones).
     min_value = torch.tensor(min_value, dtype=x.dtype).item()
     max_value = torch.tensor(max_value, dtype=x.dtype).item()
+    # Match the scalar ABI used by the forward for FP64 boundaries.
+    min_value, min_bits = scalar_payload(min_value, x.dtype)
+    max_value, max_bits = scalar_payload(max_value, x.dtype)
     bucket = _bucket(n)
     grid = lambda meta: (triton.cdiv(n, meta["BLOCK"]),)
     with torch_device_fn.device(x.device):
-        _clamp_backward_kernel[grid](g, x, out, n, min_value, max_value, bucket)
+        _clamp_backward_kernel[grid](
+            g,
+            x,
+            out,
+            n,
+            min_value,
+            max_value,
+            bucket,
+            kernel_dtype(x.dtype),
+            min_bits,
+            max_bits,
+        )
     return out
