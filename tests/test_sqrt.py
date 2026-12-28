@@ -101,6 +101,12 @@ def test_sqrt_backward_layout(dtype, layout):
 @pytest.mark.sqrt_backward
 @pytest.mark.parametrize("dtype", utils.ALL_FLOAT_DTYPES)
 def test_sqrt_backward_special_values(dtype):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device aten torch.sqrt(-0.0) returns +0.0, so the device "
+            "autograd reference yields -inf at index 1 while the FlagGems kernel "
+            "matches CPU semantics; --ref cpu is unaffected"
+        )
     inp = torch.tensor(
         [0.0, -0.0, -1.0, float("inf"), float("nan"), 1.0],
         dtype=dtype,
