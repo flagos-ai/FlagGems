@@ -439,10 +439,10 @@ def test_grouped_gemm_w8a8_fp8_partial_n_tile(
     flag_gems.vendor_name != "mthreads" or not BLOCK_SCALED_FP8,
     reason="requires MThreads block-scaled FP8 grouped GEMM",
 )
-def test_grouped_gemm_w8a8_fp8_odd_tile_pair(
+def test_grouped_gemm_w8a8_fp8_single_row_tail_expert(
     grouped_gemm_operator, grouped_gemm_inputs
 ):
-    # Seventeen M tiles. The last expert owns just one row in a clamped tile.
+    # The last expert owns just one row in a tile shared with its neighbor.
     lengths = [2047, 1]
     args, storage = grouped_gemm_inputs(lengths, 4096, 6144)
     grouped_gemm_operator(*args)
