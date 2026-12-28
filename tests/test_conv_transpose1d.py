@@ -361,6 +361,9 @@ def test_conv_transpose1d_noncontiguous(noncontiguous, dtype):
     )
 
 
+_MISSING_REGISTRAR = object()
+
+
 @pytest.mark.conv_transpose1d
 def test_conv_transpose1d_aten_dispatch_and_log(monkeypatch, caplog):
     inp = torch.randn((2, 4, 16), dtype=torch.float32, device=flag_gems.device)
@@ -390,6 +393,9 @@ def test_conv_transpose1d_aten_dispatch_and_log(monkeypatch, caplog):
     )
     assert len(calls) == 0
 
+    previous_registrar = getattr(
+        flag_gems, "current_work_registrar", _MISSING_REGISTRAR
+    )
     lib = torch.library.Library("aten", "IMPL")
     try:
         flag_gems.only_enable(lib=lib, include=["conv_transpose1d"])
@@ -399,9 +405,41 @@ def test_conv_transpose1d_aten_dispatch_and_log(monkeypatch, caplog):
             )
     finally:
         lib._destroy()
+        if previous_registrar is _MISSING_REGISTRAR:
+            if hasattr(flag_gems, "current_work_registrar"):
+                delattr(flag_gems, "current_work_registrar")
+        else:
+            flag_gems.current_work_registrar = previous_registrar
 
     assert len(calls) == 1, "aten dispatch did not reach the Gems implementation"
     assert f"{gems_log_prefix(real)} CONV_TRANSPOSE1D" in caplog.text
     assert res_out.shape == ref_out.shape
     assert res_out.dtype == torch.float32
     gems_assert_close(res_out, ref_out, torch.float32, reduce_dim=3 * 6)
+
+
+@pytest.mark.conv_transpose1d
+@pytest.mark.parametrize(
+    "input_shape, weight_shape, match",
+    [
+        pytest.param((1, 0, 4), (0, 2, 3), "in_channels", id="empty_in_channels"),
+        pytest.param((1, 2, 4), (2, 3, 0), "kernel_width", id="zero_kernel_width"),
+    ],
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin override rejects empty in_channels and zero kernel_width",
+)
+def test_conv_transpose1d_invalid_channels_or_kernel(input_shape, weight_shape, match):
+    inp = torch.randn(input_shape, dtype=torch.float32, device=flag_gems.device)
+    weight = torch.randn(weight_shape, dtype=torch.float32, device=flag_gems.device)
+
+    # Native ATen rejects both shapes; the wrapper must agree rather than
+    # returning uninitialized memory or feeding a zero-width kernel.
+    with pytest.raises(RuntimeError):
+        torch.nn.functional.conv_transpose1d(
+            torch.empty(input_shape, dtype=torch.float32),
+            torch.empty(weight_shape, dtype=torch.float32),
+        )
+    with pytest.raises(RuntimeError, match=match):
+        flag_gems.conv_transpose1d(inp, weight)

@@ -468,6 +468,17 @@ def conv_transpose1d(
             f"conv_transpose1d: in_channels ({in_channels}) must be divisible "
             f"by groups ({groups})"
         )
+    if in_channels == 0:
+        raise RuntimeError(
+            "conv_transpose1d: expected weight to have at least 1 input channel "
+            f"(in_channels > 0) at dimension 0, but got weight of size "
+            f"{list(weight.shape)} instead"
+        )
+    if kernel_width == 0:
+        raise RuntimeError(
+            "conv_transpose1d: kernel size should be greater than zero, but got "
+            f"kernel_width: {kernel_width}"
+        )
 
     in_channels_per_group = in_channels // groups
     out_channels = out_channels_per_group * groups
@@ -501,7 +512,7 @@ def conv_transpose1d(
         device=input.device,
         dtype=input.dtype,
     )
-    if batch == 0 or out_channels == 0 or in_channels == 0:
+    if batch == 0 or out_channels == 0:
         return out.squeeze(0) if unbatched else out
 
     x = input if input.is_contiguous() else input.contiguous()
