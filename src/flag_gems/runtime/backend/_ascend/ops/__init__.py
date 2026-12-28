@@ -227,6 +227,7 @@ from .float_power_tensor_scalar_out import float_power_tensor_scalar_out
 from .float_power_tensor_tensor import float_power_tensor_tensor
 from .float_power_tensor_tensor_out import float_power_tensor_tensor_out
 from .floor import floor
+from .floor_ import floor_
 from .floor_divide import floor_divide, floor_divide_
 from .floor_out import floor_out
 from .fmod_scalar_ import fmod_scalar_
@@ -879,6 +880,7 @@ __all__ = [
     "float_power_tensor_tensor_",
     "float_power_tensor_tensor_out",
     "floor",
+    "floor_",
     "floor_divide",
     "floor_divide_",
     "floor_out",
