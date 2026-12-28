@@ -68,7 +68,6 @@ still covers all the work.  Masked tails use ``tl.load``/``tl.store`` because
 import logging
 
 import torch
-import torch_npu  # noqa: F401  -- must precede `import triton` in this env
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
@@ -358,7 +357,7 @@ def value_selecting_reduction_backward(grad, dim, indices, sizes, keepdim):
     used because the kernel writes *every* element of ``out`` (zeros plus the
     scattered rows), so no zero-initialised allocation is required.
     """
-    logger.debug("GEMS VALUE_SELECTING_REDUCTION_BACKWARD")
+    logger.debug("GEMS_ASCEND VALUE_SELECTING_REDUCTION_BACKWARD")
     if grad.dtype not in _SUPPORTED_DTYPES:
         from flag_gems.ops.value_selecting_reduction_backward import (
             value_selecting_reduction_backward as _generic,

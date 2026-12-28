@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+import inspect
 import random
 
 import numpy as np
@@ -71,6 +73,108 @@ def test_mm(M, N, K, dtype, b_column_major):
     res_out = flag_gems.mm(mat1, mat2)
 
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=K, atol=_mm_atol_base())
+
+
+@pytest.mark.mm
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "metax", reason="MetaX split-K tuning contract"
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    "k,split_k,allow_async", [(2047, 16, False), (2048, 16, True), (2047, 1, True)]
+)
+def test_metax_mm_masked_fp32_partial_pruning(
+    monkeypatch, dtype, k, split_k, allow_async
+):
+    # This is a CPU/meta selector test, not a compile of a rejected pipeline.
+    # Both half-input and fp32-input split K write the same fp32 workspace.
+    from importlib import import_module
+    from types import SimpleNamespace
+
+    provider = import_module("flag_gems.runtime.backend._metax.ops.mm")
+    monkeypatch.setattr(
+        provider,
+        "get_device_properties",
+        lambda _index: SimpleNamespace(
+            multi_processor_count=128, shared_memory_per_block=64 * 1024
+        ),
+    )
+    m, n = 64, 256
+    a = torch.empty((m, k), dtype=dtype, device="meta")
+    b = torch.empty((k, n), dtype=dtype, device="meta")
+    out = torch.empty(
+        (m, n), dtype=torch.float32 if split_k > 1 else dtype, device="meta"
+    )
+    args = dict(
+        A=a,
+        B=b,
+        C=out,
+        M=m,
+        N=n,
+        K=k,
+        SAM=k,
+        SAK=1,
+        SBK=n,
+        SBN=1,
+        SCM=n,
+        SCN=1,
+        SPLIT_K=split_k,
+    )
+    configs = [
+        triton.Config(
+            dict(
+                BM=16,
+                BN=32,
+                BK=64,
+                GROUP_M=1,
+                TRANSPOSE=False,
+                STATIC_K=False,
+                pipeline=pipeline,
+                scenario="",
+            ),
+            num_warps=4,
+            num_stages=2,
+        )
+        for pipeline in ("basic", "cpasync")
+    ]
+    selected = provider._prune_gemm(configs, args)
+    assert [cfg.kwargs["pipeline"] for cfg in selected] == (
+        ["basic", "cpasync"] if allow_async else ["basic"]
+    )
+    assert len(configs) == 2  # Runtime pruning must not mutate the YAML candidate pool.
+
+
+@pytest.mark.mm
+@pytest.mark.mm_out
+@pytest.mark.mm_streamk
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="NVIDIA Ampere Stream-K")
+@pytest.mark.parametrize("dtype", GEMM_DTYPES)
+@pytest.mark.parametrize("m,n,k", [(16, 256, 2048), (65, 257, 2049)])
+def test_mm_streamk_low_precision_partial_accumulation(dtype, m, n, k):
+    # The exact same bounded CPU operands feed all calls and the FP64 oracle.
+    gen = torch.Generator(device="cpu").manual_seed(908195)
+    a_host = torch.randn((m, k), generator=gen, dtype=dtype)
+    b_host = torch.randn((k, n), generator=gen, dtype=dtype)
+    a, b = a_host.to(flag_gems.device), b_host.to(flag_gems.device)
+    module = importlib.import_module("flag_gems.ops.mm")
+    if not module.streamk_scenario(a, b, m, n, k):
+        pytest.skip("This device does not select the cooperative Stream-K path")
+    reference = torch.mm(
+        utils.to_reference(a_host, True), utils.to_reference(b_host, True)
+    )
+    first = flag_gems.mm(a, b)
+    utils.gems_assert_close(first, reference, dtype, reduce_dim=k, atol=_mm_atol_base())
+    for _ in range(3):
+        actual = flag_gems.mm(a, b)
+        utils.gems_assert_equal(actual, first)
+    # Also keep the non-contiguous, caller-owned mm_out storage contract.
+    backing = torch.full((m, 2 * n), 123, dtype=dtype, device=a.device)
+    out = backing[:, ::2]
+    untouched = utils.to_reference(backing[:, 1::2]).clone()
+    assert flag_gems.mm_out(a, b, out=out) is out
+    utils.gems_assert_close(out, reference, dtype, reduce_dim=k, atol=_mm_atol_base())
+    utils.gems_assert_equal(out, first)
+    utils.gems_assert_equal(backing[:, 1::2], untouched)
 
 
 @pytest.mark.mm
@@ -304,7 +408,7 @@ def test_mm_ascend_large_shape_entrypoints(use_out):
 )
 @pytest.mark.parametrize("use_out", [False, True])
 def test_mm_ascend_review_empty(monkeypatch, M, N, K, use_out):
-    ops = flag_gems.mm.__globals__
+    ops = inspect.unwrap(flag_gems.mm).__globals__
 
     class NoLaunch:
         def __getitem__(self, grid):
@@ -359,7 +463,7 @@ def test_mm_ascend_review_out_resize(layout):
     ],
 )
 def test_mm_ascend_review_capped_routes(monkeypatch, M, N, K, dtype, kernel_name):
-    ops = flag_gems.mm.__globals__
+    ops = inspect.unwrap(flag_gems.mm).__globals__
     monkeypatch.setitem(ops, "_MAX_CORE_DIM", 2)
     kernel = ops[kernel_name]
     grids = []
@@ -401,7 +505,7 @@ def test_mm_ascend_review_narrow_real_core_dim():
 @pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend mm")
 @pytest.mark.parametrize("N", [768, 769])
 def test_mm_ascend_review_panel_loops(monkeypatch, N):
-    ops = flag_gems.mm.__globals__
+    ops = inspect.unwrap(flag_gems.mm).__globals__
     M, K = 145, 256
     a = torch.randn((M, K), dtype=torch.bfloat16, device=flag_gems.device)
     b = torch.randn((K, N), dtype=a.dtype, device=a.device)
@@ -418,7 +522,7 @@ def test_mm_ascend_review_panel_loops(monkeypatch, N):
 @pytest.mark.mm
 @pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend mm")
 def test_mm_ascend_review_broadcast_materialize(monkeypatch):
-    ops = flag_gems.mm.__globals__
+    ops = inspect.unwrap(flag_gems.mm).__globals__
     monkeypatch.setitem(ops, "_MAX_CORE_DIM", 2)
     x = torch.arange(129, dtype=torch.float32).to(torch.bfloat16).to(flag_gems.device)
     x = x.expand(73, 129)
@@ -443,7 +547,7 @@ def test_mm_ascend_review_broadcast_materialize(monkeypatch):
 def test_mm_ascend_review_specialized_launch_cap(monkeypatch, M, N, K):
     from contextlib import nullcontext
 
-    ops = flag_gems.mm.__globals__
+    ops = inspect.unwrap(flag_gems.mm).__globals__
     grids = []
 
     class Capture:
@@ -469,6 +573,72 @@ def test_mm_ascend_review_specialized_launch_cap(monkeypatch, M, N, K):
     assert all(0 < grid[0] <= 65535 for grid in grids)
 
 
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+@pytest.mark.parametrize(
+    "fp8",
+    [
+        pytest.param(False, marks=pytest.mark.mm),
+        pytest.param(
+            True,
+            marks=[
+                pytest.mark.per_token_group_quant_fp8,
+                pytest.mark.w8a8_block_fp8_matmul,
+            ],
+        ),
+    ],
+)
+def test_evas_small_batch_mm_graph_replay(fp8):
+    if not hasattr(torch.lpu, "LPUGraph") or not torch.lpu.is_double_die_enabled():
+        pytest.skip("requires dual-die LPUGraph capture")
+    if fp8 and not hasattr(torch, "float8_e4m3fn"):
+        pytest.skip("requires float8_e4m3fn")
+
+    # A single M tile exercises the capture-specific placement of row shards.
+    device = flag_gems.device
+    x = torch.ops.lpu.empty_with_format(
+        (8, 512), dtype=torch.bfloat16, device=device, split_dim=0
+    )
+    first = torch.randn(x.shape, dtype=x.dtype)
+    second = torch.randn(x.shape, dtype=x.dtype)
+    weight = torch.randn(512, 512, dtype=torch.bfloat16)
+    if fp8:
+        weight = weight.to(torch.float8_e4m3fn)
+        scales = torch.ones(4, 4, device=device, dtype=torch.float32)
+    ref_input = second.float()
+    if fp8:
+        groups = ref_input.reshape(8, 4, 128)
+        scale = groups.abs().amax(dim=-1, keepdim=True).clamp_min(1e-10) * (
+            1.0 / torch.finfo(weight.dtype).max
+        )
+        quantized = (groups / scale).to(weight.dtype)
+        ref_input = (quantized.float() * scale).reshape_as(second)
+    reference = torch.mm(ref_input, weight.float().t()).to(x.dtype)
+    weight = weight.to(device)
+
+    def run():
+        if not fp8:
+            return flag_gems.mm(x, weight.t())
+        q, qs = flag_gems.per_token_group_quant_fp8(x, 128, dtype=weight.dtype)
+        assert q.split_dim() == (-1 if torch.lpu.is_current_stream_capturing() else 0)
+        return flag_gems.w8a8_block_fp8_matmul(
+            q, weight, qs, scales, [128, 128], output_dtype=x.dtype
+        )
+
+    x.copy_(second)
+    expected = run().cpu()
+    x.copy_(first)
+    torch.lpu.synchronize()
+    graph = torch.lpu.LPUGraph()
+    with torch.lpu.graph(graph):
+        actual = run()
+    x.copy_(second)
+    graph.replay()
+    torch.lpu.synchronize()
+    assert actual.split_dim() == 0
+    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_close(actual, reference, x.dtype, reduce_dim=x.shape[1])
+
+
 @pytest.mark.mm_out
 @pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend mm")
 @pytest.mark.parametrize("invalid", ["dtype", "device"])
@@ -483,6 +653,338 @@ def test_mm_ascend_review_out_validation(invalid):
     with pytest.raises(RuntimeError, match=invalid):
         flag_gems.mm_out(a, b, out=out)
     assert out.shape == (0,)
+
+
+# ---------------------------------------------------------------------------
+# Backward coverage
+# ---------------------------------------------------------------------------
+# ``torch.mm`` has no independently registered ATen backward schema: autograd
+# derives it from the forward (``mm_mat1_backward`` / ``mm_mat2_backward``,
+# i.e. two GEMMs).  FlagGems exposes the same two products through
+# the Hopper backend helper and attaches them to ``flag_gems.mm`` with an
+# ``autograd.Function``.  The cases below follow ``BlasBenchmark``'s M/N/K
+# inputs and cover non-square shapes, a column-major right operand, one-sided
+# and two-sided gradients, and zero-length dimensions.
+
+mm_backward = getattr(
+    importlib.import_module(flag_gems.mm.__module__), "mm_backward", None
+)
+requires_hopper_mm_backward = pytest.mark.skipif(
+    (
+        torch.version.cuda is None
+        or not torch.cuda.is_available()
+        or torch.cuda.get_device_capability()[0] != 9
+        or mm_backward is None
+    )
+    and not (flag_gems.vendor_name == "enflame" and mm_backward is not None),
+    reason="FlagGems mm backward requires an NVIDIA Hopper GPU",
+)
+BACKWARD_DTYPES = [torch.float32] if QUICK_MODE else utils.FLOAT_DTYPES
+
+BACKWARD_MNK_SHAPES = (
+    [(1, 1, 32)]
+    if QUICK_MODE
+    else [
+        (1, 1, 32),
+        (15, 160, 1024),
+        (495, 5333, 71),
+    ]
+)
+
+# A zero-length M, N or K changes which gradient is empty and which is an
+# all-zero reduction over no terms; ATen returns them without a kernel launch.
+BACKWARD_DEGENERATE_MNK_SHAPES = [
+    (0, 8, 16),
+    (8, 0, 16),
+    (8, 16, 0),
+]
+
+GRAD_MODES = ["both", "mat1", "mat2"]
+
+
+def _make_mm_backward_inputs(M, N, K, dtype, b_column_major, grad_mode):
+    mat1 = torch.randn((M, K), dtype=dtype, device=flag_gems.device)
+    if b_column_major:
+        mat2_storage = torch.randn((N, K), dtype=dtype, device=flag_gems.device)
+    else:
+        mat2_storage = torch.randn((K, N), dtype=dtype, device=flag_gems.device)
+    if grad_mode in ("both", "mat1"):
+        mat1.requires_grad_(True)
+    if grad_mode in ("both", "mat2"):
+        mat2_storage.requires_grad_(True)
+    mat2 = mat2_storage.t() if b_column_major else mat2_storage
+    return mat1, mat2
+
+
+def _grad_inputs(mat1, mat2, needs_input_grad):
+    return tuple(
+        x for x, need in zip((mat1, mat2), needs_input_grad, strict=True) if need
+    )
+
+
+@pytest.mark.mm_backward
+@requires_hopper_mm_backward
+@pytest.mark.parametrize("M, N, K", BACKWARD_MNK_SHAPES)
+@pytest.mark.parametrize("dtype", BACKWARD_DTYPES)
+@pytest.mark.parametrize("b_column_major", [False, True])
+@pytest.mark.parametrize("grad_mode", GRAD_MODES)
+def test_mm_backward(M, N, K, dtype, b_column_major, grad_mode):
+    """Full autograd chain: forward, then gradients of every needed input."""
+    if flag_gems.vendor_name == "tsingmicro" and dtype == torch.float32:
+        pytest.skip("Issue #2834: Skipping fp32 mm test on tsingmicro platform")
+
+    mat1, mat2 = _make_mm_backward_inputs(M, N, K, dtype, b_column_major, grad_mode)
+    needs_input_grad = (
+        grad_mode in ("both", "mat1"),
+        grad_mode in ("both", "mat2"),
+    )
+    ref_mat1 = utils.to_reference(mat1, True)
+    ref_mat2 = utils.to_reference(mat2, True)
+
+    ref_out = torch.mm(ref_mat1, ref_mat2)
+    res_out = flag_gems.mm(mat1, mat2)
+
+    assert res_out.shape == ref_out.shape
+    assert res_out.dtype == dtype
+    if any(needs_input_grad):
+        # Prove the candidate really built its own backward node instead of
+        # silently falling back to a detached forward.
+        assert type(res_out.grad_fn).__name__ == "MmFunctionBackward"
+        # Generic and Hopper entries both expose a Function-based node; a
+        # plain "MmBackward0" would mean the ATen derivative did the work.
+        assert type(res_out.grad_fn).__name__.endswith("MmFunctionBackward")
+
+    out_grad = torch.randn_like(res_out)
+    ref_grad = utils.to_reference(out_grad, True)
+
+    ref_inputs = _grad_inputs(ref_mat1, ref_mat2, needs_input_grad)
+    res_inputs = _grad_inputs(mat1, mat2, needs_input_grad)
+    ref_grads = torch.autograd.grad(ref_out, ref_inputs, ref_grad)
+    res_grads = torch.autograd.grad(res_out, res_inputs, out_grad)
+
+    for res_grad, ref_grad_out in zip(res_grads, ref_grads, strict=True):
+        assert res_grad.shape == ref_grad_out.shape
+        assert res_grad.dtype == dtype
+    if needs_input_grad[0]:
+        utils.gems_assert_close(
+            res_grads[0],
+            ref_grads[0],
+            dtype,
+            reduce_dim=max(N, 1),
+            atol=_mm_atol_base(),
+        )
+    if needs_input_grad[1]:
+        utils.gems_assert_close(
+            res_grads[-1],
+            ref_grads[-1],
+            dtype,
+            reduce_dim=max(M, 1),
+            atol=_mm_atol_base(),
+        )
+
+
+@pytest.mark.mm_backward
+@requires_hopper_mm_backward
+@pytest.mark.parametrize(
+    "M, N, K",
+    BACKWARD_MNK_SHAPES
+    + BACKWARD_DEGENERATE_MNK_SHAPES
+    + ([] if QUICK_MODE else [(129, 257, 513), (768, 1025, 384)]),
+)
+@pytest.mark.parametrize("dtype", BACKWARD_DTYPES)
+@pytest.mark.parametrize(
+    "needs_input_grad", [(True, True), (True, False), (False, True)]
+)
+def test_mm_backward_entry(M, N, K, dtype, needs_input_grad):
+    """The explicit ``mm_backward`` entry used by the KernelGen catalog."""
+    torch.manual_seed(0)
+    mat1 = torch.randn((M, K), dtype=dtype, device=flag_gems.device)
+    mat2 = torch.randn((K, N), dtype=dtype, device=flag_gems.device)
+    grad_output = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
+
+    ref_mat1 = utils.to_reference(mat1, True)
+    ref_mat2 = utils.to_reference(mat2, True)
+    ref_grad_output = utils.to_reference(grad_output, True)
+    ref_grad_a = (
+        torch.mm(ref_grad_output, ref_mat2.t()) if needs_input_grad[0] else None
+    )
+    ref_grad_b = (
+        torch.mm(ref_mat1.t(), ref_grad_output) if needs_input_grad[1] else None
+    )
+
+    grad_a, grad_b = mm_backward(grad_output, mat1, mat2, needs_input_grad)
+
+    if needs_input_grad[0]:
+        assert grad_a.shape == (M, K) and grad_a.dtype == dtype
+        assert grad_a.is_contiguous()
+        utils.gems_assert_close(
+            grad_a, ref_grad_a, dtype, reduce_dim=max(N, 1), atol=_mm_atol_base()
+        )
+    else:
+        assert grad_a is None
+    if needs_input_grad[1]:
+        assert grad_b.shape == (K, N) and grad_b.dtype == dtype
+        assert grad_b.is_contiguous()
+        utils.gems_assert_close(
+            grad_b, ref_grad_b, dtype, reduce_dim=max(M, 1), atol=_mm_atol_base()
+        )
+    else:
+        assert grad_b is None
+
+
+@pytest.mark.mm_backward
+@requires_hopper_mm_backward
+@pytest.mark.parametrize("dtype", BACKWARD_DTYPES)
+def test_mm_backward_autograd(dtype):
+    """The direct FlagGems entry must build the Hopper backward node."""
+    M, N, K = 128, 256, 192
+    mat1 = torch.randn((M, K), dtype=dtype, device=flag_gems.device)
+    mat2 = torch.randn((K, N), dtype=dtype, device=flag_gems.device)
+    # require grad before the reference copy so the fp64 reference keeps its
+    # gradient history through the cast.
+    mat1.requires_grad_(True)
+    mat2.requires_grad_(True)
+    ref_mat1 = utils.to_reference(mat1, True)
+    ref_mat2 = utils.to_reference(mat2, True)
+    out_grad = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
+    ref_grad = utils.to_reference(out_grad, True)
+
+    res_out = flag_gems.mm(mat1, mat2)
+    res_grad_a, res_grad_b = torch.autograd.grad(res_out, (mat1, mat2), (out_grad,))
+
+    ref_out = torch.mm(ref_mat1, ref_mat2)
+    ref_grad_a, ref_grad_b = torch.autograd.grad(
+        ref_out, (ref_mat1, ref_mat2), (ref_grad,)
+    )
+
+    assert type(res_out.grad_fn).__name__ == "MmFunctionBackward"
+    utils.gems_assert_close(
+        res_grad_a,
+        ref_grad_a,
+        dtype,
+        reduce_dim=N,
+        atol=_mm_atol_base(),
+    )
+    utils.gems_assert_close(
+        res_grad_b,
+        ref_grad_b,
+        dtype,
+        reduce_dim=M,
+        atol=_mm_atol_base(),
+    )
+
+
+@pytest.mark.mm_backward
+@requires_hopper_mm_backward
+@pytest.mark.parametrize("M, N, K", BACKWARD_MNK_SHAPES)
+@pytest.mark.parametrize("dtype", BACKWARD_DTYPES)
+@pytest.mark.parametrize("path", ["fused", "tuned"])
+def test_mm_backward_selectable_path(monkeypatch, M, N, K, dtype, path):
+    """Both launch strategies must produce the same gradients.
+
+    ``mm_backward`` picks one of them from the problem size; the limit is
+    monkeypatched here so the small CPU-reference cases cover both branches
+    instead of only the host-bound one.
+    """
+    # Resolve the active Hopper module to exercise both backward launch paths.
+    backward_module = importlib.import_module(flag_gems.mm.__module__)
+
+    limit = 0 if path == "tuned" else float("inf")
+    monkeypatch.setitem(backward_module._HOST_BOUND_LIMIT, dtype, limit)
+
+    torch.manual_seed(0)
+    mat1 = torch.randn((M, K), dtype=dtype, device=flag_gems.device)
+    mat2 = torch.randn((K, N), dtype=dtype, device=flag_gems.device)
+    grad_output = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
+    ref_mat1 = utils.to_reference(mat1, True)
+    ref_mat2 = utils.to_reference(mat2, True)
+    ref_grad_output = utils.to_reference(grad_output, True)
+    ref_grad_a = torch.mm(ref_grad_output, ref_mat2.t())
+    ref_grad_b = torch.mm(ref_mat1.t(), ref_grad_output)
+
+    grad_a, grad_b = mm_backward(grad_output, mat1, mat2, (True, True))
+
+    assert (M, K) == grad_a.shape and (K, N) == grad_b.shape
+    utils.gems_assert_close(
+        grad_a, ref_grad_a, dtype, reduce_dim=max(N, 1), atol=_mm_atol_base()
+    )
+    utils.gems_assert_close(
+        grad_b, ref_grad_b, dtype, reduce_dim=max(M, 1), atol=_mm_atol_base()
+    )
+
+
+@pytest.mark.mm_backward
+@requires_hopper_mm_backward
+@pytest.mark.parametrize("dtype", BACKWARD_DTYPES)
+@pytest.mark.parametrize("needs", [(True, True), (True, False), (False, True)])
+def test_mm_backward_cached_geometry_uses_current_strides(dtype, needs):
+    """The same cached shape must work for changed strides and pointer offsets."""
+    module = importlib.import_module(flag_gems.mm.__module__)
+    module._fused_backward_launch_config.cache_clear()
+    m, n, k = 31, 29, 27
+    for noncontiguous in (False, True):
+        if noncontiguous:
+            a = torch.randn((k, m + 1), dtype=dtype, device=flag_gems.device)[:, 1:].t()
+            b = torch.randn((n, k + 1), dtype=dtype, device=flag_gems.device)[:, 1:].t()
+            g = torch.randn((n, m + 1), dtype=dtype, device=flag_gems.device)[:, 1:].t()
+        else:
+            a = torch.randn((m, k), dtype=dtype, device=flag_gems.device)
+            b = torch.randn((k, n), dtype=dtype, device=flag_gems.device)
+            g = torch.randn((m, n), dtype=dtype, device=flag_gems.device)
+        ga, gb = mm_backward(g, a, b, needs)
+        ref_a = utils.to_reference(a, True)
+        ref_b = utils.to_reference(b, True)
+        ref_g = utils.to_reference(g, True)
+        if needs[0]:
+            utils.gems_assert_close(
+                ga, ref_g @ ref_b.t(), dtype, reduce_dim=n, atol=_mm_atol_base()
+            )
+        else:
+            assert ga is None
+        if needs[1]:
+            utils.gems_assert_close(
+                gb, ref_a.t() @ ref_g, dtype, reduce_dim=m, atol=_mm_atol_base()
+            )
+        else:
+            assert gb is None
+    assert module._fused_backward_launch_config.cache_info().hits >= 1
+
+
+@pytest.mark.mm_backward
+@requires_hopper_mm_backward
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or flag_gems.device != "cuda",
+    reason="CUDA profiler activity is required to attribute the backward kernels.",
+)
+def test_mm_backward_launches_flag_gems_kernels():
+    """Attribute the timed kernels: the backward must run FlagGems Triton code."""
+    from torch.profiler import ProfilerActivity, profile
+
+    M, N, K = 64, 96, 80
+    dtype = torch.float32
+    mat1 = torch.randn((M, K), dtype=dtype, device=flag_gems.device)
+    mat2 = torch.randn((K, N), dtype=dtype, device=flag_gems.device)
+    out_grad = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
+
+    mat1.requires_grad_(True)
+    mat2.requires_grad_(True)
+    out = flag_gems.mm(mat1, mat2)
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        torch.autograd.grad(out, (mat1, mat2), (out_grad,))
+    kernels = {
+        event.key: event.count
+        for event in prof.key_averages()
+        if event.self_device_time_total > 0
+    }
+    # The backward is either the fused single-launch kernel or the tuned
+    # forward kernels of the GPU-bound path; both are FlagGems Triton code.
+    backward_kernels = {
+        name: count
+        for name, count in kernels.items()
+        if "_mm_backward_kernel" in name or "mm_kernel" in name
+    }
+    assert backward_kernels, kernels
+    assert all(count > 0 for count in backward_kernels.values()), backward_kernels
 
 
 @pytest.mark.mm
@@ -510,7 +1012,7 @@ def test_mm_dense_nt_out(m, n, k, dtype):
 @pytest.mark.mm_out
 @pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend dense NT paths")
 def test_mm_ascend_nt_over_launch_cap(monkeypatch):
-    ops = flag_gems.mm.__globals__
+    ops = inspect.unwrap(flag_gems.mm).__globals__
     monkeypatch.setitem(ops, "_MAX_CORE_DIM", 2)
 
     class NoNTLaunch:
@@ -527,3 +1029,104 @@ def test_mm_ascend_nt_over_launch_cap(monkeypatch):
     assert flag_gems.mm_out(a, b, out=out) is out
     for result in (flag_gems.mm(a, b), out):
         utils.gems_assert_close(result, ref, dtype, reduce_dim=k, atol=_mm_atol_base())
+
+
+# Retain the original FP32 coverage even in quick mode.
+_MM_CONTRACT_DTYPES = tuple(
+    dict.fromkeys([*utils.PRIMARY_FLOAT_DTYPES, *utils.FLOAT_DTYPES])
+)
+
+
+@pytest.mark.mm
+@pytest.mark.parametrize("dtype", _MM_CONTRACT_DTYPES)
+def test_mm_empty_inner_dimension(dtype):
+    a = torch.empty((3, 0), dtype=dtype, device=flag_gems.device)
+    b = torch.empty((0, 5), dtype=dtype, device=a.device)
+    expected = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    utils.gems_assert_equal(flag_gems.mm(a, b), expected.to(dtype))
+
+
+@pytest.mark.mm_out
+@pytest.mark.parametrize("dtype", _MM_CONTRACT_DTYPES)
+def test_mm_out_empty_inner_dimension(dtype):
+    a = torch.empty((3, 0), dtype=dtype, device=flag_gems.device)
+    b = torch.empty((0, 5), dtype=dtype, device=a.device)
+    expected = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    out = torch.full((15,), 7, dtype=dtype, device=a.device)
+    assert flag_gems.mm_out(a, b, out=out) is out
+    assert out.shape == (3, 5)
+    utils.gems_assert_equal(out, expected.to(dtype))
+
+
+@pytest.mark.mm_out
+@pytest.mark.parametrize("dtype", _MM_CONTRACT_DTYPES)
+@pytest.mark.parametrize(
+    "layout", ["resize", "strided", "transposed_strided", "alias", "alias_resize"]
+)
+def test_mm_out_preserves_selected_storage(dtype, layout):
+    values = torch.arange(9, dtype=dtype, device="cpu").to(flag_gems.device)
+    a = values.reshape(3, 3) / 8
+    b = a.t() + 1
+    if layout == "alias_resize":
+        b = b[:, :2].contiguous()
+    expected = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    if layout == "resize":
+        out = torch.empty(0, dtype=dtype, device=a.device)
+    elif layout in ("alias", "alias_resize"):
+        out = a
+    else:
+        backing = torch.full((3, 7), 123, dtype=dtype, device=a.device)
+        untouched = utils.to_reference(backing[:, ::2]).clone()
+        out = backing[:, 1::2]
+        if layout == "transposed_strided":
+            out = out.t()
+            assert out.stride(0) < out.stride(1)
+        strides = out.stride()
+    assert flag_gems.mm_out(a, b, out=out) is out
+    assert out.shape == expected.shape
+    # The operands are dyadic: check the rounded result exactly, including FP32.
+    utils.gems_assert_equal(out, expected.to(dtype))
+    if layout in ("strided", "transposed_strided"):
+        assert out.stride() == strides
+        utils.gems_assert_equal(backing[:, ::2], untouched)
+
+
+@pytest.mark.mm_out
+@pytest.mark.parametrize("dtype", _MM_CONTRACT_DTYPES)
+def test_mm_out_rejects_incompatible_dtype(dtype):
+    a = torch.ones((2, 2), dtype=dtype, device=flag_gems.device)
+    other = next(t for t in utils.PRIMARY_FLOAT_DTYPES if t != dtype)
+    out = torch.full((2, 2), 9, dtype=other, device=a.device)
+    expected = utils.to_reference(out).clone()
+    with pytest.raises(RuntimeError, match="dtype"):
+        flag_gems.mm_out(a, a, out=out)
+    utils.gems_assert_equal(out, expected)
+
+
+@pytest.mark.mm_out
+@pytest.mark.parametrize("invalid", ["device", "overlap"])
+def test_mm_out_rejects_invalid_metadata_before_write(invalid):
+    # Metadata only: the device guard must reject meta-to-host output before
+    # resizing, and the overlap guard must reject a broadcast destination.
+    dtype = utils.PRIMARY_FLOAT_DTYPES[0]
+    if invalid == "device":
+        a = torch.empty((2, 2), dtype=dtype, device="meta")
+        out = torch.full((4,), 9, dtype=dtype)
+    else:
+        a = torch.ones((2, 2), dtype=dtype)
+        out = torch.full((1, 2), 9, dtype=dtype).expand(2, 2)
+    expected = utils.to_reference(out).clone()
+    with pytest.raises(RuntimeError, match=invalid):
+        flag_gems.mm_out(a, a, out=out)
+    utils.gems_assert_equal(out, expected)
+
+
+@pytest.mark.mm
+@pytest.mark.parametrize("dtype", _MM_CONTRACT_DTYPES)
+def test_mm_preserves_keyword_arguments(dtype):
+    a = torch.arange(6, dtype=dtype, device="cpu").to(flag_gems.device).reshape(2, 3)
+    b = torch.arange(3, dtype=dtype, device="cpu").to(a.device).reshape(3, 1)
+    expected = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    operands = tuple(inspect.signature(flag_gems.mm).parameters)[:2]
+    actual = flag_gems.mm(**dict(zip(operands, (a, b))))
+    utils.gems_assert_equal(actual, expected.to(dtype))

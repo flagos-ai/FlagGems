@@ -362,12 +362,12 @@ def _any_reduce_dims(inp, dims, keepdim, out_shape):
 
 
 def any(inp):
-    logger.debug("GEMS_ENFLAME ANY")
+    logger.debug("GEMS_ENFLAME_GCU400 ANY")
     return _launch_global(inp)
 
 
 def any_dim(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME ANY_DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 ANY_DIM")
     if dim is None:
         out = any(inp)
         if keepdim:
@@ -379,7 +379,7 @@ def any_dim(inp, dim=None, keepdim=False):
 
 
 def any_dims(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME ANY_DIMS")
+    logger.debug("GEMS_ENFLAME_GCU400 ANY_DIMS")
 
     if dim is None or isinstance(dim, int):
         return any_dim(inp, dim=dim, keepdim=keepdim)

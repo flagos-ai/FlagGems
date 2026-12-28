@@ -34,7 +34,7 @@ def make_gcd_tensor(shape, dtype, values):
 
 @pytest.mark.gcd
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
-@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + utils.BYTE_DTYPES)
 def test_gcd(shape, dtype):
     if (
         flag_gems.vendor_name == "enflame"
@@ -59,7 +59,7 @@ def test_gcd(shape, dtype):
 
 @pytest.mark.gcd_out
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
-@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + utils.BYTE_DTYPES)
 def test_gcd_out(shape, dtype):
     if (
         flag_gems.vendor_name == "enflame"
@@ -86,7 +86,7 @@ def test_gcd_out(shape, dtype):
 
 
 @pytest.mark.gcd
-@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + utils.BYTE_DTYPES)
 def test_gcd_special_values(dtype):
     if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
         pytest.skip(
@@ -114,7 +114,7 @@ def test_gcd_special_values(dtype):
 
 
 @pytest.mark.gcd
-@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + utils.BYTE_DTYPES)
 def test_gcd_empty(dtype):
     inp1 = torch.empty((2, 0, 3), dtype=dtype, device=flag_gems.device)
     inp2 = torch.empty((2, 0, 3), dtype=dtype, device=flag_gems.device)
@@ -128,7 +128,7 @@ def test_gcd_empty(dtype):
 
 
 @pytest.mark.gcd
-@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + utils.BYTE_DTYPES)
 def test_gcd_noncontiguous_broadcast(dtype):
     if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
         pytest.skip(

@@ -21,11 +21,14 @@ which drive the design:
 """
 
 import contextlib
+import logging
 import math
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _THETA = 3.010066362817634
 _SMAX = 20
@@ -1262,6 +1265,7 @@ def _square_chain(dest, r0, r1, smax, grid, n, nt, block, direct, warps):
 # ---------------------------------------------------------------------------
 def linalg_matrix_exp(A):
     """Batched matrix exponential (candidate replacement)."""
+    logger.debug("GEMS_KUNLUNXIN LINALG_MATRIX_EXP")
     return _linalg_matrix_exp_run(A)
 
 

@@ -986,6 +986,97 @@ class TestRegistrarLiveOverrideResolution:
             )
         ]
 
+    def test_kunlunxin_python_shim_override_only_for_cudnn_batch_norm(self):
+        tree = ast.parse((ROOT / "src/flag_gems/runtime/op_registrar.py").read_text())
+        cls = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "GeneralOpRegistrar"
+        )
+        scope = {
+            "DeviceDetector": object,
+            "common": types.SimpleNamespace(
+                vendors=types.SimpleNamespace(
+                    ASCEND="ascend",
+                    CAMBRICON="cambricon",
+                    KUNLUNXIN="kunlunxin",
+                )
+            ),
+            "backend": types.SimpleNamespace(get_unused_ops=lambda vendor: []),
+        }
+        exec(
+            compile(
+                ast.Module(body=[cls], type_ignores=[]), "<registrar class>", "exec"
+            ),
+            scope,
+        )
+
+        calls = []
+
+        def impl(key, fn, device, **kwargs):
+            calls.append((key, kwargs))
+            if not kwargs.get("allow_override"):
+                raise RuntimeError("already a kernel registered from python")
+
+        registrar = scope["GeneralOpRegistrar"].__new__(scope["GeneralOpRegistrar"])
+        registrar.device = types.SimpleNamespace(vendor="kunlunxin")
+        registrar.lib = types.SimpleNamespace(impl=impl)
+        registrar.reg_key = "CUDA"
+        registrar.all_ops = []
+        registrar.all_keys = []
+
+        def some_op(x):
+            return x
+
+        with pytest.raises(RuntimeError, match="already a kernel registered"):
+            registrar.register_impl("softmax", some_op)
+        assert calls == [("softmax", {})]
+
+        calls.clear()
+        registrar.register_impl("cudnn_batch_norm", some_op)
+        assert calls == [
+            ("cudnn_batch_norm", {}),
+            ("cudnn_batch_norm", {"allow_override": True}),
+        ]
+
+    def test_exclude_matches_dispatch_name_after_backend_rename(self):
+        tree = ast.parse((ROOT / "src/flag_gems/runtime/op_registrar.py").read_text())
+        cls = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "GeneralOpRegistrar"
+        )
+        scope = {
+            "DeviceDetector": lambda: types.SimpleNamespace(
+                dispatch_key="PrivateUse1", vendor="ascend", vendor_name="ascend"
+            ),
+            "common": types.SimpleNamespace(
+                vendors=types.SimpleNamespace(ASCEND="ascend", CAMBRICON="cambricon")
+            ),
+            "backend": types.SimpleNamespace(get_unused_ops=lambda vendor: []),
+        }
+        exec(
+            compile(
+                ast.Module(body=[cls], type_ignores=[]), "<registrar class>", "exec"
+            ),
+            scope,
+        )
+
+        def _index_copy__generic(inp, dim, index, src):
+            return inp
+
+        registrations = []
+        library = types.SimpleNamespace(
+            impl=lambda *args, **kwargs: registrations.append((args, kwargs))
+        )
+        scope["GeneralOpRegistrar"](
+            (("index_copy_", _index_copy__generic),),
+            user_exclude_ops=["index_copy_"],
+            lib=library,
+        )
+
+        assert registrations == []
+
     @pytest.mark.parametrize("operator", ["softmax", "sparse_csr_tensor", "softamx"])
     def test_unused_candidate_makes_pytest_fail(self, tmp_path, operator):
         """A --override candidate that is never invoked should fail the run."""

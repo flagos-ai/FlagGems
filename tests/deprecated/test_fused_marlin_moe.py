@@ -33,7 +33,6 @@ from flag_gems.deprecated.fused_marlin_moe import (
     QUANT_TYPE_FP4_E2M1,
     QUANT_TYPE_UINT4B8,
     QUANT_TYPE_UINT8B128,
-    fused_marlin_moe,
 )
 
 from .. import conftest as cfg
@@ -523,7 +522,7 @@ def test_fused_marlin_moe_w4a16_int4(config, dtype, apply_router_weight_on_input
         device,
     )
 
-    result = fused_marlin_moe(
+    result = flag_gems.fused_marlin_moe(
         hidden_states=hs,
         w1=w1_q,
         w2=w2_q,
@@ -566,7 +565,7 @@ def test_fused_marlin_moe_w8a16_int8(config, dtype):
         dtype,
         device,
     )
-    result = fused_marlin_moe(
+    result = flag_gems.fused_marlin_moe(
         hidden_states=hs,
         w1=w1_q,
         w2=w2_q,
@@ -609,7 +608,7 @@ def test_fused_marlin_moe_w4a16_mxfp4(config, dtype):
         dtype,
         device,
     )
-    result = fused_marlin_moe(
+    result = flag_gems.fused_marlin_moe(
         hidden_states=hs,
         w1=w1_q,
         w2=w2_q,
@@ -643,7 +642,7 @@ def _minimal_args(device=flag_gems.device, dtype=torch.bfloat16):
 def test_rejects_unsupported_quant_type():
     hs, w1_q, w2_q, _, _, tw, ti, w1s, w2s = _minimal_args()
     with pytest.raises(NotImplementedError, match="quant_type_id"):
-        fused_marlin_moe(
+        flag_gems.fused_marlin_moe(
             hidden_states=hs,
             w1=w1_q,
             w2=w2_q,
@@ -661,7 +660,7 @@ def test_rejects_act_order():
     hs, w1_q, w2_q, _, _, tw, ti, w1s, w2s = _minimal_args()
     g_idx = torch.zeros(8, dtype=torch.long, device=hs.device)
     with pytest.raises(NotImplementedError, match="act_order"):
-        fused_marlin_moe(
+        flag_gems.fused_marlin_moe(
             hidden_states=hs,
             w1=w1_q,
             w2=w2_q,
@@ -679,7 +678,7 @@ def test_rejects_act_order():
 def test_rejects_fp8_input_dtype():
     hs, w1_q, w2_q, _, _, tw, ti, w1s, w2s = _minimal_args()
     with pytest.raises(NotImplementedError, match="FP8"):
-        fused_marlin_moe(
+        flag_gems.fused_marlin_moe(
             hidden_states=hs,
             w1=w1_q,
             w2=w2_q,

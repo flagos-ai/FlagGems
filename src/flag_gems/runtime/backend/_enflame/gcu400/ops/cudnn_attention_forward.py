@@ -67,7 +67,7 @@ def cudnn_attention_forward(
     used in earlier versions is eliminated.
     """
 
-    logger.debug("GEMS_ENFLAME CUDNN_ATTENTION_FORWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 CUDNN_ATTENTION_FORWARD")
     if dropout_p > 0.0:
         raise NotImplementedError(
             "cudnn_attention_forward: dropout > 0 is not yet supported"

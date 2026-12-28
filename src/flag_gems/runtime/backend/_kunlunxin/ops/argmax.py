@@ -1392,6 +1392,7 @@ def argmax(inp, dim=None, keepdim=False, *, dtype=None):
     in the index when the row is entirely non-finite.  Clamp the small output
     tensor instead of adding per-element checks inside every kernel.
     """
+    logger.debug("GEMS_KUNLUNXIN ARGMAX")
     out = _argmax_impl(inp, dim, keepdim, dtype=dtype)
     n = inp.numel() if dim is None else inp.shape[dim % inp.ndim]
     if n > 0:

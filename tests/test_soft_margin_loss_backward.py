@@ -26,7 +26,12 @@ from . import accuracy_utils as utils
 @pytest.mark.parametrize("reduction", [0, 1, 2])
 def test_soft_margin_loss_backward(shape, dtype, reduction):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    target = (torch.randint(0, 2, shape, device=flag_gems.device).to(dtype) * 2) - 1
+    # Build the {-1, +1} target on CPU: the Enflame runtime's int64 -> fp16/bf16
+    # conversion is broken in this image (int64 0/1 -> a constant garbage
+    # value), which corrupts the target and makes even the reference produce
+    # NaN/Inf. Generating the target where the cast is well defined keeps this
+    # test about the operator.
+    target = ((torch.randint(0, 2, shape).to(dtype) * 2) - 1).to(flag_gems.device)
     grad_output = torch.ones(shape, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
     ref_target = utils.to_reference(target)

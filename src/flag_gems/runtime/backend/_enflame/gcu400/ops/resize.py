@@ -142,6 +142,7 @@ def _launch_copy(inp, out, n):
 
 
 def resize(inp: torch.Tensor, size, memory_format=None):
+    logger.debug("GEMS_ENFLAME_GCU400 RESIZE")
     out = torch.empty(size, device=inp.device, dtype=inp.dtype)
     n_out = out.numel()
     if n_out == 0:
@@ -177,6 +178,6 @@ def resize(inp: torch.Tensor, size, memory_format=None):
 
 
 def resize_(inp: torch.Tensor, size, memory_format=None):
-    logger.debug("GEMS_ENFLAME RESIZE_")
+    logger.debug("GEMS_ENFLAME_GCU400 RESIZE_")
     inp.set_(inp.untyped_storage(), 0, size)
     return inp

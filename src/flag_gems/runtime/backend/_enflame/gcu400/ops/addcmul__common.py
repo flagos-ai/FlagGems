@@ -261,7 +261,7 @@ def try_addcmul_flat(inp, tensor1, tensor2, value, out=None):
 
 
 def addcmul_out(inp, tensor1, tensor2, *, value=1.0, out):
-    logger.debug("GEMS_ENFLAME ADDCMUL_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ADDCMUL_OUT")
     broadcast_shape = torch.broadcast_shapes(inp.shape, tensor1.shape, tensor2.shape)
     if list(out.shape) != list(broadcast_shape):
         out.resize_(broadcast_shape)
@@ -274,7 +274,7 @@ def addcmul_out(inp, tensor1, tensor2, *, value=1.0, out):
 
 def addcmul(inp, tensor1, tensor2, *, value=1.0):
     """Functional entry; keep alongside ``addcmul.out`` for dispatch coverage."""
-    logger.debug("GEMS_ENFLAME ADDCMUL")
+    logger.debug("GEMS_ENFLAME_GCU400 ADDCMUL")
     broadcast_shape = torch.broadcast_shapes(inp.shape, tensor1.shape, tensor2.shape)
     dtype = torch.promote_types(
         inp.dtype, torch.promote_types(tensor1.dtype, tensor2.dtype)
@@ -284,7 +284,7 @@ def addcmul(inp, tensor1, tensor2, *, value=1.0):
 
 
 def addcmul_(inp, tensor1, tensor2, *, value=1.0):
-    logger.debug("GEMS_ENFLAME ADDCMUL_")
+    logger.debug("GEMS_ENFLAME_GCU400 ADDCMUL_")
     if try_addcmul_flat(inp, tensor1, tensor2, value, inp) is not None:
         return inp
     _addcmul_kernel(inp, tensor1, tensor2, value, out0=inp)

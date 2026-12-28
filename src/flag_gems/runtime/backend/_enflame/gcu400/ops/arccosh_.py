@@ -106,7 +106,7 @@ def _arccosh(A):
 
 
 def arccosh_(A):
-    logger.debug("GEMS_ENFLAME ARCCOSH_")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCCOSH_")
     if not A.is_contiguous():
         A.copy_(_arccosh(A))
         return A

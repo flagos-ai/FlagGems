@@ -14,10 +14,14 @@
 
 """Triton implementation of aten::_foreach_sinh (elementwise sinh over a tensor list)."""
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+
+logger = logging.getLogger(__name__)
 
 _MAX_RANK = 8
 _MAX_FUSE = 16
@@ -446,6 +450,7 @@ def _sinh_fused(tensors):
 
 
 def foreach_sinh(self):
+    logger.debug("GEMS_METAX FOREACH_SINH")
     if len(self) == 0:
         raise RuntimeError("Tensor list must have at least one tensor.")
     if 1 < len(self) <= _MAX_FUSE:

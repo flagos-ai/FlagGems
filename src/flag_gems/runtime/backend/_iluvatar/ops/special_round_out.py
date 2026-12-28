@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -78,6 +82,7 @@ def _special_round_kernel(
 
 
 def special_round_out(self, out, *, decimals=0):
+    logger.debug("GEMS_ILUVATAR SPECIAL_ROUND_OUT")
     n = out.numel()
     if n == 0:
         return out

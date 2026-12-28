@@ -393,7 +393,7 @@ def eq_func_tensor_inplace(x, y):
 
 
 def eq_(A, B):
-    logger.debug("GEMS_KUNLUNXIN EQ__TENSOR")
+    logger.debug("GEMS_KUNLUNXIN EQ_")
     if A.device != B.device:
         B = B.to(A.device)
     if A.is_contiguous() and A.dtype in (torch.float16, torch.float32, torch.bfloat16):

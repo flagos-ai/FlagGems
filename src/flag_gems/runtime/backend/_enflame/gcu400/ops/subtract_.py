@@ -101,6 +101,7 @@ def _fast_params(A, B, alpha, inplace):
         isinstance(A, torch.Tensor)
         and isinstance(B, torch.Tensor)
         and isinstance(alpha, (int, float))
+        and not isinstance(alpha, bool)
         and A.dtype in _FAST_DTYPES
         and A.dtype == B.dtype
         and A.shape == B.shape
@@ -175,7 +176,7 @@ def subtract(A, B, *, alpha=1):
 
 def subtract_(A, B, *, alpha=1):
     """In-place subtraction: A.subtract_(B, alpha=alpha) is equivalent to A -= B * alpha"""
-    logger.debug("GEMS_ENFLAMESUBTRACT_")
+    logger.debug("GEMS_ENFLAME_GCU400 SUBTRACT_")
     params = _fast_params(A, B, alpha, inplace=True)
     if params is not None:
         n, chunk, use_chunk = params

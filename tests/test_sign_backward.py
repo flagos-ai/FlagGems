@@ -267,6 +267,11 @@ def _graph(op, dtype, variant):
 @pytest.mark.parametrize("variant", [0, 1, 2])
 @pytest.mark.parametrize("layout", ["dense", "offset", "strided"])
 def test_prepared_fresh_gradients(op, dtype, variant, layout):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip(
+            "enflame GCU400 has no native FP64; the sign forward kernel "
+            "compiles to an f64 vector load that aborts in the backend"
+        )
     xs, refs, y, expected = _graph("sign", dtype, variant)
     for _ in range(3):
         if layout == "offset":
@@ -331,6 +336,11 @@ def test_prepared_current_stream_and_hooks(op, monkeypatch):
 )
 @pytest.mark.parametrize("dtype", _test_sign_prepared_DTYPES)
 def test_prepared_saved_tensor_hook_layout(op, dtype):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip(
+            "enflame GCU400 has no native FP64; the sign forward kernel "
+            "compiles to an f64 vector load that aborts in the backend"
+        )
 
     def pack(tensor):
         storage = torch.empty(

@@ -7,12 +7,9 @@ import logging
 
 import triton
 import triton.language as tl
-from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
-from flag_gems.utils import tl_extra_shim
 from flag_gems.utils import triton_lang_extension as ext
 
-from ..utils.pointwise_dynamic import pointwise_dynamic
 from .atan2_fast import _launch as _atan2_fast_launch
 from .atan2_fast import run as _atan2_fast_run
 
@@ -78,18 +75,6 @@ logger = logging.getLogger(__name__)
 # Non-contiguous or broadcast (different-shape) inputs keep the generic
 # pointwise_dynamic path (which handles strides/broadcast; those shapes are
 # not part of the benchmark matrix).
-
-config_ = CodeGenConfig(
-    512,
-    (65536, 65536, 65536),
-    32,
-    True,
-    prefer_1d_tile=True,
-    buffer_size_limit=2048,
-    isCloseVectorization=True,
-    kunlunAutoGrid=True,
-    unroll_num=8,
-)
 
 _UNROLL_NUM = 16
 _BUFFER_SIZE_LIMIT = 8192
@@ -231,24 +216,6 @@ def _launch(y, x, out):
         )
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")], config=config_)
-@triton.jit
-def _arctan2_kernel(input, other):
-    # Generic fallback (broadcast / non-contiguous inputs).
-    input_f32 = input.to(tl.float32)
-    other_f32 = other.to(tl.float32)
-    result = tl_extra_shim.atan2(input_f32, other_f32)
-
-    # XPU atan2 returns zero for atan2(+/-0, negative), losing the quadrant.
-    input_bits = input_f32.to(tl.int32, bitcast=True)
-    other_bits = other_f32.to(tl.int32, bitcast=True)
-    signed_pi = tl.where(input_bits < 0, -3.141592653589793, 3.141592653589793)
-    negative_other = (other_f32 < 0.0) | ((other_f32 == 0.0) & (other_bits < 0))
-    result = tl.where((input_f32 == 0.0) & negative_other, signed_pi, result)
-    is_nan = (input_f32 != input_f32) | (other_f32 != other_f32)
-    return tl.where(is_nan, float("nan"), result)
-
-
 def _use_fast_path(input, other):
     return (
         input.is_contiguous()
@@ -282,5 +249,10 @@ def arctan2_(input, other):
         # degenerate x.arctan2_(x) case).
         _atan2_fast_launch(input, other, input)
         return input
-    _arctan2_kernel(input, other, out0=input)
+    # The generic pointwise fallback aborts inside the XPU compiler's
+    # make_elf stage for strided/broadcast views (Fatal Python error: Aborted).
+    # The flat fast kernel handles strided same-shape operands on contiguous
+    # staging copies; write the result back into the caller's storage.
+    result = _atan2_fast_run(input, other)
+    input.copy_(result)
     return input

@@ -55,7 +55,7 @@ def _launch_exp2(inp, out, N):
 
 
 def exp2(A):
-    logger.debug("GEMS_ENFLAME EXP2")
+    logger.debug("GEMS_ENFLAME_GCU400 EXP2")
     inp = A if A.is_contiguous() else A.contiguous()
     out = torch.empty_like(inp)
     _launch_exp2(inp, out, inp.numel())
@@ -63,7 +63,7 @@ def exp2(A):
 
 
 def exp2_(A):
-    logger.debug("GEMS_ENFLAME EXP2_")
+    logger.debug("GEMS_ENFLAME_GCU400 EXP2_")
     inp = A if A.is_contiguous() else A.contiguous()
     _launch_exp2(inp, inp, inp.numel())
     if not A.is_contiguous():

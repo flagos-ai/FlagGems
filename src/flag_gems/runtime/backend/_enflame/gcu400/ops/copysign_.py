@@ -218,7 +218,7 @@ def copysign_(input, other):
     Creates a tensor with the magnitude of input and the sign of other,
     modifying the input tensor in place.
     """
-    logger.debug("GEMS_ENFLAME COPYSIGN_")
+    logger.debug("GEMS_ENFLAME_GCU400 COPYSIGN_")
     numel = input.numel()
     if isinstance(other, torch.Tensor):
         if (

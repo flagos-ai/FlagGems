@@ -149,3 +149,191 @@ def test_compute_linear_combination_fp8(m, n, k, dtype):
         reduce_dim=n,
         atol=0.5,
     )
+
+
+# ---------------------------------------------------------------------------
+# Extended coverage: (m, n, k) grid, value-range grid, higher-rank, _out.
+# ---------------------------------------------------------------------------
+
+# Coefficients must have exactly as many columns as input.shape[0] (ATen
+# rejects anything else), so these probes sweep contraction/edge sizes with
+# m and n varied independently: m=1/n=1 rows, m>n, non-square, and both
+# operands wider than the tile sizes used by the kernel.
+CLC_MNK_GRID = [
+    (1, 1, 1),
+    (1, 8, 16),
+    (8, 1, 16),
+    (4, 16, 4),
+    (16, 4, 4),
+    (3, 5, 7),  # all non-power-of-two
+    (7, 33, 65),  # odd sizes past typical tile widths
+    (2, 64, 1024),  # long flattened remainder
+    (64, 2, 128),  # many output rows
+    (5, 320, 64),  # 2D model-like contraction
+]
+
+
+@pytest.mark.compute_linear_combination
+@pytest.mark.parametrize(
+    "m, n, k", CLC_MNK_GRID, ids=[f"m{c[0]}-n{c[1]}-k{c[2]}" for c in CLC_MNK_GRID]
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_compute_linear_combination_mnk_grid(m, n, k, dtype):
+    inp = torch.randn((n, k), dtype=dtype, device=flag_gems.device)
+    coeffs = torch.randn((m, n), dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp, True)
+    ref_coeffs = utils.to_reference(coeffs, True)
+
+    ref_out = torch._compute_linear_combination(ref_inp, ref_coeffs)
+    res_out = flag_gems._compute_linear_combination(inp, coeffs)
+
+    assert res_out.shape == (m, k)
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=n)
+
+
+@pytest.mark.compute_linear_combination
+@pytest.mark.parametrize(
+    "m, n, k", CLC_MNK_GRID, ids=[f"m{c[0]}-n{c[1]}-k{c[2]}" for c in CLC_MNK_GRID]
+)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_compute_linear_combination_byte_mnk_grid(m, n, k, dtype):
+    # int8/uint8 keep the integer output dtype (sums wrap mod 2**bits on both
+    # sides); small draw ranges keep the wrap behaviour comparable to ATen's.
+    if dtype == torch.uint8:
+        inp = torch.randint(0, 8, (n, k), dtype=dtype, device=flag_gems.device)
+        coeffs = torch.randint(0, 8, (m, n), dtype=dtype, device=flag_gems.device)
+    else:
+        inp = torch.randint(-8, 8, (n, k), dtype=dtype, device=flag_gems.device)
+        coeffs = torch.randint(-8, 8, (m, n), dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+    ref_coeffs = utils.to_reference(coeffs)
+
+    ref_out = torch._compute_linear_combination(ref_inp, ref_coeffs)
+    res_out = flag_gems._compute_linear_combination(inp, coeffs)
+
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=n)
+
+
+CLC_VALUE_RANGES = [
+    ("[-1,1]", -1.0, 1.0),
+    ("[0,1]", 0.0, 1.0),
+    ("[-1,0]", -1.0, 0.0),
+    ("[0,max]", 0.0, None),
+    ("[min,0]", None, 0.0),
+]
+
+
+def _make_clc_input(shape, dtype, lo, hi):
+    """Build a float tensor in [lo, hi] (None = dtype edge, capped for fp32 mul)."""
+    if dtype is torch.float32 and (lo is None or hi is None):
+        # Full fp32 range overflows the accumulation against CPU; cap to a
+        # large-but-safe magnitude that still exercises wide dynamic range.
+        lo = -1e12 if lo is None else lo
+        hi = 1e12 if hi is None else hi
+    elif lo is None or hi is None:
+        info = torch.finfo(dtype)
+        lo = info.min if lo is None else lo
+        hi = info.max if hi is None else hi
+    return torch.empty(shape, dtype=dtype, device=flag_gems.device).uniform_(lo, hi)
+
+
+@pytest.mark.compute_linear_combination
+@pytest.mark.parametrize("rng", CLC_VALUE_RANGES, ids=lambda r: r[0])
+@pytest.mark.parametrize("m, n, k", [(3, 8, 64), (2, 16, 1024)])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_compute_linear_combination_value_ranges(m, n, k, rng, dtype):
+    # inp and coeffs each span the same range; the contraction accumulates
+    # over n, so wide ranges stress the reduction far more than randn does.
+    _, lo, hi = rng
+    inp = _make_clc_input((n, k), dtype, lo, hi)
+    coeffs = _make_clc_input((m, n), dtype, lo, hi)
+    ref_inp = utils.to_reference(inp, True)
+    ref_coeffs = utils.to_reference(coeffs, True)
+
+    ref_out = torch._compute_linear_combination(ref_inp, ref_coeffs)
+    res_out = flag_gems._compute_linear_combination(inp, coeffs)
+
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=n)
+
+
+@pytest.mark.compute_linear_combination_out
+@pytest.mark.parametrize("rng", CLC_VALUE_RANGES, ids=lambda r: r[0])
+@pytest.mark.parametrize("m, n, k", [(3, 8, 64), (2, 16, 1024)])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_compute_linear_combination_out_value_ranges(m, n, k, rng, dtype):
+    # ``_out`` accumulates into the caller's buffer; sweeping the value ranges
+    # over that accumulate path checks the add-into-out branch, not just the
+    # fresh-allocation one covered by the existing tests.
+    _, lo, hi = rng
+    inp = _make_clc_input((n, k), dtype, lo, hi)
+    coeffs = _make_clc_input((m, n), dtype, lo, hi)
+    ref_inp = utils.to_reference(inp, True)
+    ref_coeffs = utils.to_reference(coeffs, True)
+
+    ref_out = torch.zeros((m, k), dtype=ref_inp.dtype, device=ref_inp.device)
+    torch.ops.aten._compute_linear_combination.out(ref_inp, ref_coeffs, out=ref_out)
+    out = torch.zeros((m, k), dtype=dtype, device=flag_gems.device)
+    res_out = flag_gems._compute_linear_combination_out(inp, coeffs, out=out)
+
+    assert res_out is out
+    utils.gems_assert_close(out, ref_out, dtype, reduce_dim=n)
+
+
+# Input ranks 3..5 flatten dims 1..N-1 into the P axis; coefficients stays
+# 2D (m, n) — ATen rejects coefficient ranks/shapes whose last dim does not
+# match input.shape[0].
+CLC_RANK_CASES = [
+    (2, 8, (2, 4)),  # (n, 2, 4) -> P = 8
+    (2, 8, (4, 4, 4)),  # (n, 4, 4, 4) -> P = 64
+    (2, 8, (4, 4, 4, 4)),  # (n, 4, 4, 4, 4) -> P = 256
+    (3, 16, (20, 5, 3)),  # (n, 20, 5, 3) -> P = 300
+]
+
+
+@pytest.mark.compute_linear_combination
+@pytest.mark.parametrize("m, n, tail", CLC_RANK_CASES, ids=str)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_compute_linear_combination_rank(m, n, tail, dtype):
+    # Input ranks 3..5 flatten dims 1..N-1 into the contraction remainder.
+    inp = torch.randn((n, *tail), dtype=dtype, device=flag_gems.device)
+    coeffs = torch.randn((m, n), dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp, True)
+    ref_coeffs = utils.to_reference(coeffs, True)
+
+    ref_out = torch._compute_linear_combination(ref_inp, ref_coeffs)
+    res_out = flag_gems._compute_linear_combination(inp, coeffs)
+
+    assert res_out.shape == ref_out.shape
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=n)
+
+
+@pytest.mark.compute_linear_combination
+@pytest.mark.parametrize("m, n, k", [(2, 8, 64), (4, 16, 32)])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_compute_linear_combination_special_values(m, n, k, dtype):
+    # ±0.0, ±inf, nan and the dtype max must flow through the accumulation
+    # exactly as ATen's propagation rules dictate (nan/inf dominate the sum).
+    info = torch.finfo(dtype)
+    sentinels = [
+        0.0,
+        -0.0,
+        info.max,
+        -info.max,
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+    ]
+    inp = (
+        torch.tensor(sentinels, dtype=dtype, device=flag_gems.device)
+        .repeat((n * k // 7) + 1)[: n * k]
+        .reshape(n, k)
+        .contiguous()
+    )
+    coeffs = torch.ones((m, n), dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp, True)
+    ref_coeffs = utils.to_reference(coeffs, True)
+
+    ref_out = torch._compute_linear_combination(ref_inp, ref_coeffs)
+    res_out = flag_gems._compute_linear_combination(inp, coeffs)
+
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=n, equal_nan=True)

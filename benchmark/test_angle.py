@@ -58,6 +58,13 @@ class AngleBackwardBenchmark(base.UnaryPointwiseBenchmark):
         return args, kwargs
 
 
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "torch_gcu has no native aten::angle kernel; its CPU fallback aborts "
+        "the process, so the baseline cannot be timed"
+    ),
+)
 @pytest.mark.angle_backward
 def test_angle_backward():
     bench = AngleBackwardBenchmark(

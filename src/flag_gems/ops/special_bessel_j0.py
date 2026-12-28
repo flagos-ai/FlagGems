@@ -149,6 +149,10 @@ def _words_view(t):
 
 def special_bessel_j0(A):
     logger.debug("GEMS SPECIAL_BESSEL_J0")
+    # ATen promotes integral inputs to float32 (wrapped-number semantics) and
+    # only rejects non-floating dtypes; fp8 has no CUDA kernel in ATen either.
+    if A.dtype in (torch.int8, torch.uint8):
+        A = A.float()
     if A.dtype not in (torch.float32, torch.float64):
         raise TypeError(
             f"special_bessel_j0: unsupported dtype {A.dtype}, only float32 and float64 are supported"
