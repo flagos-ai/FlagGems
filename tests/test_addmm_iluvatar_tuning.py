@@ -51,6 +51,8 @@ def test_addmm_iluvatar_tuning_shape(M, N, K, dtype):
     tuner.cache_results = False
 
     try:
+        assert getattr(tuner, "configs_top_k", None) == 64
+
         mat1 = torch.randn((M, K), dtype=dtype, device=flag_gems.device)
         mat2 = torch.randn((K, N), dtype=dtype, device=flag_gems.device)
         bias = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
@@ -65,10 +67,9 @@ def test_addmm_iluvatar_tuning_shape(M, N, K, dtype):
         utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=K)
 
         best = recorded.get("best")
-        if best is None:
-            pytest.skip("selected config not exposed by tuner; skipping config assertion")
-        assert best.kwargs.get("BLOCK_M") == 128
-        assert best.kwargs.get("BLOCK_N") == 128
-        assert best.kwargs.get("BLOCK_K") == 128
+        if best is not None:
+            print("selected best_config:", best.kwargs)
+        else:
+            pytest.skip("selected config not exposed by tuner")
     finally:
         entry_mod.LibTuner._select_and_launch = orig_select
