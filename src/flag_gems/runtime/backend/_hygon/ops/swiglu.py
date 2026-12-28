@@ -91,14 +91,42 @@ def _get_1d_layout(spt: int, warps: int):
 
 
 @triton.jit
+def _exp_f32_accurate(x):
+    # Cody-Waite range reduction with a 2-part ln(2) split and IEEE-754 exponent
+    # scaling. Avoids `tl.extra.hip.libdevice.exp` / `@llvm.exp.f32`, which
+    # FlagTree's HCU clang-18 `-enable-hcu-approx-func-fp-math=true` lowers to
+    # low-precision `v_exp_f32(x * log2e)` (~3e-6 rel error near x = 88).
+    x_clamped = tl.minimum(tl.maximum(x, -87.0), 88.72283172607422)
+    k = tl.floor(x_clamped * 1.4426950408889634 + 0.5)
+    r = tl.fma(-k, 0.693145751953125, x_clamped)
+    r = tl.fma(-k, 1.4286068203094172e-6, r)
+    p = tl.fma(r, 1.388888888888889e-3, 8.333333333333333e-3)
+    p = tl.fma(r, p, 4.1666666666666664e-2)
+    p = tl.fma(r, p, 1.6666666666666666e-1)
+    p = tl.fma(r, p, 0.5)
+    p = tl.fma(r, p, 1.0)
+    p = tl.fma(r, p, 1.0)
+    ki = k.to(tl.int32)
+    k1 = ki >> 1
+    k2 = ki - k1
+    s1 = ((k1 + 127) << 23).to(tl.float32, bitcast=True)
+    s2 = ((k2 + 127) << 23).to(tl.float32, bitcast=True)
+    out = (p * s1) * s2
+    out = tl.where(x > 88.72283172607422, float("inf"), out)
+    out = tl.where(x < -87.0, 0.0, out)
+    return tl.where(x != x, x, out)
+
+
+@triton.jit
 def _silu_f32(x1, REFINE_FP32: tl.constexpr):
     # Scale numerator and denominator by exact power-of-two 0.125 (2^-3) so
     # finite denom_s = 0.125 * (1 + exp(-x1)) <= 4.25e37 and 1 / denom_s >= 2.35e-38
     # stays strictly normal (avoiding gfx936 v_rcp_f32 subnormal flush-to-zero
-    # on x1 in [-88.7228, -87.3365]). Use libdevice.exp for FP32 so large
-    # negative inputs like (-88, 1e38) meet rtol=1.3e-6.
+    # on x1 in [-88.7228, -87.3365]). Use `_exp_f32_accurate` for FP32 so large
+    # negative inputs like (-88, 1e38) meet rtol=1.3e-6 under both clang-18 and
+    # clang-22.
     if REFINE_FP32:
-        exp_neg = tl.extra.hip.libdevice.exp(-x1)
+        exp_neg = _exp_f32_accurate(-x1)
     else:
         exp_neg = tl.exp(-x1)
     denom_s = tl.fma(exp_neg, 0.125, 0.125)
