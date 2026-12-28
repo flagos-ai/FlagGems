@@ -23,6 +23,7 @@ import triton.language as tl
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.cann_version import get_cann_version
 
 logger = logging.getLogger(__name__)
 
@@ -32,10 +33,8 @@ _ASCEND = tl.constexpr(runtime_device.vendor_name == "ascend")
 _CANN_VERSION = None
 _CANN_SIZE_RATIO = False
 if runtime_device.vendor_name == "ascend":
-    from torch_npu.npu.utils import get_cann_version
-
     _CANN_VERSION = get_cann_version()
-    _CANN_SIZE_RATIO = _CANN_VERSION in ("8.5.0", "9.0.0")
+    _CANN_SIZE_RATIO = _CANN_VERSION in ("8.5.0", "9.0.0", "9.1.1")
 
 
 @triton.jit
@@ -1040,8 +1039,9 @@ def upsample_bilinear2d_backward(
         return grad_input
 
     copy = ih == oh and iw == ow
-    # Verified CANN 8.5.0/9.0.0 nonidentity backward uses size ratios. Identity keeps
-    # the explicit copy contract, including when scales were supplied.
+    # Verified CANN 8.5.0/9.0.0/9.1.1 nonidentity backward uses size ratios.
+    # Identity keeps the explicit copy contract, including when scales were
+    # supplied.
     if _CANN_SIZE_RATIO and not copy:
         scales_h = scales_w = None
     if align_corners:

@@ -16,11 +16,14 @@
 
 import functools
 import importlib.util
+import math
 
 import torch
 import triton
+import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
+from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 
@@ -38,7 +41,7 @@ def selection_layout(shape, axes, index_shape):
 
 
 def normalize_indices(inp, indices):
-    from flag_gems.ops.nonzero import nonzero
+    from flag_gems import nonzero
 
     normalized = []
     for idx in indices:
@@ -60,10 +63,26 @@ def normalize_indices(inp, indices):
                 idx = idx.unsqueeze(0)
             if tuple(idx.shape) != tuple(inp.shape[axis : axis + idx.ndim]):
                 raise IndexError("boolean mask shape does not match indexed dimensions")
-            nz = nonzero(idx)
-            normalized.extend(nz.select(1, d) for d in range(idx.ndim))
+            if idx.numel() == 0:
+                # There is no last prefix sum for nonzero to read. Keep all
+                # mask axes so subsequent index/value broadcasts are checked.
+                empty = torch.empty(0, dtype=torch.int64, device=idx.device)
+                normalized.extend([empty] * idx.ndim)
+            elif idx.device.type == "npu":
+                # Let the Ascend backend write split coordinate buffers when
+                # possible. Its generic mask path can still return interleaved
+                # columns, including singletons with a nonzero storage offset.
+                from flag_gems import nonzero_numpy
+
+                for coord in nonzero_numpy(idx):
+                    if coord.storage_offset() or not coord.is_contiguous():
+                        coord = coord.clone(memory_format=torch.contiguous_format)
+                    normalized.append(coord)
+            else:
+                nz = nonzero(idx)
+                normalized.extend(nz.select(1, d) for d in range(idx.ndim))
         else:
-            normalized.append(idx)
+            normalized.append(clone_strided(idx) if idx.is_neg() else idx)
     if len(normalized) > inp.ndim:
         raise IndexError("too many indices for tensor")
     normalized.extend([None] * (inp.ndim - len(normalized)))
@@ -78,7 +97,77 @@ def normalize_indices(inp, indices):
     return inp, axes, tensors, shape
 
 
-def _kernel_source(rank, axes, index_rank, mode, negative):
+def _emit_update_value(code, scalar, mask, negate, accumulate):
+    if scalar:
+        code.writeline("value = tl.load(other)")
+    else:
+        code.writeline(f"value = tl.load(other + other_offset, {mask}, 0)")
+    if negate:
+        code.writeline("value = -value")
+    if accumulate:
+        code.writeline("value = value.to(base.dtype.element_ty)")
+
+
+def _emit_kunlun_ordered_add(
+    code, order, before, axes, index_rank, negative, scalar, negate
+):
+    """The XPU row-ordered 1-D accumulation schedule over a logical selection.
+
+    Each program owns disjoint unindexed coordinates. It visits index
+    positions in their logical order, as in the XPU index_put specialization.
+    The caller already checked every index synchronously on XPU.
+    """
+    slice_dims = [d for d, axis in enumerate(order) if axis is not None]
+    index_dims = list(range(before, before + index_rank))
+    slice_volume = " * ".join(f"dim{d}" for d in slice_dims)
+    index_volume = " * ".join(f"dim{d}" for d in index_dims) or "1"
+    code.writeline(f"slice_volume = {slice_volume}")
+    code.writeline(f"index_volume = {index_volume}")
+    code.writeline("n_tiles = tl.cdiv(slice_volume, BLOCK)")
+    code.writeline("pid = tl.program_id(0).to(tl.int64)")
+    code.writeline("n_progs = tl.num_programs(0).to(tl.int64)")
+    code.writeline("n_owned = tl.cdiv(tl.maximum(n_tiles - pid, 0), n_progs)")
+    code.writeline("lane = tl.arange(0, BLOCK).to(tl.int64)")
+    code.writeline("for step in range(0, n_owned * index_volume):")
+    with code.indent():
+        code.writeline("tile = pid + (step // index_volume).to(tl.int64) * n_progs")
+        code.writeline("linear = tile * BLOCK + lane")
+        code.writeline("active = linear < slice_volume")
+        code.writeline("rem = linear")
+        for d in reversed(slice_dims):
+            code.writeline(f"coord{d} = rem % dim{d}")
+            code.writeline(f"rem = rem // dim{d}")
+        code.writeline("idx_rem = (step % index_volume).to(tl.int64)")
+        for d in reversed(index_dims):
+            code.writeline(f"coord{d} = idx_rem % dim{d}")
+            code.writeline(f"idx_rem = idx_rem // dim{d}")
+        code.writeline("base_offset = tl.full((BLOCK,), 0, tl.int64)")
+        for d in slice_dims:
+            code.writeline(f"base_offset += coord{d} * stride{order[d]}")
+        for i, axis in enumerate(axes):
+            expr = (
+                " + ".join(f"coord{before + d} * is{i}_{d}" for d in range(index_rank))
+                or "0"
+            )
+            code.writeline(f"idx{i} = tl.load(index{i} + ({expr})).to(tl.int64)")
+            if negative:
+                code.writeline(
+                    f"idx{i} = tl.where(idx{i} < 0, idx{i} + size{axis}, idx{i})"
+                )
+            code.writeline(f"base_offset += idx{i} * stride{axis}")
+        expr = " + ".join(f"coord{d} * other_stride{d}" for d in range(len(order)))
+        code.writeline(f"other_offset = {expr}")
+        _emit_update_value(code, scalar, "active", negate, True)
+        # The XPU atomic predicate must be a single range comparison. Bounds
+        # were checked before launch; no padding lane writes even a zero.
+        code.writeline(
+            "tl.atomic_add(base + base_offset, value, active, sem='relaxed')"
+        )
+
+
+def _kernel_source(
+    rank, axes, index_rank, mode, negative, *, kunlun=False, ascend=False, negate=False
+):
     out_rank = rank - len(axes) + index_rank
     _, order, before = selection_layout([1] * rank, axes, [1] * index_rank)
     sizes = [f"size{d}" for d in range(rank)]
@@ -93,14 +182,34 @@ def _kernel_source(rank, axes, index_rank, mode, negative):
     code.writeline("import triton.language as tl")
     code.writeline("from flag_gems.utils import libentry")
     code.writeline("@libentry()")
-    # Checks remain active without TRITON_DEBUG; invalid lanes are also masked.
-    code.writeline(f"@triton.jit(debug=True, do_not_specialize={runtime_args!r})")
+    # Other backends assert on device. XPU uses its synchronous scalar
+    # assertion before launch and cannot link the Triton device assertion.
+    code.writeline(
+        f"@triton.jit(debug={not kunlun}, do_not_specialize={runtime_args!r})"
+    )
     args = (
         pointers
         + [f"{arg}: tl.int64" for arg in runtime_args]
         + ["BLOCK: tl.constexpr"]
     )
     code.writeline(f"def kernel({', '.join(args)}):")
+    if (
+        kunlun
+        and mode in ("add", "add_scalar")
+        and any(axis is not None for axis in order)
+    ):
+        with code.indent():
+            _emit_kunlun_ordered_add(
+                code,
+                order,
+                before,
+                axes,
+                index_rank,
+                negative,
+                mode == "add_scalar",
+                negate,
+            )
+        return code.getvalue()
     with code.indent():
         code.writeline("start = tl.program_id(0).to(tl.int64) * BLOCK")
         code.writeline("step = tl.num_programs(0).to(tl.int64) * BLOCK")
@@ -108,7 +217,12 @@ def _kernel_source(rank, axes, index_rank, mode, negative):
         with code.indent():
             code.writeline("linear = block + tl.arange(0, BLOCK).to(tl.int64)")
             code.writeline("active = linear < n")
-            code.writeline("rem = linear")
+            # Ascend may form scalar base addresses even for masked lanes.
+            # Keep padded coordinates on an actual logical element before
+            # any index or data address is calculated.
+            code.writeline(
+                "rem = tl.where(active, linear, 0)" if ascend else "rem = linear"
+            )
             for d in reversed(range(out_rank)):
                 code.writeline(f"coord{d} = rem % dim{d}")
                 code.writeline(f"rem = rem // dim{d}")
@@ -132,20 +246,39 @@ def _kernel_source(rank, axes, index_rank, mode, negative):
                         f"idx{i} = tl.where(idx{i} < 0, idx{i} + size{axis}, idx{i})"
                     )
                 code.writeline(f"ok{i} = (idx{i} >= 0) & (idx{i} < size{axis})")
-                code.writeline(
-                    f"tl.device_assert((~active) | ok{i}, 'index out of bounds')"
-                )
+                if ascend:
+                    # A vector assertion on every valid tile can fault after
+                    # repeated Ascend launches. Only enter the assertion path
+                    # when an active lane is invalid, as in Ascend index.
+                    code.writeline(
+                        f"if tl.sum((active & ~ok{i}).to(tl.int32), 0) != 0:"
+                    )
+                    with code.indent():
+                        code.writeline("tl.device_assert(False, 'index out of bounds')")
+                elif not kunlun:
+                    code.writeline(
+                        f"tl.device_assert((~active) | ok{i}, 'index out of bounds')"
+                    )
                 code.writeline(f"valid &= ok{i}")
+                if ascend:
+                    # Preserve the checked bounds assertion and mask, but
+                    # never construct an invalid indirect scalar address.
+                    code.writeline(f"idx{i} = tl.where(active & ok{i}, idx{i}, 0)")
                 code.writeline(f"base_offset += idx{i} * stride{axis}")
             expr = (
                 " + ".join(f"coord{d} * other_stride{d}" for d in range(out_rank))
                 or "linear * 0"
             )
             code.writeline(f"other_offset = {expr}")
+            if ascend:
+                code.writeline("base_offset = tl.where(valid, base_offset, 0)")
+                code.writeline("other_offset = tl.where(active, other_offset, 0)")
             if mode in ("gather", "predicate"):
                 code.writeline("value = tl.load(base + base_offset, valid, 0)")
                 if mode == "predicate":
                     code.writeline("value = value != 0")
+                elif negate:
+                    code.writeline("value = -value")
                 code.writeline("tl.store(other + other_offset, value, active)")
             elif mode == "or":
                 code.writeline("value = tl.load(base + base_offset, valid, 0) != 0")
@@ -154,10 +287,13 @@ def _kernel_source(rank, axes, index_rank, mode, negative):
                     "tl.store(other + other_offset, value | previous, active)"
                 )
             else:
-                code.writeline("value = tl.load(other + other_offset, valid, 0)")
-                if mode == "add":
+                accumulate = mode in ("add", "add_scalar")
+                scalar = mode in ("put_scalar", "add_scalar")
+                _emit_update_value(code, scalar, "valid", negate, accumulate)
+                if accumulate:
+                    atomic_mask = "active" if kunlun else "valid"
                     code.writeline(
-                        "tl.atomic_add(base + base_offset, value, valid, sem='relaxed')"
+                        f"tl.atomic_add(base + base_offset, value, {atomic_mask}, sem='relaxed')"
                     )
                 else:
                     code.writeline("tl.store(base + base_offset, value, valid)")
@@ -165,23 +301,90 @@ def _kernel_source(rank, axes, index_rank, mode, negative):
 
 
 @functools.lru_cache(maxsize=128)
-def _index_kernel(rank, axes, index_rank, mode, negative):
-    code = _kernel_source(rank, axes, index_rank, mode, negative)
+def _index_kernel(
+    rank, axes, index_rank, mode, negative, *, kunlun=False, ascend=False, negate=False
+):
+    code = _kernel_source(
+        rank,
+        axes,
+        index_rank,
+        mode,
+        negative,
+        kunlun=kunlun,
+        ascend=ascend,
+        negate=negate,
+    )
     key = f"{rank}_{'_'.join(map(str, axes))}_{index_rank}_{mode}_{int(negative)}"
-    path = code_cache_dir() / f"logical_index_v1_{key}.py"
+    if negate:
+        key += "_negate"
+    if kunlun:
+        key += "_kunlun"
+    if ascend:
+        # Do not reuse cached unsanitized device code.
+        key += "_ascend_checked"
+    path = code_cache_dir() / f"logical_index_v3_{key}.py"
     write_atomic(path, code)
-    spec = importlib.util.spec_from_file_location(f"logical_index_v1_{key}", path)
+    spec = importlib.util.spec_from_file_location(f"logical_index_v3_{key}", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.kernel
+
+
+@pointwise_dynamic(
+    is_tensor=[True, False, False], promotion_methods=[(0, "ALWAYS_BOOL")]
+)
+@triton.jit
+def _integer_index_bounds(x, lower, upper):
+    # The release branch's generic ge/lt narrow all inputs to fp32.
+    # Index coordinates and bounds may not round, so compare in int64.
+    x = x.to(tl.int64)
+    return (x >= lower.to(tl.int64)) & (x < upper.to(tl.int64))
+
+
+def _check_kunlun_indices(base, axes, indices, negative):
+    # XPU cannot link the Triton device assertion. Check the same bounds
+    # before writing through the backend's existing scalar assertion path.
+    import flag_gems
+
+    for axis, index in zip(axes, indices):
+        size = base.shape[axis]
+        lower = -size if negative else 0
+        valid = _integer_index_bounds(index, lower, size)
+        flag_gems._assert_async(flag_gems.all(valid), "index out of bounds")
 
 
 def launch_index(base, axes, indices, other, mode="gather", negative=True):
     n = other.numel()
     if n == 0:
         return other
+    result = other
     rank = indices[0].ndim if indices else 0
-    kernel = _index_kernel(base.ndim, tuple(axes), rank, mode, negative)
+    if indices and rank == 0:
+        # A scalar coordinate is one update. Restore a singleton at the
+        # advanced block for the kernel, leaving the public selection rank
+        # unchanged. This avoids constant vector pointer offsets on Ascend.
+        _, _, before = selection_layout(base.shape, axes, ())
+        other = other.unsqueeze(before)
+        indices = [index.reshape(1) for index in indices]
+        rank = 1
+    kunlun = bool(axes) and device.vendor_name == "kunlunxin"
+    if kunlun:
+        _check_kunlun_indices(base, axes, indices, negative)
+    if base.device.type == "npu" and mode in ("put", "add") and not any(other.stride()):
+        # Read a broadcast scalar once instead of issuing a zero-stride gather.
+        mode += "_scalar"
+    kernel = _index_kernel(
+        base.ndim,
+        tuple(axes),
+        rank,
+        mode,
+        negative,
+        kunlun=kunlun,
+        ascend=base.device.type == "npu",
+        # Raw pointers expose physical values. Opposite lazy negative bits
+        # require one sign inversion for copies, overwrites and additions.
+        negate=base.is_neg() != other.is_neg(),
+    )
     args = [
         base,
         other,
@@ -193,9 +396,24 @@ def launch_index(base, axes, indices, other, mode="gather", negative=True):
     ]
     for index in indices:
         args.extend(index.stride())
+    block = 256
+    grid = min(triton.cdiv(n, block), 65535)
+    if kunlun and mode in ("add", "add_scalar"):
+        if len(axes) == base.ndim:
+            # Flat atomic updates preserve the XPU single-program schedule.
+            block = min(256, triton.next_power_of_2(n))
+            grid = 1
+        else:
+            # One owner per unindexed slice tile visits all indexed positions
+            # in order. The shared layout determines the slice, not axis names.
+            slice_volume = math.prod(
+                base.shape[d] for d in range(base.ndim) if d not in axes
+            )
+            block = min(1024, triton.next_power_of_2(slice_volume))
+            grid = min(triton.cdiv(slice_volume, block), 65535)
     with torch_device_fn.device(base.device):
-        kernel[(min(triton.cdiv(n, 256), 65535),)](*args, n, BLOCK=256)
-    return other
+        kernel[(grid,)](*args, n, BLOCK=block)
+    return result
 
 
 def copy_strided(src, dst):

@@ -22,13 +22,12 @@ import triton.language as tl
 
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.cann_version import get_cann_version
 
 logger = logging.getLogger(__name__)
 
 _ASCEND_CANN_VERSION = None
 if device.vendor_name == "ascend":
-    from torch_npu.npu.utils import get_cann_version
-
     _ASCEND_CANN_VERSION = get_cann_version()
 
 

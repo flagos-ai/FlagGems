@@ -49,27 +49,34 @@ _DEVICE_KEYSET = torch._C.DispatchKeySet(
 # Triton kernels that cannot take complex pointers (same approach as
 # linalg_matrix_sqrth). PyTorch builds without get_kernel keep importing
 # FlagGems normally and simply do not offer the complex path.
-_CAN_CAPTURE_NATIVE_KERNELS = hasattr(torch.library, "get_kernel")
+_CAN_CAPTURE_NATIVE_KERNELS = False
 
-if _CAN_CAPTURE_NATIVE_KERNELS:
-    _NATIVE_LU_FACTOR_EX = {
-        key: torch.library.get_kernel(torch.ops.aten.linalg_lu_factor_ex.default, key)
-        for key in (runtime.device.dispatch_key, "CPU")
-    }
-    _NATIVE_SOLVE_TRIANGULAR = {
-        key: torch.library.get_kernel(
-            torch.ops.aten.linalg_solve_triangular.default, key
-        )
-        for key in (runtime.device.dispatch_key, "CPU")
-    }
-    _NATIVE_GATHER = {
-        key: torch.library.get_kernel(torch.ops.aten.gather.default, key)
-        for key in (runtime.device.dispatch_key, "CPU")
-    }
-    _NATIVE_SCATTER = {
-        key: torch.library.get_kernel(torch.ops.aten.scatter.src, key)
-        for key in (runtime.device.dispatch_key, "CPU")
-    }
+if hasattr(torch.library, "get_kernel"):
+    try:
+        _NATIVE_LU_FACTOR_EX = {
+            key: torch.library.get_kernel(
+                torch.ops.aten.linalg_lu_factor_ex.default, key
+            )
+            for key in (runtime.device.dispatch_key, "CPU")
+        }
+        _NATIVE_SOLVE_TRIANGULAR = {
+            key: torch.library.get_kernel(
+                torch.ops.aten.linalg_solve_triangular.default, key
+            )
+            for key in (runtime.device.dispatch_key, "CPU")
+        }
+        _NATIVE_GATHER = {
+            key: torch.library.get_kernel(torch.ops.aten.gather.default, key)
+            for key in (runtime.device.dispatch_key, "CPU")
+        }
+        _NATIVE_SCATTER = {
+            key: torch.library.get_kernel(torch.ops.aten.scatter.src, key)
+            for key in (runtime.device.dispatch_key, "CPU")
+        }
+        _CAN_CAPTURE_NATIVE_KERNELS = True
+    except (AttributeError, RuntimeError) as e:
+        # Backends without a native kernel (ptpu) must still import.
+        logger.debug("Cannot capture native linalg kernels: %s", e)
 
 
 @libentry()

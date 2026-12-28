@@ -265,7 +265,8 @@ def _bcast_strides(shape, t, pad):
     st = [0] * _MAX_DIMS
     for k in range(t.dim()):
         d = off + k
-        if shape[d] != 1:
+        # Singleton input axes keep stride zero even when the output expands.
+        if t.shape[k] != 1:
             st[pad + d] = t.stride(k)
     return st
 
