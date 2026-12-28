@@ -49,6 +49,16 @@ def get_block_wise_smm_configs():
     logger.debug("GEMS_ENFLAME_GCU400 GET_BLOCK_WISE_SMM_CONFIGS")
     tile_configs = [
         # (TILE_M, TILE_N, num_warps, num_stages)
+        # Narrow N tiles matter for small-M blocks: the grid is
+        # cdiv(M, TILE_M) * cdiv(N, TILE_N), so an M=16 tile with TILE_N=128
+        # only launches 2 CTAs on a 24-sip GCU400. Measured on
+        # m=16/k=496/n=256: (16,128) 829us, (16,64) 468us, (16,32) 290us,
+        # (32,128) 921us -> the narrow tiles are kept for that regime and the
+        # wide ones still win on large M where the grid is already saturated.
+        (16, 32, 4, 3),
+        (16, 64, 4, 3),
+        (32, 64, 4, 3),
+        (64, 64, 4, 3),
         (16, 128, 4, 3),
         (32, 128, 4, 3),
         (64, 128, 4, 3),
@@ -299,7 +309,17 @@ def _block_wise_128_smm_launcher(
     if K % SCALE_BLOCK_K != 0:
         # ragged K: fixed tile, tail block split out of the K loop
         tile_m = 16 if M <= 16 else 64
-        _block_wise_smm_kernel_ragged[(triton.cdiv(M, tile_m) * triton.cdiv(N, 128),)](
+        # The grid is cdiv(M, tile_m) * cdiv(N, TILE_N), so a small M with a
+        # 128-wide N tile barely fills the 24-sip device. Measured on
+        # m=16/k=496/n=256: TILE_N=128 -> 2 CTAs, 829us; TILE_N=64 -> 4 CTAs,
+        # 468us; TILE_N=32 -> 8 CTAs, 290us. Narrow N until the grid reaches
+        # 8 CTAs, which leaves large problems on the wide tile.
+        tile_n = 128
+        while tile_n > 32 and triton.cdiv(M, tile_m) * triton.cdiv(N, tile_n) < 8:
+            tile_n //= 2
+        _block_wise_smm_kernel_ragged[
+            (triton.cdiv(M, tile_m) * triton.cdiv(N, tile_n),)
+        ](
             a,
             b,
             c,
@@ -321,7 +341,7 @@ def _block_wise_128_smm_launcher(
             SCALE_BLOCK_N=SCALE_BLOCK_N,
             SCALE_BLOCK_K=SCALE_BLOCK_K,
             TILE_M=tile_m,
-            TILE_N=128,
+            TILE_N=tile_n,
             TILE_K=SCALE_BLOCK_K,
             num_warps=4,
             num_stages=3,

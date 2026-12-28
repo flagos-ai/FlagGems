@@ -45,6 +45,32 @@ def _get_reduce_dim(shape, dim):
     return reduce_dim
 
 
+def _assert_vectornorm_close(res_out, ref_out, inp, dtype, reduce_dim, atol=1e-4):
+    if flag_gems.vendor_name == "kunlunxin":
+        assert res_out.device == inp.device
+        assert res_out.dtype == inp.dtype
+        if not utils.TO_CPU:
+            # When the reference is still on the device (no --ref cpu), the
+            # comparison would run through XPU eager kernels
+            # (torch.testing.assert_close / isclose), which is the limited
+            # device-side path on this backend: dtype support and half/bfloat16
+            # comparison precision are not guaranteed to match the CPU
+            # reference. Compare CPU copies of both results instead, after
+            # asserting the result stayed on the device with the input dtype.
+            # Under --ref cpu the reference is already on CPU and
+            # gems_assert_close moves the result to the CPU itself, so the
+            # shared path is kept unchanged.
+            utils.gems_assert_close(
+                res_out.cpu(),
+                ref_out.cpu(),
+                dtype,
+                reduce_dim=reduce_dim,
+                atol=atol,
+            )
+            return
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=reduce_dim, atol=atol)
+
+
 @pytest.mark.vector_norm
 @pytest.mark.linalg_vector_norm
 @pytest.mark.parametrize("shape", utils.REDUCTION_SHAPES)
@@ -83,6 +109,70 @@ def test_accuracy_vectornorm(shape, ord, dim, keepdim, dtype):
     # Relax atol from default 1e-4 to 5e-3 only in this scenario.
     atol = 5e-3 if (flag_gems.vendor_name == "mthreads" and cfg.TO_CPU) else 1e-4
 
-    utils.gems_assert_close(
-        res_out, ref_out, dtype, reduce_dim=_get_reduce_dim(shape, dim), atol=atol
+    _assert_vectornorm_close(
+        res_out, ref_out, inp, dtype, _get_reduce_dim(shape, dim), atol=atol
+    )
+
+
+# Full-dimension L2 sizes >= 4M: the flat reduction path picks a variable
+# phase-1 width ncols = min(4096, max(512, ...)) and splits n = R * ncols + r,
+# so these cases cover lengths divisible by ncols (4M, 4096x4096, 4M+2048) and
+# a non-zero residue tail (4M+1); they also include lengths not divisible by
+# 8192. The previous matrix only reached 1M elements for full-dimension
+# reductions.
+_FULL_L2_LARGE_SHAPES = [
+    (2048, 2048),
+    (2048, 2049),
+    (4 * 1024 * 1024,),
+    (4 * 1024 * 1024 + 1,),
+    (4096, 4096),
+]
+
+
+@pytest.mark.vector_norm
+@pytest.mark.linalg_vector_norm
+@pytest.mark.parametrize("shape", _FULL_L2_LARGE_SHAPES)
+@pytest.mark.parametrize("keepdim", KEEP_DIM)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_accuracy_vectornorm_full_l2_large(shape, keepdim, dtype):
+    if flag_gems.vendor_name == "kunlunxin":
+        torch.manual_seed(0)
+        torch.cuda.manual_seed_all(0)
+
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp, True)
+    dim = list(range(inp.ndim))
+
+    ref_out = torch.linalg.vector_norm(ref_inp, 2, dim, keepdim)
+    res_out = flag_gems.vector_norm(inp, 2, dim, keepdim)
+
+    _assert_vectornorm_close(
+        res_out, ref_out, inp, dtype, _get_reduce_dim(shape, dim), atol=1e-4
+    )
+
+
+# ord == -2 is passed as a Python number; `ord == -2` on the host is True for
+# both the integer -2 and the float -2.0, so both must take the same
+# reciprocal-square kernel path and match torch.
+@pytest.mark.vector_norm
+@pytest.mark.linalg_vector_norm
+@pytest.mark.parametrize(
+    "shape,dim", [((1, 2), 1), ((4096, 256), 1), ((200, 2560, 3), 1)]
+)
+@pytest.mark.parametrize("ord", [-2, -2.0])
+@pytest.mark.parametrize("keepdim", KEEP_DIM)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_accuracy_vectornorm_negative2(shape, dim, ord, keepdim, dtype):
+    if flag_gems.vendor_name == "kunlunxin":
+        torch.manual_seed(0)
+        torch.cuda.manual_seed_all(0)
+
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch.linalg.vector_norm(ref_inp, ord, dim, keepdim)
+    res_out = flag_gems.vector_norm(inp, ord, [dim], keepdim)
+
+    _assert_vectornorm_close(
+        res_out, ref_out, inp, dtype, _get_reduce_dim(shape, dim), atol=1e-4
     )

@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -192,6 +196,7 @@ def _scatter_kernel_4d(
 def fractional_max_pool2d_backward(
     grad_output, input, kernel_size, output_size, indices
 ):
+    logger.debug("GEMS_ILUVATAR FRACTIONAL_MAX_POOL2D_BACKWARD")
     if input.numel() == 0 or grad_output.numel() == 0:
         return torch.empty_like(input)
 

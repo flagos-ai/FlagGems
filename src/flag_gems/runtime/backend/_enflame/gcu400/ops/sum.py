@@ -26,6 +26,7 @@ Multiple dims are first compressed by dim_compress into the (M, N) K == 1 case.
 
 import builtins
 import logging
+import math
 
 import torch
 import triton
@@ -39,31 +40,37 @@ logger = logging.getLogger(__name__)
 _min = builtins.min
 _max = builtins.max
 
-# GCU400 has 48 compute units; a fixed grid + in-kernel stride keeps SPs saturated.
+# GCU400 has 48 compute units; a fixed grid plus in-kernel striding keeps the SPs fully utilized.
 MAX_GRID = 48
 
-# Global sum: 65536 elements (fp16 128 KiB / fp32 256 KiB) measured best bandwidth.
+# Global reduction: 4-byte types achieve the best bandwidth with 65536 elements (fp32 256 KiB).
 GLOBAL_TILE_ELEMS = 65536
 
-# Byte budget of one row-reduction tile: sum has one read pass, so the tile can be 256 KiB.
+# Streaming tile for 2-byte types: 131072 elements (fp16/bf16 256 KiB). Measured (2026-11-16)
+# With grid 48 + nw4, it is 10~11% faster than 65536 elements + 96 ways across the entire 32MiB~2GiB range.
+GLOBAL_TILE_ELEMS_2B = 131072
+
+# Byte budget for a single tile in row reduction: sum has only one read pass, so the tile can be as large as 256 KiB.
 INNER_TILE_BYTES = 131072
 
-# Byte budget of one tile for non-row reduction (K > 1).
+# Byte budget for a single tile in non-row reduction (K > 1).
 NON_INNER_TILE_BYTES = 131072
 
-# 2D block tiling for global sum is enabled only at medium scale: for larger data 1D streaming's contiguous
-# access is better (measured 2 GiB: 1D 1.66x vs 2D 1.46x), for smaller data launch overhead dominates.
+# 2D block tiling for 2D global reduction is enabled only at medium sizes: at larger data sizes, the contiguous
+# access of 1D streaming is more cost-effective (measured at 2 GiB: 1D 1.66x vs 2D 1.46x), while at smaller sizes launch
+# overhead dominates.
 GLOBAL_2D_MIN_BYTES = 64 * 1024 * 1024
 GLOBAL_2D_MAX_BYTES = 512 * 1024 * 1024
 
-# Reduction width cap of 2D global sum (measured optimum for both fp16/fp32).
+# Upper limit on reduction width for 2D global reduction (fp16/fp32 measurements are both optimal near this value).
 GLOBAL_2D_WIDTH = 8192
 
-# In-row reduction width cap: cross-lane reduction cost grows with width,
-# measured bandwidth drops beyond 16384.
+# Upper limit on intra-row reduction width: cross-lane reduction cost grows with width,
+# measurements show bandwidth drops beyond 16384.
 MAX_REDUCE_WIDTH = 16384
 
-# When rows are few but rows are long, row reduction has only 1 tile, so split once more along N across 48 programs.
+# When there are very few rows but extremely long rows, row reduction has only 1 tile, so it must be split once more
+# along the N dimension to distribute across 48 programs.
 ROW_SPLIT_MAX_ROWS = 8
 ROW_SPLIT_MIN_N = 65536
 
@@ -410,15 +417,19 @@ def _launch_global_sum(inp, out, n_elem):
             )
             return
 
-        # 1D streaming: 2-byte types get 2x grid and 2 warps (measured saturating 2.4 TB/s);
-        # 4-byte types and small scales fall back to 1 warp - the former is not bandwidth bound, the latter is
-        # launch-overhead bound, so extra warps only slow things down.
-        grid_cap = MAX_GRID * 2 if element_size == 2 else MAX_GRID
-        grid = _min(grid_cap, triton.cdiv(n_elem, block))
+        # 1D streaming: 2-byte types use 2x tile + 48 ways (fp16/bf16 measured 32MiB~2GiB
+        # across the full range it is 10~11% faster than 65536 elements + 96 ways); 4-byte types keep the 65536-element
+        # tile.
+        # Small sizes are dominated by launch overhead and are insensitive to either configuration.
+        block = _min(
+            triton.next_power_of_2(n_elem),
+            GLOBAL_TILE_ELEMS_2B if element_size == 2 else GLOBAL_TILE_ELEMS,
+        )
+        grid = _min(MAX_GRID, triton.cdiv(n_elem, block))
 
-        # Each program atomically accumulates its partial into the pre-zeroed Out, single launch, no temporary
-        # buffer. Partials accumulate in fp32 (including fp16/bf16 inputs), and only the final atomic
-        # merge lands in Out's dtype.
+        # Each program atomically accumulates its partial directly into the pre-zeroed Out, single launch, no temporary
+        # buffer. partials are accumulated in fp32 (even for fp16/bf16 inputs), and only the final atomic
+        # merge lands on the dtype of Out.
         out.zero_()
         sum_global_direct_kernel[(grid,)](
             inp,
@@ -505,15 +516,24 @@ def _launch_dim_sum(inp, out, M, N, K):
                 BLOCK_M=block_m,
                 BLOCK_N=block_n,
                 num_stages=1,
-                num_warps=2,
+                num_warps=1 if block_m * block_n <= 512 else 2,
             )
             return
 
-        # Tail-block width: prefer large (longer memory segments), but too few tasks make 48 compute units
-        # idle in a tail effect, so fall back by 2x grid count.
+        # Tail-block width: prefer a larger value (longer memory access segments). For 4-byte types, when task count is
+        # insufficient, fall back to 2x the grid count
+        # to avoid the tail effect idling the 48 compute units; 16-bit is not halved — the axis=0 tree
+        # reduction has a known slow path when the contiguous dimension width is <=256 (same pathology family as prod).
         block_k = _min(triton.next_power_of_2(K), 512)
-        while block_k > 16 and M * triton.cdiv(K, block_k) < 2 * MAX_GRID:
-            block_k //= 2
+        if element_size == 2:
+            # For 16-bit when the tree width is sufficient, raise nw to 4: measured (1024,1024,512) fp16
+            # 616 -> 440us (-28%), (64,512,512) 31.9 -> 26.0us. When K < 512
+            # the tree is too narrow for the fast path, so keep the original nw=1 setting.
+            num_warps = 4 if block_k >= 512 else 1
+        else:
+            while block_k > 16 and M * triton.cdiv(K, block_k) < 2 * MAX_GRID:
+                block_k //= 2
+            num_warps = 1
         block_i = _min(
             triton.next_power_of_2(N),
             _tile_elems(element_size, NON_INNER_TILE_BYTES) // block_k,
@@ -530,7 +550,7 @@ def _launch_dim_sum(inp, out, M, N, K):
             BLOCK_I=block_i,
             BLOCK_K=block_k,
             num_stages=1,
-            num_warps=1,
+            num_warps=num_warps,
         )
 
 
@@ -544,9 +564,128 @@ def _normalize_dtype(inp, dtype):
     return inp, dtype
 
 
-def sum(inp, *, dtype=None):
-    logger.debug("GEMS_ENFLAME SUM")
+def _normalize_sum_dims(inp, dim):
+    """Validate and normalize sum dims exactly like the common implementation."""
+    if dim is None or (isinstance(dim, (tuple, list)) and len(dim) == 0):
+        return list(range(inp.ndim))
+    dims = [dim] if isinstance(dim, int) else list(dim)
+    if any(not isinstance(d, int) for d in dims):
+        raise TypeError("sum() expects an integer or a list of integers for dim")
+    if inp.ndim == 0:
+        if any(d not in (0, -1) for d in dims):
+            raise IndexError("Dimension out of range for a scalar tensor")
+        return []
+    if len(set(dims)) != len(dims):
+        raise RuntimeError(f"dim {dims[0]} appears multiple times in the list of dims")
+    normalized = []
+    for d in dims:
+        if d < -inp.ndim or d >= inp.ndim:
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of "
+                f"[{-inp.ndim}, {inp.ndim - 1}], but got {d})"
+            )
+        normalized.append(d % inp.ndim)
+    return normalized
 
+
+@libentry()
+@triton.jit(do_not_specialize=["size"])
+def _sum_backward_kernel(
+    grad,
+    out,
+    size,
+    SHAPE: tl.constexpr,
+    STRIDE: tl.constexpr,
+    INNER_SIZE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    step = tl.num_programs(0)
+    num_tile = (size + BLOCK - 1) // BLOCK
+    for tile_id in tl.range(pid, num_tile, step):
+        offsets = tile_id * BLOCK + tl.arange(0, BLOCK)
+        mask = offsets < size
+        src_offset = tl.full((BLOCK,), 0, tl.int64)
+        for i in tl.static_range(len(SHAPE)):
+            src_offset += ((offsets // INNER_SIZE[i]) % SHAPE[i]) * STRIDE[i]
+        value = tl.load(grad + src_offset, mask=mask, other=0)
+        tl.store(out + offsets, value.to(out.dtype.element_ty), mask=mask)
+
+
+def _grad_view_strides(input_shape, keep_shape):
+    """Strides of the broadcast grad view: keep_shape contiguous strides with 0 on broadcast axes."""
+    nd = len(input_shape)
+    strides = [0] * nd
+    acc = 1
+    for i in range(nd - 1, -1, -1):
+        strides[i] = acc
+        acc *= keep_shape[i]
+    return tuple(
+        0 if keep_shape[i] == 1 and input_shape[i] != 1 else strides[i]
+        for i in range(nd)
+    )
+
+
+def _sum_input_grad(ctx, grad_output):
+    if grad_output.dtype == ctx.input_dtype and grad_output.is_contiguous():
+        # Same dtype: broadcast view like native aten, so no elementwise kernel runs.
+        return grad_output.as_strided(ctx.input_shape, ctx.grad_strides)
+    expanded = grad_output.reshape(ctx.keep_shape).expand(ctx.input_shape)
+    if grad_output.dtype == ctx.input_dtype:
+        return expanded
+    grad = torch.empty(
+        ctx.input_shape, dtype=ctx.input_dtype, device=grad_output.device
+    )
+    size = ctx.input_shape.numel()
+    if size:
+        block = 256
+        grid = _min(MAX_GRID, triton.cdiv(size, block))
+        with torch_device_fn.device(grad.device):
+            _sum_backward_kernel[(grid,)](
+                expanded,
+                grad,
+                size,
+                tuple(ctx.input_shape),
+                tuple(expanded.stride()),
+                tuple(
+                    math.prod(ctx.input_shape[i + 1 :])
+                    for i in range(len(ctx.input_shape))
+                ),
+                BLOCK=block,
+            )
+    return grad
+
+
+class _Sum(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dtype):
+        ctx.input_shape = inp.shape
+        ctx.input_dtype = inp.dtype
+        ctx.keep_shape = [1] * inp.ndim
+        ctx.grad_strides = _grad_view_strides(ctx.input_shape, ctx.keep_shape)
+        return _sum_impl(inp, dtype=dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return _sum_input_grad(ctx, grad_output), None
+
+
+class _SumDim(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim, dtype):
+        dims = _normalize_sum_dims(inp, dim)
+        ctx.input_shape = inp.shape
+        ctx.input_dtype = inp.dtype
+        ctx.keep_shape = [1 if d in dims else size for d, size in enumerate(inp.shape)]
+        ctx.grad_strides = _grad_view_strides(ctx.input_shape, ctx.keep_shape)
+        return _sum_dim_impl(inp, dim, keepdim, dtype, None)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return _sum_input_grad(ctx, grad_output), None, None, None
+
+
+def _sum_impl(inp, *, dtype=None):
     inp, out_dtype = _normalize_dtype(inp, dtype)
     inp = inp.contiguous()
     n_elem = inp.numel()
@@ -560,8 +699,18 @@ def sum(inp, *, dtype=None):
     return out
 
 
+def sum(inp, *, dtype=None):
+    logger.debug("GEMS_ENFLAME_GCU400 SUM")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _Sum.apply(inp, dtype)
+    return _sum_impl(inp, dtype=dtype)
+
+
+sum.attaches_autograd = True
+
+
 def sum_out(inp, *, dtype=None, out):
-    logger.debug("GEMS_ENFLAME SUM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SUM_OUT")
 
     inp, _ = _normalize_dtype(inp, dtype)
     inp = inp.contiguous()
@@ -594,14 +743,25 @@ def _empty_out_shape(shape, dim, keepdim):
 def _sum_dim_impl(inp, dim, keepdim, dtype, out):
     """Unified implementation of single-dimension / multi-dimension sum, semantics consistent with the common
     implementation."""
-    if dim is None or (isinstance(dim, (list, tuple)) and len(dim) == 0):
+    inp, dtype = _normalize_dtype(inp, dtype)
+    dims = _normalize_sum_dims(inp, dim)
+    if inp.numel() == 0:
+        out_shape = _empty_out_shape(list(inp.shape), dims, keepdim)
+        if out is None:
+            return torch.zeros(out_shape, dtype=dtype, device=inp.device)
+        out.resize_(out_shape)
+        out.zero_()
+        return out
+
+    if (
+        dim is None
+        or (isinstance(dim, (list, tuple)) and len(dim) == 0)
+        or len(dims) == 0
+    ):
         result = _sum_dim_global(inp, keepdim, dtype, out)
         return result
 
     shape = list(inp.shape)
-    ndim = inp.ndim
-    dims = [d % ndim for d in dim]
-
     if len(dims) == 1:
         # Single dim: (M, N, K) 3D expansion, K is the element count after the reduced dimension.
         reduce_dim = dims[0]
@@ -648,31 +808,22 @@ def _sum_dim_impl(inp, dim, keepdim, dtype, out):
 def _sum_dim_global(inp, keepdim, dtype, out):
     """dim=None or dim=[]: degenerates to global sum."""
     if out is None:
-        result = sum(inp, dtype=dtype)
+        result = _sum_impl(inp, dtype=dtype)
         return result.reshape([1] * inp.ndim) if keepdim else result
     out.resize_([1] * inp.ndim if keepdim else [])
     return sum_out(inp, dtype=dtype, out=out)
 
 
 def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
-    logger.debug("GEMS_ENFLAME SUM_DIM")
-
-    inp, dtype = _normalize_dtype(inp, dtype)
-    if inp.numel() == 0:
-        return torch.zeros(
-            _empty_out_shape(list(inp.shape), dim, keepdim),
-            dtype=dtype,
-            device=inp.device,
-        )
+    logger.debug("GEMS_ENFLAME_GCU400 SUM_DIM")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _SumDim.apply(inp, dim, keepdim, dtype)
     return _sum_dim_impl(inp, dim, keepdim, dtype, None)
 
 
-def sum_dim_out(inp, dim=None, keepdim=False, *, dtype=None, out):
-    logger.debug("GEMS_ENFLAME SUM_DIM_OUT")
+sum_dim.attaches_autograd = True
 
-    inp, dtype = _normalize_dtype(inp, dtype)
-    if inp.numel() == 0:
-        out.resize_(_empty_out_shape(list(inp.shape), dim, keepdim))
-        out.zero_()
-        return out
+
+def sum_dim_out(inp, dim=None, keepdim=False, *, dtype=None, out):
+    logger.debug("GEMS_ENFLAME_GCU400 SUM_DIM_OUT")
     return _sum_dim_impl(inp, dim, keepdim, dtype, out)

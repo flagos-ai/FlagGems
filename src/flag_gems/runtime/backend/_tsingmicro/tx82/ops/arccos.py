@@ -33,12 +33,12 @@ def arccos_kernel(x):
 
 
 def arccos(x):
-    logger.debug("GEMS_TSINGMICRO ARCCOS")
+    logger.debug("GEMS_TSINGMICRO_TX82 ARCCOS")
     y = arccos_kernel(x)
     return y
 
 
 def arccos_(x):
-    logger.debug("GEMS_TSINGMICRO ARCCOS_")
+    logger.debug("GEMS_TSINGMICRO_TX82 ARCCOS_")
     arccos_kernel(x, out0=x)
     return x

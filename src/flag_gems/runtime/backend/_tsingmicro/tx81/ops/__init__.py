@@ -13,16 +13,20 @@
 # limitations under the License.
 
 from .__ilshift__ import __ilshift__
+from ._amp_update_scale_ import _amp_update_scale_
 from ._masked_scale import _masked_scale
 from ._resize_output import _resize_output
+from ._weight_norm import _weight_norm
 from .abs import abs, abs_
 from .acos import acos
 from .acosh import acosh, acosh_
 from .add import add, add_
 from .addcdiv import addcdiv, addcdiv_, addcdiv_out
-from .addcmul import addcmul, addcmul_, addcmul_out
+from .addcmul import addcmul, addcmul_, addcmul_backward, addcmul_out
 from .all import all, all_dim, all_dims
+from .aminmax import aminmax, aminmax_backward
 from .angle import angle
+from .any import any, any_dim, any_dims
 from .arange import arange, arange_start
 from .arccos import arccos, arccos_
 from .arcsin import arcsin, arcsin_, arcsin_out
@@ -30,12 +34,15 @@ from .arctan_ import arctan, arctan_
 from .argmax import argmax
 from .argmin import argmin
 from .as_strided_copy import as_strided_copy, as_strided_copy_out
-from .asin import asin, asin_
+
+# asin_backward is specialised as well: the shared implementation's
+# tl_extra_shim.mul_rn extern cannot be bufferized by the txda compiler.
+from .asin import asin, asin_, asin_backward
 from .asinh import asinh, asinh_out
 from .atan import atan, atan_
 from .atan2 import atan2, atan2_out
 from .atanh import atanh, atanh_
-from .attention import (
+from .attention import (  # noqa: F401
     ScaleDotProductAttention,
     flash_attention_forward,
     flash_attn_varlen_func,
@@ -72,8 +79,11 @@ from .cat import cat
 from .ceil import ceil, ceil_, ceil_out
 from .celu import celu, celu_
 from .clamp import clamp, clamp_, clamp_min, clamp_min_, clamp_tensor, clamp_tensor_
-from .clamp_max import clamp_max
+from .clamp_max import clamp_max, clamp_max_
+from .clamp_max_backward import clamp_max_backward
+from .clamp_min_backward import clamp_min_backward
 from .clip import clip, clip_
+from .contiguous import contiguous
 from .copy import copy, copy_
 from .copysign import copysign, copysign_out
 from .cos import cos, cos_
@@ -99,10 +109,18 @@ from .erf import erf, erf_
 from .erfinv_ import erfinv, erfinv_
 from .exp import exp, exp_, exp_out
 from .exp2 import exp2, exp2_
+from .expand_copy import expand_copy
 from .expm1 import expm1, expm1_, expm1_out
 from .exponential_ import exponential_
-from .fill import fill_scalar, fill_scalar_, fill_scalar_out, fill_tensor, fill_tensor_
-from .flash_api import mha_fwd, mha_varlan_fwd
+from .fill import (
+    fill_scalar,
+    fill_scalar_,
+    fill_scalar_out,
+    fill_tensor,
+    fill_tensor_,
+    fill_tensor_out,
+)
+from .flash_api import mha_fwd, mha_varlan_fwd  # noqa: F401
 from .flip import flip
 from .floor import floor, floor_out
 from .fmod import fmod_scalar, fmod_scalar_, fmod_tensor, fmod_tensor_
@@ -138,8 +156,8 @@ from .log2 import log2, log2_
 from .log10 import log10, log10_, log10_out
 from .log_normal_ import log_normal_
 from .log_sigmoid import log_sigmoid
-from .logaddexp import logaddexp, logaddexp_out
-from .logaddexp2 import logaddexp2, logaddexp2_out
+from .logaddexp import logaddexp, logaddexp_backward, logaddexp_out
+from .logaddexp2 import logaddexp2, logaddexp2_backward, logaddexp2_out
 from .logical_and import logical_and, logical_and_
 from .logical_not import logical_not, logical_not_
 from .logical_or import logical_or, logical_or_
@@ -149,21 +167,22 @@ from .lt import lt, lt_scalar
 from .lt_ import lt_, lt_scalar_
 from .masked_fill import masked_fill, masked_fill_
 from .masked_select import masked_select
-from .matmul_bf16 import matmul_bf16
-from .matmul_int8 import matmul_int8
+from .matmul_bf16 import matmul_bf16  # noqa: F401
+from .matmul_int8 import matmul_int8  # noqa: F401
 from .max import max, max_dim
-from .maximum import maximum
+from .maximum import maximum, maximum_backward
 from .mean import mean, mean_dim
-from .minimum import minimum
+from .minimum import minimum, minimum_backward
 from .mish import mish, mish_
 from .mm import mm, mm_out
+from .mode import mode
 from .mse_loss import mse_loss
 from .mul import mul, mul_
 from .nan_to_num import nan_to_num
 from .ne import ne, ne_scalar
 from .neg import neg, neg_
 from .nextafter_ import nextafter_
-from .normal import (
+from .normal import (  # noqa: F401
     normal_,
     normal_distribution,
     normal_float_tensor,
@@ -179,23 +198,27 @@ from .pow import (
     pow_tensor_tensor,
     pow_tensor_tensor_,
 )
-from .rad2deg import rad2deg, rad2deg_
+from .rad2deg import rad2deg, rad2deg_, rad2deg_backward
 from .randn import randn
 from .randn_like import randn_like
 from .reciprocal import reciprocal, reciprocal_
 from .relu import relu, relu_
 from .remainder import remainder, remainder_
-from .repeat import repeat
+
+# repeat_backward is specialised as well: the shared implementation's constexpr
+# grad-stride tuple and tl.constexpr branch are kept in the backend kernel.
+from .repeat import repeat, repeat_backward
 from .repeat_interleave import (
     repeat_interleave_self_int,
     repeat_interleave_self_tensor,
     repeat_interleave_tensor,
 )
-from .rms_norm import rms_norm, rms_norm_backward, rms_norm_forward
+from .rms_norm import rms_norm, rms_norm_backward, rms_norm_forward  # noqa: F401
 from .rrelu_with_noise_functional import rrelu_with_noise_functional
-from .rsqrt import rsqrt, rsqrt_
+from .rsqrt import rsqrt, rsqrt_, rsqrt_backward
 from .rsub import rsub_scalar, rsub_tensor
 from .select_scatter import select_scatter
+from .sgn import sgn, sgn_out
 from .sigmoid import sigmoid, sigmoid_, sigmoid_backward
 from .signbit import signbit, signbit_out
 from .silu import silu, silu_, silu_backward
@@ -205,6 +228,7 @@ from .sinh import sinh, sinh_
 from .slice_backward import slice_backward
 from .softmax import softmax, softmax_out
 from .softplus import softplus, softplus_backward
+from .sort import sort, sort_stable
 from .special_airy_ai import special_airy_ai, special_airy_ai_out
 from .special_chebyshev_polynomial_v import special_chebyshev_polynomial_v
 from .special_chebyshev_polynomial_w import (
@@ -232,8 +256,14 @@ from .upsample_bicubic2d import upsample_bicubic2d
 from .upsample_bicubic2d_aa import _upsample_bicubic2d_aa
 from .upsample_bicubic2d_aa_backward import _upsample_bicubic2d_aa_backward
 from .vdot import vdot
+from .vector_norm import vector_norm
 from .weightnorm import weight_norm_interface, weight_norm_interface_backward
-from .where import where_scalar_other, where_scalar_self, where_self, where_self_out
+from .where import (  # noqa: F401
+    where_scalar_other,
+    where_scalar_self,
+    where_self,
+    where_self_out,
+)
 from .xlogy import (
     xlogy,
     xlogy_out,
@@ -247,12 +277,14 @@ from .zeros_like import zeros_like
 
 __all__ = [
     "__ilshift__",
+    "_amp_update_scale_",
     "_index_put_impl_",
     "_masked_scale",
     "_resize_output",
     "_unique2",
     "_upsample_bicubic2d_aa",
     "_upsample_bicubic2d_aa_backward",
+    "_weight_norm",
     "abs",
     "abs_",
     "acos",
@@ -265,12 +297,18 @@ __all__ = [
     "addcdiv_out",
     "addcmul",
     "addcmul_",
+    "addcmul_backward",
     "addcmul_out",
     "all",
     "all_dim",
     "all_dims",
     "allclose",
+    "aminmax",
+    "aminmax_backward",
     "angle",
+    "any",
+    "any_dim",
+    "any_dims",
     "arange",
     "arange_start",
     "arccos",
@@ -286,6 +324,7 @@ __all__ = [
     "as_strided_copy_out",
     "asin",
     "asin_",
+    "asin_backward",
     "asinh",
     "asinh_out",
     "atan",
@@ -326,12 +365,16 @@ __all__ = [
     "clamp",
     "clamp_",
     "clamp_max",
+    "clamp_max_",
+    "clamp_max_backward",
     "clamp_min",
     "clamp_min_",
+    "clamp_min_backward",
     "clamp_tensor",
     "clamp_tensor_",
     "clip",
     "clip_",
+    "contiguous",
     "copy",
     "copy_",
     "copysign",
@@ -366,6 +409,7 @@ __all__ = [
     "exp2_",
     "exp_",
     "exp_out",
+    "expand_copy",
     "expm1",
     "expm1_",
     "expm1_out",
@@ -375,6 +419,7 @@ __all__ = [
     "fill_scalar_out",
     "fill_tensor",
     "fill_tensor_",
+    "fill_tensor_out",
     "flash_attention_forward",
     "flash_attn_varlen_func",
     "flip",
@@ -444,7 +489,9 @@ __all__ = [
     "log_sigmoid",
     "logaddexp",
     "logaddexp2",
+    "logaddexp2_backward",
     "logaddexp2_out",
+    "logaddexp_backward",
     "logaddexp_out",
     "logical_and",
     "logical_and_",
@@ -461,20 +508,19 @@ __all__ = [
     "masked_fill",
     "masked_fill_",
     "masked_select",
-    "matmul_bf16",
-    "matmul_int8",
     "max",
     "max_dim",
     "maximum",
+    "maximum_backward",
     "mean",
     "mean_dim",
-    "mha_fwd",
-    "mha_varlan_fwd",
     "minimum",
+    "minimum_backward",
     "mish",
     "mish_",
     "mm",
     "mm_out",
+    "mode",
     "mse_loss",
     "mul",
     "mul_",
@@ -485,7 +531,6 @@ __all__ = [
     "neg_",
     "nextafter_",
     "normal_",
-    "normal_distribution",
     "normal_float_tensor",
     "normal_tensor_float",
     "normal_tensor_tensor",
@@ -500,6 +545,7 @@ __all__ = [
     "pow_tensor_tensor_",
     "rad2deg",
     "rad2deg_",
+    "rad2deg_backward",
     "randn",
     "randn_like",
     "reciprocal",
@@ -509,22 +555,23 @@ __all__ = [
     "remainder",
     "remainder_",
     "repeat",
+    "repeat_backward",
     "repeat_interleave_self_int",
     "repeat_interleave_self_tensor",
     "repeat_interleave_tensor",
     "rms_norm",
-    "rms_norm_backward",
-    "rms_norm_forward",
     "rrelu_with_noise_functional",
     "rsqrt",
     "rsqrt_",
+    "rsqrt_backward",
     "rsub_scalar",
     "rsub_tensor",
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_backward",
     "scaled_dot_product_attention_forward",
-    "ScaleDotProductAttention",
     "select_scatter",
+    "sgn",
+    "sgn_out",
     "sigmoid",
     "sigmoid_",
     "sigmoid_backward",
@@ -544,6 +591,8 @@ __all__ = [
     "softmax_out",
     "softplus",
     "softplus_backward",
+    "sort",
+    "sort_stable",
     "special_airy_ai",
     "special_airy_ai_out",
     "special_chebyshev_polynomial_v",
@@ -577,6 +626,7 @@ __all__ = [
     "trunc_",
     "upsample_bicubic2d",
     "vdot",
+    "vector_norm",
     "weight_norm_interface",
     "weight_norm_interface_backward",
     "where_scalar_other",
