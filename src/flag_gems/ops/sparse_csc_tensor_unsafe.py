@@ -63,7 +63,7 @@ def sparse_csc_tensor_unsafe(
     device=None,
     pin_memory=None,
 ):
-    logger.debug("GEMS SPARSE CSC TENSOR UNSAFE")
+    logger.debug("GEMS SPARSE_CSC_TENSOR_UNSAFE CSC TENSOR UNSAFE")
 
     out_values = values
     if dtype is not None and out_values.dtype != dtype:

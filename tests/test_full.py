@@ -45,3 +45,21 @@ def test_full(shape, dtype, fill_value):
     res_out = flag_gems.full(shape, fill_value, dtype=dtype, device=flag_gems.device)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.full
+@pytest.mark.skipif(not utils.fp64_is_supported, reason="requires FP64 kernel support")
+@pytest.mark.parametrize("dtype", [None, torch.float64])
+@pytest.mark.parametrize("fill_value", [1.0000000000001, -0.0])
+def test_full_float64_preserves_scalar_bits(dtype, fill_value):
+    previous_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        expected = torch.full((7,), fill_value, dtype=dtype, device="cpu")
+        actual = flag_gems.full((7,), fill_value, dtype=dtype, device=device)
+        assert actual.dtype == torch.float64
+        torch.testing.assert_close(
+            actual.cpu().view(torch.int64), expected.view(torch.int64)
+        )
+    finally:
+        torch.set_default_dtype(previous_dtype)

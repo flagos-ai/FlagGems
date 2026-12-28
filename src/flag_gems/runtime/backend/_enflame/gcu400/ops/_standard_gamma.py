@@ -20,7 +20,13 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime.backend._enflame.gcu400.ops._standard_gamma_grad import (
+    _CFG,
+    _standard_gamma_grad_nested,
+    _standard_gamma_grad_seq,
+)
 from flag_gems.utils import libentry
+from flag_gems.utils.pointwise_dynamic import pointwise_dynamic
 from flag_gems.utils.random_utils import (
     philox_backend_seed_offset,
     uint_to_uniform_float,
@@ -33,10 +39,19 @@ logger = logging.getLogger(__name__)
 # consumes one philox call (4 uint32 -> 4 uniforms) and one extra call is
 # reserved for the alpha<1 boost, so a lane reserves (MAX_ITERS + 1) * 4
 # random words. Marsaglia-Tsang accepts with probability >~0.95 per proposal,
-# so 32 proposals make an unfilled lane astronomically unlikely.
-MAX_ITERS = 32
+# so the probability that a lane is still unfilled after 8 proposals is
+# 0.05 ** 8 ~ 3e-11 (< 1 lane in 1e10), i.e. the truncated tail is
+# statistically invisible. Every iteration is executed for all lanes of the
+# tile (SIMD), so this count is the dominant cost driver: the previous value of
+# 32 burned 4x the transcendental work of 8 for no measurable accuracy gain.
+MAX_ITERS = 8
 PHILOX_STRIDE = (MAX_ITERS + 1) * 4
-BLOCK_SIZE = 1024
+# 2048 measured ~2x faster than 1024/512 on gcu400 and 6x faster than 4096
+# (register spill); the per-CTA register footprint grows linearly with it.
+# num_warps makes no measurable difference at this tile size.
+BLOCK_SIZE = 2048
+# gcu400 hardware limit on grid.x; larger element counts use a 2D launch.
+_GRID_X_LIMIT = 65535
 
 
 @triton.jit
@@ -67,7 +82,9 @@ def standard_gamma_kernel(
     STRIDE: tl.constexpr,
     MAX_ITERS: tl.constexpr,
 ):
-    pid = tl.program_id(axis=0)
+    # gcu400 caps grid.x at 65535, so the element axis is flattened over a 2D
+    # launch: axis 1 walks the remaining block groups.
+    pid = tl.program_id(axis=0) + tl.program_id(axis=1) * tl.num_programs(0)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
@@ -86,8 +103,9 @@ def standard_gamma_kernel(
     boost = _boost_uniform(philox_seed, base_counter, alpha_f32, MAX_ITERS)
 
     # Marsaglia-Tsang acceptance-rejection. Each iteration draws fresh randoms
-    # for the still-unaccepted lanes; accepted lanes freeze their sample. This
-    # avoids the bias of substituting a fallback value on rejection.
+    # for the still-unaccepted lanes; accepted lanes freeze their sample. The
+    # loop carries a single select per iteration because every extra vector op
+    # on the tile costs ~0.4 ms per 16.7M elements.
     accepted = tl.zeros([BLOCK_SIZE], dtype=tl.int1)
     result_f32 = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
 
@@ -113,7 +131,8 @@ def standard_gamma_kernel(
 
     result_f32 = result_f32 * boost
     # ATen clamps the draw to the smallest positive value of the output dtype so
-    # tiny-alpha samples never underflow to exactly zero.
+    # tiny-alpha samples never underflow to exactly zero. This also covers the
+    # vanishing tail of lanes that never accepted inside MAX_ITERS (~3e-11).
     result_f32 = tl.maximum(result_f32, TINY)
 
     result = result_f32.to(alpha.dtype)
@@ -122,6 +141,9 @@ def standard_gamma_kernel(
 
 def standard_gamma(input, generator=None):
     logger.debug("GEMS_ENFLAME_GCU400 _STANDARD_GAMMA")
+    # Function.forward runs with grad disabled, so the call below only samples.
+    if torch.is_grad_enabled() and input.requires_grad:
+        return _StandardGammaFunction.apply(input, generator)
 
     # ATen's gamma_cuda is only implemented for floating-point tensors and
     # raises a RuntimeError for integral/bool inputs. Reject them explicitly
@@ -146,7 +168,11 @@ def standard_gamma(input, generator=None):
     device = input.device
     tiny = torch.finfo(input.dtype).tiny
 
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+    total_blocks = triton.cdiv(n_elements, BLOCK_SIZE)
+    if total_blocks <= _GRID_X_LIMIT:
+        grid = (total_blocks, 1)
+    else:
+        grid = (_GRID_X_LIMIT, triton.cdiv(total_blocks, _GRID_X_LIMIT))
 
     with torch_device_fn.device(device):
         increment = triton.cdiv(n_elements * PHILOX_STRIDE, 4)
@@ -166,3 +192,121 @@ def standard_gamma(input, generator=None):
         )
 
     return output
+
+
+# Fused ATen StandardGammaBackward0: grad_output * _standard_gamma_grad(alpha, sample), first-order only.
+BACKWARD_BLOCK_SIZE = 128
+BACKWARD_NUM_WARPS = 4
+
+
+@libentry()
+@triton.jit
+def _standard_gamma_backward_kernel(
+    grad_output_ptr,
+    alpha_ptr,
+    output_ptr,
+    grad_input_ptr,
+    n_elements,
+    BLOCK: tl.constexpr,
+    LARGE: tl.constexpr,
+):
+    pid = tl.program_id(axis=0) + tl.program_id(axis=1) * tl.num_programs(axis=0)
+    if LARGE:
+        pid = pid.to(tl.int64)
+    offsets = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < n_elements
+    grad_output = tl.load(grad_output_ptr + offsets, mask=mask, other=0.0)
+    alpha = tl.load(alpha_ptr + offsets, mask=mask, other=1.0)
+    output = tl.load(output_ptr + offsets, mask=mask, other=1.0)
+    if alpha.dtype.is_fp64():
+        grad_value = (
+            _standard_gamma_grad_nested(alpha, output.to(tl.float64)) * grad_output
+        )
+    else:
+        alpha_f32 = alpha.to(tl.float32)
+        output_f32 = output.to(tl.float32)
+        # Same per-dtype branch selection as the vendored standard_gamma_grad.
+        if alpha.dtype.is_fp16() or alpha.dtype.is_bf16():
+            grad_value = _standard_gamma_grad_seq(
+                alpha_f32, output_f32
+            ) * grad_output.to(tl.float32)
+        else:
+            grad_value = _standard_gamma_grad_nested(
+                alpha_f32, output_f32
+            ) * grad_output.to(tl.float32)
+    tl.store(grad_input_ptr + offsets, grad_value.to(alpha.dtype), mask=mask)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, True, True],
+    promotion_methods=[(0, 1, 2, "DEFAULT")],
+    config=_CFG,
+)
+@triton.jit
+def _standard_gamma_backward_strided(grad_output, alpha, output):
+    # Fallback for non-contiguous saved tensors and expanded upstream gradients.
+    if alpha.dtype.is_fp64():
+        grad_value = (
+            _standard_gamma_grad_nested(alpha, output.to(tl.float64)) * grad_output
+        )
+    else:
+        alpha_f32 = alpha.to(tl.float32)
+        output_f32 = output.to(tl.float32)
+        if alpha.dtype.is_fp16() or alpha.dtype.is_bf16():
+            grad_value = _standard_gamma_grad_seq(
+                alpha_f32, output_f32
+            ) * grad_output.to(tl.float32)
+        else:
+            grad_value = _standard_gamma_grad_nested(
+                alpha_f32, output_f32
+            ) * grad_output.to(tl.float32)
+    return grad_value.to(alpha.dtype)
+
+
+def _standard_gamma_backward(grad_output, alpha, output):
+    """Return d(loss)/d(alpha) for a sample drawn by ``_standard_gamma``."""
+    if not (
+        grad_output.is_contiguous()
+        and alpha.is_contiguous()
+        and output.is_contiguous()
+        and grad_output.shape == alpha.shape
+        and output.shape == alpha.shape
+    ):
+        return _standard_gamma_backward_strided(grad_output, alpha, output).to(
+            alpha.dtype
+        )
+    grad_input = torch.empty_like(alpha)
+    n_elements = alpha.numel()
+    if n_elements:
+        with torch_device_fn.device(alpha.device):
+            total_blocks = triton.cdiv(n_elements, BACKWARD_BLOCK_SIZE)
+            if total_blocks <= _GRID_X_LIMIT:
+                grid = (total_blocks, 1)
+            else:
+                grid = (_GRID_X_LIMIT, triton.cdiv(total_blocks, _GRID_X_LIMIT))
+            _standard_gamma_backward_kernel[grid](
+                grad_output,
+                alpha,
+                output,
+                grad_input,
+                n_elements,
+                BLOCK=BACKWARD_BLOCK_SIZE,
+                LARGE=n_elements > 2147483647,
+                num_warps=BACKWARD_NUM_WARPS,
+            )
+    return grad_input
+
+
+class _StandardGammaFunction(torch.autograd.Function):
+    """Attach the Triton backward to the stochastic forward."""
+
+    @staticmethod
+    def forward(ctx, input, generator=None):
+        output = standard_gamma(input, generator)
+        ctx.save_for_backward(input, output)
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        input, output = ctx.saved_tensors
+        return _standard_gamma_backward(grad_output, input, output), None
