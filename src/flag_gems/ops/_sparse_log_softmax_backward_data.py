@@ -343,8 +343,9 @@ def _dense_kernel(
 # The reduce/write kernels materialize (BLOCK_N, BLOCK_C) value tiles; the
 # 128x1024 tile exceeds MetaX C550's 4 KB/thread private-memory cap, so MetaX
 # uses a 32x64 tile.
-_BLOCK_N = 32 if runtime.device.vendor_name == "metax" else 128
-_BLOCK_C = 64 if runtime.device.vendor_name == "metax" else 1024
+_SMALL_TILE = runtime.device.vendor_name in ("metax", "ascend")
+_BLOCK_N = 32 if _SMALL_TILE else 128
+_BLOCK_C = 64 if _SMALL_TILE else 1024
 _BLOCK_R = 64
 
 
