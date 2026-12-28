@@ -574,7 +574,7 @@ def _floor_q(q):
 def _floor_div_fp32(x, y):
     # floor(x/y) matching the torch-CPU / numpy reference (npy_divmodf)
     # semantics bit-for-bit, without the slow XPU fp64 path:
-    #   mod = fmodf(x, y)                    (fp32, single-rounded fma)
+    #   mod = fmodf(x, y)
     #   if (mod != 0 && isless(b,0) != isless(mod,0)) { mod += b; }
     #   div = (x - mod) / y
     #   fd = floor(div); if (div - fd > 0.5) fd += 1  (snap tie cases)
@@ -583,8 +583,10 @@ def _floor_div_fp32(x, y):
     # fp64-division implementation was emulated on XPU (~8-10x slower) and
     # also differed from the CPU reference near integral boundaries.
     q = div_rn(x, y)
-    t = tl.where(tl.abs(q) < 8388608.0, tl.cast(q, tl.int32).to(tl.float32), q)
-    mod0 = tl.fma(t, -y, x)
+    # A rounded fp32 quotient can cross an integer boundary. Computing
+    # the remainder from trunc(q) then gives the wrong sign and can shift
+    # the final result by one. Use the device fmod before sign correction.
+    mod0 = fmod(x, y)
     adj = (mod0 != 0.0) & ((y < 0.0) != (mod0 < 0.0))
     div = div_rn(x - mod0, y)  # numpy: div computed with original mod
     div = tl.where(adj, div - 1.0, div)
