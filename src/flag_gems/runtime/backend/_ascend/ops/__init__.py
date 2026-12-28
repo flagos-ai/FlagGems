@@ -534,6 +534,7 @@ from .reflection_pad2d_backward import reflection_pad2d_backward
 from .reflection_pad2d_out import reflection_pad2d_out
 from .reflection_pad3d import reflection_pad3d, reflection_pad3d_out  # noqa: F401
 from .reflection_pad3d_backward import reflection_pad3d_backward
+from .relu6 import relu6
 from .relu6_ import relu6_
 from .renorm import renorm
 from .renorm_ import renorm_
@@ -1220,6 +1221,7 @@ __all__ = [
     "reflection_pad3d",
     "reflection_pad3d_backward",
     "reflection_pad3d_out",
+    "relu6",
     "relu6_",
     "renorm",
     "renorm_",
