@@ -259,6 +259,7 @@ from .log_softmax import (
 )
 from .logdet import logdet
 from .lstm import lstm
+from .masked_scatter import masked_scatter, masked_scatter_
 from .max import max, max_dim
 from .max_pool2d_with_indices_backward import max_pool2d_with_indices_backward
 from .median import median, median_dim, median_dim_values, median_out
@@ -273,6 +274,7 @@ from .mvlgamma import mvlgamma
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
 from .new_zeros import new_zeros, new_zeros_out
 from .nll_loss2d import nll_loss2d
+from .nonzero import nonzero
 from .nonzero_numpy import nonzero_numpy
 from .norm import norm, norm_scalar, norm_scalaropt_dim
 from .normal import normal_
@@ -333,10 +335,11 @@ from .special_round import special_round
 from .special_round_out import special_round_out
 from .square_ import square_
 from .tile import tile
+from .topk import topk
 from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .true_divide import true_divide
-from .true_divide_ import true_divide_
+from .true_divide_ import true_divide_, true_divide_tensor_
 from .trunc import trunc, trunc_
 from .uniform import uniform
 from .unique import _unique2
@@ -613,6 +616,8 @@ __all__ = [
     "log_softmax_out",
     "logdet",
     "lstm",
+    "masked_scatter",
+    "masked_scatter_",
     "max",
     "max_dim",
     "max_pool2d_with_indices_backward",
@@ -638,6 +643,7 @@ __all__ = [
     "new_zeros",
     "new_zeros_out",
     "nll_loss2d",
+    "nonzero",
     "nonzero_numpy",
     "norm",
     "norm_scalar",
@@ -702,12 +708,14 @@ __all__ = [
     "special_round_out",
     "square_",
     "tile",
+    "topk",
     "topk_w8a16_fp8",
     "triangular_solve",
     "triangular_solve_out",
     "true_divide",
     "true_divide_",
     "true_divide_out",
+    "true_divide_tensor_",
     "trunc",
     "trunc_",
     "uniform",
