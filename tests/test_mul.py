@@ -1042,8 +1042,6 @@ def _run_mul_backward_case(input, other):
 @pytest.mark.parametrize("shape", [(64,), (8, 16), (2, 3, 4)])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_mul_backward_basic(shape, dtype):
-    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
-        pytest.skip("Triton backward suite; skipped under --ref=cpu")
     input = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     other = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     _, _, grad, res_grads, ref_grads = _run_mul_backward_case(input, other)
@@ -1069,8 +1067,6 @@ def test_mul_backward_basic(shape, dtype):
     ],
 )
 def test_mul_backward_broadcast(input_shape, other_shape, dtype):
-    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
-        pytest.skip("Triton backward suite; skipped under --ref=cpu")
     input = torch.randn(input_shape, dtype=dtype, device=flag_gems.device)
     other = torch.randn(other_shape, dtype=dtype, device=flag_gems.device)
     _, _, _, res_grads, ref_grads = _run_mul_backward_case(input, other)
@@ -1082,8 +1078,6 @@ def test_mul_backward_broadcast(input_shape, other_shape, dtype):
 @_MUL_BACKWARD_UNSUPPORTED
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_mul_backward_noncontiguous_and_selective(dtype):
-    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
-        pytest.skip("Triton backward suite; skipped under --ref=cpu")
     input = torch.randn((8, 16), dtype=dtype, device=flag_gems.device).T
     other = torch.randn((8, 16), dtype=dtype, device=flag_gems.device).T
     res_input, res_other, grad, res_grads, ref_grads = _run_mul_backward_case(
@@ -1104,8 +1098,6 @@ def test_mul_backward_noncontiguous_and_selective(dtype):
     [(torch.float16, torch.float32), (torch.float32, torch.float16)],
 )
 def test_mul_backward_mixed_dtype(input_dtype, other_dtype):
-    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
-        pytest.skip("Triton backward suite; skipped under --ref=cpu")
     input = torch.randn((64, 64), dtype=input_dtype, device=flag_gems.device)
     other = torch.randn((64, 64), dtype=other_dtype, device=flag_gems.device)
     _, _, _, res_grads, ref_grads = _run_mul_backward_case(input, other)
@@ -1119,8 +1111,6 @@ def test_mul_backward_mixed_dtype(input_dtype, other_dtype):
     "input_shape,other_shape", [((32, 32), (32, 32)), ((8, 1), (1, 7))]
 )
 def test_mul_backward_complex(input_shape, other_shape):
-    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
-        pytest.skip("Triton backward suite; skipped under --ref=cpu")
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
             "complex64 mul backward is unsupported on enflame: the fused kernel "
@@ -1138,8 +1128,6 @@ def test_mul_backward_complex(input_shape, other_shape):
 @_MUL_BACKWARD_UNSUPPORTED
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_mul_backward_registered_dispatch(dtype):
-    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
-        pytest.skip("Triton backward suite; skipped under --ref=cpu")
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
             "aten mul is registered without an autograd fallthrough key on "
@@ -1163,16 +1151,17 @@ def test_mul_backward_registered_dispatch(dtype):
         lib._destroy()
         flag_gems.current_work_registrar = previous_registrar
 
-    utils.gems_assert_close(grads[0], grad * other, dtype, reduce_dim=2)
-    utils.gems_assert_close(grads[1], grad * input, dtype, reduce_dim=2)
+    ref_grad = utils.to_reference(grad)
+    ref_other = utils.to_reference(other.detach())
+    ref_input = utils.to_reference(input.detach())
+    utils.gems_assert_close(grads[0], ref_grad * ref_other, dtype, reduce_dim=2)
+    utils.gems_assert_close(grads[1], ref_grad * ref_input, dtype, reduce_dim=2)
 
 
 @pytest.mark.mul_backward
 @_MUL_BACKWARD_UNSUPPORTED
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_mul_backward_fused_kernel_count(dtype):
-    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
-        pytest.skip("Triton backward suite; skipped under --ref=cpu")
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
             "GCU profiler reports device_time_total==0 for every event, so this "
