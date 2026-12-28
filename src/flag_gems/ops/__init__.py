@@ -558,8 +558,11 @@ from flag_gems.ops._weight_norm import _weight_norm
 from flag_gems.ops._weight_norm_differentiable_backward import (
     weight_norm_differentiable_backward,
 )
-from flag_gems.ops._wrapped_linear_prepack import unpack_linear_weight  # noqa: F401
 from flag_gems.ops._wrapped_linear_prepack import _wrapped_linear_prepack
+from flag_gems.ops._wrapped_linear_prepack import (
+    _wrapped_linear_prepack as wrapped_linear_prepack,
+)
+from flag_gems.ops._wrapped_linear_prepack import unpack_linear_weight  # noqa: F401
 from flag_gems.ops._wrapped_quantized_linear_prepacked import (
     _wrapped_quantized_linear_prepacked,
 )
@@ -4019,6 +4022,7 @@ __all__ = [
     "where_scalar_self",
     "where_self",
     "where_self_out",
+    "wrapped_linear_prepack",
     "xlogy",
     "xlogy_",
     "xlogy_backward",
