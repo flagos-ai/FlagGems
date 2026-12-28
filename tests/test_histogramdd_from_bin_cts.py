@@ -19,6 +19,14 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+if flag_gems.vendor_name == "ascend":
+    pytestmark = pytest.mark.xfail(
+        raises=pytest.RaisesExc(
+            match="unsupported datatype for arith::ExtFOp to hfusion"
+        ),
+        reason="Ascend cannot lower the FP64 conversion for histogram bin edges",
+    )
+
 # torch._histogramdd_from_bin_cts is only implemented for floating types on the
 # ATen reference (CPU). float16/bfloat16/int raise NotImplementedError, so the
 # dtype sweep is restricted to float32 (and float64 where the device supports it).
