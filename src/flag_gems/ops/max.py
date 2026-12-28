@@ -23,7 +23,7 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import dim_compress, libentry, libtuner
+from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.limits import get_dtype_min
 
@@ -148,27 +148,12 @@ def max_dim(inp, dim=None, keepdim=False):
         values, indices = MaxDimFunction.apply(inp, dim, keepdim)
         return MaxOut(values, indices)
     logger.debug("GEMS MAX_DIM")
-    assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
-    shape = list(inp.shape)
-    dim = dim % inp.ndim
-    inp = dim_compress(inp, dim)
-    N = shape[dim]
-    shape[dim] = 1
-    M = inp.numel() // N
+    # NaN-correct implementation; large reductions are split across a second
+    # kernel so the reduction axis can fill the device.
+    from .max_dim_optimized import max_dim as _max_dim_optimized
 
-    out_value = torch.empty(shape, dtype=inp.dtype, device=inp.device)
-    out_index = torch.empty(shape, dtype=torch.int64, device=inp.device)
-
-    if not keepdim:
-        out_value = torch.squeeze(out_value, dim)
-        out_index = torch.squeeze(out_index, dim)
-
-    grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
-    with torch_device_fn.device(inp.device):
-        max_kernel[grid](inp, out_value, out_index, M, N)
-    Max_out = namedtuple("max", ["values", "indices"])
-    out = Max_out(values=out_value, indices=out_index)
-    return out
+    result = _max_dim_optimized(inp, dim, keepdim)
+    return MaxOut(values=result.values, indices=result.indices)
 
 
 MaxOut = namedtuple("max", ["values", "indices"])
