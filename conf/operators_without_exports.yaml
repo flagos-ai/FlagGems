@@ -194,7 +194,6 @@
 - polygamma_backward_
 - pow_backward
 - prelu_kernel
-- prelu_kernel_backward
 - prod_backward
 - prod_dim_int
 - quantized_gru
