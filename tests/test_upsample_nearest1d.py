@@ -68,3 +68,16 @@ def test_metax_strided_nearest1d(channels, width, target, scale, expanded):
     actual = flag_gems.upsample_nearest1d(x, [target], scale)
     assert actual.is_contiguous() and actual.dtype == x.dtype
     torch.testing.assert_close(actual.cpu(), expected, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.upsample_nearest1d
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX strided views")
+@pytest.mark.parametrize("expanded", [False, True])
+def test_metax_strided_nearest1d_neg_view(expanded):
+    x = torch.randn(2, 21, 4, device=flag_gems.device)
+    x = x[:1, :, 0].expand(2, 4, 21) if expanded else x.transpose(1, 2)
+    expected = torch.ops.aten.upsample_nearest1d.default(-x.cpu(), [53], None)
+    view = x._neg_view()
+    assert view.is_neg() and not view.is_contiguous()
+    output = flag_gems.upsample_nearest1d(view, [53], None)
+    torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)

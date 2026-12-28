@@ -57,6 +57,10 @@ def _strided_nearest1d(
 def upsample_nearest1d(input: torch.Tensor, output_size=None, scales=None):
     """Read strided FP32 channel and sample views directly on MetaX."""
     logger.debug("GEMS_METAX UPSAMPLE_NEAREST1D")
+    if input.is_neg():
+        from flag_gems.ops.resolve_neg import resolve_neg
+
+        input = resolve_neg(input)
     if not (
         input.is_cuda
         and input.dtype == torch.float32
