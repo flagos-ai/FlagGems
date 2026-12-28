@@ -366,6 +366,7 @@ from .hamming_window import (
 from .hardshrink import hardshrink
 from .hardshrink_out import hardshrink_out
 from .hardsigmoid import hardsigmoid
+from .hardsigmoid_ import hardsigmoid_
 from .hardsigmoid_backward import hardsigmoid_backward
 from .hardsigmoid_out import hardsigmoid_out
 from .hardswish import hardswish
@@ -1052,6 +1053,7 @@ __all__ = [
     "hardshrink",
     "hardshrink_out",
     "hardsigmoid",
+    "hardsigmoid_",
     "hardsigmoid_backward",
     "hardsigmoid_out",
     "hardswish",
