@@ -20,6 +20,7 @@ import triton.language as tl
 from flag_gems.runtime.backend._ascend.utils import CORE_NUM
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.codegen_config_utils import CodeGenConfig
+from flag_gems.utils.pow_special import pow_special as _pow_special_f32
 
 logger = logging.getLogger(__name__)
 
@@ -113,32 +114,6 @@ def _log2_f32(x):
 def _pow2i_f32(k):
     # 2**k for an integer k in [-126, 127], exact.
     return ((k + 127) << 23).to(tl.float32, bitcast=True)
-
-
-@triton.jit
-def _pow_special_f32(x, y, ax, y_int, y_odd):
-    # C99 pow special cases.
-    inf = float("inf")
-    y_inf = tl.abs(y) == inf
-    neg = x.to(tl.int32, bitcast=True) < 0
-    # Spell the special cases out with nested selects instead of comparing
-    # two booleans with ``==``, so every backend lowers the same branch tree.
-    r_yinf = tl.where(
-        ax == 1.0,
-        1.0,
-        tl.where(
-            ax < 1.0,
-            tl.where(y > 0.0, 0.0, inf),
-            tl.where(y > 0.0, inf, 0.0),
-        ),
-    )
-    r_zero = tl.where(y < 0.0, inf, 0.0)
-    r_other = tl.where(y < 0.0, 0.0, inf)
-    r = tl.where(y_inf, r_yinf, tl.where(ax == 0.0, r_zero, r_other))
-    r = tl.where(neg & y_odd & ~y_inf, -r, r)
-    r = tl.where((x < 0.0) & ~y_int & (ax < inf), float("nan"), r)
-    r = tl.where((x != x) | (y != y), float("nan"), r)
-    return tl.where((y == 0.0) | (x == 1.0), 1.0, r)
 
 
 @triton.jit

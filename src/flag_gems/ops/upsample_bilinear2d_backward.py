@@ -1062,6 +1062,10 @@ def upsample_bilinear2d_backward(
     exact_down = exact_down and runtime_device.vendor_name != "iluvatar"
     exact_down = exact_down and max(ih, iw, oh, ow) <= 2**20
     exact_up = exact_up and runtime_device.vendor_name != "iluvatar"
+    # The exact-2x kernel unrolls a 5x5 tap loop whose ELF stack stays over the
+    # XPU hardware limit (the compiler's buffer_size_limit retune halving ends
+    # in "Failed to tune buffer size."), so route through the general kernel.
+    exact_up = exact_up and runtime_device.vendor_name != "kunlunxin"
     exact_up = exact_up and max(ih, iw, oh, ow) <= 2**20
     kh = oh if sh == 0 or ih == 1 else min(oh, math.ceil(2 / sh) + 2)
     kw = ow if sw == 0 or iw == 1 else min(ow, math.ceil(2 / sw) + 2)
@@ -1091,6 +1095,10 @@ def upsample_bilinear2d_backward(
     )
     # Ascend cannot legalize the disjoint kernel's multiple masked stores.
     disjoint = disjoint and not is_ascend
+    # On XPU the disjoint scatter drops the writes for the clamped last
+    # row/column corners (align_corners=True leaves them zero); the general
+    # gather kernel handles these shapes correctly.
+    disjoint = disjoint and runtime_device.vendor_name != "kunlunxin"
     disjoint = disjoint and n * c * ih * iw >= 65536 and oh * ow > 1
     # Keep the FP64 and clamped-tail fallbacks. Tiled gathers form signed
     # 32-bit inverse coordinates before masking positions outside the patch.
