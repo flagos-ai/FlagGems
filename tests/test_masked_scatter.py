@@ -176,3 +176,26 @@ def test_masked_scatter_boolean_tail_public(size, all_false):
             source.to(flag_gems.device),
         )
     utils.gems_assert_equal(actual.cpu(), expected)
+
+
+@pytest.mark.masked_scatter_
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("ascend", "kunlunxin"),
+    reason="Host validation before bounded masked scatter",
+)
+@pytest.mark.parametrize("size", [17, 4097])
+def test_masked_scatter_checked_source(size):
+    base = torch.arange(size, dtype=torch.float32)
+    mask = torch.arange(size) % 3 == 1
+    source = -torch.arange(1, int(mask.sum()) + 1, dtype=base.dtype)
+    dst = base.to(flag_gems.device)
+    selected = mask.to(dst.device)
+    values = source.to(dst.device)
+
+    with pytest.raises(RuntimeError, match="too few elements"):
+        flag_gems.masked_scatter_(dst, selected, values[:-1])
+    utils.gems_assert_equal(dst.cpu(), base)
+    flag_gems.masked_scatter_(dst, torch.zeros_like(mask).to(dst.device), values[:0])
+    utils.gems_assert_equal(dst.cpu(), base)
+    flag_gems.masked_scatter_(dst, selected, values)
+    utils.gems_assert_equal(dst.cpu(), base.masked_scatter(mask, source))
