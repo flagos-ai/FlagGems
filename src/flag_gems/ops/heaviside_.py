@@ -1,4 +1,4 @@
-# Copyright 2026, The FlagOS Contributors.
+# Copyright 2026 FlagOS Contributors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -17,10 +17,8 @@
 import logging
 
 import torch
-import triton
-import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.ops.heaviside import heaviside_func
 
 logger = logging.getLogger(__name__)
 
@@ -43,30 +41,6 @@ _SUPPORTED = frozenset(
 )
 
 
-@triton.jit
-def _heaviside_inplace_kernel(x_ptr, v_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
-    pid = tl.program_id(axis=0)
-    block_start = pid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-
-    x = tl.load(x_ptr + offsets, mask=mask)
-    v = tl.load(v_ptr + offsets, mask=mask)
-
-    is_zero = x == 0
-    is_pos = x > 0
-
-    # heaviside(x, v) = 0 if x < 0, 1 if x > 0, v if x == 0.
-    # ATen's else branch is a literal zero, so a NaN self (no comparison
-    # holds) must fall through to 0 like -inf does — not propagate NaN.
-    # The step is built by a single cast instead of a nested where over int
-    # literals: the nested form mis-lowers on the Ascend Triton backend and
-    # returns `v` for every negative x.
-    step = is_pos.to(x.dtype)
-    res = tl.where(is_zero, v, step)
-    tl.store(x_ptr + offsets, res, mask=mask)
-
-
 def heaviside_(self: torch.Tensor, values: torch.Tensor):
     logger.debug("GEMS HEAVISIDE_")
     if self.dtype not in _SUPPORTED:
@@ -86,11 +60,12 @@ def heaviside_(self: torch.Tensor, values: torch.Tensor):
 
     x_contig = self.contiguous()
 
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
-    with torch_device_fn.device(self.device):
-        _heaviside_inplace_kernel[grid](
-            x_contig.view(-1), v_tensor.view(-1), n_elements, BLOCK_SIZE=1024
-        )
+    # Reuse the pointwise_dynamic kernel that backs heaviside/heaviside_out:
+    # a hand-written raw kernel mis-lowers on the Ascend Triton backend (the
+    # else branch returned the input value instead of 0), while this
+    # generated path is verified green on every vendor CI. out0=x_contig
+    # makes it an in-place computation; copy back if we materialized.
+    heaviside_func(x_contig, v_tensor, out0=x_contig)
 
     if x_contig is not self:
         self.copy_(x_contig)
