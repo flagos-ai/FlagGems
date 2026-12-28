@@ -223,6 +223,35 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.5'
+- id: _fused_rms_norm
+  description: Fused RMS normalization returning the normalized output and inverse
+    RMS. Previously registered as fused_rms_norm (alpha 5.4).
+  for:
+  - _fused_rms_norm
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
+- id: _fused_rms_norm_backward
+  description: 'Computes input and weight gradients for fused RMS normalization using
+    the
+
+    saved reciprocal root-mean-square values. Previously registered as
+    fused_rms_norm_backward (alpha 5.4).
+
+    '
+  for:
+  - _fused_rms_norm_backward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: _fw_primal
   description: Returns the forward-AD primal view of the input at the given level.
   for:
@@ -234,6 +263,18 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: _index_put_impl_
+  description: An internal C++ function that handles the heavy lifting for placing
+    values into a tensor at specific indices. The same ATen operator was registered
+    as index_put_impl_ in beta 5.3; this canonical exported ID is registered in 5.6.
+  for:
+  - _index_put_impl_
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - beta: '5.6'
 - id: _indices
   description: Returns the coordinate (indices) tensor of a sparse COO tensor as a
     zero-copy alias of the internal indices storage, shaped (sparse_dim, nnz).
@@ -1213,6 +1254,18 @@ ops:
   - BLAS
   stages:
   - alpha: '5.5'
+- id: addmm_backward
+  description: Computes all three addmm input gradients in one fused tiled Triton launch.
+  for:
+  - addmm
+  labels:
+  - aten
+  - KernelGen
+  - BLAS
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.6'
 - id: addmm_dtype
   description: 'A variant of `addmm` that allows the dtype of the output tensor to
     be specified.
@@ -2683,6 +2736,26 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: batch_norm_no_update_backward
+  description: |
+    Backward computation of `_batch_norm_no_update`. The op has no independent
+    backward schema: the engine derives its gradients from
+    `native_batch_norm_backward` with train=False and empty saved statistics,
+    so the running estimates are the normalisation statistics.
+    Explicit entry point only: `flag_gems.batch_norm_no_update_backward` is
+    exposed as a direct-call API and is not registered with the ATen
+    dispatcher (`aten::batch_norm_no_update_backward` does not exist); the
+    autograd engine's backward of `aten::_batch_norm_no_update` keeps
+    routing through the existing `native_batch_norm_backward` override.
+  for:
+  - _batch_norm_no_update
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: batch_norm_stats
   description: Computes per-channel mean and inverse standard deviation for batch
     normalization.
@@ -10153,34 +10226,6 @@ ops:
   - Tensor
   stages:
   - alpha: '5.4'
-- id: fused_rms_norm
-  description: Fused RMS normalization returning the normalized output and inverse
-    RMS.
-  for:
-  - _fused_rms_norm
-  labels:
-  - aten
-  - KernelGen
-  kind:
-  - NeuralNetwork
-  stages:
-  - alpha: '5.4'
-- id: fused_rms_norm_backward
-  description: 'Computes input and weight gradients for fused RMS normalization using
-    the
-
-    saved reciprocal root-mean-square values.
-
-    '
-  for:
-  - _fused_rms_norm_backward
-  labels:
-  - aten
-  - KernelGen
-  kind:
-  - NeuralNetwork
-  stages:
-  - alpha: '5.4'
 - id: fused_sgd_
   description: 'The in-place version of `fused_sgd()`. Covers both the default overload
     and
@@ -11927,17 +11972,6 @@ ops:
   - Tensor
   stages:
   - alpha: '5.6'
-- id: index_put_impl_
-  description: An internal C++ function that handles the heavy lifting for placing
-    values into a tensor at specific indices.
-  for:
-  - _index_put_impl_
-  labels:
-  - aten
-  kind:
-  - Tensor
-  stages:
-  - beta: '5.3'
 - id: index_put_impl_backward_
   description: |
     Backward pass of the internal `_index_put_impl_` (the implementation op behind
@@ -19405,6 +19439,19 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: remainder_backward
+  description: Computes the input gradients of remainder through the autograd
+    of its Tensor and Scalar overloads.
+  for:
+  - remainder.Tensor
+  - remainder.Scalar
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: remainder_scalar
   description: 'Computes Python''s modulus operation entrywise. The result has the
     same sign
@@ -19978,6 +20025,18 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: rot90_backward
+  description: Computes the input gradient of rot90 by rotating the output
+    gradient in the opposite direction.
+  for:
+  - rot90
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.6'
 - id: round
   description: Rounds elements of input to the nearest integer.
   for:
@@ -21406,6 +21465,17 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: sinc_backward
+  description: Backward of sinc with double backward support.
+  for:
+  - sinc
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: sinh
   description: 'Computes the hyperbolic sine (e^x - e^{-x}) / 2 element-wise.
 
@@ -23111,6 +23181,17 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: special_entr_backward
+  description: First and second derivatives of torch.special.entr through autograd.
+  for:
+  - special_entr
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: special_erf
   description: 'Computes the error function of `input` element-wise.
 
@@ -23154,6 +23235,17 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: special_erfcx_backward
+  description: First and second derivatives of torch.special.erfcx through autograd.
+  for:
+  - special_erfcx
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: special_erfinv
   description: 'Computes the inverse error function element-wise.
 
@@ -23364,6 +23456,17 @@ ops:
   stages:
   - beta: '5.0'
   - stable: '5.3'
+- id: special_i0e_backward
+  description: First and second derivatives of torch.special.i0e through autograd.
+  for:
+  - special_i0e
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: special_i0e_out
   description: 'A variant of `special_i0e()` with output saved to provided `out`..
 
@@ -23397,6 +23500,17 @@ ops:
   stages:
   - beta: '5.0'
   - stable: '5.3'
+- id: special_i1_backward
+  description: First and second derivatives of torch.special.i1 through autograd.
+  for:
+  - special_i1
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: special_i1_out
   description: A variant of `special_i1` that allows the output to be assigned to
     another tensor.
