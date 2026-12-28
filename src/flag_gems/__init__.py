@@ -3167,7 +3167,9 @@ _FULL_CONFIG = (
         None,
         (
             (AUTOGRAD_BACKEND_DISPATCH_KEY,)
-            if scatter is _ops.scatter or vendor_name == "ascend"
+            if scatter is _ops.scatter
+            or vendor_name == "ascend"
+            or scatter.__module__.endswith("gcu300.ops.scatter")
             else ()
         ),
     ),
@@ -3180,6 +3182,7 @@ _FULL_CONFIG = (
         (
             (f"Autograd{backend_info.dispatch_key}",)
             if scatter_add.__module__ == "flag_gems.ops.scatter_add"
+            or scatter_add.__module__.endswith("gcu300.ops.scatter_add")
             else ()
         ),
     ),
@@ -3362,7 +3365,12 @@ _FULL_CONFIG = (
     ("special_i0.out", special_i0_out),
     ("special_i0e", special_i0e),
     ("special_i0e.out", special_i0e_out),
-    ("special_i1", special_i1),
+    (
+        "special_i1",
+        _ops.special_i1,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_i1.out", special_i1_out),
     ("special_i1e", special_i1e),
     ("special_i1e.out", special_i1e_out),
