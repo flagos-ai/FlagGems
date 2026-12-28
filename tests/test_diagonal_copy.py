@@ -40,6 +40,7 @@ DIAGONAL_COPY_SHAPES = [
 ]
 
 
+@pytest.mark.diagonal
 @pytest.mark.diagonal_copy
 @pytest.mark.parametrize("shape", DIAGONAL_COPY_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)

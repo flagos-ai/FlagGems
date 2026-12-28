@@ -86,6 +86,10 @@ def test_sparse_resize__registered_dispatch(coalesced):
     reason="Kunlunxin-only native resize_as_sparse_ metadata fast path",
 )
 def test_sparse_resize__template_cache_repeated_shapes_and_splits():
+    from importlib import import_module
+    from unittest.mock import patch
+
+    backend = import_module(flag_gems.sparse_resize_.__module__)
     """Repeated resizes with varied targets, dtypes and splits reuse templates."""
     grow_a = torch.randn(4, 5, dtype=torch.float32, device=flag_gems.device).to_sparse()
     grow_b = torch.randn(4, 5, dtype=torch.float32, device=flag_gems.device).to_sparse()
@@ -135,9 +139,13 @@ def test_sparse_resize__template_cache_repeated_shapes_and_splits():
         res_chain = torch.ops.aten.sparse_resize_.default(res_chain, (8, 9), 2, 0)
         res_empty_s1 = torch.ops.aten.sparse_resize_.default(empty_s1, (4, 5, 6), 1, 2)
         res_empty_s2 = torch.ops.aten.sparse_resize_.default(empty_s2, (4, 5, 6), 2, 1)
-        res_hybrid = torch.ops.aten.sparse_resize_.default(
-            hybrid_dense, (4, 7, 6), 1, 2
-        )
+        with patch.object(
+            backend, "_generic_sparse_resize_", wraps=backend._generic_sparse_resize_
+        ) as generic:
+            res_hybrid = torch.ops.aten.sparse_resize_.default(
+                hybrid_dense, (4, 7, 6), 1, 2
+            )
+            generic.assert_called_once()
     finally:
         lib._destroy()
         flag_gems.current_work_registrar = previous_registrar

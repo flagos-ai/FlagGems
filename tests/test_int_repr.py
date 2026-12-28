@@ -14,6 +14,8 @@
 
 """Correctness tests for ``aten::int_repr``."""
 
+import math
+
 import pytest
 import torch
 
@@ -59,11 +61,9 @@ QUANTIZED_DTYPES = list(_QUANTIZED_TO_INT)
 
 # Static capabilities declared for the active backend. Per-channel
 # quantization stores float64 scales and int64 zero points, so its rows exist
-# only where both dtypes do; the plain-dtype negative rows were measured on the
-# CUDA/NVIDIA backend only. Both eligible sets are built here at import time,
-# so no test carries a runtime skip.
+# only where both dtypes do. Plain-dtype negative rows exercise the candidate's
+# argument validation and do not require a native int_repr implementation.
 _PER_CHANNEL_SUPPORTED = gems_device.support_fp64 and gems_device.support_int64
-_NON_QUANTIZED_MEASURED = getattr(gems_device, "vendor_name", "") == "nvidia"
 
 # Unit quantization parameters tie the stored codes to the payload: a float32
 # payload in [-1, 1] yields codes in {-1, 0, 1} (unsigned {0, 1}), so the
@@ -171,7 +171,13 @@ def to_reference(inp, upcast=False):
     if inp is None:
         return None
     if inp.layout != torch.strided or inp.is_quantized or inp.is_nested:
-        reference = inp.detach().clone()
+        try:
+            reference = inp.detach().clone()
+        except NotImplementedError:
+            # Some quantized backends do not register the allocation op the
+            # clone needs (Quantizednpu has no aten::empty_strided), so the
+            # independent oracle cannot be built there.
+            pytest.skip("backend cannot clone the input for the reference oracle")
     else:
         reference = torch.empty(0, dtype=inp.dtype, device=inp.device).set_(
             inp.untyped_storage().clone(),
@@ -241,10 +247,22 @@ def _channel_qparams(channels, qdtype):
 def _apply_layout(inp, layout):
     if layout == "transposed":
         return inp.transpose(0, 1)
+    if layout == "transposed_strided_last":
+        return inp.transpose(0, 1)[..., ::2]
+    if layout == "transposed_strided_last_offset":
+        return inp.transpose(0, 1)[..., 1::2]
     if layout == "offset_slice":
         return inp[1:]
     if layout == "strided_last":
         return inp[..., ::2]
+    if layout == "strided_last_offset":
+        # An odd byte offset: the interleaved layout is identical to
+        # ``::2`` but every target element starts one byte later.
+        return inp[..., 1::2]
+    if layout == "interior_slice_strided_last":
+        # Keeps a single element of the interior dimension: its stride is
+        # irrelevant and the outer stride must still be decoded correctly.
+        return inp[:, :1, ::2]
     if layout == "expanded":
         # Slicing one element keeps expand() valid whatever the first
         # dimension is; the result is a zero-stride view of shape
@@ -266,14 +284,53 @@ def _apply_layout(inp, layout):
 # the original, unmodified rows.
 _ENFLAME_UNBUILDABLE_LAYOUTS = frozenset({"transposed", "expanded"})
 
+# kunlunxin: the device cannot clone a non-dense quantized view (the clone
+# raises ``CUDA error: invalid device function``) and cannot build a
+# channels_last quantized view at all (``as_strided_view_update`` raises NOT
+# IMPLEMENTED).  The transposed / offset_slice / strided_last / expanded rows
+# are NOT skipped: their reference oracle is built from the contiguous base's
+# native codes with the same view applied (see test_int_repr_reads_layout), so
+# the device int_repr kernel is still exercised.  channels_last stays skipped
+# because its input view can never be constructed on the device.
+_KUNLUNXIN_UNBUILDABLE_LAYOUTS = frozenset({"channels_last"})
+
 
 def _skip_unbuildable_layout(layout):
-    """Skip the enflame-only quantized views that this backend cannot build."""
+    """Skip the quantized views this backend cannot build."""
     if layout in _ENFLAME_UNBUILDABLE_LAYOUTS and flag_gems.vendor_name == "enflame":
         pytest.skip(
             "enflame backend cannot build this quantized view: transpose "
             "drops the quantizer and expand falls back to the cpu, so the "
             "device int_repr kernel cannot be exercised"
+        )
+    if (
+        layout in _KUNLUNXIN_UNBUILDABLE_LAYOUTS
+        and flag_gems.vendor_name == "kunlunxin"
+    ):
+        pytest.skip(
+            "kunlunxin backend cannot build this quantized view (device "
+            "clone / as_strided raise invalid device function / NOT "
+            "IMPLEMENTED), so the device int_repr kernel cannot be exercised"
+        )
+
+
+def _apply_quantized_layout(inp, layout):
+    """Apply a view to a quantized tensor, skipping if the backend cannot.
+
+    Quantized backends register only a subset of the view ops (Quantizednpu
+    has no ``aten::as_strided``), so some views raise ``NotImplementedError``
+    instead of producing a view.  Skip only those views; everything the
+    backend can build still runs.
+    """
+    _skip_unbuildable_layout(
+        "transposed" if layout.startswith("transposed") else layout
+    )
+    try:
+        return _apply_layout(inp, layout)
+    except NotImplementedError:
+        pytest.skip(
+            f"backend cannot build the quantized {layout!r} view: the view "
+            "op is not registered for the quantized backend"
         )
 
 
@@ -317,13 +374,27 @@ DEGENERATE_ROWS = [
     (shape, qdtype) for shape in DEGENERATE_SHAPES for qdtype in QUANTIZED_DTYPES
 ]
 
-# Views whose stored codes must read exactly like a compact clone.
+# Views whose stored codes must read exactly like a compact clone.  The
+# (4, 6, 8, 10) row's strided_last view has odd inner width (4, 6, 8, 5) with
+# an even numel, exercising the kunlunxin stride-2 words kernel with an
+# odd-width input.  The (2, 19, 7) row's strided_last view has an odd base row
+# (7 bytes) whose stride is not 2 * inner, exercising the odd-width
+# word-extraction kernel, and strided_last_offset exercises an odd byte offset.
 LAYOUT_ROWS = [
     (layout, shape, qdtype)
-    for shape in ((6, 7, 8), (4, 6, 8, 10))
+    for shape in ((6, 7, 8), (4, 6, 8, 10), (2, 19, 7))
     for layout in (
-        ("transposed", "offset_slice", "strided_last", "expanded")
+        (
+            "transposed",
+            "offset_slice",
+            "strided_last",
+            "strided_last_offset",
+            "transposed_strided_last",
+            "transposed_strided_last_offset",
+            "expanded",
+        )
         + (("channels_last",) if len(shape) == 4 else ())
+        + (("interior_slice_strided_last",) if shape == (2, 19, 7) else ())
     )
     for qdtype in QUANTIZED_DTYPES
 ]
@@ -369,7 +440,33 @@ SPECIAL_ROWS = ["nan", "inf", "mixed"]
 OUT_RESIZE_ROWS = QUANTIZED_DTYPES
 OUT_STRIDED_ROWS = QUANTIZED_DTYPES
 
-NON_QUANTIZED_ROWS = _unquantized_dtypes() if _NON_QUANTIZED_MEASURED else []
+NON_QUANTIZED_ROWS = _unquantized_dtypes()
+
+STEPPED_OUT_ROWS = [
+    ((1, 1), "strided_last"),
+    ((1, 2), "strided_last_offset"),
+    ((1, 3), "strided_last"),
+    ((1, 5), "strided_last"),
+    ((1, 7), "strided_last"),
+    ((2, 19, 7), "strided_last"),
+    ((4, 6, 8, 10), "strided_last"),
+    ((20, 320, 15), "strided_last_offset"),
+    ((2, 3, 8), "transposed_strided_last"),
+    ((3, 3, 7), "transposed_strided_last_offset"),
+    ((2, 257), "strided_last"),
+    ((2, 257), "strided_last_offset"),
+    ((6, 7, 8), "expanded"),
+    ((2, 19, 7), "expanded"),
+]
+STEPPED_OUT_LAYOUTS = ("none", "shifted", "strided")
+if flag_gems.vendor_name == "kunlunxin":
+    STEPPED_OUT_LAYOUTS += ("matching",)
+STEPPED_OUT_CASES = [
+    (shape, layout, out_layout)
+    for shape, layout in STEPPED_OUT_ROWS
+    for out_layout in STEPPED_OUT_LAYOUTS
+    if layout != "expanded" or out_layout != "matching"
+]
 
 
 @pytest.mark.int_repr
@@ -393,9 +490,16 @@ def test_int_repr(shape, value_range, qdtype):
 @pytest.mark.parametrize("qdtype,layout", INDEPENDENT_ROWS)
 def test_int_repr_result_is_independent_of_input_storage(qdtype, layout):
     _skip_unbuildable_layout(layout)
-    inp = _apply_layout(_quantized_input((2, 19, 7), qdtype, ["-1", "1"]), layout)
-    ref_inp = to_reference(inp)
-    expected = torch.ops.aten.int_repr(ref_inp)
+    base = _quantized_input((2, 19, 7), qdtype, ["-1", "1"])
+    inp = _apply_quantized_layout(base, layout)
+    if flag_gems.vendor_name == "kunlunxin" and layout == "transposed":
+        # The device cannot clone a transposed quantized view (the clone raises
+        # ``CUDA error: invalid device function``), so snapshot the expected
+        # codes from the contiguous base with the same view applied.
+        expected = _apply_layout(torch.ops.aten.int_repr(to_reference(base)), layout)
+    else:
+        ref_inp = to_reference(inp)
+        expected = torch.ops.aten.int_repr(ref_inp)
 
     res_out = flag_gems.int_repr(inp)
     utils.gems_assert_equal(res_out, expected, equal_nan=True)
@@ -471,14 +575,140 @@ def test_int_repr_out_writes_through_strided_buffer(qdtype):
     utils.gems_assert_equal(torch.ops.aten.int_repr(inp), before, equal_nan=True)
 
 
+@pytest.mark.int_repr_out
+@pytest.mark.parametrize("qdtype", QUANTIZED_DTYPES)
+def test_int_repr_out_writes_into_shifted_buffer(qdtype):
+    """A non-zero-offset contiguous out buffer receives the codes at its own
+    region.
+
+    The kunlunxin stride-2 words kernel aliases the out storage through an
+    int16 view; that alias must start at the buffer's byte offset (the kernel
+    packs two codes per int16, so the byte offset has to be 2-aligned for the
+    fast path).  A shifted contiguous view (``flat[2:].view(shape)``) would
+    otherwise be written at offset 0, corrupting the pad and leaving the
+    buffer's region uninitialized.
+    """
+    base = _quantized_input((2, 3, 4), qdtype, ["-1", "1"])
+    inp = _apply_quantized_layout(base, "strided_last")
+    out_dtype = _QUANTIZED_TO_INT[qdtype]
+    sentinel = _sentinel(out_dtype)
+    before = int_repr_snapshot(inp)
+
+    if flag_gems.vendor_name == "kunlunxin":
+        # Cannot clone the strided quantized view; oracle from the contiguous
+        # base's native codes with the same view applied.
+        ref_out = _apply_layout(
+            torch.ops.aten.int_repr(to_reference(base)), "strided_last"
+        )
+    else:
+        ref_out = torch.ops.aten.int_repr(to_reference(inp))
+
+    flat = torch.full(
+        (2 + inp.numel(),), sentinel, dtype=out_dtype, device=flag_gems.device
+    )
+    # The pad oracle lives on the reference device (CPU under --ref cpu), so
+    # gems_assert_equal moves the device pad to it for the comparison.
+    ref_flat = torch.full(
+        (2 + inp.numel(),),
+        sentinel,
+        dtype=out_dtype,
+        device=to_reference(base).device,
+    )
+    buf = flat[2:].view(inp.shape)
+    assert buf.storage_offset() == 2
+    res_out = flag_gems.int_repr(inp, out=buf)
+
+    assert res_out is buf
+    utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
+    # The pad bytes stay untouched.
+    utils.gems_assert_equal(flat[:2], ref_flat[:2], equal_nan=True)
+    utils.gems_assert_equal(torch.ops.aten.int_repr(inp), before, equal_nan=True)
+
+
+@pytest.mark.int_repr
+@pytest.mark.int_repr_out
+@pytest.mark.parametrize("qdtype", QUANTIZED_DTYPES)
+@pytest.mark.parametrize("shape,layout,out_layout", STEPPED_OUT_CASES)
+def test_int_repr_stepped_input_and_out(shape, layout, qdtype, out_layout):
+    payload = torch.arange(math.prod(shape), dtype=torch.float32) % 256 - 128
+    payload = payload.reshape(shape)
+    zero_point = 128 if qdtype == torch.quint8 else 0
+    ref_codes = torch.ops.aten.int_repr(
+        torch.quantize_per_tensor(payload, 1.0, zero_point, qdtype)
+    )
+    base = _quantize(payload.to(flag_gems.device), qdtype, 1.0, zero_point)
+    if not TO_CPU:
+        ref_codes = ref_codes.to(base.device)
+    expected = _apply_layout(ref_codes, layout)
+    inp = _apply_quantized_layout(base, layout)
+    storage_bytes = base.untyped_storage().nbytes()
+    out_dtype = _QUANTIZED_TO_INT[qdtype]
+    if out_layout == "none":
+        result = flag_gems.int_repr(inp)
+        utils.gems_assert_equal(result, expected)
+        assert base.untyped_storage().nbytes() == storage_bytes
+        utils.gems_assert_equal(int_repr_snapshot(base), ref_codes)
+        return
+
+    offset = 3
+    if out_layout == "matching":
+        strides = tuple(inp.stride())
+    else:
+        step = 2 if out_layout == "strided" else 1
+        strides = []
+        for n in reversed(inp.shape):
+            strides.append(step)
+            step *= n
+        strides = tuple(reversed(strides))
+    span = 1 + sum((n - 1) * s for n, s in zip(inp.shape, strides))
+    ref_pad = torch.full(
+        (offset + span + 5,), _sentinel(out_dtype), dtype=out_dtype, device="cpu"
+    )
+    ref_pad.as_strided(inp.shape, strides, offset).copy_(
+        torch.bitwise_xor(expected.cpu(), 1)
+    )
+    pad = ref_pad.to(flag_gems.device)
+    buf = pad.as_strided(inp.shape, strides, offset)
+    ref_pad.as_strided(inp.shape, strides, offset).copy_(expected.cpu())
+    ref_pad = ref_pad.to(ref_codes.device)
+
+    result = flag_gems.int_repr(inp, out=buf)
+
+    assert result is buf
+    assert buf.storage_offset() == offset
+    assert tuple(buf.stride()) == strides
+    assert base.untyped_storage().nbytes() == storage_bytes
+    utils.gems_assert_equal(result, expected)
+    utils.gems_assert_equal(pad, ref_pad)
+    utils.gems_assert_equal(int_repr_snapshot(base), ref_codes)
+
+
 @pytest.mark.int_repr
 @pytest.mark.parametrize("layout,shape,qdtype", LAYOUT_ROWS)
 def test_int_repr_reads_layout(layout, shape, qdtype):
     _skip_unbuildable_layout(layout)
-    inp = _apply_layout(_quantized_input(shape, qdtype, ["-1", "1"]), layout)
-    ref_inp = to_reference(inp)
+    base = _quantized_input(shape, qdtype, ["-1", "1"])
+    inp = _apply_quantized_layout(base, layout)
+    if flag_gems.vendor_name == "kunlunxin" and layout in (
+        "transposed",
+        "offset_slice",
+        "strided_last",
+        "strided_last_offset",
+        "transposed_strided_last",
+        "transposed_strided_last_offset",
+        "interior_slice_strided_last",
+        "expanded",
+    ):
+        # The device cannot clone a non-dense quantized view (the clone raises
+        # ``CUDA error: invalid device function``), so build the oracle from
+        # the contiguous base's native codes and apply the same view: int_repr
+        # reads the storage bytes, so the view of the codes equals the codes of
+        # the view.
+        ref_out = _apply_layout(torch.ops.aten.int_repr(to_reference(base)), layout)
+    else:
+        ref_inp = to_reference(inp)
+        ref_out = torch.ops.aten.int_repr(ref_inp)
 
-    ref_out = torch.ops.aten.int_repr(ref_inp)
     res_out = flag_gems.int_repr(inp)
 
     utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
@@ -580,7 +810,7 @@ def test_int_repr_out_degenerate_shape(shape, qdtype):
 @pytest.mark.int_repr
 @pytest.mark.parametrize("plain_dtype", NON_QUANTIZED_ROWS)
 def test_int_repr_rejects_non_quantized_dtype(plain_dtype):
-    inp = torch.zeros((2, 19, 7), dtype=plain_dtype, device=flag_gems.device)
+    inp = torch.empty((2, 19, 7), dtype=plain_dtype, device=flag_gems.device)
     with pytest.raises(RuntimeError):
         flag_gems.int_repr(inp)
 

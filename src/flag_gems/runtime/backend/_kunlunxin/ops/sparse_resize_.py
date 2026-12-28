@@ -115,7 +115,13 @@ def sparse_resize_(
             + str(len(target))
         )
 
-    if _NATIVE_RESIZE_AS_SPARSE is not None and sparse_dim > 0:
+    # Growing dense dimensions of nonempty COO storage requires copying values.
+    metadata_only = self._nnz() == 0 or (
+        sparse_dim == self.sparse_dim()
+        and dense_dim == self.dense_dim()
+        and tuple(self.shape[sparse_dim:]) == target[sparse_dim:]
+    )
+    if metadata_only and _NATIVE_RESIZE_AS_SPARSE is not None and sparse_dim > 0:
         tmpl = _get_resize_template(sparse_dim, target, self.device, self.dtype)
         try:
             _NATIVE_RESIZE_AS_SPARSE.call_boxed(_NATIVE_KEY_SET, self, tmpl)
