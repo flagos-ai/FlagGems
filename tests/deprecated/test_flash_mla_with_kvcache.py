@@ -35,16 +35,13 @@ try:
 except ImportError:
     VLLM_AVAILABLE = False
 
-# Triton implementation under test
-from flag_gems.deprecated.flash_mla_with_kvcache import FlashMLASchedMeta
-from flag_gems.deprecated.flash_mla_with_kvcache import (
-    flash_mla_with_kvcache as triton_flash_mla,
-)
-from flag_gems.deprecated.flash_mla_with_kvcache import (
-    get_mla_metadata as triton_get_mla_metadata,
-)
+import flag_gems
+from flag_gems import flash_mla_with_kvcache as triton_flash_mla
 
 from .. import conftest as cfg
+
+# Triton implementation under test
+
 
 DEVICE = "cuda"
 CUDA_AVAILABLE = torch.cuda.is_available()
@@ -172,7 +169,7 @@ def _run_cuda(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
 
 
 def _run_triton(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
-    triton_meta, _ = triton_get_mla_metadata()
+    triton_meta, _ = flag_gems.get_mla_metadata()
     return triton_flash_mla(
         q, k_cache, block_table, cache_seqlens, head_dim_v, triton_meta, **kwargs
     )
@@ -402,7 +399,7 @@ def test_error_v32_rejects_topk_length():
     kv_cache = generate_v32_fp8_kv_cache(4, 64)
     indices = torch.randint(0, 256, (1, 1, 64), dtype=torch.int32, device=DEVICE)
     topk_length = torch.ones(1, dtype=torch.int32, device=DEVICE)
-    meta, _ = triton_get_mla_metadata()
+    meta, _ = flag_gems.get_mla_metadata()
 
     with pytest.raises(AssertionError, match="dynamic topk length"):
         triton_flash_mla(
@@ -423,7 +420,7 @@ def test_error_model1_extra_cache_requires_extra_indices():
     kv_cache = generate_model1_fp8_kv_cache(4, 64)
     extra_k_cache = generate_model1_fp8_kv_cache(4, 64)
     indices = torch.randint(0, 256, (1, 1, 64), dtype=torch.int32, device=DEVICE)
-    meta, _ = triton_get_mla_metadata()
+    meta, _ = flag_gems.get_mla_metadata()
 
     with pytest.raises(AssertionError, match="extra_indices_in_kvcache"):
         triton_flash_mla(
@@ -445,7 +442,7 @@ def test_error_dense_rejects_sparse_only_args():
     block_table = torch.arange(4, dtype=torch.int32, device=DEVICE).view(1, 4)
     cache_seqlens = torch.full((1,), 64, dtype=torch.int32, device=DEVICE)
     attn_sink = torch.randn(64, dtype=torch.float32, device=DEVICE)
-    meta, _ = triton_get_mla_metadata()
+    meta, _ = flag_gems.get_mla_metadata()
 
     with pytest.raises(AssertionError, match="must be None when dense"):
         triton_flash_mla(
@@ -462,9 +459,9 @@ def test_error_dense_rejects_sparse_only_args():
 def test_error_sched_meta_reuse_mismatch():
     q = torch.empty(1, 1, 64, 512, dtype=torch.bfloat16, device=DEVICE)
     kv_cache = torch.empty(4, 64, 1, 584, dtype=torch.uint8, device=DEVICE)
-    meta = FlashMLASchedMeta(
+    meta = flag_gems.FlashMLASchedMeta(
         have_initialized=True,
-        config=FlashMLASchedMeta.Config(
+        config=flag_gems.FlashMLASchedMeta.Config(
             b=2,
             s_q=1,
             h_q=64,

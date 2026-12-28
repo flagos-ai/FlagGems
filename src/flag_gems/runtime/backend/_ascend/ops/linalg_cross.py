@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.linalg_cross import (
+    LinalgCrossFunction,
     _get_strided_layout,
     _prepare_inputs,
     _resolve_view,
@@ -953,6 +954,10 @@ def _linalg_cross_impl(input, other, dim, output=None):
             "and complex64"
         )
     dim, output_shape = _validate_inputs(input, other, dim)
+    if 0 in output_shape:
+        if output is None:
+            output = torch.empty(output_shape, dtype=input.dtype, device=input.device)
+        return output
     input = _resolve_view(input)
     other = _resolve_view(other)
 
@@ -1036,6 +1041,8 @@ def _linalg_cross_impl(input, other, dim, output=None):
 
 def linalg_cross(input, other, *, dim=-1):
     logger.debug("GEMS_ASCEND LINALG_CROSS")
+    if torch.is_grad_enabled() and (input.requires_grad or other.requires_grad):
+        return LinalgCrossFunction.apply(input, other, dim, _linalg_cross_impl)
     return _linalg_cross_impl(input, other, dim)
 
 

@@ -13,12 +13,20 @@
 # limitations under the License.
 
 name: triage
+run-name: Triage ${{ github.event.workflow_run.head_sha }}
 on:
   workflow_run:
     workflows: ['triage-collect']
     types: [completed]
 
+# Only the newest triage per PR branch matters. Without this, every push queues
+# another run on ubuntu-latest, and superseded runs delay the current one.
+concurrency:
+  group: triage-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: true
+
 permissions:
+  actions: read
   contents: read
   pull-requests: write
   issues: write

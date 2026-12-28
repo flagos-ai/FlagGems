@@ -80,7 +80,9 @@ def _launch(inp, out):
 
 def _log2(A):
     inp = A if A.is_contiguous() else A.contiguous()
-    return _launch(inp, torch.empty_like(inp))
+    out_dtype = inp.dtype if inp.is_floating_point() else torch.float32
+    out = torch.empty(inp.shape, dtype=out_dtype, device=inp.device)
+    return _launch(inp, out)
 
 
 @libentry()
@@ -244,7 +246,7 @@ class _Log2Function(torch.autograd.Function):
 
 
 def log2(A):
-    logger.debug("GEMS_ENFLAME LOG2")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG2")
     if A.is_complex():
         return _log2_complex(A)
     if A.dtype in _FLOAT_DTYPES and torch.is_grad_enabled() and A.requires_grad:
@@ -253,7 +255,7 @@ def log2(A):
 
 
 def log2_(A):
-    logger.debug("GEMS_ENFLAME LOG2_")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG2_")
     if A.is_complex():
         A.copy_(_log2_complex(A))
         return A

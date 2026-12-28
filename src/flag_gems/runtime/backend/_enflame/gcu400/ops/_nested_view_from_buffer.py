@@ -74,7 +74,7 @@ def _nested_view_from_buffer(
     Returns:
         A nested tensor aliasing ``self``'s storage.
     """
-    logger.debug("GEMS_ENFLAME _NESTED_VIEW_FROM_BUFFER")
+    logger.debug("GEMS_ENFLAME_GCU400 _NESTED_VIEW_FROM_BUFFER")
 
     # The native kernel reads the metadata on the host, so device resident
     # metadata is staged to the CPU first.

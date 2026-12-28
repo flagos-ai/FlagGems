@@ -161,7 +161,7 @@ def bitwise_not_func(x):
 
 
 def bitwise_not(A):
-    logger.debug("GEMS_ENFLAME BITWISE_NOT")
+    logger.debug("GEMS_ENFLAME_GCU400 BITWISE_NOT")
     numel = A.numel()
     if _use_flat(A, numel):
         out = torch.empty_like(A)
@@ -172,7 +172,7 @@ def bitwise_not(A):
 
 
 def bitwise_not_(A):
-    logger.debug("GEMS_ENFLAME BITWISE_NOT_")
+    logger.debug("GEMS_ENFLAME_GCU400 BITWISE_NOT_")
     numel = A.numel()
     if _use_flat(A, numel):
         if numel > 0:

@@ -272,7 +272,7 @@ _ATEN_AUTOGRAD_LIB.impl(
 
 
 def atanh(A):
-    logger.debug("GEMS_ENFLAME ATANH")
+    logger.debug("GEMS_ENFLAME_GCU400 ATANH")
     # The flat kernel allocates with empty_like and stores back in the input
     # dtype, which only matches ATen for float inputs.  ATen promotes integer
     # inputs to fp32, so leave those to the generic INT_TO_FLOAT pointwise op.
@@ -286,7 +286,7 @@ def atanh(A):
 
 
 def atanh_(A):
-    logger.debug("GEMS_ENFLAME ATANH_")
+    logger.debug("GEMS_ENFLAME_GCU400 ATANH_")
     # ATen rejects in-place atanh on integer/bool inputs (the float result
     # cannot be cast back into the output buffer), matching the generic op.
     if not A.dtype.is_floating_point:

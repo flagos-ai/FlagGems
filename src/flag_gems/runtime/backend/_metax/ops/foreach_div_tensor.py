@@ -28,9 +28,13 @@ a full 128-bit vector load and store for 2-byte dtypes and 2 x 128-bit for fp32,
 which reaches the device's streaming plateau.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 2048
 _NUM_WARPS = 4
@@ -350,6 +354,7 @@ def _launch_fused8(tensors, outputs, sizes, o_ptr, o_val, scalar_flag):
 
 
 def foreach_div_tensor(self, other):
+    logger.debug("GEMS_METAX FOREACH_DIV_TENSOR")
     tensors = list(self) if not isinstance(self, list) else self
     k = len(tensors)
     if k == 0:

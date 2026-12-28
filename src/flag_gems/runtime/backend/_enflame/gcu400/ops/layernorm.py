@@ -23,6 +23,10 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -549,11 +553,22 @@ _LNB_DX_TILE_FEW_ROWS = (1, 2048)
 _LNB_DX_TILE_WIDE = (8, 2048)
 _LNB_DX_TILE_DEFAULT = (4, 1024)
 _LNB_DW_TILE_LARGE_M = (32, 256)
-_LNB_DW_TILE_LARGE_M_F32 = (64, 256)
 _LNB_DW_TILE_DEFAULT = (16, 1024)
 _LNB_FEW_ROWS = 32
 _LNB_WIDE_COLS = 16384
 _LNB_DW_LARGE_M_ROWS = 256
+_LNB_NARROW_COLS = 512
+_LNB_DW_NARROW_COL_CAP = 16
+_LNB_TILE_MAX = 16384
+_LNB_ROW_CAP = 32
+_LNB_DW_ROW_CAP = 512
+
+
+def _lnb_narrow_col(row_width):
+    col = 1
+    while col < row_width:
+        col <<= 1
+    return col
 
 
 def _lnb_dx_tile(num_rows, row_width):
@@ -562,19 +577,25 @@ def _lnb_dx_tile(num_rows, row_width):
         return _LNB_DX_TILE_FEW_ROWS
     if row_width > _LNB_WIDE_COLS:
         return _LNB_DX_TILE_WIDE
+    if row_width <= _LNB_NARROW_COLS:
+        col = _lnb_narrow_col(row_width)
+        # The high-row-count narrow tile (e.g. 512x16) produces NaNs
+        # on the GCU400 weighted dX route. Use the existing bounded
+        # row geometry for every narrow width; dW/dB retain their own tiles.
+        row = min(_LNB_ROW_CAP, 8192 // col)
+        return (max(1, row), col)
     return _LNB_DX_TILE_DEFAULT
 
 
-def _lnb_dw_tile(num_rows, elem_size):
-    """Pick (BLOCK_ROW_SIZE, BLOCK_COL_SIZE) for ``weight_bias_backward_kernel``.
-
-    Long row batches are what pay off once the row loop is long, and the batch
-    that fits scales with the element size: four-byte rows need 64 rows to
-    reach 3.19ms on (32768, 128) where (32, 256) stalls at 5.10ms, while
-    two-byte rows peak at (32, 256) (4.59ms vs 8.62ms for (16, 256)).
-    """
+def _lnb_dw_tile(num_rows, elem_size, row_width):
+    """Pick (BLOCK_ROW_SIZE, BLOCK_COL_SIZE) for ``weight_bias_backward_kernel``."""
+    if row_width <= _LNB_NARROW_COLS:
+        col = _lnb_narrow_col(row_width)
+        col = min(_LNB_DW_NARROW_COL_CAP, col)
+        row = min(_LNB_DW_ROW_CAP, _LNB_TILE_MAX // col)
+        return (max(1, row), col)
     if num_rows >= _LNB_DW_LARGE_M_ROWS:
-        return _LNB_DW_TILE_LARGE_M if elem_size <= 2 else _LNB_DW_TILE_LARGE_M_F32
+        return _LNB_DW_TILE_LARGE_M
     return _LNB_DW_TILE_DEFAULT
 
 
@@ -721,14 +742,20 @@ def weight_bias_backward_kernel(
 
 
 def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
-    logger.debug("GEMS_ENFLAME LAYERNORM_FORWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 LAYERNORM_FORWARD")
+    if input.numel() == 0:
+        from flag_gems.ops.layernorm import layer_norm as generic_forward
+        from flag_gems.utils.reduction_helpers import contiguous_cast
+
+        y, mean, rstd = generic_forward(input, normalized_shape, weight, bias, eps)
+        return y, contiguous_cast(mean, input.dtype), contiguous_cast(rstd, input.dtype)
 
     N = math.prod(normalized_shape)
     M = input.numel() // N
 
-    input = input.contiguous()
-    weight = None if weight is None else weight.contiguous()
-    bias = None if bias is None else bias.contiguous()
+    input = resolve_norm_operand(input).contiguous()
+    weight = None if weight is None else resolve_norm_operand(weight).contiguous()
+    bias = None if bias is None else resolve_norm_operand(bias).contiguous()
     y = torch.empty_like(input)
 
     # NOTE: when the input is half-precision(either float16 or bfloat16)
@@ -892,20 +919,40 @@ def layer_norm_backward(
     bias=None,
     output_mask=None,
 ):
-    logger.debug("GEMS_ENFLAME LAYERNORM_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 LAYERNORM_BACKWARD")
 
-    grad_out = grad_out.contiguous()
-    input = input.contiguous()
-    mean = mean.contiguous()
-    rstd = rstd.contiguous()
-    weight = None if weight is None else weight.contiguous()
-    bias = None if bias is None else bias.contiguous()
+    if output_mask is None:
+        output_mask = (True, weight is not None, bias is not None)
+
+    N = math.prod(normalized_shape)
+    if input.numel() == 0:
+        from flag_gems.ops.layernorm import layer_norm_backward as generic_backward
+
+        return generic_backward(
+            grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
+        )
+
+    tensors = (grad_out, input, mean, rstd, weight, bias)
+    if not all(t is None or t.is_contiguous() for t in tensors) and not any(
+        t is not None and t.is_neg() for t in tensors
+    ):
+        from flag_gems.ops.layernorm import layer_norm_backward as _generic_backward
+
+        return _generic_backward(
+            grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
+        )
+
+    grad_out = dense_norm_operand(grad_out)
+    input = dense_norm_operand(input)
+    mean = dense_norm_operand(mean)
+    rstd = dense_norm_operand(rstd)
+    weight = dense_norm_operand(weight)
+    bias = dense_norm_operand(bias)
 
     # Rows are flattened over every leading axis, not just dim 0: for a
     # multi-axis normalized_shape (e.g. (16,) over (64, 16, 64, 16)) using
     # input.shape[0] as M shrinks M and inflates N, so the kernels then index
     # the [N]-element weight/bias out of bounds and write NaN.
-    N = math.prod(normalized_shape)
     M = input.numel() // N
 
     if output_mask[0]:
@@ -938,7 +985,7 @@ def layer_norm_backward(
     # requested is dropped before returning.
     weight_grad = torch.empty_like(weight) if weight is not None else None
     bias_grad = torch.empty_like(bias) if bias is not None else None
-    block_rows, block_cols = _lnb_dw_tile(M, grad_out.element_size())
+    block_rows, block_cols = _lnb_dw_tile(M, grad_out.element_size(), N)
     grid = (triton.cdiv(N, block_cols), 1, 1)
     with torch_device_fn.device(input.device):
         _lnb_launch_pinned(

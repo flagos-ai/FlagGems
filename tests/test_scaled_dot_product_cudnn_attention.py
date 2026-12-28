@@ -4,6 +4,7 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
+from .conftest import TO_CPU
 
 
 @pytest.mark.scaled_dot_product_cudnn_attention
@@ -178,3 +179,64 @@ def test_scaled_dot_product_cudnn_attention_with_attn_bias(
 
     # Use relaxed tolerance for attention (atol=5e-2 for attention operations)
     utils.gems_assert_close(gems_out, ref_out, dtype, atol=5e-2)
+
+
+@pytest.mark.scaled_dot_product_cudnn_attention
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="the ATen cuDNN attention forward is CUDA-only",
+)
+@pytest.mark.parametrize("is_causal", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_scaled_dot_product_cudnn_attention_logsumexp(dtype, is_causal):
+    """The returned log-sum-exp must use the ATen forward's natural-log base.
+
+    Autograd hands this tensor to _scaled_dot_product_cudnn_attention_backward,
+    whose kernels exponentiate with base e. Returning the Triton forward's
+    log2-base accumulator would rescale every softmax probability and silently
+    corrupt the gradients (issue #11794).
+    """
+    if TO_CPU:
+        pytest.skip(
+            "aten::_scaled_dot_product_cudnn_attention is CUDA-only, "
+            "cannot run in quick-cpu mode"
+        )
+    utils.init_seed(42)
+    batch, num_head, seq_len, head_size = 2, 4, 256, 64
+    q, k, v = (
+        torch.randn(
+            batch, num_head, seq_len, head_size, dtype=dtype, device=flag_gems.device
+        )
+        for _ in range(3)
+    )
+    scale = 1.0 / (head_size**0.5)
+
+    ref_out, ref_lse, *_ = torch.ops.aten._scaled_dot_product_cudnn_attention(
+        q,
+        k,
+        v,
+        None,
+        compute_log_sumexp=True,
+        dropout_p=0.0,
+        is_causal=is_causal,
+        return_debug_mask=False,
+        scale=scale,
+    )
+    (
+        gems_out,
+        gems_lse,
+        *_,
+    ) = flag_gems._scaled_dot_product_cudnn_attention(
+        q,
+        k,
+        v,
+        attn_bias=None,
+        compute_log_sumexp=True,
+        dropout_p=0.0,
+        is_causal=is_causal,
+        return_debug_mask=False,
+        scale=scale,
+    )
+
+    utils.gems_assert_close(gems_out, ref_out, dtype, atol=5e-2)
+    utils.gems_assert_close(gems_lse, ref_lse.squeeze(-1), torch.float32)
