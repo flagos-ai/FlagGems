@@ -126,6 +126,12 @@ def _fmod_impl(A, B, out=None):
         and (_MUSA_FMOD_WIDE_SCALAR or A.numel() == 1)
     ):
         scalar_dtype = torch.float32
+    # Scalar overloads use wrapped-number semantics.  Narrow floating
+    # divisors are rounded to the promoted storage dtype before the kernel
+    # widens them for arithmetic (for example BF16 -0.999 becomes -1.0).
+    scalar_round_dtype = output.dtype if out is not None else result
+    if scalar_round_dtype in (torch.float16, torch.bfloat16):
+        B = torch.tensor(B, dtype=scalar_round_dtype).item()
     scalar, is_bits = scalar_payload(B, scalar_dtype)
     return fmod_func_tensor_scalar(
         A, scalar, kernel_dtype(scalar_dtype), is_bits, out0=output

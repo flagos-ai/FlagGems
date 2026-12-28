@@ -41,6 +41,14 @@ _SKIP_ASCEND_UNSUPPORTED_FMOD = pytest.mark.skipif(
 
 def _scalar_fmod_reference(inp, scalar, *, inplace=False):
     ref = to_reference(inp)
+    if flag_gems.vendor_name == "ascend" and ref.dtype in (
+        torch.float16,
+        torch.bfloat16,
+    ):
+        # Ascend's scalar overload follows wrapped-number semantics. Make the
+        # reference explicit so large-shape device paths cannot retain a wide
+        # Python divisor while the candidate rounds it to storage dtype.
+        return ref_fmod(ref, scalar, scalar_dtype=ref.dtype)
     if (
         flag_gems.vendor_name == "mthreads"
         and ref.device.type == "cpu"

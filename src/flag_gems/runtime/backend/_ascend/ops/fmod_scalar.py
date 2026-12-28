@@ -167,6 +167,12 @@ def _forward(a, b):
     if not x.numel():
         return out
     if dtype.is_floating_point:
+        # Wrapped scalar semantics round the divisor to the promoted storage
+        # dtype before the kernel widens it for FP32 arithmetic.  This is
+        # observable for BF16/FP16 values such as -0.999 and must happen before
+        # _params converts the scalar to its binary32 decomposition.
+        if dtype in (torch.float16, torch.bfloat16):
+            b = torch.tensor(b, dtype=dtype).item()
         args = _params(b)
     else:
         width = torch.iinfo(dtype).bits
