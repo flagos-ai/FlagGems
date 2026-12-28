@@ -451,7 +451,10 @@ def randperm(
 
     if device is None:
         device = torch.device(device_.name)
-    in_range = torch.arange(n, dtype=dtype, device=device)
+    # CANN does not implement int16 output for arange. Generate the index
+    # range in int32 and narrow after sorting when the public dtype is int16.
+    range_dtype = torch.int32 if dtype == torch.int16 else dtype
+    in_range = torch.arange(n, dtype=range_dtype, device=device)
 
     u8max = 2**8
     u16max = 2**16
@@ -489,4 +492,4 @@ def randperm(
     )
     # breakpoint()
     perm_range = sort_by_key(rand_key, in_range, valid_bits)
-    return perm_range
+    return perm_range.to(dtype) if range_dtype != dtype else perm_range
