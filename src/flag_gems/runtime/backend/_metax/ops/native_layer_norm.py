@@ -59,6 +59,14 @@ def native_layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5)
         return _generic_norm(input, normalized_shape, weight, bias, eps)
 
     logger.debug("GEMS_METAX NATIVE_LAYER_NORM C550 FP16 1280")
+    # A contiguous view can still carry a lazy negative bit invisible to Triton.
+    if input.is_neg() or weight.is_neg() or bias.is_neg():
+        from flag_gems.ops.resolve_neg import resolve_neg
+
+        input = resolve_neg(input)
+        weight = resolve_neg(weight)
+        bias = resolve_neg(bias)
+
     x = input.contiguous()
     output = torch.empty_like(x)
     rows = numel // 1280
