@@ -27,7 +27,6 @@ core count when the tensor is large enough to need a persistent loop.
 """
 
 import torch
-import torch_npu  # noqa: F401  (must be imported before triton on Ascend)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl

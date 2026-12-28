@@ -25,6 +25,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.gemm_contract import matrix_contract
 
 logger = logging.getLogger(__name__)
 
@@ -383,6 +384,7 @@ def gemv_mm(a, b, c, M, K):
     return c
 
 
+@matrix_contract(2, out=True, contiguous_out=False)
 def mm_out(a, b, *, out):
     logger.debug("GEMS_MTHREADS MM_OUT")
     # handle non-contiguous inputs if necessary
@@ -3092,6 +3094,7 @@ def mm_large_half(a, b, M, N, K, trans_b, c=None):
     return c
 
 
+@matrix_contract(2)
 def mm(a, b):
     return _mm_impl(a, b)
 

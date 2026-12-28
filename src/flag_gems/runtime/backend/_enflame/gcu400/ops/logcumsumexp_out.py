@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.logcumsumexp import logcumsumexp_out as default_logcumsumexp_out
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
 
@@ -82,6 +83,22 @@ def logcumsumexp_out(inp, dim=1, *, dtype=None, out):
     """GCU400-specific implementation: reshape input to (M, N, K) by dimension, doing blocked prefix log-sum-exp
     along N."""
     logger.debug("GEMS_ENFLAME LOGCUMSUMEXP_OUT")
+    expected_dtype = inp.dtype if dtype is None else dtype
+    if (
+        inp.ndim == 0
+        or inp.numel() == 0
+        or not isinstance(dim, int)
+        or dim < -inp.ndim
+        or dim >= inp.ndim
+        or not expected_dtype.is_floating_point
+        or inp.is_complex()
+        or expected_dtype != inp.dtype
+        or out.dtype != expected_dtype
+        or out.device != inp.device
+        or out.shape != inp.shape
+        or not out.is_contiguous()
+    ):
+        return default_logcumsumexp_out(inp, dim, dtype=dtype, out=out)
     dim = dim % inp.ndim
     shape = inp.shape
     M = 1

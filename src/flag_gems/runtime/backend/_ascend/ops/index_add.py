@@ -258,7 +258,9 @@ def _volume(shape):
     return value
 
 
-def _assert_index_in_bounds(index, upper_bound):
+def _assert_index_in_bounds(index, upper_bound, *, error_type=AssertionError):
+    # Keep index_add's historical error type. index_put requests IndexError.
+    # Neither check may disappear under python -O.
     # Capture cannot synchronize device values back to Python. The suffix kernels
     # mask every index on each execution, including replays with new indices.
     # Keep eager validation before scatter to preserve the input on failure.
@@ -269,9 +271,8 @@ def _assert_index_in_bounds(index, upper_bound):
     if index.device.type == "cpu" or index.numel() <= 2:
         # One small transfer avoids a reduction and two scalar synchronizations.
         values = index.cpu().tolist()
-        assert all(
-            0 <= value < upper_bound for value in values
-        ), "0 <= index < self.size(dim)"
+        if not all(0 <= value < upper_bound for value in values):
+            raise error_type("0 <= index < self.size(dim)")
         return
     with torch_device_fn.device(index.device):
         single_program = index.numel() <= 8192
@@ -289,7 +290,8 @@ def _assert_index_in_bounds(index, upper_bound):
             BLOCK=1024,
             SINGLE_PROGRAM=single_program,
         )
-    assert valid.item() != 0, "0 <= index < self.size(dim)"
+    if valid.item() == 0:
+        raise error_type("0 <= index < self.size(dim)")
 
 
 def _can_use_contiguous_suffix_path(inp, dim, index, src):

@@ -22,9 +22,11 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.ops.layernorm import _launch_fused_layer_norm_backward
+from flag_gems.ops.layernorm import layer_norm_backward as _generic_layer_norm_backward
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.normalization_helpers import resolve_norm_operand
 
 logger = logging.getLogger(__name__)
 
@@ -356,8 +358,8 @@ def layer_norm(
         if isinstance(normalized_shape, int)
         else tuple(normalized_shape)
     )
-    if not normalized_shape or any(size <= 0 for size in normalized_shape):
-        raise ValueError("normalized_shape must contain positive dimensions")
+    if not normalized_shape or any(size < 0 for size in normalized_shape):
+        raise ValueError("normalized_shape must contain nonnegative dimensions")
     if tuple(input.shape[-len(normalized_shape) :]) != normalized_shape:
         raise ValueError("normalized_shape must match the trailing input dimensions")
     if input.device.type != "cuda":
@@ -377,6 +379,11 @@ def layer_norm(
         ):
             raise ValueError("affine dtype must match input or be FP32 for half input")
     width = math.prod(normalized_shape)
+    if width == 0:
+        from flag_gems.ops.layernorm import layer_norm as generic_forward
+
+        return generic_forward(input, normalized_shape, weight, bias, eps)
+
     rows = input.numel() // width
     output = torch.empty(input.shape, dtype=input.dtype, device=input.device)
     # ATen keeps mean/rstd in the accumulation dtype (float32 for fp16/bfloat16),
@@ -387,6 +394,9 @@ def layer_norm(
     rstd = torch.empty_like(mean)
     if rows == 0:
         return output, mean, rstd
+    input = resolve_norm_operand(input)
+    weight = resolve_norm_operand(weight)
+    bias = resolve_norm_operand(bias)
     if width > 65536:
         # The existing streaming kernel covers normalized widths beyond one tile.
         input = input.contiguous()
@@ -469,11 +479,18 @@ def layer_norm_backward(
 ):
     logger.debug("GEMS_METAX LAYERNORM_BACKWARD")
 
-    grad_out = grad_out.contiguous()
-    input = input.contiguous()
-    mean = mean.contiguous()
-    rstd = rstd.contiguous()
-    weight = None if weight is None else weight.contiguous()
+    # native_layer_norm keeps FP64 statistics; the MetaX kernels below
+    # accumulate in FP32. Dispatch before materializing any input copies.
+    if input.dtype == torch.float64 or input.numel() == 0:
+        return _generic_layer_norm_backward(
+            grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
+        )
+
+    grad_out = resolve_norm_operand(grad_out).contiguous()
+    input = resolve_norm_operand(input).contiguous()
+    mean = resolve_norm_operand(mean).contiguous()
+    rstd = resolve_norm_operand(rstd).contiguous()
+    weight = None if weight is None else resolve_norm_operand(weight).contiguous()
     bias = None if bias is None else bias.contiguous()
 
     N = math.prod(normalized_shape)

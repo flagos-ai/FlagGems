@@ -21,17 +21,14 @@
 保留非连续/非对齐布局、特殊值、编译缓存与当前stream，须独立完成本算子评测。
 """
 
-import torch
 import triton
 import triton.language as tl
 
-try:  # cheapest faithful current-stream query on this target
-    import torch_npu
+from flag_gems.runtime import torch_device_fn
 
-    _RAW_STREAM = getattr(torch_npu._C, "_npu_getCurrentRawStreamNoWait", None)
-except Exception:  # pragma: no cover
-    torch_npu = None
-    _RAW_STREAM = None
+from .. import native_runtime
+
+_RAW_STREAM = native_runtime.get_raw_stream_no_wait()
 
 _TILE_MAX = 32768  # largest tile this backend compiles for both dtypes
 _TILE_MIN = 1024
@@ -203,7 +200,7 @@ def _resolve_stream(device):
     getter = None
     if _RAW_STREAM is not None:
         try:
-            want = int(torch.npu.current_stream().npu_stream)
+            want = int(torch_device_fn.current_stream().npu_stream)
             if int(_RAW_STREAM(device)) == want:
                 getter = lambda: _RAW_STREAM(device)
         except Exception:
@@ -218,7 +215,7 @@ def _resolve_stream(device):
         except Exception:  # pragma: no cover - last resort
 
             def getter():
-                return torch.npu.current_stream().npu_stream
+                return torch_device_fn.current_stream().npu_stream
 
     _STREAM_GETTERS[device] = getter
     return getter
@@ -230,7 +227,7 @@ def _core_grid(device):
     if grid is None:
         grid = _CORE_GRID
         try:
-            props = torch.npu.get_device_properties(device)
+            props = torch_device_fn.get_device_properties(device)
             grid = int(getattr(props, "vector_core_num", _CORE_GRID)) or _CORE_GRID
         except Exception:
             pass
@@ -247,7 +244,7 @@ def _grid_cap(device, nbytes):
     """
     cap = _GRID_CAP
     try:
-        props = torch.npu.get_device_properties(device)
+        props = torch_device_fn.get_device_properties(device)
         l2 = int(getattr(props, "L2_cache_size", 0))
     except Exception:
         l2 = 0

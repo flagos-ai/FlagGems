@@ -17,6 +17,7 @@
 """Accuracy tests for ``aten::convolution``."""
 
 import math
+import sys
 
 import pytest
 import torch
@@ -300,6 +301,32 @@ def test_convolution_spatial_rank(nd):
     res = _conv(inp, weight, bias, padding=(1,) * nd)
     ref = _ref_conv(inp, weight, bias, padding=(1,) * nd)
     utils.gems_assert_close(res, ref, torch.float32, reduce_dim=3 * 3**nd)
+
+
+@pytest.mark.convolution
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend launch limit")
+@pytest.mark.parametrize("shape", [(1, 1, 2176, 4096), (1, 8, 1088, 1024)])
+def test_convolution_ascend_large_grid(shape):
+    # Both logical grids have 69,632 tiles: (69632, 1, 1) and (8704, 1, 8).
+    # A depthwise identity checks every output, including the final partial wave.
+    groups = shape[1]
+    inp = _t(shape, dtype=torch.float16)
+    weight = torch.ones((groups, 1, 1, 1), device=DEVICE, dtype=inp.dtype)
+    res = _conv(inp, weight, groups=groups)
+    utils.gems_assert_equal(res, utils.to_reference(inp))
+
+
+@pytest.mark.convolution
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend launch limit")
+def test_convolution_ascend_grouped_channel_tiles(monkeypatch):
+    # Force splits across both channel and group boundaries on a small 3-D case.
+    backend = sys.modules[flag_gems.convolution.__module__]
+    monkeypatch.setattr(backend, "_MAX_TILES_PER_LAUNCH", 64)
+    inp = _t((1, 2, 3, 17, 43), dtype=torch.bfloat16)
+    weight = _t((66, 1, 1, 1, 1), dtype=inp.dtype, seed=1)
+    res = _conv(inp, weight, groups=2)
+    ref = _ref_conv(inp, weight, groups=2)
+    utils.gems_assert_close(res, ref, inp.dtype)
 
 
 @pytest.mark.convolution
