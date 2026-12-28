@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import numpy as np
 import pytest
 import torch
 
@@ -21,6 +22,7 @@ from . import accuracy_utils as utils
 from . import conftest as cfg
 
 from flag_gems.ops.arange import (  # isort: skip  # noqa: flag_gems_dispatch
+    arange as generic_arange,
     arange_start as generic_arange_start,
 )
 
@@ -104,6 +106,24 @@ def test_arange_scalar_conversion_and_length(start, end, step, dtype):
 
 @pytest.mark.arange
 @pytest.mark.skipif(
+    flag_gems.arange is not generic_arange
+    or flag_gems.arange_start is not generic_arange_start,
+    reason="checks the generic arange",
+)
+def test_arange_numpy_integer():
+    """ATen takes a NumPy integer as an integer scalar: for the dtype and for the exact length."""
+    utils.gems_assert_equal(flag_gems.arange(np.int64(3)), torch.arange(np.int64(3)))
+    start, end = np.int64(2**53 + 1), np.int64(2**53 + 2)
+    actual = flag_gems.arange_start(
+        start, end, np.int64(1), dtype=torch.int64, device=flag_gems.device
+    )
+    utils.gems_assert_equal(
+        actual, torch.arange(start, end, np.int64(1), dtype=torch.int64)
+    )
+
+
+@pytest.mark.arange
+@pytest.mark.skipif(
     flag_gems.arange_start is not generic_arange_start,
     reason="checks the generic arange",
 )
@@ -179,5 +199,6 @@ def test_arange_int64_length_under_both_rules(monkeypatch):
     monkeypatch.setitem(module, "_INT64_FRACTIONAL_LENGTH_IN_DOUBLE", True)
     assert length(0.1, 5.9, 1.0) == 6
     assert length(-2.5, 2.5, 1.0) == 5
+    assert length(np.int64(2**53 + 1), np.int64(2**53 + 2), np.int64(1)) == 1
     assert length(0, 3, 0.5) == 6
     assert length(0.0, 1e19, 1e18) == 10

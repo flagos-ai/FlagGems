@@ -14,6 +14,7 @@
 
 import logging
 import math
+import numbers
 import struct
 
 import torch
@@ -28,18 +29,24 @@ from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
+# ATen takes a Python or a NumPy integer as an integer Scalar.
+_INTEGER_TYPES = (numbers.Integral, torch.SymInt)
+
 # pytorch/pytorch#185812, in every release from 2.14 on, takes the length of an int64
 # range in double whenever a bound is not an integer scalar. Before it ATen cut the three
 # bounds off to int64 first. The installed torch decides; it decides for the backends
 # that share this function as well.
-_INT64_FRACTIONAL_LENGTH_IN_DOUBLE = parse_version(torch.__version__) >= parse_version(
-    "2.14"
-)
+_INT64_FRACTIONAL_LENGTH_IN_DOUBLE = parse_version(torch.__version__).release >= (2, 14)
+
+
+def _is_integer(value):
+    # ATen takes a Python or a NumPy integer as an integer Scalar.
+    return type(value) is int or isinstance(value, _INTEGER_TYPES)
 
 
 def _prepare_arange_args(start, end, step, dtype):
-    integer_args = all(isinstance(v, (int, torch.SymInt)) for v in (start, end, step))
     if dtype is None:
+        integer_args = all(_is_integer(v) for v in (start, end, step))
         dtype = torch.int64 if integer_args else torch.get_default_dtype()
     if dtype not in (
         torch.uint8,
@@ -64,12 +71,13 @@ def _prepare_arange_args(start, end, step, dtype):
     # when start, end and step are all integer scalars (a bool is not one), and
     # every other length in double, even when the Scalar values are integers.
     # Before torch 2.14 it took the length of every int64 range that way. A
-    # fractional bound is cut off only where ATen forms the values.
+    # fractional bound is cut off only where ATen forms the values. Three
+    # Python integers are the common case and are told without the rest.
     integer_length = dtype == torch.int64 and (
         not _INT64_FRACTIONAL_LENGTH_IN_DOUBLE
+        or all(type(v) is int for v in (start, end, step))
         or not any(
-            isinstance(v, bool) or not isinstance(v, (int, torch.SymInt))
-            for v in (start, end, step)
+            isinstance(v, bool) or not _is_integer(v) for v in (start, end, step)
         )
     )
     if integer_length:
