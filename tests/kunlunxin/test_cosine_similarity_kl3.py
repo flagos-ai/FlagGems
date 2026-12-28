@@ -165,7 +165,7 @@ def test_cosine_similarity_kl3_empty_reduction(shape, dim, expected):
     ref = torch.cosine_similarity(x.cpu(), x.cpu(), dim=dim)
     assert out.shape == expected == ref.shape
     assert out.dtype == x.dtype
-    assert torch.equal(out.cpu(), ref)
+    utils.gems_assert_equal(out, ref)
 
 
 @pytest.mark.cosine_similarity
@@ -187,4 +187,4 @@ def test_cosine_similarity_kl3_scalar(dim):
     out = flag_gems.cosine_similarity(x, y, dim=dim)
     ref = torch.cosine_similarity(x.cpu(), y.cpu(), dim=dim)
     assert out.shape == ref.shape == torch.Size([])
-    assert torch.allclose(out.cpu(), ref)
+    utils.gems_assert_close(out, ref, torch.float32, reduce_dim=1)
