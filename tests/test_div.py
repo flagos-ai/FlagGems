@@ -51,7 +51,14 @@ def test_ascend_fp16_floor_tensor_contract(shape):
     flag_gems.vendor_name != "ascend",
     reason="Regress the Ascend FP16 tensor floor-division lowering",
 )
-def test_ascend_fp16_floor_tensor_strided_broadcast():
+@pytest.mark.parametrize(
+    "functional,inplace",
+    [
+        (flag_gems.div_mode, flag_gems.div_mode_),
+        (flag_gems.div_tensor_mode, flag_gems.div_tensor_mode_),
+    ],
+)
+def test_ascend_fp16_floor_tensor_strided_broadcast(functional, inplace):
     eps = 2.0**-24
     a = torch.tensor(
         [
@@ -72,9 +79,9 @@ def test_ascend_fp16_floor_tensor_strided_broadcast():
     expected = torch.div(a.T.double(), b.double(), rounding_mode="floor").half()
     x, y = a.to(flag_gems.device).T, b.to(flag_gems.device)
     assert not x.is_contiguous()
-    for op in (flag_gems.div_mode, flag_gems.div_mode_):
+    for op in (functional, inplace):
         result = op(x, y, rounding_mode="floor")
-        assert (result is x) == (op is flag_gems.div_mode_)
+        assert (result is x) == (op is inplace)
         utils.gems_assert_equal(result, expected, equal_nan=True)
         # Equality by value accepts +0.0 for -0.0. Check the sign separately.
         zero = expected == 0

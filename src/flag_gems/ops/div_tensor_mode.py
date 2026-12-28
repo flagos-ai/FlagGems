@@ -89,6 +89,10 @@ def _npu_round(a, b, mode):
     if a.device.type != "npu":
         return None
     dtype = torch.result_type(a, b)
+    # Let div.py handle FP16 tensor rounding before any casts. It preserves
+    # floor's signed zeros and infinities and handles zero-dimensional FP64.
+    if isinstance(b, torch.Tensor) and dtype == torch.float16:
+        return None
     if dtype in (torch.float16, torch.bfloat16, torch.float32):
         # Limit temporary storage and keep each Ascend launch below 65536 programs.
         tensor = isinstance(b, torch.Tensor)
