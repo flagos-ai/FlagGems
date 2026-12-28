@@ -70,9 +70,13 @@ def ceil_masked_kernel(x_ptr, y_ptr, numel, BLOCK: tl.constexpr):
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")], config=config_)
 @triton.jit
 def ceil_func(x):
-    x_fp32 = x.to(tl.float32)
-    r = (x_fp32 + 12582912.0) - 12582912.0
-    return tl.where(x_fp32 > r, r + 1.0, r).to(x.dtype)
+    # An integer is its own ceil.
+    if x.dtype.is_floating():
+        x_fp32 = x.to(tl.float32)
+        r = (x_fp32 + 12582912.0) - 12582912.0
+        return tl.where(x_fp32 > r, r + 1.0, r).to(x.dtype)
+    else:
+        return x
 
 
 # bf16 keeps the libdevice tl.ceil path: on this backend the bf16 extern ceil

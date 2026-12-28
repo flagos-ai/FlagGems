@@ -25,7 +25,11 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def floor_func(x):
-    return tl.floor(x.to(tl.float32)).to(x.dtype)
+    # An integer is its own floor.
+    if x.dtype.is_floating():
+        return tl.floor(x.to(tl.float32)).to(x.dtype)
+    else:
+        return x
 
 
 def floor(A):

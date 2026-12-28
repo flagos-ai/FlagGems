@@ -54,7 +54,11 @@ def ceil_kernel(
         offsets = off + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_elements
         x = tl.load(X_ptr + offsets, mask=mask)
-        result = tl.ceil(x.to(tl.float32)).to(x.dtype)
+        # An integer is its own ceil.
+        if x.dtype.is_floating():
+            result = tl.ceil(x.to(tl.float32)).to(x.dtype)
+        else:
+            result = x
         tl.store(OUT_ptr + offsets, result, mask=mask)
 
 

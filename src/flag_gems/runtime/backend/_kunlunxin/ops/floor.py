@@ -31,10 +31,14 @@ config_ = CodeGenConfig(
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")], config=config_)
 @triton.jit
 def floor_func(x):
-    x_fp32 = x.to(tl.float32)
-    r = (x_fp32 + 12582912.0) - 12582912.0
-    d = tl.minimum(tl.maximum((r - x_fp32) * 1e38, 0.0), 1.0)
-    return (r - d).to(x.dtype)
+    # An integer is its own floor.
+    if x.dtype.is_floating():
+        x_fp32 = x.to(tl.float32)
+        r = (x_fp32 + 12582912.0) - 12582912.0
+        d = tl.minimum(tl.maximum((r - x_fp32) * 1e38, 0.0), 1.0)
+        return (r - d).to(x.dtype)
+    else:
+        return x
 
 
 def _floor_impl(A, out=None):
