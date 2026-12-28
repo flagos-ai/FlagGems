@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import numbers
+
 import numpy as np
 import pytest
 import torch
@@ -35,6 +37,50 @@ else:
 
 # The rule the generic arange took when it was imported, which is the one of the installed torch.
 NEW_RULE = generic_arange_start.__globals__["_INT64_FRACTIONAL_LENGTH_IN_DOUBLE"]
+
+
+@pytest.mark.arange
+@pytest.mark.skipif(
+    flag_gems.arange_start is not generic_arange_start,
+    reason="checks the generic arange",
+)
+@pytest.mark.parametrize(
+    "dtype", [None, torch.int32, torch.float32] + ([torch.int64] if NEW_RULE else [])
+)
+def test_arange_start_with_a_length_beyond_every_range(dtype):
+    """The length of this range is infinite in double: ATen reports it as an overflow of the size."""
+    with pytest.raises(RuntimeError, match="invalid size, possible overflow"):
+        flag_gems.arange_start(-1e308, 1e308, 1.0, dtype=dtype, device=flag_gems.device)
+
+
+@pytest.mark.arange
+@pytest.mark.skipif(
+    flag_gems.arange_start is not generic_arange_start,
+    reason="checks the generic arange",
+)
+def test_arange_subclass_of_int_is_an_integer_scalar_and_a_registered_class_is_not():
+    """ATen takes an instance of a subclass of int as an integer Scalar. A class that only
+    registers itself with numbers.Integral is rejected by it."""
+
+    class Subclass(int):
+        pass
+
+    class Registered:
+        def __init__(self, value):
+            self.value = value
+
+        def __index__(self):
+            return self.value
+
+    numbers.Integral.register(Registered)
+    actual = flag_gems.arange_start(Subclass(3), Subclass(7), device=flag_gems.device)
+    assert actual.dtype == torch.int64
+    utils.gems_assert_equal(actual, torch.arange(3, 7))
+    actual = flag_gems.arange_start(
+        Registered(3), Registered(7), device=flag_gems.device
+    )
+    assert actual.dtype == torch.get_default_dtype()
+    utils.gems_assert_equal(actual, torch.arange(3.0, 7.0))
 
 
 @pytest.mark.arange

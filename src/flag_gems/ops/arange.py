@@ -14,9 +14,9 @@
 
 import logging
 import math
-import numbers
 import struct
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -29,8 +29,9 @@ from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
-# ATen takes a Python or a NumPy integer as an integer Scalar.
-_INTEGER_TYPES = (numbers.Integral, torch.SymInt)
+# ATen takes an instance of int, of a NumPy integer or of torch.SymInt as an integer Scalar, and
+# no other object. A class that only registers itself with numbers.Integral is rejected by it.
+_INTEGER_TYPES = (int, np.integer, torch.SymInt)
 
 # pytorch/pytorch#185812, in every release from 2.14 on, takes the length of an int64
 # range in double whenever a bound is not an integer scalar. Before it ATen cut the three
@@ -41,8 +42,7 @@ _INT64_FRACTIONAL_LENGTH_IN_DOUBLE = parse_version(torch.__version__).release >=
 
 
 def _is_integer(value):
-    # ATen takes a Python or a NumPy integer as an integer Scalar.
-    return type(value) is int or isinstance(value, _INTEGER_TYPES)
+    return isinstance(value, _INTEGER_TYPES)
 
 
 def _prepare_arange_args(start, end, step, dtype):
@@ -87,7 +87,10 @@ def _prepare_arange_args(start, end, step, dtype):
             raise RuntimeError("step must be nonzero")
         size = (end - start + step - ((step > 0) - (step < 0))) // step
     else:
-        size = math.ceil((dend - dstart) / dstep)
+        length = (dend - dstart) / dstep
+        if not math.isfinite(length):
+            raise RuntimeError("invalid size, possible overflow")
+        size = math.ceil(length)
     if dtype.is_floating_point:
         # Keep the expression floating even when the Python Scalars were ints.
         # Otherwise a short range crossing INT32_MAX can wrap before the store.
