@@ -83,16 +83,17 @@ def gated_adaptive_layer_norm(x, update, gate, shift, scale, eps=1e-6):
     """
     logger.debug("GEMS GATED_ADAPTIVE_LAYER_NORM")
     tensors = x, update, gate, shift, scale
+    shape, device = x.shape, x.device
     if not (
-        x.ndim == 3
-        and x.shape == update.shape
+        len(shape) == 3
+        and shape == update.shape
         and x.is_contiguous()
         and update.is_contiguous()
-        and 0 < x.shape[-1] <= 4096
-        and x.device.type != "cpu"
-        and all(t.dtype == torch.float16 and t.device == x.device for t in tensors)
+        and 0 < shape[-1] <= 4096
+        and device.type != "cpu"
+        and all(t.dtype == torch.float16 and t.device == device for t in tensors)
         and all(
-            t.shape == (x.size(0), x.size(-1)) and t.stride(-1) == 1
+            t.shape == (shape[0], shape[2]) and t.stride(-1) == 1
             for t in (gate, shift, scale)
         )
     ):
@@ -101,11 +102,15 @@ def gated_adaptive_layer_norm(x, update, gate, shift, scale, eps=1e-6):
         raise RuntimeError("gated_adaptive_layer_norm supports inference only")
     if not isinstance(eps, (float, int)) or eps <= 0 or not math.isfinite(eps):
         raise ValueError("eps must be a finite positive scalar")
-    b, t, d = x.shape
+    if any(v.is_neg() for v in tensors):
+        from flag_gems.ops.resolve_neg import resolve_neg
+
+        x, update, gate, shift, scale = map(resolve_neg, tensors)
+    b, t, d = shape
     residual = torch.empty_like(x)
     norm = torch.empty_like(x, dtype=torch.float32)
     if x.numel():
-        with torch_device_fn.device(x.device):
+        with torch_device_fn.device(device):
             _gated_adaptive_layer_norm[(b * t,)](
                 x,
                 update,

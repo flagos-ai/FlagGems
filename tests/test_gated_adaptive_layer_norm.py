@@ -56,6 +56,32 @@ def test_gated_adaptive_layer_norm_rounds_product(width):
 
 
 @pytest.mark.gated_adaptive_layer_norm
+@pytest.mark.parametrize("operand", ["x", "update", "gate", "shift", "scale"])
+def test_gated_adaptive_layer_norm_neg_view(operand):
+    x = torch.randn(2, 3, 64, dtype=torch.float16)
+    update = torch.randn_like(x)
+    packed = torch.randn(2, 192, dtype=torch.float16)
+    gate, shift, scale = packed.chunk(3, -1)
+    expected = x + update * gate[:, None]
+    normalized = torch.nn.functional.layer_norm(expected.float(), (64,), eps=1e-6)
+    reference = normalized * (1 + scale[:, None]) + shift[:, None]
+
+    # Only one view carries the sign bit. Keep the original packed row stride.
+    device = flag_gems.device
+    args = dict(x=x.to(device), update=update.to(device))
+    args.update(zip(("gate", "shift", "scale"), packed.to(device).chunk(3, -1)))
+    if operand in ("x", "update"):
+        args[operand] = (-args[operand])._neg_view()
+    else:
+        i = ("gate", "shift", "scale").index(operand)
+        args[operand] = (-packed).to(device).chunk(3, -1)[i]._neg_view()
+    assert args[operand].is_neg()
+    residual, norm = flag_gems.gated_adaptive_layer_norm(**args)
+    torch.testing.assert_close(residual.cpu(), expected, atol=0, rtol=0)
+    torch.testing.assert_close(norm.cpu(), reference, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.gated_adaptive_layer_norm
 def test_gated_adaptive_layer_norm_invalid_inputs():
     x = torch.empty(2, 3, 64, device=flag_gems.device, dtype=torch.float16)
     p = x[:, 0]
