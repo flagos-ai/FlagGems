@@ -19,6 +19,7 @@ import struct
 import torch
 import triton
 import triton.language as tl
+from packaging.version import parse as parse_version
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -26,6 +27,14 @@ from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
+
+# pytorch/pytorch#185812, in every release from 2.14 on, takes the length of an int64
+# range in double whenever a bound is not an integer scalar. Before it ATen cut the three
+# bounds off to int64 first. The installed torch decides; it decides for the backends
+# that share this function as well.
+_INT64_FRACTIONAL_LENGTH_IN_DOUBLE = parse_version(torch.__version__) >= parse_version(
+    "2.14"
+)
 
 
 def _prepare_arange_args(start, end, step, dtype):
@@ -54,10 +63,14 @@ def _prepare_arange_args(start, end, step, dtype):
     # RangeUtils.h takes the length of an int64 range in int64 arithmetic only
     # when start, end and step are all integer scalars (a bool is not one), and
     # every other length in double, even when the Scalar values are integers.
-    # A fractional bound is cut off only where ATen forms the values.
-    integer_length = dtype == torch.int64 and not any(
-        isinstance(v, bool) or not isinstance(v, (int, torch.SymInt))
-        for v in (start, end, step)
+    # Before torch 2.14 it took the length of every int64 range that way. A
+    # fractional bound is cut off only where ATen forms the values.
+    integer_length = dtype == torch.int64 and (
+        not _INT64_FRACTIONAL_LENGTH_IN_DOUBLE
+        or not any(
+            isinstance(v, bool) or not isinstance(v, (int, torch.SymInt))
+            for v in (start, end, step)
+        )
     )
     if integer_length:
         start, end, step = int(start), int(end), int(step)

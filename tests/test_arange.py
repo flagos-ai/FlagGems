@@ -107,13 +107,10 @@ def test_arange_scalar_conversion_and_length(start, end, step, dtype):
     flag_gems.arange_start is not generic_arange_start,
     reason="checks the generic arange",
 )
-@pytest.mark.parametrize(
-    "start,end,step",
-    [(0.1, 5.9, 1.0), (-2.5, 2.5, 1.0), (0.0, 1e19, 1e18)],
-)
+@pytest.mark.parametrize("start,end,step", [(0.1, 5.9, 1.0), (-2.5, 2.5, 1.0)])
 def test_arange_int64_with_fractional_bounds(start, end, step):
-    # ATen takes the length from the fractional bounds and cuts start and step
-    # off only to form the values.
+    # The length is the one torch.arange gives. It changed in torch 2.14: ATen
+    # takes it from the fractional bounds there and cut them off to int64 before.
     expected = torch.arange(start, end, step, dtype=torch.int64)
     actual = flag_gems.arange_start(
         start, end, step, dtype=torch.int64, device=flag_gems.device
@@ -126,12 +123,61 @@ def test_arange_int64_with_fractional_bounds(start, end, step):
     flag_gems.arange_start is not generic_arange_start,
     reason="checks the generic arange",
 )
+def test_arange_int64_with_an_end_beyond_int64():
+    """Before torch 2.14 the end is cut off to int64; since then it is not converted."""
+    if flag_gems.torch_ge("2.14"):
+        expected = torch.arange(0.0, 1e19, 1e18, dtype=torch.int64)
+        actual = flag_gems.arange_start(
+            0.0, 1e19, 1e18, dtype=torch.int64, device=flag_gems.device
+        )
+        utils.gems_assert_equal(actual, expected)
+    else:
+        with pytest.raises(RuntimeError, match="cannot be converted to int64"):
+            flag_gems.arange_start(
+                0.0, 1e19, 1e18, dtype=torch.int64, device=flag_gems.device
+            )
+
+
+@pytest.mark.arange
+@pytest.mark.skipif(
+    flag_gems.arange_start is not generic_arange_start,
+    reason="checks the generic arange",
+)
 def test_arange_int64_with_a_step_cut_off_to_zero():
-    """A step that cuts off to zero still gives the int64 range its length."""
-    # torch.arange dies with SIGFPE for this range on the CPU of some versions,
-    # so the values ATen forms, the start next to the cut-off step, are written
-    # out.
-    actual = flag_gems.arange_start(
-        0, 3, 0.5, dtype=torch.int64, device=flag_gems.device
-    )
-    utils.gems_assert_equal(actual, torch.zeros(6, dtype=torch.int64))
+    """Since torch 2.14 a step that cuts off to zero gives its range a length."""
+    if flag_gems.torch_ge("2.14"):
+        # torch.arange dies with SIGFPE for this range on the CPU of some versions,
+        # so the values ATen forms, the start next to the cut-off step, are written
+        # out.
+        actual = flag_gems.arange_start(
+            0, 3, 0.5, dtype=torch.int64, device=flag_gems.device
+        )
+        utils.gems_assert_equal(actual, torch.zeros(6, dtype=torch.int64))
+    else:
+        with pytest.raises(RuntimeError, match="step must be nonzero"):
+            flag_gems.arange_start(
+                0, 3, 0.5, dtype=torch.int64, device=flag_gems.device
+            )
+
+
+@pytest.mark.arange
+def test_arange_int64_length_under_both_rules(monkeypatch):
+    """The length of an int64 range with fractional bounds, as each torch takes it."""
+    module = generic_arange_start.__globals__
+    prepare = module["_prepare_arange_args"]
+
+    def length(start, end, step):
+        return prepare(start, end, step, torch.int64)[3]
+
+    monkeypatch.setitem(module, "_INT64_FRACTIONAL_LENGTH_IN_DOUBLE", False)
+    assert length(0.1, 5.9, 1.0) == 5
+    assert length(-2.5, 2.5, 1.0) == 4
+    with pytest.raises(RuntimeError, match="step must be nonzero"):
+        length(0, 3, 0.5)
+    with pytest.raises(RuntimeError, match="cannot be converted to int64"):
+        length(0.0, 1e19, 1e18)
+    monkeypatch.setitem(module, "_INT64_FRACTIONAL_LENGTH_IN_DOUBLE", True)
+    assert length(0.1, 5.9, 1.0) == 6
+    assert length(-2.5, 2.5, 1.0) == 5
+    assert length(0, 3, 0.5) == 6
+    assert length(0.0, 1e19, 1e18) == 10
