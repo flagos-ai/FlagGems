@@ -491,6 +491,7 @@ from .multi_margin_loss import (
     multi_margin_loss_backward_out,
 )
 from .multinomial import multinomial
+from .multiply import multiply
 from .mv import mv
 from .nan_to_num_ import nan_to_num_
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
@@ -1185,6 +1186,7 @@ __all__ = [
     "multi_margin_loss_backward",
     "multi_margin_loss_backward_out",
     "multinomial",
+    "multiply",
     "mv",
     "nan_to_num_",
     "nanmedian",
