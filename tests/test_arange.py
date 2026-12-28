@@ -267,3 +267,31 @@ def test_arange_int64_length_under_both_rules(monkeypatch):
     assert length(np.int64(2**53 + 1), np.int64(2**53 + 2), np.int64(1)) == 1
     assert length(0, 3, 0.5) == 6
     assert length(0.0, 1e19, 1e18) == 10
+
+
+@pytest.mark.arange
+@pytest.mark.skipif(
+    flag_gems.arange_start is not generic_arange_start,
+    reason="checks the generic arange",
+)
+@pytest.mark.parametrize(
+    "version,length_in_double",
+    [
+        ("2.10.0+aarch64", False),
+        ("2.13.0", False),
+        ("2.13.0.dev20260620+cu130", False),
+        ("2.13.1+cu130", False),
+        ("2.14.0.dev20260710+cu130", False),
+        ("2.14.0.dev20260711+cu130", True),
+        ("2.14.0rc1+cu130", True),
+        ("2.14.0+cu130", True),
+        ("2.14.1", True),
+        ("2.15.0.dev20260901+cu130", True),
+        ("2.16.0+cu132", True),
+    ],
+)
+def test_arange_int64_length_rule_of_a_version(version, length_in_double):
+    """ATen takes the length in double from the nightlies of 2026-07-11 on and from the releases from
+    2.14 on: a nightly of the 2.14 cycle from before the change does not have it."""
+    rule = generic_arange_start.__globals__["_int64_length_in_double"]
+    assert rule(version) is length_in_double

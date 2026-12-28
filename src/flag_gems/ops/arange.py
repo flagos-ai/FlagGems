@@ -14,6 +14,7 @@
 
 import logging
 import math
+import re
 import struct
 
 import numpy as np
@@ -33,12 +34,27 @@ logger = logging.getLogger(__name__)
 # no other object. A class that only registers itself with numbers.Integral is rejected by it.
 _INTEGER_TYPES = (int, np.integer, torch.SymInt)
 
-# pytorch/pytorch#185812, in every release from 2.14 on, takes the length of an int64
-# range in double whenever a bound is not an integer scalar. Before it ATen cut the three
-# bounds off to int64 first. The installed torch decides, by its release number: a release
-# candidate counts as 2.14, and so does a nightly of that cycle from before the change.
-# It decides for the backends that share this function as well.
-_INT64_FRACTIONAL_LENGTH_IN_DOUBLE = parse_version(torch.__version__).release >= (2, 14)
+# pytorch/pytorch#185812, merged on 2026-07-10, takes the length of an int64
+# range in double whenever a bound is not an integer scalar. Before it ATen cut
+# the three bounds off to int64 first. It is in every release from 2.14 on and
+# in none before, and in the nightlies of the 2.14 cycle from 20260711 on. The
+# installed torch decides, by its version. A build from a checkout of that cycle
+# has no date in its version and gets the rule of the release. It decides for
+# the backends that share this function as well.
+_NIGHTLY_DATE = re.compile(r"\.dev(\d{8})")
+
+
+def _int64_length_in_double(version):
+    parsed = parse_version(version)
+    if parsed.release >= (2, 15):
+        return True
+    if parsed.release < (2, 14):
+        return False
+    nightly = _NIGHTLY_DATE.search(version)
+    return nightly is None or int(nightly.group(1)) >= 20260711
+
+
+_INT64_FRACTIONAL_LENGTH_IN_DOUBLE = _int64_length_in_double(torch.__version__)
 
 
 def _is_integer(value):
