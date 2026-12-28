@@ -149,6 +149,7 @@ from .column_stack_out import column_stack_out
 from .concat import concat
 from .concatenate import concatenate
 from .conv2d import conv2d
+from .conv_depthwise3d import conv_depthwise3d
 from .conv_tbc import conv_tbc, conv_tbc_out
 from .conv_transpose3d import conv_transpose3d
 from .convolution import convolution
@@ -373,6 +374,7 @@ from .hardswish import hardswish
 from .hardswish_ import hardswish_
 from .hardswish_out import hardswish_out
 from .hardtanh import hardtanh
+from .hardtanh_ import hardtanh_
 from .hardtanh_backward import hardtanh_backward
 from .hardtanh_out import hardtanh_out
 from .hinge_embedding_loss import hinge_embedding_loss
@@ -847,6 +849,7 @@ __all__ = [
     "concat",
     "concatenate",
     "conv2d",
+    "conv_depthwise3d",
     "conv_tbc",
     "conv_tbc_out",
     "conv_transpose3d",
@@ -1062,6 +1065,7 @@ __all__ = [
     "hardswish_",
     "hardswish_out",
     "hardtanh",
+    "hardtanh_",
     "hardtanh_backward",
     "hardtanh_out",
     "hinge_embedding_loss",
@@ -1439,3 +1443,9 @@ if native_runtime.get_torch_npu() is not None:
 else:
     for _name in ("rrelu_with_noise", "rrelu_with_noise_"):
         __all__.remove(_name)
+
+# Give the light-weight streaming pointwise kernels a wider tile than the
+# shared Ascend default (512); heavy kernels keep the conservative default.
+from ._wide_pointwise import apply as _apply_wide_pointwise  # noqa: E402
+
+_apply_wide_pointwise()
