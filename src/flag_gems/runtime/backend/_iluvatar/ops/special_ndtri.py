@@ -15,9 +15,18 @@ from triton.language.extra import libdevice as tld
 logger = logging.getLogger(__name__)
 
 _MAX_DIMS = 8
-_BLOCK = 1024
-_BLOCK_LARGE = 4096
-_WARPS = 4
+_LANE_BYTES = 8
+_WARP = 64
+_MAX_WARPS = 16
+
+
+def _launch_shape(n, elem_size):
+    """Tile width and warp count sized from a fixed bytes-per-lane budget."""
+    lane_group = _WARP * max(1, _LANE_BYTES // elem_size)
+    block = lane_group * _MAX_WARPS
+    while block > n and block > lane_group:
+        block //= 2
+    return block, max(1, block // lane_group)
 
 
 @triton.jit
@@ -70,11 +79,12 @@ def _ndtri_scalar(p, DTYPE: tl.constexpr, FAST_LOG: tl.constexpr):
     # Single log/sqrt for both tails: arg is p (lower) or 1-p (upper).
     arg = tl.where(is_low, p, one - p)
     if FAST_LOG:
-        # Hardware lg2.approx: ~2 instructions instead of the ~20-instruction
-        # software log2 that tl.log expands to on this target. Scaling the
-        # argument by 2**32 (exact) keeps it in the normal range, since the
-        # approximate hardware log flushes denormal inputs to zero.
-        q = tl.sqrt(-two * (tld.fast_logf(arg * 4294967296.0) - 22.18070977791825))
+        # fast_log2f lowers to a single hardware SFU lg2.approx instruction.
+        # Scaling by 2**24 (exact) keeps subnormals in normal range before FTZ;
+        # folding -2*ln(2) and the -24 shift into one affine step emits a single
+        # FMA: -2*ln(2)*(lg2 - 24) = -2*ln(2)*lg2 + 48*ln(2).
+        lg2 = tld.fast_log2f(arg * 16777216.0)
+        q = tl.sqrt(-1.3862943611198906 * lg2 + 33.27106466687737)
     else:
         q = tl.sqrt(-two * tl.log(arg))
 
@@ -90,7 +100,8 @@ def _ndtri_scalar(p, DTYPE: tl.constexpr, FAST_LOG: tl.constexpr):
     # Negating the tail numerator before dividing is exact, so the result is
     # bit-identical to negating the quotient afterwards.
     tail_region = is_low | is_high
-    numer = tl.where(tail_region, tl.where(is_high, -num, num), numc * s)
+    sign = tl.where(is_high, -one, one)
+    numer = tl.where(tail_region, sign * num, numc * s)
     denom = tl.where(tail_region, den, denc)
     if FAST_LOG:
         # Approximate fp32 division (~2 instructions vs ~7 for div.rn with its
@@ -111,15 +122,22 @@ def _ndtri_kernel_flat(
     out_ptr,
     numel,
     BLOCK: tl.constexpr,
+    EVEN: tl.constexpr,
     DTYPE: tl.constexpr,
     FAST_LOG: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < numel
-    p = tl.load(x_ptr + offs, mask=mask, other=0.0).to(DTYPE)
-    out = _ndtri_scalar(p, DTYPE, FAST_LOG)
-    tl.store(out_ptr + offs, out, mask=mask)
+    if EVEN:
+        offs = tl.max_contiguous(tl.multiple_of(offs, BLOCK), BLOCK)
+        p = tl.load(x_ptr + offs).to(DTYPE)
+        out = _ndtri_scalar(p, DTYPE, FAST_LOG)
+        tl.store(out_ptr + offs, out)
+    else:
+        mask = offs < numel
+        p = tl.load(x_ptr + offs, mask=mask, other=0.0).to(DTYPE)
+        out = _ndtri_scalar(p, DTYPE, FAST_LOG)
+        tl.store(out_ptr + offs, out, mask=mask)
 
 
 @triton.jit
@@ -241,16 +259,17 @@ def special_ndtri(self):
     fast_log = dtype is torch.float32
 
     if x.is_contiguous():
-        block = _BLOCK if numel <= 65536 else _BLOCK_LARGE
+        block, num_warps = _launch_shape(numel, x.element_size())
         grid = (triton.cdiv(numel, block),)
         _ndtri_kernel_flat[grid](
             x,
             out,
             numel,
             BLOCK=block,
+            EVEN=(numel % block == 0),
             DTYPE=ctype,
             FAST_LOG=fast_log,
-            num_warps=_WARPS,
+            num_warps=num_warps,
             num_stages=1,
         )
         return out
@@ -266,7 +285,7 @@ def special_ndtri(self):
     for i in range(ndim):
         n[i] = shape[i]
         s[i] = strides[i]
-    block = _BLOCK
+    block, num_warps = _launch_shape(numel, x.element_size())
     grid = (triton.cdiv(numel, block),)
     _ndtri_kernel_strided[grid](
         x,
@@ -292,7 +311,7 @@ def special_ndtri(self):
         BLOCK=block,
         DTYPE=ctype,
         FAST_LOG=fast_log,
-        num_warps=_WARPS,
+        num_warps=num_warps,
         num_stages=1,
     )
     return out

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import random
 
 import numpy as np
@@ -21,6 +22,63 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
+
+
+@pytest.mark.div_tensor_mode
+@pytest.mark.div_tensor_mode_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Regress the Ascend FP16 tensor floor-division lowering",
+)
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+def test_ascend_fp16_floor_tensor_contract(shape):
+    rng = torch.Generator().manual_seed(1249)
+    a = torch.randn(shape, generator=rng).half()
+    b = torch.randn(shape, generator=rng).half()
+    b = torch.where(b == 0, torch.ones_like(b), b)
+    expected = torch.div(a.double(), b.double(), rounding_mode="floor").half()
+    x, y = a.to(flag_gems.device), b.to(flag_gems.device)
+    result = flag_gems.div_mode(x, y, rounding_mode="floor")
+    utils.gems_assert_equal(result, expected, equal_nan=True)
+    result = flag_gems.div_mode_(x, y, rounding_mode="floor")
+    assert result is x
+    utils.gems_assert_equal(result, expected, equal_nan=True)
+
+
+@pytest.mark.div_tensor_mode
+@pytest.mark.div_tensor_mode_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Regress the Ascend FP16 tensor floor-division lowering",
+)
+def test_ascend_fp16_floor_tensor_strided_broadcast():
+    eps = 2.0**-24
+    a = torch.tensor(
+        [
+            [-0.0, 0.0],
+            [0.0, -0.0],
+            [2049 * eps, -2049 * eps],
+            [2.5, -1.0],
+            [1.0, -2.0],
+            [float("inf"), float("nan")],
+            [1.0, -1.0],
+        ],
+        dtype=torch.float16,
+    )
+    b = torch.tensor(
+        [[1.0, -2.0, 3 * eps, float("inf"), -float("inf"), 2.0, -0.0]],
+        dtype=torch.float16,
+    )
+    expected = torch.div(a.T.double(), b.double(), rounding_mode="floor").half()
+    x, y = a.to(flag_gems.device).T, b.to(flag_gems.device)
+    assert not x.is_contiguous()
+    for op in (flag_gems.div_mode, flag_gems.div_mode_):
+        result = op(x, y, rounding_mode="floor")
+        assert (result is x) == (op is flag_gems.div_mode_)
+        utils.gems_assert_equal(result, expected, equal_nan=True)
+        # Equality by value accepts +0.0 for -0.0. Check the sign separately.
+        zero = expected == 0
+        utils.gems_assert_equal(result.cpu().signbit()[zero], expected.signbit()[zero])
 
 
 def _strided_division_view(buffer, layout):
@@ -103,6 +161,7 @@ def test_true_divide_inplace_strided_storage(
 
 
 # div.Tensor with true_divide
+@pytest.mark.div
 @pytest.mark.div_tensor
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -118,7 +177,26 @@ def test_div_tensor_tensor(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
+@pytest.mark.div_tensor
+@pytest.mark.div_scalar
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia", reason="NVIDIA FP32 division code generation"
+)
+@pytest.mark.parametrize(
+    "dtype", [d for d in utils.FLOAT_DTYPES if d in (torch.float32, torch.bfloat16)]
+)
+def test_true_divide_preserves_subnormals(dtype):
+    tiny = torch.finfo(dtype).tiny
+    x = torch.tensor([tiny, -tiny, 1.0, -1.0], device=flag_gems.device, dtype=dtype)
+    y = torch.tensor([2.0, 2.0, 3.0, 3.0], device=flag_gems.device, dtype=dtype)
+    ref_x = utils.to_reference(x)
+    ref_y = utils.to_reference(y)
+    utils.gems_assert_equal(flag_gems.true_divide(x, y), torch.div(ref_x, ref_y))
+    utils.gems_assert_equal(flag_gems.true_divide(x, 2.0), torch.div(ref_x, 2.0))
+
+
 # div_.Tensor with true_divide_
+@pytest.mark.div_
 @pytest.mark.div_tensor_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -153,11 +231,24 @@ DIV_MODE_FLOAT_CASES = (
 )
 
 
+def _skip_ascend_float_floor(rounding_mode, dtype):
+    if (
+        flag_gems.vendor_name == "ascend"
+        and rounding_mode == "floor"
+        and dtype.is_floating_point
+    ):
+        pytest.skip(
+            "Ascend CANN 9.1.1 BiShengIR fails to lower float floor division "
+            "(linalg.map is illegal)"
+        )
+
+
 # div.Tensor_mode with rounding_mode keyword
 @pytest.mark.div_tensor_mode
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode,dtype", DIV_MODE_FLOAT_CASES)
 def test_div_tensor_mode_float(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     if (
         flag_gems.vendor_name == "enflame"
         and rounding_mode is not None
@@ -184,6 +275,7 @@ def test_div_tensor_mode_float(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("rounding_mode", ["trunc", "floor"])
 @pytest.mark.parametrize("dtype", utils.INT_DTYPES)
 def test_div_tensor_mode_int(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     inp1 = torch.randint(-100, 100, shape, dtype=dtype, device="cpu").to(
         flag_gems.device
     )
@@ -202,6 +294,7 @@ def test_div_tensor_mode_int(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode,dtype", DIV_MODE_FLOAT_CASES)
 def test_div_tensor_mode_float_(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     if (
         flag_gems.vendor_name == "enflame"
         and rounding_mode is not None
@@ -229,6 +322,7 @@ def test_div_tensor_mode_float_(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("rounding_mode", ["trunc", "floor"])
 @pytest.mark.parametrize("dtype", utils.INT_DTYPES)
 def test_div_tensor_mode_int_(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     inp1 = torch.randint(-100, 100, shape, dtype=dtype, device="cpu").to(
         flag_gems.device
     )
@@ -248,6 +342,7 @@ def test_div_tensor_mode_int_(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode,dtype", DIV_MODE_FLOAT_CASES)
 def test_div_scalar_mode_float(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     if (
         flag_gems.vendor_name == "enflame"
         and rounding_mode is not None
@@ -273,6 +368,7 @@ def test_div_scalar_mode_float(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("rounding_mode", ["trunc", "floor"])
 @pytest.mark.parametrize("dtype", utils.INT_DTYPES)
 def test_div_scalar_mode_int(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     inp = torch.randint(-100, 100, shape, dtype=dtype, device="cpu").to(
         flag_gems.device
     )
@@ -290,6 +386,7 @@ def test_div_scalar_mode_int(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode,dtype", DIV_MODE_FLOAT_CASES)
 def test_div_scalar_mode_float_(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     if (
         flag_gems.vendor_name == "enflame"
         and rounding_mode is not None
@@ -316,6 +413,7 @@ def test_div_scalar_mode_float_(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("rounding_mode", ["trunc", "floor"])
 @pytest.mark.parametrize("dtype", utils.INT_DTYPES)
 def test_div_scalar_mode_int_(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     inp = torch.randint(-100, 100, shape, dtype=dtype, device="cpu").to(
         flag_gems.device
     )
@@ -657,6 +755,7 @@ ROUNDING_MODES = ["trunc", "floor"]
 @pytest.mark.parametrize("rounding_mode", ROUNDING_MODES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_div_mode_tensor(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     # div.Tensor_mode: div_mode(Tensor, Tensor, rounding_mode=...)
     if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
         pytest.skip(
@@ -704,6 +803,7 @@ def test_div_mode_tensor(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("rounding_mode", ROUNDING_MODES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_div_mode_scalar(shape, scalar, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     # div.Scalar_mode: div_mode(Tensor, scalar, rounding_mode=...)
     if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
         pytest.skip(
@@ -751,6 +851,7 @@ def test_div_mode_scalar(shape, scalar, rounding_mode, dtype):
 @pytest.mark.parametrize("rounding_mode", ROUNDING_MODES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_div_mode_tensor_(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     # div_.Tensor_mode: div_mode_(Tensor, Tensor, rounding_mode=...)
     if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
         pytest.skip(
@@ -809,6 +910,7 @@ def test_div_mode_tensor_(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("rounding_mode", ROUNDING_MODES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_div_mode_scalar_(shape, scalar, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     # div_.Scalar_mode: div_mode_(Tensor, scalar, rounding_mode=...)
     if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
         pytest.skip(
@@ -886,7 +988,10 @@ def test_div_tensor_low_precision(shape, dtype):
             .clamp(-4, 4)
             .to(dtype)
         )
-        inp2 = torch.where(inp2 == 0, 1, inp2)
+        # Test for zero after FP8 rounding. Some backends lack FP8 where;
+        # selection in FP32 preserves every nonzero value in this finite input.
+        denominator = inp2.float()
+        inp2 = torch.where(denominator == 0, 1.0, denominator).to(dtype)
         ref_inp1 = utils.to_reference(inp1.float())
         ref_inp2 = utils.to_reference(inp2.float())
 
@@ -1041,3 +1146,160 @@ def test_div_scalar_low_precision_value_ranges(shape, rng, dtype):
 
     assert res_out.dtype == torch.float32
     utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.div_mode
+@pytest.mark.parametrize(
+    "a_dtype,b_dtype", [(torch.float32, torch.int32), (torch.int32, torch.float32)]
+)
+def test_trunc_division_mixed_tensor_schema(a_dtype, b_dtype):
+    a = torch.tensor([5, -5], dtype=a_dtype)
+    b = torch.tensor([2, 2], dtype=b_dtype)
+    result = flag_gems.div_mode(
+        a.to(flag_gems.device), b.to(flag_gems.device), rounding_mode="trunc"
+    )
+    expected = torch.div(a, b, rounding_mode="trunc")
+    utils.gems_assert_close(result, expected, expected.dtype, rtol=1.3e-6, atol=1e-5)
+
+
+@pytest.mark.clamp
+@pytest.mark.clamp_min
+@pytest.mark.clamp_max
+@pytest.mark.ge
+@pytest.mark.fmod
+@pytest.mark.div_mode
+def test_fp64_python_scalar_survives_runtime_abi():
+    if flag_gems.vendor_name == "mthreads":
+        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    ref = torch.tensor([1.0, 1.00000000000005, 1.0000000000002], dtype=torch.float64)
+    bound = 1.0000000000001
+    x = ref.to(flag_gems.device)
+    for name in ["ne", "gt", "ge", "lt", "le"]:
+        actual = getattr(flag_gems, name + "_scalar")(x, bound)
+        expected = getattr(torch, name)(ref, bound)
+        utils.gems_assert_equal(actual, expected)
+    # These offsets are deliberately below FP32 resolution. Use the same
+    # strict FP64 runtime-ABI tolerance as the division checks below.
+    for actual, expected in [
+        (flag_gems.clamp(x, 0.0, bound), torch.clamp(ref, 0.0, bound)),
+        (flag_gems.clamp_min(x, bound), torch.clamp_min(ref, bound)),
+        (flag_gems.clamp_max(x, bound), torch.clamp_max(ref, bound)),
+        (flag_gems.fmod_scalar(x, bound), torch.fmod(ref, bound)),
+    ]:
+        utils.gems_assert_close(actual, expected, expected.dtype, rtol=1e-15, atol=0)
+    for mode in [None, "trunc", "floor"]:
+        for a, b, cpu_a, cpu_b in [(x, bound, ref, bound), (bound, x, bound, ref)]:
+            actual = flag_gems.div_mode(a, b, rounding_mode=mode)
+            expected = torch.div(cpu_a, cpu_b, rounding_mode=mode)
+            utils.gems_assert_close(
+                actual, expected, expected.dtype, rtol=1e-15, atol=0
+            )
+
+
+@pytest.mark.fmod
+@pytest.mark.fmod_scalar
+@pytest.mark.fmod_scalar_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend FP64 scalar remainder lowering"
+)
+@pytest.mark.parametrize("scalar", [1.0000000000001, -0.125, 0.0, float("inf")])
+def test_ascend_fp64_fmod_scalar_exact(scalar):
+    values = [-0.0, 1.0, 1.0000000000002, -2.0, -1e100, 1e-310]
+    ref = (
+        torch.tensor(
+            [math.fmod(value, scalar) if scalar else float("nan") for value in values],
+            dtype=torch.float64,
+        )
+        .reshape(2, 3)
+        .t()
+    )
+    x = torch.tensor(values, dtype=torch.float64, device=flag_gems.device)
+    x = x.reshape(2, 3).t()
+    actual = flag_gems.fmod_scalar(x, scalar)
+    inplace = flag_gems.fmod_scalar_(x, scalar)
+    assert inplace is x
+    for result in (actual, inplace):
+        result = result.cpu()
+        # Ascend-specific exact remainder and signed-zero contract.
+        utils.gems_assert_equal(result, ref, equal_nan=True)
+        zeros = ref == 0
+        utils.gems_assert_equal(torch.signbit(result[zeros]), torch.signbit(ref[zeros]))
+
+
+@pytest.mark.div_mode
+@pytest.mark.div_mode_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend FP64 scalar division lowering"
+)
+@pytest.mark.parametrize("mode", [None, "trunc", "floor"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ascend_fp64_div_mode_scalar_contract(mode, reverse):
+    values = [-0.0, 0.0, -1e-310, 1.0000000000002, -1.0, float("inf")]
+    bound = -1.0000000000001
+    ref = torch.tensor(values, dtype=torch.float64).reshape(2, 3).t()
+    x = torch.tensor(values, dtype=torch.float64, device=flag_gems.device)
+    x = x.reshape(2, 3).t()
+    a, b = (bound, x) if reverse else (x, bound)
+    ar, br = (bound, ref) if reverse else (ref, bound)
+    expected = torch.div(ar, br, rounding_mode=mode)
+    before = (x.shape, x.stride(), x.data_ptr())
+    actual = flag_gems.div_mode(a, b, rounding_mode=mode)
+    results = [actual]
+    if not reverse:
+        inplace = flag_gems.div_mode_(x, bound, rounding_mode=mode)
+        assert inplace is x and (x.shape, x.stride(), x.data_ptr()) == before
+        results.append(inplace)
+    for result in results:
+        result = result.cpu()
+        utils.gems_assert_close(
+            result, expected, expected.dtype, rtol=1e-15, atol=0, equal_nan=True
+        )
+        zeros = expected == 0
+        utils.gems_assert_equal(
+            torch.signbit(result[zeros]), torch.signbit(expected[zeros])
+        )
+
+
+@pytest.mark.div_mode_
+@pytest.mark.fmod_scalar_
+def test_inplace_pointwise_rejects_floating_result_for_integer_destination():
+    ref = torch.tensor([5, -5], dtype=torch.int32)
+    x = ref.to(flag_gems.device)
+    for mode in [None, "trunc", "floor"]:
+        with pytest.raises(RuntimeError):
+            ref.clone().div_(2.5, rounding_mode=mode)
+        with pytest.raises(RuntimeError):
+            flag_gems.div_mode_(x, 2.5, rounding_mode=mode)
+    with pytest.raises(RuntimeError):
+        flag_gems.fmod_scalar_(x, 2.5)
+
+
+@pytest.mark.div_mode
+@pytest.mark.fmod
+def test_mixed_scalar_default_float64_keeps_allocation_dtype():
+    if flag_gems.vendor_name == "mthreads":
+        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    previous = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        ref = torch.tensor([2**30 + 1, -(2**30 + 1)], dtype=torch.int64)
+        x = ref.to(flag_gems.device)
+        expected = torch.reciprocal(ref)
+        utils.gems_assert_close(
+            flag_gems.reciprocal(x), expected, expected.dtype, rtol=1e-15, atol=0
+        )
+        scalar = 3.0000000000001
+        actual = flag_gems.div_mode(x, scalar, rounding_mode="trunc")
+        expected = torch.div(ref, scalar, rounding_mode="trunc")
+        utils.gems_assert_close(actual, expected, expected.dtype)
+        # The truncated FP64 quotient is integral; preserve that resolution
+        # independently of the relative tolerance at large magnitudes.
+        utils.gems_assert_equal(
+            actual.cpu().round().to(torch.int64),
+            expected.round().to(torch.int64),
+        )
+        actual = flag_gems.fmod_scalar(x, scalar)
+        expected = torch.fmod(ref, scalar)
+        utils.gems_assert_close(actual, expected, expected.dtype, rtol=1e-15, atol=0)
+    finally:
+        torch.set_default_dtype(previous)

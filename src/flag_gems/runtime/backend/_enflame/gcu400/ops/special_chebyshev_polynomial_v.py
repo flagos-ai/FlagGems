@@ -23,7 +23,7 @@ from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+@pointwise_dynamic(promotion_methods=[(0, 1, "INT_TO_FLOAT")])
 @triton.jit
 def chebyshev_polynomial_v_func(x, n):
     x_fp32 = x.to(tl.float32)
@@ -37,7 +37,7 @@ def chebyshev_polynomial_v_func(x, n):
     numerator = tl_extra_shim.cos((n_fp32 + 0.5) * acos_x)
     denominator = tl_extra_shim.cos(acos_x * 0.5)
     result = numerator / denominator
-    return result.to(x.dtype)
+    return result
 
 
 def special_chebyshev_polynomial_v(x, n):
