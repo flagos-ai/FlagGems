@@ -445,6 +445,8 @@ def test_fill_integer_scalar_overflow_raises():
     out = torch.empty((4,), dtype=torch.int8, device=flag_gems.device)
     with pytest.raises((RuntimeError, OverflowError)):
         flag_gems.fill_scalar(out, 128)
+
+
 @pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
 @pytest.mark.fill_scalar
 def test_evas_fill_int64_words():

@@ -209,8 +209,13 @@ def _launch_fill_contiguous(out, value):
         # Use an 8-bit view for the byte-exact bool storage while preserving
         # ATen's nonzero truthiness for tensor and scalar values.
         if isinstance(value, torch.Tensor):
-            value = bool(value.item())
-        return _launch_fill_contiguous(out.view(torch.uint8), int(bool(value)))
+            if value.device == out.device:
+                # Keep the comparison on device. Reading a fractional NPU
+                # scalar with ``item`` can truncate it before bool conversion.
+                value = (value != 0).to(torch.uint8)
+            else:
+                value = bool(value.item())
+        return _launch_fill_contiguous(out.view(torch.uint8), value)
     if out.dtype == torch.float64:
         # BiShengHIR on 910B4 lacks native fp64 vector add; fill bit-exact via int64 view.
         if isinstance(value, torch.Tensor):
