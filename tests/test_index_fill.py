@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import importlib
+import math
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -302,6 +304,217 @@ def test_index_fill_noncontiguous_int32_inplace(layout):
         assert result is target
 
     torch.testing.assert_close(to_reference(inp, False), ref_inp, rtol=0, atol=0)
+
+
+def _generic_index_fill_module():
+    index_fill_ops = importlib.import_module(flag_gems.index_fill_.__module__)
+    if not hasattr(index_fill_ops, "_int64_needs_unmasked_store"):
+        pytest.skip("vendor index_fill override does not use the generic launcher")
+    return index_fill_ops
+
+
+INT64_OFFSET_MODES = [
+    pytest.param(False, id="int32_offsets"),
+    pytest.param(True, id="int64_offsets"),
+]
+
+
+def _force_int64_tail_path(monkeypatch, index_fill_ops, int64_offsets):
+    if int64_offsets:
+        if not index_fill_ops.runtime_device.support_int64:
+            pytest.skip("test device does not support int64 offsets")
+        monkeypatch.setattr(
+            index_fill_ops,
+            "_int64_needs_unmasked_store",
+            lambda out: out.dtype == torch.int64,
+        )
+    else:
+        # Reproduce the Enflame GCU300 capability flag on any test device so
+        # the int64 unmasked-store path is exercised by the regular CI.
+        monkeypatch.setattr(
+            index_fill_ops, "runtime_device", SimpleNamespace(support_int64=False)
+        )
+
+
+INT64_TAIL_CASES = [
+    ((3, 16321), 0, [1]),
+    ((2, 16321), 0, [0]),
+    ((3, 100), 0, [0]),
+    ((3, 16384), 0, [1]),
+    ((3, 16320), 0, [1]),
+]
+
+
+@pytest.mark.index_fill_
+@pytest.mark.parametrize("int64_offsets", INT64_OFFSET_MODES)
+@pytest.mark.parametrize("shape,dim,index_values", INT64_TAIL_CASES)
+def test_index_fill_int64_tail_inplace(
+    monkeypatch, int64_offsets, shape, dim, index_values
+):
+    # Large int64 fills with a non-aligned inner size used to leave inactive
+    # lanes in the final store row; on GCU300 those lanes clobbered the next
+    # row with zeros. The tail path must keep the surrounding rows intact.
+    index_fill_ops = _generic_index_fill_module()
+    _force_int64_tail_path(monkeypatch, index_fill_ops, int64_offsets)
+
+    inp = torch.arange(
+        math.prod(shape), dtype=torch.int64, device=flag_gems.device
+    ).reshape(shape)
+    index = torch.tensor(index_values, dtype=torch.long, device=flag_gems.device)
+
+    ref_inp = to_reference(inp.clone(), False)
+    ref_index = to_reference(index, False)
+    ref_inp.index_fill_(dim, ref_index, -1)
+
+    original_pointer = inp.data_ptr()
+    returned = flag_gems.index_fill_(inp, dim, index, -1)
+
+    assert returned is inp
+    assert inp.data_ptr() == original_pointer
+    gems_assert_equal(inp, ref_inp)
+
+
+@pytest.mark.index_fill
+@pytest.mark.parametrize("shape", [(3, 16321), (2, 16321), (3, 100)])
+def test_index_fill_int64_tail_out_of_place(monkeypatch, shape):
+    # The functional entry point owns both a flat copy and the fill, so its
+    # copy tail must be scalar as well while keeping input/allocation semantics.
+    index_fill_ops = _generic_index_fill_module()
+    _force_int64_tail_path(monkeypatch, index_fill_ops, False)
+
+    source = torch.arange(math.prod(shape), dtype=torch.int64).reshape(shape)
+    inp = source.to(flag_gems.device)
+    index = torch.tensor([0], dtype=torch.long, device=flag_gems.device)
+    ref_out = to_reference(inp.clone(), False)
+    ref_out.index_fill_(0, to_reference(index, False), -1)
+
+    res_out = flag_gems.index_fill(inp, 0, index, -1)
+
+    assert res_out is not inp
+    gems_assert_equal(res_out, ref_out)
+    assert torch.equal(inp.cpu(), source)
+
+
+@pytest.mark.index_fill_
+@pytest.mark.parametrize("int64_offsets", INT64_OFFSET_MODES)
+@pytest.mark.parametrize(
+    "shape,dim,index_values",
+    [
+        ((3, 16321), 0, [1]),
+        ((3, 100), 0, [0]),
+    ],
+)
+def test_index_fill_int64_tail_strided(
+    monkeypatch, int64_offsets, shape, dim, index_values
+):
+    index_fill_ops = _generic_index_fill_module()
+    _force_int64_tail_path(monkeypatch, index_fill_ops, int64_offsets)
+
+    base_shape = (shape[0], shape[1] * 2)
+    base = torch.arange(
+        math.prod(base_shape), dtype=torch.int64, device=flag_gems.device
+    ).reshape(base_shape)
+    view = base[:, ::2]
+    assert not view.is_contiguous()
+    index = torch.tensor(index_values, dtype=torch.long, device=flag_gems.device)
+
+    ref_base = to_reference(base.clone(), False)
+    ref_base[:, ::2].index_fill_(dim, to_reference(index, False), -1)
+
+    returned = flag_gems.index_fill_(view, dim, index, -1)
+
+    assert returned is view
+    gems_assert_equal(base, ref_base)
+
+
+class _KernelRecorder:
+    def __init__(self, name, calls):
+        self.name = name
+        self.calls = calls
+
+    def __getitem__(self, grid):
+        def launch(*args, **kwargs):
+            self.calls.append((self.name, grid, args, kwargs))
+
+        return launch
+
+
+@pytest.mark.index_fill_
+@pytest.mark.parametrize("int64_offsets", INT64_OFFSET_MODES)
+@pytest.mark.parametrize("shape,fill_numel", [((3, 16321), 16321), ((3, 100), 100)])
+def test_index_fill_int64_tail_launch_partition(
+    monkeypatch, int64_offsets, shape, fill_numel
+):
+    # The generic launcher must never hand a partial block to the masked fill
+    # kernel for int64 data; the remainder goes to the scalar tail kernel.
+    index_fill_ops = _generic_index_fill_module()
+    _force_int64_tail_path(monkeypatch, index_fill_ops, int64_offsets)
+    calls = []
+    monkeypatch.setattr(
+        index_fill_ops, "index_fill_kernel", _KernelRecorder("fill", calls)
+    )
+    monkeypatch.setattr(
+        index_fill_ops, "index_fill_tail_kernel", _KernelRecorder("tail", calls)
+    )
+
+    out = torch.empty(shape, dtype=torch.int64)
+    index = torch.tensor([1], dtype=torch.long)
+    index_fill_ops._index_fill_contiguous_launch(out, 0, index, -1, False, fill_numel)
+
+    full = fill_numel - fill_numel % index_fill_ops._BLOCK_SIZE
+    tail = fill_numel - full
+    assert [call[0] for call in calls] == (
+        (["fill"] if full else []) + (["tail"] if tail else [])
+    )
+    if full:
+        _, grid, args, kwargs = calls[0]
+        assert grid[0] <= index_fill_ops._MAX_GRID
+        assert args[3] == full
+        assert full % index_fill_ops._BLOCK_SIZE == 0
+        assert kwargs["INT64_OFFSETS"] is int64_offsets
+    if tail:
+        _, grid, args, kwargs = calls[-1]
+        assert grid == (tail,)
+        assert args[3] == full
+        assert args[4] == fill_numel
+        assert kwargs["INT64_OFFSETS"] is int64_offsets
+
+
+@pytest.mark.index_fill
+@pytest.mark.parametrize("numel,tail", [(3 * 16321, 835), (300, 300)])
+def test_index_fill_int64_copy_tail_launch_partition(monkeypatch, numel, tail):
+    index_fill_ops = _generic_index_fill_module()
+    _force_int64_tail_path(monkeypatch, index_fill_ops, False)
+    calls = []
+    monkeypatch.setattr(
+        index_fill_ops,
+        "index_fill_copy_kernel",
+        _KernelRecorder("copy", calls),
+    )
+    monkeypatch.setattr(
+        index_fill_ops,
+        "index_fill_copy_tail_kernel",
+        _KernelRecorder("copy_tail", calls),
+    )
+
+    out = torch.empty(numel, dtype=torch.int64)
+    inp = torch.empty(numel, dtype=torch.int64)
+    index_fill_ops._launch_copy(out, inp)
+
+    full = numel - numel % index_fill_ops._COPY_BLOCK_SIZE
+    assert tail == numel - full
+    expected = (["copy"] if full else []) + (["copy_tail"] if tail else [])
+    assert [call[0] for call in calls] == expected
+    if full:
+        _, grid, args, kwargs = calls[0]
+        assert grid[0] <= index_fill_ops._MAX_GRID
+        assert args[2] == full
+        assert full % index_fill_ops._COPY_BLOCK_SIZE == 0
+    if tail:
+        _, grid, args, _ = calls[-1]
+        assert grid == (tail,)
+        assert args[2] == full
+        assert args[3] == numel
 
 
 INDEX_FILL_BACKWARD_CASES = [((1, 2), 0), ((4, 8), 0), ((2, 3, 5), 2)]

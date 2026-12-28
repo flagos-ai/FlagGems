@@ -69,7 +69,7 @@ from .foreach_clamp_min_scalar import foreach_clamp_min_scalar
 from .foreach_clamp_min_scalar_ import foreach_clamp_min_scalar_
 from .foreach_clamp_min_scalar_list import foreach_clamp_min_scalar_list
 from .foreach_clamp_min_scalar_list_ import foreach_clamp_min_scalar_list_
-from .foreach_copy_ import foreach_copy_
+from .foreach_copy_ import _foreach_copy_, foreach_copy_
 from .foreach_cos import foreach_cos
 from .foreach_cos_ import foreach_cos_
 from .foreach_cosh import foreach_cosh
@@ -266,6 +266,7 @@ from .scaled_dot_product_attention_math_for_mps import (
 from .segment_reduce import segment_reduce, segment_reduce_out
 from .sigmoid import sigmoid
 from .silu import silu
+from .sort import sort, sort_stable
 from .special_bessel_j0 import special_bessel_j0, special_bessel_j0_out  # noqa: F401
 from .special_bessel_y0 import special_bessel_y0
 from .special_chebyshev_polynomial_t import special_chebyshev_polynomial_t
@@ -314,6 +315,7 @@ __all__ = [
     "_convolution_double_backward",
     "_embedding_bag",
     "_embedding_bag_forward_only",
+    "_foreach_copy_",
     "_nested_view_from_buffer_copy",
     "_scaled_dot_product_attention_math_for_mps",
     "_thnn_fused_lstm_cell_backward_impl",
@@ -586,6 +588,8 @@ __all__ = [
     "segment_reduce_out",
     "sigmoid",
     "silu",
+    "sort",
+    "sort_stable",
     "special_bessel_j0",
     "special_bessel_y0",
     "special_chebyshev_polynomial_t",
