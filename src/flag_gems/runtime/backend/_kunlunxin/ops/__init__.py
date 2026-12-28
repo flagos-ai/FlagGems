@@ -644,6 +644,7 @@ from .fill import (
 )
 from .fix import fix, fix_out  # noqa: F401
 from .fix_ import fix_  # noqa: F401
+from .flatten_dense_tensors import flatten_dense_tensors
 from .flip import flip
 from .fliplr import fliplr
 from .flipud import flipud  # noqa: F401
@@ -1113,6 +1114,7 @@ from .softmax import softmax, softmax_backward, softmax_backward_out, softmax_ou
 from .softplus import softplus, softplus_backward, softplus_backward_out
 from .softshrink import softshrink, softshrink_out
 from .sort import sort, sort_stable
+from .sparse_broadcast_to import sparse_broadcast_to  # noqa: F401
 from .sparse_broadcast_to_copy import sparse_broadcast_to_copy  # noqa: F401
 from .sparse_bsc_tensor_unsafe import sparse_bsc_tensor_unsafe  # noqa: F401
 from .sparse_compressed_tensor import sparse_compressed_tensor  # noqa: F401
@@ -1980,6 +1982,7 @@ __all__ = [
     "fix_",
     "flash_attention_forward",
     "flash_attn_varlen_func",
+    "flatten_dense_tensors",
     "flip",
     "fliplr",
     "flipud",
@@ -2508,6 +2511,7 @@ __all__ = [
     "sort_stable",
     "sparse_addmm",
     "sparse_addmm_out",
+    "sparse_broadcast_to",
     "sparse_broadcast_to_copy",
     "sparse_coo_tensor",
     "sparse_coo_tensor_with_dims_and_tensors",
