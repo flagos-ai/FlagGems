@@ -688,7 +688,7 @@ def not_equal_scalar(self, other):
     logger.debug("GEMS_ASCEND NOT_EQUAL_SCALAR")
     if not torch.is_tensor(other):
         n = self.numel()
-        out = torch.empty_like(self, dtype=torch.bool)
+        out = torch.empty(self.shape, dtype=torch.bool, device=self.device)
         if self.is_contiguous():
             _flat_scalar_launch(self, out, other, n)
             return out
