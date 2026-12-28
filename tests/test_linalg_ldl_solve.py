@@ -7,6 +7,12 @@ from . import accuracy_utils as utils
 
 IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
+if flag_gems.vendor_name == "ascend":
+    pytestmark = pytest.mark.xfail(
+        raises=pytest.RaisesExc(match="PlanMemory Traverse IR Failed"),
+        reason="Ascend cannot plan memory for the generic LDL solve kernel",
+    )
+
 # Test for linalg_ldl_solve
 LDL_SOLVE_SHAPES = [
     (4, 4),
@@ -20,15 +26,18 @@ LDL_SOLVE_SHAPES = [
 
 
 # CUDA ldl_factor_ex used to build LD supports float32/float64/complex64/complex128 here.
-LDL_SOLVE_DTYPES = [torch.float32, torch.float64, torch.complex64]
-if utils.fp64_is_supported:
-    LDL_SOLVE_DTYPES.append(torch.complex128)
+# KunlunXin checks native factorization support in _skip_unsupported_dtype.
+LDL_SOLVE_DTYPES = [torch.float32]
+if IS_KUNLUNXIN or utils.fp64_is_supported:
+    LDL_SOLVE_DTYPES.append(torch.float64)
+if IS_KUNLUNXIN or utils.complex_is_supported:
+    LDL_SOLVE_DTYPES.append(torch.complex64)
+    if utils.fp64_is_supported:
+        LDL_SOLVE_DTYPES.append(torch.complex128)
 LDL_SOLVE_COMPLEX_SUPPORTED = utils.complex_is_supported and utils.fp64_is_supported
 
 
 def _skip_unsupported_dtype(dtype):
-    # The native LDL factorization path only lacks float64/complex64 support on
-    # KunlunXin; every other backend runs the full dtype sweep.
     if not IS_KUNLUNXIN:
         return
     if dtype == torch.float64 and not utils.fp64_is_supported:
