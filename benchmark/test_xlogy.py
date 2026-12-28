@@ -82,10 +82,6 @@ def xlogy_tensor_scalar_out_input_fn(shape, dtype, device):
     yield inp, 3.5, {"out": out}
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
 @pytest.mark.xlogy_tensor_scalar_out
 def test_xlogy_tensor_scalar_out():
     bench = base.GenericBenchmark(
@@ -120,10 +116,6 @@ def xlogy_scalar_tensor_out_input_fn(shape, dtype, device):
     yield 2.0, inp, {"out": out}
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
 @pytest.mark.xlogy_scalar_tensor_out
 def test_xlogy_scalar_tensor_out():
     bench = base.GenericBenchmark(

@@ -28,6 +28,14 @@ FFT_IRFFTN_SHAPES = [
 ]
 
 
+def _kunlunxin_irfftn(x, s=None, dim=None, norm="backward"):
+    shape = tuple(x.shape[:-1]) + (2 * (x.shape[-1] - 1),)
+    y = x
+    for i in range(len(shape) - 1):
+        y = torch.fft.ifft(y.transpose(i, -1), dim=-1).transpose(i, -1)
+    return torch.fft.irfft(y, n=shape[-1], dim=-1)
+
+
 class FFTIRFFTNBenchmark(base.GenericBenchmark):
     """Benchmark for 1D and N-D fft_irfftn."""
 
@@ -39,7 +47,10 @@ class FFTIRFFTNBenchmark(base.GenericBenchmark):
             # Generate a real input of shape = shape
             real_input = torch.randn(shape, dtype=torch.float32, device=self.device)
             # Get the half-Hermitian complex output from rfftn
-            complex_input = torch.fft.rfftn(real_input)
+            if flag_gems.vendor_name == "kunlunxin":
+                complex_input = torch.fft.rfftn(real_input.cpu()).to(self.device)
+            else:
+                complex_input = torch.fft.rfftn(real_input)
             # Yield as single tensor; default s reconstructs original signal length
             yield (complex_input,)
 
@@ -61,7 +72,12 @@ def test_fft_irfftn():
     bench = FFTIRFFTNBenchmark(
         input_fn=fft_irfftn_input_fn,
         op_name="fft_irfftn",
-        torch_op=torch.fft.irfftn,
+        gems_op=flag_gems.fft_irfftn,
+        torch_op=(
+            _kunlunxin_irfftn
+            if flag_gems.vendor_name == "kunlunxin"
+            else torch.fft.irfftn
+        ),
         dtypes=COMPLEX_DTYPES,
     )
     bench.run()

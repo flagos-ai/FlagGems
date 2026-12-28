@@ -9,6 +9,23 @@ from flag_gems.ops.narrow_copy import _offset
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
+try:
+    import triton.experimental.tle.language as tle
+
+    _HAS_TLE_LANG = True
+except ImportError:  # triton without the XPU tile-language extension
+    tle = None
+    _HAS_TLE_LANG = False
+
+try:
+    from ..utils.tle_copy import tle_copy, tle_dma_available
+except ImportError:  # pragma: no cover - minimal Triton builds
+    tle_copy = None
+
+    def tle_dma_available():
+        return False
+
+
 logger = logging.getLogger(__name__)
 
 # narrow_copy (kunlunxin / XPU override).
@@ -405,6 +422,124 @@ def _kg_nc_backward_kernel(
     tl.store(O + i, value, mask=mask)
 
 
+@triton.jit(do_not_specialize=["g_ptr", "o_ptr", "R"])
+def _narrow_bwd_out_kernel(
+    g_ptr,
+    o_ptr,
+    R,
+    W: tl.constexpr,  # input size along the narrowed (trailing) dim
+    L: tl.constexpr,  # length of the narrowed span
+    START: tl.constexpr,
+    ROWS: tl.constexpr,  # output rows per program
+    DTYPE: tl.constexpr,  # transfer dtype (2-byte dtypes use a float16 view)
+):
+    # Single-pass output-driven write through an on-chip UNI_SRAM tile: the
+    # tile is zero-filled, the corresponding grad rows are copied into the
+    # [0, START, L] subview with one 2D DMA, then the whole tile is written to
+    # the contiguous output with a second 2D DMA.  This writes every output
+    # element once (instead of a full zero fill followed by a strided scatter)
+    # and replaces per-row DMA segments with one tile transfer.
+    pid = tl.program_id(0)
+    r0 = pid * ROWS
+    n_rows = tl.minimum(R - r0, ROWS)
+    buf = tle.dsa.alloc([ROWS, W], DTYPE, tle.dsa.UNI_SRAM)
+    tle.dsa.fill(buf, 0.0)
+    sub = tle.dsa.subview(buf, [0, START], [ROWS, L])
+    rr = tl.arange(0, ROWS)[:, None]
+    cc = tl.arange(0, L)[None, :]
+    src = g_ptr + (r0 + rr) * L + cc
+    tle.dsa.copy(src, sub, sizes=[n_rows, L])
+    dr = tl.arange(0, ROWS)[:, None]
+    dc = tl.arange(0, W)[None, :]
+    dst = o_ptr + (r0 + dr) * W + dc
+    tle.dsa.copy(buf, dst, sizes=[n_rows, W])
+
+
+_BWD_BLOCK = 1024
+_ZERO_BLOCK = 16384
+_ZERO_WARPS = 16
+_NARROW_BWD_CODE = {}
+_BWD_OUT_ROWS_MAX = 32
+_BWD_OUT_SRAM_BYTES = 256 * 1024
+_TLE_VIEW_DTYPE = {
+    torch.float32: (None, tl.float32),
+    torch.float16: (None, tl.float16),
+    # bf16 direct uni_sram transfers are wrong on this stack; move the same
+    # 2-byte bits through a float16 view (0.0 is 0x0000 in both formats).
+    torch.bfloat16: (torch.float16, tl.float16),
+}
+
+
+@triton.jit
+def _narrow_bwd_zero_kernel(out_ptr, N, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    zero = tl.zeros((BLOCK,), out_ptr.dtype.element_ty)
+    tl.store(out_ptr + i, zero, mask=i < N)
+
+
+def _np2(x):
+    return 1 << (x - 1).bit_length() if x > 1 else 1
+
+
+def _fused_out_cfg(shape, dtype, dim, start, length, pre):
+    if not (_HAS_TLE_LANG and tle_dma_available()):
+        return None
+    entry = _TLE_VIEW_DTYPE.get(dtype)
+    if entry is None or len(shape) == 0 or dim != len(shape) - 1:
+        return None
+    size = shape[dim]
+    if size < 2 or (size & (size - 1)):
+        return None
+    if length < 2 or (length & (length - 1)):
+        return None
+    if start < 0 or start + length > size or pre < 1:
+        return None
+    es = 4 if dtype == torch.float32 else 2
+    max_rows = _BWD_OUT_SRAM_BYTES // (size * es)
+    if max_rows < 1:
+        return None
+    cap = min(_BWD_OUT_ROWS_MAX, max_rows, _np2(pre))
+    if cap < 1:
+        return None
+    rows = 1 << (cap.bit_length() - 1)
+    return rows, entry[0], entry[1]
+
+
+def _narrow_bwd_launch(kernel, key, grid, args, num_warps=4):
+    runner = _NARROW_BWD_CODE.get(key)
+    if runner is None:
+        # First call compiles and executes; cache the compiled launcher so
+        # steady-state calls skip the kernel[grid] dispatch path.
+        compiled = kernel[grid](*args, num_warps=num_warps)
+        _NARROW_BWD_CODE[key] = compiled[(grid[0], 1, 1)]
+    else:
+        runner(*args)
+
+
+def _narrow_bwd_zero_out(out, n, base):
+    es = out.element_size()
+    if es == 2 and n >= 2 and (n & 1) == 0:
+        # 2-byte zero stores (bf16 in particular) scalarize badly on XPU;
+        # zero-fill the same bytes as int32 words instead.
+        z = out.reshape(-1).view(torch.int32)
+        nw = n >> 1
+        _narrow_bwd_launch(
+            _narrow_bwd_zero_kernel,
+            (base, "zero32"),
+            (triton.cdiv(nw, _ZERO_BLOCK),),
+            (z, nw, _ZERO_BLOCK),
+            num_warps=_ZERO_WARPS,
+        )
+    else:
+        _narrow_bwd_launch(
+            _narrow_bwd_zero_kernel,
+            (base, "zero", es),
+            (triton.cdiv(n, _ZERO_BLOCK),),
+            (out, n, _ZERO_BLOCK),
+            num_warps=_ZERO_WARPS,
+        )
+
+
 def _make_narrow_backward(inp, dim, start, length):
     shape = tuple(inp.shape)
     dtype = inp.dtype
@@ -416,28 +551,91 @@ def _make_narrow_backward(inp, dim, start, length):
     post = math.prod(shape[dim + 1 :])
     n = inp.numel()
     gshape = shape[:dim] + (length,) + shape[dim + 1 :]
-    block = 1024
+    block = _BWD_BLOCK
     grid = (triton.cdiv(n, block),)
+    pre = n // size if size else 0
+    base = (device, dtype, shape, dim, start, length)
+    fused_cfg = _fused_out_cfg(shape, dtype, dim, start, length, pre)
+    use_tle = _HAS_TLE_LANG and tle_dma_available() and tle_copy is not None
 
     def backward(grad):
         out = torch.empty(shape, dtype=dtype, device=device)
         if not n:
             return out
         contiguous = grad.is_contiguous()
+        grad_align = grad.data_ptr() & 15
         strides = () if contiguous or length == 0 else tuple(grad.stride())
         with torch_device_fn.device(device):
-            _kg_nc_backward_kernel[grid](
-                grad,
-                out,
-                n,
-                DIM=size,
-                POST=post,
-                START=start,
-                LENGTH=length,
-                GSHAPE=gshape,
-                GS=strides,
-                CONTIGUOUS=contiguous,
-                BLOCK=block,
+            if not length:
+                _narrow_bwd_zero_out(out, n, base)
+                return out
+            if contiguous:
+                if fused_cfg is not None and grad_align == 0:
+                    rows, view_dtype, tle_dtype = fused_cfg
+                    g_arg = grad if view_dtype is None else grad.view(view_dtype)
+                    o_arg = out if view_dtype is None else out.view(view_dtype)
+                    g_grid = (triton.cdiv(pre, rows),)
+                    key = (base, "out", rows)
+                    runner = _NARROW_BWD_CODE.get(key)
+                    if runner is None:
+                        compiled = _narrow_bwd_out_kernel[g_grid](
+                            g_arg,
+                            o_arg,
+                            pre,
+                            W=size,
+                            L=length,
+                            START=start,
+                            ROWS=rows,
+                            DTYPE=tle_dtype,
+                            is_sdnn=True,
+                            num_stages=2,
+                        )
+                        _NARROW_BWD_CODE[key] = compiled[(g_grid[0], 1, 1)]
+                    else:
+                        runner(g_arg, o_arg, pre)
+                    return out
+                if use_tle and n >= 1 << 16 and tuple(grad.shape) == gshape:
+                    _narrow_bwd_zero_out(out, n, base)
+                    if tle_copy(grad, out.narrow(dim, start, length)):
+                        return out
+                    # tle_copy could not express this layout: the generic
+                    # scatter kernel below overwrites the whole output.
+                _narrow_bwd_launch(
+                    _kg_nc_backward_kernel,
+                    (base, "scatter", contiguous, gshape, strides, grad_align),
+                    grid,
+                    (
+                        grad,
+                        out,
+                        n,
+                        size,
+                        post,
+                        start,
+                        length,
+                        gshape,
+                        strides,
+                        contiguous,
+                        block,
+                    ),
+                )
+                return out
+            _narrow_bwd_launch(
+                _kg_nc_backward_kernel,
+                (base, "scatter", contiguous, gshape, strides, grad_align),
+                grid,
+                (
+                    grad,
+                    out,
+                    n,
+                    size,
+                    post,
+                    start,
+                    length,
+                    gshape,
+                    strides,
+                    contiguous,
+                    block,
+                ),
             )
         return out
 

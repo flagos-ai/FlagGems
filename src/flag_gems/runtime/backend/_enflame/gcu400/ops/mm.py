@@ -27,7 +27,9 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.bmm import _matrix_gradients_kernel
 from flag_gems.utils import libentry, libtuner
+from flag_gems.utils.gemm_contract import matrix_contract
 
 logger = logging.getLogger(__name__)
 
@@ -481,6 +483,7 @@ def _launch_legacy_mm(a, b, c, M, K, N):
     )
 
 
+@matrix_contract(2)
 def mm(a, b):
     logger.debug("GEMS_ENFLAME_GCU400 MM")
     if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
@@ -547,6 +550,7 @@ def _mm_forward(a, b):
     return c
 
 
+@matrix_contract(2, out=True, contiguous_out=True)
 def mm_out(a, b, *, out):
     logger.debug("GEMS_ENFLAME_GCU400 MM_OUT")
     assert a.shape[1] == b.shape[0], "incompatible dimensions"
@@ -930,6 +934,62 @@ def _fused_mm_backward(grad_output, a, b, grad_a, grad_b, need_a, need_b):
     m, k = a.shape
     n = b.shape[1]
     tiles_a, tiles_b = _fused_backward_launch_config(m, n, k, a.dtype, need_a, need_b)
+    if (
+        need_a
+        and need_b
+        and min(m, n, k) > 1
+        and m % 128 == 0
+        and n % 128 == 0
+        and k % 128 == 0
+        and grad_output.stride(1) == 1
+        and a.stride(1) == 1
+        and b.stride(1) == 1
+        and m * n * k < _native_mm_work_threshold(a.dtype)
+        and k < _MM_LONG_K_THRESHOLD
+        and m * k < _INT32_ELEMENT_LIMIT
+        and k * n < _INT32_ELEMENT_LIMIT
+        and m * n < _INT32_ELEMENT_LIMIT
+    ):
+        meta = (
+            1,
+            m,
+            k,
+            n,
+            0,
+            a.stride(0),
+            a.stride(1),
+            0,
+            b.stride(0),
+            b.stride(1),
+            0,
+            grad_output.stride(0),
+            grad_output.stride(1),
+        )
+        block_m, block_n, block_k = 64, 128, 128
+        grid = (
+            triton.cdiv(m, block_m) * triton.cdiv(k, block_n)
+            + triton.cdiv(k, block_m) * triton.cdiv(n, block_n),
+        )
+        _matrix_gradients_kernel[grid](
+            a,
+            b,
+            grad_output,
+            grad_a,
+            grad_b,
+            None,
+            meta,
+            1.0,
+            1.0,
+            True,
+            True,
+            False,
+            block_m,
+            block_n,
+            block_k,
+            num_warps=2,
+            num_stages=2,
+        )
+        return
     if need_a and tiles_a > 0:
         mm_out(grad_output, b.transpose(0, 1), out=grad_a)
     if need_b and tiles_b > 0:
