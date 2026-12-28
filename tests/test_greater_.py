@@ -43,7 +43,8 @@ def test_greater_(shape, dtype):
 
 @pytest.mark.greater_
 @pytest.mark.parametrize("dtype", [pytest.param(torch.float64, marks=_SKIP_FP64)])
-def test_greater_fp64_precision(dtype):
+@pytest.mark.parametrize("scalar", [False, True])
+def test_greater_fp64_precision(dtype, scalar):
     """Test that float64 precision is preserved and not converted to float32.
 
     This test uses values that are distinguishable in float64 but would
@@ -58,9 +59,11 @@ def test_greater_fp64_precision(dtype):
     val2 = 16777216.4
 
     inp1 = torch.tensor([val1], dtype=dtype, device=flag_gems.device)
-    inp2 = torch.tensor([val2], dtype=dtype, device=flag_gems.device)
+    inp2 = (
+        val2 if scalar else torch.tensor([val2], dtype=dtype, device=flag_gems.device)
+    )
     ref_inp1 = utils.to_reference(inp1)
-    ref_inp2 = utils.to_reference(inp2)
+    ref_inp2 = inp2 if scalar else utils.to_reference(inp2)
 
     ref_inp1.greater_(ref_inp2)
     flag_gems.greater_(inp1, inp2)
