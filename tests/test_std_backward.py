@@ -113,8 +113,21 @@ def test_std_backward_dispatch(dim, keepdim, correction, constant):
 @pytest.mark.parametrize("dim", [None, -1, []])
 @pytest.mark.parametrize("correction", [0, 1])
 def test_std_backward_complex(dtype, dim, correction):
-    inp = torch.randn(3, 4, dtype=dtype, device=flag_gems.device).requires_grad_()
-    ref_inp = utils.to_reference(inp, True)
+    is_ascend = flag_gems.vendor_name == "ascend"
+    if is_ascend and dtype == torch.complex128:
+        pytest.skip("complex128 is not supported on Ascend")
+    if flag_gems.vendor_name == "enflame" and (
+        dtype == torch.complex128 or not utils.TO_CPU
+    ):
+        pytest.skip(
+            "enflame GCU has no native FP64 arithmetic for complex128 and "
+            "device ATen torch.std aborts on complex inputs; "
+            "complex64 runs only with --ref cpu"
+        )
+    sample_device = "cpu" if is_ascend else flag_gems.device
+    sample = torch.randn(3, 4, dtype=dtype, device=sample_device)
+    inp = sample.to(flag_gems.device).detach().requires_grad_()
+    ref_inp = utils.to_reference(sample, True).detach().requires_grad_()
     ref = torch.std(ref_inp, dim=dim, correction=correction)
     lib = torch.library.Library("aten", "IMPL")
     try:
@@ -124,7 +137,7 @@ def test_std_backward_complex(dtype, dim, correction):
         lib._destroy()
     grad = torch.randn_like(res)
     actual = torch.autograd.grad(res, inp, grad)[0]
-    expected = torch.autograd.grad(ref, ref_inp, utils.to_reference(grad, True))[0]
+    expected = torch.autograd.grad(ref, ref_inp, grad.to(ref))[0]
     utils.gems_assert_close(actual, expected.to(dtype=actual.dtype), dtype, atol=2e-5)
 
 

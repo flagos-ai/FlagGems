@@ -19,7 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.mode import _mode_byte, _mode_sort
+from flag_gems.ops.mode import ModeFunction, _mode_byte, _mode_sort
 from flag_gems.ops.sort import convert_to_uint_preverse_order
 from flag_gems.ops.topk import _get_iinfo_val
 from flag_gems.runtime import torch_device_fn
@@ -298,7 +298,23 @@ def _mode_radix_scatter(
         tl.store(Y + row * N + pos, x, col < N)
 
 
+class _AscendModeFunction(ModeFunction):
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim):
+        with torch.no_grad():
+            values, indices = mode(inp, dim, keepdim)
+        ctx.save_for_backward(indices)
+        ctx.dim = dim
+        ctx.keepdim = keepdim
+        ctx.sizes = tuple(inp.shape)
+        ctx.mark_non_differentiable(indices)
+        return values, indices
+
+
 def mode(inp, dim=-1, keepdim=False):
+    if torch.is_grad_enabled() and inp.requires_grad:
+        values, indices = _AscendModeFunction.apply(inp, dim, keepdim)
+        return ModeOut(values, indices)
     logger.debug("GEMS_ASCEND MODE")
     assert -inp.ndim <= dim < inp.ndim, "Invalid dim"
     if inp.dtype in (torch.int8, torch.uint8) and inp.shape[dim] > 0:

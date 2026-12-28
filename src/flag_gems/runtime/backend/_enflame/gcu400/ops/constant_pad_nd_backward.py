@@ -36,6 +36,8 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from triton import knobs
+from triton.runtime import driver as _triton_driver
 
 from flag_gems.utils import libentry
 
@@ -155,6 +157,8 @@ def _constant_pad_nd_backward_kernel(
 # shapes, stride and pad, so it is cached per key; the Triton kernel still
 # reads every gathered element and the output is freshly allocated each call.
 _BWD_PLAN_CACHE = {}
+_LAUNCHERS = {}
+_MAX_LAUNCHERS = 256
 
 
 def _build_bwd_plan(self_shape, gout_shape, gout_stride, pad):
@@ -235,9 +239,77 @@ def constant_pad_nd_backward(grad_output, self, pad, value=0):
         return sliced.clone()
     out = torch.empty(self_shape, dtype=self.dtype, device=self.device)
     _, rs, os_, es, ns, nrank, block, num_warps, grid, numel, wide = plan
-    _constant_pad_nd_backward_kernel[grid](
-        out,
-        grad_output,
+    runtime = knobs.runtime
+    hooks = runtime.launch_enter_hook.calls or runtime.launch_exit_hook.calls
+    aligned = (grad_output.data_ptr() % 16 == 0, out.data_ptr() % 16 == 0)
+    lkey = (key, grad_output.dtype, grad_output.device.index, aligned)
+    entry = None if hooks else _LAUNCHERS.get(lkey)
+    if entry is None:
+        resolved = _constant_pad_nd_backward_kernel.fn[(grid[0], 1, 1)](
+            out,
+            grad_output,
+            numel,
+            rs[0],
+            rs[1],
+            rs[2],
+            rs[3],
+            rs[4],
+            rs[5],
+            rs[6],
+            rs[7],
+            os_[0],
+            os_[1],
+            os_[2],
+            os_[3],
+            os_[4],
+            os_[5],
+            os_[6],
+            os_[7],
+            es[0],
+            es[1],
+            es[2],
+            es[3],
+            es[4],
+            es[5],
+            es[6],
+            es[7],
+            ns[0],
+            ns[1],
+            ns[2],
+            ns[3],
+            ns[4],
+            ns[5],
+            ns[6],
+            ns[7],
+            nrank,
+            block,
+            wide,
+            num_warps=num_warps,
+        )
+        if not hooks:
+            if len(_LAUNCHERS) >= _MAX_LAUNCHERS:
+                _LAUNCHERS.pop(next(iter(_LAUNCHERS)))
+            _LAUNCHERS[lkey] = (
+                resolved.run,
+                resolved.function,
+                resolved.packed_metadata,
+            )
+        return out
+    run, function, packed = entry
+    driver = _triton_driver.active
+    stream = driver.get_current_stream(driver.get_current_device())
+    run(
+        grid[0],
+        1,
+        1,
+        stream,
+        function,
+        packed,
+        None,
+        None,
+        None,
+        out.data_ptr(),
+        grad_output.data_ptr(),
         numel,
         rs[0],
         rs[1],
@@ -271,9 +343,8 @@ def constant_pad_nd_backward(grad_output, self, pad, value=0):
         ns[5],
         ns[6],
         ns[7],
-        RANK=nrank,
-        BLOCK=block,
-        WIDE=wide,
-        num_warps=num_warps,
+        nrank,
+        block,
+        wide,
     )
     return out
