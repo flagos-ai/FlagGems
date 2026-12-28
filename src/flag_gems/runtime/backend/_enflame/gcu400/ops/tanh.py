@@ -77,19 +77,42 @@ def tanh_backward_flat_kernel(
     out_ptr,
     N_total,
     BLOCK: tl.constexpr,
+    SINGLE_TILE: tl.constexpr,
+    EVEN: tl.constexpr,
 ):
     pid = tl.program_id(0)
     num_pids = tl.num_programs(0)
     arange = tl.arange(0, BLOCK)
 
-    num_blocks = (N_total + BLOCK - 1) // BLOCK
-    for block_id in tl.range(pid, num_blocks, num_pids):
-        off = block_id * BLOCK + arange
-        mask = off < N_total
-        dy = tl.load(dy_ptr + off, mask=mask).to(tl.float32)
-        y = tl.load(y_ptr + off, mask=mask).to(tl.float32)
-        dx = dy * (1.0 - y * y)
-        tl.store(out_ptr + off, dx, mask=mask)
+    # Single-tile shapes skip the grid-stride loop; its setup costs ~0.1us.
+    if SINGLE_TILE:
+        off = pid * BLOCK + arange
+        if EVEN:
+            dy = tl.load(dy_ptr + off).to(tl.float32)
+            y = tl.load(y_ptr + off).to(tl.float32)
+            dx = dy * (1.0 - y * y)
+            tl.store(out_ptr + off, dx)
+        else:
+            mask = off < N_total
+            dy = tl.load(dy_ptr + off, mask=mask).to(tl.float32)
+            y = tl.load(y_ptr + off, mask=mask).to(tl.float32)
+            dx = dy * (1.0 - y * y)
+            tl.store(out_ptr + off, dx, mask=mask)
+    else:
+        num_blocks = (N_total + BLOCK - 1) // BLOCK
+        for block_id in tl.range(pid, num_blocks, num_pids):
+            off = block_id * BLOCK + arange
+            if EVEN:
+                dy = tl.load(dy_ptr + off).to(tl.float32)
+                y = tl.load(y_ptr + off).to(tl.float32)
+                dx = dy * (1.0 - y * y)
+                tl.store(out_ptr + off, dx)
+            else:
+                mask = off < N_total
+                dy = tl.load(dy_ptr + off, mask=mask).to(tl.float32)
+                y = tl.load(y_ptr + off, mask=mask).to(tl.float32)
+                dx = dy * (1.0 - y * y)
+                tl.store(out_ptr + off, dx, mask=mask)
 
 
 def _choose_block_backward(N_total, itemsize):
@@ -201,7 +224,12 @@ def tanh_backward(grad_output, output):
 
     NUM_BLOCKS = triton.cdiv(N_total, BLOCK)
     grid_size = min(NUM_BLOCKS, NUM_SIPS * 2)
-    nw = 1 if N_total > (1 << 25) else 2
+    single_tile = NUM_BLOCKS == 1
+    even = N_total % BLOCK == 0
+    if single_tile:
+        nw = 4
+    else:
+        nw = 1 if N_total > (1 << 25) else 2
 
     with torch_device_fn.device(out_y.device):
         tanh_backward_flat_kernel[(grid_size,)](
@@ -210,6 +238,8 @@ def tanh_backward(grad_output, output):
             grad_input,
             N_total,
             BLOCK=BLOCK,
+            SINGLE_TILE=single_tile,
+            EVEN=even,
             num_warps=nw,
         )
     return grad_input

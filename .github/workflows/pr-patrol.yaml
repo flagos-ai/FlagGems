@@ -16,12 +16,12 @@ name: pr-patrol
 
 on:
   schedule:
-    # 02:13 CST (UTC+8) == 18:13 UTC
-    - cron: '13 18 * * *'
+    # 20:13 Beijing time (UTC+8) == 12:13 UTC; GitHub may delay execution.
+    - cron: '13 12 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Run in dry-run mode (no GitHub labels/comments updated)'
+        description: 'Preview only (no GitHub writes, CI approvals, or PR closures)'
         type: boolean
         default: false
       comment:
@@ -34,18 +34,27 @@ on:
         default: true
 
 permissions:
+  actions: write
   contents: read
   pull-requests: write
   issues: write
 
+concurrency:
+  group: pr-patrol
+  cancel-in-progress: false
+
 jobs:
   patrol:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 1
+          sparse-checkout: |
+            .github/scripts/pr_patrol.py
+            .github/scripts/check_pr_body.py
+          sparse-checkout-cone-mode: false
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
         with:
@@ -57,7 +66,7 @@ jobs:
           FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
           FEISHU_CHAT_ID: ${{ secrets.FEISHU_CHAT_ID }}
         run: |
-          ARGS="--repo ${{ github.repository }}"
+          ARGS="--repo ${{ github.repository }} --approve-ci --inactivity"
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
             ARGS="$ARGS --dry-run"
           fi

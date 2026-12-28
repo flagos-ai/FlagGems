@@ -106,6 +106,13 @@ def _mode_backward_gems(inp, dim=-1):
 
 @pytest.mark.mode_backward
 @pytest.mark.mode
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "the native torch.mode baseline aborts the GCU process "
+        "(topsatenMode requires int32 indices), so there is no native baseline"
+    ),
+)
 @pytest.mark.parametrize("dtype", consts.FLOAT_DTYPES)
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"

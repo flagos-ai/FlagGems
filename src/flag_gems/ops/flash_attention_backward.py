@@ -24,6 +24,7 @@ import triton.language as tl
 
 from flag_gems.runtime import device
 from flag_gems.utils import libentry, libtuner
+from flag_gems.utils.cann_version import get_cann_version
 
 try:
     from triton.knobs import autotuning as _autotuning_knobs
@@ -35,8 +36,6 @@ logger = logging.getLogger(__name__)
 
 _COMPENSATED_DV_PRECISION = "split"
 if device.vendor_name == "ascend":
-    from torch_npu.npu.utils import get_cann_version
-
     # CANN 9.1.1 miscompiles the FP32 dV dot. Keep IEEE accumulation on
     # toolchains where it works, particularly for causal attention.
     _COMPENSATED_DV_PRECISION = (
