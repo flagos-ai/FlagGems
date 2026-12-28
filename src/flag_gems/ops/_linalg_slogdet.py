@@ -18,6 +18,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -363,6 +364,7 @@ class _SlogdetAutograd(torch.autograd.Function):
         return sign, logabsdet, LU, pivots
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, grad_sign, grad_logabsdet, grad_LU, grad_pivots):
         (A,) = ctx.saved_tensors
         if not ctx.needs_input_grad[0]:

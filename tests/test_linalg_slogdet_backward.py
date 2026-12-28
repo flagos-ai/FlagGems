@@ -84,12 +84,14 @@ def _dispatch_enabled(include):
     private ``Library`` keeps the registration from leaking into the next
     parametrization.
     """
+    prev_registrar = flag_gems.current_work_registrar
     lib = torch.library.Library("aten", "IMPL")
     try:
         flag_gems.only_enable(lib=lib, include=include)
         yield
     finally:
         lib._destroy()
+        flag_gems.current_work_registrar = prev_registrar
 
 
 @pytest.mark.linalg_slogdet_backward
@@ -161,14 +163,15 @@ def test_linalg_slogdet_backward_needs_pivoting(shape, dtype):
     """
     n = shape[-1]
     A = _well_conditioned(shape, dtype)
-    # A transposed view is non-contiguous, and zeroing the first column above
-    # the diagonal forces a row swap in the first elimination step while the
-    # large diagonal keeps the matrix nonsingular.
+    # Transpose first, then cyclically shift rows so column k's dominant entry
+    # sits in row (k + 1) % n != k, deterministically forcing pivot swaps while
+    # preserving the matrix's condition number.
     A = A.transpose(-1, -2)
     assert not A.is_contiguous()
     A = A.contiguous()
+    if n >= 2:
+        A = torch.roll(A, shifts=1, dims=-2)
     A = A.clone()
-    A[..., 0, 1:] = 0.0
 
     grad_logabsdet = _grad_logabsdet(shape, dtype)
     res_A = A.clone().requires_grad_(True)
