@@ -355,8 +355,7 @@ def copy_sparse_to_sparse_(self, src, non_blocking=False):
         # dimensionality.  Checking only shared shape coordinates would let a
         # (2,) COO source replace a (2, 2) destination before ATen rejects it.
         if self._nnz() != 0 and (
-            self.sparse_dim() != src.sparse_dim()
-            or self.dense_dim() != src.dense_dim()
+            self.sparse_dim() != src.sparse_dim() or self.dense_dim() != src.dense_dim()
         ):
             raise RuntimeError(
                 "sparse and dense dimensions must match for a non-empty "
