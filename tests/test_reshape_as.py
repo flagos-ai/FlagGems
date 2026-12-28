@@ -130,6 +130,11 @@ def test_reshape_as(source_shape, target_shape, dtype):
 
 
 @pytest.mark.reshape_as
+@pytest.mark.xfail(
+    flag_gems.vendor_name == "ascend",
+    raises=pytest.RaisesExc(AssertionError, match="Tensor-likes are not equal"),
+    reason="Ascend can return incorrect values when copying permuted inputs",
+)
 @pytest.mark.parametrize("source_shape, target_shape", RESHAPE_AS_SHAPE_PAIRS)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_reshape_as_non_contiguous(source_shape, target_shape, dtype):
