@@ -436,6 +436,7 @@ from .linalg_tensorinv import linalg_tensorinv
 from .linear import linear
 from .linspace import linspace
 from .log1p import log1p
+from .log1p_ import log1p_
 from .log2 import log2
 from .log2_ import log2_
 from .log2_backward import log2_backward
@@ -1098,6 +1099,7 @@ __all__ = [
     "linspace",
     "log10_out",
     "log1p",
+    "log1p_",
     "log2",
     "log2_",
     "log2_backward",
