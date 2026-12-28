@@ -343,6 +343,10 @@ def test_max_backward_dim_noncontiguous(shape, perm, dim, keepdim, dtype):
 @pytest.mark.max_backward
 @pytest.mark.parametrize("shape, perm, dim", NONCONTIG_BACKWARD_CASES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend max/max_dim vendor override is forward-only",
+)
 def test_max_backward_dim_noncontiguous_autograd(shape, perm, dim, dtype):
     """``MaxDimFunction`` saves the original non-contiguous input too."""
     base = torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
