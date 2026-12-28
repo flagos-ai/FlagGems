@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.sgn_ import sgn_ as _generic_sgn_inplace
+
 try:
     from triton.runtime import driver as _triton_driver
 except Exception:
@@ -271,20 +273,35 @@ def sgn_(*args, **kwargs):
     if x is None:
         raise TypeError("sgn_ expects a single Tensor argument")
 
+    if (
+        (torch.is_grad_enabled() and x.requires_grad)
+        or x.is_neg()
+        or x.is_conj()
+        or not x.is_contiguous()
+    ):
+        return _generic_sgn_inplace(x)
+
+    _sgn_inplace_contiguous(x)
+    if not torch._C._dispatch_tls_is_dispatch_key_excluded(
+        torch._C.DispatchKey.ADInplaceOrView
+    ):
+        torch.autograd.graph.increment_version(x)
+    return x
+
+
+def _sgn_inplace_contiguous(x):
     if x.is_complex() or x.dtype not in _FAST_DTYPES:
         return _sgn_impl(x, x)
 
     n = x.numel()
     if n == 0:
         return x
-    buf = x if x.is_contiguous() else x.contiguous()
-
-    elem_size = buf.element_size()
+    elem_size = x.element_size()
     if elem_size >= 8:
         max_block = 2048
     elif elem_size >= 4:
         max_block = 6144
-    elif buf.dtype == torch.bfloat16:
+    elif x.dtype == torch.bfloat16:
         max_block = 8192
     else:
         max_block = 12288
@@ -293,7 +310,5 @@ def sgn_(*args, **kwargs):
     # The out-of-place kernel vectorizes better on Ascend than the dedicated
     # in-place variant; passing the same buffer for input/output is safe for
     # this elementwise op (every lane loads its element before storing it).
-    _sgn_ascend_kernel[grid](buf, buf, n, BLOCK=block)
-    if buf is not x:
-        x.copy_(buf)
+    _sgn_ascend_kernel[grid](x, x, n, BLOCK=block)
     return x
