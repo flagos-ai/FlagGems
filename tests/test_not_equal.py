@@ -281,15 +281,84 @@ def test_not_equal_scalar_strided_views(view):
         inp = torch.tensor([[True, False], [False, True]], device=flag_gems.device).t()
         scalar = True
     expected = inp.cpu() != scalar
-    # Call the scalar entry point directly: flag_gems.not_equal is overridden by
-    # the Ascend backend, which would hide this kernel behind the vendor copy.
     utils.gems_assert_equal(flag_gems.not_equal_scalar(inp, scalar), expected)
+
+
+def _generic_scalar_namespace():
+    """The globals of the generic scalar entry, or None behind a copy of a backend."""
+    namespace = getattr(flag_gems.not_equal_scalar, "__globals__", {})
+    return namespace if "_ne_strided_scalar_kernel" in namespace else None
+
+
+class _LaunchCounter:
+    """Stands in for a kernel and counts its launches."""
+
+    def __init__(self, kernel, launches):
+        self._kernel = kernel
+        self._launches = launches
+
+    def __getitem__(self, grid):
+        launch = self._kernel[grid]
+
+        def counted(*args, **kwargs):
+            self._launches.append(1)
+            return launch(*args, **kwargs)
+
+        return counted
+
+
+@pytest.mark.not_equal
+@pytest.mark.not_equal_scalar
+@pytest.mark.skipif(flag_gems.vendor_name == "metax", reason="a view is copied there")
+@pytest.mark.parametrize(
+    "layout, expected",
+    [("contiguous", (1, 0, 0)), ("transpose", (0, 1, 0)), ("rank_nine", (1, 0, 1))],
+)
+def test_not_equal_scalar_kernel_per_input(monkeypatch, layout, expected):
+    # Launches of the flat kernel, of the strided kernel and of the dense
+    # buffer (FlagGems' `contiguous`), in that order: a contiguous input, a
+    # view the strided kernel addresses, and a view beyond its eight
+    # dimensions.
+    namespace = _generic_scalar_namespace()
+    if namespace is None:
+        pytest.skip("the backend serves the scalar entry with a kernel of its own")
+    if layout == "transpose":
+        inp = torch.randint(0, 3, (8, 5), device=flag_gems.device).t()
+    elif layout == "rank_nine":
+        inp = torch.randint(
+            0, 3, (2, 2, 1, 1, 2, 1, 2, 1, 2), device=flag_gems.device
+        ).transpose(0, 1)
+    else:
+        inp = torch.randint(0, 3, (8, 5), device=flag_gems.device)
+    flat, strided, dense = [], [], []
+    contiguous = namespace.get("contiguous")
+
+    def counted_contiguous(inp_):
+        dense.append(1)
+        return contiguous(inp_)
+
+    monkeypatch.setitem(
+        namespace,
+        "_ne_scalar_kernel",
+        _LaunchCounter(namespace["_ne_scalar_kernel"], flat),
+    )
+    monkeypatch.setitem(
+        namespace,
+        "_ne_strided_scalar_kernel",
+        _LaunchCounter(namespace["_ne_strided_scalar_kernel"], strided),
+    )
+    if contiguous is not None:
+        monkeypatch.setitem(namespace, "contiguous", counted_contiguous)
+    utils.gems_assert_equal(flag_gems.not_equal_scalar(inp, 1), inp.cpu() != 1)
+    assert (len(flat), len(strided), len(dense)) == expected
 
 
 @pytest.mark.not_equal
 @pytest.mark.not_equal_scalar
 @pytest.mark.parametrize("contiguous", [True, False])
 def test_not_equal_scalar_rank_above_eight(contiguous):
+    if _generic_scalar_namespace() is None:
+        pytest.skip("the backend serves the scalar entry with a kernel of its own")
     # The strided kernel takes eight dimensions. A contiguous input needs none
     # of them, and any other is read from a dense buffer.
     inp = torch.randint(0, 3, (2, 2, 1, 1, 2, 1, 2, 1, 2), device=flag_gems.device)
@@ -303,6 +372,8 @@ def test_not_equal_scalar_rank_above_eight(contiguous):
 @pytest.mark.not_equal_scalar
 @pytest.mark.skipif(utils.QUICK_MODE, reason="2 GiB of output")
 def test_not_equal_scalar_strided_beyond_int32():
+    if _generic_scalar_namespace() is None:
+        pytest.skip("the backend serves the scalar entry with a kernel of its own")
     # The strided kernel addresses the input in int32: with more elements than
     # that, or with offsets from the first element that pass it, the input is
     # read from a dense buffer. The values alternate between 0 and 7, so a

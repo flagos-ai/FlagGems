@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.contiguous import contiguous
 from flag_gems.runtime import device as _runtime_device
 from flag_gems.utils import pointwise_dynamic
 
@@ -421,20 +422,46 @@ def _broadcast_strides(t, out_shape):
     return res
 
 
+def _without_leading_ones(t):
+    """Shape and strides of ``t`` without its leading dimensions of size 1."""
+    shape, strides = list(t.shape), list(t.stride())
+    while len(shape) > _MAX_RANK and shape[0] == 1:
+        shape.pop(0)
+        strides.pop(0)
+    return shape, strides
+
+
+def _strided_reach(t):
+    """Whether the strided kernel can address ``t``.
+
+    The kernel takes eight dimensions and accumulates in int32: the element
+    count, and the largest offset from the first element that the remaining
+    strides produce, must both stay below 2**31.
+    """
+    shape, strides = _without_leading_ones(t)
+    return (
+        len(shape) <= _MAX_RANK
+        and t.numel() <= _INT32_MAX
+        and sum((size - 1) * stride for size, stride in zip(shape, strides))
+        <= _INT32_MAX
+    )
+
+
 def _run_scalar(t, s):
     if not t.is_contiguous():
         # MetaX mcPyTorch host-to-device copies of 4-D tensors land in NHWC
-        # strides (non-contiguous); the flat scalar kernel needs a dense buffer.
-        t = t.contiguous()
+        # strides (non-contiguous); there the input keeps reaching the kernel
+        # as a dense buffer.
+        if _runtime_device.vendor_name == "metax":
+            t = t.contiguous()
+        elif not _strided_reach(t):
+            # The strided kernel takes eight dimensions and addresses the input
+            # in int32: beyond that it is read from a dense buffer.
+            t = contiguous(t)
     n = t.numel()
     out = torch.empty(t.shape, dtype=torch.bool, device=t.device)
     if n == 0:
         return out
-    # The flat kernel reads storage offsets 0..n-1. A non-contiguous tensor's
-    # logical layout differs from its storage order, so materialise a
-    # C-contiguous copy first. The output keeps the original shape.
-    if not t.is_contiguous():
-        t = t.contiguous()
     if isinstance(s, bool):
         s = int(s)
     if isinstance(s, float):
@@ -463,13 +490,7 @@ def _run_scalar(t, s):
         return out
     # A strided scalar operand must honour the input strides; the flat scalar
     # kernel assumes contiguous storage and would read the wrong elements.
-    shape = list(t.shape)
-    strides = list(t.stride())
-    while len(shape) > _MAX_RANK and shape[0] == 1:
-        shape.pop(0)
-        strides.pop(0)
-    if len(shape) > _MAX_RANK:
-        raise NotImplementedError("not_equal: rank above 8 is not supported")
+    shape, strides = _without_leading_ones(t)
     pad = _MAX_RANK - len(shape)
     sa = [0] * pad + strides
     shp = [1] * pad + shape
