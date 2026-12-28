@@ -589,6 +589,7 @@ from .select_scatter import select_scatter
 from .selu import selu
 from .selu_ import selu_
 from .sgn import sgn
+from .sgn_ import sgn_
 from .sgn_out import sgn_out
 from .sign_ import sign_
 from .sign_out import sign_out
@@ -1312,6 +1313,7 @@ __all__ = [
     "selu",
     "selu_",
     "sgn",
+    "sgn_",
     "sgn_out",
     "sign_",
     "sign_out",
