@@ -108,7 +108,22 @@ def logspace(
     elif steps == 1:
         if isinstance(start, torch.Tensor):
             start = start.item()
-        out = torch.fill(out, float(base) ** float(start))
+        if out_dtype == torch.float64:
+            with torch_device_fn.device(out.device):
+                logspace_fp64_kernel[(1,)](
+                    out,
+                    out.stride(0),
+                    _float_to_i64_bits(start),
+                    _float_to_i64_bits(start),
+                    _float_to_i64_bits(0.0),
+                    _float_to_i64_bits(base),
+                    1,
+                    BLOCK_SIZE=1,
+                )
+        else:
+            from flag_gems.ops.fill import fill_scalar_
+
+            fill_scalar_(out, float(base) ** float(start))
     else:
         if isinstance(start, torch.Tensor):
             start = start.item()

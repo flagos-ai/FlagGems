@@ -21,6 +21,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
+from flag_gems.utils.gemm_contract import matrix_contract
 
 logger = logging.getLogger(__name__)
 
@@ -137,8 +138,9 @@ def get_higher_dtype(a, b):
             return a
 
 
+@matrix_contract(2)
 def mm(a, b):
-    logger.debug("GEMS_TSINGMICRO MM")
+    logger.debug("GEMS_TSINGMICRO_TX82 MM")
     device = a.device
     # handle non-contiguous inputs if necessary
     if a.stride(0) > 1 and a.stride(1) > 1:
@@ -188,6 +190,7 @@ def mm(a, b):
     return c
 
 
+@matrix_contract(2, out=True, contiguous_out=True)
 def mm_out(a, b, *, out):
     logger.debug("GEMS_TSINGMICRO MM_OUT")
     # handle non-contiguous inputs if necessary

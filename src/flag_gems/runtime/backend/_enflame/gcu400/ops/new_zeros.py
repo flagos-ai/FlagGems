@@ -224,7 +224,7 @@ def _zero_buffer(buf):
 def new_zeros(
     self, size, *, dtype=None, layout=None, device=None, pin_memory=None, out=None
 ):
-    logger.debug("GEMS_GCU400 NEW_ZEROS")
+    logger.debug("GEMS_ENFLAME_GCU400 NEW_ZEROS")
     size_t = _as_size(size)
 
     if dtype is None:

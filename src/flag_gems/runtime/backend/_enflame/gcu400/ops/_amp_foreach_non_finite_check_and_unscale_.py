@@ -226,7 +226,7 @@ def _amp_foreach_non_finite_check_and_unscale_(
     Complex/integer/empty tensors are skipped, matching the previous
     behavior of this backend implementation.
     """
-    logger.debug("GEMS_ENFLAME AMP_FOREACH_NON_FINITE_CHECK_AND_UNSCALE")
+    logger.debug("GEMS_ENFLAME_GCU400 AMP_FOREACH_NON_FINITE_CHECK_AND_UNSCALE")
 
     if not isinstance(tensors, (list, tuple)):
         raise TypeError(f"Expected list or tuple of tensors, got {type(tensors)}")

@@ -1129,6 +1129,30 @@ def scaled_dot_product_attention(
     scale=None,
     enable_gqa=False,
 ):
+    # The Hygon kernel below is specialised for a small set of head dims. Model
+    # code routinely slices projections to dims outside that set (the mask
+    # broadcast tests use 72), and rejecting them outright breaks otherwise
+    # valid SDLA calls. Fall back to the generic Triton implementation, which
+    # pads the head axis to the next power of two and masks the padding, so any
+    # head dim runs. Keep the fallback at the public entry point so the whole
+    # autograd Function (forward and backward) comes from the generic module;
+    # mixing a generic forward with the specialised backward would misinterpret
+    # its log-sum-exp buffer.
+    if query.shape[-1] not in (16, 32, 64, 128, 256):
+        from flag_gems.ops.attention import (
+            scaled_dot_product_attention as _generic_sdpa,
+        )
+
+        return _generic_sdpa(
+            query,
+            key,
+            value,
+            attn_mask,
+            dropout_p,
+            is_causal,
+            scale,
+            enable_gqa,
+        )
     return ScaleDotProductAttention.apply(
         query,
         key,

@@ -40,9 +40,13 @@ elementwise sequential semantics would be broken by fusing) take the generic
 strided path instead.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 4096
 _STRIDED_BLOCK = 1024
@@ -313,6 +317,7 @@ def _launch_group(chunk, n):
 
 
 def foreach_atan_(self):
+    logger.debug("GEMS_ASCEND FOREACH_ATAN_")
     tensors = _check_list(self)
     if len(tensors) == 1:
         # fast path: no duplicate scan, no grouping, no extra list work

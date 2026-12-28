@@ -53,6 +53,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.linalg_lstsq import _LinalgLstsq, _lstsq_plan
+
 logger = logging.getLogger(__name__)
 
 _BUDGET_ELEMS = 36 * 1024 // 4
@@ -1360,7 +1362,18 @@ def _lstsq_wide(A, B, rcond):
 
 def linalg_lstsq(A, b, rcond=None, driver=None):
     logger.debug("GEMS_ASCEND LINALG_LSTSQ")
+    if (
+        torch.is_grad_enabled()
+        and (A.requires_grad or b.requires_grad)
+        and A.dtype == torch.float32
+        and driver in (None, "gels")
+        and _lstsq_plan(A, b) is not None
+    ):
+        return _LinalgLstsq.apply(A, b, rcond, driver, _linalg_lstsq_forward, wy_R)
+    return _linalg_lstsq_forward(A, b, rcond, driver)
 
+
+def _linalg_lstsq_forward(A, b, rcond, driver):
     if driver not in (None, "gels"):
         raise RuntimeError(
             "torch.linalg.lstsq: `driver` other than `gels` is not " "supported on CUDA"

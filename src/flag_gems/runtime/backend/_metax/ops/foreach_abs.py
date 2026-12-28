@@ -23,9 +23,13 @@ contiguous outputs, transposed/dense-permuted inputs keep their stride pattern,
 genuinely non-dense inputs get a dense buffer (values only, strides differ).
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _NUM_WARPS = 4
@@ -519,6 +523,7 @@ def _launch_one(t):
 
 
 def foreach_abs(self, *args, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_ABS")
     tensors = self
     if tensors is None:
         for key in ("self", "tensors", "input", "inputs"):

@@ -290,7 +290,7 @@ def fractional_max_pool2d(
         return_indices: Whether to return the max indices.
         _random_samples: Optional tensor of shape (N, C, 2) with values in [0, 1).
     """
-    logger.debug("GEMS_ENFLAME FRACTIONAL_MAX_POOL2D")
+    logger.debug("GEMS_ENFLAME_GCU400 FRACTIONAL_MAX_POOL2D")
     assert input.dim() == 4, f"Expected 4D input, got {input.dim()}D"
 
     in_n, in_c, in_h, in_w = input.shape
@@ -393,7 +393,7 @@ def fractional_max_pool2d_backward(
 
     Scatters gradients back to input positions using the indices from forward.
     """
-    logger.debug("GEMS_ENFLAME FRACTIONAL_MAX_POOL2D_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 FRACTIONAL_MAX_POOL2D_BACKWARD")
     if isinstance(kernel_size, int):
         kernel_h, kernel_w = kernel_size, kernel_size
     else:
@@ -417,16 +417,9 @@ def fractional_max_pool2d_backward(
     alpha_h = (in_h - kernel_h) / (out_h - 1) if out_h > 1 else 0.0
     alpha_w = (in_w - kernel_w) / (out_w - 1) if out_w > 1 else 0.0
     windows_disjoint = alpha_h >= kernel_h and alpha_w >= kernel_w
-    # When the output grid exactly tiles the input (out * kernel == in) and windows do not overlap, each input element
-    # is guaranteed to be written once, so the fill kernel for zeros initialization can be omitted.
-    fully_covered = (
-        windows_disjoint and in_h == out_h * kernel_h and in_w == out_w * kernel_w
-    )
 
-    if fully_covered:
-        grad_input = torch.empty_like(input, dtype=torch.float32)
-    else:
-        grad_input = torch.zeros_like(input, dtype=torch.float32)
+    # Only each window's argmax receives a gradient, so the buffer must always be zero-initialized.
+    grad_input = torch.zeros_like(input, dtype=torch.float32)
 
     if grad_input.numel() == 0:
         return grad_input.to(grad_output.dtype)

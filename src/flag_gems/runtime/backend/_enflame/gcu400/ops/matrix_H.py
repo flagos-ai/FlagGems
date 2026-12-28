@@ -31,11 +31,14 @@ Contract (identical to the generic implementation):
   * real input -> plain stride exchange.
 """
 
+import logging
 import warnings
 
 import torch
 
 from flag_gems import runtime
+
+logger = logging.getLogger(__name__)
 
 # Bind the C-level descriptors once: a per-call ``t.conj()`` / ``t.transpose()``
 # would pay a type-dictionary lookup plus a bound-method creation.
@@ -73,6 +76,7 @@ def _lazy_conj(self):
 
 
 def matrix_H(self):
+    logger.debug("GEMS_ENFLAME_GCU400 MATRIX_H")
     ndim = self.ndim
     if ndim == 2:
         # Hot path first: 2-D real input is a single stride exchange.

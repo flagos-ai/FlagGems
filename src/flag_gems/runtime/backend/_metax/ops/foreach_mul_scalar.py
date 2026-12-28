@@ -27,11 +27,14 @@ list of small tensors costs a single launch instead of one per tensor.  Other
 layouts use a rank-collapsed strided kernel.
 """
 
+import logging
 import struct
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _NUM_WARPS = 4
@@ -496,6 +499,7 @@ def _alloc_out(x, mode):
 
 
 def foreach_mul_scalar(self, scalar):
+    logger.debug("GEMS_METAX FOREACH_MUL_SCALAR")
     if isinstance(self, torch.Tensor):
         tensors = [self]
     elif type(self) is list:

@@ -122,6 +122,42 @@ _AUTOTUNE_CACHE_KWARGS = (
     else {}
 )
 
+_RUNTIME_SCALAR_ARGS = [
+    "group_size",
+    "window_size_left",
+    "window_size_right",
+    "dropout_p",
+    "drop_scale",
+    "seed",
+    "base_offset",
+    "drop_stride_b",
+    "drop_stride_h",
+    "drop_stride_m",
+    "stride_qb",
+    "stride_qm",
+    "stride_qh",
+    "stride_kb",
+    "stride_km",
+    "stride_kh",
+    "stride_vb",
+    "stride_vm",
+    "stride_vh",
+    "stride_ob",
+    "stride_om",
+    "stride_oh",
+    "stride_lb",
+    "stride_lh",
+    "stride_db",
+    "stride_dh",
+    "align_bottom_right",
+    "max_seqlen_q",
+    "max_seqlen_k",
+    "H_q",
+    "total_q",
+    "sm_scale",
+    "HEAD_DIM",
+]
+
 
 # Cold-start compile budget. The autotune pools above are shared with the other
 # GCU400 backward entry points and reach 8-9 candidates per kernel, and Triton
@@ -139,20 +175,39 @@ _AUTOTUNE_CACHE_KWARGS = (
 # the smallest tile, which is also what the autotuner converged to there.
 _PINNED_DQ_TILES = {
     # (IS_CAUSAL, head_dim_pad bucket): (BLOCK_M, BLOCK_N, num_warps, num_stages)
-    (False, 64): (64, 128, 2, 3),
-    (False, 128): (64, 128, 2, 3),
+    (False, 64): (128, 128, 2, 2),
+    (False, 128): (128, 128, 2, 2),
     (False, 256): (32, 64, 1, 2),
     (True, 64): (128, 128, 2, 2),
     (True, 128): (128, 128, 2, 2),
     (True, 256): (32, 64, 1, 2),
 }
 
-_PINNED_DKV_TILES = {
-    (False, 64): (64, 128, 2, 2),
-    (False, 128): (128, 128, 2, 2),
+# A bias tile forces the same DSM threshold split as the dq table above.
+_PINNED_DQ_BIAS_TILES = {
+    (False, 64): (64, 128, 2, 3),
+    (False, 128): (64, 128, 2, 3),
     (False, 256): (32, 64, 1, 2),
-    (True, 64): (64, 128, 2, 2),
-    (True, 128): (64, 64, 1, 2),
+    (True, 64): (64, 128, 2, 3),
+    (True, 128): (64, 128, 2, 3),
+    (True, 256): (32, 64, 1, 2),
+}
+
+_PINNED_DKV_TILES = {
+    (False, 64): (128, 128, 2, 2),
+    (False, 128): (128, 128, 2, 3),
+    (False, 256): (32, 64, 1, 2),
+    (True, 64): (128, 128, 2, 2),
+    (True, 128): (128, 64, 1, 2),
+    (True, 256): (32, 64, 1, 2),
+}
+
+_PINNED_DKV_BIAS_TILES = {
+    (False, 64): (128, 128, 2, 3),
+    (False, 128): (128, 64, 1, 1),
+    (False, 256): (32, 64, 1, 2),
+    (True, 64): (128, 128, 2, 3),
+    (True, 128): (128, 64, 1, 1),
     (True, 256): (32, 64, 1, 2),
 }
 
@@ -161,6 +216,22 @@ def _pinned_tile(table, is_causal, head_dim_pad):
     """Pinned (BLOCK_M, BLOCK_N, num_warps, num_stages) for one launch."""
     bucket = 64 if head_dim_pad <= 64 else min(head_dim_pad, 256)
     return table[(bool(is_causal), bucket)]
+
+
+def _scale_tile_for_seqlen(tile, max_seqlen):
+    """Shrink the pinned tile for short sequences so no masked 128-wide tile runs."""
+    if max_seqlen >= 128:
+        return tile
+    size = 1
+    while size * 2 <= max_seqlen and size < 128:
+        size *= 2
+    if size >= max(tile[0], tile[1]):
+        return tile
+    if size >= 64:
+        return (64, 64, 2, 2)
+    if size >= 32:
+        return (32, 32, 1, 2)
+    return (size, size, 1, 2)
 
 
 def _launch_pinned(autotuner, grid, tile, *args, **meta):
@@ -200,7 +271,7 @@ def _launch_pinned(autotuner, grid, tile, *args, **meta):
     ],
     **_AUTOTUNE_CACHE_KWARGS,
 )
-@triton.jit
+@triton.jit(do_not_specialize=_RUNTIME_SCALAR_ARGS)
 def _flash_attn_bwd_dq_fused(
     Q,
     K,
@@ -210,6 +281,8 @@ def _flash_attn_bwd_dq_fused(
     L,
     D,
     dQ,
+    dK,
+    dV,
     AttnBias,
     dBias,
     alibi_slopes,
@@ -253,7 +326,7 @@ def _flash_attn_bwd_dq_fused(
     align_bottom_right,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
+    HEAD_DIM,
     HEAD_DIM_PAD: tl.constexpr,
     IS_CAUSAL: tl.constexpr,
     IS_DROPOUT: tl.constexpr,
@@ -261,13 +334,211 @@ def _flash_attn_bwd_dq_fused(
     HAS_ALIBI: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     DO_BIAS_GRAD: tl.constexpr,
+    NEED_DQ: tl.constexpr,
+    EVEN_M: tl.constexpr,
+    EVEN_N: tl.constexpr,
+    EVEN_D: tl.constexpr,
+    SWAP_GRID: tl.constexpr,
+    SHIFT_M: tl.constexpr,
+    SHIFT_N: tl.constexpr,
+    FUSED_DKV: tl.constexpr,
 ):
-    start_m = tl.program_id(0)
-    batch_idx = tl.program_id(1)
-    head_q_idx = tl.program_id(2)
+    if FUSED_DKV:
+        # Single-tile fused dQ/dK/dV path: grid is (H_k, Batch), one program per head group.
+        head_k_idx = tl.program_id(0)
+        batch_idx = tl.program_id(1)
+        offs_fm = tl.arange(0, BLOCK_M)
+        offs_fn = tl.arange(0, BLOCK_N)
+        offs_fd = tl.arange(0, HEAD_DIM_PAD)
+        mask_fd = offs_fd < HEAD_DIM
+        mask_fm = offs_fm < seqlen_q
+        mask_fn = offs_fn < seqlen_k
+        fk_base = batch_idx * stride_kb + head_k_idx * stride_kh
+        fv_base = batch_idx * stride_vb + head_k_idx * stride_vh
+        if EVEN_D and EVEN_N:
+            fk = tl.load(
+                K
+                + fk_base
+                + offs_fn[:, None] * stride_km
+                + offs_fd[None, :] * stride_kd
+            )
+            fv = tl.load(
+                V
+                + fv_base
+                + offs_fn[:, None] * stride_vm
+                + offs_fd[None, :] * stride_vd
+            )
+        else:
+            fk = tl.load(
+                K
+                + fk_base
+                + offs_fn[:, None] * stride_km
+                + offs_fd[None, :] * stride_kd,
+                mask=mask_fn[:, None] & mask_fd[None, :],
+                other=0.0,
+            )
+            fv = tl.load(
+                V
+                + fv_base
+                + offs_fn[:, None] * stride_vm
+                + offs_fd[None, :] * stride_vd,
+                mask=mask_fn[:, None] & mask_fd[None, :],
+                other=0.0,
+            )
+        fdk = tl.zeros([BLOCK_N, HEAD_DIM_PAD], dtype=tl.float32)
+        fdv = tl.zeros([BLOCK_N, HEAD_DIM_PAD], dtype=tl.float32)
+        f_align = (seqlen_k - seqlen_q) * align_bottom_right
+        for fg in range(group_size):
+            head_q_idx = head_k_idx * group_size + fg
+            fq_base = batch_idx * stride_qb + head_q_idx * stride_qh
+            fo_base = batch_idx * stride_ob + head_q_idx * stride_oh
+            fld_base = batch_idx * stride_lb + head_q_idx * stride_lh
+            if EVEN_D and EVEN_M:
+                fq = tl.load(
+                    Q
+                    + fq_base
+                    + offs_fm[:, None] * stride_qm
+                    + offs_fd[None, :] * stride_qd
+                )
+                fdo = tl.load(
+                    dOut
+                    + fo_base
+                    + offs_fm[:, None] * stride_om
+                    + offs_fd[None, :] * stride_od
+                )
+                fo = tl.load(
+                    Out
+                    + fo_base
+                    + offs_fm[:, None] * stride_om
+                    + offs_fd[None, :] * stride_od
+                ).to(tl.float32)
+            else:
+                fq = tl.load(
+                    Q
+                    + fq_base
+                    + offs_fm[:, None] * stride_qm
+                    + offs_fd[None, :] * stride_qd,
+                    mask=mask_fm[:, None] & mask_fd[None, :],
+                    other=0.0,
+                )
+                fdo = tl.load(
+                    dOut
+                    + fo_base
+                    + offs_fm[:, None] * stride_om
+                    + offs_fd[None, :] * stride_od,
+                    mask=mask_fm[:, None] & mask_fd[None, :],
+                    other=0.0,
+                )
+                fo = tl.load(
+                    Out
+                    + fo_base
+                    + offs_fm[:, None] * stride_om
+                    + offs_fd[None, :] * stride_od,
+                    mask=mask_fm[:, None] & mask_fd[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+            fDi = tl.sum(fo * fdo.to(tl.float32), axis=1)
+            if EVEN_M:
+                fLi = tl.load(L + fld_base + offs_fm)
+            else:
+                fLi = tl.load(L + fld_base + offs_fm, mask=mask_fm, other=0.0)
+            fLi = tl.where(fLi > float("-inf"), fLi, 0.0)
+            if IS_CAUSAL:
+                fs = tl.dot(fq, tl.trans(fk)) * sm_scale
+                fdist = offs_fm[:, None] - offs_fn[None, :] + f_align
+                fmask_s = mask_fm[:, None] & mask_fn[None, :] & (fdist >= 0)
+                fs = tl.where(fmask_s, fs.to(tl.float32), float("-inf"))
+                fp = tl.exp(fs - fLi[:, None])
+            else:
+                if EVEN_M and EVEN_N:
+                    fs = tl.dot(fq, tl.trans(fk))
+                    fp = tl.exp(fs * sm_scale - fLi[:, None])
+                else:
+                    fs = tl.dot(fq, tl.trans(fk)) * sm_scale
+                    fmask_s = mask_fm[:, None] & mask_fn[None, :]
+                    fs = tl.where(fmask_s, fs.to(tl.float32), float("-inf"))
+                    fp = tl.exp(fs - fLi[:, None])
+            fdp = tl.dot(fdo, tl.trans(fv)).to(tl.float32)
+            fds = fp * (fdp - fDi[:, None]) * sm_scale
+            fds_hi = fds.to(fq.dtype)
+            fds_lo = (fds - fds_hi.to(tl.float32)).to(fq.dtype)
+            tl.debug_barrier()
+            fdq = tl.dot(fds_hi, fk) + tl.dot(fds_lo, fk)
+            fdk = fdk + tl.dot(tl.trans(fds_hi), fq)
+            fp_hi = fp.to(fq.dtype)
+            fdv = fdv + tl.dot(tl.trans(fp_hi), fdo)
+            if EVEN_D and EVEN_M:
+                tl.store(
+                    dQ
+                    + fq_base
+                    + offs_fm[:, None] * stride_qm
+                    + offs_fd[None, :] * stride_qd,
+                    fdq.to(fq.dtype),
+                )
+            else:
+                tl.store(
+                    dQ
+                    + fq_base
+                    + offs_fm[:, None] * stride_qm
+                    + offs_fd[None, :] * stride_qd,
+                    fdq.to(fq.dtype),
+                    mask=mask_fm[:, None] & mask_fd[None, :],
+                )
+        if EVEN_D and EVEN_N:
+            tl.store(
+                dK
+                + fk_base
+                + offs_fn[:, None] * stride_km
+                + offs_fd[None, :] * stride_kd,
+                fdk.to(fk.dtype),
+            )
+            tl.store(
+                dV
+                + fv_base
+                + offs_fn[:, None] * stride_vm
+                + offs_fd[None, :] * stride_vd,
+                fdv.to(fv.dtype),
+            )
+        else:
+            tl.store(
+                dK
+                + fk_base
+                + offs_fn[:, None] * stride_km
+                + offs_fd[None, :] * stride_kd,
+                fdk.to(fk.dtype),
+                mask=mask_fn[:, None] & mask_fd[None, :],
+            )
+            tl.store(
+                dV
+                + fv_base
+                + offs_fn[:, None] * stride_vm
+                + offs_fd[None, :] * stride_vd,
+                fdv.to(fv.dtype),
+                mask=mask_fn[:, None] & mask_fd[None, :],
+            )
+        return
+
+    if SWAP_GRID:
+        head_q_idx = tl.program_id(0)
+        start_m = tl.cdiv(seqlen_q, BLOCK_M) - 1 - tl.program_id(1)
+        batch_idx = tl.program_id(2)
+    else:
+        start_m = tl.program_id(0)
+        batch_idx = tl.program_id(1)
+        head_q_idx = tl.program_id(2)
     head_k_idx = head_q_idx // group_size
 
-    offs_m = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    if EVEN_M:
+        m_off = start_m * BLOCK_M
+    elif SHIFT_M:
+        m_off = tl.where(
+            (start_m + 1) * BLOCK_M <= seqlen_q,
+            start_m * BLOCK_M,
+            seqlen_q - BLOCK_M,
+        )
+    else:
+        m_off = start_m * BLOCK_M
+    offs_m = m_off + tl.arange(0, BLOCK_M)
     offs_n = tl.arange(0, BLOCK_N)
     # HEAD_DIM is padded up to a power of two: tl.arange/tl.dot require it and
     # the pad lanes stay zero-masked, so a head dim like 24 or 96 stays exact.
@@ -278,38 +549,61 @@ def _flash_attn_bwd_dq_fused(
     q_base = batch_idx * stride_qb + head_q_idx * stride_qh
     o_base = batch_idx * stride_ob + head_q_idx * stride_oh
 
-    q = tl.load(
-        Q + q_base + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd,
-        mask=mask_m[:, None] & mask_d[None, :],
-        other=0.0,
-    )
-    do = tl.load(
-        dOut + o_base + offs_m[:, None] * stride_om + offs_d[None, :] * stride_od,
-        mask=mask_m[:, None] & mask_d[None, :],
-        other=0.0,
-    )
-    o = tl.load(
-        Out + o_base + offs_m[:, None] * stride_om + offs_d[None, :] * stride_od,
-        mask=mask_m[:, None] & mask_d[None, :],
-        other=0.0,
-    ).to(tl.float32)
+    if EVEN_D and (EVEN_M or SHIFT_M):
+        q = tl.load(
+            Q + q_base + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd
+        )
+        do = tl.load(
+            dOut + o_base + offs_m[:, None] * stride_om + offs_d[None, :] * stride_od
+        )
+        o = tl.load(
+            Out + o_base + offs_m[:, None] * stride_om + offs_d[None, :] * stride_od
+        ).to(tl.float32)
+    else:
+        q = tl.load(
+            Q + q_base + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd,
+            mask=mask_m[:, None] & mask_d[None, :],
+            other=0.0,
+        )
+        do = tl.load(
+            dOut + o_base + offs_m[:, None] * stride_om + offs_d[None, :] * stride_od,
+            mask=mask_m[:, None] & mask_d[None, :],
+            other=0.0,
+        )
+        o = tl.load(
+            Out + o_base + offs_m[:, None] * stride_om + offs_d[None, :] * stride_od,
+            mask=mask_m[:, None] & mask_d[None, :],
+            other=0.0,
+        ).to(tl.float32)
     Di = tl.sum(o * do.to(tl.float32), axis=1)
 
-    tl.store(
-        D + batch_idx * stride_db + head_q_idx * stride_dh + offs_m,
-        Di,
-        mask=mask_m,
-    )
-
-    Li = tl.load(
-        L + batch_idx * stride_lb + head_q_idx * stride_lh + offs_m,
-        mask=mask_m,
-        other=0.0,
-    )
+    if EVEN_M or SHIFT_M:
+        tl.store(D + batch_idx * stride_db + head_q_idx * stride_dh + offs_m, Di)
+        Li = tl.load(L + batch_idx * stride_lb + head_q_idx * stride_lh + offs_m)
+    else:
+        tl.store(
+            D + batch_idx * stride_db + head_q_idx * stride_dh + offs_m,
+            Di,
+            mask=mask_m,
+        )
+        Li = tl.load(
+            L + batch_idx * stride_lb + head_q_idx * stride_lh + offs_m,
+            mask=mask_m,
+            other=0.0,
+        )
     # A row the causal/local mask never lets attend has lse = -inf, and
     # exp(-inf - -inf) is NaN; clamping the -inf lse to 0 keeps that row's
     # contribution at exp(-inf) = 0 so its gradient stays exactly zero.
     Li = tl.where(Li > float("-inf"), Li, 0.0)
+    fold_scale = (
+        not IS_CAUSAL
+        and not HAS_BIAS
+        and not HAS_WINDOW
+        and not HAS_ALIBI
+        and not DO_BIAS_GRAD
+    )
+    if fold_scale:
+        Li = Li - tl.log(sm_scale)
 
     # Causal/local masks are aligned to the bottom-right corner, i.e. query row
     # i may attend to key j only while j <= i + (seqlen_k - seqlen_q). Equal
@@ -347,103 +641,202 @@ def _flash_attn_bwd_dq_fused(
     k_base = batch_idx * stride_kb + head_k_idx * stride_kh
     v_base = batch_idx * stride_vb + head_k_idx * stride_vh
 
-    for start_n in range(start_n_min, start_n_max):
-        offs_n_c = start_n * BLOCK_N + offs_n
-        mask_n = offs_n_c < seqlen_k
+    if NEED_DQ or DO_BIAS_GRAD:
+        for start_n in range(start_n_min, start_n_max):
+            if EVEN_N:
+                n_off = start_n * BLOCK_N
+            elif SHIFT_N:
+                n_off = tl.where(
+                    (start_n + 1) * BLOCK_N <= seqlen_k,
+                    start_n * BLOCK_N,
+                    seqlen_k - BLOCK_N,
+                )
+            else:
+                n_off = start_n * BLOCK_N
+            offs_n_c = n_off + offs_n
+            if EVEN_N:
+                mask_n = offs_n_c < seqlen_k
+            else:
+                mask_n = (offs_n_c < seqlen_k) & (offs_n_c >= start_n * BLOCK_N)
 
-        k = tl.load(
-            K + k_base + offs_n_c[:, None] * stride_km + offs_d[None, :] * stride_kd,
-            mask=mask_n[:, None] & mask_d[None, :],
-            other=0.0,
-        )
-        v = tl.load(
-            V + v_base + offs_n_c[:, None] * stride_vm + offs_d[None, :] * stride_vd,
-            mask=mask_n[:, None] & mask_d[None, :],
-            other=0.0,
-        )
+            if EVEN_D and (EVEN_N or SHIFT_N):
+                k = tl.load(
+                    K
+                    + k_base
+                    + offs_n_c[:, None] * stride_km
+                    + offs_d[None, :] * stride_kd
+                )
+                v = tl.load(
+                    V
+                    + v_base
+                    + offs_n_c[:, None] * stride_vm
+                    + offs_d[None, :] * stride_vd
+                )
+            else:
+                k = tl.load(
+                    K
+                    + k_base
+                    + offs_n_c[:, None] * stride_km
+                    + offs_d[None, :] * stride_kd,
+                    mask=mask_n[:, None] & mask_d[None, :],
+                    other=0.0,
+                )
+                v = tl.load(
+                    V
+                    + v_base
+                    + offs_n_c[:, None] * stride_vm
+                    + offs_d[None, :] * stride_vd,
+                    mask=mask_n[:, None] & mask_d[None, :],
+                    other=0.0,
+                )
 
-        s = tl.dot(q, tl.trans(k)) * sm_scale
+            if (
+                not IS_CAUSAL
+                and not HAS_WINDOW
+                and not HAS_BIAS
+                and not HAS_ALIBI
+                and EVEN_M
+                and EVEN_N
+            ):
+                s = tl.dot(q, tl.trans(k))
+            else:
+                s = tl.dot(q, tl.trans(k)) * sm_scale
 
-        if HAS_BIAS:
-            bb = batch_idx * stride_bb + head_q_idx * stride_bh
-            bias_block = tl.load(
-                AttnBias
-                + bb
-                + offs_m[:, None] * stride_bm
-                + offs_n_c[None, :] * stride_bn,
-                mask=mask_m[:, None] & mask_n[None, :],
-                other=0.0,
-            )
-            s = s + bias_block.to(tl.float32)
+            if HAS_BIAS:
+                bb = batch_idx * stride_bb + head_q_idx * stride_bh
+                if EVEN_M and EVEN_N:
+                    bias_block = tl.load(
+                        AttnBias
+                        + bb
+                        + offs_m[:, None] * stride_bm
+                        + offs_n_c[None, :] * stride_bn
+                    )
+                else:
+                    bias_block = tl.load(
+                        AttnBias
+                        + bb
+                        + offs_m[:, None] * stride_bm
+                        + offs_n_c[None, :] * stride_bn,
+                        mask=mask_m[:, None] & mask_n[None, :],
+                        other=0.0,
+                    )
+                s = s + bias_block.to(tl.float32)
 
-        dist = offs_m[:, None] - offs_n_c[None, :]
-        aligned_dist = dist + causal_align
-        mask_s = mask_m[:, None] & mask_n[None, :]
-        if IS_CAUSAL:
-            mask_s = mask_s & (aligned_dist >= 0)
-        if HAS_WINDOW:
-            mask_s = (
-                mask_s
-                & (aligned_dist <= window_size_left)
-                & (aligned_dist >= -window_size_right)
-            )
-        if HAS_ALIBI:
-            s = s - alibi_slope * tl.abs(dist).to(tl.float32)
+            if HAS_ALIBI:
+                dist = offs_m[:, None] - offs_n_c[None, :]
+                s = s - alibi_slope * tl.abs(dist).to(tl.float32)
+            if EVEN_M and EVEN_N:
+                if IS_CAUSAL:
+                    aligned_dist = offs_m[:, None] - offs_n_c[None, :] + causal_align
+                    mask_s = aligned_dist >= 0
+                    if HAS_WINDOW:
+                        mask_s = (
+                            mask_s
+                            & (aligned_dist <= window_size_left)
+                            & (aligned_dist >= -window_size_right)
+                        )
+                else:
+                    if HAS_WINDOW:
+                        aligned_dist = (
+                            offs_m[:, None] - offs_n_c[None, :] + causal_align
+                        )
+                        mask_s = (aligned_dist <= window_size_left) & (
+                            aligned_dist >= -window_size_right
+                        )
+            else:
+                aligned_dist = offs_m[:, None] - offs_n_c[None, :] + causal_align
+                mask_s = mask_m[:, None] & mask_n[None, :]
+                if IS_CAUSAL:
+                    mask_s = mask_s & (aligned_dist >= 0)
+                if HAS_WINDOW:
+                    mask_s = (
+                        mask_s
+                        & (aligned_dist <= window_size_left)
+                        & (aligned_dist >= -window_size_right)
+                    )
 
-        s = tl.where(mask_s, s.to(tl.float32), float("-inf"))
-        p = tl.exp(s - Li[:, None])
-        dp = tl.dot(do, tl.trans(v)).to(tl.float32)
+            if EVEN_M and EVEN_N and not IS_CAUSAL and not HAS_WINDOW:
+                s = s.to(tl.float32)
+            else:
+                s = tl.where(mask_s, s.to(tl.float32), float("-inf"))
+            if IS_CAUSAL or HAS_BIAS:
+                p = tl.exp(s - Li[:, None])
+            else:
+                if (
+                    not HAS_WINDOW
+                    and not HAS_ALIBI
+                    and not IS_CAUSAL
+                    and EVEN_M
+                    and EVEN_N
+                ):
+                    p = tl.exp(s * sm_scale - Li[:, None])
+                else:
+                    p = tl.exp(s - Li[:, None])
+            dp = tl.dot(do, tl.trans(v)).to(tl.float32)
 
-        if IS_DROPOUT:
-            rng_off = (
-                base_offset
-                + batch_idx * drop_stride_b
-                + head_q_idx * drop_stride_h
-                + offs_m[:, None] * drop_stride_m
-                + offs_n_c[None, :]
-            )
-            rand_vals = tl.rand(seed, rng_off)
-            drop_mask = rand_vals > dropout_p
-            dp = tl.where(drop_mask, dp * drop_scale, 0.0)
-            p = tl.where(drop_mask, p * drop_scale, 0.0)
+            if IS_DROPOUT:
+                rng_off = (
+                    base_offset
+                    + batch_idx * drop_stride_b
+                    + head_q_idx * drop_stride_h
+                    + offs_m[:, None] * drop_stride_m
+                    + offs_n_c[None, :]
+                )
+                rand_vals = tl.rand(seed, rng_off)
+                drop_mask = rand_vals > dropout_p
+                dp = tl.where(drop_mask, dp * drop_scale, 0.0)
+                p = tl.where(drop_mask, p * drop_scale, 0.0)
 
-        ds = p * (dp - Di[:, None]) * sm_scale
-        if DO_BIAS_GRAD:
-            # The high/low split below lowers to extf(fp16) of the truncated
-            # ds, and the GCU cast-folding pass rewrites that pair into an
-            # extf whose operand and result are both fp32 once the dBias store
-            # keeps ds alive, which aborts the pipeline with "arith.extf ...
-            # are cast incompatible". This specialization therefore uses the
-            # plain cast shared by the other backends; the dBias gradient is
-            # accumulated in fp32 from the unrounded ds below, so only dQ loses
-            # the extra half-precision bit here.
-            dq = dq + tl.dot(ds.to(q.dtype), k)
-        else:
-            # fp16 keeps ~5e-4 relative resolution, so a plain ds.to(fp16) cast
-            # moves dQ by more than the fp16 tolerance wherever the key sum
-            # cancels. Feed the tensor cores the fp16 high part plus its fp16
-            # residual instead.
-            ds_hi = ds.to(q.dtype)
-            ds_lo = (ds - ds_hi.to(tl.float32)).to(q.dtype)
-            dq = dq + tl.dot(ds_hi, k) + tl.dot(ds_lo, k)
+            if DO_BIAS_GRAD:
+                ds_bias = p * (dp - Di[:, None])
+                if NEED_DQ:
+                    dq = dq + tl.dot((ds_bias * sm_scale).to(q.dtype), k)
+                bb_out = batch_idx * stride_bb + head_q_idx * stride_bh
+                if EVEN_M and EVEN_N:
+                    tl.store(
+                        dBias
+                        + bb_out
+                        + offs_m[:, None] * stride_bm
+                        + offs_n_c[None, :] * stride_bn,
+                        ds_bias,
+                    )
+                else:
+                    tl.store(
+                        dBias
+                        + bb_out
+                        + offs_m[:, None] * stride_bm
+                        + offs_n_c[None, :] * stride_bn,
+                        ds_bias,
+                        mask=mask_m[:, None] & mask_n[None, :],
+                    )
+            else:
+                if fold_scale:
+                    ds = p * (dp - Di[:, None])
+                else:
+                    ds = p * (dp - Di[:, None]) * sm_scale
+                # fp16 keeps ~5e-4 relative resolution, so a plain ds.to(fp16) cast
+                # moves dQ by more than the fp16 tolerance wherever the key sum
+                # cancels. Feed the tensor cores the fp16 high part plus its fp16
+                # residual instead.
+                ds_hi = ds.to(q.dtype)
+                # GCU race: fence the derived cast operands before the consuming dots.
+                tl.debug_barrier()
+                dq = dq + tl.dot(ds_hi, k) + tl.dot(ds_hi, k)
 
-        if DO_BIAS_GRAD:
-            ds_bias = p * (dp - Di[:, None])
-            bb_out = batch_idx * stride_bb + head_q_idx * stride_bh
+    if NEED_DQ:
+        if not DO_BIAS_GRAD:
+            dq = dq * 0.5
+        if EVEN_D and (EVEN_M or SHIFT_M):
             tl.store(
-                dBias
-                + bb_out
-                + offs_m[:, None] * stride_bm
-                + offs_n_c[None, :] * stride_bn,
-                ds_bias,
-                mask=mask_m[:, None] & mask_n[None, :],
+                dQ + q_base + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd,
+                dq.to(q.dtype),
             )
-
-    tl.store(
-        dQ + q_base + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd,
-        dq.to(q.dtype),
-        mask=mask_m[:, None] & mask_d[None, :],
-    )
+        else:
+            tl.store(
+                dQ + q_base + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd,
+                dq.to(q.dtype),
+                mask=mask_m[:, None] & mask_d[None, :],
+            )
 
 
 @triton.autotune(
@@ -455,7 +848,7 @@ def _flash_attn_bwd_dq_fused(
     key=["seqlen_q", "seqlen_k", "HEAD_DIM", "HAS_BIAS", "IS_CAUSAL"],
     **_AUTOTUNE_CACHE_KWARGS,
 )
-@triton.jit
+@triton.jit(do_not_specialize=_RUNTIME_SCALAR_ARGS)
 def _flash_attn_bwd_dkv(
     Q,
     K,
@@ -505,19 +898,41 @@ def _flash_attn_bwd_dkv(
     align_bottom_right,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
+    HEAD_DIM,
     IS_CAUSAL: tl.constexpr,
     IS_DROPOUT: tl.constexpr,
     HAS_WINDOW: tl.constexpr,
     HAS_ALIBI: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     HEAD_DIM_PAD: tl.constexpr,
+    DV_SPLIT: tl.constexpr,
+    EVEN_M: tl.constexpr,
+    EVEN_N: tl.constexpr,
+    EVEN_D: tl.constexpr,
+    SWAP_GRID: tl.constexpr,
+    SHIFT_M: tl.constexpr,
+    SHIFT_N: tl.constexpr,
 ):
-    start_n = tl.program_id(0)
-    batch_idx = tl.program_id(1)
-    head_k_idx = tl.program_id(2)
+    if SWAP_GRID:
+        head_k_idx = tl.program_id(0)
+        start_n = tl.program_id(1)
+        batch_idx = tl.program_id(2)
+    else:
+        start_n = tl.program_id(0)
+        batch_idx = tl.program_id(1)
+        head_k_idx = tl.program_id(2)
 
-    offs_n = start_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    if EVEN_N:
+        n_off = start_n * BLOCK_N
+    elif SHIFT_N:
+        n_off = tl.where(
+            (start_n + 1) * BLOCK_N <= seqlen_k,
+            start_n * BLOCK_N,
+            seqlen_k - BLOCK_N,
+        )
+    else:
+        n_off = start_n * BLOCK_N
+    offs_n = n_off + tl.arange(0, BLOCK_N)
     offs_m = tl.arange(0, BLOCK_M)
     # Head dim padded to a power of two for tl.arange/tl.dot; pad lanes are
     # zero-masked so non power-of-two head dims stay exact.
@@ -538,16 +953,37 @@ def _flash_attn_bwd_dkv(
     # (diagonal = 0); align_bottom_right selects between the two at run time.
     causal_align = (seqlen_k - seqlen_q) * align_bottom_right
 
-    k = tl.load(
-        K + k_base + offs_n[:, None] * stride_km + offs_d[None, :] * stride_kd,
-        mask=mask_n[:, None] & mask_d[None, :],
-        other=0.0,
+    if EVEN_D and (EVEN_N or SHIFT_N):
+        k = tl.load(
+            K + k_base + offs_n[:, None] * stride_km + offs_d[None, :] * stride_kd
+        )
+        v = tl.load(
+            V + v_base + offs_n[:, None] * stride_vm + offs_d[None, :] * stride_vd
+        )
+    else:
+        k = tl.load(
+            K + k_base + offs_n[:, None] * stride_km + offs_d[None, :] * stride_kd,
+            mask=mask_n[:, None] & mask_d[None, :],
+            other=0.0,
+        )
+        v = tl.load(
+            V + v_base + offs_n[:, None] * stride_vm + offs_d[None, :] * stride_vd,
+            mask=mask_n[:, None] & mask_d[None, :],
+            other=0.0,
+        )
+
+    fast_nc = (
+        not IS_CAUSAL
+        and not HAS_WINDOW
+        and not HAS_BIAS
+        and not HAS_ALIBI
+        and EVEN_M
+        and EVEN_N
     )
-    v = tl.load(
-        V + v_base + offs_n[:, None] * stride_vm + offs_d[None, :] * stride_vd,
-        mask=mask_n[:, None] & mask_d[None, :],
-        other=0.0,
-    )
+    scale_log2e = sm_scale * 1.4426950408889634
+    if fast_nc:
+        k = (k * scale_log2e).to(k.dtype)
+        v = (v * sm_scale).to(v.dtype)
 
     dk = tl.zeros([BLOCK_N, HEAD_DIM_PAD], dtype=tl.float32)
     dv = tl.zeros([BLOCK_N, HEAD_DIM_PAD], dtype=tl.float32)
@@ -568,22 +1004,30 @@ def _flash_attn_bwd_dkv(
         )
 
     if IS_CAUSAL:
-        global_m_min = tl.maximum(
-            global_m_min, (start_n * BLOCK_N - causal_align) // BLOCK_M
-        )
+        global_m_min = tl.maximum(global_m_min, (n_off - causal_align) // BLOCK_M)
 
     valid_tiles_m = global_m_max - global_m_min
     if valid_tiles_m <= 0:
-        tl.store(
-            dK + k_base + offs_n[:, None] * stride_km + offs_d[None, :] * stride_kd,
-            dk.to(k.dtype),
-            mask=mask_n[:, None] & mask_d[None, :],
-        )
-        tl.store(
-            dV + v_base + offs_n[:, None] * stride_vm + offs_d[None, :] * stride_vd,
-            dv.to(v.dtype),
-            mask=mask_n[:, None] & mask_d[None, :],
-        )
+        if EVEN_D and (EVEN_N or SHIFT_N):
+            tl.store(
+                dK + k_base + offs_n[:, None] * stride_km + offs_d[None, :] * stride_kd,
+                dk.to(k.dtype),
+            )
+            tl.store(
+                dV + v_base + offs_n[:, None] * stride_vm + offs_d[None, :] * stride_vd,
+                dv.to(v.dtype),
+            )
+        else:
+            tl.store(
+                dK + k_base + offs_n[:, None] * stride_km + offs_d[None, :] * stride_kd,
+                dk.to(k.dtype),
+                mask=mask_n[:, None] & mask_d[None, :],
+            )
+            tl.store(
+                dV + v_base + offs_n[:, None] * stride_vm + offs_d[None, :] * stride_vd,
+                dv.to(v.dtype),
+                mask=mask_n[:, None] & mask_d[None, :],
+            )
         return
 
     total_iters = group_size * valid_tiles_m
@@ -597,91 +1041,171 @@ def _flash_attn_bwd_dkv(
         o_base = batch_idx * stride_ob + head_q_idx * stride_oh
         ld_base = batch_idx * stride_lb + head_q_idx * stride_lh
 
-        offs_m_c = tile_m * BLOCK_M + offs_m
-        mask_m = offs_m_c < seqlen_q
+        if EVEN_M:
+            m_off = tile_m * BLOCK_M
+        elif SHIFT_M:
+            m_off = tl.where(
+                (tile_m + 1) * BLOCK_M <= seqlen_q,
+                tile_m * BLOCK_M,
+                seqlen_q - BLOCK_M,
+            )
+        else:
+            m_off = tile_m * BLOCK_M
+        offs_m_c = m_off + offs_m
+        if EVEN_M:
+            mask_m = offs_m_c < seqlen_q
+        else:
+            mask_m = (offs_m_c < seqlen_q) & (offs_m_c >= tile_m * BLOCK_M)
 
-        q = tl.load(
-            Q + q_base + offs_m_c[:, None] * stride_qm + offs_d[None, :] * stride_qd,
-            mask=mask_m[:, None] & mask_d[None, :],
-            other=0.0,
-        )
-        do = tl.load(
-            dOut + o_base + offs_m_c[:, None] * stride_om + offs_d[None, :] * stride_od,
-            mask=mask_m[:, None] & mask_d[None, :],
-            other=0.0,
-        )
-        Li = tl.load(L + ld_base + offs_m_c, mask=mask_m, other=0.0)
+        if EVEN_D and (EVEN_M or SHIFT_M):
+            q = tl.load(
+                Q + q_base + offs_m_c[:, None] * stride_qm + offs_d[None, :] * stride_qd
+            )
+            do = tl.load(
+                dOut
+                + o_base
+                + offs_m_c[:, None] * stride_om
+                + offs_d[None, :] * stride_od
+            )
+        else:
+            q = tl.load(
+                Q
+                + q_base
+                + offs_m_c[:, None] * stride_qm
+                + offs_d[None, :] * stride_qd,
+                mask=mask_m[:, None] & mask_d[None, :],
+                other=0.0,
+            )
+            do = tl.load(
+                dOut
+                + o_base
+                + offs_m_c[:, None] * stride_om
+                + offs_d[None, :] * stride_od,
+                mask=mask_m[:, None] & mask_d[None, :],
+                other=0.0,
+            )
+        if EVEN_M or SHIFT_M:
+            Li = tl.load(L + ld_base + offs_m_c)
+            Di = tl.load(D + ld_base + offs_m_c)
+        else:
+            Li = tl.load(L + ld_base + offs_m_c, mask=mask_m, other=0.0)
+            Di = tl.load(D + ld_base + offs_m_c, mask=mask_m, other=0.0)
         # Same -inf lse guard as the dq kernel (fully masked query rows).
         Li = tl.where(Li > float("-inf"), Li, 0.0)
-        Di = tl.load(D + ld_base + offs_m_c, mask=mask_m, other=0.0)
+        Li_log2e = Li * 1.4426950408889634
 
-        s = tl.dot(q, tl.trans(k)) * sm_scale
+        # Transposed ([BLOCK_N, BLOCK_M]) score layout avoids transposed-A dot operands.
+        if fast_nc:
+            s = tl.dot(k, tl.trans(q))
+        else:
+            s = tl.dot(k, tl.trans(q)) * sm_scale
 
         if HAS_BIAS:
             bb = batch_idx * stride_bb + head_q_idx * stride_bh
-            bias_block = tl.load(
-                AttnBias
-                + bb
-                + offs_m_c[:, None] * stride_bm
-                + offs_n[None, :] * stride_bn,
-                mask=mask_m[:, None] & mask_n[None, :],
-                other=0.0,
+            bias_ptr = tl.make_block_ptr(
+                base=AttnBias + bb,
+                shape=(seqlen_k, seqlen_q),
+                strides=(stride_bn, stride_bm),
+                offsets=(n_off, m_off),
+                block_shape=(BLOCK_N, BLOCK_M),
+                order=(0, 1),
             )
+            bias_block = tl.load(bias_ptr, boundary_check=(0, 1), padding_option="zero")
             s = s + bias_block.to(tl.float32)
 
-        dist = offs_m_c[:, None] - offs_n[None, :]
-        aligned_dist = dist + causal_align
-        mask_s = mask_m[:, None] & mask_n[None, :]
-        if IS_CAUSAL:
-            mask_s = mask_s & (aligned_dist >= 0)
-        if HAS_WINDOW:
-            mask_s = (
-                mask_s
-                & (aligned_dist <= window_size_left)
-                & (aligned_dist >= -window_size_right)
-            )
         if HAS_ALIBI:
             alibi_slope = tl.load(alibi_slopes + head_q_idx)
+            dist = offs_m_c[None, :] - offs_n[:, None]
             s = s - alibi_slope * tl.abs(dist).to(tl.float32)
+        if EVEN_M and EVEN_N:
+            if IS_CAUSAL:
+                aligned_dist = offs_m_c[None, :] - offs_n[:, None] + causal_align
+                mask_s = aligned_dist >= 0
+                if HAS_WINDOW:
+                    mask_s = (
+                        mask_s
+                        & (aligned_dist <= window_size_left)
+                        & (aligned_dist >= -window_size_right)
+                    )
+            else:
+                if HAS_WINDOW:
+                    aligned_dist = offs_m_c[None, :] - offs_n[:, None] + causal_align
+                    mask_s = (aligned_dist <= window_size_left) & (
+                        aligned_dist >= -window_size_right
+                    )
+        else:
+            aligned_dist = offs_m_c[None, :] - offs_n[:, None] + causal_align
+            mask_s = mask_n[:, None] & mask_m[None, :]
+            if IS_CAUSAL:
+                mask_s = mask_s & (aligned_dist >= 0)
+            if HAS_WINDOW:
+                mask_s = (
+                    mask_s
+                    & (aligned_dist <= window_size_left)
+                    & (aligned_dist >= -window_size_right)
+                )
 
-        s = tl.where(mask_s, s.to(tl.float32), float("-inf"))
-        p = tl.exp(s - Li[:, None])
-        dp = tl.dot(do, tl.trans(v)).to(tl.float32)
+        if EVEN_M and EVEN_N and not IS_CAUSAL and not HAS_WINDOW:
+            s = s.to(tl.float32)
+        else:
+            s = tl.where(mask_s, s.to(tl.float32), float("-inf"))
+        if IS_CAUSAL or HAS_BIAS:
+            p = tl.exp(s - Li[None, :])
+        else:
+            if fast_nc:
+                p = tl.exp2(s - Li_log2e[None, :])
+            else:
+                p = tl.exp(s - Li[None, :])
+        dp = tl.dot(v, tl.trans(do)).to(tl.float32)
 
         if IS_DROPOUT:
             rng_off = (
                 base_offset
                 + batch_idx * drop_stride_b
                 + head_q_idx * drop_stride_h
-                + offs_m_c[:, None] * drop_stride_m
-                + offs_n[None, :]
+                + offs_m_c[None, :] * drop_stride_m
+                + offs_n[:, None]
             )
             rand_vals = tl.rand(seed, rng_off)
             drop_mask = rand_vals > dropout_p
             dp = tl.where(drop_mask, dp * drop_scale, 0.0)
             p = tl.where(drop_mask, p * drop_scale, 0.0)
 
-        ds = p * (dp - Di[:, None]) * sm_scale
-        # Same fp16-resolution compensation as the dq kernel: dK needs the
-        # residual of ds and dV the residual of p, otherwise cancellation in
-        # the query/key sum breaks the fp16 tolerance.
-        ds_hi = ds.to(q.dtype)
-        ds_lo = (ds - ds_hi.to(tl.float32)).to(q.dtype)
+        if fast_nc:
+            ds = p * (dp - Di[None, :] * sm_scale)
+        else:
+            ds = p * (dp - Di[None, :]) * sm_scale
+        # DV_SPLIT adds the matching p residual for dV, left off where the
+        # native dV is a single-term cast.
+        ds_cast = ds.to(q.dtype)
         p_hi = p.to(q.dtype)
-        p_lo = (p - p_hi.to(tl.float32)).to(q.dtype)
-        dk = dk + tl.dot(tl.trans(ds_hi), q) + tl.dot(tl.trans(ds_lo), q)
-        dv = dv + tl.dot(tl.trans(p_hi), do) + tl.dot(tl.trans(p_lo), do)
+        dk = dk + tl.dot(ds_cast, q)
+        if DV_SPLIT:
+            p_lo = (p - p_hi.to(tl.float32)).to(q.dtype)
+            dv = dv + tl.dot(p_hi, do) + tl.dot(p_lo, do)
+        else:
+            dv = dv + tl.dot(p_hi, do)
 
-    tl.store(
-        dK + k_base + offs_n[:, None] * stride_km + offs_d[None, :] * stride_kd,
-        dk.to(k.dtype),
-        mask=mask_n[:, None] & mask_d[None, :],
-    )
-    tl.store(
-        dV + v_base + offs_n[:, None] * stride_vm + offs_d[None, :] * stride_vd,
-        dv.to(v.dtype),
-        mask=mask_n[:, None] & mask_d[None, :],
-    )
+    if EVEN_D and (EVEN_N or SHIFT_N):
+        tl.store(
+            dK + k_base + offs_n[:, None] * stride_km + offs_d[None, :] * stride_kd,
+            dk.to(k.dtype),
+        )
+        tl.store(
+            dV + v_base + offs_n[:, None] * stride_vm + offs_d[None, :] * stride_vd,
+            dv.to(v.dtype),
+        )
+    else:
+        tl.store(
+            dK + k_base + offs_n[:, None] * stride_km + offs_d[None, :] * stride_kd,
+            dk.to(k.dtype),
+            mask=mask_n[:, None] & mask_d[None, :],
+        )
+        tl.store(
+            dV + v_base + offs_n[:, None] * stride_vm + offs_d[None, :] * stride_vd,
+            dv.to(v.dtype),
+            mask=mask_n[:, None] & mask_d[None, :],
+        )
 
 
 @triton.autotune(
@@ -698,7 +1222,7 @@ def _flash_attn_bwd_dkv(
     ],
     **_AUTOTUNE_CACHE_KWARGS,
 )
-@triton.jit
+@triton.jit(do_not_specialize=_RUNTIME_SCALAR_ARGS)
 def _flash_attn_bwd_varlen_dq_fused(
     Q,
     K,
@@ -743,7 +1267,7 @@ def _flash_attn_bwd_varlen_dq_fused(
     stride_bn,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
+    HEAD_DIM,
     HEAD_DIM_PAD: tl.constexpr,
     IS_CAUSAL: tl.constexpr,
     IS_DROPOUT: tl.constexpr,
@@ -936,7 +1460,7 @@ def _flash_attn_bwd_varlen_dq_fused(
     key=["max_seqlen_q", "max_seqlen_k", "HEAD_DIM", "HAS_BIAS", "IS_CAUSAL"],
     **_AUTOTUNE_CACHE_KWARGS,
 )
-@triton.jit
+@triton.jit(do_not_specialize=_RUNTIME_SCALAR_ARGS)
 def _flash_attn_bwd_varlen_dkv(
     Q,
     K,
@@ -980,7 +1504,7 @@ def _flash_attn_bwd_varlen_dkv(
     stride_bn,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
+    HEAD_DIM,
     IS_CAUSAL: tl.constexpr,
     IS_DROPOUT: tl.constexpr,
     HAS_WINDOW: tl.constexpr,
@@ -1193,6 +1717,16 @@ def _get_bias_strides_varlen(bias):
     return bias.stride(0), bias.stride(1), bias.stride(2)
 
 
+def _is_varlen(cu_seq_q, cu_seq_k):
+    # Empty cum_seq placeholders (as the cuDNN forward emits) encode dense inputs.
+    return (
+        cu_seq_q is not None
+        and cu_seq_k is not None
+        and cu_seq_q.numel() > 0
+        and cu_seq_k.numel() > 0
+    )
+
+
 def flash_attn_backward(
     dOut,
     Q,
@@ -1216,6 +1750,10 @@ def flash_attn_backward(
     bias_requires_grad=False,
     head_major=False,
     top_left_causal=False,
+    dv_split=False,
+    need_dq=True,
+    need_dk=True,
+    need_dv=True,
 ):
     if is_dropout and dropout_p > 0.0 and rng_state is None:
         raise ValueError("rng_state is required when dropout is enabled")
@@ -1224,7 +1762,7 @@ def flash_attn_backward(
     # entries (cudnn/efficient) use torch's top-left convention instead.
     align_bottom_right = 0 if top_left_causal else 1
 
-    is_varlen = (cu_seq_q is not None) and (cu_seq_k is not None)
+    is_varlen = _is_varlen(cu_seq_q, cu_seq_k)
 
     if is_varlen:
         Total_Q, H_q, Head_Dim = Q.shape
@@ -1324,10 +1862,11 @@ def flash_attn_backward(
         sb_m, sb_h, sb_n = _get_bias_strides_varlen(attn_bias if has_bias else None)
 
         grid_dq = lambda META: (triton.cdiv(SeqLen_q, META["BLOCK_M"]), Batch, H_q)
+        dq_tiles = _PINNED_DQ_BIAS_TILES if has_bias else _PINNED_DQ_TILES
         _launch_pinned(
             _flash_attn_bwd_varlen_dq_fused,
             grid_dq,
-            _pinned_tile(_PINNED_DQ_TILES, is_causal, head_dim_pad),
+            _pinned_tile(dq_tiles, is_causal, head_dim_pad),
             Q,
             K,
             V,
@@ -1380,10 +1919,15 @@ def flash_attn_backward(
         )
 
         grid_dkv = lambda META: (triton.cdiv(SeqLen_k, META["BLOCK_N"]), Batch, H_k)
+        dkv_tiles = _PINNED_DKV_BIAS_TILES if has_bias else _PINNED_DKV_TILES
+        dkv_tile = _pinned_tile(dkv_tiles, is_causal, head_dim_pad)
+        if use_dropout and dkv_tile == (128, 128, 2, 2):
+            # GCU400: the 128x128 varlen dkv tile faults when dropout is compiled in.
+            dkv_tile = (64, 128, 2, 2)
         _launch_pinned(
             _flash_attn_bwd_varlen_dkv,
             grid_dkv,
-            _pinned_tile(_PINNED_DKV_TILES, is_causal, head_dim_pad),
+            dkv_tile,
             Q,
             K,
             V,
@@ -1446,11 +1990,58 @@ def flash_attn_backward(
         )
 
         with _disable_aabs_for_small_seqlen(SeqLen_q, SeqLen_k):
-            grid_dq = lambda META: (triton.cdiv(SeqLen_q, META["BLOCK_M"]), Batch, H_q)
+            max_seqlen = max(SeqLen_q, SeqLen_k)
+            fused_block = triton.next_power_of_2(max_seqlen)
+            fused_dkv = (
+                SeqLen_q > 0
+                and SeqLen_k > 0
+                and not (
+                    has_window or has_bias or do_bias_grad or has_alibi or use_dropout
+                )
+                and need_dq
+                and need_dk
+                and need_dv
+                and not dv_split
+                and fused_block <= 128
+                and head_dim_pad <= 128
+                and H_k <= 65535
+                and Batch <= 255
+            )
+            dq_tiles = _PINNED_DQ_BIAS_TILES if has_bias else _PINNED_DQ_TILES
+            dq_tile = _pinned_tile(dq_tiles, is_causal, head_dim_pad)
+            if fused_dkv:
+                if fused_block >= 64:
+                    dq_tile = (fused_block, fused_block, 2, 2)
+                else:
+                    dq_tile = (fused_block, fused_block, 1, 2)
+            else:
+                dq_tile = _scale_tile_for_seqlen(dq_tile, max_seqlen)
+            even_d = Head_Dim == head_dim_pad
+            base_shift_ok = (not (has_window or has_bias or do_bias_grad)) and even_d
+            shift_dq = base_shift_ok and (not is_causal or dq_tile[0] == dq_tile[1])
+            swap_dq = (
+                (is_causal or has_window)
+                and triton.cdiv(SeqLen_q, dq_tile[0]) <= 255
+                and Batch <= 255
+            )
+            if fused_dkv:
+                grid_dq = lambda META: (H_k, Batch)
+            elif swap_dq:
+                grid_dq = lambda META: (
+                    H_q,
+                    triton.cdiv(SeqLen_q, META["BLOCK_M"]),
+                    Batch,
+                )
+            else:
+                grid_dq = lambda META: (
+                    triton.cdiv(SeqLen_q, META["BLOCK_M"]),
+                    Batch,
+                    H_q,
+                )
             _launch_pinned(
                 _flash_attn_bwd_dq_fused,
                 grid_dq,
-                _pinned_tile(_PINNED_DQ_TILES, is_causal, head_dim_pad),
+                dq_tile,
                 Q,
                 K,
                 V,
@@ -1459,6 +2050,8 @@ def flash_attn_backward(
                 L,
                 D,
                 dQ,
+                dK,
+                dV,
                 bias_ptr,
                 dbias_ptr,
                 alibi_ptr,
@@ -1496,55 +2089,93 @@ def flash_attn_backward(
                 HAS_ALIBI=has_alibi,
                 HAS_BIAS=has_bias,
                 DO_BIAS_GRAD=do_bias_grad,
+                NEED_DQ=need_dq,
+                EVEN_M=SeqLen_q % dq_tile[0] == 0,
+                EVEN_N=SeqLen_k % dq_tile[1] == 0,
+                EVEN_D=even_d,
+                SWAP_GRID=swap_dq and not fused_dkv,
+                SHIFT_M=shift_dq and SeqLen_q >= dq_tile[0] and not fused_dkv,
+                SHIFT_N=shift_dq and SeqLen_k >= dq_tile[1] and not fused_dkv,
+                FUSED_DKV=fused_dkv,
             )
 
-            grid_dkv = lambda META: (triton.cdiv(SeqLen_k, META["BLOCK_N"]), Batch, H_k)
-            _launch_pinned(
-                _flash_attn_bwd_dkv,
-                grid_dkv,
-                _pinned_tile(_PINNED_DKV_TILES, is_causal, head_dim_pad),
-                Q,
-                K,
-                V,
-                dOut,
-                L,
-                D,
-                dK,
-                dV,
-                bias_ptr,
-                alibi_ptr,
-                scale,
-                group_size,
-                wl,
-                wr,
-                dropout_p,
-                drop_scale,
-                seed_int,
-                base_offset_int,
-                drop_stride_b,
-                drop_stride_h,
-                drop_stride_m,
-                *stride_q,
-                *stride_k,
-                *stride_v,
-                *stride_o,
-                L.stride(0),
-                L.stride(1),
-                sb_b,
-                sb_h,
-                sb_m,
-                sb_n,
-                SeqLen_q,
-                SeqLen_k,
-                align_bottom_right,
-                HEAD_DIM=Head_Dim,
-                HEAD_DIM_PAD=head_dim_pad,
-                IS_CAUSAL=is_causal,
-                IS_DROPOUT=use_dropout,
-                HAS_WINDOW=has_window,
-                HAS_ALIBI=has_alibi,
-                HAS_BIAS=has_bias,
+            dkv_tiles = _PINNED_DKV_BIAS_TILES if has_bias else _PINNED_DKV_TILES
+            dkv_tile = _pinned_tile(dkv_tiles, is_causal, head_dim_pad)
+            dkv_tile = _scale_tile_for_seqlen(dkv_tile, max(SeqLen_q, SeqLen_k))
+            if use_dropout and dkv_tile == (128, 128, 2, 2):
+                dkv_tile = (64, 128, 2, 2)
+            shift_dkv = base_shift_ok and (not is_causal or dkv_tile[0] == dkv_tile[1])
+            swap_dkv = (
+                (is_causal or has_window)
+                and triton.cdiv(SeqLen_k, dkv_tile[1]) <= 255
+                and Batch <= 255
             )
+            if swap_dkv:
+                grid_dkv = lambda META: (
+                    H_k,
+                    triton.cdiv(SeqLen_k, META["BLOCK_N"]),
+                    Batch,
+                )
+            else:
+                grid_dkv = lambda META: (
+                    triton.cdiv(SeqLen_k, META["BLOCK_N"]),
+                    Batch,
+                    H_k,
+                )
+            if (need_dk or need_dv) and not fused_dkv:
+                _launch_pinned(
+                    _flash_attn_bwd_dkv,
+                    grid_dkv,
+                    dkv_tile,
+                    Q,
+                    K,
+                    V,
+                    dOut,
+                    L,
+                    D,
+                    dK,
+                    dV,
+                    bias_ptr,
+                    alibi_ptr,
+                    scale,
+                    group_size,
+                    wl,
+                    wr,
+                    dropout_p,
+                    drop_scale,
+                    seed_int,
+                    base_offset_int,
+                    drop_stride_b,
+                    drop_stride_h,
+                    drop_stride_m,
+                    *stride_q,
+                    *stride_k,
+                    *stride_v,
+                    *stride_o,
+                    L.stride(0),
+                    L.stride(1),
+                    sb_b,
+                    sb_h,
+                    sb_m,
+                    sb_n,
+                    SeqLen_q,
+                    SeqLen_k,
+                    align_bottom_right,
+                    HEAD_DIM=Head_Dim,
+                    HEAD_DIM_PAD=head_dim_pad,
+                    IS_CAUSAL=is_causal,
+                    IS_DROPOUT=use_dropout,
+                    HAS_WINDOW=has_window,
+                    HAS_ALIBI=has_alibi,
+                    HAS_BIAS=has_bias,
+                    DV_SPLIT=dv_split,
+                    EVEN_M=SeqLen_q % dkv_tile[0] == 0,
+                    EVEN_N=SeqLen_k % dkv_tile[1] == 0,
+                    EVEN_D=even_d,
+                    SWAP_GRID=swap_dkv,
+                    SHIFT_M=shift_dkv and SeqLen_q >= dkv_tile[0],
+                    SHIFT_N=shift_dkv and SeqLen_k >= dkv_tile[1],
+                )
 
     return dQ, dK, dV, dBias
 
@@ -1569,7 +2200,7 @@ def flash_attention_backward(
     window_size_left=None,
     window_size_right=None,
 ):
-    logger.debug("GEMS_ENFLAME FLASH_ATTENTION_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 FLASH_ATTENTION_BACKWARD")
     is_dropout = dropout_p > 0.0
     rng_tuple = _parse_rng_state(rng_state, unused) if is_dropout else None
     wl = -1 if window_size_left is None else int(window_size_left)
@@ -1614,14 +2245,14 @@ def scaled_dot_product_flash_attention_backward(
     *,
     scale=None,
 ):
-    logger.debug("GEMS_ENFLAME SCALED_DOT_PRODUCT_FLASH_ATTENTION_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SCALED_DOT_PRODUCT_FLASH_ATTENTION_BACKWARD")
     is_dropout = dropout_p > 0.0
     rng_tuple = _parse_philox(philox_seed, philox_offset) if is_dropout else None
-    use_varlen = (cum_seq_q is not None) and (cum_seq_k is not None)
+    use_varlen = _is_varlen(cum_seq_q, cum_seq_k)
     # The opaque ATen entry and the flash backward kernels share the
     # (B, S, H, D) layout; tensors pass straight through. The log-sum-exp
     # arrives from the ATen forward in (B, H, S) already, so no transpose is
-    # needed either — only a varlen caller's cumulative-sequence path differs.
+    # needed either - only a varlen caller's cumulative-sequence path differs.
     if use_varlen:
         return flash_attn_backward(
             grad_out,
@@ -1678,12 +2309,12 @@ def scaled_dot_product_cudnn_attention_backward(
     scale=None,
     bias_requires_grad=False,
 ):
-    logger.debug("GEMS_ENFLAME SCALED_DOT_PRODUCT_CUDNN_ATTENTION_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SCALED_DOT_PRODUCT_CUDNN_ATTENTION_BACKWARD")
     lse = logsumexp.float()
 
     is_dropout = dropout_p > 0.0
     rng_tuple = _parse_philox(philox_seed, philox_offset) if is_dropout else None
-    use_varlen = (cum_seq_q is not None) and (cum_seq_k is not None)
+    use_varlen = _is_varlen(cum_seq_q, cum_seq_k)
 
     # The dense kernels address every operand through explicit strides, so the
     # (B, H, S, D) operands are fed straight in and their gradients come back in
@@ -1737,6 +2368,7 @@ def scaled_dot_product_cudnn_attention_backward(
         bias_requires_grad=bias_requires_grad,
         head_major=True,
         top_left_causal=True,
+        dv_split=True,
     )
 
     return dQ, dK, dV
@@ -1765,7 +2397,7 @@ def efficient_attention_backward(
     window_size=None,
     shared_storage_dqdkdv=False,
 ):
-    logger.debug("GEMS_ENFLAME EFFICIENT_ATTENTION_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 EFFICIENT_ATTENTION_BACKWARD")
     if custom_mask_type == 0:
         is_causal, wl, wr = False, -1, -1
     elif custom_mask_type == 1:
@@ -1782,7 +2414,7 @@ def efficient_attention_backward(
 
     is_dropout = dropout_p > 0.0
     rng_tuple = _parse_philox(philox_seed, philox_offset) if is_dropout else None
-    use_varlen = (cu_seqlens_q is not None) and (cu_seqlens_k is not None)
+    use_varlen = _is_varlen(cu_seqlens_q, cu_seqlens_k)
     return flash_attn_backward(
         grad_out_,
         query,
@@ -1829,25 +2461,21 @@ def scaled_dot_product_efficient_attention_backward(
     *,
     scale=None,
 ):
-    logger.debug("GEMS_ENFLAME SCALED_DOT_PRODUCT_EFFICIENT_ATTENTION_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SCALED_DOT_PRODUCT_EFFICIENT_ATTENTION_BACKWARD")
     need_dq, need_dk, need_dv, need_dbias = grad_input_mask
-
-    grad_out_bshd = grad_out_.permute(0, 2, 1, 3).contiguous()
-    query_bshd = query.permute(0, 2, 1, 3).contiguous()
-    key_bshd = key.permute(0, 2, 1, 3).contiguous()
-    value_bshd = value.permute(0, 2, 1, 3).contiguous()
-    out_bshd = out.permute(0, 2, 1, 3).contiguous()
 
     is_dropout = dropout_p > 0.0
     rng_tuple = _parse_philox(philox_seed, philox_offset) if is_dropout else None
     bias_req_grad = need_dbias and (attn_bias is not None)
 
-    dQ_bshd, dK_bshd, dV_bshd, dBias = flash_attn_backward(
-        grad_out_bshd,
-        query_bshd,
-        key_bshd,
-        value_bshd,
-        out_bshd,
+    # The dense kernels are stride-generic, so the (B, H, S, D) operands are
+    # consumed directly instead of copy-transposing to (B, S, H, D) and back.
+    dQ_bhsd, dK_bhsd, dV_bhsd, dBias = flash_attn_backward(
+        grad_out_,
+        query,
+        key,
+        value,
+        out,
         logsumexp,
         cu_seq_q=None,
         cu_seq_k=None,
@@ -1860,11 +2488,17 @@ def scaled_dot_product_efficient_attention_backward(
         softmax_scale=scale,
         attn_bias=attn_bias,
         bias_requires_grad=bias_req_grad,
+        head_major=True,
+        need_dq=need_dq,
+        need_dk=need_dk,
+        need_dv=need_dv,
+        # Same convention as `efficient_attention_backward`: the forward that
+        # produced out/logsumexp masks with `offs_m >= offs_n`, so the causal
+        # diagonal sits at the top-left corner. Flipping it to the
+        # flash-attention bottom-right alignment only shows up when
+        # seqlen_q != seqlen_k (square shapes make the two coincide).
+        top_left_causal=True,
     )
-
-    dQ_bhsd = dQ_bshd.permute(0, 2, 1, 3).contiguous()
-    dK_bhsd = dK_bshd.permute(0, 2, 1, 3).contiguous()
-    dV_bhsd = dV_bshd.permute(0, 2, 1, 3).contiguous()
 
     if not need_dq:
         dQ_bhsd = torch.zeros_like(query)
@@ -1958,6 +2592,7 @@ def _rebind_generic_entry_points():
         "scaled_dot_product_flash_attention_backward",
         "scaled_dot_product_cudnn_attention_backward",
         "efficient_attention_backward",
+        "scaled_dot_product_efficient_attention_backward",
     ):
         impl = globals()[entry_point]
         generic_module = sys.modules.get("flag_gems.ops.flash_attention_backward")

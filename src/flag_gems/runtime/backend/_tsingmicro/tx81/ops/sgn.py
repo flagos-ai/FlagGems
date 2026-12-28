@@ -161,7 +161,7 @@ def _sgn_impl(x: torch.Tensor, out: torch.Tensor):
 
 
 def sgn(x: torch.Tensor):
-    logger.debug("GEMS_TSINGMICRO SGN")
+    logger.debug("GEMS_TSINGMICRO_TX81 SGN")
     out = torch.empty_like(x)
     return _sgn_impl(x, out)
 

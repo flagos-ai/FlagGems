@@ -283,7 +283,7 @@ def stage_deepseek_v4_mega_moe_inputs(
     topk_idx_out: torch.Tensor,
     topk_weights_out: torch.Tensor,
 ) -> None:
-    logger.debug("GEMS_ENFLAME STAGE_DEEPSEEK_V4_MEGA_MOE_INPUTS")
+    logger.debug("GEMS_ENFLAME_GCU400 STAGE_DEEPSEEK_V4_MEGA_MOE_INPUTS")
     num_tokens, hidden_size = hidden_states.shape
     if num_tokens == 0:
         return

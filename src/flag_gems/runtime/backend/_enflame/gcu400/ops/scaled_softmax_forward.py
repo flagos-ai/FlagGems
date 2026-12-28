@@ -171,7 +171,7 @@ def _tile_shape(num_rows, row_length, grid_dim):
 
 
 def scaled_softmax_forward(input_t: torch.Tensor, scale_factor: float):
-    logger.debug("GEMS_ENFLAME SCALED_SOFTMAX_FORWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SCALED_SOFTMAX_FORWARD")
     assert input_t.dim() == 4, "expected 4D tensor"
     assert input_t.dtype in [
         torch.float16,
