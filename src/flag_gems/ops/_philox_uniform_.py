@@ -78,7 +78,9 @@ def _philox_uniform_kernel(
     """
     seed = tl.load(key_ptr).to(tl.uint64)
     offset = tl.load(key_ptr + 1).to(tl.uint64)
-    N = N.to(tl.int64)
+    # tl.cast, not .to: a tensor of one element makes N 1, and Triton hands an
+    # integer argument equal to 1 to the kernel as a constant that has no .to.
+    N = tl.cast(N, tl.int64)
     # Element counts can exceed 2**31, so every offset stays 64-bit; an int32
     # product here would wrap and let the masked stores run past the buffer.
     chunks = (tl.program_id(0).to(tl.int64)) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)

@@ -285,3 +285,37 @@ def test_philox_uniform_large_offset():
 
     ref_out = _reference_uniform(256, seed, offset, 0.0, 1.0, torch_dtype)
     utils.gems_assert_close(res_out, ref_out, torch_dtype)
+
+
+@pytest.mark.philox_uniform_
+@pytest.mark.parametrize("shape", [(1,), (1, 1, 1)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_philox_uniform_one_element(shape, dtype):
+    """One element: Triton hands N to the kernel as the constant 1."""
+    seed, offset = 12345, 64
+    key = _make_key(seed, offset, flag_gems.device)
+
+    res_out = flag_gems._philox_uniform_(
+        torch.empty(shape, dtype=dtype, device=flag_gems.device), key, 2.0, 3.0
+    )
+
+    ref_out = _reference_uniform(1, seed, offset, 2.0, 3.0, dtype).reshape(shape)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.philox_uniform_
+def test_philox_uniform_batched_key_one_element_per_key():
+    """A key of shape (3, 1, 2) feeds three blocks of one element each."""
+    torch_dtype = torch.float32
+    keys = [(11, 0), (22, 128), (33, 256)]
+    key = torch.tensor(keys, dtype=torch.uint64, device=flag_gems.device).reshape(
+        3, 1, 2
+    )
+    out = torch.empty((3, 1), dtype=torch_dtype, device=flag_gems.device)
+
+    res_out = flag_gems._philox_uniform_(out, key)
+
+    expected = torch.cat(
+        [_reference_uniform(1, s, o, 0.0, 1.0, torch_dtype) for s, o in keys]
+    ).reshape(3, 1)
+    utils.gems_assert_close(res_out, expected, torch_dtype)
