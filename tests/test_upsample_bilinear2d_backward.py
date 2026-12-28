@@ -47,7 +47,8 @@ DTYPES = [
                 "FP64 arithmetic is unavailable on Iluvatar; "
                 "native backward rejects FP64 on Ascend/MUSA; "
                 "enflame/GCU does not support FP64; "
-                "kunlunxin XPU devices silently downcast FP64 to FP32; "
+                "Kunlunxin XPU does not support FP64 (float64 tensors are stored "
+                "as float32); "
                 "MUSA CPU-reference validation remains enabled"
             ),
         ),
@@ -588,8 +589,7 @@ def test_upsample_bilinear2d_backward_grad_input_channels_last_cache_reuse(dtype
     flag_gems.vendor_name in ("ascend", "iluvatar", "enflame", "kunlunxin"),
     reason=(
         "Ascend native rejects DT_DOUBLE; Iluvatar FP64 arithmetic is unavailable; "
-        "enflame/GCU does not support FP64; kunlunxin XPU devices silently "
-        "downcast FP64 to FP32"
+        "enflame/GCU does not support FP64; Kunlunxin XPU does not support FP64"
     ),
 )
 @pytest.mark.parametrize("align_corners", [False, True])
@@ -656,8 +656,7 @@ def test_upsample_bilinear2d_backward_fp64_opmath(
                 flag_gems.vendor_name in ("ascend", "iluvatar", "enflame", "kunlunxin"),
                 reason=(
                     "Ascend native rejects DT_DOUBLE; Iluvatar FP64 arithmetic is unavailable; "
-                    "enflame/GCU does not support FP64; kunlunxin XPU devices silently "
-                    "downcast FP64 to FP32"
+                    "enflame/GCU does not support FP64; Kunlunxin XPU does not support FP64"
                 ),
             ),
         ),
