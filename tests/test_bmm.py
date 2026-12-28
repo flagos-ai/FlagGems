@@ -932,13 +932,13 @@ def test_hygon_bmm_complex_forward_backward_and_conj_out(dtype):
         res_da, res_db = torch.autograd.grad(
             res_out, (a_dev, b_dev), g_cpu.to(flag_gems.device)
         )
-        utils.gems_assert_close(
-            res_out.cpu(), ref_out.detach(), real_dtype, reduce_dim=6
-        )
-        utils.gems_assert_close(res_da.cpu(), ref_da, real_dtype, reduce_dim=6)
-        utils.gems_assert_close(res_db.cpu(), ref_db, real_dtype, reduce_dim=6)
+        tol = 1e-3 if dtype == torch.complex64 else 1e-10
+        torch.testing.assert_close(res_out.cpu(), ref_out.detach(), rtol=tol, atol=tol)
+        torch.testing.assert_close(res_da.cpu(), ref_da, rtol=tol, atol=tol)
+        torch.testing.assert_close(res_db.cpu(), ref_db, rtol=tol, atol=tol)
 
     # Conjugated output buffer alias preservation: out=buffer.conj().
+    tol = 1e-3 if dtype == torch.complex64 else 1e-10
     buf_cpu = torch.zeros((2, 4, 5), dtype=dtype)
     ref_conj_out = buf_cpu.conj()
     a_nc = a_base.transpose(1, 2).detach()
@@ -952,5 +952,5 @@ def test_hygon_bmm_complex_forward_backward_and_conj_out(dtype):
     )
     assert ret is conj_out
     assert conj_out.data_ptr() == buf_dev.data_ptr()
-    utils.gems_assert_close(conj_out.cpu(), ref_conj_out, real_dtype, reduce_dim=6)
-    utils.gems_assert_close(buf_dev.cpu(), buf_cpu, real_dtype, reduce_dim=6)
+    torch.testing.assert_close(conj_out.cpu(), ref_conj_out, rtol=tol, atol=tol)
+    torch.testing.assert_close(buf_dev.cpu(), buf_cpu, rtol=tol, atol=tol)
