@@ -43,19 +43,19 @@ def strided_offset(index, shape: tl.constexpr, strides: tl.constexpr):
 @triton.jit
 def unary_derivative(x, g, OP: tl.constexpr, ALPHA: tl.constexpr):
     dtype: tl.constexpr = x.dtype
-    if dtype == tl.float64:
+    if dtype == tl.float32 or dtype == tl.float64:
         value = x
-        grad = g.to(tl.float64)
+        grad = g.to(dtype)
+        square = tl_extra_shim.mul_rn(value, value).to(dtype).to(value.dtype)
+        denominator = (
+            tl_extra_shim.add_rn(square, tl.full((), 1.0, value.dtype))
+            .to(dtype)
+            .to(value.dtype)
+        )
+        result = grad / denominator
     else:
-        value = x.to(tl.float32)
-        grad = g.to(tl.float32)
-    square = tl_extra_shim.mul_rn(value, value).to(dtype).to(value.dtype)
-    denominator = (
-        tl_extra_shim.add_rn(square, tl.full((), 1.0, value.dtype))
-        .to(dtype)
-        .to(value.dtype)
-    )
-    result = grad / denominator
+        # 16-bit: native-width math matches ATen bitwise, no fp32 round-trip.
+        result = g / ((x * x) + 1.0)
     return result
 
 
@@ -75,24 +75,55 @@ def _unary_backward_kernel(
     ALPHA: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    xo = i if XC else strided_offset(i, SHAPE, XS)
-    go = i if GC else strided_offset(i, SHAPE, GS)
-    x = tl.load(X + xo, i < N, other=0)
-    g = tl.load(G + go, i < N, other=0)
-    result = unary_derivative(x, g, OP, ALPHA)
-    tl.store(O + i, result, i < N)
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    num_blocks = (N + BLOCK - 1) // BLOCK
+    for block_id in tl.range(pid, num_blocks, num_progs):
+        i = block_id * BLOCK + tl.arange(0, BLOCK)
+        xo = i if XC else strided_offset(i, SHAPE, XS)
+        go = i if GC else strided_offset(i, SHAPE, GS)
+        x = tl.load(X + xo, i < N, other=0)
+        g = tl.load(G + go, i < N, other=0)
+        result = unary_derivative(x, g, OP, ALPHA)
+        tl.store(O + i, result, i < N)
+
+
+MAX_GRID = 48
+
+
+def _choose_launch(n, itemsize):
+    if n <= 8192:
+        block = min(max(triton.next_power_of_2(n), 32), 2048)
+        return block, (4 if block >= 2048 else 1)
+    if itemsize <= 2:
+        if n <= 16384:
+            return 1024, 1
+        if n <= 65536:
+            return 4096, 4
+        if n <= 262144:
+            return 16384, 4
+        if n <= 4194304:
+            return 8192, 4
+        return 32768, 2
+    if n <= 16384:
+        return 1024, 2
+    if n <= 1048576:
+        return 4096, 4
+    return 32768, 2
 
 
 def unary_backward(x, grad, op, alpha=1.0):
     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
-    if x.numel():
+    n = x.numel()
+    if n:
+        block, warps = _choose_launch(n, x.element_size())
+        grid = (min(triton.cdiv(n, block), MAX_GRID),)
         with torch_device_fn.device(x.device):
-            _unary_backward_kernel[triton.cdiv(x.numel(), 512),](
+            _unary_backward_kernel[grid](
                 x,
                 grad,
                 out,
-                x.numel(),
+                n,
                 tuple(x.shape),
                 tuple(x.stride()),
                 tuple(grad.stride()),
@@ -100,7 +131,8 @@ def unary_backward(x, grad, op, alpha=1.0):
                 grad.is_contiguous(),
                 op,
                 alpha,
-                512,
+                block,
+                num_warps=warps,
             )
     return out
 
@@ -151,7 +183,8 @@ _ATAN_GRAD_LAUNCHERS = {}
 
 
 def _make_atan_gradient(shape, dtype, device, n, operation, alpha):
-    grid = (triton.cdiv(n, 512), 1, 1)
+    block, warps = _choose_launch(n, dtype.itemsize)
+    grid = (min(triton.cdiv(n, block), MAX_GRID), 1, 1)
     prefix = (device, dtype, n, operation, alpha)
     common = _ATAN_GRAD_LAUNCHERS.get((*prefix, True, True))
 
@@ -168,9 +201,9 @@ def _make_atan_gradient(shape, dtype, device, n, operation, alpha):
             xa, ga = x.data_ptr() % 16 == 0, grad.data_ptr() % 16 == 0
             aligned = xa and ga
             launch = common if aligned else _ATAN_GRAD_LAUNCHERS.get((*prefix, xa, ga))
-            args = (x, grad, out, n, (), (), (), True, True, operation, alpha, 512)
+            args = (x, grad, out, n, (), (), (), True, True, operation, alpha, block)
             if launch is None:
-                kernel = _unary_backward_kernel.fn[grid](*args)
+                kernel = _unary_backward_kernel.fn[grid](*args, num_warps=warps)
                 launch = kernel[grid]
                 if len(_ATAN_GRAD_LAUNCHERS) >= 256:
                     _ATAN_GRAD_LAUNCHERS.pop(next(iter(_ATAN_GRAD_LAUNCHERS)))

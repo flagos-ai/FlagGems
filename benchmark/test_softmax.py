@@ -115,3 +115,20 @@ def test_softmax_out():
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
+
+
+@pytest.mark.softmax
+def test_hopper_single_tail():
+    if flag_gems.vendor_name != "nvidia" or torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("requires Hopper")
+
+    class TailBenchmark(base.UnaryReductionBenchmark):
+        def set_shapes(self, shape_file_path=None):
+            self.shapes = [(32784, 2049), (8192, 4097)]
+
+    TailBenchmark(
+        op_name="softmax",
+        torch_op=torch.softmax,
+        gems_op=flag_gems.softmax,
+        dtypes=[torch.float32],
+    ).run()

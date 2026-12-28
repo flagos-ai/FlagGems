@@ -19,6 +19,9 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime.backend._enflame.gcu400.utils.codegen_config_utils import (
+    CodeGenConfig,
+)
 from flag_gems.utils import libentry
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
@@ -27,6 +30,9 @@ logger = logging.getLogger(__name__)
 
 NUM_SIPS = 24
 _FLAT_GRID_CAP = NUM_SIPS * 2
+
+# GCU compiler miscompiles 2D mixed-stride tiles; tensor-bound clamp uses 1D tiles.
+_CLAMP_TENSOR_CONFIG = CodeGenConfig(65536, (48, 1, 1), 4, False, prefer_1d_tile=True)
 
 # --------------------------------------------------------------------------
 # pointwise_dynamic fallback path (non-contiguous / non-float / broadcast /
@@ -39,19 +45,28 @@ _FLAT_GRID_CAP = NUM_SIPS * 2
 @pointwise_dynamic(promotion_methods=[(0, 1, 2, "DEFAULT")])
 @triton.jit
 def clamp_func_tensor(x, mini, maxi):
-    return tl.minimum(maxi, tl.maximum(mini, x.to(tl.float32)))
+    return tl.minimum(
+        maxi,
+        tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL),
+        propagate_nan=tl.PropagateNan.ALL,
+    )
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_min_tensor(x, mini):
-    return tl.maximum(mini, x.to(tl.float32))
+    return tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_max_tensor(x, maxi):
-    return tl.minimum(maxi, x.to(tl.float32))
+    return tl.minimum(maxi, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
+
+
+clamp_func_tensor.config = _CLAMP_TENSOR_CONFIG
+clamp_func_min_tensor.config = _CLAMP_TENSOR_CONFIG
+clamp_func_max_tensor.config = _CLAMP_TENSOR_CONFIG
 
 
 @pointwise_dynamic(
@@ -59,19 +74,23 @@ def clamp_func_max_tensor(x, maxi):
 )
 @triton.jit
 def clamp_func(x, mini, maxi):
-    return tl.minimum(maxi, tl.maximum(mini, x.to(tl.float32)))
+    return tl.minimum(
+        maxi,
+        tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL),
+        propagate_nan=tl.PropagateNan.ALL,
+    )
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_min(x, mini):
-    return tl.maximum(mini, x.to(tl.float32))
+    return tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_max(x, maxi):
-    return tl.minimum(maxi, x.to(tl.float32))
+    return tl.minimum(maxi, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
 
 
 # --------------------------------------------------------------------------
@@ -110,21 +129,29 @@ def clamp_scalar_flat_kernel(
         if EVEN:
             x = tl.load(x_ptr + off).to(tl.float32)
             if HAS_MIN and HAS_MAX:
-                v = tl.minimum(maxi, tl.maximum(mini, x))
+                v = tl.minimum(
+                    maxi,
+                    tl.maximum(mini, x, propagate_nan=tl.PropagateNan.ALL),
+                    propagate_nan=tl.PropagateNan.ALL,
+                )
             elif HAS_MIN:
-                v = tl.maximum(mini, x)
+                v = tl.maximum(mini, x, propagate_nan=tl.PropagateNan.ALL)
             else:
-                v = tl.minimum(maxi, x)
+                v = tl.minimum(maxi, x, propagate_nan=tl.PropagateNan.ALL)
             tl.store(out_ptr + off, v.to(out_ptr.dtype.element_ty))
         else:
             mask = off < N_total
             x = tl.load(x_ptr + off, mask=mask).to(tl.float32)
             if HAS_MIN and HAS_MAX:
-                v = tl.minimum(maxi, tl.maximum(mini, x))
+                v = tl.minimum(
+                    maxi,
+                    tl.maximum(mini, x, propagate_nan=tl.PropagateNan.ALL),
+                    propagate_nan=tl.PropagateNan.ALL,
+                )
             elif HAS_MIN:
-                v = tl.maximum(mini, x)
+                v = tl.maximum(mini, x, propagate_nan=tl.PropagateNan.ALL)
             else:
-                v = tl.minimum(maxi, x)
+                v = tl.minimum(maxi, x, propagate_nan=tl.PropagateNan.ALL)
             tl.store(out_ptr + off, v.to(out_ptr.dtype.element_ty), mask=mask)
 
 
@@ -149,14 +176,22 @@ def clamp_tensor_flat_kernel(
             x = tl.load(x_ptr + off).to(tl.float32)
             lo = tl.load(lo_ptr + off).to(tl.float32)
             hi = tl.load(hi_ptr + off).to(tl.float32)
-            v = tl.minimum(hi, tl.maximum(lo, x))
+            v = tl.minimum(
+                hi,
+                tl.maximum(lo, x, propagate_nan=tl.PropagateNan.ALL),
+                propagate_nan=tl.PropagateNan.ALL,
+            )
             tl.store(out_ptr + off, v.to(out_ptr.dtype.element_ty))
         else:
             mask = off < N_total
             x = tl.load(x_ptr + off, mask=mask).to(tl.float32)
             lo = tl.load(lo_ptr + off, mask=mask).to(tl.float32)
             hi = tl.load(hi_ptr + off, mask=mask).to(tl.float32)
-            v = tl.minimum(hi, tl.maximum(lo, x))
+            v = tl.minimum(
+                hi,
+                tl.maximum(lo, x, propagate_nan=tl.PropagateNan.ALL),
+                propagate_nan=tl.PropagateNan.ALL,
+            )
             tl.store(out_ptr + off, v.to(out_ptr.dtype.element_ty), mask=mask)
 
 
@@ -251,8 +286,10 @@ class ClampFunction(torch.autograd.Function):
     def backward(ctx, grad_output):
         (A,) = ctx.saved_tensors
         from .clamp_max_backward import clamp_max_backward
-        from .clamp_min_backward import clamp_min_backward
+        from .clamp_min_backward import clamp_min_backward, clamp_minmax_backward
 
+        if ctx.mini is not None and ctx.maxi is not None:
+            return clamp_minmax_backward(grad_output, A, ctx.mini, ctx.maxi), None, None
         grad = grad_output
         if ctx.maxi is not None:
             grad = clamp_max_backward(grad, A, ctx.maxi)
@@ -305,6 +342,51 @@ def clamp_(A, mini=None, maxi=None):
     return clamp_func(A, mini, maxi, out0=A)
 
 
+def _contiguous_bound(bound):
+    if isinstance(bound, torch.Tensor) and not bound.is_contiguous():
+        return bound.contiguous()
+    return bound
+
+
+def _clamp_tensor_fallback(A, mini, maxi):
+    A_work = A if A.is_contiguous() else A.contiguous()
+    lo = _contiguous_bound(mini)
+    hi = _contiguous_bound(maxi)
+    if lo is None:
+        res = clamp_func_max_tensor(A_work, hi)
+    elif hi is None:
+        res = clamp_func_min_tensor(A_work, lo)
+    else:
+        res = clamp_func_tensor(A_work, lo, hi)
+    if A_work is A:
+        return res
+    # A tensor bound can promote the result dtype (e.g. int32 input with a
+    # float32 bound), so allocate with res.dtype rather than A.dtype.
+    out = torch.empty_like(res)
+    out.copy_(res)
+    return out
+
+
+def _clamp_tensor_inplace_fallback(A, mini, maxi):
+    lo = _contiguous_bound(mini)
+    hi = _contiguous_bound(maxi)
+    if A.is_contiguous():
+        if lo is None:
+            return clamp_func_max_tensor(A, hi, out0=A)
+        if hi is None:
+            return clamp_func_min_tensor(A, lo, out0=A)
+        return clamp_func_tensor(A, lo, hi, out0=A)
+    A_work = A.contiguous()
+    if lo is None:
+        res = clamp_func_max_tensor(A_work, hi)
+    elif hi is None:
+        res = clamp_func_min_tensor(A_work, lo)
+    else:
+        res = clamp_func_tensor(A_work, lo, hi)
+    A.copy_(res)
+    return A
+
+
 def clamp_tensor(A, mini=None, maxi=None):
     logger.debug("GEMS_ENFLAME_GCU400 CLAMP_TENSOR")
     if mini is None and maxi is None:
@@ -334,11 +416,7 @@ def clamp_tensor(A, mini=None, maxi=None):
                 )
             return out
         return clamp_func_tensor(A, mini, maxi)
-    if mini is None:
-        return clamp_func_max_tensor(A, maxi)
-    if maxi is None:
-        return clamp_func_min_tensor(A, mini)
-    return clamp_func_tensor(A, mini, maxi)
+    return _clamp_tensor_fallback(A, mini, maxi)
 
 
 def clamp_tensor_(A, mini=None, maxi=None):
@@ -369,8 +447,4 @@ def clamp_tensor_(A, mini=None, maxi=None):
                 )
             return A
         return clamp_func_tensor(A, mini, maxi, out0=A)
-    if mini is None:
-        return clamp_func_max_tensor(A, maxi, out0=A)
-    if maxi is None:
-        return clamp_func_min_tensor(A, mini, out0=A)
-    return clamp_func_tensor(A, mini, maxi, out0=A)
+    return _clamp_tensor_inplace_fallback(A, mini, maxi)
