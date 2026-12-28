@@ -27,13 +27,14 @@ logger = logging.getLogger(__name__)
 @triton.jit
 def _resize_kernel(src_ptr, dst_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     pid = tl.program_id(axis=0)
-    block_start = pid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-    # Load from source
-    vals = tl.load(src_ptr + offsets, mask=mask)
-    # Store to destination
-    tl.store(dst_ptr + offsets, vals, mask=mask)
+    step = tl.num_programs(axis=0) * BLOCK_SIZE
+    for block_start in tl.range(pid * BLOCK_SIZE, n_elements, step):
+        offsets = block_start + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
+        # Load from source
+        vals = tl.load(src_ptr + offsets, mask=mask)
+        # Store to destination
+        tl.store(dst_ptr + offsets, vals, mask=mask)
 
 
 def resize(inp: torch.Tensor, size, memory_format=None):
@@ -56,7 +57,9 @@ def resize(inp: torch.Tensor, size, memory_format=None):
         return out
 
     n_elements = out.numel()
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+    # grid.x is capped at 65535 by several backends (including Enflame GCU);
+    # the kernel grid-strides from there.
+    grid = lambda meta: (min(triton.cdiv(n_elements, meta["BLOCK_SIZE"]), 65535),)
     with torch_device_fn.device(inp.device):
         _resize_kernel[grid](inp, out, n_elements, BLOCK_SIZE=1024)
 

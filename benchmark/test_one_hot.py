@@ -17,6 +17,8 @@ import math
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts
 
 
@@ -53,3 +55,31 @@ def test_one_hot():
         dtypes=[torch.int64],
     )
     bench.run()
+
+
+class WideOneHotBenchmark(base.GenericBenchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [
+            (rows, classes)
+            for rows in (1, 32, 128)
+            for classes in (16384, 16385, 32768, 131071, 128256, 151936)
+        ]
+
+
+@pytest.mark.one_hot
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "metax" or "C588" not in torch.cuda.get_device_name(),
+    reason="MetaX C588 wide one_hot backend",
+)
+def test_one_hot_wide():
+    def wide_inputs(shape, dtype, device):
+        rows, classes = shape
+        yield torch.randint(classes, (rows,), device=device, dtype=dtype), classes
+
+    WideOneHotBenchmark(
+        op_name="one_hot",
+        input_fn=wide_inputs,
+        torch_op=torch.nn.functional.one_hot,
+        gems_op=flag_gems.one_hot,
+        dtypes=[torch.int64],
+    ).run()

@@ -54,6 +54,12 @@ class QuantizePerChannelBenchmark(base.GenericBenchmark):
         return []
 
 
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason="aten::quantize_per_channel has no native device kernel in the torch "
+    "build behind enflame GCU: the GCU call resolves to the FlagGems "
+    "quantization shim, so there is no native baseline to time",
+)
 @pytest.mark.quantize_per_channel
 def test_quantize_per_channel():
     bench = QuantizePerChannelBenchmark(
@@ -93,6 +99,12 @@ class QuantizePerChannelOutBenchmark(base.GenericBenchmark):
         return []
 
 
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason="aten::quantize_per_channel.out has no native device kernel in the "
+    "torch build behind enflame GCU: the GCU call resolves to the FlagGems "
+    "quantization shim, so there is no native baseline to time",
+)
 @pytest.mark.quantize_per_channel_out
 def test_quantize_per_channel_out():
     bench = QuantizePerChannelOutBenchmark(
