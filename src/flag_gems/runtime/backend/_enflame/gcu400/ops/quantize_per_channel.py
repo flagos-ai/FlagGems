@@ -918,7 +918,7 @@ _ENTRY_FLAG = "_flaggems_gcu400_quantize_per_channel_entry"
 
 def _install_quantize_per_channel_entry():
     previous = torch.quantize_per_channel
-    if getattr(previous, _ENTRY_FLAG, False):
+    if getattr(torch, _ENTRY_FLAG, False):
         return
 
     def _quantize_per_channel_entry(
@@ -935,6 +935,7 @@ def _install_quantize_per_channel_entry():
     setattr(_quantize_per_channel_entry, _ENTRY_FLAG, True)
     try:
         torch.quantize_per_channel = _quantize_per_channel_entry
+        setattr(torch, _ENTRY_FLAG, True)
     except (AttributeError, TypeError):
         pass
 

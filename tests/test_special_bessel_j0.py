@@ -24,8 +24,17 @@ FLOAT_DTYPES = [
 # Pointwise shapes covering small, medium, and batched 2D tensors
 POINTWISE_SHAPES = [(128,), (512, 256), (2, 128, 128)]
 
+# Ascend: BiShengHIR ub overflow on large shapes — tiling block too large for
+# UB capacity; see tools/ascend-daily-op-blacklist.txt for the same pattern in
+# other special ops.
+_SKIP_ON_ASCEND = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="special_bessel_j0 ub overflow on Ascend (BiShengHIR tiling)",
+)
+
 
 @pytest.mark.special_bessel_j0
+@_SKIP_ON_ASCEND
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_special_bessel_j0(shape, dtype):

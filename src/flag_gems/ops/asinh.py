@@ -177,7 +177,17 @@ def _asinh_ad_flat(
     x = tl.load(X + strided_offset(i, SH, ST), i < N, other=0)
     value = x if x.dtype == tl.float64 else x.to(tl.float32)
     if OP == "power":
-        result = tl_extra_shim.pow(value, C)
+        # Higher derivatives use only integer powers 0..3. Ascend has no
+        # pow(float32, int32) overload.
+        tl.static_assert(C >= 0 and C <= 3)
+        if C == 0:
+            result = tl.full((B,), 1.0, value.dtype)
+        elif C == 1:
+            result = value
+        elif C == 2:
+            result = value * value
+        else:
+            result = value * value * value
     elif OP == "add":
         result = value + C
     elif OP == "scale":
@@ -296,6 +306,15 @@ def _asinh_inplace_autograd(x, forward):
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
+def _asinh_fp64_unavailable(x):
+    tl.static_assert(False, "FP64 asinh requires a native libdevice asinh")
+
+
+# JIT dependency discovery resolves references even in unused dtype branches.
+_asinh_fp64 = getattr(tl_extra_shim, "asinh", _asinh_fp64_unavailable)
+
+
 # asinh(x) = sign(x) * log(|x| + sqrt(x^2 + 1))
 # The sign(x) * log(|x| + ...) form preserves sign on -inf input
 # (the naive x + sqrt(x^2+1) form evaluates to -inf + inf = NaN).
@@ -305,9 +324,7 @@ logger = logging.getLogger(__name__)
 @triton.jit
 def asinh_func(x):
     if x.dtype == tl.float64:
-        return (tl_extra_shim.asinh(x)).to(
-            tl.float64 if x.dtype == tl.float64 else tl.float32
-        )
+        return (_asinh_fp64(x)).to(tl.float64 if x.dtype == tl.float64 else tl.float32)
     x_fp32 = x.to(tl.float32)
     abs_x = tl.abs(x_fp32)
     y = tl.log(abs_x + tl.sqrt(abs_x * abs_x + 1.0))

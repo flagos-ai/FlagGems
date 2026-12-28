@@ -68,6 +68,19 @@ def _skip_if_untrusted_cpu_ref(*shapes, dtype=None):
     so the CPU reference is untrustworthy for exactly that half-precision set
     and every other row keeps a real CPU reference.
     """
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        if dtype not in (torch.float16, torch.bfloat16):
+            return
+        for shape in shapes:
+            numel = 1
+            for dim in shape:
+                numel *= dim
+            if numel >= 16:
+                pytest.skip(
+                    "enflame GCU device-side aten::_fused_sgd_ mis-updates "
+                    "half-precision tensors with numel >= 16"
+                )
+        return
     if not utils.TO_CPU or flag_gems.vendor_name == "kunlunxin":
         return
     if dtype not in (torch.float16, torch.bfloat16):
@@ -497,7 +510,7 @@ def test_fused_sgd__launches_on_param_device():
         ref_mb = [utils.to_reference(t.clone()) for t in mbs]
         torch.ops.aten._fused_sgd_(ref_p, ref_g, ref_mb, **_step_kwargs())
         flag_gems._fused_sgd_(ps, gs, mbs, **_step_kwargs())
-        torch.cuda.synchronize()
+        flag_gems.runtime.torch_device_fn.synchronize()
     for i in range(len(shapes)):
         utils.gems_assert_close(ps[i], ref_p[i], torch.float32)
         utils.gems_assert_close(gs[i], ref_g[i], torch.float32)
@@ -561,7 +574,7 @@ def _count_launches(n_params, shape=(256, 256)):
         flag_gems._fused_sgd_(ps, gs, mbs, **_step_kwargs())
     finally:
         kernel.run = original_run
-    torch.cuda.synchronize()
+    flag_gems.runtime.torch_device_fn.synchronize()
     return counter["n"]
 
 
@@ -618,13 +631,18 @@ def test_fused_sgd__heterogeneous_batch_accuracy():
 
 def _capture_step(op, params, grads, mbs, opts):
     """Warm up on a side stream and capture one step; return the graph."""
+    device_fn = flag_gems.runtime.torch_device_fn
     for _ in range(3):
         op(params, grads, mbs, **opts)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    device_fn.synchronize()
+    if flag_gems.vendor_name == "enflame":
+        graph_cls = device_fn.GCUGraph
+    else:
+        graph_cls = getattr(device_fn, "CUDAGraph", None) or device_fn.MUSAGraph
+    graph = graph_cls()
+    with device_fn.graph(graph):
         op(params, grads, mbs, **opts)
-    torch.cuda.synchronize()
+    device_fn.synchronize()
     return graph
 
 
@@ -649,7 +667,7 @@ def _assert_replay_matches_eager(op, params, grads, mbs, opts):
     op(expected_p, expected_g, expected_mb, **opts)
 
     graph.replay()
-    torch.cuda.synchronize()
+    flag_gems.runtime.torch_device_fn.synchronize()
     if utils.TO_CPU:
         params = [t.cpu() for t in params]
         expected_p = [t.cpu() for t in expected_p]

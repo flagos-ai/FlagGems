@@ -33,7 +33,18 @@ logger = logging.getLogger(__name__)
 # the hardcoded literal "cuda" wrongly excluded backends whose device type is
 # not "cuda" (e.g. mthreads reports "musa") from the shared Triton path.
 _DEVICE_NAME = runtime_device.name
-_MTHREADS_FP8_SATURATING_STORE = tl.constexpr(runtime_device.vendor_name == "mthreads")
+_FP8_SATURATING_STORE = tl.constexpr(
+    runtime_device.vendor_name in ("mthreads", "thead")
+)
+_PPU_FP8_STORE = tl.constexpr(runtime_device.vendor_name == "thead")
+# MUSA Torch builds differ on CPU E4M3FN overflow. Probe once outside the kernel.
+_MTHREADS_E4M3_SATURATES = tl.constexpr(
+    runtime_device.vendor_name == "mthreads"
+    and torch.tensor(896.0, device="cpu", dtype=torch.float32)
+    .to(torch.float8_e4m3fn)
+    .item()
+    == 448.0
+)
 
 # Some integrations expose the accelerator as a *renamed* PrivateUse1 device
 # (e.g. Torch-FL reports "flagos"). There ``device.type`` differs from the
@@ -114,7 +125,7 @@ def _widen_fp8(x, dtype):
 @triton.jit
 def _store_mul_result(ptr, value, mask=None):
     element_type: tl.constexpr = ptr.dtype.element_ty
-    if _MTHREADS_FP8_SATURATING_STORE & (
+    if _FP8_SATURATING_STORE & (
         (element_type == tl.float8e4nv) | (element_type == tl.float8e5)
     ):
         bits = value.to(tl.uint32, bitcast=True)
@@ -122,9 +133,21 @@ def _store_mul_result(ptr, value, mask=None):
         sign = ((bits >> 24) & 0x80).to(tl.uint8)
         rounded = value.to(element_type).to(tl.uint8, bitcast=True)
         if element_type == tl.float8e4nv:
-            # Finite-only E4M3: 464 ties to 448, larger magnitudes encode NaN.
-            encoded = tl.where(magnitude > 0x43E80000, sign | 0x7F, rounded)
+            # 464 ties to 448. Preserve NaNs even when overflow saturates.
+            if _MTHREADS_E4M3_SATURATES:
+                overflow = tl.where(magnitude > 0x7F800000, sign | 0x7F, sign | 0x7E)
+            else:
+                overflow = sign | 0x7F
+            encoded = tl.where(magnitude > 0x43E80000, overflow, rounded)
         else:
+            if _PPU_FP8_STORE:
+                # PPU rounds E5M2 ties away from zero. At a midpoint where
+                # the lower mantissa is even, select that neighbour instead.
+                lower = ((rounded.to(tl.int32) - 1) & 0xFF).to(tl.uint8)
+                lo = lower.to(element_type, bitcast=True).to(tl.float32)
+                hi = rounded.to(element_type, bitcast=True).to(tl.float32)
+                tie = (value == (lo + hi) * 0.5) & ((rounded & 1) != 0)
+                rounded = tl.where(tie, lower, rounded)
             # IEEE E5M2: 61440 ties to infinity. NaNs have nonzero mantissas.
             overflow = tl.where(magnitude > 0x7F800000, sign | 0x7F, sign | 0x7C)
             encoded = tl.where(magnitude >= 0x47700000, overflow, rounded)
@@ -1160,11 +1183,9 @@ def _launch_complex_generic(
     out_i_stride = out_i_stride or (0,)
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     if _needs_runtime_meta_for_constexpr_tuple():
-        launch = {}
-        if kernels is None:
-            runtime_meta_kernel, launch = _mul_launch_for_output(
-                runtime_meta_kernel, output, ar, ai, br, bi
-            )
+        runtime_meta_kernel, launch = _mul_launch_for_output(
+            runtime_meta_kernel, output, ar, ai, br, bi
+        )
         meta = torch.tensor(
             shape
             + strides[0]
@@ -1192,9 +1213,7 @@ def _launch_complex_generic(
             )
         return output
 
-    launch = {}
-    if kernels is None:
-        kernel, launch = _mul_launch_for_output(kernel, output, ar, ai, br, bi)
+    kernel, launch = _mul_launch_for_output(kernel, output, ar, ai, br, bi)
     with torch_device_fn.device(output.device):
         kernel[grid](
             ar,

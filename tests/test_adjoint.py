@@ -160,7 +160,7 @@ def test_adjoint_mutation_through_view():
 def test_adjoint_conjugate_bit_input():
     # An input that already carries a conjugate bit must compose correctly:
     # adjoint(conj(x)) == transpose(x) with the bits cancelling.
-    x = torch.randn(8, 16, dtype=torch.complex64, device=flag_gems.device)
+    x = utils.randn(8, 16, dtype=torch.complex64, device=flag_gems.device)
     cx = torch.conj(x)
     assert cx.is_conj()
 
