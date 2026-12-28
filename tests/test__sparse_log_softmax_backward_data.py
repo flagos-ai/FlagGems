@@ -490,17 +490,39 @@ def test_sparse_log_softmax_backward_data_dispatch():
     idx = torch.tensor([[0, 1], [0, 1]], device=flag_gems.device)
     vals = torch.randn(2, 4, device=flag_gems.device)
     inp = torch.sparse_coo_tensor(idx, vals, (8, 8, 4), device=flag_gems.device)
-    out = torch.ops.aten._sparse_log_softmax(inp, 1)
     grad = torch.sparse_coo_tensor(
         idx,
         torch.randn(2, 4, device=flag_gems.device),
         (8, 8, 4),
         device=flag_gems.device,
     )
-    ref = torch.ops.aten._sparse_log_softmax_backward_data(
-        _to_ref(grad), _to_ref(out), 1, _to_ref(inp)
-    )
-    o = torch.empty_like(ref)
+    if flag_gems.vendor_name == "ascend":
+        # aten::_sparse_log_softmax has no NPU kernel either; run the forward
+        # reference on CPU and rebuild the operands on device from its support.
+        ref_inp = _to_ref(inp)
+        ref_grad = _to_ref(grad)
+        ref_out = torch.ops.aten._sparse_log_softmax(ref_inp, 1)
+        out = torch.sparse_coo_tensor(
+            ref_out._indices().to(flag_gems.device),
+            ref_out._values().to(flag_gems.device),
+            (8, 8, 4),
+            device=flag_gems.device,
+        )
+        ref = torch.ops.aten._sparse_log_softmax_backward_data(
+            ref_grad, ref_out, 1, ref_inp
+        )
+        o = torch.sparse_coo_tensor(
+            ref_out._indices().to(flag_gems.device),
+            torch.zeros_like(ref_out._values().to(flag_gems.device)),
+            (8, 8, 4),
+            device=flag_gems.device,
+        )
+    else:
+        out = torch.ops.aten._sparse_log_softmax(inp, 1)
+        ref = torch.ops.aten._sparse_log_softmax_backward_data(
+            _to_ref(grad), _to_ref(out), 1, _to_ref(inp)
+        )
+        o = torch.empty_like(ref)
     res = flag_gems._sparse_log_softmax_backward_data(grad, out, 1, inp)
     res_out = flag_gems._sparse_log_softmax_backward_data_out(grad, out, 1, inp, out=o)
     assert res.shape == ref.shape and res.is_coalesced() == ref.is_coalesced()
