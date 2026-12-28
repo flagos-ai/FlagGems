@@ -345,11 +345,12 @@ def test__conj_physical_conj_bit_input(dtype):
     assert (res_out.device, res_out.dtype, tuple(res_out.shape)) == expected
     assert not res_out.is_conj(), "conjugate bit leaked into the result"
 
-    ref_out = torch.ops.aten._conj_physical(utils.to_reference(inp))
+    ref_base = utils.to_reference(base)
+    ref_out = torch.ops.aten._conj_physical(ref_base.conj())
     _assert_private_conj_equal(torch.view_as_real(res_out), torch.view_as_real(ref_out))
     # conj(conj(base)) == base, so the result is the original tensor's values.
     _assert_private_conj_equal(
-        torch.view_as_real(res_out), torch.view_as_real(utils.to_reference(base))
+        torch.view_as_real(res_out), torch.view_as_real(ref_base)
     )
 
 
