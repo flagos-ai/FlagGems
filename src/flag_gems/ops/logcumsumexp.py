@@ -412,10 +412,17 @@ class LogcumsumexpFunction(torch.autograd.Function):
                     f"[-{inp.ndim}, {inp.ndim - 1}])"
                 )
             dim = dim % inp.ndim
-        out = logcumsumexp_wrapper(inp, dim, dtype)
         if ctx.needs_input_grad[0]:
-            ctx.save_for_backward(inp.contiguous(), out)
+            if dtype is None and inp.dtype == torch.bfloat16:
+                out_fp32 = logcumsumexp_wrapper(inp, dim, torch.float32)
+                out = out_fp32.to(inp.dtype)
+                ctx.save_for_backward(inp.contiguous(), out_fp32)
+            else:
+                out = logcumsumexp_wrapper(inp, dim, dtype)
+                ctx.save_for_backward(inp.contiguous(), out)
             ctx.dim = dim
+        else:
+            out = logcumsumexp_wrapper(inp, dim, dtype)
         return out
 
     @staticmethod
