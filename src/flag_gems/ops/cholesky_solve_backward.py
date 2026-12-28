@@ -27,6 +27,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -71,6 +72,7 @@ def _csb_kernel(
     BK: tl.constexpr,
     UPPER: tl.constexpr,
     IS64: tl.constexpr,
+    LOOP_STAGES: tl.constexpr,
 ):
     pid = tl.program_id(0)
     ncb = (k + BK - 1) // BK
@@ -125,7 +127,7 @@ def _csb_kernel(
     # Forward substitution: T1 * Y = G, T1 = L (lower) or U^T (upper).
     # The factor-column address does not depend on ``w``, so the stages let the
     # load of a later column overlap the serial update of the current one.
-    for s in tl.range(0, N, num_stages=4):
+    for s in tl.range(0, N, num_stages=LOOP_STAGES):
         piv = tl.gather(w, tl.full([1, BK], s, tl.int32), 0)
         col = tl.load(fb + rows * t1_rs + s * t1_cs, mask=(rows > s) & rmask, other=0.0)
         if not IS64:
@@ -136,7 +138,7 @@ def _csb_kernel(
     w = w * invd[:, None]
 
     # Backward substitution: T2 * X = Y, T2 = L^T (lower) or U (upper).
-    for si in tl.range(0, N, num_stages=4):
+    for si in tl.range(0, N, num_stages=LOOP_STAGES):
         s = N - 1 - si
         piv = tl.gather(w, tl.full([1, BK], s, tl.int32), 0)
         col = tl.load(fb + rows * t2_rs + s * t2_cs, mask=(rows < s) & rmask, other=0.0)
@@ -286,6 +288,7 @@ def cholesky_solve_backward(grad_output, self, input2=None, upper=False):
         BN=BN,
         UPPER=upper,
         IS64=g.dtype == torch.float64,
+        LOOP_STAGES=1 if device.vendor_name == "ascend" else 4,
     )
     return out
 

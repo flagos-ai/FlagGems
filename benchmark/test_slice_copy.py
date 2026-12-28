@@ -24,6 +24,12 @@ class SliceCopyBenchmark(base.GenericBenchmark2DOnly):
     def set_more_metrics(self):
         return ["gbps"]
 
+    def get_tflops(self, op, *args, **kwargs):
+        # FlopCounterMode re-runs the op through the CPU dispatch path, where
+        # aten::_copy_from has no kernel; FLOPs are meaningless for a copy, so
+        # report the element count like the other pointwise benchmarks.
+        return float(args[0].numel())
+
     def set_more_shapes(self):
         # Speed Up Benchmark Test, Big Shape Will Cause Timeout.
         if flag_gems.vendor_name == "kunlunxin":

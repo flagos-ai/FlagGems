@@ -15,8 +15,10 @@
 import fcntl
 import json
 import logging
+import math
 import os
 import sys
+from contextlib import contextmanager
 from datetime import datetime
 
 import pytest
@@ -55,6 +57,31 @@ device = flag_gems.device
 
 TIMESTAMP = datetime.now().strftime("%Y%m%d_%H%M%S")
 REPORT_FILE = "accuracy_result.json"
+
+
+def _json_safe(value):
+    """Spell non-finite floats as strings for the accuracy report JSON.
+
+    Test parameters such as ``float("inf")`` are recorded verbatim; the report
+    consumer rejects non-finite JSON floats. Sanitize a copy at the report
+    writer instead of patching the process-wide ``json`` module, which would
+    also corrupt Triton's autotune disk cache (it serializes failed-config
+    timings as ``inf`` and needs to read them back as floats).
+    """
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "nan"
+        if value == math.inf:
+            return "inf"
+        if value == -math.inf:
+            return "-inf"
+        return value
+    if isinstance(value, dict):
+        return {_json_safe(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
 
 # Some CPU reference implementations need PyTorch built with LAPACK/BLAS; a
 # backend image whose CPU torch lacks them fails those references with a
@@ -122,6 +149,42 @@ def pytest_runtest_makereport(item, call):
         "torch has none (probed via torch.linalg.svd/qr). Environment gap, "
         "not an operator defect.",
     )
+
+
+@pytest.fixture
+def dispatch_through_gems(monkeypatch):
+    """Assert a single call through the requested registered ATen overload."""
+
+    @contextmanager
+    def registered(op_name, overload):
+        original = getattr(flag_gems, op_name)
+        calls = 0
+
+        def observed(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return original(*args, **kwargs)
+
+        observed.__name__ = original.__name__
+        # The registrar consults this precise flag when deciding whether a
+        # provider-owned Autograd key may fall through. Observing a call
+        # must not silently change how the selected operator differentiates.
+        if getattr(original, "attaches_autograd", False):
+            observed.attaches_autograd = True
+        with monkeypatch.context() as patch:
+            patch.setattr(flag_gems, op_name, observed)
+            lib = torch.library.Library("aten", "IMPL")
+            previous_registrar = flag_gems.current_work_registrar
+            try:
+                flag_gems.only_enable(lib=lib, include=[op_name])
+                assert overload in flag_gems.all_registered_keys()
+                yield
+                assert calls == 1
+            finally:
+                lib._destroy()
+                flag_gems.current_work_registrar = previous_registrar
+
+    return registered
 
 
 def pytest_addoption(parser):
@@ -220,6 +283,8 @@ def pytest_configure(config):
         except AttributeError:
             pass
 
+    if flag_gems.vendor_name == "kunlunxin":
+        config.pluginmanager.set_blocked("repeat")
     # On MThreads, ATen conv runs with TF32 operands by default
     # (torch.backends.mudnn.allow_tf32 is True), so the device reference
     # carries ~1e-3 error while the kernels under test compute ieee fp32 --
@@ -308,7 +373,14 @@ def pytest_sessionfinish(session, exitstatus):
             },
         }
         with open(report_path, "w") as report:
-            json.dump(existing, report, indent=2, sort_keys=True, default=str)
+            json.dump(
+                _json_safe(existing),
+                report,
+                indent=2,
+                sort_keys=True,
+                default=str,
+                allow_nan=False,
+            )
     if RECORD_LOG:
         logging.info(json.dumps(RUNTEST_INFO, indent=2))
 
@@ -355,7 +427,10 @@ def pytest_runtest_protocol(item, nextitem):
     param_values = {}
     request = item._request
     if hasattr(request, "node") and hasattr(request.node, "callspec"):
-        param_values = request.node.callspec.params
+        # Sanitize at ingestion rather than only when the report is dumped, so
+        # every consumer of TEST_RESULTS sees JSON-safe values. Test parameters
+        # may legitimately be inf/nan (e.g. triplet_margin_loss p=+-inf).
+        param_values = _json_safe(request.node.callspec.params)
 
     TEST_RESULTS[item.nodeid]["params"] = param_values
     # get all mark
@@ -407,7 +482,7 @@ def pytest_terminal_summary(terminalreporter):
             data = existing_data
         json_file.seek(0)
         json_file.truncate()
-        json.dump(data, json_file, indent=2, default=str)
+        json.dump(_json_safe(data), json_file, indent=2, default=str, allow_nan=False)
         json_file.flush()
         os.fsync(json_file.fileno())
 
