@@ -438,7 +438,6 @@ tests/test_sign.py::test_sign__dual_view  # PyTorch JVP decomposition initializa
 tests/test_sparse_compressed_tensor_backward.py  # Sparse mul.out unavailable on NPU; FP64 references disagree
 tests/test_sparse_mask_backward.py  # Sparse mul.out and CPU fallback dispatch unavailable on NPU
 tests/test_sparse_sampled_addmm_backward.py  # Native SparseCsrNPU sampled_addmm and its gradient are unavailable
-tests/test_stack_backward.py  # Ascend stack override drops autograd
 tests/test_sub_backward.py::test_sub_backward_complex_tensor_tensor  # aclnnInplaceNormal rejects complex inputs
 tests/test_sum_backward.py  # Ascend sum override drops autograd and mishandles scalar/invalid dims
 
