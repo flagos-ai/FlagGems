@@ -1138,7 +1138,7 @@ def test_mm_preserves_keyword_arguments(dtype):
 )
 def test_mm_mthreads_wide_tle_runtime_m():
     """The wide TLE kernel must not specialize on the changing token count."""
-    ops = flag_gems.mm.__globals__
+    ops = inspect.unwrap(flag_gems.mm).__globals__
     params = {param.name: param for param in ops["mm_wide_tle_kernel"].fn.params}
     assert not params["M"].is_constexpr
     assert params["M"].do_not_specialize
@@ -1149,7 +1149,7 @@ def test_mm_mthreads_wide_tle_runtime_m():
 @pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MThreads mm")
 def test_mm_mthreads_small_m_vendor_delegation(monkeypatch, use_out):
     """Small-M prefill delegates before execution to the captured vendor kernel."""
-    ops = flag_gems.mm.__globals__
+    ops = inspect.unwrap(flag_gems.mm).__globals__
     calls = []
 
     class NativeCapture:
