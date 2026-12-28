@@ -709,3 +709,92 @@ def test_masked_fill_backward_grid_stride_forced_limit(monkeypatch, broadcast_ma
         res_gi.reshape(-1)[-64:], ref_gi.reshape(-1)[-64:], torch.float32
     )
     utils.gems_assert_close(res_gv, ref_gv, torch.float32, reduce_dim=inp.numel())
+
+
+@pytest.mark.masked_fill_backward
+def test_masked_fill_backward_unaligned_sliced_tensors():
+    """Contiguous views with non-zero storage offsets must fall back safely."""
+    device = flag_gems.device
+    inp_base = torch.randn(65, dtype=torch.float32, device=device)
+    mask_base = (torch.arange(65, device=device) % 3) == 0
+    grad_base = torch.randn(65, dtype=torch.float32, device=device)
+
+    inp = inp_base[1:].detach().requires_grad_(True)
+    mask = mask_base[1:]
+    grad_out = grad_base[1:]
+    assert inp.is_contiguous() and mask.is_contiguous() and grad_out.is_contiguous()
+    assert (grad_out.data_ptr() & 15) != 0 and (mask.data_ptr() & 15) != 0
+
+    val = torch.tensor(2.0, dtype=torch.float32, device=device, requires_grad=True)
+    out = flag_gems.masked_fill(inp, mask, val)
+    res_gi, res_gv = torch.autograd.grad(out, (inp, val), grad_out)
+
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_(True)
+    ref_val = utils.to_reference(val.detach()).requires_grad_(True)
+    ref_out = torch.masked_fill(ref_inp, utils.to_reference(mask), ref_val)
+    ref_gi, ref_gv = torch.autograd.grad(
+        ref_out, (ref_inp, ref_val), utils.to_reference(grad_out)
+    )
+    utils.gems_assert_close(res_gi, ref_gi, torch.float32)
+    utils.gems_assert_close(res_gv, ref_gv, torch.float32, reduce_dim=inp.numel())
+
+
+@pytest.mark.masked_fill_backward
+def test_masked_fill_backward_cpu_scalar_value_device():
+    """A 0-dim CPU value tensor must receive its gradient back on CPU."""
+    device = flag_gems.device
+    inp = torch.randn((8, 16), dtype=torch.float32, device=device, requires_grad=True)
+    mask = torch.rand((8, 16), device=device) > 0.5
+    val_cpu = torch.tensor(1.25, dtype=torch.float32, device="cpu", requires_grad=True)
+    grad_out = torch.randn((8, 16), dtype=torch.float32, device=device)
+
+    out = flag_gems.masked_fill(inp, mask, val_cpu)
+    res_gi, res_gv = torch.autograd.grad(out, (inp, val_cpu), grad_out)
+    assert res_gv.device == torch.device("cpu")
+    assert res_gv.dtype == val_cpu.dtype
+
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_(True)
+    ref_val = val_cpu.detach().clone().requires_grad_(True)
+    ref_out = torch.masked_fill(ref_inp, utils.to_reference(mask), ref_val)
+    ref_gi, ref_gv = torch.autograd.grad(
+        ref_out, (ref_inp, ref_val), utils.to_reference(grad_out)
+    )
+    utils.gems_assert_close(res_gi, ref_gi, torch.float32)
+    utils.gems_assert_close(res_gv, ref_gv, torch.float32, reduce_dim=inp.numel())
+
+
+@pytest.mark.masked_fill_backward
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="BiShengIR hivm.hir.vbrc does not support complex in masked_fill on Ascend",
+)
+def test_masked_fill_backward_complex(dtype):
+    """Complex inputs and complex 0-dim tensor values support autograd backward."""
+    if dtype == torch.complex128 and flag_gems.vendor_name in ("mthreads", "enflame"):
+        pytest.skip(f"{flag_gems.vendor_name} does not implement FP64 complex storage")
+    device = flag_gems.device
+    inp = torch.randn((4, 8), dtype=dtype, device=device, requires_grad=True)
+    mask = torch.rand((4, 8), device=device) > 0.5
+    val = torch.tensor(1.5 - 0.5j, dtype=dtype, device=device, requires_grad=True)
+    grad_out = torch.randn((4, 8), dtype=dtype, device=device)
+
+    out = flag_gems.masked_fill(inp, mask, val)
+    res_gi, res_gv = torch.autograd.grad(out, (inp, val), grad_out)
+
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_(True)
+    ref_val = utils.to_reference(val.detach()).requires_grad_(True)
+    ref_out = torch.masked_fill(ref_inp, utils.to_reference(mask), ref_val)
+    ref_gi, ref_gv = torch.autograd.grad(
+        ref_out, (ref_inp, ref_val), utils.to_reference(grad_out)
+    )
+    real_dtype = torch.float32 if dtype == torch.complex64 else torch.float64
+    utils.gems_assert_close(
+        torch.view_as_real(res_gi), torch.view_as_real(ref_gi), real_dtype
+    )
+    utils.gems_assert_close(
+        torch.view_as_real(res_gv),
+        torch.view_as_real(ref_gv),
+        real_dtype,
+        reduce_dim=inp.numel(),
+    )

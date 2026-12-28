@@ -303,12 +303,6 @@ def _masked_fill_complex(inp, mask, value, *, out=None):
     return result
 
 
-@pointwise_dynamic(is_tensor=[True, True, True], promotion_methods=[(0, "NO_OPMATH")])
-@triton.jit
-def _masked_fill_tensor_value_kernel(inp, mask, value):
-    return tl.where(mask == 1, value.to(inp.dtype), inp)
-
-
 @pointwise_dynamic(is_tensor=[True, True, False], promotion_methods=[(0, "NO_OPMATH")])
 @triton.jit
 def masked_fill_backward_kernel(grad_output, expand_mask, zero):
@@ -475,17 +469,6 @@ def masked_fill(inp, mask, value):
     return _masked_fill(inp, mask, value)
 
 
-def _validate_masked_fill_args(inp, mask, value, name):
-    assert (
-        (torch.is_tensor(value) and value.ndim == 0)
-        or isinstance(value, int)
-        or isinstance(value, float)
-    ), f"{name} only supports a 0-dimensional value tensor"
-    assert broadcastable_to(
-        mask.shape, inp.shape
-    ), "The shape of mask must be broadcastable with the shape of the underlying tensor"
-
-
 def _masked_fill_forward(inp, mask, value):
     """Reuse the shared functional forward (including mutual broadcasting)."""
     return _masked_fill(
@@ -529,6 +512,11 @@ def _flat_ready(grad_output, mask, out):
 
 def _masked_fill_input_grad(grad_output, mask):
     """Gradient with respect to ``input``: zero on masked positions."""
+    if grad_output.is_complex():
+        grad_real = torch.view_as_real(grad_output)
+        mask_real = mask.expand(grad_output.shape).unsqueeze(-1).expand_as(grad_real)
+        out_real = _masked_fill_input_grad(grad_real, mask_real)
+        return torch.view_as_complex(out_real.contiguous())
     numel = grad_output.numel()
     if grad_output.ndim == 0:
         # A 0-dim input has a single element: the mask either zeroes it or
@@ -578,6 +566,11 @@ def _masked_fill_value_grad(grad_output, mask):
     sum of the upstream gradients at the masked positions
     (``ATen``: ``grad.masked_select(mask).sum()``).
     """
+    if grad_output.is_complex():
+        grad_real = torch.view_as_real(grad_output)
+        g_re = _masked_fill_value_grad(grad_real[..., 0].contiguous(), mask)
+        g_im = _masked_fill_value_grad(grad_real[..., 1].contiguous(), mask)
+        return torch.view_as_complex(torch.stack((g_re, g_im), dim=-1))
     numel = grad_output.numel()
     if grad_output.ndim == 0:
         # The single element is either fully replaced by ``value`` or not
@@ -603,21 +596,22 @@ def _masked_fill_value_grad(grad_output, mask):
             torch.float64 if grad_output.dtype == torch.float64 else torch.float32
         )
         parts = torch.empty(num_parts, dtype=acc_dtype, device=grad_output.device)
-        int64 = numel >= _INT32_MAX
-        logger.debug("GEMS MASKED_FILL_VALUE_BACKWARD")
-        if wrap == 0:
-            kernel = masked_fill_backward_sum_flat_kernel
-            consts = (block, int64)
-        else:
-            kernel = masked_fill_backward_sum_wrap_kernel
-            consts = (wrap, block, int64)
-        with torch_device_fn.device(grad_output.device):
-            kernel[(num_parts,)](
-                grad_output, mask, parts, numel, *consts, num_warps=warps
-            )
-        # ATen accumulates the selected elements in float32; the partial sums
-        # above are already float32, so the final reduction keeps that dtype.
-        return _sum(parts)
+        if _flat_ready(grad_output, mask, parts):
+            int64 = numel >= _INT32_MAX
+            logger.debug("GEMS MASKED_FILL_VALUE_BACKWARD")
+            if wrap == 0:
+                kernel = masked_fill_backward_sum_flat_kernel
+                consts = (block, int64)
+            else:
+                kernel = masked_fill_backward_sum_wrap_kernel
+                consts = (wrap, block, int64)
+            with torch_device_fn.device(grad_output.device):
+                kernel[(num_parts,)](
+                    grad_output, mask, parts, numel, *consts, num_warps=warps
+                )
+            # ATen accumulates the selected elements in float32; the partial sums
+            # above are already float32, so the final reduction keeps that dtype.
+            return _sum(parts)
 
     logger.debug("GEMS MASKED_FILL_VALUE_BACKWARD")
     masked_grad = masked_fill_value_grad_kernel(
@@ -649,6 +643,7 @@ class MaskedFillFunction(torch.autograd.Function):
         ctx.save_for_backward(mask)
         ctx.inp_shape = tuple(inp.shape)
         ctx.value_dtype = value.dtype if torch.is_tensor(value) else None
+        ctx.value_device = value.device if torch.is_tensor(value) else None
         return _masked_fill_forward(inp, mask, value)
 
     @staticmethod
@@ -667,13 +662,28 @@ class MaskedFillFunction(torch.autograd.Function):
                 else:
                     from flag_gems.ops.sum_to_size import sum_to_size
 
-                    grad_inp = sum_to_size(grad_inp, ctx.inp_shape)
+                    if grad_inp.is_complex():
+                        grad_inp = torch.view_as_complex(
+                            sum_to_size(
+                                torch.view_as_real(grad_inp), ctx.inp_shape + (2,)
+                            ).contiguous()
+                        )
+                    else:
+                        grad_inp = sum_to_size(grad_inp, ctx.inp_shape)
 
         grad_value = None
         if ctx.needs_input_grad[2]:
             grad_value = _masked_fill_value_grad(grad_output, mask)
-            if ctx.value_dtype is not None and grad_value.dtype != ctx.value_dtype:
-                grad_value = grad_value.to(ctx.value_dtype)
+            if ctx.value_dtype is not None:
+                if grad_value.is_complex() and not ctx.value_dtype.is_complex:
+                    grad_value = grad_value.real
+                if (
+                    grad_value.dtype != ctx.value_dtype
+                    or grad_value.device != ctx.value_device
+                ):
+                    grad_value = grad_value.to(
+                        device=ctx.value_device, dtype=ctx.value_dtype
+                    )
 
         return grad_inp, None, grad_value
 
@@ -691,5 +701,8 @@ def masked_fill_backward(
     grad_input = _masked_fill_input_grad(grad_output, mask) if need_input else None
     grad_value = None
     if need_value and torch.is_tensor(value):
-        grad_value = _masked_fill_value_grad(grad_output, mask).to(value.dtype)
+        grad_value = _masked_fill_value_grad(grad_output, mask)
+        if grad_value.is_complex() and not value.dtype.is_complex:
+            grad_value = grad_value.real
+        grad_value = grad_value.to(device=value.device, dtype=value.dtype)
     return grad_input, grad_value
