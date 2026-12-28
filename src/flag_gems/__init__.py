@@ -4080,6 +4080,7 @@ __all__ = [
     "sparse_addmm_backward",
     "sparse_coo_tensor_with_dims_and_tensors_backward",
     "sparse_log_softmax_backward",
+    "sparse_log_softmax_backward_data",
     "sparse_sparse_matmul_backward",
     "standard_gamma_backward",
     "use_gems",
