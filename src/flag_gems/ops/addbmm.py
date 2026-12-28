@@ -27,13 +27,8 @@ from flag_gems.utils import triton_lang_extension as ext
 logger = logging.getLogger(__name__)
 
 
-@libentry()
-@triton.autotune(
-    configs=runtime.get_tuned_config("addmm"),
-    key=["M", "N", "K"],
-)
 @triton.jit(do_not_specialize=["alpha", "beta"])
-def addbmm_kernel(
+def _addbmm_kernel(
     bias_ptr,
     batch1_ptr,
     batch2_ptr,
@@ -67,9 +62,12 @@ def addbmm_kernel(
     pid_m = ext.program_id(0)
     pid_n = ext.program_id(1)
 
-    offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    offs_k = tl.arange(0, BLOCK_SIZE_K)
+    # 64-bit offsets: a comprehensive addbmm shape has B*M*K > 2**31
+    # elements, so b * stride_b1_b and the row/column products overflow int32
+    # and address outside the tensor (observed as an invalid-address VMFault).
+    offs_m = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)).to(tl.int64)
+    offs_n = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)).to(tl.int64)
+    offs_k = tl.arange(0, BLOCK_SIZE_K).to(tl.int64)
 
     # Accumulator for sum over batch and K dimensions
     if IS_FP64:
@@ -79,8 +77,8 @@ def addbmm_kernel(
 
     # Loop over batch dimension to accumulate sum_b(batch1[b] @ batch2[b])
     for b in range(B):
-        b1_base = batch1_ptr + b * stride_b1_b
-        b2_base = batch2_ptr + b * stride_b2_b
+        b1_base = batch1_ptr + b * stride_b1_b.to(tl.int64)
+        b2_base = batch2_ptr + b * stride_b2_b.to(tl.int64)
 
         a_ptrs = b1_base + offs_m[:, None] * stride_b1_m + offs_k[None, :] * stride_b1_k
         b_ptrs = b2_base + offs_k[:, None] * stride_b2_k + offs_n[None, :] * stride_b2_n
@@ -116,6 +114,25 @@ def addbmm_kernel(
     # Store output
     out_ptrs = out_ptr + offs_m[:, None] * stride_out_m + offs_n[None, :] * stride_out_n
     tl.store(out_ptrs, out.to(bias_tile.dtype), mask=out_mask)
+
+
+# Out-of-place variant: no restore needed, bias is only read.
+addbmm_kernel = libentry()(
+    triton.autotune(
+        configs=runtime.get_tuned_config("addmm"),
+        key=["M", "N", "K"],
+    )(_addbmm_kernel)
+)
+
+# In-place variant (addbmm_): the kernel may write to the same memory it reads
+# as bias_ptr, so autotune trial runs must restore bias_ptr between runs.
+addbmm_inplace_kernel = libentry()(
+    triton.autotune(
+        configs=runtime.get_tuned_config("addmm"),
+        key=["M", "N", "K"],
+        restore_value=["bias_ptr"],
+    )(_addbmm_kernel)
+)
 
 
 @libentry()
@@ -458,7 +475,7 @@ def addbmm_(bias, batch1, batch2, beta=1.0, alpha=1.0):
     )
 
     with torch_device_fn.device(bias.device):
-        addbmm_kernel[grid](
+        addbmm_inplace_kernel[grid](
             bias_contig,
             batch1,
             batch2,

@@ -101,12 +101,18 @@ vendor_info = VendorDescriptor(
     dispatch_key="PrivateUse1",
     fp64_enabled=False,
     int64_enabled=False,
+    # torch_txda has no float8 dtype conversion (GET_TX_DTYPE: unsupported
+    # dtype Float8_*), so fp8 cases must not be generated for arch 1.
+    fp8_enabled=arch != "1",
 )
 
 CUSTOMIZED_UNUSED_OPS = (
     "clone",
     "sort",
     "sort_stable",
+    "mode",
+    "expand",
+    "expand_",
     "pow_scalar",
     "pow_tensor_scalar",
     "pow_tensor_scalar_",

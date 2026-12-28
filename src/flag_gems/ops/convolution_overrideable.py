@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.ops.conv2d import conv2d_output_size
 from flag_gems.ops.conv3d import conv3d
 from flag_gems.ops.conv_transpose1d import conv_transpose1d
@@ -63,9 +64,23 @@ def _forward_configs():
     return configs
 
 
+def _metax_prune_configs(configs, named_args, **kwargs):
+    """Drop tiles that exceed MetaX C550's 4 KB/thread private-memory cap."""
+    if runtime.device.vendor_name != "metax":
+        return configs
+    kept = [
+        c
+        for c in configs
+        if c.num_warps <= 8
+        and c.kwargs["BLOCK_NI_HO_WO"] * c.kwargs["BLOCK_CO"] <= 4096
+    ]
+    return kept or configs[:1]
+
+
 @libentry()
 @triton.autotune(
     configs=_forward_configs(),
+    prune_configs_by={"early_config_prune": _metax_prune_configs},
     key=[
         "in_n",
         "weight_c",

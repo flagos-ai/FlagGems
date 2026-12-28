@@ -25,9 +25,13 @@ groups the outputs are carved out of a single batched allocation, which removes
 three of the four per-call allocator round trips that dominate tiny lists.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_DIMS = 8
 _GROUP = 4
@@ -254,6 +258,7 @@ def _slow_pair(a, b):
 
 
 def foreach_maximum_list(self, other):
+    logger.debug("GEMS_METAX FOREACH_MAXIMUM_LIST")
     lhs = list(self)
     rhs = list(other)
     npairs = len(lhs)

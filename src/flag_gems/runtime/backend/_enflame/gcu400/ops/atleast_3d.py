@@ -125,7 +125,7 @@ def run(self):
     Dispatches once per invocation on the argument kind and rank.  The two call
     forms exercised by the suite are matched with exact runtime-type tests and
     the Tensor fast path is inlined so a hot-path call pays a single Python
-    logger.debug("GEMS_ENFLAME RUN")
+    logger.debug("GEMS_ENFLAME_GCU400 RUN")
     frame plus one native ``as_strided`` view call; subclasses and other
     sequence types still take the general ``isinstance`` path.
     """

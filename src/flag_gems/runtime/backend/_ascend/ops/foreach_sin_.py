@@ -37,9 +37,13 @@ Architecture:
   derived from the work, never from the device core count.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _INT32_MAX = 2**31 - 1
 _MAX_NT = 16
@@ -407,6 +411,7 @@ def _apply_one(t):
 
 
 def foreach_sin_(self):
+    logger.debug("GEMS_ASCEND FOREACH_SIN_")
     tensors = self
     if not isinstance(tensors, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")

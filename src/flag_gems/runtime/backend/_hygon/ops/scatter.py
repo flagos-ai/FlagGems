@@ -19,6 +19,7 @@ from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
 
+from flag_gems.ops.scatter import LEGACY_REDUCTIONS, _can_use_dense_scatter
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 from flag_gems.utils.shape_utils import (
@@ -26,6 +27,8 @@ from flag_gems.utils.shape_utils import (
     has_internal_overlapping,
     restride_dim,
 )
+
+from .scatter_reduce import scatter_reduce, scatter_reduce_
 
 logger = logging.getLogger(__name__)
 
@@ -397,13 +400,25 @@ _scatter_func = ScatterFunction()
 
 
 def scatter(inp, dim, index, src, reduce=None):
-    logger.debug("GEMS_HYGON SCATTER")
-    out = inp.clone()
+    # The dense kernel writes into a clone without recording the source VJP.
+    needs_grad = (
+        reduce is None
+        and torch.is_grad_enabled()
+        and (inp.requires_grad or src.requires_grad)
+    )
+    if needs_grad or not _can_use_dense_scatter(inp, index, src):
+        from flag_gems.ops.scatter import scatter as common_scatter
 
-    if reduce is not None:
-        assert inp.dtype not in (
-            torch.bfloat16,
-        ), "Unsupported operation: reduce scatter bfloat tensors."
+        return common_scatter(inp, dim, index, src, reduce)
+    logger.debug("GEMS_HYGON SCATTER")
+    if reduce is not None and inp.dtype == torch.bfloat16:
+        if reduce not in LEGACY_REDUCTIONS:
+            raise RuntimeError("reduce must be either add or multiply")
+        return scatter_reduce(
+            inp, dim, index, src, LEGACY_REDUCTIONS[reduce], include_self=True
+        )
+
+    out = inp.clone()
 
     if has_internal_overlapping(out) == MemOverlap.Yes:
         out = out.contiguous()
@@ -432,17 +447,23 @@ def scatter(inp, dim, index, src, reduce=None):
 
 
 def scatter_(inp, dim, index, src, reduce=None):
+    if not _can_use_dense_scatter(inp, index, src):
+        from flag_gems.ops.scatter import scatter_ as common_scatter
+
+        return common_scatter(inp, dim, index, src, reduce)
     logger.debug("GEMS_HYGON SCATTER_")
     out = inp
-
-    if reduce is not None:
-        assert inp.dtype not in (
-            torch.bfloat16,
-        ), "Unsupported operation: reduce scatter bfloat tensors."
 
     assert (
         has_internal_overlapping(out) != MemOverlap.Yes
     ), "Unsupported operation: trying to inplace write to an internally overlapping tensor."
+
+    if reduce is not None and inp.dtype == torch.bfloat16:
+        if reduce not in LEGACY_REDUCTIONS:
+            raise RuntimeError("reduce must be either add or multiply")
+        return scatter_reduce_(
+            inp, dim, index, src, LEGACY_REDUCTIONS[reduce], include_self=True
+        )
 
     src_restrided = src.as_strided(index.shape, src.stride())
     inp_restrided = restride_dim(inp, dim, index.shape)

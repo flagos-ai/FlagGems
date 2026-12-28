@@ -259,6 +259,9 @@ def _scaled_dot_product_attention_math(
         am2 = query  # unused placeholder; HAS_ATTN_MASK guards all accesses
         m_strides = (0, 0, 0)
 
+    if not (batch and heads and q_seq_len):
+        return out, weights
+
     # BLOCK_M/BLOCK_N = 32 to stay within shared memory limits (166KB on T4/A10).
     # The two-pass algorithm (forward + materialize weights) requires ~2x memory
     # vs. a single-pass kernel, so smaller blocks are necessary.

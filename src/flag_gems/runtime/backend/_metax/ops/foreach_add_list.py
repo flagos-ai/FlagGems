@@ -34,9 +34,13 @@ machinery and uses ``torch.empty_like`` for the outputs.  Everything else
 tensor pair.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _NUM_WARPS = 4
@@ -325,6 +329,7 @@ def _launch_fused(ss, oo, tt, n, alpha, out_dtype):
 
 
 def foreach_add_list(self, other, alpha=1):
+    logger.debug("GEMS_METAX FOREACH_ADD_LIST")
     tensors = self if isinstance(self, (list, tuple)) else list(self)
     if not isinstance(other, (list, tuple)):
         raise TypeError("_foreach_add.List expects a sequence of tensors for 'other'")

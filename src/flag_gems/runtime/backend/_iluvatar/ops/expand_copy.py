@@ -34,9 +34,13 @@ memoized on the call metadata, so repeated identical calls only pay one
 results are cached: every call re-reads the current input storage.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ------------------------------------------------------- kernels (hot paths)
 
@@ -443,6 +447,7 @@ def _plan(x, size):
 
 
 def expand_copy(x, size, *, implicit=False):
+    logger.debug("GEMS_ILUVATAR EXPAND_COPY")
     global _MEMO
     key = (x.shape, x.stride(), size, x.dtype, x.device)
     m = _MEMO

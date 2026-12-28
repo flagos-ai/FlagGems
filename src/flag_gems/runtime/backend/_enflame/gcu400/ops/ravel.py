@@ -745,7 +745,7 @@ class _RavelCopy(torch.autograd.Function):
 
 def ravel(self):
     """``aten::ravel(Tensor(a) self) -> Tensor(a)``."""
-    logger.debug("GEMS_ENFLAME RAVEL")
+    logger.debug("GEMS_ENFLAME_GCU400 RAVEL")
     # Hot path first: a dense strided tensor is contiguous in the standard
     # row-major sense exactly when it flattens to a pure view, and
     # ``flatten()`` is the cheapest C-bound primitive that produces it

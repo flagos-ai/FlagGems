@@ -112,7 +112,7 @@ def _max_flat_offset(A):
 
 
 def relu6_(A):
-    logger.debug("GEMS_ENFLAME RELU6_")
+    logger.debug("GEMS_ENFLAME_GCU400 RELU6_")
     numel = A.numel()
     if _use_flat_path(A, numel):
         block, num_warps = _relu6_flat_config(numel, A.dtype)
