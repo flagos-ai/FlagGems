@@ -20,11 +20,20 @@ import flag_gems
 from . import accuracy_utils as utils
 
 if flag_gems.vendor_name == "ascend":
+    from triton.compiler.errors import MLIRCompilationError
+
+    # Automatic ranges convert to FP64; explicit ranges reach the FP64 width check.
     pytestmark = pytest.mark.xfail(
         raises=pytest.RaisesExc(
-            match="unsupported datatype for arith::ExtFOp to hfusion"
+            MLIRCompilationError,
+            match=(
+                r"LLVM ERROR: unsupported datatype for arith::ExtFOp to hfusion|"
+                r'loc\("safe".*_histogramdd_from_bin_cts\.py.*'
+                r"'hivm\.hir\.vbrc' op failed to verify that operand at idx 0 "
+                r"should have element type"
+            ),
         ),
-        reason="Ascend cannot lower the FP64 conversion for histogram bin edges",
+        reason="Ascend cannot lower FP64 histogram bin edges and widths",
     )
 
 # torch._histogramdd_from_bin_cts is only implemented for floating types on the
