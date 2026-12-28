@@ -614,6 +614,7 @@ from .sum import sum, sum_dim, sum_dim_out, sum_out
 from .swiglu import swiglu
 from .take import take, take_out
 from .take_along_dim import take_along_dim, take_along_dim_out
+from .tensordot import tensordot
 from .thnn_fused_lstm_cell import thnn_fused_lstm_cell
 from .threshold import threshold, threshold_backward
 from .threshold_ import threshold_
@@ -1328,6 +1329,7 @@ __all__ = [
     "take_along_dim",
     "take_along_dim_out",
     "take_out",
+    "tensordot",
     "thnn_fused_lstm_cell",
     "threshold",
     "threshold_",
