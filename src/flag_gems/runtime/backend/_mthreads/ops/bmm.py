@@ -27,6 +27,10 @@ from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.gemm_contract import matrix_contract
 
+# FlagTune discovers these shared tuners in the public operator's module.
+from .gemm_common import bmm_gemv_nn as bmm_gemv_nn  # noqa: F401
+from .gemm_common import bmm_gemv_nt as bmm_gemv_nt  # noqa: F401
+
 # Reuse the warp-specialized mm building blocks: the TLE tile pipeline, the
 # column-panel rasterization helper and the tuned 256x256x64 tile shape are
 # shared with the single-GEMM path, only the batch bookkeeping differs.
@@ -146,8 +150,14 @@ def is_sqmma_compatible(a, b, N, K):
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("bmm"),
-    key=["M", "N", "K"],
-    strategy=["align32", "align32", "align32"],
+    key=["batch", "M", "N", "K"],
+    strategy=["default", "align32", "align32", "align32"],
+    flagtune_op_name="bmm",
+    flagtune_expand_op_name="bmm_mthreads_fma",
+    flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
+    flagtune_op_id="flaggems/bmm",
+    flagtune_variant="fma",
+    policy="flagtune",
 )
 @triton.heuristics(runtime.get_heuristic_config("bmm"))
 @triton.jit
@@ -158,6 +168,7 @@ def bmm_kernel(
     M,
     N,
     K,
+    batch,
     TILE_M: tl.constexpr,
     TILE_N: tl.constexpr,
     TILE_K: tl.constexpr,
@@ -271,8 +282,27 @@ def bmm_fma(A, B, C=None):
         * batch,
     )
     with torch_device_fn.device(A.device):
-        bmm_kernel[grid_fn](A, B, out, M, N, K, IS_FP64=A.dtype == torch.float64)
+        bmm_kernel[grid_fn](A, B, out, M, N, K, batch, IS_FP64=A.dtype == torch.float64)
     return out
+
+
+def _prune_bmm_sqmma_configs(configs, named_args, **kwargs):
+    output = named_args["c_ptr"]
+    if (
+        output.dtype != torch.bfloat16
+        or torch_device_fn.get_device_name(output.device) != "MTT S5000"
+    ):
+        return configs
+    # Each stage buffers one BF16 tile of A and one of B in shared memory.
+    return [
+        config
+        for config in configs
+        if 2
+        * config.num_stages
+        * config.kwargs["BLOCK_SIZE_K"]
+        * (config.kwargs["BLOCK_SIZE_M"] + config.kwargs["BLOCK_SIZE_N"])
+        <= 192 * 1024
+    ]
 
 
 def bmm_sqmma_descriptor_pre_hook(nargs):
@@ -358,14 +388,18 @@ _SQMMA_MAX_BLOCK_M = 128
             pre_hook=bmm_sqmma_descriptor_pre_hook,
         ),
     ],
-    key=["M", "N", "K"],
-    strategy=["align32", "align32", "align32"],
+    key=["batch", "M", "N", "K"],
+    strategy=["default", "align32", "align32", "align32"],
     warmup=5,
     rep=5,
     flagtune_op_name="bmm",
-    flagtune_expand_op_name="bmm_sqmma",
+    prune_configs_by={"early_config_prune": _prune_bmm_sqmma_configs},
+    flagtune_expand_op_name="bmm_mthreads_sqmma",
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
     flagtune_pre_hook=bmm_sqmma_descriptor_pre_hook,
+    flagtune_op_id="flaggems/bmm",
+    flagtune_variant="sqmma",
+    policy="flagtune",
 )
 @triton.jit
 def bmm_sqmma_kernel(
@@ -436,9 +470,8 @@ def bmm_sqmma_kernel(
 
 
 def bmm_sqmma(A, B, elem_type, batch, M, N, K, C=None):
-    device = "musa"
     if C is None:
-        C = torch.empty((batch, M, N), dtype=elem_type, device=device)
+        C = torch.empty((batch, M, N), dtype=elem_type, device=A.device)
     c_flat = C.reshape(batch * M, N)
     desc_a = TensorDescriptor.from_tensor(A.reshape(batch * M, K), [1, 1])
     desc_b = TensorDescriptor.from_tensor(B.reshape(batch * K, N), [1, 1])
@@ -476,6 +509,7 @@ def _ws_bmm_consumer(
     block_m: tl.constexpr,
     block_n: tl.constexpr,
     block_k: tl.constexpr,
+    wide_output_offsets: tl.constexpr,
 ):
     offset_m = pid_m * block_m + tl.arange(0, block_m)
     offset_n = pid_n * block_n + tl.arange(0, block_n)
@@ -496,9 +530,14 @@ def _ws_bmm_consumer(
         a_reader.release(k_iter)
         b_reader.release(k_iter)
 
-    c_block_ptr = (
-        c_ptr + batch_index * (M * N) + N * offset_m[:, None] + offset_n[None, :]
-    )
+    if wide_output_offsets:
+        # Widen before multiplying to avoid overflowing the batch offset.
+        output_row = batch_index.to(tl.int64) * M + offset_m.to(tl.int64)
+        c_block_ptr = c_ptr + output_row[:, None] * N + offset_n[None, :]
+    else:
+        c_block_ptr = (
+            c_ptr + batch_index * (M * N) + N * offset_m[:, None] + offset_n[None, :]
+        )
     tl.store(c_block_ptr, acc.to(c_ptr.dtype.element_ty), mask=mask)
 
 
@@ -563,6 +602,8 @@ def bmm_sqmma_ws_kernel(
     panel_width: tl.constexpr,
     pipeline_stages: tl.constexpr,
     full_panel: tl.constexpr,
+    wide_output_offsets: tl.constexpr,
+    batch: tl.constexpr = 1,
 ):
     raw_bx = tl.program_id(axis=0)
     raw_by = tl.program_id(axis=1)
@@ -610,6 +651,7 @@ def bmm_sqmma_ws_kernel(
                     block_m,
                     block_n,
                     block_k,
+                    wide_output_offsets,
                 ),
             ),
             (
@@ -664,6 +706,62 @@ def is_bmm_ws_compatible(a, b, M, N, K):
     )
 
 
+def _bmm_ws_descriptor_hook(args):
+    bm, bn, bk = args["block_m"], args["block_n"], args["block_k"]
+    args["a_desc"].block_shape = [bm, bk]
+    args["b_desc"].block_shape = [bk, bn]
+
+
+def _bmm_ws_full_panel(args):
+    return triton.cdiv(args["N"], args["block_n"]) % args["panel_width"] == 0
+
+
+def _prune_bmm_ws_configs(configs, args, **kwargs):
+    return [
+        cfg
+        for cfg in configs
+        if cfg.num_stages == cfg.kwargs["pipeline_stages"]
+        and 2
+        * cfg.kwargs["pipeline_stages"]
+        * cfg.kwargs["block_k"]
+        * (cfg.kwargs["block_m"] + cfg.kwargs["block_n"])
+        <= 192 * 1024
+    ]
+
+
+if TLE_WS_ON:
+    bmm_ws_tuned_kernel = libentry()(
+        libtuner(
+            configs=[
+                triton.Config(
+                    {
+                        "block_m": _WS_BLOCK_M,
+                        "block_n": _WS_BLOCK_N,
+                        "block_k": _WS_BLOCK_K,
+                        "panel_width": _WS_PANEL_WIDTH,
+                        "pipeline_stages": _WS_STAGES,
+                    },
+                    num_warps=_WS_NUM_WARPS,
+                    num_stages=_WS_STAGES,
+                    pre_hook=_bmm_ws_descriptor_hook,
+                )
+            ],
+            key=["batch", "M", "N", "K", "wide_output_offsets"],
+            policy="flagtune",
+            flagtune_op_name="bmm",
+            flagtune_op_id="flaggems/bmm",
+            flagtune_variant="sqmma_ws",
+            flagtune_expand_op_name="bmm_mthreads_ws",
+            flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
+            flagtune_pre_hook=_bmm_ws_descriptor_hook,
+            prune_configs_by={"early_config_prune": _prune_bmm_ws_configs},
+            benchmark_mode="replay",
+            warmup=5,
+            rep=20,
+        )(triton.heuristics({"full_panel": _bmm_ws_full_panel})(bmm_sqmma_ws_kernel))
+    )
+
+
 def bmm_sqmma_ws(A, B, batch, M, N, K, C=None):
     logger.debug("GEMS_MTHREADS BMM_SQMMA_WS")
     device = A.device
@@ -683,6 +781,19 @@ def bmm_sqmma_ws(A, B, batch, M, N, K, C=None):
     desc_b = TensorDescriptor.from_tensor(
         B.reshape(batch * K, N), [_WS_BLOCK_K, _WS_BLOCK_N]
     )
+    wide = batch * M * N > (1 << 31)
+    if (
+        A.dtype == torch.bfloat16
+        and torch_device_fn.get_device_name(device) == "MTT S5000"
+    ):
+        bmm_ws_tuned_kernel[
+            lambda meta: (
+                triton.cdiv(N, meta["block_n"]),
+                triton.cdiv(M, meta["block_m"]),
+                batch,
+            )
+        ](desc_a, desc_b, C, M, N, K, wide_output_offsets=wide, batch=batch)
+        return C
     grid = (triton.cdiv(N, _WS_BLOCK_N), triton.cdiv(M, _WS_BLOCK_M), batch)
     bmm_sqmma_ws_kernel[grid](
         desc_a,
@@ -697,6 +808,7 @@ def bmm_sqmma_ws(A, B, batch, M, N, K, C=None):
         _WS_PANEL_WIDTH,
         _WS_STAGES,
         grid[0] % _WS_PANEL_WIDTH == 0,
+        wide_output_offsets=wide,
         num_warps=_WS_NUM_WARPS,
         num_stages=_WS_STAGES,
     )

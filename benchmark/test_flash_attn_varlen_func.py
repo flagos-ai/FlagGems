@@ -336,6 +336,26 @@ _ENFLAME_NO_NATIVE_BASELINE_REASON = (
     "so the native flash attention baseline cannot be executed"
 )
 
+# vLLM's Python package can be importable while its compiled flash-attention
+# extension is missing. On the T-Head PPU image importing
+# vllm.vllm_flash_attn raises ModuleNotFoundError: No module named
+# 'vllm._C_stable_libtorch', and torch.ops._vllm_fa2_C.varlen_fwd is not
+# registered either, so the native vllm baseline cannot run (same capability
+# probe as benchmark/test_flash_attn_varlen_opt_init_func.py, #9433).
+# iluvatar uses the legacy flash_attn wrapper instead of vllm (see
+# flash_attn_varlen_legacy) and is not gated here.
+HAS_VLLM_FA2 = hasattr(torch.ops._vllm_fa2_C, "varlen_fwd")
+_VLLM_BASELINE_UNAVAILABLE = (
+    vendor_name not in ("enflame", "iluvatar") and not HAS_VLLM_FA2
+)
+_VLLM_BASELINE_SKIP_REASON = (
+    "vllm.vllm_flash_attn requires its compiled flash-attention extension "
+    "(torch.ops._vllm_fa2_C.varlen_fwd is not registered; on the T-Head PPU "
+    "image importing it raises ModuleNotFoundError: No module named "
+    "'vllm._C_stable_libtorch'), so the native flash_attn_varlen_func "
+    "baseline cannot run"
+)
+
 
 def _enflame_missing_native_baseline(*args, **kwargs):
     raise RuntimeError(_ENFLAME_NO_NATIVE_BASELINE_REASON)
@@ -351,6 +371,7 @@ def _enflame_missing_native_baseline(*args, **kwargs):
 )
 @pytest.mark.skipif(vendor_name == "hygon", reason="#2816: RuntimeError")
 @pytest.mark.skipif(vendor_name == "cambricon", reason="#2886: TypeError")
+@pytest.mark.skipif(_VLLM_BASELINE_UNAVAILABLE, reason=_VLLM_BASELINE_SKIP_REASON)
 @pytest.mark.skip_native(vendors=["enflame"], reason=_ENFLAME_NO_NATIVE_BASELINE_REASON)
 @pytest.mark.flash_attn_varlen_func
 def test_flash_attn_varlen_func(monkeypatch):
@@ -383,6 +404,7 @@ def test_flash_attn_varlen_func(monkeypatch):
 )
 @pytest.mark.skipif(vendor_name == "hygon", reason="#2816: RuntimeError")
 @pytest.mark.skipif(vendor_name == "cambricon", reason="#2886: TypeError")
+@pytest.mark.skipif(_VLLM_BASELINE_UNAVAILABLE, reason=_VLLM_BASELINE_SKIP_REASON)
 @pytest.mark.skip_native(vendors=["enflame"], reason=_ENFLAME_NO_NATIVE_BASELINE_REASON)
 @pytest.mark.flash_attn_varlen_func
 @pytest.mark.flash_attn_varlen_func_noncontig
