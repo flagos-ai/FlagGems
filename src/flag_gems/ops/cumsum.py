@@ -81,7 +81,14 @@ def scan_part_sum_kernel(
 
     inp_ptrs = inp + offset
     inp_vals = tl.load(inp_ptrs, mask=mask, other=0)
-    inp_vals = inp_vals.to(get_scan_accum_type(inp.dtype.element_ty))
+    inp_dtype: tl.constexpr = inp.dtype.element_ty
+    if inp_dtype.is_bf16() or inp_dtype.is_fp16():
+        acc_dtype: tl.constexpr = tl.float32
+    elif inp_dtype.is_int():
+        acc_dtype: tl.constexpr = tl.int64
+    else:
+        acc_dtype: tl.constexpr = inp_dtype
+    inp_vals = inp_vals.to(acc_dtype)
     result = tl.cumsum(inp_vals, axis=0)
 
     part_sum_via_sum = tl.sum(inp_vals)
@@ -145,7 +152,14 @@ def scan_part_sum_abc_kernel(
     mask = b_idx < B
     inp_ptrs = inp + offset
     inp_vals = tl.load(inp_ptrs, mask=mask, other=0)
-    inp_vals = inp_vals.to(get_scan_accum_type(inp.dtype.element_ty))
+    inp_dtype: tl.constexpr = inp.dtype.element_ty
+    if inp_dtype.is_bf16() or inp_dtype.is_fp16():
+        acc_dtype: tl.constexpr = tl.float32
+    elif inp_dtype.is_int():
+        acc_dtype: tl.constexpr = tl.int64
+    else:
+        acc_dtype: tl.constexpr = inp_dtype
+    inp_vals = inp_vals.to(acc_dtype)
     result = tl.cumsum(inp_vals, axis=0)
 
     part_sum_via_sum = tl.sum(inp_vals)
@@ -397,7 +411,13 @@ def _scan_strided_2d(
     valid = offset < N
     # Clamp inactive lane addresses even for a view on the final storage row.
     safe_offset = tl.minimum(offset, N - 1)
-    acc_dtype: tl.constexpr = get_scan_accum_type(inp.dtype.element_ty)
+    inp_dtype: tl.constexpr = inp.dtype.element_ty
+    if inp_dtype.is_bf16() or inp_dtype.is_fp16():
+        acc_dtype: tl.constexpr = tl.float32
+    elif inp_dtype.is_int():
+        acc_dtype: tl.constexpr = tl.int64
+    else:
+        acc_dtype: tl.constexpr = inp_dtype
     values = tl.load(
         inp + row * in_outer_stride + safe_offset * in_axis_stride,
         mask=valid,
@@ -439,7 +459,13 @@ def _scan_column_major(
     valid = lane < N
     if BLOCK_SIZE != N:
         lane = tl.minimum(lane, N - 1)
-    acc_dtype: tl.constexpr = get_scan_accum_type(inp.dtype.element_ty)
+    inp_dtype: tl.constexpr = inp.dtype.element_ty
+    if inp_dtype.is_bf16() or inp_dtype.is_fp16():
+        acc_dtype: tl.constexpr = tl.float32
+    elif inp_dtype.is_int():
+        acc_dtype: tl.constexpr = tl.int64
+    else:
+        acc_dtype: tl.constexpr = inp_dtype
     values = tl.load(inp + column * N + lane, mask=valid, other=0.0).to(acc_dtype)
     prefix = tl.cumsum(values, axis=0)
     tl.store(out + lane * C + column, prefix, mask=valid)

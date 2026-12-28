@@ -499,3 +499,24 @@ def test_kunlunxin_cumsum_dtype_layout_contract(inp_dtype, out_dtype, dim):
         utils.gems_assert_close(result.cpu(), expected, expected.dtype)
     else:
         utils.gems_assert_equal(result.cpu(), expected)
+
+
+@pytest.mark.cumsum
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.int32])
+def test_cumsum_strided_and_column_major_inlined_accum_dtype(dtype):
+    base_cpu = torch.arange(4 * 16, dtype=dtype).reshape(4, 16)
+    base = base_cpu.to(flag_gems.device)
+
+    strided_ref = torch.cumsum(base_cpu[:, ::2], dim=1)
+    strided_res = flag_gems.cumsum(base[:, ::2], dim=1)
+    if strided_ref.dtype.is_floating_point:
+        utils.gems_assert_close(strided_res.cpu(), strided_ref, strided_ref.dtype)
+    else:
+        utils.gems_assert_equal(strided_res.cpu(), strided_ref)
+
+    col_ref = torch.cumsum(base_cpu.t(), dim=0)
+    col_res = flag_gems.cumsum(base.t(), dim=0)
+    if col_ref.dtype.is_floating_point:
+        utils.gems_assert_close(col_res.cpu(), col_ref, col_ref.dtype)
+    else:
+        utils.gems_assert_equal(col_res.cpu(), col_ref)
