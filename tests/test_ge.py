@@ -21,10 +21,12 @@ from . import accuracy_utils as utils
 
 
 @pytest.mark.ge
-def test_ge_sampler_threshold(caplog):
+@pytest.mark.parametrize("offset", [0, 2**24])
+def test_ge_sampler_threshold(offset, caplog):
     # #8301: the top-k mask broadcasts a single threshold over the vocabulary.
-    values = torch.arange(248320).view(1, -1)
-    threshold = torch.tensor([[20]])
+    # Above 2**24, rounding an odd threshold to fp32 changes the mask.
+    values = torch.arange(offset, offset + 248320).view(1, -1)
+    threshold = torch.tensor([[offset + 21 if offset else 20]])
     ref = torch.ge(values, threshold)
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.ge)):
         out = flag_gems.ge(values.to(flag_gems.device), threshold.to(flag_gems.device))
