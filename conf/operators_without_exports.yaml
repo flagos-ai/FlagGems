@@ -124,7 +124,6 @@
 - lshift_tensor
 - lshift_tensor_out
 - lu_with_info
-- make_dual_copy
 - make_dual_copy_out
 - make_per_channel_quantized_tensor
 - make_per_tensor_quantized_tensor

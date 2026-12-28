@@ -1431,6 +1431,8 @@ _patch_lu_unpack_ops_module()
 # the function so the vendor override is registered.
 special_scaled_modified_bessel_k0 = _scaled_bessel_k0_fn
 
+make_dual_copy = _make_dual_copy
+
 __all__ = [
     "__iand___scalar",
     "__iand___tensor",
@@ -2215,6 +2217,7 @@ __all__ = [
     "lu_unpack",
     "lu_unpack_out",
     "margin_ranking_loss",
+    "make_dual_copy",
     "masked_fill",
     "masked_fill_",
     "masked_scatter",
