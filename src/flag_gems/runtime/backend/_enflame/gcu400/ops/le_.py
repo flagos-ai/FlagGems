@@ -115,7 +115,7 @@ def le_func(x, y):
 
 
 def le_(A, B):
-    logger.debug("GEMS_ENFLAME LE_")
+    logger.debug("GEMS_ENFLAME_GCU400 LE_")
     if _can_use_fast_path(A, B):
         _launch_le_tensor(A, B)
         return A
@@ -130,7 +130,7 @@ def le_func_scalar(x, y):
 
 
 def le_scalar_(A, B):
-    logger.debug("GEMS_ENFLAME LE_SCALAR_")
+    logger.debug("GEMS_ENFLAME_GCU400 LE_SCALAR_")
     if isinstance(B, (int, float, bool)) and A.is_contiguous() and A.numel() > 0:
         _launch_le_scalar(A, B)
         return A

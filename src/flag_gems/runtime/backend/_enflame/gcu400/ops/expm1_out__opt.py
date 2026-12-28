@@ -44,7 +44,7 @@ _FAST_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
 def expm1_out(A, out):
-    logger.debug("GEMS_ENFLAME EXPM1_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 EXPM1_OUT")
     if (
         A.dtype in _FAST_DTYPES
         and out.is_contiguous()

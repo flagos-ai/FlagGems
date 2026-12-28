@@ -54,7 +54,7 @@ def _dimI(self: torch.Tensor) -> int:
       ``NotImplementedError`` ("Could not run 'aten::_dimI' ... from the
       'CUDA'/'SparseCsrCUDA' backend"). Mirror that contract here instead of
       guessing a formula.
-    logger.debug("GEMS_ENFLAME _DIMI")
+    logger.debug("GEMS_ENFLAME_GCU400 _DIMI")
 
     Host-path notes (gcu400 hot-body form; do not regress):
     - The gate is ``self.is_sparse`` (ATen defines it as ``layout() ==

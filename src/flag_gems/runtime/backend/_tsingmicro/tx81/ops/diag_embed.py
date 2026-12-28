@@ -29,7 +29,7 @@ def copy_func(x):
 
 
 def diag_embed(x, offset=0, dim1=-2, dim2=-1):
-    logger.debug("GEMS_TSINGMICRO DIAG_EMBED")
+    logger.debug("GEMS_TSINGMICRO_TX81 DIAG_EMBED")
 
     rank = x.ndim + 1
 

@@ -168,7 +168,7 @@ def mse_none_pd(x, y):
 
 
 def mse_loss(inp, target, reduction=1):
-    logger.debug("GEMS_ENFLAME MSE_LOSS")
+    logger.debug("GEMS_ENFLAME_GCU400 MSE_LOSS")
     M = inp.numel()
     dtype = inp.dtype
 

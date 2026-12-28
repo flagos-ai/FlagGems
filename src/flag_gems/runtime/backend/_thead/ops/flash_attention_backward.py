@@ -175,7 +175,7 @@ def flash_attention_backward(
     window_size_left=None,
     window_size_right=None,
 ):
-    logger.debug("GEMS FLASH_ATTENTION_BACKWARD PPU")
+    logger.debug("GEMS_THEAD FLASH_ATTENTION_BACKWARD PPU")
     shape = query.shape
     dense = (
         query.ndim == 4

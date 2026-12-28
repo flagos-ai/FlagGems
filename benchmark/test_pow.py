@@ -20,6 +20,7 @@ import flag_gems
 from . import base, consts
 
 
+@pytest.mark.pow
 @pytest.mark.pow_tensor_tensor
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -44,6 +45,7 @@ def test_pow_tensor_tensor():
     bench.run()
 
 
+@pytest.mark.pow_
 @pytest.mark.pow_tensor_tensor_
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -58,6 +60,7 @@ def test_pow_inplace():
     bench.run()
 
 
+@pytest.mark.pow
 @pytest.mark.pow_scalar
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -77,6 +80,7 @@ def pow_tensor_scalar_input_fn(shape, dtype, device):
     yield inp, scalar
 
 
+@pytest.mark.pow
 @pytest.mark.pow_tensor_scalar
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -91,6 +95,7 @@ def test_pow_tensor_scalar():
     bench.run()
 
 
+@pytest.mark.pow_
 @pytest.mark.pow_tensor_scalar_
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"

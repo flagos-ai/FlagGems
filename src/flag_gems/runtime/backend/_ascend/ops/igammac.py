@@ -939,7 +939,7 @@ def _launch_igammac(out: torch.Tensor, a: torch.Tensor, x: torch.Tensor):
     return out
 
 
-def igammac(a: torch.Tensor, x: torch.Tensor, *, out: torch.Tensor = None):
+def _igammac_impl(a: torch.Tensor, x: torch.Tensor, *, out: torch.Tensor = None):
     logger.debug("GEMS_ASCEND IGAMMAC")
     if a.device.type != flag_gems.device:
         raise ValueError(
@@ -982,6 +982,27 @@ def igammac(a: torch.Tensor, x: torch.Tensor, *, out: torch.Tensor = None):
     return out
 
 
+class IgammacFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a, x):
+        ctx.save_for_backward(a, x)
+        return _igammac_impl(a, x)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        a, x = ctx.saved_tensors
+        from flag_gems.ops.igammac import igammac_backward
+
+        return None, igammac_backward(grad_output, a, x)
+
+
+def igammac(a: torch.Tensor, x: torch.Tensor, *, out: torch.Tensor = None):
+    logger.debug("GEMS_ASCEND IGAMMAC")
+    if out is None and torch.is_grad_enabled() and (a.requires_grad or x.requires_grad):
+        return IgammacFunction.apply(a, x)
+    return _igammac_impl(a, x, out=out)
+
+
 def igammac_out(a: torch.Tensor, x: torch.Tensor, out: torch.Tensor):
     logger.debug("GEMS_ASCEND IGAMMAC_OUT")
-    return igammac(a, x, out=out)
+    return _igammac_impl(a, x, out=out)

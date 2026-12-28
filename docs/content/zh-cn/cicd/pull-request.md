@@ -46,58 +46,67 @@ weight: 10
 - 根据 diff 大小打上尺寸标签（`size/XSmall` … `size/XLarge`）。
 - 当 PR 标题匹配特定活动时，添加 `competition` 或 `KernelGen` 标签。
 
-`unittest.yaml` 会先等待 `triage-collect.yaml` 执行完毕才读取标签。由于
-`triage.yaml` 由 `triage-collect` 完成事件触发并立即执行，标签会在按标签门控的
-作业判断是否运行之前打好。
+`unittest.yaml` 从 PR 基线分支的配置本地计算路径标签，并与 PR 当前标签合并，
+无需等待异步的 triage 工作流完成。
 
 ## 2. `rule-check.yaml` — 静态规则检查
 
-**触发条件：** `pull_request` 事件，类型为 `opened`、`reopened`、`synchronize`；
-此外推送到 `master` 分支时也会触发。
+目标分支为 `master` 的 PR 在 `opened`、`reopened`、`synchronize` 和
+`edited` 事件上触发此工作流。向 `master` 推送和该分支的 `merge_group`
+事件也会触发。
 
-单个作业 `rule-check-required` 在 `ubuntu-latest` 上运行（超时 15 分钟），
-按顺序执行下列步骤。它使用带完整历史的普通 `actions/checkout`，因为“变更算子”
-步骤需要对比 PR 基线与头部提交。
+`rule-check-required` 作业运行在 GitHub 托管的 `ubuntu-latest` runner 上，
+超时为 15 分钟。检出时使用 `fetch-depth: 0`，保留 `base...head` 差异比较
+所需的提交历史。通过 `blob:none` 按检出和检查的需要下载文件内容。
 
-首先运行 `pre-commit`，即贡献者通过 `pre-commit install` 在本地执行的同一组钩子。
-PR 上只检查该 PR 改动的文件（`--from-ref`/`--to-ref`）；推送到 `master` 时检查
-整个代码树。钩子失败会让作业立即失败。
+PR 和推送都会在 CPU 上运行 CI 工具及规则的测试。PR 上的 `pre-commit` 通过
+`--from-ref` 和 `--to-ref` 检查变更文件。推送到 `master` 时检查整个代码树。
 
-在 PR 上，随后运行 `tools/ci_checks/` 下的轻量级 Python 脚本。
-`derive_changed_operators.py` 依据 `conf/operators.yaml` 和
-`conf/deprecated_operators.yaml`，把 PR 基线与头部提交之间变更的文件映射为算子
-ID；与算子相关的步骤只有在检测到变更时才会运行：
+对于 PR，`derive_changed_operators.py` 将变更文件映射到
+`conf/operators.yaml` 和 `conf/deprecated_operators.yaml` 中的算子 ID。
+检测到算子或算子清单元数据发生变更时，工作流运行对应的算子检查。
 
 | 步骤 | 运行时机 | 检查内容 |
 |---|---|---|
-| `check-operators-yaml` | 有算子变更 | 新增/变更的算子是否在 `conf/operators.yaml` 中正确注册 |
-| `check-init-exports` | 每个 PR | `__init__.py` 中导出的算子是否已注册，以及反向的一致性检查 |
-| `check-backend-imports` | 每个 PR | 厂商后端代码引用的名称在共享代码（`utils/`、`runtime/`、`ops/`）中仍然存在，避免重命名破坏自身 CI 不会运行的厂商后端 |
-| `check-kernelgen-tests` | 有算子变更 | 测试文件是否调用了 `use_gems()`（会绕过与参考实现的比较） |
-| `check-operator-markers` | 有算子变更 | 每个算子是否都有对应的测试文件和匹配的 `@pytest.mark.<id>` 标记 |
-| `check-aten-operators` | 有算子变更 | `operators.yaml` 中的 `for:` 字段是否为合法的 ATen 算子名称 |
-| `check-no-torch-fallback` | 每个 PR | PR 在算子代码中新增的行不得调用 PyTorch 计算接口（详见下文） |
-| `check-api-logs` | 有算子变更 | （仅警告）算子是否遵循 API 日志规范 |
-| `check-benchmark-coverage` | 有算子变更 | （仅警告）变更的算子是否有对应的性能测试文件 |
+| `check-operators-yaml` | 有算子变更 | 必填字段、ID 唯一性、排序及新增算子的阶段版本 |
+| `check-init-exports` | 每个 PR | 检查 `__all__` 和 `_FULL_CONFIG` 的排序及重复项 |
+| `check-exported-symbols` | 每个 PR | 算子导出已在清单中声明，正式算子 ID 有完全同名的导出 |
+| `check-backend-imports` | 每个 PR | 厂商后端从共享 FlagGems 代码导入的名称可以解析 |
+| `check-direct-ops-imports` | 每个 PR | 测试和基准对可分发算子使用顶层 `flag_gems.<name>` API |
+| `check-kernelgen-tests` | 有算子变更 | 变更的测试代码遵循对 `use_gems()` 调用的限制 |
+| `check-operator-markers` | 有算子变更 | 每个受检算子都有带预期 pytest marker 的测试 |
+| `check-aten-operators` | 有算子变更 | `for` 字段中的 ATen 名称符合命名规则 |
+| `check-no-torch-fallback` | 每个 PR | 算子代码新增行遵循对 PyTorch 计算调用的限制 |
+| `check-api-logs` | 有算子变更 | 按注册 ID 找到的变更算子函数使用规定的日志前缀和算子名 |
+| `check-benchmark-coverage` | 有算子变更 | 缺少基准覆盖时发出警告 |
 
-上述阻塞型检查（除最后两项外）都以 `continue-on-error` 运行，因此一项失败不会
-掩盖其他项。随后由最后的 `Verify required checks passed` 步骤在其中任何一项
-失败时让作业失败。两个仅警告的脚本始终以状态码 0 退出，只输出 `::warning` 注解。
+表中的阻塞检查使用 `continue-on-error`，让作业可以一次报告多项失败。
+任一阻塞检查失败时，最后的 `Verify required checks passed` 步骤会让作业失败。
+作业还会依据模板检查 PR 描述。
 
-`check-no-torch-fallback` 只检查 PR 在 `ops/`、`fused/`、`experimental_ops/`
-以及各厂商后端 `ops/`、`fused/`、`fla/` 目录中新增的行，存量违规不会被报告。
-它会拦截 `torch.<op>()`、`torch.nn.functional.*` 和 `torch.ops.aten.*` 调用；
-`torch.empty`、`torch.zeros`、`torch.cuda.*` 等内存分配和元数据接口允许使用。
-在行末添加 `# allow-torch-compute` 可豁免该行，评审时应对每处豁免提出质疑。
-本地可通过 `pre-commit` 钩子运行同一检查，它将工作区与 `HEAD` 比较；在 CI 中该
-比较结果为空，真正起拦截作用的是上面的独立步骤。
+`check-exported-symbols` 将 `conf/operators.yaml` 中的 `id` 与
+`src/flag_gems` 下算子包的 `__all__` 条目逐字匹配，前导下划线也须一致。
+`for` 字段用于声明 ATen schema。
+`conf/operators_without_exports.yaml` 记录尚无同名导出的存量 ID。
+清单外的缺项会使检查失败。清单中的算子在修改元数据或实现后仍无同名导出，
+或者正式算子 ID 失去最后一个同名导出时，检查也会失败。ID 获得同名导出或
+从 `conf/operators.yaml` 移除后，应将其从缺项清单中删除。
 
-不适用于某个 PR 的步骤会被跳过而不是失败，且该作业本身始终存在，因此分支保护
-规则可以直接要求 `rule-check / rule-check-required`。
+在仓库根目录运行 `python tools/ci_checks/check_exported_symbols.py` 可全量核对，
+结果包括清单中已有的缺项。
 
-`ci-report-feishu.yaml` 会监听 `rule-check` 的完成事件（`workflow_run`），
-将结果汇总上报到飞书多维表格（Bitable），即使 PR 来自 fork 仓库也能正常上报
-（因为 `workflow_run` 同样运行在基础仓库上下文中，具备访问 secrets 的权限）。
+`check-no-torch-fallback` 只检查 PR 在 `ops/`、`fused/`、
+`experimental_ops/` 及厂商后端 `ops/`、`fused/`、`fla/` 目录下新增的行。
+它检查 `torch.<op>()`、`torch.nn.functional.*` 和 `torch.ops.aten.*` 调用，
+允许使用 `torch.empty`、`torch.zeros`、`torch.cuda.*` 等内存分配和元数据接口。
+可使用 `# allow-torch-compute` 注释豁免单行。本地 pre-commit 钩子将工作区与
+`HEAD` 比较，CI 步骤则比较 PR 的提交版本。
+
+合并队列中，工作流跳过检查步骤，并报告同一个
+`rule-check / rule-check-required` 状态。分支保护可直接要求该作业通过。
+
+`ci-report-feishu.yaml` 监听 `rule-check` 的完成事件（`workflow_run`），
+将检查结果汇总到飞书多维表格，包括来自 fork 的 PR。
 
 ## 3. `unittest.yaml` — 算子与后端测试
 
@@ -105,62 +114,36 @@ ID；与算子相关的步骤只有在检测到变更时才会运行：
 `reopened`、`labeled`、`unlabeled`；此外推送到 `master` 分支和手动触发
 （`workflow_dispatch`）也会执行。
 
-这是主要的测试入口。`preprocess` 作业首先等待 `triage-collect.yaml` 执行完毕
-（该工作流会触发 `triage.yaml` 来应用标签），然后计算 PR 的变更文件列表、PR 编号、
-当前标签，以及按后端划分的测试矩阵（来自 `.github/backends.json`，只保留 PR 上
-带有对应 `vendor/*` 标签的后端）。其余所有作业均按**标签门控** —— 只有当 PR 带有
-匹配标签时才会运行：
+这是主要的测试入口。`preprocess` 计算变更文件、运行标识和标签。
+`backend-test-matrix.yaml` 根据 `.github/backends.json` 中已启用且匹配
+`vendor/*` 标签的条目选择后端、展开矩阵。其他作业保留各自的执行条件：
 
 | 作业 | 触发所需标签 | 功能说明 |
 |---|---|---|
 | `build-doc` | `documentation`（且 PR 已合并） | 通过 `sync-docs.yaml` 同步文档 |
 | `cpp-op` | `ops/cpp` | 构建并运行 C++ 扩展测试套件（`cpp-op-test.yaml`） |
 | `triton-test` | `tests` | 运行在 NVIDIA A100-40G 服务器上（安装官方 upstream Triton 编译器而非 FlagTree），对变更算子运行 `tools/test-op.sh` 进行单元测试，作业定义在共享的 `triton-test.yaml` 中 |
-| `examples` | `examples` | 运行 `tools/test-examples.sh`（端到端模型测试） |
-| `backend-tests` | 任意 `vendor/*` 标签 | 针对每个匹配的后端/runner 运行一次 `backend-test.yaml` |
+| `examples` | `examples` | 在 `nvidia-a100-0` runner 上，与 `triton-test` 相同的容器镜像内，先执行 `pip install -e ".[test]"`，再运行 `tools/test-examples.sh`（端到端模型测试） |
+| `backend-tests` | 任意 `vendor/*` 标签 | 调用 `backend-test-matrix.yaml`，每个选中的后端执行一次 `backend-test.yaml` |
 | `alpha-ops` | `ops/alpha` | 在 NVIDIA 上运行实验性算子的测试脚本 |
 
 #### `triton-test` 运行环境与编译器选型
 
 `triton-test` 是验证公版算子正确性与兼容性的核心门禁作业：
-- **硬件基础设施**：该作业运行在自托管 Runner `nvidia-a100-0` 上，它是一个 Kubernetes Pod，配有一张 **NVIDIA A100-40G** GPU。作业在 `nvcr.m.daocloud.io/nvidia/pytorch:26.11-py3` 容器内运行，方式与下文容器化厂商作业相同。Runner 标签、镜像和 `docker run` 选项来自 `.github/backends.json` 中的 `nvidia-a100` 条目。该条目设置了 `"enabled": false`，因此不是 `backend-tests` 的测试目标，只用来保存容器配置；
+- **硬件基础设施**：该作业运行在自托管 Runner `nvidia-a100-0` 上，它是一个 Kubernetes Pod，配有一张 **NVIDIA A100-40G** GPU。作业在 `nvcr.m.daocloud.io/nvidia/pytorch:26.03-py3` 容器内运行，方式与下文容器化厂商作业相同。Runner 标签、镜像和 `docker run` 选项来自 `.github/backends.json` 中的 `nvidia-a100` 条目。该条目设置了 `"enabled": false`，因此不是 `backend-tests` 的测试目标，只用来保存容器配置；
 - **共享作业**：作业只在可复用工作流 `triton-test.yaml` 中定义一次，`unittest.yaml`（PR CI，带 `--kernel-check`）和 `daily.yaml`（全量、分片）都会调用它。`resolve` 作业先读取 `nvidia-a100` 条目，随后测试作业检出代码、运行 `tools/gpu_check_nvidia.sh`、执行 `pip install -e ".[test]"`，再调用 `tools/test-op.sh`。基础依赖和 `[test]` 额外依赖都没有固定 PyTorch 和 Triton，所以直接使用镜像自带的版本；
 - **编译器选型**：在 `triton-test` 测试环境中，**默认安装并使用的是官方上游原生 Triton 编译器，而非 FlagTree 编译器**。这一策略用于严格检验所有公版算子实现（位于 `src/flag_gems/ops`、`src/flag_gems/deprecated` 以及 `src/flag_gems/experimental_ops`）与官方社区 Triton 语义及 NVIDIA Ampere 架构的基线兼容性，防止依赖特定编译器衍生分支的代码合入公版目录。
 
-`backend-test.yaml`（一个可复用的 `workflow_call` 工作流）会通过 `checkout-retry`
-检出 PR 代码、运行对应厂商的 GPU 可用性检查、安装 FlagGems（原生 runner 上使用
-`flagos-ai/FlagOps` 的 `setup-project` 动作，容器化作业中使用各厂商专用的安装步骤），
-然后针对 PR 变更的文件运行 `tools/test-op.sh`（`alpha-ops` 场景下使用
-另一个 `test_script`）。
+`backend-test-matrix.yaml` 统一从 `.github/backends.json` 解析 runner、编译器、
+GPU 检查脚本和容器配置。`backend-test.yaml` 只执行一个后端/分片，负责重试检出、
+准备依赖、检查设备、执行测试和按需上传覆盖率。
+原生 runner 使用 `setup-project`；厂商容器使用
+`.github/scripts/backend-setup.sh` 保留镜像管理的编译器并核对依赖版本。
+容器的设备选项和卷挂载同样来自后端配置，每个矩阵项内部不再声明所有厂商的条件作业。
 
-其中七个厂商（Enflame、Hygon、Iluvatar、Kunlunxin、MetaX、MooreThreads、T-Head）
-的驱动/运行时只在厂商容器内可用，因此每个厂商都有各自的 `test-<vendor>` 作业，
-在对应容器中运行。这些作业在镜像已有依赖的基础上安装 FlagGems，而不是运行
-`setup.sh`（后者会重建 venv 并重新安装 torch）。容器镜像、`docker run`
-选项、卷挂载以及 runner 标签，全部来自 `.github/backends.json` 中各后端条目下的
-`container` 配置块：`unittest.yaml` 将其读入测试矩阵，并作为 `workflow_call`
-入参透传给 `backend-test.yaml`。这样容器配置就保存在单一数据源
-（`.github/backends.json`）中，并与下文的按需工作流 `command.yaml` 共用。
-
-由于这些作业在对应标签缺失时会被跳过，`unittest-required` 汇总作业会以
-`if: always()` 聚合 `preprocess`、`cpp-op`、`triton-test`、`examples`、
-`backend-tests`、`alpha-ops` 的结果，使分支保护规则可以要求这一个始终存在
-的检查，而不必逐个要求那些按标签门控的作业。
-
-`unittest.yaml` 的 `triton-test`、`examples`，以及 `cpp-op-test.yaml`、
-`backend-test.yaml` 中的作业，会先独立执行一次允许失败的
-`actions/checkout`，再调用 `checkout-retry`。该组合动作内部最多尝试检出
-3 次（首次检出加最多 2 次重试，每次重试前等待 30 秒），因此这类 PR 测试
-作业合计最多可尝试检出 4 次。
-
-`rule-check.yaml` 不做重试，使用普通的 `actions/checkout`。
-`ci-report-feishu.yaml` 则使用 `flagos-ai/FlagOps` 的 `robust-checkout`，并将
-`rounds` 设为 5（动作默认值为 3）。每轮先尝试 SSH（有密钥时），再尝试 HTTPS；
-任一链路成功就结束，密钥为空时跳过 SSH。每条链路的连接探测最多 10 秒，
-fetch 的硬超时为 180 秒。HTTP fetch 若连续 20 秒低于 20 KiB/s 也会中止；
-SSH 每隔 5 秒发送 keepalive，连续 2 次无响应则中止。
-轮次之间没有固定等待。“5 轮”指链路轮转次数，并非重试检出 5 次；
-上述 4 次检出上限不适用于该工作流。
+`alpha-ops` 通过相同调用链使用 `test_mode: experimental`；`backend-tests`
+使用 `test_mode: changed` 并传入变更文件。`unittest-required` 继续汇总测试结果，
+作为分支保护检查。请求格式和模式详见[共享后端测试](backend-testing.md)。
 
 ## 4. 按需触发与评论触发的工作流
 
@@ -175,22 +158,16 @@ SSH 每隔 5 秒发送 keepalive，连续 2 次无响应则中止。
   `tools/ci_checks/sort_exports.py --fix` 脚本对 PR 分支执行修复，
   如有变更则自动提交并推送，同时评论说明处理结果。
 
-`command.yaml` 包含一个通用作业，外加每个容器化厂商各一个作业（Enflame、Hygon、MetaX、
-MooreThreads、Iluvatar、Kunlunxin、T-Head）。由于该工作流由 `issue_comment` 而非
-`pull_request` 触发，默认的检出不会落在 PR 分支上，因此每个作业都通过
-`checkout-pr` 动作里的 `gh pr checkout` 显式检出 PR 分支。各厂商作业从
-`.github/backends.json` 中相同的 `container` 配置块解析容器镜像、选项和 runner
-标签（在 `preprocess` 中查表），因而容器配置不会在 `command.yaml` 和
-`backend-test.yaml` 之间重复。大多数作业使用 `flagos-ai/FlagOps` 提供的共享动作
-（`checkout-retry`、`checkout-pr`、`setup-project`、`run-ondemand-test`）；只有
-Enflame 作业使用本仓库 `.github/actions/` 下的组合动作：
+`command.yaml` 保留命令权限校验（`write` 或 `admin`，支持 fork PR），
+校验算子名和 runner 别名，并记录 PR 的 head/base 提交 SHA。
+随后以 `test_mode: ondemand` 向同一个 `backend-test-matrix.yaml`
+提交单目标请求，不再复制厂商执行作业。
 
-| 组合动作 | 用途 |
-|---|---|
-| `checkout-retry` | 最多尝试 3 次检出仓库，每次失败后等待 30 秒 |
-| `checkout-pr` | 若缺失则安装 `gh` CLI（按 runner 的 CPU 架构选择对应二进制），再 `gh pr checkout` 检出 PR 分支 |
-| `setup-flaggems` | 针对该后端运行 `setup.sh` 及 GPU 可用性检查 |
-| `ondemand-test` | 运行单算子精度/性能对比、上传结果产物并发布 PR 评论 |
+公共执行层检出指定 head，执行精度和性能测试，并将已有算子与记录下来的 PR base
+提交进行对比。是否为已有算子由 base 版本中的 pytest marker 判断。
+切换到基线后会通过 `pip install --no-deps .` 重新安装代码，确保非 editable 安装
+也加载正确的基线版本。`flagos-ai/FlagOps` 的 `run-ondemand-test` 动作负责上传结果
+并发布 PR 评论。只有这个入口提供评论写权限，普通 PR CI 和 daily 保持只读。
 
 ## 设置 Required 状态检查
 

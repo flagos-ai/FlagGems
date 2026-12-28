@@ -32,7 +32,11 @@ from .conftest import QUICK_MODE
 # rejects fp16/bf16 (``sampled_addmm_out_sparse_csr`` / ``addmm_sparse_cuda``
 # are not implemented for Half/BFloat16), so those cases compare against the
 # same mathematical reference in float64 instead of native autograd.
-DTYPES = utils.ALL_FLOAT_DTYPES
+# The enflame backend demotes Double to Float and rejects float64 arithmetic,
+# so only the float64 combinations are dropped there.
+DTYPES = (
+    utils.FLOAT_DTYPES if flag_gems.vendor_name == "enflame" else utils.ALL_FLOAT_DTYPES
+)
 
 # Native ATen builds the sparse gradient for CSR and COO only: CSC raises
 # ``sparse_addmm_sparse_backward: unsupported combination of layouts``.  The
@@ -255,6 +259,55 @@ def test_sparse_addmm_backward_broadcast(bias_kind, dtype):
 
 
 @pytest.mark.sparse_addmm_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend bias reduction")
+@pytest.mark.parametrize(
+    "bias_kind,m,n", [("scalar", 16, 16), ("col", 256, 256), ("row", 31, 257)]
+)
+def test_sparse_addmm_backward_expanded_grad(bias_kind, m, n):
+    device = flag_gems.device
+    dtype = torch.float32
+    mat1 = _make_sparse(m, 16, dtype, device, 0.5, "csr")
+    mat2 = torch.randn((16, n), dtype=dtype, device=device)
+    bias = _bias_for(bias_kind, m, n, dtype, device)
+
+    # A sum backward can supply an expanded gradient. Keep the unused rows
+    # distinct so a flat read produces a deterministic, incorrect answer.
+    storage = torch.arange(m * n, dtype=dtype, device=device).reshape(m, n)
+    grad = storage[:1].expand(m, n)
+    assert grad.stride(0) == 0
+    actual, _, _ = flag_gems.sparse_addmm_backward(
+        grad, bias, mat1, mat2, beta=1.5, needs_input_grad=(True, False, False)
+    )
+    expected = grad.cpu().sum_to_size(bias.shape) * 1.5
+    utils.gems_assert_equal(actual, expected)
+
+
+@pytest.mark.sparse_addmm_backward
+def test_sparse_addmm_backward_large_vector_bias():
+    """Vector bias spanning >65,535 tiles of 32 columns must chunk cleanly."""
+    device = flag_gems.device
+    dtype = torch.float32
+    m, n = 2, 1 << 21
+    mat1 = _make_sparse(m, 1, dtype, device, 0.5, "csr")
+    mat2 = torch.zeros((1, n), dtype=dtype, device=device)
+    bias = torch.zeros((n,), dtype=dtype, device=device)
+    grad = torch.empty((m, n), dtype=dtype, device=device)
+    grad[0].fill_(1.0)
+    grad[1].fill_(2.0)
+    tail = torch.arange(64, dtype=dtype, device=device)
+    grad[0, -64:] = tail
+    grad[1, -64:] = tail * 0.5
+
+    actual, _, _ = flag_gems.sparse_addmm_backward(
+        grad, bias, mat1, mat2, beta=2.0, needs_input_grad=(True, False, False)
+    )
+    assert actual.shape == (n,)
+    expected_tail = (tail * 1.5 * 2.0).cpu()
+    utils.gems_assert_close(actual[-64:], expected_tail, dtype)
+    utils.gems_assert_close(actual[:64], torch.full((64,), 6.0, dtype=dtype), dtype)
+
+
+@pytest.mark.sparse_addmm_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_sparse_addmm_backward_needs_input_grad(dtype):
     """Only requested inputs get a gradient; the others stay ``None``."""
@@ -265,14 +318,12 @@ def test_sparse_addmm_backward_needs_input_grad(dtype):
     bias = torch.randn((M, N), dtype=dtype, device=device)
     grad_output = torch.randn((M, N), dtype=dtype, device=device)
 
-    from flag_gems.ops._sparse_addmm_backward import sparse_addmm_backward
-
-    grad_self, grad_mat1, grad_mat2 = sparse_addmm_backward(
+    grad_self, grad_mat1, grad_mat2 = flag_gems.sparse_addmm_backward(
         grad_output, bias, mat1, mat2, beta=1.0, alpha=1.0
     )
     assert grad_self is not None and grad_mat1 is not None and grad_mat2 is not None
 
-    grad_self, grad_mat1, grad_mat2 = sparse_addmm_backward(
+    grad_self, grad_mat1, grad_mat2 = flag_gems.sparse_addmm_backward(
         grad_output,
         bias,
         mat1,
@@ -327,7 +378,8 @@ def test_sparse_addmm_backward_dispatch(dtype):
     assert "_SparseAddmmFunctionBackward" in type(out.grad_fn).__name__
     grads = torch.autograd.grad(out, (bias,), grad_output)
 
-    assert torch.equal(grads[0], 1.5 * grad_output)
+    expected = grad_output.cpu() if _cpu_reference() else grad_output
+    utils.gems_assert_equal(grads[0], 1.5 * expected)
 
 
 @pytest.mark.sparse_addmm_backward
@@ -393,8 +445,9 @@ def test_sparse_addmm_backward_empty_pattern(dtype):
     assert grads[1].layout is torch.sparse_csr
     assert grads[1].values().numel() == 0
     assert grads[1].shape == (M, K)
-    assert torch.equal(grads[2], torch.zeros((K, N), dtype=dtype, device=device))
-    assert torch.equal(grads[0], grad_output)
+    expected = grad_output.cpu() if _cpu_reference() else grad_output
+    utils.gems_assert_equal(grads[2], expected.new_zeros((K, N)))
+    utils.gems_assert_equal(grads[0], expected)
 
 
 @pytest.mark.sparse_addmm_backward

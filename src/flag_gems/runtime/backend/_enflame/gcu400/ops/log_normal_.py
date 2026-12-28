@@ -206,7 +206,7 @@ def log_normal_distribution(
 
 
 def log_normal_(self, mean=1.0, std=2.0, *, generator=None):
-    logger.debug("GEMS_ENFLAME LOG_NORMAL_")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG_NORMAL_")
     log_normal_distribution(
         self.shape, self.device, self.dtype, mean, std, generator=generator, out=self
     )

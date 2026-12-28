@@ -189,7 +189,7 @@ def _flat_launch(A, out):
 
 
 def arcsin(x, *, out=None):
-    logger.debug("GEMS_ENFLAME ARCSIN_FORWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCSIN")
     # ATen rejects an integer or bool out buffer (the float result cannot be
     # cast into it); mirror that instead of silently truncating.
     if out is not None and not out.dtype.is_floating_point:
@@ -226,7 +226,7 @@ def arcsin(x, *, out=None):
 
 
 def arcsin_(x):
-    logger.debug("GEMS_ENFLAME ARCSIN_INPLACE")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCSIN_")
     if _flat_ready(x):
         _flat_launch(x, x)
         return x
@@ -241,5 +241,5 @@ def arcsin_(x):
 
 
 def arcsin_out(x, *, out=None):
-    logger.debug("GEMS_ENFLAME ARCSIN_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCSIN_OUT")
     return arcsin(x, out=out)

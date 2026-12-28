@@ -29,12 +29,15 @@ compiled variant go through the compiled kernel's launcher directly instead of
 re-running Triton's JIT dispatch (binder, cache-key hashing, hooks).
 """
 
+import logging
 import numbers
 import struct
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 2048
 _NUM_WARPS = 8
@@ -397,6 +400,7 @@ def _launch_tensor(t, s):
 
 
 def foreach_maximum_scalar_list_(self, scalars):
+    logger.debug("GEMS_METAX FOREACH_MAXIMUM_SCALAR_LIST_")
     if isinstance(scalars, numbers.Number):
         scalars = [scalars] * len(self)
     if len(self) != len(scalars):
