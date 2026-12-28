@@ -290,7 +290,7 @@ def flash_mla_sparse_fwd(
         - max_logits:  [s_q, h_q], float
         - lse: [s_q, h_q], float, log-sum-exp of attention scores
     """
-    logger.debug("GEMS_ENFLAME FLASH_MLA_SPARSE_FWD")
+    logger.debug("GEMS_ENFLAME_GCU400 FLASH_MLA_SPARSE_FWD")
     assert q.is_contiguous() and kv.is_contiguous() and indices.is_contiguous()
     assert (
         q.dtype == torch.bfloat16

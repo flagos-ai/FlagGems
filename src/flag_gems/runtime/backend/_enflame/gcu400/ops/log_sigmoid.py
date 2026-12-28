@@ -71,7 +71,7 @@ def _choose_block(n, itemsize):
 
 
 def log_sigmoid(x):
-    logger.debug("GEMS_ENFLAME LOG_SIGMOID")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG_SIGMOID")
     if (
         (not x.is_contiguous())
         or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)

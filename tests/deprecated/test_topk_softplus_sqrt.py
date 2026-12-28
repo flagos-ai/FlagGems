@@ -47,9 +47,15 @@ HASH_RSF_LIST = [1.0, 2.5] if not cfg.QUICK_MODE else [1.0]
 try:
     from vllm._custom_ops import topk_hash_softplus_sqrt as vllm_topk_softplus_sqrt
 
-    HAS_VLLM = True
-except ImportError:
+    # The Python wrapper binds lazily: importing it succeeds even when the
+    # _moe_C extension was built without the op. Check the op attribute itself
+    # (torch.ops namespaces are lazy, so hasattr on the namespace is the
+    # authoritative test), not the vllm package.
+    HAS_VLLM = hasattr(torch.ops._moe_C, "topk_softplus_sqrt")
+except (ImportError, AttributeError):
     HAS_VLLM = False
+    vllm_topk_softplus_sqrt = None
+if not HAS_VLLM:
     vllm_topk_softplus_sqrt = None
 
 

@@ -46,20 +46,32 @@ def _to_ref(inp):
 # The capability flags only keep out constructs this device cannot represent.
 _IS_NVIDIA = _DEVICE.vendor_name == "nvidia"
 
+_FP8_DTYPES = [
+    dtype
+    for dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+    if tu.fp8_dtype_is_supported(dtype)
+]
+
 _DEFAULT_FORM_DTYPES = [torch.float32] + (
     [torch.float64] if _DEVICE.support_fp64 else []
 )
 _CONVERT_DTYPES = (
     [torch.int8, torch.uint8]
-    + ([torch.float8_e4m3fn, torch.float8_e5m2] if tu.fp8_is_supported() else [])
+    + _FP8_DTYPES
     + [torch.int32]
     + ([torch.bfloat16] if _DEVICE.support_bf16 else [])
     + ([torch.int64] if _DEVICE.support_int64 else [])
 )
-_CONVERT_FLOAT_DTYPES = (
-    [torch.float8_e4m3fn, torch.float8_e5m2] if tu.fp8_is_supported() else []
-) + ([torch.bfloat16] if _DEVICE.support_bf16 else [])
-_FP64_TARGET_DTYPES = list(_CONVERT_DTYPES) if _DEVICE.support_fp64 else []
+_CONVERT_FLOAT_DTYPES = _FP8_DTYPES + ([torch.bfloat16] if _DEVICE.support_bf16 else [])
+_FP64_TARGET_DTYPES = (
+    [
+        dtype
+        for dtype in _CONVERT_DTYPES
+        if dtype not in _FP8_DTYPES or tu.fp8_fp64_conversion_is_supported()
+    ]
+    if _DEVICE.support_fp64
+    else []
+)
 
 # Default-form rejections on NVIDIA: no native softmax kernel for these dtypes.
 _NVIDIA_REJECTED_DTYPES = (

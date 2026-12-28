@@ -46,7 +46,8 @@ from flag_gems.utils import libentry
 logger = logging.getLogger(__name__)
 
 _BLOCK = 32768
-_NUM_WARPS = 2
+_BLOCK_16 = 16384
+_NUM_WARPS = 4
 _NUM_GRID = 48
 
 
@@ -63,11 +64,43 @@ def _dot_backward_kernel(
     GRAD_SCALAR: tl.constexpr,
     IS64: tl.constexpr,
     EVEN: tl.constexpr,
+    SINGLE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
     step = BLOCK * GRID
-    if GRAD_SCALAR:
+    if SINGLE:
+        offsets = tl.arange(0, BLOCK)
+        if GRAD_SCALAR:
+            grad = tl.load(grad_ptr)
+            dt = grad_ptr.dtype.element_ty
+            if EVEN:
+                x = tl.load(self_ptr + offsets)
+                y = tl.load(other_ptr + offsets)
+                tl.store(grad_self_ptr + offsets, (grad * y).to(dt))
+                tl.store(grad_other_ptr + offsets, (grad * x).to(dt))
+            else:
+                mask = offsets < n_elements
+                x = tl.load(self_ptr + offsets, mask=mask)
+                y = tl.load(other_ptr + offsets, mask=mask)
+                tl.store(grad_self_ptr + offsets, (grad * y).to(dt), mask=mask)
+                tl.store(grad_other_ptr + offsets, (grad * x).to(dt), mask=mask)
+        else:
+            dt = grad_ptr.dtype.element_ty
+            if EVEN:
+                grad = tl.load(grad_ptr + offsets)
+                x = tl.load(self_ptr + offsets)
+                y = tl.load(other_ptr + offsets)
+                tl.store(grad_self_ptr + offsets, (grad * y).to(dt))
+                tl.store(grad_other_ptr + offsets, (grad * x).to(dt))
+            else:
+                mask = offsets < n_elements
+                grad = tl.load(grad_ptr + offsets, mask=mask)
+                x = tl.load(self_ptr + offsets, mask=mask)
+                y = tl.load(other_ptr + offsets, mask=mask)
+                tl.store(grad_self_ptr + offsets, (grad * y).to(dt), mask=mask)
+                tl.store(grad_other_ptr + offsets, (grad * x).to(dt), mask=mask)
+    elif GRAD_SCALAR:
         grad = tl.load(grad_ptr)
         dt = grad_ptr.dtype.element_ty
         for base in tl.range(pid * BLOCK, n_elements, step):
@@ -128,8 +161,12 @@ def _dot_backward_impl(grad_output: torch.Tensor, x: torch.Tensor, y: torch.Tens
 
     grad_scalar = grad_output.numel() == 1 and grad_output.dim() <= 1
 
-    block = _BLOCK if n_elements >= _BLOCK else triton.next_power_of_2(n_elements)
+    is_f32 = x.dtype == torch.float32
+    is_16b = x.element_size() == 2
+    prefer = _BLOCK_16 if is_16b else _BLOCK
+    block = prefer if n_elements >= prefer else triton.next_power_of_2(n_elements)
     grid_n = min(_NUM_GRID, triton.cdiv(n_elements, block))
+    num_warps = _NUM_WARPS if (is_f32 or is_16b) else 2
     _dot_backward_kernel[(grid_n,)](
         grad_output,
         x,
@@ -141,8 +178,9 @@ def _dot_backward_impl(grad_output: torch.Tensor, x: torch.Tensor, y: torch.Tens
         GRAD_SCALAR=grad_scalar,
         IS64=(x.dtype == torch.float64),
         EVEN=(n_elements % block == 0),
+        SINGLE=(grid_n == 1),
         BLOCK=block,
-        num_warps=4 if x.dtype == torch.float32 else _NUM_WARPS,
+        num_warps=num_warps,
     )
     return grad_x, grad_y
 
@@ -164,6 +202,7 @@ def dot_backward(
         ``grad_self = grad_output * tensor`` and
         ``grad_tensor = grad_output * self_``.
     """
+    logger.debug("GEMS_ENFLAME_GCU400 DOT_BACKWARD")
     if not isinstance(grad_output, torch.Tensor):
         raise TypeError("dot_backward expects grad_output to be a torch.Tensor")
     if not isinstance(self_, torch.Tensor) or not isinstance(tensor, torch.Tensor):

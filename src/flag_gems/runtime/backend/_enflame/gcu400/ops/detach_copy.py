@@ -224,7 +224,7 @@ def detach_copy(self: torch.Tensor) -> torch.Tensor:
     ``NotImplementedError``: this device keeps a complex128 as complex64 words
     behind a 16-byte itemsize, so it cannot be reinterpreted consistently.
     """
-    logger.debug("GEMS_ENFLAME DETACH_COPY")
+    logger.debug("GEMS_ENFLAME_GCU400 DETACH_COPY")
     # Lazy conjugate/negative bits must be materialized before the kernels read
     # raw storage (no-op views are returned untouched); the kernels would
     # otherwise copy ``torch._neg_view(x)`` bitwise and return ``x`` instead of

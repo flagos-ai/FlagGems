@@ -16,8 +16,12 @@
 
 """Triton implementation of aten::grid_sampler_3d (5D grid_sample)."""
 
+import logging
+
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _INTERP = {"bilinear": 0, "linear": 0, "nearest": 1, "bicubic": 2, "trilinear": 0}
 _PAD = {"zeros": 0, "border": 1, "reflection": 2}
@@ -366,6 +370,7 @@ def _gs3d_kernel(
 def grid_sampler_3d(
     inp, grid, interpolation_mode=0, padding_mode=0, align_corners=False
 ):
+    logger.debug("GEMS_ILUVATAR GRID_SAMPLER_3D")
     if type(interpolation_mode) is str:
         im = _INTERP[interpolation_mode]
     else:

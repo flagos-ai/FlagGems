@@ -23,7 +23,7 @@ from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 
-DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
+DTYPES = utils.ALL_FLOAT_DTYPES
 TOL = {
     torch.float16: (0.002, 0.0005),
     torch.bfloat16: (0.016, 0.003),
@@ -43,6 +43,14 @@ def value(shape, dtype, strided):
         (*shape, 2) if strided else shape, device=flag_gems.device, dtype=dtype
     )
     return x[..., 1] if strided else x
+
+
+def _ascend_reference_inputs(grad, saved, destination):
+    # CPU SiLU backward rounds in the promoted input dtype. The accelerator
+    # grad_input overload converts both operands to the destination first.
+    if destination is None:
+        return grad.cpu(), saved.cpu()
+    return grad.cpu().to(destination), saved.cpu().to(destination)
 
 
 def check(op, x, g, **kw):
@@ -133,13 +141,15 @@ def test_backward_input_device_guard():
 @pytest.mark.silu
 @pytest.mark.silu_backward
 @pytest.mark.silu_backward_out
-@pytest.mark.parametrize("grad_dtype", [*utils.FLOAT_DTYPES, torch.float64])
-@pytest.mark.parametrize("saved_dtype", [*utils.FLOAT_DTYPES, torch.float64])
+@pytest.mark.parametrize("grad_dtype", DTYPES)
+@pytest.mark.parametrize("saved_dtype", DTYPES)
 @pytest.mark.parametrize(
     "destination", [None, torch.float16, torch.bfloat16, torch.float32, torch.float64]
 )
 @pytest.mark.parametrize("layout", ["contiguous", "strided", "broadcast"])
 def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, layout):
+    if destination == torch.float64 and not utils.fp64_is_supported:
+        pytest.skip("The backend does not support FP64 destinations")
     shape = (3, 5)
     x = torch.linspace(
         -1.1, 1.1, 15, device=flag_gems.device, dtype=saved_dtype
@@ -156,13 +166,19 @@ def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, lay
     elif layout == "broadcast":
         grad = grad[:1]
     aten = torch.ops.aten.silu_backward
+    if flag_gems.vendor_name == "ascend":
+        # torch_npu's native silu_backward lacks mixed-dtype/out support; use
+        # the CPU native implementation as the reference baseline.
+        grad_ref, x_ref = _ascend_reference_inputs(grad, x, destination)
+    else:
+        grad_ref, x_ref = grad, x
     if destination is None:
-        expected = aten.default(grad, x)
+        expected = aten.default(grad_ref, x_ref)
         actual = flag_gems.silu_backward(grad, x)
     else:
-        expected = torch.empty(shape, dtype=destination, device=x.device)
-        target = torch.empty_like(expected)
-        aten.grad_input(grad, x, grad_input=expected)
+        expected = torch.empty(shape, dtype=destination, device=x_ref.device)
+        target = torch.empty(shape, dtype=destination, device=x.device)
+        aten.grad_input(grad_ref, x_ref, grad_input=expected)
         actual = flag_gems.silu_backward_out(grad, x, grad_input=target)
         assert actual is target
     assert actual.dtype == expected.dtype
@@ -185,30 +201,46 @@ def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, lay
 @pytest.mark.parametrize("destination", [None, torch.float32, torch.float64])
 @pytest.mark.parametrize("layout", ["contiguous", "strided", "broadcast"])
 def test_backward_integral_promotion(pair, destination, layout):
+    if not utils.fp64_is_supported and torch.float64 in (*pair, destination):
+        pytest.skip("The backend does not support FP64 operands or destinations")
+    if flag_gems.vendor_name == "enflame":
+        grad_dtype, saved_dtype = pair
+        if not (
+            grad_dtype.is_floating_point and saved_dtype.is_floating_point
+        ) or torch.float64 in (grad_dtype, saved_dtype, destination):
+            pytest.skip(
+                "enflame GCU lacks native FP64 and aborts aten silu_backward "
+                "on integer operands"
+            )
     grad_dtype, saved_dtype = pair
     base = torch.arange(30, device=flag_gems.device).reshape(3, 10)
     grad = (base % 3).to(grad_dtype)
-    x = (base.to(torch.float64) / 7.0 - 2.0).to(saved_dtype)
+    work_dtype = torch.float64 if utils.fp64_is_supported else torch.float32
+    x = (base.to(work_dtype) / 7.0 - 2.0).to(saved_dtype)
     if layout == "strided":
         grad, x = (grad[:, 1::2], x[:, 1::2])
     elif layout == "broadcast":
         grad = grad[:1]
     aten = torch.ops.aten.silu_backward
+    if flag_gems.vendor_name == "ascend":
+        grad_ref, x_ref = _ascend_reference_inputs(grad, x, destination)
+    else:
+        grad_ref, x_ref = grad, x
     if destination is None and (
         not torch.promote_types(grad_dtype, saved_dtype).is_floating_point
     ):
         with pytest.raises(RuntimeError):
-            aten.default(grad, x)
+            aten.default(grad_ref, x_ref)
         with pytest.raises(RuntimeError):
             flag_gems.silu_backward(grad, x)
         return
     if destination is None:
-        expected = aten.default(grad, x)
+        expected = aten.default(grad_ref, x_ref)
         actual = flag_gems.silu_backward(grad, x)
     else:
-        expected = torch.empty(x.shape, dtype=destination, device=x.device)
-        target = torch.empty_like(expected)
-        aten.grad_input(grad, x, grad_input=expected)
+        expected = torch.empty(x.shape, dtype=destination, device=x_ref.device)
+        target = torch.empty(x.shape, dtype=destination, device=x.device)
+        aten.grad_input(grad_ref, x_ref, grad_input=expected)
         actual = flag_gems.silu_backward_out(grad, x, grad_input=target)
         assert actual is target
     assert actual.dtype == expected.dtype
@@ -390,6 +422,10 @@ def test_pointwise_autograd(op, dtype, strided):
 @pytest.mark.parametrize("target_dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("layout", ["empty", "strided"])
 def test_native_out(op, dtype, target_dtype, layout):
+    if flag_gems.vendor_name == "enflame" and (
+        dtype == torch.float64 or target_dtype == torch.float64
+    ):
+        pytest.skip("enflame GCU has no native FP64 arithmetic")
     g = torch.randn(31, device=flag_gems.device, dtype=dtype)
     x = torch.randn_like(g)
     args = [g, x] + []
@@ -398,8 +434,12 @@ def test_native_out(op, dtype, target_dtype, layout):
         if layout == "empty"
         else torch.empty((31, 2), device=g.device, dtype=target_dtype)[:, 1]
     )
-    expected = torch.empty(31, device=g.device, dtype=target_dtype)
-    getattr(torch.ops.aten, "silu_backward").grad_input(*args, grad_input=expected)
+    if flag_gems.vendor_name == "ascend":
+        ref_args = _ascend_reference_inputs(g, x, target_dtype)
+    else:
+        ref_args = args
+    expected = torch.empty(31, device=ref_args[0].device, dtype=target_dtype)
+    getattr(torch.ops.aten, "silu_backward").grad_input(*ref_args, grad_input=expected)
     result = getattr(flag_gems, "silu_backward_out")(*args, grad_input=target)
     assert result is target
     utils.gems_assert_close(
@@ -410,8 +450,9 @@ def test_native_out(op, dtype, target_dtype, layout):
         equal_nan=False,
     )
     if result.dtype == torch.float64:
+        actual_result = result.cpu() if flag_gems.vendor_name == "ascend" else result
         torch.testing.assert_close(
-            result, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1]
+            actual_result, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1]
         )
 
 

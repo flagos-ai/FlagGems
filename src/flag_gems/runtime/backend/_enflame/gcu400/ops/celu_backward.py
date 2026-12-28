@@ -60,13 +60,14 @@ def _celu_backward_contiguous_kernel(
     RESULT: tl.constexpr,
     BLOCK: tl.constexpr,
     MASKED: tl.constexpr,
+    SINGLE: tl.constexpr,
 ):
     pid = tl.program_id(0)
     num_pids = tl.num_programs(0)
     arange = tl.arange(0, BLOCK)
     num_blocks = (N + BLOCK - 1) // BLOCK
-    for block_id in tl.range(pid, num_blocks, num_pids, num_stages=2):
-        i = block_id * BLOCK + arange
+    if SINGLE:
+        i = pid * BLOCK + arange
         if MASKED:
             x = tl.load(X + i, mask=i < N, other=0.0)
             g = tl.load(G + i, mask=i < N, other=0.0)
@@ -81,14 +82,37 @@ def _celu_backward_contiguous_kernel(
             value = x.to(tl.float32)
             grad = g.to(tl.float32)
         if RESULT:
-            factor = tl.where(value > 0, 1.0, (value + ALPHA) / ALPHA)
-            result = grad * factor
+            result = grad + grad * (tl.minimum(value, 0.0) / ALPHA)
         else:
             result = tl.where(value > 0, grad, grad * tl.exp(value / ALPHA))
         if MASKED:
             tl.store(output_ptr + i, result, mask=i < N)
         else:
             tl.store(output_ptr + i, result)
+    else:
+        for block_id in tl.range(pid, num_blocks, num_pids, num_stages=2):
+            i = block_id * BLOCK + arange
+            if MASKED:
+                x = tl.load(X + i, mask=i < N, other=0.0)
+                g = tl.load(G + i, mask=i < N, other=0.0)
+            else:
+                x = tl.load(X + i)
+                g = tl.load(G + i)
+            dtype: tl.constexpr = x.dtype
+            if dtype == tl.float64:
+                value = x
+                grad = g
+            else:
+                value = x.to(tl.float32)
+                grad = g.to(tl.float32)
+            if RESULT:
+                result = grad + grad * (tl.minimum(value, 0.0) / ALPHA)
+            else:
+                result = tl.where(value > 0, grad, grad * tl.exp(value / ALPHA))
+            if MASKED:
+                tl.store(output_ptr + i, result, mask=i < N)
+            else:
+                tl.store(output_ptr + i, result)
 
 
 @triton.jit
@@ -115,19 +139,20 @@ def _unary_backward_kernel(
     tl.store(output_ptr + i, result, i < N)
 
 
-def _contiguous_launch_args(n):
+def _contiguous_launch_args(n, dtype):
     if n <= 16384:
         block = min(max(256, triton.next_power_of_2(n)), 2048)
-        return block, triton.cdiv(n, block)
+        return block, triton.cdiv(n, block), n > 256
     block = 32768
-    return block, min(triton.cdiv(n, block), 48)
+    grid_cap = 40 if dtype == torch.float32 else 48
+    num_blocks = triton.cdiv(n, block)
+    return block, min(num_blocks, grid_cap), num_blocks <= grid_cap
 
 
 def _launch_celu_backward_contiguous(x, grad, out, n, alpha, use_result):
-    block, grid = _contiguous_launch_args(n)
-    num_warps = 4 if x.dtype == torch.float32 and n > 65536 else 2
+    block, grid, single = _contiguous_launch_args(n, x.dtype)
     _celu_backward_contiguous_kernel[(grid,)](
-        x, grad, out, n, alpha, use_result, block, n % block != 0, num_warps=num_warps
+        x, grad, out, n, alpha, use_result, block, n % block != 0, single, num_warps=2
     )
     return out
 
@@ -165,9 +190,8 @@ def unary_backward(x, grad, op, alpha=1.0):
 
 def _make_celu_gradient(shape, dtype, device, n, alpha, use_result):
     operation = "celu_result" if use_result else "celu"
-    num_warps = 4 if dtype == torch.float32 and n > 65536 else 2
     if n:
-        block, grid = _contiguous_launch_args(n)
+        block, grid, single = _contiguous_launch_args(n, dtype)
         masked = n % block != 0
 
     def gradient(x, grad):
@@ -180,7 +204,7 @@ def _make_celu_gradient(shape, dtype, device, n, alpha, use_result):
         out = torch.empty_like(x, memory_format=torch.contiguous_format)
         if n:
             _celu_backward_contiguous_kernel[(grid,)](
-                x, grad, out, n, alpha, use_result, block, masked, num_warps=num_warps
+                x, grad, out, n, alpha, use_result, block, masked, single, num_warps=2
             )
         return out
 
@@ -189,5 +213,5 @@ def _make_celu_gradient(shape, dtype, device, n, alpha, use_result):
 
 def celu_backward(grad_output, self, alpha=1.0):
     """Gradient of celu w.r.t. its input: grad_output * (x > 0 ? 1 : exp(x / alpha))."""
-    logger.debug("GEMS_ENFLAME CELU_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 CELU_BACKWARD")
     return unary_backward(self, grad_output, "celu", alpha)

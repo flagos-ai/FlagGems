@@ -35,16 +35,18 @@ _FLAT_MAX_ELEMS = 1 << 31  # int32 flat offsets must stay < 2**31
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements", "min_value", "max_value"])
 def _clamp_min_bwd_flat_kernel(
     grad_ptr,
     self_ptr,
     out_ptr,
     n_elements,
     min_value,
+    max_value,
     BLOCK: tl.constexpr,
     EVEN: tl.constexpr,
     OFF64: tl.constexpr,
+    HAS_MAX: tl.constexpr,
 ):
     pid = tl.program_id(0)
     num_pids = tl.num_programs(0)
@@ -58,24 +60,40 @@ def _clamp_min_bwd_flat_kernel(
         if EVEN:
             g = tl.load(grad_ptr + offs)
             x = tl.load(self_ptr + offs)
-            out = tl.where(x >= min_value, g, 0.0)
+            if HAS_MAX:
+                keep = (x >= min_value) & (x <= max_value)
+            else:
+                keep = x >= min_value
+            out = tl.where(keep, g, 0.0)
             tl.store(out_ptr + offs, out)
         else:
             mask = offs < n_elements
             g = tl.load(grad_ptr + offs, mask=mask, other=0.0)
             x = tl.load(self_ptr + offs, mask=mask, other=0.0)
-            out = tl.where(x >= min_value, g, 0.0)
+            if HAS_MAX:
+                keep = (x >= min_value) & (x <= max_value)
+            else:
+                keep = x >= min_value
+            out = tl.where(keep, g, 0.0)
             tl.store(out_ptr + offs, out, mask=mask)
 
 
 def _choose_cfg(n_total, itemsize):
-    # 65536 lanes (2B) / 32768 lanes (fp32) keep the three in-flight streams
-    # within the 448KB dual-program DSM budget on GCU400.
-    if n_total <= 8192:
+    # Sized so the 48-program grid stays filled until one wave covers the
+    # shape, then widened to the DSM budget (65536 lanes 2B / 32768 lanes fp32).
+    if n_total <= 1024:
         return max(triton.next_power_of_2(n_total), 256), 2
+    if n_total <= 8192:
+        return 2048, 2
     if n_total <= 65536:
-        return 8192, 2
+        return 4096, 4
     if n_total <= 524288:
+        return 8192, 4
+    if n_total <= 2097152:
+        if itemsize <= 2:
+            return 16384, 4
+        return 8192, 4
+    if n_total <= 7864320:
         return 32768, 2
     if itemsize <= 2:
         return 65536, 2
@@ -87,7 +105,7 @@ def clamp_min_backward(grad_output, self, min_value):
 
     Returns ``grad_output`` where ``self >= min_value`` and zero elsewhere.
     """
-    logger.debug("GEMS_ENFLAME CLAMP_MIN_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 CLAMP_MIN_BACKWARD")
     # Both inputs are read as a flat contiguous run; an expanded or permuted
     # upstream gradient (the common case for broadcast backward) would
     # otherwise be indexed linearly and silently produce wrong values.
@@ -97,15 +115,9 @@ def clamp_min_backward(grad_output, self, min_value):
     n = out.numel()
     if n == 0:
         return out
-    # Round the bound to the element dtype before comparing, mirroring the
-    # forward: torch converts the Scalar to ``self.dtype`` when it computes
-    # ``max(self, min)``, so the VJP predicate is evaluated against the
-    # rounded value. Comparing the full-precision scalar against an f16/bf16
-    # element instead drops the gradient wherever the element rounded *down*
-    # past the bound. Host-side so it is one scalar conversion per launch, not
-    # per element, and it keeps integer bounds working (they promote through
-    # the same tensor conversion as float ones).
-    bound = torch.tensor(min_value, dtype=x.dtype).item()
+    # Bound rounded to element dtype on host (ATen parity); integer scalars
+    # would otherwise be specialized to compile-time constants by Triton.
+    min_value = torch.tensor(min_value, dtype=x.dtype, device="cpu").item()
     if x.dtype.is_floating_point:
         block, num_warps = _choose_cfg(n, x.element_size())
     else:
@@ -117,10 +129,49 @@ def clamp_min_backward(grad_output, self, min_value):
             x,
             out,
             n,
-            bound,
+            min_value,
+            0.0,
             BLOCK=block,
             EVEN=n % block == 0,
             OFF64=n >= _FLAT_MAX_ELEMS,
+            HAS_MAX=False,
+            num_warps=num_warps,
+        )
+    return out
+
+
+def clamp_minmax_backward(grad_output, self, min_value, max_value):
+    """Gradient of two-sided ``clamp`` w.r.t. its input.
+
+    Returns ``grad_output`` where ``min_value <= self <= max_value`` and zero
+    elsewhere, in a single fused pass over the two inputs.
+    """
+    logger.debug("GEMS_ENFLAME_GCU400 CLAMP_MINMAX_BACKWARD")
+    g = grad_output if grad_output.is_contiguous() else grad_output.contiguous()
+    x = self if self.is_contiguous() else self.contiguous()
+    out = torch.empty_like(x, memory_format=torch.contiguous_format)
+    n = out.numel()
+    if n == 0:
+        return out
+    min_value = torch.tensor(min_value, dtype=x.dtype, device="cpu").item()
+    max_value = torch.tensor(max_value, dtype=x.dtype, device="cpu").item()
+    if x.dtype.is_floating_point:
+        block, num_warps = _choose_cfg(n, x.element_size())
+    else:
+        block, num_warps = 1024, 4
+    grid = (min(triton.cdiv(n, block), _FLAT_GRID_CAP),)
+    with torch_device_fn.device(x.device):
+        _clamp_min_bwd_flat_kernel[grid](
+            g,
+            x,
+            out,
+            n,
+            min_value,
+            max_value,
+            BLOCK=block,
+            EVEN=n % block == 0,
+            OFF64=n >= _FLAT_MAX_ELEMS,
+            HAS_MAX=True,
             num_warps=num_warps,
         )
     return out

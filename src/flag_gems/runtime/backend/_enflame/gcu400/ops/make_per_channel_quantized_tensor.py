@@ -21,29 +21,24 @@ input values into the ``int_repr``. Measured on the target build:
 ``int8 -> qint8``, ``uint8 -> quint8``, ``int32 -> qint32``; passing float
 zero points keeps them verbatim and selects ``per_channel_affine_float_qparams``.
 
-Two GCU facts reshape the generic implementation:
+Two GCU facts shape the implementation:
 
-1. **torch_gcu ships no QuantizedPrivateUse1 kernels.** The aten entry point
-   with gcu arguments is bridged to the host by ``quantize_per_channel.py``
-   (``_make_per_channel_quantized_tensor_host`` at the PrivateUse1 key),
-   which moves the payload and the qparams to the host and serves the wrap
-   from the native QuantizedCPU kernels. The integer branch mirrors that
-   contract: the values already are the ``int_repr`` — nothing is computed on
-   the device — so the wrap lands on the host exactly like the aten entry
-   point the accuracy tests use as their reference. The transfers are plain
-   aten copies (value-level, never bit-level lane copies).
+1. **The wrapper is device-backed.** ``torch._empty_per_channel_affine_quantized``
+   works on gcu, so both branches build the wrapper on ``self.device`` and the
+   qparams stay on the caller's device, matching the aten entry point the
+   accuracy tests use as their reference (its gcu result also keeps the
+   wrapper and the qparams on the device). The integer payload is copied into
+   the raw storage by the Triton copy kernel below, so the kernel writes the
+   int representation ``int_repr`` exposes.
 
 2. **The float branch is a FlagGems extension and stays device-backed.** The
    native operator rejects float inputs, so the extension's accuracy tests
    compare ``int_repr`` and the qparams against on-device tensors. The
-   payload is quantized on the GCU by the Triton kernel below and the
-   wrapper keeps the generic placement (the quantizer's dtype casts run fine
-   as gcu copy kernels, and the quantized accessors the tests call are
-   host-side metadata operations that work against the wrapper). The
-   kernel's operands are narrowed to the fp32 / int32 safe domains on the
-   host before the launch: a raw Triton int64 load misreads when the int64
-   runtime is off and gcu400 has no fp64 loads, while scales and the
-   range-bounded zero points are exactly representable in fp32 / int32.
+   payload is quantized on the GCU by the Triton kernel below. The kernel's
+   operands are narrowed to the fp32 / int32 safe domains on the host before
+   the launch: a raw Triton int64 load misreads when the int64 runtime is off
+   and gcu400 has no fp64 loads, while scales and the range-bounded zero
+   points are exactly representable in fp32 / int32.
 
 An empty integer input keeps the device-backed factory wrapper: there is no
 payload to move, and the qparams stay on their original device, which is
@@ -57,11 +52,17 @@ import triton
 import triton.language as tl
 import triton.language.extra.libdevice as libdevice
 
+from flag_gems.ops.make_per_channel_quantized_tensor import (
+    _pcq_copy_kernel,
+    _pcq_copy_kernel_even,
+)
+
 logger = logging.getLogger(__name__)
 
 # Launch config for the on-the-fly quantization kernel: 1024 elements per
 # program keeps the per-element channel-index arithmetic cheap.
 _BLOCK_F = 4096
+_BLOCK_COPY = 1024
 
 _QDTYPE = {
     torch.int8: torch.qint8,
@@ -125,7 +126,7 @@ def _make_per_channel_quantized_tensor(
     Returns:
         torch.Tensor: Quantized tensor whose ``int_repr()`` equals ``self``.
     """
-    logger.debug("GEMS_ENFLAME MAKE_PER_CHANNEL_QUANTIZED_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 MAKE_PER_CHANNEL_QUANTIZED_TENSOR")
     dt = self.dtype
     qdtype = _QDTYPE.get(dt)
     if qdtype is None:
@@ -192,27 +193,27 @@ def _make_per_channel_quantized_tensor(
         )
         return q
 
-    # Integer payload: the values are the int_repr verbatim, so no device
-    # compute is needed. Mirror the aten entry point's gcu contract (the
-    # quantize_per_channel bridge routes gcu arguments to a host-side wrap):
-    # move the payload and the qparams to the host and let the native
-    # QuantizedCPU kernel build the wrapper, exactly like the reference path.
+    # Integer payload: the values already are the int_repr verbatim. Keep the
+    # wrapper and qparams on the caller's device, matching the aten reference.
+    q = torch._empty_per_channel_affine_quantized(
+        self.shape,
+        scales=scale,
+        zero_points=zero_point,
+        axis=axis,
+        dtype=qdtype,
+        device=self.device,
+    )
     if n == 0:
-        # Nothing to transfer; the factory keeps the qparams on their
-        # original device, which the empty-shape accuracy test asserts.
-        return torch._empty_per_channel_affine_quantized(
-            self.shape,
-            scales=scale,
-            zero_points=zero_point,
-            axis=axis,
-            dtype=qdtype,
-            device=self.device,
+        return q
+    raw = torch.empty(0, dtype=dt, device=self.device).set_(
+        q.untyped_storage(), 0, (n,)
+    )
+    if not self.is_contiguous():
+        self = self.contiguous()
+    if n % _BLOCK_COPY == 0:
+        _pcq_copy_kernel_even[(n // _BLOCK_COPY,)](self, raw, BLOCK=_BLOCK_COPY)
+    else:
+        _pcq_copy_kernel[(triton.cdiv(n, _BLOCK_COPY),)](
+            self, raw, n, BLOCK=_BLOCK_COPY
         )
-    self_host = self.cpu() if isinstance(self, torch.Tensor) else self
-    scale_host = scale.cpu() if isinstance(scale, torch.Tensor) else scale
-    zero_point_host = (
-        zero_point.cpu() if isinstance(zero_point, torch.Tensor) else zero_point
-    )
-    return torch._make_per_channel_quantized_tensor(
-        self_host, scale_host, zero_point_host, axis
-    )
+    return q

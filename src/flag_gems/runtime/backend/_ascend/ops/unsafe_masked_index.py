@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -87,6 +91,7 @@ def _is_pow2(n):
 
 
 def unsafe_masked_index(self, mask, indices, fill):
+    logger.debug("GEMS_ASCEND UNSAFE_MASKED_INDEX")
     n = self.numel()
     out = torch.empty_like(self)
 

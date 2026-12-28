@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Singular values of A (m x n).
@@ -365,6 +369,7 @@ def _pick_nswp(kp):
 
 
 def linalg_svdvals(A, driver=None):
+    logger.debug("GEMS_ILUVATAR LINALG_SVDVALS")
     m, n = A.shape[-2], A.shape[-1]
     k = min(m, n)
     out = torch.empty(A.shape[:-2] + (k,), dtype=A.dtype, device=A.device)

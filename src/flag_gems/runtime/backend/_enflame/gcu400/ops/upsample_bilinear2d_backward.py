@@ -52,16 +52,14 @@ def _bilinear_backward_isinf(value):
 def _bilinear_backward_weight(
     output_index,
     input_index,
-    INPUT_SIZE: tl.constexpr,
-    SCALE: tl.constexpr,
-    ALIGN_CORNERS: tl.constexpr,
+    INPUT_SIZE,
+    SCALE,
+    SHIFT,
     ACC: tl.constexpr,
 ):
-    scale = tl.full((), SCALE, ACC)
-    if ALIGN_CORNERS:
-        real = output_index.to(ACC) * scale
-    else:
-        real = tl.maximum((output_index.to(ACC) + 0.5) * scale - 0.5, 0.0)
+    scale = tl.cast(SCALE, ACC)
+    shift = tl.cast(SHIFT, ACC)
+    real = tl.maximum((output_index.to(ACC) + shift) * scale - shift, 0.0)
     if _ILUVATAR:
         # Preserve the coordinate arithmetic validated on CoreX 4.4.
         position = input_index.to(ACC)
@@ -104,54 +102,93 @@ def _bilinear_backward_weight(
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "N",
+        "C",
+        "IH",
+        "IW",
+        "OH",
+        "OW",
+        "GS0",
+        "GS1",
+        "GS2",
+        "GS3",
+        "IS0",
+        "IS1",
+        "IS2",
+        "IS3",
+        "SH",
+        "SW",
+        "SHIFT",
+        "INV_H",
+        "INV_W",
+        "KH",
+        "KW",
+        "PROGRAMS",
+    ]
+)
 def _upsample_bilinear2d_backward_kernel(
     GradOutput,
     GradInput,
-    N: tl.constexpr,
-    C: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
-    GS0: tl.constexpr,
-    GS1: tl.constexpr,
-    GS2: tl.constexpr,
-    GS3: tl.constexpr,
-    IS0: tl.constexpr,
-    IS1: tl.constexpr,
-    IS2: tl.constexpr,
-    IS3: tl.constexpr,
-    SH: tl.constexpr,
-    SW: tl.constexpr,
-    ALIGN_CORNERS: tl.constexpr,
-    KH: tl.constexpr,
-    KW: tl.constexpr,
+    N,
+    C,
+    IH,
+    IW,
+    OH,
+    OW,
+    GS0,
+    GS1,
+    GS2,
+    GS3,
+    IS0,
+    IS1,
+    IS2,
+    IS3,
+    SH,
+    SW,
+    SHIFT,
+    INV_H,
+    INV_W,
+    KH,
+    KW,
     FP64: tl.constexpr,
     INDEX64: tl.constexpr,
     CHANNELS_LAST: tl.constexpr,
     COPY: tl.constexpr,
     ZERO: tl.constexpr,
-    PROGRAMS: tl.constexpr,
+    PROGRAMS,
     BLOCK: tl.constexpr,
 ):
-    for tile in range(tl.cdiv(N * C * IH * IW, PROGRAMS * BLOCK)):
-        block_id = tl.program_id(0) + tile * PROGRAMS
+    if INDEX64:
+        total = N.to(tl.int64) * C * IH * IW
+        progs = PROGRAMS.to(tl.int64)
+    else:
+        total = N * C * IH * IW
+        progs = PROGRAMS
+    for tile in range(tl.cdiv(total, progs * BLOCK)):
+        block_id = tl.program_id(0) + tile * progs
         if INDEX64:
             offsets = block_id.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         else:
             offsets = block_id * BLOCK + tl.arange(0, BLOCK)
-        valid = offsets < N * C * IH * IW
-        if CHANNELS_LAST:
-            c = offsets % C
-            x = offsets // C % IW
-            y = offsets // (C * IW) % IH
-            n = offsets // (C * IW * IH)
+        valid = offsets < total
+        if INDEX64:
+            c_w = tl.cast(C, tl.int64)
+            iw_w = tl.cast(IW, tl.int64)
+            ih_w = tl.cast(IH, tl.int64)
         else:
-            x = offsets % IW
-            y = offsets // IW % IH
-            c = offsets // (IW * IH) % C
-            n = offsets // (IW * IH * C)
+            c_w, iw_w, ih_w = C, IW, IH
+        if CHANNELS_LAST:
+            c = offsets % c_w
+            x = offsets // c_w % iw_w
+            y = offsets // (c_w * iw_w) % ih_w
+            n = offsets // (c_w * iw_w * ih_w)
+        else:
+            x = offsets % iw_w
+            y = offsets // iw_w % ih_w
+            c = offsets // (iw_w * ih_w) % c_w
+            n = offsets // (iw_w * ih_w * c_w)
         destination = GradInput + n * IS0 + c * IS1 + y * IS2 + x * IS3
         source = GradOutput + n * GS0 + c * GS1
         if ZERO:
@@ -164,38 +201,32 @@ def _upsample_bilinear2d_backward_kernel(
                 acc_dtype: tl.constexpr = tl.float64
             else:
                 acc_dtype: tl.constexpr = tl.float32
-            shift: tl.constexpr = 0.0 if ALIGN_CORNERS else 0.5
-            if SH == 0.0 or IH == 1:
-                start_y = tl.full((BLOCK,), 0, offsets.dtype)
-            else:
-                inv_h = tl.full((), 1.0 / SH, acc_dtype)
-                start_y = tl.maximum(
-                    tl.floor((y.to(acc_dtype) - 1.0 + shift) * inv_h - shift).to(
-                        offsets.dtype
-                    ),
-                    0,
-                )
-            if SW == 0.0 or IW == 1:
-                start_x = tl.full((BLOCK,), 0, offsets.dtype)
-            else:
-                inv_w = tl.full((), 1.0 / SW, acc_dtype)
-                start_x = tl.maximum(
-                    tl.floor((x.to(acc_dtype) - 1.0 + shift) * inv_w - shift).to(
-                        offsets.dtype
-                    ),
-                    0,
-                )
+            shift = tl.cast(SHIFT, acc_dtype)
+            inv_h = tl.cast(INV_H, acc_dtype)
+            start_y = tl.maximum(
+                tl.floor((y.to(acc_dtype) - 1.0 + shift) * inv_h - shift).to(
+                    offsets.dtype
+                ),
+                0,
+            )
+            inv_w = tl.cast(INV_W, acc_dtype)
+            start_x = tl.maximum(
+                tl.floor((x.to(acc_dtype) - 1.0 + shift) * inv_w - shift).to(
+                    offsets.dtype
+                ),
+                0,
+            )
             result = tl.full((BLOCK,), 0.0, acc_dtype)
             # Each lane owns one input pixel, so no atomics or scratch buffer are needed.
             for dy in range(KH):
                 oy = start_y + dy
                 wy, match_y, zero_y = _bilinear_backward_weight(
-                    oy, y, IH, SH, ALIGN_CORNERS, acc_dtype
+                    oy, y, IH, SH, SHIFT, acc_dtype
                 )
                 for dx in range(KW):
                     ox = start_x + dx
                     wx, match_x, zero_x = _bilinear_backward_weight(
-                        ox, x, IW, SW, ALIGN_CORNERS, acc_dtype
+                        ox, x, IW, SW, SHIFT, acc_dtype
                     )
                     active = valid & (oy < OH) & (ox < OW) & match_y & match_x
                     if _ASCEND:
@@ -296,12 +327,12 @@ def _upsample_bilinear2d_backward_scalar_kernel(
             for dy in range(KH):
                 oy = start_y + dy
                 wy, match_y, zero_y = _bilinear_backward_weight(
-                    oy, y, IH, SH, ALIGN, ACC
+                    oy, y, IH, SH, shift, ACC
                 )
                 for dx in range(KW):
                     ox = start_x + dx
                     wx, match_x, zero_x = _bilinear_backward_weight(
-                        ox, x, IW, SW, ALIGN, ACC
+                        ox, x, IW, SW, shift, ACC
                     )
                     active = (oy < OH) & (ox < OW) & match_y & match_x
                     value = tl.load(source + oy * GS2 + ox * GS3, active, other=0.0).to(
@@ -343,7 +374,9 @@ def _bilinear_backward_fill_or_copy(source, destination, zero):
         *destination.stride(),
         1.0,
         1.0,
-        False,
+        0.5,
+        1.0,
+        1.0,
         1,
         1,
         False,
@@ -358,49 +391,79 @@ def _bilinear_backward_fill_or_copy(source, destination, zero):
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "N",
+        "C",
+        "IH",
+        "IW",
+        "OH",
+        "OW",
+        "GS0",
+        "GS1",
+        "GS2",
+        "GS3",
+        "IS0",
+        "IS1",
+        "IS2",
+        "IS3",
+        "PROGRAMS",
+    ]
+)
 def _upsample_bilinear2d_backward_exact2x_kernel(
     GradOutput,
     GradInput,
-    N: tl.constexpr,
-    C: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
-    GS0: tl.constexpr,
-    GS1: tl.constexpr,
-    GS2: tl.constexpr,
-    GS3: tl.constexpr,
-    IS0: tl.constexpr,
-    IS1: tl.constexpr,
-    IS2: tl.constexpr,
-    IS3: tl.constexpr,
+    N,
+    C,
+    IH,
+    IW,
+    OH,
+    OW,
+    GS0,
+    GS1,
+    GS2,
+    GS3,
+    IS0,
+    IS1,
+    IS2,
+    IS3,
     DOWN: tl.constexpr,
     ACC: tl.constexpr,
     INDEX64: tl.constexpr,
     CHANNELS_LAST: tl.constexpr,
-    PROGRAMS: tl.constexpr,
+    PROGRAMS,
     BLOCK: tl.constexpr,
 ):
     # Persistent tile loop: keeps the grid inside one 48-program dispatch wave.
-    for tile in range(tl.cdiv(N * C * IH * IW, PROGRAMS * BLOCK)):
-        block_id = tl.program_id(0) + tile * PROGRAMS
+    if INDEX64:
+        total = N.to(tl.int64) * C * IH * IW
+        progs = PROGRAMS.to(tl.int64)
+    else:
+        total = N * C * IH * IW
+        progs = PROGRAMS
+    for tile in range(tl.cdiv(total, progs * BLOCK)):
+        block_id = tl.program_id(0) + tile * progs
         if INDEX64:
             offsets = block_id.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         else:
             offsets = block_id * BLOCK + tl.arange(0, BLOCK)
-        valid = offsets < N * C * IH * IW
-        if CHANNELS_LAST:
-            c = offsets % C
-            x = offsets // C % IW
-            y = offsets // (C * IW) % IH
-            n = offsets // (C * IW * IH)
+        valid = offsets < total
+        if INDEX64:
+            c_w = tl.cast(C, tl.int64)
+            iw_w = tl.cast(IW, tl.int64)
+            ih_w = tl.cast(IH, tl.int64)
         else:
-            x = offsets % IW
-            y = offsets // IW % IH
-            c = offsets // (IW * IH) % C
-            n = offsets // (IW * IH * C)
+            c_w, iw_w, ih_w = C, IW, IH
+        if CHANNELS_LAST:
+            c = offsets % c_w
+            x = offsets // c_w % iw_w
+            y = offsets // (c_w * iw_w) % ih_w
+            n = offsets // (c_w * iw_w * ih_w)
+        else:
+            x = offsets % iw_w
+            y = offsets // iw_w % ih_w
+            c = offsets // (iw_w * ih_w) % c_w
+            n = offsets // (iw_w * ih_w * c_w)
         source = GradOutput + n * GS0 + c * GS1
         if DOWN:
             value = tl.load(source + (y // 2) * GS2 + (x // 2) * GS3, valid, other=0)
@@ -442,9 +505,17 @@ def _upsample_bilinear2d_backward_exact2x_kernel(
                         ACC
                     )
                     contribution = (wy * wx) * value
-                    if (IH == 1 and dy == 0) or (IW == 1 and dx == 0):
+                    if dy == 0 or dx == 0:
+                        if dy == 0 and dx == 0:
+                            flag = (IH == 1) | (IW == 1)
+                        elif dy == 0:
+                            flag = IH == 1
+                        else:
+                            flag = IW == 1
                         contribution = tl.where(
-                            _bilinear_backward_isinf(value), float("nan"), contribution
+                            flag & _bilinear_backward_isinf(value),
+                            float("nan"),
+                            contribution,
                         )
                     result += tl.where(active, contribution, 0.0)
         tl.store(GradInput + n * IS0 + c * IS1 + y * IS2 + x * IS3, result, valid)
@@ -503,12 +574,12 @@ def _upsample_bilinear2d_backward_ascend_rows(
         for dy in range(KH):
             oy = start_y + dy
             wy, match_y, zero_y = _bilinear_backward_weight(
-                oy, y, IH, SH, ALIGN_CORNERS, tl.float32
+                oy, y, IH, SH, shift, tl.float32
             )
             for dx in range(KW):
                 ox = start_x + dx
                 wx, match_x, zero_x = _bilinear_backward_weight(
-                    ox, x, IW, SW, ALIGN_CORNERS, tl.float32
+                    ox, x, IW, SW, shift, tl.float32
                 )
                 local = (oy - patch_row) * OW + ox
                 value = tl.gather(
@@ -606,7 +677,7 @@ def _upsample_bilinear2d_backward_ascend_axis(
         for tap in range(K):
             output = start + tap
             weight, match, zero_tap = _bilinear_backward_weight(
-                output, coordinate, input_size, SCALE, ALIGN_CORNERS, tl.float32
+                output, coordinate, input_size, SCALE, shift, tl.float32
             )
             if HORIZONTAL:
                 local = row * SS2 + output * SS3 + channel * SS1
@@ -626,32 +697,57 @@ def _upsample_bilinear2d_backward_ascend_axis(
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "N",
+        "C",
+        "IH",
+        "IW",
+        "OH",
+        "OW",
+        "GS0",
+        "GS1",
+        "GS2",
+        "GS3",
+        "IS0",
+        "IS1",
+        "IS2",
+        "IS3",
+        "SH",
+        "SW",
+        "SHIFT",
+        "INV_H",
+        "INV_W",
+        "PROGRAMS",
+    ]
+)
 def _upsample_bilinear2d_backward_unrolled_kernel(
     GradOutput,
     GradInput,
-    N: tl.constexpr,
-    C: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
-    GS0: tl.constexpr,
-    GS1: tl.constexpr,
-    GS2: tl.constexpr,
-    GS3: tl.constexpr,
-    IS0: tl.constexpr,
-    IS1: tl.constexpr,
-    IS2: tl.constexpr,
-    IS3: tl.constexpr,
-    SH: tl.constexpr,
-    SW: tl.constexpr,
-    ALIGN_CORNERS: tl.constexpr,
+    N,
+    C,
+    IH,
+    IW,
+    OH,
+    OW,
+    GS0,
+    GS1,
+    GS2,
+    GS3,
+    IS0,
+    IS1,
+    IS2,
+    IS3,
+    SH,
+    SW,
+    SHIFT,
+    INV_H,
+    INV_W,
     KH: tl.constexpr,
     KW: tl.constexpr,
     INDEX64: tl.constexpr,
     CHANNELS_LAST: tl.constexpr,
-    PROGRAMS: tl.constexpr,
+    PROGRAMS,
     BLOCK: tl.constexpr,
     ACC: tl.constexpr,
 ):
@@ -659,54 +755,58 @@ def _upsample_bilinear2d_backward_unrolled_kernel(
     # larger inputs off the per-wave dispatch tax while static_range keeps
     # every tap gather in one unrolled issue block (dynamic loops serialize
     # computed-address loads on this backend).
-    for tile in range(tl.cdiv(N * C * IH * IW, PROGRAMS * BLOCK)):
-        block_id = tl.program_id(0) + tile * PROGRAMS
+    if INDEX64:
+        total = N.to(tl.int64) * C * IH * IW
+        progs = PROGRAMS.to(tl.int64)
+    else:
+        total = N * C * IH * IW
+        progs = PROGRAMS
+    for tile in range(tl.cdiv(total, progs * BLOCK)):
+        block_id = tl.program_id(0) + tile * progs
         if INDEX64:
             offsets = block_id.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         else:
             offsets = block_id * BLOCK + tl.arange(0, BLOCK)
-        valid = offsets < N * C * IH * IW
+        valid = offsets < total
+        if INDEX64:
+            c_w = tl.cast(C, tl.int64)
+            iw_w = tl.cast(IW, tl.int64)
+            ih_w = tl.cast(IH, tl.int64)
+        else:
+            c_w, iw_w, ih_w = C, IW, IH
         if CHANNELS_LAST:
-            c = offsets % C
-            x = offsets // C % IW
-            y = offsets // (C * IW) % IH
-            n = offsets // (C * IW * IH)
+            c = offsets % c_w
+            x = offsets // c_w % iw_w
+            y = offsets // (c_w * iw_w) % ih_w
+            n = offsets // (c_w * iw_w * ih_w)
         else:
-            x = offsets % IW
-            y = offsets // IW % IH
-            c = offsets // (IW * IH) % C
-            n = offsets // (IW * IH * C)
-        shift: tl.constexpr = 0.0 if ALIGN_CORNERS else 0.5
-        if SH == 0.0 or IH == 1:
-            start_y = tl.full((BLOCK,), 0, offsets.dtype)
-        else:
-            start_y = tl.maximum(
-                tl.floor(
-                    (y.to(ACC) - 1.0 + shift) * tl.full((), 1.0 / SH, ACC) - shift
-                ).to(offsets.dtype),
-                0,
-            )
-        if SW == 0.0 or IW == 1:
-            start_x = tl.full((BLOCK,), 0, offsets.dtype)
-        else:
-            start_x = tl.maximum(
-                tl.floor(
-                    (x.to(ACC) - 1.0 + shift) * tl.full((), 1.0 / SW, ACC) - shift
-                ).to(offsets.dtype),
-                0,
-            )
+            x = offsets % iw_w
+            y = offsets // iw_w % ih_w
+            c = offsets // (iw_w * ih_w) % c_w
+            n = offsets // (iw_w * ih_w * c_w)
+        shift = tl.cast(SHIFT, ACC)
+        start_y = tl.maximum(
+            tl.floor((y.to(ACC) - 1.0 + shift) * tl.cast(INV_H, ACC) - shift).to(
+                offsets.dtype
+            ),
+            0,
+        )
+        start_x = tl.maximum(
+            tl.floor((x.to(ACC) - 1.0 + shift) * tl.cast(INV_W, ACC) - shift).to(
+                offsets.dtype
+            ),
+            0,
+        )
         source = GradOutput + n * GS0 + c * GS1
         result = tl.full((BLOCK,), 0.0, ACC)
         # Bounded unrolling lets common width/height coordinate expressions be reused.
         for dy in tl.static_range(KH):
             oy = start_y + dy
-            wy, match_y, zero_y = _bilinear_backward_weight(
-                oy, y, IH, SH, ALIGN_CORNERS, ACC
-            )
+            wy, match_y, zero_y = _bilinear_backward_weight(oy, y, IH, SH, SHIFT, ACC)
             for dx in tl.static_range(KW):
                 ox = start_x + dx
                 wx, match_x, zero_x = _bilinear_backward_weight(
-                    ox, x, IW, SW, ALIGN_CORNERS, ACC
+                    ox, x, IW, SW, SHIFT, ACC
                 )
                 active = valid & (oy < OH) & (ox < OW) & match_y & match_x
                 value = tl.load(source + oy * GS2 + ox * GS3, active, other=0.0).to(ACC)
@@ -720,56 +820,86 @@ def _upsample_bilinear2d_backward_unrolled_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "N",
+        "C",
+        "IH",
+        "IW",
+        "OH",
+        "OW",
+        "GS0",
+        "GS1",
+        "GS2",
+        "GS3",
+        "IS0",
+        "IS1",
+        "IS2",
+        "IS3",
+        "SH",
+        "SW",
+        "SHIFT",
+        "PROGRAMS",
+    ]
+)
 def _upsample_bilinear2d_backward_disjoint_kernel(
     GradOutput,
     GradInput,
-    N: tl.constexpr,
-    C: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
-    GS0: tl.constexpr,
-    GS1: tl.constexpr,
-    GS2: tl.constexpr,
-    GS3: tl.constexpr,
-    IS0: tl.constexpr,
-    IS1: tl.constexpr,
-    IS2: tl.constexpr,
-    IS3: tl.constexpr,
-    SH: tl.constexpr,
-    SW: tl.constexpr,
-    ALIGN_CORNERS: tl.constexpr,
+    N,
+    C,
+    IH,
+    IW,
+    OH,
+    OW,
+    GS0,
+    GS1,
+    GS2,
+    GS3,
+    IS0,
+    IS1,
+    IS2,
+    IS3,
+    SH,
+    SW,
+    SHIFT,
     FP64: tl.constexpr,
     INDEX64: tl.constexpr,
-    PROGRAMS: tl.constexpr,
+    PROGRAMS,
     BLOCK: tl.constexpr,
 ):
     # Persistent tile loop: keeps the grid inside one 48-program dispatch wave.
-    for tile in range(tl.cdiv(N * C * OH * OW, PROGRAMS * BLOCK)):
-        block_id = tl.program_id(0) + tile * PROGRAMS
+    if INDEX64:
+        total = N.to(tl.int64) * C * OH * OW
+        progs = PROGRAMS.to(tl.int64)
+    else:
+        total = N * C * OH * OW
+        progs = PROGRAMS
+    for tile in range(tl.cdiv(total, progs * BLOCK)):
+        block_id = tl.program_id(0) + tile * progs
         if INDEX64:
             offsets = block_id.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         else:
             offsets = block_id * BLOCK + tl.arange(0, BLOCK)
-        valid = offsets < N * C * OH * OW
-        ox = offsets % OW
-        oy = offsets // OW % OH
-        c = offsets // (OW * OH) % C
-        n = offsets // (OW * OH * C)
+        valid = offsets < total
+        if INDEX64:
+            ow_w = tl.cast(OW, tl.int64)
+            oh_w = tl.cast(OH, tl.int64)
+            c_w = tl.cast(C, tl.int64)
+        else:
+            ow_w, oh_w, c_w = OW, OH, C
+        ox = offsets % ow_w
+        oy = offsets // ow_w % oh_w
+        c = offsets // (ow_w * oh_w) % c_w
+        n = offsets // (ow_w * oh_w * c_w)
         if FP64:
             acc_dtype: tl.constexpr = tl.float64
         else:
             acc_dtype: tl.constexpr = tl.float32
-        scale_h = tl.full((), SH, acc_dtype)
-        scale_w = tl.full((), SW, acc_dtype)
-        if ALIGN_CORNERS:
-            ry = oy.to(acc_dtype) * scale_h
-            rx = ox.to(acc_dtype) * scale_w
-        else:
-            ry = tl.maximum((oy.to(acc_dtype) + 0.5) * scale_h - 0.5, 0.0)
-            rx = tl.maximum((ox.to(acc_dtype) + 0.5) * scale_w - 0.5, 0.0)
+        scale_h = tl.cast(SH, acc_dtype)
+        scale_w = tl.cast(SW, acc_dtype)
+        shift = tl.cast(SHIFT, acc_dtype)
+        ry = tl.maximum((oy.to(acc_dtype) + shift) * scale_h - shift, 0.0)
+        rx = tl.maximum((ox.to(acc_dtype) + shift) * scale_w - shift, 0.0)
         y0 = tl.minimum(ry.to(offsets.dtype), IH - 1)
         x0 = tl.minimum(rx.to(offsets.dtype), IW - 1)
         y1 = tl.minimum(y0 + 1, IH - 1)
@@ -883,7 +1013,7 @@ def _bilinear_backward_table_axis(
         )
     output = start + delta
     weight, match, zero_tap = _bilinear_backward_weight(
-        output, index, SIZE, SCALE, ALIGN_CORNERS, tl.float64
+        output, index, SIZE, SCALE, shift, tl.float64
     )
     active = (output < OUTPUT_SIZE) & match
     # Encode the zero-tap flag alongside the source index for the separable path.
@@ -996,7 +1126,7 @@ def _upsample_bilinear2d_backward_axis_fp32(
     for delta in tl.static_range(K):
         output = start + delta
         weight, matches, zero_tap = _bilinear_backward_weight(
-            output, index, INPUT, SCALE, ALIGN, tl.float32
+            output, index, INPUT, SCALE, shift, tl.float32
         )
         active = valid & (output < OUTPUT) & matches
         value = tl.load(source + output * step, active, other=0.0).to(tl.float32)
@@ -1017,7 +1147,7 @@ def upsample_bilinear2d_backward(
     *,
     grad_input=None,
 ):
-    logger.debug("GEMS_ENFLAME UPSAMPLE_BILINEAR2D_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 UPSAMPLE_BILINEAR2D_BACKWARD")
     if len(output_size) != 2 or len(input_size) != 4:
         raise RuntimeError(
             "output_size must have 2 elements and input_size must have 4 elements"
@@ -1117,6 +1247,9 @@ def upsample_bilinear2d_backward(
             sw = 0.0
     exact_down = not align_corners and sh == sw == 2.0 and ih == 2 * oh and iw == 2 * ow
     exact_up = not align_corners and sh == sw == 0.5 and oh == 2 * ih and ow == 2 * iw
+    inv_h = 1.0 / sh if (sh != 0.0 and ih != 1) else 0.0
+    inv_w = 1.0 / sw if (sw != 0.0 and iw != 1) else 0.0
+    shift_runtime = 0.0 if align_corners else 0.5
     exact_down = exact_down and runtime_device.vendor_name != "iluvatar"
     exact_down = exact_down and max(ih, iw, oh, ow) <= 2**20
     exact_up = exact_up and runtime_device.vendor_name != "iluvatar"
@@ -1413,7 +1546,9 @@ def upsample_bilinear2d_backward(
                 *strides,
                 sh,
                 sw,
-                align_corners,
+                shift_runtime,
+                inv_h,
+                inv_w,
                 kh,
                 kw,
                 index64,
@@ -1451,7 +1586,9 @@ def upsample_bilinear2d_backward(
                 *strides,
                 sh,
                 sw,
-                align_corners,
+                shift_runtime,
+                inv_h,
+                inv_w,
                 kh,
                 kw,
                 index64,
@@ -1672,7 +1809,9 @@ def upsample_bilinear2d_backward(
             *strides,
             sh,
             sw,
-            align_corners,
+            shift_runtime,
+            inv_h,
+            inv_w,
             kh,
             kw,
             grad_output.dtype == torch.float64,
@@ -1701,7 +1840,7 @@ def upsample_bilinear2d_backward(
                 *strides,
                 sh,
                 sw,
-                align_corners,
+                shift_runtime,
                 grad_output.dtype == torch.float64,
                 index64,
                 programs,
@@ -1721,7 +1860,7 @@ def upsample_bilinear2d_backward_grad_input(
     *,
     grad_input,
 ):
-    logger.debug("GEMS_ENFLAME UPSAMPLE_BILINEAR2D_BACKWARD_GRAD_INPUT")
+    logger.debug("GEMS_ENFLAME_GCU400 UPSAMPLE_BILINEAR2D_BACKWARD_GRAD_INPUT")
     return upsample_bilinear2d_backward(
         grad_output,
         output_size,

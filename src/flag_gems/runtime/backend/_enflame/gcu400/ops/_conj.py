@@ -29,7 +29,7 @@ _PRIVATE_USE1 = torch._C.DispatchKey.PrivateUse1
 
 
 def _conj(input: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME CONJ")
+    logger.debug("GEMS_ENFLAME_GCU400 _CONJ")
     if not input.is_complex():
         raise RuntimeError("_conj only supports complex tensors")
 

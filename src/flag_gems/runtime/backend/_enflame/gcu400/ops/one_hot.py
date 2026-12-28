@@ -227,7 +227,7 @@ def _index_bounds(tensor: torch.Tensor):
 
 
 def one_hot(tensor: torch.Tensor, num_classes: int = -1) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME ONE_HOT")
+    logger.debug("GEMS_ENFLAME_GCU400 ONE_HOT")
     numel = tensor.numel()
     # Validate exactly like aten::one_hot: `num_classes=-1` infers the class count
     # from the largest index, every index must be non-negative, and every index

@@ -170,7 +170,7 @@ def nextafter_kernel_scalar_tensor(x, y):
 
 
 def nextafter_(A, B):
-    logger.debug("GEMS_TSINGMICRO NEXTAFTER_")
+    logger.debug("GEMS_TSINGMICRO_TX81 NEXTAFTER_")
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         return nextafter_kernel(A, B, out0=A)
     elif isinstance(A, torch.Tensor):
