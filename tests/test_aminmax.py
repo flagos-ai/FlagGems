@@ -163,7 +163,7 @@ def test_accuracy_aminmax_no_dim(shape, dtype):
 #
 # The operator ids stay `_aminmax` / `_aminmax_out`, but pytest refuses to build a
 # marker from an attribute starting with an underscore, so the markers are spelled
-# `underscore_aminmax` / `underscore_aminmax_out`. The earlier approach of
+# `underscore_aminmax` / `aminmax_out`. The earlier approach of
 # registering the names on pytest's private MarkGenerator has been dropped.
 # ---------------------------------------------------------------------------
 
@@ -245,7 +245,7 @@ def test__aminmax_scalar():
     utils.gems_assert_equal(res_max.detach(), ref_max.detach())
 
 
-@pytest.mark.underscore_aminmax_out
+@pytest.mark.aminmax_out
 @pytest.mark.parametrize("shape", UNDERSCORE_AMINMAX_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test__aminmax_out(shape, dtype):
@@ -343,7 +343,7 @@ def test_underscore_aminmax_non_contiguous(view):
     utils.gems_assert_equal(res_max.detach(), ref_max.detach())
 
 
-@pytest.mark.underscore_aminmax_out
+@pytest.mark.aminmax_out
 def test_underscore_aminmax_out_resizes_and_aliases():
     """Mis-shaped outputs are resized to scalars and the caller's objects returned."""
     inp = torch.randn(64, dtype=torch.float32, device=flag_gems.device)
@@ -359,7 +359,7 @@ def test_underscore_aminmax_out_resizes_and_aliases():
     utils.gems_assert_equal(out1, ref_max)
 
 
-@pytest.mark.underscore_aminmax_out
+@pytest.mark.aminmax_out
 @pytest.mark.parametrize("bad", ["dtype", "device"])
 def test_underscore_aminmax_out_rejects_mismatch(bad):
     """A dtype or device mismatch on the outputs raises, as in ATen."""
@@ -677,7 +677,7 @@ def test_aminmax_ascend_shared_output_version(offset):
     utils.gems_assert_equal(buf, utils.to_reference(ref))
 
 
-@pytest.mark.underscore_aminmax_out
+@pytest.mark.aminmax_out
 @pytest.mark.aminmax_out
 @pytest.mark.skipif(
     flag_gems.vendor_name != "ascend", reason="Ascend reduction coverage"
@@ -786,7 +786,7 @@ def test_aminmax_ascend_same_out(dim, keepdim, resize):
 
 
 @pytest.mark.underscore_aminmax
-@pytest.mark.underscore_aminmax_out
+@pytest.mark.aminmax_out
 @pytest.mark.aminmax_out
 @pytest.mark.skipif(
     flag_gems.vendor_name != "ascend", reason="Ascend reduction coverage"
