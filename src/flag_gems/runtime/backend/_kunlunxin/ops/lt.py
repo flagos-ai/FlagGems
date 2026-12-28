@@ -7,6 +7,8 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.ops.lt import lt as _generic_lt
+
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -29,11 +31,16 @@ config_ = CodeGenConfig(
 )
 @triton.jit
 def lt_func(x, y):
+    if not x.dtype.is_floating() or x.dtype.is_fp64():
+        return x < y
     return x.to(tl.float32) < y
 
 
 def lt(A, B):
     logger.debug("GEMS_KUNLUNXIN LT")
+    # Mixed operands need ATen's common dtype, including weak 0-D tensors.
+    if A.dtype != B.dtype:
+        return _generic_lt(A, B)
     os.environ["TRITONXPU_COMPARE_FUSION"] = "1"
     os.environ["TRITONXPU_FP16_FAST"] = "1"
     res = lt_func(A, B)

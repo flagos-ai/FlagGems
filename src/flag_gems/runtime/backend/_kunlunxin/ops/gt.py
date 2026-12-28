@@ -9,6 +9,7 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.ops.gt import gt as _generic_gt
 from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
@@ -79,6 +80,8 @@ config_ = CodeGenConfig(
 )
 @triton.jit
 def gt_func(x, y):
+    if not x.dtype.is_floating() or x.dtype.is_fp64():
+        return x > y
     return x.to(tl.float32) > y
 
 
@@ -86,6 +89,9 @@ def gt(A, B):
     logger.debug("GEMS_KUNLUNXIN GT")
     if not isinstance(B, torch.Tensor):
         return gt_scalar(A, B)
+    # Mixed operands need ATen's common dtype, including weak 0-D tensors.
+    if A.dtype != B.dtype:
+        return _generic_gt(A, B)
     # XPU compare fusion fails to lower the broadcast sampler threshold
     # to a boolean mask. Use the same pointwise kernel without fusion.
     if B.numel() == 1 and A.numel() > 1:
