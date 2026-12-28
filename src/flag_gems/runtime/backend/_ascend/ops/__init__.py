@@ -529,6 +529,7 @@ from .rad2deg_ import rad2deg_
 from .randint_like import randint_like
 from .randperm import randperm
 from .reflection_pad1d_out import reflection_pad1d_out
+from .reflection_pad2d import reflection_pad2d
 from .reflection_pad2d_backward import reflection_pad2d_backward
 from .reflection_pad3d import reflection_pad3d, reflection_pad3d_out  # noqa: F401
 from .reflection_pad3d_backward import reflection_pad3d_backward
@@ -1212,6 +1213,7 @@ __all__ = [
     "randint_like",
     "randperm",
     "reflection_pad1d_out",
+    "reflection_pad2d",
     "reflection_pad2d_backward",
     "reflection_pad3d",
     "reflection_pad3d_backward",
