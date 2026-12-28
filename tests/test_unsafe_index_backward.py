@@ -132,7 +132,7 @@ def test_vjp(op, dtype, variant, strided):
 def gems_forward(inputs, p):
     x = inputs[0]
     _ = p["op"]
-    return flag_gems.ops.unsafe_index(x, p["indices"])
+    return flag_gems.unsafe_index(x, p["indices"])
 
 
 class NoNativeCompute(TorchDispatchMode):
@@ -250,7 +250,7 @@ def test_index_autograd(op, dtype, strided):
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
             "enflame triton backend cannot compile the shared indexed kernel "
-            "used by flag_gems.ops.unsafe_index backward (tuple pointer args)"
+            "used by the unsafe_index autograd path (tuple pointer args)"
         )
     torch.manual_seed(20261123)
     inputs, p = make_case("unsafe_index", dtype, 0, strided)
@@ -296,13 +296,13 @@ def test_backward_bounds_atomic_writes():
 def test_cpu_index_and_input_version():
     x = torch.randn(3, device=flag_gems.device, requires_grad=True)
     index = torch.tensor([0, 2], device="cpu")
-    y = flag_gems.ops.unsafe_index(x, [index])
+    y = flag_gems.unsafe_index(x, [index])
     with torch.no_grad():
         x.add_(1)
     utils.gems_assert_equal(
         torch.autograd.grad(y.sum(), x)[0], utils.to_reference(x.new_tensor([1, 0, 1]))
     )
-    y = flag_gems.ops.unsafe_index(x, [index])
+    y = flag_gems.unsafe_index(x, [index])
     index.add_(0)
     with pytest.raises(RuntimeError, match="modified by an inplace operation"):
         torch.autograd.grad(y.sum(), x)
