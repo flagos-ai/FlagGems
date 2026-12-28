@@ -174,6 +174,8 @@ def _fast_path_config(self, other, grad):
 
     m, k = self.shape
     n = other.shape[1]
+    if max(m * k, k * n, m * n) > 2**31 - 1:
+        return None
     if m == 0 or k == 0 or n == 0:
         return None
     # grad_self: (m, k) = grad (m, n) @ other (k, n)^T, contraction n
@@ -280,6 +282,10 @@ def _matmul_backward_zero_extent(self, other, mask):
 
 def matmul_backward(grad, self, other, mask):
     logger.debug("GEMS_KUNLUNXIN MATMUL_BACKWARD")
+    if self.dim() == other.dim() == 2 and (
+        self.shape[1] != other.shape[0] or grad.shape != (self.shape[0], other.shape[1])
+    ):
+        raise RuntimeError("matmul_backward: incompatible matrix or gradient shape")
     if (
         self.dtype in (torch.float16, torch.float32, torch.bfloat16)
         and self.dtype == other.dtype == grad.dtype

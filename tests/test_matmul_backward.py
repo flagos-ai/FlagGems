@@ -156,3 +156,12 @@ def test_matmul_backward_kunlunxin_tile_aligned(
         utils.gems_assert_close(res_go, ref_go, dtype, reduce_dim=self_t.shape[-1])
     else:
         assert res_go is None
+
+
+@pytest.mark.matmul_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="KLX fast path")
+def test_klx_matmul_backward_mismatched_gradient():
+    x = torch.empty((256, 256), device=flag_gems.device)
+    grad = torch.empty((256, 128), device=x.device)
+    with pytest.raises(RuntimeError, match="incompatible matrix or gradient shape"):
+        flag_gems.matmul_backward(grad, x, x, [True, False])

@@ -35,9 +35,12 @@ MAXPOOL3D_CONFIGS = [
     "shape, kernel_size, stride, padding, dilation, ceil_mode", MAXPOOL3D_CONFIGS
 )
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-def test_max_pool3d(shape, kernel_size, stride, padding, dilation, ceil_mode, dtype):
+def test_max_pool3d(
+    shape, kernel_size, stride, padding, dilation, ceil_mode, dtype, monkeypatch
+):
     if flag_gems.vendor_name == "ascend" and dilation != 1:
-        pytest.skip("Ascend aclnnMaxPool3dWithArgmax only supports dilation=1")
+        # Native Ascend pooling requires unit dilation.
+        monkeypatch.setattr(utils, "TO_CPU", True)
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp, True)
 
@@ -72,15 +75,18 @@ def test_max_pool3d(shape, kernel_size, stride, padding, dilation, ceil_mode, dt
     "memory_format", [torch.contiguous_format, torch.channels_last_3d]
 )
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-def test_max_pool3d_autograd(dtype, memory_format):
-    if flag_gems.vendor_name == "ascend" and memory_format == torch.channels_last_3d:
-        pytest.skip("Ascend NPU does not support channels_last_3d memory format")
+def test_max_pool3d_autograd(dtype, memory_format, monkeypatch):
     shape = (2, 8, 8, 16, 16)
     kernel_size, stride, padding = 3, 2, 1
 
-    inp = torch.randn(
-        shape, dtype=dtype, device=flag_gems.device, requires_grad=True
-    ).to(memory_format=memory_format)
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
+    if flag_gems.vendor_name == "ascend" and memory_format == torch.channels_last_3d:
+        # Construct NDHWC storage without the unsupported NPU format conversion.
+        inp = inp.permute(0, 2, 3, 4, 1).contiguous().permute(0, 4, 1, 2, 3)
+        monkeypatch.setattr(utils, "TO_CPU", True)
+    else:
+        inp = inp.to(memory_format=memory_format)
+    assert inp.is_contiguous(memory_format=memory_format)
     inp.requires_grad_(True)
     ref_inp = utils.to_reference(inp, True).contiguous()
 
