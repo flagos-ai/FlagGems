@@ -21,22 +21,5 @@ logger = logging.getLogger(__name__)
 
 
 def nonzero_numpy(inp):
-    """
-    Returns a tuple of 1D tensors, one for each dimension of the input,
-    containing the indices of the non-zero elements in that dimension.
-
-    This is equivalent to torch.nonzero(...).T or numpy.nonzero() behavior.
-    """
     logger.debug("GEMS_ASCEND NONZERO_NUMPY")
-
-    # ``split=True`` makes the rank-2 fast path write the two coordinate
-    # vectors as two contiguous buffers instead of building an interleaved
-    # (N, 2) tensor and slicing it, which is measurably cheaper on Ascend.
-    # Non rank-2 / non power-of-two inputs fall back to the generic path and
-    # return the interleaved tensor, which is then split along dim=1 below.
-    split_out = _nonzero_impl(inp, split=True)
-    if isinstance(split_out, tuple):
-        return list(split_out)
-
-    out = split_out
-    return list(out.unbind(dim=1))
+    return list(_nonzero_impl(inp, as_tuple=True))
