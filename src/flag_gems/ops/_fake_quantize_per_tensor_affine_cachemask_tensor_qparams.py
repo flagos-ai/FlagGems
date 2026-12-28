@@ -372,3 +372,8 @@ def _fake_quantize_per_tensor_affine_cachemask_tensor_qparams(
         self, out, mask, scale, zero_point, fake_quant_enabled, quant_min, quant_max
     )
     return out, mask
+
+
+fake_quantize_per_tensor_affine_cachemask_tensor_qparams = (
+    _fake_quantize_per_tensor_affine_cachemask_tensor_qparams
+)

@@ -104,6 +104,7 @@ from flag_gems.ops._fake_quantize_learnable_per_tensor_affine_backward import (
 )
 from flag_gems.ops._fake_quantize_per_tensor_affine_cachemask_tensor_qparams import (
     _fake_quantize_per_tensor_affine_cachemask_tensor_qparams,
+    fake_quantize_per_tensor_affine_cachemask_tensor_qparams,
 )
 from flag_gems.ops._fill_mem_eff_dropout_mask_ import _fill_mem_eff_dropout_mask_
 from flag_gems.ops._flash_attention_forward import _flash_attention_forward
@@ -2886,6 +2887,7 @@ __all__ = [
     "fake_quantize_per_tensor_affine_cachemask",
     "fake_quantize_per_tensor_affine_cachemask_backward",
     "fake_quantize_per_tensor_affine_cachemask_out",
+    "fake_quantize_per_tensor_affine_cachemask_tensor_qparams",
     "feature_alpha_dropout",
     "feature_alpha_dropout_",
     "feature_dropout",
