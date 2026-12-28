@@ -1,0 +1,203 @@
+// LM-staging cluster payload for bilinear grid_sampler_2d
+// (padding_mode=zeros, align_corners=False, contiguous NCHW input/grid/output,
+// input.dtype == grid.dtype).
+//
+// The Triton kernel lowers the four data-dependent per-lane input gathers to
+// discrete GM reads (~6 GB/s on this part).  This payload stages the whole
+// input plane and one grid chunk into per-core local memory with block DMA,
+// performs the bilinear taps as LM reads (6-8 cycle latency), and writes the
+// output chunk back with one block DMA.
+//
+// LM layout (separate buffers: never rewrite a DMA-written buffer in place):
+//   16-bit (f16/bf16): lin[2048] + lgrid[CHUNK*4] + lout[CHUNK*2]
+//   32-bit (f32)     : lin[1024] + lgrid[CHUNK*8] + lout[CHUNK*4]
+// Host guard selects dtype / plane / chunk so the buffers always fit.
+//
+// Build-time knobs (one symbol per object; keeps the LM code+data footprint
+// small because code and data share the 8 KB per-core LM):
+//   -DGS2D_DTYPE=0|1|2   (f16 / bf16 / f32)
+//   -DGS2D_CHUNK=<n>     spatial outputs per task (must divide S)
+//   -DGS2D_UNROLL=1|2|4  independent elements per loop iteration
+
+#include "xpu/kernel/xtdk.h"
+#include "xpu/kernel/xtdk_fp16.h"
+
+#ifndef GS2D_DTYPE
+#define GS2D_DTYPE 0
+#endif
+#ifndef GS2D_CHUNK
+#define GS2D_CHUNK 128
+#endif
+#ifndef GS2D_UNROLL
+#define GS2D_UNROLL 2
+#endif
+
+static __device__ __attribute__((always_inline)) float gs_ld_f16(const char *p) {
+  __half_raw r;
+  r.x = *((const unsigned short *)p);
+  return __half2float((__half)r);
+}
+
+static __device__ __attribute__((always_inline)) void gs_st_f16(char *p,
+                                                                float v) {
+  __half h = __float2half_rn(v);
+  __half_raw r = h;
+  *((unsigned short *)p) = r.x;
+}
+
+static __device__ __attribute__((always_inline)) float gs_ld_bf16(const char *p) {
+  return __builtin_xpu_bf162float_rn(*((const unsigned short *)p));
+}
+
+static __device__ __attribute__((always_inline)) void gs_st_bf16(char *p,
+                                                                 float v) {
+  *((unsigned short *)p) = __builtin_xpu_float2bf16_rn(v);
+}
+
+static __device__ __attribute__((always_inline)) float gs_ld_f32(const char *p) {
+  return *((const float *)p);
+}
+
+static __device__ __attribute__((always_inline)) void gs_st_f32(char *p,
+                                                                float v) {
+  *((float *)p) = v;
+}
+
+#if GS2D_DTYPE == 0
+#define GS2D_IN_T short
+#define GS2D_LD gs_ld_f16
+#define GS2D_ST gs_st_f16
+#define GS2D_LDG gs_ld_f16
+#define GS2D_ESZ 2
+#define GS2D_IN_MAX 2048
+#define GS2D_SYM gs2d_lm_f16
+#elif GS2D_DTYPE == 1
+#define GS2D_IN_T short
+#define GS2D_LD gs_ld_bf16
+#define GS2D_ST gs_st_bf16
+#define GS2D_LDG gs_ld_bf16
+#define GS2D_ESZ 2
+#define GS2D_IN_MAX 2048
+#define GS2D_SYM gs2d_lm_bf16
+#else
+#define GS2D_IN_T float
+#define GS2D_LD gs_ld_f32
+#define GS2D_ST gs_st_f32
+#define GS2D_LDG gs_ld_f32
+#define GS2D_ESZ 4
+#ifndef GS2D_IN_MAX
+#define GS2D_IN_MAX 1024
+#endif
+#define GS2D_SYM gs2d_lm_f32
+#endif
+
+static __device__ __attribute__((always_inline)) int gs_is_nan_inf(float v) {
+  union {
+    float f;
+    unsigned int u;
+  } c;
+  c.f = v;
+  return (c.u & 0x7F800000u) == 0x7F800000u;
+}
+
+#define GS2D_GRID_MAX (GS2D_CHUNK * 2 * GS2D_ESZ)
+#define GS2D_OUT_MAX (GS2D_CHUNK * GS2D_ESZ)
+
+// One output element; straight-line (select-only) so the compiler can
+// interleave several elements' dependency chains when unrolled.
+#define GS2D_ONE(I)                                                          \
+  {                                                                          \
+    int ii_ = (I);                                                           \
+    float gx_ = GS2D_LDG(lgrid + (2 * ii_) * GS2D_ESZ);                      \
+    float gy_ = GS2D_LDG(lgrid + (2 * ii_ + 1) * GS2D_ESZ);                  \
+    float ax_ = gx_ < 0.0f ? -gx_ : gx_;                                     \
+    float ay_ = gy_ < 0.0f ? -gy_ : gy_;                                     \
+    int nanx_ = gs_is_nan_inf(ax_) | (ax_ > 3.4e38f);                       \
+    int nany_ = gs_is_nan_inf(ay_) | (ay_ > 3.4e38f);                       \
+    int nan_grid_ = nanx_ | nany_;                                           \
+    gx_ = nanx_ ? -1.0f : gx_;                                               \
+    gy_ = nany_ ? -1.0f : gy_;                                               \
+    float sx_ = ((gx_ + 1.0f) * (float)IW - 1.0f) * 0.5f;                    \
+    float sy_ = ((gy_ + 1.0f) * (float)IH - 1.0f) * 0.5f;                    \
+    int x0i_ = (int)sx_;                                                     \
+    float x0f_ = (float)x0i_;                                                \
+    x0i_ = x0i_ - (x0f_ > sx_ ? 1 : 0);                                      \
+    x0f_ = x0f_ > sx_ ? x0f_ - 1.0f : x0f_;                                  \
+    int y0i_ = (int)sy_;                                                     \
+    float y0f_ = (float)y0i_;                                                \
+    y0i_ = y0i_ - (y0f_ > sy_ ? 1 : 0);                                      \
+    y0f_ = y0f_ > sy_ ? y0f_ - 1.0f : y0f_;                                  \
+    float wx_ = sx_ - x0f_;                                                  \
+    float wy_ = sy_ - y0f_;                                                  \
+    int x1i_ = x0i_ + 1;                                                     \
+    int y1i_ = y0i_ + 1;                                                     \
+    int ok_ = !nan_grid_;                                                    \
+    int v00_ = ok_ & (x0i_ >= 0) & (x0i_ < IW) & (y0i_ >= 0) & (y0i_ < IH);  \
+    int v01_ = ok_ & (x1i_ >= 0) & (x1i_ < IW) & (y0i_ >= 0) & (y0i_ < IH);  \
+    int v10_ = ok_ & (x0i_ >= 0) & (x0i_ < IW) & (y1i_ >= 0) & (y1i_ < IH);  \
+    int v11_ = ok_ & (x1i_ >= 0) & (x1i_ < IW) & (y1i_ >= 0) & (y1i_ < IH);  \
+    int x0s_ = x0i_ < 0 ? 0 : (x0i_ >= IW ? IW - 1 : x0i_);                  \
+    int x1s_ = x1i_ < 0 ? 0 : (x1i_ >= IW ? IW - 1 : x1i_);                  \
+    int y0s_ = y0i_ < 0 ? 0 : (y0i_ >= IH ? IH - 1 : y0i_);                  \
+    int y1s_ = y1i_ < 0 ? 0 : (y1i_ >= IH ? IH - 1 : y1i_);                  \
+    int r0_ = y0s_ * IW;                                                     \
+    int r1_ = y1s_ * IW;                                                     \
+    float t00_ = GS2D_LD(lin + (r0_ + x0s_) * GS2D_ESZ);                     \
+    float t01_ = GS2D_LD(lin + (r0_ + x1s_) * GS2D_ESZ);                     \
+    float t10_ = GS2D_LD(lin + (r1_ + x0s_) * GS2D_ESZ);                     \
+    float t11_ = GS2D_LD(lin + (r1_ + x1s_) * GS2D_ESZ);                     \
+    t00_ = v00_ ? t00_ : 0.0f;                                               \
+    t01_ = v01_ ? t01_ : 0.0f;                                               \
+    t10_ = v10_ ? t10_ : 0.0f;                                               \
+    t11_ = v11_ ? t11_ : 0.0f;                                               \
+    float val_ = t00_ * (1.0f - wx_) * (1.0f - wy_) +                        \
+                 t01_ * wx_ * (1.0f - wy_) +                                 \
+                 t10_ * (1.0f - wx_) * wy_ + t11_ * wx_ * wy_;               \
+    GS2D_ST(lout + ii_ * GS2D_ESZ, val_);                                    \
+  }
+
+extern "C" __device__ void GS2D_SYM(_global_ptr_ const GS2D_IN_T *inp_gm,
+                                    _global_ptr_ const GS2D_IN_T *grid_gm,
+                                    _global_ptr_ GS2D_IN_T *out_gm, int N,
+                                    int C, int IH, int IW, int OH, int OW) {
+  __local__ char lin[GS2D_IN_MAX];
+  __local__ char lgrid[GS2D_GRID_MAX];
+  __local__ char lout[GS2D_OUT_MAX];
+  int esz = GS2D_ESZ;
+  int S = OH * OW;
+  int chunks = S / GS2D_CHUNK;
+  int total_tasks = N * C * chunks;
+  int tid = cluster_id() * core_num() + core_id();
+  int ntid = cluster_num() * core_num();
+  for (int t = tid; t < total_tasks; t += ntid) {
+    int plane = t / chunks;
+    int ci = t - plane * chunks;
+    int s0 = ci * GS2D_CHUNK;
+    int n = plane / C;
+    long long in_off = (long long)plane * IH * IW * esz;
+    long long gr_off = ((long long)n * S + s0) * 2 * esz;
+    long long out_off = ((long long)plane * S + s0) * esz;
+    GM2LM((_global_ptr_ const char *)inp_gm + in_off, lin, IH * IW * esz);
+    GM2LM((_global_ptr_ const char *)grid_gm + gr_off, lgrid,
+          GS2D_CHUNK * 2 * esz);
+#if GS2D_UNROLL == 4
+    for (int i = 0; i < GS2D_CHUNK; i += 4) {
+      GS2D_ONE(i)
+      GS2D_ONE(i + 1)
+      GS2D_ONE(i + 2)
+      GS2D_ONE(i + 3)
+    }
+#elif GS2D_UNROLL == 2
+    for (int i = 0; i < GS2D_CHUNK; i += 2) {
+      GS2D_ONE(i)
+      GS2D_ONE(i + 1)
+    }
+#else
+    for (int i = 0; i < GS2D_CHUNK; ++i) {
+      GS2D_ONE(i)
+    }
+#endif
+    LM2GM(lout, (_global_ptr_ char *)out_gm + out_off, GS2D_CHUNK * esz);
+  }
+  mfence();
+}

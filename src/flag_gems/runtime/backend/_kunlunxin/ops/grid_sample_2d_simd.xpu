@@ -1,0 +1,334 @@
+// SIMD LM-staging cluster payload for bilinear grid_sampler_2d
+// (padding_mode=zeros, align_corners=False, contiguous NCHW input/grid/output,
+// input.dtype == grid.dtype).
+//
+// Same LM-staging plan as grid_sample_2d_raw.xpu (one core task = one input
+// plane x one spatial chunk, whole plane + grid chunk staged by block DMA),
+// but the bilinear math runs on the 16-lane float32x16 SIMD unit:
+//   * f16 : gather 32 fp16 grid/tap lanes (constant stride table / packed
+//           int32->int16 offset table), widen with vfp162float_l/h, pack result
+//           with vfloat2fp16_lh.
+//   * f32 : gather 16 fp32 lanes, plain float32x16 math.
+// This removes the per-lane scalar loop (measured ~2-8x over the scalar
+// payload and ~6-8x over the Triton gather kernel on the two shapes whose
+// input plane fits in LM).
+//
+// LM layout (per-core LM also holds code; keep data well under 4 KB):
+//   f16: lin[2048] + lgrid[CHUNK*4] + lout[CHUNK*2] + tmp[128] + tables
+//   f32: lin[1024] + lgrid[CHUNK*8] + lout[CHUNK*4] + tables
+// Build-time knobs:
+//   -DGS2D_DTYPE=0|2   (f16 / f32)
+//   -DGS2D_CHUNK=<n>   spatial outputs per task (multiple of 32, divides S)
+//   -DGS2D_IN_MAX=<n>  bytes of the largest input plane accepted (defaults)
+
+#include "xpu/kernel/xtdk.h"
+#include "xpu/kernel/xtdk_simd.h"
+#include "xpu/kernel/xtdk_fp16.h"
+
+#ifndef GS2D_DTYPE
+#define GS2D_DTYPE 0
+#endif
+#ifndef GS2D_CHUNK
+#define GS2D_CHUNK 128
+#endif
+
+union gs2d_u_f32v {
+  float32x16_t f;
+  int32x16_t i;
+};
+
+#if GS2D_DTYPE == 0
+
+#ifndef GS2D_IN_MAX
+#define GS2D_IN_MAX 2048
+#endif
+
+#define GS2D_SYM gs2d_lm_f16
+
+// One 16-output half of a 32-output group.  ``tmp_ofs`` is 0 for the low half
+// (tmp[0..15]) and 16 for the high half; the other half is zeroed so the
+// int16x32 pack-gather sees in-range offsets on masked-out lanes.
+static __device__ __attribute__((always_inline)) float32x16_t gs_half16_f16(
+    float32x16_t gx, float32x16_t gy, int IW, int IH, __local__ short *lin,
+    __local__ int *tmp, int tmp_ofs, int mask_shift, int16x32_t off4v,
+    float32x16_t zero, float32x16_t onev, int32x16_t izero) {
+  float32x16_t ax = vabs_float32x16(gx);
+  float32x16_t ay = vabs_float32x16(gy);
+  int mx = vveq_float32x16(ax, ax);
+  mx &= ~svlt_float32x16(3.4e38f, ax);  // ax <= 3.4e38 only (lenient <=)
+  int my = vveq_float32x16(ay, ay);
+  my &= ~svlt_float32x16(3.4e38f, ay);
+  int mok = (mx & my) & 0xFFFF;
+  float32x16_t sx = svmul_float32x16(
+      0.5f, svadd_float32x16(-1.0f,
+                             svmul_float32x16((float)IW, svadd_float32x16(1.0f, gx))));
+  float32x16_t sy = svmul_float32x16(
+      0.5f, svadd_float32x16(-1.0f,
+                             svmul_float32x16((float)IH, svadd_float32x16(1.0f, gy))));
+  sx = vvadd_float32x16_mz(sx, zero, mok);  // NaN/inf lanes -> 0 (and masked taps)
+  sy = vvadd_float32x16_mz(sy, zero, mok);
+  int32x16_t x0i = vfloat2fix_rz(sx);
+  float32x16_t x0f = vfix2float(x0i);
+  float32x16_t cx = vvsetgt_float32x16(x0f, sx);
+  x0i = vvsub_int32x16(x0i, vfloat2fix_rz(cx));
+  x0f = vvsub_float32x16(x0f, cx);
+  int32x16_t y0i = vfloat2fix_rz(sy);
+  float32x16_t y0f = vfix2float(y0i);
+  float32x16_t cy = vvsetgt_float32x16(y0f, sy);
+  y0i = vvsub_int32x16(y0i, vfloat2fix_rz(cy));
+  y0f = vvsub_float32x16(y0f, cy);
+  float32x16_t wx = vvsub_float32x16(sx, x0f);
+  float32x16_t wy = vvsub_float32x16(sy, y0f);
+  int bx0a = svlt_int32x16(-1, x0i);
+  int bx0b = ~svlt_int32x16(IW - 1, x0i);
+  int by0a = svlt_int32x16(-1, y0i);
+  int by0b = ~svlt_int32x16(IH - 1, y0i);
+  int32x16_t x1i = svadd_int32x16(1, x0i);
+  int32x16_t y1i = svadd_int32x16(1, y0i);
+  int bx1a = svlt_int32x16(-1, x1i);
+  int bx1b = ~svlt_int32x16(IW - 1, x1i);
+  int by1a = svlt_int32x16(-1, y1i);
+  int by1b = ~svlt_int32x16(IH - 1, y1i);
+  int m00 = (mok & bx0a & bx0b & by0a & by0b) & 0xFFFF;
+  int m01 = (mok & bx1a & bx1b & by0a & by0b) & 0xFFFF;
+  int m10 = (mok & bx0a & bx0b & by1a & by1b) & 0xFFFF;
+  int m11 = (mok & bx1a & bx1b & by1a & by1b) & 0xFFFF;
+  int32x16_t iwm1 = svadd_int32x16(IW - 1, izero);
+  int32x16_t ihm1 = svadd_int32x16(IH - 1, izero);
+  int32x16_t x0s = vvmax_int32x16(vvmin_int32x16(x0i, iwm1), izero);
+  int32x16_t x1s = vvmax_int32x16(vvmin_int32x16(x1i, iwm1), izero);
+  int32x16_t y0s = vvmax_int32x16(vvmin_int32x16(y0i, ihm1), izero);
+  int32x16_t y1s = vvmax_int32x16(vvmin_int32x16(y1i, ihm1), izero);
+  int32x16_t r0 = svmul_int32x16(IW, y0s);
+  int32x16_t r1 = svmul_int32x16(IW, y1s);
+  int32x16_t o00 = svmul_int32x16(2, vvadd_int32x16(r0, x0s));
+  int32x16_t o01 = svmul_int32x16(2, vvadd_int32x16(r0, x1s));
+  int32x16_t o10 = svmul_int32x16(2, vvadd_int32x16(r1, x0s));
+  int32x16_t o11 = svmul_int32x16(2, vvadd_int32x16(r1, x1s));
+  vstore_lm_int32x16(tmp + (16 - tmp_ofs), izero);
+  float32x16_t omwx = vvsub_float32x16(onev, wx);
+  float32x16_t omwy = vvsub_float32x16(onev, wy);
+  float32x16_t w00 = vvmul_float32x16(omwx, omwy);
+  float32x16_t w01 = vvmul_float32x16(wx, omwy);
+  float32x16_t w10 = vvmul_float32x16(omwx, wy);
+  float32x16_t w11 = vvmul_float32x16(wx, wy);
+  float32x16_t val;
+  // The int32->int16 pack gather reads tmp through the DIFFERENT gather queue,
+  // so an LM fence is required between the offset store and the gather.
+  vstore_lm_int32x16(tmp + tmp_ofs, o00);
+  mfence_local();
+  {
+    int16x32_t off = vgather_lm_int16x32(tmp, off4v);
+    float16x32_t tf = vgather_lm_float16x32_mz(lin, off, m00 << mask_shift);
+    float32x16_t t = (mask_shift == 0) ? vfp162float_l(tf) : vfp162float_h(tf);
+    val = vvmul_float32x16(t, w00);
+  }
+  vstore_lm_int32x16(tmp + tmp_ofs, o01);
+  mfence_local();
+  {
+    int16x32_t off = vgather_lm_int16x32(tmp, off4v);
+    float16x32_t tf = vgather_lm_float16x32_mz(lin, off, m01 << mask_shift);
+    float32x16_t t = (mask_shift == 0) ? vfp162float_l(tf) : vfp162float_h(tf);
+    val = vvadd_float32x16(val, vvmul_float32x16(t, w01));
+  }
+  vstore_lm_int32x16(tmp + tmp_ofs, o10);
+  mfence_local();
+  {
+    int16x32_t off = vgather_lm_int16x32(tmp, off4v);
+    float16x32_t tf = vgather_lm_float16x32_mz(lin, off, m10 << mask_shift);
+    float32x16_t t = (mask_shift == 0) ? vfp162float_l(tf) : vfp162float_h(tf);
+    val = vvadd_float32x16(val, vvmul_float32x16(t, w10));
+  }
+  vstore_lm_int32x16(tmp + tmp_ofs, o11);
+  mfence_local();
+  {
+    int16x32_t off = vgather_lm_int16x32(tmp, off4v);
+    float16x32_t tf = vgather_lm_float16x32_mz(lin, off, m11 << mask_shift);
+    float32x16_t t = (mask_shift == 0) ? vfp162float_l(tf) : vfp162float_h(tf);
+    val = vvadd_float32x16(val, vvmul_float32x16(t, w11));
+  }
+  return val;
+}
+
+extern "C" __device__ void GS2D_SYM(_global_ptr_ const short *inp_gm,
+                                    _global_ptr_ const short *grid_gm,
+                                    _global_ptr_ short *out_gm, int N, int C,
+                                    int IH, int IW, int OH, int OW) {
+  __local__ short lin[GS2D_IN_MAX / 2];
+  __local__ short lgrid[GS2D_CHUNK * 2];
+  __local__ short lout[GS2D_CHUNK];
+  __local__ int tmp[32];
+  __local__ short off4[32];
+  __local__ float ztbl[16];
+  __local__ float one_tbl[16];
+  for (int i = 0; i < 32; ++i) off4[i] = (short)(i * 4);
+  for (int i = 0; i < 16; ++i) {
+    ztbl[i] = 0.0f;
+    one_tbl[i] = 1.0f;
+  }
+  mfence_local();
+  int16x32_t off4v = vload_lm_int16x32(off4);
+  float32x16_t zero = vload_lm_float32x16(ztbl);
+  float32x16_t onev = vload_lm_float32x16(one_tbl);
+  union gs2d_u_f32v zc;
+  zc.f = zero;
+  int32x16_t izero = zc.i;
+  int esz = 2;
+  int S = OH * OW;
+  int chunks = S / GS2D_CHUNK;
+  int total_tasks = N * C * chunks;
+  int tid = cluster_id() * core_num() + core_id();
+  int ntid = cluster_num() * core_num();
+  for (int t = tid; t < total_tasks; t += ntid) {
+    int plane = t / chunks;
+    int ci = t - plane * chunks;
+    int s0 = ci * GS2D_CHUNK;
+    int n = plane / C;
+    long long in_off = (long long)plane * IH * IW * esz;
+    long long gr_off = ((long long)n * S + s0) * 2 * esz;
+    long long out_off = ((long long)plane * S + s0) * esz;
+    GM2LM((_global_ptr_ const char *)inp_gm + in_off, lin, IH * IW * esz);
+    GM2LM((_global_ptr_ const char *)grid_gm + gr_off, lgrid,
+          GS2D_CHUNK * 2 * esz);
+    for (int j = 0; j < GS2D_CHUNK; j += 32) {
+      const char *gb = (const char *)lgrid + j * 4;
+      float16x32_t gxf = vgather_lm_float16x32(gb, off4v);
+      float16x32_t gyf = vgather_lm_float16x32(gb + 2, off4v);
+      float32x16_t gx_lo = vfp162float_l(gxf);
+      float32x16_t gx_hi = vfp162float_h(gxf);
+      float32x16_t gy_lo = vfp162float_l(gyf);
+      float32x16_t gy_hi = vfp162float_h(gyf);
+      float32x16_t val_lo = gs_half16_f16(gx_lo, gy_lo, IW, IH, lin, tmp, 0, 0,
+                                          off4v, zero, onev, izero);
+      float32x16_t val_hi = gs_half16_f16(gx_hi, gy_hi, IW, IH, lin, tmp, 16, 16,
+                                          off4v, zero, onev, izero);
+      float16x32_t ov = vfloat2fp16_lh(val_lo, val_hi);
+      vstore_lm_float16x32(lout + j, ov);
+    }
+    LM2GM(lout, (_global_ptr_ char *)out_gm + out_off, GS2D_CHUNK * esz);
+  }
+  mfence();
+}
+
+#else  // GS2D_DTYPE == 2 (f32)
+
+#ifndef GS2D_IN_MAX
+#define GS2D_IN_MAX 1024
+#endif
+
+#define GS2D_SYM gs2d_lm_f32
+
+extern "C" __device__ void GS2D_SYM(_global_ptr_ const float *inp_gm,
+                                    _global_ptr_ const float *grid_gm,
+                                    _global_ptr_ float *out_gm, int N, int C,
+                                    int IH, int IW, int OH, int OW) {
+  __local__ float lin[GS2D_IN_MAX / 4];
+  __local__ float lgrid[GS2D_CHUNK * 2];
+  __local__ float lout[GS2D_CHUNK];
+  __local__ float ztbl[16];
+  __local__ float one_tbl[16];
+  __local__ int ztbl_i[16];
+  __local__ int goff_tbl[16];
+  for (int i = 0; i < 16; ++i) {
+    ztbl[i] = 0.0f;
+    one_tbl[i] = 1.0f;
+    ztbl_i[i] = 0;
+    goff_tbl[i] = i * 8;
+  }
+  mfence_local();
+  float32x16_t zero = vload_lm_float32x16(ztbl);
+  float32x16_t onev = vload_lm_float32x16(one_tbl);
+  int32x16_t izero = vload_lm_int32x16(ztbl_i);
+  int32x16_t goff = vload_lm_int32x16(goff_tbl);
+  int esz = 4;
+  int S = OH * OW;
+  int chunks = S / GS2D_CHUNK;
+  int total_tasks = N * C * chunks;
+  int tid = cluster_id() * core_num() + core_id();
+  int ntid = cluster_num() * core_num();
+  int32x16_t iwm1 = svadd_int32x16(IW - 1, izero);
+  int32x16_t ihm1 = svadd_int32x16(IH - 1, izero);
+  for (int t = tid; t < total_tasks; t += ntid) {
+    int plane = t / chunks;
+    int ci = t - plane * chunks;
+    int s0 = ci * GS2D_CHUNK;
+    int n = plane / C;
+    long long in_off = (long long)plane * IH * IW * esz;
+    long long gr_off = ((long long)n * S + s0) * 2 * esz;
+    long long out_off = ((long long)plane * S + s0) * esz;
+    GM2LM((_global_ptr_ const char *)inp_gm + in_off, lin, IH * IW * esz);
+    GM2LM((_global_ptr_ const char *)grid_gm + gr_off, lgrid,
+          GS2D_CHUNK * 2 * esz);
+    for (int j = 0; j < GS2D_CHUNK; j += 16) {
+      int gb = j * 8;
+      float32x16_t gx = vgather_lm_float32x16((const char *)lgrid + gb, goff);
+      float32x16_t gy = vgather_lm_float32x16((const char *)lgrid + gb + 4, goff);
+      float32x16_t ax = vabs_float32x16(gx);
+      float32x16_t ay = vabs_float32x16(gy);
+      int mx = vveq_float32x16(ax, ax);
+      mx &= ~svlt_float32x16(3.4e38f, ax);
+      int my = vveq_float32x16(ay, ay);
+      my &= ~svlt_float32x16(3.4e38f, ay);
+      int mok = (mx & my) & 0xFFFF;
+      float32x16_t sx = svmul_float32x16(
+          0.5f, svadd_float32x16(-1.0f,
+                                 svmul_float32x16((float)IW, svadd_float32x16(1.0f, gx))));
+      float32x16_t sy = svmul_float32x16(
+          0.5f, svadd_float32x16(-1.0f,
+                                 svmul_float32x16((float)IH, svadd_float32x16(1.0f, gy))));
+      sx = vvadd_float32x16_mz(sx, zero, mok);
+      sy = vvadd_float32x16_mz(sy, zero, mok);
+      int32x16_t x0i = vfloat2fix_rz(sx);
+      float32x16_t x0f = vfix2float(x0i);
+      float32x16_t cx = vvsetgt_float32x16(x0f, sx);
+      x0i = vvsub_int32x16(x0i, vfloat2fix_rz(cx));
+      x0f = vvsub_float32x16(x0f, cx);
+      int32x16_t y0i = vfloat2fix_rz(sy);
+      float32x16_t y0f = vfix2float(y0i);
+      float32x16_t cy = vvsetgt_float32x16(y0f, sy);
+      y0i = vvsub_int32x16(y0i, vfloat2fix_rz(cy));
+      y0f = vvsub_float32x16(y0f, cy);
+      float32x16_t wx = vvsub_float32x16(sx, x0f);
+      float32x16_t wy = vvsub_float32x16(sy, y0f);
+      int bx0a = svlt_int32x16(-1, x0i);
+      int bx0b = ~svlt_int32x16(IW - 1, x0i);
+      int by0a = svlt_int32x16(-1, y0i);
+      int by0b = ~svlt_int32x16(IH - 1, y0i);
+      int32x16_t x1i = svadd_int32x16(1, x0i);
+      int32x16_t y1i = svadd_int32x16(1, y0i);
+      int bx1a = svlt_int32x16(-1, x1i);
+      int bx1b = ~svlt_int32x16(IW - 1, x1i);
+      int by1a = svlt_int32x16(-1, y1i);
+      int by1b = ~svlt_int32x16(IH - 1, y1i);
+      int m00 = (mok & bx0a & bx0b & by0a & by0b) & 0xFFFF;
+      int m01 = (mok & bx1a & bx1b & by0a & by0b) & 0xFFFF;
+      int m10 = (mok & bx0a & bx0b & by1a & by1b) & 0xFFFF;
+      int m11 = (mok & bx1a & bx1b & by1a & by1b) & 0xFFFF;
+      int32x16_t x0s = vvmax_int32x16(vvmin_int32x16(x0i, iwm1), izero);
+      int32x16_t x1s = vvmax_int32x16(vvmin_int32x16(x1i, iwm1), izero);
+      int32x16_t y0s = vvmax_int32x16(vvmin_int32x16(y0i, ihm1), izero);
+      int32x16_t y1s = vvmax_int32x16(vvmin_int32x16(y1i, ihm1), izero);
+      int32x16_t r0 = svmul_int32x16(IW, y0s);
+      int32x16_t r1 = svmul_int32x16(IW, y1s);
+      int32x16_t o00 = svmul_int32x16(4, vvadd_int32x16(r0, x0s));
+      int32x16_t o01 = svmul_int32x16(4, vvadd_int32x16(r0, x1s));
+      int32x16_t o10 = svmul_int32x16(4, vvadd_int32x16(r1, x0s));
+      int32x16_t o11 = svmul_int32x16(4, vvadd_int32x16(r1, x1s));
+      float32x16_t t00 = vgather_lm_float32x16_mz(lin, o00, m00);
+      float32x16_t t01 = vgather_lm_float32x16_mz(lin, o01, m01);
+      float32x16_t t10 = vgather_lm_float32x16_mz(lin, o10, m10);
+      float32x16_t t11 = vgather_lm_float32x16_mz(lin, o11, m11);
+      float32x16_t omwx = vvsub_float32x16(onev, wx);
+      float32x16_t omwy = vvsub_float32x16(onev, wy);
+      float32x16_t val = vvmul_float32x16(t00, vvmul_float32x16(omwx, omwy));
+      val = vvadd_float32x16(val, vvmul_float32x16(t01, vvmul_float32x16(wx, omwy)));
+      val = vvadd_float32x16(val, vvmul_float32x16(t10, vvmul_float32x16(omwx, wy)));
+      val = vvadd_float32x16(val, vvmul_float32x16(t11, vvmul_float32x16(wx, wy)));
+      vstore_lm_float32x16(lout + j, val);
+    }
+    LM2GM(lout, (_global_ptr_ char *)out_gm + out_off, GS2D_CHUNK * esz);
+  }
+  mfence();
+}
+
+#endif
