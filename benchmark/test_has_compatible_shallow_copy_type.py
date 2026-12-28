@@ -37,4 +37,8 @@ def test_has_compatible_shallow_copy_type():
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.set_gems(flag_gems._has_compatible_shallow_copy_type)
+    # The op is metadata-only (it compares TensorImpl dispatch key sets), so
+    # neither the baseline nor the candidate launches a device kernel and
+    # --kernel-check has nothing to profile.
+    bench.kernel_check_exempt = True
     bench.run()
