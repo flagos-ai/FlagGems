@@ -23,6 +23,7 @@ from flag_gems.ops.nonzero import nonzero as generic_nonzero
 from flag_gems.ops.nonzero_static import _load_nonzero_flags
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
@@ -37,9 +38,18 @@ def _count_tiles(x, counts, n, BLOCK: tl.constexpr):
 
 
 @libentry(cache_binding=True)
-@triton.jit(do_not_specialize=["n", "cols", "count"])
+@triton.jit(do_not_specialize=["n", "cols", "rows", "planes", "count"])
 def _write_tiles(
-    x, prefix, out, n, cols, count, MATRIX: tl.constexpr, BLOCK: tl.constexpr
+    x,
+    prefix,
+    out,
+    n,
+    cols,
+    rows,
+    planes,
+    count,
+    RANK: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     tile = tl.program_id(0)
     i = tile * BLOCK + tl.arange(0, BLOCK)
@@ -47,11 +57,14 @@ def _write_tiles(
     before = tl.load(prefix + tl.maximum(0, tile - 1), tile > 0, 0)
     row = before + tl.cumsum(flags.to(tl.int32), 0) - 1
     dst = tl.where(flags, row, 0).to(tl.int64)
-    if MATRIX:
-        tl.store(out + dst, i // cols, flags)
-        tl.store(out + dst + count, i % cols, flags)
-    else:
-        tl.store(out + dst, i, flags)
+    # Unroll only the rank. Runtime extents do not specialize the kernel.
+    sizes = (cols, rows, planes)
+    rem = i
+    for j in tl.static_range(RANK - 1):
+        column = ext.column_offset(count, RANK - 1 - j)
+        tl.store(out + dst + column, rem % sizes[j], flags)
+        rem = rem // sizes[j]
+    tl.store(out + dst, rem, flags)
 
 
 def nonzero(inp, *, as_tuple=False):
@@ -59,7 +72,7 @@ def nonzero(inp, *, as_tuple=False):
     n = inp.numel()
     rank = inp.ndim
     if (
-        rank not in (1, 2)
+        not 1 <= rank <= 4
         or not 0 < n < 2**31
         or not inp.is_contiguous()
         or inp.is_complex()
@@ -68,7 +81,7 @@ def nonzero(inp, *, as_tuple=False):
         return generic_nonzero(inp, as_tuple=as_tuple)
 
     # An int32 inclusive scan over tile counts suffices for these sizes.
-    # Keep output addresses wide since the second column can exceed INT_MAX.
+    # Column offsets and final addresses use int64 even for an int32 count.
     block = 1024
     tiles = triton.cdiv(n, block)
     with torch_device_fn.device(inp.device):
@@ -81,7 +94,16 @@ def nonzero(inp, *, as_tuple=False):
         )
         if count:
             _write_tiles[(tiles,)](
-                inp, prefix, out, n, inp.shape[-1], count, MATRIX=rank == 2, BLOCK=block
+                inp,
+                prefix,
+                out,
+                n,
+                inp.shape[-1],
+                inp.shape[-2] if rank > 2 else 1,
+                inp.shape[-3] if rank > 3 else 1,
+                count,
+                RANK=rank,
+                BLOCK=block,
             )
     return out.unbind(1) if as_tuple else out
 
