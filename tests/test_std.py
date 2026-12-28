@@ -262,13 +262,20 @@ def test_std_complex_nonpositive_dof(dim, extra):
     correction = (host.numel() if dim is None else host.size(dim)) + extra
     expected = torch.std(host, dim=dim, correction=correction)
     actual = flag_gems.std(inp, dim=dim, correction=correction)
-    torch.testing.assert_close(actual.cpu(), expected, equal_nan=True)
+    utils.gems_assert_close(
+        actual.cpu(), expected, torch.float32, rtol=1.3e-6, atol=1e-5, equal_nan=True
+    )
     weight = torch.ones_like(expected)
     (want,) = torch.autograd.grad(expected, host, weight)
     (got,) = torch.autograd.grad(actual, inp, weight.to(inp.device))
     # Compare each component separately, including NaN + 0j for dim=None.
-    torch.testing.assert_close(
-        torch.view_as_real(got).cpu(), torch.view_as_real(want), equal_nan=True
+    utils.gems_assert_close(
+        torch.view_as_real(got).cpu(),
+        torch.view_as_real(want),
+        torch.float32,
+        rtol=1.3e-6,
+        atol=1e-5,
+        equal_nan=True,
     )
 
 
