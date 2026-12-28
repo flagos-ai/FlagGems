@@ -21,7 +21,7 @@ import triton.language as tl
 
 from flag_gems.utils import libentry
 
-from .gemm_utils import HAS_PPU_TLE, tle
+from .gemm_utils import HAS_PPU_TLE, _needs_wide_bias_offsets, tle
 
 _BLOCK_M = 16
 _BLOCK_N = 64
@@ -90,6 +90,7 @@ if HAS_PPU_TLE:
         TRANSPOSED: tl.constexpr,
         FUSED: tl.constexpr,
         READ_BIAS: tl.constexpr,
+        WIDE_BIAS_OFFSETS: tl.constexpr,
         BM: tl.constexpr,
         BN: tl.constexpr,
         BK: tl.constexpr,
@@ -121,7 +122,13 @@ if HAS_PPU_TLE:
         if FUSED:
             acc *= alpha
         if READ_BIAS:
-            bias_offsets = rows[:, None] * bias_m + cols[None, :] * bias_n
+            if WIDE_BIAS_OFFSETS:
+                bias_offsets = (
+                    rows[:, None].to(tl.int64) * bias_m
+                    + cols[None, :].to(tl.int64) * bias_n
+                )
+            else:
+                bias_offsets = rows[:, None] * bias_m + cols[None, :] * bias_n
             acc += beta * tl.load(Bias + bias_offsets, mask, 0).to(tl.float32)
         tl.store(C + rows[:, None] * N + cols[None, :], acc, mask)
 
@@ -157,6 +164,7 @@ def run_packed_gemm(a, b, out, *, bias, alpha, beta, b_transposed):
         b_transposed,
         bias is not None,
         read_bias,
+        read_bias and _needs_wide_bias_offsets(bias_view),
         _BLOCK_M,
         _BLOCK_N,
         _BLOCK_K,
