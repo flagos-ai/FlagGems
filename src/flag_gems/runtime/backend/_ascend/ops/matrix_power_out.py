@@ -591,7 +591,18 @@ def _launch_eye_or_copy(
 def _invert_batched(a3: torch.Tensor, num_aiv: int) -> torch.Tensor:
     """Invert contiguous 3-D float32 square tensor (B, M, M) on NPU."""
     B, M, _ = a3.shape
-    lu_res = _ascend_lu_factor_ex(a3)
+    try:
+        lu_res = _ascend_lu_factor_ex(a3)
+    except RuntimeError as exc:
+        # Tiny blocked matrices can raise before returning the LU ``info``
+        # tensor. Keep the singular-inverse error consistent across paths.
+        message = str(exc).lower()
+        if "zero" not in message and "singular" not in message:
+            raise
+        raise RuntimeError(
+            "linalg.inv: The diagonal element is zero, the inversion could not "
+            "be completed because the input matrix is singular."
+        ) from exc
     info = lu_res.info
     if info.numel() > 0 and int(info.max().item()) != 0:
         raise RuntimeError(
