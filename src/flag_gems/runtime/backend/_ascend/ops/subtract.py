@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.arithmetic_contracts import validate_alpha
+
 logger = logging.getLogger(__name__)
 
 _MAX_GRID = 65535
@@ -93,10 +95,36 @@ def _subtract_strided_kernel(
         tl.store(Out_ptr + offs, res, mask=mask)
 
 
+def _subtract_integral(A, B, alpha, *, inplace=False):
+    # Do not convert integer operands/alpha through float32. Reuse the shared
+    # integer Triton sub provider. For mixed dtypes, multiply in the promoted
+    # integer dtype before any in-place narrowing.
+    from flag_gems import copy_, sub, sub_
+
+    dtype = torch.result_type(A, B)
+    # Ascend pointwise loads of noncontiguous byte operands cannot be used
+    # directly. Widen the narrow integer data before Triton arithmetic, then
+    # perform the integer narrowing on the final result, never in float.
+    compute_dtype = (
+        torch.int32 if dtype in (torch.uint8, torch.int8, torch.int16) else dtype
+    )
+    if compute_dtype == A.dtype and (
+        not isinstance(B, torch.Tensor) or compute_dtype == B.dtype
+    ):
+        return sub_(A, B, alpha=alpha) if inplace else sub(A, B, alpha=alpha)
+    other = B.to(compute_dtype) if isinstance(B, torch.Tensor) else B
+    result = sub(A.to(compute_dtype), other, alpha=alpha)
+    return copy_(A, result) if inplace else result.to(dtype)
+
+
 def subtract(A, B, *, alpha=1):
     logger.debug("GEMS_ASCEND SUBTRACT")
     if isinstance(alpha, torch.Tensor):
         alpha = alpha.item()
+    validate_alpha(A, B, alpha, subtract=True)
+    result_dtype = torch.result_type(A, B)
+    if not (result_dtype.is_floating_point or result_dtype.is_complex):
+        return _subtract_integral(A, B, alpha)
     alpha = float(alpha)
 
     out_dtype = torch.promote_types(A.dtype, B.dtype)

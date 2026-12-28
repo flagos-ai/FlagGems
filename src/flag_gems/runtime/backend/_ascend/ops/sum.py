@@ -21,10 +21,12 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.sum import _Sum, _sum_needs_autograd, _SumDim
 from flag_gems.ops.zeros import zero_
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import normalize_dims
 
 from .copy import copy_
 
@@ -127,6 +129,17 @@ def _cast_accum_dtype(inp, dtype):
 
 def sum(inp, *, dtype=None):
     logger.debug("GEMS_ASCEND SUM")
+    # A bool result needs per-element truth conversion and OR between tiles.
+    if dtype == torch.bool:
+        from flag_gems.ops.sum import sum as bool_sum
+
+        return bool_sum(inp, dtype=dtype)
+    if _sum_needs_autograd(inp, dtype):
+        return _Sum.apply(inp, dtype, _sum_impl)
+    return _sum_impl(inp, dtype=dtype)
+
+
+def _sum_impl(inp, *, dtype=None):
     dtype = _sum_dtype(inp, dtype)
     out = torch.empty([], dtype=dtype, device=inp.device)
     return _sum_into(inp, out, dtype)
@@ -134,6 +147,10 @@ def sum(inp, *, dtype=None):
 
 def sum_out(inp, *, dtype=None, out):
     logger.debug("GEMS_ASCEND SUM_OUT")
+    if dtype == torch.bool or (dtype is None and out.dtype == torch.bool):
+        from flag_gems.ops.sum import sum_out as bool_sum_out
+
+        return bool_sum_out(inp, dtype=dtype, out=out)
     return _sum_into(inp, out, _sum_dtype(inp, dtype, out))
 
 
@@ -283,9 +300,11 @@ def sum_dim_kernel(
 
 
 def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
+    if dim is not None and dim != [] and dim != ():
+        dim = normalize_dims(inp, dim)
     dtype = _sum_dtype(inp, dtype, out)
     inp = _cast_accum_dtype(inp, dtype)
-    if dim is None or dim == [] or dim == ():
+    if not dim:
         if out is not None:
             sum_out(inp, dtype=dtype, out=out)
             if keepdim:
@@ -297,8 +316,6 @@ def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
         return result
 
     shape = list(inp.shape)
-    dim = [dim] if isinstance(dim, int) else dim
-    dim = [d % inp.ndim for d in dim]
 
     # Handle both empty reductions and empty outputs before dividing by M/N
     # or launching a reduction. Both public dim entry points share this guard.
@@ -387,11 +404,24 @@ def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
 
 def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS_ASCEND SUM_DIM")
+    if dtype == torch.bool:
+        from flag_gems.ops.sum import sum_dim as bool_sum_dim
+
+        return bool_sum_dim(inp, dim, keepdim, dtype=dtype)
+    if _sum_needs_autograd(inp, dtype):
+        if inp.ndim == 0:
+            # The autograd wrapper does not forward scalar dimensions.
+            normalize_dims(inp, dim)
+        return _SumDim.apply(inp, dim, keepdim, dtype, sum_dim_comm)
     return sum_dim_comm(inp, dim, keepdim, dtype=dtype)
 
 
 def sum_dim_out(inp, dim=None, keepdim=False, *, dtype=None, out):
     logger.debug("GEMS_ASCEND SUM_DIM_OUT")
+    if dtype == torch.bool or (dtype is None and out.dtype == torch.bool):
+        from flag_gems.ops.sum import sum_dim_out as bool_sum_dim_out
+
+        return bool_sum_dim_out(inp, dim, keepdim, dtype=dtype, out=out)
     if not out.is_contiguous():
         # The reduction kernels write a contiguous result. Copy into the
         # caller's view without modifying the other elements of its storage.

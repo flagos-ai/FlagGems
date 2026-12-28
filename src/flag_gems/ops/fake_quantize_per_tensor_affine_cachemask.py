@@ -51,8 +51,8 @@ from flag_gems.utils import libentry
 logger = logging.getLogger(__name__)
 
 # XPU's unordered comparisons report NaN as in-range, so the reference's
-# non-finite handling (mask False, zero quantized value) has to be restored
-# explicitly on that backend; every other backend keeps the original path.
+# non-finite mask (False) has to be restored explicitly on that backend; every
+# other backend keeps the original path.
 _NONFINITE_FIX = runtime.device.vendor_name == "kunlunxin"
 
 _MAGIC_C = tl.constexpr(8388608.0)
@@ -190,9 +190,11 @@ def fake_quantize_per_tensor_affine_cachemask_kernel(
     qc = tl.minimum(tl.maximum(q, qmin), qmax)
     o = (qc - zp) * sf
     if NONFINITE_FIX:
+        # XPU's unordered comparisons report NaN as in-range; clear the mask
+        # for non-finite inputs.  The clamped output already matches the
+        # reference (nan/-inf -> quant_min, +inf -> quant_max).
         nf = (y != y) | (tl.abs(y) == float("inf"))
         inr = inr & ~nf
-        o = tl.where(nf, 0.0, o)
     tl.store(y_ptr + offs, o.to(y_ptr.dtype.element_ty), mask=act)
     tl.store(m_ptr + offs, inr, mask=act)
 
@@ -352,9 +354,11 @@ def _fq_strided_kernel(
     qc = tl.minimum(tl.maximum(q, qmin), qmax)
     o = (qc - zp) * sf
     if NONFINITE_FIX:
+        # XPU's unordered comparisons report NaN as in-range; clear the mask
+        # for non-finite inputs.  The clamped output already matches the
+        # reference (nan/-inf -> quant_min, +inf -> quant_max).
         nf = (y != y) | (tl.abs(y) == float("inf"))
         inr = inr & ~nf
-        o = tl.where(nf, 0.0, o)
     tl.store(y_ptr + yoff, o.to(y_ptr.dtype.element_ty), mask=act)
     tl.store(m_ptr + moff, inr, mask=act)
 
