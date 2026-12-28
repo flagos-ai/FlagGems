@@ -110,25 +110,12 @@ def bitonic_sortbykey_kernel(
 
 @triton.jit
 def radix_type_convert(k):
-    if tl.constexpr(k.dtype == tl.int8):
-        ik = k.to(tl.int8, bitcast=True)
-        mask = ((ik >> 7) & 0x1) != 0
-        o = tl.where(mask, ik & 0x7F, ik | 0x80)
-    elif tl.constexpr(k.dtype == tl.int16):
-        ik = k.to(tl.int16, bitcast=True)
-        mask = ((ik >> 15) & 0x1) != 0
-        o = tl.where(mask, ik & 0x7FFF, ik | 0x8000)
-    elif tl.constexpr(k.dtype == tl.int32):
-        ik = k.to(tl.int32, bitcast=True)
-        mask = ((ik >> 31) & 0x1) != 0
-        o = tl.where(mask, ik & 0x7FFFFFFF, ik | 0x80000000)
-    elif tl.constexpr(k.dtype == tl.int64):
-        ik = k.to(tl.int64, bitcast=True)
-        mask = ((ik >> 63) & 0x1) != 0
-        o = tl.where(mask, ik & 0x7FFFFFFFFFFFFFFF, ik | 0x8000000000000000)
-    else:
-        o = k
-    return o
+    if k.dtype.is_int_signed():
+        # Flip the sign bit with a mask representable in the signed key dtype.
+        # The radix passes then read the low bits of the transformed key.
+        SIGN_BIT: tl.constexpr = -(1 << (k.dtype.primitive_bitwidth - 1))
+        k = k ^ SIGN_BIT
+    return k
 
 
 @libentry()
@@ -194,10 +181,10 @@ def radix_sortbykey_scatter_kernel(
     bins: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    LOOKBACK_PARTIAL_MASK = 1 << 30
-    LOOKBACK_GLOBAL_MASK = 1 << 31
-    LOOKBACK_KIND_MASK = LOOKBACK_PARTIAL_MASK | LOOKBACK_GLOBAL_MASK
-    LOOKBACK_VALUE_MASK = ~LOOKBACK_KIND_MASK
+    LOOKBACK_PARTIAL_MASK: tl.constexpr = 1 << 30
+    # The lookback buffer stores signed int32 counters and flags.
+    LOOKBACK_GLOBAL_MASK: tl.constexpr = -(1 << 31)
+    LOOKBACK_VALUE_MASK: tl.constexpr = LOOKBACK_PARTIAL_MASK - 1
 
     pid0 = tl.program_id(0)
     portion_id_i64 = portion_id
