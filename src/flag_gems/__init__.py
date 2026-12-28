@@ -2436,10 +2436,31 @@ _FULL_CONFIG = (
     ("rsub.Tensor", rsub_tensor),
     ("scalar_tensor", scalar_tensor),
     ("scatter.reduce", scatter),
-    ("scatter.src", scatter),
+    (
+        "scatter.src",
+        scatter,
+        None,
+        (
+            (f"Autograd{backend_info.dispatch_key}",)
+            if scatter.__module__ == "flag_gems.ops.scatter"
+            or vendor_name == "ascend"
+            or scatter.__module__.endswith("gcu300.ops.scatter")
+            else ()
+        ),
+    ),
     ("scatter_.reduce", scatter_),
     ("scatter_.src", scatter_),
-    ("scatter_add", scatter_add),
+    (
+        "scatter_add",
+        scatter_add,
+        None,
+        (
+            (f"Autograd{backend_info.dispatch_key}",)
+            if scatter_add.__module__ == "flag_gems.ops.scatter_add"
+            or scatter_add.__module__.endswith("gcu300.ops.scatter_add")
+            else ()
+        ),
+    ),
     ("scatter_add_", scatter_add_),
     ("scatter_reduce.two", scatter_reduce),
     ("scatter_reduce.two_out", scatter_reduce_out),

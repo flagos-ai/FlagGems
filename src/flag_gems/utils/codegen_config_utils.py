@@ -156,7 +156,8 @@ CODEGEN_COFIGS = {
             tuple([_state.vendor_module.CORE_NUM, 1, 1]),
             32,
             False,
-            prefer_1d_tile=int(triton.__version__[0]) < 3,
+            # Ascend's 2-D masked loads can drop strided complex lanes (#12110).
+            prefer_1d_tile=True,
         )
         if _state.vendor_module.vendor_info.vendor_name == "ascend"
         else None
