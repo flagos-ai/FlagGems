@@ -37,6 +37,7 @@ import triton
 import triton.experimental.tle as tle
 import triton.language as tl
 
+from flag_gems.ops.bmm import bmm as _flag_bmm
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -587,34 +588,53 @@ def addbmm_backward(
     dtype, device = grad_output.dtype, grad_output.device
     if dtype == torch.float64:
         # Cube dot lowering has no fp64 support on 910B4.  Keep a clean
-        # device-side fallback with ATen GEMMs rather than emitting an invalid
+        # device-side fallback with the generic FlagGems GEMM rather than
+        # emitting an invalid
         # tl.dot(fp64) kernel.
         gb = grad_output * beta if need_bias else None
         g1 = (
             alpha
-            * torch.bmm(grad_output.unsqueeze(0).expand(B, -1, -1), batch2.transpose(1, 2))
-            if need_batch1 else None
+            * _flag_bmm(
+                grad_output.unsqueeze(0).expand(B, -1, -1), batch2.transpose(1, 2)
+            )
+            if need_batch1
+            else None
         )
         g2 = (
             alpha
-            * torch.bmm(batch1.transpose(1, 2), grad_output.unsqueeze(0).expand(B, -1, -1))
-            if need_batch2 else None
+            * _flag_bmm(
+                batch1.transpose(1, 2), grad_output.unsqueeze(0).expand(B, -1, -1)
+            )
+            if need_batch2
+            else None
         )
         return gb, g1, g2
     grad_bias = (
-        (torch.zeros((M, N), dtype=dtype, device=device) if M == 0 or N == 0
-         else torch.empty((M, N), dtype=dtype, device=device))
-        if need_bias else None
+        (
+            torch.zeros((M, N), dtype=dtype, device=device)
+            if M == 0 or N == 0
+            else torch.empty((M, N), dtype=dtype, device=device)
+        )
+        if need_bias
+        else None
     )
     grad_batch1 = (
-        (torch.zeros((B, M, K), dtype=dtype, device=device) if B == 0 or M == 0 or K == 0
-         else torch.empty((B, M, K), dtype=dtype, device=device))
-        if need_batch1 else None
+        (
+            torch.zeros((B, M, K), dtype=dtype, device=device)
+            if B == 0 or M == 0 or K == 0
+            else torch.empty((B, M, K), dtype=dtype, device=device)
+        )
+        if need_batch1
+        else None
     )
     grad_batch2 = (
-        (torch.zeros((B, K, N), dtype=dtype, device=device) if B == 0 or K == 0 or N == 0
-         else torch.empty((B, K, N), dtype=dtype, device=device))
-        if need_batch2 else None
+        (
+            torch.zeros((B, K, N), dtype=dtype, device=device)
+            if B == 0 or K == 0 or N == 0
+            else torch.empty((B, K, N), dtype=dtype, device=device)
+        )
+        if need_batch2
+        else None
     )
     if not (need_bias or need_batch1 or need_batch2):
         return grad_bias, grad_batch1, grad_batch2
@@ -633,16 +653,14 @@ def addbmm_backward(
         grad_output = grad_output.contiguous()
 
     b1_col = batch1.stride(1) == 1 and batch1.stride(2) != 1 and M > 1
-    if (
-        (batch1.stride(2) != 1 and not b1_col and K > 1)
-        or any(stride <= 0 for stride in batch1.stride())
+    if (batch1.stride(2) != 1 and not b1_col and K > 1) or any(
+        stride <= 0 for stride in batch1.stride()
     ):
         batch1, b1_col = batch1.contiguous(), False
 
     b2_col = batch2.stride(1) == 1 and batch2.stride(2) != 1 and K > 1
-    if (
-        (batch2.stride(2) != 1 and not b2_col and N > 1)
-        or any(stride <= 0 for stride in batch2.stride())
+    if (batch2.stride(2) != 1 and not b2_col and N > 1) or any(
+        stride <= 0 for stride in batch2.stride()
     ):
         batch2, b2_col = batch2.contiguous(), False
 
@@ -698,8 +716,7 @@ def addbmm_backward(
                 use_tle_l1 = False
             if use_tle_l1:
                 aligned = all(
-                    _strides_32byte_aligned(t)
-                    for t in (grad_output, batch1, batch2)
+                    _strides_32byte_aligned(t) for t in (grad_output, batch1, batch2)
                 )
                 # The shifted tail tile would overlap another core's store
                 # whenever the contraction does not fill both TLE tile sizes.
