@@ -24,7 +24,11 @@ from flag_gems.utils.triton_version_utils import _triton_version_at_least
 
 
 def default_heuristics_for_num_warps(tile_size):
-    if tile_size < 2048:
+    if tile_size <= 32:
+        return 1
+    elif tile_size <= 64:
+        return 2
+    elif tile_size < 2048:
         return 4
     elif tile_size < 4096:
         return 8
