@@ -37,9 +37,13 @@ tiles, and any reduction whose operand already came out of a reduction, so a
 of a global load, which this backend tiles correctly.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_N = 32
 _SMALL_N = 4
@@ -303,6 +307,7 @@ def _dispatch(A, out):
 
 
 def linalg_inv(A):
+    logger.debug("GEMS_KUNLUNXIN LINALG_INV")
     nd = A.dim()
     if nd < 2:
         raise RuntimeError(

@@ -35,5 +35,5 @@ def threshold_func(x, threshold, value):
 
 
 def threshold_(A, threshold, value):
-    logger.debug("GEMS_TSINGMICRO THRESHOLD_")
+    logger.debug("GEMS_TSINGMICRO_TX82 THRESHOLD_")
     return threshold_func(A, threshold, value, out0=A)

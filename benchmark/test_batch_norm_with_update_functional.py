@@ -16,6 +16,10 @@ import pytest
 import torch
 from _pytest.mark.structures import Mark, MarkDecorator
 
+# ``flag_gems.vendor_name`` gates the pytest marker workaround below, and the
+# registered entry point is bound through this import in the benchmark test.
+import flag_gems
+
 from . import base, consts
 
 # ``_batch_norm_with_update_functional`` starts with an underscore, and ``pytest.mark``
@@ -36,8 +40,6 @@ try:
         ),
     )
 except TypeError as mark_api_error:
-    import flag_gems
-
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
             "enflame GCU: pytest rejects Mark(..., _ispytest=True) in this "
@@ -92,9 +94,6 @@ def test__batch_norm_with_update_functional():
         torch_op=torch.ops.aten._batch_norm_with_update_functional,
         dtypes=consts.FLOAT_DTYPES,
     )
-    from flag_gems.ops._batch_norm_with_update_functional import (
-        _batch_norm_with_update_functional as gems_bn,
-    )
 
-    bench.set_gems(gems_bn)
+    bench.set_gems(flag_gems._batch_norm_with_update_functional)
     bench.run()

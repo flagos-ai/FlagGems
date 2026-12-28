@@ -115,9 +115,9 @@ def adaptive_avg_pool1d(input: torch.Tensor, output_size):
 
     The log tag carries the vendor prefix: the accuracy test resolves it from
     the module path (``gcu400.ops.adaptive_avg_pool1d``), and ``gcu400`` is a
-    known arch name, so ``GEMS`` alone does not match ``GEMS_ENFLAME``.
+    known arch name, so ``GEMS`` alone does not match ``GEMS_ENFLAME_GCU400``.
     """
-    logger.debug("GEMS_ENFLAME ADAPTIVE_AVG_POOL1D")
+    logger.debug("GEMS_ENFLAME_GCU400 ADAPTIVE_AVG_POOL1D")
 
     assert input.ndim == 3, f"adaptive_avg_pool1d expects 3D input, got {input.ndim}D"
     if isinstance(output_size, (list, tuple)):

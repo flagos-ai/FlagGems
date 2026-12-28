@@ -243,7 +243,14 @@ def _div_ss_kernel(o_ptr, a, b, n, BLOCK: tl.constexpr, F64: tl.constexpr):
 
 def _compute_dtype(a, b):
     dt = torch.result_type(a, b)
-    if not (dt.is_floating_point or dt.is_complex):
+    if not (dt.is_floating_point or dt.is_complex) or dt in (
+        torch.float8_e4m3fn,
+        torch.float8_e5m2,
+        torch.float8_e4m3fnuz,
+        torch.float8_e5m2fnuz,
+    ):
+        # ATen true_divide promotes integer, bool and float8 operands to the
+        # default floating dtype; float8 has no division opmath of its own.
         dt = torch.get_default_dtype()
     return dt
 
@@ -265,7 +272,8 @@ def _bcast_strides(shape, t, pad):
     st = [0] * _MAX_DIMS
     for k in range(t.dim()):
         d = off + k
-        if shape[d] != 1:
+        # Singleton input axes keep stride zero even when the output expands.
+        if t.shape[k] != 1:
             st[pad + d] = t.stride(k)
     return st
 
@@ -390,8 +398,25 @@ def _scalar_scalar(a, b, out):
     return out
 
 
+def _has_complex(a, b):
+    return (isinstance(a, torch.Tensor) and a.is_complex()) or (
+        isinstance(b, torch.Tensor) and b.is_complex()
+    )
+
+
 def true_divide(self, other, out=None):
     logger.debug("GEMS_HYGON TRUE_DIVIDE")
+    if _has_complex(self, other):
+        # Complex division needs the CROSS-kernel path (real/imag parts) and
+        # ATen zero-denominator semantics; the flat real specialisation below
+        # cannot represent complex pointers in Triton's signature.
+        from flag_gems.ops.div import true_divide as _generic_true_divide
+
+        if out is None:
+            return _generic_true_divide(self, other)
+        from flag_gems.ops.div import true_divide_out as _generic_true_divide_out
+
+        return _generic_true_divide_out(self, other, out)
     a = self
     if type(a) is torch.Tensor:
         if type(other) is torch.Tensor:

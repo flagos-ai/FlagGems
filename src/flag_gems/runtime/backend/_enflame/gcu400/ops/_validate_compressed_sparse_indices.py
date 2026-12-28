@@ -41,6 +41,6 @@ _dispatch_logger = logging.getLogger(
 def _validate_compressed_sparse_indices(
     is_crow, compressed_idx, plain_idx, cdim, dim, nnz
 ):
-    logger.debug("GEMS_ENFLAME _VALIDATE_COMPRESSED_SPARSE_INDICES")
+    logger.debug("GEMS_ENFLAME_GCU400 _VALIDATE_COMPRESSED_SPARSE_INDICES")
     _dispatch_logger.debug("GEMS _VALIDATE_COMPRESSED_SPARSE_INDICES")
     return _check_indices(is_crow, compressed_idx, plain_idx, cdim, dim, nnz)

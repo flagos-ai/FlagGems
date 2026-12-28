@@ -22,7 +22,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.libentry import libentry
 
-from .sort import radix_sort, sort_small_kernel
+from .sort import radix_sort
 
 logger = logging.getLogger(__name__)
 
@@ -35,10 +35,8 @@ _UNIQUE_CTA_FALLBACK = 2048
 _UNIQUE_INV_CTA_LIMIT = 32768
 _UNIQUE_INV_CTA_FALLBACK = 8192
 _UNIQUE_NUM_WARPS = 4
-_UNIQUE_SIMPLE_MAX_NUMEL = 8192
-_UNIQUE_FUSED_SORT_MAX_NUMEL = 2048
-_UNIQUE_FUSED_SORT_CAP = 16384
-_UNIQUE_FUSED_SORT_BITS = 2
+_UNIQUE_SIMPLE_MAX_NUMEL = 2048
+_UNIQUE_SORT_HOST_MAX_NUMEL = 2048
 _UNIQUE_RADIX_BITS = 4
 
 
@@ -360,7 +358,7 @@ def global_quick_unique_flat_kernel(
 def sorted_quick_unique_flat(
     sorted_data: torch.Tensor, return_counts: bool, nan_as_unique: bool = False
 ):
-    logger.debug("GEMS_ENFLAME SORTED_QUICK_UNIQUE_FLAT")
+    logger.debug("GEMS_ENFLAME_GCU400 SORTED_QUICK_UNIQUE_FLAT")
     num_tasks = sorted_data.numel()
     next_power_num_tasks = triton.next_power_of_2(num_tasks)
     tile_size = min(_quick_tile_cap(), next_power_num_tasks)
@@ -594,7 +592,7 @@ def sorted_indices_unique_flat(
     return_counts: bool,
     nan_as_unique: bool = False,
 ):
-    logger.debug("GEMS_ENFLAME SORTED_INDICES_UNIQUE_FLAT")
+    logger.debug("GEMS_ENFLAME_GCU400 SORTED_INDICES_UNIQUE_FLAT")
     num_tasks = sorted_data.numel()
     next_power_num_tasks = triton.next_power_of_2(num_tasks)
     # The inverse path scans every tile twice, so its tile wants to be small.
@@ -677,7 +675,7 @@ def simple_unique_flat(
     return_counts: bool,
     nan_as_unique: bool = False,
 ):
-    logger.debug("GEMS_ENFLAME SIMPLE_UNIQUE_FLAT")
+    logger.debug("GEMS_ENFLAME_GCU400 SIMPLE_UNIQUE_FLAT")
     num_tasks = sorted_data.numel()
     grid = (1, 1, 1)
 
@@ -728,48 +726,12 @@ def simple_unique_flat(
     return data_out[:out_size], inverse_indices, counts
 
 
-def _fused_sorted_flat(flat: torch.Tensor):
-    """Sort a small flat row with the single-CTA fused radix kernel.
-
-    The per-pass cost is dominated by the per-bin cumsum, so a 2-bit radix
-    (4 bins x 16 passes) beats the 4-bit scheme (16 bins x 8 passes) on this
-    single-CTA path.
-    """
-    n = flat.numel()
-    n_passes = triton.cdiv(flat.itemsize * 8, _UNIQUE_FUSED_SORT_BITS)
-    tile = triton.next_power_of_2(n)
-    src = torch.clone(flat)  # allow-torch-compute
-    indices = torch.arange(0, n, dtype=torch.int32, device=flat.device)
-    tmp_vals = torch.empty_like(flat)
-    tmp_idx = torch.empty_like(indices)
-    sorted_vals = torch.empty_like(flat)
-    sorted_idx = torch.empty_like(indices)
-    with torch_device_fn.device(flat.device):
-        sort_small_kernel[(1,)](
-            src,
-            indices,
-            tmp_vals,
-            tmp_idx,
-            sorted_vals,
-            sorted_idx,
-            1,
-            n,
-            n_passes,
-            _UNIQUE_FUSED_SORT_BITS,
-            False,
-            tile,
-        )
-    return sorted_vals, sorted_idx.to(torch.int64)
-
-
-def _sorted_flat(inp: torch.Tensor):
+def _sorted_flat(inp: torch.Tensor, with_indices: bool = True):
     """Return (sorted_values, sorted_indices) for a flat 1-D input."""
     flat = inp.ravel()
-    if flat.numel() <= _UNIQUE_FUSED_SORT_MAX_NUMEL:
+    if flat.numel() <= _UNIQUE_SORT_HOST_MAX_NUMEL:
         return torch.sort(flat)
-    if flat.numel() <= _UNIQUE_FUSED_SORT_CAP:
-        return _fused_sorted_flat(flat)
-    return radix_sort(flat, _UNIQUE_RADIX_BITS, False)
+    return radix_sort(flat, _UNIQUE_RADIX_BITS, False, with_indices)
 
 
 def _unique2(
@@ -778,7 +740,7 @@ def _unique2(
     return_inverse: bool = False,
     return_counts: bool = False,
 ):
-    logger.debug("GEMS_ENFLAME _UNIQUE2")
+    logger.debug("GEMS_ENFLAME_GCU400 _UNIQUE2")
     # Zero-size guard: the flat kernels build tile_size = next_power_of_2(numel)
     # and would launch tl.arange(0, 0) for an empty input. aten::_unique2 on an
     # empty tensor yields empty outputs, so short-circuit before touching Triton.
@@ -809,7 +771,7 @@ def _unique2(
             sorted_data, sorted_indices, return_counts, nan_as_unique=True
         )
     else:
-        sorted_data, _ = _sorted_flat(compute_inp)
+        sorted_data, _ = _sorted_flat(compute_inp, with_indices=False)
         data_out, inverse_indices, counts = sorted_quick_unique_flat(
             sorted_data, return_counts, nan_as_unique=True
         )
