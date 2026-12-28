@@ -264,7 +264,7 @@ def test_trapz_bool_complex_ordering():
     with pytest.raises(RuntimeError, match="bool input"):
         flag_gems.trapz(bool_inp, dx=1.0, dim=-1)
 
-    cplx_inp = torch.randn(2, 3, dtype=torch.complex64, device=flag_gems.device)
+    cplx_inp = utils.randn(2, 3, dtype=torch.complex64, device=flag_gems.device)
     with pytest.raises(RuntimeError, match="complex inputs are not supported"):
         flag_gems.trapz(cplx_inp, dx=1.0, dim=-1)
 

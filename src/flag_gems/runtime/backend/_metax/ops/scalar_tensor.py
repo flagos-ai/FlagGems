@@ -45,6 +45,7 @@ def _scalar_fill_f64_kernel(out_ptr, value: tl.constexpr):
 
 
 def scalar_tensor(s, *, dtype=None, layout=None, device=None, pin_memory=None):
+    logger.debug("GEMS_METAX SCALAR_TENSOR")
     if dtype is None:
         if isinstance(s, bool):
             dtype = torch.bool

@@ -12,35 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""NVIDIA native baseline for `sparse_sampled_addmm`.
+"""NVIDIA baseline for sparse_sampled_addmm (torch native).
 
-Mirrors benchmark/test_sparse_sampled_addmm.py (SparseSampledAddmmBenchmark, a
-BlasBenchmark subclass):
-    op_name  = "sparse_sampled_addmm"
-    torch_op = _torch_sampled_addmm (the module-local reference below)
-    dtypes   = consts.FLOAT_DTYPES
-    shapes   = yaml:sparse_sampled_addmm (benchmark/core_shapes.yaml),
-               shape_desc "B, M, N, K"
-
-The class's get_input_iter passes b_column_major=False and set_more_shapes
-returns [], so the grid is the twelve yaml shapes.
-
-`_torch_sampled_addmm` has three branches. The dense-recompute fallback applies
-only where the native kernel is missing (not NVIDIA/metax/hygon), so on NVIDIA
-the reference is torch.sparse.sampled_addmm -- directly for fp32, and through
-an fp32 upcast of the CSR values and both dense operands for fp16/bf16, since
-the native kernel has no low-precision path. Both NVIDIA branches are
-reproduced here.
-
-CAUTION on the low-precision rows: the upcast runs inside the timed region, so
-fp16/bf16 speedups read as "kernel vs upcast-aten" and only the fp32 row is
-like-for-like. See Q&A.md.
-
-The sparse operand is a CSR tensor at 90% sparsity whose dense values have
-their exact zeros replaced by 1.0 first, so the stored pattern is exactly the
-mask. The `_dense_twin` / `_dense_mask` / `_dense_flat_idx` attributes the
-benchmark attaches are only read by the non-NVIDIA fallback and are not
-needed here.
+Self-contained module; depends only on torch. ``native()`` returns the torch
+implementation used as the NVIDIA baseline: ``torch.sparse.sampled_addmm`` on
+fp32/fp64, with the same fp32 upcast the benchmark applies for fp16/bf16
+(torch has no Half/BFloat16 kernel). Shapes, dtypes and the sparsity are copied
+from ``benchmark/test_sparse_sampled_addmm.py`` and
+``benchmark/core_shapes.yaml``.
 """
 
 import torch
@@ -48,18 +27,22 @@ import torch
 OP_NAME = "sparse_sampled_addmm"
 DTYPES = [torch.float16, torch.float32, torch.bfloat16]
 IS_INPLACE = False
-NATIVE_UNAVAILABLE_REASON = (
-    "torch.sparse.sampled_addmm is unavailable on this torch build"
-)
 
-# yaml:sparse_sampled_addmm -- shape_desc "B, M, N, K"
-_SHAPES = [
+# benchmark/core_shapes.yaml::BlasBenchmark (B, M, N, K), plus the op-specific
+# `sparse_sampled_addmm` section. The benchmark's op_name is
+# "sparse_sampled_addmm", so set_shapes selects the op-specific section instead
+# of the BlasBenchmark parent fallback.
+_CASES = [
+    (2, 384, 384, 384),
+    (2, 4096, 4096, 4096),
+    (16, 1024, 1024, 1024),
+    (16, 2048, 2048, 2048),
+    (16, 4096, 4096, 4096),
     (2, 128, 128, 128),
     (4, 256, 256, 256),
     (8, 512, 512, 512),
     (16, 512, 512, 512),
     (4, 1024, 1024, 1024),
-    (16, 1024, 1024, 1024),
     (8, 2048, 2048, 64),
     (2, 2048, 2048, 128),
     (4, 4096, 4096, 128),
@@ -67,60 +50,30 @@ _SHAPES = [
     (2, 4096, 1024, 512),
     (2, 1024, 1000, 384),
 ]
-
 _SPARSITY = 0.9
-_ALPHA = 1.0
-_BETA = 1.0
 
 
-def _resolve(path):
-    """Walk a dotted attribute path from the torch root; None when absent.
-
-    torch.ops.aten.<name>.<overload> raises for an operator this build does not
-    carry, so the lookup is guarded.
-    """
-    obj = torch
-    try:
-        for part in path.split(".")[1:]:
-            obj = getattr(obj, part)
-    except (AttributeError, RuntimeError):
-        return None
-    return obj
-
-
-def _make_sparse_input(shape, dtype, device, sparsity=_SPARSITY):
-    """benchmark::_make_sparse_input -- CSR whose pattern is exactly the mask."""
-    m, n = shape[-2:]
-    dense = torch.randn(shape, dtype=dtype, device=device)
+def _make_sparse_input(b, m, n, dtype, device):
+    # Mirrors benchmark/test_sparse_sampled_addmm.py::_make_sparse_input.
+    dense = torch.randn((b, m, n), dtype=dtype, device=device)
     dense = torch.where(dense == 0, 1.0, dense)
-    mask = torch.rand((m, n), device=device) > sparsity
-    mask = mask.expand(shape)
+    mask = torch.rand((m, n), device=device) > _SPARSITY
+    mask = mask.expand(b, m, n)
     dense = (dense * mask).contiguous()
-    if torch.device(device).type == "cuda":
-        return dense.to_sparse_csr()
-    csr_cpu = dense.cpu().to_sparse_csr()
-    return torch.sparse_csr_tensor(
-        csr_cpu.crow_indices().to(device),
-        csr_cpu.col_indices().to(device),
-        csr_cpu.values().to(device),
-        size=csr_cpu.shape,
-        dtype=csr_cpu.dtype,
-        device=device,
-    )
+    return dense.to_sparse_csr()
 
 
-def _torch_sampled_addmm(inp, mat1, mat2, *, alpha=_ALPHA, beta=_BETA, out=None):
-    """benchmark::_torch_sampled_addmm, NVIDIA branches only."""
+def _sampled_addmm(input, mat1, mat2, *, alpha=1.0, beta=1.0, out=None):
     if mat1.dtype not in (torch.float16, torch.bfloat16):
         return torch.sparse.sampled_addmm(
-            inp, mat1, mat2, alpha=alpha, beta=beta, out=out
+            input, mat1, mat2, alpha=alpha, beta=beta, out=out
         )
     input32 = torch.sparse_csr_tensor(
-        inp.crow_indices(),
-        inp.col_indices(),
-        inp.values().to(torch.float32),
-        size=inp.shape,
-        device=inp.device,
+        input.crow_indices(),
+        input.col_indices(),
+        input.values().to(torch.float32),
+        size=input.shape,
+        device=input.device,
     )
     result = torch.sparse.sampled_addmm(
         input32,
@@ -143,45 +96,35 @@ def _torch_sampled_addmm(inp, mat1, mat2, *, alpha=_ALPHA, beta=_BETA, out=None)
 
 
 def native():
-    if _resolve("torch.sparse.sampled_addmm") is None:
-        return None
-    return _torch_sampled_addmm
+    return _sampled_addmm
 
 
 def grid():
-    return [{"b": b, "m": m, "n": n, "k": k} for b, m, n, k in _SHAPES]
+    return [{"shape": case} for case in _CASES]
 
 
 def build_inputs(binding, dtype, device):
-    b, m, n, k = binding["b"], binding["m"], binding["n"], binding["k"]
-    mat1 = torch.randn([b, m, k], dtype=dtype, device=device)
-    mat2 = torch.randn([b, k, n], dtype=dtype, device=device)
-    sparse_input = _make_sparse_input([b, m, n], dtype, device, _SPARSITY)
+    b, m, n, k = binding["shape"]
+    mat1 = torch.randn((b, m, k), dtype=dtype, device=device)
+    mat2 = torch.randn((b, k, n), dtype=dtype, device=device)
+    sparse_input = _make_sparse_input(b, m, n, dtype, device)
     return (sparse_input, mat1, mat2), {}
 
 
 def key_shape(binding):
-    return f"b{binding['b']}_m{binding['m']}" f"_n{binding['n']}_k{binding['k']}"
+    return "x".join(str(dim) for dim in binding["shape"])
 
 
 def config(binding, dtype):
-    b, m, n, k = binding["b"], binding["m"], binding["n"], binding["k"]
-    dt = str(dtype)
-    sparse = {
-        "shape": [b, m, n],
-        "dtype": dt,
-        "layout": "torch.sparse_csr",
-        "sparsity": _SPARSITY,
-    }
+    b, m, n, k = binding["shape"]
     return {
         "inputs": {
-            "args": [
-                dict(sparse),
-                {"shape": [b, m, k], "dtype": dt},
-                {"shape": [b, k, n], "dtype": dt},
-            ],
-            "kwargs": {},
+            "input": {"shape": [b, m, n], "dtype": str(dtype)},
+            "mat1": {"shape": [b, m, k], "dtype": str(dtype)},
+            "mat2": {"shape": [b, k, n], "dtype": str(dtype)},
         },
-        "outputs": {"out": dict(sparse)},
-        "dims": {"B": b, "M": m, "N": n, "K": k, "sparsity": _SPARSITY},
+        "outputs": {
+            "out": {"shape": [b, m, n], "dtype": str(dtype)},
+        },
+        "dims": {"b": b, "m": m, "n": n, "k": k, "sparsity": _SPARSITY},
     }

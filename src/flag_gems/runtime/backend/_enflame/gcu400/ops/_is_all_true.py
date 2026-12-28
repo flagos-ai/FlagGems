@@ -87,7 +87,7 @@ def _is_all_true_stage2(mid, out, mid_size, BLOCK_MID: tl.constexpr):
 
 
 def _is_all_true(inp):
-    logger.debug("GEMS_ENFLAME _IS_ALL_TRUE")
+    logger.debug("GEMS_ENFLAME_GCU400 _IS_ALL_TRUE")
     assert inp.dtype == torch.bool, "Input tensor must be of type bool"
 
     n_elements = inp.numel()

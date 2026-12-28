@@ -154,7 +154,7 @@ def exponential_kernel(
 
 
 def exponential(x, lambd: float = 1.0, *, generator=None):
-    logger.debug("GEMS_ENFLAME EXPONENTIAL")
+    logger.debug("GEMS_ENFLAME_GCU400 EXPONENTIAL")
 
     dtype = x.dtype
     device = x.device

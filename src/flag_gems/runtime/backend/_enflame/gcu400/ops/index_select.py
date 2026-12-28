@@ -75,10 +75,13 @@ def index_select_contiguous_kernel(
     inner,
     index_len,
     total_p,
+    index_shift,
     BLOCK_I: tl.constexpr,
     BLOCK_J: tl.constexpr,
     GRID_X: tl.constexpr,
     OUTER_ONE: tl.constexpr,
+    FAST: tl.constexpr,
+    INDEX_POW2: tl.constexpr,
 ):
     # Do contiguous access directly in the input's original layout, replacing dim_compress's whole-tensor move:
     # for a fixed (o, j), the inner dimension is one contiguous segment, handled by a single contiguous load/store.
@@ -104,35 +107,86 @@ def index_select_contiguous_kernel(
         i_offs = bi * BLOCK_I + tl.arange(0, BLOCK_I)
         i_mask = i_offs < inner
         if BLOCK_J == 1:
-            for p in range(pid_x, total_p, GRID_X):
-                if OUTER_ONE:
-                    # With dim == 0, outer is always 1 and p is j, so integer division / modulo is avoided
-                    o = 0
-                    j = p
-                else:
-                    o = p // index_len
-                    j = p % index_len
-                idx = tl.load(index + j).to(tl.int32)
-                in_off = (o * N + idx) * inner + i_offs
-                out_off = p * inner + i_offs
-                val = tl.load(inp + in_off, mask=i_mask, other=0)
-                tl.store(out + out_off, val, mask=i_mask)
+            if OUTER_ONE and BLOCK_I >= 1024 and BLOCK_I <= 4096:
+                # Four rows in flight hide the per-row index-load + DMA start latency; kept to a
+                # medium tile so the per-program working set stays register-resident.
+                for p0 in range(pid_x * 4, total_p, GRID_X * 4):
+                    p1 = p0 + 1
+                    p2 = p0 + 2
+                    p3 = p0 + 3
+                    m1 = p1 < total_p
+                    m2 = p2 < total_p
+                    m3 = p3 < total_p
+                    idx0 = tl.load(index + p0).to(tl.int32)
+                    idx1 = tl.load(index + p1, mask=m1, other=0).to(tl.int32)
+                    idx2 = tl.load(index + p2, mask=m2, other=0).to(tl.int32)
+                    idx3 = tl.load(index + p3, mask=m3, other=0).to(tl.int32)
+                    v0 = tl.load(inp + idx0 * inner + i_offs, mask=i_mask, other=0)
+                    v1 = tl.load(inp + idx1 * inner + i_offs, mask=i_mask & m1, other=0)
+                    v2 = tl.load(inp + idx2 * inner + i_offs, mask=i_mask & m2, other=0)
+                    v3 = tl.load(inp + idx3 * inner + i_offs, mask=i_mask & m3, other=0)
+                    tl.store(out + p0 * inner + i_offs, v0, mask=i_mask)
+                    tl.store(out + p1 * inner + i_offs, v1, mask=i_mask & m1)
+                    tl.store(out + p2 * inner + i_offs, v2, mask=i_mask & m2)
+                    tl.store(out + p3 * inner + i_offs, v3, mask=i_mask & m3)
+            else:
+                for p in range(pid_x, total_p, GRID_X):
+                    if OUTER_ONE:
+                        # With dim == 0, outer is always 1 and p is j, so integer division / modulo is avoided
+                        o = 0
+                        j = p
+                    else:
+                        if INDEX_POW2:
+                            o = p >> index_shift
+                            j = p & (index_len - 1)
+                        else:
+                            o = p // index_len
+                            j = p % index_len
+                    idx = tl.load(index + j).to(tl.int32)
+                    in_off = (o * N + idx) * inner + i_offs
+                    out_off = p * inner + i_offs
+                    val = tl.load(inp + in_off, mask=i_mask, other=0)
+                    tl.store(out + out_off, val, mask=i_mask)
         else:
-            for base_p in range(pid_x, tl.cdiv(total_p, BLOCK_J), GRID_X):
-                p = base_p * BLOCK_J + tl.arange(0, BLOCK_J)
-                p_mask = p < total_p
-                if OUTER_ONE:
-                    o = p * 0
-                    j = p
-                else:
-                    o = p // index_len
-                    j = p % index_len
-                idx = tl.load(index + j, mask=p_mask, other=0).to(tl.int32)
-                in_off = (o * N + idx)[:, None] * inner + i_offs[None, :]
-                out_off = p[:, None] * inner + i_offs[None, :]
-                tile_mask = p_mask[:, None] & i_mask[None, :]
-                val = tl.load(inp + in_off, mask=tile_mask, other=0)
-                tl.store(out + out_off, val, mask=tile_mask)
+            if FAST:
+                # Exact-divisible tile: the predicate masks only add a per-lane check on every load/store.
+                for base_p in range(pid_x, total_p // BLOCK_J, GRID_X):
+                    p = base_p * BLOCK_J + tl.arange(0, BLOCK_J)
+                    if OUTER_ONE:
+                        idx = tl.load(index + p).to(tl.int32)
+                        in_off = idx[:, None] * inner + i_offs[None, :]
+                    else:
+                        if INDEX_POW2:
+                            o = p >> index_shift
+                            j = p & (index_len - 1)
+                        else:
+                            o = p // index_len
+                            j = p % index_len
+                        idx = tl.load(index + j).to(tl.int32)
+                        in_off = (o * N + idx)[:, None] * inner + i_offs[None, :]
+                    out_off = p[:, None] * inner + i_offs[None, :]
+                    val = tl.load(inp + in_off)
+                    tl.store(out + out_off, val)
+            else:
+                for base_p in range(pid_x, tl.cdiv(total_p, BLOCK_J), GRID_X):
+                    p = base_p * BLOCK_J + tl.arange(0, BLOCK_J)
+                    p_mask = p < total_p
+                    if OUTER_ONE:
+                        o = p * 0
+                        j = p
+                    else:
+                        if INDEX_POW2:
+                            o = p >> index_shift
+                            j = p & (index_len - 1)
+                        else:
+                            o = p // index_len
+                            j = p % index_len
+                    idx = tl.load(index + j, mask=p_mask, other=0).to(tl.int32)
+                    in_off = (o * N + idx)[:, None] * inner + i_offs[None, :]
+                    out_off = p[:, None] * inner + i_offs[None, :]
+                    tile_mask = p_mask[:, None] & i_mask[None, :]
+                    val = tl.load(inp + in_off, mask=tile_mask, other=0)
+                    tl.store(out + out_off, val, mask=tile_mask)
 
 
 def make_contiguous_with_correct_stride(tensor):
@@ -145,7 +199,7 @@ def make_contiguous_with_correct_stride(tensor):
 
 
 def index_select(inp, dim, index):
-    logger.debug("GEMS_ENFLAME INDEX_SELECT")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_SELECT")
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     assert index.ndim <= 1, "Index should have dimension 1 or 0"
     # Do not write `assert (... for i in index)`: creating the generator already iterates index,
@@ -155,9 +209,17 @@ def index_select(inp, dim, index):
 
     if index.ndim == 0:
         index = index.unsqueeze(0)
+    # The kernels read the index with unit-stride offsets; materialise a strided view first.
+    index = index.contiguous()
     dim = dim % inp.ndim
     inp_shape = list(inp.shape)
     index_len = index.numel()
+
+    if index_len == 0 or (inp.numel() == 0 and inp_shape[dim] > 0):
+        out_shape = list(inp_shape)
+        out_shape[dim] = index_len
+        return torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
+
     N = inp_shape[dim]
 
     inner = 1
@@ -169,7 +231,7 @@ def index_select(inp, dim, index):
     # When dim is not the last dimension and the contiguous block after dim is large enough, access the original layout
     # contiguously, avoiding dim_compress's permute().contiguous() whole-tensor copy and the output-side
     # permute().contiguous() copy (two O(numel) moves are the main bottleneck).
-    if dim != inp.ndim - 1 and inner >= 16 and index_len > 0:
+    if dim != inp.ndim - 1 and inner > 1 and index_len > 0:
         out_shape = list(inp_shape)
         out_shape[dim] = index_len
         out = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
@@ -186,22 +248,26 @@ def index_select(inp, dim, index):
         #   (4096x4096,  idx 409) fp16: B1024        34.3us -> B4096/nw2/gx48   8.9us (native  7.8us, 0.88x)
         # Small/medium inner keeps the previous shape (block == whole row, gx=48, 2 warps) and measures unchanged.
         block_i = min(triton.next_power_of_2(inner), 65536)
-        # Rows per program: only a short row (<= 512 B at fp16) gains from grouping, and only when
-        # there are enough rows to amortize the grouped index load.
-        if block_i <= 256 and total_p >= 256:
-            block_j = min(8, max(1, triton.next_power_of_2(total_p)))
+        # Group short rows: cap the [BLOCK_J, BLOCK_I] tile at 8192 elements and 1024 rows.
+        if block_i <= 256 and total_p >= 32:
+            cap_j = max(16, min(1024, 8192 // block_i))
+            block_j = min(cap_j, max(16, triton.next_power_of_2(total_p // 16)))
         else:
             block_j = 1
         grid_x = min(triton.cdiv(total_p, block_j), MAX_GRID_DIM)
-        if block_i <= 4096:
+        grid_y = min(triton.cdiv(inner, block_i), GCU_MAX_GRID_Y)
+        if block_j > 1:
+            warps = 1
+        elif block_i <= 4096:
             warps = 2
         elif block_i <= 32768:
             warps = 4
         else:
-            warps = 8
-        index_select_contiguous_kernel[
-            (grid_x, min(triton.cdiv(inner, block_i), GCU_MAX_GRID_Y))
-        ](
+            warps = 2
+        fast = block_j > 1 and inner == block_i and total_p % block_j == 0
+        index_shift = index_len.bit_length() - 1
+        index_pow2 = (index_len & (index_len - 1)) == 0
+        index_select_contiguous_kernel[(grid_x, grid_y)](
             inp,
             out,
             index,
@@ -209,10 +275,13 @@ def index_select(inp, dim, index):
             inner,
             index_len,
             total_p,
+            index_shift,
             block_i,
             block_j,
             grid_x,
             outer == 1,
+            fast,
+            index_pow2,
             num_warps=warps,
         )
         return out

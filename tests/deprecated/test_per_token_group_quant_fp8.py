@@ -66,6 +66,11 @@ def test_per_token_group_quant_fp8(num_tokens, d, dtype, group_size, seed, scale
         # reference formula itself is unchanged and stays independent of the
         # kernel under test.
         ref_x = ref_x.cpu()
+    elif flag_gems.vendor_name == "iluvatar" and ref_x.device.type != "cpu":
+        # Iluvatar's device log2/exp2 pair is approximate for the ue8m0
+        # reference (returns 2**k * (1 - eps)); compute the same torch
+        # reference on the CPU so it stays exact.
+        ref_x = ref_x.cpu()
 
     ref_out, ref_scale = native_per_token_group_quant_fp8(
         ref_x, group_size, scale_ue8m0=scale_ue8m0

@@ -29,9 +29,13 @@ built: a host->device copy from pageable memory costs a blocking stream sync
 here, which is far more expensive than the launch it would save.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # dtype plumbing
@@ -497,6 +501,7 @@ def _launch_strided(t, n, acc, in_tl, is_complex):
 
 
 def foreach_sigmoid_(self):
+    logger.debug("GEMS_METAX FOREACH_SIGMOID_")
     if not isinstance(self, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")
     if len(self) == 0:

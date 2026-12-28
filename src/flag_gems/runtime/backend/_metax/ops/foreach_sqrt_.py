@@ -39,9 +39,13 @@ complex dtypes are handled through the interleaved real/imag layout, tensors
 whose elements alias one location are rejected, and the call returns ``None``.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:  # vendor launch wrapper used by JITFunction.run on this build
     from triton.runtime.jit import DistributedRtContext as _DistributedRtContext
@@ -812,6 +816,7 @@ def _switch_needed(index):
 
 
 def foreach_sqrt_(self):
+    logger.debug("GEMS_METAX FOREACH_SQRT_")
     tensors = self
     if not isinstance(tensors, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")

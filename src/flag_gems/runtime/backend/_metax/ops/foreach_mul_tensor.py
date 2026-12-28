@@ -17,9 +17,13 @@
 out_k = self_k * other  (elementwise, freshly allocated, same shape/dtype as self_k)
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_DIMS = 8
 _MAX_FUSED = 8
@@ -227,6 +231,7 @@ def _scalar_arg(other, device):
 
 
 def foreach_mul_tensor(self, other):
+    logger.debug("GEMS_METAX FOREACH_MUL_TENSOR")
     tensors = self
     if isinstance(other, torch.Tensor) and other.numel() != 1:
         raise RuntimeError(

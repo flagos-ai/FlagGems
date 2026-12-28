@@ -110,7 +110,10 @@ def _ssb_copy(
         grow = row if SAME_ROW else tl.zeros([BLOCK], tl.int64)
         src = tl.where(mask, grow * grow_stride + goff, 0)
 
-    val = tl.load(grad_ptr + src, mask=mask)
+    # Explicit float padding: without it Triton materialises an implicit int32
+    # ``other`` vector for the masked lanes, which cannot be cast to an fp8
+    # element type on Iluvatar.
+    val = tl.load(grad_ptr + src, mask=mask, other=0.0)
     tl.store(out_ptr + offs, val.to(out_ptr.dtype.element_ty), mask=mask)
 
 
@@ -161,7 +164,8 @@ def _ssb_gather(
     grow = tl.maximum(grow, 0)
 
     src = tl.where(mask, grow * grow_stride + goff, 0)
-    val = tl.load(grad_ptr + src, mask=mask)
+    # Explicit float padding: see the note in _ssb_copy.
+    val = tl.load(grad_ptr + src, mask=mask, other=0.0)
     tl.store(out_ptr + offs, val.to(out_ptr.dtype.element_ty), mask=mask)
 
 

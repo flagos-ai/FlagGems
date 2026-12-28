@@ -42,10 +42,14 @@ Strategy
   ~1e-7 relative, far inside the float64 comparison tolerance.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice as _ld
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _ITERS = 4
@@ -718,6 +722,7 @@ def _tensor_plan(t):
 
 
 def foreach_norm_scalar(self, ord=2, dtype=None):
+    logger.debug("GEMS_METAX FOREACH_NORM_SCALAR")
     if isinstance(self, torch.Tensor):
         tensors = [self]
     else:

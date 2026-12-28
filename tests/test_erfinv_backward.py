@@ -18,7 +18,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.erfinv_backward import ErfinvFunction
 
 from . import accuracy_utils as utils
 
@@ -103,7 +102,7 @@ def test_erfinv_backward_autograd(dtype):
         .uniform_(-0.99, 0.99)
         .to(dtype)
     ).requires_grad_()
-    out = ErfinvFunction.apply(inp)
+    out = flag_gems.ErfinvFunction.apply(inp)
     assert out.requires_grad and out.grad_fn is not None
 
     grad_output = torch.randn_like(out)
@@ -231,7 +230,7 @@ def test_erfinv_backward_dispatch():
         # untouched elsewhere.
         flag_gems.only_enable(lib=lib, include=["erfinv"])
         inp = x.clone().requires_grad_(True)
-        out = ErfinvFunction.apply(inp)
+        out = flag_gems.ErfinvFunction.apply(inp)
         (res_grad,) = torch.autograd.grad(out, (inp,), (grad_output,))
     finally:
         lib._destroy()

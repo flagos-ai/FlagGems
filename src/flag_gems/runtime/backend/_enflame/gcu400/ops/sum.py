@@ -26,6 +26,7 @@ Multiple dims are first compressed by dim_compress into the (M, N) K == 1 case.
 
 import builtins
 import logging
+import math
 
 import torch
 import triton
@@ -563,9 +564,128 @@ def _normalize_dtype(inp, dtype):
     return inp, dtype
 
 
-def sum(inp, *, dtype=None):
-    logger.debug("GEMS_ENFLAME SUM")
+def _normalize_sum_dims(inp, dim):
+    """Validate and normalize sum dims exactly like the common implementation."""
+    if dim is None or (isinstance(dim, (tuple, list)) and len(dim) == 0):
+        return list(range(inp.ndim))
+    dims = [dim] if isinstance(dim, int) else list(dim)
+    if any(not isinstance(d, int) for d in dims):
+        raise TypeError("sum() expects an integer or a list of integers for dim")
+    if inp.ndim == 0:
+        if any(d not in (0, -1) for d in dims):
+            raise IndexError("Dimension out of range for a scalar tensor")
+        return []
+    if len(set(dims)) != len(dims):
+        raise RuntimeError(f"dim {dims[0]} appears multiple times in the list of dims")
+    normalized = []
+    for d in dims:
+        if d < -inp.ndim or d >= inp.ndim:
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of "
+                f"[{-inp.ndim}, {inp.ndim - 1}], but got {d})"
+            )
+        normalized.append(d % inp.ndim)
+    return normalized
 
+
+@libentry()
+@triton.jit(do_not_specialize=["size"])
+def _sum_backward_kernel(
+    grad,
+    out,
+    size,
+    SHAPE: tl.constexpr,
+    STRIDE: tl.constexpr,
+    INNER_SIZE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    step = tl.num_programs(0)
+    num_tile = (size + BLOCK - 1) // BLOCK
+    for tile_id in tl.range(pid, num_tile, step):
+        offsets = tile_id * BLOCK + tl.arange(0, BLOCK)
+        mask = offsets < size
+        src_offset = tl.full((BLOCK,), 0, tl.int64)
+        for i in tl.static_range(len(SHAPE)):
+            src_offset += ((offsets // INNER_SIZE[i]) % SHAPE[i]) * STRIDE[i]
+        value = tl.load(grad + src_offset, mask=mask, other=0)
+        tl.store(out + offsets, value.to(out.dtype.element_ty), mask=mask)
+
+
+def _grad_view_strides(input_shape, keep_shape):
+    """Strides of the broadcast grad view: keep_shape contiguous strides with 0 on broadcast axes."""
+    nd = len(input_shape)
+    strides = [0] * nd
+    acc = 1
+    for i in range(nd - 1, -1, -1):
+        strides[i] = acc
+        acc *= keep_shape[i]
+    return tuple(
+        0 if keep_shape[i] == 1 and input_shape[i] != 1 else strides[i]
+        for i in range(nd)
+    )
+
+
+def _sum_input_grad(ctx, grad_output):
+    if grad_output.dtype == ctx.input_dtype and grad_output.is_contiguous():
+        # Same dtype: broadcast view like native aten, so no elementwise kernel runs.
+        return grad_output.as_strided(ctx.input_shape, ctx.grad_strides)
+    expanded = grad_output.reshape(ctx.keep_shape).expand(ctx.input_shape)
+    if grad_output.dtype == ctx.input_dtype:
+        return expanded
+    grad = torch.empty(
+        ctx.input_shape, dtype=ctx.input_dtype, device=grad_output.device
+    )
+    size = ctx.input_shape.numel()
+    if size:
+        block = 256
+        grid = _min(MAX_GRID, triton.cdiv(size, block))
+        with torch_device_fn.device(grad.device):
+            _sum_backward_kernel[(grid,)](
+                expanded,
+                grad,
+                size,
+                tuple(ctx.input_shape),
+                tuple(expanded.stride()),
+                tuple(
+                    math.prod(ctx.input_shape[i + 1 :])
+                    for i in range(len(ctx.input_shape))
+                ),
+                BLOCK=block,
+            )
+    return grad
+
+
+class _Sum(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dtype):
+        ctx.input_shape = inp.shape
+        ctx.input_dtype = inp.dtype
+        ctx.keep_shape = [1] * inp.ndim
+        ctx.grad_strides = _grad_view_strides(ctx.input_shape, ctx.keep_shape)
+        return _sum_impl(inp, dtype=dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return _sum_input_grad(ctx, grad_output), None
+
+
+class _SumDim(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim, dtype):
+        dims = _normalize_sum_dims(inp, dim)
+        ctx.input_shape = inp.shape
+        ctx.input_dtype = inp.dtype
+        ctx.keep_shape = [1 if d in dims else size for d, size in enumerate(inp.shape)]
+        ctx.grad_strides = _grad_view_strides(ctx.input_shape, ctx.keep_shape)
+        return _sum_dim_impl(inp, dim, keepdim, dtype, None)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return _sum_input_grad(ctx, grad_output), None, None, None
+
+
+def _sum_impl(inp, *, dtype=None):
     inp, out_dtype = _normalize_dtype(inp, dtype)
     inp = inp.contiguous()
     n_elem = inp.numel()
@@ -579,8 +699,18 @@ def sum(inp, *, dtype=None):
     return out
 
 
+def sum(inp, *, dtype=None):
+    logger.debug("GEMS_ENFLAME_GCU400 SUM")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _Sum.apply(inp, dtype)
+    return _sum_impl(inp, dtype=dtype)
+
+
+sum.attaches_autograd = True
+
+
 def sum_out(inp, *, dtype=None, out):
-    logger.debug("GEMS_ENFLAME SUM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SUM_OUT")
 
     inp, _ = _normalize_dtype(inp, dtype)
     inp = inp.contiguous()
@@ -613,14 +743,25 @@ def _empty_out_shape(shape, dim, keepdim):
 def _sum_dim_impl(inp, dim, keepdim, dtype, out):
     """Unified implementation of single-dimension / multi-dimension sum, semantics consistent with the common
     implementation."""
-    if dim is None or (isinstance(dim, (list, tuple)) and len(dim) == 0):
+    inp, dtype = _normalize_dtype(inp, dtype)
+    dims = _normalize_sum_dims(inp, dim)
+    if inp.numel() == 0:
+        out_shape = _empty_out_shape(list(inp.shape), dims, keepdim)
+        if out is None:
+            return torch.zeros(out_shape, dtype=dtype, device=inp.device)
+        out.resize_(out_shape)
+        out.zero_()
+        return out
+
+    if (
+        dim is None
+        or (isinstance(dim, (list, tuple)) and len(dim) == 0)
+        or len(dims) == 0
+    ):
         result = _sum_dim_global(inp, keepdim, dtype, out)
         return result
 
     shape = list(inp.shape)
-    ndim = inp.ndim
-    dims = [d % ndim for d in dim]
-
     if len(dims) == 1:
         # Single dim: (M, N, K) 3D expansion, K is the element count after the reduced dimension.
         reduce_dim = dims[0]
@@ -667,31 +808,22 @@ def _sum_dim_impl(inp, dim, keepdim, dtype, out):
 def _sum_dim_global(inp, keepdim, dtype, out):
     """dim=None or dim=[]: degenerates to global sum."""
     if out is None:
-        result = sum(inp, dtype=dtype)
+        result = _sum_impl(inp, dtype=dtype)
         return result.reshape([1] * inp.ndim) if keepdim else result
     out.resize_([1] * inp.ndim if keepdim else [])
     return sum_out(inp, dtype=dtype, out=out)
 
 
 def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
-    logger.debug("GEMS_ENFLAME SUM_DIM")
-
-    inp, dtype = _normalize_dtype(inp, dtype)
-    if inp.numel() == 0:
-        return torch.zeros(
-            _empty_out_shape(list(inp.shape), dim, keepdim),
-            dtype=dtype,
-            device=inp.device,
-        )
+    logger.debug("GEMS_ENFLAME_GCU400 SUM_DIM")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _SumDim.apply(inp, dim, keepdim, dtype)
     return _sum_dim_impl(inp, dim, keepdim, dtype, None)
 
 
-def sum_dim_out(inp, dim=None, keepdim=False, *, dtype=None, out):
-    logger.debug("GEMS_ENFLAME SUM_DIM_OUT")
+sum_dim.attaches_autograd = True
 
-    inp, dtype = _normalize_dtype(inp, dtype)
-    if inp.numel() == 0:
-        out.resize_(_empty_out_shape(list(inp.shape), dim, keepdim))
-        out.zero_()
-        return out
+
+def sum_dim_out(inp, dim=None, keepdim=False, *, dtype=None, out):
+    logger.debug("GEMS_ENFLAME_GCU400 SUM_DIM_OUT")
     return _sum_dim_impl(inp, dim, keepdim, dtype, out)
