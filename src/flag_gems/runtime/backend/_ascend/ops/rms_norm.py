@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.rms_norm import rms_norm as default_rms_norm
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend.tensorview import (
     HAS_TENSORVIEW,
@@ -28,6 +29,11 @@ from flag_gems.runtime.backend._ascend.tensorview import (
 )
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+    rms_norm_parameters,
+)
 
 from .sum import sum_dim
 
@@ -58,6 +64,8 @@ def rms_norm_kernel(
     N,  # number of columns in X
     eps,  # epsilon to avoid division by zero
     BLOCK_SIZE: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr = True,
+    ROUND_BEFORE_WEIGHT: tl.constexpr = True,
 ):
     # The grid is capped at MAX_CORE_DIM, so each program handles several rows.
     for row in range(ext.program_id(0), M, ext.num_programs(0)):
@@ -77,8 +85,12 @@ def rms_norm_kernel(
             cols = off + tl.arange(0, BLOCK_SIZE)
             mask = cols < N
             x = tl.load(x_row + cols, mask, other=0.0).to(tl.float32)
-            w = tl.load(W + cols, mask, other=0.0)
-            y = (x * rrms).to(Y.dtype.element_ty) * w
+            y = x * rrms
+            if HAS_WEIGHT:
+                w = tl.load(W + cols, mask, other=0.0)
+                if ROUND_BEFORE_WEIGHT:
+                    y = y.to(Y.dtype.element_ty)
+                y = y * w
             tl.store(y_row + cols * y_stride_c, y, mask=mask)
 
         tl.store(INV_RMS + row, rrms)
@@ -100,6 +112,7 @@ def rms_norm_grad_dx_kernel(
     N,  # number of columns in X
     eps,  # epsilon to avoid division by zero
     BLOCK_SIZE: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr = True,
 ):
     # The grid is capped at MAX_CORE_DIM, so each program handles several rows.
     for row in range(ext.program_id(0), M, ext.num_programs(0)):
@@ -115,8 +128,9 @@ def rms_norm_grad_dx_kernel(
             mask = cols < N
             x = tl.load(x_row + cols, mask, other=0.0).to(tl.float32)
             dy = tl.load(dy_row + cols, mask, other=0.0).to(tl.float32)
-            w = tl.load(W + cols, mask, other=0.0).to(tl.float32)
-            dy = dy * w
+            if HAS_WEIGHT:
+                w = tl.load(W + cols, mask, other=0.0).to(tl.float32)
+                dy = dy * w
             normalized_buf = x * inv_rms
             row_sum_stats += tl.sum(normalized_buf * dy)
 
@@ -125,12 +139,59 @@ def rms_norm_grad_dx_kernel(
             mask = cols < N
             x = tl.load(x_row + cols, mask, other=0.0).to(tl.float32)
             dy = tl.load(dy_row + cols, mask, other=0.0).to(tl.float32)
-            w = tl.load(W + cols, mask, other=0.0).to(tl.float32)
-            dy = dy * w
+            if HAS_WEIGHT:
+                w = tl.load(W + cols, mask, other=0.0).to(tl.float32)
+                dy = dy * w
             normalized_buf = x * inv_rms
             norm_val = normalized_buf / N
             dx = (dy - norm_val * row_sum_stats) * inv_rms
             tl.store(dx_row + cols * dx_stride_c, dx, mask=mask)
+
+
+def _fused_rms_norm_forward_bounded(y, inv_rms, x, weight, M, N, eps):
+    # The native RMS implementation already walks row tiles and caps coreDim.
+    # The fused ATen operator multiplies weight in FP32 before the final cast,
+    # while standalone RMS preserves its pre-weight cast.
+    with torch_device_fn.device(x.device):
+        rms_norm_kernel[min(M, MAX_CORE_DIM),](
+            y,
+            inv_rms,
+            x,
+            x if weight is None else weight,
+            N,
+            1,
+            N,
+            1,
+            M,
+            N,
+            eps,
+            4096,
+            HAS_WEIGHT=weight is not None,
+            ROUND_BEFORE_WEIGHT=False,
+        )
+    return y, inv_rms
+
+
+def _fused_rms_norm_dx_bounded(dx, grad, rstd, x, weight, M, N, eps):
+    # Four live FP32 vectors plus reduction temporaries need a smaller tile.
+    with torch_device_fn.device(x.device):
+        rms_norm_grad_dx_kernel[min(M, MAX_CORE_DIM),](
+            x,
+            grad,
+            rstd,
+            dx,
+            x if weight is None else weight,
+            N,
+            1,
+            N,
+            1,
+            M,
+            N,
+            eps,
+            2048,
+            HAS_WEIGHT=weight is not None,
+        )
+    return dx
 
 
 @libentry()
@@ -246,7 +307,9 @@ if HAS_TENSORVIEW:
         # a row count above MAX_CORE_DIM * BLOCK_M overflows coreDim -- the same
         # failure the capped generic launch exists to avoid.
         num_blocks = tl.cdiv(num_rows, BLOCK_M)
-        for row_block in range(tl.program_id(0), num_blocks, tl.num_programs(0)):
+        for row_block in range(
+            tl.program_id(0).to(tl.int64), num_blocks, tl.num_programs(0)
+        ):
             rows = row_block * BLOCK_M + tl.arange(0, BLOCK_M)
             tile = tile_load(
                 x_view, index=(row_block, 0), dst_space=tle_exp.language.dsa.ascend.UB
@@ -329,8 +392,13 @@ class RmsNorm(torch.autograd.Function):
         return dx, None, dw, None
 
 
-def rms_norm(x, normalized_shape, weight, eps=1e-5):
+def rms_norm(x, normalized_shape, weight=None, eps=None):
     logger.debug("GEMS_ASCEND RMS_NORM")
+    if x.numel() == 0:
+        return default_rms_norm(x, normalized_shape, weight, eps)
+    normalized_shape, weight, eps = rms_norm_parameters(
+        x, normalized_shape, weight, eps
+    )
     return RmsNorm.apply(x, normalized_shape, weight, eps)
 
 
@@ -346,8 +414,8 @@ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
 
-    x = x.contiguous()
-    weight = weight.contiguous()
+    x = resolve_norm_operand(x).contiguous()
+    weight = resolve_norm_operand(weight).contiguous()
     y = torch.empty_like(x)
     inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
     if M == 0 or N == 0:
@@ -389,9 +457,10 @@ def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
 
-    x = x.contiguous()
-    dy = dy.contiguous()
-    weight = weight.contiguous()
+    inv_rms = dense_norm_operand(inv_rms)
+    x = resolve_norm_operand(x).contiguous()
+    dy = resolve_norm_operand(dy).contiguous()
+    weight = resolve_norm_operand(weight).contiguous()
     dx = torch.empty_like(x)
     if M == 0 or N == 0:
         return dx, torch.zeros_like(weight)

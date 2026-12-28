@@ -50,11 +50,17 @@ def test__batch_norm_impl_index(shape, dtype, affine):
     ref_running_var = utils.to_reference(running_var, True)
 
     if REFERENCE_ON_CPU and ref_inp.device.type != "cpu":
-        ref_inp = ref_inp.cpu()
-        ref_weight = ref_weight.cpu() if ref_weight is not None else None
-        ref_bias = ref_bias.cpu() if ref_bias is not None else None
-        ref_running_mean = ref_running_mean.cpu()
-        ref_running_var = ref_running_var.cpu()
+        # Device references on these backends disagree with PyTorch's CPU
+        # semantics: Ascend reports the variance in the save_var slot instead
+        # of invstd, and XPU's native _batch_norm_impl_index updates running_var
+        # with the biased variance, while ATen's CPU/CUDA contract and the
+        # FlagGems vendor kernel use the unbiased estimate (count / (count - 1)).
+        # Evaluate the reference on CPU in fp64, as the --ref cpu lane does.
+        ref_inp = inp.cpu().to(torch.float64)
+        ref_weight = weight.cpu().to(torch.float64) if affine else None
+        ref_bias = bias.cpu().to(torch.float64) if affine else None
+        ref_running_mean = running_mean.cpu().to(torch.float64)
+        ref_running_var = running_var.cpu().to(torch.float64)
 
     (
         ref_out,
