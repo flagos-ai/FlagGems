@@ -416,6 +416,8 @@ _FULL_CONFIG = (
         "_fake_quantize_per_tensor_affine_cachemask_tensor_qparams",
         _fake_quantize_per_tensor_affine_cachemask_tensor_qparams,
     ),
+    ("_fft_c2r", _fft_c2r),
+    ("_fft_r2c", _fft_r2c),
     ("_fill_mem_eff_dropout_mask_", _fill_mem_eff_dropout_mask_),
     ("_flash_attention_backward", flash_attention_backward),
     ("_flash_attention_forward", _flash_attention_forward),
@@ -1430,17 +1432,7 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("asin_", asin_),
-    (
-        ("asinh", asinh, None, (f"Autograd{backend_info.dispatch_key}",))
-        if vendor_name == "nvidia"
-        else ("asinh", asinh)
-    ),
     ("asinh.out", asinh_out),
-    (
-        ("asinh_", asinh_, None, (f"Autograd{backend_info.dispatch_key}",))
-        if vendor_name == "nvidia"
-        else ("asinh_", asinh_)
-    ),
     ("atan", atan, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("atan2", atan2, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("atan2.out", atan2_out),
@@ -1478,24 +1470,6 @@ _FULL_CONFIG = (
             if bernoulli.__module__ == "flag_gems.ops.bernoulli"
             else ()
         ),
-    ),
-    *(
-        (
-            (
-                "bernoulli_.float",
-                bernoulli_,
-                None,
-                (f"Autograd{backend_info.dispatch_key}",),
-            ),
-            (
-                "bernoulli_.Tensor",
-                bernoulli_,
-                None,
-                (f"Autograd{backend_info.dispatch_key}",),
-            ),
-        )
-        if bernoulli_.__module__ == "flag_gems.ops.bernoulli_"
-        else (("bernoulli_.float", bernoulli_),)
     ),
     ("bilinear", bilinear),
     ("binary_cross_entropy", binary_cross_entropy),
@@ -1787,7 +1761,6 @@ _FULL_CONFIG = (
     ),
     ("copysign_.Tensor", copysign_),
     ("corrcoef", corrcoef),
-    *_cos_config,
     ("cos_", cos_),
     # Autograd fallthrough: the CoshFunction wrapper owns the differentiable
     # path. Without it the device-key override drops ATen's autograd formula
@@ -2905,7 +2878,6 @@ _FULL_CONFIG = (
     ),
     ("put.out", put_out),
     ("put_", put_),
-    *_quantile_config,
     ("quantize_per_channel", quantize_per_channel),
     ("quantize_per_channel.out", quantize_per_channel_out),
     ("quantize_per_tensor", quantize_per_tensor),

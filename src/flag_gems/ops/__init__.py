@@ -979,6 +979,8 @@ from flag_gems.ops.feature_alpha_dropout import feature_alpha_dropout
 from flag_gems.ops.feature_alpha_dropout_ import feature_alpha_dropout_
 from flag_gems.ops.feature_dropout import feature_dropout, feature_dropout_
 from flag_gems.ops.fft import fft  # noqa: F401
+from flag_gems.ops._fft_c2r import _fft_c2r
+from flag_gems.ops._fft_r2c import _fft_r2c
 from flag_gems.ops.fft_c2r_backward import fft_c2r_backward
 from flag_gems.ops.fft_ifftshift import fft_ifftshift
 from flag_gems.ops.fft_irfftn import fft_irfftn
@@ -2133,6 +2135,8 @@ __all__ = [
     "_fake_quantize_learnable_per_tensor_affine",
     "_fake_quantize_learnable_per_tensor_affine_backward",
     "_fake_quantize_per_tensor_affine_cachemask_tensor_qparams",
+    "_fft_c2r",
+    "_fft_r2c",
     "_fill_mem_eff_dropout_mask_",
     "_flash_attention_forward",
     "_foreach_abs",
