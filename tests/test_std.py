@@ -286,10 +286,18 @@ def test_std_complex_view_backward(conjugate, negative):
     parts = torch.view_as_real(data).to(flag_gems.device)
     inp = torch.view_as_complex(parts).requires_grad_()
     ref_view = host.conj() if conjugate else host
-    view = inp.conj() if conjugate else inp
+    view = inp
     if negative:
         ref_view = -ref_view
-        view = view._neg_view()
+        # Keep a real-valued NegViewBackward on XPU and a complex lazy
+        # view at the operator boundary. Both VJPs still reach the input.
+        if flag_gems.vendor_name == "kunlunxin":
+            view = torch.view_as_complex(torch.view_as_real(inp)._neg_view())
+        else:
+            view = inp._neg_view()
+        assert view.is_neg()
+    if conjugate:
+        view = view.conj()
     expected = torch.std(ref_view, dim=-1, correction=0)
     actual = flag_gems.std(view, dim=-1, correction=0)
     assert type(actual.grad_fn).__name__ == "_StdBackward"
