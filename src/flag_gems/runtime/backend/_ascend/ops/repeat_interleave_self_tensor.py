@@ -106,6 +106,28 @@ def _block_stride(shape, strides, lo, hi):
     return groups[0][1] if groups else 0
 
 
+def _kernel_layout(inp, flat, shape, d, A, B):
+    """The tensor the kernels read and the strides they take through it.
+
+    A flattened input (``dim is None``) is read as one row. A layout the kernels cannot read
+    raises.
+    """
+    src = (inp.view(-1) if inp.is_contiguous() else inp.reshape(-1)) if flat else inp
+    strides = src.stride()
+    sa = _block_stride(shape, strides, 0, d)
+    sb = _block_stride(shape, strides, d + 1, len(shape))
+    si = int(strides[d])
+    if sa is None:
+        if A != 1:
+            raise RuntimeError("repeat_interleave: unsupported non-contiguous layout")
+        sa = 0
+    if sb is None:
+        if B != 1:
+            raise RuntimeError("repeat_interleave: unsupported non-contiguous layout")
+        sb = 1
+    return src, sa, sb, si
+
+
 # ---------------------------------------------------------------- kernels
 
 
@@ -239,14 +261,12 @@ def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
     logger.debug("GEMS_ASCEND REPEAT_INTERLEAVE_SELF_TENSOR")
     # ``repeat_interleave`` is a fallthrough op at the Negative and Conjugate
     # dispatch keys of ATen, so a view with such a bit reaches these kernels as
-    # its storage; materialise the values it stands for (#12721).
-    if inp.is_neg() or inp.is_conj():
-        inp = materialise_lazy_view(inp)
-
+    # its storage. The values it stands for are materialised once an empty
+    # output is ruled out, before a kernel reads them (#12721).
+    lazy_view = inp.is_neg() or inp.is_conj()
     ndim = inp.dim()
     if dim is None:
-        src = inp.view(-1) if inp.is_contiguous() else inp.reshape(-1)
-        shape, strides, d = src.shape, src.stride(), 0
+        shape, d = (inp.numel(),), 0
     else:
         d = int(dim)
         if d < 0:
@@ -256,7 +276,7 @@ def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
                 "Dimension out of range (expected to be in range of "
                 "[{}, {}], but got {})".format(-ndim, ndim - 1, dim)
             )
-        src, shape, strides = inp, inp.shape, inp.stride()
+        shape, d = inp.shape, d
 
     N = int(shape[d])
     A = 1
@@ -266,17 +286,8 @@ def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
     for k in range(d + 1, len(shape)):
         B *= int(shape[k])
 
-    sa = _block_stride(shape, strides, 0, d)
-    sb = _block_stride(shape, strides, d + 1, len(shape))
-    si = int(strides[d])
-    if sa is None:
-        if A != 1:
-            raise RuntimeError("repeat_interleave: unsupported non-contiguous layout")
-        sa = 0
-    if sb is None:
-        if B != 1:
-            raise RuntimeError("repeat_interleave: unsupported non-contiguous layout")
-        sb = 1
+    if not lazy_view:
+        src, sa, sb, si = _kernel_layout(inp, dim is None, shape, d, A, B)
 
     # ---- repeat specification
     uniform = False
@@ -322,6 +333,11 @@ def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
     out = torch.empty(out_shape, dtype=inp.dtype, device=dev)
     if out.numel() == 0:
         return out
+
+    if lazy_view:
+        # The layout is read again: the materialised tensor may be laid out differently.
+        inp = materialise_lazy_view(inp)
+        src, sa, sb, si = _kernel_layout(inp, dim is None, shape, d, A, B)
 
     nvc = _num_vectorcore()
     itemsize = inp.element_size()

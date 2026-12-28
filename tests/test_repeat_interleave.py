@@ -199,6 +199,28 @@ def test_repeat_interleave_self_tensor_negative_view(shape, dim, dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
 
+@pytest.mark.repeat_interleave_self_tensor
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issues #3861: some ops hang in op tests",
+)
+def test_repeat_interleave_self_tensor_zero_repeats_of_an_expanded_negative_view(dtype):
+    """An expanded negative view whose repeats are all zero answers an empty result."""
+    base = torch.randn(1, dtype=dtype, device=flag_gems.device)
+    view = torch._neg_view(base).expand(4, 1 << 14)
+    repeats = torch.zeros((1 << 14,), dtype=torch.int64, device=flag_gems.device)
+    ref_base = utils.to_reference(base)
+    ref_repeats = utils.to_reference(repeats)
+
+    ref_out = torch.repeat_interleave(
+        _negated(ref_base).expand(4, 1 << 14), ref_repeats, -1
+    )
+    res_out = flag_gems.repeat_interleave_self_tensor(view, repeats, -1)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
 @pytest.mark.repeat_interleave_self_int
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro",
