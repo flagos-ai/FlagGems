@@ -42,6 +42,14 @@ def test_accuracy_not_equal_(shape, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES + utils.FP8_DTYPES)
 def test_accuracy_not_equal__low_precision(shape, dtype):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and dtype in utils.FP8_DTYPES
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "enflame GCU device-side aten::ne_.Tensor returns TOPSATEN_STATUS_NOT_SUPPORT for fp8"
+        )
     # In-place not_equal keeps the self tensor's dtype; the 0/1 result is
     # stored back through a float32 relay for fp8 self tensors, so compare
     # after casting the reference back to the self dtype.
@@ -88,6 +96,14 @@ def test_accuracy_not_equal_scalar_(shape, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES + utils.FP8_DTYPES)
 def test_accuracy_not_equal_scalar__low_precision(shape, dtype):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and dtype in utils.FP8_DTYPES
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "enflame GCU device-side aten::ne_.Scalar returns TOPSATEN_STATUS_NOT_SUPPORT for fp8"
+        )
     if dtype == torch.uint8:
         inp = torch.randint(1, 10, shape, dtype=dtype, device=flag_gems.device)
     else:

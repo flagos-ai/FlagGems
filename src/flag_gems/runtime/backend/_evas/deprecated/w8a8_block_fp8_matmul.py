@@ -4,7 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ..utils.double_die import is_double_die_enabled
+from ..utils.double_die import is_double_die_enabled, is_stream_capturing
 from ..utils.readonly_data import prepare_shared_readonly, preserve_readonly_contiguous
 
 logger = logging.getLogger(__name__)
@@ -118,8 +118,15 @@ def w8a8_block_fp8_matmul(A, B, As, Bs, block_size, output_dtype=torch.bfloat16)
     assert all(t.device == A.device for t in (B, As, Bs))
     As = preserve_readonly_contiguous(As)
     shape = (*A.shape[:-1], N)
-    if is_double_die_enabled():
-        single_owner = A.shape[0] == 1
+    M = A.numel() // K
+    bm = 16 if M <= 32 else 32
+    bn = 128 if (block_n >= 128 and block_n % 128 == 0 and N >= 128) else 64
+    scalar_bs = bn <= block_n and block_n % bn == 0
+    grid_m = triton.cdiv(M, bm)
+    grid_n = triton.cdiv(N, bn)
+    dual = is_double_die_enabled()
+    single_owner = A.shape[0] == 1
+    if dual:
         C = torch.ops.lpu.empty_with_format(
             shape,
             dtype=output_dtype,
@@ -131,12 +138,26 @@ def w8a8_block_fp8_matmul(A, B, As, Bs, block_size, output_dtype=torch.bfloat16)
         C = torch.empty(shape, dtype=output_dtype, device=A.device)
     if C.numel() == 0:
         return C
-    M = A.numel() // K
-    bm = 16 if M <= 32 else 64
-    bn = 128 if (block_n >= 128 and block_n % 128 == 0 and N >= 128) else 64
-    scalar_bs = bn <= block_n and block_n % bn == 0
-    grid_m = triton.cdiv(M, bm)
-    grid_n = triton.cdiv(N, bn)
+    # During LPUGraph capture with grid_m == 1 (M <= 16) and split_dim=0 output,
+    # both dies span all M rows along N; writing directly to a split_dim=0 root
+    # would emit 2*M per-row slice writeback copies (3 graph nodes each). Stage
+    # through a die-0 complete buffer borrowed cross-die (1 kernel node) and
+    # publish into the split_dim=0 output with one contiguous copy (2 nodes) so
+    # callers retain split_dim=0 placement for downstream non-contiguous views.
+    stage_capture_output = (
+        dual and not single_owner and grid_m == 1 and is_stream_capturing(A.device)
+    )
+    C_out = (
+        torch.ops.lpu.empty_with_format(
+            shape,
+            dtype=output_dtype,
+            device=A.device,
+            split_dim=None,
+            die_affinity=0,
+        )
+        if stage_capture_output
+        else C
+    )
     if grid_m == 1 and grid_n == 1:
         B = prepare_shared_readonly(B, name="B")
         Bs = prepare_shared_readonly(Bs, name="Bs")
@@ -147,7 +168,7 @@ def w8a8_block_fp8_matmul(A, B, As, Bs, block_size, output_dtype=torch.bfloat16)
     _matmul_kernel[grid](
         A,
         B,
-        C,
+        C_out,
         As,
         Bs,
         M,
@@ -157,8 +178,8 @@ def w8a8_block_fp8_matmul(A, B, As, Bs, block_size, output_dtype=torch.bfloat16)
         A.stride(-1),
         B.stride(1),
         B.stride(0),
-        C.stride(-2),
-        C.stride(-1),
+        C_out.stride(-2),
+        C_out.stride(-1),
         As.stride(-2),
         As.stride(-1),
         Bs.stride(1),
@@ -172,4 +193,6 @@ def w8a8_block_fp8_matmul(A, B, As, Bs, block_size, output_dtype=torch.bfloat16)
         num_warps=1,
         num_stages=1,
     )
+    if stage_capture_output:
+        C.copy_(C_out)
     return C
