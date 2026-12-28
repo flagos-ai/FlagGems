@@ -55,12 +55,10 @@ _NATIVE_SPARSE_GRAD = {
     (torch.float64, "csr"),
 }
 
-# The enflame backend has no native gradient authority for `SparseCsr<gcu>`,
-# and the Kunlunxin stack's native sparse path fails `cusparseCreate` (the XPU
-# stack has no CUDA cuSPARSE), so only the float64-reference cases cover the
-# mathematics on those vendors.
+# The enflame backend has no native gradient authority for `SparseCsr<gcu>`, so
+# only the float64-reference case covers the mathematics there.
 _NATIVE_SPARSE_GRAD_SUPPORTED = (
-    set() if flag_gems.vendor_name in ("enflame", "kunlunxin") else _NATIVE_SPARSE_GRAD
+    set() if flag_gems.vendor_name == "enflame" else _NATIVE_SPARSE_GRAD
 )
 
 # Bias broadcast forms exercised explicitly; ``mat2`` is always the second
@@ -192,13 +190,20 @@ def test_sparse_addmm_backward(M, N, K, layout, sparsity, beta, alpha, dtype):
 
 
 @pytest.mark.sparse_addmm_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin",
+    reason=(
+        "native sparse autograd reference is unavailable on Kunlunxin; "
+        "the float64-reference cases cover the math"
+    ),
+)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_sparse_addmm_backward_matches_native_autograd(dtype):
     """Native CSR/COO gradients are the authority for the supported dtypes."""
     if not _NATIVE_SPARSE_GRAD_SUPPORTED:
         pytest.skip(
-            f"{flag_gems.vendor_name} native sparse autograd is unavailable; "
-            "the float64-reference cases cover the math"
+            "GEMS_ENFLAME native sparse autograd is unavailable for the "
+            "SparseCsr<gcu> key; the float64 reference cases cover the math"
         )
     device = flag_gems.device
     M, N, K = 32, 24, 16
