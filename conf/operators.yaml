@@ -5266,6 +5266,7 @@ ops:
   stages:
   - stable: '2.0'
   - removed: '3.0'
+  - stable: '5.6'
 - id: cross_out
   description: A variant of `cross` that allows the output to be assigned to `out`.
   for:
