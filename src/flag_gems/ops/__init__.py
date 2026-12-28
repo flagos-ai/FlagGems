@@ -443,6 +443,9 @@ from flag_gems.ops._sparse_mm_reduce_impl_backward import (
 )
 from flag_gems.ops._sparse_semi_structured_addmm import _sparse_semi_structured_addmm
 from flag_gems.ops._sparse_semi_structured_apply import _sparse_semi_structured_apply
+from flag_gems.ops._sparse_semi_structured_apply import (
+    _sparse_semi_structured_apply as sparse_semi_structured_apply,
+)
 from flag_gems.ops._sparse_semi_structured_apply_dense import (
     _sparse_semi_structured_apply_dense,
 )
@@ -3760,6 +3763,7 @@ __all__ = [
     "sparse_resize_and_clear_",
     "sparse_sampled_addmm",
     "sparse_sampled_addmm_out",
+    "sparse_semi_structured_apply",
     "sparse_sparse_matmul_backward",
     "spdiags",
     "special_airy_ai",
