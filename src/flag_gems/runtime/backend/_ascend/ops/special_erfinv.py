@@ -86,7 +86,11 @@ def _erfinv_kernel(
 
 def special_erfinv(x):
     logger.debug("GEMS_ASCEND SPECIAL_ERFINV")
-    out = torch.empty_like(x)
+    # ATen INT_TO_FLOAT promotion: integral inputs promote to the default
+    # float dtype; writing back into the input dtype would truncate
+    # erfinv(1)=inf into a garbage integer.
+    out_dtype = torch.float32 if not x.is_floating_point() else x.dtype
+    out = torch.empty(x.shape, dtype=out_dtype, device=x.device)
     n = x.numel()
     BLOCK_SIZE = 16384 if n >= 16384 else 1024
     grid = (triton.cdiv(n, BLOCK_SIZE),)
