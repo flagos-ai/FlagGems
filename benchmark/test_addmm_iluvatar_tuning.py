@@ -13,31 +13,13 @@
 # limitations under the License.
 
 import importlib
+import os
 import time
 
 import pytest
 import torch
 
 import flag_gems
-
-
-class _EmptyConfigCache:
-    """Minimal ConfigCache stand-in: always miss, never write."""
-
-    def __contains__(self, key):
-        return False
-
-    def get(self, key):
-        return None
-
-    def set(self, key, config):
-        pass
-
-    def __getitem__(self, key):
-        raise KeyError
-
-    def __setitem__(self, key, config):
-        pass
 
 
 def _bench(fn, warmup=10, repeat=50):
@@ -64,62 +46,45 @@ def test_addmm_iluvatar_tuning_benchmark(M):
     from flag_gems.runtime.backend._iluvatar.ops.addmm import addmm_kernel
 
     entry_mod = importlib.import_module("flag_gems.utils.libentry")
+    top_k = int(os.environ.get("FLAGGEMS_TOPK", "64"))
+    tuner = addmm_kernel.fn
     N = K = 4096
     dtype = torch.float16
     torch.manual_seed(0)
 
-    device = flag_gems.runtime.torch_device_fn.current_device()
+    recorded = {}
     orig_select = entry_mod.LibTuner._select_and_launch
-    orig_cache_binding = getattr(addmm_kernel, "_cache_binding", False)
-    results = {}
+
+    def wrapped(self, *args, _recorded=recorded, _orig=orig_select, **kwargs):
+        res = _orig(self, *args, **kwargs)
+        best = getattr(self, "best_config", None)
+        if best is not None:
+            _recorded["best"] = best
+        return res
+
+    entry_mod.LibTuner._select_and_launch = wrapped
+    if hasattr(tuner, "configs_top_k"):
+        tuner.configs_top_k = top_k
 
     try:
-        for top_k in (15, 64):
-            recorded = {}
+        mat1 = torch.randn((M, K), dtype=dtype, device=flag_gems.device)
+        mat2 = torch.randn((K, N), dtype=dtype, device=flag_gems.device)
+        bias = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
 
-            def wrapped(self, *args, _recorded=recorded, _orig=orig_select, **kwargs):
-                res = _orig(self, *args, **kwargs)
-                best = getattr(self, "best_config", None)
-                if best is not None:
-                    _recorded["best"] = best
-                return res
+        t0 = time.perf_counter()
+        out = flag_gems.addmm(bias, mat1, mat2)
+        torch.cuda.synchronize()
+        cold_ms = (time.perf_counter() - t0) * 1000.0
 
-            entry_mod.LibTuner._select_and_launch = wrapped
+        ref = torch.addmm(bias, mat1, mat2)
+        torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
 
-            tuner = addmm_kernel.fn
-            tuner.cache = _EmptyConfigCache()
-            tuner.cache_results = False
-            if hasattr(tuner, "configs_top_k"):
-                tuner.configs_top_k = top_k
-            addmm_kernel._cache_binding = False
-            for c in addmm_kernel.kernel_cache:
-                c.clear()
-            if hasattr(addmm_kernel, "_launch_plans"):
-                addmm_kernel._launch_plans.clear()
-            addmm_kernel._cpu_cache.clear()
-
-            mat1 = torch.randn((M, K), dtype=dtype, device=flag_gems.device)
-            mat2 = torch.randn((K, N), dtype=dtype, device=flag_gems.device)
-            bias = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
-
-            t0 = time.perf_counter()
-            out = flag_gems.addmm(bias, mat1, mat2)
-            torch.cuda.synchronize()
-            cold_ms = (time.perf_counter() - t0) * 1000.0
-
-            ref = torch.addmm(bias, mat1, mat2)
-            torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
-
-            steady_ms = _bench(lambda: flag_gems.addmm(bias, mat1, mat2))
-            best = recorded.get("best")
-            cfg = best.kwargs if best is not None else None
-            results[top_k] = (steady_ms, cold_ms, cfg)
-    finally:
-        entry_mod.LibTuner._select_and_launch = orig_select
-        addmm_kernel._cache_binding = orig_cache_binding
-
-    for top_k, (steady_ms, cold_ms, cfg) in results.items():
+        steady_ms = _bench(lambda: flag_gems.addmm(bias, mat1, mat2))
+        best = recorded.get("best")
+        cfg = best.kwargs if best is not None else None
         print(
             f"addmm M={M} N={N} K={K} dtype={dtype} top_k={top_k} "
             f"steady={steady_ms:.4f}ms cold={cold_ms:.4f}ms cfg={cfg}"
         )
+    finally:
+        entry_mod.LibTuner._select_and_launch = orig_select
