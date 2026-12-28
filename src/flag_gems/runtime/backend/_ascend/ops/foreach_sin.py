@@ -19,7 +19,11 @@
 shared ``c_sin`` body.  The fp32 body is libdevice ``sin``.
 """
 
+import logging
+
 from ._foreach_unary_fused import OP_SIN, _run, _Spec
+
+logger = logging.getLogger(__name__)
 
 _SPEC = _Spec(
     OP_SIN,
@@ -32,6 +36,7 @@ _SPEC = _Spec(
 
 
 def foreach_sin(self):
+    logger.debug("GEMS_ASCEND FOREACH_SIN")
     return _run(_SPEC, self, inplace=False)
 
 

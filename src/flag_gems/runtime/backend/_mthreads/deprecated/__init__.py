@@ -12,11 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib.util
+
 from .cross_entropy_loss import cross_entropy_loss
 from .matmul_bias_activation import matmul_bias_activation
 from .matmuladd import matmuladd
 from .moe_load_balance_loss import moe_load_balance_loss
 from .sparse_attention import sparse_attn_triton
+
+# Older MUSA Triton releases do not provide tensor descriptor support.
+_HAS_TENSOR_DESCRIPTOR = (
+    importlib.util.find_spec("triton.tools.tensor_descriptor") is not None
+)
 
 __all__ = [
     "cross_entropy_loss",
@@ -25,3 +32,8 @@ __all__ = [
     "sparse_attn_triton",
     "matmuladd",
 ]
+
+if _HAS_TENSOR_DESCRIPTOR:
+    from .w8a8_block_fp8_matmul import w8a8_block_fp8_matmul  # noqa: F401
+
+    __all__.append("w8a8_block_fp8_matmul")

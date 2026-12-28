@@ -1,41 +1,28 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 """Triton implementation of aten::conv_tbc_backward.
 
-Semantics pinned on the target with aten::conv_tbc_backward:
-  forward (cross-correlation, no kernel flip):
-      Y[t,b,m] = bias[m] + sum_{k,c} X[t+k-pad, b, c] * W[k,c,m]
-  with T_out = T + 2*pad - K + 1.
-  backward:
-      dX[t,b,c]   = sum_{k,m} G[t-k+pad, b, m] * W[k,c,m]      (0 <= t-k+pad < T_out)
-      dW[k,c,m]   = sum_{t,b} G[t,b,m] * X[t+k-pad, b, c]      (0 <= t+k-pad < T)
-      dB[m]       = sum_{t,b} G[t,b,m]
-Outputs mirror the reference dtypes (G/X/W may be non-contiguous).
+Forward (time-major 1D cross-correlation, weight layout (K, Cin, Cout)):
+    y[u, b, co] = bias[co] + sum_{k, ci} x[u + k - pad, b, ci] * W[k, ci, co]
+with x masked to [0, T) and u in [0, T_out), T_out = T + 2*pad - K + 1.
 
-Three host-side dispatch tiers (shape only, never values):
-  * heavy (estimated MACs > 1e9): dedicated dX and dW kernels plus the reduce
-    kernel. GPU-bound, so the extra launches are hidden and each kernel keeps
-    its own register allocation.
-  * light direct (T_out*B small): one fused launch whose first grid segment
-    computes dX and whose remaining segment computes dW (with its own 32x32
-    channel tiling for parallelism and BRN=64) and folds dB in from the
-    k==0 / c-tile-0 programs, all storing straight into the outputs.
-    1 launch, 3 allocations.
-  * light split (large T_out*B at small MACs): the same fused launch but each dW
-    program reduces only CHUNK rows and writes deterministic partials into one
-    scratch buffer; a second segmented launch sums them. 2 launches, 4 allocations.
+Backward, with g = grad_output (T_out, B, Cout):
+    grad_bias[co]                 = sum_{u, b} g[u, b, co]
+    grad_weight[k, ci, co]        = sum_{u, b} g[u, b, co] * x[u + k - pad, b, ci]
+    grad_input[t, b, ci]          = sum_{k, co} g[t + pad - k, b, co] * W[k, ci, co]
+
+Flattening row = t*B + b turns every time shift into a constant row offset
+(shift * B), so both backward passes are plain tiled GEMMs on the flattened
+(T*B, C) matrices, and BOTH fit in a single launch with a flat grid:
+
+    pid <  NA : grad_input  program (ci, tb)   -> contraction over (k, co)
+    pid >= NA : grad_weight program (ci, co, k) -> contraction over T_out*B,
+                with the grad_bias column sum folded into the (ci==0, k==0)
+                group, which sees the whole row range in one program.
+
+Keeping grad_weight free of any cross-program reduction (its parallelism comes
+from the (ci, co, k) tile plane instead of a split over the row axis) is what
+allows one launch, no partial buffers, no atomics and no second pass: for these
+small workloads the per-call host/launch cost is a large share of the measured
+latency, so a second launch is more expensive than the tiling freedom it buys.
 """
 
 import logging
@@ -48,616 +35,300 @@ logger = logging.getLogger(__name__)
 
 
 @triton.jit
-def _conv_tbc_fused_kernel(
-    g_ptr,
-    x_ptr,
-    w_ptr,
-    dwpo_ptr,
-    dbpo_ptr,
-    dx_ptr,
+def _row_off(r, B, st, sb, CG: tl.constexpr):
+    """Flat (t, b) row -> element offset of column 0."""
+    if CG:
+        # stride_t == B * stride_b  =>  t*st + b*sb == r*sb
+        return r * sb
+    else:
+        t = r // B
+        return t * st + (r - t * B) * sb
+
+
+@triton.jit
+def _conv_tbc_kernel(
+    G,
+    X,
+    W,
+    GI,
+    GW,
+    GB,
     T,
     B,
-    C,
-    M,
-    T_out,
+    CIN,
+    COUT,
+    K,
     PAD,
-    ROWS,
-    ROWS_OUT,
-    CHUNK,
-    NUMEL,
-    NDX,
-    sGt,
-    sGb,
-    sGm,
-    sXt,
-    sXb,
-    sXc,
-    sWk,
-    sWc,
-    sWm,
-    sDt,
-    sDb,
-    sDc,
-    K: tl.constexpr,
-    NC: tl.constexpr,
-    NM: tl.constexpr,
-    NCW: tl.constexpr,
-    NMW: tl.constexpr,
-    BR: tl.constexpr,
-    BC: tl.constexpr,
-    BM: tl.constexpr,
-    BCW: tl.constexpr,
-    BMW: tl.constexpr,
-    BRN: tl.constexpr,
-    IS_F64: tl.constexpr,
-    DIRECT: tl.constexpr,
+    sg_t,
+    sg_b,
+    sg_c,
+    sx_t,
+    sx_b,
+    sx_c,
+    sw_k,
+    sw_ci,
+    sw_co,
+    CG: tl.constexpr,
+    CX: tl.constexpr,
+    I64: tl.constexpr,
+    DTL: tl.constexpr,
+    BTA: tl.constexpr,
+    BCIA: tl.constexpr,
+    BCOA: tl.constexpr,
+    BTB: tl.constexpr,
+    BCIB: tl.constexpr,
+    BCOB: tl.constexpr,
 ):
+    TB = T * B
+    TOUTB = (T + 2 * PAD - K + 1) * B
+    ncia = tl.cdiv(CIN, BCIA)
+    ntb = tl.cdiv(TB, BTA)
+    na = ncia * ntb
     pid = tl.program_id(0)
-    if pid < NDX:
-        # ---------------- dX segment ----------------
-        pid_r = pid // NC
-        pid_c = pid - pid_r * NC
-        rowsx = pid_r * BR + tl.arange(0, BR)
-        rmaskx = rowsx < ROWS
-        tx = rowsx // B
-        bx = rowsx - tx * B
-        colsx = pid_c * BC + tl.arange(0, BC)
-        cmaskx = colsx < C
-        if IS_F64:
-            accx = tl.zeros((BR, BC), dtype=tl.float64)
-        else:
-            accx = tl.zeros((BR, BC), dtype=tl.float32)
-        nM = tl.cdiv(M, BM)
-        for kx in tl.static_range(K):
-            tsrc = tx - kx + PAD
-            rowok = rmaskx & (tsrc >= 0) & (tsrc < T_out)
-            g_off = tsrc * sGt + bx * sGb
-            w_off = kx * sWk + colsx * sWc
-            for mb in range(0, nM):
-                msx = mb * BM + tl.arange(0, BM)
-                mmaskx = msx < M
-                gx = tl.load(
-                    g_ptr + g_off[:, None] + msx[None, :] * sGm,
-                    mask=rowok[:, None] & mmaskx[None, :],
+
+    if pid < na:
+        # ---------------- grad_input: contraction over (k, co) ----------------
+        pid_ci = pid % ncia
+        pid_tb = pid // ncia
+
+        r = pid_tb * BTA + tl.arange(0, BTA)
+        if I64:
+            r = r.to(tl.int64)
+        mr = r < TB
+
+        ci = pid_ci * BCIA + tl.arange(0, BCIA)
+        mci = ci < CIN
+
+        acc = tl.zeros((BTA, BCIA), dtype=tl.float32)
+        co0 = tl.arange(0, BCOA) * sg_c
+        ncb = tl.cdiv(COUT, BCOA)
+
+        for k in range(0, K):
+            ru = r + (PAD - k) * B
+            mg = mr & (ru >= 0) & (ru < TOUTB)
+            ro = _row_off(ru, B, sg_t, sg_b, CG)
+            for cb in range(0, ncb):
+                co = cb * BCOA + tl.arange(0, BCOA)
+                mc = co < COUT
+                gt = tl.load(
+                    G + ro[:, None] + (co0 + cb * BCOA * sg_c)[None, :],
+                    mask=mg[:, None] & mc[None, :],
                     other=0.0,
                 )
-                wx = tl.load(
-                    w_ptr + w_off[None, :] + msx[:, None] * sWm,
-                    mask=mmaskx[:, None] & cmaskx[None, :],
+                wt = tl.load(
+                    W + k * sw_k + ci[None, :] * sw_ci + co[:, None] * sw_co,
+                    mask=mci[None, :] & mc[:, None],
                     other=0.0,
                 )
-                if IS_F64:
-                    accx += tl.sum(gx[:, :, None] * wx[None, :, :], axis=1)
+                if DTL == 0:
+                    acc = tl.dot(
+                        gt.to(tl.float32),
+                        wt.to(tl.float32),
+                        acc,
+                        input_precision="ieee",
+                    )
+                elif DTL == 1:
+                    acc = tl.dot(gt.to(tl.float16), wt.to(tl.float16), acc)
                 else:
-                    accx = tl.dot(gx, wx, accx, input_precision="ieee")
+                    acc = tl.dot(gt.to(tl.bfloat16), wt.to(tl.bfloat16), acc)
+
         tl.store(
-            dx_ptr + tx[:, None] * sDt + bx[:, None] * sDb + colsx[None, :] * sDc,
-            accx.to(dx_ptr.dtype.element_ty),
-            mask=rmaskx[:, None] & cmaskx[None, :],
+            GI + r[:, None] * CIN + ci[None, :],
+            acc.to(GI.dtype.element_ty),
+            mask=mr[:, None] & mci[None, :],
         )
     else:
-        # ---------------- dW (+dB) segment ----------------
-        nbase = K * NCW * NMW
-        q = pid - NDX
-        split = q // nbase
-        p = q - split * nbase
-        ncm = NCW * NMW
-        k = p // ncm
-        rem = p - k * ncm
-        pid_cw = rem // NMW
-        pid_m = rem - pid_cw * NMW
+        # ------------- grad_weight (+ grad_bias): contraction over T_out*B -----
+        q = pid - na
+        ncib = tl.cdiv(CIN, BCIB)
+        ncob = tl.cdiv(COUT, BCOB)
+        pci = q % ncib
+        tmp = q // ncib
+        pco = tmp % ncob
+        kb = tmp // ncob
 
-        cols = pid_cw * BCW + tl.arange(0, BCW)
-        cmask = cols < C
-        ms = pid_m * BMW + tl.arange(0, BMW)
-        mmask = ms < M
-        write_db = (k == 0) & (pid_cw == 0)
+        cib = pci * BCIB + tl.arange(0, BCIB)
+        mcib = cib < CIN
+        cob = pco * BCOB + tl.arange(0, BCOB)
+        mcob = cob < COUT
 
-        if IS_F64:
-            accw = tl.zeros((BCW, BMW), dtype=tl.float64)
-            dbacc = tl.zeros((BMW,), dtype=tl.float64)
-        else:
-            accw = tl.zeros((BCW, BMW), dtype=tl.float32)
-            dbacc = tl.zeros((BMW,), dtype=tl.float32)
+        accb = tl.zeros((BCIB, BCOB), dtype=tl.float32)
+        bacc = tl.zeros((BCOB,), dtype=tl.float32)
+        do_b = (pci == 0) & (kb == 0)
 
-        start = split * CHUNK
-        end = start + CHUNK
-        x_base = x_ptr + cols[None, :] * sXc
-        g_base = g_ptr + ms[None, :] * sGm
-        for r0 in range(start, end, BRN):
-            rows = r0 + tl.arange(0, BRN)
-            rmask = rows < ROWS_OUT
-            t = rows // B
-            b = rows - t * B
-            tin = t + k - PAD
-            rok = rmask & (tin >= 0) & (tin < T)
-            x = tl.load(
-                x_base + tin[:, None] * sXt + b[:, None] * sXb,
-                mask=rok[:, None] & cmask[None, :],
-                other=0.0,
+        gco = (cob * sg_c)[None, :]
+        xci = (cib * sx_c)[None, :]
+        # grad_weight[k] = sum_u g[u, co] * x[u + k - pad, ci]
+        shift = (kb - PAD) * B
+        nrbb = tl.cdiv(TOUTB, BTB)
+
+        for rb in range(0, nrbb):
+            rub = rb * BTB + tl.arange(0, BTB)
+            if I64:
+                rub = rub.to(tl.int64)
+            mru = rub < TOUTB
+            xub = rub + shift
+            mxb = mru & (xub >= 0) & (xub < TB)
+            rogb = _row_off(rub, B, sg_t, sg_b, CG)
+            roxb = _row_off(xub, B, sx_t, sx_b, CX)
+
+            gtb = tl.load(
+                G + rogb[:, None] + gco, mask=mru[:, None] & mcob[None, :], other=0.0
             )
-            g = tl.load(
-                g_base + t[:, None] * sGt + b[:, None] * sGb,
-                mask=rmask[:, None] & mmask[None, :],
-                other=0.0,
+            xtb = tl.load(
+                X + roxb[:, None] + xci, mask=mxb[:, None] & mcib[None, :], other=0.0
             )
-            if IS_F64:
-                accw += tl.sum(x[:, :, None] * g[:, None, :], axis=0)
-                dbacc += tl.where(write_db, tl.sum(g, axis=0), 0.0)
-            else:
-                accw = tl.dot(tl.trans(x), g, accw, input_precision="ieee")
-                dbacc += tl.where(write_db, tl.sum(g.to(tl.float32), axis=0), 0.0)
 
-        offs = k * (C * M) + cols[:, None] * M + ms[None, :]
-        if DIRECT:
-            tl.store(
-                dwpo_ptr + offs,
-                accw.to(dwpo_ptr.dtype.element_ty),
-                mask=cmask[:, None] & mmask[None, :],
-            )
-            if write_db:
-                tl.store(
-                    dbpo_ptr + ms,
-                    dbacc.to(dbpo_ptr.dtype.element_ty),
-                    mask=mmask,
+            if DTL == 0:
+                accb = tl.dot(
+                    tl.trans(xtb).to(tl.float32),
+                    gtb.to(tl.float32),
+                    accb,
+                    input_precision="ieee",
                 )
-        else:
-            tl.store(
-                dwpo_ptr + split * NUMEL + offs,
-                accw.to(dwpo_ptr.dtype.element_ty),
-                mask=cmask[:, None] & mmask[None, :],
-            )
-            if write_db:
-                tl.store(
-                    dbpo_ptr + split * M + ms,
-                    dbacc.to(dbpo_ptr.dtype.element_ty),
-                    mask=mmask,
-                )
-
-
-@triton.jit
-def _conv_tbc_dx_kernel(
-    g_ptr,
-    w_ptr,
-    dx_ptr,
-    T,
-    B,
-    C,
-    M,
-    T_out,
-    PAD,
-    ROWS,
-    sGt,
-    sGb,
-    sGm,
-    sWk,
-    sWc,
-    sWm,
-    sDt,
-    sDb,
-    sDc,
-    K: tl.constexpr,
-    NC: tl.constexpr,
-    BR: tl.constexpr,
-    BC: tl.constexpr,
-    BM: tl.constexpr,
-    IS_F64: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    pid_r = pid // NC
-    pid_c = pid - pid_r * NC
-    rows = pid_r * BR + tl.arange(0, BR)
-    rmask = rows < ROWS
-    t = rows // B
-    b = rows - t * B
-    cols = pid_c * BC + tl.arange(0, BC)
-    cmask = cols < C
-    if IS_F64:
-        accx = tl.zeros((BR, BC), dtype=tl.float64)
-    else:
-        accx = tl.zeros((BR, BC), dtype=tl.float32)
-    nM = tl.cdiv(M, BM)
-    for kx in tl.static_range(K):
-        tsrc = t - kx + PAD
-        rowok = rmask & (tsrc >= 0) & (tsrc < T_out)
-        g_off = tsrc * sGt + b * sGb
-        w_off = kx * sWk + cols * sWc
-        for mb in range(0, nM):
-            ms = mb * BM + tl.arange(0, BM)
-            mmask = ms < M
-            gx = tl.load(
-                g_ptr + g_off[:, None] + ms[None, :] * sGm,
-                mask=rowok[:, None] & mmask[None, :],
-                other=0.0,
-            )
-            wx = tl.load(
-                w_ptr + w_off[None, :] + ms[:, None] * sWm,
-                mask=mmask[:, None] & cmask[None, :],
-                other=0.0,
-            )
-            if IS_F64:
-                accx += tl.sum(gx[:, :, None] * wx[None, :, :], axis=1)
+            elif DTL == 1:
+                accb = tl.dot(tl.trans(xtb).to(tl.float16), gtb.to(tl.float16), accb)
             else:
-                accx = tl.dot(gx, wx, accx, input_precision="ieee")
-    tl.store(
-        dx_ptr + t[:, None] * sDt + b[:, None] * sDb + cols[None, :] * sDc,
-        accx.to(dx_ptr.dtype.element_ty),
-        mask=rmask[:, None] & cmask[None, :],
-    )
+                accb = tl.dot(tl.trans(xtb).to(tl.bfloat16), gtb.to(tl.bfloat16), accb)
 
+            if do_b:
+                bacc += tl.sum(gtb.to(tl.float32), 0)
 
-@triton.jit
-def _conv_tbc_dw_kernel(
-    g_ptr,
-    x_ptr,
-    dwp_ptr,
-    dbp_ptr,
-    T,
-    B,
-    C,
-    M,
-    T_out,
-    PAD,
-    ROWS_OUT,
-    CHUNK,
-    NUMEL,
-    sGt,
-    sGb,
-    sGm,
-    sXt,
-    sXb,
-    sXc,
-    K: tl.constexpr,
-    NC: tl.constexpr,
-    NM: tl.constexpr,
-    BC: tl.constexpr,
-    BM: tl.constexpr,
-    BRN: tl.constexpr,
-    IS_F64: tl.constexpr,
-    DIRECT: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    split = tl.program_id(1)
-    ncm = NC * NM
-    k = pid // ncm
-    rem = pid - k * ncm
-    pid_cw = rem // NM
-    pid_m = rem - pid_cw * NM
-
-    cols = pid_cw * BC + tl.arange(0, BC)
-    cmask = cols < C
-    ms = pid_m * BM + tl.arange(0, BM)
-    mmask = ms < M
-    write_db = (k == 0) & (pid_cw == 0)
-
-    if IS_F64:
-        accw = tl.zeros((BC, BM), dtype=tl.float64)
-        dbacc = tl.zeros((BM,), dtype=tl.float64)
-    else:
-        accw = tl.zeros((BC, BM), dtype=tl.float32)
-        dbacc = tl.zeros((BM,), dtype=tl.float32)
-
-    start = split * CHUNK
-    end = start + CHUNK
-    x_base = x_ptr + cols[None, :] * sXc
-    g_base = g_ptr + ms[None, :] * sGm
-    for r0 in range(start, end, BRN):
-        rows = r0 + tl.arange(0, BRN)
-        rmask = rows < ROWS_OUT
-        t = rows // B
-        b = rows - t * B
-        tin = t + k - PAD
-        rok = rmask & (tin >= 0) & (tin < T)
-        x = tl.load(
-            x_base + tin[:, None] * sXt + b[:, None] * sXb,
-            mask=rok[:, None] & cmask[None, :],
-            other=0.0,
-        )
-        g = tl.load(
-            g_base + t[:, None] * sGt + b[:, None] * sGb,
-            mask=rmask[:, None] & mmask[None, :],
-            other=0.0,
-        )
-        if IS_F64:
-            accw += tl.sum(x[:, :, None] * g[:, None, :], axis=0)
-            dbacc += tl.where(write_db, tl.sum(g, axis=0), 0.0)
-        else:
-            accw = tl.dot(tl.trans(x), g, accw, input_precision="ieee")
-            dbacc += tl.where(write_db, tl.sum(g.to(tl.float32), axis=0), 0.0)
-
-    offs = k * (C * M) + cols[:, None] * M + ms[None, :]
-    if DIRECT:
         tl.store(
-            dwp_ptr + offs,
-            accw.to(dwp_ptr.dtype.element_ty),
-            mask=cmask[:, None] & mmask[None, :],
+            GW + kb * (CIN * COUT) + cib[:, None] * COUT + cob[None, :],
+            accb.to(GW.dtype.element_ty),
+            mask=mcib[:, None] & mcob[None, :],
         )
-        if write_db:
-            tl.store(
-                dbp_ptr + ms,
-                dbacc.to(dbp_ptr.dtype.element_ty),
-                mask=mmask,
-            )
-    else:
-        tl.store(
-            dwp_ptr + split * NUMEL + offs,
-            accw.to(dwp_ptr.dtype.element_ty),
-            mask=cmask[:, None] & mmask[None, :],
-        )
-        if write_db:
-            tl.store(
-                dbp_ptr + split * M + ms,
-                dbacc.to(dbp_ptr.dtype.element_ty),
-                mask=mmask,
-            )
+        if do_b:
+            tl.store(GB + cob, bacc.to(GB.dtype.element_ty), mask=mcob)
 
 
-@triton.jit
-def _conv_tbc_reduce_kernel(
-    dwp_ptr,
-    dbp_ptr,
-    dw_ptr,
-    db_ptr,
-    NUMEL,
-    M,
-    NSPLIT,
-    BLOCK: tl.constexpr,
-    BM: tl.constexpr,
-    NDW: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    if pid < NDW:
-        offs = pid * BLOCK + tl.arange(0, BLOCK)
-        mask = offs < NUMEL
-        accw = tl.zeros((BLOCK,), dtype=dwp_ptr.dtype.element_ty)
-        for i in range(0, NSPLIT):
-            accw += tl.load(dwp_ptr + i * NUMEL + offs, mask=mask, other=0.0)
-        tl.store(dw_ptr + offs, accw.to(dw_ptr.dtype.element_ty), mask=mask)
-    else:
-        j = pid - NDW
-        offs_b = j * BM + tl.arange(0, BM)
-        mask_b = offs_b < M
-        accb = tl.zeros((BM,), dtype=dbp_ptr.dtype.element_ty)
-        for i in range(0, NSPLIT):
-            accb += tl.load(dbp_ptr + i * M + offs_b, mask=mask_b, other=0.0)
-        tl.store(db_ptr + offs_b, accb.to(db_ptr.dtype.element_ty), mask=mask_b)
+def _bc(n, cap):
+    """Smallest power of two >= n, clamped to [16, cap]."""
+    p = 16
+    while p < n and p < cap:
+        p *= 2
+    return p
 
 
-def conv_tbc_backward(self, input, weight, bias, pad=0):
+def _qtile(n):
+    """A quarter of the channel count, rounded up to a power of two and clamped
+    to [16, 32]. Without a row split, grad_weight's parallelism is
+    K*cdiv(Cin,b)*cdiv(Cout,b) programs and its read amplification is
+    (Cin/b + Cout/b): 16 keeps the C=64 shapes cheap, 32 keeps 4x4 tiles per k
+    for larger channels, and stopping at 32 avoids the 80-program, 32-iteration
+    serial loop that a 64-wide tile produced for Cout=256."""
+    q = 16
+    while q < 32 and q * 4 < n:
+        q *= 2
+    return q
+
+
+def conv_tbc_backward(self, input, weight, bias, pad):
     logger.debug("GEMS_HYGON CONV_TBC_BACKWARD")
-    grad = self
-    if grad.dim() != 3 or input.dim() != 3 or weight.dim() != 3:
+    g = self  # grad_output, NOT the module/self argument
+
+    if input.dim() != 3 or weight.dim() != 3 or bias.dim() != 1:
         raise RuntimeError(
-            "conv_tbc_backward: expected 3-D grad_output, input and weight tensors"
+            "conv_tbc_backward: expected 3D input, 3D weight and 1D bias, got "
+            f"{input.dim()}D input, {weight.dim()}D weight, {bias.dim()}D bias"
         )
-    T, B, C = input.shape
-    K, Cin, M = weight.shape
-    T_out, Bg, Mg = grad.shape
-    if Cin != C:
+    if g.dim() != 3:
         raise RuntimeError(
-            "conv_tbc_backward: input and weight must agree on in_channels"
+            f"conv_tbc_backward: expected 3D grad_output, got {g.dim()}D"
         )
-    if Bg != B or Mg != M:
+
+    T, B, Cin = input.shape
+    K, Cin_w, Cout = weight.shape
+    Tout = T + 2 * pad - K + 1
+
+    if Cin_w != Cin or bias.shape[0] != Cout:
         raise RuntimeError(
-            "conv_tbc_backward: grad_output must match batch and out_channels"
+            "conv_tbc_backward: inconsistent channel sizes: input "
+            f"{tuple(input.shape)}, weight {tuple(weight.shape)}, "
+            f"bias {tuple(bias.shape)}"
         )
-    if bias.numel() != M:
-        raise RuntimeError("conv_tbc_backward: bias size must match out_channels")
-    if T_out < T + 2 * pad - K + 1:
+    if tuple(g.shape) != (Tout, B, Cout):
         raise RuntimeError(
-            "conv_tbc_backward: grad_output time length is too small for input/weight/pad"
+            "conv_tbc_backward: expected grad_output of shape "
+            f"{(Tout, B, Cout)} (T_out = T + 2*pad - K + 1), got "
+            f"{tuple(g.shape)}"
         )
 
     dev = input.device
-    grad_input = torch.empty((T, B, C), dtype=input.dtype, device=dev)
-    grad_weight = torch.empty((K, C, M), dtype=weight.dtype, device=dev)
-    grad_bias = torch.empty((M,), dtype=bias.dtype, device=dev)
-
-    rows = T * B
-    rows_out = T_out * B
-    if rows > 0 and rows_out > 0 and K > 0:
-        is_f64 = (
-            grad.dtype == torch.float64
-            or input.dtype == torch.float64
-            or weight.dtype == torch.float64
+    if K <= 0 or Cout <= 0 or Cin <= 0 or T <= 0 or B <= 0 or Tout <= 0:
+        return (
+            torch.zeros((T, B, Cin), dtype=input.dtype, device=dev),
+            torch.zeros((K, Cin, Cout), dtype=weight.dtype, device=dev),
+            torch.zeros((Cout,), dtype=bias.dtype, device=dev),
         )
-        pdt = torch.float64 if is_f64 else torch.float32
-        sGt, sGb, sGm = grad.stride()
-        sXt, sXb, sXc = input.stride()
-        sWk, sWc, sWm = weight.stride()
 
-        BC = max(16, min(64, triton.next_power_of_2(C)))
-        BM = max(16, min(64, triton.next_power_of_2(M)))
-        BR = 16
-        BRN = 32
-        NC = triton.cdiv(C, BC)
-        NM = triton.cdiv(M, BM)
-        numel = K * C * M
-        ndx = triton.cdiv(rows, BR) * NC
-        sDt = B * C
-        sDb = C
-        macs = K * C * M * (rows + rows_out)
+    gi = torch.empty((T, B, Cin), dtype=input.dtype, device=dev)
+    gw = torch.empty((K, Cin, Cout), dtype=weight.dtype, device=dev)
+    gb = torch.empty((Cout,), dtype=bias.dtype, device=dev)
 
-        if macs > 1_000_000_000:
-            # GPU-bound: dedicated kernels + wide row split.
-            nbase = K * NC * NM
-            total_iter = triton.cdiv(rows_out, BRN)
-            _conv_tbc_dx_kernel[(ndx,)](
-                grad,
-                weight,
-                grad_input,
-                T,
-                B,
-                C,
-                M,
-                T_out,
-                pad,
-                rows,
-                sGt,
-                sGb,
-                sGm,
-                sWk,
-                sWc,
-                sWm,
-                sDt,
-                sDb,
-                1,
-                K=K,
-                NC=NC,
-                BR=BR,
-                BC=BC,
-                BM=BM,
-                IS_F64=is_f64,
-            )
-            nsplit = max(1, min(total_iter, triton.cdiv(320, nbase), 32))
-            nsplit = min(nsplit, max(1, 8_000_000 // (4 * numel)))
-            chunk_iter = triton.cdiv(total_iter, nsplit)
-            nsplit = triton.cdiv(total_iter, chunk_iter)
-            chunk = chunk_iter * BRN
-            buf = torch.empty((nsplit * numel + nsplit * M,), dtype=pdt, device=dev)
-            dbp = buf.narrow(0, nsplit * numel, nsplit * M)
-            _conv_tbc_dw_kernel[(nbase, nsplit)](
-                grad,
-                input,
-                buf,
-                dbp,
-                T,
-                B,
-                C,
-                M,
-                T_out,
-                pad,
-                rows_out,
-                chunk,
-                numel,
-                sGt,
-                sGb,
-                sGm,
-                sXt,
-                sXb,
-                sXc,
-                K=K,
-                NC=NC,
-                NM=NM,
-                BC=BC,
-                BM=BM,
-                BRN=BRN,
-                IS_F64=is_f64,
-                DIRECT=False,
-            )
-            BLOCK = 1024
-            BMr = max(16, min(64, triton.next_power_of_2(M)))
-            ndw = triton.cdiv(numel, BLOCK)
-            _conv_tbc_reduce_kernel[(ndw + triton.cdiv(M, BMr),)](
-                buf,
-                dbp,
-                grad_weight,
-                grad_bias,
-                numel,
-                M,
-                nsplit,
-                BLOCK=BLOCK,
-                BM=BMr,
-                NDW=ndw,
-            )
-        else:
-            # Light: one fused launch, direct store when the whole dW
-            # reduction needs only a few row steps, otherwise split.
-            BCW = max(16, min(32, triton.next_power_of_2(C)))
-            BMW = max(16, min(32, triton.next_power_of_2(M)))
-            NCW = triton.cdiv(C, BCW)
-            NMW = triton.cdiv(M, BMW)
-            nbase = K * NCW * NMW
-            if rows_out <= 4096:
-                direct = True
-                # Two-byte operands keep a wide iteration cheap; fp32 staging
-                # is throughput bound at the smaller row block.
-                if grad.element_size() <= 2:
-                    brnw = 256
-                else:
-                    brnw = 128
-                chunk = triton.cdiv(rows_out, brnw) * brnw
-                nsplit = 1
-                out_w = grad_weight
-                out_b = grad_bias
-                buf = None
-                dbp = None
-            else:
-                direct = False
-                brnw = 32
-                total_iter = triton.cdiv(rows_out, 32)
-                nsplit = max(1, min(total_iter, triton.cdiv(256, nbase), 32))
-                nsplit = min(nsplit, max(1, 3_000_000 // (4 * numel)))
-                chunk_iter = triton.cdiv(total_iter, nsplit)
-                nsplit = triton.cdiv(total_iter, chunk_iter)
-                chunk = chunk_iter * 32
-                buf = torch.empty((nsplit * numel + nsplit * M,), dtype=pdt, device=dev)
-                dbp = buf.narrow(0, nsplit * numel, nsplit * M)
-                out_w = buf
-                out_b = dbp
-            _conv_tbc_fused_kernel[(ndx + nbase * nsplit,)](
-                grad,
-                input,
-                weight,
-                out_w,
-                out_b,
-                grad_input,
-                T,
-                B,
-                C,
-                M,
-                T_out,
-                pad,
-                rows,
-                rows_out,
-                chunk,
-                numel,
-                ndx,
-                sGt,
-                sGb,
-                sGm,
-                sXt,
-                sXb,
-                sXc,
-                sWk,
-                sWc,
-                sWm,
-                sDt,
-                sDb,
-                1,
-                K=K,
-                NC=NC,
-                NM=NM,
-                NCW=NCW,
-                NMW=NMW,
-                BR=BR,
-                BC=BC,
-                BM=BM,
-                BCW=BCW,
-                BMW=BMW,
-                BRN=brnw,
-                IS_F64=is_f64,
-                DIRECT=direct,
-            )
-            if not direct:
-                BLOCK = 1024
-                BMr = max(16, min(64, triton.next_power_of_2(M)))
-                ndw = triton.cdiv(numel, BLOCK)
-                _conv_tbc_reduce_kernel[(ndw + triton.cdiv(M, BMr),)](
-                    buf,
-                    dbp,
-                    grad_weight,
-                    grad_bias,
-                    numel,
-                    M,
-                    nsplit,
-                    BLOCK=BLOCK,
-                    BM=BMr,
-                    NDW=ndw,
-                )
-    else:
-        grad_input.zero_()
-        grad_weight.zero_()
-        grad_bias.zero_()
+    TB = T * B
+    TOUTB = Tout * B
 
-    return grad_input, grad_weight, grad_bias
+    sg_t, sg_b, sg_c = g.stride()
+    sx_t, sx_b, sx_c = input.stride()
+    sw_k, sw_ci, sw_co = weight.stride()
+
+    CG = sg_t == B * sg_b
+    CX = sx_t == B * sx_b
+    I64 = max(gi.numel(), gw.numel(), g.numel(), input.numel()) >= (1 << 31)
+
+    dtl = 0
+    if g.dtype == weight.dtype == input.dtype:
+        if g.dtype == torch.float16:
+            dtl = 1
+        elif g.dtype == torch.bfloat16:
+            dtl = 2
+
+    BCIA = _bc(Cin, 64)
+    BCOA = _bc(Cout, 64)
+    BTA = _bc(TB, 64)
+    BCIB = _qtile(Cin)
+    BCOB = _qtile(Cout)
+    BTB = _bc(TOUTB, 128)
+
+    na = triton.cdiv(Cin, BCIA) * triton.cdiv(TB, BTA)
+    nb = K * triton.cdiv(Cin, BCIB) * triton.cdiv(Cout, BCOB)
+
+    _conv_tbc_kernel[(na + nb,)](
+        g,
+        input,
+        weight,
+        gi,
+        gw,
+        gb,
+        T,
+        B,
+        Cin,
+        Cout,
+        K,
+        pad,
+        sg_t,
+        sg_b,
+        sg_c,
+        sx_t,
+        sx_b,
+        sx_c,
+        sw_k,
+        sw_ci,
+        sw_co,
+        CG=CG,
+        CX=CX,
+        I64=I64,
+        DTL=dtl,
+        BTA=BTA,
+        BCIA=BCIA,
+        BCOA=BCOA,
+        BTB=BTB,
+        BCIB=BCIB,
+        BCOB=BCOB,
+        num_warps=4,
+        num_stages=2,
+    )
+
+    return gi, gw, gb

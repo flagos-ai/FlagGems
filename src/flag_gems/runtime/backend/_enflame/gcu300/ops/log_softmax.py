@@ -193,7 +193,7 @@ def log_softmax_kernel_non_inner(
 
 
 def log_softmax(self, dim, half_to_float=False):
-    logger.debug("GEMS_ENFLAME LOG_SOFTMAX")
+    logger.debug("GEMS_ENFLAME_GCU300 LOG_SOFTMAX")
 
     assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
     dim = dim % self.ndim
@@ -234,7 +234,7 @@ def log_softmax(self, dim, half_to_float=False):
 
 
 def log_softmax_out(self, dim, half_to_float=False, *, out):
-    logger.debug("GEMS_ENFLAME LOG_SOFTMAX_OUT")
+    logger.debug("GEMS_ENFLAME_GCU300 LOG_SOFTMAX_OUT")
 
     assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
     dim = dim % self.ndim
@@ -378,7 +378,7 @@ def _log_softmax_backward_inner_kernel(
 
 
 def log_softmax_backward(grad_output, output, dim, input_dtype):
-    logger.debug("GEMS_ENFLAME LOG_SOFTMAX_VJP")
+    logger.debug("GEMS_ENFLAME_GCU300 LOG_SOFTMAX_VJP")
 
     assert dim >= -output.ndim and dim < output.ndim, "Invalid dim"
     dim = dim % output.ndim
@@ -387,7 +387,7 @@ def log_softmax_backward(grad_output, output, dim, input_dtype):
 
 
 def log_softmax_backward_out(grad_output, output, dim, input_dtype, *, out):
-    logger.debug("GEMS_ENFLAME LOG_SOFTMAX_BACKWARD_OUT")
+    logger.debug("GEMS_ENFLAME_GCU300 LOG_SOFTMAX_BACKWARD_OUT")
 
     assert dim >= -output.ndim and dim < output.ndim, "Invalid dim"
     dim = dim % output.ndim
