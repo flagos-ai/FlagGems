@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import time
 
 import pytest
@@ -43,26 +44,32 @@ def _bench(fn, warmup=10, repeat=50):
 def test_addmm_iluvatar_tuning_benchmark(M):
     from flag_gems.runtime.backend._iluvatar.ops.addmm import addmm_kernel
 
+    entry_mod = importlib.import_module("flag_gems.utils.libentry")
     tuner = addmm_kernel.fn
     N = K = 4096
     dtype = torch.float16
     torch.manual_seed(0)
 
+    device = flag_gems.runtime.torch_device_fn.current_device()
+    orig_select = entry_mod.LibTuner._select_and_launch
     results = {}
-    orig_policy = tuner.policy
+
     try:
         for top_k in (15, 64):
             recorded = {}
 
-            def policy(bench_fn, configs, args, kwargs, _recorded=recorded, _orig=orig_policy):
-                best, timings = _orig(bench_fn, configs, args, kwargs)
-                _recorded["best"] = best
-                return best, timings
+            def wrapped(self, *args, _recorded=recorded, _orig=orig_select, **kwargs):
+                res = _orig(self, *args, **kwargs)
+                best = getattr(self, "best_config", None)
+                if best is not None:
+                    _recorded["best"] = best
+                return res
 
-            tuner.policy = policy
+            entry_mod.LibTuner._select_and_launch = wrapped
             tuner.cache_results = False
             if hasattr(tuner, "configs_top_k"):
                 tuner.configs_top_k = top_k
+            addmm_kernel.kernel_cache[device].clear()
 
             mat1 = torch.randn((M, K), dtype=dtype, device=flag_gems.device)
             mat2 = torch.randn((K, N), dtype=dtype, device=flag_gems.device)
@@ -81,7 +88,7 @@ def test_addmm_iluvatar_tuning_benchmark(M):
             cfg = best.kwargs if best is not None else None
             results[top_k] = (steady_ms, cold_ms, cfg)
     finally:
-        tuner.policy = orig_policy
+        entry_mod.LibTuner._select_and_launch = orig_select
 
     for top_k, (steady_ms, cold_ms, cfg) in results.items():
         print(
