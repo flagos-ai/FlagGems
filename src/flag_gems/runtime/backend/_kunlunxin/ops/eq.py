@@ -309,6 +309,15 @@ def _eq_scalar_flat(A, scalar, half):
     tile = _EQ_SCALAR_LARGE_TILE_HALF if half else _EQ_SCALAR_LARGE_TILE_F32
     out = torch.empty(numel, dtype=torch.int8, device=A.device)
     grid = (triton.cdiv(numel, tile),)
+    # Both knobs are read by the XPU backend at *compile* time (see
+    # triton/backends/xpu/compiler.py), so they only have to be set for this
+    # one launch -- but they are process-global, so the previous values must be
+    # restored, not deleted: a caller that exported the variable itself would
+    # otherwise lose the setting for every later kernel in the process.
+    prev = (
+        os.environ.get("TRITONXPU_COMPARE_FUSION"),
+        os.environ.get("TRITONXPU_FP16_FAST"),
+    )
     os.environ["TRITONXPU_COMPARE_FUSION"] = "1"
     os.environ["TRITONXPU_FP16_FAST"] = "1"
     try:
@@ -326,8 +335,11 @@ def _eq_scalar_flat(A, scalar, half):
             unroll_num=_EQ_SCALAR_LARGE_UNROLL,
         )
     finally:
-        del os.environ["TRITONXPU_COMPARE_FUSION"]
-        del os.environ["TRITONXPU_FP16_FAST"]
+        for key, val in zip(("TRITONXPU_COMPARE_FUSION", "TRITONXPU_FP16_FAST"), prev):
+            if val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = val
     return out.view(torch.bool).reshape(A.shape)
 
 
