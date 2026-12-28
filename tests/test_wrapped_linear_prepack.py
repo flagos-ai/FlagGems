@@ -28,6 +28,17 @@ if IS_KUNLUNXIN:
 SHAPES = [(4, 8)] if cfg.QUICK_MODE else [(0, 7), (5, 0), (4, 8), (33, 65), (128, 256)]
 
 
+def _reference_weight(weight, scale, zero_point):
+    if cfg.TO_CPU and flag_gems.vendor_name == "nvidia":
+        # CUDA adds the integer zero point after round-to-even. PyTorch
+        # 2.13 CPU quantization adds it before rounding.
+        values = (weight.cpu() / scale).round() + zero_point
+        return values.clamp(-128, 127).to(torch.int8)
+    return torch.quantize_per_tensor(
+        utils.to_reference(weight), scale, zero_point, torch.qint8
+    ).int_repr()
+
+
 @pytest.mark.wrapped_linear_prepack
 @pytest.mark.parametrize("shape", SHAPES)
 @pytest.mark.parametrize("noncontiguous", [False, True])
@@ -42,11 +53,8 @@ def test_wrapped_linear_prepack(shape, noncontiguous):
     scale = torch.tensor(0.03125, dtype=torch.float32, device=flag_gems.device)
     zero_point = torch.tensor(-3, dtype=torch.int64, device=flag_gems.device)
 
-    ref_weight = utils.to_reference(weight)
     ref_bias = utils.to_reference(bias)
-    ref_quantized = torch.quantize_per_tensor(
-        ref_weight, float(scale), int(zero_point), torch.qint8
-    ).int_repr()
+    ref_quantized = _reference_weight(weight, float(scale), int(zero_point))
 
     packed = flag_gems._wrapped_linear_prepack(weight, scale, zero_point, bias)
     actual_weight, metadata, actual_bias = flag_gems.unpack_linear_weight(packed, N, K)
@@ -71,9 +79,7 @@ def test_wrapped_linear_prepack_rounds_ties_to_even_and_clamps():
 
     packed = flag_gems._wrapped_linear_prepack(weight, scale, zero_point, bias)
     actual_weight, _, _ = flag_gems.unpack_linear_weight(packed, 1)
-    ref_weight = torch.quantize_per_tensor(
-        utils.to_reference(weight), 0.5, -3, torch.qint8
-    ).int_repr()
+    ref_weight = _reference_weight(weight, 0.5, -3)
 
     utils.gems_assert_equal(actual_weight, ref_weight)
 
