@@ -373,6 +373,7 @@ from .hardswish import hardswish
 from .hardswish_ import hardswish_
 from .hardswish_out import hardswish_out
 from .hardtanh import hardtanh
+from .hardtanh_ import hardtanh_
 from .hardtanh_backward import hardtanh_backward
 from .hardtanh_out import hardtanh_out
 from .hinge_embedding_loss import hinge_embedding_loss
@@ -1062,6 +1063,7 @@ __all__ = [
     "hardswish_",
     "hardswish_out",
     "hardtanh",
+    "hardtanh_",
     "hardtanh_backward",
     "hardtanh_out",
     "hinge_embedding_loss",
