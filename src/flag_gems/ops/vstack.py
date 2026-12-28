@@ -67,11 +67,14 @@ def vstack_kernel(
     local_row = tl.where(tensor_idx == 2, local_row2, local_row)
     local_row = tl.where(tensor_idx == 3, local_row3, local_row)
 
-    end_idx = local_row * row_stride.to(tl.int64)
+    # Widen the tensor operands, not ``row_stride``, as row_stack_kernel does:
+    # a row of one element makes it 1, and an argument equal to 1 reaches the
+    # kernel as a Python int, which has no ``.to``.
+    end_idx = local_row.to(tl.int64) * row_stride
     idx = (pid_x * BLOCK_SIZE + col_idx).to(tl.int64)
     offset_mask = idx < end_idx
     in_offset = intensor_ptr + idx
-    row_stride_offset = (total_row_offset + base_exc_row_idx) * row_stride.to(tl.int64)
+    row_stride_offset = (total_row_offset + base_exc_row_idx).to(tl.int64) * row_stride
     out_offset = output_ptr + row_stride_offset + idx
     out = tl.load(in_offset, mask=offset_mask)
     tl.store(out_offset, out, mask=offset_mask)
