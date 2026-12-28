@@ -52,6 +52,11 @@ def snake(x: torch.Tensor, alpha: torch.Tensor, eps: float = 1e-9) -> torch.Tens
         raise NotImplementedError("snake requires FP16 x and FP32 alpha")
     if torch.is_grad_enabled() and (x.requires_grad or alpha.requires_grad):
         raise NotImplementedError("snake is an inference-only operation")
+    # A contiguous view can still have a lazy sign bit that raw loads ignore.
+    if x.is_neg() or alpha.is_neg():
+        from flag_gems.ops.resolve_neg import resolve_neg
+
+        x, alpha = resolve_neg(x), resolve_neg(alpha)
     x = x.contiguous()
     alpha = alpha.contiguous()
     out = torch.empty_like(x, dtype=torch.float32)

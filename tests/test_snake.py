@@ -57,6 +57,25 @@ def test_snake_noncontiguous():
 
 
 @pytest.mark.snake
+@pytest.mark.parametrize("operand", ["x", "alpha"])
+def test_snake_neg_view(operand):
+    x = torch.linspace(-1, 1, 102, dtype=torch.float16).reshape(2, 3, 17)
+    alpha = torch.tensor([0.25, 1.0, 1.5])
+    a = alpha[None, :, None]
+    ref = x.float() + torch.sin(x.float() * a).square() / (a + 1e-9)
+    args = [
+        (
+            (-v).to(flag_gems.device)._neg_view()
+            if name == operand
+            else v.to(flag_gems.device)
+        )
+        for name, v in (("x", x), ("alpha", alpha))
+    ]
+    assert all(v.is_contiguous() for v in args) and any(v.is_neg() for v in args)
+    torch.testing.assert_close(flag_gems.snake(*args).cpu(), ref, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.snake
 def test_snake_invalid_inputs():
     x = torch.zeros((2, 3, 17), device=flag_gems.device, dtype=torch.float16)
     a = torch.ones(3, device=x.device, dtype=torch.float32)
