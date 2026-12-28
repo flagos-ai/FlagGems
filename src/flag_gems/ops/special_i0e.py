@@ -275,3 +275,8 @@ def special_i0e_out(x: torch.Tensor, out: torch.Tensor):
 
 
 special_i0e.attaches_autograd = True
+
+
+def special_i0e_backward(grad: torch.Tensor, x: torch.Tensor):
+    logger.debug("GEMS SPECIAL_I0E_BACKWARD")
+    return _special_i0e_backward(grad, x)
