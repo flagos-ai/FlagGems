@@ -779,7 +779,12 @@ class _Std(torch.autograd.Function):
 
 def std(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_ENFLAME_GCU400 STD")
-    if not x.dtype.is_complex:
+    if x.dtype in (torch.complex64, torch.complex128):
+        from flag_gems.ops.std import std as generic_std
+
+        return generic_std(x, dim=dim, correction=correction, keepdim=keepdim)
+    # Leave the existing global complex-half specialization unchanged.
+    if not (x.is_complex() and dim is None and x.device.type == "gcu"):
         check_variance_dtype(x.dtype, "std")
     if torch.is_grad_enabled() and x.requires_grad:
         return _Std.apply(x, dim, correction, keepdim)

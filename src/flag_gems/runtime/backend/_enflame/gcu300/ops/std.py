@@ -39,6 +39,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
+from flag_gems.utils.variance import check_variance_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -295,6 +296,18 @@ def _std_dim_non_inner_kernel(
 
 def std(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_ENFLAME_GCU300 STD")
+    if x.is_complex() or (torch.is_grad_enabled() and x.requires_grad):
+        # The native fast kernels are forward-only. Reuse the established
+        # std-specific autograd bridge, including its virtual scalar axes.
+        from flag_gems.ops.std import std as generic_std
+
+        return generic_std(x, dim=dim, correction=correction, keepdim=keepdim)
+    check_variance_dtype(x.dtype, "std")
+    if x.ndim == 0 and dim is not None:
+        # Scalars have no physical axis; the shared path validates 0/-1.
+        from flag_gems import std_mean_correction
+
+        return std_mean_correction(x, dim, correction=correction, keepdim=keepdim)[0]
     effective_correction = 1.0 if correction is None else float(correction)
     original_shape = x.shape
     input_ndim = x.ndim

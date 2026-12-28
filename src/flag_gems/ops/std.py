@@ -503,7 +503,14 @@ def std(x, dim=None, *, correction=None, keepdim=False):
     """
     logger.debug("GEMS STD")
     is_supported_complex = x.dtype in (torch.complex64, torch.complex128)
-    if not is_supported_complex:
+    if is_supported_complex:
+        # Std is invariant under conjugation and negation. Clear lazy bits
+        # before view_as_real, keeping the view transforms in the grad graph.
+        if x.is_conj():
+            x = x.conj()
+        if x.is_neg():
+            x = x._neg_view()
+    else:
         check_variance_dtype(x.dtype, "std")
     if torch.is_grad_enabled() and x.requires_grad:
         return _Std.apply(x, dim, correction, keepdim)
@@ -513,7 +520,7 @@ def std(x, dim=None, *, correction=None, keepdim=False):
 
 
 def _std_impl(x, dim=None, *, correction=None, keepdim=False):
-    if x.ndim == 0 and dim is not None:
+    if x.is_complex() or (x.ndim == 0 and dim is not None):
         return std_mean_correction(x, dim, correction=correction, keepdim=keepdim)[0]
 
     effective_correction = 1.0 if correction is None else float(correction)

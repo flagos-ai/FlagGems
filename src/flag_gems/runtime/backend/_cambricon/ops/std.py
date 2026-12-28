@@ -217,6 +217,10 @@ def _std_dim_kernel_non_inner(
 
 def std(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_CAMBRICON STD")
+    if x.is_complex():
+        from flag_gems.ops.std import std as generic_std
+
+        return generic_std(x, dim=dim, correction=correction, keepdim=keepdim)
     check_variance_dtype(x.dtype, "std")
     if x.ndim == 0 and dim is not None:
         # Scalars have no physical axis; the shared path validates 0/-1.
