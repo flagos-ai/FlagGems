@@ -31,13 +31,18 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import triton.runtime
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
-_MAX_GRID = 65535
+
+def _max_grid(device):
+    idx = device.index if device.index is not None else 0
+    props = triton.runtime.driver.active.utils.get_device_properties(idx)
+    return int(props.get("num_vectorcore", 65535))
 
 
 # ---------------------------------------------------------------------------
@@ -132,7 +137,7 @@ def _im2col(x, kh, kw, dh, dw, ph, pw, sh, sw, out_h, out_w):
     num_row_tiles = triton.cdiv(rows_total, BLOCK_M)
     num_col_tiles = triton.cdiv(L, BLOCK_N)
     total = n * num_row_tiles * num_col_tiles
-    grid = (min(total, _MAX_GRID),)
+    grid = (min(total, _max_grid(x.device)),)
     with torch_device_fn.device(x.device):
         _im2col_kernel[grid](
             x,
@@ -373,7 +378,7 @@ def _col2im(col, out_h, out_w, kh, kw, dh, dw, ph, pw, sh, sw, out_dtype=None):
     BLOCK_H = 16
     BLOCK_W = 16
     total = n * channels * triton.cdiv(out_h, BLOCK_H) * triton.cdiv(out_w, BLOCK_W)
-    grid = (min(total, _MAX_GRID),)
+    grid = (min(total, _max_grid(col.device)),)
     with torch_device_fn.device(col.device):
         _col2im_kernel[grid](
             col,
@@ -452,7 +457,7 @@ def _compute_bias_grad(out_grad, dtype):
     if grad_bias.numel() == 0:
         return grad_bias
     BLOCK_C = 64
-    grid = (min(triton.cdiv(c, BLOCK_C), _MAX_GRID),)
+    grid = (min(triton.cdiv(c, BLOCK_C), _max_grid(out_grad.device)),)
     with torch_device_fn.device(out_grad.device):
         _bias_grad_kernel[grid](
             out_grad.contiguous(),
@@ -484,7 +489,7 @@ def _conv2d_grad_weight_group(out_grad, input, weight_shape, stride, padding, di
         return grad_weight.view(oc, ci, kh, kw)
     num_m = triton.cdiv(oc, 32)
     num_n = triton.cdiv(k, 64)
-    grid = (min(num_m * num_n, _MAX_GRID),)
+    grid = (min(num_m * num_n, _max_grid(input.device)),)
     with torch_device_fn.device(input.device):
         _gemm_nt_batched_kernel[grid](
             out_grad.contiguous().view(n, oc, L),
@@ -560,7 +565,7 @@ def _conv2d_grad_input_group(
         grad_col = torch.empty((b, k, L), dtype=torch.float32, device=weight.device)
         num_m = triton.cdiv(k, 64)
         num_n = triton.cdiv(L, 128)
-        grid = (min(b * num_m * num_n, _MAX_GRID),)
+        grid = (min(b * num_m * num_n, _max_grid(out_grad.device)),)
         with torch_device_fn.device(out_grad.device):
             _gemm_nn_batched_kernel[grid](
                 weight_flat,
