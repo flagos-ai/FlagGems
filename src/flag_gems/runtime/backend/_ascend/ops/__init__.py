@@ -594,6 +594,7 @@ from .sparse_sampled_addmm import sparse_sampled_addmm, sparse_sampled_addmm_out
 from .special_erf import special_erf
 from .special_erfc import special_erfc
 from .special_erfinv import special_erfinv
+from .special_erfinv_out import special_erfinv_out
 from .special_expit import special_expit
 from .special_expm1 import special_expm1
 from .special_log1p_out import special_log1p_out
@@ -1300,6 +1301,7 @@ __all__ = [
     "special_erf",
     "special_erfc",
     "special_erfinv",
+    "special_erfinv_out",
     "special_expit",
     "special_expm1",
     "special_log1p_out",
