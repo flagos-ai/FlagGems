@@ -753,6 +753,7 @@ def scatter_add_(x, dim, index, src):
 
         return common_scatter_add_(x, dim, index, src)
     dim = _validate_scatter(x, dim, index, src, None)
+    logger.debug("GEMS_KUNLUNXIN SCATTER_ADD_")
     assert x.dim() == index.dim() and x.dim() == src.dim(), "Invalid dim"
     dim = dim % x.ndim
     assert dim >= 0 and dim < x.dim(), "Invalid dim"
@@ -785,7 +786,11 @@ def scatter_add_(x, dim, index, src):
 
 
 def scatter_add(inp, dim, index, src):
-    if not _can_use_dense_scatter(inp, index, src) or dim % inp.ndim != inp.ndim - 1:
+    if (
+        not _can_use_dense_scatter(inp, index, src)
+        or dim % inp.ndim != inp.ndim - 1
+        or (torch.is_grad_enabled() and (inp.requires_grad or src.requires_grad))
+    ):
         from flag_gems.ops.scatter_add import scatter_add as common_scatter_add
 
         return common_scatter_add(inp, dim, index, src)

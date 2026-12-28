@@ -624,7 +624,9 @@ def _tle_scatter_src(inp, dim, index, src):
 
 
 def scatter(inp, dim, index, src, reduce=None):
-    if not _can_use_dense_scatter(inp, index, src):
+    if not _can_use_dense_scatter(inp, index, src) or (
+        torch.is_grad_enabled() and (inp.requires_grad or src.requires_grad)
+    ):
         from flag_gems.ops.scatter import scatter as common_scatter
 
         return common_scatter(inp, dim, index, src, reduce)

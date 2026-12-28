@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import random
 import time
 from contextlib import contextmanager
@@ -36,6 +37,47 @@ else:
 random.seed(time.time() // 100)
 
 
+def _scatter_reference(tensor, upcast=False):
+    # GCU300 TOPSOP aborts on int64 scatter indices. Move only the
+    # reference operands to CPU, keeping the index and candidate unchanged.
+    if flag_gems.vendor_name == "enflame" and not utils.int64_is_supported:
+        return tensor.cpu().double() if upcast else tensor.cpu()
+    return utils.to_reference(tensor, upcast=upcast)
+
+
+def _scatter_add_references(inp, dim, index, src, *, inplace=False):
+    # Check the ND low-precision path against the same input values on CPU.
+    # Preserve the existing native reference for dense 2D last-axis tests.
+    dense_2d_last = (
+        inp.ndim == index.ndim == src.ndim == 2
+        and dim % 2 == 1
+        and inp.is_contiguous()
+        and index.is_contiguous()
+        and index.shape[0] == inp.shape[0]
+        and src.stride(1) == 1
+        and src.shape[0] >= index.shape[0]
+        and src.shape[1] >= index.shape[1]
+    )
+    if (
+        flag_gems.vendor_name == "ascend"
+        and inp.ndim
+        and (
+            dim % inp.ndim != inp.ndim - 1
+            or (inp.dtype in (torch.float16, torch.bfloat16) and not dense_2d_last)
+        )
+    ):
+        ref_inp = inp.cpu().double()
+        ref_index = index.cpu()
+        ref_src = src.cpu().double()
+    else:
+        ref_inp = _scatter_reference(inp, upcast=True)
+        ref_index = _scatter_reference(index)
+        ref_src = _scatter_reference(src, upcast=True)
+    if inplace:
+        ref_inp = ref_inp.clone()
+    return ref_inp, ref_index, ref_src
+
+
 @contextmanager
 def _registered_dispatch(*ops):
     lib = torch.library.Library("aten", "IMPL")
@@ -48,6 +90,7 @@ def _registered_dispatch(*ops):
         flag_gems.current_work_registrar = previous_registrar
 
 
+@pytest.mark.scatter
 @pytest.mark.scatter_src
 @pytest.mark.parametrize("src_shape", SOURCE_SHAPES)
 @pytest.mark.parametrize("inp_shape", INPUT_SHAPES)
@@ -76,9 +119,9 @@ def test_scatter_src(src_shape, inp_shape, dim, dtype):
                 ii[dim] = slice(0, index.size(dim) + 1)
                 index[tuple(ii)] = torch.randperm(size_dim)[0:index_size_dim]
 
-    ref_inp = utils.to_reference(inp)
-    ref_index = utils.to_reference(index)
-    ref_src = utils.to_reference(src)
+    ref_inp = _scatter_reference(inp)
+    ref_index = _scatter_reference(index)
+    ref_src = _scatter_reference(src)
     ref_out = torch.scatter(ref_inp, dim, ref_index, ref_src)
     res_out = flag_gems.scatter(inp, dim, index, src)
 
@@ -115,9 +158,9 @@ def test_scatter_add_(src_shape, inp_shape, dim, dtype):
                 ii[dim] = slice(0, index.size(dim) + 1)
                 index[tuple(ii)] = torch.randperm(size_dim)[0:index_size_dim]
 
-    ref_inp = utils.to_reference(inp, upcast=True)
-    ref_index = utils.to_reference(index)
-    ref_src = utils.to_reference(src, upcast=True)
+    ref_inp, ref_index, ref_src = _scatter_add_references(
+        inp, dim, index, src, inplace=True
+    )
     ref_out = ref_inp.scatter_add_(dim, ref_index, ref_src)
     res_out = flag_gems.scatter_add_(inp, dim, index, src)
 
@@ -145,27 +188,37 @@ def test_scatter_add_2d_noncontiguous(layout, dim, dtype):
     index_shape = (rows, cols)
     inp_shape = (nodes, cols) if dim == 0 else (rows, nodes)
 
-    index = torch.arange(rows * cols, device=flag_gems.device).reshape(index_shape)
-    index = index % nodes
+    # GCU300 does not implement native Long remainder. Construct the same
+    # bounded index values on CPU there, then create every stride/broadcast
+    # view on the device, just as on the other backends.
+    index_device = (
+        "cpu"
+        if flag_gems.vendor_name == "enflame" and not utils.int64_is_supported
+        else flag_gems.device
+    )
+
+    def index_range(n):
+        return (torch.arange(n, dtype=torch.long, device=index_device) % nodes).to(
+            flag_gems.device
+        )
+
+    index = index_range(rows * cols).reshape(index_shape)
     src = torch.ones(index_shape, dtype=dtype, device=flag_gems.device)
     inp = torch.zeros(inp_shape, dtype=dtype, device=flag_gems.device)
     untouched = None
 
     if layout == "broadcast_index":
         if dim == 0:
-            index = (torch.arange(rows, device=flag_gems.device) % nodes).view(rows, 1)
+            index = index_range(rows).view(rows, 1)
         else:
-            index = (torch.arange(cols, device=flag_gems.device) % nodes).view(1, cols)
+            index = index_range(cols).view(1, cols)
         index = index.expand(index_shape)
     elif layout == "index_row_slice":
-        index = torch.arange(rows * 2 * cols, device=flag_gems.device)
-        index = (index.reshape(rows * 2, cols) % nodes)[::2, :]
+        index = index_range(rows * 2 * cols).reshape(rows * 2, cols)[::2, :]
     elif layout == "index_col_slice":
-        index = torch.arange(rows * cols * 2, device=flag_gems.device)
-        index = (index.reshape(rows, cols * 2) % nodes)[:, ::2]
+        index = index_range(rows * cols * 2).reshape(rows, cols * 2)[:, ::2]
     elif layout == "index_transpose":
-        index = torch.arange(cols * rows, device=flag_gems.device)
-        index = (index.reshape(cols, rows) % nodes).transpose(0, 1)
+        index = index_range(cols * rows).reshape(cols, rows).transpose(0, 1)
     elif layout == "src_row_slice":
         src = torch.ones((rows * 2, cols), dtype=dtype, device=flag_gems.device)[::2, :]
     elif layout == "src_col_slice":
@@ -185,9 +238,9 @@ def test_scatter_add_2d_noncontiguous(layout, dim, dtype):
     else:
         raise AssertionError(layout)
 
-    ref_inp = utils.to_reference(inp, upcast=True).clone()
-    ref_index = utils.to_reference(index)
-    ref_src = utils.to_reference(src, upcast=True)
+    ref_inp, ref_index, ref_src = _scatter_add_references(
+        inp, dim, index, src, inplace=True
+    )
     ref_out = ref_inp.scatter_add_(dim, ref_index, ref_src)
     data_ptr = inp.data_ptr()
     stride = inp.stride()
@@ -233,9 +286,7 @@ def test_scatter_add(src_shape, inp_shape, dim, dtype):
                 ii[dim] = slice(0, index.size(dim) + 1)
                 index[tuple(ii)] = torch.randperm(size_dim)[0:index_size_dim]
 
-    ref_inp = utils.to_reference(inp, upcast=True)
-    ref_index = utils.to_reference(index)
-    ref_src = utils.to_reference(src, upcast=True)
+    ref_inp, ref_index, ref_src = _scatter_add_references(inp, dim, index, src)
     ref_out = torch.scatter_add(ref_inp, dim, ref_index, ref_src)
     res_out = flag_gems.scatter_add(inp, dim, index, src)
 
@@ -273,15 +324,14 @@ def test_scatter_add_2d(inp_shape, dim, dtype):
             ii[dim] = slice(0, index.size(dim) + 1)
             index[tuple(ii)] = torch.randperm(size_dim)[0:index_size_dim]
 
-    ref_inp = utils.to_reference(inp, upcast=True)
-    ref_index = utils.to_reference(index)
-    ref_src = utils.to_reference(src, upcast=True)
+    ref_inp, ref_index, ref_src = _scatter_add_references(inp, dim, index, src)
     ref_out = torch.scatter_add(ref_inp, dim, ref_index, ref_src)
     res_out = flag_gems.scatter_add(inp, dim, index, src)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
+@pytest.mark.scatter_
 @pytest.mark.scatter_src_
 @pytest.mark.parametrize("src_shape", SOURCE_SHAPES)
 @pytest.mark.parametrize("inp_shape", INPUT_SHAPES)
@@ -310,9 +360,9 @@ def test_scatter_src_(src_shape, inp_shape, dim, dtype):
                 ii[dim] = slice(0, index.size(dim) + 1)
                 index[tuple(ii)] = torch.randperm(size_dim)[0:index_size_dim]
 
-    ref_inp = utils.to_reference(inp)
-    ref_index = utils.to_reference(index)
-    ref_src = utils.to_reference(src)
+    ref_inp = _scatter_reference(inp)
+    ref_index = _scatter_reference(index)
+    ref_src = _scatter_reference(src)
     ref_out = ref_inp.clone().scatter_(dim, ref_index, ref_src)
     res_out = flag_gems.scatter_(inp.clone(), dim, index, src)
 
@@ -336,6 +386,66 @@ def test_scatter_strided_source_last_index(inplace):
     utils.gems_assert_equal(actual.cpu(), expected)
     if inplace:
         utils.gems_assert_equal(dest.cpu(), expected)
+
+
+@pytest.mark.scatter
+@pytest.mark.scatter_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend shared fallback lowering"
+)
+@pytest.mark.parametrize(
+    "shape,index_shape,dim",
+    [
+        ((171, 7), (171, 3), 1),
+        ((3, 29, 7), (3, 25, 7), 1),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_scatter_ascend_checked_fallback_tail(shape, index_shape, dim, dtype, inplace):
+    # Exercise a partial tile beyond 512 updates and different non-scatter
+    # axes with source, index and output views over independent storage.
+    host = ((torch.arange(math.prod(shape)) % 17 - 8) / 8).reshape(shape).to(dtype)
+    values = (
+        ((torch.arange(math.prod(index_shape)) % 13 - 6) / 8)
+        .reshape(index_shape)
+        .to(dtype)
+    )
+    values.flatten()[0] = -0.0
+    axis_shape = [1] * len(shape)
+    axis_shape[dim] = index_shape[dim]
+    index = (
+        (shape[dim] - 1 - torch.arange(index_shape[dim], dtype=torch.long))
+        .reshape(axis_shape)
+        .expand(index_shape)
+    )
+    gold = host.scatter(dim, index, values)
+
+    def transfer(data):
+        backing = torch.full((*data.shape, 2), 11, dtype=data.dtype)
+        backing[..., 1].copy_(data)
+        backing = backing.to(flag_gems.device, copy=True)
+        return backing, backing[..., 1]
+
+    base, inp = transfer(host)
+    _, idx = transfer(index)
+    _, src = transfer(values)
+    ptr, strides = inp.data_ptr(), inp.stride()
+    op = flag_gems.scatter_ if inplace else flag_gems.scatter
+    out = op(inp, dim, idx, src)
+    assert out.dtype == dtype and out.device == inp.device
+    assert (out is inp) == inplace
+    if inplace:
+        assert out.data_ptr() == ptr and out.stride() == strides
+    else:
+        assert out.untyped_storage().data_ptr() != inp.untyped_storage().data_ptr()
+    cpu_out = out.cpu()
+    utils.gems_assert_equal(cpu_out, gold)
+    utils.gems_assert_equal(torch.signbit(cpu_out), torch.signbit(gold))
+    utils.gems_assert_equal(inp.cpu(), gold if inplace else host)
+    utils.gems_assert_equal(base[..., 0].cpu(), torch.full_like(host, 11))
+    utils.gems_assert_equal(idx.cpu(), index)
+    utils.gems_assert_equal(src.cpu(), values)
 
 
 @pytest.mark.scatter
@@ -368,6 +478,357 @@ def test_scatter_add_updates_original_nonlast_dimension(dtype, strided):
     )
     assert result is view
     utils.gems_assert_equal(base.cpu(), expected)
+
+
+@pytest.mark.scatter_add
+@pytest.mark.scatter_add_
+@pytest.mark.parametrize(
+    "shape,index_shape,dim",
+    [
+        ((7, 5, 3), (9, 3, 2), 0),
+        ((3, 33, 5), (2, 35, 3), 1),
+        ((2, 65, 4, 3), (2, 63, 2, 2), 1),
+        ((3, 5, 129, 2), (2, 4, 131, 1), 2),
+        ((9, 3), (11, 2), 0),
+        ((19,), (33,), 0),
+        ((3, 7), (2, 9), 1),
+        ((3, 5, 7), (2, 3, 9), 2),
+        ((2, 3, 4, 17), (1, 2, 3, 19), 3),
+        ((2, 2, 2, 2, 2, 2, 2, 17), (1, 2, 1, 2, 1, 2, 1, 19), 7),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("strided", [False, True])
+def test_scatter_add_nd_owner_layout(shape, index_shape, dim, dtype, strided):
+    # Keep separate, exact dyadic values and valid repeated indices even
+    # with source/index smaller than the destination on non-scatter axes.
+    host = ((torch.arange(math.prod(shape)) % 17 - 8) / 8).reshape(shape).to(dtype)
+    # The final column is never indexed. Merely adding zero to it can alter
+    # the signed-zero bit, so preserve it without arithmetic.
+    host.select(dim, shape[dim] - 1).fill_(-0.0)
+    source_shape = tuple(n + 1 for n in index_shape)
+    source = (
+        ((torch.arange(math.prod(source_shape)) % 13 - 6) / 16)
+        .reshape(source_shape)
+        .to(dtype)
+    )
+    indices = (
+        torch.arange(math.prod(index_shape), dtype=torch.int64)
+        % max(1, shape[dim] // 2)
+    ).reshape(index_shape)
+    gold = torch.scatter_add(host.double(), dim, indices, source.double()).to(dtype)
+
+    def transfer(x):
+        if not strided:
+            return x.to(flag_gems.device, copy=True), None
+        host_backing = torch.full((*x.shape, 2), 7, dtype=x.dtype)
+        host_backing[..., 1].copy_(x)
+        backing = host_backing.to(flag_gems.device, copy=True)
+        return backing[..., 1], backing
+
+    def readback(x, backing=None):
+        # GCU300 native strided copy can raise its internal rank above eight.
+        # Read the same contiguous backing storage as a flat device view,
+        # then reconstruct the original logical strided view on CPU.
+        if (
+            flag_gems.vendor_name == "enflame"
+            and not utils.int64_is_supported
+            and backing is not None
+            and backing.ndim > 8
+        ):
+            assert backing.is_contiguous()
+            assert (
+                backing.untyped_storage().data_ptr() == x.untyped_storage().data_ptr()
+            )
+            return (
+                backing.view(-1)
+                .cpu()
+                .as_strided(
+                    x.shape, x.stride(), x.storage_offset() - backing.storage_offset()
+                )
+            )
+        return x.cpu()
+
+    inp, backing = transfer(host)
+    idx, idx_backing = transfer(indices)
+    src, src_backing = transfer(source)
+    out = flag_gems.scatter_add(inp, dim, idx, src)
+    assert out.device == inp.device and out.dtype == dtype
+    assert out.data_ptr() != inp.data_ptr()
+    out_cpu = readback(out)
+    utils.gems_assert_equal(out_cpu, gold)
+    utils.gems_assert_equal(readback(inp, backing), host)
+    ptr, stride = inp.data_ptr(), inp.stride()
+    got = flag_gems.scatter_add_(inp, dim, idx, src)
+    assert got is inp and got.data_ptr() == ptr and got.stride() == stride
+    got_cpu = readback(got, backing)
+    utils.gems_assert_equal(got_cpu, gold)
+    utils.gems_assert_equal(torch.signbit(got_cpu), torch.signbit(gold))
+    utils.gems_assert_equal(torch.signbit(out_cpu), torch.signbit(gold))
+    utils.gems_assert_equal(readback(idx, idx_backing), indices)
+    utils.gems_assert_equal(readback(src, src_backing), source)
+    if backing is not None:
+        utils.gems_assert_equal(
+            readback(backing[..., 0], backing), torch.full(shape, 7, dtype=dtype)
+        )
+
+
+@pytest.mark.scatter_add
+@pytest.mark.scatter_add_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend destination-owner reduction"
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("positive_zero", [False, True])
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("dim", [0, 1])
+def test_scatter_add_nd_owner_zero_sign(dtype, positive_zero, inplace, dim):
+    # All contributions to the first destination are -0 unless a +0 is
+    # present. Include a second chunk and unindexed columns/rows. For the
+    # last-axis case, partial rows select the uniform ND path.
+    host = torch.full((5, 3) if dim == 0 else (3, 5), -0.0, dtype=dtype)
+    idx = torch.zeros((33, 2) if dim == 0 else (2, 33), dtype=torch.long)
+    val = torch.full(idx.shape, -0.0, dtype=dtype)
+    if positive_zero:
+        val[(-1, 0) if dim == 0 else (0, -1)] = 0.0
+    gold = torch.scatter_add(host.double(), dim, idx, val.double()).to(dtype)
+    device = flag_gems.device
+    inp = host.to(device, copy=True)
+    operation = flag_gems.scatter_add_ if inplace else flag_gems.scatter_add
+    got = operation(inp, dim, idx.to(device), val.to(device))
+    assert got.dtype == dtype and got.device == inp.device
+    assert (got is inp) == inplace
+    got_cpu = got.cpu()
+    utils.gems_assert_equal(got_cpu, gold)
+    utils.gems_assert_equal(torch.signbit(got_cpu), torch.signbit(gold))
+
+
+@pytest.mark.scatter
+@pytest.mark.scatter_
+@pytest.mark.scatter_add
+@pytest.mark.scatter_add_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "enflame" or utils.int64_is_supported,
+    reason="GCU300 does not support global atomic additions",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("transposed", [False, True])
+@pytest.mark.parametrize("legacy_reduce", [False, True])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_scatter_gcu300_add_slice_owners(dtype, transposed, legacy_reduce, inplace):
+    # Enough independent rows to exercise vector owners and a partial final
+    # tile. Use repeated destinations, a sliced backing tensor and a
+    # broadcast index. Transposition selects the same contract along dim 0.
+    rows, width = 259, 11
+    host = torch.full((rows, 2 * width + 1), 6, dtype=dtype)
+    host[:, 1::2] = -0.0
+    ids = torch.tensor([1, 1, 0, 10, 1, 7, 10, 10, 7], dtype=torch.int64)
+    vals = (torch.arange(rows * ids.numel()).reshape(rows, -1) % 7 - 3).to(dtype)
+    vals /= 8
+    index = ids.expand(rows, -1)
+    x = host[:, 1::2]
+    dim = 0 if transposed else 1
+    if transposed:
+        x, index, vals = x.T, index.T, vals.T
+    gold = torch.scatter_add(x.double(), dim, index, vals.double()).to(dtype)
+    expected_backing = host.clone()
+    dest = expected_backing[:, 1::2]
+    if transposed:
+        dest = dest.T
+    dest.copy_(gold)
+
+    name = "scatter" if legacy_reduce else "scatter_add"
+    if inplace:
+        name += "_"
+    op = getattr(flag_gems, name)
+    kwargs = {"reduce": "add"} if legacy_reduce else {}
+
+    # Independent fresh storage for each execution; neither repeated use
+    # nor a prior in-place write may change the next reference input.
+    for _ in range(2):
+        backing = host.to(flag_gems.device, copy=True)
+        inp = backing[:, 1::2]
+        idx = ids.to(inp.device).expand(rows, -1)
+        if transposed:
+            inp, idx = inp.T, idx.T
+        src = vals.to(inp.device)
+        stride, ptr = inp.stride(), inp.data_ptr()
+        out = op(inp, dim, idx, src, **kwargs)
+        assert out.dtype == inp.dtype and out.device == inp.device
+        assert (out is inp) == inplace
+        out_cpu = out.cpu()
+        utils.gems_assert_equal(out_cpu, gold)
+        utils.gems_assert_equal(torch.signbit(out_cpu), torch.signbit(gold))
+        utils.gems_assert_equal(idx.cpu(), index)
+        utils.gems_assert_equal(src.cpu(), vals)
+        if inplace:
+            assert out.data_ptr() == ptr and out.stride() == stride
+            utils.gems_assert_equal(backing.cpu(), expected_backing)
+        else:
+            assert out.untyped_storage().data_ptr() != inp.untyped_storage().data_ptr()
+            utils.gems_assert_equal(backing.cpu(), host)
+
+
+@pytest.mark.scatter_
+@pytest.mark.scatter_add_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "enflame" or utils.int64_is_supported,
+    reason="GCU300 logical destination-owner reduction",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("legacy_reduce", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+def test_scatter_gcu300_negative_destination_zero_sign(dtype, legacy_reduce, empty):
+    # Inverting the physical arithmetic before exposing the logical view
+    # changes the sign of exact cancellation. Check both logical and physical
+    # zero signs, NaN/Inf propagation, and backing tensor holes.
+    x = torch.tensor([[0.5, -0.0, 1.0, float("inf"), -float("inf"), 3]], dtype=dtype)
+    vals = torch.tensor([[-0.5, -0.0, float("nan"), -float("inf"), 1]], dtype=dtype)
+    ids = torch.tensor([[0, 1, 2, 3, 4]], dtype=torch.long)
+    if empty:
+        vals, ids = vals[:, :0], ids[:, :0]
+    gold = torch.scatter_add(x.double(), 1, ids, vals.double()).to(dtype)
+    host = torch.full((1, x.numel() * 2 + 1), 9, dtype=dtype)
+    host[:, 1::2] = -x
+    expected = host.clone()
+    expected[:, 1::2] = -gold
+    backing = host.to(flag_gems.device, copy=True)
+    inp = backing[:, 1::2]._neg_view()
+    op = flag_gems.scatter_ if legacy_reduce else flag_gems.scatter_add_
+    kwargs = {"reduce": "add"} if legacy_reduce else {}
+    stride, ptr = inp.stride(), inp.data_ptr()
+    device_ids = ids.to(inp.device)
+    device_vals = vals.to(inp.device)
+    # Separate transfer from the operation: a moved NaN or signed zero in
+    # either the physical input backing or the source is already an error.
+    initial = backing.cpu()
+    actual_vals = device_vals.cpu()
+    utils.gems_assert_equal(initial, host, equal_nan=True)
+    utils.gems_assert_equal(actual_vals, vals, equal_nan=True)
+    utils.gems_assert_equal(device_ids.cpu(), ids)
+    utils.gems_assert_equal(
+        torch.signbit(initial[host == 0]), torch.signbit(host[host == 0])
+    )
+    utils.gems_assert_equal(
+        torch.signbit(actual_vals[vals == 0]), torch.signbit(vals[vals == 0])
+    )
+    out = op(inp, 1, device_ids, device_vals, **kwargs)
+    assert out is inp and inp.is_neg() and inp.stride() == stride
+    assert inp.data_ptr() == ptr and out.dtype == dtype and out.device == inp.device
+    physical = backing.cpu()
+    logical = -physical[:, 1::2]
+    utils.gems_assert_equal(logical, gold, equal_nan=True)
+    utils.gems_assert_equal(physical, expected, equal_nan=True)
+    utils.gems_assert_equal(
+        torch.signbit(logical[gold == 0]), torch.signbit(gold[gold == 0])
+    )
+    utils.gems_assert_equal(
+        torch.signbit(physical[expected == 0]), torch.signbit(expected[expected == 0])
+    )
+
+
+@pytest.mark.scatter_add_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "enflame" or utils.int64_is_supported,
+    reason="GCU300 signed destination materialization",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("dim", [0, 1])
+@pytest.mark.parametrize("negative_source", [False, True])
+def test_scatter_gcu300_negative_destination_strided_source(
+    dtype, dim, negative_source
+):
+    # Odd source length, independent strided backing allocations, repeated
+    # destinations and non-finite values. Keep the source's logical sign
+    # independent of the always-negative destination view.
+    x = torch.tensor(
+        [[0.5, -0.0, 1.0, float("inf"), -float("inf")], [-0.0, 1.5, 2.0, 0.0, 3.0]],
+        dtype=dtype,
+    )
+    source = torch.tensor(
+        [
+            [-0.5, -0.0, float("nan"), -float("inf"), 1, -1, 2],
+            [-0.0, 0.0, 1, -1, float("inf"), 0, 2],
+        ],
+        dtype=dtype,
+    )
+    index = torch.tensor([[0, 1, 2, 3, 4, 2, 0], [0, 0, 1, 1, 2, 3, 4]])
+    if dim == 0:
+        x, source, index = x.T, source.T, index.T
+    gold = torch.scatter_add(x.double(), dim, index, source.double()).to(dtype)
+
+    def transfer(data, negative):
+        physical = torch.full((*data.shape, 2), 9, dtype=dtype)
+        physical[..., 1].copy_(-data if negative else data)
+        backing = physical.to(flag_gems.device, copy=True)
+        view = backing[..., 1]
+        return physical, backing, view._neg_view() if negative else view
+
+    host, backing, inp = transfer(x, True)
+    source_host, source_backing, src = transfer(source, negative_source)
+    index = index.to(inp.device)
+    stride, ptr = inp.stride(), inp.data_ptr()
+    out = flag_gems.scatter_add_(inp, dim, index, src)
+    assert out is inp and inp.is_neg() and inp.stride() == stride
+    assert out.data_ptr() == ptr and out.dtype == dtype and out.device == inp.device
+    expected = host.clone()
+    expected[..., 1].copy_(-gold)
+    actual = backing.cpu()
+    utils.gems_assert_equal(actual, expected, equal_nan=True)
+    utils.gems_assert_equal(
+        torch.signbit(actual[expected == 0]), torch.signbit(expected[expected == 0])
+    )
+    logical = -actual[..., 1]
+    utils.gems_assert_equal(logical, gold, equal_nan=True)
+    utils.gems_assert_equal(
+        torch.signbit(logical[gold == 0]), torch.signbit(gold[gold == 0])
+    )
+    utils.gems_assert_equal(source_backing.cpu(), source_host, equal_nan=True)
+
+
+@pytest.mark.scatter_add_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "enflame" or utils.int64_is_supported,
+    reason="GCU300 signed BF16 destination writeback",
+)
+def test_scatter_gcu300_negative_destination_bf16_rounds_to_nearest_even():
+    dtype = torch.bfloat16
+    max_value = torch.finfo(dtype).max
+    x = torch.tensor(
+        [1, 1 + 2**-7, -1, -1 - 2**-7, 1, -1, 0.0, -0.0, max_value, -max_value],
+        dtype=dtype,
+    )
+    values = torch.tensor(
+        [
+            2**-8,
+            2**-8,
+            -(2**-8),
+            -(2**-8),
+            3 * 2**-9,
+            -3 * 2**-9,
+            2**-133,
+            -0.0,
+            2**119,
+            -(2**119),
+        ],
+        dtype=dtype,
+    )
+    index = torch.arange(x.numel())
+    gold = torch.scatter_add(x.double(), 0, index, values.double()).to(dtype)
+    host = torch.full((x.numel(), 2), 9, dtype=dtype)
+    host[:, 1].copy_(-x)
+    expected = host.clone()
+    expected[:, 1].copy_(-gold)
+    backing = host.to(flag_gems.device, copy=True)
+    inp = backing[:, 1]._neg_view()
+    src = values.to(inp.device)
+    ids = index.to(inp.device)
+    assert flag_gems.scatter_add_(inp, 0, ids, src) is inp
+    assert inp.is_neg() and inp.stride() == (2,)
+    actual = backing.cpu()
+    # Raw CPU bit patterns independently check ties, subnormals, overflows,
+    # signed zeros and untouched physical storage without native GCU casts.
+    utils.gems_assert_equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
 @pytest.mark.scatter
@@ -564,6 +1025,30 @@ def test_scatter_lazy_negative(dtype, neg_input, neg_src, add):
 
 @pytest.mark.scatter
 @pytest.mark.scatter_add
+@pytest.mark.parametrize("add", [False, True])
+@pytest.mark.parametrize("strided", [False, True])
+def test_scatter_lazy_negative_gradient(add, strided):
+    x = torch.ones((2, 4), device=flag_gems.device, requires_grad=True)
+    src = torch.ones((2, 2), device=x.device, requires_grad=True)
+    index = torch.tensor([[1, 2], [2, 1]], device=x.device)
+    inp, values = x._neg_view(), src._neg_view()
+    grad = torch.arange(1, 17, dtype=x.dtype, device=x.device).reshape(2, 8)
+    grad = (grad[:, 1::2] if strided else grad.reshape(-1)[:8].view(2, 4))._neg_view()
+    if add:
+        y = flag_gems.scatter_add(inp, 1, index, values)
+    else:
+        y = flag_gems.scatter(inp, 1, index, values)
+    dx, ds = torch.autograd.grad(y, (inp, values), grad)
+    expected = _scatter_logical_cpu(grad).clone()
+    source = expected.gather(1, index.cpu())
+    if not add:
+        expected.scatter_(1, index.cpu(), 0)
+    utils.gems_assert_equal(_scatter_logical_cpu(dx), expected)
+    utils.gems_assert_equal(_scatter_logical_cpu(ds), source)
+
+
+@pytest.mark.scatter
+@pytest.mark.scatter_add
 @pytest.mark.parametrize("operand", ["input", "source", "index", "all"])
 @pytest.mark.parametrize("add", [False, True])
 def test_scatter_integer_negative_view(operand, add):
@@ -604,6 +1089,25 @@ def test_scatter_integer_negative_view(operand, add):
             utils.gems_assert_equal(actual._neg_view().cpu(), -original)
         else:
             utils.gems_assert_equal(actual.cpu(), original)
+
+
+@pytest.mark.scatter
+@pytest.mark.scatter_add
+@pytest.mark.parametrize("add", [False, True])
+def test_scatter_negative_index_backward(add):
+    logical = torch.tensor([[0, 2], [3, 1]], dtype=torch.int64)
+    index = (-logical).to(flag_gems.device)._neg_view()
+    assert index.is_neg()
+    x = torch.ones((2, 4), device=index.device, requires_grad=True)
+    src = torch.ones((2, 2), device=index.device, requires_grad=True)
+    if add:
+        out = flag_gems.scatter_add(x, 1, index, src)
+    else:
+        out = flag_gems.scatter(x, 1, index, src)
+    grad = torch.arange(1, 9, dtype=torch.float32).reshape(2, 4)
+    dx, ds = torch.autograd.grad(out, (x, src), grad.to(index.device))
+    utils.gems_assert_equal(ds.cpu(), grad.gather(1, logical))
+    utils.gems_assert_equal(dx.cpu(), grad if add else grad.scatter(1, logical, 0))
 
 
 @pytest.mark.scatter_add_
@@ -699,6 +1203,37 @@ def test_scatter_add_repeated_rows(rows, cols, dtype):
 
 
 @pytest.mark.scatter
+@pytest.mark.scatter_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("packed", [False, True])
+def test_scatter_backward_saved_index_tail(dtype, packed):
+    # The last destination in row two must not also clear row zero.
+    index = torch.tensor([[1, 1], [3, 2], [3, 3]], dtype=torch.int64)
+    grad = torch.arange(1, 13, dtype=torch.float64).reshape(3, 4) / 8
+    dx = grad.clone()
+    dx[0, 1] = 0
+    dx[1, 2:] = 0
+    dx[2, 3] = 0
+    dv = torch.stack([grad[r, ids] for r, ids in enumerate(index)])
+
+    def pack(tensor):
+        if not packed:
+            return tensor
+        storage = torch.zeros(
+            (*tensor.shape, 2), device=tensor.device, dtype=tensor.dtype
+        )
+        return storage[..., 1].copy_(tensor)
+
+    x = torch.zeros((3, 4), device=flag_gems.device, dtype=dtype, requires_grad=True)
+    src = torch.ones((3, 2), device=x.device, dtype=dtype, requires_grad=True)
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        out = flag_gems.ops.scatter(x, 1, index.to(x.device), src)
+        actual = torch.autograd.grad(out, (x, src), grad.to(x.device, dtype))
+    for result, expected in zip(actual, (dx, dv)):
+        utils.gems_assert_equal(result.cpu(), expected.to(dtype))
+
+
+@pytest.mark.scatter
 @pytest.mark.scatter_add
 @pytest.mark.parametrize("inplace", [False, True])
 @pytest.mark.parametrize("kind", ["src", "reduce", "add"])
@@ -764,3 +1299,17 @@ def test_scatter_registered_gradient_sign(add, lazy):
         utils.gems_assert_equal(_scatter_logical_cpu(value), expected.float())
     assert upstream.is_neg() == lazy
     utils.gems_assert_equal(_scatter_logical_cpu(upstream), grad)
+
+
+@pytest.mark.scatter
+@pytest.mark.parametrize("first", [0, 1])
+def test_scatter_overwrite_padded_gradient(first):
+    # K=3 pads to four histogram lanes. Only the first row can touch bin 0.
+    x = torch.ones((2, 5), device=flag_gems.device, requires_grad=True)
+    src = torch.ones((2, 3), device=x.device, requires_grad=True)
+    idx = torch.tensor([[first, 2, 4], [1, 3, 4]], dtype=torch.int64)
+    grad = torch.arange(1, 11, dtype=x.dtype).reshape_as(x)
+    out = flag_gems.scatter(x, 1, idx.to(x.device), src)
+    dx, ds = torch.autograd.grad(out, (x, src), grad.to(x.device))
+    utils.gems_assert_equal(dx.cpu(), grad.scatter(1, idx, 0))
+    utils.gems_assert_equal(ds.cpu(), grad.gather(1, idx))
