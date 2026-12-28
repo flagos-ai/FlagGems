@@ -400,7 +400,13 @@ _scatter_func = ScatterFunction()
 
 
 def scatter(inp, dim, index, src, reduce=None):
-    if not _can_use_dense_scatter(inp, index, src):
+    # The dense kernel writes into a clone without recording the source VJP.
+    needs_grad = (
+        reduce is None
+        and torch.is_grad_enabled()
+        and (inp.requires_grad or src.requires_grad)
+    )
+    if needs_grad or not _can_use_dense_scatter(inp, index, src):
         from flag_gems.ops.scatter import scatter as common_scatter
 
         return common_scatter(inp, dim, index, src, reduce)
