@@ -20,8 +20,10 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.softplus import _check_overlap
+from flag_gems.ops.softplus import softplus_backward_out as _shared_backward_out
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import tl_extra_shim
+from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
 """Bounded compiled-code cache using public Triton launchers.
 
@@ -454,3 +456,42 @@ def softplus_backward(grad_output, self=None, beta=1.0, threshold=20.0):
         if self is None:
             return _SoftplusFunction.apply(grad_output, beta, threshold)
         return _backward(grad_output, self, beta, threshold)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, True, False, False], promotion_methods=[(0, 1, "DEFAULT")]
+)
+@triton.jit
+def _softplus_bf16_out(grad, x, beta, threshold):
+    # The out overload rounds both operands to the destination dtype first.
+    # HCU cannot lower a direct FP64 to BF16 conversion.
+    g = grad.to(tl.float32).to(tl.bfloat16).to(tl.float32)
+    v = x.to(tl.float32).to(tl.bfloat16).to(tl.float32)
+    z = v * beta
+    ez = tl_extra_shim.exp(z)
+    return tl.where(z > threshold, g, g * ez / (ez + 1.0))
+
+
+def softplus_backward_out(grad_output, self, beta=1.0, threshold=20.0, *, grad_input):
+    logger.debug("GEMS_HYGON SOFTPLUS_BACKWARD_OUT")
+    if (
+        not isinstance(grad_input, torch.Tensor)
+        or grad_input.dtype != torch.bfloat16
+        or torch.float64 not in (grad_output.dtype, self.dtype)
+    ):
+        return _shared_backward_out(
+            grad_output, self, beta, threshold, grad_input=grad_input
+        )
+    if grad_output.is_complex() or self.is_complex():
+        raise RuntimeError("backward requires real-valued inputs")
+    if grad_output.device != self.device or grad_input.device != self.device:
+        raise RuntimeError("gradient, input and destination must be on the same device")
+    _check_overlap(grad_input, grad_output)
+    _check_overlap(grad_input, self)
+    shape = torch.broadcast_shapes(grad_output.shape, self.shape)
+    if grad_input.shape != shape:
+        grad_input.resize_(shape)
+    with torch_device_fn.device(self.device):
+        return _softplus_bf16_out(
+            grad_output, self, float(beta), float(threshold), out0=grad_input
+        )
