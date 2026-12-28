@@ -140,8 +140,9 @@ def fused_add_rms_norm(x, residual, normalized_shape, weight, eps=1e-5):
     with torch_device_fn.device(x.device):
         if N <= 4096:
             BLOCK_SIZE = triton.next_power_of_2(N)
+            num_warps = min(4, max(1, BLOCK_SIZE // 32))
             fused_add_rms_norm_kernel[M,](
-                x, residual, weight, N, 1, N, 1, N, eps, BLOCK_SIZE
+                x, residual, weight, N, 1, N, 1, N, eps, BLOCK_SIZE, num_warps=num_warps
             )
         else:
             BLOCK_SIZE = 1024
