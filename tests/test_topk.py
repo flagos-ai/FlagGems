@@ -419,7 +419,8 @@ def test_gfx938_bf16_topk_graph(rows, width):
 
 @pytest.mark.topk
 @pytest.mark.skipif(
-    flag_gems.topk.__module__ != "flag_gems.ops.topk",
+    flag_gems.vendor_name != "hygon"
+    and flag_gems.topk.__module__ != "flag_gems.ops.topk",
     reason="Requires the generic bitonic topk implementation",
 )
 @pytest.mark.parametrize(
@@ -433,13 +434,13 @@ def test_gfx938_bf16_topk_graph(rows, width):
 )
 @pytest.mark.parametrize("runtime_width", [False, True])
 def test_topk_padding_indices(n, k, largest, prefix, runtime_width, monkeypatch):
-    if runtime_width:
-        topk_op = import_module(flag_gems.topk.__module__)
-        monkeypatch.setattr(
-            topk_op,
-            "_dispatch_topk_single_stage_kernel",
-            topk_op._topk_single_stage_kernel_runtime,
-        )
+    topk_op = import_module("flag_gems.ops.topk")
+    kernel = (
+        topk_op._topk_single_stage_kernel_runtime
+        if runtime_width
+        else topk_op.topk_single_stage_kernel
+    )
+    monkeypatch.setattr(topk_op, "_dispatch_topk_single_stage_kernel", kernel)
     fill = float("-inf") if largest else float("inf")
     x_cpu = torch.full((1, n), fill, dtype=torch.float32, device="cpu")
     x_cpu[0, : len(prefix)] = torch.tensor(prefix, dtype=x_cpu.dtype, device="cpu")
