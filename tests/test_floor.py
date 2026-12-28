@@ -94,6 +94,43 @@ def test_floor_byte(shape, dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
 
+@pytest.mark.floor
+@pytest.mark.skipif(not utils.fp64_is_supported, reason="FP64 is unavailable")
+def test_floor_float64_keeps_every_bit():
+    # The first two values lie within the float32 resolution of an integer and
+    # the last three lie outside the resolution or the range of float32.
+    inp = torch.tensor(
+        [1.0 - 2.0**-30, -1.0 - 2.0**-30, 1 + 2.0**-30, 2.0**53 + 2.0, 1e300, -1e300],
+        dtype=torch.float64,
+        device=flag_gems.device,
+    )
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.floor(ref_inp)
+    res_out = flag_gems.floor(inp)
+
+    assert res_out.dtype == inp.dtype
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.floor
+@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
+def test_floor_integer_input(dtype):
+    # An integer is its own floor, and values above 2**24 are not exact in float32.
+    info = torch.iinfo(dtype)
+    inp = torch.tensor(
+        [int(info.min), -(2**24) - 1, -1, 0, 1, 2**24 + 1, int(info.max)],
+        dtype=torch.int64,
+    )
+    inp = inp.clamp(int(info.min), int(info.max)).to(dtype).to(flag_gems.device)
+
+    ref_out = torch.floor(inp.cpu())
+    res_out = flag_gems.floor(inp)
+
+    assert res_out.dtype == dtype
+    utils.gems_assert_equal(res_out, ref_out)
+
+
 # ---------------------------------------------------------------------------
 # Extended coverage: value-range grid x shape x dtype, scalar params, broadcast.
 # ---------------------------------------------------------------------------

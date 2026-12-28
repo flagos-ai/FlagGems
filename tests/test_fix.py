@@ -47,6 +47,23 @@ def test_fix_byte(shape, dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
 
+@pytest.mark.fix
+@pytest.mark.skipif(not utils.fp64_is_supported, reason="FP64 is unavailable")
+def test_fix_float64_keeps_every_bit():
+    # float32 has neither the resolution nor the range of float64.
+    inp = torch.tensor(
+        [2.0**53 + 2.0, -(2.0**53 + 2.0), 1e300, -1e300, -0.5, 1 + 2.0**-30],
+        dtype=torch.float64,
+        device=flag_gems.device,
+    )
+
+    ref_out = torch.fix(utils.to_reference(inp))
+    res_out = flag_gems.fix(inp)
+
+    assert res_out.dtype == inp.dtype
+    utils.gems_assert_equal(res_out, ref_out)
+
+
 # ---------------------------------------------------------------------------
 # fix spec grid
 #

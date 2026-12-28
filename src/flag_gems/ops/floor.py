@@ -26,7 +26,13 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def floor_func(x):
-    return tl.floor(x.to(tl.float32)).to(x.dtype)
+    # An integer is its own floor, and float32 cannot hold every float64.
+    if x.dtype == tl.float64:
+        return tl.floor(x)
+    elif x.dtype.is_floating():
+        return tl.floor(x.to(tl.float32)).to(x.dtype)
+    else:
+        return x
 
 
 class FloorFunction(torch.autograd.Function):

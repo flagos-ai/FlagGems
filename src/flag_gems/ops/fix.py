@@ -34,12 +34,17 @@ def _fix_trunc_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
     x = tl.load(x_ptr + offsets, mask=mask)
 
-    # Upcast to fp32 for stable math, then cast back to input dtype
-    x_fp32 = x.to(tl.float32)
-    res_pos = tl.floor(x_fp32)
-    res_neg = tl.ceil(x_fp32)
-    res_fp32 = tl.where(x_fp32 >= 0, res_pos, res_neg)
-    res = res_fp32.to(x.dtype)
+    # Truncation toward zero: floor for x >= 0, ceil for x < 0.
+    if x.dtype == tl.float64:
+        # float32 cannot hold every float64, so this type is truncated as it is.
+        res = tl.where(x >= 0, tl.floor(x), tl.ceil(x))
+    else:
+        # Upcast to fp32 for stable math, then cast back to input dtype
+        x_fp32 = x.to(tl.float32)
+        res_pos = tl.floor(x_fp32)
+        res_neg = tl.ceil(x_fp32)
+        res_fp32 = tl.where(x_fp32 >= 0, res_pos, res_neg)
+        res = res_fp32.to(x.dtype)
 
     tl.store(out_ptr + offsets, res, mask=mask)
 
