@@ -133,6 +133,8 @@ def test_heuristics_for_num_warps():
         assert shape_utils.heuristics_for_num_warps(1024) == 4
         assert shape_utils.heuristics_for_num_warps(2048) == 8
         assert shape_utils.heuristics_for_num_warps(4096) == 16
+        if device.vendor_name == "nvidia":
+            assert shape_utils.heuristics_for_num_warps(64) == 2
 
 
 def test_compute_stride_contiguous():
