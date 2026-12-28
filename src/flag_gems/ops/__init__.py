@@ -1873,7 +1873,7 @@ from flag_gems.ops.squeeze_ import squeeze_, squeeze__dim, squeeze__dims
 from flag_gems.ops.squeeze_copy import squeeze_copy
 from flag_gems.ops.sspaddmm import sspaddmm, sspaddmm_out
 from flag_gems.ops.stack import stack
-from flag_gems.ops.std import std
+from flag_gems.ops.std import std, std_backward
 from flag_gems.ops.std_mean import (
     std_mean,
     std_mean_correction,
@@ -3870,6 +3870,7 @@ __all__ = [
     "standard_gamma_backward",
     "standard_gamma_grad",
     "std",
+    "std_backward",
     "std_mean",
     "std_mean_correction",
     "std_mean_correction_names",

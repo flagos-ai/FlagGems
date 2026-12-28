@@ -466,6 +466,34 @@ def _std_backward_impl(
     return grad
 
 
+def std_backward(
+    x,
+    mean,
+    std,
+    grad_output,
+    keep_shape,
+    denominator,
+    count,
+    *,
+    native_empty_dim_correction_one=False,
+    global_complex_nan=False,
+):
+    """Compute the std VJP using tensors and reduction state saved in forward."""
+    logger.debug("GEMS STD_BACKWARD")
+    return _std_backward_impl(
+        x,
+        mean,
+        std,
+        grad_output,
+        None,
+        keep_shape,
+        denominator,
+        count,
+        native_empty_dim_correction_one=native_empty_dim_correction_one,
+        global_complex_nan=global_complex_nan,
+    )
+
+
 class _Std(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, dim, correction, keepdim):
@@ -494,12 +522,11 @@ class _Std(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         x, mean, std = ctx.saved_tensors
-        grad = _std_backward_impl(
+        grad = std_backward(
             x,
             mean,
             std,
             grad_output,
-            None,
             ctx.keep_shape,
             ctx.denominator,
             ctx.count,
