@@ -75,7 +75,7 @@ class CudnnConvolutionTranspose(torch.autograd.Function):
         deterministic,
         allow_tf32,
     ):
-        logger.debug("GEMS_ENFLAME CUDNN_CONV_TRANSPOSE")
+        logger.debug("GEMS_ENFLAME_GCU400 CUDNN_CONV_TRANSPOSE")
         assert weight.ndim == 4, "Weights must be 4D for conv_transpose2d"
         assert input.ndim == 4, "Input must be 4D for conv_transpose2d"
 
@@ -124,7 +124,7 @@ class CudnnConvolutionTranspose(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        logger.debug("GEMS_ENFLAME CUDNN_CONV_TRANSPOSE_VJP")
+        logger.debug("GEMS_ENFLAME_GCU400 CUDNN_CONV_TRANSPOSE_VJP")
         input, weight = ctx.saved_tensors
 
         stride = ctx.stride
@@ -202,7 +202,7 @@ def cudnn_convolution_transpose(
     allow_tf32=True,
 ):
     # Handle default values
-    logger.debug("GEMS_ENFLAME CUDNN_CONVOLUTION_TRANSPOSE")
+    logger.debug("GEMS_ENFLAME_GCU400 CUDNN_CONVOLUTION_TRANSPOSE")
     padding = _pair(padding)
     output_padding = _pair(output_padding)
     stride = _pair(stride)

@@ -39,11 +39,14 @@ scalarizes every element access.  BLOCK=8192 is the largest tile that fits the
 192 KiB UB budget (32768 needs 384 KiB).
 """
 
+import logging
+
 import torch
-import torch_npu  # noqa: F401
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 8192
 _TINY = 128
@@ -111,6 +114,11 @@ def _vector_cores(dev):
 
 
 def le_scalar(A, B):
+    logger.debug("GEMS_ASCEND LE_SCALAR")
+    if A.dtype == torch.float64 and isinstance(B, (bool, int, float)):
+        from flag_gems.runtime.backend._ascend.compare_fp64 import compare_scalar
+
+        return compare_scalar(A, B, "le")
     n = A.numel()
     buf = torch.empty(n, dtype=torch.uint8, device=A.device)
     if n == 0:

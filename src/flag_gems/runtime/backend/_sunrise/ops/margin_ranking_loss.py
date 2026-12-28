@@ -321,4 +321,5 @@ def margin_ranking_loss(x1, x2, target, margin=0.0, reduction="mean"):
         >>> target = torch.ones(4, device='cuda')
         >>> loss = margin_ranking_loss(x1, x2, target, margin=1.0)
     """
+    logger.debug("GEMS_SUNRISE MARGIN_RANKING_LOSS")
     return MarginRankingLossOp.apply(x1, x2, target, margin, reduction)

@@ -96,7 +96,7 @@ def _unpack_dual(dual: torch.Tensor, level: int) -> tuple:
 
     Only the default overload exists for this operator (no ``.out`` variant),
     and the schema marks the primal output as aliasing (``Tensor(a)``).
-    logger.debug("GEMS_ENFLAME _UNPACK_DUAL")
+    logger.debug("GEMS_ENFLAME_GCU400 _UNPACK_DUAL")
 
     Enflame-local hot-path deviation (gcu400 copy): the operator has no
     device kernel, so its whole cost is host-side dispatch -- the one
@@ -112,4 +112,5 @@ def _unpack_dual(dual: torch.Tensor, level: int) -> tuple:
     is therefore absent from that diagnostic trace, matching the established
     no-trace host-op precedent of ``alias`` and ``_coalesced_``.
     """
+    logger.debug("GEMS_ENFLAME_GCU400 _UNPACK_DUAL")
     return _REDISPATCH(_FALLBACK_KEYSET, dual, level)

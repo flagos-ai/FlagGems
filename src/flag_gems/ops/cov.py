@@ -19,17 +19,16 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
+from flag_gems.utils.dot_precision import dot_input_precision
 
 logger = logging.getLogger(__name__)
 
-# Both AMD and Enflame reject tf32/tf32x3 -- AMD accepts only
-# ieee/bf16x3/bf16x6, and Enflame's `tl.dot` asserts
-# `input_precision must be one of ('ieee',)` -- so those two fall back to
-# full-precision ieee; every other backend keeps tf32/tf32x3.
-_NEEDS_IEEE_DOT = runtime.device.vendor_name in ("amd", "enflame")
-_DOT_PRECISION_HIGH = tl.constexpr("ieee" if _NEEDS_IEEE_DOT else "tf32x3")
-_DOT_PRECISION = tl.constexpr("ieee" if _NEEDS_IEEE_DOT else "tf32")
+# Not every backend implements tf32/tf32x3: AMD accepts only ieee/bf16x3/bf16x6,
+# and Enflame/Hygon assert `input_precision must be one of ('ieee',)`. Ask the
+# backend for its allowed set and fall back to full-precision ieee where the
+# requested precision is unavailable; backends that support it keep tf32/tf32x3.
+_DOT_PRECISION_HIGH = tl.constexpr(dot_input_precision("tf32x3"))
+_DOT_PRECISION = tl.constexpr(dot_input_precision("tf32"))
 
 
 @triton.jit

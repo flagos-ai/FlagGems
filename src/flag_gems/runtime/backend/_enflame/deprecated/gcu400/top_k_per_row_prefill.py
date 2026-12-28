@@ -1530,7 +1530,7 @@ def top_k_per_row_prefill(
     in one full sweep, then run the exact bisect on that small candidate set.
     Rows whose candidate set is unusable fall back to the 34-sweep bisect.
     """
-    logger.debug("GEMS_ENFLAME TOP_K_PER_ROW_PREFILL")
+    logger.debug("GEMS_ENFLAME_GCU400 TOP_K_PER_ROW_PREFILL")
 
     assert num_rows == logits.shape[0]
     vocab_size = logits.shape[1]

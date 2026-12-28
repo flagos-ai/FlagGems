@@ -28,11 +28,14 @@ masked tl.store on program 0 only (dsa.copy has no mask; this build also require
 a pointer *tensor* destination for a UB->GM copy).
 """
 
+import logging
+
 import torch
-import torch_npu  # noqa: F401  (must be imported before triton)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # Constant-tile byte budgets in UB (~192 KB per vector core).  Multiples of 512 B
 # keep every tile start 512 B aligned in GM (MTE burst preference).
@@ -126,6 +129,7 @@ def new_full(
     requires_grad=False,
     pin_memory=False,
 ):
+    logger.debug("GEMS_ASCEND NEW_FULL")
     if dtype is None:
         dtype = self.dtype
     if device is None:

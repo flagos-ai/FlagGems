@@ -20,6 +20,7 @@ from flag_gems.runtime import torch_device_fn
 
 
 @pytest.mark.assert_async
+@pytest.mark.underscore_assert_async
 @pytest.mark.parametrize(
     "shape, value, expected_err, match_str",
     [

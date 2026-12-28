@@ -118,7 +118,7 @@ def _launch(x_view: torch.Tensor, y_view: torch.Tensor):
 
 
 def log_(*args, **kwargs):
-    logger.debug("GEMS_ENFLAME LOG_")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG_")
     x = args[0] if len(args) > 0 else kwargs.get("input", None)
 
     if x is None:

@@ -16,10 +16,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.foreach_maximum_backward import (
-    ForeachMaximumFunction,
-    foreach_maximum_backward,
-)
 
 from . import accuracy_utils as utils
 
@@ -53,7 +49,7 @@ def test_foreach_maximum_backward(shape, dtype):
     bit-exactly against native autograd.
     """
     x, go, ref_grad = _ref_grad(shape, dtype, 0.5)
-    res_grad = foreach_maximum_backward([go], [x], 0.5)
+    res_grad = flag_gems.foreach_maximum_backward([go], [x], 0.5)
     utils.gems_assert_close(res_grad[0], ref_grad, dtype)
     assert res_grad[0].shape == x.shape
     assert res_grad[0].dtype == dtype
@@ -80,7 +76,7 @@ def test_foreach_maximum_backward_functional(dtype):
         (grad,) = torch.autograd.grad(out, ref_x, ref_go)
         ref_grads.append(grad)
 
-    res_grads = foreach_maximum_backward(gos, xs, scalars)
+    res_grads = flag_gems.foreach_maximum_backward(gos, xs, scalars)
     for got, want, s in zip(res_grads, ref_grads, scalars):
         utils.gems_assert_close(got, want, dtype)
         assert got.shape == (32, 48)
@@ -110,7 +106,7 @@ def test_foreach_maximum_backward_tie(dtype):
     out = torch.ops.aten._foreach_maximum.Scalar([ref_x], 0.3)[0]
     (ref_grad,) = torch.autograd.grad(out, ref_x, utils.to_reference(go))
 
-    res_grad = foreach_maximum_backward([go], [x], 0.3)
+    res_grad = flag_gems.foreach_maximum_backward([go], [x], 0.3)
     utils.gems_assert_close(res_grad[0], ref_grad, dtype)
     # Tie: exactly half, bit-exactly.
     assert res_grad[0].item() == 0.5
@@ -129,7 +125,7 @@ def test_foreach_maximum_backward_non_contiguous(dtype):
     out = torch.ops.aten._foreach_maximum.Scalar([ref_x], 0.5)[0]
     (ref_grad,) = torch.autograd.grad(out, ref_x, ref_go)
 
-    res_grad = foreach_maximum_backward([go], [x], 0.5)
+    res_grad = flag_gems.foreach_maximum_backward([go], [x], 0.5)
     utils.gems_assert_close(res_grad[0], ref_grad, dtype)
     assert res_grad[0].shape == x.shape
 
@@ -155,7 +151,7 @@ def test_foreach_maximum_backward_inf_nan():
     out = torch.ops.aten._foreach_maximum.Scalar([ref_x], 2.0)[0]
     (ref_grad,) = torch.autograd.grad(out, ref_x, ref_go)
 
-    res_grad = foreach_maximum_backward([go], [x], 2.0)
+    res_grad = flag_gems.foreach_maximum_backward([go], [x], 2.0)
     utils.gems_assert_close(res_grad[0], ref_grad, torch.float32, equal_nan=True)
     got = res_grad[0].tolist()
     # x < 2 at positions 0 and 2 -> masked (the inf is overwritten too);
@@ -170,7 +166,7 @@ def test_foreach_maximum_backward_empty(dtype):
     """An empty tensor produces an empty gradient without launching."""
     x = torch.empty(0, dtype=dtype, device=flag_gems.device)
     go = torch.empty(0, dtype=dtype, device=flag_gems.device)
-    res_grad = foreach_maximum_backward([go], [x], 0.5)
+    res_grad = flag_gems.foreach_maximum_backward([go], [x], 0.5)
     assert res_grad[0].shape == (0,)
 
 
@@ -182,7 +178,7 @@ def test_foreach_maximum_backward_zero_dim(shape):
     """Zero-dimensional and small tensors take the same branch structure."""
     dtype = torch.float32
     x, go, ref_grad = _ref_grad(shape, dtype, 0.5)
-    res_grad = foreach_maximum_backward([go], [x], 0.5)
+    res_grad = flag_gems.foreach_maximum_backward([go], [x], 0.5)
     utils.gems_assert_close(res_grad[0], ref_grad, dtype)
 
 
@@ -199,7 +195,7 @@ def test_foreach_maximum_backward_autograd_bridge():
     (ref_grad,) = torch.autograd.grad(ref_out, ref_x, ref_go)
 
     res_x = x.clone().requires_grad_(True)
-    res_out = ForeachMaximumFunction.apply(res_x, 0.5)
+    res_out = flag_gems.ForeachMaximumFunction.apply(res_x, 0.5)
     assert res_out.grad_fn is not None
     assert "ForeachMaximumFunction" in type(res_out.grad_fn).__name__
     res_out.backward(go)
@@ -212,7 +208,7 @@ def test_foreach_maximum_backward_length_mismatch_rejected():
     """A scalar list shorter than the tensor list fails the way ATen fails."""
     xs = [torch.randn(4, device=flag_gems.device) for _ in range(3)]
     with pytest.raises(RuntimeError):
-        foreach_maximum_backward(
+        flag_gems.foreach_maximum_backward(
             [torch.randn(4, device=flag_gems.device) for _ in range(3)], xs, [0.5, 1.0]
         )
 
@@ -222,4 +218,6 @@ def test_foreach_maximum_backward_rejects_non_float():
     """Integer tensors cannot carry a gradient; complex is refused by ATen."""
     x = torch.ones(2, dtype=torch.int32, device=flag_gems.device)
     with pytest.raises(RuntimeError):
-        foreach_maximum_backward([torch.ones(2, device=flag_gems.device)], [x], 1.0)
+        flag_gems.foreach_maximum_backward(
+            [torch.ones(2, device=flag_gems.device)], [x], 1.0
+        )
