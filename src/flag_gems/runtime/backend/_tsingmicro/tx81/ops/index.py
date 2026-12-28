@@ -8,7 +8,7 @@ import torch
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 
-from .copy import contiguous_on_device
+from .contiguous import contiguous
 
 logger = logging.getLogger(__name__)
 
@@ -413,7 +413,7 @@ def _cudagraph_index(inp, indices):
     Mirrors PyTorch's meta implementation: bool/int8 masks are converted to
     long indices, tensor indices are broadcast together, non-contiguous
     index subspaces are gathered through a permute, and every intermediate
-    stays on device (contiguous_on_device materializes dense copies) — no
+    stays on device (contiguous materializes dense copies) — no
     CPU round-trip anywhere.
     """
     original_indices = list(indices)  # Save original indices for later checks
@@ -569,13 +569,13 @@ def _cudagraph_index(inp, indices):
 
     # Step 7: Handle empty tensor case
     if inp.numel() == 0:
-        return contiguous_on_device(out)
+        return contiguous(out)
 
     # Step 8: Extract only tensor indices for kernel
     tensor_indices = [idx for idx in indices if idx is not None]
     if not tensor_indices:
         # All None, just reshape
-        return contiguous_on_device(inp.view(*out_shape))
+        return contiguous(inp.view(*out_shape))
 
     # Step 9: Call kernel with tensor indices
     _index_func(inp, tensor_indices, out)
@@ -591,11 +591,11 @@ def _cudagraph_index(inp, indices):
         new_order = pre_dims + broadcast_dims + post_dims
         out = out.permute(new_order)
 
-    return contiguous_on_device(out)
+    return contiguous(out)
 
 
 def index(inp, indices):
-    logger.debug("GEMS_TSINGMICRO INDEX")
+    logger.debug("GEMS_TSINGMICRO_TX81 INDEX")
     if _FORCE_CUDAGRAPH:
         return _cudagraph_index(inp, indices)
     indices = list(indices)

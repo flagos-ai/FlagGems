@@ -21,7 +21,11 @@ form, which makes the adder itself round to even (see
 ``_foreach_unary_fused._real_value``).
 """
 
+import logging
+
 from ._foreach_unary_fused import OP_ROUND, _run, _Spec
+
+logger = logging.getLogger(__name__)
 
 _SPEC = _Spec(
     OP_ROUND,
@@ -34,6 +38,7 @@ _SPEC = _Spec(
 
 
 def foreach_round(self):
+    logger.debug("GEMS_ASCEND FOREACH_ROUND")
     return _run(_SPEC, self, inplace=False)
 
 

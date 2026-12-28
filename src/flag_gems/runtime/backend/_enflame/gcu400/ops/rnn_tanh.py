@@ -3853,7 +3853,7 @@ def rnn_tanh(
     bias/no-bias, multiple layers, both directions, batch-first layout,
     training dropout, and pure-Triton backward.
     """
-    logger.debug("GEMS_ENFLAME RNN_TANH")
+    logger.debug("GEMS_ENFLAME_GCU400 RNN_TANH")
     prefer_persistent_dot = runtime.device.vendor_name in (
         "nvidia",
         "thead",
@@ -3886,7 +3886,7 @@ def rnn_tanh_data(
     bidirectional,
 ):
     """PackedSequence overload of :func:`rnn_tanh`, implemented in Triton."""
-    logger.debug("GEMS_ENFLAME RNN_TANH_DATA")
+    logger.debug("GEMS_ENFLAME_GCU400 RNN_TANH_DATA")
     if data.ndim != 2:
         raise RuntimeError(f"rnn_tanh.data: expected 2-D data, got {data.ndim}-D")
     params = tuple(params)

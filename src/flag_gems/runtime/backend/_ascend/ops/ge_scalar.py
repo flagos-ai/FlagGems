@@ -31,11 +31,14 @@ native width is bit-identical to torch.ge -- verified on target over negative
 subnormals, -0.0, NaN and +-inf (0 mismatches for all three dtypes).
 """
 
+import logging
+
 import torch
-import torch_npu  # noqa: F401  (must be imported before triton on this stack)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_GRID = 65535
 # 16384 keeps a full GM->UB + UB->GM tile pair inside UB on this toolchain:
@@ -113,6 +116,16 @@ def _tile_for(n, cap):
 
 
 def ge_scalar(A, B, out=None):
+    logger.debug("GEMS_ASCEND GE_SCALAR")
+    if out is None and A.dtype == torch.float64 and isinstance(B, (bool, int, float)):
+        from flag_gems.runtime.backend._ascend.compare_fp64 import compare_scalar
+
+        return compare_scalar(A, B, "ge")
+    if out is None and A.dtype != torch.float32 and not isinstance(B, torch.Tensor):
+        # The shared comparison applies ATen scalar rounding and integer wrapping.
+        from flag_gems.ops.ge import ge_scalar as shared_ge_scalar
+
+        return shared_ge_scalar(A, B)
     n = A.numel()
     if out is None:
         out = torch.empty(A.shape, dtype=torch.bool, device=A.device)

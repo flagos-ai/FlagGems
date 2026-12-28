@@ -14,9 +14,13 @@
 
 """Triton implementation of aten::_foreach_atan (Gems/FlagGems entry point)."""
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # atan intrinsic resolution (libdevice across triton/flagtree layouts)
@@ -789,6 +793,7 @@ def _try_fused(items):
 
 
 def foreach_atan(self):
+    logger.debug("GEMS_METAX FOREACH_ATAN")
     if not self:
         raise RuntimeError("Tensor list must have at least one tensor.")
     if not isinstance(self, (list, tuple)):

@@ -56,6 +56,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.comparison import check_comparison_write
+
 logger = logging.getLogger(__name__)
 
 # Persistent-kernel grid cap: at most two programs per SIP stay resident and
@@ -347,6 +349,8 @@ def _plan(self, other):
         else:
             key = (dtype, self.shape, other.shape, other_dtype, 1, numel)
 
+    # A shape alone does not determine the kernel or the offsets in the ND plan.
+    key += (self.device, self.stride(), None if scalar else other.stride())
     plan = _PLANS.get(key)
     if plan is not None:
         return plan
@@ -674,7 +678,7 @@ class _GeInplace(torch.autograd.Function):
 
 
 def ge_tensor_(self, other):
-    logger.debug("GEMS_ENFLAME GE__TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 GE__TENSOR")
     if not isinstance(self, torch.Tensor):
         raise TypeError("ge_tensor_() received a non-Tensor receiver")
     if self.dtype not in _SUPPORTED:
@@ -682,6 +686,7 @@ def ge_tensor_(self, other):
     if not isinstance(other, torch.Tensor):
         raise TypeError("ge_tensor_() received a non-Tensor operand")
 
+    check_comparison_write(self, other)
     # Zero-element receivers must still go through the autograd path: the
     # native op rejects a leaf receiver and bumps the version counter even when
     # nothing is written, and the tests assert both behaviours.
@@ -696,7 +701,7 @@ def ge_tensor_(self, other):
 
 
 def ge_scalar_(self, other):
-    logger.debug("GEMS_ENFLAME GE__SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 GE__SCALAR")
     if not isinstance(self, torch.Tensor):
         raise TypeError("ge_scalar_() received a non-Tensor receiver")
     if self.dtype not in _SUPPORTED:
@@ -704,6 +709,7 @@ def ge_scalar_(self, other):
     if isinstance(other, torch.Tensor) or not isinstance(other, (bool, int, float)):
         raise TypeError("ge_scalar_() received a non-scalar operand")
 
+    check_comparison_write(self, other)
     # Same reasoning as ge_tensor_: the empty case still needs the leaf check
     # and the version bump performed by the native in-place op.
     if self.requires_grad:

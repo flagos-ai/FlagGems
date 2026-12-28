@@ -286,29 +286,25 @@ def keep(cfg, must_keep=None):
 
 
 def prune_fwd_configs(configs, nargs, **kwargs):
-    is_dropout = nargs["is_dropout"]
-    if is_dropout:
-        configs = list(
-            filter(lambda cfg: cfg.num_warps == 4 and cfg.num_stages < 4, configs)
-        )
-    # A GCU400 block has 896 KiB of dsm.  Once head_size > 128 makes BLOCK_K
-    # round up to 256, the 128-row tile no longer fits that budget on the
-    # masked-window path ("out of resource: dsm memory").  Keep the 128-row
-    # configs (the autotuner skips any that do not fit) but also offer the
-    # 64-row tiles the split-kv kernel uses for large head sizes.
+    # Keep one config per (d, is_dropout) key: the autotune key omits other
+    # constexprs, so a wide candidate sweep recompiles on every new shape.
+    # head_size > 128 forces the split-kv row width to fit the 896 KiB GCU400 DSM.
+    if nargs["is_dropout"]:
+        filtered = [cfg for cfg in configs if cfg.num_warps == 4 and cfg.num_stages < 4]
+        if filtered:
+            configs = filtered
+    cfg = configs[0]
     if nargs["d"] > 128:
         BM = block_m_splitkv_heuristic(nargs["d"])
         BN = block_n_splitkv_heuristic(nargs["d"])
-        configs = configs + [
+        return [
             triton.Config(
                 {**cfg.kwargs, "BLOCK_M": BM, "BLOCK_N": BN},
                 num_warps=cfg.num_warps,
                 num_stages=cfg.num_stages,
             )
-            for cfg in configs
-            if cfg.kwargs["BLOCK_M"] > BM
         ]
-    return configs
+    return [cfg]
 
 
 def flash_fwd_kernel_heur_block_k(args):

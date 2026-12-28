@@ -161,7 +161,7 @@ def _launch_packed(self, n_words):
 
 def _is_any_true(self):
     """Reduce every logical boolean element, including arbitrary-rank views."""
-    logger.debug("GEMS_ENFLAME _IS_ANY_TRUE")
+    logger.debug("GEMS_ENFLAME_GCU400 _IS_ANY_TRUE")
     if not isinstance(self, torch.Tensor):
         raise TypeError("_is_any_true: self must be a Tensor")
     if self.dtype != torch.bool:

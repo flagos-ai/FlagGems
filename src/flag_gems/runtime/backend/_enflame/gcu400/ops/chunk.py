@@ -126,7 +126,7 @@ class ChunkFunction(torch.autograd.Function):
 
 def chunk(inp, chunks, dim=0):
     """Split ``inp`` into ``chunks`` pieces along ``dim``, as ``torch.chunk``."""
-    logger.debug("GEMS_ENFLAME CHUNK")
+    logger.debug("GEMS_ENFLAME_GCU400 CHUNK")
     if torch.is_grad_enabled() and inp.requires_grad:
         return ChunkFunction.apply(inp, chunks, dim)
     return tuple(chunk_view(inp, chunks, dim))

@@ -93,7 +93,7 @@ def _expm1_kernel(
 
 
 def _expm1_forward(A):
-    logger.debug("GEMS_ENFLAME EXPM1")
+    logger.debug("GEMS_ENFLAME_GCU400 EXPM1")
     if A.is_floating_point() and A.is_contiguous() and A.numel() > 0:
         n = A.numel()
         block = _choose_block(n, A.element_size())
