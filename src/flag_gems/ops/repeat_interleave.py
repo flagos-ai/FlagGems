@@ -319,21 +319,31 @@ def _check_output(inp, dim, total):
         raise RuntimeError("repeat_interleave output storage size overflow")
 
 
+def _resolve_repeat_neg(inp):
+    if not inp.is_neg():
+        return inp
+    if device.name == "npu" and not inp.is_contiguous() and not inp.is_complex():
+        # Materialize the physical values in logical order before negation.
+        # Older Ascend stacks can flatten a transposed neg view in storage order.
+        inp = contiguous_cast(inp._neg_view())._neg_view()
+    return resolve_neg(inp)
+
+
 def _uniform_input(inp, repeats, dim):
     repeats = operator.index(repeats)
     if repeats < 0:
         raise RuntimeError("repeats must be non-negative")
     extent = inp.numel() if dim is None else inp.shape[dim]
     _check_output(inp, dim, extent * repeats)
-    return resolve_neg(inp) if inp.is_neg() else inp, repeats
+    return _resolve_repeat_neg(inp), repeats
 
 
 def _input_dim(inp, dim, *, preserve_views=False):
     if inp.ndim == 0 and dim is not None:
         raise IndexError("repeat_interleave dimension out of range for a scalar")
     # Triton reads physical storage, including when a lazy negative view is dense.
-    if not preserve_views and inp.is_neg():
-        inp = resolve_neg(inp)
+    if not preserve_views:
+        inp = _resolve_repeat_neg(inp)
     if dim is None:
         if preserve_views:
             # Defer flattening until the gather has unpacked logical lanes.
@@ -641,7 +651,7 @@ def _needs_gather(inp):
 
 def _gather_values(inp):
     if not inp.is_complex():
-        return resolve_neg(inp) if inp.is_neg() else inp
+        return _resolve_repeat_neg(inp)
     if not (inp.is_conj() or inp.is_neg()):
         return torch.view_as_real(inp)
 
