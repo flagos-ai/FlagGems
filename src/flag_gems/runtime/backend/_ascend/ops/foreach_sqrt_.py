@@ -392,9 +392,11 @@ def _fast_launch(entry, grid, values, dev):
         )
     else:
         runtime = _triton_knobs.runtime
-        metadata = kern.launch_metadata(
-            grid, stream, *values
-        ) if (runtime.launch_enter_hook or runtime.launch_exit_hook) else None
+        metadata = (
+            kern.launch_metadata(grid, stream, *values)
+            if (runtime.launch_enter_hook or runtime.launch_exit_hook)
+            else None
+        )
         launcher(
             grid_0,
             grid_1,
