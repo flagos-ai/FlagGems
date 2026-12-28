@@ -174,7 +174,7 @@ def _masked_scatter_backward_impl(grad_output, mask, numel):
 
 
 def masked_scatter_backward(grad_output, mask, sizes):
-    logger.debug("GEMS_METAX MASKED_SCATTER_BACKWARD")
+    logger.debug("GEMS_HYGON MASKED_SCATTER_BACKWARD")
 
     sizes = list(sizes)
     numel = 1

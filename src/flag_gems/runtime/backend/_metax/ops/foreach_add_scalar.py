@@ -33,9 +33,13 @@ torch.unbind, so the launch carries one output base pointer plus (n, seq)
 instead of one pointer per output.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _WARPS = 4
@@ -343,6 +347,7 @@ def _emit_group(entries, mode, value, outs):
 
 
 def foreach_add_scalar(self, scalar):
+    logger.debug("GEMS_METAX FOREACH_ADD_SCALAR")
     tensors = self if isinstance(self, (list, tuple)) else [self]
     n_tensors = len(tensors)
     if n_tensors == 0:
