@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import logging
+import os
+from functools import lru_cache
 
 import torch
 import triton
@@ -21,9 +23,39 @@ import triton.language as tl
 from flag_gems.ops.pairwise_distance import pairwise_distance as _generic_distance
 from flag_gems.runtime import torch_device_fn
 
-from .._c588 import is_c588, launch
-
 logger = logging.getLogger(__name__)
+
+_LAUNCHERS = {}
+_CAN_BIND = triton.__version__.startswith("3.6.") and not os.getenv("TRITON_INTERPRET")
+
+
+@lru_cache(maxsize=16)
+def _is_c588(device):
+    return "C588" in torch_device_fn.get_device_name(device)
+
+
+def _launch(kernel, grid, tensors, scalars, num_warps=4):
+    # Lite mode adds runtime parameters that only JITFunction.run supplies.
+    if not _CAN_BIND or os.getenv("FLAGTREE_LITE_DIST"):
+        kernel[grid](*tensors, *scalars, num_warps=num_warps)
+        return
+
+    # Callers use a fixed scalar signature per kernel. Include all constants,
+    # grid dimensions and pointer alignment classes, including offset views.
+    x = tensors[0]
+    alignment = tuple(t.data_ptr() & 15 for t in tensors)
+    key = (kernel, x.get_device(), x.dtype, alignment, grid, scalars, num_warps)
+    run = _LAUNCHERS.get(key)
+    if run is not None:
+        # CompiledKernel[grid] resolves the current stream at each invocation.
+        run(*tensors, *scalars)
+        return
+
+    compiled = kernel[grid](*tensors, *scalars, num_warps=num_warps)
+    if compiled is not None:
+        if len(_LAUNCHERS) >= 128:
+            _LAUNCHERS.clear()
+        _LAUNCHERS[key] = compiled[grid]
 
 
 @triton.jit
@@ -66,7 +98,7 @@ def _compute(x, query, p, eps, keepdim, reverse):
     else:
         tile, warps = min(8, max(1, 2048 // block)), 4
     grid = ((rows + tile - 1) // tile, 1, 1)
-    launch(
+    _launch(
         _distance_query,
         grid,
         (x, query, out),
@@ -77,7 +109,7 @@ def _compute(x, query, p, eps, keepdim, reverse):
 
 
 def pairwise_distance(x1, x2, p=2.0, eps=1e-6, keepdim=False):
-    logger.debug("GEMS_METAX PAIRWISE_DISTANCE")
+    logger.debug("GEMS_METAX_XCORE1089 PAIRWISE_DISTANCE")
     if x1.shape == x2.shape:
         return _generic_distance(x1, x2, p, eps, keepdim)
     reverse = x1.numel() < x2.numel()
@@ -98,7 +130,7 @@ def pairwise_distance(x1, x2, p=2.0, eps=1e-6, keepdim=False):
         and x.is_cuda
         and x.device == query.device
         and not (x.requires_grad or query.requires_grad)
-        and is_c588(x.get_device())
+        and _is_c588(x.get_device())
     ):
         if x.get_device() == torch_device_fn.current_device():
             return _compute(x, query, p, eps, keepdim, reverse)

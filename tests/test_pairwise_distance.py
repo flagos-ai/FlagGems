@@ -240,7 +240,7 @@ def test_pairwise_distance_query_order(reverse):
 )
 def test_pairwise_distance_c588_dispatch():
     backend = import_module(flag_gems.pairwise_distance.__module__)
-    assert backend.__name__.endswith("_metax.ops.pairwise_distance")
+    assert backend.__name__.endswith("xcore1089.ops.pairwise_distance")
     x = torch.randn((5, 769), device=flag_gems.device)
     q = torch.randn((769,), device=flag_gems.device)
     with patch.object(backend, "_compute", wraps=backend._compute) as fast:
