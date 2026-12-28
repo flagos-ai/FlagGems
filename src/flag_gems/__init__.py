@@ -2375,7 +2375,12 @@ _FULL_CONFIG = (
     ("renorm_", renorm_),
     ("repeat", repeat),
     ("repeat_interleave.self_int", repeat_interleave_self_int),
-    ("repeat_interleave.self_Tensor", repeat_interleave_self_tensor),
+    (
+        "repeat_interleave.self_Tensor",
+        repeat_interleave_self_tensor,
+        None,
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
+    ),
     ("repeat_interleave.Tensor", repeat_interleave_tensor),
     ("replication_pad1d", replication_pad1d),
     ("replication_pad1d.out", replication_pad1d_out),
