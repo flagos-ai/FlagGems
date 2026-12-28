@@ -591,13 +591,11 @@ from flag_gems.ops.add import add, add_, add_backward
 from flag_gems.ops.addbmm import addbmm, addbmm_, addbmm_backward
 from flag_gems.ops.addcdiv import addcdiv, addcdiv_, addcdiv_backward, addcdiv_out
 from flag_gems.ops.addcmul import addcmul, addcmul_, addcmul_backward, addcmul_out
-from flag_gems.ops.addmm import (
-    addmm,
-    addmm_backward,
-    addmm_dtype,
-    addmm_dtype_out,
-    addmm_out,
-)
+from flag_gems.ops.addmm import addmm
+from flag_gems.ops.addmm import addmm as addmm_vector_bias
+from flag_gems.ops.addmm import addmm_backward, addmm_dtype, addmm_dtype_out
+from flag_gems.ops.addmm import addmm_out
+from flag_gems.ops.addmm import addmm_out as addmm_out_vector_bias
 from flag_gems.ops.addmm_ import addmm_
 from flag_gems.ops.addmv import addmv, addmv_backward, addmv_out
 from flag_gems.ops.addmv_ import addmv_
@@ -2513,6 +2511,8 @@ __all__ = [
     "addmm_dtype",
     "addmm_dtype_out",
     "addmm_out",
+    "addmm_out_vector_bias",
+    "addmm_vector_bias",
     "addmv",
     "addmv_",
     "addmv_backward",
