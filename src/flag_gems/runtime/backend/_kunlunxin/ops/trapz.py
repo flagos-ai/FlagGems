@@ -251,6 +251,7 @@ def trapz(y, dx=1.0, dim=-1):
     """
     logger.debug("GEMS_KUNLUNXIN TRAPZ")
     dim = _normalize_dim(dim, y.ndim)
+    # ATen returns zeros in the input dtype before dtype checks or promotion.
     if y.shape[dim] == 0:
         out_shape = y.shape[:dim] + y.shape[dim + 1 :]
         return torch.zeros(out_shape, dtype=y.dtype, device=y.device)

@@ -9,8 +9,8 @@ to provide on top of it:
 * the backward pass over a reduction dimension that is longer than a single
   kernel tile, where a kernel that only writes the first tile leaves the rest
   of the gradient uninitialized;
-* a non-reduction dimension that is empty, where the result is empty as well
-  and no kernel may be launched.
+* empty inputs, where the result shape and dtype depend on whether the
+  reduction dimension itself is empty.
 
 They are scoped to the backend implementation: they run only where the
 backend-provided ``trapz`` is in charge.
@@ -68,3 +68,18 @@ def test_trapz_empty_non_reduction_dim(dtype):
     assert ref_out.shape == (0,)
     assert res_out.dtype == dtype
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.parametrize(
+    "dtype, dim",
+    [(torch.int32, 0), (torch.bool, 0), (torch.complex64, 0), (torch.int32, -1)],
+)
+def test_trapz_empty_input_dtype(dtype, dim):
+    """Only an empty reduction axis bypasses dtype checks and promotion."""
+    inp = torch.empty((0, 5), dtype=dtype, device=flag_gems.device)
+    ref_out = torch.trapezoid(inp.cpu(), dx=1.0, dim=dim)
+    res_out = flag_gems.trapz(inp, dx=1.0, dim=dim)
+
+    assert res_out.dtype == ref_out.dtype
+    assert res_out.shape == ref_out.shape
+    assert torch.equal(res_out.cpu(), ref_out)
