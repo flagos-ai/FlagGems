@@ -37,9 +37,10 @@ kernel is split into phases that are each cheap on this backend:
 
 1. ``_sct3d_im2col_kernel`` materialises the patch matrix ``A`` of shape
    ``(M, K_PAD)`` (``M = N * D_out * H_out * W_out``) with a **flat 1-D
-   gather**: every element computes its own offset, out-of-range taps are
-   clamped then zeroed, so the load carries no mask (a single DSA copy rather
-   than one per tap).
+   gather**: every element computes its own offset, each coordinate is clamped
+   to its logical extent so the address stays inside the (possibly strided)
+   input storage, and out-of-range taps are zeroed (a single unmasked copy
+   rather than one per tap).
 2. ``_sct3d_repack_w_kernel`` rearranges ``(C_in, C_out, kD, kH, kW)`` to a
    row-major ``(K_PAD, C_out_pad)`` matrix with zeroed tap rows.
 3. ``_sct3d_gemm_kernel`` is a plain ``tl.dot`` GEMM over ``A @ B``.  Both dot
@@ -83,7 +84,8 @@ _MAX_TILE = 64
 def _sct3d_im2col_kernel(
     x_ptr,
     a_ptr,
-    XNUMEL,
+    N,
+    C_IN,
     M_TOTAL,
     DHW_OUT,
     HW_OUT,
@@ -141,13 +143,17 @@ def _sct3d_im2col_kernel(
     ih = ihr // S_H
     iw = iwr // S_W
     ok = (m < M_TOTAL) & (k < K_TOT) & vd & vh & vw
-    # Clamp instead of masking: the address is always in bounds, the value is
-    # discarded for every lane whose tap was out of range.
+    # Clamp every coordinate to its logical extent (not to ``numel() - 1``,
+    # which is only an upper bound for contiguous operands) so the address is
+    # a valid logical element for strided views as well.  The load stays
+    # unmasked: this backend mis-lowers a masked load in front of the unmasked
+    # store; out-of-range lanes are zeroed through ``ok`` instead.
+    nbc = tl.minimum(nb, N - 1)
+    cic = tl.minimum(ci, C_IN - 1)
     idc = tl.minimum(tl.maximum(id, 0), D - 1)
     ihc = tl.minimum(tl.maximum(ih, 0), H - 1)
     iwc = tl.minimum(tl.maximum(iw, 0), W - 1)
-    addr = nb * XSN + ci * XSC + idc * XSD + ihc * XSH + iwc * XSW
-    addr = tl.minimum(tl.maximum(addr, 0), XNUMEL - 1)
+    addr = nbc * XSN + cic * XSC + idc * XSD + ihc * XSH + iwc * XSW
     v = tl.load(x_ptr + addr)
     v = tl.where(ok, v, 0.0)
     if BIAS_COL:
@@ -166,7 +172,7 @@ def _sct3d_im2col_kernel(
 def _sct3d_repack_w_kernel(
     w_ptr,
     wp_ptr,
-    WNUMEL,
+    C_IN,
     K_TOT,
     C_OUT,
     C_OUT_PAD,
@@ -195,8 +201,12 @@ def _sct3d_repack_w_kernel(
     kh = kr // K_W
     kw = kr - kh * K_W
     ok = k < K_TOT
-    addr = cos * W_SCO + ci * W_SCI + kd * W_SKD + kh * W_SKH + kw * W_SKW
-    addr = tl.minimum(tl.maximum(addr, 0), WNUMEL - 1)
+    # Clamp the input-channel coordinate to its logical extent (not to
+    # ``numel() - 1``) so strided weight views keep valid addresses; rows past
+    # ``K_TOT`` are zeroed through ``ok``.  See the im2col kernel for why the
+    # load itself is unmasked.
+    cic = tl.minimum(ci, C_IN - 1)
+    addr = cos * W_SCO + cic * W_SCI + kd * W_SKD + kh * W_SKH + kw * W_SKW
     v = tl.load(w_ptr + addr)
     v = tl.where(ok, v, 0.0)
     tl.store(wp_ptr + off, v.to(wp_ptr.dtype.element_ty))
@@ -547,7 +557,8 @@ def _launch(
     _sct3d_im2col_kernel[(a_elems // _PREP_BLOCK,)](
         inp,
         a_buf,
-        inp.numel(),
+        N,
+        CIN,
         m_total,
         dhw_out,
         hw_out,
@@ -581,7 +592,7 @@ def _launch(
     _sct3d_repack_w_kernel[(wp_elems // _PREP_BLOCK,)](
         weight,
         w_buf,
-        weight.numel(),
+        CIN,
         k_tot,
         COUT,
         c_out_pad,
@@ -714,9 +725,7 @@ def slow_conv_transpose3d(
             )
 
     unbatched = inp.dim() == 4
-    x = inp if inp.is_contiguous() else inp.contiguous()
-    if unbatched:
-        x = x.unsqueeze(0)
+    x = inp.unsqueeze(0) if unbatched else inp
 
     N, C_in, D_in, H_in, W_in = x.shape
     if weight.shape[0] != C_in:
@@ -763,11 +772,6 @@ def slow_conv_transpose3d(
     else:
         target = torch.empty(shape, device=x.device, dtype=x.dtype)
 
-    weight_c = weight if weight.is_contiguous() else weight.contiguous()
-    bias_c = None
-    if bias is not None:
-        bias_c = bias if bias.is_contiguous() else bias.contiguous()
-
     P_TOTAL = D_out * H_out * W_out
     if P_TOTAL <= 0:
         # A non-positive output extent is illegal in native; leave an empty
@@ -786,12 +790,12 @@ def slow_conv_transpose3d(
     elif C_in == 0 or x.numel() == 0:
         # Empty contraction, or an empty spatial extent made non-empty by the
         # padding: the output is exactly the bias/zero fill.
-        _fill_output(target, bias_c, N, C_out, D_out, H_out, W_out)
+        _fill_output(target, bias, N, C_out, D_out, H_out, W_out)
     else:
         _launch(
             x,
-            weight_c,
-            bias_c,
+            weight,
+            bias,
             target,
             N,
             C_in,

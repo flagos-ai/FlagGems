@@ -194,6 +194,62 @@ def test_slow_conv_transpose3d_strided_bias():
 
 
 @pytest.mark.slow_conv_transpose3d
+def test_slow_conv_transpose3d_strided_bias_fill():
+    """The empty-contraction fill broadcasts a non-contiguous bias by channel."""
+    dtype = torch.float32
+    inp = torch.empty((1, 0, 2, 3, 3), dtype=dtype, device=flag_gems.device)
+    weight = torch.empty((0, 4, 2, 2, 2), dtype=dtype, device=flag_gems.device)
+    bias = torch.arange(8, device=flag_gems.device, dtype=dtype)[::2]
+    assert not bias.is_contiguous()
+
+    res_out = flag_gems.slow_conv_transpose3d(
+        inp, weight, [2, 2, 2], bias, [1, 1, 1], [0, 0, 0], [0, 0, 0], [1, 1, 1]
+    )
+
+    assert res_out.shape == (1, 4, 3, 4, 4)
+    expected = bias.reshape(1, 4, 1, 1, 1).expand_as(res_out)
+    utils.gems_assert_equal(res_out, utils.to_reference(expected))
+
+
+@pytest.mark.slow_conv_transpose3d
+def test_slow_conv_transpose3d_non_contiguous_input():
+    """Sliced input/weight views (storage span > numel) are stride-addressed."""
+    dtype = torch.float32
+    x_base = torch.randn((1, 2, 3, 4, 8), dtype=dtype, device=flag_gems.device)
+    inp = x_base[..., ::2]
+    w_base = torch.randn((2, 3, 2, 2, 4), dtype=dtype, device=flag_gems.device)
+    weight = w_base[..., ::2]
+    assert not inp.is_contiguous()
+    assert not weight.is_contiguous()
+    assert inp.untyped_storage().nbytes() // inp.element_size() > inp.numel()
+    assert weight.untyped_storage().nbytes() // weight.element_size() > weight.numel()
+
+    kernel_size = [2, 2, 2]
+    stride = [1, 1, 1]
+    padding = [0, 0, 0]
+    output_padding = [0, 0, 0]
+    dilation = [1, 1, 1]
+
+    ref_inp = _reference_input(inp.contiguous(), True)
+    ref_weight = _reference_input(weight.contiguous(), True)
+    ref_out = torch.ops.aten.slow_conv_transpose3d(
+        ref_inp,
+        ref_weight,
+        kernel_size,
+        None,
+        stride,
+        padding,
+        output_padding,
+        dilation,
+    )
+    res_out = flag_gems.slow_conv_transpose3d(
+        inp, weight, kernel_size, None, stride, padding, output_padding, dilation
+    )
+    assert res_out.device == inp.device
+    utils.gems_assert_close(res_out, ref_out, dtype, atol=_atol(dtype))
+
+
+@pytest.mark.slow_conv_transpose3d
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_slow_conv_transpose3d_output_padding_dilation(dtype):
     """Non-trivial output padding and dilation exercise the size formula."""
@@ -398,7 +454,7 @@ def test_slow_conv_transpose3d_zero_in_channels(bias_on):
         if bias_on
         else torch.zeros_like(res_out)
     )
-    assert torch.equal(res_out, expected)
+    utils.gems_assert_equal(res_out, utils.to_reference(expected))
 
 
 @pytest.mark.slow_conv_transpose3d
@@ -427,7 +483,7 @@ def test_slow_conv_transpose3d_zero_in_channels_out(bias_on):
     expected = (
         bias.reshape(1, 3, 1, 1, 1).expand_as(out) if bias_on else torch.zeros_like(out)
     )
-    assert torch.equal(out, expected)
+    utils.gems_assert_equal(out, utils.to_reference(expected))
 
 
 @pytest.mark.slow_conv_transpose3d
@@ -466,4 +522,4 @@ def test_slow_conv_transpose3d_empty_spatial(axis, bias_on):
         if bias_on
         else torch.zeros_like(res_out)
     )
-    assert torch.equal(res_out, expected)
+    utils.gems_assert_equal(res_out, utils.to_reference(expected))
