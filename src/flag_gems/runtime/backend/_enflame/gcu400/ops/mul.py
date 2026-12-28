@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+from contextlib import nullcontext
 from numbers import Number
 
 import torch
@@ -1701,6 +1702,13 @@ def _mul_backward_pick_launch(n_elements, element_size):
     return 16384, 1, 4
 
 
+# Compiled launcher cache keyed by dtype/device/layout/pointer alignment;
+# incoming tensors are supplied per call.
+_MUL_BWD_CONTIG_LAUNCHERS = {}
+_MUL_BWD_CONTIG_LAUNCHER_CAP = 256
+_NULL_CONTEXT = nullcontext()
+
+
 def _launch_backward_contig(grad_output, input, other):
     """Both-gradients launch for same-shape contiguous real tensors.
 
@@ -1719,8 +1727,41 @@ def _launch_backward_contig(grad_output, input, other):
     grid_extent_x = min(triton.cdiv(n_elements, block_size), _GRID_SIZE)
     shape = tuple(input.shape)
     strides = tuple(input.stride())
-    with torch_device_fn.device(input.device):
-        _mul_backward_kernel[(grid_extent_x,)](
+    device_index = input.device.index
+    same_device = device_index == torch_device_fn.current_device()
+    scope = _NULL_CONTEXT if same_device else torch_device_fn.device(input.device)
+    key = (
+        input.dtype,
+        device_index,
+        n_elements,
+        grid_extent_x,
+        block_size,
+        num_warps,
+        num_stages,
+        shape,
+        strides,
+        grad_output.data_ptr() % 16 == 0,
+        input.data_ptr() % 16 == 0,
+        other.data_ptr() % 16 == 0,
+        grad_input.data_ptr() % 16 == 0,
+        grad_other.data_ptr() % 16 == 0,
+    )
+    launcher = _MUL_BWD_CONTIG_LAUNCHERS.get(key)
+    if launcher is not None:
+        with scope:
+            launcher(
+                grad_output,
+                input,
+                other,
+                grad_input,
+                grad_other,
+                n_elements,
+                grid_extent_x,
+            )
+        return grad_input, grad_other
+    even = n_elements % block_size == 0
+    with scope:
+        compiled, _ = _mul_backward_kernel[(grid_extent_x,)](
             grad_output,
             input,
             other,
@@ -1758,7 +1799,7 @@ def _launch_backward_contig(grad_output, input, other):
             STORE_OTHER=True,
             TILED=True,
             CONTIG=True,
-            EVEN=n_elements % block_size == 0,
+            EVEN=even,
             BLOCK_SIZE=block_size,
             BLOCK_REDUCE=256,
             ACC_F32=False,
@@ -1766,6 +1807,66 @@ def _launch_backward_contig(grad_output, input, other):
             NS=num_stages,
             num_warps=num_warps,
         )
+    runner = compiled[(grid_extent_x, 1, 1)]
+
+    def launcher(
+        grad_output,
+        input,
+        other,
+        grad_input,
+        grad_other,
+        n_elements,
+        grid_extent_x,
+    ):
+        runner(
+            grad_output,
+            input,
+            other,
+            grad_input,
+            grad_other,
+            n_elements,
+            n_elements,
+            1,
+            1,
+            grid_extent_x,
+            shape,
+            strides,
+            strides,
+            strides,
+            strides,
+            strides,
+            shape,
+            (),
+            strides,
+            (),
+            (),
+            (),
+            (),
+            shape,
+            (),
+            strides,
+            (),
+            (),
+            (),
+            (),
+            False,
+            False,
+            False,
+            True,
+            True,
+            True,
+            True,
+            even,
+            block_size,
+            256,
+            False,
+            grid_extent_x,
+            num_stages,
+        )
+
+    if len(_MUL_BWD_CONTIG_LAUNCHERS) >= _MUL_BWD_CONTIG_LAUNCHER_CAP:
+        _MUL_BWD_CONTIG_LAUNCHERS.pop(next(iter(_MUL_BWD_CONTIG_LAUNCHERS)))
+    _MUL_BWD_CONTIG_LAUNCHERS[key] = launcher
     return grad_input, grad_other
 
 

@@ -157,6 +157,11 @@ def _log_normal_forward(x, mean, std, generator):
 _BACKWARD_BLOCK_SIZE = 8192
 _BACKWARD_NUM_WARPS = 2
 _BACKWARD_NUM_PROGRAMS = 24
+# 16-bit wide-block tier: wider tile halves the store issue count per element
+# for the largest streams, where the write stream sits at the bandwidth wall.
+_BACKWARD_WIDE_BLOCK_SIZE = 32768
+_BACKWARD_WIDE_NUM_WARPS = 1
+_BACKWARD_WIDE_MIN_ELEMENTS = 16 * 1024 * 1024
 
 
 @triton.jit(do_not_specialize=["n_elements", "num_blocks"])
@@ -194,6 +199,10 @@ def log_normal_backward_(grad_output, x=None, *, _ctx=None):
         return grad_input
 
     block_size = _BACKWARD_BLOCK_SIZE
+    num_warps = _BACKWARD_NUM_WARPS
+    if grad_input.element_size() == 2 and n_elements >= _BACKWARD_WIDE_MIN_ELEMENTS:
+        block_size = _BACKWARD_WIDE_BLOCK_SIZE
+        num_warps = _BACKWARD_WIDE_NUM_WARPS
     num_blocks = triton.cdiv(n_elements, block_size)
     grid = (min(num_blocks, _BACKWARD_NUM_PROGRAMS),)
     with torch_device_fn.device(grad_output.device):
@@ -204,7 +213,7 @@ def log_normal_backward_(grad_output, x=None, *, _ctx=None):
             BLOCK_SIZE=block_size,
             EVEN=n_elements % block_size == 0,
             WIDE=n_elements > 2**31 - block_size,
-            num_warps=_BACKWARD_NUM_WARPS,
+            num_warps=num_warps,
         )
     return grad_input
 

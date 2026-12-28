@@ -24,11 +24,14 @@ from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 
 from .index_put_impl_backward_ import (
+    _LAUNCH_NW1,
     _LAUNCH_NW4,
     _cdiv,
     _gather_block_c,
     _gather_block_i,
+    _gather_i32_addr,
     _gather_kernel,
+    _gather_num_warps,
     _launch_cached,
 )
 
@@ -734,9 +737,15 @@ def _fast_index_1d(inp, idx):
             1,
             1,
         ),
-        ("N_IDX", "ZERO_SELF", "BLOCK_I", "BLOCK_C"),
-        (1, False, block_i, block_c),
-        _LAUNCH_NW4,
+        ("N_IDX", "ZERO_SELF", "I32_ADDR", "BLOCK_I", "BLOCK_C"),
+        (
+            1,
+            False,
+            _gather_i32_addr((sub - 1) * stride0 + inner, M * inner),
+            block_i,
+            block_c,
+        ),
+        _LAUNCH_NW1 if _gather_num_warps(block_i, block_c) == 1 else _LAUNCH_NW4,
         key=(
             inp.dtype,
             idx.dtype,

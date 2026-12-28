@@ -113,6 +113,12 @@ def test_cos_backward_double_backward(grad_requires_grad):
 
 @pytest.mark.cos_backward
 def test_cos_backward_high_rank_mixed_dtype():
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side native aten cos backward aborts on rank-9 "
+            "transposed fp16 input before flag_gems.cos_backward runs; "
+            "the kernel is validated with --ref cpu"
+        )
     # Ascend's aclnnInplaceNormal caps rank at 8. Rank 9 exercises the fallback elsewhere.
     rank = 8 if flag_gems.vendor_name == "ascend" else 9
     x = torch.randn((2,) * rank, dtype=torch.float16, device=flag_gems.device)

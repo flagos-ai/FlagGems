@@ -194,6 +194,7 @@ def grouped_gemm_w8a8_kernel(
     EVEN_N: tl.constexpr,
     SPLIT_K: tl.constexpr,
     M,
+    TAIL_M: tl.constexpr = 0,
 ):
     tiles_n: tl.constexpr = (N + BN - 1) // BN
     pid = tl.program_id(0)
@@ -225,9 +226,36 @@ def grouped_gemm_w8a8_kernel(
         expert = lo
         start = tl.load(RowEnds + expert - 1, expert > 0, other=0)
         first_tile = tl.load(TileEnds + expert - 1, expert > 0, other=0)
-        row_start = start + (tile_m - first_tile) * BM
+        row_start = start + (tile_m - first_tile) * (BM + TAIL_M)
         row_end = tl.load(RowEnds + expert)
         tile_count = 1
+
+    if TAIL_M:
+        # Reuse each weight tile for the last 16 rows instead of padding to 256.
+        row = row_start + tl.arange(0, BM)
+        tail = row_start + BM + tl.arange(0, TAIL_M)
+        weight_col = expert * N + col
+        main_rows = tl.minimum(row, row_end - 1)
+        tail_rows = tl.minimum(tail, row_end - 1)
+        acc = tl.zeros((BM, BN), tl.int32)
+        tail_acc = tl.zeros((TAIL_M, BN), tl.int32)
+        for block in tl.range(K // BK, loop_unroll_factor=2):
+            red = block * BK + tl.arange(0, BK)
+            a = tl.load(A + main_rows[:, None] * K + red[None, :])
+            last = tl.load(A + tail_rows[:, None] * K + red[None, :])
+            b = tl.load(B + weight_col[None, :] * K + red[:, None])
+            acc = tl.dot(a, b, acc, out_dtype=tl.int32)
+            tail_acc = tl.dot(last, b, tail_acc, out_dtype=tl.int32)
+        scale_b = tl.load(Bs + weight_col)
+        scale_a = tl.load(As + row, row < row_end, other=0)
+        tail_scale = tl.load(As + tail, tail < row_end, other=0)
+        value = acc.to(tl.float32) * scale_a[:, None] * scale_b[None, :]
+        tail_value = tail_acc.to(tl.float32) * tail_scale[:, None] * scale_b[None, :]
+        tl.store(C + row[:, None] * N + col[None, :], value, row[:, None] < row_end)
+        tl.store(
+            C + tail[:, None] * N + col[None, :], tail_value, tail[:, None] < row_end
+        )
+        return
 
     weight_col = expert.to(tl.int64) * N + col
     if EVEN_N:
@@ -430,6 +458,7 @@ def grouped_gemm_w8a8(
     direct = m <= e
     large_gate_up = not direct and (n, k) == (512, 6144)
     split_k = 1
+    tail_m = 0
     if direct:
         bm, bn = 16, 64
         if (n, k) == (512, 6144):
@@ -437,6 +466,8 @@ def grouped_gemm_w8a8(
             bk, split_k = 256, 12
         else:
             bk = 512 if k % 512 == 0 else 128
+    elif large_gate_up and 128 * e < m <= 144 * e and B.numel() < 2**31:
+        bm, bn, bk, tail_m = 128, 64, 256, 16
     elif large_gate_up:
         bm, bn, bk = 128, 128, 128
     else:
@@ -490,10 +521,11 @@ def grouped_gemm_w8a8(
         else:
             metadata = torch.empty((2, e), dtype=torch.int32, device=A.device)
             row_ends, tile_ends = metadata[0], metadata[1]
+            tile_rows = bm + tail_m
             grouped_gemm_w8a8_prefix[(1,)](
-                m_rows, row_ends, tile_ends, e, bm, triton.next_power_of_2(e)
+                m_rows, row_ends, tile_ends, e, tile_rows, triton.next_power_of_2(e)
             )
-            max_tiles = min(m, triton.cdiv(m, bm) + e - 1)
+            max_tiles = min(m, triton.cdiv(m, tile_rows) + e - 1)
         destination = C
         if split_k > 1:
             destination = torch.empty(
@@ -520,6 +552,7 @@ def grouped_gemm_w8a8(
             EVEN_N=n % bn == 0,
             SPLIT_K=split_k,
             M=m,
+            TAIL_M=tail_m,
             num_warps=4,
             num_stages=1 if large_gate_up else 2,
             enable_fp_fusion=False,

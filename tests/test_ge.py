@@ -87,13 +87,13 @@ def test_ge_native_nondifferentiability(dtype, shape, strided, operand):
 def test_ge_scalar_rounding_no_grad(dtype):
     x = torch.tensor([1.0], device=flag_gems.device, dtype=dtype, requires_grad=True)
     threshold = 1.0001
-    # Ascend compares the unrounded Python scalar in FP32. Use ATen's
-    # wrapped-number semantics at the input precision for this boundary.
-    ref_x = x.cpu() if flag_gems.vendor_name == "ascend" else utils.to_reference(x)
-    ref = torch.ge(ref_x, threshold)
+    # Use CPU ATen for the wrapped-scalar contract; device eager can compare
+    # the threshold before rounding it to the tensor dtype.
+    ref = torch.ge(x.detach().cpu(), threshold)
     for fn in (flag_gems.ge, flag_gems.ge_scalar):
         out = fn(x, threshold)
-        utils.gems_assert_equal(out, ref)
+        assert out.device == x.device
+        utils.gems_assert_equal(out.cpu(), ref)
         assert out.grad_fn is None and not out.requires_grad
 
 
@@ -118,3 +118,88 @@ def test_ge_scalar(shape, dtype):
     res_out = flag_gems.ge_scalar(inp1, inp2)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.ne
+@pytest.mark.gt
+@pytest.mark.ge
+@pytest.mark.lt
+@pytest.mark.le
+@pytest.mark.parametrize("dtype", [torch.int64, torch.float64])
+def test_comparisons_preserve_wide_values(dtype):
+    if dtype == torch.float64 and flag_gems.vendor_name == "mthreads":
+        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    ref_a = torch.tensor([16777217, 16777218, -16777217], dtype=dtype)
+    ref_b = torch.tensor([16777216, 16777218, -16777216], dtype=dtype)
+    a, b = ref_a.to(flag_gems.device), ref_b.to(flag_gems.device)
+    for name in ["ne", "gt", "ge", "lt", "le"]:
+        expected = getattr(torch, name)(ref_a, ref_b)
+        utils.gems_assert_equal(getattr(flag_gems, name)(a, b), expected)
+
+
+@pytest.mark.ge
+@pytest.mark.parametrize(
+    "dtype", [torch.float64, torch.float32, torch.float16, torch.bfloat16, torch.int64]
+)
+@pytest.mark.parametrize("neg", [False, True])
+def test_ascend_fp64_tensor_comparisons_special_values(dtype, neg):
+    if flag_gems.vendor_name != "ascend":
+        pytest.skip("Ascend FP64 tensor comparison uses integer bit keys")
+    ref_a = (
+        torch.tensor(
+            [
+                float("nan"),
+                float("-inf"),
+                -0.0,
+                0.0,
+                2.0**-149,
+                -1,
+                16777217,
+                float("inf"),
+            ],
+            dtype=torch.float64,
+        )
+        .view(2, 4)
+        .t()
+    )
+    ref_b = torch.tensor(
+        [[16777216, 0]] if dtype == torch.int64 else [[2.0**-149, -0.0]], dtype=dtype
+    )
+    a, b = ref_a.to(flag_gems.device), ref_b.to(flag_gems.device)
+    if neg:
+        a = a._neg_view()
+        ref_a = ref_a.neg()
+    for name in ("ne", "gt", "ge", "lt", "le"):
+        expected = getattr(torch, name)(ref_a, ref_b)
+        actual = getattr(flag_gems, name)(a, b)
+        utils.gems_assert_equal(actual, expected)
+
+
+@pytest.mark.ge
+@pytest.mark.ne
+@pytest.mark.div_mode
+@pytest.mark.parametrize("weak_zero_dim", [False, True])
+def test_comparison_common_dtype_differs_from_arithmetic_opmath(weak_zero_dim):
+    if weak_zero_dim:
+        if flag_gems.vendor_name == "mthreads":
+            pytest.skip("MThreads does not implement FP64 storage arithmetic")
+        a = torch.tensor([1.0], dtype=torch.float16)
+        b = torch.tensor(1.0001, dtype=torch.float64)
+    else:
+        a = torch.tensor([65504.0], dtype=torch.float16)
+        b = torch.tensor([65505], dtype=torch.int64)
+    x, y = a.to(flag_gems.device), b.to(flag_gems.device)
+    for name in ["ne", "gt", "ge", "lt", "le"]:
+        expected = getattr(torch, name)(a, b)
+        actual = getattr(flag_gems, name)(x, y)
+        utils.gems_assert_equal(actual, expected)
+    for mode in [None, "trunc", "floor"]:
+        expected = torch.div(a, b, rounding_mode=mode)
+        actual = flag_gems.div_mode(x, y, rounding_mode=mode)
+        if mode is None:
+            utils.gems_assert_close(actual, expected, expected.dtype)
+        else:
+            # Both inputs yield integral results after rounding.
+            utils.gems_assert_equal(actual, expected)
+    expected = torch.fmod(a, b)
+    utils.gems_assert_close(flag_gems.fmod_tensor(x, y), expected, expected.dtype)
