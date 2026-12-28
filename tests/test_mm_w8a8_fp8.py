@@ -868,6 +868,7 @@ def test_mm_w8a8_fp8_hygon_dynamic_m_program():
         (wide, 5120, 2304, 240, 241),
         (partial, 4608, 5120, 992, 1024),
         (transposed, 5120, 8192, 617, 619),
+        (transposed, 4608, 5120, 1023, 1024),
     ):
         assert all(op._matches_shape(plan, m, n, k) for m in (first, second))
         program = op._asm_program(first, n, k, plan)
@@ -1006,7 +1007,23 @@ def test_mm_w8a8_fp8_hygon_ws_wide_dispatch_contract(monkeypatch):
 
 @pytest.mark.mm_w8a8
 @pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
-def test_mm_w8a8_fp8_hygon_ws_wide_partial_dispatch_contract():
+@pytest.mark.parametrize("winner", ["previous", "preferred"])
+def test_mm_w8a8_fp8_hygon_partial_dispatch_contract(monkeypatch, tmp_path, winner):
+    from pathlib import Path
+
+    from tools import hygon_fp8_export as export
+
+    patch = Path(export.__file__).with_name("hygon_fp8_gfx938_exact.json")
+    updates = json.loads(patch.read_text())
+    shape = "1024,4608,5120"
+    profile = dict(exact={shape: updates[shape]["previous"]}, buckets={})
+    if winner == "preferred":
+        profile = export.update_exact(profile, updates)
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(profile))
+    monkeypatch.setenv("FLAGGEMS_HYGON_FP8_PROFILE", str(path))
+    monkeypatch.setenv("FLAGGEMS_HYGON_FP8_DISPATCH", "heuristic")
+    monkeypatch.setenv("USE_FLAGTUNE", "0")
     op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
     m, n, k = 1024, 4608, 5120
     torch.manual_seed(42)
@@ -1020,29 +1037,23 @@ def test_mm_w8a8_fp8_hygon_ws_wide_partial_dispatch_contract():
     out = guard[256 : 256 + m * n].view(m, n)
     ref = _scaled_fp8_reference(a, b, sa, sb).to(out.dtype)
 
-    eligible = op._asm_plan_eligible(
-        op._Plan(op._Algorithm.WS_WIDE, 192, 256), a, b, sa, sb, out
+    expected = (
+        op._Algorithm.WS_WIDE if winner == "previous" else op._Algorithm.WS_TRANSPOSED
     )
+    plan = op._Plan(expected, 192, 256)
+    eligible = op._asm_plan_eligible(plan, a, b, sa, sb, out)
     assert op.mm_w8a8_fp8_out(a, b, sa, sb, out=out) is out
-    tuner = (
-        op._get_tuner((op._Plan(op._Algorithm.WS_WIDE, 192, 256),), False)
-        if eligible
-        else op._get_tuner((), False)
-    )
-    assert (tuner.best_config.kwargs.get("FAMILY") == op._Algorithm.WS_WIDE) == eligible
+    tuner = op._get_tuner(*op._candidate_groups(a, b, sa, sb, out))
+    assert tuner.inference_source == ("exact" if eligible else "generic")
+    assert (op._config_plan(tuner.best_config) == plan) == eligible
     torch.testing.assert_close(out, ref, rtol=0.01, atol=0.01)
     assert (guard[:256] == -7).all()
     assert (guard[256 + m * n :] == -7).all()
 
     b_n_contiguous = b.contiguous()
-    assert not op._asm_plan_eligible(
-        op._Plan(op._Algorithm.WS_WIDE, 192, 256), a, b_n_contiguous, sa, sb, out
-    )
+    assert not op._asm_plan_eligible(plan, a, b_n_contiguous, sa, sb, out)
     op.mm_w8a8_fp8_out(a, b_n_contiguous, sa, sb, out=out)
-    assert (
-        op._get_tuner((), False).best_config.kwargs.get("FAMILY")
-        != op._Algorithm.WS_WIDE
-    )
+    assert op._get_tuner((), False).inference_source == "generic"
     torch.testing.assert_close(out, ref, rtol=0.01, atol=0.01)
 
 
@@ -1200,6 +1211,7 @@ def test_mm_w8a8_fp8_hygon_additional_assembly_dispatch(shape, family):
         ((392, 4608, 5120), 256, ("WS_WIDE", 256, 256)),
         ((760, 5120, 2304), 256, ("WS_WIDE", 256, 256)),
         ((961, 4608, 5120), 192, ("WS_TRANSPOSED", 192, 256)),
+        ((1024, 4608, 5120), 192, ("WS_TRANSPOSED", 192, 256)),
         ((994, 5120, 2304), 192, ("WS_TRANSPOSED", 192, 256)),
         ((1001, 5120, 8192), 192, ("WS_TRANSPOSED", 192, 256)),
         ((1023, 25600, 6144), 256, ("WS_WIDE", 256, 256, True)),
@@ -1498,7 +1510,7 @@ def test_mm_w8a8_fp8_hygon_projection_domains():
         assert not op._matches_shape(plan, 617, n + 256, k)
     transposed = op._Plan(op._Algorithm.WS_TRANSPOSED, 192, 256)
     for plan, n, k, last in (
-        (transposed, 4608, 5120, 1023),
+        (transposed, 4608, 5120, 1024),
         (transposed, 5120, 2304, 1024),
         (transposed, 5120, 8192, 1024),
         (op._Plan(op._Algorithm.WS_WIDE, 256, 256, long_k=True), 25600, 6144, 1024),
@@ -2312,3 +2324,54 @@ def test_mm_w8a8_fp8_hygon_export_prefer_over_generic(tmp_path, monkeypatch):
         ]
         == specialized["buckets"]
     )
+
+
+@pytest.mark.mm_w8a8
+def test_mm_w8a8_fp8_hygon_export_exact(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+
+    from tools import hygon_fp8_export as export
+
+    patch = Path(export.__file__).with_name("hygon_fp8_gfx938_exact.json")
+    updates = json.loads(patch.read_text())
+    shape = "1024,4608,5120"
+    previous = updates[shape]["previous"]
+    preferred = updates[shape]["preferred"]
+    assert (preferred["FAMILY"], preferred["num_warps"]) == (12, 12)
+    other = "992,4608,5120"
+    profile = dict(
+        exact={shape: previous, other: previous},
+        device_exact={shape: {"cuda:0": previous}},
+        buckets={"16,4608,5120": previous},
+    )
+    base = tmp_path / "base.json"
+    out = tmp_path / "out.json"
+    base.write_text(json.dumps(profile))
+    argv = [
+        "export",
+        "--base-profile",
+        str(base),
+        "--update-exact",
+        str(patch),
+        "--out",
+        str(out),
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    export.main()
+    updated = json.loads(out.read_text())
+    assert updated == dict(
+        profile, exact={shape: {**export.DEFAULTS, **preferred}, other: previous}
+    )
+    assert export.update_exact(updated, updates) == updated
+    assert json.loads(base.read_text()) == profile
+    for exact in ({}, {shape: dict(previous, num_warps=4)}):
+        with pytest.raises(ValueError, match="unexpected exact"):
+            export.update_exact(dict(profile, exact=exact), updates)
+    with pytest.raises(ValueError, match="invalid exact configuration"):
+        export.update_exact(
+            profile, {shape: dict(updates[shape], preferred=dict(preferred, SPLIT_K=2))}
+        )
+    argv[-1] = str(patch)
+    with pytest.raises(SystemExit):
+        export.main()

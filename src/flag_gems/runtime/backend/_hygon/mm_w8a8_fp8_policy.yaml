@@ -136,8 +136,7 @@ tiles:
         - {m: 560, n: 4608, k: 5120}
         - {m: [776, 1016], m_multiple: 8, n: 4608, k: 5120}
         - {m: [776, 1016], m_multiple: 8, n: 5120, k: 2304}
-        # Keep the existing WS_WIDE partial-tile path at (1024, 4608, 5120).
-        - {m: [961, 1023], n: 4608, k: 5120}
+        - {m: [961, 1024], n: 4608, k: 5120}
         - {m: [961, 1024], n: 5120, k: 2304}
         - {m: [961, 1024], n: 5120, k: 8192}
   # Enable 12-row decode only for the matching projections, not the wider N ranges.

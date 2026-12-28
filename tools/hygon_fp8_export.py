@@ -50,6 +50,13 @@ old primary as a fallback. Exact and device-specific choices still win.
         --add-bucket-fallbacks tools/hygon_fp8_gfx938_961_1024.json \\
         --prefer-over-generic --out /tmp/fp8-large-prefill.json
 
+For builds supporting 12-wave assembly, update the measured 1024x4608x5120
+winner separately. The patch checks the prior winner and leaves device pins
+intact. It can also be supplied alongside --add-bucket-fallbacks.
+
+    python tools/hygon_fp8_export.py --base-profile /tmp/fp8-large-prefill.json \\
+        --update-exact tools/hygon_fp8_gfx938_exact.json --out /tmp/fp8-final.json
+
 Without a profile, heuristic dispatch uses only legal shape-based fallbacks.
 The default dispatch retains online tuning. Restart with a new file name after
 updating the profile. Rebuild it after changing the backend or search space.
@@ -284,6 +291,38 @@ def append_fallbacks(profile, additions, *, prefer_over_generic=False):
     return {**profile, "buckets": buckets, "bucket_fallbacks": fallbacks}
 
 
+def update_exact(profile, updates):
+    """Replace measured winners only when the input matches the expected policy."""
+    if not isinstance(profile, dict) or not all(
+        isinstance(profile.get(k), dict) for k in ("exact", "buckets")
+    ):
+        raise ValueError("expected a profile with exact and buckets mappings")
+    if not isinstance(updates, dict) or not updates:
+        raise ValueError("expected a non-empty mapping of exact updates")
+    exact = dict(profile["exact"])
+    for shape, patch in updates.items():
+        m, n, k = map(int, shape.split(","))
+        if not isinstance(patch, dict) or set(patch) != {"previous", "preferred"}:
+            raise ValueError(f"invalid exact update for {shape}")
+        previous, preferred = patch["previous"], patch["preferred"]
+        if (
+            m < 1
+            or (n, k) not in PROJECTIONS
+            or not valid_config(previous)
+            or not valid_config(preferred)
+            or preferred["SPLIT_K"] != 1
+        ):
+            raise ValueError(f"invalid exact configuration for {shape}")
+        current = exact.get(shape)
+        if not valid_config(current) or {**DEFAULTS, **current} not in (
+            {**DEFAULTS, **previous},
+            {**DEFAULTS, **preferred},
+        ):
+            raise ValueError(f"missing or unexpected exact winner for {shape}")
+        exact[shape] = {**DEFAULTS, **preferred}
+    return {**profile, "exact": exact}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -316,19 +355,24 @@ def main():
         action="store_true",
         help="Prefer the first supplied specialization over a FAMILY=0 bucket primary",
     )
+    parser.add_argument(
+        "--update-exact",
+        type=Path,
+        help="JSON mapping exact shape keys to previous and preferred configurations",
+    )
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     inputs = [p.resolve() for p in args.db + args.jsonl]
-    if args.base_profile or args.add_bucket_fallbacks or args.prefer_over_generic:
-        if (
-            not (args.base_profile and args.add_bucket_fallbacks)
-            or inputs
-            or args.replay_db
-        ):
+    patches = [p for p in (args.add_bucket_fallbacks, args.update_exact) if p]
+    if args.prefer_over_generic and not args.add_bucket_fallbacks:
+        parser.error("--prefer-over-generic requires --add-bucket-fallbacks")
+    if args.base_profile or patches:
+        if not args.base_profile or not patches or inputs or args.replay_db:
             parser.error(
-                "use --base-profile and --add-bucket-fallbacks together without timing inputs"
+                "use --base-profile with --add-bucket-fallbacks or --update-exact "
+                "without timing inputs"
             )
-        inputs = [args.base_profile.resolve(), args.add_bucket_fallbacks.resolve()]
+        inputs = [args.base_profile.resolve(), *(p.resolve() for p in patches)]
     elif (not inputs and not args.replay_db) or len(set(inputs)) != len(inputs):
         parser.error("provide unique timing inputs or a --replay-db")
     if args.replay_db:
@@ -338,11 +382,17 @@ def main():
     ):
         parser.error("output must be separate from the inputs")
     if args.base_profile:
-        policy = append_fallbacks(
-            json.loads(args.base_profile.read_text(encoding="utf-8")),
-            json.loads(args.add_bucket_fallbacks.read_text(encoding="utf-8")),
-            prefer_over_generic=args.prefer_over_generic,
-        )
+        policy = json.loads(args.base_profile.read_text(encoding="utf-8"))
+        if args.add_bucket_fallbacks:
+            policy = append_fallbacks(
+                policy,
+                json.loads(args.add_bucket_fallbacks.read_text(encoding="utf-8")),
+                prefer_over_generic=args.prefer_over_generic,
+            )
+        if args.update_exact:
+            policy = update_exact(
+                policy, json.loads(args.update_exact.read_text(encoding="utf-8"))
+            )
     else:
         policy = build(
             [from_db(p) for p in args.db] + [from_jsonl(p) for p in args.jsonl]
