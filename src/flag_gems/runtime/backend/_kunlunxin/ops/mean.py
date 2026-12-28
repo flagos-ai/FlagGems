@@ -19,10 +19,16 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.mean import _mean_dtype
+from flag_gems.ops.mean import (
+    _mean_dtype,
+    _MeanDimFunction,
+    _MeanFunction,
+    _normalize_mean_dims,
+)
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.complex_reduction import complex_reduction
 
 from ..utils.block_size_utils import get_block_size_1d
 from .sum import _TLE_CORE_NUM, _resolve_acc_dtype, _tle_row_geom, _tle_sum_flat
@@ -55,8 +61,35 @@ def mean_scalar_kernel(inp, out, M, BLOCK_SIZE: tl.constexpr):
     tl.store(out, result)
 
 
+class _KunlunMeanFunction(_MeanFunction):
+    @staticmethod
+    def forward(ctx, inp, dtype):
+        ctx.input_shape = tuple(inp.shape)
+        ctx.input_dtype = inp.dtype
+        with torch.no_grad():
+            return mean(inp, dtype=dtype)
+
+
+class _KunlunMeanDimFunction(_MeanDimFunction):
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim, dtype):
+        ctx.input_shape = tuple(inp.shape)
+        ctx.input_dtype = inp.dtype
+        ctx.dims = _normalize_mean_dims(dim, inp.ndim)
+        with torch.no_grad():
+            return mean_dim(inp, dim, keepdim, dtype=dtype)
+
+
 def mean(inp, *, dtype=None):
+    if torch.is_grad_enabled() and inp.requires_grad:
+        if inp.is_complex() or (dtype is not None and dtype.is_complex):
+            raise NotImplementedError(
+                "FlagGems mean backward does not support complex tensors"
+            )
+        return _KunlunMeanFunction.apply(inp, dtype)
     logger.debug("GEMS_KUNLUNXIN MEAN")
+    if inp.is_complex() or (dtype is not None and dtype.is_complex):
+        return complex_reduction(inp, None, False, dtype=dtype, operation="mean")
     M = inp.numel()
     dtype = _mean_dtype(inp, dtype)
     if M == 0:
@@ -174,8 +207,16 @@ def mean_dim_kernel(X, Mean, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr)
     tl.store(Mean, mean, row_mask)
 
 
-def mean_dim(x, dim, keepdim=False, *, dtype=None):
+def mean_dim(x, dim=None, keepdim=False, *, dtype=None):
+    if torch.is_grad_enabled() and x.requires_grad:
+        if x.is_complex() or (dtype is not None and dtype.is_complex):
+            raise NotImplementedError(
+                "FlagGems mean backward does not support complex tensors"
+            )
+        return _KunlunMeanDimFunction.apply(x, dim, keepdim, dtype)
     logger.debug("GEMS_KUNLUNXIN MEAN_DIM")
+    if x.is_complex() or (dtype is not None and dtype.is_complex):
+        return complex_reduction(x, dim, keepdim, dtype=dtype, operation="mean")
 
     dtype = _mean_dtype(x, dtype)
     if dim is None or dim == () or dim == []:

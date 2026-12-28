@@ -26,6 +26,14 @@ logger = logging.getLogger(__name__)
 
 # GCU launcher caps grid.x at 65535; the y axis carries the remaining row blocks.
 _MAX_GRID_X = 65535
+_COPY_BLOCK = 32768
+_COPY_WARPS = 2
+_SCATTER_BLOCK = 16384
+_SCATTER_WARPS = 2
+_FUSED_BLOCK = 1024
+_FUSED_WARPS = 4
+_GEN_BLOCK = 256
+_TWO_PHASE_MIN = 1 << 20
 
 
 def contiguous_strides(shape):
@@ -197,8 +205,65 @@ def slice_scatter_kernel(
     ORDER: tl.constexpr,
     HAS_SRC: tl.constexpr,
     B: tl.constexpr,
+    PHASE: tl.constexpr,
+    DIM_SIZE: tl.constexpr,
+    INNER: tl.constexpr,
+    SLICE_LEN: tl.constexpr,
+    AFFINE: tl.constexpr,
 ):
     pid = tl.program_id(0) + tl.program_id(1) * tl.num_programs(0)
+    if PHASE == 1:
+        i = pid * B + tl.arange(0, B)
+        live = i < N
+        value = tl.load(INP + i, live, other=0)
+        tl.store(OUT + i, value, live)
+        return
+    if PHASE == 2:
+        # The copy phase filled the gaps; scatter src onto the slice positions.
+        j = pid * B + tl.arange(0, B)
+        live = j < N
+        if AFFINE:
+            # DIM_SIZE == SLICE_LEN * STEP collapses the row/column decode.
+            dst = j * STEP + START
+        elif INNER == 1:
+            row = j // SLICE_LEN
+            s = j % SLICE_LEN
+            dst = row * DIM_SIZE + START + s * STEP
+        else:
+            row = j // (SLICE_LEN * INNER)
+            rem = j % (SLICE_LEN * INNER)
+            s = rem // INNER
+            inner = rem % INNER
+            dst = (row * DIM_SIZE + START + s * STEP) * INNER + inner
+        value = tl.load(SRC + j, live, other=0)
+        tl.store(OUT + dst, value, live)
+        return
+    if PHASE == 3:
+        i = pid * B + tl.arange(0, B)
+        live = i < N
+        if INNER == 1:
+            row = i // DIM_SIZE
+            c = i % DIM_SIZE
+        else:
+            row = i // (DIM_SIZE * INNER)
+            rem = i % (DIM_SIZE * INNER)
+            c = rem // INNER
+            inner = rem % INNER
+        selected = (c >= START) & (c < STOP)
+        if STEP > 1:
+            selected &= (c - START) % STEP == 0
+        c = tl.where(selected, c, START)
+        if INNER == 1:
+            src_off = row * SLICE_LEN + (c - START) // STEP
+        else:
+            src_off = (row * SLICE_LEN + (c - START) // STEP) * INNER + inner
+        value = tl.load(INP + i, live, other=0)
+        if HAS_SRC:
+            replacement = tl.load(SRC + src_off, live & selected, other=0)
+            replacement = replacement.to(OUT.dtype.element_ty)
+            value = tl.where(selected, replacement, value)
+        tl.store(OUT + i, value, live)
+        return
     i = pid.to(tl.int64) * B + tl.arange(0, B)
     live = i < N
     if PRESERVE_STORAGE:
@@ -321,27 +386,126 @@ def _slice_scatter_forward_impl(inp, src, spec):
                     256,
                 )
         else:
-            # 256 elements per CTA keeps the copy/scatter memory path compact.
-            nblocks = triton.cdiv(n, 256)
-            gx = min(nblocks, _MAX_GRID_X)
-            slice_scatter_kernel[(gx, triton.cdiv(nblocks, gx))](
-                inp,
-                src,
-                out,
-                n,
-                tuple(inp.shape),
-                inp.stride(),
-                src.stride(),
-                dim,
-                start,
-                stop,
-                step,
-                preserve,
-                base,
-                order,
-                bool(src.numel()),
-                256,
+            contig = (
+                preserve
+                and base == 0
+                and inp.is_contiguous()
+                and src.is_contiguous()
+                and n < (1 << 31)
             )
+            if contig:
+                dim_size = inp.shape[dim]
+                inner = math.prod(inp.shape[dim + 1 :])
+                slice_len = src.shape[dim]
+                ns = src.numel()
+                affine = inner == 1 and dim_size == slice_len * step
+                if n < _TWO_PHASE_MIN:
+                    nblocks = triton.cdiv(n, _FUSED_BLOCK)
+                    gx = min(nblocks, _MAX_GRID_X)
+                    slice_scatter_kernel[(gx, triton.cdiv(nblocks, gx))](
+                        inp,
+                        src,
+                        out,
+                        n,
+                        tuple(inp.shape),
+                        inp.stride(),
+                        src.stride(),
+                        dim,
+                        start,
+                        stop,
+                        step,
+                        preserve,
+                        base,
+                        order,
+                        bool(ns),
+                        _FUSED_BLOCK,
+                        3,
+                        dim_size,
+                        inner,
+                        slice_len,
+                        affine,
+                        num_warps=_FUSED_WARPS,
+                    )
+                else:
+                    nblocks = triton.cdiv(n, _COPY_BLOCK)
+                    gx = min(nblocks, _MAX_GRID_X)
+                    slice_scatter_kernel[(gx, triton.cdiv(nblocks, gx))](
+                        inp,
+                        src,
+                        out,
+                        n,
+                        tuple(inp.shape),
+                        inp.stride(),
+                        src.stride(),
+                        dim,
+                        start,
+                        stop,
+                        step,
+                        preserve,
+                        base,
+                        order,
+                        bool(ns),
+                        _COPY_BLOCK,
+                        1,
+                        dim_size,
+                        inner,
+                        slice_len,
+                        affine,
+                        num_warps=_COPY_WARPS,
+                    )
+                    if ns:
+                        sblocks = triton.cdiv(ns, _SCATTER_BLOCK)
+                        sgx = min(sblocks, _MAX_GRID_X)
+                        slice_scatter_kernel[(sgx, triton.cdiv(sblocks, sgx))](
+                            inp,
+                            src,
+                            out,
+                            ns,
+                            tuple(inp.shape),
+                            inp.stride(),
+                            src.stride(),
+                            dim,
+                            start,
+                            stop,
+                            step,
+                            preserve,
+                            base,
+                            order,
+                            True,
+                            _SCATTER_BLOCK,
+                            2,
+                            dim_size,
+                            inner,
+                            slice_len,
+                            affine,
+                            num_warps=_SCATTER_WARPS,
+                        )
+            else:
+                nblocks = triton.cdiv(n, _GEN_BLOCK)
+                gx = min(nblocks, _MAX_GRID_X)
+                slice_scatter_kernel[(gx, triton.cdiv(nblocks, gx))](
+                    inp,
+                    src,
+                    out,
+                    n,
+                    tuple(inp.shape),
+                    inp.stride(),
+                    src.stride(),
+                    dim,
+                    start,
+                    stop,
+                    step,
+                    preserve,
+                    base,
+                    order,
+                    bool(src.numel()),
+                    _GEN_BLOCK,
+                    0,
+                    inp.shape[dim],
+                    math.prod(inp.shape[dim + 1 :]),
+                    src.shape[dim],
+                    False,
+                )
         return out
 
 
