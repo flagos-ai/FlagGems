@@ -21,6 +21,8 @@ import flag_gems
 
 from . import base, consts
 
+_IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 # Sparsity of the random CSR pattern used by the benchmarks (fraction of
 # structural zeros). 0.9 keeps the SpMM bandwidth-bound, which is the common
 # real-world case.
@@ -64,6 +66,17 @@ def _torch_sparse_mm(mat1, mat2):
         upcast_sparse, upcast_dense = _upcast_inputs(mat1, mat2)
         return torch.ops.aten._sparse_mm(upcast_sparse, upcast_dense).to(mat1.dtype)
     return torch.ops.aten._sparse_mm(mat1, mat2)
+
+
+def _klx_torch_sparse_mm_ref(mat1, mat2):
+    """Equivalent device baseline when the native CUDA sparse kernel is absent.
+
+    Kunlunxin's ``torch.ops.aten._sparse_mm`` fails in ``cusparseCreate`` (the
+    native CUDA SparseCsr kernel cannot initialise on the XPU stack). The
+    dense image of the CSR operand times the dense matrix is the same logical
+    SpMM, runs on the device, and is not a FlagGems implementation.
+    """
+    return mat1.to_dense() @ mat2
 
 
 _UPCAST_CACHE = {}
@@ -127,7 +140,7 @@ def test_sparse_mm(monkeypatch):
     bench = SparseMmBenchmark(
         op_name="sparse_mm",
         input_fn=_input_fn,
-        torch_op=_torch_sparse_mm,
+        torch_op=_klx_torch_sparse_mm_ref if _IS_KUNLUNXIN else _torch_sparse_mm,
         gems_op=flag_gems._sparse_mm,
         dtypes=consts.FLOAT_DTYPES,
     )

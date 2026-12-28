@@ -240,6 +240,7 @@ from ._scaled_dot_product_fused_attention_overrideable import (
 )
 from ._slow_conv2d_forward import _slow_conv2d_forward  # noqa: F401
 from ._sobol_engine_ff_ import _sobol_engine_ff_  # noqa: F401
+from ._sparse_mm import _sparse_mm, sparse_mm  # noqa: F401
 from ._sparse_mm_reduce_impl import _sparse_mm_reduce_impl  # noqa: F401
 from ._sparse_semi_structured_apply import _sparse_semi_structured_apply  # noqa: F401
 from ._sparse_semi_structured_apply_dense import (  # noqa: F401
@@ -264,6 +265,9 @@ from ._sparse_sum_backward import (  # noqa: F401
     _sparse_sum_backward,
     _sparse_sum_backward_out,
 )
+
+# Imported for its process-global ``aten::_to_dense`` (SparseCUDA) override.
+from ._sparse_to_dense import _to_dense_impl  # noqa: F401
 from ._stack import _stack  # noqa: F401
 from ._thnn_differentiable_gru_cell_backward import (  # noqa: F401
     _thnn_differentiable_gru_cell_backward,
@@ -1634,6 +1638,7 @@ __all__ = [
     "_segment_reduce_backward",
     "_segment_reduce_backward_out",
     "_slow_conv2d_forward",
+    "_sparse_mm",
     "_sparse_mm_reduce_impl",
     "_sparse_semi_structured_apply",
     "_sparse_semi_structured_apply_dense",
@@ -2502,6 +2507,7 @@ __all__ = [
     "sparse_coo_tensor_with_dims_and_tensors_out",
     "sparse_csr_prod",
     "sparse_csr_prod_out",
+    "sparse_mm",
     "special_bessel_j0",
     "special_bessel_j1",
     "special_bessel_y0",
