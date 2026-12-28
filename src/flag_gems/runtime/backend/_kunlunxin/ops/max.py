@@ -1100,8 +1100,12 @@ def _max_backward_scatter_tile_kernel(
     tl.store(dst, grad)
 
 
-def max_backward(grad_output, self, result, indices, dim):
+def max_backward(grad_output, self, result, indices=None, dim=None):
     """Vendor override of ``flag_gems.ops.max.max_backward``."""
+    if dim is None:
+        return evenly_distribute_backward(grad_output, self, result)
+    if indices is None:
+        raise ValueError("max_backward requires indices when dim is specified")
     logger.debug("GEMS_KUNLUNXIN MAX_BACKWARD")
     outer, reduction, inner = _backward_geometry(self, dim)
     if inner == 1:
