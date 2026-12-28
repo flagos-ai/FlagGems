@@ -265,6 +265,9 @@ def test_accuracy_foreach_unary_int(name, dtype):
         return
     inp = [_sample((32,), dtype, flag_gems.device, name) for _ in range(3)]
     ref_inp = [to_reference(t) for t in inp]
+    if flag_gems.vendor_name == "ascend" and name == "neg":
+        # torch_npu aclnnNeg rejects int16; use canonical CPU reference.
+        ref_inp = [t.cpu() for t in ref_inp]
 
     ref_out = _torch_op(name)(ref_inp)
     res_out = _gems_op(name)(inp)
@@ -301,6 +304,9 @@ def test_accuracy_foreach_unary_complex(name, dtype):
         return
     inp = [_sample((16,), dtype, flag_gems.device) for _ in range(2)]
     ref_inp = [to_reference(t) for t in inp]
+    if flag_gems.vendor_name == "ascend" and name == "neg":
+        # torch_npu aclnnNeg rejects complex64; use canonical CPU reference.
+        ref_inp = [t.cpu() for t in ref_inp]
 
     ref_out = _torch_op(name)(ref_inp)
     res_out = _gems_op(name)(inp)

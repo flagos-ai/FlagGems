@@ -111,7 +111,11 @@ def _make_input(shape, dtype, seed=0):
 
 
 def _svd_reference_input(inp, dtype=None):
-    if flag_gems.vendor_name == "thead":
+    # MACA's device torch.svd is unreliable as the test oracle: it raises
+    # LinAlgError on (32, 64) and aborts the process on (1, 1025), while the
+    # CPU ATen kernel serves the same reference (measured under --ref cpu:
+    # 47 passed). PPU (thead) uses the CPU reference for the same reason.
+    if flag_gems.vendor_name in ("thead", "metax"):
         ref = inp.cpu()
         return ref if dtype is None else ref.to(dtype)
     return utils.to_reference(inp if dtype is None else inp.to(dtype), False)
