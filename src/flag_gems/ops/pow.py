@@ -28,7 +28,6 @@ from flag_gems.utils import tl_extra_shim
 from flag_gems.utils import tl_extra_shim as libdevice
 from flag_gems.utils.codegen_config_utils import get_codegen_config
 
-
 _KLX = tl.constexpr(device.vendor_name == "kunlunxin")
 
 
