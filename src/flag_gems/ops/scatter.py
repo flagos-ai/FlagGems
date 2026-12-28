@@ -517,7 +517,9 @@ def _kunlun_reduce_line(
         acc = base + tl.sum(tl.where(take, value, 0), 0)
     else:
         acc = base * tl.reduce(tl.where(take, value, 1), 0, reduce_mul)
-    tl.store(out + dst_offset, acc)
+    # Adding an empty sum would turn an untouched -0.0 into +0.0.
+    if tl.sum(take.to(tl.int32), 0) != 0:
+        tl.store(out + dst_offset, acc)
 
 
 def _kunlun_add_rows(src, index, out, dim):
