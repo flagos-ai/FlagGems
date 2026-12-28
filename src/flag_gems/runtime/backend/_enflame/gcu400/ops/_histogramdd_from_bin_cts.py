@@ -199,7 +199,9 @@ def histogramdd_dot_persistent_kernel(
     pid = ext.program_id(0)
     num_pids = tl.num_programs(0)
     ones = tl.full((16, BLOCK_SIZE), 1, dtype=tl.int8)
-    acc = tl.zeros((16, NB_CHUNK), dtype=tl.int32)
+    # Carry a narrow vector, not the 2D accumulator: a loop-carried 2D tile
+    # lowers to tar_store with an ICALL relocation that fails to link.
+    counts = tl.zeros((NB_CHUNK,), dtype=tl.int32)
     nblocks = tl.cdiv(M, BLOCK_SIZE)
     for blk in tl.range(pid, nblocks, num_pids):
         row_start = blk * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -230,10 +232,10 @@ def histogramdd_dot_persistent_kernel(
             tl.full((BLOCK_SIZE, NB_CHUNK), 1, tl.int8),
             tl.zeros((BLOCK_SIZE, NB_CHUNK), dtype=tl.int8),
         )
-        acc = tl.dot(ones, onehot, acc, out_dtype=tl.int32)
-    # All 16 rows of `ones` are identical, so any row of `acc` holds the
-    # counts; `tl.max` extracts one of them as a flat vector.
-    counts = tl.max(acc, axis=0)
+        acc = tl.dot(ones, onehot, out_dtype=tl.int32)
+        # All 16 rows of `ones` are identical, so any row of `acc` holds the
+        # counts; `tl.max` extracts one of them as a flat vector.
+        counts = counts + tl.max(acc, axis=0)
     out_cols = tl.arange(0, NB_CHUNK)
     tl.store(part_ptr + pid * HIST_BINS + out_cols, counts, mask=out_cols < HIST_BINS)
 

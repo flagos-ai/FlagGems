@@ -218,7 +218,7 @@ def test_mm_w8a8_int8(baseline):
     options = {"baseline": baseline} if flag_gems.vendor_name == "ascend" else {}
     bench = bench_cls(
         input_fn=mm_input_fn,
-        op_name="mm_w8a8",
+        op_name=(_ENFLAME_OP_NAME if flag_gems.vendor_name == "enflame" else "mm_w8a8"),
         torch_op=torch.mm,
         dtypes=[torch.bfloat16] if flag_gems.vendor_name == "ascend" else FLOAT_DTYPES,
         **options,
@@ -288,3 +288,14 @@ def test_mm_w8a8_int8_thead():
     )
     bench.set_gems(flag_gems.mm_w8a8_int8)
     bench.run()
+
+
+if flag_gems.vendor_name == "enflame":
+    import sys
+
+    # tools/run_tests.py selects by operator marker and keys results by op_name.
+    _ENFLAME_OP_NAME = (
+        "mm_w8a8_out" if any("mm_w8a8_out" in arg for arg in sys.argv) else "mm_w8a8"
+    )
+    if _ENFLAME_OP_NAME == "mm_w8a8_out":
+        test_mm_w8a8_int8.pytestmark.insert(0, pytest.mark.mm_w8a8_out.mark)

@@ -232,7 +232,10 @@ def test_addcdiv_backward_fused_kernel_count():
         pytest.skip(
             "torch.profiler does not populate GCU device_time_total on enflame backend"
         )
-    from torch.profiler import ProfilerActivity, profile
+    from torch.profiler import ProfilerActivity, profile, supported_activities
+
+    if ProfilerActivity.CUDA not in supported_activities():
+        pytest.skip("CUDA kernel profiling is unavailable")
 
     shape = (4096,)
     dtype = torch.float16
