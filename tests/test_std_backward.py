@@ -84,7 +84,20 @@ def test_std_backward_dispatch(dim, keepdim, correction, constant):
     if constant:
         inp.fill_(1)
     inp.requires_grad_()
-    ref_inp = utils.to_reference(inp, True)
+    # Ascend device ATen returns Inf/zero gradients for constant input with
+    # correction greater than the explicit reduction size. Independently
+    # compare these undefined-variance cases to CPU ATen (NaN/NaN).
+    use_cpu_ref = (
+        flag_gems.vendor_name == "ascend"
+        and constant
+        and isinstance(dim, int)
+        and correction > inp.shape[dim]
+    )
+    ref_inp = (
+        inp.detach().to(device="cpu", dtype=torch.float64).requires_grad_()
+        if use_cpu_ref
+        else utils.to_reference(inp, True)
+    )
     ref = torch.std(ref_inp, dim=dim, keepdim=keepdim, correction=correction)
     lib = torch.library.Library("aten", "IMPL")
     try:
@@ -93,15 +106,34 @@ def test_std_backward_dispatch(dim, keepdim, correction, constant):
     finally:
         lib._destroy()
     assert type(res.grad_fn).__name__ == "_StdBackward"
+    if use_cpu_ref:
+        utils.gems_assert_close(
+            res.cpu(),
+            ref.to(dtype=res.dtype),
+            res.dtype,
+            rtol=2e-4,
+            atol=2e-5,
+            equal_nan=True,
+        )
     outputs, refs = (res,), (ref,)
     grads = (torch.randn_like(res),)
     actual = torch.autograd.grad(outputs, inp, grads)[0]
     expected = torch.autograd.grad(
-        refs, ref_inp, tuple(utils.to_reference(g, True) for g in grads)
+        refs,
+        ref_inp,
+        tuple(
+            (
+                g.to(device=ref_inp.device, dtype=ref_inp.dtype)
+                if use_cpu_ref
+                else utils.to_reference(g, True)
+            )
+            for g in grads
+        ),
     )[0]
-    torch.testing.assert_close(
+    utils.gems_assert_close(
         actual.cpu(),
         expected.to(dtype=actual.dtype).cpu(),
+        actual.dtype,
         rtol=2e-4,
         atol=2e-5,
         equal_nan=True,
