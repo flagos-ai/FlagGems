@@ -112,6 +112,24 @@ def test_required_markers_fail_individually(
         assert "zero selected accuracy tests" in result.stderr
 
 
+def test_shared_layernorm_module_selects_registered_operator_ids():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "tools/ci_checks/derive_changed_operators.py",
+            "--ops-only",
+            "--require-generic-tests",
+            "--changed-files",
+            "src/flag_gems/ops/layernorm.py",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert set(result.stdout.split()) == {"layer_norm", "layer_norm_backward"}
+
+
 def test_unknown_generic_operator_is_not_dropped():
     result = subprocess.run(
         [
@@ -289,24 +307,30 @@ def test_shell_test_selection(tmp_path, path, smoke, derive_fails):
 
 
 @pytest.mark.parametrize(
-    "backend,changed_files,excluded",
+    "backend,daily_triton,changed_files,excluded",
     [
-        ("ascend-cann900", "__ALL__", True),
-        ("nvidia-cuda133", "__ALL__", False),
-        ("ascend-cann900", "tests/test_kept.py tests/test_excluded.py", False),
+        ("ascend-cann900", "", "__ALL__", True),
+        ("nvidia-cuda133", "1", "__ALL__", True),
+        ("nvidia-cuda133", "", "__ALL__", False),
+        ("ascend-cann900", "", "tests/test_kept.py tests/test_excluded.py", False),
+        ("nvidia-cuda133", "1", "tests/test_kept.py tests/test_excluded.py", False),
     ],
 )
-def test_ascend_daily_deselects_failing_cases_only(
-    tmp_path, backend, changed_files, excluded
+def test_daily_deselects_failing_cases_only(
+    tmp_path, backend, daily_triton, changed_files, excluded
 ):
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests/test_kept.py").touch()
     (tmp_path / "tests/test_excluded.py").touch()
-    (tmp_path / "ascend-daily-op-blacklist.txt").write_text(
-        "# comment\n\n"
-        "tests/test_excluded.py  # whole file\n"
-        "tests/test_kept.py::test_unsupported  # individual case\n"
-    )
+    for blacklist in (
+        "ascend-daily-op-blacklist.txt",
+        "daily-triton-test-blacklist.txt",
+    ):
+        (tmp_path / blacklist).write_text(
+            "# comment\n\n"
+            "tests/test_excluded.py  # whole file\n"
+            "tests/test_kept.py::test_unsupported  # individual case\n"
+        )
     test_script = tmp_path / "test-op.sh"
     test_script.write_bytes((ROOT / "tools/test-op.sh").read_bytes())
     bin_dir = tmp_path / "bin"
@@ -328,6 +352,7 @@ def test_ascend_daily_deselects_failing_cases_only(
         "CHANGED_FILES": changed_files,
         "GITHUB_SHA": "1234567890",
         "BACKEND": backend,
+        "DAILY_TRITON_TEST": daily_triton,
         "RUN_LOG": str(log),
     }
     env.pop("BASH_ENV", None)
