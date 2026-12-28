@@ -12,42 +12,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Kunlunxin XPU3 override for ``mkldnn_rnn_layer`` (single-layer LSTM, mode=2).
+"""Single-layer LSTM with separate input and recurrent projections.
 
-The generic kernel keeps one program per batch element and forms every gate
-with a register-resident ``tl.sum(w * x, axis=1)`` reduction.  XPU3 rejects
-that shape in ``TritonXPUCoreTiling`` (``'arith.addi' op requires the same
-encoding for all operands and results``), so the generic file cannot compile
-here at all.
-
-The maths is the one ``lstm`` already implements for this backend, so this
-override reuses the three ``lstm`` step kernels verbatim instead of carrying a
-second copy of them: one ``tl.dot`` projection for ``x[t]``, one for ``h``, and
-one elementwise kernel that adds the biases and runs the gate chain.  Keeping
-the elementwise part in its own module matters here, because an elementwise op
-applied to a ``tl.dot`` result in the same module makes the backend collect it
-into an elementwise lookup table that aborts the compile.
+Save gate values during training for the backward recurrence.
 """
 
 import logging
-import sys
 
 import torch
 import triton
+import triton.language as tl
 
-from flag_gems.ops.lstm import (
-    _lstm_step_combine_kernel,
-    _lstm_step_hh_kernel,
-    _lstm_step_ih_kernel,
-)
+from flag_gems.ops.lstm import _lstm_step_hh_kernel, _lstm_step_ih_kernel
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import tl_extra_shim
 
+from .contiguous import contiguous
+from .copy import copy_
+from .linear import _fma_linear, _fused_linear, _use_fma_fp32
+from .sum import sum_dim
+from .to import to_copy
+
+_tanh = tl_extra_shim.tanh
 logger = logging.getLogger(__name__)
 
-# One program covers BLOCK_B batch rows and BLOCK_H hidden columns.  BLOCK_B is
-# pinned at 8 and BLOCK_H has a floor of 16: below that the backend inliner
-# fails on the four-dot K-loop.  BLOCK_K is pinned at its maximum and the edges
-# are masked instead.
+# Each projection tile spans batch rows and hidden columns.
 _BLOCK_B = 8
 _BLOCK_H_MIN = 16
 _BLOCK_H_MAX = 32
@@ -56,6 +45,92 @@ _BLOCK_K = 64
 
 def _ceil_power_of_2(value: int) -> int:
     return 1 << (value - 1).bit_length()
+
+
+@triton.jit
+def _gate_value(Gi, Gh, Bi, Bh, off, col, HAS_BIAS: tl.constexpr):
+    value = tl.load(Gi + off) + tl.load(Gh + off)
+    if HAS_BIAS:
+        value += tl.load(Bi + col) + tl.load(Bh + col)
+    return value
+
+
+@triton.jit
+def _lstm_gates_kernel(
+    Gi,
+    Gh,
+    Bi,
+    Bh,
+    HPrev,
+    CPrev,
+    HNext,
+    CNext,
+    Out,
+    Cache,
+    HHistory,
+    n,
+    hidden,
+    HAS_BIAS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    lane = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = lane < n
+    idx = tl.minimum(lane, n - 1)
+    col = idx % hidden
+    off = (idx // hidden) * (4 * hidden) + col
+    i = tl.sigmoid(_gate_value(Gi, Gh, Bi, Bh, off, col, HAS_BIAS))
+    f = tl.sigmoid(_gate_value(Gi, Gh, Bi, Bh, off + hidden, col + hidden, HAS_BIAS))
+    g = _tanh(_gate_value(Gi, Gh, Bi, Bh, off + 2 * hidden, col + 2 * hidden, HAS_BIAS))
+    o = tl.sigmoid(
+        _gate_value(Gi, Gh, Bi, Bh, off + 3 * hidden, col + 3 * hidden, HAS_BIAS)
+    )
+    prev = tl.load(CPrev + idx).to(tl.float32)
+    c = f * prev + i * g
+    tanh_c = _tanh(c)
+    h = o * tanh_c
+    tl.store(HNext + lane, h, mask)
+    tl.store(CNext + lane, c, mask)
+    tl.store(Out + lane, h, mask)
+    if Cache is not None:
+        tl.store(Cache + lane, i, mask)
+        tl.store(Cache + n + lane, f, mask)
+        tl.store(Cache + 2 * n + lane, g, mask)
+        tl.store(Cache + 3 * n + lane, o, mask)
+        tl.store(Cache + 4 * n + lane, prev, mask)
+        tl.store(Cache + 5 * n + lane, tanh_c, mask)
+    if HHistory is not None:
+        tl.store(HHistory + lane, tl.load(HPrev + idx).to(tl.float32), mask)
+
+
+@triton.jit
+def _lstm_gates_backward_kernel(
+    Cache,
+    DY,
+    DH,
+    DC,
+    DGates,
+    DCPrev,
+    n,
+    hidden,
+    BLOCK: tl.constexpr,
+):
+    lane = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = lane < n
+    idx = tl.minimum(lane, n - 1)
+    i = tl.load(Cache + idx)
+    f = tl.load(Cache + n + idx)
+    g = tl.load(Cache + 2 * n + idx)
+    o = tl.load(Cache + 3 * n + idx)
+    prev = tl.load(Cache + 4 * n + idx)
+    tanh_c = tl.load(Cache + 5 * n + idx)
+    dh = tl.load(DY + idx).to(tl.float32) + tl.load(DH + idx).to(tl.float32)
+    dc = tl.load(DC + idx).to(tl.float32) + dh * o * (1.0 - tanh_c * tanh_c)
+    off = (lane // hidden) * (4 * hidden) + lane % hidden
+    tl.store(DGates + off, dc * g * i * (1.0 - i), mask)
+    tl.store(DGates + off + hidden, dc * prev * f * (1.0 - f), mask)
+    tl.store(DGates + off + 2 * hidden, dc * i * (1.0 - g * g), mask)
+    tl.store(DGates + off + 3 * hidden, dh * tanh_c * o * (1.0 - o), mask)
+    tl.store(DCPrev + lane, dc * f, mask)
 
 
 def _mkldnn_rnn_layer_forward(
@@ -69,55 +144,29 @@ def _mkldnn_rnn_layer_forward(
     reverse,
     hidden_size,
     has_biases,
+    cache,
+    h_history,
 ):
-    """Launch the Triton LSTM kernels for a single unidirectional layer."""
     seq_len, batch_size, input_size = input.shape
-
-    input = input.contiguous()
-    w_ih = w_ih.contiguous()
-    w_hh = w_hh.contiguous()
-    hx = hx.contiguous()
-    cx = cx.contiguous()
-
-    if has_biases:
-        b_ih = b_ih.contiguous()
-        b_hh = b_hh.contiguous()
-    else:
-        # oneDNN always applies both bias vectors; emulate no-bias by zeros.
-        b_ih = torch.zeros(4 * hidden_size, dtype=input.dtype, device=input.device)
-        b_hh = torch.zeros(4 * hidden_size, dtype=input.dtype, device=input.device)
-
     output = torch.empty(
         (seq_len, batch_size, hidden_size), dtype=input.dtype, device=input.device
     )
+    if not output.numel():
+        return output, copy_(torch.empty_like(hx), hx), copy_(torch.empty_like(cx), cx)
 
-    # The recurrent state is double-buffered: each step reads ``h_work``/``c_work``
-    # and writes ``h_next``/``c_next``, then the two are swapped.  The buffers are
-    # private copies of ``hx``/``cx``: the caller's tensors are inputs and must
-    # not be overwritten by the recurrence.
-    h_work = hx.clone()
-    c_work = cx.clone()
-    h_next = torch.empty_like(h_work)
-    c_next = torch.empty_like(c_work)
-
+    # Ping-pong between private buffers. Never write to the initial states,
+    # which may be the same tensor or the outputs of an earlier layer.
+    h_work, c_work = hx, cx
+    h_next, c_next = torch.empty_like(hx), torch.empty_like(cx)
     block_h = min(max(_ceil_power_of_2(hidden_size), _BLOCK_H_MIN), _BLOCK_H_MAX)
     grid = (triton.cdiv(batch_size, _BLOCK_B), triton.cdiv(hidden_size, block_h))
-
-    # Per-gate partial sums in accumulator precision, consumed by the combine
-    # kernel: gi = x @ w_ih.T, gh = h_prev @ w_hh.T.
-    gi = torch.empty(
+    n = batch_size * hidden_size
+    gh = torch.empty(
         (batch_size, 4 * hidden_size), dtype=torch.float32, device=input.device
     )
-    gh = torch.empty_like(gi)
+    gi = torch.empty_like(gh) if input_size else torch.zeros_like(gh)
 
     with torch_device_fn.device(input.device):
-        if batch_size == 0:
-            return output, hx, cx
-        if input_size == 0:
-            # An empty reduction contributes nothing (the bias is added by the
-            # combine kernel), and a zero-trip loop is miscompiled on XPU, so
-            # write the zeros directly instead of launching the projection.
-            gi.zero_()
         for step in range(seq_len):
             # reverse=True consumes the sequence back-to-front.
             seq_idx = seq_len - 1 - step if reverse else step
@@ -157,142 +206,206 @@ def _mkldnn_rnn_layer_forward(
                 BLOCK_H=block_h,
                 BLOCK_K=_BLOCK_K,
             )
-            _lstm_step_combine_kernel[grid](
+            _lstm_gates_kernel[(triton.cdiv(n, 256),)](
                 gi,
                 gh,
-                c_work,
                 b_ih,
                 b_hh,
+                h_work,
+                c_work,
                 h_next,
                 c_next,
-                output,
-                seq_idx,
-                0,
+                output[seq_idx],
+                cache[seq_idx] if cache is not None else None,
+                h_history[seq_idx] if h_history is not None else None,
+                n,
                 hidden_size,
-                batch_size,
-                gi.stride(0),
-                gi.stride(1),
-                gh.stride(0),
-                gh.stride(1),
-                c_work.stride(0),
-                c_work.stride(1),
-                b_ih.stride(0),
-                b_hh.stride(0),
-                output.stride(0),
-                output.stride(1),
-                output.stride(2),
                 HAS_BIAS=has_biases,
-                BLOCK_B=_BLOCK_B,
-                BLOCK_H=block_h,
+                BLOCK=256,
             )
+            if step == 0 and seq_len > 1:
+                h_work, c_work = torch.empty_like(hx), torch.empty_like(cx)
             h_work, h_next = h_next, h_work
             c_work, c_next = c_next, c_work
-
-    if h_work is hx:
-        # seq_len == 0: nothing was written, so hand back a private copy rather
-        # than the caller's own tensor.
-        h_work = h_work.clone()
-        c_work = c_work.clone()
     return output, h_work, c_work
 
 
+def _cast(x, dtype):
+    return x if x.dtype == dtype else to_copy(x, dtype=dtype)
+
+
+def _project(a, b):
+    """FP32 a @ b, using the backend's small and tiled linear kernels."""
+    m, k = a.shape
+    n = b.shape[1]
+    kernel = _fma_linear if _use_fma_fp32(m, n, k, a.dtype) else _fused_linear
+    return kernel(a, b.t(), None)
+
+
 class _MkldnnRnnLayerFunction(torch.autograd.Function):
-    """Autograd for the single-layer unidirectional LSTM.
-
-    Forward  → Triton kernels.  Backward → recompute the forward with the
-    library's own Triton ops and let autograd differentiate that graph, because
-    the forward kernels are opaque to autograd.
-    """
-
     @staticmethod
     def forward(
-        ctx, input, w_ih, w_hh, b_ih, b_hh, hx, cx, reverse, hidden_size, has_biases
+        ctx,
+        input,
+        w_ih,
+        w_hh,
+        b_ih,
+        b_hh,
+        hx,
+        cx,
+        reverse,
+        hidden_size,
+        has_biases,
+        grad_enabled,
     ):
+        input, w_ih, w_hh = contiguous(input), contiguous(w_ih), contiguous(w_hh)
+        hx, cx = contiguous(hx), contiguous(cx)
+        if has_biases:
+            b_ih, b_hh = contiguous(b_ih), contiguous(b_hh)
+        else:
+            b_ih = b_hh = None
+
+        # Keep one edge per argument, not one per distinct tensor. Autograd
+        # sums partial derivatives for shared inputs exactly once.
+        needs = list(ctx.needs_input_grad[:7])
+        if not has_biases:
+            needs[3] = needs[4] = False
+        cache = h_history = None
+        if grad_enabled and any(needs):
+            t, b, _ = input.shape
+            cache = torch.empty(
+                (t, 6, b, hidden_size), dtype=torch.float32, device=input.device
+            )
+            if needs[2]:
+                h_history = torch.empty(
+                    (t, b, hidden_size), dtype=torch.float32, device=input.device
+                )
         output, hy, cy = _mkldnn_rnn_layer_forward(
-            input, w_ih, w_hh, b_ih, b_hh, hx, cx, reverse, hidden_size, has_biases
+            input,
+            w_ih,
+            w_hh,
+            b_ih,
+            b_hh,
+            hx,
+            cx,
+            reverse,
+            hidden_size,
+            has_biases,
+            cache,
+            h_history,
         )
-        ctx.save_for_backward(input, w_ih, w_hh, b_ih, b_hh, hx, cx)
+        ctx.save_for_backward(input, w_ih, w_hh, cache, h_history)
+        ctx.needs = needs
         ctx.reverse = reverse
-        ctx.hidden_size = hidden_size
-        ctx.has_biases = has_biases
-        # The oneDNN workspace is opaque and only consumed by the backward; an
-        # empty placeholder satisfies the 4-tensor schema.
         workspace = torch.empty(0, dtype=input.dtype, device=input.device)
+        ctx.mark_non_differentiable(workspace)
         return output, hy, cy, workspace
 
     @staticmethod
     def backward(ctx, grad_output, grad_hy, grad_cy, grad_workspace):
-        saved = ctx.saved_tensors
-        input, w_ih, w_hh, b_ih, b_hh, hx, cx = saved
-        reverse = ctx.reverse
-        has_biases = ctx.has_biases
-        seq_len = input.shape[0]
-
-        # allow_unused does not admit frozen tensors. Keep the forward argument
-        # positions so frozen inputs and disabled biases receive None.
-        grad_inputs = [None] * len(ctx.needs_input_grad)
-        grad_indices = [
-            i
-            for i, needed in enumerate(ctx.needs_input_grad[: len(saved)])
-            if needed and (has_biases or i not in (3, 4))
-        ]
-        if not grad_indices:
-            return tuple(grad_inputs)
-
-        # The forward kernels are opaque to autograd, so the graph the backward
-        # differentiates is rebuilt here.  The Triton ops of this library are not
-        # autograd-aware (autograd registration is ATen's job), so the recompute
-        # is expressed with the differentiable torch ops instead.
-        recompute = torch  # allow-torch-compute: differentiable recompute for backward
-        grad_ctx = torch.enable_grad()  # allow-torch-compute: autograd mode only
-        with grad_ctx:
-            h = recompute.clone(hx)
-            c = recompute.clone(cx)
-            outputs = []
-            steps = range(seq_len - 1, -1, -1) if reverse else range(seq_len)
-            for t_idx in steps:
-                xt = input[t_idx]
-                w_ih_t = w_ih.t()
-                gates = (
-                    recompute.addmm(b_ih, xt, w_ih_t)
-                    if has_biases
-                    else recompute.mm(xt, w_ih_t)
+        grads = [None] * len(ctx.needs_input_grad)
+        needs = ctx.needs
+        if not any(needs):
+            return tuple(grads)
+        x, w_ih, w_hh, cache, h_history = ctx.saved_tensors
+        hidden = w_hh.shape[1]
+        if not grad_output.numel():
+            # The recurrence is the identity on (hx, cx) and independent of
+            # the parameters. No empty reductions or zero-grid launches.
+            if needs[0]:
+                grads[0] = torch.zeros_like(x)
+            if needs[1]:
+                grads[1] = torch.zeros_like(w_ih)
+            if needs[2]:
+                grads[2] = torch.zeros_like(w_hh)
+            for j in (3, 4):
+                if needs[j]:
+                    grads[j] = torch.zeros(4 * hidden, dtype=x.dtype, device=x.device)
+            grads[5] = grad_hy if needs[5] else None
+            grads[6] = grad_cy if needs[6] else None
+        else:
+            with torch_device_fn.device(x.device):
+                _backward_steps(
+                    grads,
+                    needs,
+                    ctx.reverse,
+                    x,
+                    w_ih,
+                    w_hh,
+                    cache,
+                    h_history,
+                    contiguous(grad_output),
+                    contiguous(grad_hy),
+                    contiguous(grad_cy),
                 )
-                w_hh_t = w_hh.t()
-                gates = recompute.add(
-                    gates,
-                    (
-                        recompute.addmm(b_hh, h, w_hh_t)
-                        if has_biases
-                        else recompute.mm(h, w_hh_t)
-                    ),
-                )
-                i_g, f_g, g_g, o_g = gates.chunk(4, dim=1)
-                c = recompute.add(
-                    recompute.mul(recompute.sigmoid(f_g), c),
-                    recompute.mul(recompute.sigmoid(i_g), recompute.tanh(g_g)),
-                )
-                h = recompute.mul(recompute.sigmoid(o_g), recompute.tanh(c))
-                outputs.append(h)
-            if reverse:
-                outputs = outputs[::-1]
-            output_native = recompute.stack(outputs, dim=0)
+        return tuple(grads)
 
-            grads = torch.autograd.grad(  # allow-torch-compute: differentiates the recompute graph
-                outputs=[output_native, h, c],
-                inputs=[saved[i] for i in grad_indices],
-                grad_outputs=[
-                    grad_output.reshape(output_native.shape),
-                    grad_hy.reshape(h.shape),
-                    grad_cy.reshape(c.shape),
-                ],
-                retain_graph=False,
-                allow_unused=True,
-            )
 
-        for i, grad in zip(grad_indices, grads):
-            grad_inputs[i] = grad
-        return tuple(grad_inputs)
+def _backward_steps(
+    grads,
+    needs,
+    reverse,
+    x,
+    w_ih,
+    w_hh,
+    cache,
+    h_history,
+    dy,
+    dh,
+    dc,
+):
+    t, b, d = x.shape
+    hidden = w_hh.shape[1]
+    n = b * hidden
+    dg = torch.empty((t, b, 4 * hidden), dtype=torch.float32, device=x.device)
+    recurrent = _cast(w_hh, torch.float32)
+    # Traverse in reverse recurrence order, but index all saved values and
+    # gate derivatives by physical time. This also aligns the two dW GEMMs.
+    for step in range(t):
+        idx = step if reverse else t - 1 - step
+        dc_prev = torch.empty((b, hidden), dtype=torch.float32, device=x.device)
+        _lstm_gates_backward_kernel[(triton.cdiv(n, 256),)](
+            cache[idx],
+            dy[idx],
+            dh,
+            dc,
+            dg[idx],
+            dc_prev,
+            n,
+            hidden,
+            BLOCK=256,
+        )
+        dc = dc_prev
+        if step < t - 1 or needs[5]:
+            dh = _project(dg[idx], recurrent)
+
+    dg = dg.view(t * b, 4 * hidden)
+    if needs[0]:
+        if d:
+            dx = _project(dg, _cast(w_ih, torch.float32))
+            grads[0] = _cast(dx, x.dtype).view(x.shape)
+        else:
+            grads[0] = torch.empty_like(x)
+    # The linear kernels expect a row-major left operand. Materialize the
+    # gate transpose once for both parameter gradients.
+    if (needs[1] and d) or needs[2]:
+        dg_t = contiguous(dg.t())
+    if needs[1]:
+        if d:
+            dw = _project(dg_t, _cast(x.view(t * b, d), torch.float32))
+            grads[1] = _cast(dw, w_ih.dtype)
+        else:
+            grads[1] = torch.empty_like(w_ih)
+    if needs[2]:
+        grads[2] = _cast(_project(dg_t, h_history.view(t * b, hidden)), w_hh.dtype)
+    if needs[3] or needs[4]:
+        db = sum_dim(dg, dim=[0], dtype=x.dtype)
+        grads[3] = db if needs[3] else None
+        grads[4] = db if needs[4] else None
+    if needs[5]:
+        grads[5] = _cast(dh, x.dtype)
+    if needs[6]:
+        grads[6] = _cast(dc, x.dtype)
 
 
 def mkldnn_rnn_layer(
@@ -357,27 +470,8 @@ def mkldnn_rnn_layer(
         reverse,
         hidden_size,
         has_biases,
+        torch.is_grad_enabled(),
     )
 
 
 __all__ = ["mkldnn_rnn_layer"]
-
-
-# ``SpecOpRegistrar`` only replaces the top-level ``flag_gems.mkldnn_rnn_layer``
-# entry.  ``flag_gems.ops.mkldnn_rnn_layer`` (the ops-package attribute the
-# benchmark uses) and ``from flag_gems.ops.mkldnn_rnn_layer import
-# mkldnn_rnn_layer`` keep resolving to the generic implementation, which does
-# not compile on this backend and would make this override invisible to both.
-# Rebind them to this copy, mirroring the enflame gcu400 override.  The generic
-# module is imported before the backend is registered, so it exists by now; when
-# it does not, the rebinding is a no-op.
-_generic_mkldnn_rnn_module = sys.modules.get("flag_gems.ops.mkldnn_rnn_layer")
-if (
-    _generic_mkldnn_rnn_module is not None
-    and _generic_mkldnn_rnn_module is not sys.modules.get(__name__)
-):
-    _generic_mkldnn_rnn_module.mkldnn_rnn_layer = mkldnn_rnn_layer
-
-_generic_ops_package = sys.modules.get("flag_gems.ops")
-if _generic_ops_package is not None:
-    _generic_ops_package.mkldnn_rnn_layer = mkldnn_rnn_layer
