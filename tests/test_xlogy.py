@@ -492,6 +492,13 @@ def test_xlogy_scalar_tensor_params(shape, val, dtype):
         pytest.skip("int64-range scalar overflows fp16 in ATen")
     y = torch.rand(shape, dtype=dtype, device=flag_gems.device) * 5.0 + 0.01
 
+    if flag_gems.vendor_name == "kunlunxin":
+        if dtype == torch.float32 and abs(val) > 1024:
+            ref_y = y.cpu().to(torch.float64)
+            ref_out = torch.xlogy(val, ref_y)
+            res_out = flag_gems.xlogy_scalar_tensor(val, y)
+            utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+            return
     ref_y = utils.to_reference(y, True)
     ref_out = torch.xlogy(val, ref_y)
     res_out = flag_gems.xlogy_scalar_tensor(val, y)
