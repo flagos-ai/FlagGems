@@ -413,7 +413,7 @@ def test__conj_physical_matches_backward_formula(dtype):
     )
 
 
-@pytest.mark.underscore_conj_physical_out
+@pytest.mark.conj_physical_out
 @pytest.mark.parametrize("layout", ["contiguous", "transposed", "channels_last"])
 @pytest.mark.parametrize("dtype", _UNDERSCORE_DTYPES)
 def test__conj_physical_out_layout_parity(layout, dtype):
@@ -435,7 +435,7 @@ def test__conj_physical_out_layout_parity(layout, dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
 
-@pytest.mark.underscore_conj_physical_out
+@pytest.mark.conj_physical_out
 @pytest.mark.parametrize(
     "dtype",
     ([torch.complex64] if utils.complex_is_supported else []) + [torch.float32],
@@ -462,7 +462,7 @@ def test__conj_physical_out_non_contiguous(dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
 
-@pytest.mark.underscore_conj_physical_out
+@pytest.mark.conj_physical_out
 @pytest.mark.parametrize("dtype", _UNDERSCORE_DTYPES)
 def test__conj_physical_out_resizes(dtype):
     """A mismatched ``out`` is resized, matching ATen."""
@@ -487,7 +487,7 @@ def test__conj_physical_out_resizes(dtype):
         utils.gems_assert_equal(res_out, ref_out)
 
 
-@pytest.mark.underscore_conj_physical_out
+@pytest.mark.conj_physical_out
 @pytest.mark.skipif(
     not utils.complex_is_supported, reason="device does not support complex dtypes"
 )
