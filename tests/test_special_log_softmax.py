@@ -73,15 +73,22 @@ def test_special_log_softmax_non_inner_dims(shape, dim, dtype):
 def test_special_log_softmax_non_contiguous_and_large_k(dtype):
     # Non-contiguous transposed view
     x = torch.randn(8, 12, 6, dtype=dtype, device=flag_gems.device).transpose(0, 2)
-    ref_x = utils.to_reference(x)
+    ref_x = utils.to_reference(x, True)
     for dim in (0, 1, 2):
         ref_out = torch.special.log_softmax(ref_x, dim=dim)
         res_out = flag_gems.special_log_softmax(x, dim=dim)
         utils.gems_assert_close(res_out, ref_out, dtype)
 
+    # Both dispatch paths need more than one row/tile per program on bounded grids.
+    x_tall = torch.randn(70000, 4, dtype=dtype, device=flag_gems.device)
+    ref_tall = torch.special.log_softmax(utils.to_reference(x_tall, True), dim=1)
+    utils.gems_assert_close(
+        flag_gems.special_log_softmax(x_tall, dim=1), ref_tall, dtype
+    )
+
     # K > 65535 (exceeds CUDA gridDim.y limit when not linearized)
     x_wide = torch.randn(4, 70000, dtype=dtype, device=flag_gems.device)
-    ref_wide = utils.to_reference(x_wide)
+    ref_wide = utils.to_reference(x_wide, True)
     ref_out = torch.special.log_softmax(ref_wide, dim=0)
     res_out = flag_gems.special_log_softmax(x_wide, dim=0)
     utils.gems_assert_close(res_out, ref_out, dtype)
