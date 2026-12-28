@@ -3668,7 +3668,7 @@ def _inference_config(legal, m, n, k, compatible, cus, path, device):
                     return cfg, source
             if source == "reference":
                 raise ValueError(f"Illegal FP8 reference for {shape} on {device}")
-        if m in (1, 2, 4, 8):
+        if m in (1, 2, 4, 8, 12):
             for cfg in legal:
                 if cfg.kwargs["FAMILY"] in (
                     _Algorithm.LOCAL_SPLIT_K,

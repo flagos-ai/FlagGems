@@ -1166,7 +1166,7 @@ def test_mm_w8a8_fp8_hygon_additional_assembly_dispatch(shape, family):
     [
         *[
             ((m, n, k), 16, (family, 16, bn))
-            for m in (1, 2, 4)
+            for m in (1, 2, 4, 12)
             for n, k, family, bn in (
                 (1792, 5120, "LOCAL_SPLIT_K", 32),
                 (4096, 1280, "LOCAL_SPLIT_K", 64),
@@ -1252,7 +1252,7 @@ def test_mm_w8a8_fp8_hygon_extended_assembly_graph(monkeypatch, shape, block_m, 
         or op._supports_asm_launch(12)
     )
     force_plan = (
-        m in (1, 2, 4)
+        m in (1, 2, 4, 12)
         or 961 <= m <= 1024
         or family.algorithm == op._Algorithm.WS_DEEP
         or (m >= 120 and (n, k) in ((4608, 5120), (5120, 2304)))
@@ -1563,7 +1563,8 @@ def test_mm_w8a8_fp8_hygon_projection_domains():
     ):
         for m in (3, 5, 6, 7, 17):
             assert not op._matches_shape(family, m, n, k)
-        for m in (1, 2, 4):
+        for m in (1, 2, 4, 12):
+            assert op._matches_shape(family, m, n, k)
             assert not op._matches_shape(family, m, n + 32, k)
     assert not op._matches_shape(
         op._Plan(op._Algorithm.DIRECT_LDS, 192, 128), 768, 1792, 4096
@@ -1887,6 +1888,8 @@ def test_mm_w8a8_fp8_hygon_launch_cache(monkeypatch, fallback, family_name, m, n
         ("LOCAL_SPLIT_K", 16, 1792, 5120, 1),
         ("LOCAL_SPLIT_K", 16, 4096, 1280, 1),
         ("LOCAL_SPLIT_K_WIDE", 16, 5120, 2304, 1),
+        ("LOCAL_SPLIT_K", 12, 1792, 5120, 1),
+        ("LOCAL_SPLIT_K_WIDE", 12, 5120, 8192, 1),
         ("LOCAL_SPLIT_K", 1, 1792, 5120, 1),
         ("LOCAL_SPLIT_K_WIDE", 4, 4608, 5120, 1),
         ("DEFAULT", 617, 1792, 5120, 4),
@@ -1983,14 +1986,26 @@ def test_mm_w8a8_fp8_hygon_split_k_launch_cache(
 @pytest.mark.mm_w8a8
 @pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
 @pytest.mark.parametrize("scalar", [False, True])
-def test_mm_w8a8_fp8_hygon_inference_graph(monkeypatch, tmp_path, scalar):
+@pytest.mark.parametrize(
+    "m,n,k",
+    [
+        (4, 1792, 5120),
+        (12, 1792, 5120),
+        (12, 4096, 1280),
+        (12, 4608, 5120),
+        (12, 5120, 2304),
+        (12, 5120, 8192),
+    ],
+)
+def test_mm_w8a8_fp8_hygon_inference_graph(monkeypatch, tmp_path, scalar, m, n, k):
     op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
     monkeypatch.setenv("FLAGGEMS_HYGON_FP8_DISPATCH", "heuristic")
     monkeypatch.setenv("USE_FLAGTUNE", "0")
-    # This profile entry cannot be launched. Only a registered legal candidate
-    # may be used, and graph capture must not fall through to LibTuner.run.
+    # Exercise both an invalid exact entry and a missing decode entry.
+    # Neither may trigger online tuning during graph capture.
     path = tmp_path / "profile.json"
-    path.write_text('{"exact":{"4,1792,5120":{"num_warps":12}},"buckets":{}}')
+    exact = {f"{m},{n},{k}": {"num_warps": 12}} if m == 4 else {}
+    path.write_text(json.dumps(dict(exact=exact, buckets={})))
     monkeypatch.setenv("FLAGGEMS_HYGON_FP8_PROFILE", str(path))
     monkeypatch.setattr(op, "_LAUNCHES", type(op._LAUNCHES)())
 
@@ -1998,7 +2013,6 @@ def test_mm_w8a8_fp8_hygon_inference_graph(monkeypatch, tmp_path, scalar):
         pytest.fail("Inference entered tuning")
 
     monkeypatch.setattr(op._PipelineTuner, "run", unexpected)
-    m, n, k = 4, 1792, 5120
     a = torch.randn((m, k), device=flag_gems.device).mul_(0.1).to(torch.float8_e4m3fn)
     b = torch.randn((n, k), device=a.device).mul_(0.1).to(a.dtype).T
     sa = torch.ones(1 if scalar else m, device=a.device)
