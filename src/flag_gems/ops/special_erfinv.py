@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.erfinv_ import erfinv_func
+
 logger = logging.getLogger(__name__)
 
 
@@ -132,15 +134,12 @@ def special_erfinv_out(x: torch.Tensor, out: torch.Tensor):
 
 
 def special_erfinv_(x: torch.Tensor):
-    """Special erfinv_ in-place function"""
+    """Special erfinv_ in-place function.
+
+    special_erfinv is an alias of erfinv; use the shared libdevice
+    kernel rather than the polynomial approximation, which is both slower and
+    unnecessary for this in-place path.  This mirrors erfinv_ exactly.
+    """
     logger.debug("GEMS SPECIAL_ERFINV_")
-    original_shape = x.shape
-    original_stride = x.stride()
-    x_in = x if x.is_contiguous() else x.contiguous()
-    tmp = torch.empty_like(x_in)
-    _launch_special_erfinv_kernel(x_in, tmp)
-    x.copy_(tmp)
-    # Restore original shape and stride if needed
-    if x.shape != original_shape or x.stride() != original_stride:
-        x = x.reshape(original_shape).as_strided(original_shape, original_stride)
+    erfinv_func(x, out0=x)
     return x

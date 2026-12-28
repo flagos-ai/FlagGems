@@ -247,7 +247,7 @@ def _fast_pair(A, B):
 
 
 def logical_xor(A, B):
-    logger.debug("GEMS_ENFLAME LOGICAL_XOR")
+    logger.debug("GEMS_ENFLAME_GCU400 LOGICAL_XOR")
     if _fast_pair(A, B):
         out = torch.empty_like(A, dtype=torch.bool)
         n_total = out.numel()

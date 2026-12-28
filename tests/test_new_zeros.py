@@ -34,6 +34,10 @@ Native behaviour measured on the CUDA/NVIDIA backend (torch 2.8):
   * an empty self still supplies its dtype/device defaults.
 """
 
+import importlib
+import types
+from contextlib import contextmanager
+
 import pytest
 import torch
 
@@ -316,3 +320,192 @@ def test_new_zeros_rejects_non_sequence_size():
     src = torch.empty((2,), dtype=torch.float32, device=gems_device)
     with pytest.raises((RuntimeError, TypeError, ValueError)):
         flag_gems.new_zeros(src, 3.14)
+
+
+@pytest.mark.new_zeros
+def test_new_zeros_meta_output():
+    src = torch.empty((4, 5), dtype=torch.bfloat16, device="meta")
+
+    result = flag_gems.new_zeros(src, torch.Size((3, 7)))
+
+    assert result.is_meta
+    assert result.shape == (3, 7)
+    assert result.dtype == src.dtype
+
+
+@pytest.mark.new_zeros_out
+def test_new_zeros_out_meta_buffer():
+    src = torch.empty((4, 5), device="meta")
+    out = torch.empty((0,), dtype=torch.float64, device="meta")
+
+    result = flag_gems.new_zeros_out(src, (3, 7), out=out)
+
+    assert result is out
+    assert result.is_meta
+    assert result.shape == (3, 7)
+    assert result.dtype == torch.float64
+
+
+@pytest.mark.new_zeros_out
+def test_new_zeros_out_clears_coo_entries():
+    src = torch.ones(2)
+    out = torch.eye(3).to_sparse()
+    expected = torch.eye(3).to_sparse()
+
+    torch.ops.aten.new_zeros.out(src, (3, 3), out=expected)
+    result = flag_gems.new_zeros_out(src, (3, 3), out=out)
+
+    assert result is out
+    assert out.layout == expected.layout
+    assert out._nnz() == expected._nnz() == 0
+    assert out.is_coalesced() == expected.is_coalesced()
+
+
+@pytest.mark.new_zeros_out
+@pytest.mark.parametrize("layout", [torch.sparse_csr, torch.sparse_csc])
+def test_new_zeros_out_rejects_populated_compressed_buffer(layout):
+    src = torch.ones(2)
+    ref_out = torch.eye(3).to_sparse(layout=layout)
+    out = ref_out.clone()
+    before = out.to_dense()
+
+    with pytest.raises(RuntimeError, match="same number of specified elements"):
+        torch.ops.aten.new_zeros.out(src, (3, 3), out=ref_out)
+    with pytest.raises(RuntimeError, match="same number of specified elements"):
+        flag_gems.new_zeros_out(src, (3, 3), out=out)
+    utils.gems_assert_equal(out.to_dense(), before)
+
+
+@pytest.mark.new_zeros_out
+@pytest.mark.parametrize("gapped", [False, True])
+def test_new_zeros_out_view_preserves_the_backing_buffer(gapped):
+    cpu = torch.full((5, 9), 7.0)
+    dev = cpu.to(gems_device)
+    src = torch.ones(2, dtype=torch.int64)
+    ref_out = cpu[1:4, 1:8:2] if gapped else cpu[1:4, :].t()
+    out = dev[1:4, 1:8:2] if gapped else dev[1:4, :].t()
+
+    torch.ops.aten.new_zeros.out(src, ref_out.shape, out=ref_out)
+    result = flag_gems.new_zeros_out(src.to(gems_device), out.shape, out=out)
+
+    assert result is out
+    assert out.stride() == ref_out.stride()
+    assert out.storage_offset() == ref_out.storage_offset()
+    utils.gems_assert_equal(dev.cpu(), cpu)
+
+
+@pytest.mark.new_zeros_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("nvidia", "mthreads"),
+    reason="Exercises lazy view metadata on CUDA and MUSA",
+)
+@pytest.mark.parametrize(
+    "negative,conjugate", [(True, False), (False, True), (True, True)]
+)
+def test_new_zeros_out_lazy_complex_view(negative, conjugate):
+    def make_view(t):
+        if negative:
+            t = t._neg_view()
+        if conjugate:
+            t = t.conj()
+        return t
+
+    src = torch.ones(2, dtype=torch.complex64)
+    cpu = torch.ones((3, 5), dtype=src.dtype)
+    dev = cpu.to(gems_device)
+    ref_out = make_view(cpu[:, 1::2])
+    out = make_view(dev[:, 1::2])
+
+    torch.ops.aten.new_zeros.out(src, ref_out.shape, out=ref_out)
+    actual = flag_gems.new_zeros_out(src.to(gems_device), out.shape, out=out)
+
+    assert actual is out
+    utils.gems_assert_equal(dev.cpu(), cpu)
+    utils.gems_assert_equal(torch.signbit(dev.cpu().real), torch.signbit(cpu.real))
+    utils.gems_assert_equal(torch.signbit(dev.cpu().imag), torch.signbit(cpu.imag))
+
+
+@pytest.mark.new_zeros_out
+@pytest.mark.skipif(
+    not hasattr(torch.library, "register_torch_dispatch"),
+    reason="Requires scoped FakeTensor dispatch rules",
+)
+def test_new_zeros_out_fake_tensor():
+    registry = pytest.importorskip("torch._library.simple_registry")
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    op = torch.ops.aten.new_zeros.out
+    previous_rule = registry.find_torch_dispatch_rule(op, FakeTensorMode)
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        flag_gems.only_enable(lib=lib, include=["new_zeros_out"])
+        with FakeTensorMode(allow_fallback_kernels=False):
+            src = torch.empty((2,), device="cpu")
+            out = torch.empty((3, 7), dtype=torch.float64, device="cpu")
+            assert op(src, out.shape, out=out) is out
+    assert registry.find_torch_dispatch_rule(op, FakeTensorMode) is previous_rule
+
+
+def test_fill_any_uses_active_privateuse1_device(monkeypatch):
+    module = importlib.import_module("flag_gems.ops.new_zeros")
+    module = importlib.reload(module)
+    monkeypatch.setattr(module, "runtime_device", types.SimpleNamespace(name="npu"))
+
+    tensor = types.SimpleNamespace(
+        device=types.SimpleNamespace(type="npu"),
+        numel=lambda: 4,
+        is_pinned=lambda: False,
+    )
+    filled = []
+    contexts = []
+
+    @contextmanager
+    def device_context(device):
+        contexts.append(device)
+        yield
+
+    monkeypatch.setattr(
+        module, "torch_device_fn", types.SimpleNamespace(device=device_context)
+    )
+    monkeypatch.setattr(module, "_fill_device", filled.append)
+    monkeypatch.setattr(
+        module.torch,
+        "empty",
+        lambda *args, **kwargs: pytest.fail("accelerator tensor must fill in place"),
+    )
+
+    module._fill_any(tensor)
+
+    assert filled == [tensor]
+    assert contexts == [tensor.device]
+
+
+def test_fill_any_stages_pageable_host_output_on_active_device(monkeypatch):
+    module = importlib.import_module("flag_gems.ops.new_zeros")
+    module = importlib.reload(module)
+    monkeypatch.setattr(module, "runtime_device", types.SimpleNamespace(name="npu"))
+
+    copied = []
+    host = types.SimpleNamespace(
+        shape=(2, 3),
+        dtype=torch.float32,
+        device=types.SimpleNamespace(type="cpu"),
+        numel=lambda: 6,
+        is_pinned=lambda: False,
+        copy_=copied.append,
+    )
+    scratch = object()
+    allocations = []
+
+    def fake_empty(shape, *, dtype, device):
+        allocations.append((shape, dtype, device))
+        return scratch
+
+    filled = []
+    monkeypatch.setattr(module.torch, "empty", fake_empty)
+    monkeypatch.setattr(module, "_fill_device", filled.append)
+
+    module._fill_any(host)
+
+    assert allocations == [((2, 3), torch.float32, "npu")]
+    assert filled == [scratch]
+    assert copied == [scratch]

@@ -18,9 +18,13 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
+from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.gemm_contract import matrix_contract
+
+from .bmm.gemm import use_tuned_path
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +172,45 @@ def mm_kernel(
     tl.store(c_ptr, accumulator, mask=mask_store)
 
 
+_MM_DEFAULT = triton.Config(
+    {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 32, "GROUP_M": 8},
+    num_stages=1,
+    num_warps=4,
+)
+
+
+def _prune_mm_configs(configs, named_args, **kwargs):
+    driver = triton.runtime.driver.active
+    lds = driver.utils.get_device_properties(driver.get_current_device())[
+        "max_shared_mem"
+    ]
+    size = max(named_args["a_ptr"].element_size(), named_args["b_ptr"].element_size())
+    return [
+        cfg
+        for cfg in configs
+        if (cfg.kwargs["BLOCK_M"] + cfg.kwargs["BLOCK_N"])
+        * cfg.kwargs["BLOCK_K"]
+        * size
+        * max(1, cfg.num_stages - 1)
+        <= lds
+    ]
+
+
+_tuned_mm = libentry(cache_binding=True)(
+    libtuner(
+        configs=[_MM_DEFAULT],
+        key=runtime.common.OP_KEY_ORDERS["mm_hygon"],
+        prune_configs_by={"early_config_prune": _prune_mm_configs},
+        policy="flagtune",
+        flagtune_op_name="mm",
+        flagtune_expand_op_name="mm_hygon",
+        flagtune_op_id="flaggems/mm",
+        flagtune_variant="hygon_gemm",
+        use_cuda_graph=True,
+    )(mm_kernel.fn)
+)
+
+
 _ordered_datatypes = [torch.float16, torch.bfloat16, torch.float32, torch.float64]
 
 
@@ -185,6 +228,7 @@ def get_higher_dtype(a, b):
             return a
 
 
+@matrix_contract(2)
 def mm(a, b):
     logger.debug("GEMS_HYGON MM")
     device = a.device
@@ -200,21 +244,41 @@ def mm(a, b):
     # allocates output
     c_dtype = get_higher_dtype(a.dtype, b.dtype)
     c = torch.empty((M, N), device=device, dtype=c_dtype)
-    # launch kernel
+    return _launch_mm(a, b, c)
+
+
+def _launch_mm(a, b, c):
+    M, K = a.shape
+    N = b.shape[1]
+    if K == 0:
+        return c.zero_()
     grid = lambda META: (
         triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
     )
-    is_lowp = a.dtype in (torch.float16, torch.bfloat16) and b.dtype in (
-        torch.float16,
-        torch.bfloat16,
-    )
-    if is_lowp and M >= 128 and N >= 128 and K >= 256:
-        block_m, block_n, block_k, num_stages = 128, 128, 64, 2
-    else:
-        block_m, block_n, block_k, num_stages = 64, 64, 32, 1
     a_col_major = a.stride(0) == 1 and a.stride(1) > 1
     with torch_device_fn.device(a.device):
-        mm_kernel[grid](
+        tuned = use_tuned_path(_tuned_mm.fn, a_ptr=a, b_ptr=b, c_ptr=c)
+        kernel = _tuned_mm if tuned else mm_kernel
+        if tuned:
+            options = {}
+        else:
+            is_lowp = a.dtype in (torch.float16, torch.bfloat16) and b.dtype in (
+                torch.float16,
+                torch.bfloat16,
+            )
+            if is_lowp and M >= 128 and N >= 128 and K >= 256:
+                options = {
+                    "BLOCK_M": 128,
+                    "BLOCK_N": 128,
+                    "BLOCK_K": 64,
+                    "GROUP_M": 8,
+                    "num_stages": 2,
+                    "num_warps": 4,
+                    "num_ldmatrixes": 0,
+                }
+            else:
+                options = {**_MM_DEFAULT.all_kwargs(), "num_ldmatrixes": 0}
+        kernel[grid](
             a,
             b,
             c,
@@ -227,13 +291,7 @@ def mm(a, b):
             b.stride(1),
             c.stride(0),
             c.stride(1),
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            BLOCK_K=block_k,
-            GROUP_M=8,
-            num_stages=num_stages,
-            num_warps=4,
-            num_ldmatrixes=0,
+            **options,
             IS_FP64=a.dtype == torch.float64,
             A_COL_MAJOR=a_col_major,
         )
@@ -249,45 +307,4 @@ def mm_out(a, b, *, out):
         b = b.contiguous()
     # checks constraints
     assert a.shape[1] == b.shape[0], "incompatible dimensions"
-    M, K = a.shape
-    _, N = b.shape
-    # allocates output
-    c = out
-    # launch kernel
-    grid = lambda META: (
-        triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
-    )
-    is_lowp = a.dtype in (torch.float16, torch.bfloat16) and b.dtype in (
-        torch.float16,
-        torch.bfloat16,
-    )
-    if is_lowp and M >= 128 and N >= 128 and K >= 256:
-        block_m, block_n, block_k, num_stages = 128, 128, 64, 2
-    else:
-        block_m, block_n, block_k, num_stages = 64, 64, 32, 1
-    a_col_major = a.stride(0) == 1 and a.stride(1) > 1
-    with torch_device_fn.device(a.device):
-        mm_kernel[grid](
-            a,
-            b,
-            c,
-            M,
-            N,
-            K,
-            a.stride(0),
-            a.stride(1),
-            b.stride(0),
-            b.stride(1),
-            c.stride(0),
-            c.stride(1),
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            BLOCK_K=block_k,
-            GROUP_M=8,
-            num_stages=num_stages,
-            num_warps=4,
-            num_ldmatrixes=0,
-            IS_FP64=a.dtype == torch.float64,
-            A_COL_MAJOR=a_col_major,
-        )
-    return c
+    return _launch_mm(a, b, out)

@@ -165,7 +165,7 @@ def _pack_copy_kernel_table(
 
 
 def _pack_padded_sequence(input, lengths, batch_first):
-    logger.debug("GEMS_ENFLAME _PACK_PADDED_SEQUENCE")
+    logger.debug("GEMS_ENFLAME_GCU400 _PACK_PADDED_SEQUENCE")
 
     if batch_first:
         batch_size = input.shape[0]

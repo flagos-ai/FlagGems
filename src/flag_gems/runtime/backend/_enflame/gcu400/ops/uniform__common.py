@@ -24,8 +24,8 @@ logger = logging.getLogger(__name__)
 
 
 def uniform(self, from_=0.0, to=1.0, *, generator=None):
-    logger.debug("GEMS_ENFLAME UNIFORM")
-    logger.debug("GEMS_ENFLAME UNIFORM")
+    logger.debug("GEMS_ENFLAME_GCU400 UNIFORM")
+    logger.debug("GEMS_ENFLAME_GCU400 UNIFORM")
     out = torch.empty_like(self)
     uniform_(out, from_, to, generator=generator)
     return out

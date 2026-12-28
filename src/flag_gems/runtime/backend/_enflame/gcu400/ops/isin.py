@@ -506,7 +506,7 @@ def isin(
     assume_unique: bool = False,
     invert: bool = False,
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME ISIN")
+    logger.debug("GEMS_ENFLAME_GCU400 ISIN")
     if not torch.is_tensor(in0):
         if _scalar_compare_supported(in1, in0):
             # ATen's brute-force branch (test side numel <= 9) collapses the
