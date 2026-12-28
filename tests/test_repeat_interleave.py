@@ -221,6 +221,32 @@ def test_repeat_interleave_self_tensor_zero_repeats_of_an_expanded_negative_view
     utils.gems_assert_equal(res_out, ref_out)
 
 
+@pytest.mark.repeat_interleave_self_tensor
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend tensor-of-repeats entry"
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_ascend_repeat_interleave_zero_repeats_leave_a_negative_view_alone(
+    monkeypatch, dtype
+):
+    namespace = flag_gems.repeat_interleave_self_tensor.__globals__
+    materialise = namespace["materialise_lazy_view"]
+    calls = []
+    monkeypatch.setitem(
+        namespace,
+        "materialise_lazy_view",
+        lambda tensor: calls.append(1) or materialise(tensor),
+    )
+    base = torch.randn(1, dtype=dtype, device=flag_gems.device)
+    view = torch._neg_view(base).expand(4, 1 << 14)
+    repeats = torch.zeros((1 << 14,), dtype=torch.int64, device=flag_gems.device)
+
+    out = flag_gems.repeat_interleave_self_tensor(view, repeats, -1)
+
+    assert out.shape == (4, 0)
+    assert calls == []
+
+
 @pytest.mark.repeat_interleave_self_int
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro",
