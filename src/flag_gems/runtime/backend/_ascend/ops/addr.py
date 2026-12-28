@@ -72,7 +72,12 @@ def addr_kernel(
     mask_2d = mask_m[:, None] & mask_n[None, :]
     input_val = tl.load(input_ptrs, mask=mask_2d, other=0.0).to(tl.float32)
 
-    result = beta * input_val + alpha * (vec1[:, None] * vec2[None, :])
+    outer = alpha * (vec1[:, None] * vec2[None, :])
+    # PyTorch ignores input, including NaN and Inf values, when beta is zero.
+    if beta == 0:
+        result = outer
+    else:
+        result = beta * input_val + outer
 
     output_ptrs = (
         output_ptr

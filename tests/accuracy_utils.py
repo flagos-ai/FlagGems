@@ -91,6 +91,14 @@ _SKIP_CUDA_PROFILER_ON_NPU = pytest.mark.skipif(
     reason="CUDA profiler cannot measure NPU kernel launches",
 )
 
+# Backends on which the operators of Issue #9379 are verified to ignore the bias when
+# beta is zero, as ATen does. Extend the tuple once a backend has been checked.
+_BETA_ZERO_VENDORS = ("nvidia", "ascend")
+beta_zero_only = pytest.mark.skipif(
+    flag_gems.vendor_name not in _BETA_ZERO_VENDORS,
+    reason="Issue #9379: this backend does not yet ignore the bias when beta is zero",
+)
+
 
 def TestForwardOnly():
     return flag_gems.vendor_name in []

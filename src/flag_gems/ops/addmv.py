@@ -102,7 +102,11 @@ def addmv_kernel(
     Inp_ptrs = Inp + offset_n * stride_in
     inp = tl.load(Inp_ptrs, mask=n_mask, other=0.0).to(tl.float32)
     Out_ptrs = Out + offset_n * stride_outn
-    out_block = acc * alpha + inp * beta
+    # PyTorch ignores bias, including NaN and Inf values, when beta is zero.
+    if beta == 0:
+        out_block = acc * alpha
+    else:
+        out_block = acc * alpha + inp * beta
     tl.store(Out_ptrs, out_block, mask=n_mask)
 
 

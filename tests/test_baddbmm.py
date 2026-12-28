@@ -17,6 +17,7 @@ import torch
 
 import flag_gems
 
+from . import accuracy_utils as utils
 from .accuracy_utils import SCALARS, gems_assert_close, to_reference
 from .conftest import QUICK_MODE
 from .gemm_utils import GEMM_DTYPES, accuracy_dtype_cases, accuracy_shapes
@@ -63,6 +64,27 @@ def test_baddbmm(batch, M, N, K, scalar, dtype, b_column_major):
     gems_assert_close(res_out, ref_out, dtype, reduce_dim=K)
 
 
+@pytest.mark.baddbmm
+@utils.beta_zero_only
+@pytest.mark.parametrize("dtype", GEMM_DTYPES)
+def test_baddbmm_beta_zero_ignores_bias(dtype):
+    batch, M, N, K = 2, 17, 19, 23
+    mat1 = torch.randn((batch, M, K), dtype=dtype, device=flag_gems.device)
+    mat2 = torch.randn((batch, K, N), dtype=dtype, device=flag_gems.device)
+    bias = torch.full((N,), float("nan"), dtype=dtype, device=flag_gems.device)
+
+    ref_out = torch.baddbmm(
+        to_reference(bias, True),
+        to_reference(mat1, True),
+        to_reference(mat2, True),
+        beta=0,
+    )
+    res_out = flag_gems.baddbmm(bias, mat1, mat2, beta=0)
+
+    assert torch.isfinite(res_out).all()
+    gems_assert_close(res_out, ref_out, dtype, reduce_dim=K)
+
+
 @pytest.mark.baddbmm_out
 @pytest.mark.parametrize("M, N, K", MNK_SHAPES)
 @pytest.mark.parametrize("scalar", SCALARS)
@@ -83,6 +105,28 @@ def test_baddbmm_out(M, N, K, scalar, dtype):
     torch.baddbmm(ref_bias, ref_mat1, ref_mat2, alpha=alpha, beta=beta, out=ref_out)
     flag_gems.baddbmm_out(bias, mat1, mat2, alpha=alpha, beta=beta, out=out)
 
+    gems_assert_close(out, ref_out, dtype, reduce_dim=K)
+
+
+@pytest.mark.baddbmm_out
+@utils.beta_zero_only
+@pytest.mark.parametrize("dtype", GEMM_DTYPES)
+def test_baddbmm_out_beta_zero_ignores_bias(dtype):
+    batch, M, N, K = 2, 17, 19, 23
+    mat1 = torch.randn((batch, M, K), dtype=dtype, device=flag_gems.device)
+    mat2 = torch.randn((batch, K, N), dtype=dtype, device=flag_gems.device)
+    bias = torch.full((N,), float("nan"), dtype=dtype, device=flag_gems.device)
+    out = torch.empty((batch, M, N), dtype=dtype, device=flag_gems.device)
+
+    ref_out = torch.baddbmm(
+        to_reference(bias, True),
+        to_reference(mat1, True),
+        to_reference(mat2, True),
+        beta=0,
+    )
+    flag_gems.baddbmm_out(bias, mat1, mat2, beta=0, out=out)
+
+    assert torch.isfinite(out).all()
     gems_assert_close(out, ref_out, dtype, reduce_dim=K)
 
 

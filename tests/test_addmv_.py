@@ -46,11 +46,36 @@ def test_addmv_(M, N, scalar, dtype):
 
     alpha = beta = scalar
 
-    ref_out = ref_inp.addmv_(ref_mat, ref_vec, alpha=alpha, beta=beta)
+    # The reference is out of place: to_reference may hand back the input itself,
+    # and an in-place reference would then overwrite the bias of the candidate.
+    ref_out = torch.addmv(ref_inp, ref_mat, ref_vec, alpha=alpha, beta=beta)
 
     inp1 = inp.clone()
     res_out = flag_gems.addmv_(inp1, mat, vec, alpha=alpha, beta=beta)
 
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=N)
-    utils.gems_assert_close(inp1, ref_inp, dtype, reduce_dim=N)
+    utils.gems_assert_close(inp1, ref_out, dtype, reduce_dim=N)
     assert res_out is inp1
+
+
+@pytest.mark.addmv_
+@utils.beta_zero_only
+@pytest.mark.parametrize("M, N", MN_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_addmv_inplace_beta_zero_ignores_bias(M, N, dtype):
+    mat = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
+    vec = torch.randn((N,), dtype=dtype, device=flag_gems.device)
+    inp = torch.full((M,), float("nan"), dtype=dtype, device=flag_gems.device)
+
+    # The reference is out of place: to_reference may hand back the input itself.
+    ref_out = torch.addmv(
+        utils.to_reference(inp, True),
+        utils.to_reference(mat, True),
+        utils.to_reference(vec, True),
+        beta=0,
+    )
+    result = flag_gems.addmv_(inp, mat, vec, beta=0)
+
+    assert result is inp
+    assert torch.isfinite(result).all()
+    utils.gems_assert_close(result, ref_out, dtype, reduce_dim=N)

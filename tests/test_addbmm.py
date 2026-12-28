@@ -70,6 +70,27 @@ def test_accuracy_addbmm(M, N, K, scalar, dtype):
         del os.environ["MUSA_ENABLE_SQMMA"]
 
 
+@pytest.mark.addbmm
+@utils.beta_zero_only
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_addbmm_beta_zero_ignores_bias(dtype):
+    batch, M, N, K = 2, 17, 19, 23
+    mat1 = torch.randn((batch, M, K), dtype=dtype, device=flag_gems.device)
+    mat2 = torch.randn((batch, K, N), dtype=dtype, device=flag_gems.device)
+    bias = torch.full((M, N), float("nan"), dtype=dtype, device=flag_gems.device)
+
+    ref_out = torch.addbmm(
+        utils.to_reference(bias, True),
+        utils.to_reference(mat1, True),
+        utils.to_reference(mat2, True),
+        beta=0,
+    )
+    result = flag_gems.addbmm(bias, mat1, mat2, beta=0)
+
+    assert torch.isfinite(result).all()
+    utils.gems_assert_close(result, ref_out, dtype, reduce_dim=K)
+
+
 # Backward computes three matrix gradients, so use compact aligned and non-aligned
 # cases instead of the much larger forward-only stress shapes above.
 ADDBMM_BACKWARD_SHAPES = [

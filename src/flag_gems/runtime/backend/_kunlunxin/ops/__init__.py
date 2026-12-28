@@ -1427,6 +1427,11 @@ _patch_lu_unpack_ops_module()
 # the function so the vendor override is registered.
 special_scaled_modified_bessel_k0 = _scaled_bessel_k0_fn
 
+# ``flag_gems.ops`` exports these as aliases bound to the generic kernels;
+# bind this backend's overrides to the same names.
+addmm_activation = _addmm_activation
+addmm_activation_out = _addmm_activation_out
+
 __all__ = [
     "__iand___scalar",
     "__iand___tensor",
@@ -1704,6 +1709,8 @@ __all__ = [
     "addcmul_out",
     "addmm",
     "addmm_",
+    "addmm_activation",
+    "addmm_activation_out",
     "addmm_out",
     "addmv",
     "addmv_",
