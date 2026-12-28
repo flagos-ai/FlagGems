@@ -83,6 +83,12 @@ def test_count_nonzero_empty_dim(shape, dim):
     ref_inp = utils.to_reference(inp, False)
     ref_out = torch.count_nonzero(ref_inp, dim)
 
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU and ref_out.numel() > 0:
+        pytest.skip(
+            "device-side aten::count_nonzero on an empty tensor leaves the int64 output "
+            "uninitialized on GCU; --ref cpu covers it"
+        )
+
     res_out = flag_gems.count_nonzero(inp, dim)
 
     utils.gems_assert_equal(res_out, ref_out)

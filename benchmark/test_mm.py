@@ -134,10 +134,16 @@ class MmBackwardBenchmark(base.BlasBenchmark):
 
 @pytest.mark.mm_backward
 @pytest.mark.skipif(
-    torch.version.cuda is None
-    or not torch.cuda.is_available()
-    or torch.cuda.get_device_capability()[0] != 9
-    or not hasattr(importlib.import_module(flag_gems.mm.__module__), "mm_backward"),
+    (
+        torch.version.cuda is None
+        or not torch.cuda.is_available()
+        or torch.cuda.get_device_capability()[0] != 9
+        or not hasattr(importlib.import_module(flag_gems.mm.__module__), "mm_backward")
+    )
+    and not (
+        flag_gems.vendor_name == "enflame"
+        and hasattr(importlib.import_module(flag_gems.mm.__module__), "mm_backward")
+    ),
     reason="FlagGems mm backward requires an NVIDIA Hopper GPU",
 )
 @pytest.mark.skipif(

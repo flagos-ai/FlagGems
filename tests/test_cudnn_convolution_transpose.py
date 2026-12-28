@@ -68,6 +68,12 @@ def test_cudnn_convolution_transpose(
     # Make sure output size is same as input for testing
     output_padding = (output_padding_h % stride, output_padding_w % stride)
 
+    if flag_gems.vendor_name == "enflame" and output_padding != (0, 0):
+        # Vendor aten conv_transpose2d aborts when output_padding is non-zero
+        # ("output_padding must be zero now"), so compute the reference on CPU.
+        ref_inp = ref_inp.cpu()
+        ref_weight = ref_weight.cpu()
+
     ref_out = F.conv_transpose2d(
         ref_inp,
         ref_weight,
@@ -116,9 +122,15 @@ def test_cudnn_convolution_transpose_padding_lt_output_padding(
     weight = torch.randn(
         kernel, dtype=dtype, device=flag_gems.device, requires_grad=False
     )
+    ref_inp = utils.to_reference(inp, True)
+    ref_weight = utils.to_reference(weight, True)
+    if flag_gems.vendor_name == "enflame":
+        # Vendor aten conv_transpose2d aborts when output_padding is non-zero.
+        ref_inp = ref_inp.cpu()
+        ref_weight = ref_weight.cpu()
     ref_out = F.conv_transpose2d(
-        utils.to_reference(inp, True),
-        utils.to_reference(weight, True),
+        ref_inp,
+        ref_weight,
         bias=None,
         stride=(stride, stride),
         padding=(padding, padding),

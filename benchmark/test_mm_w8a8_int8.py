@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import statistics
+from collections.abc import Iterator
 
 import pytest
 import torch
@@ -23,6 +24,7 @@ from . import consts
 from .base import Benchmark
 from .conftest import Config
 from .consts import FLOAT_DTYPES, BenchmarkMetrics
+from .gemm_shapes import blas_cases, gemm_layouts
 from .test_blas_perf_parallel import (
     ParallelBlasBenchmark,
     ParallelMmW8A8Fp8Benchmark,
@@ -74,6 +76,24 @@ class ParallelMmW8A8Int8Benchmark(ParallelBlasBenchmark):
     def get_tflops(self, op, *args, **kwargs):
         a, b = args
         return 2 * a.shape[0] * a.shape[1] * b.shape[1]
+
+
+class HygonMmW8A8Int8CoreBenchmark(ParallelMmW8A8Int8Benchmark):
+    """Use the NT weight layout recorded in the GLM-5.2 traces."""
+
+    SHAPE_CONFIG_KEYS = ()
+    SHAPE_COST_OP_NAME = "mm"
+
+    def get_input_iter(
+        self, cur_dtype: torch.dtype
+    ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+        for b, m, n, k, column_major in blas_cases(
+            "mm", self.shapes, Config.mm_layout or "nt"
+        ):
+            yield from self.input_fn(b, m, n, k, cur_dtype, self.device, column_major)
+
+    def get_parallel_metric_group_size(self, shape: tuple[int, ...]) -> int:
+        return len(gemm_layouts("mm", shape, Config.mm_layout or "nt"))
 
 
 class AscendMmW8A8Int8Benchmark(ParallelMmW8A8Int8Benchmark):
@@ -186,15 +206,19 @@ class AscendMmW8A8Int8Benchmark(ParallelMmW8A8Int8Benchmark):
 def test_mm_w8a8_int8(baseline):
     if flag_gems.vendor_name == "thead" or not hasattr(flag_gems, "mm_w8a8_int8_out"):
         pytest.skip("mm_w8a8_int8 is not implemented by the active backend")
-    bench_cls = (
-        AscendMmW8A8Int8Benchmark
-        if flag_gems.vendor_name == "ascend"
-        else ParallelMmW8A8Int8Benchmark
-    )
+    if flag_gems.vendor_name == "ascend":
+        bench_cls = AscendMmW8A8Int8Benchmark
+    elif (
+        flag_gems.vendor_name == "hygon"
+        and Config.bench_level == consts.BenchLevel.CORE
+    ):
+        bench_cls = HygonMmW8A8Int8CoreBenchmark
+    else:
+        bench_cls = ParallelMmW8A8Int8Benchmark
     options = {"baseline": baseline} if flag_gems.vendor_name == "ascend" else {}
     bench = bench_cls(
         input_fn=mm_input_fn,
-        op_name="mm_w8a8",
+        op_name=(_ENFLAME_OP_NAME if flag_gems.vendor_name == "enflame" else "mm_w8a8"),
         torch_op=torch.mm,
         dtypes=[torch.bfloat16] if flag_gems.vendor_name == "ascend" else FLOAT_DTYPES,
         **options,
@@ -264,3 +288,14 @@ def test_mm_w8a8_int8_thead():
     )
     bench.set_gems(flag_gems.mm_w8a8_int8)
     bench.run()
+
+
+if flag_gems.vendor_name == "enflame":
+    import sys
+
+    # tools/run_tests.py selects by operator marker and keys results by op_name.
+    _ENFLAME_OP_NAME = (
+        "mm_w8a8_out" if any("mm_w8a8_out" in arg for arg in sys.argv) else "mm_w8a8"
+    )
+    if _ENFLAME_OP_NAME == "mm_w8a8_out":
+        test_mm_w8a8_int8.pytestmark.insert(0, pytest.mark.mm_w8a8_out.mark)
