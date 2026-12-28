@@ -22,7 +22,6 @@ import triton.language as tl
 
 import flag_gems
 from flag_gems.ops.multilabel_margin_loss_forward import (
-    _FUSED_CLASS_LIMIT,
     _VALIDATION_BLOCK,
     _check_inputs,
     _empty_batch_result,
@@ -33,7 +32,36 @@ from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
-_LARGE_C_BLOCK = 64
+# Single-shot validation holds the whole target row in one lane vector.  This
+# is the common case; wider class dimensions fall back to the tiled kernel.
+_FAST_VALIDATE_MAX_CLASSES = 4096
+# Widest class tile that stays inside the per-core vector register budget when
+# the loop unroll control pass is enabled.
+_MAX_CLASS_BLOCK = 512
+
+
+@libentry()
+@triton.jit
+def _mlml_validate_fast_kernel(
+    target_ptr,
+    target_lengths_ptr,
+    invalid_flags_ptr,
+    n_classes,
+    BLOCK: tl.constexpr,
+):
+    """One program per row, no loop: validate every target entry, record the
+    active prefix length (first ``-1`` sentinel) and a per-row invalid count."""
+    row = tl.program_id(0)
+    row_base = row * n_classes
+    offs = tl.arange(0, BLOCK)
+    mask = offs < n_classes
+    safe = tl.minimum(tl.maximum(offs, 0), n_classes - 1)
+    tids = tl.load(target_ptr + row_base + safe)
+    valid = (tids == -1) | ((tids >= 0) & (tids < n_classes))
+    row_invalid = tl.sum((mask & ~valid).to(tl.int32), axis=0)
+    sentinel = tl.where(mask & (tids == -1), offs, n_classes)
+    tl.store(target_lengths_ptr + row, tl.min(sentinel, axis=0))
+    tl.store(invalid_flags_ptr + row, row_invalid.to(tl.float32))
 
 
 @libentry()
@@ -45,9 +73,8 @@ def _mlml_validate_kernel(
     n_classes,
     BLOCK: tl.constexpr,
 ):
-    """One program per row: validate every target entry and find the active
-    prefix length (index of the first ``-1`` sentinel).  A single loop carries
-    the ``tl.sum`` / ``tl.min`` reduces (XPU-legal)."""
+    """Fallback for very wide class rows: validate every target entry and find
+    the active prefix length with a tiled loop."""
     row = tl.program_id(0)
     row_base = row * n_classes
 
@@ -70,160 +97,79 @@ def _mlml_validate_kernel(
 
 @libentry()
 @triton.jit
-def _mlml_build_is_target_kernel(
+def _mlml_fused_loss_kernel(
+    input_ptr,
     target_ptr,
     target_lengths_ptr,
     is_target_ptr,
+    partial_ptr,
     n_classes,
     class_tiles,
     BLOCK_C: tl.constexpr,
+    STORE_ROW: tl.constexpr,
 ):
-    """One program per (row, class-tile).  ``is_target[j] = 1`` iff class ``j``
-    equals one of the active target ids.  Built by direct comparison over a 1D
-    class vector -- no scatter and no masked atomic (both unreliable here)."""
-    pid = tl.program_id(0)
-    row = pid // class_tiles
-    class_tile = pid - row * class_tiles
+    """One program per (row, class tile): build ``is_target`` and accumulate
+    the row loss in a single class-vector pass over the active targets.
+
+    ``is_target`` is written in the first loop; the second loop sums the hinge
+    margins of every non-target class in the tile.  Both loops only visit the
+    active target prefix, so a ``-1`` sentinel stops the work.  ``STORE_ROW``
+    writes the completed row loss directly when the grid owns one class tile;
+    otherwise the partial is reduced by the finalize kernel."""
+    row = tl.program_id(0)
+    class_tile = tl.program_id(1)
     row_base = row * n_classes
+    target_length = tl.load(target_lengths_ptr + row)
 
     class_off = class_tile * BLOCK_C + tl.arange(0, BLOCK_C)
     class_mask = class_off < n_classes
-    target_length = tl.load(target_lengths_ptr + row)
+    class_safe = tl.minimum(tl.maximum(class_off, 0), n_classes - 1)
+    class_values = tl.load(input_ptr + row_base + class_safe).to(tl.float32)
 
-    marked = tl.zeros((BLOCK_C,), dtype=tl.int32)
-    for ti in range(0, n_classes):
-        use = ti < target_length
-        tid = tl.load(target_ptr + row_base + ti)
-        valid_id = (tid >= 0) & (tid < n_classes)
-        match = class_mask & use & valid_id & (class_off == tid)
-        marked = tl.where(match, 1, marked)
-
+    is_t = tl.zeros((BLOCK_C,), dtype=tl.int32)
+    for ti in range(0, target_length):
+        tid = tl.load(target_ptr + row_base + ti).to(tl.int32)
+        is_t = tl.where(class_safe == tid, 1, is_t)
+    non_target = class_mask & (is_t == 0)
     tl.store(
-        is_target_ptr + row_base + class_off,
-        tl.where(marked != 0, 1.0, 0.0),
+        is_target_ptr + row_base + class_safe,
+        tl.where(is_t != 0, 1.0, 0.0),
         mask=class_mask,
     )
 
-
-@libentry()
-@triton.jit
-def _mlml_row_loss_kernel(
-    input_ptr,
-    target_ptr,
-    is_target_ptr,
-    target_lengths_ptr,
-    row_loss_ptr,
-    n_classes,
-    BLOCK_C: tl.constexpr,
-):
-    """One program per row, full class vector held in registers (C small).
-
-    Per-target contributions are added into a 1D lane accumulator; a single
-    ``tl.sum(..., axis=0)`` is taken once at the end.  Taking the reduce inside
-    the target loop miscompiles on this backend."""
-    row = tl.program_id(0)
-    row_base = row * n_classes
-    target_length = tl.load(target_lengths_ptr + row)
-
-    class_off = tl.arange(0, BLOCK_C)
-    class_mask = class_off < n_classes
-    class_values = tl.load(
-        input_ptr + row_base + class_off, mask=class_mask, other=0.0
-    ).to(tl.float32)
-    class_is_target = tl.load(
-        is_target_ptr + row_base + class_off, mask=class_mask, other=0.0
-    )
-    non_target = class_mask & (class_is_target == 0.0)
-
     lane_acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
-    for ti in range(0, n_classes):
-        use = ti < target_length
-        tid = tl.load(target_ptr + row_base + ti)
-        valid_id = (tid >= 0) & (tid < n_classes)
-        use = use & valid_id
-        safe_id = tl.where(use, tid, 0)
-        tval = tl.load(input_ptr + row_base + safe_id, mask=use, other=0.0).to(
-            tl.float32
-        )
-        margins = 1.0 - tval + class_values
-        contrib = tl.where(non_target & use & (margins > 0.0), margins, 0.0)
+    for ti in range(0, target_length):
+        tid = tl.load(target_ptr + row_base + ti).to(tl.int32)
+        tid_safe = tl.minimum(tl.maximum(tid, 0), n_classes - 1)
+        target_value = tl.load(input_ptr + row_base + tid_safe).to(tl.float32)
+        margins = 1.0 - target_value + class_values
+        contrib = tl.where(non_target & (margins > 0.0), margins, 0.0)
         lane_acc += contrib
-
-    acc = tl.sum(lane_acc, axis=0)
-    tl.store(row_loss_ptr + row, acc / n_classes)
+    row_sum = tl.sum(lane_acc, axis=0)
+    if STORE_ROW:
+        tl.store(partial_ptr + row, row_sum / n_classes)
+    else:
+        tl.store(partial_ptr + row * class_tiles + class_tile, row_sum)
 
 
 @libentry()
 @triton.jit
-def _mlml_accum_tile_kernel(
-    input_ptr,
-    target_ptr,
-    is_target_ptr,
-    target_lengths_ptr,
-    row_acc_ptr,
-    n_classes,
-    class_tile,
-    BLOCK_C: tl.constexpr,
-):
-    """Large-C path: one program per row (grid=(n_rows,)); the class-tile index
-    is supplied by the host loop.  This tile's contribution is summed into a 1D
-    lane accumulator (single ``tl.sum`` at the end) and read-modify-write
-    accumulated into ``row_acc_ptr[row]``.
-
-    One program per row is the only structure this backend compiles correctly
-    for the per-target loss loop: a multi-program-per-row grid
-    (``grid=(n_rows*class_tiles,)`` with ``row = pid // class_tiles``)
-    miscompiles the accumulation once the program count grows -- empty rows get
-    a spurious non-zero loss.  Hoisting the class-tile iteration onto the host
-    keeps the grid at exactly ``n_rows`` programs."""
-    row = tl.program_id(0)
-    row_base = row * n_classes
-    target_length = tl.load(target_lengths_ptr + row)
-
-    class_off = class_tile * BLOCK_C + tl.arange(0, BLOCK_C)
-    class_mask = class_off < n_classes
-    class_values = tl.load(
-        input_ptr + row_base + class_off, mask=class_mask, other=0.0
-    ).to(tl.float32)
-    class_is_target = tl.load(
-        is_target_ptr + row_base + class_off, mask=class_mask, other=0.0
-    )
-    non_target = class_mask & (class_is_target == 0.0)
-
-    lane_acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
-    for ti in range(0, n_classes):
-        use = ti < target_length
-        tid = tl.load(target_ptr + row_base + ti)
-        valid_id = (tid >= 0) & (tid < n_classes)
-        use = use & valid_id
-        safe_id = tl.where(use, tid, 0)
-        tval = tl.load(input_ptr + row_base + safe_id, mask=use, other=0.0).to(
-            tl.float32
-        )
-        margins = 1.0 - tval + class_values
-        contrib = tl.where(non_target & use & (margins > 0.0), margins, 0.0)
-        lane_acc += contrib
-
-    acc = tl.sum(lane_acc, axis=0)
-    old = tl.load(row_acc_ptr + row)
-    tl.store(row_acc_ptr + row, old + acc)
-
-
-@libentry()
-@triton.jit
-def _mlml_finalize_rows_kernel(
-    row_acc_ptr,
+def _mlml_finalize_tiles_kernel(
+    partial_ptr,
     row_loss_ptr,
     n_rows,
+    class_tiles,
     n_classes,
-    BLOCK: tl.constexpr,
+    BLOCK_CT: tl.constexpr,
 ):
-    """Divide each row's accumulated raw loss by ``n_classes`` and cast into the
-    (possibly lower-precision) per-row loss buffer."""
-    offs = tl.arange(0, BLOCK)
-    mask = offs < n_rows
-    vals = tl.load(row_acc_ptr + offs, mask=mask, other=0.0)
-    tl.store(row_loss_ptr + offs, vals / n_classes, mask=mask)
+    """Combine the per-class-tile partials of one row and divide by the class
+    count.  A 1-D class-tile vector avoids the large 2-D row reduction that
+    does not legalize on this backend."""
+    row = tl.program_id(0)
+    ct = tl.arange(0, BLOCK_CT)
+    mask = ct < class_tiles
+    vals = tl.load(partial_ptr + row * class_tiles + ct, mask=mask, other=0.0)
+    tl.store(row_loss_ptr + row, tl.sum(vals, axis=0) / n_classes)
 
 
 @libentry()
@@ -235,6 +181,8 @@ def _mlml_reduce_rows_kernel(
     divisor,
     BLOCK: tl.constexpr,
 ):
+    """Sum a 1-D row vector into one scalar (used for the mean/sum loss and
+    for the invalid-target flag reduction)."""
     offs = tl.arange(0, BLOCK)
     mask = offs < n_rows
     vals = tl.load(row_loss_ptr + offs, mask=mask, other=0.0).to(tl.float32)
@@ -253,82 +201,92 @@ def _mlml_forward_impl(input: torch.Tensor, target: torch.Tensor, reduction=1):
     target_c = target.contiguous()
     is_target = torch.empty(input.shape, dtype=input.dtype, device=input.device)
     target_lengths = torch.empty((n_rows,), dtype=torch.int64, device=input.device)
-    invalid = torch.zeros((), dtype=torch.int32, device=input.device)
 
     scalar_or_vector = input.ndim <= 1
     reduction_divisor = float(n_rows) if reduction == 1 else 1.0
 
-    small_c = n_classes <= _FUSED_CLASS_LIMIT
-    if small_c:
-        block_c = triton.next_power_of_2(n_classes)
-        class_tiles = 1
+    if n_classes <= 64:
+        block_c = max(16, triton.next_power_of_2(n_classes))
     else:
-        block_c = _LARGE_C_BLOCK
-        class_tiles = triton.cdiv(n_classes, _LARGE_C_BLOCK)
+        block_c = min(_MAX_CLASS_BLOCK, triton.next_power_of_2(n_classes))
+    class_tiles = triton.cdiv(n_classes, block_c)
+    store_row = class_tiles == 1
+
+    if scalar_or_vector or reduction == 0:
+        loss = torch.empty(
+            () if scalar_or_vector else (n_rows,),
+            dtype=input.dtype,
+            device=input.device,
+        )
+        row_loss = loss
+    else:
+        loss = torch.empty((), dtype=input.dtype, device=input.device)
+        row_loss = torch.empty((n_rows,), dtype=torch.float32, device=input.device)
+
+    if store_row:
+        partial = row_loss
+    else:
+        partial = torch.empty(
+            (n_rows, class_tiles), dtype=torch.float32, device=input.device
+        )
 
     with torch_device_fn.device(input.device):
-        _mlml_validate_kernel[(n_rows,)](
-            target_c,
-            target_lengths,
-            invalid,
-            n_classes,
-            BLOCK=_VALIDATION_BLOCK,
-        )
+        if n_classes <= _FAST_VALIDATE_MAX_CLASSES:
+            invalid_flags = torch.empty(
+                (n_rows,), dtype=torch.float32, device=input.device
+            )
+            _mlml_validate_fast_kernel[(n_rows,)](
+                target_c,
+                target_lengths,
+                invalid_flags,
+                n_classes,
+                BLOCK=triton.next_power_of_2(n_classes),
+            )
+            invalid = torch.empty((), dtype=torch.float32, device=input.device)
+            _mlml_reduce_rows_kernel[(1,)](
+                invalid_flags,
+                invalid,
+                n_rows,
+                1.0,
+                BLOCK=triton.next_power_of_2(n_rows),
+            )
+        else:
+            invalid = torch.zeros((), dtype=torch.int32, device=input.device)
+            _mlml_validate_kernel[(n_rows,)](
+                target_c,
+                target_lengths,
+                invalid,
+                n_classes,
+                BLOCK=_VALIDATION_BLOCK,
+            )
 
         if int(invalid.item()) != 0:
             raise RuntimeError(
                 "multilabel_margin_loss_forward: target values must be -1 or in [0, C)"
             )
 
-        _mlml_build_is_target_kernel[(n_rows * class_tiles,)](
+        _mlml_fused_loss_kernel[(n_rows, class_tiles)](
+            input_c,
             target_c,
             target_lengths,
             is_target,
+            partial,
             n_classes,
             class_tiles,
             BLOCK_C=block_c,
+            STORE_ROW=store_row,
+            num_warps=4,
+            isCloseUnrollControl=block_c > 64,
         )
 
-        if scalar_or_vector or reduction == 0:
-            loss = torch.empty(
-                () if scalar_or_vector else (n_rows,),
-                dtype=input.dtype,
-                device=input.device,
-            )
-            row_loss = loss
-        else:
-            loss = torch.empty((), dtype=input.dtype, device=input.device)
-            row_loss = torch.empty((n_rows,), dtype=torch.float32, device=input.device)
-
-        if small_c:
-            _mlml_row_loss_kernel[(n_rows,)](
-                input_c,
-                target_c,
-                is_target,
-                target_lengths,
-                row_loss,
-                n_classes,
-                BLOCK_C=block_c,
-            )
-        else:
-            row_acc = torch.zeros((n_rows,), dtype=torch.float32, device=input.device)
-            for class_tile in range(class_tiles):
-                _mlml_accum_tile_kernel[(n_rows,)](
-                    input_c,
-                    target_c,
-                    is_target,
-                    target_lengths,
-                    row_acc,
-                    n_classes,
-                    class_tile,
-                    BLOCK_C=_LARGE_C_BLOCK,
-                )
-            _mlml_finalize_rows_kernel[(1,)](
-                row_acc,
+        if not store_row:
+            _mlml_finalize_tiles_kernel[(n_rows,)](
+                partial,
                 row_loss,
                 n_rows,
+                class_tiles,
                 n_classes,
-                BLOCK=triton.next_power_of_2(n_rows),
+                BLOCK_CT=triton.next_power_of_2(class_tiles),
             )
 
         if not scalar_or_vector and reduction != 0:
