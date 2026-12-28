@@ -43,6 +43,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.rnn_tanh_cell import _ACC_DTYPE, _ROUND_DTYPE
+from flag_gems.utils.random_utils import philox_backend_seed_offset
 
 logger = logging.getLogger(__name__)
 
@@ -176,12 +177,13 @@ def _dropout_kernel(
     n_elements,
     p,
     seed,
+    base_offset,
     BLOCK: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < n_elements
     v = tl.load(src_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-    keep = tl.rand(seed, offsets) > p
+    keep = tl.rand(seed, base_offset + offsets) > p
     v = tl.where(keep & mask, v / (1.0 - p), 0.0)
     tl.store(dst_ptr + offsets, v.to(dst_ptr.dtype.element_ty), mask=mask)
 
@@ -576,15 +578,23 @@ def _forward_state(
     _copy_2d(hy_p, hy_out, N, H, (Hp, 1), hy_out.stride())
 
 
-def _dropout(x, p, seed):
+def _dropout(x, p, seed, base_offset):
     total = x.numel()
     if p >= 1.0:
         return torch.zeros_like(x)
     out = torch.empty_like(x)
     _dropout_kernel[(triton.cdiv(total, _ACT_BLOCK),)](
-        x, out, total, p, seed, BLOCK=_ACT_BLOCK, num_warps=4
+        x, out, total, p, seed, base_offset, BLOCK=_ACT_BLOCK, num_warps=4
     )
     return out
+
+
+def _dropout_rng(random_values, enabled):
+    if not enabled:
+        return 0, 0
+    # tl.rand consumes one Philox counter for every offset supplied by the
+    # kernels, so reserve the complete, non-overlapping counter range.
+    return philox_backend_seed_offset(random_values)
 
 
 def _validate(input, hx, params, has_biases, num_layers, dropout, bidirectional):
@@ -636,6 +646,11 @@ def _forward(
     dev = input.device
     dtype = input.dtype
 
+    random_values = max(0, num_layers - 1) * seq_len * batch_size * feature_size
+    dropout_seed, dropout_offset = _dropout_rng(
+        random_values, train and dropout > 0.0 and num_layers > 1
+    )
+
     hidden = torch.empty(
         (num_layers * directions, batch_size, hidden_size), dtype=dtype, device=dev
     )
@@ -676,7 +691,10 @@ def _forward(
         current_strides = layer_output.stride()
         current_size = feature_size
         if train and dropout > 0.0 and layer < num_layers - 1:
-            current = _dropout(current, dropout, layer + 1)
+            layer_dropout_offset = (
+                dropout_offset + layer * seq_len * batch_size * feature_size
+            )
+            current = _dropout(current, dropout, dropout_seed, layer_dropout_offset)
 
     if batch_first:
         output = torch.empty(

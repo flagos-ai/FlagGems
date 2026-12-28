@@ -459,6 +459,89 @@ def test_rnn_tanh_noncontiguous_bias(input_size):
     _check_kunlunxin_rnn(inp, hx, params, dtype)
 
 
+@pytest.mark.rnn_tanh
+@_KUNLUNXIN_ONLY
+def test_rnn_tanh_kunlunxin_dropout_kernel():
+    """Exercise _dropout_kernel across layers and check its RNG and scale."""
+    dtype = torch.float32
+    dropout_p = 0.5
+    num_layers = 3
+    batch_size = 8192
+    dev = flag_gems.device
+
+    def zeros(*shape):
+        return torch.zeros(shape, dtype=dtype, device=dev)
+
+    # Layer 0 ignores the input and emits c = tanh(0.2).  Each subsequent
+    # layer is linear with weight 1, so dropout scales its input by
+    # 1 / (1 - p) before the tanh.  The final lane is nonzero only when both
+    # layer masks keep it, and its value pins down the inverted-dropout scale.
+    c_bias = 0.2
+    inp = zeros(1, batch_size, 1)
+    hx = zeros(num_layers, batch_size, 1)
+    params = (
+        zeros(1, 1),  # layer 0 w_ih
+        zeros(1, 1),  # layer 0 w_hh
+        torch.full((1,), c_bias, dtype=dtype, device=dev),
+        zeros(1),  # layer 0 b_hh
+        torch.ones((1, 1), dtype=dtype, device=dev),
+        zeros(1, 1),
+        zeros(1),
+        zeros(1),
+        torch.ones((1, 1), dtype=dtype, device=dev),
+        zeros(1, 1),
+        zeros(1),
+        zeros(1),
+    )
+
+    torch.manual_seed(2026)
+    out, _ = flag_gems.rnn_tanh(
+        inp, hx, params, True, num_layers, dropout_p, True, False, False
+    )
+    flat = out.reshape(-1)
+    assert torch.isfinite(flat).all()
+    kept = flat != 0
+    n = flat.numel()
+    expected_frac = (1.0 - dropout_p) ** (num_layers - 1)
+    sigma = (expected_frac * (1.0 - expected_frac) / n) ** 0.5
+    assert abs(kept.float().mean().item() - expected_frac) < 6.0 * sigma
+
+    c = torch.tanh(torch.tensor(c_bias, dtype=dtype, device=dev))
+    expected_val = torch.tanh(torch.tanh(c / (1.0 - dropout_p)) / (1.0 - dropout_p))
+    torch.testing.assert_close(
+        flat[kept], expected_val.expand(flat[kept].shape), atol=1e-4, rtol=0.0
+    )
+
+    # Consecutive calls must draw fresh masks from the torch RNG, while
+    # replaying from the same seed reproduces the first call.
+    out_next, _ = flag_gems.rnn_tanh(
+        inp, hx, params, True, num_layers, dropout_p, True, False, False
+    )
+    assert not torch.equal(kept, out_next.reshape(-1) != 0)
+    torch.manual_seed(2026)
+    out_replay, _ = flag_gems.rnn_tanh(
+        inp, hx, params, True, num_layers, dropout_p, True, False, False
+    )
+    assert torch.equal(out, out_replay)
+
+    # Evaluation mode ignores dropout and stays deterministic.
+    eval_out, _ = flag_gems.rnn_tanh(
+        inp, hx, params, True, num_layers, dropout_p, False, False, False
+    )
+    eval_out_replay, _ = flag_gems.rnn_tanh(
+        inp, hx, params, True, num_layers, dropout_p, False, False, False
+    )
+    assert torch.equal(eval_out, eval_out_replay)
+    expected_eval = torch.tanh(torch.tanh(c))
+    torch.testing.assert_close(
+        eval_out.reshape(-1),
+        expected_eval.expand(eval_out.reshape(-1).shape),
+        atol=1e-4,
+        rtol=0.0,
+    )
+    assert not torch.equal(flat, eval_out.reshape(-1))
+
+
 def _reference_rnn_data(*args):
     return _reference_rnn(torch.ops.aten.rnn_tanh.data, *args)
 
