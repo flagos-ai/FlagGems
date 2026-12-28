@@ -85,7 +85,10 @@ def test_slow_conv2d_forward(shape, kernel_size, stride, padding, has_bias, dtyp
         else None
     )
 
-    if flag_gems.vendor_name == "mthreads":
+    # Ascend's native NPU _slow_conv2d_forward returns a corrupt output shape
+    # (negative dimensions / invalid value) for the test schema; compute the
+    # canonical reference on CPU like the mthreads path.
+    if flag_gems.vendor_name in ("mthreads", "ascend"):
         ref_inp = inp.to(device="cpu", dtype=torch.float64)
         ref_weight = weight.to(device="cpu", dtype=torch.float64)
         ref_bias = (

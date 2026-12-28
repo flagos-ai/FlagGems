@@ -15,6 +15,7 @@
 import logging
 
 import triton
+import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
@@ -46,16 +47,41 @@ config_large = CodeGenConfig(
 )
 
 
+@triton.jit
+def _right_shift(a, b):
+    """ATen-compatible right shift.
+
+    ATen evaluates narrow signed/unsigned integers as their 32-bit (or 64-bit)
+    widened value and saturates out-of-range shift counts to the sign/zero fill
+    result. The XPU lowering instead masks the count by the register width, so
+    e.g. int8 >> 32 becomes int8 >> 0 and disagrees with ATen.
+
+    Narrow 8/16-bit shifts are also scalarized on XPU when kept in their own
+    width, so they are performed after widening to int32 with the count clamped
+    to 31: the widened operand already has zero/sign bits above its width, and
+    the clamp reproduces ATen's saturated result for every count >= width.
+    """
+    if a.dtype == tl.uint64:
+        return tl.where(b >= 64, a - a, a >> tl.minimum(b, 63).to(tl.uint64))
+    if a.dtype == tl.int64 or b.dtype == tl.int64 or b.dtype == tl.uint64:
+        return a.to(tl.int64) >> tl.minimum(b, 63).to(tl.int64)
+    if a.dtype == tl.uint32:
+        return tl.where(b >= 32, a - a, a >> tl.minimum(b, 31).to(a.dtype))
+    if a.dtype == tl.int32:
+        return a >> tl.minimum(b.to(tl.int32), 31)
+    return (a.to(tl.int32) >> tl.minimum(b.to(tl.int32), 31)).to(a.dtype)
+
+
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")], config=config_small)
 @triton.jit
 def bitwise_right_shift_small(a, b):
-    return a >> b
+    return _right_shift(a, b)
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")], config=config_large)
 @triton.jit
 def bitwise_right_shift_large(a, b):
-    return a >> b
+    return _right_shift(a, b)
 
 
 def _right_shift_kernel(a, b, *, out=None, out0=None):
@@ -79,4 +105,5 @@ def bitwise_right_shift(self, other, *, out=None):
 
 
 def bitwise_right_shift_(self, other, *, out=None):
+    logger.debug("GEMS_KUNLUNXIN BITWISE_RIGHT_SHIFT_")
     return _right_shift_kernel(self, other, out0=self)

@@ -49,7 +49,7 @@ class SiluAndMul(torch.autograd.Function):
     @staticmethod
     def forward(ctx, A, B):
         ctx.save_for_backward(A, B)
-        logger.debug("GEMS_ENFLAME SILU_AND_MUL_FORWARD")
+        logger.debug("GEMS_ENFLAME_GCU300 SILU_AND_MUL_FORWARD")
         return silu_and_mul_kernel(A, B)
 
     def backward(ctx, grad_output):

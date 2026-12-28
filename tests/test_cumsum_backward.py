@@ -17,12 +17,6 @@ import torch
 
 import flag_gems
 
-# ``aten::cumsum`` has no dedicated backward op, so ``flag_gems.cumsum``
-# keeps routing through ATen's ``CumsumBackward0`` under ``use_gems()``.
-# The Triton reverse-scan kernel is reached through the explicit
-# ``CumsumFunction`` entry that ``flag_gems.cumsum_backward`` provides.
-from flag_gems.ops.cumsum_backward import CumsumFunction
-
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
@@ -72,11 +66,28 @@ def test_cumsum_backward(shape, dim, dtype):
         torch.manual_seed(0)
         torch.cuda.manual_seed_all(0)
 
+    if flag_gems.vendor_name == "enflame":
+        # enflame GCU: an innermost reduce axis with a non power-of-two length
+        # needs a masked tail tile, and that construct aborts the GCU compiler
+        # (make_gcuir crash in the toolkit) for both the common kernel and the
+        # gcu400 kernel.  Only this vendor is affected; every other layout and
+        # the power-of-two lengths keep running and cover the kernel.
+        reduce_axis = dim if dim >= 0 else len(shape) + dim
+        reduce_len = shape[reduce_axis]
+        inner_size = 1
+        for size in shape[reduce_axis + 1 :]:
+            inner_size *= size
+        if inner_size == 1 and reduce_len & (reduce_len - 1):
+            pytest.skip(
+                "enflame GCU: toolkit aborts on the masked tail tile of a non "
+                f"power-of-two innermost reduce length ({reduce_len})"
+            )
+
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     grad_out = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
     res_inp = inp.detach().requires_grad_(True)
-    res_out = CumsumFunction.apply(res_inp, dim, None)
+    res_out = flag_gems.CumsumFunction.apply(res_inp, dim, None)
     (res_grad,) = torch.autograd.grad(res_out, res_inp, grad_out)
 
     assert res_out.grad_fn is not None
@@ -111,7 +122,7 @@ def test_cumsum_backward_autograd_chain(dim):
     (ref_grad,) = torch.autograd.grad(torch.cumsum(ref_inp, dim), ref_inp, ref_grad_out)
 
     res_inp = inp.detach().requires_grad_(True)
-    res_out = CumsumFunction.apply(res_inp, dim, None)
+    res_out = flag_gems.CumsumFunction.apply(res_inp, dim, None)
     (res_grad,) = torch.autograd.grad(res_out, res_inp, grad_out)
 
     utils.gems_assert_close(res_grad, ref_grad.to(dtype), dtype, reduce_dim=shape[dim])
@@ -126,7 +137,7 @@ def test_cumsum_backward_non_contiguous(dtype):
     grad_out = torch.randn(inp.shape, dtype=dtype, device=flag_gems.device)
 
     res_inp = inp.detach().requires_grad_(True)
-    res_out = CumsumFunction.apply(res_inp, dim, None)
+    res_out = flag_gems.CumsumFunction.apply(res_inp, dim, None)
     (res_grad,) = torch.autograd.grad(res_out, res_inp, grad_out)
 
     ref_grad = _cumsum_backward_reference(grad_out, dim).to(dtype)
@@ -147,7 +158,7 @@ def test_cumsum_backward_middle_and_negative_dim(dim):
     grad_out = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
     res_inp = inp.detach().requires_grad_(True)
-    res_out = CumsumFunction.apply(res_inp, dim, None)
+    res_out = flag_gems.CumsumFunction.apply(res_inp, dim, None)
     (res_grad,) = torch.autograd.grad(res_out, res_inp, grad_out)
 
     ref_grad = _cumsum_backward_reference(grad_out, dim).to(dtype)
@@ -161,7 +172,7 @@ def test_cumsum_backward_empty(shape, dim):
     grad_out = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
 
     res_inp = inp.detach().requires_grad_(True)
-    res_out = CumsumFunction.apply(res_inp, dim, None)
+    res_out = flag_gems.CumsumFunction.apply(res_inp, dim, None)
     (res_grad,) = torch.autograd.grad(res_out, res_inp, grad_out)
 
     assert res_grad.shape == inp.shape
@@ -173,7 +184,7 @@ def test_cumsum_backward_empty(shape, dim):
 def test_cumsum_backward_scalar_input():
     inp = torch.tensor(2.5, dtype=torch.float32, device=flag_gems.device)
     res_inp = inp.detach().requires_grad_(True)
-    res_out = CumsumFunction.apply(res_inp, 0, None)
+    res_out = flag_gems.CumsumFunction.apply(res_inp, 0, None)
     (res_grad,) = torch.autograd.grad(res_out, res_inp, torch.ones_like(res_out))
 
     ref_inp = utils.to_reference(inp.detach(), True).requires_grad_(True)
