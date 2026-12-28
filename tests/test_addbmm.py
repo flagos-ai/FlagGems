@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import os
 
 import pytest
@@ -213,9 +214,12 @@ def test_addbmm_backward_tunes_each_gradient(monkeypatch, dtype):
         tuner = tuner.fn
     if len(tuner.configs) < 2:
         pytest.skip("the tuner has a single candidate on this device")
-    # Bypass LibEntry's dispatch cache and start from an empty tuning cache.
+    # Bypass LibEntry's dispatch cache and keep both tuning caches apart from the
+    # stored tuning results of the user.
+    libentry_module = importlib.import_module("flag_gems.utils.libentry")
     monkeypatch.setitem(op_globals, "addbmm_backward_kernel", tuner)
     monkeypatch.setattr(tuner, "cache", {})
+    monkeypatch.setattr(libentry_module.libcache, "get_benchmark", lambda *args: {})
 
     B, M, N, K = 2, 7, 11, 13
     for required_input in range(3):
