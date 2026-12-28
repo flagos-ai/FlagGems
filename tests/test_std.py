@@ -251,6 +251,29 @@ def test_std_complex_forward(dtype, dim, keepdim):
 
 @pytest.mark.std
 @pytest.mark.std_backward
+@pytest.mark.parametrize("dim", [0, -1, None])
+@pytest.mark.parametrize("extra", [0, 1])
+def test_std_complex_nonpositive_dof(dim, extra):
+    host = torch.tensor(
+        [[1 + 2j, 2 + 3j], [5 - 4j, -7 - 5j]], dtype=torch.complex64, requires_grad=True
+    )
+    parts = torch.view_as_real(host.detach()).to(flag_gems.device)
+    inp = torch.view_as_complex(parts).requires_grad_()
+    correction = (host.numel() if dim is None else host.size(dim)) + extra
+    expected = torch.std(host, dim=dim, correction=correction)
+    actual = flag_gems.std(inp, dim=dim, correction=correction)
+    torch.testing.assert_close(actual.cpu(), expected, equal_nan=True)
+    weight = torch.ones_like(expected)
+    (want,) = torch.autograd.grad(expected, host, weight)
+    (got,) = torch.autograd.grad(actual, inp, weight.to(inp.device))
+    # Compare each component separately, including NaN + 0j for dim=None.
+    torch.testing.assert_close(
+        torch.view_as_real(got).cpu(), torch.view_as_real(want), equal_nan=True
+    )
+
+
+@pytest.mark.std
+@pytest.mark.std_backward
 @pytest.mark.parametrize(
     "conjugate,negative", [(True, False), (False, True), (True, True)]
 )

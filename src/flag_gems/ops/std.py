@@ -327,7 +327,7 @@ def _std_backward_kernel(
     HAS_GRAD_MEAN: tl.constexpr,
     NATIVE_EMPTY_DIM_CORRECTION_ONE: tl.constexpr,
     PROPAGATE_EMPTY_DIM_NAN: tl.constexpr,
-    ZERO_STD_GRAD: tl.constexpr,
+    GLOBAL_COMPLEX_NAN: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -369,12 +369,9 @@ def _std_backward_kernel(
             )
         else:
             std_value = tl.load(std + std_offset, mask=mask, other=0)
-            if ZERO_STD_GRAD:
-                std_part = tl.where(
-                    std_value == std_value,
-                    tl.full((BLOCK,), 0.0, compute_dtype),
-                    float("nan"),
-                )
+            if GLOBAL_COMPLEX_NAN:
+                # ATen promotes a real NaN to complex for a global reduction.
+                std_part = tl.where(offsets % 2 == 0, float("nan"), 0.0)
             else:
                 std_part = (
                     grad_std_value.to(compute_dtype)
@@ -396,7 +393,7 @@ def _std_backward_impl(
     denominator,
     count,
     native_empty_dim_correction_one=False,
-    zero_std_grad=False,
+    global_complex_nan=False,
 ):
     mean = mean.reshape(keep_shape)
     std = std.reshape(keep_shape)
@@ -451,7 +448,7 @@ def _std_backward_impl(
             HAS_GRAD_MEAN=grad_mean is not None,
             NATIVE_EMPTY_DIM_CORRECTION_ONE=native_empty_dim_correction_one,
             PROPAGATE_EMPTY_DIM_NAN=native_empty_dim_correction_one and not is_complex,
-            ZERO_STD_GRAD=zero_std_grad,
+            GLOBAL_COMPLEX_NAN=global_complex_nan,
             BLOCK=256,
         )
     if is_complex:
@@ -466,12 +463,18 @@ class _Std(torch.autograd.Function):
         n = 1
         for d in dims:
             n *= x.shape[d]
+        # Standalone std uses the signed explicit-axis divisor for both
+        # components. At N == correction the gradients are NaN, whereas
+        # N < correction and an infinite std give zero for finite gradients.
         (
             ctx.denominator,
             ctx.native_empty_dim_correction_one,
-            ctx.zero_std_grad,
             _,
-        ) = std_backward_contract(n, x.ndim, dim, dims, correction, x.is_complex())
+            _,
+        ) = std_backward_contract(n, x.ndim, dim, dims, correction, is_complex=False)
+        ctx.global_complex_nan = (
+            x.is_complex() and (dim is None or x.ndim == 0) and ctx.denominator == 0
+        )
         ctx.keep_shape = [1 if d in dims else size for d, size in enumerate(x.shape)]
         std, mean = std_mean_correction(x, dims, correction=correction, keepdim=keepdim)
         ctx.save_for_backward(x, mean, std)
@@ -490,7 +493,7 @@ class _Std(torch.autograd.Function):
             ctx.denominator,
             1,
             native_empty_dim_correction_one=ctx.native_empty_dim_correction_one,
-            zero_std_grad=ctx.zero_std_grad,
+            global_complex_nan=ctx.global_complex_nan,
         )
         return grad, None, None, None
 
