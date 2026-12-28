@@ -35,6 +35,9 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.reduction_helpers import normalize_dims
+from flag_gems.utils.variance import variance_center_coordinates, variance_shift
+
 logger = logging.getLogger(__name__)
 
 # Upper bound on the tile one program keeps in flight. Longer reductions loop
@@ -114,35 +117,62 @@ def _vm_bwd_row_kernel(
             tl.load(gv_ptr + row), tl.load(gm_ptr + row), N, NVAR, correction, ACC64
         )
 
+        # Keep the mean in coordinates relative to a safe row origin.
+        # Reconstructing the rounded absolute FP32 mean loses the residual
+        # that the variance gradient needs for a large common offset.
+        raw_origin = tl.load(x_ptr + base)
+        origin = raw_origin.to(tl.float64) if ACC64 else raw_origin.to(tl.float32)
+        if DEGEN:
+            # Preserve ATen's existing nonpositive-dof equality convention.
+            origin = tl.full((), 0.0, tl.float64 if ACC64 else tl.float32)
+        else:
+            origin = variance_shift(origin)
         if EXACT:
             cols = tl.arange(0, BLOCK_K)
             raw = tl.load(x_ptr + base + cols)
-            x = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
-            mean = tl.sum(x, 0) / N
+            raw_x = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+            x = raw_x - origin
+            offset_mean = tl.sum(x, 0) / N
+            if not DEGEN:
+                origin, offset_mean = variance_center_coordinates(
+                    origin, offset_mean, tl.sum(raw_x, 0) / N
+                )
+                x = raw_x - origin
             if DEGEN:
-                res = gv * tl.where(x == mean, float("nan"), float("inf"))
+                res = gv * tl.where(x == offset_mean, float("nan"), float("inf"))
             else:
-                res = a * (x - mean) + c0
+                res = a * (x - offset_mean) + c0
             tl.store(out_ptr + base + cols, res.to(et))
         else:
             if ACC64:
                 acc = tl.zeros([BLOCK_K], dtype=tl.float64)
             else:
                 acc = tl.zeros([BLOCK_K], dtype=tl.float32)
+            if not DEGEN:
+                direct_acc = tl.zeros(
+                    [BLOCK_K], dtype=tl.float64 if ACC64 else tl.float32
+                )
             for k0 in range(0, N, BLOCK_K):
                 cols = k0 + tl.arange(0, BLOCK_K)
                 raw = tl.load(x_ptr + base + cols, mask=cols < N, other=0.0)
-                acc = acc + (raw.to(tl.float64) if ACC64 else raw.to(tl.float32))
-            mean = tl.sum(acc, 0) / N
+                raw_x = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+                acc = acc + tl.where(cols < N, raw_x - origin, 0.0)
+                if not DEGEN:
+                    direct_acc = direct_acc + tl.where(cols < N, raw_x, 0.0)
+            offset_mean = tl.sum(acc, 0) / N
+            if not DEGEN:
+                origin, offset_mean = variance_center_coordinates(
+                    origin, offset_mean, tl.sum(direct_acc, 0) / N
+                )
             for k0 in range(0, N, BLOCK_K):
                 cols = k0 + tl.arange(0, BLOCK_K)
                 mask = cols < N
                 raw = tl.load(x_ptr + base + cols, mask=mask, other=0.0)
-                x = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+                x = (raw.to(tl.float64) if ACC64 else raw.to(tl.float32)) - origin
                 if DEGEN:
-                    res = gv * tl.where(x == mean, float("nan"), float("inf"))
+                    res = gv * tl.where(x == offset_mean, float("nan"), float("inf"))
                 else:
-                    res = a * (x - mean) + c0
+                    res = a * (x - offset_mean) + c0
                 tl.store(out_ptr + base + cols, res.to(et), mask=mask)
 
 
@@ -187,10 +217,22 @@ def _vm_bwd_gen_kernel(
             base = base + (rem % s).to(tl.int64) * st
             rem = rem // s
 
+        # Keep the mean in coordinates relative to a safe row origin.
+        # Reconstructing the rounded absolute FP32 mean loses the residual
+        # that the variance gradient needs for a large common offset.
+        raw_origin = tl.load(x_ptr + base)
+        origin = raw_origin.to(tl.float64) if ACC64 else raw_origin.to(tl.float32)
+        if DEGEN:
+            # Preserve ATen's existing nonpositive-dof equality convention.
+            origin = tl.full((), 0.0, tl.float64 if ACC64 else tl.float32)
+        else:
+            origin = variance_shift(origin)
         if ACC64:
             acc = tl.zeros([BLOCK_K], dtype=tl.float64)
         else:
             acc = tl.zeros([BLOCK_K], dtype=tl.float32)
+        if not DEGEN:
+            direct_acc = tl.zeros([BLOCK_K], dtype=tl.float64 if ACC64 else tl.float32)
         for k0 in range(0, N, BLOCK_K):
             t = k0 + tl.arange(0, BLOCK_K)
             rt = t
@@ -201,9 +243,16 @@ def _vm_bwd_gen_kernel(
                 off = off + (rt % s).to(tl.int64) * st
                 rt = rt // s
             raw = tl.load(x_ptr + off, mask=t < N, other=0.0)
-            acc = acc + (raw.to(tl.float64) if ACC64 else raw.to(tl.float32))
+            raw_x = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+            acc = acc + tl.where(t < N, raw_x - origin, 0.0)
+            if not DEGEN:
+                direct_acc = direct_acc + tl.where(t < N, raw_x, 0.0)
 
-        mean = tl.sum(acc, 0) / N
+        offset_mean = tl.sum(acc, 0) / N
+        if not DEGEN:
+            origin, offset_mean = variance_center_coordinates(
+                origin, offset_mean, tl.sum(direct_acc, 0) / N
+            )
 
         for k0 in range(0, N, BLOCK_K):
             t = k0 + tl.arange(0, BLOCK_K)
@@ -216,11 +265,11 @@ def _vm_bwd_gen_kernel(
                 rt = rt // s
             m = t < N
             raw = tl.load(x_ptr + off, mask=m, other=0.0)
-            xv = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+            xv = (raw.to(tl.float64) if ACC64 else raw.to(tl.float32)) - origin
             if DEGEN:
-                res = gv * tl.where(xv == mean, float("nan"), float("inf"))
+                res = gv * tl.where(xv == offset_mean, float("nan"), float("inf"))
             else:
-                res = a * (xv - mean) + c0
+                res = a * (xv - offset_mean) + c0
             tl.store(out_ptr + off, res.to(et), mask=m)
 
 
@@ -237,22 +286,10 @@ def var_mean_backward(
     ndim = x.ndim
     shape = list(x.shape)
 
-    nvar = None
-    if ndim == 0 or dim is None:
-        red = list(range(ndim))
-        full_reduction = dim is None
-    elif isinstance(dim, int):
-        red = [dim % ndim]
-        full_reduction = False
-    else:
-        red = sorted({int(d) % ndim for d in dim})
-        if len(red) == 0:
-            # ATen treats an empty dim sequence as a full reduction forward but
-            # its backward divides the variance term by ``1 - correction``
-            # (unit reduction extent) while the mean term divides by numel.
-            red = list(range(ndim))
-            nvar = 1
-        full_reduction = False
+    # Keep ATen's separate variance extent for an empty explicit axis list.
+    nvar = 1 if isinstance(dim, (tuple, list)) and not dim else None
+    red = sorted(normalize_dims(x, dim))
+    full_reduction = dim is None or ndim == 0
     red_set = set(red)
     keep = [d for d in range(ndim) if d not in red_set]
 
