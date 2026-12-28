@@ -67,6 +67,21 @@ def _validate_repeats_gcu300(repeats, prefix, count, total):
             )
 
 
+@triton.jit(do_not_specialize=["count"])
+def _ascend_dynamic_prefix_kernel(repeats, prefix, count, BLOCK: tl.constexpr):
+    # The final element is already read for the dynamic shape. Report errors
+    # there instead of emitting vector device assertions in the Ascend scan.
+    i = tl.arange(0, BLOCK)
+    active = i < count
+    value = tl.load(repeats + i, active, 0)
+    end = tl.cumsum(value, axis=0)
+    # The first overflow of a sum of nonnegative int64 values is negative.
+    invalid = tl.max((value < 0).to(tl.int32), 0)
+    overflow = tl.max((end < 0).to(tl.int32), 0)
+    checked = tl.where(invalid != 0, -1, tl.where(overflow != 0, -2, end))
+    tl.store(prefix + i, checked, active)
+
+
 @libentry(cache_binding=True)
 @triton.jit(debug=True, do_not_specialize=["count", "stride", "total"])
 def _short_prefix_kernel(repeats, prefix, count, stride, total, BLOCK: tl.constexpr):
@@ -367,6 +382,20 @@ def _prefix(repeats, output_size):
         if device.name == "npu" and repeats.dtype == torch.int32:
             repeats = contiguous_cast(repeats, dtype=torch.int64)
         prefix = torch.empty(repeats.numel(), device=repeats.device, dtype=torch.int64)
+        if device.name == "npu" and output_size is None:
+            # Keep the index-only overload wide. A supplied size still uses
+            # the asynchronous path below, without a new host synchronization.
+            dense = contiguous_cast(repeats)
+            with torch_device_fn.device(repeats.device):
+                _ascend_dynamic_prefix_kernel[(1,)](
+                    dense, prefix, dense.numel(), BLOCK=256
+                )
+            total = int(prefix[-1].item())
+            if total == -1:
+                raise RuntimeError("repeats must be non-negative")
+            if total == -2:
+                raise RuntimeError("repeat_interleave prefix overflow")
+            return prefix, total
         total = -1 if output_size is None else output_size
         with torch_device_fn.device(repeats.device):
             _short_prefix_kernel[(1,)](

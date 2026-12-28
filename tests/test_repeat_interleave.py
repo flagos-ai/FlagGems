@@ -445,6 +445,28 @@ def test_repeat_interleave_empty_backward(n):
     utils.gems_assert_equal(grad.cpu(), torch.zeros(n, 4))
 
 
+@pytest.mark.repeat_interleave
+@pytest.mark.repeat_interleave_tensor
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend dynamic scan")
+def test_repeat_interleave_ascend_dynamic_prefix():
+    import importlib
+
+    common = importlib.import_module("flag_gems.ops.repeat_interleave")
+    for values, error in [
+        ([1] * 255 + [-1], "non-negative"),
+        ([2**63 - 1, 1, 2**63 - 1, 7], "overflow"),
+    ]:
+        counts = torch.tensor(values, dtype=torch.int64, device=flag_gems.device)
+        with pytest.raises(RuntimeError, match=error):
+            common._prefix(counts, None)
+
+    # Inspect a wide total without allocating the expanded output.
+    counts = torch.tensor([2**32, 0, 3], dtype=torch.int64, device=flag_gems.device)
+    prefix, total = common._prefix(counts, None)
+    assert total == 2**32 + 3
+    utils.gems_assert_equal(prefix.cpu(), torch.tensor([2**32, 2**32, 2**32 + 3]))
+
+
 @pytest.mark.repeat_interleave_self_tensor
 @pytest.mark.parametrize("width", [4, 128])
 @pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend TLE metadata")
