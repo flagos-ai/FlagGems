@@ -128,6 +128,7 @@ from .ceil_out import ceil_out
 from .chalf import chalf
 from .cholesky_solve import cholesky_solve, cholesky_solve_out
 from .choose_qparams_optimized import choose_qparams_optimized
+from .chunk_backward import chunk_backward
 from .chunk_cat import chunk_cat
 from .clamp_max import clamp_max
 from .clamp_max_ import clamp_max_
@@ -780,6 +781,7 @@ __all__ = [
     "cholesky_solve",
     "cholesky_solve_out",
     "choose_qparams_optimized",
+    "chunk_backward",
     "chunk_cat",
     "clamp_max",
     "clamp_max_",
