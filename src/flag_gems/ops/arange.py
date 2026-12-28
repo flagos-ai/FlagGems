@@ -34,8 +34,9 @@ _INTEGER_TYPES = (numbers.Integral, torch.SymInt)
 
 # pytorch/pytorch#185812, in every release from 2.14 on, takes the length of an int64
 # range in double whenever a bound is not an integer scalar. Before it ATen cut the three
-# bounds off to int64 first. The installed torch decides; it decides for the backends
-# that share this function as well.
+# bounds off to int64 first. The installed torch decides, by its release number: a release
+# candidate counts as 2.14, and so does a nightly of that cycle from before the change.
+# It decides for the backends that share this function as well.
 _INT64_FRACTIONAL_LENGTH_IN_DOUBLE = parse_version(torch.__version__).release >= (2, 14)
 
 

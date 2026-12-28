@@ -33,6 +33,9 @@ else:
     ARANGE_ENDS = [10, 100, 1000, 5.0]
     ARANGE_DTYPES = [torch.float32, torch.float16, torch.int64]
 
+# The rule the generic arange took when it was imported, which is the one of the installed torch.
+NEW_RULE = generic_arange_start.__globals__["_INT64_FRACTIONAL_LENGTH_IN_DOUBLE"]
+
 
 @pytest.mark.arange
 @pytest.mark.parametrize("end", ARANGE_ENDS)
@@ -145,7 +148,7 @@ def test_arange_int64_with_fractional_bounds(start, end, step):
 )
 def test_arange_int64_with_an_end_beyond_int64():
     """Before torch 2.14 the end is cut off to int64; since then it is not converted."""
-    if flag_gems.torch_ge("2.14"):
+    if NEW_RULE:
         expected = torch.arange(0.0, 1e19, 1e18, dtype=torch.int64)
         actual = flag_gems.arange_start(
             0.0, 1e19, 1e18, dtype=torch.int64, device=flag_gems.device
@@ -165,7 +168,7 @@ def test_arange_int64_with_an_end_beyond_int64():
 )
 def test_arange_int64_with_a_step_cut_off_to_zero():
     """Since torch 2.14 a step that cuts off to zero gives its range a length."""
-    if flag_gems.torch_ge("2.14"):
+    if NEW_RULE:
         # torch.arange dies with SIGFPE for this range on the CPU of some versions,
         # so the values ATen forms, the start next to the cut-off step, are written
         # out.
