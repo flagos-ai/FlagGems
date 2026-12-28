@@ -1210,6 +1210,28 @@ def test_mm_w8a8_fp8_hygon_additional_assembly_dispatch(shape, family):
         ((264, 5120, 2304), 128, ("WS_WIDE", 128, 256)),
         ((392, 4608, 5120), 256, ("WS_WIDE", 256, 256)),
         ((760, 5120, 2304), 256, ("WS_WIDE", 256, 256)),
+        ((65, 4096, 1280), 64, ("WS_DEEP", 64, 128)),
+        ((101, 4608, 5120), 64, ("WS_PANEL", 64, 256)),
+        ((103, 5120, 2304), 128, ("WS_WIDE", 128, 256)),
+        ((229, 4608, 5120), 128, ("WS_PANEL", 128, 256)),
+        ((237, 5120, 8192), 192, ("WS_TRANSPOSED", 192, 256)),
+        ((245, 25600, 6144), 256, ("WS_WIDE", 256, 256, True)),
+        ((246, 32768, 1280), 256, ("WS_WIDE", 256, 256)),
+        ((385, 4608, 5120), 256, ("WS_WIDE", 256, 256)),
+        ((497, 5120, 2304), 256, ("WS_WIDE", 256, 256)),
+        ((738, 5120, 8192), 256, ("WS_WIDE", 256, 256)),
+        ((129, 4608, 5120), 128, ("WS_PANEL", 128, 256)),
+        ((157, 5120, 8192), 192, ("WS_TRANSPOSED", 192, 256)),
+        ((191, 25600, 6144), 256, ("WS_WIDE", 256, 256, True)),
+        ((192, 32768, 1280), 256, ("WS_WIDE", 256, 256)),
+        ((794, 4608, 5120), 128, ("WS_PANEL", 128, 256)),
+        ((769, 4608, 5120), 192, ("WS_TRANSPOSED", 192, 256)),
+        ((794, 5120, 2304), 192, ("WS_TRANSPOSED", 192, 256)),
+        ((796, 5120, 8192), 192, ("WS_TRANSPOSED", 192, 256)),
+        ((798, 25600, 6144), 256, ("WS_WIDE", 256, 256, True)),
+        ((800, 32768, 1280), 256, ("WS_WIDE", 256, 256)),
+        ((877, 4608, 5120), 192, ("WS_TRANSPOSED", 192, 256)),
+        ((959, 5120, 8192), 192, ("WS_TRANSPOSED", 192, 256)),
         ((961, 4608, 5120), 192, ("WS_TRANSPOSED", 192, 256)),
         ((1024, 4608, 5120), 192, ("WS_TRANSPOSED", 192, 256)),
         ((994, 5120, 2304), 192, ("WS_TRANSPOSED", 192, 256)),
@@ -1265,9 +1287,8 @@ def test_mm_w8a8_fp8_hygon_extended_assembly_graph(monkeypatch, shape, block_m, 
     )
     force_plan = (
         m in (1, 2, 4, 12)
-        or 961 <= m <= 1024
+        or 65 <= m <= 1024
         or family.algorithm == op._Algorithm.WS_DEEP
-        or (m >= 120 and (n, k) in ((4608, 5120), (5120, 2304)))
     )
     if eligible:
         groups, buffered = op._candidate_groups(a, b, sa, sb, out)
@@ -1493,37 +1514,36 @@ def test_mm_w8a8_fp8_hygon_projection_candidates(m, n, k, family):
 def test_mm_w8a8_fp8_hygon_projection_domains():
     op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
     wide = op._Plan(op._Algorithm.WS_WIDE, 256, 256)
-    for plan, n, k in (
-        (op._Plan(op._Algorithm.WS_PANEL, 128, 256), 4608, 5120),
-        (wide, 4608, 5120),
-        (op._Plan(op._Algorithm.WS_WIDE, 128, 256), 5120, 2304),
-        (wide, 5120, 2304),
-        (op._Plan(op._Algorithm.WS_TRANSPOSED, 192, 256), 5120, 8192),
-        (wide, 5120, 8192),
-        (op._Plan(op._Algorithm.WS_WIDE, 256, 256, long_k=True), 25600, 6144),
-        (wide, 32768, 1280),
-    ):
-        for m in range(577, 641):
-            assert op._matches_shape(plan, m, n, k)
-        for m in (575, 641):
-            assert not op._matches_shape(plan, m, n, k)
-        assert not op._matches_shape(plan, 617, n + 256, k)
+    panel = op._Plan(op._Algorithm.WS_PANEL, 128, 256)
     transposed = op._Plan(op._Algorithm.WS_TRANSPOSED, 192, 256)
-    for plan, n, k, last in (
-        (transposed, 4608, 5120, 1024),
-        (transposed, 5120, 2304, 1024),
-        (transposed, 5120, 8192, 1024),
-        (op._Plan(op._Algorithm.WS_WIDE, 256, 256, long_k=True), 25600, 6144, 1024),
-        (wide, 32768, 1280, 1024),
+    half = op._Plan(op._Algorithm.WS_WIDE, 128, 256)
+    long_k = op._Plan(op._Algorithm.WS_WIDE, 256, 256, long_k=True)
+    # Check both partial tiles and the nearest unaligned rows outside each window.
+    for plan, n, k, first, last in (
+        (op._Plan(op._Algorithm.WS_PANEL, 64, 256), 4608, 5120, 65, 128),
+        (half, 5120, 2304, 65, 384),
+        (half, 5120, 2304, 577, 640),
+        (panel, 4608, 5120, 129, 384),
+        (panel, 4608, 5120, 577, 640),
+        (panel, 4608, 5120, 769, 896),
+        (wide, 4608, 5120, 385, 768),
+        (wide, 5120, 2304, 385, 768),
+        (wide, 5120, 8192, 577, 768),
+        (wide, 32768, 1280, 129, 1024),
+        (long_k, 25600, 6144, 129, 1024),
+        (transposed, 4608, 5120, 769, 1024),
+        (transposed, 5120, 2304, 769, 1024),
+        (transposed, 5120, 8192, 769, 1024),
     ):
-        for m in range(961, last + 1):
+        for m in range(first, last + 1):
             assert op._matches_shape(plan, m, n, k)
-        for m in (959, last + 1):
+        for m in (first - 2, last + 1):
             assert not op._matches_shape(plan, m, n, k)
-        assert not op._matches_shape(plan, 994, n + 256, k)
-    for m in (576, 647, 776):
-        assert not op._matches_shape(wide, m, 5120, 8192)
-    assert op._matches_shape(wide, 648, 5120, 8192)
+        assert not op._matches_shape(plan, first, n + 256, k)
+    for m in range(129, 641):
+        assert op._matches_shape(transposed, m, 5120, 8192) == (m != 256)
+    for m in (128, 641):
+        assert not op._matches_shape(transposed, m, 5120, 8192)
     narrow = op._Plan(op._Algorithm.WS_DEEP, 128, 96)
     packed = op._Plan(op._Algorithm.WS_DEEP, 128, 128)
     for m in (120, 128):
@@ -1534,15 +1554,8 @@ def test_mm_w8a8_fp8_hygon_projection_domains():
     for m in (424, 440):
         assert not op._matches_shape(packed, m, 1792, 5120)
     for n, k in ((4608, 5120), (5120, 2304)):
-        square = op._Plan(op._Algorithm.WS_WIDE, 256, 256)
-        for m in (392, 760, 768):
-            assert op._matches_shape(square, m, n, k)
-        for m in (384, 393, 776):
-            assert not op._matches_shape(square, m, n, k)
-        for m in (776, 888, 1016):
-            assert op._matches_shape(transposed, m, n, k)
-        for m in (768, 777, 959):
-            assert not op._matches_shape(transposed, m, n, k)
+        assert not op._matches_shape(wide, 384, n, k)
+        assert not op._matches_shape(transposed, 768, n, k)
     assert op._matches_shape(op._Plan(op._Algorithm.WS_RECT, 128, 192), 256, 5120, 8192)
     for family, lo, hi in (
         (op._Plan(op._Algorithm.WS_RECT, 128, 192), 232, 256),
@@ -1551,7 +1564,7 @@ def test_mm_w8a8_fp8_hygon_projection_domains():
         for m in (lo - 8, lo + 1, hi + 8):
             assert not op._matches_shape(family, m, 5120, 8192)
     for family, lo, hi in (
-        (op._Plan(op._Algorithm.WS_DEEP, 64, 128), 119, 128),
+        (op._Plan(op._Algorithm.WS_DEEP, 64, 128), 65, 128),
         (op._Plan(op._Algorithm.WS_DEEP, 128, 128), 226, 256),
     ):
         assert not op._matches_shape(family, lo - 1, 4096, 1280)
@@ -2372,6 +2385,66 @@ def test_mm_w8a8_fp8_hygon_export_exact(tmp_path, monkeypatch):
         export.update_exact(
             profile, {shape: dict(updates[shape], preferred=dict(preferred, SPLIT_K=2))}
         )
+    argv[-1] = str(patch)
+    with pytest.raises(SystemExit):
+        export.main()
+
+
+@pytest.mark.mm_w8a8
+def test_mm_w8a8_fp8_hygon_fill_missing_buckets(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+
+    from tools import hygon_fp8_export as export
+
+    patch = Path(export.__file__).with_name("hygon_fp8_gfx938_prefill.json")
+    data = json.loads(patch.read_text())
+    key = "13,4608,5120"
+    choice = data["buckets"][key]
+    assert choice["FAMILY"] == 8
+    assert set(data["buckets"]) == {
+        f"{i},{n},{k}" for i in (1, 3, 13, 15) for n, k in export.PROJECTIONS
+    }
+    for n, k in export.PROJECTIONS:
+        cfg = data["buckets"][f"13,{n},{k}"]
+        assert cfg["FAMILY"] and cfg["SPLIT_K"] == 1
+
+    original = dict(choice, FAMILY=0, BLOCK_M=128, BLOCK_N=128, num_warps=4)
+    shape = "800,4608,5120"
+    primaries = dict.fromkeys(data["bucket_fallbacks"], original)
+    profile = dict(
+        exact={shape: original},
+        device_exact={shape: {"cuda:0": original}},
+        buckets=primaries,
+        bucket_fallbacks={"9,1792,5120": [original]},
+    )
+    base = tmp_path / "base.json"
+    out = tmp_path / "out.json"
+    base.write_text(json.dumps(profile))
+    argv = [
+        export.__file__,
+        "--base-profile",
+        str(base),
+        "--fill-missing-buckets",
+        str(patch),
+        "--out",
+        str(out),
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    export.main()
+    merged = json.loads(out.read_text())
+    assert merged["buckets"][key] == {**export.DEFAULTS, **choice}
+    assert merged["exact"] == profile["exact"]
+    assert merged["device_exact"] == profile["device_exact"]
+    assert merged["bucket_fallbacks"]["9,1792,5120"][0] == original
+    assert all(merged["buckets"][k] == v for k, v in primaries.items())
+    assert export.fill_missing_buckets(merged, data) == merged
+    assert json.loads(base.read_text()) == profile
+    custom = dict(merged, buckets={**merged["buckets"], key: original})
+    assert export.fill_missing_buckets(custom, data) == custom
+    for bad in ({"17,4608,5120": choice}, {key: dict(choice, SPLIT_K=2)}, {key: {}}):
+        with pytest.raises(ValueError, match="invalid bucket primary"):
+            export.fill_missing_buckets(profile, {"buckets": bad})
     argv[-1] = str(patch)
     with pytest.raises(SystemExit):
         export.main()

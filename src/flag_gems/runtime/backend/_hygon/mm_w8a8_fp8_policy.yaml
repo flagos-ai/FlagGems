@@ -45,7 +45,7 @@ domains:
     - {n: 4096, k: 1280}
 
 # Performance windows keyed by algorithm and tile. Hardware constraints stay in the emitter.
-# The 577-640 and 961-1024 prefill windows cover partial M tiles with bounded stores.
+# Unaligned M windows are specific to measured projections with bounded tail stores.
 tiles:
   WS_WIDE:
     - bm: 128
@@ -55,8 +55,9 @@ tiles:
         - {m: [513, 1024], n: [1024, 2048], k: [4096, 6144]}
         - {m: [65, 128], n: [8193, 32768], k: [1280, 6144]}
         - {m: [129, 256], n: [4096, 6144], k: 2304}
-        - {m: [120, 128], m_multiple: 8, n: 5120, k: 2304}
-        - {m: [257, 1016], m_multiple: 8, exclude_m: [512], n: 5120, k: 2304}
+        - {m: [65, 128], n: 5120, k: 2304}
+        - {m: [257, 384], n: 5120, k: 2304}
+        - {m: [392, 1016], m_multiple: 8, exclude_m: [512], n: 5120, k: 2304}
         - {m: [577, 640], n: 5120, k: 2304}
     - bm: 192
       bn: 256
@@ -67,38 +68,37 @@ tiles:
       shapes:
         - *short_k
         - {m: [632, 768], m_multiple: 8, n: [4096, 6144], k: 8192}
-        - {m: [577, 640], n: 5120, k: 8192}
-        - {m: [392, 768], m_multiple: 8, n: 4608, k: 5120}
-        - {m: [577, 640], n: 4608, k: 5120}
-        - {m: [392, 768], m_multiple: 8, n: 5120, k: 2304}
-        - {m: [577, 640], n: 5120, k: 2304}
+        - {m: [577, 768], n: 5120, k: 8192}
+        - {m: [385, 768], n: 4608, k: 5120}
+        - {m: [385, 768], n: 5120, k: 2304}
         - {m: [232, 1024], m_multiple: 8, n: [16384, 32768], k: 1280}
-        - {m: [577, 640], n: 32768, k: 1280}
-        - {m: [961, 1024], n: 32768, k: 1280}
+        - {m: [129, 1024], n: 32768, k: 1280}
     - bm: 256
       bn: 256
       long_k: true
       shapes:
         - {m: [120, 1024], m_multiple: 8, exclude_m: [128], n: [16384, 32768], k: 6144}
-        - {m: [577, 640], n: 25600, k: 6144}
-        - {m: [961, 1024], n: 25600, k: 6144}
+        - {m: [129, 1024], n: 25600, k: 6144}
   WS_PANEL:
     - bm: 128
       bn: 256
       shapes:
         - {m: [449, 1024], n: [1024, 2048], k: 5120}
         - {m: [296, 384], m_multiple: 8, n: [4096, 6144], k: 8192}
-        - {m: [136, 1016], m_multiple: 8, exclude_m: [512], n: 4608, k: 5120}
+        - {m: [129, 384], n: 4608, k: 5120}
+        - {m: [392, 1016], m_multiple: 8, exclude_m: [512], n: 4608, k: 5120}
         - {m: [577, 640], n: 4608, k: 5120}
+        - {m: [769, 896], n: 4608, k: 5120}
     - bm: 64
       bn: 256
       shapes:
         - {m: [520, 576], m_multiple: 8, n: [1024, 2048], k: 5120}
-        - {m: [120, 128], m_multiple: 8, n: 4608, k: 5120}
+        - {m: [65, 128], n: 4608, k: 5120}
   WS_DEEP:
     - bm: 64
       bn: 128
       shapes:
+        - {m: [65, 118], n: 4096, k: 1280}
         - {m: [119, 128], n: [2304, 8192], k: 1280}
         - {m: [129, 256], n: [1024, 2048], k: 5120}
     - bm: 128
@@ -131,14 +131,12 @@ tiles:
       shapes:
         - *short_k
         - {m: [232, 1024], m_multiple: 8, exclude_m: [256], n: [4096, 6144], k: 8192}
-        - {m: [577, 640], n: 5120, k: 8192}
+        - {m: [129, 640], exclude_m: [256], n: 5120, k: 8192}
         - {m: [512, 1024], m_multiple: 512, n: [4096, 6144], k: 2304}
         - {m: 560, n: 4608, k: 5120}
-        - {m: [776, 1016], m_multiple: 8, n: 4608, k: 5120}
-        - {m: [776, 1016], m_multiple: 8, n: 5120, k: 2304}
-        - {m: [961, 1024], n: 4608, k: 5120}
-        - {m: [961, 1024], n: 5120, k: 2304}
-        - {m: [961, 1024], n: 5120, k: 8192}
+        - {m: [769, 1024], n: 4608, k: 5120}
+        - {m: [769, 1024], n: 5120, k: 2304}
+        - {m: [769, 1024], n: 5120, k: 8192}
   # Enable 12-row decode only for the matching projections, not the wider N ranges.
   LOCAL_SPLIT_K:
     - bm: 16

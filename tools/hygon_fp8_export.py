@@ -57,6 +57,14 @@ intact. It can also be supplied alongside --add-bucket-fallbacks.
     python tools/hygon_fp8_export.py --base-profile /tmp/fp8-large-prefill.json \\
         --update-exact tools/hygon_fp8_gfx938_exact.json --out /tmp/fp8-final.json
 
+To fill gaps in a sparse profile, supply measured primaries and optional
+fallbacks. Existing primaries, exact winners and per-device pins are retained.
+The runtime still checks each candidate against its legal specialization set.
+
+    python tools/hygon_fp8_export.py --base-profile /tmp/fp8-final.json \\
+        --fill-missing-buckets tools/hygon_fp8_gfx938_prefill.json \\
+        --out /tmp/fp8-complete.json
+
 Without a profile, heuristic dispatch uses only legal shape-based fallbacks.
 The default dispatch retains online tuning. Restart with a new file name after
 updating the profile. Rebuild it after changing the backend or search space.
@@ -245,12 +253,41 @@ def build(sources):
     return {"exact": exact, "buckets": buckets}
 
 
-def append_fallbacks(profile, additions, *, prefer_over_generic=False):
-    """Append candidates, optionally promoting the first over a generic primary."""
+def _check_profile(profile):
     if not isinstance(profile, dict) or not all(
         isinstance(profile.get(k), dict) for k in ("exact", "buckets")
     ):
         raise ValueError("expected a profile with exact and buckets mappings")
+
+
+def fill_missing_buckets(profile, patch):
+    """Add measured bucket primaries without overriding existing selections."""
+    _check_profile(profile)
+    if not isinstance(patch, dict) or set(patch) - {"buckets", "bucket_fallbacks"}:
+        raise ValueError("expected a bucket patch")
+    additions = patch.get("buckets")
+    if not isinstance(additions, dict) or not additions:
+        raise ValueError("expected a non-empty mapping of bucket primaries")
+    buckets = dict(profile["buckets"])
+    for bucket, cfg in additions.items():
+        index, n, k = map(int, bucket.split(","))
+        if (
+            bucket != key(index, n, k)
+            or not 1 <= index <= 16
+            or (n, k) not in PROJECTIONS
+            or not valid_config(cfg)
+            or (cfg.get("FAMILY") and cfg["SPLIT_K"] != 1)
+        ):
+            raise ValueError(f"invalid bucket primary for {bucket}")
+        buckets.setdefault(bucket, {**DEFAULTS, **cfg})
+    result = {**profile, "buckets": buckets}
+    fallbacks = patch.get("bucket_fallbacks", {})
+    return result if fallbacks == {} else append_fallbacks(result, fallbacks)
+
+
+def append_fallbacks(profile, additions, *, prefer_over_generic=False):
+    """Append candidates, optionally promoting the first over a generic primary."""
+    _check_profile(profile)
     if not isinstance(additions, dict) or not additions:
         raise ValueError("expected a non-empty mapping of fallback candidates")
     buckets = dict(profile["buckets"])
@@ -293,10 +330,7 @@ def append_fallbacks(profile, additions, *, prefer_over_generic=False):
 
 def update_exact(profile, updates):
     """Replace measured winners only when the input matches the expected policy."""
-    if not isinstance(profile, dict) or not all(
-        isinstance(profile.get(k), dict) for k in ("exact", "buckets")
-    ):
-        raise ValueError("expected a profile with exact and buckets mappings")
+    _check_profile(profile)
     if not isinstance(updates, dict) or not updates:
         raise ValueError("expected a non-empty mapping of exact updates")
     exact = dict(profile["exact"])
@@ -360,17 +394,29 @@ def main():
         type=Path,
         help="JSON mapping exact shape keys to previous and preferred configurations",
     )
+    parser.add_argument(
+        "--fill-missing-buckets",
+        type=Path,
+        help="JSON containing missing bucket primaries and optional ordered fallbacks",
+    )
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     inputs = [p.resolve() for p in args.db + args.jsonl]
-    patches = [p for p in (args.add_bucket_fallbacks, args.update_exact) if p]
+    patches = [
+        p
+        for p in (
+            args.add_bucket_fallbacks,
+            args.update_exact,
+            args.fill_missing_buckets,
+        )
+        if p
+    ]
     if args.prefer_over_generic and not args.add_bucket_fallbacks:
         parser.error("--prefer-over-generic requires --add-bucket-fallbacks")
     if args.base_profile or patches:
         if not args.base_profile or not patches or inputs or args.replay_db:
             parser.error(
-                "use --base-profile with --add-bucket-fallbacks or --update-exact "
-                "without timing inputs"
+                "use --base-profile with at least one profile patch and no timing inputs"
             )
         inputs = [args.base_profile.resolve(), *(p.resolve() for p in patches)]
     elif (not inputs and not args.replay_db) or len(set(inputs)) != len(inputs):
@@ -383,6 +429,11 @@ def main():
         parser.error("output must be separate from the inputs")
     if args.base_profile:
         policy = json.loads(args.base_profile.read_text(encoding="utf-8"))
+        if args.fill_missing_buckets:
+            policy = fill_missing_buckets(
+                policy,
+                json.loads(args.fill_missing_buckets.read_text(encoding="utf-8")),
+            )
         if args.add_bucket_fallbacks:
             policy = append_fallbacks(
                 policy,
