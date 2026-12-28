@@ -157,8 +157,11 @@ def _launch_pow_tt_fast(x, e, out):
 
 def pow_tensor_tensor_(A, exponent):
     logger.debug("GEMS_KUNLUNXIN POW_TENSOR_TENSOR_")
-    if _use_generic_fallback(A, exponent):
-        return _generic_pow().pow_tensor_tensor_(A, exponent)
+    # The hand-written `pow_tt_fast_kernel` is a raw @triton.jit kernel: it does
+    # not go through the pointwise_dynamic 1-D tile codegen that fails to lower
+    # fp16 conversion kernels on xpu3, so it is safe for fp16 too.  Check the
+    # fast-path predicate first so fp16 (uniform same-shape/contiguous, the
+    # benchmark and test domain) avoids the ~0.02x generic libdevice fallback.
     if (
         A.shape == exponent.shape
         and A.is_contiguous()
@@ -169,6 +172,8 @@ def pow_tensor_tensor_(A, exponent):
     ):
         _launch_pow_tt_fast(A, exponent, A)
         return A
+    if _use_generic_fallback(A, exponent):
+        return _generic_pow().pow_tensor_tensor_(A, exponent)
     return pow_func(A, exponent, out0=A)
 
 
@@ -335,8 +340,108 @@ def _pick_pow_block(n_elements):
     return 16384, 8, True
 
 
+# ---------------------------------------------------------------------------
+# aten::pow.Scalar (scalar base ** tensor exponent) fast path.
+#
+# The pointwise libdevice kernel (`pow_func_scalar_tensor`) is correct but only
+# 0.64-0.75x torch native, and fp16 currently detours through the generic
+# block-pointer implementation (41.6 ms on 16.7M, ~180x native).  Because the
+# base is a constant, base ** e == exp(e * ln(base)) needs a single SFU exp per
+# element -- no per-element log.  On this backend `tl.exp` is the natural
+# exponential (see the pow_tensor_scalar note above), so passing the host
+# `math.log(base)` composes to base ** e exactly (probe: bit-exact vs
+# torch.pow for base in {0.001, 100.001, 2.0, 0.5}, fp32/fp16/bf16).
+#
+# Gate: base > 0 and finite, excluding base == 1.0.  For base <= 0 (the
+# accuracy SCALARS include -0.999 and -111.999), base == 1.0 (C pow(+1, y) is
+# 1 even for nan/inf exponent, which exp(y * 0) does not reproduce for those),
+# or a non-contiguous/non-floating exponent we keep the existing
+# generic/libdevice path, so C/ATen semantics are unchanged.
+# ---------------------------------------------------------------------------
+
+
+def _pow_scalar_fast_base(A):
+    """Return the scalar base if the exp/ln fast path is valid, else None."""
+    try:
+        base = float(A)
+    except (TypeError, ValueError):
+        return None
+    if base > 0.0 and base != 1.0 and math.isfinite(base):
+        return base
+    return None
+
+
+# NOTE(2026-12-10): use `tl.exp`, not `tl.exp2`.  On this backend both are the
+# natural exponential, but `tl.exp2` on a value widened from a bf16 load
+# miscompiles for BLOCK >= 2048 (half/93% of lanes wrong at 2048/16384;
+# bf16-load -> mul -> store and fp32-load -> exp2 stay exact).  `tl.exp` and
+# `tl.exp2(tl.fma(x, ln_base, 0.0))` are both bit-exact at large blocks;
+# `tl.exp` is the simpler of the two.
+@triton.jit
+def pow_scalar_fast_kernel(e_ptr, out_ptr, ln_base, BLOCK: tl.constexpr):
+    pid = ext.program_id(0)
+    offset = pid * BLOCK + tl.arange(0, BLOCK)
+    e = tl.load(e_ptr + offset).to(tl.float32)
+    r = tl.exp(e * ln_base)
+    tl.store(out_ptr + offset, r.to(out_ptr.dtype.element_ty))
+
+
+@triton.jit
+def pow_scalar_fast_kernel_masked(
+    e_ptr, out_ptr, n_elements, ln_base, BLOCK: tl.constexpr
+):
+    pid = ext.program_id(0)
+    offset = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offset < n_elements
+    e = tl.load(e_ptr + offset, mask=mask, other=0.0).to(tl.float32)
+    r = tl.exp(e * ln_base)
+    tl.store(out_ptr + offset, r.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def _launch_pow_scalar_fast(e, ln_base, out):
+    n_elements = e.numel()
+    if n_elements == 0:
+        return
+    block_size, num_warps, masked = _pick_pow_block(n_elements)
+    if masked:
+        grid = (triton.cdiv(n_elements, block_size),)
+        pow_scalar_fast_kernel_masked[grid](
+            e,
+            out,
+            n_elements,
+            ln_base,
+            BLOCK=block_size,
+            num_warps=num_warps,
+            unroll_num=UNROLL_NUM,
+            buffer_size_limit=BUFFER_SIZE_LIMIT,
+            isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
+        )
+    else:
+        grid = (n_elements // block_size,)
+        pow_scalar_fast_kernel[grid](
+            e,
+            out,
+            ln_base,
+            BLOCK=block_size,
+            num_warps=num_warps,
+            unroll_num=UNROLL_NUM,
+            buffer_size_limit=BUFFER_SIZE_LIMIT,
+            isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
+        )
+
+
 def pow_scalar(A, exponent):
     logger.debug("GEMS_KUNLUNXIN POW_SCALAR")
+    base = _pow_scalar_fast_base(A)
+    if (
+        base is not None
+        and isinstance(exponent, torch.Tensor)
+        and exponent.is_floating_point()
+        and exponent.is_contiguous()
+    ):
+        out = torch.empty_like(exponent)
+        _launch_pow_scalar_fast(exponent, math.log(base), out)
+        return out
     if _use_generic_fallback(exponent):
         return _generic_pow().pow_scalar(A, exponent)
     # The former `fast_expf` path (pow_func_scalar_tensor_fast) is gone: its

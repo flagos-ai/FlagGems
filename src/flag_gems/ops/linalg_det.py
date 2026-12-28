@@ -338,8 +338,16 @@ def _linalg_det_impl(A):
         panel_kwargs = {"PANEL": 32, "BLOCK": 64, "num_warps": 4}
 
     grid = (batch_count,)
+    # On Iluvatar BI-V150 the global-memory LU kernels (panel and blocked)
+    # produce inf/NaN for every n > 64 (measured: n=96/128 always NaN, the
+    # blocked path even at n=65), while the register-resident kernel is
+    # correct for n=96/128 and returns the correct fp32 underflow (0.0) at
+    # n=256.  Keep the whole matrix in registers there.
+    register_only = (
+        A.dtype == torch.float32 and runtime_device.vendor_name == "iluvatar"
+    )
     with torch_device_fn.device(A.device):
-        if A.dtype == torch.float32 and n <= _DET_BLOCK_MAX:
+        if A.dtype == torch.float32 and (n <= _DET_BLOCK_MAX or register_only):
             block_n = max(16, triton.next_power_of_2(n))
             num_warps = min(8, max(1, (block_n * block_n * 4) // 4096))
             _det_register_kernel[grid](

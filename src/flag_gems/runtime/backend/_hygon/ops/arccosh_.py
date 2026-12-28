@@ -428,7 +428,7 @@ def _slow(x, n, dt, al):
 
 
 def arccosh_(self):
-    logger.debug("GEMS_HYGON ARCCOSH")
+    logger.debug("GEMS_HYGON ARCCOSH_")
     x = self
     if not x.is_contiguous():
         n = x.numel()

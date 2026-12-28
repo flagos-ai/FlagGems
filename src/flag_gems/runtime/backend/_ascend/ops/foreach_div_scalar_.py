@@ -24,9 +24,13 @@ kernel launch instead of one per tensor. Non-coalescible layouts use a per-tenso
 N-dimensional strided kernel.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _NDIMS = 8
 
@@ -219,6 +223,7 @@ def _launch_flat(group, sval, sp, is_ptr):
 
 
 def foreach_div_scalar_(self, scalar):
+    logger.debug("GEMS_ASCEND FOREACH_DIV_SCALAR_")
     if torch.is_tensor(self):
         seq = (self,)
     elif isinstance(self, (list, tuple)):

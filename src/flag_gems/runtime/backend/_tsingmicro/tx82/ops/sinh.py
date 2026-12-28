@@ -32,11 +32,11 @@ def sinh_kernel(x):
 
 
 def sinh(A):
-    logger.debug("GEMS_TSINGMICRO SINH")
+    logger.debug("GEMS_TSINGMICRO_TX82 SINH")
     return sinh_kernel(A)
 
 
 def sinh_(A):
-    logger.debug("GEMS_TSINGMICRO SINH_")
+    logger.debug("GEMS_TSINGMICRO_TX82 SINH_")
     sinh_kernel(A, out0=A)
     return A

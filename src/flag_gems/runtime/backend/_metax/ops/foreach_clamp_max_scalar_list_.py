@@ -36,9 +36,13 @@ Layout of the implementation:
   raises before anything is mutated.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_RANK = 8
 _FUSED_SLOTS = 4
@@ -423,6 +427,7 @@ def _general_run(self, scalars):
 
 def foreach_clamp_max_scalar_list_(self, scalars):
     # ---- uniform fast path: four contiguous same-dtype same-numel tensors
+    logger.debug("GEMS_METAX FOREACH_CLAMP_MAX_SCALAR_LIST_")
     if type(self) is list or type(self) is tuple:
         if len(self) == 4:
             t0 = self[0]

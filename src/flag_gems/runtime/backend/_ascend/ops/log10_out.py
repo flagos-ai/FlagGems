@@ -19,16 +19,14 @@ Vec-explicit TLE/DSA shape: GM -> UB bulk DMA (MTE2), fp32 log10 on the
 Vector engine, UB -> GM bulk DMA (MTE3).  One output tile per program.
 """
 
+import logging
+
 import torch
-
-try:  # this environment requires torch_npu before triton
-    import torch_npu  # noqa: F401
-except Exception:  # pragma: no cover
-    pass
-
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------- math primitive
@@ -96,6 +94,7 @@ def _tile_for(n, elem_bytes):
 
 
 def log10_out(A, out=None, **kwargs):
+    logger.debug("GEMS_ASCEND LOG10_OUT")
     if out is None:
         out = torch.empty_like(A)
     n = A.numel()
