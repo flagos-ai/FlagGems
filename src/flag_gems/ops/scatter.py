@@ -260,8 +260,9 @@ def prepare_index(inputs, p, slots):
         return None
     x = inputs[0]
     # CANN can count invalid lanes in bin zero. XPU cannot lower
-    # tt.histogram. Use the checked clear and gather on these backends.
-    if x.device.type == "npu" or device.vendor_name == "kunlunxin":
+    # tt.histogram. GCU rejects the i64 fill and lacks masked histogram
+    # linkage. Use the checked clear and gather on these backends.
+    if x.device.type in ("npu", "gcu") or device.vendor_name == "kunlunxin":
         return None
     shape, dtype, target, n = (tuple(x.shape), x.dtype, x.device, x.numel())
     index, src = (p["index"], inputs[1])

@@ -1299,3 +1299,17 @@ def test_scatter_registered_gradient_sign(add, lazy):
         utils.gems_assert_equal(_scatter_logical_cpu(value), expected.float())
     assert upstream.is_neg() == lazy
     utils.gems_assert_equal(_scatter_logical_cpu(upstream), grad)
+
+
+@pytest.mark.scatter
+@pytest.mark.parametrize("first", [0, 1])
+def test_scatter_overwrite_padded_gradient(first):
+    # K=3 pads to four histogram lanes. Only the first row can touch bin 0.
+    x = torch.ones((2, 5), device=flag_gems.device, requires_grad=True)
+    src = torch.ones((2, 3), device=x.device, requires_grad=True)
+    idx = torch.tensor([[first, 2, 4], [1, 3, 4]], dtype=torch.int64)
+    grad = torch.arange(1, 11, dtype=x.dtype).reshape_as(x)
+    out = flag_gems.scatter(x, 1, idx.to(x.device), src)
+    dx, ds = torch.autograd.grad(out, (x, src), grad.to(x.device))
+    utils.gems_assert_equal(dx.cpu(), grad.scatter(1, idx, 0))
+    utils.gems_assert_equal(ds.cpu(), grad.gather(1, idx))
