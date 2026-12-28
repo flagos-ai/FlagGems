@@ -191,6 +191,13 @@ def test_xlogy_backward_mixed_precision(
 
 
 @pytest.mark.xlogy_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not utils.TO_CPU,
+    reason=(
+        "enflame device-side native aten xlogy autograd returns 0 instead of NaN "
+        "for self=0, other=NaN, grad=0; the FlagGems kernel matches CPU ATen"
+    ),
+)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_xlogy_backward_zero_self_and_grad(dtype):
     """Mask nonpositive other at zero self and preserve NaN even at zero grad."""

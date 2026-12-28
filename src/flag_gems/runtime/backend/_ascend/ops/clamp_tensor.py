@@ -176,14 +176,22 @@ def clamp_tensor(A, mini=None, maxi=None, **kwargs):
     else:
         has_lo, has_hi = True, True
 
-    # The flat kernel indexes all operands with the same element offset.
+    if A.dtype == torch.float64:
+        from flag_gems.runtime.backend._ascend.clamp_fp64 import supports_tensor_bounds
+
+        if supports_tensor_bounds(A, mini, maxi):
+            from flag_gems.ops.clamp import clamp_tensor as generic_clamp_tensor
+
+            return generic_clamp_tensor(A, mini, maxi)
+
+    # The flat kernel needs shape- and dtype-matched tensor bounds.
     if any(
         bound is not None and (bound.shape != A.shape or bound.dtype != A.dtype)
         for bound in (mini, maxi)
     ):
-        from flag_gems.ops.clamp import clamp_tensor as broadcast_clamp
+        from flag_gems.ops.clamp import clamp_tensor as generic_clamp_tensor
 
-        return broadcast_clamp(A, mini, maxi)
+        return generic_clamp_tensor(A, mini, maxi)
 
     if not A.is_contiguous():
         A = A.contiguous()

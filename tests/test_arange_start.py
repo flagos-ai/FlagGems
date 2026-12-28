@@ -81,6 +81,11 @@ def test_arange(start, step, end, dtype, device, pin_memory):
     ],
 )
 def test_arange_start_dtype_inference(start, end, step, dtype):
+    if flag_gems.vendor_name == "enflame" and dtype is torch.int64 and not cfg.TO_CPU:
+        pytest.skip(
+            "enflame GCU native aten torch.arange with float bounds and "
+            "dtype=torch.int64 aborts rc=250 in torch_gcu; the CPU reference path passes"
+        )
     target_device = "cpu" if cfg.TO_CPU else flag_gems.device
     ref_out = torch.arange(start, end, step, dtype=dtype, device=target_device)
     res_out = flag_gems.arange_start(
