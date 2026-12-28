@@ -79,6 +79,45 @@ def test_max_propagates_nan(dtype):
 
 
 @pytest.mark.max
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_max_propagates_nan_multicluster(dtype):
+    # More than 131072 elements on Kunlunxin takes the 12-cluster partial +
+    # combine NaN payload path instead of the single-cluster kernel.
+    inp = torch.zeros((1 << 20) | 1, dtype=dtype, device=flag_gems.device)
+    inp[(1 << 20) - 1] = float("nan")
+
+    ref_out = utils.ref_max_nan(inp)
+    res_out = flag_gems.max(inp)
+
+    utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
+
+
+@pytest.mark.max
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="exercises the Kunlunxin raw payload M <= _RAW_MAX_ELEMS guard",
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_max_propagates_nan_raw_elem_guard(dtype, monkeypatch):
+    # Shrink the payload element guard so the > guard fallback branch runs
+    # without allocating a >2**31-element tensor.
+    module = sys.modules[flag_gems.max.__module__]
+    monkeypatch.setattr(module, "_RAW_MAX_ELEMS", 1024)
+
+    inp = torch.zeros(4097, dtype=dtype, device=flag_gems.device)
+    inp[1] = float("nan")
+    ref_out = utils.ref_max_nan(inp)
+    res_out = flag_gems.max(inp)
+    utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
+
+    plain = torch.zeros(4097, dtype=dtype, device=flag_gems.device)
+    plain[123] = 2.5
+    res_plain = flag_gems.max(plain)
+    ref_plain = torch.max(plain.cpu())
+    utils.gems_assert_equal(res_plain, ref_plain)
+
+
+@pytest.mark.max
 @pytest.mark.parametrize("shape", utils.REDUCTION_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_max_all_neg_inf(shape, dtype):
@@ -200,6 +239,40 @@ def test_max_dim_big_shape(shape, dim, keepdim, dtype):
 
     utils.gems_assert_equal(res_out_index, ref_out_index)
     utils.gems_assert_equal(res_out_value, ref_out_value)
+
+
+@pytest.mark.max_dim
+@pytest.mark.parametrize(
+    "shape, dim",
+    [
+        # M % BM == 0 with a non-power-of-two N (BN pads 100 to 128): the
+        # column load must be masked instead of reading past each row.
+        ((128, 100), 1),
+        # N > 4096 exceeds the single-tile BN cap and must not truncate the
+        # reduction to the first 4096 columns.
+        ((8, 4100), 1),
+    ],
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_max_dim_unaligned_columns(shape, dim, dtype, monkeypatch):
+    if flag_gems.vendor_name == "kunlunxin":
+        # Force the pure-Triton max_dim kernel/fallback so the column masking
+        # and >4096-column fallback are actually exercised (the raw payload
+        # handles these shapes in production).
+        module = sys.modules[flag_gems.max_dim.__module__]
+        monkeypatch.setattr(module, "_TLE_OK", False)
+
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    # Put the row maximum in the last column so an out-of-bounds row-end read
+    # or the BN=4096 column truncation cannot mask a wrong result.
+    inp[:, -1] = 7.0
+
+    ref_inp = inp.cpu()
+    ref_value, ref_index = torch.max(ref_inp, dim=dim)
+    res_value, res_index = flag_gems.max_dim(inp, dim=dim)
+
+    utils.gems_assert_equal(res_index, ref_index)
+    utils.gems_assert_equal(res_value, ref_value)
 
 
 # ---------------------------------------------------------------------------

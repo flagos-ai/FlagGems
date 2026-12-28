@@ -606,7 +606,10 @@ def max(inp):
     # reductions run in one cluster in a single launch; larger ones split across
     # all 12 clusters and combine 12 partials.
     nan_type_code = _NAN_TYPE_CODE.get(dtype)
-    if _NAN_PAYLOAD_OK and nan_type_code is not None and M > 0:
+    # The payload scalar M is a signed 32-bit int, so the fast path is only
+    # valid up to _RAW_MAX_ELEMS elements; larger tensors fall back to the
+    # generic reduction path below.
+    if _NAN_PAYLOAD_OK and nan_type_code is not None and M > 0 and M <= _RAW_MAX_ELEMS:
         esz = inp.element_size()
         with torch_device_fn.device(inp.device):
             if M <= _NAN_1C_MAX_ELEMS:
@@ -793,22 +796,29 @@ def max_dim(inp, dim=None, keepdim=False):
             raw = _raw_max_dim(inp, dim, keepdim)
         if raw is not None:
             return Max_out(values=raw[0], indices=raw[1])
-        BM = _triton_dim_bm(M)
-        BN = min(triton.next_power_of_2(N), 4096)
-        NEED_MASK = M % BM != 0
-        grid = (triton.cdiv(M, BM),)
-        with torch_device_fn.device(inp.device):
-            max_dim_triton_kernel[grid](
-                inp,
-                out_value,
-                out_index,
-                M,
-                N=N,
-                BN=BN,
-                BM=BM,
-                NEED_MASK=NEED_MASK,
-            )
-        return Max_out(values=out_value, indices=out_index)
+        # The single-tile kernel covers at most 4096 columns per row; wider
+        # rows fall through to the generic max_kernel below, which loops over
+        # the full N extent.
+        if N <= 4096:
+            BM = _triton_dim_bm(M)
+            BN = triton.next_power_of_2(N)
+            # The mask-free load is only safe when every tile row and column is
+            # in bounds; a non-power-of-two N pads to BN, so mask the columns
+            # too instead of reading BN - N elements past each row end.
+            NEED_MASK = (M % BM != 0) or (N != BN)
+            grid = (triton.cdiv(M, BM),)
+            with torch_device_fn.device(inp.device):
+                max_dim_triton_kernel[grid](
+                    inp,
+                    out_value,
+                    out_index,
+                    M,
+                    N=N,
+                    BN=BN,
+                    BM=BM,
+                    NEED_MASK=NEED_MASK,
+                )
+            return Max_out(values=out_value, indices=out_index)
 
     grid = lambda meta: (
         triton.cdiv(M, meta["BLOCK_M"]),
