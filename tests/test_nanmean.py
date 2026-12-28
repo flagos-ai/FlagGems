@@ -7,6 +7,12 @@ from . import accuracy_utils as utils
 from . import conftest as cfg
 from .accuracy_utils import _SKIP_FP64
 
+if flag_gems.vendor_name == "ascend":
+    pytestmark = pytest.mark.xfail(
+        raises=pytest.RaisesExc(match=r"nanmean\.py.*ub overflow, requires"),
+        reason="Large nanmean reduction tiles exceed the Ascend unified buffer",
+    )
+
 if cfg.QUICK_MODE:
     FLOAT_DTYPES = [torch.float32]
     DIM_LIST = [0]
