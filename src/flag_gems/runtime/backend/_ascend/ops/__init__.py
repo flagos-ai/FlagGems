@@ -359,7 +359,7 @@ from .index import index
 from .index_add import index_add, index_add_
 from .index_copy_ import index_copy, index_copy_
 from .index_fill import index_fill, index_fill_
-from .index_put import index_put, index_put_
+from .index_put import _index_put_impl_, index_put, index_put_
 from .index_reduce import index_reduce, index_reduce_, index_reduce_out
 from .index_select import index_select
 from .index_select_backward import index_select_backward
@@ -490,7 +490,7 @@ from .nonzero_static import nonzero_static, nonzero_static_out
 from .norm_except_dim import norm_except_dim
 from .norm_scalaropt_dim import norm_scalaropt_dim
 from .normal_functional import normal_functional
-from .not_equal import not_equal
+from .not_equal import not_equal, not_equal_scalar
 from .ones import ones
 from .ones_like import ones_like
 from .outer import outer
@@ -668,6 +668,7 @@ __all__ = [
     "_foreach_sub_List",
     "_functional_sym_constrain_range",
     "_functional_sym_constrain_range_for_size",
+    "_index_put_impl_",
     "_linalg_svd",
     "_nested_sum_backward",
     "_pad_enum",
@@ -1155,6 +1156,7 @@ __all__ = [
     "normal_functional",
     "normed_cumsum",
     "not_equal",
+    "not_equal_scalar",
     "ones",
     "ones_like",
     "outer",

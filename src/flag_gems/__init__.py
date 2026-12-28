@@ -3062,7 +3062,12 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("repeat_interleave.self_int", repeat_interleave_self_int),
-    ("repeat_interleave.self_Tensor", repeat_interleave_self_tensor),
+    (
+        "repeat_interleave.self_Tensor",
+        repeat_interleave_self_tensor,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("repeat_interleave.Tensor", repeat_interleave_tensor),
     ("replication_pad1d", replication_pad1d),
     ("replication_pad1d.out", replication_pad1d_out),
