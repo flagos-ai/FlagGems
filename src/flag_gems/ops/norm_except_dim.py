@@ -227,6 +227,12 @@ def norm_except_dim(v, pow=2, dim=0):
         acc = torch.zeros(out_shape, device=v.device, dtype=v.dtype)
         return acc.reshape(()) if full_norm else acc
 
+    if v.dtype == torch.float64:
+        if full_norm:
+            return torch.linalg.vector_norm(v, ord=pval)
+        reduce_dims = tuple(i for i in range(ndim) if i != d)
+        return torch.linalg.vector_norm(v, ord=pval, dim=reduce_dims, keepdim=True)
+
     split = False
     if d == 0:
         # pre == 1, contiguous inner blocks.
