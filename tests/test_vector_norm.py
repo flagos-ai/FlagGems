@@ -178,7 +178,7 @@ def test_accuracy_vectornorm_negative2(shape, dim, ord, keepdim, dtype):
     )
 
 
-# |x|^ord leaves the accumulator range long before the norm does (issue #13047): with
+# |x|^ord leaves the float32 range long before the norm does (issue #13047): with
 # ord 20 the forward overflowed for an input of 100 and the gradient was NaN.
 _LARGE_ORD_FORWARD_CASES = [
     ((8, 256), [1], 20.0, 100.0, False),
@@ -188,6 +188,15 @@ _LARGE_ORD_FORWARD_CASES = [
     ((8, 256), [1], 3.0, 1e-20, False),
     # Every partial sum of the whole-tensor reduction is finite; only their total is not.
     ((4096,), None, 20.0, 64.0, False),
+    # Above 128 even the largest power leaves the float32 range unless it is taken of
+    # |x| / max(|x|) itself: 2.0001 ** 200 is over the range and 0.50005 ** 200 under it.
+    ((8, 256), [1], 200.0, 2.0001, False),
+    ((8, 256), [1], 200.0, 0.50005, False),
+    ((8, 256), None, 200.0, 0.50005, False),
+    # 19200 entries make 75 blocks, not a power of two: the lanes past the last block must not
+    # decide the largest scale.
+    ((64, 300), None, 200.0, 0.5, False),
+    ((64, 300), None, 20.0, 0.01, False),
     ((32, 256), [1], 20.0, 1.0, True),
     ((2, 8192), [1], 20.0, 1e-10, True),
     ((2, 8192), None, 20.0, 1e-10, True),
@@ -217,8 +226,15 @@ def test_accuracy_vectornorm_large_ord(shape, dim, ord, value, ramped, dtype):
     ref_out = torch.linalg.vector_norm(ref_inp, ord, dim, True)
     res_out = flag_gems.vector_norm(inp, ord, dim, True)
     assert torch.isfinite(res_out).all()
+    # float64 inputs are reduced in float32, as before, so the float32 resolution applies.
+    rtol = None if dtype != torch.float64 else 1.3e-6
     utils.gems_assert_close(
-        res_out, ref_out, dtype, reduce_dim=_get_reduce_dim(shape, dim), atol=0
+        res_out,
+        ref_out,
+        dtype,
+        reduce_dim=_get_reduce_dim(shape, dim),
+        atol=0,
+        rtol=rtol,
     )
 
 
@@ -258,6 +274,50 @@ def test_accuracy_vectornorm_large_ord_grad(ord, scale, dim):
     # The gradient of the entries far below the maximum is below the float32 range.
     utils.gems_assert_close(
         res_grad, ref_grad, torch.float32, reduce_dim=1, atol=1e-6, rtol=1e-5
+    )
+
+
+# An entry far below the norm of its row: |x| / norm loses its significant bits below FLT_MIN,
+# and its (ord - 1)-th power is subnormal or zero long before, although the gradient is a normal
+# float32 once the upstream gradient is large enough. (ord, small entry, large entry, upstream)
+_SMALL_ENTRY_GRAD_CASES = [
+    (1.5, 1.3 * 2.0**-80, 2.0**60, 1.0),
+    (1.5, 1.3 * 2.0**-92, 2.0**60, 1.0),
+    (1.9, 1.3 * 2.0**-80, 2.0**60, 1.0),
+    (2.5, 1.3 * 2.0**-20, 2.0**50, 2.0**14),
+    (3.0, 1.3 * 2.0**-20, 2.0**50, 2.0**14),
+    (20.0, 2.0**20, 2.0**30, 2.0**70),
+    # The power of the quotient is subnormal here and rounds to zero one binade further down.
+    (20.0, 2.0**-6.79, 1.0, 2.0**10),
+]
+
+
+@pytest.mark.vector_norm
+@pytest.mark.linalg_vector_norm
+@pytest.mark.parametrize("ord,small,large,upstream", _SMALL_ENTRY_GRAD_CASES)
+def test_accuracy_vectornorm_large_ord_grad_small_entry(ord, small, large, upstream):
+    inp = torch.tensor(
+        [[small, large], [large, small], [1.0, -2.0], [-small, 2.0 * small]],
+        dtype=torch.float32,
+        device=flag_gems.device,
+    )
+    grad = torch.tensor([upstream, 0.75, 1.0, upstream], device=flag_gems.device)
+    ref_inp = inp.cpu().to(torch.float64).requires_grad_(True)
+    ref_grad = torch.autograd.grad(
+        torch.linalg.vector_norm(ref_inp, ord, [1]),
+        ref_inp,
+        grad.cpu().to(torch.float64),
+    )[0]
+    inp.requires_grad_(True)
+    res_grad = torch.autograd.grad(flag_gems.vector_norm(inp, ord, [1]), inp, grad)[0]
+    assert torch.isfinite(res_grad).all()
+    normal = ref_grad.abs() >= torch.finfo(torch.float32).tiny
+    utils.gems_assert_close(
+        res_grad.cpu()[normal].double() / ref_grad[normal],
+        torch.ones_like(ref_grad[normal]),
+        torch.float64,
+        reduce_dim=1,
+        atol=1e-5,
     )
 
 
