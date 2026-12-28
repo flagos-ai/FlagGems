@@ -2828,7 +2828,7 @@ def _seg_consts(plw, W, Wo):
 
 
 def _pad_circular(x: torch.Tensor, pad):
-    logger.debug("GEMS_ENFLAME _PAD_CIRCULAR")
+    logger.debug("GEMS_ENFLAME_GCU400 _PAD_CIRCULAR")
 
     ndim = x.dim()
     if len(pad) % 2 != 0:

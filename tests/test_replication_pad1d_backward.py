@@ -51,39 +51,80 @@ REPLICATION_PAD1D_BACKWARD_DTYPES = utils.ALL_FLOAT_DTYPES + [
 ]
 
 
+def _cpu_pad_supports_complex64():
+    """Whether the CPU reference can pad a complex64 tensor (PadImpl)."""
+    try:
+        torch.ops.aten.replication_pad1d(
+            torch.zeros(1, 1, 2, dtype=torch.complex64), (1, 1)
+        )
+    except RuntimeError:
+        return False
+    return True
+
+
+_CPU_PAD_COMPLEX64 = _cpu_pad_supports_complex64()
+
+
 @pytest.mark.replication_pad1d_backward
 @pytest.mark.parametrize("shape", REPLICATION_PAD1D_BACKWARD_SHAPES)
 @pytest.mark.parametrize("padding", REPLICATION_PAD1D_BACKWARD_PADDING)
-@pytest.mark.parametrize("dtype", REPLICATION_PAD1D_BACKWARD_DTYPES)
-def test_replication_pad1d_backward(shape, padding, dtype):
-    use_cpu_reference = flag_gems.vendor_name == "mthreads" and dtype == torch.complex64
-    use_synthetic_grad = flag_gems.vendor_name == "enflame" and dtype.is_complex
-    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = inp.cpu() if use_cpu_reference else utils.to_reference(inp)
-
-    if use_synthetic_grad:
-        # The torch_gcu aten forward pass (topsatenReplicationPad1d) on complex
-        # inputs aborts the process (TOPSATEN_STATUS_NOT_SUPPORT is fatal), so
-        # it cannot build grad_output. The padded width depends only on padding;
-        # construct the all-ones gradient directly and keep the same assertions.
-        padded_out = torch.ones(
-            (*shape[:-1], shape[-1] + padding[0] + padding[1]),
-            dtype=dtype,
-            device=inp.device,
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        (
+            pytest.param(
+                dtype,
+                marks=pytest.mark.xfail(
+                    flag_gems.vendor_name == "iluvatar",
+                    raises=AssertionError,
+                    strict=True,
+                    reason="Iluvatar Complex128 replication_pad1d_backward returns zero gradients",
+                ),
+            )
+            if dtype == torch.complex128
+            else dtype
         )
+        for dtype in REPLICATION_PAD1D_BACKWARD_DTYPES
+    ],
+)
+def test_replication_pad1d_backward(shape, padding, dtype):
+    if (
+        flag_gems.vendor_name == "ascend"
+        and not utils.TO_CPU
+        and dtype == torch.bfloat16
+        and any(p < 0 for p in padding)
+    ):
+        pytest.skip("Ascend native BF16 negative-padding backward fails in PadV3Grad")
+    if dtype.is_complex and flag_gems.vendor_name == "ascend":
+        pytest.skip("Ascend randn does not support complex input construction")
+    use_cpu_reference = flag_gems.vendor_name == "mthreads" and dtype == torch.complex64
+    if use_cpu_reference and not _CPU_PAD_COMPLEX64:
+        pytest.skip("CPU reference cannot pad ComplexFloat (PadImpl not implemented)")
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    if flag_gems.vendor_name == "iluvatar" and dtype == torch.complex128:
+        # Only the gradient's geometry depends on the forward call.
+        grad_shape = (*inp.shape[:-1], inp.shape[-1] + sum(padding))
+        grad_output = torch.ones(grad_shape, dtype=dtype, device=inp.device)
+        ref_inp, ref_grad = inp.cpu(), grad_output.cpu()
+    elif flag_gems.vendor_name == "mthreads" and dtype == torch.complex64:
+        ref_inp = inp.cpu()
+        padded_out = torch.ops.aten.replication_pad1d(ref_inp, padding)
+        grad_output = torch.ones_like(padded_out, device=inp.device)
+        ref_grad = grad_output.cpu()
     else:
-        pad_input = ref_inp if use_cpu_reference else inp
-        padded_out = torch.ops.aten.replication_pad1d(pad_input, padding)
-    grad_output = torch.ones_like(padded_out, device=inp.device)
-    ref_grad = (
-        grad_output.cpu() if use_cpu_reference else utils.to_reference(grad_output)
-    )
+        ref_inp = utils.to_reference(inp)
+        # The backward input shape is known without running a forward kernel.
+        # Ascend forward with negative padding can poison this process even
+        # though its backward API supports the same padding.
+        grad_shape = (*shape[:-1], shape[-1] + sum(padding))
+        grad_output = torch.ones(grad_shape, dtype=dtype, device=inp.device)
+        ref_grad = utils.to_reference(grad_output)
 
     ref_out = torch.ops.aten.replication_pad1d_backward(ref_grad, ref_inp, padding)
     res_out = flag_gems.replication_pad1d_backward(grad_output, inp, padding)
 
-    if use_cpu_reference:
-        assert res_out.device == inp.device
+    assert res_out.device == inp.device
+    assert res_out.dtype == inp.dtype
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
@@ -95,11 +136,15 @@ def test_replication_pad1d_backward_grad_output_dtype_mismatch():
     promoting, and its output takes the *input's* options, so silently following
     grad_output would hand back a differently-typed gradient.
     """
-    if flag_gems.vendor_name == "kunlunxin" and not utils.fp64_is_supported:
+    if (
+        flag_gems.vendor_name in ("kunlunxin", "mthreads")
+        and not utils.fp64_is_supported
+    ):
         pytest.skip("float64 is not supported by this device")
     inp = torch.randn(2, 3, 8, dtype=torch.float64, device=flag_gems.device)
     padded = torch.ops.aten.replication_pad1d(inp, (1, 1))
     bad_grad = torch.ones_like(padded, dtype=torch.float32)
+    # Native backends use different messages for the same dtype rejection.
     with pytest.raises(RuntimeError):
         flag_gems.replication_pad1d_backward(bad_grad, inp, (1, 1))
 
@@ -112,7 +157,7 @@ def test_replication_pad1d_backward_grad_input_takes_input_options(dtype):
     """grad_input has the input's dtype and device, matching at::empty_like(self)."""
     if (
         dtype == torch.float64
-        and flag_gems.vendor_name == "kunlunxin"
+        and flag_gems.vendor_name in ("kunlunxin", "mthreads")
         and not utils.fp64_is_supported
     ):
         pytest.skip("float64 is not supported by this device")

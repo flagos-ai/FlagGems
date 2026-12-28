@@ -158,8 +158,19 @@ def special_gammainc(a: torch.Tensor, x: torch.Tensor, *, out: torch.Tensor = No
             f"gammainc: second input tensor must be on {flag_gems.device} device"
         )
 
+    # The elementwise kernel needs both operands at the output shape; the
+    # generic implementation gets this from pointwise_dynamic.  Broadcast here
+    # and materialise through the contiguous() call inside _launch_gammainc.
+    out_shape = torch.broadcast_shapes(a.shape, x.shape)
+    a_b = a.expand(out_shape)
+    x_b = x.expand(out_shape)
     if out is None:
-        out = torch.empty_like(a)
+        out = torch.empty_like(a_b)
+    elif out.shape != out_shape:
+        raise RuntimeError(
+            f"gammainc: out shape {tuple(out.shape)} does not match the "
+            f"broadcast shape {tuple(out_shape)}"
+        )
 
-    _launch_gammainc(out, a, x)
+    _launch_gammainc(out, a_b, x_b)
     return out

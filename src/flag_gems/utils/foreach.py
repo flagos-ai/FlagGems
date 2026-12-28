@@ -43,6 +43,7 @@ except ImportError:  # older triton / flagtree builds without knobs
     knobs = None
 
 from flag_gems.runtime import device as _runtime_device
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
@@ -279,6 +280,14 @@ def _pick_block(
 
 _PACK_DTYPES = frozenset((torch.float16, torch.bfloat16))
 
+# A packed word is split by bitcasting a 16-bit value, which the XPU lowering
+# cannot carry for bf16 (``TritonXPUDtypeConvert`` fails with "Cannot bitcast
+# data-type of size 16 to data-type of size 32").  The four-wide kernels are
+# selected from ``_PACK_MIN_ELEMS`` upward, so bf16 must also be rejected here,
+# at the selection predicate, and not only in the in-kernel ``_PACK_BF16``
+# gate that the element-indexed kernels use.
+_PACK_BF16_OK = _runtime_device.vendor_name != "kunlunxin"
+
 # Below this element count the acceptance latency is host-bound, so the guard
 # below (one Python ``reduce`` over the metadata values, ~1.2us at this list
 # size) would show up as a regression rather than being hidden behind the
@@ -325,6 +334,8 @@ def _pack_ok(
     for dt in dtypes:
         if dt not in _PACK_DTYPES:
             return False
+        if dt is torch.bfloat16 and not _PACK_BF16_OK:
+            return False
     return not (reduce(or_, values, 0) & 7)
 
 
@@ -335,7 +346,7 @@ def _pack_ok(
 
 # Four-wide 16-bit access decodes bf16 words with ``tt.bitcast``; backends
 # whose lowering cannot carry a 16-bit bitcast keep the element-indexed body.
-_PACK_BF16 = tl.constexpr(_runtime_device.vendor_name != "kunlunxin")
+_PACK_BF16 = tl.constexpr(_PACK_BF16_OK)
 
 # A by-value scalar is cast inside the kernel with ``.to(S_DT)``, which for a
 # bf16 output is ``arith.truncf ... : f64 to bf16``.  Only the CUDA backend
@@ -344,6 +355,20 @@ _PACK_BF16 = tl.constexpr(_runtime_device.vendor_name != "kunlunxin")
 # double.  Measured on C550 / MTT-S5000 / BW1000 -- bf16 only, the same casts
 # to fp16 and fp32 lower fine, so bf16 keeps the device-array route.
 _BF16_SCALAR_BY_VALUE = _runtime_device.vendor_name == "nvidia"
+
+# Ascend cannot link the FP64-to-FP16/FP32 casts (__truncdfhf2/__truncdfsf2).
+# Use the existing typed scalar array for these dtypes, preserving the same
+# host rounding. Other backends keep their verified by-value routes.
+_FP64_NARROW_SCALAR_BY_VALUE = _runtime_device.vendor_name != "ascend"
+
+
+def _scalar_by_value_supported(dtype):
+    if dtype is torch.bfloat16:
+        return _BF16_SCALAR_BY_VALUE
+    if dtype in (torch.float16, torch.float32):
+        return _FP64_NARROW_SCALAR_BY_VALUE
+    return True
+
 
 # ``fast_logf`` / ``fast_log2f`` / ``fast_log10f`` / ``fast_sinf`` / ``fast_cosf``
 # / ``fast_tanf`` / ``fast_expf`` are CUDA libdevice entry points.  HIP does not
@@ -366,14 +391,28 @@ def _unpack4(v, DT: tl.constexpr):
     )
 
 
+_ASCEND_PACK_SIGNED_LANE = tl.constexpr(_runtime_device.vendor_name == "ascend")
+
+
+@triton.jit
+def _pack_lane16(v):
+    # Ascend can sign-extend the widened 16-bit bitcast even when the source
+    # is declared unsigned. Clear every bit above the original lane explicitly
+    # (as in the existing Ascend masked-scatter packing), before combining
+    # adjacent lanes. Other backends retain their original widening.
+    if _ASCEND_PACK_SIGNED_LANE:
+        return v.to(tl.int16, bitcast=True).to(tl.int64) & 0xFFFF
+    return v.to(tl.uint16, bitcast=True).to(tl.int64)
+
+
 @triton.jit
 def _pack4(a, b, c, d):
     """Inverse of :func:`_unpack4`; the four values must be 16 bits wide."""
     return (
-        a.to(tl.uint16, bitcast=True).to(tl.int64)
-        | (b.to(tl.uint16, bitcast=True).to(tl.int64) << 16)
-        | (c.to(tl.uint16, bitcast=True).to(tl.int64) << 32)
-        | (d.to(tl.uint16, bitcast=True).to(tl.int64) << 48)
+        _pack_lane16(a)
+        | (_pack_lane16(b) << 16)
+        | (_pack_lane16(c) << 32)
+        | (_pack_lane16(d) << 48)
     )
 
 
@@ -587,10 +626,10 @@ def _binary_unpack4(v, DT: tl.constexpr):
 def _binary_pack4(a, b, c, d):
     """Inverse of :func:`_binary_unpack4`; the four values are 16 bits wide."""
     return (
-        a.to(tl.uint16, bitcast=True).to(tl.int64)
-        | (b.to(tl.uint16, bitcast=True).to(tl.int64) << 16)
-        | (c.to(tl.uint16, bitcast=True).to(tl.int64) << 32)
-        | (d.to(tl.uint16, bitcast=True).to(tl.int64) << 48)
+        _pack_lane16(a)
+        | (_pack_lane16(b) << 16)
+        | (_pack_lane16(c) << 32)
+        | (_pack_lane16(d) << 48)
     )
 
 
@@ -606,9 +645,10 @@ def _binary_wide_body(
     ALPHA: tl.constexpr,
     B_SCALAR: tl.constexpr,
     BLOCK: tl.constexpr,
+    tile,
 ):
     """Four 16-bit elements per lane; same semantics as the narrow body."""
-    offset = tl.program_id(1) * (BLOCK // 4)
+    offset = tile * (BLOCK // 4)
 
     a_ptr = tl.load(meta_ptr + t).to(tl.pointer_type(tl.int64))
     b_raw = tl.load(meta_ptr + NT + t)
@@ -638,6 +678,20 @@ def _binary_wide_body(
     tl.store(out_ptr + idx, _binary_pack4(r0, r1, r2, r3), mask=mask)
 
 
+# Ascend's Triton-to-Linalg lowering cannot reinterpret an i1 pointer loaded
+# from integer metadata as an i8 pointer. Use the bool storage's native byte
+# representation, as the existing Ascend pointwise/foreach providers do.
+_ASCEND_BOOL_BYTE_STORAGE = tl.constexpr(_runtime_device.vendor_name == "ascend")
+
+
+@triton.jit
+def _binary_storage_pointer(raw, DT: tl.constexpr):
+    if _ASCEND_BOOL_BYTE_STORAGE and DT == tl.int1:
+        return raw.to(tl.pointer_type(tl.uint8))
+    else:
+        return raw.to(tl.pointer_type(DT))
+
+
 @triton.jit
 def _binary_narrow_body(
     a_raw,
@@ -651,27 +705,96 @@ def _binary_narrow_body(
     ALPHA: tl.constexpr,
     B_SCALAR: tl.constexpr,
     BLOCK: tl.constexpr,
+    tile,
 ):
     """The element-indexed body: one operand element per lane.
 
     The metadata is passed in already loaded: re-reading it here would leave two
     identical loads in the two arms of the caller's alignment branch.
     """
-    offset = tl.program_id(1) * BLOCK
+    offset = tile * BLOCK
 
-    a_ptr = a_raw.to(tl.pointer_type(A_DT))
-    b_ptr = b_raw.to(tl.pointer_type(B_DT))
-    out_ptr = out_raw.to(tl.pointer_type(OUT_DT))
+    a_ptr = _binary_storage_pointer(a_raw, A_DT)
+    b_ptr = _binary_storage_pointer(b_raw, B_DT)
+    out_ptr = _binary_storage_pointer(out_raw, OUT_DT)
 
     idx = offset + tl.arange(0, BLOCK)
     mask = idx < n_elements
-    a = tl.load(a_ptr + idx, mask=mask, other=0)
+    # Restore the logical dtype before promotion or alpha scaling. In
+    # particular, bool arithmetic must still reach the original int1 math.
+    a = tl.load(a_ptr + idx, mask=mask, other=0).to(A_DT)
     if B_SCALAR:
-        b = tl.load(b_ptr)
+        b = tl.load(b_ptr).to(B_DT)
     else:
-        b = tl.load(b_ptr + idx, mask=mask, other=0)
+        b = tl.load(b_ptr + idx, mask=mask, other=0).to(B_DT)
     b = (b * ALPHA).to(OUT_DT) if ALPHA != 1 else b.to(OUT_DT)
-    tl.store(out_ptr + idx, fn(a.to(OUT_DT), b).to(OUT_DT), mask=mask)
+    result = fn(a.to(OUT_DT), b).to(OUT_DT)
+    if _ASCEND_BOOL_BYTE_STORAGE and OUT_DT == tl.int1:
+        result = result.to(tl.uint8)
+    tl.store(out_ptr + idx, result, mask=mask)
+
+
+@triton.jit
+def _binary_dispatch_tile(
+    meta_ptr,
+    t,
+    a_raw,
+    b_raw,
+    out_raw,
+    n_elements,
+    fn: tl.constexpr,
+    NT: tl.constexpr,
+    A_DT: tl.constexpr,
+    B_DT: tl.constexpr,
+    OUT_DT: tl.constexpr,
+    ALPHA: tl.constexpr,
+    B_SCALAR: tl.constexpr,
+    BLOCK: tl.constexpr,
+    tile,
+):
+    # Bit-splitting a word is only well defined when all three dtypes are 16
+    # bits wide; for anything else this folds to the narrow body at compile time.
+    IS16: tl.constexpr = (
+        (A_DT.primitive_bitwidth == 16)
+        & (B_DT.primitive_bitwidth == 16)
+        & (OUT_DT.primitive_bitwidth == 16)
+        & (_PACK_BF16 or A_DT != tl.bfloat16)
+    )
+    if IS16:
+        if (((a_raw | b_raw | out_raw) & 7) == 0) & ((n_elements & 3) == 0):
+            _binary_wide_body(
+                meta_ptr, t, fn, NT, A_DT, B_DT, OUT_DT, ALPHA, B_SCALAR, BLOCK, tile
+            )
+        else:
+            _binary_narrow_body(
+                a_raw,
+                b_raw,
+                out_raw,
+                n_elements,
+                fn,
+                A_DT,
+                B_DT,
+                OUT_DT,
+                ALPHA,
+                B_SCALAR,
+                BLOCK,
+                tile,
+            )
+    else:
+        _binary_narrow_body(
+            a_raw,
+            b_raw,
+            out_raw,
+            n_elements,
+            fn,
+            A_DT,
+            B_DT,
+            OUT_DT,
+            ALPHA,
+            B_SCALAR,
+            BLOCK,
+            tile,
+        )
 
 
 @triton.jit
@@ -704,8 +827,8 @@ def foreach_binary_kernel(
     match up the wrong elements, so both sides are staged to dense form by the
     caller before they reach here.
 
-    ``B_SCALAR`` is the ``.Tensor`` broadcast case: the second operand holds a
-    single element, so it is loaded once per program and splatted by the
+    ``B_SCALAR`` handles a shared ``.Tensor`` or a list of scalar tensors.
+    Each scalar is loaded once per program and splatted by the
     element-wise function instead of being materialised into a full-size copy
     on the host.  Reading it here is a uniform device load; reading it back on
     the host with ``.item()`` would synchronise and drain every queued launch.
@@ -732,47 +855,63 @@ def foreach_binary_kernel(
     out_raw = tl.load(meta_ptr + 2 * NT + t)
     n_elements = tl.load(meta_ptr + 3 * NT + t)
 
-    # Bit-splitting a word is only well defined when all three dtypes are 16
-    # bits wide; for anything else this folds to the narrow body at compile time.
-    IS16: tl.constexpr = (
-        (A_DT.primitive_bitwidth == 16)
-        & (B_DT.primitive_bitwidth == 16)
-        & (OUT_DT.primitive_bitwidth == 16)
-        & (_PACK_BF16 or A_DT != tl.bfloat16)
+    _binary_dispatch_tile(
+        meta_ptr,
+        t,
+        a_raw,
+        b_raw,
+        out_raw,
+        n_elements,
+        fn,
+        NT,
+        A_DT,
+        B_DT,
+        OUT_DT,
+        ALPHA,
+        B_SCALAR,
+        BLOCK,
+        tl.program_id(1),
     )
-    if IS16:
-        if (((a_raw | b_raw | out_raw) & 7) == 0) & ((n_elements & 3) == 0):
-            _binary_wide_body(
-                meta_ptr, t, fn, NT, A_DT, B_DT, OUT_DT, ALPHA, B_SCALAR, BLOCK
-            )
-        else:
-            _binary_narrow_body(
+
+
+@triton.jit
+def foreach_binary_bounded_kernel(
+    meta_ptr,
+    fn: tl.constexpr,
+    NT: tl.constexpr,
+    A_DT: tl.constexpr,
+    B_DT: tl.constexpr,
+    OUT_DT: tl.constexpr,
+    ALPHA: tl.constexpr,
+    B_SCALAR: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Resource-limited binary specializations retain the same tile math."""
+    for t in range(tl.program_id(0), NT, tl.num_programs(0)):
+        a_raw = tl.load(meta_ptr + t)
+        b_raw = tl.load(meta_ptr + NT + t)
+        out_raw = tl.load(meta_ptr + 2 * NT + t)
+        n_elements = tl.load(meta_ptr + 3 * NT + t)
+        for tile in range(
+            tl.program_id(1), tl.cdiv(n_elements, BLOCK), tl.num_programs(1)
+        ):
+            _binary_dispatch_tile(
+                meta_ptr,
+                t,
                 a_raw,
                 b_raw,
                 out_raw,
                 n_elements,
                 fn,
+                NT,
                 A_DT,
                 B_DT,
                 OUT_DT,
                 ALPHA,
                 B_SCALAR,
                 BLOCK,
+                tile.to(tl.int64),
             )
-    else:
-        _binary_narrow_body(
-            a_raw,
-            b_raw,
-            out_raw,
-            n_elements,
-            fn,
-            A_DT,
-            B_DT,
-            OUT_DT,
-            ALPHA,
-            B_SCALAR,
-            BLOCK,
-        )
 
 
 @triton.jit
@@ -846,17 +985,18 @@ def _binary_scalar_narrow_body(
     ALPHA: tl.constexpr,
     SCALAR_BY_VALUE: tl.constexpr,
     BLOCK: tl.constexpr,
+    t,
+    tile,
 ):
     """The element-indexed body: one operand element per lane.
 
     The metadata is passed in already loaded: re-reading it here would leave two
     identical loads in the two arms of the caller's alignment branch.
     """
-    t = tl.program_id(0)
-    offset = tl.program_id(1) * BLOCK
+    offset = tile * BLOCK
 
-    a_ptr = a_raw.to(tl.pointer_type(A_DT))
-    out_ptr = out_raw.to(tl.pointer_type(OUT_DT))
+    a_ptr = _binary_storage_pointer(a_raw, A_DT)
+    out_ptr = _binary_storage_pointer(out_raw, OUT_DT)
     if SCALAR_BY_VALUE:
         s = scalar_value.to(S_DT)
     else:
@@ -866,8 +1006,91 @@ def _binary_scalar_narrow_body(
 
     idx = offset + tl.arange(0, BLOCK)
     mask = idx < n_elements
-    a = tl.load(a_ptr + idx, mask=mask, other=0)
-    tl.store(out_ptr + idx, fn(a.to(OUT_DT), s.to(OUT_DT)).to(OUT_DT), mask=mask)
+    a = tl.load(a_ptr + idx, mask=mask, other=0).to(A_DT)
+    result = fn(a.to(OUT_DT), s.to(OUT_DT)).to(OUT_DT)
+    if _ASCEND_BOOL_BYTE_STORAGE and OUT_DT == tl.int1:
+        result = result.to(tl.uint8)
+    tl.store(out_ptr + idx, result, mask=mask)
+
+
+@triton.jit
+def _binary_scalar_dispatch_tile(
+    meta_ptr,
+    t,
+    a_raw,
+    out_raw,
+    n_elements,
+    scalar_ptr,
+    scalar_value: tl.float64,
+    fn: tl.constexpr,
+    NT: tl.constexpr,
+    A_DT: tl.constexpr,
+    OUT_DT: tl.constexpr,
+    S_DT: tl.constexpr,
+    ALPHA: tl.constexpr,
+    SCALAR_BY_VALUE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    tile,
+):
+    # Packing a word only round-trips when both the operand and the result are
+    # 16 bits wide; for anything else this folds to the narrow body at compile
+    # time.
+    IS16: tl.constexpr = (
+        (A_DT.primitive_bitwidth == 16)
+        & (OUT_DT.primitive_bitwidth == 16)
+        & (_PACK_BF16 or A_DT != tl.bfloat16)
+    )
+    if IS16:
+        if (((a_raw | out_raw) & 7) == 0) & ((n_elements & 3) == 0):
+            _binary_scalar_wide_body(
+                meta_ptr,
+                scalar_ptr,
+                scalar_value,
+                fn,
+                NT,
+                A_DT,
+                OUT_DT,
+                S_DT,
+                ALPHA,
+                SCALAR_BY_VALUE,
+                BLOCK,
+                t,
+                tile,
+            )
+        else:
+            _binary_scalar_narrow_body(
+                a_raw,
+                out_raw,
+                n_elements,
+                scalar_ptr,
+                scalar_value,
+                fn,
+                A_DT,
+                OUT_DT,
+                S_DT,
+                ALPHA,
+                SCALAR_BY_VALUE,
+                BLOCK,
+                t,
+                tile,
+            )
+    else:
+        _binary_scalar_narrow_body(
+            a_raw,
+            out_raw,
+            n_elements,
+            scalar_ptr,
+            scalar_value,
+            fn,
+            A_DT,
+            OUT_DT,
+            S_DT,
+            ALPHA,
+            SCALAR_BY_VALUE,
+            BLOCK,
+            t,
+            tile,
+        )
 
 
 @triton.jit
@@ -918,63 +1141,28 @@ def foreach_binary_scalar_kernel(
     out_raw = tl.load(meta_ptr + NT + t)
     n_elements = tl.load(meta_ptr + 2 * NT + t)
 
-    # Packing a word only round-trips when both the operand and the result are
-    # 16 bits wide; for anything else this folds to the narrow body at compile
-    # time.
-    IS16: tl.constexpr = (
-        (A_DT.primitive_bitwidth == 16)
-        & (OUT_DT.primitive_bitwidth == 16)
-        & (_PACK_BF16 or A_DT != tl.bfloat16)
+    _binary_scalar_dispatch_tile(
+        meta_ptr,
+        t,
+        a_raw,
+        out_raw,
+        n_elements,
+        scalar_ptr,
+        scalar_value,
+        fn,
+        NT,
+        A_DT,
+        OUT_DT,
+        S_DT,
+        ALPHA,
+        SCALAR_BY_VALUE,
+        BLOCK,
+        tl.program_id(1),
     )
-    if IS16:
-        if (((a_raw | out_raw) & 7) == 0) & ((n_elements & 3) == 0):
-            foreach_binary_scalar_kernel_p4(
-                meta_ptr,
-                scalar_ptr,
-                scalar_value,
-                fn,
-                NT,
-                A_DT,
-                OUT_DT,
-                S_DT,
-                ALPHA,
-                SCALAR_BY_VALUE,
-                BLOCK,
-            )
-        else:
-            _binary_scalar_narrow_body(
-                a_raw,
-                out_raw,
-                n_elements,
-                scalar_ptr,
-                scalar_value,
-                fn,
-                A_DT,
-                OUT_DT,
-                S_DT,
-                ALPHA,
-                SCALAR_BY_VALUE,
-                BLOCK,
-            )
-    else:
-        _binary_scalar_narrow_body(
-            a_raw,
-            out_raw,
-            n_elements,
-            scalar_ptr,
-            scalar_value,
-            fn,
-            A_DT,
-            OUT_DT,
-            S_DT,
-            ALPHA,
-            SCALAR_BY_VALUE,
-            BLOCK,
-        )
 
 
 @triton.jit
-def foreach_binary_scalar_kernel_p4(
+def foreach_binary_scalar_bounded_kernel(
     meta_ptr,
     scalar_ptr,
     scalar_value: tl.float64,
@@ -987,9 +1175,52 @@ def foreach_binary_scalar_kernel_p4(
     SCALAR_BY_VALUE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
+    """Resource-limited scalar specializations retain the same tile math."""
+    for t in range(tl.program_id(0), NT, tl.num_programs(0)):
+        a_raw = tl.load(meta_ptr + t)
+        out_raw = tl.load(meta_ptr + NT + t)
+        n_elements = tl.load(meta_ptr + 2 * NT + t)
+        for tile in range(
+            tl.program_id(1), tl.cdiv(n_elements, BLOCK), tl.num_programs(1)
+        ):
+            _binary_scalar_dispatch_tile(
+                meta_ptr,
+                t,
+                a_raw,
+                out_raw,
+                n_elements,
+                scalar_ptr,
+                scalar_value,
+                fn,
+                NT,
+                A_DT,
+                OUT_DT,
+                S_DT,
+                ALPHA,
+                SCALAR_BY_VALUE,
+                BLOCK,
+                tile.to(tl.int64),
+            )
+
+
+@triton.jit
+def _binary_scalar_wide_body(
+    meta_ptr,
+    scalar_ptr,
+    scalar_value: tl.float64,
+    fn: tl.constexpr,
+    NT: tl.constexpr,
+    A_DT: tl.constexpr,
+    OUT_DT: tl.constexpr,
+    S_DT: tl.constexpr,
+    ALPHA: tl.constexpr,
+    SCALAR_BY_VALUE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    t,
+    tile,
+):
     """Four 16-bit elements per lane; :func:`foreach_binary_scalar_kernel` semantics."""
-    t = tl.program_id(0)
-    offset = tl.program_id(1) * (BLOCK // 4)
+    offset = tile * (BLOCK // 4)
 
     a_ptr = tl.load(meta_ptr + t).to(tl.pointer_type(tl.int64))
     out_ptr = tl.load(meta_ptr + NT + t).to(tl.pointer_type(tl.int64))
@@ -1013,6 +1244,38 @@ def foreach_binary_scalar_kernel_p4(
             fn(a3.to(OUT_DT), s.to(OUT_DT)).to(OUT_DT),
         ),
         mask=mask,
+    )
+
+
+@triton.jit
+def foreach_binary_scalar_kernel_p4(
+    meta_ptr,
+    scalar_ptr,
+    scalar_value: tl.float64,
+    fn: tl.constexpr,
+    NT: tl.constexpr,
+    A_DT: tl.constexpr,
+    OUT_DT: tl.constexpr,
+    S_DT: tl.constexpr,
+    ALPHA: tl.constexpr,
+    SCALAR_BY_VALUE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Four 16-bit elements per lane; :func:`foreach_binary_scalar_kernel` semantics."""
+    _binary_scalar_wide_body(
+        meta_ptr,
+        scalar_ptr,
+        scalar_value,
+        fn,
+        NT,
+        A_DT,
+        OUT_DT,
+        S_DT,
+        ALPHA,
+        SCALAR_BY_VALUE,
+        BLOCK,
+        tl.program_id(0),
+        tl.program_id(1),
     )
 
 
@@ -1908,6 +2171,17 @@ def _dense(t: torch.Tensor) -> torch.Tensor:
     return t.contiguous()
 
 
+def _broadcast_operands(a, *others, inplace):
+    """Expand a single list entry before staging it for flat indexing."""
+    expanded = torch.broadcast_tensors(a, *others)
+    if inplace and expanded[0].shape != a.shape:
+        raise RuntimeError(
+            f"output with shape {list(a.shape)} doesn't match the broadcast shape "
+            f"{list(expanded[0].shape)}"
+        )
+    return expanded
+
+
 def _check_same_length(a: Sequence[torch.Tensor], b: Sequence[Any], what: str) -> None:
     if len(a) != len(b):
         raise RuntimeError(
@@ -1963,8 +2237,10 @@ def _promote_dtypes(
     if out is None:
         out = torch.result_type(_promotion_probe(a), _promotion_probe(b))
         if c is not None:
+            # Two scalar inputs still form a weak scalar against a tensor.
+            shape = () if a.ndim == b.ndim == 0 else (0,)
             out = torch.result_type(
-                torch.empty(0, dtype=out, device="meta"), _promotion_probe(c)
+                torch.empty(shape, dtype=out, device="meta"), _promotion_probe(c)
             )
         _PROMOTION_CACHE[key] = out
     return out
@@ -2019,7 +2295,60 @@ def _common_scalar(vals: Sequence[Any]) -> Optional[Any]:
     return first if count(first) == len(vals) else None
 
 
-def _meta_from_values(values: List[int], device: Any) -> torch.Tensor:
+# ---------------------------------------------------------------------------
+# CUDA graph capture lifetime
+# ---------------------------------------------------------------------------
+# A graph records a buffer's address, not a Python reference: a metadata table
+# read by a captured kernel must outlive the evictable memo, and the host
+# staging buffer of a recorded H2D must stay alive too.  While capturing, memo
+# hits are promoted into ``_CAPTURE_META``, and misses are built on the
+# capturing stream (graph private pool), kept out of the memo, and retained
+# with their staging buffer.
+_CAPTURE_META: List[torch.Tensor] = []
+_CAPTURE_META_IDS: set = set()
+_CAPTURE_HOST: List[torch.Tensor] = []
+_CAPTURE_CHECK: Any = None
+
+
+def _capture_active() -> bool:
+    """Whether the current stream is capturing, without assuming CUDA."""
+    global _CAPTURE_CHECK
+    check = _CAPTURE_CHECK
+    if check is None:
+        # The MUSA stream has its own capture state. A CUDA query can
+        # return False (or be unsupported) while MUSA is recording launches.
+        provider = (
+            torch_device_fn if _runtime_device.vendor_name == "mthreads" else torch.cuda
+        )
+        check = getattr(provider, "is_current_stream_capturing", None)
+        _CAPTURE_CHECK = check if check is not None else False
+        if check is None:
+            return False
+    elif check is False:
+        return False
+    try:
+        return check()
+    except Exception:
+        if _runtime_device.vendor_name == "mthreads":
+            # A failed MUSA capture-state probe is not evidence that the
+            # stream is outside capture. Do not launch with unretained metadata.
+            raise
+        # A build without CUDA graph support: stop asking.
+        _CAPTURE_CHECK = False
+        return False
+
+
+def _retain_capture_meta(meta: torch.Tensor) -> None:
+    """Retain a capture-time metadata buffer for graph replay."""
+    ident = id(meta)
+    if ident not in _CAPTURE_META_IDS:
+        _CAPTURE_META_IDS.add(ident)
+        _CAPTURE_META.append(meta)
+
+
+def _meta_from_values(
+    values: List[int], device: Any, keep_host: bool = False
+) -> torch.Tensor:
     """Build an int64 device tensor holding ``values`` (one pageable H2D copy).
 
     ``array.array`` + ``frombuffer`` skips the generic sequence-to-tensor path,
@@ -2051,6 +2380,9 @@ def _meta_from_values(values: List[int], device: Any) -> torch.Tensor:
         # Skip the Python-level copy_ registration and go straight to the
         # CompositeExplicitAutograd implementation.
         _ATEN_COPY_REDISPATCH(_ATEN_COMPOSITE_KEYSET, out, host, True)
+    if keep_host:
+        # The H2D is recorded into the graph; replay reads this buffer later.
+        _CAPTURE_HOST.append(host)
     return out
 
 
@@ -2106,11 +2438,28 @@ def _device_meta(values: List[int], device: Any) -> torch.Tensor:
     if index is None:
         index = torch.cuda.current_device()
     stream = _triton_driver.active.get_current_stream(index)
+    capturing = _capture_active()
     last = _LAST_META
     if last[1] is stream and last[2] == device and last[0] == values:
-        return last[3]
+        meta = last[3]
+        if capturing:
+            _retain_capture_meta(meta)
+        return meta
     key = (device, stream, tuple(values))
     cached = _META_CACHE.get(key)
+    if capturing:
+        if cached is None:
+            # Built in the graph's private pool: keep it out of the memo and
+            # retain the H2D staging buffer.
+            meta = _meta_from_values(values, device, keep_host=True)
+            _retain_capture_meta(meta)
+            return meta
+        _retain_capture_meta(cached)
+        last[0] = values if isinstance(values, tuple) else list(values)
+        last[1] = stream
+        last[2] = device
+        last[3] = cached
+        return cached
     if cached is None:
         cached = _meta_from_values(values, device)
         if len(_META_CACHE) >= _META_CACHE_LIMIT:
@@ -2407,7 +2756,11 @@ def foreach_binary_list(
     # dtype) the same rank class -- need no bucketing at all: one launch, one
     # metadata buffer.  This is the optimizer hot path, so it is decided and
     # executed by a helper that never touches the per-tensor bookkeeping below.
-    if not copy_semantics:
+    # Flat indexing requires equal shapes within each pair. The .Tensor
+    # overload has its own uniform scalar load and needs no expansion.
+    if not copy_semantics and (
+        scalar_operand or [t.shape for t in self] == [t.shape for t in other]
+    ):
         homogeneous = _binary_homogeneous(
             self,
             other,
@@ -2425,7 +2778,9 @@ def foreach_binary_list(
             return homogeneous
 
     results: List[torch.Tensor] = []
-    buckets: Dict[Tuple[Any, torch.dtype, torch.dtype], Tuple[List, List, List]] = {}
+    buckets: Dict[
+        Tuple[Any, torch.dtype, torch.dtype, torch.dtype, bool], Tuple[List, List, List]
+    ] = {}
     writebacks: List[Tuple[torch.Tensor, torch.Tensor]] = []
     prev_key = None
     prev_promotion = None
@@ -2459,6 +2814,11 @@ def foreach_binary_list(
                 prev_out_dtype = out_dtype
             else:
                 out_dtype = prev_out_dtype
+        # Resolve promotion on the original ranks: a zero-dimensional
+        # operand can be a weak scalar even when its expanded view is not.
+        load_scalar = scalar_operand or (not copy_semantics and b.ndim == 0)
+        if not load_scalar and not copy_semantics and a.shape != b.shape:
+            a, b = _broadcast_operands(a, b, inplace=inplace)
         contiguous_a = a.is_contiguous()
         src_a = a if contiguous_a else _dense(a)
         src_b = b if b.is_contiguous() else _dense(b)
@@ -2488,7 +2848,7 @@ def foreach_binary_list(
                 else torch.empty_like(src_a, dtype=out_dtype)
             )
             results.append(dst)
-        key = (a.device, src_a.dtype, src_b.dtype)
+        key = (a.device, src_a.dtype, src_b.dtype, out_dtype, load_scalar)
         if key != prev_key:
             bucket = buckets.get(key)
             if bucket is None:
@@ -2498,10 +2858,8 @@ def foreach_binary_list(
         bucket[1].append(src_b)
         bucket[2].append(dst)
 
-    for (device, a_dt, b_dt), (a_list, b_list, d_list) in buckets.items():
-        _launch_binary_group(
-            a_list, b_list, d_list, fn, a_dt, b_dt, device, alpha, scalar_operand
-        )
+    for (device, a_dt, b_dt, _, load_scalar), group in buckets.items():
+        _launch_binary_group(*group, fn, a_dt, b_dt, device, alpha, load_scalar)
 
     _finish_inplace(results, writebacks)
     return results
@@ -2681,6 +3039,22 @@ def _launch_binary_kernel(
 _GRID_CACHE: Dict[Tuple[int, int], Tuple[int, Tuple[int, int]]] = {}
 _GRID_CACHE_LIMIT = 64
 
+# Resource caps are explicitly registered by an operator implementation, not
+# inferred from shapes or kernel names. No other operation changes its plan.
+_BINARY_BLOCK_LIMITS: Dict[Callable, int] = {}
+
+
+def _register_binary_block_limit(fn: Callable, block: int) -> None:
+    _BINARY_BLOCK_LIMITS[fn] = block
+
+
+def _bounded_binary_grid(nt: int, max_numel: int, block: int) -> Tuple[int, int]:
+    # The Ascend flattened coreDim limit is 65535. The bounded kernels stride
+    # both axes; reducing the grid cannot drop a tensor or a partial tile.
+    grid_x = min(nt, 65535)
+    grid_y = min(triton.cdiv(max_numel, block), 65535 // grid_x)
+    return grid_x, grid_y
+
 
 def _launch_binary_group(
     a_list: List[torch.Tensor],
@@ -2714,15 +3088,11 @@ def _launch_binary_group(
     # concatenation walked every integer a second time and allocated three
     # intermediate lists, which at sixteen positions was measurable here.  An
     # in-place call writes back into its inputs, so the destination run repeats
-    # the pointers read above instead of reading them again.  The broadcast
-    # operand is one repeated single-element tensor, and the kernel only ever
-    # dereferences its first entry, so its run is one read.
+    # the pointers read above instead of reading them again. A .List may
+    # supply a distinct zero-dimensional tensor for each position.
     inplace = d_list is a_list
     values = ptrs_a[:] if inplace else ptrs_a
-    if b_scalar:
-        values.extend([b_list[0].data_ptr()] * nt)
-    else:
-        values.extend(map(_DATA_PTR, b_list))
+    values.extend(map(_DATA_PTR, b_list))
     values.extend(ptrs_a if inplace else map(_DATA_PTR, d_list))
     values.extend(numels)
     meta = _device_meta(values, device)
@@ -2730,6 +3100,30 @@ def _launch_binary_group(
     # built plus the three dtypes and the pack threshold, so an identical
     # metadata tensor answers the previous call's answer.
     d_dt = d_list[0].dtype
+    limit = _BINARY_BLOCK_LIMITS.get(fn)
+    if limit is not None and d_dt.is_floating_point:
+        grid = _bounded_binary_grid(nt, max_numel, limit)
+        kernel = (
+            foreach_binary_kernel
+            if grid == (nt, triton.cdiv(max_numel, limit))
+            else foreach_binary_bounded_kernel
+        )
+        _launch_binary_kernel(
+            meta,
+            grid,
+            nt,
+            fn,
+            tl_dtype(a_dt),
+            tl_dtype(b_dt),
+            tl_dtype(d_dt),
+            alpha,
+            b_scalar,
+            limit,
+            kernel,
+        )
+        _STATS.executor_launches += 1
+        _STATS.groups += 1
+        return
     plan = _LAST_BINARY_PLAN[0]
     if (
         plan is not None
@@ -3120,14 +3514,20 @@ def _launch_scalar_group(
     # derive their block from ``_pick_block(numels)`` and their second
     # dimension from a ceiling division of the same two numbers, so the entry
     # is interchangeable.
-    cached_grid = _GRID_CACHE.get((nt, max_numel))
-    if cached_grid is None:
-        block = _pick_block(numels)
-        cached_grid = (block, (nt, -(-max_numel // block)))
-        if len(_GRID_CACHE) >= _GRID_CACHE_LIMIT:
-            _GRID_CACHE.pop(next(iter(_GRID_CACHE)))
-        _GRID_CACHE[(nt, max_numel)] = cached_grid
-    block, grid = cached_grid
+    limit = _BINARY_BLOCK_LIMITS.get(fn)
+    if limit is not None and not out_dt.is_floating_point:
+        limit = None
+    if limit is not None:
+        block, grid = limit, _bounded_binary_grid(nt, max_numel, limit)
+    else:
+        cached_grid = _GRID_CACHE.get((nt, max_numel))
+        if cached_grid is None:
+            block = _pick_block(numels)
+            cached_grid = (block, (nt, -(-max_numel // block)))
+            if len(_GRID_CACHE) >= _GRID_CACHE_LIMIT:
+                _GRID_CACHE.pop(next(iter(_GRID_CACHE)))
+            _GRID_CACHE[(nt, max_numel)] = cached_grid
+        block, grid = cached_grid
     # An in-place call writes back into its inputs, so the destination run
     # repeats the pointer run already read above instead of reading it again.
     ptrs = list(map(_DATA_PTR, srcs))
@@ -3148,22 +3548,33 @@ def _launch_scalar_group(
     # the broadcast forms; only a real list needs the equality scan.
     if common is None:
         common = _common_scalar(vals)
-    by_value = common is not None and (
-        s_dtype is not torch.bfloat16 or _BF16_SCALAR_BY_VALUE
-    )
+    by_value = common is not None and _scalar_by_value_supported(s_dtype)
     if by_value:
         scalar_buf = meta  # unused by the kernel; keeps the pointer slot valid
         scalar_value = common
     else:
-        scalar_buf = torch.tensor([float(v) for v in vals], dtype=s_dtype).to(
-            device, non_blocking=True
-        )
+        scalar_vals = [float(v) for v in vals]
+        if _runtime_device.vendor_name == "mthreads" and _capture_active():
+            # The scalar-list H2D source and device buffer must both survive
+            # replay, just like the existing ternary scalar upload.
+            scalar_buf = _ternary_upload(scalar_vals, s_dtype, device)
+        else:
+            scalar_buf = torch.tensor(scalar_vals, dtype=s_dtype).to(
+                device, non_blocking=True
+            )
         scalar_value = 0.0
-    kernel = (
-        foreach_binary_scalar_kernel_p4
-        if _pack_ok((in_dt, out_dt), max_numel, values)
-        else foreach_binary_scalar_kernel
-    )
+    if limit is not None:
+        kernel = (
+            foreach_binary_scalar_kernel
+            if grid == (nt, triton.cdiv(max_numel, block))
+            else foreach_binary_scalar_bounded_kernel
+        )
+    else:
+        kernel = (
+            foreach_binary_scalar_kernel_p4
+            if _pack_ok((in_dt, out_dt), max_numel, values)
+            else foreach_binary_scalar_kernel
+        )
     _launch_scalar_kernel(
         meta,
         scalar_buf,
@@ -3192,6 +3603,7 @@ def foreach_ternary(
     *,
     inplace: bool = False,
     allowed_dtypes: Optional[frozenset] = None,
+    lerp: bool = False,
 ) -> List[torch.Tensor]:
     """``fn(self[i], tensor1[i], tensor2[i], scalar[i])`` for every position.
 
@@ -3279,6 +3691,18 @@ def foreach_ternary(
             prev_out_dtype = out_dtype
         else:
             out_dtype = prev_out_dtype
+        if not same:
+            # lerp accepts a different weight dtype only for a scalar weight.
+            if lerp and (a.dtype != b.dtype or (a.dtype != c.dtype and c.ndim)):
+                raise RuntimeError("lerp expects matching dtypes for tensor operands")
+            # The ternary kernel reads all three pointers with one dtype.
+            # Convert weak scalars before expanding their views.
+            if not inplace:
+                a = a.to(out_dtype)
+            b = b.to(out_dtype)
+            c = c.to(out_dtype)
+        if not (a.shape == b.shape == c.shape):
+            a, b, c = _broadcast_operands(a, b, c, inplace=inplace)
         contiguous_a = a.is_contiguous()
         src_a = a if contiguous_a else _dense(a)
         src_b = b if b.is_contiguous() else _dense(b)
@@ -3351,12 +3775,17 @@ def _ternary_upload(values: List[Any], dtype: torch.dtype, device: Any) -> torch
     ``array`` / ``struct`` + ``frombuffer`` keeps it out of the dispatcher, and
     redispatching ``aten::copy_`` at ``CompositeExplicitAutograd`` skips the
     Python registration.  The host buffer stays pageable and freshly built, so
-    the staging copy is ordered before the caller can reuse it.
+    the staging copy is ordered before the caller can reuse it; under stream
+    capture both buffers are retained instead.
     """
+    capturing = _capture_active()
     if _ATEN_COPY_REDISPATCH is None or _ATEN_COMPOSITE_KEYSET is None:
-        return torch.tensor([float(v) for v in values], dtype=dtype).to(
-            device, non_blocking=True
-        )
+        host = torch.tensor([float(v) for v in values], dtype=dtype)
+        out = host.to(device, non_blocking=True)
+        if capturing:
+            _CAPTURE_HOST.append(host)
+            _retain_capture_meta(out)
+        return out
     spec = _TERNARY_UPLOAD_TYPES.get(dtype)
     if spec is not None:
         code, host_dtype = spec
@@ -3369,9 +3798,12 @@ def _ternary_upload(values: List[Any], dtype: torch.dtype, device: Any) -> torch
     else:
         code = _TERNARY_PACK_CODES.get(dtype)
         if code is None:
-            return torch.tensor([float(v) for v in values], dtype=dtype).to(
-                device, non_blocking=True
-            )
+            host = torch.tensor([float(v) for v in values], dtype=dtype)
+            out = host.to(device, non_blocking=True)
+            if capturing:
+                _CAPTURE_HOST.append(host)
+                _retain_capture_meta(out)
+            return out
         try:
             host = torch.frombuffer(
                 struct.pack(f"<{len(values)}{code}", *values), dtype=dtype
@@ -3379,9 +3811,12 @@ def _ternary_upload(values: List[Any], dtype: torch.dtype, device: Any) -> torch
         except (struct.error, TypeError):
             # A non-real entry: keep the conversion error the generic path
             # raised rather than ``struct.error``.
-            return torch.tensor([float(v) for v in values], dtype=dtype).to(
-                device, non_blocking=True
-            )
+            host = torch.tensor([float(v) for v in values], dtype=dtype)
+            out = host.to(device, non_blocking=True)
+            if capturing:
+                _CAPTURE_HOST.append(host)
+                _retain_capture_meta(out)
+            return out
         host_dtype = dtype
     out = torch.empty(len(values), dtype=host_dtype, device=device)
     if out.device.type == "npu":
@@ -3392,6 +3827,9 @@ def _ternary_upload(values: List[Any], dtype: torch.dtype, device: Any) -> torch
         out.copy_(host, non_blocking=True)
     else:
         _ATEN_COPY_REDISPATCH(_ATEN_COMPOSITE_KEYSET, out, host, True)
+    if capturing:
+        _CAPTURE_HOST.append(host)
+        _retain_capture_meta(out)
     return out
 
 
@@ -3447,6 +3885,11 @@ def _ternary_homogeneous(
     hand, so only the first pair is examined.  The concatenation is returned
     so the launcher can read the pointer run off it instead of rebuilding it.
     """
+    shapes = [t.shape for t in a_l]
+    if shapes != [t.shape for t in b_l] or (
+        not same_bc and shapes != [t.shape for t in c_l]
+    ):
+        return None, None
     dtype = a_l[0].dtype
     if not dtype.is_floating_point:
         return None, None
@@ -3694,9 +4137,7 @@ def _launch_ternary_group(
     # device buffer.  The ``.ScalarList`` form still needs the array.
     if common is None:
         common = _common_scalar(v_l)
-    by_value = common is not None and (
-        s_dtype is not torch.bfloat16 or _BF16_SCALAR_BY_VALUE
-    )
+    by_value = common is not None and _scalar_by_value_supported(s_dtype)
     if by_value:
         scalar_buf = meta  # unused by the kernel; keeps the pointer slot valid
         scalar_value = common

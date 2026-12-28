@@ -217,7 +217,11 @@ def pdist(x, p=2.0):
     Returns:
         Tensor of shape (N*(N-1)//2,) containing pairwise distances
     """
-    logger.debug("GEMS_ENFLAME PDIST")
+    logger.debug("GEMS_ENFLAME_GCU400 PDIST")
+    if torch.is_grad_enabled() and x.requires_grad:
+        from flag_gems.ops.pdist import PdistFunction
+
+        return PdistFunction.apply(x, p)
 
     assert x.ndim == 2, "pdist only supports 2D input"
     if x.dtype != torch.float32:

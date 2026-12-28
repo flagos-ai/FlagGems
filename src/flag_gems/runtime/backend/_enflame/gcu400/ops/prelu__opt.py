@@ -227,7 +227,7 @@ def _launch_gather(x, weight, out, n_elements, S, C, w_is_scalar):
 
 
 def prelu(*args, **kwargs):
-    logger.debug("GEMS_ENFLAME PRELU (v3 structural dispatch)")
+    logger.debug("GEMS_ENFLAME_GCU400 PRELU (v3 structural dispatch)")
     if len(args) >= 2:
         x, weight = args[0], args[1]
     else:

@@ -12,118 +12,87 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""NV baseline for ``igammac``.
+"""NVIDIA baseline for igammac (torch native).
 
-Native: ``aten::igammac``
-
-Grid: 12 collection point(s) over 1 dtype(s), taken from the shapes and inputs
-this operator's benchmark uses (M, N).
+Self-contained module; depends only on torch. ``native()`` returns
+``torch.igammac`` (the regularized upper incomplete gamma Q(a, x)); the
+composed power-series fallback used by FlagGems on non-NVIDIA vendors is not
+needed here, since baselines are collected on NVIDIA. Shapes, dtypes and the
+domain-valid (a, x) in [0.1, 10.1] input construction are copied from
+``benchmark/test_igammac.py``. Following the benchmark's
+``MAX_FLOAT64_ELEMENTS``, fp64 is collected only for shapes of at most 2**24
+elements.
 """
 
-import _common
+import math
+
 import torch
 
 OP_NAME = "igammac"
-DTYPES = [torch.float32]
+DTYPES = [torch.float32, torch.float64]
 IS_INPLACE = False
-ATEN_NAME = "igammac"
 
-NATIVE_UNAVAILABLE_REASON = None
+# benchmark/test_igammac.py::IgammacBenchmark.MAX_FLOAT64_ELEMENTS
+_MAX_FLOAT64_ELEMENTS = 2**24
 
-# One entry per collection point: the arguments of a single benchmark case.
-# "T" is a tensor of the case dtype, "T:<dtype>" one pinned to another dtype,
-# and "T!<kind>" one whose values are constrained (see _common.make_tensor).
-# Taken from this operator's own FlagGems benchmark, so a collected record
-# matches the case `--base-data` compares it against.
-GRID = [
-    {
-        "args": [["T", [1073741824]], ["T", [1073741824]]],
-        "kwargs": {},
-        "key": [1073741824],
-    },
-    {
-        "args": [["T", [64, 64]], ["T", [64, 64]]],
-        "kwargs": {},
-        "key": [64, 64],
-    },
-    {
-        "args": [["T", [4096, 4096]], ["T", [4096, 4096]]],
-        "kwargs": {},
-        "key": [4096, 4096],
-    },
-    {
-        "args": [["T", [64, 512, 512]], ["T", [64, 512, 512]]],
-        "kwargs": {},
-        "key": [64, 512, 512],
-    },
-    {
-        "args": [["T", [1024, 1024, 1024]], ["T", [1024, 1024, 1024]]],
-        "kwargs": {},
-        "key": [1024, 1024, 1024],
-    },
-    {
-        "args": [["T", [268435456]], ["T", [268435456]]],
-        "kwargs": {},
-        "key": [268435456],
-    },
-    {
-        "args": [["T", [10000, 1]], ["T", [10000, 1]]],
-        "kwargs": {},
-        "key": [10000, 1],
-    },
-    {
-        "args": [["T", [10000, 256]], ["T", [10000, 256]]],
-        "kwargs": {},
-        "key": [10000, 256],
-    },
-    {
-        "args": [["T", [10000, 65536]], ["T", [10000, 65536]]],
-        "kwargs": {},
-        "key": [10000, 65536],
-    },
-    {
-        "args": [["T", [100, 1, 100]], ["T", [100, 1, 100]]],
-        "kwargs": {},
-        "key": [100, 1, 100],
-    },
-    {
-        "args": [["T", [100, 256, 100]], ["T", [100, 256, 100]]],
-        "kwargs": {},
-        "key": [100, 256, 100],
-    },
-    {
-        "args": [["T", [100, 65536, 100]], ["T", [100, 65536, 100]]],
-        "kwargs": {},
-        "key": [100, 65536, 100],
-    },
+
+# benchmark/core_shapes.yaml::Benchmark, plus the shapes
+# GenericBenchmark.set_more_shapes adds at --level comprehensive
+_CASES = [
+    (1073741824,),
+    (64, 64),
+    (4096, 4096),
+    (64, 512, 512),
+    (1024, 1024, 1024),
+    (268435456,),
+    (10000, 1),
+    (10000, 256),
+    (10000, 65536),
+    (100, 1, 100),
+    (100, 256, 100),
+    (100, 65536, 100),
 ]
 
 
 def native():
-    """Resolve the NV native callable, or None when this build lacks it."""
-    global NATIVE_UNAVAILABLE_REASON
-    op, reason = _common.resolve(ATEN_NAME)
-    NATIVE_UNAVAILABLE_REASON = reason
-    return op
+    # torch.igammac is the NVIDIA reference for the regularized upper
+    # incomplete gamma Q(a, x).
+    return torch.igammac
 
 
 def grid():
-    return list(GRID)
+    return [{"shape": case} for case in _CASES]
 
 
 def build_inputs(binding, dtype, device):
-    args = tuple(_common.build_value(v, dtype, device) for v in binding["args"])
-    kwargs = {
-        key: _common.build_value(value, dtype, device)
-        for key, value in binding["kwargs"].items()
-    }
-    return args, kwargs
+    # Mirror benchmark/test_igammac.py::_igammac_input: Q(a, x) is only defined
+    # for a > 0 and x >= 0, so both operands use torch.rand (uniform in
+    # [0.1, 10.1]) instead of randn, which can produce negative values.
+    x = torch.rand(binding["shape"], dtype=dtype, device=device) * 10 + 0.1
+    a = torch.rand(binding["shape"], dtype=dtype, device=device) * 10 + 0.1
+    return (a, x), {}
+
+
+def unsupported_reason(binding, dtype):
+    # Match benchmark/test_igammac.py: fp64 is collected only for shapes up to
+    # MAX_FLOAT64_ELEMENTS (torch's fp64 igammac is very slow on large tensors).
+    if dtype == torch.float64 and math.prod(binding["shape"]) > _MAX_FLOAT64_ELEMENTS:
+        return "fp64 baseline is collected only for shapes <= 2**24 elements"
+    return None
 
 
 def key_shape(binding):
-    return binding["key"]
+    return "x".join(str(dim) for dim in binding["shape"])
 
 
 def config(binding, dtype):
-    args, kwargs = build_inputs(binding, dtype, "meta")
-    return _common.config_from_call(args, kwargs)
+    # Both operands and the result share the case shape and dtype.
+    shape = list(binding["shape"])
+    return {
+        "inputs": {
+            "a": {"shape": shape, "dtype": str(dtype)},
+            "x": {"shape": shape, "dtype": str(dtype)},
+        },
+        "outputs": {"out": {"shape": shape, "dtype": str(dtype)}},
+        "dims": {},
+    }

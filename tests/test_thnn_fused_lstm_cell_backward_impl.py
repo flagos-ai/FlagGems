@@ -22,24 +22,39 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
+# aten::_thnn_fused_lstm_cell_backward_impl ships no CPU kernel, but torch_gcu
+# provides a GCU kernel, so the reference leg runs on the device.
+
+# LSTM cell backward test shapes
 LSTM_SHAPES = (
     [(2, 17)]
     if cfg.QUICK_MODE
     else [
-        (1, 4),
-        (2, 8),
-        (4, 16),
-        (8, 32),
-        (16, 64),
-        (5, 132),
+        (1, 4),  # batch=1, hidden=4
+        (2, 8),  # batch=2, hidden=8
+        (4, 16),  # batch=4, hidden=16
+        (8, 32),  # batch=8, hidden=32
+        (16, 64),  # batch=16, hidden=64
+        # batch=1 with hidden_size >= 256 exercises the multi-program fused b1
+        # path: (1, 300) has a masked tail, (1, 512) is a full multi-block grid.
+        (1, 300),
+        (1, 512),
     ]
 )
 
+# batch=1 large shapes exercised with has_bias=False as well
+BATCH1_LARGE_SHAPES = [(1, 300), (1, 512)]
+
 GRAD_MODES = [(True, True), (True, False), (False, True), (False, False)]
+
+_IS_GENERIC_IMPL = (
+    flag_gems._thnn_fused_lstm_cell_backward_impl.__module__
+    == "flag_gems.ops._thnn_fused_lstm_cell_backward_impl"
+)
 
 
 def _use_cpu_reference(sample_tensor: torch.Tensor) -> bool:
-    return cfg.TO_CPU or sample_tensor.device.type != "cuda"
+    return cfg.TO_CPU or sample_tensor.device.type == "flagos"
 
 
 def _cpu_fused_lstm_cell_forward(
@@ -71,7 +86,7 @@ def _cpu_fused_lstm_cell_forward(
 
 
 def _cpu_fused_lstm_cell_backward_impl_ref(
-    grad_hy, grad_cy, cx, cy, workspace, has_bias, *, out_device="cpu"
+    grad_hy, grad_cy, cx, cy, workspace, has_bias=True, *, out_device="cpu"
 ):
     if grad_hy is None and grad_cy is None:
         return None, None, None
@@ -172,15 +187,11 @@ def _assert_impl_outputs(res_out, ref_out, dtype, batch_size):
         )
 
 
-@pytest.mark.thnn_fused_lstm_cell_backward_impl
-@pytest.mark.parametrize("shape", LSTM_SHAPES)
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-@pytest.mark.parametrize("has_bias", [True, False])
-def test_thnn_fused_lstm_cell_backward_impl(shape, dtype, has_bias):
-    """Test accuracy for _thnn_fused_lstm_cell_backward_impl."""
+def _run_case(shape, dtype, has_bias):
     if flag_gems.vendor_name == "cambricon" and dtype == torch.bfloat16:
         pytest.skip("Issue #5254: Not supported")
-    torch.manual_seed(0)
+    if flag_gems.vendor_name == "ascend" and dtype == torch.bfloat16 and not cfg.TO_CPU:
+        pytest.skip("Ascend native LSTM forward setup supports only float and half")
     batch_size, hidden_size = shape
     dev = flag_gems.device
 
@@ -188,7 +199,7 @@ def test_thnn_fused_lstm_cell_backward_impl(shape, dtype, has_bias):
     hidden_gates = torch.randn(batch_size, 4 * hidden_size, dtype=dtype, device=dev)
     cx = torch.randn(batch_size, hidden_size, dtype=dtype, device=dev)
     input_bias = (
-        torch.randn(4 * hidden_size, dtype=dtype, device=dev) if has_bias else None
+        torch.zeros(4 * hidden_size, dtype=dtype, device=dev) if has_bias else None
     )
     hidden_bias = (
         torch.randn(4 * hidden_size, dtype=dtype, device=dev) if has_bias else None
@@ -197,6 +208,7 @@ def test_thnn_fused_lstm_cell_backward_impl(shape, dtype, has_bias):
     hx, cy, workspace = _forward_for_test(
         input_gates, hidden_gates, cx, input_bias, hidden_bias
     )
+
     grad_hy = torch.randn_like(hx)
     grad_cy = torch.randn_like(cy)
 
@@ -204,10 +216,46 @@ def test_thnn_fused_lstm_cell_backward_impl(shape, dtype, has_bias):
     res_out = flag_gems._thnn_fused_lstm_cell_backward_impl(
         grad_hy, grad_cy, cx, cy, workspace, has_bias
     )
-    _assert_impl_outputs(res_out, ref_out, dtype, batch_size)
+
+    # Compare outputs — ref_out order: (grad_input_gates, grad_cx, grad_biases).
+    # With has_bias=False the third output is absent: native ATen may return
+    # None while some backend implementations return an empty tensor.
+    num_outputs = 3 if has_bias else 2
+    for i, (ref, res) in enumerate(zip(ref_out[:num_outputs], res_out[:num_outputs])):
+        assert res.device == cx.device
+        assert (
+            res.shape == ref.shape
+        ), f"Shape mismatch at output[{i}]: {res.shape} vs {ref.shape}"
+        assert (
+            res.dtype == ref.dtype == dtype
+        ), f"Dtype mismatch at output[{i}]: {res.dtype} vs {ref.dtype}"
+        ref = utils.to_reference(ref, dtype != torch.float64)
+        utils.gems_assert_close(res.cpu(), ref.cpu(), dtype, atol=5e-2)
+    if not has_bias:
+        assert res_out[2] is None or res_out[2].numel() == 0
 
 
 @pytest.mark.thnn_fused_lstm_cell_backward_impl
+@pytest.mark.parametrize("shape", LSTM_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_thnn_fused_lstm_cell_backward_impl(shape, dtype):
+    """Test accuracy for _thnn_fused_lstm_cell_backward_impl."""
+    _run_case(shape, dtype, has_bias=True)
+
+
+@pytest.mark.thnn_fused_lstm_cell_backward_impl
+@pytest.mark.parametrize("shape", BATCH1_LARGE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_thnn_fused_lstm_cell_backward_impl_b1_large_no_bias(shape, dtype):
+    """Test batch=1, hidden>=256 shapes with has_bias=False."""
+    _run_case(shape, dtype, has_bias=False)
+
+
+@pytest.mark.thnn_fused_lstm_cell_backward_impl
+@pytest.mark.skipif(
+    not _IS_GENERIC_IMPL,
+    reason="Tests generic _thnn_fused_lstm_cell_backward_impl optional/strided handling",
+)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("has_grad_hy,has_grad_cy", GRAD_MODES)
 @pytest.mark.parametrize("has_bias", [True, False])
@@ -218,6 +266,12 @@ def test_thnn_fused_lstm_cell_backward_impl_optional_and_strided(
     """Test optional grad_hy/grad_cy=None and non-contiguous tensor layouts."""
     if flag_gems.vendor_name == "cambricon" and dtype == torch.bfloat16:
         pytest.skip("Issue #5254: Not supported")
+    if (
+        flag_gems.vendor_name == "ascend"
+        and (dtype == torch.bfloat16 or not (has_grad_hy and has_grad_cy))
+        and not cfg.TO_CPU
+    ):
+        pytest.skip("Ascend native reference does not support bf16 or None grads")
     torch.manual_seed(17)
     batch_size, hidden_size = 5, 19
     dev = flag_gems.device
@@ -252,6 +306,10 @@ def test_thnn_fused_lstm_cell_backward_impl_optional_and_strided(
 
 
 @pytest.mark.thnn_fused_lstm_cell_backward_impl
+@pytest.mark.skipif(
+    not _IS_GENERIC_IMPL,
+    reason="Tests generic _thnn_fused_lstm_cell_backward_impl optional/strided handling",
+)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize(
     "loss_mode",

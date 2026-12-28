@@ -56,6 +56,14 @@ def _philox_uniform_op(self, key, low=0.0, high=1.0):
 
 
 @pytest.mark.philox_uniform_
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "latency-only benchmark: DEFAULT_METRICS times the FlagGems kernel without a "
+        "native baseline, so on gcu the measured latency is reported without a "
+        "speedup instead of an operator record that carries no data"
+    ),
+)
 @pytest.mark.parametrize("dtype", consts.FLOAT_DTYPES)
 def test_philox_uniform_(dtype):
     bench = PhiloxUniformBenchmark(

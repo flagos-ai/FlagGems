@@ -82,6 +82,7 @@ def flipud_contiguous_kernel(
     row_size,
     BLOCK_SIZE: tl.constexpr,
     SLOT32: tl.constexpr,
+    BYTE_VIEW: tl.constexpr,
     IN_OFF,
 ):
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -96,6 +97,11 @@ def flipud_contiguous_kernel(
         input_offsets = input_offsets - IN_OFF
         pin = input.to(tl.pointer_type(tl.int32))
         pout = output.to(tl.pointer_type(tl.int32))
+        values = tl.load(pin + input_offsets, mask=mask)
+        tl.store(pout + offsets, values, mask=mask)
+    elif BYTE_VIEW:
+        pin = input.to(tl.pointer_type(tl.uint8))
+        pout = output.to(tl.pointer_type(tl.uint8))
         values = tl.load(pin + input_offsets, mask=mask)
         tl.store(pout + offsets, values, mask=mask)
     else:
@@ -115,6 +121,7 @@ def flipud_strided_kernel(
     NDIM: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     SLOT32: tl.constexpr,
+    BYTE_VIEW: tl.constexpr,
     IN_OFF,
 ):
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -134,6 +141,11 @@ def flipud_strided_kernel(
         input_offsets = input_offsets - IN_OFF
         pin = input.to(tl.pointer_type(tl.int32))
         pout = output.to(tl.pointer_type(tl.int32))
+        values = tl.load(pin + input_offsets, mask=mask)
+        tl.store(pout + output_offsets, values, mask=mask)
+    elif BYTE_VIEW:
+        pin = input.to(tl.pointer_type(tl.uint8))
+        pout = output.to(tl.pointer_type(tl.uint8))
         values = tl.load(pin + input_offsets, mask=mask)
         tl.store(pout + output_offsets, values, mask=mask)
     else:
@@ -283,6 +295,7 @@ def _flipud_complex128(self: torch.Tensor) -> torch.Tensor:
                     row_words,
                     BLOCK_SIZE=1024,
                     SLOT32=False,
+                    BYTE_VIEW=False,
                     IN_OFF=0,
                 )
         else:
@@ -319,12 +332,16 @@ def _flipud_impl(self: torch.Tensor) -> torch.Tensor:
         and self.device.type == "gcu"
         and not os.environ.get(_INT64_ENV, "")
     )
+    # fp8e5m2 masked gather/store symbols fail ISA relocation on this compiler;
+    # a pure element permutation can move the same payload through uint8 lanes.
+    is_fp8 = self.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
 
     with torch_device_fn.device(self.device):
         if self.is_contiguous() and output.is_contiguous():
             row_size = math.prod(self.shape[1:])
             if (
                 not fake64
+                and not is_fp8
                 and n_elements >= _ROWTILE_MIN_ELEMS
                 and row_size >= _ROWTILE_MIN_ROW
                 and n_elements <= _INT32_LIMIT
@@ -343,6 +360,7 @@ def _flipud_impl(self: torch.Tensor) -> torch.Tensor:
                     row_size,
                     BLOCK_SIZE=1024,
                     SLOT32=fake64,
+                    BYTE_VIEW=is_fp8,
                     IN_OFF=self.storage_offset(),
                 )
         else:
@@ -356,6 +374,7 @@ def _flipud_impl(self: torch.Tensor) -> torch.Tensor:
                 NDIM=self.ndim,
                 BLOCK_SIZE=1024,
                 SLOT32=fake64,
+                BYTE_VIEW=is_fp8,
                 IN_OFF=self.storage_offset(),
             )
 
@@ -373,7 +392,7 @@ class Flipud(torch.autograd.Function):
 
 
 def flipud(self: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME FLIPUD")
+    logger.debug("GEMS_ENFLAME_GCU400 FLIPUD")
 
     if torch.is_grad_enabled() and self.requires_grad:
         return Flipud.apply(self)

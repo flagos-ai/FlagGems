@@ -50,6 +50,7 @@ def conv_depthwise3d(input, weight, kernel_size, bias, stride, padding, dilation
     Returns:
         (N, C, out_d, out_h, out_w) tensor in ``input.dtype``.
     """
+    logger.debug("GEMS_ENFLAME_GCU400 CONV_DEPTHWISE3D")
     num_channels = input.shape[1]
     if weight.shape[0] != num_channels or weight.shape[1] != 1:
         raise ValueError(

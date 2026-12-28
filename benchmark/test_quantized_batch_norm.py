@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import sys
+from dataclasses import asdict
 
 import pytest
 import torch
@@ -44,7 +45,9 @@ QBN_SHAPES = [
 
 def _make_inputs(shape, dtype, device):
     C = shape[1]
-    fp = torch.randn(shape, device="cpu")
+    # Quantize directly on the target device: a CPU quantized tensor moved
+    # with ``.to(device)`` does not reliably land on the device on MetaX.
+    fp = torch.randn(shape, dtype=torch.float32, device=device)
     qx = torch.quantize_per_tensor(fp, scale=0.1, zero_point=0, dtype=dtype)
     weight = torch.randn(C, dtype=torch.float32, device="cpu")
     bias = torch.randn(C, dtype=torch.float32, device="cpu")
@@ -54,7 +57,6 @@ def _make_inputs(shape, dtype, device):
     out_scale, out_zero_point = 0.1, 0
 
     if device != "cpu":
-        qx = qx.to(device)
         weight = weight.to(device)
         bias = bias.to(device)
         mean = mean.to(device)
@@ -120,7 +122,66 @@ class QuantizedBatchNormBenchmark(base.Benchmark):
             fn, warmup=Config.warm_up, rep=Config.repetition, return_mode="median"
         )
 
+    def _run_kernel_check(self):
+        # The baseline is QuantizedCPU, so --kernel-check verifies that the
+        # FlagGems candidate launches a device kernel for every benchmark case.
+        for dtype in QBN_DTYPES:
+            for shape in QBN_SHAPES:
+                gpu_args = _make_inputs(shape, dtype, flag_gems.device)
+                qx, weight, bias, mean, var, eps, out_scale, out_zero_point = gpu_args
+                if self.is_out:
+
+                    def gems_fn():
+                        out = torch.quantize_per_tensor(
+                            torch.zeros(
+                                shape, dtype=torch.float32, device=flag_gems.device
+                            ),
+                            out_scale,
+                            out_zero_point,
+                            dtype,
+                        )
+                        torch.ops.aten.quantized_batch_norm.out(
+                            qx,
+                            weight,
+                            bias,
+                            mean,
+                            var,
+                            eps,
+                            out_scale,
+                            out_zero_point,
+                            out=out,
+                        )
+                        return out
+
+                else:
+
+                    def gems_fn():
+                        return torch.quantized_batch_norm(*gpu_args)
+
+                case_id = (
+                    f"{self.op_name}-{str(dtype).rsplit('.', 1)[-1]}-"
+                    f"{'x'.join(str(d) for d in shape)}"
+                )
+                record = {
+                    "operator": self.op_name,
+                    "nodeid": Config.current_nodeid,
+                    "case_id": case_id,
+                    "invoked_kernel": False,
+                    "status": "failed",
+                    "subject": "candidate",
+                }
+                Config.kernel_check_records.append(record)
+                Config.available_case_ids.add(case_id)
+                with flag_gems.use_gems():
+                    invoked = self._profile_invokes_kernel(gems_fn)
+                record["invoked_kernel"] = invoked
+                if invoked:
+                    record["status"] = "passed"
+                    Config.executed_case_ids.add(case_id)
+
     def run(self):
+        if getattr(Config, "kernel_check", False):
+            return self._run_kernel_check()
         self.init_user_config()
 
         # init_user_config loads shapes from core_shapes.yaml; quantized_batch_norm
@@ -211,14 +272,18 @@ class QuantizedBatchNormBenchmark(base.Benchmark):
             # object from base.py, which the checker does not scan; this custom
             # run() lives in the op file).
             sys.stdout.write(str(result) + "\n")
-            base.update_result(self.op_name, result.to_json())
+            # ``update_result`` records the structured dict that
+            # ``tools/run_tests.py`` parses; ``to_json`` is only the serialized
+            # form for the record logger.
+            result_dict = asdict(result)
+            if Config.native_baseline_skip_reason:
+                result_dict["native_baseline_skip_reason"] = (
+                    Config.native_baseline_skip_reason
+                )
+            base.update_result(self.op_name, result_dict)
             base.emit_record_logger(result.to_json())
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
 @pytest.mark.quantized_batch_norm
 def test_quantized_batch_norm():
     bench = QuantizedBatchNormBenchmark(
@@ -227,10 +292,6 @@ def test_quantized_batch_norm():
     bench.run()
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
 @pytest.mark.quantized_batch_norm_out
 def test_quantized_batch_norm_out():
     bench = QuantizedBatchNormBenchmark(

@@ -385,7 +385,7 @@ def _scaled_dot_product_efficient_attention(
         philox_seed: random seed for dropout (placeholder until dropout is supported)
         philox_offset: random offset for dropout (placeholder until dropout is supported)
     """
-    logger.debug("GEMS_ENFLAME SCALED_DOT_PRODUCT_EFFICIENT_ATTENTION")
+    logger.debug("GEMS_ENFLAME_GCU400 SCALED_DOT_PRODUCT_EFFICIENT_ATTENTION")
 
     assert dropout_p == 0.0, "Currently only support dropout_p=0.0"
 
@@ -587,7 +587,7 @@ def _efficient_attention_forward(
     logsumexp contract is (B, H, Sq) in the natural-log base, which the
     efficient forward already emits.
     """
-    logger.debug("GEMS_ENFLAME _EFFICIENT_ATTENTION_FORWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 _EFFICIENT_ATTENTION_FORWARD")
 
     if cu_seqlens_q is not None or cu_seqlens_k is not None:
         raise NotImplementedError(

@@ -40,12 +40,69 @@ CONV_DOUBLE_BACKWARD_1D_SHAPES = [
 ]
 
 
+def _enflame_derived_output_padding(in_size, kernel, stride, padding, dilation):
+    out_size = (in_size + 2 * padding - dilation * (kernel - 1) - 1) // stride + 1
+    return in_size - (
+        (out_size - 1) * stride - 2 * padding + dilation * (kernel - 1) + 1
+    )
+
+
+def _enflame_shape_runnable(shape):
+    # The GCU aten conv_transpose rejects a non-zero output_padding and aborts
+    # the process, both for the forward that builds the inputs and for the
+    # grad_self convolution the native reference runs internally.
+    if len(shape) == 13:
+        (
+            _n,
+            _cin,
+            h,
+            w,
+            _cout,
+            kh,
+            kw,
+            stride,
+            padding,
+            dilation,
+            _groups,
+            transposed,
+            output_padding,
+        ) = shape
+        spatial = ((h, kh), (w, kw))
+        opad = output_padding
+    else:
+        (
+            _n,
+            _cin,
+            l,
+            _cout,
+            kl,
+            stride,
+            padding,
+            dilation,
+            _groups,
+            transposed,
+            output_padding,
+        ) = shape
+        spatial = ((l, kl),)
+        opad = (output_padding,)
+    if transposed:
+        return not any(opad)
+    return not any(
+        _enflame_derived_output_padding(in_size, kernel, stride, padding, dilation)
+        for in_size, kernel in spatial
+    )
+
+
 class ConvDoubleBackwardBenchmark(base.Benchmark):
     def set_shapes(self, shape_file_path=None):
         self.shapes = CONV_DOUBLE_BACKWARD_SHAPES + CONV_DOUBLE_BACKWARD_1D_SHAPES
 
     def get_input_iter(self, cur_dtype):
         for shape in self.shapes:
+            if flag_gems.vendor_name == "enflame" and not _enflame_shape_runnable(
+                shape
+            ):
+                continue
             transposed = shape[-2]
             if len(shape) == 13:
                 # 2D: (N, Cin, H, W, Cout, kH, kW, stride, padding, dilation,
@@ -163,11 +220,6 @@ class ConvDoubleBackwardBenchmark(base.Benchmark):
             )
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="torch_gcu has no PrivateUse1 kernel for aten::convolution_double_backward; "
-    "its CPU fallback cannot run on device tensors",
-)
 @pytest.mark.convolution_double_backward
 def test_convolution_double_backward():
     torch.backends.cudnn.allow_tf32 = False
@@ -177,5 +229,5 @@ def test_convolution_double_backward():
         # Restricted dtype list per the worktree generator (numerical-stability / precision scope).
         dtypes=[torch.float32, torch.float16],
     )
-    bench.set_gems(flag_gems._convolution_double_backward)
+    bench.set_gems(lambda *args: flag_gems._convolution_double_backward(*args))
     bench.run()
