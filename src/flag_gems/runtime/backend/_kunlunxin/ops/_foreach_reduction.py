@@ -505,7 +505,7 @@ def _norm_direct_stage1_kernel(
     p = _select_ptr(
         t, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15
     ).to(tl.pointer_type(IN_DT))
-    idx = g * BLOCK + tl.arange(0, BLOCK)
+    idx = g.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(p + idx).to(tl.float32)
     tl.store(part_ptr + t * G + g, tl.sum(x * x))
 

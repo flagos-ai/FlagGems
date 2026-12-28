@@ -311,6 +311,10 @@ class GeneralOpRegistrar:
 
         for dispatch_key, dispatch_fn in dispatch_impls:
             self.lib.impl(key, dispatch_fn, dispatch_key)
+            if key == "_foreach_copy_" and dispatch_key == "Functionalize":
+                from ._foreach_copy_compile import install_foreach_copy_compile_rule
+
+                install_foreach_copy_compile_rule()
 
         if key == "new_zeros.out":
             from flag_gems.runtime.new_zeros_fake import register_new_zeros_out_fake
@@ -322,6 +326,41 @@ class GeneralOpRegistrar:
             and self.device.vendor == common.vendors.KUNLUNXIN
         ):
             self._register_kunlun_reduction_views(key)
+        if (
+            key in ("masked_scatter", "masked_scatter_")
+            and self.device.vendor == common.vendors.KUNLUNXIN
+        ):
+            self._register_kunlun_masked_scatter_views(key)
+
+    def _register_kunlun_masked_scatter_views(self, key):
+        get_kernel = getattr(torch.library, "get_kernel", None)
+        if get_kernel is None:
+            warnings.warn(
+                "KunlunXin masked_scatter view routing requires torch.library.get_kernel; "
+                "using native Negative dispatch."
+            )
+            return
+
+        op = getattr(torch.ops.aten, key).default
+        native = get_kernel(op, "Negative")
+        negative = torch._C.DispatchKey.Negative
+        device = self.device.name
+
+        def dispatch(keys, inp, mask, source):
+            # XPU's native Negative fallback can copy physical bytes and
+            # drop the sign before dispatch. Our kernels consume these bits.
+            # The registration is global, so preserve all other boxed calls.
+            if (
+                inp.device.type == device
+                and mask.device == source.device == inp.device
+                and inp.layout == mask.layout == source.layout == torch.strided
+                and not inp.is_complex()
+                and not source.is_complex()
+            ):
+                return op.redispatch(keys.remove(negative), inp, mask, source)
+            return native.call_boxed(keys, inp, mask, source)
+
+        self.lib.impl(key, dispatch, "Negative", with_keyset=True)
 
     _COMPLEX_REDUCTIONS = {
         "sum",
