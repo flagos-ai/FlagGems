@@ -127,6 +127,15 @@ def test_selu__keyword_argument():
 
 
 @pytest.mark.selu
+def test_selu_non_tensor_argument():
+    # An argument that is not a tensor gets the TypeError of the kernel, as in ATen.
+    with pytest.raises(TypeError):
+        torch.nn.functional.selu(1)
+    with pytest.raises(TypeError):
+        flag_gems.selu(1)
+
+
+@pytest.mark.selu
 @utils._SKIP_FP64
 def test_selu_input_gradient_keeps_double():
     # An upstream gradient beyond the range of float32: the gradient of a double input stays finite.

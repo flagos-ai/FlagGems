@@ -62,7 +62,8 @@ def relu6(*args, **kwargs):
 
 @triton.jit
 def relu6_backward_grad(grad, x):
-    # The rule of ATen's hardtanh backward: no gradient at 0, at 6 and beyond them.
+    # The rule of ATen's hardtanh backward on the device: no gradient at 0, at 6 and
+    # beyond them. A NaN is none of the three, so its gradient passes there, as in ATen.
     return tl.where((x <= 0) | (x >= 6), tl.zeros_like(grad), grad)
 
 

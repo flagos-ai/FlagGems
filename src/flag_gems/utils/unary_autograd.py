@@ -53,9 +53,12 @@ def check_inplace(x):
 
 
 def _operand(args, kwargs):
-    """The tensor the kernel works on: its first positional argument, else the one given under a keyword."""
+    """The tensor the kernel works on: its first positional argument, else the one given under a keyword.
+
+    None when the first positional argument is not a tensor, so the kernel reports it.
+    """
     if args:
-        return args[0]
+        return args[0] if isinstance(args[0], torch.Tensor) else None
     tensors = [value for value in kwargs.values() if isinstance(value, torch.Tensor)]
     return tensors[0] if len(tensors) == 1 else None
 
