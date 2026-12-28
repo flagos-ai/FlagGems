@@ -265,13 +265,17 @@ def radix_sortbykey_scatter_kernel(
 @libentry()
 @triton.jit(do_not_specialize=["philox_seed", "philox_offset"])
 def duplicate_keys_shuffle_kernel(
-    value_in, n_elements, philox_seed, philox_offset, BLOCK_SIZE: tl.constexpr
+    value_in,
+    value_out,
+    n_elements,
+    philox_seed,
+    philox_offset,
+    BLOCK_SIZE: tl.constexpr,
 ):
     pid0 = tl.program_id(0)
     offset_range = tl.arange(0, BLOCK_SIZE)
     value_offset = pid0.to(tl.int64) * BLOCK_SIZE + offset_range
     value_mask = value_offset < n_elements
-    value_data = tl.load(value_in + value_offset, mask=value_mask)
 
     philox_seed = philox_seed.to(tl.int64)
     philox_offset = philox_offset.to(tl.int64)
@@ -285,19 +289,18 @@ def duplicate_keys_shuffle_kernel(
 
     r0, _, _, _ = tl.philox(philox_seed, c0, c1, _O, _O)
 
-    r0_int = r0.to(tl.int32)
-    r1 = r0_int - (r0_int // BLOCK_SIZE) * BLOCK_SIZE
+    # Pack the lane into the key to break ties and put padding after valid
+    # lanes. The packed keys are exactly representable in float32 at this tile
+    # size, as required by the shared bitonic compare-and-swap.
+    key = (r0 & 0xFFFF).to(tl.int32) * BLOCK_SIZE + offset_range
+    key = tl.where(value_mask, key, (1 << 16) * BLOCK_SIZE + offset_range)
+    sorted_key, _ = argsort(key, offset_range, 0, descending=False)
+    source_offset = pid0.to(tl.int64) * BLOCK_SIZE + (sorted_key % BLOCK_SIZE)
+    value = tl.load(value_in + source_offset, mask=value_mask, other=0)
+    tl.store(value_out + value_offset, value, mask=value_mask)
 
-    mask_val = tl.full([BLOCK_SIZE], BLOCK_SIZE, dtype=tl.int32)
-    r1 = tl.where(value_mask, r1, mask_val)
 
-    _, sorted_chunk_index = argsort(r1, offset_range, 0, descending=False)
-
-    store_offset = pid0.to(tl.int64) * BLOCK_SIZE + sorted_chunk_index.to(tl.int64)
-    tl.store(value_in + store_offset, value_data, mask=store_offset < n_elements)
-
-
-def sort_by_key(key, value, valid_bits):
+def sort_by_key(key, value, valid_bits, output_dtype):
     n_elements = key.numel()
     if n_elements > 4:
         # radix method
@@ -396,16 +399,21 @@ def sort_by_key(key, value, valid_bits):
         BLOCK_SIZE_SHUFFLE = 128
         grid_shuffle = (triton.cdiv(n_elements, BLOCK_SIZE_SHUFFLE),)
         philox_seed, philox_offset = philox_backend_seed_offset(n_elements)
+        if value.dtype == output_dtype:
+            shuffled = value_out_p if passes % 2 else value_out_q
+        else:
+            shuffled = torch.empty_like(value, dtype=output_dtype)
         with torch_device_fn.device(key.device):
             duplicate_keys_shuffle_kernel[grid_shuffle](
                 v_out,
+                shuffled,
                 n_elements,
                 philox_seed,
                 philox_offset,
                 BLOCK_SIZE_SHUFFLE,
                 num_warps=4,
             )
-        return v_out
+        return shuffled
     else:
         # bitonic method
         BLOCK_SIZE = triton.next_power_of_2(n_elements)
@@ -413,7 +421,7 @@ def sort_by_key(key, value, valid_bits):
 
         grid = (1,)
         k_out = torch.empty_like(key)
-        v_out = torch.empty_like(value)
+        v_out = torch.empty_like(value, dtype=output_dtype)
         with torch_device_fn.device(key.device):
             bitonic_sortbykey_kernel[grid](
                 k_out, v_out, key, value, n_elements, BLOCK_SIZE, False
@@ -477,6 +485,4 @@ def randperm(
     rand_key = torch.randint(
         low=keymin, high=keymax, size=[n], dtype=key_dtype, device=device
     )
-    # breakpoint()
-    perm_range = sort_by_key(rand_key, in_range, valid_bits)
-    return perm_range.to(dtype) if range_dtype != dtype else perm_range
+    return sort_by_key(rand_key, in_range, valid_bits, dtype)
