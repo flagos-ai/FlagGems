@@ -158,6 +158,11 @@ def _assert_lists_close(res, ref, name):
     for got, want in zip(res, ref):
         assert got.dtype == want.dtype, f"{name}: {got.dtype} != {want.dtype}"
         if got.dtype.is_floating_point or got.dtype.is_complex:
+            # aclnnIsClose does not support complex64 on Ascend NPU; move both
+            # tensors to CPU before comparing so the assertion does not crash.
+            if flag_gems.vendor_name == "ascend" and got.dtype.is_complex:
+                got = got.cpu()
+                want = want.cpu()
             gems_assert_close(got, want, got.dtype)
         else:
             gems_assert_equal(got, want)
@@ -249,9 +254,17 @@ def test_accuracy_foreach_unary_float(name, dtype):
     if not _supports(name, dtype):
         return
     inp = [_sample((16, 8), dtype, flag_gems.device) for _ in range(3)]
-    ref_inp = [to_reference(t) for t in inp]
-
-    ref_out = _torch_op(name)(ref_inp)
+    # expm1 and log1p compute in fp32 and store to the output dtype; the ATen
+    # CPU fp16 reference may use a half-specialized path with different rounding,
+    # so compare against a high-precision (upcast) reference instead.
+    upcast = dtype in (torch.float16, torch.bfloat16) and name in ("expm1", "log1p")
+    if upcast:
+        ref_inp = [to_reference(t, upcast=True) for t in inp]
+        ref_out_wide = _torch_op(name)(ref_inp)
+        ref_out = [r.to(dtype) for r in ref_out_wide]
+    else:
+        ref_inp = [to_reference(t) for t in inp]
+        ref_out = _torch_op(name)(ref_inp)
     res_out = _gems_op(name)(inp)
 
     _assert_lists_close(res_out, ref_out, name)
@@ -265,8 +278,16 @@ def test_accuracy_foreach_unary_int(name, dtype):
         return
     inp = [_sample((32,), dtype, flag_gems.device, name) for _ in range(3)]
     ref_inp = [to_reference(t) for t in inp]
-    if flag_gems.vendor_name == "ascend" and name == "neg":
-        # torch_npu aclnnNeg rejects int16; use canonical CPU reference.
+    if flag_gems.vendor_name == "ascend" and (
+        (name == "neg" and dtype == torch.int16)
+        or (name == "sign" and dtype == torch.int16)
+        or (
+            dtype in (torch.int16, torch.int32)
+            and name in ("erf", "erfc", "exp", "expm1")
+        )
+    ):
+        # aclnnNeg/aclnnSign reject int16, and aclnnErf/aclnnErfc/aclnnExp reject
+        # int16/int32; use the canonical CPU reference for these combinations.
         ref_inp = [t.cpu() for t in ref_inp]
 
     ref_out = _torch_op(name)(ref_inp)
@@ -304,9 +325,30 @@ def test_accuracy_foreach_unary_complex(name, dtype):
         return
     inp = [_sample((16,), dtype, flag_gems.device) for _ in range(2)]
     ref_inp = [to_reference(t) for t in inp]
-    if flag_gems.vendor_name == "ascend" and name == "neg":
-        # torch_npu aclnnNeg rejects complex64; use canonical CPU reference.
-        ref_inp = [t.cpu() for t in ref_inp]
+    if flag_gems.vendor_name == "ascend":
+        # aclnn rejects complex64 for most transcendentals on Ascend NPU;
+        # use the canonical CPU reference for all such operators.
+        _ASCEND_COMPLEX64_CPU_REF = frozenset(
+            {
+                "acos",
+                "asin",
+                "atan",
+                "cos",
+                "exp",
+                "expm1",
+                "log",
+                "log2",
+                "log10",
+                "log1p",
+                "neg",
+                "reciprocal",
+                "sigmoid",
+                "sqrt",
+                "tanh",
+            }
+        )
+        if name in _ASCEND_COMPLEX64_CPU_REF:
+            ref_inp = [t.cpu() for t in ref_inp]
 
     ref_out = _torch_op(name)(ref_inp)
     res_out = _gems_op(name)(inp)
@@ -687,6 +729,15 @@ def test_accuracy_foreach_unary_complex_large(name, dtype):
     base = torch.tensor([complex(mag, mag), complex(mag, -mag)], dtype=dtype)
     inp = [base.to(flag_gems.device)]
     ref_inp = [to_reference(t) for t in inp]
+    if flag_gems.vendor_name == "ascend" and name in (
+        "log",
+        "log1p",
+        "log2",
+        "log10",
+        "sqrt",
+    ):
+        # aclnn rejects complex64 for the log-family and sqrt on Ascend NPU.
+        ref_inp = [t.cpu() for t in ref_inp]
 
     ref_out = _torch_op(name)(ref_inp)
     res_out = _gems_op(name)(inp)
