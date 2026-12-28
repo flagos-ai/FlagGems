@@ -15,6 +15,8 @@
 import importlib
 import itertools
 import random
+import re
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -563,7 +565,24 @@ def ref_div_rounding(a, b, rounding_mode):
     return ref
 
 
-def ref_fmod(a, b):
+def _reference_fmod_scalar_dtype(a, dtype):
+    # MUSA 2.9.1 and later use FP32 scalar opmath; the older singleton path
+    # also uses FP32. Other backends use the result/storage scalar type.
+    if flag_gems.vendor_name == "mthreads" and dtype in (
+        torch.float16,
+        torch.bfloat16,
+    ):
+        import torch_musa
+
+        release = re.match(r"(\d+)\.(\d+)\.(\d+)", torch_musa.__version__)
+        if a.numel() == 1 or (
+            release and tuple(map(int, release.groups())) >= (2, 9, 1)
+        ):
+            return torch.float32
+    return dtype
+
+
+def ref_fmod(a, b, *, scalar_dtype=None):
     # Kunlunxin eager fmod is not exact on lanes whose quotient is within one
     # ulp of an integer: it returns ~0 there instead of the correct remainder
     # (~|y|), so the reference is computed in float64 on CPU there. The kernel
@@ -576,6 +595,20 @@ def ref_fmod(a, b):
     # quotient overflows fp32, where the non-vectorized path, the fp64 path and
     # the FlagGems kernel all return the correct signed remainder (fmod is an
     # exact operation, so fp32, fp64 and the device results agree).
+    cpu_ref = (
+        TO_CPU and isinstance(a, torch.Tensor) and a.dtype.is_floating_point
+    ) or flag_gems.vendor_name == "kunlunxin"
+    if (
+        (cpu_ref or scalar_dtype is not None)
+        and isinstance(a, torch.Tensor)
+        and not isinstance(b, torch.Tensor)
+    ):
+        dtype = _reference_fmod_scalar_dtype(a, scalar_dtype or a.dtype)
+        if dtype.is_floating_point:
+            # A Python scalar participates in ATen promotion *before* opmath.
+            # Preserve that rounding (e.g. -0.999 -> -1 in BF16) even if the
+            # mathematical reference is evaluated in FP64 to avoid overflow.
+            b = torch.tensor(b, dtype=dtype, device="cpu").item()
     if TO_CPU and isinstance(a, torch.Tensor) and a.dtype.is_floating_point:
         a_cpu = a.cpu().to(torch.float64)
         b_cpu = b.cpu().to(torch.float64) if isinstance(b, torch.Tensor) else b
@@ -668,10 +701,18 @@ def to_cpu(res, ref):
     return res
 
 
-def gems_assert_close(res, ref, dtype, equal_nan=False, reduce_dim=1, atol=1e-4):
+def gems_assert_close(
+    res, ref, dtype, equal_nan=False, reduce_dim=1, atol=1e-4, *, rtol=None
+):
     res = to_cpu(res, ref)
     flag_gems.testing.assert_close(
-        res, ref, dtype, equal_nan=equal_nan, reduce_dim=reduce_dim, atol=atol
+        res,
+        ref,
+        dtype,
+        equal_nan=equal_nan,
+        reduce_dim=reduce_dim,
+        atol=atol,
+        rtol=rtol,
     )
 
 
@@ -761,3 +802,15 @@ def gems_log_logger(fn):
     packages are imported under their short name.
     """
     return fn.__module__
+
+
+@contextmanager
+def scoped_reduction_registration(*ops):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=list(ops))
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar

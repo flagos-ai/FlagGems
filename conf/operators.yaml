@@ -223,6 +223,35 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.5'
+- id: _fused_rms_norm
+  description: Fused RMS normalization returning the normalized output and inverse
+    RMS. Previously registered as fused_rms_norm (alpha 5.4).
+  for:
+  - _fused_rms_norm
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
+- id: _fused_rms_norm_backward
+  description: 'Computes input and weight gradients for fused RMS normalization using
+    the
+
+    saved reciprocal root-mean-square values. Previously registered as
+    fused_rms_norm_backward (alpha 5.4).
+
+    '
+  for:
+  - _fused_rms_norm_backward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: _fw_primal
   description: Returns the forward-AD primal view of the input at the given level.
   for:
@@ -234,6 +263,18 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: _index_put_impl_
+  description: An internal C++ function that handles the heavy lifting for placing
+    values into a tensor at specific indices. The same ATen operator was registered
+    as index_put_impl_ in beta 5.3; this canonical exported ID is registered in 5.6.
+  for:
+  - _index_put_impl_
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - beta: '5.6'
 - id: _indices
   description: Returns the coordinate (indices) tensor of a sparse COO tensor as a
     zero-copy alias of the internal indices storage, shaped (sparse_dim, nnz).
@@ -10173,34 +10214,6 @@ ops:
   - Tensor
   stages:
   - alpha: '5.4'
-- id: fused_rms_norm
-  description: Fused RMS normalization returning the normalized output and inverse
-    RMS.
-  for:
-  - _fused_rms_norm
-  labels:
-  - aten
-  - KernelGen
-  kind:
-  - NeuralNetwork
-  stages:
-  - alpha: '5.4'
-- id: fused_rms_norm_backward
-  description: 'Computes input and weight gradients for fused RMS normalization using
-    the
-
-    saved reciprocal root-mean-square values.
-
-    '
-  for:
-  - _fused_rms_norm_backward
-  labels:
-  - aten
-  - KernelGen
-  kind:
-  - NeuralNetwork
-  stages:
-  - alpha: '5.4'
 - id: fused_sgd_
   description: 'The in-place version of `fused_sgd()`. Covers both the default overload
     and
@@ -11947,17 +11960,6 @@ ops:
   - Tensor
   stages:
   - alpha: '5.6'
-- id: index_put_impl_
-  description: An internal C++ function that handles the heavy lifting for placing
-    values into a tensor at specific indices.
-  for:
-  - _index_put_impl_
-  labels:
-  - aten
-  kind:
-  - Tensor
-  stages:
-  - beta: '5.3'
 - id: index_put_impl_backward_
   description: |
     Backward pass of the internal `_index_put_impl_` (the implementation op behind
