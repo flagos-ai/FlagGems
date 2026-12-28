@@ -273,7 +273,7 @@ def _prepare_out(out, expected_shape, dtype, device):
 
 
 def cudnn_grid_sampler(input, grid):
-    logger.debug("GEMS_ENFLAME CUDNN_GRID_SAMPLER")
+    logger.debug("GEMS_ENFLAME_GCU400 CUDNN_GRID_SAMPLER")
     _validate_cudnn_grid_sampler_args(input, grid)
 
     inp = input.contiguous()
@@ -286,7 +286,7 @@ def cudnn_grid_sampler(input, grid):
 
 
 def cudnn_grid_sampler_out(input, grid, *, out):
-    logger.debug("GEMS_ENFLAME CUDNN_GRID_SAMPLER_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 CUDNN_GRID_SAMPLER_OUT")
     _validate_cudnn_grid_sampler_args(input, grid)
 
     inp = input.contiguous()

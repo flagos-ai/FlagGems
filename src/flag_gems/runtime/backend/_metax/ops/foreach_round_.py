@@ -39,10 +39,14 @@ Every fast path falls back to an ordinary ``kernel[grid](...)`` launch on any
 error, and rounding is idempotent, so a fallback can never corrupt results.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+
+logger = logging.getLogger(__name__)
 
 try:  # launch hooks of the surrounding runtime, if present
     from triton import knobs as _knobs
@@ -656,6 +660,7 @@ def _dispatch(ts, cs):
 
 
 def foreach_round_(self):
+    logger.debug("GEMS_METAX FOREACH_ROUND_")
     if not isinstance(self, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")
     if not self:

@@ -155,7 +155,7 @@ def _fill_ones_flat(out, n_units, high_word):
 
 
 def ones(size, *, dtype=None, layout=None, device=None, pin_memory=None):
-    logger.debug("GEMS_ENFLAME ONES")
+    logger.debug("GEMS_ENFLAME_GCU400 ONES")
     if dtype is None:
         dtype = torch.get_default_dtype()
     if device is None:

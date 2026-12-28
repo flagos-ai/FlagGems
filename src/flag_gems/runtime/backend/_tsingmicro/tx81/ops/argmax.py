@@ -162,7 +162,7 @@ def argmax_kernel(
 
 
 def argmax(inp, dim=None, keepdim=False, *, dtype=None):
-    logger.debug("GEMS_TSINGMICRO ARGMAX")
+    logger.debug("GEMS_TSINGMICRO_TX81 ARGMAX")
     if dim is None:
         M = inp.numel()
         if dtype is None:

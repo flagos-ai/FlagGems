@@ -20,10 +20,14 @@
 不改设备公式；精度仍由冻结KGS合同及NPU补测判断。
 """
 
+import logging
+
 import torch
-import torch_npu
 import triton
 import triton.language as tl
+from triton.runtime import driver
+
+logger = logging.getLogger(__name__)
 
 _MAGIC = 12582912.0  # 1.5 * 2**23
 _CORES = {}
@@ -82,27 +86,9 @@ def _round_strided(
 
 
 def _stream_getter(device):
-    getter = _STREAM.get(device)
-    if getter is not None:
-        return getter
-    raw = getattr(torch_npu._C, "_npu_getCurrentRawStreamNoWait", None)
-    if raw is not None:
-        try:
-            expected = int(torch.npu.current_stream(device).npu_stream)
-            try:
-                if int(raw(device)) == expected:
-                    getter = lambda: raw(device)
-            except TypeError:
-                if int(raw()) == expected:
-                    getter = raw
-        except Exception:
-            getter = None
-    if getter is None:
-        from triton.runtime import driver
-
-        getter = lambda: driver.active.get_current_stream(device)
-    _STREAM[device] = getter
-    return getter
+    if device not in _STREAM:
+        _STREAM[device] = lambda: driver.active.get_current_stream(device)
+    return _STREAM[device]
 
 
 def _cores(device):
@@ -110,8 +96,6 @@ def _cores(device):
     if cores is None:
         cores = 1
         try:
-            from triton.runtime import driver
-
             props = driver.active.utils.get_device_properties(device)
             cores = max(
                 1, int(props.get("num_vectorcore") or props.get("num_aicore") or 1)
@@ -264,4 +248,5 @@ def run(input, *, decimals=0, out=None):
 # FlagGems entry points
 # --------------------------------------------------------------------------- #
 def round_out(*args, **kwargs):
+    logger.debug("GEMS_ASCEND ROUND_OUT")
     return run(*args, **kwargs)

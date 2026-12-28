@@ -33,6 +33,8 @@ device = flag_gems.device
 def test_range(start, end, dtype):
     if flag_gems.vendor_name == "ascend" and not cfg.TO_CPU and dtype == torch.int16:
         pytest.skip("Ascend native range does not support int16 output")
+    if flag_gems.vendor_name == "enflame" and not cfg.TO_CPU and dtype == torch.int64:
+        pytest.skip("enflame native aten::range.step aborts on int64 device output")
     expected_device = torch.empty(0, device=device).device
     ref_out = utils.to_reference(
         torch.range(

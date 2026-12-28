@@ -111,7 +111,7 @@ UNROLL = 4
 
 
 def dropout(input, p, train=True):
-    logger.debug("GEMS NATIVE_DROPOUT_FORWARD")
+    logger.debug("GEMS DROPOUT")
     if not train or p == 0:
         out = input.clone()
         mask = torch.ones_like(input, dtype=torch.bool)

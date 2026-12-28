@@ -12,7 +12,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
 
-from .copy import contiguous_on_device
+from .contiguous import contiguous
 
 logger = logging.getLogger(__name__)
 
@@ -206,7 +206,7 @@ def _cudagraph_index_select(inp, dim, index):
 
     Every case is handled on device: dim != 0 gathers through a permute that
     reuses the dim-0 kernel, and layouts the kernels cannot address directly
-    are materialized dense via contiguous_on_device instead of a CPU
+    are materialized dense via contiguous instead of a CPU
     round-trip. Note: a non-empty index on an empty gathered dim does not
     raise PyTorch's IndexError here (error paths cannot be graph-captured).
     """
@@ -216,15 +216,15 @@ def _cudagraph_index_select(inp, dim, index):
     dim = dim % inp.ndim
     if index.ndim == 0:
         index = index.unsqueeze(0)
-    index = contiguous_on_device(index)
+    index = contiguous(index)
 
     if dim != 0:
         # Gather along the front axis: move `dim` to axis 0, reuse the dim-0
         # kernel, then restore the original axis order — all on device.
         perm = [dim] + [d for d in range(inp.ndim) if d != dim]
         inv = [perm.index(d) for d in range(inp.ndim)]
-        gathered = index_select(contiguous_on_device(inp.permute(perm)), 0, index)
-        return contiguous_on_device(gathered.permute(inv))
+        gathered = index_select(contiguous(inp.permute(perm)), 0, index)
+        return contiguous(gathered.permute(inv))
 
     use_dense_rows = _use_fast_dim0(inp, dim)
     # Qwen PLE exposes physical [rows, width, hidden] storage as a logical
@@ -234,7 +234,7 @@ def _cudagraph_index_select(inp, dim, index):
     if not use_dense_rows and not use_strided_3d:
         # Non-dense layout the kernels cannot address directly: materialize a
         # dense copy on device instead of falling back to CPU.
-        inp = contiguous_on_device(inp)
+        inp = contiguous(inp)
         use_dense_rows = True
 
     index_len = index.numel()
@@ -274,7 +274,7 @@ def _cudagraph_index_select(inp, dim, index):
 
 @log_args
 def index_select(inp, dim, index):
-    logger.debug("GEMS_TSINGMICRO INDEX_SELECT")
+    logger.debug("GEMS_TSINGMICRO_TX81 INDEX_SELECT")
     if _FORCE_CUDAGRAPH:
         return _cudagraph_index_select(inp, dim, index)
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"

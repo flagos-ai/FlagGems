@@ -12,22 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""NVIDIA native baseline for `linalg_lu_factor`.
+"""NVIDIA baseline for linalg_lu_factor (torch native).
 
-Mirrors benchmark/test_linalg_lu_factor.py (LinalgLuFactorBenchmark, a
-base.Benchmark subclass):
-    op_name  = "linalg_lu_factor"
-    torch_op = _torch_lu_factor
-    dtypes   = _TEST_DTYPES = [float32, float64] when the backend has FP64
-
-The class overrides get_input_iter to walk LINALG_LU_FACTOR_SHAPE directly and
-declares shape_desc "input shape, pivot", so core_shapes.yaml is not consulted.
-Each shape is crossed with pivot in _PIVOT_VALUES, which is [True, False] on
-CUDA (pivot=False is CUDA-only).
-
-`_torch_lu_factor` is defined twice in that file: a Python LU composite only
-when VENDOR == "ascend", and otherwise a thin wrapper over
-torch.linalg.lu_factor. This baseline takes the non-Ascend definition.
+Self-contained module; depends only on torch. ``native()`` returns
+``torch.linalg.lu_factor``; the manual pivot/unpack composition that the
+benchmark substitutes on Ascend (no native kernel) is not needed here, since
+baselines are collected on NVIDIA. ``LinalgLuFactorBenchmark`` iterates the
+module-level ``LINALG_LU_FACTOR_SHAPE`` directly (13 shapes), each run with
+``pivot`` both ``True`` and ``False`` (26 cases; the ``pivot=False`` path is
+CUDA-only). Dtypes (``_TEST_DTYPES``: fp32 and fp64 on NVIDIA) and the plain
+``torch.randn`` input construction are copied from
+``benchmark/test_linalg_lu_factor.py``. For an ``(*batch, m, n)`` input the
+result is ``(LU, pivots)`` with shapes ``(*batch, m, n)`` and
+``(*batch, k)`` (int32), where ``k = min(m, n)``.
 """
 
 import torch
@@ -35,10 +32,10 @@ import torch
 OP_NAME = "linalg_lu_factor"
 DTYPES = [torch.float32, torch.float64]
 IS_INPLACE = False
-NATIVE_UNAVAILABLE_REASON = "torch.linalg.lu_factor is unavailable on this torch build"
 
-# test_linalg_lu_factor.py::LINALG_LU_FACTOR_SHAPE
-_SHAPES = [
+
+# benchmark/test_linalg_lu_factor.py::LINALG_LU_FACTOR_SHAPE
+_CASES = [
     (16, 16),
     (32, 32),
     (64, 64),
@@ -54,66 +51,41 @@ _SHAPES = [
     (1024, 512, 512),
 ]
 
-# _PIVOT_VALUES on CUDA; pivot=False is only supported there.
-_PIVOT_VALUES = (True, False)
-
-
-def _resolve(path):
-    """Walk a dotted attribute path from the torch root; None when absent.
-
-    torch.ops.aten.<name>.<overload> raises for an operator this build does not
-    carry, so the lookup is guarded.
-    """
-    obj = torch
-    try:
-        for part in path.split(".")[1:]:
-            obj = getattr(obj, part)
-    except (AttributeError, RuntimeError):
-        return None
-    return obj
-
-
-def _torch_lu_factor(inp, *, pivot=True):
-    """benchmark::_torch_lu_factor, the non-Ascend definition."""
-    return torch.linalg.lu_factor(inp, pivot=pivot)
-
 
 def native():
-    if _resolve("torch.linalg.lu_factor") is None:
-        return None
-    return _torch_lu_factor
+    return torch.ops.aten.linalg_lu_factor
 
 
 def grid():
     return [
-        {"shape": list(s), "pivot": pivot} for s in _SHAPES for pivot in _PIVOT_VALUES
+        {"shape": case, "pivot": pivot} for case in _CASES for pivot in (True, False)
     ]
 
 
 def build_inputs(binding, dtype, device):
-    inp = torch.randn(tuple(binding["shape"]), dtype=dtype, device=device)
-    return (inp,), {"pivot": binding["pivot"]}
+    x = torch.randn(binding["shape"], dtype=dtype, device=device)
+    return (x,), {"pivot": binding["pivot"]}
 
 
 def key_shape(binding):
-    shape = "x".join(str(d) for d in binding["shape"])
-    return f"{shape}_pivot{int(binding['pivot'])}"
+    shape = "x".join(str(dim) for dim in binding["shape"])
+    return f"{shape}_pivot{binding['pivot']}"
 
 
 def config(binding, dtype):
+    # lu_factor returns (LU, pivots) for an (*batch, m, n) input: LU keeps the
+    # input shape, pivots is (*batch, k) with k = min(m, n).
     shape = list(binding["shape"])
     m, n = shape[-2], shape[-1]
-    batch = shape[:-2]
     k = min(m, n)
-    dt = str(dtype)
+    batch = shape[:-2]
     return {
         "inputs": {
-            "args": [{"shape": shape, "dtype": dt}],
-            "kwargs": {"pivot": {"scalar": binding["pivot"]}},
+            "x": {"shape": shape, "dtype": str(dtype)},
         },
         "outputs": {
-            "LU": {"shape": shape, "dtype": dt},
+            "LU": {"shape": shape, "dtype": str(dtype)},
             "pivots": {"shape": batch + [k], "dtype": "torch.int32"},
         },
-        "dims": {"shape": shape, "M": m, "N": n, "pivot": binding["pivot"]},
+        "dims": {"pivot": binding["pivot"]},
     }

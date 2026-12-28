@@ -12,7 +12,6 @@ and layout choices are cached; partial results are always call-local.
 import copy
 import logging
 import os
-from typing import Callable, NamedTuple
 
 import torch
 import triton
@@ -57,7 +56,7 @@ def _prune_tiles(configs, named_args, **kwargs):
 _KEY = ["M", "K", "BATCH", "SAB", "SAM", "SAK", "SXB", "SXK", "SYB", "SYM", "SPLIT_K"]
 
 
-@libentry()
+@libentry(cache_binding=True)
 @libtuner(
     configs=runtime.get_tuned_config("mv_row"),
     key=["M", "K", "SAM", "SAK", "SXK", "SYM"],
@@ -141,7 +140,7 @@ def _mv_column_kernel(
 
 
 def _column_tuner(variant):
-    return libentry()(
+    return libentry(cache_binding=True)(
         libtuner(
             configs=runtime.get_tuned_config("mv_column"),
             key=_KEY,
@@ -162,7 +161,7 @@ _mv_column_entry = _column_tuner("column")
 _mv_column_partial_entry = _column_tuner("column_partial")
 
 
-@libentry()
+@libentry(cache_binding=True)
 @libtuner(
     configs=runtime.get_tuned_config("mv_reduce"),
     key=["M", "BATCH", "SPLIT_K", "SYB", "SYM"],
@@ -197,26 +196,6 @@ def _mv_reduce_kernel(
     tl.store(Y + batch * SYB + rows * SYM, tl.sum(values, axis=0), rows < M)
 
 
-class _MvPlan(NamedTuple):
-    """An immutable execution choice; never owns tensors or workspace."""
-
-    launch: Callable
-    split_k: int = 1
-
-
-class _MvCall(NamedTuple):
-    """Tensors and metadata for one invocation."""
-
-    a: torch.Tensor
-    x: torch.Tensor
-    out: torch.Tensor
-    m: int
-    k: int
-    a_strides: tuple
-    x_stride: int
-    out_stride: int
-
-
 def _split_count(m, k):
     """Estimate parallelism using a 128-row tile and about four CTAs per SM."""
     if k < 1024:
@@ -230,70 +209,58 @@ def _split_count(m, k):
     return min(128, occupancy, reduction_work)
 
 
-def _dispatch_mv(call):
-    """Select the algorithm from metadata; never launch or benchmark candidates."""
-    if call.a_strides[0] >= call.a_strides[1]:
-        return _MvPlan(_launch_row)
-    # Column loads expose fewer output CTAs; split long reductions for parallelism.
-    return _MvPlan(_launch_column, _split_count(call.m, call.k))
-
-
-def _launch_row(call, split_k):
-    _mv_row_kernel[lambda cfg: (triton.cdiv(call.m, cfg["BLOCK_N"]),)](
-        call.a,
-        call.x,
-        call.out,
-        call.m,
-        call.k,
-        *call.a_strides,
-        call.x_stride,
-        call.out_stride,
-    )
-
-
-def _launch_column(call, split_k=-1):
-    if split_k > 1:
-        target = torch.empty(
-            (split_k, call.m), device=call.a.device, dtype=torch.float32
-        )
-        target_strides = (split_k * call.m, 1)
-    else:
-        target, target_strides = call.out, (0, call.out_stride)
-    kernel = _mv_column_partial_entry if split_k > 1 else _mv_column_entry
-    kernel[lambda cfg: (triton.cdiv(call.m, cfg["BLOCK_N"]), split_k, 1)](
-        call.a,
-        call.x,
-        target,
-        call.m,
-        call.k,
-        1,
-        0,
-        *call.a_strides,
-        0,
-        call.x_stride,
-        *target_strides,
-        SPLIT_K=split_k,
-    )
-    if split_k > 1:
-        _mv_reduce_kernel[lambda cfg: (triton.cdiv(call.m, cfg["BLOCK"]), 1)](
-            target,
-            call.out,
-            call.m,
-            1,
-            split_k,
-            0,
-            call.out_stride,
-        )
+def _ceil_div(value, divisor):
+    # Avoid a Triton constexpr wrapper when the launch grid is evaluated in Python.
+    return (value + divisor - 1) // divisor
 
 
 def mv(input, vec, *, out=None):
-    """Dispatch the workload from tensor metadata, then launch the selected plan."""
+    if input.get_device() != torch_device_fn.current_device():
+        with torch_device_fn.device(input.device):
+            return mv(input, vec, out=out)
+
     logger.debug("GEMS_METAX MV")
     m, k = input.shape
     if out is None:
         out = torch.empty((m,), device=input.device, dtype=input.dtype)
-    call = _MvCall(input, vec, out, m, k, input.stride(), vec.stride(0), out.stride(0))
-    with torch_device_fn.device(input.device):
-        plan = _dispatch_mv(call)
-        plan.launch(call, plan.split_k)
-        return call.out
+    stride_m, stride_k = input.stride()
+    vec_stride, out_stride = vec.stride(0), out.stride(0)
+
+    if stride_m >= stride_k:
+        _mv_row_kernel[lambda cfg: (_ceil_div(m, cfg["BLOCK_N"]),)](
+            input, vec, out, m, k, stride_m, stride_k, vec_stride, out_stride
+        )
+        return out
+
+    # Split long column reductions to expose more parallelism.
+    split_k = _split_count(m, k)
+    if split_k == 1:
+        kernel = _mv_column_entry
+        target = out
+        batch_stride, row_stride = 0, out_stride
+    else:
+        kernel = _mv_column_partial_entry
+        target = torch.empty((split_k, m), device=input.device, dtype=torch.float32)
+        batch_stride, row_stride = split_k * m, 1
+
+    kernel[lambda cfg: (_ceil_div(m, cfg["BLOCK_N"]), split_k, 1)](
+        input,
+        vec,
+        target,
+        m,
+        k,
+        1,
+        0,
+        stride_m,
+        stride_k,
+        0,
+        vec_stride,
+        batch_stride,
+        row_stride,
+        SPLIT_K=split_k,
+    )
+    if split_k > 1:
+        _mv_reduce_kernel[lambda cfg: (_ceil_div(m, cfg["BLOCK"]), 1)](
+            target, out, m, 1, split_k, 0, out_stride
+        )
+    return out

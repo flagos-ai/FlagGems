@@ -297,7 +297,7 @@ def _hinge_embedding_loss_none(input, target, margin):
 def hinge_embedding_loss(
     input: torch.Tensor, target: torch.Tensor, margin: float = 1.0, reduction="mean"
 ):
-    logger.debug("GEMS_ENFLAME HINGE_EMBEDDING_LOSS")
+    logger.debug("GEMS_ENFLAME_GCU400 HINGE_EMBEDDING_LOSS")
     input, target = _check_tensors(input, target)
     red = _normalize_reduction(reduction)
     margin = float(margin)

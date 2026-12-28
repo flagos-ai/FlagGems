@@ -19,26 +19,12 @@ weight: 20
  limitations under the License.
  -->
 
-
-<!--
-# Basic Usage
--->
 # 基本用法
 
-<!--
-To use the operators from the *FlagGems* operator library, import `flag_gems` and enable acceleration
-before running your program. You can enable it globally or for a specific code block.
-Besides these, you can invoke operators from the `flag_gems.ops` package directly.
--->
 要使用 *FlagGems* 算子库中的算子，可以在运行您的程序之前导入 `flag_gems` 并启用加速。
 您可以在全局启用 `flag_gems`，也可以针对特定的代码段启用 `flag_gems`。
 除此之外，您还可以直接调用 `flag_gems.ops` 包中的指定算子。
 
-<!--
-## 1. Global Enablement
-
-To apply *FlagGems* optimizations across your entire program or your interaction session:
--->
 ## 1. 全局启用
 
 如果希望在您的整个程序中或者整个交互会话期间启用 *FlagGems* 算子，可以执行下面的语句：
@@ -50,12 +36,6 @@ import flag_gems
 flag_gems.enable()
 ```
 
-<!--
-Once enabled, all supported operators in your code will be replaced automatically
-by the optimized *FlagGems* implementations — no further changes needed.
-This means the supported `torch.*` / `torch.nn.functional.*` calls will be dispatched
-to FlagGems implementations automatically. For example:
--->
 一旦启用，您的代码中的所有被支持的算子都会自动替换为 *FlagGems* 中优化过的实现，
 除此之外无需其他修改。这意味着 *FlagGems* 所支持的 `torch.*` / `torch.nn.functional.*`
 调用都会被自动派发到加速版本的实现。例如：
@@ -70,12 +50,6 @@ x = torch.randn(4096, 4096, device=flag_gems.device, dtype=torch.float16)
 y = torch.mm(x, x)
 ```
 
-<!--
-## 2. Scoped Enablement
-
-When needed, you can enable *FlagGems* only within a specific code block
-using a `with...` statement:
--->
 ## 2. 指定作用域的启用
 
 在必要的时候，您可以使用 `with... ` 语句仅针对指定的代码块启用 *FlagGems*：
@@ -92,25 +66,12 @@ with flag_gems.use_gems():
     y = torch.mm(x, x)
 ```
 
-<!--
-This scoped usage is useful when you want to:
-
-- perform performance benchmarks, or
-- compare correctness between implementations, or
-- apply acceleration selectively in complex workflows.
--->
 限定作用域的用法在以下场景比较有用：
 
 - 对算子作性能基准测试，或者
 - 比较不同实现之间的精度，或者
 - 在复杂的工作流中有选择地应用加速算子
 
-<!--
-## 3. Direct invocation
-
-You can bypass the PyTorch dispatch process and directly invoke operators from
-the `flag_gems.ops` package.
--->
 ## 3. 直接调用
 
 您也可以略过 PyTorch 中的派发过程，直接调用 `flag_gems.ops` 包中的算子：
@@ -153,11 +114,6 @@ sorted_ids, expert_ids, num_tokens_post_pad = moe_align_block_size(
 )
 ```
 
-<!--
-## 4. Query Registered Operators
-
-After having enabled *FlagGems*, you can check the operators registered:
--->
 ## 4. 查询已注册的算子
 
 在启用了 *FlagGems* 之后，您可以检查系统中已经注册的算子列表：
@@ -176,26 +132,8 @@ registered_keys = flag_gems.all_registered_keys()
 print("Registered keys:", registered_keys)
 ```
 
-<!--
-This is useful for debugging or verifying which operators are active.
--->
 这一 API 有助于调试或者检查哪些算子在起作用。
 
-<!--
-## 5. Advanced Usage
-
-For advanced usage scenarios, check the following related documentation:
-
-- [Selective enablement](selective.md)
-- [Using experimental operators](experimental.md)
-- [Enabling logging](debugging.md) for debugging
-- [Using FlagGems on non-NVIDIA hardware](non-nvidia.md)
-- [Using FlagGems in a multi-GPU or distributed environment](distributed.md)
-- [Integrating FlagGems with a popular framework](frameworks.md)
-- [Building your own models using FlagGems modules](modules.md)
-- [Enable pre-tuning for better performance](tuning.md)
-- [Using C++ wrapped operators for optimal performance](cpp.md)
--->
 ## 5. 进阶用法
 
 您可以阅读以下相关文档，了解一些高级的使用场景：

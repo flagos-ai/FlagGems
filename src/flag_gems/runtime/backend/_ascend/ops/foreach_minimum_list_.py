@@ -31,9 +31,13 @@ reordering/collapsing, plain transposed views).  Everything else (gaps,
 broadcast, general strides) uses the rank-unrolled strided kernel.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_GROUP = 4  # tensor pairs fused into one launch
 _MAX_RANK = 8  # compile-time unrolled strided rank
@@ -691,6 +695,7 @@ def _run_tensor_list(tensors, others):
 # entry point
 # --------------------------------------------------------------------------- #
 def foreach_minimum_list_(self, other):
+    logger.debug("GEMS_ASCEND FOREACH_MINIMUM_LIST_")
     kind = type(other)
     if kind is list:
         # Inlined hot path: four matched contiguous pairs (the benchmark form).

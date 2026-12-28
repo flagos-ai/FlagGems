@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 def _validate_sparse_bsr_tensor_args(
     crow_indices, col_indices, values, size, check_pinning=None
 ):
-    logger.debug("GEMS_ENFLAME _VALIDATE_SPARSE_BSR_TENSOR_ARGS")
+    logger.debug("GEMS_ENFLAME_GCU400 _VALIDATE_SPARSE_BSR_TENSOR_ARGS")
     return _validate_metadata(
         crow_indices, col_indices, values, size, torch.sparse_bsr, check_pinning
     )
