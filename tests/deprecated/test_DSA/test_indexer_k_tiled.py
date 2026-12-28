@@ -19,9 +19,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.deprecated.DSA.indexer_k_tiled import (
-    triton_lighting_indexer_k_tiled_interface,
-)
 
 from .torch_src.fp8_lighting_indexer import (
     ref_fp8_mqa_logits,  # , mqa_attn_return_logits_interface
@@ -166,6 +163,10 @@ def reference_lighting_indexer_implementation(q, kv, weights, ks, ke):
 @pytest.mark.parametrize("num_heads", [16, 32, 64])
 @pytest.mark.parametrize("qk_dim", [32, 64, 128])
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Not support cuda",
+)
 def test_lighting_indexer_forward(
     seq_len_q: int, seq_len_kv: int, num_heads: int, qk_dim: int, dtype: torch.dtype
 ):
@@ -184,7 +185,9 @@ def test_lighting_indexer_forward(
     )
 
     # Your operator implementation
-    your_output = triton_lighting_indexer_k_tiled_interface(q, kv, weights, ks, ke)
+    your_output = flag_gems.triton_lighting_indexer_k_tiled_interface(
+        q, kv, weights, ks, ke
+    )
 
     # Accuracy comparison
     assert_close_inf(your_output, ref_output, 1e-2)

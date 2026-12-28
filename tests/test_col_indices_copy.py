@@ -21,6 +21,9 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+# Select every overload and contract case with the operator marker.
+pytestmark = pytest.mark.col_indices_copy
+
 # col_indices_copy returns an independent, contiguous copy of sparse indices.
 # Prefill out buffers with -1 so missing writes cannot match valid indices.
 # The dtype and case lists mirror the KernelGen acceptance suite so the
@@ -390,10 +393,24 @@ def test_col_indices_copy_out_spec_shapes(case, dtype):
     _assert_copy_semantics(out, ref_out, inp, ref_inp)
 
 
+# Only indices are copied; one ordinary values range per dtype is sufficient.
+# uint8 keeps nonzero samples when available to detect unintended values writes.
+_VALUE_DTYPE_RANGE_CASES = [
+    (
+        dtype,
+        (
+            ["0", "max"]
+            if dtype == torch.uint8 and ["0", "max"] in _VALUE_RANGES
+            else _VALUE_RANGES[0]
+        ),
+    )
+    for dtype in _VALUE_RANGE_DTYPES
+]
+
+
 @pytest.mark.col_indices_copy
 @pytest.mark.parametrize("case", _COLS_RANGE_CASES)
-@pytest.mark.parametrize("value_range", _VALUE_RANGES)
-@pytest.mark.parametrize("dtype", _VALUE_RANGE_DTYPES)
+@pytest.mark.parametrize("dtype, value_range", _VALUE_DTYPE_RANGE_CASES)
 def test_col_indices_copy_value_ranges(case, value_range, dtype):
     layout, size, nnz, blocks = case
     inp = _make_input(layout, size, nnz, blocks, dtype, value_range=value_range)
@@ -407,8 +424,7 @@ def test_col_indices_copy_value_ranges(case, value_range, dtype):
 
 @pytest.mark.col_indices_copy
 @pytest.mark.parametrize("case", _COLS_RANGE_CASES)
-@pytest.mark.parametrize("value_range", _VALUE_RANGES)
-@pytest.mark.parametrize("dtype", _VALUE_RANGE_DTYPES)
+@pytest.mark.parametrize("dtype, value_range", _VALUE_DTYPE_RANGE_CASES)
 def test_col_indices_copy_out_value_ranges(case, value_range, dtype):
     layout, size, nnz, blocks = case
     inp = _make_input(layout, size, nnz, blocks, dtype, value_range=value_range)

@@ -19,72 +19,90 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable_to, libentry
+
+from .add import _launch_add_flat
 
 logger = logging.getLogger(__name__)
 
 GCU_MAX_GRID_Y = 255
+_SPLIT_BIAS_EPILOGUE_WORK_THRESHOLD = 1 << 36
+
+# Two programs share one SIP's DSM; a larger live tile is silently corrupted once the grid
+# needs more than one wave of programs.
+_DSM_BUDGET_BYTES = {2: 224 * 1024, 4: 128 * 1024}
+
+
+def _fit_dsm_budget(block_m, block_n, block_k, num_warps, num_stages, dtype):
+    """Shrink the K tile (then M) until one program fits the per-SIP DSM budget."""
+    elem_bytes = 4 if dtype == torch.float32 else 2
+    budget = _DSM_BUDGET_BYTES.get(elem_bytes)
+    if budget is None:
+        return block_m, block_n, block_k, num_warps, num_stages
+    while (
+        block_m * block_n * 4
+        + num_stages * (block_m * block_k + block_k * block_n) * elem_bytes
+        > budget
+    ):
+        if block_k > 64:
+            block_k //= 2
+        elif block_m > 16:
+            block_m //= 2
+        else:
+            break
+    return block_m, block_n, block_k, num_warps, num_stages
+
 
 # Reusable empty context: when the device already matches, it replaces the construction/destruction overhead of
 # torch_device_fn.device(...)
 _NULL_CONTEXT = nullcontext()
 # Tile-dispatch cache: _select_addmm_config is a pure function, saving ~2us per call on the host side
 _CONFIG_CACHE = {}
-
-# ---------------------------------------------------------------------------
-# Native-kernel delegation (capture + call_boxed), same pattern as the local
-# mm / bmm / router_gemm / linalg_multi_dot ops. The kernels are captured at
-# import time - before any use_gems() registration replaces the PrivateUse1
-# entry - so call_boxed runs the original device kernel bit-identically with
-# zero dispatch overhead (bmm precedent: verified 1.000-1.006x vs plain
-# torch.bmm). Dispatch line mirrors mm (single-sourced threshold):
-#   M*N*K >= 2^29 (saturated segment) or K >= 2^15 (long-K skinny segment).
-# Measured anchors (mm campaign, kernel mode do_bench median, this board):
-#   384^3  Triton 1.59/1.75x (fp16/fp32) stays on the Triton path
-#   768^3  Triton 1.13/1.14x stays on the Triton path
-#   1024^3 native wins (Triton 0.94/0.93/0.70x) - delegated
-#   2048^3 native wins (0.69x), 4096^3 native wins (0.68-0.76x) - delegated
-# Baseline addmm campaign (2026-11-16, core bench): 1024^3/2048^3/4096^3 sat
-# at 0.66-0.96x across dtypes - exactly the native-wins segment.
-# ---------------------------------------------------------------------------
-_CAN_CAPTURE_NATIVE_KERNEL = hasattr(torch.library, "get_kernel")
-_NATIVE_ADDMM = None
-_NATIVE_ADDMM_OUT = None
-if _CAN_CAPTURE_NATIVE_KERNEL:
-    try:
-        _NATIVE_ADDMM = torch.library.get_kernel(
-            torch.ops.aten.addmm.default, runtime.device.dispatch_key
-        )
-        _NATIVE_ADDMM_OUT = torch.library.get_kernel(
-            torch.ops.aten.addmm.out, runtime.device.dispatch_key
-        )
-    except Exception:  # noqa: B902
-        _NATIVE_ADDMM = None
-        _NATIVE_ADDMM_OUT = None
-
-_DEVICE_KEYSET = torch._C.DispatchKeySet(
-    getattr(torch._C.DispatchKey, runtime.device.dispatch_key)
-)
-_NATIVE_ADDMM_WORK_THRESHOLD = 1 << 29
-_ADDMM_LONG_K_THRESHOLD = 1 << 15
+_STATIC_CONFIG_CACHE = {}
 
 
-def _should_delegate_to_native(bias, mat1, mat2):
-    if _NATIVE_ADDMM is None:
-        return False
-    if mat1.device.type != runtime.device.name:
-        return False
-    M, K = mat1.shape
-    N = mat2.shape[1]
-    return M * N * K >= _NATIVE_ADDMM_WORK_THRESHOLD or K >= _ADDMM_LONG_K_THRESHOLD
+def _select_addmm_vector_bias_config(M, N, K, dtype):
+    """Large 16-bit vector-bias GEMMs: BK=512 stays within DSM limits because the bias tile is 1-D."""
+    if dtype not in (torch.float16, torch.bfloat16):
+        return None
+    if K <= 1024 or M % 256 != 0 or N % 128 != 0 or K % 512 != 0:
+        return None
+    if K // 512 > 32 or (M // 256) * (N // 128) > 65535:
+        return None
+    return 256, 128, 512, 2, 1
+
+
+def _select_addmm_static_config(M, N, K, dtype):
+    """Tile and K-loop mode for the 16-bit fast path; None otherwise."""
+    if dtype not in (torch.float16, torch.bfloat16):
+        return None
+    if M < 64 or N < 128 or K <= 0:
+        return None
+    if K > 128 and K <= 512 and M % 256 != 0 and M % 64 == 0 and N % 128 == 0:
+        return 64, 128, 512, 1, 1, True
+    if M < 128 or N < 128 or K < 128:
+        return None
+    if M % 256 == 0 and N % 128 == 0 and K % 256 == 0 and K // 256 <= 32:
+        return 256, 128, 256, 2, 1, False
+    if M % 256 == 0 and N % 128 == 0 and K % 128 == 0 and K // 128 <= 32:
+        return 256, 128, 128, 2, 1, True
+    if M % 64 == 0 and N % 128 == 0 and K % 128 == 0 and K // 128 <= 32:
+        return 64, 128, 128, 1, 1, True
+    return None
+
+
+def _cached_static_config(M, N, K, dtype):
+    key = (M, N, K, dtype)
+    if key not in _STATIC_CONFIG_CACHE:
+        _STATIC_CONFIG_CACHE[key] = _select_addmm_static_config(M, N, K, dtype)
+    return _STATIC_CONFIG_CACHE[key]
 
 
 def _select_addmm_config(M, N, K, dtype):
     """Deterministically picks the GEMM tile from shape and dtype; avoids autotune cross-dtype misjudgement.
 
-    Large-matrix arm (2026-11-16 addmm perf round, the Triton tier outside the delegated segment):
+    Large-matrix arm (2026-11-16 addmm perf round, the large-matrix Triton tier):
       - 16-bit: BK=512 single-segment tile covers the whole band with K<=512 (384^3 class),
         per the concurrent mm/router_gemm measurements, winner (128,128,512,w2,s2) 384^3 7.4us
         (this round's same-shape baseline 13.8us); K>512 keeps K%256==0 -> 256 half-depth blocks;
@@ -124,7 +142,8 @@ def _select_addmm_config(M, N, K, dtype):
                 block_k = 256
             else:
                 block_k = 128
-            num_warps = 2
+            # Large GEMMs favor 2 warps; small ones need 4 to keep the grid occupied.
+            num_warps = 2 if M * N * K >= 5 * 10**8 else 4
             num_stages = 2
         else:
             if M % 64 == 0 and N % 128 == 0 and K % 128 == 0:
@@ -139,7 +158,7 @@ def _select_addmm_config(M, N, K, dtype):
         block_n = triton.cdiv(N, GCU_MAX_GRID_Y)
         block_n = max(triton.next_power_of_2(block_n), 16)
 
-    return block_m, block_n, block_k, num_warps, num_stages
+    return _fit_dsm_budget(block_m, block_n, block_k, num_warps, num_stages, dtype)
 
 
 def _classify_bias(bias, m, n):
@@ -175,9 +194,8 @@ def _select_addmm_out_config(M, N, K, dtype):
     """Tile dispatch for addmm_out; out is supplied by the caller.
 
     2026-11-16 perf round consolidated this onto _select_addmm_config (linalg_matmul criterion:
-    a sibling variant building its own tile table is a structural drift source): the saturated
-    segment is delegated to native and the Triton segment only keeps the small/medium shapes
-    addmm also serves, where the base config measured better than the old override tiers --
+    a sibling variant building its own tile table is a structural drift source), where the base
+    config measured better than the old override tiers --
     384^3 16-bit old (128,256,512,w2,s2) 10.2-11.1us vs base (128,128,512,w2,s2) 7.9-8.9us
     (BN=256 costs +29%); fp32 384^3 15.1us vs 13.5us. Kept only because addmm_dtype/addmm_ import its symbol.
     """
@@ -227,84 +245,150 @@ def addmm_kernel(
     BIAS_IS_SCALAR: tl.constexpr = False,
     BIAS_IS_COLVEC: tl.constexpr = False,
     SKIP_BIAS: tl.constexpr = False,
+    UNIT_SCALE: tl.constexpr = False,
+    SINGLE_K: tl.constexpr = False,
+    K_BLOCKS: tl.constexpr = 0,
+    STATIC_K: tl.constexpr = False,
+    PERSISTENT: tl.constexpr = False,
+    NUM_PROGRAMS: tl.constexpr = 0,
 ):
-    pid = tl.program_id(0)
+    pid0 = tl.program_id(0)
     grid_m = tl.cdiv(M, BLOCK_SIZE_M)
     grid_n = tl.cdiv(N, BLOCK_SIZE_N)
 
-    width = GROUP_M * grid_n
-    group_id = pid // width
-    group_size = min(grid_m - group_id * GROUP_M, GROUP_M)
-    pid_m = group_id * GROUP_M + (pid % group_size)
-    pid_n = (pid % width) // group_size
+    if PERSISTENT:
+        num_tiles = tl.cdiv(grid_m * grid_n - pid0, NUM_PROGRAMS)
+        tile_step = NUM_PROGRAMS
+    else:
+        num_tiles = 1
+        tile_step = 1
+    for tile in range(0, num_tiles):
+        pid = pid0 + tile * tile_step
+        width = GROUP_M * grid_n
+        group_id = pid // width
+        group_size = min(grid_m - group_id * GROUP_M, GROUP_M)
+        pid_m = group_id * GROUP_M + (pid % group_size)
+        pid_n = (pid % width) // group_size
 
-    offs_am = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    offs_bn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    offs_k = tl.arange(0, BLOCK_SIZE_K)
+        offs_am = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+        offs_bn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+        offs_k = tl.arange(0, BLOCK_SIZE_K)
 
-    a_ptrs = a_ptr + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
-    b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
+        a_ptrs = a_ptr + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
+        b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
 
-    accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-    for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
+        accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+        if STATIC_K:
+            # Unrolled trip count: the dynamic loop miscompiles the loop-carried fp32 tl.dot accumulator.
+            for k in tl.static_range(K_BLOCKS):
+                if EVEN:
+                    a = tl.load(a_ptrs)
+                    b = tl.load(b_ptrs)
+                else:
+                    k_remaining = K - k * BLOCK_SIZE_K
+                    a = tl.load(
+                        a_ptrs,
+                        mask=(offs_am[:, None] < M) & (offs_k[None, :] < k_remaining),
+                        other=0.0,
+                    )
+                    b = tl.load(
+                        b_ptrs,
+                        mask=(offs_k[:, None] < k_remaining) & (offs_bn[None, :] < N),
+                        other=0.0,
+                    )
+                accumulator += tl.dot(a, b, allow_tf32=False)
+                a_ptrs += BLOCK_SIZE_K * stride_ak
+                b_ptrs += BLOCK_SIZE_K * stride_bk
+        else:
+            if K_BLOCKS > 0:
+                k_bound = K_BLOCKS
+            elif SINGLE_K:
+                k_bound = 1
+            else:
+                k_bound = tl.cdiv(K, BLOCK_SIZE_K)
+            for k in range(0, k_bound):
+                if EVEN:
+                    # When all three dimensions are divisible by the tile, no out-of-bounds
+                    # elements exist, so compile time keeps only the unmasked dot pipeline
+                    a = tl.load(a_ptrs)
+                    b = tl.load(b_ptrs)
+                else:
+                    k_remaining = K - k * BLOCK_SIZE_K
+                    a = tl.load(
+                        a_ptrs,
+                        mask=(offs_am[:, None] < M) & (offs_k[None, :] < k_remaining),
+                        other=0.0,
+                    )
+                    b = tl.load(
+                        b_ptrs,
+                        mask=(offs_k[:, None] < k_remaining) & (offs_bn[None, :] < N),
+                        other=0.0,
+                    )
+                accumulator += tl.dot(a, b, allow_tf32=False)
+                a_ptrs += BLOCK_SIZE_K * stride_ak
+                b_ptrs += BLOCK_SIZE_K * stride_bk
+
+        offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+        offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+        c_ptrs = c_ptr + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
+        # PyTorch ignores bias, including NaN and Inf values, when beta is zero.
+        if SKIP_BIAS:
+            accumulator = accumulator * alpha
+        else:
+            if BIAS_IS_VECTOR:
+                if EVEN:
+                    bias = tl.load(i_ptr + offs_cn * stride_in)[None, :]
+                else:
+                    bias = tl.load(
+                        i_ptr + offs_cn * stride_in, mask=offs_cn < N, other=0.0
+                    )[None, :]
+            elif BIAS_IS_COLVEC:
+                if EVEN:
+                    bias = tl.load(i_ptr + offs_cm * stride_im)[:, None]
+                else:
+                    bias = tl.load(
+                        i_ptr + offs_cm * stride_im, mask=offs_cm < M, other=0.0
+                    )[:, None]
+            elif BIAS_IS_SCALAR:
+                bias = tl.load(i_ptr)
+            else:
+                i_ptrs = (
+                    i_ptr + stride_im * offs_cm[:, None] + stride_in * offs_cn[None, :]
+                )
+                if EVEN:
+                    bias = tl.load(i_ptrs)
+                else:
+                    c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
+                    bias = tl.load(i_ptrs, mask=c_mask, other=0.0)
+            if UNIT_SCALE and (
+                EVEN or not (BIAS_IS_VECTOR or BIAS_IS_SCALAR or BIAS_IS_COLVEC)
+            ):
+                accumulator = accumulator + bias
+            elif UNIT_SCALE and BIAS_IS_VECTOR:
+                vector_bias = bias.to(tl.float32) + tl.zeros(
+                    (BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32
+                )
+                accumulator = accumulator + vector_bias
+            elif UNIT_SCALE and BIAS_IS_COLVEC:
+                col_bias = tl.load(
+                    i_ptr + offs_cm[:, None] * stride_im + offs_cn[None, :] * 0,
+                    mask=(offs_cm[:, None] < M) & (offs_cn[None, :] < N),
+                    other=0.0,
+                )
+                accumulator = accumulator + col_bias.to(tl.float32)
+            elif UNIT_SCALE:
+                scalar_bias = tl.load(i_ptr).to(tl.float32) + tl.zeros(
+                    (BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32
+                )
+                accumulator = accumulator + scalar_bias
+            else:
+                accumulator = accumulator * alpha + bias * beta
+        c = accumulator.to(c_ptr.dtype.element_ty)
         if EVEN:
-            # When all three dimensions are divisible by the tile, no out-of-bounds elements exist, so compile time
-            # keeps only the unmasked dot pipeline
-            a = tl.load(a_ptrs)
-            b = tl.load(b_ptrs)
+            tl.store(c_ptrs, c)
         else:
-            k_remaining = K - k * BLOCK_SIZE_K
-            a = tl.load(
-                a_ptrs,
-                mask=(offs_am[:, None] < M) & (offs_k[None, :] < k_remaining),
-                other=0.0,
-            )
-            b = tl.load(
-                b_ptrs,
-                mask=(offs_k[:, None] < k_remaining) & (offs_bn[None, :] < N),
-                other=0.0,
-            )
-        accumulator += tl.dot(a, b, allow_tf32=False)
-        a_ptrs += BLOCK_SIZE_K * stride_ak
-        b_ptrs += BLOCK_SIZE_K * stride_bk
-
-    offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    c_ptrs = c_ptr + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
-    # PyTorch ignores bias, including NaN and Inf values, when beta is zero.
-    if SKIP_BIAS:
-        accumulator = accumulator * alpha
-    else:
-        if BIAS_IS_VECTOR:
-            if EVEN:
-                bias = tl.load(i_ptr + offs_cn * stride_in)[None, :]
-            else:
-                bias = tl.load(
-                    i_ptr + offs_cn * stride_in, mask=offs_cn < N, other=0.0
-                )[None, :]
-        elif BIAS_IS_COLVEC:
-            if EVEN:
-                bias = tl.load(i_ptr + offs_cm * stride_im)[:, None]
-            else:
-                bias = tl.load(
-                    i_ptr + offs_cm * stride_im, mask=offs_cm < M, other=0.0
-                )[:, None]
-        elif BIAS_IS_SCALAR:
-            bias = tl.load(i_ptr)
-        else:
-            i_ptrs = i_ptr + stride_im * offs_cm[:, None] + stride_in * offs_cn[None, :]
-            if EVEN:
-                bias = tl.load(i_ptrs)
-            else:
-                c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
-                bias = tl.load(i_ptrs, mask=c_mask, other=0.0)
-        accumulator = accumulator * alpha + bias * beta
-    c = accumulator.to(c_ptr.dtype.element_ty)
-    if EVEN:
-        tl.store(c_ptrs, c)
-    else:
-        c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
-        tl.store(c_ptrs, c, mask=c_mask)
+            c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
+            tl.store(c_ptrs, c, mask=c_mask)
 
 
 @libentry()
@@ -414,7 +498,58 @@ def _launch_addmm_n1(bias, mat1, mat2, out, beta, alpha):
     return out
 
 
-def _launch_addmm(bias, mat1, mat2, out, beta, alpha, config_fn):
+def _launch_addmm_split_bias(
+    mat1, mat2, bias, out, M, N, K, stride_am, stride_ak, stride_bk, stride_bn
+):
+    # Large 16-bit GEMMs: a separate flat bias add keeps the BK=512 mainloop fast (fused bias loses occupancy).
+    block_m, block_n, block_k = 256, 128, 512
+    grid = (triton.cdiv(M, block_m) * triton.cdiv(N, block_n),)
+    device_scope = (
+        _NULL_CONTEXT
+        if mat1.device.index == torch_device_fn.current_device()
+        else torch_device_fn.device(mat1.device)
+    )
+    with device_scope:
+        addmm_kernel[grid](
+            mat1,
+            mat2,
+            bias,
+            out,
+            1,
+            1,
+            M,
+            N,
+            K,
+            stride_am,
+            stride_ak,
+            stride_bk,
+            stride_bn,
+            0,
+            0,
+            out.stride(0),
+            out.stride(1),
+            BLOCK_SIZE_M=block_m,
+            BLOCK_SIZE_N=block_n,
+            BLOCK_SIZE_K=block_k,
+            GROUP_M=6,
+            EVEN=True,
+            BIAS_IS_VECTOR=False,
+            BIAS_IS_SCALAR=False,
+            BIAS_IS_COLVEC=False,
+            SKIP_BIAS=True,
+            UNIT_SCALE=True,
+            K_BLOCKS=K // block_k,
+            STATIC_K=False,
+            num_warps=2,
+            num_stages=1,
+        )
+    _launch_add_flat(out, bias, out, 1.0)
+    return out
+
+
+def _launch_addmm(
+    bias, mat1, mat2, out, beta, alpha, config_fn, group_m=None, unit_scale=None
+):
     M, K = mat1.shape
     _, N = mat2.shape
 
@@ -432,10 +567,64 @@ def _launch_addmm(bias, mat1, mat2, out, beta, alpha, config_fn):
 
     bias, bias_sm, bias_sn, is_vector, is_scalar, is_colvec = _classify_bias(bias, M, N)
 
-    BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages = _cached_config(
-        config_fn, M, N, K, mat1.dtype
+    if (
+        alpha == 1
+        and beta == 1
+        and mat1.dtype in (torch.float16, torch.bfloat16)
+        and out.dtype == mat1.dtype
+        and bias.dtype == mat1.dtype
+        and bias.shape == (M, N)
+        and bias.stride(1) == 1
+        and bias.stride(0) == N
+        and out.stride(1) == 1
+        and out.stride(0) == N
+        and not (is_vector or is_scalar or is_colvec)
+        and M % 256 == 0
+        and N % 128 == 0
+        and K % 512 == 0
+        and M * N <= (1 << 31) - 1
+        and M * N * K >= _SPLIT_BIAS_EPILOGUE_WORK_THRESHOLD
+    ):
+        return _launch_addmm_split_bias(
+            mat1, mat2, bias, out, M, N, K, stride_am, stride_ak, stride_bk, stride_bn
+        )
+
+    vector_config = (
+        _select_addmm_vector_bias_config(M, N, K, mat1.dtype) if is_vector else None
     )
-    even = (M % BLOCK_M == 0) and (N % BLOCK_N == 0) and (K % BLOCK_K == 0)
+    persistent = False
+    num_programs = 0
+    if vector_config is not None:
+        BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages = vector_config
+        even = True
+        static_k = False
+        k_blocks = triton.cdiv(K, BLOCK_K)
+        default_group_m = 3 if M >= 2048 else 8
+        total_tiles = triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N)
+        # Persistent 48-program grid keeps the swizzled tile window synchronized across resident programs.
+        persistent = total_tiles >= 48
+        num_programs = 48 if persistent else 0
+    else:
+        static_config = _cached_static_config(M, N, K, mat1.dtype)
+        if static_config is not None:
+            BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages, static_k = static_config
+            even = (M % BLOCK_M == 0) and (N % BLOCK_N == 0) and (K % BLOCK_K == 0)
+            k_blocks = triton.cdiv(K, BLOCK_K)
+            # Swizzle group size tuned for L2 tile reuse on the 16-bit static tier.
+            default_group_m = 6 if M >= 4096 else 2 if M >= 2048 else 8
+        else:
+            BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages = _cached_config(
+                config_fn, M, N, K, mat1.dtype
+            )
+            even = (M % BLOCK_M == 0) and (N % BLOCK_N == 0) and (K % BLOCK_K == 0)
+            static_k = False
+            k_blocks = 0
+            default_group_m = 8
+    if group_m is None:
+        group_m = default_group_m
+    if unit_scale is None:
+        unit_scale = bool(alpha == 1 and beta == 1)
+    single_k = 0 < K <= BLOCK_K
 
     # A non-row-major out (e.g. a .t() view) under "masked + row-contiguous" vectorized stores would only write
     # the tile's first row; here we fall back to the safe path: write into a contiguous temporary buffer, then copy back
@@ -446,7 +635,8 @@ def _launch_addmm(bias, mat1, mat2, out, beta, alpha, config_fn):
         store_out = torch.empty((M, N), device=out.device, dtype=out.dtype)
     stride_cm, stride_cn = store_out.stride()
 
-    grid = (triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N),)
+    total_tiles = triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N)
+    grid = (min(num_programs, total_tiles),) if persistent else (total_tiles,)
     # When the current device already matches, skip one context switch (~2-3us/call, same as arange)
     device_scope = (
         _NULL_CONTEXT
@@ -475,12 +665,18 @@ def _launch_addmm(bias, mat1, mat2, out, beta, alpha, config_fn):
             BLOCK_SIZE_M=BLOCK_M,
             BLOCK_SIZE_N=BLOCK_N,
             BLOCK_SIZE_K=BLOCK_K,
-            GROUP_M=8,
+            GROUP_M=group_m,
             EVEN=even,
             BIAS_IS_VECTOR=is_vector,
             BIAS_IS_SCALAR=is_scalar,
             BIAS_IS_COLVEC=is_colvec,
             SKIP_BIAS=bool(beta == 0),
+            UNIT_SCALE=unit_scale,
+            SINGLE_K=single_k,
+            K_BLOCKS=k_blocks,
+            STATIC_K=static_k,
+            PERSISTENT=persistent,
+            NUM_PROGRAMS=num_programs,
             num_warps=num_warps,
             num_stages=num_stages,
         )
@@ -490,22 +686,13 @@ def _launch_addmm(bias, mat1, mat2, out, beta, alpha, config_fn):
 
 
 def addmm(bias, mat1, mat2, *, beta=1, alpha=1):
-    logger.debug("GEMS_ENFLAME ADDMM")
+    logger.debug("GEMS_ENFLAME_GCU400 ADDMM")
     assert mat1.shape[1] == mat2.shape[0], "Incompatible dimensions"
     if bias.numel() != 1 and bias.shape != (mat1.shape[0], mat2.shape[1]):
         # Common fast path (bias shape already equals out) skips one broadcastable_to call
         assert broadcastable_to(
             bias.shape, (mat1.shape[0], mat2.shape[1])
         ), "Incompatible input shape"
-    # Saturated / long-K segment: delegate to the captured native kernel.
-    # Bit-identical to the torch.addmm production path (the native kernel
-    # broadcasts the bias, honors beta==0 NaN/Inf semantics and takes
-    # arbitrary strides directly - no .contiguous() copies), with ~zero
-    # dispatch overhead (mm/bmm precedent).
-    if _should_delegate_to_native(bias, mat1, mat2):
-        return _NATIVE_ADDMM.call_boxed(
-            _DEVICE_KEYSET, bias, mat1, mat2, beta=beta, alpha=alpha
-        )
     # new_empty reuses an existing tensor's device/dtype, saving one
     # device/dtype resolution versus torch.empty(device=...) (this round's A/B: 85us -> 81us)
     out = mat1.new_empty((mat1.shape[0], mat2.shape[1]))
@@ -513,7 +700,7 @@ def addmm(bias, mat1, mat2, *, beta=1, alpha=1):
 
 
 def addmm_out(bias, mat1, mat2, *, beta=1, alpha=1, out=None):
-    logger.debug("GEMS_ENFLAME ADDMM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ADDMM_OUT")
     assert mat1.shape[1] == mat2.shape[0], "Incompatible dimensions"
     if bias.numel() != 1 and bias.shape != (mat1.shape[0], mat2.shape[1]):
         # Common fast path (bias shape already equals out) skips one broadcastable_to call
@@ -524,19 +711,4 @@ def addmm_out(bias, mat1, mat2, *, beta=1, alpha=1, out=None):
         out = mat1.new_empty((mat1.shape[0], mat2.shape[1]))
     else:
         assert out.shape == (mat1.shape[0], mat2.shape[1]), "Incompatible output shape"
-    # Native out= delegation keeps a strict fast-case guard (mm_out
-    # precedent): uniform dtypes and a contiguous out. Non-contiguous out
-    # (the .t()-view segment handled by the temp-buffer path below) and
-    # mixed-dtype calls keep the pre-campaign Triton behavior.
-    if (
-        _should_delegate_to_native(bias, mat1, mat2)
-        and _NATIVE_ADDMM_OUT is not None
-        and out.is_contiguous()
-        and out.dtype == mat1.dtype
-        and bias.dtype == mat1.dtype
-        and mat2.dtype == mat1.dtype
-    ):
-        return _NATIVE_ADDMM_OUT.call_boxed(
-            _DEVICE_KEYSET, bias, mat1, mat2, beta=beta, alpha=alpha, out=out
-        )
     return _launch_addmm(bias, mat1, mat2, out, beta, alpha, _select_addmm_out_config)

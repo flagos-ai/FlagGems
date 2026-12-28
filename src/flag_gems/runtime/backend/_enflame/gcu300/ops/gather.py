@@ -221,7 +221,7 @@ _gather_func = GatherFunction()
 
 
 def gather(inp, dim, index, out=None, sparse_grad=False):
-    logger.debug("GEMS_ENFLAME GATHER")
+    logger.debug("GEMS_ENFLAME_GCU300 GATHER")
 
     # index must have same number of dimensions as input
     if index.ndim != inp.ndim:
@@ -243,7 +243,7 @@ def gather(inp, dim, index, out=None, sparse_grad=False):
 
 
 def gather_backward(grad, self, dim, index, sparse_grad):
-    logger.debug("GEMS_ENFLAME GATHER_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU300 GATHER_BACKWARD")
     # GCU300 does not support 64-bit data types. scatter_ loads the index
     # tensor in the kernel, so an int64 index would produce a 64-bit load.
     # Convert int64 index to int32 before dispatching to scatter_.

@@ -12,10 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+
+logger = logging.getLogger(__name__)
 
 _MAX_DIMS = 8
 _MAX_BATCH = 16
@@ -459,6 +463,7 @@ def _cos_single(t):
 
 
 def foreach_cos(self=None, *args, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_COS")
     tensors = self
     if tensors is None:
         tensors = args[0] if args else None

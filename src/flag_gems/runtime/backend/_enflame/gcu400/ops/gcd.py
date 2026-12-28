@@ -182,7 +182,7 @@ def _kernel_meta(dtype):
         return gcd_kernel_i64, 256, 4, 4
     if dtype == torch.int32:
         return gcd_kernel_i32, 4096, 4, 32
-    if dtype in (torch.int8, torch.int16):
+    if dtype in (torch.int8, torch.int16, torch.uint8):
         return gcd_kernel_narrow, 4096, 8, 8
     raise TypeError(f"unsupported dtype for gcd: {dtype}")
 
@@ -228,7 +228,7 @@ def _launch_gcd(lhs, rhs, out):
 
 
 def gcd(self, other, *, out=None):
-    logger.debug("GEMS_ENFLAME GCD")
+    logger.debug("GEMS_ENFLAME_GCU400 GCD")
     lhs, rhs, promoted_dtype = _materialize_inputs(self, other)
     # The kernel is the only producer of the values, so a contiguous `out` of
     # the promoted dtype can be written in place: no staging buffer and no
@@ -246,7 +246,7 @@ def gcd(self, other, *, out=None):
 
 
 def gcd_out(self, other, *, out=None):
-    logger.debug("GEMS_ENFLAME GCD_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 GCD_OUT")
     if out is None:
         return gcd(self, other)
     return gcd(self, other, out=out)

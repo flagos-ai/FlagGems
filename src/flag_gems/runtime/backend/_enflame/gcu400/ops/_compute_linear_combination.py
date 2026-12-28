@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 # lowers to the matrix units for fp16/bf16/fp32 and is far faster than the
 # unrolled outer-product formulation, which was limited by scalar address
 # bookkeeping and by an output tile capped at 4096 elements.
-@triton.jit(do_not_specialize=["M", "K", "P"])
+@triton.jit(do_not_specialize=["M", "K", "P", "NUM_P"])
 def _compute_linear_combination_dot_kernel(
     In,  # input, viewed as (K, P) through its strides
     Coeff,  # coefficients, (M, K)
@@ -47,6 +47,7 @@ def _compute_linear_combination_dot_kernel(
     M,
     K,  # contraction length
     P,
+    NUM_P,  # number of P tiles; tiles are folded into a single flat grid axis
     IN_S0: tl.constexpr,  # stride of input dim 0
     COEFF_SM: tl.constexpr,
     COEFF_SK: tl.constexpr,
@@ -59,12 +60,14 @@ def _compute_linear_combination_dot_kernel(
     T4S: tl.constexpr,
     ACCUM: tl.constexpr,  # add into an existing ``out`` buffer
     NTAIL: tl.constexpr,  # number of (extent, stride) slots describing the tail
+    OUT_BYTE: tl.constexpr,  # 1: int8 wrap, 2: uint8 wrap, 0: native cast
     BLOCK_M: tl.constexpr,
     BLOCK_P: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
-    pid_p = tl.program_id(1)
+    pid = tl.program_id(0)
+    pid_m = pid // NUM_P
+    pid_p = pid % NUM_P
 
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_p = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
@@ -97,16 +100,21 @@ def _compute_linear_combination_dot_kernel(
         # pointer tensor across loop iterations miscompiles on this backend when
         # the loaded tile feeds ``tl.dot`` (silently wrong values for K > BLOCK_K),
         # so keep the address arithmetic purely a function of the loop index.
+        a_mask = m_mask[:, None] & k_mask[None, :]
+        b_mask = k_mask[:, None] & p_mask[None, :]
         av = tl.load(
             coeff_base + offs_k[None, :] * COEFF_SK,
-            mask=m_mask[:, None] & k_mask[None, :],
+            mask=a_mask,
             other=0.0,
         )
         bv = tl.load(
             In + offs_k[:, None] * IN_S0 + in_off_p[None, :],
-            mask=k_mask[:, None] & p_mask[None, :],
+            mask=b_mask,
             other=0.0,
         )
+        # Masked lanes feeding tl.dot keep stale values on this backend unless zeroed.
+        av = tl.where(a_mask, av, tl.zeros_like(av))
+        bv = tl.where(b_mask, bv, tl.zeros_like(bv))
         acc = tl.dot(av, bv, acc, allow_tf32=False)
 
     # The output is always contiguous, i.e. flat (M, P) with row stride P.
@@ -114,10 +122,20 @@ def _compute_linear_combination_dot_kernel(
     store_mask = m_mask[:, None] & p_mask[None, :]
     if ACCUM:
         acc += tl.load(out_ptrs, mask=store_mask, other=0.0).to(tl.float32)
-    tl.store(out_ptrs, acc.to(Out.dtype.element_ty), mask=store_mask)
+    if OUT_BYTE != 0:
+        # aten keeps the integer dtype and wraps the sum mod 2**bits; a
+        # narrowing float cast would saturate instead.
+        byte_val = acc.to(tl.int32) & 0xFF
+        if OUT_BYTE == 1:
+            byte_val = tl.where(byte_val >= 128, byte_val - 256, byte_val)
+            tl.store(out_ptrs, byte_val.to(tl.int8), mask=store_mask)
+        else:
+            tl.store(out_ptrs, byte_val.to(tl.uint8), mask=store_mask)
+    else:
+        tl.store(out_ptrs, acc.to(Out.dtype.element_ty), mask=store_mask)
 
 
-@triton.jit(do_not_specialize=["M", "K", "P"])
+@triton.jit(do_not_specialize=["M", "K", "P", "NUM_P"])
 def _compute_linear_combination_kernel(
     In,  # input, viewed as (n0, P) through its strides
     Coeff,  # coefficients, (m, n)
@@ -125,6 +143,7 @@ def _compute_linear_combination_kernel(
     M,
     K,  # contraction length
     P,
+    NUM_P,  # number of P tiles; tiles are folded into a single flat grid axis
     IN_S0: tl.constexpr,  # stride of input dim 0
     COEFF_SM: tl.constexpr,
     COEFF_SK: tl.constexpr,
@@ -137,12 +156,14 @@ def _compute_linear_combination_kernel(
     T4S: tl.constexpr,
     ACCUM: tl.constexpr,  # add into an existing ``out`` buffer
     NTAIL: tl.constexpr,  # number of (extent, stride) slots describing the tail
+    OUT_BYTE: tl.constexpr,  # 1: int8 wrap, 2: uint8 wrap, 0: native cast
     BLOCK_M: tl.constexpr,
     BLOCK_P: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
-    pid_p = tl.program_id(1)
+    pid = tl.program_id(0)
+    pid_m = pid // NUM_P
+    pid_p = pid % NUM_P
 
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_p = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
@@ -188,7 +209,17 @@ def _compute_linear_combination_kernel(
     store_mask = m_mask[:, None] & p_mask[None, :]
     if ACCUM:
         acc += tl.load(out_ptrs, mask=store_mask, other=0.0).to(tl.float32)
-    tl.store(out_ptrs, acc.to(Out.dtype.element_ty), mask=store_mask)
+    if OUT_BYTE != 0:
+        # aten keeps the integer dtype and wraps the sum mod 2**bits; a
+        # narrowing float cast would saturate instead.
+        byte_val = acc.to(tl.int32) & 0xFF
+        if OUT_BYTE == 1:
+            byte_val = tl.where(byte_val >= 128, byte_val - 256, byte_val)
+            tl.store(out_ptrs, byte_val.to(tl.int8), mask=store_mask)
+        else:
+            tl.store(out_ptrs, byte_val.to(tl.uint8), mask=store_mask)
+    else:
+        tl.store(out_ptrs, acc.to(Out.dtype.element_ty), mask=store_mask)
 
 
 def _next_pow2(x):
@@ -230,7 +261,7 @@ _dot_usable = True
 def _compute_linear_combination(input, coefficients, *, out=None):
     global _dot_usable
 
-    logger.debug("GEMS_ENFLAME _COMPUTE_LINEAR_COMBINATION")
+    logger.debug("GEMS_ENFLAME_GCU400 _COMPUTE_LINEAR_COMBINATION")
     assert input.ndimension() > 0 and input.numel() > 0, "Empty tensor not supported"
 
     # coefficients is [m, n]; input is [n, ...]
@@ -273,19 +304,27 @@ def _compute_linear_combination(input, coefficients, *, out=None):
     # supplied most-rapidly-varying-first.
     ntail = len(extents)
 
+    if write_out.dtype == torch.int8:
+        out_byte_mode = 1
+    elif write_out.dtype == torch.uint8:
+        out_byte_mode = 2
+    else:
+        out_byte_mode = 0
+
     use_dot = (
         _dot_usable and input.dtype == coefficients.dtype and input.dtype in _DOT_DTYPES
     )
 
     if use_dot:
-        block_m = min(max(_next_pow2(m), 16), 64)
-        # Wide P tiles amortise the per-tile reload of the coefficient block;
-        # for very wide problems a 512-wide tile measured faster (fewer, larger
-        # CTAs), while narrower problems prefer staying at 256.
-        block_p = min(max(_next_pow2(N), 16), 512 if N >= 2048 else 256)
-        block_k = min(max(_next_pow2(n), 16), 128)
+        block_m = min(max(_next_pow2(m), 16), 128 if m >= 256 else 64)
+        # Narrow P tiles raise CTA parallelism on this backend; wide fp16/bf16 K
+        # tiles amortise the loop, while fp32 stays at 256 to bound DSM usage.
+        block_p = min(max(_next_pow2(N), 16), 128)
+        block_k_cap = 256 if input.dtype == torch.float32 else 512
+        block_k = min(max(_next_pow2(n), 16), block_k_cap)
         num_stages = 3 if n >= 128 else 2
-        grid = (triton.cdiv(m, block_m), triton.cdiv(N, block_p))
+        num_p_blocks = triton.cdiv(N, block_p)
+        grid = (triton.cdiv(m, block_m) * num_p_blocks,)
         try:
             with torch_device_fn.device(input.device):
                 _compute_linear_combination_dot_kernel[grid](
@@ -295,6 +334,7 @@ def _compute_linear_combination(input, coefficients, *, out=None):
                     m,
                     n,
                     N,
+                    num_p_blocks,
                     IN_S0=input.stride(0),
                     COEFF_SM=coefficients.stride(0),
                     COEFF_SK=coefficients.stride(1),
@@ -307,10 +347,11 @@ def _compute_linear_combination(input, coefficients, *, out=None):
                     T4S=slots[3][1],
                     ACCUM=accum,
                     NTAIL=ntail,
+                    OUT_BYTE=out_byte_mode,
                     BLOCK_M=block_m,
                     BLOCK_P=block_p,
                     BLOCK_K=block_k,
-                    num_warps=4,
+                    num_warps=2,
                     num_stages=num_stages,
                 )
             if write_out is not out:
@@ -340,7 +381,8 @@ def _compute_linear_combination(input, coefficients, *, out=None):
     else:
         num_warps = 4
 
-    grid = (triton.cdiv(m, block_m), triton.cdiv(N, block_p))
+    num_p_blocks = triton.cdiv(N, block_p)
+    grid = (triton.cdiv(m, block_m) * num_p_blocks,)
     with torch_device_fn.device(input.device):
         _compute_linear_combination_kernel[grid](
             input,
@@ -349,6 +391,7 @@ def _compute_linear_combination(input, coefficients, *, out=None):
             m,
             n,
             N,
+            num_p_blocks,
             IN_S0=input.stride(0),
             COEFF_SM=coefficients.stride(0),
             COEFF_SK=coefficients.stride(1),
@@ -361,6 +404,7 @@ def _compute_linear_combination(input, coefficients, *, out=None):
             T4S=slots[3][1],
             ACCUM=accum,
             NTAIL=ntail,
+            OUT_BYTE=out_byte_mode,
             BLOCK_M=block_m,
             BLOCK_P=block_p,
             BLOCK_K=block_k,
@@ -373,5 +417,5 @@ def _compute_linear_combination(input, coefficients, *, out=None):
 
 
 def _compute_linear_combination_out(input, coefficients, *, out=None):
-    logger.debug("GEMS_ENFLAME _COMPUTE_LINEAR_COMBINATION_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 _COMPUTE_LINEAR_COMBINATION_OUT")
     return _compute_linear_combination(input, coefficients, out=out)

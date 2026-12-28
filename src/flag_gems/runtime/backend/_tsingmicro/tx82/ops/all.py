@@ -102,7 +102,7 @@ def all_kernel_2(mid, out, MID_SIZE, BLOCK_MID: tl.constexpr):
 
 
 def all(inp):
-    logger.debug("GEMS_TSINGMICRO ALL")
+    logger.debug("GEMS_TSINGMICRO_TX82 ALL")
     n_elements = inp.numel()
     if n_elements == 0:
         return torch.empty([], dtype=torch.bool, device=inp.device)

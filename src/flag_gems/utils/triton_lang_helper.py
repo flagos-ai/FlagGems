@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import importlib
+import inspect
 
 import triton
 import triton.language as tl
@@ -1392,6 +1393,16 @@ def _fallback_fast_tanf(x):
 
 
 @triton.jit
+def _fallback_fast_expf(x):
+    return tl.exp(x)
+
+
+@triton.jit
+def _fallback_fast_dividef(x, y):
+    return x / y
+
+
+@triton.jit
 def _fallback_ffs(x):
     # 1-based index of the lowest set bit (0 for x == 0), matching libdevice
     # ffs/ffsll; used where the backend lacks it (e.g. HIP). Binary search over
@@ -1425,15 +1436,102 @@ def _fallback_ffs(x):
     return tl.where(x == 0, zero, n + 1).to(tl.int32)
 
 
+@triton.jit
+def _fallback_add_rn(x, y):
+    # add.rn is a plain round-to-nearest add, which `+` already is.
+    return x + y
+
+
+@triton.jit
+def _fallback_mul_rn(x, y):
+    return x * y
+
+
+@triton.jit
+def _fallback_log(x):
+    return tl.log(x)
+
+
+@triton.jit
+def _fallback_log1p(x):
+    # log(1 + x) cancels below 1/16; there the series x - x^2/2 + ... is exact
+    # to fp32.
+    t = 1.0 / 7 - x * 0.125
+    t = 1.0 / 6 - x * t
+    t = 1.0 / 5 - x * t
+    t = 1.0 / 4 - x * t
+    t = 1.0 / 3 - x * t
+    t = 1.0 / 2 - x * t
+    series = x * (1.0 - x * t)
+    return tl.where(tl.abs(x) < 0.0625, series, tl.log(1.0 + x))
+
+
+@triton.jit
+def _fallback_atanh(x):
+    # 0.5 * log((1 + x) / (1 - x)) cancels catastrophically near zero.
+    return 0.5 * (_fallback_log1p(x) - _fallback_log1p(-x))
+
+
+@triton.jit
+def _fallback_sinh(x):
+    return (tl.exp(x) - tl.exp(-x)) * 0.5
+
+
+@triton.jit
+def _fallback_cosh(x):
+    return (tl.exp(x) + tl.exp(-x)) * 0.5
+
+
+@triton.jit
+def _fallback_hypot(x, y):
+    # Scale by the larger operand so the squares cannot overflow.
+    big = tl.maximum(tl.abs(x), tl.abs(y))
+    small = tl.minimum(tl.abs(x), tl.abs(y))
+    q = small / tl.where(big == 0.0, 1.0, big)
+    return tl.where(big == 0.0, 0.0, big * tl.sqrt(1.0 + q * q))
+
+
+@triton.jit
+def _fallback_signbit(x):
+    # The sign bit, not `x < 0`: -0.0 is negative too. 16-bit inputs widen, so
+    # only two bit patterns need handling.
+    if x.dtype == tl.float64:
+        bits = x.to(tl.int64, bitcast=True)
+    else:
+        bits = x.to(tl.float32).to(tl.int32, bitcast=True)
+    return (bits < 0).to(tl.int32)
+
+
+@triton.jit
+def _fallback_erfcx(x):
+    # exp(x^2) * erfc(x) cancels for small x; above 1.5 the continued fraction
+    # 1 / (sqrt(pi) * (x + 1/2 / (x + 1 / (x + ...)))) is stable. Negative x
+    # follows from erfcx(-|x|) = 2 * exp(x^2) - erfcx(|x|).
+    a = tl.abs(x)
+    t = tl.where(a == 0.0, 1.0, a)
+    for i in tl.static_range(20):
+        t = a + 0.5 * (20 - i) / t
+    cf = 1.0 / (1.7724538509055159 * t)
+    e = tl.exp(a * a)
+    pos = tl.where(a < 1.5, e * (1.0 - tl.math.erf(a)), cf)
+    return tl.where(x < 0.0, 2.0 * e - pos, pos)
+
+
 _FALLBACK_SYMBOLS = {
+    "add_rn": _fallback_add_rn,
+    "atanh": _fallback_atanh,
+    "cosh": _fallback_cosh,
     "pow": _fallback_pow,
     "asin": _fallback_asin,
     "div_rn": _fallback_div_rn,
     "div_rz": _fallback_div_rz,
     "tanh": _fallback_tanh,
     "erfc": _fallback_erfc,
+    "erfcx": _fallback_erfcx,
     "erfinv": _fallback_erfinv,
     "fast_cosf": _fallback_fast_cosf,
+    "fast_dividef": _fallback_fast_dividef,
+    "fast_expf": _fallback_fast_expf,
     "fast_log10f": _fallback_fast_log10f,
     "fast_log2f": _fallback_fast_log2f,
     "fast_logf": _fallback_fast_logf,
@@ -1442,22 +1540,52 @@ _FALLBACK_SYMBOLS = {
     "ffs": _fallback_ffs,
     "finitef": _fallback_isfinite,
     "floor": _fallback_floor,
+    "hypot": _fallback_hypot,
     "isfinited": _fallback_isfinite,
     "j0": _fallback_j0,
     "j1": _fallback_j1,
     "lgamma": _fallback_lgamma,
+    "log": _fallback_log,
+    "log1p": _fallback_log1p,
     "log2": _fallback_log2,
+    "mul_rn": _fallback_mul_rn,
     "nextafter": _fallback_nextafter,
     "normcdfinv": _fallback_normcdfinv,
     "rcp_rn": _fallback_rcp_rn,
+    "signbit": _fallback_signbit,
+    "sinh": _fallback_sinh,
     "sinpi": _fallback_sinpi,
     "y0": _fallback_y0,
     "y1": _fallback_y1,
 }
 
 
+def _is_unimplemented_extern(module, name):
+    """True when the vendor libdevice declares ``name`` but leaves it a stub.
+
+    Some vendor builds (MUSA) list every missing extern as a ``@core.extern``
+    whose body raises NotImplementedError, so ``hasattr`` succeeds while the
+    kernel still fails to compile.
+    """
+    fn = getattr(module, name, None)
+    if fn is None:
+        return False
+    try:
+        return "raise NotImplementedError" in inspect.getsource(inspect.unwrap(fn))
+    except (OSError, TypeError):
+        return False
+
+
 def _patch_missing_symbols(module, names):
     for name in names:
+        # Some vendor libdevice builds expose nearbyint as an unimplemented
+        # stub (MUSA); treat it like a missing symbol so the rint alias below
+        # can take over.
+        if name == "nearbyint" and _is_unimplemented_extern(module, "nearbyint"):
+            replacement = getattr(module, "rint", None)
+            if replacement is not None and not _is_unimplemented_extern(module, "rint"):
+                setattr(module, name, replacement)
+                continue
         if hasattr(module, name):
             continue
         # Some CPU libdevice implementations expose rint but omit nearbyint.
@@ -1492,11 +1620,14 @@ tl_extra_shim = _patch_missing_symbols(
     tl_extra_shim,
     (
         "acos",
+        "add_rn",
         "asin",
         "atan",
         "j0",
         "j1",
         "atan2",
+        "atanh",
+        "cosh",
         "div_rn",
         "div_rz",
         "erf",
@@ -1506,7 +1637,9 @@ tl_extra_shim = _patch_missing_symbols(
         "exp",
         "exp2",
         "fast_cosf",
+        "fast_dividef",
         "fast_erf",
+        "fast_expf",
         "fast_gelu",
         "fast_log10f",
         "fast_log2f",
@@ -1520,12 +1653,15 @@ tl_extra_shim = _patch_missing_symbols(
         "floor",
         "gelu_none",
         "gelu_tanh",
+        "hypot",
         "isfinited",
         "isinf",
         "isnan",
         "lgamma",
         "log",
+        "log1p",
         "log2",
+        "mul_rn",
         "nearbyint",
         "nextafter",
         "normcdfinv",
@@ -1533,7 +1669,9 @@ tl_extra_shim = _patch_missing_symbols(
         "rcp_rn",
         "rint",
         "rsqrt",
+        "signbit",
         "silu",
+        "sinh",
         "sinpi",
         "tan",
         "tanh",

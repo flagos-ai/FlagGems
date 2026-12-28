@@ -43,11 +43,9 @@ def _assert_bsr_close(res_out, ref_out, dtype):
     assert ref_out.layout == torch.sparse_bsr
     assert res_out.shape == ref_out.shape
 
-    res_dense = res_out.to_dense()
-    ref_dense = ref_out.to_dense()
-    if not utils.TO_CPU:
-        ref_dense = ref_dense.to(flag_gems.device)
-    utils.gems_assert_close(res_dense, ref_dense, dtype)
+    utils.gems_assert_equal(res_out.crow_indices(), ref_out.crow_indices())
+    utils.gems_assert_equal(res_out.col_indices(), ref_out.col_indices())
+    utils.gems_assert_close(res_out.values(), ref_out.values(), dtype)
 
 
 @pytest.mark.sparse_bsr_tensor
