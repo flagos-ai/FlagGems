@@ -523,6 +523,7 @@ from .not_equal import not_equal, not_equal_scalar
 from .ones import ones
 from .ones_like import ones_like
 from .outer import outer
+from .pad import pad
 from .pad_sequence import pad_sequence
 from .pairwise_distance import pairwise_distance
 from .permute_copy import permute_copy
@@ -1233,6 +1234,7 @@ __all__ = [
     "ones",
     "ones_like",
     "outer",
+    "pad",
     "pad_sequence",
     "pairwise_distance",
     "permute_copy",
