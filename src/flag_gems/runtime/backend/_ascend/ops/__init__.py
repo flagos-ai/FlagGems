@@ -455,6 +455,7 @@ from .logical_not import logical_not, logical_not_
 from .logical_xor_ import logical_xor_
 from .logit import logit
 from .logit_ import logit_
+from .logit_out import logit_out
 from .lt_ import lt_
 from .lt_scalar import lt_scalar
 from .lt_scalar_ import lt_scalar_
@@ -1122,6 +1123,7 @@ __all__ = [
     "logical_xor_",
     "logit",
     "logit_",
+    "logit_out",
     "lt_",
     "lt_scalar",
     "lt_scalar_",
