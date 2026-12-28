@@ -1043,6 +1043,7 @@ from flag_gems.ops.gcd_ import gcd_  # noqa: F401
 from flag_gems.ops.ge import ge, ge_scalar
 from flag_gems.ops.ge_ import ge_backward_, ge_scalar_, ge_tensor_
 from flag_gems.ops.gelu import gelu, gelu_, gelu_backward
+from flag_gems.ops.gemma_rms_norm import gemma_rms_norm
 from flag_gems.ops.geometric import geometric, geometric_
 from flag_gems.ops.geqrf import geqrf, geqrf_backward
 from flag_gems.ops.ger import run as ger
@@ -2982,6 +2983,7 @@ __all__ = [
     "gelu",
     "gelu_",
     "gelu_backward",
+    "gemma_rms_norm",
     "geometric",
     "geometric_",
     "geqrf",
