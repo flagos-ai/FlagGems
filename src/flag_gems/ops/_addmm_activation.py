@@ -49,6 +49,15 @@ def _prune_oversized_configs(configs, named_args, **kwargs):
     if not limit:
         return configs
     args = {**named_args, **kwargs}
+    if args.get("MANUAL_FP64", False):
+        # One small tile keeps the MetaX manual fp64 loop cheap to autotune.
+        return [
+            triton.Config(
+                {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 16},
+                num_warps=4,
+                num_stages=1,
+            )
+        ]
     elem_size = 8 if args.get("IS_FP64", False) else 4
     kept = [c for c in configs if _config_smem_bytes(c, elem_size) <= limit]
     if kept:
@@ -100,6 +109,7 @@ def addmm_activation_kernel(
     BLOCK_SIZE_K: tl.constexpr,
     USE_GELU: tl.constexpr = False,
     IS_FP64: tl.constexpr = False,
+    MANUAL_FP64: tl.constexpr = False,
 ):
     pid_m = ext.program_id(0)
     pid_n = ext.program_id(1)
@@ -114,23 +124,39 @@ def addmm_activation_kernel(
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float64)
     else:
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-    for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
-        a = tl.load(
-            a_ptrs,
-            mask=(offs_am[:, None] < M) & (offs_k[None, :] < K - k * BLOCK_SIZE_K),
-            other=0.0,
-        )
-        b = tl.load(
-            b_ptrs,
-            mask=(offs_k[:, None] < K - k * BLOCK_SIZE_K) & (offs_bn[None, :] < N),
-            other=0.0,
-        )
-        if IS_FP64:
-            accumulator += tl.dot(a, b, allow_tf32=False)
-        else:
-            accumulator += tl.dot(a, b, out_dtype=tl.float32, allow_tf32=False)
-        a_ptrs += BLOCK_SIZE_K * stride_ak
-        b_ptrs += BLOCK_SIZE_K * stride_bk
+    if IS_FP64 and MANUAL_FP64:
+        # MACA's tl.dot lowering returns wrong fp64 results; accumulate the
+        # outer product one contraction step at a time instead.
+        for k in range(0, K):
+            a_col = tl.load(
+                a_ptr + offs_am * stride_am + k * stride_ak,
+                mask=offs_am < M,
+                other=0.0,
+            )
+            b_row = tl.load(
+                b_ptr + k * stride_bk + offs_bn * stride_bn,
+                mask=offs_bn < N,
+                other=0.0,
+            )
+            accumulator += a_col[:, None] * b_row[None, :]
+    else:
+        for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
+            a = tl.load(
+                a_ptrs,
+                mask=(offs_am[:, None] < M) & (offs_k[None, :] < K - k * BLOCK_SIZE_K),
+                other=0.0,
+            )
+            b = tl.load(
+                b_ptrs,
+                mask=(offs_k[:, None] < K - k * BLOCK_SIZE_K) & (offs_bn[None, :] < N),
+                other=0.0,
+            )
+            if IS_FP64:
+                accumulator += tl.dot(a, b, allow_tf32=False)
+            else:
+                accumulator += tl.dot(a, b, out_dtype=tl.float32, allow_tf32=False)
+            a_ptrs += BLOCK_SIZE_K * stride_ak
+            b_ptrs += BLOCK_SIZE_K * stride_bk
 
     offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
@@ -211,6 +237,8 @@ def _addmm_activation(bias, mat1, mat2, *, beta=1, alpha=1, use_gelu=False, out=
             out.stride(1),
             USE_GELU=use_gelu,
             IS_FP64=mat1.dtype == torch.float64,
+            MANUAL_FP64=mat1.dtype == torch.float64
+            and runtime.device.vendor_name == "metax",
         )
     return out
 
