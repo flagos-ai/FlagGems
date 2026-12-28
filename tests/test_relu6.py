@@ -83,8 +83,6 @@ def test_relu6_nan_propagation(dtype):
         pytest.skip("NaN propagation is only verified by the kunlunxin override")
 
 
-
-
 @pytest.mark.relu6
 @pytest.mark.parametrize("shape", cases.GRADIENT_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
