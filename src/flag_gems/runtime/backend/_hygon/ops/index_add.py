@@ -569,8 +569,7 @@ def _launch_strided_index_add(out, index_1d, src, dim: int, inp_shape_dim: int, 
     return out
 
 
-def index_add(inp, dim, index, src, alpha=1):
-    logger.debug("GEMS_HYGON INDEX_ADD")
+def _index_add_impl(inp, dim, index, src, alpha=1):
     normalized_dim = (
         dim % inp.ndim if inp.ndim > 0 and -inp.ndim <= dim < inp.ndim else dim
     )
@@ -608,6 +607,30 @@ def index_add(inp, dim, index, src, alpha=1):
 
     _launch_strided_index_add(out, index_1d, src_for_kernel, dim, inp_shape_dim, alpha)
     return out.to(inp.dtype) if accumulate_fp32 else out
+
+
+class _IndexAddOpFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, index, src, alpha):
+        ctx.dim = dim
+        ctx.save_for_backward(index)
+        ctx.alpha = alpha
+        return _index_add_impl(inp, dim, index, src, alpha)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (index,) = ctx.saved_tensors
+        from flag_gems.ops.index_add import index_add_backward
+
+        grad_src = index_add_backward(grad_output, ctx.dim, index, ctx.alpha)
+        return grad_output, None, None, grad_src, None
+
+
+def index_add(inp, dim, index, src, alpha=1):
+    logger.debug("GEMS_HYGON INDEX_ADD")
+    if torch.is_grad_enabled() and (inp.requires_grad or src.requires_grad):
+        return _IndexAddOpFunction.apply(inp, dim, index, src, alpha)
+    return _index_add_impl(inp, dim, index, src, alpha)
 
 
 def index_add_(inp, dim, index, src, alpha=1):
