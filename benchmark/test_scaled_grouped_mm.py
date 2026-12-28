@@ -22,11 +22,6 @@ from . import base, consts
 # These skips describe the currently validated runtime stacks, not every device
 # from these vendors. Revisit them when native support is added to those stacks.
 _NATIVE_UNSUPPORTED = {
-    "kunlunxin": (
-        "native torch._scaled_grouped_mm has no executable XPU kernel: the FP8 "
-        "schema ships Meta/CPU kernels only, while FP16 torch._grouped_mm does "
-        "work on the device"
-    ),
     "ascend": "CANN 9.0 has no native aten::_scaled_grouped_mm PrivateUse1 kernel",
     "hygon": "current DTK native grouped MM rejects the tested architecture",
     "metax": "MACA 3.8.1 reports grouped mm is not supported on your system",
@@ -107,6 +102,14 @@ class ScaledGroupedMMBenchmark(base.Benchmark):
 
 
 @pytest.mark.scaled_grouped_mm
+@pytest.mark.skip_native(
+    vendors="kunlunxin",
+    reason=(
+        "native torch._scaled_grouped_mm has no executable XPU kernel: the FP8 "
+        "schema ships Meta/CPU kernels only, while FP16 torch._grouped_mm does "
+        "work on the device; only the FlagGems candidate is benchmarked"
+    ),
+)
 @pytest.mark.skipif(
     flag_gems.vendor_name in _NATIVE_UNSUPPORTED,
     reason=_NATIVE_UNSUPPORTED.get(flag_gems.vendor_name, "native baseline available"),

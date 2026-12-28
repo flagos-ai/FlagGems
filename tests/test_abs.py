@@ -51,6 +51,11 @@ def test_abs_(shape, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_abs_backward(shape, dtype):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "aten abs_backward on enflame GCU returns wrong gradients for every "
+            "float dtype; the device-side reference is unusable"
+        )
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     grad = torch.randn_like(inp)
     ref_inp = utils.to_reference(inp.detach(), False).requires_grad_()
@@ -69,6 +74,11 @@ def test_abs_backward(shape, dtype):
 @pytest.mark.abs_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_abs_backward_registered_dispatch(dtype):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "aten abs_backward on enflame GCU returns wrong gradients for every "
+            "float dtype; the device-side reference is unusable"
+        )
     inp = torch.randn((64, 64), dtype=dtype, device=flag_gems.device).requires_grad_()
     grad = torch.randn_like(inp)
     ref_inp = utils.to_reference(inp.detach(), False).requires_grad_()
@@ -93,6 +103,11 @@ def test_abs_backward_registered_dispatch(dtype):
 @pytest.mark.abs_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_abs_backward_special_values(dtype):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "aten abs_backward on enflame GCU returns wrong gradients for every "
+            "float dtype; the device-side reference is unusable"
+        )
     values = [-float("inf"), -1.0, -0.0, 0.0, 1.0, float("inf"), float("nan")]
     inp = torch.tensor(values, dtype=dtype, device=flag_gems.device)
     grad = torch.ones_like(inp)
@@ -108,9 +123,18 @@ def test_abs_backward_special_values(dtype):
 
 
 @pytest.mark.abs_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="ProfilerActivity.CUDA is only available on NVIDIA hardware",
+)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_abs_backward_fused_kernel_count(dtype):
     """The backward launches one fused kernel instead of sign plus multiply."""
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "torch.profiler on enflame GCU emits no device-kernel events, "
+            "so the single-kernel launch count is unmeasurable"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     inp = torch.randn((4096,), dtype=dtype, device=flag_gems.device).requires_grad_()

@@ -19,7 +19,7 @@ import logging
 
 import torch
 
-from flag_gems.ops.cumsum import cumsum_wrapper
+from .cumsum import cumsum_wrapper
 
 logger = logging.getLogger(__name__)
 
@@ -30,13 +30,15 @@ def cumsum_(inp, dim, *, dtype=None):
         raise RuntimeError(
             "Bad in-place call: input tensor dtype and output tensor dtype should match"
         )
-    assert inp.dtype in (
-        torch.float16,
-        torch.float32,
-        torch.bfloat16,
-        torch.int16,
-        torch.int32,
-    ), f"cumsum_ only supports float/int dtypes, got {inp.dtype}"
-    result = cumsum_wrapper(inp, dim, dtype)
-    inp.copy_(result)
-    return inp
+    # A valid, non-boolean length-one scan is an identity. Keep the original
+    # allocation-free fast path; the wrapper handles scalar, empty, integer,
+    # noncontiguous, and other cases with the shared exact dtype/out contract.
+    if (
+        isinstance(dim, int)
+        and inp.ndim
+        and -inp.ndim <= dim < inp.ndim
+        and inp.shape[dim] == 1
+        and inp.dtype != torch.bool
+    ):
+        return inp
+    return cumsum_wrapper(inp, dim, inp.dtype if dtype is None else dtype, out=inp)

@@ -41,7 +41,7 @@ def diagonal_copy(
     """
     Performs the same operation as torch.diagonal, but returns a copy instead of a view.
     """
-    logger.debug("GEMS_ENFLAME DIAGONAL_COPY")
+    logger.debug("GEMS_ENFLAME_GCU300 DIAGONAL_COPY")
 
     ndim = self.ndim
     dim1 = dim1 if dim1 >= 0 else dim1 + ndim
