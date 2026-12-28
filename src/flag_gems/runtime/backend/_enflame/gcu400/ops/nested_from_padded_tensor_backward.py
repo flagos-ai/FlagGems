@@ -212,7 +212,7 @@ def nested_from_padded_tensor_backward(grad_values, offsets, padded_shape, ragge
     ``[IB, S, IN]`` (or ``[S]`` when the padded tensor is 2-D), while
     ``padded_shape`` is the shape of the original padded tensor.
     """
-    logger.debug("GEMS_ENFLAME _NESTED_FROM_PADDED_TENSOR_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 NESTED_FROM_PADDED_TENSOR_BACKWARD")
 
     if type(padded_shape) is not tuple:
         padded_shape = tuple(int(d) for d in padded_shape)

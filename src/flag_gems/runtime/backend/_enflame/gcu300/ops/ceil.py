@@ -29,12 +29,12 @@ def ceil_func(x):
 
 
 def ceil(A):
-    logger.debug("GEMS_ENFLAME CEIL")
+    logger.debug("GEMS_ENFLAME_GCU300 CEIL")
     return ceil_func(A)
 
 
 def ceil_out(A, *, out=None):
-    logger.debug("GEMS_ENFLAME CEIL_OUT")
+    logger.debug("GEMS_ENFLAME_GCU300 CEIL_OUT")
     if out is None:
         return ceil_func(A)
     ceil_func(A, out0=out)
@@ -42,6 +42,6 @@ def ceil_out(A, *, out=None):
 
 
 def ceil_(A):
-    logger.debug("GEMS_ENFLAME CEIL_")
+    logger.debug("GEMS_ENFLAME_GCU300 CEIL_")
     ceil_func(A, out0=A)
     return A

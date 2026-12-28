@@ -159,7 +159,7 @@ def diagonal_scatter_backward(
     dim2: int = 1,
 ):
     """Gradients of ``torch.diagonal_scatter`` with respect to ``self`` and ``src``."""
-    logger.debug("GEMS_ENFLAME DIAGONAL_SCATTER_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 DIAGONAL_SCATTER_BACKWARD")
 
     ndim = grad_output.ndim
     a = dim1 % ndim

@@ -21,6 +21,8 @@ returns ``None``.  Integral operands require an integral ``value``, which ATen
 enforces and the kernel relies on so the arithmetic stays integral.
 """
 
+import logging
+
 import torch
 
 from ._foreach_ternary_scalar import (
@@ -34,6 +36,8 @@ from ._foreach_ternary_scalar import (
     same_length,
 )
 
+logger = logging.getLogger(__name__)
+
 
 def _binary(ss, tensor1, tensor2):
     aa = check_tensor_list(tensor1, "tensor1")
@@ -44,6 +48,7 @@ def _binary(ss, tensor1, tensor2):
 
 
 def foreach_addcmul_scalar(self, tensor1, tensor2, value=1):
+    logger.debug("GEMS_ASCEND FOREACH_ADDCMUL_SCALAR")
     ss = check_tensor_list(self, "self")
     aa, bb = _binary(ss, tensor1, tensor2)
     count = len(ss)

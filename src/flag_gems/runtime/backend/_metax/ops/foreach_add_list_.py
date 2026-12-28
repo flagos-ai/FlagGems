@@ -32,12 +32,15 @@ the exact integer arguments and a 16-byte pointer alignment flag), so a reused
 binary is always the binary Triton would have selected itself.
 """
 
+import logging
 import numbers
 
 import torch
 import triton
 import triton.language as tl
 from triton.runtime import driver as _driver
+
+logger = logging.getLogger(__name__)
 
 # BLOCK / num_warps per dtype for the fused contiguous kernel, for tensors of
 # at most _HUGE_ELEMS elements.  Larger tensors use the smaller _HUGE_CFG tile:
@@ -421,6 +424,7 @@ def _run_mixed(selfs, others, alpha, n):
 
 
 def foreach_add_list_(self, other=None, alpha=1, *args, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_ADD_LIST_")
     if kwargs:
         if "alpha" in kwargs:
             alpha = kwargs.pop("alpha")

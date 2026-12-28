@@ -38,10 +38,14 @@ transcendentals are replaced by the corex libdevice fast variants
 exact operations via an IS_FAST constexpr.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 import triton.language.extra.corex.libdevice as _ld
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 512
 _NUM_WARPS = 4
@@ -196,6 +200,7 @@ def _igamma_strided_kernel(
 
 def igamma_(self, other):
     """run(self, other) -> self  (in-place igamma, matching torch.igamma)"""
+    logger.debug("GEMS_ILUVATAR IGAMMA_")
     shape = torch.broadcast_shapes(self.shape, other.shape)
     numel = 1
     for s in shape:

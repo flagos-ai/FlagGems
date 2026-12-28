@@ -360,7 +360,7 @@ def _gt_scalar_fast(A, B, out=None):
 
 
 def greater(A, B):
-    logger.debug("GEMS_ENFLAME GREATER")
+    logger.debug("GEMS_ENFLAME_GCU400 GREATER")
     if _gt_pair_ok(A, B):
         out = torch.empty_like(A, dtype=torch.bool)
         if _gt_pair_run(A, B, out):
@@ -369,7 +369,7 @@ def greater(A, B):
 
 
 def greater_out(A, B, *, out=None):
-    logger.debug("GEMS_ENFLAME GREATER_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 GREATER_OUT")
     if out is None:
         return greater(A, B)
     if (
