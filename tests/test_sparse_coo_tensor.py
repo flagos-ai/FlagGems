@@ -23,6 +23,8 @@ import flag_gems
 from . import accuracy_utils as utils
 from .accuracy_utils import _SKIP_FP64
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 
 def _components(nnz=37, sparse_dim=2, dense_shape=(), dtype=torch.float32):
     indices = torch.randint(0, 13, (sparse_dim, nnz), device=flag_gems.device)
@@ -81,11 +83,21 @@ def test_sparse_coo_tensor_infer_size(nnz, sparse_dim, dense_shape, dtype):
 @pytest.mark.parametrize("explicit", [False, True])
 def test_sparse_coo_tensor_conversion_and_strides(index_dtype, dtype, explicit):
     indices, values = _components(74, 2, (3,))
-    indices = indices.to(index_dtype)[:, ::2]
-    values = values[::2, ::2]
-    size = ((13, 13, 2),) if explicit else ()
-    ref = torch.sparse_coo_tensor(indices, values, *size, dtype=dtype)
-    res = flag_gems.sparse_coo_tensor(indices, values, *size, dtype=dtype)
+    if IS_KUNLUNXIN and index_dtype == torch.complex64:
+        values = values[::2, ::2]
+        size = ((13, 13, 2),) if explicit else ()
+        ref = torch.sparse_coo_tensor(indices[:, ::2], values, *size, dtype=dtype)
+        real = indices.to(torch.float32)
+        indices = torch.view_as_complex(
+            torch.stack([real, torch.zeros_like(real)], dim=-1).contiguous()
+        )[:, ::2]
+        res = flag_gems.sparse_coo_tensor(indices, values, *size, dtype=dtype)
+    else:
+        indices = indices.to(index_dtype)[:, ::2]
+        values = values[::2, ::2]
+        size = ((13, 13, 2),) if explicit else ()
+        ref = torch.sparse_coo_tensor(indices, values, *size, dtype=dtype)
+        res = flag_gems.sparse_coo_tensor(indices, values, *size, dtype=dtype)
     _assert_components(res, ref)
 
 
@@ -154,8 +166,11 @@ def test_sparse_coo_tensor_dispatch():
     lib = torch.library.Library("aten", "IMPL")
     try:
         flag_gems.only_enable(lib=lib, include=["sparse_coo_tensor"])
+        log_module = module
+        if IS_KUNLUNXIN:
+            log_module = importlib.import_module(flag_gems.sparse_coo_tensor.__module__)
         with (
-            patch.object(module.logger, "debug") as log,
+            patch.object(log_module.logger, "debug") as log,
             patch.object(module, "_infer_size", wraps=module._infer_size) as infer,
             patch.object(module, "_coo_bounds_kernel") as bounds_kernel,
         ):
@@ -226,10 +241,20 @@ def test_sparse_coo_tensor_mismatched_devices():
     "dtype", [None, pytest.param(torch.float64, marks=_SKIP_FP64), torch.float16]
 )
 def test_sparse_coo_tensor_autograd(dtype):
+    if flag_gems.vendor_name == "ascend":
+        pytest.skip(
+            "Ascend native SparseCooTensorWithDimsAndTensorsBackward reaches "
+            "an unsupported aten::mul.out"
+        )
     indices, values = _components()
     values.requires_grad_()
     result = flag_gems.sparse_coo_tensor(indices, values, dtype=dtype)
-    result.to_dense().sum().backward()
+    if IS_KUNLUNXIN:
+        result.backward(
+            torch.ones(result.shape, device=result.device, dtype=result.dtype)
+        )
+    else:
+        result.to_dense().sum().backward()
     torch.testing.assert_close(values.grad, torch.ones_like(values))
 
 

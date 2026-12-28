@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
@@ -123,9 +124,100 @@ def repeat_kernel(
         block_start += step
 
 
-def repeat(inp: torch.Tensor, sizes) -> torch.Tensor:
-    logger.debug("GEMS_HYGON REPEAT")
+@libentry()
+@triton.jit
+def _repeat_twice(X, Y, N, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    live = offsets < N
+    x = tl.load(X + offsets, live, other=0)
+    tl.store(Y + offsets, x, live)
+    tl.store(Y + N + offsets, x, live)
 
+
+@libentry()
+@triton.jit
+def _repeat_backward_kernel(
+    G,
+    DX,
+    N,
+    COPIES,
+    SHAPE: tl.constexpr,
+    REPEATS: tl.constexpr,
+    STRIDES: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    # Compute the offset within a replica only once. Replica offsets are
+    # scalar and independent of the input lane, even for strided gradients.
+    rem = idx
+    base = tl.full((BLOCK,), 0, tl.int64)
+    for d in tl.static_range(len(SHAPE) - 1, -1, -1):
+        base += (rem % SHAPE[d]) * STRIDES[d]
+        rem = rem // SHAPE[d]
+    acc = tl.full(
+        (BLOCK,), 0.0, tl.float64 if G.dtype.element_ty == tl.float64 else tl.float32
+    )
+    for copy in range(COPIES):
+        ordinal = copy.to(tl.int64)
+        offset = tl.full((), 0, tl.int64)
+        for d in tl.static_range(len(SHAPE) - 1, -1, -1):
+            if REPEATS[d] > 1:
+                offset += (ordinal % REPEATS[d]) * SHAPE[d] * STRIDES[d]
+                ordinal = ordinal // REPEATS[d]
+        acc += tl.load(G + base + offset, idx < N, other=0.0).to(acc.dtype)
+    tl.store(DX + idx, acc, idx < N)
+
+
+def repeat_backward(grad, repeats, input_shape):
+    logger.debug("GEMS_HYGON REPEAT_BACKWARD")
+    repeats = tuple(repeats)
+    shape = (1,) * (len(repeats) - len(input_shape)) + tuple(input_shape)
+    if len(shape) != len(repeats) or tuple(grad.shape) != tuple(
+        n * r for n, r in zip(shape, repeats)
+    ):
+        raise RuntimeError("repeat_backward received incompatible shapes")
+    if len(repeats) > len(input_shape) and grad.dtype in (
+        torch.float16,
+        torch.bfloat16,
+    ):
+        # The direct Hygon provider must retain the same leading-axis
+        # rounding as the common autograd bridge. The native flat sum remains
+        # appropriate when no intermediate reduced-dtype partial is required.
+        from flag_gems.ops.repeat import repeat_backward as common_repeat_backward
+
+        return common_repeat_backward(grad, repeats, input_shape)
+    out = torch.empty(input_shape, dtype=grad.dtype, device=grad.device)
+    if out.numel():
+        with torch_device_fn.device(grad.device):
+            _repeat_backward_kernel[(triton.cdiv(out.numel(), 256),)](
+                grad,
+                out,
+                out.numel(),
+                math.prod(repeats),
+                shape,
+                repeats,
+                grad.stride(),
+                256,
+            )
+    return out
+
+
+def repeat(inp: torch.Tensor, sizes) -> torch.Tensor:
+    if inp.ndim == 0 and len(sizes) == 0:
+        from flag_gems.ops.repeat import repeat as common_repeat
+
+        return common_repeat(inp, sizes)
+    if torch.is_grad_enabled() and inp.requires_grad:
+        from flag_gems.ops.repeat import RepeatAutogradFunction
+
+        # autograd.Function.forward runs with gradient recording disabled,
+        # so the same entry can keep its vendor-specific forward kernel.
+        return RepeatAutogradFunction.apply(inp, sizes, repeat)
+    logger.debug("GEMS_HYGON REPEAT")
+    return _repeat_impl(inp, sizes)
+
+
+def _repeat_impl(inp, sizes):
     in_rank = inp.dim()
     sizes_rank = len(sizes)
     in_shape = list(inp.shape)
@@ -156,6 +248,21 @@ def repeat(inp: torch.Tensor, sizes) -> torch.Tensor:
 
     out = torch.empty(out_shape, device=inp.device, dtype=inp.dtype)
     if is_empty:
+        return out
+
+    # Doubling only the leading dimension concatenates two identical
+    # contiguous regions. Load each input once, without per-axis division.
+    if (
+        sizes_list
+        and sizes_list[0] == 2
+        and all(s == 1 for s in sizes_list[1:])
+        and inp.is_contiguous()
+        and out.numel() < 2**31
+    ):
+        with torch_device_fn.device(inp.device):
+            _repeat_twice[(triton.cdiv(inp.numel(), 1024),)](
+                inp, out, inp.numel(), 1024, num_warps=4
+            )
         return out
 
     rank = len(in_shape)

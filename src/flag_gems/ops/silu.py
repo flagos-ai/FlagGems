@@ -316,8 +316,69 @@ def silu_forward(x):
         return y
 
 
+try:
+    from torch._subclasses.functional_tensor import FunctionalTensor
+except ImportError:
+    FunctionalTensor = ()
+
+
+def _needs_graph_op(inp):
+    return (
+        torch.compiler.is_compiling()
+        or inp.is_meta
+        or hasattr(inp, "fake_mode")
+        or isinstance(inp, FunctionalTensor)
+        or torch._C._functorch.is_functionaltensor(inp)
+    )
+
+
+@torch.library.custom_op("flag_gems::_silu_graph_v1", mutates_args=())
+def _silu_graph(inp: torch.Tensor) -> torch.Tensor:
+    # Opaque to tracing: only real tensors reach the Triton wrapper.
+    logger.debug("GEMS SILU")
+    return _silu_forward_impl(inp)
+
+
+@_silu_graph.register_fake
+def _silu_graph_fake(inp):
+    return torch.empty_like(inp)
+
+
+@torch.library.custom_op("flag_gems::_silu_backward_graph_v1", mutates_args=())
+def _silu_backward_graph(grad_output: torch.Tensor, self: torch.Tensor) -> torch.Tensor:
+    return _silu_pointwise_silu_backward(grad_output, self)
+
+
+@_silu_backward_graph.register_fake
+def _silu_backward_graph_fake(grad_output, self):
+    dtype = torch.promote_types(grad_output.dtype, self.dtype)
+    task_shape = torch.broadcast_shapes(grad_output.shape, self.shape)
+    if grad_output.shape == task_shape:
+        return torch.empty_like(grad_output, dtype=dtype)
+    if self.shape == task_shape:
+        return torch.empty_like(self, dtype=dtype)
+    return torch.empty(task_shape, dtype=dtype, device=grad_output.device)
+
+
+def _silu_graph_setup_context(ctx, inputs, output):
+    (inp,) = inputs
+    ctx.save_for_backward(inp)
+
+
+def _silu_graph_backward(ctx, grad_output):
+    (inp,) = ctx.saved_tensors
+    return _silu_backward_graph(grad_output, inp)
+
+
+_silu_graph.register_autograd(
+    _silu_graph_backward, setup_context=_silu_graph_setup_context
+)
+
+
 def silu(self):
     logger.debug("GEMS SILU")
+    if _needs_graph_op(self):
+        return _silu_graph(self)
     if torch.is_grad_enabled() and self.requires_grad:
         return PointwiseBackwardFunction.apply(self)
     return _silu_forward_impl(self)

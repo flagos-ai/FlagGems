@@ -43,8 +43,8 @@ _EXACT_TRIP_THRESHOLD = 512
 @triton.jit
 def addcmul_backward_kernel(grad_output, tensor1, tensor2, value):
     grad_self = grad_output
-    scaled_tensor2 = (tensor2.to(tl.float32) * value).to(tensor2.dtype)
-    scaled_tensor1 = (tensor1.to(tl.float32) * value).to(tensor1.dtype)
+    scaled_tensor2 = tensor2.to(tl.float32) * value
+    scaled_tensor1 = tensor1.to(tl.float32) * value
     grad_tensor1 = grad_output * scaled_tensor2
     grad_tensor2 = grad_output * scaled_tensor1
     return grad_self, grad_tensor1, grad_tensor2
