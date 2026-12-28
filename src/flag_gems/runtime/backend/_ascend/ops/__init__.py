@@ -569,6 +569,7 @@ from .segment_reduce import _segment_reduce_backward, _segment_reduce_backward_o
 from .select_backward import select_backward
 from .select_copy import select_copy
 from .select_scatter import select_scatter
+from .selu import selu
 from .selu_ import selu_
 from .sgn_out import sgn_out
 from .sign_ import sign_
@@ -1265,6 +1266,7 @@ __all__ = [
     "select_backward",
     "select_copy",
     "select_scatter",
+    "selu",
     "selu_",
     "sgn_out",
     "sign_",
