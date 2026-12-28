@@ -20,16 +20,6 @@ import torch
 import flag_gems
 
 
-class _EmptyConfigCache:
-    """Minimal ConfigCache stand-in: always miss, never write."""
-
-    def get(self, key):
-        return None
-
-    def set(self, key, config):
-        pass
-
-
 def _bench(fn, warmup=10, repeat=50):
     for _ in range(warmup):
         fn()
@@ -59,28 +49,39 @@ def test_addmm_iluvatar_tuning_benchmark(M):
     torch.manual_seed(0)
 
     results = {}
-    for top_k in (15, 64):
-        # isolate tuning cache for each setting
-        tuner.cache_results = False
-        tuner.cache = _EmptyConfigCache()
-        if hasattr(tuner, "configs_top_k"):
-            tuner.configs_top_k = top_k
+    orig_policy = tuner.policy
+    try:
+        for top_k in (15, 64):
+            recorded = {}
 
-        mat1 = torch.randn((M, K), dtype=dtype, device=flag_gems.device)
-        mat2 = torch.randn((K, N), dtype=dtype, device=flag_gems.device)
-        bias = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
+            def policy(bench_fn, configs, args, kwargs, _recorded=recorded, _orig=orig_policy):
+                best, timings = _orig(bench_fn, configs, args, kwargs)
+                _recorded["best"] = best
+                return best, timings
 
-        t0 = time.perf_counter()
-        out = flag_gems.addmm(bias, mat1, mat2)
-        torch.cuda.synchronize()
-        cold_ms = (time.perf_counter() - t0) * 1000.0
+            tuner.policy = policy
+            tuner.cache_results = False
+            if hasattr(tuner, "configs_top_k"):
+                tuner.configs_top_k = top_k
 
-        ref = torch.addmm(bias, mat1, mat2)
-        torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+            mat1 = torch.randn((M, K), dtype=dtype, device=flag_gems.device)
+            mat2 = torch.randn((K, N), dtype=dtype, device=flag_gems.device)
+            bias = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
 
-        steady_ms = _bench(lambda: flag_gems.addmm(bias, mat1, mat2))
-        best = tuner.best_config
-        results[top_k] = (steady_ms, cold_ms, best.kwargs if best else None)
+            t0 = time.perf_counter()
+            out = flag_gems.addmm(bias, mat1, mat2)
+            torch.cuda.synchronize()
+            cold_ms = (time.perf_counter() - t0) * 1000.0
+
+            ref = torch.addmm(bias, mat1, mat2)
+            torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+            steady_ms = _bench(lambda: flag_gems.addmm(bias, mat1, mat2))
+            best = recorded.get("best")
+            cfg = best.kwargs if best is not None else None
+            results[top_k] = (steady_ms, cold_ms, cfg)
+    finally:
+        tuner.policy = orig_policy
 
     for top_k, (steady_ms, cold_ms, cfg) in results.items():
         print(
