@@ -531,6 +531,7 @@ from .rad2deg import rad2deg
 from .rad2deg_ import rad2deg_
 from .randint_like import randint_like
 from .randperm import randperm
+from .range import range
 from .reflection_pad1d_out import reflection_pad1d_out
 from .reflection_pad2d import reflection_pad2d
 from .reflection_pad2d_backward import reflection_pad2d_backward
@@ -1230,6 +1231,7 @@ __all__ = [
     "rad2deg_",
     "randint_like",
     "randperm",
+    "range",
     "reflection_pad1d_out",
     "reflection_pad2d",
     "reflection_pad2d_backward",
