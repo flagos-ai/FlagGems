@@ -1139,7 +1139,7 @@ def test_mm_preserves_keyword_arguments(dtype):
 )
 def test_mm_mthreads_wide_tle_runtime_m():
     """The wide TLE kernel must not specialize on the changing token count."""
-    ops = flag_gems.mm.__globals__
+    ops = inspect.unwrap(flag_gems.mm).__globals__
     params = {param.name: param for param in ops["mm_wide_tle_kernel"].fn.params}
     assert not params["M"].is_constexpr
     assert params["M"].do_not_specialize
@@ -1151,7 +1151,7 @@ def test_mm_mthreads_wide_tle_runtime_m():
 def test_mm_mthreads_small_m_vendor_delegation(monkeypatch, use_out, caplog):
     """Tiny-M prefill (M <= 1024) delegates to the captured vendor kernel."""
     caplog.set_level(logging.DEBUG)
-    ops = flag_gems.mm.__globals__
+    ops = inspect.unwrap(flag_gems.mm).__globals__
     calls = []
 
     class NativeCapture:
@@ -1198,7 +1198,7 @@ def test_mm_mthreads_tiny_m_vendor_delegation_numerical(use_out):
     """The real tiny-M vendor delegation path matches an FP32 reference."""
     dtype = torch.bfloat16
     M, K, N = 128, 512, 512
-    ops = flag_gems.mm.__globals__
+    ops = inspect.unwrap(flag_gems.mm).__globals__
     assert ops["_NATIVE_MM"] is not None
     assert ops["_NATIVE_MM_OUT"] is not None
 
@@ -1218,7 +1218,7 @@ def test_mm_mthreads_tiny_m_vendor_delegation_numerical(use_out):
 @pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MThreads mm")
 def test_mm_mthreads_logs_flag_gems_execution(monkeypatch, caplog):
     caplog.set_level(logging.DEBUG)
-    ops = flag_gems.mm.__globals__
+    ops = inspect.unwrap(flag_gems.mm).__globals__
 
     def fake_gemv_mm(a, b, c, M, K):
         return c
@@ -1236,8 +1236,13 @@ def test_mm_mthreads_logs_flag_gems_execution(monkeypatch, caplog):
 @pytest.mark.mm
 @pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MThreads mm")
 def test_mm_mthreads_vendor_delegation_rejects_overlapping_out(monkeypatch):
-    """An out view overlapping an input must not use the vendor fast path."""
-    ops = flag_gems.mm.__globals__
+    """The MUSA implementation must reject aliased out before vendor delegation.
+
+    The public mm_out wrapper handles input aliasing by computing into a
+    temporary tensor; exercise the unwrapped implementation directly to cover
+    the backend's defensive guard for direct callers.
+    """
+    ops = inspect.unwrap(flag_gems.mm).__globals__
     calls = []
 
     class NativeMustNotRun:
@@ -1261,7 +1266,7 @@ def test_mm_mthreads_vendor_delegation_rejects_overlapping_out(monkeypatch):
     out = base[512:1536]
     assert torch._C._overlaps(out, a)
 
-    result = flag_gems.mm_out(a, b, out=out)
+    result = inspect.unwrap(flag_gems.mm_out)(a, b, out=out)
 
     assert result is out
     assert calls == [((1024, 4096), (4096, 4096), True)]
@@ -1272,7 +1277,7 @@ def test_mm_mthreads_vendor_delegation_rejects_overlapping_out(monkeypatch):
 @pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MThreads mm")
 def test_mm_mthreads_above_tiny_m_uses_flaggems(monkeypatch, use_out):
     """M > 1024 stays on the FlagGems TLE path instead of delegating to vendor."""
-    ops = flag_gems.mm.__globals__
+    ops = inspect.unwrap(flag_gems.mm).__globals__
     calls = []
 
     class NativeMustNotRun:
