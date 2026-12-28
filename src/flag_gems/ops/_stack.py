@@ -141,6 +141,14 @@ def _stack(
     # stacked axis and trailing real dimension are handled uniformly.
     work_shape = list(tensors[0].shape)
     out_shape = work_shape[:dim] + [len(tensors)] + work_shape[dim:]
+    if device.type == "npu" and tensors[0].numel():
+        # Ascend cannot merge pointers from different inputs in a branch.
+        # Its stack implementation copies into strided slices independently.
+        from flag_gems.runtime.backend._ascend.ops.stack import stack as ascend_stack
+
+        out = ascend_stack(tensors, dim)
+        return torch.view_as_complex(out) if is_complex else out
+
     # Allocate via ``empty_strided`` with contiguous strides to bypass the
     # GEMS ``aten::empty.memory_format`` override, which would launch a Triton
     # zero-init kernel. The stack kernel writes every output element (each

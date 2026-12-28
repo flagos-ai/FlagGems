@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.stack import _stack_with_grad
+
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -81,9 +83,9 @@ def stack_batched_kernel(
 
 _STACK_LAUNCH_CACHE = {}
 # bf16 hits a ConvertTritonXPUToLLVM failure in the batched kernel on this
-# triton build; record it once so every call goes straight to the pointwise
+# triton build; go straight to the pointwise
 # fallback instead of re-attempting (and re-failing) the compile.
-_BATCHED_UNSUPPORTED = set()
+_BATCHED_UNSUPPORTED = {torch.bfloat16}
 
 
 def _batched_slabs(tensors, out, S: int, block: int) -> None:
@@ -185,7 +187,10 @@ def stack(
     tensors: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
     logger.debug("GEMS_KUNLUNXIN STACK")
+    return _stack_with_grad(_stack_impl, tensors, dim)
 
+
+def _stack_impl(tensors, dim):
     if len(tensors) == 0:
         raise RuntimeError("stack expected a non-empty TensorList")
 

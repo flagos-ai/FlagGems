@@ -19,6 +19,7 @@ from typing import List, Tuple, Union
 import torch
 import triton
 
+from flag_gems.ops.stack import _stack_with_grad
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
@@ -35,7 +36,10 @@ def stack(
     tensors: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
     logger.debug("GEMS_ASCEND STACK")
+    return _stack_with_grad(_stack_impl, tensors, dim)
 
+
+def _stack_impl(tensors, dim):
     if len(tensors) == 0:
         raise RuntimeError("stack expected a non-empty TensorList")
 
