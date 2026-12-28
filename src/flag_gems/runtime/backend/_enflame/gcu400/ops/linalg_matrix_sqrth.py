@@ -258,6 +258,12 @@ def _native_eigh(inp):
     if _NATIVE_EIGH is None:
         return torch.ops.aten._linalg_eigh.default(inp, "L", True)
 
+    import flag_gems
+
+    registrar = getattr(flag_gems, "current_work_registrar", None)
+    if registrar is None or "copy_" not in registrar.get_all_keys():
+        return _NATIVE_EIGH.call_boxed(_native_keyset(inp), inp, "L", True)
+
     native_copy_lib = torch.library.Library("aten", "IMPL")
     native_copy_lib.impl(
         "copy_",
@@ -293,14 +299,16 @@ def _sqrt_reconstruct_kernel(
     stride_row,
     stride_col,
     BLOCK_N: tl.constexpr,
+    COMPLEX: tl.constexpr,
 ):
     """Reconstruct V sqrt(L) V^H for one batch element in a single launch.
 
-    Real inputs only, so V^H is a plain transpose.  ``BLOCK_N`` (a power of two
-    >= n) zero-pads both operands, which keeps the padded lanes out of the
-    reduction and lets the matrix product use the tensor pipeline.  The vendor
-    eigensolver returns the eigenvectors as a column-major view, so the caller
-    passes the element strides instead of assuming a contiguous tile.
+    ``eigenvectors`` and ``output`` are float32 views (real/imag interleaved for
+    complex inputs).  ``BLOCK_N`` (a power of two >= n) zero-pads both operands,
+    which keeps the padded lanes out of the reduction and lets the matrix
+    product use the tensor pipeline.  The vendor eigensolver returns the
+    eigenvectors as a column-major view, so the caller passes the element
+    strides instead of assuming a contiguous tile.
     """
     batch = tl.program_id(0)
     lane = tl.arange(0, BLOCK_N)
@@ -310,26 +318,37 @@ def _sqrt_reconstruct_kernel(
         batch * stride_batch + lane[:, None] * stride_row + lane[None, :] * stride_col
     )
     matrix_mask = lane_mask[:, None] & lane_mask[None, :]
-    eigenvectors_tile = tl.load(
-        eigenvectors + input_offsets, mask=matrix_mask, other=0.0
-    )
     eigenvalues_tile = tl.load(
         eigenvalues + batch * n + lane, mask=lane_mask, other=0.0
     )
     sqrt_eigenvalues = tl.sqrt(tl.maximum(eigenvalues_tile, 0.0))
-
-    scaled_eigenvectors = eigenvectors_tile * sqrt_eigenvalues[None, :]
-    result = tl.dot(scaled_eigenvectors, tl.trans(eigenvectors_tile))
-    # Hermitian projection, matching ATen's post-processing.
-    result = 0.5 * (result + tl.trans(result))
-    output_offsets = batch * n * n + lane[:, None] * n + lane[None, :]
-    tl.store(output + output_offsets, result, mask=matrix_mask)
+    real_tile = tl.load(eigenvectors + input_offsets, mask=matrix_mask, other=0.0)
+    scaled_real = real_tile * sqrt_eigenvalues[None, :]
+    if COMPLEX:
+        imag_tile = tl.load(
+            eigenvectors + input_offsets + 1, mask=matrix_mask, other=0.0
+        )
+        scaled_imag = imag_tile * sqrt_eigenvalues[None, :]
+        result_real = tl.dot(scaled_real, tl.trans(real_tile)) + tl.dot(
+            scaled_imag, tl.trans(imag_tile)
+        )
+        result_imag = tl.dot(scaled_imag, tl.trans(real_tile)) - tl.dot(
+            scaled_real, tl.trans(imag_tile)
+        )
+        result_real = 0.5 * (result_real + tl.trans(result_real))
+        result_imag = 0.5 * (result_imag - tl.trans(result_imag))
+        output_offsets = (batch * n * n + lane[:, None] * n + lane[None, :]) * 2
+        tl.store(output + output_offsets, result_real, mask=matrix_mask)
+        tl.store(output + output_offsets + 1, result_imag, mask=matrix_mask)
+    else:
+        result = tl.dot(scaled_real, tl.trans(real_tile))
+        result = 0.5 * (result + tl.trans(result))
+        output_offsets = batch * n * n + lane[:, None] * n + lane[None, :]
+        tl.store(output + output_offsets, result, mask=matrix_mask)
 
 
 def _can_use_fused_path(inp, eigenvectors):
-    # Complex input needs a conjugate transpose (tl.trans alone is not enough)
-    # and fp64 is not available on this device, so both keep the vendor path.
-    if inp.dtype != torch.float32:
+    if inp.dtype not in (torch.float32, torch.complex64):
         return False
     if inp.shape[-1] > FUSED_MAX_DIM or inp.shape[-1] == 0:
         return False
@@ -338,25 +357,35 @@ def _can_use_fused_path(inp, eigenvectors):
 
 def _fused_matrix_sqrth(inp, eigenvalues, eigenvectors, output=None):
     n = inp.shape[-1]
+    is_complex = inp.dtype == torch.complex64
     batch_count = eigenvectors.numel() // (n * n)
-    stride_row = eigenvectors.stride(-2)
-    stride_col = eigenvectors.stride(-1)
-    stride_batch = eigenvectors.stride(-3) if eigenvectors.dim() > 2 else n * n
+    if is_complex:
+        evec_float = torch.view_as_real(eigenvectors)
+        stride_col = evec_float.stride(-2)
+        stride_row = evec_float.stride(-3)
+        stride_batch = evec_float.stride(-4) if eigenvectors.dim() > 2 else 2 * n * n
+    else:
+        evec_float = eigenvectors
+        stride_row = evec_float.stride(-2)
+        stride_col = evec_float.stride(-1)
+        stride_batch = evec_float.stride(-3) if evec_float.dim() > 2 else n * n
     if output is None:
         output = torch.empty(
             (batch_count, n, n), dtype=eigenvectors.dtype, device=eigenvectors.device
         )
+    out_float = torch.view_as_real(output) if is_complex else output
     block_n = max(triton.next_power_of_2(n), 16)
     with torch_device_fn.device(eigenvectors.device):
         _sqrt_reconstruct_kernel[(batch_count,)](
-            eigenvectors,
+            evec_float,
             eigenvalues,
-            output,
+            out_float,
             n,
             stride_batch,
             stride_row,
             stride_col,
             BLOCK_N=block_n,
+            COMPLEX=is_complex,
         )
     return output.reshape(inp.shape)
 

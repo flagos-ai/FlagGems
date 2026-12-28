@@ -128,6 +128,11 @@ def test_unique2_float_special_values():
     unique values and counts directly and check inverse_indices by
     reconstructing the input (out[inverse] == input, NaN-aware).
     """
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side native torch._unique2 folds repeated NaNs into "
+            "one slot and keeps -0.0/+0.0 distinct; FlagGems matches CPU aten"
+        )
     dtypes = [torch.float32]
     if utils.fp64_is_supported:
         dtypes.append(torch.float64)

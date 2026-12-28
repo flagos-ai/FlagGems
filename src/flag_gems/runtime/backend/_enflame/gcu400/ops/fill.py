@@ -23,6 +23,14 @@ from flag_gems.utils import libentry
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
+try:
+    import torch_gcu as _torch_gcu
+
+    _BWD_RAW_STREAM = _torch_gcu._C._gcu_getCurrentRawStream
+except Exception:
+    _torch_gcu = None
+    _BWD_RAW_STREAM = None
+
 logger = logging.getLogger(__name__)
 
 _INT32_MAX = torch.iinfo(torch.int32).max
@@ -45,6 +53,10 @@ _FLAT_MAX_GRID = 24
 _FLAT_MIN_BLOCK = 2048
 _FLAT_SWEET_BLOCK = 32768
 _LAUNCH_ATTEMPTS = 3
+_FUSED_BWD_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_FUSED_BWD_SMALL_ELEMS = 16384
+_FUSED_BWD_MAX_GRID = 48
+_FUSED_BWD_SCRATCH = {}
 
 
 @pointwise_dynamic(
@@ -68,23 +80,59 @@ def fill_tensor_func(inp, value):
 def fill_scalar_flat_kernel(
     out_ptr,
     fill_value,
+    x_ptr,
+    sum_ptr,
+    part_ptr,
+    cnt_ptr,
     n_elements,
     BLOCK: tl.constexpr,
     EXACT: tl.constexpr,
+    REDUCE: tl.constexpr = False,
+    DIRECT_SUM: tl.constexpr = False,
+    LAST_BLOCK: tl.constexpr = False,
 ):
     # The fill value is a plain Python scalar: write the broadcast constant in
     # flat memory order with a grid-stride loop capped at the schedulable SIPs.
+    # With REDUCE the same pass also writes zeros and reduces x_ptr in fp32.
     pid = tl.program_id(0)
     num_ctas = tl.num_programs(0)
     n_tiles = tl.cdiv(n_elements, BLOCK)
-    for tile in range(pid, n_tiles, num_ctas):
-        offsets = tile * BLOCK + tl.arange(0, BLOCK)
-        val = tl.full([BLOCK], fill_value, out_ptr.dtype.element_ty)
-        if EXACT:
-            tl.store(out_ptr + offsets, val)
+    if REDUCE:
+        zero = tl.zeros([BLOCK], dtype=out_ptr.dtype.element_ty)
+        acc = tl.zeros([BLOCK], dtype=tl.float32)
+        for tile in range(pid, n_tiles, num_ctas):
+            offsets = tile * BLOCK + tl.arange(0, BLOCK)
+            if EXACT:
+                x = tl.load(x_ptr + offsets)
+                tl.store(out_ptr + offsets, zero)
+            else:
+                mask = offsets < n_elements
+                x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+                tl.store(out_ptr + offsets, zero, mask=mask)
+            acc += x.to(tl.float32)
+        total = tl.sum(acc)
+        if DIRECT_SUM:
+            tl.store(sum_ptr, total.to(sum_ptr.dtype.element_ty))
         else:
-            mask = offsets < n_elements
-            tl.store(out_ptr + offsets, val, mask=mask)
+            tl.store(part_ptr + pid, total)
+            if LAST_BLOCK:
+                # The finalizing program resets the counter so it is zero again
+                # at the next launch on this stream.
+                old = tl.atomic_add(cnt_ptr, 1, sem="acq_rel")
+                if old == num_ctas - 1:
+                    po = tl.arange(0, 64)
+                    p = tl.load(part_ptr + po, mask=po < num_ctas, other=0.0)
+                    tl.store(sum_ptr, tl.sum(p).to(sum_ptr.dtype.element_ty))
+                    tl.store(cnt_ptr, 0)
+    else:
+        val = tl.full([BLOCK], fill_value, out_ptr.dtype.element_ty)
+        for tile in range(pid, n_tiles, num_ctas):
+            offsets = tile * BLOCK + tl.arange(0, BLOCK)
+            if EXACT:
+                tl.store(out_ptr + offsets, val)
+            else:
+                mask = offsets < n_elements
+                tl.store(out_ptr + offsets, val, mask=mask)
 
 
 @libentry()
@@ -123,6 +171,208 @@ def _flat_block(n_elements):
         _FLAT_SWEET_BLOCK,
         max(_FLAT_MIN_BLOCK, triton.next_power_of_2(-(-n_elements // 48))),
     )
+
+
+_BWD_MAX_GRID = 48
+_BWD_MIN_BLOCK = 2048
+_BWD_SMALL_N = 4096
+_BWD_SWEET_BLOCK_2B = 16384
+_BWD_SWEET_BLOCK_4B = 32768
+_BWD_FIN_BLOCK = 64
+_BWD_DTYPES = (torch.float16, torch.float32, torch.bfloat16)
+_BWD_SCRATCH = {}
+_BWD_PLANS = {}
+_BWD_CONFIG_LIMIT = 256
+
+
+@libentry()
+@triton.jit
+def fill_bwd_fused_kernel(
+    zero_ptr,
+    x_ptr,
+    part_ptr,
+    out_sum_ptr,
+    counter_ptr,
+    n_elements,
+    BLOCK: tl.constexpr,
+    EXACT: tl.constexpr,
+    VEC: tl.constexpr,
+    DIRECT: tl.constexpr,
+    FIN_BLOCK: tl.constexpr,
+):
+    zero_vals = tl.zeros([BLOCK], dtype=zero_ptr.dtype.element_ty)
+    if DIRECT:
+        offsets = tl.arange(0, BLOCK)
+        if EXACT:
+            x = tl.load(x_ptr + offsets)
+            tl.store(zero_ptr + offsets, zero_vals)
+        else:
+            mask = offsets < n_elements
+            x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+            tl.store(zero_ptr + offsets, zero_vals, mask=mask)
+        tl.store(out_sum_ptr, tl.sum(x.to(tl.float32)).to(out_sum_ptr.dtype.element_ty))
+    else:
+        pid = tl.program_id(0)
+        num_ctas = tl.num_programs(0)
+        if EXACT:
+            n_tiles = n_elements // BLOCK
+        else:
+            n_tiles = tl.cdiv(n_elements, BLOCK)
+        if VEC:
+            vacc = tl.zeros([BLOCK], dtype=tl.float32)
+            for tile in range(pid, n_tiles, num_ctas):
+                offsets = tile * BLOCK + tl.arange(0, BLOCK)
+                if EXACT:
+                    x = tl.load(x_ptr + offsets)
+                    tl.store(zero_ptr + offsets, zero_vals)
+                else:
+                    mask = offsets < n_elements
+                    x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+                    tl.store(zero_ptr + offsets, zero_vals, mask=mask)
+                vacc += x.to(tl.float32)
+            acc = tl.sum(vacc)
+        else:
+            acc = tl.zeros([], dtype=tl.float32)
+            for tile in range(pid, n_tiles, num_ctas):
+                offsets = tile * BLOCK + tl.arange(0, BLOCK)
+                if EXACT:
+                    x = tl.load(x_ptr + offsets)
+                    tl.store(zero_ptr + offsets, zero_vals)
+                else:
+                    mask = offsets < n_elements
+                    x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+                    tl.store(zero_ptr + offsets, zero_vals, mask=mask)
+                acc += tl.sum(x.to(tl.float32))
+        tl.store(part_ptr + pid, acc)
+        done = tl.atomic_add(counter_ptr, 1, sem="acq_rel")
+        if done == num_ctas - 1:
+            offs = tl.arange(0, FIN_BLOCK)
+            part = tl.load(part_ptr + offs, mask=offs < num_ctas, other=0.0)
+            tl.store(out_sum_ptr, tl.sum(part).to(out_sum_ptr.dtype.element_ty))
+            tl.store(counter_ptr, 0)
+
+
+def _bwd_scratch(dev_idx, device):
+    entry = _BWD_SCRATCH.get(dev_idx)
+    if entry is None:
+        with torch_device_fn.device(device):
+            part = torch.empty([_BWD_FIN_BLOCK], dtype=torch.float32, device=device)
+            counter = torch.zeros(1, dtype=torch.int32, device=device)
+        entry = (part, counter)
+        _BWD_SCRATCH[dev_idx] = entry
+    return entry
+
+
+def _bwd_plan(dev_idx, device, dtype, n_elements):
+    key = (dev_idx, dtype, n_elements)
+    plan = _BWD_PLANS.get(key)
+    if plan is not None:
+        return plan
+    element_size = 4 if dtype is torch.float32 else 2
+    if n_elements <= _BWD_SMALL_N:
+        block = max(2, triton.next_power_of_2(n_elements))
+        grid = 1
+        num_warps = 1
+        direct = True
+    else:
+        sweet = _BWD_SWEET_BLOCK_2B if element_size == 2 else _BWD_SWEET_BLOCK_4B
+        block = min(
+            sweet,
+            max(
+                _BWD_MIN_BLOCK, triton.next_power_of_2(-(-n_elements // _BWD_MAX_GRID))
+            ),
+        )
+        grid = min(_BWD_MAX_GRID, -(-n_elements // block))
+        num_warps = 4
+        direct = False
+    part, counter = _bwd_scratch(dev_idx, device)
+    plan = [
+        part,
+        counter,
+        block,
+        grid,
+        n_elements % block == 0,
+        element_size == 2 and not direct,
+        num_warps,
+        None,
+        direct,
+    ]
+    if len(_BWD_PLANS) >= _BWD_CONFIG_LIMIT:
+        _BWD_PLANS.clear()
+    _BWD_PLANS[key] = plan
+    return plan
+
+
+def _launch_bwd_ck(ck, plan, stream, zero_out, grad_output, grad_scalar, n_elements):
+    # Bypass LibEntry's per-call argument binding for warm launches.
+    ck.run(
+        plan[3],
+        1,
+        1,
+        stream,
+        ck.function,
+        ck.packed_metadata,
+        None,
+        None,
+        None,
+        zero_out,
+        grad_output,
+        plan[0],
+        grad_scalar,
+        plan[1],
+        n_elements,
+        plan[2],
+        plan[4],
+        plan[5],
+        plan[8],
+        _BWD_FIN_BLOCK,
+    )
+
+
+def _fill_bwd_fused(grad_output):
+    dtype = grad_output.dtype
+    n_elements = grad_output.numel()
+    zero_out = torch.empty_like(grad_output)
+    grad_scalar = grad_output.new_empty(())
+    device = grad_output.device
+    dev_idx = device.index
+    if dev_idx is None:
+        dev_idx = torch_device_fn.current_device()
+    plan = _bwd_plan(dev_idx, device, dtype, n_elements)
+    ck = plan[7]
+    if ck is not None and _BWD_RAW_STREAM is not None:
+        stream = _BWD_RAW_STREAM(dev_idx)
+        try:
+            if dev_idx == torch_device_fn.current_device():
+                _launch_bwd_ck(
+                    ck, plan, stream, zero_out, grad_output, grad_scalar, n_elements
+                )
+            else:
+                with torch_device_fn.device(device):
+                    _launch_bwd_ck(
+                        ck, plan, stream, zero_out, grad_output, grad_scalar, n_elements
+                    )
+            return zero_out, grad_scalar
+        except Exception:
+            logger.warning("GEMS_ENFLAME fill backward fast launch failed, retrying")
+            plan[7] = None
+    with torch_device_fn.device(device):
+        ret = fill_bwd_fused_kernel[(plan[3],)](
+            zero_out,
+            grad_output,
+            plan[0],
+            grad_scalar,
+            plan[1],
+            n_elements,
+            BLOCK=plan[2],
+            EXACT=plan[4],
+            VEC=plan[5],
+            DIRECT=plan[8],
+            FIN_BLOCK=_BWD_FIN_BLOCK,
+            num_warps=plan[6],
+        )
+    plan[7] = ret[0]
+    return zero_out, grad_scalar
 
 
 _STRIDED_BLOCK = 1024
@@ -372,7 +622,12 @@ def _fill_scalar_flat(out, value):
     store_target = _flat_store_target(out)
     if out.dtype == torch.bool:
         value = 1 if value else 0
-    _launch_flat(fill_scalar_flat_kernel, store_target, (value,), n_elements)
+    _launch_flat(
+        fill_scalar_flat_kernel,
+        store_target,
+        (value, store_target, store_target, store_target, store_target),
+        n_elements,
+    )
 
 
 def _fill_tensor_flat_eligible_fresh(input, out, value):
@@ -618,6 +873,20 @@ class _FillScalarInplace(torch.autograd.Function):
         return _zero_grad(grad_output), None
 
 
+def _zero_and_value_grad(grad_output, value_device):
+    if (
+        not torch.is_grad_enabled()
+        and grad_output.dtype in _BWD_DTYPES
+        and grad_output.is_contiguous()
+        and 0 < grad_output.numel() <= _INT32_MAX
+    ):
+        zero_out, grad_value = _fill_bwd_fused(grad_output)
+        if grad_value.device != value_device:
+            grad_value = grad_value.to(value_device)
+        return zero_out, grad_value
+    return _zero_grad(grad_output), _value_gradient(grad_output, value_device)
+
+
 class _FillTensorInplace(torch.autograd.Function):
     @staticmethod
     def forward(ctx, input, value):
@@ -629,7 +898,7 @@ class _FillTensorInplace(torch.autograd.Function):
     def backward(ctx, grad_output):
         if not ctx.needs_input_grad[1]:
             return _zero_grad(grad_output), None
-        return _zero_grad(grad_output), _value_gradient(grad_output, ctx.value_device)
+        return _zero_and_value_grad(grad_output, ctx.value_device)
 
 
 class _FillTensor(torch.autograd.Function):
@@ -645,7 +914,7 @@ class _FillTensor(torch.autograd.Function):
             # that builds its gradient would only cost a launch (~100us from
             # the engine thread on gcu400).
             return _zero_grad(grad_output), None
-        return _zero_grad(grad_output), _value_gradient(grad_output, ctx.value_device)
+        return _zero_and_value_grad(grad_output, ctx.value_device)
 
 
 def fill_scalar(input, value):

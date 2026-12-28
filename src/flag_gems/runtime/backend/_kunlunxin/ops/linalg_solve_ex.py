@@ -23,11 +23,15 @@ pivot on the diagonal of LU for the ``info`` output.
 """
 
 import logging
+import math
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops._linalg_solve_ex import _check_solve_ex_args
+from flag_gems.ops._linalg_solve_ex import _linalg_solve_ex as _generic_linalg_solve_ex
+from flag_gems.ops._linalg_solve_ex import _raise_singular
 from flag_gems.runtime import torch_device_fn
 
 from .linalg_lu_factor import _linalg_lu_factor
@@ -108,3 +112,57 @@ def linalg_solve_ex(A, B, *, left=True, check_errors=False):
             "linalg.solve_ex: The diagonal element of the LU decomposition is zero."
         )
     return result, info
+
+
+def _solve_ex_flat(t, batch_shape, trailing):
+    batch = math.prod(batch_shape) if batch_shape else 1
+    return t.expand(batch_shape + trailing).reshape((batch,) + trailing).contiguous()
+
+
+def _linalg_solve_ex(A, B, *, left=True, check_errors=False):
+    """Solve AX = B (or XA = B with ``left=False``) for float32 inputs.
+
+    Returns ``(result, LU, pivots, info)``.  ATen exposes the LU factorization
+    of ``A^T`` in this private profile (both for left and right solves), so the
+    returned LU/pivots come from the vendor LU factor of ``A.mT``; the solve
+    itself feeds the vendor LU factor of ``A`` (left) or the transposed factor
+    (right) through the vendor linalg_lu_solve kernel.
+    """
+    logger.debug("GEMS_KUNLUNXIN _LINALG_SOLVE_EX")
+    vector_rhs, B_mat = _check_solve_ex_args(A, B, left)
+    if A.dtype is not torch.float32:
+        return _generic_linalg_solve_ex(A, B, left=left, check_errors=check_errors)
+
+    n = A.shape[-1]
+    a_batch_shape = tuple(A.shape[:-2])
+    batch_shape = torch.broadcast_shapes(a_batch_shape, tuple(B_mat.shape[:-2]))
+    rows, cols = B_mat.shape[-2:]
+
+    lu_t, pivots = _linalg_lu_factor(A.mT.contiguous(), True)
+    info = _lu_zero_pivot_info(lu_t, n)
+    if check_errors and bool((info != 0).any()):
+        _raise_singular(info)
+
+    if A.numel() == 0 or B_mat.numel() == 0:
+        result = B_mat.expand(batch_shape + (rows, cols)).clone()
+        if vector_rhs:
+            result = result.squeeze(-1)
+        return result, lu_t, pivots, info
+
+    if left:
+        lu_a, piv_a = _linalg_lu_factor(A.contiguous(), True)
+        lu_flat = _solve_ex_flat(lu_a, batch_shape, (n, n))
+        piv_flat = _solve_ex_flat(piv_a, batch_shape, (n,))
+        b_flat = _solve_ex_flat(B_mat, batch_shape, (rows, cols))
+        result = linalg_lu_solve(lu_flat, piv_flat, b_flat, left=True, adjoint=False)
+        result = result.reshape(batch_shape + (rows, cols))
+    else:
+        lu_flat = _solve_ex_flat(lu_t, batch_shape, (n, n))
+        piv_flat = _solve_ex_flat(pivots, batch_shape, (n,))
+        bt_flat = _solve_ex_flat(B_mat.mT, batch_shape, (n, rows))
+        y_flat = linalg_lu_solve(lu_flat, piv_flat, bt_flat, left=True, adjoint=False)
+        result = y_flat.reshape(batch_shape + (n, rows)).mT
+
+    if vector_rhs:
+        result = result.squeeze(-1)
+    return result, lu_t, pivots, info

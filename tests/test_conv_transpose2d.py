@@ -215,7 +215,10 @@ ADDITIONAL_CONV_TRANSPOSE2D_CASES = [
 
 
 def _skip_if_unsupported_test_device(dtype):
-    if torch.device(flag_gems.device).type != "cuda":
+    if (
+        flag_gems.vendor_name != "enflame"
+        and torch.device(flag_gems.device).type != "cuda"
+    ):
         pytest.skip("conv_transpose2d Triton kernels require CUDA")
     if dtype is torch.bfloat16 and not torch.cuda.is_bf16_supported():
         pytest.skip("BF16 conv_transpose2d requires CUDA BF16 support")
@@ -247,6 +250,11 @@ def _assert_conv_transpose2d_matches(
     if use_bias:
         bias = torch.randn((out_channels,), dtype=dtype, device=flag_gems.device)
         ref_bias = utils.to_reference(bias, True)
+
+    if flag_gems.vendor_name == "kunlunxin" and dilation not in (1, (1, 1)):
+        ref_inp = ref_inp.cpu().double()
+        ref_weight = ref_weight.cpu().double()
+        ref_bias = None if ref_bias is None else ref_bias.cpu().double()
 
     torch.backends.cudnn.allow_tf32 = False
     ref_out = torch.nn.functional.conv_transpose2d(
