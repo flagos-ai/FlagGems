@@ -200,12 +200,8 @@ def _gather_copy(src: torch.Tensor, out: torch.Tensor) -> None:
             _gather_copy(src[start:stop], out[start:stop])
         return
     block = _pick_block(n_words)
-    src_words = StridedBuffer(
-        src, shape=(n_words,), strides=(1,), dtype=word_dtype
-    )
-    dst_words = StridedBuffer(
-        out, shape=(n_words,), strides=(1,), dtype=word_dtype
-    )
+    src_words = StridedBuffer(src, shape=(n_words,), strides=(1,), dtype=word_dtype)
+    dst_words = StridedBuffer(out, shape=(n_words,), strides=(1,), dtype=word_dtype)
     if shape and any(size == 0 for size in shape):
         return
     _gather_copy_kernel[(triton.cdiv(n_words, block),)](
@@ -253,9 +249,7 @@ def _trans_axes(src: torch.Tensor, dst: torch.Tensor):
         # DMA transfer width.  The gather fallback covers both.
         return None
     dims = [
-        (n, ss, ds)
-        for n, ss, ds in zip(src.shape, src.stride(), dst.stride())
-        if n > 1
+        (n, ss, ds) for n, ss, ds in zip(src.shape, src.stride(), dst.stride()) if n > 1
     ]
     if len(dims) < 2:
         return None
@@ -343,9 +337,7 @@ def _trans_copy(src: torch.Tensor, dst: torch.Tensor) -> bool:
         )
         return (kernel, grid, inner)
 
-    _tle._trans_launch(
-        key, build, _RawPtr(src.data_ptr()), _RawPtr(dst.data_ptr())
-    )
+    _tle._trans_launch(key, build, _RawPtr(src.data_ptr()), _RawPtr(dst.data_ptr()))
     logger.debug(
         "GEMS_KUNLUNXIN TRANSPOSE_COPY dsa trans rows=%d cols=%d outer=%d grid=%s",
         rows,
@@ -375,8 +367,10 @@ def transpose_copy(input: torch.Tensor, dim0: int, dim1: int) -> torch.Tensor:
 
     if input.device.type != "cpu" and input.layout == torch.strided:
         # Metadata-only permutation; both kernels consume the stride pair.
-        source = input if input.ndim == 0 else input.transpose(
-            normalized_dim0, normalized_dim1
+        source = (
+            input
+            if input.ndim == 0
+            else input.transpose(normalized_dim0, normalized_dim1)
         )
         if not _has_lazy_metadata(input):
             try:
