@@ -25,6 +25,7 @@ from flag_gems.ops.ne import ne as _generic_ne
 from flag_gems.ops.ne_ import ne_ as _generic_ne_
 from flag_gems.ops.ne_ import ne_scalar_ as _generic_ne_scalar_
 
+from ..utils.compare_fp64 import compare_fp64
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -64,6 +65,8 @@ def ne(A, B):
     # Mixed operands need ATen's common dtype, including weak 0-D tensors.
     if A.dtype != B.dtype:
         return _generic_ne(A, B)
+    if A.dtype == torch.float64:
+        return compare_fp64(A, B, "ne")
     os.environ["TRITONXPU_COMPARE_FUSION"] = "1"
     os.environ["TRITONXPU_FP16_FAST"] = "1"
     res = ne_func(A, B)

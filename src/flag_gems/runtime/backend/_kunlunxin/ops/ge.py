@@ -24,6 +24,7 @@ from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 from flag_gems.ops.ge import ge as _generic_ge
 from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
 
+from ..utils.compare_fp64 import compare_fp64
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -58,6 +59,8 @@ def ge(A, B):
     # Mixed operands need ATen's common dtype, including weak 0-D tensors.
     if A.dtype != B.dtype:
         return _generic_ge(A, B)
+    if A.dtype == torch.float64:
+        return compare_fp64(A, B, "ge")
     # XPU compare fusion fails to lower the broadcast sampler threshold
     # to a boolean mask. Use the same pointwise kernel without fusion.
     if B.numel() == 1 and A.numel() > 1:

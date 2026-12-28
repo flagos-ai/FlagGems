@@ -151,6 +151,36 @@ def test_comparisons_preserve_wide_values(dtype):
         utils.gems_assert_equal(getattr(flag_gems, name)(a, b), expected)
 
 
+@pytest.mark.ne
+@pytest.mark.gt
+@pytest.mark.ge
+@pytest.mark.lt
+@pytest.mark.le
+@pytest.mark.parametrize("name", ["ne", "gt", "ge", "lt", "le"])
+def test_fp64_comparison_broadcast_order(name):
+    if flag_gems.vendor_name == "mthreads":
+        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    # Include two adjacent doubles, signed zeros, infinities and unordered pairs.
+    values = torch.tensor(
+        [
+            float("-inf"),
+            -2.0,
+            -1.0,
+            -0.0,
+            0.0,
+            1.0,
+            1.0 + 2**-52,
+            float("inf"),
+            float("nan"),
+        ],
+        dtype=torch.float64,
+    )
+    expected = getattr(torch, name)(values[:, None], values[None, :])
+    x = values.to(flag_gems.device)
+    actual = getattr(flag_gems, name)(x[:, None], x[None, :])
+    utils.gems_assert_equal(actual, expected)
+
+
 @pytest.mark.ge
 @pytest.mark.parametrize(
     "dtype", [torch.float64, torch.float32, torch.float16, torch.bfloat16, torch.int64]
