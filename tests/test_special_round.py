@@ -199,3 +199,28 @@ def test_special_round_out_decimals(decimals):
 
     utils.gems_assert_equal(res_out, ref_out)
     utils.gems_assert_equal(out, ref_out)
+
+
+# ATen has no round CUDA kernel for float8; the FlagGems kernel computes in
+# fp32 and rounds back to the fp8 storage dtype, so the result is compared
+# byte-for-byte against the fp32 reference round-tripped through the same
+# cast. round(x) = x for every finite fp8 value (the fp8 grid holds only
+# integers in this range and the half-way cast behaviour is identical), so no
+# input value needs to be excluded.
+@pytest.mark.special_round
+@pytest.mark.skipif(
+    flag_gems.device != "cuda" or not utils.FP8_DTYPES,
+    reason="float8 accuracy coverage requires CUDA and PyTorch float8 support",
+)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_special_round_float8(dtype):
+    """ATen round is not implemented for float8; verify the uint8 byte pattern."""
+    utils.init_seed(0)
+    inp = torch.randn(32, 17, dtype=torch.float32, device=flag_gems.device).to(dtype)
+
+    res_out = flag_gems.special_round(inp)
+
+    assert res_out.dtype == dtype
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch.special.round(ref_inp.float()).to(dtype)
+    utils.gems_assert_equal(res_out.view(torch.uint8), ref_out.view(torch.uint8))

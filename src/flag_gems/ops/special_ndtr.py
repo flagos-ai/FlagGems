@@ -23,15 +23,17 @@ from flag_gems.utils import pointwise_dynamic
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+@pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def ndtr_func(x):
     # ndtr(x) = 0.5 * (1 + erf(x / sqrt(2)))
-    # Compute in float32 for precision, then cast back
+    # Compute in float32 for precision; the output dtype follows the
+    # INT_TO_FLOAT promotion, so integer inputs yield a float32 result and
+    # float inputs keep their dtype.
     x_f32 = x.to(tl.float32)
     SQRT_2 = 1.4142135623730951  # sqrt(2)
     result = 0.5 * (1.0 + tl.math.erf(x_f32 / SQRT_2))
-    return result.to(x.dtype)
+    return result
 
 
 def special_ndtr(A):

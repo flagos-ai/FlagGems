@@ -56,13 +56,15 @@ def _log_normal_tail_f32(u):
     return -0.5 * u * u - 0.9189385332046727 + tl.log(r)
 
 
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+@pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def special_log_ndtr_func(x):
     # Compute log(cdf(x)) where cdf is the standard normal cumulative
     # distribution.  The CANN libdevice erfc was off by enough to exceed the
     # fp32 tolerance on the negative tail; this evaluates the same quantity
     # with elementary polynomials/continued fraction (max error ~8e-6).
+    # The output dtype follows the INT_TO_FLOAT promotion, so integer inputs
+    # yield a float32 result and float inputs keep their dtype.
     xf = x.to(tl.float32)
     pos = xf >= 0.0
     u = tl.where(pos, xf, -xf)
@@ -72,12 +74,17 @@ def special_log_ndtr_func(x):
     tail_small = tl.log(1.0 - _phi_positive_f32(tl.minimum(u, 2.0)))
     tail_large = _log_normal_tail_f32(tl.maximum(u, 2.0))
     neg_val = tl.where(u < 2.0, tail_small, tail_large)
-    return tl.where(pos, pos_val, neg_val).to(x.dtype)
+    return tl.where(pos, pos_val, neg_val)
 
 
 def special_log_ndtr(A):
     logger.debug("GEMS SPECIAL_LOG_NDTR")
-    if A.dtype not in (torch.float32,):
+    if not A.dtype.is_floating_point:
+        # ATen promotes integer inputs to float32 (INT_TO_FLOAT promotion).
+        if A.dtype not in (torch.int8, torch.uint8):
+            raise ValueError("special_log_ndtr only supports float32")
+        A = A.to(torch.float32)
+    elif A.dtype not in (torch.float32,):
         raise ValueError("special_log_ndtr only supports float32")
     return special_log_ndtr_func(A)
 

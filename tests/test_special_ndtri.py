@@ -90,3 +90,43 @@ def test_special_ndtri_unsupported_dtype(dtype):
     inp = torch.empty((8,), dtype=dtype, device=flag_gems.device).uniform_(0.01, 0.99)
     with pytest.raises(NotImplementedError):
         flag_gems.special_ndtri(inp)
+
+
+# ATen promotes int8/uint8 inputs to float32 (INT_TO_FLOAT promotion) and
+# returns float32: ndtri_cuda runs on the promoted tensor even though no int
+# kernel exists. The input is a probability in [0, 1]; the int grids cover the
+# 0 (-> -inf) and 1 (-> +inf) endpoints plus the out-of-domain NaN region.
+@pytest.mark.special_ndtri
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_special_ndtri_small_int(shape, dtype):
+    if dtype is torch.uint8:
+        inp = torch.randint(
+            0, 256, shape, dtype=torch.int32, device=flag_gems.device
+        ).to(dtype)
+    else:
+        inp = torch.randint(
+            -128, 128, shape, dtype=torch.int32, device=flag_gems.device
+        ).to(dtype)
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch.ops.aten.special_ndtri(ref_inp)
+    res_out = flag_gems.special_ndtri(inp)
+    assert res_out.dtype == torch.float32
+    utils.gems_assert_close(res_out, ref_out, torch.float32, equal_nan=True)
+
+
+# ATen has no ndtri CUDA kernel for float8; the FlagGems wrapper rejects fp8
+# input the same way it rejects Half/BFloat16 (contract matching the
+# NotImplementedError the PyTorch reference raises).
+@pytest.mark.special_ndtri
+@pytest.mark.skipif(
+    flag_gems.device != "cuda" or not utils.FP8_DTYPES,
+    reason="float8 rejection coverage requires CUDA and PyTorch float8 support",
+)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_special_ndtri_rejects_fp8(dtype):
+    x = torch.rand(8, dtype=torch.float32, device=flag_gems.device).to(dtype)
+    # FlagGems' wrapper raises NotImplementedError; ATen raises the same class.
+    # Other rejection types are accepted to stay vendor-neutral.
+    with pytest.raises((NotImplementedError, RuntimeError, TypeError, ValueError)):
+        flag_gems.special_ndtri(x)

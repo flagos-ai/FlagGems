@@ -79,7 +79,7 @@ def _i1e_math(x, FP64: tl.constexpr):
     out = tl.where(ax <= 8.0, p, tail)
     # i1e is odd.
     out = tl.where(xf < 0, -out, out)
-    return out.to(x.dtype)
+    return out
 
 
 @triton.jit
@@ -192,6 +192,13 @@ def _grid_for(n, block):
 def _run_special_i1e_kernel(x: torch.Tensor, out: torch.Tensor):
     if x.device.type != flag_gems.device or out.device.type != flag_gems.device:
         raise ValueError(f"Tensors must be {flag_gems.device} tensors")
+    if not x.dtype.is_floating_point:
+        # ATen promotes int8/uint8 inputs to float32 (INT_TO_FLOAT promotion);
+        # the out buffer must then be float32.
+        if x.dtype not in (torch.int8, torch.uint8):
+            raise ValueError("Unsupported dtype %s" % (x.dtype,))
+        x = x.to(torch.float32)
+        out = out.to(torch.float32)
     assert x.dtype in (
         torch.float16,
         torch.bfloat16,
@@ -264,6 +271,8 @@ def special_i1e(x: torch.Tensor):
     ATen wrapper: special_i1e(Tensor self) -> Tensor
     """
     logger.debug("GEMS SPECIAL_I1E")
+    if not x.dtype.is_floating_point:
+        x = x.to(torch.float32)
     out = torch.empty_like(x)
     return _run_special_i1e_kernel(x, out)
 

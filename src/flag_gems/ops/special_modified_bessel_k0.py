@@ -119,8 +119,19 @@ def special_modified_bessel_k0_kernel(
         result = tl.where(is_negative, float("nan"), result)
         result = tl.where(is_zero, float("inf"), result)
 
-        # Cast back to input dtype and store
-        tl.store(out_ptr + offsets, result.to(x.dtype), mask=mask)
+        # Store in the output dtype; integer inputs are promoted to float32 by
+        # the wrapper, so the result keeps the promoted (floating) dtype.
+        tl.store(out_ptr + offsets, result.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def _promote_input(x: torch.Tensor, out: torch.Tensor = None):
+    """ATen promotes int8/uint8 (and other integer) inputs to float32
+    (INT_TO_FLOAT promotion); the out buffer must then be float32."""
+    if not x.dtype.is_floating_point:
+        x = x.to(torch.float32)
+        if out is not None:
+            out = out.to(torch.float32)
+    return x, out
 
 
 def _launch_special_modified_bessel_k0(x: torch.Tensor, out: torch.Tensor):
@@ -155,6 +166,7 @@ def _launch_special_modified_bessel_k0(x: torch.Tensor, out: torch.Tensor):
 def special_modified_bessel_k0(self: torch.Tensor):
     logger.debug("GEMS SPECIAL_MODIFIED_BESSEL_K0")
     x = self
+    x, _ = _promote_input(x)
     x_c = x.contiguous()
     out = torch.empty_like(x_c)
     _launch_special_modified_bessel_k0(x_c, out)
@@ -167,6 +179,9 @@ def special_modified_bessel_k0(self: torch.Tensor):
 def special_modified_bessel_k0_out(self: torch.Tensor, out: torch.Tensor):
     logger.debug("GEMS SPECIAL_MODIFIED_BESSEL_K0_OUT")
     x = self
+    # ATen promotes integer inputs to float32; the out buffer must be float32
+    # in that case ("result type Float can't be cast to ... Char" otherwise).
+    x, out = _promote_input(x, out)
     if out.dtype != x.dtype:
         raise TypeError("out dtype must match input dtype")
     if out.device != x.device:

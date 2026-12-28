@@ -103,3 +103,46 @@ def test_special_hermite_polynomial_h_out_of_range(dtype):
     with pytest.raises(ValueError, match="only supports n"):
         n_bad = torch.tensor(-1, dtype=torch.int32, device=flag_gems.device)
         flag_gems.special_hermite_polynomial_h(inp, n_bad)
+
+
+# ATen promotes int8/uint8 inputs to float32 (INT_TO_FLOAT promotion) and
+# returns float32, so the reference runs through the native int path directly.
+# x stays in [-1, 1] (the Hermite domain of interest); the int grid there is
+# {-1, 0, 1}. Ascend's aclnn special ops reject int8 input, so the reference
+# call below would raise there (see tools/ascend-daily-op-blacklist.txt).
+_SKIP_ON_ASCEND = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="aclnn special ops don't accept int8 input on Ascend",
+)
+
+
+@pytest.mark.special_hermite_polynomial_h
+@_SKIP_ON_ASCEND
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_special_hermite_polynomial_h_small_int(shape, dtype):
+    inp = torch.randint(-1, 2, shape, dtype=torch.int32, device=flag_gems.device).to(
+        dtype
+    )
+    n = torch.randint(0, 10, (1,), device=flag_gems.device).squeeze()
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch.special.hermite_polynomial_h(ref_inp, utils.to_reference(n))
+    res_out = flag_gems.special_hermite_polynomial_h(inp, n)
+    assert res_out.dtype == torch.float32
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+# ATen has no hermite_polynomial_h CUDA kernel for float8; the FlagGems wrapper
+# rejects fp8 input the same way (contract matching special_chebyshev_polynomial_w).
+@pytest.mark.special_hermite_polynomial_h
+@pytest.mark.skipif(
+    flag_gems.device != "cuda" or not utils.FP8_DTYPES,
+    reason="float8 rejection coverage requires CUDA and PyTorch float8 support",
+)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_special_hermite_polynomial_h_rejects_fp8(dtype):
+    x = torch.rand(8, dtype=torch.float32, device=flag_gems.device).to(dtype)
+    # FlagGems' wrapper raises ValueError; ATen raises NotImplementedError.
+    # Both are rejections, so accept either here.
+    with pytest.raises((RuntimeError, TypeError, ValueError)):
+        flag_gems.special_hermite_polynomial_h(x, 3)

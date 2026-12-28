@@ -179,12 +179,17 @@ def _pick(n):
 # ndtri is only defined for single and double precision in PyTorch: both
 # ndtri_cuda and ndtri_cpu raise NotImplementedError for Half and BFloat16.
 # The same restriction is kept here so the operator matches the reference.
+# Integer inputs are accepted and promoted to float32, matching ATen's
+# INT_TO_FLOAT promotion (ndtri_cuda runs on the promoted float32 tensor).
 _SUPPORTED_DTYPES = (torch.float32, torch.float64)
 
 
 def special_ndtri(self):
     logger.debug("GEMS SPECIAL_NDTRI")
     if self.dtype not in _SUPPORTED_DTYPES:
+        if self.dtype in (torch.int8, torch.uint8):
+            x_promoted = self.to(torch.float32)
+            return special_ndtri(x_promoted)
         raise NotImplementedError(
             f"\"ndtri\" not implemented for '{self.dtype}'; supported dtypes are "
             f"{_SUPPORTED_DTYPES}"
