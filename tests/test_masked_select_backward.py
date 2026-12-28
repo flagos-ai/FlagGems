@@ -296,11 +296,12 @@ def test_masked_select_backward_short_source_stays_in_bounds(shape):
         pytest.skip("this backend still enforces the precondition in the operator")
     result = result.reshape(-1)
     # A gather copies bits, so this is exact equality, not a tolerance.
-    assert torch.equal(result[: grad.numel()], grad)
+    utils.gems_assert_equal(result[: grad.numel()], utils.to_reference(grad))
     tail = result[grad.numel() :]
-    assert torch.equal(tail, torch.zeros_like(tail)) or torch.equal(
-        tail, grad[-1].expand_as(tail)
-    )
+    try:
+        utils.gems_assert_equal(tail, utils.to_reference(torch.zeros_like(tail)))
+    except AssertionError:
+        utils.gems_assert_equal(tail, utils.to_reference(grad[-1].expand_as(tail)))
 
 
 @pytest.mark.masked_select_backward
