@@ -29,6 +29,7 @@ def _to_ref(t):
         return r.cpu()
     return r
 
+
 # The CUDA operator has float32/float64 kernels only: it reports
 # "'log_softmax_backward' not implemented" for the reduced-precision and integer types
 # and "'coalesce_sparse_cuda' not implemented" for fp8. float64 is gated on the static

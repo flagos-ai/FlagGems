@@ -480,6 +480,11 @@ def _sparse_log_softmax_backward_data(grad_output, output, dim, self_, out=None)
         steps = max(1, min(62, (max(g_nnz, y_nnz, 2) - 1).bit_length() + 1))
         g_vals = _flat(g._values())
         y_vals = _flat(y._values())
+        # An empty grad operand leaves ``g_vals`` with a null data pointer; the
+        # write and dense kernels still take it as an argument and the device
+        # faults on the null base even though every access is masked off.
+        if g_nnz == 0:
+            g_vals = torch.zeros((1,), dtype=g_vals.dtype, device=y.device)
         bc = max(min(_BLOCK_C, triton.next_power_of_2(max(cnumel, 1))), 1)
         dim_raw = int(dim)
 
