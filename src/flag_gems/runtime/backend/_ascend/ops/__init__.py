@@ -679,6 +679,7 @@ from .upsample_nearest_exact3d_backward_grad_input import (
     upsample_nearest_exact3d_backward_grad_input,
 )
 from .value_selecting_reduction_backward import value_selecting_reduction_backward
+from .var import var
 from .var_dim import var_dim
 from .var_mean import var_mean
 from .vector_norm import vector_norm
@@ -1409,6 +1410,7 @@ __all__ = [
     "upsample_nearest3d_backward_grad_input",
     "upsample_nearest_exact3d_backward_grad_input",
     "value_selecting_reduction_backward",
+    "var",
     "var_dim",
     "var_mean",
     "vector_norm",
