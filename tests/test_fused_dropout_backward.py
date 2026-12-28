@@ -60,7 +60,7 @@ def _native_input_grad(x, grad, p):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_fused_dropout_backward_flat(dtype, p):
     """The explicit entry matches native autograd bit-exactly for every p."""
-    if flag_gems.vendor_name == "enflame":
+    if flag_gems.vendor_name in ("enflame", "ascend"):
         pytest.skip(
             "enflame GCU has no aten::_fused_dropout / aten::_masked_scale kernel; "
             "the native backward oracle cannot be constructed"
@@ -83,7 +83,7 @@ def test_fused_dropout_backward_flat(dtype, p):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_fused_dropout_backward_shapes(dtype):
     """Scalars, vectors, multidimensional and empty tensors."""
-    if flag_gems.vendor_name == "enflame":
+    if flag_gems.vendor_name in ("enflame", "ascend"):
         pytest.skip(
             "enflame GCU has no aten::_fused_dropout / aten::_masked_scale kernel; "
             "the native backward oracle cannot be constructed"
@@ -103,7 +103,7 @@ def test_fused_dropout_backward_shapes(dtype):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_fused_dropout_backward_non_contiguous(dtype):
     """A transposed upstream gradient and a transposed forward input."""
-    if flag_gems.vendor_name == "enflame":
+    if flag_gems.vendor_name in ("enflame", "ascend"):
         pytest.skip(
             "enflame GCU has no aten::_fused_dropout / aten::_masked_scale kernel; "
             "the native backward oracle cannot be constructed"

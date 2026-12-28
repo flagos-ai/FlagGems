@@ -190,3 +190,282 @@ def test_resize_as_non_contiguous_template(dtype):
 
     utils.gems_assert_equal(res_out, ref_out)
     assert not template.is_contiguous(), "template must remain non-contiguous"
+
+
+# ---------------------------------------------------------------------------
+# Spec-grid expansion. resize_as keeps numel and reshapes, so each source
+# shape derives same-numel target shapes; the spec's value ranges do not
+# apply (no arithmetic), but the full dtype window and 0-5 dim shape parity
+# do. Model-like shapes complement the existing SPECIAL_SHAPES coverage.
+# ---------------------------------------------------------------------------
+
+RESIZE_AS_SPEC_SRC_SHAPES = [
+    (1,),  # single element
+    (2048,),  # model hidden
+    (16, 4096),  # transformer activation
+    (7, 512),  # small batch x hidden
+    (32, 15, 64),  # 3-dim activation
+    (2, 3, 4, 5),  # small 4-dim, all dims distinct
+    (1, 1),  # degenerate dims of size 1
+]
+
+RESIZE_AS_SPEC_DTYPES = [
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.int8,
+    torch.uint8,
+    torch.int32,
+    torch.int64,
+]
+
+# _rand_input cannot draw randn for int dtypes on the device; route those
+# through the int32 randint path instead.
+RESIZE_AS_SPEC_RAND_DTYPES = [
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+]
+
+
+def _spec_rand_input(shape, dtype):
+    if dtype in RESIZE_AS_SPEC_RAND_DTYPES:
+        return _rand_input(shape, dtype)
+    return torch.randint(-100, 100, shape, dtype=torch.int32, device="cpu").to(
+        dtype=dtype, device=flag_gems.device
+    )
+
+
+def _spec_targets(shape):
+    numel = 1
+    for s in shape:
+        numel *= s
+    return [
+        (numel,),
+        (1, numel) if numel > 1 else (1,),
+        (numel, 1) if numel > 1 else (1, 1),
+    ]
+
+
+@pytest.mark.resize_as
+@pytest.mark.parametrize("dtype", RESIZE_AS_SPEC_DTYPES)
+@pytest.mark.parametrize("shape", RESIZE_AS_SPEC_SRC_SHAPES)
+def test_resize_as_spec_shapes(shape, dtype):
+    for target_shape in _spec_targets(shape):
+        if target_shape == shape:
+            continue
+        inp = _spec_rand_input(shape, dtype)
+        template = _spec_rand_input(target_shape, dtype)
+
+        ref_inp = utils.to_reference(inp)
+        ref_template = utils.to_reference(template)
+
+        ref_out = ref_inp.resize_as(ref_template)
+        res_out = flag_gems.resize_as(inp, template)
+
+        assert res_out.shape == ref_out.shape
+        utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.resize_as_
+@pytest.mark.parametrize("dtype", RESIZE_AS_SPEC_DTYPES)
+@pytest.mark.parametrize("shape", RESIZE_AS_SPEC_SRC_SHAPES)
+def test_resize_as__spec_shapes(shape, dtype):
+    for target_shape in _spec_targets(shape):
+        if target_shape == shape:
+            continue
+        inp = _spec_rand_input(shape, dtype)
+        template = _spec_rand_input(target_shape, dtype)
+
+        ref_inp = utils.to_reference(inp.clone())
+        ref_template = utils.to_reference(template)
+
+        ref_inp.resize_as_(ref_template)
+        flag_gems.resize_as_(inp, template)
+
+        utils.gems_assert_equal(inp, ref_inp)
+
+
+@pytest.mark.resize_as
+@pytest.mark.parametrize("src_shape, tgt_shape", RESIZE_AS_NON_BROADCAST_SHAPES)
+@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8, torch.int32, torch.int64])
+def test_resize_as_non_broadcast_spec_dtype(src_shape, tgt_shape, dtype):
+    inp = torch.randint(-100, 100, src_shape, dtype=torch.int32, device="cpu").to(
+        dtype=dtype, device=flag_gems.device
+    )
+    template = torch.randint(-100, 100, tgt_shape, dtype=torch.int32, device="cpu").to(
+        dtype=dtype, device=flag_gems.device
+    )
+
+    ref_inp = utils.to_reference(inp)
+    ref_template = utils.to_reference(template)
+
+    ref_out = ref_inp.resize_as(ref_template)
+    res_out = flag_gems.resize_as(inp, template)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.resize_as
+@pytest.mark.parametrize(
+    "src_shape, tgt_shape",
+    [
+        ((3, 4), (5, 5)),
+        ((12,), (13,)),
+        ((), (2,)),
+        ((1,), (2,)),
+        ((2, 2), (5,)),
+    ],
+)
+def test_resize_as_error_numel_spec(src_shape, tgt_shape):
+    # numel mismatches must raise exactly like the ATen contract, including
+    # the 0-dim corner. Empty-vs-empty pairs are NOT mismatches (both numel
+    # 0) — test_resize_as_empty_spec_dtype covers them as valid resizes.
+    inp = torch.randn(src_shape, device=flag_gems.device)
+    template = torch.randn(tgt_shape, device=flag_gems.device)
+    with pytest.raises(RuntimeError):
+        flag_gems.resize_as(inp, template)
+
+
+@pytest.mark.resize_as
+@pytest.mark.parametrize(
+    "src_shape, tgt_shape",
+    [((0, 3), (1, 0)), ((2, 2), (4,)), ((), (1,))],
+)
+def test_resize_as_valid_numel_spec(src_shape, tgt_shape):
+    # Same-numel pairs that look like mismatches but are valid resizes: both
+    # empty shapes, flat-to-2d, 0-dim to single element. The reverse (1,) ->
+    # () works through flag_gems but trips a PyTorch autograd view bug on the
+    # CPU reference (view() rejects an empty size tuple), so it stays out.
+    inp = torch.randn(src_shape, device=flag_gems.device)
+    template = torch.randn(tgt_shape, device=flag_gems.device)
+
+    res_out = flag_gems.resize_as(inp, template)
+
+    assert res_out.shape == torch.Size(tgt_shape)
+
+
+@pytest.mark.resize_as
+@pytest.mark.parametrize("dtype", RESIZE_AS_SPEC_DTYPES)
+def test_resize_as_empty_spec_dtype(dtype):
+    # The early-return branch for empty tensors, swept across dtypes.
+    inp = _spec_rand_input((0, 3), dtype)
+    template = _spec_rand_input((3, 0), dtype)
+
+    ref_inp = utils.to_reference(inp)
+    ref_template = utils.to_reference(template)
+
+    ref_out = ref_inp.resize_as(ref_template)
+    res_out = flag_gems.resize_as(inp, template)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.resize_as
+@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8, torch.bfloat16])
+def test_resize_as_non_contiguous_spec_dtype(dtype):
+    # The transpose source path, extended past the float dtypes.
+    inp = (
+        torch.randint(0, 100, (4, 3), dtype=torch.int32, device="cpu")
+        .to(dtype=dtype, device=flag_gems.device)
+        .T
+    )
+    template = _spec_rand_input((2, 6), dtype)
+
+    ref_inp = utils.to_reference(inp)
+    ref_template = utils.to_reference(template)
+
+    ref_out = ref_inp.resize_as(ref_template)
+    res_out = flag_gems.resize_as(inp, template)
+
+    utils.gems_assert_equal(res_out, ref_out)
+    assert not inp.is_contiguous(), "input must remain non-contiguous"
+
+
+@pytest.mark.resize_as
+@pytest.mark.parametrize("dtype", RESIZE_AS_SPEC_DTYPES)
+@pytest.mark.parametrize(
+    "src_shape, tgt_shape",
+    [
+        ((1024, 1024), (2048, 512)),
+        ((20, 320, 15), (96, 1000)),
+        ((16, 128, 64, 60), (8, 16, 64, 96, 10)),
+    ],
+)
+def test_resize_as_spec_model_shapes(src_shape, tgt_shape, dtype):
+    # Large model-like same-numel reshape pairs across the full dtype window.
+    inp = _spec_rand_input(src_shape, dtype)
+    template = _spec_rand_input(tgt_shape, dtype)
+
+    ref_inp = utils.to_reference(inp)
+    ref_template = utils.to_reference(template)
+
+    ref_out = ref_inp.resize_as(ref_template)
+    res_out = flag_gems.resize_as(inp, template)
+
+    assert res_out.shape == tgt_shape
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.resize_as_
+@pytest.mark.parametrize("dtype", RESIZE_AS_SPEC_DTYPES)
+@pytest.mark.parametrize(
+    "src_shape, tgt_shape",
+    [
+        ((1024, 1024), (2048, 512)),
+        ((20, 320, 15), (96, 1000)),
+        ((16, 128, 64, 60), (8, 16, 64, 96, 10)),
+    ],
+)
+def test_resize_as__spec_model_shapes(src_shape, tgt_shape, dtype):
+    inp = _spec_rand_input(src_shape, dtype)
+    template = _spec_rand_input(tgt_shape, dtype)
+
+    ref_inp = utils.to_reference(inp.clone())
+    ref_template = utils.to_reference(template)
+
+    ref_inp.resize_as_(ref_template)
+    flag_gems.resize_as_(inp, template)
+
+    assert inp.shape == tgt_shape
+    utils.gems_assert_equal(inp, ref_inp)
+
+
+@pytest.mark.resize_as
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+@pytest.mark.parametrize("shape", RESIZE_AS_SPEC_SRC_SHAPES)
+def test_resize_as_spec_fp8(shape, dtype):
+    for target_shape in _spec_targets(shape):
+        if target_shape == shape:
+            continue
+        inp = _spec_rand_input(shape, dtype)
+        template = _spec_rand_input(target_shape, dtype)
+
+        ref_inp = utils.to_reference(inp)
+        ref_template = utils.to_reference(template)
+
+        ref_out = ref_inp.resize_as(ref_template)
+        res_out = flag_gems.resize_as(inp, template)
+
+        utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.resize_as_
+@pytest.mark.parametrize(
+    "src_shape, tgt_shape",
+    [((0, 3), (1, 0)), ((2, 2), (4,)), ((12,), (3, 4)), ((3, 4), (2, 6))],
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int8])
+def test_resize_as__valid_numel_spec(src_shape, tgt_shape, dtype):
+    # In-place variant of the same-numel odd pairs, on float and byte inputs.
+    inp = _spec_rand_input(src_shape, dtype)
+    template = _spec_rand_input(tgt_shape, dtype)
+
+    ref_inp = utils.to_reference(inp.clone())
+    ref_template = utils.to_reference(template)
+
+    ref_inp.resize_as_(ref_template)
+    flag_gems.resize_as_(inp, template)
+
+    assert inp.shape == torch.Size(tgt_shape)
+    utils.gems_assert_equal(inp, ref_inp)

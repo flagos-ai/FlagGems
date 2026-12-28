@@ -64,11 +64,17 @@ class CholeskyExBackwardBenchmark(base.Benchmark):
 
 @pytest.mark.linalg_cholesky_ex_backward
 def test_linalg_cholesky_ex_backward():
+    # enflame GCU has no native FP64 arithmetic.
+    dtypes = [
+        dtype
+        for dtype in DTYPES
+        if not (flag_gems.vendor_name == "enflame" and dtype == torch.float64)
+    ]
     bench = CholeskyExBackwardBenchmark(
         op_name="linalg_cholesky_ex_backward",
         torch_op=_torch_forward,
         gems_op=flag_gems.linalg_cholesky_ex,
-        dtypes=DTYPES,
+        dtypes=dtypes,
         is_backward=True,
     )
     bench.run()
