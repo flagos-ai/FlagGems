@@ -90,7 +90,6 @@
 - fused_adam
 - fw_primal_copy
 - fw_primal_copy_out
-- gather_sparse_backward
 - geometric_backward_
 - grouped_mm
 - has_compatible_shallow_copy_type

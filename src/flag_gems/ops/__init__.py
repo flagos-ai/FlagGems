@@ -278,6 +278,9 @@ from flag_gems.ops._fused_rms_norm import (  # noqa: F401
 from flag_gems.ops._fused_sgd_ import _fused_sgd_, _fused_sgd__tensor_lr
 from flag_gems.ops._fw_primal import _fw_primal
 from flag_gems.ops._gather_sparse_backward import _gather_sparse_backward
+from flag_gems.ops._gather_sparse_backward import (
+    _gather_sparse_backward as gather_sparse_backward,
+)
 from flag_gems.ops._has_compatible_shallow_copy_type import (
     _has_compatible_shallow_copy_type,
 )
@@ -2982,6 +2985,7 @@ __all__ = [
     "gather",
     "gather_backward",
     "gather_block_quantized",
+    "gather_sparse_backward",
     "gcd",
     "gcd_",
     "gcd_out",
