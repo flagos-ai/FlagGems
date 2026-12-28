@@ -33,6 +33,9 @@ def copy_func(x):
 
 
 def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
+    from flag_gems.ops.repeat_interleave import _uniform_input
+
+    inp, repeats = _uniform_input(inp, repeats, dim)
     logger.debug("GEMS_METAX REPEAT_INTERLEAVE_SELF_INT")
     if dim is None:
         inp = inp.flatten()
@@ -154,7 +157,7 @@ def fused_repeat_and_index_select(inp, repeats, dim):
 
 
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
-    logger.debug("GEMS_METAX SHARED_REPEAT_INTERLEAVE_SELF_TENSOR")
+    logger.debug("GEMS SHARED_REPEAT_INTERLEAVE_SELF_TENSOR")
     from flag_gems.ops.repeat_interleave import (
         repeat_interleave_self_tensor as common_repeat,
     )

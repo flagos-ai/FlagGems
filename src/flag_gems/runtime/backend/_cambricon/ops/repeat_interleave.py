@@ -109,6 +109,9 @@ class RepeatInterleaveSelfIntFn(torch.autograd.Function):
 
 
 def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
+    from flag_gems.ops.repeat_interleave import _uniform_input
+
+    inp, repeats = _uniform_input(inp, repeats, dim)
     return RepeatInterleaveSelfIntFn.apply(inp, repeats, dim, output_size)
 
 

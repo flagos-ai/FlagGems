@@ -141,6 +141,9 @@ def repeat_interleave_fanout_kernel(
 
 
 def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
+    from flag_gems.ops.repeat_interleave import _uniform_input
+
+    inp, repeats = _uniform_input(inp, repeats, dim)
     logger.debug("GEMS_ENFLAME REPEAT_INTERLEAVE_SELF_INT")
     if dim is None:
         inp = inp.contiguous().flatten()
@@ -358,7 +361,7 @@ def _fast_launch_parts(repeats, cumsum, out, size, device_index):
 
 
 def repeat_interleave_tensor(repeats, *, output_size=None):
-    logger.debug("GEMS SHARED_REPEAT_INTERLEAVE_TENSOR")
+    logger.debug("GEMS_ENFLAME REPEAT_INTERLEAVE_TENSOR")
     from flag_gems.ops.repeat_interleave import (
         repeat_interleave_tensor as common_repeat,
     )
@@ -367,7 +370,7 @@ def repeat_interleave_tensor(repeats, *, output_size=None):
 
 
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
-    logger.debug("GEMS SHARED_REPEAT_INTERLEAVE_SELF_TENSOR")
+    logger.debug("GEMS_ENFLAME REPEAT_INTERLEAVE_SELF_TENSOR")
     from flag_gems.ops.repeat_interleave import (
         repeat_interleave_self_tensor as common_repeat,
     )

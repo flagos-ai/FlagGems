@@ -34,6 +34,9 @@ def copy_func(x):
 
 
 def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
+    from flag_gems.ops.repeat_interleave import _uniform_input
+
+    inp, repeats = _uniform_input(inp, repeats, dim)
     logger.debug("GEMS REPEAT_INTERLEAVE_SELF_INT")
     if dim is None:
         inp = inp.flatten()
