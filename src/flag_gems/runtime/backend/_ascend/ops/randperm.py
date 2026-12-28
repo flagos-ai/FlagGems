@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import triton.language.extra.cann.extension as al
 
 from flag_gems import runtime
 from flag_gems.ops.topk import argsort
@@ -145,7 +146,7 @@ def digit_hist_kernel(
         blk_bin_start = bin_segid * bins_segment
         for s in range(bins_segment):
             bin_id = s + blk_bin_start
-            digit_mask = tl.where(key_digit == bin_id and key_mask, 1, 0)
+            digit_mask = ((key_digit == bin_id) & key_mask).to(tl.int32)
             digit_sum = tl.sum(digit_mask)
             # +1 for exclusive
             bin_offset = p * (bins + 1) * grid0 + (bin_id + 1) * grid0 + pid0
@@ -289,14 +290,15 @@ def duplicate_keys_shuffle_kernel(
 
     r0, _, _, _ = tl.philox(philox_seed, c0, c1, _O, _O)
 
-    # Pack the lane into the key to break ties and put padding after valid
-    # lanes. The packed keys are exactly representable in float32 at this tile
-    # size, as required by the shared bitonic compare-and-swap.
-    key = (r0 & 0xFFFF).to(tl.int32) * BLOCK_SIZE + offset_range
-    key = tl.where(value_mask, key, (1 << 16) * BLOCK_SIZE + offset_range)
-    sorted_key, _ = argsort(key, offset_range, 0, descending=False)
-    source_offset = pid0.to(tl.int64) * BLOCK_SIZE + (sorted_key % BLOCK_SIZE)
-    value = tl.load(value_in + source_offset, mask=value_mask, other=0)
+    # Pack the lane into the key, then encode the keys as positive normal
+    # FP32 values for Ascend's vector sort. Padding sorts after valid lanes.
+    code = (r0 & 0xFFFF).to(tl.int32) * BLOCK_SIZE + offset_range
+    code = tl.where(value_mask, code, (1 << 16) * BLOCK_SIZE + offset_range)
+    encoded = (code + (1 << 23)).to(tl.float32, bitcast=True)
+    ordered = al.sort(encoded, descending=False)
+    source_lane = ordered.to(tl.int32, bitcast=True) & (BLOCK_SIZE - 1)
+    source_offset = pid0.to(tl.int64) * BLOCK_SIZE + source_lane
+    value = tl.load(value_in + source_offset, mask=source_offset < n_elements, other=0)
     tl.store(value_out + value_offset, value, mask=value_mask)
 
 
