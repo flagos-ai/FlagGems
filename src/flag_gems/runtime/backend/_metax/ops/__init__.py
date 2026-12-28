@@ -25,7 +25,6 @@ from .conv_transpose1d import (  # noqa: F401
     conv_transpose1d_output_size,
 )
 from .convolution_double_backward import _convolution_double_backward
-from .cosine_similarity import cosine_similarity
 from .cross_attention import cross_attention
 from .cumprod_backward import cumprod_backward
 from .dequantize import dequantize
@@ -344,7 +343,6 @@ __all__ = [
     "conv_tbc",
     "conv_tbc_backward",
     "conv_transpose1d",
-    "cosine_similarity",
     "cross_attention",
     "cumprod_backward",
     "dequantize",

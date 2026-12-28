@@ -176,7 +176,7 @@ def test_cosine_similarity_small_query(scale):
 )
 def test_cosine_similarity_c588_dispatch():
     backend = import_module(flag_gems.cosine_similarity.__module__)
-    assert backend.__name__.endswith("_metax.ops.cosine_similarity")
+    assert backend.__name__.endswith("xcore1089.ops.cosine_similarity")
     x = torch.randn((5, 769), device=flag_gems.device)
     q = torch.randn((769,), device=flag_gems.device)
     with patch.object(backend, "_compute", wraps=backend._compute) as fast:
