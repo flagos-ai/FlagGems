@@ -1259,7 +1259,7 @@ from .unique import _unique2
 from .unique_consecutive import unique_consecutive
 from .unique_dim import unique_dim
 from .unique_dim_consecutive import unique_dim_consecutive
-from .unsafe_index import unsafe_index
+from .unsafe_index import unsafe_index, unsafe_index_backward
 from .upsample_bicubic2d_aa import _upsample_bicubic2d_aa
 from .upsample_bicubic2d_aa_backward import _upsample_bicubic2d_aa_backward
 from .upsample_bilinear2d import upsample_bilinear2d  # noqa: F401
@@ -2650,6 +2650,7 @@ __all__ = [
     "unique_dim",
     "unique_dim_consecutive",
     "unsafe_index",
+    "unsafe_index_backward",
     "upsample_bilinear2d",
     "upsample_linear1d",
     "upsample_linear1d_backward",
@@ -3031,3 +3032,43 @@ from ..stft_fft import install as _install_kunlunxin_fft  # noqa: E402
 
 _install_kunlunxin_fft()
 del _install_kunlunxin_fft
+
+
+# --- Route flag_gems.ops.unsafe_index* to the vendor kernels --------------------
+_unsafe_index_ops_patched = False
+
+
+def _patch_unsafe_index_ops_module():
+    """Route ``flag_gems.ops.unsafe_index*`` to the vendor kernels.
+
+    ``SpecOpRegistrar`` only swaps the top-level ``flag_gems.<name>``, but
+    ``tests/test_unsafe_index_backward.py`` calls ``flag_gems.ops.unsafe_index``
+    directly, and the generic forward/backward cannot run on XPU (the generic
+    kernel miscompiles ``tl.where`` wrap / data-dependent store mask, and
+    ``indexed()`` passes tuple kernel args the XPU driver rejects).  The
+    assignment is process-global and idempotent, and ``flag_gems.ops`` is
+    fully imported before the vendor registrar runs.
+    """
+    global _unsafe_index_ops_patched
+    if _unsafe_index_ops_patched:
+        return
+    _unsafe_index_ops_patched = True
+
+    import importlib
+
+    try:
+        _generic_module = importlib.import_module("flag_gems.ops.unsafe_index")
+    except ImportError:
+        return
+    _generic_module.unsafe_index = unsafe_index
+    _generic_module.unsafe_index_backward = unsafe_index_backward
+    try:
+        import flag_gems
+    except ImportError:
+        return
+    if getattr(flag_gems, "ops", None) is not None:
+        setattr(flag_gems.ops, "unsafe_index", unsafe_index)
+        setattr(flag_gems.ops, "unsafe_index_backward", unsafe_index_backward)
+
+
+_patch_unsafe_index_ops_module()
