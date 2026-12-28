@@ -19,10 +19,6 @@ weight: 80
  limitations under the License.
  -->
 
-
-<!--
-# Building Custom Models Using Gems Operators
--->
 # 基于 FlagGems 模块构建自定义模型
 
 在部分前沿探索或模型研发场景中，算法工程师通常需要从零搭建新架构或对现有模型结构进行定制改动。为了支持这一需求，*FlagGems* 提炼并封装了一系列大语言模型（LLM）中核心的高性能神经网络模块（Modules）。

@@ -120,7 +120,7 @@ def _hb_strided_kernel(
 
 
 def hardtanh_backward(grad_output, self, min_val, max_val):
-    logger.debug("GEMS_ENFLAME HARDTANH_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU300 HARDTANH_BACKWARD")
     g = grad_output
     x = self
     min_v = float(min_val)

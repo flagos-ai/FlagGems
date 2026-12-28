@@ -31,16 +31,34 @@ def fmax_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
+    # fp8 loads cannot be lowered through arith.maxnumf directly, so compute
+    # in fp32 and cast back for the store.
     x = tl.load(x_ptr + offsets, mask=mask)
     y = tl.load(y_ptr + offsets, mask=mask)
-    # fmax semantics: ignore NaN when possible
-    # - if one is NaN, return the other
-    # - if both are NaN, return NaN
-    x_nan = x != x
-    y_nan = y != y
-    # When x is NaN, use y; when y is NaN, use x; otherwise use maximum
-    out = tl.where(x_nan, y, tl.where(y_nan, x, tl.maximum(x, y)))
-    tl.store(out_ptr + offsets, out, mask=mask)
+    if x.dtype.is_floating():
+        # fp32 represents fp16/bf16/fp8 exactly; fp64 needs its own width.
+        # fmax semantics: ignore NaN when possible
+        # - if one is NaN, return the other
+        # - if both are NaN, return NaN
+        if x.dtype.is_fp64():
+            x = x.to(tl.float64)
+            y = y.to(tl.float64)
+        else:
+            x = x.to(tl.float32)
+            y = y.to(tl.float32)
+        x_nan = x != x
+        y_nan = y != y
+        # When x is NaN, use y; when y is NaN, use x; otherwise use maximum
+        out = tl.where(x_nan, y, tl.where(y_nan, x, tl.maximum(x, y)))
+        tl.store(out_ptr + offsets, out.to(x_ptr.dtype.element_ty), mask=mask)
+    else:
+        # Integer operands must compare in an exact integer type: fp32 rounds
+        # int32/int64 values above 2**24, so distinct ids would tie and the
+        # wrong operand could win.
+        x = x.to(tl.int64)
+        y = y.to(tl.int64)
+        out = tl.maximum(x, y)
+        tl.store(out_ptr + offsets, out.to(x_ptr.dtype.element_ty), mask=mask)
 
 
 def _to_tensor(x, device=None, dtype=None):

@@ -31,9 +31,13 @@ Reference semantics (verified against aten::masked_select_backward on the target
 Only mask and grad are read; `input` contributes shape/layout/dtype/device.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAXD = 6
 _BLOCK = 4096
@@ -347,6 +351,7 @@ def _sb_gen_kernel(
 
 
 def masked_select_backward(grad, input, mask):
+    logger.debug("GEMS_METAX MASKED_SELECT_BACKWARD")
     ishape = input.shape
     if mask.shape == ishape:
         shape = ishape

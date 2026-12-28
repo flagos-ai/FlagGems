@@ -31,9 +31,13 @@ Device kernels:
 No host-side tensor math and no per-call device tables.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 2048
 _NUM_WARPS = 4
@@ -278,6 +282,7 @@ def _launch_group(group):
 
 
 def foreach_maximum_scalar_list(self, scalars):
+    logger.debug("GEMS_METAX FOREACH_MAXIMUM_SCALAR_LIST")
     n_t = len(self)
     if isinstance(scalars, (list, tuple)):
         slist = scalars

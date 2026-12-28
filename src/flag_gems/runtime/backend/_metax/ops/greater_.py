@@ -549,7 +549,7 @@ def _peel_scalar(a, v):
 
 
 def greater_(self, other):
-    logger.debug("GEMS_METAX GREATER_INPLACE")
+    logger.debug("GEMS_METAX GREATER_")
     # Hot path: equal-shape contiguous tensor operands (the timed path).  Kept
     # inline, with the runner looked up from metadata only, so a repeated call
     # does no JIT binding and no allocation at all.

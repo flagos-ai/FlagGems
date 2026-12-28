@@ -35,11 +35,18 @@ The fp32 evaluation is kept (16-bit math drifts past the 1e-4 tolerance near
 x = -3) while multibuffering and a 2x wider tile absorb the extra UB footprint.
 """
 
+import logging
+
 import torch
-import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
 from triton.language.extra.cann import libdevice as _ld
+
+from flag_gems.runtime import torch_device_fn
+
+from .. import native_runtime
+
+logger = logging.getLogger(__name__)
 
 _STREAM = {}
 _PLANS = {}
@@ -81,10 +88,10 @@ def _stream_getter(device):
     getter = _STREAM.get(device)
     if getter is not None:
         return getter
-    raw = getattr(torch_npu._C, "_npu_getCurrentRawStreamNoWait", None)
+    raw = native_runtime.get_raw_stream_no_wait()
     if raw is not None:
         try:
-            expected = int(torch.npu.current_stream(device).npu_stream)
+            expected = int(torch_device_fn.current_stream(device).npu_stream)
             try:
                 if int(raw(device)) == expected:
                     getter = lambda: raw(device)
@@ -353,9 +360,8 @@ def _strict_rand(*shape, **kwargs):
     out = torch.empty(shape, **kwargs)
     if out.numel():
         if generator is None:
-            import torch_npu  # noqa: F401
 
-            generator = torch.npu.default_generators[out.device.index or 0]
+            generator = torch_device_fn.default_generators[out.device.index or 0]
         seed = generator.initial_seed()
         offset = generator.get_offset()
         advance = triton.cdiv(out.numel(), 4) * 4
@@ -372,4 +378,5 @@ def _strict_rand(*shape, **kwargs):
 # FlagGems entry points
 # --------------------------------------------------------------------------- #
 def hardswish(*args, **kwargs):
+    logger.debug("GEMS_ASCEND HARDSWISH")
     return run(*args, **kwargs)

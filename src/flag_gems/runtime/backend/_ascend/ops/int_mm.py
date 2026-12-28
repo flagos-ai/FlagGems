@@ -45,7 +45,7 @@ def _launch_ascend(mat1, mat2, out, M, N, K):
 
 
 def int_mm(self, mat2):
-    logger.debug("GEMS ASCEND INT_MM")
+    logger.debug("GEMS_ASCEND INT_MM")
     return _int_mm_impl(self, mat2, _launch_ascend)
 
 

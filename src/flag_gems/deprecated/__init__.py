@@ -33,14 +33,20 @@ from flag_gems.deprecated.deepseek_v4_attention_fused_q_kv_rmsnorm import (
     fused_q_kv_rmsnorm,
 )
 from flag_gems.deprecated.DSA.bin_topk import bucket_sort_topk
-from flag_gems.deprecated.DSA.sparse_mla import triton_sparse_mla_fwd_interface
-from flag_gems.deprecated.flash_mla import flash_mla
-from flag_gems.deprecated.flash_mla_with_kvcache import flash_mla_with_kvcache
-from flag_gems.deprecated.flashmla_sparse import flash_mla_sparse_fwd
-from flag_gems.deprecated.fp8_fp4_mega_moe import (
-    fp8_fp4_mega_moe,
-    fp8_fp4_mega_moe_torch_ref,
+from flag_gems.deprecated.DSA.indexer_k_tiled import (  # noqa: F401
+    triton_lighting_indexer_k_tiled_interface,
 )
+from flag_gems.deprecated.DSA.sparse_mla import (  # noqa: F401
+    triton_sparse_mla_fwd_interface,
+)
+from flag_gems.deprecated.flash_mla import flash_mla
+from flag_gems.deprecated.flash_mla_with_kvcache import FlashMLASchedMeta  # noqa: F401
+from flag_gems.deprecated.flash_mla_with_kvcache import get_mla_metadata  # noqa: F401
+from flag_gems.deprecated.flash_mla_with_kvcache import (  # noqa: F401
+    flash_mla_with_kvcache,
+)
+from flag_gems.deprecated.flashmla_sparse import flash_mla_sparse_fwd
+from flag_gems.deprecated.fp8_fp4_mega_moe import fp8_fp4_mega_moe
 from flag_gems.deprecated.fp8_fp4_mqa_logits import fp8_fp4_mqa_logits
 from flag_gems.deprecated.fp8_fp4_paged_mqa_logits import fp8_fp4_paged_mqa_logits
 from flag_gems.deprecated.fp8_mqa_logits import fp8_mqa_logits
@@ -50,7 +56,8 @@ from flag_gems.deprecated.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert impo
 )
 from flag_gems.deprecated.fused_indexer_q_rope_quant import fused_indexer_q_rope_quant
 from flag_gems.deprecated.fused_inv_rope_fp8_quant import fused_inv_rope_fp8_quant
-from flag_gems.deprecated.fused_moe import (
+from flag_gems.deprecated.fused_marlin_moe import fused_marlin_moe  # noqa: F401
+from flag_gems.deprecated.fused_moe import (  # noqa: F401
     dispatch_fused_moe_kernel,
     fused_experts_impl,
     inplace_fused_experts,
@@ -63,12 +70,10 @@ from flag_gems.deprecated.get_paged_mqa_logits_metadata import (
 from flag_gems.deprecated.get_scheduler_metadata import get_scheduler_metadata
 from flag_gems.deprecated.grouped_topk import grouped_topk
 from flag_gems.deprecated.indexer_k_quant_and_cache import indexer_k_quant_and_cache
-from flag_gems.deprecated.mhc import (
+from flag_gems.deprecated.mhc import (  # noqa: F401
     hc_head_fused_kernel,
-    hc_head_fused_kernel_ref,
     hc_split_sinkhorn,
     mhc_bwd,
-    mhc_bwd_ref,
     mhc_post,
     mhc_pre,
     sinkhorn_forward,
@@ -78,9 +83,9 @@ from flag_gems.deprecated.moe_align_block_size import (
     moe_align_block_size_triton,
 )
 from flag_gems.deprecated.moe_sum import moe_sum
-from flag_gems.deprecated.mrope import mrope
+from flag_gems.deprecated.mrope import mrope  # noqa: F401
 from flag_gems.deprecated.pack_seq import pack_seq_triton
-from flag_gems.deprecated.per_token_group_quant_fp8 import (
+from flag_gems.deprecated.per_token_group_quant_fp8 import (  # noqa: F401
     SUPPORTED_FP8_DTYPE,
     per_token_group_quant_fp8,
 )
@@ -114,7 +119,6 @@ __all__ = [
     "flash_mla_sparse_fwd",
     "flash_mla_with_kvcache",
     "fp8_fp4_mega_moe",
-    "fp8_fp4_mega_moe_torch_ref",
     "fp8_fp4_mqa_logits",
     "fp8_fp4_paged_mqa_logits",
     "fp8_mqa_logits",
@@ -128,13 +132,10 @@ __all__ = [
     "get_scheduler_metadata",
     "grouped_topk",
     "hc_head_fused_kernel",
-    "hc_head_fused_kernel_ref",
     "hc_split_sinkhorn",
     "indexer_k_quant_and_cache",
     "inplace_fused_experts",
-    "invoke_fused_moe_triton_kernel",
     "mhc_bwd",
-    "mhc_bwd_ref",
     "mhc_post",
     "mhc_pre",
     "moe_align_block_size",
@@ -160,6 +161,10 @@ __all__ = [
     "triton_sparse_mla_fwd_interface",
     "unpack_seq_triton",
     "w8a8_block_fp8_matmul",
+    "FlashMLASchedMeta",
+    "get_mla_metadata",
+    "fused_marlin_moe",
+    "triton_lighting_indexer_k_tiled_interface",
 ]
 
 
