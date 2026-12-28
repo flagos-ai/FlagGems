@@ -274,7 +274,6 @@
 - thnn_fused_gru_cell_out
 - thnn_fused_lstm_cell_backward
 - topk_w8a16
-- trapezoid
 - trilinear
 - trilinear_out
 - underscore_linalg_det
