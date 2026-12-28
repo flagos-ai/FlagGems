@@ -2177,6 +2177,138 @@ def test_mm_w8a8_fp8_hygon_reference_profile(tmp_path):
 
 @pytest.mark.mm_w8a8
 @pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+@pytest.mark.parametrize(
+    "n,k,expected",
+    [
+        (
+            1792,
+            5120,
+            "56226c90d5c66771d04bc0a78c3c2e4d0d1f44f71014a2d297549002989dfe38",
+        ),
+        (
+            4096,
+            1280,
+            "415036e6f58099a67903471ed6e764de697197980e33b37618c6feaa339d1425",
+        ),
+        (
+            4608,
+            5120,
+            "e39579bf3834161d90ae51a318e29c6e7ccbdf549669c1c5e2a1a96c44642f89",
+        ),
+        (
+            5120,
+            2304,
+            "f7b3ac430869ebec82cd6f1fbc66c98c20c9fe2e7d5683d2caccaed6ff646a75",
+        ),
+        (
+            5120,
+            8192,
+            "8190593827dcec9ff0899ef42ca95a4de892519301041b855044c8dd73366653",
+        ),
+        (
+            25600,
+            6144,
+            "c0af6df976b33ec1003a24969b7701b5d3ce585889742c8a02eacf79623e2af8",
+        ),
+        (
+            32768,
+            1280,
+            "df26a450f78d5b4492f3e79dfd999a02c352d7209680889545079cbecbd228a6",
+        ),
+    ],
+)
+def test_mm_w8a8_fp8_hygon_builtin_selection(monkeypatch, n, k, expected):
+    """Pin the ordered M=1..1024 winners recorded on gfx938 with the full profile."""
+    import hashlib
+
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    # Recreate the reference target without launching kernels or reading a profile.
+    monkeypatch.setattr(
+        op, "_offline_profile", lambda path: pytest.fail("profile read")
+    )
+    monkeypatch.setattr(op, "_asm_eligible", lambda *args: True)
+    monkeypatch.setattr(op, "_supports_asm_launch", lambda waves: True)
+    monkeypatch.setattr(op, "_supports_buffer_mode", lambda: False)
+    monkeypatch.setattr(op, "_wide_enabled", lambda: True)
+    monkeypatch.setattr(op.triton.knobs.hcu, "use_async_copy", False)
+    monkeypatch.setattr(
+        op.torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(multi_processor_count=64),
+    )
+    tensors = dict.fromkeys(("A", "B", "SA", "SB", "C"), SimpleNamespace(device=0))
+    generic = op._tuned("mm_w8a8_fp8")
+    winners = []
+    for m in range(1, 1025):
+        groups, buffered = op._shape_groups(m, n, k)
+        legal = op._prune(
+            generic + op._extra_configs(groups, buffered), dict(tensors, M=m, N=n, K=k)
+        )
+        cfg, _ = op._inference_config(legal, m, n, k, True, 64, None, "cuda:0")
+        # All nonzero tuning fields matter, including indexer and writeback options.
+        winners.append(dict(op._signature(cfg.all_kwargs())))
+    payload = json.dumps(winners, sort_keys=True, separators=(",", ":")).encode()
+    assert hashlib.sha256(payload).hexdigest() == expected
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_builtin_priority(tmp_path):
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+
+    def config(family, bm, bn, bk, warps, group=1, **options):
+        meta = dict(
+            FAMILY=family,
+            BLOCK_M=bm,
+            BLOCK_N=bn,
+            BLOCK_K=bk,
+            GROUP_M=group,
+            SPLIT_K=1,
+            **options,
+        )
+        return SimpleNamespace(
+            kwargs=meta,
+            num_warps=warps,
+            num_stages=1,
+            all_kwargs=lambda: dict(meta, num_warps=warps, num_stages=1, num_ctas=1),
+        )
+
+    generic = config(0, 128, 128, 128, 4, group=8)
+    panel = config(8, 128, 256, 128, 8)
+    transposed = config(12, 192, 256, 128, 12)
+    plain = config(10, 256, 256, 128, 12, LONG_K=1)
+    writeback = config(10, 256, 256, 128, 12, LONG_K=1, CACHE_WRITEBACK=1)
+
+    def pick(m, *choices, nk=(4608, 5120), compatible=True, path=None):
+        return op._inference_config(
+            [generic, *choices], m, *nk, compatible, 64, path, "cuda:0"
+        )
+
+    assert pick(794, transposed, panel) == (panel, "bucket")
+    assert pick(896, transposed, panel) == (panel, "bucket")
+    assert pick(897, panel, transposed) == (transposed, "bucket")
+    assert pick(1024, transposed) == (transposed, "bucket")
+    assert pick(1024) == (generic, "bucket_fallback")
+    assert pick(1025, transposed) == (generic, "generic")
+    assert pick(794, panel, compatible=False) == (generic, "generic")
+    assert pick(794, panel, nk=(4608, 4096)) == (generic, "generic")
+    assert pick(229, transposed, nk=(5120, 8192)) == (transposed, "bucket_fallback")
+    nk = (25600, 6144)
+    assert pick(504, writeback, plain, nk=nk) == (plain, "exact")
+    assert pick(504, writeback, nk=nk) == (writeback, "bucket")
+    assert pick(505, plain, writeback, nk=nk) == (writeback, "bucket")
+
+    # A user-provided partial profile must not silently borrow built-in choices.
+    path = tmp_path / "custom.json"
+    path.write_text(
+        json.dumps(dict(exact={"794,4608,5120": transposed.all_kwargs()}, buckets={}))
+    )
+    assert pick(794, panel, transposed, path=str(path)) == (transposed, "exact")
+    assert pick(795, panel, path=str(path)) == (generic, "generic")
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
 def test_mm_w8a8_fp8_hygon_bucket_topk(tmp_path):
     import triton
 

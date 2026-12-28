@@ -3609,13 +3609,10 @@ def _shortlist(configs, m, n, k, cus):
     ]
 
 
-# Inference consumes a read-only offline profile. No profiler or database
-# lookup is required to resolve a missing shape. Profiles are immutable for
-# the process lifetime; change the file name when deploying a new version.
+# Optional external overrides are immutable for the process lifetime.
+# Use a new file name when deploying another version.
 @lru_cache(maxsize=4)
 def _offline_profile(path):
-    if not path:
-        return {}, {}, {}
     profile = json.loads(Path(path).read_text())
     buckets = {key: [cfg] for key, cfg in profile["buckets"].items()}
     for key, configs in profile.get("bucket_fallbacks", {}).items():
@@ -3626,6 +3623,183 @@ def _offline_profile(path):
 def _signature(meta):
     # Different search spaces pad optional fields with zero.
     return tuple(sorted((key, value) for key, value in meta.items() if value))
+
+
+@lru_cache(maxsize=1)
+def _gfx938_rules():
+    """Measured FP8 preferences. Only a matching entry in _prune may launch."""
+    alg = _Algorithm
+
+    def tile(family, bm, bn, bk, warps, *, group=1, split=1, stages=1, **options):
+        return _signature(
+            dict(
+                FAMILY=int(family),
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                BLOCK_K=bk,
+                GROUP_M=group,
+                SPLIT_K=split,
+                num_warps=warps,
+                num_stages=stages,
+                num_ctas=1,
+                **options,
+            )
+        )
+
+    direct64 = tile(alg.DIRECT_LDS, 64, 64, 128, 4)
+    direct128 = tile(alg.DIRECT_LDS, 128, 128, 64, 4)
+    direct192 = tile(alg.DIRECT_LDS, 192, 128, 64, 4)
+    panel64 = tile(alg.WS_PANEL, 64, 256, 128, 8)
+    panel128 = tile(alg.WS_PANEL, 128, 256, 128, 8)
+    deep64 = tile(alg.WS_DEEP, 64, 128, 256, 8)
+    deep128 = tile(alg.WS_DEEP, 128, 128, 256, 12)
+    narrow = tile(alg.WS_DEEP, 128, 96, 256, 12)
+    rect128 = tile(alg.WS_RECT, 128, 192, 128, 8)
+    rect256 = tile(alg.WS_RECT, 256, 192, 128, 12)
+    wide128 = tile(alg.WS_WIDE, 128, 256, 128, 8)
+    wide256 = tile(alg.WS_WIDE, 256, 256, 128, 12)
+    long_k = tile(alg.WS_WIDE, 256, 256, 128, 12, LONG_K=1)
+    writeback = tile(alg.WS_WIDE, 256, 256, 128, 12, LONG_K=1, CACHE_WRITEBACK=1)
+    transposed = tile(alg.WS_TRANSPOSED, 192, 256, 128, 12)
+    generic64 = tile(alg.DEFAULT, 64, 64, 256, 4, group=8)
+    split32 = tile(alg.DEFAULT, 32, 64, 256, 4, group=8, split=4)
+    generic128 = tile(alg.DEFAULT, 128, 128, 128, 4, group=8)
+
+    # Each row gives an inclusive upper M bound, the preferred signature and
+    # optional alternatives in order. Adjacent identical buckets are merged.
+    ranges = {
+        (1792, 5120): (
+            (64, split32),
+            (128, direct64),
+            (256, deep64),
+            (384, narrow),
+            (512, direct128),
+            (576, panel64, panel128),
+            (768, direct192, panel128),
+            (1024, panel128),
+        ),
+        (4096, 1280): (
+            (64, tile(alg.DEFAULT, 32, 64, 256, 8)),
+            (128, deep64),
+            (192, generic64),
+            (256, deep128, wide128),
+            (512, wide128),
+            (1024, wide256),
+        ),
+        (4608, 5120): (
+            (64, split32),
+            (128, panel64),
+            (384, panel128),
+            (768, wide256),
+            (896, panel128),
+            (960, transposed),
+            (1024, transposed, generic128),
+        ),
+        (5120, 2304): (
+            (64, tile(alg.DEFAULT, 32, 32, 256, 2, group=8)),
+            (384, wide128),
+            (768, wide256),
+            (1024, transposed),
+        ),
+        (5120, 8192): (
+            (64, tile(alg.DEFAULT, 128, 128, 128, 4, group=8, split=4)),
+            (128, narrow),
+            (192, transposed),
+            (256, rect128, transposed),
+            (384, panel128, transposed),
+            (576, transposed),
+            (768, wide256),
+            (1024, transposed),
+        ),
+        (25600, 6144): (
+            (64, generic64),
+            (128, wide128),
+            (1024, writeback),
+        ),
+        (32768, 1280): (
+            (64, tile(alg.DEFAULT, 64, 128, 128, 4, group=8)),
+            (128, wide128),
+            (1024, wide256),
+        ),
+    }
+
+    # Keep the small-M winners and only those prefill winners that differ
+    # from their first interval choice. An illegal exception still tries the interval.
+    exact = {}
+
+    def prefer(n, k, rows, choice):
+        for m in rows:
+            exact[m, n, k] = choice
+
+    prefer(1792, 5120, (8, 16), tile(alg.LOCAL_SPLIT_K, 16, 32, 256, 4))
+    prefer(1792, 5120, (24, 32), tile(alg.LOCAL_SPLIT_K, 32, 32, 256, 4))
+    prefer(4096, 1280, (8, 16), tile(alg.LOCAL_SPLIT_K, 16, 64, 256, 4))
+    indexer = tile(
+        alg.INDEXER,
+        32,
+        64,
+        128,
+        4,
+        group=8,
+        stages=2,
+        FIXED_INDEXER_NK=1,
+        LOOP_UNROLL=5,
+        PAD_M_LOAD=1,
+        SINGLE_M_TILE=1,
+    )
+    prefer(4096, 1280, (24,), indexer)
+    prefer(
+        4096, 1280, (32,), tile(alg.BUFFERED, 16, 32, 256, 1, stages=2, BUFFER_MODE=1)
+    )
+    local_wide = tile(alg.LOCAL_SPLIT_K_WIDE, 16, 96, 256, 4)
+    direct_small = tile(alg.DIRECT_LDS_SMALL_M, 32, 96, 128, 4)
+    for n, k in ((4608, 5120), (5120, 2304), (5120, 8192)):
+        prefer(n, k, (8, 16), local_wide)
+        prefer(n, k, (24, 32), direct_small)
+    prefer(25600, 6144, (8, 16), tile(alg.DEFAULT, 16, 32, 256, 2, group=8))
+    prefer(25600, 6144, (24, 32), tile(alg.DEFAULT, 32, 64, 256, 4, group=8))
+    prefer(32768, 1280, (8, 16), tile(alg.DEFAULT, 16, 32, 256, 1, group=8))
+    prefer(32768, 1280, (24, 32), tile(alg.DEFAULT, 32, 64, 256, 4))
+
+    prefer(1792, 5120, (432, 488, 504), deep128)
+    prefer(4608, 5120, (120, 128), narrow)
+    prefer(4608, 5120, (232, 240, 248, 256), rect128)
+    prefer(4608, 5120, (432, 488, 496, 504, 512), rect256)
+    prefer(4608, 5120, (560,), transposed)
+    prefer(5120, 2304, (120, 128), narrow)
+    prefer(25600, 6144, (376, 504, 888), long_k)
+    return exact, ranges
+
+
+def _inference_targets(m, n, k, path, device):
+    if path:
+        # Explicit profiles replace the built-ins, including on a partial miss.
+        exact, buckets, reference = _offline_profile(path)
+        shape = f"{m},{n},{k}"
+        if shape in reference:
+            target = reference[shape].get(str(device))
+            if target is None:
+                raise ValueError(f"No FP8 reference for {shape} on {device}")
+            yield "reference", _signature(target)
+        if exact.get(shape) is not None:
+            yield "exact", _signature(exact[shape])
+        if m > 32:
+            bucket = triton.cdiv(m, 64)
+            for rank, cfg in enumerate(buckets.get(f"{bucket},{n},{k}", ())):
+                if cfg is not None:
+                    yield "bucket" if rank == 0 else "bucket_fallback", _signature(cfg)
+        return
+
+    exact, ranges = _gfx938_rules()
+    if (m, n, k) in exact:
+        yield "exact", exact[m, n, k]
+    if m > 32:
+        for row in ranges.get((n, k), ()):
+            if m <= row[0]:
+                yield "bucket", row[1]
+                for alt in row[2:]:
+                    yield "bucket_fallback", alt
+                return
 
 
 def _generic_cost(cfg, m, n, k, cus):
@@ -3646,28 +3820,12 @@ def _generic_cost(cfg, m, n, k, cus):
 
 def _inference_config(legal, m, n, k, compatible, cus, path, device):
     if compatible:
-        exact, buckets, reference = _offline_profile(path)
-        shape = f"{m},{n},{k}"
-        targets = [("exact", exact.get(shape))]
-        if shape in reference:
-            # Do not silently change accumulation order for a pinned shape.
-            target = reference[shape].get(str(device))
-            if target is None:
-                raise ValueError(f"No FP8 reference for {shape} on {device}")
-            targets.insert(0, ("reference", target))
-        if m > 32:
-            bucket = triton.cdiv(m, 64)
-            for rank, cfg in enumerate(buckets.get(f"{bucket},{n},{k}", ())):
-                targets.append(("bucket" if rank == 0 else "bucket_fallback", cfg))
-        for source, target in targets:
-            if target is None:
-                continue
-            want = _signature(target)
+        for source, want in _inference_targets(m, n, k, path, device):
             for cfg in legal:
                 if _signature(cfg.all_kwargs()) == want:
                     return cfg, source
             if source == "reference":
-                raise ValueError(f"Illegal FP8 reference for {shape} on {device}")
+                raise ValueError(f"Illegal FP8 reference for {m},{n},{k} on {device}")
         if m in (1, 2, 4, 8, 12):
             for cfg in legal:
                 if cfg.kwargs["FAMILY"] in (

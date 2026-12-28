@@ -65,9 +65,11 @@ The runtime still checks each candidate against its legal specialization set.
         --fill-missing-buckets tools/hygon_fp8_gfx938_prefill.json \\
         --out /tmp/fp8-complete.json
 
-Without a profile, heuristic dispatch uses only legal shape-based fallbacks.
+With FLAGGEMS_HYGON_FP8_DISPATCH=heuristic and USE_FLAGTUNE=0, leave
+FLAGGEMS_HYGON_FP8_PROFILE unset to use the built-in gfx938 projection rules.
+An explicit profile replaces these rules, even for shapes absent from that file.
 The default dispatch retains online tuning. Restart with a new file name after
-updating the profile. Rebuild it after changing the backend or search space.
+updating an external profile. Rebuild it after changing the backend or search space.
 """
 
 import argparse
