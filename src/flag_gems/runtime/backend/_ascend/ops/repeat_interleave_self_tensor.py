@@ -56,8 +56,6 @@ import triton
 import triton.experimental.tle as tle
 import triton.language as tl
 
-from flag_gems.ops.repeat_interleave import materialise_lazy_view
-
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------- helpers
@@ -106,28 +104,6 @@ def _block_stride(shape, strides, lo, hi):
     return groups[0][1] if groups else 0
 
 
-def _kernel_layout(inp, flat, shape, d, A, B):
-    """The tensor the kernels read and the strides they take through it.
-
-    A flattened input (``dim is None``) is read as one row. A layout the kernels cannot read
-    raises.
-    """
-    src = (inp.view(-1) if inp.is_contiguous() else inp.reshape(-1)) if flat else inp
-    strides = src.stride()
-    sa = _block_stride(shape, strides, 0, d)
-    sb = _block_stride(shape, strides, d + 1, len(shape))
-    si = int(strides[d])
-    if sa is None:
-        if A != 1:
-            raise RuntimeError("repeat_interleave: unsupported non-contiguous layout")
-        sa = 0
-    if sb is None:
-        if B != 1:
-            raise RuntimeError("repeat_interleave: unsupported non-contiguous layout")
-        sb = 1
-    return src, sa, sb, si
-
-
 # ---------------------------------------------------------------- kernels
 
 
@@ -137,15 +113,20 @@ def _scan_kernel(rep_ptr, meta_ptr, N, RS, BLOCK: tl.constexpr):
     meta[2N] = total M.  Single program; chunked with a carry for large N."""
     ks = tl.arange(0, BLOCK)
     carry = tl.zeros([1], tl.int32)
+    status = tl.zeros([1], tl.int32)
     for base in range(0, N, BLOCK):
         k = base + ks
         m = k < N
-        r = tl.load(rep_ptr + k * RS, mask=m, other=0).to(tl.int32)
+        value = tl.load(rep_ptr + k.to(tl.int64) * RS, mask=m, other=0)
+        bad = tl.where(value < 0, 1, tl.where(value > 2147483647, 2, 0))
+        r = tl.where(bad == 0, value.to(tl.int32), 0)
         c = tl.cumsum(r, axis=0) + carry
+        # With nonnegative int32 terms, the first overflow is negative.
+        status = tl.maximum(status, tl.max(tl.where(c < 0, 2, bad), 0))
         tl.store(meta_ptr + k, c, mask=m)
         tl.store(meta_ptr + N + k, r, mask=m)
         carry = tl.max(c) + tl.zeros([1], tl.int32)
-    tl.store(meta_ptr + 2 * N + tl.arange(0, 1), carry)
+    tl.store(meta_ptr + 2 * N + tl.arange(0, 1), tl.where(status > 0, -status, carry))
 
 
 @triton.jit
@@ -257,16 +238,64 @@ def _rep_gather_kernel(
 # ---------------------------------------------------------------- entry
 
 
+def _scan_counts(rep, output_size):
+    # Keep TLE's packed int32 metadata. Reject values that cannot be
+    # represented before the copy path consumes any offset. A supplied
+    # output_size never overrides the scanned total.
+    n = rep.numel()
+    if not n:
+        if output_size not in (None, 0):
+            raise RuntimeError("repeat_interleave output_size does not match repeats")
+        return rep, 0
+    if n > (2**31 - 1) // 2:
+        raise RuntimeError("repeat_interleave metadata overflow")
+    meta = torch.empty(2 * n + 1, dtype=torch.int32, device=rep.device)
+    block = _next_pow2(min(n, 1024))
+    with torch.npu.device(rep.device):
+        _scan_kernel[(1,)](rep, meta, n, int(rep.stride(0)), BLOCK=block)
+    total = int(meta[2 * n].item())
+    if total == -1:
+        raise RuntimeError("repeats must be non-negative")
+    if total < 0:
+        raise RuntimeError("repeat_interleave prefix overflow")
+    if output_size is not None and total != output_size:
+        raise RuntimeError("repeat_interleave output_size does not match repeats")
+    return meta, total
+
+
+def _graded_prefix(rep, output_size):
+    from flag_gems.ops.repeat_interleave import _checked_counts
+
+    rep = _checked_counts(rep, output_size)
+    meta, total = _scan_counts(rep, output_size)
+    return meta[: rep.numel()], total
+
+
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
     logger.debug("GEMS_ASCEND REPEAT_INTERLEAVE_SELF_TENSOR")
-    # ``repeat_interleave`` is a fallthrough op at the Negative and Conjugate
-    # dispatch keys of ATen, so a view with such a bit reaches these kernels as
-    # its storage. The values it stands for are materialised once an empty
-    # output is ruled out, before a kernel reads them (#12721).
-    lazy_view = inp.is_neg() or inp.is_conj()
+    from flag_gems.ops.repeat_interleave import (
+        _check_output,
+        _checked_counts,
+        _needs_gather,
+        _repeat_gather,
+    )
+
+    if _needs_gather(inp) and torch.is_tensor(repeats):
+        return _repeat_gather(inp, repeats, dim, output_size, _graded_prefix)
+    if output_size is not None:
+        _check_output(inp, dim, output_size)
+    if inp.is_neg():
+        inp = inp.resolve_neg()
+    if torch.is_tensor(repeats):
+        repeats = _checked_counts(repeats, output_size)
+        if repeats.device != inp.device:
+            if repeats.device.type != "cpu":
+                raise RuntimeError("repeats must be on CPU or the input device")
+            repeats = repeats.to(inp.device)
     ndim = inp.dim()
     if dim is None:
-        shape, d = (inp.numel(),), 0
+        src = inp.view(-1) if inp.is_contiguous() else inp.reshape(-1)
+        shape, strides, d = src.shape, src.stride(), 0
     else:
         d = int(dim)
         if d < 0:
@@ -276,7 +305,7 @@ def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
                 "Dimension out of range (expected to be in range of "
                 "[{}, {}], but got {})".format(-ndim, ndim - 1, dim)
             )
-        shape, d = inp.shape, d
+        src, shape, strides = inp, inp.shape, inp.stride()
 
     N = int(shape[d])
     A = 1
@@ -286,15 +315,24 @@ def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
     for k in range(d + 1, len(shape)):
         B *= int(shape[k])
 
-    if not lazy_view:
-        src, sa, sb, si = _kernel_layout(inp, dim is None, shape, d, A, B)
+    sa = _block_stride(shape, strides, 0, d)
+    sb = _block_stride(shape, strides, d + 1, len(shape))
+    si = int(strides[d])
+    if sa is None:
+        if A != 1:
+            raise RuntimeError("repeat_interleave: unsupported non-contiguous layout")
+        sa = 0
+    if sb is None:
+        if B != 1:
+            raise RuntimeError("repeat_interleave: unsupported non-contiguous layout")
+        sb = 1
 
     # ---- repeat specification
     uniform = False
     ur = 0
     rep = None
     if torch.is_tensor(repeats):
-        if repeats.dim() == 0:
+        if repeats.dim() == 0 or (repeats.dim() == 1 and repeats.numel() == 1):
             uniform = True
             ur = int(repeats.item())
         elif repeats.dim() == 1:
@@ -309,35 +347,22 @@ def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
 
     dev = inp.device
 
-    if N == 0:
-        out_shape = list(shape)
-        out_shape[d] = 0
-        return torch.empty(out_shape, dtype=inp.dtype, device=dev)
-
-    meta = torch.empty(2 * N + 1, dtype=torch.int32, device=dev)
     if uniform:
+        if ur < 0:
+            raise RuntimeError("repeats must be non-negative")
         MS = N * ur
-    elif output_size is None:
-        blk = _next_pow2(min(N, 1024))
-        _scan_kernel[(1,)](rep, meta, N, int(rep.stride(0)), BLOCK=blk)
-        MS = int(meta[2 * N].item())
+        if output_size is not None and MS != output_size:
+            raise RuntimeError("repeat_interleave output_size does not match repeats")
+        meta = None
     else:
-        blk = _next_pow2(min(N, 1024))
-        _scan_kernel[(1,)](rep, meta, N, int(rep.stride(0)), BLOCK=blk)
+        meta, MS = _scan_counts(rep, output_size)
 
-    if output_size is not None:
-        MS = int(output_size)
-
+    _check_output(inp, dim, MS)
     out_shape = list(shape)
     out_shape[d] = MS
     out = torch.empty(out_shape, dtype=inp.dtype, device=dev)
     if out.numel() == 0:
         return out
-
-    if lazy_view:
-        # The layout is read again: the materialised tensor may be laid out differently.
-        inp = materialise_lazy_view(inp)
-        src, sa, sb, si = _kernel_layout(inp, dim is None, shape, d, A, B)
 
     nvc = _num_vectorcore()
     itemsize = inp.element_size()
@@ -348,7 +373,8 @@ def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
     # N*B <= 2048 keeps the padded row slab (<= 8 KB) plus the rank-compare tile
     # inside the 192 KB UB budget; wider rows use Path A instead.
     path_b = (
-        tiny_row
+        not uniform
+        and tiny_row
         and gather_dtype
         and N * B <= 2048
         and sb == 1
@@ -358,7 +384,9 @@ def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
 
     if path_b:
         NB = _next_pow2(N * B)
-        TJ = min(512, _next_pow2(MS * B))
+        # A 512 x 32 comparison tile overflows UB on the 910C when
+        # the slab reaches 2048 entries, even without multibuffering.
+        TJ = min(256, _next_pow2(MS * B))
         AA = max(1, min(8, 8192 // TJ))
         njt = (MS * B + TJ - 1) // TJ
         nat = (A + AA - 1) // AA

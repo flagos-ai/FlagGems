@@ -13,15 +13,11 @@
 # limitations under the License.
 
 import logging
-import math
 
 import torch
 import triton
 from triton import language as tl
 
-from flag_gems.ops.index_select import index_select
-from flag_gems.ops.index_select_backward import index_select_backward
-from flag_gems.ops.repeat_interleave import materialise_lazy_view
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -39,6 +35,9 @@ def copy_func(x):
 
 
 def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
+    from flag_gems.ops.repeat_interleave import _uniform_input
+
+    inp, repeats = _uniform_input(inp, repeats, dim)
     logger.debug("GEMS_HYGON REPEAT_INTERLEAVE_SELF_INT")
     if dim is None:
         inp = inp.flatten()
@@ -51,6 +50,7 @@ def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
                 )
             )
     inp_shape = list(inp.shape)
+    inp_stride = list(inp.stride())
     output_shape = list(inp.shape)
 
     if dim < 0:
@@ -69,15 +69,6 @@ def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
 
     if repeats == 0:
         return output
-
-    # ``repeat_interleave`` is a fallthrough op at the Negative and Conjugate
-    # dispatch keys of ATen, so a view with such a bit reaches this kernel as
-    # its storage; materialise the values it stands for only now that the
-    # kernel is certain to read them (#12721).
-    if inp.is_neg() or inp.is_conj():
-        inp = materialise_lazy_view(inp)
-
-    inp_stride = list(inp.stride())
 
     in_view_stride = inp_stride[: dim + 1] + [0] + inp_stride[dim + 1 :]
     out_view_shape = inp_shape[: dim + 1] + [repeats] + inp_shape[dim + 1 :]
@@ -110,29 +101,12 @@ def repeat_interleave_tensor_kernel(
 
 
 def repeat_interleave_tensor(repeats, *, output_size=None):
-    logger.debug("GEMS_HYGON REPEAT_INTERLEAVE_TENSOR")
-
-    assert repeats.ndim == 1, "repeat_interleave only accept 1D vector as repeat"
-    repeats = repeats.contiguous()
-    cumsum = repeats.cumsum(axis=0)
-    result_size = cumsum[-1].item()
-
-    assert result_size >= 0, "repeats can not be negative"
-
-    out = torch.empty((result_size,), dtype=repeats.dtype, device=repeats.device)
-    size = repeats.size(0)
-
-    grid = (size,)
-    BLOCK_SIZE = 32
-    repeat_interleave_tensor_kernel[grid](
-        repeats,
-        cumsum,
-        out,
-        size,
-        BLOCK_SIZE=BLOCK_SIZE,
-        num_warps=1,
+    logger.debug("GEMS SHARED_REPEAT_INTERLEAVE_TENSOR")
+    from flag_gems.ops.repeat_interleave import (
+        repeat_interleave_tensor as common_repeat,
     )
-    return out
+
+    return common_repeat(repeats, output_size=output_size)
 
 
 # Copy complete contiguous slices directly instead of materializing indices and
@@ -271,127 +245,10 @@ def _repeat_interleave_contiguous(inp, repeats, dim, inner, output_size):
     return out
 
 
-def _complex_lanes(inp):
-    return inp.contiguous().unsqueeze(-1).view(inp.real.dtype)
-
-
-class _RepeatInterleaveGather(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, inp, dim, indices):
-        ctx.save_for_backward(indices)
-        ctx.input_shape = inp.shape
-        ctx.dim = dim
-
-        if inp.numel() == 0 or indices.numel() == 0:
-            shape = list(inp.shape)
-            shape[dim] = indices.numel()
-            return inp.new_empty(shape)
-
-        inp = inp.resolve_conj().resolve_neg()
-        with torch_device_fn.device(inp.device):
-            if inp.is_complex():
-                out = index_select(_complex_lanes(inp), dim, indices)
-                return out.view(inp.dtype).squeeze(-1)
-            return index_select(inp, dim, indices)
-
-    @staticmethod
-    def backward(ctx, grad):
-        (indices,) = ctx.saved_tensors
-        grad_inp = _RepeatInterleaveGatherBackward.apply(
-            grad, ctx.input_shape, ctx.dim, indices
-        )
-        return grad_inp, None, None
-
-
-class _RepeatInterleaveGatherBackward(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, grad, input_shape, dim, indices):
-        ctx.save_for_backward(indices)
-        ctx.dim = dim
-
-        if grad.numel() == 0:
-            return grad.new_zeros(input_shape)
-
-        grad = grad.resolve_conj().resolve_neg()
-        with torch_device_fn.device(grad.device):
-            if grad.is_complex():
-                grad_inp = index_select_backward(
-                    _complex_lanes(grad), (*input_shape, 2), dim, indices
-                )
-                return grad_inp.view(grad.dtype).squeeze(-1)
-            return index_select_backward(grad, input_shape, dim, indices)
-
-    @staticmethod
-    def backward(ctx, grad_inp):
-        (indices,) = ctx.saved_tensors
-        return (
-            _RepeatInterleaveGather.apply(grad_inp, ctx.dim, indices),
-            None,
-            None,
-            None,
-        )
-
-
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
-    logger.debug("GEMS_HYGON REPEAT_INTERLEAVE_SELF_TENSOR")
-    # ``repeat_interleave`` is a fallthrough op at the Negative and Conjugate
-    # dispatch keys of ATen, so a view with such a bit reaches this kernel as
-    # its storage; materialise the values it stands for (#12721).
-    if inp.is_neg() or inp.is_conj():
-        inp = materialise_lazy_view(inp)
+    logger.debug("GEMS SHARED_REPEAT_INTERLEAVE_SELF_TENSOR")
+    from flag_gems.ops.repeat_interleave import (
+        repeat_interleave_self_tensor as common_repeat,
+    )
 
-    if repeats.numel() == 0:
-        return inp.clone()
-
-    if dim is None:
-        inp = inp.flatten()
-        dim = 0
-    else:
-        if (dim < -inp.ndim) or (dim >= inp.ndim):
-            raise IndexError(
-                "Dimension out of range (expected to be in range of [{}, {}], but got {})".format(
-                    -inp.ndim, inp.ndim - 1, dim
-                )
-            )
-
-    if repeats.ndim == 0 or (repeats.ndim == 1 and repeats.size(0) == 1):
-        return repeat_interleave_self_int(
-            inp, repeats.item(), dim=dim, output_size=output_size
-        )
-    elif repeats.ndim > 1:
-        raise RuntimeError("repeats must be 0-dim or 1-dim tensor")
-
-    inp_shape = list(inp.shape)
-    if dim < 0:
-        dim = dim + len(inp_shape)
-
-    if repeats.size(0) != inp_shape[dim]:
-        raise RuntimeError(
-            "repeats must have the same size as input along dim, but got \
-                repeats.size(0) = {} and input.size({}) = {}".format(
-                repeats.size(0), dim, inp_shape[dim]
-            )
-        )
-
-    if repeats.device != inp.device:
-        raise RuntimeError("repeats and input must be on the same device")
-    if repeats.dtype not in (torch.int32, torch.int64):
-        raise RuntimeError("repeats must have int32 or int64 dtype")
-
-    inner = math.prod(inp_shape[dim + 1 :])
-    if (
-        inp.is_contiguous()
-        and inp.dtype in _REPEAT_COPY_DTYPES
-        and 1 < inp_shape[dim] <= 4096
-        and inner >= 128
-    ):
-        return _repeat_interleave_contiguous(inp, repeats, dim, inner, output_size)
-
-    with torch_device_fn.device(inp.device):
-        indices = repeat_interleave_tensor(repeats)
-    if output_size is not None and output_size != indices.numel():
-        raise RuntimeError(
-            f"repeat_interleave: Invalid output_size, expected {indices.numel()} "
-            f"but got {output_size}"
-        )
-    return _RepeatInterleaveGather.apply(inp, dim, indices)
+    return common_repeat(inp, repeats, dim, output_size=output_size)
