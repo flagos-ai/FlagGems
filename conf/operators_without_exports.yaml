@@ -51,7 +51,6 @@
 - cslt_sparse_mm
 - ctc_loss_backward
 - cummax_helper
-- cummin_helper
 - dimI
 - dirichlet_grad
 - div_out
