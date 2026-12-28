@@ -545,12 +545,14 @@ def std(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS STD")
     is_supported_complex = x.dtype in (torch.complex64, torch.complex128)
     if is_supported_complex:
-        # Std is invariant under conjugation and negation. Clear lazy bits
-        # before view_as_real, keeping the view transforms in the grad graph.
+        # Std is invariant under conjugation and negation. Clear conjugation
+        # first because view_as_real cannot take an unresolved conjugate.
         if x.is_conj():
             x = x.conj()
         if x.is_neg():
-            x = x._neg_view()
+            # Keep NegViewBackward on real components. GCU and XPU lack
+            # complex negation, and these views preserve the gradient path.
+            x = torch.view_as_complex(torch.view_as_real(x)._neg_view())
     else:
         check_variance_dtype(x.dtype, "std")
     if torch.is_grad_enabled() and x.requires_grad:

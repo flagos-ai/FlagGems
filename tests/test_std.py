@@ -296,9 +296,9 @@ def test_std_complex_view_backward(conjugate, negative):
     view = inp
     if negative:
         ref_view = -ref_view
-        # Keep a real-valued NegViewBackward on XPU and a complex lazy
-        # view at the operator boundary. Both VJPs still reach the input.
-        if flag_gems.vendor_name == "kunlunxin":
+        # Construct the lazy view without requiring native complex negation
+        # in the caller's backward graph on GCU and XPU.
+        if flag_gems.vendor_name in ("enflame", "kunlunxin"):
             view = torch.view_as_complex(torch.view_as_real(inp)._neg_view())
         else:
             view = inp._neg_view()
@@ -310,15 +310,17 @@ def test_std_complex_view_backward(conjugate, negative):
     assert type(actual.grad_fn).__name__ == "_StdBackward"
     assert actual.device == inp.device and actual.dtype == torch.float32
     utils.gems_assert_close(actual, expected, torch.float32, atol=1e-6)
-    (want,) = torch.autograd.grad(expected, host, weight)
-    (got,) = torch.autograd.grad(actual, inp, weight.to(inp.device))
-    assert got.device == inp.device and got.dtype == inp.dtype
-    utils.gems_assert_close(
-        torch.view_as_real(got.resolve_conj().resolve_neg()),
-        torch.view_as_real(want.resolve_conj().resolve_neg()),
-        torch.float32,
-        atol=2e-5,
-    )
+    # Check the gradient entering the view as well as the original leaf.
+    expected_grads = torch.autograd.grad(expected, (ref_view, host), weight)
+    actual_grads = torch.autograd.grad(actual, (view, inp), weight.to(inp.device))
+    for got, want in zip(actual_grads, expected_grads):
+        assert got.device == inp.device and got.dtype == inp.dtype
+        utils.gems_assert_close(
+            torch.view_as_real(got.resolve_conj().resolve_neg()),
+            torch.view_as_real(want.resolve_conj().resolve_neg()),
+            torch.float32,
+            atol=2e-5,
+        )
 
 
 @pytest.mark.std

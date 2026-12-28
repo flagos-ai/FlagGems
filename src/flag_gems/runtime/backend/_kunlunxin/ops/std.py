@@ -282,12 +282,6 @@ def std(x, dim=None, *, correction=None, keepdim=False):
     if x.is_complex() or (torch.is_grad_enabled() and x.requires_grad):
         from flag_gems.ops.std import std as generic_std
 
-        if x.is_complex() and x.is_neg():
-            # XPU lacks complex neg in NegViewBackward. Clear the sign bit
-            # through the real lanes while retaining the original gradient.
-            if x.is_conj():
-                x = x.conj()
-            x = torch.view_as_complex(torch.view_as_real(x)._neg_view())
         return generic_std(x, dim=dim, correction=correction, keepdim=keepdim)
     check_variance_dtype(x.dtype, "std")
     dims = normalize_dims(x, dim)
