@@ -14,9 +14,13 @@
 
 """Triton implementation of aten::_foreach_cosh (elementwise cosh over a tensor list)."""
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:  # Triton >= 3.0 layout
     from triton.language.extra import libdevice as _libdevice
@@ -533,6 +537,7 @@ def _cosh_one(t):
 
 
 def foreach_cosh(self):
+    logger.debug("GEMS_METAX FOREACH_COSH")
     if isinstance(self, torch.Tensor):
         tensors = [self]
     else:

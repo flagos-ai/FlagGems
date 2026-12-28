@@ -41,9 +41,13 @@ Three structural choices drive the latency:
   (~35us) can hide a triton launch is therefore dispatched as its own launch.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 4096
 _NTILE = 4
@@ -392,6 +396,7 @@ def _dtype_name(dtype):
 
 def foreach_log10_(self=None):
     """Apply ``log10`` in place to every tensor of ``self``; returns ``None``."""
+    logger.debug("GEMS_ASCEND FOREACH_LOG10_")
     if type(self) is list and len(self) == 1:
         # A one-tensor call is host-bound for every small shape, so serve the
         # common case with the fewest possible Python operations; anything

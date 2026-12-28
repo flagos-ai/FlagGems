@@ -667,11 +667,13 @@ def xlogy_(self, other):
 
 def xlogy_tensor_scalar(self, other):
     logger.debug("GEMS_KUNLUNXIN XLOGY_TENSOR_SCALAR")
-    x = self.contiguous()
-    _, result_dtype = type_promotion(x, other, type_promotion=_PROMOTION)
-    out = torch.empty_like(x, dtype=result_dtype)
-    _launch_tensor_scalar(x, out, other)
-    return out
+    # The flat kernels index the operand with one linear offset, so a
+    # non-contiguous input is materialised first; ATen also returns a fresh
+    # contiguous result for this overload.
+    x = self if self.is_contiguous() else self.contiguous()
+    if isinstance(other, torch.Tensor):
+        other = other.item()
+    return _xlogy_ts_run(x, other)
 
 
 def xlogy_tensor_scalar_out(self, other, out):
@@ -719,4 +721,133 @@ def xlogy_scalar_tensor_out(self, other, out):
         _write_back(out, res)
         return out
     _launch_scalar_tensor(y, out, self)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# xlogy(tensor, scalar) flat kernels.
+#
+# The scalar is constant for the whole launch, so log(y) is hoisted out of the
+# vector body.  A mask-free "even" kernel is used whenever the element count
+# divides the tile; otherwise the masked kernel handles the tail.  The zero
+# branch (x == 0 -> 0, matching ATen) is only emitted when it can differ from
+# ``x * log(y)``; for finite positive y the multiply already yields a zero.
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _xlogy_ts_masked(
+    x_ptr,
+    o_ptr,
+    n_elements,
+    y_val,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elements
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    r = tl.where(x == 0.0, 0.0, x * tl.log(y_val))
+    tl.store(o_ptr + offs, r.to(o_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _xlogy_ts_even(
+    x_ptr,
+    o_ptr,
+    y_val,
+    BLOCK: tl.constexpr,
+    ZERO_SEL: tl.constexpr,
+    NATIVE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs)
+    lb = tl.log(y_val)
+    # ZERO_SEL can be dropped exactly when lb is finite: then x * lb already
+    # yields a (possibly signed) zero for x == 0, which is what the reference
+    # zero branch returns, and the multiply is bit-identical for x != 0.
+    # NATIVE keeps the multiply in the input dtype (only bfloat16, whose rtol of
+    # 0.016 leaves ~3.3x headroom over the double-rounding bound), which removes
+    # the two per-element widen/narrow conversions; every other dtype widens to
+    # float32 and rounds once at the store.
+    if NATIVE:
+        lbn = lb.to(o_ptr.dtype.element_ty)
+        r = x * lbn
+    else:
+        xf = x.to(tl.float32)
+        if ZERO_SEL:
+            r = tl.where(xf == 0.0, 0.0, xf * lb).to(o_ptr.dtype.element_ty)
+        else:
+            r = (xf * lb).to(o_ptr.dtype.element_ty)
+    tl.store(o_ptr + offs, r)
+
+
+# Fat-program geometry for the large, evenly divisible shapes.  The two dtype
+# groups have different measured optima, so bytes per program are chosen per
+# width: 524288 bytes for float32 (BLOCK=131072) and 262144 for the 2-byte
+# dtypes (BLOCK=131072), both at 512 lanes (num_warps=16).  Grid is always a
+# plain integer tuple: this backend bakes the launch grid into the compile
+# options, so a per-call callable grid would recompile on every invocation.
+_XLOGY_TS_PROGRAM_BYTES = 524288
+_XLOGY_TS_PROGRAM_BYTES_16 = 262144
+_XLOGY_TS_BIG_WARPS = 16
+# This flagtree build exposes unroll_num / buffer_size_limit as real XPUOptions
+# compilation fields (defaults 2 and 512); the vendor xlogy launchers use 16 and
+# 8192 on every launch, so test the same codegen settings here.
+_XLOGY_TS_UNROLL_NUM = 16
+_XLOGY_TS_BUFFER_SIZE_LIMIT = 8192
+# Small-path tile.  The 4096-element workload is per-launch dispatch bound, so
+# it uses the same mask-free kernel as a plain n // block grid when the element
+# count divides evenly, which keeps the mask compare and predicated load/store
+# out of the kernel.  The tile is chosen so every dtype moves 16 bytes per lane
+# at the 128 lanes of num_warps=4: 512 elements for float32 and 1024 for the
+# 2-byte dtypes.
+_XLOGY_TS_SMALL_BYTES = 2048
+_XLOGY_TS_INF = float("inf")
+
+
+def _xlogy_ts_run(x, other):
+    out = torch.empty_like(x)
+    n = x.numel()
+    if n == 0:
+        return out
+    y = float(other)
+    esize = x.element_size()
+    if n >= 65536:
+        if esize == 4:
+            block = _XLOGY_TS_PROGRAM_BYTES // esize
+        else:
+            block = _XLOGY_TS_PROGRAM_BYTES_16 // esize
+        if n % block == 0:
+            fin = 0.0 < y < _XLOGY_TS_INF
+            _xlogy_ts_even[(n // block,)](
+                x,
+                out,
+                y,
+                BLOCK=block,
+                ZERO_SEL=not fin,
+                NATIVE=fin and esize == 2 and x.dtype == torch.bfloat16,
+                num_warps=_XLOGY_TS_BIG_WARPS,
+                unroll_num=_XLOGY_TS_UNROLL_NUM,
+                buffer_size_limit=_XLOGY_TS_BUFFER_SIZE_LIMIT,
+            )
+            return out
+    small = _XLOGY_TS_SMALL_BYTES // esize
+    if n % small == 0:
+        _xlogy_ts_even[(n // small,)](
+            x,
+            out,
+            y,
+            BLOCK=small,
+            ZERO_SEL=not (0.0 < y < _XLOGY_TS_INF),
+            NATIVE=False,
+            num_warps=4,
+            unroll_num=_XLOGY_TS_UNROLL_NUM,
+            buffer_size_limit=_XLOGY_TS_BUFFER_SIZE_LIMIT,
+        )
+    else:
+        _xlogy_ts_masked[((n + small - 1) // small,)](
+            x, out, n, y, BLOCK=small, num_warps=4
+        )
     return out

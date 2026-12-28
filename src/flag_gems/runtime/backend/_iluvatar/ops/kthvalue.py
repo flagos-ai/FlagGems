@@ -13,10 +13,13 @@
 # limitations under the License.
 
 import collections
+import logging
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # dtype codes
 _DT_F32 = 0
@@ -435,6 +438,7 @@ _kthvalue_rt = collections.namedtuple("kthvalue", ["values", "indices"])
 
 
 def kthvalue(inp, k, dim=-1, keepdim=False):
+    logger.debug("GEMS_ILUVATAR KTHVALUE")
     if not isinstance(inp, torch.Tensor):
         raise TypeError("kthvalue(): input must be a tensor")
     if inp.dim() == 0:

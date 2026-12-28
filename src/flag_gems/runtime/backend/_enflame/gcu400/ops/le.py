@@ -1,3 +1,12 @@
+import logging
+
+import triton
+import triton.language as tl  # noqa: F401
+
+from flag_gems.utils.codegen_config_utils import CodeGenConfig
+
+from ..utils.pointwise_dynamic import pointwise_dynamic
+
 # Copyright 2026 FlagOS Contributors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,13 +21,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import logging
-
-import triton
-
-from flag_gems.utils.codegen_config_utils import CodeGenConfig
-
-from ..utils.pointwise_dynamic import pointwise_dynamic
 
 # Copyright 2026 FlagOS Contributors
 #
@@ -51,7 +53,7 @@ def le_func(x, y):
 
 
 def le(A, B):
-    logger.debug("GEMS_ENFLAME LE")
+    logger.debug("GEMS_ENFLAME_GCU400 LE")
     return le_func(A, B)
 
 
@@ -66,5 +68,5 @@ def le_func_scalar(x, y):
 
 
 def le_scalar(A, B):
-    logger.debug("GEMS_ENFLAME LE_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 LE_SCALAR")
     return le_func_scalar(A, B)

@@ -709,6 +709,7 @@ def _gram_path(A32, out32, R, C, s_batch, rs, cs, num_batches, dev):
 
 
 def linalg_svdvals(A, driver=None):
+    logger.debug("GEMS_METAX LINALG_SVDVALS")
     if A.dim() < 2:
         raise RuntimeError("linalg_svdvals: expected a matrix")
     m, n = A.shape[-2], A.shape[-1]
