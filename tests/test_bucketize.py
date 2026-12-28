@@ -125,3 +125,28 @@ def test_bucketize_noncontiguous_input(dtype):
         res_out = torch.bucketize(inp, boundaries)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.bucketize
+@pytest.mark.parametrize("dtype", [torch.int16, torch.bfloat16])
+@pytest.mark.parametrize("right", [False, True])
+@pytest.mark.parametrize("out_int32", [False, True])
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend dtype regression")
+def test_bucketize_matching_dtypes(dtype, right, out_int32):
+    # The ordinary tests use float32 boundaries and upcast the input. Keep
+    # both operands in the tested dtype, including in the CPU reference.
+    values = [-32768, -9, -3, -1, 0, 1, 3, 9, 32767]
+    if dtype == torch.bfloat16:
+        values += [float("-inf"), float("inf"), float("nan")]
+    x = torch.tensor(values, dtype=dtype)
+    b = torch.arange(-35, 36, dtype=torch.int32).to(dtype)
+    inp = x.to(flag_gems.device)
+    edges = b.to(flag_gems.device)
+    for step in (16, 2):
+        expected = torch.bucketize(
+            x, b[::step].contiguous(), right=right, out_int32=out_int32
+        )
+        actual = flag_gems.bucketize(
+            inp, edges[::step], right=right, out_int32=out_int32
+        )
+        utils.gems_assert_equal(actual, expected)
