@@ -15,6 +15,7 @@
 import gc
 import importlib
 import inspect
+import os
 import threading
 import weakref
 from types import SimpleNamespace
@@ -48,6 +49,7 @@ def entry(monkeypatch, request):
     e = object.__new__(lib.LibEntry)
     e._cache_binding = True
     e.lock = threading.Lock()
+    e._lock_pid = os.getpid()
     e.arg_names = ["A", "N", "alpha", "FLAG", "BLOCK", "HEUR"]
     kinds = (1, 1, 2, 0, 0, 0)
     defaults = (

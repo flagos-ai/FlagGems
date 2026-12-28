@@ -28,6 +28,46 @@ from flag_gems.utils import triton_lang_extension as ext
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
+def _i0_approx(x):
+    """Modified Bessel function I0, fp32 polynomial (Abramowitz & Stegun).
+
+    The Ascend Triton backend does not provide ``libdevice.cyl_bessel_i0``
+    (the call lowers to ``None`` and the kernel fails to compile), so the
+    non-fp64 path evaluates the classic two-branch rational approximation
+    instead. Its relative error is ~1e-7, well inside the fp32/bf16/fp16
+    tolerances; fp64 keeps the libdevice implementation.
+    """
+    ax = tl.abs(x)
+    use_small = ax <= 3.75
+
+    # |x| <= 3.75
+    z = ax * (1.0 / 3.75)
+    y = z * z
+    p_small = tl.fma(y, 0.0045813, 0.0360768)
+    p_small = tl.fma(y, p_small, 0.2659732)
+    p_small = tl.fma(y, p_small, 1.2067492)
+    p_small = tl.fma(y, p_small, 3.0899424)
+    p_small = tl.fma(y, p_small, 3.5156229)
+    res_small = tl.fma(y, p_small, 1.0)
+
+    # |x| > 3.75. tl.where does not short-circuit, so feed safe values to
+    # exp()/sqrt() for the lanes that select the small branch.
+    safe_ax = tl.where(use_small, 3.75, ax)
+    w = 3.75 / safe_ax
+    p_big = tl.fma(w, 0.00392377, -0.01647633)
+    p_big = tl.fma(w, p_big, 0.02635537)
+    p_big = tl.fma(w, p_big, -0.02057706)
+    p_big = tl.fma(w, p_big, 0.00916281)
+    p_big = tl.fma(w, p_big, -0.00157565)
+    p_big = tl.fma(w, p_big, 0.00225319)
+    p_big = tl.fma(w, p_big, 0.01328592)
+    p_big = tl.fma(w, p_big, 0.39894228)
+    res_big = tl.exp(safe_ax) / tl.sqrt(safe_ax) * p_big
+
+    return tl.where(use_small, res_small, res_big)
+
+
 @libentry()
 @triton.jit
 def kaiser_window_kernel(
@@ -66,8 +106,9 @@ def kaiser_window_kernel(
         else:
             n = idx.to(tl.float32)
         x = (n - half_length) / half_length
-        val = libdevice.cyl_bessel_i0(beta * tl.sqrt(tl.maximum(1.0 - x * x, 0.0)))
-        val = val / libdevice.cyl_bessel_i0(beta)
+        b = tl.full((), 0.0, tl.float32) + beta
+        val = _i0_approx(b * tl.sqrt(tl.maximum(1.0 - x * x, 0.0)))
+        val = val / _i0_approx(b)
 
     tl.store(out_ptr + idx, val.to(out_dtype), mask=mask)
 

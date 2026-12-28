@@ -16,22 +16,11 @@
 
 import pytest
 import torch
-from _pytest.mark.structures import Mark, MarkDecorator
 from torch.autograd.forward_ad import dual_level
 
 import flag_gems
 
 from . import base, consts
-
-# ``_make_dual`` starts with an underscore, and ``pytest.mark`` refuses to
-# generate a marker via attribute access for such names. Register it directly
-# on the MarkGenerator so ``@pytest.mark._make_dual`` and ``-m _make_dual``
-# both work.
-setattr(
-    pytest.mark,
-    "_make_dual",
-    MarkDecorator(Mark("_make_dual", (), {}, _ispytest=True), _ispytest=True),
-)
 
 # 1-D sizes for the primal/tangent pair: small, medium and large. The op is
 # O(1) in numel (pure metadata attachment, no data movement), so the sweep
@@ -53,7 +42,7 @@ class MakeDualBenchmark(base.Benchmark):
             yield (primal, tangent, 0)
 
 
-@pytest.mark._make_dual
+@pytest.mark.make_dual
 def test__make_dual():
     bench = MakeDualBenchmark(
         op_name="_make_dual",
