@@ -60,6 +60,10 @@ def test_pdist_forward_pinf(shape, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
 
+    # Native Ascend pdist can return all NaNs for finite inputs at p=inf.
+    # CPU ATen provides the independent Chebyshev-distance reference.
+    if ref_inp.device.type == "npu":
+        ref_inp = ref_inp.cpu()
     p = float("inf")
     ref_out = torch.ops.aten._pdist_forward(ref_inp, p)
     res_out = flag_gems._pdist_forward(inp, p)
@@ -124,6 +128,9 @@ def test_pdist_forward_p0_special_values():
         dtype=torch.float32,
         device=flag_gems.device,
     )
-    ref_nan = torch.ops.aten._pdist_forward(utils.to_reference(nan_inp), 0.0)
+    # For p=0, pre-2.12 CUDA counts a NaN difference as one, unlike CPU.
+    # Compare this case to the installed CUDA operator on CUDA.
+    ref_input = nan_inp if nan_inp.device.type == "cuda" else nan_inp.cpu()
+    ref_nan = utils.to_reference(torch.ops.aten._pdist_forward(ref_input, 0.0))
     res_nan = flag_gems._pdist_forward(nan_inp, 0.0)
     utils.gems_assert_equal(res_nan, ref_nan, equal_nan=True)
