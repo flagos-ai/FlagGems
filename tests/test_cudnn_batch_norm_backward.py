@@ -86,6 +86,13 @@ def _check_backward(shape, dtype, layout, offset=0):
 
 
 @pytest.mark.cudnn_batch_norm_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_cudnn_batch_norm_backward_multi_tile(dtype):
+    """Regression: per-channel >= 500k takes the multi-tile kernel path."""
+    _check_backward((2, 2, 512, 512), dtype, "contiguous")
+
+
+@pytest.mark.cudnn_batch_norm_backward
 @pytest.mark.skipif(
     flag_gems.vendor_name != "nvidia", reason="NVIDIA FP64 split reduction"
 )

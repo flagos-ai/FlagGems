@@ -88,3 +88,23 @@ def test_index_copy_():
         inplace=True,
     )
     bench.run()
+
+
+class IndexCopyBackwardBenchmark(base.GenericBenchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(1024, 64), (1, 2048, 8), (2, 8, 2048, 16)]
+
+
+@pytest.mark.index_copy_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+def test_index_copy_backward():
+    bench = IndexCopyBackwardBenchmark(
+        input_fn=_tensor_input_fn,
+        op_name="index_copy",
+        torch_op=torch.index_copy,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
+    )
+    bench.run()

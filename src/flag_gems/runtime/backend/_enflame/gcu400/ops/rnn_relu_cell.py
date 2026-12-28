@@ -31,7 +31,7 @@ accurate than ATen, which is what the accuracy tests compare against:
   bias before a single rounding to the input dtype -- a cuBLAS ``addmm`` with
   ``beta = 1`` behaves exactly that way;
 * the elementwise add of the two gate matrices rounds again;
-* the activation runs in the accumulator precision and only the store rounds.
+* the activation runs in the rounded input dtype.
 
 For fp32 and fp64 inputs none of those roundings is observable, so the whole
 path is exact in the input precision.
@@ -79,11 +79,12 @@ def _fixed_block_sizes():
 
 @triton.jit
 def _round(value, ROUND_DTYPE: tl.constexpr, ACC_DTYPE: tl.constexpr):
-    """Round an accumulator through the input dtype, as an eager op would."""
+    """Round an accumulator to the input dtype, as an eager op would."""
     if ROUND_DTYPE == ACC_DTYPE:
         return value
     else:
-        return value.to(ROUND_DTYPE).to(ACC_DTYPE)
+        # Casting back to ACC_DTYPE emits an incompatible arith.extf on wide fp16/bf16 tiles.
+        return value.to(ROUND_DTYPE)
 
 
 @libentry()
@@ -159,7 +160,7 @@ def _rnn_relu_cell_kernel(
         acc_h += tl.load(b_hh_ptr + offs_n).to(ACC_DTYPE)[None, :]
     gate_h = _round(acc_h, ROUND_DTYPE, ACC_DTYPE)
 
-    hy = tl.maximum(_round(gate_i + gate_h, ROUND_DTYPE, ACC_DTYPE), 0.0)
+    hy = tl.maximum(gate_i + gate_h, 0.0)
 
     tl.store(
         out_ptr + offs_b[:, None] * s_ob + offs_n[None, :] * s_on,
@@ -306,7 +307,7 @@ def rnn_relu_cell(input, hx, w_ih, w_hh, b_ih=None, b_hh=None):
     Returns:
         The new hidden state of shape ``(batch, hidden_size)``.
     """
-    logger.debug("GEMS_ENFLAME RNN_RELU_CELL")
+    logger.debug("GEMS_ENFLAME_GCU400 RNN_RELU_CELL")
     _check_cell_args("rnn_relu_cell", input, hx, w_ih, w_hh, b_ih, b_hh, 1)
 
     batch, input_size = input.shape

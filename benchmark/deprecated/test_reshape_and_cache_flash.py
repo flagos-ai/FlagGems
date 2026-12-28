@@ -100,4 +100,19 @@ def test_reshape_and_cache_flash():
         gems_op=flag_gems.reshape_and_cache_flash,
         dtypes=consts.FLOAT_DTYPES,
     )
+    if flag_gems.vendor_name == "enflame":
+        from ..conftest import Config
+
+        # vllm's torch.ops._C_cache_ops.reshape_and_cache_flash has no GCU
+        # kernel, so only the gems leg can be timed on this backend.
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(Config, "skip_native", True)
+            patch.setattr(
+                Config,
+                "native_baseline_skip_reason",
+                "vllm torch.ops._C_cache_ops.reshape_and_cache_flash is not "
+                "available on GCU",
+            )
+            bench.run()
+        return
     bench.run()

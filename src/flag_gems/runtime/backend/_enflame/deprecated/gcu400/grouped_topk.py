@@ -434,7 +434,7 @@ def grouped_topk(
     bias: torch.Tensor,
     scoring_func: int = 0,
 ):
-    logger.debug("GEMS_ENFLAME GROUPED_TOPK")
+    logger.debug("GEMS_ENFLAME_GCU400 GROUPED_TOPK")
     if scores.ndim != 2:
         raise ValueError("scores must be a 2D Tensor")
     num_tokens, num_experts = scores.shape

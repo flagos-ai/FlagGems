@@ -24,6 +24,9 @@ from flag_gems.utils import libentry
 logger = logging.getLogger(__name__)
 
 NUM_PROGRAMS = 48
+# GCU400 exposes 24 SIPs; fp32 saturates them with one program per SIP,
+# while 16-bit streams need two waves to hide the polynomial latency.
+NUM_PROGRAMS_FP32 = 24
 
 # atan(t) ~= t * P(t^2) minimax on [0, 1]; max abs error 2.3e-5 (test gate atol 1e-4).
 _P0 = tl.constexpr(0.9999693036)
@@ -128,7 +131,10 @@ def _launch(in0, in1, out):
     if N == 0:
         return out
     BLOCK, warps = _choose_block(N, in0.element_size())
-    grid = min(triton.cdiv(N, BLOCK), NUM_PROGRAMS)
+    grid = min(
+        triton.cdiv(N, BLOCK),
+        NUM_PROGRAMS_FP32 if in0.element_size() >= 4 else NUM_PROGRAMS,
+    )
     with torch_device_fn.device(in0.device):
         _arctan2_kernel[(grid,)](
             in0,
@@ -155,7 +161,7 @@ def _prepare(A, B):
 
 
 def arctan2(input, other):
-    logger.debug("GEMS_ENFLAME ARCTAN2")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCTAN2")
     A, B, out_dtype = _prepare(input, other)
     out = torch.empty(A.shape, dtype=out_dtype, device=A.device)
     return _launch(A, B, out)
@@ -170,7 +176,7 @@ def arctan2_(input, other):
     copy and written back with copy_, preserving the in-place alias without falling back to common codegen's multi-dim
     index decomposition.
     """
-    logger.debug("GEMS_ENFLAME ARCTAN2_")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCTAN2_")
     # ATen rejects in-place arctan2 on integer and bool inputs (the float result
     # cannot be cast back into the output buffer); mirror that instead of
     # silently truncating.

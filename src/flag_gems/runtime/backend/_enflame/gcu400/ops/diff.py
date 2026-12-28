@@ -152,7 +152,7 @@ def diff_kernel_flat(in_ptr, out_ptr, TOTAL, BLOCK: tl.constexpr, NS: tl.constex
 
 
 def diff(input, n=1, dim=-1, prepend=None, append=None) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME DIFF")
+    logger.debug("GEMS_ENFLAME_GCU400 DIFF")
 
     if prepend is not None:
         input = torch.cat([prepend, input], dim=dim)
@@ -161,6 +161,10 @@ def diff(input, n=1, dim=-1, prepend=None, append=None) -> torch.Tensor:
 
     if n <= 0:
         return input
+
+    # ATen rejects 0-dim input; dim % input.ndim would raise ZeroDivisionError.
+    if input.ndim == 0:
+        raise RuntimeError("diff expects input to be at least one-dimensional")
 
     shape = list(input.shape)
     dim = dim % input.ndim

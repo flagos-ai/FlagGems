@@ -299,7 +299,10 @@ def test_lu_with_info_info_shape(shape, dtype):
 
 
 @pytest.mark.lu_with_info
-def test_lu_info_ignores_nonfinite_pivots():
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=utils._SKIP_FP64)]
+)
+def test_lu_info_ignores_nonfinite_pivots(dtype):
     # `info` must only mark an *exact* zero pivot as singular. NaN/Inf pivots
     # are not singular: `torch.linalg.lu_factor_ex` reports info == 0 for a
     # matrix whose diagonal is inf. This asserts the rule directly on the
@@ -309,7 +312,7 @@ def test_lu_info_ignores_nonfinite_pivots():
     from flag_gems.ops._lu_with_info import _lu_info_kernel
 
     k = 4
-    LU = torch.eye(k, dtype=torch.float64)
+    LU = torch.eye(k, dtype=dtype)
     LU[0, 0] = 0.0  # exact zero -> singular
     LU[1, 1] = float("nan")  # not singular
     LU[2, 2] = float("inf")  # not singular
@@ -324,12 +327,15 @@ def test_lu_info_ignores_nonfinite_pivots():
 
 
 @pytest.mark.lu_with_info
-def test_lu_info_reports_nan_only_as_nonzero_when_zero_absent():
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=utils._SKIP_FP64)]
+)
+def test_lu_info_reports_nan_only_as_nonzero_when_zero_absent(dtype):
     # Without an exact zero, non-finite pivots must not set info at all.
     from flag_gems.ops._lu_with_info import _lu_info_kernel
 
     k = 3
-    LU = torch.eye(k, dtype=torch.float64)
+    LU = torch.eye(k, dtype=dtype)
     LU[1, 1] = float("nan")
     LU[2, 2] = float("inf")
     LU = LU.to(flag_gems.device)
@@ -369,13 +375,13 @@ def test_lu_with_info_empty_batch_dimensions(shape):
 
 @pytest.mark.lu_with_info
 @pytest.mark.parametrize("zero_pos", [0, 2, 4], ids=["first", "middle", "last"])
-def test_lu_with_info_exact_zero_pivot_position(zero_pos, request):
-    if flag_gems.vendor_name == "kunlunxin" and not utils.fp64_is_supported:
-        pytest.skip("Kunlunxin cannot preserve the required FP64 input storage")
-
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=utils._SKIP_FP64)]
+)
+def test_lu_with_info_exact_zero_pivot_position(zero_pos, dtype, request):
     diag = [1.0, 2.0, 3.0, 4.0, 5.0]
     diag[zero_pos] = 0.0
-    host = torch.diag(torch.tensor(diag, dtype=torch.float64))
+    host = torch.diag(torch.tensor(diag, dtype=dtype))
     inp = host.to(flag_gems.device)
 
     # Iluvatar's native device LU can report the wrong exact zero pivot.

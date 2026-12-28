@@ -17,26 +17,12 @@ import torch
 
 import flag_gems
 
-from . import base, consts
+from . import base, consts, utils
 
 # torch.randn has no FP8 implementation, so FP8 inputs are built from an FP32
 # tensor; int8/uint8 go through the existing truncating path.
 FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 INT8_DTYPES = [torch.int8, torch.uint8]
-
-
-def _supported_fp8_dtypes(device):
-    """Keep only the FP8 dtypes the current device can actually materialize."""
-    if not flag_gems.runtime.device.support_fp8:
-        return []
-    supported = []
-    for dtype in FP8_DTYPES:
-        try:
-            torch.randn(1, device=device).to(dtype)
-        except Exception:
-            continue
-        supported.append(dtype)
-    return supported
 
 
 def _input_fn(shape, dtype, device):
@@ -82,13 +68,11 @@ def test_conj_physical():
         Config.mode = consts.BenchMode.OPERATOR
         dtypes = consts.FLOAT_DTYPES + consts.INT_DTYPES + INT8_DTYPES
     else:
-        dtypes = (
-            consts.FLOAT_DTYPES
-            + consts.INT_DTYPES
-            + INT8_DTYPES
-            + _supported_fp8_dtypes(flag_gems.device)
-            + consts.COMPLEX_DTYPES
-        )
+        # The public op only launches a device kernel for complex inputs; real
+        # dtypes return the input unchanged.  Benchmark the path that actually
+        # executes a kernel; real-dtype behaviour stays covered by
+        # tests/test_conj_physical.py.
+        dtypes = consts.COMPLEX_DTYPES
 
     bench = Conj_physicalBenchmark(
         input_fn=_input_fn,
@@ -143,8 +127,8 @@ def conj_physical_backward__case_fn(shape, dtype):
 
 def conj_physical_backward__build_inputs_fn(plan, dtype, device):
     (shape,) = plan.builder_args
-    grad_output = torch.randn(shape, dtype=dtype, device=device)
-    inp = torch.randn(shape, dtype=dtype, device=device)
+    grad_output = utils.randn(shape, dtype=dtype, device=device)
+    inp = utils.randn(shape, dtype=dtype, device=device)
     return grad_output, inp
 
 
