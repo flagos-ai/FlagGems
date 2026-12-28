@@ -12,14 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
-import tempfile
 import time
 
 import pytest
 import torch
 
 import flag_gems
+
+
+class _EmptyConfigCache:
+    """Minimal ConfigCache stand-in: always miss, never write."""
+
+    def get(self, key):
+        return None
+
+    def set(self, key, config):
+        pass
 
 
 def _bench(fn, warmup=10, repeat=50):
@@ -54,41 +62,25 @@ def test_addmm_iluvatar_tuning_benchmark(M):
     for top_k in (15, 64):
         # isolate tuning cache for each setting
         tuner.cache_results = False
-        if hasattr(tuner, "cache"):
-            tuner.cache.clear()
+        tuner.cache = _EmptyConfigCache()
         if hasattr(tuner, "configs_top_k"):
             tuner.configs_top_k = top_k
 
-        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
-            db_path = f.name
-        old_db = os.environ.get("FLAGGEMS_DB_URL")
-        os.environ["FLAGGEMS_DB_URL"] = f"sqlite:///{db_path}"
+        mat1 = torch.randn((M, K), dtype=dtype, device=flag_gems.device)
+        mat2 = torch.randn((K, N), dtype=dtype, device=flag_gems.device)
+        bias = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
 
-        try:
-            mat1 = torch.randn((M, K), dtype=dtype, device=flag_gems.device)
-            mat2 = torch.randn((K, N), dtype=dtype, device=flag_gems.device)
-            bias = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
+        t0 = time.perf_counter()
+        out = flag_gems.addmm(bias, mat1, mat2)
+        torch.cuda.synchronize()
+        cold_ms = (time.perf_counter() - t0) * 1000.0
 
-            t0 = time.perf_counter()
-            out = flag_gems.addmm(bias, mat1, mat2)
-            torch.cuda.synchronize()
-            cold_ms = (time.perf_counter() - t0) * 1000.0
+        ref = torch.addmm(bias, mat1, mat2)
+        torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
 
-            ref = torch.addmm(bias, mat1, mat2)
-            torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
-
-            steady_ms = _bench(lambda: flag_gems.addmm(bias, mat1, mat2))
-            best = tuner.best_config
-            results[top_k] = (steady_ms, cold_ms, best.kwargs if best else None)
-        finally:
-            if old_db is None:
-                os.environ.pop("FLAGGEMS_DB_URL", None)
-            else:
-                os.environ["FLAGGEMS_DB_URL"] = old_db
-            try:
-                os.remove(db_path)
-            except OSError:
-                pass
+        steady_ms = _bench(lambda: flag_gems.addmm(bias, mat1, mat2))
+        best = tuner.best_config
+        results[top_k] = (steady_ms, cold_ms, best.kwargs if best else None)
 
     for top_k, (steady_ms, cold_ms, cfg) in results.items():
         print(
