@@ -25,6 +25,14 @@ from flag_gems.runtime.flagtune import _flagtune_state_key
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils.libentry import LibTunerRunMode
 
+from .gemm import (
+    SharedGemmTuner,
+    can_cache_tuned_launch,
+    gemm_expand_path,
+    requires_tuned_path,
+    use_tuned_path,
+)
+
 
 @triton.jit
 def _partials(
@@ -83,10 +91,13 @@ def _partials(
     tl.store(P + offsets, acc, (rm[:, None] < M) & (rn[None, :] < N))
 
 
+_SPLITK_KEY = ["BATCH", "M", "N", "K", "AB", "AM", "AK", "BB", "BK", "BN", "SPLITS"]
+
+
 @libentry(cache_binding=True)
 @libtuner(
     configs=runtime.get_tuned_config("bmm_splitk"),
-    key=["BATCH", "M", "N", "K", "AB", "AM", "AK", "BB", "BK", "BN", "SPLITS"],
+    key=_SPLITK_KEY,
     use_cuda_graph=True,
     warmup=5,
     rep=20,
@@ -112,6 +123,29 @@ def _small_partials(
     TK: tl.constexpr,
 ):
     _partials(A, B, P, M, N, K, AB, AM, AK, BB, BK, BN, BATCH, SPLITS, TM, TN, TK)
+
+
+def make_small_splitk_tuner(op_name):
+    # The producer writes FP32 partials. Use the public operator's dtype
+    # signature so its model package is independent of the workspace dtype.
+    tensor_count = 3 if op_name == "bmm" else 4
+    return libentry(cache_binding=True)(
+        libtuner(
+            configs=runtime.get_tuned_config("bmm_splitk"),
+            key=_SPLITK_KEY,
+            policy=SharedGemmTuner,
+            flagtune_op_name=op_name,
+            flagtune_op_id=f"flaggems/{op_name}",
+            flagtune_variant="hygon_small_splitk",
+            flagtune_expand_op_name="small_splitk_hygon",
+            flagtune_yaml_path=gemm_expand_path(op_name),
+            flagtune_dtype_resolver=lambda args: (args["A"].dtype,) * tensor_count,
+            disable_aabs=True,
+            use_cuda_graph=True,
+            warmup=5,
+            rep=20,
+        )(_partials)
+    )
 
 
 @triton.jit
@@ -252,13 +286,11 @@ def _small_splitk_grid(meta, batch, m, n, splits):
     return (((m + tm - 1) // tm) * ((n + tn - 1) // tn), batch, splits)
 
 
-def _splitk_launch_key(tensors, partial_args, finish_args, alpha, beta):
-    tuner = _small_partials.fn
-    specialize = _small_partials._tensor_spec_fn
+def _splitk_launch_key(entry, tensors, partial_args, finish_args, alpha, beta):
+    specialize = entry._tensor_spec_fn
     if (
         specialize is None
-        or tuner._run_mode != LibTunerRunMode.NORMAL
-        or getattr(tuner, "shared_config_pre_hook", None) is not None
+        or not can_cache_tuned_launch(entry.fn, {"A": tensors[0], "B": tensors[1]})
         or type(alpha) not in (int, float, bool)
         or type(beta) not in (int, float, bool)
         or any(type(t) is not torch.Tensor for t in tensors)
@@ -266,6 +298,7 @@ def _splitk_launch_key(tensors, partial_args, finish_args, alpha, beta):
         return None
     signatures = tuple((t.device, t.dtype, specialize(t, align=True)) for t in tensors)
     return (
+        entry,
         _flagtune_state_key(),
         signatures,
         partial_args,
@@ -312,7 +345,7 @@ def _dot_long_k(
 
 
 def launch_small_splitk(
-    a, b, out, bias=None, alpha=1, beta=0, *, splits=None, bias_strides=None
+    a, b, out, bias=None, alpha=1, beta=0, *, splits=None, bias_strides=None, tuner=None
 ):
     """Allocate fresh FP32 partials and apply the epilogue in the reduction."""
     m, k = a.shape[-2:]
@@ -322,6 +355,8 @@ def launch_small_splitk(
         splits = small_splitk_count(batch, m, n, k, a.dtype)
     if not splits:
         return False
+    # Keep the single-launch GEMV in AUTO. Explicit tuning can still collect
+    # and replay the split-K variant for the same shape.
     if (
         m <= 4
         and 64 <= batch * m * n <= 2048
@@ -330,6 +365,7 @@ def launch_small_splitk(
         and _small_partials.fn._run_mode == LibTunerRunMode.NORMAL
         and type(alpha) in (int, float, bool)
         and type(beta) in (int, float, bool)
+        and (tuner is None or not requires_tuned_path(tuner.fn))
     ):
         ab, am, _ = _batch_strides(a)
         bb, _, bn = _batch_strides(b)
@@ -355,6 +391,11 @@ def launch_small_splitk(
             num_warps=4,
         )
         return True
+    producer = (
+        tuner
+        if tuner is not None and use_tuned_path(tuner.fn, A=a, B=b)
+        else _small_partials
+    )
     partials = torch.empty((splits, batch, m, n), dtype=torch.float32, device=a.device)
     args = (m, n, k, *_batch_strides(a), *_batch_strides(b), batch, splits)
     finish_args = _reduction_constants(
@@ -363,7 +404,7 @@ def launch_small_splitk(
     finish_grid = ((batch * m * n + 255) // 256, 1, 1)
     bias_arg = bias if bias is not None else out
     key = _splitk_launch_key(
-        (a, b, partials, out, bias_arg), args, finish_args, alpha, beta
+        producer, (a, b, partials, out, bias_arg), args, finish_args, alpha, beta
     )
     plan = _SMALL_SPLITK_LAUNCHES.get(key)
     if plan is not None:
@@ -373,7 +414,7 @@ def launch_small_splitk(
         second(partials, out, bias_arg, *finish_args, stream=stream)
         return True
 
-    first, config = _small_partials.run(
+    first, config = producer.run(
         a,
         b,
         partials,
@@ -382,7 +423,11 @@ def launch_small_splitk(
         warmup=False,
     )
     second = _launch_reduction(partials, out, bias_arg, finish_args, finish_grid)
-    if key is not None and all(c.pre_hook is None for c in _small_partials.fn.configs):
+    if (
+        key is not None
+        and producer.fn.best_config.pre_hook is None
+        and can_cache_tuned_launch(producer.fn, {"A": a, "B": b})
+    ):
         if len(_SMALL_SPLITK_LAUNCHES) >= 128:
             _SMALL_SPLITK_LAUNCHES.clear()
         # Keep only launchers and compile-time tiles. Every call passes current

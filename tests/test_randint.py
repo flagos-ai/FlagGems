@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import pytest
+import torch
 
 import flag_gems
 
@@ -31,3 +32,17 @@ def test_randint(shape, dtype):
     assert res_out.dtype == dtype
     assert (res_out >= 0).all()
     assert (res_out < high).all()
+
+
+@pytest.mark.randint
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+@pytest.mark.parametrize("high", [97, 2**32, 2**40 + 7])
+def test_evas_randint_word_boundary(high):
+    values = flag_gems.randint(
+        high, (4097,), dtype=torch.int64, device=flag_gems.device
+    ).cpu()
+    assert values.dtype == torch.int64
+    in_range = (values >= 0) & (values < high)
+    utils.gems_assert_equal(in_range, torch.ones_like(in_range))
+    if high > 2**32:
+        assert (values >= 2**32).any()

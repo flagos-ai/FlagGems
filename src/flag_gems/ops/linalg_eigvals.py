@@ -30,12 +30,17 @@ logger = logging.getLogger(__name__)
 # resized in place, dtype validated, non-contiguous ``out`` supported) instead
 # of re-implementing it with ``resize_`` + ``copy_``. See
 # linalg_matrix_sqrth.py for the same capture pattern.
-_CAN_CAPTURE_NATIVE_KERNEL = hasattr(torch.library, "get_kernel")
+_CAN_CAPTURE_NATIVE_KERNEL = False
 
-if _CAN_CAPTURE_NATIVE_KERNEL:
-    _NATIVE_EIGVALS_OUT = torch.library.get_kernel(
-        torch.ops.aten.linalg_eigvals.out, runtime.device.dispatch_key
-    )
+if hasattr(torch.library, "get_kernel"):
+    try:
+        _NATIVE_EIGVALS_OUT = torch.library.get_kernel(
+            torch.ops.aten.linalg_eigvals.out, runtime.device.dispatch_key
+        )
+        _CAN_CAPTURE_NATIVE_KERNEL = True
+    except (AttributeError, RuntimeError) as e:
+        # Backends without a native kernel (ptpu) must still import.
+        logger.debug("Cannot capture native aten::linalg_eigvals.out kernel: %s", e)
 
 
 def linalg_eigvals(A):
