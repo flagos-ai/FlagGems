@@ -522,7 +522,8 @@ from .nonzero_static import nonzero_static, nonzero_static_out
 from .norm_except_dim import norm_except_dim
 from .norm_scalaropt_dim import norm_scalaropt_dim
 from .normal_functional import normal_functional
-from .not_equal import not_equal, not_equal_scalar
+from .not_equal import not_equal
+from .not_equal_scalar import not_equal_scalar
 from .ones import ones
 from .ones_like import ones_like
 from .outer import outer
