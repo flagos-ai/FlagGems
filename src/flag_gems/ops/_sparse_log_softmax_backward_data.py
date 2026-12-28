@@ -494,7 +494,9 @@ def _sparse_log_softmax_backward_data(grad_output, output, dim, self_, out=None)
                 _sparse_reduce_kernel[(triton.cdiv(g_nnz, _BLOCK_N),)](
                     g_vals,
                     g_idx,
-                    _keys(g_idx if match else y_idx, g_nnz if match else y_nnz, full, sdim),
+                    _keys(
+                        g_idx if match else y_idx, g_nnz if match else y_nnz, full, sdim
+                    ),
                     s_ptr,
                     g_key,
                     g_nnz,
