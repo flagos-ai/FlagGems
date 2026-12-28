@@ -60,12 +60,17 @@ def heaviside_(self: torch.Tensor, values: torch.Tensor):
 
     x_contig = self.contiguous()
 
-    # Reuse the pointwise_dynamic kernel that backs heaviside/heaviside_out:
-    # a hand-written raw kernel mis-lowers on the Ascend Triton backend (the
-    # else branch returned the input value instead of 0), while this
-    # generated path is verified green on every vendor CI. out0=x_contig
-    # makes it an in-place computation; copy back if we materialized.
-    heaviside_func(x_contig, v_tensor, out0=x_contig)
+    # Reuse the pointwise_dynamic kernel that backs heaviside/heaviside_out.
+    # Write to a fresh output buffer instead of passing out0=x_contig: on the
+    # Ascend backend the self-aliased in-place form (out0 is also in0)
+    # mis-lowers — both the raw kernel and the generated kernel wrote `values`
+    # on the x<0 branch (CI evidence: PR #12905 runs 52218216860 and
+    # 52247729243, same single case, both kernel shapes) — while the
+    # non-aliased path is fully green on every vendor CI. Copy back if we
+    # materialized a contiguous intermediate.
+    out = heaviside_func(x_contig, v_tensor)
+    if out is not x_contig:
+        x_contig.copy_(out)
 
     if x_contig is not self:
         self.copy_(x_contig)
