@@ -316,7 +316,7 @@ def test_std_complex_view_backward(conjugate, negative):
     for got, want in zip(actual_grads, expected_grads):
         assert got.device == inp.device and got.dtype == inp.dtype
         utils.gems_assert_close(
-            torch.view_as_real(got.resolve_conj().resolve_neg()),
+            torch.view_as_real(got.cpu().resolve_conj().resolve_neg()),
             torch.view_as_real(want.resolve_conj().resolve_neg()),
             torch.float32,
             atol=2e-5,

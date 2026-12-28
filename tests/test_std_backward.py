@@ -149,25 +149,18 @@ def test_std_backward_dispatch(dim, keepdim, correction, constant):
 @pytest.mark.parametrize("dim", [None, -1, []])
 @pytest.mark.parametrize("correction", [0, 1])
 def test_std_backward_complex(dtype, dim, correction):
-    is_ascend = flag_gems.vendor_name == "ascend"
-    if is_ascend and dtype == torch.complex128:
-        pytest.skip("complex128 is not supported on Ascend")
-    if flag_gems.vendor_name == "enflame" and (
-        dtype == torch.complex128 or not utils.TO_CPU
-    ):
-        pytest.skip(
-            "enflame GCU has no native FP64 arithmetic for complex128 and "
-            "device ATen torch.std aborts on complex inputs; "
-            "complex64 runs only with --ref cpu"
-        )
-    sample_device = "cpu" if is_ascend else flag_gems.device
+    vendor = flag_gems.vendor_name
+    if vendor in ("ascend", "enflame") and dtype == torch.complex128:
+        pytest.skip(f"complex128 is not supported on {vendor}")
+    # GCU aborts on complex randn. Generate the same sample for both paths.
+    sample_device = "cpu" if vendor in ("ascend", "enflame") else flag_gems.device
     sample = torch.randn(3, 4, dtype=dtype, device=sample_device)
     inp = sample.to(flag_gems.device).detach().requires_grad_()
-    # Kunlunxin native ATen std does not implement complex input. The
+    # GCU and XPU lack native ATen std for complex input. The
     # registered FlagGems operation and its VJP still execute on the device.
     ref_inp = (
         sample.detach().cpu().to(torch.complex128).requires_grad_()
-        if flag_gems.vendor_name == "kunlunxin"
+        if vendor in ("enflame", "kunlunxin")
         else utils.to_reference(sample, True).detach().requires_grad_()
     )
     ref = torch.std(ref_inp, dim=dim, correction=correction)

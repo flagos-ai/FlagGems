@@ -550,9 +550,11 @@ def std(x, dim=None, *, correction=None, keepdim=False):
         if x.is_conj():
             x = x.conj()
         if x.is_neg():
-            # Keep NegViewBackward on real components. GCU and XPU lack
-            # complex negation, and these views preserve the gradient path.
-            x = torch.view_as_complex(torch.view_as_real(x)._neg_view())
+            if runtime.device.vendor_name in ("enflame", "kunlunxin"):
+                # GCU and XPU lack complex negation in NegViewBackward.
+                x = torch.view_as_complex(torch.view_as_real(x)._neg_view())
+            else:
+                x = x._neg_view()
     else:
         check_variance_dtype(x.dtype, "std")
     if torch.is_grad_enabled() and x.requires_grad:
