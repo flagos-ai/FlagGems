@@ -448,6 +448,7 @@ from .log_ import log_
 from .log_normal import log_normal
 from .log_normal_ import log_normal_
 from .log_sigmoid_backward import log_sigmoid_backward, log_sigmoid_backward_out
+from .log_sigmoid_forward import log_sigmoid_forward
 from .log_softmax import log_softmax, log_softmax_backward, log_softmax_out
 from .log_softmax_backward_data import log_softmax_backward_data
 from .logaddexp2 import logaddexp2
@@ -1131,6 +1132,7 @@ __all__ = [
     "log_normal_",
     "log_sigmoid_backward",
     "log_sigmoid_backward_out",
+    "log_sigmoid_forward",
     "log_softmax",
     "log_softmax_backward",
     "log_softmax_backward_data",
