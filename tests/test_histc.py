@@ -19,6 +19,7 @@ import flag_gems
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
+from . import kernelgen_test_utils as tu
 from .accuracy_utils import gems_assert_close
 
 if cfg.QUICK_MODE:
@@ -28,6 +29,10 @@ else:
     HISTC_SHAPES = [(64,), (1024,), (4096,), (100, 100), (32, 64, 16)]
     HISTC_BINS = [10, 50, 100]
 HISTC_DTYPES = [torch.float32] + utils.BYTE_DTYPES
+# fp8 lowers to a Triton kernel per encoding: sm80 rejects float8_e4m3fn
+# (fp8e4nv) while float8_e5m2 compiles, so filter each dtype instead of
+# skipping the whole family.
+HISTC_FP8_DTYPES = [dt for dt in utils.FP8_DTYPES if tu.fp8_dtype_is_supported(dt)]
 
 # ATen's CUDA histc returns the histogram in the input dtype for integer
 # inputs; the gems kernel accumulates in fp32 scratch and casts back, so the
@@ -393,7 +398,7 @@ def test_histc_degenerate_explicit_range(dtype):
 
 
 @pytest.mark.histc
-@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.parametrize("dtype", HISTC_FP8_DTYPES)
 @pytest.mark.parametrize("shape", [(64,), (256,)])
 def test_histc_fp8_expected(shape, dtype):
     # ATen CUDA histc has no fp8 kernel, so the reference is the fp32 upcast
@@ -417,7 +422,7 @@ def test_histc_fp8_expected(shape, dtype):
 
 
 @pytest.mark.histc
-@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.parametrize("dtype", HISTC_FP8_DTYPES)
 def test_histc_fp8_spread(dtype):
     # fp8 spread payloads over an explicit range: the histogram must be
     # self-consistent (total counted equals element count mod wrap) and the
