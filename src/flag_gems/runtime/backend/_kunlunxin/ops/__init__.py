@@ -2983,6 +2983,46 @@ def _patch_upsample_bilinear2d_backward_aten():
 
 
 _patch_upsample_bilinear2d_backward_aten()
+
+
+# --- Clamp the generic sparse_addmm_backward SpMM tile on XPU -----------------
+# ``_sparse_addmm_backward._sparse_addmm_spmm_kernel`` accumulates a
+# ``BLOCK_N``-wide vector inside the dynamic ``nnz`` loop.  TritonXPU's
+# ``TritonXPUUnrollControl`` pass aborts for tiles >= 128 ("out of resource:
+# uni_sram"), while ``BLOCK_N=64`` compiles and stays correct for every N, so
+# cap the tile.  Its ``_transpose_pattern`` helper also relies on the return
+# value of a multi-program ``tl.atomic_add`` to place entries, which collides
+# on TritonXPU; route that helper to the deterministic backend sparse-index
+# implementation.  The generic bias reductions (2D reduce / vector tiles) also
+# fail XPU lowering passes, so use the vendor slice-wise reduction.  The
+# generic backward module is otherwise reused unchanged.
+_sparse_addmm_backward_ops_patched = False
+
+
+def _patch_sparse_addmm_backward_ops_module():
+    global _sparse_addmm_backward_ops_patched
+    if _sparse_addmm_backward_ops_patched:
+        return
+    _sparse_addmm_backward_ops_patched = True
+
+    import importlib
+
+    from ._sparse_addmm import _bias_grad_kunlunxin, _transpose_pattern_kunlunxin
+
+    _backward_module = importlib.import_module("flag_gems.ops._sparse_addmm_backward")
+    _orig_block_n = _backward_module._spmm_block_n
+
+    def _capped_spmm_block_n(N):
+        orig = _orig_block_n(N)
+        return orig if orig <= 64 else 64
+
+    _backward_module._spmm_block_n = _capped_spmm_block_n
+    _backward_module._transpose_pattern = _transpose_pattern_kunlunxin
+    _backward_module._bias_grad = _bias_grad_kunlunxin
+
+
+_patch_sparse_addmm_backward_ops_module()
+
 # Kunlunxin has no vendor FFT library, so point the STFT path at the Triton
 # direct-DFT engine.  Imported and executed here (not at package import) so the
 # shared flag_gems.ops.stft module, when already imported, can be patched too.

@@ -651,13 +651,275 @@ def _sparse_addmm_impl(self, mat1, mat2, *, beta=1.0, alpha=1.0, out=None):
     return out
 
 
+@libentry()
+@triton.jit
+def _backward_bias_full_kernel(
+    grad_ptr,
+    out_ptr,
+    beta,
+    M,
+    N,
+    stride_gm,
+    stride_gn,
+    stride_om,
+    stride_on,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    om = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    on = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = (om[:, None] < M) & (on[None, :] < N)
+    acc = tl.load(
+        grad_ptr
+        + om[:, None].to(tl.int64) * stride_gm
+        + on[None, :].to(tl.int64) * stride_gn,
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    tl.store(
+        out_ptr
+        + om[:, None].to(tl.int64) * stride_om
+        + on[None, :].to(tl.int64) * stride_on,
+        (acc * beta).to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+@libentry()
+@triton.jit
+def _backward_bias_row_kernel(
+    grad_ptr,
+    out_ptr,
+    beta,
+    M,
+    N,
+    stride_gm,
+    stride_gn,
+    BLOCK_N: tl.constexpr,
+):
+    on = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = on < N
+    off = on.to(tl.int64) * stride_gn
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for m in range(0, M):
+        acc += tl.load(
+            grad_ptr + m.to(tl.int64) * stride_gm + off,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+    tl.store(
+        out_ptr + on.to(tl.int64),
+        (acc * beta).to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+@libentry()
+@triton.jit
+def _backward_bias_col_kernel(
+    grad_ptr,
+    out_ptr,
+    beta,
+    M,
+    N,
+    stride_gm,
+    stride_gn,
+    BLOCK_M: tl.constexpr,
+):
+    om = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    mask = om < M
+    off = om.to(tl.int64) * stride_gm
+    acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    for n in range(0, N):
+        acc += tl.load(
+            grad_ptr + off + n.to(tl.int64) * stride_gn,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+    tl.store(
+        out_ptr + om.to(tl.int64),
+        (acc * beta).to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+@libentry()
+@triton.jit
+def _backward_bias_scalar_kernel(
+    grad_ptr,
+    out_ptr,
+    beta,
+    n_elements,
+    BLOCK: tl.constexpr,
+):
+    acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    for start in range(0, n_elements, BLOCK):
+        off = start + tl.arange(0, BLOCK)
+        acc += tl.load(
+            grad_ptr + off.to(tl.int64), mask=off < n_elements, other=0.0
+        ).to(tl.float32)
+    total = tl.sum(acc, 0) * beta
+    tl.store(out_ptr, total.to(out_ptr.dtype.element_ty))
+
+
+def _bias_grad_kunlunxin(bias, grad_output, beta):
+    """``beta * grad_output`` reduced to ``bias``'s broadcast shape.
+
+    The generic 2D reduce/vector tiles fail TritonXPU lowering
+    (``convert_layout`` / ``addptr`` / UnrollControl shape errors), so the row
+    and column reductions walk one 64-lane slice at a time.
+    """
+    M, N = grad_output.shape
+    device = grad_output.device
+    dtype = grad_output.dtype
+    stride_gm, stride_gn = grad_output.stride(0), grad_output.stride(1)
+    with torch_device_fn.device(device):
+        if bias.shape == grad_output.shape:
+            out = torch.empty((M, N), dtype=dtype, device=device)
+            if M and N:
+                bm = min(triton.next_power_of_2(M), 32)
+                bn = min(triton.next_power_of_2(N), 64)
+                _backward_bias_full_kernel[(triton.cdiv(M, bm), triton.cdiv(N, bn))](
+                    grad_output,
+                    out,
+                    beta,
+                    M,
+                    N,
+                    stride_gm,
+                    stride_gn,
+                    out.stride(0),
+                    out.stride(1),
+                    BLOCK_M=bm,
+                    BLOCK_N=bn,
+                    num_warps=4,
+                )
+            return out
+        if bias.dim() == 0:
+            out = torch.zeros((), dtype=dtype, device=device)
+            n = M * N
+            if n:
+                _backward_bias_scalar_kernel[(1,)](
+                    grad_output, out, beta, n, BLOCK=1024, num_warps=8
+                )
+            return out
+        if bias.dim() == 1 and bias.shape[0] == N:
+            out = torch.empty((N,), dtype=dtype, device=device)
+            if N:
+                bn = min(triton.next_power_of_2(N), 64)
+                _backward_bias_row_kernel[(triton.cdiv(N, bn),)](
+                    grad_output,
+                    out,
+                    beta,
+                    M,
+                    N,
+                    stride_gm,
+                    stride_gn,
+                    BLOCK_N=bn,
+                    num_warps=4,
+                )
+            return out
+        if bias.dim() == 2 and bias.shape[0] == 1 and bias.shape[1] == N:
+            out = torch.empty((1, N), dtype=dtype, device=device)
+            if N:
+                bn = min(triton.next_power_of_2(N), 64)
+                _backward_bias_row_kernel[(triton.cdiv(N, bn),)](
+                    grad_output,
+                    out,
+                    beta,
+                    M,
+                    N,
+                    stride_gm,
+                    stride_gn,
+                    BLOCK_N=bn,
+                    num_warps=4,
+                )
+            return out
+        if bias.dim() == 2 and bias.shape[1] == 1 and bias.shape[0] == M:
+            out = torch.empty((M, 1), dtype=dtype, device=device)
+            if M:
+                bm = min(triton.next_power_of_2(M), 64)
+                _backward_bias_col_kernel[(triton.cdiv(M, bm),)](
+                    grad_output,
+                    out,
+                    beta,
+                    M,
+                    N,
+                    stride_gm,
+                    stride_gn,
+                    BLOCK_M=bm,
+                    num_warps=4,
+                )
+            return out
+        raise RuntimeError(
+            f"_sparse_addmm_backward: unsupported self shape {tuple(bias.shape)} "
+            f"for grad_output {tuple(grad_output.shape)}"
+        )
+
+
+def _transpose_pattern_kunlunxin(csr):
+    """Deterministic device transpose of a CSR pattern into CSC order.
+
+    The generic backward helper fills each entry's CSC slot from the return
+    value of ``tl.atomic_add``; on TritonXPU that return value is not unique
+    when programs race on the same destination column, which drops and
+    collides entries.  Sorting the transposed triplets through the backend
+    sparse-index helpers (the path used by the forward for uncoalesced COO)
+    builds the same ``(crow, row, value)`` arrays without atomics.
+    """
+    K = csr.shape[1]
+    nnz = int(csr.values().numel())
+    if nnz == 0:
+        crow = torch.zeros(K + 1, dtype=torch.int32, device=csr.device)
+        row = torch.empty(0, dtype=torch.int32, device=csr.device)
+        value = torch.empty(0, dtype=csr.values().dtype, device=csr.device)
+        return crow, row, value
+    row_of_entry = csc_entry_columns(csr.crow_indices(), nnz)
+    t_rows, t_cols, t_vals = coalesce_triplets(
+        csr.col_indices(), row_of_entry, csr.values(), csr.shape[0]
+    )
+    crow = row_pointers_from_sorted(t_rows, K)
+    return crow, t_cols, t_vals
+
+
+class _SparseAddmmFunction(torch.autograd.Function):
+    """Autograd bridge whose forward stays on the vendor ``_sparse_addmm_impl``.
+
+    Reusing the generic ``_SparseAddmmFunction`` would send the differentiable
+    forward through the generic ``_sparse_addmm_impl``, whose ``_to_csr`` calls
+    the native ``CSC.to_sparse_csr()`` that mis-converts on this stack (and
+    faults under device sync).  The backward still routes through the generic
+    ``sparse_addmm_backward`` entry, patched in the package for XPU.
+    """
+
+    @staticmethod
+    def forward(ctx, self, mat1, mat2, beta, alpha):
+        ctx.save_for_backward(self, mat1, mat2)
+        ctx.beta = beta
+        ctx.alpha = alpha
+        return _sparse_addmm_impl(self, mat1, mat2, beta=beta, alpha=alpha)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from flag_gems.ops._sparse_addmm_backward import sparse_addmm_backward
+
+        self, mat1, mat2 = ctx.saved_tensors
+        grad_self, grad_mat1, grad_mat2 = sparse_addmm_backward(
+            grad_output,
+            self,
+            mat1,
+            mat2,
+            beta=ctx.beta,
+            alpha=ctx.alpha,
+            needs_input_grad=ctx.needs_input_grad,
+        )
+        return grad_self, grad_mat1, grad_mat2, None, None
+
+
 def _sparse_addmm(self, mat1, mat2, *, beta=1.0, alpha=1.0):
     logger.debug("GEMS_KUNLUNXIN SPARSE_ADDMM")
     if torch.is_grad_enabled() and (
         self.requires_grad or mat1.requires_grad or mat2.requires_grad
     ):
-        from flag_gems.ops._sparse_addmm_backward import _SparseAddmmFunction
-
         return _SparseAddmmFunction.apply(self, mat1, mat2, beta, alpha)
     return _sparse_addmm_impl(self, mat1, mat2, beta=beta, alpha=alpha)
 
