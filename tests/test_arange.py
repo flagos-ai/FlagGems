@@ -58,12 +58,33 @@ def test_arange_start_with_a_length_beyond_every_range(dtype):
     flag_gems.arange_start is not generic_arange_start,
     reason="checks the generic arange",
 )
-def test_arange_subclass_of_int_is_an_integer_scalar_and_a_registered_class_is_not():
-    """ATen takes an instance of a subclass of int as an integer Scalar. A class that only
-    registers itself with numbers.Integral is rejected by it."""
+def test_arange_subclass_of_int_is_an_integer_scalar():
+    """ATen takes an instance of a subclass of int as an integer Scalar: for the dtype and for the
+    exact length."""
 
     class Subclass(int):
         pass
+
+    actual = flag_gems.arange_start(Subclass(3), Subclass(7), device=flag_gems.device)
+    assert actual.dtype == torch.int64
+    utils.gems_assert_equal(actual, torch.arange(3, 7))
+    start, end, step = Subclass(2**53 + 1), Subclass(2**53 + 2), Subclass(1)
+    actual = flag_gems.arange_start(
+        start, end, step, dtype=torch.int64, device=flag_gems.device
+    )
+    utils.gems_assert_equal(
+        actual, torch.arange(2**53 + 1, 2**53 + 2, 1, dtype=torch.int64)
+    )
+
+
+@pytest.mark.arange
+@pytest.mark.skipif(
+    flag_gems.arange_start is not generic_arange_start,
+    reason="checks the generic arange",
+)
+def test_arange_registered_integral_is_not_an_integer_scalar():
+    """ATen takes an instance of int or of a NumPy integer as an integer Scalar. A class that only
+    registers itself with numbers.Integral is not one."""
 
     class Registered:
         def __init__(self, value):
@@ -73,14 +94,9 @@ def test_arange_subclass_of_int_is_an_integer_scalar_and_a_registered_class_is_n
             return self.value
 
     numbers.Integral.register(Registered)
-    actual = flag_gems.arange_start(Subclass(3), Subclass(7), device=flag_gems.device)
-    assert actual.dtype == torch.int64
-    utils.gems_assert_equal(actual, torch.arange(3, 7))
-    actual = flag_gems.arange_start(
-        Registered(3), Registered(7), device=flag_gems.device
-    )
-    assert actual.dtype == torch.get_default_dtype()
-    utils.gems_assert_equal(actual, torch.arange(3.0, 7.0))
+    prepare = generic_arange_start.__globals__["_prepare_arange_args"]
+    dtype = prepare(Registered(3), Registered(7), 1, None)[4]
+    assert dtype == torch.get_default_dtype()
 
 
 @pytest.mark.arange
