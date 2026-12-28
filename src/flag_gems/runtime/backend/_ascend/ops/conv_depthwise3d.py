@@ -62,7 +62,6 @@ def _conv_depthwise3d_tiled_kernel(
     OS2,
     OS3,
     OS4,
-    total_tiles,
     KD: tl.constexpr,
     KH: tl.constexpr,
     KW: tl.constexpr,
@@ -79,55 +78,53 @@ def _conv_depthwise3d_tiled_kernel(
     T_OH: tl.constexpr,
     T_OW: tl.constexpr,
 ):
+    # One program per tile: avoids a runtime scf.for whose cann900 lowering
+    # produces NaN output for some constexpr tile-size specialisations
+    # (the same miscompile that affects scf.if, documented in
+    # linalg_matrix_norm.py).  grid == total_tiles so tl.program_id(0) is
+    # always a valid index with no guard needed.
     n_ow = tl.cdiv(OW, T_OW)
     n_oh = tl.cdiv(OH, T_OH)
     tiles_per_plane = n_oh * n_ow
-    for tile in range(tl.program_id(0), total_tiles, tl.num_programs(0)):
-        nc = tile // tiles_per_plane
-        rem = tile - nc * tiles_per_plane
-        th = rem // n_ow
-        tw = rem - th * n_ow
-        od = nc % OD
-        nc2 = nc // OD
-        c = nc2 % C
-        n = nc2 // C
+    tile = tl.program_id(0)
+    nc = tile // tiles_per_plane
+    rem = tile - nc * tiles_per_plane
+    th = rem // n_ow
+    tw = rem - th * n_ow
+    od = nc % OD
+    nc2 = nc // OD
+    c = nc2 % C
+    n = nc2 // C
 
-        oh = th * T_OH + tl.arange(0, T_OH)[:, None]
-        ow = tw * T_OW + tl.arange(0, T_OW)[None, :]
-        mask = (oh < OH) & (ow < OW)
-        acc = tl.zeros((T_OH, T_OW), dtype=tl.float32)
+    oh = th * T_OH + tl.arange(0, T_OH)[:, None]
+    ow = tw * T_OW + tl.arange(0, T_OW)[None, :]
+    mask = (oh < OH) & (ow < OW)
+    acc = tl.zeros((T_OH, T_OW), dtype=tl.float32)
 
-        in_base = n * IS0 + c * IS1
-        w_base = c * (KD * KH * KW)
-        # Keep the depth tap branchless: a runtime ``if`` over a loop-carried
-        # tile (here ``acc``, condition derived from the loop induction
-        # variable via ``od``) is miscompiled by the cann900 toolchain (see the
-        # note in linalg_matrix_norm.py), producing garbage/NaN output.
-        # Fold ``idd``'s bounds into the load mask instead.
-        for kd in tl.static_range(KD):
-            idd = od * SD - PD + kd * DD
-            d_valid = (idd >= 0) & (idd < ID)
-            for kh in tl.static_range(KH):
-                ihh = oh * SH - PH + kh * DH
-                h_valid = (ihh >= 0) & (ihh < IH)
-                for kw in tl.static_range(KW):
-                    iww = ow * SW - PW + kw * DW
-                    w_valid = (iww >= 0) & (iww < IW)
-                    valid = mask & d_valid & h_valid & w_valid
-                    offset = in_base + idd * IS2 + ihh * IS3 + iww * IS4
-                    value = tl.load(in_ptr + offset, mask=valid, other=0.0).to(
-                        tl.float32
-                    )
-                    wgt = tl.load(w_ptr + w_base + (kd * KH + kh) * KW + kw).to(
-                        tl.float32
-                    )
-                    acc += value * wgt
+    in_base = n * IS0 + c * IS1
+    w_base = c * (KD * KH * KW)
+    # Depth bounds are folded into the load mask (not an ``if``) to avoid
+    # the cann900 scf.if miscompile on loop-carried tiles.
+    for kd in tl.static_range(KD):
+        idd = od * SD - PD + kd * DD
+        d_valid = (idd >= 0) & (idd < ID)
+        for kh in tl.static_range(KH):
+            ihh = oh * SH - PH + kh * DH
+            h_valid = (ihh >= 0) & (ihh < IH)
+            for kw in tl.static_range(KW):
+                iww = ow * SW - PW + kw * DW
+                w_valid = (iww >= 0) & (iww < IW)
+                valid = mask & d_valid & h_valid & w_valid
+                offset = in_base + idd * IS2 + ihh * IS3 + iww * IS4
+                value = tl.load(in_ptr + offset, mask=valid, other=0.0).to(tl.float32)
+                wgt = tl.load(w_ptr + w_base + (kd * KH + kh) * KW + kw).to(tl.float32)
+                acc += value * wgt
 
-        if HAS_BIAS:
-            acc += tl.load(b_ptr + c).to(tl.float32)
+    if HAS_BIAS:
+        acc += tl.load(b_ptr + c).to(tl.float32)
 
-        out_offset = n * OS0 + c * OS1 + od * OS2 + oh * OS3 + ow * OS4
-        tl.store(out_ptr + out_offset, acc.to(out_ptr.dtype.element_ty), mask=mask)
+    out_offset = n * OS0 + c * OS1 + od * OS2 + oh * OS3 + ow * OS4
+    tl.store(out_ptr + out_offset, acc.to(out_ptr.dtype.element_ty), mask=mask)
 
 
 def _triple(x):
@@ -195,7 +192,7 @@ def _conv_depthwise3d_forward(
         * triton.cdiv(out_height, t_oh)
         * triton.cdiv(out_width, t_ow)
     )
-    grid = (min(48, total_tiles),)
+    grid = (total_tiles,)
     with torch_device_fn.device(input.device):
         _conv_depthwise3d_tiled_kernel[grid](
             input,
@@ -212,7 +209,6 @@ def _conv_depthwise3d_forward(
             out_width,
             *input.stride(),
             *output.stride(),
-            total_tiles,
             KD=weight_depth,
             KH=weight_height,
             KW=weight_width,
