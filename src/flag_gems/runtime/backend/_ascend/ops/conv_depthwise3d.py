@@ -183,8 +183,11 @@ def _conv_depthwise3d_forward(
     else:
         bias_pointer = input  # unused placeholder
 
-    t_oh = min(32, triton.next_power_of_2(out_height))
-    t_ow = min(64, triton.next_power_of_2(out_width))
+    # cann900 (flagtree 0.7.1a1+ascend3.5) miscompiles constexpr tile sizes
+    # below 8: clamp to 8 so small output dimensions reuse the same 8×N
+    # specialisation that the larger dimensions already exercise correctly.
+    t_oh = min(32, max(8, triton.next_power_of_2(out_height)))
+    t_ow = min(64, max(8, triton.next_power_of_2(out_width)))
     total_tiles = (
         in_n
         * in_c
