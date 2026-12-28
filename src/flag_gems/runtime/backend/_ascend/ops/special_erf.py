@@ -73,7 +73,8 @@ def _erf_tiled_kernel(x_ptr, out_ptr, n, BLOCK: tl.constexpr):
         tle.dsa.copy(x_ptr + offs, x_ub, [BLOCK])
         xv = tle.dsa.to_tensor(x_ub, writable=False)
         yv = tl.math.erf(xv.to(tl.float32))
-        y_ub = tle.dsa.to_buffer(yv, space=tle.dsa.ascend.UB)
+        y = yv.to(out_ptr.dtype.element_ty)
+        y_ub = tle.dsa.to_buffer(y, space=tle.dsa.ascend.UB)
         tle.dsa.copy(y_ub, out_ptr + offs, [BLOCK])
 
 
@@ -97,7 +98,8 @@ def _erf_small_kernel(x_ptr, out_ptr, n, BLOCK: tl.constexpr):
         tle.dsa.copy(x_ptr + offs, x_ub, [extent])
         xv = tle.dsa.to_tensor(x_ub, writable=False)
         yv = tl.math.erf(xv.to(tl.float32))
-        y_ub = tle.dsa.to_buffer(yv, space=tle.dsa.ascend.UB)
+        y = yv.to(out_ptr.dtype.element_ty)
+        y_ub = tle.dsa.to_buffer(y, space=tle.dsa.ascend.UB)
         tle.dsa.copy(y_ub, out_ptr + offs, [extent])
 
 
