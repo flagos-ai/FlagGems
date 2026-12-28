@@ -13,11 +13,22 @@
 # limitations under the License.
 
 import logging
+import math
+from collections import OrderedDict
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.select_scatter import (
+    _dense_select_forward,
+    assign_kernel,
+    copy_storage_kernel,
+    stripe,
+    stripe_kernel,
+)
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.indexing import contiguous_strides
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
 
 logger = logging.getLogger(__name__)
@@ -26,6 +37,9 @@ _LASTDIM_W_TARGET_BYTES = 131072  # 2R1W flat streaming sweet spot: ~128KB per t
 _DSM_BUDGET_BYTES = 229376  # DSM window: tiles above it lose 2-programs/SP
 _NUM_PROGS = 48
 _INT32_MAX = 2**31 - 1
+
+_CODE = OrderedDict()
+_MAX_CACHED_SELECT_PLANS = 128
 
 
 @triton.jit
@@ -197,68 +211,220 @@ def _launch_lastdim(out, inp, src, dim_size, index, total_elements):
     )
 
 
-def select_scatter(inp, src, dim, index):
-    logger.debug("GEMS_ENFLAME SELECT_SCATTER")
-    assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
-    assert index >= -inp.size(dim) and index < inp.size(dim), "Invalid index"
-    dim = dim % inp.ndim
-    index = index % inp.size(dim)
-
-    valid_shape = list(inp.shape)
-    del valid_shape[dim]
-    assert (
-        list(src.shape) == valid_shape
-    ), "Expected src to have a size equal to the slice of self"
-
-    if has_internal_overlapping(inp) == MemOverlap.Yes:
-        out = torch.empty(inp.size(), dtype=inp.dtype, device=inp.device)
-    elif inp.is_contiguous():
-        out = torch.empty_strided(
-            inp.size(), inp.stride(), dtype=inp.dtype, device=inp.device
-        )
-    else:
-        # Non-contiguous input: the flat-addressing kernels below require a
-        # contiguous output; allocating with inp's strides would scramble the
-        # written values (pre-existing issue in the generic path as well).
-        out = torch.empty(inp.size(), dtype=inp.dtype, device=inp.device)
-
+def _dense_forward_gcu(out, inp, src, dim, index):
     total_elements = inp.numel()
-    dim_size = inp.size(dim)
-
-    dim_prod_post = 1
-    for d in range(dim + 1, inp.ndim):
-        dim_prod_post *= inp.size(d)
-
-    fast_path = (
-        dim_prod_post == 1
-        and _is_pow2(dim_size)
-        and 2 <= dim_size <= 65536
-        and total_elements < _INT32_MAX
-        and out.is_contiguous()
-    )
-    if fast_path:
-        src_c = src if src.is_contiguous() else src.contiguous()
-        inp_c = inp if inp.is_contiguous() else inp.contiguous()
-        _launch_lastdim(out, inp_c, src_c, dim_size, index, total_elements)
-        return out
-
-    inp = inp.contiguous()
-    src = src.contiguous()
-
-    BLOCK_SIZE = 4096
-    if total_elements // BLOCK_SIZE > 65535:
-        BLOCK_SIZE = 16384
-    grid = (triton.cdiv(total_elements, BLOCK_SIZE),)
-
-    select_scatter_kernel[grid](
-        out,
+    dim_size = inp.shape[dim]
+    dim_prod_post = math.prod(inp.shape[dim + 1 :])
+    if src.is_contiguous() and total_elements < _INT32_MAX:
+        if dim_prod_post == 1 and _is_pow2(dim_size) and 2 <= dim_size <= 65536:
+            _launch_lastdim(out, inp, src, dim_size, index, total_elements)
+            return
+        BLOCK_SIZE = 4096
+        if total_elements // BLOCK_SIZE > 65535:
+            BLOCK_SIZE = 16384
+        grid = (triton.cdiv(total_elements, BLOCK_SIZE),)
+        select_scatter_kernel[grid](
+            out,
+            inp,
+            src,
+            total_elements,
+            dim_size,
+            dim_prod_post,
+            index,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+        return
+    grid = (triton.cdiv(total_elements, 1024),)
+    _dense_select_forward[grid](
         inp,
         src,
+        out,
         total_elements,
         dim_size,
         dim_prod_post,
         index,
-        BLOCK_SIZE=BLOCK_SIZE,
+        tuple(src.shape),
+        tuple(src.stride()),
+        1024,
     )
 
+
+def stripe_forward(self, src, dim, start, stop, step, select=False):
+    dim %= self.ndim
+    if src.device != self.device:
+        raise RuntimeError("select_scatter expects self and src on the same device")
+    if (
+        select
+        and self.is_contiguous()
+        and self.storage_offset() == 0
+        and tuple(self.stride()) == contiguous_strides(self.shape)
+        and self.untyped_storage().nbytes() == self.numel() * self.element_size()
+    ):
+        out = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+        if self.numel():
+            with torch_device_fn.device(self.device):
+                _dense_forward_gcu(out, self, src, dim, start)
+        return out
+    with torch_device_fn.device(self.device):
+        if has_internal_overlapping(self) == MemOverlap.Yes:
+            out = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+            if self.numel():
+                assign_kernel[(triton.cdiv(self.numel(), 256),)](
+                    self,
+                    out,
+                    self.numel(),
+                    tuple(self.shape),
+                    self.stride(),
+                    out.stride(),
+                    256,
+                )
+        else:
+            n = self.untyped_storage().nbytes() // self.element_size()
+            storage = torch.empty((n,), dtype=self.dtype, device=self.device)
+            out = storage.as_strided_(self.shape, self.stride(), self.storage_offset())
+            if n:
+                copy_storage_kernel[(triton.cdiv(n, 256),)](
+                    self,
+                    out,
+                    n,
+                    self.storage_offset(),
+                    256,
+                )
+        strides = list(out.stride())
+        if select:
+            strides.pop(dim)
+        else:
+            strides[dim] *= step
+        target = torch.as_strided(
+            out,
+            tuple(src.shape),
+            tuple(strides),
+            out.storage_offset() + start * out.stride(dim),
+        )
+        if src.numel():
+            assign_kernel[(triton.cdiv(src.numel(), 256),)](
+                src,
+                target,
+                src.numel(),
+                tuple(src.shape),
+                src.stride(),
+                target.stride(),
+                256,
+            )
     return out
+
+
+def select_scatter_backward(grad_output, self, src, dim, index):
+    if not -self.ndim <= dim < self.ndim:
+        raise IndexError("dimension out of range")
+    dim %= self.ndim
+    if not -self.shape[dim] <= index < self.shape[dim]:
+        raise IndexError("select index out of bounds")
+    index %= self.shape[dim]
+    with torch_device_fn.device(grad_output.device):
+        return stripe(grad_output, src, dim, index, index + 1, 1, select=True)
+
+
+def _make_select_backward(x, src, dim, index):
+    shape, dtype, device, n = (tuple(x.shape), x.dtype, x.device, x.numel())
+    dim %= x.ndim
+    start = index % shape[dim]
+    strides = list(contiguous_strides(shape))
+    view_offset = start * strides[dim]
+    strides.pop(dim)
+    srcshape, view_strides = tuple(src.shape), tuple(strides)
+    constants = (
+        n,
+        shape,
+        contiguous_strides(shape),
+        dim,
+        math.prod(shape[dim + 1 :]),
+        start,
+        start + 1,
+        1,
+        256,
+    )
+    grid = (triton.cdiv(n, 256), 1, 1)
+    key = (device, dtype, constants)
+    launch = _CODE.get(key)
+
+    def compute(grad, out):
+        nonlocal launch
+        if launch is None:
+            compiled = stripe_kernel[grid](grad, out, *constants)
+            launch = compiled[grid]
+            _CODE[key] = launch
+            _CODE.move_to_end(key)
+            while len(_CODE) > _MAX_CACHED_SELECT_PLANS:
+                _CODE.popitem(last=False)
+        else:
+            launch(grad, out, *constants)
+
+    def backward(grad):
+        if not grad.is_contiguous() or grad.data_ptr() & 15:
+            with torch_device_fn.device(device):
+                return stripe(grad, srcshape, dim, start, start + 1, 1, True)
+        out = torch.empty_like(grad, memory_format=torch.contiguous_format)
+        if n:
+            if torch_device_fn.current_device() == device.index:
+                compute(grad, out)
+            else:
+                with torch_device_fn.device(device):
+                    compute(grad, out)
+        selected = torch.as_strided(
+            grad, srcshape, view_strides, grad.storage_offset() + view_offset
+        )
+        return out, selected
+
+    return backward
+
+
+def _select_forward(inp, src, dim, index):
+    if not -inp.ndim <= dim < inp.ndim:
+        raise IndexError("dimension out of range")
+    dim %= inp.ndim
+    if not -inp.shape[dim] <= index < inp.shape[dim]:
+        raise IndexError("select index out of range")
+    index %= inp.shape[dim]
+    expected = list(inp.shape)
+    expected.pop(dim)
+    if tuple(src.shape) != tuple(expected):
+        raise RuntimeError("source shape does not match selection")
+    return stripe_forward(inp, src, dim, index, index + 1, 1, True)
+
+
+def _select_forward_hook(ctx, inp, src, dim, index):
+    result = _select_forward(inp, src, dim, index)
+    ctx.prepared = _make_select_backward(inp, src, dim, index)
+    return result
+
+
+def _select_backward_hook(ctx, grad):
+    if torch.is_grad_enabled():
+        return _once_backward(ctx, grad)
+    dx, ds = ctx.prepared(grad)
+    return dx, ds, None, None
+
+
+class IndexBackwardFunction(torch.autograd.Function):
+    forward = staticmethod(_select_forward_hook)
+    backward = staticmethod(_select_backward_hook)
+
+
+def _once_backward(ctx, grad):
+    return _select_backward_hook(ctx, grad)
+
+
+_once_backward = torch.autograd.function.once_differentiable(  # allow-torch-compute
+    _once_backward
+)
+
+
+def select_scatter(inp, src, dim, index):
+    logger.debug("GEMS_ENFLAME_GCU400 SELECT_SCATTER")
+    if torch.is_grad_enabled() and (inp.requires_grad or src.requires_grad):
+        return IndexBackwardFunction.apply(inp, src, dim, index)
+    return _select_forward(inp, src, dim, index)
+
+
+__all__ = ["select_scatter", "select_scatter_backward"]

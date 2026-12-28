@@ -283,7 +283,7 @@ def _foreach_max(self: Sequence[torch.Tensor]) -> List[torch.Tensor]:
     specified for input.numel() == 0"), so an empty entry is refused rather than
     silently yielding ``-inf``.
     """
-    logger.debug("GEMS_ENFLAME _FOREACH_MAX")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_MAX")
     tensors = check_tensor_list(self)
     # One ``numel()`` pass feeds both the emptiness check and the metadata; the
     # list is walked several times below and every pass costs microseconds on a
@@ -381,6 +381,7 @@ def _norm_stage1_kernel(
     OUT_DT: tl.constexpr,
     G: tl.constexpr,
     BLOCK: tl.constexpr,
+    I32: tl.constexpr,
 ):
     """Partial power sum / extremum per ``(tensor, chunk)``.
 
@@ -397,6 +398,8 @@ def _norm_stage1_kernel(
     g = tl.program_id(1)
     in_ptr = tl.load(meta_ptr + t).to(tl.pointer_type(IN_DT))
     n_elements = tl.load(meta_ptr + tl.num_programs(0) + t)
+    if I32:
+        n_elements = n_elements.to(tl.int32)
 
     n_blocks = tl.cdiv(n_elements, BLOCK)
     per_chunk = tl.cdiv(n_blocks, G)
@@ -508,6 +511,9 @@ _NORM_SINGLE_LAUNCH_BLOCK = 16384
 # single-launch path (+15.5us).
 _NORM_SINGLE_LAUNCH_MAX_NUMEL = 1 << 16
 
+_NORM_STAGE1_BLOCK = 4096
+_NORM_STAGE1_BLOCK_FP32 = 8192
+
 # The C++ grouping helper torch's own foreach decompositions use.  It returns
 # ``{key: [[tensors], [indices]]}`` in one pass, and on a list of sixteen it
 # costs 1.7us against 3.7us for the Python ``setdefault`` loop it replaces.
@@ -533,12 +539,16 @@ def _norm_group(
     """
     nt = len(work)
     max_numel = max(numels)
+    stage1_block = (
+        _NORM_STAGE1_BLOCK_FP32 if in_dtype == torch.float32 else _NORM_STAGE1_BLOCK
+    )
     if max_numel <= _NORM_SINGLE_LAUNCH_MAX_NUMEL:
         g = 1
     else:
-        g = _reduction_chunks(nt, max_numel, device, 1024)
+        g = _reduction_chunks(nt, max_numel, device, stage1_block)
     meta = _device_meta([w.data_ptr() for w in work] + numels, device)
     in_dt = tl_dtype(in_dtype)
+    i32 = max_numel < (1 << 31)
     if g == 1:
         # ``G == 1`` makes the chunk the whole tensor, and stage one then stores
         # straight to ``out_ptr``: the partial pointer is never dereferenced, so
@@ -555,12 +565,12 @@ def _norm_group(
         # kernel even though the output dtype may be fp16/bf16.
         partial = torch.empty(nt * g, dtype=torch.float32, device=device)
         out = torch.empty(nt, dtype=in_dtype, device=device)
-        block = 1024
+        block = stage1_block
     _launch(
         _norm_stage1_kernel,
         (nt, g),
-        (ord_key, root, inf_mode, in_dt, in_dt, g, block),
-        (meta, partial, out, ord_key, root, inf_mode, in_dt, in_dt, g, block),
+        (ord_key, root, inf_mode, in_dt, in_dt, g, block, i32),
+        (meta, partial, out, ord_key, root, inf_mode, in_dt, in_dt, g, block, i32),
         (meta, partial, out),
         device,
     )
@@ -656,7 +666,7 @@ def _foreach_norm(
     nonzero elements, ``inf`` returns ``max(|x|)`` and ``-inf`` returns
     ``min(|x|)``. Finite orders go through the power sum.
     """
-    logger.debug("GEMS_ENFLAME _FOREACH_NORM")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_NORM")
     tensors = check_tensor_list(self)
     sums = _pow_sum_list(tensors, ord, dtype)
     return _finish_list(sums, float(ord))
@@ -762,7 +772,7 @@ def _foreach_zero_(self: Sequence[torch.Tensor]) -> None:
     The schema returns ``()``; handing the list back would make the dispatcher
     reject the kernel.
     """
-    logger.debug("GEMS_ENFLAME _FOREACH_ZERO_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_ZERO_")
     tensors = check_tensor_list(self)
     _zero_list(tensors)
     return None
@@ -774,7 +784,7 @@ def _foreach_zero(self: Sequence[torch.Tensor]) -> List[torch.Tensor]:
     The schema is ``(Tensor[] self) -> Tensor[] self_out``: PyTorch zeroes the
     inputs and returns them, so this is not a fresh allocation.
     """
-    logger.debug("GEMS_ENFLAME _FOREACH_ZERO")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_ZERO")
     tensors = check_tensor_list(self)
     _zero_list(tensors)
     return tensors

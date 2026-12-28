@@ -23,6 +23,7 @@ import triton.language as tl
 from flag_gems.ops.contiguous import contiguous
 from flag_gems.ops.copy import copy_
 from flag_gems.ops.sum import sum_dim
+from flag_gems.ops.trilinear import TrilinearFunction
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils.shape_utils import broadcast_shapes
 
@@ -121,6 +122,20 @@ def _trilinear(i1, i2, i3, expand1, expand2, expand3, sumdim, unroll_dim=1):
         raise TypeError("_trilinear expects three tensor inputs")
     if not (i1.device == i2.device == i3.device):
         raise RuntimeError("All tensors must be on the same device")
+    if torch.is_grad_enabled() and (
+        i1.requires_grad or i2.requires_grad or i3.requires_grad
+    ):
+        return TrilinearFunction.apply(
+            i1,
+            i2,
+            i3,
+            expand1,
+            expand2,
+            expand3,
+            sumdim,
+            unroll_dim,
+            _trilinear_compute,
+        )
     return _trilinear_compute(i1, i2, i3, expand1, expand2, expand3, sumdim)
 
 

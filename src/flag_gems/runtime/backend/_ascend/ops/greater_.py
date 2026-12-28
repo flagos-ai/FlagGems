@@ -23,12 +23,15 @@ many programs the runtime actually schedules; the grid is capped by the
 device's vector-core count queried at runtime.
 """
 
+import logging
 import math
 import struct
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAXRANK = 8
 _F64_MAG = 0x7FFFFFFFFFFFFFFF
@@ -668,7 +671,7 @@ def _launch_flat(jitfn, key, grid, block, a, b, n, *extra):
                     md = None
                 else:
                     md = k.launch_metadata((g0, 1, 1), stream, a, b, n, block, *extra)
-                k.greater_(
+                k.run(
                     g0,
                     1,
                     1,
@@ -716,6 +719,7 @@ def greater_(self, other, *args, **kwargs):
     # ---- fast path: equal shape + equal dtype + both contiguous ----
     # No broadcasting, no stride math, no merge loop; the kernel takes only
     # (a_ptr, b_ptr, n) as runtime arguments.
+    logger.debug("GEMS_ASCEND GREATER_")
     if (
         isinstance(self, torch.Tensor)
         and isinstance(other, torch.Tensor)

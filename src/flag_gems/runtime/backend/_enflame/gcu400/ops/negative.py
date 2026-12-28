@@ -26,7 +26,7 @@ __all__ = ["negative", "negative_", "negative_out"]
 
 
 def negative_out(x: torch.Tensor, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME NEGATIVE_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 NEGATIVE_OUT")
     if (
         x.dtype == out.dtype
         and x.is_contiguous()

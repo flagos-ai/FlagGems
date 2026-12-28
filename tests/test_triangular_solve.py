@@ -448,6 +448,10 @@ def test_triangular_solve_out_rejected_dtype(dtype):
 def test_triangular_solve_rejected_float64():
     B = torch.empty(0, 2, dtype=torch.float64, device=flag_gems.device)
     A = torch.empty(0, 0, dtype=torch.float64, device=flag_gems.device)
+    if B.dtype != torch.float64:
+        # Some backends without fp64 codegen silently allocate float64 as
+        # float32, so no fp64 input can reach the operator to be rejected.
+        pytest.skip("backend maps float64 tensors to another dtype")
     with pytest.raises((RuntimeError, TypeError, NotImplementedError)):
         _functional(B, A, (True, False, False))
 

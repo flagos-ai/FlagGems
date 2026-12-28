@@ -151,8 +151,8 @@ def _launch(x, out, scale):
 
 
 def special_round(A, *, decimals=0):
-    logger.debug("GEMS_ENFLAME SPECIAL_ROUND")
-    logger.debug("GEMS_ENFLAME SPECIAL_ROUND_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_ROUND")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_ROUND_OUT")
     scale = float(10**decimals)
     out = torch.empty_like(A)
     return _launch(A, out, scale)

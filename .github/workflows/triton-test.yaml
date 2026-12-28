@@ -21,6 +21,8 @@ permissions:
 # Runs in a container on a pod runner (one GPU), the same way as the
 # hygon-bw1000-* runners in backend-test.yaml. The runner label, image and
 # docker options come from the "nvidia-a100" entry in .github/backends.json.
+# The runner is chosen from that entry's "runs_on_pool" (nvidia-a100-0/-1);
+# runs are spread in proportion to each label's runner count (8 and 3).
 # That entry has "enabled": false because it is not a vendor/* backend-tests
 # target; it only holds the container configuration.
 on:
@@ -65,19 +67,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          sparse-checkout: .github/backends.json
+          sparse-checkout: |
+            .github/backends.json
+            .github/actions/resolve-nvidia-a100
           sparse-checkout-cone-mode: false
       - id: resolve
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        uses: ./.github/actions/resolve-nvidia-a100
         with:
-          script: |
-            const fs = require('fs');
-            const backends = JSON.parse(fs.readFileSync('.github/backends.json', 'utf8'));
-            const b = backends.find(x => x.backend === 'nvidia-a100');
-            if (!b?.container) core.setFailed('nvidia-a100 container entry missing in .github/backends.json');
-            core.setOutput('runs_on', b.container.runs_on_default);
-            core.setOutput('container_image', b.container.image);
-            core.setOutput('container_options', b.container.options);
+          shard_index: ${{ inputs.shard_index }}
 
   test:
     needs: resolve
@@ -92,6 +89,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         continue-on-error: true
+        timeout-minutes: 20
       - uses: flagos-ai/FlagOps/actions/checkout-retry@main
 
       - shell: bash

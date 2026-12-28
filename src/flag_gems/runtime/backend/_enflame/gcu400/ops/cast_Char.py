@@ -168,7 +168,7 @@ def _cast_char_flat_launch(x, out, n):
 
 
 def cast_Char(self, non_blocking=False):
-    logger.debug("GEMS_ENFLAME CAST_CHAR")
+    logger.debug("GEMS_ENFLAME_GCU400 CAST_CHAR")
     if self.dtype == torch.int8:
         return self
     if self.is_complex() and self.device.type == "gcu":

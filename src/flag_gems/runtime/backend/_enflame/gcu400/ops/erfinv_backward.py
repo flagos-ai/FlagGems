@@ -35,6 +35,7 @@ and clamps nothing.
 
 import logging
 import math
+import sys
 
 import torch
 import triton
@@ -49,16 +50,20 @@ logger = logging.getLogger(__name__)
 # d/dx erfinv(x) = sqrt(pi)/2 * exp(erfinv(x)^2).
 _SQRTPI_OVER_2 = math.sqrt(math.pi) / 2.0
 
-_SMALL_NUMEL = 4096
-_SMALL_BLOCK = 256
-_LARGE_BLOCK = 1024
-_NUM_WARPS = 4
+# Resident CTA count aligned with the SIP count on GCU400.
+_FP32_CTAS = 48
+_FP32_BLOCK = 32768
+_FP32_WARPS = 1
+_LOWP_CTAS = 24
+_LOWP_BLOCK = 4096
+_LOWP_WARPS = 4
 
-# GCU400 hardware limit on grid.x; the flat launch is clamped to it.
-_MAX_GRID_X = 65535
+# Compiled launch metadata keyed by argument shapes; tensors and scalars are
+# still passed fresh on every call.
+_LAUNCHERS = {}
 
 
-@libentry()
+@libentry(cache_binding=True)
 @triton.jit(do_not_specialize=["n_elements"])
 def _erfinv_backward_kernel(
     grad_output_ptr,
@@ -88,47 +93,59 @@ def _erfinv_backward_kernel(
         xf = x.to(tl.float32)
         gf = grad.to(tl.float32)
 
-        # Step 1: y = erfinv(x). ATen recomputes erfinv inside the backward graph;
-        # libdevice.erfinv matches its `erfinv_kernel` for fp16/bf16/fp32 inputs.
-        y = libdevice.erfinv(xf)
-        if LOWP == 1:
-            y = y.to(tl.float16).to(tl.float32)
-        elif LOWP == 2:
-            y = y.to(tl.bfloat16).to(tl.float32)
-
-        # Step 2: squared = y.pow(2)
-        squared = y * y
-        if LOWP == 1:
-            squared = squared.to(tl.float16).to(tl.float32)
-        elif LOWP == 2:
-            squared = squared.to(tl.bfloat16).to(tl.float32)
-
-        # Step 3: exponential = exp(squared).
         if LOWP == 0:
+            y = libdevice.erfinv(xf)
+            squared = y * y
             # libdevice.exp is bit-exact with ATen's expf on fp32.
             exponential = libdevice.exp(squared)
+            tmp = C * exponential
+            out = tmp * gf
+        elif LOWP == 1:
+            y = libdevice.erfinv(xf)
+            yh = y.to(tl.float16)
+            squared = yh * yh
+            # ex2.approx.f32 has ~2 ULP of error, which the storage-dtype
+            # rounding of this step absorbs for fp16 inputs.
+            exponential = tl.math.exp2(squared.to(tl.float32) * 1.4426950408889634).to(
+                tl.float16
+            )
+            tmp = (C * exponential.to(tl.float32)).to(tl.float16)
+            out = tmp * grad
         else:
-            # ex2.approx.f32 has ~2 ULP of error, which the storage-dtype rounding
-            # of this very step absorbs for fp16/bf16 inputs.
-            exponential = tl.math.exp2(squared * 1.4426950408889634)
-        if LOWP == 1:
-            exponential = exponential.to(tl.float16).to(tl.float32)
-        elif LOWP == 2:
-            exponential = exponential.to(tl.bfloat16).to(tl.float32)
-
-        # Step 4: tmp = sqrt(pi)/2 * exponential  (scalar mul, rounded)
-        tmp = C * exponential
-        if LOWP == 1:
-            tmp = tmp.to(tl.float16).to(tl.float32)
-        elif LOWP == 2:
-            tmp = tmp.to(tl.bfloat16).to(tl.float32)
-
-        # Step 5: grad_input = tmp * grad_output  (binary mul, rounded)
-        out = tmp * gf
-        if LOWP == 1:
-            out = out.to(tl.float16)
-        elif LOWP == 2:
-            out = out.to(tl.bfloat16)
+            # Two-branch polynomial erfinv, bit-exact over the whole bf16 domain
+            # and cheaper than the vector extern call on GCU400.
+            abx = tl.math.abs(xf)
+            is_center = abx <= 0.85
+            u = 0.5 * (1.0 - abx)
+            z = -tl.math.log(u)
+            v = tl.math.sqrt(z) - 1.6
+            w = 7.645191756e-05
+            w = w * v - 8.727375877e-04
+            w = w * v + 4.518085617e-03
+            w = w * v - 1.479333944e-02
+            w = w * v + 3.740890474e-02
+            w = w * v - 8.644987914e-02
+            w = w * v + 1.207493122e0
+            w = w * v + 1.006524121e0
+            y = tl.where(xf < 0.0, -w, w)
+            q = 0.5 * xf
+            t = q * q
+            p = 4.296451014e4
+            p = p * t - 1.876153977e4
+            p = p * t + 3.715949402e3
+            p = p * t - 3.111872501e2
+            p = p * t + 2.805659723e1
+            p = p * t + 3.683845979e0
+            p = p * t + 1.859579801e0
+            p = p * t + 1.772448984e0
+            y = tl.where(is_center, q * p, y)
+            yh = y.to(tl.bfloat16)
+            squared = yh * yh
+            exponential = tl.math.exp2(squared.to(tl.float32) * 1.4426950408889634).to(
+                tl.bfloat16
+            )
+            tmp = (C * exponential.to(tl.float32)).to(tl.bfloat16)
+            out = tmp * grad
 
         tl.store(grad_input_ptr + offsets, out, mask=mask)
 
@@ -151,7 +168,7 @@ def erfinv_backward(grad_output: torch.Tensor, x: torch.Tensor):
     Returns:
         Gradient w.r.t. the input, with the same dtype as ``x``.
     """
-    logger.debug("GEMS_ENFLAME ERFINV_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ERFINV_BACKWARD")
     if grad_output.numel() == 0:
         return torch.empty(grad_output.shape, dtype=x.dtype, device=x.device)
 
@@ -159,23 +176,57 @@ def erfinv_backward(grad_output: torch.Tensor, x: torch.Tensor):
     x_contig = x.contiguous()
     # The gradient keeps the forward input's dtype: ATen's formula rounds every
     # intermediate to that storage dtype.
-    grad_input = torch.empty(
-        grad_contig.shape, dtype=x.dtype, device=grad_contig.device
-    )
+    grad_input = torch.empty_like(grad_contig, dtype=x.dtype)
     n_elements = grad_contig.numel()
-    block = _SMALL_BLOCK if n_elements <= _SMALL_NUMEL else _LARGE_BLOCK
-    # 1024 * 65535 elements is the largest single-wave launch; beyond that the
-    # kernel strides so grid.x never exceeds the GCU400 cap.
-    grid = (min(triton.cdiv(n_elements, block), _MAX_GRID_X),)
+    lowp = _lowp_code(x.dtype)
+    if lowp == 0:
+        block, ctas, warps = _FP32_BLOCK, _FP32_CTAS, _FP32_WARPS
+    else:
+        block, ctas, warps = _LOWP_BLOCK, _LOWP_CTAS, _LOWP_WARPS
+    # Small tensors would leave most CTAs idle at the large-shape block size;
+    # shrink the block so the work spreads across the resident CTA count.
+    small_block = triton.next_power_of_2(triton.cdiv(n_elements, ctas))
+    if small_block < block:
+        block = max(small_block, 128)
+    grid = (min(triton.cdiv(n_elements, block), ctas),)
+    aligned = (
+        grad_contig.data_ptr() % 16 == 0,
+        x_contig.data_ptr() % 16 == 0,
+        grad_input.data_ptr() % 16 == 0,
+    )
+    key = (x.dtype, block, lowp, grid[0], warps, aligned)
+    launch = _LAUNCHERS.get(key)
     with torch_device_fn.device(grad_output.device):
-        _erfinv_backward_kernel[grid](
+        if launch is None:
+            resolved = _erfinv_backward_kernel.fn[(grid[0], 1, 1)](
+                grad_contig,
+                x_contig,
+                grad_input,
+                n_elements,
+                _SQRTPI_OVER_2,
+                block,
+                lowp,
+                num_warps=warps,
+            )
+            launch = resolved[(grid[0], 1, 1)]
+            if len(_LAUNCHERS) >= 256:
+                _LAUNCHERS.pop(next(iter(_LAUNCHERS)))
+            _LAUNCHERS[key] = launch
+        launch(
             grad_contig,
             x_contig,
             grad_input,
             n_elements,
-            C=_SQRTPI_OVER_2,
-            BLOCK=block,
-            LOWP=_lowp_code(x.dtype),
-            num_warps=_NUM_WARPS,
+            _SQRTPI_OVER_2,
+            block,
+            lowp,
         )
     return grad_input
+
+
+# The shared ErfinvFunction.autograd bridge resolves erfinv_backward from its
+# own module globals, so bind this backend kernel there.
+_shared_module = sys.modules.get("flag_gems.ops.erfinv_backward")
+_this_module = sys.modules.get(__name__)
+if _shared_module is not None and _shared_module is not _this_module:
+    _shared_module.erfinv_backward = erfinv_backward

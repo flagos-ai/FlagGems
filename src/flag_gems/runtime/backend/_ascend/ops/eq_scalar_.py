@@ -37,18 +37,24 @@ Per-tile body:
     stores express directly).
 """
 
+import logging
+
 import torch
-import torch_npu  # noqa: F401
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
 
+logger = logging.getLogger(__name__)
 
-@triton.jit
+
+@triton.jit(do_not_specialize=["B"])
 def _eq_scalar_inplace(A, B, N, BLOCK: tl.constexpr, LOOPED: tl.constexpr):
     pid = tl.program_id(0)
     et = A.dtype.element_ty
-    b = B.to(et)
+    if et.is_floating():
+        b = tl.full((), B, tl.float32).to(et)
+    else:
+        b = tl.full((), B, et)
     if LOOPED:
         ntile = N // BLOCK
         npg = tl.num_programs(0)
@@ -89,6 +95,7 @@ def _num_vectorcore(dev):
 
 
 def eq_scalar_(A, B):
+    logger.debug("GEMS_ASCEND EQ_SCALAR_")
     n = A.numel()
     if n == 0:
         return A

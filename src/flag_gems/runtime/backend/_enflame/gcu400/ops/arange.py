@@ -69,7 +69,7 @@ def arange_start(
     start, end, step=1, *, dtype=None, layout=None, device=None, pin_memory=None
 ):
     if _LOG_DEBUG:
-        logger.debug("GEMS_ENFLAME ARANGE")
+        logger.debug("GEMS_ENFLAME_GCU400 ARANGE")
 
     # ATen infers int64 only when every bound is integral; a float start/end/step
     # selects the default floating dtype. Mirroring that avoids truncating a
@@ -172,7 +172,7 @@ def arange_start(
 
 
 def arange(end, *, dtype=None, layout=None, device=None, pin_memory=None):
-    logger.debug("GEMS_ENFLAME ARANGE")
+    logger.debug("GEMS_ENFLAME_GCU400 ARANGE")
     return arange_start(
         0, end, 1, dtype=dtype, layout=layout, device=device, pin_memory=pin_memory
     )

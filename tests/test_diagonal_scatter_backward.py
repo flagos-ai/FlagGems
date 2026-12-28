@@ -52,6 +52,11 @@ def _diagonal_scatter_backward_reference(grad_output, src, offset, dim1, dim2):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_diagonal_scatter_backward(shape, offset, dim1, dim2, dtype):
     """Gradients of ``diagonal_scatter`` w.r.t. ``self`` and ``src``."""
+    if flag_gems.vendor_name == "enflame" and len(shape) > 8 and not utils.TO_CPU:
+        pytest.skip(
+            "enflame: device-side reference upcast of a rank-10 tensor aborts "
+            "in torch_gcu transfer; the kernel is verified with --ref cpu"
+        )
     grad_output = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     diag = torch.diagonal(grad_output, offset, dim1, dim2)
     src = torch.randn(diag.shape, dtype=dtype, device=flag_gems.device)

@@ -3026,6 +3026,7 @@ class Conv2d(torch.autograd.Function):
 
 
 def conv2d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
+    logger.debug("GEMS_MTHREADS CONV2D")
     if isinstance(padding, str):
         mode = padding.lower()
         if mode == "valid":

@@ -40,16 +40,14 @@ Dispatch by size:
                     (mid vs huge, i.e. L2-resident vs not) and element width
 """
 
+import logging
+
 import torch
-
-try:  # documented Ascend import order: torch, torch_npu, then triton
-    import torch_npu  # noqa: F401
-except Exception:  # pragma: no cover
-    torch_npu = None
-
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK_32 = 4096
 _BLOCK_16 = 8192
@@ -130,6 +128,7 @@ def _signbit_small(a_ptr, o_ptr, n, BS: tl.constexpr, WIDTH: tl.constexpr):
 
 
 def signbit_out(A, *, out=None):
+    logger.debug("GEMS_ASCEND SIGNBIT_OUT")
     if out is None:
         out = torch.empty_like(A, dtype=torch.bool)
     n = A.numel()

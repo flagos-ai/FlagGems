@@ -156,7 +156,7 @@ def linalg_tensorsolve(self, other, dims=None):
     # ``aten::linalg_tensorsolve(Tensor self, Tensor other, int[]? dims=None)``
     # defaults ``dims``, so it defaults here too; otherwise the public
     # ``torch.linalg.tensorsolve(A, B)`` call cannot bind.
-    logger.debug("GEMS_ENFLAME LINALG_TENSORSOLVE")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_TENSORSOLVE")
     A = self
     B = other
     a = A.dim()

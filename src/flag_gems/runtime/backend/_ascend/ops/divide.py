@@ -26,6 +26,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.true_divide import true_divide as _generic_true_divide
+
 logger = logging.getLogger(__name__)
 
 _BLOCK_MAX = 2048
@@ -520,6 +522,10 @@ def run(self, other):
     logger.debug("GEMS DIVIDE")
     a = self
     b = other
+    if not isinstance(a, torch.Tensor) or not isinstance(b, torch.Tensor):
+        # Scalar operand: use the generic pointwise path so ATen's weak
+        # scalar promotion rules and INT_TO_FLOAT behavior match exactly.
+        return _generic_true_divide(a, b)
     if a.requires_grad or b.requires_grad:
         return _DivideFunction.apply(a, b)
     return _divide(a, b)
