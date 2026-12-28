@@ -23,24 +23,6 @@ from flag_gems.ops.copy import copy_
 logger = logging.getLogger(__name__)
 
 
-def _resolved(input: torch.Tensor) -> torch.Tensor:
-    """Return a tensor whose stored values equal ``input``'s logical values.
-
-    A tensor carrying the conjugate bit stores ``conj(logical)``, and
-    ``_conj_physical`` conjugates the *logical* value, so the bit has to be
-    materialized before the kernel reads raw storage. FlagGems' own ``copy_``
-    already resolves the bit while copying, so this needs no native
-    ``resolve_conj``.
-    """
-    if not input.is_conj():
-        return input
-
-    resolved = torch.empty_like(input)
-    if resolved.numel() != 0:
-        copy_(resolved, input)
-    return resolved
-
-
 def _materialize(input: torch.Tensor) -> torch.Tensor:
     """Copy ``input`` into a fresh tensor with the layout ATen would produce.
 
@@ -59,7 +41,11 @@ def _materialize(input: torch.Tensor) -> torch.Tensor:
 
 def _conj_physical(input: torch.Tensor) -> torch.Tensor:
     logger.debug("GEMS _CONJ_PHYSICAL")
-    input = _resolved(input)
+    if input.is_conj():
+        # A conj-bit tensor already stores conj(logical(input)); toggling the
+        # bit off gives a plain view of the desired result without resolving
+        # and conjugating twice (and avoids aten::_copy_from on conj-bit views).
+        return _materialize(input.conj())
 
     if not input.is_complex():
         # Unlike the public `conj_physical`, which may return `input` itself,
@@ -95,7 +81,10 @@ def _conj_physical_out(input: torch.Tensor, *, out: torch.Tensor) -> torch.Tenso
     if tuple(out.shape) != tuple(input.shape):
         out.resize_(input.shape)
 
-    input = _resolved(input)
+    if input.is_conj():
+        if out.numel() != 0:
+            copy_(out, input.conj())
+        return out
 
     if not input.is_complex():
         if out.numel() != 0:
