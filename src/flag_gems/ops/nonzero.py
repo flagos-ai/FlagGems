@@ -81,8 +81,12 @@ def nonzero(inp, *, as_tuple=False):
         )
     else:
         predicate = torch.empty(inp.shape, dtype=torch.bool, device=inp.device)
+        # Negation and conjugation cannot change the zero predicate. Clear
+        # the metadata before viewing complex storage as real/imaginary pairs.
+        if inp.is_neg():
+            inp = inp._neg_view()
         if inp.is_complex():
-            parts = torch.view_as_real(inp)
+            parts = torch.view_as_real(inp.conj() if inp.is_conj() else inp)
             copy_strided(parts.select(-1, 0), predicate)
             launch_index(parts.select(-1, 1), (), [], predicate, mode="or")
         else:

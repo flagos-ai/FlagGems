@@ -199,3 +199,103 @@ def test_masked_scatter_checked_source(size):
     utils.gems_assert_equal(dst.cpu(), base)
     flag_gems.masked_scatter_(dst, selected, values)
     utils.gems_assert_equal(dst.cpu(), base.masked_scatter(mask, source))
+
+
+@pytest.mark.masked_scatter
+@pytest.mark.masked_scatter_
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize(
+    "neg_input, neg_source", [(True, False), (False, True), (True, True)]
+)
+@pytest.mark.parametrize("length", [3, 7])
+def test_masked_scatter_negative_views(dtype, neg_input, neg_source, length):
+    data = torch.arange(1, 8, dtype=dtype)
+    values = torch.arange(length, dtype=dtype)
+    mask = torch.arange(7) % 3 == 0
+    expected = torch.masked_scatter(
+        -data if neg_input else data, mask, -values if neg_source else values
+    )
+    bits = -expected if neg_input else expected
+    device_mask = mask.to(flag_gems.device)
+    storage = values.to(flag_gems.device)
+    src = torch._neg_view(storage) if neg_source else storage
+
+    def check(functional, inplace):
+        base = data.to(flag_gems.device, copy=True)
+        x = torch._neg_view(base) if neg_input else base
+        out = functional(x, device_mask, src)
+        utils.gems_assert_equal(base.cpu(), data)
+        result = inplace(x, device_mask, src)
+        assert result is x and result.is_neg() == neg_input
+        for actual, ref in [(out, expected), (result, expected), (base, bits)]:
+            if flag_gems.vendor_name == "kunlunxin" and actual.is_neg():
+                # XPU to CPU can drop the lazy sign without applying it. Read
+                # the physical storage and apply the bit independently on CPU.
+                host = -torch._neg_view(actual).cpu()
+            else:
+                host = actual.cpu().resolve_neg()
+            utils.gems_assert_equal(host, ref)
+            utils.gems_assert_equal(torch.signbit(host), torch.signbit(ref))
+        utils.gems_assert_equal(storage.cpu(), values)
+
+    check(flag_gems.masked_scatter, flag_gems.masked_scatter_)
+    with _registered_dispatch("masked_scatter", "masked_scatter_"):
+        check(torch.masked_scatter, torch.Tensor.masked_scatter_)
+
+
+_ASCEND_ONLY = pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend-specific non-contiguous masked_scatter_ regression (Issue #11885)",
+)
+
+
+@pytest.mark.masked_scatter_
+@_ASCEND_ONLY
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("n", [7, 1025])
+@pytest.mark.parametrize(
+    "neg_input, neg_source", [(True, False), (False, True), (True, True)]
+)
+def test_masked_scatter_strided_negative_views(dtype, n, neg_input, neg_source):
+    original = (torch.arange(2 * n) % 17 + 1).to(dtype)
+    mask = torch.arange(n) % 3 == 0
+    values = torch.arange(int(mask.sum()), dtype=dtype)
+    values[1] = -0.0
+    expected = original.clone()
+    ref = expected[1::2]
+    if neg_input:
+        ref = torch._neg_view(ref)
+    ref.masked_scatter_(mask, -values if neg_source else values)
+
+    base = original.to(flag_gems.device)
+    view = base[1::2]
+    src = values.to(flag_gems.device)
+    if neg_input:
+        view = torch._neg_view(view)
+    if neg_source:
+        src = torch._neg_view(src)
+    result = flag_gems.masked_scatter_(view, mask.to(flag_gems.device), src)
+    assert result is view and result.is_neg() == neg_input
+    actual = base.cpu()
+    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_equal(torch.signbit(actual), torch.signbit(expected))
+
+
+@pytest.mark.masked_scatter
+@pytest.mark.masked_scatter_
+def test_masked_scatter_preserves_cpu_negative_dispatch():
+    data = torch.tensor([3.0, -5.0, 7.0])
+    mask = torch.tensor([False, True, True])
+    source = torch.tensor([0.0, 4.0])
+    expected = torch.masked_scatter(-data, mask, -source)
+    with _registered_dispatch("masked_scatter", "masked_scatter_"):
+        base = data.clone()
+        view = torch._neg_view(base)
+        values = torch._neg_view(source)
+        out = torch.masked_scatter(view, mask, values)
+        utils.gems_assert_equal(out, expected)
+        utils.gems_assert_equal(base, data)
+        assert view.masked_scatter_(mask, values) is view
+        assert view.is_neg()
+        utils.gems_assert_equal(base, -expected)
+        utils.gems_assert_equal(torch.signbit(base), torch.signbit(-expected))

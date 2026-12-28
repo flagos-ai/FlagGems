@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.resolve_neg import resolve_neg
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.indexing_kernels import copy_strided
@@ -245,6 +246,11 @@ def _run(out, mask, source):
 def masked_scatter(inp, mask, source):
     logger.debug("GEMS MASKED_SCATTER")
     shape = _validate(inp, mask, source)
+    # Direct calls bypass the dispatcher's Negative key. Triton reads storage.
+    if inp.is_neg():
+        inp = resolve_neg(inp)
+    if source.is_neg():
+        source = resolve_neg(source)
     out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
     # By shape alone this source can cover an all-true mask. Fuse the copy
     # into the out-of-place write. Keep broadcasts and tight sources checked.
@@ -268,10 +274,19 @@ def masked_scatter_(inp, mask, source):
         raise RuntimeError("masked_scatter_ cannot expand its destination")
     if torch._debug_has_internal_overlap(inp) == 1:
         raise RuntimeError("masked_scatter_ destination has internal overlap")
+    result = inp
+    if inp.is_neg():
+        # Update physical storage with the opposite source sign. Leave
+        # unselected lanes untouched and return the original logical alias.
+        inp = torch._neg_view(inp)
+        source = torch._neg_view(source)
+    if source.is_neg():
+        source = resolve_neg(source)
     if inp.is_contiguous():
-        return _run(inp, mask, source)
+        _run(inp, mask, source)
+        return result
     work = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
     copy_strided(inp, work)
     _run(work, mask, source)
     copy_strided(work, inp)
-    return inp
+    return result
