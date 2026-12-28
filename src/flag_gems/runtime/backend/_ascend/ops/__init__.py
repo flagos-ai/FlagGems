@@ -68,6 +68,7 @@ from .arange import arange, arange_start
 from .arccos import arccos
 from .arccos_ import arccos_
 from .arccosh_ import arccosh_
+from .arccosh_out import arccosh_out
 from .arcsin import arcsin
 from .arcsin_ import arcsin_
 from .arcsinh import arcsinh
@@ -760,6 +761,7 @@ __all__ = [
     "arccos",
     "arccos_",
     "arccosh_",
+    "arccosh_out",
     "arcsin",
     "arcsin_",
     "arcsinh",
