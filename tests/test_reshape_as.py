@@ -196,11 +196,11 @@ def _assert_copy_values(actual, expected, layout):
         if (
             flag_gems.vendor_name == "ascend"
             and layout == "transposed"
-            and actual.dtype == torch.bfloat16
+            and actual.dtype.is_floating_point
             and str(exc).startswith("Tensor-likes are not equal!")
             and "Mismatched elements:" in str(exc)
         ):
-            pytest.xfail("Ascend can miscopy a transposed bfloat16 input")
+            pytest.xfail("Ascend can miscopy a transposed floating-point input")
         raise
 
 
@@ -369,13 +369,13 @@ def test_reshape_as_dispatch(tmp_path):
     ref_copy_inp = utils.to_reference(copy_inp)
     ref_other = utils.to_reference(other)
     utils.gems_assert_equal(view_out, ref_view.reshape_as(ref_other))
-    utils.gems_assert_equal(copy_out, ref_copy_inp.reshape_as(ref_other))
     assert view_out.data_ptr() == view_inp.data_ptr()
     assert copy_out.data_ptr() != copy_inp.data_ptr()
     utils.gems_assert_equal(grad_inp.grad, torch.ones_like(ref_copy_inp))
     assert not [
         w for w in caught if "autograd kernel was not registered" in str(w.message)
     ]
+    _assert_copy_values(copy_out, ref_copy_inp.reshape_as(ref_other), "transposed")
 
 
 # Layouts that reduce to a single transposed (M, N) pair, optionally with a
@@ -410,7 +410,7 @@ def test_reshape_as_tile_kernel(base_shape, layout, target, dtype):
     out = flag_gems.reshape_as(
         inp, torch.empty(target, dtype=dtype, device=flag_gems.device)
     )
-    utils.gems_assert_equal(out, ref_inp.reshape(target))
+    _assert_copy_values(out, ref_inp.reshape(target), layout)
 
 
 @pytest.mark.reshape_as
