@@ -781,10 +781,14 @@ def _vnorm_backward_elementwise_kernel(
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
+    num_prog = tl.num_programs(0)
     if LARGE:
         pid = pid.to(tl.int64)
-    idx = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = idx < Total
+        total = Total.to(tl.int64)
+        nprog = num_prog.to(tl.int64)
+    else:
+        total = Total
+        nprog = num_prog
 
     inp_dtype = X.type.element_ty
     if inp_dtype == tl.float64:
@@ -792,38 +796,46 @@ def _vnorm_backward_elementwise_kernel(
     else:
         acc_dtype = tl.float32
 
-    x = tl.load(X + idx, mask=mask, other=0.0).to(acc_dtype)
+    num_tiles = (total + BLOCK - 1) // BLOCK
     if FULL:
-        y = tl.load(Y).to(acc_dtype)
-        g = tl.load(G).to(acc_dtype)
-    else:
-        row = idx // N
-        y = tl.load(Y + row, mask=mask, other=0.0).to(acc_dtype)
-        g = tl.load(G + row, mask=mask, other=0.0).to(acc_dtype)
+        y_s = tl.load(Y).to(acc_dtype)
+        g_s = tl.load(G).to(acc_dtype)
+    for tile in range(pid, num_tiles, nprog):
+        idx = tile * BLOCK + tl.arange(0, BLOCK)
+        mask = idx < total
 
-    if ORD_KIND == 0:
-        dx = tl.zeros([BLOCK], dtype=acc_dtype)
-    elif ORD_KIND == 3:
-        dx = g * _vnorm_sign(x)
-    elif ORD_KIND == 4:
-        # Scaling keeps the zero test in the fp32 accumulator domain; LLVM
-        # folds a direct compare through the fpext into an f16/bf16 select_cc
-        # that the GCU backend cannot select.
-        y_scaled = y * 2.0
-        dx = tl.where(y_scaled == 0, 0.0, g * x / y)
-    else:
-        zero = tl.zeros([BLOCK], dtype=acc_dtype)
-        expo = zero + (ord - 1.0)
-        y_tile = zero + y
-        value = (
-            g
-            * _vnorm_sign(x)
-            * tl_extra_shim.pow(tl.abs(x), expo)
-            * tl_extra_shim.pow(y_tile, zero + (1.0 - ord))
-        )
-        dx = tl.where(x == 0, 0.0, value)
+        x = tl.load(X + idx, mask=mask, other=0.0).to(acc_dtype)
+        if FULL:
+            y = y_s
+            g = g_s
+        else:
+            row = idx // N
+            y = tl.load(Y + row, mask=mask, other=0.0).to(acc_dtype)
+            g = tl.load(G + row, mask=mask, other=0.0).to(acc_dtype)
 
-    tl.store(DX + idx, dx.to(inp_dtype), mask=mask)
+        if ORD_KIND == 0:
+            dx = tl.zeros([BLOCK], dtype=acc_dtype)
+        elif ORD_KIND == 3:
+            dx = g * _vnorm_sign(x)
+        elif ORD_KIND == 4:
+            # Scaling keeps the zero test in the fp32 accumulator domain; LLVM
+            # folds a direct compare through the fpext into an f16/bf16 select_cc
+            # that the GCU backend cannot select.
+            y_scaled = y * 2.0
+            dx = tl.where(y_scaled == 0, 0.0, g * x / y)
+        else:
+            zero = tl.zeros([BLOCK], dtype=acc_dtype)
+            expo = zero + (ord - 1.0)
+            y_tile = zero + y
+            value = (
+                g
+                * _vnorm_sign(x)
+                * tl_extra_shim.pow(tl.abs(x), expo)
+                * tl_extra_shim.pow(y_tile, zero + (1.0 - ord))
+            )
+            dx = tl.where(x == 0, 0.0, value)
+
+        tl.store(DX + idx, dx.to(inp_dtype), mask=mask)
 
 
 @libentry(cache_binding=True)
@@ -931,8 +943,14 @@ def _launch_vector_norm_backward(grad_output, x, norm, ord, N, rows, inv_order):
                 BLOCK_N=block_n,
             )
         else:
-            block = 1024
-            grid = (triton.cdiv(total, block),)
+            if total > 65536:
+                block = 32768
+                grid = (min(triton.cdiv(total, block), MAX_GRID),)
+                num_warps = 2
+            else:
+                block = 1024
+                grid = (triton.cdiv(total, block),)
+                num_warps = 4
             _vnorm_backward_elementwise_kernel[grid](
                 x,
                 y_flat,
@@ -945,6 +963,7 @@ def _launch_vector_norm_backward(grad_output, x, norm, ord, N, rows, inv_order):
                 FULL=rows == 1,
                 LARGE=total > 2147483647,
                 BLOCK=block,
+                num_warps=num_warps,
             )
     return grad.permute(inv_order)
 
