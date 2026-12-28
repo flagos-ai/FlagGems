@@ -34,26 +34,18 @@ is therefore a grid-stride loop over tiles whose grid never exceeds the caps
 configured in ``_launch_*``.
 """
 
-import logging
-
 import torch
 import triton
 import triton.language as tl
-
-logger = logging.getLogger(__name__)
 
 # Base tier for the word/element streaming kernels: 8192 items per tile, at
 # most 48 resident CTAs, 4 warps (calibrated flat-copy sweet spot).
 _BASE_BLOCK = 8192
 _BASE_GRID = 48
-# Word-count tiers calibrated on gcu400 (2026-11-17 _reshape_copy interleaved
-# A/B): <= 16M int32 words -> 8192/48/w4, 16-32M -> 32768/48/w4,
-# >= 32M -> 65536/96/w8.
-_MID_WORDS = 16 * 1024 * 1024
-_MID_BLOCK = 32768
-_DEEP_WORDS = 32 * 1024 * 1024
+# Deep tier: 65536 int32 words per tile with 48 CTAs / 8 warps holds the DMA
+# bandwidth on multi-GiB copies.
+_DEEP_WORDS = 8 * 1024 * 1024
 _DEEP_BLOCK = 65536
-_DEEP_GRID = 96
 # Strided gather tile width.
 _STRIDED_BLOCK = 512
 # Tile offsets are computed in int32 inside the kernels, so the last masked
@@ -65,19 +57,26 @@ _MAX_OFFSET_ELEMS = 2**31 - 1 - _DEEP_BLOCK
 def _copy_kernel(
     src_ptr, dst_ptr, n_elements, BLOCK_SIZE: tl.constexpr, GRID_SIZE: tl.constexpr
 ):
-    """Flat grid-stride copy.
+    """Flat grid-stride copy with an unmasked full-tile fast path.
 
     Serving both the int32-word plan (same-dtype bit copy, 4 bytes per lane)
     and the element-wise fallback (any dtype pair, implicit conversion on
-    store), the grid is capped and each program strides over its tiles.
+    store). The hot loop carries no per-element predicate; only a sub-block
+    remainder takes the masked tail, owned by a single program.
     """
     pid = tl.program_id(axis=0)
-    num_tiles = tl.cdiv(n_elements, BLOCK_SIZE)
-    for tile_id in tl.range(pid, num_tiles, GRID_SIZE):
+    n_full = (n_elements // BLOCK_SIZE) * BLOCK_SIZE
+    num_full_tiles = n_full // BLOCK_SIZE
+    for tile_id in tl.range(pid, num_full_tiles, GRID_SIZE):
         offsets = tile_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        mask = offsets < n_elements
-        vals = tl.load(src_ptr + offsets, mask=mask, other=0)
-        tl.store(dst_ptr + offsets, vals, mask=mask)
+        vals = tl.load(src_ptr + offsets)
+        tl.store(dst_ptr + offsets, vals)
+    if n_full < n_elements:
+        if pid == num_full_tiles % GRID_SIZE:
+            offsets = n_full + tl.arange(0, BLOCK_SIZE)
+            mask = offsets < n_elements
+            vals = tl.load(src_ptr + offsets, mask=mask, other=0)
+            tl.store(dst_ptr + offsets, vals, mask=mask)
 
 
 @triton.jit
@@ -160,18 +159,16 @@ def _flat_copy(src, dst):
     n_words = _word_plan(src, dst)
     if n_words is not None:
         if n_words >= _DEEP_WORDS:
-            block, grid_cap, num_warps = _DEEP_BLOCK, _DEEP_GRID, 8
-        elif n_words >= _MID_WORDS:
-            block, grid_cap, num_warps = _MID_BLOCK, _BASE_GRID, 4
+            block, num_warps = _DEEP_BLOCK, 8
         else:
-            block, grid_cap, num_warps = _BASE_BLOCK, _BASE_GRID, 4
-        grid = (min(grid_cap, triton.cdiv(n_words, block)),)
+            block, num_warps = _BASE_BLOCK, 4
+        grid = (min(_BASE_GRID, triton.cdiv(n_words, block)),)
         _copy_kernel[grid](
             src.reshape(-1).view(torch.int32),
             dst.reshape(-1).view(torch.int32),
             n_words,
             BLOCK_SIZE=block,
-            GRID_SIZE=grid_cap,
+            GRID_SIZE=_BASE_GRID,
             num_warps=num_warps,
         )
         return
@@ -208,7 +205,6 @@ def _make_dual_copy(
     Returns:
         torch.Tensor: A tensor with the same shape and values as ``primal``.
     """
-    logger.debug("GEMS_ENFLAME MAKE_DUAL_COPY")
     out = torch.empty_like(primal)
     n = primal.numel()
     if n == 0:
@@ -238,7 +234,6 @@ def _make_dual_copy_out(
     Returns:
         torch.Tensor: ``out``, holding the values of ``primal``.
     """
-    logger.debug("GEMS_ENFLAME MAKE_DUAL_COPY_OUT")
     n = primal.numel()
     if n == 0:
         return out

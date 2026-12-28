@@ -518,7 +518,7 @@ def searchsorted(
     side=None,
     sorter=None,
 ):
-    logger.debug("GEMS_ENFLAME SEARCHSORTED")
+    logger.debug("GEMS_ENFLAME_GCU400 SEARCHSORTED")
     return _searchsorted_impl(
         sorted_sequence,
         self,
@@ -539,7 +539,7 @@ def searchsorted_out(
     sorter=None,
     out,
 ):
-    logger.debug("GEMS_ENFLAME SEARCHSORTED_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SEARCHSORTED_OUT")
     return _searchsorted_impl(
         sorted_sequence,
         self,
@@ -573,7 +573,7 @@ def searchsorted_scalar(
     side=None,
     sorter=None,
 ):
-    logger.debug("GEMS_ENFLAME SEARCHSORTED_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 SEARCHSORTED_SCALAR")
     return _searchsorted_scalar_impl(
         sorted_sequence,
         self,
@@ -594,7 +594,7 @@ def searchsorted_scalar_out(
     sorter=None,
     out,
 ):
-    logger.debug("GEMS_ENFLAME SEARCHSORTED_SCALAR_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SEARCHSORTED_SCALAR_OUT")
     return _searchsorted_scalar_impl(
         sorted_sequence,
         self,

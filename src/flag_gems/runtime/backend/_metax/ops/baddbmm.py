@@ -22,6 +22,7 @@ from _metax.ops.addmm import (
 )
 
 from flag_gems import runtime
+from flag_gems.ops.baddbmm import compute_bias_grad
 from flag_gems.ops.mul import mul
 from flag_gems.utils import get_device_properties, libentry, libtuner
 
@@ -439,18 +440,6 @@ class BaddbmmFunction(torch.autograd.Function):
         return grad_bias, grad_A, grad_B, None, None
 
 
-def compute_bias_grad(d_output, beta, bias):
-    grad_bias = mul(d_output, beta)
-    if grad_bias.shape != bias.shape:
-        # Sum over broadcasted dimensions
-        while grad_bias.dim() > bias.dim():
-            grad_bias = grad_bias.sum(dim=0)
-        for i in range(bias.dim()):
-            if bias.shape[i] == 1 and grad_bias.shape[i] > 1:
-                grad_bias = grad_bias.sum(dim=i, keepdim=True)
-    return grad_bias.view(bias.shape)
-
-
 def _bmm_no_tf32(lhs, rhs):
     # The metax Triton bmm kernel is inaccurate for large K and cannot
     # compile when the contraction dim is < 16, so fall back to torch.bmm.
@@ -493,4 +482,5 @@ def baddbmm_out(bias, A, B, *, beta=1.0, alpha=1.0, out):
 
 
 def baddbmm(bias, A, B, beta=1.0, alpha=1.0):
+    logger.debug("GEMS_METAX BADDBMM")
     return BaddbmmFunction.apply(bias, A, B, beta, alpha)

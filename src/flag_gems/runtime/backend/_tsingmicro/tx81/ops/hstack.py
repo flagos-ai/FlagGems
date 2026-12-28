@@ -59,7 +59,7 @@ def copy_func(x):
 def hstack(
     tensors: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]],
 ) -> torch.Tensor:
-    logger.debug("GEMS_TSINGMICRO HSTACK")
+    logger.debug("GEMS_TSINGMICRO_TX81 HSTACK")
 
     if len(tensors) == 0:
         raise RuntimeError("hstack expected a non-empty TensorList")

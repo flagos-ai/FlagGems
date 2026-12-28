@@ -23,6 +23,9 @@ from .conftest import QUICK_MODE, TO_CPU
 
 
 def _byte_reference_available():
+    # enflame GCU aborts inside aten uint8 ops instead of raising, which kills collection.
+    if flag_gems.vendor_name == "enflame":
+        return False
     try:
         probe = torch.zeros((1, 1, 1), dtype=torch.uint8, device=flag_gems.device)
         torch.ops.aten._upsample_nearest_exact1d_backward.default(

@@ -45,12 +45,13 @@ The table below summarizes the mainstream hardware accelerator platforms, recomm
 | `nvidia-cuda133` | NVIDIA GPU (CUDA 13.3) | 3.12 | `CUDA` | FlagTree / Triton |
 | `ascend-cann900` | Huawei Ascend NPU (CANN 9.0.0) | 3.12 | `NPU` | FlagTree / Triton |
 | `ascend-cann850` | Huawei Ascend NPU (CANN 8.5.0) | 3.11 | `NPU` | FlagTree / Triton |
-| `hygon-dtk2604` | Hygon DCU (DTK) | 3.10 | Python-only / Under adaptation | Triton |
+| `hygon-dtk2604` | Hygon DCU (DTK 26.04) | 3.10 | Python-only / Under adaptation | FlagTree / Triton |
+| `hygon-dtk2610` | Hygon DCU (DTK 26.10) | 3.10 | Python-only / Under adaptation | FlagTree / Triton |
 | `metax-maca3810` | MetaX GPU (MACA 3.8.1) | 3.12 | Python-only | Triton |
 | `metax-maca3720` | MetaX GPU (MACA 3.7.2) | 3.12 | Python-only | Triton |
 | `mthreads-musa520` | Moore Threads GPU (MUSA 5.2.0) | 3.10 | `MUSA` | FlagTree / Triton |
 | `mthreads-musa436` | Moore Threads GPU (MUSA 4.3.6) | 3.10 | `MUSA` | FlagTree / Triton |
-| `enflame-tops1910` | Enflame GCU (TopsRider 1.9.1) | 3.12 | `GCU` | Triton |
+| `enflame-tops1929` | Enflame GCU (TopsRider 1.9.29) | 3.12 | `GCU` | Triton |
 | `cambricon-neuware472`| Cambricon MLU (Neuware 4.7.2)| 3.12 | `MLU` | Triton |
 | `cambricon-neuware443`| Cambricon MLU (Neuware 4.4.3)| 3.10 | `MLU` | Triton |
 | `iluvatar-corex450` | Iluvatar CoreX GPU (BI-V) | 3.12 | `IX` | Triton |

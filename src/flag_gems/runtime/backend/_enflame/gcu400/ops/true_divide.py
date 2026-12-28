@@ -63,7 +63,7 @@ def _eligible(a, b):
 
 
 def true_divide_tensor(A, B):
-    logger.debug("GEMS_ENFLAME TRUE_DIVIDE")
+    logger.debug("GEMS_ENFLAME_GCU400 TRUE_DIVIDE")
     if _eligible(A, B):
         out = torch.empty_like(A)
         return _launch(A, B, out, 8192, 4)

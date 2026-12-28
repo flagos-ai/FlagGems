@@ -151,7 +151,7 @@ class _Minimum(torch.autograd.Function):
 
 
 def minimum(X, Y):
-    logger.debug("GEMS_ENFLAME MINIMUM")
+    logger.debug("GEMS_ENFLAME_GCU400 MINIMUM")
     if (
         torch.is_grad_enabled()
         and (X.requires_grad or Y.requires_grad)

@@ -26,12 +26,15 @@ therefore the only tunable part, so the steady state reuses the compiled
 launcher directly instead of paying Triton's per-call binding again.
 """
 
+import logging
 import operator
 import struct
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:  # used only to reach the already-compiled launcher for the steady state
     from triton.runtime import driver as _triton_driver
@@ -501,6 +504,7 @@ def _run_scalars(tensors, values):
 
 
 def foreach_sub_scalar_list_(self, scalars=None, *args, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_SUB_SCALAR_LIST_")
     tensors = self if type(self) is list else _as_list(self)
     nt = len(tensors)
     if nt == 0:

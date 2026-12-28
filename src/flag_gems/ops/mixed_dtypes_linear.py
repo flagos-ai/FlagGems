@@ -265,7 +265,7 @@ def _choose_tiles(M, N, K, int4, dtype):
 
 
 def mixed_dtypes_linear(input, weight, scale, bias=None, activation=None):
-    logger.debug("GEMS _MIXED_DTYPES_LINEAR")
+    logger.debug("GEMS MIXED_DTYPES_LINEAR")
 
     assert input.dtype in (
         torch.float16,

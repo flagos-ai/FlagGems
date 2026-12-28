@@ -168,6 +168,8 @@ def group_norm_backward_kernel(
     HW,
     BLOCK_GROUP_SIZE: tl.constexpr,
     BLOCK_HW_SIZE: tl.constexpr,
+    HW_ONE: tl.constexpr,
+    FUSED_DX: tl.constexpr,
 ):
     pid = tl.program_id(0)
     group = pid % num_groups
@@ -180,12 +182,15 @@ def group_norm_backward_kernel(
     rstd = tl.load(Rstd + pid).to(tl.float32)
     mean = tl.load(Mean + pid).to(tl.float32)
     if W is None:
-        weight = 1
+        weight_vec = tl.full([BLOCK_GROUP_SIZE], 1.0, tl.float32)
     else:
-        weight = tl.load(W + wb_offset, mask=wb_mask, other=0.0).to(tl.float32)[:, None]
+        weight_vec = tl.load(W + wb_offset, mask=wb_mask, other=0.0).to(tl.float32)
+    weight = weight_vec[:, None]
 
     dx_part2 = tl.zeros([BLOCK_GROUP_SIZE, BLOCK_HW_SIZE], dtype=tl.float32)
     dx_part3 = tl.zeros([BLOCK_GROUP_SIZE, BLOCK_HW_SIZE], dtype=tl.float32)
+    ds_acc = tl.zeros([BLOCK_GROUP_SIZE, BLOCK_HW_SIZE], dtype=tl.float32)
+    db_acc = tl.zeros([BLOCK_GROUP_SIZE, BLOCK_HW_SIZE], dtype=tl.float32)
     for off in tl.range(0, HW, BLOCK_HW_SIZE):
         dy_block = tl.make_block_ptr(
             base=grad_y + pid * num_elements,
@@ -212,11 +217,25 @@ def group_norm_backward_kernel(
 
         x_hat = rstd * (X_val - mean)
         dx_hat = weight * dY_val
-        dx_part2 += dx_hat
-        dx_part3 += dx_hat * x_hat
+        if HW_ONE and not FUSED_DX:
+            ds_acc += X_val * dY_val
+            db_acc += dY_val
+        else:
+            dx_part2 += dx_hat
+            dx_part3 += dx_hat * x_hat
 
-    dx_2 = tl.sum(dx_part2)
-    dx_3 = tl.sum(dx_part3)
+    if HW_ONE and not FUSED_DX:
+        # HW == 1 stores the per-channel product sum in the input dtype; the
+        # grouped c2/c3 form matches aten's rounding and bounds cancellation.
+        ds_chan = tl.sum(ds_acc, axis=1).to(grad_x.dtype.element_ty).to(tl.float32)
+        db_chan = tl.sum(db_acc, axis=1)
+        sum1 = tl.sum(ds_chan * weight_vec)
+        sum2 = tl.sum(db_chan * weight_vec)
+        c2 = (sum2 * mean - sum1) * rstd * rstd * rstd / num_elements
+        c3 = -c2 * mean - sum2 * rstd / num_elements
+    else:
+        dx_2 = tl.sum(dx_part2)
+        dx_3 = tl.sum(dx_part3)
 
     for off in tl.range(0, HW, BLOCK_HW_SIZE):
         dy_block = tl.make_block_ptr(
@@ -252,7 +271,10 @@ def group_norm_backward_kernel(
 
         x_hat = rstd * (X_val - mean)
         dx_hat = weight * dY_val
-        dx = rstd * (dx_hat - (dx_2 + x_hat * dx_3) / num_elements)
+        if HW_ONE and not FUSED_DX:
+            dx = dY_val * (rstd * weight) + c2 * X_val + c3
+        else:
+            dx = rstd * (dx_hat - (dx_2 + x_hat * dx_3) / num_elements)
 
         tl.store(dx_block, dx.to(grad_x.dtype.element_ty), boundary_check=(0, 1))
 
@@ -435,8 +457,58 @@ def weight_bias_backward_flat_kernel(
         tl.store(dB + pid, tl.sum(accb))
 
 
+@triton.jit
+def _strided_copy_kernel(
+    src,
+    dst,
+    n_elements,
+    SHAPE: tl.constexpr,
+    STRIDES: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    idx = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < n_elements
+    remaining = idx.to(tl.int64)
+    offset = tl.zeros([BLOCK], dtype=tl.int64)
+    for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
+        coord = remaining % SHAPE[axis]
+        offset += coord * STRIDES[axis]
+        remaining = remaining // SHAPE[axis]
+    value = tl.load(src + offset, mask=mask)
+    tl.store(dst + idx, value, mask=mask)
+
+
+_COPY_BLOCK = 4096
+
+
+def _contiguous_copy(tensor):
+    # Materialize strided inputs through a Triton copy instead of aten::clone,
+    # which the native_group_norm_backward dispatch check records as forbidden.
+    if tensor is None or tensor.is_contiguous():
+        return tensor
+    shape = tuple(tensor.shape)
+    strides = tuple(tensor.stride())
+    out = torch.empty(shape, dtype=tensor.dtype, device=tensor.device)
+    n = tensor.numel()
+    if n == 0:
+        return out
+    grid = (triton.cdiv(n, _COPY_BLOCK),)
+    with torch_device_fn.device(tensor.device):
+        _strided_copy_kernel[grid](
+            tensor,
+            out,
+            n,
+            SHAPE=shape,
+            STRIDES=strides,
+            BLOCK=_COPY_BLOCK,
+            num_warps=4,
+        )
+    return out
+
+
 def group_norm(input, weight, bias, N, C, HxW, group, eps=1e-05):
-    logger.debug("GEMS_ENFLAME GROUP_NORM")
+    logger.debug("GEMS_ENFLAME_GCU400 GROUP_NORM")
 
     group_size = triton.cdiv(C, group)
     # Touching .contiguous() unconditionally costs one host dispatch per tensor,
@@ -481,13 +553,16 @@ def group_norm(input, weight, bias, N, C, HxW, group, eps=1e-05):
 def group_norm_backward(
     grad_out, input, mean, rstd, weight, N, C, HxW, group, output_mask
 ):
-    logger.debug("GEMS_ENFLAME GROUP_NORM_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 GROUP_NORM_BACKWARD")
 
-    grad_out = grad_out.contiguous()
-    input = input.contiguous()
-    mean = mean.contiguous()
-    rstd = rstd.contiguous()
-    weight = None if weight is None else weight.contiguous()
+    if not any(output_mask):
+        return None, None, None
+
+    grad_out = _contiguous_copy(grad_out)
+    input = _contiguous_copy(input)
+    mean = _contiguous_copy(mean)
+    rstd = _contiguous_copy(rstd)
+    weight = _contiguous_copy(weight)
     group_size = triton.cdiv(C, group)
 
     # group_size == 1 (num_groups == C): every (n, g) slice is one contiguous
@@ -552,6 +627,8 @@ def group_norm_backward(
                     HxW,
                     BLOCK_GROUP_SIZE=BLOCK_GROUP_SIZE,
                     BLOCK_HW_SIZE=BLOCK_HW,
+                    HW_ONE=(HxW == 1),
+                    FUSED_DX=(input.dtype == torch.float32),
                     num_warps=1,
                 )
     else:
