@@ -131,6 +131,27 @@ def test_floor_integer_input():
         utils.gems_assert_equal(res_out, ref_out)
 
 
+@pytest.mark.floor_out
+def test_floor_out_integer_input():
+    # An integer is its own floor, and values above 2**24 are not exact in float32.
+    for dtype in utils.ALL_INT_DTYPES + utils.BYTE_DTYPES:
+        info = torch.iinfo(dtype)
+        inp = torch.tensor(
+            [int(info.min), -(2**24) - 1, -1, 0, 1, 2**24 + 1, int(info.max)],
+            dtype=torch.int64,
+        )
+        inp = inp.clamp(int(info.min), int(info.max)).to(dtype).to(flag_gems.device)
+
+        ref_out = torch.floor(inp.cpu())
+        res_out = flag_gems.floor_out(inp)
+        out = torch.empty_like(inp)
+        flag_gems.floor_out(inp, out=out)
+
+        assert res_out.dtype == dtype and out.dtype == dtype
+        utils.gems_assert_equal(res_out, ref_out)
+        utils.gems_assert_equal(out, ref_out)
+
+
 # ---------------------------------------------------------------------------
 # Extended coverage: value-range grid x shape x dtype, scalar params, broadcast.
 # ---------------------------------------------------------------------------

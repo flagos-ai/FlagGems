@@ -130,6 +130,12 @@ def _vector_cores():
 
 def floor_out(A, *, out=None):
     logger.debug("GEMS_ASCEND FLOOR_OUT")
+    if not A.dtype.is_floating_point or A.dtype == torch.float64:
+        # The kernels round in float32, which an integer above 2**24 and a float64
+        # do not fit in. The FlagGems kernel rounds in the type of the input.
+        from flag_gems.ops.floor import floor_out as gems_floor_out
+
+        return gems_floor_out(A, out=out)
     if out is None:
         out = torch.empty_like(A)
     n = A.numel()
