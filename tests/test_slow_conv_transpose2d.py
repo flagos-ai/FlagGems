@@ -234,8 +234,13 @@ def test_slow_conv_transpose2d_stack4_invalid_tap_does_not_propagate_nan():
     x[0, 0, 0, 0] = float("nan")
     weight = torch.ones((16, 16, 1, 1), dtype=torch.float32, device=flag_gems.device)
     out = flag_gems.slow_conv_transpose2d(
-        x, weight, (1, 1), stride=(2, 2), padding=(0, 0),
-        output_padding=(1, 1), bias=None
+        x,
+        weight,
+        (1, 1),
+        stride=(2, 2),
+        padding=(0, 0),
+        output_padding=(1, 1),
+        bias=None,
     )
     assert torch.isfinite(out[0, 0, 0, 1]).item()
     assert out[0, 0, 0, 1].item() == 0.0
