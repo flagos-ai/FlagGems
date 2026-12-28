@@ -51,9 +51,9 @@ In-place specifics (vs. the out-of-place sibling):
 
 Everything else (non-float dtypes, mixed dtypes/shapes, non-contiguous
 operands, sizes not divisible by the block, empty lists) falls back to the
-vendor binary table's ``_foreach_pow__List`` verbatim, including all error
-semantics (notably the bool refusal).  The vendor ``_pow_fn`` uses the real
-``powf`` (``_ZN3xpu3powEff``) with full C99 corner semantics.  Note that the
+vendor binary table's ``_foreach_pow__List``, including all error semantics
+(notably the bool refusal).  Its ``_pow_fn`` shares the C99 special-value
+helper ``_pow_c99``.  Note that the
 sibling ``_foreach_pow_list`` module installs the xpu libdevice stub repair
 on ``tl_extra_shim`` at import time; the ``fn16``-style unary bodies see it
 too.  ``has_internal_overlap`` and the dtype checks run on the host only, so

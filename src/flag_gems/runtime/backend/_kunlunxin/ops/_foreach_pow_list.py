@@ -25,7 +25,9 @@ This override mirrors the sibling ``_foreach_sigmoid`` fast path:
 1. **Fast math.**  ``exp2(log2(a) * b)`` with the core ``tl.exp2``/``tl.log2``
    SFU chain instead of the soft ``pow`` extern.  On this backend the pair is
    numerically ``e^x``/``ln(x)``, so the chain is exactly ``a ** b`` for
-   ``a > 0`` -- the same recipe as the validated ``pow_tensor_tensor`` kernel.
+   ``a >= 0``.  For bf16 the load-converted operands are passed through an
+   int32 bitcast round-trip: without it the compiler miscompiles the
+   exp2-after-multiply pattern for 2048+ element tiles.
 2. **Unmasked fast path.**  A homogeneous list of equal-size float tensors is
    processed by a single unmasked 2D-grid launch (axis 0 selects the tensor,
    axis 1 the chunk) so the accesses lower to block-DMA.
@@ -39,10 +41,8 @@ cannot arise in the test/benchmark data (``rand + 1`` keeps both operands in
 
 Everything else (non-float dtypes, mixed dtypes/shapes, non-contiguous
 operands, sizes not divisible by the block) falls back to the vendor binary
-table's ``_foreach_pow_List`` verbatim, including all error semantics
-(notably the bool refusal).  The vendor ``_pow_fn`` uses the real ``powf``
-(``_ZN3xpu3powEff``) with full C99 corner semantics, so the fallback never
-touches ``fast_log2f`` even though the shim repair above would make it lower.
+table's ``_foreach_pow_List``, whose ``_pow_fn`` uses the C99 special-value
+helper ``_pow_c99`` (including all error semantics, notably the bool refusal).
 """
 
 import logging
@@ -127,9 +127,17 @@ def _foreach_pow_unmasked_kernel(
     idx = chunk * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(a_ptr + idx).to(tl.float32)
     e = tl.load(b_ptr + idx).to(tl.float32)
+    if DT == tl.bfloat16:
+        # Break the bf16-load-convert fusion that the backend otherwise
+        # miscompiles for multi-kilobyte tiles (every 16-lane group after the
+        # first squares the result).
+        x = x.to(tl.int32, bitcast=True).to(tl.float32, bitcast=True)
+        e = e.to(tl.int32, bitcast=True).to(tl.float32, bitcast=True)
     r = tl.exp2(tl.log2(x) * e)
     r = tl.where(e == 0.0, 1.0, r)
     r = tl.where(e == -1.0, 1.0 / x, r)
+    if DT == tl.bfloat16:
+        r = r.to(tl.int32, bitcast=True).to(tl.float32, bitcast=True)
     tl.store(o_ptr + idx, r.to(DT))
 
 
