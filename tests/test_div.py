@@ -1174,6 +1174,8 @@ def test_fp64_python_scalar_survives_runtime_abi():
     ref = torch.tensor([1.0, 1.00000000000005, 1.0000000000002], dtype=torch.float64)
     bound = 1.0000000000001
     x = ref.to(flag_gems.device)
+    if flag_gems.vendor_name == "kunlunxin" and x.dtype != torch.float64:
+        pytest.skip("KLX downcasts FP64 inputs before the scalar ABI is exercised")
     for name in ["ne", "gt", "ge", "lt", "le"]:
         actual = getattr(flag_gems, name + "_scalar")(x, bound)
         expected = getattr(torch, name)(ref, bound)
@@ -1277,6 +1279,8 @@ def test_inplace_pointwise_rejects_floating_result_for_integer_destination():
 @pytest.mark.div_mode
 @pytest.mark.fmod
 def test_mixed_scalar_default_float64_keeps_allocation_dtype():
+    if flag_gems.vendor_name == "kunlunxin" and not utils.fp64_is_supported:
+        pytest.skip("KLX cannot allocate an FP64 result on this device")
     if flag_gems.vendor_name == "mthreads":
         pytest.skip("MThreads does not implement FP64 storage arithmetic")
     previous = torch.get_default_dtype()

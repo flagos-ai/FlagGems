@@ -625,6 +625,12 @@ def _half_floor_div(x, y):
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")], config=config_)
 @triton.jit
+def _trunc_mixed(x, y):
+    return _trunc_q(div_rn(x.to(tl.float32), y.to(tl.float32)))
+
+
+@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")], config=config_)
+@triton.jit
 def trunc_div_func(x, y):
     return _trunc_q(div_rn(x, y))
 
@@ -666,6 +672,12 @@ def trunc_div_int_func_scalar_tensor(x, y):
 
 def trunc_divide(A, B):
     logger.debug("GEMS_KUNLUNXIN TRUNC_DIVIDE")
+    if (
+        isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and A.is_floating_point() != B.is_floating_point()
+    ):
+        return _trunc_mixed(A, B)
     # Integer types: use dedicated int kernels (Triton // is C-style truncation)
     if isinstance(A, torch.Tensor) and not A.is_floating_point():
         if isinstance(B, torch.Tensor):
@@ -812,6 +824,11 @@ def div_mode(A, B, rounding_mode=None):
 
 
 def div_mode_(A, B, rounding_mode=None):
+    if not A.dtype.is_floating_point and not A.dtype.is_complex:
+        from flag_gems.utils.scalar_promotion import validate_inplace_cast
+
+        kind = "INT_TO_FLOAT" if rounding_mode is None else "DEFAULT"
+        validate_inplace_cast(A, B, kind=kind)
     if rounding_mode is None:
         return true_divide_(A, B)
     elif rounding_mode == "trunc":
