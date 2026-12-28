@@ -1073,6 +1073,10 @@ class BaddbmmFunction(torch.autograd.Function):
         return (grad_bias, grad_A, grad_B, None, None)
 
 
+# The registered backward is the autograd rule, with its saved forward context.
+baddbmm_backward = BaddbmmFunction.backward
+
+
 def baddbmm(bias, A, B, beta=1.0, alpha=1.0):
     logger.debug("GEMS_KUNLUNXIN BADDBMM")
     # Pass the caller's tensors to the Function so autograd keeps the edge to
