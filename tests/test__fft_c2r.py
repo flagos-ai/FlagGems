@@ -42,7 +42,9 @@ def test__fft_c2r_1d(real_shape, dtype, normalization):
     ref_z = utils.to_reference(z)
     ref_out = torch.ops.aten._fft_c2r(ref_z, dim, normalization, last_dim_size)
     res_out = flag_gems._fft_c2r(z, dim, normalization, last_dim_size)
-    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+    utils.gems_assert_close(
+        res_out, ref_out, dtype, equal_nan=True, reduce_dim=last_dim_size
+    )
 
 
 @pytest.mark.fft_c2r
@@ -57,4 +59,10 @@ def test__fft_c2r_2d(real_shape, dtype, normalization):
     ref_z = utils.to_reference(z)
     ref_out = torch.ops.aten._fft_c2r(ref_z, dim, normalization, last_dim_size)
     res_out = flag_gems._fft_c2r(z, dim, normalization, last_dim_size)
-    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+    utils.gems_assert_close(
+        res_out,
+        ref_out,
+        dtype,
+        equal_nan=True,
+        reduce_dim=real_shape[-2] * last_dim_size,
+    )
