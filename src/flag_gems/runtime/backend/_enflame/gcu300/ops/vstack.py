@@ -77,7 +77,7 @@ def vstack_kernel(
 
 
 def vstack(tensors: list):
-    logger.debug("GEMS_ENFLAME VSTACK")
+    logger.debug("GEMS_ENFLAME_GCU300 VSTACK")
 
     tensors = torch.atleast_2d(tensors)
     num_tensors = len(tensors)

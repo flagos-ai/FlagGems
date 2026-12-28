@@ -66,8 +66,8 @@ def quantized_batch_norm_alpha_beta_kernel(
     alpha_ptr,
     beta_ptr,
     C,
-    INPUT_SCALE,
-    OUTPUT_SCALE,
+    INPUT_SCALE: tl.float64,
+    OUTPUT_SCALE: tl.float64,
     EPS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -170,7 +170,17 @@ def quantized_batch_norm_kernel(
 
         x_int = tl.load(curr_in_ptr, mask=mask, other=0).to(tl.float32)
 
-        q_out = tl_extra_shim.nearbyint(alpha * (x_int - in_zero_point) + beta)
+        # The CPU reference is compiled with float contraction enabled, so
+        # ``alpha * (x - zp) + beta`` rounds once; two separately rounded
+        # float32 operations move values sitting on the .5 boundary by one
+        # integer (e.g. -131.5 vs -131.49998). Evaluate the expression in
+        # float64 and narrow once: the double rounding matches the single
+        # fp32 rounding except in vanishingly rare tie-to-tie cases.
+        raw = (
+            alpha.to(tl.float64) * (x_int - in_zero_point).to(tl.float64)
+            + beta.to(tl.float64)
+        ).to(tl.float32)
+        q_out = tl_extra_shim.nearbyint(raw)
         # The reference converts through ``lrintf`` (long). On x86 a NaN or an
         # out-of-range value yields the "integer indefinite" value INT64_MIN,
         # which the clamp then folds to the dtype minimum (0 for quint8,
@@ -178,8 +188,15 @@ def quantized_batch_norm_kernel(
         # scales such as output_scale == 0, where alpha/beta become inf/NaN.
         # A plain float clamp would instead saturate +inf to MAX_VAL and cast
         # NaN unpredictably, so reproduce the integer conversion explicitly.
+        # nearbyint maps NaN/inf to +-2**31 on this backend (a finite value),
+        # so the indefinite test has to look at the pre-rounded value.
         q_int = q_out.to(tl.int64)
-        indefinite = (q_out != q_out) | (q_out >= 9.2233720368547758e18)
+        # Both overflow directions must be caught: on Hygon the int64 cast of
+        # -inf yields 2**32 (a positive value), which would clamp to the dtype
+        # maximum instead of the integer-indefinite INT64_MIN that eventually
+        # folds to the minimum. NaN and +inf were already covered.
+        magnitude_limit = 9.2233720368547758e18
+        indefinite = (raw != raw) | (raw >= magnitude_limit) | (raw <= -magnitude_limit)
         q_int = tl.where(indefinite, -(2**63), q_int)
         q_int = q_int + out_zero_point
         q_int = tl.minimum(tl.maximum(q_int, MIN_VAL), MAX_VAL)
@@ -478,6 +495,16 @@ def quantized_batch_norm_out(
     # ``copy_`` writes through ``out``'s own strides -- so a sliced ``out`` with
     # a non-zero storage offset is written in exactly the right region -- and
     # adopts the source's scale/zero_point, which is what ATen leaves behind on
-    # ``out``.
-    out.copy_(result)
+    # ``out``. A quantized copy_ is racy on some backends (identical calls
+    # produced different integer payloads for large tensors), so when the
+    # qparams already match we copy the integer storage through plain integer
+    # views instead.
+    if (
+        out.dtype == result.dtype
+        and out.q_scale() == result.q_scale()
+        and out.q_zero_point() == result.q_zero_point()
+    ):
+        _int_view(out).copy_(_int_view(result))
+    else:
+        out.copy_(result)
     return out

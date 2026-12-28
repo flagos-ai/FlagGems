@@ -12,12 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+
+logger = logging.getLogger(__name__)
 
 # activation string -> integer code consumed by the kernel
 _ACT_MAP = {"none": 0, None: 0, "relu": 1, "silu": 2}
@@ -246,6 +250,7 @@ def mixed_dtypes_linear(input, weight, scale, bias=None, activation=None):
     # The kernel's strides are hardcoded for a contiguous layout (stride_xm=K / stride_wn=ncols);
     # materialize non-contiguous views into a contiguous copy first, to avoid reading input / weight / scale at wrong
     # addresses.
+    logger.debug("GEMS_ENFLAME_GCU400 MIXED_DTYPES_LINEAR")
     if not input.is_contiguous():
         input = input.contiguous()
     if not weight.is_contiguous():

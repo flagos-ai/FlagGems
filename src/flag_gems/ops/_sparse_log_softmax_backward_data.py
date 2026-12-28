@@ -50,6 +50,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.ops._sparse_log_softmax import triton_coalesce
 
 logger = logging.getLogger(__name__)
@@ -151,6 +152,7 @@ def _sparse_reduce_kernel(
     UNIFORM: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_C: tl.constexpr,
+    MATCH: tl.constexpr = False,
 ):
     """Accumulate the grad rows that join an output row into their pool slot.
 
@@ -174,9 +176,22 @@ def _sparse_reduce_kernel(
 
     tl.store(g_key_out + rows, ko, mask=rm)
 
-    pos = _bsearch(ko, y_key, y_nnz, STEPS)
-    cand = tl.load(y_key + pos, mask=pos < y_nnz, other=-1)
-    hit = rm & (pos < y_nnz) & (cand == ko)
+    if MATCH:
+        hit = rm
+    else:
+        pos = _bsearch(ko, y_key, y_nnz, STEPS)
+        cand = tl.load(y_key + pos, mask=pos < y_nnz, other=-1)
+        hit = rm & (pos < y_nnz) & (cand == ko)
+
+    # Coalesced keys are sorted, so a tile whose first and last live row share
+    # a pool key cannot contain a second key: collapse it in registers and do
+    # one atomic_add instead of one per row.  Without this, a row-contiguous
+    # support (e.g. dim == sdim - 1) sends all BLOCK_N atomics of a tile to
+    # the same address and serializes (~40ms vs 7ms for 1M nnz on Ascend).
+    kk_safe = tl.where(rm, kk, 0)
+    first = tl.min(kk_safe, axis=0)
+    last = tl.max(kk_safe, axis=0)
+    same_key = (first == last) & ~UNIFORM
 
     for cb in range(tl.cdiv(CN, BLOCK_C)):
         co = cb * BLOCK_C + tl.arange(0, BLOCK_C)
@@ -184,6 +199,12 @@ def _sparse_reduce_kernel(
         gv = tl.load(g_vals + rows[:, None] * CN + co, mask=m2, other=0.0)
         if UNIFORM:
             tl.atomic_add(s_ptr + co, tl.sum(gv, axis=0), mask=co < CN)
+        elif same_key:
+            tl.atomic_add(
+                s_ptr + first * CN + co,
+                tl.sum(tl.where(hit[:, None], gv, 0.0), axis=0),
+                mask=co < CN,
+            )
         else:
             tl.atomic_add(s_ptr + kk[:, None] * CN + co, gv, mask=m2)
 
@@ -319,8 +340,12 @@ def _dense_kernel(
 # Host wrapper
 # ---------------------------------------------------------------------------
 
-_BLOCK_N = 128
-_BLOCK_C = 1024
+# The reduce/write kernels materialize (BLOCK_N, BLOCK_C) value tiles; the
+# 128x1024 tile exceeds MetaX C550's 4 KB/thread private-memory cap, so MetaX
+# uses a 32x64 tile.
+_SMALL_TILE = runtime.device.vendor_name in ("metax", "ascend")
+_BLOCK_N = 32 if _SMALL_TILE else 128
+_BLOCK_C = 64 if _SMALL_TILE else 1024
 _BLOCK_R = 64
 
 
@@ -443,12 +468,24 @@ def _sparse_log_softmax_backward_data(grad_output, output, dim, self_, out=None)
         g_idx = _flat(g._indices())
         g_nnz = g._nnz()
         y_nnz = y._nnz()
-        # The join is a binary search over the sorted grad keys, so identical
-        # supports need no special case.
-        match = False
+        # Coalesced supports are sorted by key; when the two sparse operands
+        # share the exact same support (the common nnz>0 benchmark case) the
+        # binary-search join can be skipped: every grad row matches the same
+        # output row.  Keep the generic join otherwise.
+        same_support = (
+            g_nnz == y_nnz
+            and g_idx.shape == y_idx.shape
+            and bool((g_idx == y_idx).all())
+        )
+        match = same_support
         steps = max(1, min(62, (max(g_nnz, y_nnz, 2) - 1).bit_length() + 1))
         g_vals = _flat(g._values())
         y_vals = _flat(y._values())
+        # An empty grad operand leaves ``g_vals`` with a null data pointer; the
+        # write and dense kernels still take it as an argument and the device
+        # faults on the null base even though every access is masked off.
+        if g_nnz == 0:
+            g_vals = torch.zeros((1,), dtype=g_vals.dtype, device=y.device)
         bc = max(min(_BLOCK_C, triton.next_power_of_2(max(cnumel, 1))), 1)
         dim_raw = int(dim)
 
@@ -463,7 +500,9 @@ def _sparse_log_softmax_backward_data(grad_output, output, dim, self_, out=None)
                 _sparse_reduce_kernel[(triton.cdiv(g_nnz, _BLOCK_N),)](
                     g_vals,
                     g_idx,
-                    _keys(y_idx, y_nnz, full, sdim),
+                    _keys(
+                        g_idx if match else y_idx, g_nnz if match else y_nnz, full, sdim
+                    ),
                     s_ptr,
                     g_key,
                     g_nnz,
@@ -476,6 +515,7 @@ def _sparse_log_softmax_backward_data(grad_output, output, dim, self_, out=None)
                     UNIFORM=npools == 1,
                     BLOCK_N=_BLOCK_N,
                     BLOCK_C=bc,
+                    MATCH=match,
                 )
             _sparse_write_kernel[(triton.cdiv(y_nnz, _BLOCK_N),)](
                 g_vals,

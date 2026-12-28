@@ -76,12 +76,14 @@ def arctanh_kernel_(x_ptr, N_total, BLOCK: tl.constexpr):
         x = tl.load(x_ptr + off, mask=mask).to(tl.float32)
         r = tl.rsqrt(1.0 - x)
         val = tl.log((1.0 + x) * r * r)
+        # Preserve the sign bit of +/-0.0; the identity yields +0.0 for x = -0.0.
+        val = tl.where(x == 0.0, x, val)
         y = val.to(x_ptr.dtype.element_ty) * 0.5
         tl.store(x_ptr + off, y, mask=mask)
 
 
 def arctanh_(*args, **kwargs):
-    logger.debug("GEMS_ENFLAME ARCTANH_")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCTANH_")
     x = None
     if len(args) >= 1 and isinstance(args[0], torch.Tensor):
         x = args[0]

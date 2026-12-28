@@ -81,7 +81,7 @@ def test_slow_conv_dilated2d(dtype):
     bench = SlowConvDilated2DBenchmark(
         op_name="slow_conv_dilated2d",
         torch_op=torch.ops.aten.slow_conv_dilated2d,
-        gems_op=flag_gems.ops.slow_conv_dilated2d,
+        gems_op=flag_gems.slow_conv_dilated2d,
         dtypes=[dtype],
     )
     bench.run()
@@ -129,7 +129,7 @@ def test_slow_conv_dilated2d_out(dtype):
     bench = SlowConvDilated2DOutBenchmark(
         op_name="slow_conv_dilated2d_out",
         torch_op=torch.ops.aten.slow_conv_dilated2d.out,
-        gems_op=flag_gems.ops.slow_conv_dilated2d_out,
+        gems_op=flag_gems.slow_conv_dilated2d_out,
         dtypes=[dtype],
     )
     bench.run()

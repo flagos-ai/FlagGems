@@ -148,7 +148,7 @@ def _launch_cosh_out(A, out, num_elements):
 
 
 def cosh_out(A, out):
-    logger.debug("GEMS_ENFLAME COSH_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 COSH_OUT")
     num_elements = A.numel()
     if num_elements == 0:
         return out

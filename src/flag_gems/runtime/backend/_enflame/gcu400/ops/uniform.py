@@ -387,7 +387,7 @@ def _uniform_w_top(from_, to, dtype):
 
 
 def uniform_(self, from_=0.0, to=1.0, *, generator=None):
-    logger.debug("GEMS_ENFLAME UNIFORM_")
+    logger.debug("GEMS_ENFLAME_GCU400 UNIFORM_")
     # aten::uniform_ rejects reversed intervals; the in-place version previously lacked the same check.
     if from_ > to:
         raise RuntimeError(
