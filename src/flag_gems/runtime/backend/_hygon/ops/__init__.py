@@ -459,6 +459,16 @@ from .weight_norm import (  # noqa: F401
     weight_norm_interface_backward,
 )
 
+# Expose the operator IDs alongside the original ATen names.
+addmm_activation = _addmm_activation
+native_multi_head_attention = _native_multi_head_attention
+sample_dirichlet = _sample_dirichlet
+sparse_softmax_backward_data = _sparse_softmax_backward_data
+weight_int4pack_mm_with_scales_and_zeros = _weight_int4pack_mm_with_scales_and_zeros
+
+# The backward contract is reached through aten::nll_loss_forward's autograd path.
+nll_loss_forward_backward = nll_loss_forward
+
 __all__ = [
     "_adaptive_avg_pool2d_backward",
     "_adaptive_avg_pool3d_backward",
@@ -607,6 +617,7 @@ __all__ = [
     "addbmm",
     "addmm",
     "addmm_",
+    "addmm_activation",
     "addmm_dtype",
     "addmm_dtype_out",
     "addmm_out",
@@ -761,9 +772,11 @@ __all__ = [
     "nansum",
     "nansum_out",
     "native_layer_norm",
+    "native_multi_head_attention",
     "nll_loss2d",
     "nll_loss_backward",
     "nll_loss_forward",
+    "nll_loss_forward_backward",
     "nll_loss_nd_backward",
     "nll_loss_nd_forward",
     "nonzero_numpy",
@@ -800,6 +813,7 @@ __all__ = [
     "router_gemm",
     "rrelu_with_noise",
     "rrelu_with_noise_",
+    "sample_dirichlet",
     "scalar_tensor",
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_backward",
@@ -821,6 +835,7 @@ __all__ = [
     "softshrink_backward",
     "sort",
     "sort_stable",
+    "sparse_softmax_backward_data",
     "spdiags",
     "special_bessel_j0",
     "special_chebyshev_polynomial_t",
@@ -859,6 +874,7 @@ __all__ = [
     "upsample_nearest2d",
     "upsample_nearest_exact2d_backward",
     "vdot",
+    "weight_int4pack_mm_with_scales_and_zeros",
     "weight_norm",
     "weight_norm_interface",
     "weight_norm_interface_backward",

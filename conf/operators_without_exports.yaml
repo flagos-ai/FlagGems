@@ -3,7 +3,6 @@
 - _adaptive_avg_pool3d_out
 - adaptive_avg_pool3d_backward
 - add_relu
-- addmm_activation
 - addmm_activation_out
 - addmm_out_vector_bias
 - addmm_vector_bias
@@ -172,7 +171,6 @@
 - native_dropout
 - native_group_norm_backward
 - native_layer_norm_backward
-- native_multi_head_attention
 - ne_backward_
 - neg_backward
 - neg_view_copy
@@ -194,7 +192,6 @@
 - nested_view_from_jagged
 - new_zeros_with_same_feature_meta
 - nll_loss2d_forward_backward
-- nll_loss_forward_backward
 - nnpack_spatial_convolution_out
 - nnz
 - norm_backward
@@ -236,7 +233,6 @@
 - rshift_tensor
 - rshift_tensor_out
 - safe_softmax
-- sample_dirichlet
 - scaled_dot_product_attention_math
 - scaled_dot_product_attention_math_for_mps
 - scaled_dot_product_cudnn_attention
@@ -277,7 +273,6 @@
 - sparse_semi_structured_tile
 - sparse_softmax
 - sparse_softmax_backward
-- sparse_softmax_backward_data
 - sparse_sparse_matmul
 - sparse_sum
 - sparse_sum_backward
@@ -325,6 +320,5 @@
 - validate_sparse_coo_tensor_args
 - validate_sparse_csc_tensor_args
 - validate_sparse_csr_tensor_args
-- weight_int4pack_mm_with_scales_and_zeros
 - wrapped_linear_prepack
 - wrapped_quantized_linear_prepacked
