@@ -72,3 +72,31 @@ def test_norm_except_dim_pow(pow, dtype):
     res_out = flag_gems.norm_except_dim(res_inp, pow, 0)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+# One (shape, dim) per launcher path: fused and split inner, fused and split
+# outer, middle dim, whole tensor.
+NORM_EXCEPT_DIM_FP64_PATHS = [
+    ((4, 16), 0),
+    ((4, 1025), 0),
+    ((256, 16), 1),
+    ((16, 128), 1),
+    ((8, 33, 17), 1),
+    ((16, 128), -1),
+]
+
+
+@pytest.mark.norm_except_dim
+@pytest.mark.skipif(
+    not utils.fp64_is_supported, reason="fp64 not supported on this backend"
+)
+@pytest.mark.parametrize("shape, dim", NORM_EXCEPT_DIM_FP64_PATHS)
+@pytest.mark.parametrize("pow, value", [(2, 1e100), (2, 1e-100), (3, 1e100)])
+def test_norm_except_dim_fp64_range(shape, dim, pow, value):
+    # The square of these values is out of the float32 range but not of float64.
+    res_inp = torch.full(shape, value, dtype=torch.float64, device=flag_gems.device)
+    ref_out = torch.norm_except_dim(utils.to_reference(res_inp, True), pow, dim)
+
+    res_out = flag_gems.norm_except_dim(res_inp, pow, dim)
+
+    utils.gems_assert_close(res_out, ref_out, torch.float64, atol=0.0)
